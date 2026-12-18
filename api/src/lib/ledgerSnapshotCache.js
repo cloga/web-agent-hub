@@ -4,6 +4,7 @@ const { promisify } = require('node:util');
 const { randomUUID } = require('node:crypto');
 const { gzip, gunzip } = require('node:zlib');
 const { getRow, writeConflict } = require('./tablePagination');
+const { WORK_ORDER_INBOX_PR_IDENTITY_VERSION } = require('./storeShared');
 
 const compress = promisify(gzip);
 const decompress = promisify(gunzip);
@@ -111,7 +112,8 @@ class AzureLedgerPageCache {
 
   async read(key, revision, { offset, limit, nowMs }) {
     const meta = await getRow(this.table, VIEW_PARTITION, key);
-    if (!meta || meta.revision !== revision || (meta.expiresAt !== undefined && meta.expiresAt <= nowMs)) return null;
+    if (!meta || meta.revision !== revision || meta.projectionVersion !== WORK_ORDER_INBOX_PR_IDENTITY_VERSION
+      || (meta.expiresAt !== undefined && meta.expiresAt <= nowMs)) return null;
     const { counts, total, snapshotKey } = JSON.parse(meta.summary);
     if (offset >= total) return { counts, total, snapshotKey, orders: [] };
     const end = Math.min(total, offset + limit);
@@ -145,6 +147,7 @@ class AzureLedgerPageCache {
     if (directory.length > 28_000) return;
     const meta = {
       partitionKey: VIEW_PARTITION, rowKey: key, revision, positions: directory,
+      projectionVersion: WORK_ORDER_INBOX_PR_IDENTITY_VERSION,
       summary: JSON.stringify({ counts, total, snapshotKey }),
       // The Table SDK encodes bigint as Edm.Int64; untyped JSON integers are Edm.Int32.
       ...(expiresAt !== null ? { expiresAt: BigInt(expiresAt) } : {}),

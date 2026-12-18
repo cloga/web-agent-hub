@@ -23,20 +23,27 @@ const {
   fitHostRecordToBudget,
   MAX_HOST_PAYLOAD_CHARS,
 } = require('../src/lib/store');
-const { handleAckPendingTurn, mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
+const { handleAckPendingTurn, handleListPendingTurns, mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
 const sessionQueue = require('../src/functions/sessionQueue');
 const { handleAppendMessage, handleAppendWorkOrder, reconcileWorkOrderLiveness, submitTurnForMember } = require('../src/functions/sessions');
+const { returnVerifierRework } = require('../src/functions/workOrders');
 const { buildSessionCookie, sha256Hex, signSessionToken } = require('../src/lib/auth');
-const { bindWorkOrderTurn, findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
+const { bindWorkOrderTurn, executionReceiptId, findStoredAppendReceipt } = require('../src/lib/workOrderAppendLifecycle');
 const { createQueueService } = require('../src/lib/sessionQueue');
 const { shouldDeferBackgroundWake } = require('../src/lib/superMaster');
 const { extractWorkOrderDeliveryEvidence } = require('../src/lib/workOrderDeliveryEvidence');
 const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifier');
 const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
+const { isHostRestartInterruption, isSingleHostInfraFailure } = require('../src/lib/leadTriage');
+const { runFactoryMetamonitor } = require('../src/lib/factoryMetamonitor');
+const { readFleetHealth, remediateFleetHost } = require('../src/lib/fleetHealth');
+const { reconcileClosedHumanBoundary } = require('../src/lib/humanBoundaryGate');
 const { withSuperMasterLease, compactSuperMaster } = require('../src/lib/superMasterSessions');
 const { registerWorkOrderFollowup, wakeWorkOrderFollowup, FOLLOWUP_LEASE_MS } = require('../src/lib/workOrderFollowup');
 const { captureTelemetryBaseline, loadTelemetryFlywheel, SNAPSHOT_COOLDOWN_MS } = require('../src/lib/telemetryFlywheel');
 const { applyTableActions, indexedTable } = require('./helpers/indexed-table');
+const { applyProjectInput, projectWorkspace } = require('../src/lib/projects');
+const { matchWorkspaceForRepo } = require('../src/lib/groupChat');
 
 function createMockTableClient({ supportsCas = true } = {}) {
   const rows = new Map();
@@ -66,6 +73,8 @@ function createMockTableClient({ supportsCas = true } = {}) {
       const pkMatch = /PartitionKey eq '([^']+)'/.exec(filter);
       const pkGeMatch = /PartitionKey ge '([^']+)'/.exec(filter);
       const pkLtMatch = /PartitionKey lt '([^']+)'/.exec(filter);
+      const pkNeMatch = /PartitionKey ne '([^']+)'/.exec(filter);
+      const claimHosts = [...filter.matchAll(/(claimHost\d+) eq '([^']+)'/g)];
       const memberMatch = /memberId eq '([^']+)'/.exec(filter);
       const messageMatch = /messageId eq '([^']+)'/.exec(filter);
       const lower = /RowKey ge '([^']*)'/.exec(filter);
@@ -78,6 +87,9 @@ function createMockTableClient({ supportsCas = true } = {}) {
           if (pkMatch && row.partitionKey !== pkMatch[1]) continue;
           if (pkGeMatch && row.partitionKey < pkGeMatch[1]) continue;
           if (pkLtMatch && row.partitionKey >= pkLtMatch[1]) continue;
+          if (pkNeMatch && row.partitionKey === pkNeMatch[1]) continue;
+          if (claimHosts.length && !claimHosts.some(([, field, value]) => row[field] === value)) continue;
+          if (filter.includes("not (claimFenceJson eq 'null')") && row.claimFenceJson === 'null') continue;
           if (memberMatch && row.memberId !== memberMatch[1]) continue;
           if (messageMatch && row.messageId !== messageMatch[1]) continue;
           if (lower && row.rowKey < lower[1]) continue;
@@ -89,10 +101,11 @@ function createMockTableClient({ supportsCas = true } = {}) {
         async *byPage({ maxPageSize }) {
           let page = [];
           for await (const row of scan()) {
+            if (page.length === maxPageSize) {
+              yield Object.assign(page, { continuationToken: 'next' });
+              page = [];
+            }
             page.push(row);
-            if (page.length !== maxPageSize) continue;
-            yield page;
-            page = [];
           }
           if (page.length) yield page;
         },
@@ -165,6 +178,287 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(CAS)', create: () => createAzureStore({ hostsSupportsCas: true }) },
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
+
+test('Store Parity: Fleet heartbeat evidence survives host reads and gates automatic/manual updates', async (t) => {
+  for (const { name, create } of STORE_FACTORIES) {
+    await t.test(name, async () => {
+      const store = create();
+      const hostId = 'fleet-worker';
+      const owner = { memberId: 'owner' };
+      await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli' });
+      const idle = { hostId, adapterType: 'copilot-cli', version: '0.1.0', activeTurnsCount: 0,
+        activeTurnIds: [], controlPlane: { autoUpdateEnabled: true } };
+      let sends = 0;
+      const run = () => remediateFleetHost({ store, hostId, owner, bypassCooldown: true, dispatch: async () => {
+        sends++;
+        return { sent: true };
+      } });
+      const assertBlocked = async () => {
+        const report = await readFleetHealth({ store, owner });
+        assert.equal(report.hosts[0].safeUpdateEligible, false);
+        assert.equal((await run()).reason, 'unsafe_or_no_update');
+        assert.equal(sends, 0);
+      };
+
+      await store.upsertHost({ ...idle, activeTurnsReported: false, fleetUpdateVeto: true });
+      for (const hb of [await store.getHost(hostId), ...(await store.listHosts({ readOnly: true }))]) {
+        assert.deepEqual([hb.activeTurnsReported, hb.fleetUpdateVeto], [false, true]);
+      }
+      await store.upsertHost({ ...idle, activeTurnsReported: false, fleetUpdateVeto: false });
+      await assertBlocked();
+
+      await store.upsertHost({ ...idle, activeTurnsReported: true, fleetUpdateVeto: true });
+      await assertBlocked();
+      // Neither an auth-only write nor a heartbeat omitting policy can clear a veto.
+      const reportAuth = () => store.upsertHost({ hostId, copilotAuthStatus: 'authenticated' }, { authOnly: true });
+      if (name === 'AzureStorageStore(non-CAS)') await assert.rejects(reportAuth(), /requires a storage ETag/);
+      else await reportAuth();
+      const { controlPlane, ...partial } = idle;
+      await store.upsertHost({ ...partial, activeTurnsReported: true });
+      assert.equal((await store.getHost(hostId)).fleetUpdateVeto, true);
+      await assertBlocked();
+
+      await store.upsertHost({ ...idle, activeTurnsReported: true, fleetUpdateVeto: false });
+      await store.upsertHost(idle);
+      assert.equal((await store.getHost(hostId)).activeTurnsReported, false);
+      await assertBlocked();
+      await store.upsertHost({ ...idle, activeTurnsReported: true });
+      assert.equal((await run()).dispatched, true);
+      assert.equal(sends, 1);
+    });
+  }
+});
+
+test('Store Parity: Project CRUD and workspace readiness preserve distinct ADO and GitHub identities', async (t) => {
+  for (const { name, create } of STORE_FACTORIES) {
+    await t.test(name, async () => {
+      const store = create();
+      const nowMs = Date.now();
+      const org = 'example-org';
+      const projectName = 'Core%20'.repeat(12) + 'Team';
+      const key = `dev.azure.com/${org}/${projectName.toLowerCase()}/flight%20review`;
+      const address = `https://${org}.visualstudio.com/DefaultCollection/${projectName}/_git/Flight%20Review`;
+      const primary = applyProjectInput({ name: 'Flight', slug: 'flight', primaryRepo: address, additionalRepos: ['Acme/Flight'] },
+        { ownerMemberId: 'owner', projectId: 'proj_flight', nowMs });
+      await store.saveProject('owner', primary, { expected: null });
+      const saved = await store.getProject('owner', primary.projectId);
+      assert.equal(saved.primaryRepo, key);
+      assert.deepEqual(saved.additionalRepos, ['acme/flight']);
+      const updated = applyProjectInput({ description: 'Flight review' },
+        { ownerMemberId: 'owner', projectId: primary.projectId, existing: saved, nowMs });
+      await store.saveProject('owner', updated, { expected: saved });
+      assert.equal((await store.listProjects('owner'))[0].description, 'Flight review');
+      await store.upsertHost({
+        hostId: 'flight', lastSeenAt: new Date(nowMs).toISOString(),
+        controlPlane: { canCreatePr: true, ghPrOwners: ['acme'] },
+        workspaceTree: [
+          { workspaceId: 'ado', path: '/ado', git: { repo: key, remoteHost: 'ssh.dev.azure.com', pushTransport: 'ssh',
+            sshIdentityVerified: true, pushHealth: 'ok', canGitPush: true, canCreatePr: false } },
+          { workspaceId: 'github', path: '/github', git: { repo: 'acme/flight', remoteHost: 'github.com', pushTransport: 'https',
+            pushHealth: 'ok', canGitPush: true, canCreatePr: true } },
+        ],
+      });
+      const host = mergeAgentWithHeartbeat(null, await store.getHost('flight'), nowMs);
+      assert.equal(matchWorkspaceForRepo(host.workspaceTree, address).matched.workspaceId, 'ado');
+      const git = projectWorkspace(host, saved.primaryRepo).git;
+      assert.equal(git.repo, key);
+      assert.equal(git.canGitPush, true);
+      assert.equal(git.canCreatePr, false);
+      assert.equal(projectWorkspace(host, 'Acme/Flight').git.canCreatePr, true);
+      assert.equal(await store.deleteProject('owner', primary.projectId, { expected: updated }), true);
+      assert.equal(await store.getProject('owner', primary.projectId), null);
+    });
+  }
+});
+
+test('both stores clear resolved gate flags on approval and retirement without changing audit evidence', async (t) => {
+  for (const { name, create } of STORE_FACTORIES.slice(0, 2)) await t.test(name, async () => {
+    const store = create();
+    const dirty = {
+      status: 'completed', verificationStatus: 'escalated', escalationTier: 'needs_human_decision',
+      pendingHumanApproval: true, verificationAlertPending: true,
+      humanDecisions: [{ action: 'approve', status: 'applied', note: 'audit' }],
+      blockedAsWork: { state: 'awaiting_human_decision', blockerType: 'l3_human_decision',
+        criticLedger: [{ evidenceId: 'receipt' }], receiptIndex: { receipt: { verdict: 'escalated' } } },
+      followupHook: { status: 'received', auditTrail: [{ state: 'received' }] },
+    };
+    for (const fields of [
+      { humanApprovedAt: '2026-12-10', pendingHumanApproval: false },
+      { humanResolvedAt: '2026-12-10' },
+      { verificationStatus: 'verified', pendingHumanApproval: false },
+      { verificationStatus: 'verified', mergeState: { status: 'merged' } },
+      { verificationStatus: 'superseded', archivedAt: '2026-12-10' },
+    ]) {
+      await store.createWorkOrder('room', { ...dirty, workOrderId: 'order' });
+      await store.mutateWorkOrder('room', 'order', () => ({ patch: fields }));
+      const saved = await store.getWorkOrder('room', 'order');
+      assert.equal(saved.pendingHumanApproval, false);
+      assert.equal(saved.verificationAlertPending, false);
+      assert.equal(saved.escalationTier, '');
+      assert.equal(saved.blockedAsWork.state, 'resolved');
+      assert.deepEqual(saved.humanDecisions, dirty.humanDecisions);
+      assert.deepEqual(saved.followupHook, dirty.followupHook);
+      assert.deepEqual(saved.blockedAsWork.criticLedger, dirty.blockedAsWork.criticLedger);
+      assert.deepEqual(saved.blockedAsWork.receiptIndex, dirty.blockedAsWork.receiptIndex);
+    }
+    const historical = await store.createWorkOrder('room', { ...dirty, workOrderId: 'historical', archivedAt: '2026-12-10' });
+    const reconciled = await reconcileClosedHumanBoundary(store, historical);
+    assert.equal(reconciled.updatedAt, historical.updatedAt);
+    assert.equal(reconciled.pendingHumanApproval, false);
+    const revision = (await store.getWorkOrderLedgerSources(['room'])).revision;
+    assert.equal(await reconcileClosedHumanBoundary(store, historical), null, 'Even a stale patrol snapshot must not rewrite the order');
+    assert.deepEqual((await store.getWorkOrderLedgerSources(['room'])).revision, revision);
+    assert.deepEqual(await store.getWorkOrder('room', 'historical'), reconciled);
+  });
+});
+
+test('a prior release cannot close fresh approval or rejected rework after append and retry', async (t) => {
+  for (const { name, create } of STORE_FACTORIES.slice(0, 2)) await t.test(name, async () => {
+    const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
+    const store = create();
+    const headSha = 'a'.repeat(40);
+    for (const [workOrderId, replacement, priorMerge] of [
+      ['append', { appends: [{ status: 'blocked' }] }, { status: 'merged', headSha, deliveryKey: '1:0' }],
+      ['retry', { batchAttempt: 2 }, undefined],
+    ]) {
+      await store.createWorkOrder('room', { workOrderId, status: 'completed', verificationStatus: 'verified',
+        batchAttempt: 1, mergeState: priorMerge, releaseStatus: { stage: 'deployed' } });
+      await store.mutateWorkOrder('room', workOrderId, () => ({ patch: {
+        ...replacement, verificationStatus: 'rejected', headSha: '', verificationReworkPending: true,
+      } }));
+      assert.equal(classifyWorkOrder(await store.getWorkOrder('room', workOrderId)), 'in_flight');
+      await store.mutateWorkOrder('room', workOrderId, () => ({ patch: {
+        verificationStatus: 'escalated', verificationReworkPending: false,
+        pendingHumanApproval: true, verificationAlertPending: true, escalationTier: 'needs_human_decision',
+        blockedAsWork: { state: 'awaiting_human_decision' },
+      } }));
+      const current = await store.getWorkOrder('room', workOrderId);
+      assert.equal(current.pendingHumanApproval, true);
+      assert.equal(current.verificationAlertPending, true);
+      assert.equal(current.blockedAsWork.state, 'awaiting_human_decision');
+      assert.equal(classifyWorkOrder(current), 'needs_decision');
+      assert.equal(await reconcileClosedHumanBoundary(store, current), null);
+      assert.equal(current.releaseStatus.stage, 'deployed', 'keep the prior release receipt for audit');
+    }
+  });
+});
+
+test('bounded claim references and conflict fences follow committed work-order writes on both stores', async (t) => {
+  for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+    await t.test(name, async () => {
+      const store = create();
+      const roomId = 'room_claim';
+      const createdBy = { memberId: 'owner' };
+      await store.createWorkOrder(roomId, { workOrderId: 'wo_one', createdBy, status: 'queued_blocked', conflictPaths: ['api'],
+        queuedDispatchSpec: { candidateHostIds: ['one', 'two'] } });
+      await store.createWorkOrder(roomId, { workOrderId: 'wo_pin', createdBy, status: 'queued_blocked',
+        queuedDispatchSpec: { targetHostId: 'two' } });
+      assert.deepEqual(await store.listQueuedClaimRefs('one', 5), [{ roomId, workOrderId: 'wo_one', memberId: 'owner' }]);
+      assert.equal((await store.listQueuedClaimRefs('two', 1)).length, 1);
+      assert.deepEqual(await store.listClaimFences(), []);
+      await store.mutateWorkOrder(roomId, 'wo_one', () => ({ patch: {
+        dequeueLease: { token: 'test-lease', expiresAt: Date.now() + 30_000 },
+      } }));
+      assert.deepEqual((await store.listClaimFences()).map(({ workOrderId, status }) => [workOrderId, status]), [['wo_one', 'queued_blocked']]);
+      await store.mutateWorkOrder(roomId, 'wo_one', () => ({ patch: { status: 'running', dequeueLease: null } }));
+      assert.deepEqual(await store.listQueuedClaimRefs('one', 5), []);
+      assert.deepEqual((await store.listClaimFences()).map(({ workOrderId, status }) => [workOrderId, status]), [['wo_one', 'running']]);
+    });
+  }
+});
+
+test('claim fence reads skip settled history but retain unprojected active orders', async (t) => {
+  for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+    await t.test(name, async () => {
+      const store = create();
+      const roomId = 'room_history';
+      for (let i = 0; i < 520; i++) {
+        const workOrderId = `wo_closed_${i}`;
+        await store.createWorkOrder(roomId, { workOrderId, status: 'stopped', conflictPaths: ['api'] });
+        if (store.sessionsTable) {
+          const row = await store.sessionsTable.getEntity(`wo_${roomId}`, workOrderId);
+          delete row.claimFenceJson;
+          await store.sessionsTable.updateEntity(row, 'Replace');
+        }
+      }
+      await store.createWorkOrder(roomId, { workOrderId: 'wo_legacy', status: 'running', conflictPaths: ['api'] });
+      if (store.sessionsTable) {
+        const row = await store.sessionsTable.getEntity(`wo_${roomId}`, 'wo_legacy');
+        delete row.claimFenceJson;
+        await store.sessionsTable.updateEntity(row, 'Replace');
+      }
+      assert.deepEqual((await store.listClaimFences()).map(({ workOrderId }) => workOrderId), ['wo_legacy']);
+    });
+  }
+});
+
+test('Azure claim queries follow sparse continuation pages before reporting no work', async () => {
+  const store = createAzureStore();
+  await store.createWorkOrder('room', { workOrderId: 'wo_queue', status: 'queued_blocked',
+    queuedDispatchSpec: { candidateHostIds: ['worker'] }, createdBy: { memberId: 'member' } });
+  await store.createWorkOrder('room', { workOrderId: 'wo_active', status: 'running', conflictPaths: ['api'] });
+  const table = store.sessionsTable;
+  const list = table.listEntities.bind(table);
+  table.listEntities = (options) => {
+    const query = list(options);
+    return { async *byPage(pageOptions) {
+      for (let i = 0; i < 10; i++) yield Object.assign([], { continuationToken: `empty-${i}` });
+      yield* query.byPage(pageOptions);
+    } };
+  };
+  assert.deepEqual((await store.listQueuedClaimRefs('worker', 12)).map(({ workOrderId }) => workOrderId), ['wo_queue']);
+  assert.deepEqual((await store.listClaimFences()).map(({ workOrderId }) => workOrderId), ['wo_active']);
+});
+
+test('an aborted Azure continuation is not reported as an empty claim read', async () => {
+  const store = createAzureStore();
+  for (const read of [
+    (signal) => store.listQueuedClaimRefs('worker', 12, { abortSignal: signal }),
+    (signal) => store.listClaimFences({ abortSignal: signal }),
+  ]) {
+    const stop = new AbortController();
+    store.sessionsTable.listEntities = () => ({ async *byPage() {
+      yield Object.assign([], { continuationToken: 'next' });
+      stop.abort();
+    } });
+    await assert.rejects(read(stop.signal), { name: 'AbortError' });
+  }
+});
+
+test('Azure cordon and heartbeat updates preserve one another under ETag conflicts', async () => {
+  const store = createAzureStore();
+  await store.upsertHost({ hostId: 'worker', activeTurnsCount: 1 });
+  const table = store.hostsTable;
+  const update = table.updateEntity.bind(table);
+  let heartbeatRace = true;
+  let cordonRace = false;
+  table.updateEntity = async (entity, mode, opts) => {
+    if (mode === 'Replace' && heartbeatRace) {
+      heartbeatRace = false;
+      await store.setHostCordon('worker', true, 'maintenance');
+    } else if (mode === 'Merge' && cordonRace) {
+      cordonRace = false;
+      await store.upsertHost({ hostId: 'worker', activeTurnsCount: 3 });
+    }
+    return update(entity, mode, opts);
+  };
+  await store.upsertHost({ hostId: 'worker', activeTurnsCount: 2, cordoned: false });
+  const host = await store.getHost('worker');
+  assert.equal(host.activeTurnsCount, 2);
+  assert.equal(host.cordoned, true);
+  assert.equal(host.cordonedReason, 'maintenance');
+  assert.deepEqual(await store.listHosts(), [host]);
+  const { lastSeenAt, payloadJson } = await table.getEntity('host', 'worker');
+  const repeated = await store.setHostCordon('worker', true, 'maintenance');
+  assert.equal(repeated.cordonedAt, host.cordonedAt);
+  assert.equal((await table.getEntity('host', 'worker')).payloadJson, payloadJson);
+  assert.equal((await table.getEntity('host', 'worker')).lastSeenAt, lastSeenAt);
+  cordonRace = true;
+  assert.equal((await store.setHostCordon('worker', false, '')).cordoned, false);
+  assert.equal((await store.getHost('worker')).activeTurnsCount, 3);
+  assert.equal((await store.getHost('worker')).cordoned, false);
+  assert.equal(await store.setHostCordon('missing', true, ''), null);
+});
 
 test('telemetry baseline rings enforce cooldown and exact bounds on both durable store paths', async (t) => {
   const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
@@ -400,6 +694,21 @@ async function interruptedWake(t, store) {
 }
 
 for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+  test(`${name}: native compaction stats survive message paging and insert-only retries`, async () => {
+    const store = create();
+    await store.createSession({ sessionId: 'sm', memberId: 'owner', hostId: 'a', isSuperMaster: true });
+    const compactMeta = { runnerEpoch: 3, reason: 'native_sdk_compaction', native: true, count: 2, failedCount: 1,
+      preCompactionTokens: 120000, postCompactionTokens: 38000, tokensRemoved: 82000, messagesRemoved: 37 };
+    const message = { messageId: 'native-notice', role: 'system', content: 'SDK compacted' };
+    const append = (meta) => store.appendMessage('sm', { ...message, compactMeta: meta }, { insertOnly: true });
+    await append({ ...compactMeta, summary: 'not stored' });
+    await append({ ...compactMeta, count: 5 });
+    assert.deepEqual((await store.getMessage('sm', message.messageId)).compactMeta, compactMeta);
+    const page = await store.listMessagePage('sm', { limit: 5 });
+    assert.equal(page.totalCount, 1);
+    assert.deepEqual(page.messages.map((row) => row.compactMeta), [compactMeta]);
+  });
+
   test(`${name}: lease veto after packet persistence leaves the inactive wake checkpointable`, async (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const store = create();
@@ -412,7 +721,9 @@ for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
     }, { times: 1 });
     await assert.rejects(wake(() => assert.fail('the interrupted wake is already pending')), /lost its runner lease/);
     await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
-    assert.equal((await checkpoint()).status, 201);
+    const compacted = await checkpoint();
+    assert.equal(compacted.status, 201);
+    assert.deepEqual((await store.getMessage('sm', compacted.message.messageId)).compactMeta, { runnerEpoch: 2, reason: 'manual' });
     assert.equal(await store.getPendingTurn('a', pending.turnId), null);
     assert.deepEqual(await store.listQueueOutboxes('sm'), []);
     assert.equal((await store.getWorkOrder('sm', 'wake')).followupHook.wakeAttempts, 0);
@@ -562,6 +873,180 @@ test('a stale executor cannot publish a work order or release a newer claim for 
   }
 });
 
+test('fenced verifier rework distinguishes withdrawal, host delivery and stale pending reads', async (t) => {
+  const env = {
+    HUB_HOST_TOKEN: 'append-rework-host-token',
+    HUB_MEMBERS_JSON: JSON.stringify([{ memberId: 'owner', role: 'owner' }]),
+    WEB_PUBSUB_CONNECTION_STRING: 'Endpoint=https://pubsub.example.test;AccessKey=test-key',
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+    process.env[key] = value;
+  }
+  for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+    for (const mode of [
+      'withdraw and retry', 'heartbeat then withdraw', 'poll wins', 'host ACK wins CAS',
+      'receipt wins rollback', 'binding changes during poll', 'unproven ACK',
+    ]) await t.test(`${name}: ${mode}`, async (t) => {
+      const store = create();
+      resetStoreForTest(store);
+      t.after(() => resetStoreForTest());
+      const sent = [];
+      t.mock.method(globalThis, 'fetch', async (url, options) => {
+        assert.equal(new URL(url).hostname, 'pubsub.example.test');
+        sent.push(JSON.parse(options.body));
+        return { ok: true, status: 202 };
+      });
+      await store.upsertHost({ hostId: 'worker' });
+      await store.saveAgentNode({ agentId: 'worker', allowedMembers: ['owner'], tokenHash: `sha256:${sha256Hex(env.HUB_HOST_TOKEN)}` });
+      await store.createSession({ sessionId: 'room', hostId: 'lead', memberId: 'owner', isSuperMaster: true });
+      await store.createSession({ sessionId: 'exec', hostId: 'worker', memberId: 'owner', workOrderRoomId: 'room', workOrderId: 'task' });
+      const turnId = 'tr_run', appendId = 'app_run';
+      const headers = new Headers({ authorization: `Bearer ${env.HUB_HOST_TOKEN}`, 'x-hub-host-id': 'worker' });
+      const poll = async () => {
+        const response = await handleListPendingTurns({ headers });
+        assert.equal(response.status, 200);
+        return response.jsonBody.pendingTurns;
+      };
+      await store.createWorkOrder('room', {
+        workOrderId: 'task', title: 'Rework', status: 'completed', verificationStatus: 'rejected',
+        dispatchedBySuperMasterSessionId: 'room', targetHostIds: ['worker'],
+        nodes: { worker: { hostId: 'worker', execSessionId: 'exec', status: 'completed' } },
+        verificationRunId: 'run', verificationReworkRunId: 'run', verificationReworkPending: true,
+        verificationReworkAppendId: appendId, verificationReworkTurnId: turnId,
+        verificationReworkEvidence: 'Repair the result.', appends: [{ appendId: 'prior', status: 'completed' }],
+      });
+      const load = () => store.getWorkOrder('room', 'task');
+      const before = await load();
+      const rework = () => returnVerifierRework(store, before, {
+        ok: true, actorType: 'host', hostId: 'lead', dispatchSource: 'lead_auto', delegatedBySuperMaster: true,
+        member: { memberId: 'owner', role: 'owner' },
+      });
+      const enqueue = store.enqueuePendingTurn.bind(store);
+      if (mode === 'unproven ACK') {
+        await enqueue('worker', turnId, { sessionId: 'exec', turnId, payload: {} }, { dispatchLeaseSeq: 2 });
+        assert.equal(await store.ackPendingTurn('worker', turnId), true);
+        await assert.rejects(rework(), /acknowledg/i);
+        assert.equal((await load()).appends.at(-1).dispatchStatus, 'pending');
+        assert.equal(sent.filter((event) => event.turnId === turnId).length, 0);
+        return;
+      }
+
+      if (mode === 'host ACK wins CAS') {
+        const mutate = store.mutateSession.bind(store);
+        t.mock.method(store, 'mutateSession', (id, mutator, options) => mutate(id, async (current) => {
+          const change = await mutator(current);
+          if (id !== 'exec' || !current.queueActiveTurns?.[turnId] || !change?.patch?.queueActiveTurns
+            || change.patch.queueActiveTurns[turnId]) return change;
+          const ack = await handleAckPendingTurn({ headers, params: { turnId } });
+          assert.equal(ack.jsonBody.acked, true);
+          return change;
+        }, options));
+      }
+      if (mode === 'receipt wins rollback') {
+        const ack = store.ackPendingTurn.bind(store);
+        t.mock.method(store, 'ackPendingTurn', async (hostId, id, options) => {
+          const retired = await ack(hostId, id, options);
+          assert.ok(retired && options?.retireUnsent);
+          // A terminal receipt commits after pending withdrawal but before order rollback.
+          await store.appendMessage('exec', {
+            messageId: executionReceiptId(turnId, true), turnId, role: 'assistant', status: 'completed', content: 'Done.',
+          }, { insertOnly: true });
+          return retired;
+        }, { times: 1 });
+      }
+      let firstPending;
+      t.mock.method(store, 'enqueuePendingTurn', async (hostId, id, ...args) => {
+        const pending = await enqueue(hostId, id, ...args);
+        assert.equal(id, turnId);
+        firstPending = pending;
+        if (mode === 'poll wins') assert.deepEqual((await poll()).map((entry) => entry.turnId), [turnId]);
+        if (mode === 'heartbeat then withdraw') {
+          const getPending = t.mock.method(store, 'getPendingTurn');
+          await sessionQueue.recoverHostQueues(store, 'worker');
+          assert.ok(getPending.mock.calls.some(({ arguments: args }) => args[1] === turnId), 'Recovery inspected the pending append');
+          getPending.mock.restore();
+          assert.equal((await store.getSession('exec')).queueActiveTurns[turnId].deliveredAt, undefined);
+        }
+        if (mode === 'binding changes during poll') {
+          const getPending = store.getPendingTurn.bind(store);
+          const changeBinding = t.mock.method(store, 'getPendingTurn', async (...args) => {
+            const row = await getPending(...args);
+            await store.mutateWorkOrder('room', 'task', () => ({ patch: { stoppedAt: new Date().toISOString() } }));
+            return row;
+          }, { times: 1 });
+          assert.deepEqual(await poll(), []);
+          assert.equal(changeBinding.mock.callCount(), 1);
+          assert.equal(pendingTurnDigest(await getPending(hostId, id)), pendingTurnDigest(pending), 'The stale poll did not ACK the fenced row');
+          assert.equal((await store.getSession('exec')).queueActiveTurns[turnId].deliveredAt, undefined);
+          await store.mutateWorkOrder('room', 'task', () => ({ patch: { stoppedAt: '' } }));
+          assert.deepEqual((await poll()).map((entry) => entry.turnId), [turnId]);
+        }
+        await store.updateSession('exec', { workspacePath: 'revoked-workspace' });
+        return pending;
+      }, { times: 1 });
+      const retry = ['withdraw and retry', 'heartbeat then withdraw'].includes(mode);
+      if (retry) {
+        const mutate = store.mutateWorkOrder.bind(store);
+        const interrupted = new Error('Interrupted before recording the rework response');
+        t.mock.method(store, 'mutateWorkOrder', (roomId, workOrderId, mutator, options) => mutate(roomId, workOrderId, async (order) => {
+          const change = await mutator(order);
+          if (change?.patch?.verificationReworkPending === false && order.appends.length === before.appends.length) throw interrupted;
+          return change;
+        }, options));
+        await assert.rejects(rework(), interrupted);
+        assert.deepEqual({ ...await load(), updatedAt: before.updatedAt }, before);
+        assert.equal(await store.getPendingTurn('worker', turnId), null);
+        assert.equal((await store.getSession('exec')).queueActiveTurns?.[turnId], undefined);
+        assert.equal(sent.filter((event) => event.turnId === turnId).length, 0);
+        assert.equal(await enqueue('worker', turnId, firstPending.envelope, {
+          dispatchLeaseSeq: firstPending.dispatchLeaseSeq, reportAcknowledged: true,
+        }), null, 'A stale producer cannot reclaim or acknowledge a withdrawn fence');
+        await store.updateSession('exec', { workspacePath: '' });
+      }
+      const order = await rework();
+      assert.equal(order.verificationReworkPending, false);
+      assert.deepEqual(order.appends.slice(0, -1), before.appends);
+      assert.equal(order.appends.at(-1).appendId, appendId);
+      assert.equal(order.appends.at(-1).dispatchStatus, 'queued');
+      assert.equal(order.verificationStatus, 'pending_delivery');
+      const deliveries = sent.filter((event) => event.type === 'turn.start' && event.turnId === turnId);
+      const pending = await store.getPendingTurn('worker', turnId);
+      if (!retry) {
+        assert.equal(deliveries.length, 0, 'No send after poll exposure or a host ACK');
+        if (['host ACK wins CAS', 'receipt wins rollback'].includes(mode)) assert.equal(pending, null);
+        else assert.equal(pendingTurnDigest(pending), pendingTurnDigest(firstPending));
+        if (mode === 'receipt wins rollback') assert.ok(await findStoredAppendReceipt(store, order, order.appends.at(-1)));
+        else assert.ok((await store.getSession('exec')).queueActiveTurns[turnId].deliveredAt);
+      } else {
+        assert.equal(deliveries.length, 0, 'Reclaimed background dispatch is HTTP-only');
+        assert.equal(pending.envelope.payload.workOrderAppendId, appendId);
+        assert.ok(pending.dispatchLeaseSeq > firstPending.dispatchLeaseSeq);
+      }
+    });
+  }
+});
+
+test('denied append rollback releases only its matching executor in the same mutation', async () => {
+  for (const store of [new MemoryStore(), createAzureStore()]) {
+    const executor = { key: 'feature', leaseId: 'original', expiresAt: Date.now() + 60000 };
+    const reserve = (leaseId) => store.reserveWorkOrderDispatch('room', executor.key, { workOrderId: 'task', leaseId });
+    assert.ok((await reserve(executor.leaseId)).reserved);
+    await store.createWorkOrder('room', { workOrderId: 'task' });
+    await store.mutateWorkOrder('room', 'task', () => ({ patch: { appends: [{ appendId: 'repair', status: 'running' }] } }), { executor });
+    const undo = (leaseId) => store.mutateWorkOrder('room', 'task', () => ({
+      patch: { appends: [] }, releaseExecutor: { ...executor, leaseId },
+    }));
+    assert.equal((await undo('stale')).result.staleExecutor, true);
+    assert.equal((await store.getWorkOrder('room', 'task')).appends.length, 1);
+    assert.equal((await reserve('new')).reserved, false);
+    assert.deepEqual((await undo(executor.leaseId)).workOrder.appends, []);
+    assert.equal(await store.releaseWorkOrderDispatch('room', executor.key, 'task', executor.leaseId), true);
+    assert.ok((await reserve('new')).reserved);
+  }
+});
+
 for (const append of [false, true]) for (const takeoverWins of [false, true]) {
   test(`Azure ${append ? 'append' : 'creation'}: ${takeoverWins ? 'takeover' : 'publication'} wins one atomic claim`, async (t) => {
     const store = createAzureStore();
@@ -665,6 +1150,34 @@ test('an Azure room sweep losing the CAS on an expired row cannot erase its chec
   assert.deepEqual(claims.filter(Boolean), [{ cursor }]);
   assert.equal(await b.finishRoomBatchSweep(121_000, 2_001, null), false);
   assert.deepEqual(await a.claimRoomBatchSweep(122_000, 242_000), { cursor }, 'expired replacement lease retains cursor');
+});
+
+test('verification retry shares the scan fence but does not wait for or move the scan throttle', async (t) => {
+  for (const [label, grabStores] of [
+    ['memory', () => { const store = new MemoryStore(); return [store, store]; }],
+    ['Azure', () => {
+      const store = createAzureStore();
+      return [store, Object.assign(createAzureStore(), { sessionsTable: store.sessionsTable })];
+    }],
+  ]) await t.test(label, async () => {
+    const [a, b] = grabStores();
+    const cursor = { roomId: 'room', baseRetries: [{ roomId: 'room', workOrderId: 'retry' }] };
+    const options = { baseRetryOnly: true };
+    assert.equal(await a.claimRoomBatchSweep(1_000, 121_000, options), false, 'no pending retry');
+    assert.ok(await a.claimRoomBatchSweep(1_000, 121_000));
+    assert.equal(await b.claimRoomBatchSweep(2_000, 122_000, options), false, 'scan owns the lease');
+    assert.equal(await a.finishRoomBatchSweep(121_000, 61_000, cursor), true);
+    const claims = await Promise.all([a, b].map((s) => s.claimRoomBatchSweep(2_000, 122_000, options)));
+    assert.deepEqual(claims.filter(Boolean), [{ cursor, nextScanAt: 61_000 }]);
+    assert.equal(await a.claimRoomBatchSweep(61_000, 181_000), false, 'retry owns the lease');
+    const recovered = await b.claimRoomBatchSweep(122_000, 242_000, options);
+    assert.deepEqual(recovered, { cursor, nextScanAt: 61_000 }, 'expired retry leaves the checkpoint intact');
+    assert.equal(await a.finishRoomBatchSweep(122_000, 61_000, null), false);
+    const { baseRetries, ...remaining } = recovered.cursor;
+    assert.equal(await b.finishRoomBatchSweep(242_000, recovered.nextScanAt, remaining), true);
+    assert.equal(await a.claimRoomBatchSweep(123_000, 243_000, options), false, 'drained cursor has no retry');
+    assert.deepEqual(await a.claimRoomBatchSweep(123_000, 243_000), { cursor: remaining });
+  });
 });
 
 test('room sweep keyset pages agree across stores despite inserts, deletes and reordered activity', async () => {
@@ -1319,10 +1832,17 @@ test('heartbeat replays primary receipts after a crash and honors the background
         const store = create();
         const complete = await startEvidenceOrder(store, { append: true });
         const now = Date.now();
-        await store.upsertHost({ hostId: 'worker', lastSeen: new Date(now).toISOString() });
         await store.mutateWorkOrder('room', 'evidence', (order) => ({
-          patch: { appends: [{ ...order.appends[0], turnId: 't_next' }] },
+          patch: { appends: [{ ...order.appends[0], turnId: 't_next' }],
+            nodes: { worker: { ...order.nodes.worker, startedAt: new Date(now - 3600_000).toISOString() } } },
         }));
+        let seenAt = now;
+        t.mock.method(Date, 'now', () => seenAt);
+        for (const offset of [-60_000, -30_000, 0]) {
+          seenAt = now + offset;
+          await store.upsertHost({ hostId: 'worker', startedAt: new Date(now - 3600_000).toISOString(),
+            busy: false, activeTurnIds: [], activeTurnsCount: 0, queuedTurnsCount: 0 });
+        }
         await store.updateSession('execution', {
           queueActiveTurns: { original: { hostId: 'worker', createdAt: new Date(now - 3600000).toISOString() } },
           queuedTurns: [{ id: 'next', prompt: 'Run the next turn', createdBy: 'owner', createdAt: new Date(now).toISOString() }],
@@ -1633,6 +2153,7 @@ for (const { name, create } of STORE_FACTORIES) {
       capabilities: {
         unifiedPremerge: true,
         unifiedPremergeContractVersion: 1,
+        pendingTurnWakeup: true,
       },
       controlPlane: {
         autoUpdateEnabled: true,
@@ -1686,6 +2207,7 @@ for (const { name, create } of STORE_FACTORIES) {
       assert.deepEqual(record.capabilities, {
         unifiedPremerge: true,
         unifiedPremergeContractVersion: 1,
+        pendingTurnWakeup: true,
       });
       assert.equal(record.controlPlane?.canCreatePr, true);
       assert.equal(record.controlPlane?.toolchains?.gh, 'auth:cloga');
@@ -1700,6 +2222,7 @@ for (const { name, create } of STORE_FACTORIES) {
     assert.deepEqual(mergedView.capabilities, {
       unifiedPremerge: true,
       unifiedPremergeContractVersion: 1,
+      pendingTurnWakeup: true,
     });
 
     // Subsequent partial heartbeat omitting capabilities/controlPlane/workspaceTree must retain persisted fields
@@ -1718,6 +2241,7 @@ for (const { name, create } of STORE_FACTORIES) {
       assert.deepEqual(record.capabilities, {
         unifiedPremerge: true,
         unifiedPremergeContractVersion: 1,
+        pendingTurnWakeup: true,
       });
       assert.equal(record.controlPlane?.toolchains?.gh, 'auth:cloga');
       assert.equal(record.workspaceTree.length, 1);
@@ -1897,6 +2421,358 @@ for (const { name, create } of STORE_FACTORIES) {
     assert.equal(fetched.configSnapshot.projectRepo.repo, 'cloga/web-agent-hub');
     assert.equal(fetched.appends.length, 1);
     assert.equal(fetched.appends[0].appendId, 'app_1');
+  });
+
+  test(`store parity [${name}]: exhausted triage and a stalled dependency notify their owner once`, async () => {
+    const store = create();
+    const roomId = 'sm_closure';
+    const hostId = 'worker';
+    const nowMs = Date.now();
+    const repo = 'example/project';
+    const members = [{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }];
+    await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: ['owner'] });
+    await store.upsertHost({ hostId, adapterType: 'copilot-cli' });
+    await store.createSession({ sessionId: roomId, memberId: 'owner', hostId, isSuperMaster: true });
+    const scope = { createdAt: new Date(nowMs - 1000).toISOString(),
+      ownerKind: 'super_master', createdBy: { memberId: 'owner' }, targetHostIds: [hostId],
+      configSnapshot: { projectRepo: { repo } } };
+    const exhausted = { ...scope, status: 'failed',
+      verificationStatus: 'lead_triage_incomplete', triageAttempts: 2, maxTriageAttempts: 2 };
+    await store.createWorkOrder(roomId, { ...exhausted, workOrderId: 'upstream',
+      title: '[自治改派] [故障改派] Publish the continuation',
+      targetHostIds: [hostId, 'healthy-host'], triageReason: 'Generic triage reason.',
+      nodes: {
+        [hostId]: { status: 'blocked', error: `git push failed with HTTP 401 (token=synthetic-secret ${'x'.repeat(600)})` },
+        'healthy-host': { status: 'completed', resultPreview: 'Successfully verified.' },
+      } });
+    await store.createWorkOrder(roomId, { ...scope, workOrderId: 'downstream', status: 'queued_blocked',
+      dependsOn: [{ kind: 'verified', roomId, repo, workOrderId: 'upstream' }] });
+    assert.equal(classifyWorkOrder(await store.getWorkOrder(roomId, 'upstream')), 'needs_decision');
+    for (const time of [nowMs, nowMs + 60_000]) {
+      await runFactoryMetamonitor({ store, nowMs: time, members });
+      const order = await store.getWorkOrder(roomId, 'downstream');
+      assert.equal(order.status, 'queued_blocked');
+      assert.equal(order.dependencyState?.stalled, true);
+      assert.equal(order.dependencyState.stallReason, 'work_order:upstream:lead_triage_incomplete');
+      assert.equal(order.dependencyState.stalledAt, new Date(nowMs).toISOString());
+    }
+    const messages = await store.listMessages(roomId, 20);
+    const notices = messages.filter((message) => message.messageId.startsWith('m_closure_'));
+    assert.equal(notices.length, 1);
+    const [{ content, messageId }] = notices;
+    assert.match(content, /^⚠️ 自动分诊已暂停：Publish the continuation（example\/project）/);
+    assert.match(content, /worker.*git push failed with HTTP 401/);
+    assert.match(content, /token=\[redacted\]/);
+    assert.match(content, /决策收件箱/);
+    assert.match(content, /重新授权/);
+    assert.doesNotMatch(content, /lead_triage_exhausted|sm_closure\/upstream|synthetic-secret|healthy-host|Generic triage reason|x{250}/);
+    const ledger = (await store.getWorkOrder(roomId, 'upstream')).closureNotices.lead_triage_exhausted;
+    assert.deepEqual(ledger, { sessionId: roomId, deliveredAt: new Date(nowMs).toISOString() });
+    assert.equal((await store.getInsertedMessage(roomId, messageId)).content, content);
+    assert.equal((await store.listPendingTurns(hostId)).filter((turn) => turn.sessionId === roomId).length, 1);
+  });
+
+  test(`store parity [${name}]: closure notice uses the reported unblock condition and skips linked successors`, async () => {
+    const store = create();
+    const roomId = 'sm_notice_successors';
+    const nowMs = Date.now();
+    const members = [{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }];
+    await store.createSession({ sessionId: roomId, memberId: 'owner', hostId: 'worker', isSuperMaster: true });
+    const exhausted = { ownerKind: 'super_master', status: 'blocked', triageAttempts: 2,
+      verificationStatus: 'lead_triage_incomplete', targetHostIds: ['worker'], triageReason: 'Generic triage reason.',
+      nodes: { worker: { status: 'blocked', error: 'Local verification passed.',
+        resultPreview: '[WORK_ORDER_BLOCKED]\nLocal verification passed.\n'
+        + '③ 最小解除条件：重新授权 GitHub profile（HTTP 401）。' } } };
+    const replacement = { roomId, workOrderId: 'replacement' };
+    const successors = {
+      superseded: { supersededBy: replacement },
+      reserved: { continuationReservation: { replacement } },
+      followup: { followupHook: { status: 'enqueued', successorWorkOrder: replacement } },
+    };
+    for (const [workOrderId, patch] of Object.entries(successors)) {
+      await store.createWorkOrder(roomId, { workOrderId, ...exhausted, ...patch });
+    }
+    await runFactoryMetamonitor({ store, nowMs, members });
+    assert.equal((await store.listMessages(roomId, 20)).length, 0);
+    for (const workOrderId of Object.keys(successors)) {
+      assert.equal((await store.getWorkOrder(roomId, workOrderId)).closureNotices?.lead_triage_exhausted, undefined);
+    }
+    await store.createWorkOrder(roomId, { workOrderId: 'needs_help', title: 'Resume delivery', prNumber: 528,
+      ...exhausted, configSnapshot: { projectRepo: { repo: 'example/project' } } });
+    await runFactoryMetamonitor({ store, nowMs: nowMs + 60_000, members });
+    const [notice, ...rest] = await store.listMessages(roomId, 20);
+    assert.equal(rest.length, 0);
+    assert.match(notice.content, /Resume delivery（example\/project PR #528）/);
+    assert.match(notice.content, /worker.*重新授权 GitHub profile（HTTP 401）/);
+    assert.doesNotMatch(notice.content, /WORK_ORDER_BLOCKED|Local verification passed|Generic triage reason/);
+  });
+
+  test(`store parity [${name}]: group dependency stall wakes the dispatching member, not the room creator`, async (t) => {
+    const store = create();
+    const roomId = 'group_closure';
+    const memberId = 'dispatcher';
+    const hostId = 'worker';
+    const nowMs = Date.now();
+    const repo = 'example/project';
+    const members = [{ memberId, role: 'family', allowedHosts: ['*'] }, { memberId: 'creator', role: 'owner' }];
+    const previousMembers = process.env.HUB_MEMBERS_JSON;
+    process.env.HUB_MEMBERS_JSON = JSON.stringify(members);
+    t.after(() => {
+      if (previousMembers === undefined) delete process.env.HUB_MEMBERS_JSON;
+      else process.env.HUB_MEMBERS_JSON = previousMembers;
+    });
+    await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: [memberId] });
+    await store.upsertHost({ hostId, adapterType: 'copilot-cli' });
+    await store.createSession({ sessionId: roomId, memberId: 'creator', kind: 'room', participants: [hostId] });
+    await store.createSession({ sessionId: 'sm_dispatcher', memberId, hostId, isSuperMaster: true });
+    await store.createSession({ sessionId: 'sm_creator', memberId: 'creator', hostId, isSuperMaster: true });
+    const scope = { createdAt: new Date(nowMs - 1000).toISOString(),
+      createdBy: { memberId }, targetHostIds: [hostId], configSnapshot: { projectRepo: { repo } } };
+    await store.createWorkOrder(roomId, { ...scope, workOrderId: 'upstream', status: 'failed' });
+    await store.createWorkOrder(roomId, { ...scope, workOrderId: 'downstream', status: 'queued_blocked',
+      dispatchedBySuperMasterSessionId: 'sm_dispatcher', dependsOn: [{ kind: 'verified', roomId, repo, workOrderId: 'upstream' }] });
+    const first = await runFactoryMetamonitor({ store, nowMs, members });
+    assert.equal(first.sideEffectsDispatched, 1);
+    const next = await runFactoryMetamonitor({ store, nowMs: nowMs + 60_000, members });
+    assert.equal(next.sideEffectsDispatched, 0);
+    assert.equal((await store.getWorkOrder(roomId, 'downstream')).dependencyState?.stallReason, 'work_order:upstream:failed');
+    const pending = await store.listPendingTurns(hostId);
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].sessionId, 'sm_dispatcher');
+    assert.equal(pending[0].envelope.type, 'turn.start');
+    assert.match(pending[0].envelope.payload.prompt, /group_closure\/downstream/);
+    assert.deepEqual(await store.listMessages(roomId, 20), []);
+    assert.equal((await sessionQueue.filterQueuePendingTurns(store, pending, { forHostPoll: true })).length, 1);
+    await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: ['creator'] });
+    assert.deepEqual(await sessionQueue.filterQueuePendingTurns(store, pending, { forHostPoll: true }), []);
+    assert.deepEqual(await store.listPendingTurns(hostId), []);
+  });
+
+  test(`store parity [${name}]: a passive stall notice cannot swallow a wake after an uncertain enqueue`, async (t) => {
+    const store = create();
+    const memberId = 'dispatcher';
+    const hostId = 'worker';
+    const nowMs = Date.now();
+    const roomId = 'sm_dispatcher';
+    await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: [memberId] });
+    await store.upsertHost({ hostId, adapterType: 'copilot-cli' });
+    await store.createSession({ sessionId: roomId, memberId, hostId, isSuperMaster: true });
+    const scope = { createdBy: { memberId }, ownerKind: 'super_master', targetHostIds: [hostId] };
+    await store.createWorkOrder(roomId, { ...scope, workOrderId: 'upstream', status: 'failed' });
+    await store.createWorkOrder(roomId, { ...scope, workOrderId: 'downstream', status: 'queued_blocked',
+      dependsOn: [{ kind: 'verified', roomId, workOrderId: 'upstream' }],
+      closureNotices: { dependency_upstream_stalled: { sessionId: roomId, deliveredAt: new Date(nowMs - 1000).toISOString() } },
+    });
+    const enqueue = store.enqueuePendingTurn.bind(store);
+    const fault = t.mock.method(store, 'enqueuePendingTurn', async (...args) => {
+      await enqueue(...args);
+      throw new Error('Lost pending turn enqueue response');
+    });
+    const run = (time) => runFactoryMetamonitor({ store, nowMs: time, members: [{ memberId, role: 'family', allowedHosts: ['*'] }] });
+    const failed = await run(nowMs);
+    assert.ok(failed.planes.schedulerFollowup.failedItems.some((item) => item.kind === 'work_order_closure_notice_failed'));
+    assert.equal((await store.getWorkOrder(roomId, 'downstream')).closureNotices.dependency_upstream_stalled.deliveredAt, undefined);
+    assert.deepEqual((await store.getSession(roomId)).superMasterActiveTurns || {}, {});
+    const [uncertain] = await store.listPendingTurns(hostId);
+    assert.ok(uncertain);
+    assert.deepEqual(await sessionQueue.filterQueuePendingTurns(store, [uncertain]), []);
+    fault.mock.restore();
+    t.mock.method(Date, 'now', () => nowMs + 120_001);
+    await store.upsertHost({ hostId, adapterType: 'copilot-cli' });
+    await run(nowMs + 120_001);
+    const wakes = await store.listPendingTurns(hostId);
+    assert.equal(wakes.length, 1);
+    const [wake] = wakes;
+    assert.equal(wake?.envelope.type, 'turn.start');
+    assert.equal(wake.envelope.sessionId, roomId);
+    assert.equal(wake.turnId, uncertain.turnId);
+    assert.ok((await store.getSession(roomId)).superMasterActiveTurns[wake.turnId]);
+    assert.ok((await store.getWorkOrder(roomId, 'downstream')).closureNotices.dependency_upstream_stalled.deliveredAt);
+  });
+
+  test(`store parity [${name}]: a non-default triage cap survives Blob-backed inbox projection`, async () => {
+    const store = create();
+    await store.createSession({ sessionId: 'sm_blob_triage', memberId: 'owner', isSuperMaster: true });
+    for (const [id, maxTriageAttempts] of [['exhausted', 1], ['not_exhausted', 3]]) {
+      await store.createWorkOrder('sm_blob_triage', { workOrderId: id, status: 'failed',
+        verificationStatus: 'lead_triage_incomplete', triageAttempts: id === 'exhausted' ? 1 : 2, maxTriageAttempts,
+        appends: [{ appendId: 'historical', status: 'failed', content: 'x'.repeat(340_000) }] });
+      if (store instanceof AzureStorageStore) {
+        assert.ok((await store.sessionsTable.getEntity('wo_sm_blob_triage', id)).payloadBlobKey);
+      }
+    }
+    const projected = await store.listWorkOrders('sm_blob_triage', 10, { projection: 'summary' });
+    assert.equal(classifyWorkOrder(projected.find((order) => order.workOrderId === 'exhausted')), 'needs_decision');
+    assert.notEqual(classifyWorkOrder(projected.find((order) => order.workOrderId === 'not_exhausted')), 'needs_decision');
+  });
+
+  for (const mode of ['receiptless', 'native_context', 'replay_orphan', 'episode']) {
+    test(`store parity [${name}]: dependency wake lifecycle (${mode})`, async (t) => {
+      const store = create();
+      const now = Date.now();
+      t.mock.timers.enable({ apis: ['Date'], now });
+      const roomId = 'sm_dependency';
+      const hostId = 'worker';
+      const members = [{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }];
+      const previousMembers = process.env.HUB_MEMBERS_JSON;
+      process.env.HUB_MEMBERS_JSON = JSON.stringify(members);
+      t.after(() => {
+        if (previousMembers === undefined) delete process.env.HUB_MEMBERS_JSON;
+        else process.env.HUB_MEMBERS_JSON = previousMembers;
+      });
+      await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', allowedMembers: ['owner'] });
+      await store.upsertHost({ hostId, adapterType: 'copilot-cli' });
+      await store.createSession({ sessionId: roomId, memberId: 'owner', hostId, isSuperMaster: true });
+      const scope = { ownerKind: 'super_master', createdBy: { memberId: 'owner' }, targetHostIds: [hostId] };
+      const upstream = (id, status) => store.createWorkOrder(roomId, { ...scope, workOrderId: id, status });
+      const downstream = (id, blocker) => store.createWorkOrder(roomId, { ...scope, workOrderId: id, status: 'queued_blocked',
+        dependsOn: [{ kind: 'verified', roomId, workOrderId: blocker }] });
+      const sweep = (offset = 0) => runFactoryMetamonitor({ store, nowMs: now + offset, members });
+      const pending = () => store.listPendingTurns(hostId);
+      const complete = (turnId, fields = {}) => handleAppendMessage({ params: { sessionId: roomId }, json: async () => ({
+        role: 'assistant', content: 'Reviewed the dependency', turnId, ...fields,
+      }) }, { store, authenticatedHost: { hostId } });
+      const recover = (offset) => sessionQueue.recoverHostQueues(store, hostId, {
+        now: now + offset, idle: true, activeSessionIds: [], activeTurnIds: [],
+        hostStartedAt: new Date(now + 500).toISOString(), orphanIdleGraceMs: 1, orphanIdleConfirmMs: 1,
+      });
+      await upstream('first', 'failed');
+      await downstream('blocked', 'first');
+      await sweep();
+      const [wake] = await pending();
+      assert.ok(wake);
+      await store.ackPendingTurn(hostId, wake.turnId);
+      if (mode === 'receiptless') {
+        const active = () => store.getSession(roomId);
+        await recover(1000);
+        assert.ok((await active()).superMasterActiveTurns[wake.turnId], 'one absent heartbeat is not sufficient');
+        await recover(2000);
+        assert.equal((await active()).superMasterActiveTurns[wake.turnId], undefined);
+        assert.equal((await active()).queueActiveTurns[wake.turnId], undefined);
+        assert.ok(!(await store.listMessages(roomId)).some((message) => message.turnId === wake.turnId));
+        await upstream('second', 'failed');
+        await downstream('next', 'second');
+        await sweep(3000);
+        assert.match((await pending())[0]?.envelope.payload.prompt || '', /sm_dependency\/next/);
+      } else if (mode === 'native_context' || mode === 'replay_orphan') {
+        const rejected = { role: 'system', status: 'failed', failurePhase: 'native_context', zeroSideEffect: true,
+          content: 'Host-private SDK error' };
+        const replay = await complete(wake.turnId, rejected);
+        assert.equal(replay.jsonBody.nativeContextReplayed, true);
+        const [retry] = await pending();
+        assert.match(retry.turnId, /^t_native_wake_/);
+        assert.equal(retry.envelope.payload.localEditPolicy, 'orchestrate_only');
+        assert.equal((await sessionQueue.filterQueuePendingTurns(store, [retry], { forHostPoll: true })).length, 1);
+        if (mode === 'native_context') {
+          const failed = await complete(retry.turnId, rejected);
+          assert.equal(failed.jsonBody.message.hidden, true);
+          assert.doesNotMatch(failed.jsonBody.message.content, /Host-private SDK error/);
+        } else {
+          await store.ackPendingTurn(hostId, retry.turnId);
+          await store.updateSession(roomId, { queueActiveTurns: {} });
+          await recover(1000);
+          assert.ok((await store.getSession(roomId)).queueActiveTurns[retry.turnId], 'restore the split replay registration');
+          await recover(2000);
+          assert.ok(!(await store.listMessages(roomId)).some((message) => message.turnId === retry.turnId));
+        }
+        assert.deepEqual((await store.getSession(roomId)).superMasterActiveTurns, {});
+      } else {
+        assert.equal((await complete(wake.turnId)).status, 201);
+        const setStatus = (status, verificationStatus) => store.mutateWorkOrder(roomId, 'first', () => ({
+          patch: { status, verificationStatus },
+        }));
+        await setStatus('running', '');
+        await sweep(1000);
+        assert.equal((await store.getWorkOrder(roomId, 'blocked')).dependencyState.stalled, undefined);
+        await setStatus('failed', '');
+        await Promise.all([sweep(2000), sweep(2000)]);
+        const [next] = await pending();
+        assert.ok(next, 'the same blocker can stall again after a recovery');
+        assert.notEqual(next.turnId, wake.turnId);
+        assert.equal((await pending()).length, 1);
+        assert.equal((await complete(next.turnId)).status, 201);
+        await upstream('second', 'failed');
+        await store.mutateWorkOrder(roomId, 'blocked', () => ({
+          patch: { dependsOn: [{ kind: 'verified', roomId, workOrderId: 'second' }] },
+        }));
+        await sweep(3000);
+        const [changed] = await pending();
+        assert.ok(changed, 'a replacement blocker gets a fresh wake');
+        assert.notEqual(changed.turnId, next.turnId);
+      }
+      if (mode !== 'episode') {
+        if (mode === 'receiptless') {
+          const [next] = await pending();
+          assert.equal((await complete(next.turnId)).status, 201);
+        }
+        t.mock.timers.tick(300_000);
+        await store.upsertHost({ hostId, adapterType: 'copilot-cli' });
+        await store.createWorkOrder(roomId, { ...scope, workOrderId: 'ordinary_followup', status: 'completed', verificationStatus: 'verified' });
+        const { workOrder } = await registerWorkOrderFollowup(store, roomId, 'ordinary_followup', {
+          precondition: { kind: 'verified' }, nextGoal: 'Verify delivery', ownerMemberId: 'owner', ownerSuperMasterSessionId: roomId,
+        });
+        const followed = await wakeWorkOrderFollowup({
+          store, order: workOrder, authorizeRunner: async () => true, buildRunnerContext: async () => ({ member: members[0] }),
+          dispatch: require('../src/lib/sessionTurnDispatch').dispatchTurnStartReliably,
+        });
+        assert.equal(followed.followupHook.status, 'enqueued', 'a normal follow-up can run after dependency-wake recovery');
+      }
+    });
+  }
+
+  test(`store parity [${name}]: a confirmed worker restart bypasses same-runtime orphan confirmation`, async () => {
+    const store = create();
+    const now = Date.now();
+    const startedAt = new Date(now - 90_000).toISOString();
+    const hostStartedAt = new Date(now - 1000).toISOString();
+    await startEvidenceOrder(store);
+    await store.mutateWorkOrder('room', 'evidence', (order) => ({
+      patch: { nodes: { worker: { ...order.nodes.worker, startedAt } } },
+    }));
+    await store.updateSession('execution', { queueActiveTurns: { original: {
+      hostId: 'worker', createdAt: startedAt, idleObservedAt: new Date(now - 500).toISOString(),
+    } } });
+    await sessionQueue.recoverHostQueues(store, 'worker', {
+      now, idle: true, hostStartedAt, activeSessionIds: [], activeTurnIds: [], orphanIdleConfirmMs: 1,
+    });
+    const order = await store.getWorkOrder('room', 'evidence');
+    assert.equal(order.nodes.worker.status, 'failed');
+    assert.equal(isHostRestartInterruption(order), true);
+    const message = (await store.listMessages('execution')).find((item) => item.turnId === 'original');
+    assert.equal(message?.interruption?.reason, 'worker_restart');
+  });
+
+  test(`store parity [${name}]: running orphan requires three consecutive heartbeats and 180 seconds`, async (t) => {
+    const store = create();
+    const started = Date.parse('2026-12-17T08:00:00Z');
+    const startedAt = new Date(started).toISOString();
+    let now = started;
+    t.mock.method(Date, 'now', () => now);
+    await store.createSession({ sessionId: 'room', memberId: 'owner', kind: 'room' });
+    await store.createSession({ sessionId: 'execution', memberId: 'owner', hostId: 'worker',
+      workOrderId: 'order', workOrderRoomId: 'room' });
+    await store.createWorkOrder('room', { roomId: 'room', workOrderId: 'order', status: 'running',
+      targetHostIds: ['worker'], nodes: { worker: { status: 'running', turnId: 't_work', execSessionId: 'execution', startedAt } } });
+    for (const [seconds, activeTurnIds, expectLost] of [
+      [120, [], false], [150, [], false], [175, [], false], [180, ['t_work'], false],
+      [210, [], false], [240, [], false], [270, undefined, false], [300, [], false], [330, [], false], [360, [], false],
+      [420, [], false], [470, [], false], [480, [], true],
+    ]) {
+      now = started + seconds * 1000;
+      if (seconds === 300) await store.appendMessage('execution', { turnId: 't_work', role: 'system',
+        content: 'Runner activity', createdAt: new Date(now).toISOString() });
+      const host = await store.upsertHost({ hostId: 'worker', startedAt, busy: false, activeTurnsCount: 0,
+        queuedTurnsCount: activeTurnIds?.length || 0, activeTurnIds });
+      const order = await reconcileWorkOrderLiveness(store, 'room', await store.getWorkOrder('room', 'order'), now, {
+        hostMap: new Map([['worker', host]]),
+      });
+      assert.equal(order.nodes.worker.status, expectLost ? 'failed' : 'running', `heartbeat at ${seconds}s`);
+      if (expectLost) {
+        assert.equal(order.nodes.worker.failureReason, 'orphan_running_turn_lost');
+        assert.equal(isHostRestartInterruption(order), false);
+        assert.equal(isSingleHostInfraFailure(order), true);
+      }
+    }
   });
 
   test(`store parity [${name}]: workOrder round-trip preserves host-restart recovery and handback boundary fields`, async () => {

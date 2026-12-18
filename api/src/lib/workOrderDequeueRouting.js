@@ -1,9 +1,21 @@
 'use strict';
 
 const { canMemberAccessAgentNode, canMemberDispatchHost } = require('./auth');
+const { collectMachineLoads, evaluateHostSchedulability, requiredToolchainTaints } = require('./clusterModel');
 const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
 const { createHostLoadComparator, hasRepoWriteToolchains, isHostExecutionHealthy, isHostOnline, normalizeHostCapacity } = require('./hostCapacity');
 const { ROLES } = require('./protocol');
+const { COPILOT_SIGNED_OUT, copilotAuthStatus } = require('./hostCopilotAuth');
+
+function requiresRepoWrite(executionMode) {
+  return executionMode !== 'readonly' && executionMode !== 'no_tools';
+}
+
+function normalizeRequiredToolchains(raw) {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > 2 || raw.some((tool) => tool !== 'az' && tool !== 'playwright')) return null;
+  return [...new Set(raw)].sort();
+}
 
 function hasVerifiedWriteReadiness(workspace) {
   const git = workspace?.git;
@@ -29,7 +41,7 @@ function selectWorkspaceForDequeueHost(workspaceTree, repo, {
   const match = matchWorkspaceForRepo(workspaceTree, repo, { preferredWorkspaceId, hiddenWorkspaceIds });
   const candidates = match.status === 'ready' ? [match.matched]
     : match.status === 'ambiguous' ? match.candidates : [];
-  candidates.sort((a, b) => Number(hasVerifiedWriteReadiness(b)) - Number(hasVerifiedWriteReadiness(a))
+  candidates.sort((a, b) => (isWriteTask ? Number(hasVerifiedWriteReadiness(b)) - Number(hasVerifiedWriteReadiness(a)) : 0)
     || Number(b.workspaceId.startsWith('managed:')) - Number(a.workspaceId.startsWith('managed:'))
     || a.workspaceId.localeCompare(b.workspaceId));
 
@@ -45,63 +57,113 @@ function selectWorkspaceForDequeueHost(workspaceTree, repo, {
 
 function evaluateDequeueHostCandidate(hostId, {
   hostMap, nodeMap, member, roomHostIds, preferredWorkspaceId, targetRepo, isWriteTask, nowMs, mergeHost,
-  requireVerifiedWriteReadiness,
+  requireVerifiedWriteReadiness, allowMaintenance = false, machineLoads, requireAvailableCapacity = false, requiredToolchains,
 }) {
-  const reject = (reason) => ({ candidate: null, reason });
+  const reject = (reason, temporary = false) => ({ candidate: null, reason, ...(temporary ? { temporary } : {}) });
   if (roomHostIds && !roomHostIds.has(hostId)) return reject('outside_room_scope');
   const node = nodeMap.get(hostId);
   if (!canMemberAccessAgentNode(member, hostId, node)) return reject('acl_denied');
   const host = hostMap.get(hostId);
-  if (!isHostOnline(host, nowMs) || host.status === 'offline' || host.online === false) {
-    return reject('host_offline');
-  }
-
+  if (!host) return reject('host_offline');
+  const offline = !isHostOnline(host, nowMs) || host.status === 'offline' || host.online === false;
+  if (offline && !requireAvailableCapacity) return reject('host_offline');
   const merged = mergeHost(node, host);
+  const probes = merged.controlPlane?.probes;
   // The merged directory view does not retain the raw heartbeat's health field.
   const healthOptions = { requireSdk: merged.adapterType === 'copilot-cli' };
-  if (!isHostExecutionHealthy(host, healthOptions) || !isHostExecutionHealthy(merged, healthOptions)) return reject('host_unhealthy');
-  if (normalizeHostCapacity(merged).draining) return reject('host_draining');
-  const probes = merged.controlPlane?.probes;
-  if (probes?.spawnPipe?.ok === false) return reject('spawn_pipe_unhealthy');
-  if (isWriteTask && targetRepo?.repo && probes?.githubApi?.ok === false) return reject('github_api_unhealthy');
-  if (isWriteTask && targetRepo?.repo && !hasRepoWriteToolchains(merged, { requireVerified: requireVerifiedWriteReadiness })) {
+  const healthy = isHostExecutionHealthy(host, healthOptions) && isHostExecutionHealthy(merged, healthOptions);
+  const signedOut = [host, merged].some((entry) => copilotAuthStatus(entry) === 'signed_out');
+  const availability = offline ? 'host_offline' : signedOut ? COPILOT_SIGNED_OUT : !healthy ? 'host_unhealthy'
+    : normalizeHostCapacity(merged).draining ? 'host_draining'
+      : probes?.spawnPipe?.ok === false ? 'spawn_pipe_unhealthy'
+        : isWriteTask && targetRepo?.repo && probes?.githubApi?.ok === false ? 'github_api_unhealthy' : '';
+  const workspaceOptions = {
+    preferredWorkspaceId,
+    hiddenWorkspaceIds: member.role !== ROLES.OWNER ? node?.hiddenWorkspaces?.[member.memberId] : [],
+  };
+  const checkToolchains = () => {
+    const blockingTaints = requiredToolchainTaints({ ...host, ...merged }, requiredToolchains);
+    return blockingTaints.length ? { ...reject(blockingTaints[0].key), blockingTaints } : null;
+  };
+  if (availability && availability !== COPILOT_SIGNED_OUT) {
+    if (!requireAvailableCapacity) return reject(availability);
+    // An availability fault is not evidence that an unrelated workspace could run this order.
+    const { workspace, reason } = selectWorkspaceForDequeueHost(merged.workspaceTree, targetRepo?.repo, workspaceOptions);
+    if (reason) return reject(reason);
+    if (!canMemberDispatchHost(member, hostId, { workspaceId: workspace?.workspaceId || preferredWorkspaceId }, nodeMap).allowed) {
+      return reject('acl_denied');
+    }
+    return checkToolchains() || reject(availability, true);
+  }
+  if (!signedOut && isWriteTask && targetRepo?.repo && !hasRepoWriteToolchains(merged, { requireVerified: requireVerifiedWriteReadiness })) {
     return reject('toolchains_unready');
   }
 
   const { workspace, reason } = selectWorkspaceForDequeueHost(merged.workspaceTree, targetRepo?.repo, {
-    preferredWorkspaceId, isWriteTask, requireVerifiedWriteReadiness,
-    hiddenWorkspaceIds: member.role !== ROLES.OWNER ? node?.hiddenWorkspaces?.[member.memberId] : [],
+    ...workspaceOptions, isWriteTask: isWriteTask && !signedOut, requireVerifiedWriteReadiness,
   });
-  if (reason) return reject(reason);
+  if (reason) {
+    if (requireAvailableCapacity && isWriteTask) {
+      const { workspace: reported } = selectWorkspaceForDequeueHost(merged.workspaceTree, targetRepo?.repo, workspaceOptions);
+      if (reported && (reported.git?.githubProfileReady === false || reason === 'push_health_warning:github_auth_required') && canMemberDispatchHost(
+        member, hostId, { workspaceId: reported.workspaceId }, nodeMap,
+      ).allowed) return checkToolchains() || reject('auth.hub/github-degraded', true);
+    }
+    return reject(reason);
+  }
   const workspaceId = workspace?.workspaceId || preferredWorkspaceId || '';
   if (!canMemberDispatchHost(member, hostId, { workspaceId }, nodeMap).allowed) return reject('acl_denied');
-  return { candidate: { hostId, host: merged, workspace, workspaceId }, reason: '' };
+  const toolchainRejection = checkToolchains();
+  if (toolchainRejection) return toolchainRejection;
+  const { schedulable, blockingTaints, scorePenalty } = evaluateHostSchedulability({
+    ...host, ...merged, ...(signedOut ? { adapterType: 'copilot-cli', copilotAuthStatus: 'signed_out' } : {}),
+  }, {
+    nowMs, machineLoad: machineLoads?.get(host), repo: targetRepo?.repo, requirePush: isWriteTask, workspace,
+    allowCordoned: allowMaintenance, allowMemoryPressure: allowMaintenance,
+  });
+  if (!schedulable) return { ...reject(blockingTaints[0].key, true), blockingTaints };
+  // The bridge reports backlog, not a configurable slot limit. Do not jump its local queue.
+  if (requireAvailableCapacity && hasHostBacklog(host)) return reject('host_saturated', true);
+  return { candidate: { hostId, host: merged, workspace, workspaceId, scorePenalty }, reason: '' };
+}
+
+function hasHostBacklog(host) {
+  const capacity = normalizeHostCapacity(host);
+  return capacity.queuedTurnsCount > 0 || (capacity.activeTurnsCount === null && capacity.busy);
 }
 
 function selectDequeueHost({
   hostMap, nodeMap, roomSession, member, preferredHostId, preferredWorkspaceId,
-  targetRepo, isWriteTask, nowMs, mergeHost, candidateHostIds = null,
+  targetRepo, isWriteTask, nowMs, mergeHost, candidateHostIds = null, requiredToolchains,
 }) {
   const roomHostIds = roomSession?.isSuperMaster ? null : new Set(getRoomHostIds(roomSession));
   const candidateScope = candidateHostIds && new Set(candidateHostIds);
-  const evaluate = (hostId) => evaluateDequeueHostCandidate(hostId, {
-    hostMap, nodeMap, member, roomHostIds, targetRepo, isWriteTask, nowMs, mergeHost,
+  const evaluate = (hostId, allowMaintenance, machineLoads) => evaluateDequeueHostCandidate(hostId, {
+    hostMap, nodeMap, member, roomHostIds, targetRepo, isWriteTask, nowMs, mergeHost, requiredToolchains,
     requireVerifiedWriteReadiness: Boolean(candidateScope),
     preferredWorkspaceId: hostId === preferredHostId ? preferredWorkspaceId : '',
+    allowMaintenance, machineLoads, requireAvailableCapacity: Boolean(candidateScope),
   });
-  const preferred = preferredHostId && !candidateScope ? evaluate(preferredHostId) : null;
+  const preferred = preferredHostId && !candidateScope ? evaluate(preferredHostId, true) : null;
   let evaluatedCount = Number(Boolean(preferred));
   let chosen = preferred?.candidate || null;
+  const blockingTaintKeys = new Set();
+  const capacityBlockers = new Set();
   if (!chosen) {
     const candidates = [];
     const loadHosts = new Map();
+    const machineLoads = collectMachineLoads([...hostMap].filter(([hostId]) => candidateScope
+      || canMemberAccessAgentNode(member, hostId, nodeMap.get(hostId))).map(([, heartbeat]) => heartbeat), nowMs);
     for (const hostId of roomHostIds || hostMap.keys()) {
       const heartbeat = hostMap.get(hostId);
       const alreadyEvaluated = preferred && hostId === preferredHostId;
       const eligibleForEvaluation = !candidateScope || candidateScope.has(hostId);
-      const { candidate } = alreadyEvaluated ? preferred : eligibleForEvaluation ? evaluate(hostId) : {};
+      const { candidate, blockingTaints, temporary, reason } = alreadyEvaluated ? preferred
+        : eligibleForEvaluation ? evaluate(hostId, false, machineLoads) : {};
       if (eligibleForEvaluation && !alreadyEvaluated) evaluatedCount++;
       if (candidate) candidates.push(candidate);
+      for (const { key } of blockingTaints || []) blockingTaintKeys.add(key);
+      if (temporary) capacityBlockers.add(reason);
       if (candidate || (isHostOnline(heartbeat, nowMs) && heartbeat.status !== 'offline' && heartbeat.online !== false
         && canMemberAccessAgentNode(member, hostId, nodeMap.get(hostId)))) {
         loadHosts.set(hostId, candidate ? { ...heartbeat, ...candidate.host } : heartbeat);
@@ -110,10 +172,12 @@ function selectDequeueHost({
     const byLoad = createHostLoadComparator(loadHosts.values(), nowMs);
     const preferredAdapter = nodeMap.get(preferredHostId)?.adapterType || hostMap.get(preferredHostId)?.adapterType;
     const adapterRank = ({ host }) => Number(host.adapterType === (preferredAdapter || 'copilot-cli'));
-    const loadRank = (a, b) => byLoad(loadHosts.get(a.hostId), loadHosts.get(b.hostId));
-    candidates.sort((a, b) => Number(hasVerifiedWriteReadiness(b.workspace)) - Number(hasVerifiedWriteReadiness(a.workspace))
-      || (candidateScope ? loadRank(a, b) || adapterRank(b) - adapterRank(a)
-        : adapterRank(b) - adapterRank(a) || loadRank(a, b))
+    const priorityRank = (a, b) => (isWriteTask ? Number(hasVerifiedWriteReadiness(b.workspace)) - Number(hasVerifiedWriteReadiness(a.workspace)) : 0)
+      || a.scorePenalty - b.scorePenalty;
+    const loadRank = (a, b, priority) => byLoad(loadHosts.get(a.hostId), loadHosts.get(b.hostId), priority);
+    candidates.sort((a, b) => (candidateScope
+      ? loadRank(a, b, () => priorityRank(a, b)) || adapterRank(b) - adapterRank(a)
+      : priorityRank(a, b) || adapterRank(b) - adapterRank(a) || loadRank(a, b))
       || a.hostId.localeCompare(b.hostId));
     chosen = candidates[0] || null;
   }
@@ -122,8 +186,11 @@ function selectDequeueHost({
     rerouted: Boolean(chosen && chosen.hostId !== preferredHostId),
     preferredHostId,
     preferredRejectionReason: preferred?.reason || '',
+    blockingTaintKeys: [...blockingTaintKeys].sort(),
+    capacityBlockers: [...capacityBlockers].sort(),
     evaluatedCount,
   };
 }
 
-module.exports = { evaluateDequeueHostCandidate, selectDequeueHost, selectWorkspaceForDequeueHost };
+module.exports = { evaluateDequeueHostCandidate, selectDequeueHost, selectWorkspaceForDequeueHost, hasHostBacklog,
+  normalizeRequiredToolchains, requiresRepoWrite };

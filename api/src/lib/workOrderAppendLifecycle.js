@@ -3,12 +3,20 @@
 const { createHash } = require('node:crypto');
 const { EVENT_TYPES } = require('./protocol');
 const { deliveryAppends, deriveWorkOrderStatus, detectBlockedWorkOrderReply, isUnifiedPremergeOrder } = require('./workOrders');
+const { deliveryKey } = require('./workOrderMergeState');
 const { classifyTrustedDeliveryState, isTrustedInFlightWaitPayload } = require('./criticAcceptance');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, isTerminalExecutionReceipt } = require('./workOrderDeliveryEvidence');
 
 const isActiveAppend = (append) => ['queued', 'running'].includes(append?.status);
 const isStoppedWorkOrder = (order) => order.stoppedAt || order.status === 'stopped'
   || order.verificationStatus === 'stopped' || order.supersededBy;
+
+const isFencedAppendPending = (pending) => pending?.dispatchLeaseSeq > 0 && Boolean(pending.envelope?.payload?.workOrderAppendId);
+const appendDispatchLeaseSeq = (append) => append?.dispatchLeaseSeq || 1;
+
+function matchesAppendRegistration(active, hostId, dispatchLeaseSeq) {
+  return active?.hostId === hostId && (active.workOrderAppendLeaseSeq || 1) === dispatchLeaseSeq;
+}
 
 function appendTarget(order, append) {
   const hostId = append.targetHostId || (order.targetHostIds || Object.keys(order.nodes || {}))[0];
@@ -211,10 +219,6 @@ function verifiedDelivery(order) {
   };
 }
 
-function deliveryKey(order) {
-  return `${Number(order.batchAttempt || 1)}:${deliveryAppends(order.appends).length}`;
-}
-
 function settleAppend(order, targetAppend, message, hostId, sessionId, rawReceipt = message) {
   if (!isActiveAppend(targetAppend) || findBoundAppend(order, hostId, sessionId, rawReceipt.turnId) !== targetAppend
     || !matchesExecutionReceipt(rawReceipt, order, sessionId, targetAppend.turnId)) return { abort: true };
@@ -299,7 +303,9 @@ function settleAppend(order, targetAppend, message, hostId, sessionId, rawReceip
 }
 
 module.exports = {
-  appendTarget, findBoundAppend, findStoredAppendReceipt, isActiveAppend,
+  findBoundMainNode,
+  appendDispatchLeaseSeq, appendTarget, findBoundAppend, findStoredAppendReceipt,
+  isActiveAppend, isFencedAppendPending, matchesAppendRegistration,
   bindWorkOrderTurn, executionReceiptId, getMainReceipt, isStoppedWorkOrder, persistExecutionReceipt,
   promoteQueuedAppend, reserveAppendRecovery,
   settleAppend, verifiedDelivery, workOrderTurnFields,

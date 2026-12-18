@@ -566,7 +566,7 @@ function compactReasoningTelemetryForDreaming(summary) {
   if (!summary || !summary.sampleCount) return null;
   return {
     n: summary.sampleCount,
-    tiers: summary.tierCounts,
+    tiers: Object.fromEntries(Object.entries(summary.tierCounts).filter(([, count]) => count > 0)),
     ttftP50: summary.ttftMs?.p50 ?? null,
     durP95: summary.durationMs?.p95 ?? null,
     under: summary.underProvisionedRate,

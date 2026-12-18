@@ -2,7 +2,8 @@
 
 const { randomUUID } = require('node:crypto');
 const { loadMembers } = require('./auth');
-const { runFactoryMetamonitor } = require('./factoryMetamonitor');
+const { FLEET_HEALTH_REPORT, runFactoryMetamonitor } = require('./factoryMetamonitor');
+const { persistFleetObservations, remediateFleetDefects } = require('./fleetHealth');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const throughputWake = require('./superMasterThroughputWake');
 
@@ -11,7 +12,7 @@ const FACTORY_TICK_KEY = '!factory-metamonitor:tick';
 const FACTORY_TICK_LEASE_MS = 30_000;
 
 async function runFactoryMetamonitorTick({
-  store, nowMs = Date.now(), env = process.env, intervalMs = FACTORY_HEARTBEAT_INTERVAL_MS,
+  store, nowMs = Date.now(), env = process.env, intervalMs = FACTORY_HEARTBEAT_INTERVAL_MS, dispatchFleetUpdate,
 } = {}) {
   const slot = await store.getProtocolProbe(FACTORY_TICK_KEY);
   const previous = slot?.value;
@@ -34,7 +35,7 @@ async function runFactoryMetamonitorTick({
   };
   try {
     members = loadMembers(env);
-    result = await runFactoryMetamonitor({ store, nowMs, env, members, persist: true, intervalMs });
+    result = await runFactoryMetamonitor({ store, nowMs, env, members, persist: true, intervalMs, observeFleet: true });
     signal?.throwIfAborted();
     if (!result.persisted) throw new Error(result.persistError || 'Factory metamonitor did not persist its check.');
   } catch (error) {
@@ -55,7 +56,23 @@ async function runFactoryMetamonitorTick({
     await throughputWake.wakeSuperMasterOnStall({ store, member: owners[0], source: 'factory_metamonitor', findings, nowMs })
       .catch((error) => console.warn('[factory-metamonitor] Throughput wake failed after health check persisted.', error.name));
   }
-  return { ...result, nextAtMs: nowMs + intervalMs };
+  let fleetRemediation = { modelCalls: 0, dispatched: 0 };
+  const { [FLEET_HEALTH_REPORT]: fleetReport, ...snapshot } = result;
+  if (fleetReport && result.planes.fleetHealth.state !== 'paused') {
+    try {
+      await persistFleetObservations({ store, report: fleetReport });
+      if (owners.length === 1) {
+        fleetRemediation = await remediateFleetDefects({
+          store, owner: owners[0], report: fleetReport, nowMs, env, dispatch: dispatchFleetUpdate,
+        });
+      }
+    } catch (error) {
+      console.warn('[fleet-health] Maintenance stopped after the health snapshot persisted.', error.name);
+      fleetRemediation.reason = 'maintenance_failed';
+    }
+  }
+  return { ...snapshot, fleetRemediation, sideEffectsDispatched: snapshot.sideEffectsDispatched + fleetRemediation.dispatched,
+    readOnly: snapshot.readOnly && fleetRemediation.dispatched === 0, nextAtMs: nowMs + intervalMs };
 }
 
 module.exports = { FACTORY_HEARTBEAT_INTERVAL_MS, FACTORY_TICK_LEASE_MS, runFactoryMetamonitorTick };

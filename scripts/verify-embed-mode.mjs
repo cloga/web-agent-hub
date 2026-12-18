@@ -1,5 +1,9 @@
+import { readFileSync } from 'node:fs';
+
 // Exercise the real main engine at an embed URL, never a parallel chat fixture.
-export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timelineJs) {
+export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timelineJs, brandingJs) {
+  const composerMenusJs = readFileSync(new URL('../web/composer-menus.js', import.meta.url), 'utf8');
+  const directHistoryJs = readFileSync(new URL('../web/direct-history.js', import.meta.url), 'utf8');
   const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
   const source = appJs.replaceAll(boot, `window.embedFixture = {
     state, embedState, bootstrapEmbed, loadHosts, selectSession, createNewSession,
@@ -74,7 +78,7 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
             }));
             payload = { error: 'Config refresh failed' }; status = 503;
           } else if (!authenticated) { payload = { error: 'Unauthorized' }; status = 401; }
-          else payload = { member, agents: [host], sessions,
+          else payload = { member, agents: [host], sessions, branding: { brand: { en: 'Embed brand', zh: 'Embed brand' } },
             site: { siteId: 'alpha', title: 'Alpha', repo: 'example-owner/alpha',
               repoDisplay: 'example-owner/alpha', allowedOrigins: [location.origin], defaultHostId: host.hostId },
           };
@@ -103,8 +107,11 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
       };
       win.alert = (message) => { throw new Error(message); };
       win.eval(${JSON.stringify(i18nJs)});
+      win.eval(${JSON.stringify(brandingJs)});
       win.eval(${JSON.stringify(queueJs)});
       win.eval(${JSON.stringify(timelineJs)});
+      win.eval(${JSON.stringify(composerMenusJs)});
+      win.eval(${JSON.stringify(directHistoryJs)});
       win.eval(${JSON.stringify(source)});
       const f = win.embedFixture;
       authenticated = false;
@@ -119,6 +126,7 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
       check(!notifications.includes('wah:ready') && !f.embedState.ready, 'partial bootstrap and hello never announce ready');
       failConfigAt = -1;
       await f.bootstrapEmbed();
+      check(doc.title.startsWith('Embed brand'), 'brand is inherited from the authenticated embed config');
       check(doc.body.classList.contains('embed-mode'), 'embed URL activates shared engine');
       check(!doc.getElementById('sidebar').classList.contains('open'), 'sidebar starts closed');
       check(doc.querySelectorAll('.room-list .tree-session-row').length === 1, 'project room uses main sidebar');

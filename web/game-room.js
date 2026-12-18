@@ -97,7 +97,6 @@
       els,
       api,
       clearPendingReplyTo,
-      currentFavorites,
       embedMode,
       renderSessions,
       syncGameQuery = defaultSyncGameQuery,
@@ -505,7 +504,6 @@
     }
 
     function enterGameRoomChrome(titleText, subtitleText = 'Agent 游戏房 · 谁是卧底') {
-      if (!embedMode) currentFavorites().openIntent = null;
       if (els.chatTitle && titleText) els.chatTitle.textContent = titleText;
       if (els.hostStatusDot) els.hostStatusDot.className = 'status-dot online';
       if (els.hostStatusText) els.hostStatusText.textContent = subtitleText;

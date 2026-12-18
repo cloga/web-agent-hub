@@ -1,13 +1,16 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { loadMembers } = require('./auth');
+const { loadMembers, canMemberAccessSession } = require('./auth');
+const { readFleetHealth } = require('./fleetHealth');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const { redact, recordAnomaly } = require('./anomalyInbox');
 const { hasLiveWork, hasPendingMergeReceipt, isInternalWorkOrder } = require('./workOrderInbox');
 const { normalizeRepo } = require('./githubAuth');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const { boundWorkOrderPr } = require('./workOrderDeliveryEvidence');
+const { ledgerExcerpt } = require('./workOrderLedgerEvidence');
+const { workOrderGitProvider } = require('./workOrderGitProvider');
 const { isExternallyMergedDelivery } = require('./workOrderMergeState');
 const { deliveryAppends, isReadOnlyWorkOrder, PREMERGE_REPO_UNCONFIGURED, VERIFICATION_STRATEGIES } = require('./workOrders');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
@@ -17,6 +20,10 @@ const {
   LEAD_TRIAGE_INCOMPLETE,
   TRIAGE_DEADLINE_MS,
   triageWakeOrdinal,
+  hasExhaustedLeadTriage,
+  leadTriageFailureDetails,
+  resolveLeadTriageParent,
+  canAccessLeadTriage,
   needsLeadTriageHandback,
   isLeadTriageHandbackRetryDue,
 } = require('./leadTriage');
@@ -36,18 +43,79 @@ const {
 const { serialDeliveryParts } = require('./workOrderSerialVerification');
 const {
   DEAD_PREREQUISITE_AGE_MS, createDependencyPrReader, createWorkOrderDependencyContext, evaluateWorkOrderDependencies, pathsOverlap,
-  isQueuedHostWait, persistQueuedDependencyEvaluation,
+  dependencyStallFields, isQueuedHostWait, persistQueuedDependencyEvaluation,
 } = require('./workOrderDependencies');
 const { matchesDependencyScope } = require('./workOrderLineage');
+const { canAccessWorkOrderTargets } = require('./workOrderContinuation');
+const { isInteractiveSuperMasterSession } = require('./superMaster');
+const { DEPENDENCY_STALL_WAKE, hasStalledDependency, currentDependencyStallNotice,
+  recordDependencyStallWake } = require('./workOrderDependencyWake');
+const { buildEnvelope, EVENT_TYPES, sessionGroup } = require('./protocol');
 
 const MAX_DEPENDENCY_RECOVERIES = 8;
 const MAX_DEAD_PREREQUISITE_PR_READS = 8;
+
+function formatLeadTriageClosureNotice(order) {
+  const title = ledgerExcerpt(String(order.title || '').replace(/^(?:\s*\[(?:自治改派|故障改派)\]\s*)+/, ''), 160) || '工单';
+  const pr = boundWorkOrderPr(order);
+  const repo = ledgerExcerpt(pr?.repo || workOrderGitProvider(order).repo, 160);
+  const anchor = [repo, pr && `PR #${pr.prNumber}`].filter(Boolean).join(' ');
+  const { summary, githubAuth } = leadTriageFailureDetails(order);
+  return [
+    `⚠️ 自动分诊已暂停：${title}${anchor ? `（${anchor}）` : ''}`,
+    summary || '自动分诊次数已用尽，未记录具体失败原因。',
+    githubAuth ? '请在决策收件箱核对工单，重新授权受影响节点的 GitHub profile，或人工改派。'
+      : '请在决策收件箱核对工单和节点报错，处理阻塞或人工改派。',
+  ].join('\n');
+}
+
+async function recordClosureNotice(store, order, member, nowMs, { kind, eligible, formatContent }, budget) {
+  if (!member || order.closureNotices?.[kind]?.deliveredAt) return;
+  const parent = await resolveLeadTriageParent(store, order);
+  if (!parent || parent.memberId !== member.memberId || !isInteractiveSuperMasterSession(parent)) return;
+  const nodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
+  if (!await canAccessLeadTriage(store, member, parent, order, nodes)) return;
+  const { roomId, workOrderId } = order;
+  const claim = await store.mutateWorkOrder(roomId, workOrderId, (current) => {
+    const prior = current.closureNotices?.[kind];
+    if (!eligible(current) || prior?.deliveredAt || prior?.leaseUntil > nowMs
+      || current.dispatchedBySuperMasterSessionId !== order.dispatchedBySuperMasterSessionId) return { abort: true };
+    const next = { sessionId: parent.sessionId, leaseUntil: nowMs + 120_000,
+      ...(prior?.sessionId !== parent.sessionId && prior?.sessionId ? { previousSessionId: prior.sessionId } : {}) };
+    return { patch: { closureNotices: { ...current.closureNotices, [kind]: next } }, result: next };
+  });
+  if (!claim.result) return;
+  budget.claimed();
+  const { sessionId, previousSessionId, leaseUntil } = claim.result;
+  const messageId = `m_closure_${hashId([kind, roomId, workOrderId])}`;
+  const previouslyDelivered = previousSessionId && await store.getInsertedMessage(previousSessionId, messageId);
+  if (!previouslyDelivered && !await store.getInsertedMessage(sessionId, messageId)) {
+    const current = await store.getWorkOrder(roomId, workOrderId);
+    const owner = current && await resolveLeadTriageParent(store, current);
+    if (!eligible(current) || owner?.sessionId !== sessionId || current.closureNotices?.[kind]?.leaseUntil !== leaseUntil
+      || !await canAccessLeadTriage(store, member, owner, current, nodes)) return;
+    const message = await store.appendMessage(sessionId, { messageId, role: 'system', senderType: 'system',
+      content: formatContent(current) }, { insertOnly: true });
+    await require('./webPubSub').sendToGroup({
+      group: sessionGroup(sessionId),
+      message: buildEnvelope(EVENT_TYPES.MESSAGE_CREATED, { message }, { sessionId }),
+    }).catch((error) => console.warn('[work-order.closure] Notice stored; realtime delivery unavailable.', kind, error?.message));
+  }
+  await store.mutateWorkOrder(roomId, workOrderId, (current) => {
+    const notice = current.closureNotices?.[kind];
+    return notice?.leaseUntil === leaseUntil && notice.sessionId === sessionId
+      ? { patch: { closureNotices: { ...current.closureNotices, [kind]: {
+        sessionId: previouslyDelivered ? previousSessionId : sessionId, deliveredAt: new Date(nowMs).toISOString(),
+      } } } } : { abort: true };
+  });
+}
 
 const CONTROL_PLANES = Object.freeze([
   'roomBatchSweep',
   'schedulerFollowup',
   'verification',
   'cadence',
+  'fleetHealth',
 ]);
 
 const PLANE_STATES = Object.freeze({
@@ -76,6 +144,7 @@ const MAX_EVIDENCE_ITEMS = 8;
 const MAX_VERIFIED_PR_READS = 8;
 const MAX_PERSISTED_STALL_KEYS = 256;
 const VERIFIED_MERGE_SCAN = Symbol('verifiedMergeScan');
+const FLEET_HEALTH_REPORT = Symbol('fleetHealthReport');
 
 const P0_DETECTION_SLA_MS = 5 * 60_000;
 const P0_FIRST_ACTION_SLA_MS = 15 * 60_000;
@@ -131,6 +200,11 @@ const BOUNDED_NEXT_ACTIONS = Object.freeze({
     missed_trigger: 'audit_cadence_timer_and_authoritative_session',
     failed: 'inspect_expired_cadence_lease_and_reservations',
     unreadable: 'verify_cadence_session_read_access',
+    paused: 'confirm_intentional_pause_or_resume',
+  }),
+  fleetHealth: Object.freeze({
+    failed: 'inspect_fleet_execution_capacity',
+    unreadable: 'verify_fleet_telemetry_store_read_access',
     paused: 'confirm_intentional_pause_or_resume',
   }),
 });
@@ -696,7 +770,7 @@ async function checkVerifiedMergeCandidates(candidates, { signal, env, concurren
 
 async function evaluateSchedulerFollowupPlane({
   orders, ordersByRoom, readError, nowMs, pausedPlanes, planeHeartbeat, thresholds, readSignal, env, priorScan,
-  store, sessionById, dependencyRepair,
+  store, sessionById, dependencyRepair, members,
 }) {
   const expectedIntervalMs = thresholds.roomSweepIntervalMs;
   const stallMs = thresholds.schedulerStallMs;
@@ -758,6 +832,47 @@ async function evaluateSchedulerFollowupPlane({
   const verifiedMergeCandidates = [];
   const stalledHandbacks = [];
   const failedItems = [];
+  const noticeBudget = {
+    wrote: () => { dependencyRepair.businessWrites = true; },
+    claimed: () => { dependencyRepair.noticesRemaining--; dependencyRepair.businessWrites = true; },
+    enqueued: () => { dependencyRepair.wakesEnqueued++; },
+  };
+  let nodes;
+  const mayPersistDependency = async (order) => {
+    const room = sessionById.get(order.roomId);
+    const ownerId = order.createdBy?.memberId;
+    if (!ownerId || !room) return false;
+    if (ownerId === room.memberId) return true;
+    const member = members.find((candidate) => candidate.memberId === ownerId);
+    if (!member || room.kind !== 'room') return false;
+    nodes ??= new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
+    return canMemberAccessSession(member, room, nodes.get(room.hostId), nodes)
+      && await canAccessWorkOrderTargets(store, member, order, nodes);
+  };
+  const notify = async (order, spec) => {
+    const isDependencyWake = spec.kind === DEPENDENCY_STALL_WAKE;
+    const prior = isDependencyWake ? currentDependencyStallNotice(order) : order.closureNotices?.[spec.kind];
+    if (!(dependencyRepair?.noticesRemaining > 0) || prior?.deliveredAt) return;
+    const ownerId = order.createdBy?.memberId || sessionById.get(order.roomId)?.memberId;
+    const member = members.find((candidate) => candidate.memberId === ownerId);
+    if (!member) return;
+    try {
+      roomSweepSignal()?.throwIfAborted();
+      if (isDependencyWake) {
+        const fallback = resolveAuthoritativeSuperMasterSession([...sessionById.values()].filter(isInteractiveSuperMasterSession), ownerId);
+        await recordDependencyStallWake(store, order, member, fallback, nowMs, noticeBudget);
+      } else {
+        await recordClosureNotice(store, order, member, nowMs, spec, noticeBudget);
+      }
+    } catch (error) {
+      dependencyRepair.noticeFailures.set(JSON.stringify([order.roomId, order.workOrderId, spec.kind]), {
+        kind: 'work_order_closure_notice_failed', roomId: order.roomId, workOrderId: order.workOrderId,
+        reason: redact(error?.message || String(error), 160) });
+    }
+  };
+  const isExhausted = (order) => hasExhaustedLeadTriage(order) && !isSupersededOrClosedOrder(order)
+    && !hasLiveWork(order) && !order.continuationReservation && !order.followupHook?.successorWorkOrder;
+  const stalledDependencyNotice = { kind: DEPENDENCY_STALL_WAKE };
 
   // Mirror roomBatchReconciler's batchScopeKeyOf grouping so multi-order coalesced buckets use the 30m cooldown.
   const followupScopeCounts = new Map();
@@ -773,7 +888,13 @@ async function evaluateSchedulerFollowupPlane({
   const offset = Math.floor(nowMs / METAMONITOR_INTERVAL_MS) % (orders.length || 1);
   for (let cursor = 0; cursor < orders.length; cursor++) {
     const order = orders[(cursor + offset) % orders.length];
-    if (!order || isInternalWorkOrder(order) || isSupersededOrClosedOrder(order)) continue;
+    if (!order || isInternalWorkOrder(order)) continue;
+    if (isSupersededOrClosedOrder(order)) {
+      if (hasStalledDependency(order)) await notify(order, stalledDependencyNotice);
+      continue;
+    }
+    if (isExhausted(order)) await notify(order, { kind: 'lead_triage_exhausted', eligible: isExhausted,
+      formatContent: formatLeadTriageClosureNotice });
     const roomOrders = ordersByRoom.get(order.roomId) || [order];
     const mergeCandidate = verifiedMergeCandidate(order, mergeOrders, nowMs);
     if (mergeCandidate) verifiedMergeCandidates.push(mergeCandidate);
@@ -797,23 +918,29 @@ async function evaluateSchedulerFollowupPlane({
       }
       const context = dependencyContexts.get(order.roomId);
       let depEval;
+      let current = order;
       try {
         depEval = await evaluateWorkOrderDependencies(order, {
           context, nowMs, monitor: true, prReader: readStalePr,
         });
         const recoverable = depEval.stallEvidence.recoverable;
-        if (recoverable.length && dependencyRepair?.remaining > 0
-          && order.createdBy?.memberId && order.createdBy.memberId === sessionById.get(order.roomId)?.memberId) {
+        if (dependencyRepair?.remaining > 0 && await mayPersistDependency(order)) {
           roomSweepSignal()?.throwIfAborted();
-          const { workOrder: updated } = await persistQueuedDependencyEvaluation(store, order, depEval, { nowMs, recoverable });
+          const { workOrder: updated, queueChanged } = await persistQueuedDependencyEvaluation(store, order, depEval, {
+            nowMs, recoverable: recoverable.length ? recoverable : null, monitorStallOnly: !recoverable.length,
+          });
+          if (queueChanged) current = null;
           if (updated) {
+            current = updated;
             dependencyRepair.remaining--;
-            dependencyRecoveries.push({
+            dependencyRepair.businessWrites = true;
+            if (recoverable.length) dependencyRecoveries.push({
               roomId: updated.roomId, workOrderId: updated.workOrderId, ...updated.dependencyRecovery,
             });
           }
         }
       } catch (error) {
+        current = null;
         failedItems.push({
           kind: 'queued_dependency_reconciliation_failed', roomId: order.roomId, workOrderId: order.workOrderId,
           reason: redact(error?.message || String(error), 160),
@@ -826,6 +953,12 @@ async function evaluateSchedulerFollowupPlane({
       const promotionStallMs = followedReplacement ? Math.max(stallMs, DEAD_PREREQUISITE_AGE_MS) : stallMs;
       const deadPrerequisites = depEval?.stallEvidence.deadPrerequisites || [];
       const recovered = dependencyRecoveries.some((item) => item.roomId === order.roomId && item.workOrderId === order.workOrderId);
+      if (depEval?.stallReason && hasStalledDependency(current)
+        && (current !== order || current.dependencyState.stallEpisodeId === dependencyStallFields(
+          current.dependencyState, depEval, current.dependencyState.stalledAt,
+        ).stallEpisodeId)) {
+        await notify(current, stalledDependencyNotice);
+      }
       if (deadPrerequisites.length) {
         stalledQueuedBlocked.push({
           roomId: order.roomId, workOrderId: order.workOrderId, reason: 'queued_blocked_dead_prereq',
@@ -1002,6 +1135,7 @@ async function evaluateSchedulerFollowupPlane({
   });
   const hbOverride = evaluateExplicitHeartbeat('schedulerFollowup', planeHeartbeat, nowMs, expectedIntervalMs, stallMs);
   const lastSuccessAt = isoOrNull(latestSuccessMs);
+  const reconciliationFailures = failedItems.concat([...(dependencyRepair?.noticeFailures?.values() || [])]);
   const summary = {
     ...base,
     [VERIFIED_MERGE_SCAN]: scan,
@@ -1013,17 +1147,17 @@ async function evaluateSchedulerFollowupPlane({
     stalledVerifiedMerges: stalledVerifiedMerges.slice(0, MAX_EVIDENCE_ITEMS),
     verifiedMergeChecks,
     stalledHandbacks: stalledHandbacks.slice(0, MAX_EVIDENCE_ITEMS),
-    failedItems: failedItems.slice(0, MAX_EVIDENCE_ITEMS),
+    failedItems: reconciliationFailures.slice(0, MAX_EVIDENCE_ITEMS),
   };
 
   if (hbOverride?.state === PLANE_STATES.UNREADABLE || hbOverride?.state === PLANE_STATES.FAILED) {
     return { ...summary, state: hbOverride.state, reason: hbOverride.reason };
   }
-  if (failedItems.length > 0) {
+  if (reconciliationFailures.length > 0) {
     return {
       ...summary,
       state: PLANE_STATES.FAILED,
-      reason: `schedulerFollowup detected ${failedItems.length} exhausted recovery/reconciliation item(s).`,
+      reason: `schedulerFollowup detected ${reconciliationFailures.length} exhausted recovery/reconciliation item(s).`,
     };
   }
   const totalStalled = stalledQueuedBlocked.length + stalledFollowups.length
@@ -1605,7 +1739,7 @@ async function mapWithConcurrency(items, concurrency, mapper) {
 }
 
 /**
- * Pure read-only evaluation of all four control planes from independent read paths.
+ * Pure read-only evaluation of the control planes from independent read paths.
  * Guarantees: zero store writes, zero model calls, zero publish/merge/dispatch side effects.
  */
 async function evaluateFactoryHealth(options = {}) {
@@ -1621,10 +1755,13 @@ async function evaluateFactorySnapshot({
   planeHeartbeats = null,
   thresholds: thresholdOverrides = null,
   existingState = null,
+  observeFleet = false,
 }, dependencyRepair = null) {
   if (!Number.isFinite(nowMs)) throw new Error('nowMs must be finite.');
   const thresholds = { ...DEFAULT_THRESHOLDS, ...(thresholdOverrides || {}) };
   const resolvedMembers = Array.isArray(members) && members.length > 0 ? members : loadMembers(env);
+  const owners = resolvedMembers.filter((member) => member.role === 'owner');
+  const fleetRead = readFleetHealth({ store, nowMs, env, owner: owners.length === 1 ? owners[0] : null, observe: observeFleet });
   const readSignal = roomSweepSignal(AbortSignal.timeout(Math.max(1_000, Number(thresholds.readTimeoutMs) || 8_000)));
 
   const controlSlot = await readControlSlot(store);
@@ -1699,7 +1836,7 @@ async function evaluateFactorySnapshot({
     anomalies = [];
   }
 
-  const [roomBatchSweep, schedulerFollowup] = await Promise.all([
+  const [roomBatchSweep, schedulerFollowup, fleetReport] = await Promise.all([
     evaluateRoomBatchSweepPlane({
       store, nowMs, anomalies, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.roomBatchSweep, thresholds,
     }),
@@ -1707,8 +1844,9 @@ async function evaluateFactorySnapshot({
       orders, ordersByRoom, readError: ordersReadError, nowMs, pausedPlanes: pausedSet,
       planeHeartbeat: mergedHeartbeats.schedulerFollowup, thresholds, readSignal, env,
       priorScan: persistedState?.verifiedMergeScan,
-      store, sessionById, dependencyRepair,
+      store, sessionById, dependencyRepair, members: resolvedMembers,
     }),
+    fleetRead,
   ]);
   const verification = evaluateVerificationPlane({
     orders, readError: ordersReadError, nowMs, anomalies, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.verification, thresholds,
@@ -1717,7 +1855,17 @@ async function evaluateFactorySnapshot({
     sessions, members: resolvedMembers, readError: sessionsReadError, nowMs, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.cadence, thresholds,
   });
 
-  const planes = { roomBatchSweep, schedulerFollowup, verification, cadence };
+  const fleetState = pausedSet.has('fleetHealth') ? PLANE_STATES.PAUSED : fleetReport.state;
+  const fleetHealth = {
+    state: fleetState, metrics: fleetReport.metrics,
+    lastSuccessAt: fleetReport.state === PLANE_STATES.UNREADABLE ? null : fleetReport.checkedAt,
+    reason: {
+      failed: 'No enabled registered host has healthy online execution capacity for active repositories.',
+      unreadable: 'Fleet telemetry could not be read from storage.',
+      paused: 'Fleet Health is intentionally paused.',
+    }[fleetState] || null,
+  };
+  const planes = { roomBatchSweep, schedulerFollowup, verification, cadence, fleetHealth };
   const overallStatus = pickWorstState([
     ...CONTROL_PLANES.map((id) => planes[id].state),
     ...(stateReadError ? [PLANE_STATES.UNREADABLE] : []),
@@ -1744,13 +1892,14 @@ async function evaluateFactorySnapshot({
     ok: overallStatus === PLANE_STATES.HEALTHY,
     overallStatus,
     checkedAt: new Date(nowMs).toISOString(),
-    readOnly: !dependencyRepair?.recoveries.length,
+    readOnly: !dependencyRepair?.businessWrites,
     modelCalls: 0,
-    sideEffectsDispatched: 0,
+    sideEffectsDispatched: dependencyRepair?.wakesEnqueued ?? 0,
     publishTriggered: false,
     owner: ownerInfo.owner,
     ownerSessionId: ownerInfo.ownerSessionId,
     planes,
+    [FLEET_HEALTH_REPORT]: fleetReport,
     alerts: alertsResult.active,
     resolvedAlerts: alertsResult.resolved,
     openedAlerts: alertsResult.openedAlerts,
@@ -1834,7 +1983,7 @@ function compactStateForStorage(snapshot, priorState, intervalMs) {
 }
 
 /**
- * Persists the alert ledger and bounded dependency-state repairs, never dispatching work.
+ * Persists alerts and bounded dependency repairs, including owner wakes but not execution work.
  */
 async function runFactoryMetamonitor({
   store,
@@ -1847,6 +1996,7 @@ async function runFactoryMetamonitor({
   persist = true,
   recordAnomalies = true,
   intervalMs,
+  observeFleet = false,
 } = {}) {
   if (!persist) {
     return evaluateFactoryHealth({ store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds });
@@ -1855,7 +2005,9 @@ async function runFactoryMetamonitor({
   let savedSnapshot = null;
   let persisted = false;
   let persistError = null;
-  const dependencyRepair = { remaining: MAX_DEPENDENCY_RECOVERIES, recoveries: [], prReads: new Map() };
+  const dependencyRepair = { remaining: MAX_DEPENDENCY_RECOVERIES, noticesRemaining: MAX_DEPENDENCY_RECOVERIES,
+    businessWrites: false, wakesEnqueued: 0, noticeFailures: new Map(),
+    recoveries: [], prReads: new Map() };
 
   for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt += 1) {
     let slot = null;
@@ -1865,12 +2017,12 @@ async function runFactoryMetamonitor({
       persistError = redact(error?.message || String(error), 240);
       savedSnapshot = await evaluateFactorySnapshot({
         store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds, existingState: null,
-      }, { ...dependencyRepair, remaining: 0 });
+      }, { ...dependencyRepair, remaining: 0, noticesRemaining: 0 });
       break;
     }
 
     const snapshot = await evaluateFactorySnapshot({
-      store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds, existingState: slot?.value || null,
+      store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds, existingState: slot?.value || null, observeFleet,
     }, dependencyRepair);
     roomSweepSignal()?.throwIfAborted();
     const nextState = compactStateForStorage(snapshot, slot?.value || null, intervalMs);
@@ -1899,7 +2051,7 @@ async function runFactoryMetamonitor({
   if (!savedSnapshot) {
     savedSnapshot = await evaluateFactorySnapshot({
       store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds,
-    }, { ...dependencyRepair, remaining: 0 });
+    }, { ...dependencyRepair, remaining: 0, noticesRemaining: 0 });
     persistError ||= 'Concurrent metamonitor state update exceeded CAS retries.';
   }
 
@@ -1998,6 +2150,7 @@ async function readFactoryMetamonitorHeartbeat({ store, nowMs = Date.now() } = {
 }
 
 module.exports = {
+  FLEET_HEALTH_REPORT,
   CONTROL_PLANES,
   PLANE_STATES,
   METAMONITOR_STATE_KEY,

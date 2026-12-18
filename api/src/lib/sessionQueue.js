@@ -15,6 +15,8 @@ const { deliveryPatch } = require('./superMasterHandover');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { resolveDirectChatReasoning } = require('./chatPreferences');
 const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
+const { hasActiveBackgroundWake, pendingWakeYieldPatch, reconcileDeferredBackgroundWake } = require('./backgroundWakePriority');
+const { activeProjectForLead, isInteractiveProjectLead, isProjectCoordinator } = require('./projects');
 
 const MAX_QUEUE_ITEMS = 20;
 const EDIT_TTL_MS = 45000;
@@ -34,6 +36,20 @@ const PRE_START_RETRY_DELAYS_MS = Object.freeze([5000, 15000]);
 const NATIVE_CONTEXT_RETRY_LIMIT = 1;
 const NATIVE_CONTEXT_RECOVERY_NOTICE = '上下文自动恢复未成功。请选择「继续刚才那条」重新建立上下文，或跳过该回合。';
 const FRESH_PAGE_CONTEXT_NOTICE = '原回合的页面上下文无法恢复。请跳过该回合，并带当前页面上下文重新提交。';
+
+function nativeRecoveryReceiptPatch(turnId, sourceMessageId, failurePhase, {
+  requireFreshPage, nativeContextRejection, dependencyWake, hiddenFollowup, hiddenTriageHandback, canReplayNativeSource,
+}) {
+  const recoveryMeta = { interruptedTurnId: turnId, sourceMessageId, canResume: false, failurePhase, zeroSideEffect: true };
+  if (requireFreshPage) return { content: FRESH_PAGE_CONTEXT_NOTICE, recoveryMeta };
+  if (nativeContextRejection) {
+    const content = dependencyWake ? '上游依赖唤醒未能恢复上下文，本轮未执行。'
+      : hiddenFollowup ? '后台跟进未能恢复上下文，本轮未执行。请在重点跟进中查看处置状态。'
+      : hiddenTriageHandback ? '后台分诊接管未能恢复上下文，本轮未执行。系统将按重试策略重新接管。' : null;
+    if (content) return { hidden: true, content, recoveryMeta };
+  }
+  return canReplayNativeSource ? { content: NATIVE_CONTEXT_RECOVERY_NOTICE } : {};
+}
 const RESUME_INTERRUPTED_PREFIX = '【续跑提示】上一回合在执行中途中断。请先核查已完成的工单、文件改动或外部操作，避免重复副作用，再继续完成未完部分：\n\n';
 
 function isInteractiveHumanSession(session) {
@@ -41,6 +57,21 @@ function isInteractiveHumanSession(session) {
   if (session.workOrderId || session.hidden) return false;
   if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) return false;
   return true;
+}
+
+function usesRunnerLedger(session) {
+  return session.isSuperMaster || isInteractiveProjectLead(session);
+}
+
+function isClosedQueuePhase(session) {
+  return (isOrdinarySuperMaster(session) || isProjectCoordinator(session))
+    && (session.archivedAt || session.rolloverTargetId);
+}
+
+async function assertActiveProjectQueue(store, session) {
+  if (isProjectCoordinator(session) && !await activeProjectForLead(store, session)) {
+    throw new QueueError(409, 'Open the current Project Lead chat before changing its queue.', 'PROJECT_SESSION_UNAVAILABLE');
+  }
 }
 
 function findOriginalUserMessage(messages, sourceTurnId, turnId) {
@@ -88,9 +119,42 @@ async function findWakeReceipt(store, sessionId, turnId, sourceMessageId) {
 }
 
 function needsFreshPageContext(session, receipt, active) {
-  return isInteractiveSuperMasterSession(session) && receipt.role === 'system' && receipt.status === 'failed'
+  return (isInteractiveSuperMasterSession(session) || isInteractiveProjectLead(session)) && receipt.role === 'system' && receipt.status === 'failed'
     && receipt.zeroSideEffect === true && (receipt.failurePhase === 'native_context' && active?.pageContextFree !== true
       || receipt.failurePhase === 'pre_start' && active?.pageContextFree === false);
+}
+
+function sanitizeQueuedReplyTo(raw) {
+  if (!raw || typeof raw !== 'object' || typeof raw.messageId !== 'string') return null;
+  const messageId = sanitizeId(raw.messageId);
+  if (!messageId) return null;
+  const role = ['user', 'assistant', 'system'].includes(raw.role) ? raw.role : '';
+  const senderName = typeof raw.senderName === 'string'
+    ? raw.senderName.slice(0, 400).replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 80) : '';
+  const excerpt = [raw.excerpt, raw.preview, raw.snippet]
+    .filter((text) => typeof text === 'string')
+    .map((text) => text.slice(0, 4096)
+      .replace(/^[ \t]*(?:`{3,}|~{3,}).*$/gm, '')
+      .replace(/^[ \t]*(?:>[ \t]*)+/gm, '')
+      .replace(/^[ \t]*(?:#{1,6}|[-*+]|\d+[.)])[ \t]+/gm, '')
+      .replace(/!?\[([^\]\r\n]*)\]\([^\s)]*(?:\([^)]*\)[^\s)]*)?\)/g, '$1')
+      .replace(/<\/?[a-z][^<>]*>/gi, ' ')
+      .replace(/(`+|\*{1,3}|_{1,3}|~~)(\S(?:.*?\S)?)\1/g, '$2')
+      .replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim())
+    .find(Boolean) || '';
+  return {
+    messageId,
+    ...(role ? { role } : {}),
+    ...(senderName ? { senderName } : {}),
+    ...(excerpt ? { excerpt: excerpt.length > 200 ? `${excerpt.slice(0, 199).replace(/[\uD800-\uDBFF]$/, '')}…` : excerpt } : {}),
+  };
+}
+
+function persistedQueueExecutionOptions(record) {
+  return {
+    ...(EXECUTION_MODES.includes(record.executionMode) ? { executionMode: record.executionMode } : {}),
+    ...(record.superMasterOrchestrateOnly === true ? { superMasterOrchestrateOnly: true } : {}),
+  };
 }
 
 function buildRecoveredQueueItem(userMsg, {
@@ -108,12 +172,11 @@ function buildRecoveredQueueItem(userMsg, {
     prompt = `${promptPrefix}${rawPrompt}`.slice(0, 8000);
   }
   const attachments = Array.isArray(userMsg.attachments) ? userMsg.attachments : [];
-  const replyTo = userMsg.replyToMeta && typeof userMsg.replyToMeta === 'object'
-    ? { messageId: userMsg.replyToMessageId || userMsg.replyToMeta.messageId || '', ...userMsg.replyToMeta }
-    : (userMsg.replyToMessageId ? { messageId: userMsg.replyToMessageId } : null);
+  const replyTo = sanitizeQueuedReplyTo({
+    ...userMsg.replyToMeta,
+    messageId: userMsg.replyToMessageId || userMsg.replyToMeta?.messageId,
+  });
   const model = String(userMsg.requestedModel || '').slice(0, 100);
-  const executionMode = typeof userMsg.executionMode === 'string' && EXECUTION_MODES.includes(userMsg.executionMode)
-    ? userMsg.executionMode : '';
   let pageContext;
   if (userMsg.pageContext) {
     try {
@@ -130,7 +193,7 @@ function buildRecoveredQueueItem(userMsg, {
     replyTo,
     model,
     ...(pageContext ? { pageContext } : {}),
-    ...(executionMode ? { executionMode } : {}),
+    ...persistedQueueExecutionOptions(userMsg),
     ...(clientItemId ? { clientItemId: String(clientItemId).slice(0, 100) } : {}),
     createdBy: String(createdBy || userMsg.senderId || '').slice(0, 80),
     createdAt: nowIso,
@@ -260,6 +323,22 @@ function retireUndeliveredRegistration(session, entry) {
   return { queueActiveTurns, superMasterActiveTurns };
 }
 
+function isBoundQueueSteer(steer, hostId, parentTurnId) {
+  return steer?.hostId === hostId && steer.parentTurnIds?.includes(parentTurnId) === true;
+}
+
+async function bindDirectAssistantSteers(store, session, entry, claimedSteers) {
+  if (entry.role !== 'assistant' || !entry.turnId) return entry;
+  const bound = claimedSteers.filter((id) =>
+    isBoundQueueSteer(session.queueActiveTurns?.[id], entry.senderHostId, entry.turnId));
+  // A retry can arrive after settlement removed the active steering bindings.
+  const previous = entry.messageId && await store.getMessage(session.sessionId, sanitizeId(entry.messageId));
+  const saved = previous?.role === 'assistant' && previous.turnId === entry.turnId
+    && previous.senderHostId === entry.senderHostId && Array.isArray(previous.steeredTurnIds) ? previous.steeredTurnIds : [];
+  const accepted = [...new Set([...saved, ...bound])];
+  return accepted.length ? { ...entry, steeredTurnIds: accepted } : entry;
+}
+
 function belongsToSuperMasterSteer(session, hostId, turnId, parentTurnId) {
   const active = session.queueActiveTurns?.[turnId];
   const steer = session.superMasterActiveTurns?.[turnId];
@@ -321,6 +400,7 @@ function createQueueService({
   async function mutate(sessionId, member, method, itemId, body = {}) {
     const newId = `q_${crypto.randomBytes(12).toString('hex')}`;
     const { session, result } = await store.mutateSession(sessionId, async (latest) => {
+      await assertActiveProjectQueue(store, latest);
       if (isOrdinarySuperMaster(latest)) {
         if (latest.memberId !== member.memberId) {
           throw new QueueError(403, 'Only the Super Master owner may modify this session queue.');
@@ -333,6 +413,7 @@ function createQueueService({
       const lock = liveEditLock(latest);
       const ownsLock = lock && lock.memberId === member.memberId && lock.lockToken === body.lockToken;
       const preparing = latest.queueDispatch && Date.parse(latest.queueDispatch.leaseExpiresAt) > Date.now();
+      const keepImmediateInput = usesRunnerLedger(latest) && latest.queueDispatch?.inputOutboxId;
       const index = queue.findIndex((item) => item.id === itemId);
       const now = new Date().toISOString();
       let patch = {};
@@ -362,8 +443,9 @@ function createQueueService({
           throw new QueueError(400, 'Invalid execution mode.');
         }
         let reasoningEffort = '';
-        if (interactiveSuperMaster) {
+        if (interactiveSuperMaster || isInteractiveProjectLead(latest)) {
           reasoningEffort = String(body.reasoningEffort ?? '').trim().toLowerCase();
+          if (isProjectCoordinator(latest) && reasoningEffort === 'model-default') reasoningEffort = 'auto';
           if (reasoningEffort && !SUPER_MASTER_REASONING_EFFORTS.includes(reasoningEffort)) {
             throw new QueueError(400, 'Invalid Super Master reasoning effort.');
           }
@@ -390,7 +472,7 @@ function createQueueService({
         }
         queue.push({
           id: newId, sessionId, prompt: body.prompt, attachments,
-          replyTo: body.replyTo || null, model: String(body.model || '').slice(0, 100),
+          replyTo: sanitizeQueuedReplyTo(body.replyTo), model: String(body.model || '').slice(0, 100),
           ...(pageContext ? { pageContext } : {}),
           ...(body.executionMode ? { executionMode: body.executionMode } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
@@ -400,6 +482,7 @@ function createQueueService({
           queuedTurns: queue,
           queueCollapsed: false,
           queueReceipts: [...receipts, { memberId: member.memberId, clientItemId: key, itemId: newId }].slice(-50),
+          ...(interactiveSuperMaster ? { lastHumanActivityAt: now } : {}),
         };
       } else if (!itemId) {
         if (method === 'DELETE') {
@@ -409,7 +492,7 @@ function createQueueService({
             queuedTurns: queue.filter((item) => item.nativeReplayMessageId),
             queueCollapsed: false, queueEditLock: null, queueError: '', queuePaused: null,
             // Clear only owns queue items. Stop is the cancellation path for an accepted immediate input.
-            ...(latest.isSuperMaster && latest.queueDispatch?.inputOutboxId ? {} : { queueDispatch: null }),
+            ...(keepImmediateInput ? {} : { queueDispatch: null }),
           };
         } else if (method === 'PATCH' && typeof body.queueCollapsed === 'boolean') {
           patch = { queueCollapsed: body.queueCollapsed };
@@ -470,7 +553,7 @@ function createQueueService({
           throw new QueueError(400, 'Unsupported queue operation.');
         }
       }
-      if (!preparing && latest.queueDispatch?.itemId === itemId) {
+      if (!preparing && !keepImmediateInput && latest.queueDispatch?.itemId === itemId) {
         patch.queueDispatch = null;
         patch.queueError = '';
       }
@@ -717,12 +800,14 @@ function createQueueService({
     await flushOutbox(sessionId);
     const owner = crypto.randomUUID();
     const { session, result: claim } = await store.mutateSession(sessionId, async (latest) => {
-      if (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId)) return { abort: true };
+      if (isClosedQueuePhase(latest)) return { abort: true };
+      if (isProjectCoordinator(latest) && !await activeProjectForLead(store, latest)) return { abort: true };
       const previous = latest.queueDispatch;
       if (previous && Date.parse(previous.leaseExpiresAt) > now) return { abort: true };
-      if (previous?.inputOutboxId && latest.isSuperMaster && latest.superMasterLease?.expiresAt > now) return { abort: true };
+      const rebuildInput = previous?.inputOutboxId && usesRunnerLedger(latest);
+      if (rebuildInput && latest.superMasterLease?.expiresAt > now) return { abort: true };
       const steerSuperMaster = steerItemId && isInteractiveSuperMasterSession(latest);
-      if (steerSuperMaster && latest.queuePaused) return { abort: true };
+      if ((steerSuperMaster || (steerItemId && isInteractiveProjectLead(latest))) && latest.queuePaused) return { abort: true };
       if (previous && steerItemId && previous.itemId !== steerItemId) throw new QueueError(409, 'Another queued message is being dispatched.');
       const replay = latest.queuedTurns?.[0]?.nativeReplayMessageId;
       if (steerItemId && (replay || hasPendingNativeWakeReplay(latest))) {
@@ -731,10 +816,13 @@ function createQueueService({
       }
       if (!replay && liveEditLock(latest, now)) return { abort: true };
       if (!previous && !steerItemId && latest.queuePaused) return { abort: true };
-      if (!previous && ((!steerItemId && hasActiveTurns(latest))
-        || (latest.queueOutbox || []).length)) return { abort: true };
-      const item = previous?.inputOutboxId
-        ? { ...(await store.getQueueOutbox(sessionId, previous.inputOutboxId)).body, id: previous.itemId }
+      if (!previous && latest.queueOutbox?.length) return { abort: true };
+      const savedInput = previous?.inputOutboxId && await store.getQueueOutbox(sessionId, previous.inputOutboxId);
+      if (previous?.inputOutboxId && !savedInput?.body) {
+        throw new QueueError(503, 'Saved queue input is unavailable; its reservation is retained for recovery.');
+      }
+      const item = savedInput
+        ? { ...savedInput.body, id: previous.itemId }
         : (latest.queuedTurns || []).find((q) => q.id === (previous?.itemId || steerItemId))
         || (!steerItemId && !previous ? (latest.queuedTurns || [])[0] : null);
       if (!item) {
@@ -742,17 +830,29 @@ function createQueueService({
         if (steerItemId) throw new QueueError(404, 'Queued message already consumed or removed.');
         return { abort: true };
       }
+      if (!previous && steerItemId && isInteractiveProjectLead(latest) && hasActiveTurns(latest)) {
+        const parents = Object.values(latest.queueActiveTurns || {}).filter((turn) => !turn.parentTurnIds?.length);
+        if (parents.length !== 1 || parents[0].cancelRequestedAt || item.reasoningEffort || item.attachments?.length
+          || item.pageContext || (item.executionMode && item.executionMode !== 'autopilot')) return { abort: true };
+      }
       if (!previous && item.awaitingSettleConfirm) return { abort: true };
       if (!previous && !steerItemId && item.notBeforeAt) {
         const notBeforeMs = Date.parse(item.notBeforeAt);
         if (Number.isFinite(notBeforeMs) && notBeforeMs > now) return { abort: true };
+      }
+      let wakeYield = null;
+      if (!previous && !steerItemId && hasActiveTurns(latest)) {
+        wakeYield = await pendingWakeYieldPatch(store, latest);
+        if (!wakeYield) return { abort: true };
       }
       if (steerItemId && !await resolveMember(member?.memberId, latest)) {
         throw new QueueError(403, 'Steering member is no longer authorized or host is not permitted.');
       }
       let superMasterSteerParentTurnId = previous?.superMasterSteerParentTurnId;
       if (!previous && steerSuperMaster) {
+        // Native Steer runs under the parent turn's tool policy, not the queued item's policy.
         if (latest.memberId !== member.memberId || item.attachments?.length || item.pageContext
+          || item.superMasterOrchestrateOnly === true
           || (item.executionMode && item.executionMode !== 'autopilot')) return { abort: true };
         const parent = Object.entries(latest.superMasterActiveTurns || {}).find(([, turn]) =>
           turn.hostId === latest.hostId && !turn.steerParentTurnId && !turn.cancelRequestedAt);
@@ -766,7 +866,7 @@ function createQueueService({
       const reservation = {
         itemId: item.id, turnId: previous?.turnId || `t_${item.id}`,
         // A recovering runner shares the input, never the old owner's immutable host-specific envelope.
-        outboxId: previous?.outboxId && !(latest.isSuperMaster && previous.inputOutboxId)
+        outboxId: previous?.outboxId && !rebuildInput
           ? previous.outboxId : `ob_${crypto.randomUUID()}`,
         ...(previous?.inputOutboxId ? { inputOutboxId: previous.inputOutboxId } : {}),
         createdAt: previous?.createdAt || item.createdAt || new Date(now).toISOString(),
@@ -779,33 +879,59 @@ function createQueueService({
           ? { sourceTurnId: sanitizeId(item.sourceTurnId || previous.sourceTurnId) } : {}),
         ...(previous?.steeredBy || steerItemId ? { steeredBy: previous?.steeredBy || member.memberId } : {}),
         ...(superMasterSteerParentTurnId ? { superMasterSteerParentTurnId } : {}),
-        deliveryMode: previous?.deliveryMode || (steerItemId ? 'steer' : 'normal'),
+        deliveryMode: previous?.deliveryMode || (steerItemId
+          && (!isInteractiveProjectLead(latest) || hasActiveTurns(latest)) ? 'steer' : 'normal'),
         leaseOwner: owner, leaseExpiresAt: new Date(now + PREPARATION_TTL_MS).toISOString(),
       };
-      return { patch: { queueDispatch: reservation }, result: { reservation, item, recoveredInput: Boolean(previous?.inputOutboxId) } };
+      return { patch: { ...wakeYield, queueDispatch: reservation },
+        result: { reservation, item, recoveredInput: Boolean(previous?.inputOutboxId) } };
     });
+    if (session?.deferredBackgroundWake) {
+      try {
+        await reconcileDeferredBackgroundWake(store, session);
+      } catch (error) {
+        console.error('[session.queue] Background yield will be reconciled on the next drain.', sessionId, error.message);
+      }
+    }
     if (!claim) return null;
     return finishPreparation(sessionId, session, claim, owner);
   }
 
-  async function submitImmediate(sessionId, member, body, { superMasterLeaseToken = '' } = {}) {
+  async function submitImmediate(sessionId, member, body, { superMasterLeaseToken = '', superMasterOrchestrateOnly } = {}) {
     const owner = crypto.randomUUID();
     const turnId = `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const inputOutboxId = `input_${crypto.randomUUID()}`;
     const createdAt = new Date().toISOString();
-    await store.putQueueOutbox(sessionId, inputOutboxId, { createdAt, memberId: member.memberId, body });
+    const input = { ...body, superMasterOrchestrateOnly };
+    await store.putQueueOutbox(sessionId, inputOutboxId, { createdAt, memberId: member.memberId, body: input });
     const reservation = {
       itemId: turnId, turnId, outboxId: `ob_${crypto.randomUUID()}`, inputOutboxId,
       createdAt, memberId: member.memberId, deliveryMode: body.deliveryMode === 'steer' ? 'steer' : 'normal',
       ...(superMasterLeaseToken ? { superMasterLeaseToken } : {}),
       leaseOwner: owner, leaseExpiresAt: new Date(Date.now() + PREPARATION_TTL_MS).toISOString(),
     };
-    const { session, result } = await store.mutateSession(sessionId, (latest) =>
-      latest.queueDispatch || Date.now() - Date.parse(createdAt) >= ORPHAN_GRACE_MS
-        || (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId))
-        || (isInteractiveSuperMasterSession(latest)
+    const clientItemId = body.clientItemId || turnId;
+    const { session, result } = await store.mutateSession(sessionId, (latest) => {
+      if (body.deliveryMode !== 'steer' && isInteractiveSuperMasterSession(latest)
+        && (hasActiveBackgroundWake(latest) || latest.queueReceipts?.some((receipt) =>
+          receipt.memberId === member.memberId && receipt.clientItemId === clientItemId))) {
+        return { abort: true, result: 'queue' };
+      }
+      return latest.queueDispatch || Date.now() - Date.parse(createdAt) >= ORPHAN_GRACE_MS
+        || isClosedQueuePhase(latest)
+        || ((isInteractiveSuperMasterSession(latest) || isInteractiveProjectLead(latest))
           && ((latest.queuedTurns || []).some((item) => item.nativeReplayMessageId) || hasPendingNativeWakeReplay(latest)))
-        ? { abort: true } : { patch: { queueDispatch: reservation }, result: true });
+        ? { abort: true } : { patch: { queueDispatch: reservation,
+          ...(isInteractiveSuperMasterSession(latest) ? { lastHumanActivityAt: createdAt } : {}) }, result: true };
+    });
+    if (result === 'queue') {
+      await store.deleteQueueOutbox(sessionId, inputOutboxId);
+      const snapshot = await mutate(sessionId, member, 'POST', '', {
+        ...body, clientItemId,
+        replyTo: body.replyToMessageId ? { ...body.replyTo, messageId: body.replyToMessageId } : null,
+      });
+      return { status: 202, headers: { 'Cache-Control': 'no-store' }, jsonBody: { ...snapshot, queued: true } };
+    }
     if (!result) {
       await store.deleteQueueOutbox(sessionId, inputOutboxId);
       if (session?.archivedAt || session?.rolloverTargetId) {
@@ -813,7 +939,7 @@ function createQueueService({
       }
       throw new QueueError(409, 'A queued message is being dispatched; retry shortly.');
     }
-    return finishPreparation(sessionId, session, { reservation, item: { ...body, id: turnId } }, owner);
+    return finishPreparation(sessionId, session, { reservation, item: { ...input, id: turnId } }, owner);
   }
 
   function acceptedInput(turnId, message) {
@@ -840,11 +966,12 @@ function createQueueService({
           preparationOwner: owner,
           superMasterLeaseToken: claim.reservation.superMasterLeaseToken,
           superMasterSteerParentTurnId: claim.reservation.superMasterSteerParentTurnId,
+          superMasterOrchestrateOnly: claim.item.superMasterOrchestrateOnly === true,
           messageCreatedAt: claim.reservation.createdAt,
           ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
             ? { nativeReplayMessageId: claim.item.nativeReplayMessageId } : {}),
           ...(claim.item.createdAt && !claim.reservation.inputOutboxId ? { queuedAt: claim.item.createdAt } : {}),
-          ...(session.isSuperMaster ? {
+          ...(usesRunnerLedger(session) ? {
             onInputSaved: (message) => { savedInput = message; },
             afterPreparation: async (response) => {
               const packet = await store.putQueueOutbox(sessionId, claim.reservation.outboxId, {
@@ -858,7 +985,7 @@ function createQueueService({
           } : {}),
           dispatch: async (_store, hostId, envelope) => {
             const bindingSession = (session.kind !== 'room' && (hostId !== session.hostId
-              || (session.isSuperMaster && envelope.payload.runnerEpoch !== runnerEpoch(session))))
+              || ((session.isSuperMaster || isProjectCoordinator(session)) && envelope.payload.runnerEpoch !== runnerEpoch(session))))
               ? ((await store.getSession(sessionId)) || session)
               : session;
             const bound = await bindWorkOrderTurn(store, bindingSession, hostId, envelope);
@@ -871,7 +998,7 @@ function createQueueService({
           },
         });
         if (completedDuringSubmit) return response;
-        if (claim.recoveredInput && session.isSuperMaster && response.status === 409) {
+        if (claim.recoveredInput && usesRunnerLedger(session) && response.status === 409) {
           throw new QueueError(409, response.jsonBody.error);
         }
         if (claim.reservation.inputOutboxId && (response.status >= 400 || !envelopes.length)) {
@@ -894,11 +1021,15 @@ function createQueueService({
       }
       const { envelopes, response } = prepared;
       savedInput = response?.jsonBody?.message;
-      const { session: committed, result: committedByUs } = await store.mutateSession(sessionId, (latest) => {
+      const { session: committed, result: committedByUs } = await store.mutateSession(sessionId, async (latest) => {
         if (latest.queueDispatch?.leaseOwner !== owner || latest.queueDispatch.outboxId !== claim.reservation.outboxId) {
           return { abort: true };
         }
-        if (latest.isSuperMaster && claim.reservation.inputOutboxId) {
+        const projectLead = isProjectCoordinator(latest);
+        if (projectLead && (Date.parse(latest.queueDispatch.leaseExpiresAt) <= Date.now() || !await activeProjectForLead(store, latest))) {
+          return { abort: true };
+        }
+        if ((latest.isSuperMaster && claim.reservation.inputOutboxId) || projectLead) {
           const [entry] = envelopes;
           const active = latest.superMasterActiveTurns?.[claim.reservation.turnId];
           if (envelopes.length !== 1 || entry.turnId !== claim.reservation.turnId || entry.hostId !== latest.hostId
@@ -912,8 +1043,9 @@ function createQueueService({
         for (const entry of envelopes) active[entry.turnId] = {
           hostId: entry.hostId,
           createdAt: active[entry.turnId]?.createdAt || nowIso,
-          ...(entry.envelope.payload?.turnProfile === 'super_master_interactive'
-            ? { interactivePressure: true, pageContextFree: !sanitizePageContext(claim.item.pageContext) } : {}),
+          ...(entry.envelope.payload?.turnProfile === 'super_master_interactive' ? { interactivePressure: true } : {}),
+          ...(entry.envelope.payload?.turnProfile === 'super_master_interactive' || projectLead
+            ? { pageContextFree: !sanitizePageContext(claim.item.pageContext) } : {}),
           ...(entry.envelope.payload?.superMasterNativeAutopilot ? { superMasterNativeAutopilot: true } : {}),
           ...(entry.envelope.payload?.restartReplayEligible === true ? { restartReplayEligible: true } : {}),
           ...(claim.reservation.memberId ? { memberId: String(claim.reservation.memberId).slice(0, 80) } : {}),
@@ -939,9 +1071,10 @@ function createQueueService({
             queueEditLock: !claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId ? liveEditLock(latest) : null,
             queueError: '',
             queueActiveTurns: active,
-            queueOutbox: [...(latest.queueOutbox || []), ...envelopes.map(({ hostId, turnId }) => ({
+            queueOutbox: [...(latest.queueOutbox || []), ...envelopes.map(({ hostId, turnId, envelope }) => ({
               outboxId: claim.reservation.outboxId, turnId, hostId, itemId: claim.item.id,
               memberId: claim.reservation.memberId,
+              ...(projectLead ? { runnerEpoch: envelope.payload.runnerEpoch, sourceMessageId: envelope.payload.sourceMessageId } : {}),
               ...(claim.reservation.steeredBy ? { steeredBy: claim.reservation.steeredBy } : {}),
               createdAt: prepared.createdAt, attempts: 0,
             }))],
@@ -957,20 +1090,20 @@ function createQueueService({
       await broadcast(committed);
       const deliveries = await flushOutbox(sessionId);
       const sent = new Set(deliveries.filter((d) => d.sent).map((d) => d.turnId));
+      const dispatch = deliveries.find((d) => d.turnId === claim.reservation.turnId);
+      const turns = response.jsonBody.turns?.map((turn) => ({ ...turn, realtimeDispatched: sent.has(turn.turnId) }));
       return {
         ...response,
-        ...(session.isSuperMaster ? { dispatch: deliveries.find((d) => d.turnId === claim.reservation.turnId) } : {}),
+        ...(usesRunnerLedger(session) ? { dispatch } : {}),
         jsonBody: {
           ...response.jsonBody,
-          realtimeDispatched: sent.size > 0,
-          ...(response.jsonBody.turns ? { turns: response.jsonBody.turns.map((turn) => ({
-            ...turn, realtimeDispatched: sent.has(turn.turnId),
-          })) } : {}),
+          realtimeDispatched: turns ? turns.some((turn) => turn.realtimeDispatched) : sent.has(claim.reservation.turnId),
+          ...(turns ? { turns } : {}),
         },
       };
     } catch (error) {
       const { turnId, inputOutboxId } = claim.reservation;
-      const immediate = session.isSuperMaster && inputOutboxId;
+      const immediate = usesRunnerLedger(session) && inputOutboxId;
       const inputConflict = immediate && error instanceof QueueError && error.status === 409;
       const denied = error instanceof QueueError && error.status === 403;
       // The insert may commit before updating session counters fails. Read its exact row, not the transcript.
@@ -1022,7 +1155,8 @@ function createQueueService({
     const { session: updated, result } = await store.mutateSession(sessionId, async (latest) => {
       const active = latest.superMasterActiveTurns?.[turnId];
       const queuedActive = latest.queueActiveTurns?.[turnId];
-      if (!isInteractiveSuperMasterSession(latest) || latest.hostId !== hostId
+      const projectLead = isInteractiveProjectLead(latest);
+      if (!(isInteractiveSuperMasterSession(latest) || projectLead) || latest.hostId !== hostId
         || !session.superMasterLease || latest.superMasterLease?.token !== session.superMasterLease.token
         || latest.superMasterLease.expiresAt <= Date.now() || runnerEpoch(latest) !== epoch
         || active?.hostId !== hostId || active.runnerEpoch !== epoch || !active.sourceMessageId
@@ -1031,6 +1165,7 @@ function createQueueService({
         || latest.queuePaused) return { abort: true };
       const source = await store.getMessage(sessionId, active.sourceMessageId);
       const visible = isNativeReplaySource(source);
+      if (projectLead && (!visible || !await activeProjectForLead(store, latest))) return { abort: true };
       if (visible ? queuedActive.pageContextFree !== true
         : !queuedActive.nativeWakeOutboxId || shouldDeferNativeBackgroundCheckpoint(latest)) return { abort: true };
       const wake = !visible && (await store.getQueueOutbox(sessionId, queuedActive.nativeWakeOutboxId))?.nativeWake;
@@ -1131,8 +1266,10 @@ function createQueueService({
   }) {
     const restartReplay = isRestartReplayReceipt(receipt);
     if (!safeTurnId || (!restartReplay && (receipt?.role !== 'system' || receipt.status !== 'failed'))) return null;
-    if (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId)) return null;
+    if (isClosedQueuePhase(latest)) return null;
     if (!isInteractiveHumanSession(latest)) return null;
+    const projectLead = isInteractiveProjectLead(latest);
+    if (isProjectCoordinator(latest) && (!projectLead || !await activeProjectForLead(store, latest))) return null;
     const handled = Array.isArray(latest.queueRecoveryHandled) ? latest.queueRecoveryHandled : [];
     if (handled.includes(safeTurnId)) return null;
 
@@ -1148,7 +1285,7 @@ function createQueueService({
     const isPreStartZero = receipt.failurePhase === 'pre_start' && receipt.zeroSideEffect === true;
     const requireNewPage = needsFreshPageContext(latest, receipt, effectiveActiveTurn);
     const prevAutoRetryCount = Math.max(0, Number(effectiveActiveTurn?.autoRetryCount || 0));
-    if (restartReplay && (latest.kind === 'room' || latest.isSuperMaster || latest.sessionRole
+    if (restartReplay && (latest.kind === 'room' || latest.isSuperMaster || (latest.sessionRole && !projectLead)
       || latest.archivedAt || latest.rolloverTargetId || latest.queuePaused
       || effectiveActiveTurn?.restartReplayEligible !== true || effectiveActiveTurn.cancelRequestedAt
       || effectiveActiveTurn.parentTurnIds?.length || prevAutoRetryCount > 0
@@ -1157,7 +1294,7 @@ function createQueueService({
       || (latest.queuedTurns || []).length >= MAX_QUEUE_ITEMS)) return null;
     // A second failure still gets its own recoverable receipt, not ownership
     // of another turn's explicit pause or permission to clear that pause.
-    const siblingPaused = isInteractiveSuperMasterSession(latest) && latest.queuePaused
+    const siblingPaused = (isInteractiveSuperMasterSession(latest) || projectLead) && latest.queuePaused
       && latest.queuePaused.interruptedTurnId !== safeTurnId;
 
     if (!siblingPaused && (isPreStartZero || restartReplay) && !requireNewPage
@@ -1238,7 +1375,8 @@ function createQueueService({
     const errorSummary = String(receipt.error || receipt.content || '').replace(/\s+/g, ' ').trim().slice(0, 200);
     const canResume = Boolean(originalUserMsg && !requireNewPage);
     const shouldPause = (latest.queuedTurns || []).length > 0
-      || ((reason === 'native_context' || requireNewPage) && zeroSideEffect && isInteractiveSuperMasterSession(latest)
+      || ((reason === 'native_context' || requireNewPage) && zeroSideEffect
+        && (isInteractiveSuperMasterSession(latest) || projectLead)
         && isNativeReplaySource(originalUserMsg));
     const paused = shouldPause && !siblingPaused ? {
       reason,
@@ -1405,10 +1543,10 @@ function createQueueService({
     const retryItemId = wantsRecovery ? `q_retry_${crypto.randomBytes(10).toString('hex')}` : '';
 
     const result = await store.mutateSession(sessionId, async (latest) => {
-      if (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId)) return { abort: true };
+      if (isClosedQueuePhase(latest)) return { abort: true };
       const active = { ...(latest.queueActiveTurns || {}) };
       const superMasterActive = { ...latest.superMasterActiveTurns };
-      const interactive = isInteractiveSuperMasterSession(latest);
+      const interactive = isInteractiveSuperMasterSession(latest) || isInteractiveProjectLead(latest);
       const parentTurnId = turnIds[0];
       const parentIsActiveForHost = active[parentTurnId]?.hostId === hostId;
       const outboxSet = new Set(
@@ -1419,7 +1557,7 @@ function createQueueService({
         && (parent.runnerEpoch || 1) === runnerEpoch(latest);
       const completed = new Set(turnIds.filter((id) => id === parentTurnId || (interactive
         ? boundSuperMasterParent && belongsToSuperMasterSteer(latest, hostId, id, parentTurnId)
-        : (active[id]?.hostId === hostId && active[id].parentTurnIds?.includes(parentTurnId)))));
+        : isBoundQueueSteer(active[id], hostId, parentTurnId))));
       if (priorOrphans && parentIsActiveForHost && latest.kind !== 'room' && !interactive
         && isDeepStrictEqual(active[parentTurnId], priorOrphans.parent)) {
         for (const [orphanId, snapshot] of priorOrphans.turns) {
@@ -1444,6 +1582,8 @@ function createQueueService({
       const basePatch = {
         ...(settledChanged ? { queueActiveTurns: active, queueOutbox: outbox } : {}),
         ...(superMasterChanged ? { superMasterActiveTurns: superMasterActive } : {}),
+        ...(interactive && parentIsActiveForHost && !isBackgroundWake(parentTurnId)
+          ? { lastHumanActivityAt: new Date().toISOString() } : {}),
       };
       const recoveryPlan = wantsRecovery && (!restartReplay
         || (parentIsActiveForHost && latest.hostId === hostId && recoveryTurnId === parentTurnId))
@@ -1470,6 +1610,7 @@ function createQueueService({
         patch,
         result: {
           completedOutboxIds,
+          releasedHostSlot: parentIsActiveForHost,
           recovery: recoveryPlan ? recoveryPlan.outcome : null,
           shouldBroadcast: Boolean(recoveryPlan?.shouldBroadcast),
         },
@@ -1503,7 +1644,7 @@ function createQueueService({
     } else if (wantsRecovery) {
       const latestSession = finalSession || await store.getSession(sessionId);
       const handled = Array.isArray(latestSession?.queueRecoveryHandled) ? latestSession.queueRecoveryHandled : [];
-      if (latestSession && !(isOrdinarySuperMaster(latestSession) && (latestSession.archivedAt || latestSession.rolloverTargetId))
+      if (latestSession && !isClosedQueuePhase(latestSession)
         && isInteractiveHumanSession(latestSession) && handled.includes(recoveryTurnId)) {
         if (failureRecovery.receipt?.messageId) {
           const persistedReceipt = messages.find((m) => m && m.messageId === failureRecovery.receipt.messageId)
@@ -1555,11 +1696,10 @@ function createQueueService({
     if (!safeTurnId || !receipt || receipt.role !== 'system' || receipt.status !== 'failed') return null;
     const current = await store.getSession(sessionId);
     if (!isInteractiveHumanSession(current)) return null;
-    if (isOrdinarySuperMaster(current) && (current.archivedAt || current.rolloverTargetId)) return null;
+    if (isClosedQueuePhase(current)) return null;
     const messages = await store.listMessages(sessionId, 500);
     const retryItemId = `q_retry_${crypto.randomBytes(10).toString('hex')}`;
     const { session: updated, result: applied } = await store.mutateSession(sessionId, async (latest) => {
-      if (isOrdinarySuperMaster(latest) && (latest.archivedAt || latest.rolloverTargetId)) return { abort: true };
       const plan = await buildFailureRecoveryPlan(latest, {
         safeTurnId,
         receipt,
@@ -1577,7 +1717,7 @@ function createQueueService({
     if (!applied) {
       const latestSession = updated || await store.getSession(sessionId);
       const handled = Array.isArray(latestSession?.queueRecoveryHandled) ? latestSession.queueRecoveryHandled : [];
-      if (latestSession && !(isOrdinarySuperMaster(latestSession) && (latestSession.archivedAt || latestSession.rolloverTargetId))
+      if (latestSession && !isClosedQueuePhase(latestSession)
         && isInteractiveHumanSession(latestSession) && handled.includes(safeTurnId)
         && receipt.messageId) {
         const persistedReceipt = messages.find((m) => m && m.messageId === receipt.messageId)
@@ -1607,6 +1747,7 @@ function createQueueService({
     }
     const current = await store.getSession(sessionId);
     if (!current) throw new QueueError(404, 'Session not found.');
+    await assertActiveProjectQueue(store, current);
     if (isOrdinarySuperMaster(current)) {
       if (current.memberId !== member.memberId) {
         throw new QueueError(403, 'Only the Super Master owner may recover this session.');
@@ -1657,7 +1798,8 @@ function createQueueService({
 
     if (action === 'skip_and_continue') {
       const expectedPausedAt = !requestedTurnId ? String(current.queuePaused?.pausedAt || '') : '';
-      const { session: updated, result: changed } = await store.mutateSession(sessionId, (latest) => {
+      const { session: updated, result: changed } = await store.mutateSession(sessionId, async (latest) => {
+        await assertActiveProjectQueue(store, latest);
         if (isOrdinarySuperMaster(latest)) {
           if (latest.memberId !== member.memberId) {
             throw new QueueError(403, 'Only the Super Master owner may recover this session.');
@@ -1716,9 +1858,10 @@ function createQueueService({
         recoverOfTurnId: targetTurnId,
       },
     });
-    const needsCheckpoint = (session) => isInteractiveSuperMasterSession(session)
+    const needsCheckpoint = (session) => (isInteractiveSuperMasterSession(session) || isInteractiveProjectLead(session))
       && (session.nativeContextNeedsCheckpoint || meta?.failurePhase === 'native_context' || meta?.reason === 'native_context');
     const resume = (lease) => store.mutateSession(sessionId, async (latest) => {
+      await assertActiveProjectQueue(store, latest);
       if (isOrdinarySuperMaster(latest)) {
         if (latest.memberId !== member.memberId) {
           throw new QueueError(403, 'Only the Super Master owner may recover this session.');
@@ -1788,9 +1931,12 @@ function createQueueService({
 }
 
 module.exports = {
+  bindDirectAssistantSteers,
   belongsToSuperMasterSteer,
   createQueueService,
+  sanitizeQueuedReplyTo,
   queueSnapshot,
+  persistedQueueExecutionOptions,
   queuePressureSnapshot,
   liveEditLock,
   hasActiveTurns,
@@ -1814,6 +1960,7 @@ module.exports = {
   PRE_START_RETRY_DELAYS_MS,
   NATIVE_CONTEXT_RECOVERY_NOTICE,
   FRESH_PAGE_CONTEXT_NOTICE,
+  nativeRecoveryReceiptPatch,
   needsFreshPageContext,
   isNativeReplaySource,
   nativeWakeRegistration,

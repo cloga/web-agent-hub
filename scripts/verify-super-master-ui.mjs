@@ -2,8 +2,7 @@ import assert from 'node:assert/strict';
 
 let nativeReplayQueueVersion = 0;
 
-export async function verifySuperMasterCollaboration(evaluate, viewport, { capture, pressEnter, tapSummary, setTimezone }) {
-  await setTimezone('Asia/Shanghai');
+export async function verifySuperMasterWorkOrderLinks(evaluate, viewport) {
   const saved = await evaluate(`(() => {
     const { state, smPanelState, renderMessages, setSuperMasterTestHooks } = layoutFixture;
     window.collaborationFixtureState = {
@@ -24,17 +23,14 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
     const sessionId = 'sm-collaboration-probe';
     const batch = (runId, status, result) => ({ role: 'system', sessionId, turnId: 'turn',
       messageId: 'smrun_' + runId, superMasterRun: { runId, status, createdAt: '2026-01-01T00:00:00Z',
-        results: [{ hostId: 'same-node', ...result }] } });
-    const first = batch('first', 'partial', { status: 'timeout', error: 'Super Master overall query deadline exceeded.',
+        relatedWorkOrders: [], results: [{ hostId: 'same-node', ...result }] } });
+    const first = batch('first', 'partial', { status: 'timeout',
       checkedAt: '2026-01-01T00:01:00Z' });
     first.seq = 3;
-    first.superMasterRun.unavailableSources = first.superMasterRun.results;
-    delete first.superMasterRun.results;
-    const second = batch('second', 'completed', { status: 'ok', answer: 'Second batch reply [source](https://example.com/source)',
+    first.content = 'Stored receipt summary';
+    const second = batch('second', 'completed', { status: 'ok', answer: 'Source reply',
       checkedAt: '2026-01-01T00:00:00Z' });
     second.seq = 4;
-    second.superMasterRun.relatedWorkOrders = [{ roomId: 'group', targetSessionId: 'execution' }];
-    first.superMasterRun.relatedWorkOrders = second.superMasterRun.relatedWorkOrders;
     const linked = { workOrderId: 'linked', roomId: 'group', targetSessionId: 'execution', title: 'Linked task',
       status: 'completed', verificationStatus: 'pending_verification', bucket: 'in_flight' };
     smPanelState.activeWorkOrders = [linked, { ...linked, workOrderId: 'other', targetSessionId: 'unrelated' }];
@@ -50,200 +46,38 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
   })()`);
   assert.equal(saved, viewport);
   try {
-    const initial = await evaluate(`(() => {
-      const card = document.querySelector('.sm-collab-card');
-      return { summaries: document.querySelectorAll('.sm-collab-summary').length, open: card.open,
-        legacyErrors: card.textContent.split('Super Master overall query deadline exceeded.').length - 1,
-        timeoutReasons: card.querySelectorAll('.sm-source-empty.is-err').length,
-        unknown: card.textContent.includes('执行状态未知'),
-        offline: card.textContent.includes('离线'),
-        linked: [...card.querySelectorAll('[data-collab-work-order]')].map((el) => el.dataset.collabWorkOrder),
-        localTimes: card.querySelector('.sm-collab-batch-label').textContent.includes('08:00')
-          && card.querySelector('.sm-source-time').textContent.includes('08:01') };
-    })()`);
-    console.log(`[collaboration ${viewport}px] ${JSON.stringify(initial)}`);
-    assert.deepEqual(initial, { summaries: 1, open: true, legacyErrors: 0, timeoutReasons: 1,
-      unknown: true, offline: false, linked: ['linked'], localTimes: true });
-    assert.equal(await evaluate(`(() => {
-      const card = document.querySelector('.sm-collab-card');
-      return card.textContent.includes('执行：已完成') && card.textContent.includes('验收：待验收')
-        && card.querySelectorAll('.sm-jump-btn[data-session-target="execution"]').length === 1;
-    })()`), true);
-    await evaluate(`document.querySelector('.sm-collab-summary').focus()`);
-    await pressEnter();
-    const collapsed = await evaluate(`(() => {
-      const card = document.querySelector('.sm-collab-card');
-      const summary = card.querySelector('summary');
-      const stat = [...summary.querySelectorAll('.sm-collab-stat')];
-      const css = getComputedStyle(summary, '::before');
-      return { cards: document.querySelectorAll('.sm-collab-card').length, open: card.open,
-        stats: stat.map((item) => item.textContent), warning: Boolean(summary.querySelector('.is-warn')),
-        nowrap: stat.every((item) => getComputedStyle(item).whiteSpace === 'nowrap'),
-        arrow: css.borderLeftWidth === '6px' && css.transform === 'none',
-        fits: card.scrollWidth <= card.clientWidth + 1 };
-    })()`);
-    assert.deepEqual(collapsed, { cards: 1, open: false, stats: ['协作记录', '2 批', '1 回执', '1 未回执'],
-      warning: true, nowrap: true, arrow: true, fits: true });
-    await capture(`collaboration-${viewport}-collapsed`);
-    await evaluate(`document.querySelector('.sm-collab-summary').focus()`);
-    if (viewport <= 390) await tapSummary();
-    else await pressEnter();
-    const expanded = await evaluate(`(() => {
-      const card = document.querySelector('.sm-collab-card');
-      return { open: card.open, arrow: getComputedStyle(card.querySelector('summary'), '::before').transform !== 'none',
-        fits: card.scrollWidth <= card.clientWidth + 1,
-        batches: card.querySelectorAll('.sm-collab-body').length,
-        timeout: card.querySelector('.sm-source-empty')?.textContent.includes('等待查询回执已超时'),
-        answer: card.querySelector('.sm-source-quote')?.textContent.includes('Second batch reply'),
-        counts: card.querySelector('.sm-collab-counts').textContent,
-        jumps: card.querySelectorAll('.sm-jump-btn[data-session-target]').length };
-    })()`);
-    assert.deepEqual(expanded, { open: true, arrow: true, fits: true, batches: 2, timeout: true, answer: true,
-      counts: '2 次来源核查 · 1 个已识别独立来源', jumps: 2 });
-    await capture(`collaboration-${viewport}-expanded`);
-    const updated = await evaluate(`(async () => {
-      const app = layoutFixture;
-      const { state, handleHubEvent } = app;
-      const card = document.querySelector('.sm-collab-card');
-      const summary = card.querySelector('summary');
-      const link = card.querySelector('[data-run-id="second"] a[href]');
-      const secondBatch = card.querySelectorAll('.sm-collab-body')[1];
-      const [first, second] = state.messages;
-      const history = structuredClone(state.messages);
-      const run = { ...first.superMasterRun, status: 'completed', unavailableSources: [],
-        results: [{ hostId: 'same-node', status: 'ok', answer: 'Late reply', checkedAt: '2026-01-01T00:01:30Z' }] };
-      const emit = (run) => handleHubEvent({ type: 'super_master.run', sessionId: state.activeSessionId, payload: { run } });
-      link.focus();
-      emit(run); emit(run); emit(first.superMasterRun);
-      handleHubEvent({ type: 'session.history', sessionId: state.activeSessionId, payload: { messages: history } });
-      const late = card.open && document.activeElement === link && link.isConnected
-        && card.querySelectorAll('.sm-collab-body')[1] === secondBatch && card.textContent.includes('Late reply')
-        && summary.querySelector('.is-ok') && state.messages.length === 2;
-      const answerLink = secondBatch.querySelector('a[href]');
-      answerLink.focus();
-      emit({ ...second.superMasterRun, completedAt: '2026-01-01T00:01:00Z',
-        results: [...second.superMasterRun.results, { hostId: 'other-node', status: 'ok', answer: 'Another node' }] });
-      const answerFocus = document.activeElement.matches('.sm-source-quote a[href]')
-        && document.activeElement.getAttribute('href') === answerLink.getAttribute('href');
-      const tail = Array.from({ length: 20 }, (_, i) => ({
-        role: 'assistant', messageId: 'tail-' + i, seq: 5 + i, content: 'Later message ' + i,
-      }));
-      state.messages.push(...tail);
-      state.messagePaging.hasMore = true;
-      state.messagePaging.nextBeforeCursor = first.messageId;
-      app.renderMessages();
+    const visible = await evaluate(`(() => {
+      const { state, handleHubEvent } = layoutFixture;
       const pane = document.getElementById('messages');
-      summary.focus({ preventScroll: true });
-      pane.scrollTop += summary.getBoundingClientRect().top - pane.getBoundingClientRect().top + 5;
-      const summaryOffset = () => summary.getBoundingClientRect().top - pane.getBoundingClientRect().top;
-      const before = summaryOffset();
-      const restore = app.setSuperMasterTestHooks({ api: async () => ({ messages: [
-        { messageId: 'other-turn', role: 'user', turnId: 'previous', seq: 1, content: 'Earlier message' },
-        { ...second, seq: 2, messageId: 'smrun_earlier', superMasterRun: { ...second.superMasterRun, runId: 'earlier' } },
-        first,
-      ] }) });
-      try {
-        const currentSecondBatch = card.querySelector('[data-run-id="second"]');
-        await app.loadEarlierMessages();
-        const page = { open: card.open, same: card === document.querySelector('.sm-collab-card'),
-          focus: document.activeElement === summary, batches: card.querySelectorAll('.sm-collab-body').length,
-          sameBatch: currentSecondBatch === card.querySelector('[data-run-id="second"]'),
-          anchored: before < 0 && before >= -6 && Math.abs(summaryOffset() - before) <= 1,
-          fresh: card.textContent.includes('Late reply'), messages: state.messages.length - tail.length };
-        const lastLink = card.querySelector('[data-run-id="second"] a[href]');
-        lastLink.focus();
-        state.messagePaging.viewingOlder = false;
-        handleHubEvent({ type: 'session.history', sessionId: state.activeSessionId, payload: { messages: [
-          ...state.messages, { messageId: 'barrier', seq: 3.5, role: 'assistant', turnId: 'turn', content: 'Between batches' },
-        ] } });
-        const split = document.querySelectorAll('.sm-collab-card');
-        const keys = [...split].map((details) => details.dataset.collapseKey);
-        if (!keys.every(Boolean) || new Set(keys).size !== keys.length) throw new Error('Split cards must have distinct disclosure keys');
-        const splitFocus = split.length === 2 && split[1].open
-          && document.activeElement === split[1].querySelector('a[href]');
-        if (split[0].open) split[0].querySelector('summary').click();
-        split[1].querySelector('summary').focus();
-        state.messages = state.messages.filter((message) => message.messageId !== 'barrier');
-        app.renderMessages();
-        const merged = document.querySelector('.sm-collab-card');
-        return { late: Boolean(late), answerFocus, page, split: splitFocus,
-          merged: merged === card && merged.dataset.collapseKey === keys[0] && merged.open && document.activeElement === summary };
-      } finally {
-        restore();
-      }
-    })()`);
-    assert.deepEqual(updated, { late: true, answerFocus: true, page: { open: true, same: true, focus: true, batches: 3, sameBatch: true, anchored: true, fresh: true, messages: 4 },
-      split: true, merged: true });
-    assert.equal(await evaluate(`(() => {
-      const card = document.querySelector('.sm-collab-card');
-      card.querySelector('summary').click();
-      return card.open;
-    })()`), false);
-    assert.equal(await evaluate(`(() => {
-      const { state, smPanelState, renderMessages, buildSuperMasterRunCard, handleHubEvent } = layoutFixture;
-      const success = { runId: 'success', status: 'completed', results: [{ status: 'ok', answer: 'Returned' }] };
-      const empty = { status: 'completed', checkedCount: 0, okCount: 0, results: [] };
-      const statuses = buildSuperMasterRunCard([{ status: 'partial', results: [
-        { status: 'failed', error: 'Super Master synchronous wait deadline exceeded.' },
-        { status: 'failed', failureReason: 'timeout' },
-        { status: 'offline' }, { status: 'forbidden' }, { status: 'mcp_unavailable' }, { status: 'failed' },
-        { status: 'timeout', executionState: 'confirmed_stopped', stages: { reply: 'storage_deadline' } },
-        { status: 'pending', executionState: 'still_running' },
-      ] }]).textContent;
-      if (buildSuperMasterRunCard([success]).firstElementChild.open) throw new Error('Successful run should start collapsed');
-      if (buildSuperMasterRunCard([empty]).textContent.includes('全部已回执')) throw new Error('Empty run must not claim success');
-      if (!/离线/.test(statuses) || !/无权限/.test(statuses) || !/MCP 不可用/.test(statuses) || !/执行失败/.test(statuses)
-          || (statuses.match(/等待查询回执已超时/g) || []).length !== 3 || /deadline exceeded|storage_deadline/.test(statuses)
-          || !statuses.includes('执行状态：已确认停止') || !statuses.includes('执行状态：已报告启动，未确认停止')) {
-        throw new Error('Failure types must be distinct and legacy and structured deadline reasons localized once each');
-      }
-      const [first, second] = state.messages.filter((msg) => msg.superMasterRun).slice(-2);
-      const pending = { runId: 'pending', status: 'running', results: [{ status: 'pending', hostId: 'same-node' }],
-        relatedWorkOrders: [{ roomId: 'different-room', targetSessionId: 'execution' }] };
-      state.messages = [{ ...first, superMasterRun: success }, { ...second, turnId: 'next-turn', superMasterRun: pending }];
-      renderMessages();
-      const pendingCard = document.querySelectorAll('.sm-collab-card')[1];
-      if (pendingCard.open) throw new Error('Pending run should start collapsed');
-      const emitTimeout = (checkedAt) => handleHubEvent({ type: 'super_master.run', sessionId: state.activeSessionId,
-        payload: { run: { ...pending, status: 'partial', results: [{ status: 'timeout', hostId: 'same-node', checkedAt }] } } });
-      emitTimeout('2026-01-01T00:01:00Z');
-      if (!pendingCard.open) throw new Error('A new exception should open automatically');
-      pendingCard.querySelector('summary').click();
-      emitTimeout('2026-01-01T00:02:00Z');
-      if (pendingCard.open) throw new Error('An update should respect manual collapse');
-      const orders = smPanelState.activeWorkOrders;
-      smPanelState.activeWorkOrders = [...orders, { ...orders[0], workOrderId: 'ambiguous' }];
-      try {
-        const ambiguous = buildSuperMasterRunCard([{ ...success, relatedWorkOrders: [
-          { roomId: 'group', targetSessionId: 'execution' }, { roomId: 'group' },
-        ] }]);
-        if (ambiguous.querySelector('[data-collab-work-order]')) throw new Error('Ambiguous or partial keys must not link');
-      } finally {
-        smPanelState.activeWorkOrders = orders;
-      }
-      return !document.querySelector('[data-collab-work-order]') && document.querySelectorAll('.sm-collab-card').length === 2
+      const [first, second] = state.messages;
+      if (pane.childElementCount !== 0) throw new Error('Empty link arrays must not leave receipt rows');
+      handleHubEvent({ type: 'super_master.run', sessionId: state.activeSessionId, payload: {
+        run: { ...second.superMasterRun, relatedWorkOrders: [{ roomId: 'group', targetSessionId: 'execution' }] },
+      } });
+      const row = pane.querySelector('.sm-order-links');
+      const button = row.querySelector('[data-ledger-target="linked"]');
+      const key = row.dataset.renderKey;
+      button.focus({ preventScroll: true });
+      handleHubEvent({ type: 'session.history', sessionId: state.activeSessionId,
+        payload: { messages: structuredClone([first, { ...second, superMasterRun: {
+          ...second.superMasterRun, completedAt: '2026-01-01T00:02:00Z',
+        } }]) } });
+      return pane.childElementCount === 1 && row === pane.firstElementChild && key && row.dataset.renderKey === key
+        && row.scrollWidth <= row.clientWidth + 1 && document.activeElement === button
+        && row.querySelectorAll('[data-session-target]').length === 2
+        && !pane.querySelector('details, .sm-collab-card, .sm-collab-body')
+        && !/协作记录|Stored receipt summary|Source reply/.test(pane.textContent)
         && window.collaborationFixtureRequests === 0;
-    })()`), true);
+    })()`);
+    assert.equal(visible, true, `${viewport}px: only actionable work-order navigation occupies a row after receipt replay`);
     const rework = await evaluate(`(() => {
-      const { state, smPanelState, buildSuperMasterRunCard } = layoutFixture;
-      const timedOut = [
-        ['confirmed_stopped', '执行状态：已确认停止'],
-        ['still_running', '执行状态：已报告启动，未确认停止'],
-        ['unknown', '执行状态未知'],
-      ].map(([executionState, expected]) => {
-        const card = buildSuperMasterRunCard([{ requiredMcp: 'synthetic-service', status: 'partial',
-          results: [{ status: 'timeout', executionState, error: 'Super Master overall query deadline exceeded.' }] }]);
-        const diagnosis = card.querySelector('.sm-source-diagnosis').textContent;
-        return diagnosis.split('等待查询回执已超时。').length === 2 && !/停止|deadline|离线/.test(diagnosis)
-          && diagnosis.includes('不会改动宿主或重新发送消息') && card.textContent.includes(expected);
-      });
+      const { state, smPanelState, buildSuperMasterOrders } = layoutFixture;
       const [linked, unrelated] = smPanelState.activeWorkOrders;
       const sessions = state.sessions;
       const roomOrders = state.roomWorkOrders;
       const secondary = { sessionId: 'secondary', workOrderId: linked.workOrderId, workOrderRoomId: linked.roomId };
-      const resolve = (targetSessionId) => Array.from(buildSuperMasterRunCard([{ status: 'partial',
-        relatedWorkOrders: [{ roomId: linked.roomId, targetSessionId }],
-      }]).querySelectorAll('[data-collab-work-order]'), (button) => button.dataset.collabWorkOrder);
+      const resolve = (targetSessionId) => Array.from(buildSuperMasterOrders([{ roomId: linked.roomId, targetSessionId }])
+        .querySelectorAll('[data-ledger-target]'), (button) => button.dataset.ledgerTarget);
       try {
         state.sessions = [...sessions, secondary, { ...secondary, sessionId: 'wrong-room', workOrderRoomId: 'another-room' },
           { sessionId: 'verifier', targetWorkOrderId: linked.workOrderId, targetWorkOrderRoomId: linked.roomId },
@@ -257,7 +91,7 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
         const duplicateSnapshot = resolve(linked.targetSessionId);
         const untrusted = ['wrong-room', 'verifier', 'recovered-session'].flatMap(resolve);
         smPanelState.activeWorkOrders = [linked, { ...unrelated, targetSessionId: 'secondary' }];
-        return { timedOut, cachedSession, roomNode, duplicateSnapshot, untrusted, conflictingEvidence: resolve('secondary') };
+        return { cachedSession, roomNode, duplicateSnapshot, untrusted, conflictingEvidence: resolve('secondary') };
       } finally {
         state.sessions = sessions;
         state.roomWorkOrders = roomOrders;
@@ -273,8 +107,8 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
         relatedWorkOrders: [{ roomId: order.roomId, targetSessionId: target.sessionId }] };
       state.messages.push({ role: 'system', messageId: 'binding', turnId: 'binding', superMasterRun: run });
       renderMessages();
-      const card = document.querySelector('[data-run-id="binding"]').closest('details');
-      const hasLink = () => Boolean(card.querySelector('[data-collab-work-order="linked"]'));
+      const row = document.querySelector('[data-session-target="refreshed-execution"]').closest('.sm-order-links');
+      const hasLink = () => Boolean(row.querySelector('[data-ledger-target="linked"]'));
       const before = hasLink();
       const requests = [];
       const restore = setSuperMasterTestHooks({ api: async (route) => {
@@ -299,7 +133,7 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
       ], results: [{ status: 'timeout' }] };
       state.messages.push({ role: 'system', messageId: 'navigation', turnId: 'navigation', superMasterRun: run });
       renderMessages();
-      const button = document.querySelector('[data-collab-work-order="linked"]');
+      const button = document.querySelector('[data-render-key$=":linked-orders:navigation"] [data-ledger-target="linked"]');
       const requests = [];
       let respond;
       const restore = setSuperMasterTestHooks({ api: (route) => {
@@ -326,16 +160,16 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
         const open = !ledger.classList.contains('hidden');
         document.getElementById('sm-ledger-close').click();
         return { requests, open, focusedOrder, initialFocus, settledFocus, preservedTab, closed: ledger.classList.contains('hidden'),
-          restoredFocus: document.activeElement.matches('[data-collab-work-order="linked"]') && !button.isConnected,
+          restoredFocus: document.activeElement.matches('[data-ledger-target="linked"]') && !button.isConnected,
           unrelatedStillInLedger: Boolean(ledger.querySelector('[data-ledger-wo-id="other"]')),
-          liveAcceptance: document.querySelector('.sm-collab-order')?.textContent.includes('验收：已验收') };
+          liveAcceptance: document.querySelector('.sm-order-link')?.textContent.includes('验收：已验收') };
       } finally {
         document.getElementById('sm-ledger-close').click();
         restore();
       }
     })()`);
     assert.deepEqual({ rework, refreshedBinding, navigation }, {
-      rework: { timedOut: [true, true, true], cachedSession: ['linked'], roomNode: ['linked'],
+      rework: { cachedSession: ['linked'], roomNode: ['linked'],
         duplicateSnapshot: ['linked'], untrusted: [], conflictingEvidence: [] },
       refreshedBinding: { before: false, after: true, removed: true, requests: ['/api/sessions', '/api/sessions'] },
       navigation: { requests: ['/api/super-master/work-orders?limit=100&offset=0&status=all'],
@@ -351,72 +185,7 @@ export async function verifySuperMasterCollaboration(evaluate, viewport, { captu
       layoutFixture.renderSessions();
       layoutFixture.renderMessages();
     })()`);
-    await setTimezone('');
   }
-}
-
-export async function verifyMcpSourceFailureUi(evaluate, viewport) {
-  await evaluate(`(() => {
-    const app = layoutFixture;
-    const { activeSessionId, selectedHostId } = app.state;
-    const check = (condition, message) => { if (!condition) throw new Error(message); };
-    const failed = { hostId: 'other-host', displayName: 'Failed host', status: 'mcp_unavailable',
-      failureReason: 'mcp_inventory_unknown', error: 'sign-in required', checkedAt: '2026-01-01T00:00:00Z' };
-    const run = { runId: 'mixed', requiredMcp: 'synthetic-service', okCount: 1, unavailableCount: 1,
-      unavailableSources: [failed], results: [
-        { hostId: 'host-0', status: 'ok', answer: 'First answer retained' }, failed,
-      ] };
-    const pending = { hostId: 'other-host', displayName: 'Failed host', status: 'pending' };
-    const nextRun = { runId: 'next', requiredMcp: 'synthetic-service', status: 'running',
-      unavailableSources: [pending], results: [pending] };
-    const mountCard = () => {
-      const row = app.buildSuperMasterRunCard([run, nextRun]);
-      document.getElementById('messages').appendChild(row);
-      row.querySelector('details').open = true;
-      return row;
-    };
-    app.state.selectedHostId = 'host-0';
-    let row;
-    try {
-      row = mountCard();
-      check(row.querySelector('.sm-source-quote').textContent.includes('First answer retained'), 'success receipt preserved');
-      check(row.textContent.includes('Failed host') && row.textContent.includes('synthetic-service')
-        && row.textContent.includes('MCP 不可用') && !/sign-in required|未登录/.test(row.textContent),
-        'missing inventory renders no claim that login is required');
-      const hint = row.querySelector('.sm-source-diagnosis button');
-      check(row.querySelectorAll('button').length === 1 && hint.offsetHeight >= 36, 'only a touch-sized local action');
-      check(row.querySelectorAll('.sm-collab-batch-label').length === 2
-        && row.querySelectorAll('.sm-source-diagnosis').length === 1
-        && row.textContent.includes('正在等待节点回执'), 'pending source in another batch has no failure action');
-      check(row.scrollWidth <= row.clientWidth + 1, 'MCP source card fits viewport');
-      hint.click(); hint.click();
-      check(hint.getAttribute('aria-expanded') === 'true', 'repeat clicks only toggle local guidance');
-      hint.click();
-      check(hint.getAttribute('aria-expanded') === 'false' && row.querySelector('.sm-pill.is-warn'), 'ignore leaves receipt failed');
-      const oldBatch = hint.closest('.sm-collab-body');
-      row.remove(); row = mountCard();
-      const replacement = row.querySelector('.sm-source-diagnosis button');
-      check(replacement.getAttribute('aria-expanded') === 'false',
-        'identical receipt preserves local dismissal across renders');
-      check(app.findSuperMasterBatchFocus(oldBatch, replacement.closest('.sm-collab-body'), hint) === replacement,
-        'focus returns only to the same receipt');
-      failed.checkedAt = '2026-01-01T00:00:01Z';
-      failed.status = 'timeout';
-      failed.failureReason = 'timeout';
-      row.remove(); row = mountCard();
-      const newer = row.querySelector('.sm-source-diagnosis button');
-      check(newer.getAttribute('aria-expanded') === 'true',
-        'new receipt does not inherit dismissal');
-      check(!app.findSuperMasterBatchFocus(oldBatch, newer.closest('.sm-collab-body'), hint),
-        'new receipt does not inherit focus');
-      check(app.state.activeSessionId === activeSessionId && app.state.selectedHostId === 'host-0',
-        'local hint never selects or manages the current host');
-    } finally {
-      row?.remove();
-      app.state.selectedHostId = selectedHostId;
-    }
-  })()`);
-  console.log(`[verify-super-master-ui] ${viewport}px: mixed MCP receipts, scoped local dismissal and containment verified.`);
 }
 
 export async function verifySuperMasterUi(evaluate, viewport) {
@@ -440,15 +209,15 @@ export async function verifySuperMasterUi(evaluate, viewport) {
     const old = { sessionId: 'sm-ui-old', isSuperMaster: true, hostId: 'host-0', title: 'Super Master',
       updatedAt: new Date().toISOString() };
     const archived = { ...old, archivedAt: new Date().toISOString(), nextSessionId: 'sm-ui-new' };
-    const next = { ...old, sessionId: 'sm-ui-new', previousSessionId: old.sessionId, hostId: 'host-1',
-      superMasterRetiredTurns: [{ hostId: 'host-0', turnId: 'ui-auto-turn' }] };
+    const next = { ...old, sessionId: 'sm-ui-new', previousSessionId: old.sessionId };
+    const moved = { ...old, hostId: 'host-1', superMasterRetiredTurns: [{ hostId: 'host-0', turnId: 'ui-failover-turn' }] };
     const resetNext = { ...old, sessionId: 'sm-ui-reset', previousSessionId: old.sessionId, runnerEpoch: 1 };
     const resetArchived = { ...old, archivedAt: new Date().toISOString(), nextSessionId: resetNext.sessionId };
     let steerSession;
     const compacted = { ...old, runnerEpoch: 2 };
     const compactMessage = { messageId: 'compact-ui', role: 'system', content: 'Compacted in place',
       compactMeta: { runnerEpoch: 2 } };
-    let mode = 'busy', release, releaseSelection, calls = 0, resetCalls = 0, selected = '', preview = '', turnEntered = false, selectionEntered = false;
+    let mode = 'busy', release, calls = 0, resetCalls = 0, selected = '', preview = '', turnEntered = false;
     const pageRequests = [];
     let historyBarrier = null;
     let releaseSessionList;
@@ -484,6 +253,9 @@ export async function verifySuperMasterUi(evaluate, viewport) {
         if (path === '/api/super-master/session/rollover') {
           calls++;
           check(JSON.parse(options.body).sessionId === old.sessionId, 'rollover submits exact active session');
+          if (mode === 'native-busy') throw Object.assign(new Error('当前还有执行中或待处理的指令，请处理后再开启新阶段。'),
+            { status: 409, code: 'SUPER_MASTER_TURN_ACTIVE' });
+          if (mode === 'native-network') throw new TypeError('Failed to fetch');
           await new Promise((resolve) => { release = resolve; });
           return { session: next, previousSession: { ...archived, runnerEpoch: compacted.runnerEpoch }, notice: 'New phase opened' };
         }
@@ -535,11 +307,11 @@ export async function verifySuperMasterUi(evaluate, viewport) {
             return { ...snapshot, queued: true };
           }
           turnEntered = true;
-          if (mode === 'auto-defer') await new Promise((resolve) => { release = resolve; });
+          if (mode === 'send-defer') await new Promise((resolve) => { release = resolve; });
           return {
-          turnId: 'ui-auto-turn', session: next, previousSession: archived,
-          message: { messageId: 'ui-auto-user', sessionId: next.sessionId, role: 'user', content: 'Automatic phase instruction' },
-          systemMessages: [{ messageId: 'ui-notice', role: 'system', content: 'Failover notice' }],
+            turnId: 'ui-failover-turn', session: moved,
+            message: { messageId: 'ui-failover-user', sessionId: old.sessionId, role: 'user', content: 'Stay in this phase' },
+            systemMessages: [{ messageId: 'ui-notice', role: 'system', content: 'Failover notice' }],
           };
         }
         throw new Error('Unexpected request: ' + path);
@@ -548,12 +320,11 @@ export async function verifySuperMasterUi(evaluate, viewport) {
         app.saveDraft(state.activeSessionId, input.value);
         selected = id; state.activeSessionId = id; state.messages = [];
         app.restoreDraft(id, { replace: true });
-        if (mode === 'auto-defer' && id === next.sessionId) {
-          selectionEntered = true;
-          await new Promise((resolve) => { releaseSelection = resolve; });
-        }
       },
-      showTurnRailPreview: (_title, text) => { preview = text; },
+      showTurnRailPreview: (title, text, duration, options) => {
+        preview = text;
+        if (options?.tone === 'error') app.showTurnRailPreview(title, text, duration, options);
+      },
     });
     try {
       state.sessions = [old]; state.activeSessionId = old.sessionId; state.messages = [];
@@ -578,10 +349,15 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       check(state.queuedTurns[0].sessionId === old.sessionId, 'queue remains attached to the permanent session');
       check(!state.sessions.find((s) => s.sessionId === old.sessionId).archivedAt, 'current history is never archived');
       check(document.querySelector('.context-compact-divider .context-compact-text')?.textContent === 'Compacted in place', 'compaction divider rendered in the same stream');
-      state.sessions.push({ ...archived, sessionId: 'sm-ui-history' });
+      state.sessions.push(
+        { ...archived, sessionId: 'sm-ui-history', archivedAt: '2026-12-12T00:00:00Z', updatedAt: '2026-12-17T00:00:00Z' },
+        { ...archived, sessionId: 'sm-ui-recent-b', archivedAt: '2026-12-16T00:00:00Z', updatedAt: '2026-12-16T00:00:00Z' },
+        { ...archived, sessionId: 'sm-ui-recent-a', archivedAt: '2026-12-16T00:00:00Z', updatedAt: '2026-12-16T00:00:00Z' },
+      );
       await app.openSuperMasterPolicyModal();
       const history = document.getElementById('sm-history-select');
-      check([...history.options].some((option) => option.value === 'sm-ui-history'), 'legacy archive remains reachable in settings');
+      check([...history.options].map((option) => option.value).join(',') === ',sm-ui-recent-a,sm-ui-recent-b,sm-ui-history',
+        'legacy archive order is stable, newest by archive date even after old phases receive updates');
       for (const theme of ['tech', 'business', 'playful']) {
         document.documentElement.dataset.theme = theme;
         const box = modal.querySelector('.modal-card').getBoundingClientRect();
@@ -732,16 +508,58 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       history.value = 'sm-ui-history'; history.dispatchEvent(new Event('change'));
       check(selected === 'sm-ui-history', 'history selector opens the legacy archived session');
       state.activeSessionId = old.sessionId;
+      modal.classList.add('hidden');
       input.value = 'Carry the manual phase draft';
       app.saveDraft(next.sessionId, '');
-      await app.openSuperMasterPolicyModal();
-      button.click();
-      button.click();
-      check(calls === 3 && button.disabled, 'manual phase action submits once');
+      const rolloverAction = () => document.querySelector('[data-action="inline-sm-rollover"]');
+      const nativeMessage = (seq) => ({ messageId: 'native-' + seq, seq, role: 'system', sessionId: old.sessionId,
+        content: 'Copilot 已原生压缩上下文 ×2 · 120,000 → 38,000 tokens',
+        compactMeta: { reason: 'native_sdk_compaction', native: true, count: 2, runnerEpoch: 2 } });
+      state.messages = [{ ...compactMessage, seq: 1 }, nativeMessage(2)];
+      app.renderMessages({ forceScroll: true });
+      check(rolloverAction()?.textContent === '开启新阶段', 'latest native divider renders a direct rollover action');
+      state.messages.push(nativeMessage(3));
+      app.renderMessages({ forceScroll: true });
+      const nativeDividers = document.querySelectorAll('.context-native-compact-divider');
+      check(nativeDividers.length === 2 && !nativeDividers[0].querySelector('button')
+        && nativeDividers[1].contains(rolloverAction()), 'a new divider moves the action off the previous one');
+      const nativeBox = nativeDividers[1].getBoundingClientRect();
+      check(nativeBox.left >= 0 && nativeBox.right <= innerWidth && rolloverAction().getBoundingClientRect().height >= 34,
+        'native divider fits the viewport and has a usable touch target');
+      check(getComputedStyle(nativeDividers[1]).borderTopStyle === 'dashed', 'native divider is distinct from a checkpoint');
+      state.messagePaging.hasNewer = true;
+      app.renderMessages({ forceScroll: true });
+      check(!rolloverAction(), 'an older message window never offers rollover on an old divider');
+      state.messagePaging.hasNewer = false;
+      const oldIndex = state.sessions.findIndex((session) => session.sessionId === old.sessionId);
+      const currentOld = state.sessions[oldIndex];
+      state.sessions[oldIndex] = { ...currentOld, archivedAt: archived.archivedAt };
+      app.renderMessages({ forceScroll: true });
+      check(!rolloverAction(), 'archived phase has no rollover action');
+      state.sessions[oldIndex] = currentOld;
+      app.renderMessages({ forceScroll: true });
+      for (const [failure, expected] of [['native-busy', '还有执行中或待处理'], ['native-network', '网络连接异常']]) {
+        mode = failure;
+        rolloverAction().click();
+        await Promise.resolve();
+        const toast = document.getElementById('turn-rail-preview');
+        check(toast.classList.contains('is-error') && !toast.classList.contains('hidden') && toast.textContent.includes(expected)
+          && toast.getBoundingClientRect().width > 0 && modal.classList.contains('hidden'), failure + ' is visible in the conversation');
+        check(!rolloverAction().disabled && rolloverAction().textContent === '开启新阶段', 'failure restores the action for retry');
+      }
+      mode = 'native-success';
+      rolloverAction().click();
+      rolloverAction().click();
+      check(calls === 5 && rolloverAction().disabled && rolloverAction().textContent === '正在开启…',
+        'inline rollover has a visible pending state and submits once');
+      state.messages.push(nativeMessage(4));
+      app.renderMessages({ forceScroll: true });
+      rolloverAction().click();
+      check(calls === 5 && rolloverAction().disabled, 'a streaming rerender cannot re-enable the pending action');
       release();
       for (let i = 0; button.disabled && i < 10; i++) await Promise.resolve();
-      check(selected === next.sessionId && preview === 'New phase opened', 'manual phase action selects the successor');
-      check(input.value === 'Carry the manual phase draft', 'manual phase action preserves the draft');
+      check(selected === next.sessionId && preview === 'New phase opened', 'inline phase action selects the successor');
+      check(input.value === 'Carry the manual phase draft', 'inline phase action preserves the draft');
       const staleArchiveList = app.loadSessions('', { skipAutoSelect: true });
       releaseSessionList(); await staleArchiveList;
       await app.openSuperMasterPolicyModal();
@@ -784,32 +602,26 @@ export async function verifySuperMasterUi(evaluate, viewport) {
         app.serverQueue.append = originalAppend;
       }
       state.sessionStreams.clear(); state.streamingTurnId = null; state.queuedTurns = [];
-      state.sessions = [old]; state.activeSessionId = old.sessionId;
-      mode = 'auto-defer';
-      const sending = app.dispatchTurn({ prompt: 'Automatic phase instruction' });
+      state.sessions = [old]; state.activeSessionId = old.sessionId; state.messages = [];
+      mode = 'send-defer';
+      const sending = app.dispatchTurn({ prompt: 'Stay in this phase' });
       for (let i = 0; !turnEntered && i < 10; i++) await Promise.resolve();
       check(turnEntered, 'turn submission is pending');
       input.value = 'New instruction typed while sending';
-      release();
-      for (let i = 0; !selectionEntered && i < 10; i++) await Promise.resolve();
-      check(selectionEntered, 'successor loading remains pending');
-      check(input.value === 'New instruction typed while sending', 'transferred draft is ready before successor loading');
-      input.value = 'Newer instruction typed while successor loads';
-      releaseSelection(); await sending;
-      check(state.activeSessionId === next.sessionId, 'automatic rollover follows the returned session');
-      check(input.value === 'Newer instruction typed while successor loads', 'automatic rollover never overwrites newer input after selection');
-      input.value = ''; app.restoreDraft(next.sessionId, { replace: true });
-      check(input.value === 'Newer instruction typed while successor loads', 'new phase draft survives reload');
-      check(state.messages.some((m) => m.messageId === 'ui-auto-user'), 'automatic rollover keeps persisted user instruction');
+      release(); await sending;
+      check(state.activeSessionId === old.sessionId && state.selectedHostId === moved.hostId, 'failover keeps the current phase');
+      check(input.value === 'New instruction typed while sending', 'in-place failover never overwrites newer input');
+      input.value = ''; app.restoreDraft(old.sessionId, { replace: true });
+      check(input.value === 'New instruction typed while sending', 'same-phase draft survives reload');
+      check(state.messages.some((m) => m.messageId === 'ui-failover-user'), 'failover retains the persisted user instruction');
       check(state.messages.some((m) => m.messageId === 'ui-notice'), 'failover notice is shown in chat');
-      check(state.sessionStreams.get(next.sessionId)?.turnId === 'ui-auto-turn', 'stream belongs to the new session');
-      check(!state.sessionStreams.has(old.sessionId), 'retired stream is removed');
-      app.handleHubEvent({ type: 'turn.delta', sessionId: next.sessionId, hostId: 'host-0',
-        turnId: 'ui-auto-turn', payload: { delta: 'Obsolete response' } });
-      check(!state.sessionStreams.get(next.sessionId).text.includes('Obsolete'), 'old host attempt is fenced');
-      app.handleHubEvent({ type: 'turn.delta', sessionId: next.sessionId, hostId: 'host-1',
-        turnId: 'ui-auto-turn', payload: { delta: 'Replacement host progress' } });
-      check(state.sessionStreams.get(next.sessionId).text.includes('Replacement host progress'),
+      check(state.sessionStreams.get(old.sessionId)?.turnId === 'ui-failover-turn', 'stream belongs to the current session');
+      app.handleHubEvent({ type: 'turn.delta', sessionId: old.sessionId, hostId: 'host-0',
+        turnId: 'ui-failover-turn', payload: { delta: 'Obsolete response' } });
+      check(!state.sessionStreams.get(old.sessionId).text.includes('Obsolete'), 'old host attempt is fenced');
+      app.handleHubEvent({ type: 'turn.delta', sessionId: old.sessionId, hostId: 'host-1',
+        turnId: 'ui-failover-turn', payload: { delta: 'Replacement host progress' } });
+      check(state.sessionStreams.get(old.sessionId).text.includes('Replacement host progress'),
         'replacement host streams even when it shares the retired attempt turn ID');
       app.renderSessions();
       check(document.querySelectorAll('.sm-entry-btn').length === 1, 'one primary Super Master entry');
@@ -856,8 +668,8 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       app.renderSessions(); app.renderMessages(); app.renderStreamingControls();
     }
   })()`);
-  assert.equal(result.calls, 3);
+  assert.equal(result.calls, 5);
   assert.equal(result.resetCalls, 1);
   assert.equal(result.width, viewport);
-  console.log(`[verify-web-mobile] Super Master ${viewport}px: phase rollover, in-place compaction, queue and draft preservation, failover and 3-theme containment verified.`);
+  console.log(`[verify-web-mobile] Super Master ${viewport}px: native compaction rollover, visible errors, in-place checkpoints, queue and draft preservation, failover and 3-theme containment verified.`);
 }

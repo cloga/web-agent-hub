@@ -362,6 +362,7 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
                 durationMs: 3200,
                 createdAt: new Date().toISOString(),
                 reasoningMeta: {
+                  replyNodeAlias: 'Super Master completion node',
                   policyMode: 'adaptive',
                   selectedMode: 'adaptive',
                   classifiedTier: 'high',
@@ -447,6 +448,7 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
             online: true,
             workspaceTree: [],
             models: ['ExampleProvider/legacy-model', 'ExampleProvider/A-very-long-model-name-for-testing-truncation'],
+            copilotQuota: { fetchedAt: new Date().toISOString(), quotaSnapshots: { chat: { isUnlimitedEntitlement: true } } },
           }];
           state.sessions.unshift({
             sessionId: 'sm-1',
@@ -477,17 +479,35 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
         await page.locator('#sm-reasoning-picker:not(.hidden)').waitFor({ timeout: 8000 });
 
         await page.getByRole('button', { name: /Super Master 策略：极高/ }).waitFor();
+        const quota = moreMenu.locator('#copilot-quota-group');
+        await more.click();
+        assert.equal(await quota.getAttribute('data-quota-state'), 'unlimited', 'Super Master falls back to Chat when Premium is absent');
+        assert.match(await quota.textContent(), /Chat · 不限量/);
+        await page.evaluate(() => {
+          const send = (turnId, offset, payload) => window.uxFixture.handleHubEvent({
+            type: 'turn.done', sessionId: 'sm-1', hostId: 'host-1', turnId,
+            ts: Date.now() + offset, payload: { length: 0, participantId: 'sm_epoch_1', ...payload },
+          });
+          send('sm-usage', 0, { copilotUsage: { currentTokens: 25, tokenLimit: 100 } });
+          send('sm-watch-report', 1, {});
+        });
+        assert.match(await quota.textContent(), /25 \/ 100 tokens/);
+        await page.keyboard.press('Escape');
         assert.equal((await reasoning.textContent()).trim(), '', 'reasoning is icon only');
         const modelId = 'ExampleProvider/A-very-long-model-name-for-testing-truncation';
         assert.match(await model.getAttribute('aria-label'), /ExampleProvider\/legacy-model/);
-        await model.selectOption({ label: '偏好 · A-very-long-model-name-for-testing-truncation' });
-        await page.getByRole('combobox', { name: /A-very-long-model-name-for-testing-truncation.*已保存/ }).waitFor();
+        await model.selectOption({ label: 'A-very-long-model-name-for-testing-truncation' });
+        await page.getByRole('combobox', { name: /A-very-long-model-name-for-testing-truncation.*已生效/ }).waitFor();
         assert.deepEqual(preferencePatches.at(-1), { model: { expectedRevision: 0, value: { mode: 'pinned', id: modelId } } });
         assert.equal(await page.evaluate(() => localStorage.getItem('web_agent_hub_model:host-1')), null);
         assert.ok((await model.boundingBox()).x < (await reasoning.boundingBox()).x, 'model precedes reasoning');
         await assertComposerBounds(page, width, { oneRow: true });
 
-        await page.locator('.reply-provenance summary').filter({ hasText: '推理：请求高，未确认' }).waitFor({ timeout: 5000 });
+        const footer = page.locator('.reply-provenance summary');
+        await footer.waitFor({ timeout: 5000 });
+        assert.deepEqual(await footer.locator('.reply-provenance-fields > span').allTextContents(), [
+          '模型：未确认', '推理：请求高，未确认', '耗时：3s', '节点：Super Master completion node',
+        ], `${width}px Super Master reply footer`);
         const slider = await reasoning.locator('svg[aria-hidden="true"] path').getAttribute('d');
 
         // The composer persists intent without changing shared policy.
@@ -518,7 +538,7 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
         await page.locator('#send-btn').click();
         await page.getByRole('button', { name: /推理深度：动态.*已保存.*极高/ }).waitFor();
         assert.equal(turnPosts.at(-1)?.reasoningEffort, 'low');
-        assert.equal(turnPosts.at(-1)?.model, undefined, 'an unverified pin never reaches the runtime');
+        assert.equal(turnPosts.at(-1)?.model, undefined, 'the API applies the saved model without a one-turn override');
         assert.equal(turnPosts.at(-1)?.executionMode, 'hitl');
 
         await more.click();
@@ -678,7 +698,7 @@ test('composer preferences reload per session and automatic model uses the exist
       await page.evaluate(renderLocalState, 'idle');
       await page.evaluate(async ({ id, inheritedModel, pendingModel }) => {
         const { state, loadSessions } = window.uxFixture;
-        state.hosts[0].models = [inheritedModel, pendingModel];
+        state.hosts[0].models = [inheritedModel, pendingModel, inheritedModel];
         localStorage.setItem('web_agent_hub_model:host-0', inheritedModel);
         await loadSessions(id);
       }, { id, inheritedModel, pendingModel });
@@ -689,8 +709,11 @@ test('composer preferences reload per session and automatic model uses the exist
     await page.goto(site.url);
     await open('a');
     await page.getByRole('combobox', { name: /Provider\/legacy/ }).waitFor();
-    await model.selectOption({ label: '不指定模型' });
-    await page.getByRole('combobox', { name: /不指定模型/ }).waitFor();
+    assert.deepEqual(await model.locator('option').evaluateAll((options) =>
+      options.map(({ value, textContent }) => [value, textContent])),
+    [['', '默认模型（自动）'], [inheritedModel, 'legacy'], [pendingModel, 'unverified']]);
+    await model.selectOption({ value: '' });
+    await page.getByRole('combobox', { name: /默认模型（自动）/ }).waitFor();
     await reasoning.click();
     const savedReasoning = page.waitForResponse((response) =>
       response.request().method() === 'PATCH' && response.request().postDataJSON()?.chatPreferences?.reasoning);
@@ -707,7 +730,7 @@ test('composer preferences reload per session and automatic model uses the exist
     await page.locator('#sm-reasoning-menu [data-effort="inherit"][aria-checked="true"]').waitFor();
     await page.reload();
     await open('a');
-    await page.getByRole('combobox', { name: /不指定模型/ }).waitFor();
+    await page.getByRole('combobox', { name: /默认模型（自动）/ }).waitFor();
     await reasoning.click();
     await page.locator('#sm-reasoning-menu [data-effort="auto"][aria-checked="true"]').waitFor();
     await page.keyboard.press('Escape');
@@ -733,8 +756,8 @@ test('composer preferences reload per session and automatic model uses the exist
     await page.locator('#session-rename-save').click();
     await rename;
     await page.locator('#session-rename-close').click();
-    await model.selectOption({ label: '偏好 · legacy' });
-    await page.getByRole('combobox', { name: /Provider\/legacy.*已保存/ }).waitFor();
+    await model.selectOption({ value: inheritedModel });
+    await page.getByRole('combobox', { name: /Provider\/legacy.*已生效/ }).waitFor();
     const renamed = page.waitForResponse((response) => response.request().postDataJSON()?.title === 'Renamed while saving a preference');
     releaseRename();
     await renamed;
@@ -743,10 +766,25 @@ test('composer preferences reload per session and automatic model uses the exist
       { revision: 2, value: { mode: 'pinned', id: inheritedModel } });
 
     sessions[0].chatPreferences.model = { revision: 3, value: { mode: 'pinned', id: pendingModel } };
-    await model.selectOption({ label: '不指定模型' });
-    await page.getByRole('combobox', { name: /Provider\/unverified.*已保存/ }).waitFor();
+    await model.selectOption({ value: '' });
+    await page.getByRole('combobox', { name: /Provider\/unverified.*已生效/ }).waitFor();
     assert.deepEqual(sessions[0].chatPreferences.model, { revision: 3, value: { mode: 'pinned', id: pendingModel } });
     assert.equal(sessions[1].chatPreferences, undefined);
+
+    await page.evaluate(({ inheritedModel }) => {
+      const { state, renderHosts } = window.uxFixture;
+      state.hosts[0].models = [inheritedModel];
+      renderHosts();
+    }, { inheritedModel });
+    assert.equal(await model.locator('option:checked').textContent(), `不可用 · ${pendingModel}`);
+    assert.match(await model.getAttribute('title'), /当前宿主未上报该模型/);
+    await page.evaluate(() => {
+      const { state, renderHosts } = window.uxFixture;
+      state.hosts[0].online = false;
+      renderHosts();
+    });
+    assert.equal(await model.locator('option:checked').textContent(), `离线 · ${pendingModel}`);
+    assert.match(await model.getAttribute('title'), /宿主机离线/);
   } finally {
     if (browser) await browser.close();
     await site.close();
@@ -790,6 +828,12 @@ test('embed-only controls stay out of the main page and Escape closes the menu b
       window.uxFixture.embedState.site = { allowedOrigins: [location.origin] };
     });
     await embed.evaluate(renderLocalState, 'idle');
+    await embed.evaluate(() => {
+      const { state, renderHosts } = window.uxFixture;
+      state.member.role = 'owner';
+      state.sessions.find((session) => session.sessionId === state.activeSessionId).hostId = 'host-1';
+      renderHosts();
+    });
     for (const selector of ['#embed-open-main', '#embed-close']) {
       const control = frame.locator(selector);
       assert.ok(await control.isVisible(), `${selector} is visible in the embedded topbar`);
@@ -800,6 +844,8 @@ test('embed-only controls stay out of the main page and Escape closes the menu b
     }
     const more = frame.locator('#composer-more-btn');
     await more.click();
+    assert.equal(await frame.locator('#copilot-quota-group').isVisible(), false, 'embed config omits account quota');
+    assert.equal(await more.getAttribute('data-quota-state'), null);
     await frame.locator('#composer-mode-status').click();
     await page.keyboard.down('Escape');
     await page.keyboard.down('Escape');
@@ -1086,6 +1132,7 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
                 reasoningMeta: {
                   requestedEffort: 'high',
                   effectiveEffort: 'high',
+                  replyNodeAlias: 'Direct completion node',
                 },
               },
             ],
@@ -1115,6 +1162,10 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
 
         const reasoning = page.locator('#sm-reasoning-btn');
         const reasoningMenu = page.locator('#sm-reasoning-menu');
+        const more = page.locator('#composer-more-btn');
+        const moreMenu = page.locator('#composer-more-menu');
+        const quota = moreMenu.locator('#copilot-quota-group');
+        assert.equal(await page.locator('#copilot-quota-picker, #copilot-quota-btn, #copilot-quota-panel').count(), 0);
 
         // 1) Readonly watch session stays unavailable
         assert.match(await reasoning.getAttribute('aria-label'), /不可调整/);
@@ -1131,6 +1182,10 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
           target.click();
         });
         await page.getByRole('button', { name: /推理深度：模型默认 · 当前会话/ }).waitFor({ timeout: 6000 });
+        await more.click();
+        assert.equal(await quota.isVisible(), false, 'DSH has no Copilot quota group in the open menu');
+        assert.equal(await more.getAttribute('data-quota-state'), null);
+        await page.keyboard.press('Escape');
 
         // 3) Switch to Copilot CLI direct chat via sidebar click
         const messagesResp = page.waitForResponse((res) => res.url().includes('/api/sessions/copilot-chat/messages'));
@@ -1142,9 +1197,143 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
         });
         await messagesResp;
         await page.getByRole('button', { name: /推理深度：模型默认 · 当前会话/ }).waitFor({ timeout: 6000 });
+        const showQuota = (remaining, { online = true, unlimited = false, age = 0, missing = false, buckets } = {}) => page.evaluate(
+          ({ remaining, online, unlimited, age, missing, buckets }) => {
+            const { state, renderHosts } = window.uxFixture;
+            const host = state.hosts.find((h) => h.hostId === 'host-1');
+            host.online = online;
+            host.copilotQuota = missing ? null : {
+              fetchedAt: new Date(Date.now() - age).toISOString(),
+              quotaSnapshots: buckets ?? {
+                premium_interactions: {
+                  remainingPercentage: remaining, isUnlimitedEntitlement: unlimited,
+                  usedRequests: 80, entitlementRequests: 100, resetDate: '2027-01-01T00:00:00.000Z',
+                },
+                chat: unlimited ? { isUnlimitedEntitlement: true } : { remainingPercentage: 70 },
+              },
+            };
+            renderHosts();
+          }, { remaining, online, unlimited, age, missing, buckets },
+        );
+        for (const [remaining, options, status, arc, details] of [
+          [21, {}, 'normal', 79, /剩余 21%/],
+          [20, {}, 'warning', 80, /剩余 20%/],
+          [5, {}, 'critical', 95, /剩余 5%/],
+          [100, { unlimited: true }, 'unlimited', 100, /不限量/],
+          [90, { missing: true }, 'unknown', 0, /暂无配额数据/],
+          [90, { online: false }, 'offline', 0, /宿主离线/],
+          [90, { age: 660_000 }, 'stale', 0, /配额数据已过期/],
+          [null, { buckets: { completions: { remainingPercentage: 12 } } }, 'warning', 88, /Completions .*12%/],
+          [null, { buckets: { premium_interactions: { isUnlimitedEntitlement: true }, chat: { remainingPercentage: 4 } } },
+            'critical', 96, /Chat .*4%/],
+          [null, { buckets: { premium_interactions: { entitlementRequests: 10 }, completions: { isUnlimitedEntitlement: true } } },
+            'unlimited', 100, /Completions .*不限量/],
+        ]) {
+          await showQuota(remaining, options);
+          const severity = status === 'warning' || status === 'critical' ? status : null;
+          assert.equal(await more.getAttribute('data-quota-state'), severity);
+          const label = await more.getAttribute('aria-label');
+          assert.equal(await more.getAttribute('title'), label);
+          assert.match(label, /执行模式：Autopilot/);
+          assert.equal(await more.getAttribute('data-mode'), 'autopilot');
+          if (severity) assert.match(label, severity === 'warning' ? /Copilot 配额：接近限额/ : /Copilot 配额：即将用尽/);
+          else assert.doesNotMatch(label, /Copilot 配额/);
+          assert.equal(await more.evaluate((button) => getComputedStyle(button, '::after').content !== 'none'), Boolean(severity));
+          await more.click();
+          assert.equal(await quota.getAttribute('data-quota-state'), status, `at ${width}px`);
+          assert.equal(await quota.locator('.copilot-quota-arc').getAttribute('stroke-dasharray'), `${arc} 100`);
+          assert.match(await quota.locator('.copilot-quota-details').textContent(), details);
+          await page.keyboard.press('Escape');
+        }
+        await showQuota(20);
+        await more.focus();
+        await page.keyboard.press('ArrowDown');
+        await quota.waitFor({ state: 'visible' });
+        assert.equal(await more.getAttribute('aria-expanded'), 'true');
+        assert.ok(await moreMenu.getByRole('group', { name: 'Copilot 配额 · 宿主默认账号' }).isVisible());
+        const ring = await quota.locator('svg').boundingBox();
+        assert.deepEqual([ring.width, ring.height], [15, 15]);
+        const focused = page.locator(':focus');
+        assert.equal(await focused.getAttribute('id'), 'mcp-settings-btn');
+        await page.keyboard.press('ArrowDown');
+        assert.equal(await focused.getAttribute('id'), 'folder-btn');
+        await page.keyboard.press('End');
+        assert.equal(await focused.getAttribute('data-mode'), 'readonly');
+        await page.keyboard.press('ArrowDown');
+        assert.equal(await focused.getAttribute('id'), 'mcp-settings-btn');
+        await page.keyboard.press('ArrowUp');
+        assert.equal(await focused.getAttribute('data-mode'), 'readonly');
+        await page.keyboard.press('Home');
+        assert.equal(await focused.getAttribute('id'), 'mcp-settings-btn');
+        await page.keyboard.press('End');
+        await page.keyboard.press('ArrowUp');
+        await page.keyboard.press('Enter');
+        assert.equal(await more.getAttribute('data-mode'), 'hitl');
+        assert.match(await more.getAttribute('aria-label'), /改前确认.*Copilot 配额：接近限额.*已用 80%/);
+        await more.click();
+        const details = quota.locator('.copilot-quota-details');
+        assert.match(await details.textContent(), /20%.*80\s*\/\s*100.*剩余 20.*重置.*Chat.*70%.*更新/);
+        const completeTurn = (offset, payload) => page.evaluate(({ offset, payload }) => {
+          window.uxFixture.handleHubEvent({
+            type: 'turn.done', sessionId: 'copilot-chat', hostId: 'host-1', turnId: `quota-turn-${offset}`,
+            ts: Date.UTC(2026, 11, 17) + offset, payload: { length: 0, ...payload },
+          });
+        }, { offset, payload });
+        const attested = /当前会话上下文 · 25 \/ 100 tokens.*输入 \/ 输出 12 \/ 0 tokens/;
+        await completeTurn(0, { copilotUsage: { currentTokens: 25, tokenLimit: 100, inputTokens: 12, outputTokens: 0 } });
+        assert.match(await details.textContent(), attested);
+        await completeTurn(2, {});
+        assert.match(await details.textContent(), attested, 'older workers can omit usage');
+        await completeTurn(3, { copilotUsage: { currentTokens: -1, tokenLimit: '103', inputTokens: 1.5 } });
+        assert.match(await details.textContent(), attested, 'bad values do not erase or advance the sample');
+        await completeTurn(1, { copilotUsage: { currentTokens: 26, tokenLimit: 100, inputTokens: 0, outputTokens: 1 } });
+        assert.match(await details.textContent(), /当前会话上下文 · 26 \/ 100 tokens.*输入 \/ 输出 0 \/ 1 tokens/);
+        const menuBox = await moreMenu.boundingBox();
+        assert.ok(menuBox && menuBox.x >= 0 && menuBox.x + menuBox.width <= width + 1, `quota menu fits ${width}px`);
+        assert.ok(await moreMenu.evaluate((menu) => menu.scrollWidth === menu.clientWidth), 'quota details do not scroll horizontally');
+        await page.keyboard.press('Escape');
+        assert.equal(await moreMenu.isVisible(), false);
+        assert.equal(await focused.getAttribute('id'), 'composer-more-btn');
+        await page.evaluate(() => {
+          const host = window.uxFixture.state.hosts.find((h) => h.hostId === 'host-1');
+          host.copilotQuota.fetchedAt = new Date(Date.now() - 660_000).toISOString();
+        });
+        await page.keyboard.press('ArrowUp');
+        assert.equal(await focused.getAttribute('data-mode'), 'readonly');
+        assert.match(await details.textContent(), /配额数据已过期/, 'opening refreshes an aged quota snapshot without a host render');
+        assert.equal(await more.getAttribute('data-quota-state'), null);
+        await page.locator('#prompt-input').focus();
+        assert.equal(await moreMenu.isVisible(), false, 'focusout closes the menu');
+        await more.click();
+        await reasoning.click();
+        assert.equal(await moreMenu.isVisible(), false);
+        assert.equal(await reasoningMenu.isVisible(), true);
+        await page.keyboard.press('Escape');
+        await showQuota(5);
+        await more.click();
+        await page.evaluate(() => {
+          const { state, renderHosts } = window.uxFixture;
+          state.member.role = 'member';
+          renderHosts();
+        });
+        assert.equal(await moreMenu.isVisible(), true);
+        assert.equal(await quota.isVisible(), false, 'non-owner cannot see Copilot quota in the open menu');
+        assert.equal(await details.textContent(), '');
+        assert.equal(await more.getAttribute('data-quota-state'), null);
+        assert.match(await more.getAttribute('aria-label'), /^更多 · 执行模式：改前确认$/);
+        await page.evaluate(() => {
+          const { state, renderHosts } = window.uxFixture;
+          state.member.role = 'owner';
+          renderHosts();
+        });
+        await page.keyboard.press('Escape');
         await assertComposerBounds(page, width, { oneRow: true });
 
-        await page.locator('.reply-provenance summary').filter({ hasText: '推理：请求高，未确认' }).waitFor({ timeout: 6000 });
+        const footer = page.locator('.reply-provenance summary');
+        await footer.waitFor({ timeout: 6000 });
+        assert.deepEqual(await footer.locator('.reply-provenance-fields > span').allTextContents(), [
+          '模型：未确认', '推理：请求高，未确认', '耗时：2s', '节点：Direct completion node',
+        ], `${width}px direct reply footer`);
 
         // The direct menu adds the shared reset action but still excludes adaptive.
         await reasoning.click();
@@ -1226,5 +1415,200 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
     if (browser) await browser.close();
     await site.close();
   }
+});
+
+test('Project Lead reasoning saves a session preference and sends a one-turn override on Copilot CLI and DSH', async (t) => {
+  const site = await serveLocalSite();
+  t.after(() => site.close());
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  for (const [width, adapterType] of [[360, 'copilot-cli'], [390, 'dsh'], [1280, 'copilot-cli'], [1280, 'dsh']]) {
+    await t.test(`${adapterType} at ${width}px`, async () => {
+      const context = await browser.newContext({ viewport: { width, height: 900 }, hasTouch: width <= 390, serviceWorkers: 'block' });
+      try {
+        const page = await context.newPage();
+        page.setDefaultTimeout(6000);
+        const errors = [];
+        page.on('console', (msg) => { if (msg.type() === 'error') errors.push(msg.text()); });
+        page.on('pageerror', (err) => errors.push(err.message));
+        page.on('requestfailed', (req) => errors.push(`${req.url()}: ${req.failure()?.errorText}`));
+        page.on('response', (res) => { if (res.status() >= 400) errors.push(`${res.status()} ${res.url()}`); });
+        const lead = { sessionRole: 'project_coordinator', hostId: 'lead-host', memberId: 'probe', projectId: 'proj_lead' };
+        const blocked = [
+          ['unsupported', { hostId: 'legacy-host' }],
+          ['archived', { archivedAt: '2026-12-15T00:00:00Z' }],
+          ['readonly', { hostId: 'watch-host', dshSessionId: 'native' }],
+          ['verifier', { isSuperMaster: true, sessionRole: 'super_master_verifier' }],
+          ['triage', { isSuperMaster: true, sessionRole: 'super_master_lead_triage' }],
+          ['work-order', { workOrderId: 'wo_lead' }],
+        ];
+        const sessions = [['lead', { title: 'Project Lead' }], ...blocked]
+          .map(([sessionId, fields]) => ({ ...lead, sessionId, title: sessionId, ...fields }));
+        await page.route('**/api/**', (route) => route.fulfill({ json: {
+          mode: 'poll', messages: [], queuedTurns: [], queueVersion: 1, queueCollapsed: false,
+        } }));
+        await page.goto(site.url);
+        await page.evaluate(renderLocalState, 'idle');
+        await page.evaluate(({ sessions, adapterType }) => {
+          const { state } = window.uxFixture;
+          state.hosts.push(
+            { hostId: 'lead-host', displayName: adapterType, adapterType, online: true },
+            { hostId: 'legacy-host', adapterType: 'custom-legacy', online: true },
+            { hostId: 'watch-host', adapterType: 'copilot-cli', online: true, workspaceTree: [{ sessions: [{ sessionId: 'native' }] }] },
+          );
+          state.sessions = sessions;
+        }, { sessions, adapterType });
+
+        const select = (id) => page.evaluate((id) => window.uxFixture.selectSession(id), id);
+        const picker = page.locator('#sm-reasoning-btn');
+        const options = page.locator('#sm-reasoning-options');
+        const unavailable = page.locator('#sm-reasoning-unavailable');
+        await select('lead');
+        assert.match(await picker.getAttribute('aria-label'), /模型默认 · 当前会话/);
+        await picker.click();
+        await options.waitFor({ state: 'visible' });
+        assert.equal(await unavailable.isVisible(), false);
+        await assertMenuTypography(page.locator('#sm-reasoning-menu'), width, 8);
+        if (process.env.COMPOSER_SCREENSHOT_DIR) {
+          await page.screenshot({ path: path.join(process.env.COMPOSER_SCREENSHOT_DIR, `project-lead-${adapterType}-${width}.png`) });
+        }
+
+        await page.route('**/api/sessions/lead', (route) => route.fulfill({ json: {
+          session: { ...sessions[0], chatPreferences: { reasoning: { revision: 1, value: { mode: 'adaptive' } } } },
+        } }));
+        const saved = page.waitForRequest((req) => req.method() === 'PATCH' && req.url().endsWith('/api/sessions/lead'));
+        await options.locator('[data-effort="adaptive"]').click();
+        assert.deepEqual((await saved).postDataJSON().chatPreferences, {
+          reasoning: { expectedRevision: 0, value: { mode: 'adaptive' } },
+        });
+        const adaptive = page.getByRole('button', { name: /推理深度：动态 · 当前会话/ });
+        await adaptive.click();
+        await page.locator('#sm-reasoning-once-toggle').click();
+        await options.locator('[data-effort="low"]').click();
+        await page.getByRole('button', { name: /推理深度：低 · 仅本轮/ }).waitFor();
+        await page.route('**/api/sessions/lead/turns', (route) => route.fulfill({ status: 202, json: { turnId: 't_lead' } }));
+        await page.locator('#prompt-input').fill('Review the project status');
+        const submitted = page.waitForRequest((req) => req.method() === 'POST' && req.url().endsWith('/api/sessions/lead/turns'));
+        await page.locator('#send-btn').click();
+        assert.equal((await submitted).postDataJSON().reasoningEffort, 'low');
+        await adaptive.waitFor();
+
+        for (const [id] of blocked) {
+          await select(id);
+          assert.match(await picker.getAttribute('aria-label'), /不可调整/, id);
+          assert.match(await options.getAttribute('class'), /\bhidden\b/, id);
+          if (await picker.isVisible()) {
+            await picker.click();
+            await unavailable.waitFor({ state: 'visible' });
+          }
+        }
+        assert.deepEqual(errors, []);
+      } finally {
+        await context.close();
+      }
+    });
+  }
+  assert.deepEqual(site.unexpected, []);
+});
+
+test('Copilot quota tracks session backfill, epoch changes, archive, deletion, first-turn rollback and logout', async (t) => {
+  const site = await serveLocalSite();
+  t.after(() => site.close());
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
+  const original = { sessionId: 'quota-chat', hostId: 'host-1', title: 'Quota chat', agentType: 'copilot-cli', runnerEpoch: 1 };
+  const fresh = { ...original, sessionId: 'quota-fresh' };
+  let current = original;
+  const { promise: pendingFailure, resolve: failTurn } = Promise.withResolvers();
+  t.after(failTurn);
+  await page.route('**/api/**', async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === '/api/pubsub/negotiate') return route.fulfill({ json: { mode: 'poll' } });
+    if (pathname === '/api/sessions') {
+      const json = route.request().method() === 'POST' ? { session: fresh } : { sessions: [current] };
+      return route.fulfill({ json });
+    }
+    if (pathname.endsWith('/messages')) {
+      return route.fulfill({ json: { session: pathname.includes(fresh.sessionId) ? fresh : current, messages: [] } });
+    }
+    if (pathname === `/api/sessions/${fresh.sessionId}/turns`) {
+      await pendingFailure;
+      return route.fulfill({ status: 409, json: { error: 'First turn rejected' } });
+    }
+    return route.fulfill({ json: { queuedTurns: [], queueVersion: 1 } });
+  });
+  await page.goto(site.url);
+  await page.evaluate(renderLocalState, 'idle');
+  await page.evaluate(({ sessionId, hostId }) => {
+    const { state, renderHosts, renderMessages } = window.uxFixture;
+    state.member.role = 'owner';
+    const host = state.hosts.find((entry) => entry.hostId === hostId);
+    host.copilotQuota = { fetchedAt: new Date().toISOString(), quotaSnapshots: { chat: { remainingPercentage: 78 } } };
+    Object.assign(state, { sessions: [], messages: [], activeSessionId: sessionId, selectedHostId: hostId });
+    window.confirm = () => true;
+    window.alert = () => {};
+    renderHosts();
+    renderMessages();
+  }, original);
+
+  const more = page.locator('#composer-more-btn');
+  const quota = page.locator('#composer-more-menu #copilot-quota-group');
+  const details = quota.locator('.copilot-quota-details');
+  const openQuota = async () => {
+    if (await more.getAttribute('aria-expanded') === 'false') await more.click();
+    assert.equal(await quota.isVisible(), true);
+  };
+  const assertHidden = async () => {
+    assert.equal(await quota.getAttribute('data-quota-state'), null);
+    assert.equal(await quota.isVisible(), false);
+    assert.equal(await details.textContent(), '');
+    assert.equal(await more.getAttribute('data-quota-state'), null);
+  };
+  const refresh = () => page.evaluate(() => window.uxFixture.refreshSessionsStatus());
+  await more.click();
+  await assertHidden();
+  await page.evaluate((id) => window.uxFixture.loadMessages(id), original.sessionId);
+  assert.equal(await quota.isVisible(), true, 'message backfill reveals the group in the open menu');
+  await openQuota();
+  await page.evaluate(({ sessionId, hostId }) => window.uxFixture.handleHubEvent({
+    type: 'turn.done', sessionId, hostId, turnId: 'quota-old-epoch', ts: Date.now(),
+    payload: { length: 0, copilotUsage: { currentTokens: 25, tokenLimit: 100 } },
+  }), original);
+  assert.match(await details.textContent(), /25 \/ 100 tokens/);
+  current = { ...current, runnerEpoch: 2 };
+  await refresh();
+  assert.equal(await quota.isVisible(), true);
+  assert.doesNotMatch(await details.textContent(), /25 \/ 100 tokens/);
+  current = { ...current, archivedAt: '2026-12-17T00:00:00Z' };
+  await refresh();
+  await assertHidden();
+  current = { ...original, runnerEpoch: 2 };
+  await refresh();
+  await openQuota();
+  await page.evaluate((id) => window.uxFixture.deleteWebSession(id), original.sessionId);
+  await assertHidden();
+
+  await page.locator('#prompt-input').fill('First turn');
+  const sending = page.waitForRequest(`**/api/sessions/${fresh.sessionId}/turns`);
+  await page.locator('#send-btn').click();
+  await sending;
+  await openQuota();
+  failTurn();
+  await page.waitForFunction(() => !window.uxFixture.state.sendingTurn);
+  await assertHidden();
+
+  await page.evaluate((session) => {
+    const { state, renderHosts } = window.uxFixture;
+    Object.assign(state, { sessions: [session], activeSessionId: session.sessionId, selectedHostId: session.hostId });
+    renderHosts();
+  }, original);
+  await openQuota();
+  // Bypass the outside-click dismiss handler so this exercises logout cleanup.
+  await page.locator('#logout-btn').evaluate((button) => button.dispatchEvent(new MouseEvent('click')));
+  await page.waitForFunction(() => !window.uxFixture.state.member);
+  await assertHidden();
+  assert.equal(await more.getAttribute('aria-expanded'), 'false');
 });
 

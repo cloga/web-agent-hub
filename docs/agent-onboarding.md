@@ -495,8 +495,8 @@ requesting Super Master session, oldest entries first within each tier.
 `queuedWorkOrdersCompacted` marks the roll-up; `queuedBlockedSummary.total`
 counts visible blocked-queue entries before compaction, `omitted` counts the
 rolled-up pointers, and `byRoom` breaks down the total for up to eight rooms
-with the remainder in `otherRoomOrders`. Running, verification and human
-decision pointers are not rolled up. `queuedBlockedReconciled` counts separately
+with the remainder in `otherRoomOrders`. The queue roll-up does not remove
+running, verification or human-decision pointers. `queuedBlockedReconciled` counts separately
 the closed, replaced or confirmed-merged queue entries excluded from the
 directory. The queue sweep retires permanently blocked orders and never
 dispatches queued orders from an archived Super Master phase. It marks those
@@ -509,26 +509,60 @@ directory itself does not write to the ledger or query GitHub for missing PR evi
 
 If still over budget, the directory trims terminal history (15 → 5 → 0), work-order
 summaries/static policy actions, then group/schedule/session metadata, before
-compacting agent cards. Every online ACL-visible node retains its core readiness,
-toolchains, load, labels, workspace Git/PR health and MCP counts. Compact cards
-preserve `controlPlane` and `workspaces[].git` routing paths and set
-`agentCapabilitiesCompacted`. Legacy `view=ledger` / `compact=1` intentionally
-omit discovery. If all online capability cards plus live order pointers cannot
-fit, the API returns `413 DIRECTORY_BUDGET_EXCEEDED`, never an incomplete success.
+compacting agent cards. Under heavier pressure `directoryTelemetryCompacted`
+marks reduced probes, boolean toolchain readiness and omitted load samples.
+The directory can then cap pointers, prioritizing human decisions, verification,
+running orders and the blocked queue, in that order. `activeWorkOrdersTruncated`
+and `activeWorkOrdersTotalCount` mark when to query `get_task_status` for the
+full ledger. If larger host cards leave no room for even the top pointer, the
+directory tries minimal host cards first. Compact cards preserve host identity,
+turn/queue counts, machine group and workspace Git/PR routing. Legacy `view=ledger` / `compact=1`
+intentionally omit discovery. The API returns `413 DIRECTORY_BUDGET_EXCEEDED`
+only if minimum routing metadata for all visible hosts cannot fit.
+The lead-triage directory enforces the same strict 16,000-byte tool limit,
+including the adapter wrapper.
 
 Both card shapes include only ACL-visible host telemetry: `queuedTurnsCount`
 is a non-negative integer or `null` for missing, invalid or offline readings.
-`loadSummary` reports `cpuPct` and `memoryPct` in 10% buckets (or `"unknown"`)
-and `freshness` of `"fresh"` when at least one metric is valid, otherwise
-`"unknown"`. Offline hosts and samples older than 60 seconds have unknown
-load. The optional `machineGroupId` is an opaque identifier scoped to this Hub
-origin; it neither grants host access nor reports other members of the group.
+`loadSummary` reports `cpuPct` and `memoryPct` in 10% buckets (or `"unknown"`).
+It also reports `diskFreePct` and `diskFreeGb` (GiB available to the adapter on
+the first measurable workspace volume, falling back to the home volume), and
+`orphanWorktreesCount`, a bounded count of Git-prunable entries in the managed
+and Copilot worktree roots. The worktree probe is read-only and does not
+report local paths. These three measurements
+are `null` when unavailable. `freshness` is `"fresh"` when at least one
+measurement is valid; offline hosts and samples older than 60 seconds have
+unknown load. The optional `machineGroupId` is an opaque identifier scoped to
+this Hub origin; it neither grants host access nor reports other members.
 
-For new direct implementation/refactor orders, Super Master can pass
+For new direct implementation/refactor or read-only orders, Super Master can pass
 `projectRepo` and up to eight `candidateHostIds` with the task-specific tools
 already checked. The Hub filters by host/workspace ACLs, toolchain and
-execution readiness, same-repo verified push and PR capability, then ranks by
-physical-machine pressure. It counts active and queued work across visible
+execution readiness, then ranks by physical-machine pressure. Read-only orders
+can use a matching workspace without GitHub login or push/PR readiness; write
+orders still require verified push and PR capability. The `dispatch_task` tool and dispatch API
+accepts `requiredToolchains: ["az", "playwright"]` (either or both) with a candidate
+list. These are tool availability checks, not authorization to access Azure
+or a browser target, and carry over to dequeue and automatic reassignment.
+If no authorized matching candidate has the required tools, dispatch returns
+`NO_QUALIFIED_ROUTING_HOST` instead of waiting for capacity. A tool-ready
+candidate that is temporarily unavailable can still make the order eligible
+for capacity wait.
+
+The directory shows `copilotAuthStatus` and `authDegraded` separately from
+`online`. A Copilot CLI runtime reporting `signed_out` is excluded from
+automatic placement and has the `auth.hub/copilot-signed-out` taint even if its
+heartbeat is current. The Hub can also infer sign-out from an authenticated
+turn failure, including from older workers. An omitted or `unknown` login
+status never clears a sign-out; a successful turn or an `authenticated`
+heartbeat does. This clears the host taint, not independent review history
+or other capability checks. A DSH runtime on the same machine is unaffected.
+
+Fresh memory usage at or above 90% yields
+`memory_high`; disk at or below 5% free or below 2 GiB free yields `disk_low`.
+Both yield `critical`; otherwise pressure is `none`. Candidate work orders
+prefer a non-saturated eligible node; an explicit `targetHostId` can still
+reach a saturated host for diagnostics. The Hub counts active and queued work across visible
 sibling nodes but takes the maximum fresh CPU and memory sample per machine
 instead of adding them. Missing/stale load and missing queue depth are not
 idle observations. Placement uses the latest heartbeat; it does not promise
@@ -537,14 +571,30 @@ heavy work. Explicit host targets still use `targetHostId`. A timeout
 continuation may keep its original host for a host-recorded, unpushed
 checkpoint only when capability checks and readiness ranking still permit it.
 
-DSH and Copilot each limit Hub session/work-order turns per bridge runtime,
-including preparation. Set `WEB_AGENT_HUB_MAX_CONCURRENT_TURNS` (default `4`,
-range `1`–`64`) and `WEB_AGENT_HUB_MAX_QUEUED_TURNS` (default `64`, range
-`1`–`128`) in the adapter process environment. The queue preserves each
-session/participant's ordering and supports Stop while waiting. On overflow,
-the adapter reports `HOST_CAPACITY_EXCEEDED` before running the turn; retry
-after capacity frees up. In-place Steer does not need another slot. This is not
-a machine-wide lock across distinct adapters or overlapping update generations.
+The Hub records `updateAvailableSince` on the first heartbeat below the
+recommended release and clears it on convergence (including the bundle digest
+when reported). The directory and Daily Proactive show `updateLagHours` and
+flag `updateStale` after 24 hours. Daily Proactive also reports sustained update
+lag, resource pressure, five or more detected orphan worktrees, failed Git
+discovery on visible Git workspaces, and push warnings from GitHub auth. Managed
+checkouts and local `.git` directory or worktree-file markers can establish
+Git presence even when the binary cannot provide repository metadata.
+These warnings do not authorize login, cleanup, upgrades, or restarts.
+
+Concurrency guardrail (2026-12-17): DSH and Copilot do not cap cross-session
+turns by default. Hub still applies physical resource protection, including the
+memory-pressure taint at 90% RAM. To opt in to a cap per bridge runtime, set
+`WEB_AGENT_HUB_MAX_CONCURRENT_TURNS` (`1`–`64`) in the adapter environment.
+The cap includes preparation. Only when it is set can trusted interactive starts
+use `WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS` (default `1`, range `0`–`4`).
+Without a cap, heartbeat `queuedTurnsCount` is `0`; local session queues do not
+signal host congestion.
+
+Session/participant ordering and Stop while queued still apply. The adapter
+bounds its local queues with `WEB_AGENT_HUB_MAX_QUEUED_TURNS` (default `64`,
+range `1`–`128`) and reports `HOST_CAPACITY_EXCEEDED` before running an overflow
+turn. In-place Steer does not need another slot. These settings are not
+machine-wide locks across adapters or overlapping update generations.
 
 Freshness guardrail (2026-12-16): The directory checks freshness after reading
 the heartbeats and tolerates a writer clock up to 5 seconds ahead without

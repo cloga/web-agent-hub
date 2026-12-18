@@ -365,6 +365,9 @@ test('HTTP first run drains a same-version baseline when the bundle digest chang
   for (const dir of ['copilot-worker/src', 'shared']) {
     fs.cpSync(new URL(`../../${dir}`, import.meta.url), path.join(f.root, 'adapters', dir), { recursive: true });
   }
+  const apiLib = path.join(f.root, 'api', 'src', 'lib');
+  fs.mkdirSync(apiLib, { recursive: true });
+  fs.copyFileSync(new URL('../../../api/src/lib/adoGit.cjs', import.meta.url), path.join(apiLib, 'adoGit.cjs'));
   f.supervisor.workerEntry = path.join(f.root, workerEntry);
   const baseline = buildCopilotWorkerBundle(f.root);
   const files = { [workerEntry]: 'worker', [supervisorEntry]: supported('new-supervisor') };

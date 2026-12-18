@@ -9,7 +9,7 @@ const root = fileURLToPath(new URL('../../web/', import.meta.url));
 const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
 const seam = `window.uxFixture = {
   state, embedState, showLogin, showApp, renderHosts, renderSessions, renderMessages, renderExecutionModes,
-  handleHubEvent, loadMessages, loadEarlierMessages, currentFavorites,
+  handleHubEvent, loadMessages, loadEarlierMessages, refreshSessionsStatus, deleteWebSession,
   syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner, renderQueueBanner,
   refreshQueue, syncSuperMasterAndSessionState, showTurnRailPreview,
   renderPendingAttachments, renderReplyQuoteBanner, loadSessions, selectSession, openSessionRenameModal

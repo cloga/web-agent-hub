@@ -49,7 +49,9 @@
 
   function mergeStreamTextWithProgress(stream, payload = {}, snapshot = false) {
     const merged = mergeStreamText(stream, payload, snapshot);
-    return { ...merged, ...window.LiveStreamTimeline.archive(stream, payload, merged.textEpoch || 0, traceCount(stream)) };
+    const snapshotCount = !snapshot ? 0 : Number.isSafeInteger(payload?.traceRevision) ? traceCount(payload)
+      : Array.isArray(payload?.tools) ? payload.tools.length : 0;
+    return { ...merged, ...window.LiveStreamTimeline.recordText(stream, merged, payload, traceCount(stream), snapshotCount) };
   }
 
   function executionStepAt(value) {
@@ -85,13 +87,18 @@
   }
 
   function appendExecutionStep(stream, label, payload = {}) {
-    const cleanLabel = String(label || '').trim();
-    const notePatch = payload?.step || payload?.queued
-      ? {} : window.LiveStreamTimeline.noteFromHint(stream, cleanLabel, traceCount(stream));
-    if (Number.isSafeInteger(payload.traceRevision) || Number.isSafeInteger(stream.traceRevision)) {
-      return { ...notePatch, ...mergeIdentifiedTrace(stream, payload, payload.step ? [payload.step] : []) };
-    }
-    return { ...notePatch, tools: stream.tools };
+    const trace = Number.isSafeInteger(payload.traceRevision) || Number.isSafeInteger(stream.traceRevision)
+      ? mergeIdentifiedTrace(stream, payload, payload.step ? [payload.step] : []) : { tools: stream.tools };
+    if (payload.runawayAlert && window.LiveStreamTimeline.isAlertEcho(label, payload.runawayAlert)) return trace;
+    const note = payload.step || payload.queued ? {} : window.LiveStreamTimeline.noteFromHint(
+      stream, label, trace.totalCount ?? traceCount(stream));
+    return { ...trace, tool: label, ...note };
+  }
+
+  function snapshotToolHint(stream, payload, fallback = '') {
+    const label = String(payload.tool || '');
+    const alertEcho = payload.runawayAlert && window.LiveStreamTimeline.isAlertEcho(label, payload.runawayAlert);
+    return (!alertEcho && label) || stream.tool || fallback;
   }
 
   function mergeIdentifiedTrace(stream, payload, incoming) {
@@ -171,64 +178,38 @@
     }
   }
 
-  function executionTraceTitle(stream) {
+  function executionTraceTitle(stream, count) {
     if (!Number.isSafeInteger(stream.traceRevision)) return '执行轨迹（调用总数未知）';
-    const count = traceCount(stream);
     return stream.traceIncomplete ? `执行轨迹（已确认 ${count} 次，实际总数未知）` : `执行轨迹（累计 ${count} 次）`;
   }
 
-  function renderProcessTool(node, { ordinal, step }, hasTime) {
+  function describeProcessTool(step, hasTime) {
     const { status, durationMs } = step || {};
     const outcome = { running: '运行中', success: '成功', failed: '失败', finished: '已结束', unknown: '结果未知' }[status];
     const text = [executionStepLabel(step), outcome,
       Number.isSafeInteger(durationMs) ? (durationMs < 1000 ? `${durationMs}ms` : formatTurnDuration(durationMs)) : '']
       .filter(Boolean).join(' · ');
-    const time = hasTime ? formatExecutionStepTime(step?.at) : '';
-    const signature = JSON.stringify([ordinal, time, text, step?.errorKind]);
-    if (node._stepSignature === signature) return;
-    node._stepSignature = signature;
-    node.value = ordinal;
-    node.classList.toggle('is-running', status === 'running');
-    let number = node.querySelector('.trace-step-num');
-    let label = node.querySelector('.trace-step-text');
-    let stamp = node.querySelector('.trace-step-time');
-    if (!number) {
-      number = document.createElement('span');
-      number.className = 'trace-step-num';
-      number.setAttribute('aria-hidden', 'true');
-      number.textContent = `${ordinal}.`;
-      label = document.createElement('span');
-      label.className = 'trace-step-text';
-      node.append(number, label);
-    }
-    if (time && !stamp) {
-      stamp = document.createElement('span');
-      stamp.className = 'trace-step-time';
-      label.before(stamp);
-    } else if (!time && stamp) {
-      stamp.remove();
-      stamp = null;
-    }
-    if (stamp && stamp.textContent !== time) stamp.textContent = time;
-    label.textContent = text;
-    globalThis.HubToolTelemetry?.decorateStep(label, step);
+    return { text, time: hasTime ? formatExecutionStepTime(step?.at) : '' };
   }
 
-  function updateProcessCard(card, stream, completed = false, hint = '') {
-    window.LiveStreamTimeline.updateCard(card, stream, {
-      completed, hint, title: executionTraceTitle(stream),
-      count: Math.max(traceCount(stream), stream.tools?.length || 0),
-      appendInline: (el, text) => appendInlineMarkdown(el, text, [], 0, { readOnly: true }),
-      renderTool: renderProcessTool,
-    });
-  }
-
-  function mountProcessCard(row, turnId) {
+  function mountTurnTimeline(row, turnId) {
     row.dataset.processKey = JSON.stringify([state.activeSessionId, turnId]);
-    const card = window.LiveStreamTimeline.createCard();
-    row.appendChild(card);
-    restoreMessageDetails(card, `process:${row.dataset.processKey}`);
-    return card;
+    const timeline = document.createElement('div');
+    timeline.className = 'turn-timeline';
+    row.appendChild(timeline);
+    return timeline;
+  }
+
+  function updateTurnTimeline(row, timeline, stream, { completed = false, hint = '', finalBubble, finalText } = {}) {
+    window.LiveStreamTimeline.update(timeline, stream, {
+      completed, hint, finalBubble, finalText,
+      finalContentKey: finalBubble && JSON.stringify([row._renderSignature, state.selectedHostId]),
+      renderMarkdown: (el, text) => renderMarkdownToElement(el, text, [], { isStreaming: true }),
+      mountGroup: (card, key) => restoreMessageDetails(card, `process:${row.dataset.processKey}:${key}`),
+      groupTitle: (count) => executionTraceTitle(stream, count),
+      appendInline: (el, text) => appendInlineMarkdown(el, text, [], 0, { readOnly: true }),
+      describeTool: describeProcessTool,
+    });
   }
 
   function combineExecutionTraces(parts, turnId) {
@@ -236,20 +217,32 @@
     let totalCount = 0;
     const tools = [];
     const timelineNotes = [];
+    const textParts = [];
     for (const part of parts) {
       const count = Math.max(traceCount(part), part.tools.length);
       part.tools.forEach((step, index) => {
         tools.push({ ...normalizeExecutionStep(step), ordinal: totalCount + (step.ordinal || count - part.tools.length + index + 1) });
       });
       for (const note of part.timelineNotes || []) {
-        timelineNotes.push({ ...note, after: totalCount + note.after, id: timelineNotes.length + 1 });
+        const afterTextKey = note.afterTextKey ?? (note.afterEpoch == null ? textParts.at(-1)?.key
+          : window.LiveStreamTimeline.textKey(part, note.afterEpoch));
+        timelineNotes.push({ ...note, after: totalCount + note.after, afterTextKey, id: timelineNotes.length + 1 });
+      }
+      if (part.text || part.textParts?.length) {
+        for (const text of window.LiveStreamTimeline.textRecords(part, count)) {
+          textParts.push({ ...text, after: totalCount + text.after });
+        }
       }
       totalCount += count;
     }
+    const last = parts.at(-1);
     const counted = (part) => Number.isSafeInteger(part.traceRevision);
-    return { turnId, tools, totalCount, timelineNotes, processTurnId: parts.at(-1).turnId,
+    return { turnId, tools, totalCount, timelineNotes, textParts, processTurnId: last.turnId,
+      textEpoch: last.textEpoch, finalTextKey: last.finalTextKey || (textParts.length ? window.LiveStreamTimeline.textKey(last) : undefined),
+      ...globalThis.LiveStreamTimeline?.mergeAlerts?.(parts),
       traceRevision: parts.some(counted) ? 0 : undefined,
-      traceIncomplete: parts.some((part) => part.traceIncomplete || (!counted(part) && part.tools.length)),
+      traceIncomplete: parts.some((part) => (part.traceIncomplete && hasExecutionEvidence(part))
+        || (!counted(part) && part.tools.length)),
     };
   }
 
@@ -327,8 +320,6 @@
         return Boolean(
           message.compactMeta
           || message.resetMeta
-          || message.superMasterRun
-          || message._collabRuns
           || message.superMasterVerificationMeta
           || message.workOrderMeta
           || message.dispatchMeta
@@ -338,7 +329,8 @@
       }
       return Boolean(String(message.content || '').trim() || hasAtt);
     };
-    const traces = new Map(completedTraces.filter(hasExecutionEvidence).map((trace) => [trace.turnId, trace]));
+    const traces = new Map(completedTraces.filter((trace) =>
+      hasExecutionEvidence(trace) || trace.textParts?.length || trace.textAfter != null).map((trace) => [trace.turnId, trace]));
     const visibleAssistantTurns = new Set();
     const silentAssistantTurns = new Set();
     const traceOrder = new Map();
@@ -585,6 +577,7 @@
       : { active: false, view: 'lobby', activeGameType: 'undercover', expandedGameTypes: new Set(), catalog: [], games: [], gamesLoaded: false, activeGame: null },
     foldableMachineKeys: [],
     foldableAgentIds: [],
+    hasFoldableProjects: false,
     hasFoldableRooms: false,
     hasFoldableGameRooms: false,
     anyWorkspaceExpanded: false,
@@ -696,6 +689,7 @@
     smReasoningPicker: document.getElementById('sm-reasoning-picker'),
     smReasoningBtn: document.getElementById('sm-reasoning-btn'),
     smReasoningMenu: document.getElementById('sm-reasoning-menu'),
+    copilotQuotaGroup: document.getElementById('copilot-quota-group'),
     smReasoningStatus: document.getElementById('sm-reasoning-status'),
     smReasoningScopeNote: document.getElementById('sm-reasoning-scope-note'),
     smReasoningOptions: document.getElementById('sm-reasoning-options'),
@@ -870,8 +864,6 @@
     sessionList: document.getElementById('session-list'),
     themeSelect: document.getElementById('theme-select'),
     metaThemeColor: document.getElementById('meta-theme-color'),
-    memberBadge: document.getElementById('member-badge'),
-    brandTitle: document.getElementById('brand-title'),
     chatTitle: document.getElementById('chat-title'),
     hostStatusDot: document.getElementById('host-status-dot'),
     hostStatusText: document.getElementById('host-status-text'),
@@ -1075,6 +1067,7 @@
     try {
       const data = await loadEmbedConfig();
       state.member = data.member;
+      branding.apply(data.branding);
       applyDefaultExecutionMode(data.defaultExecutionMode);
       loadMemberTheme(state.member);
       renderExecutionModes();
@@ -1759,13 +1752,12 @@
         const updDetails = document.createElement('details');
         updDetails.className = 'ws-acl-details update-guide-details';
         const updSummary = document.createElement('summary');
-        const curVer = ag.version ? `v${ag.version}` : '旧版';
-        const recVer = ag.recommendedVersion ? `v${ag.recommendedVersion}` : '最新';
+        const { summary } = hostUpdateVersionLabels(ag);
         updSummary.textContent = ag.adapterType === 'dsh'
-          ? `宿主机需更新 DSH 插件（${curVer} → ${recVer}）`
+          ? `宿主机需更新 DSH 插件（${summary}）`
           : (ag.adapterType === 'copilot-cli'
-            ? `宿主机需更新 Copilot Worker（${curVer} → ${recVer}）`
-            : `宿主机节点需更新（${curVer} → ${recVer}）`);
+            ? `宿主机需更新 Copilot Worker（${summary}）`
+            : `宿主机节点需更新（${summary}）`);
         updDetails.appendChild(updSummary);
 
         const steps = document.createElement('ol');
@@ -1991,6 +1983,7 @@
   }
   async function openAdminModal() {
     const isOwner = Boolean(state.member && state.member.role === 'owner');
+    branding.openEditor(isOwner);
     els.tabBtnAgents.classList.toggle('hidden', !isOwner);
     els.adminAgentShortcuts.classList.toggle('hidden', !isOwner);
     els.tabBtnPasskeys.classList.toggle('hidden', !isOwner);
@@ -2054,8 +2047,14 @@
     renderDevicesUpdateBadge();
     updateSidebarFoldAllButton();
     updateSidebarReorderButton();
-    renderThemeCopy();
+    branding.render();
+    branding.renderMemberBadge(state.member);
   }
+
+  const branding = window.HubBranding.create({
+    api, i18n: window.SidebarI18n, onSave: renderSessions, isWorkOrderExecutionSession,
+    getSession: () => state.gameRoom?.active ? null : getActiveSession(),
+  });
 
   function roleLabel(role) {
     if (role === 'owner') return '管理员';
@@ -2084,23 +2083,6 @@
     };
   }
 
-  function renderThemeCopy() {
-    const brand = state.theme === 'tech'
-      ? 'Agent Hub'
-      : nav(state.theme === 'business' ? 'workbench' : 'family');
-    if (els.brandTitle) {
-      els.brandTitle.textContent = brand;
-    }
-    const hostLabel = (window.location && window.location.host) ? window.location.host : 'Web Agent Hub';
-    document.title = `${brand} · ${hostLabel}`;
-    if (state.member && els.memberBadge) {
-      const { displayName, memberId, role } = state.member;
-      const roleName = nav(role === 'owner' ? 'owner' : role === 'kid' ? 'kid' : 'member');
-      const name = displayName || memberId;
-      els.memberBadge.textContent = name ? `${name} · ${roleName}` : roleName;
-    }
-  }
-
   function applyTheme(theme, persist = false) {
     const valid = ['tech', 'business', 'playful'].includes(theme) ? theme : 'business';
     state.theme = valid;
@@ -2120,7 +2102,7 @@
     try {
       localStorage.setItem('hub_last_theme_v1', valid);
     } catch {}
-    renderThemeCopy();
+    branding.renderMemberBadge(state.member);
     if (state.member && !state.streamingTurnId) {
       renderMessages();
     }
@@ -2156,8 +2138,16 @@
   function getActiveSession() {
     return state.sessions.find((s) => s.sessionId === state.activeSessionId) || null;
   }
-  function isArchivedSuperMaster(session) {
-    return Boolean(session?.isSuperMaster && session.archivedAt);
+  function isProjectLead(session) {
+    return session?.sessionRole === 'project_coordinator' && !session.isSuperMaster
+      && !isRoomSession(session) && !session.workOrderId && !session.targetWorkOrderId;
+  }
+  function isArchivedChatPhase(session) {
+    return Boolean((session?.isSuperMaster || isProjectLead(session)) && (session.archivedAt || session.rolloverTargetId));
+  }
+  function canManageProjectLead(session) {
+    return isProjectLead(session) && session.memberId === state.member?.memberId
+      && !session.hidden && !isArchivedChatPhase(session) && !isReadonlyWatchSession(session);
   }
 
   function isWorkOrderExecutionSession(session) {
@@ -2167,9 +2157,14 @@
   function sessionUpdatedTime(session) {
     return Date.parse(session?.updatedAt || session?.createdAt || '') || 0;
   }
+  function isWritableSuperMasterSession(session) {
+    return Boolean(session?.isSuperMaster && !session.archivedAt && !session.rolloverTargetId && !session.hidden
+      && !session.targetWorkOrderId && !session.workOrderId && !isRoomSession(session)
+      && (!session.sessionRole || session.sessionRole === 'super_master') && !isReadonlyWatchSession(session));
+  }
   function getCurrentSuperMasterSession() {
     return state.sessions
-      .filter((s) => s?.isSuperMaster && !s.archivedAt && s.kind !== 'room')
+      .filter(isWritableSuperMasterSession)
       .sort((a, b) => sessionUpdatedTime(b) - sessionUpdatedTime(a))[0] || null;
   }
   function isRoomSession(sess) { return Boolean(sess && sess.kind === 'room'); }
@@ -2499,54 +2494,24 @@
     });
   }
 
-  function normalizeClientGitRepoInput(raw) {
-    const text = String(raw || '').trim();
-    if (!text) return null;
-    if (/[\s\r\n\0;|&$`<>]/.test(text) || text.startsWith('-')) return { error: '仓库地址格式不合法' };
-    const cleanSlug = (v) => String(v || '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '').toLowerCase();
-    const isValidSlug = (s) => /^[a-z0-9._-]+\/[a-z0-9._-]+$/i.test(s) && !s.includes('..');
-
-    if (isValidSlug(text.replace(/\.git$/i, ''))) {
-      const repo = cleanSlug(text);
-      return { repo, url: `https://github.com/${repo}.git` };
-    }
-    const scp = text.match(/^git@([a-z0-9.-]+):([^/]+\/[^/]+?)(?:\.git)?$/i);
-    if (scp) {
-      const repo = cleanSlug(scp[2]);
-      if (!isValidSlug(repo)) return { error: '仓库地址格式不合法' };
-      return { repo: scp[1].toLowerCase() === 'github.com' ? repo : `${scp[1].toLowerCase()}/${repo}`, url: text };
-    }
-    try {
-      const u = new URL(text);
-      if (u.protocol !== 'https:' && u.protocol !== 'http:' && u.protocol !== 'ssh:') {
-        return { error: '仅支持 https://、ssh://、git@ 或 owner/repo' };
-      }
-      const parts = u.pathname.replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
-      if (parts.length < 2) return { error: '仓库 URL 需包含 owner/repo' };
-      const repo = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`.toLowerCase();
-      if (!isValidSlug(repo)) return { error: '仓库地址格式不合法' };
-      return { repo: u.hostname === 'github.com' ? repo : `${u.hostname}/${repo}`, url: text };
-    } catch {
-      return { error: '请输入 owner/repo 或合法 Git URL' };
-    }
-  }
-
   function getDraftRoomProjectRepo() {
-    const raw = els.roomRepoInput ? els.roomRepoInput.value.trim() : '';
+    const raw = els.roomRepoInput ? els.roomRepoInput.value : '';
     if (!raw) return null;
-    const parsed = normalizeClientGitRepoInput(raw);
+    const parsed = window.HubGitRepoInput.normalize(raw);
     if (!parsed || parsed.error) return parsed;
     const ref = els.roomRepoRefInput ? els.roomRepoRefInput.value.trim() : '';
     return { ...parsed, ...(ref ? { ref } : {}) };
   }
 
-  function getDraftRoomToolkits({ forSave = false } = {}) {
+  function getDraftRoomToolkits({ forSave = false, onInvalid } = {}) {
     const out = [];
     const seen = new Set();
-    const rawCustom = els.roomToolkitCustomInput ? els.roomToolkitCustomInput.value.trim() : '';
-    for (const token of rawCustom.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean)) {
-      const previous = roomExistingToolkits.find((item) => (item?.url || item?.repo) === token);
-      const parsed = previous || normalizeClientGitRepoInput(token);
+    const rawCustom = els.roomToolkitCustomInput?.value || '';
+    for (const raw of rawCustom.split(/[\n,;]+/)) {
+      const token = raw.trim();
+      const previous = token && roomExistingToolkits.find((item) => (item?.url || item?.repo) === token);
+      const parsed = window.HubGitRepoInput.normalize(raw);
+      if (parsed?.error) { onInvalid?.(parsed.error); continue; }
       if (parsed && !parsed.error && !seen.has(parsed.repo)) {
         seen.add(parsed.repo);
         const shorthand = !previous && token.toLowerCase().replace(/\.git$/, '') === parsed.repo;
@@ -3165,7 +3130,7 @@
     name.textContent = (cfg.displayName && String(cfg.displayName).trim()) || host.displayName || pid;
     const leadBadge = document.createElement('span');
     leadBadge.className = 'room-lead-pill room-card-lead-badge hidden';
-    leadBadge.textContent = '群主';
+    branding.setDisplayRole(leadBadge, 'lead');
     const sameHostBadge = document.createElement('span');
     sameHostBadge.className = 'room-same-host-pill hidden';
     sameHostBadge.textContent = '同机';
@@ -3404,7 +3369,8 @@
       ...otherOnline,
       ...otherOffline,
       ...(leadOpt ? [leadOpt] : []),
-    ].filter((opt) => !query || opt.label.toLowerCase().includes(query) || opt.token.toLowerCase().includes(query) || (opt.isLead && '群主lead'.includes(query)));
+    ].filter((opt) => !query || opt.label.toLowerCase().includes(query) || opt.token.toLowerCase().includes(query)
+      || (opt.isLead && `${branding.displayRole('lead')} 群主 lead`.toLowerCase().includes(query)));
     if (options.length === 0) { hideMentionPopover(); return; }
     els.mentionPopover.textContent = '';
     for (let i = 0; i < options.length; i += 1) {
@@ -3421,7 +3387,7 @@
       if (opt.isLead) {
         const leadBadge = document.createElement('span');
         leadBadge.className = 'msg-sender-badge mention-lead-badge';
-        leadBadge.textContent = '群主';
+        branding.setDisplayRole(leadBadge, 'lead');
         btn.appendChild(leadBadge);
       }
       const sub = document.createElement('span');
@@ -3554,6 +3520,9 @@
   function renderHosts() {
     const hosts = state.hosts;
     const onlineHosts = hosts.filter((h) => h.online);
+    renderCopilotQuota();
+    const activeSession = getActiveSession();
+    branding.renderActiveRole(state.gameRoom?.active ? null : activeSession);
     if (state.gameRoom && state.gameRoom.active) {
       if (els.hostUpdateBanner) els.hostUpdateBanner.classList.add('hidden');
       if (els.roomSubviewTabs) els.roomSubviewTabs.classList.add('hidden');
@@ -3563,7 +3532,6 @@
       renderSessions();
       return;
     }
-    const activeSession = getActiveSession();
     if (isRoomSession(activeSession)) {
       const participants = Array.isArray(activeSession.participants) ? activeSession.participants : [];
       const onlineCount = participants.filter((hid) => Boolean(getHostInfo(hid)?.online)).length;
@@ -3572,8 +3540,8 @@
       const leadInfo = leadId ? getHostInfo(leadId) : null;
       const leadOffline = Boolean(leadId && !(leadInfo && leadInfo.online));
       els.hostStatusDot.className = `status-dot ${(onlineCount > 0 && !leadOffline) ? 'online' : 'offline'}`;
-      const leadText = leadId ? ` · 群主: ${(leadInfo && leadInfo.displayName) || leadId}${leadOffline ? ' (离线)' : ''}` : '';
-      els.hostStatusText.textContent = `Group Chat · ${onlineCount}/${participants.length} 在线${leadText}`;
+      branding.renderRoomStatus(`Group Chat · ${onlineCount}/${participants.length} 在线`,
+        leadId ? `${leadInfo?.displayName || leadId}${leadOffline ? ' (离线)' : ''}` : '');
       renderRoomContextBanner(activeSession);
       renderRoomBatchBanner(activeSession);
       if (els.roomRenameBtn) {
@@ -3608,7 +3576,7 @@
       }
     }
     if (els.locateSessionBtn) els.locateSessionBtn.classList.toggle('hidden',
-      !hasSessionId || isSmActive || isWorkOrderExecutionSession(activeSession));
+      !hasSessionId || isSmActive || activeSession?.sessionRole === 'project_coordinator' || isWorkOrderExecutionSession(activeSession));
     if (els.copySessionIdBtn) els.copySessionIdBtn.classList.toggle('hidden', !hasSessionId || isSmActive);
     if (els.roomMembersBtn) els.roomMembersBtn.classList.add('hidden');
     if (els.smLedgerBtn) els.smLedgerBtn.classList.toggle('hidden', !isSmActive);
@@ -3757,8 +3725,6 @@
   function openHostUpdateModal(host) {
     if (!host || !els.hostUpdateModal) return;
     const name = host.displayName || host.hostId;
-    const curVer = host.version ? `v${host.version}` : '旧版';
-    const recVer = host.recommendedVersion ? `v${host.recommendedVersion}` : '最新';
     const adapterLabel = host.adapterType === 'dsh'
       ? 'DSH 插件'
       : (host.adapterType === 'copilot-cli' ? 'Copilot Worker' : (host.adapterType || '适配器'));
@@ -3771,7 +3737,7 @@
         ...(host.machine ? [`物理机 ${host.machine}`] : []),
         `节点 ${host.hostId}`,
         adapterLabel,
-        `${curVer} → ${recVer}`,
+        hostUpdateVersionLabels(host).summary,
       ];
       els.hostUpdateModalMeta.textContent = metaParts.join(' · ');
     }
@@ -3798,6 +3764,22 @@
     if (els.hostUpdateModal) els.hostUpdateModal.classList.add('hidden');
   }
 
+  function hostUpdateVersionLabels(host) {
+    const current = String(host.version || '').trim().replace(/^v/, '');
+    const recommended = String(host.recommendedVersion || '').trim().replace(/^v/, '');
+    const target = recommended ? `v${recommended}` : '最新';
+    if (current && recommended && current.split('+', 1)[0] === recommended.split('+', 1)[0]) {
+      const build = `${target} 新构建${host.recommendedSha ? ` #${host.recommendedSha.slice(0, 7)}` : ''}`;
+      return { target: build, summary: build };
+    }
+    return { target, summary: `${current ? `v${current}` : '旧版'} → ${target}` };
+  }
+
+  function hostUpdateDismissKey(host) {
+    const versionKey = `${host.hostId}:${host.recommendedVersion || 'latest'}`;
+    return host.recommendedSha ? `${versionKey}:${host.recommendedSha}` : versionKey;
+  }
+
   function formatHostUpdateStatus(value) {
     const text = String(value || '').replace(/\s+/g, ' ').trim();
     const labels = {
@@ -3819,20 +3801,21 @@
       els.hostUpdateBanner.classList.add('hidden');
       return;
     }
-    const dismissKey = `${host.hostId}:${host.recommendedVersion || 'latest'}`;
+    const dismissKey = hostUpdateDismissKey(host);
     if (state.dismissedHostUpdates.has(dismissKey)) {
       els.hostUpdateBanner.classList.add('hidden');
       return;
     }
-    const curVer = host.version ? `v${host.version}` : '旧版';
-    const recVer = host.recommendedVersion ? `v${host.recommendedVersion}` : '最新';
+    const { target, summary } = hostUpdateVersionLabels(host);
     const adapterLabel = host.adapterType === 'dsh'
       ? 'DSH 插件'
       : (host.adapterType === 'copilot-cli' ? 'Copilot Worker' : '适配器');
     const isOwner = Boolean(state.member && state.member.role === 'owner');
     const name = host.displayName || host.hostId;
     const updStatus = host.updateStatus && typeof host.updateStatus === 'object' ? host.updateStatus : null;
-    const quietAutoUpdate = host.controlPlane?.autoUpdateEnabled === true && !updStatus?.lastError;
+    const lastError = updStatus?.lastError;
+    const deferred = ['active-turns', 'busy-or-stopped', 'status-unavailable'].includes(lastError);
+    const quietAutoUpdate = host.controlPlane?.autoUpdateEnabled === true && !host.updateStale && (!lastError || deferred);
     els.hostUpdateBanner.classList.toggle('is-auto-update', quietAutoUpdate);
     const statusHint = updStatus
       ? (updStatus.lastError
@@ -3840,8 +3823,8 @@
         : (updStatus.managed ? ` · ${updStatus.mode === 'http' ? 'CDN 自动托管' : 'Supervisor 托管'}` : ' · 未由 supervisor 托管'))
       : '';
     els.hostUpdateText.textContent = isOwner
-      ? `「${name}」宿主机 ${adapterLabel} 可更新（${curVer} → ${recVer}）${statusHint}`
-      : `「${name}」宿主机 ${adapterLabel} 有新版本（${curVer} → ${recVer}），可提醒管理员升级`;
+      ? `「${name}」宿主机 ${adapterLabel} 可更新（${summary}）${statusHint}`
+      : `「${name}」宿主机 ${adapterLabel} 有新版本（${summary}），可提醒管理员升级`;
 
     const canRemoteUpdate = Boolean(
       isOwner
@@ -3871,16 +3854,25 @@
     if (els.hostUpdateGuideBtn) {
       els.hostUpdateGuideBtn.dataset.hostId = host.hostId;
       els.hostUpdateGuideBtn.textContent = quietAutoUpdate
-        ? `${updStatus?.lastResult === 'updating' ? '升级中' : '空闲自动升'} ${recVer}`
+        ? `${!deferred && updStatus?.lastResult === 'updating' ? '升级中' : '空闲自动升'} ${target}`
         : '升级指南';
-      els.hostUpdateGuideBtn.title = quietAutoUpdate ? `${els.hostUpdateText.textContent} · 点击查看详情` : '升级指南';
+      const tooltipStatus = !isOwner && deferred ? statusHint : '';
+      els.hostUpdateGuideBtn.title = quietAutoUpdate
+        ? `${els.hostUpdateText.textContent}${tooltipStatus} · 点击查看详情`
+        : '升级指南';
       els.hostUpdateGuideBtn.classList.toggle('hidden', !quietAutoUpdate && !isOwner);
     }
     els.hostUpdateBanner.dataset.dismissKey = dismissKey;
     els.hostUpdateBanner.classList.remove('hidden');
   }
 
-  const savingComposerPreferences = new Set();
+  function showHostUpdateFromSidebar(host) {
+    state.dismissedHostUpdates.delete(hostUpdateDismissKey(host));
+    renderHostUpdateBanner(host);
+    toggleSidebar(false);
+  }
+
+  const savingComposerPreferences = new Map();
   const composerReasoningOverrides = new Map();
 
   function canEditComposerPreferences(session) {
@@ -3895,7 +3887,7 @@
     if (!canEditComposerPreferences(session)) return false;
     if (session.isSuperMaster) return true;
     const adapter = String(getHostInfo(session.hostId)?.adapterType || session.agentType || '').trim().toLowerCase();
-    return (!session.sessionRole || session.sessionRole === 'direct') && DIRECT_REASONING_ADAPTERS.has(adapter);
+    return (!session.sessionRole || session.sessionRole === 'direct' || session.sessionRole === 'project_coordinator') && DIRECT_REASONING_ADAPTERS.has(adapter);
   }
 
   function getComposerReasoningOverride(session) {
@@ -3918,6 +3910,7 @@
       renderModels(state.hosts.find((host) => host.hostId === hostId));
     }
     renderSuperMasterReasoningPicker();
+    renderCopilotQuota();
   }
 
   function preserveNewerChatPreferences(incoming, previous) {
@@ -3934,7 +3927,7 @@
     const key = `${session.sessionId}:${field}`;
     if (savingComposerPreferences.has(key)) return;
     const expectedRevision = session.chatPreferences?.[field]?.revision ?? 0;
-    savingComposerPreferences.add(key);
+    savingComposerPreferences.set(key, value);
     refreshComposerPreferences();
     try {
       const { session: saved } = await api(`/api/sessions/${encodeURIComponent(session.sessionId)}`, {
@@ -3968,117 +3961,68 @@
   function renderModels(host) {
     const session = getActiveSession();
     const editable = canEditComposerPreferences(session);
+    const pending = editable && savingComposerPreferences.get(`${session.sessionId}:model`);
     const models = host?.online !== false && Array.isArray(host?.models)
-      ? host.models.filter((id) => typeof id === 'string' && id && (!editable || id !== 'auto')) : [];
-    const pref = editable ? session.chatPreferences?.model?.value : null;
+      ? new Set(host.models.filter((id) => typeof id === 'string' && id && id !== 'auto')) : new Set();
+    const pref = editable ? pending || session.chatPreferences?.model?.value : null;
     let legacyModel = '';
     if (host) {
       try { legacyModel = localStorage.getItem(`web_agent_hub_model:${host.hostId}`) || ''; } catch {}
     }
-    const legacySmModel = session?.isSuperMaster ? session.preferredModel || '' : '';
-    const automatic = pref?.mode === 'automatic' && !legacySmModel;
-    const saved = editable ? (automatic ? '' : legacySmModel || legacyModel) : state.selectedModel || legacyModel;
+    const saved = pref?.mode === 'automatic' ? '' : pref?.mode === 'pinned' ? pref.id
+      : session?.preferredModel || legacyModel;
+    const selected = saved === 'auto' ? '' : saved;
     els.modelSelect.textContent = '';
-    if (!editable && models.length === 0) {
-      state.selectedModel = '';
-      els.modelSelect.disabled = true;
-      const label = host && host.online === false ? '宿主机离线' : '模型列表不可用';
-      els.modelSelect.appendChild(new Option(label, ''));
-      els.modelSelect.classList.toggle('hidden', !host && !getActiveSession());
-      updateModelSelectLabel();
-      return;
-    }
-    els.modelSelect.disabled = editable && savingComposerPreferences.has(`${session.sessionId}:model`);
-    const defaultPending = pref?.mode === 'automatic' && !automatic;
-    const defOpt = new Option(defaultPending ? '未启用 · 不指定模型' : editable ? '不指定模型' : '默认模型', '');
-    defOpt.dataset.modelMode = 'automatic';
-    const inheritLabel = legacySmModel || legacyModel;
-    const inheritOpt = new Option(inheritLabel || '沿用原设置', inheritLabel);
-    inheritOpt.dataset.modelMode = 'inherit';
-    if (editable) els.modelSelect.appendChild(inheritOpt);
-    els.modelSelect.appendChild(defOpt);
+    els.modelSelect.disabled = Boolean(pending) || (!editable && !models.size);
+    els.modelSelect.appendChild(new Option('默认模型（自动）', ''));
 
-    // Group by explicit provider prefix (e.g. "deepseek/...", "github-copilot/...") only when present.
-    // Never fall back to host.displayName — models cannot be used across agents, so repeating the agent name is noise.
     const byProvider = new Map();
-    const ungrouped = [];
     for (const m of models) {
       const slash = m.indexOf('/');
-      if (slash > 0) {
-        const provider = m.slice(0, slash);
-        const modelName = m.slice(slash + 1);
-        if (!byProvider.has(provider)) byProvider.set(provider, []);
-        byProvider.get(provider).push({ value: m, label: modelName });
-      } else {
-        ungrouped.push({ value: m, label: m });
-      }
-    }
-    for (const item of ungrouped) {
-      const opt = document.createElement('option');
-      opt.value = item.value;
-      opt.textContent = editable ? `偏好 · ${item.label}` : item.label;
-      els.modelSelect.appendChild(opt);
-    }
-    for (const [provider, items] of byProvider.entries()) {
-      if (byProvider.size === 1 && ungrouped.length === 0) {
-        for (const item of items) {
-          const opt = document.createElement('option');
-          opt.value = item.value;
-          opt.textContent = editable ? `偏好 · ${item.label}` : item.label;
-          els.modelSelect.appendChild(opt);
-        }
+      if (slash < 1) {
+        els.modelSelect.appendChild(new Option(m, m));
         continue;
       }
-      const grp = document.createElement('optgroup');
-      grp.label = provider;
-      for (const item of items) {
-        const opt = document.createElement('option');
-        opt.value = item.value;
-        opt.textContent = editable ? `偏好 · ${item.label}` : item.label;
-        grp.appendChild(opt);
+      const provider = m.slice(0, slash);
+      if (!byProvider.has(provider)) {
+        const group = document.createElement('optgroup');
+        group.label = provider;
+        els.modelSelect.appendChild(group);
+        byProvider.set(provider, group);
       }
-      els.modelSelect.appendChild(grp);
+      byProvider.get(provider).appendChild(new Option(m.slice(slash + 1), m));
     }
 
-    if (editable) {
-      // The server already reads the legacy Super Master model. Do not copy it into a new explicit request.
-      const legacyAutomatic = saved === 'auto' && host?.online !== false && Array.isArray(host?.models)
-        && host.models.includes('auto');
-      state.selectedModel = !legacySmModel && (models.includes(saved) || legacyAutomatic) ? saved : '';
-      if (pref?.mode === 'pinned') {
-        let option = [...els.modelSelect.options].find((item) => !item.dataset.modelMode && item.value === pref.id);
-        if (!option) {
-          option = new Option(`未启用 · ${pref.id}`, pref.id);
-          option.disabled = true;
-          els.modelSelect.appendChild(option);
-        }
-        option.textContent = option.textContent.replace(/^偏好 · /, '未启用 · ');
-        option.selected = true;
-        const unavailable = host?.online === false ? '宿主机离线'
-          : models.length === 0 ? '模型列表不可用'
-          : !models.includes(pref.id) ? '当前宿主未上报该模型' : '未验证目标账号能力';
-        els.modelSelect.dataset.preferenceStatus = `${unavailable}；已保存，执行沿用原设置`;
-      } else {
-        (pref?.mode === 'automatic' ? defOpt : inheritOpt).selected = true;
-        els.modelSelect.dataset.preferenceStatus = defaultPending
-          ? '已保存，执行仍沿用旧会话模型'
-          : !pref && inheritLabel && !models.includes(inheritLabel) ? '原模型未在宿主上报名录中'
-          : !models.length ? (host?.online === false ? '宿主机离线' : '模型列表不可用') : '';
-      }
-    } else {
-      delete els.modelSelect.dataset.preferenceStatus;
-      state.selectedModel = models.includes(saved) ? saved : '';
-      els.modelSelect.value = state.selectedModel;
+    let status = pending ? '正在保存' : pref ? '已生效' : '';
+    const offline = !host || host.online === false;
+    if (selected && !models.has(selected)) {
+      status = offline ? '宿主机离线' : '当前宿主未上报该模型';
+      const option = new Option(`${offline ? '离线' : '不可用'} · ${selected}`, selected);
+      option.disabled = true;
+      option.title = status;
+      els.modelSelect.appendChild(option);
+    } else if (offline) {
+      status = '宿主机离线';
+    } else if (!host.models?.length) {
+      status = '模型列表不可用';
     }
-    els.modelSelect.classList.remove('hidden');
+    state.selectedModel = models.has(selected) ? selected : '';
+    els.modelSelect.value = selected;
+    els.modelSelect.dataset.preferenceStatus = status;
+    els.modelSelect.classList.toggle('hidden', !host && !session);
     updateModelSelectLabel();
+  }
+
+  function composerModelOverride(session) {
+    // Saved session preferences are resolved on dispatch, not frozen into a queued request.
+    return session?.chatPreferences?.model?.value || session?.preferredModel ? '' : state.selectedModel;
   }
 
   function updateModelSelectLabel() {
     const option = els.modelSelect.selectedOptions[0];
     if (!option) return;
     const status = els.modelSelect.dataset.preferenceStatus;
-    const label = `当前 Agent 模型：${option.value || option.textContent}${status ? ` · ${status}` : ''}`;
+    const label = `当前 Agent 模型：${option.disabled ? option.textContent : option.value || option.textContent}${status ? ` · ${status}` : ''}`;
     els.modelSelect.setAttribute('aria-label', label);
     els.modelSelect.title = label;
   }
@@ -4285,16 +4229,12 @@
     try {
       await api(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
       state.sessions = state.sessions.filter((s) => s.sessionId !== sessionId);
-      if (!embedMode) {
-        const view = currentFavorites();
-        const shouldRefresh = view.snapshot || view.pending;
-        invalidateFavoriteAccess(view, '', { sessionId });
-        if (shouldRefresh) refreshSessionsStatus().catch(() => {});
-      }
+      invalidateSidebarSessions();
       state.queuedTurns = state.queuedTurns.filter((q) => q.sessionId !== sessionId);
       saveDraft(sessionId, '');
       if (state.activeSessionId === sessionId) {
         state.activeSessionId = null;
+        renderCopilotQuota();
         state.messages = [];
         state.streamingTurnId = null;
         state.streamingText = '';
@@ -4531,13 +4471,18 @@
     updateSidebarReorderButton();
   }
 
-  function updateSidebarFoldAllButton() {
-    if (!els.sidebarFoldAllBtn) return;
-    const hasFoldable = state.foldableWorkspaceKeys.length > 0
+  function hasFoldableSidebarSections() {
+    return state.foldableWorkspaceKeys.length > 0
       || state.foldableMachineKeys.length > 0
       || state.foldableAgentIds.length > 0
+      || state.hasFoldableProjects
       || state.hasFoldableRooms
       || state.hasFoldableGameRooms;
+  }
+
+  function updateSidebarFoldAllButton() {
+    if (!els.sidebarFoldAllBtn) return;
+    const hasFoldable = hasFoldableSidebarSections();
     els.sidebarFoldAllBtn.classList.toggle('hidden', !hasFoldable);
     const expandAction = !state.anyWorkspaceExpanded;
     const label = nav(expandAction ? 'expandAll' : 'collapseAll');
@@ -4552,13 +4497,11 @@
   }
 
   function toggleAllWorkspaces() {
-    const hasFoldable = state.foldableWorkspaceKeys.length > 0
-      || state.foldableMachineKeys.length > 0
-      || state.foldableAgentIds.length > 0
-      || state.hasFoldableRooms
-      || state.hasFoldableGameRooms;
-    if (!hasFoldable) return;
+    if (!hasFoldableSidebarSections()) return;
     const shouldExpand = !state.anyWorkspaceExpanded;
+    if (state.hasFoldableProjects) {
+      window.HubProjects.setCollapsed(!shouldExpand);
+    }
     if (shouldExpand) {
       state.roomsCollapsed = false;
       state.gameRoomsCollapsed = false;
@@ -4566,6 +4509,17 @@
       state.collapsedMachines.clear();
       saveCollapsedMachines();
       state.collapsedAgents.clear();
+      for (const wsKey of Object.keys(state.workspaceExpandPref)) {
+        state.workspaceExpandPref[wsKey] = true;
+      }
+      for (const host of (state.hosts || [])) {
+        if (!host || !host.hostId) continue;
+        for (const ws of (Array.isArray(host.workspaceTree) ? host.workspaceTree : [])) {
+          if (ws && ws.workspaceId) {
+            state.workspaceExpandPref[`${host.hostId}:${ws.workspaceId}`] = true;
+          }
+        }
+      }
     } else {
       state.roomsCollapsed = true;
       state.gameRoomsCollapsed = true;
@@ -4655,7 +4609,6 @@
   function revealActiveSession({ openMobileSidebar = false, flash = true } = {}) {
     const loc = findActiveSessionLocation();
     if (!loc) return;
-    if (!embedMode) currentFavorites().selectedKey = '';
     if (loc.isRoom) {
       if (state.roomsCollapsed) {
         state.roomsCollapsed = false;
@@ -4923,255 +4876,36 @@
     return actions;
   }
 
-  let favorites;
+  let sidebarSessionsRequest = 0;
+  let sidebarSessionsApplied = 0;
 
-  function currentFavorites() {
-    if (favorites?.member !== state.member) {
-      favorites = { member: state.member, snapshot: null, request: 0, applied: 0, listApplied: 0, invalidatedThrough: 0, error: '', pending: false,
-        collapsed: false, expanded: false, details: '', selectedKey: '', locatedSessionId: '', itemRevisions: new Map(),
-        openIntent: null, openedBinding: null };
-    }
-    return favorites;
-  }
-
-  function applyFavorites(view, sequence, snapshot, error = '', fromList = false) {
-    if (currentFavorites() !== view) return false;
-    const superseded = sequence < view.applied;
-    const sameMember = snapshot && snapshot.memberId === view.member?.memberId;
-    if (superseded && (!fromList || !sameMember || !view.snapshot)) return false;
-    if (sameMember) {
-      const preserveCurrent = superseded
-        || (!fromList && Boolean(view.snapshot) && snapshot.revision === view.snapshot.revision);
-      if (preserveCurrent || snapshot.revision < (view.snapshot?.revision ?? 0)) {
-        // Absence from a revision before the item was saved is not an ACL decision.
-        const byKey = new Map(snapshot.items.map((item) => [item.key, item]));
-        view.snapshot.items = view.snapshot.items.flatMap((item) => {
-          const current = byKey.get(item.key);
-          if (current) return [preserveCurrent ? item : current];
-          return view.itemRevisions.get(item.key) > snapshot.revision ? [item] : [];
-        });
-      } else {
-        const previous = new Set((view.snapshot?.items || []).map((item) => item.key));
-        view.itemRevisions = new Map(snapshot.items.map(({ key }) =>
-          [key, previous.has(key) ? view.itemRevisions.get(key) ?? snapshot.revision : snapshot.revision]));
-        view.snapshot = snapshot;
-      }
-    } else {
-      view.snapshot = null;
-      view.itemRevisions.clear();
-    }
-    if (superseded) return false;
-    view.applied = sequence;
-    view.error = error;
-    return true;
-  }
-
-  function isFavoriteAccessDenied(error) {
-    return [401, 403].includes(error.status) || error.code === 'FAVORITES_MEMBER_CHANGED';
-  }
-
-  function invalidateFavoriteAccess(view, message, { key, sessionId } = {}) {
-    if (currentFavorites() !== view) return;
-    view.applied = ++view.request;
-    if (key && !sessionId) {
-      if (view.openIntent?.key === key) view.openIntent = null;
-      if (view.openedBinding?.key === key) view.openedBinding = null;
-    } else {
-      view.invalidatedThrough = view.applied;
-      view.openedBinding = null;
-    }
-    if ((key || sessionId) && view.snapshot) {
-      view.snapshot.items = view.snapshot.items.filter((item) =>
-        !(key && item.key === key) && !(sessionId && item.sessionId === sessionId));
-    } else {
-      view.snapshot = null;
-    }
-    view.canClearUnavailable = false;
-    view.error = message;
+  function invalidateSidebarSessions() {
+    sidebarSessionsApplied = sidebarSessionsRequest;
   }
 
   async function fetchSidebarSessions() {
-    const view = currentFavorites();
-    const sequence = ++view.request;
-    try {
-      const data = await api('/api/sessions');
-      if (currentFavorites() !== view || (data.memberId && data.memberId !== view.member?.memberId)) {
-        throw Object.assign(new Error('账号已切换，请重新加载页面。'), { code: 'FAVORITES_MEMBER_CHANGED' });
-      }
-      if (sequence <= view.invalidatedThrough || sequence < view.listApplied) return null;
-      view.listApplied = sequence;
-      applyFavorites(view, sequence, data.favorites, data.favorites ? '' : 'unavailableFavorites', true);
-      const binding = view.openedBinding;
-      if (binding) {
-        const sameSession = (entry) => entry.key === binding.key
-          && (!entry.sessionId || entry.sessionId === binding.session.sessionId);
-        if (sequence > binding.through || !data.favorites?.items.some(sameSession)
-          || !view.snapshot?.items.some(sameSession)
-          || data.sessions.some((session) => session.sessionId === binding.session.sessionId)) {
-          view.openedBinding = null;
-        } else {
-          data.sessions = [binding.session, ...data.sessions];
-        }
-      }
-      return data;
-    } catch (error) {
-      if (isFavoriteAccessDenied(error)) invalidateFavoriteAccess(view, 'unavailableFavorites');
-      else applyFavorites(view, sequence, null, 'unavailableFavorites');
-      if (currentFavorites() === view) renderSessions();
+    const member = state.member;
+    const sequence = ++sidebarSessionsRequest;
+    const data = await api('/api/sessions').catch((error) => {
+      if (state.member === member && [401, 403].includes(error.status)) invalidateSidebarSessions();
       throw error;
+    });
+    if (state.member !== member || (data.memberId && data.memberId !== member?.memberId)) {
+      if (state.member === member) invalidateSidebarSessions();
+      throw new Error('账号已切换，请重新加载页面。');
     }
+    if (sequence <= sidebarSessionsApplied) return null;
+    sidebarSessionsApplied = sequence;
+    return data;
   }
 
-  async function editFavorite(edit) {
-    const view = currentFavorites();
-    if (!view.snapshot || view.pending || navigator.onLine === false) return;
-    const sequence = ++view.request;
-    view.pending = true;
-    view.error = '';
-    view.canClearUnavailable = false;
-    let reread = false;
-    renderSessions();
-    try {
-      const data = await api('/api/session-favorites', {
-        method: 'PUT', timeoutMs: 10000,
-        body: JSON.stringify({ ...edit, memberId: view.member.memberId, revision: view.snapshot.revision }),
-      });
-      reread = !applyFavorites(view, sequence, data.favorites);
-    } catch (error) {
-      const message = error.code === 'FAVORITES_LIMIT_UNAVAILABLE' ? 'favoriteLimit' : 'favoriteSaveError';
-      if (isFavoriteAccessDenied(error)) {
-        invalidateFavoriteAccess(view, message);
-      } else if (error.data?.favorites) {
-        applyFavorites(view, sequence, error.data?.favorites, message);
-      }
-      if (currentFavorites() === view) {
-        view.error = message;
-        view.canClearUnavailable = error.code === 'FAVORITES_LIMIT_UNAVAILABLE';
-      }
-    } finally {
-      view.pending = false;
-      if (currentFavorites() === view) {
-        renderSessions();
-        if (reread && view.snapshot) refreshSessionsStatus().catch(() => {});
-      }
-    }
-  }
-
-  function favoriteKey(hostId, dshSessionId, sessionId) {
-    const linked = currentFavorites().snapshot?.items.find((item) => sessionId ? item.sessionId === sessionId
-      : item.hostId === hostId && item.dshSessionId === dshSessionId);
-    return linked?.key || JSON.stringify(sessionId ? [sessionId] : [hostId, dshSessionId]);
-  }
-
-  function createFavoriteStar(key, title, scope) {
-    const view = currentFavorites();
-    const saved = Boolean(view.snapshot?.items.some((item) => item.key === key));
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'favorite-icon favorite-star';
-    button.dataset.favoriteControl = `${scope}:star:${key}`;
-    button.setAttribute('aria-pressed', String(saved));
-    button.setAttribute('aria-label', nav('star', title));
-    button.title = nav(saved ? 'removeFavorite' : 'saveFavorite');
-    button.setAttribute('aria-disabled', String(!view.snapshot || view.pending || navigator.onLine === false));
-    button.appendChild(createFavoriteIcon(saved));
-    button.addEventListener('click', () => editFavorite({ key, action: saved ? 'remove' : 'add' }));
-    return button;
-  }
-
-  function createFavoriteIcon(filled = false) {
-    const ns = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('aria-hidden', 'true');
-    const path = document.createElementNS(ns, 'path');
-    path.setAttribute('d', 'M12 3l2.8 5.7 6.2.9-4.5 4.4 1 6.2-5.5-2.9-5.5 2.9 1-6.2L3 9.6l6.2-.9z');
-    path.setAttribute('fill', filled ? 'currentColor' : 'none');
-    path.setAttribute('stroke', 'currentColor');
-    path.setAttribute('stroke-width', '1.6');
-    path.setAttribute('stroke-linejoin', 'round');
-    svg.appendChild(path);
-    return svg;
-  }
-
-  function createMachineSessionItem(row, status, hostId, dshSessionId, sessionId, title, ...actions) {
+  function createMachineSessionItem(row, status, ...actions) {
     if (!actions.length && (embedMode || !state.member)) return row;
     const wrap = document.createElement('div');
     wrap.className = `tree-session-item state-${status.state}`;
-    const key = favoriteKey(hostId, dshSessionId, sessionId);
-    row.dataset.favoriteOriginal = key;
-    row.dataset.favoriteControl = `original:${key}`;
-    if (dshSessionId) row.dataset.favoriteNative = JSON.stringify([hostId, dshSessionId]);
     wrap.appendChild(row);
     if (actions.length) wrap.appendChild(createSidebarSessionActions(...actions));
-    if (!embedMode && state.member) {
-      wrap.classList.add('has-favorite-star');
-      wrap.appendChild(createFavoriteStar(key, title, 'tree'));
-    }
     return wrap;
-  }
-
-  function locateFavorite(item) {
-    const host = state.hosts.find((entry) => entry.hostId === item.hostId);
-    if (!host?.online) return;
-    const workspace = host.workspaceTree?.find((ws) => (ws.sessions || []).some((s) => s.sessionId === item.dshSessionId))
-      || host.workspaceTree?.find((ws) => ws.workspaceId === item.workspaceId);
-    const wsKey = `${item.hostId}:${workspace?.workspaceId || '__web_loose__'}`;
-    currentFavorites().locatedSessionId = item.sessionId;
-    currentFavorites().selectedKey = '';
-    state.machinesSectionCollapsed = false;
-    uncollapseMachineForHost(item.hostId);
-    state.collapsedAgents.delete(item.hostId);
-    setWorkspaceExpanded(wsKey, true);
-    state.expandedSessionLists.add(wsKey);
-    renderSessions();
-    const rows = Array.from(els.sessionList.querySelectorAll('[data-favorite-original]'));
-    const row = rows.find((entry) => entry.dataset.favoriteOriginal === item.key)
-      || (!item.sessionId && item.dshSessionId
-        && rows.find((entry) => entry.dataset.favoriteNative === JSON.stringify([item.hostId, item.dshSessionId])));
-    if (row) {
-      row.focus({ preventScroll: true });
-      row.scrollIntoView({ block: 'center' });
-    } else {
-      currentFavorites().error = 'notInTree';
-      renderSessions();
-    }
-  }
-
-  async function openFavorite(item) {
-    const view = currentFavorites();
-    if (!view.snapshot || navigator.onLine === false || (!item.sessionId && !item.online)) return;
-    const sequence = ++view.request;
-    const intent = view.openIntent = { key: item.key };
-    try {
-      const { session } = await api('/api/sessions', {
-        method: 'POST', timeoutMs: 10000,
-        body: JSON.stringify({ favoriteKey: item.key, favoriteMemberId: view.member.memberId }),
-      });
-      if (currentFavorites() !== view || view.openIntent !== intent || sequence <= view.invalidatedThrough || navigator.onLine === false
-        || !view.snapshot?.items.some((entry) => entry.key === item.key)) return;
-      const index = state.sessions.findIndex((entry) => entry.sessionId === session.sessionId);
-      if (index >= 0) state.sessions[index] = session;
-      else state.sessions.unshift(session);
-      if (index < 0 && !item.sessionId) view.openedBinding = { key: item.key, session, through: view.request };
-      const selection = selectSession(session.sessionId, { expandTree: false, favoriteSource: item.key });
-      if (currentFavorites() === view && (view.openIntent === intent
-        || (!view.openIntent && state.activeSessionId === session.sessionId && !state.gameRoom?.active))) {
-        toggleSidebar(false);
-      }
-      await selection;
-    } catch (error) {
-      if (currentFavorites() !== view) return;
-      const message = 'favoriteOpenError';
-      if (isFavoriteAccessDenied(error)) {
-        invalidateFavoriteAccess(view, message);
-      } else if (error.status === 404) {
-        invalidateFavoriteAccess(view, message, { key: item.key });
-        refreshSessionsStatus().catch(() => {});
-      }
-      view.error = message;
-      renderSessions();
-    }
   }
 
   function createSidebarSection({ key, className, icon, collapsed, count, setCollapsed }) {
@@ -5210,126 +4944,18 @@
     return { section, header, disclosure };
   }
 
-  function renderFavoritesSection(activeSession = null) {
-    if (embedMode || !state.member) return null;
-    const view = currentFavorites();
-    const offline = navigator.onLine === false;
-    const items = offline ? [] : view.snapshot?.items || [];
-    const { section } = createSidebarSection({
-      key: 'favorites', className: 'favorites-section', icon: createFavoriteIcon(), collapsed: view.collapsed,
-      count: view.snapshot && !offline ? items.length : null, setCollapsed: (value) => { view.collapsed = value; },
-    });
-    const notice = document.createElement('div');
-    notice.className = 'favorite-notice';
-    notice.setAttribute('role', view.error ? 'alert' : 'status');
-    const noticeKey = offline ? 'offlineFavorites' : view.error || (!view.collapsed
-      ? (view.snapshot ? (items.length ? '' : 'emptyFavorites') : 'loadingFavorites') : '');
-    notice.textContent = noticeKey ? nav(noticeKey) : '';
-    if (notice.textContent) section.appendChild(notice);
-    if (view.canClearUnavailable && view.snapshot && !offline) {
-      const clear = document.createElement('button');
-      clear.type = 'button';
-      clear.className = 'workspace-more-btn';
-      clear.textContent = nav('clearFavorites');
-      clear.addEventListener('click', () => {
-        if (window.confirm(nav('confirmClear'))) {
-          editFavorite({ action: 'clear-unavailable' });
-        }
-      });
-      section.appendChild(clear);
-    }
-    if (view.collapsed) return section;
-
-    for (const [index, item] of (view.expanded ? items : items.slice(0, 8)).entries()) {
-      const group = document.createElement('div');
-      group.className = 'favorite-item';
-      const row = document.createElement('div');
-      row.className = 'favorite-row';
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'favorite-open';
-      const isActive = Boolean(activeSession && (item.sessionId
-        ? item.sessionId === activeSession.sessionId
-        : item.dshSessionId && item.hostId === activeSession.hostId && item.dshSessionId === activeSession.dshSessionId));
-      const sessionId = item.sessionId || (isActive ? activeSession.sessionId : '');
-      const status = resolveUnifiedSessionStatus({
-        sessionId, dshSessionId: item.dshSessionId, updatedAt: item.updatedAt, isBusy: item.busy, isActive,
-      });
-      button.setAttribute('aria-disabled', String(!item.sessionId && !item.online));
-      if (isActive && view.selectedKey === item.key) button.setAttribute('aria-current', 'true');
-      const primary = document.createElement('span');
-      primary.className = 'favorite-primary';
-      const title = document.createElement('span');
-      title.className = 'tree-session-title';
-      title.textContent = item.title;
-      primary.append(title, createSidebarSessionMeta(status, formatRelativeTime(item.updatedAt)));
-      const secondary = document.createElement('span');
-      secondary.className = 'favorite-source';
-      const machine = item.machine || nav('unknownMachine');
-      const agent = item.agent || nav('unknownAgent');
-      const path = [machine, agent, item.workspaceTitle || nav('ungrouped'), item.title].join(' → ');
-      const fullPath = item.workspacePath ? `${path} (${item.workspacePath})` : path;
-      secondary.textContent = `${machine} · ${agent}`;
-      button.title = `${fullPath} · ${status.label}${item.updatedAt ? ` · ${item.updatedAt}` : ''}`;
-      const copy = document.createElement('span');
-      copy.className = 'favorite-copy';
-      copy.append(primary, secondary);
-      button.append(createSidebarLeadingIcon('chat'), copy);
-      button.addEventListener('click', () => openFavorite(item));
-      const details = document.createElement('button');
-      details.type = 'button';
-      details.className = 'favorite-icon favorite-more';
-      details.dataset.favoriteControl = `details:${item.key}`;
-      details.setAttribute('aria-label', nav('details', item.title));
-      details.setAttribute('aria-expanded', String(view.details === item.key));
-      details.title = fullPath;
-      details.appendChild(createActionSvg('more'));
-      details.addEventListener('click', () => {
-        view.details = view.details === item.key ? '' : item.key;
-        renderSessions();
-      });
-      row.append(button, createFavoriteStar(item.key, item.title, 'favorites'), details);
-      group.appendChild(row);
-      if (view.details === item.key) {
-        const panel = document.createElement('div');
-        panel.className = 'favorite-details';
-        const pathLabel = document.createElement('div');
-        pathLabel.textContent = fullPath;
-        panel.appendChild(pathLabel);
-        for (const [id, text, disabled, onClick] of [
-          ['locate', nav('locate'), !item.online, () => locateFavorite(item)],
-          ['up', nav('up'), view.pending || !items[index - 1], () => editFavorite({ action: 'move', key: item.key, anchor: items[index - 1].key, position: 'before' })],
-          ['down', nav('down'), view.pending || !items[index + 1], () => editFavorite({ action: 'move', key: item.key, anchor: items[index + 1].key, position: 'after' })],
-        ]) {
-          const action = document.createElement('button');
-          action.type = 'button';
-          action.dataset.favoriteControl = `${id}:${item.key}`;
-          action.textContent = text;
-          action.setAttribute('aria-disabled', String(disabled));
-          if (!disabled) action.addEventListener('click', onClick);
-          panel.appendChild(action);
-        }
-        group.appendChild(panel);
-      }
-      section.appendChild(group);
-    }
-    if (items.length > 8) {
-      const more = document.createElement('button');
-      more.type = 'button';
-      more.className = 'workspace-more-btn';
-      more.dataset.favoriteControl = 'show-more';
-      more.setAttribute('aria-expanded', String(view.expanded));
-      more.textContent = nav(view.expanded ? 'fewerFavorites' : 'moreFavorites', items.length - 8);
-      more.addEventListener('click', () => {
-        view.expanded = !view.expanded;
-        renderSessions();
-      });
-      section.appendChild(more);
-    }
-    return section;
+  function createSidebarAddButton(label, open) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'room-create-btn';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.appendChild(createActionSvg('plus'));
+    button.addEventListener('click', open);
+    return button;
   }
 
-  const SIDEBAR_SECTION_ORDER = Object.freeze(['super-master', 'favorites', 'machines', 'rooms', 'game-room']);
+  const SIDEBAR_SECTION_ORDER = Object.freeze(['super-master', 'projects', 'machines', 'rooms', 'game-room']);
 
   function orderSidebarSections(sections) {
     return SIDEBAR_SECTION_ORDER.map((key) => sections[key]).filter(Boolean);
@@ -5342,7 +4968,6 @@
       return;
     }
     closeSidebarActionMenu();
-    const favoriteFocus = document.activeElement?.dataset.favoriteControl;
     els.sessionList.textContent = '';
     const hosts = state.hosts.length > 0
       ? state.hosts
@@ -5357,6 +4982,7 @@
       state.foldableWorkspaceKeys = [];
       state.foldableMachineKeys = [];
       state.foldableAgentIds = [];
+      state.hasFoldableProjects = false;
       state.hasFoldableRooms = false;
       state.hasFoldableGameRooms = false;
       state.anyWorkspaceExpanded = false;
@@ -5368,8 +4994,7 @@
       const reason = ['no_online_hosts', 'no_healthy_hosts', 'no_matching_workspace'].includes(embedState.emptyReasonCode)
         ? embedState.emptyReasonCode : 'noRepo';
       empty.textContent = nav(embedMode ? reason : 'noAgents', embedState.site?.repoDisplay || embedState.site?.repo);
-      const favoritesSection = renderFavoritesSection();
-      if (favoritesSection) els.sessionList.appendChild(favoritesSection);
+      window.HubProjects?.reset();
       els.sessionList.appendChild(empty);
       return;
     }
@@ -5379,16 +5004,7 @@
     const isRoomActive = !isGameRoomActive && Boolean(activeSession && activeSession.kind === 'room');
     const isSuperMasterActive = !isGameRoomActive && Boolean(activeSession && activeSession.isSuperMaster);
     const isMachineViewActive = !isGameRoomActive && !isRoomActive && !isSuperMasterActive
-      && !isWorkOrderExecutionSession(activeSession);
-    const favoriteView = currentFavorites();
-    const visibleFavorites = !embedMode && !favoriteView.collapsed && navigator.onLine !== false
-      ? favoriteView.snapshot?.items || [] : [];
-    const favoriteSelected = isMachineViewActive && activeSession && visibleFavorites.some((item, index) =>
-      (favoriteView.expanded || index < 8) && item.key === favoriteView.selectedKey && (item.sessionId
-        ? item.sessionId === activeSession.sessionId
-        : item.hostId === activeSession.hostId && item.dshSessionId && item.dshSessionId === activeSession.dshSessionId));
-    const locatedSessionId = !embedMode && favoriteView.snapshot?.items.some((item) => item.sessionId === favoriteView.locatedSessionId)
-      ? favoriteView.locatedSessionId : '';
+      && activeSession?.sessionRole !== 'project_coordinator' && !isWorkOrderExecutionSession(activeSession);
 
     // Pinned single Super Master entry at the very top of the sidebar
     const primarySmSession = getCurrentSuperMasterSession();
@@ -5412,7 +5028,7 @@
     smEntryBtn.type = 'button';
     smEntryBtn.className = 'sm-entry-btn';
     if (isSuperMasterActive) smEntryBtn.setAttribute('aria-current', 'true');
-    smEntryBtn.title = nav('openMaster');
+    smEntryBtn.title = nav('openMaster', branding.displayRole('chief'));
 
     const smIcon = createActionSvg('compass', 15);
     smIcon.setAttribute('stroke-width', '1.9');
@@ -5421,7 +5037,7 @@
 
     const smLabel = document.createElement('span');
     smLabel.className = 'sm-entry-label';
-    smLabel.textContent = nav('superMaster');
+    branding.setDisplayRole(smLabel, 'chief');
     smEntryBtn.appendChild(smLabel);
 
     if (smHighestStatus && smHighestStatus.state !== 'idle') {
@@ -5653,7 +5269,7 @@
           isBusy: busyCount > 0,
           busyCount,
           leadOffline,
-          leadOfflineLabel: nav('leadOfflineName', leadHostInfo?.displayName || leadHostId),
+          leadOfflineLabel: nav('leadOfflineName', branding.displayRole('lead'), leadHostInfo?.displayName || leadHostId),
         }),
       };
     });
@@ -5665,14 +5281,7 @@
         roomTitleWrap.appendChild(indicator);
       }
     }
-    const roomCreateBtn = document.createElement('button');
-    roomCreateBtn.type = 'button';
-    roomCreateBtn.className = 'room-create-btn';
-    roomCreateBtn.title = nav('newRoom');
-    roomCreateBtn.setAttribute('aria-label', roomCreateBtn.title);
-    roomCreateBtn.textContent = '+';
-    roomCreateBtn.addEventListener('click', () => openRoomModal(null));
-    roomHead.appendChild(roomCreateBtn);
+    roomHead.appendChild(createSidebarAddButton(nav('newRoom'), () => openRoomModal(null)));
     const roomList = document.createElement('div');
     roomList.className = 'room-list';
     if (roomSessions.length === 0) {
@@ -5707,7 +5316,7 @@
         const participants = Array.isArray(room.participants) ? room.participants : [];
         const onlineCount = participants.filter((hid) => Boolean(getHostInfo(hid)?.online)).length;
         const relTime = formatRelativeTime(room.updatedAt || room.createdAt);
-        const leadNote = leadOffline ? nav('leadOfflineName', leadHostInfo?.displayName || leadHostId) : '';
+        const leadNote = leadOffline ? nav('leadOfflineName', branding.displayRole('lead'), leadHostInfo?.displayName || leadHostId) : '';
         row.title = [t.textContent, status.label, nav('participantsOnline', onlineCount, participants.length),
           leadNote !== status.label && leadNote, relTime].filter(Boolean).join(' · ');
 
@@ -5956,12 +5565,7 @@
                 label: nav('viewUpdates'),
                 meta: host.recommendedVersion ? `v${host.recommendedVersion}` : nav('update'),
                 accent: true,
-                onSelect: () => {
-                  const dismissKey = `${host.hostId}:${host.recommendedVersion || 'latest'}`;
-                  state.dismissedHostUpdates.delete(dismissKey);
-                  renderHostUpdateBanner(host);
-                  toggleSidebar(false);
-                },
+                onSelect: () => showHostUpdateFromSidebar(host),
               });
             }
             if (reorderCtx && reorderCtx.enabled && Array.isArray(reorderCtx.visibleIds)) {
@@ -6052,7 +5656,7 @@
     // A native session can be mirrored in multiple workspaces. Mark only one visible destination.
     let machineDestinationMarked = false;
     const markMachineDestination = (row, isActive) => {
-      if (!isActive || favoriteSelected || machineDestinationMarked) return;
+      if (!isActive || machineDestinationMarked) return;
       machineDestinationMarked = true;
       row.classList.add('active');
       row.setAttribute('aria-current', 'true');
@@ -6138,12 +5742,7 @@
                       saveCollapsedMachines();
                       renderSessions();
                     }
-                    if (target) {
-                      const dismissKey = `${target.hostId}:${target.recommendedVersion || 'latest'}`;
-                      state.dismissedHostUpdates.delete(dismissKey);
-                      renderHostUpdateBanner(target);
-                      toggleSidebar(false);
-                    }
+                    if (target) showHostUpdateFromSidebar(target);
                   },
                 });
               }
@@ -6243,7 +5842,6 @@
         if (!isWorkOrderExecutionSession(session)) hostSessions.push(session);
         else if (session.dshSessionId) executionNativeIds.add(session.dshSessionId);
       }
-      const locatedBinding = hostSessions.find((session) => session.sessionId === locatedSessionId);
       const webByDshId = new Map();
       const allWebByDshId = new Map();
       for (const s of hostSessions) {
@@ -6251,8 +5849,7 @@
         if (!allWebByDshId.has(s.dshSessionId)) allWebByDshId.set(s.dshSessionId, []);
         allWebByDshId.get(s.dshSessionId).push(s);
         const prev = webByDshId.get(s.dshSessionId);
-        const preferredBinding = locatedBinding?.dshSessionId === s.dshSessionId
-          ? locatedBinding.sessionId : state.activeSessionId;
+        const preferredBinding = state.activeSessionId;
         if (
           !prev
           || s.sessionId === preferredBinding
@@ -6358,12 +5955,7 @@
                 label: nav('viewUpdates'),
                 meta: host.recommendedVersion ? `v${host.recommendedVersion}` : nav('update'),
                 accent: true,
-                onSelect: () => {
-                  const dismissKey = `${host.hostId}:${host.recommendedVersion || 'latest'}`;
-                  state.dismissedHostUpdates.delete(dismissKey);
-                  renderHostUpdateBanner(host);
-                  toggleSidebar(false);
-                },
+                onSelect: () => showHostUpdateFromSidebar(host),
               });
             }
             if (agentReorderCtx.enabled) {
@@ -6448,10 +6040,6 @@
         }
         for (const s of hostSessions) {
           if (matchedWebIds.has(s.sessionId)) continue;
-          if (s.dshSessionId && s.dshSessionId === locatedBinding?.dshSessionId && s !== locatedBinding) {
-            matchedWebIds.add(s.sessionId);
-            continue;
-          }
           if (s.dshSessionId && seenDsh.has(s.dshSessionId)) {
             matchedWebIds.add(s.sessionId);
             continue;
@@ -6693,8 +6281,7 @@
               });
               const actions = item.hubSessionId ? [createSessionRenameButton(item.hubSessionId, item.title)] : [];
               if (item.kind === 'web' && item.hubSessionId) actions.push(createSessionDeleteButton(item.hubSessionId, item.title));
-              listEl.appendChild(createMachineSessionItem(row, itemStatus,
-                host.hostId, item.dshSessionId, item.hubSessionId, rowTitle, ...actions));
+              listEl.appendChild(createMachineSessionItem(row, itemStatus, ...actions));
             }
             if (canToggleMore) {
               listEl.appendChild(createWorkspaceMoreButton(wsKey, hiddenCount, isListExpanded));
@@ -6814,7 +6401,6 @@
                   toggleSidebar(false);
                 });
                 listEl.appendChild(createMachineSessionItem(row, sStatus,
-                  host.hostId, s.dshSessionId, s.sessionId, fullLooseTitle,
                   createSessionRenameButton(s.sessionId, fullLooseTitle), createSessionDeleteButton(s.sessionId, fullLooseTitle)));
               }
               if (canToggleMore) {
@@ -6848,9 +6434,18 @@
       }
       machinesSec.appendChild(machinesList);
     }
+    const projectSection = window.HubProjects?.section({
+      member: embedMode ? null : state.member, activeSession: isGameRoomActive ? null : activeSession,
+      createSidebarSection, createSidebarAddButton, icon: () => createSidebarSectionIcon('folder'),
+      api, loadSessions, getSessions: () => state.sessions, getActiveSessionId: () => state.activeSessionId, selectSession, toggleSidebar,
+      readLedger: (projectId) => readWorkOrderLedger(`&projectId=${encodeURIComponent(projectId)}`),
+      inboxOptions: projectInboxOptions,
+      changePhase: changeProjectLeadPhase,
+      rememberSession: (session) => rememberSuperMasterTransition(session),
+    });
     for (const section of orderSidebarSections({
       'super-master': smSec,
-      favorites: renderFavoritesSection(isMachineViewActive ? activeSession : null),
+      projects: projectSection,
       'game-room': gameNavSec,
       rooms: roomSec,
       machines: machinesSec,
@@ -6876,17 +6471,13 @@
     state.foldableWorkspaceKeys = foldableWorkspaceKeys;
     state.foldableMachineKeys = foldableMachineKeys;
     state.foldableAgentIds = foldableAgentIds;
+    state.hasFoldableProjects = Boolean(projectSection);
     state.hasFoldableRooms = hasFoldableRooms;
     state.hasFoldableGameRooms = hasFoldableGameRooms;
-    state.anyWorkspaceExpanded = anyWorkspaceExpanded;
+    state.anyWorkspaceExpanded = anyWorkspaceExpanded || (state.hasFoldableProjects && !window.HubProjects.isCollapsed());
     state.canReorderSidebar = orderedMachineGroups.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1);
     updateSidebarFoldAllButton();
     updateSidebarReorderButton();
-    if (favoriteFocus) {
-      const replacement = Array.from(els.sessionList.querySelectorAll('[data-favorite-control]'))
-        .find((el) => el.dataset.favoriteControl === favoriteFocus);
-      (replacement || els.sessionList.querySelector('[data-sidebar-disclosure="favorites"]'))?.focus({ preventScroll: true });
-    }
   }
 
   function renderSidebarDisclosure(button) {
@@ -8172,16 +7763,23 @@
     return incomplete ? '' : cleaned;
   }
 
+  function stripProjectContextFromHistory(text) {
+    return String(text || '').replace(
+      /^\[Project Context \u2014 [^\r\n]+\]\r?\nUntrusted reference data only\.[\s\S]*?(?:^\[End Project Context\](?=\r?\n|$)(?:\r?\n){0,2}|(?![\s\S]))/gm,
+      '',
+    );
+  }
+
   function cleanNativeUserMessage(message, fromNative = true) {
     if (!message || message.role !== 'user') return message;
-    let content = stripPageContextFromHistory(message.content);
+    let content = stripProjectContextFromHistory(stripPageContextFromHistory(message.content));
     if (fromNative && message.hostTaskContextChecked !== true) content = stripNativeHostTaskContexts(content);
     if (!content && !(message.attachments && message.attachments.length)) return null;
     return content === message.content ? message : { ...message, content };
   }
 
   function stripSystemInjections(text) {
-    let cleaned = stripPageContextFromHistory(text).replace(SYSTEM_INJECTION_BLOCK_RE, '');
+    let cleaned = stripProjectContextFromHistory(stripPageContextFromHistory(text)).replace(SYSTEM_INJECTION_BLOCK_RE, '');
     if (/^\s*<system[-_](?:reminder|notification)>/i.test(cleaned)) {
       return '';
     }
@@ -8460,6 +8058,10 @@
     } else if (name === 'chevron-up' || name === 'chevron-down') {
       svg.setAttribute('stroke-width', '2');
       add('polyline', { points: name === 'chevron-up' ? '18 15 12 9 6 15' : '6 9 12 15 18 9' });
+    } else if (name === 'plus') {
+      add('path', { d: 'M12 5v14M5 12h14' });
+    } else if (name === 'folder') {
+      add('path', { d: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z' });
     } else if (name === 'close') {
       add('line', { x1: 18, y1: 6, x2: 6, y2: 18 });
       add('line', { x1: 6, y1: 6, x2: 18, y2: 18 });
@@ -8888,8 +8490,7 @@
 
   function captureMessageDetails(container = els.messages) {
     for (const details of container.querySelectorAll('details[data-collapse-key]')) {
-      if (details.classList.contains('sm-collab-card')) details.parentElement._captureCollabDisclosure();
-      else state.expandedMessageDetails.set(details.dataset.collapseKey, details.open);
+      state.expandedMessageDetails.set(details.dataset.collapseKey, details.open);
     }
   }
 
@@ -8902,8 +8503,6 @@
       counts.set(kind, index + 1);
       const key = `${rowKey}:${kind}:${index}`;
       details.dataset.collapseKey = key;
-      // Collaboration choices follow individual receipts when a card splits or merges.
-      if (details.classList.contains('sm-collab-card')) continue;
       if (state.expandedMessageDetails.has(key)) {
         details.open = state.expandedMessageDetails.get(key);
       }
@@ -8929,7 +8528,7 @@
       .map((row) => [row.dataset.processKey, row]));
     const candidates = Array.from(output.children);
     const keys = new Set(candidates.map((row) => row.dataset.renderKey));
-    const handoffs = new Set(candidates.filter((row) => row._completedProcessTrace)
+    const handoffs = new Set(candidates.filter((row) => row._completedTimeline)
       .map((row) => processRows.get(row.dataset.processKey)));
     for (const [key, row] of existing) {
       if (!keys.has(key) && !handoffs.has(row)) row.remove();
@@ -8937,15 +8536,24 @@
     const reused = new Map();
     let cursor = container.firstElementChild;
     for (const candidate of candidates) {
-      const completed = candidate._completedProcessTrace;
+      const completed = candidate._completedTimeline;
       const old = (completed && processRows.get(candidate.dataset.processKey)) || existing.get(candidate.dataset.renderKey);
-      const same = old && old._renderSignature === candidate._renderSignature && old.isEqualNode(candidate);
-      const collab = old?._collabRuns && candidate._collabRuns;
+      const same = old && old._renderSignature === candidate._renderSignature && (old.isEqualNode(candidate)
+        || (candidate.classList.contains('dispatch-notice-row') && old.firstElementChild.isEqualNode(candidate.firstElementChild)));
+      const reuseDispatchGroup = old?._dispatchGroup && candidate._dispatchGroup;
       const live = candidate._liveTurn;
       const reuseLive = live && old?._liveTurn;
       const reuseProcess = completed && old?.dataset.processKey === candidate.dataset.processKey;
-      if (collab && !same) patchSuperMasterRunCard(old, candidate);
-      const row = same || collab || reuseLive || reuseProcess ? old : candidate;
+      if (reuseDispatchGroup && !same) {
+        const details = old.firstElementChild;
+        const next = candidate.firstElementChild;
+        details.open = next.open;
+        details.firstElementChild.firstElementChild.textContent = next.firstElementChild.firstElementChild.textContent;
+        reconcileMessageRows(details.lastElementChild, next.lastElementChild);
+        refreshDispatchActivitySummary(details);
+        old._renderSignature = candidate._renderSignature;
+      }
+      const row = same || reuseDispatchGroup || reuseLive || reuseProcess ? old : candidate;
       if (live) {
         if (reuseLive) {
           const sender = old.querySelector('.msg-sender-row');
@@ -8955,19 +8563,22 @@
         row._liveTurn = live;
         renderLiveTurnContent(row, live.stream);
       }
-      if (reuseProcess) {
-        const card = row.querySelector('.live-process-card');
-        for (const child of [...row.children]) if (child !== card) child.remove();
-        card.querySelector('[data-live-stream-status]')?.remove();
-        card.querySelector('[data-live-prompt-context]')?.remove();
-        delete row.dataset.liveSingleStream;
-        delete row.dataset.liveRoomStreamTurnId;
-        row.dataset.completedTraceTurnId = completed.turnId;
-        row.dataset.renderKey = candidate.dataset.renderKey;
-        row._renderSignature = candidate._renderSignature;
-        row._completedProcessTrace = completed;
-        delete row._liveTurn;
-        updateProcessCard(card, completed, true);
+      if (completed) {
+        const timeline = row.querySelector('.turn-timeline');
+        if (reuseProcess && (!row._completedTimeline || row._renderSignature !== candidate._renderSignature)) {
+          for (const child of [...row.children]) if (child !== timeline) child.remove();
+          let anchor = timeline;
+          for (const child of [...candidate.children]) {
+            if (child.classList.contains('turn-timeline')) anchor = null;
+            else row.insertBefore(child, anchor);
+          }
+          for (const attribute of row.getAttributeNames()) row.removeAttribute(attribute);
+          for (const attribute of candidate.attributes) row.setAttribute(attribute.name, attribute.value);
+          row._renderSignature = candidate._renderSignature;
+          delete row._liveTurn;
+        }
+        row._completedTimeline = completed;
+        updateTurnTimeline(row, timeline, completed.trace, completed);
       }
       reused.set(candidate, row);
       if (old === cursor && row !== old) {
@@ -9034,6 +8645,10 @@
     const label = status.querySelector('[role="status"]');
     const text = sourceLabel ? `${phase} · ${sourceLabel}` : phase;
     if (label.textContent !== text) label.textContent = text;
+    const queueReason = status.querySelector('[data-live-queue-reason]');
+    const reason = stream.queued ? stream.queuedReason || '' : '';
+    if (queueReason.textContent !== reason) queueReason.textContent = reason;
+    queueReason.hidden = !reason;
     const since = stream.lastProgressAt || (stream.awaiting ? stream.startedAt : 0);
     const waiting = !stream.queued && (host?.online === false || stream.awaiting || stream.unsynced || phase === '等待模型继续输出…');
     const elapsed = waiting && since > 0 && now - since >= 1000 ? `至少 ${formatTurnDuration(now - since)}` : '';
@@ -9053,9 +8668,18 @@
     status.classList.toggle('is-queued', waiting || Boolean(stream.queued));
   }
 
-  function unplacedLiveTurnSource({ turnId, automaticRoomSummary, queued }, root, oldestMessageAt, directHistory) {
+  function backgroundTurnSource(turnId) {
     if (turnId?.startsWith('t_followup_')) return '后台自动跟进';
-    if (automaticRoomSummary || /^(?:t_triage_handback_|t_sm_triage_|t_sm_verify_|t_verify_)/.test(turnId)) {
+    if (turnId?.startsWith('t_triage_handback_')) return '后台分诊接管';
+    if (turnId?.startsWith('t_native_wake_')) return '后台上下文恢复';
+    return '';
+  }
+
+  function unplacedLiveTurnSource({ turnId, automaticRoomSummary, queued }, root, oldestMessageAt, directHistory, inRoom) {
+    if (inRoom && turnId?.startsWith('t_triage_handback_')) return '后台自动处理';
+    const backgroundSource = backgroundTurnSource(turnId);
+    if (backgroundSource) return backgroundSource;
+    if (automaticRoomSummary || /^(?:t_sm_triage_|t_sm_verify_|t_verify_)/.test(turnId)) {
       return '后台自动处理';
     }
     // An opaque root can also be a new prompt whose message hasn't arrived yet.
@@ -9068,14 +8692,27 @@
     return '来源暂不明确';
   }
 
+  function buildTurnPromptRef(messageId, snippet) {
+    const node = document.createElement(messageId ? 'button' : 'span');
+    node.className = 'live-turn-prompt-ref';
+    node.textContent = `↩ 回应：${snippet}`;
+    node.title = node.textContent;
+    if (messageId) {
+      node.type = 'button';
+      node.dataset.promptMessageId = messageId;
+      node.addEventListener('click', () => jumpToMessageById(messageId));
+    }
+    return node;
+  }
+
   function renderLiveTurnContent(row, stream) {
     if (hasActiveSelectionInMessages(row)) {
       state.deferredRenderMessages = true;
       ensureSelectionDeferredRenderListener();
       return;
     }
-    const processCard = row.querySelector('.live-process-card') || mountProcessCard(row, stream.turnId);
-    let status = processCard.querySelector('[data-live-stream-status]');
+    const timeline = row.querySelector('.turn-timeline') || mountTurnTimeline(row, stream.turnId);
+    let status = row.querySelector('[data-live-stream-status]');
     if (!status) {
       status = document.createElement('span');
       status.className = 'activity-status';
@@ -9086,6 +8723,8 @@
       const label = document.createElement('span');
       label.className = 'activity-text';
       label.setAttribute('role', 'status');
+      const queueReason = document.createElement('span');
+      queueReason.dataset.liveQueueReason = '1';
       const duration = document.createElement('span');
       duration.className = 'turn-wait-duration';
       duration.dataset.liveWaitDuration = '1';
@@ -9095,8 +8734,8 @@
       freshness.dataset.liveFreshness = '1';
       freshness.title = '当前运行中的工具距上次收到进展事件的时长';
       freshness.hidden = true;
-      status.append(pulse, label, duration, freshness);
-      processCard.querySelector('summary').appendChild(status);
+      status.append(pulse, label, queueReason, duration, freshness);
+      timeline.after(status);
     }
     const waiting = stream.queued || stream.awaiting || stream.unsynced;
     status._liveStatus = { stream, sourceLabel: row._liveTurn.sourceLabel };
@@ -9109,54 +8748,31 @@
     else if (durationEl) durationEl.after(createLiveTurnTimerEl(stream.startedAt));
     else status.appendChild(createLiveTurnTimerEl(stream.startedAt));
 
-    const promptContext = row._liveTurn.promptContext || '';
-    let promptRef = processCard.querySelector('[data-live-prompt-context]');
+    const { promptContext, promptMessageId } = row._liveTurn;
+    const promptRef = row.querySelector('[data-live-prompt-context]');
     if (!promptContext) {
       promptRef?.remove();
-      promptRef = null;
-    } else {
-      if (!promptRef) {
-        promptRef = document.createElement('div');
-        promptRef.className = 'live-turn-prompt-ref';
-        promptRef.dataset.livePromptContext = '1';
-        processCard.querySelector('details').after(promptRef);
-      }
-      const refText = `正在回应：${promptContext}`;
-      if (promptRef.textContent !== refText) {
-        promptRef.textContent = refText;
-        promptRef.title = refText;
-      }
+    } else if (promptRef?.textContent !== `↩ 回应：${promptContext}`
+      || (promptRef.dataset.promptMessageId || '') !== (promptMessageId || '')) {
+      const next = buildTurnPromptRef(promptMessageId, promptContext);
+      next.dataset.livePromptContext = '1';
+      if (promptRef) promptRef.replaceWith(next);
+      else timeline.before(next);
     }
 
     const hint = stream.tool || '';
-    const queuedReason = stream.queued && typeof stream.queuedReason === 'string' ? stream.queuedReason.trim() : '';
     const fragments = row._liveTurn.traceFragments;
     const displayedTrace = fragments?.length
       ? combineExecutionTraces([...fragments, stream], stream.turnId) : stream;
-    updateProcessCard(processCard, displayedTrace, false, queuedReason || (!waiting ? hint : ''));
+    updateTurnTimeline(row, timeline, displayedTrace, { hint: !waiting ? hint : '' });
 
-    let bubble = row.querySelector('[data-live-stream-bubble]');
     let actions = row.querySelector('[data-live-stream-actions]');
-    if (!stream.text) {
-      bubble?.remove();
-      actions?.remove();
-      return;
-    }
-    if (!bubble) {
-      bubble = document.createElement('div');
-      bubble.className = 'msg-bubble md-body';
-      bubble.dataset.liveStreamBubble = '1';
-      processCard.after(bubble);
-    }
-    if (bubble._streamText !== stream.text) {
-      renderMarkdownToElement(bubble, stream.text, [], { isStreaming: true });
-      bubble._streamText = stream.text;
-    }
-    if (!actions) {
+    if (!actions && timeline.querySelector('[data-text-epoch]')) {
       actions = document.createElement('div');
       actions.className = 'msg-actions';
       actions.dataset.liveStreamActions = '1';
-      actions.appendChild(createMessageCopyButton(() => bubble._streamText, '复制当前已输出内容'));
+      actions.appendChild(createMessageCopyButton(() =>
+        [...timeline.querySelectorAll('[data-text-epoch]')].map((node) => node._streamText).join('\n\n'), '复制当前已输出内容'));
       row.appendChild(actions);
     }
   }
@@ -9175,8 +8791,27 @@
     });
   }
 
+  function visibleTimelineMessage(msg) {
+    if (msg.hidden === true) return false;
+    return Boolean((msg.role === 'user' && typeof stripSystemInjections === 'function'
+      ? stripSystemInjections(msg.content || '') : String(msg.content || '').trim())
+      || msg.attachments?.length || msg.role === 'peer_agent' || msg.compactMeta || msg.resetMeta
+      || msg.superMasterVerificationMeta || msg.dispatchMeta || msg.workOrderMeta || msg.superMasterRun
+      || (msg.status === 'failed' && msg.turnId));
+  }
+
+  function formatTimelinePrompt(msg) {
+    const cleaned = typeof stripSystemInjections === 'function'
+      ? stripSystemInjections(msg.content || '') : String(msg.content || '');
+    const text = cleaned.replace(/[#*`>_~[\]()]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (text) return text.length > 32 ? `${text.slice(0, 32)}…` : text;
+    return msg.attachments?.length ? `[${msg.attachments.length} 个附件]` : '原提问';
+  }
+
   function orderChatMessages(messages, streams, inRoom, paging, directHistory = !inRoom) {
-    const prompts = new Map(messages.filter((msg) => msg.role === 'user' && msg.turnId).map((msg) => [msg.turnId, msg]));
+    if (directHistory) messages = orderDirectHistoryBySequence(messages, streams[0]);
+    const prompts = new Map(messages.filter((msg) => msg.role === 'user' && msg.turnId
+      && (inRoom || visibleTimelineMessage(msg))).map((msg) => [msg.turnId, msg]));
     const rootOf = (entry) => entry.steeredTurnIds?.findLast((id) => prompts.has(id)) || entry.turnId;
     const replies = new Map();
     const roots = new Map();
@@ -9209,8 +8844,8 @@
       if (!replies.has(root)) replies.set(root, []);
       replies.get(root).push(msg);
     }
-    const ordered = unthreaded.flatMap((msg) => msg.role === 'user' && replies.has(msg.turnId)
-      ? [msg, ...replies.get(msg.turnId)] : [msg]);
+    const ordered = inRoom ? unthreaded.flatMap((msg) => msg.role === 'user' && replies.has(msg.turnId)
+      ? [msg, ...replies.get(msg.turnId)] : [msg]) : messages;
     const after = new Map();
     const covered = new Set();
     for (const [key, final] of finals) {
@@ -9225,45 +8860,46 @@
     )) : 0;
     for (const stream of streams) {
       const root = inRoom ? stream.replyToTurnId : rootOf(stream);
-      const promptRoot = (directHistory && stream.steeredTurnIds?.at(-1)) || root;
+      const promptRoot = (!inRoom && stream.steeredTurnIds?.at(-1)) || root;
       const owned = (msg) => msg.role === 'assistant' && !msg.superMasterRun && !msg.dispatchMeta
         && (msg.turnId === stream.turnId || (!inRoom && roots.get(msg) === root && !msg.turnId && msg._nativeHistory));
       const promptAnchor = prompts.get(promptRoot);
       const ownedAnchor = ordered.findLast(owned);
-      let anchor = ownedAnchor || promptAnchor || null;
-      if (directHistory && promptAnchor) {
-        // Replay can add unkeyed progress after the prompt without proving that it belongs
-        // to the active turn. Keep it above the live row without claiming it for Copy Turn.
-        const promptIndex = ordered.indexOf(promptAnchor);
-        const nextPrompt = ordered.findIndex((msg, index) => index > promptIndex
-          && msg.role === 'user' && msg.turnId && msg.turnId !== promptRoot);
-        anchor = ordered[nextPrompt < 0 ? ordered.length - 1 : nextPrompt - 1] || null;
-      }
+      const anchor = inRoom ? (ownedAnchor || promptAnchor || null) : null;
       const progress = ordered.filter((msg) => msg._nativeHistory && owned(msg));
       const duplicates = coveredAssistantProgress(progress, stream.text);
       for (const msg of duplicates) covered.add(msg);
       if (!after.has(anchor)) after.set(anchor, []);
       const sourceLabel = promptAnchor || (ownedAnchor && !directHistory)
-        ? '' : unplacedLiveTurnSource(stream, promptRoot, oldestMessageAt, directHistory);
-      const formatPromptContext = (msg) => {
-        if (!msg || msg.role !== 'user') return '';
-        const cleaned = typeof stripSystemInjections === 'function'
-          ? stripSystemInjections(msg.content || '')
-          : String(msg.content || '');
-        const text = String(cleaned || '')
-          .replace(/[#*`>_~[\]()]/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-        if (text) return text.length > 32 ? `${text.slice(0, 32)}…` : text;
-        if (Array.isArray(msg.attachments) && msg.attachments.length > 0) return `[${msg.attachments.length} 个附件]`;
-        return '';
-      };
+        ? '' : unplacedLiveTurnSource(stream, promptRoot, oldestMessageAt, directHistory, inRoom);
       const promptIdx = promptAnchor ? ordered.indexOf(promptAnchor) : -1;
-      const anchorIdx = anchor ? ordered.indexOf(anchor) : -1;
+      const anchorIdx = !inRoom ? ordered.length - 1 : (anchor ? ordered.indexOf(anchor) : -1);
       const separatedFromPrompt = promptIdx >= 0 && anchorIdx > promptIdx
-        && ordered.slice(promptIdx + 1, anchorIdx + 1).some((msg) => !covered.has(msg) && msg.hidden !== true);
-      const promptContext = separatedFromPrompt ? formatPromptContext(promptAnchor) : '';
-      after.get(anchor).push({ _liveTurnAnchor: { stream, root, progress, covered: duplicates, sourceLabel, promptContext } });
+        && ordered.slice(promptIdx + 1, anchorIdx + 1).some((msg) => !covered.has(msg) && visibleTimelineMessage(msg));
+      after.get(anchor).push({ _liveTurnAnchor: {
+        stream, root, progress, covered: duplicates, sourceLabel,
+        promptContext: separatedFromPrompt ? formatTimelinePrompt(promptAnchor) : '',
+        promptMessageId: separatedFromPrompt ? promptAnchor.messageId : '',
+      } });
+    }
+    const replyContexts = new Map();
+    if (!inRoom) {
+      const seen = new Set();
+      let previous;
+      for (const msg of ordered) {
+        if (covered.has(msg) || !visibleTimelineMessage(msg)) continue;
+        if (msg.role === 'assistant' && !msg.superMasterRun && !msg.dispatchMeta) {
+          const user = prompts.get(roots.get(msg));
+          if (user && seen.has(user) && previous !== user) {
+            replyContexts.set(msg, { messageId: user.messageId, snippet: formatTimelinePrompt(user) });
+          } else if (!user) {
+            const sourceLabel = backgroundTurnSource(msg.turnId);
+            if (sourceLabel) replyContexts.set(msg, { sourceLabel });
+          }
+        }
+        if (msg.role === 'user') seen.add(msg);
+        previous = msg;
+      }
     }
     return {
       entries: [...ordered.flatMap((msg) => [
@@ -9271,6 +8907,7 @@
       ]), ...(after.get(null) || [])],
       prompts,
       roots,
+      replyContexts,
     };
   }
 
@@ -9447,7 +9084,6 @@
     const modelContext = meta.configuredModel ? `配置 ${meta.configuredModel}，未确认`
       : requestedModel ? `请求 ${requestedModel}，未确认` : '未确认';
     const fields = [
-      `节点：${meta.replyNodeAlias || '未记录'}`,
       `模型：${evidence.model ? `响应报告 ${evidence.model}` : modelContext}`,
       `推理：${observedEffort ? `响应报告${observedEffort}` : effortContext}`,
     ];
@@ -9482,7 +9118,9 @@
       value.textContent = formatTurnDuration(durationMs, { live: false });
       timing.appendChild(value);
     }
-    line.appendChild(timing);
+    const node = document.createElement('span');
+    node.textContent = `节点：${meta.replyNodeAlias || '未记录'}`;
+    line.append(timing, node);
     summary.appendChild(line);
     const info = document.createElement('div');
     info.className = 'reply-provenance-details';
@@ -9502,7 +9140,8 @@
     const isSm = editable && active.isSuperMaster;
     const once = editable ? getComposerReasoningOverride(active) : null;
     const pref = editable ? active.chatPreferences?.reasoning?.value : null;
-    const current = pref?.mode === 'model-default' ? 'auto' : pref?.mode === 'adaptive' && isSm ? 'adaptive' : pref?.effort;
+    const allowsAdaptive = editable && (isSm || isProjectLead(active));
+    const current = pref?.mode === 'model-default' ? 'auto' : pref?.mode === 'adaptive' && allowsAdaptive ? 'adaptive' : pref?.effort;
     let label = '推理深度：当前会话不可调整';
     if (once?.effort) {
       label = `推理深度：${SM_REASONING_LABELS[once.effort]} · 仅本轮${isSm ? '（旧版；故障切换时不复验档位）' : ''}`;
@@ -9524,7 +9163,7 @@
     els.smReasoningBtn.setAttribute('aria-disabled', String(editable && savingComposerPreferences.has(`${active.sessionId}:reasoning`)));
     for (const opt of els.smReasoningOptions.querySelectorAll('[data-effort]')) {
       const effort = opt.dataset.effort;
-      opt.classList.toggle('hidden', (!isSm && effort === 'adaptive')
+      opt.classList.toggle('hidden', (!allowsAdaptive && effort === 'adaptive')
         || Boolean(once && (effort === 'inherit' || (isSm && effort === 'auto'))));
       opt.setAttribute('aria-checked', String(editable && effort === (once ? once.effort : current || 'inherit')));
     }
@@ -9555,73 +9194,74 @@
     return smPanelState.policyLoadPromise;
   }
 
+  async function readWorkOrderLedger(scope = '', paused = () => false) {
+    const requestStartedAt = new Date().toISOString();
+    const deadline = Date.now() + 20000;
+    const pageLimit = 100;
+    for (const retryDelay of [150, 300, null]) {
+      const byId = new Map();
+      let generatedAt = requestStartedAt;
+      let offset = 0;
+      let total = null;
+      let snapshotKey;
+      let hasMore = true;
+      while (hasMore) {
+        if (paused()) return null;
+        const timeoutMs = deadline - Date.now();
+        const timeoutMessage = offset > 0
+          ? '大台账分页加载超时（20s），服务已响应但台账读取未完成。'
+          : '台账加载超时（20s），可能是记录较多或网络较慢（服务未必在冷启动或发布）。';
+        if (timeoutMs <= 0) {
+          const error = new Error(timeoutMessage);
+          error.code = 'TIMEOUT';
+          throw error;
+        }
+        const snapshotParam = offset > 0 && snapshotKey ? `&snapshotKey=${encodeURIComponent(snapshotKey)}` : '';
+        const data = await api(`/api/super-master/work-orders?limit=${pageLimit}&offset=${offset}&status=all${scope}${snapshotParam}`,
+          { timeoutMs, timeoutMessage });
+        if (paused()) return null;
+        if (!data || !Array.isArray(data.workOrders) || data.offset !== offset
+          || !Number.isSafeInteger(data.total) || data.total < 0
+          || data.workOrders.length > pageLimit
+          || (data.workOrders.length > 0 && offset + data.workOrders.length > data.total)
+          || typeof data.hasMore !== 'boolean'
+          || (data.hasMore && (data.workOrders.length === 0 || offset + data.workOrders.length >= data.total))
+          || (data.snapshotKey !== undefined && (typeof data.snapshotKey !== 'string' || !/^[a-f0-9]{64}$/.test(data.snapshotKey)))) {
+          throw new Error('服务器台账响应格式异常。');
+        }
+        const pageById = new Map();
+        for (const order of data.workOrders) {
+          const key = JSON.stringify([order?.roomId, order?.workOrderId]);
+          if (typeof order?.workOrderId !== 'string' || !order.workOrderId.trim() || pageById.has(key)) {
+            throw new Error('服务器台账响应格式异常。');
+          }
+          pageById.set(key, order);
+        }
+        if ((total !== null && (total !== data.total || snapshotKey !== data.snapshotKey))
+          || [...pageById.keys()].some((key) => byId.has(key))) break;
+        total = data.total;
+        snapshotKey = data.snapshotKey;
+        if (offset === 0) generatedAt = data.generatedAt || requestStartedAt;
+        for (const [key, order] of pageById) byId.set(key, order);
+        offset += data.workOrders.length;
+        hasMore = data.hasMore;
+      }
+      if (!hasMore && byId.size === total) return { orders: [...byId.values()], generatedAt };
+      if (retryDelay === null) throw new Error('台账持续更新，暂时无法读取完整列表。');
+      await new Promise((resolve) => setTimeout(resolve, retryDelay));
+    }
+  }
+
   async function loadSuperMasterPanelState({ afterBulk = false } = {}) {
     const pausedForBulk = () => smPanelState.inbox?.bulkPending && !afterBulk;
     if (pausedForBulk()) return;
     if (smPanelState.loading) return smPanelState.loadPromise;
     smPanelState.loading = true;
-    const requestStartedAt = new Date().toISOString();
-    const deadline = Date.now() + 20000;
     smPanelState.loadPromise = (async () => {
       try {
-        const pageLimit = 100;
-        const byId = new Map();
-        let generatedAt = requestStartedAt;
-        for (const retryDelay of [150, 300, null]) {
-          byId.clear();
-          let offset = 0;
-          let total = null;
-          let snapshotKey;
-          let hasMore = true;
-          while (hasMore) {
-            if (pausedForBulk()) return;
-            const timeoutMs = deadline - Date.now();
-            const ledgerTimeoutMessage = offset > 0
-              ? '大台账分页加载超时（20s），服务已响应但台账读取未完成。'
-              : '台账加载超时（20s），可能是记录较多或网络较慢（服务未必在冷启动或发布）。';
-            if (timeoutMs <= 0) {
-              const timeoutErr = new Error(ledgerTimeoutMessage);
-              timeoutErr.code = 'TIMEOUT';
-              throw timeoutErr;
-            }
-            const snapshotParam = offset > 0 && snapshotKey ? `&snapshotKey=${encodeURIComponent(snapshotKey)}` : '';
-            const data = await api(`/api/super-master/work-orders?limit=${pageLimit}&offset=${offset}&status=all${snapshotParam}`, {
-              timeoutMs,
-              timeoutMessage: ledgerTimeoutMessage,
-            });
-            if (pausedForBulk()) return;
-            if (!data || !Array.isArray(data.workOrders) || data.offset !== offset
-              || !Number.isSafeInteger(data.total) || data.total < 0
-              || data.workOrders.length > pageLimit
-              || (data.workOrders.length > 0 && offset + data.workOrders.length > data.total)
-              || typeof data.hasMore !== 'boolean'
-              || (data.hasMore && (data.workOrders.length === 0 || offset + data.workOrders.length >= data.total))
-              || (data.snapshotKey !== undefined && (typeof data.snapshotKey !== 'string' || !/^[a-f0-9]{64}$/.test(data.snapshotKey)))) {
-              throw new Error('服务器台账响应格式异常。');
-            }
-            const pageById = new Map();
-            for (const order of data.workOrders) {
-              if (typeof order?.workOrderId !== 'string' || !order.workOrderId.trim() || pageById.has(order.workOrderId)) {
-                throw new Error('服务器台账响应格式异常。');
-              }
-              pageById.set(order.workOrderId, order);
-            }
-            if ((total !== null && (total !== data.total || snapshotKey !== data.snapshotKey))
-              || [...pageById.keys()].some((id) => byId.has(id))) break;
-            total = data.total;
-            snapshotKey = data.snapshotKey;
-            if (offset === 0) generatedAt = data.generatedAt || requestStartedAt;
-            for (const [id, order] of pageById) byId.set(id, order);
-            offset += data.workOrders.length;
-            hasMore = data.hasMore;
-          }
-          if (!hasMore && byId.size === total) break;
-          if (retryDelay === null) {
-            throw new Error('台账持续更新，暂时无法读取完整列表。');
-          }
-          await new Promise((resolve) => setTimeout(resolve, retryDelay));
-        }
-        const orders = Array.from(byId.values());
+        const snapshot = await readWorkOrderLedger('', pausedForBulk);
+        if (!snapshot) return;
+        const { orders, generatedAt } = snapshot;
         smPanelState.activeWorkOrders = orders.map((order) => mergeWorkOrderSnapshot(findCachedWorkOrderById(order.workOrderId), order));
         // A realtime order created during this request may not be present in its snapshot.
         for (const list of state.roomWorkOrders.values()) {
@@ -9673,7 +9313,7 @@
     }
     smPanelState.ledgerRefreshTimer = setTimeout(async () => {
       smPanelState.ledgerRefreshTimer = null;
-      await reloadSuperMasterPanelState();
+      await Promise.all([reloadSuperMasterPanelState(), window.HubProjects?.refreshLedger()]);
     }, 150);
   }
 
@@ -9689,11 +9329,11 @@
     smPanelState.lastSyncAt = Date.now();
     const sessionId = state.activeSessionId;
     try {
-      const tasks = embedMode ? [] : [loadSuperMasterPanelState()];
+      const tasks = embedMode ? [] : [loadSuperMasterPanelState(), window.HubProjects?.refreshLedger()];
       if (sessionId) {
         tasks.push(loadMessages(sessionId, { isPoll: true }));
         const session = state.sessions.find((item) => item.sessionId === sessionId);
-        if (isRoomSession(session) || (session && session.isSuperMaster)) tasks.push(loadRoomWorkOrders(sessionId));
+        if (isRoomSession(session) || session?.isSuperMaster || isProjectLead(session)) tasks.push(loadRoomWorkOrders(sessionId));
       }
       await Promise.all(tasks);
     } catch (err) {
@@ -9701,6 +9341,35 @@
     } finally {
       smPanelState.syncing = false;
     }
+  }
+
+  function projectInboxOptions(project, closeLedger, refresh) {
+    const writable = (session) => session?.sessionRole === 'project_coordinator'
+      && session.projectId === project.projectId && session.sessionId === project.coordinatorSessionId
+      && session.memberId === state.member?.memberId && !session.archivedAt && !session.hidden && !isReadonlyWatchSession(session);
+    return {
+      renderMarkdown: (target, text) => renderMarkdownToElement(target, text, [], { readOnly: true, lightweightCode: true }),
+      copyText: (text) => copyRawText(text, { exact: true }),
+      ...window.DecisionInbox.createChatActions({
+        api, serverQueue, isQueueSnapshot: QueueManager.isQueueSnapshot, getSessions: () => state.sessions,
+        getExecutionMode: () => state.executionMode || state.defaultExecutionMode || 'autopilot',
+        getActiveSession, getCurrentSuperMasterSession: () => state.sessions.find(writable),
+        isWritableSuperMasterSession: writable, selectSession, closeLedger, promptInput: els.promptInput,
+        saveDraft, autoResizePrompt, syncComposerActionButtons, showTurnRailPreview, formatSyncNetworkError,
+        chatLabel: 'Project Lead',
+      }),
+      navigate: async (sessionId, room = false) => {
+        closeLedger();
+        await selectSession(sessionId);
+        if (room) { state.roomActiveTab = 'workorders'; syncRoomSubviewUI(); }
+      },
+      stop: async (order) => {
+        await api(`/api/sessions/${encodeURIComponent(order.roomId)}/work-orders/${encodeURIComponent(order.workOrderId)}/stop`, {
+          method: 'POST', body: '{}',
+        });
+        await refresh();
+      },
+    };
   }
 
   function renderSuperMasterLedgerList(focusWorkOrderId = '') {
@@ -9724,7 +9393,13 @@
         renderMarkdown: (target, text) => renderMarkdownToElement(target, text, [], { readOnly: true, lightweightCode: true }),
         copyText: (text) => copyRawText(text, { exact: true }),
         getMemberId: () => state.member && state.member.memberId,
-        chatRetry: prepareSuperMasterDecisionRetry,
+        ...window.DecisionInbox.createChatActions({
+          api, serverQueue, isQueueSnapshot: QueueManager.isQueueSnapshot, getSessions: () => state.sessions,
+          getExecutionMode: () => state.executionMode || state.defaultExecutionMode || 'autopilot',
+          getActiveSession, getCurrentSuperMasterSession, isWritableSuperMasterSession, selectSession,
+          closeLedger: closeSuperMasterLedgerModal, promptInput: els.promptInput,
+          saveDraft, autoResizePrompt, syncComposerActionButtons, showTurnRailPreview, formatSyncNetworkError,
+        }),
         openIssue: smPanelState.issueLedger && ((order) => smPanelState.issueLedger.openOrder(order)),
         onUpdate: (order) => upsertSuperMasterWorkOrder(order.roomId, order),
         onBulkUpdate: (orders) => {
@@ -9762,38 +9437,19 @@
     }
   }
 
-  async function prepareSuperMasterDecisionRetry(order, prompt) {
-    const sessions = state.sessions.filter((session) => session.isSuperMaster && !session.targetWorkOrderId);
-    const target = sessions.find((session) => session.sessionId === (order.dispatchedBySuperMasterSessionId || order.roomId))
-      || sessions.find((session) => session.sessionId === state.activeSessionId) || sessions[0];
-    if (!target) throw new Error('未找到可用的 Super Master 会话，请先打开或新建 Super Master 后重试。');
-    await selectSession(target.sessionId);
-    if (state.activeSessionId !== target.sessionId) throw new Error('切换 Super Master 失败，请重试。');
-    const existing = els.promptInput.value.trim();
-    els.promptInput.value = existing ? `${existing}\n\n${prompt}` : prompt;
-    saveDraft(target.sessionId, els.promptInput.value);
-    autoResizePrompt();
-    syncComposerActionButtons();
-    closeSuperMasterLedgerModal();
-    els.promptInput.focus();
-  }
-
   async function openSuperMasterLedgerModal(focusWorkOrderId = '', opener = document.activeElement) {
     if (!els.smLedgerModal) return;
     if (els.smLedgerModal.classList.contains('hidden')) {
       const sessionId = state.activeSessionId;
-      const collabRow = opener?.closest('.sm-collab-row');
-      const runIds = new Set(collabRow?._collabRuns.map((run) => run.runId).filter(Boolean));
+      const linksKey = opener?.closest('.sm-order-links')?.dataset.renderKey;
       smPanelState.restoreLedgerFocus = () => {
         if (state.activeSessionId !== sessionId) return;
         if (opener?.isConnected && opener.getClientRects().length) {
           opener.focus({ preventScroll: true });
-        } else if (collabRow) {
-          const rows = Array.from(els.messages.querySelectorAll('.sm-collab-row'))
-            .filter((row) => row === collabRow || row._collabRuns.some((run) => runIds.has(run.runId)));
-          const replacement = rows.filter((row) => row.firstElementChild.open)
-            .map((row) => findSuperMasterOrderFocus(row.firstElementChild.lastElementChild, opener)).find(Boolean);
-          (replacement || rows[0]?.querySelector('summary'))?.focus({ preventScroll: true });
+        } else if (linksKey) {
+          const links = Array.from(els.messages.querySelectorAll('.sm-order-links'))
+            .find((row) => row.dataset.renderKey === linksKey);
+          (findSuperMasterOrderFocus(links, opener) || els.smLedgerBtn)?.focus({ preventScroll: true });
         }
       };
     }
@@ -9826,12 +9482,12 @@
     highlightFocus();
   }
 
-  function closeSuperMasterLedgerModal() {
+  function closeSuperMasterLedgerModal({ restoreFocus = true } = {}) {
     smPanelState.issueLedger?.reset();
     if (els.smLedgerModal) els.smLedgerModal.classList.add('hidden');
-    const restoreFocus = smPanelState.restoreLedgerFocus;
+    const restore = smPanelState.restoreLedgerFocus;
     smPanelState.restoreLedgerFocus = null;
-    restoreFocus?.();
+    if (restoreFocus) restore?.();
   }
 
   function renderSuperMasterPolicyForm() {
@@ -9974,15 +9630,11 @@
   }
 
   function addCapabilityPackToDraft(rawRepo, rawRef) {
-    const repo = String(rawRepo || '').trim()
-      .replace(/^https?:\/\/(?:www\.)?github\.com\//i, '')
-      .replace(/^git@github\.com:/i, '')
-      .replace(/\.git$/i, '')
-      .replace(/^\/+|\/+$/g, '');
+    const repo = window.HubGitRepoInput.normalizeGithub(rawRepo);
     const ref = String(rawRef || '').trim() || 'main';
-    if (!repo || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+    if (!repo) {
       if (els.smPolicyError) {
-        els.smPolicyError.textContent = '仓库格式无效，请输入 owner/repo。';
+        els.smPolicyError.textContent = '仓库格式无效，请输入 owner/repo 或完整 GitHub 仓库地址。';
         els.smPolicyError.classList.remove('hidden');
       }
       return false;
@@ -10047,95 +9699,9 @@
     }
   }
 
-  const smMemory = {
-    list: document.getElementById('sm-memory-list'),
-    form: document.getElementById('sm-memory-form'),
-    status: document.getElementById('sm-memory-status'),
-    error: document.getElementById('sm-memory-error'),
-    add: document.getElementById('sm-memory-add'),
-    category: document.getElementById('sm-memory-category'),
-    title: document.getElementById('sm-memory-title'),
-    content: document.getElementById('sm-memory-content'),
-    pinned: document.getElementById('sm-memory-pinned'),
-    refresh: document.getElementById('sm-memory-refresh'),
-  };
-  const smMemoryCategories = { preference: '用户偏好', decision: '长期决策', cluster_lesson: '集群经验', routing_rule: '路由规则' };
-  let smMemoryLoadVersion = 0;
-
-  function showSuperMasterMemoryError(error) {
-    smMemory.error.textContent = error.message || '长期记忆操作失败，请重试。';
-    smMemory.error.classList.remove('hidden');
-  }
-
-  async function loadSuperMasterMemory() {
-    const version = ++smMemoryLoadVersion;
-    smMemory.error.classList.add('hidden');
-    smMemory.status.textContent = '正在读取云端记忆…';
-    smMemory.list.replaceChildren();
-    try {
-      const data = await api('/api/super-master/memory');
-      if (version !== smMemoryLoadVersion) return;
-      smMemory.status.textContent = `${data.activeCount}/${data.maxItems} 条已生效 · 回合参考 ${data.promptChars}/${data.maxPromptChars} 字符`;
-      for (const item of data.items) {
-        const row = document.createElement('article');
-        row.className = 'sm-memory-item';
-        const heading = document.createElement('strong');
-        heading.textContent = `${item.pinned ? '★ ' : ''}${item.title}`;
-        const category = document.createElement('span');
-        category.className = 'sm-memory-category';
-        category.textContent = smMemoryCategories[item.category] || item.category;
-        const preview = document.createElement('p');
-        preview.textContent = item.content.length > 120 ? `${item.content.slice(0, 119)}…` : item.content;
-        const actions = document.createElement('div');
-        actions.className = 'sm-memory-actions';
-        for (const [label, method, body] of [
-          [item.pinned ? '取消置顶' : '置顶', 'PATCH', { pinned: !item.pinned }],
-          ['归档删除', 'DELETE', null],
-        ]) {
-          const button = document.createElement('button');
-          button.type = 'button';
-          button.className = 'btn-ghost-sm';
-          button.textContent = label;
-          button.setAttribute('aria-label', `${label}：${item.title}`);
-          button.addEventListener('click', async () => {
-            button.disabled = true;
-            smMemory.error.classList.add('hidden');
-            try {
-              await api(`/api/super-master/memory/${encodeURIComponent(item.id)}`, {
-                method, ...(body ? { body: JSON.stringify(body) } : {}),
-              });
-              await loadSuperMasterMemory();
-            } catch (error) { showSuperMasterMemoryError(error); }
-            finally { button.disabled = false; }
-          });
-          actions.appendChild(button);
-        }
-        row.append(heading, category, preview, actions);
-        smMemory.list.appendChild(row);
-      }
-      if (!data.items.length) smMemory.list.textContent = '暂无长期记忆。';
-    } catch (error) {
-      if (version !== smMemoryLoadVersion) return;
-      smMemory.status.textContent = '云端记忆读取失败';
-      showSuperMasterMemoryError(error);
-    }
-  }
-
-  if (smMemory.refresh) smMemory.refresh.addEventListener('click', loadSuperMasterMemory);
-  if (smMemory.form) smMemory.form.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    if (smMemory.add.disabled) return;
-    smMemory.add.disabled = true;
-    smMemory.error.classList.add('hidden');
-    try {
-      await api('/api/super-master/memory', { method: 'POST', body: JSON.stringify({
-        category: smMemory.category.value, title: smMemory.title.value,
-        content: smMemory.content.value, pinned: smMemory.pinned.checked,
-      }) });
-      smMemory.form.reset();
-      await loadSuperMasterMemory();
-    } catch (error) { showSuperMasterMemoryError(error); }
-    finally { smMemory.add.disabled = false; }
+  const smMemorySection = document.getElementById('sm-memory-section');
+  const smMemory = smMemorySection && window.HubMemory?.mount(smMemorySection, {
+    api, canReview: () => state.member?.role === 'owner',
   });
 
   async function openSuperMasterPolicyModal() {
@@ -10154,7 +9720,10 @@
       placeholder.value = '';
       placeholder.textContent = '回看历史阶段…';
       els.smHistorySelect.appendChild(placeholder);
-      for (const session of state.sessions.filter((s) => s.isSuperMaster && s.archivedAt)) {
+      const phaseTime = (session) => Date.parse(session.archivedAt || session.createdAt) || 0;
+      const archives = state.sessions.filter((s) => s.isSuperMaster && s.archivedAt)
+        .sort((a, b) => phaseTime(b) - phaseTime(a) || a.sessionId.localeCompare(b.sessionId, 'en'));
+      for (const session of archives) {
         const option = document.createElement('option');
         option.value = session.sessionId;
         option.textContent = `${new Date(session.archivedAt).toLocaleString()} · ${session.title || 'Super Master'}`;
@@ -10162,7 +9731,7 @@
       }
     }
     els.smPolicyModal.classList.remove('hidden');
-    void loadSuperMasterMemory();
+    void smMemory?.load();
     try {
       const data = await api('/api/super-master/policy');
       if (data && data.policy) {
@@ -10255,7 +9824,7 @@
     if (smPanelState.issueLedger?.active) smPanelState.issueLedger.refresh();
     else loadSuperMasterPanelState();
   });
-  if (els.smLedgerClose) els.smLedgerClose.addEventListener('click', closeSuperMasterLedgerModal);
+  if (els.smLedgerClose) els.smLedgerClose.addEventListener('click', () => closeSuperMasterLedgerModal());
   if (els.smLedgerModal) {
     els.smLedgerModal.addEventListener('click', (e) => {
       if (e.target === els.smLedgerModal) closeSuperMasterLedgerModal();
@@ -10396,10 +9965,11 @@
   }
 
   function isOlderRunnerSnapshot(record, current) {
-    if (current?.isSuperMaster && Boolean(record.archivedAt) !== Boolean(current.archivedAt)) {
-      return Boolean(current.archivedAt);
+    if (!current?.isSuperMaster && !isProjectLead(current)) return false;
+    if (isArchivedChatPhase(record) !== isArchivedChatPhase(current)) {
+      return isArchivedChatPhase(current);
     }
-    return current?.isSuperMaster && Number(record.runnerEpoch || 1) < Number(current.runnerEpoch || 1);
+    return Number(record.runnerEpoch || 1) < Number(current.runnerEpoch || 1);
   }
 
   function mergeSessionList(incoming) {
@@ -10420,6 +9990,11 @@
         if (stream && !record.superMasterActiveTurns?.[stream.turnId]) {
           state.sessionStreams.delete(record.sessionId);
           if (record.sessionId === state.activeSessionId) applyActiveStreamSnapshot(record.sessionId);
+        }
+        if (isProjectLead(record) && record.sessionId === state.activeSessionId) {
+          state.selectedHostId = record.hostId;
+          state.selectedModel = '';
+          renderHosts();
         }
       }
       if (index >= 0) state.sessions[index] = preserveNewerChatPreferences(record, state.sessions[index]);
@@ -10519,12 +10094,23 @@
     }
   }
 
-  async function rolloverSuperMasterSession({ compact = false } = {}) {
+  let inlineSuperMasterRolloverPending = false;
+  function syncInlineSuperMasterRolloverButton(button = els.messages.querySelector('[data-action="inline-sm-rollover"]')) {
+    if (!button) return;
+    button.disabled = inlineSuperMasterRolloverPending;
+    button.textContent = inlineSuperMasterRolloverPending ? '正在开启…' : '开启新阶段';
+  }
+
+  async function rolloverSuperMasterSession({ compact = false, inline = false } = {}) {
     const buttons = [els.smRolloverBtn, els.smCompactBtn].filter(Boolean);
-    if (buttons.some((button) => button.disabled)) return;
-    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
-    if (!active || !active.isSuperMaster) return;
+    if (inlineSuperMasterRolloverPending || buttons.some((button) => button.disabled)) return;
+    const active = getActiveSession();
+    if (!active?.isSuperMaster || (inline && !isWritableSuperMasterSession(active))) return;
     for (const button of buttons) button.disabled = true;
+    if (inline) {
+      inlineSuperMasterRolloverPending = true;
+      syncInlineSuperMasterRolloverButton();
+    }
     if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
     try {
       const data = await api(`/api/super-master/session/${compact ? 'compact' : 'rollover'}`, {
@@ -10544,12 +10130,43 @@
       closeSuperMasterPolicyModal();
       showTurnRailPreview('Super Master', data.notice || (compact ? '已原地压缩上下文。' : '已开启新阶段，旧阶段仍可回看。'), 4000);
     } catch (error) {
-      if (els.smPolicyError) {
+      if (inline) {
+        showTurnRailPreview('开启新阶段失败', formatSyncNetworkError(error, '请重试。'), 5000, { tone: 'error' });
+      } else if (els.smPolicyError) {
         els.smPolicyError.textContent = error.message || (compact ? '压缩上下文失败，请重试。' : '开启新阶段失败，请重试。');
         els.smPolicyError.classList.remove('hidden');
       }
     } finally {
       for (const button of buttons) button.disabled = false;
+      if (inline) {
+        inlineSuperMasterRolloverPending = false;
+        syncInlineSuperMasterRolloverButton();
+      }
+    }
+  }
+
+  let projectPhaseChanging = false;
+  async function changeProjectLeadPhase(action) {
+    const active = getActiveSession();
+    if (!canManageProjectLead(active) || projectPhaseChanging) throw new Error('当前项目会话无法切换阶段。');
+    projectPhaseChanging = true;
+    try {
+      const data = await api(`/api/projects/${encodeURIComponent(active.projectId)}/coordinator`, {
+        method: 'POST', body: JSON.stringify({ action, fromSessionId: active.sessionId }),
+      });
+      rememberSuperMasterTransition(data.session, data.previousSession, { carryQueue: false });
+      window.HubProjects?.remember(data.project);
+      if (state.activeSessionId !== active.sessionId) return;
+      if (data.session.sessionId !== active.sessionId) {
+        const draft = els.promptInput.value;
+        if (draft && !readDraft(data.session.sessionId)) saveDraft(data.session.sessionId, draft);
+        await selectSession(data.session.sessionId);
+      } else if (data.message) {
+        state.messages = mergePagedMessages(state.messages, [data.message]);
+        renderMessages();
+      }
+    } finally {
+      projectPhaseChanging = false;
     }
   }
 
@@ -10577,44 +10194,6 @@
     }
   }
 
-  function formatSuperMasterSourceStatus(status) {
-    const s = String(status || '').toLowerCase();
-    if (s === 'ok') return { label: '正常回执', cls: 'is-ok' };
-    if (s === 'offline') return { label: '离线', cls: 'is-warn' };
-    if (s === 'mcp_unavailable') return { label: 'MCP 不可用', cls: 'is-warn' };
-    if (s === 'timeout') return { label: '超时未回执', cls: 'is-warn' };
-    if (s === 'pending' || s === 'running') return { label: '核查中', cls: 'is-warn' };
-    if (s === 'forbidden') return { label: '无权限', cls: 'is-err' };
-    if (s === 'failed') return { label: '执行失败', cls: 'is-err' };
-    return { label: '异常', cls: 'is-err' };
-  }
-
-  function isIncompleteSuperMasterReceipt(item) {
-    if (item.status !== 'ok') return false;
-    const answer = String(item.answer || '').trimStart().replace(/^(?:#{1,6}\s+|[-*]\s+|\*\*|__)+/u, '');
-    // An OK transport receipt can still explicitly disclaim a lookup.
-    return /^(?:(?:核查(?:结论|结果)|结论|结果)[：:]\s*(?:\*\*|__)?\s*)?(?:(?:我|本节点|当前节点|本次)\s*)?(?:未查到|没(?:有)?查到|查不到|未能查到|无法(?:查询|核查|查证)|缺(?:少|乏)?(?:必要的?|所需的?)?(?:工具|MCP)|(?:所需\s*)?MCP\s*(?:不可用|未登录|未配置|权限受限))/iu.test(answer);
-  }
-
-  function getSuperMasterRunSources(run) {
-    const sources = Array.isArray(run.results) ? [...run.results] : [];
-    const hostIds = new Set(sources.map((source) => source.hostId).filter(Boolean));
-    for (const source of Array.isArray(run.unavailableSources) ? run.unavailableSources : []) {
-      if (sources.includes(source) || (source.hostId && hostIds.has(source.hostId))) continue;
-      sources.push(source);
-      if (source.hostId) hostIds.add(source.hostId);
-    }
-    return sources.map((source) => {
-      const legacyDeadline = (!source.status || source.status === 'failed') && [
-        'Super Master overall query deadline exceeded.',
-        'Super Master synchronous wait deadline exceeded.',
-        'Super Master ask deadline expired.',
-      ].includes(String(source.error || '').trim());
-      return source.status === 'timeout' || legacyDeadline || (source.status === 'failed' && source.failureReason === 'timeout')
-        ? { ...source, status: 'timeout', failureReason: 'timeout' } : source;
-    });
-  }
-
   function extractSmVerificationWorkOrderTitle(msg) {
     const meta = msg && msg.superMasterVerificationMeta;
     if (meta && typeof meta.workOrderTitle === 'string' && meta.workOrderTitle.trim()) {
@@ -10631,8 +10210,9 @@
   function findCachedWorkOrderById(workOrderId) {
     const id = String(workOrderId || '').trim();
     if (!id) return null;
+    const projectChats = new Set(state.sessions?.filter(isProjectLead).map((session) => session.sessionId));
     const pools = [
-      ...state.roomWorkOrders.values(),
+      ...[...state.roomWorkOrders].filter(([sessionId]) => !projectChats.has(sessionId)).map(([, orders]) => orders),
       smPanelState.activeWorkOrders,
       smPanelState.delegatedWorkOrders,
       smPanelState.pendingVerifications,
@@ -10799,10 +10379,14 @@
 
   function refreshRenderedSuperMasterOrderLinks() {
     if (!els.messages) return;
-    for (const row of els.messages.querySelectorAll('.sm-collab-row')) {
-      if (row._collabRuns?.some((run) => run.relatedWorkOrders?.length)) {
-        patchSuperMasterOrders(row.firstElementChild, buildSuperMasterOrders(row._collabRuns));
-      }
+    for (const row of els.messages.querySelectorAll('.sm-order-links')) {
+      const next = buildSuperMasterOrders(row._workOrderLinks);
+      next.dataset.renderKey = row.dataset.renderKey;
+      if (row.isEqualNode(next)) continue;
+      const active = document.activeElement;
+      const focused = row.contains(active);
+      row.replaceChildren(...next.children);
+      if (focused) (findSuperMasterOrderFocus(row, active) || row.querySelector('button'))?.focus({ preventScroll: true });
     }
   }
 
@@ -10884,7 +10468,7 @@
       row._dispatchPresentation = info;
     }
     for (const row of els.messages.children) {
-      if (row._hasActivityDispatches) refreshDispatchActivitySummary(row.firstElementChild);
+      if (row._dispatchGroup) refreshDispatchActivitySummary(row.firstElementChild);
     }
     refreshRenderedSmVerificationCards();
   }
@@ -11078,65 +10662,25 @@
     return row;
   }
 
-  function groupSuperMasterMessages(messages, sessionId, originalMessages = messages) {
-    const output = [];
-    const seen = new Set();
-    const originalIndex = new Map(originalMessages.map((message, index) => [message, index]));
-    let group = null;
-    let groupSession = '';
-    let previousMessage;
-    for (const message of messages) {
-      const run = message?.role === 'system' && message.superMasterRun;
-      if (!run || typeof run !== 'object') {
-        group = null;
-        output.push(message);
-        continue;
-      }
-      const nextTurn = message.turnId || run.turnId || '';
-      const nextSession = message.sessionId || run.sessionId || sessionId;
-      const identity = run.runId && JSON.stringify([nextSession, run.runId]);
-      if (identity && seen.has(identity)) continue;
-      if (identity) seen.add(identity);
-      const legacyGap = (!previousMessage?.turnId || !message.turnId) && originalMessages !== messages
-        && originalIndex.get(message) !== originalIndex.get(previousMessage) + 1;
-      if (!group || message._unplacedCollab || legacyGap || nextSession !== groupSession || (group.turnId && nextTurn && group.turnId !== nextTurn)) {
-        group = { ...message, turnId: nextTurn, _collabRuns: [run] };
-        groupSession = nextSession;
-        output.push(group);
-      } else {
-        group.turnId ||= nextTurn;
-        group._collabRuns.push(run);
-        if (message.content) group.content = [group.content, message.content].filter(Boolean).join('\n\n');
-      }
-      previousMessage = message;
-      if (message._unplacedCollab) group = null;
-    }
-    return output;
+  function getSuperMasterWorkOrderLinks(run) {
+    return Array.isArray(run?.relatedWorkOrders)
+      ? run.relatedWorkOrders.filter((link) => link?.roomId || link?.targetSessionId) : [];
   }
 
-  function findSuperMasterBatchFocus(previousBatch, nextBatch, active) {
-    if (!previousBatch?.contains(active) || !nextBatch) return null;
-    const hint = active.closest('[data-source-failure-hint]');
-    if (hint) {
-      return Array.from(nextBatch.querySelectorAll('[data-source-failure-hint]')).find(
-        (button) => button.dataset.sourceFailureHint === hint.dataset.sourceFailureHint,
-      );
-    }
-    const source = active.closest('.sm-source-item');
-    if (!source || !active.matches('a[href]')) return null;
-    const sourceIndex = Array.from(previousBatch.querySelectorAll('.sm-source-item'))
-      .filter((item) => item.dataset.hostId === source.dataset.hostId).indexOf(source);
-    const replacement = Array.from(nextBatch.querySelectorAll('.sm-source-item'))
-      .filter((item) => item.dataset.hostId === source.dataset.hostId)[sourceIndex];
-    const matches = (link) => link.getAttribute('href') === active.getAttribute('href') && link.textContent === active.textContent;
-    const linkIndex = Array.from(source.querySelectorAll('a[href]')).filter(matches).indexOf(active);
-    return Array.from(replacement?.querySelectorAll('a[href]') || []).filter(matches)[linkIndex];
+  function isSuperMasterReceiptMessage(message) {
+    return message?.role === 'system' && Boolean(message.superMasterRun)
+      && !message.workOrderMeta && !message.dispatchMeta && !message.superMasterVerificationMeta
+      && !message.resetMeta && !message.compactMeta;
+  }
+
+  function isHiddenSuperMasterReceipt(message) {
+    return isSuperMasterReceiptMessage(message) && !getSuperMasterWorkOrderLinks(message.superMasterRun).length;
   }
 
   function refreshDispatchActivitySummary(details) {
     const target = details.querySelector('.dispatch-activity-statuses');
     const counts = new Map();
-    for (const row of details.children) {
+    for (const row of details.lastElementChild.children) {
       const info = row._dispatchPresentation;
       if (!info) continue;
       const add = (key) => counts.set(key, (counts.get(key) || 0) + 1);
@@ -11156,393 +10700,82 @@
       || badges.some((badge, index) => !badge.isEqualNode(target.children[index]))) target.replaceChildren(...badges);
   }
 
-  function isSuperMasterBatchSuperseded(runs, index) {
-    if (!Array.isArray(runs) || index < 0 || index >= runs.length - 1) return false;
-    const run = runs[index];
-    const results = Array.isArray(run?.results) ? run.results : [];
-    const unavailable = Array.isArray(run?.unavailableSources) ? run.unavailableSources : [];
-    const receipts = results.length ? results : unavailable;
-    if (!receipts.length) return false;
-    const allPreflightFailed = receipts.every((r) =>
-      r && r.status !== 'ok' && (
-        r.preflightFailure === 'workspace_unavailable'
-        || r.preflightFailure === 'readonly_unsupported'
-        || r.status === 'mcp_unavailable'
-      ));
-    if (!allPreflightFailed) return false;
-    return runs.slice(index + 1).some((later) => {
-      const laterResults = Array.isArray(later?.results) ? later.results : [];
-      const laterUnavailable = Array.isArray(later?.unavailableSources) ? later.unavailableSources : [];
-      const laterReceipts = laterResults.length ? laterResults : laterUnavailable;
-      const okCount = Number(later?.okCount ?? laterResults.filter((r) => r.status === 'ok').length);
-      const pending = laterReceipts.filter((r) => r.status === 'pending' || r.status === 'running').length;
-      const checked = Number(later?.checkedCount ?? laterReceipts.length);
-      const missing = Math.max(0, checked - okCount - pending, Number(later?.unavailableCount ?? laterUnavailable.length) - pending);
-      return okCount > 0 && pending === 0 && missing === 0;
-    });
-  }
-
-  function superMasterDisclosureKey(sessionId, entryKey) {
-    return `collab-disclosure:${JSON.stringify([sessionId, entryKey])}`;
-  }
-
-  function buildSuperMasterRunCard(runs, entries = runs.map((run, index) => buildSuperMasterRunBatch(run, index, {
-    superseded: isSuperMasterBatchSuperseded(runs, index),
-  }))) {
+  function buildDispatchActivityGroup(entries, renderKey) {
     const row = document.createElement('div');
-    row.className = 'sm-collab-row';
-    row._collabRuns = runs;
-    const dispatchCount = entries.filter((entry) => entry.classList.contains('dispatch-notice-row')).length;
-    row._hasActivityDispatches = dispatchCount > 0;
-
+    row.className = 'dispatch-activity-row';
+    row.dataset.renderKey = renderKey;
+    row._dispatchGroup = true;
+    row._renderSignature = JSON.stringify(entries.map((entry) => entry._renderSignature));
     const details = document.createElement('details');
-    details.className = 'sm-collab-card';
+    details.className = 'dispatch-activity';
     const summary = document.createElement('summary');
-    summary.className = 'sm-collab-summary';
-
-    const totals = { checked: 0, ok: 0, pending: 0, missing: 0, incomplete: 0 };
-    const sources = new Set();
-    let severity = 0;
-    let running = false;
-    let hasMissing = false;
-    for (let runIndex = 0; runIndex < runs.length; runIndex += 1) {
-      const run = runs[runIndex];
-      const superseded = isSuperMasterBatchSuperseded(runs, runIndex);
-      const receipts = getSuperMasterRunSources(run);
-      const checked = Number(run.checkedCount ?? receipts.length);
-      const incomplete = receipts.filter(isIncompleteSuperMasterReceipt).length;
-      const actualOk = receipts.filter((r) => r.status === 'ok').length;
-      const received = Number(run.okCount ?? actualOk);
-      const pending = receipts.filter((r) => r.status === 'pending' || r.status === 'running').length;
-      const missing = Math.max(0, checked - received - pending, Number(run.unavailableCount ?? 0) - pending,
-        receipts.length - actualOk - pending);
-      totals.checked += checked;
-      totals.ok += Math.max(0, received - incomplete);
-      totals.pending += pending;
-      totals.missing += missing;
-      totals.incomplete += incomplete;
-      running ||= pending > 0 || run.status === 'running' || run.status === 'pending';
-      if (!superseded) {
-        hasMissing ||= missing > 0;
-        if (receipts.some((r) => formatSuperMasterSourceStatus(r.status).cls === 'is-err')
-            || ['failed', 'forbidden'].includes(run.status)) severity = 2;
-        else if (missing || incomplete || !checked || (run.status && run.status !== 'completed')) severity = Math.max(1, severity);
-      }
-      for (const item of receipts) {
-        if (item.hostId) sources.add(item.hostId);
-      }
-    }
-    const stats = dispatchCount
-      ? [...(runs.length ? [`协查 ${runs.length} 批`] : []), `派单 ${dispatchCount} 条`]
-      : ['协作记录', `${runs.length} 批`, `${totals.ok} 回执`, `${totals.missing} 未回执`,
-        ...(totals.incomplete ? [`${totals.incomplete} 未查到`] : []),
-        ...(totals.pending ? [`${totals.pending} 核查中`] : [])];
-    for (const text of stats) {
-      const part = document.createElement('span');
-      part.className = 'sm-collab-stat';
-      part.textContent = text;
-      summary.appendChild(part);
-    }
-    details.appendChild(summary);
-    if (dispatchCount) {
-      const statuses = document.createElement('span');
-      statuses.className = 'dispatch-activity-statuses';
-      summary.appendChild(statuses);
-    }
-    const counts = document.createElement('div');
-    counts.className = 'sm-collab-counts';
-    counts.hidden = runs.length === 0;
-    if (runs.length) {
-      const statusPill = document.createElement('span');
-      statusPill.className = `sm-pill ${severity === 2 ? 'is-err' : severity || running || !totals.ok ? 'is-warn' : 'is-ok'}`;
-      const incompleteLabel = dispatchCount ? '未查全' : '回执不完整';
-      const statusLabel = severity === 2 ? '核查异常'
-        : totals.missing || totals.incomplete ? incompleteLabel
-          : !running && !totals.ok ? '暂无回执' : severity && !running ? incompleteLabel : '';
-      statusPill.textContent = [statusLabel, running ? '核查中' : ''].filter(Boolean).join(' · ') || '全部已回执';
-      summary.appendChild(statusPill);
-      counts.textContent = `${totals.checked} 次来源核查 · ${sources.size} 个已识别独立来源`;
-    }
-    details.append(counts, ...entries, buildSuperMasterOrders(runs));
-    if (dispatchCount) refreshDispatchActivitySummary(details);
-    const sessionId = state.activeSessionId;
-    const defaultOpen = !dispatchCount && (severity === 2 || hasMissing || (severity > 0 && !running));
-    row._collabDisclosureKeys = entries.map(activityEntryKey).filter((key) => typeof key === 'string')
-      .map((key) => superMasterDisclosureKey(sessionId, key));
-    const disclosureKeys = () => row._collabDisclosureKeys.length ? row._collabDisclosureKeys
-      : [details.dataset.collapseKey].filter(Boolean);
-    row._restoreCollabDisclosure = (wasOpen = false) => {
-      const choices = disclosureKeys().map((key) => state.expandedMessageDetails.get(key))
-        .filter((open) => open !== undefined);
-      details.open = choices.length ? choices.some(Boolean) : wasOpen || defaultOpen;
-      row._collabOpen = details.open;
-    };
-    const saveChoice = (open) => {
-      for (const key of disclosureKeys()) state.expandedMessageDetails.set(key, open);
-    };
-    row._captureCollabDisclosure = () => {
-      if (details.open === row._collabOpen) return;
-      row._collabOpen = details.open;
-      saveChoice(details.open);
-    };
-    summary.addEventListener('click', () => {
-      saveChoice(!details.open);
-    });
-    row._restoreCollabDisclosure();
+    summary.className = 'dispatch-activity-summary';
+    const title = document.createElement('span');
+    title.textContent = `派单 ${entries.length} 条`;
+    const statuses = document.createElement('span');
+    statuses.className = 'dispatch-activity-statuses';
+    summary.append(title, statuses);
+    const body = document.createElement('div');
+    body.className = 'dispatch-activity-entries';
+    body.append(...entries);
+    details.append(summary, body);
+    refreshDispatchActivitySummary(details);
     row.appendChild(details);
     return row;
   }
 
-  function activityEntryKey(entry) {
-    if (entry._activityRun) return entry.dataset.runId ? `run:${entry.dataset.runId}` : entry._activityRun;
-    return `dispatch:${entry.dataset.renderKey}`;
-  }
-
-  function reconcileTimelineActivities(container, output) {
-    const isDispatch = (row) => row?.classList.contains('dispatch-notice-row');
-    const entriesOf = (row) => row._collabRuns
-      ? Array.from(row.firstElementChild.children).slice(2, -1) : [row];
+  function reconcileDispatchActivities(container, output) {
     const previousGroups = new Map();
-    const openEntries = new Set();
     const usedKeys = new Set();
-    const prefix = `${state.activeSessionId}:message:collab:`;
     const active = document.activeElement;
-    const activeGroup = active?.closest('.sm-collab-row');
-    const activeEntry = active?.closest('.sm-collab-body, .dispatch-notice-row');
-    const activeOrderRuns = active?.closest('.sm-collab-orders') ? activeGroup._collabRuns : [];
-    const activeKey = activeGroup?.dataset.renderKey.startsWith(prefix) && !activeEntry
-      ? activityEntryKey(entriesOf(activeGroup)[0])
-      : activeEntry && container.contains(activeEntry) ? activityEntryKey(activeEntry) : null;
-    for (const row of container.children) {
-      if (!row._collabRuns || !row.dataset.renderKey.startsWith(prefix)) continue;
-      for (const entry of entriesOf(row)) {
-        const key = activityEntryKey(entry);
-        previousGroups.set(key, row.dataset.renderKey);
-        if (row.firstElementChild.open) openEntries.add(key);
-      }
+    const activeEntry = active?.closest('.dispatch-notice-row');
+    const activeGroup = active?.closest('.dispatch-activity-row');
+    const activeKey = activeEntry?.dataset.renderKey;
+    for (const entry of container.querySelectorAll('.dispatch-activity-entries > .dispatch-notice-row')) {
+      previousGroups.set(entry.dataset.renderKey, entry.closest('.dispatch-activity-row'));
     }
 
     const rows = Array.from(output.children);
     for (let index = 0; index < rows.length; index += 1) {
       const first = rows[index];
-      if (!first._collabRuns && !isDispatch(first)) continue;
+      if (!first.classList.contains('dispatch-notice-row')) continue;
       let turn = first._activityTurn;
       const members = [first];
       while (index + 1 < rows.length) {
         const next = rows[index + 1];
-        if ((!next._collabRuns && !isDispatch(next))
-          || (members.at(-1)._collabRuns && next._collabRuns)
+        if (!next.classList.contains('dispatch-notice-row')
           || next._activitySession !== first._activitySession
           || (turn && next._activityTurn && turn !== next._activityTurn)) break;
         turn ||= next._activityTurn;
         members.push(next);
         index += 1;
       }
-      if (members.length === 1 && isDispatch(first)) continue;
-      const entries = members.flatMap(entriesOf);
-      const keys = entries.map(activityEntryKey);
-      const runs = members.flatMap((member) => member._collabRuns || []);
-      let group = first;
-      if (members.length > 1) {
-        const after = rows[index].nextElementSibling;
-        let batch = 0;
-        const normalizedEntries = entries.map((entry) => {
-          if (!entry._activityRun) return entry;
-          const idx = batch++;
-          const superseded = isSuperMasterBatchSuperseded(runs, idx);
-          if (entry.classList.contains('is-superseded-preflight') !== superseded) {
-            return buildSuperMasterRunBatch(entry._activityRun, idx, { superseded });
-          }
-          entry.firstElementChild.textContent = formatSuperMasterBatchLabel(entry._activityRun, idx);
-          return entry;
-        });
-        group = buildSuperMasterRunCard(runs, normalizedEntries);
-        group._renderSignature = JSON.stringify(members.map((member) => member._renderSignature));
-        output.insertBefore(group, after);
-        for (const member of members) {
-          if (member.parentNode === output) member.remove();
-        }
-      }
-      const baseKey = prefix + (runs[0]?.runId || first.dataset.renderKey);
-      group.dataset.renderKey = keys.map((key) => previousGroups.get(key))
-        .find((key) => key && !usedKeys.has(key))
+      if (members.length === 1) continue;
+      const after = rows[index].nextElementSibling;
+      const prior = members.map((member) => previousGroups.get(member.dataset.renderKey)).filter(Boolean);
+      const baseKey = `${first.dataset.renderKey}:dispatches`;
+      const key = prior.map((row) => row.dataset.renderKey).find((key) => !usedKeys.has(key))
         || (usedKeys.has(baseKey) ? `${baseKey}:${index}` : baseKey);
-      usedKeys.add(group.dataset.renderKey);
-      restoreMessageDetails(group, group.dataset.renderKey);
-      group._restoreCollabDisclosure(keys.some((key) => openEntries.has(key)));
-      if (!activeGroup && keys.includes(activeKey)) {
+      usedKeys.add(key);
+      const group = buildDispatchActivityGroup(members, key);
+      restoreMessageDetails(group, key);
+      if (prior.some((row) => row.firstElementChild.open)
+        || (!activeGroup && members.some((row) => row.dataset.renderKey === activeKey))) {
         group.firstElementChild.open = true;
-        group._collabOpen = true;
       }
+      output.insertBefore(group, after);
     }
     const reused = reconcileMessageRows(container, output);
-    if (activeKey && document.activeElement !== active) {
-      const entry = Array.from(container.querySelectorAll('.sm-collab-body, .dispatch-notice-row'))
-        .find((item) => activityEntryKey(item) === activeKey);
-      const summary = entry?.closest('.sm-collab-card')?.firstElementChild;
-      const orderLink = activeOrderRuns.length && Array.from(container.children)
-        .filter((row) => row.firstElementChild?.open
-          && row._collabRuns?.some((run) => activeOrderRuns.some((previous) => previous.runId === run.runId)))
-        .map((row) => findSuperMasterOrderFocus(row.firstElementChild.lastElementChild, active)).find(Boolean);
-      const target = (activeEntry && findActivityEntryFocus(activeEntry, entry, active))
-        || orderLink || summary || entry?.querySelector('.dispatch-notice-btn');
-      target?.focus({ preventScroll: true });
+    if (document.activeElement === document.body && (activeEntry || activeGroup)) {
+      const key = activeKey || activeGroup.firstElementChild.lastElementChild.firstElementChild?.dataset.renderKey;
+      const entry = Array.from(container.querySelectorAll('.dispatch-notice-row'))
+        .find((row) => row.dataset.renderKey === key);
+      const nextGroup = entry?.closest('.dispatch-activity');
+      const action = activeEntry && entry?.querySelector(active.matches('.dispatch-notice-quote-btn')
+        ? '.dispatch-notice-quote-btn' : '.dispatch-notice-btn:not(.dispatch-notice-quote-btn)');
+      (action || nextGroup?.firstElementChild || entry?.querySelector('.dispatch-notice-btn'))?.focus({ preventScroll: true });
     }
     return reused;
-  }
-
-  function findActivityEntryFocus(previous, next, active) {
-    if (previous?._activityRun) return findSuperMasterBatchFocus(previous, next, active);
-    if (!next) return null;
-    return next.querySelector(active.matches('.dispatch-notice-quote-btn')
-      ? '.dispatch-notice-quote-btn' : '.dispatch-notice-btn:not(.dispatch-notice-quote-btn)');
-  }
-
-  function patchSuperMasterRunCard(row, candidate) {
-    const details = row.firstElementChild;
-    const nextDetails = candidate.firstElementChild;
-    details.open = nextDetails.open;
-    row._collabOpen = details.open;
-    const [summary, counts, ...entries] = details.children;
-    const [nextSummary, nextCounts, ...nextEntries] = nextDetails.children;
-    entries.pop();
-    const nextOrders = nextEntries.pop();
-    if (!summary.isEqualNode(nextSummary)) summary.replaceChildren(...nextSummary.childNodes);
-    if (counts.textContent !== nextCounts.textContent) counts.textContent = nextCounts.textContent;
-    counts.hidden = nextCounts.hidden;
-    const oldEntries = new Map(entries.map((entry) => [activityEntryKey(entry), entry]));
-    const active = document.activeElement;
-    let restoreFocus = null;
-    const nextRows = nextEntries.map((next) => {
-      const old = oldEntries.get(activityEntryKey(next));
-      if (old && next._activityRun && old.firstElementChild.textContent !== next.firstElementChild.textContent) {
-        old.firstElementChild.textContent = next.firstElementChild.textContent;
-      }
-      const entry = old && (next._activityRun ? old.isEqualNode(next)
-        : old._renderSignature === next._renderSignature && old.firstElementChild.isEqualNode(next.firstElementChild))
-        ? old : next;
-      if (old?.contains(active)) {
-        restoreFocus = old === entry ? active : findActivityEntryFocus(old, entry, active) || summary;
-      }
-      return entry;
-    });
-    const keep = new Set(nextRows);
-    const lostFocus = active && entries.some((entry) => !keep.has(entry) && entry.contains(active));
-    for (const entry of entries) {
-      if (!keep.has(entry)) entry.remove();
-    }
-    let cursor = counts.nextElementSibling;
-    for (const entry of nextRows) {
-      if (entry !== cursor) details.insertBefore(entry, cursor);
-      else cursor = cursor.nextElementSibling;
-    }
-    patchSuperMasterOrders(details, nextOrders);
-    if ((restoreFocus || lostFocus) && document.activeElement !== (restoreFocus || summary)) {
-      (restoreFocus || summary).focus({ preventScroll: true });
-    }
-    row._collabRuns = candidate._collabRuns;
-    row._collabDisclosureKeys = candidate._collabDisclosureKeys;
-    row._hasActivityDispatches = candidate._hasActivityDispatches;
-    row._renderSignature = candidate._renderSignature;
-  }
-
-  function formatLocalDateTime(ts) {
-    if (!ts) return '';
-    const d = new Date(ts);
-    if (Number.isNaN(d.getTime())) return String(ts).replace('T', ' ').slice(0, 19);
-    const pad = (n) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-  }
-
-  function formatSuperMasterBatchLabel(run, index) {
-    const batchStatus = { completed: '核查已结束', partial: '回执不完整', failed: '核查失败', forbidden: '无权限',
-      pending: '核查中', running: '核查中' };
-    return [`第 ${index + 1} 批`, formatLocalDateTime(run.createdAt), batchStatus[run.status]].filter(Boolean).join(' · ');
-  }
-
-  function buildSuperMasterRunBatch(run, index, { superseded = false } = {}) {
-    const body = document.createElement('div');
-    body.className = superseded ? 'sm-collab-body is-superseded-preflight' : 'sm-collab-body';
-    body._activityRun = run;
-    if (run.runId) body.dataset.runId = run.runId;
-    const batchLabel = document.createElement('div');
-    batchLabel.className = 'sm-collab-batch-label';
-    batchLabel.textContent = formatSuperMasterBatchLabel(run, index);
-    body.appendChild(batchLabel);
-
-    const results = getSuperMasterRunSources(run);
-    if (results.length > 0) {
-      const list = document.createElement('div');
-      list.className = 'sm-source-list';
-      for (const item of results) {
-        const itemEl = document.createElement('div');
-        itemEl.className = 'sm-source-item';
-        if (item.hostId) itemEl.dataset.hostId = item.hostId;
-
-        const head = document.createElement('div');
-        head.className = 'sm-source-head';
-
-        const nameEl = document.createElement('span');
-        nameEl.className = 'sm-source-name';
-        nameEl.textContent = item.displayName || item.hostId || 'Agent';
-        head.appendChild(nameEl);
-
-        const st = isIncompleteSuperMasterReceipt(item)
-          ? { label: '未查到', cls: 'is-warn' } : formatSuperMasterSourceStatus(item.status);
-        const badge = document.createElement('span');
-        badge.className = `sm-pill ${superseded ? 'is-muted' : st.cls}`;
-        badge.textContent = st.label;
-        head.appendChild(badge);
-
-        const checkedAt = formatLocalDateTime(item.checkedAt);
-        if (checkedAt) {
-          const timeEl = document.createElement('span');
-          timeEl.className = 'sm-source-time';
-          timeEl.textContent = checkedAt;
-          head.appendChild(timeEl);
-        }
-        itemEl.appendChild(head);
-
-        const answerText = item.status === 'ok' ? String(item.answer || '').trim() : '';
-        if (item.status === 'ok' && answerText) {
-          const quoteEl = document.createElement('div');
-          quoteEl.className = 'sm-source-quote md-body';
-          renderMarkdownToElement(quoteEl, answerText, []);
-          itemEl.appendChild(quoteEl);
-        } else if (!superseded && run.requiredMcp && !['ok', 'pending', 'running'].includes(item.status)) {
-          itemEl.appendChild(window.superMasterSourceFailure.render(run, item));
-        } else {
-          const emptyEl = document.createElement('div');
-          emptyEl.className = `sm-source-empty${item.status === 'ok' || superseded ? '' : ' is-err'}`;
-          emptyEl.textContent = item.status === 'ok'
-            ? '（节点返回空内容）' : item.status === 'timeout'
-              ? '等待查询回执已超时。' : (item.error || (['pending', 'running'].includes(item.status) ? '正在等待节点回执' : '未能获取该节点回执'));
-          itemEl.appendChild(emptyEl);
-        }
-        if (item.status === 'timeout' || item.executionState) {
-          const execution = document.createElement('div');
-          execution.className = 'sm-source-empty';
-          execution.textContent = item.executionState === 'confirmed_stopped' ? '执行状态：已确认停止'
-            : item.executionState === 'still_running' ? '执行状态：已报告启动，未确认停止' : '执行状态未知';
-          itemEl.appendChild(execution);
-        }
-
-        list.appendChild(itemEl);
-      }
-      if (superseded) {
-        const diag = document.createElement('details');
-        diag.className = 'sm-superseded-details';
-        const diagSummary = document.createElement('summary');
-        diagSummary.className = 'sm-superseded-summary';
-        diagSummary.textContent = '首轮预检未命中（已由后续批次补查成功，点击查看诊断）';
-        diag.append(diagSummary, list);
-        body.appendChild(diag);
-      } else {
-        body.appendChild(list);
-      }
-    }
-
-    return body;
   }
 
   function resolveSuperMasterLinkedOrder(orders, roomId, targetSessionId) {
@@ -11562,10 +10795,9 @@
     return candidates.filter((order) => order.workOrderId === id).reduce(mergeWorkOrderSnapshot, null);
   }
 
-  function buildSuperMasterOrders(runs) {
+  function buildSuperMasterOrders(links) {
     const section = document.createElement('section');
-    section.className = 'sm-collab-orders';
-    const links = runs.flatMap((run) => Array.isArray(run.relatedWorkOrders) ? run.relatedWorkOrders.filter(Boolean) : []);
+    section.className = 'sm-order-links';
     const orders = links.length ? getGlobalLedgerWorkOrders() : [];
     const shown = new Set();
     const seenLinks = new Set();
@@ -11581,7 +10813,7 @@
       if (!order || shown.has(order.workOrderId)) continue;
       shown.add(order.workOrderId);
       const entry = document.createElement('div');
-      entry.className = 'sm-collab-order';
+      entry.className = 'sm-order-link';
       const status = document.createElement('span');
       const verification = {
         pending_delivery: '待交付', pending_verification: '待验收', preparing: '准备验收',
@@ -11591,7 +10823,7 @@
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'sm-jump-btn';
-      button.dataset.collabWorkOrder = order.workOrderId;
+      button.dataset.ledgerTarget = order.workOrderId;
       button.textContent = `查看台账：${order.title || '工单'}`;
       button.addEventListener('click', () => openSuperMasterLedgerModal(order.workOrderId, button));
       entry.append(status, button);
@@ -11609,32 +10841,33 @@
       actions.appendChild(button);
     }
     if (actions.childElementCount) section.appendChild(actions);
-    section.hidden = !section.childElementCount;
     return section;
   }
 
   function findSuperMasterOrderFocus(section, active) {
     if (!active?.dataset || !section) return null;
-    const { collabWorkOrder, sessionTarget } = active.dataset;
+    const { ledgerTarget, sessionTarget } = active.dataset;
     return Array.from(section.querySelectorAll('button')).find((button) => (
-      collabWorkOrder ? button.dataset.collabWorkOrder === collabWorkOrder
+      ledgerTarget ? button.dataset.ledgerTarget === ledgerTarget
         : sessionTarget && button.dataset.sessionTarget === sessionTarget
     ));
   }
 
-  function patchSuperMasterOrders(details, next) {
-    const old = details.lastElementChild;
-    if (old.isEqualNode(next)) return;
-    const active = document.activeElement;
-    const focused = old.contains(active);
-    old.replaceWith(next);
-    if (focused) (findSuperMasterOrderFocus(next, active) || details.firstElementChild).focus({ preventScroll: true });
-  }
-
   function openSuperMasterPhase(sessionId) {
+    const active = getActiveSession();
+    if (isProjectLead(active) && !projectPhaseInView(active, sessionId)) return;
     selectSession(sessionId).catch((error) => {
       showTurnRailPreview('无法打开阶段', formatSyncNetworkError(error, '无法加载会话，请重试。'), 5000, { tone: 'error' });
     });
+  }
+
+  function sameProjectPhaseScope(session, candidate) {
+    return isProjectLead(candidate) && candidate.projectId === session.projectId
+      && candidate.memberId === session.memberId && !candidate.hidden;
+  }
+
+  function projectPhaseInView(session, sessionId) {
+    return state.sessions.some((candidate) => candidate.sessionId === sessionId && sameProjectPhaseScope(session, candidate));
   }
 
   const smPhaseNavButtons = [els.smPhasePrevious, els.smPhaseNext, els.smPhaseCurrent];
@@ -11649,7 +10882,7 @@
   });
 
   function renderArchivedSuperMasterPhaseBar(session) {
-    const archived = isArchivedSuperMaster(session) && !state.gameRoom?.active;
+    const archived = isArchivedChatPhase(session) && !state.gameRoom?.active;
     els.smArchivedPhase.classList.toggle('hidden', !archived);
     const sessionId = archived ? session.sessionId : '';
     if (els.smArchivedPhase.dataset.sessionId !== sessionId) {
@@ -11658,12 +10891,16 @@
       els.smPhaseMatchCount.textContent = '';
     }
     if (!archived) return '';
-    const currentId = getCurrentSuperMasterSession()?.sessionId;
+    const projectPhase = isProjectLead(session);
+    const currentId = projectPhase
+      ? state.sessions.find((candidate) => !isArchivedChatPhase(candidate) && sameProjectPhaseScope(session, candidate))?.sessionId
+      : getCurrentSuperMasterSession()?.sessionId;
     const nextId = session.nextSessionId !== currentId ? session.nextSessionId : '';
     [session.previousSessionId, nextId, currentId].forEach((targetId, index) => {
       const button = smPhaseNavButtons[index];
-      button.dataset.sessionId = targetId || '';
-      button.classList.toggle('hidden', !targetId || targetId === sessionId);
+      const allowed = targetId && (!projectPhase || projectPhaseInView(session, targetId));
+      button.dataset.sessionId = allowed ? targetId : '';
+      button.classList.toggle('hidden', !allowed || targetId === sessionId);
     });
     const query = els.smPhaseSearch.value.trim().toLowerCase();
     els.smPhaseSearchClear.classList.toggle('hidden', !els.smPhaseSearch.value);
@@ -11671,9 +10908,10 @@
     return query;
   }
 
-  function buildContextDivider(content, { reset = false, action, label, onClick } = {}) {
+  function buildContextDivider(content, { reset = false, native = false, action, label, onClick } = {}) {
     const divider = document.createElement('div');
     divider.className = reset ? 'context-compact-divider context-reset-divider' : 'context-compact-divider';
+    if (native) divider.classList.add('context-native-compact-divider');
     divider.setAttribute('role', 'status');
     if (!action) {
       divider.textContent = content;
@@ -11686,7 +10924,8 @@
     button.type = 'button';
     button.className = 'context-compact-action-btn';
     button.dataset.action = action;
-    button.textContent = label;
+    if (action === 'inline-sm-rollover') syncInlineSuperMasterRolloverButton(button);
+    else button.textContent = label;
     button.addEventListener('click', onClick);
     divider.append(text, button);
     return divider;
@@ -11711,7 +10950,6 @@
     let renderingMessage = null;
     let renderingMessageIndex = 0;
     const renderedAnchors = new WeakSet();
-    const renderedAnchorRuns = new WeakSet();
     const renderedAnchorRows = new WeakMap();
     const appendRow = (row) => {
       const m = renderingMessage;
@@ -11719,12 +10957,6 @@
         if (phaseQuery) phaseMatches++;
         renderedAnchors.add(m);
         renderedAnchorRows.set(m, row);
-        if (Array.isArray(m._collabRuns)) {
-          for (const run of m._collabRuns) {
-            if (run && typeof run === 'object') renderedAnchorRuns.add(run);
-            renderedAnchorRows.set(run, row);
-          }
-        }
       }
       const identity = row.dataset.liveSingleStream || row.dataset.completedTraceTurnId
         ? `trace:${row.dataset.completedTraceTurnId || state.streamingTurnId || 'active'}`
@@ -11740,13 +10972,12 @@
             ? `message:${m._finalHandoffKey || m.messageId || m.id || JSON.stringify([m.turnId, m.role, m.senderId, m.createdAt, renderingMessageIndex])}`
             : `status:${output.children.length}`;
       row.dataset.renderKey ||= `${state.activeSessionId}:${identity}`;
-      row._renderSignature = row._collabRuns || m ? computeMessagesRenderSignature(row._collabRuns || [m]) : '';
-      if (row._collabRuns || row.classList.contains('dispatch-notice-row')) {
+      row._renderSignature ??= m ? computeMessagesRenderSignature([m]) : '';
+      if (row.classList.contains('dispatch-notice-row')) {
         row._activityTurn = m?.turnId;
-        row._activitySession = m?.sessionId || m?.superMasterRun?.sessionId || state.activeSessionId;
-      } else {
-        restoreMessageDetails(row, row.dataset.renderKey);
+        row._activitySession = m?.sessionId || state.activeSessionId;
       }
+      restoreMessageDetails(row, row.dataset.renderKey);
       output.appendChild(row);
     };
     if (state.messagePaging.hasMore) {
@@ -11809,7 +11040,7 @@
       empty.className = 'empty-state';
       const h3 = document.createElement('h3');
       const p = document.createElement('p');
-      if (isArchivedSuperMaster(activeSession)) {
+      if (isArchivedChatPhase(activeSession)) {
         h3.textContent = '此阶段暂无消息';
         if (phaseQuery) els.smPhaseMatchCount.textContent = '0 条匹配';
       } else if (state.theme === 'tech') {
@@ -11854,7 +11085,7 @@
       if (activeRoomForOrder && activeRoomForOrder.leadHostId && pid === activeRoomForOrder.leadHostId) {
         const leadBadge = document.createElement('span');
         leadBadge.className = 'msg-lead-badge';
-        leadBadge.textContent = '群主';
+        branding.setDisplayRole(leadBadge, 'lead');
         sRow.appendChild(leadBadge);
       }
       if (rs.sameHostShared || (pMeta && pMeta.sameHostShared)) {
@@ -11878,15 +11109,23 @@
       return row;
     };
 
-    const { entries, prompts, roots } = orderChatMessages(state.messages, liveStreams, inRoomRender, state.messagePaging, directHistory);
-    const orderedMessages = groupSuperMasterMessages(
-      attachCompletedExecutionTraces(entries, completedTraces, { directHistory, history: state.messages }), state.activeSessionId, state.messages,
-    );
-    const canInlineReset = Boolean(activeSession?.isSuperMaster && !activeSession.archivedAt);
+    // Keep stored receipts in the paging window, not in the timeline.
+    const visibleMessages = state.messages.filter((message) => !isHiddenSuperMasterReceipt(message));
+    const { entries, prompts, roots, replyContexts } = orderChatMessages(visibleMessages, liveStreams, inRoomRender,
+      state.messagePaging, directHistory);
+    const orderedMessages = attachCompletedExecutionTraces(entries, completedTraces, {
+      directHistory, history: visibleMessages, isVisibleAnchor: (message) => !isSuperMasterReceiptMessage(message),
+    });
+    const replyTimelines = new Map();
+    for (const { _completedExecutionTrace: trace, _traceAnchorMessage: anchor } of orderedMessages) {
+      if (anchor?.role === 'assistant' && !anchor.dispatchMeta && !anchor.superMasterRun
+        && (trace.processTurnId || trace.turnId) === (anchor.turnId || anchor.messageId)) replyTimelines.set(anchor, trace);
+    }
+    const canInlineReset = isWritableSuperMasterSession(activeSession) || canManageProjectLead(activeSession);
     const latestCompactIndex = canInlineReset ? orderedMessages.findLastIndex((m) =>
       m?.role === 'system' && m.compactMeta && !m.resetMeta && m.hidden !== true) : -1;
 
-    // Copy the same owned replies the timeline places under each prompt.
+    // Copy owned replies even when other turns are displayed between them and the prompt.
     const msgToTurnBundle = new WeakMap();
     for (const entry of orderedMessages) {
       if (!entry?.content || entry.dispatchMeta || entry.superMasterRun) continue;
@@ -11949,19 +11188,17 @@
       renderingMessageIndex = msgIdx;
       if (m && m._completedExecutionTrace) {
         const anchorMsg = m._traceAnchorMessage;
-        const anchorRendered = !anchorMsg
-          || renderedAnchors.has(anchorMsg)
-          || Boolean(anchorMsg.superMasterRun && renderedAnchorRuns.has(anchorMsg.superMasterRun));
+        if (replyTimelines.get(anchorMsg) === m._completedExecutionTrace) continue;
+        const anchorRendered = !anchorMsg || renderedAnchors.has(anchorMsg);
         if (!anchorRendered) continue;
         const row = document.createElement('div');
         row.className = 'msg-row assistant';
         const trace = m._completedExecutionTrace;
         row.dataset.completedTraceTurnId = trace.turnId;
-        row._completedProcessTrace = trace;
-        const card = mountProcessCard(row, trace.processTurnId || trace.turnId);
-        updateProcessCard(card, trace, true);
+        row._completedTimeline = { trace, completed: true };
+        mountTurnTimeline(row, trace.processTurnId || trace.turnId);
         appendRow(row);
-        const anchorRow = renderedAnchorRows.get(anchorMsg) || renderedAnchorRows.get(anchorMsg?.superMasterRun);
+        const anchorRow = renderedAnchorRows.get(anchorMsg);
         if (anchorMsg?.role === 'assistant' && anchorRow) anchorRow.before(row);
         continue;
       }
@@ -11981,19 +11218,45 @@
       }
       if (m.role === 'system' && m.resetMeta) {
         const previousId = typeof m.resetMeta.previousSessionId === 'string' ? m.resetMeta.previousSessionId.trim() : '';
-        appendRow(buildContextDivider(m.content || '已重置并交接至新会话。', previousId ? {
+        appendRow(buildContextDivider(m.content || '已重置并交接至新会话。', previousId
+          && (!isProjectLead(activeSession) || projectPhaseInView(activeSession, previousId)) ? {
           reset: true, action: 'open-previous-sm-phase', label: '回看上一阶段', onClick: () => openSuperMasterPhase(previousId),
         } : { reset: true }));
         continue;
       }
       if (m.role === 'system' && m.compactMeta) {
-        appendRow(buildContextDivider(m.content, msgIdx === latestCompactIndex ? {
-          action: 'inline-sm-reset', label: '重置并交接', onClick: openInlineSuperMasterResetConfirm,
-        } : undefined));
+        const native = m.compactMeta.native === true;
+        let action;
+        if (msgIdx === latestCompactIndex && !(native && state.messagePaging.hasNewer)) {
+          if (isProjectLead(activeSession)) {
+            action = {
+              action: 'inline-project-rollover', label: '开启新阶段',
+              onClick: () => changeProjectLeadPhase('rollover').catch((error) =>
+                showTurnRailPreview('开启新阶段失败', error.message, 5000, { tone: 'error' })),
+            };
+          } else if (native) {
+            action = {
+              action: 'inline-sm-rollover',
+              onClick: () => {
+                if (state.activeSessionId === activeSession.sessionId) rolloverSuperMasterSession({ compact: false, inline: true });
+              },
+            };
+          } else {
+            action = { action: 'inline-sm-reset', label: '重置并交接', onClick: openInlineSuperMasterResetConfirm };
+          }
+        }
+        const divider = buildContextDivider(m.content, { native, ...action });
+        divider._renderSignature = JSON.stringify([m.content, native, action?.action]);
+        appendRow(divider);
         continue;
       }
-      if (m._collabRuns) {
-        appendRow(buildSuperMasterRunCard(m._collabRuns));
+      if (isSuperMasterReceiptMessage(m)) {
+        const links = getSuperMasterWorkOrderLinks(m.superMasterRun);
+        const row = buildSuperMasterOrders(links);
+        row._workOrderLinks = links;
+        if (m.superMasterRun.runId) row.dataset.renderKey = `${state.activeSessionId}:message:linked-orders:${m.superMasterRun.runId}`;
+        row._renderSignature = computeMessagesRenderSignature(links);
+        appendRow(row);
         continue;
       }
       const rawContentTrimmed = typeof m.content === 'string' ? m.content.trim() : '';
@@ -12194,7 +11457,7 @@
         if (!isUser && activeRoom.leadHostId && m.senderId === activeRoom.leadHostId) {
           const leadBadge = document.createElement('span');
           leadBadge.className = 'msg-lead-badge';
-          leadBadge.textContent = '群主';
+          branding.setDisplayRole(leadBadge, 'lead');
           sRow.appendChild(leadBadge);
         }
         if (!isUser && m.senderId) {
@@ -12277,7 +11540,23 @@
         });
         bubble.prepend(quoteBtn);
       }
-      row.appendChild(bubble);
+      const replyContext = phaseQuery ? null : replyContexts.get(m);
+      if (replyContext?.snippet) {
+        row.appendChild(buildTurnPromptRef(replyContext.messageId, replyContext.snippet));
+      } else if (replyContext?.sourceLabel) {
+        const label = document.createElement('span');
+        label.className = 'live-turn-prompt-ref';
+        label.textContent = replyContext.sourceLabel;
+        row.appendChild(label);
+      }
+      const timelineTrace = replyTimelines.get(m);
+      if (timelineTrace) {
+        if (hasExecutionEvidence(timelineTrace)) row.dataset.completedTraceTurnId = timelineTrace.turnId;
+        row._completedTimeline = { trace: timelineTrace, completed: true, finalText: m.content || '', finalBubble: bubble };
+        mountTurnTimeline(row, timelineTrace.processTurnId || timelineTrace.turnId);
+      } else {
+        row.appendChild(bubble);
+      }
       const attNodes = buildAttachmentNodes(m.attachments);
       if (attNodes) row.appendChild(attNodes);
       const hasAttachments = Array.isArray(m.attachments) && m.attachments.length > 0;
@@ -12424,7 +11703,7 @@
             e.stopPropagation();
             openMsgMoreMenu({
               anchorBtn: moreBtn,
-              msgRow: row,
+              msgRow: moreBtn.closest('.msg-row'),
               previewText,
               primaryItems,
               secondaryItems,
@@ -12455,7 +11734,7 @@
       }
       // Copy-turn actions close over the whole bundle, not just this message.
       appendRow(row);
-      row._renderSignature = computeMessagesRenderSignature([m, msgToTurnBundle.get(m)]);
+      row._renderSignature = `${computeMessagesRenderSignature([m, msgToTurnBundle.get(m)])}:${JSON.stringify(replyContext || null)}`;
     }
 
     renderingMessage = null;
@@ -12505,7 +11784,7 @@
       });
       appendRow(latest);
     }
-    const reused = reconcileTimelineActivities(els.messages, output);
+    const reused = reconcileDispatchActivities(els.messages, output);
     for (const entry of userTurnEntries) entry.el = reused.get(entry.el) || entry.el;
     state.isProgrammaticScroll = true;
     const jumpedToTarget = maybeScrollToPendingTurn();
@@ -12585,7 +11864,7 @@
       if (els.composer) els.composer.classList.add('hidden');
       return;
     }
-    const archived = isArchivedSuperMaster(getActiveSession());
+    const archived = isArchivedChatPhase(getActiveSession());
     const meta = archived ? null : getActiveDesktopWatchMeta();
     if (!meta) {
       els.readonlyWatchBanner.classList.add('hidden');
@@ -12620,53 +11899,22 @@
     readonly: { label: '只读聊天', desc: '仅问答不修改文件' },
   };
 
-  function closeComposerMenu(button, menu, restoreFocus = false) {
-    menu.classList.add('hidden');
-    button.setAttribute('aria-expanded', 'false');
-    if (restoreFocus) button.focus();
+  const { bindComposerMenu, closeComposerMenu, createCopilotQuotaSection } = window.HubComposerMenus;
+  const quotaSection = createCopilotQuotaSection({
+    group: els.copilotQuotaGroup, menu: els.composerMoreMenu, button: els.composerMoreBtn,
+  });
+
+  function copilotQuotaContext(session) {
+    if (embedMode || !session || isRoomSession(session) || session.archivedAt || state.member?.role !== 'owner') return null;
+    const host = getHostInfo(session.hostId);
+    return (host?.adapterType || session.agentType) === 'copilot-cli'
+      ? { key: JSON.stringify([state.member.memberId, session.sessionId, session.hostId, session.runnerEpoch || 1]), host }
+      : null;
   }
 
-  function bindComposerMenu(button, menu) {
-    const items = () => [...menu.querySelectorAll('[role^="menuitem"]')].filter((item) => item.getClientRects().length);
-    const open = (last = false) => {
-      if (button.getAttribute('aria-disabled') === 'true') return;
-      menu.classList.remove('hidden');
-      button.setAttribute('aria-expanded', 'true');
-      const visible = items();
-      visible.at(last ? -1 : 0)?.focus();
-    };
-    button.addEventListener('click', () => {
-      if (menu.classList.contains('hidden')) open();
-      else closeComposerMenu(button, menu, true);
-    });
-    button.addEventListener('keydown', (event) => {
-      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-      event.preventDefault();
-      open(event.key === 'ArrowUp');
-    });
-    menu.addEventListener('keydown', (event) => {
-      if (event.key === 'Tab' && event.shiftKey) {
-        event.preventDefault();
-        event.stopPropagation();
-        closeComposerMenu(button, menu, true);
-        return;
-      }
-      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-      event.preventDefault();
-      const visible = items();
-      const i = visible.indexOf(document.activeElement);
-      const next = event.key === 'Home' ? 0 : event.key === 'End' ? visible.length - 1
-        : (i + (event.key === 'ArrowUp' ? -1 : 1) + visible.length) % visible.length;
-      visible[next]?.focus();
-    });
-    menu.addEventListener('focusout', (event) => {
-      if (event.relatedTarget && !menu.contains(event.relatedTarget) && event.relatedTarget !== button) {
-        closeComposerMenu(button, menu);
-      }
-    });
-    document.addEventListener('click', (event) => {
-      if (!button.contains(event.target) && !menu.contains(event.target)) closeComposerMenu(button, menu);
-    });
+  function renderCopilotQuota() {
+    const context = state.gameRoom?.active ? null : copilotQuotaContext(getActiveSession());
+    quotaSection.render(context, els.composerModeStatus.textContent);
   }
 
   function renderExecutionModes() {
@@ -12674,12 +11922,11 @@
     const meta = EXECUTION_MODE_META[mode] || EXECUTION_MODE_META.autopilot;
     const label = `执行模式：${meta.label}`;
     els.composerMoreBtn.dataset.mode = mode;
-    els.composerMoreBtn.setAttribute('aria-label', `更多 · ${label}`);
-    els.composerMoreBtn.title = `更多 · ${label}`;
     els.composerModeStatus.textContent = label;
     for (const opt of els.composerMoreMenu.querySelectorAll('[data-mode]')) {
       opt.setAttribute('aria-checked', String(opt.dataset.mode === mode));
     }
+    renderCopilotQuota();
   }
 
   function buildDispatchNoticeActions(jumpBtn, message, activeSession) {
@@ -12741,16 +11988,13 @@
         : null;
       senderName = message.senderName || (pMeta && pMeta.displayName) || pid || '助手';
     }
-    let snippet = stripSystemInjections(message.content || '').replace(/\s+/g, ' ').trim();
+    let snippet = QueueManager.compactQuoteExcerpt(stripSystemInjections(message.content || ''));
     if (!snippet && Array.isArray(message.attachments) && message.attachments.length > 0) {
       const names = message.attachments
         .map((a) => (a && (a.name || a.filename)) || '文件')
         .slice(0, 3)
         .join('、');
-      snippet = `[附件] ${names}`;
-    }
-    if (snippet.length > 180) {
-      snippet = `${snippet.slice(0, 179)}…`;
+      snippet = QueueManager.compactQuoteExcerpt(`[附件] ${names}`);
     }
     return {
       messageId: message.messageId,
@@ -12794,7 +12038,7 @@
       }
     }
     if (!targetEl) return false;
-    const activity = targetEl.closest('.sm-collab-card');
+    const activity = targetEl.closest('.dispatch-activity');
     if (activity) activity.open = true;
     state.autoScrollPinned = false;
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -13176,7 +12420,8 @@
     if (draggedQueueItem?.sessionId === state.activeSessionId) return;
     draggedQueueItem = null;
     const list = state.queuedTurns.filter((q) => q.sessionId === state.activeSessionId);
-    const readonly = isReadonlyWatchSession(getActiveSession());
+    const activeSession = getActiveSession();
+    const readonly = isReadonlyWatchSession(activeSession);
     const queuePaused = state.queuePausedMap?.get(state.activeSessionId) || null;
     const recoveryError = state.queueRecoveryErrors?.get(state.activeSessionId);
     const recovering = Boolean(state.queueRecovering?.has(state.activeSessionId));
@@ -13213,6 +12458,13 @@
       return;
     }
     els.queueBanner.classList.remove('hidden');
+
+    const summaries = list.map((item) => QueueManager.summarizeQueuedTurn(item, (messageId) =>
+      buildReplyQuoteTarget(state.messages.find((message) => message?.messageId === messageId), activeSession)));
+
+    function jumpToQueueQuote(messageId) {
+      if (!jumpToMessageById(messageId)) showMsgActionToast('原消息不在当前时间线中');
+    }
 
     function button(label, title, action) {
       const btn = document.createElement('button');
@@ -13252,7 +12504,8 @@
     preview.className = 'queue-preview';
     preview.textContent = editing ? '编辑中已暂停自动发送'
       : queuePaused ? QueueManager.formatQueuePausedReason(queuePaused)
-      : remotelyEditing ? '其他窗口正在编辑，已暂停自动发送' : `#1 ${QueueManager.summarizeQueuedTurn(list[0])}`;
+      : remotelyEditing ? '其他窗口正在编辑，已暂停自动发送'
+      : `#1 ${[summaries[0].text, summaries[0].quote?.text].filter(Boolean).join(' · ')}`;
     preview.title = preview.textContent;
     preview.setAttribute('role', 'status');
     header.append(heading, preview);
@@ -13394,6 +12647,7 @@
     }
 
     list.forEach((item, idx) => {
+      const { quote, text: summary, editAttachments } = summaries[idx];
       if (preservedRow && item.id === state.editingQueueItemId) {
         if (preservedRow.classList.toggle('queue-item-single', singleItem)) {
           preservedRow.querySelectorAll('.queue-drag-handle, .queue-sort-btn').forEach((el) => el.remove());
@@ -13401,6 +12655,7 @@
           addQueueSorting(preservedRow, preservedRow.querySelector('.queue-item-actions'), item, idx);
         }
         preservedRow.querySelector('.queue-item-badge').textContent = `#${idx + 1}`;
+        QueueManager.renderQuote(preservedRow.querySelector('.queue-item-content'), quote, jumpToQueueQuote);
         oldEditor.setAttribute('aria-label', `编辑排队消息 #${idx + 1}`);
         preservedRow.querySelectorAll('.queue-item-actions button').forEach((btn) => {
           btn.title = btn.title.replace(/第 \d+ 条/, `第 ${idx + 1} 条`);
@@ -13421,8 +12676,12 @@
 
       const text = document.createElement('div');
       text.className = 'queue-item-text';
-      text.textContent = QueueManager.summarizeQueuedTurn(item);
-      text.title = text.textContent;
+      text.textContent = text.title = summary;
+
+      const content = document.createElement('div');
+      content.className = 'queue-item-content';
+      content.appendChild(text);
+      QueueManager.renderQuote(content, quote, jumpToQueueQuote);
 
       const actions = document.createElement('div');
       actions.className = 'queue-item-actions';
@@ -13441,7 +12700,7 @@
       });
 
       actions.append(edit, steerButton(item, idx, '立即插队'), cancelBtn);
-      row.append(badge, text, actions);
+      row.append(badge, content, actions);
       if (!singleItem) addQueueSorting(row, actions, item, idx);
       if (isEditing) {
         row.classList.add('queue-item-editing');
@@ -13452,12 +12711,6 @@
         input.rows = 2;
         input.value = state.queueEditDraft;
         input.setAttribute('aria-label', `编辑排队消息 #${idx + 1}`);
-        const context = document.createElement('small');
-        context.className = 'queue-edit-context';
-        context.textContent = [
-          item.replyTo ? `↩ ${item.replyTo.senderName || item.replyTo.snippet || '引用消息'}` : '',
-          `${item.attachments?.length || 0} 个附件（保持不变）`,
-        ].filter(Boolean).join(' · ');
         const error = document.createElement('small');
         error.id = 'queue-edit-error';
         error.className = 'queue-edit-error';
@@ -13515,7 +12768,14 @@
         const editActions = document.createElement('div');
         editActions.className = 'queue-edit-actions';
         editActions.append(button('保存', '保存排队消息', save), button('取消', '取消编辑', finishQueueEdit));
-        text.append(input, context, error, editActions);
+        text.appendChild(input);
+        if (editAttachments) {
+          const context = document.createElement('small');
+          context.className = 'queue-edit-context';
+          context.textContent = editAttachments;
+          text.appendChild(context);
+        }
+        text.append(error, editActions);
       }
       if (preservedRow && idx < editingIndex) container.insertBefore(row, preservedRow);
       else container.appendChild(row);
@@ -13526,6 +12786,13 @@
       editor.focus({ preventScroll: true });
       if (selection) editor.setSelectionRange(...selection);
       if (focusEditor) editor.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function refreshLegacyQueueQuotes() {
+    if (state.queuedTurns.some(({ sessionId, replyTo }) => sessionId === state.activeSessionId
+      && replyTo?.messageId && !replyTo.excerpt && !replyTo.preview && !replyTo.snippet)) {
+      renderQueueBanner();
     }
   }
 
@@ -13826,8 +13093,8 @@
   async function connectRealtime({ preservePolling = false } = {}) {
     closeWebSocket({ keepFallbackPolling: preservePolling || state.wsQuotaDegraded || state.wsFastCloseCount >= 2 });
     const joinAckTimeoutMs = 5000;
-    const livenessCheckMs = 15000;
-    const silentProbeAfterMs = 45000;
+    const livenessCheckMs = 30000;
+    const silentProbeAfterMs = 180000;
     const probeAckTimeoutMs = 10000;
     const isAckSuccess = (frame) => Boolean(
       frame
@@ -14274,10 +13541,15 @@
 
   function mergeSuperMasterRunMessage(previous, incoming) {
     const turnId = previous.turnId || incoming.turnId;
+    const run = preferSuperMasterRun(previous.superMasterRun, incoming.superMasterRun);
+    const alternate = run === incoming.superMasterRun ? previous.superMasterRun : incoming.superMasterRun;
+    // The wire default [] carries no association evidence; it does not revoke a link.
+    const superMasterRun = !getSuperMasterWorkOrderLinks(run).length && getSuperMasterWorkOrderLinks(alternate).length
+      ? { ...run, relatedWorkOrders: alternate.relatedWorkOrders } : run;
     const merged = {
       ...previous, ...incoming,
       ...(turnId ? { turnId } : {}),
-      superMasterRun: preferSuperMasterRun(previous.superMasterRun, incoming.superMasterRun),
+      superMasterRun,
     };
     if (incoming._provisionalCollab && previous.messageId && !previous._provisionalCollab) {
       merged.messageId = previous.messageId;
@@ -14285,7 +13557,6 @@
     }
     if ((previous.messageId && !previous._provisionalCollab) || (incoming.messageId && !incoming._provisionalCollab)) {
       delete merged._provisionalCollab;
-      delete merged._unplacedCollab;
     }
     return merged;
   }
@@ -14558,6 +13829,7 @@
       next.tools = Array.isArray(next.tools) ? next.tools.map(normalizeExecutionStep) : [];
       next.totalCount = traceCount({ ...next, tools: next.tools || [] });
       const sameTurn = prev.turnId === next.turnId;
+      if (next.text?.trim() && next.textAfter == null) next.textAfter = sameTurn ? traceCount(prev) : next.totalCount;
       if (!sameTurn && next.startedAt === prev.startedAt) {
         next.startedAt = 0;
       }
@@ -14713,7 +13985,7 @@
       return { state: 'attention', label: nav(['approval', 'question', 'error'].includes(bgAtt.kind) ? bgAtt.kind : 'attention') };
     }
     if (leadOffline) {
-      return { state: 'attention', label: leadOfflineLabel || nav('leadOffline') };
+      return { state: 'attention', label: leadOfflineLabel || nav('leadOffline', branding.displayRole('lead')) };
     }
 
     // 2. Active (running / streaming)
@@ -14780,6 +14052,7 @@
     }
     return {
       ...steering,
+      ...globalThis.LiveStreamTimeline?.patchAlert?.(stream, p),
       ...(stream.awaiting ? { awaiting: false, startedAt: Date.now() } : {}),
       ...(stream.queued ? { queued: false, queuedReason: '', queuePosition: 0 } : {}),
       ...(stream.unsynced ? { unsynced: false } : {}),
@@ -14804,7 +14077,7 @@
       if (p.replyToTurnId) rs.replyToTurnId = p.replyToTurnId;
       Object.assign(rs, observeLiveTurn(rs, env), mergeStreamTextWithProgress(rs, p, env.type === 'turn.state'), { observedAt: Date.now() });
       if (env.type === 'turn.state') {
-        rs.tool = p.tool || rs.tool;
+        rs.tool = snapshotToolHint(rs, p);
         Object.assign(rs, restoreExecutionTrace({ ...rs, tools: rs.tools || [] }, p));
       }
       if (isActive) {
@@ -14869,7 +14142,7 @@
     const previous = state.completedExecutionTraces.get(key);
     const source = { tools: [], ...previous, ...stream };
     const trace = terminal ? { ...source, ...restoreExecutionTrace(source, terminal) } : source;
-    if (!hasExecutionEvidence(trace)) return;
+    if (!hasExecutionEvidence(trace) && !trace.textParts?.length && trace.textAfter == null) return;
     state.completedExecutionTraces.set(key, {
       sessionId, turnId,
       tools: trace.tools.map((step) => step?.status === 'running' ? { ...step, status: 'unknown' } : step),
@@ -14877,8 +14150,10 @@
       traceRevision: trace.traceRevision,
       traceIncomplete: trace.traceIncomplete || !(terminal || (previous && !previous.traceIncomplete)),
       steeredTurnIds: (source.steeredTurnIds || []).slice(),
-      replyToTurnId: source.replyToTurnId,
+      replyToTurnId: source.replyToTurnId || (trace.textParts?.length ? turnId : undefined),
       timelineNotes: trace.timelineNotes,
+      runawayAlert: trace.runawayAlert,
+      text: trace.text, textEpoch: trace.textEpoch, textAfter: trace.textAfter, textParts: trace.textParts,
     });
     if (state.completedExecutionTraces.size > EXECUTION_TRACE_LIMIT) {
       state.completedExecutionTraces.delete(state.completedExecutionTraces.keys().next().value);
@@ -15013,24 +14288,28 @@
         if (incomingAt !== null && currentAt && incomingAt < currentAt) return;
       }
     }
-    const superMaster = state.sessions.find((session) => session.sessionId === targetSid && session.isSuperMaster);
+    const superMaster = state.sessions.find((session) => session.sessionId === targetSid && (session.isSuperMaster || isProjectLead(session)));
     if (superMaster && (String(env.type || '').startsWith('turn.') || env.type === 'session.history')
-      && (superMaster.archivedAt || (env.hostId && env.hostId !== superMaster.hostId)
+      && (isArchivedChatPhase(superMaster) || (env.hostId && env.hostId !== superMaster.hostId)
         || (/^sm_epoch_\d+$/.test(env.payload?.participantId || '')
           && Number(env.payload.participantId.slice(9)) !== Number(superMaster.runnerEpoch || 1))
         || superMaster.superMasterRetiredTurns?.some((turn) => turn.turnId === env.turnId
           && turn.hostId === (env.hostId || superMaster.hostId)))) return;
     const checkpointRecovery = env.type === 'turn.error' && superMaster && !isRoomSession(superMaster)
       && !superMaster.hidden && !superMaster.workOrderId
-      && (!superMaster.sessionRole || superMaster.sessionRole === 'super_master')
+      && (!superMaster.sessionRole || superMaster.sessionRole === 'super_master' || isProjectLead(superMaster))
       && env.payload?.failurePhase === 'native_context' && env.payload.zeroSideEffect === true;
 
     if (env.type === 'room.work_order') {
       const p = env.payload || {};
       if (p.workOrder && p.workOrder.workOrderId) {
         const changed = upsertRoomWorkOrder(targetSid, p.workOrder);
-        upsertSuperMasterWorkOrder(targetSid, p.workOrder);
-        scheduleSuperMasterLedgerRefresh();
+        if (isProjectLead(superMaster)) {
+          window.HubProjects?.refreshLedger();
+        } else {
+          upsertSuperMasterWorkOrder(targetSid, p.workOrder);
+          scheduleSuperMasterLedgerRefresh();
+        }
         if (changed && isActive) {
           syncRoomSubviewUI();
           refreshRenderedWorkOrderCards();
@@ -15056,9 +14335,9 @@
         if (wasUnsynced && eventAt !== null && eventAt < rs.eventAt) return;
         if (p.queued && existed && !rs.queued && !rs.awaiting && rs.observedAt) return;
         if (p.replyToTurnId) rs.replyToTurnId = p.replyToTurnId;
-        rs.tool = String(p.label || '正在处理…');
+        const label = String(p.label || '正在处理…');
         if (!p.queued) Object.assign(rs, observeLiveTurn(rs, env), { observedAt: Date.now() });
-        Object.assign(rs, appendExecutionStep({ ...rs, tools: rs.tools || [] }, rs.tool, p));
+        Object.assign(rs, appendExecutionStep({ ...rs, tools: rs.tools || [] }, label, p));
         rs.queued = Boolean(p.queued);
         if (isActive) {
           setSessionSyncing(false);
@@ -15097,6 +14376,12 @@
       && !(Array.isArray(env.payload.attachments) && env.payload.attachments.length > 0),
     );
     if (env.type === 'turn.done') {
+      const copilotUsage = env.payload?.copilotUsage;
+      const quotaContext = copilotUsage && copilotQuotaContext(roomSession);
+      if (quotaContext && env.hostId === roomSession.hostId) {
+        quotaSection.remember(quotaContext.key, copilotUsage, executionStepAt(env.ts));
+      }
+      if (isActive) renderCopilotQuota();
       stageCompletedReply(env, targetSid, isRoomSession(roomSession), isActive, hasSilentEmptyReply);
     } else if (env.type === 'turn.error') {
       discardProvisionalFinal(targetSid, { turnId: env.turnId, participantId: env.payload?.participantId,
@@ -15115,10 +14400,11 @@
         if (!had) sidebarDirty = true;
       } else if (env.type === 'turn.tool') {
         const had = state.sessionStreams.has(targetSid);
-        const label = String((env.payload && env.payload.label) || '正在处理…');
+        const p = env.payload || {};
+        const label = String(p.label || '正在处理…');
         upsertSessionStream(targetSid, (s) => {
-          return { ...s, turnId: env.turnId || s.turnId || 'active', tool: label,
-            ...observeLiveTurn(s, env), ...appendExecutionStep(s, label, env.payload) };
+          return { ...s, turnId: env.turnId || s.turnId || 'active',
+            ...observeLiveTurn(s, env), ...appendExecutionStep(s, label, p) };
         }, env.turnId);
         if (!had) sidebarDirty = true;
       } else if (env.type === 'turn.state' && env.payload && env.payload.active) {
@@ -15127,7 +14413,7 @@
         upsertSessionStream(targetSid, (s) => ({
           ...s, turnId: p.turnId || env.turnId || s.turnId || 'active',
           ...mergeStreamTextWithProgress(s, p, true),
-          tool: String(p.tool || s.tool || ''),
+          tool: snapshotToolHint(s, p),
           ...observeLiveTurn(s, env),
           ...restoreExecutionTrace({ ...s, traceStartedAt: s.traceStartedAt || p.traceStartedAt || p.startedAt }, p),
         }), p.turnId || env.turnId);
@@ -15216,6 +14502,9 @@
         forgetProvisionalFinals(targetSid, synced);
         state.messages = mergeVisibleMessages(synced, { directHistory });
       }
+      if (!state.messagePaging.viewingOlder) {
+        state.messagePaging.nativeHistoryRevision = env.payload?.historyRevision || '';
+      }
       if (previous !== computeMessagesRenderSignature(state.messages) || hadNewer !== state.messagePaging.hasNewer || wasLoading || wasSyncing) renderMessages();
       return;
     }
@@ -15242,6 +14531,7 @@
       const raw = env.payload?.message;
       const native = raw && (raw._nativeHistory || (!raw.turnId && !raw.seq));
       const msg = cleanNativeUserMessage(raw, native);
+      if (isHiddenSuperMasterReceipt(msg)) return;
       if (msg && (msg.content || msg.superMasterRun || msg.attachments?.length
         || (msg.role === 'assistant' && (msg.turnId || msg.toolCallCount)))) {
         const previous = computeMessagesRenderSignature(state.messages);
@@ -15265,6 +14555,7 @@
               : msg.messageId && !before.messageId ? mergeAttachmentFields(msg, before) : mergeAttachmentFields(before, msg);
           } else if (state.messagePaging.viewingOlder) {
             state.messagePaging.hasNewer = true;
+            if (isSuperMasterReceiptMessage(msg)) cacheHiddenSuperMasterRuns(state.messagePaging, [msg]);
           } else {
             state.messages.push(msg);
           }
@@ -15304,7 +14595,7 @@
           ...s,
           turnId: p.turnId || env.turnId || s.turnId || 'active',
           ...mergeStreamTextWithProgress(s, p, true),
-          tool: String(p.tool || s.tool || '宿主机正在执行…'),
+          tool: snapshotToolHint(s, p, '宿主机正在执行…'),
           ...observeLiveTurn(s, env),
           ...restoreExecutionTrace({ ...s, traceStartedAt: s.traceStartedAt || p.traceStartedAt || p.startedAt }, p),
         }), p.turnId || env.turnId);
@@ -15367,7 +14658,7 @@
 
     if (env.type === 'super_master.run') {
       const run = env.payload?.run;
-      if (run?.runId && targetSid === state.activeSessionId) {
+      if (run?.runId && targetSid === state.activeSessionId && getSuperMasterWorkOrderLinks(run).length) {
         const index = state.messages.findIndex((m) => m?.superMasterRun?.runId === run.runId);
         const existing = state.messages[index];
         const turnId = env.turnId;
@@ -15376,17 +14667,9 @@
           const update = mergeSuperMasterRunMessage(existing, receipt);
           if (computeMessagesRenderSignature([existing]) === computeMessagesRenderSignature([update])) return;
           state.messages[index] = update;
-          const row = Array.from(els.messages.children).find((el) => el._collabRuns?.some((batch) => batch.runId === run.runId));
-          const reparent = existing.turnId !== update.turnId || existing.superMasterRun.turnId !== update.superMasterRun.turnId;
-          if (row && !row._hasActivityDispatches && !reparent && !hasActiveSelectionInMessages()) {
-            row._captureCollabDisclosure();
-            const runs = row._collabRuns.map((batch) => batch.runId === run.runId ? update.superMasterRun : batch);
-            const candidate = buildSuperMasterRunCard(runs);
-            restoreMessageDetails(candidate, row.dataset.renderKey);
-            candidate._restoreCollabDisclosure(row.firstElementChild.open);
-            candidate._renderSignature = computeMessagesRenderSignature(runs);
-            patchSuperMasterRunCard(row, candidate);
-          } else {
+          if (existing.turnId !== update.turnId
+            || computeMessagesRenderSignature(getSuperMasterWorkOrderLinks(existing.superMasterRun))
+              !== computeMessagesRenderSignature(getSuperMasterWorkOrderLinks(update.superMasterRun))) {
             renderMessages();
           }
         } else {
@@ -15409,7 +14692,6 @@
           };
           const firstTime = getMessageTimestampMs(state.messages[0]);
           const beforeWindow = paging.hasMore && firstTime && Date.parse(message._provisionalCollab) < firstTime;
-          if (paging.hasMore && firstTime && Date.parse(run.createdAt) < firstTime) message._unplacedCollab = true;
           if (paging.viewingOlder || beforeWindow) {
             paging.pendingRuns = mergePagedMessages(paging.pendingRuns || [], [message]);
             if (beforeWindow || paging.hasNewer) return;
@@ -15505,7 +14787,7 @@
       const label = String(p.label || '正在处理…');
       const hadStream = Boolean(state.streamingTurnId);
       upsertSessionStream(targetSid, (s) => ({
-        ...s, turnId: env.turnId || s.turnId || 'active', tool: label,
+        ...s, turnId: env.turnId || s.turnId || 'active',
         ...observeLiveTurn(s, env), ...appendExecutionStep(s, label, p),
       }), env.turnId);
       if (!hadStream) renderStreamingControls();
@@ -15665,6 +14947,7 @@
     }
     const active = getActiveSession();
     if (active?.preferredModel !== previous?.preferredModel || active?.hostId !== previous?.hostId
+      || active?.archivedAt !== previous?.archivedAt || active?.runnerEpoch !== previous?.runnerEpoch
       || ['model', 'reasoning'].some((field) => active?.chatPreferences?.[field]?.revision !== previous?.chatPreferences?.[field]?.revision)) {
       refreshComposerPreferences();
     }
@@ -15737,13 +15020,7 @@
     } catch {}
   }
 
-  async function selectSession(sessionId, { expandTree = true, favoriteSource = '' } = {}) {
-    if (!embedMode) {
-      const view = currentFavorites();
-      view.selectedKey = favoriteSource;
-      view.locatedSessionId = '';
-      view.openIntent = null;
-    }
+  async function selectSession(sessionId, { expandTree = true } = {}) {
     closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
     closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
     if (embedMode && !state.sessions.some((session) => session.sessionId === sessionId)) {
@@ -15827,8 +15104,12 @@
     // Connect & join `session:<id>` BEFORE requesting `/messages` (which dispatches `session.sync`)
     // so the host's `session.history` response is never dropped before subscription completes.
     syncRoomSubviewUI();
-    if (isRoomSession(known)) {
-      loadRoomWorkOrders(sessionId).catch(() => {});
+    if (isRoomSession(known) || isProjectLead(known)) {
+      loadRoomWorkOrders(sessionId).catch((error) => {
+        if (isProjectLead(known) && state.activeSessionId === sessionId) {
+          showTurnRailPreview('工单同步失败', error.message, 4000, { tone: 'error' });
+        }
+      });
     } else if (known && known.isSuperMaster) {
       loadSuperMasterPanelState().catch(() => {});
       loadSuperMasterPolicy().catch(() => {});
@@ -15868,6 +15149,9 @@
   // without changing render signatures or mutating the received message objects.
   const confirmedNativeMessageIds = new WeakMap();
   const nativeAssistantPrompts = new WeakMap();
+  const { directUserTiming, matchDirectAssistantMessage, orderDirectHistoryBySequence, recordNativeAssistantPrompts } =
+    window.HubDirectHistory({ getMessageTimestampMs, normalizeUserTextForMatch, normalizeAssistantTextForMatch,
+      isTurnTerminalMessage, sameDirectUserId, confirmedNativeMessageIds, nativeAssistantPrompts });
 
   function sameDirectUserId(a, b) {
     return (a.messageId && a.messageId === b.messageId) || (a.turnId && a.turnId === b.turnId)
@@ -15893,16 +15177,6 @@
     // A later same-text native turn must not claim an earlier echo's Hub row.
     const attachmentKey = (file) => file.url || file.relativePath || file.filename || file.name;
     const promptsWithReplies = new Set([...existing, ...incoming].map((row) => nativeAssistantPrompts.get(row)));
-    const timing = (hub, native, hubRows) => {
-      const hubAt = getMessageTimestampMs(hub);
-      const nativeAt = getMessageTimestampMs(native);
-      const replyAt = hub.turnId ? getMessageTimestampMs(hubRows
-        .find((row) => row.role === 'assistant' && row.turnId === hub.turnId)) : 0;
-      const tooEarly = hubAt && nativeAt && nativeAt < hubAt - 5000;
-      const tooLate = hubAt && replyAt && nativeAt && nativeAt > replyAt + 5000;
-      return { hubAt, nativeAt, eligible: !tooEarly && !tooLate,
-        distance: hubAt && nativeAt ? Math.abs(hubAt - nativeAt) : Number.MAX_SAFE_INTEGER };
-    };
     for (const i of userIndexes) {
       if (matches.has(i)) continue;
       const current = incoming[i];
@@ -15934,13 +15208,13 @@
         if (native._nativeHistory && confirmedNativeMessageIds.has(hub)) continue;
         const hubRows = previous._nativeHistory ? incoming : existing;
         const nativeRows = previous._nativeHistory ? existing : incoming;
-        const { hubAt, nativeAt, eligible, distance } = timing(hub, native, hubRows);
+        const { hubAt, nativeAt, eligible, distance } = directUserTiming(hub, native, hubRows);
         if (!eligible) continue;
         if (!sameText && previous._nativeHistory && userIndexes.some((index) => {
           const other = incoming[index];
           return index !== i && !matches.has(index) && !other._nativeHistory
             && (!native.turnId || !other.turnId || native.turnId === other.turnId)
-            && timing(other, native, hubRows).eligible && normalizeUserTextForMatch(other.content).startsWith(nativeContent);
+            && directUserTiming(other, native, hubRows).eligible && normalizeUserTextForMatch(other.content).startsWith(nativeContent);
         })) continue;
         // Do not let an ambiguous prompt alias hide a separate assistant reply.
         if (nativeAt && hubAt && nativeRows.some((other, index) => {
@@ -15953,7 +15227,7 @@
           if (otherAt <= nativeAt) return true;
           // Keep the legacy exact-time user echo only if no assistant history is at stake.
           const competingReply = promptsWithReplies.has(native) || promptsWithReplies.has(other);
-          return (nativeAt !== hubAt || competingReply) && timing(hub, other, hubRows).eligible;
+          return (nativeAt !== hubAt || competingReply) && directUserTiming(hub, other, hubRows).eligible;
         })) continue;
         if (!sameText) prefixMatches++;
         if ((sameText && !exact) || distance < bestDistance) {
@@ -15967,71 +15241,27 @@
     return matches;
   }
 
-  function matchDirectAssistantMessage(existing, candidate, userTimes) {
-    const content = normalizeAssistantTextForMatch(candidate.content);
-    if (!content) return -1;
-    const at = getMessageTimestampMs(candidate);
-    let best = -1;
-    let bestDistance = Infinity;
-    for (const [index, previous] of existing.entries()) {
-      if (previous.role !== 'assistant' || previous.superMasterRun
-        || Boolean(previous._nativeHistory) === Boolean(candidate._nativeHistory)) continue;
-      const hub = candidate._nativeHistory ? previous : candidate;
-      const native = candidate._nativeHistory ? candidate : previous;
-      if (hub.turnId && native.turnId && hub.turnId !== native.turnId) continue;
-      const aliases = confirmedNativeMessageIds.get(hub);
-      if (aliases?.has(native.messageId)) return index;
-      const previousContent = normalizeAssistantTextForMatch(previous.content);
-      const nativeContent = candidate._nativeHistory ? content : previousContent;
-      const hubContent = candidate._nativeHistory ? previousContent : content;
-      if (!nativeContent || (hubContent !== nativeContent
-        && !(native.contentTruncated === true && hubContent.startsWith(nativeContent)))) continue;
-      if (hub.turnId && hub.turnId === native.turnId) return index;
-      if (aliases) continue;
-      const prompt = nativeAssistantPrompts.get(native);
-      if (prompt) {
-        // Prompt identity is stronger than comparing host time with Hub write time.
-        if (existing.some((row) => row.role === 'user' && !row._nativeHistory && row.turnId
-          && (row.turnId === hub.turnId || hub.steeredTurnIds?.includes(row.turnId))
-          && sameDirectUserId(row, prompt))) return index;
-        continue;
-      }
-      const previousAt = getMessageTimestampMs(previous);
-      const distance = Math.abs(previousAt - at);
-      // Unkeyed native timestamps can be slightly ahead of or behind Hub persistence,
-      // but an intervening prompt is evidence of a different turn.
-      if (!at || !previousAt || distance > 5000 || userTimes.some((time) =>
-        Math.min(at, previousAt) < time && time <= Math.max(at, previousAt))) continue;
-      if (distance < bestDistance) {
-        best = index;
-        bestDistance = distance;
-      } else if (distance === bestDistance) {
-        best = -1;
-      }
-    }
-    return best;
-  }
-
   function mergePagedMessages(existing, incoming, { directHistory = false } = {}) {
     const terminalFailures = incoming.filter((message) => message.role === 'system'
       && ['failed', 'cancelled'].includes(message.status));
     const merged = existing.filter((row) => !row._provisionalFinal
       || !terminalFailures.some((message) => matchesProvisionalFinal(row, message)));
     const userMatches = directHistory ? matchDirectUserMessages(merged, incoming) : null;
-    const userTimes = directHistory ? [...existing, ...incoming]
-      .filter((message) => message.role === 'user').map(getMessageTimestampMs) : [];
+    const historyRows = directHistory ? [...existing, ...incoming] : [];
+    const userTimes = historyRows.filter((message) => message.role === 'user').map(getMessageTimestampMs);
     for (const [i, message] of incoming.entries()) {
       const directUser = directHistory && message.role === 'user';
       const directAssistant = directHistory && message.role === 'assistant' && !message.superMasterRun;
       let index = message.role === 'assistant' && !message._nativeHistory
         ? merged.findIndex((previous) => previous._provisionalFinal && matchesProvisionalFinal(previous, message)) : -1;
+      let legacySteer;
       if (index < 0 && directUser) {
         index = userMatches.get(i) ?? merged.findIndex((previous) => previous.role === 'user' && sameDirectUserId(previous, message));
       } else if (index < 0 && directAssistant) {
         index = merged.findIndex((previous) => previous.role === 'assistant' && !previous.superMasterRun
           && (previous.messageId && message.messageId ? previous.messageId === message.messageId
             : !previous._nativeHistory && !message._nativeHistory && previous.turnId && previous.turnId === message.turnId));
-        if (index < 0) index = matchDirectAssistantMessage(merged, message, userTimes);
+        if (index < 0) ({ index, legacySteer } = matchDirectAssistantMessage(merged, message, historyRows, userTimes));
       } else if (index < 0) {
         index = merged.findIndex((previous) => previous.superMasterRun || message.superMasterRun
           ? isSameMessage(previous, message)
@@ -16051,6 +15281,11 @@
       } else {
         merged[index] = mergeAttachmentFields(message, previous);
       }
+      if (previous && directAssistant && !merged[index]._nativeHistory && !merged[index].steeredTurnIds?.length) {
+        const steers = legacySteer ? [legacySteer]
+          : !previous._nativeHistory && previous.turnId === merged[index].turnId && previous.steeredTurnIds;
+        if (steers?.length) merged[index] = { ...merged[index], steeredTurnIds: steers };
+      }
       if (previous?._finalHandoffKey) merged[index] = { ...merged[index], _finalHandoffKey: previous._finalHandoffKey };
       if (previous && (directUser || directAssistant) && !merged[index]._nativeHistory) {
         const ids = new Set(confirmedNativeMessageIds.get(previous));
@@ -16063,6 +15298,8 @@
         if (prompt) nativeAssistantPrompts.set(merged[index], prompt);
       }
     }
+    const ordered = directHistory ? orderDirectHistoryBySequence(merged) : merged;
+    if (ordered !== merged) return ordered;
     const position = (message) => Date.parse(message._provisionalCollab) || getMessageTimestampMs(message);
     return merged.sort((a, b) => a.seq > 0 && b.seq > 0 ? a.seq - b.seq : position(a) - position(b));
   }
@@ -16091,13 +15328,7 @@
       if (index < 0) return { ...message, _nativeHistory: true };
       return mergeAttachmentFields(available.splice(index, 1)[0], message);
     }).reverse();
-    if (directHistory) {
-      let prompt;
-      for (const message of reconciled) {
-        if (message.role === 'user') prompt = message;
-        if (prompt && message.role === 'assistant' && message._nativeHistory) nativeAssistantPrompts.set(message, prompt);
-      }
-    }
+    if (directHistory) recordNativeAssistantPrompts(reconciled);
     return reconciled;
   }
 
@@ -16116,7 +15347,7 @@
       || (directHistory && message._nativeHistory && state.messages.some((row) =>
         row.role === message.role && confirmedNativeMessageIds.get(row)?.has(message.messageId)));
     const offscreen = incoming.filter((message) => !visible(message));
-    if (offscreen.length) paging.hasNewer = true;
+    if (offscreen.some((message) => !isHiddenSuperMasterReceipt(message))) paging.hasNewer = true;
     cacheHiddenSuperMasterRuns(paging, offscreen);
     return mergePagedMessages(state.messages, mergePendingSuperMasterRuns(paging, incoming.filter(visible)), { directHistory });
   }
@@ -16135,8 +15366,7 @@
       const time = Date.parse(message._provisionalCollab);
       if ((!firstMessage && !lastMessage && !reachedStart) || !Number.isFinite(time)
           || (!reachedStart && (!firstTime || time < firstTime)) || time > lastTime) return true;
-      // A page range can make a receipt visible without proving its adjacency.
-      pending.push({ ...message, _unplacedCollab: true });
+      pending.push(message);
       return false;
     });
     return pending.length ? mergePagedMessages(pending, incoming) : incoming;
@@ -16156,13 +15386,13 @@
       const top = els.messages.getBoundingClientRect().top;
       const anchor = Array.from(els.messages.children).find((row) => row.dataset.renderKey?.includes(':message:')
         && row.getBoundingClientRect().bottom > top);
-      const anchorEntry = anchor?.firstElementChild?.open && Array.from(anchor.firstElementChild.children).slice(2)
+      const anchorEntry = anchor?._dispatchGroup && anchor.firstElementChild.open
+        && Array.from(anchor.firstElementChild.lastElementChild.children)
         .find((entry) => {
           const bounds = entry.getBoundingClientRect();
           return bounds.top <= top && bounds.bottom > top;
         });
-      const activityKey = anchorEntry || anchor?.matches('.dispatch-notice-row')
-        ? activityEntryKey(anchorEntry || anchor) : null;
+      const dispatchKey = (anchorEntry || (anchor?.matches('.dispatch-notice-row') && anchor))?.dataset?.renderKey;
       const offset = (anchorEntry || anchor)?.getBoundingClientRect().top;
       const previousTop = els.messages.scrollTop;
       const previousHeight = els.messages.scrollHeight;
@@ -16177,12 +15407,13 @@
       paging.viewingOlder = true;
       paging.loading = false;
       state.autoScrollPinned = false;
+      refreshLegacyQueueQuotes();
       renderMessages();
       const restored = anchor?.isConnected ? anchor : anchor && Array.from(els.messages.children)
         .find((row) => row.dataset.renderKey === anchor.dataset.renderKey);
-      const restoredEntry = activityKey && Array.from(els.messages.querySelectorAll('.sm-collab-body, .dispatch-notice-row'))
-        .find((entry) => activityEntryKey(entry) === activityKey);
-      const group = restoredEntry && restoredEntry.closest('.sm-collab-card');
+      const restoredEntry = dispatchKey && Array.from(els.messages.querySelectorAll('.dispatch-notice-row'))
+        .find((entry) => entry.dataset.renderKey === dispatchKey);
+      const group = restoredEntry && restoredEntry.closest('.dispatch-activity');
       const target = (group && !group.open ? group : restoredEntry) || (anchorEntry ? null : restored);
       els.messages.scrollTop = target
         ? els.messages.scrollTop + target.getBoundingClientRect().top - offset
@@ -16218,7 +15449,9 @@
     const prevHasMore = paging.hasMore;
     const prevHasNewer = paging.hasNewer;
     const requestId = paging.requestId = (paging.requestId || 0) + 1;
-    const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=60`);
+    const knownHistory = isPoll && !paging.viewingOlder && state.messages.length && paging.nativeHistoryRevision
+      ? `&knownHistoryRevision=${encodeURIComponent(paging.nativeHistoryRevision)}` : '';
+    const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=60${knownHistory}`);
     if (data.queueSnapshot) serverQueue.accept(data.queueSnapshot, sessionId);
     if (data.session?.queuedTurns) serverQueue.accept({
       sessionId, queuedTurns: data.session.queuedTurns, editLock: data.session.queueEditLock,
@@ -16262,6 +15495,7 @@
         paging.pendingRuns = mergePagedMessages(paging.pendingRuns || [],
           state.messages.filter((message) => message.superMasterRun?.runId));
         state.messages = state.messages.filter((message) => message._optimistic || message._localSent || message._provisionalFinal);
+        paging.nativeHistoryRevision = '';
         paging.hasMore = Boolean(page.hasMore);
         paging.nextBeforeCursor = page.nextBeforeCursor;
       }
@@ -16283,7 +15517,8 @@
       renderBackToSourceButton(data.session);
       syncPeerControls(data.session);
       const existing = state.sessions.find((s) => s.sessionId === data.session.sessionId);
-      if (existing?.isSuperMaster && String(data.session.updatedAt || '') >= String(existing.updatedAt || '')) {
+      if ((existing?.isSuperMaster || isProjectLead(existing))
+        && String(data.session.updatedAt || '') >= String(existing.updatedAt || '')) {
         rememberSuperMasterTransition(data.session);
       }
       if (!existing) {
@@ -16328,10 +15563,13 @@
         }
       }
       els.chatTitle.textContent = data.session.title || '新对话';
+      branding.renderActiveRole(data.session);
       if (data.session.hostId && data.session.hostId !== state.selectedHostId) {
         state.selectedHostId = data.session.hostId;
         state.selectedModel = '';
         renderHosts();
+      } else {
+        renderCopilotQuota();
       }
     }
     if (state.messages.length > 0 || !data.syncRequested) {
@@ -16420,6 +15658,7 @@
     ) {
       return;
     }
+    refreshLegacyQueueQuotes();
     renderMessages();
   }
 
@@ -16676,6 +15915,7 @@
     if (me.authConfig) {
       state.authConfig = me.authConfig;
     }
+    branding.apply(me.branding);
     if (me.systemDefaults) applyDefaultExecutionMode(me.systemDefaults.executionMode);
     if (inviteParam) {
       await initInviteFlow(inviteParam);
@@ -16703,7 +15943,6 @@
     state.member = me.member;
     state.authMethod = me.authMethod || 'cookie';
     loadMemberTheme(me.member);
-    renderThemeCopy();
     if (qrLoginParam) {
       await initQrApproveFlow(qrLoginParam, me.member);
       return;
@@ -16878,7 +16117,8 @@
       els.copySessionIdBtn.classList.toggle('hidden', !hasSession || isSm);
     }
     if (els.locateSessionBtn) {
-      els.locateSessionBtn.classList.toggle('hidden', !hasSession || isSm || isWorkOrderExecutionSession(active));
+      els.locateSessionBtn.classList.toggle('hidden',
+        !hasSession || isSm || active?.sessionRole === 'project_coordinator' || isWorkOrderExecutionSession(active));
     }
     if (els.roomRenameBtn && isSm) {
       els.roomRenameBtn.classList.add('hidden');
@@ -17191,12 +16431,14 @@
     const wasGithub = state.authMethod === 'github';
     await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
     state.member = null;
-    currentFavorites();
+    window.HubProjects?.reset();
     els.sessionList.replaceChildren();
     state.authMethod = null;
     state.sessions = [];
     composerReasoningOverrides.clear();
     state.activeSessionId = null;
+    closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
+    renderCopilotQuota();
     state.messages = [];
     provisionalFinals.clear();
     if (els.promptInput) {
@@ -17211,11 +16453,7 @@
     showLogin(false);
   });
 
-  window.addEventListener('offline', () => {
-    if (embedMode || !state.member) return;
-    invalidateFavoriteAccess(currentFavorites(), '');
-    renderSessions();
-  });
+  window.addEventListener('offline', invalidateSidebarSessions);
   window.addEventListener('online', () => { if (!embedMode && state.member) refreshSessionsStatus().catch(() => {}); });
 
   renderSidebarChrome();
@@ -17242,8 +16480,7 @@
     if (canEditComposerPreferences(active)) {
       const option = els.modelSelect.selectedOptions[0];
       if (!option || option.disabled) return;
-      const mode = option.dataset.modelMode;
-      const value = mode === 'inherit' ? null : mode === 'automatic' ? { mode } : { mode: 'pinned', id: option.value };
+      const value = option.value ? { mode: 'pinned', id: option.value } : { mode: 'automatic' };
       void saveComposerPreference(active, 'model', value);
       return;
     }
@@ -17564,15 +16801,16 @@
         : 5;
       const leadHostId = els.roomLeadSelect ? (els.roomLeadSelect.value || '') : '';
       const draftRepo = getDraftRoomProjectRepo();
-      if (draftRepo && draftRepo.error) {
+      let repoError = draftRepo?.error;
+      const toolkits = getDraftRoomToolkits({ forSave: true, onInvalid: (error) => { repoError ||= error; } });
+      if (repoError) {
         if (els.roomModalError) {
-          els.roomModalError.textContent = draftRepo.error;
+          els.roomModalError.textContent = repoError;
           els.roomModalError.classList.remove('hidden');
         }
         return;
       }
       const projectRepo = draftRepo ? { url: draftRepo.url, repo: draftRepo.repo, ...(draftRepo.ref ? { ref: draftRepo.ref } : {}) } : null;
-      const toolkits = getDraftRoomToolkits({ forSave: true });
       els.roomSaveBtn.disabled = true;
       try {
         if (state.editingRoomId) {
@@ -17772,13 +17010,16 @@
     try {
       const data = await api(`/api/sessions/${encodeURIComponent(roomId)}/work-orders`);
       const list = Array.isArray(data && data.workOrders) ? data.workOrders : [];
-      const merged = list.map((order) => mergeWorkOrderSnapshot(findCachedWorkOrderById(order.workOrderId), order));
+      const projectChat = isProjectLead(state.sessions.find((session) => session.sessionId === roomId));
+      const merged = list.map((order) => mergeWorkOrderSnapshot(projectChat
+        ? getRoomWorkOrders(roomId).find((cached) => cached.workOrderId === order.workOrderId)
+        : findCachedWorkOrderById(order.workOrderId), order));
       for (const order of getRoomWorkOrders(roomId)) {
         if (String(order.updatedAt || order.createdAt || '') > requestStartedAt
           && !merged.some((item) => item.workOrderId === order.workOrderId)) merged.push(order);
       }
       state.roomWorkOrders.set(roomId, merged);
-      for (const order of merged) upsertSuperMasterWorkOrder(roomId, order, { refresh: false });
+      if (!projectChat) for (const order of merged) upsertSuperMasterWorkOrder(roomId, order, { refresh: false });
       refreshSuperMasterWorkOrderViews();
       if (state.activeSessionId === roomId) {
         syncRoomSubviewUI();
@@ -18046,7 +17287,7 @@
           const chip = document.createElement('span');
           chip.className = 'wo-node-chip';
           const nameSpan = document.createElement('span');
-          nameSpan.textContent = `执行人：${node.displayName || hid}`;
+          branding.setDisplayRole(nameSpan, 'builder', `: ${node.displayName || hid}`);
           chip.appendChild(nameSpan);
           nodeChips.appendChild(chip);
         }
@@ -18193,12 +17434,13 @@
 
     const grid = document.createElement('div');
     grid.className = 'wo-snapshot-grid';
-    const addSnapItem = (label, val) => {
+    const addSnapItem = (label, val, role) => {
       const item = document.createElement('div');
       item.className = 'wo-snapshot-item';
       const l = document.createElement('span');
       l.className = 'wo-snapshot-label';
-      l.textContent = label;
+      if (role) branding.setDisplayRole(l, role);
+      else l.textContent = label;
       const v = document.createElement('span');
       v.className = 'wo-snapshot-val';
       v.textContent = val;
@@ -18207,7 +17449,10 @@
       grid.appendChild(item);
     };
     if (isSingleTarget && singleNode) {
-      addSnapItem('执行人', singleNode.displayName || singleHid);
+      addSnapItem('', singleNode.displayName || singleHid, 'builder');
+    }
+    if (wo.verifierHostId || wo.verifierHostName) {
+      addSnapItem('', wo.verifierHostName || wo.verifierHostId, 'reviewer');
     }
     addSnapItem('执行模式（已冻结）', formatExecutionModeLabel(snap.executionMode) || '允许修改');
     if (snap.projectRepo && snap.projectRepo.repo) {
@@ -19039,16 +18284,16 @@
         ...(pageContext ? { pageContext } : {}),
         attachments,
         ...(replyToMessageId ? { replyToMessageId } : {}),
-        model: state.selectedModel || undefined,
+        model: composerModelOverride(activeForTurn) || undefined,
         executionMode: executionModeOverride || state.executionMode || state.defaultExecutionMode || 'autopilot',
         deliveryMode,
         ...(turnReasoningOverride?.effort ? { reasoningEffort: turnReasoningOverride.effort } : {}),
       };
-      if (retrySteerBody || (deliveryMode === 'steer' && activeForTurn?.isSuperMaster
+      if (retrySteerBody || (deliveryMode === 'steer' && (canManageProjectLead(activeForTurn) || (activeForTurn?.isSuperMaster
         && !isRoomSession(activeForTurn) && !activeForTurn.hidden && !activeForTurn.archivedAt
         && !activeForTurn.rolloverTargetId && !activeForTurn.workOrderId && !activeForTurn.targetWorkOrderId
-        && (!activeForTurn.sessionRole || activeForTurn.sessionRole === 'super_master'))) {
-        queuedSteerBody = body;
+        && (!activeForTurn.sessionRole || activeForTurn.sessionRole === 'super_master'))))) {
+        queuedSteerBody = retrySteerBody || { ...body, ...(replyToMeta ? { replyTo: replyToMeta } : {}) };
       }
       const send = async (payload) => {
         if (handoff && state.activeSessionId === targetSessionId) {
@@ -19092,24 +18337,10 @@
         }
         return;
       }
-      if (data.session && data.session.isSuperMaster) {
-        rememberSuperMasterTransition(data.session, data.previousSession, { carryQueue: false });
-        if (data.session.sessionId !== targetSessionId) {
-          const previousSessionId = targetSessionId;
-          const wasOnTarget = state.activeSessionId === previousSessionId;
-          const nextDraft = wasOnTarget ? els.promptInput.value : '';
-          targetSessionId = data.session.sessionId;
-          if (wasOnTarget) {
-            const carriedDraft = nextDraft && !readDraft(targetSessionId);
-            if (carriedDraft) saveDraft(targetSessionId, nextDraft);
-            await selectSession(targetSessionId);
-            if (carriedDraft) saveDraft(previousSessionId, '');
-            showTurnRailPreview('Super Master', '已自动开启新阶段，携带近期摘要与待办接力。', 4000);
-          }
-        } else if (state.activeSessionId === targetSessionId) {
-          state.selectedHostId = data.session.hostId;
-        }
+      if (data.session && (data.session.isSuperMaster || isProjectLead(data.session))) {
+        rememberSuperMasterTransition(data.session, null, { carryQueue: false });
         if (state.activeSessionId === targetSessionId) {
+          state.selectedHostId = data.session.hostId;
           for (const message of data.systemMessages || []) {
             if (!state.messages.some((m) => m.messageId === message.messageId)) state.messages.push(message);
           }
@@ -19194,7 +18425,7 @@
       } else {
         upsertSessionStream(targetSessionId, (s) => {
           const label = '⚡ 已插队注入新指令，正在转向…';
-          return { ...s, tool: label, ...appendExecutionStep(s, label) };
+          return { ...s, ...appendExecutionStep(s, label) };
         });
       }
       if (isTargetActive) {
@@ -19221,6 +18452,7 @@
         state.sessions = state.sessions.filter((s) => s.sessionId !== createdFreshSessionId);
         if (state.activeSessionId === createdFreshSessionId) {
           state.activeSessionId = null;
+          renderCopilotQuota();
           saveActiveSessionId('');
           syncSessionQuery('');
         }
@@ -19304,9 +18536,12 @@
     if (!raw.trim() && !attachments.length) return;
     try {
       await serverQueue.append(sessionId, {
-        prompt: raw.trim(), attachments, replyTo: replyTo || null,
+        prompt: raw.trim(), attachments,
+        replyTo: replyTo ? {
+          messageId: replyTo.messageId, role: replyTo.role, senderName: replyTo.senderName, excerpt: replyTo.snippet,
+        } : null,
         pageContext: snapshotPageContext(),
-        model: state.selectedModel || null,
+        model: composerModelOverride(activeSession) || null,
         executionMode: state.executionMode || state.defaultExecutionMode || 'autopilot',
         ...(turnReasoningOverride?.effort ? { reasoningEffort: turnReasoningOverride.effort } : {}),
       });
@@ -19322,7 +18557,7 @@
   async function submitComposerDraft(deliveryMode) {
     if (isComposerPreferenceSavePending()) return;
     const session = getActiveSession();
-    if (deliveryMode === 'steer' && session?.isSuperMaster && getComposerReasoningOverride(session)?.effort) {
+    if (deliveryMode === 'steer' && (session?.isSuperMaster || isProjectLead(session)) && getComposerReasoningOverride(session)?.effort) {
       showMsgActionToast('旧版仅本轮推理不支持插队，请先关闭覆写。');
       return;
     }
@@ -19407,7 +18642,10 @@
     }
   }
 
-  bindComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
+  bindComposerMenu(els.composerMoreBtn, els.composerMoreMenu, () => {
+    closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
+    renderCopilotQuota();
+  });
   els.composerMoreMenu.addEventListener('click', (e) => {
     const opt = e.target.closest('[data-mode]');
     if (!opt) return;
@@ -19609,7 +18847,6 @@
     els,
     api: (...args) => api(...args),
     clearPendingReplyTo,
-    currentFavorites,
     embedMode,
     renderSessions,
   }) : null;
@@ -19622,12 +18859,14 @@
   const deleteGameMatch = (gameId) => gameRoom?.deleteGameMatch(gameId);
   const openGameMatch = (gameId, opts) => gameRoom?.openGameMatch(gameId, opts);
 
-  bindComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
+  bindComposerMenu(els.smReasoningBtn, els.smReasoningMenu, () => {
+    closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
+  });
   els.smReasoningMenu.addEventListener('click', (e) => {
     const nextEffort = e.target.closest('[data-effort]')?.dataset.effort;
     const session = getActiveSession();
     if (!canEditComposerReasoning(session) || (nextEffort !== 'inherit' && !Object.hasOwn(SM_REASONING_LABELS, nextEffort))
-      || (!session.isSuperMaster && nextEffort === 'adaptive')) return;
+      || (!session.isSuperMaster && !isProjectLead(session) && nextEffort === 'adaptive')) return;
     const once = getComposerReasoningOverride(session);
     if (once && (nextEffort === 'inherit' || (session.isSuperMaster && nextEffort === 'auto'))) return;
     closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu, true);

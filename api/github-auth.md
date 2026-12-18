@@ -26,7 +26,9 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
 
 - Owner-only config/bindings/login/action/cancel/poll; host tokens must match route hosts.
   Sessions must belong to the current owner and exact host; disabled nodes fail closed.
-- Bindings normalize `owner/repo` or `owner/*`, exact wins; `default`/`native` are reserved.
+- Bindings accept `owner/repo` or a full GitHub repository address (HTTPS, `git@github.com:owner/repo`, or `ssh://git@github.com/owner/repo`, with optional `.git` or trailing slash). They store lowercase `owner/repo`; exact matches win over shorthand `owner/*`. `default`/`native` are reserved. Do not paste credentials, issue/branch links, queries, or fragments.
+
+  Address forms verified 2026-12-17 against [GitHub remote repositories](https://docs.github.com/en/get-started/git-basics/about-remote-repositories), [Git transport syntax](https://git-scm.com/book/en/v2/Git-on-the-Server-The-Protocols), and [Azure Repos cloning](https://learn.microsoft.com/en-us/azure/devops/repos/git/clone?view=azure-devops). Recheck the Web/API parity tests if a provider or transport is added. Projects, rooms and Azure bindings retain their existing Azure DevOps support; GitHub-only bindings and capability packs do not accept other providers.
 - After GitHub.com login, owner settings offer one-click personal bindings from the online host's
   authenticated profile inventory. `POST /api/github-auth/hosts/{hostId}/personal-binding`
   accepts `{repo,profileId}` only if `repo` is the case-insensitive `<login>/*` and the target
@@ -43,12 +45,62 @@ bindings, session-scoped auth-required notifications, and immediately terminal c
   setting unless its request explicitly includes `oauthClientId`. Azure uses ETags
   so concurrent edits to different fields cannot overwrite each other. Invalid IDs
   already in storage are ignored so the fallback and settings repair remain available.
-- Inventory is allowlisted to `{cliAvailable,cliUpgradeRequired?,cliVersion?,probeTimedOut?,checkedAt,deviceLoginConfigured?,supportsRemoteClientId?,profiles:[{profileId,status,login,host,checkedAt}]}`;
-  at most 16 profiles, GitHub.com only. Optional inventory yields to live heartbeat/directory state.
+- Inventory is allowlisted, at most 16 profiles, GitHub.com only. Both adapters share the isolated
+  profile lifecycle recorder. It atomically rewrites `auth-events.jsonl` beside the profile with a
+  `0o600` create mode, rejecting links and keeping at most 100 records / 64 KiB. It never writes
+  diagnostics for the native/default config. Initial probes and status/reason changes are recorded;
+  unchanged probes do not write. The recorder emits typed metadata, never raw subprocess output,
+  OAuth responses, credentials, or device codes. Token markers are the type and first eight hex
+  digits of SHA-256, when a file-backed credential can be identified. A 401 identifies the rejected
+  credential, not whether GitHub evicted it, revoked it, or rejected it for another reason.
+- Managed OAuth profiles retain local file and login-bound token digests, including the previous
+  values for interrupted writes. Reformatting `hosts.yml` from JSON to gh YAML with the same active
+  `github.com` credential preserves proactive and 401-triggered renewal. For older states without
+  token digests, the current credential must reproduce the original managed JSON file digest.
+  A replaced, missing, or ambiguous credential disables managed renewal without overwriting the
+  profile. `oauth_state_detached` records the skip separately from probe status and includes at
+  most redacted markers for the active credential, never state digests or expiry from the detached state.
+- Owner-only `GET /api/github-auth/config` correlates hosts by `machineGroupId` and includes up to
+  ten recent events per profile (oldest first), latest transition and reason, expiry and refresh
+  timestamps, and counters. Counters reflect the retained host ring, not an all-time metric:
+  refresh success/failure/reuse count recorded refresh attempts and lock reuse, and consecutive failures count
+  recorded failures since recovery, not repeated identical probes. A shared same-machine ring can
+  appear on multiple hosts; attribute entries by event `hostId` when available. Timelines may be
+  shortened under the host record storage budget before trimming profile inventory. Older adapters
+  omit these fields. The global directory projects scalar profile summaries only, with no timeline.
 - Login commands carry `{hostId,operationId,profileId,expiresAt,sessionId?,repo?,clientId?}`.
   Only a host advertising `supportsRemoteClientId: true` receives the validated public ID, never
   a browser-supplied ID. Without a dispatched ID the host may use its own local setting. Actions add
   `action: refresh|logout`. Operations expire after ten minutes; late/replayed terminal updates fail.
+- `GET /api/github-auth/config` keeps `hosts` and adds `machineGroups` with member agents,
+  `representativeHostId`, `loginHostId`, and per-profile `authorized`, `refreshing`, `auth_required`,
+  or `partial_mismatch` status. `POST /api/github-auth/machines/{machineGroupId}/login` and
+  `/action` share the existing per-host endpoints' payload, except session hints must use a
+  host route. Machine-scoped requests (including calls through a member host) choose one
+  eligible online representative, favoring healthy/idle agents, then Copilot and newer versions.
+  The existing Azure Table transaction claims both the machine/profile and representative's
+  host/profile slots. Concurrent operations return `409 profile_busy`; only the owning member
+  can see the existing operation ID. Unknown PubSub delivery returns `503 dispatch_failed`
+  with an `activeOperation` reference: keep the slot and accept late host status or an owner
+  cancellation rather than starting another operation. Definitive rejection releases the slot.
+  Group cancellation remains terminal to the caller, but `awaitingHostCompletion` in its
+  response distinguishes delivery from release: the slot stays held until the host acknowledges
+  completion or the original deadline.
+  Legacy callers still poll by operation ID and can cancel through their original host route;
+  sessions remain bound to the requesting host. No machine ID means the original per-host path.
+- After a representative completes, the Hub sends `github.auth_probe` to online siblings. Both
+  adapters handle this as an authenticated, read-only named-profile probe (no OAuth exchange,
+  logout, or device flow). Older adapters ignore the event and converge on their existing
+  profile watcher/heartbeat. Sibling probes report independently; the Hub does not copy the
+  representative's inventory onto siblings.
+- `oauthSlotSummary` estimates distinct authorized machines per public OAuth Client ID, counts
+  unattributed machines separately, and warns from eight. Attributed, retained `login_succeeded`
+  events supply `lastLoginCompletedAt` and the two most recent distinct source machines.
+  The UI cautions before or during cross-machine login when the other login is more than
+  60 seconds and at most 24 hours old. This is advisory: [GitHub's actual limit and eviction order](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps)
+  are per user/app/scope, and the Hub cannot see GitHub's token inventory or prove token use.
+  Public Client IDs are allowlisted; no raw credential, device secret, or full token digest is
+  collected. Unknown legacy/local credentials are not attributed to the currently configured app.
 - Only owner polling exposes `code_ready` with `https://github.com/login/device` and `ABCD-1234`
   shaped codes. Login success requires matching authenticated profile metadata and a valid login.
 - Host status requests require `{sessionId,profileId,repo,status}` (`authenticated|auth_required|error`).

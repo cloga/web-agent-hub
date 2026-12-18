@@ -1,9 +1,14 @@
 'use strict';
 
+const { copilotAuthStatus } = require('./hostCopilotAuth');
+
 const HOST_ONLINE_TTL_MS = 90_000;
 const HOST_LOAD_TTL_MS = 60_000;
 const HOST_TELEMETRY_CLOCK_SKEW_MS = 5_000;
-const UNKNOWN_LOAD = Object.freeze({ cpuPct: 'unknown', memoryPct: 'unknown', freshness: 'unknown' });
+const UNKNOWN_LOAD = Object.freeze({
+  cpuPct: 'unknown', memoryPct: 'unknown', diskFreePct: null, diskFreeGb: null,
+  orphanWorktreesCount: null, freshness: 'unknown',
+});
 
 function measuredQueue(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -19,7 +24,14 @@ function measuredLoad(raw, sampledAtMs) {
     ? value : 'unknown';
   const cpuPct = bucket(raw?.cpuPct);
   const memoryPct = bucket(raw?.memoryPct);
-  return cpuPct === 'unknown' && memoryPct === 'unknown' ? null : { cpuPct, memoryPct, sampledAtMs };
+  const nonnegative = (value) => Number.isFinite(value) && value >= 0 ? value : null;
+  const percent = nonnegative(raw?.diskFreePct);
+  const diskFreePct = percent <= 100 ? percent : null;
+  const diskFreeGb = nonnegative(raw?.diskFreeGb);
+  const orphanWorktreesCount = measuredQueue(raw?.orphanWorktreesCount);
+  return cpuPct === 'unknown' && memoryPct === 'unknown'
+    && diskFreePct === null && diskFreeGb === null && orphanWorktreesCount === null ? null
+    : { cpuPct, memoryPct, diskFreePct, diskFreeGb, orphanWorktreesCount, sampledAtMs };
 }
 
 function normalizeHostHeartbeatTelemetry(body, receivedAtMs) {
@@ -38,6 +50,21 @@ function normalizeStoredHostTelemetry(host) {
   };
 }
 
+function fleetHeartbeatEvidence(host, previous) {
+  return {
+    // A partial write can preserve a veto, but cannot refresh earlier proof of idle.
+    activeTurnsReported: host.activeTurnsReported === true && measuredQueue(host.activeTurnsCount) !== null,
+    fleetUpdateVeto: typeof host.fleetUpdateVeto === 'boolean' ? host.fleetUpdateVeto : previous.fleetUpdateVeto === true,
+  };
+}
+
+function resourcePressure({ memoryPct, diskFreePct, diskFreeGb }) {
+  const memoryHigh = typeof memoryPct === 'number' && memoryPct >= 90;
+  const diskLow = (typeof diskFreePct === 'number' && diskFreePct <= 5)
+    || (typeof diskFreeGb === 'number' && diskFreeGb < 2);
+  return memoryHigh ? (diskLow ? 'critical' : 'memory_high') : (diskLow ? 'disk_low' : 'none');
+}
+
 function projectHostTelemetry(heartbeat, nowMs) {
   const lastSeenAtMs = Date.parse(heartbeat?.lastSeenAt);
   const heartbeatAgeMs = nowMs - lastSeenAtMs;
@@ -46,12 +73,16 @@ function projectHostTelemetry(heartbeat, nowMs) {
   const measured = freshHeartbeat && measuredLoad(heartbeat.loadSummary, heartbeat.loadSummary?.sampledAtMs);
   // Never make a sample younger than it was when the writer stored the heartbeat.
   const sampleAgeMs = measured ? Math.max(nowMs, lastSeenAtMs) - measured.sampledAtMs : Infinity;
+  let loadSummary = UNKNOWN_LOAD;
+  if (sampleAgeMs >= 0 && sampleAgeMs <= HOST_LOAD_TTL_MS) {
+    const { sampledAtMs, ...metrics } = measured;
+    loadSummary = { ...metrics, freshness: 'fresh' };
+  }
   return {
     queuedTurnsCount: freshHeartbeat ? measuredQueue(heartbeat.queuedTurnsCount) : null,
     ...(machineGroupId ? { machineGroupId } : {}),
-    loadSummary: sampleAgeMs >= 0 && sampleAgeMs <= HOST_LOAD_TTL_MS
-      ? { cpuPct: measured.cpuPct, memoryPct: measured.memoryPct, freshness: 'fresh' }
-      : UNKNOWN_LOAD,
+    loadSummary,
+    resourcePressure: resourcePressure(loadSummary),
   };
 }
 
@@ -88,6 +119,7 @@ function normalizeHostCapacity(host = {}, { legacyBusy = false } = {}) {
 
 function isHostExecutionHealthy(host = {}, { requireSdk = false } = {}) {
   return host.health !== 'unhealthy' && host.health !== 'failed'
+    && copilotAuthStatus(host) !== 'signed_out'
     && (!requireSdk || (host.sdkAvailable !== false && host.capabilities?.sdkAvailable !== false
     && host.controlPlane?.sdkAvailable !== false
     && !['missing', 'unavailable', 'not-installed'].includes(host.controlPlane?.sdkStatus)));
@@ -123,16 +155,19 @@ function createHostLoadComparator(hosts, nowMs = Date.now()) {
     if (typeof load.cpuPct === 'number') machine.cpu = Math.max(machine.cpu ?? 0, load.cpuPct);
     if (typeof load.memoryPct === 'number') machine.memory = Math.max(machine.memory ?? 0, load.memoryPct);
     machines.set(groupKey, machine);
-    nodes.set(host, { machine, demand, queue });
+    nodes.set(host, { machine, demand, queue, load });
   }
   const pressure = ({ cpu, memory }) => Math.max(cpu ?? 50, memory ?? 50);
   const missingMetrics = ({ cpu, memory }) => Number(cpu === null) + Number(memory === null);
-  return (a, b) => {
+  const saturated = ({ machine, load }) => resourcePressure({ ...load, memoryPct: machine.memory }) !== 'none';
+  return (a, b, comparePriority) => {
     const left = nodes.get(a);
     const right = nodes.get(b);
     const leftPressure = pressure(left.machine);
     const rightPressure = pressure(right.machine);
-    return Number(leftPressure >= 90) - Number(rightPressure >= 90)
+    return Number(saturated(left)) - Number(saturated(right))
+      || (comparePriority?.() ?? 0)
+      || Number(leftPressure >= 90) - Number(rightPressure >= 90)
       || left.machine.demand - right.machine.demand
       || leftPressure - rightPressure
       || missingMetrics(left.machine) - missingMetrics(right.machine)
@@ -144,7 +179,7 @@ function createHostLoadComparator(hosts, nowMs = Date.now()) {
 }
 
 module.exports = {
-  HOST_ONLINE_TTL_MS, isHostOnline, normalizeHostCapacity, compareHostCapacity, isHostExecutionHealthy,
-  normalizeHostHeartbeatTelemetry, normalizeStoredHostTelemetry, projectHostTelemetry, createHostLoadComparator,
-  hasRepoWriteToolchains,
+  HOST_ONLINE_TTL_MS, HOST_TELEMETRY_CLOCK_SKEW_MS, isHostOnline, normalizeHostCapacity, compareHostCapacity, isHostExecutionHealthy,
+  normalizeHostHeartbeatTelemetry, normalizeStoredHostTelemetry, fleetHeartbeatEvidence, projectHostTelemetry, createHostLoadComparator,
+  hasRepoWriteToolchains, opaqueMachineGroupId,
 };

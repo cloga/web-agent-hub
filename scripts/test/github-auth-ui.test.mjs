@@ -5,6 +5,7 @@ import Module, { createRequire } from 'node:module';
 import path from 'node:path';
 import { launchBrowser } from '../ux-probe/browser.mjs';
 import { serveLocalSite, renderLocalState } from '../ux-probe/local-site.mjs';
+import deferred from './fixtures/deferred.cjs';
 
 const PROFILE_ID = 'alice';
 const LOGIN = 'alice';
@@ -44,17 +45,21 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
   const page = await context.newPage();
   await page.clock.install();
   const errors = [], calls = [];
+  const browserErrors = { console: [], requestfailed: [], http: [] };
   let state = 'code_ready', failure = false, verificationUri = 'https://github.com/login/device', expiryMs = 60000;
   let deviceCode = 'ABCD-1234';
   let cancelFailures = 0, pendingCancellations = 0;
-  let busyResponse = null;
-  const operations = new Map(), hostStates = new Map(), profiles = new Map();
-  let bindings = {}, oauthClientId = '';
+  let busyResponse = null, uncertainDispatch = false;
+  const operations = new Map(), hostStates = new Map(), profiles = new Map(), machineNames = new Map();
+  let bindings = {}, oauthClientId = '', machineConfig = null;
   const oauthStatus = () => ({ oauthClientId, hubDeviceLoginConfigured: Boolean(oauthClientId),
     oauthClientIdSource: oauthClientId ? 'hub_config' : '' });
   const hosts = multiHost ? ['Dev PC', 'Home DSH', ' HOST-2 '] : ['Dev PC'];
   profiles.set('host-0', { [profileId]: { profileId, status: 'auth_required', host: 'github.com' } });
   page.on('pageerror', (error) => errors.push(error.message));
+  page.on('console', (message) => { if (message.type() === 'error') browserErrors.console.push(message.text()); });
+  page.on('requestfailed', (request) => browserErrors.requestfailed.push([request.url(), request.failure()?.errorText]));
+  page.on('response', (response) => { if (response.status() >= 400) browserErrors.http.push([response.url(), response.status()]); });
   await page.route((url) => url.origin === new URL(site.url).origin && url.pathname === '/app.js', async (route) => {
     const response = await route.fetch();
     const text = await response.text();
@@ -70,16 +75,20 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
   await page.route('**/api/github-auth/**', async (route) => {
     const request = route.request(), path = new URL(request.url()).pathname, body = request.postDataJSON();
     const match = path.match(/\/hosts\/([^/]+)/);
+    const machine = machineConfig?.machineGroups.find(({ machineGroupId }) => path.includes(`/machines/${machineGroupId}/`));
+    const targetHostId = match?.[1] || (path.endsWith('/login') ? machine?.loginHostId : machine?.representativeHostId);
     calls.push({ path, method: request.method(), body });
     let response = {}, status = 200;
     if (path.endsWith('/config')) response = { bindings, ...oauthStatus(), hosts: hosts.map((displayName, index) => {
       const hostId = `host-${index}`;
       const personalBindings = Object.values(profiles.get(hostId) || {})
         .filter((item) => item.status === 'authenticated').map(({ login, profileId }) => ({ repo: `${login}/*`, profileId }));
-      return { hostId, displayName, online: index !== 2, personalBindings,
+      const membership = machineConfig?.machineGroups.find((group) => group.hosts.some((host) => host.hostId === hostId));
+      return { hostId, displayName, machine: machineNames.get(hostId), online: index !== 2, personalBindings,
+        ...(membership ? { machineGroupId: membership.machineGroupId, deviceLoginClientId: oauthClientId } : {}),
         githubAuth: { cliAvailable: true, deviceLoginConfigured, supportsRemoteClientId: remote && index !== 1,
           profiles: Object.values(profiles.get(hostId) || {}) } };
-    }) };
+    }), ...machineConfig };
     else if (path.endsWith('/bindings')) { bindings = body.bindings; response = { bindings }; }
     else if (path.endsWith('/personal-binding')) {
       const item = profiles.get(match[1])?.[body.profileId];
@@ -93,21 +102,23 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
     }
     else if (path.endsWith('/oauth-client')) { oauthClientId = body.oauthClientId; response = oauthStatus(); }
     else if (path.endsWith('/cancel')) {
-      if (multiHost) hostStates.set(match[1], 'cancelled');
+      if (multiHost) hostStates.set(targetHostId, 'cancelled');
       else state = 'cancelled';
       status = cancelFailures > 0 ? 503 : 202;
       if (cancelFailures > 0) { cancelFailures--; response = { error: 'cancel_dispatch_failed' }; }
       else if (pendingCancellations > 0) { pendingCancellations--; response = { cancelDelivered: false }; }
-      else { busyResponse = null; response = { cancelRequested: true, cancelDelivered: true }; }
+      else { busyResponse = null; response = { cancelRequested: true, cancelDelivered: true,
+        ...(uncertainDispatch ? { awaitingHostCompletion: true } : {}) }; }
     }
     else if (request.method() === 'POST') {
       if (busyResponse) {
-        status = 409;
-        const payload = typeof busyResponse === 'function' ? await busyResponse(await page.evaluate(() => Date.now()), match[1], body) : busyResponse;
+        const payload = typeof busyResponse === 'function' ? await busyResponse(await page.evaluate(() => Date.now()), targetHostId, body) : busyResponse;
+        status = payload.error === 'dispatch_failed' ? 503 : 409;
+        uncertainDispatch = status === 503;
         if (payload.activeOperation?.operationId && !operations.has(payload.activeOperation.operationId)) {
           operations.set(payload.activeOperation.operationId, {
             operationId: payload.activeOperation.operationId,
-            hostId: match[1],
+            hostId: targetHostId,
             profileId: body.profileId,
             action: payload.activeOperation.action || body.action || 'login',
           });
@@ -116,7 +127,8 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
       } else {
         status = failure ? 503 : 202;
         const operationId = `12345678-1234-1234-1234-${String(operations.size + 1).padStart(12, '0')}`;
-        operations.set(operationId, { operationId, hostId: match[1], profileId: body.profileId, action: body.action || 'login' });
+        operations.set(operationId, { operationId, hostId: targetHostId, profileId: body.profileId, action: body.action || 'login',
+          ...(machine ? { machineGroupId: machine.machineGroupId, representativeHostId: targetHostId } : {}) });
         response = failure ? { error: 'dispatch_failed' }
           : { operationId, expiresAt: new Date(await page.evaluate(() => Date.now()) + expiryMs).toISOString() };
       }
@@ -139,7 +151,10 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
   page.setDefaultTimeout(10000);
   await page.evaluate(renderLocalState, 'idle');
   await page.evaluate(() => { window.uxFixture.state.member.role = 'owner'; });
-  return { page, calls, errors, site, setState: (value, hostId) => { if (hostId) hostStates.set(hostId, value); else state = value; },
+  return { page, calls, errors, browserErrors, site, setState: (value, hostId) => { if (hostId) hostStates.set(hostId, value); else state = value; },
+    setProfile: (value, hostId = 'host-0') => { profiles.set(hostId, { [profileId]: { profileId, host: 'github.com', ...value } }); },
+    setMachineName: (hostId, value) => { machineNames.set(hostId, value); },
+    setMachineConfig: (value) => { machineConfig = value; },
     setDeviceLoginConfigured: (value) => { deviceLoginConfigured = value; },
     setOauthClientId: (value) => { oauthClientId = value; },
     setUri: (value) => { verificationUri = value; }, setExpiry: (value) => { expiryMs = value; },
@@ -150,6 +165,255 @@ async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, 
     fail: () => { failure = true; },
     close: async () => { await context.close(); assert.deepEqual(errors, []); } };
 }
+
+test('one auth card per machine, legacy card fallback, and advisory OAuth warnings at the exact Rule #1 threshold', async () => {
+  await Promise.all([360, 390, 1280].map(async (width) => {
+    const f = await fixture(width, PROFILE_ID, true), { page } = f;
+    try {
+      const now = Date.now();
+      await page.clock.setFixedTime(now);
+      const clientId = 'Iv1.exampleApp', machineGroupId = `mg_${'4'.repeat(32)}`;
+      const group = { machineGroupId, hosts: [{ hostId: 'host-0' }, { hostId: 'host-1' }],
+        representativeHostId: 'host-0', loginHostId: 'host-1', profiles: [{ profileId: PROFILE_ID, status: 'partial_mismatch' }] };
+      const prior = new Date(now - 60000).toISOString();
+      const latest = new Date(now - 20000).toISOString();
+      f.setOauthClientId(clientId);
+      f.setProfile({ status: 'authenticated', login: LOGIN, tokenFingerprint: 'abc123ab' }, 'host-1');
+      f.setMachineConfig({ machineGroups: [group], oauthSlotSummary: { limit: 10, unknownMachineCount: 1, clients: [{
+        clientId, machineCount: 8, atRisk: true, lastLoginCompletedAt: latest, recentLogins: [
+          { machineGroupId, completedAt: latest }, { hostId: 'a-different-machine', completedAt: prior },
+        ],
+      }] } });
+      await page.evaluate(() => document.getElementById('devices-btn').click());
+      await page.locator('#tab-btn-agents').click();
+      const panel = page.locator('#github-auth-panel'), cards = panel.locator('.azure-host');
+      await panel.getByText('已授权 8 / 10 台物理机', { exact: false }).waitFor();
+      assert.equal(await cards.count(), 2);
+      const card = cards.first();
+      await card.getByRole('heading', { name: '机器组 (2 个 Agent)' }).waitFor();
+      await card.getByText('同机节点状态不一致').waitFor();
+      await card.getByRole('list', { name: 'Agent' }).getByText('Home DSH', { exact: true }).waitFor();
+      await card.getByText('fp:abc123ab').waitFor();
+      assert.equal(await card.getByRole('button', { name: '刷新', exact: true }).count(), 1);
+      assert.equal(await card.getByRole('button', { name: '退出登录', exact: true }).count(), 1);
+      assert.equal(await card.evaluate((el) => el.scrollWidth <= el.clientWidth), true, `${width}px auth card overflow`);
+      await panel.getByText(/接近 GitHub OAuth 的 10 令牌上限/).waitFor();
+      assert.match(await cards.last().innerText(), /HOST-2/);
+
+      const add = card.getByRole('button', { name: '+ 添加账号' });
+      const dialog = page.getByRole('dialog', { name: 'GitHub 远程认证' });
+      const warning = dialog.getByText(/已超过 60 秒/);
+      await add.click();
+      assert.equal(await warning.count(), 0, 'exactly 60 seconds is outside the warning condition');
+      await dialog.getByRole('button', { name: '关闭' }).click();
+      await page.clock.setFixedTime(now + 1);
+      await add.click();
+      await warning.waitFor();
+      await dialog.getByLabel('账号 profile').fill(PROFILE_ID);
+      await dialog.getByRole('button', { name: '开始设备码登录' }).click();
+      await dialog.getByText('EFGH-5678', { exact: true }).waitFor();
+      const login = f.calls.filter(({ path }) => path.endsWith('/login'));
+      assert.deepEqual(login.map(({ path }) => path), [`/api/github-auth/machines/${machineGroupId}/login`]);
+      await dialog.getByRole('button', { name: '取消', exact: true }).click();
+      await dialog.getByText('已取消', { exact: true }).waitFor();
+      assert.ok(f.calls.some(({ path }) => path.startsWith(`/api/github-auth/machines/${machineGroupId}/operations/`) && path.endsWith('/cancel')));
+    } finally { await f.close(); }
+  }));
+});
+
+test('machine title survives representative rotation and agents share token pills with recoveries in the log', async () => {
+  await Promise.all([360, 390, 1280].map(async (width) => {
+    const f = await fixture(width, PROFILE_ID, true), { page } = f;
+    try {
+      const now = await page.evaluate(() => Date.now());
+      const ts = new Date(now - 60000).toISOString();
+      const token = { status: 'authenticated', login: LOGIN, checkedAt: ts, tokenFingerprint: 'abc123ab',
+        tokenExpiresAt: new Date(now + 25 * 60000).toISOString(), lastRefreshedAt: ts };
+      f.setProfile({ ...token, consecutiveFailures: 0, lastFailureReason: 'github_etimedout', lastHttpStatus: 503,
+        recentEvents: [{ ts, event: 'probe_error', reason: 'github_etimedout', httpStatus: 503 }] });
+      f.setProfile(token, 'host-1');
+      const machineGroupId = `mg_${'2'.repeat(32)}`;
+      const group = { machineGroupId, machineName: 'home-tower', hosts: [{ hostId: 'host-0' }, { hostId: 'host-1' }],
+        representativeHostId: 'host-0', loginHostId: 'host-0', profiles: [{ profileId: PROFILE_ID, status: 'authorized' }] };
+      f.setMachineConfig({ machineGroups: [group] });
+      await page.evaluate(() => document.getElementById('devices-btn').click());
+      await page.locator('#tab-btn-agents').click();
+      const panel = page.locator('#github-auth-panel');
+      const card = panel.getByRole('region', { name: 'home-tower' });
+      const title = card.getByRole('heading', { name: 'home-tower', exact: true });
+      await title.waitFor();
+      assert.match(await title.getAttribute('title'), /home-tower.*Dev PC.*Home DSH/s);
+      await card.getByText('在线 · 2 个 Agent · GitHub CLI 可用', { exact: true }).waitFor();
+      assert.equal(await card.getByText(/同机节点：/).count(), 0);
+      const account = card.locator('.azure-profile');
+      await account.getByRole('heading', { name: PROFILE_ID, exact: true }).waitFor();
+      await account.getByText(SIGNED_IN, { exact: true }).waitFor();
+      const add = card.getByRole('button', { name: '+ 添加账号' });
+      assert.equal(await add.getAttribute('aria-describedby'), await title.getAttribute('id'));
+      const agents = account.getByRole('list', { name: 'Agent' });
+      const copilot = agents.getByRole('listitem').filter({ hasText: 'Dev PC' });
+      const dsh = agents.getByRole('listitem').filter({ hasText: 'Home DSH' });
+      await copilot.getByText('host-0', { exact: true }).waitFor();
+      await dsh.getByText('host-1', { exact: true }).waitFor();
+      assert.equal(await agents.getByText('已同步', { exact: true }).count(), 2);
+      for (const pill of ['25 分钟后过期', /^刷新于 /, 'fp:abc123ab']) {
+        assert.equal(await account.getByText(pill, { exact: true }).count(), 1);
+        assert.equal(await agents.getByText(pill, { exact: true }).count(), 0);
+      }
+      assert.equal(await account.getByText(/最近异常/).count(), 0);
+      assert.equal(await account.getByText('HTTP 503', { exact: true }).count(), 0);
+      const timeline = copilot.locator('details');
+      assert.equal(await timeline.locator('ol').isVisible(), false);
+      const screenshots = process.env.GITHUB_SCREENSHOT_DIR;
+      if (screenshots) await card.screenshot({ path: path.join(screenshots, `auth-${width}-collapsed.png`) });
+      await timeline.locator('summary').click();
+      await timeline.getByText(/探测异常 · 请求超时 · HTTP 503/).waitFor();
+      if (screenshots) await card.screenshot({ path: path.join(screenshots, `auth-${width}-expanded.png`) });
+
+      group.representativeHostId = group.loginHostId = 'host-1';
+      f.setProfile({ ...token, tokenExpiresAt: new Date(now + 10 * 60000).toISOString() }, 'host-1');
+      await panel.getByRole('button', { name: '刷新视图' }).click();
+      await dsh.getByText('状态不一致', { exact: true }).waitFor();
+      await dsh.getByText('10 分钟后过期', { exact: true }).waitFor();
+      assert.equal(await copilot.getByText('fp:abc123ab', { exact: true }).count(), 0);
+      assert.equal(await timeline.locator('ol').isVisible(), true);
+      await title.waitFor();
+      for (const box of [card, account, agents]) {
+        assert.equal(await box.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), true, `${width}px auth overflow`);
+      }
+      await add.click();
+      const dialog = page.getByRole('dialog', { name: 'GitHub 远程认证' });
+      await dialog.getByText('home-tower', { exact: true }).waitFor();
+      await dialog.getByRole('button', { name: '关闭' }).click();
+      assert.deepEqual(f.browserErrors, { console: [], requestfailed: [], http: [] });
+    } finally { await f.close(); }
+  }));
+});
+
+test('grouped chat, settings and an open dialog explain unavailable login without enabling it', async () => {
+  const f = await fixture(390, PROFILE_ID, true), { page } = f;
+  const machineGroupId = `mg_${'8'.repeat(32)}`;
+  const setConfig = ({ loginHostId = null, online = true, client = false, ...githubAuth } = {}) => {
+    const hosts = ['host-0', 'host-1'].map((hostId) => ({ hostId, machineGroupId, online, githubAuth }));
+    f.setMachineConfig({ hosts, machineGroups: [{ machineGroupId, hosts, representativeHostId: null, loginHostId, profiles: [] }],
+      hubDeviceLoginConfigured: client });
+  };
+  try {
+    setConfig({ loginHostId: 'host-1', deviceLoginConfigured: true });
+    await page.evaluate((event) => window.uxFixture.handleHubEvent(event), required);
+    await page.evaluate(() => document.getElementById('devices-btn').click());
+    await page.locator('#tab-btn-agents').click();
+    const panel = page.locator('#github-auth-panel'), chat = page.locator('#messages .github-auth-card');
+    const login = chat.getByRole('button', { name: '登录 GitHub' });
+    const add = panel.getByRole('button', { name: '+ 添加账号' });
+    await add.click();
+    const dialog = page.getByRole('dialog', { name: 'GitHub 远程认证' });
+    const submit = dialog.getByRole('button', { name: '开始设备码登录' });
+    for (const [config, hint] of [
+      [{}, /请先在 GitHub 多账号治理中配置/],
+      [{ client: true }, /等待适配器热更新/],
+      [{ client: true, deviceLoginConfigured: true }, /暂无可用的登录节点/],
+      [{ client: true, cliUpgradeRequired: true, cliVersion: '2.71.2' }, /宿主机 GitHub CLI 版本过旧.*2\.71\.2/],
+      [{ online: false }, /宿主离线，恢复在线后可重试/],
+    ]) {
+      setConfig(config);
+      await panel.getByRole('button', { name: '刷新视图' }).evaluate((el) => el.click());
+      await dialog.getByText(hint).waitFor();
+      await chat.getByText(hint).waitFor({ state: 'attached' });
+      await panel.getByText(hint).waitFor({ state: 'attached' });
+      assert.equal(await submit.isDisabled(), true);
+      assert.equal(await login.isDisabled(), true);
+      assert.equal(await add.isDisabled(), true);
+    }
+    assert.equal(f.calls.filter(({ path }) => path.endsWith('/login')).length, 0);
+  } finally { await f.close(); }
+});
+
+test('group auth_required overrides offline login evidence while preserving its diagnostic history', async () => {
+  const f = await fixture(390, PROFILE_ID, true), { page } = f;
+  try {
+    const machineGroupId = `mg_${'9'.repeat(32)}`;
+    f.setProfile({ status: 'authenticated', login: LOGIN, recentEvents: [{
+      event: 'login_succeeded', ts: new Date().toISOString(),
+    }] }, 'host-2');
+    f.setMachineConfig({ machineGroups: [{ machineGroupId, hosts: [{ hostId: 'host-1' }, { hostId: 'host-2' }],
+      representativeHostId: 'host-1', loginHostId: 'host-1', profiles: [{ profileId: PROFILE_ID, status: 'auth_required' }] }] });
+    await page.evaluate(() => document.getElementById('devices-btn').click());
+    await page.locator('#tab-btn-agents').click();
+    const row = page.locator('#github-auth-panel .azure-host').first().locator('.azure-profile');
+    const status = row.locator(':scope > .auth-profile-info .auth-status').first();
+    await status.waitFor();
+    assert.equal(await status.textContent(), '未登录');
+    assert.equal(await status.getAttribute('data-state'), null);
+    await row.getByText('离线（历史状态）', { exact: true }).waitFor();
+    await row.getByRole('list', { name: 'Agent' }).getByText('Home DSH', { exact: true }).waitFor();
+    await row.locator('details > summary').click();
+    await row.getByText('已保存登录凭据', { exact: true }).waitFor();
+    await row.getByRole('button', { name: '登录', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'GitHub 远程认证' });
+    await dialog.getByText('EFGH-5678', { exact: true }).waitFor();
+    const login = f.calls.find(({ path }) => path.endsWith('/login'));
+    assert.deepEqual(login.body, { profileId: PROFILE_ID });
+  } finally { await f.close(); }
+});
+
+test('an uncertain start exposes cancellation immediately without another login request', async () => {
+  const f = await fixture(390, PROFILE_ID, true), { page } = f;
+  try {
+    const machineGroupId = `mg_${'7'.repeat(32)}`;
+    f.setMachineConfig({ machineGroups: [{ machineGroupId, hosts: [{ hostId: 'host-0' }, { hostId: 'host-1' }],
+      representativeHostId: 'host-0', loginHostId: 'host-0', profiles: [] }] });
+    f.setBusy((now) => ({ error: 'dispatch_failed', activeOperation: {
+      operationId: '12345678-1234-1234-1234-000000000022', expiresAt: new Date(now + 60000).toISOString(),
+      action: 'login', status: 'pending', representativeHostId: 'host-0',
+    } }));
+    await page.evaluate((event) => window.uxFixture.handleHubEvent(event), required);
+    const chat = page.locator('#messages .github-auth-card');
+    await chat.getByRole('button', { name: '登录 GitHub' }).click();
+    await chat.getByText(/无法确认认证请求是否送达/).waitFor();
+    await chat.getByRole('button', { name: '取消原操作' }).click();
+    await chat.getByText(/待宿主确认后可重试/).waitFor();
+    assert.equal(f.calls.filter(({ path }) => path.endsWith('/login')).length, 1);
+    assert.equal(f.calls.filter(({ path }) => path.endsWith('/cancel')).length, 1);
+  } finally { await f.close(); }
+});
+
+test('GitHub settings show per-profile lifecycle pills and an expandable 401 timeline without overflow', async () => {
+  await Promise.all([360, 390, 1280].map(async (width) => {
+    const f = await fixture(width, PROFILE_ID, true), { page } = f;
+    try {
+      const now = await page.evaluate(() => Date.now());
+      const ts = new Date(now - 1000).toISOString();
+      f.setMachineName('host-0', 'dev-workstation');
+      f.setProfile({ status: 'auth_required', tokenExpiresAt: new Date(now + 25 * 60000).toISOString(),
+        lastRefreshedAt: ts, lastFailureReason: 'github_unauthorized', lastHttpStatus: 401,
+        tokenFingerprint: 'abc123ab', consecutiveFailures: 2,
+        recentEvents: [
+          { ts, event: 'refresh_succeeded', tokenFingerprint: 'abc123ab', hostId: 'host-0' },
+          { ts, event: 'probe_transition', status: 'auth_required', reason: 'github_unauthorized',
+            httpStatus: 401, tokenFingerprint: 'abc123ab', hostId: 'sibling-host-with-a-long-label' },
+        ] });
+      await page.evaluate(() => document.getElementById('devices-btn').click());
+      await page.locator('#tab-btn-agents').click();
+      const card = page.locator('#github-auth-panel').getByRole('region', { name: 'dev-workstation' });
+      await card.getByRole('heading', { name: 'dev-workstation' }).waitFor();
+      const row = card.locator('.azure-profile');
+      await row.getByText('25 分钟后过期', { exact: true }).waitFor();
+      await row.getByText(/刷新于/).waitFor();
+      await row.getByText('最近异常：凭据被拒绝', { exact: true }).waitFor();
+      await row.getByText('连续异常 2 次', { exact: true }).waitFor();
+      const timeline = row.locator('details');
+      assert.equal(await timeline.locator('ol').isVisible(), false);
+      await timeline.locator('summary').click();
+      const latest = timeline.locator('li').first();
+      assert.match(await latest.innerText(), /状态变化.*未登录.*凭据被拒绝.*HTTP 401.*fp:abc123ab.*sibling-host/);
+      assert.equal(await latest.locator('time').getAttribute('datetime'), ts);
+      assert.match(await timeline.locator('li').last().innerText(), /已刷新令牌/);
+      assert.equal(await row.evaluate((el) => el.scrollWidth <= el.clientWidth), true, `${width}px auth diagnostics overflow`);
+      assert.ok(await timeline.locator('summary').evaluate((el) => el.getBoundingClientRect().height >= 36));
+    } finally { await f.close(); }
+  }));
+});
 
 test('global Client ID settings refresh both login surfaces and keep legacy/offline nodes disabled', async () => {
   await Promise.all([360, 390, 1280].map(async (width) => {
@@ -172,6 +436,8 @@ test('global Client ID settings refresh both login surfaces and keep legacy/offl
         assert.equal(f.calls.filter(({ path }) => path.endsWith('/oauth-client')).length, 0);
         await field.fill('Ov23liExample');
         await save.click();
+        // The badge updates before the settings reload refreshes both login surfaces.
+        await panel.getByText('Client ID 已保存', { exact: true }).waitFor();
         await panel.getByText('已配置 · 网页设置', { exact: true }).waitFor();
         assert.equal(await chatLogin.isEnabled(), true);
         assert.equal(await add.nth(0).isEnabled(), true);
@@ -187,6 +453,7 @@ test('global Client ID settings refresh both login surfaces and keep legacy/offl
         });
         assert.equal(visibleOverflow, false, `${width}px global settings`);
         await panel.getByRole('button', { name: '清除 Client ID' }).click();
+        await panel.getByText('已清除网页保存的 Client ID', { exact: true }).waitFor();
         await panel.getByText('未配置', { exact: true }).waitFor();
         assert.equal(await chatLogin.isDisabled(), true);
         assert.equal(await add.nth(0).isDisabled(), true);
@@ -443,7 +710,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       await dev.getByRole('button', { name: '退出登录', exact: true }).click();
       await dialog.getByText('操作成功', { exact: true }).waitFor();
       await dialog.getByRole('button', { name: '关闭' }).click();
-      await dev.getByText('未登录', { exact: true }).waitFor();
+      await dev.locator('.azure-profile > .auth-profile-info').getByText('未登录', { exact: true }).waitFor();
       await home.getByText(SIGNED_IN, { exact: true }).waitFor();
       assert.deepEqual(f.calls.filter((call) => call.path.endsWith('/action')).map((call) => call.body),
         [{ profileId: PROFILE_ID, action: 'refresh' }, { profileId: PROFILE_ID, action: 'logout' }]);
@@ -597,7 +864,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
             };
           }, theme);
           assert.deepEqual(metrics, { overflow: false, centered: true, cards: true, layered: true, buttons: true, lowContrast: [],
-            badges: [['未配置', '在线', '未登录'], ['在线', '已登录', '未登录', '离线']], columns: [2, 2] }, `${theme}/${width}`);
+            badges: [['未配置', '未登录', '未登录'], ['在线', '已登录', '未登录', '离线']], columns: [2, 2] }, `${theme}/${width}`);
           if (process.env.GITHUB_SCREENSHOT_DIR) {
             await fs.mkdir(process.env.GITHUB_SCREENSHOT_DIR, { recursive: true });
             await page.screenshot({ path: path.join(process.env.GITHUB_SCREENSHOT_DIR, `github-settings-${theme}-${width}.png`) });
@@ -819,7 +1086,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
   for (const status of ['authenticated', 'auth_required']) {
     test(`restored GitHub probe errors reconcile to ${status} without a host action`, async () => {
       const f = await fixture(390), { page } = f;
-      const releaseConfig = Promise.withResolvers();
+      const releaseConfig = deferred();
       try {
         const ts = '2026-12-10T10:00:00.000Z';
         const snapshot = { ...required, ts, payload: { ...required.payload, status: 'error',
@@ -855,7 +1122,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
 
   test('chat refresh probes the matching online profile and waits for fresh inventory before showing login', async () => {
     const f = await fixture(360), { page } = f;
-    const releaseResult = Promise.withResolvers();
+    const releaseResult = deferred();
     try {
       const ts = '2026-12-10T10:00:00.000Z';
       let recovered = false, polls = 0;
@@ -1189,7 +1456,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await page.locator('#tab-btn-agents').click();
         const panel = page.locator('#github-auth-panel');
         const hostCard = panel.locator('.azure-host').first();
-        await hostCard.getByText('GitHub CLI 版本过旧 (2.71.2)，需升级', { exact: true }).waitFor();
+        await hostCard.getByText('在线 · 1 个 Agent · GitHub CLI 版本过旧 (2.71.2)，需升级', { exact: true }).waitFor();
         await hostCard.getByText('需升级 gh', { exact: true }).waitFor();
         await hostCard.getByText(/winget upgrade --id GitHub\.cli -e/).waitFor();
         await hostCard.getByRole('button', { name: '刷新', exact: true }).click();
@@ -1255,9 +1522,9 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       await page.locator('#tab-btn-agents').click();
       const panel = page.locator('#github-auth-panel');
       const hostCard = panel.locator('.azure-host').first();
-      await hostCard.getByText('GitHub CLI 可用 · 最近一次探测超时', { exact: true }).waitFor();
+      await hostCard.getByText('在线 · 1 个 Agent · GitHub CLI 可用 · 最近一次探测超时', { exact: true }).waitFor();
       await hostCard.getByText(/宿主机 GitHub 状态探测超时（可能当前负载较高），本地凭据未丢失/).waitFor();
-      await hostCard.getByText('探测超时', { exact: true }).waitFor();
+      await hostCard.getByRole('list', { name: 'Agent' }).getByText('探测超时', { exact: true }).waitFor();
       assert.equal(await hostCard.getByText('GitHub CLI 不可用').count(), 0);
 
       // Trigger a failed login so the failure notice appears
@@ -1314,7 +1581,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
     const target = { sessionId: 'chat', profileId: PROFILE_ID, repo: PROJECT_REPO };
     const report = () => handleGithubStatus(hostRequest({ ...target, status: 'auth_required' }));
     const ownerHeaders = new Map([['cookie', `hub_session=${signSessionToken('owner', process.env)}`]]);
-    const pendingPoll = Promise.withResolvers(), releasePoll = Promise.withResolvers();
+    const pendingPoll = deferred(), releasePoll = deferred();
     const f = await fixture(390), { page } = f;
     let operationId;
     try {
@@ -1402,6 +1669,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         const config = page.waitForResponse((response) => response.url().endsWith('/api/github-auth/config'));
         await refresh.click();
         await config;
+        await refresh.and(page.locator('button:enabled')).waitFor();
         assert.equal(await card.evaluate((element) => {
           const bounds = element.getBoundingClientRect();
           return document.documentElement.scrollWidth <= innerWidth && [...element.querySelectorAll('button')].every((button) => {
@@ -1751,7 +2019,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       });
       const status = page.locator('#messages [data-live-stream-status]');
       await status.getByText('排队中', { exact: true }).waitFor();
-      await page.locator('#messages .live-progress-current').getByText('排队中（等待宿主机空余执行名额）…', { exact: true }).waitFor();
+      await status.locator('[data-live-queue-reason]').getByText('排队中（等待宿主机空余执行名额）…', { exact: true }).waitFor();
+      assert.equal(await page.locator('#messages .live-process-card').count(), 0, 'a queue status is not a tool group');
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
       assert.deepEqual(f.errors, []);
     } finally { await f.close(); }

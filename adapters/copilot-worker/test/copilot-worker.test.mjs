@@ -327,6 +327,7 @@ test('runner native context resumes after restart and fences older queued envelo
   let journalReads = 0;
   let compactionStartedAt;
   let resumeSendCount;
+  const warnings = [];
   class Client {
     async start() {}
     async stop() {}
@@ -355,7 +356,9 @@ test('runner native context resumes after restart and fences older queued envelo
               if (metadataReads === 2) return { contextInfo: { compactionThreshold: 0, promptTokenLimit: 100_000 } };
             }
             return { contextInfo: outcome === 'unknown' ? null : {
-              compactionThreshold: outcome === 'ignored-config' ? 80_000 : 81_000,
+              compactionThreshold: {
+                'ignored-config': 80_000, 'rounded-low': 80_640, 'rounded-high': 81_380, 'nearer-default': 80_499,
+              }[outcome] ?? 81_000,
               promptTokenLimit: 100_000,
             } };
           } },
@@ -407,7 +410,22 @@ test('runner native context resumes after restart and fences older queued envelo
           if (outcome === 'resume-converges') assert.ok(Date.now() >= compactionStartedAt + 3000);
           sent++;
           assert.equal(attachments[0].displayName, 'evidence.txt');
-          if (outcome === 'compaction-failed') this.emit({ type: 'session.compaction_complete', data: { success: false } });
+          if (['compaction-progress', 'compaction-failed', 'compaction-summary'].includes(outcome)) {
+            this.emit({ type: 'session.compaction_complete', agentId: 'child', data: { success: true } });
+            this.emit({ type: 'session.compaction_complete', checkpoint: true, data: { success: true } });
+            this.emit({ type: 'session.compaction_start', data: { compactionAttemptId: 'progress' } });
+            this.emit({ type: 'session.compaction_complete', data: {
+              compactionAttemptId: 'progress', success: outcome !== 'compaction-failed',
+            } });
+          }
+          if (outcome === 'compaction-summary') {
+            this.emit({ type: 'session.compaction_complete', data: { success: true, preCompactionTokens: 2000, messagesRemoved: 12 } });
+            this.emit({ type: 'session.compaction_complete', data: {
+              success: true, preCompactionTokens: 120000, postCompactionTokens: 38000, tokensRemoved: '82000',
+              messagesRemoved: 1.5, compactionSummary: 'private SDK text',
+            } });
+            this.emit({ type: 'session.compaction_complete', data: { success: false, error: 'private error text' } });
+          }
           if (['compaction-pending', 'closeout-converges', 'anonymous-completion', 'anonymous-stale'].includes(outcome)) {
             compactionStartedAt = Date.now();
           }
@@ -424,6 +442,7 @@ test('runner native context resumes after restart and fences older queued envelo
   }
   const makeRunner = () => createCopilotRunner({
     engine: 'sdk', copilotBin: 'runtime-for-sdk-test', sessionMapPath,
+    logger: { ...console, warn: (...args) => warnings.push(args.join(' ')) },
     sdkLoader: async () => {
       if (outcome === 'unavailable') throw new Error('SDK unavailable');
       return { CopilotClient: Client };
@@ -437,7 +456,9 @@ test('runner native context resumes after restart and fences older queued envelo
   assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
   assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
   outcome = 'transient';
-  assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
+  const resumedWithoutTurnCompaction = await makeRunner().runTurn(turn);
+  assert.equal(resumedWithoutTurnCompaction.nativeContext, true);
+  assert.equal(resumedWithoutTurnCompaction.nativeCompaction, undefined);
   outcome = 'ok';
   assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
   outcome = 'disconnect';
@@ -470,6 +491,41 @@ test('runner native context resumes after restart and fences older queued envelo
   assert.equal(initialized, 1);
   assert.equal(sent, 8);
 
+  await t.test('verifies rounded thresholds without accepting the disabled default', async () => {
+    for (outcome of ['rounded-low', 'rounded-high']) {
+      const input = { ...resumed, sessionId: outcome };
+      assert.equal((await makeRunner().runTurn(input)).nativeContext, true);
+      assert.equal((await makeRunner().runTurn({ ...turn, sessionId: outcome })).nativeContext, true);
+    }
+    outcome = 'nearer-default';
+    const input = { ...resumed, sessionId: outcome };
+    assert.equal((await makeRunner().runTurn(input)).nativeContext, undefined);
+    await assert.rejects(makeRunner().runTurn(input), /needs a context checkpoint/);
+    assert.ok(warnings.some((warning) => /threshold_mismatch.*observed=80000.*expected=81000.*promptTokenLimit=100000/.test(warning)));
+  });
+  await t.test('relays only live primary SDK compaction progress and outcome', async () => {
+    for (outcome of ['compaction-progress', 'compaction-failed']) {
+      const progress = [];
+      const result = await makeRunner().runTurn({
+        ...resumed, sessionId: `relay-${outcome}`,
+        onTool: (text) => progress.push(text), onActivity: () => progress.push('activity'),
+      });
+      const started = '正在原生压缩上下文…';
+      const completed = outcome === 'compaction-progress' ? '原生上下文压缩完成，继续处理…' : '原生上下文压缩异常，将重建会话检查点…';
+      assert.deepEqual(progress.filter((text) => text.includes('原生')), [started, completed]);
+      const startIndex = progress.indexOf(started);
+      assert.deepEqual(progress.slice(startIndex - 1, startIndex + 3), ['activity', started, 'activity', completed]);
+      assert.equal(result.nativeContext, outcome === 'compaction-progress' ? true : undefined);
+      assert.deepEqual(result.nativeCompaction, outcome === 'compaction-progress' ? { count: 1 } : { failedCount: 1 });
+    }
+  });
+  await t.test('summarizes only live completions and the latest successful event measurements', async () => {
+    outcome = 'compaction-summary';
+    const result = await makeRunner().runTurn({ ...turn, sessionId: outcome });
+    assert.deepEqual(result.nativeCompaction, { count: 3, failedCount: 1, preCompactionTokens: 120000, postCompactionTokens: 38000 });
+    assert.equal(result.nativeContext, undefined, 'a real failure still requires the existing checkpoint fallback');
+  });
+
   const now = Date.now();
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
   t.mock.method(performance, 'now', () => Date.now() - now);
@@ -486,7 +542,9 @@ test('runner native context resumes after restart and fences older queued envelo
   await t.test('closeout attests a journal completion after three seconds', async () => {
     outcome = 'closeout-converges';
     journalReads = 0;
-    assert.equal((await runWithClock(4000)).nativeContext, true);
+    const journalOnly = await runWithClock(4000);
+    assert.equal(journalOnly.nativeContext, true);
+    assert.equal(journalOnly.nativeCompaction, undefined);
     outcome = 'ok';
     assert.equal((await makeRunner().runTurn({ ...turn, sessionId: 'closeout-converges' })).nativeContext, true);
   });
@@ -719,7 +777,8 @@ test('runner (SDK -> ACP fallback): streams ACP chunks and relays interactive pe
         } else if (msg.id === 99 && msg.result) {
           assert.equal(msg.result.outcome.optionId, 'opt-allow');
           for (const update of [
-            { sessionUpdate: 'tool_call', toolCallId: 'read-1', status: 'pending', kind: 'read' },
+            { sessionUpdate: 'tool_call', toolCallId: 'read-1', status: 'pending', kind: 'read',
+              rawInput: { path: 'PRIVATE_ACP_INPUT' } },
             { sessionUpdate: 'tool_call_update', toolCallId: 'read-1', status: 'failed',
               rawOutput: { statusCode: 404, message: 'PRIVATE_ACP_OUTPUT' } },
             { sessionUpdate: 'tool_call', toolCallId: 'think-1', status: 'pending', kind: 'other' },
@@ -773,8 +832,11 @@ test('runner (SDK -> ACP fallback): streams ACP chunks and relays interactive pe
     ['think-1', 'finish', 'report_intent'],
   ]);
   assert.equal(lifecycle[1].errorKind, 'not_found');
+  assert.match(lifecycle[0].runaway?.argsHash ?? '', /^[0-9a-f]{64}$/);
+  assert.match(lifecycle[1].runaway?.outcomeHash ?? '', /^[0-9a-f]{64}$/);
+  assert.equal(lifecycle[1].runaway.outcomeKind, 'error');
   assert.ok(lifecycle[1].at >= lifecycle[0].at);
-  assert.doesNotMatch(JSON.stringify(lifecycle), /PRIVATE_ACP_OUTPUT/);
+  assert.doesNotMatch(JSON.stringify(lifecycle), /PRIVATE_ACP_(?:INPUT|OUTPUT)/);
   assert.deepEqual(
     buildAcpPermissionResponse([{ optionId: 'r1', kind: 'reject_once' }], 'rejected'),
     { outcome: { outcome: 'selected', optionId: 'r1' } },
@@ -1026,6 +1088,66 @@ test('SDK warmup resolving while initial heartbeat is in-flight queues an immedi
 
   assert.equal(heartbeats.length, 2);
   assert.equal(heartbeats[1].controlPlane.sdkAvailable, true);
+});
+
+test('first quota and auth-refresh quota are sent without waiting for the heartbeat interval', { timeout: 5000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-quota-heartbeat-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.mock.method(WebAgentHubBridge.prototype, 'start', function () { return this.sendHeartbeat(); });
+  const heartbeats = [];
+  const probes = [];
+  const quota = (remainingPercentage) => ({ quotaSnapshots: { chat: { remainingPercentage } } });
+  let holdNextHeartbeat = false;
+  let releaseHeartbeat;
+  const bridge = createCopilotHubBridge({
+    NODE_ENV: 'production',
+    COPILOT_HUB_URL: 'https://hub.example',
+    COPILOT_HUB_HOST_TOKEN: 'test-token',
+    COPILOT_HUB_WORKSPACES_ROOT: root,
+  }, {
+    getWorkspaceTree: () => [],
+    getToolchains: () => null,
+    getMcpServers: () => [],
+    logger: { log() {}, warn() {}, error() {} },
+    sdkLoader: async () => ({
+      CopilotClient: class {
+        async start() {}
+        async stop() {}
+        rpc = { account: { getQuota: () => new Promise((resolve) => probes.push(resolve)) } };
+      },
+    }),
+    fetchImpl: async (url, opts) => {
+      heartbeats.push(JSON.parse(opts.body));
+      if (holdNextHeartbeat) {
+        holdNextHeartbeat = false;
+        await new Promise((resolve) => { releaseHeartbeat = resolve; });
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  t.after(() => bridge.stop());
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  await bridge.start();
+  await flush();
+  assert.equal(heartbeats.at(-1).controlPlane.sdkAvailable, true);
+  assert.equal(heartbeats.at(-1).copilotQuota, null);
+  const initialCount = heartbeats.length;
+  probes[0](quota(95));
+  await flush();
+  assert.equal(heartbeats.length, initialCount + 1);
+  assert.deepEqual(heartbeats.at(-1).copilotQuota.quotaSnapshots, quota(95).quotaSnapshots);
+
+  await bridge.runner.invalidateAuthCache();
+  holdNextHeartbeat = true;
+  const inFlight = bridge.sendHeartbeat();
+  await flush();
+  assert.equal(heartbeats.at(-1).copilotQuota, null);
+  probes[1](quota(72));
+  await flush();
+  assert.equal(heartbeats.at(-1).copilotQuota, null, 'do not overlap the current heartbeat');
+  releaseHeartbeat();
+  await inFlight;
+  assert.deepEqual(heartbeats.at(-1).copilotQuota.quotaSnapshots, quota(72).quotaSnapshots);
   assert.equal(heartbeats[1].controlPlane.readonlyCapable, true);
 });
 
@@ -1545,12 +1667,13 @@ test('Copilot tool lifecycle uses the call identity, not the SDK journal event i
     data: { toolCallId: 'read-1', success: false, result: { content: [{ text: 'HTTP 403: private' }] } } }, state, callbacks);
   processCopilotJsonlEvent({ type: 'tool.execution_start', id: 'old-event', toolName: 'read' }, state, callbacks);
   processCopilotJsonlEvent({ type: 'tool.execution_start', data: { id: 'ambiguous', toolName: 'read' } }, state, callbacks);
-  assert.deepEqual(lifecycles, [
+  assert.deepEqual(lifecycles.map(({ runaway, ...lifecycle }) => lifecycle), [
     { id: 'read-1', phase: 'start', name: 'read', at },
     { id: 'read-1', phase: 'finish', name: 'read', at, success: false, errorKind: 'auth_or_permission' },
     { id: '', phase: 'start', name: 'read', at: undefined },
     { id: '', phase: 'start', name: 'read', at: undefined },
   ]);
+  assert.doesNotMatch(JSON.stringify(lifecycles), /private/);
 });
 
 test('processCopilotJsonlEvent & readCopilotSessionModel: extract selectedModel, newModel, and model while isolating subagents', () => {
@@ -2022,6 +2145,16 @@ test('Copilot history hides work-tool progress and only falls back at a turn bou
   assert.deepEqual(ids(...steps), ['u1'], 'an in-flight turn does not expose pending text');
   assert.deepEqual(ids(...steps, final, summary, idle), ['u1', 'final']);
   assert.deepEqual(ids(...steps, summary, idle), ['u1', 'summary']);
+  const steered = history(
+    event('user.message', 'root', { content: 'Start', delivery: 'idle', interactionId: 'interaction-1' }),
+    event('user.message', 'steer', { content: 'Redirect', delivery: 'steering', interactionId: 'interaction-1' }),
+    event('assistant.message', 'scratch', { content: 'I can check.' }),
+    event('tool.execution_start', 'read', { toolName: 'Read' }),
+    summary, idle,
+  );
+  assert.deepEqual(steered.map(({ messageId, delivery, interactionId }) => [messageId, delivery, interactionId]), [
+    ['root', 'idle', 'interaction-1'], ['steer', 'steering', 'interaction-1'], ['summary', undefined, undefined],
+  ]);
   const resume = event('assistant.turn_start', 'resumed');
   assert.deepEqual(ids(...steps, idle, resume), ['u1']);
   assert.deepEqual(ids(...steps, idle, resume, final, idle), ['u1', 'final']);
@@ -3354,13 +3487,27 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
             async sendAndWait(req) {
               capturedSendPrompt = String((req && req.prompt) || '');
               const dirTool = (opts.tools || []).find((t) => t.name === 'get_global_directory');
-              if (!opts.tools?.some((tool) => tool.name === 'triage_reassign')) {
+              if (dirTool && !opts.tools?.some((tool) => tool.name === 'triage_reassign') && req.prompt !== 'Family Chief') {
                 const askTool = (opts.tools || []).find((t) => t.name === 'ask_agents');
+                const authTool = (opts.tools || []).find((t) => t.name === 'get_github_auth_status');
                 const watchTool = (opts.tools || []).find((t) => t.name === 'manage_watch_batch');
+                const listProjectsTool = opts.tools.find((t) => t.name === 'list_projects');
+                const createProjectTool = opts.tools.find((t) => t.name === 'create_project');
                 assert.ok(dirTool && dirTool.skipPermission === true);
                 assert.ok(askTool && askTool.skipPermission === true);
                 assert.ok(watchTool && watchTool.skipPermission === true);
+                assert.ok(authTool && authTool.skipPermission === true);
+                assert.ok(listProjectsTool?.skipPermission && createProjectTool?.skipPermission);
                 await dirTool.handler({});
+                await authTool.handler({ hostId: 'dsh-a' });
+                for (const [tool, toolArgs] of [
+                  [listProjectsTool, { repo: 'example/infra' }],
+                  [createProjectTool, { name: 'Infra', primaryRepo: 'example/infra' }],
+                ]) {
+                  assert.equal(await opts.hooks.onPreToolUse({ toolName: tool.name, toolArgs }), undefined);
+                  assert.equal((await opts.onPermissionRequest({ kind: 'custom-tool', toolName: tool.name })).kind, 'approve-once');
+                  await tool.handler(toolArgs);
+                }
                 await askTool.handler({ targets: ['dsh-a'], question: '查 Agent Hub PR 状态' });
                 await watchTool.handler({ action: 'list' });
               }
@@ -3374,6 +3521,7 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
 
     const runner = createCopilotRunner({
       backend: 'sdk',
+      ownerOnly: false,
       sdkLoader: async () => fakeSdkModule,
       logger: { info() {}, warn() {}, error() {} },
     });
@@ -3425,9 +3573,12 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
       [
         'append_task',
         'ask_agents',
+        'create_project',
         'dispatch_task',
+        'get_github_auth_status',
         'get_global_directory',
         'get_task_status',
+        'list_projects',
         'list_repo_pull_requests',
         'manage_task_followup',
         'manage_watch_batch',
@@ -3437,6 +3588,16 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
       ],
     );
     assert.ok(apiCalls.some((c) => c.url.includes('/api/super-master/directory')));
+    const authCall = apiCalls.find((c) => c.url.includes('/api/super-master/github-auth?'));
+    assert.equal(authCall.method, 'GET');
+    assert.deepEqual(Object.fromEntries(new URL(authCall.url).searchParams), {
+      superMasterSessionId: 's_cp_super_master_1', sourceMessageId: 'msg_cp_sm_human_1', hostId: 'dsh-a', includeEvents: 'true',
+    });
+    const projectCalls = apiCalls.filter((call) => new URL(call.url).pathname === '/api/super-master/projects');
+    assert.deepEqual(projectCalls.map(({ url, method, body }) => [method, Object.fromEntries(new URL(url).searchParams), body]), [
+      ['GET', { superMasterSessionId: 's_cp_super_master_1', sourceMessageId: 'msg_cp_sm_human_1', repo: 'example/infra' }, null],
+      ['POST', { superMasterSessionId: 's_cp_super_master_1', sourceMessageId: 'msg_cp_sm_human_1' }, { name: 'Infra', primaryRepo: 'example/infra' }],
+    ]);
     assert.ok(apiCalls.some((c) => c.url.endsWith('/api/sessions/s_cp_super_master_1/watch-batches?sourceMessageId=msg_cp_sm_human_1')));
     await bridge.handleEnvelope({
       v: '1.0', type: 'turn.start', sessionId: 'sm_triage_copilot', turnId: 't_sm_triage_copilot',
@@ -3448,6 +3609,22 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
     });
     assert.deepEqual(capturedSessionOpts.tools.map(({ name }) => name).sort(),
       ['append_task', 'get_global_directory', 'get_task_status', 'triage_reassign', 'triage_report_unresolved']);
+    for (const [index, fields] of [
+      { prompt: 'Normal chat' },
+      { prompt: 'Project Lead', sessionRole: 'project_coordinator' },
+      { prompt: 'Family Chief', isSuperMaster: true, member: { memberId: 'family', role: 'family', workspaceKey: 'owner' } },
+    ].entries()) {
+      capturedSessionOpts = null;
+      await bridge.handleEnvelope({
+        v: '1.0', type: 'turn.start', sessionId: `scoped_${index}`, turnId: `scoped_turn_${index}`,
+        payload: {
+          executionMode: 'readonly', sourceMessageId: `msg_scoped_${index}`,
+          member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' }, ...fields,
+        },
+      });
+      assert.ok(capturedSessionOpts, fields.prompt);
+      assert.ok(!capturedSessionOpts.tools?.some(({ name }) => ['list_projects', 'create_project'].includes(name)), fields.prompt);
+    }
     const askCall = apiCalls.find((c) => c.url.endsWith('/api/super-master/ask-bounded'));
     assert.ok(askCall, 'Copilot ask_agents must call POST /api/super-master/ask-bounded');
     assert.equal(askCall.body.superMasterSessionId, 's_cp_super_master_1');

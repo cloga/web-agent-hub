@@ -9,8 +9,30 @@
   const LABELS = { auth_required: '需要登录 GitHub', error: 'GitHub 状态检查失败', pending: '等待宿主机响应…',
     code_ready: '输入设备码完成授权', succeeded: '操作成功', failed: '操作失败',
     cancel_pending: '正在取消，等待送达…', cancelled: '已取消', timed_out: '操作超时，请重试' };
+  const AUTH_EVENTS = {
+    login_started: '开始登录', login_succeeded: '已保存登录凭据', login_failed: '登录失败',
+    refresh_succeeded: '已刷新令牌', refresh_failed: '令牌刷新失败', refresh_skipped_reused: '复用同机已更新的令牌',
+    probe_transition: '状态变化', probe_error: '探测异常', logout: '退出登录',
+  };
+  const AUTH_STATES = { authenticated: '已登录', auth_required: '未登录', error: '异常' };
+  const AUTH_REASONS = {
+    github_auth_required: '无有效登录', github_unauthorized: '凭据被拒绝', github_etimedout: '请求超时',
+    github_dns_failed: 'DNS 解析失败', github_connection_refused: '连接被拒绝', github_tls_failed: 'TLS 校验失败',
+    github_api_failed: 'GitHub 探测失败', github_token_expired: '令牌已过期', github_refresh_expired: '刷新令牌已过期',
+    github_refresh_rejected: '刷新被拒绝', github_refresh_unavailable: '刷新服务暂不可用',
+    cli_unavailable: 'gh 不可用', cli_upgrade_required: '需升级 gh', device_login_unconfigured: '设备登录未配置',
+    login_failed: '登录失败', cancelled: '已取消', invalid_refresh_configuration: '刷新配置无效',
+    bad_refresh_token: '刷新令牌无效', incorrect_client_credentials: 'OAuth 客户端无效',
+    invalid_grant: '授权已失效', access_denied: '授权被拒绝', expired_token: '授权已过期',
+  };
+  const labelFor = (labels, key) => Object.hasOwn(labels, key) ? labels[key] : '';
+  const fingerprint = (value) => typeof value === 'string' && /^[a-f0-9]{8}$/.test(value) ? `fp:${value}` : '';
+  const httpStatus = (value) => Number.isInteger(value) && value >= 100 && value <= 599 ? `HTTP ${value}` : '';
+  const displayTime = (value) => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : '';
+  const machineLabel = (host) => host.machine || host.displayName?.trim() || host.hostId;
   const LOGIN_SETUP = '请先在 GitHub 多账号治理中配置已启用 Device Flow 的 OAuth App Client ID。';
   const WAIT_FOR_UPDATE = 'Hub 已配置 Client ID；此宿主尚不支持远程下发，请等待适配器热更新后刷新。';
+  const LOGIN_UNAVAILABLE = '当前同机暂无可用的登录节点，请检查宿主状态后刷新重试。';
   const INVALID_CLIENT_ID = '请输入 8–80 位公开 Client ID；不要粘贴 Token、PAT 或 Client Secret。';
   const CLI_UPGRADE_REQUIRED = '宿主机 GitHub CLI (gh) 版本过旧，不支持 --no-refresh / --json；请先在宿主机升级 gh（如 winget upgrade --id GitHub.cli -e）后再点「刷新」或重试。';
   const CLI_UPGRADE_HINT = '请先在宿主机升级 GitHub CLI（如 winget upgrade --id GitHub.cli -e），升级后点击「刷新」即可生效。';
@@ -18,6 +40,16 @@
   const PROBE_ERROR_HINT = '未能确认宿主机的 GitHub 登录状态。这不代表本地凭据丢失，无需重新登录。';
   const PROFILE_BUSY_FALLBACK = '该账号当前已有进行中的认证操作（最长 10 分钟后自动释放），可稍后重试或取消原操作。';
   const PROFILE_BUSY_EXPIRED = '原认证锁已到期，现在可以重试。';
+  const DISPATCH_UNCERTAIN = '无法确认认证请求是否送达。可恢复查看或取消原操作。';
+  const RULE_ONE_WARNING = '另一台机器最近用同一 OAuth 应用登录，已超过 60 秒。若达到 GitHub 上限，未使用的旧令牌可能先被回收；请先确认其他机器仍能访问 GitHub。';
+  const RECENT_LOGIN_MS = 24 * 60 * 60 * 1000;
+  const hasCrossMachineLoginRisk = (summary, target, now = Date.now()) => Boolean(target?.deviceLoginClientId
+    && summary?.clients?.find((client) => client.clientId === target.deviceLoginClientId)?.recentLogins?.some((login) => {
+      const age = now - Date.parse(login.completedAt);
+      const sameMachine = login.machineGroupId ? login.machineGroupId === target.machineGroupId
+        : !target.machineGroupId && login.hostId === target.hostId;
+      return !sameMachine && age > 60000 && age <= RECENT_LOGIN_MS;
+    }));
   const BINDING_ERRORS = {
     personal_binding_unavailable: '个人仓绑定不可用：请确认宿主机在线且该 GitHub.com 账号已登录、无重复档位。',
     github_binding_exists: '此仓库通配规则已有绑定，未覆盖原规则。',
@@ -35,7 +67,6 @@
     return error.data?.error === 'profile_busy' || String(error.message || '').includes('profile_busy');
   };
   const parseProfileBusy = (error) => {
-    if (!isProfileBusyError(error)) return null;
     const data = (error && typeof error === 'object' && error.data && typeof error.data === 'object') ? error.data : {};
     const rawOp = data.activeOperation && typeof data.activeOperation === 'object' ? data.activeOperation : null;
     const activeOperation = rawOp && UUID.test(rawOp.operationId || '') && Number.isFinite(Date.parse(rawOp.expiresAt || ''))
@@ -44,8 +75,11 @@
           action: typeof rawOp.action === 'string' ? rawOp.action : '',
           status: typeof rawOp.status === 'string' ? rawOp.status : 'pending',
           expiresAt: rawOp.expiresAt,
+          ...(ID.test(rawOp.representativeHostId || '') ? { representativeHostId: rawOp.representativeHostId } : {}),
         }
       : null;
+    const dispatchUncertain = data.error === 'dispatch_failed' && Boolean(activeOperation);
+    if (!dispatchUncertain && !isProfileBusyError(error)) return null;
     let expiresAtMs = Date.parse(data.expiresAt || '');
     if (!Number.isFinite(expiresAtMs) && activeOperation) expiresAtMs = Date.parse(activeOperation.expiresAt);
     if (!Number.isFinite(expiresAtMs)) {
@@ -55,6 +89,7 @@
     return {
       expiresAtMs,
       activeOperation,
+      dispatchUncertain,
       expired: Number.isFinite(expiresAtMs) && expiresAtMs <= Date.now(),
     };
   };
@@ -63,7 +98,8 @@
     if (!Number.isFinite(busy.expiresAtMs)) return PROFILE_BUSY_FALLBACK;
     const remaining = busy.expiresAtMs - now;
     if (remaining <= 0) return PROFILE_BUSY_EXPIRED;
-    return `该账号当前有进行中的认证操作，约 ${formatCountdown(remaining)} 后自动释放可重试。`;
+    const message = busy.dispatchUncertain ? DISPATCH_UNCERTAIN : '该账号当前有进行中的认证操作，';
+    return `${message}约 ${formatCountdown(remaining)} 后自动释放可重试。`;
   };
   const statusError = (error) => {
     const text = String(error || '');
@@ -88,6 +124,90 @@
     const el = node('span', text, 'auth-status');
     if (positive) el.dataset.state = 'positive';
     return el;
+  }
+  function sharedToken(observed) {
+    const profiles = observed.map(({ item }) => item);
+    const login = profiles[0]?.login?.toLowerCase();
+    if (!login || profiles.some((item) => item?.status !== 'authenticated' || item.login?.toLowerCase() !== login)) return null;
+    const fingerprints = new Set(profiles.map((item) => item.tokenFingerprint).filter(Boolean));
+    if (fingerprints.size > 1) return null;
+    profiles.sort((a, b) => (Date.parse(b.checkedAt) || 0) - (Date.parse(a.checkedAt) || 0));
+    return {
+      tokenExpiresAt: profiles.find((item) => item.tokenExpiresAt)?.tokenExpiresAt,
+      lastRefreshedAt: profiles.find((item) => item.lastRefreshedAt)?.lastRefreshedAt,
+      tokenFingerprint: fingerprints.values().next().value,
+    };
+  }
+  function appendTokenPills(info, item) {
+    const expires = Date.parse(item.tokenExpiresAt);
+    if (Number.isFinite(expires)) {
+      const minutes = Math.ceil((expires - Date.now()) / 60000);
+      const expiry = badge(minutes <= 0 ? '令牌已过期' : minutes < 60 ? `${minutes} 分钟后过期`
+        : `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟后过期`, minutes > 0);
+      expiry.title = displayTime(item.tokenExpiresAt);
+      info.append(expiry);
+    }
+    const refreshed = displayTime(item.lastRefreshedAt);
+    if (refreshed) info.append(badge(`刷新于 ${refreshed}`));
+    const fp = fingerprint(item.tokenFingerprint);
+    if (fp) info.append(badge(fp));
+  }
+  function appendFailurePills(info, item) {
+    const failures = Number.isInteger(item.consecutiveFailures) && item.consecutiveFailures > 0;
+    if (item.status === 'authenticated' && !failures) return;
+    const failure = labelFor(AUTH_REASONS, item.lastFailureReason
+      || (item.lastReason !== 'github_auth_required' && item.lastReason));
+    if (failure) info.append(badge(`最近异常：${failure}`));
+    const http = httpStatus(item.lastHttpStatus);
+    if (http) info.append(badge(http));
+    if (failures) info.append(badge(`连续异常 ${item.consecutiveFailures} 次`));
+  }
+  function appendTimeline(row, item, hostId, openTimelines) {
+    if (!Array.isArray(item.recentEvents) || !item.recentEvents.length) return;
+    const timeline = node('details', '', 'github-auth-timeline');
+    timeline.dataset.profileKey = JSON.stringify([hostId, item.profileId]);
+    timeline.open = openTimelines.has(timeline.dataset.profileKey);
+    const list = node('ol');
+    for (const event of item.recentEvents.slice(-10).reverse()) {
+      const name = labelFor(AUTH_EVENTS, event?.event), at = displayTime(event?.ts);
+      if (!name || !at) continue;
+      const reason = labelFor(AUTH_REASONS, event.reason);
+      const entry = node('li');
+      const time = node('time', at);
+      time.dateTime = event.ts;
+      entry.append(time, node('span', [name, labelFor(AUTH_STATES, event.status), reason, httpStatus(event.httpStatus),
+        fingerprint(event.tokenFingerprint), event.hostId].filter(Boolean).join(' · ')));
+      list.append(entry);
+    }
+    if (list.childElementCount) {
+      timeline.append(node('summary', `状态日志（${list.childElementCount}）`), list);
+      row.append(timeline);
+    }
+  }
+  function appendAgents(row, evidence, token, mismatch, openTimelines) {
+    const list = node('ul', '', 'github-machine-agents');
+    list.setAttribute('role', 'list');
+    list.setAttribute('aria-label', 'Agent');
+    for (const { member, item } of evidence) {
+      const agent = node('li');
+      const info = node('div', '', 'auth-item-title');
+      const name = member.displayName?.trim() || member.hostId;
+      info.append(node('span', name));
+      if (name !== member.hostId) info.append(node('small', member.hostId, 'github-machine-agent-id'));
+      const signedIn = item?.status === 'authenticated';
+      const diverged = mismatch || (signedIn && (!token || (item.tokenExpiresAt && item.tokenExpiresAt !== token.tokenExpiresAt)));
+      const state = !member.online ? '离线（历史状态）' : member.githubAuth?.probeTimedOut ? '探测超时'
+        : signedIn ? (diverged ? '状态不一致' : '已同步') : item?.status === 'error' ? '探测失败' : '未登录';
+      info.append(badge(state, state === '已同步'));
+      agent.append(info);
+      if (item) {
+        if (!member.online || !signedIn || diverged) appendTokenPills(info, item);
+        appendFailurePills(info, item);
+        appendTimeline(agent, item, member.hostId, openTimelines);
+      }
+      list.append(agent);
+    }
+    row.append(list);
   }
   function input(form, title, maxLength, pattern = '') {
     const label = node('label', title), element = node('input', '', 'text-input');
@@ -119,12 +239,44 @@
     }
     key(entry) { return JSON.stringify([entry.sessionId || '', entry.hostId, entry.profileId]); }
     hostFor(entry) { return this.hosts?.find((host) => host.hostId === entry.hostId); }
+    groupFor(entry) {
+      const id = entry.machineGroupId || this.hostFor(entry)?.machineGroupId;
+      return this.machineGroups?.find((group) => group.machineGroupId === id);
+    }
+    actionHost(entry, action) {
+      const group = this.groupFor(entry);
+      if (!group) return this.hostFor(entry);
+      return this.hostFor({ hostId: action === 'login' ? group.loginHostId : group.representativeHostId });
+    }
+    settingsKey(host) { return host.machineGroupId ? `machine:${host.machineGroupId}` : host.hostId; }
+    machineTooltip(host) {
+      return [...new Set([host.machineName, ...host.members.map((member) => this.hostTooltip(member))])].join('\n');
+    }
+    operationPath(entry) {
+      return entry.settings && entry.machineGroupId
+        ? `/api/github-auth/machines/${encodeURIComponent(entry.machineGroupId)}`
+        : `/api/github-auth/hosts/${encodeURIComponent(entry.hostId)}`;
+    }
+    ruleOneWarning(entry) {
+      return hasCrossMachineLoginRisk(this.oauthSlotSummary, this.actionHost(entry, 'login')) ? RULE_ONE_WARNING : '';
+    }
     canDeviceLogin(host) {
-      return host?.online === true && (host.githubAuth?.deviceLoginConfigured === true
+      return host?.online === true && (host.githubAuth?.deviceLoginConfigured === true || Boolean(host.deviceLoginClientId)
         || (this.hubDeviceLoginConfigured && host.githubAuth?.supportsRemoteClientId === true));
     }
-    loginHint(host) {
-      if (!host.online) return '宿主离线，恢复在线后可重试。';
+    loginHint(entry) {
+      const selected = this.actionHost(entry, 'login');
+      const group = this.groupFor(entry);
+      const hosts = (group ? group.hosts.map((member) => this.hostFor(member)) : [this.hostFor(entry)]).filter(Boolean);
+      const online = hosts.filter((host) => host.online);
+      if (!online.length) return hosts.length ? '宿主离线，恢复在线后可重试。' : '';
+      const upgrade = selected?.online ? selected : online.find((host) => host.githubAuth?.cliUpgradeRequired);
+      if (upgrade?.githubAuth?.cliUpgradeRequired) {
+        const ver = upgrade.githubAuth.cliVersion ? `（当前 ${upgrade.githubAuth.cliVersion}）` : '';
+        return `宿主机 GitHub CLI 版本过旧${ver}，${CLI_UPGRADE_HINT}`;
+      }
+      if (this.canDeviceLogin(selected)) return '';
+      if (online.some((host) => this.canDeviceLogin(host))) return LOGIN_UNAVAILABLE;
       return this.hubDeviceLoginConfigured ? WAIT_FOR_UPDATE : LOGIN_SETUP;
     }
     loadCardHosts() {
@@ -147,10 +299,12 @@
       try {
         if (!this.hostFor(entry)) await this.loadCardHosts();
         if (!current() || entry.dismissed) return;
-        const sameProfile = (other) => other.hostId === entry.hostId && other.profileId === entry.profileId;
-        const localBusy = [this.pendingSettingsOperation(entry.hostId), ...this.entries.values()]
+        const keyFor = (other) => this.settingsKey(this.groupFor(other) || { hostId: other.hostId });
+        const key = keyFor(entry);
+        const sameProfile = (other) => keyFor(other) === key && other.profileId === entry.profileId;
+        const localBusy = [this.pendingSettingsOperation(key), ...this.entries.values()]
           .some((other) => other && other !== entry && sameProfile(other) && (other.active || other.submitting || other.refreshing));
-        if (!this.hostFor(entry)?.online) {
+        if (!this.actionHost(entry, 'refresh')?.online) {
           entry.refreshError = '宿主不可用，仅同步已保存的状态。';
         } else if (localBusy || (entry.busy && !entry.busy.expired)) {
           entry.refreshError = PROFILE_BUSY_FALLBACK;
@@ -187,7 +341,7 @@
     }
     changed(entry) {
       if (entry?.settings) {
-        this.updateHostOperation(entry.hostId);
+        this.updateHostOperation(this.settingsKey(entry));
         if (entry === this.dialogEntry) this.renderDialog();
       } else this.onChange();
     }
@@ -333,13 +487,10 @@
           actions.append(refresh);
         } else if (entry.status !== 'succeeded') {
           const login = button('登录 GitHub', () => this.begin(entry, 'login'), true);
-          const host = this.hostFor(entry);
+          const host = this.actionHost(entry, 'login');
           login.disabled = refresh.disabled || !this.canDeviceLogin(host);
-          if (host && !this.canDeviceLogin(host)) card.append(node('p', this.loginHint(host), 'settings-hint'));
-          else if (host?.online && host.githubAuth?.cliUpgradeRequired) {
-            const ver = host.githubAuth.cliVersion ? `（当前 ${host.githubAuth.cliVersion}）` : '';
-            card.append(node('p', `宿主机 GitHub CLI 版本过旧${ver}，${CLI_UPGRADE_HINT}`, 'settings-hint'));
-          }
+          const hint = this.loginHint(entry);
+          if (hint) card.append(node('p', hint, 'settings-hint'));
           if (entry.busy?.activeOperation && !entry.busy.expired) {
             actions.append(button('取消原操作', () => this.cancelBusy(entry)));
             actions.append(button('恢复查看原操作', () => this.resumeBusy(entry)));
@@ -354,6 +505,7 @@
           this.changed();
         }));
         card.append(actions);
+        if (entry.ruleWarning) card.append(node('p', entry.ruleWarning, 'settings-hint github-oauth-warning'));
         if (entry.notice) card.append(node('p', entry.notice, 'settings-hint'));
         if (entry.refreshError) card.append(node('p', entry.refreshError, 'settings-hint'));
         if (entry.error) card.append(node('p', entry.error, 'mcp-auth-card-error'));
@@ -404,7 +556,7 @@
         if (entry.error === nextText && !expired) return;
         entry.error = nextText;
         if (entry.settings) {
-          this.updateHostOperation(entry.hostId);
+          this.updateHostOperation(this.settingsKey(entry));
           if (entry === this.dialogEntry) this.renderDialog();
         } else if (expired) {
           this.changed(entry);
@@ -418,7 +570,7 @@
       if (!activeOp || entry.active || entry.submitting || entry.cancelling || !this.isOwner()) return;
       const generation = this.generation;
       this.clearBusy(entry);
-      const active = entry.active = { operationId: activeOp.operationId, expiresAt: activeOp.expiresAt, busyUnlock: true };
+      const active = entry.active = { ...activeOp, busyUnlock: true };
       entry.error = entry.notice = '';
       await this.cancel(entry);
       if (generation === this.generation && entry.active === active) void this.poll(entry);
@@ -434,13 +586,14 @@
       const activeOp = entry?.busy?.activeOperation;
       if (!activeOp || entry.active || entry.submitting || !this.isOwner()) return;
       this.clearBusy(entry);
-      entry.active = { operationId: activeOp.operationId, expiresAt: activeOp.expiresAt };
+      entry.active = activeOp;
       entry.status = activeOp.status === 'code_ready' ? 'code_ready' : 'pending';
       entry.error = entry.notice = '';
       this.changed(entry);
       if (openDialog && entry.settings) {
-        const host = this.hostFor(entry);
-        if (host) this.openSettingsDialog(host, this.hostAddButtons?.get(host.hostId) || this.root);
+        const key = this.settingsKey(entry);
+        const host = this.machineCards?.find((card) => this.settingsKey(card) === key);
+        if (host) this.openSettingsDialog(host, this.hostAddButtons?.get(key) || this.root);
       }
       void this.poll(entry);
     }
@@ -455,7 +608,7 @@
       this.clearCode(entry);
     }
     async requestOperation(entry, action) {
-      const operation = await this.api(`/api/github-auth/hosts/${encodeURIComponent(entry.hostId)}/${action === 'login' ? 'login' : 'action'}`, {
+      const operation = await this.api(`${this.operationPath(entry)}/${action === 'login' ? 'login' : 'action'}`, {
         method: 'POST', body: JSON.stringify({ profileId: entry.profileId,
           ...(action === 'login' ? {} : { action }),
           ...(action === 'login' && entry.force ? { force: true } : {}),
@@ -467,13 +620,16 @@
     }
     async getOperation(entry, operationId, timeoutMs = 12000) {
       const state = await this.api(`/api/github-auth/operations/${encodeURIComponent(operationId)}`, { cache: 'no-store', timeoutMs });
-      if (state.operationId !== operationId || state.hostId !== entry.hostId || state.profileId !== entry.profileId
+      const group = this.groupFor(entry);
+      const sameTarget = state.hostId === entry.hostId || (group && state.machineGroupId === group.machineGroupId)
+        || state.hostId === entry.active?.representativeHostId;
+      if (state.operationId !== operationId || !sameTarget || state.profileId !== entry.profileId
         || !['pending', 'code_ready', ...TERMINAL].includes(state.status)) throw new Error('无效的登录状态响应');
       return state;
     }
     async begin(entry, action) {
       if (!this.isOwner() || entry.active || entry.submitting || entry.refreshing) return;
-      const host = this.hostFor(entry);
+      const host = this.actionHost(entry, action);
       if (action === 'login' && !this.canDeviceLogin(host)) return;
       const existingProfile = host?.githubAuth?.profiles?.find((p) => p.profileId === entry.profileId);
       entry.initialProfileStatus = existingProfile?.status || '';
@@ -484,12 +640,14 @@
       entry.submitting = true;
       entry.status = 'pending';
       entry.error = entry.notice = entry.refreshError = '';
+      entry.ruleWarning = action === 'login' ? this.ruleOneWarning(entry) : '';
       this.clearCode(entry);
       this.changed(entry);
       try {
         const operation = await this.requestOperation(entry, action);
         if (generation !== this.generation || !this.isOwner()) return;
-        entry.active = { operationId: operation.operationId, expiresAt: operation.expiresAt };
+        entry.active = { operationId: operation.operationId, expiresAt: operation.expiresAt,
+          representativeHostId: operation.representativeHostId };
       } catch (error) {
         if (generation === this.generation && this.isOwner()) {
           entry.status = 'failed';
@@ -566,13 +724,14 @@
       this.clearCode(entry);
       this.changed(entry);
       try {
-        const result = await this.api(`/api/github-auth/hosts/${encodeURIComponent(entry.hostId)}/operations/${encodeURIComponent(active.operationId)}/cancel`,
+        const result = await this.api(`${this.operationPath(entry)}/operations/${encodeURIComponent(active.operationId)}/cancel`,
           { method: 'POST', body: '{}', timeoutMs: 12000 });
         if (generation !== this.generation || entry.active !== active) return;
         if (result?.cancelDelivered === false) return;
         this.endOperation(entry, 'cancelled');
         entry.error = '';
-        entry.notice = active.busyUnlock ? '已取消原操作，现在可以重试。' : '';
+        entry.notice = !active.busyUnlock ? '' : result?.awaitingHostCompletion
+          ? '已发送取消请求，待宿主确认后可重试。' : '已取消原操作，现在可以重试。';
       } catch (error) {
         if (generation === this.generation && entry.active === active) {
           if (active.busyUnlock && error.status === 409 && String(error.message || '').includes('operation_terminal')) {
@@ -597,14 +756,18 @@
       heading.append(node('h4', 'GitHub 多账号治理'), button('刷新视图', () => this.load()));
       this.panelError = node('p', '', 'settings-hint');
       this.panelError.setAttribute('role', 'status');
+      this.slots = node('div', '', 'github-oauth-slots');
       this.hostList = node('div');
       this.bindingSummary = node('p', '', 'settings-hint');
       this.bindingSummary.tabIndex = -1;
       this.bindingList = node('div');
       const form = node('form', '', 'azure-form github-auth-form auth-binding-form');
-      const repo = input(form, '仓库 owner/repo 或 owner/*', 140);
+      const repo = input(form, '仓库 owner/repo 或 owner/*', 1024);
+      const repoHint = node('p', '也支持完整 GitHub 仓库地址（HTTPS 或 SSH）。', 'settings-hint');
+      repoHint.id = 'github-binding-repo-hint';
+      repo.setAttribute('aria-describedby', repoHint.id);
       const profile = input(form, '绑定 profile', 48, PROFILE.source);
-      repo.placeholder = 'example-owner/* 或 example-owner/web-agent-hub';
+      repo.placeholder = 'https://github.com/owner/repo';
       profile.placeholder = '如 example-owner';
       this.profileOptions = node('datalist');
       this.profileOptions.id = 'github-binding-profile-options';
@@ -616,15 +779,20 @@
       form.append(this.profileOptions, actions);
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
+        const key = window.HubGitRepoInput.normalizeGithub(repo.value, true);
+        if (!key) {
+          this.panelError.textContent = '请输入 owner/repo、完整 GitHub 仓库地址或 owner/*。';
+          return;
+        }
         save.disabled = true;
-        if (await this.saveBindings({ ...this.bindings, [repo.value.trim().toLowerCase()]: { profileId: profile.value.trim() } })) form.reset();
+        if (await this.saveBindings({ ...this.bindings, [key]: { profileId: profile.value.trim() } })) form.reset();
         save.disabled = false;
       });
       this.root.append(heading, node('p', '凭据仅保留在宿主机隔离 profile。', 'settings-hint'),
-        this.buildOauthForm(), this.panelError, this.hostList, node('h4', '仓库 → GitHub profile'),
+        this.buildOauthForm(), this.panelError, this.slots, this.hostList, node('h4', '仓库 → GitHub profile'),
         node('p', '登录后可在账号旁一键绑定同名个人仓。组织仓或跨账号映射需手动添加，可逐条绑定多个仓库。', 'settings-hint'),
         node('p', '精确规则 owner/repo 优先于通配规则 owner/*。', 'settings-hint'),
-        this.bindingSummary, this.bindingList, form);
+        this.bindingSummary, this.bindingList, repoHint, form);
       this.buildDialog();
     }
     buildOauthForm() {
@@ -694,9 +862,9 @@
         this.oauthRevision = (this.oauthRevision || 0) + 1;
         this.applyOauthClient(data);
         this.oauthInput.value = this.oauthClientId;
-        this.panelError.textContent = oauthClientId ? 'Client ID 已保存' : '已清除网页保存的 Client ID';
-        this.renderHosts();
-        this.renderDialog();
+        const loaded = await this.load();
+        if (generation !== this.generation || !this.isOwner()) return;
+        if (loaded !== false) this.panelError.textContent = oauthClientId ? 'Client ID 已保存' : '已清除网页保存的 Client ID';
         this.changed();
       } catch (error) {
         if (generation === this.generation && this.isOwner()) {
@@ -734,6 +902,8 @@
       this.dialogStatus = node('p', '', 'settings-hint');
       this.dialogStatus.setAttribute('role', 'status');
       this.dialogStatus.setAttribute('aria-live', 'polite');
+      this.dialogWarning = node('p', '', 'settings-hint github-oauth-warning');
+      this.dialogWarning.setAttribute('role', 'status');
       this.dialogCode = node('code', '', 'azure-device-code github-device-code');
       const copy = button('复制代码', async () => {
         const entry = this.dialogEntry;
@@ -766,15 +936,15 @@
       this.dialogBusyCancel.hidden = this.dialogBusyResume.hidden = this.dialogRetry.hidden = true;
       const actions = node('div', '', 'azure-actions');
       actions.append(this.dialogCancel, this.dialogBusyCancel, this.dialogBusyResume, this.dialogRetry);
-      dialog.append(heading, this.dialogHost, form, this.dialogStatus, this.dialogDevices,
-        node('p', '关闭弹窗不会取消进行中的操作；可从同一节点重新打开。', 'settings-hint'), actions);
+      dialog.append(heading, this.dialogHost, form, this.dialogStatus, this.dialogWarning, this.dialogDevices,
+        node('p', '关闭弹窗不会取消进行中的操作；可从同一台机器重新打开。', 'settings-hint'), actions);
       dialog.addEventListener('close', () => {
         if (dialog.open) return;
         this.dialogCode.textContent = '';
         this.dialogLink.removeAttribute('href');
         const trigger = this.dialogTrigger;
         if (this.isOwner() && trigger && (!trigger.isConnected || trigger.disabled)) {
-          (this.hostAddButtons.get(this.dialogTarget.hostId) || this.root).focus();
+          (this.hostAddButtons.get(this.settingsKey(this.dialogTarget)) || this.root).focus();
         }
       });
       document.body.append(dialog);
@@ -784,19 +954,24 @@
       const entry = this.dialogEntry;
       const hasCode = Boolean(entry?.active && deviceState(entry));
       const hideCancel = Boolean(entry && !entry.active);
-      const host = this.hosts?.find(({ hostId }) => hostId === this.dialogTarget?.hostId);
+      const host = this.actionHost(this.dialogTarget, 'login');
       const hasBusyOp = Boolean(entry && !entry.active && !entry.submitting && entry.busy?.activeOperation && !entry.busy.expired);
       const canRetry = Boolean(entry && !entry.active && !entry.submitting
         && (entry.status === 'cancelled' || entry.status === 'timed_out' || (entry.status === 'failed' && (!entry.busy || entry.busy.expired)))
-        && host?.online && ((entry.lastAction || 'login') !== 'login' || this.canDeviceLogin(host)));
+        && this.actionHost(entry, entry.lastAction || 'login')?.online
+        && ((entry.lastAction || 'login') !== 'login' || this.canDeviceLogin(host)));
       if ((!hasCode && this.dialogDevices.contains(document.activeElement))
           || ((hideCancel || entry?.cancelling) && document.activeElement === this.dialogCancel)
           || (!hasBusyOp && (document.activeElement === this.dialogBusyCancel || document.activeElement === this.dialogBusyResume))
           || (!canRetry && document.activeElement === this.dialogRetry)) this.dialogClose.focus();
       this.dialogSubmit.disabled = !this.canDeviceLogin(host);
-      const status = entry ? [LABELS[entry.status], entry.notice, entry.error].filter(Boolean).join(' · ')
-        : host && !this.canDeviceLogin(host) ? this.loginHint(host) : '';
+      const hint = !entry || (entry.lastAction === 'login' && !entry.active && !entry.submitting)
+        ? this.loginHint(this.dialogTarget) : '';
+      const status = entry ? [LABELS[entry.status], entry.notice, entry.error, hint].filter(Boolean).join(' · ') : hint;
       if (this.dialogStatus.textContent !== (status || '')) this.dialogStatus.textContent = status || '';
+      const warning = entry ? entry.ruleWarning : this.ruleOneWarning(this.dialogTarget);
+      this.dialogWarning.textContent = warning || '';
+      this.dialogWarning.hidden = !warning;
       this.dialogForm.hidden = Boolean(entry);
       this.dialogDevices.hidden = !hasCode;
       this.dialogCode.textContent = hasCode ? entry.userCode : '';
@@ -809,13 +984,13 @@
       this.dialogRetry.hidden = !canRetry;
     }
     openSettingsDialog(host, trigger, profileId, action = 'login', force = false) {
-      const previous = this.pendingSettingsOperation(host.hostId);
+      const previous = this.pendingSettingsOperation(this.settingsKey(host));
       if (!this.isOwner() || (!previous && !host.online) || (profileId && !validProfile(profileId))) return;
       this.dialogTrigger = trigger;
       this.dialogTarget = host;
       this.dialogEntry = previous;
-      this.dialogHost.textContent = [host.displayName || host.hostId, previous?.profileId].filter(Boolean).join(' · ');
-      this.dialogHost.title = this.hostTooltip(host);
+      this.dialogHost.textContent = [host.machineName, previous?.profileId].filter(Boolean).join(' · ');
+      this.dialogHost.title = this.machineTooltip(host);
       this.newProfile.value = '';
       this.dialog.showModal();
       this.renderDialog();
@@ -824,16 +999,18 @@
       else this.newProfile.focus();
     }
     startSettingsOperation(host, profileId, action, force = false) {
-      const currentHost = this.hosts?.find(({ hostId }) => hostId === host?.hostId);
-      if (!this.isOwner() || !this.dialog.open || !currentHost?.online || !validProfile(profileId)) return;
+      const currentHost = this.actionHost(host, action);
+      if (!this.isOwner() || !this.dialog.open || !validProfile(profileId)) return;
       if (action === 'login' && !this.canDeviceLogin(currentHost)) {
-        this.dialogStatus.textContent = this.loginHint(currentHost);
+        this.dialogStatus.textContent = this.loginHint(host);
         return;
       }
-      this.clearBusy(this.settingsEntries.get(host.hostId));
-      const entry = this.dialogEntry = { settings: true, hostId: host.hostId, profileId, force };
-      this.dialogHost.textContent = `${host.displayName || host.hostId} · ${profileId}`;
-      this.settingsEntries.set(host.hostId, entry);
+      if (!currentHost?.online) return;
+      const key = this.settingsKey(host);
+      this.clearBusy(this.settingsEntries.get(key));
+      const entry = this.dialogEntry = { settings: true, hostId: host.hostId, machineGroupId: host.machineGroupId, profileId, force };
+      this.dialogHost.textContent = `${host.machineName} · ${profileId}`;
+      this.settingsEntries.set(key, entry);
       this.dialogClose.focus();
       this.begin(entry, action);
     }
@@ -911,28 +1088,31 @@
         if (generation !== this.generation || sequence !== this.loadSequence || !this.isOwner()) return;
         if (bindingRevision === this.bindingRevision) this.bindings = data.bindings || {};
         this.hosts = data.hosts || [];
+        this.machineGroups = data.machineGroups || [];
+        this.oauthSlotSummary = data.oauthSlotSummary;
         const cardsChanged = this.reconcileCardHosts();
-        for (const host of this.hosts) {
-          const entry = this.settingsEntries.get(host.hostId);
+        for (const [key, entry] of this.settingsEntries) {
           if (!entry || entry.active || entry.submitting || entry.busy) continue;
           if (entry.status !== 'failed' && entry.status !== 'timed_out') continue;
           if (this.dialog?.open && entry === this.dialogEntry) continue;
-          const profile = host.githubAuth?.profiles?.find((p) => p.profileId === entry.profileId);
+          const host = this.actionHost(entry, entry.lastAction);
+          const profile = host?.githubAuth?.profiles?.find((p) => p.profileId === entry.profileId);
           if (profile?.status !== 'authenticated') continue;
           const checkedAt = Date.parse(profile.checkedAt || host.githubAuth?.checkedAt || '');
           const recovered = entry.initialProfileStatus !== 'authenticated'
             || (Number.isFinite(checkedAt) && checkedAt > (entry.initialProfileCheckedAt || 0)
               && checkedAt >= (entry.finishedAt || 0) - 5000);
-          if (recovered) this.settingsEntries.delete(host.hostId);
+          if (recovered) this.settingsEntries.delete(key);
         }
         if (oauthRevision === this.oauthRevision) this.applyOauthClient(data);
         if (this.panelBuilt) {
           this.panelError.textContent = '';
+          this.renderSlots();
           this.renderHosts();
           this.renderBindings();
           this.renderDialog();
         }
-        if (cardsChanged) this.changed();
+        if (cardsChanged || [...this.entries.values()].some((entry) => !entry.dismissed && !entry.active)) this.changed();
       } catch (error) {
         if (generation !== this.generation || sequence !== this.loadSequence || !this.isOwner()) return;
         if (this.panelError) this.panelError.textContent = error.message;
@@ -949,73 +1129,127 @@
       await this.load();
       this.changed();
     }
+    renderSlots() {
+      const { clients = [], limit = 10, unknownMachineCount } = this.oauthSlotSummary || {};
+      this.slots.replaceChildren();
+      for (const { clientId, machineCount, atRisk } of clients) {
+        const label = clients.length > 1 ? `${clientId} · ` : '';
+        this.slots.append(node('p', `${label}已授权 ${machineCount} / ${limit} 台物理机（估算）· 同机多节点自动共享`, 'settings-hint'));
+        if (atRisk) this.slots.append(node('p',
+          '接近 GitHub OAuth 的 10 令牌上限。上限按用户、应用和权限范围计算；继续登录可能回收旧令牌。',
+          'settings-hint github-oauth-warning'));
+      }
+      if (unknownMachineCount) this.slots.append(node('p',
+        `${unknownMachineCount} 台机器有无法归属到 OAuth 应用的登录，未纳入估算。`, 'settings-hint'));
+    }
     renderHosts() {
+      const openTimelines = new Set([...this.hostList.querySelectorAll('.github-auth-timeline[open]')]
+        .map((timeline) => timeline.dataset.profileKey));
       this.hostList.textContent = '';
       this.hostAddButtons = new Map();
-      const profiles = new Set(), signedIn = new Map();
-      for (const host of this.hosts || []) {
-        const signedInHere = new Set();
-        for (const profile of host.githubAuth?.profiles || []) {
-          if (!validProfile(profile.profileId)) continue;
-          profiles.add(profile.profileId);
-          if (profile.status === 'authenticated') signedInHere.add(profile.profileId);
-        }
-        for (const id of signedInHere) signedIn.set(id, (signedIn.get(id) || 0) + 1);
+      const byId = new Map((this.hosts || []).map((host) => [host.hostId, host]));
+      const grouped = new Set();
+      this.machineCards = [];
+      for (const group of this.machineGroups || []) {
+        const members = group.hosts.map(({ hostId }) => byId.get(hostId)).filter(Boolean);
+        if (!members.length) continue;
+        members.forEach(({ hostId }) => grouped.add(hostId));
+        const rep = byId.get(group.representativeHostId) || members[0];
+        const machineName = group.machineName || (members.length > 1 ? `机器组 (${members.length} 个 Agent)`
+          : machineLabel(members[0]));
+        this.machineCards.push({ ...rep, machineGroupId: group.machineGroupId, members, group,
+          machineName, online: members.some((member) => member.online) });
+      }
+      for (const host of byId.values()) {
+        if (!grouped.has(host.hostId)) this.machineCards.push({ ...host, machineGroupId: null, members: [host],
+          machineName: machineLabel(host) });
+      }
+      const profiles = new Set(this.machineCards.flatMap((host) => (host.group?.profiles || host.githubAuth?.profiles || [])
+        .map((profile) => profile.profileId).filter(validProfile)));
+      const signedInMachines = new Map();
+      for (const host of this.machineCards) {
+        const accounts = host.group?.profiles || host.githubAuth?.profiles || [];
+        const signedIn = new Set(accounts.filter((item) => item.status === (host.group ? 'authorized' : 'authenticated'))
+          .map((item) => item.profileId));
+        for (const id of signedIn) signedInMachines.set(id, (signedInMachines.get(id) || 0) + 1);
       }
       this.profileOptions.replaceChildren(...[...profiles].sort().map((id) => node('option', id)));
-      for (const host of this.hosts || []) {
+      for (const host of this.machineCards) {
+        const key = this.settingsKey(host), loginHost = this.actionHost(host, 'login');
+        const actionHost = this.actionHost(host, 'refresh');
         const section = node('section', '', 'azure-host');
         const head = node('header', '', 'auth-host-head');
-        const title = node('h5', host.displayName || host.hostId);
-        head.title = title.title = this.hostTooltip(host);
-        title.id = `github-auth-host-${host.hostId}`;
+        const title = node('h5', host.machineName);
+        head.title = title.title = this.machineTooltip(host);
+        title.id = `github-auth-host-${host.machineGroupId || host.hostId}`;
+        section.setAttribute('aria-labelledby', title.id);
         const add = button('+ 添加账号', (event) => this.openSettingsDialog(host, event.currentTarget));
         add.setAttribute('aria-describedby', title.id);
         add.classList.add('auth-host-action');
         if (!host.online) add.dataset.offline = 'true';
-        if (!this.canDeviceLogin(host)) add.dataset.loginUnconfigured = 'true';
-        this.hostAddButtons.set(host.hostId, add);
-        const accounts = host.githubAuth?.profiles || [];
-        const shared = accounts.filter((item) => item.status === 'authenticated' && signedIn.get(item.profileId) > 1)
+        if (!this.canDeviceLogin(loginHost)) add.dataset.loginUnconfigured = 'true';
+        this.hostAddButtons.set(key, add);
+        const accounts = (host.group?.profiles || host.githubAuth?.profiles || []).filter(({ profileId }) => validProfile(profileId));
+        const sameProfileElsewhere = host.group ? [] : accounts.filter((item) => item.status === 'authenticated'
+          && signedInMachines.get(item.profileId) > 1)
           .map((item) => item.profileId);
-        const cli = !host.githubAuth
+        const relevantMembers = host.online ? host.members.filter((member) => member.online) : host.members;
+        const auths = relevantMembers.map((member) => member.githubAuth).filter(Boolean);
+        const cliAuth = auths.find((auth) => auth.cliAvailable && !auth.cliUpgradeRequired && !auth.probeTimedOut)
+          || actionHost?.githubAuth || auths[0];
+        const cli = !cliAuth
           ? '尚无 GitHub CLI 状态。'
-          : !host.githubAuth.cliAvailable
-            ? (host.githubAuth.probeTimedOut ? 'GitHub CLI 状态探测超时' : 'GitHub CLI 不可用')
-            : host.githubAuth.cliUpgradeRequired
-              ? `GitHub CLI 版本过旧${host.githubAuth.cliVersion ? ` (${host.githubAuth.cliVersion})` : ''}，需升级`
-              : host.githubAuth.probeTimedOut
+          : !cliAuth.cliAvailable
+            ? (cliAuth.probeTimedOut ? 'GitHub CLI 状态探测超时' : 'GitHub CLI 不可用')
+            : cliAuth.cliUpgradeRequired
+              ? `GitHub CLI 版本过旧${cliAuth.cliVersion ? ` (${cliAuth.cliVersion})` : ''}，需升级`
+              : cliAuth.probeTimedOut
                 ? 'GitHub CLI 可用 · 最近一次探测超时'
                 : 'GitHub CLI 可用';
-        head.append(title, badge(host.online ? '在线' : '离线', host.online), add,
-          node('p', [cli, shared.length && `其他节点也登录了同名档位：${shared.join('、')}`].filter(Boolean).join(' · '), 'settings-hint'));
-        if (host.online && !this.canDeviceLogin(host)) head.append(node('p', this.loginHint(host), 'settings-hint'));
-        if (host.online && host.githubAuth?.cliUpgradeRequired) head.append(node('p', CLI_UPGRADE_HINT, 'settings-hint'));
-        if (host.online && host.githubAuth?.probeTimedOut) head.append(node('p', PROBE_TIMEOUT_HINT, 'settings-hint'));
+        head.append(title, add, node('p',
+          `${host.online ? '在线' : '离线'} · ${host.members.length} 个 Agent · ${cli}`, 'settings-hint'));
+        if (sameProfileElsewhere.length) {
+          head.append(node('p', `其他节点也登录了同名档位：${sameProfileElsewhere.join('、')}`, 'settings-hint'));
+        }
+        if (host.group && !accounts.length) {
+          head.append(node('p', `Agent：${host.members.map((member) =>
+            member.displayName || member.hostId).join('、')}`, 'settings-hint'));
+        }
+        const hint = this.loginHint(host);
+        if (hint) head.append(node('p', hint, 'settings-hint'));
+        if (host.online && cliAuth?.probeTimedOut) head.append(node('p', PROBE_TIMEOUT_HINT, 'settings-hint'));
         const notice = node('p', '', 'settings-hint github-host-notice');
         notice.setAttribute('role', 'status');
         const busyActions = node('div', '', 'github-auth-actions github-host-busy-actions');
         busyActions.hidden = true;
         section.append(head, notice, busyActions);
-        for (const item of accounts) {
+        for (const account of accounts) {
+          const evidence = host.members.map((member) => ({ member,
+            item: member.githubAuth?.profiles?.find(({ profileId }) => profileId === account.profileId) }));
+          const observed = host.online ? evidence.filter(({ member }) => member.online) : evidence;
+          const signedIn = observed.find(({ item }) => item?.status === 'authenticated');
+          const item = signedIn?.item || observed.find(({ item }) => item)?.item || account;
           const row = node('div', '', 'azure-profile'), actions = node('div', '', 'github-auth-actions');
           const info = node('div', '', 'auth-item-title auth-profile-info');
-          const authenticated = item.status === 'authenticated';
-          info.append(node('strong', item.profileId),
-            badge(authenticated ? ['已登录', item.login].filter(Boolean).join(' ')
+          const authenticated = host.group ? account.status === 'authorized' : Boolean(signedIn);
+          const mismatch = account.status === 'partial_mismatch';
+          info.append(node('h6', account.profileId),
+            badge(account.status === 'refreshing' ? '操作进行中' : mismatch ? '同机节点状态不一致'
+              : authenticated ? ['已登录', item.login].filter(Boolean).join(' ')
               : item.status === 'error'
                 ? (host.githubAuth?.cliUpgradeRequired ? '需升级 gh' : host.githubAuth?.probeTimedOut ? '探测超时' : '探测失败')
-                : '未登录', authenticated));
+                : '未登录', authenticated && !mismatch && account.status !== 'refreshing'));
           row.append(info);
-          const personal = host.personalBindings?.find(({ profileId, repo }) =>
+          if (mismatch) row.append(node('p', '节点可能仍在同步，建议先刷新，不必重复登录。', 'settings-hint github-oauth-warning'));
+          const personal = signedIn?.member.personalBindings?.find(({ profileId, repo }) =>
             profileId === item.profileId && !Object.hasOwn(this.bindings, repo));
-          if (authenticated && personal) {
+          if (authenticated && signedIn?.member.online && personal) {
             const bind = button(`一键绑定 ${personal.repo}`, async () => {
               bind.disabled = true;
-              if (await this.writeBindings(`/api/github-auth/hosts/${encodeURIComponent(host.hostId)}/personal-binding`, 'POST', personal)) {
+              if (await this.writeBindings(`/api/github-auth/hosts/${encodeURIComponent(signedIn.member.hostId)}/personal-binding`, 'POST', personal)) {
                 this.bindingSummary.focus();
               }
-              bind.disabled = Boolean(this.pendingSettingsOperation(host.hostId));
+              bind.disabled = Boolean(this.pendingSettingsOperation(key));
             });
             bind.dataset.profileAction = '';
             actions.append(bind);
@@ -1023,18 +1257,25 @@
           for (const [label, action] of [[authenticated ? '重新登录' : '登录', 'login'], ['刷新', 'refresh'], ['退出登录', 'logout']]) {
             const control = button(label, (event) => {
               if (action !== 'logout' || window.confirm(`确认退出隔离 profile ${item.profileId}？`)) {
-                this.openSettingsDialog(host, event.currentTarget, item.profileId, action, action === 'login' && authenticated);
+                this.openSettingsDialog(host, event.currentTarget, item.profileId, action, action === 'login' && authenticated && !mismatch);
               }
             });
-            control.disabled = !host.online || !validProfile(item.profileId) || (action === 'login' && !this.canDeviceLogin(host));
+            control.disabled = action === 'login' ? !this.canDeviceLogin(loginHost) : !actionHost?.online;
             if (!control.disabled) control.dataset.profileAction = '';
             actions.append(control);
           }
           row.append(actions);
+          const token = host.online && (authenticated || account.status === 'refreshing') ? sharedToken(observed) : null;
+          if (token) {
+            const pills = node('div', '', 'auth-item-title github-auth-shared-token');
+            appendTokenPills(pills, token);
+            if (pills.childElementCount) row.append(pills);
+          }
+          appendAgents(row, evidence, token, mismatch, openTimelines);
           section.append(row);
         }
         this.hostList.append(section);
-        this.updateHostOperation(host.hostId);
+        this.updateHostOperation(key);
       }
     }
     renderBindings() {
@@ -1090,6 +1331,8 @@
       this.hostAddButtons?.clear();
       this.bindings = {};
       this.hosts = [];
+      this.machineCards = this.machineGroups = [];
+      this.oauthSlotSummary = null;
       this.oauthClientId = this.oauthClientIdSource = '';
       this.hubDeviceLoginConfigured = this.oauthSaving = false;
       this.oauthInput = this.oauthBadge = null;

@@ -6,6 +6,7 @@ const {
   normalizeHostCapacity, compareHostCapacity, normalizeHostHeartbeatTelemetry, projectHostTelemetry, createHostLoadComparator,
 } = require('../src/lib/hostCapacity');
 const { MemoryStore, AzureStorageStore } = require('../src/lib/store');
+const noResources = { diskFreePct: null, diskFreeGb: null, orphanWorktreesCount: null };
 
 test('host activity normalizes counts and ignores legacy limits', () => {
   assert.deepEqual(normalizeHostCapacity(), {
@@ -123,7 +124,8 @@ test('memory and Azure heartbeat storage omit legacy limits, including from old 
   assert.equal(measured.activeTurnsCount, 1);
   assert.equal((await azure.listHosts())[0].activeTurnsCount, 1);
 
-  const sample = { cpuPct: 0, memoryPct: 80, sampledAtMs: Date.now() - 10_000 };
+  const metrics = { cpuPct: 0, memoryPct: 80, diskFreePct: 4, diskFreeGb: 5, orphanWorktreesCount: 7 };
+  const sample = { ...metrics, sampledAtMs: Date.now() - 10_000 };
   const machineGroupId = 'mg_' + 'cd'.repeat(16);
   const reported = await azure.upsertHost({
     hostId: 'worker', queuedTurnsCount: 0, machineGroupId, loadSummary: { ...sample, raw: 'private' },
@@ -133,7 +135,7 @@ test('memory and Azure heartbeat storage omit legacy limits, including from old 
   assert.equal(persisted.machineGroupId, machineGroupId);
   assert.equal((await azure.getHost('worker')).queuedTurnsCount, 0);
   assert.deepEqual(projectHostTelemetry((await azure.listHosts())[0], Date.parse(reported.lastSeenAt)), {
-    queuedTurnsCount: 0, machineGroupId, loadSummary: { cpuPct: 0, memoryPct: 80, freshness: 'fresh' },
+    queuedTurnsCount: 0, machineGroupId, loadSummary: { ...metrics, freshness: 'fresh' }, resourcePressure: 'disk_low',
   });
   await azure.upsertHost({ hostId: 'worker', queuedTurnsCount: null, machineGroupId: null, loadSummary: null });
   assert.equal((await azure.getHost('worker')).loadSummary, null);
@@ -143,7 +145,7 @@ test('memory and Azure heartbeat storage omit legacy limits, including from old 
 test('host telemetry preserves measured zero, expires by sample age, and rejects raw values', () => {
   const now = 1_800_000_000_000;
   const opaque = 'mg_' + 'e9'.repeat(16);
-  const unknown = { cpuPct: 'unknown', memoryPct: 'unknown', freshness: 'unknown' };
+  const unknown = { cpuPct: 'unknown', memoryPct: 'unknown', ...noResources, freshness: 'unknown' };
   const input = {
     queuedTurnsCount: 0,
     machineGroupId: opaque,
@@ -152,25 +154,26 @@ test('host telemetry preserves measured zero, expires by sample age, and rejects
   const record = normalizeHostHeartbeatTelemetry(input, now);
   assert.deepEqual(record, {
     machineGroupId: opaque,
-    loadSummary: { cpuPct: 0, memoryPct: 70, sampledAtMs: now - 20_000 },
+    loadSummary: { cpuPct: 0, memoryPct: 70, ...noResources, sampledAtMs: now - 20_000 },
   });
   const host = { ...record, queuedTurnsCount: 0, lastSeenAt: new Date(now).toISOString() };
   assert.deepEqual(projectHostTelemetry(host, now + 40_000), {
-    queuedTurnsCount: 0, machineGroupId: opaque, loadSummary: { cpuPct: 0, memoryPct: 70, freshness: 'fresh' },
+    queuedTurnsCount: 0, machineGroupId: opaque,
+    loadSummary: { cpuPct: 0, memoryPct: 70, ...noResources, freshness: 'fresh' }, resourcePressure: 'none',
   });
   assert.deepEqual(projectHostTelemetry(host, now + 40_001).loadSummary, unknown);
   assert.deepEqual(projectHostTelemetry(host, now + 90_001), {
-    queuedTurnsCount: null, machineGroupId: opaque, loadSummary: unknown,
+    queuedTurnsCount: null, machineGroupId: opaque, loadSummary: unknown, resourcePressure: 'none',
   });
   for (const ageMs of [undefined, -1, 60_001, '0']) {
     assert.equal(normalizeHostHeartbeatTelemetry({ ...input, loadSummary: { ...input.loadSummary, ageMs } }, now).loadSummary, null);
   }
   assert.deepEqual(normalizeHostHeartbeatTelemetry({
     machineGroupId: 'aa'.repeat(16),
-    loadSummary: { ...input.loadSummary, cpuPct: 1.7 },
+    loadSummary: { ...input.loadSummary, cpuPct: 1.7, diskFreePct: 101, diskFreeGb: '4', orphanWorktreesCount: -1 },
   }, now), {
     machineGroupId: null,
-    loadSummary: { cpuPct: 'unknown', memoryPct: 70, sampledAtMs: now - 20_000 },
+    loadSummary: { cpuPct: 'unknown', memoryPct: 70, ...noResources, sampledAtMs: now - 20_000 },
   });
 });
 
@@ -182,16 +185,29 @@ test('host telemetry tolerates a slightly faster writer clock without reviving e
     queuedTurnsCount: 2,
     loadSummary: { cpuPct: 0, memoryPct: 70, sampledAtMs: seenAt - 1_000 },
   };
-  const unknown = { cpuPct: 'unknown', memoryPct: 'unknown', freshness: 'unknown' };
+  const unknown = { cpuPct: 'unknown', memoryPct: 'unknown', ...noResources, freshness: 'unknown' };
   assert.deepEqual(projectHostTelemetry(host, now), {
-    queuedTurnsCount: 2, loadSummary: { cpuPct: 0, memoryPct: 70, freshness: 'fresh' },
+    queuedTurnsCount: 2, loadSummary: { cpuPct: 0, memoryPct: 70, ...noResources, freshness: 'fresh' }, resourcePressure: 'none',
   });
   assert.deepEqual(projectHostTelemetry({
     ...host, loadSummary: { ...host.loadSummary, sampledAtMs: seenAt - 60_001 },
-  }, now), { queuedTurnsCount: 2, loadSummary: unknown });
-  assert.deepEqual(projectHostTelemetry(host, now - 10_000), { queuedTurnsCount: null, loadSummary: unknown });
+  }, now), { queuedTurnsCount: 2, loadSummary: unknown, resourcePressure: 'none' });
+  assert.deepEqual(projectHostTelemetry(host, now - 10_000),
+    { queuedTurnsCount: null, loadSummary: unknown, resourcePressure: 'none' });
 });
 
+test('fresh resource pressure uses inclusive RAM/percent and strict free GiB boundaries', () => {
+  const now = 1_800_000_000_000;
+  for (const [memoryPct, diskFreePct, diskFreeGb, expected] of [
+    [80, 5.01, 2, 'none'], [90, 5.01, 2, 'memory_high'], [80, 5, 2, 'disk_low'],
+    [80, null, 1.999, 'disk_low'], [90, 0, 0, 'critical'], [undefined, 0, 0, 'disk_low'],
+  ]) {
+    const host = { lastSeenAt: new Date(now).toISOString(),
+      loadSummary: { memoryPct, diskFreePct, diskFreeGb, sampledAtMs: now } };
+    assert.equal(projectHostTelemetry(host, now).resourcePressure, expected);
+    assert.equal(projectHostTelemetry(host, now + 60_001).resourcePressure, 'none');
+  }
+});
 test('load routing keeps fresh low load ahead of unknown, respects backlog and avoids a saturated machine', () => {
   const now = 1_800_000_000_000;
   const node = (hostId, cpuPct, { ageMs = 0, activeTurnsCount = 0, queuedTurnsCount = 0 } = {}) => ({
@@ -209,6 +225,31 @@ test('load routing keeps fresh low load ahead of unknown, respects backlog and a
   const unknownQueue = node('unknown-queue', 0, { queuedTurnsCount: null });
   const knownIdle = node('known-idle', 20);
   assert.ok(createHostLoadComparator([unknownQueue, knownIdle], now)(knownIdle, unknownQueue) < 0);
+});
+
+test('Azure heartbeat CAS persists the first outstanding update and resets it at convergence', async (t) => {
+  const azure = Object.create(AzureStorageStore.prototype);
+  azure._ensureInit = async () => {};
+  let entity;
+  azure.hostsTable = {
+    getEntity: async () => { if (!entity) throw { statusCode: 404 }; return entity; },
+    createEntity: async (value) => { entity = { ...value, etag: 'initial' }; },
+    updateEntity: async (value, _mode, { etag }) => {
+      assert.equal(etag, entity.etag);
+      entity = { ...value, etag: `${etag}-next` };
+    },
+  };
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const heartbeat = (updateStatus) => azure.upsertHost({
+    hostId: 'worker', version: '1.0.0', ...(updateStatus ? { updateStatus } : {}),
+  }, { isUpdateAvailable: (record) => record.updateStatus?.currentSha !== 'current' });
+  const first = await heartbeat({ currentSha: 'previous' });
+  t.mock.timers.tick(86_400_000);
+  assert.equal((await heartbeat()).updateAvailableSince, first.lastSeenAt);
+  assert.equal((await azure.getHost('worker')).updateAvailableSince, first.lastSeenAt);
+  assert.equal((await heartbeat({ currentSha: 'current' })).updateAvailableSince, null);
+  assert.equal((await heartbeat()).updateAvailableSince, null);
+  assert.equal((await azure.getHost('worker')).updateAvailableSince, null);
 });
 
 test('synthetic heavy jobs reduce same-machine overlap and waiting without double-counting machine samples', () => {

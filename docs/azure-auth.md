@@ -19,7 +19,12 @@ Owners can replace repository bindings with `PUT /api/azure/bindings`:
 {"bindings":{"owner/repo":{"profileId":"team","subscriptionId":"11111111-2222-3333-4444-555555555555","label":"Team"}}}
 ```
 
-Repository names are normalized to lowercase. Optional subscription and tenant IDs
+Projects and Azure bindings accept GitHub `owner/repo` and Azure DevOps Git
+addresses (modern/legacy HTTPS and v3 SSH). For example,
+`https://example-org.visualstudio.com/DefaultCollection/Release%20Core/_git/Review%20Portal`
+matches the same workspace and binding as
+`dev.azure.com/example-org/release%20core/review%20portal`. Keys are lowercased
+and spaces are encoded as `%20`. Optional subscription and tenant IDs
 must be UUIDs. Named profiles match `^[a-z0-9][a-z0-9_-]{0,31}$` and resolve to
 `~/.web-agent-hub/azure-profiles/<profileId>`. `default` resolves to `~/.azure`,
 ignoring inherited `AZURE_CONFIG_DIR`. Symlink/junction profile paths are rejected.
@@ -27,6 +32,67 @@ Owners manage profiles from Settings → Agent nodes → Azure CLI. Device Code 
 creates a named profile without touching native `~/.azure`; `default` is read-only
 for remote management. Login, subscription changes and logout of `default` are
 rejected by both the API and host. Existing Phase 1 task-routing behavior is unchanged.
+
+For Azure DevOps, host workspace readiness checks the effective HTTPS or SSH push
+remote with a non-interactive Git dry run. This checks access to the push endpoint
+without updating refs or proving branch-specific permissions or policies. Azure
+CLI profile bindings do not supply Git credentials: configure a non-interactive
+Git credential helper for HTTPS or a trusted host key and usable SSH key for SSH.
+ADO workspaces report Git push readiness independently. Automated PR creation
+and deterministic merge commands remain GitHub-only.
+
+## Azure DevOps PR review
+
+For a Super Master implementation bound to an ADO repository, submit a structured
+`pr_ready` receipt with its browser PR URL (`dev.azure.com` or `*.visualstudio.com`,
+including legacy `DefaultCollection` URLs),
+PR number, 40-character source SHA, risk tier and check evidence. The Hub rejects
+cross-repository or conflicting receipts; prose is not proof.
+Both adapters expose `submit_pr_ready` on an eligible turn with a canonical ADO
+binding. Pass the PR number, source SHA, risk tier and successful check names;
+the browser URL is synthesized from the binding unless a same-repo URL is
+provided. The tool stages evidence only. For ADO it also accepts the existing
+`live_e2e` declaration with a non-exempt track.
+
+The Hub routes an isolated read-only Critic to an updated DSH or Copilot host
+advertising a connected, authenticated `ado` or `azure-devops` MCP. That MCP must
+be able to read the full PR diff (iteration changes and exact commit file contents),
+policy evaluations and Pipeline builds. The Critic checks the exact source SHA
+(or its current server-generated PR validation merge commit), all required checks,
+and each acceptance criterion. Check names match case-insensitively; missing or
+ambiguous matches fail verification. Missing tools, incomplete diffs and inconclusive
+policies/checks cannot pass. An installed `az` CLI alone is not a verifier capability:
+these turns do not open a shell or invoke unrestricted CLI commands.
+Copilot also denies ADO MCP calls outside the read allowlist before execution,
+including on ADO-scoped asks. An ADO re-review includes the prior blockers and
+reviews the full diff again because the Hub has not independently pinned an ADO
+base and ancestry range for a focused repair review.
+
+ADO pre-merge passes require an Owner Decision Inbox approval bound to the reviewed
+SHA by default. `WAH_ADO_PR_NO_APPROVAL_REPOS` may list exact comma-separated canonical
+ADO repo keys to waive that provider default; an explicit L3 or another human
+boundary still requires approval. Approval closes the Decision Inbox item and
+routes verified follow-ups; it does not satisfy a merge-dependent follow-up or complete the PR.
+An authorized human completes it in ADO after confirming the approved head and
+current branch policies; the Hub neither bypasses policy nor reports a merge receipt.
+
+### Phase 1 host lifecycle primitives
+
+The shared adapter can create or reuse an active same-branch PR, edit title or
+description, and read PR state, blocking policy evaluations, current-commit builds
+and review threads. For agent or human review comments, it posts the full fix
+commit SHA before marking the thread `fixed`. A failed resolution can leave the
+reply posted: inspect the thread before retrying. Reopened and pending threads
+count as unresolved; deleted/system-only threads do not. New read-only review
+receipts may opt in with `threadsReviewed: true` and `unresolvedThreadCount: 0`;
+older receipts that omit both fields remain valid.
+
+These primitives use the existing Azure CLI session in the selected `AZURE_CONFIG_DIR`.
+The short-lived bearer is sent only to Azure DevOps, never to the Hub. Heartbeats
+advertise a numeric implementation version, not authentication or write permission.
+The Auto-Complete primitive rechecks the reviewed SHA and sets `bypassPolicy: false`,
+but Azure DevOps does not document an atomic or persistent SHA pin for Auto-Complete.
+The Hub does not call it in Phase 1. See the [verified contracts](research/2026-12-18-ado-pr-lifecycle-contracts.md).
 
 ## Remote operations
 

@@ -131,14 +131,15 @@ test('real enqueue helper retains composer on failure and never clears another s
   let consume = 0;
   const state = {
     activeSessionId: 'a', pendingAttachments: [{ attachmentId: 'image' }],
-    pendingReplyTo: { messageId: 'quote' }, selectedModel: 'm', executionMode: 'hitl',
+    pendingReplyTo: { messageId: 'quote', role: 'assistant', senderName: 'Alex', snippet: 'The conclusion' },
+    selectedModel: 'm', executionMode: 'hitl',
   };
   const els = { promptInput: { value: 'draft' } };
   const sent = [];
   const session = { sessionId: 'a', hostId: 'host-a', workspaceId: 'repo-a' };
   const once = { hostId: session.hostId, workspaceId: session.workspaceId, effort: 'auto' };
   const composerReasoningOverrides = new Map([[session.sessionId, once]]);
-  const context = actualFunctions(['getComposerReasoningOverride', 'clearComposerReasoningOverride', 'enqueueComposerDraft'], {
+  const context = actualFunctions(['composerModelOverride', 'getComposerReasoningOverride', 'clearComposerReasoningOverride', 'enqueueComposerDraft'], {
     state, els, getActiveSession: () => session, isReadonlyWatchSession: () => false,
     canEditComposerReasoning: () => true, composerReasoningOverrides, renderSuperMasterReasoningPicker() {},
     snapshotPageContext: () => ({ path: '/at-enqueue' }),
@@ -158,7 +159,9 @@ test('real enqueue helper retains composer on failure and never clears another s
   fail = false;
   await context.enqueueComposerDraft();
   assert.equal(sent[1].sessionId, 'a');
-  assert.equal(sent[1].body.replyTo.messageId, 'quote');
+  assert.deepEqual({ ...sent[1].body.replyTo }, {
+    messageId: 'quote', role: 'assistant', senderName: 'Alex', excerpt: 'The conclusion',
+  });
   assert.equal(sent[1].body.model, 'm');
   assert.equal(sent[1].body.pageContext.path, '/at-enqueue');
   assert.equal(sent[1].body.reasoningEffort, 'auto');
@@ -269,14 +272,30 @@ test('reorder, edit and collapsed summaries preserve attachment and quote metada
   assert.equal(edited[0].attachments, attachments);
   assert.equal(edited[0].replyTo, replyTo);
   assert.throws(() => QueueManager.editQueuedTurn(list, 'a', 'two', '  '), /Enter a message/);
-  assert.equal(QueueManager.summarizeQueuedTurn(edited[0]), '↩ Alex · （1 个附件）');
+  assert.deepEqual(QueueManager.summarizeQueuedTurn(edited[0]), {
+    text: '（1 个附件）', quote: { messageId: '', text: '↩ Alex' }, editAttachments: '1 个附件（保持不变）',
+  });
+});
+
+test('queue summarizes the reply separately and resolves missing excerpts from a loaded message', () => {
+  const replyTo = { messageId: 'm1' };
+  const item = turn('short', 'a', { prompt: '嗯  都改一下', replyTo });
+  const resolveMessage = (id) => id === 'm1'
+    ? { senderName: '助手', snippet: '## **结论：**\n> [说明](https://example.com) <b>如下</b>' } : null;
+  assert.deepEqual(QueueManager.summarizeQueuedTurn(item, resolveMessage), {
+    text: '嗯 都改一下', quote: { messageId: 'm1', text: '↩ 助手：结论： 说明 如下' }, editAttachments: '',
+  });
+  assert.deepEqual(QueueManager.summarizeQueuedTurn(item).quote, { messageId: 'm1', text: '↩ 引用消息' });
+  assert.equal(QueueManager.summarizeQueuedTurn({
+    ...item, replyTo: { ...replyTo, senderName: 'Alex', excerpt: 'Stored', snippet: 'Older' },
+  }, resolveMessage).quote.text, '↩ Alex：Stored');
 });
 
 test('browser global exposes server queue helpers without CommonJS', () => {
   const context = {};
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../../web/queue-manager.js'), 'utf8'), context);
   assert.equal(typeof context.QueueManager.createServerQueue, 'function');
-  assert.equal(context.QueueManager.summarizeQueuedTurn(turn('Browser')), 'Browser');
+  assert.equal(context.QueueManager.summarizeQueuedTurn(turn('Browser')).text, 'Browser');
 });
 
 test('append clears pending key on deterministic 4xx client errors and bounds map growth via LRU', async () => {
@@ -341,14 +360,14 @@ test('real upsertSessionStream caps oversized stream text and evicts excess back
   assert.equal(state.sessionStreams.has('active-s'), true, 'active session stream must never be evicted');
 });
 
-test('real loadMessages drops stale out-of-order responses for the same session', async () => {
+test('real loadMessages reconciles a Project Lead transition and ignores an older response', async () => {
   const resolvers = [];
   const state = {
     activeSessionId: 's1',
     loadMessagesSeq: 0,
     messages: [],
     messagePaging: { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false },
-    sessions: [{ sessionId: 's1', title: 'Initial', updatedAt: '2026-01-01T00:00:00Z' }],
+    sessions: [{ sessionId: 's1', title: 'Initial', updatedAt: '2026-01-01T00:00:00Z', sessionRole: 'project_coordinator' }],
     syncingSessionState: false,
     loadingSession: false,
     streamingTurnId: null,
@@ -362,9 +381,12 @@ test('real loadMessages drops stale out-of-order responses for the same session'
   };
   const els = { chatTitle: { textContent: '' } };
   let renderCount = 0;
-  const context = actualFunctions(['loadMessages'], {
+  const renderedHosts = [];
+  const transitions = [];
+  const context = actualFunctions(['loadMessages', 'isProjectLead'], {
     state,
     els,
+    branding: { renderActiveRole() {} },
     async refreshQueue() {},
     computeMessagesRenderSignature: (msgs) => JSON.stringify(msgs.map((m) => m.messageId)),
     api: () => new Promise((resolve) => { resolvers.push(resolve); }),
@@ -374,17 +396,20 @@ test('real loadMessages drops stale out-of-order responses for the same session'
     mergePagedMessages: (_existing, incoming) => incoming,
     forgetProvisionalFinals() {},
     boundMessageWindow() {},
-    rememberSuperMasterTransition() {},
+    isRoomSession: () => false,
+    rememberSuperMasterTransition: (session) => transitions.push(session.hostId),
     getGithubAuth: () => ({ restoreSession() {} }),
     markSessionRead() {},
     renderBackToSourceButton() {},
     syncPeerControls() {},
     renderSessions() {},
     renderRoomBatchBanner() {},
-    renderHosts() {},
+    renderHosts() { renderedHosts.push(state.selectedHostId); },
+    renderCopilotQuota() {},
     setSessionLoading() {},
     startFallbackPolling() {},
     pruneCompletedRoomStreams: () => false,
+    refreshLegacyQueueQuotes() {},
     renderStreamingControls() {},
     clearSessionStream() {},
     isRoomSessionBusyOnServer: () => false,
@@ -403,11 +428,12 @@ test('real loadMessages drops stale out-of-order responses for the same session'
   // Newer request resolves first
   resolvers[1]({
     messages: [{ messageId: 'm-new', role: 'assistant', content: 'newer' }],
-    session: { sessionId: 's1', title: 'Newer Title' },
+    session: { sessionId: 's1', title: 'Newer Title', hostId: 'h2', updatedAt: '2026-01-02T00:00:00Z' },
   });
   await p2;
   assert.deepEqual(state.messages.map((m) => m.messageId), ['m-new']);
   assert.equal(els.chatTitle.textContent, 'Newer Title');
+  assert.deepEqual(transitions, ['h2']);
 
   // Stale request resolves later and MUST be ignored
   const rendersAfterNew = renderCount;
@@ -419,6 +445,8 @@ test('real loadMessages drops stale out-of-order responses for the same session'
   assert.deepEqual(state.messages.map((m) => m.messageId), ['m-new']);
   assert.equal(els.chatTitle.textContent, 'Newer Title');
   assert.equal(renderCount, rendersAfterNew);
+  assert.deepEqual(renderedHosts, ['h2']);
+  assert.deepEqual(transitions, ['h2']);
 });
 
 test('real dispatchTurn protects destination session on success and rollback after mid-flight session switch', async () => {
@@ -451,7 +479,7 @@ test('real dispatchTurn protects destination session on success and rollback aft
     promptInput: { value: '' },
     chatTitle: { textContent: '新对话' },
   };
-  const context = actualFunctions(['getComposerReasoningOverride', 'dispatchTurn'], {
+  const context = actualFunctions(['composerModelOverride', 'getComposerReasoningOverride', 'dispatchTurn'], {
     state,
     els,
     canEditComposerReasoning: () => false,
@@ -622,10 +650,17 @@ test('real connectRealtime requires joinGroup ACK, handles WS error, and closes 
   await connectPromise;
   assert.equal(reconcileStarted, 1);
 
-  // 2. Advance clock past 45s silent window -> watchdog sends probe; advance past 10s with no reply -> closes socket + starts fallback
-  const livenessTimer = [...activeTimers.values()].find((t) => t.interval && t.ms === 15000);
+  // 2. Do not probe a hidden tab or a socket idle for less than three minutes.
+  const livenessTimer = [...activeTimers.values()].find((t) => t.interval && t.ms === 30000);
   assert.ok(livenessTimer, 'liveness watchdog interval must be active');
-  now += 46000;
+  now += 179999;
+  livenessTimer.fn();
+  assert.equal(ws1.sent.length, 2);
+  context.document.visibilityState = 'hidden';
+  now += 1;
+  livenessTimer.fn();
+  assert.equal(ws1.sent.length, 2);
+  context.document.visibilityState = 'visible';
   livenessTimer.fn();
   assert.equal(ws1.sent.length, 3);
   assert.equal(ws1.sent[2].type, 'joinGroup');

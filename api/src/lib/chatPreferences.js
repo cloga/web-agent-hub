@@ -1,6 +1,7 @@
 'use strict';
 
 const { isPlainObject } = require('./pageContext');
+const { resolveSuperMasterEffectiveModel } = require('./superMaster');
 const { CONCRETE_REASONING_EFFORTS } = require('./superMasterReasoning');
 
 const DIRECT_CHAT_REASONING_EFFORTS = Object.freeze([...CONCRETE_REASONING_EFFORTS, 'auto', 'model-default']);
@@ -44,6 +45,23 @@ function applyChatPreferenceEdits(current, edits) {
   return next;
 }
 
+function resolveSessionModelPreference({ session, host, bodyModel }) {
+  const explicitModel = bodyModel ? String(bodyModel).trim().slice(0, 80) : '';
+  if (explicitModel) return { explicitModel, effectiveModel: explicitModel };
+  const preference = session.chatPreferences?.model?.value;
+  if (preference?.mode === 'automatic') return { effectiveModel: '', useHostDefaultModel: true };
+  const model = preference?.mode === 'pinned' ? preference.id : session.preferredModel || '';
+  if (!session.isSuperMaster) return { effectiveModel: model };
+  const result = resolveSuperMasterEffectiveModel(model, host);
+  return { ...result, useHostDefaultModel: result.fallback && preference?.mode === 'pinned' };
+}
+
+function withSuperMasterEffectiveModel(session, host) {
+  if (!session.isSuperMaster) return session;
+  const { effectiveModel, reason } = resolveSessionModelPreference({ session, host });
+  return { ...session, effectiveModel, modelFallbackNotice: reason || '' };
+}
+
 function resolveDirectChatReasoning({ session, hostAdapterType = '', bodyReasoningEffort } = {}) {
   const adapter = String(hostAdapterType || session?.agentType || '').trim().toLowerCase();
   const rawOverride = bodyReasoningEffort !== undefined && bodyReasoningEffort !== null
@@ -78,9 +96,20 @@ function resolveDirectChatReasoning({ session, hostAdapterType = '', bodyReasoni
   return { ok: true, reasoningEffort: '', isOneTurnOverride: false, selectedMode: '' };
 }
 
+function projectLeadReasoningMode(session, policyEffort) {
+  const preference = session.chatPreferences?.reasoning?.value;
+  if (preference?.mode === 'adaptive') return 'adaptive';
+  if (preference?.mode === 'model-default') return 'auto';
+  if (preference?.mode === 'pinned') return preference.effort;
+  return policyEffort;
+}
+
 module.exports = {
   DIRECT_CHAT_REASONING_EFFORTS,
   parseChatPreferenceEdits,
   applyChatPreferenceEdits,
+  resolveSessionModelPreference,
+  withSuperMasterEffectiveModel,
   resolveDirectChatReasoning,
+  projectLeadReasoningMode,
 };

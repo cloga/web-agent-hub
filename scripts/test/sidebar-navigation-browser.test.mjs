@@ -1,30 +1,255 @@
 import assert from 'node:assert/strict';
+import { mkdir } from 'node:fs/promises';
+import Module, { createRequire } from 'node:module';
+import path from 'node:path';
 import { test } from 'node:test';
 import { launchBrowser } from '../ux-probe/browser.mjs';
 import { renderLocalState, serveLocalSite } from '../ux-probe/local-site.mjs';
 
+for (const width of [360, 1280]) {
+  test(`real browser: owner can mute Fleet Health findings and safely update at ${width}px`, async (t) => {
+    const site = await serveLocalSite({ bootstrap: true }); t.after(() => site.close());
+    const browser = await launchBrowser(); t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width, height: 800 }, locale: 'zh-CN',
+      hasTouch: width === 360, isMobile: width === 360 });
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    const patchKey = `git:push_warning:owner/${'r'.repeat(60)}`;
+    const writes = [];
+    let muted = false;
+    let updating = false;
+    let member = { memberId: 'owner', role: 'owner' };
+    await page.route('**/api/**', (route) => {
+      const request = route.request();
+      const { pathname } = new URL(request.url());
+      const json = (body) => route.fulfill({ json: body });
+      if (pathname === '/api/auth/me') return json({ authenticated: true, member });
+      if (pathname === '/api/projects') return json({ projects: [] });
+      if (pathname === '/api/fleet/health') {
+        assert.equal(member.role, 'owner');
+        return json({
+          state: 'healthy', metrics: { enabledHosts: 1, healthyOnlineHosts: 1, activeDefects: muted ? 2 : 3, mutedDefects: Number(muted) },
+          hosts: [{
+            hostId: 'worker', displayName: 'Test agent', online: true, enabled: true, registered: true,
+            updateAvailable: true, safeUpdateEligible: true,
+            cooldowns: updating ? [{ key: 'version:update_available', expiresAt: '2026-12-19T00:00:00Z' }] : [],
+            inactiveMutedDefects: [], defects: [
+              { key: 'version:update_available', remediationClass: 'l1_l2_deterministic' },
+              { key: patchKey, remediationClass: 'l2_cho_diagnose', muted },
+              { key: 'auth:copilot_signed_out', remediationClass: 'l3_human_required' },
+            ],
+          }],
+        });
+      }
+      if (pathname === '/api/fleet/hosts/worker/muted-defects') {
+        assert.equal(request.method(), 'PATCH');
+        const patch = request.postDataJSON();
+        writes.push(patch);
+        muted = patch.muted;
+        return json({ mutedDefects: muted ? [patchKey] : [] });
+      }
+      if (pathname === '/api/fleet/hosts/worker/remediate') {
+        assert.equal(request.method(), 'POST');
+        writes.push(request.postDataJSON());
+        updating = true;
+        return json({ dispatched: true });
+      }
+      if (pathname === '/api/pubsub/negotiate') return json({ mode: 'polling' });
+      return json({});
+    });
+    async function openSettings() {
+      await page.goto(site.url);
+      await page.locator('#app-view').waitFor();
+      if (width === 360) await page.locator('#menu-btn').click();
+      await page.locator('#devices-btn').click();
+      await page.locator('#admin-modal').waitFor();
+    }
+
+    await openSettings();
+    const panel = page.locator('#fleet-health-panel');
+    await page.locator('#tab-btn-agents').click();
+    await panel.getByText(/1\/1 个健康在线/).click();
+    const defect = panel.locator('.azure-profile').filter({ hasText: patchKey });
+    await defect.getByRole('button', { name: '静默', exact: true }).click();
+    await defect.getByText('已静默', { exact: true }).waitFor();
+    await defect.getByRole('button', { name: '取消静默' }).click();
+    await defect.getByRole('button', { name: '静默', exact: true }).waitFor();
+    const update = panel.getByRole('button', { name: '立即安全更新' });
+    assert.ok((await update.boundingBox()).height >= 36);
+    await update.click();
+    await panel.getByText(/冷却至/).waitFor();
+    assert.equal(await update.isDisabled(), true);
+    for (const badge of ['自动自愈 L1/L2', '需 CHO 排查 L2', '需人工处理 L3']) {
+      assert.equal(await panel.getByText(badge, { exact: true }).isVisible(), true);
+    }
+    assert.ok(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    assert.deepEqual(writes, [{ key: patchKey, muted: true }, { key: patchKey, muted: false }, { action: 'update' }]);
+
+    member = { memberId: 'reader', role: 'family' };
+    await openSettings();
+    assert.equal(await page.locator('#tab-btn-agents').isVisible(), false);
+    assert.equal(await panel.isVisible(), false);
+    assert.deepEqual(errors, []);
+  });
+}
+
+for (const [width, locale] of [[360, 'zh-CN'], [1280, 'en']]) {
+  test(`real browser: owner previews, saves and resets Hub branding at ${width}px`, { timeout: 60_000 }, async t => {
+    const site = await serveLocalSite({ bootstrap: true }); t.after(() => site.close());
+    const browser = await launchBrowser(); t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width, height: 800 }, locale, reducedMotion: 'reduce',
+      hasTouch: width === 360, isMobile: width === 360 });
+    page.setDefaultTimeout(8000);
+    const isEnglish = locale === 'en';
+    const defaults = {
+      brand: { en: 'Manifest', zh: '妄想成真', subtitle: '画饼输入，现实输出' },
+      roles: { chief: { en: 'Chief', zh: '赛博智囊' }, lead: { en: 'Lead', zh: '赛博灯神' },
+        builder: { en: 'Builder', zh: '赛博牛马' }, reviewer: { en: 'Reviewer', zh: '审校员' } },
+    };
+    const brandPatch = { en: 'Orbit & Co', zh: '轨道', subtitle: '' };
+    const roles = { chief: { en: 'Pilot', zh: '领航员' }, lead: { en: 'Captain', zh: '队长' },
+      builder: { en: 'Maker', zh: '创作者' }, reviewer: { en: 'Auditor', zh: '核查员' } };
+    let settings;
+    let account = 'owner';
+    const writes = [];
+    const updatedAt = new Date().toISOString();
+    const sessions = [
+      { sessionId: 'room', title: 'Preserved project name', kind: 'room', participants: ['host'], leadHostId: 'host', updatedAt },
+      { sessionId: 'chief', title: 'Super Master', isSuperMaster: true, sessionRole: 'super_master', hostId: 'host', updatedAt },
+      { sessionId: 'build', title: 'Build task', hostId: 'host', workOrderId: 'order', workOrderRoomId: 'room', updatedAt },
+      { sessionId: 'review', title: 'Review task', hostId: 'host', isSuperMaster: true, sessionRole: 'super_master_verifier', updatedAt },
+    ];
+    await page.route('**/api/**', route => {
+      const request = route.request();
+      const { pathname } = new URL(request.url());
+      const json = (body, status = 200) => route.fulfill({ json: body, status });
+      if (pathname === '/api/auth/me') return account
+        ? json({ authenticated: true, member: { memberId: account, role: account }, branding: settings })
+        : json({ authenticated: false, branding: { brand: settings?.brand ?? defaults.brand } });
+      if (pathname === '/api/settings/branding') {
+        assert.equal(request.method(), 'PATCH');
+        const patch = request.postDataJSON();
+        writes.push(patch);
+        if (patch.brand?.en?.includes('<')) return json({ error: 'Use plain text.' }, 400);
+        settings = patch.reset ? defaults : { brand: brandPatch, roles };
+        return json({ branding: settings });
+      }
+      if (pathname === '/api/projects') return json({ projects: [] });
+      if (pathname === '/api/hosts') return json({ hosts: [{ hostId: 'host', displayName: 'Test agent', adapterType: 'dsh', online: true }] });
+      if (pathname === '/api/sessions') return json({ sessions });
+      if (pathname === '/api/pubsub/negotiate') return json({ mode: 'polling' });
+      const [, id] = pathname.match(/^\/api\/sessions\/([^/]+)\/messages$/) || [];
+      if (id) return json({ session: sessions.find(item => item.sessionId === id), messages: [] });
+      return json({});
+    });
+    const goto = async (session = 'room') => {
+      await page.goto(`${site.url}/?session=${session}`);
+      await page.locator('#app-view').waitFor();
+    };
+    const openSettings = async () => {
+      if (!isEnglish) await page.locator('#menu-btn').click();
+      await page.locator('#devices-btn').click();
+      await page.locator('#admin-modal').waitFor();
+    };
+    const language = isEnglish ? 'en' : 'zh';
+    const editor = page.locator('#branding-settings');
+    const input = name => editor.locator(`input[name="${name}"]`);
+    const save = editor.locator('button[type=submit]');
+    const status = editor.getByRole('status');
+    const sidebarBrand = page.locator('#brand-title');
+    const previewRoles = editor.locator('.branding-preview li');
+    const defaultRolePreview = Object.values(defaults.roles).map(({ en, zh }) => `${en} · ${zh}`);
+
+    await goto();
+    await openSettings();
+    assert.equal(await sidebarBrand.textContent(), defaults.brand[language]);
+    assert.equal(await page.locator('.sm-entry-label').textContent(), defaults.roles.chief[language]);
+    assert.deepEqual(await previewRoles.allTextContents(), defaultRolePreview);
+    for (const [role, { zh }] of Object.entries(defaults.roles)) {
+      assert.equal(await input(`roles.${role}.zh`).getAttribute('placeholder'), zh);
+    }
+    await input('brand.en').fill('<b>Not markup</b>');
+    assert.match(await editor.locator('.branding-preview strong').textContent(), /<b>Not markup<\/b>/);
+    assert.equal(await editor.locator('.branding-preview b').count(), 0);
+    await save.click();
+    await status.getByText(/Use plain text/).waitFor();
+    assert.deepEqual(writes[0], { brand: { en: '<b>Not markup</b>' } });
+    assert.equal(await sidebarBrand.textContent(), defaults.brand[language], 'a failed save does not change the active brand');
+
+    for (const [key, value] of Object.entries(brandPatch)) await input(`brand.${key}`).fill(value);
+    for (const [role, labels] of Object.entries(roles)) {
+      for (const [key, value] of Object.entries(labels)) await input(`roles.${role}.${key}`).fill(value);
+    }
+    assert.equal(await editor.locator('.branding-preview p').isVisible(), false);
+    assert.deepEqual(await previewRoles.allTextContents(),
+      Object.values(roles).map(({ en, zh }) => `${en} · ${zh}`));
+    assert.equal(await sidebarBrand.textContent(), defaults.brand[language], 'draft stays in the preview until saved');
+    await save.click();
+    await status.getByText(isEnglish ? 'Saved.' : '已保存。', { exact: true }).waitFor();
+    assert.deepEqual(writes[1], { brand: brandPatch, roles });
+    assert.equal(await sidebarBrand.textContent(), brandPatch[language]);
+    assert.ok((await page.title()).startsWith(brandPatch[language]));
+    assert.equal(await page.locator('.sm-entry-label').textContent(), roles.chief[language]);
+    assert.equal(await page.locator('#host-status-text [data-hub-role="lead"]').textContent(), roles.lead[language]);
+    assert.equal(await page.locator('#chat-title').textContent(), 'Preserved project name');
+    assert.equal(await page.locator('#login-brand-title').textContent(), brandPatch[language]);
+    assert.equal(await page.locator('#login-brand-subtitle').evaluate(el => el.hidden), true);
+    assert.ok(await editor.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'editor must fit the settings dialog');
+    assert.ok((await save.boundingBox()).height >= 36);
+
+    if (isEnglish) {
+      for (const [id, expected] of [['build', roles.builder.en], ['review', roles.reviewer.en]]) {
+        await goto(id);
+        const badge = page.locator('#chat-role-badge');
+        await badge.waitFor();
+        assert.equal(await badge.textContent(), expected);
+      }
+      account = 'family';
+      await goto();
+      await openSettings();
+      assert.equal(await editor.isVisible(), false);
+      account = null;
+      await page.goto(site.url);
+      await page.locator('#login-view').waitFor();
+      assert.equal(await page.locator('#login-brand-title').textContent(), brandPatch.en);
+      assert.equal(await page.locator('#login-brand-subtitle').isVisible(), false);
+      account = 'owner';
+      await goto();
+      await openSettings();
+    }
+    await editor.locator('[data-branding-reset]').click();
+    await status.getByText(isEnglish ? 'Defaults restored.' : '已恢复默认。', { exact: true }).waitFor();
+    assert.deepEqual(writes.at(-1), { reset: true });
+    assert.equal(await sidebarBrand.textContent(), defaults.brand[language]);
+    assert.equal(await page.locator('.sm-entry-label').textContent(), defaults.roles.chief[language]);
+    assert.equal(await input('brand.subtitle').inputValue(), defaults.brand.subtitle);
+    assert.deepEqual(await previewRoles.allTextContents(), defaultRolePreview);
+  });
+}
+
 const copy = {
-  'zh-CN': { heads: ['收藏', '机器', '群聊', '游戏房'], games: ['谁是卧底', '狼人杀', '角色扮演沙盒'],
+  'zh-CN': { heads: ['项目', '机器', '群聊', '游戏房'], games: ['谁是卧底', '狼人杀', '角色扮演沙盒'],
     times: ['刚刚', '7分钟', '3小时', '1天'], count: '5局' },
-  en: { heads: ['Favorites', 'Machines', 'Group Chat', 'Game Room'], games: ["Who's the Spy", 'Werewolf', 'RPG Sandbox'],
+  en: { heads: ['Projects', 'Machines', 'Group Chat', 'Game Room'], games: ["Who's the Spy", 'Werewolf', 'RPG Sandbox'],
     times: ['just now', '7m', '3h', '1d'], count: '5 live' },
 };
 const header = '.sidebar-section-header .sidebar-section-title-wrap';
 const current = '.session-list [aria-current="true"]';
+const projectTitle = 'Flight Review'.repeat(12);
+const projectRepo = `dev.azure.com/o365exchange/o365%20core/flightreview-${'long-branch-name-'.repeat(8)}`;
 
 async function seed(page, touch) {
   await page.evaluate(renderLocalState, 'idle');
   await page.evaluate(() => {
-    const { state, currentFavorites, renderSessions } = window.uxFixture;
+    const { state, renderSessions } = window.uxFixture;
+    state.member.role = 'owner';
     const now = Date.now();
     const items = [0, 7, 180, 1440].map((minutes, i) => ({
       sessionId: i ? `history-${i}` : 'chat', hostId: 'host-0', workspaceId: 'repo',
       title: ['Chat', 'Build', 'Review', 'Archive'][i], updatedAt: new Date(now - minutes * 60_000).toISOString(),
     }));
     state.sessions = [...items, { sessionId: 'room', kind: 'room', title: 'Team', participants: [] }];
-    currentFavorites().snapshot = { memberId: state.member.memberId, revision: 1,
-      items: items.map((item, i) => ({ ...item, key: JSON.stringify([item.sessionId]), machine: 'Box', agent: 'DSH',
-        workspaceTitle: 'Demo', online: true, busy: i === 1 })) };
     // Include a finished game: the capsule counts live games, not total games.
     state.gameRoom.games = Array.from({ length: 6 }, (_, i) => ({ gameType: 'undercover', gameId: `g${i}`,
       title: `Board ${i}`, phase: i === 5 ? 'finished' : 'active', round: 1 }));
@@ -41,13 +266,18 @@ async function checkCopy(page, language) {
   assert.equal(await page.locator('html').getAttribute('lang'), language);
   assert.deepEqual(await page.locator(`${header} .sidebar-section-title`).allTextContents(), expected.heads);
   assert.deepEqual(await page.locator('.game-entity-name').allTextContents(), expected.games);
-  assert.deepEqual(await page.locator('.favorite-open .tree-session-time').allTextContents(), expected.times);
+  for (const [i, title] of ['Chat', 'Build', 'Review', 'Archive'].entries()) {
+    const row = page.locator('.machines-section .tree-session-row').filter({
+      has: page.getByText(title, { exact: true }),
+    });
+    assert.equal(await row.locator('.tree-session-time').textContent(), expected.times[i]);
+  }
   assert.equal(await page.locator('.game-entity-count').first().textContent(), expected.count);
-  for (const selector of ['.game-entity-row .room-create-btn', '.favorite-more', '#sidebar-reorder-btn', '#sidebar-close-btn']) {
+  for (const selector of ['.game-entity-row .room-create-btn', '.project-section .room-create-btn', '#sidebar-reorder-btn', '#sidebar-close-btn']) {
     const label = await page.locator(selector).first().getAttribute('aria-label');
     assert.ok(label && /\p{Script=Han}/u.test(label) === (language === 'zh-CN'), `${language}: ${selector} aria-label: ${label}`);
   }
-  for (const selector of [header, '.game-entity-main', '.favorite-open']) {
+  for (const selector of [header, '.game-entity-main']) {
     const titles = await page.locator(selector).evaluateAll(nodes => nodes.map(n => n.title));
     assert.ok(titles.length && titles.every(text => text && /\p{Script=Han}/u.test(text) === (language === 'zh-CN')),
       `${language}: ${selector} titles: ${titles}`);
@@ -59,7 +289,7 @@ async function checkSidebarLanguage(page, language) {
   const leaks = await page.locator('#sidebar').evaluate((sidebar, language) => {
     // Fixture-provided names are intentionally English; brand/product names may remain unchanged in Chinese.
     const wrong = language === 'en' ? /\p{Script=Han}/u :
-      /\b(?:Favorites|Machines|Group Chat|Game Room|Who's the Spy|Werewolf|RPG Sandbox|just now|\d+[mhd]|\d+ live|expand|collapse|unread|offline|online|running|idle|lobby|settings|sign out|new game|spectate|rounds?|remove favorite|reorder|rename|delete)\b/i;
+      /\b(?:Projects|Machines|Group Chat|Game Room|Who's the Spy|Werewolf|RPG Sandbox|just now|\d+[mhd]|\d+ live|expand|collapse|unread|offline|online|running|idle|lobby|settings|sign out|new game|new project|spectate|rounds?|reorder|rename|delete)\b/i;
     const found = [];
     for (const el of [sidebar, ...sidebar.querySelectorAll('*')]) {
       if (!el.getClientRects().length || getComputedStyle(el).visibility === 'hidden') continue;
@@ -73,6 +303,443 @@ async function checkSidebarLanguage(page, language) {
     return [...new Set(found)];
   }, language);
   assert.deepEqual(leaks, [], `${language}: unexpected language in the rendered sidebar, including accessible names and tooltips`);
+}
+
+for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
+  test(`real browser: Project Lead workspace and scoped tools at ${width}px`, { timeout: 60000 }, async (t) => {
+    const require = createRequire(import.meta.url);
+    const load = Module._load;
+    const registration = t.mock.method(Module, '_load', function (name, ...args) {
+      return name === '@azure/functions' ? { app: { http() {} } } : load.call(this, name, ...args);
+    });
+    const { handleProjectCoordinator } = require('../../api/src/functions/projects.js');
+    const { handleListMessages } = require('../../api/src/functions/sessions.js');
+    const { signSessionToken } = require('../../api/src/lib/auth.js');
+    const { MemoryStore, resetStoreForTest } = require('../../api/src/lib/store.js');
+    registration.mock.restore();
+    const store = new MemoryStore();
+    resetStoreForTest(store);
+    t.after(() => resetStoreForTest(null));
+    for (const [name, value] of Object.entries({
+      HUB_MEMBERS_JSON: JSON.stringify([{ memberId: 'probe', role: 'owner', githubLogin: 'fixture-owner' }]),
+      HUB_OWNER_GITHUB_LOGIN: 'fixture-owner',
+      HUB_SESSION_SECRET: 'project-lead-browser-fixture-secret',
+      WEB_PUBSUB_CONNECTION_STRING: undefined,
+    })) {
+      const previous = process.env[name];
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+      t.after(() => { if (previous === undefined) delete process.env[name]; else process.env[name] = previous; });
+    }
+    const headers = { cookie: `hub_session=${signSessionToken('probe')}` };
+    const transcript = 'Previous Project Lead phase transcript';
+    const site = await serveLocalSite({ bootstrap: true }); t.after(() => site.close());
+    const browser = await launchBrowser(); t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width, height: 800 }, hasTouch: touch, isMobile: touch,
+      locale: 'zh-CN', reducedMotion: 'reduce', serviceWorkers: 'block' });
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    const hostError = (url) => new URL(url, site.url).pathname === '/api/projects/proj_platform/hosts';
+    const expectedErrors = [];
+    page.on('console', (message) => {
+      if (message.type() === 'error' && !(hostError(message.location().url) && message.text().includes('503'))) {
+        errors.push(message.text());
+      }
+    });
+    page.on('pageerror', (error) => errors.push(error.message));
+    page.on('requestfailed', (request) => errors.push(`${request.method()} ${request.url()}: ${request.failure()?.errorText}`));
+    page.on('response', (response) => {
+      if (response.status() === 503 && hostError(response.url())) expectedErrors.push(503);
+      else if (response.status() >= 400) errors.push(`${response.status()} ${response.url()}`);
+    });
+    let project = { name: 'Platform', slug: 'platform', primaryRepo: 'acme/platform', additionalRepos: ['acme/docs'],
+      projectId: 'proj_platform', defaultHostId: 'retired-host' };
+    let session, archivedPhase, created, backedPhase = false, failHostRefresh = false, role = 'member';
+    let bindings = 0, scopedReads = 0, decisions = 0, chatLedgerReads = 0;
+    const phaseRequests = [];
+    const chief = { sessionId: 'chief', title: 'Chief', isSuperMaster: true, memberId: 'probe' };
+    const otherLead = { sessionId: 'other-lead', title: 'Other Lead', sessionRole: 'project_coordinator',
+      projectId: 'proj_other', memberId: 'probe' };
+    const items = [];
+    const git = { repo: 'acme/platform', remoteHost: 'github.com', pushHealth: 'ok', canCreatePr: true };
+    const matchingHost = { hostId: 'host-0', displayName: 'Matching fixture host', online: true, managed: true,
+      workspaceTree: [{ workspaceId: 'repo', path: '/repo', git }] };
+    const hosts = [
+      { hostId: 'host-1', displayName: 'A different Git server', online: true, managed: true,
+        workspaceTree: [{ workspaceId: 'other', path: '/other', git: { ...git, remoteHost: 'git.example.com' } }] },
+      matchingHost,
+      { hostId: 'host-2', displayName: 'Offline registered host', online: false, managed: true,
+        workspaceTree: [{ workspaceId: 'ado', path: '/ado',
+          git: { repo: 'dev.azure.com/acme/my%20project/hub', remoteHost: 'ssh.dev.azure.com', pushHealth: 'warning' } }] },
+      { hostId: 'stale-guest', online: false, managed: false },
+    ];
+    const order = { title: '<img src=x> approval', workOrderId: 'o', roomId: 'chief',
+      bucket: 'needs_decision', status: 'blocked', decisionAbandonEligible: true };
+    const capture = async (state) => {
+      if (!process.env.PROJECT_SCREENSHOT_DIR) return;
+      await mkdir(process.env.PROJECT_SCREENSHOT_DIR, { recursive: true });
+      await page.screenshot({ path: path.join(process.env.PROJECT_SCREENSHOT_DIR, `${width}-${state}.png`) });
+    };
+    await page.route('**/api/**', async (route) => {
+      const { pathname, searchParams } = new URL(route.request().url());
+      const method = route.request().method();
+      const json = (body, status = 200) => route.fulfill({ json: body, status });
+      if (pathname === '/api/auth/me') return json({ authenticated: true, member: { memberId: 'probe', role } });
+      if (pathname === '/api/pubsub/negotiate') return json({ mode: 'polling' });
+      if (pathname === '/api/hosts') return json({ hosts });
+      if (pathname === '/api/projects') {
+        if (method === 'POST') {
+          created = { ...route.request().postDataJSON(), projectId: 'proj_created' };
+          return json({ project: created }, 201);
+        }
+        return json({ projects: [project, ...(created ? [created] : [])] });
+      }
+      if (pathname === '/api/projects/proj_platform') {
+        assert.equal(method, 'PATCH', 'click does not load an overview');
+        project = { ...project, ...route.request().postDataJSON() };
+        return json({ project });
+      }
+      if (pathname === '/api/projects/proj_platform/coordinator') {
+        assert.equal(method, 'POST');
+        const body = route.request().postDataJSON();
+        if (body.hostId) {
+          session = { ...session, hostId: body.hostId, runnerEpoch: 2 };
+          return json({ project, sessionId: session.sessionId, session });
+        }
+        if (body.action) {
+          phaseRequests.push(body);
+          if (!backedPhase) {
+            const host = hosts.find((record) => record.hostId === session.hostId);
+            await store.upsertHost({ ...host, adapterType: 'dsh' });
+            await store.createSession({ ...session, projectRepo: project.primaryRepo });
+            await store.saveProject('probe', { ...project, ownerMemberId: 'probe' });
+            await store.appendMessage(session.sessionId, { role: 'user', content: transcript });
+            backedPhase = true;
+          }
+          const result = await handleProjectCoordinator({ method, headers, params: { projectId: project.projectId }, json: async () => body });
+          if (result.jsonBody.session) session = result.jsonBody.session;
+          if (result.jsonBody.project) project = result.jsonBody.project;
+          if (result.jsonBody.previousSession) archivedPhase = result.jsonBody.previousSession;
+          return json(result.jsonBody, result.status);
+        }
+        bindings++;
+        session = { memberId: 'probe', sessionId: 's_coord', sessionRole: 'project_coordinator', kind: 'direct',
+          projectId: project.projectId, title: project.name, hostId: 'host-0', workspaceId: 'repo', updatedAt: new Date().toISOString() };
+        project = { ...project, coordinatorSessionId: session.sessionId };
+        return json({ project, sessionId: session.sessionId });
+      }
+      if (pathname === '/api/super-master/work-orders') {
+        const scoped = searchParams.get('projectId') === project.projectId;
+        if (scoped) scopedReads++;
+        const workOrders = scoped ? [order] : [order, { ...order, workOrderId: 'unrelated', title: 'Unrelated approval' }];
+        return json({ workOrders, offset: 0, total: workOrders.length, hasMore: false });
+      }
+      if (pathname === '/api/super-master/work-orders/o/decision') {
+        const { roomId, action } = route.request().postDataJSON();
+        assert.deepEqual({ roomId, action }, { roomId: 'chief', action: 'resolve' });
+        decisions++;
+        Object.assign(order, { bucket: 'completed_digest', humanResolvedAt: new Date().toISOString() });
+        return json({ workOrder: order });
+      }
+      if (pathname === '/api/projects/proj_platform/hosts') {
+        if (failHostRefresh) return json({ error: 'Fixture host refresh failed' }, 503);
+        return json({ matchingHosts: [{ hostId: 'host-0', displayName: matchingHost.displayName, online: true,
+          executionHealthy: true, pushHealth: 'ok', canCreatePr: true, memoryPct: 47 }] });
+      }
+      if (pathname.startsWith('/api/memory') && searchParams.get('projectId') === project.projectId) {
+        if (method === 'GET') return json({ items: items.filter((item) => item.active !== false), maxItems: 20, activeCount: items.filter((item) => item.active !== false).length,
+          inherited: [{ id: 'global', title: 'Global preference', content: 'Keep replies short.', scope: 'global' }] });
+        if (method === 'POST') {
+          const item = { ...route.request().postDataJSON(), id: 'repo-note' };
+          assert.equal(item.scope, 'repo:acme/docs');
+          items.push(item);
+        } else Object.assign(items[0], method === 'DELETE' ? { active: false } : route.request().postDataJSON());
+        return json({ item: items[0] });
+      }
+      if (pathname === '/api/sessions') return json({
+        sessions: [session, archivedPhase, chief, otherLead].filter(Boolean),
+      });
+      const [, sessionId, endpoint] = pathname.match(/^\/api\/sessions\/([^/]+)\/(messages|work-orders)$/) || [];
+      if (endpoint === 'messages') {
+        if (backedPhase && (sessionId === session.sessionId || sessionId === archivedPhase?.sessionId)) {
+          const result = await handleListMessages({ headers, params: { sessionId }, url: route.request().url() });
+          return json(result.jsonBody, result.status);
+        }
+        return json({ session: [session, chief, otherLead].find((record) => record?.sessionId === sessionId), messages: [] });
+      }
+      if (endpoint === 'work-orders') {
+        if (sessionId === session?.sessionId) chatLedgerReads++;
+        return json({ workOrders: [] });
+      }
+      if (pathname.endsWith('/queue')) return json({ queue: { items: [] } });
+      return json({});
+    });
+    await page.goto(site.url);
+    await page.locator('#app-view').waitFor();
+    await page.waitForLoadState('networkidle');
+    assert.equal(await page.locator('.project-section').count(), 0, 'not shown to non-owners');
+    role = 'owner';
+    await page.reload();
+    await page.locator('#app-view').waitFor();
+    if (touch) await page.locator('#menu-btn').tap();
+    const section = page.locator('.project-section');
+    const header = section.locator(':scope > .sidebar-section-header');
+    const disclosure = header.locator('.sidebar-section-title-wrap');
+    await disclosure.waitFor();
+    assert.equal(await disclosure.getAttribute('aria-expanded'), 'false');
+    assert.equal(await disclosure.locator('svg.sidebar-section-icon').count(), 1);
+    await disclosure.press('Enter');
+    const platform = section.getByRole('button', { name: /Platform.*acme\/platform/ });
+    await platform.waitFor();
+    const dialog = page.locator('.project-dialog[open]');
+    const inBounds = () => dialog.evaluate((el) => {
+      const editor = el.querySelector('.project-editor-content');
+      return el.scrollWidth <= el.clientWidth + 1 && (!editor || editor.scrollWidth <= editor.clientWidth + 1)
+        && el.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth + 1;
+    });
+    const preferred = dialog.getByRole('combobox', { name: /首选宿主机|Preferred host/ });
+    const matches = preferred.locator('optgroup').first();
+    const english = !touch;
+    if (english) await page.locator('#sidebar-language-btn').click();
+    await page.evaluate((theme) => { document.documentElement.dataset.theme = theme; }, width === 360 ? 'tech' : 'business');
+    const repo = dialog.getByRole('textbox', { name: /主仓库|Primary repository/ });
+    const name = dialog.getByRole('textbox', { name: /^(名称|Name)$/ });
+    const slug = dialog.locator('[name=slug]');
+    const expectDetails = async (expectedName, expectedSlug) => {
+      assert.equal(await name.inputValue(), expectedName);
+      assert.equal(await slug.inputValue(), expectedSlug);
+    };
+    await section.getByRole('button', { name: /· Platform$/ }).click();
+    await repo.fill('https://github.com/Acme/Another-Repo');
+    await expectDetails('Platform', 'platform');
+    await name.fill('Changed name');
+    await expectDetails('Changed name', 'platform');
+    await dialog.getByRole('button', { name: /^(关闭|Close)$/ }).click();
+
+    const create = header.getByRole('button', { name: english ? 'New project' : '新建项目', exact: true });
+    assert.equal(await create.locator('svg').count(), 1);
+    assert.equal(await create.getAttribute('title'), english ? 'New project' : '新建项目');
+    assert.equal(await section.getByRole('button', { name: english ? 'New project' : '新建项目', exact: true }).count(), 1);
+    await disclosure.click();
+    await create.click();
+    await preferred.locator('option[value="host-0"]').waitFor({ state: 'attached' });
+    assert.equal(await preferred.locator('option').first().textContent(), english ? 'Automatic (no preference)' : '自动选择（不指定）');
+    assert.equal(await preferred.inputValue(), '');
+    assert.equal(await preferred.locator('option[value="stale-guest"]').count(), 0);
+    await repo.fill('https://github.com/Acme/Trinity-Alpha.git');
+    await expectDetails('Trinity-Alpha', 'trinity-alpha');
+    await repo.fill('https://dev.azure.com/Acme/My%20Project/_git/Review%20Portal');
+    await expectDetails('Review Portal', 'review-portal');
+    assert.ok(await inBounds());
+    await capture('create-suggested');
+    await repo.fill('https://dev.azure.com/Acme/My%20Project/_git/');
+    await expectDetails('', '');
+    await repo.fill(`Acme/${'A'.repeat(65)}-Tail`);
+    await expectDetails(`${'A'.repeat(65)}-Tail`, 'a'.repeat(64));
+    await repo.fill('');
+    await expectDetails('', '');
+
+    await repo.fill('https://github.com/Acme/Platform.git');
+    await name.fill('');
+    await repo.fill('Acme/Fallback-Repo');
+    await expectDetails('', 'fallback-repo');
+    await name.fill('Néw project fixture');
+    await repo.fill('https://github.com/Acme/Platform.git');
+    await expectDetails('Néw project fixture', 'new-project-fixture');
+    assert.equal(await matches.getAttribute('label'), english ? 'Matching hosts' : '匹配的宿主机');
+    assert.deepEqual(await matches.locator('option').evaluateAll((options) => options.map((option) => option.value)), ['host-0']);
+    await preferred.selectOption('host-0');
+    await repo.fill('acme/unknown');
+    await dialog.getByText(/No host reports a workspace|没有宿主机上报此仓库/).waitFor();
+    assert.equal(await preferred.inputValue(), 'host-0');
+    await repo.fill('https://dev.azure.com/Acme/My%20Project/_git/Hub');
+    assert.deepEqual(await matches.locator('option').evaluateAll((options) => options.map((option) => option.value)), ['host-2']);
+    assert.match(await matches.textContent(), /Offline|离线/);
+    await slug.fill('custom-slug');
+    await name.fill('New project fixture');
+    await repo.fill('https://github.com/Acme/Platform.git');
+    await expectDetails('New project fixture', 'custom-slug');
+    await repo.press('Tab');
+    assert.ok(await preferred.evaluate((el) => el === document.activeElement && getComputedStyle(el).outlineWidth === '2px'));
+    assert.ok(await inBounds());
+    await capture('create');
+    await dialog.getByRole('button', { name: english ? 'Save' : '保存', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(created.defaultHostId, 'host-0');
+    assert.equal(created.slug, 'custom-slug');
+    await create.click();
+    await expectDetails('', '');
+    await slug.fill('keep-this-slug');
+    await repo.fill('Acme/Another-Repo');
+    await expectDetails('Another-Repo', 'keep-this-slug');
+    await dialog.getByRole('button', { name: /^(关闭|Close)$/ }).click();
+    if (english) await page.locator('#sidebar-language-btn').click();
+    await disclosure.click();
+    await platform.click();
+    await page.waitForURL((url) => url.searchParams.get('session') === 's_coord');
+    assert.equal(bindings, 1);
+    assert.equal(await page.locator('.project-dialog[open]').count(), 0);
+    assert.equal(await section.locator('[aria-current=true]').count(), 1);
+    await page.locator('#project-inbox-badge').getByText('1', { exact: true }).waitFor();
+    await capture('chat');
+    await page.getByRole('button', { name: '项目决策收件箱' }).click();
+    await dialog.getByRole('tab', { name: /待你拍板.*1/ }).waitFor();
+    await dialog.getByRole('tab', { name: /自动推进中/ }).waitFor();
+    await dialog.getByRole('tab', { name: /静默验收摘要/ }).waitFor();
+    assert.equal(await dialog.getByText('Unrelated approval').count(), 0);
+    assert.equal(await dialog.locator('img').count(), 0);
+    assert.equal(await dialog.locator('[data-bulk-resolve], .inbox-select').count(), 0);
+    assert.ok(scopedReads > 0 && await inBounds());
+    await capture('inbox');
+    await dialog.locator('[data-decision-action=resolve]').click();
+    await dialog.getByRole('tab', { name: /待你拍板.*0/ }).waitFor();
+    assert.equal(decisions, 1);
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.getByRole('button', { name: '项目记忆' }).click();
+    await dialog.getByText('继承的全局记忆（只读）', { exact: true }).click();
+    await dialog.getByText('Global preference', { exact: true }).waitFor();
+    assert.equal(await dialog.locator('details button').count(), 0);
+    await dialog.locator('[name=scope]').selectOption('repo:acme/docs');
+    await dialog.locator('[name=title]').fill('Docs convention');
+    await dialog.locator('[name=content]').fill('Use examples.');
+    await dialog.getByRole('button', { name: '新增记忆' }).click();
+    await dialog.getByText('Docs convention', { exact: true }).waitFor();
+    await dialog.getByRole('button', { name: '编辑记忆' }).click();
+    await dialog.locator('[name=content]').fill('Use tested examples.');
+    await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    await dialog.getByText('Use tested examples.', { exact: true }).waitFor();
+    await dialog.getByRole('button', { name: '置顶', exact: true }).click();
+    await dialog.getByRole('button', { name: '取消置顶', exact: true }).waitFor();
+    assert.ok(await inBounds());
+    assert.ok(await dialog.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+      return el.querySelector('header button').getBoundingClientRect().top >= el.getBoundingClientRect().top;
+    }), 'the close button remains reachable after scrolling the memory panel');
+    await capture('memory');
+    await dialog.getByRole('button', { name: '归档', exact: true }).click();
+    await dialog.getByText('Docs convention', { exact: false }).waitFor({ state: 'hidden' });
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
+    const card = dialog.getByRole('listitem').filter({ hasText: 'Matching fixture host' });
+    await card.getByText('内存 47%', { exact: true }).waitFor();
+    assert.equal(await dialog.evaluate((el) => el.matches(':modal')), false);
+    assert.equal(await preferred.inputValue(), 'retired-host');
+    assert.match(await preferred.locator('option:checked').textContent(), /不在当前宿主机列表中/);
+    await dialog.locator('[name=name]').fill('Platform edited');
+    assert.equal(await repo.evaluate((el) => getComputedStyle(el).fontSize), touch ? '16px' : '14px');
+    assert.ok(await repo.evaluate((el) => el.readOnly));
+    assert.ok(await inBounds());
+    await capture('settings');
+    const save = dialog.getByRole('button', { name: '保存', exact: true });
+    const remove = dialog.getByRole('button', { name: '删除项目', exact: true });
+    assert.ok(await remove.evaluate((el) => {
+      const scroll = el.closest('form').querySelector('.project-editor-content');
+      const header = el.closest('dialog').querySelector('header');
+      scroll.scrollTop = scroll.scrollHeight;
+      const save = el.parentElement.querySelector('[type=submit]').getBoundingClientRect();
+      return header.getBoundingClientRect().bottom <= scroll.getBoundingClientRect().top + 1
+        && scroll.getBoundingClientRect().bottom <= save.top && el.getBoundingClientRect().right < save.left;
+    }), 'header and separated actions remain visible outside the scrolled form');
+    await save.click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(project.defaultHostId, 'retired-host');
+    await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
+    await card.getByRole('button', { name: '设为首选' }).click();
+    assert.equal(await preferred.inputValue(), 'host-0');
+    if (width === 360) {
+      failHostRefresh = true;
+      await dialog.getByRole('button', { name: '刷新', exact: true }).click();
+      await dialog.getByRole('status').getByText(/Fixture host refresh failed/).waitFor();
+      assert.equal(await preferred.inputValue(), 'host-0');
+      failHostRefresh = false;
+      await dialog.getByRole('button', { name: '刷新', exact: true }).click();
+      await dialog.getByText(/Fixture host refresh failed/).waitFor({ state: 'hidden' });
+    }
+    await save.click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(project.defaultHostId, 'host-0');
+    assert.equal(new URL(page.url()).searchParams.get('session'), 's_coord');
+    assert.ok(chatLedgerReads > 0);
+    hosts.push({ ...matchingHost, hostId: 'host-next', displayName: 'Second matching host' });
+    await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
+    await preferred.locator('option[value="host-next"]').waitFor({ state: 'attached' });
+    await preferred.selectOption('host-next');
+    await dialog.getByRole('button', { name: '切换当前会话宿主', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(session.hostId, 'host-next');
+    assert.equal(project.defaultHostId, 'host-0', 'a chat-only switch does not overwrite the preferred host');
+    await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
+    await dialog.getByRole('button', { name: '压缩上下文', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    const inlineRollover = page.getByRole('button', { name: '开启新阶段', exact: true });
+    await inlineRollover.waitFor();
+    await capture('compact');
+    const [openedHistory] = await Promise.all([
+      page.waitForResponse((response) => session?.sessionId !== 's_coord'
+        && new URL(response.url()).pathname === `/api/sessions/${session?.sessionId}/messages`),
+      inlineRollover.click(),
+    ]);
+    assert.equal(openedHistory.status(), 200);
+    await page.waitForURL((url) => session?.sessionId !== 's_coord' && url.searchParams.get('session') === session?.sessionId);
+    const successorId = session.sessionId;
+    const divider = page.locator('.context-reset-divider');
+    const previous = divider.getByRole('button', { name: '回看上一阶段', exact: true });
+    await previous.waitFor();
+    await page.waitForLoadState('networkidle');
+    const [reloadedHistory] = await Promise.all([
+      page.waitForResponse((response) => new URL(response.url()).pathname === `/api/sessions/${successorId}/messages`),
+      page.reload(),
+    ]);
+    assert.equal(reloadedHistory.status(), 200);
+    await divider.getByText('已开启新阶段并交接项目上下文。旧阶段仍可回看。').waitFor();
+    await page.waitForLoadState('networkidle');
+    await capture('reloaded-phase');
+    await previous.click();
+    const archive = page.locator('#sm-archived-phase');
+    await archive.waitFor();
+    await page.getByText(transcript, { exact: true }).waitFor();
+    assert.equal(new URL(page.url()).searchParams.get('session'), 's_coord');
+    assert.equal(await page.locator('#composer-wrap').isVisible(), false);
+    assert.equal(await archive.getByRole('button', { name: '上一阶段', exact: true }).count(), 0);
+    await page.waitForLoadState('networkidle');
+    await capture('archived-phase');
+    await archive.getByRole('button', { name: '返回当前会话' }).click();
+    await previous.waitFor();
+    assert.equal(new URL(page.url()).searchParams.get('session'), successorId);
+    assert.deepEqual(phaseRequests, [{ action: 'compact', fromSessionId: 's_coord' }, { action: 'rollover', fromSessionId: 's_coord' }]);
+    await page.waitForLoadState('networkidle');
+    if (touch) await page.locator('#menu-btn').tap();
+    await disclosure.click();
+    assert.equal(await disclosure.getAttribute('aria-expanded'), 'false', 'an active coordinator can be manually folded');
+    const [chiefHistory] = await Promise.all([
+      page.waitForResponse((response) => new URL(response.url()).pathname === '/api/sessions/chief/messages'),
+      page.locator('.sm-entry-btn').click(),
+    ]);
+    assert.equal(chiefHistory.status(), 200);
+    await chiefHistory.finished();
+    await page.waitForURL((url) => url.searchParams.get('session') === 'chief');
+    await page.waitForLoadState('networkidle');
+    await page.goto(`${site.url}/?session=${successorId}`);
+    await previous.waitFor();
+    if (touch) await page.locator('#menu-btn').tap();
+    const selected = section.locator('.project-list-item[aria-current="true"]');
+    await selected.waitFor();
+    assert.equal(await disclosure.getAttribute('aria-expanded'), 'true', 'entering the coordinator unfolds Projects');
+    for (const theme of ['tech', 'business', 'playful']) {
+      await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
+      await checkCurrent(page, '.project-list-item');
+      const settings = selected.locator('..').locator('.project-row-settings');
+      await selected.press('Tab');
+      assert.deepEqual(await settings.evaluate(async (el) => {
+        await Promise.all(el.getAnimations().map(a => a.finished.catch(() => {})));
+        return [el.matches(':focus-visible'), getComputedStyle(el).opacity];
+      }), [true, '1']);
+      assert.equal((await settings.boundingBox()).width, 28);
+    }
+    await capture('sidebar');
+    assert.deepEqual(expectedErrors, width === 360 ? [503] : []);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(site.unexpected, []);
+  });
 }
 
 for (const [width, touch] of [[1280, false], [360, true]]) {
@@ -108,12 +775,12 @@ for (const [width, touch] of [[1280, false], [360, true]]) {
       const { pathname } = new URL(route.request().url());
       const json = (body) => route.fulfill({ json: body });
       if (pathname === '/api/auth/me') return json({ authenticated: true, member: { memberId: 'probe', role: 'owner' } });
+      if (pathname === '/api/projects') return json({ projects: [] });
       if (pathname === '/api/hosts') return json({ hosts: [{
         hostId: 'worker', displayName: 'Worker', adapterType: touch ? 'copilot-cli' : 'dsh', online: true,
         workspaceTree: [{ workspaceId: 'repo', title: 'Repo', sessions: [{ sessionId: 'native-execution', title: 'Native execution', updatedAt }] }],
       }] });
-      if (pathname === '/api/sessions') return json({ memberId: 'probe', sessions,
-        favorites: { memberId: 'probe', revision: 1, items: [] } });
+      if (pathname === '/api/sessions') return json({ memberId: 'probe', sessions });
       if (pathname === '/api/pubsub/negotiate') return json({ mode: 'polling' });
       if (pathname === '/api/super-master/work-orders') return json({ workOrders: [order], hasMore: false, total: 1, offset: 0 });
       const [, id, endpoint] = pathname.match(/^\/api\/sessions\/([^/]+)\/(messages|queue)$/) || [];
@@ -171,16 +838,16 @@ async function checkLayout(page) {
   assert.ok(heads.every(h => h.chevron < h.icon && h.icon < h.title && h.chevronSize === 14 && h.iconSize === 15 && h.font === '13px' && h.weight === '600')
     && ['chevron', 'icon', 'title'].every(key => spread(heads.map(h => h[key])) <= 2),
   `four headings must share leading chevron/icon/title columns: ${JSON.stringify(heads)}`);
-  const xs = await page.locator('.favorite-open .tree-session-title, .game-entity-name, .machine-group-name, .room-list .tree-session-title')
+  const xs = await page.locator('.game-entity-name, .machine-group-name, .room-list .tree-session-title')
     .evaluateAll(nodes => nodes.map(n => ({ name: n.textContent, x: n.getBoundingClientRect().x })));
-  assert.ok(xs.length >= 9 && spread(xs.map(n => n.x)) <= 2, `first-level text alignment: ${JSON.stringify(xs)}`);
+  assert.ok(xs.length === 6 && spread(xs.map(n => n.x)) <= 2, `first-level text alignment: ${JSON.stringify(xs)}`);
   const clips = await page.evaluate(() => {
     const drawer = document.querySelector('.sidebar').getBoundingClientRect();
     const problems = [];
     if (document.documentElement.scrollWidth > innerWidth || drawer.left < -1 || drawer.right > innerWidth + 1) {
       problems.push({ viewport: innerWidth, document: document.documentElement.scrollWidth, drawer: [drawer.left, drawer.right] });
     }
-    for (const el of document.querySelectorAll('.session-list,.sidebar-section-header,.favorite-row,.game-entity-row,.sidebar-section-title,.game-entity-name,.game-entity-count,.tree-session-time,.machine-group-count')) {
+    for (const el of document.querySelectorAll('.session-list,.sidebar-section-header,.project-list-row,.game-entity-row,.sidebar-section-title,.game-entity-name,.game-entity-count,.tree-session-time,.machine-group-count')) {
       const box = el.getBoundingClientRect();
       if (box.width && (el.scrollWidth > el.clientWidth + 1 || box.left < drawer.left - 1 || box.right > drawer.right + 1)) problems.push(el.className);
     }
@@ -194,7 +861,7 @@ async function checkLayout(page) {
 }
 
 async function checkDisclosures(page, language) {
-  for (const [section, count] of [['favorites', 4], ['machines', 2], ['rooms', 1], ['games', 3]]) {
+  for (const [section, count] of [['machines', 2], ['rooms', 1], ['games', 3]]) {
     const button = page.locator(`[data-sidebar-disclosure="${section}"]`);
     const badge = button.locator('.sidebar-section-count:visible');
     assert.equal(await badge.count(), 0, `expanded ${section} needs no summary count`);
@@ -216,20 +883,23 @@ async function checkDisclosures(page, language) {
 
 async function checkCurrent(page, selector) {
   const selected = page.locator(current);
-  assert.equal(await selected.count(), 1, 'one current location, even when its favorite and source are both present');
+  assert.equal(await selected.count(), 1, 'exactly one current location');
   assert.equal(await selected.evaluate((el, selector) => el.matches(selector), selector), true, `expected selection at ${selector}`);
-  const paint = await selected.evaluate(el => {
+  const paint = await selected.evaluate(async el => {
     const wrapper = el.matches('.tree-session-item > .tree-session-row') ? el.parentElement : null;
     const target = wrapper || el;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    await Promise.all(target.getAnimations().map(a => a.finished.catch(() => {})));
     const ref = document.createElement('span');
     ref.style.backgroundColor = `color-mix(in srgb, var(--accent) 12%, ${wrapper ? 'var(--surface)' : 'transparent'})`;
     ref.style.boxShadow = 'inset 2.5px 0 0 var(--accent)';
     target.append(ref);
-    const matches = ['backgroundColor', 'boxShadow'].every(key => getComputedStyle(target)[key] === getComputedStyle(ref)[key])
-      && (!wrapper || getComputedStyle(el).backgroundColor === 'rgba(0, 0, 0, 0)' && getComputedStyle(el).boxShadow === 'none');
-    ref.remove(); return matches;
+    const styles = (node) => ['backgroundColor', 'boxShadow'].map(key => getComputedStyle(node)[key]);
+    const result = { actual: styles(target), expected: styles(ref), inner: wrapper ? styles(el) : null };
+    ref.remove(); return result;
   });
-  assert.ok(paint, 'current location paints one 12% accent fill and inset 2.5px indicator');
+  assert.deepEqual(paint.actual, paint.expected, 'current location paints one 12% accent fill and inset 2.5px indicator');
+  if (paint.inner) assert.deepEqual(paint.inner, ['rgba(0, 0, 0, 0)', 'none'], 'wrapper owns selection paint');
 }
 
 async function checkActions(page, touch) {
@@ -238,10 +908,7 @@ async function checkActions(page, touch) {
     for (let el = node; el; el = el.parentElement) { const s = getComputedStyle(el); opacity *= s.opacity; if (s.visibility === 'hidden' || s.display === 'none') return 0; }
     return opacity;
   };
-  for (const [rowSelector, open, selector] of [
-    ['.favorite-row', '.favorite-open', '.favorite-star'], ['.favorite-row', '.favorite-open', '.favorite-more'],
-    ['.game-entity-row', '.game-entity-main', '.room-create-btn'],
-  ]) {
+  for (const [rowSelector, open, selector] of [['.game-entity-row', '.game-entity-main', '.room-create-btn']]) {
     const row = page.locator(rowSelector).first(), action = row.locator(selector);
     if (touch) {
       await action.scrollIntoViewIfNeeded();
@@ -269,34 +936,31 @@ async function checkActions(page, touch) {
   }
 }
 
-async function checkAliasNavigation(page, touch) {
+async function checkMachineNavigation(page, touch) {
   const { session, messages } = await page.evaluate(() => ({
-    session: uxFixture.state.sessions.find(s => s.sessionId === 'chat'), messages: uxFixture.state.messages,
+    session: uxFixture.state.sessions.find(s => s.sessionId === 'history-1'), messages: uxFixture.state.messages,
   }));
-  // Only service replies are synthetic. Favorite-open, selectSession, rerender and drawer handlers are real.
   await page.route('**/api/**', route => {
     const path = new URL(route.request().url()).pathname;
-    if (path === '/api/sessions' && route.request().method() === 'POST') return route.fulfill({ json: { session } });
     if (path === '/api/pubsub/negotiate') return route.fulfill({ json: { mode: 'polling' } });
-    if (path === '/api/sessions/chat/messages') return route.fulfill({ json: { messages, session } });
-    if (path === '/api/sessions/chat/queue') return route.fulfill({ json: { sessionId: 'chat', queuedTurns: [], queueVersion: 1 } });
+    if (path === '/api/sessions/history-1/messages') return route.fulfill({ json: { messages, session } });
+    if (path === '/api/sessions/history-1/queue') return route.fulfill({ json: { sessionId: 'history-1', queuedTurns: [], queueVersion: 1 } });
     return route.fallback();
   });
-  await page.locator('.favorite-open').first().click();
-  await page.locator('.favorite-open[aria-current="true"]').waitFor({ state: 'attached' });
+  const build = page.locator('.machines-section .tree-session-row').filter({ has: page.getByText('Build', { exact: true }) });
+  await build.click();
   if (touch) {
     await page.waitForFunction(() => !document.querySelector('.sidebar').classList.contains('open'));
     await page.locator('#menu-btn').tap();
   }
-  await checkCurrent(page, '.favorite-open');
-  await page.locator('.machines-section .tree-session-row').filter({ has: page.getByText('Chat', { exact: true }) }).click();
+  assert.equal(await build.getAttribute('aria-current'), 'true');
   await checkCurrent(page, '.tree-session-row');
 }
 
 async function checkGameNavigation(page, touch) {
   const games = await page.evaluate(() => uxFixture.state.gameRoom.games);
   await page.route('**/api/games', route => route.fulfill({ json: { games } }));
-  const finalGame = { ...games.at(-1), seats: [], events: [], winner: 'civilian' };
+  const finalGame = { ...games.at(-1), seats: [], speeches: [], events: [], winner: 'civilian' };
   await page.route(`**/api/games/${finalGame.gameId}?*`, route => route.fulfill({ json: { game: finalGame, ttsEnabled: false } }));
   const showDrawer = async () => {
     if (touch && !await page.locator('.sidebar.open').count()) await page.locator('#menu-btn').tap();
@@ -321,29 +985,30 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     const browser = await launchBrowser(); t.after(() => browser.close());
     const page = await browser.newPage({ viewport: { width, height }, hasTouch: touch, isMobile: touch, locale, reducedMotion: 'reduce' });
     page.setDefaultTimeout(5000);
+    let ownerProjects = [];
+    await page.route('**/api/projects', route => route.fulfill({ json: { projects: ownerProjects } }));
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.stack));
     await page.goto(site.url); await seed(page, touch);
+    const projectsDisclosure = page.locator('[data-sidebar-disclosure="projects"]');
+    await projectsDisclosure.click();
+    await page.getByText(initial === 'en' ? 'Use + to create a project' : '点 + 新建项目', { exact: true }).waitFor();
+    await projectsDisclosure.click();
+    ownerProjects = [
+      { projectId: 'flight', name: projectTitle, primaryRepo: projectRepo },
+    ];
     assert.equal(await page.evaluate(() => matchMedia('(hover: none)').matches), touch);
     await checkLayout(page); await checkCopy(page, initial); await checkCurrent(page, '.tree-session-row');
     const sm = await page.locator('.sm-entry-btn').evaluate(el => { const s = getComputedStyle(el); return [s.borderTopWidth,s.borderRightWidth,s.borderBottomWidth,s.borderLeftWidth,s.boxShadow]; });
     assert.deepEqual(sm, ['0px','0px','0px','0px','none'], 'inactive Super Master has no permanent outline');
-    const [smIcon, favIcon] = await Promise.all([
-      page.locator('.super-master-section .sm-entry-icon').evaluate(el => ({
-        tags: [...el.children].map(c => c.tagName.toLowerCase()),
-        html: el.innerHTML,
-      })),
-      page.locator('.favorites-section .sidebar-section-icon').evaluate(el => ({
-        tags: [...el.children].map(c => c.tagName.toLowerCase()),
-        html: el.innerHTML,
-      })),
-    ]);
-    assert.deepEqual(smIcon.tags, ['circle', 'polygon'], 'Super Master uses compass icon (circle + needle), not star');
-    assert.deepEqual(favIcon.tags, ['path'], 'Favorites keeps star path icon');
-    assert.notEqual(smIcon.html, favIcon.html, 'Super Master and Favorites use distinct icons');
-    assert.equal(await page.locator('.favorite-row .session-status-dot').count(), 1, 'only busy Build, not idle history, shows a dot');
-    const dots = await page.locator('.favorite-row .session-status-dot,.machine-status-dot.online').evaluateAll(nodes => nodes.map(n => {
+    const smIcon = await page.locator('.super-master-section .sm-entry-icon')
+      .evaluate(el => [...el.children].map(c => c.tagName.toLowerCase()));
+    assert.deepEqual(smIcon, ['circle', 'polygon'], 'Super Master keeps its compass icon');
+    assert.equal(await page.locator('.favorites-section, .favorite-star, .has-favorite-star').count(), 0);
+    const dots = await page.locator('.machine-status-dot.online').evaluateAll(nodes => nodes.map(n => {
       const s = getComputedStyle(n), r = n.getBoundingClientRect(); return [r.width, r.height, s.backgroundColor];
     }));
-    assert.equal(dots.length, 3, 'two online machines and one busy favorite');
+    assert.equal(dots.length, 2, 'two online machines');
     assert.ok(dots.every(([w,h,bg]) => w === 6 && h === 6 && bg !== 'rgba(0, 0, 0, 0)'), `6px solid active dots: ${JSON.stringify(dots)}`);
     await checkActions(page, touch);
     await checkDisclosures(page, initial);
@@ -360,22 +1025,85 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     await checkCopy(page, next); await checkCurrent(page, '.tree-session-row');
     await rooms.click(); await checkLayout(page);
     await page.reload(); await seed(page, touch); await checkCopy(page, next);
-    await checkAliasNavigation(page, touch);
+    await checkMachineNavigation(page, touch);
     await checkGameNavigation(page, touch);
-    // Verify top-right Collapse All / Expand All controls Game Room alongside Rooms & Machines
     const foldAllBtn = page.locator('#sidebar-fold-all-btn');
+    const projectRows = page.locator('.project-list-row:visible');
+    const machinesDisclosure = page.locator('[data-sidebar-disclosure="machines"]');
+    const roomsDisclosure = page.locator('[data-sidebar-disclosure="rooms"]');
     const gamesDisclosure = page.locator('[data-sidebar-disclosure="games"]');
-    if (await gamesDisclosure.getAttribute('aria-expanded') === 'false') {
-      await gamesDisclosure.click();
+    const expectedLabel = (key) => page.evaluate((k) => window.SidebarI18n.t(k), key);
+    for (const disclosure of [projectsDisclosure, machinesDisclosure, roomsDisclosure, gamesDisclosure]) {
+      if (await disclosure.getAttribute('aria-expanded') === 'false') {
+        await disclosure.click();
+      }
+    }
+    await projectRows.first().waitFor();
+    const repo = projectRows.locator('.project-row-repo');
+    assert.equal(await repo.textContent(), projectRepo.replace('dev.azure.com/', '').replace('%20', ' '));
+    assert.equal(await repo.getAttribute('title'), projectRepo);
+    for (const text of ['.project-row-name', '.project-row-repo']) {
+      const size = await projectRows.locator(text).evaluate(el => {
+        const style = getComputedStyle(el), row = el.closest('.project-list-row');
+        const settings = row.querySelector('.project-row-settings');
+        return { nowrap: style.whiteSpace, ellipsis: style.textOverflow, overflow: style.overflow, fontSize: style.fontSize,
+          clipped: el.scrollWidth > el.clientWidth, fits: row.scrollWidth <= row.clientWidth + 1
+            && el.getBoundingClientRect().right <= settings.getBoundingClientRect().left };
+      });
+      assert.deepEqual(size, { nowrap: 'nowrap', ellipsis: 'ellipsis', overflow: 'hidden', fontSize: text.endsWith('name') ? '13px' : '11px',
+        clipped: true, fits: true });
     }
     assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true');
     assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 1);
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'));
+
     await foldAllBtn.click();
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Projects');
+    assert.equal(await projectRows.count(), 0);
+    assert.equal(await projectsDisclosure.locator('.sidebar-section-count').textContent(), '1');
+    assert.equal(await machinesDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Machines');
+    assert.equal(await roomsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Rooms');
     assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Game Room');
     assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 0);
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
+    assert.equal(await page.evaluate(() => localStorage.getItem('hub_projects_fold_v1')), 'true');
+
+    await projectsDisclosure.click();
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'true');
+    assert.equal(await projectRows.count(), 1);
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'),
+      'button must not report all collapsed while Projects is expanded');
     await foldAllBtn.click();
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All folds Projects when only Projects is open');
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
+    assert.equal(await page.evaluate(() => localStorage.getItem('hub_projects_fold_v1')), 'true');
+
+    // Persistence across reload (collapsed state).
+    await page.reload(); await seed(page, touch);
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'collapsed Projects persists across reload');
+    assert.equal(await projectRows.count(), 0);
+    await projectsDisclosure.locator('.sidebar-section-count:text-is("1")').waitFor();
+
+    // Expand All reopens Projects alongside the other groups.
+    if (await foldAllBtn.getAttribute('aria-label') === await expectedLabel('collapseAll')) {
+      await foldAllBtn.click();
+      assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
+    }
+    await foldAllBtn.click();
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Projects');
+    assert.equal(await projectRows.count(), 1);
+    assert.equal(await machinesDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Machines');
+    assert.equal(await roomsDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Rooms');
     assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Game Room');
     assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 1);
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'));
+    assert.equal(await page.evaluate(() => localStorage.getItem('hub_projects_fold_v1')), 'false');
+
+    // Persistence across reload (expanded state).
+    await page.reload(); await seed(page, touch);
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'true', 'expanded Projects persists across reload');
+    await projectRows.first().waitFor();
+    assert.deepEqual(errors, []);
     assert.deepEqual(site.unexpected, []);
   });
 }

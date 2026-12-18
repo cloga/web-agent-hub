@@ -160,6 +160,24 @@ test('descendant timeout cannot reset the root continuation or bounded pivot bud
   assert.equal(f.calls.length, 1);
 });
 
+test('descendant lead reassignment reports the lineage budget, not the timeout suggestion', async () => {
+  const f = await fixture();
+  await f.store.mutateWorkOrder('sm', 'original', () => ({ patch: {
+    leadTriageContinuation: { count: 1, source: f.workOrder.pivotRoot, state: 'dispatched' },
+  } }));
+  const child = await f.store.createWorkOrder('sm', { ...f.workOrder, workOrderId: 'descendant',
+    status: 'blocked', triageState: 'needs_lead_triage', verificationStatus: 'needs_lead_triage',
+    triageWakeSessionId: 'triage_child' });
+  for (const hosts of [f.hosts, []]) {
+    const result = await f.run({ workOrder: child, leadTriageSessionId: 'triage_child', hosts });
+    assert.deepEqual(result, {
+      handled: false, exhausted: true, boundary: 'lead_reassign_budget_exhausted',
+      reason: '自动改派额度已用尽（同一任务链已自动改派过 1 次），无法继续自动切换节点，请结合失败节点报错人工改派或处理。',
+    });
+  }
+  assert.equal(f.calls.length, 0);
+});
+
 test('pre-existing manual replacement suppresses redispatch and retires the old timeout', async () => {
   const f = await fixture();
   await f.store.createWorkOrder('sm', {
@@ -376,20 +394,20 @@ test('superMasterVerificationHandlers passes matched workspace canCreatePr metad
     else process.env.HUB_MEMBERS_JSON = prevMembersJson;
   });
 
-  const runScenario = async ({ mode, gitByHost }) => {
+  const runScenario = async ({ mode, gitByHost, executionMode = 'autopilot', taskType = 'implementation', signedOut }) => {
     const store = new MemoryStore();
     await store.createSession({
       sessionId: 'sm', memberId: ownerMember.memberId, hostId: 'old', isSuperMaster: true,
     });
     const baseOrder = {
       workOrderId: 'wo_1',
-      taskType: 'implementation',
+      taskType,
       status: 'timed_out',
       prompt: 'Fix routing only.',
       acceptanceCriteria: ['Pass tests'],
       targetHostIds: ['old'],
       dispatchedBySuperMasterSessionId: 'sm',
-      configSnapshot: { projectRepo: { repo: 'cloga/web-agent-hub' }, executionMode: 'autopilot' },
+      configSnapshot: { projectRepo: { repo: 'cloga/web-agent-hub' }, executionMode },
       nodes: { old: { status: 'timed_out', error: 'SDK idle timeout', workspaceId: 'ws_repo', workspacePath: 'C:\\repo' } },
       pivotRoot: { roomId: 'sm', workOrderId: 'wo_1' },
     };
@@ -414,6 +432,7 @@ test('superMasterVerificationHandlers passes matched workspace canCreatePr metad
       ['idle-no-pr', { hostId: 'idle-no-pr', online: true, activeTurnsCount: 0 }],
       ['busy-pr', { hostId: 'busy-pr', online: true, activeTurnsCount: 4 }],
     ]);
+    if (signedOut) Object.assign(hostMap.get(signedOut), { adapterType: 'copilot-cli', copilotAuthStatus: 'signed_out' });
     const nodeMap = new Map([
       ['old', { agentId: 'old', allowedMembers: [ownerMember.memberId] }],
       ['idle-no-pr', { agentId: 'idle-no-pr', allowedMembers: [ownerMember.memberId] }],
@@ -445,6 +464,7 @@ test('superMasterVerificationHandlers passes matched workspace canCreatePr metad
       appendWorkOrder: async () => ({ status: 200, jsonBody: {} }),
     });
     await handlers.triggerSuperMasterWorkOrderVerification(store, 'sm', workOrder);
+    await handlers.triggerSuperMasterWorkOrderVerification(store, 'sm', workOrder);
     return dispatched;
   };
 
@@ -459,6 +479,14 @@ test('superMasterVerificationHandlers passes matched workspace canCreatePr metad
   const triageCalls = await runScenario({ mode: 'leadTriage', gitByHost: gitCapabilities });
   assert.equal(triageCalls.length, 1);
   assert.equal(triageCalls[0].targetHostId, 'busy-pr');
+
+  const readonlyCalls = await runScenario({ mode: 'leadTriage', executionMode: 'readonly', taskType: 'review',
+    signedOut: 'busy-pr', gitByHost: { ...gitCapabilities, 'idle-no-pr': {
+      canCreatePr: false, canGitPush: false, pushHealth: 'blocked',
+    } } });
+  assert.equal(readonlyCalls.length, 1);
+  assert.equal(readonlyCalls[0].targetHostId, 'idle-no-pr');
+  assert.equal(readonlyCalls[0].executionMode, 'readonly');
 
   // Legacy fixture without matchedGit falls back to compareHostCapacity (picks idle host)
   const legacyCalls = await runScenario({ mode: 'timeout', gitByHost: {} });

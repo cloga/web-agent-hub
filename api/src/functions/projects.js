@@ -1,0 +1,311 @@
+'use strict';
+
+const { createHash, randomUUID } = require('node:crypto');
+const { app } = require('@azure/functions');
+const { authenticateMemberRequest, canMemberAccessSession, loadMembers } = require('../lib/auth');
+const { normalizeGitRepoSpec } = require('../lib/groupChat');
+const { PROJECT_COORDINATOR_ROLE, ROLES } = require('../lib/protocol');
+const { loadNodeAndHostMaps } = require('../lib/roomParticipants');
+const { getStore } = require('../lib/store');
+const { mapWithConcurrency } = require('../lib/storeShared');
+const { handleProjectMemories } = require('./memory');
+const { isInternalWorkOrder } = require('../lib/workOrderInbox');
+const { withSuperMasterLease } = require('../lib/superMasterSessions');
+const { compactProjectLead, ensureProjectLeadHost, projectLeadConflict, rolloverProjectLead, workspaceFields } = require('../lib/projectCoordinator');
+const {
+  applyProjectInput, buildProjectOverview, chooseProjectHost, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator, matchesProjectPhase,
+  matchingProjectWorkspaces, normalizeRepo, optionalResourceId, projectError, projectMatchingHosts,
+  validateFields, validateProjectId,
+} = require('../lib/projects');
+
+const COORDINATOR_FIELDS = new Set(['sessionId', 'hostId', 'action', 'fromSessionId']);
+const reply = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
+
+async function readJson(request) {
+  try {
+    return await request.json();
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw projectError(400, 'INVALID_PROJECT', 'Invalid JSON body.');
+  }
+}
+
+function ownerRoute(handler) {
+  return async (request, context) => {
+    const member = authenticateMemberRequest(request);
+    if (!member) return reply(401, { error: 'Unauthorized' });
+    if (member.role !== ROLES.OWNER) return reply(403, { error: 'Forbidden' });
+    try {
+      return await handler(request, getStore(), member);
+    } catch (error) {
+      if (typeof error.code === 'string' && /^(INVALID_PROJECT|PROJECT_|INVALID_MEMORY|MEMORY_)/.test(error.code)
+        && error.status >= 400 && error.status < 500) {
+        return reply(error.status, { error: error.message, code: error.code });
+      }
+      context?.error('[projects] Request failed.', error.name);
+      throw error;
+    }
+  };
+}
+
+async function getProject(request, store, member) {
+  const project = await store.getProject(member.memberId, validateProjectId(request.params?.projectId));
+  if (!project) throw projectError(404, 'PROJECT_NOT_FOUND', 'Project not found.');
+  return project;
+}
+
+async function loadProjectHosts(store) {
+  const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
+  const hosts = [...hostMap.values()].flatMap((host) => {
+    const node = nodeMap.get(host.hostId);
+    if (node?.enabled === false || node?.disabled === true) return [];
+    return [{ ...host, registered: Boolean(node), displayName: node?.displayName || host.displayName,
+      adapterType: node?.adapterType || host.adapterType }];
+  });
+  return { hosts, nodeMap };
+}
+
+async function overview(store, project) {
+  const ownerId = project.ownerMemberId;
+  const [sessions, memories, { hosts }] = await Promise.all([
+    store.listSessionsForMember(ownerId), store.listSuperMasterMemory(ownerId), loadProjectHosts(store),
+  ]);
+  const ledgerIds = sessions
+    .filter((session) => session.kind === 'room' || (session.isSuperMaster && !session.hidden)
+      || (matchesProjectPhase(project, session) && !session.hidden))
+    .map((session) => session.sessionId);
+  const sessionById = new Map(sessions.map((session) => [session.sessionId, session]));
+  const orders = await mapWithConcurrency(ledgerIds, 4,
+    (id) => store.listWorkOrders(id, 200, { includeAll: true, projection: 'summary' }));
+  const matching = orders.flat().filter((order) => !isInternalWorkOrder(order)
+    && isProjectWorkOrder(project, order, sessionById.get(order.roomId)));
+  const workOrders = (await mapWithConcurrency(matching, 4, (order) => order.createdBy?.memberId
+    ? order : store.getWorkOrder(order.roomId, order.workOrderId)))
+    .filter((order) => order && (!order.createdBy?.memberId || order.createdBy.memberId === ownerId));
+  return buildProjectOverview({ project, sessions, workOrders, memories, hosts, nowMs: Date.now() });
+}
+
+const handleProjects = ownerRoute(async (request, store, member) => {
+  if (request.method === 'GET') return reply(200, { projects: await store.listProjects(member.memberId) });
+  const project = applyProjectInput(await readJson(request), {
+    ownerMemberId: member.memberId, projectId: `proj_${randomUUID()}`, nowMs: Date.now(),
+  });
+  return reply(201, { project: await store.saveProject(member.memberId, project, { expected: null }) });
+});
+
+const handleProject = ownerRoute(async (request, store, member) => {
+  const existing = await getProject(request, store, member);
+  if (request.method === 'GET') return reply(200, await overview(store, existing));
+  if (request.method === 'DELETE') {
+    await store.deleteProject(member.memberId, existing.projectId, { expected: existing });
+    return reply(200, { deleted: true, projectId: existing.projectId });
+  }
+  const project = applyProjectInput(await readJson(request), {
+    ownerMemberId: member.memberId, projectId: existing.projectId, existing, nowMs: Date.now(),
+  });
+  if (!project.archived && !existing.archived && project.defaultHostId && project.defaultHostId !== existing.defaultHostId
+    && existing.coordinatorSessionId && !existing.coordinatorPending) {
+    const bound = await store.getSession(existing.coordinatorSessionId);
+    if (matchesCoordinator(existing, bound) && !bound.archivedAt && !bound.hidden) {
+      const { hosts } = await loadProjectHosts(store);
+      return withSuperMasterLease(store, bound.sessionId, async (current) => {
+        const session = await ensureProjectLeadHost(store, current, hosts, { requestedHostId: project.defaultHostId });
+        const saved = await store.saveProject(member.memberId, project, { expected: existing });
+        return reply(200, { project: saved, session });
+      });
+    }
+  }
+  return reply(200, { project: await store.saveProject(member.memberId, project, { expected: existing }) });
+});
+
+const handleProjectHosts = ownerRoute(async (request, store, member) => {
+  const project = await getProject(request, store, member);
+  const { hosts } = await loadProjectHosts(store);
+  return reply(200, { matchingHosts: projectMatchingHosts(project, hosts, Date.now()) });
+});
+
+function ensureLinkable(session, project, hosts, nodeMap) {
+  if (!session || session.memberId !== project.ownerMemberId) {
+    throw projectError(404, 'PROJECT_SESSION_NOT_FOUND', 'Session not found.');
+  }
+  const host = hosts.find((item) => item.hostId === session.hostId);
+  if (session.kind !== 'direct' || session.isSuperMaster || session.sessionRole || session.workOrderId
+    || session.hidden || session.archivedAt || session.shared || session.allowPeerMessages
+    || session.queuedTurns?.length || isProjectSessionBusy(session, host)) {
+    throw projectError(409, 'PROJECT_SESSION_UNAVAILABLE', 'Choose an idle, private direct session.');
+  }
+  if (!matchingProjectWorkspaces(host, project.primaryRepo)
+    .some((workspace) => workspace.workspaceId === session.workspaceId && workspace.path === session.workspacePath)) {
+    throw projectError(409, 'PROJECT_SESSION_REPO_MISMATCH', 'The session workspace does not match the primary repository.');
+  }
+  // An existing direct session on a shared host may already have non-owner subscribers.
+  if (loadMembers().some((member) => member.memberId !== project.ownerMemberId
+    && canMemberAccessSession(member, session, nodeMap.get(session.hostId), nodeMap))) {
+    throw projectError(409, 'PROJECT_SESSION_SHARED_HOST', 'Create a new coordinator on this host instead of linking a session visible to other members.');
+  }
+}
+
+function coordinatorBound() {
+  return projectError(409, 'PROJECT_COORDINATOR_BOUND', 'This Project already has a coordinator or a pending binding.');
+}
+
+function coordinatorUnavailable() {
+  return projectError(409, 'PROJECT_SESSION_UNAVAILABLE', 'Could not bind the coordinator session. Refresh and retry.');
+}
+
+function coordinatorReply(project, session, requestedHostId) {
+  if (!matchesCoordinator(project, session) || session.archivedAt || session.hidden
+    || (requestedHostId && requestedHostId !== session.hostId)) {
+    throw coordinatorBound();
+  }
+  return reply(200, { project, sessionId: session.sessionId });
+}
+
+async function reserveCoordinator(store, project, sessionId) {
+  try {
+    const saved = await store.saveProject(project.ownerMemberId, {
+      ...project, coordinatorSessionId: sessionId, coordinatorPending: true, updatedAt: new Date().toISOString(),
+    }, { expected: project });
+    return { project: saved, acquired: true };
+  } catch (error) {
+    if (error.code !== 'PROJECT_CHANGED') throw error;
+    const latest = await store.getProject(project.ownerMemberId, project.projectId);
+    if (!latest || latest.archived || normalizeRepo(latest.primaryRepo) !== normalizeRepo(project.primaryRepo)) throw error;
+    if (!latest.coordinatorPending && !(latest.coordinatorSessionId && await store.getSession(latest.coordinatorSessionId))) throw error;
+    if (latest.coordinatorSessionId === sessionId) return { project: latest, acquired: false };
+    throw coordinatorBound();
+  }
+}
+
+async function settleCoordinator(store, project, keepBinding, previousId = '') {
+  const { ownerMemberId, projectId, coordinatorSessionId } = project;
+  for (let attempt = 0; ; attempt++) {
+    const latest = await store.getProject(ownerMemberId, projectId);
+    if (!latest?.coordinatorPending || latest.coordinatorSessionId !== coordinatorSessionId) return latest;
+    const { coordinatorPending, ...record } = latest;
+    try {
+      return await store.saveProject(ownerMemberId, {
+        ...record, coordinatorSessionId: keepBinding ? coordinatorSessionId : previousId, updatedAt: new Date().toISOString(),
+      }, { expected: latest });
+    } catch (error) {
+      if (error.code !== 'PROJECT_CHANGED' || attempt >= 7) throw error;
+    }
+  }
+}
+
+const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
+  let project = await getProject(request, store, member);
+  if (project.archived) throw projectError(409, 'PROJECT_ARCHIVED', 'Unarchive the Project before opening its coordinator.');
+  const body = await readJson(request);
+  validateFields(body, COORDINATOR_FIELDS);
+  const requestedSessionId = optionalResourceId(body.sessionId ?? '', 'sessionId');
+  const requestedHostId = optionalResourceId(body.hostId ?? '', 'hostId');
+  const fromSessionId = optionalResourceId(body.fromSessionId ?? '', 'fromSessionId');
+  const action = body.action ?? '';
+  if (requestedSessionId && requestedHostId) {
+    throw projectError(400, 'INVALID_PROJECT', 'Choose either an existing session or a host.');
+  }
+  if (!['', 'compact', 'rollover'].includes(action) || Boolean(action) !== Boolean(fromSessionId)
+    || (action && (requestedHostId || requestedSessionId))) {
+    throw projectError(400, 'INVALID_PROJECT', 'Choose a current session and a valid phase action.');
+  }
+  const reservedId = project.coordinatorSessionId;
+  const bound = reservedId && await store.getSession(reservedId);
+  const inactive = matchesCoordinator(project, bound) && (bound.archivedAt || bound.hidden);
+  if (action && (fromSessionId !== reservedId || project.coordinatorPending || !matchesCoordinator(project, bound))) {
+    throw projectLeadConflict();
+  }
+  if (project.coordinatorPending) {
+    if (requestedSessionId && requestedSessionId !== reservedId) throw coordinatorBound();
+    return coordinatorReply(project, bound, requestedHostId);
+  }
+  if (bound && (!inactive || bound.rolloverTargetId || action)) {
+    if (!matchesCoordinator(project, bound) || (requestedSessionId && requestedSessionId !== reservedId)) throw coordinatorBound();
+    const { hosts } = await loadProjectHosts(store);
+    return withSuperMasterLease(store, reservedId, async (session) => {
+      project = await getProject(request, store, member);
+      if (project.archived || project.coordinatorPending || !matchesCoordinator(project, session)) throw projectLeadConflict();
+      const host = hosts.find((item) => item.hostId === session.hostId);
+      if (action === 'rollover' || (!action && !requestedHostId && session.rolloverTargetId)) {
+        return reply(201, await rolloverProjectLead(store, project, session, host));
+      }
+      if (action === 'compact') return reply(201, { project, ...await compactProjectLead(store, session, host) });
+      const updated = await ensureProjectLeadHost(store, session, hosts, { requestedHostId });
+      return reply(200, { project, sessionId: updated.sessionId, session: updated });
+    });
+  }
+
+  // An archived row retains its transcript, so a replacement needs a different stable ID.
+  const bindingKey = `${member.memberId}:${project.projectId}${inactive ? `:replace:${reservedId}` : ''}`;
+  const generatedId = !bound && /^s_proj_[a-f0-9]{40}$/.test(reservedId)
+    ? reservedId : `s_proj_${createHash('sha256').update(bindingKey).digest('hex').slice(0, 40)}`;
+  const sessionId = requestedSessionId || generatedId;
+  const linking = Boolean(requestedSessionId);
+  const { hosts, nodeMap } = await loadProjectHosts(store);
+  let hostChoice;
+  if (linking) {
+    ensureLinkable(await store.getSession(sessionId), project, hosts, nodeMap);
+  } else {
+    hostChoice = chooseProjectHost(project, hosts, requestedHostId);
+    if (!hostChoice) throw projectError(409, 'PROJECT_NO_HOST', 'No healthy online host has a matching primary repository workspace.');
+  }
+
+  const reservation = await reserveCoordinator(store, project, sessionId);
+  project = reservation.project;
+  // Only the request that won the Project CAS may change the session or roll back the binding.
+  if (!reservation.acquired) return coordinatorReply(project, await store.getSession(sessionId), requestedHostId);
+  const fields = {
+    sessionRole: PROJECT_COORDINATOR_ROLE, projectId: project.projectId,
+    projectRepo: normalizeGitRepoSpec(project.primaryRepo),
+  };
+  let session;
+  try {
+    if (linking) {
+      ({ session } = await store.mutateSession(sessionId, (current) => {
+        if (matchesCoordinator(project, current)) return { abort: true };
+        ensureLinkable(current, project, hosts, nodeMap);
+        return { patch: fields };
+      }));
+    } else {
+      session = await store.createSession({
+        ...fields, sessionId, memberId: member.memberId, workspaceKey: member.workspaceKey,
+        ...workspaceFields(hostChoice),
+        title: project.name, ifNotExists: true,
+      });
+    }
+    if (!matchesCoordinator(project, session)) {
+      throw coordinatorUnavailable();
+    }
+  } catch (error) {
+    let current;
+    try {
+      // The session write may have committed even if the storage call failed.
+      current = await store.getSession(sessionId);
+      await settleCoordinator(store, project, matchesCoordinator(project, current), reservedId);
+    } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], 'Could not settle the failed coordinator reservation.');
+    }
+    if (linking && error.statusCode === 404 && !current) throw coordinatorUnavailable();
+    throw error;
+  }
+  const latest = await settleCoordinator(store, project, true);
+  if (latest?.archived || latest?.coordinatorSessionId !== sessionId) {
+    throw projectError(409, 'PROJECT_CHANGED', 'The Project changed. Refresh and retry.');
+  }
+  return coordinatorReply(latest, session, requestedHostId);
+});
+
+app.http('projectsCollection', { methods: ['GET', 'POST'], route: 'projects', authLevel: 'anonymous', handler: handleProjects });
+app.http('projectItem', { methods: ['GET', 'PATCH', 'DELETE'], route: 'projects/{projectId}', authLevel: 'anonymous', handler: handleProject });
+app.http('projectCoordinator', {
+  methods: ['POST'], route: 'projects/{projectId}/coordinator', authLevel: 'anonymous', handler: handleProjectCoordinator,
+});
+app.http('projectHosts', { methods: ['GET'], route: 'projects/{projectId}/hosts', authLevel: 'anonymous', handler: handleProjectHosts });
+app.http('projectMemories', {
+  methods: ['GET', 'POST'], route: 'projects/{projectId}/memories', authLevel: 'anonymous', handler: handleProjectMemories,
+});
+app.http('projectMemoryItem', {
+  methods: ['PATCH', 'DELETE'], route: 'projects/{projectId}/memories/{memoryId}', authLevel: 'anonymous', handler: handleProjectMemories,
+});
+
+module.exports = { handleProjects, handleProject, handleProjectCoordinator, handleProjectMemories };

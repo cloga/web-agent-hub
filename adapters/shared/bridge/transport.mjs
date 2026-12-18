@@ -1,9 +1,28 @@
+import { createHash } from 'node:crypto';
 import { stripVTControlCharacters } from 'node:util';
 import { resolveGitHubProfileForRepo } from '../githubAuth.mjs';
 import { applyGitHubHttpsReadiness } from '../gitRepo.mjs';
+import { ADO_PR_LIFECYCLE_CONTRACT_VERSION } from '../adoPr.mjs';
 import { UNIFIED_PREMERGE_CONTRACT_VERSION } from '../premerge.mjs';
 
 export const DEFERRED_DRAINING_STEER_GRACE_MS = 8000;
+
+export function buildReplyProvenanceTelemetry({ reasoningEffort, rawTel, result, isRoom, sameText }) {
+  return {
+    ...(reasoningEffort ? { requestedEffort: reasoningEffort } : {}),
+    ...(!isRoom && rawTel?.configuredEffort ? { configuredEffort: rawTel.configuredEffort } : {}),
+    ...(!isRoom && result?.configuredModel ? { configuredModel: result.configuredModel } : {}),
+    ...(!isRoom && result?.responseEvidence && sameText ? { responseEvidence: result.responseEvidence } : {}),
+  };
+}
+
+export function nativeContextReceiptFields(eligible, result) {
+  if (!eligible || result?.nativeContext !== true) return {};
+  return {
+    nativeContext: true,
+    ...(result.nativeCompaction ? { nativeCompaction: result.nativeCompaction } : {}),
+  };
+}
 
 function messageRetryAfterMs(headers) {
   const value = headers?.get?.('Retry-After')?.trim();
@@ -190,15 +209,18 @@ export const transportMethods = {
       const drainingSessionIds = Array.from(this.externalDrainingSessions);
       const busy = activeTurnsCount > 0 || drainingSessionIds.length > 0;
       const diag = this.getActiveTurnDiagnostics();
+      const occupiedTurns = [...this.activeSessionTurns.values()];
       const activeSessionIds = [...new Set([
         ...(Array.isArray(diag.sessionIds) ? diag.sessionIds : []),
+        ...occupiedTurns.map((turn) => turn.sessionId),
         ...drainingSessionIds,
-      ].filter(Boolean))];
+      ].filter(Boolean))].slice(0, 200);
       const activeTurnIds = [...new Set([
+        ...occupiedTurns.map((turn) => turn.turnId),
         ...this._preparingTurns.keys(),
         ...this.activeTurns.keys(),
         ...Array.from(this.sessionQueues.values()).flat().map((env) => env && env.turnId).filter(Boolean),
-      ].filter(Boolean))];
+      ].filter(Boolean))].slice(0, 200);
       const profileMetadata = new Map(githubAuth.profiles.map((profile) => [profile.profileId, profile]));
       const probeProfiles = readiness?.probes?.githubApi?.profiles || {};
       const inconclusiveProfiles = new Set(Object.entries(probeProfiles)
@@ -213,14 +235,21 @@ export const transportMethods = {
       for (const [profileId, login] of Object.entries(ghActiveProfiles || {})) {
         if (profileId === 'default') continue;
         const previous = profileMetadata.get(profileId);
+        if ((typeof previous?.refreshable === 'boolean' || previous?.recentEvents?.length)
+          && Date.parse(previous.checkedAt) > readinessCheckedAt) continue;
+        const { recentEvents, lastTransitionAt, lastFailureReason, consecutiveFailures,
+          refreshSuccesses, refreshFailures, refreshReuses } = previous || {};
+        const diagnostics = recentEvents?.length ? { recentEvents, lastTransitionAt, lastFailureReason,
+          consecutiveFailures, refreshSuccesses, refreshFailures, refreshReuses } : {};
         if (login && (previous?.status !== 'authenticated' || previous.login !== login)) {
-          profileMetadata.set(profileId, { profileId, login, host: 'github.com', status: 'authenticated' });
+          profileMetadata.set(profileId, { profileId, login, host: 'github.com', status: 'authenticated', ...diagnostics });
         } else if (!login && previous?.status === 'authenticated'
           && !inconclusiveProfiles.has(profileId)
           && !(readinessCheckedAt > 0 && Date.parse(previous.checkedAt) > readinessCheckedAt)) {
-          profileMetadata.set(profileId, { profileId, host: 'github.com', status: 'auth_required' });
+          profileMetadata.set(profileId, { profileId, host: 'github.com', status: 'auth_required', ...diagnostics });
         }
       }
+      if (Array.isArray(treeResult)) this.hostTelemetry.setWorkspacePaths(treeResult.map((workspace) => workspace?.path));
       const payload = {
         azureAuth: this.azureAuth.getCached(),
         githubAuth: { ...githubAuth, cliAvailable: githubAuth.cliAvailable || Boolean(ghActiveProfiles),
@@ -228,14 +257,20 @@ export const transportMethods = {
           profiles: [...profileMetadata.values()] },
         displayName: this.displayName,
         adapterType: this.adapterType,
+        ...(this.adapterType === 'copilot-cli' && typeof this.runner?.getCopilotQuota === 'function'
+          ? { copilotQuota: this.runner.getCopilotQuota() } : {}),
         status: busy ? 'busy' : 'online',
         busy,
         activeTurnsCount,
-        queuedTurnsCount: diag.queuedTurns,
+        // Session ordering alone does not signal host-wide congestion to Hub routing.
+        queuedTurnsCount: this.maxConcurrentTurns === Infinity ? 0 : diag.queuedTurns,
         ...this.hostTelemetry.snapshot(),
         activeSessionIds,
         drainingSessionIds,
+        ...(this.draining ? { draining: true } : {}),
         activeTurnIds,
+        turnInventoryComplete: !this.draining && drainingSessionIds.length === 0
+          && activeTurnIds.length < 200 && activeSessionIds.length < 200,
         turnActivity: diag.turns.map(({ turnId, lastActivityAt, awaitingApprovalCount }) => ({
           turnId, lastActivityAt, ...(awaitingApprovalCount > 0 ? { awaitingHuman: true } : {}),
         })),
@@ -255,6 +290,10 @@ export const transportMethods = {
         capabilities: {
           unifiedPremerge: true,
           unifiedPremergeContractVersion: UNIFIED_PREMERGE_CONTRACT_VERSION,
+          adoReadonlyPrReview: true,
+          adoPrLifecycleContractVersion: ADO_PR_LIFECYCLE_CONTRACT_VERSION,
+          pendingTurnWakeup: true,
+          hubMemoryRecall: true,
         },
         ...(controlPlane ? { controlPlane } : {}),
       };
@@ -300,7 +339,9 @@ export const transportMethods = {
               }
             }
             const reasons = (git.pushHealthReason || '').split('; ').filter((reason) => reason && reason !== 'ssh_push_only_no_gh_pr');
-            if (git.canGitPush && !git.canCreatePr) reasons.push('ssh_push_only_no_gh_pr');
+            if (['github.com', 'ssh.github.com'].includes(git.remoteHost) && git.canGitPush && !git.canCreatePr) {
+              reasons.push('ssh_push_only_no_gh_pr');
+            }
             if (reasons.length) git.pushHealthReason = reasons.join('; ').slice(-160);
             else delete git.pushHealthReason;
           }
@@ -330,6 +371,7 @@ export const transportMethods = {
             if (hbData && Number(hbData.pendingTurnCount) > 0) {
               this.pullPendingTurns().catch(() => {});
             }
+            if (hbData?.verificationBaseRetryPending === true) this._nudgeVerificationBaseRetry();
           } catch {}
         }
       }
@@ -342,6 +384,23 @@ export const transportMethods = {
         this._githubHeartbeatPending = false;
         if (!this.stopped) this.sendHeartbeat().catch(() => this.logger.warn('[web-agent-hub] GitHub heartbeat refresh failed.'));
       }
+    }
+  },
+
+  async _nudgeVerificationBaseRetry() {
+    if (this.stopped || this.draining || this._verificationBaseRetryInFlight) return;
+    this._verificationBaseRetryInFlight = true;
+    try {
+      const response = await this._fetchWithTimeout(`${this.hubUrl}/api/hosts/verification-base-retry`, {
+        method: 'POST',
+        headers: this._authHeaders(),
+        body: '{}',
+      }, 30_000);
+      if (!response?.ok) this.logger.warn('[web-agent-hub] Verification base retry request deferred:', response?.status);
+    } catch (error) {
+      this.logger.warn('[web-agent-hub] Verification base retry request failed:', error.name);
+    } finally {
+      this._verificationBaseRetryInFlight = false;
     }
   },
 
@@ -740,6 +799,28 @@ export const transportMethods = {
     });
   },
 
+  async _syncSession({ sessionId, payload }) {
+    const dshSessionId = String(payload?.dshSessionId || '');
+    if (!sessionId || (this.draining && !this._hasSessionWork(sessionId))) return;
+    if (!this.draining && dshSessionId && this.onSessionBound) {
+      this.onSessionBound(dshSessionId, String(sessionId));
+    }
+    // Replay live state before disk IO. A draining bridge must not announce idle or rebind a watcher.
+    if (!this._publishActiveTurnStates(sessionId) && !this.draining
+      && !this.externalDrainingSessions.has(sessionId) && !this._isExternallyLocked(sessionId)) {
+      this.publishToSession(sessionId, 'turn.state', '', { active: false });
+    }
+    if (!this.readSessionHistory) return;
+    const messages = await this.readSessionHistory(dshSessionId, String(sessionId));
+    if (!Array.isArray(messages) || (!messages.length && !dshSessionId)
+      || (this.draining && !this._hasSessionWork(sessionId))) return;
+    const history = messages.slice(-60);
+    const historyRevision = createHash('sha256').update(JSON.stringify([dshSessionId, history])).digest('hex');
+    if (historyRevision !== payload?.knownHistoryRevision) {
+      this.publishToSession(sessionId, 'session.history', '', { dshSessionId, messages: history, historyRevision });
+    }
+  },
+
   async _handlePubSubMessage(frame) {
     if (frame.type !== 'message' || !frame.data) return;
     // Azure marks management sends to a user as server messages; clients can only publish to groups.
@@ -789,6 +870,21 @@ export const transportMethods = {
       };
     } finally {
       if (timer) clearTimeout(timer);
+    }
+  },
+
+  async _readPersistedReplyProvenance(response, turnId, isRoom) {
+    if (isRoom || typeof response?.json !== 'function' || response.status === 204) return {};
+    try {
+      const { message } = await response.json();
+      if (message?.turnId !== turnId || message.role !== 'assistant' || message.hidden === true) return {};
+      return {
+        ...(message.reasoningMeta ? { reasoningMeta: message.reasoningMeta } : {}),
+        ...(message.requestedModel ? { replyRequestedModel: message.requestedModel } : {}),
+      };
+    } catch (error) {
+      this.logger.warn?.('[web-agent-hub] Could not read saved reply metadata; history will reconcile:', error?.message);
+      return {};
     }
   },
 

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -64,10 +65,101 @@ function harness(t, adapterType, options = {}) {
     await Promise.all(promises);
     fs.rmSync(root, { recursive: true, force: true });
   });
-  return { bridge, calls, events, requests, gates, start, pubsub, warnings, steers };
+  return { bridge, calls, events, requests, gates, start, pubsub, warnings, steers, root };
 }
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: only a trusted Project Lead start mounts cached packs, without Chief tools`, async (t) => {
+    const calls = [];
+    const { root, start } = harness(t, adapterType, {
+      runner: { async runTurn(context) { calls.push(context); return { text: 'Ready' }; } },
+    });
+    const pack = { id: 'toolkit', repo: 'example-owner/toolkit', ref: 'main', enabled: true };
+    const base = path.join(root, '.hub-capabilities');
+    const checkout = path.join(base, pack.id);
+    fs.mkdirSync(checkout, { recursive: true });
+    fs.writeFileSync(path.join(checkout, 'AGENTS.md'), 'Use the toolkit for this fixture.');
+    const git = (...args) => execFileSync('git', args, { cwd: checkout, encoding: 'utf8' }).trim();
+    git('init', '--quiet');
+    git('add', 'AGENTS.md');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+      'commit', '--quiet', '-m', 'Seed capability cache');
+    const commit = git('rev-parse', '--verify', '--short', 'HEAD^{commit}');
+    const generation = 'fixture';
+    fs.mkdirSync(path.join(base, '@sync-complete'));
+    fs.writeFileSync(path.join(base, '@sync-complete', pack.id), generation);
+    fs.writeFileSync(path.join(base, 'toolkit.hub-sync-meta.json'),
+      JSON.stringify({ ...pack, generation, commit, syncedAtMs: Date.now() }));
+    const payload = {
+      sessionRole: 'project_coordinator', foregroundInteractive: true, executionMode: 'autopilot',
+      capabilityPacks: [pack], superMasterSystemPrompt: 'Not for Project Lead', localEditPolicy: 'orchestrate_only',
+      ...(adapterType === 'copilot-cli' ? { nativeContextEligible: true, nativeContextSessionId: 'native-lead' } : {}),
+    };
+    await start('trusted', '', payload, 'server', 'project-lead');
+    await start('untrusted', '', { ...payload, foregroundInteractive: undefined }, undefined, 'untrusted-project-lead');
+    const [trusted, untrusted] = calls;
+    assert.match(trusted.prompt, /<capability_packs_runtime_status>/);
+    assert.match(trusted.prompt, /\.hub-capabilities\/toolkit/);
+    assert.match(trusted.prompt, /已缓存/);
+    assert.equal(trusted.nativeContextSessionId, adapterType === 'copilot-cli' ? 'native-lead' : undefined);
+    assert.equal(trusted.executionMode, 'autopilot');
+    assert.equal(trusted.systemPrompt, undefined);
+    assert.ok(!trusted.hubTools.some((tool) => tool.name === 'dispatch_task'));
+    assert.doesNotMatch(untrusted.prompt, /capability_packs_runtime_status/);
+    assert.equal(untrusted.nativeContextSessionId, undefined);
+  });
+
+  test(`${adapterType}: uncapped cross-session turns run concurrently and drain in session order`, async (t) => {
+    const h = harness(t, adapterType, { maxQueuedTurns: 2 });
+    const ids = Array.from({ length: 6 }, (_, index) => `session-${index + 1}`);
+    const running = ids.map((id) => h.start(id, '', {}, undefined, id));
+    await until(() => h.calls.length + h.bridge.getActiveTurnDiagnostics().queuedTurns === ids.length);
+    assert.equal(h.calls.length, ids.length, 'all sessions reach the runner before any turn completes');
+    await h.bridge.sendHeartbeat();
+    const heartbeat = h.requests.find((r) => r.url.endsWith('/heartbeat')).body;
+    assert.deepEqual([heartbeat.activeTurnsCount, heartbeat.queuedTurnsCount], [6, 0]);
+
+    await h.start('followup', '', {}, undefined, ids[0]);
+    await h.start('discard', '', {}, undefined, ids[0]);
+    assert.equal(h.gates.has('followup'), false);
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 2);
+    const interactive = h.start('interactive', '', {
+      foregroundInteractive: true, restartReplayEligible: true,
+    }, 'server', 'interactive-session');
+    await until(() => h.gates.has('interactive'));
+    await h.bridge.sendHeartbeat();
+    const withFollowup = h.requests.filter((r) => r.url.endsWith('/heartbeat')).at(-1).body;
+    assert.deepEqual([withFollowup.activeTurnsCount, withFollowup.queuedTurnsCount], [7, 0]);
+    assert.ok(withFollowup.activeTurnIds.includes('followup'));
+    await h.bridge.handleEnvelope({ type: 'turn.cancel', sessionId: ids[0], turnId: 'discard' });
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 1);
+
+    let drained = 0;
+    h.bridge.startDraining(() => drained++);
+    assert.equal(drained, 0);
+
+    for (const id of [...ids.slice(1), 'interactive']) h.gates.get(id)();
+    await Promise.all([...running.slice(1), interactive]);
+    assert.equal(h.gates.has('followup'), false, 'a different session finishing cannot release the queued turn');
+    h.gates.get(ids[0])();
+    await Promise.all(running);
+    await until(() => h.gates.has('followup'));
+    assert.equal(drained, 0);
+    assert.ok(h.calls.every(({ signal }) => !signal.aborted));
+    h.gates.get('followup')();
+    await until(() => drained === 1);
+    assert.equal(h.bridge.hasActiveWork(), false);
+    assert.equal(h.gates.has('discard'), false);
+  });
+
+  test(`${adapterType}: interactive overflow settings apply only when the turn cap is set`, (t) => {
+    const options = { adapterType, maxInteractiveOverflowSlots: 'invalid' };
+    const bridge = new WebAgentHubBridge(options);
+    t.after(() => bridge.stop());
+    assert.throws(() => new WebAgentHubBridge({ ...options, maxConcurrentTurns: '1' }),
+      /WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS/);
+  });
+
   test(`${adapterType}: bounded cross-session admission counts preparation and recovers after cancellation and failure`, async (t) => {
     const preparation = Promise.withResolvers();
     t.after(() => preparation.resolve({ ok: true }));
@@ -89,7 +181,8 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await start('overflow', job('overflow'));
     assert.equal(h.calls.length, 0);
     assert.equal(preflights, 1);
-    assert.ok(h.events.some((e) => e.turnId === 'throws' && e.payload.queued === true));
+    assert.ok(h.events.some((e) => e.turnId === 'cancel-queued' && e.payload.queued === true));
+    assert.ok(!h.events.some((e) => e.turnId === 'throws' && e.type === 'turn.tool'));
     assert.ok(h.events.some((e) => e.turnId === 'overflow' && e.payload.code === 'HOST_CAPACITY_EXCEEDED'
       && e.payload.retryable === true && e.payload.zeroSideEffect === true));
     assert.ok(h.requests.some((r) => r.url.endsWith('/sessions/overflow/messages') && r.body?.failurePhase === 'pre_start'
@@ -313,7 +406,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await until(() => h.calls.length === 3);
   });
 
-  test(`${adapterType}: heartbeat reports active, queued and draining work`, async (t) => {
+  test(`${adapterType}: heartbeat reports active and draining work without counting uncapped session queues`, async (t) => {
     const h = harness(t, adapterType);
     h.start('a', 'a');
     h.start('b', 'b');
@@ -325,7 +418,8 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await h.bridge.sendHeartbeat();
     const body = h.requests.find((req) => req.url.endsWith('/heartbeat')).body;
     assert.equal(body.activeTurnsCount, 2);
-    assert.equal(body.queuedTurnsCount, 3);
+    assert.equal(body.queuedTurnsCount, 0);
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 3);
     assert.deepEqual([...body.activeSessionIds].sort(), ['older-session', 'room']);
     assert.deepEqual(body.drainingSessionIds, ['older-session']);
     assert.equal(body.busy, true);

@@ -8,6 +8,7 @@ const vm = require('node:vm');
 
 const root = path.resolve(__dirname, '..', '..');
 const source = fs.readFileSync(path.join(root, 'web', 'app.js'), 'utf8');
+const directHistorySource = fs.readFileSync(path.join(root, 'web', 'direct-history.js'), 'utf8');
 
 const traceHelpers = `const EXECUTION_TRACE_LIMIT = 80;${source.slice(
   source.indexOf('  function executionStepLabel('),
@@ -196,6 +197,26 @@ test('native replay drops an incomplete page-context echo instead of using it as
   assert.equal(clean({ role: 'user', content: `${context}\n</system-reminder>\n\nActual prompt` }).content, 'Actual prompt');
 });
 
+test('native user history and displayed bubbles strip the generated Project Context, not user examples', async () => {
+  const { buildProjectContextBlock } = require('../src/lib/projects');
+  const { stripSystemInjections: cleanAdapter } = await import('../../adapters/shared/hostTaskContext.mjs');
+  const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
+  const end = source.indexOf('  function renderUserMessageContent(', start);
+  const { cleanNativeUserMessage: clean, stripSystemInjections: display } = vm.runInNewContext(
+    `${source.slice(start, end)}\n({ cleanNativeUserMessage, stripSystemInjections })`);
+  const context = buildProjectContextBlock({ name: 'Platform', primaryRepo: 'acme/platform', instructions: 'Private reference' });
+  const prompt = 'Keep\n  my indentation';
+  for (const wrapper of [context, context.replaceAll('\n', '\r\n')]) {
+    const body = `${wrapper}\r\n\r\n${prompt}`;
+    assert.equal(clean({ role: 'user', content: body }).content, prompt);
+    assert.equal(display(body), prompt);
+    assert.equal(cleanAdapter(body), prompt);
+  }
+  const example = '[Project Context — Example]\nMy example\n[End Project Context]';
+  assert.equal(display(example), example);
+  assert.equal(clean({ role: 'user', content: context.split('\n[End Project Context]')[0] }), null);
+});
+
 test('issue-117: old 3000-char replay clipped inside the second envelope removes only host text', () => {
   const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
   const end = source.indexOf('  function renderUserMessageContent(', start);
@@ -248,14 +269,19 @@ function directHistoryFunctions() {
     getHostInfo: () => ({ displayName: 'Host', adapterType: 'copilot-cli' }),
     isRoomSession: (session) => session.kind === 'room',
     EXECUTION_TRACE_LIMIT: 80,
+    window: {},
   });
-  const functions = vm.runInContext(`${slice('function normalizeAssistantTextForMatch(', '// Detect overlap')}
+  const functions = vm.runInContext(`${directHistorySource}
+    ${slice('function normalizeAssistantTextForMatch(', '// Detect overlap')}
+    ${slice('function backgroundTurnSource(', 'function buildTurnPromptRef(')}
+    ${slice('function coveredAssistantProgress(', 'function updateLiveStreamRowInPlace(')}
     ${slice('function mergeAttachmentFields(', 'function mergeMessages(')}
     ${slice('function isTurnTerminalMessage(', 'function pruneCompletedRoomStreams(')}
+    ${slice('function getSuperMasterWorkOrderLinks(', 'function refreshDispatchActivitySummary(')}
     ${slice('const provisionalFinals', 'function handleHubEvent(')}
     ${slice('const confirmedNativeMessageIds', 'function mergePendingSuperMasterRuns(')}
     ({ merge: mergePagedMessages, reconcile: reconcileNativeHistory, mergeVisible: mergeVisibleMessages,
-       stageCompletedReply, getProvisionalFinals, discardProvisionalFinal })`, ctx);
+       stageCompletedReply, getProvisionalFinals, discardProvisionalFinal, order: orderChatMessages })`, ctx);
   return { ctx, ...functions };
 }
 
@@ -458,6 +484,102 @@ test('direct-chat distinguishes matching clipped prompts from competing same-tex
     const echoes = repeated.map((row, index) => native(row, [11, 14, 27, 34][index]));
     assert.deepEqual(Array.from(replay(repeated, echoes)), repeated, 'confirmed earlier matches do not block later turns');
   }
+});
+
+const replayAt = (seconds) => new Date(Date.UTC(2026, 11, 17, 0, 0, seconds)).toISOString();
+const replayRow = (role, id, seq, seconds, content, turnId = id) => ({
+  role, messageId: id, turnId, seq, content, createdAt: replayAt(seconds),
+});
+const replayEcho = (row, seconds, fields = {}) => ({
+  role: row.role, messageId: `native-${row.messageId}`, content: row.content, createdAt: replayAt(seconds), ...fields,
+});
+const directReplay = { directHistory: true };
+const replayIds = (rows) => Array.from(rows, (row) => row.messageId || 'live');
+
+test('direct-chat steering replay keeps one reply on the steer for stored and legacy Hub rows', () => {
+  for (const arrival of ['hub', 'history', 'mirror']) {
+    for (const storedSteer of [false, true]) {
+      const { ctx, reconcile, merge, order } = directHistoryFunctions();
+      const root = replayRow('user', 'root', 1, 10, 'Check the logs');
+      const steer = replayRow('user', 'steer', 2, 20, 'Check the worker too');
+      const final = {
+        ...replayRow('assistant', 'final', 3, 42, 'Done.', root.turnId), toolCallCount: 2,
+        ...(storedSteer ? { steeredTurnIds: [steer.turnId] } : {}),
+      };
+      const queued = replayRow('user', 'queued', 4, 25, 'Next request');
+      const distinct = { ...replayEcho(final, 44), messageId: 'distinct-final' };
+      const stored = [root, steer, final, queued];
+      // The parent prompt may already be outside the worker's bounded history page.
+      const history = [replayEcho(steer, 21, { delivery: 'steering', interactionId: 'one' }),
+        replayEcho(final, 40), replayEcho(queued, 43, { delivery: 'idle', interactionId: 'two' }), distinct];
+      ctx.state = { messages: arrival === 'history' ? [] : stored };
+      if (arrival === 'mirror') {
+        ctx.state.messages = merge(stored, [{ ...history[1], _nativeHistory: true }], directReplay);
+        assert.deepEqual(replayIds(ctx.state.messages), replayIds(stored), 'the standalone mirror already bound the reply ID');
+      }
+      const echoes = reconcile(history, true);
+      ctx.state.messages = arrival === 'history' ? merge(echoes, stored, directReplay)
+        : merge(ctx.state.messages, echoes, directReplay);
+      ctx.state.messages = merge(ctx.state.messages, stored.map((row) => ({ ...row })), directReplay);
+      ctx.state.messages = merge(ctx.state.messages, reconcile(history, true), directReplay);
+      const { entries, roots } = order(ctx.state.messages, [], false, {});
+      assert.deepEqual(replayIds(entries), ['root', 'steer', 'final', 'queued', 'distinct-final']);
+      assert.equal(roots.get(entries[2]), steer.turnId);
+      assert.equal(entries[2].toolCallCount, 2);
+    }
+  }
+});
+
+test('direct-chat interrupted identical resume prompts bind separately, with or without the terminal notice', () => {
+  for (const nativeFirst of [false, true]) {
+    for (const terminalVisible of [false, true]) {
+      const { ctx, reconcile, merge } = directHistoryFunctions();
+      const content = '【续跑提示】继续执行上一轮任务。';
+      const first = replayRow('user', 'first', 1, 10, content);
+      const stopped = { ...replayRow('system', 'interrupted', 2, 35, 'Interrupted', first.turnId), status: 'interrupted' };
+      const second = replayRow('user', 'second', 3, 1900, content);
+      const final = replayRow('assistant', 'resumed', 4, 1920, 'Resumed and finished.', second.turnId);
+      const stored = [first, ...(terminalVisible ? [stopped] : []), second, final];
+      ctx.state = { messages: nativeFirst ? [] : stored };
+      const history = reconcile([replayEcho(first, 11), replayEcho(second, 1901), replayEcho(final, 1919)], true);
+      const rows = nativeFirst ? merge(history, stored, directReplay) : merge(stored, history, directReplay);
+      assert.deepEqual(replayIds(rows), replayIds(stored));
+    }
+  }
+});
+
+test('direct-chat legacy steering does not borrow a known different interaction', () => {
+  const { ctx, reconcile, merge } = directHistoryFunctions();
+  const root = replayRow('user', 'root', 1, 10, 'Check the logs');
+  const steer = replayRow('user', 'steer', 2, 20, 'Check the worker too');
+  const final = replayRow('assistant', 'final', 3, 42, 'Done.', root.turnId);
+  const nativeRoot = replayRow('user', 'other', 0, 15, 'A separate local interaction');
+  ctx.state = { messages: [root, steer, final] };
+  const history = reconcile([replayEcho(nativeRoot, 15, { delivery: 'idle', interactionId: 'other' }),
+    replayEcho(steer, 21, { delivery: 'steering', interactionId: 'other' }), replayEcho(final, 40)], true);
+  assert.deepEqual(replayIds(merge(ctx.state.messages, history, directReplay)),
+    ['root', 'native-other', 'steer', 'native-final', 'final']);
+});
+
+test('direct-chat replay keeps a queued prompt and its live trace together despite the earlier enqueue timestamp', () => {
+  const { ctx, reconcile, merge, order } = directHistoryFunctions();
+  const previous = replayRow('user', 'previous', 1, 10, 'Earlier request');
+  const final = replayRow('assistant', 'final', 2, 40, 'Done', previous.turnId);
+  const active = replayRow('user', 'queued', 3, 20, 'Queued request');
+  const native = { role: 'user', messageId: 'unkeyed', content: 'Separate replayed prompt', createdAt: replayAt(30) };
+  ctx.state = { messages: [previous, final, active] };
+  const rows = merge(ctx.state.messages, reconcile([native], true), directReplay);
+  assert.deepEqual(replayIds(rows), ['previous', 'unkeyed', 'final', 'queued']);
+  const { entries, replyContexts } = order(rows,
+    [{ turnId: active.turnId, traceStartedAt: Date.parse(replayAt(41)), text: '' }], false, {});
+  assert.deepEqual(replayIds(entries), ['previous', 'unkeyed', 'final', 'queued', 'live']);
+  assert.equal(replyContexts.get(entries[2]).messageId, previous.messageId);
+  const before = { ...native, messageId: 'before-start', createdAt: replayAt(41) };
+  const progress = { role: 'assistant', messageId: 'progress', content: 'Working.', createdAt: replayAt(43) };
+  const lateReplay = merge(rows, reconcile([before, progress], true), directReplay);
+  const stream = { turnId: active.turnId, traceStartedAt: Date.parse(replayAt(42)), text: '' };
+  assert.deepEqual(replayIds(order(lateReplay, [stream], false, {}).entries),
+    ['previous', 'unkeyed', 'final', 'before-start', 'queued', 'progress', 'live']);
 });
 
 test('real browser: issue-117 native history is idempotent and user actions stay clean', async () => {
@@ -734,7 +856,7 @@ test('real browser: direct chat replay stays before the live turn and groups too
           await emit('turn.state', snapshot, 'live', at(28));
           const live = page.locator('[data-live-single-stream]');
           const liveRow = await live.elementHandle();
-          await live.locator('summary').click();
+          if (liveToolCount) await live.locator('summary').click();
           for (const fragment of fragments) {
             await emit('turn.done', { length: 0, traceRevision: 1, totalCount: 2,
               tools: [step(fragment.turnId)] }, fragment.turnId, fragment.createdAt);
@@ -744,6 +866,7 @@ test('real browser: direct chat replay stays before the live turn and groups too
           await emit('session.message', { message: progress });
           for (let i = 0; i < 2; i++) {
             await emit('session.history', { messages: replay });
+            if (!i && !liveToolCount) await live.locator('summary').click();
             assert.deepEqual(await rows(), ['prior', 'older-prompt', 'trace', 'hub-prompt', 'progress', 'live']);
             assert.ok(await liveRow.evaluate((el) => el.isConnected && el.querySelector('details').open));
             assert.deepEqual(await trace.evaluateAll((items) => items.map((item) => item.title)), expectedTitles);
@@ -756,7 +879,7 @@ test('real browser: direct chat replay stays before the live turn and groups too
           await load();
           await emit('session.history', { messages: [...replay, { role: 'assistant', messageId: 'native-final',
             content: finish.content, createdAt: at(29) }] });
-          assert.deepEqual(await rows(), ['prior', 'older-prompt', 'trace', 'hub-prompt', 'progress', 'trace', 'final']);
+          assert.deepEqual(await rows(), ['prior', 'older-prompt', 'trace', 'hub-prompt', 'progress', 'final']);
           assert.deepEqual(await trace.evaluateAll((items) => items.map((item) => item.title)), expectedTitles);
           assert.equal(await trace.last().locator('..').locator('li').count(), fragments.length + liveToolCount);
           assert.ok(await liveRow.evaluate((el) => el.isConnected), 'evidenced native fragments retain the live process row');
@@ -815,18 +938,28 @@ test('message signatures detect equal-length edits and attachment/metadata chang
   }
 });
 
-test('live turns keep their anchors and label only evidenced sources at the bottom', () => {
-  const start = source.indexOf('  function unplacedLiveTurnSource(');
+function loadTimelineOrder() {
+  const start = source.indexOf('  function backgroundTurnSource(');
   const end = source.indexOf('  function renderLiveTurnContent(', start);
   const orderStart = source.indexOf('  function coveredAssistantProgress(');
   const orderEnd = source.indexOf('  function updateLiveStreamRowInPlace(', orderStart);
   const readTime = source.indexOf('  function getMessageTimestampMs(');
-  const order = vm.runInNewContext(`${source.slice(start, end)}\n${source.slice(orderStart, orderEnd)}
-    ${source.slice(readTime, source.indexOf('  function mergeMessages(', readTime))}\norderChatMessages`);
+  return vm.runInNewContext(`${directHistorySource}\n${source.slice(start, end)}\n${source.slice(orderStart, orderEnd)}
+    ${source.slice(readTime, source.indexOf('  function mergeMessages(', readTime))}
+    const { orderDirectHistoryBySequence } = window.HubDirectHistory({ getMessageTimestampMs });
+    orderChatMessages`, {
+    window: {},
+    isTurnTerminalMessage: () => false,
+    normalizeAssistantTextForMatch: (t) => String(t || '').trim(),
+  });
+}
+
+test('direct live turns stay at the bottom and label only evidenced sources', () => {
+  const order = loadTimelineOrder();
   const oldestAt = 1767225600000;
   const root = 't_1767225590000_1234abcd';
   const page = { hasMore: true };
-  const newest = { messageId: 'newer', role: 'user', turnId: 'recent', createdAt: new Date(oldestAt).toISOString() };
+  const newest = { messageId: 'newer', role: 'user', turnId: 'recent', content: 'Latest', createdAt: new Date(oldestAt).toISOString() };
   const older = { ...newest, messageId: 'older', turnId: root, createdAt: new Date(oldestAt - 9999).toISOString() };
   const entries = (turnId, { messages = [newest], inRoom = false, replyToTurnId, paging = page,
     queued, steeredTurnIds } = {}) =>
@@ -835,12 +968,19 @@ test('live turns keep their anchors and label only evidenced sources at the bott
 
   const anchored = entries(root, { messages: [older, newest] });
   assert.equal(anchored[0], older);
-  assert.equal(anchored[1]._liveTurnAnchor.sourceLabel, '');
-  assert.equal(anchored[2], newest);
+  assert.equal(anchored[1], newest);
+  assert.equal(anchored[2]._liveTurnAnchor.sourceLabel, '');
+  const room = entries('room-turn', { messages: [older, newest], inRoom: true, replyToTurnId: root });
+  assert.equal(room[1]._liveTurnAnchor.stream.turnId, 'room-turn');
+  assert.equal(room[2], newest);
+  const roomReply = { messageId: 'room-reply', turnId: 'room-turn', role: 'assistant', replyToTurnId: root };
+  assert.deepEqual(Array.from(order([older, newest, roomReply], [], true, {}).entries), [older, roomReply, newest]);
   for (const turnId of ['t_followup_a1b2', 't_followup_batch_a1b2']) {
     assert.equal(label(turnId), '后台自动跟进');
   }
-  for (const turnId of ['t_triage_handback_a1b2', 't_sm_triage_a1b2', 't_sm_verify_a1b2', 't_verify_a1b2']) {
+  assert.equal(label('t_triage_handback_a1b2'), '后台分诊接管');
+  assert.equal(label('t_native_wake_a1b2'), '后台上下文恢复');
+  for (const turnId of ['t_sm_triage_a1b2', 't_sm_verify_a1b2', 't_verify_a1b2']) {
     assert.equal(label(turnId), '后台自动处理');
   }
   assert.equal(label(root), '较早消息触发');
@@ -856,6 +996,23 @@ test('live turns keep their anchors and label only evidenced sources at the bott
     'the old prompt is not an anchor for a newer steer whose prompt is missing');
   assert.equal(label('app_hub-'.padEnd(40, 'a')), '来源暂不明确', 'native streams have no known Hub prompt');
   assert.equal(label('room-turn', { inRoom: true }), '来源暂不明确', 'a room turn without a root is not a known prompt');
+});
+
+test('direct replies keep their stored sequence and reference only intervened prompts', () => {
+  const order = loadTimelineOrder();
+  const user = { messageId: 'human', role: 'user', turnId: 'human-turn', seq: 1, content: 'Check the release' };
+  const callback = { messageId: 'background', role: 'assistant', turnId: 't_followup_first', seq: 2, content: 'Callback finished' };
+  const peer = { messageId: 'peer', role: 'peer_agent', seq: 3, content: 'Cross-session update' };
+  const reply = { messageId: 'reply', role: 'assistant', turnId: user.turnId, seq: 4, content: 'Release checked' };
+  const history = order([user, callback, peer, reply], [], false, {});
+  assert.deepEqual(Array.from(history.entries, (row) => row.messageId), ['human', 'background', 'peer', 'reply']);
+  assert.equal(history.roots.get(reply), user.turnId, 'Copy Turn still owns the separated reply');
+  assert.equal(history.replyContexts.get(reply).messageId, user.messageId);
+  assert.equal(history.replyContexts.get(callback).sourceLabel, '后台自动跟进');
+  assert.equal(order([user, { role: 'system', hidden: true }, reply], [], false, {}).replyContexts.has(reply), false);
+  const live = order([user, callback, peer], [{ turnId: user.turnId, text: '' }], false, {}).entries.at(-1)._liveTurnAnchor;
+  assert.equal(live.promptMessageId, user.messageId);
+  assert.equal(live.promptContext, user.content);
 });
 
 test('steer acknowledgments and snapshots use revision order, not stream timestamps', () => {
@@ -1106,7 +1263,7 @@ test('real browser: completed replies stay visible while persisted history is de
         assert.equal(await card.count(), Number(withTools), 'persisted handoff keeps the same card eligibility');
         if (withTools) {
           assert.equal(await page.locator('[data-message-id="stored-reply"]').evaluate((row) =>
-            row.previousElementSibling?.dataset.completedTraceTurnId), turnId);
+            row.dataset.completedTraceTurnId), turnId);
           const trace = card.locator('details');
           assert.ok(await trace.evaluate((details) => details.open), 'execution trace stays expanded');
           assert.match(await card.innerText(), /Reading evidence/);
@@ -1155,7 +1312,8 @@ test('real browser: live activity announces its source without moving or clippin
           await page.evaluate(renderLocalState, 'idle');
           for (const mode of ['single', 'super-master', 'room']) {
             for (const [scenario, suffix] of [['anchored', ''], ['followup', ' · 后台自动跟进'],
-              ['triage', ' · 后台自动处理'], ['paged', ' · 较早消息触发'], ['unknown', ' · 来源暂不明确'],
+              ['triage', mode === 'room' ? ' · 后台自动处理' : ' · 后台分诊接管'],
+              ['paged', ' · 较早消息触发'], ['unknown', ' · 来源暂不明确'],
               ...(mode === 'room' ? [['summary', ' · 后台自动处理'], ['summary-rejoin', ' · 后台自动处理']] : [])]) {
               await page.evaluate(({ mode, scenario, earlier, latest, roomTurn, opaqueRoot }) => {
                 const { state, handleHubEvent, renderMessages } = window.uxFixture;
@@ -1210,7 +1368,10 @@ test('real browser: live activity announces its source without moving or clippin
               }
               assert.equal(await status.textContent(), expected, fixture);
               assert.equal(await row.evaluate((el) => el.previousElementSibling?.dataset.messageId),
-                scenario === 'anchored' ? 'earlier' : 'latest', fixture);
+                mode === 'room' && scenario === 'anchored' ? 'earlier' : 'latest', fixture);
+              if (mode !== 'room' && scenario === 'anchored') {
+                assert.equal(await row.locator('[data-live-prompt-context]').getAttribute('data-prompt-message-id'), 'earlier');
+              }
               assert.ok(await status.evaluate((el) => {
                 const range = document.createRange();
                 range.selectNodeContents(el);
@@ -1224,8 +1385,12 @@ test('real browser: live activity announces its source without moving or clippin
                 const live = await row.elementHandle();
                 await page.evaluate(() => window.uxFixture.loadEarlierMessages());
                 assert.equal(await status.textContent(), '进行中 · 1 项运行中', fixture);
-                assert.ok(await live.evaluate((el) => el.isConnected && el.previousElementSibling?.dataset.messageId === 'earlier'),
-                  `${fixture}: loading the prompt reanchors the same live row`);
+                assert.ok(await live.evaluate((el, expected) => el.isConnected
+                  && el.previousElementSibling?.dataset.messageId === expected, mode === 'room' ? 'earlier' : 'latest'),
+                `${fixture}: loading the prompt keeps the same room anchor or direct bottom position`);
+                if (mode !== 'room') {
+                  assert.equal(await row.locator('[data-live-prompt-context]').getAttribute('data-prompt-message-id'), 'earlier');
+                }
                 await live.dispose();
               }
             }
@@ -1292,13 +1457,14 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             const ctx = { messageId: 'ctx', role: 'user', turnId: 'prompt',
               content: '[执行约束]\\nContext\\n[用户指令]\\nKeep the chat stable' };
             const run = { runId: 'run', checkedCount: 1, results: [], okCount: 0 };
+            const receipt = { messageId: 'run-message', role: 'system', content: 'Stored receipt summary', superMasterRun: run };
+            const emptyReceipt = { ...receipt, messageId: 'empty-receipt', content: '', superMasterRun: { runId: 'empty' } };
             const verification = { messageId: 'reply', role: 'system', content: 'Delivered',
               superMasterVerificationMeta: { workOrderId: 'wo', deliverySummary: 'Node reply' } };
             const dispatch = { messageId: 'dispatch', role: 'system', content: 'Dispatched task',
               dispatchMeta: { workOrderId: 'wo', title: 'Task', status: 'running' } };
             state.messages = [
-              ctx, { messageId: 'run-message', role: 'system', content: 'Collaboration audit', superMasterRun: run },
-              verification, dispatch,
+              ctx, receipt, emptyReceipt, verification, dispatch,
               ...Array.from({ length: 20 }, (_, i) => ({
                 messageId: 'history-' + i, role: 'assistant', content: 'History ' + i + '\\n\\n' + 'Long content. '.repeat(30),
                 ...(i === 0 ? { turnId: 'provenance-turn', reasoningMeta: { replyNodeAlias: 'Fixture node', durationMs: 1200 } } : {}),
@@ -1315,40 +1481,33 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             } else {
               state.roomStreams.set('room-live', {
                 sessionId, turnId: 'room-live', hostId: 'host-0', adapterType: adapter,
-                startedAt: Date.now(), text: 'Room answer', tool: 'Running',
+                startedAt: Date.now(), text: 'Room answer', tool: 'Running', textAfter: 1, totalCount: 1, traceRevision: 1,
+                tools: [{ ordinal: 1, revision: 1, label: 'read', status: 'running', at: 1000 }],
               });
             }
             renderMessages();
             const messages = document.getElementById('messages');
+            const assertReceiptsAbsent = () => {
+              check(!messages.querySelector('.sm-collab-row, .sm-collab-card, .sm-collab-body, [data-render-key*=":message:run-message"], [data-render-key*=":message:empty-receipt"], [data-render-key*=":message:replay-receipt"]')
+                && !/协作记录|Stored receipt summary|Replay receipt summary/.test(messages.textContent), 'Receipts must not render a disclosure, summary, or empty row');
+              check(messages.querySelector('[data-message-id="ctx"]').nextElementSibling?.querySelector('.sm-reply-details'),
+                'Receipt-only messages must not leave a gap between visible rows');
+            };
+            assertReceiptsAbsent();
             const details = [...messages.querySelectorAll('details')];
-            check(details.length === (mode === 'room' ? 4 : 5), 'All disclosure types must be exercised in each chat mode');
+            check(details.length === (mode === 'room' ? 3 : 4),
+              'Context, verification and execution trace remain in every mode; single chat and Super Master add provenance');
             check(Boolean(messages.querySelector('details.reply-provenance')) === (mode !== 'room'),
               'Reply provenance disclosure is restricted to single chat and Super Master');
             check(details.every((el) => el.dataset.collapseKey), 'Every disclosure needs a stable key');
-            const collabKey = messages.querySelector('.sm-collab-card').dataset.collapseKey;
+            const disclosureKeys = new Set(details.map((el) => el.dataset.collapseKey));
             for (const el of details) el.open = true;
             // Force replacement before the asynchronous native toggle has fired.
             ctx.content += ' changed';
-            run.checkedCount += 1;
             verification.superMasterVerificationMeta.deliverySummary += ' changed';
             renderMessages();
             check([...messages.querySelectorAll('details')].every((el) => el.open), 'Immediate rebuild must capture open intent');
-            check(messages.querySelector('.sm-collab-card').dataset.collapseKey === collabKey,
-              'Rebuilding a collaboration card must preserve its disclosure key');
             check(messages.querySelector('.sm-reply-card.is-expanded'), 'Restored reply must restore its expanded class');
-            const lateRun = { ...run, checkedCount: run.checkedCount + 1, status: 'completed' };
-            const emitRun = () => handleHubEvent({ type: 'super_master.run', sessionId, payload: { run: lateRun } });
-            emitRun();
-            const runRow = messages.querySelector('.sm-collab-row');
-            check(runRow.dataset.renderKey && runRow.querySelector('details').dataset.collapseKey === collabKey,
-              'Late receipts must retain reconciliation and disclosure keys');
-            check(runRow.querySelector('details').open, 'Late receipts must preserve expanded state');
-            emitRun();
-            check(messages.querySelector('.sm-collab-row') === runRow, 'Duplicate receipts must not replace the card');
-            runRow.querySelector('details').open = false;
-            renderMessages();
-            check(!messages.querySelector('.sm-collab-row details').open, 'Close after late receipt must survive reconciliation');
-            messages.querySelector('.sm-collab-row details').open = true;
             state.autoScrollPinned = false;
             messages.scrollTop = Math.min(200, messages.scrollHeight - messages.clientHeight);
             const scrollTop = messages.scrollTop;
@@ -1359,6 +1518,21 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             const observer = new MutationObserver(() => {});
             observer.observe(messages, { childList: true });
             let before = window.chatRenderCount;
+            const focused = messages.querySelector('.activity-trace summary');
+            focused.focus({ preventScroll: true });
+            const replayReceipt = { ...receipt, messageId: 'replay-receipt', content: 'Replay receipt summary',
+              superMasterRun: { runId: 'replay', status: 'completed', results: [{ status: 'ok', answer: 'Not chat text' }] } };
+            for (const liveRun of [{ ...run, status: 'completed', okCount: 1 }, replayReceipt.superMasterRun]) {
+              handleHubEvent({ type: 'super_master.run', sessionId, payload: { run: liveRun } });
+            }
+            handleHubEvent({ type: 'session.message', sessionId, payload: { message: replayReceipt } });
+            check(window.chatRenderCount === before, 'Receipt-only realtime updates must not rerender');
+            handleHubEvent({ type: 'session.history', sessionId, payload: { messages: [...structuredClone(state.messages), replayReceipt] } });
+            assertReceiptsAbsent();
+            check(document.activeElement === focused && focused.parentElement.open
+              && focused.parentElement.dataset.collapseKey && observer.takeRecords().length === 0
+              && Math.abs(messages.scrollTop - scrollTop) <= 1, 'Receipt replay must preserve trace identity, focus and scroll');
+            before = window.chatRenderCount;
             for (let i = 0; i < 3; i++) {
               handleHubEvent({ type: 'session.history', sessionId, payload: { messages: structuredClone(state.messages) } });
               handleHubEvent({ type: 'session.message', sessionId, payload: { message: structuredClone(ctx) } });
@@ -1397,7 +1571,9 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
               } });
               handleHubEvent({ type: 'turn.delta', sessionId, turnId: 'live', payload: { delta: 'Fixed.', textEpoch: 1, textEnd: 6 } });
               await delay(120);
-              check(bubble.textContent.trim() === 'Fixed.', 'Reset must discard earlier preview and stale snapshots');
+              check(bubble.textContent.trim() === 'Streaming answer updated'
+                && liveRow.querySelector('[data-live-stream-bubble]').textContent.trim() === 'Fixed.',
+              'Reset must preserve the previous text part without applying stale snapshots');
               check(liveRow.isConnected && messages.querySelector('.activity-trace').open, 'Reset must preserve the trace');
             } else {
               const turnId = liveRow.dataset.liveRoomStreamTurnId;
@@ -1429,7 +1605,9 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             check(liveRow.isConnected, 'Live row must survive unrelated card insertion');
             for (let i = 0; i < 3; i++) renderMessages();
             check(history.isConnected, 'Explicit renders must retain unchanged history DOM');
-            check([...messages.querySelectorAll('details')].every((el) => el.open), 'All details must survive repeated renders');
+            const disclosures = [...messages.querySelectorAll('details')].filter((el) => disclosureKeys.has(el.dataset.collapseKey));
+            check(disclosures.length === details.length && disclosures.every((el) => el.open),
+              'Previously opened disclosures must survive repeated renders independently of new groups');
             check(Math.abs(messages.scrollTop - scrollTop) <= 1, 'Unpinned scrollTop must remain stable');
             const ctxDetails = messages.querySelector('.user-ctx-fold');
             ctxDetails.open = false;
@@ -1548,18 +1726,36 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
   }
 });
 
-test('real browser: chronological live process stays above the bubble through delayed final history', async () => {
+async function assertLiveStatusFooter(row) {
+  const footer = row.locator('[data-live-stream-status]');
+  await footer.waitFor({ state: 'visible' });
+  assert.ok(await footer.evaluate((node) => {
+    const timeline = node.previousElementSibling;
+    const bounds = node.getBoundingClientRect();
+    return timeline?.classList.contains('turn-timeline')
+      && bounds.top >= timeline.getBoundingClientRect().bottom
+      && bounds.right <= node.parentElement.getBoundingClientRect().right + 1
+      && document.documentElement.scrollWidth <= innerWidth;
+  }), 'live status is an unclipped sibling immediately after the timeline in DOM and visual order');
+}
+
+test('real browser: append-only timeline survives two tool boundaries and delayed history', async () => {
   const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
   const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
   const site = await serveLocalSite();
   const browser = await launchBrowser();
   try {
-    for (const width of [360, 390, 1280]) {
-      const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
+    const modes = ['direct', 'super-master', 'room'];
+    for (const [width, theme, mode] of [360, 390, 1280].flatMap((w, i) =>
+      ['business', 'tech', 'playful'].map((t, j) => [w, t, modes[(i + j) % modes.length]]))) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block', reducedMotion: 'reduce' });
+      const persisted = Promise.withResolvers();
       try {
-        const prompt = { messageId: 'u-live', turnId: 't-live', role: 'user', content: 'Inspect the timeline', seq: 1 };
-        const saved = { messageId: 'a-live', turnId: 't-live', role: 'assistant', content: 'Final answer.', seq: 2 };
-        const persisted = Promise.withResolvers();
+        const root = mode === 'room' ? 'root-turn' : 't-live';
+        const prompt = { messageId: 'u-live', turnId: root, role: 'user', content: 'Inspect the timeline', seq: 1 };
+        const saved = { messageId: 'a-live', turnId: 't-live', role: 'assistant', content: 'Final answer.', seq: 2,
+          executionTrace: ['Read', 'Search', 'Verify'], toolCallCount: 3,
+          ...(mode === 'room' ? { senderId: 'host-0', participantId: 'host-0', replyToTurnId: root } : {}) };
         await page.route('**/api/**', (route) => route.fulfill({ json: {} }));
         await page.route('**/api/sessions/chat/messages?limit=60', async (route) => {
           await persisted.promise;
@@ -1569,80 +1765,160 @@ test('real browser: chronological live process stays above the bubble through de
         await page.evaluate(renderLocalState, 'idle');
         const first = '**Read `#334`** [record](https://example.test/record) [blocked](javascript:alert(1)) <img src=x onerror=alert(1)>';
         const second = `Checking \`${'long-path/'.repeat(20)}\`.`;
-        await page.evaluate(({ prompt, first }) => {
+        const setup = ({ prompt, theme, mode }) => {
+          document.documentElement.dataset.theme = theme;
           const { state, handleHubEvent } = window.uxFixture;
+          Object.assign(state.sessions[0], { kind: mode === 'room' ? 'room' : 'direct',
+            isSuperMaster: mode === 'super-master', participants: ['host-0'], turnRoots: { 't-live': prompt.turnId } });
           state.messages = [prompt];
           window.emitTimeline = (type, payload) => handleHubEvent({
             type, sessionId: 'chat', turnId: 't-live', hostId: 'host-0', ts: new Date().toISOString(), payload,
           });
-          window.emitTimeline('turn.delta', { delta: first, textEpoch: 0, textEnd: first.length });
-        }, { prompt, first });
-        const card = page.locator('.live-process-card');
-        const live = page.locator('[data-live-stream-bubble]');
-        const summary = card.locator('summary');
-        const assertOrder = async () => {
-          await live.waitFor();
-          assert.ok(await live.evaluate((bubble) => {
-            const process = bubble.previousElementSibling;
-            return process?.matches('.live-process-card:has([data-live-stream-status])')
-              && process.getBoundingClientRect().bottom <= bubble.getBoundingClientRect().top + 1
-              && document.documentElement.scrollWidth <= innerWidth;
-          }), `${width}px process is chronologically above text without overflow`);
         };
-        await assertOrder();
-        await page.evaluate(({ first, second }) => {
+        await page.evaluate(setup, { prompt, theme, mode });
+        await page.evaluate(() => window.emitTimeline('turn.state', {
+          active: true, startedAt: Date.now() - 4000, text: '', tools: [], traceRevision: 0, totalCount: 0,
+        }));
+        const live = page.locator('[data-live-single-stream], [data-live-room-stream-turn-id]');
+        const footer = live.locator('[data-live-stream-status]');
+        const timeline = page.locator('.turn-timeline');
+        await assertLiveStatusFooter(live);
+        assert.equal(await timeline.evaluate((node) => node.getBoundingClientRect().height), 0);
+        assert.equal(await footer.evaluate((node) => getComputedStyle(node).marginBlockStart), '0px');
+        assert.match(await footer.locator('.turn-elapsed.is-live').textContent(), /^0:\d\d$/);
+        await footer.evaluate((node) => { window.originalLiveFooter = node; });
+        await page.evaluate((delta) => window.emitTimeline('turn.delta', { delta, textEpoch: 0, textEnd: delta.length }), first);
+        const text = (epoch) => timeline.locator(`[data-text-epoch="${epoch}"]`);
+        const cards = timeline.locator('.live-process-card');
+        const assertOrder = async (sequence) => {
+          const parts = timeline.locator(':scope > [data-timeline-part]');
+          await parts.nth(sequence.length - 1).waitFor({ timeout: 5000 });
+          assert.deepEqual(await parts.evaluateAll((nodes) => nodes.map((node) =>
+            node.dataset.textEpoch ?? node.dataset.timelinePart)), sequence);
+          assert.ok(await parts.evaluateAll((nodes) => nodes.every((node, i) =>
+            (i === 0 || node.getBoundingClientRect().top > nodes[i - 1].getBoundingClientRect().top)
+            && node.scrollWidth <= node.clientWidth + 1) && document.documentElement.scrollWidth <= innerWidth),
+          `${theme}/${width}px: chronological visual order, no overflow`);
+        };
+        await assertOrder(['0']);
+        await text(0).evaluate((node) => {
+          window.originalParts = [[node, node.parentElement, node.firstChild, node.textContent]];
+          window.timelineViolations = [];
+          new MutationObserver((records) => {
+            for (const record of records) {
+              for (const [part, parent, child, content] of window.originalParts) {
+                if ([...record.removedNodes].some((removed) => removed === part || removed.contains(part))
+                  || part.parentElement !== parent || part.firstChild !== child || part.textContent !== content) {
+                  window.timelineViolations.push(part.dataset.textEpoch);
+                }
+              }
+            }
+          }).observe(document.getElementById('messages'), { childList: true, subtree: true, characterData: true });
+        });
+        await page.evaluate((first) => {
           const emit = window.emitTimeline;
-          window.originalProcess = document.querySelector('.live-process-card');
           emit('turn.tool', { label: first });
           emit('turn.delta', { delta: '', textEpoch: 1, textEnd: 0 });
           emit('turn.tool', { label: first });
           emit('turn.tool', { label: 'Read', traceRevision: 1, totalCount: 1,
-            step: { ordinal: 1, revision: 1, label: 'Read', status: 'running' } });
-          emit('turn.delta', { delta: second, textEpoch: 1, textEnd: second.length });
-        }, { first, second });
-        await card.locator('code').filter({ hasText: '#334' }).waitFor();
-        await assertOrder();
-        assert.equal(await card.locator('.live-progress-note').count(), 1, 'legacy echo is not another note');
-        assert.equal(await card.locator('strong').innerText(), 'Read #334');
-        assert.equal(await card.locator('a').getAttribute('href'), 'https://example.test/record');
-        assert.equal(await card.locator('img, [onerror]').count(), 0);
-        const selected = card.locator('code').filter({ hasText: '#334' });
+            step: { ordinal: 1, revision: 1, label: 'Read', status: 'failed', errorKind: 'not_found' } });
+          emit('turn.tool', { label: 'Search', traceRevision: 2, totalCount: 2,
+            step: { ordinal: 2, revision: 2, label: 'Search', status: 'running' } });
+        }, first);
+        await assertOrder(['0', 'tool_group']);
+        assert.equal(await cards.first().locator('li:visible').count(), 2, 'two contiguous calls share the live preview');
+        assert.equal(await cards.first().locator('.live-progress-feed').evaluate((node) => node.inert), false,
+          'closed disclosure must not disable its visible live preview');
+        assert.match(await cards.first().ariaSnapshot(), /Search/, 'visible tool preview is exposed with disclosure closed');
+        assert.equal(await cards.first().locator('.live-progress-note').count(), 0, 'legacy echo is not another note');
+        assert.equal(await cards.first().locator('.tool-telemetry-badge').count(), 1);
+        assert.equal(await text(0).locator('strong').innerText(), 'Read #334');
+        assert.equal(await text(0).locator('a').getAttribute('href'), 'https://example.test/record');
+        assert.equal(await text(0).locator('img, [onerror], a[href^="javascript:"]').count(), 0);
+        await page.evaluate((delta) => window.emitTimeline('turn.delta', { delta, textEpoch: 1, textEnd: delta.length }), second);
+        await assertOrder(['0', 'tool_group', '1']);
+        await cards.first().locator('.live-progress-feed').waitFor({ state: 'hidden' });
+        await text(1).evaluate((node) => window.originalParts.push([node, node.parentElement, node.firstChild, node.textContent]));
+        await page.evaluate(() => {
+          window.emitTimeline('turn.tool', { label: 'Reviewing [work log](https://example.test/work-log)', traceRevision: 2, totalCount: 2 });
+        });
+        await assertOrder(['0', 'tool_group', '1', 'tool_group']);
+        const note = cards.nth(1).getByRole('link', { name: 'work log' });
+        await note.focus();
+        assert.ok(await note.evaluate((node) => document.activeElement === node), 'visible live preview supports interaction');
+        assert.equal(await cards.nth(1).locator('details').getAttribute('open'), null);
+        await page.evaluate(() => {
+          const label = '运行预算告警：本轮已达到告警阈值。';
+          window.emitTimeline('turn.tool', { label, runawayAlert: { code: 'budget_warn', severity: 'warning', label } });
+        });
+        const alert = timeline.locator('[data-live-runaway-alert]');
+        await alert.waitFor({ state: 'visible' });
+        await assertOrder(['0', 'tool_group', '1', 'tool_group']);
+        const selected = text(0).locator('code').filter({ hasText: '#334' });
         await selected.evaluate((node) => window.getSelection().selectAllChildren(node));
-        await page.evaluate(({ second, saved }) => {
+        await page.evaluate((second) => {
           const emit = window.emitTimeline;
           emit('turn.delta', { delta: '', textEpoch: 2, textEnd: 0, archivedText: second });
-          emit('turn.tool', { label: 'Verify', traceRevision: 2, totalCount: 2,
-            step: { ordinal: 2, revision: 2, label: 'Verify', status: 'running' } });
-          emit('turn.delta', { delta: saved.content, textEpoch: 2, textEnd: saved.content.length });
-        }, { second, saved });
+          emit('turn.tool', { label: 'Verify', traceRevision: 3, totalCount: 3,
+            step: { ordinal: 3, revision: 3, label: 'Verify', status: 'running' } });
+        }, second);
         await page.waitForFunction(() => window.uxFixture.state.liveStreamRenderTimer === null);
         assert.equal(await page.evaluate(() => window.getSelection().toString()), '#334');
         await page.evaluate(() => window.getSelection().removeAllRanges());
-        await live.getByText(saved.content, { exact: true }).waitFor();
-        await assertOrder();
-        assert.equal(await card.locator('li:visible').count(), 2, 'compact preview');
-        await summary.click();
-        await card.locator('li:visible').first().waitFor();
-        const sequence = await card.locator('li').evaluateAll((rows) =>
-          rows.map((row) => row.querySelector('code')?.textContent || row.querySelector('.trace-step-text')?.textContent));
-        assert.deepEqual(sequence, ['#334', 'Read · 运行中', 'long-path/'.repeat(20), 'Verify · 运行中']);
-        assert.equal(await card.locator('li:visible').count(), 4);
-        await assertOrder();
-        await summary.click();
-        await page.evaluate((length) => window.emitTimeline('turn.done', { length, traceRevision: 2, totalCount: 2 }), saved.content.length);
-        assert.ok(await card.evaluate((node) => node === window.originalProcess && node.classList.contains('is-completed')),
-          'completion patches the existing process card');
-        await page.waitForFunction(() => document.querySelector('.live-progress-feed')?.getBoundingClientRect().height === 0);
+        await assertOrder(['0', 'tool_group', '1', 'tool_group']);
+        await cards.nth(1).locator('summary').press('Enter');
+        await page.evaluate((delta) => window.emitTimeline('turn.delta', { delta, textEpoch: 2, textEnd: delta.length }), saved.content);
+        const fullOrder = ['0', 'tool_group', '1', 'tool_group', '2'];
+        await assertOrder(fullOrder);
+        await assertLiveStatusFooter(live);
+        assert.ok(await footer.evaluate((node) => {
+          const bounds = node.getBoundingClientRect();
+          const viewport = document.getElementById('messages').getBoundingClientRect();
+          return node === window.originalLiveFooter && bounds.top >= viewport.top && bounds.bottom <= viewport.bottom + 1;
+        }), 'the same status remains visible at the trailing edge after multi-step output');
+        assert.ok(await cards.nth(1).locator('summary').evaluate((node) => document.activeElement === node
+          && node.parentElement.open), 'the open disclosure retains focus while the next epoch streams');
+        await text(2).evaluate((node) => window.originalParts.push([node, node.parentElement, node.firstChild, node.textContent]));
+        await page.evaluate((length) => window.emitTimeline('turn.done', { length, traceRevision: 3, totalCount: 3 }), saved.content.length);
+        await assertOrder(fullOrder);
+        assert.equal(await page.locator('[data-live-stream-status], .turn-elapsed.is-live, [data-live-stream-actions]').count(), 0);
+        assert.deepEqual(await cards.evaluateAll((groups) => groups.map((group) => {
+          const details = group.querySelector('details');
+          const panel = document.getElementById(details.querySelector('summary').getAttribute('aria-controls'));
+          return [group.classList.contains('is-completed'), details.open, panel.inert, getComputedStyle(panel).transitionDuration];
+        })), [[true, false, true, '0s'], [true, true, false, '0s']]);
         persisted.resolve();
         const final = page.locator('[data-message-id="a-live"]');
         await final.waitFor();
-        assert.ok(await final.evaluate((row) => row.previousElementSibling?.contains(window.originalProcess)));
-        assert.equal(await page.locator('.msg-bubble').getByText(saved.content, { exact: true }).count(), 1);
-        await summary.click();
-        await card.locator('li:visible').first().waitFor();
-        assert.equal(await card.locator('li:visible').count(), 4);
-        assert.ok(await card.evaluate((node) => node.scrollWidth <= node.clientWidth + 1));
+        await assertOrder(fullOrder);
+        assert.equal(await final.locator('.msg-actions .msg-action-copy').count(), 1);
+        assert.equal(await final.locator('.msg-actions .msg-action-reply').count(), 1);
+        assert.ok(await alert.evaluate((node) => !node.nextElementSibling), 'one turn-level alert follows both groups and final prose');
+        assert.ok(await final.evaluate((row) => window.originalParts.every(([node]) => row.contains(node))));
+        assert.deepEqual(await page.evaluate(() => window.timelineViolations), [], 'no text node emptied, replaced or moved');
+        assert.equal(await final.getByText(saved.content, { exact: true }).count(), 1);
+        assert.equal(await cards.nth(1).locator('details').getAttribute('open'), '');
+        await cards.nth(1).locator('summary').press('Enter');
+        const closedFeed = cards.nth(1).locator('.live-progress-feed[inert]');
+        await closedFeed.waitFor({ state: 'attached', timeout: 5000 });
+        await closedFeed.waitFor({ state: 'hidden', timeout: 5000 });
+
+        await page.reload();
+        await page.evaluate(renderLocalState, 'idle');
+        await page.evaluate(setup, { prompt, theme, mode });
+        await page.evaluate(({ prompt, saved }) => {
+          const { state, renderMessages } = window.uxFixture;
+          state.messages = [prompt, saved, { role: 'assistant', messageId: 'plain', turnId: 'plain', content: 'Text only.' }];
+          renderMessages();
+        }, { prompt, saved });
+        assert.equal(await page.locator('[data-live-stream-status], .turn-elapsed.is-live').count(), 0);
+        assert.equal(await page.locator('.live-process-card').count(), 1);
+        assert.equal(await page.locator('.live-process-card details').getAttribute('open'), null);
+        assert.ok(await final.evaluate((row) => row.querySelector('.live-process-card')
+          .getBoundingClientRect().top < row.querySelector('.msg-bubble').getBoundingClientRect().top), 'legacy tools precede final text');
+        assert.equal(await page.locator('[data-message-id="plain"] .live-process-card').count(), 0);
       } finally {
+        persisted.resolve();
         await page.close();
       }
     }
@@ -1653,17 +1929,89 @@ test('real browser: chronological live process stays above the bubble through de
   }
 });
 
+test('real browser: final timeline buttons use saved attachments and sender even with identical markup', async () => {
+  const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
+  const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
+  const site = await serveLocalSite();
+  const browser = await launchBrowser();
+  const persisted = Promise.withResolvers();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 900 }, serviceWorkers: 'block' });
+    const prompt = { messageId: 'u-file', turnId: 't-file', role: 'user', content: 'Send the files', seq: 1 };
+    const saved = { messageId: 'a-file', turnId: 't-file', role: 'assistant', senderId: 'host-1', seq: 2,
+      content: 'Files: [Report](report.md) and [Logs](logs.txt)',
+      attachments: [{ filename: 'report.md', url: '/api/attachments/report' }] };
+    const commands = [];
+    await page.route('**/api/**', (route) => route.fulfill({ json: {} }));
+    await page.route('**/api/pubsub/command', async (route) => {
+      const command = route.request().postDataJSON();
+      commands.push(command);
+      await route.fulfill({ json: {} });
+      await page.evaluate(({ payload }) => window.emitTimeline('file.ready', {
+        requestId: payload.requestId, attachment: { filename: 'logs.txt', url: '/api/attachments/logs' },
+      }), command);
+    });
+    await page.route('**/api/sessions/chat/messages?limit=60', async (route) => {
+      await persisted.promise;
+      await route.fulfill({ json: { messages: [prompt, saved] } });
+    });
+    await page.goto(site.url);
+    await page.evaluate(renderLocalState, 'idle');
+    await page.evaluate(({ prompt, saved }) => {
+      const { state, handleHubEvent } = window.uxFixture;
+      state.messages = [prompt];
+      state.wsConnected = true;
+      window.downloads = [];
+      document.addEventListener('click', (event) => {
+        if (event.target.matches('a[download]')) {
+          event.preventDefault();
+          window.downloads.push(event.target.getAttribute('href'));
+        }
+      });
+      window.emitTimeline = (type, payload) => handleHubEvent({
+        type, sessionId: 'chat', turnId: prompt.turnId, hostId: 'host-1', ts: new Date().toISOString(), payload,
+      });
+      window.emitTimeline('turn.delta', { delta: saved.content, textEpoch: 0, textEnd: saved.content.length });
+    }, { prompt, saved });
+    const bubble = page.locator('.turn-timeline .msg-bubble');
+    const report = bubble.getByRole('button', { name: /Report/ });
+    await report.evaluate((button) => { window.liveFile = [button, button.parentElement, button.previousSibling]; });
+    await page.evaluate((length) => window.emitTimeline('turn.done', { length }), saved.content.length);
+    persisted.resolve();
+    await page.locator('[data-message-id="a-file"]').waitFor();
+    assert.deepEqual(await report.evaluate((button) => [
+      button.isEqualNode(window.liveFile[0]), button !== window.liveFile[0],
+      button.parentElement === window.liveFile[1], button.previousSibling === window.liveFile[2],
+    ]), [true, true, true, true], 'adopt the saved button, preserving surrounding prose');
+    await report.click();
+    assert.deepEqual(await page.evaluate(() => window.downloads), ['/api/attachments/report']);
+    assert.equal(commands.length, 0, 'pre-uploaded attachment does not contact a host');
+    await bubble.getByRole('button', { name: /Logs/ }).click();
+    await page.waitForFunction(() => window.downloads.includes('/api/attachments/logs'));
+    assert.deepEqual(commands.map(({ type, hostId, payload }) => [type, hostId, payload.path]), [
+      ['file.fetch', 'host-1', 'logs.txt'],
+    ]);
+    await page.evaluate((messageId) => {
+      const { state, renderMessages } = window.uxFixture;
+      state.messages = state.messages.map((msg) => msg.messageId !== messageId ? msg : {
+        ...msg, attachments: [{ filename: 'report.md', url: '/api/attachments/report-updated' }],
+      });
+      renderMessages();
+    }, saved.messageId);
+    await report.click();
+    assert.deepEqual(await page.evaluate(() => window.downloads), [
+      '/api/attachments/report', '/api/attachments/logs', '/api/attachments/report-updated',
+    ], 'same-markup history corrections update attachment bindings');
+    assert.deepEqual(site.unexpected, []);
+  } finally {
+    persisted.resolve();
+    await browser.close();
+    await site.close();
+  }
+});
+
 test('orderChatMessages emits promptContext only when visible messages separate a live turn from its prompt', () => {
-  const start = source.indexOf('  function unplacedLiveTurnSource(');
-  const end = source.indexOf('  function renderLiveTurnContent(', start);
-  const orderStart = source.indexOf('  function coveredAssistantProgress(');
-  const orderEnd = source.indexOf('  function updateLiveStreamRowInPlace(', orderStart);
-  const readTime = source.indexOf('  function getMessageTimestampMs(');
-  const order = vm.runInNewContext(`${source.slice(start, end)}\n${source.slice(orderStart, orderEnd)}
-    ${source.slice(readTime, source.indexOf('  function mergeMessages(', readTime))}\norderChatMessages`, {
-    isTurnTerminalMessage: () => false,
-    normalizeAssistantTextForMatch: (t) => String(t || '').trim(),
-  });
+  const order = loadTimelineOrder();
   const prompt = { messageId: 'u-1', role: 'user', turnId: 't_q_111', content: '做一下吧', createdAt: '2026-12-16T04:46:06.000Z' };
   const interleaved = { messageId: 'a-native', role: 'assistant', _nativeHistory: true, content: '以上分析与研究方向已完成说明。', createdAt: '2026-12-16T04:48:11.000Z' };
   const direct = order([prompt], [{ turnId: 't_q_111', text: '' }], false, {}).entries;
@@ -1692,8 +2040,9 @@ test('real browser: running-tool silence badge and interleaved prompt context re
           const { state, handleHubEvent } = window.uxFixture;
           const now = Date.now();
           state.messages.push(
-            { messageId: 'u-interleaved', turnId: 't-silent', role: 'user', content: '做一下今日标准组合 PR2', createdAt: new Date(now - 180000).toISOString() },
-            { messageId: 'a-native-gap', role: 'assistant', _nativeHistory: true, content: '以上分析与研究方向已完成说明。', createdAt: new Date(now - 150000).toISOString() },
+            { messageId: 'u-interleaved', turnId: 't-silent', role: 'user', seq: 10, content: '做一下今日标准组合 PR2', createdAt: new Date(now - 180000).toISOString() },
+            { messageId: 'a-background-gap', turnId: 't_triage_handback_gap', role: 'assistant', seq: 11,
+              content: '以上分析与研究方向已完成说明。', createdAt: new Date(now - 150000).toISOString() },
           );
           handleHubEvent({
             type: 'turn.tool',
@@ -1713,7 +2062,14 @@ test('real browser: running-tool silence badge and interleaved prompt context re
         const live = page.locator('[data-live-single-stream]');
         const promptRef = live.locator('[data-live-prompt-context]');
         await promptRef.waitFor({ timeout: 3000 });
-        assert.equal(await promptRef.textContent(), '正在回应：做一下今日标准组合 PR2');
+        assert.equal(await promptRef.textContent(), '↩ 回应：做一下今日标准组合 PR2');
+        assert.ok(await promptRef.evaluate((node) => node.nextElementSibling?.classList.contains('turn-timeline')),
+          'prompt context remains above the timeline, not inside the footer');
+        const callback = page.locator('[data-message-id="a-background-gap"]');
+        assert.equal(await callback.locator('.live-turn-prompt-ref').textContent(), '后台分诊接管');
+        assert.ok((await live.boundingBox()).y > (await callback.boundingBox()).y);
+        await promptRef.click();
+        await page.locator('[data-message-id="u-interleaved"].is-jump-highlight').waitFor();
         const freshness = live.locator('[data-live-freshness]');
         await freshness.waitFor({ state: 'visible', timeout: 3000 });
         assert.match(await freshness.textContent(), /^静默 1m \d+s$/);
@@ -1737,6 +2093,19 @@ test('real browser: running-tool silence badge and interleaved prompt context re
         });
         await live.locator('.live-progress-current').filter({ hasText: '（第 13 步）' }).waitFor({ timeout: 3000 });
         assert.equal(await freshness.isVisible(), false, 'fresh progress hides silence badge');
+        await page.evaluate(() => {
+          const { state, renderMessages } = window.uxFixture;
+          state.streamingTurnId = '';
+          state.sessionStreams.delete('chat');
+          state.messages.push({ messageId: 'a-human-final', turnId: 't-silent', role: 'assistant', seq: 12, content: '完成。' });
+          renderMessages();
+        });
+        const final = page.locator('[data-message-id="a-human-final"]');
+        const finalRef = final.getByRole('button', { name: '↩ 回应：做一下今日标准组合 PR2' });
+        await finalRef.waitFor();
+        assert.ok((await final.boundingBox()).y > (await callback.boundingBox()).y);
+        await finalRef.click();
+        await page.locator('[data-message-id="u-interleaved"].is-jump-highlight').waitFor();
       } finally {
         await page.close();
       }
@@ -1783,15 +2152,16 @@ test('real browser: queued turn displays host queue reason instead of stale wait
         });
         const row = page.locator('[data-live-single-stream]');
         await row.getByRole('status').waitFor({ state: 'visible' });
+        await assertLiveStatusFooter(row);
         assert.equal(await row.getByRole('status').textContent(), '排队中');
-        const reason = row.locator('.live-progress-current');
+        const reason = row.locator('[data-live-queue-reason]');
         await reason.waitFor({ state: 'visible' });
         assert.equal(await reason.textContent(), '排队中（等待宿主机空余执行名额）…');
         assert.equal(await row.locator('.activity-trace-list li').count(), 0, 'queued status does not invent a timeline entry');
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width}px has no horizontal overflow`);
 
-        // Updated queue reason replaces the previous reason in-place, then clears when execution starts.
-        await page.evaluate(() => {
+        const longReason = `排队中（旧版本正在收尾）：${'pending-drain'.repeat(24)}`;
+        await page.evaluate((label) => {
           const { handleHubEvent } = window.uxFixture;
           handleHubEvent({
             type: 'turn.tool',
@@ -1800,11 +2170,20 @@ test('real browser: queued turn displays host queue reason instead of stale wait
             payload: {
               queued: true,
               queuePosition: 1,
-              label: '排队中（旧版本正在收尾本轮，完成后自动切到新版本执行）…',
+              label,
             },
           });
-        });
-        await reason.filter({ hasText: '排队中（旧版本正在收尾本轮，完成后自动切到新版本执行）…' }).waitFor({ timeout: 3000 });
+        }, longReason);
+        await reason.filter({ hasText: longReason }).waitFor({ timeout: 3000 });
+        await assertLiveStatusFooter(row);
+        assert.ok(await reason.evaluate((node) => {
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          const lines = [...range.getClientRects()];
+          const bounds = node.getBoundingClientRect();
+          return lines.length > 1 && lines.every((line) => line.right <= bounds.right + 1);
+        }), `${width}px: a long unbroken queue reason wraps without clipping`);
+        assert.equal(await row.locator('.turn-elapsed.is-live').count(), 0);
 
         await page.evaluate(() => {
           const { handleHubEvent } = window.uxFixture;
@@ -1822,8 +2201,105 @@ test('real browser: queued turn displays host queue reason instead of stale wait
           });
         });
         await row.getByRole('status').filter({ hasText: '进行中 · 1 项运行中' }).waitFor({ timeout: 3000 });
-        await reason.filter({ hasText: '正在查询节点健康状态' }).waitFor({ timeout: 3000 });
+        await reason.waitFor({ state: 'hidden', timeout: 3000 });
+        await row.locator('.live-progress-current').filter({ hasText: '正在查询节点健康状态' }).waitFor({ timeout: 3000 });
         assert.equal(await row.locator('details.activity-trace').count(), 1);
+        await assertLiveStatusFooter(row);
+        await page.route('**/api/sessions/chat/queue', (route) => route.fulfill({ json: { queuedTurns: [] } }));
+        const terminal = width === 360 ? 'Runner cancelled' : 'Runner failed';
+        await page.evaluate(({ terminal, cancelled }) => {
+          const turnId = 't-q-385';
+          window.uxFixture.handleHubEvent({
+            sessionId: 'chat', turnId, hostId: 'host-0', type: cancelled ? 'session.message' : 'turn.error',
+            payload: cancelled ? { message: {
+              messageId: 'cancelled-385', role: 'system', status: 'cancelled', turnId, content: terminal,
+            } } : { message: terminal },
+          });
+        }, { terminal, cancelled: width === 360 });
+        await page.locator('#messages').getByText(terminal, { exact: false }).waitFor();
+        assert.equal(await page.locator('[data-live-stream-status], .turn-elapsed.is-live').count(), 0);
+      } finally {
+        await page.close();
+      }
+    }
+    assert.deepEqual(site.unexpected, []);
+  } finally {
+    await browser.close();
+    await site.close();
+  }
+});
+
+test('real browser: runaway budget alert renders cleanly, upgrades warning to error, and restores via turn.state at 1280px and 360px', async () => {
+  const { launchBrowser } = await import('../../scripts/ux-probe/browser.mjs');
+  const { serveLocalSite, renderLocalState } = await import('../../scripts/ux-probe/local-site.mjs');
+  const site = await serveLocalSite();
+  const browser = await launchBrowser();
+  try {
+    for (const width of [1280, 360]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
+      try {
+        await page.goto(site.url);
+        await page.evaluate(renderLocalState, 'idle');
+        await page.evaluate(() => {
+          const { state, handleHubEvent } = window.uxFixture;
+          const now = Date.now();
+          state.messages.push({ messageId: 'u-runaway', turnId: 't-runaway', role: 'user', content: 'Review PR #1170' });
+          handleHubEvent({
+            type: 'turn.tool',
+            sessionId: 'chat',
+            hostId: 'host-0',
+            turnId: 't-runaway',
+            ts: new Date(now).toISOString(),
+            payload: {
+              label: '运行预算告警：子代理 critic-final 已执行 25 步（阈值 25），请留意是否陷入反复调试。',
+              runawayAlert: {
+                code: 'critic_subagent_step_warn',
+                severity: 'warning',
+                label: '运行预算告警：子代理 critic-final 已执行 25 步（阈值 25），请留意是否陷入反复调试。',
+              },
+              traceRevision: 1,
+              totalCount: 1,
+              traceStartedAt: now - 30000,
+              step: { ordinal: 1, revision: 1, label: 'task', at: now - 30000, status: 'running' },
+            },
+          });
+        });
+        const live = page.locator('[data-live-single-stream]');
+        const alertBanner = live.locator('[data-live-runaway-alert]');
+        await alertBanner.waitFor({ state: 'visible', timeout: 3000 });
+        assert.equal(await alertBanner.getAttribute('data-severity'), 'warning');
+        assert.match(await alertBanner.textContent(), /运行预算告警：子代理 critic-final 已执行 25 步/);
+        assert.equal(await live.locator('.live-progress-note').count(), 0, 'runaway alert is not duplicated into timeline notes');
+        assert.equal(await live.locator('.live-progress-current').isVisible(), false, 'runaway alert is not duplicated as current hint');
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width}px warning has no overflow`);
+
+        // Upgrade to error severity via reconnect turn.state snapshot
+        await page.evaluate(() => {
+          window.uxFixture.handleHubEvent({
+            type: 'turn.state',
+            sessionId: 'chat',
+            hostId: 'host-0',
+            turnId: 't-runaway',
+            ts: new Date().toISOString(),
+            payload: {
+              active: true,
+              turnId: 't-runaway',
+              startedAt: Date.now() - 60000,
+              traceRevision: 1,
+              totalCount: 1,
+              tools: [{ ordinal: 1, revision: 1, label: 'task', status: 'running' }],
+              runawayAlert: {
+                code: 'critic_subagent_step_cap',
+                severity: 'error',
+                label: '运行预算熔断：子代理 critic-final 已连续执行 50/50 步，已自动中止以防空转。',
+              },
+            },
+          });
+        });
+        await alertBanner.filter({ hasText: '运行预算熔断：子代理 critic-final 已连续执行 50/50 步' }).waitFor({ timeout: 3000 });
+        assert.equal(await alertBanner.getAttribute('data-severity'), 'error');
+        assert.ok(await alertBanner.evaluate((el) => el.classList.contains('is-error')));
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width}px error has no overflow`);
       } finally {
         await page.close();
       }

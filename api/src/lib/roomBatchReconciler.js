@@ -1,7 +1,9 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { redact } = require('./anomalyInbox');
+const { isRetiredWorkOrder, reconcileClosedHumanBoundary } = require('./humanBoundaryGate');
 const {
   DUE_SWEEP_PAGE_SIZE,
   DEFAULT_RESERVED_DUE_CAPACITY,
@@ -28,6 +30,8 @@ const {
 } = require('./dueWorkOrderSweep');
 const { beginHandoffPage, finishHandoffPage, isMissedHandoffDue, reconcileMissedHandoff } = require('./missedHandoffs');
 const { reconcileMergeReceipt } = require('./workOrderMergeReconciliation');
+const { hasPendingVerificationBaseRetry, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
+const { rememberVerificationBaseRetry, dispatchRememberedVerificationBaseRetry } = require('./dueWorkOrderSweep/reconcile');
 const { roomSweepSignal, withRoomSweepDeadline } = require('./roomSweepDeadline');
 const { sweepWatchBatches } = require('./watchBatch');
 const { needsPostMergeReconciliation, runPostMergeDeployCoordinator } = require('./postMergeDeployCoordinator');
@@ -72,6 +76,9 @@ const ROOM_SWEEP_CHECKPOINT_MS = 1_000;
 const ROOM_SWEEP_PAGE_SIZE = 16;
 const ROOM_SWEEP_MAX_FOLLOWUPS = 16;
 const ROOM_SWEEP_FOLLOWUP_READ_MS = 500;
+const ROOM_SWEEP_FOLLOWUP_GROUP_MS = 900;
+const ROOM_SWEEP_FOLLOWUP_BUDGET_MS = 2_000;
+const ROOM_SWEEP_DISCOVERY_MS = 1_200;
 const ROOM_SWEEP_MAX_SLOW_ROOMS = 32;
 const workOrderReconcileFailureState = new WeakMap();
 const roomSweepState = new WeakMap();
@@ -841,25 +848,32 @@ function createRoomBatchReconciler({
   }
 
   async function reconcileAllExpiredRoomBatches(store = getStore(), nowMs = Date.now(), {
-    deadlineAtMs = Infinity, cursor = null, dueSweep: dueSweepOverride = null,
+    deadlineAtMs = Infinity, cursor = null, dueSweep: dueSweepOverride = null, deferredBaseRetries,
   } = {}) {
     return withRoomSweepDeadline(deadlineAtMs, (abortSignal) => reconcileRooms(
-      store, nowMs, cursor, deadlineAtMs, abortSignal, dueSweepOverride,
+      store, nowMs, cursor, deadlineAtMs, abortSignal, dueSweepOverride, deferredBaseRetries,
     ));
   }
 
-  async function reconcileRooms(store, nowMs, cursor, deadlineAtMs, abortSignal, dueSweepOverride = null) {
+  async function reconcileRooms(store, nowMs, cursor, deadlineAtMs, abortSignal, dueSweepOverride, deferredBaseRetries) {
     const dueCfg = { ...(dueSweep || {}), ...(dueSweepOverride || {}) };
     const reservedDueCapacity = Math.max(1, Number(dueCfg.reservedDueCapacity ?? DEFAULT_RESERVED_DUE_CAPACITY));
     const maxDuePerTick = Math.max(reservedDueCapacity, Number(dueCfg.maxDuePerTick ?? DEFAULT_MAX_DUE_PER_TICK));
     const regularActiveBudget = Math.max(1, Number(dueCfg.regularActiveBudget ?? DEFAULT_REGULAR_ACTIVE_BUDGET));
     const discoveryPageSize = Math.max(1, Number(dueCfg.discoveryPageSize ?? DUE_SWEEP_PAGE_SIZE));
     const checkpoint = { roomId: '', stage: 'rooms', afterOrderId: '', followups: [], ...cursor };
-    const slowRooms = new Map((checkpoint.slowRooms || []).map((entry) => [entry.roomId, entry]));
+    // Older cursors used room-wide backoff for follow-ups; don't carry it into order scans.
+    const slowRooms = new Map((checkpoint.slowRooms || []).filter((entry) => entry.stage !== 'followups')
+      .map((entry) => [entry.roomId, entry]));
+    const followupBackoffs = new Map(checkpoint.followupBackoffs || []);
     const stopped = () => abortSignal?.aborted || Date.now() >= deadlineAtMs;
     const checkDeadline = () => {
       abortSignal?.throwIfAborted();
       if (stopped()) throw new DOMException('Room sweep deadline reached', 'TimeoutError');
+    };
+    const sliceDeadline = (maxMs) => {
+      const start = Date.now();
+      return start + Math.min(maxMs, Math.floor((deadlineAtMs - start) / 2));
     };
     const loadMaps = async () => {
       if (!hostMap) ({ hostMap, nodeMap } = await loadNodeAndHostMaps(store));
@@ -897,6 +911,12 @@ function createRoomBatchReconciler({
       [WORK_ORDER_SWEEP_STATES.BLOCKED]: 0,
     };
     const workOrderErrors = [];
+    const recordIsolatedError = (err) => {
+      const record = { roomId: err.roomId, workOrderId: err.workOrderId || '',
+        error: err.error || 'work order read failed', failures: 1, exhausted: false };
+      workOrderErrors.push(record);
+      console.warn('[room.reconciler] Isolated work order error in sweep.', record);
+    };
     const failureMap = getWorkOrderFailureMap(store);
     const isPausedByInconclusive = (order) => {
       const inc = currentInconclusiveState(order);
@@ -1000,18 +1020,47 @@ function createRoomBatchReconciler({
       if (advanced) workOrdersReconciled += 1;
       return { next, advanced };
     };
+    const runFollowupReconcile = async (order) => {
+      if (!order?.followupHook || ['disposed', 'cancelled', 'blocked'].includes(order.followupHook.status)) return;
+      if (typeof flushFollowupBatches === 'function') {
+        checkpoint.followups.push([order.roomId, order.workOrderId]);
+      } else if (typeof reconcileFollowup === 'function') {
+        await reconcileFollowup(store, order, nowMs);
+      }
+    };
     async function reconcileOrder(room, wo, { appendOnly = false } = {}) {
       if (wo.stoppedAt || wo.verificationStatus === 'stopped') return;
+      if (isRetiredWorkOrder(wo)) {
+        await runFollowupReconcile(wo);
+        return;
+      }
       queuePostMerge(wo);
+      const baseRetry = !appendOnly && isVerificationBaseRetryDue(wo, nowMs)
+        && (wo.dispatchedBySuperMasterSessionId || wo.ownerKind === 'super_master');
       const failureKey = `${room.sessionId}:${wo.workOrderId || ''}`;
       const woVersion = String(wo.updatedAt || '');
       const priorFailure = failureMap.get(failureKey);
       if (priorFailure?.updatedAt === woVersion
-        && (priorFailure.failures >= WORK_ORDER_RECONCILE_MAX_FAILURES || nowMs < priorFailure.nextRetryAt)) {
+        && nowMs < priorFailure.nextRetryAt) {
         workOrdersSkipped += 1;
         return;
       }
       try {
+        if (baseRetry) {
+          if (deferredBaseRetries) {
+            rememberVerificationBaseRetry(deferredBaseRetries, wo);
+            await runFollowupReconcile(wo);
+            return;
+          }
+          const result = await triggerSuperMasterWorkOrderVerification(store, room.sessionId, wo, { nowMs });
+          const next = result?.workOrder;
+          if (next && (next.updatedAt !== wo.updatedAt || workOrderGeneration(next).key !== workOrderGeneration(wo).key)) {
+            workOrdersReconciled += 1;
+          }
+          await runFollowupReconcile(next || wo);
+          failureMap.delete(failureKey);
+          return;
+        }
         await loadMaps();
         if (appendOnly) {
           await reconcileAppends(room, wo);
@@ -1037,16 +1086,6 @@ function createRoomBatchReconciler({
         }
         if (next !== wo) queuePostMerge(next);
         checkDeadline();
-        const runFollowupReconcile = async (targetOrder) => {
-          if (targetOrder?.followupHook
-            && !['disposed', 'cancelled', 'blocked'].includes(targetOrder.followupHook.status)) {
-            if (typeof flushFollowupBatches === 'function') {
-              checkpoint.followups.push([targetOrder.roomId, targetOrder.workOrderId]);
-            } else if (typeof reconcileFollowup === 'function') {
-              await reconcileFollowup(store, targetOrder, nowMs);
-            }
-          }
-        };
         if (next && (next.updatedAt !== wo.updatedAt || workOrderGeneration(next).key !== workOrderGeneration(wo).key)) {
           workOrdersReconciled += 1;
         }
@@ -1061,7 +1100,7 @@ function createRoomBatchReconciler({
           await triggerSuperMasterWorkOrderVerification(store, room.sessionId, next);
         } else {
           let handledTimeout = false;
-          if (next.dispatchedBySuperMasterSessionId) {
+          if (next.dispatchedBySuperMasterSessionId || next.ownerKind === 'super_master') {
             if (isWorkOrderTimeout(next) && !next.supersededBy
               && ['', 'implementation', 'refactor'].includes(next.taskType || next.configSnapshot?.taskType || '')
               && next.configSnapshot?.executionMode !== 'readonly'
@@ -1099,7 +1138,7 @@ function createRoomBatchReconciler({
         const safeError = redact(error?.message || String(error || 'work order reconciliation failed'), 240);
         const prevCount = priorFailure && priorFailure.updatedAt === woVersion ? priorFailure.failures : 0;
         const failures = prevCount + 1;
-        const exhausted = failures >= WORK_ORDER_RECONCILE_MAX_FAILURES;
+        const exhausted = !baseRetry && failures >= WORK_ORDER_RECONCILE_MAX_FAILURES;
         const backoffMs = Math.min(
           WORK_ORDER_RECONCILE_MAX_BACKOFF_MS,
           WORK_ORDER_RECONCILE_BACKOFF_BASE_MS * (2 ** (failures - 1)),
@@ -1124,11 +1163,17 @@ function createRoomBatchReconciler({
       }
     }
 
-    let flushingRefs = null;
+    let followupBudgetMs = ROOM_SWEEP_FOLLOWUP_BUDGET_MS;
     async function flushCheckpointedFollowups() {
       checkDeadline();
+      const startedAt = Date.now();
+      const flushDeadline = sliceDeadline(followupBudgetMs);
+      if (flushDeadline <= startedAt) {
+        checkpoint.followups = [];
+        return;
+      }
       // Re-read durable hooks on resume. The checkpoint holds only a bounded set of IDs, not payloads.
-      const readDeadline = Math.min(deadlineAtMs, Date.now() + ROOM_SWEEP_FOLLOWUP_READ_MS);
+      const readDeadline = Math.min(flushDeadline, startedAt + ROOM_SWEEP_FOLLOWUP_READ_MS);
       const loaded = await Promise.allSettled(checkpoint.followups.map(([roomId, orderId]) =>
         withRoomSweepDeadline(readDeadline, async (signal) => {
           signal.throwIfAborted();
@@ -1138,13 +1183,11 @@ function createRoomBatchReconciler({
         })));
       const groups = new Map();
       const deferredRooms = new Set(slowRooms.keys());
-      flushingRefs = [];
       for (let i = 0; i < loaded.length; i++) {
         const result = loaded[i];
         const ref = checkpoint.followups[i];
         if (result.status === 'rejected') {
           const [roomId, workOrderId] = ref;
-          flushingRefs.push(ref);
           deferredRooms.add(roomId);
           console.warn('[room.reconciler] Follow-up read deferred to the next room scan.',
             redact(roomId, 100), redact(workOrderId, 100), redact(result.reason?.message || String(result.reason), 240));
@@ -1154,10 +1197,9 @@ function createRoomBatchReconciler({
         if (!order?.followupHook) continue;
         const key = batchScopeKeyOf(order, order.followupHook);
         if (!groups.has(key)) groups.set(key, []);
-        groups.get(key).push({ ref, order });
+        groups.get(key).push(order);
       }
       checkDeadline();
-      flushingRefs = null;
       const isReadyFollowup = (order) => {
         const h = order?.followupHook;
         if (!h || isOrderStoppedOrSuperseded(order) || shouldDeferFollowup(order, nowMs)) return false;
@@ -1174,15 +1216,14 @@ function createRoomBatchReconciler({
       const queuedAtMsOf = (order) => (order.followupHook.status === 'registered'
         ? nowMs
         : (Number(order.followupHook.wakeQueuedAtMs) || Date.parse(order.followupHook.updatedAt || '') || nowMs));
-      const sortedGroups = Array.from(groups.values())
-        .map((items) => {
-          const orders = items.map(({ order }) => order);
+      const sortedGroups = Array.from(groups)
+        .map(([key, orders]) => {
           const ready = orders.filter(isReadyFollowup);
           const urgentReady = ready.filter((o) => isUrgentFollowupTrigger(o, o.followupHook));
           const timingPool = urgentReady.length > 0 ? urgentReady : ready;
           const oldestMs = timingPool.length ? Math.min(...timingPool.map(queuedAtMsOf)) : Infinity;
           return {
-            items,
+            key, orders,
             hasUrgent: urgentReady.length > 0 ? 0 : 1,
             oldestMs,
             readyCount: ready.length,
@@ -1219,24 +1260,40 @@ function createRoomBatchReconciler({
           checkDeadline();
         }
       };
-      for (const { items } of sortedGroups) {
+      for (const { key, orders } of sortedGroups) {
         checkDeadline();
-        flushingRefs = items.map(({ ref }) => ref);
-        const orders = items.map(({ order }) => order);
+        if (Date.now() >= flushDeadline) break;
+        const prior = followupBackoffs.get(key);
+        if (prior?.retryAtMs > nowMs) continue;
         const batchNative = orders.filter((order) => order.followupHook?.wakeOnTerminal);
         const legacy = orders.filter((order) => order.followupHook && !order.followupHook.wakeOnTerminal);
-        if (legacy.some(isDueUrgent) && !batchNative.some(isDueUrgent)) {
-          await runLegacy(legacy);
-          await runBatchNative(batchNative);
-        } else {
-          await runBatchNative(batchNative);
-          await runLegacy(legacy);
+        try {
+          await withRoomSweepDeadline(Math.min(flushDeadline, Date.now() + ROOM_SWEEP_FOLLOWUP_GROUP_MS), async (signal) => {
+            signal.throwIfAborted();
+            if (legacy.some(isDueUrgent) && !batchNative.some(isDueUrgent)) {
+              await runLegacy(legacy);
+              await runBatchNative(batchNative);
+            } else {
+              await runBatchNative(batchNative);
+              await runLegacy(legacy);
+            }
+            signal.throwIfAborted();
+          });
+          followupBackoffs.delete(key);
+        } catch (error) {
+          if (stopped()) throw error;
+          const failures = (prior?.failures || 0) + 1;
+          followupBackoffs.delete(key);
+          followupBackoffs.set(key, { failures, retryAtMs: Date.now() + Math.min(
+            WORK_ORDER_RECONCILE_MAX_BACKOFF_MS, ROOM_SWEEP_INTERVAL_MS * (2 ** (failures - 1)),
+          ) });
+          console.warn('[room.reconciler] Follow-up flush deferred independently of room orders.',
+            redact(orders[0].roomId, 100), failures, redact(error?.message || String(error), 240));
         }
-        const finishedRefs = new Set(flushingRefs);
-        checkpoint.followups = checkpoint.followups.filter((ref) => !finishedRefs.has(ref));
-        flushingRefs = null;
       }
+      // Unflushed hooks remain in storage and are rediscovered by subsequent order scans.
       checkpoint.followups = [];
+      followupBudgetMs -= Date.now() - startedAt;
     }
 
     async function scanOrders(room) {
@@ -1248,16 +1305,13 @@ function createRoomBatchReconciler({
         return;
       }
 
-      const recordIsolatedError = (err) => {
-        const record = {
-          roomId: err.roomId || redact(room.sessionId, 100),
-          workOrderId: err.workOrderId || '',
-          error: err.error || 'work order read failed',
-          failures: 1,
-          exhausted: false,
-        };
-        workOrderErrors.push(record);
-        console.warn('[room.reconciler] Isolated work order read error in sweep.', record);
+      const saveDueState = async (patch) => {
+        try {
+          await persistDueSweepState(store, room, patch, nowMs);
+        } catch (error) {
+          if (stopped()) throw error;
+          recordIsolatedError({ roomId: redact(room.sessionId, 100), error: redact(error?.message || String(error), 240) });
+        }
       };
 
       const runIsolatedMergeReceipt = async (order) => {
@@ -1290,6 +1344,7 @@ function createRoomBatchReconciler({
         isHostOnline,
         pageSize: discoveryPageSize,
         maxDiscoveryPages: dueCfg.maxDiscoveryPages,
+        discoveryDeadlineAtMs: sliceDeadline(ROOM_SWEEP_DISCOVERY_MS),
         regularAfterOrderId: initialRegularCursor,
         regularBufferLimit: Math.max(regularActiveBudget * 4, discoveryPageSize * 2),
         handoffAfterOrderId: handoffSnapshot ? handoffSnapshot.afterOrderId : null,
@@ -1302,12 +1357,25 @@ function createRoomBatchReconciler({
         stateCounts[key] += discovery.stateCounts[key] || 0;
       }
       dueDiscovered += discovery.dueCandidates.length;
+      const discoveryState = {
+        trackedDueIds: discovery.nextTrackedIds,
+        discoveryAfterOrderId: discovery.nextDiscoveryAfterOrderId,
+        stateCounts: discovery.stateCounts,
+      };
+      // A scan can discover retries and wrap back to the same cursor before order processing stalls.
+      if (discoveryState.discoveryAfterOrderId !== (room.dueSweep?.discoveryAfterOrderId || '')
+        || !isDeepStrictEqual(discoveryState.trackedDueIds, room.dueSweep?.trackedDueIds || [])) {
+        await saveDueState(discoveryState);
+      }
 
       // Skip ALL discovered due candidates (including deferred overflow past maxDuePerTick) in Phase 2
       // so overflow P0s never bypass Inconclusive / SLA safety gates via Phase 2 reconcileOrder.
       const allDueIds = new Set(discovery.dueCandidates.map((entry) => entry.order.workOrderId));
       const processedDueIds = new Set();
-      const dueSlice = discovery.dueCandidates.slice(0, maxDuePerTick);
+      const firstBaseRetry = discovery.dueCandidates.find((entry) => entry.meta.reasons.includes('verification_base_retry_due'));
+      const dueSlice = firstBaseRetry
+        ? [firstBaseRetry, ...discovery.dueCandidates.filter((entry) => entry !== firstBaseRetry).slice(0, maxDuePerTick - 1)]
+        : discovery.dueCandidates.slice(0, maxDuePerTick);
       const safeCompensationExecutor = dueCfg.executeSafeCompensation || defaultSafeCompensationExecutor;
 
       for (const { order: candidate, meta } of dueSlice) {
@@ -1315,6 +1383,11 @@ function createRoomBatchReconciler({
         processedDueIds.add(candidate.workOrderId);
         dueProcessed += 1;
         try {
+          if (meta.reasons.includes('verification_base_retry_due')) {
+            await reconcileOrder(room, candidate);
+            if (checkpoint.followups.length >= ROOM_SWEEP_MAX_FOLLOWUPS) await flushCheckpointedFollowups();
+            continue;
+          }
           await loadMaps();
           let current = candidate;
           let effectiveMeta = meta;
@@ -1322,7 +1395,7 @@ function createRoomBatchReconciler({
           const initialGenKey = workOrderGeneration(candidate).key;
           let handoffReadFailed = false;
           const retryHandoffRead = isHandoffReadInconclusive(current) && isInconclusiveDue(current, nowMs);
-          if ((!currentInconclusiveState(current) || retryHandoffRead) && isMissedHandoffDue(current, nowMs)) {
+          if ((!currentInconclusiveState(current) || retryHandoffRead) && isMissedHandoffDue(current, nowMs, room)) {
             let reservedRetry = null;
             let allowHandoffTry = true;
             if (retryHandoffRead) {
@@ -1412,7 +1485,7 @@ function createRoomBatchReconciler({
               });
               checkDeadline();
               current = (await store.getWorkOrder(room.sessionId, current.workOrderId)) || current;
-              if (!handoffReadFailed && reservedRetry && !room.archivedAt) {
+              if (!handoffReadFailed && reservedRetry) {
                 const at = new Date(nowMs).toISOString();
                 const cleared = await store.mutateWorkOrder(current.roomId, current.workOrderId, (latest) => {
                   const inc = latest.inconclusiveState;
@@ -1426,7 +1499,7 @@ function createRoomBatchReconciler({
                   const genChanged = workOrderGeneration(latest).key !== reservedRetry.generationKey;
                   return {
                     patch: {
-                      inconclusiveState: (genChanged && !isMissedHandoffDue(latest, nowMs)) ? {
+                      inconclusiveState: (genChanged && !isMissedHandoffDue(latest, nowMs, room)) ? {
                         ...inc,
                         status: INCONCLUSIVE_STATUSES.RESOLVED_COMPLETED,
                         evidenceGaps: [],
@@ -1462,7 +1535,7 @@ function createRoomBatchReconciler({
           // Let deterministic verifier deadline timeout run when verifier host is online before SLA backstop probes.
           if (!isPausedByInconclusive(current)
             && current.verificationStatus === 'verifying'
-            && current.dispatchedBySuperMasterSessionId
+            && (current.dispatchedBySuperMasterSessionId || current.ownerKind === 'super_master')
             && Date.parse(current.verificationDeadlineAt) <= nowMs
             && isHostOnline(hostMap.get(current.verifierHostId), nowMs)) {
             await reconcileVerificationRun({
@@ -1484,7 +1557,7 @@ function createRoomBatchReconciler({
           // Let deterministic serial verification timeout run before SLA backstop probes.
           if (!isPausedByInconclusive(current)
             && hasActiveSerialVerification(current)
-            && current.dispatchedBySuperMasterSessionId
+            && (current.dispatchedBySuperMasterSessionId || current.ownerKind === 'super_master')
             && Date.parse(current.verificationSerial.deadlineAt) <= nowMs
             && typeof triggerSuperMasterWorkOrderVerification === 'function') {
             await triggerSuperMasterWorkOrderVerification(store, room.sessionId, current);
@@ -1499,7 +1572,7 @@ function createRoomBatchReconciler({
           // Avoid trapping active deferred dueHandback orders in SLA probing while parent Super Master is busy.
           const deferredHandbackDue = current.verificationStatus === LEAD_TRIAGE_INCOMPLETE
             && !currentSlaRecovery(current)
-            && (isMissedHandoffDue(current, nowMs) || isLeadTriageHandbackRetryDue(current, nowMs));
+            && (isMissedHandoffDue(current, nowMs, room) || isLeadTriageHandbackRetryDue(current, nowMs));
           let handledBySla = false;
           if (!deferredHandbackDue && (effectiveMeta.slaBreached || Boolean(currentSlaRecovery(current)))) {
             const slaRes = await reconcileSlaOverdueWorkOrder({
@@ -1524,7 +1597,7 @@ function createRoomBatchReconciler({
             if (slaRes.compensated) compensationsExecuted += 1;
             if (current.updatedAt !== initialUpdatedAt) workOrdersReconciled += 1;
           } else if (effectiveMeta.hasActiveInconclusive || effectiveMeta.hostDisconnected
-            || (effectiveMeta.missingCallback && !isMissedHandoffDue(current, nowMs))) {
+            || (effectiveMeta.missingCallback && !isMissedHandoffDue(current, nowMs, room))) {
             const incRes = await reconcileInconclusiveWorkOrder({
               store,
               room,
@@ -1567,24 +1640,38 @@ function createRoomBatchReconciler({
       // Independent 15-minute handoff page decoupled from regularAfterOrderId so middle pages are never skipped.
       if (checkpoint.handoff) {
         const handoff = checkpoint.handoff;
-        for (const order of discovery.bufferedHandoff || []) {
-          checkDeadline();
-          if (handoff.remaining <= 0) break;
-          if (!allDueIds.has(order.workOrderId) && !isPausedByInconclusive(order) && !isHandledBySlaRecovery(order)) {
-            await reconcileMissedHandoff({
-              store, room, order, nowMs, loadNodeAndHostMaps, wakeTriage,
-              resumePreparation: triggerSuperMasterWorkOrderVerification, send: sendToGroup,
-            });
+        const processHandoff = async (orders) => {
+          for (const order of orders) {
             checkDeadline();
+            if (handoff.remaining <= 0) break;
+            if (!allDueIds.has(order.workOrderId) && !isPausedByInconclusive(order) && !isHandledBySlaRecovery(order)) {
+              await reconcileMissedHandoff({
+                store, room, order, nowMs, loadNodeAndHostMaps, wakeTriage,
+                resumePreparation: triggerSuperMasterWorkOrderVerification, send: sendToGroup,
+              });
+              checkDeadline();
+            }
+            handoff.afterOrderId = order.workOrderId;
+            handoff.remaining -= 1;
           }
-          handoff.afterOrderId = order.workOrderId;
-          handoff.remaining -= 1;
+        };
+        await processHandoff(discovery.bufferedHandoff);
+        let overflow = discovery.handoffOverflowSeen;
+        let reachedEnd = discovery.handoffReachedEnd;
+        if (!overflow && !reachedEnd) {
+          const limit = handoff.remaining + 1;
+          const page = await listWorkOrdersPageIsolated(store, room.sessionId, limit, {
+            sweepAfterId: handoff.afterOrderId, abortSignal, onError: recordIsolatedError,
+          });
+          await processHandoff(page.orders);
+          overflow = page.hasMore || page.orders.length === limit;
+          reachedEnd = !page.failed && !overflow;
         }
-        if (discovery.handoffOverflowSeen) {
+        if (overflow) {
           checkDeadline();
           await finishHandoffPage(store, room, nowMs, handoff.afterOrderId);
           checkpoint.handoff = null;
-        } else if (discovery.handoffReachedEnd && handoff.afterOrderId) {
+        } else if (reachedEnd && handoff.afterOrderId) {
           checkDeadline();
           await finishHandoffPage(store, room, nowMs, '');
           checkpoint.handoff = null;
@@ -1596,12 +1683,27 @@ function createRoomBatchReconciler({
       let regularActiveReconciled = 0;
       let reachedEndOfRoom = false;
       const processRegularBatch = async (orders) => {
-        for (const order of orders) {
+        for (let order of orders) {
           checkDeadline();
+          try {
+            const repaired = await reconcileClosedHumanBoundary(store, order);
+            if (repaired) {
+              order = repaired;
+              workOrdersReconciled += 1;
+            }
+          } catch (error) {
+            if (stopped()) throw error;
+            recordIsolatedError({
+              roomId: redact(room.sessionId, 100), workOrderId: redact(order.workOrderId, 100),
+              error: redact(error.message, 240),
+            });
+          }
           regularCursor = order.workOrderId;
           checkpoint.afterOrderId = order.workOrderId;
           if (!allDueIds.has(order.workOrderId)) {
-            if (isPausedByInconclusive(order) || isHandledBySlaRecovery(order)) {
+            const baseRetry = hasPendingVerificationBaseRetry(order);
+            if (baseRetry && !isVerificationBaseRetryDue(order, nowMs)) continue;
+            if (!baseRetry && (isPausedByInconclusive(order) || isHandledBySlaRecovery(order))) {
               if (canRecoverRunningAppend(order)) {
                 await reconcileOrder(room, order, { appendOnly: true });
               } else if (order.mergeState) {
@@ -1653,13 +1755,12 @@ function createRoomBatchReconciler({
       }
 
       const nextRegularCursor = reachedEndOfRoom ? '' : regularCursor;
-      if (room.dueSweep || discovery.nextTrackedIds.length > 0 || nextRegularCursor) {
+      if (room.dueSweep || discovery.nextTrackedIds.length > 0 || discovery.nextDiscoveryAfterOrderId || nextRegularCursor) {
         checkDeadline();
-        await persistDueSweepState(store, room, {
-          trackedDueIds: discovery.nextTrackedIds,
+        await saveDueState({
+          ...discoveryState,
           regularAfterOrderId: nextRegularCursor,
-          stateCounts: discovery.stateCounts,
-        }, nowMs);
+        });
       }
       slowRooms.delete(checkpoint.roomId);
       checkpoint.handoff = null;
@@ -1714,6 +1815,21 @@ function createRoomBatchReconciler({
           const slow = slowRooms.get(room.sessionId);
           if (slow?.retryAtMs > nowMs) {
             checkpoint.roomId = room.sessionId;
+            // Known base retries don't depend on the page or batch operation in cooldown.
+            if (room.dueSweep?.trackedDueIds?.length) {
+              const { dueCandidates } = await collectDuePriorityCandidates({
+                store, room, nowMs, maxDiscoveryPages: 0, abortSignal, checkDeadline, onError: recordIsolatedError,
+                discoveryDeadlineAtMs: sliceDeadline(ROOM_SWEEP_DISCOVERY_MS),
+              });
+              const retries = dueCandidates.filter(({ meta }) => meta.reasons.includes('verification_base_retry_due'));
+              dueDiscovered += retries.length;
+              for (const { order } of retries.slice(0, reservedDueCapacity)) {
+                checkDeadline();
+                dueProcessed += 1;
+                await reconcileOrder(room, order);
+                if (checkpoint.followups.length >= ROOM_SWEEP_MAX_FOLLOWUPS) await flushCheckpointedFollowups();
+              }
+            }
             continue;
           }
           checkpoint.roomId = room.sessionId;
@@ -1737,28 +1853,7 @@ function createRoomBatchReconciler({
       if (postMergeOrders.size && !checkpoint.postMergeRefs) {
         checkpoint.postMergeRefs = [...postMergeOrders.keys()].slice(0, 24).map((key) => JSON.parse(key));
       }
-      if (flushingRefs) {
-        const stalled = new Set(flushingRefs);
-        const roomIds = new Set(flushingRefs.map(([roomId]) => roomId));
-        for (const roomId of roomIds) {
-          const prior = slowRooms.get(roomId);
-          const timeouts = prior?.stage === 'followups' ? prior.timeouts + 1 : 1;
-          slowRooms.delete(roomId);
-          slowRooms.set(roomId, {
-            roomId, stage: 'followups', afterOrderId: '', timeouts,
-            handoff: checkpoint.roomId === roomId ? checkpoint.handoff : prior?.handoff,
-            retryAtMs: Date.now() + Math.min(WORK_ORDER_RECONCILE_MAX_BACKOFF_MS, ROOM_SWEEP_INTERVAL_MS * (2 ** (timeouts - 1))),
-          });
-          console.warn('[room.reconciler] Backing off a stalled follow-up flush.', redact(roomId, 100), timeouts);
-        }
-        // The hooks remain durable. A fresh room page will rediscover them after cooldown.
-        checkpoint.followups = checkpoint.followups.filter((ref) => !stalled.has(ref));
-        if (checkpoint.stage === 'orders' && roomIds.has(checkpoint.roomId)) {
-          checkpoint.stage = 'rooms';
-          checkpoint.afterOrderId = '';
-          checkpoint.handoff = null;
-        }
-      } else if (checkpoint.stage === 'batch' || checkpoint.stage === 'orders') {
+      if (checkpoint.stage === 'batch' || checkpoint.stage === 'orders') {
         const { roomId, stage, afterOrderId, handoff } = checkpoint;
         const prior = slowRooms.get(roomId);
         // Reaching a newly persisted summary intent is progress within the batch stage.
@@ -1781,7 +1876,11 @@ function createRoomBatchReconciler({
       nextCursor = checkpoint;
     }
     const slowRoomRefs = Array.from(slowRooms.values()).slice(-ROOM_SWEEP_MAX_SLOW_ROOMS);
-    if (nextCursor || slowRoomRefs.length) nextCursor = { ...nextCursor, slowRooms: slowRoomRefs };
+    const activeFollowupBackoffs = Array.from(followupBackoffs).filter(([, entry]) => entry.retryAtMs > nowMs)
+      .slice(-ROOM_SWEEP_MAX_SLOW_ROOMS);
+    if (nextCursor || slowRoomRefs.length || activeFollowupBackoffs.length) {
+      nextCursor = { ...nextCursor, slowRooms: slowRoomRefs, followupBackoffs: activeFollowupBackoffs };
+    }
     return {
       cursor: nextCursor,
       interrupted,
@@ -1800,7 +1899,10 @@ function createRoomBatchReconciler({
     };
   }
 
-  async function runRoomBatchSweepTick(store = getStore(), nowMs = Date.now(), { deadlineAtMs } = {}) {
+  async function runRoomBatchSweepTick(store = getStore(), nowMs = Date.now(), {
+    deadlineAtMs, deferBaseRetries = false, baseRetryOnly = false,
+  } = {}) {
+    if (baseRetryOnly) return runRememberedVerificationBaseRetry(store, nowMs, deadlineAtMs);
     const previous = roomSweepState.get(store);
     if (previous?.running || previous?.nextAt > nowMs) return;
     const leaseUntil = nowMs + ROOM_SWEEP_LEASE_MS;
@@ -1811,10 +1913,11 @@ function createRoomBatchReconciler({
     try {
       const claim = await withRoomSweepDeadline(scanDeadline, () => store.claimRoomBatchSweep(nowMs, leaseUntil));
       if (!claim) return;
-      const { watchBatchAfter: priorWatchBatchAfter, ...roomCursor } = claim.cursor || {};
+      const { watchBatchAfter: priorWatchBatchAfter, baseRetries = [], ...roomCursor } = claim.cursor || {};
       let cursor = claim.cursor ? roomCursor : null;
       let watchBatchAfter = priorWatchBatchAfter || '';
       state.nextAt = nowMs + ROOM_SWEEP_INTERVAL_MS;
+      let saved;
       try {
         if (typeof store.listActiveWatchBatchSessions === 'function') {
           const watchDeadline = Math.min(scanDeadline, Date.now() + 1200);
@@ -1826,17 +1929,43 @@ function createRoomBatchReconciler({
             if (Date.now() < watchDeadline) console.warn('[watch-batch] sweep failed:', error.message);
           }
         }
-        const sweep = await reconcileAllExpiredRoomBatches(store, nowMs, { deadlineAtMs: scanDeadline, cursor });
+        const sweep = await reconcileAllExpiredRoomBatches(store, nowMs, {
+          deadlineAtMs: scanDeadline, cursor, deferredBaseRetries: deferBaseRetries ? baseRetries : undefined,
+        });
         cursor = sweep.cursor;
         if (sweep.interrupted) state.nextAt = Date.now();
       } finally {
-        const checkpointDeadline = Math.min(scanDeadline + ROOM_SWEEP_CHECKPOINT_MS, leaseUntil);
-        const saved = await withRoomSweepDeadline(checkpointDeadline,
+        if (baseRetries.length) cursor = { ...cursor, baseRetries };
+        const checkpointDeadline = Math.min(leaseUntil, scanDeadline + ROOM_SWEEP_CHECKPOINT_MS);
+        saved = await withRoomSweepDeadline(checkpointDeadline,
           () => store.finishRoomBatchSweep(leaseUntil, state.nextAt, watchBatchAfter ? { ...cursor, watchBatchAfter } : cursor));
         if (!saved) console.warn('[room.reconciler] Sweep lease lost before saving checkpoint.');
       }
+      return { verificationBaseRetryPending: saved && baseRetries.length > 0 };
     } finally {
       state.running = false;
+    }
+  }
+
+  async function runRememberedVerificationBaseRetry(store, nowMs, deadlineAtMs) {
+    const leaseUntil = nowMs + ROOM_SWEEP_LEASE_MS;
+    const requestDeadline = Math.min(deadlineAtMs ?? Infinity, leaseUntil);
+    const workDeadline = requestDeadline - ROOM_SWEEP_CHECKPOINT_MS;
+    if (Date.now() >= workDeadline) return;
+    const claim = await withRoomSweepDeadline(workDeadline, () =>
+      store.claimRoomBatchSweep(nowMs, leaseUntil, { baseRetryOnly: true }));
+    if (!claim) return;
+    const { baseRetries: [ref, ...remaining], ...cursor } = claim.cursor;
+    let settled = false;
+    try {
+      settled = await withRoomSweepDeadline(workDeadline, () =>
+        dispatchRememberedVerificationBaseRetry(store, ref, nowMs, triggerSuperMasterWorkOrderVerification));
+    } finally {
+      if (!settled) remaining.push(ref);
+      if (remaining.length) cursor.baseRetries = remaining;
+      const saved = await withRoomSweepDeadline(requestDeadline, () =>
+        store.finishRoomBatchSweep(leaseUntil, claim.nextScanAt, cursor));
+      if (!saved) throw new Error('Verification base retry lost its sweep lease before saving.');
     }
   }
 

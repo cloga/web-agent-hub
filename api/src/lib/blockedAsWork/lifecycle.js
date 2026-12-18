@@ -16,13 +16,13 @@ const {
   readCriticEvidence,
 } = require('../criticAcceptance');
 const { normalizeRepo } = require('../githubAuth');
-const { HUMAN_TIER } = require('../humanBoundaryGate');
+const { HUMAN_TIER, isHumanBoundaryClosed, isRetiredWorkOrder } = require('../humanBoundaryGate');
 const { handbackDelivery } = require('../leadTriage');
 const { sanitizeId } = require('../protocol');
 const { readInternalDesignReview } = require('../superMaster');
 const { MISSING_REVIEW_INPUTS_MARKER, VERIFIER_ROLE } = require('../superMasterVerifier');
 const { canAccessContinuation, sameOrder } = require('../workOrderContinuation');
-const { isExecutionModeEscalation } = require('../workOrders');
+const { isExecutionModeEscalation, retainsAcceptanceCriteria } = require('../workOrders');
 const {
   BLOCKED_AS_WORK_SCHEMA_VERSION,
   BLOCKER_TYPES,
@@ -345,11 +345,7 @@ function buildSyncFromHandleVerifyPatch({
   const state = ensureBlockedAsWorkState(latest, root || latest, room);
   const generation = generationOverride || resolveWorkOrderGeneration(latest);
   const repo = repoOverride || resolveWorkOrderRepo(root || latest, room) || resolveWorkOrderRepo(latest, room);
-  const criteriaDigest = criteriaDigestOverride || computeCriteriaDigest(
-    Array.isArray(root?.acceptanceCriteria) && root.acceptanceCriteria.length > 0
-      ? root.acceptanceCriteria
-      : latest.acceptanceCriteria,
-  );
+  const criteriaDigest = criteriaDigestOverride || computeCriteriaDigest(latest.acceptanceCriteria);
   const deadlineAt = new Date(nowMs + DEFAULT_TAKEOVER_DEADLINE_MS).toISOString();
   const nextCheckAt = new Date(nowMs + DEFAULT_RECHECK_INTERVAL_MS).toISOString();
   const owner = defaultOwnerForWorkOrder(latest, room, 'super_master_lead_triage');
@@ -556,6 +552,7 @@ function buildSyncFromHandleVerifyPatch({
     ? Boolean(isHumanL3Escalation)
     : Boolean(unifiedNeedsL3Approval || effectiveVerdict === 'escalated');
   const isSyncingChildToRoot = Boolean(sourceOrderRef && !sameOrder(sourceOrderRef, latest));
+  const ledgerOnly = isSyncingChildToRoot && isHumanBoundaryClosed(latest);
   const latestHasTopLevelHumanGate = Boolean(
     latest.pendingHumanApproval === true
     || latest.pendingApproval === true
@@ -619,11 +616,13 @@ function buildSyncFromHandleVerifyPatch({
   });
   const nextState = {
     ...state,
-    state: nextBlockedState,
-    blockerType: nextBlockerType,
-    owner: nextBlockedState === 'awaiting_human_decision' ? l3Owner : owner,
-    deadlineAt: nextBlockedState === 'resolved' ? '' : deadlineAt,
-    nextCheckAt: nextBlockedState === 'resolved' ? '' : nextCheckAt,
+    ...(ledgerOnly ? {} : {
+      state: nextBlockedState,
+      blockerType: nextBlockerType,
+      owner: nextBlockedState === 'awaiting_human_decision' ? l3Owner : owner,
+      deadlineAt: nextBlockedState === 'resolved' ? '' : deadlineAt,
+      nextCheckAt: nextBlockedState === 'resolved' ? '' : nextCheckAt,
+    }),
     goalBinding: {
       ...state.goalBinding,
       ...(reviewedSha ? { boundHeadSha: reviewedSha } : {}),
@@ -636,7 +635,7 @@ function buildSyncFromHandleVerifyPatch({
     criticLedgerTotalCount: Number(state.criticLedgerTotalCount || 0) + 1,
     criticLedger: nextLedger,
     receiptIndex: nextReceiptIndex,
-    ...(humanL3Active ? {
+    ...(ledgerOnly ? {} : humanL3Active ? {
       unblockAction: {
         kind: 'await_explicit_l3_approval',
         readonly: true,
@@ -729,11 +728,7 @@ async function syncContinuationRootFromHandleVerify(store, {
     childEvidenceRefs.push({ kind: 'commit', ref: reviewedSha });
   }
   const expectedRepo = resolveWorkOrderRepo(root, root.roomId === latest.roomId ? room : null) || resolveWorkOrderRepo(latest, room);
-  const expectedCriteriaDigest = computeCriteriaDigest(
-    Array.isArray(root?.acceptanceCriteria) && root.acceptanceCriteria.length > 0
-      ? root.acceptanceCriteria
-      : latest.acceptanceCriteria,
-  );
+  const expectedCriteriaDigest = computeCriteriaDigest(latest.acceptanceCriteria);
   const expectedPayloadDigest = canonicalHash({
     evidenceId: deterministicEvidenceId,
     verdict: rawVerdict,
@@ -750,6 +745,11 @@ async function syncContinuationRootFromHandleVerify(store, {
     const rootIntegrity = verifyBlockedAsWorkIntegrity(original, original.roomId === latest.roomId ? room : null);
     if (!rootIntegrity.trusted) {
       return { abort: true, result: { untrusted: rootIntegrity } };
+    }
+    if (!retainsAcceptanceCriteria(original.acceptanceCriteria, latest.acceptanceCriteria)) {
+      return { abort: true, result: { untrusted: {
+        reasonCode: 'LINEAGE_DOD_MISMATCH', detail: 'Continuation no longer retains the original DoD.',
+      } } };
     }
     const originalState = ensureBlockedAsWorkState(original, original, original.roomId === latest.roomId ? room : null);
     // Scoped idempotency guard: only treat an existing lock as alreadyCommitted when it matches
@@ -890,7 +890,8 @@ async function syncContinuationRootFromHandleVerify(store, {
       patch: {
         verificationAttempts: nextRootAttempts,
         ...(effectiveRootPivot.count > 0 ? { boundedPivot: effectiveRootPivot } : {}),
-        ...(isHumanL3Escalation ? { pendingHumanApproval: true, escalationTier: HUMAN_TIER } : {}),
+        ...(isHumanL3Escalation && !isHumanBoundaryClosed(original)
+          ? { pendingHumanApproval: true, escalationTier: HUMAN_TIER } : {}),
         blockedAsWork: syncedRoot,
       },
       result: {
@@ -2188,6 +2189,9 @@ async function recordCriticVerdictToLedger({
     if (!rootIntegrity.trusted) {
       return { abort: true, result: { ok: false, status: 409, code: 'UNTRUSTED_LEDGER', error: rootIntegrity.detail } };
     }
+    if (!retainsAcceptanceCriteria(rootLatest.acceptanceCriteria, existing.acceptanceCriteria)) {
+      return { abort: true, result: { ok: false, status: 409, code: 'UNTRUSTED_LEDGER', error: 'Current root DoD is not retained by the reviewed delivery.' } };
+    }
     const rootState = ensureBlockedAsWorkState(rootLatest, rootLatest, rootLatest.roomId === roomId ? room : null);
 
     // Idempotent duplicate / replay detection on canonical root.
@@ -2461,10 +2465,11 @@ async function recordCriticVerdictToLedger({
     });
 
     const isSameOrder = rootLatest.roomId === roomId && rootLatest.workOrderId === workOrderId;
-    const propagateEscalationToRoot = !isSameOrder && effectiveVerdict === 'escalated';
+    const updateLifecycle = isSameOrder ? !isRetiredWorkOrder(rootLatest) : !isHumanBoundaryClosed(rootLatest);
+    const propagateEscalationToRoot = !isSameOrder && updateLifecycle && effectiveVerdict === 'escalated';
     const nextState = {
       ...rootState,
-      ...((isSameOrder || propagateEscalationToRoot) ? {
+      ...(((isSameOrder && updateLifecycle) || propagateEscalationToRoot) ? {
         state: effectiveVerdict === 'verified'
           ? 'resolved'
           : effectiveVerdict === 'escalated'
@@ -2539,10 +2544,10 @@ async function recordCriticVerdictToLedger({
         ...(validatedEscalation ? { escalationMeta: validatedEscalation } : {}),
       } : {}),
       ...(isSameOrder ? {
-        verificationStatus: effectiveVerdict,
+        ...(updateLifecycle ? { verificationStatus: effectiveVerdict } : {}),
         verifiedAt: nowIso,
         verificationEvidence: evidenceText.slice(0, 600),
-        ...(effectiveVerdict === 'escalated' ? {
+        ...(updateLifecycle && effectiveVerdict === 'escalated' ? {
           escalationTier: HUMAN_TIER,
           pendingHumanApproval: true,
           verificationAlertPending: true,
@@ -2670,7 +2675,7 @@ async function recordCriticVerdictToLedger({
         patch: {
           verificationAttempts: res.rootState.cumulativeRejections,
           boundedPivot: res.rootState.boundedPivot,
-          verificationStatus: effectiveVerdict,
+          ...(!isRetiredWorkOrder(childLatest) ? { verificationStatus: effectiveVerdict } : {}),
           verifiedAt: nowIso,
           verificationEvidence: evidenceText.slice(0, 600),
           ...(effectiveVerdict === 'escalated' ? {
@@ -3089,6 +3094,12 @@ async function recordExplicitL3Approval({
   };
 
   const mutated = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
+    if (latest.mergeState?.provider === 'ado' && latest.mergeState.status === 'awaiting_l3_approval') {
+      return { abort: true, result: {
+        ok: false, status: 409, code: 'ADO_DECISION_INBOX_REQUIRED',
+        error: 'Approve the exact reviewed Azure DevOps PR head through the Decision Inbox.',
+      } };
+    }
     const state = ensureBlockedAsWorkState(latest, lineage.root, room);
     const nextState = {
       ...state,
@@ -3249,10 +3260,8 @@ async function inheritBlockedAsWorkContinuation({
   if (lineage.repo && targetRepo !== lineage.repo) {
     return { ok: false, status: 409, code: 'CONTINUATION_REPO_MISMATCH', error: `Target repository "${targetRepo}" does not match original "${lineage.repo}".` };
   }
-  const targetCriteriaDigest = computeCriteriaDigest(targetOrder.acceptanceCriteria);
-  if (lineage.criteriaDigest && targetCriteriaDigest !== lineage.criteriaDigest) {
-    return { ok: false, status: 409, code: 'CONTINUATION_DOD_MISMATCH', error: 'Target work order DoD does not match original work order acceptanceCriteria.' };
-  }
+  const dodMismatch = { ok: false, status: 409, code: 'CONTINUATION_DOD_MISMATCH', error: 'Target work order must retain all inherited DoD criteria.' };
+  if (!retainsAcceptanceCriteria(sourceOrder.acceptanceCriteria, targetOrder.acceptanceCriteria)) return dodMismatch;
   const sourceMode = resolveWorkOrderExecutionMode(lineage.root);
   const targetMode = resolveWorkOrderExecutionMode(targetOrder);
   if (isExecutionModeEscalation(targetMode, sourceMode)) {
@@ -3299,6 +3308,9 @@ async function inheritBlockedAsWorkContinuation({
     if (hasConflictingTargetLineage(latest)) {
       return { abort: true, result: { ok: false, status: 409, code: 'CONTINUATION_CONFLICTING_LINEAGE', error: 'Target work order concurrently joined a different lineage.' } };
     }
+    if (!retainsAcceptanceCriteria(sourceOrder.acceptanceCriteria, latest.acceptanceCriteria)) {
+      return { abort: true, result: dodMismatch };
+    }
     const inheritedL3Risk = String(lineage.root.riskTier || '').toUpperCase() === 'L3'
       || String(sourceOrder.riskTier || '').toUpperCase() === 'L3'
       || String(latest.riskTier || '').toUpperCase() === 'L3';
@@ -3323,7 +3335,7 @@ async function inheritBlockedAsWorkContinuation({
         roomId: targetRoomId,
         workOrderId: targetWorkOrderId,
         repo: lineage.repo,
-        criteriaDigest: lineage.criteriaDigest,
+        criteriaDigest: computeCriteriaDigest(latest.acceptanceCriteria),
         executionMode: targetMode,
         ...(sourceHeadSha ? { boundHeadSha: sourceHeadSha } : {}),
       },

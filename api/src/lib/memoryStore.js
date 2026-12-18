@@ -1,30 +1,49 @@
 'use strict';
 
+const { sanitizeAgentLabels } = require('./agentOperations');
+
+const { closedHumanBoundaryPatch } = require('./humanBoundaryGate');
 const crypto = require('node:crypto');
-const { sanitizeId } = require('./protocol');
+const { PROJECT_COORDINATOR_ROLE, sanitizeId } = require('./protocol');
+const { validateProjectId } = require('./projects');
+const { projectPartition, sortProjects, validateWrite, assertUnchanged } = require('./projectStorage');
 const { sanitizeAzureConfig } = require('./azureAuth');
 const azureOperations = require('./azureOperations');
 const { sanitizeGithubConfig } = require('./githubAuth');
 const githubOperations = require('./githubOperations');
 const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
-const { normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostCapacity');
+const { normalizeHostCapacity, normalizeStoredHostTelemetry, fleetHeartbeatEvidence } = require('./hostCapacity');
+const { nextCopilotAuth } = require('./hostCopilotAuth');
+const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
 const { compareMessages } = require('./messageTableIndex');
 const { toolTelemetryProjection } = require('./toolTelemetry');
+const { queuedClaimHostIds, claimFence } = require('./workOrderClaim');
 const {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
-  invalidateWakeCheckpoint, pendingLeaseCompare, omitLegacyHostLimits, superMasterMemoryPartition,
-  MAX_ATTACHMENT_BYTES, messagePage, contextPressurePatch, sanitizeRecoveryMeta, messageExecutionMeta,
+  invalidateWakeCheckpoint, pendingLeaseCompare, omitLegacyHostLimits, readHostCordon, nextHostCordon, updateHostLag, superMasterMemoryPartition,
+  MAX_ATTACHMENT_BYTES, messagePage, contextPressurePatch, messageResetMeta, sanitizeRecoveryMeta, messageExecutionMeta,
   sanitizeRelativePath, validateAttachmentMetadata, validateAttachmentBuffer, hashKey,
   SUPER_MASTER_RUN_CAS_ATTEMPTS, nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance,
-  fitHostRecordToBudget, sanitizeHiddenWorkspaces, sanitizeAgentLabels, normalizeReplyToMeta,
+  fitHostRecordToBudget, sanitizeHiddenWorkspaces, normalizeReplyToMeta, normalizeCompactMeta,
   rolloverSuperMasterSession, buildStoredHandover, INTERNAL_SUPER_MASTER_ROLES,
-  watchBatchProperties, currentExecutor, sweepMemoryPage, observeCommittedOperations,
+  watchBatchProperties, planRoomBatchSweepClaim, currentExecutor, sweepMemoryPage, observeCommittedOperations,
 } = require('./storeShared');
 
 class MemoryStore {
   #messageToolTelemetry = new WeakMap();
+  #brandingSettings = null;
+
+  async getBrandingSettings() {
+    return structuredClone(this.#brandingSettings);
+  }
+
+  async saveBrandingSettings(expectedEtag, value) {
+    if (this.#brandingSettings?.etag !== expectedEtag) return false;
+    this.#brandingSettings = { etag: (expectedEtag || 0) + 1, value: structuredClone(value) };
+    return true;
+  }
 
   async getWatchBatchSet(sessionId) {
     return structuredClone(this.watchBatchSets?.get(sessionId) || { batches: [], etag: undefined });
@@ -65,15 +84,23 @@ class MemoryStore {
     return true;
   }
 
-  async claimRoomBatchSweep(nowMs, leaseUntil) {
-    if (this.roomBatchSweepNotBefore > nowMs) return false;
+  async claimRoomBatchSweep(nowMs, leaseUntil, { baseRetryOnly = false } = {}) {
+    const claim = planRoomBatchSweepClaim(this.roomBatchSweepCursor ?? null, nowMs, {
+      notBefore: this.roomBatchSweepNotBefore, retryReady: this.roomBatchRetryReady,
+      nextScanAt: this.roomBatchNextScanAt, baseRetryOnly,
+    });
+    if (!claim) return false;
     this.roomBatchSweepNotBefore = leaseUntil;
-    return { cursor: structuredClone(this.roomBatchSweepCursor ?? null) };
+    this.roomBatchRetryReady = false;
+    this.roomBatchNextScanAt = claim.nextScanAt;
+    return structuredClone(claim);
   }
 
   async finishRoomBatchSweep(leaseUntil, nextAt, cursor = null) {
     if (this.roomBatchSweepNotBefore !== leaseUntil) return false;
     this.roomBatchSweepNotBefore = nextAt;
+    this.roomBatchRetryReady = Boolean(cursor?.baseRetries?.length);
+    this.roomBatchNextScanAt = undefined;
     this.roomBatchSweepCursor = structuredClone(cursor);
     return true;
   }
@@ -155,6 +182,11 @@ class MemoryStore {
     this.superMasterAskScopes = new Map();
     this.superMasterPolicies = new Map();
     this.superMasterMemory = new Map();
+    this.hubMemoryProposals = new Map();
+    this.hubMemoryProposalReceipts = new Map();
+    this.hubMemoryGuards = new Map();
+    this.hubMemoryTurns = new Map();
+    this.projects = new Map();
     this.azureConfigs = new Map();
     this.azureOperations = new Map();
     this.githubConfigs = new Map();
@@ -175,18 +207,32 @@ class MemoryStore {
     this._ledgerRevision += 1;
   }
 
-  async upsertHost(host) {
+  async upsertHost(host, { onCommitted, isUpdateAvailable, authOnly = false, authObservedAtMs = Date.now() } = {}) {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
     const existing = this.hosts.get(host.hostId) || {};
+    const adapterType = host.adapterType || existing.adapterType;
+    const auth = adapterType === 'copilot-cli' ? nextCopilotAuth(existing, host.copilotAuthStatus, authObservedAtMs) : null;
+    if (authOnly) {
+      if (!auth || !existing.hostId) return null;
+      const record = { ...existing, ...auth };
+      this.hosts.set(host.hostId, record);
+      return record;
+    }
     const askRuntimeFenceAt = nextAskRuntimeFence(host, existing, nowMs);
     if (askRuntimeFenceAt === null) return null;
-    const merged = {
+    const { cordoned, cordonedAt, cordonedReason, ...merged } = {
       ...existing,
       ...host,
+      copilotAuthStatus: adapterType === 'copilot-cli' ? existing.copilotAuthStatus : undefined,
+      copilotAuthObservedAt: adapterType === 'copilot-cli' ? existing.copilotAuthObservedAt : undefined,
+      copilotAuthFailedAt: adapterType === 'copilot-cli' ? existing.copilotAuthFailedAt : undefined,
+      ...auth,
       ...normalizeHostCapacity(host),
+      ...fleetHeartbeatEvidence(host, existing),
       ...normalizeStoredHostTelemetry(host),
       activeTurnIds: host.activeTurnIds ?? null,
+      turnInventory: nextTurnInventory(host, existing, nowMs),
       turnActivity: host.turnActivity ?? null,
       ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
       workspaceTree: Array.isArray(host.workspaceTree)
@@ -201,13 +247,25 @@ class MemoryStore {
       updatedAt: now,
       lastSeenAt: now,
     };
-    const record = fitHostRecordToBudget(omitLegacyHostLimits(merged));
+    updateHostLag(merged, existing, isUpdateAvailable);
+    const record = { ...fitHostRecordToBudget(omitLegacyHostLimits(merged)), ...readHostCordon(existing) };
     this.hosts.set(host.hostId, record);
+    onCommitted?.(existing.hostId ? existing : null);
     return record;
   }
 
   async getHost(hostId) {
     return this.hosts.get(sanitizeId(hostId)) || null;
+  }
+
+  async setHostCordon(hostId, cordoned, reason, { nowMs = Date.now(), onCommitted } = {}) {
+    const id = sanitizeId(hostId);
+    const host = this.hosts.get(id);
+    if (!host) return null;
+    const state = nextHostCordon(host, cordoned, reason, nowMs);
+    this.hosts.set(id, { ...host, ...state });
+    if ((host.cordoned === true) !== state.cordoned) onCommitted?.(host.cordoned === true);
+    return state;
   }
 
   async listHosts() {
@@ -288,7 +346,7 @@ class MemoryStore {
       if (current) {
         const cmp = pendingLeaseCompare(current, fence);
         if (current.ackedAt && !canReclaimUnsentTurn(current, fence)) {
-          return reportAcknowledged && cmp === 0 ? { acknowledged: true } : null;
+          return reportAcknowledged && cmp === 0 && !current.retiredUnsent ? { acknowledged: true } : null;
         }
         if (cmp > 0) return null;
         if (cmp === 0 && Date.parse(current.expiresAt) > now) return structuredClone(current);
@@ -383,6 +441,7 @@ class MemoryStore {
     maxHops = 5,
     maxParallelWorkers = 5,
     projectRepo = null,
+    projectId = '',
     toolkits = null,
     workspaceKey,
     workspaceId = '',
@@ -463,6 +522,8 @@ class MemoryStore {
         ...(projectRepo && typeof projectRepo === 'object' ? { projectRepo } : {}),
         ...(Array.isArray(toolkits) && toolkits.length > 0 ? { toolkits } : {}),
       } : {}),
+      ...(!isRoom && !superMaster && sessionRole === PROJECT_COORDINATOR_ROLE
+        ? { sessionRole, projectId, projectRepo, ...(previousSessionId ? { previousSessionId: sanitizeId(previousSessionId) } : {}) } : {}),
       workspaceKey: workspaceKey || memberId,
       workspaceId: String(workspaceId || '').slice(0, 80),
       workspaceTitle: String(workspaceTitle || '').slice(0, 60),
@@ -506,7 +567,7 @@ class MemoryStore {
     return filtered.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false, githubStatusLease } = {}) {
+  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false, githubStatusLease, hubMemory = false } = {}) {
     if (!this._sessionVersions) this._sessionVersions = new Map();
     const id = sanitizeId(sessionId);
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
@@ -514,11 +575,12 @@ class MemoryStore {
       if (!existing) return { session: null, result: null };
       const ver = this._sessionVersions.get(id) || 0;
       const snapshot = JSON.parse(JSON.stringify(existing));
-      const outcome = await mutator(snapshot);
+      const memoryTurns = this.hubMemoryTurns.get(id) || {};
+      const outcome = await mutator(snapshot, hubMemory ? structuredClone(memoryTurns) : undefined);
       if (!outcome || outcome.abort) {
         return { session: existing, result: outcome ? outcome.result : null };
       }
-      if ((this._sessionVersions.get(id) || 0) !== ver) {
+      if (this.sessions.get(id) !== existing || (this._sessionVersions.get(id) || 0) !== ver) {
         continue;
       }
       if (githubStatusLease && !githubOperations.ownsStatusLease(this.githubStatus.get(githubStatusLease.rowKey), githubStatusLease)) {
@@ -527,6 +589,9 @@ class MemoryStore {
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
       const updated = { ...existing, ...patch, updatedAt: preserveUpdatedAt ? existing.updatedAt : new Date().toISOString() };
       this.sessions.set(id, updated);
+      if (outcome.memoryTurns || Object.keys(memoryTurns).length) {
+        this.hubMemoryTurns.set(id, require('./hubMemory').pruneMemoryTurns(outcome.memoryTurns || memoryTurns, updated));
+      }
       this._sessionVersions.set(id, ver + 1);
       return { session: updated, result: outcome.result !== undefined ? outcome.result : null };
     }
@@ -546,6 +611,7 @@ class MemoryStore {
   async deleteSession(sessionId) {
     const id = sanitizeId(sessionId);
     const existed = this.sessions.delete(id);
+    this.hubMemoryTurns.delete(id);
     this.messages.delete(id);
     this.workOrders.delete(id);
     for (const { outboxId } of await this.listQueueOutboxes(id)) await this.deleteQueueOutbox(id, outboxId);
@@ -557,7 +623,7 @@ class MemoryStore {
     const id = JSON.stringify([roomId, lease.key]);
     const record = this.workOrderDispatches.get(id);
     if (!currentExecutor(record, orderId, lease)) return false;
-    this.workOrderDispatches.set(id, { ...record, committed: !lease.temporary });
+    this.workOrderDispatches.set(id, { ...record, committed: !lease.temporary && !lease.release });
     return true;
   }
 
@@ -598,6 +664,26 @@ class MemoryStore {
     const roomMap = this.workOrders.get(rid);
     const rec = roomMap ? roomMap.get(wid) : null;
     return rec ? JSON.parse(JSON.stringify(rec)) : null;
+  }
+
+  async listQueuedClaimRefs(hostId, limit, { abortSignal } = {}) {
+    abortSignal?.throwIfAborted();
+    return [...this.workOrders.values()].flatMap((orders) => [...orders.values()])
+      .filter((order) => queuedClaimHostIds(order).includes(hostId))
+      .sort((a, b) => a.roomId.localeCompare(b.roomId) || a.workOrderId.localeCompare(b.workOrderId))
+      .slice(0, limit).map(({ roomId, workOrderId, createdBy }) => ({ roomId, workOrderId, memberId: createdBy?.memberId || '' }));
+  }
+
+  async listClaimFences({ abortSignal } = {}) {
+    const fences = [];
+    for (const orders of this.workOrders.values()) {
+      for (const order of orders.values()) {
+        abortSignal?.throwIfAborted();
+        const fence = claimFence(order);
+        if (fence) fences.push(fence);
+      }
+    }
+    return fences;
   }
 
   async listWorkOrders(roomId, limit = 50, { includeAll = false, sweepAfterId, abortSignal, projection = 'full' } = {}) {
@@ -766,12 +852,73 @@ class MemoryStore {
     return structuredClone(items);
   }
 
+  async listHubMemoryProposals(memberId) {
+    return structuredClone(this.hubMemoryProposals.get(superMasterMemoryPartition(memberId)) || []);
+  }
+
+  async getHubMemory(memberId, memoryId) {
+    const items = this.superMasterMemory.get(superMasterMemoryPartition(memberId)) || [];
+    return structuredClone(items.find((item) => item.id === memoryId) || null);
+  }
+
+  async listProjects(memberId) {
+    return structuredClone(sortProjects([...(this.projects.get(projectPartition(memberId))?.values() || [])]));
+  }
+
+  async getProject(memberId, projectId) {
+    const partition = this.projects.get(projectPartition(memberId));
+    return structuredClone(partition?.get(validateProjectId(projectId)) || null);
+  }
+
+  async saveProject(memberId, project, options) {
+    const key = projectPartition(memberId);
+    const partition = this.projects.get(key) || new Map();
+    validateWrite(memberId, project, [...partition.values()], options);
+    partition.set(project.projectId, structuredClone(project));
+    this.projects.set(key, partition);
+    return structuredClone(project);
+  }
+
+  async deleteProject(memberId, projectId, { expected } = {}) {
+    const partition = this.projects.get(projectPartition(memberId));
+    const id = validateProjectId(projectId);
+    assertUnchanged(partition?.get(id) || null, expected);
+    return partition?.delete(id) ?? false;
+  }
+
   async mutateSuperMasterMemory(memberId, mutator) {
+    return this._mutateMemoryPartition(memberId, (items) => {
+      const next = mutator(items);
+      return { items: Array.isArray(next) ? next : [next], result: Array.isArray(next) ? next[0] : next };
+    });
+  }
+
+  async mutateHubMemoryProposals(memberId, runId, mutator) {
+    return this._mutateMemoryPartition(memberId, mutator, { proposals: true, runId });
+  }
+
+  async _mutateMemoryPartition(memberId, mutator, { proposals = false, runId } = {}) {
     const partition = superMasterMemoryPartition(memberId);
-    const items = this.superMasterMemory.get(partition) || [];
-    const next = mutator(structuredClone(items));
-    this.superMasterMemory.set(partition, [...items.filter((item) => item.id !== next.id), structuredClone(next)]);
-    return structuredClone(next);
+    const receiptKey = `${partition}:${runId}`;
+    const merge = (table, previous, writes) => {
+      if (!writes?.length) return;
+      const changed = new Set(writes.map((item) => item.id));
+      table.set(partition, [...previous.filter((item) => !changed.has(item.id)), ...structuredClone(writes)]);
+    };
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const revision = this.hubMemoryGuards.get(partition);
+      const items = this.superMasterMemory.get(partition) || [];
+      const queue = proposals ? this.hubMemoryProposals.get(partition) || [] : [];
+      const next = proposals ? await mutator(structuredClone(items), structuredClone(queue),
+        structuredClone(this.hubMemoryProposalReceipts.get(receiptKey))) : mutator(structuredClone(items));
+      if (this.hubMemoryGuards.get(partition) !== revision) continue;
+      merge(this.superMasterMemory, items, next.items);
+      merge(this.hubMemoryProposals, queue, next.proposals);
+      if (next.receipt) this.hubMemoryProposalReceipts.set(receiptKey, structuredClone(next.receipt));
+      if (next.items?.length || next.proposals?.length || next.receipt) this.hubMemoryGuards.set(partition, (revision || 0) + 1);
+      return structuredClone(next.result);
+    }
+    throw new Error('Concurrent memory update conflict exceeded retries.');
   }
 
   async getAzureConfig(memberId) {
@@ -799,9 +946,10 @@ class MemoryStore {
     return changes === null ? sanitizeGithubConfig(current) : this.saveGithubConfig(mid, { ...current, ...changes });
   }
 
-  createGithubOperation(record) { return githubOperations.createGithubOperation(this, record); }
+  createGithubOperation(...args) { return githubOperations.createGithubOperation(this, ...args); }
   getGithubOperation(id) { return githubOperations.getGithubOperation(this, id); }
-  getActiveGithubOperation(hostId, profileId) { return githubOperations.getActiveGithubOperation(this, hostId, profileId); }
+  getActiveGithubOperation(...args) { return githubOperations.getActiveGithubOperation(this, ...args); }
+  listGithubMachineOperations(ids) { return githubOperations.listGithubMachineOperations(this, ids); }
   updateGithubOperation(id, mutate) { return githubOperations.updateGithubOperation(this, id, mutate); }
   getGithubStatusRevision(...args) { return githubOperations.getGithubStatusRevision(this, ...args); }
   claimGithubStatus(...args) { return githubOperations.claimGithubStatus(this, ...args); }
@@ -908,6 +1056,7 @@ class MemoryStore {
       if (!outcome || outcome.abort) {
         return { workOrder: JSON.parse(JSON.stringify(existing)), result: outcome ? outcome.result : null };
       }
+      if (outcome.maintenance && guard) return { workOrder: snapshot, result: null };
       if (guard) await invalidateWakeCheckpoint(this, guard, outcome.checkpointGuard);
       if ((this._workOrderVersions.get(key) || 0) !== ver) {
         continue;
@@ -918,8 +1067,10 @@ class MemoryStore {
         return { workOrder: snapshot, result: outcome.result };
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
-      const updated = { ...existing, ...patch, updatedAt: new Date().toISOString() };
-      if (executor && !this._commitExecutor(rid, wid, executor)) {
+      const updated = { ...existing, ...patch, updatedAt: outcome.maintenance ? existing.updatedAt : new Date().toISOString() };
+      Object.assign(updated, closedHumanBoundaryPatch(updated));
+      const claim = outcome.releaseExecutor ? { ...outcome.releaseExecutor, release: true } : executor;
+      if (claim && !this._commitExecutor(rid, wid, claim)) {
         return { workOrder: structuredClone(existing), result: { staleExecutor: true } };
       }
       roomMap.set(wid, JSON.parse(JSON.stringify(updated)));
@@ -946,6 +1097,7 @@ class MemoryStore {
     const sessionSeq = Number.isInteger(existingSession && existingSession.messageSeq) ? existingSession.messageSeq : 0;
     const seq = existingSeq || explicitSeq || (Math.max(maxListSeq, sessionSeq, list.length) + 1);
     const replyToMeta = normalizeReplyToMeta(message.replyToMeta);
+    const compactMeta = normalizeCompactMeta(message.compactMeta);
     const entry = {
       messageId,
       seq,
@@ -972,7 +1124,8 @@ class MemoryStore {
       ...(message.executionError ? { executionError: String(message.executionError).slice(0, 400) } : {}),
       ...(message.dispatchMeta && typeof message.dispatchMeta === 'object' ? { dispatchMeta: message.dispatchMeta } : {}),
       ...(message.superMasterRun && typeof message.superMasterRun === 'object' ? { superMasterRun: message.superMasterRun } : {}),
-      ...(message.compactMeta ? { compactMeta: { runnerEpoch: message.compactMeta.runnerEpoch } } : {}),
+      ...(compactMeta ? { compactMeta } : {}),
+      ...messageResetMeta(message),
       ...(message.fromSessionId ? { fromSessionId: sanitizeId(message.fromSessionId) } : {}),
       ...(message.fromSessionTitle ? { fromSessionTitle: String(message.fromSessionTitle).slice(0, 80) } : {}),
       ...(message.fromHostId ? { fromHostId: sanitizeId(message.fromHostId) } : {}),
@@ -1389,7 +1542,7 @@ class MemoryStore {
       updatedAt: now,
       tokenRotatedAt: tokenHash ? now : ((prev && prev.tokenRotatedAt) || now),
       roles: sanitizeAgentLabels(roles === undefined ? prev && prev.roles : roles),
-      mutedDefects: sanitizeAgentLabels(mutedDefects === undefined ? prev && prev.mutedDefects : mutedDefects),
+      mutedDefects: sanitizeAgentLabels(mutedDefects === undefined ? prev && prev.mutedDefects : mutedDefects, 'mutedDefects'),
     };
     this.agentNodes.set(id, record);
     this._bumpLedgerRevision();
@@ -1399,6 +1552,18 @@ class MemoryStore {
   async getAgentNode(agentId) {
     const rec = this.agentNodes.get(sanitizeId(agentId));
     return rec ? { ...rec } : null;
+  }
+
+  async mutateAgentMutedDefects(agentId, mutate) {
+    const node = this.agentNodes.get(agentId);
+    if (!node) return null;
+    const current = node.mutedDefects || [];
+    const mutedDefects = mutate(current);
+    if (mutedDefects !== current) {
+      this.agentNodes.set(agentId, { ...node, mutedDefects, updatedAt: new Date().toISOString() });
+      this._bumpLedgerRevision();
+    }
+    return mutedDefects;
   }
 
   async listAgentNodes() {

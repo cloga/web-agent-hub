@@ -19,6 +19,7 @@ const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
 const {
   VERIFICATION_STRATEGIES,
   isHostUnifiedPremergeCapable,
+  isReadOnlyWorkOrder,
   isReviewWorkOrder,
   isUnifiedPremergeOrder,
   isDeterministicDeliveryOrder,
@@ -34,10 +35,14 @@ const {
   extractStructuredBlockingFindings,
   evaluateTrustedCriticEvidenceReuse,
   isEligibleIsolatedBottleneckBlockedDelivery,
+  isWorkOrderDeliveryInFlight,
 } = require('./criticAcceptance');
-const { WORK_ORDER_BLOCKED_RE, boundOperationCandidate, sameOperationBinding } = require('./workOrderDeliveryEvidence');
-const { roomSweepSignal, withRoomSweepCleanup } = require('./roomSweepDeadline');
+const { WORK_ORDER_BLOCKED_RE, boundOperationCandidate, sameOperationBinding, isAdoPrEvidence, normalizeAdoPr } = require('./workOrderDeliveryEvidence');
+const { adoRepoRequiresApproval, workOrderGitProvider } = require('./workOrderGitProvider');
+const { hasAuthenticatedAdoMcp, validateAdoReview } = require('./adoPremerge');
+const { roomSweepRemainingMs, roomSweepSignal, withRoomSweepCleanup } = require('./roomSweepDeadline');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
+const { hasPendingVerificationBaseRetry, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
 const { parseLiveE2e, mergedReleaseFields } = require('./liveE2e');
 const { normalizeRepo } = require('./githubAuth');
 const { createGitHubIssueReader, PREMERGE_REQUIRED_CHECKS } = require('./githubIssueEvidence');
@@ -54,6 +59,9 @@ const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
 const MERGE_LEASE_MS = 120 * 1000;
 const MAX_AUTO_SYNCS = 1;
 const MAX_BASE_RETRIES = 2;
+const MAX_BASE_READ_ATTEMPTS = 5;
+const GITHUB_VERIFICATION_READ_MS = 8_500;
+const MIN_BASE_RETRY_READ_MS = 4_000;
 const SYNC_CI_WINDOW_MS = 30 * 60_000;
 const MAX_MERGE_HOSTS = 3;
 // These shared-adapter results are emitted only before invoking `gh pr merge`.
@@ -69,6 +77,23 @@ function normalizeFullSha(value) {
 function normalizePrReadyEvidence(workOrder) {
   const structured = structuredDeliveryEvidence(workOrder);
   if (!structured) return null;
+  const target = workOrderGitProvider(workOrder);
+  if (target.provider === 'ado') {
+    const binding = normalizeAdoPr(structured, target.repo);
+    if (!binding || (structured.state || structured.status) !== 'pr_ready'
+      || (structured.state != null && structured.state !== 'pr_ready')
+      || (structured.status != null && structured.status !== 'pr_ready')) return null;
+    const riskTier = String(structured.riskTier || '').toUpperCase();
+    if (!RISK_TIERS.has(riskTier)) return null;
+    const requiresHumanApproval = adoRepoRequiresApproval(target.repo) || riskTier === 'L3' || structured.requiresHumanApproval === true;
+    return {
+      ...binding, state: 'pr_ready', boundRepo: target.repo, repoFromUrl: binding.repo, prNumberFromUrl: binding.prNumber,
+      prUrlValid: true, riskTier: requiresHumanApproval ? 'L3' : riskTier, requiresHumanApproval,
+      requiredChecks: Array.isArray(structured.requiredChecks) ? structured.requiredChecks : [],
+      ...(Object.hasOwn(structured, 'live_e2e') ? { live_e2e: parseLiveE2e(structured) } : {}),
+    };
+  }
+  if (isAdoPrEvidence(structured)) return null;
   const prNumberRaw = Number(structured.prNumber);
   const prNumber = Number.isSafeInteger(prNumberRaw) && prNumberRaw > 0 ? prNumberRaw : 0;
   const prUrl = String(structured.prUrl || '').trim();
@@ -99,13 +124,19 @@ function normalizePrReadyEvidence(workOrder) {
 function boundPrCandidate(workOrder) {
   const candidate = isUnifiedPremergeOrder(workOrder) && normalizePrReadyEvidence(workOrder);
   if (!candidate || candidate.state !== 'pr_ready' || !candidate.boundRepo || candidate.repo !== candidate.boundRepo
-    || normalizeRepo(candidate.repoFromUrl) !== candidate.boundRepo || !candidate.prNumber
+    || !matchesPrUrlRepo(candidate) || !candidate.prNumber
     || candidate.prNumber !== candidate.prNumberFromUrl || !candidate.headSha) return null;
   return candidate;
 }
 
+function matchesPrUrlRepo(candidate) {
+  const urlRepo = candidate.provider === 'ado' ? candidate.repoFromUrl : normalizeRepo(candidate.repoFromUrl);
+  return urlRepo === candidate.boundRepo;
+}
+
 function samePrBinding(left, right) {
-  return Boolean(left && right && left.repo === right.repo && left.prNumber === right.prNumber && left.headSha === right.headSha);
+  return Boolean(left && right && (left.provider || 'github') === (right.provider || 'github')
+    && left.repo === right.repo && left.prNumber === right.prNumber && left.headSha === right.headSha);
 }
 
 function hasPassingGitHubChecks(verification) {
@@ -118,6 +149,17 @@ function hasPassingGitHubChecks(verification) {
 function verifiedPremergePr(workOrder) {
   const precheck = workOrder.verificationPrecheck;
   let candidate = boundPrCandidate(workOrder);
+  if (candidate?.provider === 'ado') {
+    if (!precheck?.passed || precheck.inFlight
+      || precheck.deliveryKey !== `${Number(workOrder.batchAttempt || 1)}:${deliveryAppends(workOrder.appends).length}`
+      || !samePrBinding(candidate, precheck.prReady) || !normalizeAdoPr(precheck.prReady, candidate.repo)
+      || candidate.riskTier !== precheck.prReady.riskTier || candidate.live_e2e === null
+      || candidate.requiresHumanApproval !== precheck.prReady.requiresHumanApproval
+      || normalizeFullSha(workOrder.headSha || precheck.headSha) !== candidate.headSha
+      || candidate.live_e2e?.track !== precheck.prReady.live_e2e?.track || candidate.live_e2e?.track === 'exempt'
+      || !validateAdoReview(candidate, precheck.adoVerification, adoBaselineRef(workOrder))) return null;
+    return precheck.prReady;
+  }
   const sync = precheck?.tier1BranchSync;
   if (sync && candidate && candidate.headSha === sync.originalReviewedHeadSha
     && candidate.riskTier !== 'L3' && !candidate.requiresHumanApproval && !workOrder.verificationScopeRequiresApproval) {
@@ -132,6 +174,17 @@ function verifiedPremergePr(workOrder) {
     || (candidate.live_e2e?.track === 'exempt' && precheck.githubVerification.docsTestsOnly !== true)
     || !hasPassingGitHubChecks(precheck.githubVerification)) return null;
   return precheck.prReady;
+}
+
+function adoBaselineRef(order) {
+  return order.configSnapshot?.baselineRef || order.configSnapshot?.projectRepo?.ref || order.projectRepo?.ref;
+}
+
+function bindAdoVerification(order, receipt) {
+  const adoVerification = validateAdoReview(boundPrCandidate(order), receipt, adoBaselineRef(order));
+  if (!adoVerification) return null;
+  const precheck = { ...order.verificationPrecheck, adoVerification };
+  return verifiedPremergePr({ ...order, verificationPrecheck: precheck }) ? precheck : null;
 }
 
 function evaluatePremergeFindings({ findings = null, evidence = '' } = {}) {
@@ -173,7 +226,7 @@ const VERIFIER_BOUNDARY_NOTE = [
   'Verifier classification: [WORK_ORDER_BLOCKED] for internal row capacity or lock contention alone is internal_design_bottleneck, not a human blocker. Independently inspect the prior two Critic repair attempts and persisted pivot history, propose a concrete alternative internal architecture and return rejected with the complete evidence markers; never directly escalate this case before its eligible bounded pivot.',
 ].join('\n');
 
-function buildVerifierSystemPrompt(policy = null, memoryBlock = '', { verificationStrategy = VERIFICATION_STRATEGIES.LEGACY_DUAL } = {}) {
+function buildVerifierSystemPrompt(policy = null, memoryBlock = '', { verificationStrategy = VERIFICATION_STRATEGIES.LEGACY_DUAL, ado = false } = {}) {
   const normPolicy = normalizeSuperMasterPolicy({ ...(policy || {}), localEditPolicy: 'orchestrate_only', verificationMode: 'strict' });
   const lines = [
     '[Super Master Isolated Verifier — Strict Readonly Acceptance]',
@@ -184,7 +237,9 @@ function buildVerifierSystemPrompt(policy = null, memoryBlock = '', { verificati
     '2. Record complete, self-contained evidence via verify_task before ending. Rejected work returns for rework automatically; do not append it twice. Verified/rejected stay silent in parent chat; only verified human boundaries escalate to the Decision Inbox.',
     '3. Judge claims independently on evidence: if delivery claims completion without verifiable proof, reject with specific gaps.',
     ...(verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE ? [
-      '4. Unified Pre-Merge Single Review (hub_unified_premerge): perform ONE independent readonly Critic + DoD review on the PR head SHA within task scope before merge. Never merge yourself. On verified PASS, the Hub triggers deterministic zero-LLM host merge or routes L3 to the Decision Inbox.',
+      ado
+        ? '4. Azure DevOps pre-merge: independently verify the full PR diff, exact-head policies and Azure Pipelines checks, and DoD using only read-only ADO tools. Never vote, complete, or enable autocomplete. The Decision Inbox handles required approval; PR completion is separate.'
+        : '4. Unified Pre-Merge Single Review (hub_unified_premerge): perform ONE independent readonly Critic + DoD review on the PR head SHA within task scope before merge. Never merge yourself. On verified PASS, the Hub triggers deterministic zero-LLM host merge or routes L3 to the Decision Inbox.',
     ] : []),
     `${verificationStrategy === VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE ? '5' : '4'}. Follow the P0/P1/P2 rubric in the verification task. P0/P1 block; never downgrade explicit requirements or gate failures. P2 is advisory, not proof of passing. Trusted Critic evidence only supports independent verification within the assigned scope; never auto-approve.`,
     '',
@@ -285,6 +340,22 @@ function anchoredReviewVerdict(workOrder, text, blockers) {
   return verdict;
 }
 
+function operationalDeliveryAnchors(order, text) {
+  if (isUnifiedPremergeOrder(order) || isDeterministicDeliveryOrder(order) || isReviewWorkOrder(order)) return [];
+  const scope = [order.prompt, ...(order.acceptanceCriteria || [])].join('\n');
+  const hostSubject = /\b(?:host[- ]ops|hosts?|workers?|process(?:es)?|heartbeats?)\b|宿主|进程|运维/i.test(scope);
+  const noCode = /\b(?:no[- ]code(?: changes)?|(?:do not|must not|never)\s+(?:modify|edit|change)\s+(?:git|code|files))\b|(?:禁止|不得|不要)修改(?:代码|Git)/gi;
+  const explicitlyNoCode = hostSubject && Boolean(scope.match(noCode));
+  const writeScope = /\b(?:implement|refactor|patch|fix)\b|\b(?:add|update|change|modify)\s+(?:the\s+)?(?:worker|adapter|host|code|source|repo|files?|tests?)\b|(?:实现|重构|修复|修改)(?:代码|适配器|源码)/i;
+  if (writeScope.test(scope.replace(noCode, ''))) return [];
+  const diagnostics = hostSubject
+    && /\b(?:host[- ]ops|diagnos\w*|inspect\w*|measure\w*|monitor\w*|metrics?|telemetry|health check)\b|运维|诊断|巡检|采样|指标/i.test(scope);
+  const explicitlyNoPr = /\b(?:no[- ](?:PRs?|pull requests?)|(?:do not|must not|never)\s+(?:open|create|submit)\s+(?:a\s+)?(?:PRs?|pull requests?))\b|(?:禁止|不得|不要)(?:创建|提交|开)\s*PR/i.test(scope);
+  const unboundOps = order.verificationFallbackReason === 'repo_out_of_scope' && !boundReviewRepo(order);
+  if (!unboundOps && !explicitlyNoCode && !(diagnostics && (isReadOnlyWorkOrder(order) || explicitlyNoPr))) return [];
+  return deliveryProse(text).match(/\b(?:PID\s*[:=#]?\s*[1-9]\d*\b|(?:CPU|RAM|memory)\s*[:=]?\s*\d+(?:\.\d+)?\s*%|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b)/gi) || [];
+}
+
 function runStage1DeterministicPrecheck(workOrder, {
   hostSnapshot = workOrder.verificationHostSnapshot || [], githubVerification = null, githubOperationVerification = null,
 } = {}) {
@@ -306,6 +377,8 @@ function runStage1DeterministicPrecheck(workOrder, {
       ...matches(/(?:[A-Za-z]:[\\/]|(?:[\w.-]+[\\/])+)[\w./\\-]+\.[A-Za-z0-9]+/g),
     ]),
   };
+  const operations = uniq(operationalDeliveryAnchors(workOrder, text));
+  if (operations.length) detectedAnchors.operations = operations;
   const blockers = [];
   const warnings = [];
   const reviewVerdict = anchoredReviewVerdict(workOrder, text, blockers);
@@ -325,12 +398,16 @@ function runStage1DeterministicPrecheck(workOrder, {
   const reportedChecks = Array.isArray(structured?.checkRuns) ? structured.checkRuns
     : (Array.isArray(structured?.checks) ? structured.checks : []);
   const unified = isUnifiedPremergeOrder(workOrder);
+  const ado = unified && workOrderGitProvider(workOrder).provider === 'ado';
   const prReady = unified ? normalizePrReadyEvidence(workOrder) : null;
   const boundCandidate = unified ? boundPrCandidate(workOrder) : null;
   const verifiedGitHub = samePrBinding(boundCandidate, githubVerification) ? githubVerification : null;
   const declaration = parseLiveE2e(structured);
   if (declaration === null || structured?.deliveryEvidenceError === 'invalid_live_e2e') {
     blockers.push('Delivery reports an error: invalid or conflicting live_e2e receipt.');
+  }
+  if (structured?.deliveryEvidenceError === 'invalid_ado_pr_ready' || (!ado && isAdoPrEvidence(structured))) {
+    blockers.push('Delivery reports an error: ADO PR evidence requires a valid, bound ADO repository.');
   }
   if (declaration?.track === 'exempt' && !(verifiedGitHub?.status === 'passed' && verifiedGitHub.docsTestsOnly === true)) {
     blockers.push('Delivery reports an error: live_e2e exempt requires independent verification of a complete docs/test-only PR diff.');
@@ -351,20 +428,21 @@ function runStage1DeterministicPrecheck(workOrder, {
   const unifiedPendingRequired = verifiedGitHub?.status === 'pending';
   if (unified) {
     if (!prReady) {
-      blockers.push('Unified pre-merge delivery requires structured pr_ready evidence.');
+      blockers.push(ado ? 'Azure DevOps delivery requires valid structured pr_ready evidence for the bound repository and full head SHA.'
+        : 'Unified pre-merge delivery requires structured pr_ready evidence.');
     } else {
       if (!prReady.prNumber) blockers.push('Unified pre-merge delivery is missing a valid prNumber.');
       if (!prReady.prUrlValid) blockers.push('Unified pre-merge delivery is missing a valid GitHub prUrl.');
       if (prReady.prNumber && prReady.prNumberFromUrl && prReady.prNumber !== prReady.prNumberFromUrl) {
         blockers.push(`PR number #${prReady.prNumber} does not match prUrl #${prReady.prNumberFromUrl}.`);
       }
-      if (!prReady.boundRepo || normalizeRepo(prReady.repoFromUrl) !== prReady.boundRepo || prReady.repo !== prReady.boundRepo) {
+      if (!prReady.boundRepo || !matchesPrUrlRepo(prReady) || prReady.repo !== prReady.boundRepo) {
         blockers.push('PR repository does not match the bound repository.');
       }
       if (prReady.state !== 'pr_ready') blockers.push('Unified pre-merge delivery requires the pr_ready state.');
       if (!prReady.headSha) blockers.push('Unified pre-merge delivery requires a full 40-character headSha.');
       if (!prReady.riskTier) blockers.push('Unified pre-merge delivery requires a valid riskTier (L1/L2/L3).');
-      if (!unifiedPendingRequired && !hasPassingGitHubChecks(verifiedGitHub)) {
+      if (!ado && !unifiedPendingRequired && !hasPassingGitHubChecks(verifiedGitHub)) {
         blockers.push(`Independent GitHub PR and CI check verification is required. ${verifiedGitHub?.reason || ''}`.trim());
       }
     }
@@ -421,7 +499,7 @@ function runStage1DeterministicPrecheck(workOrder, {
     else if (host.online !== true) warnings.push(`Execution host ${host.hostId || 'unknown'} heartbeat is unknown.`);
   }
   if (!snapshots.length) warnings.push('Execution heartbeat has not been supplied.');
-  if (!detectedAnchors.tests.length) warnings.push('No explicit passing test result in delivery; inspect recorded evidence.');
+  if (!detectedAnchors.tests.length && !operations.length) warnings.push('No explicit passing test result in delivery; inspect recorded evidence.');
   const structuredSha = normalizeFullSha(structured?.headSha || structured?.commitSha || '');
   const passed = !inFlight && blockers.length === 0;
   const nonTerminalOrderStatus = ['running', 'queued', 'retrying'].includes(workOrder.status);
@@ -440,7 +518,7 @@ function runStage1DeterministicPrecheck(workOrder, {
     diagnosticOnly: !passed && !hasHardGateBlocker,
     shortCircuitReason: !inFlight && blockers.length ? blockers.join(' ').slice(0, 800) : '',
     headSha: nonTerminalOrderStatus ? ''
-      : (structuredSha || text.match(/\b(?:head(?:sha)?|commit)\s*[:=]?\s*([a-f0-9]{40})\b/i)?.[1]
+      : ado ? boundCandidate?.headSha || '' : (structuredSha || text.match(/\b(?:head(?:sha)?|commit)\s*[:=]?\s*([a-f0-9]{40})\b/i)?.[1]
         || detectedAnchors.commits.find((sha) => sha.length === 40) || detectedAnchors.commits[0] || ''),
     ...(unified && prReady ? {
       prReady: {
@@ -452,7 +530,7 @@ function runStage1DeterministicPrecheck(workOrder, {
         headSha: prReady.headSha,
         riskTier: prReady.riskTier,
         requiresHumanApproval: prReady.requiresHumanApproval,
-        requiredChecks: PREMERGE_REQUIRED_CHECKS,
+        ...(ado ? { provider: 'ado', requiredChecks: prReady.requiredChecks } : { requiredChecks: PREMERGE_REQUIRED_CHECKS }),
       },
     } : {}),
     ...(hasPassingGitHubChecks(verifiedGitHub) ? { githubVerification: verifiedGitHub } : {}),
@@ -467,6 +545,12 @@ function findPriorCriticRejection(history) {
   return history.findLast((entry) => (
     isReviewedRejectionEntry(entry) && entry.isolatedVerifier === true && entry.stage1ShortCircuit !== true
   ));
+}
+
+function findLatestReviewedBase(history) {
+  return history.findLast((entry) => (
+    entry?.isolatedVerifier && entry.reviewedBase && entry.stage1ShortCircuit !== true
+  ))?.reviewedBase;
 }
 
 function incrementalReviewPair(workOrder, headSha, priorEntry) {
@@ -508,9 +592,12 @@ function delegatedReviewBase(workOrder, precheck = workOrder.verificationPrechec
     && binding.prNumber === reviewPrNumber(workOrder, precheck, repo) ? binding : null;
 }
 
+function samePrTargetRef(left, right) {
+  return Boolean(left?.repo && left.ref && left.repo === right?.repo && left.ref === right.ref);
+}
+
 function samePrScope(left, right) {
-  return Boolean(left && right && left.repo === right.repo && left.prNumber === right.prNumber
-    && left.ref === right.ref);
+  return samePrTargetRef(left, right) && left.prNumber === right.prNumber;
 }
 
 function samePrTarget(left, right) {
@@ -534,22 +621,22 @@ function tier1ReviewBase(reviewBase, observedBase, mergeBaseSha = reviewBase.mer
   };
 }
 
-async function checkLiveReviewBase(workOrder, { allowTier1Reuse = false } = {}) {
+async function checkLiveReviewBase(workOrder, { allowTier1Reuse = false, recordingVerdict = false } = {}) {
   const { reviewBase, headSha } = workOrder.verificationPrecheck || {};
   if (!normalizeFullSha(reviewBase?.mergeBaseSha)) return { status: 'unavailable' };
-  const reader = createGitHubIssueReader(reviewBase.repo, { signal: roomSweepSignal(AbortSignal.timeout(8500)) });
+  const reader = createGitHubIssueReader(reviewBase.repo, { signal: roomSweepSignal(AbortSignal.timeout(GITHUB_VERIFICATION_READ_MS)) });
   const unified = isUnifiedPremergeOrder(workOrder);
   const observed = await reader.readPullRequestBase(reviewBase.prNumber, headSha, unified
     ? { liveBaseRef: reviewBase.ref } : { allowMerged: true });
   if (observed.status !== 'confirmed') return observed;
   const sameTarget = samePrTarget(reviewBase, observed.base);
-  const scopeChanged = !samePrScope(reviewBase, observed.base);
-  const pr = allowTier1Reuse && !scopeChanged && unified && verifiedPremergePr(workOrder);
+  const prScopeChanged = !samePrScope(reviewBase, observed.base);
+  const pr = allowTier1Reuse && !prScopeChanged && unified && verifiedPremergePr(workOrder);
   const needsApproval = pr && mergeNeedsApproval(workOrder, pr);
   // A pre-existing BEHIND target needs a drift proof to reuse a recorded PASS for merge, not to record the verdict.
   if (sameTarget && (!pr || needsApproval || reviewBase.mergeBaseSha === observed.base.sha
     || !currentIsolatedPass(workOrder, headSha))) return observed;
-  if (pr && (!needsApproval || (workOrder.humanApprovedAt && workOrder.approvedHeadSha === headSha))) {
+  if (pr && (!needsApproval || recordingVerdict || (workOrder.humanApprovedAt && workOrder.approvedHeadSha === headSha))) {
     const driftBaseSha = sameTarget ? reviewBase.mergeBaseSha : reviewBase.sha;
     const proveDrift = (oldBaseSha) => reader.checkBaseDriftZeroOverlap({
       oldBaseSha, newBaseSha: observed.base.sha, prNumber: reviewBase.prNumber, baseRef: reviewBase.ref, headSha,
@@ -564,17 +651,19 @@ async function checkLiveReviewBase(workOrder, { allowTier1Reuse = false } = {}) 
     }
     if (drift.status === 'zero_overlap' && mergeBaseSha === reviewBase.mergeBaseSha) {
       const reusedReviewBase = tier1ReviewBase(reviewBase, observed.base);
-      if (!needsApproval && !workOrder.verificationPrecheck.tier1BranchSync) {
+      if (!recordingVerdict && !needsApproval && !workOrder.verificationPrecheck.tier1BranchSync) {
         const syncDrift = mergeBaseSha === driftBaseSha ? drift : await proveDrift(mergeBaseSha);
         if (syncDrift.status === 'zero_overlap') reusedReviewBase.branchSyncBaseSha = mergeBaseSha;
       }
       return { ...observed, reusedReviewBase };
     }
   }
-  return sameTarget ? observed : { status: 'changed', scopeChanged };
+  return sameTarget ? observed : {
+    status: 'changed', prScopeChanged, targetRetargeted: !samePrTargetRef(reviewBase, observed.base),
+  };
 }
 
-function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, reviewBase, reviewBaseDelegated } = {}) {
+function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, reviewBase, reviewBaseDelegated, requireFullDiff } = {}) {
   const history = Array.isArray(workOrder.verificationHistory) ? workOrder.verificationHistory : [];
   const priorIsolatedCount = history.filter((entry) => (
     entry && entry.isolatedVerifier === true && entry.stage1ShortCircuit !== true
@@ -584,9 +673,11 @@ function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, revi
     ? Number(workOrder.reviewMetrics.reviewRounds)
     : 0;
   const reviewRound = Math.max(priorIsolatedCount, priorMetricsRounds) + 1;
-  if (reviewBaseDelegated) return { mode: 'full', reviewRound, fallbackReason: reviewBaseDelegated.reason };
+  if (!requireFullDiff && reviewBaseDelegated) return { mode: 'full', reviewRound, fallbackReason: reviewBaseDelegated.reason };
   const priorEntry = findPriorCriticRejection(history);
-  if (workOrder.verificationBaseRetry?.forceFull) {
+  const prScopeChanged = reviewBase && [findLatestReviewedBase(history), priorEntry?.reviewedBase]
+    .some((base) => base && !samePrScope(base, reviewBase));
+  if (!requireFullDiff && (workOrder.verificationBaseRetry?.forceFull || (!priorEntry && prScopeChanged))) {
     return { mode: 'full', reviewRound, fallbackReason: 'review_base_changed_or_unverified' };
   }
   if (!priorEntry) return { mode: 'full', reviewRound };
@@ -604,14 +695,17 @@ function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, revi
     priorCriticRejection,
     ...(priorBlockingFindings.length > 0 ? { priorBlockingFindings } : {}),
   };
+  // ADO does not pin a Hub-verified base and ancestry pair before the Critic runs.
+  if (requireFullDiff) return { mode: 'full', ...sharedMeta, fallbackReason: 'ado_review_base_unverified' };
   const repairPatch = (fallbackReason) => ({ mode: 'repair_patch', ...sharedMeta, fallbackReason });
   const { priorSha: candidateSha, headSha: currentSha, fallbackReason } = incrementalReviewPair(workOrder, headSha, priorEntry);
   if (typeof isAncestor !== 'function' && reviewBase === false && !priorEntry.reviewedBase) {
     return repairPatch(fallbackReason || 'ancestry_unverifiable');
   }
-  if (typeof isAncestor !== 'function' && reviewBase !== undefined
+
+  if (prScopeChanged || (typeof isAncestor !== 'function' && reviewBase !== undefined
     && (!fallbackReason || fallbackReason === 'identical_head_sha' || (priorEntry.reviewedBase && reviewBase))
-    && !sameReviewBase(priorEntry.reviewedBase, reviewBase)) {
+    && !sameReviewBase(priorEntry.reviewedBase, reviewBase))) {
     return { mode: 'full', ...sharedMeta, fallbackReason: 'review_base_changed_or_unverified' };
   }
   if (fallbackReason) return repairPatch(fallbackReason);
@@ -637,6 +731,13 @@ function resolveIncrementalReviewBaseline(workOrder, headSha, { isAncestor, revi
     return ancestry.linear === false ? { mode: 'full', ...sharedMeta, fallbackReason: 'non_linear_history' } : incremental;
   }
   return repairPatch(matchesPair && ancestry.isAncestor === false ? 'not_ancestor' : 'ancestry_unverifiable');
+}
+
+function resolveVerificationReviewScope(workOrder, precheck, isAncestor) {
+  return resolveIncrementalReviewBaseline(workOrder, precheck.headSha, {
+    isAncestor, reviewBase: precheck.reviewBase, reviewBaseDelegated: delegatedReviewBase(workOrder, precheck),
+    requireFullDiff: precheck.prReady?.provider === 'ado',
+  });
 }
 
 function buildCategorySweepReworkEvidence({
@@ -722,12 +823,11 @@ function updateReviewMetrics(existing, {
 
 function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAncestor }) {
   const precheck = stage1Precheck || runStage1DeterministicPrecheck(workOrder, { hostSnapshot });
+  const ado = precheck.prReady?.provider === 'ado';
   const config = workOrder.configSnapshot || {};
   const appendEvidence = pendingAppendEvidence(workOrder);
-  const reviewScope = resolveIncrementalReviewBaseline(workOrder, precheck.headSha, {
-    isAncestor, reviewBase: precheck.reviewBase, reviewBaseDelegated: delegatedReviewBase(workOrder, precheck),
-  });
-  const criticEvidenceReuse = workOrder.trustedCriticEvidence
+  const reviewScope = resolveVerificationReviewScope(workOrder, precheck, isAncestor);
+  const criticEvidenceReuse = !ado && workOrder.trustedCriticEvidence
     ? evaluateTrustedCriticEvidenceReuse({
       workOrder: { ...workOrder, verificationPrecheck: precheck },
       candidateEvidence: workOrder.trustedCriticEvidence,
@@ -799,37 +899,55 @@ function hasAuthenticatedGithubMcp(host) {
     && server.authenticated === true && server.status === 'connected') ?? false;
 }
 
-function selectVerifierHost({ workOrder, hosts, preferredHostId, inFlightCounts = new Map() }) {
+function selectVerifierHost({ workOrder, hosts, preferredHostId, requiredHostId, inFlightCounts = new Map(), exclusions = [] }) {
   const delegated = delegatedReviewBase(workOrder);
+  const ado = workOrder.verificationPrecheck?.prReady?.provider === 'ado';
   // MCP connectivity does not identify the account or prove access to a private repo.
   const repoAccess = new Map(delegated ? hosts.map((host) => [host.hostId, verifierRepoAccess(host, delegated.repo)]) : []);
-  const eligible = hosts.filter((h) => h.online === true
-    && isHostExecutionHealthy(h, { requireSdk: true })
-    && (h.adapterType === 'copilot-cli' || h.capabilities?.superMaster === true)
-    && resolveReadonlyCapability(h).readonlyCapable !== false
-    && h.capabilities?.readonly !== false && h.capabilities?.github !== false
-    && h.health !== 'unhealthy' && h.health !== 'failed'
-    && (!delegated || repoAccess.get(h.hostId) > 0));
+  const eligible = hosts.filter((h) => {
+    const reason = h.online !== true || h.status === 'offline' ? 'offline'
+      : !isHostExecutionHealthy(h) || ['unhealthy', 'failed'].includes(h.status)
+        || h.controlPlane?.probes?.spawnPipe?.ok === false ? 'unhealthy'
+      : !isHostExecutionHealthy(h, { requireSdk: true }) ? 'sdk_unavailable'
+      : h.verifierAuthFailed ? 'auth_failed'
+      : (h.adapterType !== 'copilot-cli' && h.capabilities?.superMaster !== true)
+        || resolveReadonlyCapability(h).readonlyCapable === false ? 'readonly_disabled'
+      : ado && !hasAuthenticatedAdoMcp(h) ? 'ado_readonly_mcp_unavailable'
+      : !ado && (h.capabilities?.github === false || (delegated && !repoAccess.get(h.hostId))) ? 'repo_access_missing'
+      : requiredHostId !== undefined && h.hostId !== requiredHostId ? 'verification_run_bound'
+      : '';
+    if (reason) exclusions.push({ hostId: h.hostId, reason });
+    return !reason;
+  });
   const executors = new Set(workOrder.targetHostIds || Object.keys(workOrder.nodes || {}));
   const machines = new Set(hosts.filter((h) => executors.has(h.hostId) && h.machine).map((h) => h.machine.toLowerCase()));
-  const independent = eligible.filter((h) => !executors.has(h.hostId)
-    && (!h.machine || !machines.has(h.machine.toLowerCase())));
+  const independent = (h) => !executors.has(h.hostId)
+    && (!h.machine || !machines.has(h.machine.toLowerCase()));
   const effectiveLoad = (host) => {
     const capacity = normalizeHostCapacity(host);
     const inFlight = inFlightCounts.get(host.hostId);
     return Math.max(capacity.activeTurnsCount ?? Number(capacity.busy), inFlight?.verifying || 0)
       + (inFlight?.preparing || 0);
   };
-  // Preserve the existing same-host fallback, always using an isolated verifier session.
-  const pool = independent.length ? independent : eligible;
-  if (pool.length) return pool.sort((a, b) => (
-    (delegated ? repoAccess.get(b.hostId) - repoAccess.get(a.hostId)
+  const cooldown = (h) => Date.parse(h.verifierNoVerdictAt) || 0;
+  // A cooldown affects preference only; every fallback still runs in an isolated verifier session.
+  return eligible.sort((a, b) => (
+    Number(Boolean(cooldown(a))) - Number(Boolean(cooldown(b)))
+    || Number(independent(b)) - Number(independent(a))
+    || cooldown(a) - cooldown(b)
+    || (delegated ? repoAccess.get(b.hostId) - repoAccess.get(a.hostId)
       || Number(hasAuthenticatedGithubMcp(b)) - Number(hasAuthenticatedGithubMcp(a)) : 0)
     || effectiveLoad(a) - effectiveLoad(b)
     || Number(a.hostId === preferredHostId) - Number(b.hostId === preferredHostId)
     || a.hostId.localeCompare(b.hostId)
-  ))[0];
-  return null;
+  ))[0] || null;
+}
+
+function formatVerifierExclusions(exclusions) {
+  const ordered = [...exclusions].sort((a, b) => Number(a.reason === 'offline') - Number(b.reason === 'offline'));
+  const visible = ordered.slice(0, 8).map(({ hostId, reason }) => `${sanitizeId(hostId, 'unknown')}:${reason}`);
+  if (ordered.length > visible.length) visible.push(`+${ordered.length - visible.length} more`);
+  return visible.length ? ` [${visible.join(', ')}]` : '';
 }
 
 async function loadInFlightVerifierCounts(store, roomId, sessions) {
@@ -907,7 +1025,13 @@ function resetHumanDecisionState() {
   };
 }
 
-function retryPrReviewPatch(workOrder, { status, scopeChanged }, nowMs = Date.now()) {
+function retryScopeChanged(priorRetry, targetRetargeted) {
+  if (targetRetargeted === true || priorRetry?.scopeChanged === true) return true;
+  // Matching targets now cannot rule out a temporary retarget during an unclassified full retry.
+  return priorRetry?.forceFull === true && priorRetry.scopeChanged !== false ? undefined : false;
+}
+
+function retryPrReviewPatch(workOrder, { status, targetRetargeted }, nowMs = Date.now()) {
   const priorRetry = workOrder.verificationBaseRetry;
   return {
     ...resetHumanDecisionState(),
@@ -919,7 +1043,7 @@ function retryPrReviewPatch(workOrder, { status, scopeChanged }, nowMs = Date.no
       : 'GitHub could not confirm the PR binding; independent review will retry.',
     verificationBaseRetry: {
       forceFull: status === 'changed' || priorRetry?.forceFull === true,
-      scopeChanged: scopeChanged === true || (priorRetry?.scopeChanged ?? (priorRetry?.forceFull ? undefined : false)),
+      scopeChanged: retryScopeChanged(priorRetry, targetRetargeted),
       previousBase: priorRetry?.previousBase || workOrder.verificationPrecheck?.reviewBase || null,
       notBefore: status === 'changed' ? nowMs : nowMs + 60000,
     },
@@ -998,7 +1122,7 @@ async function inspectVerifierExit(store, order) {
   if (child.archivedAt || child.sessionRole !== VERIFIER_ROLE || child.hostId !== order.verifierHostId
     || child.verificationRunId !== order.verificationRunId || child.targetWorkOrderId !== order.workOrderId
     || child.targetWorkOrderRoomId !== order.roomId
-    || child.parentSuperMasterSessionId !== order.dispatchedBySuperMasterSessionId) return null;
+    || child.parentSuperMasterSessionId !== (order.verifierParentSessionId || order.dispatchedBySuperMasterSessionId || order.roomId)) return null;
   const turnId = sanitizeId(`t_${order.verificationRunId}`);
   const page = await store.listMessagePage(child.sessionId, { limit: 8 });
   // The shared bridge persists successful final replies with durationMs and no status.
@@ -1008,39 +1132,60 @@ async function inspectVerifierExit(store, order) {
   return { child, ended };
 }
 
+function baseRetryReadBudgetMs() {
+  // Reserve the other half of the sweep for persisting the result and dispatching any claimed review.
+  return Math.min(GITHUB_VERIFICATION_READ_MS, Math.floor(roomSweepRemainingMs() / 2));
+}
+
 async function startIsolatedVerification({ store, roomId, workOrder, smSession, policy, hosts, member, dispatch, send, wakeTriage,
   triggerRework, isAncestor, preparationGuard }) {
   if (isExternallyMergedDelivery(workOrder)) return { workOrder };
   if (workOrder.stoppedAt || workOrder.verificationStatus === 'stopped') return { workOrder };
   if (workOrder.supersededBy || workOrder.verificationStatus === 'superseded') return { workOrder };
   if (workOrder.verificationBaseRetry?.notBefore > Date.now()) return { workOrder };
+  const baseRetry = hasPendingVerificationBaseRetry(workOrder);
+  if (baseRetry && (!isVerificationBaseRetryDue(workOrder) || baseRetryReadBudgetMs() < MIN_BASE_RETRY_READ_MS)) {
+    return { workOrder };
+  }
   const pivotRoot = await loadBoundedPivotRoot(store, workOrder);
   // Host load is shared across members. Only counts are used outside the ledger read.
   const sessions = store.listSessionsForMember(member.memberId, true);
-  const failures = await loadReadonlyCapabilityFailures(store, member.memberId, sessions, { includeVerifierFailures: true });
-  hosts = hosts.map((h) => ({ ...h, ...resolveReadonlyCapability(h, failures.get(h.hostId)) }));
+  const capabilityNow = Date.now();
+  const failures = await loadReadonlyCapabilityFailures(store, member.memberId, sessions, { includeVerifierFailures: true, nowMs: capabilityNow });
+  hosts = hosts.map((h) => ({ ...h, ...resolveReadonlyCapability(h, failures.get(h.hostId), { nowMs: capabilityNow }) }));
   const hostSnapshot = (workOrder.targetHostIds || Object.keys(workOrder.nodes || {})).map((id) => {
     const h = hosts.find((host) => host.hostId === id);
     return { hostId: id, online: h ? h.online : false, lastSeenAt: h?.lastSeenAt || '' };
   });
   const offlineExecution = hostSnapshot.some((h) => !h.online);
   const candidate = workOrder.status === 'completed' && !offlineExecution ? boundPrCandidate(workOrder) : null;
-  const githubVerification = candidate ? await createGitHubIssueReader(candidate.repo).verifyPremerge(candidate) : null;
+  const readBudgetMs = baseRetryReadBudgetMs();
+  // Preflight can use up the sweep budget; don't start or charge a truncated read.
+  if (baseRetry && readBudgetMs < MIN_BASE_RETRY_READ_MS) return { workOrder };
+  const retryReadSignal = baseRetry && roomSweepSignal() ? AbortSignal.timeout(readBudgetMs) : null;
+  const issueReader = (repo) => createGitHubIssueReader(repo, {
+    signal: roomSweepSignal(retryReadSignal || AbortSignal.timeout(GITHUB_VERIFICATION_READ_MS)),
+  });
+  const target = workOrderGitProvider(workOrder);
+  const ado = target.provider === 'ado';
+  const githubVerification = candidate && !ado ? await issueReader(candidate.repo).verifyPremerge(candidate) : null;
   const operationCandidate = workOrder.status === 'completed' && !offlineExecution
     ? boundOperationCandidate(workOrder, structuredDeliveryEvidence(workOrder)) : null;
   const githubOperationVerification = operationCandidate
-    ? await createGitHubIssueReader(operationCandidate.repo).verifyOperation(operationCandidate) : null;
+    ? await issueReader(operationCandidate.repo).verifyOperation(operationCandidate) : null;
   const deterministicOrder = isDeterministicDeliveryOrder(workOrder);
   const ancestryRepo = boundReviewRepo(workOrder);
   let observedPrNumber, observedHeadSha, observedReviewBase, observedDelegation, observedAncestry;
-  if (!offlineExecution && !deterministicOrder) {
+  if (!offlineExecution && !deterministicOrder && !ado) {
     const precheck = runStage1DeterministicPrecheck(workOrder, { hostSnapshot, githubVerification });
     observedPrNumber = reviewPrNumber(workOrder, precheck, ancestryRepo);
     observedHeadSha = normalizeFullSha(precheck.headSha);
     observedReviewBase = observedPrNumber === undefined ? false : null;
-    const prior = findPriorCriticRejection(Array.isArray(workOrder.verificationHistory) ? workOrder.verificationHistory : []);
+    const history = Array.isArray(workOrder.verificationHistory) ? workOrder.verificationHistory : [];
+    const prior = findPriorCriticRejection(history);
+    const lastReviewedBase = findLatestReviewedBase(history);
     if (ancestryRepo && (precheck.passed || (!precheck.inFlight && isEligibleIsolatedBottleneckBlockedDelivery(workOrder, { policy })))) {
-      const reader = createGitHubIssueReader(ancestryRepo);
+      const reader = issueReader(ancestryRepo);
       if (observedPrNumber && observedHeadSha) {
         if (isUnifiedPremergeOrder(workOrder)) {
           observedReviewBase = githubVerification?.base || null;
@@ -1058,6 +1203,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         }
       }
       if (prior && !workOrder.verificationBaseRetry?.forceFull && typeof isAncestor !== 'function'
+        && (!lastReviewedBase || samePrScope(lastReviewedBase, observedReviewBase))
         && sameReviewBase(prior.reviewedBase, observedReviewBase)) {
         const pair = incrementalReviewPair(workOrder, precheck.headSha, prior);
         if (!pair.fallbackReason) {
@@ -1070,10 +1216,12 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   const observedDeliveryKey = `${Number(workOrder.batchAttempt || 1)}:${deliveryAppends(workOrder.appends).length}`;
   const now = new Date().toISOString();
   const claimVerification = () => store.mutateWorkOrder(roomId, workOrder.workOrderId, async (latest) => {
+    roomSweepSignal()?.throwIfAborted();
     if (preparationGuard && !preparationGuard(latest)) return { abort: true };
     if (latest.stoppedAt || latest.verificationStatus === 'stopped') return { abort: true };
     if (latest.supersededBy || latest.verificationStatus === 'superseded') return { abort: true };
     if (latest.verificationBaseRetry?.notBefore > Date.now()) return { abort: true };
+    if (hasPendingVerificationBaseRetry(latest) && !isVerificationBaseRetryDue(latest)) return { abort: true };
     if (['running', 'queued', 'retrying'].includes(latest.status)) return { abort: true };
     if (latest.verificationStatus === 'verified' || isExternallyMergedDelivery(latest)) return { abort: true };
     const deterministic = isDeterministicDeliveryOrder(latest);
@@ -1100,7 +1248,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     const sameDelivery = ancestryRepo === latestRepo && observedPrNumber === latestPrNumber
       && observedHeadSha === normalizeFullSha(precheck.headSha);
     // Resuming the same run cannot change the scope of its already prepared packet.
-    const reviewBase = recovering ? latest.verificationPrecheck?.reviewBase : (sameDelivery ? observedReviewBase : null);
+    const reviewBase = recovering ? latest.verificationPrecheck?.reviewBase : ado ? false : (sameDelivery ? observedReviewBase : null);
     const scopedPrecheck = recovering && latest.verificationPrecheck ? latest.verificationPrecheck : {
       ...precheck, reviewBase,
       ...(sameDelivery && observedDelegation && !isUnifiedPremergeOrder(latest) && !deterministic
@@ -1108,10 +1256,28 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     };
     const reviewBaseDelegated = delegatedReviewBase(latest, scopedPrecheck);
     if (scopedPrecheck.reviewBaseDelegated && !reviewBaseDelegated) return { abort: true };
-    if (!recovering && latest.verificationStatus === 'pending_verification' && latest.verificationBaseRetry
+    const lastReviewedBase = findLatestReviewedBase(latest.verificationHistory || []);
+    const baseRetry = latest.verificationBaseRetry;
+    const priorBases = [lastReviewedBase, baseRetry?.previousBase].filter(Boolean);
+    const targetRetargeted = Boolean(reviewBase && priorBases.some((base) => !samePrTargetRef(base, reviewBase)));
+    const scopeRequiresApproval = !recovering && isUnifiedPremergeOrder(latest)
+      && (retryScopeChanged(baseRetry, targetRetargeted) !== false || (baseRetry?.forceFull === true && !priorBases.length));
+    const scopeApprovalPatch = scopeRequiresApproval ? { verificationScopeRequiresApproval: true } : {};
+    if (!recovering && latest.verificationStatus === 'pending_verification' && baseRetry
       && (githubVerification?.retryable
         || (precheck.passed && latestPrNumber !== undefined && !reviewBaseDelegated && !reviewBase?.mergeBaseSha))) {
-      return { patch: retryPrReviewPatch(latest, { status: 'unavailable' }), result: { deferredBaseRetry: true } };
+      const previousReads = baseRetry.readAttempts;
+      const readAttempts = (Number.isSafeInteger(previousReads) && previousReads > 0 ? previousReads : 0) + 1;
+      if (readAttempts >= MAX_BASE_READ_ATTEMPTS) {
+        const reason = 'GitHub could not confirm the PR binding after bounded retries; independent review still cannot proceed.';
+        const triage = planLeadTriage(latest, { failureKey: leadTriageFailureKey(latest, 'verification-base-unavailable'), reason });
+        return triage
+          ? { patch: { ...triage, ...scopeApprovalPatch, verificationBaseRetry: null }, result: { exhaustedBaseRetry: true } }
+          : { abort: true };
+      }
+      const patch = retryPrReviewPatch(latest, { status: 'unavailable', targetRetargeted });
+      patch.verificationBaseRetry.readAttempts = readAttempts;
+      return { patch, result: { deferredBaseRetry: true } };
     }
     if (latest.acceptedDelivery && pendingAppendEvidence(latest).length === 0) {
       const acceptedSha = normalizeFullSha(latest.acceptedDelivery.headSha);
@@ -1255,32 +1421,23 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       };
     }
     const scopedOrder = { ...latest, verificationPrecheck: scopedPrecheck };
+    const exclusions = [];
     const routeHost = offlineExecution ? null : recovering
-      ? selectVerifierHost({ workOrder: scopedOrder, hosts: hosts.filter((h) => h.hostId === latest.verifierHostId) })
+      ? selectVerifierHost({ workOrder: scopedOrder, hosts, requiredHostId: latest.verifierHostId || null, exclusions })
       : selectVerifierHost({ workOrder: scopedOrder, hosts, preferredHostId: smSession.hostId,
-        inFlightCounts: await loadInFlightVerifierCounts(store, roomId, await sessions) });
+        inFlightCounts: await loadInFlightVerifierCounts(store, roomId, await sessions), exclusions });
     const reason = offlineExecution ? '执行节点离线，请检查同仓库的其他节点。' : reviewBaseDelegated
       ? `No online readonly verifier host has GitHub read access to ${reviewBaseDelegated.repo}.`
-      : '没有在线且具备授权的验收节点。';
-    const triage = routeHost ? null : planLeadTriage(latest, { failureKey: `verify-route:${deliveryKey}`, reason });
+      : ado ? `No healthy online readonly verifier host has a connected, authenticated ADO MCP for ${target.repo}.`
+        : '没有在线且具备授权的验收节点。';
+    const triage = routeHost ? null : planLeadTriage(latest, {
+      failureKey: `verify-route:${deliveryKey}`, reason: reason + formatVerifierExclusions(exclusions),
+    });
     if (!routeHost && !triage) return { abort: true };
     const verificationAncestry = (recovering ? latest.verificationAncestry : sameDelivery && observedAncestry) || null;
-    const lastReviewedBase = (latest.verificationHistory || []).findLast((entry) => (
-      entry?.isolatedVerifier && entry.reviewedBase && entry.stage1ShortCircuit !== true
-    ))?.reviewedBase;
-    const baseRetry = latest.verificationBaseRetry;
-    const priorBases = [lastReviewedBase, baseRetry?.previousBase].filter(Boolean);
-    const scopeChanged = priorBases.some((base) => (
-      (latestPrNumber && base.prNumber !== latestPrNumber) || (reviewBase && !samePrScope(base, reviewBase))
-    ));
-    // Legacy full retries did not record whether GitHub had reported a retarget.
-    const unclassifiedRetry = baseRetry?.forceFull === true && (baseRetry.scopeChanged === undefined || !priorBases.length);
-    const scopeRequiresApproval = !recovering && isUnifiedPremergeOrder(latest)
-      && (scopeChanged || baseRetry?.scopeChanged === true || unclassifiedRetry);
     const claimReviewScope = routeHost
-      ? resolveIncrementalReviewBaseline({ ...latest, verificationAncestry }, precheck.headSha, {
-        isAncestor, reviewBase, reviewBaseDelegated,
-      }) : null;
+      ? resolveVerificationReviewScope({ ...latest, verificationAncestry }, scopedPrecheck, isAncestor)
+      : null;
     return {
       patch: {
         ...(pivotRoot.workOrderId !== workOrder.workOrderId || pivotRoot.roomId !== roomId
@@ -1288,14 +1445,17 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         verificationDeliveryKey: deliveryKey, verificationStatus: 'preparing',
         verificationAlertPending: false,
         verificationRunAttempt: ordinal, verificationRunId: runId, verifierSessionId: routeHost || recovering ? runId : '',
+        verifierParentSessionId: recovering ? (latest.verifierParentSessionId || latest.dispatchedBySuperMasterSessionId || roomId)
+          : smSession.sessionId,
         verifierHostId: recovering ? latest.verifierHostId : (routeHost?.hostId || ''),
         verifierHostName: recovering ? latest.verifierHostName : (routeHost?.displayName || routeHost?.hostId || ''),
         verificationStartedAt: recovering ? latest.verificationStartedAt : now,
         verificationLeaseUntil: new Date(Date.now() + 120000).toISOString(),
-        verificationDeadlineAt: new Date(Date.now() + 30 * 60000).toISOString(),
+        verificationDeadlineAt: recovering && latest.verificationDeadlineAt
+          ? latest.verificationDeadlineAt : new Date(Date.now() + 30 * 60000).toISOString(),
         verificationPrecheck: scopedPrecheck,
         ...(reviewBaseDelegated ? { verificationBaseRetry: null } : {}),
-        ...(scopeRequiresApproval ? { verificationScopeRequiresApproval: true } : {}),
+        ...scopeApprovalPatch,
         verificationHostSnapshot: hostSnapshot,
         stage1ShortCircuited: false,
         ...(claimReviewScope ? {
@@ -1314,6 +1474,10 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   });
   const claim = offlineExecution || deterministicOrder ? await claimVerification() : await withVerifierRoutingLock(store, claimVerification);
   if (claim.result?.deferredBaseRetry) return { workOrder: claim.workOrder };
+  if (claim.result?.exhaustedBaseRetry) {
+    const updated = await wakeTriage?.(claim.workOrder);
+    return { workOrder: updated || claim.workOrder };
+  }
   if (!claim.result?.claimed) {
     if (claim.workOrder?.verificationAlertPending && claim.workOrder.verificationStatus === 'escalated') {
       await notifyVerificationEscalation(store, claim.workOrder, send);
@@ -1366,8 +1530,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     verifier = await store.createSession({
       sessionId: verifierId, hostId: marked.verifierHostId, memberId: smSession.memberId,
       title: `[验收] ${workOrder.title || workOrder.workOrderId}`, agentType: chosenHost?.adapterType || 'copilot-cli',
-      isSuperMaster: true, sourceSessionId: smSession.sessionId,
-      sessionRole: VERIFIER_ROLE, parentSuperMasterSessionId: smSession.sessionId,
+      isSuperMaster: true, sourceSessionId: marked.verifierParentSessionId,
+      sessionRole: VERIFIER_ROLE, parentSuperMasterSessionId: marked.verifierParentSessionId,
       targetWorkOrderId: workOrder.workOrderId, targetWorkOrderRoomId: roomId,
       verificationRunId: marked.verificationRunId,
     });
@@ -1381,7 +1545,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   });
   const systemPrompt = buildVerifierSystemPrompt(policy,
     await loadSuperMasterMemoryBlock(store, smSession.memberId),
-    { verificationStrategy: marked.verificationStrategy || VERIFICATION_STRATEGIES.LEGACY_DUAL });
+    { verificationStrategy: marked.verificationStrategy || VERIFICATION_STRATEGIES.LEGACY_DUAL, ado });
   const model = resolveSuperMasterEffectiveModel(smSession.preferredModel || '', chosenHost);
   const { reasoningEffortSource } = resolveSuperMasterTurnEffort(policy, { isVerification: true });
   const safePacketJson = JSON.stringify(packet).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
@@ -1415,8 +1579,18 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       ? `the work-order baseline branch ${escapeXmlText(JSON.stringify(baselineRef))}` : 'the repository default branch (determine it independently)'}.`,
     "Inspect the full diff from the effective merge base to the exact head (no truncated patch or repair delta). Verify the target branch's required CI checks passed on that exact head. Cite the repository, PR number, target branch, head SHA, diff and check evidence; pass repo, prNumber and headSha to verify_task. Do not mark verified if any binding, diff or required CI cannot be confirmed.",
   ] : [];
-  const reviewInstructions = mode === 'full' ? [
-    `${fallbackReason ? 'Full re-review' : 'Round 1'}: Review the full delivery diff (effective merge base to headSha for a PR) and all DoD. Exhaustive Pass: sweep same-module boundaries across defect categories (${EXHAUSTIVE_PASS_CATEGORIES.join('/')}) in one pass and report all concrete P0/P1 findings together with structured findings [{severity, category, file, message}].`,
+  const adoInstructions = ado ? [
+    'Use the connected read-only ADO MCP. Do not treat worker receipts, PR text, or snippets as proof. Read the bound PR from ADO; verify its repository, PR number, active non-draft status, source SHA and target (dispatch baseline branch or, if absent, the independently read default branch). Inspect the complete merge-base-to-source diff at those exact commits, including all pages.',
+    'Independently enumerate the required build and status checks from branch policy, then read the current policy evaluations and actual Azure Pipelines build / PR check records. Verify each required check finished successfully, not skipped, partially succeeded, or merely queued. For PR-validation builds, only accept the exact refs/pull/<id>/merge commit that ADO generated for the observed source and target. Before reporting PASS, re-read the PR to confirm the same source, target, and synthetic merge commit.',
+    'PASS requires verify_task.adoReview with provider="ado", canonical repo, PR number and browser PR URL, headSha, status="active", isDraft=false, targetRef, targetSha, mergeBaseSha, optional mergeSha, diffReviewed=true, requiredPoliciesReviewed=true, independently observed requiredChecks, and one checkRuns entry per required check (name, numeric ADO id, sourceSha, sourceRef for a synthetic merge build, status="completed", conclusion="success"). Cite each acceptance criterion and the observed diff/check references in evidence. Report missing inputs if any required read is unavailable; never substitute a worker claim or run a mutation.',
+  ] : [];
+  const reviewInstructions = marked.verificationPrecheck?.detectedAnchors?.operations?.length ? [
+    'Verify the operational report against the original DoD using authorized read-only evidence (for example host metrics, process IDs and sample times). Do not require a repository diff for a no-code report.',
+  ] : mode === 'full' ? [
+    `${ado && packet.reviewRound > 1 ? `Full re-review (round ${packet.reviewRound})` : fallbackReason ? 'Full re-review' : 'Round 1'}: Review the full delivery diff (effective merge base to headSha for a PR) and all DoD. Exhaustive Pass: sweep same-module boundaries across defect categories (${EXHAUSTIVE_PASS_CATEGORIES.join('/')}) in one pass and report all concrete P0/P1 findings together with structured findings [{severity, category, file, message}].`,
+    ...(ado && packet.priorCriticRejection ? [
+      'Confirm each prior blocker in priorCriticRejection / priorBlockingFindings is root-cause-fixed and covered by regression tests before marking verified.',
+    ] : []),
   ] : [
     'Round 2+: Scope freeze. Review only whether each blocker in priorCriticRejection is fully fixed with regression tests, and whether the repair delta itself introduces new regressions or violates the DoD.',
     mode === 'incremental'
@@ -1438,6 +1612,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         'Confirm the PR number, target ref/SHA and headSha still match the pinned binding. For the full PR diff use its effective merge base (stage1Precheck.reviewBase.mergeBaseSha when known), not the target tip. Report missing inputs if the binding changed before inspection.',
       ] : []),
       ...delegatedInstructions,
+      ...adoInstructions,
       ...reviewInstructions,
       `If only required inputs are missing (such as the actual diff or concrete verification outputs), return rejected (VERDICT: BLOCK) with evidence starting "${MISSING_REVIEW_INPUTS_MARKER} " and name the missing inputs. Do not grade missing inputs as defects or use this marker for a concrete defect or failed check. Supplying the inputs, even at the same SHA, resumes the same review round without advancing the reviewed baseline.`,
       'P0/P1 (blocking): correctness or logic regressions on a real execution path, unmet explicit acceptance criteria, contract or persistence mismatches, security/privacy/ACL flaws, or deterministic check failures. Return rejected (VERDICT: BLOCK) for any open P0/P1.',
@@ -1447,7 +1622,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       '</verification_task>',
     ].join('\n'),
     attachments: [], executionMode: 'readonly', deliveryMode: 'queue', autoApprove: false,
-    ...(delegated ? { projectRepo: { repo: delegated.repo } } : {}),
+    ...(delegated || ado ? { projectRepo: { repo: ado ? target.repo : delegated.repo } } : {}),
     ...(delegatedWorkspace ? { workspaceId: delegatedWorkspace.workspaceId, workspacePath: delegatedWorkspace.path } : {}),
     isSuperMaster: true, sessionRole: VERIFIER_ROLE, sourceMessageId: trigger.messageId, superMasterSystemPrompt: systemPrompt,
     reportFailureToHub: true,
@@ -1507,17 +1682,24 @@ async function reconcileVerificationRun({ store, workOrder, hosts, send, wakeTri
     await wakeTriage?.(workOrder);
     return workOrder;
   }
-  if (workOrder.stoppedAt || !['preparing', 'verifying'].includes(workOrder.verificationStatus)) return workOrder;
+  if (workOrder.stoppedAt || workOrder.supersededBy
+    || !['preparing', 'verifying'].includes(workOrder.verificationStatus)) return workOrder;
   const host = hosts.find((h) => h.hostId === workOrder.verifierHostId);
   const since = Date.parse(host?.lastSeenAt || workOrder.verificationStartedAt || '');
   const offline = (!host || !host.online) && Number.isFinite(since) && nowMs - since >= 5 * 60000;
   const expired = Date.parse(workOrder.verificationDeadlineAt || '') <= nowMs;
   if (!endedWithoutVerdict && !offline && !expired) return workOrder;
-  const result = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, (latest) => {
-    if (!guard(latest) || latest.stoppedAt || latest.verificationRunId !== workOrder.verificationRunId
+  const result = await store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, async (latest) => {
+    if (!guard(latest) || latest.stoppedAt || latest.supersededBy || latest.verificationRunId !== workOrder.verificationRunId
+      || latest.verificationDeliveryKey !== workOrder.verificationDeliveryKey
       || !['preparing', 'verifying'].includes(latest.verificationStatus)) return { abort: true };
-    const cooldown = endedWithoutVerdict
+    const noVerdict = endedWithoutVerdict
       || (expired && !offline && host?.online === true && latest.verificationStatus === 'verifying');
+    const child = noVerdict && latest.verifierSessionId ? await store.getSession(latest.verifierSessionId) : null;
+    const cooldown = child?.sessionRole === VERIFIER_ROLE && child.verificationRunId === latest.verificationRunId
+      && child.hostId === latest.verifierHostId
+      && !child.archivedAt && !child.verifierSubmissionRejected
+      && !latest.blockedAsWork?.sideEffectsSuspended && !isWorkOrderDeliveryInFlight(latest);
     const reason = endedWithoutVerdict ? '独立验收退出但未记录结果。'
       : offline ? '验收节点离线，未完成验收。' : '独立验收已超过 30 分钟，未完成验收。';
     const patch = planLeadTriage(latest, { failureKey: leadTriageFailureKey(latest, 'verification-run'), reason });
@@ -1670,6 +1852,18 @@ function planHostPrMerge(workOrder, { nowMs = Date.now() } = {}) {
     return { eligible: false, reason: precheck?.inFlight ? 'ci_in_flight' : 'stage1_not_passed' };
   }
   const prReady = verifiedPremergePr(workOrder);
+  if (workOrderGitProvider(workOrder).provider === 'ado') {
+    if (!prReady) return { eligible: false, reason: 'ado_premerge_unverified' };
+    if (mergeNeedsApproval(workOrder, prReady)) {
+      const approval = normalizeFullSha(workOrder.approvedHeadSha);
+      if (!workOrder.humanApprovedAt || approval !== prReady.headSha || existingMerge?.approvedHeadSha !== prReady.headSha
+        || existingMerge.status !== 'awaiting_ado_completion') {
+        return { eligible: false, reason: approval && approval !== prReady.headSha ? 'l3_approval_head_mismatch' : 'awaiting_l3_approval',
+          requiresL3Approval: true, prReady };
+      }
+    }
+    return { eligible: false, reason: 'ado_manual_completion' };
+  }
   if (!prReady) return { eligible: false, reason: 'github_premerge_unverified' };
   const currentHeadSha = normalizeFullSha(workOrder.headSha || prReady?.headSha || '');
   const prUrlOk = Boolean(prReady?.prUrl && PR_URL_RE.test(prReady.prUrl));
@@ -1808,7 +2002,7 @@ async function dispatchHostPrMerge({
         : liveBase.status === 'changed' ? 'stale_review_base' : 'review_base_unavailable' };
       if (syncReady && liveBase.status === 'unavailable') return { abort: true, result };
       if (autoSyncCount > 0 && (syncReady || retryOnAnotherHost)) {
-        return { patch: branchSyncFallback(latest, 'BRANCH_UPDATE_BINDING_CHANGED', nowMs, liveBase.scopeChanged), result };
+        return { patch: branchSyncFallback(latest, 'BRANCH_UPDATE_BINDING_CHANGED', nowMs, liveBase), result };
       }
       return (syncReady || retryOnAnotherHost || ['merge_eligible', 'awaiting_l3_approval'].includes(latest.mergeState?.status))
         ? { patch: retryPrReviewPatch(latest, liveBase, nowMs), result } : { abort: true, result };
@@ -1974,7 +2168,7 @@ function matchesMergeReceipt(order, body, nowIso) {
     && Date.parse(verifiedAt) <= Date.parse(nowIso);
 }
 
-function branchSyncFallback(order, code, nowMs, scopeChanged = false) {
+function branchSyncFallback(order, code, nowMs, { prScopeChanged, targetRetargeted } = {}) {
   const merge = order.mergeState;
   return {
     mergeState: {
@@ -1983,8 +2177,10 @@ function branchSyncFallback(order, code, nowMs, scopeChanged = false) {
         ? { autoSyncCount: Math.max(merge.autoSyncCount || 0, 1) } : {}),
       error: `Tier-1 merge stopped (${code}). Resolve the branch or merge policy and submit the updated PR head for independent review.`,
     },
-    ...(scopeChanged ? { verificationBaseRetry: {
-      ...order.verificationBaseRetry, forceFull: true, scopeChanged: true, previousBase: order.verificationPrecheck.reviewBase,
+    ...(prScopeChanged ? { verificationBaseRetry: {
+      ...order.verificationBaseRetry, forceFull: true,
+      scopeChanged: retryScopeChanged(order.verificationBaseRetry, targetRetargeted),
+      previousBase: order.verificationBaseRetry?.previousBase || order.verificationPrecheck.reviewBase,
     } } : {}),
   };
 }
@@ -2169,8 +2365,10 @@ async function reconcileTier1BranchUpdate({ store, order, reader, nowMs }) {
       } } } };
     }
     if (code) {
-      return { patch: branchSyncFallback(latest, code, nowMs,
-        observed?.base && !samePrScope(observed.base, reviewBase)) };
+      return { patch: branchSyncFallback(latest, code, nowMs, observed?.base ? {
+        prScopeChanged: !samePrScope(reviewBase, observed.base),
+        targetRetargeted: !samePrTargetRef(reviewBase, observed.base),
+      } : undefined) };
     }
     const headSha = update.headSha;
     const verificationPrecheck = {
@@ -2194,7 +2392,7 @@ async function reconcileTier1BranchUpdate({ store, order, reader, nowMs }) {
 
 module.exports = {
   VERIFIER_ROLE, MISSING_REVIEW_INPUTS_MARKER, normalizeFullSha, isUnifiedPremergeOrder, isDeterministicDeliveryOrder,
-  verifiedPremergePr, evaluatePremergeFindings, delegatedReviewBase, checkLiveReviewBase, samePrScope, sameReviewBase, retryPrReviewPatch,
+  verifiedPremergePr, bindAdoVerification, evaluatePremergeFindings, delegatedReviewBase, checkLiveReviewBase, samePrTargetRef, sameReviewBase, retryPrReviewPatch,
   buildVerifierSystemPrompt, deliveryText, detectPrematureBackgroundCriticHandoff, runStage1DeterministicPrecheck,
   resolveIncrementalReviewBaseline, buildCategorySweepReworkEvidence, updateReviewMetrics, buildVerificationPacket,
   selectVerifierHost, startIsolatedVerification, notifyVerificationEscalation, reconcileVerificationRun,

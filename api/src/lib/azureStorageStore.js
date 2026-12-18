@@ -1,40 +1,74 @@
 'use strict';
 
+const { sanitizeAgentLabels } = require('./agentOperations');
+
+const { closedHumanBoundaryPatch } = require('./humanBoundaryGate');
 const crypto = require('node:crypto');
-const { sanitizeId } = require('./protocol');
+const { PROJECT_COORDINATOR_ROLE, sanitizeId } = require('./protocol');
+const projects = require('./projectStorage');
 const { sanitizeAzureAuth, sanitizeAzureConfig } = require('./azureAuth');
 const azureOperations = require('./azureOperations');
 const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig, githubConfigForStorage } = require('./githubAuth');
 const githubOperations = require('./githubOperations');
 const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
-const { normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostCapacity');
+const { normalizeHostCapacity, normalizeStoredHostTelemetry, fleetHeartbeatEvidence } = require('./hostCapacity');
+const { nextCopilotAuth } = require('./hostCopilotAuth');
+const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
 const { roomSweepSignal, roomSweepStorageOptions } = require('./roomSweepDeadline');
 const messageIndex = require('./messageTableIndex');
 const { WorkOrderLedgerIndex, writeOrder } = require('./workOrderLedgerIndex');
 const { AzureLedgerPageCache } = require('./ledgerSnapshotCache');
 const { getRow } = require('./tablePagination');
+const { CLAIM_HOST_FIELDS, workOrderClaimFields, claimFence } = require('./workOrderClaim');
 const { toolTelemetryProjection } = require('./toolTelemetry');
 const { packMessagePayloadForTable, packSessionPayloadForTable, unpackMessagePayloadFromTable } = require('./tablePayload');
 const {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
-  invalidateWakeCheckpoint, pendingLeaseCompare, readPersistedHost, sanitizeHostCapabilities,
+  invalidateWakeCheckpoint, pendingLeaseCompare, readPersistedHost, readHostCordon, nextHostCordon, updateHostLag, sanitizeHostCapabilities,
   superMasterMemoryPartition, TABLES, BLOB_CONTAINER, MAX_ATTACHMENT_BYTES, MAX_DIRECT_ATTACHMENT_BYTES,
-  messagePage, contextPressurePatch, sanitizeRecoveryMeta, messageExecutionMeta,
+  messagePage, contextPressurePatch, messageResetMeta, sanitizeRecoveryMeta, messageExecutionMeta,
   sanitizeRelativePath, validateAttachmentMetadata, validateAttachmentBuffer, buildContentDisposition,
   normalizeBlobPublicBaseUrl, rewriteBlobPublicUrl, parseStorageConnectionString, escapeOdata, hashKey,
   SUPER_MASTER_RUN_CAS_ATTEMPTS, nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance,
   serializeSuperMasterRunEntity, fitWorkOrderRecordToBudget, fitHostRecordToBudget,
   WORK_ORDER_BLOB_READ_CONCURRENCY, WORK_ORDER_INBOX_PR_IDENTITY_VERSION, buildWorkOrderListSummary,
-  serializeWorkOrderListSummary, mapWithConcurrency, sanitizeHiddenWorkspaces, sanitizeAgentLabels,
-  normalizeReplyToMeta, rolloverSuperMasterSession, buildStoredHandover,
-  ROOM_BATCH_SWEEP_ROW, QUEUE_OUTBOX_CLEANUP_ROW, POST_MERGE_DEPLOY_ROW,
+  serializeWorkOrderListSummary, mapWithConcurrency, sanitizeHiddenWorkspaces,
+  normalizeReplyToMeta, normalizeCompactMeta, rolloverSuperMasterSession, buildStoredHandover,
+  ROOM_BATCH_SWEEP_ROW, planRoomBatchSweepClaim, QUEUE_OUTBOX_CLEANUP_ROW, POST_MERGE_DEPLOY_ROW,
   WATCH_BATCH_PARTITION, MAX_WATCH_BATCH_RECORDS, INTERNAL_SUPER_MASTER_ROLES, watchBatchProperties,
   dispatchAddress, currentExecutor, sweepTableRows, observeCommittedOperations,
 } = require('./storeShared');
 
+const BRANDING_ROW = { partitionKey: 'maintenance', rowKey: 'branding' };
+
 class AzureStorageStore {
+  async getBrandingSettings() {
+    await this._ensureInit();
+    try {
+      const { etag, payloadJson } = await this.sessionsTable.getEntity(BRANDING_ROW.partitionKey, BRANDING_ROW.rowKey);
+      if (!etag || etag === '*') throw new Error('Branding settings require a storage ETag.');
+      return { etag, value: JSON.parse(payloadJson) };
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  async saveBrandingSettings(expectedEtag, value) {
+    await this._ensureInit();
+    const row = { ...BRANDING_ROW, payloadJson: JSON.stringify(value) };
+    try {
+      if (expectedEtag === undefined) await this.sessionsTable.createEntity(row);
+      else await this.sessionsTable.updateEntity(row, 'Replace', { etag: expectedEtag });
+      return true;
+    } catch (error) {
+      if (error.statusCode === (expectedEtag === undefined ? 409 : 412)) return false;
+      throw error;
+    }
+  }
+
   async getWatchBatchSet(sessionId) {
     await this._ensureInit();
     try {
@@ -102,8 +136,8 @@ class AzureStorageStore {
   }
 
   // One overwriteable slot per host, shared by all Function instances. No new resource or business record.
-  async getProtocolProbe(hostId) {
-    await this._ensureInit();
+  async getProtocolProbe(hostId, { readOnly = false } = {}) {
+    if (!readOnly) await this._ensureInit();
     try {
       const row = await this.sessionsTable.getEntity('protocol-probe', hostId);
       return { etag: row.etag, value: JSON.parse(row.payloadJson) };
@@ -135,16 +169,20 @@ class AzureStorageStore {
     }
   }
 
-  async claimRoomBatchSweep(nowMs, leaseUntil) {
+  async claimRoomBatchSweep(nowMs, leaseUntil, { baseRetryOnly = false } = {}) {
     const previous = await this._getRoomBatchSweepEntity();
-    if (Date.parse(previous?.notBefore) > nowMs) return false;
     const cursorJson = previous?.cursorJson ?? 'null';
-    const entity = { ...ROOM_BATCH_SWEEP_ROW, notBefore: new Date(leaseUntil).toISOString(), cursorJson };
-    const cursor = JSON.parse(cursorJson);
+    const claim = planRoomBatchSweepClaim(JSON.parse(cursorJson), nowMs, {
+      notBefore: Date.parse(previous?.notBefore) || 0,
+      retryReady: previous?.retryReady === true, nextScanAt: previous?.nextScanAt, baseRetryOnly,
+    });
+    if (!claim) return false;
+    const entity = { ...ROOM_BATCH_SWEEP_ROW, notBefore: new Date(leaseUntil).toISOString(), cursorJson,
+      ...(baseRetryOnly ? { nextScanAt: claim.nextScanAt } : {}) };
     try {
       if (previous) await this.sessionsTable.updateEntity(entity, 'Replace', { etag: previous.etag });
       else await this.sessionsTable.createEntity(entity);
-      return { cursor };
+      return claim;
     } catch (error) {
       if (error.statusCode === (previous ? 412 : 409)) return false;
       throw error;
@@ -157,6 +195,7 @@ class AzureStorageStore {
     try {
       await this.sessionsTable.updateEntity({
         ...ROOM_BATCH_SWEEP_ROW, notBefore: new Date(nextAt).toISOString(), cursorJson: JSON.stringify(cursor),
+        retryReady: Boolean(cursor?.baseRetries?.length),
       }, 'Replace', { etag: previous.etag });
       return true;
     } catch (error) {
@@ -342,15 +381,27 @@ class AzureStorageStore {
     this._initialized = true;
   }
 
-  async upsertHost(host, { maxRetries = 8 } = {}) {
+  async upsertHost(host, { maxRetries = 8, onCommitted, isUpdateAvailable, authOnly = false, authObservedAtMs = Date.now() } = {}) {
     await this._ensureInit();
     const safeHostId = sanitizeId(host.hostId);
     const supportsCas = typeof this.hostsTable?.updateEntity === 'function'
       && typeof this.hostsTable?.createEntity === 'function';
-    const buildEntity = (existingPayload) => {
+    const buildEntity = (existing) => {
       const nowMs = Date.now();
       const now = new Date(nowMs).toISOString();
-      const parsed = existingPayload ? readPersistedHost(existingPayload) : {};
+      const parsed = existing ? readPersistedHost(JSON.parse(existing.payloadJson || '{}')) : {};
+      const cordon = readHostCordon(existing);
+      const adapterType = String(host.adapterType || parsed.adapterType || 'dsh');
+      const auth = adapterType === 'copilot-cli' ? nextCopilotAuth(parsed, host.copilotAuthStatus, authObservedAtMs) : null;
+      if (authOnly) {
+        if (!auth || !existing) return null;
+        if (!supportsCas || !existing.etag || existing.etag === '*') throw new Error('Host auth update requires a storage ETag.');
+        const record = fitHostRecordToBudget({ ...parsed, ...auth });
+        return { record: { ...record, ...cordon }, entity: {
+          partitionKey: 'host', rowKey: safeHostId, lastSeenAt: existing.lastSeenAt, ...cordon,
+          payloadJson: JSON.stringify(record),
+        } };
+      }
       const askRuntimeFenceAt = nextAskRuntimeFence(host, parsed, nowMs);
       if (askRuntimeFenceAt === null) return null;
       const workspaceTree = Array.isArray(host.workspaceTree)
@@ -381,15 +432,23 @@ class AzureStorageStore {
       const updateStatus = Object.hasOwn(host, 'updateStatus') ? host.updateStatus : parsed.updateStatus;
       const startedAtSource = Object.hasOwn(host, 'startedAt') ? host.startedAt : parsed.startedAt;
       const askRuntimeId = Object.hasOwn(host, 'askRuntimeId') ? host.askRuntimeId : parsed.askRuntimeId;
-      const record = fitHostRecordToBudget({
+      const merged = {
         hostId: safeHostId,
         displayName: String(host.displayName || parsed.displayName || host.hostId).slice(0, 60),
-        adapterType: String(host.adapterType || parsed.adapterType || 'dsh'),
+        adapterType,
+        ...(adapterType === 'copilot-cli' ? {
+          copilotAuthStatus: parsed.copilotAuthStatus,
+          copilotAuthObservedAt: parsed.copilotAuthObservedAt,
+          copilotAuthFailedAt: parsed.copilotAuthFailedAt,
+          ...auth,
+        } : {}),
         status: String(host.status || parsed.status || 'online'),
         ...capacity,
+        ...fleetHeartbeatEvidence(host, parsed),
         ...normalizeStoredHostTelemetry(parsed),
         ...normalizeStoredHostTelemetry(host),
         activeTurnIds: host.activeTurnIds ?? null,
+        turnInventory: nextTurnInventory(host, parsed, nowMs),
         turnActivity: host.turnActivity ?? null,
         models: Array.isArray(host.models) ? host.models : (Array.isArray(parsed.models) ? parsed.models : []),
         ...(host.modelsSource || parsed.modelsSource ? { modelsSource: String(host.modelsSource || parsed.modelsSource).slice(0, 24) } : {}),
@@ -399,6 +458,7 @@ class AzureStorageStore {
         scheduledTasks,
         ...(azureAuth ? { azureAuth } : {}),
         ...(githubAuth ? { githubAuth } : {}),
+        copilotQuota: Object.hasOwn(host, 'copilotQuota') ? host.copilotQuota : parsed.copilotQuota,
         ...(controlPlane !== undefined ? { controlPlane } : {}),
         ...(capabilities !== undefined ? { capabilities } : {}),
         version: String(Object.hasOwn(host, 'version') ? (host.version || '') : (parsed.version || '')),
@@ -407,67 +467,44 @@ class AzureStorageStore {
         ...(askRuntimeId ? { askRuntimeId } : {}),
         ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
         ...(updateStatus ? { updateStatus } : {}),
+        ...(Object.hasOwn(parsed, 'updateAvailableSince') ? { updateAvailableSince: parsed.updateAvailableSince } : {}),
         lastSeenAt: now,
         updatedAt: now,
-      });
+      };
+      updateHostLag(merged, parsed, isUpdateAvailable);
+      const record = fitHostRecordToBudget(merged);
       return {
-        record,
+        record: { ...record, ...cordon },
+        previous: existing ? { ...parsed, ...cordon } : null,
         entity: {
           partitionKey: 'host',
           rowKey: record.hostId,
           payloadJson: JSON.stringify(record),
           lastSeenAt: now,
+          ...cordon,
         },
       };
     };
 
-    if (!supportsCas) {
-      let existingPayload = null;
-      const needsMerge = !Array.isArray(host.workspaceTree)
-        || !Array.isArray(host.mcpServers)
-        || !Array.isArray(host.scheduledTasks)
-        || !Object.hasOwn(host, 'azureAuth')
-        || !Object.hasOwn(host, 'githubAuth')
-        || !Object.hasOwn(host, 'controlPlane')
-        || !Object.hasOwn(host, 'capabilities')
-        || !Object.hasOwn(host, 'machineGroupId')
-        || !Object.hasOwn(host, 'loadSummary')
-        || Object.hasOwn(host, 'askRuntimeId');
-      if (needsMerge) {
-        try {
-          const existing = await this.hostsTable.getEntity('host', safeHostId);
-          existingPayload = JSON.parse(existing.payloadJson || '{}');
-        } catch (error) {
-          if (error.statusCode !== 404) throw error;
-        }
-      }
-      const next = buildEntity(existingPayload);
-      if (!next) return null;
-      const { record, entity } = next;
-      await this.hostsTable.upsertEntity(entity, 'Replace');
-      return record;
-    }
-
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
       let existing = null;
-      let existingPayload = null;
       try {
         existing = await this.hostsTable.getEntity('host', safeHostId);
-        existingPayload = JSON.parse(existing.payloadJson || '{}');
       } catch (error) {
         if (error.statusCode !== 404) throw error;
       }
-      const next = buildEntity(existingPayload);
+      const next = buildEntity(existing);
       if (!next) return null;
       const { record, entity } = next;
       try {
-        if (existing && existing.etag) {
+        if (supportsCas && existing?.etag) {
           await this.hostsTable.updateEntity(entity, 'Replace', { etag: existing.etag });
-        } else if (!existing) {
+        } else if (supportsCas && !existing) {
           await this.hostsTable.createEntity(entity);
         } else {
           await this.hostsTable.upsertEntity(entity, 'Replace');
         }
+        onCommitted?.(next.previous);
         return record;
       } catch (error) {
         const isConflict = existing
@@ -483,23 +520,44 @@ class AzureStorageStore {
   async getHost(hostId) {
     try {
       const entity = await this.hostsTable.getEntity('host', sanitizeId(hostId));
-      return readPersistedHost(JSON.parse(entity.payloadJson));
+      return { ...readPersistedHost(JSON.parse(entity.payloadJson)), ...readHostCordon(entity) };
     } catch (error) {
       if (error.statusCode === 404) return null;
       throw error;
     }
   }
 
-  async listHosts() {
+  async setHostCordon(hostId, cordoned, reason, { nowMs = Date.now(), maxRetries = 8, onCommitted } = {}) {
     await this._ensureInit();
+    const rowKey = sanitizeId(hostId);
+    for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+      try {
+        const row = await this.hostsTable.getEntity('host', rowKey);
+        const state = nextHostCordon(row, cordoned, reason, nowMs);
+        if (row.cordoned === state.cordoned && row.cordonedAt === state.cordonedAt
+          && row.cordonedReason === state.cordonedReason) return state;
+        if (!row.etag || row.etag === '*') throw new Error('Host cordon requires a storage ETag.');
+        await this.hostsTable.updateEntity({ partitionKey: 'host', rowKey, ...state }, 'Merge', { etag: row.etag });
+        onCommitted?.(row.cordoned === true);
+        return state;
+      } catch (error) {
+        if (error.statusCode === 404) return null;
+        if (error.statusCode !== 412 || attempt + 1 >= maxRetries) throw error;
+      }
+    }
+    throw new Error(`Host cordon concurrency conflict for ${rowKey}`);
+  }
+
+  async listHosts({ readOnly = false } = {}) {
+    if (!readOnly) await this._ensureInit();
     const out = [];
     for await (const entity of this.hostsTable.listEntities({
       queryOptions: { filter: "PartitionKey eq 'host'" },
     })) {
       try {
-        out.push(readPersistedHost(JSON.parse(entity.payloadJson)));
-      } catch {
-        // skip malformed
+        out.push({ ...readPersistedHost(JSON.parse(entity.payloadJson)), ...readHostCordon(entity) });
+      } catch (error) {
+        if (readOnly) throw error;
       }
     }
     return out;
@@ -745,7 +803,7 @@ class AzureStorageStore {
             .deleteIfExists({ abortSignal: roomSweepSignal() }).catch(() => {});
         }
         if (current && pendingLeaseCompare(current, fence) === 0) {
-          if (current.ackedAt) return reportAcknowledged ? { acknowledged: true } : null;
+          if (current.ackedAt) return reportAcknowledged && !current.retiredUnsent ? { acknowledged: true } : null;
           const committed = await this._readPendingTurnEntity(current);
           if (committed) return committed;
         }
@@ -765,7 +823,9 @@ class AzureStorageStore {
         .deleteIfExists({ abortSignal: roomSweepSignal() }).catch(() => {});
     }
     const latestFence = pendingLeaseCompare(latestEntity, fence);
-    if (latestEntity?.ackedAt) return reportAcknowledged && latestFence === 0 ? { acknowledged: true } : null;
+    if (latestEntity?.ackedAt) {
+      return reportAcknowledged && latestFence === 0 && !latestEntity.retiredUnsent ? { acknowledged: true } : null;
+    }
     if (leaseExpired() || latestFence > 0) return null;
     if (matchedLease && latestFence === 0) {
       const committed = await this._readPendingTurnEntity(latestEntity);
@@ -968,6 +1028,7 @@ class AzureStorageStore {
     maxHops = 5,
     maxParallelWorkers = 5,
     projectRepo = null,
+    projectId = '',
     toolkits = null,
     workspaceKey,
     workspaceId = '',
@@ -1048,6 +1109,8 @@ class AzureStorageStore {
         ...(projectRepo && typeof projectRepo === 'object' ? { projectRepo } : {}),
         ...(Array.isArray(toolkits) && toolkits.length > 0 ? { toolkits } : {}),
       } : {}),
+      ...(!isRoom && !superMaster && sessionRole === PROJECT_COORDINATOR_ROLE
+        ? { sessionRole, projectId, projectRepo, ...(previousSessionId ? { previousSessionId: sanitizeId(previousSessionId) } : {}) } : {}),
       workspaceKey: workspaceKey || memberId,
       workspaceId: String(workspaceId || '').slice(0, 80),
       workspaceTitle: String(workspaceTitle || '').slice(0, 60),
@@ -1127,7 +1190,7 @@ class AzureStorageStore {
     return paged ? out : out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false, githubStatusLease } = {}) {
+  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false, githubStatusLease, hubMemory = false } = {}) {
     await this._ensureInit();
     const id = sanitizeId(sessionId);
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
@@ -1139,12 +1202,21 @@ class AzureStorageStore {
         throw error;
       }
       const existing = JSON.parse(unpackMessagePayloadFromTable(entity).json);
-      const outcome = await mutator(JSON.parse(JSON.stringify(existing)));
+      const memoryTurns = entity.hubMemorypayloadJson !== undefined ? JSON.parse(unpackMessagePayloadFromTable(
+        Object.fromEntries(Object.entries(entity).filter(([key]) => key.startsWith('hubMemory'))
+          .map(([key, value]) => [key.slice('hubMemory'.length), value])),
+      ).json) : {};
+      const outcome = await mutator(JSON.parse(JSON.stringify(existing)), hubMemory ? memoryTurns : undefined);
       if (!outcome || outcome.abort) {
         return { session: existing, result: outcome ? outcome.result : null };
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
       const updated = { ...existing, ...patch, updatedAt: preserveUpdatedAt ? existing.updatedAt : new Date().toISOString() };
+      const nextMemory = outcome.memoryTurns || entity.hubMemorypayloadJson !== undefined
+        ? require('./hubMemory').pruneMemoryTurns(outcome.memoryTurns || memoryTurns, updated) : {};
+      const privateWrite = Object.keys(nextMemory).length
+        ? Object.fromEntries(Object.entries(packSessionPayloadForTable(nextMemory)).map(([key, value]) => [`hubMemory${key}`, value]))
+        : {};
       const sessionWrite = {
         partitionKey: 'session',
         rowKey: updated.sessionId,
@@ -1152,6 +1224,7 @@ class AzureStorageStore {
         hostId: updated.hostId,
         updatedAt: updated.updatedAt,
         ...packSessionPayloadForTable(updated),
+        ...privateWrite,
       };
       try {
         if (githubStatusLease) {
@@ -1216,8 +1289,8 @@ class AzureStorageStore {
     return true;
   }
 
-  _downloadJsonBlob(blobKey) {
-    const abortSignal = roomSweepSignal();
+  _downloadJsonBlob(blobKey, signal) {
+    const abortSignal = roomSweepSignal(signal);
     abortSignal?.throwIfAborted();
     return this.blobContainer.getBlockBlobClient(blobKey).downloadToBuffer(0, undefined, { abortSignal });
   }
@@ -1239,20 +1312,18 @@ class AzureStorageStore {
     };
   }
 
-  async _readWorkOrderPayload(entity, { projection = 'full', allowBlobRead = true } = {}) {
+  async _readWorkOrderPayload(entity, { projection = 'full', allowBlobRead = true, abortSignal } = {}) {
+    abortSignal?.throwIfAborted();
     if (projection === 'summary' && typeof entity.listSummaryJson === 'string' && entity.listSummaryJson) {
       try {
         const summary = JSON.parse(entity.listSummaryJson);
-        if (allowBlobRead && summary.inboxPrIdentityVersion !== WORK_ORDER_INBOX_PR_IDENTITY_VERSION) {
-          summary.legacyInboxSummary = true;
-        }
-        return summary;
+        if (!allowBlobRead || summary.inboxPrIdentityVersion === WORK_ORDER_INBOX_PR_IDENTITY_VERSION) return summary;
       } catch {}
     }
     const unpacked = unpackMessagePayloadFromTable(entity);
     if (unpacked.mode === 'blob' && !allowBlobRead) return null;
     const raw = unpacked.mode === 'blob'
-      ? (await this._downloadJsonBlob(unpacked.blobKey)).toString('utf8')
+      ? (await this._downloadJsonBlob(unpacked.blobKey, abortSignal)).toString('utf8')
       : unpacked.json;
     const parsed = JSON.parse(raw);
     return (projection === 'summary' && unpacked.mode === 'blob') ? buildWorkOrderListSummary(parsed) : parsed;
@@ -1266,7 +1337,7 @@ class AzureStorageStore {
       if (!currentExecutor(record, orderAction[1].rowKey, lease)) return false;
       if (!row.etag || row.etag === '*') throw new Error('An executor claim requires a storage ETag.');
       // Takeover and publication compete on this exact ETag. A loser cannot leave an order or append behind.
-      const payloadJson = JSON.stringify({ ...record, committed: !lease.temporary });
+      const payloadJson = JSON.stringify({ ...record, committed: !lease.temporary && !lease.release });
       await writeOrder(this.sessionsTable, orderAction, previous,
         ['update', { ...address, payloadJson }, 'Replace', { etag: row.etag }]);
       return true;
@@ -1293,6 +1364,7 @@ class AzureStorageStore {
       rowKey: wid,
       roomId: rid,
       updatedAt: now,
+      ...workOrderClaimFields(record),
       ...await this._packWorkOrderPayload(record),
     };
     const discard = async () => {
@@ -1329,11 +1401,48 @@ class AzureStorageStore {
     const wid = sanitizeId(workOrderId);
     try {
       const entity = await this.sessionsTable.getEntity(`wo_${rid}`, wid, { abortSignal });
-      return await this._readWorkOrderPayload(entity);
+      return await this._readWorkOrderPayload(entity, { abortSignal });
     } catch (error) {
       if (error.statusCode === 404) return null;
       throw error;
     }
+  }
+
+  async listQueuedClaimRefs(hostId, limit, { abortSignal = roomSweepSignal() } = {}) {
+    await this._ensureInit();
+    const host = escapeOdata(hostId);
+    const filter = `PartitionKey ge 'wo_' and PartitionKey lt 'wo\`' and (${CLAIM_HOST_FIELDS.map((field) => `${field} eq '${host}'`).join(' or ')})`;
+    const pages = this.sessionsTable.listEntities({
+      queryOptions: { filter, select: ['rowKey', 'roomId', 'claimMemberId'] },
+      abortSignal,
+    }).byPage({ maxPageSize: limit });
+    const out = [];
+    for await (const page of pages) {
+      abortSignal?.throwIfAborted();
+      for (const row of page) out.push({ roomId: row.roomId, workOrderId: row.rowKey, memberId: row.claimMemberId });
+      if (out.length >= limit) break;
+    }
+    abortSignal?.throwIfAborted();
+    return out.slice(0, limit);
+  }
+
+  async listClaimFences({ abortSignal = roomSweepSignal() } = {}) {
+    await this._ensureInit();
+    // Negating equality retains legacy rows with no projection; a property comparison alone would omit them.
+    const filter = "PartitionKey ge 'wo_' and PartitionKey lt 'wo`' and PartitionKey ne 'wo_dispatch' and RowKey ge '-' and not (claimFenceJson eq 'null')";
+    const pages = this.sessionsTable.listEntities({ queryOptions: { filter }, abortSignal }).byPage({ maxPageSize: 128 });
+    const fences = [];
+    for await (const page of pages) {
+      abortSignal?.throwIfAborted();
+      const current = page.filter((row) => row.roomId);
+      const entries = await mapWithConcurrency(current, WORK_ORDER_BLOB_READ_CONCURRENCY, async (row) => (
+        row.claimFenceJson !== undefined ? JSON.parse(row.claimFenceJson)
+          : claimFence(await this._readWorkOrderPayload(row, { abortSignal }))
+      ));
+      fences.push(...entries.filter(Boolean));
+    }
+    abortSignal?.throwIfAborted();
+    return fences;
   }
 
   async listWorkOrders(roomId, limit = 50, {
@@ -1349,7 +1458,7 @@ class AzureStorageStore {
         page.push(entity);
         if (page.length === limit) break;
       }
-      const loaded = await Promise.allSettled(page.map((entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead })));
+      const loaded = await Promise.allSettled(page.map((entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead, abortSignal })));
       return loaded.map((result) => {
         if (result.status === 'rejected') throw result.reason;
         return result.value;
@@ -1362,7 +1471,7 @@ class AzureStorageStore {
     const out = await mapWithConcurrency(
       entities,
       WORK_ORDER_BLOB_READ_CONCURRENCY,
-      (entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead }),
+      (entity) => this._readWorkOrderPayload(entity, { projection, allowBlobRead, abortSignal }),
     );
     return out.filter(Boolean)
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
@@ -1641,37 +1750,104 @@ class AzureStorageStore {
   }
 
   async listSuperMasterMemory(memberId) {
+    return this._listMemoryRows(memberId, 'item');
+  }
+
+  async listHubMemoryProposals(memberId) {
+    return this._listMemoryRows(memberId, 'proposal');
+  }
+
+  async _listMemoryRows(memberId, prefix) {
     await this._ensureInit();
     const partition = superMasterMemoryPartition(memberId);
     const items = [];
     for await (const entity of this.sessionsTable.listEntities({
-      queryOptions: { filter: `PartitionKey eq '${partition}'` },
+      queryOptions: { filter: `PartitionKey eq '${partition}' and RowKey ge '${prefix}:' and RowKey lt '${prefix};'` },
     })) {
-      if (entity.rowKey.startsWith('item:')) items.push(JSON.parse(entity.payloadJson));
+      if (entity.rowKey.startsWith(`${prefix}:`)) {
+        const record = this._parseMemoryRow(entity, prefix);
+        if (record) items.push(record);
+      }
     }
+
     return items;
   }
 
+  _parseMemoryRow(entity, prefix = 'item') {
+    try {
+      const entry = JSON.parse(entity.payloadJson);
+      if (entry && `${prefix}:${entry.id}` === entity.rowKey) return entry;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+    console.warn('[hub-memory] Malformed memory row excluded.');
+    return null;
+  }
+
+  async getHubMemory(memberId, memoryId) {
+    await this._ensureInit();
+    try {
+      return this._parseMemoryRow(await this.sessionsTable.getEntity(superMasterMemoryPartition(memberId), `item:${memoryId}`));
+    } catch (error) {
+      if (error.statusCode === 404) return null;
+      throw error;
+    }
+  }
+
+  listProjects(memberId, options) { return projects.listAzureProjects(this, memberId, options); }
+  getProject(memberId, projectId) { return projects.getAzureProject(this, memberId, projectId); }
+  saveProject(memberId, project, options) { return projects.saveAzureProject(this, memberId, project, options); }
+  deleteProject(memberId, projectId, options) { return projects.deleteAzureProject(this, memberId, projectId, options); }
+
   async mutateSuperMasterMemory(memberId, mutator) {
+    return this._mutateMemoryPartition(memberId, (items) => {
+      const next = mutator(items);
+      return { items: Array.isArray(next) ? next : [next], result: Array.isArray(next) ? next[0] : next };
+    });
+  }
+
+  async mutateHubMemoryProposals(memberId, runId, mutator) {
+    return this._mutateMemoryPartition(memberId, mutator, { proposals: true, runId });
+  }
+
+  async _mutateMemoryPartition(memberId, mutator, { proposals = false, runId } = {}) {
     await this._ensureInit();
     const partitionKey = superMasterMemoryPartition(memberId);
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      let guard = null;
-      try {
-        guard = await this.sessionsTable.getEntity(partitionKey, 'guard');
-      } catch (error) {
-        if (error.statusCode !== 404) throw error;
+    const get = async (rowKey) => {
+      try { return await this.sessionsTable.getEntity(partitionKey, rowKey); }
+      catch (error) {
+        if (error.statusCode === 404) return null;
+        throw error;
       }
-      const next = mutator(await this.listSuperMasterMemory(memberId));
+    };
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const guard = await get('guard');
+      const receipt = runId ? await get(`dream_run:${runId}`) : null;
+      const next = await mutator(await this.listSuperMasterMemory(memberId),
+        proposals ? await this.listHubMemoryProposals(memberId) : [], receipt ? JSON.parse(receipt.payloadJson) : null);
+      const action = (prefix, item, method = 'upsert') => {
+        const entity = { partitionKey, rowKey: `${prefix}:${item.id}`, payloadJson: JSON.stringify(item) };
+        return method === 'create' ? ['create', entity] : ['upsert', entity, 'Replace'];
+      };
+      const writes = [
+        ...(next.items || []).map((item) => action('item', item)),
+        ...(next.proposals || []).map((item) => action('proposal', item)),
+        ...(next.receipt ? [action('dream_run', { ...next.receipt, id: runId }, 'create')] : []),
+      ];
+      if (!writes.length) return next.result;
       const guardEntity = { partitionKey, rowKey: 'guard', revision: crypto.randomUUID() };
       const actions = [
         guard ? ['update', guardEntity, 'Replace', { etag: guard.etag }] : ['create', guardEntity],
-        ['upsert', { partitionKey, rowKey: `item:${next.id}`, payloadJson: JSON.stringify(next) }, 'Replace'],
+        ...writes,
       ];
       try {
         // The partition guard serializes creates, edits and reactivation across Function instances.
-        await this.sessionsTable.submitTransaction(actions);
-        return next;
+        const response = await this.sessionsTable.submitTransaction(actions);
+        const failure = response.subResponses.find(({ status }) => status < 200 || status >= 300);
+        if (failure || response.subResponses.length !== actions.length) {
+          throw Object.assign(new Error('Memory transaction did not confirm every write.'), { statusCode: failure?.status });
+        }
+        return next.result;
       } catch (error) {
         if (error.statusCode !== 409 && error.statusCode !== 412) throw error;
       }
@@ -1698,9 +1874,10 @@ class AzureStorageStore {
     return record;
   }
 
-  createGithubOperation(record) { return githubOperations.createGithubOperation(this, record); }
+  createGithubOperation(...args) { return githubOperations.createGithubOperation(this, ...args); }
   getGithubOperation(id) { return githubOperations.getGithubOperation(this, id); }
-  getActiveGithubOperation(hostId, profileId) { return githubOperations.getActiveGithubOperation(this, hostId, profileId); }
+  getActiveGithubOperation(...args) { return githubOperations.getActiveGithubOperation(this, ...args); }
+  listGithubMachineOperations(ids) { return githubOperations.listGithubMachineOperations(this, ids); }
   updateGithubOperation(id, mutate) { return githubOperations.updateGithubOperation(this, id, mutate); }
   getGithubStatusRevision(...args) { return githubOperations.getGithubStatusRevision(this, ...args); }
   claimGithubStatus(...args) { return githubOperations.claimGithubStatus(this, ...args); }
@@ -1713,8 +1890,8 @@ class AzureStorageStore {
   getActiveCopilotAuthOperation(hostId) { return copilotAuthOperations.getActiveCopilotAuthOperation(this, hostId); }
   updateCopilotAuthOperation(id, mutate) { return copilotAuthOperations.updateCopilotAuthOperation(this, id, mutate); }
 
-  async getGithubConfig(memberId) {
-    await this._ensureInit();
+  async getGithubConfig(memberId, { readOnly = false } = {}) {
+    if (!readOnly) await this._ensureInit();
     const mid = sanitizeId(memberId);
     if (!mid) return null;
     try {
@@ -1919,6 +2096,7 @@ class AzureStorageStore {
       if (!outcome || outcome.abort) {
         return { workOrder: existing, result: outcome ? outcome.result : null };
       }
+      if (outcome.maintenance && entity.checkpointSessionId) return { workOrder: existing, result: null };
       if (entity.checkpointSessionId) await invalidateWakeCheckpoint(this, entity, outcome.checkpointGuard);
       if (outcome.checkpointGuard) {
         if (!entity.etag || entity.etag === '*') throw new Error('A checkpoint reservation requires a storage ETag.');
@@ -1932,7 +2110,9 @@ class AzureStorageStore {
         }
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
-      const updated = fitWorkOrderRecordToBudget({ ...existing, ...patch, updatedAt: new Date().toISOString() });
+      const nextOrder = { ...existing, ...patch, updatedAt: outcome.maintenance ? existing.updatedAt : new Date().toISOString() };
+      Object.assign(nextOrder, closedHumanBoundaryPatch(nextOrder));
+      const updated = outcome.maintenance ? nextOrder : fitWorkOrderRecordToBudget(nextOrder);
       const payloadFields = await this._packWorkOrderPayload(updated);
       try {
         const next = {
@@ -1940,10 +2120,12 @@ class AzureStorageStore {
           rowKey: wid,
           roomId: rid,
           updatedAt: updated.updatedAt,
+          ...workOrderClaimFields(updated),
           ...payloadFields,
         };
-        if (executor) {
-          if (!await this._commitExecutor(rid, executor, ['update', next, 'Replace', { etag: entity.etag }], entity)) {
+        const claim = outcome.releaseExecutor ? { ...outcome.releaseExecutor, release: true } : executor;
+        if (claim) {
+          if (!await this._commitExecutor(rid, claim, ['update', next, 'Replace', { etag: entity.etag }], entity)) {
             if (payloadFields.payloadBlobKey) await this.blobContainer.getBlockBlobClient(payloadFields.payloadBlobKey).deleteIfExists();
             return { workOrder: existing, result: { staleExecutor: true } };
           }
@@ -1977,6 +2159,7 @@ class AzureStorageStore {
     const preview = contentText.slice(0, 100);
     const hidden = message.hidden === true;
     const replyToMeta = normalizeReplyToMeta(message.replyToMeta);
+    const compactMeta = normalizeCompactMeta(message.compactMeta);
     const buildEntry = (seq) => ({
       messageId,
       seq,
@@ -2003,7 +2186,8 @@ class AzureStorageStore {
       ...(message.executionError ? { executionError: String(message.executionError).slice(0, 400) } : {}),
       ...(message.dispatchMeta && typeof message.dispatchMeta === 'object' ? { dispatchMeta: message.dispatchMeta } : {}),
       ...(message.superMasterRun && typeof message.superMasterRun === 'object' ? { superMasterRun: message.superMasterRun } : {}),
-      ...(message.compactMeta ? { compactMeta: { runnerEpoch: message.compactMeta.runnerEpoch } } : {}),
+      ...(compactMeta ? { compactMeta } : {}),
+      ...messageResetMeta(message),
       ...(message.fromSessionId ? { fromSessionId: sanitizeId(message.fromSessionId) } : {}),
       ...(message.fromSessionTitle ? { fromSessionTitle: String(message.fromSessionTitle).slice(0, 80) } : {}),
       ...(message.fromHostId ? { fromHostId: sanitizeId(message.fromHostId) } : {}),
@@ -2134,12 +2318,18 @@ class AzureStorageStore {
     return messageIndex.readToolTelemetry(this.messagesTable, sanitizeId(sessionId), limit, abortSignal);
   }
 
-  async listMessagePage(sessionId, { limit = 60, before = '', after = '', readOnly = false } = {}) {
+  async listMessagePage(sessionId, { limit = 60, before = '', after = '', readOnly = false, includeLegacy = false } = {}) {
     if (!readOnly) await this._ensureInit();
     const partitionKey = sanitizeId(sessionId);
     let state = await messageIndex.getIndexState(this.messagesTable, partitionKey);
     if (!state?.ready) {
-      if (readOnly) return { ...messagePage([], 0, false), unavailable: true };
+      if (readOnly) {
+        if (!includeLegacy || before || after) return { ...messagePage([], 0, false), unavailable: true };
+        const rows = await messageIndex.readLegacyPage(this.messagesTable, partitionKey, limit + 1);
+        const messages = await mapWithConcurrency(rows.slice(0, limit), WORK_ORDER_BLOB_READ_CONCURRENCY,
+          (row) => this._decodeMessage(row));
+        return messagePage(messages.sort(messageIndex.compareMessages), rows.length, rows.length > limit);
+      }
       if (!await this.getSession(partitionKey)) return before || after ? null : messagePage([], 0, false);
       state = await this._ensureMessageIndex(partitionKey);
     }
@@ -2734,7 +2924,7 @@ class AzureStorageStore {
       updatedAt: now,
       tokenRotatedAt: tokenHash ? now : ((prev && prev.tokenRotatedAt) || now),
       roles: sanitizeAgentLabels(roles === undefined ? prev && prev.roles : roles),
-      mutedDefects: sanitizeAgentLabels(mutedDefects === undefined ? prev && prev.mutedDefects : mutedDefects),
+      mutedDefects: sanitizeAgentLabels(mutedDefects === undefined ? prev && prev.mutedDefects : mutedDefects, 'mutedDefects'),
     };
     await this.authTable.upsertEntity({
       partitionKey: 'agent',
@@ -2756,19 +2946,42 @@ class AzureStorageStore {
     }
   }
 
-  async listAgentNodes() {
-    await this._ensureInit();
+  async listAgentNodes({ readOnly = false } = {}) {
+    if (!readOnly) await this._ensureInit();
     const out = [];
     for await (const entity of this.authTable.listEntities({
       queryOptions: { filter: "PartitionKey eq 'agent'" },
     })) {
       try {
         out.push(JSON.parse(entity.payloadJson));
-      } catch {
-        // skip
+      } catch (error) {
+        if (readOnly) throw error;
       }
     }
     return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async mutateAgentMutedDefects(agentId, mutate) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const row = await this.authTable.getEntity('agent', agentId);
+        const node = JSON.parse(row.payloadJson);
+        const current = node.mutedDefects || [];
+        const mutedDefects = mutate(current);
+        if (mutedDefects === current) return current;
+        if (!row.etag || row.etag === '*') throw new Error('Agent mutation requires a storage ETag.');
+        await this.authTable.updateEntity({
+          partitionKey: 'agent', rowKey: agentId,
+          payloadJson: JSON.stringify({ ...node, mutedDefects, updatedAt: new Date().toISOString() }),
+        }, 'Merge', { etag: row.etag });
+        this._bumpLedgerRevision();
+        return mutedDefects;
+      } catch (error) {
+        if (error.statusCode === 404) return null;
+        if (error.statusCode !== 412) throw error;
+      }
+    }
+    throw Object.assign(new Error('Agent changed. Refresh and retry.'), { code: 'FLEET_MUTE_CONFLICT' });
   }
 
   async deleteAgentNode(agentId) {

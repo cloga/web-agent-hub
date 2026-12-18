@@ -834,10 +834,14 @@ test('DSH 0.2.3 contract: createCordisRunner uses AgentHandle, UserMessage, assi
   assert.deepEqual(sentMessages[0].source, { kind: 'user' });
   assert.deepEqual(sentMessages[0].content, [{ type: 'text', text: '帮我查一下' }]);
   assert.deepEqual(deltas, ['Reading `#334`', '你好', '世界']);
-  assert.deepEqual(tools, [
+  assert.deepEqual(tools.map(({ label, lifecycle: { runaway, ...lifecycle } }) => ({ label, lifecycle })), [
     { label: '正在调用 read_file…', lifecycle: { id: 'dsh-call', phase: 'start', name: 'read_file', at: 100 } },
     { label: '工具执行失败，正在调整方案…', lifecycle: { id: 'dsh-call', phase: 'finish', at: 200, success: false, errorKind: 'not_found' } },
   ]);
+  assert.match(tools[0].lifecycle.runaway?.argsHash ?? '', /^[0-9a-f]{64}$/);
+  assert.match(tools[1].lifecycle.runaway?.outcomeHash ?? '', /^[0-9a-f]{64}$/);
+  assert.equal(tools[1].lifecycle.runaway.outcomeKind, 'error');
+  assert.doesNotMatch(JSON.stringify(tools), /private/);
 
   // Verify cancel passes AgentCancelCause { kind: 'user' }
   const acCancel = new AbortController();
@@ -992,7 +996,10 @@ test('policy: readonly requests are deny-first, permit URL and read-only MCP, an
       { kind: 'mcp', toolName: 'lookup_document', readOnly: true },
       { kind: 'mcp', toolName: 'github-mcp-server-get_file_contents' },
       { kind: 'mcp', serverName: 'github-mcp-server', toolName: 'get_file_contents' },
-      ...[...SUPER_MASTER_HUB_ORCHESTRATION_TOOLS].map((toolName) => ({ kind: 'mcp', toolName })),
+      { kind: 'custom-tool', toolName: 'create_project', registeredHubTool: true },
+      { kind: 'mcp', serverName: 'catalog', toolName: 'list_projects', readOnly: true },
+      ...[...SUPER_MASTER_HUB_ORCHESTRATION_TOOLS].filter((toolName) => !['create_project', 'list_projects'].includes(toolName))
+        .map((toolName) => ({ kind: 'mcp', toolName })),
     ]) {
       assert.equal(isPermissionAllowedUnderLocalEditPolicy(req, policy), true, JSON.stringify(req));
     }
@@ -1005,6 +1012,11 @@ test('policy: readonly requests are deny-first, permit URL and read-only MCP, an
       { kind: 'mcp', toolName: 'github-mcp-server-get_file_contents', readOnly: false },
       { kind: 'mcp', toolName: 'dispatch_task', serverName: 'untrusted' },
       { kind: 'mcp', toolName: 'list_repo_pull_requests', serverName: 'untrusted', readOnly: true },
+      { kind: 'mcp', toolName: 'get_github_auth_status', serverName: 'untrusted', readOnly: true },
+      { kind: 'mcp', toolName: 'create_project', serverName: 'untrusted', readOnly: true },
+      { kind: 'mcp', toolName: 'list_projects', readOnly: true },
+      { kind: 'custom-tool', toolName: 'create_project' },
+      { kind: 'custom-tool', toolName: 'create_project', registeredHubTool: true, readOnly: false },
       { kind: 'url', managedApprovalRequired: true }, { kind: 'read', requestSandboxBypass: true },
       { kind: 'hook' }, { kind: 'memory' }, {},
     ]) {
@@ -1039,6 +1051,89 @@ test('Super Master PR snapshot uses one shared authenticated, source-bound Hub r
     state: 'open', limit: '20', includeChecks: 'false',
   });
 });
+
+test('Super Master GitHub Auth status is a source-bound Hub read and surfaces Hub denials', async () => {
+  const denial = { ok: false, code: 'HOST_MISMATCH', error: 'Forbidden' };
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test', hostId: 'fixture', hostToken: 'fixture-token',
+    fetchImpl: async (url, opts) => {
+      assert.equal(new URL(url).pathname, '/api/super-master/github-auth');
+      assert.deepEqual(Object.fromEntries(new URL(url).searchParams), {
+        superMasterSessionId: 'super-master', sourceMessageId: 'human-message',
+        hostId: 'fixture', profileId: 'work', includeEvents: 'false',
+      });
+      assert.equal(opts.method, 'GET');
+      assert.equal(opts.body, undefined);
+      return Response.json(denial, { status: 403 });
+    },
+  });
+  const tool = bridge.buildSuperMasterToolSpecs({ sessionId: 'super-master', sourceMessageId: 'human-message' })
+    .find(({ name }) => name === 'get_github_auth_status');
+  assert.deepEqual(await tool.execute({ hostId: 'fixture', profileId: 'work', includeEvents: false }),
+    { ...denial, httpStatus: 403 });
+});
+
+test('Super Master shared reads omit nullable optional query arguments', async () => {
+  const calls = [];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test', hostId: 'fixture', hostToken: 'fixture-token',
+    fetchImpl: async (url) => {
+      calls.push(new URL(url));
+      return Response.json({ ok: true });
+    },
+  });
+  const tools = bridge.buildSuperMasterToolSpecs({ sessionId: 'chief', sourceMessageId: 'human-message' });
+  await tools.find(({ name }) => name === 'get_github_auth_status')
+    .execute({ hostId: null, profileId: null, includeEvents: null });
+  await tools.find(({ name }) => name === 'list_repo_pull_requests')
+    .execute({ repo: 'sample/repo', state: null, limit: null, includeChecks: null });
+  await bridge.getWorkOrderStatus({ sessionId: 'chief', status: null, limit: null });
+
+  assert.deepEqual(calls.map(({ searchParams }) => Object.fromEntries(searchParams)), [
+    { superMasterSessionId: 'chief', sourceMessageId: 'human-message' },
+    { superMasterSessionId: 'chief', sourceMessageId: 'human-message', repo: 'sample/repo' },
+    {},
+  ]);
+});
+
+test('Chief Project tools bind the source and surface a duplicate Project without replay', async () => {
+  const calls = [];
+  const existingProject = { projectId: 'proj_existing', name: 'Platform', primaryRepo: 'acme/platform' };
+  const conflict = { ok: false, code: 'PROJECT_PRIMARY_REPO_EXISTS', error: 'Active Project already exists.', existingProject };
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test', hostId: 'fixture', hostToken: 'fixture-token',
+    fetchImpl: async (url, opts) => {
+      calls.push({ url: new URL(url), opts });
+      return opts.method === 'GET' ? Response.json({ ok: true, projects: [existingProject] })
+        : Response.json(conflict, { status: 409 });
+    },
+  });
+  const tools = bridge.buildSuperMasterToolSpecs({ sessionId: 'chief', sourceMessageId: 'message-1', includeProjectTools: true });
+  const list = tools.find(({ name }) => name === 'list_projects');
+  const create = tools.find(({ name }) => name === 'create_project');
+  assert.ok(list && create);
+  for (const { name } of [list, create]) assert.equal(isToolAllowedUnderLocalEditPolicy(name, 'orchestrate_only'), true);
+  assert.deepEqual(await list.execute({ includeArchived: false, repo: ' acme/platform ' }),
+    { ok: true, httpStatus: 200, projects: [existingProject] });
+  assert.deepEqual(await list.execute({ repo: '  ' }),
+    { ok: true, httpStatus: 200, projects: [existingProject] });
+  const project = { name: 'Platform', primaryRepo: 'Acme/Platform', defaultHostId: 'fixture' };
+  assert.deepEqual(await create.execute(project), { ...conflict, httpStatus: 409 });
+  assert.deepEqual(calls.map(({ url, opts }) => ({
+    path: url.pathname, query: Object.fromEntries(url.searchParams), method: opts.method, body: opts.body,
+  })), [
+    { path: '/api/super-master/projects', query: {
+      superMasterSessionId: 'chief', sourceMessageId: 'message-1', includeArchived: 'false', repo: 'acme/platform',
+    }, method: 'GET', body: undefined },
+    { path: '/api/super-master/projects', query: {
+      superMasterSessionId: 'chief', sourceMessageId: 'message-1',
+    }, method: 'GET', body: undefined },
+    { path: '/api/super-master/projects', query: {
+      superMasterSessionId: 'chief', sourceMessageId: 'message-1',
+    }, method: 'POST', body: JSON.stringify(project) },
+  ]);
+});
+
 for (const mode of [
   { executionMode: 'readonly' },
   { executionMode: 'autopilot', localEditPolicy: 'orchestrate_only' },
@@ -1256,44 +1351,67 @@ test('bridge: readonly approval preserves URL/MCP metadata and denies writes wit
   }
 });
 
-test('DSH 0.2.3 contract: approval/request waterfall delegates non-hub agents via next() and respects req.signal abort', async () => {
+test('DSH approval/request wire preserves aborts, native delegation, readonly ADO and Chief Project boundaries', { timeout: 20_000 }, async (t) => {
   const ctx = createFakeCordisContext();
   const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-apply-'));
 
-  let wsInstance = null;
+  const wsMessage = Promise.withResolvers();
   class MockWs {
     constructor() {
       this.readyState = 1;
-      this.listeners = new Map();
-      wsInstance = this;
     }
-    addEventListener(evt, fn) { this.listeners.set(evt, fn); }
+    addEventListener(evt, fn) {
+      if (evt === 'message') wsMessage.resolve(fn);
+    }
     send() {}
     close() { this.readyState = 3; }
   }
 
-  const mockFetch = async (url) => {
+  const projectBody = { name: 'Platform', primaryRepo: 'acme/platform' };
+  const project = { ...projectBody, projectId: 'proj_platform' };
+  const projectCalls = [];
+  const mockFetch = async (url, opts) => {
     if (url.endsWith('/api/hosts/heartbeat')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
     if (url.endsWith('/api/pubsub/negotiate')) {
       return { ok: true, status: 200, json: async () => ({ mode: 'webpubsub', url: 'wss://mock.example/hub' }) };
+    }
+    if (new URL(url).pathname === '/api/super-master/projects') {
+      projectCalls.push([opts.method, Object.fromEntries(new URL(url).searchParams), opts.body]);
+      return opts.method === 'POST' ? Response.json({ ok: true, project }, { status: 201 })
+        : Response.json({ ok: true, projects: [project] });
     }
     return { ok: true, status: 201, json: async () => ({ ok: true }) };
   };
 
   let releaseTurn;
-  let capturedAgent;
+  let turnReady;
+  let preexistingProjectTool;
   ctx.agents = {
     get() { return undefined; },
     async create(opts) {
-      capturedAgent = {
+      const registry = new Map();
+      if (preexistingProjectTool) registry.set(preexistingProjectTool.name, preexistingProjectTool);
+      const tools = {
+        get: (name) => registry.get(name),
+        register: (tool) => { registry.set(tool.name, tool); return () => registry.delete(tool.name); },
+        schemas: () => [...registry.values()], restrict() {}, guard() {}, presentAs() {},
+      };
+      await opts.setup?.({ tools });
+      const agent = {
         id: opts.sessionId,
         session: { id: opts.sessionId },
         status: 'idle',
+        tools,
         followup() {},
         cancel() { releaseTurn?.(); },
-        whenIdle() { return new Promise((resolve) => { releaseTurn = resolve; }); },
+        whenIdle() {
+          return new Promise((resolve) => {
+            releaseTurn = resolve;
+            turnReady.resolve(agent);
+          });
+        },
       };
-      return { agent: capturedAgent, async dispose() {} };
+      return { agent, async dispose() {} };
     },
   };
 
@@ -1305,6 +1423,11 @@ test('DSH 0.2.3 contract: approval/request waterfall delegates non-hub agents vi
     preventSleep: false,
     fetchImpl: mockFetch,
     WebSocketImpl: MockWs,
+  });
+  t.after(() => {
+    releaseTurn?.();
+    ctx.emit('dispose');
+    fs.rmSync(wsDir, { recursive: true, force: true });
   });
 
   // 1. Non-hub agent MUST delegate to next(), never hijack DSH Desktop native approvals
@@ -1321,25 +1444,27 @@ test('DSH 0.2.3 contract: approval/request waterfall delegates non-hub agents vi
   assert.equal(nonHubOutcome, 'allowed-once');
 
   // 2. Start a hub turn and verify approval/request for THAT exact session is intercepted & abortable
-  await new Promise((r) => setTimeout(r, 10));
-  const msgListener = wsInstance.listeners.get('message');
-  msgListener({
+  const msgListener = await wsMessage.promise;
+  const start = (sessionId, turnId, executionMode, extra = {}) => msgListener({
     data: JSON.stringify({
       type: 'message',
       data: {
         v: '1.0',
         type: 'turn.start',
-        sessionId: 's_family_1',
-        turnId: 't_99',
+        sessionId,
+        turnId,
         payload: {
           prompt: 'hello',
+          executionMode,
           member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner', approvalPolicy: 'ask' },
+          ...extra,
         },
       },
     }),
   });
-  await new Promise((r) => setTimeout(r, 20));
-  assert.ok(capturedAgent, 'hub turn should have created DSH agent');
+  turnReady = Promise.withResolvers();
+  start('s_family_1', 't_99', 'hitl');
+  const capturedAgent = await turnReady.promise;
 
   const reqAbort = new AbortController();
   const hubApprovalPromise = ctx.waterfall(
@@ -1356,8 +1481,74 @@ test('DSH 0.2.3 contract: approval/request waterfall delegates non-hub agents vi
   assert.equal(await hubApprovalPromise, 'cancelled');
 
   releaseTurn();
-  ctx.emit('dispose');
-  fs.rmSync(wsDir, { recursive: true, force: true });
+  turnReady = Promise.withResolvers();
+  start('s_ado_review', 't_ado_review', 'readonly');
+  const readonlyAgent = await turnReady.promise;
+  for (const [fields, expected] of [
+    [{ toolName: 'mcp__ado__repo_get_pull_request_changes' }, 'allowed-once'],
+    [{ toolName: 'mcp__azure-devops__pipelines_get_builds' }, 'allowed-once'],
+    [{ toolName: 'mcp__ado__repo_complete_pull_request' }, 'rejected'],
+    [{ toolName: 'mcp__ado__pipelines_run_pipeline' }, 'rejected'],
+    [{ toolName: 'mcp__ado__unknown' }, 'rejected'],
+    [{ toolName: 'repo_get_pull_request_changes', reason: 'ADO read' }, 'rejected'],
+    [{ toolName: 'mcp__other__repo_get_pull_request_changes' }, 'rejected'],
+    [{ toolName: 'mcp__ado__repo_get_pull_request_changes', kind: 'mcp', serverName: 'other' }, 'rejected'],
+    [{ toolName: 'mcp__ado__repo_get_pull_request_changes', readOnly: false }, 'rejected'],
+  ]) {
+    const outcome = await ctx.waterfall('approval/request',
+      { agent: readonlyAgent, callId: 'call_ado_review', ...fields },
+      async () => assert.fail('Hub-owned approval must not delegate'));
+    assert.equal(outcome, expected, JSON.stringify(fields));
+  }
+
+  const approve = (agent, fields) => ctx.waterfall('approval/request', { agent, callId: 'call_project', ...fields },
+    async () => assert.fail('Hub-owned approval must not delegate'));
+  await t.test('unregistered Project names do not qualify for Hub approval', async () => {
+    for (const toolName of ['create_project', 'list_projects']) {
+      assert.equal(await approve(readonlyAgent, { toolName }), 'rejected', `unregistered ${toolName}`);
+      assert.equal(await approve(readonlyAgent, { kind: 'custom-tool', toolName, registeredHubTool: true }), 'rejected',
+        `unregistered custom ${toolName}`);
+    }
+  });
+  releaseTurn();
+  turnReady = Promise.withResolvers();
+  start('s_chief_projects', 't_chief_projects', 'autopilot', {
+    isSuperMaster: true, localEditPolicy: 'orchestrate_only', sourceMessageId: 'msg_owner',
+  });
+  const chiefAgent = await turnReady.promise;
+  await t.test('external and unsafe writes do not qualify for Hub approval', async () => {
+    for (const fields of [
+      { toolName: 'create_file' },
+      { toolName: 'mcp__other__create_project' },
+      { toolName: 'create_project', kind: 'mcp', readOnly: true },
+      { toolName: 'create_project', serverName: 'other', readOnly: true },
+      { toolName: 'create_project', readOnly: false },
+    ]) {
+      assert.equal(await approve(chiefAgent, fields), 'rejected', JSON.stringify(fields));
+    }
+  });
+  assert.deepEqual(projectCalls, []);
+  for (const [toolName, args, result] of [
+    ['create_project', projectBody, { ok: true, httpStatus: 201, project }],
+    ['list_projects', {}, { ok: true, httpStatus: 200, projects: [project] }],
+  ]) {
+    assert.equal(await approve(chiefAgent, { toolName }), 'allowed-once', toolName);
+    assert.deepEqual(JSON.parse(await chiefAgent.tools.get(toolName).execute(args)), result);
+  }
+  const source = { superMasterSessionId: 's_chief_projects', sourceMessageId: 'msg_owner' };
+  const expectedCalls = [['POST', source, JSON.stringify(projectBody)], ['GET', source, undefined]];
+  assert.deepEqual(projectCalls, expectedCalls);
+
+  releaseTurn();
+  turnReady = Promise.withResolvers();
+  preexistingProjectTool = { name: 'create_project' };
+  start('s_chief_collision', 't_chief_collision', 'autopilot', {
+    isSuperMaster: true, localEditPolicy: 'orchestrate_only', sourceMessageId: 'msg_owner',
+  });
+  const collisionAgent = await turnReady.promise;
+  assert.equal(collisionAgent.tools.get('create_project'), preexistingProjectTool);
+  assert.equal(await approve(collisionAgent, { toolName: 'create_project' }), 'rejected');
+  assert.deepEqual(projectCalls, expectedCalls);
 });
 
 test('bridge: cancellation after partial output never persists or emits a successful completion', async () => {
@@ -2654,6 +2845,59 @@ test('heartbeat controlPlane: forwards only compact telemetry and preserves opti
   assert.deepEqual(payloads.at(-1).controlPlane, {}, 'unknown readiness clears previously persisted toolchains');
 });
 
+test('shared heartbeat includes work-order slots that are still settling on both adapters', async (t) => {
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    let payload;
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example', hostId: 'test', hostToken: 'test-token', adapterType,
+      fetchImpl: async (_url, opts) => { payload = JSON.parse(opts.body); return { ok: true }; },
+    });
+    t.after(() => bridge.stop());
+    bridge._occupiedTurnSlots = 1;
+    bridge.activeSessionTurns.set('s_order', { sessionId: 's_order', turnId: 't_order' });
+    bridge.sessionQueues.set('s_wait', [{ sessionId: 's_wait', turnId: 't_wait' }]);
+    await bridge.sendHeartbeat();
+    assert.equal(payload.busy, true);
+    assert.equal(payload.activeTurnsCount, 1);
+    assert.ok(payload.activeSessionIds.includes('s_order'));
+    assert.deepEqual(payload.activeTurnIds.sort(), ['t_order', 't_wait']);
+  }
+});
+
+test('shared heartbeat does not await or overlap the hinted verification retry request on either adapter', async (t) => {
+  for (const adapterType of ['dsh', 'copilot-cli']) await t.test(adapterType, async (t) => {
+    let advertised = false;
+    let calls = 0;
+    let finish;
+    const gate = new Promise((resolve) => { finish = resolve; });
+    t.after(finish);
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example', hostId: 'test', hostToken: 'test-token', adapterType,
+      fetchImpl: async (url, opts) => {
+        if (url.endsWith('/api/hosts/heartbeat')) {
+          return { ok: true, json: async () => ({ verificationBaseRetryPending: advertised }) };
+        }
+        assert.ok(url.endsWith('/api/hosts/verification-base-retry'));
+        assert.equal(opts.method, 'POST');
+        calls += 1;
+        await gate;
+        return { ok: true, status: 204 };
+      },
+    });
+    t.after(() => bridge.stop());
+    await bridge.sendHeartbeat();
+    assert.equal(calls, 0);
+    advertised = true;
+    await bridge.sendHeartbeat();
+    await bridge.sendHeartbeat();
+    assert.equal(calls, 1, 'one maintenance request must be in flight without blocking heartbeats');
+    finish();
+    await new Promise((resolve) => setImmediate(resolve));
+    await bridge.sendHeartbeat();
+    assert.equal(calls, 2, 'a later hint can resume work');
+  });
+});
+
 test('shared heartbeats separate SSH Git push and GitHub PR readiness on both adapters', async () => {
   const payloads = [];
   for (const adapterType of ['dsh', 'copilot-cli']) {
@@ -2853,6 +3097,49 @@ test('collectWorkspaceTree: inspects workspace git metadata concurrently', async
   assert.ok(maxActive >= 2, `expected concurrent DSH git inspection, got maxActive=${maxActive}`);
   assert.equal(tree[0].git.repo, 'example-owner/repo-1');
   assert.equal(tree[2].git.repo, 'example-owner/repo-3');
+});
+
+test('ADO managed workspaces reuse the same safe checkout across URL aliases, not across projects', async (t) => {
+  const { cloneManagedRepo, loadManagedWorkspaces } = await import('../../shared/gitRepo.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-ado-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const managedRoot = path.join(root, 'repos');
+  const legacy = 'https://team.visualstudio.com/DefaultCollection/O365%20Core/_git/Flight';
+  const urls = new Map();
+  const options = {
+    managedRoot,
+    execFileImpl(_binary, [action, separator, url, target], _options, callback) {
+      assert.deepEqual([action, separator], ['clone', '--']);
+      fs.mkdirSync(target);
+      urls.set(target, url);
+      callback(null, '', '');
+    },
+    execFileSyncImpl(_binary, args) {
+      if (args.includes('--is-inside-work-tree')) return 'true';
+      if (args.includes('symbolic-ref')) return 'refs/heads/main';
+      if (args.includes('get-url')) return `${urls.get(args[1])}\n`;
+      return '';
+    },
+  };
+  const first = await cloneManagedRepo({ ...options, url: legacy });
+  const alias = await cloneManagedRepo({ ...options, url: 'git@ssh.dev.azure.com:v3/team/O365%20Core/Flight' });
+  const other = await cloneManagedRepo({ ...options, repo: 'dev.azure.com/team/other/flight' });
+  assert.equal(first.workspace.git.repo, 'dev.azure.com/team/o365%20core/flight');
+  assert.equal(first.workspace.git.canGitPush, true);
+  assert.equal(first.workspace.git.canCreatePr, false);
+  assert.equal(alias.alreadyExisted, true);
+  assert.equal(alias.workspace.path, first.workspace.path);
+  assert.notEqual(other.workspace.path, first.workspace.path);
+  assert.equal(path.dirname(first.workspace.path), path.join(managedRoot, 'dev.azure.com'));
+  assert.deepEqual(loadManagedWorkspaces(managedRoot).map((ws) => ws.repo),
+    ['dev.azure.com/team/o365%20core/flight', 'dev.azure.com/team/other/flight']);
+  const escapedRoot = path.join(root, 'escaped');
+  const outside = path.join(root, 'outside');
+  fs.mkdirSync(escapedRoot);
+  fs.mkdirSync(outside);
+  fs.symlinkSync(outside, path.join(escapedRoot, 'dev.azure.com'), 'junction');
+  await assert.rejects(cloneManagedRepo({ ...options, managedRoot: escapedRoot, url: legacy }), /托管根目录/);
+  assert.equal(urls.size, 2);
 });
 
 test('gitRepo & bridge: validates repo URLs, inspects local git metadata without mutating, enforces confirm on repo.init and fail-closed requireWorkspacePath', async () => {
@@ -3974,9 +4261,12 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
       [
         'append_task',
         'ask_agents',
+        'create_project',
         'dispatch_task',
+        'get_github_auth_status',
         'get_global_directory',
         'get_task_status',
+        'list_projects',
         'list_repo_pull_requests',
         'manage_task_followup',
         'manage_watch_batch',
@@ -4464,7 +4754,7 @@ test('WebAgentHubBridge: Super Master localEditPolicy=orchestrate_only hard-bloc
 
     const allowedTools = [
       'view', 'read', 'read_file', 'grep', 'glob', 'web_search', 'web_fetch',
-      'get_global_directory', 'list_repo_pull_requests', 'ask_agents', 'dispatch_task', 'append_task',
+      'get_global_directory', 'list_repo_pull_requests', 'get_github_auth_status', 'ask_agents', 'dispatch_task', 'append_task',
       'get_task_status', 'manage_task_followup', 'stop_task', 'verify_task', 'read_session_reference',
     ];
     for (const toolName of allowedTools) {
@@ -4896,6 +5186,111 @@ test('WebAgentHubBridge: WS liveness watchdog probes silent sockets and closes u
   }
 });
 
+test('WebAgentHubBridge: default watchdog waits five minutes before probing', async (t) => {
+  const joins = [];
+  let onTick;
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.mock.method(globalThis, 'setInterval', (tick, period) => {
+    assert.equal(period, 60000);
+    onTick = tick;
+    return 0;
+  });
+  class Socket {
+    readyState = 1;
+    listeners = {};
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    send(frame) { joins.push(JSON.parse(frame)); }
+    close() { this.readyState = 3; }
+  }
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test', hostId: 'worker', hostToken: 'test',
+    runner: {}, WebSocketImpl: Socket,
+    logger: { info() {}, warn() {}, error() {} },
+    fetchImpl: async (url) => ({ ok: true, json: async () => url.includes('/negotiate')
+      ? { mode: 'webpubsub', url: 'wss://host.example.test' } : { pendingTurns: [] } }),
+  });
+  try {
+    await bridge._connect();
+    bridge.ws.listeners.open();
+    assert.equal(joins.length, 1);
+    t.mock.timers.tick(299999);
+    onTick();
+    assert.equal(joins.length, 1);
+    t.mock.timers.tick(1);
+    onTick();
+    assert.equal(joins.length, 2);
+    assert.equal(joins.at(-1).type, 'joinGroup');
+  } finally {
+    bridge.stop();
+  }
+});
+
+test('WebAgentHubBridge: trusted pending notifications pull immediately and again if a poll is in flight', async () => {
+  let releaseFirst;
+  const first = new Promise((resolve) => { releaseFirst = resolve; });
+  let polls = 0;
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test', hostId: 'worker', hostToken: 'test',
+    runner: {},
+    async fetchImpl(url) {
+      assert.equal(new URL(url).pathname, '/api/hosts/pending-turns');
+      if (++polls === 1) await first;
+      return { ok: true, json: async () => ({ pendingTurns: [] }) };
+    },
+  });
+  const data = { type: 'turn.pending', sessionId: 'session', turnId: 'turn', hostId: 'worker' };
+  const notify = (overrides = {}) => bridge._handlePubSubMessage({
+    type: 'message', from: 'server', dataType: 'json', data, ...overrides,
+  });
+  try {
+    await notify({ from: 'group', group: 'host:worker' });
+    await notify({ data: { ...data, hostId: 'other' } });
+    assert.equal(polls, 0);
+    const running = notify();
+    await Promise.resolve();
+    assert.equal(polls, 1);
+    await notify();
+    releaseFirst();
+    await running;
+    assert.equal(polls, 2);
+  } finally {
+    releaseFirst();
+    bridge.stop();
+  }
+});
+
+test('WebAgentHubBridge: skips unchanged native history replay only when the browser has that revision', async () => {
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    let messages = [{ role: 'assistant', content: 'Native-only transcript. '.repeat(400) }];
+    const published = [];
+    const bridge = new WebAgentHubBridge({
+      adapterType, hostId: 'worker', runner: {}, readSessionHistory: async () => messages,
+    });
+    bridge.publishToSession = (_id, type, _turnId, payload) => published.push({ type, payload });
+    const sync = (knownHistoryRevision) => bridge.handleEnvelope({
+      type: 'session.sync', sessionId: 'session',
+      payload: { dshSessionId: 'native-session', knownHistoryRevision },
+    });
+    try {
+      await sync();
+      const { payload } = published.at(-1);
+      assert.match(payload.historyRevision, /^[a-f0-9]{64}$/);
+      assert.deepEqual(payload.messages, messages);
+      published.length = 0;
+      await sync(payload.historyRevision);
+      assert.deepEqual(published.map(({ type }) => type), ['turn.state']);
+      messages = [...messages, { role: 'user', content: 'New local message' }];
+      await sync(payload.historyRevision);
+      assert.deepEqual(published.at(-1).payload.messages, messages);
+      assert.notEqual(published.at(-1).payload.historyRevision, payload.historyRevision);
+      await sync(); // A second browser or old browser still needs the full local transcript.
+      assert.deepEqual(published.at(-1).payload.messages, messages);
+    } finally {
+      bridge.stop();
+    }
+  }
+});
+
 test('WebAgentHubBridge: reapStaleTurns persists terminal timeout to cloud, waits cancel grace, and prevents late turn from releasing successor lock', async () => {
   const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-reap-persist-'));
   const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-reap-lock-'));
@@ -5081,9 +5476,12 @@ test('manage_task_followup & dispatch_task(followup/followupOf): forwards struct
   const dispatchTool = tools.find((t) => t.name === 'dispatch_task');
   const followupTool = tools.find((t) => t.name === 'manage_task_followup');
   assert.ok(dispatchTool && followupTool);
+  assert.deepEqual(dispatchTool.parameters.properties.requiredToolchains.items.enum, ['az', 'playwright']);
 
   await dispatchTool.execute({
-    targetHostId: 'host_w',
+    candidateHostIds: ['host_w', 'host_other'],
+    projectRepo: 'example/project',
+    requiredToolchains: ['az', 'playwright'],
     prompt: 'Do A',
     followup: { precondition: { kind: 'pr_merged', prNumber: 42 }, nextGoal: 'Do B' },
     wakeOnTerminal: true,
@@ -5094,6 +5492,7 @@ test('manage_task_followup & dispatch_task(followup/followupOf): forwards struct
   await followupTool.execute({ workOrderId: 'wo_1', action: 'cancel', reason: 'stop' });
 
   assert.equal(calls.length, 5);
+  assert.deepEqual(calls[0].body.requiredToolchains, ['az', 'playwright']);
   assert.deepEqual(calls[0].body.followup, { precondition: { kind: 'pr_merged', prNumber: 42 }, nextGoal: 'Do B' });
   assert.equal(calls[0].body.wakeOnTerminal, true);
   assert.equal(calls[1].method, 'POST');
@@ -5248,6 +5647,26 @@ test('issue-275: reasoningEffort wires through DSH create, resume, and live reus
     model: 'gpt-5.3-codex',
   });
   assert.equal(resClearLive.telemetry.configuredEffort, undefined);
+
+  await runner.runTurn({
+    sessionId: 's_effort_1',
+    turnId: 't_pinned_model',
+    model: 'github-copilot/another-model',
+    prompt: 'switch away from default',
+    signal: new AbortController().signal,
+  });
+  assert.equal(selectedModels.at(-1).selection.model, 'another-model');
+  await runner.runTurn({
+    sessionId: 's_effort_1',
+    turnId: 't_default_model',
+    useHostDefaultModel: true,
+    reasoningEffort: 'medium',
+    prompt: 'use the host default on the same live agent',
+    signal: new AbortController().signal,
+  });
+  assert.deepEqual(selectedModels.at(-1).selection, {
+    provider: 'github-copilot', model: 'gpt-5.3-codex', reasoningEffort: 'medium',
+  });
 
   // 5. Persisted resume carrying a stale pinned reasoningEffort clears it when resumed with empty reasoningEffort
   liveAgents.clear();
@@ -5628,6 +6047,23 @@ test('WebAgentHubBridge: suppresses unwatched turn.delta and turn.tool WS frames
     assert.equal(triageEvents.filter((e) => e.type === 'turn.delta').length, 0);
     assert.equal(triageEvents.filter((e) => e.type === 'turn.tool').length, 0);
     assert.equal(triageEvents.filter((e) => e.type === 'turn.done').length, 1);
+
+    for (const [turnId, extra, visible] of [
+      ['t_order', { workOrderId: 'wo_1' }, false],
+      ['t_order_room', { workOrderRoomId: 'room_1' }, false],
+      ['t_order_foreground', { workOrderId: 'wo_1', foregroundInteractive: true }, true],
+    ]) {
+      await bridge.handleEnvelope({
+        type: 'turn.start', sessionId: `exec_${turnId}`, hostId: 'sm-host', turnId,
+        payload: { prompt: 'Execute', executionMode: 'readonly', reportFailureToHub: true,
+          member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' }, ...extra },
+      }, { fromHub: true });
+      const types = published.filter((e) => e.turnId === turnId).map((e) => e.type);
+      assert.equal(types.includes('turn.delta'), visible, turnId);
+      assert.equal(types.includes('turn.tool'), visible, turnId);
+      assert.ok(types.includes('turn.done'), turnId);
+      assert.equal(persisted.at(-1).turnId, turnId);
+    }
 
     // 3. Visible interactive session: normal turn.delta and turn.tool streaming unchanged
     await bridge.handleEnvelope({

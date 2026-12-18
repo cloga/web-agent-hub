@@ -290,6 +290,27 @@ test('Azure API config response uses sanitized metadata and config replacement r
   assert.equal((await store.getAzureConfig('owner')).bindings['example-org/repo'].profileId, 'work');
 });
 
+test('Azure DevOps bindings resolve from legacy workspace identity without a GitHub context', async () => {
+  const store = setup();
+  const key = 'dev.azure.com/team/o365%20core/flight%20review';
+  const legacy = 'https://team.visualstudio.com/DefaultCollection/O365%20Core/_git/Flight%20Review';
+  const binding = { profileId: 'work', subscriptionId: UUID };
+  await store.saveAzureConfig('owner', { bindings: { [legacy]: binding } });
+  assert.deepEqual(await store.getAzureConfig('owner'), { bindings: { [key]: binding } });
+  assert.throws(() => azure.sanitizeAzureConfig({ bindings: { [legacy]: binding, [key]: binding } }));
+  assert.throws(() => azure.sanitizeAzureConfig({ bindings: { 'dev.azure.com/team/%2e%2e/repo': binding } }));
+  await store.upsertHost({ hostId: 'pc', workspaceTree: [{
+    workspaceId: 'flight', path: '/flight', git: { repo: key, remoteHost: 'team.visualstudio.com' }, sessions: [],
+  }] });
+  await store.saveGithubConfig('owner', { bindings: { 'example-org/repo': { profileId: 'github-work' } } });
+  const session = await store.createSession({ memberId: 'owner', hostId: 'pc', workspaceId: 'flight',
+    projectRepo: { repo: 'example-org/repo' } });
+  const { prepareHostEnvelope } = require('../src/lib/authRouting');
+  const { payload } = await prepareHostEnvelope(store, 'pc', { type: 'turn.start', sessionId: session.sessionId, payload: {} });
+  assert.deepEqual(payload.azureContext, binding);
+  assert.equal(payload.githubContext, undefined);
+});
+
 test('Azure direct sends and durable fallback share the same allowlisted task context', async () => {
   const store = setup();
   await store.saveAzureConfig('owner', { bindings: { 'example-org/repo': { profileId: 'work' } } });
@@ -445,7 +466,7 @@ test('Azure work-order dispatch and retry freeze bound profiles on both adapter 
   }
 });
 
-test('Azure directory preserves the minimum active ledger and fails explicitly only when irreducible', async () => {
+test('directory caps the ledger and fails explicitly only when host routing is irreducible', async () => {
   const store = setup();
   await store.saveAgentNode({ agentId: 'pc' });
   const room = await store.createSession({ memberId: 'owner', hostId: 'pc', kind: 'room', participants: ['pc'] });
@@ -460,9 +481,22 @@ test('Azure directory preserves the minimum active ledger and fails explicitly o
   for (let index = 120; index < 300; index++) {
     await store.createWorkOrder(room.sessionId, { workOrderId: `live-${index}`, status: 'running', title: 'Active'.repeat(20) });
   }
+  const capped = await handleSuperMasterDirectory(request());
+  assert.equal(capped.status, 200);
+  assert.equal(capped.jsonBody.activeWorkOrdersTotalCount, 300);
+  assert.equal(capped.jsonBody.activeWorkOrdersTruncated, true);
+  await store.upsertHost({
+    hostId: 'pc',
+    workspaceTree: Array.from({ length: 120 }, (_, i) => ({
+      workspaceId: `workspace-${i}-${'w'.repeat(42)}`, path: `/fixtures/repo-${i}`,
+      git: { repo: `owner/${'r'.repeat(80)}-${i}`, pushHealth: 'ok' },
+    })),
+  });
   const irreducible = await handleSuperMasterDirectory(request());
   assert.equal(irreducible.status, 413);
   assert.equal(irreducible.jsonBody.code, 'DIRECTORY_BUDGET_EXCEEDED');
+  assert.ok(irreducible.jsonBody.requiredBytes >= 16000);
+  assert.equal(irreducible.jsonBody.agents, undefined);
   assert.ok(Buffer.byteLength(JSON.stringify(irreducible.jsonBody)) < 16000);
   assert.equal((await store.listWorkOrders(room.sessionId, 200, { includeAll: true })).length, 300);
 });

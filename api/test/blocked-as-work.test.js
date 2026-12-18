@@ -1140,7 +1140,9 @@ test('Red->Green #4: Continuation inheritance, concurrent pivot race across cont
   assert.equal(badShaRes.jsonBody.code, 'CONTINUATION_SHA_MISMATCH');
 
   // Valid handoff to childA and childB (DSH -> Copilot cross-adapter continuation!)
-  const { vs: vsA } = await createChild('wo-child-a');
+  const extendedCriteria = [...CRITERIA, 'Add a regression test for the rework.'];
+  const extendedCriteriaDigest = computeCriteriaDigest(extendedCriteria);
+  const { vs: vsA } = await createChild('wo-child-a', { acceptanceCriteria: extendedCriteria });
   const { vs: vsB } = await createChild('wo-child-b');
   for (const childId of ['wo-child-a', 'wo-child-b']) {
     const handoff = await handleHandoffContinuation(makeReq('room-cont', 'wo-root', {
@@ -1149,6 +1151,7 @@ test('Red->Green #4: Continuation inheritance, concurrent pivot race across cont
     }), { store, env, now });
     assert.equal(handoff.status, 200);
     assert.equal(handoff.jsonBody.blockedAsWork.cumulativeRejections, 1);
+    assert.equal(handoff.jsonBody.blockedAsWork.goalBinding.criteriaDigest, childId === 'wo-child-a' ? extendedCriteriaDigest : CRITERIA_DIGEST);
     assert.equal(handoff.jsonBody.blockedAsWork.firstHandling.adapterType, 'dsh', 'Original firstHandling must remain immutable');
     assert.equal(handoff.jsonBody.blockedAsWork.actualCompensations.at(-1).kind, 'continuation_handoff_inherited');
     assert.equal(handoff.jsonBody.blockedAsWork.actualCompensations.at(-1).adapterType, 'copilot-cli');
@@ -1163,7 +1166,7 @@ test('Red->Green #4: Continuation inheritance, concurrent pivot race across cont
         verdict: 'rejected',
         designId: DESIGN_A,
         reviewedSha: SHA_1,
-        criteriaDigest: CRITERIA_DIGEST,
+        criteriaDigest: extendedCriteriaDigest,
         repo: REPO,
         generation: { batchAttempt: 1, deliveryKey: '1:0', verificationRunId: 'vrun-wo-child-a' },
         evidenceRefs: EVIDENCE_REFS_1,
@@ -1199,6 +1202,7 @@ test('Red->Green #4: Continuation inheritance, concurrent pivot race across cont
   const rootAfterRace = await store.getWorkOrder('room-cont', 'wo-root');
   assert.equal(rootAfterRace.boundedPivot.count, 1);
   assert.equal(rootAfterRace.verificationAttempts, 3);
+  assert.equal(rootAfterRace.blockedAsWork.goalBinding.criteriaDigest, CRITERIA_DIGEST);
 
   // Untrusted ledger cases: missing root & tampered digest -> owned pending_ledger_audit hold, zero fresh budget, zero side-effect replay!
   const { vs: vsOrphan } = await createChild('wo-orphan', {
@@ -2283,6 +2287,42 @@ test('Red->Green #9: CAS retry idempotency, concurrent continuation sync integri
   assert.equal(escChild.escalationTier, 'needs_human_decision');
   assert.equal(escRoot.pendingHumanApproval, true);
   assert.equal(escRoot.blockedAsWork.state, 'awaiting_human_decision');
+
+  await store.mutateWorkOrder('room-s9f', 'wo-s9f-root', () => ({
+    patch: { verificationStatus: 'superseded', archivedAt: new Date(nowMs).toISOString() },
+  }));
+  const secondRun = 'vrun-s9f-replacement';
+  const replacementId = 'wo-s9f-replacement';
+  await store.createWorkOrder('room-s9f', {
+    ...escChild, workOrderId: replacementId, verificationStatus: 'verifying', verificationRunId: secondRun,
+    blockedAsWork: undefined, escalationTier: '', pendingHumanApproval: false, verificationAlertPending: false,
+  });
+  const secondVerifier = await store.createSession({
+    sessionId: 'vs_s9f_replacement', hostId: 'dsh-host', memberId: 'owner', isSuperMaster: true,
+    sessionRole: VERIFIER_ROLE, targetWorkOrderRoomId: 'room-s9f', targetWorkOrderId: replacementId, verificationRunId: secondRun,
+  });
+  const secondEscalation = await handleRecordCriticVerdict(makeReq('room-s9f', replacementId, {
+    headers: ownerHeaders(env),
+    body: {
+      evidenceId: 'ev-s9f-replacement', verdict: 'escalated', reviewedSha: SHA_1, criteriaDigest: CRITERIA_DIGEST, repo: REPO,
+      generation: { batchAttempt: 1, deliveryKey: '1:0', verificationRunId: secondRun },
+      evidenceRefs: EVIDENCE_REFS_1, evidence: 'Requires new paid Azure Redis cluster.',
+      blockerCategory: 'cost_or_cloud_resource', checkedControlPlanes: ['azure-portal'],
+      whyNotSelfHealable: 'Requires provisioning a new paid cloud resource outside existing budget.',
+      verifierSessionId: secondVerifier.sessionId,
+    },
+  }), { store, env, now });
+  assert.equal(secondEscalation.status, 200);
+  assert.equal((await store.getWorkOrder('room-s9f', replacementId)).pendingHumanApproval, true);
+  const retiredRoot = await store.getWorkOrder('room-s9f', 'wo-s9f-root');
+  assert.equal(retiredRoot.verificationStatus, 'superseded');
+  assert.equal(retiredRoot.pendingHumanApproval, false);
+  assert.equal(retiredRoot.escalationTier, '');
+  assert.equal(retiredRoot.blockedAsWork.state, 'resolved');
+  assert.equal(retiredRoot.blockedAsWork.criticLedgerTotalCount, escRoot.blockedAsWork.criticLedgerTotalCount + 1);
+  assert.deepEqual(retiredRoot.blockedAsWork.criticLedger[0], escRoot.blockedAsWork.criticLedger[0]);
+  assert.equal(retiredRoot.blockedAsWork.receiptIndex['ev-s9f-replacement'].effectiveVerdict, 'escalated');
+  assert.equal(verifyBlockedAsWorkIntegrity(retiredRoot).trusted, true);
 
   // 9g. Production standalone target work order with self-pointing pivotRoot succeeds in /handoff!
   await seedFixture(store, env, { roomId: 'room-s9g', workOrderId: 'wo-s9g-src', nowMs });

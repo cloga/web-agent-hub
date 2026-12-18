@@ -1,3 +1,12 @@
+.turn-timeline {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  min-width: 0;
+  gap: 4px;
+}
+
 .live-process-card {
   min-width: 0;
   width: 100%;
@@ -9,24 +18,50 @@
   margin: 0;
 }
 
+.live-runaway-alert {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin-block: 4px 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.live-runaway-alert.is-error {
+  border-color: var(--danger);
+}
+
 .live-process-card summary {
   min-height: 32px;
   padding: 3px 4px;
   box-sizing: border-box;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.live-process-card .activity-status {
-  display: inline-flex;
-  margin: 0 0 0 4px;
+[data-live-stream-status] {
+  margin: 0;
+  margin-inline-start: 4px;
   padding: 0;
   border: 0;
   background: none;
   max-width: calc(100% - 8px);
-  vertical-align: middle;
 }
 
-[data-live-stream-status] > .activity-text[role="status"] {
+.turn-timeline:not(:empty) + [data-live-stream-status] {
+  margin-block-start: 4px;
+}
+
+[data-live-stream-status] > :is([role="status"], [data-live-queue-reason]) {
+  min-width: 0;
   white-space: normal;
   overflow-wrap: anywhere;
 }
@@ -92,5 +127,9 @@
 @media (prefers-reduced-motion: reduce) {
   .live-progress-feed {
     transition: none;
+  }
+
+  .live-progress-feed .activity-trace-list {
+    scroll-behavior: auto;
   }
 }

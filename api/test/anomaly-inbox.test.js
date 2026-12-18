@@ -16,11 +16,13 @@ const {
   recordAnomaly,
   recordUnifiedPremergeDegradation,
   recordHostGhPushContradiction,
+  recordRunawayTurn,
   MAX_RECORDS,
 } = require('../src/lib/anomalyInbox');
 const { buildReflection } = require('../src/lib/autonomousPatrol');
 const { signSessionToken, buildSessionCookie, sha256Hex } = require('../src/lib/auth');
 const { handleHostHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
+const { handleAppendMessage } = require('../src/functions/sessions');
 const {
   handleSuperMasterAnomalies, handleSuperMasterReflection, handleSuperMasterPatrolPresets, handleSuperMasterDirectory,
 } = require('../src/functions/superMaster');
@@ -391,6 +393,184 @@ test('silent_degradation heartbeat gh push contradiction probe detects same-owne
     store.recordAnomaly = async () => { throw new Error('storage down'); };
     const res3 = await handleHostHeartbeat(makeHeartbeatReq(contradictedTree));
     assert.equal(res3.status, 200);
+  } finally {
+    resetStoreForTest();
+  }
+});
+
+test('runaway_turn category records warning and circuit-breaker telemetry, ignores empty snapshots, and fails open', async () => {
+  assert.ok(CATEGORIES.includes('runaway_turn'));
+  const store = new MemoryStore();
+
+  await recordRunawayTurn(store, { runaway: null, memberId: 'owner', sessionId: 's1', hostId: 'h1' });
+  await recordRunawayTurn(store, { runaway: { alerts: [], breach: null, latestAlert: null }, memberId: 'owner', sessionId: 's1', hostId: 'h1' });
+  assert.equal((await store.listAnomalies()).length, 0);
+
+  await recordRunawayTurn(store, {
+    memberId: 'owner',
+    sessionId: 's1',
+    hostId: 'h1',
+    turnId: 't1',
+    runaway: {
+      breach: null,
+      latestAlert: { code: 'critic_round_warn', severity: 'warning', count: 4, limit: 3, subagentLabel: 'critic-final', label: '运行预算告警：第 4 轮' },
+      alerts: [{ code: 'critic_round_warn', severity: 'warning', count: 4, limit: 3, subagentLabel: 'critic-final', label: '运行预算告警：第 4 轮' }],
+      stats: { rootToolCalls: 92, maxSubagentSteps: 18, maxCriticSubagentSteps: 18, criticRounds: 4 },
+    },
+  });
+
+  await recordRunawayTurn(store, {
+    memberId: 'owner',
+    sessionId: 's1',
+    hostId: 'h1',
+    turnId: 't2',
+    runaway: {
+      breach: { code: 'critic_subagent_step_cap', severity: 'error', count: 50, limit: 50, subagentLabel: 'critic-final', label: '运行预算熔断：50/50 步' },
+      latestAlert: { code: 'critic_subagent_step_cap', severity: 'error', count: 50, limit: 50, subagentLabel: 'critic-final', label: '运行预算熔断：50/50 步' },
+      alerts: [
+        { code: 'critic_subagent_step_warn', severity: 'warning', count: 25, limit: 25 },
+        { code: 'critic_subagent_step_cap', severity: 'error', count: 50, limit: 50 },
+      ],
+      stats: { rootToolCalls: 140, maxSubagentSteps: 50, maxCriticSubagentSteps: 50, criticRounds: 2 },
+    },
+  });
+
+  const summary = summarizeAnomalies(await store.listAnomalies(), { category: 'runaway_turn' });
+  assert.equal(summary.total, 2);
+  assert.equal(summary.byCategory.runaway_turn, 2);
+  assert.equal(summary.bySeverity.warning, 1);
+  assert.equal(summary.bySeverity.error, 1);
+  const breachRow = summary.items.find((r) => r.source === 'runaway_circuit_breaker');
+  assert.ok(breachRow);
+  assert.match(breachRow.sample, /critic_subagent_step_cap/);
+  assert.match(breachRow.sample, /"breached":true/);
+
+  // Fail-open when telemetry storage throws
+  store.recordAnomaly = async () => { throw new Error('telemetry offline'); };
+  await assert.doesNotReject(() => recordRunawayTurn(store, {
+    memberId: 'owner',
+    sessionId: 's1',
+    hostId: 'h1',
+    turnId: 't3',
+    runaway: { breach: { code: 'tool_call_cap', severity: 'error', count: 300, limit: 300, label: '熔断' } },
+  }));
+});
+
+test('handleAppendMessage records runaway_turn telemetry once and skips duplicate message retries', async () => {
+  process.env.HUB_ALLOW_DEV_DEFAULTS = '1';
+  process.env.HUB_SESSION_SECRET = 'anomaly-test-secret-at-least-16';
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  try {
+    await store.saveAgentNode({
+      agentId: 'host-runaway-e2e',
+      displayName: 'Runaway Host',
+      adapterType: 'copilot-cli',
+      allowedMembers: ['owner'],
+      tokenHash: `sha256:${sha256Hex('host-token-runaway-e2e')}`,
+    });
+    const session = await store.createSession({
+      sessionId: 's_runaway_e2e',
+      title: 'Runaway E2E',
+      memberId: 'owner',
+      hostId: 'host-runaway-e2e',
+      kind: 'direct',
+    });
+    const makeReq = () => ({
+      params: { sessionId: session.sessionId },
+      headers: new Headers({
+        'x-hub-host-id': 'host-runaway-e2e',
+        authorization: 'Bearer host-token-runaway-e2e',
+      }),
+      json: async () => ({
+        messageId: 'm_runaway_once',
+        turnId: 't_runaway_e2e',
+        role: 'system',
+        status: 'failed',
+        error: '运行预算熔断：子代理 critic-final 已连续执行 50/50 步',
+        content: '⚠️ 运行预算熔断：子代理 critic-final 已连续执行 50/50 步',
+        turnTelemetry: {
+          runaway: {
+            breach: {
+              code: 'critic_subagent_step_cap',
+              severity: 'error',
+              count: 50,
+              limit: 50,
+              subagentLabel: 'critic-final',
+              label: '运行预算熔断：子代理 critic-final 已连续执行 50/50 步',
+            },
+            alerts: [{ code: 'critic_subagent_step_cap', severity: 'error', count: 50, limit: 50 }],
+            stats: { rootToolCalls: 95, maxSubagentSteps: 50, maxCriticSubagentSteps: 50, criticRounds: 2 },
+          },
+        },
+      }),
+    });
+
+    const res1 = await handleAppendMessage(makeReq());
+    const res2 = await handleAppendMessage(makeReq());
+    assert.equal(res1.status, 201);
+    assert.equal(res2.status, 201);
+
+    const records = (await store.listAnomalies()).filter((r) => r.category === 'runaway_turn');
+    assert.equal(records.length, 1);
+    assert.equal(records[0].occurrences, 1, 'duplicate message retry must not double-count runaway_turn');
+    assert.equal(records[0].source, 'runaway_circuit_breaker');
+    assert.equal(records[0].hostId, 'host-runaway-e2e');
+    assert.equal(records[0].sessionId, 's_runaway_e2e');
+
+    // Super Master turn retries omit body.messageId and deduplicate via superMasterCompletedTurns.
+    const smSession = await store.createSession({
+      sessionId: 's_sm_runaway',
+      title: 'SM Runaway',
+      memberId: 'owner',
+      hostId: 'host-runaway-e2e',
+      kind: 'direct',
+      isSuperMaster: true,
+    });
+    const makeSmReq = (turnId) => ({
+      params: { sessionId: smSession.sessionId },
+      headers: new Headers({
+        'x-hub-host-id': 'host-runaway-e2e',
+        authorization: 'Bearer host-token-runaway-e2e',
+      }),
+      json: async () => ({
+        turnId,
+        role: 'system',
+        status: 'failed',
+        error: '运行预算熔断：工具调用已达上限',
+        content: '⚠️ 运行预算熔断：工具调用已达上限',
+        turnTelemetry: {
+          runaway: {
+            breach: { code: 'tool_call_cap', severity: 'error', count: 300, limit: 300, label: '运行预算熔断：工具调用已达上限' },
+            alerts: [{ code: 'tool_call_cap', severity: 'error', count: 300, limit: 300 }],
+            stats: { rootToolCalls: 300, maxSubagentSteps: 0, maxCriticSubagentSteps: 0, criticRounds: 0 },
+          },
+        },
+      }),
+    });
+    const smRes1 = await handleAppendMessage(makeSmReq('t_sm_dup'));
+    const smRes2 = await handleAppendMessage(makeSmReq('t_sm_dup'));
+    assert.equal(smRes1.status, 201);
+    assert.equal(smRes2.status, 201);
+    assert.equal(smRes1.jsonBody.message.messageId, smRes2.jsonBody.message.messageId);
+    const smRecords = (await store.listAnomalies()).filter((r) => r.sessionId === 's_sm_runaway');
+    assert.equal(smRecords.length, 1);
+    assert.equal(smRecords[0].occurrences, 1, 'Super Master retry without messageId must not double-count runaway_turn');
+
+    // Cancelled Super Master turn must not record runaway_turn telemetry.
+    await store.updateSession(smSession.sessionId, {
+      queueActiveTurns: {
+        t_sm_cancelled: {
+          hostId: 'host-runaway-e2e',
+          cancelRequestedAt: new Date().toISOString(),
+        },
+      },
+    });
+    const cancelRes = await handleAppendMessage(makeSmReq('t_sm_cancelled'));
+    assert.equal(cancelRes.status, 201);
+    assert.equal(cancelRes.jsonBody.message.status, 'cancelled');
+    const smRecordsAfterCancel = (await store.listAnomalies()).filter((r) => r.sessionId === 's_sm_runaway');
+    assert.equal(smRecordsAfterCancel[0].occurrences, 1, 'cancelled Super Master turn must not increment runaway_turn');
   } finally {
     resetStoreForTest();
   }

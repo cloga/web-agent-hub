@@ -5,12 +5,13 @@ import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, merge
 import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.mjs';
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
+import { fingerprintRunawayArgs, fingerprintRunawayOutcome } from '../../shared/runawayGuard.mjs';
 import { classifyToolFailure } from '../../shared/tool-telemetry.mjs';
 import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
-import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, toolPolicyPrompt } from '../../shared/policy.mjs';
+import { isAdoMcpTool, isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.117';
+export const RUNTIME_VERSION = '0.2.119';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');
@@ -648,8 +649,12 @@ export function createCordisRunner(ctx) {
       : undefined;
     const requestedReasoningEffort = normalizeReasoningEffort(options.reasoningEffort);
     const permissionPolicy = options.permissionPolicy || null;
+    const resetToDefault = !requestedModel && options.useHostDefaultModel === true;
     const effectiveSelection = parseModelSelection(requestedModel, defaultSelection, requestedReasoningEffort);
 
+    if (resetToDefault && (!defaultSelection?.provider || !defaultSelection.model)) {
+      throw new Error('DSH 未配置默认模型。');
+    }
     if (requestedModel && (!effectiveSelection || !effectiveSelection.provider || !effectiveSelection.model)) {
       throw new Error(`无法解析指定模型 "${requestedModel}"，请选择节点上报的完整 provider/model。`);
     }
@@ -659,7 +664,7 @@ export function createCordisRunner(ctx) {
       const currentSelection = typeof agent.model.current === 'function'
         ? agent.model.current()
         : (agent.model.selection || defaultSelection);
-      if (!requestedModel && !requestedReasoningEffort) {
+      if (!requestedModel && !requestedReasoningEffort && !resetToDefault) {
         if (options.isExternalSession || !currentSelection || !currentSelection.reasoningEffort) return '';
         if (!currentSelection.provider || !currentSelection.model) return '';
         const { reasoningEffort: _cleared, ...clearedSelection } = currentSelection;
@@ -670,8 +675,9 @@ export function createCordisRunner(ctx) {
         }
         return '';
       }
-      const fallbackSelection = !requestedModel ? currentSelection : defaultSelection;
-      const targetSelection = parseModelSelection(requestedModel, fallbackSelection, requestedReasoningEffort);
+      const targetSelection = requestedModel || resetToDefault
+        ? effectiveSelection
+        : parseModelSelection(requestedModel, currentSelection, requestedReasoningEffort);
       if (!targetSelection || !targetSelection.provider || !targetSelection.model) return '';
       try {
         agent.model.select(targetSelection);
@@ -680,6 +686,7 @@ export function createCordisRunner(ctx) {
         if (requestedModel) {
           throw new Error(`切换模型 ${requestedModel} 失败：${err && err.message ? err.message : err}`);
         }
+        if (resetToDefault) throw new Error('切换至 DSH 默认模型失败。', { cause: err });
         ctx.logger?.warn?.('[web-agent-hub] Failed to apply reasoningEffort on DSH agent:', err && err.message ? err.message : err);
         return '';
       }
@@ -847,7 +854,7 @@ export function createCordisRunner(ctx) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
       }
@@ -894,6 +901,7 @@ export function createCordisRunner(ctx) {
         const opened = await openAgent(dshSessionId, workspaceDir, model, effectiveHubTools, isSuperMasterAsk,
           trackPrompt ? signal : undefined, {
             reasoningEffort: normalizedReasoningEffort,
+            useHostDefaultModel,
             permissionPolicy,
             isExternalSession,
             onSettingsApplied: (settings) => { appliedSettings = settings; },
@@ -964,7 +972,8 @@ export function createCordisRunner(ctx) {
             : ['blocked', 'error'].includes(askEndKind) ? 'failed' : 'completed');
         };
         const toolDisposers = [];
-        const scopedTools = (restricted || interactiveWrap)
+        const runawayHooks = trackPrompt ? runawayGuard : undefined;
+        const scopedTools = (restricted || interactiveWrap || runawayHooks)
           ? (agent.ctx && (typeof agent.ctx.get === 'function' ? agent.ctx.get('tools') : agent.ctx.tools)) || agent.tools
           : null;
         const ownHubNames = new Set((registeredHubTools.get(dshSessionId) || new Map()).keys());
@@ -972,7 +981,8 @@ export function createCordisRunner(ctx) {
         let nativeEnded = false;
         const isOwnTool = (exec) => exec.agent === agent && ownNativeTurn !== undefined && !nativeEnded;
         const denyWrap = (exec) => isOwnTool(exec)
-          ? interactiveWrap?.denyTool(exec.name, ownHubNames.has(exec.name), exec.arguments) : undefined;
+          ? interactiveWrap?.denyTool(exec.name, ownHubNames.has(exec.name), exec.arguments)
+            || runawayHooks?.denyToolForWrapup(exec.name, exec.callId) : undefined;
         if (restricted) {
           if (!scopedTools || typeof scopedTools.restrict !== 'function'
             || typeof scopedTools.schemas !== 'function' || typeof scopedTools.guard !== 'function'
@@ -993,7 +1003,7 @@ export function createCordisRunner(ctx) {
             for (const dispose of toolDisposers.reverse()) if (typeof dispose === 'function') dispose();
             throw err;
           }
-        } else if (interactiveWrap && typeof scopedTools?.guard === 'function') {
+        } else if ((interactiveWrap || runawayHooks) && typeof scopedTools?.guard === 'function') {
           toolDisposers.push(scopedTools.guard(denyWrap));
         }
 
@@ -1004,9 +1014,9 @@ export function createCordisRunner(ctx) {
         let openNativeTurn;
         let claimedNativeTurn;
         let ownAttemptId;
-        if (interactiveWrap) {
+        if (interactiveWrap || runawayHooks) {
           const observeFailure = (exec, result) => {
-            if (isOwnTool(exec) && result.isError && !ownHubNames.has(exec.name)) {
+            if (interactiveWrap && isOwnTool(exec) && result.isError && !ownHubNames.has(exec.name)) {
               interactiveWrap.observeNativeFailure(exec.name, exec.arguments, result.error?.info?.code);
             }
           };
@@ -1014,8 +1024,15 @@ export function createCordisRunner(ctx) {
           toolDisposers.push(ctx.on('tools/post-execute', async (exec, result, next) => {
             const decision = await next();
             if (!isOwnTool(exec)) return decision;
-            if (decision.kind === 'accept') observeFailure(exec, result);
-            const notice = interactiveWrap.takeNotice();
+            if (decision.kind === 'accept') {
+              observeFailure(exec, result);
+              const outcome = fingerprintRunawayOutcome(!result.isError, result.content ?? result.message?.content,
+                result.error?.message ?? result.error?.info?.message);
+              if (outcome.outcomeHash) runawayHooks?.observeToolFinish({
+                callId: exec.callId, argsHash: fingerprintRunawayArgs(exec.arguments), ...outcome,
+              });
+            }
+            const notice = [interactiveWrap?.takeNotice(), runawayHooks?.takePendingNudge()].filter(Boolean).join('\n\n');
             return notice ? {
               ...decision,
               additionalContexts: [
@@ -1092,8 +1109,10 @@ export function createCordisRunner(ctx) {
               textBoundary = partialText.length;
               onReset({ archivedText });
             }
+            const argsHash = fingerprintRunawayArgs(event.data.arguments);
             onTool(`正在调用 ${event.data.name}…`, {
               id: event.data.callId, phase: 'start', name: event.data.name, at: event.time,
+              ...(argsHash !== undefined ? { runaway: { argsHash } } : {}),
             });
             if (typeof onDeliveryLifecycle === 'function') {
               if (event.data.deliveryLifecycle && typeof event.data.deliveryLifecycle === 'object') {
@@ -1119,8 +1138,11 @@ export function createCordisRunner(ctx) {
             const failed = message?.isError === true || Boolean(event.data?.error);
             const callId = [message?.toolCallId, message?.source?.callId, message?.callId, event.data?.callId]
               .find((v) => typeof v === 'string' && v.trim());
+            const outcome = fingerprintRunawayOutcome(failed ? false : message ? true : undefined,
+              message?.content ?? event.data?.result, event.data?.error ?? event.data?.result?.error);
             onTool(failed ? '工具执行失败，正在调整方案…' : '工具执行完成，正在分析结果…', {
               id: callId, phase: 'finish', at: event.time, success: failed ? false : message ? true : undefined,
+              ...(outcome.outcomeHash ? { runaway: outcome } : {}),
               ...(failed ? { errorKind: classifyToolFailure(event.data.error, event.data.result, message,
                 ...(Array.isArray(message?.content) ? message.content.slice(0, 3) : [])) } : {}),
             });
@@ -1181,6 +1203,8 @@ export function createCordisRunner(ctx) {
         };
         const activeTurn = {
           sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, hubTools: effectiveHubTools,
+          ownsRegisteredHubTool: (name) => !signal.aborted && !nativeEnded
+            && ownHubNames.has(name) && effectiveHubTools.some((spec) => spec.name === name),
           ownsTool: (spec) => !signal.aborted && !nativeEnded && ownNativeTurn !== undefined
             && ownNativeTurn === openNativeTurn && boundTools.includes(spec),
         };
@@ -1464,6 +1488,12 @@ export function startRuntime(ctx, opts = {}) {
     if (!active) {
       return typeof next === 'function' ? next() : 'unavailable';
     }
+    const toolName = req.toolName || '';
+    // DSH's ApprovalRequest has a runtime-qualified toolName, but no permission kind.
+    const registeredHubTool = SUPER_MASTER_PROJECT_TOOLS.has(toolName) && active.member?.role === 'owner'
+      && !req.serverName && (req.kind == null || req.kind === 'custom-tool') && active.ownsRegisteredHubTool(toolName);
+    const kind = registeredHubTool ? 'custom-tool'
+      : req.kind ?? (isAdoMcpTool(String(toolName).trim().toLowerCase()) ? 'mcp' : undefined);
     return bridge.requestWebApproval({
       sessionId: active.sessionId,
       participantId: active.participantId,
@@ -1471,8 +1501,8 @@ export function startRuntime(ctx, opts = {}) {
       member: active.member,
       executionMode: active.executionMode || 'hitl',
       localEditPolicy: active.localEditPolicy || '',
-      toolName: (req && req.toolName) || '',
-      permissionRequest: req,
+      toolName,
+      permissionRequest: { ...req, kind, registeredHubTool },
       summary: formatApprovalReason(req),
       signal: req && req.signal,
     });

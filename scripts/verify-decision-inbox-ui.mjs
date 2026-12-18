@@ -10,7 +10,7 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     const list = document.getElementById('sm-ledger-list');
     const tabs = document.getElementById('sm-ledger-filters');
     const base = {
-      roomId: 'sm', ownerKind: 'super_master', title: '<img src=x onerror=alert(1)> Long decision title '.repeat(3),
+      roomId: 'sm', ownerKind: 'super_master', targetSessionId: 'exec', title: '<img src=x onerror=alert(1)> Long decision title '.repeat(3),
       projectRepo: 'example-owner/web-agent-hub', targetDisplayName: 'Very-long-node-name-without-spaces'.repeat(3),
       createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-12T00:00:00Z',
       headSha: 'a'.repeat(40), summary: 'Latest progress with a long anchor ' + 'x'.repeat(200),
@@ -21,19 +21,26 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     };
     let orders = [
       { ...base, workOrderId: 'decision', status: 'blocked', verificationStatus: 'escalated', bucket: 'needs_decision' },
-      { ...base, workOrderId: 'approval', status: 'completed', verificationStatus: 'escalated', pendingHumanApproval: true, bucket: 'needs_decision' },
-      { ...base, workOrderId: 'flight', status: 'failed', verificationStatus: 'needs_lead_triage',
-        bucket: 'in_flight', triageState: 'needs_lead_triage', triageReason: '验收节点暂不可用' },
+      { ...base, workOrderId: 'approval', status: 'completed', verificationStatus: 'escalated', pendingHumanApproval: true,
+        bucket: 'needs_decision', approvalStartsMerge: true, escalationMeta: { blockerCategory: 'l3_human_approval' },
+        detectedHighRiskActions: ['更新生产授权'],
+        deliverySummary: { prNumber: 497, prUrl: 'https://github.com/example-owner/web-agent-hub/pull/497',
+          repo: base.projectRepo, headSha: base.headSha, riskTier: 'L3', requiresHumanApproval: true,
+          checksPassed: 5, checksTotal: 5, checksFailed: 0 },
+        latestReview: { verdict: 'verified', awaitingL3Approval: true, blockingFindings: [] } },
+      { ...base, workOrderId: 'flight', status: 'lead_triage_incomplete', verificationStatus: 'lead_triage_incomplete',
+        bucket: 'in_flight', triageState: 'lead_triage_incomplete', triageReason: '验收节点暂不可用：等待 runner-west 恢复' },
       { ...base, workOrderId: 'digest', status: 'completed', verificationStatus: 'verified', verifiedAt: base.updatedAt, bucket: 'completed_digest' },
       { ...base, workOrderId: 'stale', status: 'failed', bucket: 'completed_digest', staleEligible: true },
     ];
-    let fail = '', release, calls = [], navigated = 0, stopped = 0, retryPrompts = [], bulkCalls = 0, bulkKeys = [], confirmations = 0, allowBulk = false;
+    let fail = '', release, calls = [], navigated = 0, stopped = 0, retryPrompts = [], rechecks = [], bulkCalls = 0, bulkKeys = [], confirmations = 0, allowBulk = false;
     let bulkRefreshes = 0;
     const config = {
       tabs, list, refresh: async (options) => { if (options?.afterBulk) bulkRefreshes++; },
       getMemberId: () => 'owner',
       navigate: async () => { navigated++; }, stop: async () => { stopped++; },
       chatRetry: async (order, prompt) => { retryPrompts.push({ order, prompt }); },
+      recheck: async (order, prompt) => { rechecks.push({ order, prompt }); },
       confirm: () => { confirmations++; return allowBulk; },
       onUpdate: (order) => {
         orders = orders.map((item) => item.workOrderId === order.workOrderId ? { ...item, ...order } : item);
@@ -75,8 +82,22 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     inbox.render(orders);
     check(inbox.selected === 'needs_decision', 'Needs Decision selected by default');
     check(tabs.children.length === 3 && tabs.children[0].textContent.includes('2'), 'three counted tabs');
-    check(list.querySelector('.inbox-details > summary')?.textContent === '查看验收详情', 'human-first acceptance entry point');
+    check(list.querySelector('.inbox-details > summary')?.textContent === '查看详情', 'single primary detail entry point');
     check(!list.querySelector('img') && list.textContent.includes('<img'), 'untrusted text is never parsed as markup');
+    const atAGlance = (id, required) => {
+      const card = list.querySelector('[data-ledger-wo-id="' + id + '"]');
+      const intro = card.querySelector('.inbox-decision-summary');
+      check(intro && intro.getClientRects().length > 0 && !card.querySelector('.inbox-details').open
+        && intro.getBoundingClientRect().bottom <= card.querySelector('.inbox-actions').getBoundingClientRect().top + 1
+        && intro.scrollWidth <= intro.clientWidth + 1 && card.scrollWidth <= card.clientWidth + 1
+        && required.every((text) => intro.innerText.includes(text)), id + ': reasons and status are visible before actions without opening details');
+      return card;
+    };
+    const approvalCard = atAGlance('approval', ['PR #497', 'Commit aaaaaaa', 'L3 需审批', 'CI 5/5 通过', '最近审校：通过', '更新生产授权', '关闭或忽略只归档']);
+    check(approvalCard.querySelector('.inbox-status-strip a').pathname.endsWith('/pull/497')
+      && approvalCard.querySelectorAll('.inbox-status-strip a')[1].pathname.endsWith('/commit/' + base.headSha)
+      && approvalCard.querySelector('[data-decision-action="approve"]').textContent === '批准合入 PR #497', 'L3 approval links and precise action');
+    atAGlance('decision', ['Interactive sign-in requires the owner.', '需要你做什么', '重检会提交一次状态检查']);
     const decisionDetails = list.querySelector('[data-ledger-wo-id="decision"] .inbox-details');
     check(list.textContent.includes('需你登录/给凭据') && !decisionDetails.open
       && !decisionDetails.querySelector('pre, .inbox-markdown'), 'precise category and lazy evidence');
@@ -87,17 +108,15 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     check(list.querySelector('[data-decision-action="recheck"]').textContent.includes('我已完成登录'), 'auth contextual action');
     check(list.querySelector('[data-ledger-wo-id="approval"] [data-decision-action="approve"]'), 'approval contextual action');
     const detailFor = (label) => [...decisionDetails.querySelectorAll('details')].find((node) => node.firstChild.textContent === label);
-    const source = detailFor('查看验收原文');
+    const source = detailFor('原始完整记录（含复制）');
     source.open = true; source.dispatchEvent(new Event('toggle'));
     check([...source.querySelectorAll('.inbox-evidence')].some((node) => node.textContent === base.error)
       && source.textContent.includes('已查 source'), 'exact technical text and folded control planes');
-    const links = detailFor('查看交付证据链接');
-    links.open = true; links.dispatchEvent(new Event('toggle'));
-    check(links.querySelector('a').href.includes('/commit/'), 'delivery HEAD anchor');
-    for (const node of [links, source, decisionDetails]) { node.open = false; node.dispatchEvent(new Event('toggle')); }
+    check(decisionDetails.querySelector('.inbox-anchors a').href.includes('/commit/'), 'delivery HEAD anchor on first open');
+    for (const node of [source, decisionDetails]) { node.open = false; node.dispatchEvent(new Event('toggle')); }
     await inbox.prepareRetry(orders[0], true);
-    check(retryPrompts.length === 1 && retryPrompts[0].prompt.includes('continuationOf: sm/decision')
-      && retryPrompts[0].prompt.includes('不要索取或输出凭据') && calls.length === 0, 'auth recheck prepares safe chat context without auto-sending');
+    check(rechecks.length === 1 && retryPrompts.length === 0 && rechecks[0].prompt.includes('continuationOf: sm/decision')
+      && rechecks[0].prompt.includes('不要索取或输出凭据') && calls.length === 0, 'auth recheck submits safe chat context without recording a decision');
     check(!list.querySelector('[data-bulk-resolve]'), 'stale cleanup is separate from the decision tab');
     document.getElementById('inbox-tab-completed_digest').click();
     check(list.querySelector('[data-bulk-resolve="stale"]'), 'eligible history exposes cleanup in the digest');
@@ -132,7 +151,9 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     fail = 'defer';
     const pending = inbox.decide(orders[0], 'ack');
     await Promise.resolve();
-    check([...list.querySelectorAll('[data-ledger-wo-id="decision"] .inbox-actions button')].every((button) => button.disabled), 'prevent double-clicks');
+    const decisionActions = () => list.querySelector('[data-ledger-wo-id="decision"] .inbox-actions');
+    check([...decisionActions().querySelectorAll('button')].every((button) => button.disabled), 'prevent double-clicks');
+    check(decisionActions().nextElementSibling.querySelector('[role="status"]')?.textContent.includes('正在保存'), 'saving status appears by the actions');
     await inbox.decide(orders[0], 'ack');
     check(calls.length === 1, 'one in-flight request');
     release(); await pending;
@@ -155,7 +176,21 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     inbox.drafts.get('sm:decision').note = 'Preserve external APIs and refactor storage.';
     fail = 'continuation';
     await inbox.decide(decision, 'reject_rework');
-    check(list.textContent.includes('新建续跑工单'), 'nonappendable path is explicit');
+    const actions = decisionActions();
+    const feedback = actions.nextElementSibling;
+    const alert = feedback.querySelector('[role="alert"]');
+    const handoff = [...feedback.querySelectorAll('button')].find((button) => button.textContent.includes('新建续跑单'));
+    check(alert?.textContent.includes('新建续跑工单') && alert.textContent.includes('不会自动发送')
+      && handoff && handoff.getBoundingClientRect().height >= 36 && feedback.scrollWidth <= feedback.clientWidth + 1
+      && feedback.nextElementSibling.textContent.includes('打开执行会话')
+      && !feedback.parentElement.querySelector('.inbox-details').open,
+      'visible continuation alert and touch target are between the primary actions and folded details');
+    const continuationCard = feedback.parentElement.cloneNode(true);
+    const decisionCalls = calls.length;
+    handoff.click(); await Promise.resolve();
+    check(retryPrompts.length === 1 && retryPrompts[0].prompt.includes('continuationOf: sm/decision')
+      && retryPrompts[0].prompt.includes('返工意见：Preserve external APIs and refactor storage.')
+      && calls.length === decisionCalls && rechecks.length === 1, 'one click drafts lineage and feedback without posting another decision or recheck');
     await inbox.decide(decision, 'reject_rework');
     check(DecisionInboxCounts(orders).inFlight === 2, 'successful rework immediately changes bucket/counts');
     const approval = orders.find((order) => order.workOrderId === 'approval');
@@ -164,16 +199,29 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     inbox.selected = 'in_flight';
     inbox.render(orders);
     const triageCard = list.querySelector('[data-ledger-wo-id="flight"]');
-    check(triageCard?.querySelector('.inbox-triage-badge')?.textContent === '自治排障中', 'internal triage has a quiet badge');
+    check(triageCard?.querySelector('.inbox-triage-badge')?.textContent === '自动排查未完成'
+      && triageCard.querySelector('.inbox-triage-summary').innerText.includes('runner-west'), 'incomplete triage shows the concrete reason');
     check(!triageCard.querySelector('[data-decision-action]'), 'internal triage never renders a human action');
     const incoming = { ...base, workOrderId: 'new', status: 'failed', escalationMeta: null, error: 'Timed out after 2400s', bucket: 'needs_decision' };
     orders.push(incoming); inbox.render(orders);
     check(inbox.selected === 'needs_decision', 'new decision automatically surfaces when none was pending');
+    atAGlance('new', ['Timed out after 2400s', '只填入草稿']);
     check(list.querySelector('[data-decision-action="chat_retry"]').textContent === '去聊天重派/拆单', 'timeout retry is explicit');
     await inbox.prepareRetry(incoming);
     check(retryPrompts.at(-1).prompt.includes('拆小') && retryPrompts.at(-1).prompt.includes('continuationOf: sm/new'), 'timeout carries original lineage into draft');
-    const circuit = { ...base, workOrderId: 'circuit', escalationMeta: null, verificationStatus: 'escalated', verificationAttempts: 2, bucket: 'needs_decision' };
+    const circuit = { ...base, workOrderId: 'circuit', escalationMeta: null, error: '', verificationStatus: 'escalated',
+      verificationAttempts: 2, bucket: 'needs_decision',
+      deliverySummary: { prNumber: 498, prUrl: 'javascript:alert(1)', checksPassed: 3, checksFailed: 1, checksTotal: 5 },
+      latestReview: { verdict: 'rejected', findingCounts: { P1: 2 }, blockingFindings: [
+        { severity: 'P1', category: 'regression', message: '<img src=x onerror=alert(1)> PR #498: api/src/routes.js:17 gives 403; token=synthetic-secret wo_machine' },
+        { severity: 'P1', category: 'test', message: '缺少 web/decision-inbox.js 的回归断言。' },
+      ] },
+    };
     inbox.render([circuit]);
+    const circuitCard = atAGlance('circuit', ['PR #498', 'CI 1/5 失败', '审校拦下 2 个 P1', 'api/src/routes.js:17', 'web/decision-inbox.js']);
+    check(!circuitCard.querySelector('img, .inbox-status-strip a')
+      && !circuitCard.querySelector('.inbox-decision-summary').innerText.includes('synthetic-secret')
+      && !circuitCard.querySelector('.inbox-decision-summary').innerText.includes('wo_machine'), 'malicious markup and URLs remain inert, secrets and machine IDs stay hidden');
     check(list.querySelector('[data-decision-action="write_direction"]').textContent === '写一句方向重做', 'circuit breaker requests human direction');
     list.querySelector('[data-decision-action="write_direction"]').click();
     check(list.querySelector('textarea') && document.activeElement === list.querySelector('textarea'), 'direction opens focused input');
@@ -196,10 +244,18 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     otherMember.selected = 'in_flight'; otherMember.render([stranded]);
     check(!list.querySelector('[data-decision-retry]') && list.textContent.includes('原操作成员'), 'only the original member can recover their idempotent request');
     orders = orders.filter((order) => order.workOrderId !== 'stranded');
-    window.inboxUiFixture = { inbox, orders, list, tabs, check, modal };
+    window.inboxUiFixture = { inbox, orders, list, tabs, check, modal, continuationCard };
     return { calls: calls.length };
   })()`);
   assert.equal(result.calls, 8, 'Four actions, failure retries and reload recovery, with no duplicate/empty-note submission');
+  await evaluate(`(() => {
+    const { list, tabs, continuationCard } = inboxUiFixture;
+    document.documentElement.dataset.theme = 'tech';
+    tabs.querySelector('[role="tab"]').click();
+    list.replaceChildren(continuationCard);
+    list.querySelector('.inbox-actions').scrollIntoView({ block: 'center' });
+  })()`);
+  await capture(`decision-inbox-continuation-${viewport}`);
   for (const theme of ['tech', 'business', 'playful']) {
     for (const bucket of ['needs_decision', 'in_flight', 'completed_digest']) {
       const metrics = await evaluate(`(() => {
@@ -399,15 +455,15 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
     app.renderSuperMasterLedgerList();
     const inbox = app.smPanelState.inbox;
     check(inbox.selected === 'needs_decision', 'real ledger opens needs decision');
-    toggle('查看验收详情', card('human'));
+    toggle('查看详情', card('human'));
     check(card('human').querySelector('.inbox-brief').textContent.includes('两轮提交的说明都缺最后一项')
       && card('human').querySelector('[data-decision-action="write_direction"]'), 'two non-passes are not feature failures; human action remains');
-    toggle('查看验收详情', card('human'));
+    toggle('查看详情', card('human'));
     document.getElementById('inbox-tab-in_flight').click();
-    toggle('查看验收详情', card('triage'));
+    toggle('查看详情', card('triage'));
     check(card('triage').querySelector('.inbox-brief').textContent.includes('验收节点暂不可用')
       && !card('triage').querySelector('[data-decision-action]'), 'triage takes its reason from the record and does not request approval');
-    toggle('查看验收详情', card('triage'));
+    toggle('查看详情', card('triage'));
     document.getElementById('inbox-tab-completed_digest').click();
     inbox.render([...orders, ...Array.from({ length: 223 }, (_, index) => ({ ...orders[0], workOrderId: 'synthetic-' + index }))]);
     check(list.querySelectorAll('.inbox-card').length === 227 && !list.querySelector('.inbox-markdown, .inbox-review, pre'),
@@ -415,10 +471,10 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
     inbox.render(orders);
     for (const [id, result] of [['unknown', '当前结论未确认'], ['delivered', '执行已结束，未确认验收通过'],
       ['incomplete', '暂未通过验收，不等于功能失败']]) {
-      toggle('查看验收详情', card(id));
+      toggle('查看详情', card(id));
       check(card(id).querySelector('.inbox-brief').textContent.includes(result), 'structured current status wins over history and prose: ' + id);
       if (id === 'incomplete') check(card(id).textContent.includes('来源标明已截断'), 'known truncation is disclosed');
-      toggle('查看验收详情', card(id));
+      toggle('查看详情', card(id));
     }
     window.acceptanceFixture = {
       app, check, card, disclosure, modal, list, evidence,
@@ -445,34 +501,33 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
     await evaluate(`(() => {
       const { check, card, disclosure, reads } = acceptanceFixture;
       const accepted = card('accepted');
-      const top = disclosure('查看验收详情');
+      const top = disclosure('查看详情');
       check(top.open && accepted.querySelector('.inbox-brief').textContent.includes('发布环节待部署。')
         && accepted.querySelector('[data-release-stage="merged"]').textContent === '合并：已合并', 'first screen separates acceptance from release');
       const sections = [...top.querySelectorAll('.inbox-review summary')];
       check(accepted.querySelector('.inbox-review-result').textContent.includes('最近一轮 · 验收通过')
-        && sections.length === 3 && sections[1].textContent.includes(new Date('2026-12-13T03:00:00Z').toLocaleString('zh-CN'))
-        && sections[2].textContent.includes(new Date('2026-12-12T03:00:00Z').toLocaleString('zh-CN'))
-        && sections.every((node) => !node.parentElement.open) && !accepted.querySelector('pre, .inbox-markdown') && reads === 0,
-        'newest first; older rounds are individually lazy: ' + JSON.stringify({
+        && sections.length === 2 && sections[0].textContent.includes(new Date('2026-12-13T03:00:00Z').toLocaleString('zh-CN'))
+        && sections[1].textContent.includes(new Date('2026-12-12T03:00:00Z').toLocaleString('zh-CN'))
+        && sections.every((node) => !node.parentElement.open) && !accepted.querySelector('pre')
+        && top.innerText.includes('只返回摘要') && reads === 0,
+        'latest review and delivery summary visible on first open; older rounds still lazy: ' + JSON.stringify({
           summaries: sections.map((node) => [node.textContent, node.parentElement.open]),
           result: accepted.querySelector('.inbox-review-result').textContent,
           heavyContent: Boolean(accepted.querySelector('pre, .inbox-markdown')), reads,
         }));
     })()`);
-    const review = `${fixture} .inbox-review details:nth-of-type(1) > summary`;
-    await activate(review, 'Space');
     await evaluate(`(() => {
-      const { check, card, disclosure } = acceptanceFixture;
-      const latest = disclosure('阅读最近一轮说明');
+      const { check, card } = acceptanceFixture;
+      const latest = card('accepted').querySelector('.inbox-latest-review');
       const body = latest.querySelector('.inbox-markdown');
-      check(latest.open && body?.querySelector('h1') && body.querySelector('strong') && body.querySelector('li') && body.querySelector('table')
+      check(body?.getClientRects().length && body.querySelector('h1') && body.querySelector('strong') && body.querySelector('li') && body.querySelector('table')
         && body.querySelector('a')?.textContent === '示例报告', 'common Markdown renders in the latest evidence: ' + JSON.stringify({
-          open: latest.open, body: body && [...body.children].map((node) => node.tagName), link: body?.querySelector('a')?.textContent,
+          body: body && [...body.children].map((node) => node.tagName), link: body?.querySelector('a')?.textContent,
         }));
       check(!body.querySelector('img, iframe, script, .inline-file-link') && body.querySelectorAll('a').length === 1
         && !performance.getEntriesByType('resource').some(({ name }) => name.includes('evidence-image.invalid')
           || name.includes('evidence-frame.invalid')), 'untrusted text is inert and nothing external loads');
-      const prior = [...card('accepted').querySelectorAll('.inbox-review details')][1];
+      const prior = card('accepted').querySelector('.inbox-review details');
       prior.open = true; prior.dispatchEvent(new Event('toggle'));
       check(prior.textContent.includes('已达到留存长度') && prior.textContent.includes('第二次没有提交完整的说明'),
         'older rounds show a scoped preview without changing the present verdict');
@@ -482,11 +537,11 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
     await activate(`${fixture} button[aria-label="复制留存验收说明"]`, viewport > 768 ? 'Enter' : '');
     const metrics = await evaluate(`(async () => {
       const { app, check, card, disclosure, evidence, list } = acceptanceFixture;
-      const source = disclosure('查看验收原文');
+      const source = disclosure('原始完整记录（含复制）');
       check(source.open && source.querySelector('pre').textContent === evidence && acceptanceFixture.copied === evidence,
         'raw display and clipboard retain exact returned CRLF, escaped newline and trailing spaces');
       check(acceptanceFixture.reads === 0, 'disclosing, formatting and copying did not request anything');
-      const focused = disclosure('阅读最近一轮说明').querySelector('summary');
+      const focused = card('accepted').querySelector('.inbox-latest-review .md-table-wrap');
       focused.focus(); list.scrollTop += 45;
       const scroll = list.scrollTop;
       const table = card('accepted').querySelector('.md-table-wrap');
@@ -495,8 +550,8 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
       check(innerWidth > 768 || tableScroll > 0, 'narrow fixture exercises a nonzero horizontal offset');
       document.getElementById('sm-ledger-refresh-btn').click();
       await app.smPanelState.loadPromise;
-      check(acceptanceFixture.reads === 1 && disclosure('查看验收详情').open && disclosure('阅读最近一轮说明').open
-        && disclosure('查看验收原文').open && document.activeElement === disclosure('阅读最近一轮说明').querySelector('summary')
+      check(acceptanceFixture.reads === 1 && disclosure('查看详情').open
+        && disclosure('原始完整记录（含复制）').open && document.activeElement === card('accepted').querySelector('.inbox-latest-review .md-table-wrap')
         && list.scrollTop === scroll && card('accepted').querySelector('.md-table-wrap').scrollLeft === tableScroll,
         'real ledger Refresh preserves disclosures, focus, vertical scrolling and the horizontal table offset');
       const metrics = [];
@@ -528,12 +583,12 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
     await evaluate(`(async () => {
       const { app, check, card, disclosure } = acceptanceFixture;
       acceptanceFixture.denyClipboard();
-      const raw = disclosure('查看验收原文');
+      const raw = disclosure('原始完整记录（含复制）');
       raw.querySelector('button[aria-label="复制留存验收说明"]').click();
       await new Promise((resolve) => setTimeout(resolve, 0));
       check(raw.textContent.includes('复制失败，请选中文本手动复制') && !acceptanceFixture.legacyCopyAttempts,
         'strict source copy never reports success via the normalizing legacy path');
-      const old = disclosure('阅读最近一轮说明').querySelector('summary');
+      const old = card('accepted').querySelector('.inbox-review details[open] > summary');
       const key = old.dataset.inboxFocus;
       old.focus();
       acceptanceFixture.appendReview();
@@ -541,7 +596,7 @@ async function verifyAcceptanceDetails(evaluate, viewport, { activate, capture }
       await app.smPanelState.loadPromise;
       const moved = [...card('accepted').querySelectorAll('summary')].find((node) => node.dataset.inboxFocus === key);
       check(moved && moved === document.activeElement && moved.parentElement.open
-        && !disclosure('阅读最近一轮说明').open && acceptanceFixture.reads === 2,
+        && card('accepted').querySelector('.inbox-latest-review').innerText.includes('新一轮核对通过') && acceptanceFixture.reads === 2,
         'a newer verdict does not steal focus or expanded state from the previous round');
     })()`);
   } finally {

@@ -29,11 +29,13 @@ import {
 } from './attachments.mjs';
 
 import { TOOL_TRACE_ID_LIMIT, ToolTrace } from './tool-trace.mjs';
+import { createTurnRunawayGuard } from './runawayGuard.mjs';
 import { createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
 import { VERIFICATION_STRATEGIES, createPrReadyTool, executeHostPrMerge } from './premerge.mjs';
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
 import { superMasterMethods } from './bridge/super-master.mjs';
-import { DEFERRED_DRAINING_STEER_GRACE_MS, transportMethods } from './bridge/transport.mjs';
+import { buildReadMemoryTool } from './bridge/hub-memory.mjs';
+import { buildReplyProvenanceTelemetry, DEFERRED_DRAINING_STEER_GRACE_MS, nativeContextReceiptFields, transportMethods } from './bridge/transport.mjs';
 import { workspaceMethods } from './bridge/workspace.mjs';
 
 function mainWorkOrderReceiptFields(binding, turnId) {
@@ -135,6 +137,13 @@ function mutesFollowupEvents(payload) {
     || payload?.quietPolicy?.hidden === true || payload?.quietPolicy?.redDotAllowed === false;
 }
 
+function suppressesTurnStream({ payload, sessionId }) {
+  return isHiddenInternalStreamTurn(payload, sessionId) || mutesFollowupEvents(payload)
+    || (payload?.foregroundInteractive !== true && Boolean(
+      payload?.workOrderId || payload?.workOrderRoomId || String(sessionId || '').startsWith('exec_'),
+    ));
+}
+
 export function resolveTurnQueueKey(sessionId, participantId) {
   const pid = participantId ? String(participantId).trim().slice(0, 80) : '';
   return pid ? `${sessionId}#p:${pid}` : sessionId;
@@ -172,9 +181,9 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.117',
+    version = '0.2.119',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
-    maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS ?? 4,
+    maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
     maxQueuedTurns = process.env.WEB_AGENT_HUB_MAX_QUEUED_TURNS ?? 64,
     machine = '',
@@ -214,9 +223,10 @@ export class WebAgentHubBridge {
     staleToolIdleMs = 0,
     staleTurnCheckIntervalMs = 60 * 1000,
     staleTurnCancelGraceMs = undefined,
+    runawayBudgets = {},
     fallbackPollIntervalMs = 5000,
-    wsLivenessCheckIntervalMs = 30000,
-    wsSilentTimeoutMs = 60000,
+    wsLivenessCheckIntervalMs = 60000,
+    wsSilentTimeoutMs = 300000,
     wsPingTimeoutMs = 10000,
     quotaReconnectDelaysMs = [60000, 120000, 300000],
     fastCloseReconnectDelaysMs = [10000, 30000, 60000],
@@ -252,6 +262,7 @@ export class WebAgentHubBridge {
     this.workspaceTreeCacheTtlMs = Number.isFinite(Number(workspaceTreeCacheTtlMs))
       ? Math.max(0, Math.floor(Number(workspaceTreeCacheTtlMs)))
       : 15000;
+    this.runawayBudgets = runawayBudgets && typeof runawayBudgets === 'object' ? runawayBudgets : {};
     this._workspaceTreeCache = null; // { fn, at, value }
     this._workspaceTreeInFlight = null; // { fn, promise }
     this.getMcpServers = typeof getMcpServers === 'function' ? getMcpServers : null;
@@ -267,14 +278,21 @@ export class WebAgentHubBridge {
     this.fetchImpl = fetchImpl;
     this.WebSocketImpl = WebSocketImpl;
     this.logger = logger;
-    this.hostTelemetry = createHostTelemetry({ hubUrl: this.hubUrl, logger });
+    this.hostTelemetry = createHostTelemetry({
+      hubUrl: this.hubUrl, logger, workspaceBase: this.workspacesBaseRoot,
+      workspaces: Object.values(this.workspacesMap), managedRoot: this.managedReposRoot,
+    });
     this.deltaIntervalMs = deltaIntervalMs;
     this.heartbeatIntervalMs = heartbeatIntervalMs;
     this.heartbeatCollectTimeoutMs = Math.max(100, Number(heartbeatCollectTimeoutMs) || 8000);
     this.heartbeatTimeoutMs = Math.max(50, Number(heartbeatTimeoutMs) || 10000);
     this.httpTimeoutMs = Math.max(50, Number(httpTimeoutMs) || 15000);
-    this.maxConcurrentTurns = turnLimit(maxConcurrentTurns, 'WEB_AGENT_HUB_MAX_CONCURRENT_TURNS', 1, 64);
-    this.maxInteractiveOverflowSlots = turnLimit(maxInteractiveOverflowSlots, 'WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS', 0, 4);
+    this.maxConcurrentTurns = maxConcurrentTurns === undefined
+      ? Infinity
+      : turnLimit(maxConcurrentTurns, 'WEB_AGENT_HUB_MAX_CONCURRENT_TURNS', 1, 64);
+    this.maxInteractiveOverflowSlots = this.maxConcurrentTurns === Infinity
+      ? 0
+      : turnLimit(maxInteractiveOverflowSlots, 'WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS', 0, 4);
     this.maxQueuedTurns = turnLimit(maxQueuedTurns, 'WEB_AGENT_HUB_MAX_QUEUED_TURNS', 1, 128);
     this._occupiedTurnSlots = 0;
     this.interactiveQueueGraceMs = interactiveQueueGraceMs === undefined ? undefined : Number(interactiveQueueGraceMs);
@@ -295,8 +313,8 @@ export class WebAgentHubBridge {
         ? defaultCancelGraceMs
         : Math.max(10, Number(staleTurnCancelGraceMs) || defaultCancelGraceMs));
     this.fallbackPollIntervalMs = Math.max(200, Number(fallbackPollIntervalMs) || 5000);
-    this.wsLivenessCheckIntervalMs = wsLivenessCheckIntervalMs === 0 ? 0 : Math.max(50, Number(wsLivenessCheckIntervalMs) || 30000);
-    this.wsSilentTimeoutMs = Math.max(50, Number(wsSilentTimeoutMs) || 60000);
+    this.wsLivenessCheckIntervalMs = wsLivenessCheckIntervalMs === 0 ? 0 : Math.max(50, Number(wsLivenessCheckIntervalMs) || 60000);
+    this.wsSilentTimeoutMs = Math.max(50, Number(wsSilentTimeoutMs) || 300000);
     this.wsPingTimeoutMs = Math.max(50, Number(wsPingTimeoutMs) || 10000);
     this.quotaReconnectDelaysMs = Array.isArray(quotaReconnectDelaysMs) && quotaReconnectDelaysMs.length > 0
       ? quotaReconnectDelaysMs.map((n) => Math.max(50, Number(n) || 60000))
@@ -387,6 +405,8 @@ export class WebAgentHubBridge {
     this.githubAuth = githubAuthController || createGitHubAuthController({
       logger: this.logger,
       ...githubAuthOptions,
+      hostId: this.hostId,
+      getMachineGroupId: () => this.hostTelemetry.snapshot().machineGroupId,
       onProfileChanged: () => {
         if (this.stopped) return;
         this._readToolchainReadiness(this.githubAuth.getCached(), true);
@@ -908,6 +928,7 @@ export class WebAgentHubBridge {
   }
 
   _canAdmitTurn(env) {
+    if (this.maxConcurrentTurns === Infinity) return true;
     const limit = env?.[TRUSTED_INTERACTIVE_START]
       ? (this.maxConcurrentTurns + this.maxInteractiveOverflowSlots)
       : this.maxConcurrentTurns;
@@ -973,6 +994,10 @@ export class WebAgentHubBridge {
   }
 
   _fillTurnSlots() {
+    if (this.maxConcurrentTurns === Infinity) {
+      for (const queueKey of [...this.sessionQueues.keys()]) this._drainSessionQueue(queueKey);
+      return;
+    }
     const interactiveKeys = [];
     const backgroundKeys = [];
     for (const [queueKey, q] of this.sessionQueues.entries()) {
@@ -1033,10 +1058,15 @@ export class WebAgentHubBridge {
     }
     const queuePosition = this._enqueueTurn(env);
     if (!queuePosition) return this._rejectTurnAtCapacity(env);
-    if (!mutesFollowupEvents(env.payload)) this._publishToolProgress(env.sessionId, env.turnId, '排队中（等待宿主机空余执行名额）…', {
-      queued: true, queuePosition,
-      ...(env.payload?.participantId ? { participantId: env.payload.participantId } : {}),
-    });
+    if (!suppressesTurnStream(env)) {
+      const label = this.maxConcurrentTurns === Infinity
+        ? '排队中（等待同会话前序任务完成）…'
+        : '排队中（等待宿主机空余执行名额）…';
+      this._publishToolProgress(env.sessionId, env.turnId, label, {
+        queued: true, queuePosition,
+        ...(env.payload?.participantId ? { participantId: env.payload.participantId } : {}),
+      });
+    }
     this._fillTurnSlots();
   }
 
@@ -1044,7 +1074,7 @@ export class WebAgentHubBridge {
     const queueKey = resolveTurnQueueKey(env.sessionId, env.payload?.participantId);
     const queuePosition = this._enqueueTurn(env, { interrupt });
     if (!queuePosition) return this._rejectTurnAtCapacity(env);
-    if (!interrupt && env.turnId) this._publishToolProgress(env.sessionId, env.turnId, '即时插话未送达，将按顺序执行…', {
+    if (!interrupt && env.turnId && !suppressesTurnStream(env)) this._publishToolProgress(env.sessionId, env.turnId, '即时插话未送达，将按顺序执行…', {
       queued: true,
       queuePosition,
       ...(env.payload?.participantId ? { participantId: env.payload.participantId } : {}),
@@ -1519,6 +1549,7 @@ export class WebAgentHubBridge {
         ...running.trace.snapshot(),
         startedAt: running.startedAt || Date.now(),
         traceStartedAt: running.startedAt,
+        ...(running.runawayAlert ? { runawayAlert: running.runawayAlert } : {}),
         ...this._steerSnapshot(running),
         ...(running.participantId ? { participantId: running.participantId } : {}),
       });
@@ -1587,6 +1618,13 @@ export class WebAgentHubBridge {
 
   async handleEnvelope(env, { fromHub = false, serverFrame = false, fromPendingRecovery = false, steerFallback = false } = {}) {
     if (this.stopped || !env || typeof env !== 'object') return;
+    if (env.type === 'turn.pending') {
+      if (!fromHub || !serverFrame || this.draining || env.hostId !== this.hostId
+        || typeof env.sessionId !== 'string' || !env.sessionId || typeof env.turnId !== 'string' || !env.turnId) return;
+      if (this._pullPendingInFlight) this._pullPendingAgain = true;
+      else await this.pullPendingTurns();
+      return;
+    }
     if (env.type === 'host.protocol_probe') {
       // HTTP pending-turn fallback is also Hub-authenticated but must never stand in for a live WS delivery.
       if (!fromHub || !serverFrame || env.hostId !== this.hostId) return;
@@ -1679,6 +1717,11 @@ export class WebAgentHubBridge {
         return;
       }
       return this.copilotAuth.startDeviceCodeLogin(request);
+    }
+
+    if (env.type === 'github.auth_probe') {
+      if (!fromHub || !serverFrame || env.hostId !== this.hostId || env.payload?.hostId !== this.hostId) return;
+      return this.githubAuth.probeSibling(env.payload);
     }
 
     if (['github.auth_start', 'github.auth_cancel', 'github.auth_action'].includes(env.type)) {
@@ -1889,30 +1932,7 @@ export class WebAgentHubBridge {
       return;
     }
 
-    if (env.type === 'session.sync') {
-      const { sessionId } = env;
-      const dshSessionId = env.payload?.dshSessionId;
-      if (!sessionId || (this.draining && !this._hasSessionWork(sessionId))) return;
-      if (!this.draining && dshSessionId && this.onSessionBound) {
-        this.onSessionBound(String(dshSessionId), String(sessionId));
-      }
-      // Replay live state before disk IO. A draining bridge must not announce idle or rebind a watcher.
-      if (!this._publishActiveTurnStates(sessionId) && !this.draining
-        && !this.externalDrainingSessions.has(sessionId) && !this._isExternallyLocked(sessionId)) {
-        this.publishToSession(sessionId, 'turn.state', '', { active: false });
-      }
-      if (this.readSessionHistory) {
-        const messages = await this.readSessionHistory(String(dshSessionId || ''), String(sessionId));
-        if (Array.isArray(messages) && (messages.length > 0 || dshSessionId)
-          && (!this.draining || this._hasSessionWork(sessionId))) {
-          this.publishToSession(sessionId, 'session.history', '', {
-            dshSessionId: String(dshSessionId || ''),
-            messages: messages.slice(-60),
-          });
-        }
-      }
-      return;
-    }
+    if (env.type === 'session.sync') return this._syncSession(env);
 
     const nativeSuperMasterSteer = (running) => Boolean(running && env[TRUSTED_SUPER_MASTER_START]
       && this.adapterType === 'copilot-cli' && isInteractiveSuperMaster(env.payload)
@@ -2106,7 +2126,7 @@ export class WebAgentHubBridge {
         });
         if (!queuePosition) return this._rejectTurnAtCapacity(env);
         this._probeExternalDrainingSessions();
-        if (mutesFollowupEvents(env.payload)) return;
+        if (suppressesTurnStream(env)) return;
         const queuedPid = env.payload && env.payload.participantId ? String(env.payload.participantId) : '';
         if (env.turnId) {
           this._publishToolProgress(sid, env.turnId, '排队中（旧版本正在收尾本轮，完成后自动切到新版本执行）…', {
@@ -2134,7 +2154,7 @@ export class WebAgentHubBridge {
         // Queue behind running turn in FIFO order
         const queuePosition = this._enqueueTurn(env);
         if (!queuePosition) return this._rejectTurnAtCapacity(env);
-        if (mutesFollowupEvents(env.payload)) return;
+        if (suppressesTurnStream(env)) return;
         const queuedPid = env.payload && env.payload.participantId ? String(env.payload.participantId) : '';
         if (env.turnId && env.turnId !== running.turnId) {
           this._publishToolProgress(sid, env.turnId, `排队中（同角色串行，前方还有 ${queuePosition} 条任务）…`, {
@@ -2151,7 +2171,7 @@ export class WebAgentHubBridge {
       if (sid && this._reapingSessionLocks.has(queueKey)) {
         const queuePosition = this._enqueueTurn(env);
         if (!queuePosition) return this._rejectTurnAtCapacity(env);
-        if (mutesFollowupEvents(env.payload)) return;
+        if (suppressesTurnStream(env)) return;
         const queuedPid = env.payload && env.payload.participantId ? String(env.payload.participantId) : '';
         if (env.turnId) {
           this.publishToSession(sid, 'turn.tool', env.turnId, {
@@ -2933,7 +2953,7 @@ export class WebAgentHubBridge {
       text: '',
       tool: '',
       muteFollowupEvents: mutesFollowupEvents(env.payload),
-      suppressStreamPublish: isHiddenInternalStreamTurn(env.payload, env.sessionId) || mutesFollowupEvents(env.payload),
+      suppressStreamPublish: suppressesTurnStream(env),
       trace: new ToolTrace(),
       toolCalls: new Set(),
       restartReplayEligible: env.payload?.restartReplayEligible === true
@@ -2993,6 +3013,8 @@ export class WebAgentHubBridge {
     const rawExecMode = String(payload.executionMode || (payload.autoApprove ? 'autopilot' : 'hitl')).toLowerCase();
     const baseExecMode = ['autopilot', 'hitl', 'readonly', 'no_tools'].includes(rawExecMode) ? rawExecMode : 'hitl';
     const isSuperMasterTurn = Boolean(payload.isSuperMaster);
+    const isProjectLeadTurn = payload.sessionRole === 'project_coordinator' && !isSuperMasterTurn
+      && env[TRUSTED_INTERACTIVE_START] === true;
     const directChat = !isSuperMasterTurn && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId;
     const copilotDirectChat = directChat && this.adapterType === 'copilot-cli';
     const localEditPolicy = isSuperMasterTurn ? String(payload.localEditPolicy || '').trim().toLowerCase() : '';
@@ -3148,6 +3170,38 @@ export class WebAgentHubBridge {
     };
     let mayProduceFiles = false;
     const observedToolIds = new Map();
+    activeState.runawayAlert = null;
+    activeState.runawayBreach = null;
+    activeState.runawayBreachError = null;
+    const runawayGuard = createTurnRunawayGuard({
+      ...this.runawayBudgets,
+      onWarn: (alert) => {
+        activeState.runawayAlert = alert;
+        this._publishToolProgress(sessionId, turnId, alert.label, {
+          ...(participantId ? { participantId } : {}),
+          runawayAlert: alert,
+        }, undefined, { recordActivity: false });
+      },
+      onBreach: (breach) => {
+        activeState.runawayAlert = breach;
+        activeState.runawayBreach = breach;
+        const breachErr = new Error(breach.label);
+        breachErr.code = 'TURN_RUNAWAY_BREACH';
+        breachErr.runawayBreach = breach;
+        activeState.runawayBreachError = breachErr;
+        this._publishToolProgress(sessionId, turnId, breach.label, {
+          ...(participantId ? { participantId } : {}),
+          runawayAlert: breach,
+        }, undefined, { recordActivity: false });
+        if (!abortController.signal.aborted) {
+          abortController.abort(breachErr);
+        }
+      },
+    });
+    const runawayTelemetry = () => {
+      const snap = runawayGuard.snapshot();
+      return (snap.breach || snap.alerts.length > 0) ? snap : null;
+    };
     const emitTool = (label, lifecycle) => {
       if (!mayProduceFiles && (lifecycle?.phase === 'start' || lifecycle?.phase === 'finish')) {
         const name = String(lifecycle.name || '').trim().toLowerCase();
@@ -3165,6 +3219,11 @@ export class WebAgentHubBridge {
       this._publishToolProgress(sessionId, turnId, label, {
         ...(participantId ? { participantId } : {}),
       }, lifecycle);
+      if (lifecycle?.phase === 'start') {
+        runawayGuard.observeRootToolStart(lifecycle.name, lifecycle.id, lifecycle.runaway?.argsHash);
+      } else if (lifecycle?.phase === 'finish') {
+        runawayGuard.observeToolFinish({ callId: lifecycle.id, ...lifecycle.runaway });
+      }
     };
     try {
       const rawAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
@@ -3205,7 +3264,7 @@ export class WebAgentHubBridge {
         ? String(payload.superMasterSystemPrompt).trim()
         : '';
       let capabilityPacksTurnPrefix = '';
-      if (isSuperMasterTurn && Array.isArray(payload.capabilityPacks) && payload.capabilityPacks.length > 0) {
+      if ((isSuperMasterTurn || isProjectLeadTurn) && Array.isArray(payload.capabilityPacks) && payload.capabilityPacks.length > 0) {
         try {
           const syncResults = await syncCapabilityPacks({
             workspaceDir,
@@ -3246,6 +3305,10 @@ export class WebAgentHubBridge {
           ...this.buildSuperMasterToolSpecs({
             sessionId,
             ...(scopedFollowupRunner ? { ownerSessionId: payload.routedOwnerSessionId } : {}),
+            includeProjectTools: payload.member?.role === 'owner' && Boolean(payload.sourceMessageId)
+              && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId
+              && payload.turnProfile !== 'super_master_background'
+              && (!payload.sessionRole || payload.sessionRole === 'super_master'),
             submitDispatch: interactiveWrap?.submitDispatch,
             sourceMessageId: String(payload.sourceMessageId || '').trim(),
             onTool: emitTool,
@@ -3266,6 +3329,9 @@ export class WebAgentHubBridge {
             onTool: emitTool,
           })
           : (prReadyTool ? [prReadyTool] : []));
+      if (payload.hubMemoryRecall === true && executionMode !== 'no_tools') {
+        hubTools.push(buildReadMemoryTool(this, sessionId, turnId));
+      }
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext);
       activeState.githubProfileId = githubContext?.profileId || '';
       activeState.githubRepo = githubContext?.repo || '';
@@ -3273,7 +3339,7 @@ export class WebAgentHubBridge {
       const azureConfigDir = payload.azureContext
         ? resolveAzureProfile(payload.azureContext.profileId, this.azurePromptOptions).configDir : '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
-      const nativeContextEligible = isSuperMasterTurn && !isLeadTriageTurn && payload.nativeContextEligible === true;
+      const nativeContextEligible = (isSuperMasterTurn || isProjectLeadTurn) && !isLeadTriageTurn && payload.nativeContextEligible === true;
       const waitPersistOptions = {
         maxAttempts: 2, baseDelayMs: 200, maxRetryDelayMs: 200, timeoutMs: Math.min(this.httpTimeoutMs, 1000),
       };
@@ -3330,6 +3396,7 @@ export class WebAgentHubBridge {
         attachments: downloaded,
         groupTimeline: payload.groupTimeline || null,
         model: payload.model,
+        ...(payload.useHostDefaultModel === true ? { useHostDefaultModel: true } : {}),
         ...(nativeContextEligible ? {
           nativeContextEligible, nativeContextSessionId: payload.nativeContextSessionId,
           nativeContextNeedsCheckpoint: payload.nativeContextNeedsCheckpoint,
@@ -3397,6 +3464,8 @@ export class WebAgentHubBridge {
           }
         },
         onTool: emitTool,
+        runawayGuard,
+        onSubagentEvent: (event) => runawayGuard.observeSubagentEvent(event),
         ...(copilotDirectChat && !activeState.suppressStreamPublish && executionMode !== 'no_tools' ? {
           onQuestion: (request) => this._requestCopilotQuestion(request, {
             sessionId, participantId, turnId, signal: abortController.signal,
@@ -3431,6 +3500,10 @@ export class WebAgentHubBridge {
       if (result && result.externalSessionId) dshSessionId = String(result.externalSessionId);
       batcher.dispose();
       if (activeTurnEntry.reaped || activeState.interrupted) return;
+      if (activeState.runawayBreachError) {
+        if (result?.text && !fullText) fullText = result.text;
+        throw activeState.runawayBreachError;
+      }
       if (abortController.signal.aborted) throw new Error('Turn cancelled before completion.');
       touchActivity();
       const runnerText = result?.text || fullText;
@@ -3509,16 +3582,13 @@ export class WebAgentHubBridge {
           actionableToolFailures: executionTelemetry.actionableToolFailures + toolFailures - tracedFailures,
           toolBreakdownTruncated: executionTelemetry.toolBreakdownTruncated || toolTrace.traceIncomplete || toolFailures > tracedFailures,
         } : {}),
-        ...(reasoningEffort ? { requestedEffort: reasoningEffort } : {}),
-        ...(!payload.isRoom && rawTel?.configuredEffort ? { configuredEffort: rawTel.configuredEffort } : {}),
-        ...(!payload.isRoom && result?.configuredModel ? { configuredModel: result.configuredModel } : {}),
-        ...(!payload.isRoom && result?.responseEvidence && completionText === runnerText
-          ? { responseEvidence: result.responseEvidence } : {}),
+        ...buildReplyProvenanceTelemetry({ reasoningEffort, rawTel, result, isRoom: payload.isRoom, sameText: completionText === runnerText }),
         effortFallback: Boolean(rawTel && rawTel.effortFallback),
         ...(rawTel && rawTel.requestedAgentMode ? { requestedAgentMode: rawTel.requestedAgentMode } : {}),
         ...(rawTel && rawTel.effectiveAgentMode ? { effectiveAgentMode: rawTel.effectiveAgentMode } : {}),
         ...(rawTel && rawTel.agentModeFallback === true ? { agentModeFallback: true } : {}),
         ...(mergedDelegatedEffort ? { delegatedMaxEffort: mergedDelegatedEffort } : {}),
+        ...(runawayTelemetry() ? { runaway: runawayTelemetry() } : {}),
         ...interactiveTelemetry(Math.max(0, runnerCompletedAt - startedAt)),
       };
       const confirmedReadMessageIds = Array.isArray(timelineHydration.confirmedReadMessageIds)
@@ -3551,7 +3621,7 @@ export class WebAgentHubBridge {
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
-        ...(nativeContextEligible && result?.nativeContext === true ? { nativeContext: true } : {}),
+        ...nativeContextReceiptFields(nativeContextEligible, result),
         ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         modelConfirmed,
@@ -3564,46 +3634,43 @@ export class WebAgentHubBridge {
         this.publishToSession(sessionId, 'turn.state', turnId, { active: false, deliveryState: 'in_flight' });
         return;
       }
-      let savedReply;
-      if (!payload.isRoom && typeof persisted?.json === 'function' && persisted.status !== 204) {
-        try {
-          const { message } = await persisted.json();
-          if (message?.turnId === turnId && message.role === 'assistant' && message.hidden !== true) savedReply = message;
-        } catch (error) {
-          this.logger.warn?.('[web-agent-hub] Could not read saved reply metadata; history will reconcile:', error?.message);
-        }
-      }
       this.publishToSession(sessionId, 'turn.done', turnId, {
         length: completionText.length,
         attachments: outputAttachments,
         durationMs,
         ...toolTrace,
         turnTelemetry: doneTurnTelemetry,
+        ...(this.adapterType === 'copilot-cli' && (directChat || isSuperMasterMain(payload)) && !watchBatchReport && result?.copilotUsage
+          ? { copilotUsage: result.copilotUsage } : {}),
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
         ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         modelConfirmed,
-        ...(savedReply?.reasoningMeta ? { reasoningMeta: savedReply.reasoningMeta } : {}),
-        ...(savedReply?.requestedModel ? { replyRequestedModel: savedReply.requestedModel } : {}),
+        ...await this._readPersistedReplyProvenance(persisted, turnId, payload.isRoom),
       });
     } catch (err) {
       activeState.closing = true;
       interactiveWrap?.stop();
       batcher.dispose();
       if (activeTurnEntry.reaped || activeState.interrupted) return;
-      const msg = err && err.message ? err.message : '执行失败';
+      const runawayBreach = activeState.runawayBreach || err?.runawayBreach || null;
+      const msg = runawayBreach?.label || (err && err.message ? err.message : '执行失败');
       const partialText = String((err && err.partialText) || fullText || (activeState && activeState.text) || '').trim();
       const effectiveExternalSessionId = String((err && err.externalSessionId) || dshSessionId || '').trim();
-      const timedOut = Boolean(err && err.timedOut);
+      const timedOut = runawayBreach ? false : Boolean(err && err.timedOut);
       const durationMs = Math.max(0, Date.now() - startedAt);
-      const turnTelemetry = interactiveTelemetry(durationMs);
+      const baseTurnTelemetry = interactiveTelemetry(durationMs);
+      const runaway = runawayTelemetry();
+      const turnTelemetry = baseTurnTelemetry || runaway
+        ? { ...(baseTurnTelemetry || {}), ...(runaway ? { runaway } : {}) }
+        : undefined;
       const telemetryToolCalls = err && err.telemetry && Number.isFinite(Number(err.telemetry.toolCalls))
         ? Number(err.telemetry.toolCalls)
         : 0;
       const steeredTurnIds = [...activeState.steeredTurnIds].slice(0, 10);
-      const zeroSideEffect = Boolean(err && err.zeroSideEffect === true && !partialText && telemetryToolCalls === 0
+      const zeroSideEffect = Boolean(!runawayBreach && err && err.zeroSideEffect === true && !partialText && telemetryToolCalls === 0
         && steeredTurnIds.length === 0);
       const failurePhase = zeroSideEffect && err && err.failurePhase === 'pre_start'
         ? 'pre_start'
@@ -3624,6 +3691,7 @@ export class WebAgentHubBridge {
         durationMs,
         failurePhase,
         zeroSideEffect,
+        ...(runawayBreach ? { runawayAlert: runawayBreach } : {}),
         ...(authRequired ? { authRequired } : {}),
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(turnTelemetry ? { turnTelemetry } : {}),

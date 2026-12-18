@@ -26,6 +26,27 @@ const inputs = {
   mergeHost: (_, heartbeat) => heartbeat,
 };
 
+test('readonly fallback excludes signed-out nodes and requires requested tools but not GitHub or push readiness', () => {
+  const noPush = { pushHealth: 'blocked', canGitPush: false, canCreatePr: false };
+  const hostMap = new Map([
+    ['signed-out', host({ copilotAuthStatus: 'signed_out', controlPlane: { toolchains: { az: '2.81', playwright: true } } })],
+    ['missing-browser', host({ controlPlane: { toolchains: { az: '2.81' }, probes: { playwrightBrowser: { ok: false } } } })],
+    ['missing-az', host({ controlPlane: { toolchains: { playwright: true } } })],
+    ['read-only', host({ workspaceTree: [workspace('readonly-ws', noPush)], queuedTurnsCount: 1,
+      controlPlane: { toolchains: { az: '2.81', playwright: true }, probes: { githubApi: { ok: false } } } })],
+  ]);
+  const select = (overrides = {}) => selectDequeueHost({
+    ...inputs, hostMap, preferredHostId: 'signed-out', isWriteTask: false,
+    requiredToolchains: ['az', 'playwright'], ...overrides,
+  });
+  const result = select();
+  assert.equal(result.preferredRejectionReason, 'auth.hub/copilot-signed-out');
+  assert.ok(result.blockingTaintKeys.includes('auth.hub/copilot-signed-out'));
+  assert.equal(result.chosen.hostId, 'read-only');
+  assert.equal(result.chosen.workspaceId, 'readonly-ws');
+  assert.equal(select({ isWriteTask: true }).chosen, null);
+});
+
 test('execution health gates apply in both modes; GitHub probe and Git capability gates only apply to repo writes', () => {
   const evaluate = (heartbeat, options) => evaluateDequeueHostCandidate('candidate', {
     ...inputs, hostMap: new Map([['candidate', heartbeat]]), ...options,
@@ -153,4 +174,78 @@ test('load-ranked dequeue honors the saved shortlist and reranks a healthy forme
   });
   assert.equal(result.chosen.hostId, 'second');
   assert.equal(result.rerouted, true);
+});
+
+test('automatic dequeue excludes cordoned and shared-memory-pressure hosts; an explicit preference tolerates maintenance only', () => {
+  const workspaceTree = [workspace('repo', ready)];
+  const controlPlane = { toolchains: { node: '22.14', git: '2.47' } };
+  const group = `mg_${'a'.repeat(32)}`;
+  const entry = (id, overrides) => [id, host({ workspaceTree, controlPlane, ...overrides })];
+  const hostMap = new Map([
+    entry('hot', { machineGroupId: group, loadSummary: { cpuPct: 10, memoryPct: 90, sampledAtMs: nowMs } }),
+    entry('sibling', { machineGroupId: group }),
+    entry('cordoned', { cordoned: true }),
+    entry('legacy', { activeTurnsCount: 7 }),
+  ]);
+  const route = (overrides) => selectDequeueHost({ ...inputs, hostMap, ...overrides });
+  const tainted = { candidateHostIds: ['sibling', 'cordoned'] };
+  const blocked = route({ ...tainted, preferredHostId: 'cordoned' });
+  assert.equal(blocked.chosen, null);
+  assert.deepEqual(blocked.blockingTaintKeys, ['node.hub/cordoned', 'node.hub/memory-pressure']);
+  assert.equal(route({ candidateHostIds: [...tainted.candidateHostIds, 'legacy'] }).chosen.hostId, 'legacy');
+  for (const preferredHostId of tainted.candidateHostIds) {
+    const result = route({ preferredHostId });
+    assert.equal(result.chosen.hostId, preferredHostId);
+    assert.equal(result.rerouted, false);
+  }
+  try {
+    hostMap.get('cordoned').draining = true;
+    const result = route({ preferredHostId: 'cordoned' });
+    assert.equal(result.preferredRejectionReason, 'host_draining');
+    assert.equal(result.chosen.hostId, 'legacy');
+  } finally {
+    delete hostMap.get('cordoned').draining;
+  }
+  const stale = selectDequeueHost({ ...inputs, hostMap, nowMs: nowMs + 60_001, ...tainted });
+  assert.equal(stale.chosen.hostId, 'sibling');
+});
+
+test('candidate routing prefers healthy resources even over write readiness, but explicit work can stay pinned', () => {
+  const group = 'mg_' + 'a'.repeat(32);
+  const measured = { cpuPct: 0, memoryPct: 10, sampledAtMs: nowMs };
+  const route = ({ load, candidates, preferredHostId = 'hot' }) => {
+    const hostMap = new Map([
+      ['hot', host({ machineGroupId: group, workspaceTree: [workspace(repo, ready)], loadSummary: { ...measured, ...load } })],
+      ['sibling', host({ machineGroupId: group, workspaceTree: [workspace(repo, ready)], loadSummary: measured })],
+      ['available', host({ activeTurnsCount: 3, loadSummary: measured })],
+    ]);
+    return selectDequeueHost({ ...inputs, isWriteTask: false, hostMap,
+      preferredHostId, candidateHostIds: candidates }).chosen.hostId;
+  };
+  assert.equal(route({ load: { memoryPct: 90 }, candidates: ['hot', 'sibling', 'available'] }), 'available');
+  assert.equal(route({ load: { diskFreePct: 5 }, candidates: ['hot', 'available'] }), 'available');
+  assert.equal(route({ load: { diskFreeGb: 1.99 }, candidates: ['hot', 'sibling', 'available'] }), 'sibling');
+  assert.equal(route({ load: { diskFreeGb: 1.99 }, candidates: ['hot'] }), 'hot');
+  assert.equal(route({ load: { memoryPct: 90, diskFreeGb: 1.99 } }), 'hot');
+  assert.equal(route({ load: { memoryPct: 90, sampledAtMs: nowMs - 60_001 }, candidates: ['hot', 'available'] }), 'hot');
+});
+
+test('scoped dequeue admits six active turns without backlog but still blocks on backlog or 90% RAM', () => {
+  const route = (queuedTurnsCount, memoryPct) => selectDequeueHost({
+    ...inputs, candidateHostIds: ['worker'],
+    hostMap: new Map([['worker', host({
+      workspaceTree: [workspace(repo, ready)],
+      controlPlane: { toolchains: { node: '22.14', git: '2.47' } },
+      activeTurnsCount: 6,
+      queuedTurnsCount,
+      loadSummary: { memoryPct, sampledAtMs: nowMs },
+    })]]),
+  });
+  assert.equal(route(0, 89).chosen.hostId, 'worker');
+  const backlogged = route(1, 89);
+  assert.equal(backlogged.chosen, null);
+  assert.deepEqual(backlogged.capacityBlockers, ['host_saturated']);
+  const hot = route(0, 90);
+  assert.equal(hot.chosen, null);
+  assert.deepEqual(hot.blockingTaintKeys, ['node.hub/memory-pressure']);
 });

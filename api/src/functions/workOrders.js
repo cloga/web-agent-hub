@@ -1,11 +1,13 @@
 'use strict';
 
 const {
+  appendDispatchLeaseSeq,
   appendTarget,
   findBoundAppend,
   findStoredAppendReceipt,
   isActiveAppend,
   isStoppedWorkOrder,
+  matchesAppendRegistration,
   promoteQueuedAppend,
   reserveAppendRecovery,
   settleAppend,
@@ -15,12 +17,20 @@ const {
 const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, dispatchDeliveryContract } = require('../lib/workOrderDeliveryEvidence');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
-const { isHostOnline } = require('../lib/hostCapacity');
-const { reportedTurnState } = require('../lib/turnLiveness');
-const { selectDequeueHost } = require('../lib/workOrderDequeueRouting');
+const { isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
+const { copilotAuthStatus } = require('../lib/hostCopilotAuth');
+const {
+  reportedTurnState, isWorkOrderTurnOrphaned, hasRecentWorkOrderTurnActivity, ORPHAN_RUNNING_REASON,
+} = require('../lib/turnLiveness');
+const { evaluateDequeueHostCandidate, selectDequeueHost, normalizeRequiredToolchains,
+  requiresRepoWrite } = require('../lib/workOrderDequeueRouting');
+const { collectMachineLoads, requiredToolchainTaints } = require('../lib/clusterModel');
+const { queuedClaimHostIds, scheduleWorkOrderClaim } = require('../lib/workOrderClaim');
+const { hasHumanBoundary, hasPendingHumanApproval, hasBlockedHumanDecision } = require('../lib/humanBoundaryGate');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 
 const crypto = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { recordUnifiedPremergeDegradation } = require('../lib/anomalyInbox');
 const { observePostDeployCanary } = require('../lib/postDeployCanary');
 const { app } = require('@azure/functions');
@@ -35,6 +45,7 @@ const {
 const {
   EVENT_TYPES,
   EXECUTION_MODES,
+  PROJECT_COORDINATOR_ROLE,
   ROUTED_FOLLOWUP_ROLE,
   ROLES,
   buildEnvelope,
@@ -57,6 +68,8 @@ const {
 } = require('../lib/superMasterReasoning');
 const { loadGithubReadinessBindings, mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('./hosts');
 const { VERIFIER_ROLE, verifiedPremergePr, resetHumanDecisionState } = require('../lib/superMasterVerifier');
+const { createWorkOrderInboxProjector, hasLiveWork, isFailedHistory, isInternalWorkOrder, normalizeContextualOrder } = require('../lib/workOrderInbox');
+const { isVisibleWorkOrderOwner, canAccessWorkOrder } = require('../lib/workOrderVisibility');
 const {
   FOLLOWUP_STATUSES,
   TERMINAL_FOLLOWUP_STATUSES,
@@ -86,6 +99,7 @@ const {
   evaluateWorkOrderDependencies,
   dependencyRecoveryPatch,
   matchesQueuedDependencySnapshot,
+  dependencyStallFields,
   persistQueuedDependencyEvaluation,
 } = require('../lib/workOrderDependencies');
 const {
@@ -103,6 +117,7 @@ const {
   TERMINAL_NODE_STATUSES,
   RETRYABLE_NODE_STATUSES,
   isExecutionModeEscalation,
+  retainsAcceptanceCriteria,
   computeDispatchKey,
   computeAppendKey,
   evaluateDispatchGate,
@@ -124,7 +139,7 @@ const {
   formatWorkOrderCompletionSummary,
   formatWorkOrderAppendSummary,
 } = require('../lib/workOrders');
-const { getStore } = require('../lib/store');
+const { getStore, pendingTurnDigest } = require('../lib/store');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { contextForSession } = require('../lib/azureRouting');
 const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVerificationHandlers');
@@ -145,6 +160,7 @@ const {
 } = require('../lib/workOrderContinuation');
 const {
   HOST_RESTART_CONTINUATION, isHostRestartContinuationAuthorized, appendOrphanReason, MAX_APPEND_ORPHAN_RECOVERIES,
+  hostRecoveryExecutionMode, projectHostRecoveryRoute, isHealthyHostRecoveryRoute, isWritableHostRecoveryRoute,
 } = require('../lib/hostRestartRecovery');
 const {
   loadNodeAndHostMaps,
@@ -163,6 +179,7 @@ const {
   returnVerifierRework,
   wakeTriage,
   wakeFollowup,
+  routeVerifiedFollowup,
   wakeTerminalFollowup,
   reconcileFollowup,
   flushFollowupBatches,
@@ -175,6 +192,7 @@ const {
   sendToUser,
   loadNodeAndHostMaps,
   mergeAgentWithHeartbeat,
+  loadGithubReadinessBindings,
   isWorkOrderOwnerSession,
   authenticateWorkOrderActor,
   buildParticipantInfos,
@@ -570,7 +588,7 @@ function replayWorkOrderReceipt(...args) {
   return require('./sessions').handleAppendMessage(...args);
 }
 
-async function settleWorkOrderExecutionReceipt({ store, session, sessionId, hostAuth, body, message, settleQueue }) {
+async function settleWorkOrderExecutionReceipt({ store, session, sessionId, hostAuth, body, message, settleQueue, orphanRecovery }) {
   // A terminal retry may have returned a different, already durable receipt.
   const receipt = message.workOrderWait ? body : message;
   const resultText = message.content;
@@ -667,6 +685,8 @@ async function settleWorkOrderExecutionReceipt({ store, session, sessionId, host
         effectiveModel: receipt.effectiveModel ? String(receipt.effectiveModel).slice(0, 80) : (node.effectiveModel || ''),
         resultPreview: executionFailed ? '' : resultText.trim().slice(0, 2400),
         error: resolvedNodeError,
+        ...(orphanRecovery && receipt.failurePhase === 'orphan' && resolvedNodeError.startsWith(`${ORPHAN_RUNNING_REASON}:`)
+          ? { failureReason: ORPHAN_RUNNING_REASON } : {}),
       };
       nodes[hostAuth.hostId] = nextNode;
       const targetIds = Array.isArray(latest.targetHostIds) ? latest.targetHostIds : Object.keys(nodes);
@@ -690,6 +710,10 @@ async function settleWorkOrderExecutionReceipt({ store, session, sessionId, host
 
   // Keep the active turn available for heartbeat replay until the ledger has accepted the receipt.
   if (body.turnId && (!message.workOrderWait || woResult?.waitExpired || woResult?.completedAppend)) await settleQueue();
+  if (woResult && !woResult.inFlightWait && body.turnId && !message.workOrderWait && !orphanRecovery) {
+    void scheduleWorkOrderClaim(store, hostAuth.hostId, isFailureReply ? 'turn.error' : 'turn.done',
+      `turn:${sessionId}:${body.turnId}`);
+  }
   if (updatedWo) {
     await sendToGroup({
       group: sessionGroup(session.workOrderRoomId),
@@ -745,6 +769,14 @@ async function settleWorkOrderFollowupAndVerification(store, roomId, order, nowM
 
 const APPEND_ACCESS_REVOKED = 'Append recovery cannot dispatch: the original requester or execution route is no longer authorized.';
 
+async function dispatchStoredAppend(store, order, append, index) {
+  const member = loadMembers().find((m) => m.memberId === append.requestedBy?.memberId);
+  const room = await store.getSession(order.roomId);
+  if (!room || !member) return { workOrder: order, accessDenied: true };
+  // Dispatch rechecks the bound owner phase and execution session on every attempt.
+  return dispatchWorkOrderAppendTurn(store, room, order, append, index + 1, member);
+}
+
 async function resumePendingAppendDispatch(store, order, hostId, sessionId, nowMs = Date.now()) {
   const index = (order.appends || []).findIndex((append) => append?.status === 'running'
     && append.dispatchStatus === 'pending' && !append.orphanRecoveryAttempts
@@ -752,13 +784,8 @@ async function resumePendingAppendDispatch(store, order, hostId, sessionId, nowM
   if (index < 0 || !canRecoverRunningAppend(order) || !isHostOnline(await store.getHost(hostId), nowMs)) return order;
   const append = order.appends[index];
   if (await findStoredAppendReceipt(store, order, append)) return order;
-  if (await hasAppendDispatch(store, hostId, sessionId, append)) return markAppendDispatchQueued(store, order, append);
-  const room = await store.getSession(order.roomId);
-  const member = loadMembers().find((m) => m.memberId === append.requestedBy?.memberId);
-  if (room && !room.archivedAt && member) {
-    const result = await dispatchWorkOrderAppendTurn(store, room, order, append, index + 1, member);
-    if (!result.accessDenied) return result.workOrder;
-  }
+  const dispatch = await dispatchStoredAppend(store, order, append, index);
+  if (!dispatch.accessDenied) return dispatch.workOrder;
   const result = await replayWorkOrderReceipt({
     params: { sessionId },
     json: async () => ({ turnId: append.turnId, role: 'system', status: 'failed', content: APPEND_ACCESS_REVOKED }),
@@ -779,12 +806,8 @@ async function reconcileOrphanedWorkOrderAppend(store, order, append, host, nowM
     return latest;
   };
   const dispatch = async (current, pending, index) => {
-    const room = await store.getSession(order.roomId);
-    const member = loadMembers().find((m) => m.memberId === pending.requestedBy?.memberId);
-    if (room && !room.archivedAt && member) {
-      const result = await dispatchWorkOrderAppendTurn(store, room, current, pending, index + 1, member);
-      if (!result.accessDenied) return result.workOrder;
-    }
+    const result = await dispatchStoredAppend(store, current, pending, index);
+    if (!result.accessDenied) return result.workOrder;
     return settle({
       turnId: pending.turnId, role: 'system', status: 'failed',
       content: APPEND_ACCESS_REVOKED,
@@ -850,24 +873,31 @@ async function reconcileWorkOrderLiveness(store, roomId, workOrder, nowMs = Date
   let hostMap = options.hostMap;
   if (!hostMap) ({ hostMap } = await loadNodeAndHostMaps(store));
   const settleUnregisteredTurn = async (entry, hostId, sessionId, allowAbsent) => {
-    const { turnId, startedAt, backgroundWait } = entry;
+    const { turnId, backgroundWait } = entry;
     if (!turnId || !sessionId || backgroundWait) return;
     const lost = (host) => {
-      const state = reportedTurnState(host, turnId, nowMs);
-      return state === 'stalled' || (allowAbsent && state === 'absent'
-        && Date.parse(host.lastSeenAt) - Date.parse(startedAt || '') >= 90_000);
+      if (allowAbsent && isWorkOrderTurnOrphaned(host, entry, nowMs)) return ORPHAN_RUNNING_REASON;
+      return reportedTurnState(host, turnId, nowMs) === 'stalled' ? 'stalled' : '';
     };
     if (!lost(hostMap.get(hostId))) return;
     const [session, host, pending] = await Promise.all([
       store.getSession(sessionId), store.getHost(hostId), store.getPendingTurn(hostId, turnId),
     ]);
     // Queue registrations have their own confirmation and CAS before clearing an orphan.
-    if (!lost(host) || pending || !session || session.queueActiveTurns?.[turnId]
+    const reason = lost(host);
+    if (!reason || pending || !session || session.archivedAt || session.queueActiveTurns?.[turnId]
       || session.superMasterActiveTurns?.[turnId]
       || session.queueOutbox?.some((item) => item.hostId === hostId && item.turnId === turnId)) return;
+    if (reason === ORPHAN_RUNNING_REASON) {
+      const messages = await store.listMessages(sessionId, 100);
+      if (hasRecentWorkOrderTurnActivity(messages, turnId, nowMs, 100)
+        || !isWorkOrderTurnOrphaned(await store.getHost(hostId), entry, nowMs)) return;
+    }
     const result = await replayWorkOrderReceipt({ params: { sessionId }, json: async () => ({
       turnId, role: 'system', status: 'failed', failurePhase: 'orphan', zeroSideEffect: false,
-      content: '宿主机已不再运行此回合，或长时间没有执行进展，已回收孤儿回合。',
+      content: reason === ORPHAN_RUNNING_REASON
+        ? `${ORPHAN_RUNNING_REASON}: 宿主机连续三次未报告此工单回合，已转入恢复。`
+        : '宿主机仍报告此回合，但长时间没有执行进展，已回收停滞回合。',
     }) }, { authenticatedHost: { hostId }, orphanedAt: nowMs, store });
     if (result.status >= 400) throw new Error(`Could not reconcile work-order turn ${turnId}: ${result.jsonBody.error}`);
     return store.getWorkOrder(roomId, workOrder.workOrderId);
@@ -1109,8 +1139,15 @@ async function handleListWorkOrders(request) {
   const store = getStore();
   const session = await store.getSession(sessionId);
   if (!session) return { status: 404, jsonBody: { error: 'Session not found' } };
-  if (!isWorkOrderOwnerSession(session)) {
+  const projectLead = session.sessionRole === PROJECT_COORDINATOR_ROLE;
+  if (!isWorkOrderOwnerSession(session) && !projectLead) {
     return { status: 400, jsonBody: { error: '仅群聊讨论室或 Super Master 会话支持派单工作台。' } };
+  }
+  if (projectLead) {
+    const member = authenticateMemberRequest(request);
+    if (!member || member.role !== 'owner' || session.memberId !== member.memberId) {
+      return { status: member ? 403 : 401, jsonBody: { error: 'Only the Project owner can read its work orders.' } };
+    }
   }
   const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
   const actor = await authenticateWorkOrderActor(request, store, session, {
@@ -1144,8 +1181,9 @@ async function handleListWorkOrders(request) {
   const legacyWorkOrderIds = legacyView ? new Set() : seenWorkOrderIds;
   const legacyExecSessionIds = legacyView ? new Set() : seenExecSessionIds;
   for (const [index, wo] of rawList.entries()) {
+    if (projectLead && (isInternalWorkOrder(wo) || (wo.createdBy?.memberId && wo.createdBy.memberId !== member.memberId))) continue;
     if (queueOnly && wo.status !== 'queued_blocked') continue;
-    const reconciled = status === 'all' && index >= 50
+    const reconciled = (projectLead && session.archivedAt) || (status === 'all' && index >= 50)
       ? wo
       : await reconcileWorkOrderLiveness(store, sessionId, wo, nowMs, { hostMap }).catch(() => wo);
     if (!reconciled) continue;
@@ -1176,6 +1214,7 @@ async function handleListWorkOrders(request) {
     const linkedSessions = allSessions.filter((s) => (
       s
       && s.kind !== 'room'
+      && s.sessionRole !== PROJECT_COORDINATOR_ROLE
       && (s.workOrderRoomId === sessionId || s.sourceSessionId === sessionId)
       && !hasBackingOrder(s, legacyWorkOrderIds, legacyExecSessionIds)
     ));
@@ -1243,8 +1282,24 @@ async function handleListWorkOrders(request) {
 
   const visible = legacyOrders || workOrders;
   visible.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  const contextualOrder = (order) => normalizeContextualOrder(session, order);
+  const mayProject = (order) => canAccessWorkOrder(member, order, nodeMap);
+  let projector;
+  if ((status === 'active' || status === 'terminal') && isVisibleWorkOrderOwner(member, session, nodeMap)
+    && visible.some((order) => isFailedHistory(order) && isActiveWorkOrderForStatus(order) && mayProject(order))) {
+    const owners = (await store.listSessionsForMember(member.memberId, member.role === 'owner'))
+      .filter((owner) => owner.sessionId !== sessionId && isVisibleWorkOrderOwner(member, owner, nodeMap));
+    const lists = await Promise.all(owners.map(async (owner) => (
+      (await store.listWorkOrders(owner.sessionId, 200, { includeAll: true, projection: 'summary' }))
+        .filter(mayProject).map((order) => normalizeContextualOrder(owner, order))
+    )));
+    projector = createWorkOrderInboxProjector([...visible.filter(mayProject).map(contextualOrder), ...lists.flat()],
+      { includeBrief: false });
+  }
   const matches = status === 'all' ? visible : visible.filter(
-    (wo) => queueOnly ? wo.status === 'queued_blocked' : isActiveWorkOrderForStatus(wo) === (status === 'active'),
+    (wo) => queueOnly ? wo.status === 'queued_blocked'
+      : isActiveWorkOrderForStatus((projector && mayProject(wo) && projector.projectOne(contextualOrder(wo), nowMs)) || wo)
+        === (status === 'active'),
   );
   // Optionless clients historically receive the first 50 stored records plus legacy recoveries.
   const page = legacyOrders ? matches : matches.slice(0, limit);
@@ -1274,7 +1329,8 @@ function directFeatureRepo(session, actor, projectRepo) {
 }
 
 function ownsFeatureSource(order, sourceMessageId, repo) {
-  return isUnifiedPremergeOrder(order) && !order.independentTask
+  const awaitingCandidate = order?.status === 'queued_blocked' && order.queuedDispatchSpec?.candidateHostIds?.length;
+  return (awaitingCandidate || order?.singleDeliveryExecutor === true || isUnifiedPremergeOrder(order)) && !order.independentTask
     && normalizeRepo(order.configSnapshot?.projectRepo?.repo) === repo
     && ((!order.continuationOf && !order.followupOf && !order.dependsOn?.length && order.sourceMessageId === sourceMessageId)
       || order.appends?.some((append) => append?.sourceMessageId === sourceMessageId));
@@ -1296,6 +1352,25 @@ async function existingDelivery(store, member, nodeMap, owner) {
   return { status: 409, jsonBody: {
     code: 'UNIFIED_DELIVERY_EXISTS', roomId: owner.roomId, workOrderId: owner.workOrderId,
     error: `Use get_task_status for ${owner.workOrderId}. The Hub owns review, rework and merge. Use append_task for this feature, or independentTask=true only for a distinct objective.`,
+  } };
+}
+
+const automationRouteRevoked = () => ({ status: 403, jsonBody: {
+  code: 'AUTOMATION_ROUTE_REVOKED', error: 'The exact frozen execution session and workspace must remain authorized before delivery.',
+} });
+
+async function duplicateDispatchReceipt(store, member, nodeMap, order, {
+  includeSummary = false, followupDisposition, room, automatic = false,
+} = {}) {
+  if ((room && !canMemberAccessSession(member, room, nodeMap.get(room.hostId), nodeMap))
+    || !await canAccessWorkOrderTargets(store, member, order, nodeMap)) {
+    return automatic ? automationRouteRevoked()
+      : { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'Access to the original dispatch is required.' } };
+  }
+  return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: {
+    workOrder: order, deduplicated: true,
+    ...(includeSummary ? { summary: summarizeWorkOrder(order), queuedBlocked: order.status === 'queued_blocked' } : {}),
+    ...(followupDisposition ? { followupDisposition } : {}),
   } };
 }
 
@@ -1504,10 +1579,11 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     : {};
   const isSuperMasterDispatch = Boolean(actor.delegatedBySuperMaster || session.isSuperMaster);
   const superMasterPolicy = isSuperMasterDispatch ? await loadSuperMasterPolicy(store, member) : null;
+  const delegationConfirmed = Boolean(actor.delegatedBySuperMaster && body.explicitApproval === true);
 
   // Constrained-autonomy execution gate (phase, lead-only/permissions, stopped state, high-risk explicit approval)
   if (actor.delegatedBySuperMaster) {
-    const policyCheck = await checkSuperMasterPolicyGate(store, actor, 'dispatch_task', Boolean(body.explicitApproval), superMasterPolicy);
+    const policyCheck = await checkSuperMasterPolicyGate(store, actor, 'dispatch_task', delegationConfirmed, superMasterPolicy);
     if (!policyCheck.allowed) {
       return {
         status: policyCheck.status,
@@ -1547,7 +1623,13 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   }
 
   const taskType = gate.taskType;
-  if (taskType === 'review') executionMode = 'readonly';
+  if (taskType === 'review' && requiresRepoWrite(executionMode)) executionMode = 'readonly';
+  const isWriteTask = requiresRepoWrite(executionMode);
+  const requiredToolchains = normalizeRequiredToolchains(body.requiredToolchains ?? continuationSource?.configSnapshot?.requiredToolchains);
+  if (!requiredToolchains || (Object.hasOwn(body, 'requiredToolchains') && (!candidateHostIds || body.requiredToolchains === null))) {
+    return { status: 400, jsonBody: { code: 'INVALID_REQUIRED_TOOLCHAINS',
+      error: 'requiredToolchains accepts az and/or playwright with candidateHostIds.' } };
+  }
   const acceptanceCriteria = normalizeAcceptanceCriteria(body.acceptanceCriteria);
   let deliveryContract;
   try {
@@ -1562,31 +1644,44 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   if (continuationSource && JSON.stringify(deliveryContract) !== JSON.stringify(continuationSource.configSnapshot?.deliveryContract || null)) {
     return { status: 400, jsonBody: { code: 'INVALID_DELIVERY_CONTRACT', error: 'A continuation must retain the original delivery contract.' } };
   }
-  if (continuationSource && (continuationSource.acceptanceCriteria || []).some((criterion) => !acceptanceCriteria.includes(String(criterion || '').trim()))) {
+  if (continuationSource && !retainsAcceptanceCriteria(continuationSource.acceptanceCriteria, acceptanceCriteria)) {
     return { status: 400, jsonBody: { code: 'CONTINUATION_CRITERIA_REQUIRED', error: 'A continuation must retain all original acceptance criteria.' } };
   }
+  let capacityWait = false;
   if (candidateHostIds) {
-    if (!effectiveProjectRepo?.repo || continuationOf || !['implementation', 'refactor'].includes(taskType)
-      || executionMode === 'readonly' || explicitWorkspaceId || Object.keys(workspaceOverrides).length
+    if (!effectiveProjectRepo?.repo || continuationOf || (isWriteTask && !['implementation', 'refactor'].includes(taskType))
+      || explicitWorkspaceId || Object.keys(workspaceOverrides).length
       || body.modelOverride || Object.keys(modelOverrides).length) {
       return { status: 400, jsonBody: { code: 'INVALID_ROUTING_CANDIDATES',
-        error: 'Load routing requires repo-bound implementation or refactor without continuation or host-specific overrides.' } };
+        error: 'Load routing requires a repo-bound implementation, refactor or restricted execution mode without continuation or host-specific overrides.' } };
     }
-    const githubConfig = await loadGithubReadinessBindings(store, member);
+    const githubConfig = isWriteTask ? await loadGithubReadinessBindings(store, member) : null;
     const routeNowMs = Date.now();
-    const { chosen } = selectDequeueHost({
-      hostMap, nodeMap, roomSession: session, member, candidateHostIds,
-      targetRepo: effectiveProjectRepo, isWriteTask: true, nowMs: routeNowMs,
+    const strictGate = evaluateStrictDelegationGate({ policy: superMasterPolicy, taskType, acceptanceCriteria, isSuperMasterDispatch });
+    if (!strictGate.allowed) {
+      const { status, allowed, ...details } = strictGate;
+      return { status, jsonBody: details };
+    }
+    const { chosen, blockingTaintKeys, capacityBlockers } = selectDequeueHost({
+      hostMap, nodeMap, roomSession: session, member, candidateHostIds, requiredToolchains,
+      targetRepo: effectiveProjectRepo, isWriteTask, nowMs: routeNowMs,
       mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, routeNowMs, member, githubConfig, {
         preserveReportedGitCapabilities: true,
       }),
     });
-    if (!chosen) {
+    capacityWait = !chosen && capacityBlockers.length > 0;
+    if (!chosen && !capacityWait) {
       return { status: 409, jsonBody: { code: 'NO_QUALIFIED_ROUTING_HOST',
-        error: 'No authorized candidate has healthy toolchains and verified push and PR capability for this repository.' } };
+        error: blockingTaintKeys.length ? `No candidate is schedulable; cluster taints blocked eligible hosts: ${blockingTaintKeys.join(', ')}.`
+          : isWriteTask ? 'No authorized candidate has healthy toolchains and verified push and PR capability for this repository.'
+            : 'No authorized candidate has a matching workspace and is ready to run this order.',
+        ...(blockingTaintKeys.length ? { blockingTaintKeys } : {}),
+      } };
     }
-    targetHostIds.push(chosen.hostId);
-    workspaceOverrides = { [chosen.hostId]: chosen.workspaceId };
+    if (chosen) {
+      targetHostIds.push(chosen.hostId);
+      workspaceOverrides = { [chosen.hostId]: chosen.workspaceId };
+    }
   }
   let followupSpec = null;
   const wakeOnTerminal = body.wakeOnTerminal === true;
@@ -1604,6 +1699,37 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       return { status: err.status || 400, jsonBody: { error: err.message, code: err.code || 'INVALID_FOLLOWUP_SPEC' } };
     }
   }
+  const parentHook = continuationSource?.followupHook;
+  let inheritedHook = null;
+  if (body.followup == null && !(wakeOnTerminal && body.nextGoal != null)
+    && parentHook?.ownerMemberId === member.memberId
+    && parentHook.precondition && parentHook.nextGoal
+    && ![FOLLOWUP_STATUSES.CANCELLED, FOLLOWUP_STATUSES.DISPOSED].includes(parentHook.status)
+    && !parentHook.cancelledAt && !parentHook.disposedAt) {
+    const owner = await resolveFollowupOwnerSession(store, continuationSource);
+    if (owner?.memberId === member.memberId && isInteractiveSuperMasterSession(owner)
+      && await canAccessLeadTriage(store, member, owner, continuationSource, nodeMap)) inheritedHook = parentHook;
+  }
+  const buildDispatchFollowup = (order, nowIso) => {
+    const spec = inheritedHook ? {
+      precondition: inheritedHook.precondition,
+      nextGoal: inheritedHook.nextGoal,
+      projectRepo: inheritedHook.projectRepo || effectiveProjectRepo?.repo,
+      dedupeKey: crypto.createHash('sha256').update(JSON.stringify([
+        inheritedHook.followupId || inheritedHook.dedupeKey, order.roomId, order.workOrderId,
+      ])).digest('hex').slice(0, 24),
+    } : followupSpec;
+    if (!spec) return null;
+    return buildInitialFollowupHook(order, spec, {
+      ownerMemberId: inheritedHook?.ownerMemberId || member.memberId,
+      ownerSuperMasterSessionId: inheritedHook?.ownerSuperMasterSessionId || order.dispatchedBySuperMasterSessionId
+        || (session.isSuperMaster ? session.sessionId : ''),
+      wakeOnTerminal: wakeOnTerminal || inheritedHook?.wakeOnTerminal,
+      source: { originKind: actor.actorType === 'host' ? 'tool' : 'api',
+        sourceMessageId, sourceTurnId, registeredByHostId: actor.hostId || '', registeredByMemberId: member.memberId },
+      nowIso,
+    });
+  };
 
   // Native dependsOn[] + conflictScope / conflictPaths validation and persistent queued_blocked enqueue
   const depNorm = normalizeDependsOn(body.dependsOn, {
@@ -1627,6 +1753,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const dispatchIdentity = {
     roomId: sessionId, sourceMessageId, sourceTurnId, title, prompt,
     targetHostIds: candidateHostIds || targetHostIds, executionMode, taskType,
+    requiredToolchains,
     dispatchKey: body.dispatchKey, deliveryContract, dependsOn: normalizedDependsOn,
     projectRepo: normalizeRepo(effectiveProjectRepo?.repo),
     querySourceTurn: !body.sourceMessageId && actor.sourceMessage?.turnId
@@ -1674,6 +1801,10 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     parallelVerification: superMasterPolicy?.parallelVerification !== false,
   }) : {};
   let initialDependencyState = null;
+  const capacityWaitState = (checkedAt) => ({
+    status: 'waiting', blockers: [], waitingOn: 'host',
+    reason: 'Dependencies satisfied; waiting for a schedulable host.', checkedAt,
+  });
   if (hasDependencyOrConflict && !automaticActor) {
     const roomOrders = typeof store.listWorkOrders === 'function'
       ? await store.listWorkOrders(sessionId, 200, {
@@ -1716,7 +1847,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       reason: depEval.reason || '',
       checkedAt: nowIsoQueued,
     };
-    if (depEval.state !== 'ready') {
+    if (depEval.state !== 'ready' && !candidateHostIds) {
       // Enforce target-host ACL, strict delegation gate, and idempotency deduplication before persisting queued_blocked.
       const queuedParticipantInfos = buildParticipantInfos(targetHostIds, hostMap, nodeMap, session.participantConfigs, {
         projectRepo: effectiveProjectRepo, member,
@@ -1740,7 +1871,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           policy: superMasterPolicy,
           taskType,
           acceptanceCriteria,
-          targetNodeSnapshots: [{ hostId: hid, matchedGit: wsCheck.matchedGit }],
+          targetNodeSnapshots: isWriteTask ? [{ hostId: hid, matchedGit: wsCheck.matchedGit }] : [],
           isSuperMasterDispatch,
         });
         if (!strictGate.allowed) {
@@ -1755,18 +1886,9 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       const queuedDispatchKeyInfo = computeDispatchKey({ ...dispatchIdentity, idempotencyKey: body.idempotencyKey });
       if (!continuationOf && queuedDispatchKeyInfo.key) {
         const existingDup = findDuplicateWorkOrder(roomOrders, queuedDispatchKeyInfo);
-        if (existingDup) {
-          return {
-            status: 200,
-            headers: { 'Cache-Control': 'no-store' },
-            jsonBody: {
-              workOrder: existingDup,
-              summary: summarizeWorkOrder(existingDup),
-              deduplicated: true,
-              queuedBlocked: existingDup.status === 'queued_blocked',
-            },
-          };
-        }
+        if (existingDup) return duplicateDispatchReceipt(store, member, nodeMap, existingDup, {
+          includeSummary: true, automatic: Boolean(automaticActor),
+        });
       }
 
       let queuedWorkOrderId = candidateWoId;
@@ -1775,85 +1897,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         if (reservation.response) return reservation.response;
         queuedWorkOrderId = reservation.workOrderId;
       }
-      const queuedTitle = String(body.title || '').trim().slice(0, 120) || prompt.split(/\r?\n/)[0].slice(0, 80);
-      const queuedWo = {
-        workOrderId: queuedWorkOrderId,
-        roomId: sessionId,
-        sourceMessageId,
-        sourceTurnId,
-        ...(body.independentTask === true ? { independentTask: true } : {}),
-        pivotRoot: pivotRoot(queuedWorkOrderId),
-        ownerKind: session.isSuperMaster ? 'super_master' : 'room',
-        ...(queuedDispatchKeyInfo.key ? { dispatchKey: queuedDispatchKeyInfo.key } : {}),
-        taskType,
-        dispatchSource: actor.dispatchSource || (actor.actorType === 'host' ? 'lead_auto' : 'human_panel'),
-        title: queuedTitle,
-        prompt,
-        ...(acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
-        ...(isSuperMasterDispatch ? {
-          dispatchedBySuperMasterSessionId: session.isSuperMaster ? session.sessionId : (actor.superMasterSessionId || ''),
-          ...verificationForTargets(verificationTargets(Date.parse(nowIsoQueued))),
-          verificationStatus: 'pending_delivery',
-          verificationEvidence: '',
-          verificationAttempts: 0,
-          verificationNotifiedAttempt: 0,
-          verifiedAt: '',
-        } : {}),
-        ...continuationFields,
-        ...(continuationSource?.followupOf ? { followupOf: continuationSource.followupOf } : {}),
-        createdBy: {
-          memberId: member.memberId,
-          displayName: member.displayName || member.memberId,
-          role: member.role,
-        },
-        createdAt: nowIsoQueued,
-        updatedAt: nowIsoQueued,
-        status: 'queued_blocked',
-        dependsOn: normalizedDependsOn,
-        ...(normalizedConflictScope ? { conflictScope: normalizedConflictScope } : {}),
-        ...(normalizedConflictPaths.length > 0 ? { conflictPaths: normalizedConflictPaths } : {}),
-        dependencyState: initialDependencyState,
-        queuedDispatchSpec: {
-          targetHostId: targetHostIds[0],
-          ...(candidateHostIds ? { candidateHostIds } : {}),
-          projectRepo: effectiveProjectRepo || null,
-          workspaceId: workspaceOverrides[targetHostIds[0]] || '',
-          executionMode,
-          taskType,
-          modelOverride: modelOverrides[targetHostIds[0]] || (typeof body.modelOverride === 'string' ? body.modelOverride.trim() : ''),
-          reasoningEffort: typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim() : '',
-          acceptanceCriteria,
-          followup: rawFollowupInput || null,
-          wakeOnTerminal,
-          explicitApproval: Boolean(body.explicitApproval),
-          deliveryContract: deliveryContract || null,
-        },
-        configSnapshot: {
-          executionMode,
-          taskType,
-          ...(effectiveProjectRepo ? { projectRepo: effectiveProjectRepo } : {}),
-          ...deliveryFields(nowIsoQueued),
-        },
-        targetHostIds,
-        nodes: {},
-        appends: [],
-        noticeMessageId: '',
-        batchAttempt: 1,
-        summaryAttempt: 0,
-      };
-      if (followupSpec) {
-        queuedWo.followupHook = buildInitialFollowupHook(queuedWo, followupSpec, {
-          ownerMemberId: member.memberId,
-          ownerSuperMasterSessionId: queuedWo.dispatchedBySuperMasterSessionId || '',
-          wakeOnTerminal,
-          source: {
-            originKind: actor.actorType === 'host' ? 'tool' : 'api',
-            registeredByHostId: actor.hostId || '',
-            registeredByMemberId: member.memberId,
-          },
-          nowIso: nowIsoQueued,
-        });
-      }
+      const queuedWo = buildQueuedOrder(queuedWorkOrderId, queuedDispatchKeyInfo, nowIsoQueued, targetHostIds);
       if (continuationOf) {
         const access = await authorizeContinuation(queuedTarget, queuedWo, explicitContinuationAccess(queuedWo));
         if (!access.ok) return continuationFailure(access.reason);
@@ -1861,25 +1905,121 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       const savedQueued = await store.createWorkOrder(sessionId, queuedWo, continuationOf ? { ifAbsent: true } : undefined);
       if (!savedQueued) return continuationFailure('in_progress');
       if (continuationOf) await linkManualContinuation(store, savedQueued, nowIsoQueued);
-      const queuedSummary = summarizeWorkOrder(savedQueued);
-      await sendToGroup({
-        group: sessionGroup(sessionId),
-        message: buildEnvelope(EVENT_TYPES.ROOM_WORK_ORDER, { workOrder: savedQueued, summary: queuedSummary }, { sessionId }),
-      }).catch(() => {});
-      return {
-        status: 201,
-        headers: { 'Cache-Control': 'no-store' },
-        jsonBody: {
-          workOrder: savedQueued,
-          summary: queuedSummary,
-          queuedBlocked: true,
-        },
-      };
+      return publishQueuedOrder(savedQueued);
     }
+  }
+  const queueCandidateOrder = Boolean(candidateHostIds && (capacityWait
+    || (initialDependencyState && initialDependencyState.status !== 'ready')));
+  if (queueCandidateOrder) {
+    targetHostIds.length = 0;
+    if (!initialDependencyState || initialDependencyState.status === 'ready') {
+      initialDependencyState = capacityWaitState(new Date().toISOString());
+    }
+  }
+
+  function buildQueuedOrder(queuedWorkOrderId, queuedDispatchKeyInfo, nowIsoQueued, queuedHostIds, followupOf) {
+    const queuedTitle = String(body.title || '').trim().slice(0, 120) || prompt.split(/\r?\n/)[0].slice(0, 80);
+    const pinnedHostId = queuedHostIds[0];
+    const queuedWo = {
+      workOrderId: queuedWorkOrderId,
+      roomId: sessionId,
+      sourceMessageId,
+      sourceTurnId,
+      ...(body.independentTask === true ? { independentTask: true } : {}),
+      pivotRoot: pivotRoot(queuedWorkOrderId),
+      ownerKind: session.isSuperMaster ? 'super_master' : 'room',
+      ...(queuedDispatchKeyInfo.key ? { dispatchKey: queuedDispatchKeyInfo.key } : {}),
+      taskType,
+      dispatchSource: gate.dispatchSource,
+      title: queuedTitle,
+      prompt,
+      ...(acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
+      ...(isSuperMasterDispatch ? {
+        dispatchedBySuperMasterSessionId: session.isSuperMaster ? session.sessionId : (actor.superMasterSessionId || ''),
+        ...verificationForTargets(verificationTargets(Date.parse(nowIsoQueued))),
+        verificationStatus: 'pending_delivery',
+        verificationEvidence: '',
+        verificationAttempts: 0,
+        verificationNotifiedAttempt: 0,
+        verifiedAt: '',
+      } : {}),
+      ...continuationFields,
+      ...(followupOf || continuationSource?.followupOf ? { followupOf: followupOf || continuationSource.followupOf } : {}),
+      createdBy: {
+        memberId: member.memberId,
+        displayName: member.displayName || member.memberId,
+        role: member.role,
+      },
+      createdAt: nowIsoQueued,
+      updatedAt: nowIsoQueued,
+      status: 'queued_blocked',
+      dependsOn: normalizedDependsOn,
+      ...(normalizedConflictScope ? { conflictScope: normalizedConflictScope } : {}),
+      ...(normalizedConflictPaths.length > 0 ? { conflictPaths: normalizedConflictPaths } : {}),
+      dependencyState: initialDependencyState,
+      queuedDispatchSpec: {
+        ...(pinnedHostId ? { targetHostId: pinnedHostId } : {}),
+        ...(candidateHostIds ? { candidateHostIds } : {}),
+        projectRepo: effectiveProjectRepo || null,
+        workspaceId: workspaceOverrides[pinnedHostId] || '',
+        executionMode,
+        taskType,
+        modelOverride: modelOverrides[pinnedHostId] || (typeof body.modelOverride === 'string' ? body.modelOverride.trim() : ''),
+        reasoningEffort: typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim() : '',
+        acceptanceCriteria,
+        followup: rawFollowupInput || null,
+        wakeOnTerminal,
+        explicitApproval: actor.actorType !== 'host' && body.explicitApproval === true,
+        // Delegation confirmation is distinct from human approval for high-risk actions.
+        ...(delegationConfirmed ? { delegationConfirmed } : {}),
+        delegatedBySuperMaster: Boolean(actor.delegatedBySuperMaster),
+        requestedByHostId: actor.requestedByHostId || '',
+        deliveryContract: deliveryContract || null,
+      },
+      configSnapshot: {
+        executionMode,
+        taskType,
+        ...(requiredToolchains.length ? { requiredToolchains } : {}),
+        detectedHighRiskActions: Array.isArray(body.riskActions) && body.riskActions.some((action) => String(action || '').trim())
+          ? gate.detectedHighRiskActions : [],
+        ...(effectiveProjectRepo ? { projectRepo: effectiveProjectRepo } : {}),
+        ...deliveryFields(nowIsoQueued),
+      },
+      targetHostIds: queuedHostIds,
+      nodes: {},
+      appends: [],
+      noticeMessageId: '',
+      batchAttempt: 1,
+      summaryAttempt: 0,
+    };
+    const hook = buildDispatchFollowup(queuedWo, nowIsoQueued);
+    if (hook) queuedWo.followupHook = hook;
+    return queuedWo;
+  }
+
+  async function publishQueuedOrder(savedQueued, followupDisposition) {
+    const queuedSummary = summarizeWorkOrder(savedQueued);
+    await sendToGroup({
+      group: sessionGroup(sessionId),
+      message: buildEnvelope(EVENT_TYPES.ROOM_WORK_ORDER, { workOrder: savedQueued, summary: queuedSummary }, { sessionId }),
+    }).catch(() => console.warn('[work-order] Could not publish queued order.', savedQueued.workOrderId));
+    return {
+      status: 201,
+      headers: { 'Cache-Control': 'no-store' },
+      jsonBody: { workOrder: savedQueued, summary: queuedSummary, queuedBlocked: true,
+        ...(followupDisposition ? { followupDisposition } : {}) },
+    };
   }
   let followupSource = null;
   let followupSourceRef = null;
   let existingFollowupSuccessorResponse = null;
+  async function replaySuccessor(ref, followupDisposition) {
+    const [existing, ownerRoom] = await Promise.all([
+      store.getWorkOrder(ref.roomId, ref.workOrderId), store.getSession(ref.roomId),
+    ]);
+    if (!existing || !ownerRoom) return null;
+    return duplicateDispatchReceipt(store, member, nodeMap, existing, { room: ownerRoom, followupDisposition });
+  }
   let derivedIdempotencyKey = body.idempotencyKey;
   if (body.followupOf && typeof body.followupOf === 'object' && !Array.isArray(body.followupOf)) {
     const fRoomId = actor.routedFollowupRef?.roomId || sanitizeId(body.followupOf.roomId || sessionId);
@@ -1904,30 +2044,24 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       return { status: 404, jsonBody: { code: 'FOLLOWUP_NOT_FOUND', error: 'Matching follow-up hook not found on source work order.' } };
     }
     if (predHook.successorWorkOrder?.roomId && predHook.successorWorkOrder?.workOrderId) {
-      const existingSucc = await store.getWorkOrder(predHook.successorWorkOrder.roomId, predHook.successorWorkOrder.workOrderId);
-      if (existingSucc) {
-        existingFollowupSuccessorResponse = {
-          status: 200,
-          headers: { 'Cache-Control': 'no-store' },
-          jsonBody: {
-            workOrder: existingSucc,
-            deduplicated: true,
-            followupDisposition: { followupId: predHook.followupId, status: predHook.status },
-          },
-        };
-      } else {
+      existingFollowupSuccessorResponse = await replaySuccessor(predHook.successorWorkOrder, {
+        followupId: predHook.followupId, status: predHook.status,
+      });
+      if (!existingFollowupSuccessorResponse) {
         return { status: 409, jsonBody: { code: 'FOLLOWUP_ALREADY_DISPOSED', error: 'Follow-up already linked to a successor work order.' } };
       }
     } else if (TERMINAL_FOLLOWUP_STATUSES.has(predHook.status)) {
       const code = predHook.status === FOLLOWUP_STATUSES.CANCELLED ? 'FOLLOWUP_CANCELLED' : 'FOLLOWUP_ALREADY_TERMINAL';
       return { status: 409, jsonBody: { code, error: `Follow-up hook is already ${predHook.status}; cannot dispatch successor.` } };
     }
-    if (!existingFollowupSuccessorResponse && predHook.projectRepo && normalizeRepo(effectiveProjectRepo?.repo) !== normalizeRepo(predHook.projectRepo)) {
+    const boundFollowupRepo = normalizeRepo(predHook.projectRepo);
+    if (!existingFollowupSuccessorResponse && predHook.projectRepo
+      && (!boundFollowupRepo || normalizeRepo(effectiveProjectRepo?.repo) !== boundFollowupRepo)) {
       return {
         status: 403,
         jsonBody: {
           code: 'FOLLOWUP_REPO_MISMATCH',
-          error: `Follow-up successor repo (${effectiveProjectRepo?.repo || 'none'}) must match bound repo (${predHook.projectRepo}).`,
+          error: 'Follow-up successor repo must match the bound follow-up GitHub repo.',
         },
       };
     }
@@ -2176,12 +2310,21 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       policy: superMasterPolicy,
       taskType,
       acceptanceCriteria,
-      targetNodeSnapshots: [nodeSnap],
+      targetNodeSnapshots: isWriteTask ? [nodeSnap] : [],
       isSuperMasterDispatch,
     });
     if (!strictGate.allowed) {
       const { status, allowed, ...details } = strictGate;
       return { status, jsonBody: details };
+    }
+
+    if (perm.allowed && copilotAuthStatus(hostRecord) === 'signed_out') {
+      return { status: 409, jsonBody: { code: 'TARGET_HOST_COPILOT_SIGNED_OUT', hostId: hid,
+        error: 'The target host is signed out of Copilot CLI.' } };
+    }
+    if (perm.allowed && requiredToolchainTaints(hostRecord || {}, requiredToolchains).length) {
+      return { status: 409, jsonBody: { code: 'TARGET_TOOLCHAINS_UNAVAILABLE', hostId: hid,
+        error: 'The target host has not verified the required toolchains.' } };
     }
 
     const hasBoundProjectRepo = Boolean(effectiveProjectRepo && effectiveProjectRepo.repo);
@@ -2237,16 +2380,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         if (owner) return existingDelivery(store, member, nodeMap, owner);
       }
       const duplicate = findDuplicateWorkOrder(existingList, dispatchKeyInfo, nowMs);
-      if (duplicate) {
-        return {
-          status: 200,
-          headers: { 'Cache-Control': 'no-store' },
-          jsonBody: {
-            workOrder: duplicate,
-            deduplicated: true,
-          },
-        };
-      }
+      if (duplicate) return duplicateDispatchReceipt(store, member, nodeMap, duplicate, { automatic: Boolean(automaticActor) });
       if (singleDelivery) {
         const owner = existingList.find((order) => ownsFeatureSource(order, sourceMessageId, directRepo));
         if (owner) return existingDelivery(store, member, nodeMap, owner);
@@ -2282,14 +2416,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           ? await store.getWorkOrder(sessionId, resv.reservation.workOrderId)
           : null;
         if (existingOrder && findDuplicateWorkOrder([existingOrder], dispatchKeyInfo, nowMs)) {
-          return {
-            status: 200,
-            headers: { 'Cache-Control': 'no-store' },
-            jsonBody: {
-              workOrder: existingOrder,
-              deduplicated: true,
-            },
-          };
+          return duplicateDispatchReceipt(store, member, nodeMap, existingOrder, { automatic: Boolean(automaticActor) });
         }
         return {
           status: 409,
@@ -2312,14 +2439,57 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   let allImmediatelyTerminal = false;
   let isSuperMasterWorkOrder = false;
   let executorReservation;
+  async function reserveSuccessor() {
+    if (!followupSourceRef || followupReserved) return null;
+    const resv = await reserveFollowupSuccessor(store, followupSourceRef.roomId, followupSourceRef.workOrderId, {
+      followupId: followupSourceRef.followupId,
+      expectedWake: actor.expectedRoutedWake,
+      successor: { roomId: sessionId, workOrderId },
+      prMergedEvidence: followupSourceRef.prMergedEvidence,
+    });
+    if (!resv.ok) {
+      if (resv.existingSuccessor?.roomId && resv.existingSuccessor?.workOrderId) {
+        const replay = await replaySuccessor(resv.existingSuccessor);
+        if (replay) return replay;
+      }
+      return { status: resv.status || 409, jsonBody: { code: resv.code || 'FOLLOWUP_IN_PROGRESS', error: resv.error } };
+    }
+    followupReserved = true;
+    return null;
+  }
+  async function finalizeSuccessor() {
+    if (!followupSource || !followupSourceRef) return undefined;
+    const disposed = await disposeWorkOrderFollowup(store, followupSourceRef.roomId, followupSourceRef.workOrderId, {
+      disposition: 'dispatched_successor',
+      expectedFollowupId: followupSourceRef.followupId,
+      successorWorkOrder: { roomId: sessionId, workOrderId: workOrder.workOrderId },
+      prMergedEvidence: followupSourceRef.prMergedEvidence,
+      note: `Linked successor work order ${workOrder.workOrderId}.`,
+    });
+    return { followupId: followupSourceRef.followupId, status: disposed.ok ? disposed.followup.status : 'unconfirmed' };
+  }
+
   try {
-  // All competing dispatches participate; only a unified code order keeps the reservation.
+  // An unassigned executor also owns the delivery; its eventual route cannot reopen the reservation.
   if (singleDelivery) {
     const claim = await reserveFeatureExecutor(store, member, nodeMap, {
       roomId: sessionId, sourceMessageId, repo: directRepo, workOrderId,
     });
     if (claim.error) return claim.error;
-    executorReservation = { ...claim, temporary: verificationStrategy !== VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE };
+    executorReservation = { ...claim, temporary: !queueCandidateOrder && verificationStrategy !== VERIFICATION_STRATEGIES.HUB_UNIFIED_PREMERGE };
+  }
+  if (queueCandidateOrder) {
+    const response = await reserveSuccessor();
+    if (response) return response;
+    const successorOf = followupSourceRef && {
+      roomId: followupSourceRef.roomId, workOrderId: followupSourceRef.workOrderId, followupId: followupSourceRef.followupId,
+    };
+    const queued = buildQueuedOrder(workOrderId, dispatchKeyInfo, nowIso, [], successorOf);
+    if (executorReservation) queued.singleDeliveryExecutor = true;
+    workOrder = await store.createWorkOrder(sessionId, queued, { ifAbsent: true, executor: executorReservation });
+    if (!workOrder) return staleExecutor();
+    workOrderPersisted = true;
+    return await publishQueuedOrder(workOrder, await finalizeSuccessor());
   }
   for (const { hid, online, perm, wsCheck, nodeSnap } of resolvedTargets) {
     if (continuationOf) {
@@ -2398,24 +2568,8 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       continue;
     }
 
-    if (followupSourceRef && !followupReserved) {
-      const resv = await reserveFollowupSuccessor(store, followupSourceRef.roomId, followupSourceRef.workOrderId, {
-        followupId: followupSourceRef.followupId,
-        expectedWake: actor.expectedRoutedWake,
-        successor: { roomId: sessionId, workOrderId },
-        prMergedEvidence: followupSourceRef.prMergedEvidence,
-      });
-      if (!resv.ok) {
-        if (resv.existingSuccessor?.roomId && resv.existingSuccessor?.workOrderId) {
-          const existingSucc = await store.getWorkOrder(resv.existingSuccessor.roomId, resv.existingSuccessor.workOrderId);
-          if (existingSucc) {
-            return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: { workOrder: existingSucc, deduplicated: true } };
-          }
-        }
-        return { status: resv.status || 409, jsonBody: { code: resv.code || 'FOLLOWUP_IN_PROGRESS', error: resv.error } };
-      }
-      followupReserved = true;
-    }
+    const response = await reserveSuccessor();
+    if (response) return response;
 
     const execSession = await store.createSession({
       ...(nodeSnap.azureContext ? { azureContext: nodeSnap.azureContext } : {}),
@@ -2468,6 +2622,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const configSnapshot = {
     executionMode,
     taskType,
+    ...(requiredToolchains.length ? { requiredToolchains } : {}),
     ...deliveryFields(nowIso),
     dispatchSource,
     reasoningEffort: workOrderReasoningEffort,
@@ -2552,21 +2707,8 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     batchAttempt: 1,
     summaryAttempt: allImmediatelyTerminal ? 1 : 0,
   };
-  if (followupSpec) {
-    workOrder.followupHook = buildInitialFollowupHook(workOrder, followupSpec, {
-      ownerMemberId: member.memberId,
-      ownerSuperMasterSessionId: dispatchedBySuperMasterSessionId || (session.isSuperMaster ? session.sessionId : ''),
-      wakeOnTerminal,
-      source: {
-        originKind: actor.actorType === 'host' ? 'tool' : 'api',
-        sourceMessageId,
-        sourceTurnId,
-        registeredByHostId: actor.hostId || '',
-        registeredByMemberId: member.memberId,
-      },
-      nowIso,
-    });
-  }
+  const dispatchFollowup = buildDispatchFollowup(workOrder, nowIso);
+  if (dispatchFollowup) workOrder.followupHook = dispatchFollowup;
 
   if (continuationReserved) {
     const discardExecutionSessions = async () => {
@@ -2641,6 +2783,10 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     workOrderPersisted = true;
   }
   } finally {
+    if (queueCandidateOrder && followupReserved && !workOrderPersisted) {
+      await releaseFollowupSuccessorReservation(store, followupSourceRef.roomId, followupSourceRef.workOrderId,
+        { roomId: sessionId, workOrderId });
+    }
     if (dispatchReserved && !workOrderPersisted && typeof store.releaseWorkOrderDispatch === 'function') {
       await store.releaseWorkOrderDispatch(sessionId, dispatchKeyInfo.key, workOrderId).catch(() => {});
     }
@@ -2743,20 +2889,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       }
     }
   }
-  let followupDisposition;
-  if (followupSource && followupSourceRef) {
-    const disposed = await disposeWorkOrderFollowup(store, followupSourceRef.roomId, followupSourceRef.workOrderId, {
-      disposition: 'dispatched_successor',
-      expectedFollowupId: followupSourceRef.followupId,
-      successorWorkOrder: { roomId: sessionId, workOrderId: workOrder.workOrderId },
-      prMergedEvidence: followupSourceRef.prMergedEvidence,
-      note: `Linked successor work order ${workOrder.workOrderId}.`,
-    });
-    followupDisposition = {
-      followupId: followupSourceRef.followupId,
-      status: disposed.ok ? disposed.followup.status : 'unconfirmed',
-    };
-  }
+  const followupDisposition = await finalizeSuccessor();
 
   return {
     status: 201,
@@ -2781,9 +2914,11 @@ async function linkManualContinuation(store, order, nowIso) {
   if (!source || order.stoppedAt || (order.status !== 'queued_blocked' && order.status !== 'running'
     && order.verificationStatus !== 'verified')) return;
   await store.mutateWorkOrder(source.roomId, source.workOrderId, (latest) => {
-    if (latest.supersededBy || !sameOrder(latest.continuationReservation?.replacement, order)) return { abort: true };
-    if (!latest.stoppedAt && (order.status === 'queued_blocked' || latest.triageState !== LEAD_TRIAGE
-      || latest.humanResolvedAt || latest.pendingHumanApproval || latest.pendingApproval)) return { abort: true };
+    if (latest.supersededBy || !sameOrder(latest.continuationReservation?.replacement, order)
+      || latest.humanResolvedAt || hasPendingHumanApproval(latest)
+      || hasBlockedHumanDecision(latest.blockedAsWork)) return { abort: true };
+    if (!latest.stoppedAt && (order.status === 'queued_blocked' || hasLiveWork(latest)
+      || (latest.triageState !== LEAD_TRIAGE && latest.verificationStatus !== LEAD_TRIAGE_INCOMPLETE))) return { abort: true };
     return { patch: {
       supersededBy: { roomId: order.roomId, workOrderId: order.workOrderId }, supersededAt: nowIso, archivedAt: nowIso,
       ...(!latest.stoppedAt ? {
@@ -2801,6 +2936,15 @@ function continuationRevokedResponse(hostRestart) {
   } };
 }
 
+function isAutomaticHostReady(host, requiredToolchains, nowMs = Date.now()) {
+  return isHostOnline(host, nowMs) && host.online !== false && host.status !== 'offline'
+    && isHostExecutionHealthy(host, { requireSdk: true }) && !requiredToolchainTaints(host, requiredToolchains).length;
+}
+
+const automationHostUnavailable = () => ({ status: 409, jsonBody: {
+  code: 'AUTOMATION_HOST_UNAVAILABLE', error: 'The selected execution host no longer meets the frozen routing requirements.',
+} });
+
 async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, recoveryLease }) {
   const actor = {
     ok: true, actorType: 'host', member, delegatedBySuperMaster: true,
@@ -2814,10 +2958,20 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
   if (response.status >= 400 || !order) return response;
   const meta = order.automationMeta;
   const hostRestart = meta?.kind === HOST_RESTART_CONTINUATION;
+  const isWriteTask = requiresRepoWrite(order.configSnapshot?.executionMode);
   if (hostRestart && isWorkOrderStopped(order)) return continuationRevokedResponse(true);
   if (order.automationDispatchComplete) return response;
-  const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
-  const infos = buildParticipantInfos(order.targetHostIds, hostMap, nodeMap, ownerSession.participantConfigs, {
+  const [{ hostMap, nodeMap }, githubConfig] = await Promise.all([
+    loadNodeAndHostMaps(store), hostRestart && isWriteTask ? loadGithubReadinessBindings(store, member) : null,
+  ]);
+  const nowMs = Date.now();
+  const requiredToolchains = order.configSnapshot?.requiredToolchains;
+  const routeHosts = hostRestart ? new Map(order.targetHostIds.flatMap((id) => {
+    const heartbeat = hostMap.get(id);
+    return heartbeat ? [[id, mergeAgentWithHeartbeat(nodeMap.get(id), heartbeat, nowMs, member, githubConfig,
+      { preserveReportedGitCapabilities: true })]] : [];
+  })) : hostMap;
+  const infos = buildParticipantInfos(order.targetHostIds, routeHosts, nodeMap, ownerSession.participantConfigs, {
     projectRepo: order.configSnapshot?.projectRepo, member,
   });
   for (const node of Object.values(order.nodes || {})) {
@@ -2826,22 +2980,27 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
     const execution = node.execSessionId && await store.getSession(node.execSessionId);
     const info = infos.find((item) => item.hostId === node.hostId);
     const workspace = snapshot && resolveWorkOrderNodeWorkspace({
-      hostId: node.hostId, hostInfo: info, hostRecord: hostMap.get(node.hostId),
+      hostId: node.hostId, hostInfo: info, hostRecord: routeHosts.get(node.hostId),
       agentNode: nodeMap.get(node.hostId), member, projectRepo: order.configSnapshot.projectRepo,
       overrideWorkspaceId: snapshot.workspaceId,
     });
-    if (!snapshot || !execution || !info || !isHostOnline(hostMap.get(node.hostId), Date.now())
+    const heartbeat = hostMap.get(node.hostId);
+    const route = hostRestart && heartbeat
+      && projectHostRecoveryRoute(heartbeat, routeHosts.get(node.hostId), workspace?.matchedGit, nowMs);
+    if (!snapshot || !execution || !info
       || !canMemberAccessAgentNode(member, node.hostId, nodeMap.get(node.hostId))
-      || !canMemberDispatchHost(member, node.hostId, info, nodeMap).allowed
+      || !canMemberDispatchHost(member, node.hostId, hostRestart ? workspace : info, nodeMap).allowed
       || !canMemberAccessSession(member, execution, nodeMap.get(node.hostId), nodeMap)
       || execution.archivedAt || execution.hostId !== node.hostId
       || execution.workOrderId !== order.workOrderId || execution.workOrderRoomId !== order.roomId
       || !workspace?.ready || workspace.workspaceId !== snapshot.workspaceId
       || workspace.workspacePath !== snapshot.workspacePath
       || execution.workspaceId !== snapshot.workspaceId || execution.workspacePath !== snapshot.workspacePath) {
-      return { status: 403, jsonBody: {
-        code: 'AUTOMATION_ROUTE_REVOKED', error: 'The exact frozen execution session and workspace must remain authorized before delivery.',
-      } };
+      return automationRouteRevoked();
+    }
+    if (!isAutomaticHostReady(heartbeat, requiredToolchains, nowMs)
+      || (hostRestart && (!isHealthyHostRecoveryRoute(route, requiredToolchains) || (isWriteTask && !isWritableHostRecoveryRoute(route))))) {
+      return automationHostUnavailable();
     }
   }
   // Replay only frozen turn/session identifiers after a crash; the durable queue is idempotent by turnId.
@@ -2868,9 +3027,9 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
       }
       return true;
     };
-    let accessFailure, continuationSource;
+    let accessFailure, continuationSource, readinessChanged;
     const authorizeDispatch = order.continuationOf ? async ({ confirmLease = false } = {}) => {
-      const { nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
+      const { hostMap: currentHosts, nodeMap: currentNodes } = await loadNodeAndHostMaps(store);
       const access = await evaluateContinuationAccess(store, member, order.continuationOf, order.pivotRoot,
         { ...order.configSnapshot.nodes[node.hostId], kind: 'direct' }, currentNodes, order, { targetRoomId: order.roomId });
       if (!access.ok) {
@@ -2878,6 +3037,10 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
         return false;
       }
       continuationSource = access.sourceOrder;
+      if (!isAutomaticHostReady(currentHosts.get(node.hostId), requiredToolchains)) {
+        readinessChanged = true;
+        return false;
+      }
       if (hostRestart) {
         const { roomId, workOrderId } = order.continuationOf;
         const ownsLease = (source) => isHostRestartContinuationAuthorized(source, meta, recoveryLease, order);
@@ -2892,7 +3055,8 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
     } : undefined;
     if (authorizeDispatch && !await authorizeDispatch()) {
       if (hostRestart) await reconcileStoppedRestart(false);
-      return accessFailure ? continuationFailure(accessFailure) : continuationRevokedResponse(hostRestart);
+      return readinessChanged ? automationHostUnavailable()
+        : accessFailure ? continuationFailure(accessFailure) : continuationRevokedResponse(hostRestart);
     }
     if (await store.getPendingTurn(node.hostId, node.turnId)
       || (await store.getSession(node.execSessionId))?.queueActiveTurns?.[node.turnId]?.deliveredAt) continue;
@@ -2924,10 +3088,14 @@ async function dispatchAutomaticWorkOrder({ store, ownerSession, member, body, r
       delivered = await dispatchTurnStartReliably(store, node.hostId, envelope, {
         requireDurability: true,
         authorizeDispatch,
-        ...(hostRestart && authorizeDispatch ? { authorizeTransport: () => authorizeDispatch({ confirmLease: true }) } : {}),
+        ...(authorizeDispatch ? { authorizeTransport: () => authorizeDispatch({ confirmLease: true }) } : {}),
       });
     } finally {
       if (hostRestart) stopped = await reconcileStoppedRestart(delivered?.reason !== 'already_delivered');
+    }
+    if (readinessChanged) {
+      await clearWorkOrderTurnDispatch(store, node);
+      return automationHostUnavailable();
     }
     if (stopped || (authorizeDispatch && delivered.reason === 'already_delivered')) {
       return accessFailure ? continuationFailure(accessFailure) : continuationRevokedResponse(hostRestart);
@@ -3662,7 +3830,8 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
   }
 
   const snap = existing.configSnapshot || {};
-  const frozenExecMode = EXECUTION_MODES.includes(snap.executionMode) ? snap.executionMode : 'hitl';
+  const frozenExecMode = reworkActor?.hostRestartResume ? hostRecoveryExecutionMode(existing)
+    : EXECUTION_MODES.includes(snap.executionMode) ? snap.executionMode : 'hitl';
   if (body.executionMode && isExecutionModeEscalation(body.executionMode, frozenExecMode)) {
     return {
       status: 403,
@@ -3804,9 +3973,11 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
       ...(actor.hostId ? { hostId: actor.hostId } : {}),
     },
   };
+  if (!await canDeliverWorkOrderAppend(store, existing, appendRecord, member.memberId, { beforeCommit: true })) {
+    return appendAccessDenied();
+  }
 
-  let appendIndex = existingAppends.length + 1;
-  const commitAppend = (executor) => store.mutateWorkOrder(sessionId, workOrderId, (latest) => {
+  const commitAppend = (executor) => store.mutateWorkOrder(sessionId, workOrderId, async (latest) => {
     if ((latest.stoppedAt || latest.verificationStatus === 'stopped')
       && (actor.actorType !== 'member' || actor.delegatedBySuperMaster || reworkIntent
         || (latest.stoppedAt || '') !== (existing.stoppedAt || ''))) {
@@ -3846,21 +4017,29 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
       ...appendRecord, status: busy ? WORK_ORDER_APPEND_STATUSES.QUEUED : WORK_ORDER_APPEND_STATUSES.RUNNING,
       route: busy ? 'queue' : 'resume', startedAt: busy ? '' : nowIso,
     };
+    if (reworkIntent) {
+      // Reusing a turn ID after withdrawal must supersede its unsent fence, not a real host ACK.
+      const { result: seq } = await store.mutateSession(sessionId, (room) => {
+        const next = (room.workOrderAppendLeaseSeq || 1) + 1;
+        return { patch: { workOrderAppendLeaseSeq: next }, result: next };
+      }, { preserveUpdatedAt: true });
+      if (!seq) throw new Error('Could not allocate a verifier rework dispatch fence.');
+      added.dispatchLeaseSeq = seq;
+    }
     latestAppends.push(added);
     const nextStatus = deriveWorkOrderStatus(nextNodes, targetIds, latestAppends);
     const acceptedDelivery = verifiedDelivery(latest);
+    const reset = {
+      stoppedAt: '',
+      ...(acceptedDelivery ? { acceptedDelivery } : {}),
+      ...resetHumanDecisionState(),
+      ...(serialTrigger ? { verificationSerialRework: null } : {}),
+      verificationStatus: latest.dispatchedBySuperMasterSessionId || reworkActor?.humanDecision || acceptedDelivery ? 'pending_delivery' : '',
+      verificationPrecheck: null,
+    };
     return {
-      patch: {
-        appends: latestAppends,
-        status: nextStatus,
-        stoppedAt: '',
-        ...(acceptedDelivery ? { acceptedDelivery } : {}),
-        ...resetHumanDecisionState(),
-        ...(serialTrigger ? { verificationSerialRework: null } : {}),
-        verificationStatus: latest.dispatchedBySuperMasterSessionId || reworkActor?.humanDecision || acceptedDelivery ? 'pending_delivery' : '',
-        verificationPrecheck: null,
-      },
-      result: { deduplicated: false, append: added, appendIndex: latestAppends.length },
+      patch: { appends: latestAppends, status: nextStatus, ...reset },
+      result: { deduplicated: false, append: added, appendIndex: latestAppends.length, prior: latest, resetFields: Object.keys(reset) },
     };
   }, { executor });
 
@@ -3910,11 +4089,13 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
   if (!updatedWo) {
     return { status: 404, jsonBody: { error: '派单记录不存在。', code: 'NOT_FOUND' } };
   }
-  if (mutRes && mutRes.appendIndex) appendIndex = mutRes.appendIndex;
-
-  const dispatch = await dispatchWorkOrderAppendTurn(store, session, updatedWo, mutRes.append, appendIndex, member);
-  if (dispatch.accessDenied) return appendAccessDenied();
-  const dispatchedWo = dispatch.workOrder;
+  const dispatch = await dispatchWorkOrderAppendTurn(store, session, updatedWo, mutRes.append, mutRes.appendIndex, member);
+  let dispatchedWo = dispatch.workOrder;
+  if (dispatch.accessDenied) {
+    const outcome = await rollbackDeniedAppend(store, updatedWo, mutRes, claim?.key ? { ...claim, repo } : null);
+    if (!outcome?.delivered) return appendAccessDenied();
+    dispatchedWo = await markAppendDispatchQueued(store, updatedWo, mutRes.append);
+  }
   const summary = summarizeWorkOrder(dispatchedWo);
   await sendToGroup({
     group: sessionGroup(sessionId),
@@ -3938,18 +4119,72 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
 }
 
 const isWorkOrderStopped = (order) => Boolean(order?.stoppedAt || order?.verificationStatus === 'stopped');
+const sameAppendDispatch = (current, append) => current?.appendId === append.appendId
+  && current.createdAt === append.createdAt && appendDispatchLeaseSeq(current) === appendDispatchLeaseSeq(append);
 
-async function canDeliverWorkOrderAppend(store, workOrder, append, memberId) {
+async function canDeliverWorkOrderAppend(store, workOrder, append, memberId, { beforeCommit = false } = {}) {
   const { hostId, sessionId } = appendTarget(workOrder, append);
   const target = sessionId && await store.getSession(sessionId);
   const node = workOrder.nodes?.[hostId];
   if (!memberId || !target || target.archivedAt || node?.execSessionId !== sessionId || target.hostId !== hostId
     || (target.workOrderId && target.workOrderId !== workOrder.workOrderId)
     || (target.workOrderRoomId && target.workOrderRoomId !== workOrder.roomId)) return false;
+  if (append.hostRestartResume && !isAutomaticHostReady(await store.getHost(hostId), workOrder.configSnapshot?.requiredToolchains)) return false;
   const workspacePath = workOrder.configSnapshot?.nodes?.[hostId]?.workspacePath || node.workspacePath || '';
   return Boolean(await require('./sessionQueue').resolveQueueMember(store, memberId, target, hostId, {
     turnId: append.turnId, payload: { workspacePath, ...workOrderTurnFields(workOrder, append) },
-  }));
+  }, false, beforeCommit ? append : null));
+}
+
+async function rollbackDeniedAppend(store, committed, { append, prior, resetFields }, claim) {
+  const { hostId, sessionId } = appendTarget(committed, append);
+  const { workOrder, result } = await store.mutateWorkOrder(committed.roomId, committed.workOrderId, async (latest) => {
+    const current = findBoundAppend(latest, hostId, sessionId, append.turnId);
+    if (!sameAppendDispatch(current, append)
+      || current.requestedBy?.memberId !== append.requestedBy.memberId
+      || current.dispatchStatus !== 'pending' || !isActiveAppend(current)) return { abort: true };
+    const execution = await store.getSession(sessionId);
+    const active = execution?.queueActiveTurns?.[append.turnId];
+    if ((matchesAppendRegistration(active, hostId, appendDispatchLeaseSeq(append)) && active.deliveredAt)
+      || await findStoredAppendReceipt(store, latest, current)) {
+      return { abort: true, result: { delivered: true } };
+    }
+
+    const appends = latest.appends.filter((entry) => entry !== current);
+    const node = latest.nodes?.[hostId];
+    const sameGeneration = !isStoppedWorkOrder(latest) && latest.batchAttempt === prior.batchAttempt;
+    const successor = sameGeneration && current.status === WORK_ORDER_APPEND_STATUSES.RUNNING
+      && node?.execSessionId === sessionId && node.status !== WORK_ORDER_NODE_STATUSES.RUNNING
+      ? promoteQueuedAppend(latest, appends, hostId, sessionId, new Date().toISOString()) : null;
+    const sameAppends = isDeepStrictEqual(appends, prior.appends || []);
+    const patch = { appends: sameAppends ? prior.appends : appends };
+    // Keep a newer delivery, verification result or stop instead of restoring a stale snapshot.
+    if (sameGeneration) {
+      if (latest.status === committed.status) {
+        const sameTargets = isDeepStrictEqual(latest.nodes, prior.nodes) && isDeepStrictEqual(latest.targetHostIds, prior.targetHostIds);
+        patch.status = sameAppends && sameTargets ? prior.status : deriveWorkOrderStatus(latest.nodes, latest.targetHostIds, appends);
+      }
+      if (sameAppends && latest.verificationStatus === committed.verificationStatus
+        && latest.verificationRunId === prior.verificationRunId && latest.verificationDeliveryKey === prior.verificationDeliveryKey) {
+        for (const key of resetFields) if (isDeepStrictEqual(latest[key], committed[key])) patch[key] = prior[key];
+      }
+    }
+    return {
+      patch, result: { rolledBack: true, resumeSuccessor: successor?.dispatchStatus === 'pending' },
+      ...(claim && !ownsFeatureSource({ ...latest, ...patch }, append.sourceMessageId, claim.repo) ? { releaseExecutor: claim } : {}),
+    };
+  });
+  if (result?.staleExecutor) throw new Error('Could not roll back the denied append executor reservation.');
+  if (result?.rolledBack && claim) await releaseFeatureExecutor(store, committed.roomId, claim, committed.workOrderId);
+  if (result?.resumeSuccessor) {
+    try {
+      await resumePendingAppendDispatch(store, workOrder, hostId, sessionId);
+    } catch (error) {
+      // The successor is already durably running/pending; normal liveness recovery can retry it.
+      console.warn('[work-order] Successor dispatch deferred after denied append rollback.', committed.workOrderId, error.message);
+    }
+  }
+  return result;
 }
 
 async function markAppendDispatchQueued(store, workOrder, append) {
@@ -3957,7 +4192,7 @@ async function markAppendDispatchQueued(store, workOrder, append) {
     if (isStoppedWorkOrder(latest)) return { abort: true };
     const { hostId, sessionId } = appendTarget(workOrder, append);
     const current = findBoundAppend(latest, hostId, sessionId, append.turnId);
-    if (current?.appendId !== append.appendId || !isActiveAppend(current) || current.dispatchStatus !== 'pending') {
+    if (!sameAppendDispatch(current, append) || !isActiveAppend(current) || current.dispatchStatus !== 'pending') {
       return { abort: true };
     }
     return { patch: { appends: latest.appends.map((a) => a === current ? { ...a, dispatchStatus: 'queued' } : a) } };
@@ -3966,13 +4201,39 @@ async function markAppendDispatchQueued(store, workOrder, append) {
   return updated;
 }
 
-async function hasAppendDispatch(store, hostId, sessionId, append) {
-  const pending = await store.getPendingTurn(hostId, append.turnId);
+async function hasDeliveredAppend(store, workOrder, append) {
+  const { hostId, sessionId } = appendTarget(workOrder, append);
   const execution = await store.getSession(sessionId);
   const active = execution?.queueActiveTurns?.[append.turnId];
-  return active?.hostId === hostId && !active.cancelRequestedAt
-    && Boolean(active.deliveredAt || (pending?.sessionId === sessionId
-      && pending.envelope?.payload?.workOrderAppendId === append.appendId));
+  return (matchesAppendRegistration(active, hostId, appendDispatchLeaseSeq(append)) && Boolean(active.deliveredAt))
+    || Boolean(await findStoredAppendReceipt(store, workOrder, append));
+}
+
+async function withdrawUnsentAppend(store, target, order, append) {
+  const { hostId, execSessionId, turnId } = target;
+  const seq = appendDispatchLeaseSeq(append);
+  const { result } = await store.mutateSession(execSessionId, async (session) => {
+    const active = session.queueActiveTurns?.[turnId];
+    if ((matchesAppendRegistration(active, hostId, seq) && active.deliveredAt)
+      || await findStoredAppendReceipt(store, order, append)) return { abort: true, result: 'delivered' };
+    if (active && !matchesAppendRegistration(active, hostId, seq)) return { abort: true, result: 'superseded' };
+    const outbox = (session.queueOutbox || []).filter((entry) => entry.hostId !== hostId || entry.turnId !== turnId);
+    if (!active && outbox.length === (session.queueOutbox || []).length) return { abort: true };
+    const { [turnId]: removed, ...queueActiveTurns } = session.queueActiveTurns || {};
+    return { patch: { queueActiveTurns, queueOutbox: outbox } };
+  });
+  if (result === 'delivered' || result === 'superseded') return result;
+  // Stop polling first. Retire only this reservation, never a later deterministic retry.
+  const matches = (pending) => pending?.sessionId === execSessionId && pending.dispatchLeaseSeq === seq
+    && pending.envelope?.payload?.workOrderAppendId === append.appendId;
+  const pending = await store.getPendingTurn(hostId, turnId);
+  if (matches(pending)) {
+    const retired = await store.ackPendingTurn(hostId, turnId, { expectedDigest: pendingTurnDigest(pending), retireUnsent: true });
+    if (!retired && matches(await store.getPendingTurn(hostId, turnId))) {
+      throw new Error('Pending append changed during unsent withdrawal.');
+    }
+  }
+  return 'withdrawn';
 }
 
 async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, appendIndex, member) {
@@ -3981,19 +4242,30 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
   const node = workOrder.nodes?.[targetHostId];
   const target = { hostId: targetHostId, execSessionId: sessionId, turnId: append.turnId };
   let accessDenied = false;
+  let stale = false;
   const readLatest = async () => ({ workOrder: await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId), accessDenied });
+  const markQueued = async () => ({ workOrder: await markAppendDispatchQueued(store, workOrder, append) });
+  const onVeto = async () => {
+    if (accessDenied || stale) {
+      const outcome = await withdrawUnsentAppend(store, target, workOrder, append);
+      if (outcome === 'delivered') return markQueued();
+    }
+    return readLatest();
+  };
   const authorizeDispatch = async () => {
     if (await findStoredAppendReceipt(store, workOrder, append)) return false;
     const latest = await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
     const current = findBoundAppend(latest, targetHostId, sessionId, append.turnId);
-    if (current?.appendId !== append.appendId || !isActiveAppend(current) || isStoppedWorkOrder(latest)) {
-      await clearWorkOrderTurnDispatch(store, target);
+    if (!sameAppendDispatch(current, append) || !isActiveAppend(current) || isStoppedWorkOrder(latest)) {
+      stale = true;
       return false;
     }
     if (current.requestedBy?.memberId !== member.memberId) {
       accessDenied = true;
       return false;
     }
+    // Promotion reissues dispatch with the current queue position, not the original queued snapshot.
+    if (append.status === WORK_ORDER_APPEND_STATUSES.QUEUED && current.status === WORK_ORDER_APPEND_STATUSES.RUNNING) return false;
     if (current.dispatchStatus !== 'pending'
       || (append.orphanRecoveryAttempts && !canRecoverRunningAppend(latest))
       || (append.rework && latest.verificationRunId !== workOrder.verificationRunId)) return false;
@@ -4002,7 +4274,6 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
       && entry.dispatchStatus === 'pending' && appendTarget(latest, entry).sessionId === sessionId)) return false;
     if (!await canDeliverWorkOrderAppend(store, latest, current, member.memberId)) {
       accessDenied = true;
-      await clearWorkOrderTurnDispatch(store, target);
       return false;
     }
     return true;
@@ -4010,11 +4281,10 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
   if (!node?.execSessionId || node.execSessionId !== sessionId || append.requestedBy?.memberId !== member.memberId) {
     return { workOrder, accessDenied: true };
   }
-  if (await hasAppendDispatch(store, targetHostId, sessionId, append)) {
-    return { workOrder: await markAppendDispatchQueued(store, workOrder, append) };
-  }
-  if (!await authorizeDispatch()) return readLatest();
-  const frozenExecMode = EXECUTION_MODES.includes(snap.executionMode) ? snap.executionMode : 'hitl';
+  if (await hasDeliveredAppend(store, workOrder, append)) return markQueued();
+  if (!await authorizeDispatch()) return onVeto();
+  const frozenExecMode = append.hostRestartResume ? hostRecoveryExecutionMode(workOrder)
+    : EXECUTION_MODES.includes(snap.executionMode) ? snap.executionMode : 'hitl';
   const nodeSnap = (snap.nodes && snap.nodes[targetHostId]) || {
     workspacePath: node.workspacePath || '',
     model: node.model || '',
@@ -4078,46 +4348,71 @@ async function dispatchWorkOrderAppendTurn(store, session, workOrder, append, ap
     },
   );
   const delivery = await dispatchTurnStartReliably(store, targetHostId, env, {
-    requireDurability: true, authorizeDispatch, dispatchLeaseSeq: 1, reportAcknowledged: true,
+    requireDurability: true, authorizeDispatch, dispatchLeaseSeq: appendDispatchLeaseSeq(append), reportAcknowledged: true,
     ...(append.orphanRecoveryAttempts ? {
       authorizeTransport: authorizeDispatch, requireNewRegistration: true,
     } : {}),
   });
-  if (delivery.reason === 'already_delivered') return readLatest();
+  if (delivery.reason === 'already_delivered') return onVeto();
+  if (delivery.reason === 'already_acknowledged' && !await hasDeliveredAppend(store, workOrder, append)) {
+    throw new Error('Append dispatch has an acknowledgement without delivery evidence.');
+  }
   if (delivery.reason === 'dispatch_not_reserved') throw new Error('Could not reserve append dispatch.');
-  return { workOrder: await markAppendDispatchQueued(store, workOrder, append) };
+  return markQueued();
 }
 
 async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
-  nowMs = Date.now(), hostMap = null, nodeMap = null, prReader = null,
+  nowMs = Date.now(), hostMap = null, nodeMap = null, prReader = null, claimHostId = '', machineLoads, abortSignal,
 } = {}) {
-  const wo = typeof store.getWorkOrder === 'function' ? await store.getWorkOrder(roomId, workOrderId) : null;
+  const wo = typeof store.getWorkOrder === 'function' ? await store.getWorkOrder(roomId, workOrderId, { abortSignal }) : null;
   if (!wo || wo.status !== 'queued_blocked') {
     return { changed: false, state: 'skipped' };
   }
-  const loadRoomOrders = () => typeof store.listWorkOrders === 'function'
-    ? store.listWorkOrders(roomId, 200, { includeAll: Boolean(wo.dependsOn?.length) }) : [wo];
-  const readPr = prReader || createDependencyPrReader({ signal: AbortSignal.timeout(8500) });
+  const noChange = (state) => ({ changed: false, state });
+  const spec = wo.queuedDispatchSpec || {};
+  const controlled = Boolean(claimHostId || spec.candidateHostIds?.length);
+  const roomSession = await store.getSession(roomId);
+  const member = loadMembers().find((m) => m && m.memberId === (wo.createdBy?.memberId || roomSession?.memberId));
+  let maps = (hostMap && nodeMap) ? { hostMap, nodeMap } : null;
+  if (controlled) {
+    if (claimHostId && !queuedClaimHostIds(wo).includes(claimHostId)) return noChange('outside_target_scope');
+    maps ||= await loadNodeAndHostMaps(store);
+    if (claimHostId && !canMemberAccessAgentNode(member, claimHostId, maps.nodeMap.get(claimHostId))) return noChange('acl_denied');
+    if (!isWorkOrderOwnerSession(roomSession) || (claimHostId && roomSession.archivedAt)
+      || !canMemberAccessSession(member, roomSession, maps.nodeMap.get(roomSession.hostId), maps.nodeMap)) return noChange('room_ineligible');
+  }
+  const hasConflicts = Boolean(wo.conflictScope || wo.conflictPaths?.length);
+  const loadRoomOrders = () => controlled
+    ? (wo.dependsOn?.length ? store.listWorkOrders(roomId, 200, { includeAll: true, abortSignal }) : [wo])
+    : (typeof store.listWorkOrders === 'function'
+      ? store.listWorkOrders(roomId, 200, { includeAll: Boolean(wo.dependsOn?.length) }) : [wo]);
+  const evaluate = async (reader, { includeConflicts = true } = {}) => {
+    const roomOrders = await loadRoomOrders();
+    const conflictOrders = controlled
+      ? (includeConflicts && hasConflicts ? await store.listClaimFences({ abortSignal }) : []) : undefined;
+    abortSignal?.throwIfAborted();
+    return evaluateWorkOrderDependencies(wo, { roomOrders, nowMs, prReader: reader, conflictOrders,
+      claimFencesAt: controlled ? Date.now() : 0 });
+  };
+  const prTimeout = AbortSignal.timeout(8500);
+  const readPr = prReader || createDependencyPrReader({ signal: abortSignal ? AbortSignal.any([abortSignal, prTimeout]) : prTimeout });
   const prReads = new Map();
   const closedUnmergedPrs = new Set();
-  const depEval = await evaluateWorkOrderDependencies(wo, {
-    roomOrders: await loadRoomOrders(), nowMs,
-    prReader: (repo, number) => {
-      const key = `${repo}#${number}`;
-      const read = Promise.resolve().then(() => readPr(repo, number)).then((pr) => {
-        if (pr?.state === 'closed' && pr.merged === false) closedUnmergedPrs.add(key);
-        return pr;
-      });
-      prReads.set(key, read);
-      return read;
-    },
+  const depEval = await evaluate((repo, number) => {
+    const key = `${repo}#${number}`;
+    const read = Promise.resolve().then(() => readPr(repo, number)).then((pr) => {
+      if (pr?.state === 'closed' && pr.merged === false) closedUnmergedPrs.add(key);
+      return pr;
+    });
+    prReads.set(key, read);
+    return read;
   });
   const nowIso = new Date(nowMs).toISOString();
   const isArchivedPhase = (session) => session?.isSuperMaster && session.archivedAt;
-  const persistEvaluation = async ({ archivedPhase = false, leaseToken = '' } = {}) => {
-    const closedPrerequisitePr = archivedPhase && depEval.blockers.some(({ kind, repo, prNumber }) =>
+  const persistEvaluation = async ({ archivedPhase = false, leaseToken = '', evaluation = depEval } = {}) => {
+    const closedPrerequisitePr = archivedPhase && evaluation.blockers.some(({ kind, repo, prNumber }) =>
       kind === 'pr_merged' && closedUnmergedPrs.has(`${repo}#${prNumber}`));
-    const { workOrder: updated, queueChanged } = await persistQueuedDependencyEvaluation(store, wo, depEval, {
+    const { workOrder: updated, queueChanged } = await persistQueuedDependencyEvaluation(store, wo, evaluation, {
       nowMs, archivedPhase, leaseToken, closedPrerequisitePr,
     });
     if (queueChanged) return { changed: false, state: 'queue_changed' };
@@ -4127,45 +4422,94 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
         message: buildEnvelope(EVENT_TYPES.ROOM_WORK_ORDER, { workOrder: updated, summary: summarizeWorkOrder(updated) }, { sessionId: roomId }),
       }).catch((error) => console.warn('[work-order.dequeue] Could not publish dependency update.', workOrderId, error?.message));
     }
-    return { changed: Boolean(updated), state: updated?.dependencyState?.status || depEval.state };
+    return { changed: Boolean(updated), state: updated?.dependencyState?.status || evaluation.state };
   };
-  const roomSession = await store.getSession(roomId);
+  const blockerCode = ({ blockers }, fallback) => blockers.every(({ kind }) => kind.startsWith('conflict_'))
+    ? blockers[0]?.kind || fallback : fallback;
   if (isArchivedPhase(roomSession)) return persistEvaluation({ archivedPhase: true });
   if (wo.stoppedAt || wo.verificationStatus === 'stopped') return { changed: false, state: 'skipped' };
-  if (depEval.state !== 'ready') return persistEvaluation();
+  if (depEval.state !== 'ready') {
+    if (claimHostId) return noChange(blockerCode(depEval, 'dependency_blocked'));
+    return persistEvaluation();
+  }
   if (wo.dequeueLease?.expiresAt > nowMs) return { changed: false, state: 'lease_busy' };
 
-  const spec = wo.queuedDispatchSpec || {};
-  const maps = (hostMap && nodeMap) ? { hostMap, nodeMap } : await loadNodeAndHostMaps(store);
-  const member = loadMembers().find((m) => m && m.memberId === (wo.createdBy?.memberId || roomSession?.memberId));
+  maps ||= await loadNodeAndHostMaps(store);
   if (!member) return { changed: false, state: 'missing_member' };
-  const preferredHostId = spec.targetHostId || (wo.targetHostIds && wo.targetHostIds[0]) || '';
+  const preferredHostId = spec.targetHostId || wo.targetHostId || wo.targetHostIds?.[0] || '';
+  const preferredWorkspaceId = preferredHostId ? spec.workspaceId || '' : '';
   const targetRepo = spec.projectRepo || wo.configSnapshot?.projectRepo || null;
   const execMode = spec.executionMode || wo.configSnapshot?.executionMode || 'autopilot';
-  const isWriteTask = execMode !== 'readonly';
-  const githubConfig = isWriteTask && targetRepo?.repo ? await loadGithubReadinessBindings(store, member) : null;
-  const { chosen, rerouted, preferredRejectionReason } = selectDequeueHost({
-    ...maps, roomSession, member, preferredHostId, preferredWorkspaceId: spec.candidateHostIds ? '' : spec.workspaceId || '',
-    candidateHostIds: spec.candidateHostIds,
-    targetRepo, isWriteTask, nowMs,
+  const isWriteTask = requiresRepoWrite(execMode);
+  const requiredToolchains = wo.configSnapshot?.requiredToolchains;
+  const taskType = spec.taskType || wo.taskType || 'implementation';
+  const smOrder = Boolean(wo.dispatchedBySuperMasterSessionId || roomSession?.isSuperMaster);
+  const checkedRoute = async (targetHostId, currentRoom, currentMaps, at, loads) => {
+    const reject = (reason) => ({ candidate: null, reason });
+    if (!queuedClaimHostIds(wo).includes(targetHostId)) return reject('outside_target_scope');
+    if (!isWorkOrderOwnerSession(currentRoom) || currentRoom.archivedAt
+      || !canMemberAccessSession(member, currentRoom, currentMaps.nodeMap.get(currentRoom.hostId), currentMaps.nodeMap)) return reject('room_ineligible');
+    if (hasHumanBoundary(wo) || wo.pendingApproval || wo.verificationScopeRequiresApproval
+      || String(wo.riskTier || '').toUpperCase() === 'L3') return reject('human_approval_required');
+    if (member.role === ROLES.KID && execMode === 'autopilot') return reject('execution_mode_denied');
+    const delegated = spec.delegatedBySuperMaster === true
+      || (spec.delegatedBySuperMaster === undefined && Boolean(spec.candidateHostIds));
+    const policy = smOrder ? await loadSuperMasterPolicy(store, member) : null;
+    if (!(await checkSuperMasterPolicyGate(store, { member, delegatedBySuperMaster: delegated }, 'dispatch_task',
+      spec.delegationConfirmed === true || spec.explicitApproval === true, policy)).allowed) return reject('dispatch_policy_denied');
+    const gate = evaluateDispatchGate({
+      session: currentRoom, executionMode: execMode, taskType, prompt: wo.prompt,
+      dispatchSource: wo.dispatchSource, requestedByHostId: spec.requestedByHostId, delegatedBySuperMaster: delegated,
+      riskActions: wo.configSnapshot?.detectedHighRiskActions, explicitApproval: spec.explicitApproval === true,
+    });
+    if (!gate.allowed) return reject(gate.code);
+    const github = isWriteTask && targetRepo?.repo ? await loadGithubReadinessBindings(store, member) : null;
+    const result = evaluateDequeueHostCandidate(targetHostId, {
+      ...currentMaps, member, roomHostIds: currentRoom.isSuperMaster ? null : new Set(getRoomHostIds(currentRoom)),
+      preferredWorkspaceId, requiredToolchains,
+      targetRepo, isWriteTask, nowMs: at, requireVerifiedWriteReadiness: true, requireAvailableCapacity: true,
+      machineLoads: loads || collectMachineLoads([...currentMaps.hostMap.values()], at),
+      mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, at, member, github, { preserveReportedGitCapabilities: true }),
+    });
+    if (!result.candidate) return result;
+    if (preferredWorkspaceId && result.candidate.workspaceId !== preferredWorkspaceId) return reject('workspace_changed');
+    if (!evaluateStrictDelegationGate({
+      policy, taskType, acceptanceCriteria: wo.acceptanceCriteria, isSuperMasterDispatch: smOrder,
+      targetNodeSnapshots: isWriteTask ? [{ matchedGit: result.candidate.workspace?.git }] : [],
+    }).allowed) return reject('strict_delegation_denied');
+    return { ...result, policy };
+  };
+  const githubConfig = !claimHostId && isWriteTask && targetRepo?.repo ? await loadGithubReadinessBindings(store, member) : null;
+  const claimed = claimHostId ? await checkedRoute(claimHostId, roomSession, maps, nowMs, machineLoads) : null;
+  if (claimed && !claimed.candidate) return noChange(claimed.reason);
+  const { chosen: selected, rerouted, preferredRejectionReason, blockingTaintKeys } = claimed ? {
+    chosen: claimed.candidate, rerouted: !preferredHostId, preferredRejectionReason: '',
+  } : selectDequeueHost({
+    ...maps, roomSession, member, preferredHostId, preferredWorkspaceId,
+    candidateHostIds: controlled ? queuedClaimHostIds(wo) : spec.candidateHostIds,
+    targetRepo, isWriteTask, nowMs, requiredToolchains,
     mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, nowMs, member, githubConfig, {
       preserveReportedGitCapabilities: true,
     }),
   });
+  const checked = claimed || (controlled && selected ? await checkedRoute(selected.hostId, roomSession, maps, nowMs) : null);
+  if (checked && !checked.candidate) return noChange(checked.reason);
+  const chosen = checked?.candidate || selected;
   // An append can reopen a prerequisite while the PR read or host lookup is in flight.
-  const recheckDependencies = async () => evaluateWorkOrderDependencies(wo, {
-    roomOrders: await loadRoomOrders(), nowMs,
-    prReader: (repo, number) => prReads.get(`${repo}#${number}`) || { unavailable: true },
-  });
+  const recheckDependencies = (options) => evaluate(
+    (repo, number) => prReads.get(`${repo}#${number}`) || { unavailable: true }, options,
+  );
 
   if (!chosen) {
     const confirmed = await recheckDependencies();
-    if (confirmed.state !== 'ready') return { changed: false, state: 'dependency_changed' };
+    if (confirmed.state !== 'ready') return persistEvaluation({ evaluation: confirmed });
     const { workOrder: updated, queueChanged } = await persistQueuedDependencyEvaluation(store, wo, {
       ...confirmed,
       state: 'waiting',
       waitingOn: 'host',
-      reason: preferredRejectionReason
+      reason: blockingTaintKeys.length
+        ? `Dependencies satisfied; waiting for a schedulable host (cluster taints: ${blockingTaintKeys.join(', ')}).`
+        : preferredRejectionReason
         ? `Dependencies satisfied; waiting for a healthy host (preferred ${preferredHostId} ineligible: ${preferredRejectionReason}).`
         : 'Dependencies satisfied; waiting for a healthy host.',
     }, { nowMs });
@@ -4173,36 +4517,37 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   }
 
   // Acquire an atomic dequeue lease to prevent concurrent double-dispatch across simultaneous sweeps.
+  abortSignal?.throwIfAborted();
   const leaseToken = `dq_${crypto.randomUUID().slice(0, 12)}`;
-  const leaseExpiresAt = nowMs + DEQUEUE_LEASE_MS;
+  const leaseNow = controlled ? Date.now() : nowMs;
+  const leaseExpiresAt = leaseNow + DEQUEUE_LEASE_MS;
   const leased = await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
     if (!matchesQueuedDependencySnapshot(latest, wo)) return { abort: true, result: 'queue_changed' };
-    if (latest.dequeueLease?.expiresAt > nowMs) return { abort: true, result: 'lease_busy' };
+    if (latest.dequeueLease?.expiresAt > leaseNow) return { abort: true, result: 'lease_busy' };
     return {
       patch: { dequeueLease: { token: leaseToken, expiresAt: leaseExpiresAt } },
       result: true,
     };
   });
   if (leased.result !== true) return { changed: false, state: leased.result || 'queue_changed' };
-  const canCommitRoute = (latest) => latest?.dequeueLease?.token === leaseToken && matchesQueuedDependencySnapshot(latest, wo);
+  const canCommitRoute = (latest) => !abortSignal?.aborted && latest?.dequeueLease?.token === leaseToken
+    && (!controlled || latest.dequeueLease.expiresAt > Date.now()) && matchesQueuedDependencySnapshot(latest, wo);
 
-  let committed = false;
+  let assignment;
   let createdExecSessionId = '';
   try {
-    const confirmed = await recheckDependencies();
+    const confirmed = await recheckDependencies({ includeConflicts: false });
     if (confirmed.state !== 'ready') return { changed: false, state: 'dependency_changed' };
     const recoveryPatch = dependencyRecoveryPatch(wo, confirmed.resolutions || [], nowIso);
 
     const chosenHostId = chosen.hostId;
     const execSessionId = `exec_${crypto.randomUUID().slice(0, 12)}`;
     const turnId = `t_wo_${workOrderId}_${chosenHostId}`.slice(0, 80);
-    const taskType = spec.taskType || wo.taskType || 'implementation';
-    const smOrder = Boolean(wo.dispatchedBySuperMasterSessionId || roomSession?.isSuperMaster);
     const verification = smOrder ? explainVerificationStrategy({
       isSuperMasterWorkOrder: true, taskType, executionMode: execMode, targetHosts: [chosen.host],
       deliveryContract: wo.configSnapshot?.deliveryContract,
       projectRepo: targetRepo?.repo,
-      parallelVerification: (await loadSuperMasterPolicy(store, member)).parallelVerification !== false,
+      parallelVerification: (checked?.policy || await loadSuperMasterPolicy(store, member)).parallelVerification !== false,
     }) : {};
     const reasoningEffort = smOrder ? resolveDerivedRoleReasoningEffort('dispatch_task', {
       requestedEffort: spec.reasoningEffort, taskType, title: wo.title, prompt: wo.prompt,
@@ -4268,8 +4613,19 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
 
     const promoted = await store.mutateWorkOrder(roomId, workOrderId, async (latest) => {
       if (!canCommitRoute(latest)) return { abort: true, result: null };
-      if (roomSession?.isSuperMaster && isArchivedPhase(await store.getSession(roomId))) {
+      const currentRoom = (controlled || roomSession?.isSuperMaster) ? await store.getSession(roomId) : roomSession;
+      if (isArchivedPhase(currentRoom)) {
         return { abort: true, result: 'phase_archived' };
+      }
+      if (controlled) {
+        const currentMaps = await loadNodeAndHostMaps(store);
+        const route = await checkedRoute(chosenHostId, currentRoom, currentMaps, Date.now());
+        if (!route.candidate || route.candidate.workspaceId !== wsId || (route.candidate.workspace?.path || '') !== wsPath) {
+          return { abort: true, result: route.reason || 'workspace_changed' };
+        }
+        const fresh = await recheckDependencies();
+        if (fresh.state !== 'ready') return { abort: true, result: blockerCode(fresh, 'dependency_changed') };
+        if (!canCommitRoute(latest)) return { abort: true, result: null };
       }
       return {
         patch: {
@@ -4297,10 +4653,8 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     });
 
     if (promoted.result === 'phase_archived') return await persistEvaluation({ archivedPhase: true, leaseToken });
-    if (!promoted.result) {
-      return { changed: false, state: 'lease_lost' };
-    }
-    committed = true;
+    if (promoted.result !== true) return noChange(promoted.result || 'lease_lost');
+    assignment = { changed: true, hostId: chosenHostId, workOrder: promoted.workOrder };
 
     const execPrompt = buildWorkOrderPrompt({
       workOrder: promoted.workOrder,
@@ -4345,13 +4699,13 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
       if (!access.ok) accessFailure = access.reason;
       return access.ok;
     } : undefined;
-    const delivery = await dispatchTurnStartReliably(store, chosenHostId, envelope, { requireDurability: true, authorizeDispatch }).catch((err) => {
-      console.error('[work-order.dequeue] Turn dispatch failed; pending turn / liveness will recover.', workOrderId, err?.message);
+    const delivery = await dispatchTurnStartReliably(store, chosenHostId, envelope, { requireDurability: true, authorizeDispatch }).catch(() => {
+      console.error('[work-order.dequeue] Turn dispatch failed; pending turn / liveness will recover.', workOrderId);
     });
     if (wo.continuationOf && delivery && delivery.reason !== 'already_delivered') {
       await linkManualContinuation(store, promoted.workOrder, nowIso);
     }
-    if (accessFailure) return { changed: true, state: `continuation_${accessFailure}` };
+    if (accessFailure) return { ...assignment, state: `continuation_${accessFailure}` };
 
     await sendToGroup({
       group: sessionGroup(roomId),
@@ -4361,16 +4715,24 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
       }, { sessionId: roomId }),
     }).catch(() => {});
 
-    return { changed: true, state: 'dispatched', hostId: chosenHostId, workOrder: promoted.workOrder };
+    return { ...assignment, state: delivery ? 'dispatched' : 'dispatch_failed' };
+  } catch (error) {
+    if (!assignment) throw error;
+    console.error('[work-order.dequeue] Post-commit delivery failed; assignment retained for recovery.', workOrderId);
+    return { ...assignment, state: 'dispatch_failed' };
   } finally {
-    if (!committed) {
+    if (!assignment) {
       if (createdExecSessionId) {
-        await store.deleteSession(createdExecSessionId).catch(() => {});
+        await store.deleteSession(createdExecSessionId).catch(() => {
+          console.warn('[work-order.dequeue] Could not remove unused execution session.', workOrderId);
+        });
       }
       await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
         if (!latest || latest.dequeueLease?.token !== leaseToken) return { abort: true };
         return { patch: { dequeueLease: null } };
-      }).catch(() => {});
+      }).catch(() => {
+        console.warn('[work-order.dequeue] Could not release lease; it will expire.', workOrderId);
+      });
     }
   }
 }
@@ -4465,7 +4827,9 @@ async function handleUpdateWorkOrderDependencies(request) {
         dependsOn: depNorm.dependsOn,
         conflictScope: nextScope,
         conflictPaths: nextPaths,
-        dependencyState: { status: depEval.state, blockers: depEval.blockers, reason: depEval.reason || '', checkedAt: nowIso },
+        dependencyState: { status: depEval.state, blockers: depEval.blockers, reason: depEval.reason || '', checkedAt: nowIso,
+          ...dependencyStallFields(isDeepStrictEqual(latest.dependsOn || [], depNorm.dependsOn)
+            ? latest.dependencyState : null, depEval, nowIso) },
         updatedAt: nowIso,
       },
       result: true,
@@ -4993,6 +5357,7 @@ module.exports = {
   handleGetWorkOrderFollowup,
   handleUpsertWorkOrderFollowup,
   handleCancelWorkOrderFollowup,
+  routeVerifiedFollowup,
   flushFollowupBatches,
   detectMissedFollowups,
   handleRetryWorkOrder,

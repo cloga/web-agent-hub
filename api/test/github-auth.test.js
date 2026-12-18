@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const deferred = require('../../scripts/test/fixtures/deferred.cjs');
 const Module = require('node:module');
 const load = Module._load;
 Module._load = function (name, ...args) {
@@ -13,7 +14,8 @@ const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/li
 const github = require('../src/lib/githubAuth');
 const handlers = require('../src/functions/githubAuth');
 const { handleHostHeartbeat, mergeAgentWithHeartbeat, handleListPendingTurns } = require('../src/functions/hosts');
-const { handleSuperMasterDirectory } = require('../src/functions/superMaster');
+const { handleSuperMasterDirectory, handleSuperMasterGithubAuth } = require('../src/functions/superMaster');
+const { isWithinSuperMasterToolBudget } = require('../src/lib/superMasterToolBudget');
 const { handleNegotiate } = require('../src/functions/pubsub');
 const { EVENT_TYPES } = require('../src/lib/protocol');
 const { prepareHostEnvelope, authorizeStoredHostEnvelope } = require('../src/lib/authRouting');
@@ -25,6 +27,7 @@ function setup(t) {
     { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
     { memberId: 'owner2', role: 'owner', allowedHosts: ['*'] },
     { memberId: 'family', role: 'family', allowedHosts: ['*'] },
+    { memberId: 'kid', role: 'kid', allowedHosts: ['*'] },
   ]);
   process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ pc: 'host-token', other: 'other-token' });
   process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://unit.test;AccessKey=dummy-test-key';
@@ -53,6 +56,171 @@ async function start(store, body = {}, memberId = 'owner') {
   return handlers.handleGithubLogin(request({ profileId: 'work', ...body }, memberId, { hostId: 'pc' }));
 }
 const opRequest = (operationId, body = {}, hostId = 'pc') => hostRequest({ profileId: 'work', ...body }, hostId, { opId: operationId });
+
+function chiefGithubAuthRequest(params = {}, baseRequest = hostRequest()) {
+  const query = new URLSearchParams({ superMasterSessionId: 'chief', sourceMessageId: 'source-chief', ...params });
+  return handleSuperMasterGithubAuth({ ...baseRequest, url: `http://localhost/api/super-master/github-auth?${query}` });
+}
+
+async function addChiefSession(store, sessionId, sessionFields = {}) {
+  await store.createSession({ sessionId, hostId: 'pc', memberId: 'owner', isSuperMaster: true, ...sessionFields });
+  await store.appendMessage(sessionId, { messageId: `source-${sessionId}`, role: 'user', content: 'Check GitHub status' });
+}
+
+test('Chief GitHub Auth diagnostics deny non-owner sessions even on shared hosts', async (t) => {
+  const { store } = setup(t);
+  await store.saveAgentNode({ agentId: 'pc', allowedMembers: ['family', 'kid'] });
+  await store.upsertHost({ hostId: 'pc', githubAuth: { profiles: [profile()] } });
+  for (const memberId of ['family', 'kid']) {
+    await addChiefSession(store, memberId, { memberId });
+    const params = { superMasterSessionId: memberId, sourceMessageId: `source-${memberId}` };
+    for (const caller of [hostRequest(), request({}, memberId)]) {
+      const denied = await chiefGithubAuthRequest(params, caller);
+      assert.equal(denied.status, 403, memberId);
+      assert.equal(denied.jsonBody.status, 'forbidden');
+      assert.equal(denied.jsonBody.hosts, undefined);
+    }
+  }
+});
+
+test('Chief GitHub Auth diagnostics deny disabled or missing caller hosts', async (t) => {
+  const { store } = setup(t);
+  await addChiefSession(store, 'chief');
+  const callerNode = await store.saveAgentNode({ agentId: 'pc' });
+  await store.upsertHost({ hostId: 'pc' });
+  await store.saveAgentNode({ agentId: 'other' });
+  await store.upsertHost({ hostId: 'other', githubAuth: { profiles: [profile()] } });
+  for (const flags of [{ enabled: false }, { disabled: true }, null]) {
+    if (flags) store.agentNodes.set('pc', { ...callerNode, ...flags });
+    else {
+      store.agentNodes.delete('pc');
+      store.hosts.delete('pc');
+    }
+    for (const caller of [hostRequest(), request()]) {
+      const denied = await chiefGithubAuthRequest({ hostId: 'other' }, caller);
+      assert.equal(denied.status, 403, JSON.stringify(flags));
+      assert.match(denied.jsonBody.error, /Super Master host/);
+      assert.equal(denied.jsonBody.hosts, undefined);
+    }
+  }
+});
+
+test('Chief GitHub Auth diagnostics require the main source-bound session and apply host ACLs before projection', async (t) => {
+  const { store, messages } = setup(t);
+  for (const agentId of ['pc', 'other', 'locked']) {
+    await store.saveAgentNode({ agentId, enabled: agentId !== 'locked', displayName: `Display ${agentId}` });
+  }
+  await addChiefSession(store, 'chief');
+  await addChiefSession(store, 'ordinary', { isSuperMaster: false });
+  await addChiefSession(store, 'verifier', { sessionRole: 'super_master_verifier' });
+  await addChiefSession(store, 'triage', { sessionRole: 'super_master_lead_triage' });
+  const ts = '2026-12-17T00:00:00.000Z';
+  const mg = `mg_${'a'.repeat(32)}`;
+  const secret = 'fixture-do-not-expose';
+  const workProfile = {
+    ...profile(), checkedAt: ts, tokenExpiresAt: ts, lastRefreshedAt: ts, refreshable: true,
+    tokenTypePrefix: 'ghu', tokenFingerprint: '1234abcd', lastReason: 'github_dns_failed',
+    lastHttpStatus: 503, token: secret, refreshToken: secret,
+    recentEvents: [
+      { ts, profileId: 'work', event: 'refresh_failed', reason: 'github_dns_failed', httpStatus: 503, rawOutput: secret },
+      { ts, profileId: 'work', event: 'refresh_succeeded', login: 'ghp_fake', tokenFingerprint: secret, configDir: secret },
+      { ts, profileId: 'other', event: 'login_succeeded' },
+      { ts, profileId: 'work', event: secret },
+    ],
+  };
+  t.mock.method(store, 'listHosts', async () => [{
+    hostId: 'pc', lastSeenAt: new Date().toISOString(), machineGroupId: mg, path: secret,
+    githubAuth: { cliAvailable: true, checkedAt: ts, authHeader: secret, profiles: [workProfile, profile('backup')] },
+  }, {
+    hostId: 'other', lastSeenAt: ts, machineGroupId: secret, githubAuth: { profiles: [profile('backup')] },
+  }, {
+    hostId: 'locked', lastSeenAt: new Date().toISOString(), githubAuth: { profiles: [profile()] },
+  }]);
+
+  assert.equal((await chiefGithubAuthRequest({}, request({}, null))).status, 401);
+  assert.equal((await chiefGithubAuthRequest({}, hostRequest({}, 'other'))).jsonBody.code, 'HOST_MISMATCH');
+  assert.equal((await chiefGithubAuthRequest({ sourceMessageId: '' })).jsonBody.code, 'SUPER_MASTER_SOURCE_REQUIRED');
+  assert.equal((await chiefGithubAuthRequest({ sourceMessageId: 'wrong' })).jsonBody.code, 'SUPER_MASTER_SOURCE_INVALID');
+  for (const session of ['ordinary', 'verifier', 'triage']) {
+    const params = { superMasterSessionId: session, sourceMessageId: `source-${session}` };
+    assert.equal((await chiefGithubAuthRequest(params)).status, 403);
+    assert.equal((await chiefGithubAuthRequest(params, request())).status, 403);
+  }
+  for (const params of [{ hostId: '' }, { hostId: 'pc/other' }, { hostId: '..' },
+    { profileId: 'default' }, { profileId: '' }, { includeEvents: '1' }]) {
+    assert.equal((await chiefGithubAuthRequest(params)).status, 400);
+  }
+  for (const hostId of ['locked', 'unknown']) assert.equal((await chiefGithubAuthRequest({ hostId })).status, 403);
+
+  const all = await chiefGithubAuthRequest({}, request());
+  assert.equal(all.status, 200);
+  assert.equal(all.headers['Cache-Control'], 'no-store');
+  assert.deepEqual(all.jsonBody.hosts.map(({ hostId, online }) => [hostId, online]), [['other', false], ['pc', true]]);
+  const filtered = await chiefGithubAuthRequest({ profileId: 'work' });
+  assert.equal(filtered.status, 200);
+  assert.deepEqual(filtered.jsonBody.hosts, [{
+    hostId: 'pc', displayName: 'Display pc', online: true, machineGroupId: mg,
+    githubAuth: { cliAvailable: true, checkedAt: ts, profiles: [{
+      profileId: 'work', status: 'authenticated', login: 'octocat', host: 'github.com', checkedAt: ts,
+      refreshable: true, tokenExpiresAt: ts, lastRefreshedAt: ts, lastHttpStatus: 503,
+      lastReason: 'github_dns_failed', tokenTypePrefix: 'ghu', tokenFingerprint: '1234abcd',
+      recentEvents: [
+        { ts, profileId: 'work', event: 'refresh_failed', reason: 'github_dns_failed', httpStatus: 503 },
+        { ts, profileId: 'work', event: 'refresh_succeeded' },
+      ],
+    }] },
+  }]);
+  assert.doesNotMatch(JSON.stringify(all.jsonBody), /fixture-do-not-expose|ghp_fake/);
+  const noEvents = await chiefGithubAuthRequest({ hostId: 'pc', profileId: 'work', includeEvents: 'false' });
+  assert.equal(noEvents.jsonBody.hosts[0].githubAuth.profiles[0].recentEvents, undefined);
+  assert.equal(noEvents.jsonBody.recentEventsTruncated, undefined);
+  assert.deepEqual((await chiefGithubAuthRequest({ hostId: 'other', profileId: 'work' })).jsonBody.hosts, []);
+  assert.equal(messages.length, 0);
+});
+
+test('Chief GitHub Auth progressively bounds events without dropping hosts or profiles', async (t) => {
+  const { store } = setup(t);
+  await addChiefSession(store, 'chief');
+  const ts = '2026-12-17T00:00:00.000Z';
+  const makeProfiles = (count) => Array.from({ length: count }, (_, i) => {
+    const profileId = `diagnostic-profile-${i}`;
+    return {
+      ...profile(profileId), checkedAt: ts, tokenExpiresAt: ts, lastRefreshedAt: ts, lastTransitionAt: ts,
+      refreshable: true, lastReason: 'github_dns_failed', tokenTypePrefix: 'ghu', tokenFingerprint: '1234abcd',
+      recentEvents: Array.from({ length: 10 }, (_, j) => ({
+        ts, profileId, event: 'refresh_failed', reason: 'github_dns_failed', login: 'octocat',
+        httpStatus: 503, tokenTypePrefix: 'ghu', tokenFingerprint: '1234abcd', tokenAgeSec: j, durationMs: 1200,
+      })),
+    };
+  });
+  const hosts = Array.from({ length: 7 }, (_, i) => ({
+    hostId: i === 0 ? 'pc' : `host-${i}`, lastSeenAt: new Date().toISOString(),
+    githubAuth: { cliAvailable: true, profiles: makeProfiles(3) },
+  }));
+  t.mock.method(store, 'listHosts', async () => hosts);
+  const result = await chiefGithubAuthRequest();
+  assert.equal(result.status, 200);
+  assert.ok(isWithinSuperMasterToolBudget(result.jsonBody));
+  assert.equal(result.jsonBody.recentEventsTruncated, true);
+  assert.equal(result.jsonBody.recentEventsTotalCount, 210);
+  assert.equal(result.jsonBody.hosts.length, 7);
+  for (const { githubAuth } of result.jsonBody.hosts) {
+    assert.equal(githubAuth.profiles.length, 3);
+    for (const { recentEvents } of githubAuth.profiles) {
+      assert.ok(recentEvents.length > 0 && recentEvents.length < 10);
+      assert.deepEqual(recentEvents.map(({ tokenAgeSec }) => tokenAgeSec),
+        Array.from({ length: recentEvents.length }, (_, i) => 10 - recentEvents.length + i));
+    }
+  }
+  assert.equal(hosts[0].githubAuth.profiles[0].recentEvents.length, 10);
+  for (const host of hosts) host.githubAuth.profiles = makeProfiles(16);
+  const oversized = await chiefGithubAuthRequest();
+  assert.equal(oversized.status, 413);
+  assert.equal(oversized.jsonBody.code, 'GITHUB_AUTH_BUDGET_EXCEEDED');
+  const scoped = await chiefGithubAuthRequest({ hostId: 'pc', profileId: 'diagnostic-profile-0' });
+  assert.equal(scoped.status, 200);
+  assert.equal(scoped.jsonBody.hosts[0].githubAuth.profiles[0].recentEvents.length, 10);
+});
 
 test('heartbeat probes are bounded and the bound HTTPS profile clears only the global gh auth warning', async (t) => {
   const { store } = setup(t);
@@ -226,20 +394,20 @@ test('login dispatches only the authoritative client ID and only to capable host
 test('bindings normalize names, prefer exact repositories and prohibit paths/native isolation escapes', async (t) => {
   const { store } = setup(t);
   const result = await handlers.handlePutGithubBindings(request({ bindings: {
-    'Acme/*': { profileId: 'work', token: 'SECRET' }, 'ACME/Repo': { profileId: 'personal' },
+    'Acme/*': { profileId: 'work', token: 'SECRET' }, 'ssh://git@github.com/ACME/Repo.git': { profileId: 'personal' },
   } }));
   assert.equal(result.status, 200);
   assert.deepEqual(result.jsonBody.bindings, { 'acme/*': { profileId: 'work' }, 'acme/repo': { profileId: 'personal' } });
   assert.deepEqual(github.resolveGithubBindingForRepo(result.jsonBody.bindings, 'ACME/REPO'), { profileId: 'personal' });
   assert.deepEqual(github.resolveGithubBindingForRepo(result.jsonBody.bindings, 'acme/other'), { profileId: 'work' });
-  for (const name of ['../repo', 'acme/..', 'acme/.', 'https://github.com/acme/repo', 'acme/repo.git']) {
+  for (const name of ['../repo', 'acme/..', 'acme/.', 'https://github.com/acme/*', 'https://github.example/acme/repo']) {
     assert.equal((await handlers.handlePutGithubBindings(request({ bindings: { [name]: { profileId: 'work' } } }))).status, 400);
   }
   for (const profileId of ['../work', 'default', 'native', '..', 'a/b', 'a'.repeat(49)]) {
     assert.equal((await handlers.handlePutGithubBindings(request({ bindings: { 'acme/repo': { profileId } } }))).status, 400);
     assert.equal((await start(store, { profileId })).status, 400);
   }
-  assert.equal((await handlers.handlePutGithubBindings(request({ bindings: { 'ACME/repo': { profileId: 'work' }, 'acme/repo': { profileId: 'work' } } }))).status, 400);
+  assert.equal((await handlers.handlePutGithubBindings(request({ bindings: { 'https://github.com/ACME/repo.git/': { profileId: 'work' }, 'acme/repo': { profileId: 'work' } } }))).status, 400);
 });
 
 test('one-click personal binding uses verified profile login and never overwrites an explicit wildcard', async (t) => {
@@ -451,6 +619,74 @@ test('heartbeat inventory is bounded, allowlisted, persisted and owner-only with
   const large = (await store.listHosts()).find((h) => h.hostId === 'large');
   assert.equal(large.models[0], live);
   assert.ok(JSON.stringify(large).length <= 28000);
+});
+
+test('only owner config returns bounded, allowlisted GitHub auth diagnostics with machine correlation', async (t) => {
+  const { store } = setup(t);
+  const ts = new Date().toISOString();
+  const machineGroupId = `mg_${'8'.repeat(32)}`;
+  const secret = 'ghp_fixture_access_credential', deviceCode = 'ABCD-1234', oldSecret = 'F1'.repeat(20);
+  const event = { ts, event: 'probe_transition', profileId: 'work', status: 'auth_required', prevStatus: 'authenticated',
+    reason: 'github_unauthorized', httpStatus: 401, tokenTypePrefix: 'ghp', tokenFingerprint: 'abc123ab',
+    tokenAgeSec: 3600, expiresAt: ts, durationMs: 200, hostId: 'sibling', machineGroupId, login: 'octocat' };
+  const invalid = { ...event, event: 'probe_error', hostId: deviceCode, login: secret, reason: oldSecret,
+    tokenFingerprint: secret, tokenTypePrefix: 'Bearer fixture', durationMs: '1', tokenAgeSec: -1,
+    machineGroupId: secret, httpStatus: 999, expiresAt: deviceCode, access_token: secret,
+    refresh_token: oldSecret, userCode: deviceCode, client_secret: 'CLIENT_SECRET_FIXTURE' };
+  const detached = { ts, event: 'oauth_state_detached', profileId: 'work', tokenTypePrefix: 'ghp', tokenFingerprint: 'abc123ab' };
+  const raw = { cliAvailable: true, profiles: [{ ...profile(), lastReason: 'github_unauthorized', lastTransitionAt: ts,
+    lastHttpStatus: 401, consecutiveFailures: 2, refreshSuccesses: 1, refreshFailures: 2, refreshReuses: 3,
+    lastFailureReason: secret, tokenFingerprint: oldSecret, tokenTypePrefix: 'ghp',
+    recentEvents: [...Array.from({ length: 11 }, (_, i) => ({ ...event, durationMs: i })), { ...detached, refresh_token: oldSecret }, event, invalid,
+      { ...event, profileId: 'other' }, { ...event, ts: oldSecret }, { ...event, event: secret }] },
+  { ...profile(), profileId: secret }] };
+  await handleHostHeartbeat(hostRequest({ githubAuth: raw, machineGroupId }));
+  await store.upsertHost({ hostId: 'legacy', machineGroupId, githubAuth: { cliAvailable: true, profiles: [profile('older')] } });
+  assert.equal((await handlers.handleGetGithubConfig(request({}, null))).status, 401);
+  assert.equal((await handlers.handleGetGithubConfig(request({}, 'family'))).status, 403);
+  const owner = await handlers.handleGetGithubConfig(request());
+  assert.equal(owner.status, 200);
+  assert.equal(owner.headers['Cache-Control'], 'no-store');
+  const host = owner.jsonBody.hosts.find(({ hostId }) => hostId === 'pc');
+  assert.equal(host.machineGroupId, machineGroupId);
+  const [diagnostics] = host.githubAuth.profiles;
+  assert.equal(host.githubAuth.profiles.length, 1);
+  assert.equal(diagnostics.recentEvents.length, 7);
+  assert.deepEqual(diagnostics.recentEvents.at(-3), detached);
+  assert.deepEqual(diagnostics.recentEvents.at(-2), event);
+  assert.deepEqual(diagnostics.recentEvents.at(-1), {
+    ts, event: 'probe_error', profileId: 'work', status: 'auth_required', prevStatus: 'authenticated',
+  });
+  assert.equal(diagnostics.refreshFailures, 2);
+  assert.equal(diagnostics.refreshSuccesses, 1);
+  assert.equal(diagnostics.refreshReuses, 3);
+  assert.equal(diagnostics.consecutiveFailures, 2);
+  assert.equal(owner.jsonBody.hosts.find(({ hostId }) => hostId === 'legacy').githubAuth.profiles[0].recentEvents, undefined);
+  for (const value of [secret, deviceCode, oldSecret, 'CLIENT_SECRET_FIXTURE']) assert.ok(!JSON.stringify(owner.jsonBody).includes(value));
+  const compact = github.githubDirectorySummary(host.githubAuth);
+  assert.doesNotMatch(JSON.stringify(compact), /recentEvents|tokenFingerprint|refreshFailures/);
+  assert.equal(compact.profiles[0].lastReason, 'github_unauthorized');
+});
+
+test('host storage sheds older auth events before dropping profiles or live state', async (t) => {
+  const { store } = setup(t);
+  const ts = new Date(Date.now() - 1000).toISOString();
+  const makeProfile = (profileId, checkedAt = ts) => ({
+    ...profile(profileId), checkedAt, recentEvents: Array.from({ length: 10 }, (_, durationMs) => ({
+      ts: checkedAt, event: 'probe_transition', profileId, durationMs, status: 'auth_required', httpStatus: 401,
+      reason: 'github_unauthorized', tokenFingerprint: 'abc123ab',
+    })),
+  });
+  const models = ['x'.repeat(22000)];
+  await store.upsertHost({ hostId: 'pc', models, githubAuth: { profiles: Array.from({ length: 16 }, (_, i) => makeProfile(`p${i}`)) } });
+  const before = await store.getHost('pc');
+  assert.ok(before.githubAuth.profiles.every(({ recentEvents }) => recentEvents.length < 10 && recentEvents.at(-1).durationMs === 9));
+  assert.equal(await store.updateGithubProfile('pc', makeProfile('p0', new Date().toISOString())), true);
+  const after = await store.getHost('pc');
+  assert.ok(JSON.stringify(after).length <= 28000);
+  assert.deepEqual(after.models, models);
+  assert.equal(after.githubAuth.profiles.length, 16);
+  assert.equal(after.githubAuth.profiles.find(({ profileId }) => profileId === 'p0').recentEvents.at(-1).durationMs, 9);
 });
 
 test('operation protocol is durable, host/owner bound, sanitized and code-ready constrained', async (t) => {
@@ -784,6 +1020,12 @@ function tableMock() {
   const keyOf = (r) => `${r.partitionKey}:${r.rowKey}`;
   return {
     rows,
+    async *listEntities({ queryOptions }) {
+      assert.match(queryOptions.filter, /PartitionKey eq 'github_operations'.*RowKey ge 'machine_'.*RowKey lt 'machine`'/);
+      for (const row of rows.values()) {
+        if (row.partitionKey === 'github_operations' && row.rowKey.startsWith('machine_')) yield structuredClone(row);
+      }
+    },
     async getEntity(partition, key) {
       const row = rows.get(`${partition}:${key}`);
       if (!row) throw Object.assign(new Error('missing'), { statusCode: 404 });
@@ -811,6 +1053,222 @@ function tableMock() {
   };
 }
 
+test('owner config sanitizes machine names and prefers a named online heartbeat over stale siblings', async (t) => {
+  const { store } = setup(t);
+  const ids = ['1', '2', '3'].map((digit) => `mg_${digit.repeat(32)}`);
+  const now = new Date().toISOString(), stale = '2020-01-01T00:00:00.000Z';
+  const [shared, fallback, unknown] = ids;
+  t.mock.method(store, 'listHosts', async () => [
+    { hostId: 'old', machineGroupId: shared, machine: 'retired-pc', lastSeenAt: stale },
+    { hostId: 'pc', machineGroupId: shared, machine: '  home-tower  ', lastSeenAt: now },
+    { hostId: 'other', machineGroupId: shared, adapterType: 'copilot-cli', lastSeenAt: now },
+    { hostId: 'unnamed', machineGroupId: fallback, lastSeenAt: now },
+    { hostId: 'last-known', machineGroupId: fallback, machine: 'travel-laptop', lastSeenAt: stale },
+    { hostId: 'invalid', machineGroupId: unknown, machine: 'token\nbroken', lastSeenAt: now },
+    { hostId: 'oversized', machineGroupId: unknown, machine: 'x'.repeat(81), lastSeenAt: now },
+    { hostId: 'standalone', machine: 'dev-box', lastSeenAt: now },
+  ]);
+  const result = await handlers.handleGetGithubConfig(request());
+  assert.equal(result.status, 200);
+  const { hosts, machineGroups } = result.jsonBody;
+  assert.deepEqual(Object.fromEntries(hosts.map(({ hostId, machine }) => [hostId, machine])), {
+    old: 'retired-pc', pc: 'home-tower', other: '', unnamed: '', 'last-known': 'travel-laptop',
+    invalid: '', oversized: '', standalone: 'dev-box',
+  });
+  assert.deepEqual(machineGroups.map(({ machineGroupId, machineName }) => [machineGroupId, machineName]),
+    [[shared, 'home-tower'], [fallback, 'travel-laptop'], [unknown, '']]);
+  assert.equal(machineGroups[0].representativeHostId, 'other');
+});
+
+test('owner config groups sibling profiles, ranks representatives and counts distinct OAuth machines without secrets', async (t) => {
+  const { store } = setup(t);
+  const clientId = 'Iv1.exampleApp', secondClientId = 'Iv1.secondApp', secret = 'ghp_SENSITIVE_TEST_VALUE';
+  const machineGroupId = `mg_${'1'.repeat(32)}`;
+  await store.saveGithubConfig('owner', { bindings: {}, oauthClientId: clientId });
+  const prior = new Date(Date.now() - 65000).toISOString();
+  const loginEvent = { event: 'login_succeeded', profileId: 'work', ts: prior, oauthClientId: clientId, token: secret };
+  const host = (hostId, props, profiles) => store.upsertHost({ hostId, ...props, githubAuth: {
+    cliAvailable: true, deviceLoginConfigured: true, deviceLoginClientId: secret, profiles,
+  } });
+  const known = (oauthClientId = clientId) => ({ ...profile(), oauthClientId, accessToken: secret,
+    recentEvents: [loginEvent, { ...loginEvent, oauthClientId: secret }] });
+  await host('pc', { machineGroupId, adapterType: 'dsh', version: '0.2.9' }, [known()]);
+  await host('other', { machineGroupId, adapterType: 'copilot-cli', version: '0.2.10' }, [known()]);
+  await host('copilot-newer-but-busy', { machineGroupId, adapterType: 'copilot-cli', version: '0.2.99', busy: true },
+    [{ ...profile(), status: 'auth_required' }]);
+  await host('copilot-older', { machineGroupId, adapterType: 'copilot-cli', version: '0.2.9' }, [known()]);
+  for (let i = 0; i < 6; i++) await host(`legacy-${i}`, {}, [known()]);
+  await host('local-app', {}, [known(secondClientId)]);
+  await host('unattributed', {}, [known(secret)]);
+  const config = async () => (await handlers.handleGetGithubConfig(request())).jsonBody;
+  const before = await config();
+  assert.equal(before.hosts.length, 12);
+  assert.deepEqual(before.machineGroups.map((group) => [group.machineGroupId, group.hosts.length, group.representativeHostId,
+    group.loginHostId, group.profiles[0].status]), [[machineGroupId, 4, 'other', 'other', 'partial_mismatch']]);
+  const summary = (data, id) => data.oauthSlotSummary.clients.find((client) => client.clientId === id);
+  assert.deepEqual([summary(before, clientId).machineCount, summary(before, clientId).atRisk], [7, false]);
+  assert.equal(summary(before, secondClientId).machineCount, 1);
+  assert.equal(before.oauthSlotSummary.unknownMachineCount, 1);
+  assert.doesNotMatch(JSON.stringify(before), /SENSITIVE_TEST_VALUE|accessToken/);
+  await host('legacy-6', {}, [known()]);
+  const after = summary(await config(), clientId);
+  assert.deepEqual([after.machineCount, after.atRisk, after.lastLoginCompletedAt], [8, true, prior]);
+  assert.equal(new Set(after.recentLogins.map((source) => source.machineGroupId || source.hostId)).size, 2);
+  assert.equal(github.githubDirectorySummary({ deviceLoginConfigured: true, deviceLoginClientId: clientId,
+    profiles: [known()] }).deviceLoginClientId, undefined);
+});
+
+test('owner config groups hosts and active profiles without Map.groupBy on Node 20', async (t) => {
+  const { store } = setup(t);
+  const machineGroupId = `mg_${'6'.repeat(32)}`;
+  for (const hostId of ['pc', 'other', 'legacy']) {
+    await store.upsertHost({ hostId, ...(hostId === 'legacy' ? {} : { machineGroupId }),
+      githubAuth: { cliAvailable: true, deviceLoginConfigured: true, profiles: [profile()] } });
+  }
+  const started = await handlers.handleGithubLogin(request({ profileId: 'work' }, 'owner', { machineGroupId }));
+  assert.equal(started.status, 202);
+
+  const descriptor = Object.getOwnPropertyDescriptor(Map, 'groupBy');
+  try {
+    Object.defineProperty(Map, 'groupBy', { configurable: true, value: undefined });
+    const config = await handlers.handleGetGithubConfig(request());
+    assert.equal(config.status, 200);
+    assert.deepEqual(config.jsonBody.machineGroups.map((group) => ({
+      machineGroupId: group.machineGroupId,
+      members: group.hosts.map(({ hostId }) => hostId).sort(),
+      profiles: group.profiles,
+    })), [{ machineGroupId, members: ['other', 'pc'], profiles: [{ profileId: 'work', status: 'refreshing' }] }]);
+  } finally {
+    if (descriptor) Object.defineProperty(Map, 'groupBy', descriptor);
+    else delete Map.groupBy;
+  }
+});
+
+test('machine/profile mutex fences cross-instance operations and probes only online siblings after a host result', async (t) => {
+  const { store: memory, messages } = setup(t);
+  const machineGroupId = `mg_${'2'.repeat(32)}`, otherGroupId = `mg_${'3'.repeat(32)}`;
+  const heartbeat = (hostId, more = {}) => memory.upsertHost({ hostId, machineGroupId, adapterType: 'dsh',
+    githubAuth: { cliAvailable: true, deviceLoginConfigured: true, profiles: [{ ...profile(), status: 'auth_required' }] }, ...more });
+  await heartbeat('pc');
+  await heartbeat('other', { adapterType: 'copilot-cli' });
+  await heartbeat('sibling');
+  await heartbeat('separate', { machineGroupId: otherGroupId });
+  const hosts = () => memory.listHosts();
+  const sessionsTable = tableMock();
+  const stores = [0, 1].map(() => Object.assign(Object.create(AzureStorageStore.prototype), {
+    sessionsTable, _ensureInit: async () => {},
+    listHosts: async () => [...await hosts(), { hostId: 'offline', machineGroupId, lastSeenAt: '2020-01-01T00:00:00Z' }],
+    listAgentNodes: async () => [], getAgentNode: async () => null,
+    updateGithubProfile: (...args) => memory.updateGithubProfile(...args),
+  }));
+  const machine = { machineGroupId }, member = { hostId: 'pc' };
+  const launch = (target) => handlers.handleGithubLogin(request({ profileId: 'work' }, 'owner', target));
+  resetStoreForTest(stores[0]);
+  const first = launch(member);
+  resetStoreForTest(stores[1]);
+  const second = launch(machine);
+  const results = await Promise.all([first, second]);
+  assert.deepEqual(results.map((result) => result.status).sort(), [202, 409]);
+  const id = results.find((result) => result.status === 202).jsonBody.operationId;
+  assert.deepEqual(results.find((result) => result.status === 409).jsonBody.activeOperation.operationId, id);
+  assert.deepEqual(messages.map(({ body }) => [body.type, body.hostId]), [['github.auth_start', 'other']]);
+  await heartbeat('other', { adapterType: 'copilot-cli', busy: true });
+  for (const action of ['refresh', 'logout']) {
+    const r = await handlers.handleGithubAction(request({ profileId: 'work', action }, 'owner', member));
+    assert.equal(r.jsonBody.activeOperation.representativeHostId, 'other');
+  }
+  const config = await handlers.handleGetGithubConfig(request());
+  assert.equal(config.jsonBody.machineGroups[0].profiles[0].status, 'refreshing');
+  const success = () => handlers.handleUpdateGithubOperation(opRequest(id, { status: 'succeeded', profile: profile() }, 'other'));
+  assert.deepEqual((await Promise.all([success(), success()])).map((r) => r.status), [200, 200]);
+  assert.deepEqual(messages.slice(1).map(({ body }) => [body.type, body.hostId]).sort(), [
+    ['github.auth_probe', 'pc'], ['github.auth_probe', 'sibling'],
+  ]);
+  for (const { body, url } of messages.slice(1)) {
+    assert.ok(new URL(url).pathname.endsWith(`/users/${encodeURIComponent(`host:${body.hostId}`)}/:send`));
+  }
+  assert.equal((await memory.getHost('pc')).githubAuth.profiles[0].status, 'auth_required');
+  const logout = await handlers.handleGithubAction(request({ profileId: 'work', action: 'logout' }, 'owner', machine));
+  assert.equal(logout.status, 202);
+  assert.equal(logout.jsonBody.representativeHostId, 'pc');
+  const logoutId = logout.jsonBody.operationId;
+  assert.equal((await handlers.handleCancelGithubOperation(request({}, 'owner', { ...member, opId: logoutId }))).status, 202);
+  assert.equal((await launch(machine)).status, 409, 'cancel delivery is not host completion');
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(logoutId, { status: 'cancelled' }))).status, 200);
+  assert.equal((await launch(machine)).status, 202);
+});
+
+test('uncertain machine dispatch stays recoverable for login, refresh and logout without releasing the slot early', async (t) => {
+  const { store, messages } = setup(t);
+  const machineGroupId = `mg_${'5'.repeat(32)}`;
+  const machine = { machineGroupId }, member = { hostId: 'other' };
+  for (const hostId of ['pc', 'other']) await store.upsertHost({ hostId, machineGroupId,
+    adapterType: hostId === 'pc' ? 'copilot-cli' : 'dsh', githubAuth: { deviceLoginConfigured: true, cliAvailable: true } });
+  const send = globalThis.fetch;
+  for (const action of ['login', 'refresh', 'logout']) {
+    const launch = (target) => (action === 'login' ? handlers.handleGithubLogin : handlers.handleGithubAction)(
+      request({ profileId: 'work', action }, 'owner', target));
+    globalThis.fetch = async () => {
+      if (action === 'refresh') return { ok: false, status: 503, text: async () => '' };
+      throw new Error('transport disconnected before a response');
+    };
+    const uncertain = await launch(member);
+    globalThis.fetch = send;
+    assert.equal(uncertain.status, 503);
+    assert.equal(uncertain.jsonBody.error, 'dispatch_failed');
+    const { operationId: opId, expiresAt } = uncertain.jsonBody;
+    assert.deepEqual(uncertain.jsonBody.activeOperation, { operationId: opId, action, status: 'pending', expiresAt,
+      representativeHostId: 'pc' });
+    const duplicate = await launch(machine);
+    assert.equal(duplicate.status, 409);
+    assert.deepEqual(duplicate.jsonBody.activeOperation, uncertain.jsonBody.activeOperation);
+    if (action === 'login') {
+      const lateCode = await handlers.handleUpdateGithubOperation(opRequest(opId, {
+        status: 'code_ready', userCode: 'ABCD-1234', verificationUri: 'https://github.com/login/device',
+      }));
+      assert.equal(lateCode.status, 200);
+      assert.equal((await handlers.handleGetGithubOperation(request({}, 'owner', { opId }))).jsonBody.status, 'code_ready');
+    }
+    const cancel = (target) => handlers.handleCancelGithubOperation(request({}, 'owner', { ...target, opId }));
+    globalThis.fetch = async () => { throw new Error('cancel transport disconnected'); };
+    assert.equal((await cancel(machine)).status, 503);
+    globalThis.fetch = send;
+    const retried = await cancel(member);
+    assert.equal(retried.status, 202);
+    assert.equal(retried.jsonBody.awaitingHostCompletion, true);
+    assert.deepEqual([messages.at(-1).body.type, messages.at(-1).body.hostId], ['github.auth_cancel', 'pc']);
+    assert.equal((await launch(machine)).status, 409, 'must wait for the representative to stop, not just for delivery');
+    assert.equal((await handlers.handleUpdateGithubOperation(opRequest(opId, { status: 'cancelled' }))).status, 200);
+  }
+  globalThis.fetch = async () => ({ ok: false, status: 403, text: async () => '' });
+  const rejected = await handlers.handleGithubLogin(request({ profileId: 'work' }, 'owner', machine));
+  assert.equal(rejected.status, 503);
+  assert.equal(rejected.jsonBody.activeOperation, undefined, 'a definitive rejection must not leave the slot occupied');
+  globalThis.fetch = send;
+  assert.equal((await handlers.handleGithubLogin(request({ profileId: 'work' }, 'owner', machine))).status, 202);
+});
+
+test('a session-bound legacy caller keeps its host identity when a sibling handles login', async (t) => {
+  const { store, messages } = setup(t);
+  const machineGroupId = `mg_${'4'.repeat(32)}`;
+  for (const [hostId, adapterType] of [['pc', 'dsh'], ['other', 'copilot-cli']]) {
+    await store.upsertHost({ hostId, adapterType, machineGroupId, githubAuth: { deviceLoginConfigured: true, cliAvailable: true } });
+  }
+  await store.createSession({ sessionId: 'mine', hostId: 'pc', memberId: 'owner' });
+  const started = await handlers.handleGithubLogin(request({ sessionId: 'mine', profileId: 'work', repo: 'octocat/repo' },
+    'owner', { hostId: 'pc' }));
+  const opId = started.jsonBody.operationId;
+  assert.equal(started.jsonBody.representativeHostId, 'other');
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(opId, { status: 'succeeded', profile: profile() }, 'pc'))).status, 404);
+  assert.equal((await handlers.handleUpdateGithubOperation(opRequest(opId, { status: 'succeeded', profile: profile() }, 'other'))).status, 200);
+  const polled = await handlers.handleGetGithubOperation(request({}, 'owner', { opId }));
+  assert.deepEqual([polled.jsonBody.hostId, polled.jsonBody.representativeHostId, polled.jsonBody.status], ['pc', 'other', 'succeeded']);
+  const [snapshot] = (await store.getSession('mine')).githubAuthStatuses;
+  assert.deepEqual([snapshot.hostId, snapshot.payload.status], ['pc', 'authenticated']);
+  assert.ok(messages.some(({ body }) => body.type === 'github.auth_probe' && body.hostId === 'pc'));
+  assert.equal((await store.getHost('pc')).githubAuth.profiles.length, 0, 'only a sibling probe can update sibling inventory');
+});
+
 function projectionStores(memory) {
   const sessionsTable = tableMock(), hostsTable = tableMock();
   const azure = () => Object.assign(Object.create(AzureStorageStore.prototype), {
@@ -830,7 +1288,7 @@ test('a delayed success projector cannot reclaim a lease after newer auth_requir
     const report = () => handlers.handleGithubStatus(hostRequest({ ...target, status: 'auth_required' }));
     const id = (await start(store, target)).jsonBody.operationId;
     assert.equal((await report()).status, 200);
-    const reached = Promise.withResolvers(), release = Promise.withResolvers();
+    const reached = deferred(), release = deferred();
     const claim = store.claimGithubStatus;
     store.claimGithubStatus = async function (payload, options) {
       if (payload.status === 'authenticated') {
@@ -883,7 +1341,7 @@ test('success projection settles only a permanently superseded lease after claim
       const started = await start(store, target);
       assert.equal(started.status, 202);
       const opId = started.jsonBody.operationId;
-      const reached = Promise.withResolvers(), release = Promise.withResolvers();
+      const reached = deferred(), release = deferred();
       const mutate = store.mutateSession, updateProfile = store.updateGithubProfile;
       const pause = async () => { reached.resolve(); await release.promise; };
       if (phase === 'inventory') {
@@ -953,7 +1411,7 @@ test('superseded reports cannot commit a snapshot, broadcast, or release the rep
       const sessionId = `${label}-${phase.replace(' ', '-')}`;
       await store.createSession({ sessionId, hostId: 'pc', memberId: 'owner' });
       const mutate = store.mutateSession;
-      const oldReady = Promise.withResolvers(), resumeOld = Promise.withResolvers();
+      const oldReady = deferred(), resumeOld = deferred();
       let pause = true;
       store.mutateSession = async function (id, mutator, options) {
         const result = await mutate.call(this, id, async (current) => {
@@ -1212,6 +1670,25 @@ test('Azure heartbeat round-trips sanitized GitHub metadata and preserves it whe
   await assert.rejects(store.upsertHost({ hostId: 'pc' }), (e) => e.statusCode === 503);
 });
 
+test('OAuth lifecycle fields survive host heartbeat and owner API without credentials', async (t) => {
+  const { store } = setup(t);
+  const lastRefreshedAt = '2026-12-17T00:00:00.000Z';
+  const tokenExpiresAt = '2026-12-17T08:00:00.000Z';
+  const legacy = profile('legacy');
+  await handleHostHeartbeat(hostRequest({ githubAuth: { cliAvailable: true, profiles: [
+    { ...profile(), refreshable: true, lastRefreshedAt, tokenExpiresAt,
+      access_token: 'SECRET', refresh_token: 'SECRET', refreshToken: 'SECRET', clientId: 'PRIVATE' },
+    { ...legacy, refreshable: 'SECRET', tokenExpiresAt: 'SECRET', lastRefreshedAt: {} },
+  ] } }));
+  const [host] = await store.listHosts();
+  const view = mergeAgentWithHeartbeat(null, host, Date.now(), { role: 'owner' }).githubAuth;
+  assert.equal(view.profiles[0].refreshable, true);
+  assert.equal(view.profiles[0].lastRefreshedAt, lastRefreshedAt);
+  assert.equal(view.profiles[0].tokenExpiresAt, tokenExpiresAt);
+  assert.deepEqual(view.profiles[1], github.sanitizeGithubAuth({ profiles: [legacy] }).profiles[0]);
+  assert.doesNotMatch(JSON.stringify(view), /SECRET|PRIVATE|access_token|refresh_token|refreshToken|clientId/);
+});
+
 test('success patches inventory using ETags without resetting heartbeat/liveness and ignores older profile state', async (t) => {
   setup(t);
   const table = tableMock();
@@ -1248,14 +1725,22 @@ test('directory inventory remains owner-only and yields to live ledgers under th
   const { store } = setup(t);
   for (let i = 0; i < 20; i++) {
     await store.saveAgentNode({ agentId: `pc-${i}`, allowedMembers: ['*'] });
-    await store.upsertHost({ hostId: `pc-${i}`, githubAuth: { cliAvailable: true, profiles: Array.from({ length: 16 }, (_, j) => profile(`p${j}`)) } });
+    const profiles = Array.from({ length: 16 }, (_, j) => {
+      const current = profile(`p${j}`);
+      return { ...current, lastReason: 'github_unauthorized', lastTransitionAt: current.checkedAt, consecutiveFailures: 1,
+        recentEvents: Array.from({ length: 10 }, () => ({
+          ts: current.checkedAt, event: 'probe_transition', reason: 'github_unauthorized', profileId: current.profileId, httpStatus: 401,
+        })) };
+    });
+    await store.upsertHost({ hostId: `pc-${i}`, githubAuth: { cliAvailable: true, profiles } });
   }
   const room = await store.createSession({ memberId: 'owner', hostId: 'pc-0', kind: 'room', participants: ['pc-0'] });
   await store.createWorkOrder(room.sessionId, { workOrderId: 'active', status: 'running', title: 'Active',
     ownerKind: 'super_master', nodes: {}, configSnapshot: {} });
   const ownerDirectory = await handleSuperMasterDirectory(request());
   assert.equal(ownerDirectory.status, 200);
-  assert.ok(Buffer.byteLength(JSON.stringify(ownerDirectory.jsonBody)) < 25000);
+  assert.ok(Buffer.byteLength(JSON.stringify(ownerDirectory.jsonBody)) <= 16 * 1024);
+  assert.doesNotMatch(JSON.stringify(ownerDirectory.jsonBody), /recentEvents/);
   assert.ok(ownerDirectory.jsonBody.activeWorkOrders.some((w) => w.workOrderId === 'active'));
   const familyDirectory = await handleSuperMasterDirectory(request({}, 'family'));
   assert.ok(familyDirectory.jsonBody.agents.every((a) => !Object.hasOwn(a, 'githubAuth')));

@@ -57,7 +57,6 @@ const webProbeScripts = new Set([
   'scripts/verify-decision-inbox-ui.mjs',
   'scripts/verify-dispatch-ownership-ui.mjs',
   'scripts/verify-super-master-ui.mjs',
-  'scripts/verify-favorites-ui.mjs',
 ]);
 const webAndGuardrailPaths = new Set([
   '.github/workflows/ci.yml',

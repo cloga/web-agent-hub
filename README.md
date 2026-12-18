@@ -145,6 +145,23 @@ An authorized human retry (or an otherwise valid human append) starts a new
 execution and clears the stop marker atomically; old turn receipts cannot finish
 that new execution. Automatic rework remains fenced at dispatch boundaries.
 
+## Branding and role labels
+
+The Hub owner can change the product name, optional subtitle, and English and
+Chinese labels for Chief, Lead, Builder, and Reviewer in **Settings → Appearance
+→ Branding & role labels**. Preview changes before saving, or use **Reset to
+defaults** to restore Manifest / 妄想成真 and the default Chinese role labels:
+赛博智囊 (Chief), 赛博灯神 (Lead), 赛博牛马 (Builder), and 审校员 (Reviewer).
+Saving updates the current page immediately; other clients see the new labels
+on their next load. The installed PWA name remains Manifest; chat history,
+access roles, and adapter protocols are not changed.
+
+Signed-in members can `GET /api/settings/branding`. Owners can `PATCH` it with a
+partial `{ "brand": { "en": "New name" }, "roles": { "chief": { "en": "Guide" } } }`
+or `{ "reset": true }`. Set `brand.subtitle` to `""` to hide it. The login page
+receives only the public `brand` fields through `/api/auth/me`; role overrides
+are returned only to signed-in members.
+
 ## Queued Messages
 
 The browser-only queue supports drag handles and move up/down/to-top buttons within
@@ -166,7 +183,9 @@ navigation, and Escape to return focus without interrupting an active turn.
 ### Live turn progress
 
 Single chat, Super Master, and Group Chat show a live turn beneath its latest
-owned reply. A tool's completion belongs in the execution trace, not the turn
+owned reply. The running or queued status and live timer sit below the turn
+timeline, outside its text and tool groups, and clear when the turn ends.
+A tool's completion belongs in the execution trace, not the turn
 status. Running-tool counts appear only when all calls in the trace are
 accounted for. Group Chat still shows each participant separately; Super Master
 collaboration receipts remain separate from chat execution. Static turn durations
@@ -195,6 +214,14 @@ characters before trimming. Recover whitespace at that boundary only when the
 host template accounts for it; do not reparse modern, source-checked display
 text. Match native echoes in conversation order after reserving proven IDs.
 An already bound alias is not a newer message when viewing an older page.
+After an interruption without a reply, the terminal notice or the next
+identical Hub prompt closes the earlier echo's match window. Hub sequence takes
+precedence over a queued prompt's earlier enqueue timestamp during replay.
+Direct-chat completion receipts retain only steers bound to that host and
+parent turn. For older receipts, Copilot history's explicit steering marker and
+a matching prompt and completion window can recover the display association.
+DSH history has no equivalent interaction marker; it uses the saved turn IDs
+or the existing prompt identity checks without guessing a legacy steer.
 
 **2026-12-14 — Shared timeline interactions.** The [shared embed engine](docs/research/2026-12-12-shared-embed-engine.md)
 and [session queue](docs/research/2026-12-session-queue.md) contracts still apply:
@@ -212,7 +239,7 @@ all three modes; no execution inputs or transport are changed.
 ### Session chat preference storage
 
 The session author can save requested preferences on an editable Hub-created
-direct session (single chat or ordinary Super Master, not an imported session)
+direct session (single chat, Project Lead, or ordinary Super Master, not an imported session)
 through `PATCH /api/sessions/{sessionId}`:
 
 ```json
@@ -234,13 +261,16 @@ revision. Model intent can be `automatic` or `pinned`; reasoning intent can be
 The composer saves these fields without writing global reasoning policy or
 per-host model defaults. A missing or cleared field inherits the existing
 choice, including the legacy Super Master model and reasoning policy. Selecting
-**No model override** omits the model argument on new sends and queue items
-where there is no legacy Super Master model to supersede. It does not reset
-the runtime's current model. Ordinary chat's model-default reasoning does not
-add an effort argument.
+**默认模型（自动）** uses the host default even after a pinned turn. Selecting a
+specific model pins it for later turns unless the request explicitly sends
+`model`. Queued turns without an explicit model use the preference at dispatch.
+An unsupported Super Master pin falls back to the host default without clearing
+the pin. The host-reported model list is not account authorization. Existing
+hosts need a bundle that supports the explicit reset for warm sessions.
 
-The host-reported model list is not account authorization. Pinned model intent
-and saved Super Master reasoning intent are not applied by this UI (#58, #44).
+Project Lead receives Project Context in runner input; native history and chat
+bubbles strip that block. Ordinary chat's model-default reasoning does not add
+an effort argument. Saved Super Master reasoning intent is not applied (#44).
 Ordinary chat keeps the existing DSH and Copilot support for saved reasoning
 and one-turn overrides, including queued sends. The legacy Super Master
 one-turn reasoning override is only for immediate sends. Failover may carry
@@ -425,9 +455,48 @@ Hub reuses the repository-bound pre-merge read token if configured; use a
 read-authorized host for other private repositories. Snapshot CI is not
 pre-merge evidence or approval.
 
+On both adapters, Chief can call `get_github_auth_status` to inspect sanitized
+GitHub Auth heartbeats without dispatching an agent or reading credentials.
+It requires an owner, the main Super Master session on an enabled host, and
+its source message. It only reports accessible, enabled hosts.
+`hostId` selects a host; `profileId` selects hosts
+that report the named profile. Set `includeEvents: false` for current status
+only. If the event budget is exceeded, `recentEventsTruncated` and
+`recentEventsTotalCount` describe the omitted history; use a host or profile
+filter if the summaries alone exceed the budget.
+
 On Copilot, the restricted main session and a targeted GitHub ask request
 only named read tools. A targeted ask fails before prompting if PR, Issue,
 or Actions capabilities are missing or an unapproved tool is present.
+
+### Super Master Project tools
+
+On both adapters, the Owner's active Chief can use `list_projects` and
+`create_project`. `GET` and `POST /api/super-master/projects` require the
+bound host credentials and `superMasterSessionId` and `sourceMessageId` query
+parameters pointing to the Chief session and its human input. Other sessions,
+including Project Lead, cannot use these tools. The source must still be
+bound to an active turn on that host.
+Copilot and DSH check the current turn's registered Hub tool, not just its
+name, before allowing it under `orchestrate_only`. Same-name external MCP
+calls still follow the normal session policy; a scoped ask can list
+Projects through its configured read-only MCP, but cannot create them.
+
+`list_projects` excludes archived Projects unless `includeArchived: true` is
+set. `repo` matches a normalized primary or additional repository; a blank
+tool argument is treated as no filter.
+`create_project` takes `name` and `primaryRepo`, plus optional
+`additionalRepos`, `defaultHostId`, `description`, and `instructions`. It
+creates a sidebar Project but does not provision a repository or a coordinator.
+If an active Project already has that primary repo, the API returns
+`409 PROJECT_PRIMARY_REPO_EXISTS` and the existing Project summary; an
+archived Project with the same repo does not prevent creation.
+
+Maintenance (verified 2026-12-18): Keep the duplicate check inside the
+[Azure Table partition transaction](https://learn.microsoft.com/en-us/rest/api/storageservices/performing-entity-group-transactions)
+and its MemoryStore equivalent. If writes or
+[tool schemas](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
+change, run the concurrent-write and adapter registration regressions.
 
 ### Super Master work-order delivery evidence
 
@@ -541,8 +610,12 @@ The directory omits model inventories and non-Git folders first and flags
 discovery and history omissions. A host card with `workspacesFromHostId` shares
 the exact same compact Git workspace inventory as the referenced card. Very
 large MCP inventories collapse to authentication counts plus the WorkIQ status.
-Live and pending/preparing/verifying orders are never dropped; only an
-irreducible minimum index returns HTTP 413 `DIRECTORY_BUDGET_EXCEEDED`.
+Under heavier pressure, the directory compacts secondary telemetry and caps
+work-order pointers, preserving human decisions, verification, and running
+orders first, then `queued_blocked` and other orders. `activeWorkOrdersTruncated`
+and `activeWorkOrdersTotalCount` indicate when to use `get_task_status` for the
+full ledger. Only irreducible routing metadata for all accessible hosts can
+return HTTP 413 `DIRECTORY_BUDGET_EXCEEDED`.
 Legacy `?view=ledger` / `compact=1` remain budgeted index aliases, not the Web ledger.
 
 The independent Member/Owner-authenticated Web ledger is
@@ -650,20 +723,22 @@ required; existing DSH and Copilot cancellation/turn protocols are unchanged.
 
 `POST /api/super-master/session/rollover` accepts `{ "sessionId": "..." }` using the
 owning member's cookie. It returns `{ session, previousSession, notice }`, or
-409 while this session has running or queued work. The settings action opens a new
-phase with the composer draft; its history selector reopens archived phases.
-At 200 messages, the next idle normal send that does not quote an old message
-automatically rolls over. The old row retains `archivedAt` / `nextSessionId`;
+409 while this session has running or queued work. Open a new phase from settings
+or from the latest context divider when it shows native Copilot compaction; the
+composer draft follows, and the settings history selector reopens archived phases.
+Message count never rolls a phase over. The old row retains `archivedAt` / `nextSessionId`;
 the new row inherits configuration but starts with fresh native history and a
 bounded snapshot of up to eight recent rounds plus pending tasks/instructions.
 Retries resume the same durable rollover intent instead of creating duplicates.
 Archived sessions are not reused as the primary entry. Late sends to an archived
 phase return a conflict rather than silently replaying the instruction. The
 separate `/api/super-master/session/compact` action keeps the same phase and only
-rebuilds runner context; SDK compaction and interrupted-turn recovery still apply
-within a phase. Same-host phase handover retains its two-stage summary and brief.
+rebuilds runner context. Copilot SDK compaction stays within the phase and leaves
+one stats-only divider per turn with a verified native context. DSH does not emit
+those SDK events and still uses its existing checkpoint fallback. Interrupted-turn
+recovery and the two-stage same-host phase handover still apply.
 Session leases serialize sends, switches, reply persistence and
-rollover. The rollover uses a stored message count, a bounded history page and a
+rollover. The rollover uses a bounded history page and a
 durable intent rather than copying the transcript into the successor ([Azure Table
 design](https://learn.microsoft.com/en-us/azure/storage/tables/table-storage-design-patterns),
 [Temporal Continue-As-New](https://docs.temporal.io/workflow-execution/continue-as-new),

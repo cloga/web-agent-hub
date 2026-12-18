@@ -27,6 +27,10 @@ test('runner (SDK): telemetry records ttftMs, toolCalls/Failures, and effortFall
               listener({ type: 'tool.execution_complete', data: { callId: 'c1', toolName: 'view', success: false } });
               listener({ type: 'assistant.message_delta', data: { deltaContent: 'Hello' } });
               listener({ type: 'assistant.message', data: { content: 'Hello world' } });
+              listener({ type: 'session.usage_info', data: { currentTokens: 25, tokenLimit: 100 } });
+              listener({ type: 'session.usage_info', agentId: 'other', data: { currentTokens: 90, tokenLimit: 100 } });
+              listener({ type: 'assistant.usage', data: { inputTokens: 12, outputTokens: 0, cost: 999 } });
+              listener({ type: 'assistant.usage', checkpoint: true, data: { inputTokens: 900 } });
             }
           },
         };
@@ -62,6 +66,7 @@ test('runner (SDK): telemetry records ttftMs, toolCalls/Failures, and effortFall
   assert.equal(res.telemetry.configuredEffort, undefined);
   assert.equal(res.responseEvidence, undefined);
   assert.equal(res.telemetry.effortFallback, true);
+  assert.deepEqual(res.copilotUsage, { currentTokens: 25, tokenLimit: 100, inputTokens: 12, outputTokens: 0 });
 });
 
 test('runner (SDK): only a producing model on the retained primary response is evidence', async () => {
@@ -150,12 +155,15 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
       const askTool = hubTools.find((t) => t.name === 'ask_agents');
       const dispatchTool = hubTools.find((t) => t.name === 'dispatch_task');
       assert.ok(dispatchTool.parameters.properties.reasoningEffort, 'dispatch_task schema should expose reasoningEffort');
+      assert.deepEqual(dispatchTool.parameters.properties.requiredToolchains.items.enum, ['az', 'playwright']);
       onTool('Calling ask_agents', { id: 'ask-1', phase: 'start', name: 'ask_agents', at: 1000 });
       await askTool.execute({ targets: ['h2'], question: '分析日志' });
       onTool('Ask done', { id: 'ask-1', phase: 'finish', success: false, errorKind: 'not_found', at: 1050, result: 'SECRET_OUTPUT' });
       onTool('Calling dispatch_task', { id: 'dispatch-1', phase: 'start', name: 'dispatch_task' });
       await dispatchTool.execute({
-        targetHostId: 'h2',
+        candidateHostIds: ['h2', 'h3'],
+        projectRepo: 'example/project',
+        requiredToolchains: ['playwright'],
         prompt: '修复 ACL 漏洞',
         reasoningEffort: 'high',
         acceptanceCriteria: ['单测通过'],
@@ -205,6 +213,7 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
   });
 
   assert.equal(dispatchedWorkOrderBody.reasoningEffort, 'high');
+  assert.deepEqual(dispatchedWorkOrderBody.requiredToolchains, ['playwright']);
   assert.equal(persisted.length, 1);
   const msgTel = persisted[0].turnTelemetry;
   assert.ok(msgTel, 'POST /messages must include turnTelemetry');

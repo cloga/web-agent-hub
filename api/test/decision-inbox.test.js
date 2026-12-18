@@ -9,6 +9,7 @@ Module._load = function (name) {
   return originalLoad.apply(this, arguments);
 };
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
+const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const { classifyWorkOrder, countWorkOrderBuckets, buildSuperMasterSystemPrompt, evaluateStrictVerificationGate } = require('../src/lib/superMaster');
 const { handleSuperMasterWorkOrders, handleSuperMasterWorkOrderDecision } = require('../src/functions/superMaster');
@@ -22,6 +23,72 @@ const old = {
   workOrderId: 'old', roomId: 'sm', status: 'failed', createdAt: '2026-12-10T00:00:00Z',
   completedAt: '2026-12-10T00:00:00Z', ownerKind: 'super_master',
 };
+
+test('exhausted incomplete triage is visible without creating an approval gate', () => {
+  const order = { ...old, verificationStatus: 'lead_triage_incomplete', triageAttempts: 2, maxTriageAttempts: 2 };
+  assert.equal(inbox.needsHumanDecision(order), true);
+  assert.equal(inbox.countWorkOrderBuckets([order], NOW).needsDecision, 1);
+  assert.equal(inbox.needsHumanDecision({ ...order, triageAttempts: 1 }), false);
+  assert.equal(inbox.needsHumanDecision({ ...order, humanResolvedAt: new Date(NOW).toISOString() }), false);
+});
+
+test('legacy continuation reservations supersede only with a visible, eligible replacement and no human boundary', () => {
+  const replacement = { roomId: 'other', workOrderId: 'next', status: 'running', createdAt: new Date(NOW).toISOString() };
+  const source = { ...old, status: 'blocked', completedAt: replacement.createdAt,
+    verificationStatus: 'lead_triage_incomplete', triageAttempts: 2,
+    continuationReservation: { replacement: { roomId: replacement.roomId, workOrderId: replacement.workOrderId } } };
+  const project = (raw, ...successors) => inbox.projectWorkOrderInbox([raw, ...successors].map(buildWorkOrderListSummary), NOW)[0];
+
+  for (const successor of [replacement, { ...replacement, status: 'completed', verificationStatus: 'verified' }]) {
+    const result = project(source, successor);
+    assert.equal(result.autoArchivedReason, 'superseded');
+    assert.equal(result.supersededByWorkOrderId, replacement.workOrderId);
+    assert.equal(result.bucket, 'completed_digest');
+  }
+  for (const successor of [
+    [], [{ ...replacement, roomId: 'unrelated' }], [{ ...replacement, status: 'queued_blocked' }],
+    [{ ...replacement, status: 'failed' }], [{ ...replacement, stoppedAt: new Date(NOW).toISOString() }],
+    [{ ...replacement, continuationDispatchPending: true, continuationOf: { roomId: source.roomId, workOrderId: source.workOrderId } }],
+  ]) {
+    assert.equal(project(source, ...successor).bucket, 'needs_decision');
+  }
+  for (const overrides of [
+    { pendingHumanApproval: true }, { pendingApproval: true },
+    { blockedAsWork: { state: 'awaiting_human_decision' } },
+    { nodes: { worker: { status: 'retrying' } } },
+  ]) {
+    const result = project({ ...source, ...overrides }, replacement);
+    assert.notEqual(result.bucket, 'completed_digest');
+    assert.notEqual(result.autoArchivedReason, 'superseded');
+  }
+});
+
+test('active status and Decision Inbox agree for closed deliveries and genuine review gates', () => {
+  const { isActiveWorkOrderForStatus } = require('../src/lib/workOrders');
+  const dirty = {
+    status: 'completed', escalationTier: 'needs_human_decision',
+    blockedAsWork: { state: 'awaiting_human_decision' },
+    followupHook: { status: 'received' },
+  };
+  for (const [label, order, expected] of [
+    ['verified', { ...dirty, verificationStatus: 'verified', pendingHumanApproval: false }, 'completed_digest'],
+    ['merged', { ...dirty, pendingHumanApproval: true, mergeState: { status: 'merged' } }, 'completed_digest'],
+    ['deployed', { ...dirty, releaseStatus: { stage: 'deployed' } }, 'completed_digest'],
+    ['superseded', { ...dirty, verificationStatus: 'superseded', pendingHumanApproval: true }, 'completed_digest'],
+    ['archived', { ...dirty, archivedAt: '2026-12-10', pendingHumanApproval: true }, 'completed_digest'],
+    ['approved', { ...dirty, verificationStatus: 'escalated', humanApprovedAt: '2026-12-10' }, 'completed_digest'],
+    ['historical follow-up', { status: 'timed_out', followupHook: { status: 'wake_pending' } }, 'completed_digest'],
+    ['pending L3', { ...dirty, verificationStatus: 'verified', pendingHumanApproval: true }, 'needs_decision'],
+    ['new HEAD', { ...dirty, verificationStatus: 'escalated', mergeState: { status: 'merged', headSha: 'a'.repeat(40) },
+      humanApprovedAt: '2026-12-10', approvedHeadSha: 'a'.repeat(40), headSha: 'b'.repeat(40) }, 'needs_decision'],
+    ['new L3 gate after release', { ...dirty, verificationStatus: 'escalated', releaseStatus: { stage: 'deployed' },
+      mergeState: { status: 'awaiting_l3_approval' }, pendingHumanApproval: true }, 'needs_decision'],
+    ['append in flight', { ...dirty, verificationStatus: 'verified', appends: [{ status: 'queued' }] }, 'in_flight'],
+  ]) {
+    assert.equal(isActiveWorkOrderForStatus(order), expected !== 'completed_digest', label);
+    assert.equal(inbox.classifyWorkOrder(order), expected, label);
+  }
+});
 
 test('explicit stop belongs to completed digest despite stale live/verifier flags, except pending human approval', () => {
   for (const verificationStatus of ['pending_delivery', 'pending_verification', 'preparing', 'verifying', 'escalated', 'stopped']) {
@@ -186,8 +253,15 @@ test('canonical PR sources and repo conflicts agree between full records and sto
   };
   await t.test('merge receipts retain both canonical PR identity and delivery timing', async () => {
     const mergedAt = '2026-01-02T03:04:05.000Z';
-    const summary = await asListSummary({ ...receipt, mergeState: { status: 'merged', ...pr, mergedAt } });
-    assert.deepEqual(summary.mergeState, { status: 'merged', ...pr, repo: 'bound/repo', mergedAt });
+    const headSha = 'a'.repeat(40);
+    const summary = await asListSummary({ ...receipt, mergeState: { status: 'merged', ...pr, mergedAt, headSha, deliveryKey: '1:0' } });
+    assert.deepEqual(summary.mergeState, { status: 'merged', ...pr, repo: 'bound/repo', mergedAt, headSha, deliveryKey: '1:0' });
+  });
+  await t.test('a confirmed receipt for another HEAD does not suppress the current human decision', async () => {
+    const full = { ...receipt, verificationStatus: 'verified', pendingHumanApproval: true,
+      headSha: 'b'.repeat(40), mergeState: { ...receipt.mergeState, headSha: 'a'.repeat(40), deliveryKey: '1:0' } };
+    assert.equal(inbox.classifyWorkOrder(full), 'needs_decision');
+    assert.equal(inbox.classifyWorkOrder(await asListSummary(full)), 'needs_decision');
   });
   const contract = { state: 'pr_merged', prNumber: 211, headSha: 'a'.repeat(40) };
   for (const [name, patch, archived, merged = receipt] of [
@@ -263,11 +337,13 @@ test('merged PR receipts from legacy summaries only supersede orders for members
     verificationStatus: 'verified',
     mergeState: { status: 'merged', prNumber: 211 } });
   const blobStore = Object.create(AzureStorageStore.prototype);
+  blobStore._downloadJsonBlob = async (id) => Buffer.from(JSON.stringify(await f.store.getWorkOrder(
+    id === 'confirmed_merge' ? 'sm' : 'sharedroom', id)));
   const list = f.store.listWorkOrders.bind(f.store);
   t.mock.method(f.store, 'listWorkOrders', async (...args) => Promise.all((await list(...args)).map((row) => {
     const { configSnapshot, verificationPrecheck, mergeState, ...summary } = row;
     if (!['failed_merge', 'foreign_precheck', 'confirmed_merge'].includes(row.workOrderId)) return row;
-    return blobStore._readWorkOrderPayload({ listSummaryJson: JSON.stringify({
+    return blobStore._readWorkOrderPayload({ payloadBlobKey: row.workOrderId, listSummaryJson: JSON.stringify({
       ...summary, inboxPrIdentityIndexed: true,
       ...(mergeState ? { mergeState: { status: mergeState.status } } : {}),
       ...(verificationPrecheck ? { verificationPrecheck: { prReady: { prNumber: 211 } } } : {}),
@@ -340,7 +416,7 @@ test('briefs use safe Chinese complete sentences for every kind, never raw evide
     [{ escalationMeta: { blockerCategory: 'host_offline_unreachable' } }, 'host_offline'],
     [{ escalationMeta: { blockerCategory: 'self_heal_exhausted' } }, 'manual_review'],
   ]) {
-    const brief = inbox.buildDecisionBrief({ ...old, ...patch, error: 'wo_secret aaaaaaa RAW_VERIFIER_LOG', escalationEvidence: 'unsafe' });
+    const brief = inbox.buildDecisionBrief({ ...old, ...patch, verificationEvidence: 'wo_secret aaaaaaa RAW_VERIFIER_LOG' });
     assert.equal(brief.decisionKind, kind);
     for (const key of ['badgeLabel', 'whatHappened', 'whyNeedYou', 'whatToDo', 'recommendedAction']) assert.equal(typeof brief[key], 'string');
     assert.doesNotMatch(JSON.stringify(brief), /wo_|aaaaaaa|RAW_VERIFIER_LOG/);
@@ -357,6 +433,123 @@ test('briefs use safe Chinese complete sentences for every kind, never raw evide
   assert.doesNotMatch(scopeChoice.whatToDo, /批准|放行/);
   assert.match(scopeChoice.whatToDo, /方向|范围/);
   assert.match(inbox.buildDecisionBrief({ pendingHumanApproval: true }).whatToDo, /批准/);
+});
+
+test('ledger projects actionable approval, latest blocking review and incomplete triage without leaking secrets', async (t) => {
+  const f = await fixture(t);
+  const headSha = 'a'.repeat(40);
+  const at = new Date(NOW).toISOString();
+  const repo = 'example-owner/web-agent-hub';
+  const prUrl = `https://github.com/${repo}/pull/497`;
+  const secret = 'synthetic-secret-value';
+  const prReady = { repo, prNumber: 497, prUrl, headSha, riskTier: 'L3', requiresHumanApproval: true };
+  await f.create({
+    workOrderId: 'approval-ledger', verificationStrategy: 'hub_unified_premerge', pendingHumanApproval: true,
+    mergeState: { status: 'awaiting_l3_approval', prNumber: 497, reviewedHeadSha: headSha, reviewerVerified: true },
+    verificationPrecheck: { prReady, githubVerification: {
+      headSha, repo, prNumber: 497,
+      checkRuns: ['api', 'web', 'adapters', 'auth', 'browser'].map((name) => ({ name, status: 'completed', conclusion: 'success' })),
+    } },
+    configSnapshot: { detectedHighRiskActions: [`更新生产授权; token="${secret}"`, ...Array(9).fill('X'.repeat(90))] },
+    escalationMeta: { blockerCategory: 'l3_human_approval', whyNotSelfHealable: '生产权限变更需要明确授权。' },
+    verificationHistory: [{ verdict: 'verified', at, awaitingL3Approval: true }],
+  });
+  const adoRepo = 'dev.azure.com/org/project/repo';
+  const adoUrl = 'https://dev.azure.com/org/project/_git/repo/pullrequest/43';
+  const adoPr = { ...prReady, provider: 'ado', repo: adoRepo, prUrl: adoUrl, prNumber: 43 };
+  const mergeSha = 'b'.repeat(40);
+  const adoRun = { status: 'completed', conclusion: 'success' };
+  await f.create({
+    workOrderId: 'ado-approval-ledger', verificationStrategy: 'hub_unified_premerge', pendingHumanApproval: true,
+    configSnapshot: { projectRepo: { repo: adoRepo } },
+    mergeState: { status: 'awaiting_l3_approval', provider: 'ado', prNumber: 43, reviewedHeadSha: headSha, reviewerVerified: true },
+    verificationPrecheck: { prReady: adoPr, adoVerification: {
+      ...adoPr, mergeSha, checkRuns: [
+        { ...adoRun, name: 'Source build', sourceSha: headSha },
+        { ...adoRun, name: 'PR validation', sourceSha: mergeSha, sourceRef: 'refs/pull/43/merge' },
+        { ...adoRun, name: 'Other PR', sourceSha: mergeSha, sourceRef: 'refs/pull/44/merge' },
+      ],
+    } },
+  });
+  const blockers = [
+    { severity: 'P1', category: 'regression', message: `\`web/inbox.js:17\` breaks PR #497; password="${secret} extra" wo_private` },
+    { severity: 'P2', category: 'style', message: 'Advisory only' },
+    { severity: 'P0', category: 'correctness', message: `Rollback corrupts the ledger. Bearer ${secret}` },
+    { severity: 'P1', category: 'testing', message: 'X'.repeat(400) },
+    { severity: 'P1', category: 'testing', message: 'Fourth blocker' },
+  ];
+  await f.create({
+    workOrderId: 'breaker-ledger', verificationEvidence: `log authorization=Bearer ${secret}`,
+    verificationHistory: [{ verdict: 'verified', at: '2026-12-11T00:00:00Z' },
+      { verdict: 'escalated', rawVerdict: 'rejected', at, findingCounts: { P0: 1, P1: 3, P2: 1 }, blockingFindings: blockers }],
+  });
+  await f.create({
+    workOrderId: 'triage-ledger', status: 'lead_triage_incomplete', verificationStatus: 'lead_triage_incomplete',
+    triageState: 'lead_triage_incomplete', triageReason: 'runner-west is offline; diagnostics could not finish.',
+  });
+  await f.create({
+    workOrderId: 'auth-ledger', status: 'blocked', escalationMeta: { blockerCategory: 'interactive_auth' },
+    blockedAsWork: { state: 'awaiting_human_decision' }, triageState: 'needs_lead_triage',
+    triageReason: 'gh auth login on runner-west requires the owner.', error: `sig=${secret}`,
+  });
+  const response = await f.ledger();
+  assert.equal(response.status, 200);
+  const byId = Object.fromEntries(response.jsonBody.workOrders.map((order) => [order.workOrderId, order]));
+  const approval = byId['approval-ledger'];
+  assert.equal(approval.bucket, 'needs_decision');
+  assert.equal(approval.approvalStartsMerge, true);
+  assert.deepEqual(approval.deliverySummary, { ...prReady, checksPassed: 5, checksTotal: 5, checksFailed: 0 });
+  assert.deepEqual(approval.latestReview, { verdict: 'verified', at, awaitingL3Approval: true, blockingFindings: [] });
+  assert.match(approval.decisionBrief.whatHappened, /PR #497.*L3/);
+  assert.match(approval.decisionBrief.whyNeedYou, /生产权限变更.*更新生产授权/);
+  assert.equal(approval.detectedHighRiskActions.length, 5);
+  assert.equal(approval.detectedHighRiskActions[1].length, 72);
+  assert.equal(byId['ado-approval-ledger'].approvalStartsMerge, false, 'Azure DevOps approval leaves completion to the human');
+  const { provider, ...adoDelivery } = adoPr;
+  assert.deepEqual(byId['ado-approval-ledger'].deliverySummary, { ...adoDelivery, checksPassed: 2, checksTotal: 2, checksFailed: 0 });
+  const breaker = byId['breaker-ledger'];
+  assert.equal(breaker.latestReview.verdict, 'rejected');
+  assert.deepEqual(breaker.latestReview.findingCounts, { P0: 1, P1: 3, P2: 1 });
+  assert.deepEqual(breaker.latestReview.blockingFindings.map(({ severity }) => severity), ['P0', 'P1', 'P1']);
+  assert.match(breaker.latestReview.blockingFindings[1].message, /web\/inbox\.js:17 breaks PR #497/);
+  assert.equal(breaker.latestReview.blockingFindings[2].message.length, 320);
+  assert.match(breaker.decisionBrief.whatHappened, /1 个 P0、3 个 P1/);
+  assert.match(breaker.decisionBrief.whyNeedYou, /Rollback corrupts the ledger/);
+  assert.equal(byId['triage-ledger'].bucket, 'in_flight');
+  assert.match(byId['triage-ledger'].triageReason, /runner-west is offline/);
+  assert.equal(byId['auth-ledger'].bucket, 'needs_decision');
+  assert.equal(byId['auth-ledger'].triageState, undefined, 'an earlier internal triage state must not override a human gate in the UI');
+  assert.match(byId['auth-ledger'].decisionBrief.whyNeedYou, /gh auth login on runner-west/);
+  assert.doesNotMatch(JSON.stringify(byId), new RegExp(`${secret}|wo_private`));
+});
+
+test('ledger projection rejects conflicting or unsafe PR evidence and does not infer a green build', () => {
+  const { ledgerEvidenceFor } = require('../src/lib/workOrderLedgerEvidence');
+  const headSha = 'a'.repeat(40);
+  const source = {
+    prNumber: 42, prUrl: 'https://dev.azure.com/org/Example%20Project/_git/repo/pullrequest/42', headSha,
+    checkRuns: [
+      { name: 'API', status: 'completed', conclusion: 'success' },
+      { name: 'Web', status: 'completed', conclusion: 'failure' },
+      { name: 'Browser', status: 'in_progress' },
+      { name: 'Stale', status: 'completed', conclusion: 'success', headSha: 'b'.repeat(40) },
+    ],
+  };
+  assert.deepEqual(ledgerEvidenceFor({ deliveryEvidence: source }).deliverySummary, {
+    prNumber: 42, prUrl: source.prUrl, repo: 'dev.azure.com/org/example%20project/repo', headSha,
+    checksPassed: 1, checksTotal: 3, checksFailed: 1,
+  });
+  for (const prUrl of [
+    'https://github.com.attacker.test/org/repo/pull/42', 'https://name:password@github.com/org/repo/pull/42',
+    'https://github.com/org/repo/pull/42?token=synthetic', 'https://github.com/org/../pull/42',
+    'https://github.com/org/repo/pull/43', 'https://dev.azure.com/org/proj/_git/repo/pullrequest/43',
+  ]) {
+    assert.equal(ledgerEvidenceFor({ deliveryEvidence: { ...source, prUrl } }).deliverySummary, null, prUrl);
+  }
+  assert.deepEqual(ledgerEvidenceFor({ headSha: 'b'.repeat(40), acceptedDelivery: source }).deliverySummary, { headSha: 'b'.repeat(40) });
+  assert.equal(ledgerEvidenceFor({ acceptedDelivery: source, verificationStatus: 'pending_delivery' }).deliverySummary, null);
+  assert.deepEqual(ledgerEvidenceFor({ releaseStatus: { merged: { status: 'confirmed', prNumber: 42, sha: headSha } } }).deliverySummary,
+    { prNumber: 42 }, 'merge SHA is not assumed to be the PR head');
 });
 
 test('bulk resolve authenticates, preflights all ids, archives only eligible stopped work and is idempotent', async (t) => {
@@ -930,7 +1123,7 @@ test('bucket classifier handles human resolution, live verification and active v
   ]), { needsDecision: 2, inFlight: 1, completedDigest: 1, total: 4 });
 });
 
-test('ledger buckets and counts are ACL-scoped, pre-filter and pre-pagination with legacy status intersection', async (t) => {
+test('ledger buckets and counts are ACL-scoped and use the shared active status before pagination', async (t) => {
   const f = await fixture(t);
   await f.create({ workOrderId: 'live', status: 'running', verificationStatus: 'pending_delivery' });
   await f.create({ workOrderId: 'done', verificationStatus: 'verified' });
@@ -948,7 +1141,7 @@ test('ledger buckets and counts are ACL-scoped, pre-filter and pre-pagination wi
     if (bucket !== 'all') assert.equal(result.jsonBody.workOrders[0].bucket, bucket);
   }
   const filtered = await f.ledger('bucket=needs_decision&status=active');
-  assert.equal(filtered.jsonBody.total, 0);
+  assert.equal(filtered.jsonBody.total, 1);
   assert.equal(filtered.jsonBody.counts.total, 6);
   assert.equal((await f.ledger('bucket=unknown')).status, 400);
   const kid = await f.ledger('', { cookie: cookie('kid') });
@@ -1092,15 +1285,71 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     assert.equal(saved.verificationStatus, 'pending_delivery');
     assert.equal(saved.verificationEvidence, f.order.verificationEvidence);
     assert.equal(classifyWorkOrder(saved), 'in_flight');
-    assert.equal((await f.store.listPendingTurns('worker')).length, 1);
-    const turns = f.events.filter(({ message }) => message.type === 'turn.start');
-    assert.ok(turns.length >= 1);
-    assert.equal(new Set(turns.map(({ message }) => message.turnId)).size, 1);
-    assert.equal(turns[0].message.payload.executionMode, 'autopilot');
+    const turns = await f.store.listPendingTurns('worker');
+    assert.equal(turns.length, 1);
+    assert.equal(turns[0].turnId, saved.appends[0].turnId);
+    assert.equal(turns[0].envelope.payload.executionMode, 'autopilot');
+    assert.ok(!f.events.some(({ message }) => message.type === 'turn.start'));
     assert.equal((await f.decide(body)).jsonBody.deduplicated, true);
     assert.equal((await f.store.getWorkOrder('sm', 'order')).appends.length, 1);
   });
+
+  test(`archived Super Master rework queues on the original execution session on ${adapterType}`, async (t) => {
+    const f = await fixture(t, adapterType);
+    await f.store.updateSession('sm', { archivedAt: new Date().toISOString(), rolloverTargetId: 'sm_current' });
+    await f.store.createSession({ sessionId: 'sm_current', hostId: 'worker', memberId: 'owner', isSuperMaster: true });
+
+    const body = f.payload('reject_rework');
+    const result = await f.decide(body);
+    assert.equal(result.status, 200, JSON.stringify(result.jsonBody));
+    assert.equal(result.jsonBody.decision.status, 'applied');
+    assert.equal(result.jsonBody.workOrder.bucket, 'in_flight');
+    assert.deepEqual(result.jsonBody.workOrder.appends.map(({ content }) => content), [body.note]);
+    const turns = await f.store.listPendingTurns('worker');
+    assert.deepEqual(turns.map(({ sessionId, turnId }) => [sessionId, turnId]),
+      [['exec', result.jsonBody.workOrder.appends[0].turnId]]);
+  });
 }
+
+test('archived owners do not bypass rework authorization or the execution-session archive', async (t) => {
+  for (const scenario of ['regular room', 'no own active phase', 'other member owns archive',
+    'linked archive', 'archived execution', 'denied member', 'legacy execution without continuation access']) {
+    await t.test(scenario, async (t) => {
+      const f = await fixture(t);
+      const archivedAt = new Date().toISOString();
+      await f.store.updateSession('sm', {
+        archivedAt,
+        ...(scenario === 'regular room' ? { isSuperMaster: false, kind: 'room', participants: ['worker'] } : {}),
+        ...(scenario === 'other member owns archive' ? { memberId: 'kid' } : {}),
+        ...(scenario === 'linked archive' ? { workOrderRoomId: 'another_room' } : {}),
+      });
+      await f.store.createSession({ sessionId: 'sm_current', hostId: 'worker', isSuperMaster: true,
+        memberId: scenario === 'no own active phase' ? 'kid' : 'owner' });
+      if (scenario === 'no own active phase') {
+        await f.store.createSession({ sessionId: 'sm_other_archive', hostId: 'worker', isSuperMaster: true, memberId: 'owner' });
+        await f.store.updateSession('sm_other_archive', { archivedAt });
+      }
+      if (scenario === 'archived execution') await f.store.updateSession('exec', { archivedAt });
+      if (scenario === 'legacy execution without continuation access') {
+        await f.store.mutateWorkOrder('sm', 'order', (latest) => ({
+          patch: {
+            continuationOf: { roomId: 'absent_room', workOrderId: 'absent_order' },
+            configSnapshot: { ...latest.configSnapshot, nodes: { worker: {} } },
+          },
+        }));
+      }
+
+      const { updatedAt } = await f.store.getWorkOrder('sm', 'order');
+      const result = await f.decide(f.payload('reject_rework', { expectedUpdatedAt: updatedAt }),
+        scenario === 'denied member' ? { cookie: cookie('kid') } : undefined);
+      assert.equal(result.status, 403, JSON.stringify(result.jsonBody));
+      assert.equal(result.jsonBody.code, 'FORBIDDEN');
+      if (scenario !== 'denied member') assert.equal(result.jsonBody.continuation.required, true);
+      assert.equal((await f.store.getWorkOrder('sm', 'order')).appends?.length || 0, 0);
+      assert.equal((await f.store.listPendingTurns('worker')).length, 0);
+    });
+  }
+});
 
 test('nonappendable rework returns a durable structured continuation and remains in Needs Decision', async (t) => {
   const f = await fixture(t);

@@ -2,27 +2,28 @@
 
 const crypto = require('node:crypto');
 const { canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
-const { buildEnvelope, EVENT_TYPES, EXECUTION_MODES, hostGroup, sanitizeId, sessionGroup } = require('./protocol');
+const { buildEnvelope, EVENT_TYPES, hostGroup, sanitizeId, sessionGroup } = require('./protocol');
 const { sanitizePageContext, buildPromptWithPageContext } = require('./pageContext');
+const { resolveSessionModelPreference } = require('./chatPreferences');
 const { sendToGroup } = require('./webPubSub');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { pendingTurnDigest } = require('./store');
+const { normalizeNativeCompaction, NATIVE_COMPACTION_REASON } = require('./storeShared');
 const {
   buildCompactCheckpoint, contextPressure, runnerEpoch, MAX_RUNNER_EPOCH,
   isOrdinarySuperMaster, isInteractiveSuperMasterSession, hasSuperMasterPhaseQueueWork, isNativeContextBootstrap,
   shouldDeferNativeBackgroundCheckpoint,
-  nativeWakeOutboxId, resolveSuperMasterEffectiveModel, superMasterRunnerPayload,
+  nativeWakeOutboxId, superMasterRunnerPayload,
   advanceHostWatermark, unfinishedSuperMasterMessages, selectSuperMasterHost,
 } = require('./superMaster');
 const {
-  buildSuperMasterHandoverContext, buildPhaseSnapshot, dispatchHandoverBrief, deliveryPatch, retainsHandoverException,
+  buildSuperMasterHandoverContext, buildPhaseSnapshot, dispatchHandoverBrief, deliveryPatch,
   HANDOVER_BYTES, CROSS_HOST_HANDOVER_BYTES, isPrimaryPhase,
 } = require('./superMasterHandover');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
-const { classifyWorkOrder } = require('./workOrderInbox');
+const { createWorkOrderInboxProjector, isActiveWorkOrder, normalizeContextualOrder } = require('./workOrderInbox');
+const { isVisibleWorkOrderOwner, canAccessWorkOrder } = require('./workOrderVisibility');
 const { roomSweepSignal, roomSweepRemainingMs, withRoomSweepCleanup } = require('./roomSweepDeadline');
-
-const PHASE_MESSAGE_THRESHOLD = 200;
 
 async function withSuperMasterLease(store, sessionId, action, { waitMs = 0, preparationOwner } = {}) {
   const token = crypto.randomBytes(12).toString('hex');
@@ -71,27 +72,22 @@ async function withSuperMasterLease(store, sessionId, action, { waitMs = 0, prep
 }
 
 async function loadSuperMasterActiveWorkOrders(store, member, nodeMap) {
-  const owners = (await store.listSessionsForMember(member.memberId, true)).filter((s) => (
-    (s.kind === 'room' || s.isSuperMaster) && !s.hidden && s.sessionRole !== 'super_master_verifier'
+  const owners = (await store.listSessionsForMember(member.memberId, member.role === 'owner')).filter((s) => (
+    isVisibleWorkOrderOwner(member, s, nodeMap)
     && canMemberAccessSession(member, s, nodeMap.get(s.hostId) || null, nodeMap)
   ));
   const lists = await Promise.all(owners.map(async (owner) => (
-    (await store.listWorkOrders(owner.sessionId, 200, { includeAll: true }))
-      .filter((order) => {
-        const targets = order.targetHostIds || Object.keys(order.nodes || {});
-        return targets.every((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null))
-          && (classifyWorkOrder(order) !== 'completed_digest'
-            || retainsHandoverException(order)
-            || (order.status === 'completed' && !order.verificationStatus));
-      }).map((order) => ({ ...order, roomId: owner.sessionId }))
+    (await store.listWorkOrders(owner.sessionId, 200, { includeAll: true, projection: 'summary' }))
+      .filter((order) => canAccessWorkOrder(member, order, nodeMap))
+      .map((order) => normalizeContextualOrder(owner, order))
   )));
-  return lists.flat();
+  return createWorkOrderInboxProjector(lists.flat(), { includeBrief: false }).projectAll().filter(isActiveWorkOrder);
 }
 
-async function postSuperMasterNotice(store, session, content, metadata = {}) {
+async function postSuperMasterNotice(store, session, content, metadata = {}, { insertOnly = false } = {}) {
   const message = await store.appendMessage(session.sessionId, {
     role: 'system', content, senderType: 'system', senderName: '系统提示', ...metadata,
-  });
+  }, { insertOnly });
   const delivery = await sendToGroup({
     group: sessionGroup(session.sessionId),
     message: buildEnvelope('session.message', { message }, { sessionId: session.sessionId }),
@@ -102,7 +98,30 @@ async function postSuperMasterNotice(store, session, content, metadata = {}) {
   return message;
 }
 
-async function runnerTransitionPatch(store, session, target, member, nodeMap, messages, { activeWorkOrders, pending = [] } = {}) {
+async function postNativeCompactionNotice(store, session, reply, rawStats) {
+  if (!isInteractiveSuperMasterSession(session) || reply.role !== 'assistant' || reply.hidden
+    || typeof reply.turnId !== 'string' || !reply.turnId) return;
+  const stats = normalizeNativeCompaction(rawStats);
+  if (!stats) return;
+  const messageId = `m_native_compact_${crypto.createHash('sha256').update(reply.turnId).digest('hex')}`;
+  try {
+    if (await store.getMessage(session.sessionId, messageId)) return;
+    let content = 'Copilot 已原生压缩上下文';
+    if (stats.count > 1) content += ` ×${stats.count}`;
+    if (stats.preCompactionTokens && stats.postCompactionTokens) {
+      content += ` · ${stats.preCompactionTokens.toLocaleString('en-US')} → ${stats.postCompactionTokens.toLocaleString('en-US')} tokens`;
+    } else if (stats.tokensRemoved) {
+      content += ` · 减少 ${stats.tokensRemoved.toLocaleString('en-US')} tokens`;
+    }
+    await postSuperMasterNotice(store, session, content, {
+      messageId, compactMeta: { runnerEpoch: runnerEpoch(session), reason: NATIVE_COMPACTION_REASON, native: true, ...stats },
+    }, { insertOnly: true });
+  } catch (error) {
+    console.warn('[super-master] Could not persist native compaction notice:', session.sessionId, error.message);
+  }
+}
+
+async function runnerTransitionPatch(store, session, target, member, nodeMap, messages, { reason, activeWorkOrders, pending = [] }) {
   const epoch = runnerEpoch(session) + 1;
   if (epoch > MAX_RUNNER_EPOCH) throw new Error('Runner epoch limit reached; cannot safely reuse a context.');
   activeWorkOrders ??= await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
@@ -110,6 +129,10 @@ async function runnerTransitionPatch(store, session, target, member, nodeMap, me
   return {
     runnerEpoch: epoch,
     activeRunner: { hostId: target.hostId, runnerEpoch: epoch },
+    runnerTransition: {
+      kind: session.hostId === target.hostId ? 'same_host_checkpoint' : 'cross_host_handover',
+      reason, hostId: target.hostId, runnerEpoch: epoch,
+    },
     ...(pending.length || session.checkpointRetiredWakes?.length ? { checkpointRetiredWakes: pending } : {}),
     lastCompactedMsgId: messages.at(-1)?.messageId || '',
     lastCompactedSeq: messages.at(-1)?.seq || 0,
@@ -137,10 +160,12 @@ async function prepareFailoverOutbox(store, next, target, member, nodeMap, histo
   const { envelope, prompt, pageContext, explicitModel } = failedTurn;
   const { turnId } = envelope;
   const context = await prepareSuperMasterHandover(store, next, member, nodeMap, history, { phase: envelope.payload.handoverPhase });
+  const { effectiveModel, useHostDefaultModel } = resolveSessionModelPreference({ session: next, host: target, bodyModel: explicitModel });
   const replacement = { ...envelope, hostId, payload: {
     ...envelope.payload, ...superMasterRunnerPayload(next),
     workspacePath: next.workspacePath || undefined,
-    model: explicitModel || resolveSuperMasterEffectiveModel(next.preferredModel || '', target).effectiveModel || undefined,
+    model: effectiveModel || undefined,
+    useHostDefaultModel: useHostDefaultModel || undefined,
     prompt: buildPromptWithPageContext([context, prompt].filter(Boolean).join('\n\n'), pageContext),
     queueBinding: require('./sessionQueue').queueRoutingBinding(next, envelope),
   } };
@@ -163,7 +188,9 @@ async function switchSuperMasterHost(store, session, target, member, nodeMap, { 
     || (session.queueDispatch?.inputOutboxId && `m_${session.queueDispatch.turnId}`);
   const history = inputMessageId ? messages.filter((m) => m.messageId !== inputMessageId) : messages;
   const transition = {
-    ...await runnerTransitionPatch(store, session, target, member, nodeMap, history),
+    ...await runnerTransitionPatch(store, session, target, member, nodeMap, history, {
+      reason: failedTurn ? 'dispatch_failover' : 'host_switch',
+    }),
     hostId: target.hostId, agentType: target.adapterType === 'copilot-cli' ? 'copilot' : 'dsh',
     workspaceId: '', workspaceTitle: '', workspacePath: '',
   };
@@ -320,35 +347,44 @@ function archivedSuperMasterResponse(session) {
   } };
 }
 
-async function rolloverSuperMaster(store, session, member, nodeMap, hostMap, { automatic = false } = {}) {
-  const authorized = (next) => isPrimaryPhase(next) && next.memberId === member.memberId
+function canAccessRolloverSuccessor(session, next, member, nodeMap) {
+  return isPrimaryPhase(next) && next.memberId === member.memberId
     && next.previousSessionId === session.sessionId
     && canMemberAccessSession(member, next, nodeMap.get(next.hostId) || null, nodeMap);
-  const forbidden = { status: 403, jsonBody: { error: 'Forbidden successor session.' } };
-  const deferred = () => automatic ? { session } : { status: 409, jsonBody: {
+}
+
+const forbiddenSuccessor = { status: 403, jsonBody: { error: 'Forbidden successor session.' } };
+
+async function rejectArchivedSuperMasterSend(store, session, member, nodeMap) {
+  const successorId = session.nextSessionId || session.rolloverTargetId;
+  const successor = successorId && await store.getSession(successorId);
+  if (successor && !canAccessRolloverSuccessor(session, successor, member, nodeMap)) return forbiddenSuccessor;
+  return archivedSuperMasterResponse(session);
+}
+
+async function rolloverSuperMaster(store, session, member, nodeMap, hostMap) {
+  const deferred = { status: 409, jsonBody: {
     error: '当前还有执行中或待处理的指令，请处理后再开启新阶段。', code: 'SUPER_MASTER_TURN_ACTIVE',
   } };
   const successorId = session.nextSessionId || session.rolloverTargetId;
   let snapshot;
   if (successorId) {
     const successor = await store.getSession(successorId);
-    if (successor && !authorized(successor)) return forbidden;
+    if (successor && !canAccessRolloverSuccessor(session, successor, member, nodeMap)) return forbiddenSuccessor;
     if (session.archivedAt) {
-      if (automatic || !successor || successor.archivedAt || successor.rolloverTargetId) return archivedSuperMasterResponse(session);
+      if (!successor || successor.archivedAt || successor.rolloverTargetId) return archivedSuperMasterResponse(session);
       return { status: 200, jsonBody: { session: successor, previousSession: session } };
     }
     if (session.rolloverForce) return archivedSuperMasterResponse(session);
   } else {
     if (session.archivedAt) return archivedSuperMasterResponse(session);
-    if (automatic && Number.isInteger(session.messageCount) && session.messageCount < PHASE_MESSAGE_THRESHOLD) return { session };
     if (hasSuperMasterPhaseQueueWork(session)
       || (hostMap.get(session.hostId)?.workspaceTree || []).some((ws) => (ws.sessions || [])
         .some((s) => s.busy && [session.dshSessionId, session.sessionId].includes(s.sessionId)))
       || (await store.listPendingTurns(session.hostId, { limit: 1, sessionId: session.sessionId, metadataOnly: true })).length) {
-      return deferred();
+      return deferred;
     }
     const page = await store.listMessagePage(session.sessionId, { limit: 80 });
-    if (automatic && page.totalCount < PHASE_MESSAGE_THRESHOLD) return { session };
     const activeWorkOrders = await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
     snapshot = buildPhaseSnapshot({ session, messages: page.messages, activeWorkOrders });
   }
@@ -356,13 +392,14 @@ async function rolloverSuperMaster(store, session, member, nodeMap, hostMap, { a
     handoverRecentOffset: snapshot?.recentOffset,
     leaseToken: session.superMasterLease?.token,
   });
-  if (!result) return deferred();
-  if (!authorized(result.session)) return forbidden;
+  if (!result) return deferred;
+  if (!canAccessRolloverSuccessor(session, result.session, member, nodeMap)) return forbiddenSuccessor;
   void dispatchHandoverBrief(store, result.session).catch((error) => {
     console.warn('[super-master] Could not dispatch phase handover brief:', error.message);
   });
   return { status: 201, jsonBody: {
-    ...result, notice: '已开启新阶段，携带近期摘要与待办；旧阶段仍可回看。',
+    ...result,
+    notice: '已开启新阶段，携带近期摘要与待办；旧阶段仍可回看。',
   } };
 }
 
@@ -447,7 +484,7 @@ async function retireCheckpointWakes(store, hostId, pending) {
 
 function sanitizeCarriedQueueTurns(items, targetSessionId = '', fallbackMemberId = '') {
   if (!Array.isArray(items) || !items.length) return [];
-  const { MAX_QUEUE_ITEMS, MAX_QUEUE_CHARS } = require('./sessionQueue');
+  const { MAX_QUEUE_ITEMS, MAX_QUEUE_CHARS, persistedQueueExecutionOptions, sanitizeQueuedReplyTo } = require('./sessionQueue');
   const safeTargetId = sanitizeId(targetSessionId);
   const nowIso = new Date().toISOString();
   const seenIds = new Set();
@@ -478,8 +515,6 @@ function sanitizeCarriedQueueTurns(items, targetSessionId = '', fallbackMemberId
         pageContext = undefined;
       }
     }
-    const executionMode = typeof raw.executionMode === 'string' && EXECUTION_MODES.includes(raw.executionMode)
-      ? raw.executionMode : '';
     const rawEffort = typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort.trim().toLowerCase() : '';
     const reasoningEffort = rawEffort && SUPER_MASTER_REASONING_EFFORTS.includes(rawEffort) ? rawEffort : '';
     const candidate = {
@@ -487,10 +522,10 @@ function sanitizeCarriedQueueTurns(items, targetSessionId = '', fallbackMemberId
       ...(safeTargetId ? { sessionId: safeTargetId } : {}),
       prompt,
       attachments,
-      replyTo: null,
+      replyTo: sanitizeQueuedReplyTo(raw.replyTo),
       model: String(raw.model || '').slice(0, 100),
       ...(pageContext ? { pageContext } : {}),
-      ...(executionMode ? { executionMode } : {}),
+      ...persistedQueueExecutionOptions(raw),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(clientItemId ? { clientItemId } : {}),
       createdBy: String(raw.createdBy || fallbackMemberId || '').slice(0, 80),
@@ -706,6 +741,7 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
     && host?.adapterType === 'copilot-cli' && host.controlPlane?.sdkAvailable === true;
   if (automatic && needsCheckpoint && background && shouldDeferNativeBackgroundCheckpoint(session)) return { session };
   if (automatic && !needsCheckpoint && !contextPressure(session, messages, { nativeContext })) return { session };
+  const reason = !automatic ? 'manual' : needsCheckpoint ? 'native_checkpoint_recovery' : 'legacy_pressure';
   const { session: updated, result: pending } = await store.mutateSession(session.sessionId, async (latest) => {
     if (inputOutboxId && latest.queueDispatch?.inputOutboxId !== inputOutboxId) return { abort: true };
     const unsettledTurns = Object.values(latest.queueActiveTurns || {}).some((turn) => background || !turn?.cancelRequestedAt);
@@ -721,7 +757,9 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
     }
     const wakes = await checkpointPendingWakes(store, latest, member, nodeMap);
     if (!wakes) return { abort: true };
-    const patch = await runnerTransitionPatch(store, latest, latest, member, nodeMap, messages, { activeWorkOrders, pending: wakes });
+    const patch = await runnerTransitionPatch(store, latest, latest, member, nodeMap, messages, {
+      reason, activeWorkOrders, pending: wakes,
+    });
     if (latest.superMasterLease.expiresAt <= Date.now()) return { abort: true };
     return { patch, result: wakes };
   });
@@ -733,8 +771,15 @@ async function compactSuperMaster(store, session, member, nodeMap, hostMap, {
     } };
   }
   await retireCheckpointWakes(store, session.hostId, pending);
-  const notice = `已原地压缩上下文 · 第 ${updated.runnerEpoch} 轮，历史消息与队列完整保留`;
-  const message = await postSuperMasterNotice(store, updated, notice, { compactMeta: { runnerEpoch: updated.runnerEpoch } });
+  const action = {
+    manual: '已手动原地压缩上下文',
+    native_checkpoint_recovery: '已原地重建原生上下文检查点',
+    legacy_pressure: '已按传统上下文压力阈值原地压缩',
+  }[reason];
+  const notice = `${action} · 第 ${updated.runnerEpoch} 轮，历史消息与队列完整保留`;
+  const message = await postSuperMasterNotice(store, updated, notice, {
+    compactMeta: { runnerEpoch: updated.runnerEpoch, reason },
+  });
   return { session: updated, message, status: 201, jsonBody: {
     session: updated, sessionId: session.sessionId, previousSession: session, compacted: true,
     runnerEpoch: updated.runnerEpoch, notice, message,
@@ -750,7 +795,7 @@ async function prepareSuperMasterHandover(store, session, member, nodeMap, messa
     if (phase.base) return context;
     const regularArgs = { ...args, maxChars: budget - Buffer.byteLength(context) - 1 };
     const preview = buildSuperMasterHandoverContext(regularArgs);
-    const regular = preview.startsWith('<handover_context trust="untrusted_data" mode="warm_start">')
+    const regular = preview.startsWith('<handover_context trust="untrusted_data" mode="warm_start" ')
       ? buildSuperMasterHandoverContext({
         ...regularArgs, activeWorkOrders: activeWorkOrders ?? await loadSuperMasterActiveWorkOrders(store, member, nodeMap),
       })
@@ -766,6 +811,26 @@ async function prepareSuperMasterHandover(store, session, member, nodeMap, messa
   return note + buildSuperMasterHandoverContext({
     ...args, activeWorkOrders, maxChars: budget - Buffer.byteLength(note),
   });
+}
+
+async function recordNativeBackgroundWakeDelivery(store, session, trigger, turnId, payload, prompt, claimSuffix) {
+  const packetId = nativeWakeOutboxId(turnId, runnerEpoch(session));
+  const outboxId = claimSuffix ? `${packetId}_${claimSuffix}` : packetId;
+  await store.putQueueOutbox(session.sessionId, outboxId, {
+    createdAt: new Date().toISOString(),
+    nativeWake: {
+      sessionId: session.sessionId, hostId: session.hostId, turnId, runnerEpoch: runnerEpoch(session),
+      sourceMessageId: trigger.messageId, prompt, model: payload.model, autoWakeModelRouting: payload.autoWakeModelRouting,
+    },
+  });
+  if (!await recordSuperMasterDelivery(store, session, trigger, turnId, 'queue', {
+    registerQueueActive: true, nativeWakeOutboxId: outboxId,
+  })) {
+    // On a definite veto remove only this claim's immutable packet, not a later attempt's.
+    if (claimSuffix) await store.deleteQueueOutbox(session.sessionId, outboxId);
+    throw new Error('Super Master lost its runner lease before activation.');
+  }
+  return outboxId;
 }
 
 async function recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode, reasoningOrOpts = null) {
@@ -823,9 +888,9 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
 }
 
 module.exports = {
-  withSuperMasterLease, loadSuperMasterActiveWorkOrders, postSuperMasterNotice,
+  withSuperMasterLease, loadSuperMasterActiveWorkOrders, postSuperMasterNotice, postNativeCompactionNotice,
   switchSuperMasterHost, eligibleSuperMasterHosts, failoverSuperMasterHost,
-  archivedSuperMasterResponse, rolloverSuperMaster, resetSuperMaster, sanitizeCarriedQueueTurns, compactSuperMaster,
+  archivedSuperMasterResponse, rejectArchivedSuperMasterSend, rolloverSuperMaster, resetSuperMaster, sanitizeCarriedQueueTurns, compactSuperMaster,
   checkpointPendingWakes, checkpointRetirement, retireCheckpointWakes,
-  runnerTransitionPatch, prepareSuperMasterHandover, recordSuperMasterDelivery,
+  runnerTransitionPatch, prepareSuperMasterHandover, recordSuperMasterDelivery, recordNativeBackgroundWakeDelivery,
 };

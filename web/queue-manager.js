@@ -138,12 +138,54 @@
     return list;
   }
 
-  function summarizeQueuedTurn(item) {
-    if (!item) return '';
-    const quote = item.replyTo ? `↩ ${item.replyTo.senderName || '引用消息'} · ` : '';
-    const text = (item.prompt || '').replace(/\s+/g, ' ').trim();
-    const attachments = item.attachments?.length || 0;
-    return `${quote}${text}${attachments ? `${text ? ' · ' : ''}（${attachments} 个附件）` : ''}`;
+  function compactQuoteExcerpt(value) {
+    if (typeof value !== 'string') return '';
+    const text = value.slice(0, 4096)
+      .replace(/^[ \t]*(?:`{3,}|~{3,}).*$/gm, '')
+      .replace(/^[ \t]*(?:>[ \t]*)+/gm, '')
+      .replace(/^[ \t]*(?:#{1,6}|[-*+]|\d+[.)])[ \t]+/gm, '')
+      .replace(/!?\[([^\]\r\n]*)\]\([^\s)]*(?:\([^)]*\)[^\s)]*)?\)/g, '$1')
+      .replace(/<\/?[a-z][^<>]*>/gi, ' ')
+      .replace(/(`+|\*{1,3}|_{1,3}|~~)(\S(?:.*?\S)?)\1/g, '$2')
+      .replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim();
+    return text.length > 200 ? `${text.slice(0, 199).replace(/[\uD800-\uDBFF]$/, '')}…` : text;
+  }
+
+  function summarizeQueuedTurn(item, resolveMessage) {
+    const reply = item?.replyTo;
+    let quote = null;
+    if (reply) {
+      const messageId = typeof reply.messageId === 'string' ? reply.messageId.trim() : '';
+      const storedExcerpt = [reply.excerpt, reply.preview, reply.snippet].map(compactQuoteExcerpt).find(Boolean);
+      const original = messageId && (!storedExcerpt || !reply.senderName) ? resolveMessage?.(messageId) : null;
+      const sender = reply.senderName || original?.senderName || '引用消息';
+      const excerpt = storedExcerpt || compactQuoteExcerpt(original?.snippet);
+      quote = { messageId, text: `↩ ${sender}${excerpt ? `：${excerpt}` : ''}` };
+    }
+    const prompt = (item?.prompt || '').replace(/\s+/g, ' ').trim();
+    const count = item?.attachments?.length || 0;
+    const text = [prompt, count ? `（${count} 个附件）` : ''].filter(Boolean).join(' · ');
+    return { quote, text, editAttachments: count ? `${count} 个附件（保持不变）` : '' };
+  }
+
+  function renderQuote(content, quote, jumpToMessage) {
+    const existing = content.querySelector('.queue-item-quote');
+    if (!quote) {
+      existing?.remove();
+      return;
+    }
+    if (existing?.title === quote.text && (existing.dataset.messageId || '') === quote.messageId) return;
+    const chip = content.ownerDocument.createElement(quote.messageId ? 'button' : 'span');
+    chip.className = 'queue-item-quote';
+    chip.textContent = chip.title = quote.text;
+    if (quote.messageId) {
+      chip.type = 'button';
+      chip.dataset.messageId = quote.messageId;
+      chip.setAttribute('aria-label', `定位原消息：${quote.text}`);
+      chip.addEventListener('click', () => jumpToMessage(quote.messageId));
+    }
+    if (existing) existing.replaceWith(chip);
+    else content.prepend(chip);
   }
 
   return {
@@ -152,7 +194,9 @@
     isQueueEditing,
     isQueueSnapshot,
     createServerQueue,
+    compactQuoteExcerpt,
     summarizeQueuedTurn,
+    renderQuote,
     formatQueuePausedReason,
     upsertTurnErrorMessage,
   };

@@ -13,10 +13,9 @@ const {
 
 const SUPER_MASTER_COMPACT_MESSAGES = 40;
 const SUPER_MASTER_COMPACT_BYTES = 80 * 1024;
-const NATIVE_CONTEXT_MAX_MESSAGES = 1000;
-const NATIVE_CONTEXT_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_RUNNER_EPOCH = 2147483647;
 const NATIVE_CONTEXT_BOOTSTRAP_GRACE_MS = 120_000;
+const VERIFIER_COOLDOWN_MS = 10 * 60_000;
 
 function runnerEpoch(session) {
   const value = Number(session.runnerEpoch);
@@ -131,10 +130,9 @@ function buildCompactCheckpoint({ session, messages, activeWorkOrders = [] }) {
 }
 
 function contextPressure(session, messages, { nativeContext = false } = {}) {
-  const maxMessages = nativeContext ? NATIVE_CONTEXT_MAX_MESSAGES : SUPER_MASTER_COMPACT_MESSAGES;
-  const maxBytes = nativeContext ? NATIVE_CONTEXT_MAX_BYTES : SUPER_MASTER_COMPACT_BYTES;
-  if ((Number(session.contextMessages) || 0) - (Number(session.lastCompactedContextMessages) || 0) >= maxMessages
-    || (Number(session.contextBytes) || 0) - (Number(session.lastCompactedContextBytes) || 0) >= maxBytes) return true;
+  if (nativeContext) return false;
+  if ((Number(session.contextMessages) || 0) - (Number(session.lastCompactedContextMessages) || 0) >= SUPER_MASTER_COMPACT_MESSAGES
+    || (Number(session.contextBytes) || 0) - (Number(session.lastCompactedContextBytes) || 0) >= SUPER_MASTER_COMPACT_BYTES) return true;
   const index = messages.findIndex((m) => m.messageId === session.lastCompactedMsgId);
   const fresh = index >= 0 ? messages.slice(index + 1)
     : messages.filter((m) => !session.lastCompactedSeq || m.seq > session.lastCompactedSeq);
@@ -146,19 +144,23 @@ function contextPressure(session, messages, { nativeContext = false } = {}) {
     bytes += Buffer.byteLength(text);
     if (message.role === 'user' || message.role === 'assistant') count += 1;
   }
-  return count >= maxMessages || bytes >= maxBytes;
+  return count >= SUPER_MASTER_COMPACT_MESSAGES || bytes >= SUPER_MASTER_COMPACT_BYTES;
+}
+
+function isSuperMasterHostCapable(host, { requireConfirmedSdk = false } = {}) {
+  const unhealthy = ['unhealthy', 'failed', 'offline', 'unreachable', 'error'];
+  if (host?.adapterType !== 'copilot-cli' || !isHostExecutionHealthy(host, { requireSdk: true })
+    || unhealthy.includes(host.health) || unhealthy.includes(host.status)) return false;
+  const { sdkAvailable, readonlyCapable } = resolveReadonlyCapability(host);
+  // Legacy interactive hosts can omit telemetry; scoped reroutes must confirm it.
+  return requireConfirmedSdk ? sdkAvailable === true && readonlyCapable === true
+    : sdkAvailable !== false && readonlyCapable !== false;
 }
 
 function selectSuperMasterHost(hosts, excludedIds = []) {
   const excluded = new Set(excludedIds);
   const byLoad = createHostLoadComparator(hosts.filter((host) => host.online === true));
-  return hosts.filter((host) => !excluded.has(host.hostId) && host.online === true
-    && host.adapterType === 'copilot-cli'
-    && isHostExecutionHealthy(host, { requireSdk: true })
-    && !['unhealthy', 'failed', 'offline', 'unreachable', 'error'].includes(host.health)
-    && !['offline', 'unhealthy', 'failed', 'unreachable', 'error'].includes(host.status)
-    && resolveReadonlyCapability(host).readonlyCapable !== false
-    && resolveReadonlyCapability(host).sdkAvailable !== false)
+  return hosts.filter((host) => !excluded.has(host.hostId) && host.online === true && isSuperMasterHostCapable(host))
     .sort((a, b) => byLoad(a, b) || a.hostId.localeCompare(b.hostId))[0] || null;
 }
 
@@ -779,7 +781,7 @@ function normalizeControlPlaneTelemetry(raw) {
   return Object.keys(telemetry).length > 0 ? telemetry : null;
 }
 
-function resolveReadonlyCapability(host, failure = null, { explicitOnly = false } = {}) {
+function resolveReadonlyCapability(host, failure = null, { explicitOnly = false, nowMs = Date.now() } = {}) {
   const signals = [host, host.capabilities || {}, host.controlPlane || {}];
   const flag = (key) => signals.some((s) => s[key] === false) ? false
     : signals.some((s) => s[key] === true) ? true : null;
@@ -796,16 +798,29 @@ function resolveReadonlyCapability(host, failure = null, { explicitOnly = false 
     if (failure.sdkAvailable === false) sdkAvailable = false;
     readonlyCapable = false;
   }
-  if ((!explicitOnly && failure?.verifierNoVerdictAt) || flag('readonly') === false
+  if (flag('readonly') === false
     || (host.adapterType === 'copilot-cli' && sdkAvailable === false)
     || (host.adapterType === 'dsh' && (scopedTools === false || (!explicitOnly && scopedTools !== true)))) readonlyCapable = false;
   else if (readonlyCapable === null && (host.adapterType === 'copilot-cli' ? sdkAvailable === true : scopedTools === true)) {
     readonlyCapable = true;
   }
-  return { sdkAvailable, readonlyCapable };
+  const restartedAfter = (at) => Date.parse(host.startedAt || '') > Date.parse(at)
+    && readonlyCapable === true && isHostExecutionHealthy(host, { requireSdk: true })
+    && (host.adapterType !== 'copilot-cli' || sdkAvailable === true)
+    && host.controlPlane?.probes?.spawnPipe?.ok !== false;
+  const afterLastVerdict = (at) => at && !(Date.parse(failure.verifierVerdictAt) >= Date.parse(at));
+  const noVerdictMs = Date.parse(failure?.verifierNoVerdictAt);
+  return {
+    sdkAvailable, readonlyCapable,
+    ...(!explicitOnly && afterLastVerdict(failure?.verifierAuthFailedAt) && !restartedAfter(failure.verifierAuthFailedAt)
+      ? { verifierAuthFailed: true } : {}),
+    ...(!explicitOnly && noVerdictMs <= nowMs && noVerdictMs > nowMs - VERIFIER_COOLDOWN_MS
+      && afterLastVerdict(failure.verifierNoVerdictAt) && !restartedAfter(failure.verifierNoVerdictAt)
+      ? { verifierNoVerdictAt: failure.verifierNoVerdictAt } : {}),
+  };
 }
 
-function compactDirectoryQueue(directory, queuePriorities, overBudget) {
+function compactDirectoryQueue(directory, queuePriorities, overBudget, totalCount) {
   const active = directory.activeWorkOrders;
   const delegated = directory.delegatedWorkOrders;
   const candidates = active.filter((order) => queuePriorities.has(order.workOrderId));
@@ -831,6 +846,8 @@ function compactDirectoryQueue(directory, queuePriorities, overBudget) {
   };
   directory.queuedWorkOrdersCompacted = true;
   directory.queuedBlockedSummary = summary;
+  directory.activeWorkOrdersTruncated = true;
+  directory.activeWorkOrdersTotalCount = totalCount;
   const rollUp = (count) => {
     const keep = ({ workOrderId }) => (evictionIndex.get(workOrderId) ?? Infinity) >= count;
     directory.activeWorkOrders = active.filter(keep);
@@ -847,15 +864,87 @@ function compactDirectoryQueue(directory, queuePriorities, overBudget) {
     else high = mid;
   }
   rollUp(low);
+  if (!overBudget()) return true;
+  directory.activeWorkOrders = active;
+  directory.delegatedWorkOrders = delegated;
+  delete directory.queuedWorkOrdersCompacted;
+  delete directory.queuedBlockedSummary;
+  delete directory.activeWorkOrdersTruncated;
+  delete directory.activeWorkOrdersTotalCount;
+  return false;
 }
 
-function compactSuperMasterDirectory(directory, terminalStatuses, queuePriorities = new Map()) {
+function directoryWorkOrderPriority({ status, verificationStatus, needsHumanDecision }) {
+  const is = (...states) => states.includes(status) || states.includes(verificationStatus);
+  if (needsHumanDecision) return 0;
+  if (is('verifying', 'preparing')) return 1;
+  if (is('pending_verification')) return 2;
+  if (status === 'running') return 3;
+  if (status === 'queued_blocked') return 4;
+  return 5;
+}
+
+function shareIdenticalDirectoryWorkspaces(agents) {
+  const workspaceHosts = new Map();
+  for (const agent of agents) {
+    if (!agent.workspaces.length) continue;
+    const key = JSON.stringify(agent.workspaces);
+    if (workspaceHosts.has(key)) {
+      agent.workspacesFromHostId = workspaceHosts.get(key);
+      agent.workspaces = [];
+    } else {
+      workspaceHosts.set(key, agent.hostId);
+    }
+  }
+}
+
+function capDirectoryWorkOrders(directory, overBudget, totalCount, { trySmallerHostCards = false } = {}) {
+  const { activeWorkOrders: active, delegatedWorkOrders: delegated, pendingVerifications: pending } = directory;
+  if (!active.length) return false;
+  const keepOrder = active.map((order, index) => ({ index, priority: directoryWorkOrderPriority(order) }))
+    .sort((a, b) => a.priority - b.priority || a.index - b.index);
+  directory.activeWorkOrdersTruncated = true;
+  directory.activeWorkOrdersTotalCount = totalCount;
+  const retain = (count) => {
+    const kept = new Set(keepOrder.slice(0, count).map(({ index }) => index));
+    const indexes = new Map();
+    directory.activeWorkOrders = active.filter((order, index) => {
+      if (!kept.has(index)) return false;
+      indexes.set(order.workOrderId, indexes.size);
+      return true;
+    });
+    directory.delegatedWorkOrders = delegated.filter(({ index }) => kept.has(index))
+      .map(({ index }) => ({ index: indexes.get(active[index].workOrderId) }));
+    directory.pendingVerifications = pending.filter(({ workOrderId }) => indexes.has(workOrderId));
+  };
+  let low = trySmallerHostCards ? 1 : 0;
+  retain(low);
+  if (overBudget()) {
+    if (trySmallerHostCards) {
+      Object.assign(directory, { activeWorkOrders: active, delegatedWorkOrders: delegated, pendingVerifications: pending });
+      delete directory.activeWorkOrdersTruncated;
+      delete directory.activeWorkOrdersTotalCount;
+    }
+    return false;
+  }
+  // Keep the largest priority prefix that fits, without changing ledger order or leaving dangling indexes.
+  let high = active.length - 1;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    retain(mid);
+    if (overBudget()) high = mid - 1;
+    else low = mid;
+  }
+  retain(low);
+  return true;
+}
+
+function compactSuperMasterDirectory(directory, queuePriorities = new Map()) {
+  const totalCount = directory.activeWorkOrders.length;
   const overBudget = () => !isWithinSuperMasterToolBudget(directory);
   const pick = (value, keys) => Object.fromEntries(keys.filter((key) => value[key] !== undefined)
     .map((key) => [key, value[key]]));
-  const terminal = (order) => terminalStatuses.has(String(order.status).toLowerCase())
-    && !['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus);
-  if (queuePriorities.size && overBudget()) compactDirectoryQueue(directory, queuePriorities, overBudget);
+  if (queuePriorities.size && overBudget() && compactDirectoryQueue(directory, queuePriorities, overBudget, totalCount)) return true;
   if (overBudget()) {
     for (const agent of directory.agents) {
       if (agent.models.length) {
@@ -870,14 +959,6 @@ function compactSuperMasterDirectory(directory, terminalStatuses, queuePrioritie
       if (workspaces.length < agent.workspaces.length) directory.nonGitWorkspacesTruncated = true;
       agent.workspaces = workspaces;
     }
-  }
-  for (const limit of [5, 0]) {
-    if (!overBudget()) break;
-    let kept = 0;
-    directory.activeWorkOrders = directory.activeWorkOrders.filter((order) => !terminal(order) || kept++ < limit);
-    const ids = new Set(directory.activeWorkOrders.map((order) => order.workOrderId));
-    directory.delegatedWorkOrders = directory.delegatedWorkOrders.filter((order) => ids.has(order.workOrderId));
-    directory.workOrderHistoryTruncated = true;
   }
   if (overBudget()) delete directory.anomalies24h;
   if (overBudget()) {
@@ -907,8 +988,7 @@ function compactSuperMasterDirectory(directory, terminalStatuses, queuePrioritie
     directory.scheduledTaskPreviewsTruncated = true;
   }
   if (overBudget()) {
-    directory.groups = directory.groups.filter((group) => group.activeWorkOrderCount > 0
-      || directory.activeWorkOrders.some((order) => order.roomId === group.sessionId && !terminal(order)));
+    directory.groups = directory.groups.filter((group) => group.activeWorkOrderCount > 0);
     directory.scheduledTasks = [];
     directory.referenceableSessions = [];
   }
@@ -920,7 +1000,8 @@ function compactSuperMasterDirectory(directory, terminalStatuses, queuePrioritie
       return {
         ...pick(agent, ['hostId', 'displayName', 'online', 'adapterType', 'version', 'recommendedVersion',
           'updateAvailable', 'sdkAvailable', 'readonlyCapable', 'busy', 'activeTurnsCount',
-          'queuedTurnsCount', 'machineGroupId', 'loadSummary', 'roles', 'mutedDefects']),
+          'queuedTurnsCount', 'machineGroupId', 'loadSummary', 'resourcePressure', 'roles', 'mutedDefects']),
+        ...(agent.updateAvailableSince ? pick(agent, ['updateAvailableSince', 'updateLagHours', 'updateStale']) : {}),
         displayName: Array.from(agent.displayName || agent.hostId).slice(0, 60).join(''),
         controlPlane,
         workspaces: agent.workspaces.map(({ workspaceId, git }) => ({
@@ -949,7 +1030,7 @@ function compactSuperMasterDirectory(directory, terminalStatuses, queuePrioritie
   }
   if (overBudget()) {
     directory.activeWorkOrders = directory.activeWorkOrders.map((order) => pick(order, [
-      'workOrderId', 'roomId', 'title', 'status', 'targetHostId', 'targetHostIds', 'verificationStatus',
+      'workOrderId', 'roomId', 'title', 'status', 'targetHostId', 'targetHostIds', 'verificationStatus', 'needsHumanDecision',
     ]));
   }
   if (overBudget()) {
@@ -962,19 +1043,7 @@ function compactSuperMasterDirectory(directory, terminalStatuses, queuePrioritie
     }
     directory.delegatedWorkOrders = directory.delegatedWorkOrders.map((order) => pick(order, ['workOrderId']));
   }
-  if (overBudget()) {
-    const workspaceHosts = new Map();
-    for (const agent of directory.agents) {
-      if (!agent.workspaces.length) continue;
-      const key = JSON.stringify(agent.workspaces);
-      if (workspaceHosts.has(key)) {
-        agent.workspacesFromHostId = workspaceHosts.get(key);
-        agent.workspaces = [];
-      } else {
-        workspaceHosts.set(key, agent.hostId);
-      }
-    }
-  }
+  if (overBudget()) shareIdenticalDirectoryWorkspaces(directory.agents);
   if (overBudget()) {
     const indexes = new Map(directory.activeWorkOrders.map((order, index) => [order.workOrderId, index]));
     directory.delegatedWorkOrders = directory.delegatedWorkOrders.map(({ workOrderId }) => ({ index: indexes.get(workOrderId) }));
@@ -985,28 +1054,63 @@ function compactSuperMasterDirectory(directory, terminalStatuses, queuePrioritie
     }
     directory.workOrderTargetsTruncated = true;
   }
-  return !overBudget();
+  if (!overBudget()) return true;
+
+  directory.directoryTelemetryCompacted = true;
+  directory.serverTasks = directory.serverTasks?.map((task) => pick(task, ['taskId', 'enabled', 'lastSuccessAt', 'lastFailureCode']));
+  for (const agent of directory.agents) {
+    delete agent.loadSummary;
+    const plane = agent.controlPlane;
+    if (plane.probes) {
+      plane.probes = Object.fromEntries(Object.entries(plane.probes)
+        .filter(([, probe]) => typeof probe?.ok === 'boolean').map(([key, { ok }]) => [key, { ok }]));
+    }
+    if (plane.toolchains) {
+      plane.toolchains = Object.fromEntries(Object.entries(plane.toolchains)
+        .map(([key, value]) => [key, Boolean(value) && value !== 'unauth' && value !== 'installed']));
+    }
+  }
+  if (!overBudget() || capDirectoryWorkOrders(directory, overBudget, totalCount, { trySmallerHostCards: true })) return true;
+
+  const byHost = new Map(directory.agents.map((agent) => [agent.hostId, agent]));
+  directory.agents = directory.agents.map((agent) => {
+    const workspaces = byHost.get(agent.workspacesFromHostId)?.workspaces ?? agent.workspaces;
+    return {
+      ...pick(agent, ['hostId', 'online', 'adapterType', 'machineGroupId', 'busy', 'activeTurnsCount', 'queuedTurnsCount',
+        'sdkAvailable', 'readonlyCapable', 'roles']),
+      controlPlane: pick(agent.controlPlane, ['canCreatePr', 'toolchains']),
+      workspaces: workspaces.map(({ workspaceId, git }) => ({
+        workspaceId, git: pick(git, ['repo', 'pushHealth', 'canGitPush', 'canCreatePr']),
+      })),
+    };
+  });
+  shareIdenticalDirectoryWorkspaces(directory.agents);
+  directory.groups = [];
+  for (const key of ['hubControlPlane', 'policy', 'activeGuardCount', 'serverTasks']) delete directory[key];
+  return !overBudget() || capDirectoryWorkOrders(directory, overBudget, totalCount);
 }
 
-async function loadReadonlyCapabilityFailures(store, memberId, sessions = null, { includeVerifierFailures = false } = {}) {
+async function loadReadonlyCapabilityFailures(store, memberId, sessions = null, { includeVerifierFailures = false, nowMs = Date.now() } = {}) {
   const [history, runs] = await Promise.all([
     sessions || store.listSessionsForMember(memberId),
     store.listSuperMasterRuns('', 100),
   ]);
   const failures = new Map();
-  const cutoff = Date.now() - 24 * 60 * 60000;
-  const record = (hostId, text, at, verifierOnly = false) => {
+  const cutoff = nowMs - 24 * 60 * 60000;
+  const recordVerifierEvent = (hostId, key, at, since) => {
+    const time = Date.parse(at);
+    if (!(time > since && time <= nowMs)) return;
+    const previous = failures.get(hostId) || {};
+    if (!(Date.parse(previous[key]) >= time)) failures.set(hostId, { ...previous, [key]: at });
+  };
+  const record = (hostId, text, at) => {
     if (Date.parse(at || '') < cutoff || !Number.isFinite(Date.parse(at || ''))) return;
     const sdkMissing = /Restricted tool modes require @github\/copilot-sdk/i.test(text || '');
     const unscoped = /Restricted modes require DSH scoped tools\.restrict\/guard\/presentAs support/i.test(text || '');
     const previous = failures.get(hostId) || {};
-    if (verifierOnly) {
-      if (!(Date.parse(previous.verifierNoVerdictAt) >= Date.parse(at))) {
-        failures.set(hostId, { ...previous, verifierNoVerdictAt: at });
-      }
-    } else if ((sdkMissing || unscoped) && !(Date.parse(previous.at) >= Date.parse(at))) {
-      failures.set(hostId, { at, ...(sdkMissing ? { sdkAvailable: false } : {}),
-        ...(previous.verifierNoVerdictAt ? { verifierNoVerdictAt: previous.verifierNoVerdictAt } : {}) });
+    if ((sdkMissing || unscoped) && !(Date.parse(previous.at) >= Date.parse(at))) {
+      const { sdkAvailable, ...other } = previous;
+      failures.set(hostId, { ...other, at, ...(sdkMissing ? { sdkAvailable: false } : {}) });
     }
   };
   for (const run of runs) {
@@ -1018,14 +1122,19 @@ async function loadReadonlyCapabilityFailures(store, memberId, sessions = null, 
   const recent = history.filter((s) => s.memberId === memberId && s.sessionRole === 'super_master_verifier'
     && Date.parse(s.updatedAt || '') >= cutoff);
   if (includeVerifierFailures) {
-    for (const session of recent) record(session.hostId, '', session.verifierNoVerdictAt, true);
+    for (const session of recent) {
+      recordVerifierEvent(session.hostId, 'verifierVerdictAt', session.verifierVerdictAt, cutoff);
+      if (!session.verifierSubmissionRejected) {
+        recordVerifierEvent(session.hostId, 'verifierNoVerdictAt', session.verifierNoVerdictAt, nowMs - VERIFIER_COOLDOWN_MS);
+      }
+    }
   }
   await Promise.all(recent.slice(0, 30).map(async (session) => {
     const messages = await store.listMessages(session.sessionId, 5);
     for (const message of messages) {
       if (message.status === 'failed') record(session.hostId, message.content, message.createdAt);
-      if (includeVerifierFailures && !session.verifierNoVerdictAt && session.agentType === 'copilot-cli'
-        && session.verificationRunId && message.turnId === `t_${session.verificationRunId}`
+      if (includeVerifierFailures && session.agentType === 'copilot-cli'
+        && session.verificationRunId && message.turnId === sanitizeId(`t_${session.verificationRunId}`)
         && message.status === 'failed'
         && ['assistant', 'system'].includes(message.role)) {
         const text = String(message.content || '').trim();
@@ -1033,8 +1142,9 @@ async function loadReadonlyCapabilityFailures(store, memberId, sessions = null, 
         const warning = message.role === 'system'
           ? /^⚠️?[ \t]+([\s\S]*)$/u.exec(text.split(/\r?\n\r?\n---\r?\n(?=⚠)/u).at(-1)) : null;
         const diagnostic = warning ? warning[1].replace(/（已保留失败前最后进展，可断点续跑）$/u, '') : text;
-        if (englishAuthFailure.test(diagnostic) || (warning && /^Copilot CLI 尚未登录认证（/u.test(diagnostic))) {
-          record(session.hostId, '', message.createdAt, true);
+        if (message.authRequired?.kind === 'copilot' || englishAuthFailure.test(diagnostic)
+          || (warning && /^Copilot CLI 尚未登录认证（/u.test(diagnostic))) {
+          recordVerifierEvent(session.hostId, 'verifierAuthFailedAt', message.createdAt, cutoff);
         }
       }
     }
@@ -1132,11 +1242,12 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
   const lines = [
     '[Super Master 总助手行为约束]',
     '你是用户的全局总助手（Super Master），负责全局发现、跨来源只读汇总、派活编排与证据验收，不替代既有项目群或单 Agent 的独立执行。',
-    '1. 先查目录再行动：优先调用 get_global_directory 获取实时目录（在线 Agent 能力名片、controlPlane/toolchains、MCP/WorkIQ 登录态、已有 Group、定时任务产物与待验收索引）；如有 workspacesFromHostId，读取该卡片的同等工作区清单。delegatedWorkOrders 中的 index 指向 activeWorkOrders 中从 0 开始的位置。需要完整工单详情时调用 get_task_status。优先复用足够新的定时简报或群结论并标注时间戳。',
+    '1. 先用 get_global_directory 查宿主能力、MCP/WorkIQ、群、定时产物和待验收索引。workspacesFromHostId 引用同等工作区；delegatedWorkOrders.index 是 activeWorkOrders 的零基下标。用 get_task_status 查完整台账（目录可能标记 activeWorkOrdersTruncated）或详情。优先复用近期简报或群结论并注明时间。',
     '- 对已登记 GitHub 工作区的 PR 列表与当前 head SHA 检查摘要，先调用 list_repo_pull_requests（无需派单或额外模型调用）。仅需列表时关闭 includeChecks；unknown 或 unavailable 不代表无 PR 或 CI 通过。缺少 GitHub 读取权限时，再使用具备授权的宿主做只读查证。',
+    '- GitHub 登录与令牌刷新（仅 Owner）：先用 get_github_auth_status 读脱敏心跳，不派单、不读凭据。用 hostId/profileId 过滤；仅需状态时关闭 includeEvents。',
     `2. 1 对 N 只读询问（ask_agents）：仅向在线且具备只读能力的节点发起，禁止写入、发消息或扩权。简单查询最多前台等待 25 秒；多步骤只读查证用 waitMode=background 和明确的 projectRepo/workspaceId。执行截止独立（默认 ${DEFAULT_ASYNC_ASK_TIMEOUT_MS / 1000} 秒，最高 ${MAX_ASYNC_ASK_TIMEOUT_MS / 1000} 秒）。先交还已有结果，不阻塞下一轮；仅 waitOutcome=handoff_confirmed 才说明有来源已提交执行，逐项说明未知或未返回的原因。用同一批 receiptRunId 回查，不重新派发、不在本轮持续轮询。等待超时不证明执行停止，缺乏证据不等于无异常。`,
     '3. 直派解耦与能力优先路由：dispatch_task 默认省略 roomId，仅用户明确指定项目群时才传；严禁跨项目/敏感域转发私密正文。先核查 controlPlane.toolchains（node/git/python/gh/az）、git.pushHealth 和同仓 PR 能力：capability-first routing — toolchains readiness, pushHealth and verified delivery history in the same repository take priority over idleness; prefer parallel isolated worktrees on one capable node to an idle node with an incomplete environment。不得派写单到 pushHealth=blocked 节点。',
-    '   二层：新建同仓实现/重构直派用 projectRepo + candidateHostIds（只列满足 Playwright/MCP 等任务要求的节点），Hub 按 fresh loadSummary、queuedTurnsCount/activeTurnsCount 与 machineGroupId 分流；未知不算空闲，单机错峰。明确指定宿主/工作区或续跑时用 targetHostId；未推送断点保留本机须记录理由，不绕门禁。',
+    '   二层：新建同仓实现/重构直派用 projectRepo + candidateHostIds（只列满足 Playwright/MCP 等任务要求的节点），Hub 优先避开 fresh resourcePressure 非 none 的节点，再按负载与 machineGroupId 分流；未知不算空闲。明确指定宿主/工作区、自愈或续跑时用 targetHostId；未推送断点保留本机须记录理由，不绕门禁。',
     'Single repo: dispatch_task once with the goal and its criteria, not delivery boilerplate. Prefer Copilot among equally qualified hosts unless specified. Use get_task_status and append_task on that order. For hub_unified_premerge, Hub handles review, rework and merge; never dispatch another Critic or merge. Split only across repos, dependencies (dependsOn or followupOf) or independent parallel goals (independentTask=true).',
     '4. 事实汇报与独立判断：汇报进度按可核验产物区分「开发中 / 已提 PR / 已合并 / 已部署 / 宿主已更新」。面对质疑时按证据独立判断——推理仍成立则说明依据并坚持，不确定则查证，错了则直接指出并修正。',
     '5. 进度节奏与低上下文可读性：复杂多步任务先用 1 句说明计划，长耗时工具链中在关键里程碑或约每 60 秒给 1 句简报，纯等待无变化时跳过。对外回复面向未看过工具调用的低上下文读者：区分内部排障记录与对外结论，首句给结论，不堆砌未请求的工单 ID、长串 SHA 或内部缩写。',
@@ -1597,6 +1708,7 @@ module.exports = {
   unfinishedSuperMasterMessages,
   buildSuperMasterHandoverContext,
   buildSuperMasterRolloverSummary,
+  isSuperMasterHostCapable,
   selectSuperMasterHost,
   LOSSLESS_INTERNAL_REFACTOR_POLICY,
   readInternalDesignReview,

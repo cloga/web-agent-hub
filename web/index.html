@@ -5,12 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#F6F7F9" id="meta-theme-color" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <title>Web Agent Hub</title>
+    <title>Manifest</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/live-stream-timeline.css" />
     <link rel="stylesheet" href="/pr-metrics.css" />
     <link rel="stylesheet" href="/tool-telemetry.css" />
+    <link rel="stylesheet" href="/projects.css" />
   </head>
   <body>
     <div id="boot-view" class="boot-view" role="status" aria-live="polite">
@@ -71,7 +72,8 @@
             </div>
           </div>
         </div>
-        <h1>家庭 AI 助手</h1>
+        <h1 id="login-brand-title">妄想成真</h1>
+        <p id="login-brand-subtitle" class="login-subtitle">画饼输入，现实输出</p>
 
         <div id="invite-panel" class="auth-stack hidden">
           <p id="invite-subtitle" class="login-subtitle">正在核验邀请二维码…</p>
@@ -267,7 +269,7 @@
         <div class="sidebar-header">
           <div class="sidebar-brand">
             <span class="brand-dot" aria-hidden="true"></span>
-            <span id="brand-title">Agent Hub</span>
+            <span id="brand-title">妄想成真</span>
           </div>
           <div class="sidebar-header-actions">
             <button
@@ -346,6 +348,7 @@
             <div class="topbar-title-wrap">
               <div class="chat-title-row">
                 <h2 id="chat-title" class="chat-title">新对话</h2>
+                <span id="chat-role-badge" class="chat-role-badge hidden"></span>
                 <span id="embed-repo-badge" class="embed-repo-badge embed-only"></span>
                 <button id="room-rename-btn" type="button" class="title-edit-btn hidden" title="重命名 Group Chat" aria-label="重命名 Group Chat">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -390,6 +393,22 @@
               </svg>
               <span class="topbar-btn-label">配置</span>
               <span id="sm-policy-badge" class="sm-topbar-badge hidden">0</span>
+            </button>
+            <button id="project-inbox-btn" type="button" class="topbar-icon-btn hidden" aria-label="项目决策收件箱">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
+              </svg>
+              <span id="project-inbox-badge" class="sm-topbar-badge hidden">0</span>
+            </button>
+            <button id="project-memory-btn" type="button" class="topbar-icon-btn hidden" aria-label="项目记忆">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 3v18m4-13h4m-4 4h4"/>
+              </svg>
+            </button>
+            <button id="project-settings-btn" type="button" class="topbar-icon-btn hidden" aria-label="项目设置与宿主机">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="currentColor"/><circle cx="15" cy="17" r="2" fill="currentColor"/>
+              </svg>
             </button>
             <button id="room-members-btn" type="button" class="topbar-icon-btn hidden" title="管理 Group Chat 成员与接力上限" aria-label="管理群成员">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -642,6 +661,17 @@
                         </span>
                       </button>
                       </div>
+                      <div id="copilot-quota-group" class="composer-menu-group copilot-quota-group hidden" role="group" aria-labelledby="copilot-quota-heading">
+                        <div class="copilot-quota-header">
+                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                            <circle class="copilot-quota-track" cx="12" cy="12" r="8" pathLength="100"/>
+                            <circle class="copilot-quota-arc" cx="12" cy="12" r="8" pathLength="100" stroke-dasharray="0 100" transform="rotate(-90 12 12)"/>
+                            <text class="copilot-quota-unlimited" x="12" y="12" text-anchor="middle" dominant-baseline="central">∞</text>
+                          </svg>
+                          <span id="copilot-quota-heading">Copilot 配额 · 宿主默认账号</span>
+                        </div>
+                        <div class="copilot-quota-details"></div>
+                      </div>
                     </div>
                   </div>
                   <select id="model-select" class="composer-ghost-select composer-model-select hidden" aria-label="当前 Agent 模型"></select>
@@ -756,6 +786,26 @@
               <option value="playful">童趣（暖色亲子风）</option>
             </select>
           </div>
+          <section id="branding-settings" class="modal-section hidden" aria-labelledby="branding-settings-title">
+            <h4 id="branding-settings-title" data-branding-copy="brandingSettings">品牌与角色命名</h4>
+            <p class="settings-hint" data-branding-copy="brandingHint"></p>
+            <form>
+              <fieldset aria-labelledby="branding-settings-title">
+                <div class="branding-fields"></div>
+                <div class="branding-actions">
+                  <button type="submit" class="btn-primary" data-branding-copy="brandingSave">保存</button>
+                  <button type="button" class="btn-secondary" data-branding-copy="brandingReset" data-branding-reset>恢复默认</button>
+                </div>
+              </fieldset>
+              <div class="branding-preview" aria-labelledby="branding-preview-title">
+                <span id="branding-preview-title" class="field-label" data-branding-copy="brandingPreview">预览</span>
+                <strong></strong>
+                <p class="settings-hint"></p>
+                <ul></ul>
+              </div>
+              <p class="settings-hint branding-status" role="status"></p>
+            </form>
+          </section>
         </div>
 
         <div id="tab-panel-agents" class="tab-panel hidden">
@@ -764,6 +814,17 @@
             <a href="#github-auth-panel">GitHub 多账号</a>
             <a href="#azure-auth-panel">Azure CLI</a>
           </nav>
+          <section id="fleet-health-panel" class="modal-section auth-settings hidden" aria-labelledby="fleet-health-title">
+            <div class="section-row">
+              <h4 id="fleet-health-title">Fleet Health · 节点健康</h4>
+              <button type="button" class="auth-button" data-fleet-refresh>刷新</button>
+            </div>
+            <details>
+              <summary data-fleet-summary>正在读取节点健康状况…</summary>
+              <div data-fleet-hosts></div>
+            </details>
+            <p class="settings-hint" data-fleet-status role="status"></p>
+          </section>
           <div class="modal-section">
             <div class="section-row">
               <h4>+ 添加 Agent 节点</h4>
@@ -951,9 +1012,9 @@
               <input
                 id="room-repo-input"
                 type="text"
-                maxlength="240"
+                maxlength="1024"
                 class="text-input"
-                placeholder="owner/repo 或 Git URL（如 your-org/your-repo）"
+                placeholder="owner/repo 或完整 Git 仓库地址"
               />
               <input
                 id="room-repo-ref-input"
@@ -978,7 +1039,7 @@
                 type="text"
                 maxlength="300"
                 class="text-input"
-                placeholder="其他工具箱仓库（可选，逗号分隔 owner/repo）"
+                placeholder="其他仓库（可选，逗号分隔 owner/repo 或完整地址）"
               />
             </div>
           </details>
@@ -1016,7 +1077,7 @@
             <div class="room-member-title-group">
               <span id="room-member-status-dot" class="status-dot offline"></span>
               <h3 id="room-member-modal-title">配置成员</h3>
-              <span id="room-member-lead-badge" class="room-lead-pill hidden">群主</span>
+              <span id="room-member-lead-badge" class="room-lead-pill hidden" data-hub-role="lead">赛博灯神</span>
             </div>
           </div>
           <button id="room-member-modal-close" type="button" class="icon-btn" aria-label="关闭">×</button>
@@ -1257,7 +1318,7 @@
       <div class="modal-card modal-card-sm-policy">
         <div class="modal-header room-sheet-header">
           <div class="mcp-modal-title-wrap">
-            <h3 id="sm-policy-modal-title">Super Master 配置</h3>
+            <h3 id="sm-policy-modal-title">赛博智囊配置</h3>
             <span class="mcp-host-badge">承载宿主 · 模型 · 行为策略 · 能力包 · 护栏</span>
           </div>
           <div class="mcp-modal-header-actions">
@@ -1331,7 +1392,7 @@
             </div>
             <p class="mcp-settings-hint">挂载 GitHub 能力仓库后，任意宿主承载 Super Master 时都会只读同步到隔离目录 <code>.hub-capabilities/</code> 并加载按需 Skill 索引，不污染本机全局配置。</p>
             <div class="sm-cap-add-row">
-              <input id="sm-cap-repo-input" type="text" maxlength="120" placeholder="GitHub 仓库，如 org/repo" />
+              <input id="sm-cap-repo-input" type="text" maxlength="1024" placeholder="owner/repo 或完整 GitHub 仓库地址" />
               <input id="sm-cap-ref-input" type="text" maxlength="80" placeholder="分支或 SHA（默认 main）" value="main" />
               <button id="sm-cap-add-btn" type="button" class="btn-secondary">添加</button>
             </div>
@@ -1339,29 +1400,8 @@
           </div>
           <div class="sm-settings-divider"></div>
           <details id="sm-memory-section" class="sm-memory-section">
-            <summary>长期记忆（跨会话继承）</summary>
-            <p class="mcp-settings-hint">云端永久保存；仅作偏好与经验参考，不能覆盖 Hub 安全红线与 ACL。活跃记忆最多 40 条，回合参考区块最多 2400 字符。</p>
-            <p id="sm-memory-status" class="mcp-settings-hint" aria-live="polite"></p>
-            <p id="sm-memory-error" class="error-text hidden" role="alert"></p>
-            <button id="sm-memory-refresh" type="button" class="btn-ghost-sm">刷新记忆</button>
-            <div id="sm-memory-list" class="sm-memory-list"></div>
-            <form id="sm-memory-form" class="sm-memory-form">
-              <label for="sm-memory-category">类别</label>
-              <select id="sm-memory-category">
-                <option value="preference">用户偏好</option>
-                <option value="decision">长期决策</option>
-                <option value="cluster_lesson">集群经验</option>
-                <option value="routing_rule">路由规则</option>
-              </select>
-              <label for="sm-memory-title">标题</label>
-              <input id="sm-memory-title" type="text" maxlength="80" required placeholder="例如：回复保持简洁" />
-              <label for="sm-memory-content">内容</label>
-              <textarea id="sm-memory-content" maxlength="400" rows="3" required placeholder="记录长期偏好或经验，不要填写密钥或敏感凭据"></textarea>
-              <div class="sm-memory-actions">
-                <label><input id="sm-memory-pinned" type="checkbox" /> 置顶</label>
-                <button id="sm-memory-add" type="submit" class="btn-secondary">新增记忆</button>
-              </div>
-            </form>
+            <summary>长期记忆（按作用域共享）</summary>
+            <p class="mcp-settings-hint">Chief 使用全局和宿主机记忆。项目负责人继承全局记忆，并可编辑所属仓库的记忆。此处可按范围查阅。记忆不能覆盖 Hub 安全红线与 ACL。</p>
           </details>
           <div class="sm-settings-divider"></div>
           <div class="sm-policy-section-title">Opt-in 权限护栏（默认全自主）</div>
@@ -1394,15 +1434,21 @@
     <script src="/game-room.js" defer></script>
     <script src="/mcp-settings.js" defer></script>
     <script src="/azure-auth.js" defer></script>
+    <script src="/fleetHealth.js" defer></script>
     <script src="/github-auth.js" defer></script>
     <script src="/copilot-auth.js" defer></script>
+    <script src="/composer-menus.js" defer></script>
     <script src="/decision-inbox.js" defer></script>
     <script src="/ledger-issue.js" defer></script>
     <script src="/pr-metrics.js" defer></script>
     <script src="/tool-telemetry.js" defer></script>
-    <script src="/super-master-source-failure.js" defer></script>
     <script src="/i18n.js" defer></script>
+    <script src="/branding.js" defer></script>
     <script src="/live-stream-timeline.js" defer></script>
+    <script src="/hub-memory.js" defer></script>
+    <script src="/projects.js" defer></script>
+    <script src="/direct-history.js" defer></script>
+    <script src="/git-repo-input.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>

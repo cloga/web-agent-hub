@@ -34,6 +34,25 @@ async function stores(count = 251) {
   return { memory, azure, rows, metrics, azureSession };
 }
 
+for (const kind of ['memory', 'azure']) {
+  test(`${kind}: phase notices keep reset metadata in point and paginated reads`, async () => {
+    const store = (await stores(0))[kind];
+    const append = (messageId, meta = {}) => store.appendMessage('page',
+      { messageId, role: 'system', content: 'Phase notice', ...meta }, { insertOnly: true });
+    const projectReset = { previousSessionId: 's_project_previous' };
+    const chiefReset = { previousSessionId: 's_chief_previous', carriedQueueCount: 2, cancelledTurnCount: 0 };
+    await append('legacy');
+    await append('project', { resetMeta: projectReset });
+    await append('chief', { resetMeta: chiefReset });
+    const [legacy, project, chief] = (await store.listMessagePage('page')).messages;
+    assert.equal(Object.hasOwn(legacy, 'resetMeta'), false);
+    assert.deepEqual(project.resetMeta, projectReset);
+    assert.deepEqual(chief.resetMeta, chiefReset);
+    assert.deepEqual((await store.getMessage('page', 'project')).resetMeta, projectReset);
+    assert.deepEqual((await append('chief')).resetMeta, chiefReset, 'idempotent appends return the stored metadata');
+  });
+}
+
 test('memory and Azure pages traverse tail windows exactly once with gaps, exclusive cursors and correct totals', async () => {
   const fixture = await stores();
   for (const store of [fixture.memory, fixture.azure]) {
@@ -224,4 +243,21 @@ test('legacy backfill resumes after an interrupted batch and counts concurrent a
   const page = await azure.listMessagePage('page', { after: 'legacy37' });
   assert.equal(page.totalCount, 38);
   assert.deepEqual(page.messages, [appends[0]]);
+});
+
+test('phase search reads only a bounded window of unindexed Azure history without backfill', async (t) => {
+  const { azure, metrics, rows } = await stores(0);
+  for (let i = 0; i < 8; i++) {
+    const message = { messageId: `legacy${i}`, seq: i + 1, content: `Legacy conversation ${i}` };
+    await azure.messagesTable.createEntity({
+      partitionKey: 'page', rowKey: `2026121200000000${i}_legacy${i}`, payloadJson: JSON.stringify(message),
+    });
+  }
+  t.mock.method(azure, '_ensureMessageIndex', () => assert.fail('Search must not migrate legacy history'));
+  const page = await azure.listMessagePage('page', { limit: 3, readOnly: true, includeLegacy: true });
+  assert.deepEqual(page.messages.map((message) => message.messageId), ['legacy0', 'legacy1', 'legacy2']);
+  assert.equal(page.hasMore, true);
+  assert.equal(rows.size, 8);
+  assert.equal(metrics.queries.length, 1);
+  assert.equal(metrics.rows, 4);
 });

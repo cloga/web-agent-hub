@@ -6,8 +6,8 @@ import { test } from 'node:test';
 const app = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
 const timeline = fs.readFileSync(new URL('../../web/live-stream-timeline.js', import.meta.url), 'utf8');
 
-test('sidebar mounts Favorites after Super Master without changing the order of other navigation', () => {
-  const expected = ['super-master', 'favorites', 'machines', 'rooms', 'game-room'];
+test('sidebar section order excludes Favorites and mounts Projects before Machines', () => {
+  const expected = ['super-master', 'projects', 'machines', 'rooms', 'game-room'];
   const context = vm.createContext({});
   const renderStart = app.indexOf('  function renderSessions(');
   vm.runInContext(app.slice(app.indexOf('  const SIDEBAR_SECTION_ORDER'), renderStart), context);
@@ -18,14 +18,35 @@ test('sidebar mounts Favorites after Super Master without changing the order of 
   const renderer = app.slice(renderStart, app.indexOf('  function renderSidebarDisclosure('));
   const mount = renderer.match(/for \(const section of orderSidebarSections\(\{[\s\S]+?\n    \}\)\) \{\s+els\.sessionList\.appendChild\(section\);\s+\}/);
   assert.ok(mount, 'renderSessions must mount through orderSidebarSections');
-  const nodes = { smSec: expected[0], renderFavoritesSection: () => expected[1], isMachineViewActive: false,
+  const nodes = { smSec: expected[0], projectSection: expected[1],
     machinesSec: expected[2], roomSec: expected[3], gameNavSec: expected[4] };
   const mounted = [];
   vm.runInNewContext(mount[0], { ...nodes, orderSidebarSections: context.orderSidebarSections,
     els: { sessionList: { appendChild: (node) => mounted.push(node) } } });
   assert.deepEqual(mounted, expected);
   assert.deepEqual(Array.from(renderer.matchAll(/els\.sessionList\.appendChild\((\w+)\)/g), ([, node]) => node),
-    ['favoritesSection', 'empty', 'section', 'offlineSection']);
+    ['empty', 'section', 'offlineSection']);
+});
+
+test('ordinary sidebar session reads ignore stale responses and respond to account changes', async () => {
+  const state = { member: { memberId: 'owner' } };
+  const pending = [];
+  const context = vm.createContext({ state, api: (route) => {
+    assert.equal(route, '/api/sessions');
+    return new Promise((resolve) => pending.push(resolve));
+  } });
+  vm.runInContext(app.slice(app.indexOf('  let sidebarSessionsRequest'), app.indexOf('  function createMachineSessionItem(')), context);
+  const older = context.fetchSidebarSessions();
+  const newer = context.fetchSidebarSessions();
+  const response = { memberId: 'owner', sessions: [{ sessionId: 'latest' }] };
+  pending[1](response);
+  assert.equal(await newer, response);
+  pending[0]({ memberId: 'owner', sessions: [] });
+  assert.equal(await older, null);
+  const beforeSwitch = context.fetchSidebarSessions();
+  state.member = { memberId: 'member' };
+  pending[2](response);
+  await assert.rejects(beforeSwitch, /账号已切换/);
 });
 
 test('sidebar identifies execution children by their canonical work-order binding, not titles or source links', () => {
@@ -52,6 +73,114 @@ test('host status shows only connectivity and the active turn count', () => {
     assert.equal(context.hostActivityLabel({ online, activeTurnsCount, maxRecommendedConcurrency: 4 }), label);
   }
   assert.equal(context.hostActivityLabel({ online: true, busy: true, activeTurnsCount: null }), '在线');
+});
+
+function hostUpdateFixture() {
+  const element = () => {
+    const classes = new Set();
+    return {
+      dataset: {},
+      classList: {
+        add: (value) => classes.add(value),
+        remove: (value) => classes.delete(value),
+        contains: (value) => classes.has(value),
+        toggle: (value, force) => force ? classes.add(value) : classes.delete(value),
+      },
+    };
+  };
+  const els = Object.fromEntries([
+    'hostUpdateBanner', 'hostUpdateText', 'hostUpdateRemoteBtn', 'hostUpdateGuideBtn',
+    'hostUpdateModal', 'hostUpdateModalMeta',
+  ].map((key) => [key, element()]));
+  const state = { member: { role: 'owner' }, dismissedHostUpdates: new Set() };
+  const context = vm.createContext({
+    els, state,
+    findSameMachineHelperHost: () => null,
+    buildHostUpgradeHint: () => '',
+    buildHostUpgradeCommand: () => '',
+    buildPeerUpgradePrompt: () => '',
+    toggleSidebar: () => {},
+  });
+  vm.runInContext(app.slice(app.indexOf('  function openHostUpdateModal('),
+    app.indexOf('  const savingComposerPreferences')), context);
+  const host = {
+    hostId: 'host-0', online: true, updateAvailable: true, adapterType: 'copilot-cli',
+    version: '0.2.123', recommendedVersion: '0.2.124', recommendedSha: 'abc123456789',
+    controlPlane: { autoUpdateEnabled: true },
+    updateStatus: { managed: true, mode: 'http' },
+  };
+  return { ...context, host };
+}
+
+test('host update deferrals stay compact and explain the delay in the tooltip', () => {
+  const { els, host, renderHostUpdateBanner, state } = hostUpdateFixture();
+  for (const role of ['owner', 'member']) {
+    state.member.role = role;
+    for (const [lastError, detail] of [
+      ['active-turns', '有进行中任务，空闲后自动升级'],
+      ['busy-or-stopped', '升级检查进行中'],
+      ['status-unavailable', '节点正忙暂未回包，稍后自动重试'],
+    ]) {
+      renderHostUpdateBanner({ ...host, updateStatus: { ...host.updateStatus, lastError } });
+      assert.ok(els.hostUpdateBanner.classList.contains('is-auto-update'), lastError);
+      assert.equal(els.hostUpdateGuideBtn.textContent, '空闲自动升 v0.2.124');
+      assert.ok(els.hostUpdateGuideBtn.title.includes(detail), `${role}: ${lastError}`);
+      assert.ok(els.hostUpdateRemoteBtn.classList.contains('hidden'));
+    }
+  }
+});
+
+test('host update failures and stale deferrals expand and expose owner actions', () => {
+  const { els, host, renderHostUpdateBanner } = hostUpdateFixture();
+  for (const [lastError, updateStale, detail] of [
+    ['dirty-worktree', false, '工作区有未提交改动'],
+    ['Network install failed', false, 'Network install failed'],
+    ['active-turns', true, '有进行中任务'],
+    ['', true, 'CDN 自动托管'],
+  ]) {
+    renderHostUpdateBanner({ ...host, updateStale, updateStatus: { ...host.updateStatus, lastError } });
+    assert.ok(!els.hostUpdateBanner.classList.contains('is-auto-update'), lastError || 'stale');
+    assert.ok(els.hostUpdateText.textContent.includes(detail));
+    assert.ok(!els.hostUpdateRemoteBtn.classList.contains('hidden'));
+    assert.equal(els.hostUpdateGuideBtn.textContent, '升级指南');
+  }
+});
+
+test('host update labels show the build for equal semvers and preserve real version transitions', () => {
+  const { els, host, openHostUpdateModal, renderHostUpdateBanner } = hostUpdateFixture();
+  for (const version of ['0.2.124', 'v0.2.124+previous']) {
+    const sameVersion = { ...host, version };
+    renderHostUpdateBanner(sameVersion);
+    openHostUpdateModal(sameVersion);
+    for (const label of [els.hostUpdateText.textContent, els.hostUpdateGuideBtn.textContent,
+      els.hostUpdateGuideBtn.title, els.hostUpdateModalMeta.textContent]) {
+      assert.match(label, /v0\.2\.124 新构建 #abc1234\b/);
+      assert.doesNotMatch(label, /→/);
+    }
+  }
+  renderHostUpdateBanner({ ...host, version: host.recommendedVersion, recommendedSha: undefined });
+  assert.equal(els.hostUpdateGuideBtn.textContent, '空闲自动升 v0.2.124 新构建');
+  renderHostUpdateBanner(host);
+  assert.match(els.hostUpdateGuideBtn.title, /v0\.2\.123 → v0\.2\.124/);
+});
+
+test('host update dismissal is pinned to one build and the sidebar can reopen it', () => {
+  const { els, host, renderHostUpdateBanner, showHostUpdateFromSidebar, state } = hostUpdateFixture();
+  const firstBuild = { ...host, version: host.recommendedVersion };
+  const secondBuild = { ...firstBuild, recommendedSha: 'abc123400000' };
+  renderHostUpdateBanner(firstBuild);
+  const { dismissKey } = els.hostUpdateBanner.dataset;
+  assert.ok(dismissKey.endsWith(`:${firstBuild.recommendedSha}`));
+  state.dismissedHostUpdates.add(dismissKey);
+  renderHostUpdateBanner(firstBuild);
+  assert.ok(els.hostUpdateBanner.classList.contains('hidden'));
+  renderHostUpdateBanner(secondBuild);
+  assert.ok(!els.hostUpdateBanner.classList.contains('hidden'));
+  assert.notEqual(els.hostUpdateBanner.dataset.dismissKey, dismissKey);
+  showHostUpdateFromSidebar(firstBuild);
+  assert.ok(!state.dismissedHostUpdates.has(dismissKey));
+  assert.ok(!els.hostUpdateBanner.classList.contains('hidden'));
+  assert.equal(els.hostUpdateBanner.dataset.dismissKey, dismissKey);
 });
 
 const helpers = app.slice(app.indexOf('  const EXECUTION_TRACE_LIMIT'), app.indexOf('  const embedParams'));
@@ -182,6 +311,20 @@ function traceFixture() {
   vm.runInContext(`${timeline}\n${helpers}`, context);
   return context;
 }
+
+test('steered trace fragments offset tool ordinals without rekeying the live prose', () => {
+  const context = traceFixture();
+  const step = (label) => ({ ordinal: 1, revision: 1, label, status: 'success' });
+  const live = { turnId: 'live', textEpoch: 1, textAfter: 1, text: 'Final',
+    textParts: [{ textEpoch: 0, after: 0, text: 'Checking' }], tools: [step('Read')], totalCount: 1 };
+  const timeline = context.window.LiveStreamTimeline;
+  const previous = { turnId: 'steered', tools: [step('Search')], totalCount: 1 };
+  const merged = context.combineExecutionTraces([previous, live], live.turnId);
+  const sequence = timeline.parts(merged, { completed: true, finalText: 'Final' });
+  assert.deepEqual(Array.from(sequence, (part) => part.text || part.rows[0].ordinal), [1, 'Checking', 2, 'Final']);
+  assert.deepEqual(Array.from(sequence.filter((part) => part.type === 'text'), (part) => part.key),
+    Array.from(timeline.parts(live).filter((part) => part.type === 'text'), (part) => part.key));
+});
 
 test('execution timestamps use local HH:MM:SS, accept epoch/ISO and reject invalid values', () => {
   const context = traceFixture();

@@ -118,6 +118,51 @@ The activity-aware turn lease rollout requires Copilot worker 0.2.52 and DSH
 plugin 0.2.42. Both release manifests derive their versions from package.json;
 the Copilot release includes `turnLease.mjs` for SDK, ACP, and CLI execution.
 
+## Runaway turns: deterministic detection and progressive wrap-up
+
+While silent in-flight tools are reaped by `turnLease.mjs` (default 20 minutes),
+actively spinning loops continuously refresh `lastActivityAt` without tripping
+idle stall checks. Both adapters share `adapters/shared/runawayGuard.mjs` inside
+`WebAgentHubBridge`. No additional model calls or up-front prompt are needed.
+
+- **Doom loops**: Compare normalized tool names, argument hashes and outcome
+  hashes in a 20-call window per root turn or child ID. Nudge after three
+  consecutive matching errors/observations or three full cycles of 2–4 calls.
+  Request wrap-up at five matching errors, four identical observations, or four
+  full cycles, and only after another matching call starts after the nudge.
+  Different known inputs or error messages break a streak. When input is
+  unavailable, only a matching concrete failure can contribute to an error
+  streak. Oversized or unverifiable data does not become an identical observation.
+  Fingerprints never enter the live alert or persisted anomaly.
+
+- **Root tool calls**: warn at `150` (`HUB_TURN_TOOL_CALL_WARN`), wrap up at
+  `300` (`HUB_TURN_TOOL_CALL_CAP`).
+- **Single subagent steps** (Copilot CLI/SDK JSONL/SDK stream, unthrottled per
+  non-lifecycle `tool.execution_start`):
+  - Critic/review subagents: warn at `60` (`HUB_CRITIC_SUBAGENT_STEP_WARN`),
+    wrap up at `160` (`HUB_CRITIC_SUBAGENT_STEP_CAP`).
+  - General subagents: warn at `80` (`HUB_SUBAGENT_STEP_WARN`), wrap up at
+    `200` (`HUB_SUBAGENT_STEP_CAP`).
+- **Repeated Critic subagent rounds in one turn**: warn above `3` (`2+1`,
+  `HUB_CRITIC_ROUND_WARN=3`); hard cap defaults to `0` (`HUB_CRITIC_ROUND_CAP`)
+  so legitimate multi-PR orchestration turns are not false-positively killed.
+- Setting any budget threshold to `0` disables that individual budget check, not
+  loop detection. Post-tool hooks deliver one-shot model notices without
+  replacing existing interactive advisories. Once wrapping up, pre-tool hooks
+  deny further work but preserve policy decisions and completion tools. A third
+  work attempt, or renewed work after 15 seconds, aborts via `AbortController`;
+  writing the verdict or ending normally does not. `runawayAlert` remains
+  compatible and distinguishes loop nudges/wrap-up/aborts from budget warnings,
+  soft caps, and existing cap breach codes. Alerts never record activity, and
+  breaches preserve partial text, `externalSessionId`, and `runaway_turn`
+  Anomaly Inbox telemetry.
+- **Runtime gaps**: SDK hooks handle root and tagged child calls. DSH can inject
+  notices and deny tools on turns with confirmed prompt ownership and scoped
+  hooks, but does not publish child call/lifecycle events to the parent. For
+  ACP, CLI JSONL and DSH turns without scoped hooks, alerts are advisory and the
+  grace allowance counts subsequent observed work calls instead of denials.
+
+
 ## Non-blocking per-turn upgrades
 
 Copilot worker 0.2.53 and DSH plugin 0.2.43 run capability-pack Git commands
@@ -156,8 +201,12 @@ same-role requests remain FIFO. Native steering uses the participant key;
 fallback steering cancels only that role. Sync, shutdown persistence and stale
 recovery retain the original room ID and participant attribution.
 
-Shared heartbeats report `busy`, `status`, `activeTurnsCount`, and
-`queuedTurnsCount` (all local queues). Active counts exclude workspace preparation.
+Shared heartbeats report `busy`, `status`, `activeTurnsCount`, `queuedTurnsCount`,
+and a bounded `activeTurnIds` list. IDs include direct and work-order turns
+from preparation through settlement, plus locally queued turns. Active counts
+are occupied slots on the current worker; `busy` can stay true at zero local
+slots while a previous worker drains. Drain and capped inventories are not
+proof that a turn is absent.
 Diagnostic/upgrade `sessionIds` remain unqualified outer session IDs.
 Room-scoped MCP controls reuse the first still-live participant session instead
 of creating an unrelated idle SDK session; steering remains participant-exact.
@@ -294,21 +343,33 @@ Remote login uses the [GitHub device flow](https://docs.github.com/en/apps/oauth
 without starting the GitHub CLI login command. Register an OAuth app, enable Device
 Flow, and save its public Client ID once in the Owner's **GitHub 多账号治理** settings.
 Copilot Worker and DSH advertise `supportsRemoteClientId` after updating and receive
-the public ID only for a login request. No client secret is needed. An adapter
+the public ID for a login request. No client secret is needed. An adapter
 can still use its host-local `HUB_GITHUB_OAUTH_CLIENT_ID` when the Hub does not
-send an ID. Existing profiles can be refreshed or used without any Client ID.
+send an ID. For expiring credentials returned by Device Flow, the adapter
+retains the Client ID and refresh token in the named profile's `oauth-state.json`.
+Profiles created before this change keep working without that file, but need a
+new Device Flow login to obtain a refresh token.
 
 The adapter verifies the newly authorized account with `GET /user` before
 atomically writing its single account to the named profile's `hosts.yml`.
-Keep that host-user directory private; on Windows it inherits the host user's
-directory ACL. Authorize again when an expiring access token stops working.
-Logout deletes only the isolated file. Upstream `gh` activation can mutate the
+Both credential files are written atomically with mode `0600`; on Windows
+they inherit the host user's directory ACL. Keep that directory private.
+The adapters refresh within 30 minutes of expiry or once after a GitHub 401,
+including on an explicit refresh or a non-forced login. Workers sharing a local
+profile serialize refreshes under a PID-owned lock (recovered only once its
+owner exits) and save rotated OAuth state before replacing `hosts.yml`.
+Interrupted writes can recover on the next probe.
+Network failures preserve credentials; a rejected or expired refresh token
+requires reauthorization. Heartbeats expose only `refreshable`,
+`tokenExpiresAt`, and `lastRefreshedAt` from the lifecycle state.
+Logout deletes both isolated credential files. Upstream `gh` activation can mutate the
 shared keyring even with `--insecure-storage`, so neither login nor logout
 invokes it. No global Git configuration, parent environment or native account
 is changed. A named profile that is also selected by the host's default
 `GH_CONFIG_DIR` remains read-only.
 
-Both adapters watch named and native `hosts.yml` updates for the same OS user.
+Both adapters watch named `hosts.yml` and `oauth-state.json` and native `hosts.yml`
+updates for the same OS user.
 After a short debounce they re-probe auth and refresh Hub heartbeat and Git/toolchain
 readiness. If directory watching is unavailable, the next snapshot read still
 checks for changes on disk. A normal login request reuses an already verified

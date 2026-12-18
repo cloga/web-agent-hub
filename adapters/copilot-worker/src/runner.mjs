@@ -19,6 +19,7 @@ import { azureChildEnvironment } from '../../shared/azureProcess.mjs';
 import { headlessGitEnvironment } from '../../shared/gitExec.mjs';
 import { githubChildEnvironment } from '../../shared/githubAuth.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
+import { fingerprintRunawayArgs, fingerprintRunawayOutcome } from '../../shared/runawayGuard.mjs';
 import { TOOL_TRACE_ID_LIMIT } from '../../shared/tool-trace.mjs';
 import { classifyToolFailure, safeToolIdentifier } from '../../shared/tool-telemetry.mjs';
 import fs from 'node:fs';
@@ -33,11 +34,15 @@ import { stripVTControlCharacters } from 'node:util';
 import { parseSkillFrontmatter } from '../../shared/skillMetadata.mjs';
 import {
   GITHUB_MCP_READ_TOOLS,
+  adoMcpToolServer,
+  isAdoMcpServer,
+  isAdoMcpTool,
   isGitHubMcpTool,
   isSuperMasterRestrictedLocalEditPolicy,
   isToolAllowedUnderLocalEditPolicy,
   isTurnLifecycleToolName,
   SUPER_MASTER_HUB_ORCHESTRATION_TOOLS,
+  SUPER_MASTER_PROJECT_TOOLS,
   isPermissionAllowedUnderLocalEditPolicy,
   isRestrictedToolMode,
   READONLY_EXCLUDED_TOOLS,
@@ -45,6 +50,7 @@ import {
 } from '../../shared/policy.mjs';
 import { normalizeModelId } from './models.mjs';
 import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
+import { createCopilotQuotaCollector, readCopilotUsageEvent } from './copilotQuota.mjs';
 import { createAskClientPool } from './ask-client-pool.mjs';
 import {
   createTurnClientPool, DEFAULT_TURN_POOL_MAX, DEFAULT_TURN_SESSION_IDLE_MS, DEFAULT_TURN_CLIENT_IDLE_MS,
@@ -115,12 +121,14 @@ function isPreToolUseUnsafeReadonlyTool(toolName) {
   const lower = String(toolName || '').trim().toLowerCase();
   if (!lower) return false;
   return READONLY_EXCLUDED_TOOL_SET.has(lower) || PRE_TOOL_USE_UNSAFE_RE.test(lower)
-    || (isGitHubMcpTool(lower) && !isToolAllowedUnderLocalEditPolicy(lower, 'readonly'));
+    || ((isGitHubMcpTool(lower) || isAdoMcpTool(lower)) && !isToolAllowedUnderLocalEditPolicy(lower, 'readonly'));
 }
 
 function extractHookMcpServerPrefix(toolName) {
   const lower = String(toolName || '').trim().toLowerCase();
   if (!lower) return '';
+  const adoServer = adoMcpToolServer(lower);
+  if (adoServer) return adoServer;
   if (/^(?:github-mcp-server[-_.]|mcp__github-mcp-server__)/.test(lower)) return 'github-mcp-server';
   if (/^(?:githubiq(?:$|[-_.])|mcp__githubiq__)/.test(lower)) return 'githubiq';
   if (/^(?:github[-_.]|mcp__github__)/.test(lower)) return 'github-mcp-server';
@@ -144,6 +152,22 @@ function isScopedMcpServerMatch(serverName, mcpScopeName = '') {
   return Boolean(normalized) && normalized === scope;
 }
 
+function isLocalProjectToolRequest(req, lowerToolName) {
+  return SUPER_MASTER_PROJECT_TOOLS.has(lowerToolName) && !req.serverName
+    && String(req.kind || '').trim().toLowerCase() !== 'mcp';
+}
+
+function isOtherHubOrchestrationTool(lowerToolName) {
+  return SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName) && !SUPER_MASTER_PROJECT_TOOLS.has(lowerToolName);
+}
+
+function readonlyAdoPermission(req, lowerToolName, isAsk, mcpScopeName) {
+  const nameServer = extractHookMcpServerPrefix(lowerToolName);
+  if (!isAdoMcpServer(nameServer) && !isAdoMcpServer(req.serverName)) return null;
+  return (!isAsk || isScopedMcpServerMatch(req.serverName || nameServer, mcpScopeName))
+    && isPermissionAllowedUnderLocalEditPolicy(req, 'readonly');
+}
+
 function isReadonlyHookPermissionAllowed(req, { isAsk, hasUserInputHandler, mcpScopeName = '' } = {}) {
   const reqToolName = String((req && req.toolName) || '').trim();
   if (!reqToolName) return false;
@@ -151,11 +175,13 @@ function isReadonlyHookPermissionAllowed(req, { isAsk, hasUserInputHandler, mcpS
     return false;
   }
   const lowerToolName = reqToolName.toLowerCase();
+  const adoPermission = readonlyAdoPermission(req, lowerToolName, isAsk, mcpScopeName);
+  if (adoPermission !== null) return adoPermission;
   if (lowerToolName === 'ask_user') return hasUserInputHandler === true && !String(req.serverName || '').trim();
   if (isTurnLifecycleToolName(lowerToolName)) return isPermissionAllowedUnderLocalEditPolicy(req, 'readonly');
   if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) return false;
   if (isAsk) {
-    if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) return false;
+    if (isOtherHubOrchestrationTool(lowerToolName)) return false;
     if (req && req.serverName && !isScopedMcpServerMatch(req.serverName, mcpScopeName)) {
       return false;
     }
@@ -674,6 +700,21 @@ function getToolCallId(data) {
   return typeof id === 'string' && id.length <= 256 ? id : '';
 }
 
+function fingerprintCopilotOutcome(data) {
+  const result = data.result;
+  return fingerprintRunawayOutcome(data.success,
+    result?.structuredContent ?? result?.content ?? result?.contents ?? result,
+    data.error ?? result?.error);
+}
+
+function resolveAbortError(signal, { preferReason = false } = {}) {
+  const reason = signal?.reason;
+  if (reason && (preferReason || reason.code === 'TURN_RUNAWAY_BREACH')) {
+    return reason instanceof Error ? reason : new Error(String(reason.message || reason));
+  }
+  return new Error('已取消执行');
+}
+
 /**
  * Parses one line from `copilot -p --output-format json --stream on` (JSONL)
  * and emits deltas/tools while isolating subagent events (`agentId`).
@@ -686,11 +727,13 @@ function hasCopilotProgress(type, data) {
   return /^assistant\.(?:message|reasoning)(?:_delta)?$/.test(type) && Boolean(data.deltaContent || data.content);
 }
 
-export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, onDeliveryLifecycle } = {}) {
+export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, onDeliveryLifecycle, onSubagentEvent } = {}) {
   if (!ev || typeof ev !== 'object' || ev.checkpoint === true) return;
   const etype = String(ev.type || '');
   const data = ev.data && typeof ev.data === 'object' ? ev.data : ev;
-  const agentId = String(ev.agentId || ev.agent_id || '').trim();
+  const toolEvent = etype === 'tool.execution_start' || etype === 'tool.execution_complete';
+  const agentId = String(ev.agentId || ev.agent_id || (toolEvent && data.agentId) || '').trim();
+  const callId = getToolCallId({ toolCallId: data.toolCallId, callId: data.callId });
 
   if (etype === 'subagent.started' || etype === 'subagent.completed' || etype === 'subagent.failed') {
     const label = String(data.agentDisplayName || data.agentName || 'subagent');
@@ -710,6 +753,12 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     }
     const stage = etype === 'subagent.started' ? '子代理启动' : etype === 'subagent.failed' ? '子代理失败' : '子代理完成';
     onTool(finalSteps > 0 ? `${stage}：${safeLabel}（共 ${finalSteps} 步）` : `${stage}：${safeLabel}`);
+    onSubagentEvent?.({
+      type: etype.slice('subagent.'.length),
+      subId,
+      label: safeLabel,
+      steps: finalSteps,
+    });
     if (typeof onDeliveryLifecycle === 'function') {
       if (data.deliveryLifecycle && typeof data.deliveryLifecycle === 'object') {
         onDeliveryLifecycle(data.deliveryLifecycle);
@@ -755,7 +804,22 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
         } else if (typeof rawEntry === 'string') {
           map.set(agentId, entry);
         }
+        if (callId) {
+          const ids = entry.toolIds ??= new Set();
+          if (ids.has(callId)) return;
+          if (ids.size >= MAX_ACTIVE_TOOLS) ids.delete(ids.values().next().value);
+          ids.add(callId);
+        }
         entry.steps += 1;
+        onSubagentEvent?.({
+          type: 'step',
+          subId: agentId,
+          label: entry.label,
+          steps: entry.steps,
+          toolName: rawName,
+          callId,
+          argsHash: fingerprintRunawayArgs(data.arguments),
+        });
         if (!state.lastSubagentHintAt || now - state.lastSubagentHintAt >= SUBAGENT_HINT_THROTTLE_MS) {
           state.lastSubagentHintAt = now;
           const toolName = sanitizeRelayText(rawName, 60) || 'tool';
@@ -764,6 +828,8 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
           onTool(detail ? `${prefix}：正在调用 ${toolName}：${detail}` : `${prefix}：正在调用 ${toolName}…`);
         }
       }
+    } else if (etype === 'tool.execution_complete' && callId) {
+      onSubagentEvent?.({ type: 'tool_finish', subId: agentId, callId, ...fingerprintCopilotOutcome(data) });
     } else if (etype === 'assistant.intent') {
       const intent = sanitizeRelayText(data.intent || data.text || '', 100);
       if (intent && (!state.lastSubagentHintAt || now - state.lastSubagentHintAt >= SUBAGENT_HINT_THROTTLE_MS)) {
@@ -880,8 +946,9 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
       if (!active.has(id) && active.size >= MAX_ACTIVE_TOOLS) active.delete(active.keys().next().value);
       active.set(id, { toolName, detail, label });
     }
-    const traceId = getToolCallId({ toolCallId: data.toolCallId, callId: data.callId });
-    onTool(label, { id: traceId, phase: 'start', name: toolName, at: ev.timestamp });
+    const argsHash = fingerprintRunawayArgs(data.arguments);
+    onTool(label, { id: callId, phase: 'start', name: toolName, at: ev.timestamp,
+      ...(argsHash !== undefined ? { runaway: { argsHash } } : {}) });
     if (lowerName === 'task_complete') {
       state.taskCompleteToolCalled = true;
       if (data.arguments && data.arguments.summary) {
@@ -924,9 +991,10 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
       state.taskCompleteToolCalled = false;
       state.taskCompleteSummary = '';
     }
-    const traceId = getToolCallId({ toolCallId: data.toolCallId, callId: data.callId });
     const resultContent = data.result?.content;
-    const lifecycle = { id: traceId, phase: 'finish', name: toolName, at: ev.timestamp, success: data.success,
+    const outcome = fingerprintCopilotOutcome(data);
+    const lifecycle = { id: callId, phase: 'finish', name: toolName, at: ev.timestamp, success: data.success,
+      ...(outcome.outcomeHash ? { runaway: outcome } : {}),
       ...(failed ? { errorKind: classifyToolFailure(data, data.result,
         ...(Array.isArray(resultContent) ? resultContent.slice(0, 3) : [resultContent])) } : {}) };
     if (!failed && toolName === 'report_intent') {
@@ -1175,6 +1243,7 @@ export function resolveCopilotLoginBin({
 
 export function createCopilotRunner({
   copilotBin = resolveLatestCopilotBin({ env: process.env }),
+  onQuotaAvailable,
   engine = process.env.COPILOT_WORKER_ENGINE || 'sdk', // 'sdk' (default, auto-fallback to 'acp') | 'acp' | 'cli'
   ownerOnly = process.env.COPILOT_WORKER_OWNER_ONLY !== '0',
   disableBuiltinMcps = resolveDisableBuiltinMcps({ ownerOnly, env: process.env }),
@@ -1396,7 +1465,7 @@ export function createCopilotRunner({
           return;
         }
         if (signal && signal.aborted) {
-          reject(new Error('已取消执行'));
+          reject(resolveAbortError(signal));
           return;
         }
         const id = reqSeq++;
@@ -1494,8 +1563,13 @@ export function createCopilotRunner({
             const name = u.kind === 'think' ? 'report_intent'
               : safeToolIdentifier(u.name) || acpToolNames.get(id) || safeToolIdentifier(u.kind === 'other' ? '' : u.kind);
             if (id && name && (acpToolNames.has(id) || acpToolNames.size < TOOL_TRACE_ID_LIMIT)) acpToolNames.set(id, name);
+            const argsHash = terminal ? undefined : fingerprintRunawayArgs(u.rawInput);
+            const outcome = terminal && status !== 'cancelled'
+              ? fingerprintRunawayOutcome(status === 'completed', u.rawOutput ?? u.content, u.error) : {};
+            const runaway = argsHash !== undefined ? { argsHash } : outcome.outcomeHash ? outcome : undefined;
             const lifecycle = terminal || (kind === 'tool_call' && name) || status === 'in_progress'
               ? { id, phase: terminal ? 'finish' : 'start', name, at: Date.now(),
+                ...(runaway ? { runaway } : {}),
                 ...(status === 'completed' ? { success: true } : {}),
                 ...(status === 'failed' ? { success: false, errorKind: classifyToolFailure(u.error, u.rawOutput) } : {}),
               } : undefined;
@@ -1531,15 +1605,16 @@ export function createCopilotRunner({
     };
 
     const onAbort = () => {
-      terminatedReason = '已取消执行';
-      rejectPending(retainTurnContext(new Error(terminatedReason), fullText, acpSessionId));
+      const abortErr = resolveAbortError(signal);
+      terminatedReason = abortErr.message;
+      rejectPending(retainTurnContext(abortErr, fullText, acpSessionId));
       killChild();
     };
     if (signal) {
       if (signal.aborted) {
         killChild();
         rl.close();
-        throw retainTurnContext(new Error('已取消执行'), fullText, acpSessionId);
+        throw retainTurnContext(resolveAbortError(signal), fullText, acpSessionId);
       }
       signal.addEventListener('abort', onAbort, { once: true });
     }
@@ -1675,6 +1750,7 @@ export function createCopilotRunner({
     onDelta,
     onReset,
     onTool,
+    onSubagentEvent,
     onDeliveryLifecycle,
     interactiveWrap,
     leaseBudgets,
@@ -1758,6 +1834,7 @@ export function createCopilotRunner({
           onDelta: (chunk) => { cliTelemetry.recordDelta(chunk); onDelta(chunk); },
           onReset,
           onTool,
+          onSubagentEvent,
           onDeliveryLifecycle,
         });
       } catch {
@@ -1790,7 +1867,7 @@ export function createCopilotRunner({
       };
 
       const onAbort = () => {
-        finish(new Error('已取消执行'));
+        finish(resolveAbortError(signal));
         try { child.kill(); } catch {}
       };
       if (signal) {
@@ -1911,6 +1988,16 @@ export function createCopilotRunner({
     );
   };
   const askPool = createAskClientPool({ destroy: (handle) => destroyScopedClient(handle, true) });
+  let quotaSdk;
+  const quota = createCopilotQuotaCollector({
+    logger,
+    onAvailable: onQuotaAvailable,
+    createClient: () => new quotaSdk.CopilotClient(buildCopilotClientOptions(quotaSdk, {
+      copilotBin,
+      cliArgs: buildBaseCopilotArgs({ disableBuiltinMcps, configDir }),
+      env: { ...taskEnvironment({}), ...(configDir ? { COPILOT_HOME: configDir } : {}) },
+    })),
+  });
   const turnPool = createTurnClientPool({
     destroyClient: (handle, force = false) => stopClientSafely(handle?.client, force),
     disconnectSession: (session) => disconnectSdkSession(session),
@@ -1938,7 +2025,9 @@ export function createCopilotRunner({
         ? importErr
         : new Error(String(importErr || 'Failed to load @github/copilot-sdk'));
       sdkErr.isSdkUnavailable = true;
-      sdkErr.zeroSideEffect ??= !isCopilotAuthError(sdkErr.message);
+      const authFailure = isCopilotAuthError(sdkErr.message);
+      if (authFailure) quota.invalidateAuth(false);
+      sdkErr.zeroSideEffect ??= !authFailure;
       throw sdkErr;
     }
     const CopilotClient = mod && (mod.CopilotClient || (mod.default && mod.default.CopilotClient));
@@ -1979,7 +2068,7 @@ export function createCopilotRunner({
     const envHash = env
       ? createHash('sha256').update(JSON.stringify(Object.entries(env).sort())).digest('hex')
       : 'default';
-    const safeModel = normalizeModelId(ctx.model || defaultModel);
+    const safeModel = normalizeModelId(ctx.model || defaultModel || (ctx.useHostDefaultModel === true ? 'auto' : ''));
     const policyExecMode = isAsk ? 'readonly' : ctx.executionMode || (ctx.autoApprove ? 'autopilot' : 'hitl');
     const nativeModeManaged = !isAsk && !isolatedReport && !scoped && !ctx.externalSessionId;
     const superMasterMain = nativeModeManaged && ctx.isSuperMasterMain === true;
@@ -2024,10 +2113,13 @@ export function createCopilotRunner({
       ...(readonlySuperMaster && effectiveDisableBuiltinMcps ? BUILTIN_MCP_NAMES
         : readonlySuperMaster && githubDisabledInSettings ? [BUILTIN_GITHUB_MCP] : []),
     ])];
+    const ownerChief = ctx.isSuperMasterMain === true && ctx.member?.role === 'owner';
     const allowedHubToolSpecs = (!isAsk && !isNoTools && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
-      ? ctx.hubTools.filter((spec) => !readonly
-        || isToolAllowedUnderLocalEditPolicy(spec.name, 'readonly', { kind: 'custom-tool' }))
+      ? ctx.hubTools.filter(({ name }) => (ownerChief || !SUPER_MASTER_PROJECT_TOOLS.has(name))
+        && (!readonly || isToolAllowedUnderLocalEditPolicy(name, 'readonly', { kind: 'custom-tool' })))
       : [];
+    const registeredProjectTools = new Set(allowedHubToolSpecs.map(({ name }) => name)
+      .filter((name) => SUPER_MASTER_PROJECT_TOOLS.has(name)));
     const systemPromptText = [
       typeof ctx.systemPrompt === 'string' ? ctx.systemPrompt.trim() : '',
       toolPolicyPrompt({ executionMode: policyExecMode, localEditPolicy }),
@@ -2038,7 +2130,9 @@ export function createCopilotRunner({
     const existingSid = isAsk || isolatedReport ? '' : nativeContextSessionId || ctx.externalSessionId || sessionMap.get(ctx.sessionId);
     // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
     const nativeCompactionRatio = 0.81;
-    const interactiveWrap = ctx.interactiveWrap;
+    const { interactiveWrap, runawayGuard } = ctx;
+    const hasPostToolHooks = Boolean(runawayGuard || interactiveWrap || superMasterMain);
+    const hasPreToolHook = hasPostToolHooks || readonly || isNoTools || Boolean(ctx.restartReplayEligible);
     const hasUserInputHandler = !isAsk && !isNoTools && !ctx.automatedTurn && typeof ctx.onQuestion === 'function';
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
       copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
@@ -2068,7 +2162,8 @@ export function createCopilotRunner({
       nativeContextEligible,
       nativeCompactionRatio: nativeContextEligible ? nativeCompactionRatio : null,
       superMasterMain,
-      hasHooks: Boolean(readonly || isNoTools || interactiveWrap || superMasterMain || ctx.restartReplayEligible),
+      hasPreToolHook,
+      hasPostToolHooks,
       hasUserInputHandler,
       hasInteractiveWrap: !superMasterMain && Boolean(interactiveWrap),
       sessionDisabledMcps,
@@ -2109,6 +2204,7 @@ export function createCopilotRunner({
     let healthy = false;
     let reconnect = false;
     let enteredSendAndWait = false;
+    let turnAuthFailed = false;
     let clientStartMs = 0;
     let sessionOpenMs = 0;
     const safeStopClient = (targetClient) => stopClientSafely(targetClient, false);
@@ -2221,8 +2317,20 @@ export function createCopilotRunner({
         });
       };
       const handoffTools = new Set(interactiveWrap ? allowedHubToolSpecs.map(({ name }) => name) : []);
-      const wrapAtToolBoundary = () => {
-        const additionalContext = interactiveWrap.takeNotice();
+      const canInvokeProjectTool = (req, name, kind) => registeredProjectTools.has(name)
+        && (kind === 'custom-tool' || kind === 'hook') && !req.serverName && req.readOnly !== false
+        && req.managedApprovalRequired !== true && req.requestSandboxBypass !== true && !ctx.signal?.aborted;
+      const wrapAtToolBoundary = (req = {}, failed = false) => {
+        const { toolResult, toolCallId, agentId, toolArgs } = req;
+        const outcome = fingerprintRunawayOutcome(!failed, toolResult?.textResultForLlm, req.error);
+        if (toolCallId && outcome.outcomeHash) {
+          runawayGuard?.observeToolFinish({
+            callId: toolCallId, subId: agentId, argsHash: fingerprintRunawayArgs(toolArgs),
+            ...outcome,
+          });
+        }
+        const additionalContext = [interactiveWrap?.takeNotice(), runawayGuard?.takePendingNudge(agentId)]
+          .filter(Boolean).join('\n\n');
         return additionalContext ? { additionalContext } : undefined;
       };
       const turnBindings = {
@@ -2253,7 +2361,16 @@ export function createCopilotRunner({
           const lowerToolName = rawToolName.toLowerCase();
           const wrapDenial = interactiveWrap?.denyTool(rawToolName, handoffTools.has(rawToolName), toolArgs);
           if (wrapDenial) return { permissionDecision: 'deny', permissionDecisionReason: wrapDenial };
-          if (!readonly && !isNoTools) return;
+          const policyDecision = turnBindings.readonlyPreToolUse(req, rawToolName, lowerToolName);
+          if (policyDecision?.permissionDecision === 'deny') return policyDecision;
+          const runawayDenial = runawayGuard?.denyToolForWrapup(rawToolName, req.toolCallId, req.agentId);
+          return runawayDenial
+            ? { permissionDecision: 'deny', permissionDecisionReason: runawayDenial }
+            : policyDecision;
+        },
+        readonlyPreToolUse: (req, rawToolName, lowerToolName) => {
+          const projectTool = isLocalProjectToolRequest(req, lowerToolName);
+          if (!readonly && !isNoTools && !projectTool) return;
           if (isNoTools || (lowerToolName === 'ask_user' && !hasUserInputHandler)) {
             logAndRecordDenial({
               phase: 'pre_tool_use',
@@ -2275,7 +2392,7 @@ export function createCopilotRunner({
             });
             return { permissionDecision: 'deny', permissionDecisionReason: 'Read-only policy denied this lifecycle tool call.' };
           }
-          if (isAsk && SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(lowerToolName)) {
+          if (isAsk && isOtherHubOrchestrationTool(lowerToolName)) {
             logAndRecordDenial({
               phase: 'pre_tool_use',
               kind: 'pre_tool_use',
@@ -2284,8 +2401,16 @@ export function createCopilotRunner({
             });
             return { permissionDecision: 'deny', permissionDecisionReason: 'Super Master ask cannot invoke Hub orchestration tools.' };
           }
-          if (isPreToolUseUnsafeReadonlyTool(lowerToolName)) {
-            if (isAsk || superMasterAutopilot || (readonlySuperMaster && isGitHubMcpTool(lowerToolName))) {
+          if (projectTool) {
+            // Returning 'ask' would strip native permission provenance.
+            if (canInvokeProjectTool(req, rawToolName, req.kind ?? 'hook')) return;
+            logAndRecordDenial({ phase: 'pre_tool_use', kind: 'pre_tool_use', toolName: rawToolName,
+              reasonCode: 'chief_project_scope_denied' });
+            return { permissionDecision: 'deny', permissionDecisionReason: 'This tool is limited to the current Owner Chief turn.' };
+          }
+          const adoPermission = readonlyAdoPermission({ ...req, kind: req.kind ?? 'hook' }, lowerToolName, isAsk, mcpScope?.name);
+          if (adoPermission === false || isPreToolUseUnsafeReadonlyTool(lowerToolName)) {
+            if (adoPermission === false || isAsk || superMasterAutopilot || (readonlySuperMaster && isGitHubMcpTool(lowerToolName))) {
               logAndRecordDenial({
                 phase: 'pre_tool_use',
                 kind: 'pre_tool_use',
@@ -2307,13 +2432,14 @@ export function createCopilotRunner({
           // Force classification on resumed sessions in case an earlier approval was remembered.
           return { permissionDecision: 'ask', permissionDecisionReason: 'Read-only policy requires a read-only permission request.' };
         },
-        onPostToolUse: interactiveWrap ? wrapAtToolBoundary : null,
-        onPostToolUseFailure: interactiveWrap ? wrapAtToolBoundary : null,
+        onPostToolUse: wrapAtToolBoundary,
+        onPostToolUseFailure: (req) => wrapAtToolBoundary(req, true),
         onUserPromptSubmitted: interactiveWrap?.instructions
           ? () => ({ additionalContext: interactiveWrap.instructions }) : null,
         onPermissionRequest: async (req) => {
           activity.touch();
           const reqToolName = String((req && req.toolName) || '').trim();
+          const lowerToolName = reqToolName.toLowerCase();
           const reqKind = String((req && req.kind) || '').trim().toLowerCase();
           const toolName = reqToolName || reqKind || 'tool';
           if (execMode === 'no_tools') {
@@ -2324,6 +2450,12 @@ export function createCopilotRunner({
               reasonCode: 'no_tools_isolation',
             });
             return denyTool('No-tools game isolation: answer directly without calling tools.');
+          }
+          if (isLocalProjectToolRequest(req, lowerToolName)) {
+            if (canInvokeProjectTool(req, reqToolName, reqKind)) return { kind: 'approve-once' };
+            logAndRecordDenial({ phase: 'permission_request', kind: reqKind, toolName,
+              reasonCode: 'chief_project_scope_denied' });
+            return denyTool('This tool is limited to the current Owner Chief turn.');
           }
           if (readonly) {
             if (reqKind === 'hook') {
@@ -2343,7 +2475,7 @@ export function createCopilotRunner({
                 ? 'Tool is outside the scoped Super Master ask.'
                 : 'Read-only policy denied this tool call. Continue with view/grep/glob/web_fetch or registered Hub orchestration tools; do not retry shell or file writes.');
             }
-            if (isAsk && (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(reqToolName.toLowerCase())
+            if (isAsk && (isOtherHubOrchestrationTool(lowerToolName)
               || reqKind === 'custom-tool' || (reqKind === 'mcp'
               && !isScopedMcpServerMatch(req.serverName, mcpScope?.name)))) {
               logAndRecordDenial({
@@ -2536,7 +2668,7 @@ export function createCopilotRunner({
           ...(builtinGitHubRead ? { githubMcpToolConfig: { additionalTools: [...GITHUB_MCP_READ_TOOLS] } } : {}),
           ...(isNoTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
           ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
-          ...((readonly || isNoTools || interactiveWrap || superMasterMain || ctx.restartReplayEligible) ? {
+          ...(hasPreToolHook ? {
             hooks: {
               onPreToolUse: turnRef
                 ? (args) => {
@@ -2546,10 +2678,10 @@ export function createCopilotRunner({
                   return turnRef.current.onPreToolUse(args);
                 }
                 : turnBindings.onPreToolUse,
-              ...(interactiveWrap || superMasterMain ? {
-                onPostToolUse: turnRef ? () => turnRef.current?.onPostToolUse?.() : turnBindings.onPostToolUse,
+              ...(hasPostToolHooks ? {
+                onPostToolUse: turnRef ? (args) => turnRef.current?.onPostToolUse?.(args) : turnBindings.onPostToolUse,
                 // The SDK failure hook's text may come from tool output, not the transport.
-                onPostToolUseFailure: turnRef ? () => turnRef.current?.onPostToolUseFailure?.() : turnBindings.onPostToolUseFailure,
+                onPostToolUseFailure: turnRef ? (args) => turnRef.current?.onPostToolUseFailure?.(args) : turnBindings.onPostToolUseFailure,
               } : {}),
               ...(superMasterMain ? {
                 onUserPromptSubmitted: () => turnRef.current?.onUserPromptSubmitted?.(),
@@ -2850,6 +2982,8 @@ export function createCopilotRunner({
       };
       effectiveSdkSid = session && session.sessionId ? String(session.sessionId) : (existingSid || '');
       let nativeCompactionFailed = false;
+      let nativeCompaction;
+      let failedCompactionCount = 0;
       const pendingCompactions = new Map();
       const readNativeCompactionState = async (probe) => {
         const pendingAtRead = new Map(pendingCompactions);
@@ -2883,8 +3017,8 @@ export function createCopilotRunner({
       };
       const verifyNativeContext = async ({ verifyThreshold = false } = {}) => {
         const stage = verifyThreshold ? 'closeout' : 'resume';
-        const reject = (reason) => {
-          if (!ctx.signal?.aborted) logger.warn(`[copilot-worker] Native context ${stage} unverified: ${reason}.`);
+        const reject = (reason, detail = '') => {
+          if (!ctx.signal?.aborted) logger.warn(`[copilot-worker] Native context ${stage} unverified: ${reason}${detail}.`);
           return reason;
         };
         if (typeof session.rpc?.eventLog?.read !== 'function') return reject('journal_unsupported');
@@ -2916,7 +3050,13 @@ export function createCopilotRunner({
               reason = 'threshold_unverified';
               if (Number.isFinite(promptTokenLimit) && promptTokenLimit > 0
                 && Number.isFinite(compactionThreshold) && compactionThreshold > 0) {
-                if (Math.abs(compactionThreshold - promptTokenLimit * nativeCompactionRatio) > 1) return reject('threshold_mismatch');
+                const expected = promptTokenLimit * nativeCompactionRatio;
+                // Allow block rounding without getting halfway from 81% to the disabled 80% default.
+                const tolerance = promptTokenLimit * 0.004;
+                if (Math.abs(compactionThreshold - expected) > tolerance) {
+                  return reject('threshold_mismatch',
+                    ` (observed=${compactionThreshold}, expected=${expected}, promptTokenLimit=${promptTokenLimit}, tolerance=${tolerance})`);
+                }
                 thresholdVerified = true;
               }
             } catch {
@@ -2937,6 +3077,8 @@ export function createCopilotRunner({
         return reject(waitingForCompaction ? 'compaction_pending' : (reason || 'probe_budget_exhausted'));
       };
       const mcpMeta = { servers: new Map() };
+      let contextUsage = null;
+      let assistantUsage = null;
       const askLifecycle = isAsk ? ctx.askLifecycle : null;
       let askTurnStarted = false;
       let confirmAskAbort;
@@ -2952,6 +3094,11 @@ export function createCopilotRunner({
         ? session.on((ev) => {
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
+          if (enteredSendAndWait && !isAsk) {
+            const usage = readCopilotUsageEvent(ev);
+            if (usage && evType === 'session.usage_info') contextUsage = usage;
+            else if (usage) assistantUsage = usage;
+          }
           if (!ev?.checkpoint && hasCopilotProgress(evType, evData)) activity.touch();
           if (!ev?.agentId && !ev?.checkpoint) {
             if (evType === 'assistant.turn_start') {
@@ -2966,10 +3113,27 @@ export function createCopilotRunner({
               askLifecycle.terminal('cancelled');
               confirmAskAbort();
             }
-            if (evType === 'session.compaction_start') pendingCompactions.set(evData.compactionAttemptId || '', ev);
-            if (evType === 'session.compaction_complete') {
+            if (evType === 'session.compaction_start') {
+              pendingCompactions.set(evData.compactionAttemptId || '', ev);
+              activity.touch();
+              ctx.onTool?.('正在原生压缩上下文…');
+            } else if (evType === 'session.compaction_complete') {
               pendingCompactions.delete(evData.compactionAttemptId || '');
-              if (evData.success !== true) nativeCompactionFailed = true;
+              const success = evData.success === true;
+              if (!success) nativeCompactionFailed = true;
+              if (nativeContextEligible && enteredSendAndWait) {
+                if (success) {
+                  // Keep all optional measurements from the same (latest) successful compaction.
+                  nativeCompaction = { count: (nativeCompaction?.count || 0) + 1 };
+                  for (const key of ['preCompactionTokens', 'postCompactionTokens', 'tokensRemoved', 'messagesRemoved']) {
+                    if (Number.isSafeInteger(evData[key]) && evData[key] > 0) nativeCompaction[key] = evData[key];
+                  }
+                } else if (evData.success === false) {
+                  failedCompactionCount++;
+                }
+              }
+              activity.touch();
+              ctx.onTool?.(success ? '原生上下文压缩完成，继续处理…' : '原生上下文压缩异常，将重建会话检查点…');
             }
           }
           if (evType === 'tool.execution_start' && !ev?.checkpoint) {
@@ -3006,7 +3170,7 @@ export function createCopilotRunner({
           Promise.resolve().then(() => session.abort()).catch(() => {});
         }
       };
-      const onAbort = () => triggerAbort(isAsk ? ctx.signal.reason : new Error('已取消执行'));
+      const onAbort = () => triggerAbort(resolveAbortError(ctx.signal, { preferReason: isAsk }));
       const turnStartedAt = Date.now();
       const { leaseBudgets } = ctx;
       const stopLease = startTurnLease({
@@ -3021,7 +3185,7 @@ export function createCopilotRunner({
       const activeSessionKeys = new Set([ctx.sessionId, ctx.turnQueueKey || ctx.sessionId]);
       if (!ctx.participantId && ctx.hubSessionId) activeSessionKeys.add(ctx.hubSessionId);
       try {
-        if (ctx.signal?.aborted) throw new Error('已取消执行');
+        if (ctx.signal?.aborted) throw resolveAbortError(ctx.signal, { preferReason: isAsk });
         if (ctx.signal) ctx.signal.addEventListener('abort', onAbort, { once: true });
         if (!isAsk) for (const key of activeSessionKeys) activeSdkSessions.set(key, session);
         const sdkAttachments = (ctx.attachments || [])
@@ -3081,7 +3245,11 @@ export function createCopilotRunner({
           ...(observedModel ? { effectiveModel: observedModel } : {}),
           responseEvidence: copilotReplyEvidence(state),
           ...(nativeContextVerified ? { nativeContext: true } : {}),
+          ...(nativeCompaction || failedCompactionCount ? { nativeCompaction: {
+            ...nativeCompaction, ...(failedCompactionCount ? { failedCount: failedCompactionCount } : {}),
+          } } : {}),
           ...(nativeContextCheckpointRequired ? { nativeContextCheckpointRequired } : {}),
+           ...(contextUsage || assistantUsage ? { copilotUsage: { ...contextUsage, ...assistantUsage } } : {}),
           telemetry: {
             ...telemetry.snapshot(),
             // Acceptance by the SDK describes the session configuration, not the response.
@@ -3091,6 +3259,8 @@ export function createCopilotRunner({
       } catch (error) {
         if (!enteredSendAndWait && error?.failurePhase === 'native_context') throw error;
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);
+        turnAuthFailed = isCopilotAuthError(err.message);
+        if (turnAuthFailed) quota.invalidateAuth(false);
         err.telemetry = telemetry.snapshot();
         err.failurePhase = 'mid_turn';
         err.zeroSideEffect = false;
@@ -3103,7 +3273,10 @@ export function createCopilotRunner({
         triggerAbort(err);
         throw err;
       } finally {
-        if (enteredSendAndWait) interactiveWrap?.stop();
+        if (enteredSendAndWait) {
+          interactiveWrap?.stop();
+          if (!turnAuthFailed) quota.afterTurn();
+        }
         stopLease();
         if (askAborted && askTurnStarted && aborted) {
           // An abort RPC or wait timeout alone does not mean the isolated turn stopped.
@@ -3134,6 +3307,7 @@ export function createCopilotRunner({
           const hasPartial = Boolean(typeof error.partialText === 'string' && error.partialText.trim());
           const authFailure = isCopilotAuthError(error.message || '');
           if (authFailure) {
+            if (!turnAuthFailed) quota.invalidateAuth(false);
             healthy = false;
             error.authRequired = { kind: 'copilot' };
           }
@@ -3220,6 +3394,12 @@ export function createCopilotRunner({
 
   return {
     askAttemptEvidence: true,
+    startQuotaPolling(mod) {
+      if (engine !== 'sdk') return;
+      quotaSdk = mod;
+      quota.start();
+    },
+    getCopilotQuota: quota.getSnapshot,
     getSkillBudgetInfo() {
       return skillBudgetInfo ? { ...skillBudgetInfo } : null;
     },
@@ -3269,16 +3449,17 @@ export function createCopilotRunner({
       return mcpController.disposeAll();
     },
     async invalidateAuthCache() {
+      quota.invalidateAuth();
       await Promise.all([
         askPool.invalidateIdle().catch(() => {}),
         turnPool.invalidateIdle().catch(() => {}),
       ]);
     },
     drainIdle() {
-      return Promise.all([turnPool.drainIdle(), mcpController.disposeAll()]);
+      return Promise.all([quota.stop(), turnPool.drainIdle(), mcpController.disposeAll()]);
     },
     stop() {
-      return Promise.all([askPool.stop(), turnPool.stop(), mcpController.disposeAll()]);
+      return Promise.all([quota.stop(), askPool.stop(), turnPool.stop(), mcpController.disposeAll()]);
     },
     async runTurn(turnCtx) {
       if (ownerOnly && (!turnCtx.member || turnCtx.member.role !== 'owner')) {

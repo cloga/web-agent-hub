@@ -9,16 +9,17 @@ const source = fs.readFileSync(new URL('../../web/decision-inbox.js', import.met
 const context = vm.createContext({});
 vm.runInContext(source, context);
 
-function makeInbox() {
+function makeInbox(options = {}) {
   class Element {
     children = [];
     dataset = {};
     events = {};
+    attributes = {};
     classList = { add() {} };
     set textContent(value) { this.text = value; this.children = []; }
     get textContent() { return this.text || this.children.map((child) => child.textContent).join(''); }
     append(...children) { this.children.push(...children); }
-    setAttribute() {}
+    setAttribute(name, value) { this.attributes[name] = value; }
     querySelectorAll() { return []; }
     addEventListener(event, callback) { this.events[event] = callback; }
   }
@@ -28,8 +29,101 @@ function makeInbox() {
   });
   vm.runInContext(source, browser);
   const list = new Element();
-  return { list, inbox: new browser.DecisionInbox({ tabs: new Element(), list }), browser };
+  return { list, inbox: new browser.DecisionInbox({ tabs: new Element(), list, ...options }), browser };
 }
+
+test('a project inbox retains individual actions but cannot invoke owner-wide bulk operations', async () => {
+  const requests = [];
+  const { inbox, list } = makeInbox({ allowBulk: false,
+    api: async (path) => { requests.push(path); return { workOrder: {} }; },
+    refresh: async () => {}, onUpdate: () => {}, confirm: () => true,
+  });
+  const order = { roomId: 'owner-ledger', workOrderId: 'decision', bucket: 'needs_decision',
+    status: 'failed', decisionAbandonEligible: true };
+  inbox.render([order]);
+  assert.equal(inbox.canSelectDecision(order), false);
+  assert.equal(list.children.find((card) => card.dataset.ledgerWoId === order.workOrderId)?.dataset.ledgerWoId, 'decision');
+  await inbox.bulkResolve();
+  await inbox.bulkResolve([order.workOrderId]);
+  await inbox.decide(order, 'resolve');
+  assert.deepEqual(requests, ['/api/super-master/work-orders/decision/decision']);
+});
+
+test('decision conflicts refresh the card without replaying the rejected request', async () => {
+  for (const [code, remains] of [['STALE_HUMAN_DECISION', true], ['STALE_HUMAN_DECISION', false], ['DECISION_NOT_REQUIRED', false]]) {
+    const order = { roomId: 'sm', workOrderId: 'original', status: 'blocked', bucket: 'needs_decision',
+      updatedAt: '2026-12-17T00:00:00Z' };
+    const latest = { ...order, updatedAt: '2026-12-17T00:01:00Z', humanDecisionVersion: 1,
+      bucket: remains ? 'needs_decision' : 'completed_digest' };
+    const requests = [];
+    let refreshes = 0;
+    const { inbox, list } = makeInbox({
+      api: async (_path, options) => {
+        requests.push(JSON.parse(options.body));
+        if (requests.length === 1) throw Object.assign(new Error('Outdated decision'), { status: 409, data: { code } });
+        return { workOrder: latest };
+      },
+      refresh: async () => {
+        refreshes++;
+        assert.equal(inbox.requests.size, 0);
+        inbox.render([latest]);
+      },
+      onUpdate: () => {},
+    });
+    inbox.render([order]);
+    await inbox.decide(order, 'resolve');
+    assert.equal(refreshes, 1, code);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].expectedUpdatedAt, order.updatedAt);
+    assert.equal(list.children.some((card) => card.dataset.ledgerWoId === order.workOrderId), remains);
+    if (remains) {
+      assert.match(list.textContent, /工单状态有变化.*重新确认/);
+      await inbox.decide(inbox.orders[0], 'resolve');
+      assert.equal(requests[1].expectedUpdatedAt, latest.updatedAt);
+      assert.equal(requests[1].expectedDecisionVersion, latest.humanDecisionVersion);
+    }
+  }
+});
+
+test('rework feedback sits by the actions and only a continuation error offers a draft handoff', async () => {
+  const prompts = [];
+  let continuation;
+  let chatFailed = true;
+  const { inbox, list } = makeInbox({
+    api: async () => { throw Object.assign(new Error('Append unavailable'), { status: 403, data: { continuation } }); },
+    chatRetry: async (order, prompt) => {
+      if (chatFailed) throw new Error('未找到可用的 Super Master');
+      prompts.push(prompt);
+    },
+  });
+  const order = { roomId: 'sm_previous', workOrderId: 'order', targetSessionId: 'exec',
+    bucket: 'needs_decision', status: 'failed' };
+  const key = 'sm_previous:order';
+  inbox.drafts.set(key, { note: '保留公开 API\n只重做存储层。', rework: true });
+  inbox.render([order]);
+  const inlineFeedback = () => {
+    const { children } = list.children.find((card) => card.dataset.ledgerWoId === 'order');
+    const actions = children.findIndex((node) => node.children.some((button) => button.dataset.decisionAction === 'reject_rework'));
+    assert.equal(children[actions + 2].children[0]?.textContent, '打开执行会话');
+    assert.equal(children[actions + 3].children[0]?.textContent, '查看详情');
+    const banner = children[actions + 1];
+    assert.equal(banner.children[0]?.attributes.role, 'alert');
+    return banner;
+  };
+  await inbox.decide(order, 'reject_rework');
+  assert.equal(inlineFeedback().children.length, 1);
+
+  continuation = { required: true };
+  await inbox.decide(order, 'reject_rework');
+  assert.match(inlineFeedback().textContent, /意见已保留.*不会自动发送/);
+  const handoff = () => inlineFeedback().children.find((child) => child.textContent === '发给 Super Master 新建续跑单');
+  await handoff().events.click();
+  assert.match(inlineFeedback().textContent, /打开聊天失败/);
+  chatFailed = false;
+  await handoff().events.click();
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /continuationOf: sm_previous\/order\n返工意见：保留公开 API\n只重做存储层。/);
+});
 
 function openSection(parent, label) {
   const details = parent.children.find((child) => child.children[0]?.textContent === label);
@@ -87,7 +181,7 @@ test('focused inbox follows the backend bucket and never labels archived escalat
     const card = list.children.find((child) => child.dataset.ledgerWoId === base.workOrderId);
     assert.ok(card);
     assert.match(card.children[0].children[1].textContent, new RegExp(label));
-    const details = openSection(card, '查看验收详情');
+    const details = openSection(card, '查看详情');
     if (bucket !== 'needs_decision') assert.doesNotMatch(details.textContent, /为何需你拍板|需要拍板|需你介入/);
     else assert.match(details.textContent, /自动返工.*无法启动/);
   }
@@ -101,7 +195,7 @@ test('explicit stop and ordinary follow-up are not execution failure or rework',
   ]) {
     const order = { roomId: 'sm', workOrderId: verificationStatus, status, verificationStatus, bucket };
     inbox.render([order], { focusWorkOrderId: order.workOrderId });
-    const details = openSection(list.children[0], '查看验收详情');
+    const details = openSection(list.children[0], '查看详情');
     assert.match(details.textContent, expected);
     assert.doesNotMatch(details.textContent, unrelated);
   }
@@ -118,10 +212,10 @@ test('a later dispatch failure is not part of an older verifier round', () => {
     verificationEvidence: `${review}\n${failure}`,
     verificationHistory: [{ verdict: 'rejected', evidence: review, at, verificationRunId: 'example-run' }],
   }]);
-  const acceptance = openSection(list.children[0], '查看验收详情');
-  const rounds = acceptance.children.find((child) => child.children[0]?.textContent === '验收经过');
-  assert.match(openSection(rounds, '阅读本单留存说明').textContent, new RegExp(failure));
-  assert.doesNotMatch(openSection(rounds, '阅读最近一轮说明').textContent, new RegExp(failure));
+  const acceptance = openSection(list.children[0], '查看详情');
+  const rounds = acceptance.children.find((child) => child.className === 'inbox-review');
+  assert.match(acceptance.children.find((child) => child.className === 'inbox-retained').textContent, new RegExp(failure));
+  assert.doesNotMatch(rounds.textContent, new RegExp(failure));
 });
 
 test('retained evidence on a new delivery is not presented as the current round', () => {
@@ -131,11 +225,11 @@ test('retained evidence on a new delivery is not presented as the current round'
     roomId: 'sm', workOrderId: 'new-delivery', status: 'running', bucket: 'in_flight',
     verificationStatus: 'pending_delivery', verificationEvidence: evidence,
   }]);
-  const acceptance = openSection(list.children[0], '查看验收详情');
-  const rounds = acceptance.children.find((child) => child.children[0]?.textContent === '验收经过');
-  assert.match(rounds.textContent, /未确认.*属于哪一轮/);
-  assert.match(openSection(rounds, '阅读本单留存说明').textContent, new RegExp(evidence));
-  const raw = openSection(acceptance, '查看验收原文');
+  const acceptance = openSection(list.children[0], '查看详情');
+  const retained = acceptance.children.find((child) => child.className === 'inbox-retained');
+  assert.match(retained.textContent, /未确认.*属于哪一轮/);
+  assert.match(retained.textContent, new RegExp(evidence));
+  const raw = openSection(acceptance, '原始完整记录（含复制）');
   assert.match(raw.textContent, /留存验收说明上一版通过/);
   assert.doesNotMatch(raw.textContent, /当前验收说明/);
 });
@@ -229,10 +323,10 @@ test('release status renders verified evidence per stage and leaves missing stag
   inbox.render([{ ...partialOrder, releaseStatus }], { focusWorkOrderId: partialOrder.workOrderId });
   const card = list.children.find((child) => child.dataset.ledgerWoId === partialOrder.workOrderId);
   assert.ok(card);
-  const details = openSection(card, '查看验收详情');
+  const details = openSection(card, '查看详情');
   assert.match(details.textContent, /合并：已合并部署：已部署宿主更新：未确认/);
   assert.doesNotMatch(details.textContent, /abc1234|0\.2\.73/);
-  const sourceDetails = openSection(details, '查看验收原文');
+  const sourceDetails = openSection(details, '原始完整记录（含复制）');
   assert.match(sourceDetails.textContent, /"prNumber": 39/);
   assert.match(sourceDetails.textContent, /"version": "0\.2\.73"/);
   assert.match(sourceDetails.textContent, /"sha": "abc123456789"/);

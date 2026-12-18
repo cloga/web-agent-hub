@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { promisify } = require('node:util');
 const { gzip, gunzip } = require('node:zlib');
 const { getRow, tableRows, writeConflict } = require('./tablePagination');
+const { WORK_ORDER_INBOX_PR_IDENTITY_VERSION } = require('./storeShared');
 
 const compress = promisify(gzip);
 const decompress = promisify(gunzip);
@@ -127,7 +128,7 @@ class WorkOrderLedgerIndex {
   async load(roomId, head) {
     const cached = this.rooms.get(roomId);
     if (cached?.generation === head.generation && cached.revision === head.revision) return cached;
-    const blob = this.blobs.getBlockBlobClient(`ledger-checkpoints/v1/${roomId}/${head.generation}.json.gz`);
+    const blob = this.blobs.getBlockBlobClient(`ledger-checkpoints/v${WORK_ORDER_INBOX_PR_IDENTITY_VERSION}/${roomId}/${head.generation}.json.gz`);
     const baseline = cached?.generation === head.generation && cached.revision <= head.revision
       ? cached : await this._loadCheckpoint(blob, head);
     const entry = {

@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "deepseek-ai/deepseek-harness",
-  "releaseTag": "dsh-v0.3.0-rc.2",
-  "version": "0.3.0-rc.2",
-  "publishedAt": "2026-12-14T08:36:36Z",
-  "verifiedAt": "2026-12-15",
+  "releaseTag": "dsh-v0.3.0-rc.3",
+  "version": "0.3.0-rc.3",
+  "publishedAt": "2026-12-16T08:22:41Z",
+  "verifiedAt": "2026-12-17",
   "cordisRange": "~4.2.0",
   "contract": {
     "bundle": {

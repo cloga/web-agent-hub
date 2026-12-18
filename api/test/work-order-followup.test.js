@@ -14,7 +14,7 @@ const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const { handleWatchBatches } = require('../src/functions/watchBatches');
 const { handleNegotiate, handlePubsubCommand } = require('../src/functions/pubsub');
-const { handleSessionQueue } = require('../src/functions/sessionQueue');
+const { filterQueuePendingTurns, handleSessionQueue } = require('../src/functions/sessionQueue');
 const { sessionGroup } = require('../src/lib/protocol');
 const { createWatchBatch, reconcileWatchBatch } = require('../src/lib/watchBatch');
 const { AUTO_WAKE_HIGH_RISK_MODEL, FOLLOWUP_BATCH_WINDOW_MS, flushCoalescedFollowupBatches } = require('../src/lib/workOrderFollowupBatch');
@@ -44,6 +44,7 @@ const {
   disposeWorkOrderFollowup,
   markFollowupWakePending,
   wakeWorkOrderFollowup,
+  authorizeFollowupWake,
   reconcileFollowupTurnCompleted,
   reconcileWorkOrderFollowup,
   resolveFollowupOwnerSession,
@@ -173,7 +174,7 @@ test('routed follow-up HTTP actions keep durable ownership and do not expose the
   const repo = 'cloga/web-agent-hub';
   await store.upsertHost({ hostId: sm.hostId, adapterType: 'copilot-cli', lastSeenAt: new Date(nowMs).toISOString() });
   await store.upsertHost({ hostId: 'host_routed', adapterType: 'copilot-cli', modelsSource: 'live',
-    models: [AUTO_WAKE_HIGH_RISK_MODEL], lastSeenAt: new Date(nowMs).toISOString() });
+    controlPlane: { sdkAvailable: true }, models: [AUTO_WAKE_HIGH_RISK_MODEL], lastSeenAt: new Date(nowMs).toISOString() });
   await store.upsertHost({ hostId: 'host_worker', adapterType: 'dsh', capabilities: { github: true, scopedTools: true },
     lastSeenAt: new Date(nowMs).toISOString(), workspaceTree: [
       { workspaceId: 'ws_1', title: 'hub', path: '/tmp/hub', git: { repo, pushHealth: 'healthy', canCreatePr: true, canGitPush: true } },
@@ -206,6 +207,31 @@ test('routed follow-up HTTP actions keep durable ownership and do not expose the
   const dispatch = { ...bound, targetHostId: 'host_worker', projectRepo: repo,
     prompt: 'Continue the bound work order', executionMode: 'readonly', followup: { nextGoal: 'Check C after B' },
     followupOf: { workOrderId: order.workOrderId } };
+
+  await t.test('polling rechecks host health and capability before exposing an already queued wake', async (t) => {
+    const pending = await store.getPendingTurn('host_routed', envelope.turnId);
+    const poll = () => filterQueuePendingTurns(store, [pending]);
+    const runner = await store.getSession(runnerId);
+    const source = await store.getMessage(runnerId, bound.sourceMessageId);
+    const authorize = () => authorizeFollowupWake(store, runner, { memberId: 'owner', role: 'owner' },
+      new Map(), source, envelope.turnId);
+    const eligible = { hostId: 'host_routed', adapterType: 'copilot-cli', status: 'idle',
+      controlPlane: { sdkAvailable: true } };
+    for (const [name, overrides] of [
+      ['DSH adapter', { adapterType: 'dsh' }],
+      ['SDK unavailable', { controlPlane: { sdkAvailable: false } }],
+      ['SDK unconfirmed', { controlPlane: {} }],
+      ['read-only disabled', { controlPlane: { sdkAvailable: true, readonlyCapable: false } }],
+      ['unhealthy status', { status: 'error' }],
+    ]) await t.test(name, async (t) => {
+      t.after(() => store.upsertHost(eligible));
+      assert.equal(await authorize(), true);
+      assert.equal((await poll()).length, 1);
+      await store.upsertHost({ ...eligible, ...overrides });
+      assert.equal(await authorize(), false);
+      assert.equal((await poll()).length, 0);
+    });
+  });
 
   await t.test('member session listings and direct history omit the hidden runner', async () => {
     const list = await handleListSessions(request('', null, { headers: memberHeaders, search: '?includeVerifierSessions=1' }));
@@ -325,6 +351,7 @@ function makeFakeDispatch(store, dispatchedEnvelopes = []) {
     if (opts.authorizeDispatch && !(await opts.authorizeDispatch())) {
       return { delivered: false, reason: 'unauthorized' };
     }
+
     const pending = await s.enqueuePendingTurn(hostId, envelope.turnId, envelope);
     if (opts.beforeSend) {
       const ok = await opts.beforeSend();
@@ -343,6 +370,52 @@ function makeRunnerContext(sm) {
     handoverContext: '',
   });
 }
+
+test('a follow-up waits for the full human activity window without spending a wake attempt', async (t) => {
+  const key = 'HUB_BACKGROUND_WAKE_HUMAN_COOLDOWN_MS';
+  const previous = process.env[key];
+  delete process.env[key];
+  t.after(() => {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  });
+  const { store, sm, order } = await seedFixture();
+  const nowMs = Date.now();
+  await store.updateSession(sm.sessionId, { lastHumanActivityAt: new Date(nowMs - 44999).toISOString() });
+  await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+    precondition: { kind: 'verified' }, nextGoal: 'Report completion',
+    ownerMemberId: 'owner', ownerSuperMasterSessionId: sm.sessionId,
+  });
+  await store.mutateWorkOrder(sm.sessionId, order.workOrderId, () => ({
+    patch: { status: 'completed', verificationStatus: 'verified', verificationRunId: 'vr_cooldown' },
+  }));
+  const marked = await markFollowupWakePending(store, sm.sessionId, order.workOrderId, {
+    trigger: 'verified', eventKey: 'cooldown',
+  });
+  assert.equal(marked.triggered, true);
+  const dispatched = [];
+  const wake = (at) => wakeWorkOrderFollowup({
+    store, order: marked.workOrder, nowMs: at,
+    dispatch: makeFakeDispatch(store, dispatched),
+    authorizeRunner: async () => true,
+    buildRunnerContext: makeRunnerContext(sm),
+  });
+  const deferred = await wake(nowMs);
+  assert.equal(deferred.followupHook.wakeAttempts, 0);
+  assert.equal(dispatched.length, 0);
+  const enqueued = await wake(nowMs + 1);
+  assert.equal(enqueued.followupHook.status, FOLLOWUP_STATUSES.ENQUEUED);
+  assert.equal(dispatched.length, 1);
+});
+
+test('a real L3 follow-up bypasses the human cooldown but not the existing busy guard', async () => {
+  const { deferBackgroundWakeForHuman, isUrgentFollowupTrigger } = require('../src/lib/backgroundWakePriority');
+  const nowMs = Date.now();
+  const session = { lastHumanActivityAt: new Date(nowMs).toISOString() };
+  const urgent = isUrgentFollowupTrigger({ pendingHumanApproval: true, followupHook: {} });
+  assert.equal(deferBackgroundWakeForHuman(session, { nowMs, urgent }), false);
+  assert.equal(deferBackgroundWakeForHuman({ ...session, queuedTurns: [{ id: 'human' }] }, { nowMs, urgent }), true);
+});
 
 test('AC1: explicit registration, query, cancel, idempotency, and concurrent terminal registration', async () => {
   const { store, sm, order } = await seedFixture();
@@ -490,6 +563,75 @@ test('AC2: synthetic A->B with no new user message & browser closed wakes Super 
     workOrderId: 'wo_b_1',
     linkedAt: disposed.followup.successorWorkOrder.linkedAt,
   });
+});
+
+test('PR follow-ups use canonical repository identity for registration, deduplication and evidence', () => {
+  const precondition = { kind: 'pr_merged', prNumber: 42, repo: 'cloga/web-agent-hub' };
+  const nextGoal = 'Run post-merge release check';
+  const expected = normalizeFollowupSpec({ precondition, nextGoal });
+  for (const repo of [
+    'https://github.com/CLOGA/Web-Agent-Hub.git/',
+    'git@github.com:CLOGA/Web-Agent-Hub.git',
+    'ssh://git@github.com/CLOGA/Web-Agent-Hub',
+  ]) {
+    const explicit = normalizeFollowupSpec({ precondition: { ...precondition, repo }, nextGoal });
+    const inferred = normalizeFollowupSpec({ precondition: { kind: 'pr_merged', prNumber: 42 }, nextGoal }, { boundRepo: repo });
+    assert.deepEqual(explicit, expected);
+    assert.deepEqual(inferred, expected);
+    assert.equal(hasTrustedPrMergedEvidence({
+      repo, prNumber: 42, merged: true, isDraft: false, state: 'merged', mergeCommitSha: 'deadbeef1234',
+    }, precondition), true);
+  }
+});
+
+test('PR follow-ups reject invalid explicit repository identities instead of falling back', () => {
+  const boundRepo = 'cloga/web-agent-hub';
+  const precondition = { kind: 'pr_merged', prNumber: 42, repo: boundRepo };
+  const spec = { nextGoal: 'Run post-merge release check' };
+  for (const repo of [
+    'https://user:example@github.com/cloga/web-agent-hub',
+    'cloga/web-agent-hub\n',
+    '../web-agent-hub',
+    'cloga/..',
+    'https://github.com/cloga/tmp/../web-agent-hub',
+    'https://github.com/cloga/web-agent-hub/pull/42',
+    'https://github.com/cloga/web-agent-hub?',
+    'https://github.com/cloga/web-agent-hub#',
+    'https://git.example.test/cloga/web-agent-hub',
+    'cloga/*',
+    false,
+  ]) {
+    assert.throws(() => normalizeFollowupSpec({ ...spec, precondition: { ...precondition, repo } }, { boundRepo }),
+      { status: 400, code: 'INVALID_FOLLOWUP_REPO' }, JSON.stringify(repo));
+    const evidence = { repo, prNumber: 42, merged: true, state: 'merged', mergeCommitSha: 'deadbeef1234' };
+    assert.equal(hasTrustedPrMergedEvidence(evidence, precondition), false);
+    assert.equal(hasTrustedPrMergedEvidence(evidence, { ...precondition, repo }), false);
+  }
+  assert.throws(() => normalizeFollowupSpec({
+    ...spec, precondition: { ...precondition, repo: 'ssh://git@github.com/Other/Web-Agent-Hub.git' },
+  }, { boundRepo }), { status: 400, code: 'FOLLOWUP_REPO_MISMATCH' });
+  assert.throws(() => normalizeFollowupSpec({ ...spec, precondition }, {
+    boundRepo: 'https://dev.azure.com/example/project/_git/web-agent-hub',
+  }), { status: 400, code: 'FOLLOWUP_REPO_MISMATCH' });
+});
+
+test('disposing a follow-up does not link two unrecognized repository identities', async () => {
+  const { store, sm, order } = await seedFixture();
+  await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, { nextGoal: 'Check the successor' });
+  await store.mutateWorkOrder(sm.sessionId, order.workOrderId, (current) => ({
+    patch: { followupHook: { ...current.followupHook, projectRepo: 'cloga/..' } },
+  }));
+  const successor = await store.createWorkOrder(sm.sessionId, {
+    ...order, workOrderId: 'wo_bad_repo', configSnapshot: { projectRepo: { repo: 'cloga/..' } },
+  });
+  const attempted = await disposeWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+    disposition: 'dispatched_successor',
+    successorWorkOrder: { roomId: sm.sessionId, workOrderId: successor.workOrderId },
+    verifySuccessorExists: true,
+  });
+  assert.equal(attempted.status, 403);
+  assert.equal(attempted.code, 'FOLLOWUP_REPO_MISMATCH');
+  assert.equal((await store.getWorkOrder(sm.sessionId, order.workOrderId)).followupHook.successorWorkOrder, null);
 });
 
 test('AC2 strict pr_merged gate: completed, Draft, green CI, verified-only, and cross-repo PR are never treated as merged', async () => {

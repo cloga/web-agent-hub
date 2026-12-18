@@ -6,6 +6,8 @@ const { isWorkOrderTimeout, loadBoundedPivotRoot, escapeXmlText } = require('./s
 const { LEAD_TRIAGE, LEAD_TRIAGE_CONTINUATION, leadContinuationAuthorized } = require('./leadTriage');
 const { canMemberAccessSession } = require('./auth');
 const { canAccessContinuation } = require('./workOrderContinuation');
+const { requiresRepoWrite } = require('./workOrderDequeueRouting');
+const { requiredToolchainTaints } = require('./clusterModel');
 
 const TIMEOUT_SUGGESTION = '自动超时续跑额度已用尽。任务体量可能过大，建议拆成 2 个独立 PR，先核查残留 worktree 与已交付证据，再处理剩余缺口。';
 const reference = (order) => ({ roomId: order.roomId, workOrderId: order.workOrderId });
@@ -77,10 +79,11 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
     && order.verificationStatus === LEAD_TRIAGE && order.triageWakeSessionId === leadTriageSessionId
     && !order.stoppedAt && !order.supersededBy && !order.humanResolvedAt && !order.pendingHumanApproval
     : null;
+  const isWriteTask = requiresRepoWrite(workOrder.configSnapshot?.executionMode);
   if (!(current ? current(workOrder) : isWorkOrderTimeout(workOrder)) || workOrder.sessionRole === 'super_master_verifier'
     || ownerSession?.sessionRole === 'super_master_verifier'
-    || !['', 'implementation', 'refactor'].includes(workOrder.taskType || workOrder.configSnapshot?.taskType || '')
-    || workOrder.configSnapshot?.executionMode === 'readonly'
+    || (!isWriteTask && !leadTriageSessionId)
+    || (isWriteTask && !['', 'implementation', 'refactor'].includes(workOrder.taskType || workOrder.configSnapshot?.taskType || ''))
     || workOrder.pendingHumanApproval || workOrder.pendingApproval || workOrder.humanResolvedAt
     || workOrder.humanApprovedAt || (workOrder.humanDecisions || []).some((decision) => decision.status === 'pending')
     || active(workOrder)) return { handled: false };
@@ -88,6 +91,13 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
   const root = await loadBoundedPivotRoot(store, workOrder);
   const source = reference(workOrder);
   const kind = leadTriageSessionId ? LEAD_TRIAGE_CONTINUATION : 'timeout_continuation';
+  const exhausted = {
+    handled: false, exhausted: true,
+    ...(leadTriageSessionId ? {
+      boundary: 'lead_reassign_budget_exhausted',
+      reason: '自动改派额度已用尽（同一任务链已自动改派过 1 次），无法继续自动切换节点，请结合失败节点报错人工改派或处理。',
+    } : { suggestion: TIMEOUT_SUGGESTION }),
+  };
   const dispatchKey = `${leadTriageSessionId ? 'leadtriage' : 'timeout'}_${crypto.createHash('sha256').update(`${root.roomId}/${root.workOrderId}`).digest('hex').slice(0, 40)}`;
   const sharedReservation = workOrder.continuationReservation;
   if (sharedReservation && sharedReservation.key !== `${kind}:${dispatchKey}`) {
@@ -118,33 +128,37 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
     return retireTimeout(store, workOrder, replacement, nowMs, current);
   }
   if (root[field]?.count && !sameReference(root[field].source, source)) {
-    return { handled: false, exhausted: true, suggestion: TIMEOUT_SUGGESTION };
+    return exhausted;
   }
   if (root[field]?.state === 'blocked') {
     return { handled: false, reason: root[field].reason };
   }
-  const candidates = hosts.filter((host) => host.online === true && isHostExecutionHealthy(host, { requireSdk: true })
+  const candidates = hosts.filter((host) => host.online === true && host.status !== 'offline'
+    && isHostExecutionHealthy(host, { requireSdk: true })
     && !normalizeHostCapacity(host).draining && host.controlPlane?.probes?.spawnPipe?.ok !== false
-    && host.pushHealth !== 'blocked' && !['blocked', 'warning'].includes(host.matchedWorkspacePushHealth)
-    && (!workOrder.configSnapshot?.projectRepo?.repo || (hasRepoWriteToolchains(host)
-      && capabilityRank(host) < 2 && gitPushRank(host) < 2)));
+    && requiredToolchainTaints(host, workOrder.configSnapshot?.requiredToolchains).length === 0
+    && (!isWriteTask || (host.pushHealth !== 'blocked' && !['blocked', 'warning'].includes(host.matchedWorkspacePushHealth)
+      && (!workOrder.configSnapshot?.projectRepo?.repo || (hasRepoWriteToolchains(host)
+        && capabilityRank(host) < 2 && gitPushRank(host) < 2)))));
   const byLoad = createHostLoadComparator(hosts.filter((host) => host.online === true), nowMs);
-  const checkpointHost = localCheckpointHost(workOrder);
+  const checkpointHost = isWriteTask ? localCheckpointHost(workOrder) : '';
   const chosen = candidates.sort((a, b) => (
-    capabilityRank(a) - capabilityRank(b)
-    || gitPushRank(a) - gitPushRank(b)
+    (isWriteTask ? capabilityRank(a) - capabilityRank(b) || gitPushRank(a) - gitPushRank(b) : 0)
     || Number(b.hostId === checkpointHost) - Number(a.hostId === checkpointHost)
     || byLoad(a, b)
     || a.hostId.localeCompare(b.hostId)
   ))[0];
-  if (!chosen) return { handled: false, reason: 'No healthy authorized project host is online.' };
+  if (!chosen) return leadTriageSessionId ? {
+    handled: false, boundary: 'no_healthy_alternate_host',
+    reason: '安全改派受限：没有可用的授权同仓库健康备选节点，已回交父 Super Master 主会话。',
+  } : { handled: false, reason: 'No healthy authorized project host is online.' };
   const leaseId = crypto.randomUUID();
   const claim = await store.mutateWorkOrder(root.roomId, root.workOrderId, (latest) => {
     if (sameReference(latest, source) && (active(latest) || latest.supersededBy
       || latest.humanResolvedAt || latest.pendingHumanApproval || (current && !current(latest)))) return { abort: true };
     const previous = latest[field];
-    if (previous?.count && (!sameReference(previous.source, source)
-      || previous.state !== 'preparing' || previous.leaseUntil > nowMs)) return { abort: true };
+    if (previous?.count && !sameReference(previous.source, source)) return { abort: true, result: { exhausted: true } };
+    if (previous?.count && (previous.state !== 'preparing' || previous.leaseUntil > nowMs)) return { abort: true };
     const targetHostId = candidates.some((host) => host.hostId === previous?.targetHostId)
       ? previous.targetHostId : chosen.hostId;
     return { patch: { [field]: {
@@ -153,6 +167,7 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
       ...(leadTriageSessionId ? { triageSessionId: leadTriageSessionId } : {}),
     } }, result: { claimed: true } };
   });
+  if (claim.result?.exhausted) return exhausted;
   if (!claim.result?.claimed) {
     const latest = await store.getWorkOrder(workOrder.roomId, workOrder.workOrderId);
     return { handled: true, pending: Boolean(current?.(latest)), workOrder: latest };

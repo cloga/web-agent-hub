@@ -28,6 +28,59 @@ function temporary(t) {
 const unavailableGh = async () => { throw Object.assign(new Error('gh unavailable'), { code: 'ENOENT' }); };
 const execFileAsync = promisify(execFile);
 
+test('shared memory tool is readonly and binds its request to the executing turn', async () => {
+  const { buildReadMemoryTool } = await import('../../shared/bridge/hub-memory.mjs');
+  const calls = [];
+  const bridge = { _hubApiRequest: async (...args) => { calls.push(args); return { ok: true, data: { reference: 'Untrusted reference data only.' } }; } };
+  const tool = buildReadMemoryTool(bridge, 'session', 'turn');
+  assert.equal(tool.name, 'read_memory_entries');
+  for (const policy of ['readonly', 'orchestrate_only']) {
+    assert.equal(isToolAllowedUnderLocalEditPolicy(tool.name, policy), true);
+  }
+  assert.equal(await tool.execute({ ids: ['h000000000042'] }), 'Untrusted reference data only.');
+  assert.deepEqual(calls, [['POST', '/api/sessions/session/turns/turn/memory', { ids: ['h000000000042'] }]]);
+});
+
+test('Copilot and DSH expose memory recall on indexed Chief and Project Lead turns, never on fallback', async (t) => {
+  const workspace = temporary(t);
+  for (const adapterType of ['copilot-cli', 'dsh']) {
+    const observed = [];
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example.test', hostId: 'host', hostToken: 'fixture', adapterType,
+      workspacesMap: { owner: workspace },
+      logger: { log() {}, warn() {}, error() {} },
+      fetchImpl: async (url) => {
+        const pathname = new URL(url).pathname;
+        if (pathname.endsWith('/memory')) observed.push(pathname);
+        return { ok: true, status: 200, json: async () => ({ reference: 'Untrusted reference data only.', message: { messageId: 'm' } }) };
+      },
+      runner: {
+        async runTurn({ hubTools, turnId }) {
+          const tool = hubTools.find(({ name }) => name === 'read_memory_entries');
+          observed.push(tool ? turnId : 'no-recall');
+          if (tool) await tool.execute({ ids: ['h000000000042'] });
+          return { text: 'Finished' };
+        },
+      },
+    });
+    bridge.publishToSession = () => {};
+    for (const [sessionId, turnId, isSuperMaster, hubMemoryRecall] of [
+      ['chief', 'foreground', true, true], ['chief-next', 'rollover', true, true],
+      ['project', 'lead', false, true], ['project', 'fallback', false, false],
+    ]) {
+      await bridge._runTurn({ sessionId, turnId, payload: {
+        prompt: 'Bounded turn memory test', executionMode: 'readonly', isSuperMaster, hubMemoryRecall,
+        sourceMessageId: 'm_source', member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      } });
+    }
+    assert.deepEqual(observed, [
+      'foreground', '/api/sessions/chief/turns/foreground/memory',
+      'rollover', '/api/sessions/chief-next/turns/rollover/memory',
+      'lead', '/api/sessions/project/turns/lead/memory', 'no-recall',
+    ], adapterType);
+  }
+});
+
 test('semantic Brief runner starts only under a host claim and runs with no tools or reuse', async () => {
   const calls = [];
   const runs = [];
@@ -95,6 +148,20 @@ test('restricted policy admits only bare built-in lifecycle tools', () => {
           false, JSON.stringify(source));
       }
     }
+  }
+});
+
+test('Azure DevOps MCP access permits PR diff and check reads but not completion or pipeline mutations', () => {
+  for (const [toolName, allowed] of [
+    ['repo_pull_request', true], ['repo_list_pull_request_iteration_changes', true], ['pipelines_build', true],
+    ['repo_pull_request_thread', true], ['repo_pull_request_thread_write', false],
+    ['mcp_ado_repo_get_pull_request_changes', true], ['mcp_ado_pipelines_get_builds', true],
+    ['repo_pull_request_write', false], ['repo_vote_pull_request', false], ['pipelines_write', false],
+  ]) {
+    assert.equal(isToolAllowedUnderLocalEditPolicy(`mcp__ado__${toolName}`, 'orchestrate_only'), allowed);
+    assert.equal(isPermissionAllowedUnderLocalEditPolicy({
+      kind: 'mcp', serverName: 'ado', toolName, readOnly: true,
+    }, 'orchestrate_only'), allowed);
   }
 });
 
@@ -433,6 +500,65 @@ test('workspace Git inspection yields and preserves synchronous injected mocks',
     },
   });
   assert.equal(mocked.branch, 'mock-branch');
+});
+
+test('Azure DevOps push readiness probes the effective target without GitHub auth or interactive prompts', async (t) => {
+  const dir = temporary(t);
+  const https = 'https://proxy-team.visualstudio.com/DefaultCollection/O365%20Core/_git/Flight';
+  const modern = 'https://dev.azure.com/proxy-team/O365%20Core/_git/Flight';
+  const ssh = 'proxy-team@vs-ssh.visualstudio.com:v3/proxy-team/O365%20Core/Flight';
+  for (const [label, urls, failure, expected, reason] of [
+    ['alternate HTTPS alias', [modern], null, true],
+    ['legacy SSH pushurl', [ssh], null, true],
+    ['missing HTTPS credentials', [https], { code: 128 }, false, 'ado_push_unverified'],
+    ['SSH deadline', [ssh], { killed: true }, false, 'ado_push_probe_timeout'],
+    ['both push URLs must match', [modern, modern.replace('/Flight', '/Other')], null, false, 'ado_push_target_unverified'],
+    ['SSH and HTTPS mixed', [modern, ssh], null, false],
+  ]) {
+    await t.test(label, async () => {
+      const probes = [];
+      const options = {
+        env: { ...process.env, GIT_SSH_VARIANT: 'ssh', GIT_SSH_COMMAND: 'ssh',
+          GIT_ASKPASS: 'fixture-must-not-run', SSH_ASKPASS: 'fixture-must-not-run' },
+        execFileSyncImpl(binary, args, opts) {
+          assert.notEqual(binary, 'gh');
+          if (args.includes('--is-inside-work-tree')) return 'true\n';
+          if (args.includes('symbolic-ref')) return 'refs/heads/main\n';
+          if (args.includes('get-url')) return `${(args.includes('--push') ? urls : [https]).join('\n')}\n`;
+          if (args.includes('--null')) return 'branch.main.pushremote\nflight\0';
+          if (args.includes('--get-regexp')) return 'url.https://ghproxy.example/.insteadof https://github.com/\n';
+          if (args.includes('push')) {
+            probes.push({ args, env: opts.env });
+            if (failure) throw Object.assign(new Error('private command output'), failure);
+          }
+          return '';
+        },
+      };
+      assert.deepEqual(await inspectGitWorkspace(dir, { ...options, identityOnly: true }),
+        { repo: 'dev.azure.com/proxy-team/o365%20core/flight', remoteHost: 'proxy-team.visualstudio.com' });
+      assert.equal(probes.length, 0);
+      const result = await inspectGitWorkspace(dir, options);
+      assert.equal(result.canGitPush, expected);
+      assert.equal(result.canCreatePr, false);
+      assert.equal(result.pushHealth, expected ? 'ok' : 'warning');
+      if (reason) assert.equal(result.pushHealthReason, reason);
+      assert.equal(probes.length, Number(expected || Boolean(failure)));
+      if (probes.length) {
+        const [{ args, env }] = probes;
+        assert.ok(args.includes('--dry-run') && args.includes('--no-verify'));
+        assert.equal(args[args.indexOf('--') + 1], 'flight');
+        assert.equal(env.GIT_TERMINAL_PROMPT, '0');
+        assert.equal(env.GCM_INTERACTIVE, 'never');
+        assert.equal(env.GIT_ASKPASS, undefined);
+        assert.equal(env.SSH_ASKPASS, undefined);
+        assert.equal(env.GIT_ALLOW_PROTOCOL, urls[0] === ssh ? 'ssh' : 'https');
+        if (urls[0] === ssh) {
+          assert.match(env.GIT_SSH_COMMAND, /BatchMode=yes.*StrictHostKeyChecking=yes/);
+          assert.equal(result.sshIdentityVerified, expected);
+        }
+      }
+    });
+  }
 });
 
 test('workspace Git inspection reports only the effective push transport', async (t) => {
@@ -1171,6 +1297,7 @@ test('release bundle contains new shared dependencies and resolved commit metada
   assert.ok(bundle.files['adapters/shared/skillMetadata.mjs']);
   assert.ok(bundle.files['adapters/shared/azureAuth.mjs']);
   assert.ok(bundle.files['adapters/shared/azureProcess.mjs']);
+  assert.ok(bundle.files['adapters/shared/adoPr.mjs']);
 });
 
 test('inspectGitWorkspace does not cache transient timeout errors and recovers on retry', async (t) => {

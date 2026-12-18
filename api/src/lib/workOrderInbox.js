@@ -3,8 +3,10 @@
 const { projectLiveRelease } = require('./liveE2e');
 const { normalizeRepo } = require('./githubAuth');
 
-const { hasHumanBoundary } = require('./humanBoundaryGate');
-const { LEAD_TRIAGE } = require('./leadTriage');
+const { hasHumanBoundary, hasPendingHumanApproval, hasBlockedHumanDecision,
+  isRetiredWorkOrder, isCurrentMergedDelivery } = require('./humanBoundaryGate');
+const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, hasExhaustedLeadTriage } = require('./leadTriage');
+const { ledgerEvidenceFor, ledgerExcerpt } = require('./workOrderLedgerEvidence');
 
 const TERMINAL_STATUSES = new Set([
   'done', 'completed', 'partial', 'blocked', 'offline', 'timed_out', 'failed',
@@ -22,13 +24,6 @@ function isInternalWorkOrder(order) {
     || order.recoveredFromSession === true;
 }
 
-function isWorkOrderActive(order) {
-  const active = (item) => ACTIVE_STATUSES.has(String(item?.status || '').toLowerCase());
-  return active({ status: order.status || 'queued' })
-    || (order.appends || []).some(active) || Object.values(order.nodes || {}).some(active)
-    || (order.targets || []).some(active);
-}
-
 function hasPendingMergeReceipt(order) {
   const merge = order.mergeState;
   return order.verificationStrategy === 'hub_unified_premerge'
@@ -43,10 +38,20 @@ function hasPendingMergeReceipt(order) {
 }
 
 function hasLiveWork(order) {
-  return isWorkOrderActive(order) || hasPendingMergeReceipt(order) || order.verificationReworkPending === true
+  if (isRetiredWorkOrder(order) || isStopped(order)) return false;
+  const active = (item) => ACTIVE_STATUSES.has(String(item?.status || '').toLowerCase());
+  const settled = order.verificationStatus === 'verified' || isCurrentMergedDelivery(order);
+  if ((order.appends || []).some(active) || hasPendingMergeReceipt(order)) return true;
+  if (active({ status: order.status || 'queued' }) && (!settled || ['running', 'retrying'].includes(order.status))) return true;
+  if (order.humanResolvedAt || settled) return false;
+  return Object.values(order.nodes || {}).some(active) || (order.targets || []).some(active)
+    || order.verificationReworkPending === true
     || ['pending_verification', 'preparing', 'verifying'].includes(order.verificationStatus)
     || (order.humanDecisions || []).some((decision) => decision.status === 'pending');
 }
+
+const isStopped = (order) => Boolean(order.stoppedAt || order.cancelledAt || order.revokedAt
+  || ['stopped', 'canceled', 'cancelled'].includes(order.status) || order.verificationStatus === 'stopped');
 
 function failureReferenceTime(order) {
   const validTimes = (values) => values.map((value) => Date.parse(value)).filter(Number.isFinite);
@@ -74,17 +79,26 @@ function workOrderStaleAfter(order) {
 }
 
 function classifyWorkOrder(order) {
-  const status = String(order.status || 'queued').toLowerCase();
-  const verification = order.verificationStatus;
-  const terminal = TERMINAL_STATUSES.has(status);
-  if ((order.stoppedAt || verification === 'stopped') && !order.pendingHumanApproval) return 'completed_digest';
+  if (isRetiredWorkOrder(order)) return 'completed_digest';
   if (hasLiveWork(order)) return 'in_flight';
-  if (order.supersededBy && terminal) return 'completed_digest';
-  if (order.humanResolvedAt || order.autoArchivedReason === 'superseded') return 'completed_digest';
-  if (verification === 'verified' && !order.pendingHumanApproval) return 'completed_digest';
   if (hasHumanBoundary(order)) return 'needs_decision';
-  if (order.triageState === LEAD_TRIAGE && verification !== 'verified') return 'in_flight';
-  return terminal || verification === 'verified' ? 'completed_digest' : 'in_flight';
+  if (order.humanResolvedAt || isStopped(order) || order.verificationStatus === 'verified'
+    || isCurrentMergedDelivery(order)) return 'completed_digest';
+  if (hasExhaustedLeadTriage(order)) return 'needs_decision';
+  if (['escalated', LEAD_TRIAGE_INCOMPLETE].includes(order.status)
+    || [order.triageState, order.verificationStatus, order.status].includes(LEAD_TRIAGE)) {
+    return 'in_flight';
+  }
+  // Follow-ups have their own delivery/retry lifecycle; they do not reopen the work order.
+  return 'completed_digest';
+}
+
+function isActiveWorkOrder(order) {
+  return !isInternalWorkOrder(order) && classifyWorkOrder(order) !== 'completed_digest';
+}
+
+function needsHumanDecision(order) {
+  return classifyWorkOrder(order) === 'needs_decision';
 }
 
 function repository(order) {
@@ -140,7 +154,8 @@ function isFailedHistory(order) {
 }
 
 function hasConfirmedMerge(order) {
-  return order.releaseStatus?.merged?.status === 'confirmed' || order.mergeState?.status === 'merged';
+  return isCurrentMergedDelivery(order)
+    && (order.releaseStatus?.merged?.status === 'confirmed' || order.mergeState?.status === 'merged');
 }
 
 function inboxRepo(order) {
@@ -187,8 +202,8 @@ function buildInboxEntry(order) {
   const createdMs = Date.parse(order.createdAt);
   const repo = repository(order);
   const dispatchKey = typeof order.dispatchKey === 'string' ? order.dispatchKey.trim() : '';
-  const eligibleSuccessor = ['running', 'completed', 'done', 'verified'].includes(order.status)
-    || order.verificationStatus === 'verified';
+  const eligibleSuccessor = !order.continuationDispatchPending && !isStopped(order)
+    && (['running', 'completed', 'done', 'verified'].includes(order.status) || order.verificationStatus === 'verified');
   return {
     order,
     createdMs,
@@ -205,7 +220,7 @@ function isSameWorkOrder(a, b) {
 }
 
 // Callers must supply only records visible to the same member; hidden continuations are not evidence.
-function createWorkOrderInboxProjector(orders) {
+function createWorkOrderInboxProjector(orders, { includeBrief = true } = {}) {
   const visible = orders.filter((order) => !isInternalWorkOrder(order));
   const entries = visible.map(buildInboxEntry);
   const getTitleMeta = (entry) => {
@@ -219,12 +234,17 @@ function createWorkOrderInboxProjector(orders) {
     - (Number.isFinite(a.createdMs) ? a.createdMs : -Infinity)
   ));
   const byLineage = new Map();
+  const byRef = new Map();
   const byRepoDispatchKey = new Map();
   const byRepoNormTitle = new Map();
   const byRepoEligibleTitle = new Map();
   const mergedByPr = new Map();
 
   for (const entry of byCreatedDesc) {
+    const order = entry.order;
+    if (entry.eligibleSuccessor || (order.status === 'retrying' && !order.continuationDispatchPending && hasLiveWork(order))) {
+      byRef.set(`${order.roomId}/${order.workOrderId}`, order);
+    }
     if (hasConfirmedMerge(entry.order)) {
       const key = pullRequestKey(entry.order);
       if (key && !mergedByPr.has(key)) mergedByPr.set(key, entry.order);
@@ -257,19 +277,20 @@ function createWorkOrderInboxProjector(orders) {
     }
   }
 
-  const firstNewer = (list, rawEntry) => {
+  const firstNewer = (list, rawEntry, excluded = null) => {
     if (!list) return null;
     for (const candidate of list) {
       if (candidate.createdMs <= rawEntry.createdMs) break;
-      if (!isSameWorkOrder(candidate.order, rawEntry.order)) return candidate;
+      if (!isSameWorkOrder(candidate.order, rawEntry.order) && !isSameWorkOrder(candidate.order, excluded)) return candidate;
     }
     return null;
   };
 
-  const findSuccessor = (rawEntry) => {
+  const findSuccessor = (rawEntry, reservedReplacement) => {
     if (!Number.isFinite(rawEntry.createdMs)) return null;
     const raw = rawEntry.order;
-    let best = firstNewer(byLineage.get(`${raw.roomId}/${raw.workOrderId}`), rawEntry);
+    // A reserved replacement must meet the stronger eligibility check above the historical lineage fallback.
+    let best = firstNewer(byLineage.get(`${raw.roomId}/${raw.workOrderId}`), rawEntry, reservedReplacement);
     if (rawEntry.repo) {
       if (rawEntry.dispatchKey) {
         const hit = firstNewer(byRepoDispatchKey.get(`${rawEntry.repo}\0${rawEntry.dispatchKey}`), rawEntry);
@@ -301,23 +322,30 @@ function createWorkOrderInboxProjector(orders) {
     // Projection hints from an older broadcast must never outlive a new execution.
     const { bucket, autoArchivedReason, supersededByWorkOrderId, staleEligible, decisionAbandonEligible,
       decisionBrief, inboxLabel, ...raw } = order;
-    const result = { ...raw };
-    const stopped = raw.triageState !== LEAD_TRIAGE && !hasLiveWork(raw) && TERMINAL_STATUSES.has(raw.status);
-    if (stopped && isFailedHistory(raw)) {
-      const merged = !hasConfirmedMerge(raw) && mergedByPr.get(pullRequestKey(raw));
-      const successor = merged || findSuccessor(entry);
+    const result = { ...raw, ...(!bucket && !autoArchivedReason && supersededByWorkOrderId ? { supersededByWorkOrderId } : {}) };
+    const stopped = raw.triageState !== LEAD_TRIAGE && !hasLiveWork(raw)
+      && (isStopped(raw) || TERMINAL_STATUSES.has(raw.status));
+    // Supersession hints never replace approval or write back to the source.
+    if (stopped && !hasPendingHumanApproval(raw)
+      && !hasBlockedHumanDecision(raw.blockedAsWork)) {
+      const replacement = raw.continuationReservation?.replacement;
+      const reserved = replacement && byRef.get(`${replacement.roomId}/${replacement.workOrderId}`);
+      const failed = TERMINAL_STATUSES.has(raw.status) && isFailedHistory(raw);
+      const merged = failed && !hasConfirmedMerge(raw) && mergedByPr.get(pullRequestKey(raw));
+      const successor = reserved && !isSameWorkOrder(reserved, raw)
+        ? reserved : merged || (failed && findSuccessor(entry, replacement));
       if (successor) {
         result.autoArchivedReason = 'superseded';
         result.supersededByWorkOrderId = successor.workOrderId;
-      } else if (Number(now) > workOrderStaleAfter(raw)) result.autoArchivedReason = 'stale';
+      } else if (failed && Number(now) > workOrderStaleAfter(raw)) result.autoArchivedReason = 'stale';
     }
     result.bucket = classifyWorkOrder(result, now);
     result.decisionAbandonEligible = isDecisionAbandonEligible(result);
-    result.staleEligible = stopped && !hasHumanBoundary(raw)
+    result.staleEligible = stopped && !isRetiredWorkOrder(raw) && !hasHumanBoundary(raw)
       && !(raw.verificationStatus === 'escalated' && Number(raw.verificationAttempts) >= 2)
       && (result.autoArchivedReason === 'stale' || result.autoArchivedReason === 'superseded');
     if (result.autoArchivedReason === 'stale') result.inboxLabel = '历史记录已过期';
-    if (result.bucket === 'needs_decision') result.decisionBrief = buildDecisionBrief(result);
+    if (includeBrief && result.bucket === 'needs_decision') result.decisionBrief = buildDecisionBrief(result);
     return result;
   };
 
@@ -329,6 +357,14 @@ function createWorkOrderInboxProjector(orders) {
       if (!order || isInternalWorkOrder(order)) return undefined;
       return projectEntry(buildInboxEntry(order), now);
     },
+  };
+}
+
+function normalizeContextualOrder(session, order) {
+  return {
+    ...order, roomId: session.sessionId,
+    ownerKind: session.isSuperMaster || order.ownerKind === 'super_master' ? 'super_master' : 'room',
+    projectRepo: order.projectRepo || order.configSnapshot?.projectRepo || session.projectRepo || '',
   };
 }
 
@@ -420,7 +456,32 @@ function buildDecisionBrief(order) {
     host_offline: ['宿主机不可达', '执行所需的宿主机当前无法连接。', '系统无法自行恢复不可达的宿主机，需要你检查设备和网络。', '请确认宿主机已启动并联网，再回到会话中重试。', 'chat_retry'],
     manual_review: ['需要人工复核', '任务在现有自动恢复范围内未能完成，需要人工复核。', '系统无法在当前授权和恢复限制内继续，需要你确认下一步。', '请查看完整详情，再说明继续执行所需的调整。', 'reject_rework'],
   };
-  const [badgeLabel, happened, whyNeedYou, whatToDo, recommendedAction] = templates[decisionKind];
+  const [badgeLabel, happened, defaultReason, defaultAction, recommendedAction] = templates[decisionKind];
+  const { deliverySummary, latestReview, detectedHighRiskActions } = ledgerEvidenceFor(order);
+  const nodeError = order.nodes?.[order.targetHostId]?.error || Object.values(order.nodes || {}).find((node) => node?.error)?.error;
+  const reason = ledgerExcerpt(order.escalationMeta?.whyNotSelfHealable)
+    || ledgerExcerpt(order.triageReason) || ledgerExcerpt(order.error || nodeError);
+  const blockers = ['P0', 'P1'].filter((sev) => latestReview?.findingCounts?.[sev] > 0)
+    .map((sev) => `${latestReview.findingCounts[sev]} 个 ${sev}`).join('、');
+  const topBlocker = latestReview?.blockingFindings[0]?.message;
+  const pr = deliverySummary?.prNumber ? `PR #${deliverySummary.prNumber}` : '';
+  const isL3 = category === 'l3_human_approval' || deliverySummary?.riskTier === 'L3';
+  let whyNeedYou = reason || defaultReason;
+  let whatToDo = defaultAction;
+  let whatHappened = happened;
+  if (decisionKind === 'circuit_breaker' && (blockers || topBlocker)) {
+    whatHappened = blockers ? `最近一轮审校拦下 ${blockers}，自动返工已暂停。` : '审校发现阻塞项，自动返工已暂停。';
+    whyNeedYou = [topBlocker ? `首要阻塞：${topBlocker}` : '', reason || defaultReason].filter(Boolean).join(' ');
+    whatToDo = '决定要修哪一处并提交返工意见；若不继续，关闭记录。';
+  } else if (decisionKind === 'approval_or_choice') {
+    if (pr && order.pendingHumanApproval) whatHappened = `${pr} ${isL3 ? '命中 L3 风险，' : ''}等待人工批准。`;
+    if (detectedHighRiskActions.length) whyNeedYou = `${reason ? `${reason} ` : ''}需确认的高风险操作：${detectedHighRiskActions.join('、')}。`;
+    if (pr && order.pendingHumanApproval) whatToDo = `核对 ${pr} 的当前提交和授权范围，再决定批准或要求调整。`;
+  } else if (decisionKind === 'auth_or_credential') {
+    whatToDo = '在可信的宿主机界面完成认证，再提交重检；不要在聊天中发送凭据。';
+  } else if (decisionKind === 'timeout_retry') {
+    whatToDo = '回到会话核对现有交付，再决定重派、拆单或关闭。';
+  }
   const timeoutMs = Number(order.timeoutMs || order.configSnapshot?.timeoutMs);
   const duration = Number.isFinite(timeoutMs) && timeoutMs > 0 && timeoutMs <= 7 * DAY_MS
     ? `本次执行的等待上限为 ${Math.ceil(timeoutMs / 1000)} 秒。` : '';
@@ -429,11 +490,18 @@ function buildDecisionBrief(order) {
     && /^(?:[\p{L}][\p{L}\p{N} ()（）·.-]*)$/u.test(name)
     && (/[\u3400-\u9fff]/u.test(name) || /^[a-z]+(?: [a-z]+)+$/i.test(name))
     && !/(?:[a-f0-9]{7,}|token|secret|password|credential|bearer)/i.test(name);
+  const timedOut = order.status === 'timed_out' || order.timedOut === true || /timed?\s*out|timeout|超时/i.test(reason);
+  if (decisionKind === 'timeout_retry') {
+    if (reworkBlocked) whatHappened = '自动返工无法启动，已有交付仍需重新核对。';
+    else if (timedOut) whatHappened = '执行因超时中断，已有交付仍需重新核对。';
+    whatHappened += duration;
+  }
+  if (safeName && ['timeout_retry', 'host_offline', 'auth_or_credential'].includes(decisionKind)) {
+    whatHappened += `执行节点为「${name}」。`;
+  }
   return {
-    decisionKind, badgeLabel: reworkBlocked && decisionKind === 'timeout_retry' ? '执行中断 · 待重派' : badgeLabel,
-    whatHappened: (reworkBlocked && decisionKind === 'timeout_retry'
-      ? '自动返工无法启动，执行已中断，已有交付仍需重新核对。' : happened)
-      + (decisionKind === 'timeout_retry' ? duration : '') + (safeName ? `执行节点为「${name}」。` : ''),
+    decisionKind, badgeLabel: decisionKind === 'timeout_retry' ? (timedOut ? '执行超时 · 待重派' : '执行中断 · 待重派') : badgeLabel,
+    whatHappened,
     whyNeedYou, whatToDo, recommendedAction,
   };
 }
@@ -443,6 +511,7 @@ function workOrderInboxState(order, now = Date.now(), projection = null) {
   const projected = projection || (order.bucket === 'completed_digest' && order.autoArchivedReason === 'superseded'
     && order.supersededByWorkOrderId && !hasLiveWork(order)
     ? order : projectWorkOrderInbox([order], now)[0]);
+  const triageReason = ledgerExcerpt(order.triageReason);
   return {
     bucket: projected?.bucket || 'completed_digest',
     autoArchivedReason: projected?.autoArchivedReason || '',
@@ -451,8 +520,9 @@ function workOrderInboxState(order, now = Date.now(), projection = null) {
     decisionAbandonEligible: projected?.decisionAbandonEligible === true,
     failureReferenceAt: Number.isFinite(failureReferenceTime(order)) ? new Date(failureReferenceTime(order)).toISOString() : '',
     ...(projected?.decisionBrief ? { decisionBrief: projected.decisionBrief } : {}),
-    ...(projected?.bucket === 'in_flight' && order.triageState === LEAD_TRIAGE
-      ? { triageState: LEAD_TRIAGE, triageReason: order.triageReason || '' } : {}),
+    ...(projected?.bucket === 'in_flight' && [LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE].includes(order.triageState)
+      ? { triageState: order.triageState } : {}),
+    ...(triageReason || order.triageState === LEAD_TRIAGE ? { triageReason } : {}),
     pendingHumanDecision: pending ? {
       requestedByMemberId: pending.memberId, action: pending.action, note: pending.note,
       roomId: order.roomId, idempotencyKey: pending.id,
@@ -547,7 +617,7 @@ module.exports = {
   BUCKETS, classifyWorkOrder, countProjectedWorkOrderBuckets, countWorkOrderBuckets,
   summarizeStaleCleanupCandidates, workOrderInboxState, validateHumanDecision,
   humanDecisionStateError, isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, buildDecisionBrief,
-  isFailedHistory, hasConfirmedMerge, inboxRepo,
-  hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, TERMINAL_STATUSES,
+  isFailedHistory, normalizeContextualOrder,
+  hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, isActiveWorkOrder, needsHumanDecision, TERMINAL_STATUSES,
   failureReferenceTime, workOrderStaleAfter, normalizeReleaseStatus,
 };

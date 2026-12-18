@@ -4,9 +4,12 @@ const crypto = require('node:crypto');
 const { sanitizeId, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { sanitizeAzureAuth } = require('./azureAuth');
 const { sanitizeGithubAuth } = require('./githubAuth');
+const { sanitizeCopilotQuota } = require('./copilotQuota');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
+const { hasBlockedHumanDecision } = require('./humanBoundaryGate');
 const anomalyInbox = require('./anomalyInbox');
 const { askElapsed, TERMINAL_WINDOW_MS } = require('./superMasterSourceAttempt');
+const { LEDGER_EVIDENCE_VERSION, ledgerEvidenceFor, ledgerExcerpt } = require('./workOrderLedgerEvidence');
 
 function hasPendingLeaseFence(record) {
   return Number(record?.dispatchLeaseUntil || 0) > 0 || Number(record?.dispatchLeaseSeq || 0) > 0;
@@ -67,6 +70,7 @@ function omitLegacyHostLimits({ maxRecommendedConcurrency, maxConcurrency, maxCo
 
 function readPersistedHost(host) {
   const record = omitLegacyHostLimits(host);
+  normalizeHostCopilotQuota(record);
   // Old rows could synthesize one for busy-only work or zero for drain-only work.
   if (Object.hasOwn(host, 'loadState') && (
     (host.busy === true && host.activeTurnsCount === 1)
@@ -77,10 +81,42 @@ function readPersistedHost(host) {
   return record;
 }
 
+function readHostCordon(host) {
+  if (typeof host?.cordoned !== 'boolean') return {};
+  const { cordoned, cordonedAt, cordonedReason } = host;
+  return { cordoned, cordonedAt, cordonedReason };
+}
+
+function nextHostCordon(host, cordoned, reason, nowMs) {
+  return {
+    cordoned,
+    cordonedAt: (host.cordoned === cordoned && host.cordonedAt) || new Date(nowMs).toISOString(),
+    cordonedReason: reason,
+  };
+}
+
+function updateHostLag(record, previous, isUpdateAvailable) {
+  if (!isUpdateAvailable) return;
+  record.updateAvailableSince = isUpdateAvailable(record)
+    ? previous.updateAvailableSince || record.lastSeenAt : null;
+}
+
+function normalizeHostCopilotQuota(record) {
+  if (!Object.hasOwn(record, 'copilotQuota')) return;
+  const quota = record.adapterType === 'copilot-cli' && sanitizeCopilotQuota(record.copilotQuota);
+  if (quota) record.copilotQuota = quota;
+  else delete record.copilotQuota;
+}
+
 function sanitizeHostCapabilities(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const { unifiedPremerge, unifiedPremergeContractVersion } = raw;
+  const { unifiedPremerge, unifiedPremergeContractVersion, adoReadonlyPrReview, adoPrLifecycleContractVersion, pendingTurnWakeup, hubMemoryRecall } = raw;
   return {
+    ...(typeof adoReadonlyPrReview === 'boolean' ? { adoReadonlyPrReview } : {}),
+    ...(Number.isSafeInteger(adoPrLifecycleContractVersion) && adoPrLifecycleContractVersion >= 1
+      ? { adoPrLifecycleContractVersion } : {}),
+    ...(typeof pendingTurnWakeup === 'boolean' ? { pendingTurnWakeup } : {}),
+    ...(typeof hubMemoryRecall === 'boolean' ? { hubMemoryRecall } : {}),
     ...(typeof unifiedPremerge === 'boolean' ? { unifiedPremerge } : {}),
     ...(Number.isSafeInteger(unifiedPremergeContractVersion) && unifiedPremergeContractVersion >= 1
       ? { unifiedPremergeContractVersion } : {}),
@@ -159,6 +195,17 @@ function contextPressurePatch(session, message) {
   };
 }
 
+function messageResetMeta({ role, resetMeta }) {
+  const previousSessionId = resetMeta?.previousSessionId;
+  if (role !== 'system' || typeof previousSessionId !== 'string' || !previousSessionId
+    || sanitizeId(previousSessionId) !== previousSessionId) return {};
+  const meta = { previousSessionId };
+  for (const key of ['carriedQueueCount', 'cancelledTurnCount']) {
+    if (Number.isSafeInteger(resetMeta[key]) && resetMeta[key] >= 0) meta[key] = resetMeta[key];
+  }
+  return { resetMeta: meta };
+}
+
 function sanitizeRecoveryMeta(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const interruptedTurnId = sanitizeId(raw.interruptedTurnId);
@@ -224,6 +271,7 @@ function messageExecutionMeta(message) {
     ...(recoveryMeta ? { recoveryMeta } : {}),
     ...(interruption ? { interruption } : {}),
     ...(executionMode ? { executionMode } : {}),
+    ...(message.role === 'user' && message.superMasterOrchestrateOnly === true ? { superMasterOrchestrateOnly: true } : {}),
     ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
     ...(message.workOrderWait === true ? { workOrderWait: true } : {}),
     ...(message.deliveryEvidenceResolved === true
@@ -587,7 +635,20 @@ function fitWorkOrderRecordToBudget(record, maxChars = MAX_WORK_ORDER_PAYLOAD_CH
   return next;
 }
 
+function trimGithubEventsToHostBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
+  // Discard the oldest timeline entries before optional profile inventory or live host state.
+  for (let count = 10; count > 0 && JSON.stringify(record).length > maxChars; count--) {
+    for (const profile of record.githubAuth.profiles) {
+      if (profile.recentEvents?.length !== count) continue;
+      if (count === 1) delete profile.recentEvents;
+      else profile.recentEvents.shift();
+      if (JSON.stringify(record).length <= maxChars) return;
+    }
+  }
+}
+
 function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
+  normalizeHostCopilotQuota(record);
   if (record.controlPlane && Object.hasOwn(record.controlPlane, 'probes')) {
     const { probes: raw, ...controlPlane } = record.controlPlane;
     const probes = sanitizeHostProbes(raw);
@@ -596,8 +657,9 @@ function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
   if (Object.hasOwn(record, 'githubAuth')) {
     record = { ...record, githubAuth: sanitizeGithubAuth(record.githubAuth) };
     if (JSON.stringify(record).length > maxChars && record.githubAuth) {
-      record.githubAuth = { ...record.githubAuth, profiles: [...record.githubAuth.profiles] };
-      while (JSON.stringify(record).length > maxChars && record.githubAuth.profiles.length) record.githubAuth.profiles.pop();
+      const { profiles } = record.githubAuth;
+      trimGithubEventsToHostBudget(record, maxChars);
+      while (JSON.stringify(record).length > maxChars && profiles.length) profiles.pop();
       if (JSON.stringify(record).length > maxChars) delete record.githubAuth;
     }
   }
@@ -611,6 +673,11 @@ function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
     }
   }
   if (JSON.stringify(record).length <= maxChars) return record;
+  if (record.copilotQuota) {
+    const { copilotQuota, ...withoutQuota } = record;
+    if (JSON.stringify(withoutQuota).length <= maxChars) return withoutQuota;
+    record = withoutQuota;
+  }
 
   let next = {
     ...record,
@@ -666,13 +733,14 @@ function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
     next.turnActivity = [...next.turnActivity];
     while (next.turnActivity.length && JSON.stringify(next).length > maxChars) next.turnActivity.pop();
   }
+  if (next.turnInventory && JSON.stringify(next).length > maxChars) next.turnInventory = null;
 
   return next;
 }
 
 const MAX_WORK_ORDER_LIST_SUMMARY_CHARS = 12000;
 const WORK_ORDER_BLOB_READ_CONCURRENCY = 16;
-const WORK_ORDER_INBOX_PR_IDENTITY_VERSION = 1;
+const WORK_ORDER_INBOX_PR_IDENTITY_VERSION = LEDGER_EVIDENCE_VERSION;
 
 function truncateSummaryText(value, maxChars) {
   if (typeof value !== 'string') return '';
@@ -722,6 +790,7 @@ function buildWorkOrderListSummary(record) {
     ...(append?.appendId ? { appendId: append.appendId } : {}),
     ...(append?.status ? { status: append.status } : {}),
     ...(append?.timedOut === true ? { timedOut: true } : {}),
+    ...(append?.isolatedFailure ? { isolatedFailure: true } : {}),
     ...(append?.createdAt ? { createdAt: append.createdAt } : {}),
     ...(append?.startedAt ? { startedAt: append.startedAt } : {}),
     ...(append?.completedAt ? { completedAt: append.completedAt } : {}),
@@ -784,6 +853,10 @@ function buildWorkOrderListSummary(record) {
     workOrderId: record.workOrderId,
     roomId: record.roomId,
     inboxPrIdentityVersion: WORK_ORDER_INBOX_PR_IDENTITY_VERSION,
+    ledgerEvidence: ledgerEvidenceFor(record),
+    ...(record.dependencyState ? { dependencyState: {
+      status: record.dependencyState.status, reason: ledgerExcerpt(record.dependencyState.reason),
+    } } : {}),
     ...compactPrIdentity(record),
     ...(record.verificationPrecheck?.prReady ? { verificationPrecheck: {
       prReady: compactPrIdentity(record.verificationPrecheck.prReady),
@@ -794,6 +867,7 @@ function buildWorkOrderListSummary(record) {
         ? { precheck: { prReady: compactPrIdentity(record.acceptedDelivery.precheck.prReady) } } : {}),
     } } : {}),
     ...(record.ownerKind ? { ownerKind: record.ownerKind } : {}),
+    ...(record.createdBy?.memberId ? { createdBy: { memberId: record.createdBy.memberId } } : {}),
     ...(record.title ? { title: truncateSummaryText(record.title, 240) } : {}),
     ...(record.status ? { status: record.status } : {}),
     ...(record.timedOut === true ? { timedOut: true } : {}),
@@ -809,6 +883,8 @@ function buildWorkOrderListSummary(record) {
     ...(record.finishedAt ? { finishedAt: record.finishedAt } : {}),
     ...(record.lastProgressAt ? { lastProgressAt: record.lastProgressAt } : {}),
     ...(record.stoppedAt ? { stoppedAt: record.stoppedAt } : {}),
+    ...(record.closed === true ? { closed: true } : {}),
+    ...(record.closedAt ? { closedAt: record.closedAt } : {}),
     ...(record.archivedAt ? { archivedAt: record.archivedAt } : {}),
     ...(record.cancelledAt ? { cancelledAt: record.cancelledAt } : {}),
     ...(record.revokedAt ? { revokedAt: record.revokedAt } : {}),
@@ -819,6 +895,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.dispatchKey ? { dispatchKey: record.dispatchKey } : {}),
     ...(record.continuationOf ? { continuationOf: record.continuationOf } : {}),
     ...(record.continuationReservation ? { continuationReservation: record.continuationReservation } : {}),
+    ...(record.continuationDispatchPending === true ? { continuationDispatchPending: true } : {}),
     ...(record.pivotRoot ? { pivotRoot: record.pivotRoot } : {}),
     ...(record.timeoutMs !== undefined ? { timeoutMs: record.timeoutMs } : {}),
     ...(record.timeoutContinuation ? { timeoutContinuation: record.timeoutContinuation } : {}),
@@ -859,6 +936,7 @@ function buildWorkOrderListSummary(record) {
     ...(record.lastTriagedAt ? { lastTriagedAt: record.lastTriagedAt } : {}),
     ...(record.triageWakeCount !== undefined ? { triageWakeCount: record.triageWakeCount } : {}),
     ...(record.triageAttempts !== undefined ? { triageAttempts: record.triageAttempts } : {}),
+    ...(record.maxTriageAttempts !== undefined ? { maxTriageAttempts: record.maxTriageAttempts } : {}),
     ...(record.triageParentHandbackAttempt !== undefined ? { triageParentHandbackAttempt: record.triageParentHandbackAttempt } : {}),
     ...(record.triageParentDelivery ? { triageParentDelivery: record.triageParentDelivery } : {}),
     ...(record.handoffRecovery ? { handoffRecovery: record.handoffRecovery } : {}),
@@ -867,10 +945,16 @@ function buildWorkOrderListSummary(record) {
     ...(record.escalationMeta ? { escalationMeta: record.escalationMeta } : {}),
     ...(record.pendingHumanApproval === true ? { pendingHumanApproval: true } : {}),
     ...(record.pendingApproval === true ? { pendingApproval: true } : {}),
+    ...(hasBlockedHumanDecision(record.blockedAsWork) ? { blockedAsWork: { state: 'awaiting_human_decision' } } : {}),
     ...(record.mergeState ? { mergeState: {
       status: record.mergeState.status, code: record.mergeState.code, verificationRunId: record.mergeState.verificationRunId,
+      provider: record.mergeState.provider, headSha: record.mergeState.headSha, deliveryKey: record.mergeState.deliveryKey,
+      reviewerVerified: record.mergeState.reviewerVerified,
+      reviewedHeadSha: record.mergeState.reviewedHeadSha,
       ...compactPrIdentity(record.mergeState),
       mergedAt: record.mergeState.mergedAt,
+      ...(record.mergeState.reconciliation?.externalGeneration
+        ? { reconciliation: { externalGeneration: record.mergeState.reconciliation.externalGeneration } } : {}),
     } } : {}),
     ...(record.humanAckAt ? { humanAckAt: record.humanAckAt } : {}),
     ...(record.humanAckNote ? { humanAckNote: truncateSummaryText(record.humanAckNote, 200) } : {}),
@@ -940,11 +1024,6 @@ function sanitizeHiddenWorkspaces(raw) {
   return out;
 }
 
-function sanitizeAgentLabels(raw) {
-  return Array.isArray(raw) ? [...new Set(raw.filter((value) => typeof value === 'string'
-    && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$/.test(value)))].slice(0, 16) : [];
-}
-
 function normalizeReplyToMeta(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const messageId = sanitizeId(raw.messageId);
@@ -958,6 +1037,29 @@ function normalizeReplyToMeta(raw) {
     role,
     senderName,
     snippet,
+  };
+}
+
+const NATIVE_COMPACTION_REASON = 'native_sdk_compaction';
+
+function normalizeNativeCompaction(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)
+    || !Number.isSafeInteger(raw.count) || raw.count <= 0) return null;
+  const stats = { count: raw.count };
+  for (const key of ['failedCount', 'preCompactionTokens', 'postCompactionTokens', 'tokensRemoved', 'messagesRemoved']) {
+    if (Number.isSafeInteger(raw[key]) && raw[key] > 0) stats[key] = raw[key];
+  }
+  return stats;
+}
+
+function normalizeCompactMeta(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const reason = typeof raw.reason === 'string' ? raw.reason.slice(0, 40) : '';
+  const stats = raw.native === true && reason === NATIVE_COMPACTION_REASON ? normalizeNativeCompaction(raw) : null;
+  return {
+    ...(Number.isSafeInteger(raw.runnerEpoch) && raw.runnerEpoch > 0 ? { runnerEpoch: raw.runnerEpoch } : {}),
+    ...(reason ? { reason } : {}),
+    ...(stats ? { native: true, ...stats } : {}),
   };
 }
 
@@ -1060,6 +1162,13 @@ function buildStoredHandover(previousSessionId, summary, recentOffset) {
 }
 
 const ROOM_BATCH_SWEEP_ROW = { partitionKey: 'maintenance', rowKey: 'room-batch-sweep' };
+
+function planRoomBatchSweepClaim(cursor, nowMs, { notBefore = 0, retryReady = false, nextScanAt = notBefore,
+  baseRetryOnly = false } = {}) {
+  if (notBefore > nowMs && (!baseRetryOnly || !retryReady)) return false;
+  if (!baseRetryOnly) return { cursor };
+  return cursor?.baseRetries?.length ? { cursor, nextScanAt } : false;
+}
 const QUEUE_OUTBOX_CLEANUP_ROW = { partitionKey: 'maintenance', rowKey: 'queue-outbox-cleanup' };
 const POST_MERGE_DEPLOY_ROW = { partitionKey: 'maintenance', rowKey: 'post-merge-deploy' };
 const WATCH_BATCH_PARTITION = 'watch-batch';
@@ -1083,8 +1192,8 @@ function dispatchAddress(roomId, dispatchKey, leaseId) {
 }
 
 function currentExecutor(record, orderId, lease) {
-  return record?.workOrderId === orderId && record.leaseId === lease.leaseId && !record.committed
-    && Date.now() <= lease.expiresAt;
+  return record?.workOrderId === orderId && record.leaseId === lease.leaseId
+    && (lease.release ? record.committed === true : !record.committed && Date.now() <= lease.expiresAt);
 }
 
 function sweepMemoryPage(records, idField, afterId, limit) {
@@ -1154,18 +1263,19 @@ function observeCommittedOperations(Store, { skipMutateSuperMasterRun = false } 
 module.exports = {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
   wakeCheckpointGuard, invalidateWakeCheckpoint, pendingLeaseCompare,
-  omitLegacyHostLimits, readPersistedHost, sanitizeHostCapabilities, sanitizeHostProbes,
+  omitLegacyHostLimits, readPersistedHost, readHostCordon, nextHostCordon, updateHostLag, sanitizeHostCapabilities, sanitizeHostProbes,
   superMasterMemoryPartition, TABLES, BLOB_CONTAINER, MAX_ATTACHMENT_BYTES, MAX_DIRECT_ATTACHMENT_BYTES,
-  messagePage, contextPressurePatch, sanitizeRecoveryMeta, messageExecutionMeta,
+  messagePage, contextPressurePatch, messageResetMeta, sanitizeRecoveryMeta, messageExecutionMeta,
   ALLOWED_MIME_TYPES, EXTENSION_TO_MIME, sanitizeRelativePath, resolveAttachmentType,
   validateAttachmentMetadata, validateAttachmentBuffer, buildContentDisposition,
   normalizeBlobPublicBaseUrl, rewriteBlobPublicUrl, parseStorageConnectionString, escapeOdata, hashKey,
   MAX_HOST_PAYLOAD_CHARS, SUPER_MASTER_RUN_CAS_ATTEMPTS,
   nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance, serializeSuperMasterRunEntity,
-  fitWorkOrderRecordToBudget, fitHostRecordToBudget, WORK_ORDER_BLOB_READ_CONCURRENCY,
+  fitWorkOrderRecordToBudget, fitHostRecordToBudget, trimGithubEventsToHostBudget, WORK_ORDER_BLOB_READ_CONCURRENCY,
   WORK_ORDER_INBOX_PR_IDENTITY_VERSION, buildWorkOrderListSummary, serializeWorkOrderListSummary, mapWithConcurrency,
-  sanitizeHiddenWorkspaces, sanitizeAgentLabels, normalizeReplyToMeta, rolloverSuperMasterSession, buildStoredHandover,
-  ROOM_BATCH_SWEEP_ROW, QUEUE_OUTBOX_CLEANUP_ROW, POST_MERGE_DEPLOY_ROW,
+  sanitizeHiddenWorkspaces, normalizeReplyToMeta, normalizeCompactMeta, normalizeNativeCompaction, NATIVE_COMPACTION_REASON,
+  rolloverSuperMasterSession, buildStoredHandover,
+  ROOM_BATCH_SWEEP_ROW, planRoomBatchSweepClaim, QUEUE_OUTBOX_CLEANUP_ROW, POST_MERGE_DEPLOY_ROW,
   WATCH_BATCH_PARTITION, MAX_WATCH_BATCH_RECORDS, INTERNAL_SUPER_MASTER_ROLES, watchBatchProperties,
   dispatchAddress, currentExecutor, sweepMemoryPage, sweepTableRows, observeCommittedOperations,
 };

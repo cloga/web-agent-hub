@@ -93,6 +93,13 @@ export async function verifyExperienceUi(evaluate, viewport) {
         check(banner.getBoundingClientRect().height <= 39, 'single-line compact banner');
         check(getComputedStyle(document.getElementById('host-update-remote-btn')).display === 'none', 'no large auto-update button');
         check(getComputedStyle(document.getElementById('host-update-dismiss-btn')).display === 'none', 'no second auto-update action');
+        renderHostUpdateBanner({ ...host, version: host.recommendedVersion, recommendedSha: 'abc123456789',
+          updateStatus: { ...host.updateStatus, lastError: 'active-turns' } });
+        check(banner.classList.contains('is-auto-update') && banner.getBoundingClientRect().height <= 39,
+          'deferred build update stays compact');
+        check(guide.textContent === '空闲自动升 v0.2.53 新构建 #abc1234' && guide.scrollWidth <= guide.clientWidth + 1,
+          'same-version build is readable without truncation');
+        check(guide.title.includes('有进行中任务，空闲后自动升级'), 'deferred build update tooltip explains the delay');
         guide.click();
         check(!document.getElementById('host-update-modal').classList.contains('hidden'), 'capsule opens details');
         document.getElementById('host-update-modal-close').click();
@@ -136,7 +143,9 @@ export async function verifyExperienceUi(evaluate, viewport) {
         check(getComputedStyle(list.firstElementChild).color !== getComputedStyle(list.lastElementChild).color,
           'latest live step has stronger contrast');
         check(list.clientHeight <= 280 && list.scrollHeight > list.clientHeight, 'long trace scrolls internally');
-        check(traceStyle.overflowY === 'auto' && traceStyle.scrollBehavior === 'smooth', 'bounded smooth scroll');
+        const scrollBehavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+        check(traceStyle.overflowY === 'auto' && traceStyle.scrollBehavior === scrollBehavior,
+          'bounded scrolling respects motion preference');
         for (const el of [banner, refreshBar, trace, list]) {
           check(el.scrollWidth <= el.clientWidth + 1, 'no horizontal overflow: ' + el.className);
         }
@@ -224,8 +233,11 @@ export async function verifyExperienceUi(evaluate, viewport) {
       polledList = document.querySelector('[data-completed-trace-turn-id="' + pollTurn + '"] ol');
       check(polledList && polledList.lastElementChild.querySelector('.trace-step-text').textContent === 'Step 12',
         'late done event does not remove completed trace');
-      check(document.querySelector('[data-turn-id="' + pollTurn + '"].assistant').previousElementSibling
-        === polledList.closest('.msg-row'), 'completed trace precedes its owning final answer');
+      const polledReply = document.querySelector('[data-turn-id="' + pollTurn + '"].assistant');
+      const polledGroup = polledList.closest('[data-timeline-part="tool_group"]');
+      check(polledReply.contains(polledGroup) && polledGroup.nextElementSibling?.dataset.timelinePart === 'text'
+        && polledGroup.getBoundingClientRect().top < polledGroup.nextElementSibling.getBoundingClientRect().top,
+      'polled tool history sits before final text in the same reply');
       state.messages = [];
       state.completedExecutionTraces.clear();
       handleHubEvent({ type: 'turn.state', sessionId: state.activeSessionId, payload: {

@@ -81,13 +81,70 @@ function makeDispatchRecorder(store, sent = []) {
   };
 }
 
+test('low-risk terminal wakes prefer an authorized live reroute, then a live fallback, then the session default', async (t) => {
+  for (const expectedHost of ['preferred', 'fallback', 'host_sm_live']) await t.test(expectedHost, async (t) => {
+    const { store, sm, orders: [order] } = await seedMultiOrderFixture(1);
+    const nowMs = Date.now();
+    await store.upsertHost({ hostId: sm.hostId, models: [AUTO_WAKE_LOW_RISK_MODEL], modelsSource: 'static' });
+    for (const [hostId, adapterType, controlPlane] of [
+      ['dsh', 'dsh', { sdkAvailable: true, readonlyCapable: true }],
+      ['no-sdk', 'copilot-cli', { sdkAvailable: false }],
+      ['unknown-sdk', 'copilot-cli', {}],
+      ['no-readonly', 'copilot-cli', { sdkAvailable: true, readonlyCapable: false }],
+    ]) {
+      await store.upsertHost({ hostId, adapterType, controlPlane,
+        modelsSource: 'live', models: [AUTO_WAKE_LOW_RISK_MODEL] });
+    }
+    for (const hostId of ['fallback', 'unhealthy', 'offline', 'denied', 'preferred']) {
+      await store.upsertHost({ hostId, adapterType: 'copilot-cli', modelsSource: 'live',
+        controlPlane: { sdkAvailable: true },
+        health: hostId === 'unhealthy' ? 'unhealthy' : 'healthy',
+        models: [hostId === 'fallback' ? 'vendor/other' : `vendor/${AUTO_WAKE_LOW_RISK_MODEL}`] });
+    }
+    const listHosts = store.listHosts.bind(store);
+    t.mock.method(store, 'listHosts', async () => (await listHosts()).map((host) => host.hostId === 'offline'
+      ? { ...host, lastSeenAt: new Date(nowMs - 600_000).toISOString() } : host));
+    await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+      precondition: { kind: 'terminal' }, wakeOnTerminal: true, nextGoal: 'Reconcile delivery',
+      ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId, nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS,
+    });
+    const read = () => store.getWorkOrder(sm.sessionId, order.workOrderId);
+    const sent = [];
+    await flushCoalescedFollowupBatches({
+      store, orders: [await read()], nowMs, immediateBacklog: true,
+      authorizeRunner: async ({ hostId }) => hostId !== 'denied'
+        && (hostId !== 'preferred' || expectedHost === 'preferred')
+        && (hostId !== 'fallback' || expectedHost !== sm.hostId),
+      buildRunnerContext: async () => ({ member: { memberId: sm.memberId, role: 'owner' }, policy: {} }),
+      dispatch: makeDispatchRecorder(store, sent),
+    });
+    assert.equal(sent.length, 1);
+    const [{ hostId, envelope }] = sent;
+    assert.equal(hostId, expectedHost);
+    const hook = (await read()).followupHook;
+    assert.equal(hook.status, FOLLOWUP_STATUSES.ENQUEUED);
+    assert.equal(hook.wakeAttempts, 1);
+    if (hostId === sm.hostId) {
+      assert.equal(envelope.sessionId, sm.sessionId);
+      assert.equal(Object.hasOwn(envelope.payload, 'model'), false);
+      assert.equal(hook.modelRouting.code, 'OK_SESSION_DEFAULT_FALLBACK');
+      assert.equal(hook.modelRouting.fallbackToSessionDefault, true);
+    } else {
+      assert.equal(envelope.payload.model, hostId === 'preferred' ? `vendor/${AUTO_WAKE_LOW_RISK_MODEL}` : 'vendor/other');
+      assert.equal(envelope.payload.scopedFollowupRunner, true);
+      assert.equal((await store.getSession(envelope.sessionId)).parentSuperMasterSessionId, sm.sessionId);
+    }
+    assert.equal((await store.getSession(sm.sessionId)).preferredModel, 'claude-sonnet-4.5');
+  });
+});
+
 test('high-risk coalesced wakes dispatch through the authorized live model host without changing the owner session', async () => {
   const { store, sm, orders } = await seedMultiOrderFixture(2);
   const nowMs = Date.now();
   await store.upsertHost({ hostId: sm.hostId, models: [AUTO_WAKE_LOW_RISK_MODEL], modelsSource: 'live' });
   for (const hostId of ['host_acl_denied', 'host_live_candidate']) {
     await store.upsertHost({ hostId, adapterType: 'copilot-cli', lastSeenAt: new Date(nowMs).toISOString(),
-      modelsSource: 'live', models: [AUTO_WAKE_HIGH_RISK_MODEL] });
+      controlPlane: { sdkAvailable: true }, modelsSource: 'live', models: [AUTO_WAKE_HIGH_RISK_MODEL] });
   }
   for (const order of orders) {
     await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
@@ -121,6 +178,146 @@ test('high-risk coalesced wakes dispatch through the authorized live model host 
   const owner = await store.getSession(sm.sessionId);
   assert.equal(owner.hostId, sm.hostId);
   assert.equal(owner.preferredModel, sm.preferredModel);
+});
+
+test('high-risk coalesced wakes stay pending when only ineligible hosts have the required live model', async () => {
+  const { store, sm, orders: [order] } = await seedMultiOrderFixture(1);
+  const nowMs = Date.now();
+  await store.upsertHost({ hostId: sm.hostId, models: [AUTO_WAKE_LOW_RISK_MODEL], modelsSource: 'live' });
+  for (const [hostId, overrides] of [
+    ['dsh', { adapterType: 'dsh' }],
+    ['no-sdk', { controlPlane: { sdkAvailable: false } }],
+    ['unknown-sdk', { controlPlane: {} }],
+    ['no-readonly', { controlPlane: { sdkAvailable: true, readonlyCapable: false } }],
+    ['error-health', { health: 'error' }],
+    ['unreachable-status', { status: 'unreachable' }],
+  ]) {
+    await store.upsertHost({ hostId, adapterType: 'copilot-cli', controlPlane: { sdkAvailable: true },
+      modelsSource: 'live', models: [AUTO_WAKE_HIGH_RISK_MODEL], ...overrides });
+  }
+  await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+    precondition: { kind: 'verified' }, nextGoal: 'Reconcile verification', wakeOnTerminal: true,
+    ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId, nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS,
+  });
+  await store.mutateWorkOrder(sm.sessionId, order.workOrderId, () => ({ patch: { verificationAttempts: 1 } }));
+  const read = () => store.getWorkOrder(sm.sessionId, order.workOrderId);
+  const sent = [];
+  const result = await flushCoalescedFollowupBatches({
+    store, orders: [await read()], nowMs, immediateBacklog: true,
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => ({ member: { memberId: sm.memberId, role: 'owner' }, policy: {} }),
+    dispatch: makeDispatchRecorder(store, sent),
+  });
+  assert.equal(result.dispatchedBatches, 0);
+  assert.equal(sent.length, 0);
+  const { followupHook } = await read();
+  assert.equal(followupHook.status, FOLLOWUP_STATUSES.WAKE_PENDING);
+  assert.equal(followupHook.wakeAttempts, 0);
+  assert.equal(followupHook.modelRouting.code, 'HIGH_RISK_MODEL_UNENTITLED_NO_DOWNGRADE');
+});
+
+test('high-risk coalesced wakes use a live strong alternative or the SDK default without overriding a lock', async (t) => {
+  for (const [label, catalog, session, policy, expectedCode, expectedModel] of [
+    ['live strong alternative', { modelsSource: 'live', models: ['gemini-4-neon', 'gpt-6.2-sol'] },
+      {}, {}, 'OK', 'gpt-6.2-sol'],
+    ['configured strong preference', { modelsSource: 'live', models: [AUTO_WAKE_HIGH_RISK_MODEL, 'gpt-6.2-sol'] },
+      { preferredModel: 'gpt-6.2-sol' }, {}, 'OK', 'gpt-6.2-sol'],
+    ['no live catalog', { modelsSource: 'fallback', models: [AUTO_WAKE_HIGH_RISK_MODEL] },
+      {}, {}, 'OK_HIGH_RISK_SDK_DEFAULT', undefined],
+    ['session lock', { modelsSource: 'fallback', models: [AUTO_WAKE_HIGH_RISK_MODEL] },
+      { modelLocked: true, preferredModel: AUTO_WAKE_HIGH_RISK_MODEL }, {}, 'MODEL_ENTITLEMENT_UNCONFIRMED', null],
+    ['policy lock', { modelsSource: 'fallback', models: [AUTO_WAKE_HIGH_RISK_MODEL] },
+      {}, { lockedAutoWakeModel: AUTO_WAKE_HIGH_RISK_MODEL }, 'MODEL_ENTITLEMENT_UNCONFIRMED', null],
+    ['incomplete session lock', { modelsSource: 'fallback' },
+      { modelLocked: true, preferredModel: '' }, {}, 'EXPLICIT_MODEL_LOCK_MISSING', null],
+    ['no SDK', { modelsSource: 'fallback', controlPlane: { sdkAvailable: false } },
+      {}, {}, 'MODEL_ENTITLEMENT_UNCONFIRMED', null],
+    ['live empty catalog', { modelsSource: 'live', models: [] },
+      {}, {}, 'MODEL_ENTITLEMENT_UNCONFIRMED', null],
+  ]) await t.test(label, async () => {
+    const { store, sm, orders: [order] } = await seedMultiOrderFixture(1);
+    const nowMs = Date.now();
+    await store.updateSession(sm.sessionId, session);
+    await store.upsertHost({ hostId: sm.hostId, adapterType: 'copilot-cli',
+      controlPlane: { sdkAvailable: true }, lastSeenAt: new Date(nowMs).toISOString(), ...catalog });
+    await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+      precondition: { kind: 'verified' }, wakeOnTerminal: true, nextGoal: 'Reconcile verification',
+      ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId, nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS,
+    });
+    await store.mutateWorkOrder(sm.sessionId, order.workOrderId, () => ({ patch: { verificationAttempts: 1 } }));
+    const read = () => store.getWorkOrder(sm.sessionId, order.workOrderId);
+    const sent = [];
+    const flush = async () => flushCoalescedFollowupBatches({
+      store, orders: [await read()], nowMs, immediateBacklog: true,
+      authorizeRunner: async () => true,
+      buildRunnerContext: async () => ({ member: { memberId: sm.memberId, role: 'owner' }, policy }),
+      dispatch: makeDispatchRecorder(store, sent),
+    });
+    await flush();
+    await flush();
+    const { followupHook } = await read();
+    assert.equal(followupHook.modelRouting.code, expectedCode);
+    assert.equal(sent.length, expectedModel === null ? 0 : 1);
+    if (expectedModel === null) {
+      assert.equal(followupHook.status, FOLLOWUP_STATUSES.WAKE_PENDING);
+      assert.equal(followupHook.wakeAttempts, 0);
+    } else {
+      assert.equal(followupHook.status, FOLLOWUP_STATUSES.ENQUEUED);
+      assert.equal(sent[0].envelope.payload.model, expectedModel);
+      assert.equal(sent[0].envelope.payload.autoApprove, false);
+      assert.equal(sent[0].envelope.payload.executionMode, 'readonly');
+      assert.equal(followupHook.modelRouting.confirmedModel, expectedModel ?? '');
+      if (expectedModel === undefined) assert.ok(followupHook.modelRouting.reason);
+    }
+  });
+});
+
+async function assertUnchargedReroute(hostUpdate) {
+  const { store, sm, orders: [order] } = await seedMultiOrderFixture(1);
+  const nowMs = Date.now();
+  await store.upsertHost({ hostId: sm.hostId, modelsSource: 'static' });
+  for (const hostId of ['first', 'second']) {
+    await store.upsertHost({ hostId, adapterType: 'copilot-cli', controlPlane: { sdkAvailable: true },
+      modelsSource: 'live', models: [AUTO_WAKE_LOW_RISK_MODEL] });
+  }
+  await registerWorkOrderFollowup(store, sm.sessionId, order.workOrderId, {
+    precondition: { kind: 'terminal' }, wakeOnTerminal: true, nextGoal: 'Reconcile delivery',
+    ownerMemberId: sm.memberId, ownerSuperMasterSessionId: sm.sessionId, nowMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS,
+  });
+  const read = () => store.getWorkOrder(sm.sessionId, order.workOrderId);
+  const sent = [];
+  const dispatch = makeDispatchRecorder(store, sent);
+  const flush = async (send) => flushCoalescedFollowupBatches({
+    store, orders: [await read()], nowMs, immediateBacklog: true, dispatch: send,
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => ({ member: { memberId: sm.memberId, role: 'owner' }, policy: {} }),
+  });
+  let deniedWake;
+  await flush((s, hostId, envelope, opts) => dispatch(s, hostId, envelope, {
+    ...opts,
+    authorizeTransport: async () => {
+      assert.equal(hostId, 'first');
+      deniedWake = envelope;
+      await s.upsertHost({ hostId, ...hostUpdate });
+      return opts.authorizeTransport();
+    },
+  }));
+  assert.ok(deniedWake);
+  assert.equal(sent.length, 0);
+  assert.equal(await store.getPendingTurn('first', deniedWake.turnId), null);
+  const { followupHook } = await read();
+  assert.equal(followupHook.status, FOLLOWUP_STATUSES.WAKE_PENDING);
+  assert.equal(followupHook.wakeAttempts, 0);
+
+  await flush(dispatch);
+  assert.deepEqual(sent.map(({ hostId }) => hostId), ['second']);
+  assert.notEqual(sent[0].envelope.sessionId, deniedWake.sessionId);
+  assert.equal((await read()).followupHook.wakeAttempts, 1);
+}
+
+test('a routed wake loses no attempt when the runner becomes ineligible before transport', async (t) => {
+  await t.test('SDK disappears', () => assertUnchargedReroute({ controlPlane: { sdkAvailable: false } }));
+  await t.test('status becomes unhealthy', () => assertUnchargedReroute({ status: 'unreachable' }));
 });
 
 test('a concurrent merge change fences the whole prepared batch, including a non-first item', async (t) => {

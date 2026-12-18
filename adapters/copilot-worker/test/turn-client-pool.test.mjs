@@ -7,6 +7,7 @@ import { createCopilotRunner } from '../src/runner.mjs';
 import { createTurnClientPool } from '../src/turn-client-pool.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { createInteractiveWrap } from '../../shared/interactive-wrap.mjs';
+import { createTurnRunawayGuard } from '../../shared/runawayGuard.mjs';
 import { annotateAzurePrompt, resolveAzureProfile } from '../../shared/azureAuth.mjs';
 import { annotateGitHubPrompt, resolveGitHubProfile } from '../../shared/githubAuth.mjs';
 
@@ -239,6 +240,48 @@ test('changing Azure targets in the turn prompt keeps the same isolated warm SDK
   }
 });
 
+for (const executionMode of ['hitl', 'readonly']) {
+  test(`warm ${executionMode} SDK sessions use the current turn's runaway hook capabilities`, async (t) => {
+    const seen = [];
+    const { root, clients, runner } = makeSdkFixture(t, {
+      onSend({ options, emit }) {
+        const { hooks } = options;
+        seen.push({
+          deny: hooks?.onPreToolUse({ toolName: 'view' })?.permissionDecision,
+          notice: hooks?.onPostToolUse?.()?.additionalContext,
+          failureHook: typeof hooks?.onPostToolUseFailure,
+        });
+        emit({ type: 'assistant.message', data: { content: 'Finished' } });
+      },
+    });
+    const turn = (runawayGuard) => runner.runTurn({
+      sessionId: `warm-runaway-${executionMode}`,
+      executionMode, workspaceDir: root, member: { role: 'owner' },
+      prompt: 'Summarize', runawayGuard, onDelta() {}, onTool() {},
+    });
+    const guard = createTurnRunawayGuard({ env: {}, toolCallCap: 1 });
+    guard.observeRootToolStart('view', 'one');
+    const nextGuard = createTurnRunawayGuard({ env: {} });
+
+    await turn();
+    const guarded = await turn(guard);
+    const reused = await turn(nextGuard);
+    const unguarded = await turn();
+
+    assert.equal(guarded.telemetry.clientReused, true);
+    assert.equal(guarded.telemetry.sessionReused, false, 'resume to attach missing hooks to the warm session');
+    assert.equal(seen[1].deny, 'deny');
+    assert.match(seen[1].notice, /Return your final summary/);
+    assert.equal(seen[1].failureHook, 'function');
+    assert.equal(reused.telemetry.sessionReused, true, 'different guards with the same hooks reuse the warm session');
+    assert.deepEqual(seen[2], { deny: undefined, notice: undefined, failureHook: 'function' });
+    assert.equal(unguarded.telemetry.sessionReused, false, 'resume without the now-unused hooks');
+    assert.equal(seen[3].failureHook, 'undefined');
+    assert.equal(clients[0].creates.length, 1);
+    assert.equal(clients[0].resumes.length, 2);
+  });
+}
+
 test('warm session switches model and reasoningEffort in-place via setModel/setReasoningEffort without resumeSession, and invalidates on structural changes', async (t) => {
   const { root, clients, runner } = makeSdkFixture(t);
   const base = {
@@ -287,6 +330,20 @@ test('warm session switches model and reasoningEffort in-place via setModel/setR
   assert.equal(clients[0].disconnected.length, 2);
   assert.equal(clients[0].resumes.length, 2);
   assert.equal(rMode.telemetry.sessionReused, false);
+});
+
+test('automatic model on a warm Copilot chat reapplies the worker default or native auto', async (t) => {
+  for (const defaultModel of ['', 'gpt-6.3-astra']) {
+    const { root, clients, runner } = makeSdkFixture(t, { runnerOptions: { defaultModel } });
+    const base = {
+      sessionId: 'automatic-model', executionMode: 'autopilot', workspaceDir: root, prompt: 'hi',
+      member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' }, onDelta() {},
+    };
+    await runner.runTurn({ ...base, model: 'gemini-4-neon' });
+    await runner.runTurn({ ...base, useHostDefaultModel: true });
+    assert.deepEqual(clients[0].modelSwitches.map(({ model }) => model), [defaultModel || 'auto']);
+    assert.equal(clients[0].resumes.length, 0);
+  }
 });
 
 test('warm session in-place setModel retries without unsupported reasoningEffort and falls back to resumeSession when switch fails or SDK lacks setModel', async (t) => {

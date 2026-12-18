@@ -420,6 +420,9 @@ export function readCopilotSessionHistory(sessionId, {
             role: 'user',
             content,
             ...(sanitized.length > maxMessageChars ? { contentTruncated: true } : {}),
+            ...(['idle', 'steering'].includes(data.delivery) ? { delivery: data.delivery } : {}),
+            ...(typeof data.interactionId === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(data.interactionId)
+              ? { interactionId: data.interactionId } : {}),
             hostTaskContextChecked: true,
             createdAt: ts,
           });

@@ -15,9 +15,8 @@ import { verifyCacheBusting } from './verify-repo-guardrails.mjs';
 import { verifyEmbedMode } from './verify-embed-mode.mjs';
 import { verifyDecisionInboxUi } from './verify-decision-inbox-ui.mjs';
 import { verifyExperienceUi } from './verify-experience-ui.mjs';
-import { verifyMcpSourceFailureUi, verifySuperMasterCollaboration, verifySuperMasterUi } from './verify-super-master-ui.mjs';
+import { verifySuperMasterWorkOrderLinks, verifySuperMasterUi } from './verify-super-master-ui.mjs';
 import { verifyDispatchOwnershipUi } from './verify-dispatch-ownership-ui.mjs';
-import { verifyFavoritesUi } from './verify-favorites-ui.mjs';
 
 const root = process.cwd();
 const staticOnly = process.argv.includes('--static-only');
@@ -39,9 +38,11 @@ const html = fs.readFileSync(htmlPath, 'utf8');
 const css = fs.readFileSync(cssPath, 'utf8');
 const appJs = fs.readFileSync(appJsPath, 'utf8');
 const timelineJs = fs.readFileSync(path.join(root, 'web', 'live-stream-timeline.js'), 'utf8');
+const projectsJs = fs.readFileSync(path.join(root, 'web', 'projects.js'), 'utf8');
 const gameRoomJs = fs.existsSync(gameRoomJsPath) ? fs.readFileSync(gameRoomJsPath, 'utf8') : null;
 const mcpSettingsJs = fs.existsSync(mcpSettingsJsPath) ? fs.readFileSync(mcpSettingsJsPath, 'utf8') : null;
 const i18nJs = fs.readFileSync(i18nJsPath, 'utf8');
+const brandingJs = fs.readFileSync(path.join(root, 'web', 'branding.js'), 'utf8');
 const qrJs = fs.readFileSync(qrJsPath, 'utf8');
 const queueJs = fs.readFileSync(queueJsPath, 'utf8');
 const azureJs = fs.readFileSync(azureJsPath, 'utf8');
@@ -49,8 +50,6 @@ const copilotAuthJs = fs.readFileSync(copilotAuthJsPath, 'utf8');
 const embedJs = fs.readFileSync(embedJsPath, 'utf8');
 const inboxJsPath = path.join(root, 'web', 'decision-inbox.js');
 const inboxJs = fs.readFileSync(inboxJsPath, 'utf8');
-const sourceFailureJsPath = path.join(root, 'web', 'super-master-source-failure.js');
-const sourceFailureJs = fs.readFileSync(sourceFailureJsPath, 'utf8');
 
 const errors = [];
 
@@ -115,17 +114,20 @@ if (mcpSettingsJs === null) errors.push('web/mcp-settings.js: required extracted
 // 1–2. Parse the classic scripts without executing them, and reject HTML sinks.
 for (const [name, src] of [
   ['web/app.js', appJs],
+  ['web/composer-menus.js', fs.readFileSync(path.join(root, 'web', 'composer-menus.js'), 'utf8')],
   ['web/live-stream-timeline.js', timelineJs],
+  ['web/projects.js', projectsJs],
+  ['web/direct-history.js', fs.readFileSync(path.join(root, 'web', 'direct-history.js'), 'utf8')],
   ...(gameRoomJs !== null ? [['web/game-room.js', gameRoomJs]] : []),
   ...(mcpSettingsJs !== null ? [['web/mcp-settings.js', mcpSettingsJs]] : []),
   ['web/i18n.js', i18nJs],
+  ['web/branding.js', brandingJs],
   ['web/qr.js', qrJs],
   ['web/queue-manager.js', queueJs],
   ['web/azure-auth.js', azureJs],
   ['web/copilot-auth.js', copilotAuthJs],
   ['web/embed.js', embedJs],
   ['web/decision-inbox.js', inboxJs],
-  ['web/super-master-source-failure.js', sourceFailureJs],
 ]) {
   try { new vm.Script(src, { filename: name }); }
   catch (err) { errors.push(`Syntax error in ${name}: ${err.message}`); }
@@ -133,8 +135,8 @@ for (const [name, src] of [
     errors.push(`${name}: forbidden DOM HTML sink (innerHTML/outerHTML/insertAdjacentHTML) found.`);
   }
 }
-if (/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(azureJs + copilotAuthJs + inboxJs + (gameRoomJs || '') + (mcpSettingsJs || ''))) {
-  errors.push('web/azure-auth.js, copilot-auth.js, decision-inbox.js, game-room.js, mcp-settings.js: inline styles and event attributes are forbidden.');
+if (/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(azureJs + copilotAuthJs + inboxJs + projectsJs + (gameRoomJs || '') + (mcpSettingsJs || ''))) {
+  errors.push('Web modules: inline styles and event attributes are forbidden.');
 }
 if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(html) || /\s(?:style|on\w+)\s*=\s*["']/i.test(html)) {
   errors.push('web/index.html: inline scripts, event handlers and style attributes are forbidden by CSP.');
@@ -180,7 +182,8 @@ if (mobileIdx < 0) {
 for (const selector of [
   '.msg-row',
   '.sm-verification-notice-row',
-  '.sm-collab-row',
+  '.dispatch-activity-row',
+  '.sm-order-links',
   '.dispatch-notice-row',
   '.system-event-row',
 ]) {
@@ -196,7 +199,7 @@ for (const selector of [
     }
   }
 }
-for (const selector of ['.sm-reply-card.sm-verification-card', '.sm-collab-card', '.activity-trace']) {
+for (const selector of ['.sm-reply-card.sm-verification-card', '.dispatch-activity', '.activity-trace']) {
   const rule = css.slice(css.indexOf(`${selector} {`)).split('}')[0];
   if (!/(?:^|[;{])\s*width:\s*100%\s*;/.test(rule) || !/max-width:\s*100%\s*;/.test(rule)) {
     errors.push(`web/styles.css: ${selector} must fill its message column without a narrower width cap.`);
@@ -392,19 +395,17 @@ for (const [cssName, cssSrc] of [['web/styles.css', css]]) {
 // Real five-level rendering is the gate: CSS arithmetic alone misses flex/grid
 // min-content sizing, transparent action slots, scrollbars, and touch overrides.
 if (!staticOnly) {
-  const layouts = await measureSidebarLayout({ html, css, appJs, i18nJs, queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs,
-    verifyReplyProvenance: true,
+  const layouts = await measureSidebarLayout({ html, css, appJs, i18nJs, brandingJs, queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs,
+    replyProvenanceViewports: [360, 390, 1280],
     artifactDir: process.env.WEB_QA_ARTIFACT_DIR, verifyAzurePage: verifyAzureUi,
     verifyInboxPage: verifyDecisionInboxUi,
     verifyExperiencePage: verifyExperienceUi,
-    verifyHandoverPage: async (evaluate, viewport, controls) => {
+    verifyHandoverPage: async (evaluate, viewport) => {
       if (viewport === 360 || viewport > 1000) await verifyLiveTurnProgress(evaluate, viewport);
-      await evaluate(sourceFailureJs);
-      await verifyMcpSourceFailureUi(evaluate, viewport);
       await verifySuperMasterUi(evaluate, viewport);
-      await verifySuperMasterCollaboration(evaluate, viewport, controls);
+      await verifySuperMasterWorkOrderLinks(evaluate, viewport);
     },
-    verifyDispatchOwnershipPage: verifyDispatchOwnershipUi, verifyFavoritesPage: verifyFavoritesUi,
+    verifyDispatchOwnershipPage: verifyDispatchOwnershipUi,
     verifyQueuePage: verifyQueueUi, verifyPage: async (evaluate) => {
     await evaluate(`(() => {
       const { state, renderSessions, findActiveSessionLocation } = layoutFixture;
@@ -473,7 +474,7 @@ if (!staticOnly) {
     })()`);
     console.log('[verify-web-mobile] Sidebar active exclusivity: Super Master/game/room/single, both adapters, stale selections and fold clicks verified.');
     await verifyLiveTurnTimers(evaluate);
-    await verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timelineJs);
+    await verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timelineJs, brandingJs);
     await evaluate(`(async () => {
       const frame = document.createElement('iframe');
       frame.style.border = '0';
@@ -585,14 +586,14 @@ if (!staticOnly) {
     assert.equal(layout.hoverWidth, layout.widths[0], `${label}: hover must not shrink title.`);
     assert.equal(layout.focusWidth, layout.widths[0], `${label}: keyboard focus must not shrink title.`);
     assert.equal(layout.overflow, false, `${label}: nested sidebar must not overflow horizontally.`);
-    assert.deepEqual(layout.sectionDividers, [1, 0, 0, 0, 0], `${label}: only the pinned entry has a divider.`);
+    assert.deepEqual(layout.sectionDividers, [1, 0, 0, 0], `${label}: only the pinned entry has a divider.`);
     assert.equal(layout.offlineDivider, 'dashed', `${label}: disconnected agents remain visually separate.`);
     assert.equal(layout.noTopGuides, true, `${label}: first-level lists must not draw a vertical guide.`);
     assert.equal(layout.nestedGuides, true, `${label}: expanded nested groups must retain their vertical guides.`);
     assert.equal(layout.sidebarVisible, true, `${label}: measure an open, visible sidebar.`);
     assert.equal(layout.leadingDisclosures, true, `${label}: foldable titles must begin with a chevron SVG.`);
     for (const coordinates of [layout.topIcons, layout.topLabels]) {
-      assert.equal(coordinates.length, 5, `${label}: all signed-in top-level entries must render.`);
+      assert.equal(coordinates.length, 4, `${label}: all member-visible top-level entries must render.`);
       assert.ok(Math.max(...coordinates) - Math.min(...coordinates) <= 2, `${label}: top-level axes must align within 2px (${coordinates}).`);
     }
     assert.ok(layout.wsCounts.length >= 2, `${label}: measure both regular and Web chats workspace counts.`);
@@ -601,30 +602,25 @@ if (!staticOnly) {
       assert.ok(layout.wideSingleRow.rowHeight <= 34, `${label} wide 340px: desktop session rows must stay compact single-row (${layout.wideSingleRow.rowHeight}px).`);
       assert.ok(layout.wideSingleRow.titleWidth >= 110, `${label} wide 340px: title must retain >= 110px (${layout.wideSingleRow.titleWidth}px).`);
       assert.equal(layout.wideSingleRow.clearOfTitle, true, `${label} wide 340px: actions must not cover title.`);
-      assert.equal(layout.wideSingleRow.starClear, true, `${label} wide 340px: star must not cover title or actions.`);
     }
     if (layout.narrowDesktop) {
       assert.ok(layout.narrowDesktop.titleWidth >= 110, `${label} narrow desktop 768px: title must retain >= 110px (${layout.narrowDesktop.titleWidth}px).`);
       assert.equal(layout.narrowDesktop.clearOfTitle, true, `${label} narrow desktop 768px: actions must not cover title.`);
-      assert.equal(layout.narrowDesktop.starClear, true, `${label} narrow desktop 768px: star must not cover title or actions.`);
-      assert.equal(layout.narrowDesktop.starAlignedWithActions, true, `${label} narrow desktop 768px: star must align vertically with actions.`);
     }
     assert.equal(layout.tooltips, true, `${label}: Agent, workspace, Session and room titles need full tooltips.`);
     assert.equal(layout.idleActions, layout.touch ? '1' : '0', `${label}: touch actions must not depend on hover.`);
     assert.equal(layout.hoverActions, '1', `${label}: hover actions must be visible.`);
     assert.equal(layout.focusActions, '1', `${label}: keyboard actions must be visible.`);
     assert.ok(layout.widths.length >= 8, `${label}: exercise both adapters, linked/native/web-only/loose Sessions.`);
-    assert.equal(layout.starCount, layout.widths.length, `${label}: measure every visible signed-in Session row with a Favorites star.`);
     for (const { idle, hover, focus } of layout.interactions) {
       for (const interaction of [hover, focus]) {
         assert.equal(interaction.width, idle.width, `${label}: every Session/room title must remain stable.`);
         assert.equal(interaction.actions, '1', `${label}: every action group must reveal on hover/focus.`);
         assert.equal(interaction.metadata, 'hidden', `${label}: actions must replace metadata.`);
         assert.equal(interaction.clearOfTitle, true, `${label}: overlay/fade must not cover the title.`);
-        assert.equal(interaction.starClear, true, `${label}: the star must not cover the title or existing actions.`);
       }
     }
-    for (const { label: rowLabel, state, count, star, mobile, idle, hover, focus } of layout.actionRows) {
+    for (const { label: rowLabel, state, count, mobile, idle, hover, focus } of layout.actionRows) {
       const transparent = 'rgba(0, 0, 0, 0)';
       const selected = state === 'current' || state === 'wrapper-active';
       for (const [interaction, row] of Object.entries({ idle, hover, focus })) {
@@ -632,20 +628,15 @@ if (!staticOnly) {
         assert.equal(row.count, count, `${context}: exercise the expected action count.`);
         assert.equal(row.marked, selected, `${context}: keep the selection stripe only on selected rows.`);
         if (selected) assert.notEqual(row.itemBackground, transparent, `${context}: selected rows must retain their tint.`);
-        assert.equal(row.hasStar, star, `${context}: measure the actual star layout.`);
         assert.equal(row.actionsVisible, mobile || interaction !== 'idle', `${context}: action visibility.`);
         if (mobile) {
           assert.deepEqual([row.actionBackground, row.fadeBackground, row.actionImage, row.fadeImage],
             [transparent, transparent, 'none', 'none'], `${context}: touch actions and fade must not paint a backdrop.`);
           assert.ok(row.fitsButtons, `${context}: action group must fit its buttons.`);
-          assert.deepEqual([row.clearOfTitle, row.starClear, row.starAlignedWithActions], [true, true, true],
-            `${context}: actions and star must sit clear of the title and align with each other.`);
-          if (state === 'narrow') {
-            assert.ok(!row.singleRow && row.fallbackSpaced, `${context}: narrow fallback must have breathing room above and below.`);
-          } else {
-            assert.ok(row.singleRow && row.rowHeight >= 42 && row.rowHeight <= 44 && row.titleWidth >= 110,
-              `${context}: expected a centered ~42px row and >=110px title, measured ${row.rowHeight}px / ${row.titleWidth}px.`);
-          }
+          assert.ok(row.clearOfTitle, `${context}: actions must sit clear of the title.`);
+          const minTitle = state === 'narrow' ? 90 : 110;
+          assert.ok(row.singleRow && row.rowHeight >= 42 && row.rowHeight <= 44 && row.titleWidth >= minTitle,
+            `${context}: expected a centered ~42px row and >=${minTitle}px title, measured ${row.rowHeight}px / ${row.titleWidth}px.`);
         } else if (row.actionsVisible) {
           assert.equal(row.rowBackground, transparent, `${context}: the wrapper must own the painted backdrop.`);
           assert.notEqual(row.itemBackground, transparent, `${context}: expected a painted hover/focus surface.`);

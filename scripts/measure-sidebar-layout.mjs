@@ -8,8 +8,8 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 
 async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
-  const one = '.workspace-sessions .has-favorite-star:has(.tree-session-actions > button:only-child)';
-  const two = '.workspace-sessions .has-favorite-star:has(.tree-session-actions > button + button)';
+  const one = '.workspace-sessions .tree-session-item:has(.tree-session-actions > button:only-child)';
+  const two = '.workspace-sessions .tree-session-item:has(.tree-session-actions > button + button)';
   const room = '.room-list .tree-session-item:has(.tree-session-actions > button + button)';
   const cases = [
     [one, 'current', 1], [two, 'current', 2], [room, 'current', 2],
@@ -45,7 +45,6 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
         const actions = item.querySelector('.tree-session-actions');
         const box = actions.getBoundingClientRect();
         const fade = getComputedStyle(actions, '::before');
-        const star = item.querySelector('.favorite-star')?.getBoundingClientRect();
         const buttons = [...actions.querySelectorAll('button')];
         const rowBox = row.getBoundingClientRect();
         const itemStyle = getComputedStyle(item);
@@ -64,11 +63,7 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
           fitsButtons: Math.abs(box.width - buttons.reduce((sum, button) => sum + button.getBoundingClientRect().width, 0)) <= 0.1,
           rowHeight: rowBox.height, titleWidth: title.width,
           clearOfTitle: separate({ ...box.toJSON(), left: box.left - parseFloat(fade.width) }, title),
-          hasStar: Boolean(star),
-          starClear: !star || (separate(star, title) && separate(star, box)),
-          starAlignedWithActions: !star || centered(star, box),
           singleRow: centered(title, box) && centered(title, rowBox),
-          fallbackSpaced: title.top - rowBox.top >= 4 && box.top > title.bottom && rowBox.bottom - box.bottom >= 4,
         };
       })()`);
       const idle = await measure();
@@ -88,7 +83,7 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
         else row.setAttribute('aria-current', current);
         item.parentElement.style.inlineSize = inlineSize;
       })()`);
-      results.push({ label, state, count, star: selector !== room, mobile: touch || viewport <= 768, idle, hover, focus });
+      results.push({ label, state, count, mobile: touch || viewport <= 768, idle, hover, focus });
     }
   }
   await evaluate(`(() => {
@@ -101,8 +96,10 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
 
 // Native Chromium/CDP keeps the rendered-layout gate dependency-free.
 // Contract: https://learn.microsoft.com/microsoft-edge/devtools/protocol/
-export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8'), queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage, verifyFavoritesPage, verifyReplyProvenance = false }) {
+export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8'), brandingJs = fs.readFileSync(new URL('../web/branding.js', import.meta.url), 'utf8'), queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage, replyProvenanceViewports = [] }) {
+  const composerMenusJs = fs.readFileSync(new URL('../web/composer-menus.js', import.meta.url), 'utf8');
   const timelineJs = fs.readFileSync(new URL('../web/live-stream-timeline.js', import.meta.url), 'utf8');
+  const directHistoryJs = fs.readFileSync(new URL('../web/direct-history.js', import.meta.url), 'utf8');
   const timelineCss = fs.readFileSync(new URL('../web/live-stream-timeline.css', import.meta.url), 'utf8');
   const browserPath = [
     process.env.BROWSER_PATH,
@@ -212,20 +209,23 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     const installFixture = async () => {
       await evaluate(i18nJs);
       await evaluate(`window.SidebarI18n.setLanguage('zh-CN')`);
+      await evaluate(brandingJs);
       await evaluate(queueJs);
       if (gameRoomJs) await evaluate(gameRoomJs);
       if (mcpSettingsJs) await evaluate(mcpSettingsJs);
       if (azureJs) await evaluate(azureJs);
       if (inboxJs) await evaluate(inboxJs);
+      await evaluate(composerMenusJs);
       await evaluate(timelineJs);
+      await evaluate(directHistoryJs);
       await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
-      refreshSessionsStatus, deleteWebSession, currentFavorites, toggleSidebar,
-      renderMessages, buildSuperMasterRunCard, findSuperMasterBatchFocus, handleHubEvent, upsertSessionStream, stageCompletedReply,
+      refreshSessionsStatus, deleteWebSession, toggleSidebar,
+      renderMessages, buildSuperMasterOrders, handleHubEvent, upsertSessionStream, stageCompletedReply,
       loadMessages, loadEarlierMessages, boundMessageWindow, refreshSessionsStatus, loadSessions,
       updateLiveSingleStreamRowInPlace, updateLiveRoomStreamRowInPlace,
       renderHostUpdateBanner,
-      renderQueueBanner, renderStreamingControls,
+      renderQueueBanner, renderStreamingControls, showTurnRailPreview,
       serverQueue, queueRequest, beginQueueEdit, finishQueueEdit, enqueueComposerDraft,
       smPanelState, renderSuperMasterLedgerList, renderSuperMasterTopbarBadges,
       rolloverSuperMasterSession, resetSuperMasterSession, openSuperMasterResetConfirm, openSuperMasterPolicyModal, dispatchTurn, saveDraft, restoreDraft,
@@ -350,7 +350,6 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
             .every((el) => (el.title || '').includes((el.querySelector('.tree-session-title')?.textContent || el.textContent).trim())),
           actionTargets: [...document.querySelectorAll('.tree-session-item button:not(.tree-session-row)')]
             .map((el) => ({ width: el.getBoundingClientRect().width, height: el.getBoundingClientRect().height })),
-          starCount: document.querySelectorAll('.workspace-sessions .favorite-star').length,
           idleActions: q('.tree-session-actions') ? getComputedStyle(q('.tree-session-actions')).opacity : null,
         };
       })()`);
@@ -364,7 +363,6 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
           const title = item.querySelector('.tree-session-title').getBoundingClientRect();
           const actions = item.querySelector('.tree-session-actions');
           const box = actions?.getBoundingClientRect();
-          const star = item.querySelector('.favorite-star')?.getBoundingClientRect();
           const separate = (a, b) => a.right <= b.left + 0.1 || b.right <= a.left + 0.1
             || a.bottom <= b.top + 0.1 || b.bottom <= a.top + 0.1;
           return {
@@ -372,7 +370,6 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
             actions: actions ? getComputedStyle(actions).opacity : null,
             metadata: item.querySelector('.tree-session-meta') ? getComputedStyle(item.querySelector('.tree-session-meta')).visibility : null,
             clearOfTitle: box ? separate({ ...box.toJSON(), left: box.left - parseFloat(getComputedStyle(actions, '::before').width) }, title) : false,
-            starClear: !star || (separate(star, title) && (!box || separate(star, box))),
           };
         })()`);
         const idle = await measureInteraction();
@@ -400,10 +397,9 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       if (!touch && sidebar === 288) {
         metrics.wideSingleRow = await evaluate(`(() => {
           document.documentElement.style.setProperty('--sidebar-width', '340px');
-          const item = document.querySelector('.workspace-sessions .tree-session-item.has-favorite-star:has(.tree-session-actions)');
+          const item = document.querySelector('.workspace-sessions .tree-session-item:has(.tree-session-actions)');
           const row = item.querySelector('.tree-session-row').getBoundingClientRect();
           const title = item.querySelector('.tree-session-title').getBoundingClientRect();
-          const star = item.querySelector('.favorite-star').getBoundingClientRect();
           const actions = item.querySelector('.tree-session-actions');
           const box = actions.getBoundingClientRect();
           const separate = (a, b) => a.right <= b.left + 0.1 || b.right <= a.left + 0.1
@@ -412,16 +408,14 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
             rowHeight: row.height,
             titleWidth: title.width,
             clearOfTitle: separate({ ...box.toJSON(), left: box.left - parseFloat(getComputedStyle(actions, '::before').width) }, title),
-            starClear: separate(star, title) && separate(star, box),
           };
           document.documentElement.style.setProperty('--sidebar-width', '288px');
           return result;
         })()`);
         await send('Emulation.setDeviceMetricsOverride', { width: 768, height: 900, deviceScaleFactor: 1, mobile: false });
         metrics.narrowDesktop = await evaluate(`(() => {
-          const item = document.querySelector('.workspace-sessions .tree-session-item.has-favorite-star:has(.tree-session-actions)');
+          const item = document.querySelector('.workspace-sessions .tree-session-item:has(.tree-session-actions)');
           const title = item.querySelector('.tree-session-title').getBoundingClientRect();
-          const star = item.querySelector('.favorite-star').getBoundingClientRect();
           const actions = item.querySelector('.tree-session-actions');
           const box = actions.getBoundingClientRect();
           const separate = (a, b) => a.right <= b.left + 0.1 || b.right <= a.left + 0.1
@@ -429,8 +423,6 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
           return {
             titleWidth: title.width,
             clearOfTitle: separate({ ...box.toJSON(), left: box.left - parseFloat(getComputedStyle(actions, '::before').width) }, title),
-            starClear: separate(star, title) && separate(star, box),
-            starAlignedWithActions: Math.abs(star.top - box.top) <= 1,
           };
         })()`);
         metrics.actionRows.push(...await measureSessionActionRows({ send, evaluate, viewport: 768, touch: false }));
@@ -556,77 +548,13 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
         },
       });
       if (verifyExperiencePage) await verifyExperiencePage(evaluate, viewport);
-      if (verifyHandoverPage) await verifyHandoverPage(evaluate, viewport, {
-        async capture(name) {
-          if (!artifactDir) return;
-          const screenshot = await send('Page.captureScreenshot', { format: 'png' });
-          fs.writeFileSync(path.join(artifactDir, `${name}.png`), Buffer.from(screenshot.data, 'base64'));
-        },
-        async pressEnter() {
-          const key = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
-          await send('Input.dispatchKeyEvent', { ...key, type: 'keyDown', text: '\r' });
-          await send('Input.dispatchKeyEvent', { ...key, type: 'keyUp' });
-        },
-        async tapSummary() {
-          const point = await evaluate(`(() => {
-            const summary = document.querySelector('.sm-collab-summary');
-            summary.scrollIntoView({ block: 'center', behavior: 'instant' });
-            const { x, y, height, width } = summary.getBoundingClientRect();
-            const point = { x: x + width / 2, y: y + height / 2 };
-            const hit = document.elementFromPoint(point.x, point.y);
-            if (!summary.contains(hit)) {
-              throw new Error('Collaboration summary tap hit ' + (hit ? hit.tagName + '#' + hit.id : 'nothing')
-                + ' at ' + JSON.stringify(point));
-            }
-            return point;
-          })()`);
-          await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
-          await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-          await evaluate('new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
-        },
-        async setTimezone(timezoneId) {
-          await send('Emulation.setTimezoneOverride', { timezoneId });
-        },
-      });
+      if (verifyHandoverPage) await verifyHandoverPage(evaluate, viewport);
       if (verifyDispatchOwnershipPage) await verifyDispatchOwnershipPage(evaluate, viewport);
-      if (verifyFavoritesPage && (viewport <= 390 || sidebar === 280)) await verifyFavoritesPage(evaluate, viewport, {
-        async activate(selector, keyboard = false) {
-          const point = await evaluate(`(() => {
-            const el = document.querySelector(${JSON.stringify(selector)});
-            if (!el) throw new Error('Missing Favorites control: ' + ${JSON.stringify(selector)});
-            el.scrollIntoView({ block: 'center' });
-            if (${keyboard}) el.focus();
-            const rect = el.getBoundingClientRect();
-            return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
-          })()`);
-          if (keyboard) {
-            const key = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
-            await send('Input.dispatchKeyEvent', { ...key, type: 'keyDown', text: '\r' });
-            await send('Input.dispatchKeyEvent', { ...key, type: 'keyUp' });
-          } else if (touch) {
-            await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
-            await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-          } else {
-            // A real pointer enters the row before pressing a hover-revealed action.
-            await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
-            assert.ok(await evaluate(`document.querySelector(${JSON.stringify(selector)}).contains(document.elementFromPoint(${point.x}, ${point.y}))`),
-              `Favorites control is not hit-testable after hover: ${selector}`);
-            await send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
-            await send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point });
-          }
-        },
-        async capture() {
-          if (!artifactDir) return;
-          fs.mkdirSync(artifactDir, { recursive: true });
-          const screenshot = await send('Page.captureScreenshot', { format: 'png' });
-          fs.writeFileSync(path.join(artifactDir, `favorites-${viewport}.png`), Buffer.from(screenshot.data, 'base64'));
-        },
-      });
       await evaluate(`document.querySelector('.sidebar').classList.add('open')`);
       results.push(metrics);
     }
     if (verifyPage) await verifyPage(evaluate);
-    if (!verifyReplyProvenance) return results;
+    if (!replyProvenanceViewports.length) return results;
     const replyFixtures = [
       { durationMs: 1200 },
       { selectedMode: 'auto', requestedEffort: 'auto' },
@@ -709,23 +637,28 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       }
       await installFixture();
     };
-    for (const viewport of [390, 1280]) {
-      await send('Emulation.setDeviceMetricsOverride', { width: viewport, height: 900, deviceScaleFactor: 1, mobile: viewport === 390 });
-      await send('Emulation.setTouchEmulationEnabled', { enabled: viewport === 390 });
+    for (const viewport of replyProvenanceViewports) {
+      const mobile = viewport <= 768;
+      await send('Emulation.setDeviceMetricsOverride', { width: viewport, height: 900, deviceScaleFactor: 1, mobile });
+      await send('Emulation.setTouchEmulationEnabled', { enabled: mobile });
       for (const kind of ['direct', 'super-master']) {
         await reloadFixture();
         const label = `${viewport}px ${kind}`;
         const live = await showReplies('live', kind);
         assert.equal(live.length, replyFixtures.length, label);
-        assert.deepEqual(live.map((row) => row.fields[2]), [
+        for (const { fields } of live) {
+          assert.deepEqual(fields.map((field) => field.split('：')[0]), ['模型', '推理', '耗时', '节点'], label);
+        }
+        assert.deepEqual(live.map((row) => row.fields[1]), [
           '推理：未确认', '推理：模型默认，未确认', '推理：请求高，未确认', '推理：响应报告中', '推理：未确认',
           '推理：请求最高，未确认', '推理：配置最高，未确认', '推理：响应报告最高',
         ], label);
         assert.match(live[3].tooltip, /请求推理档位：高.*响应报告推理档位：中/);
         assert.match(live[3].tooltip, /请求模型：selected-model.*响应报告模型：response-model/);
-        assert.match(live[0].fields[0], /^节点：Executing node/);
-        assert.match(live[0].fields[3], /^耗时：1/);
-        assert.deepEqual(live[4].fields, ['节点：未记录', '模型：未确认', '推理：未确认', '耗时：未记录']);
+        assert.match(live[0].fields[2], /^耗时：1/);
+        assert.match(live[0].fields[3], /^节点：Executing node/);
+        assert.match(live[3].fields[0], /^模型：响应报告 response-model/);
+        assert.deepEqual(live[4].fields, ['模型：未确认', '推理：未确认', '耗时：未记录', '节点：未记录']);
         assert.match(live[5].tooltip, /请求推理档位：最高.*配置推理档位：最高.*实际推理档位未报告/);
         assert.match(live[6].tooltip, /配置推理档位：最高.*实际推理档位未报告/);
         assert.match(live[7].tooltip, /请求推理档位：高.*响应报告推理档位：最高/);

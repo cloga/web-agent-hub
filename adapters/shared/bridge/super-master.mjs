@@ -52,6 +52,7 @@ export const superMasterMethods = {
     sessionId,
     targetHostId,
     candidateHostIds,
+    requiredToolchains,
     title = '',
     prompt = '',
     projectRepo = '',
@@ -86,6 +87,7 @@ export const superMasterMethods = {
     const body = {
       targetHostId: String(targetHostId || '').trim(),
       ...(candidateHostIds !== undefined ? { candidateHostIds } : {}),
+      ...(requiredToolchains !== undefined ? { requiredToolchains } : {}),
       title: String(title || '').trim(),
       prompt: String(prompt || '').trim(),
       ...(normalizedRepo ? { projectRepo: normalizedRepo } : {}),
@@ -232,8 +234,8 @@ export const superMasterMethods = {
     const params = new URLSearchParams();
     if (compact) params.set('compact', '1');
     if (!wid) {
-      if (limit !== undefined) params.set('limit', String(limit));
-      if (status !== undefined) params.set('status', status);
+      if (limit != null) params.set('limit', String(limit));
+      if (status != null) params.set('status', status);
     }
     if (sourceMessageId) params.set('sourceMessageId', String(sourceMessageId).trim());
     if (superMasterSessionId) params.set('superMasterSessionId', String(superMasterSessionId).trim());
@@ -287,6 +289,7 @@ export const superMasterMethods = {
     findings,
     eventId,
     objectiveEvidence,
+    adoReview,
     headSha,
     prNumber,
     repo,
@@ -311,6 +314,7 @@ export const superMasterMethods = {
         ...(findings !== undefined ? { findings } : {}),
         ...(eventId !== undefined ? { eventId } : {}),
         ...(objectiveEvidence !== undefined ? { objectiveEvidence } : {}),
+        ...(adoReview !== undefined ? { adoReview } : {}),
         ...(headSha !== undefined ? { headSha } : {}),
         ...(prNumber !== undefined ? { prNumber } : {}),
         ...(repo !== undefined ? { repo } : {}),
@@ -336,6 +340,10 @@ export const superMasterMethods = {
     before = '',
     sourceMessageId = '',
     superMasterSessionId = '',
+    listPhases,
+    query,
+    role,
+    includeCurrent,
   } = {}) {
     const sid = String(sessionId || '').trim();
     if (!sid) return { ok: false, httpStatus: 400, error: 'sessionId is required' };
@@ -347,6 +355,10 @@ export const superMasterMethods = {
     if (offset !== undefined && offset !== null && offset !== '') params.set('offset', String(offset));
     if (limit !== undefined && limit !== null && limit !== '') params.set('limit', String(limit));
     if (before) params.set('before', String(before).trim());
+    if (listPhases) params.set('listPhases', '1');
+    if (query !== undefined) params.set('query', query);
+    if (role !== undefined) params.set('role', role);
+    if (includeCurrent !== undefined) params.set('includeCurrent', String(includeCurrent));
     const qs = params.toString() ? `?${params.toString()}` : '';
     const res = await this._hubApiRequest('GET', `/api/sessions/${encodeURIComponent(sid)}/peer-references${qs}`);
     return {
@@ -504,7 +516,56 @@ export const superMasterMethods = {
     };
   },
 
-  buildSuperMasterToolSpecs({ sessionId, ownerSessionId, sourceMessageId = '', onTool = null, onDelegatedEffort = null, submitDispatch } = {}) {
+  buildSuperMasterProjectToolSpecs(sessionId, sourceMessageId, notify) {
+    const call = async (method, { repo, includeArchived } = {}, body = null) => {
+      const query = new URLSearchParams({ superMasterSessionId: sessionId, sourceMessageId });
+      const repoFilter = typeof repo === 'string' ? repo.trim() : repo;
+      if (repoFilter != null && repoFilter !== '') query.set('repo', repoFilter);
+      if (includeArchived != null) query.set('includeArchived', String(includeArchived));
+      const res = await this._hubApiRequest(method, `/api/super-master/projects?${query}`, body, { timeoutMs: 12000 });
+      const ok = res.ok && res.data?.ok === true;
+      return { ...res.data, ok, httpStatus: res.httpStatus, ...(!ok ? { error: res.error || 'Hub did not return a Project result.' } : {}) };
+    };
+    return [
+      {
+        name: 'list_projects',
+        description: 'List Hub Projects for the current Owner. Filter by primary or additional repo; archived Projects are excluded by default.',
+        parameters: {
+          type: 'object',
+          properties: { repo: { type: 'string' }, includeArchived: { type: 'boolean', default: false } },
+          additionalProperties: false,
+        },
+        execute: async (input = {}) => {
+          notify('正在查询项目列表…');
+          return call('GET', input);
+        },
+      },
+      {
+        name: 'create_project',
+        description: 'Create a Hub Project only when the Owner asks. Use GitHub owner/repo or an Azure DevOps Git URL. No repository, coordinator, or work order is created. On a conflict, report the existing Project.',
+        parameters: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', maxLength: 80 },
+            primaryRepo: { type: 'string' },
+            additionalRepos: { type: 'array', maxItems: 5, items: { type: 'string' } },
+            defaultHostId: { type: 'string' },
+            description: { type: 'string', maxLength: 400 },
+            instructions: { type: 'string', maxLength: 4000 },
+          },
+          required: ['name', 'primaryRepo'],
+          additionalProperties: false,
+        },
+        execute: async (input = {}) => {
+          notify('正在创建项目…');
+          return call('POST', undefined, input);
+        },
+      },
+    ];
+  },
+
+  buildSuperMasterToolSpecs({ sessionId, ownerSessionId, sourceMessageId = '', onTool = null, onDelegatedEffort = null,
+    submitDispatch, includeProjectTools = false } = {}) {
     const smSid = String(sessionId || '').trim();
     const defaultRoomId = ownerSessionId || smSid;
     const srcMsgId = String(sourceMessageId || '').trim();
@@ -544,10 +605,10 @@ export const superMasterMethods = {
         },
         execute: async ({ repo, state = 'open', limit = 20, includeChecks = true } = {}) => {
           notify('正在读取 GitHub PR 快照…');
-          const query = new URLSearchParams({
-            superMasterSessionId: smSid, sourceMessageId: srcMsgId, repo, state,
-            limit: String(limit), includeChecks: String(includeChecks),
-          });
+          const query = new URLSearchParams({ superMasterSessionId: smSid, sourceMessageId: srcMsgId, repo: repo ?? '' });
+          if (state != null) query.set('state', state);
+          if (limit != null) query.set('limit', String(limit));
+          if (includeChecks != null) query.set('includeChecks', String(includeChecks));
           const res = await this._hubApiRequest('GET', `/api/super-master/pull-requests?${query}`, null, { timeoutMs: 12000 });
           return {
             ...res.data, ok: res.ok && res.data?.ok === true, httpStatus: res.httpStatus,
@@ -558,6 +619,33 @@ export const superMasterMethods = {
           };
         },
       },
+      {
+        name: 'get_github_auth_status',
+        description: 'Owner only: Read sanitized GitHub Auth heartbeat status for accessible hosts without dispatching an agent or reading credentials. Filter by hostId or profileId when needed.',
+        parameters: {
+          type: 'object',
+          properties: {
+            hostId: { type: 'string', description: 'Exact hostId from the global directory.' },
+            profileId: { type: 'string', description: 'Exact GitHub Auth profile ID.' },
+            includeEvents: { type: 'boolean', default: true, description: 'Include bounded recent events; disable for status only.' },
+          },
+          additionalProperties: false,
+        },
+        execute: async ({ hostId, profileId, includeEvents = true } = {}) => {
+          notify('正在读取 GitHub Auth 诊断…');
+          const query = new URLSearchParams({ superMasterSessionId: smSid, sourceMessageId: srcMsgId });
+          if (includeEvents != null) query.set('includeEvents', String(includeEvents));
+          if (hostId != null) query.set('hostId', hostId);
+          if (profileId != null) query.set('profileId', profileId);
+          const res = await this._hubApiRequest('GET', `/api/super-master/github-auth?${query}`, null, { timeoutMs: 12000 });
+          const ok = res.ok && res.data?.ok === true;
+          return {
+            ...res.data, ok, httpStatus: res.httpStatus,
+            ...(!ok ? { error: res.error || 'Hub did not return GitHub Auth diagnostics.' } : {}),
+          };
+        },
+      },
+      ...(includeProjectTools ? this.buildSuperMasterProjectToolSpecs(smSid, srcMsgId, notify) : []),
       {
         name: 'ask_agents',
         description: '发起有界只读询问，或用同会话 receiptRunId 回查已有批次（不重新派发）。前台等待最多 25 秒；后台接续必须有来源提交执行的证据。支持 projectRepo / workspaceId 与只读 MCP。',
@@ -614,7 +702,9 @@ export const superMasterMethods = {
             roomId: { type: 'string', description: '可选：目标项目 Group 的 sessionId；仅在用户明确指定发到某项目群时填写，省略则由 Super Master 直接派单' },
             targetHostId: { type: 'string', description: '固定执行节点 ID，与 candidateHostIds 二选一' },
             candidateHostIds: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string' },
-              description: '新建仓库实现/重构直派的合格候选节点，由 Hub 选择 1 个；须传 projectRepo，不与 roomId 或宿主覆盖项同用' },
+              description: '同仓库实现、重构或只读直派的候选节点，由 Hub 选择 1 个；须传 projectRepo，不与 roomId 或宿主覆盖项同用' },
+            requiredToolchains: { type: 'array', maxItems: 2, items: { type: 'string', enum: ['az', 'playwright'] },
+              description: '可选：仅与 candidateHostIds 同用，排除未验证这些工具的节点' },
             projectRepo: { type: 'string', description: '可选：目标项目仓库（如 "org/repo"），用于严格校验目标节点本地工作区匹配' },
             workspaceId: { type: 'string', description: '可选：精确指定目标节点的工作区 ID' },
             title: { type: 'string', description: '简洁工单标题' },
@@ -713,6 +803,7 @@ export const superMasterMethods = {
             sessionId: targetSid,
             targetHostId: args.targetHostId,
             candidateHostIds: args.candidateHostIds,
+            requiredToolchains: args.requiredToolchains,
             projectRepo: args.projectRepo || '',
             workspaceId: args.workspaceId || '',
             title: args.title,
@@ -873,6 +964,47 @@ export const superMasterMethods = {
               },
               additionalProperties: false,
             },
+            adoReview: {
+              type: 'object',
+              description: 'Independent Azure DevOps PR, diff and required-check observations; only for the isolated ADO Critic. If you reviewed threads, include both thread review fields.',
+              properties: {
+                provider: { type: 'string', enum: ['ado'] },
+                repo: { type: 'string' },
+                prNumber: { type: 'integer' },
+                prUrl: { type: 'string' },
+                headSha: { type: 'string' },
+                status: { type: 'string', enum: ['active'] },
+                isDraft: { type: 'boolean' },
+                targetRef: { type: 'string' },
+                targetSha: { type: 'string' },
+                mergeBaseSha: { type: 'string' },
+                mergeSha: { type: 'string' },
+                diffReviewed: { type: 'boolean' },
+                requiredPoliciesReviewed: { type: 'boolean' },
+                threadsReviewed: { type: 'boolean' },
+                unresolvedThreadCount: { type: 'integer', minimum: 0 },
+                requiredChecks: { type: 'array', items: { type: 'string' } },
+                checkRuns: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      name: { type: 'string' },
+                      id: { type: 'integer' },
+                      sourceSha: { type: 'string' },
+                      sourceRef: { type: 'string' },
+                      status: { type: 'string', enum: ['completed'] },
+                      conclusion: { type: 'string', enum: ['success'] },
+                    },
+                    required: ['name', 'id', 'sourceSha', 'status', 'conclusion'],
+                    additionalProperties: false,
+                  },
+                },
+              },
+              required: ['provider', 'repo', 'prNumber', 'prUrl', 'headSha', 'status', 'isDraft', 'targetRef', 'targetSha',
+                'mergeBaseSha', 'diffReviewed', 'requiredPoliciesReviewed', 'requiredChecks', 'checkRuns'],
+              additionalProperties: false,
+            },
             headSha: { type: 'string', description: '可选：精确 40 位交付 head SHA 绑定' },
             prNumber: { type: 'number', description: '可选：绑定 PR 编号' },
             repo: { type: 'string', description: '可选：绑定仓库（owner/repo）' },
@@ -917,6 +1049,7 @@ export const superMasterMethods = {
             findings: args.findings,
             eventId: args.eventId,
             objectiveEvidence: args.objectiveEvidence,
+            adoReview: args.adoReview,
             headSha: args.headSha,
             prNumber: args.prNumber,
             repo: args.repo,
@@ -929,7 +1062,7 @@ export const superMasterMethods = {
       },
       {
         name: 'read_session_reference',
-        description: '只读查询同一所有者的会话或 Super Master 旧阶段。roomId 填当前 Super Master 阶段；链接 /?session=...&msg=... 中的 session 填 refSessionId，msg 填 messageId。',
+        description: '用 listPhases 列出可访问的阶段，或用 query 搜索 Super Master 当前与历史阶段。用 refSessionId 和 messageId 读取命中或同一所有者的聊天链接原文（链接中的 session 和 msg）。',
         parameters: {
           type: 'object',
           properties: {
@@ -939,6 +1072,10 @@ export const superMasterMethods = {
             offset: { type: 'number', description: '可选：分页偏移量' },
             limit: { type: 'number', description: '可选：分页大小' },
             before: { type: 'string', description: '会话消息目录翻页：上页返回的 nextBeforeCursor' },
+            listPhases: { type: 'boolean', description: '列出可访问的 Super Master 阶段，最新优先' },
+            query: { type: 'string', maxLength: 200, description: '空格分隔的搜索词；指定 refSessionId 时仅搜该阶段' },
+            role: { type: 'string', enum: ['user', 'assistant', 'system'], description: '仅搜索该角色的消息' },
+            includeCurrent: { type: 'boolean', default: true, description: '跨阶段搜索时是否包含当前阶段' },
           },
           additionalProperties: false,
         },
@@ -953,6 +1090,10 @@ export const superMasterMethods = {
             before: args.before || '',
             sourceMessageId: srcMsgId,
             superMasterSessionId: smSid,
+            listPhases: args.listPhases,
+            query: args.query,
+            role: args.role,
+            includeCurrent: args.includeCurrent,
           });
         },
       },

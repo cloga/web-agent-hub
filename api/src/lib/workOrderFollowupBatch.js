@@ -4,9 +4,10 @@ const { createHash } = require('node:crypto');
 const { buildEnvelope, EVENT_TYPES, sanitizeId, sessionGroup, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { redact } = require('./anomalyInbox');
 const { withSuperMasterLease } = require('./superMasterSessions');
-const { superMasterRunnerPayload, hasUserRecovery, shouldDeferBackgroundWake } = require('./superMaster');
+const { superMasterRunnerPayload, hasUserRecovery, shouldDeferBackgroundWake, isSuperMasterHostCapable } = require('./superMaster');
+const { deferBackgroundWakeForHuman, isUrgentBackgroundWake, isUrgentFollowupTrigger } = require('./backgroundWakePriority');
 const { queueRoutingBinding } = require('./sessionQueue');
-const { isHostOnline, isHostExecutionHealthy } = require('./hostCapacity');
+const { isHostOnline } = require('./hostCapacity');
 const {
   FOLLOWUP_STATUSES,
   TERMINAL_FOLLOWUP_STATUSES,
@@ -37,18 +38,10 @@ const FOLLOWUP_BATCH_WINDOW_MS = 60 * 1000;
 const FOLLOWUP_REDELIVERY_COOLDOWN_MS = 30 * 60 * 1000;
 const AUTO_WAKE_LOW_RISK_MODEL = 'gemini-4-neon';
 const AUTO_WAKE_HIGH_RISK_MODEL = 'gpt-6.3-astra';
-
-function isRealL3Followup(order) {
-  return order.escalationTier === 'needs_human_decision' || order.pendingHumanApproval === true
-    || order.pendingApproval === true || order.verificationStatus === 'escalated';
-}
-
-function isUrgentFollowupTrigger(order, hook) {
-  if (!order || !hook) return false;
-  if (hook.urgent === true) return true;
-  if (order.automationMeta?.kind === 'ledger_wave') return true;
-  return isRealL3Followup(order);
-}
+const HIGH_RISK_MODEL_PREFERENCES = [
+  AUTO_WAKE_HIGH_RISK_MODEL, 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra',
+  'gpt-6-sol', 'claude-opus-4.6', 'claude-opus-4.5', 'gemini-4-carbon',
+];
 
 function classifyFollowupRiskClass(order, hook) {
   if (!order || !hook) return 'low';
@@ -76,6 +69,11 @@ function findLiveEntitledModel(liveModels, target) {
   return liveModels.find((m) => m.endsWith(suffix)) || '';
 }
 
+function canUseHighRiskSdkDefault(host, nowMs) {
+  return host?.modelsSource !== 'live'
+    && isHostOnline(host, nowMs) && isSuperMasterHostCapable(host, { requireConfirmedSdk: true });
+}
+
 function resolveAutoWakeModelRouting({
   riskClass = 'low',
   hostRecord = null,
@@ -85,18 +83,16 @@ function resolveAutoWakeModelRouting({
 } = {}) {
   const isHighRisk = riskClass === 'high';
   const liveModels = liveEntitledModelsOf(hostRecord);
-  const lockedModel = String(
-    (session?.modelLocked && session?.preferredModel)
-    || policy?.lockedAutoWakeModel
-    || '',
-  ).trim();
+  const policyLock = String(policy?.lockedAutoWakeModel || '').trim();
+  const lockedModel = String((session?.modelLocked && session?.preferredModel) || policyLock || '').trim();
   const rerouteFor = (model) => {
     const candidate = candidateHosts.find((host) => host?.hostId && host.hostId !== hostRecord?.hostId
-      && host.online === true && findLiveEntitledModel(liveEntitledModelsOf(host), model));
+      && host.online === true && isSuperMasterHostCapable(host, { requireConfirmedSdk: true })
+      && findLiveEntitledModel(liveEntitledModelsOf(host), model));
     return candidate ? { rerouteHostId: candidate.hostId } : {};
   };
 
-  if (lockedModel) {
+  if (session?.modelLocked || policyLock) {
     const matchedLocked = findLiveEntitledModel(liveModels, lockedModel);
     if (matchedLocked) {
       return {
@@ -114,8 +110,9 @@ function resolveAutoWakeModelRouting({
       requestedModel: lockedModel,
       confirmedModel: '',
       source: 'explicit_lock',
-      code: liveModels.length ? 'EXPLICIT_MODEL_LOCK_UNENTITLED' : 'MODEL_ENTITLEMENT_UNCONFIRMED',
-      reason: liveModels.length
+      code: !lockedModel ? 'EXPLICIT_MODEL_LOCK_MISSING'
+        : liveModels.length ? 'EXPLICIT_MODEL_LOCK_UNENTITLED' : 'MODEL_ENTITLEMENT_UNCONFIRMED',
+      reason: !lockedModel ? 'The session model lock does not specify a model.' : liveModels.length
         ? `Locked model ${lockedModel} is not in live-entitled models on target host.`
         : 'Target host has no live-confirmed model entitlement catalog.',
       ...rerouteFor(lockedModel),
@@ -136,16 +133,23 @@ function resolveAutoWakeModelRouting({
     };
   }
 
-  const matchedPreferred = findLiveEntitledModel(liveModels, preferred);
-  if (matchedPreferred) {
-    return {
-      allowed: true,
-      riskClass,
-      requestedModel: preferred,
-      confirmedModel: matchedPreferred,
-      source: isHighRisk ? 'auto_wake_high_risk' : 'auto_wake_low_risk',
-      code: 'OK',
-    };
+  const configured = String(session?.preferredModel || '').trim();
+  const preferences = !isHighRisk ? [preferred]
+    : HIGH_RISK_MODEL_PREFERENCES.includes(configured.split('/').pop())
+      ? [configured, ...HIGH_RISK_MODEL_PREFERENCES] : HIGH_RISK_MODEL_PREFERENCES;
+  for (const model of preferences) {
+    const confirmedModel = findLiveEntitledModel(liveModels, model);
+    if (confirmedModel) {
+      return {
+        allowed: true,
+        riskClass,
+        requestedModel: model,
+        confirmedModel,
+        source: isHighRisk ? 'auto_wake_high_risk' : 'auto_wake_low_risk',
+        code: 'OK',
+        ...(model !== preferred ? { reason: `Preferred ${preferred} unavailable; using live-entitled strong model ${confirmedModel}.` } : {}),
+      };
+    }
   }
 
   if (isHighRisk) {
@@ -156,7 +160,7 @@ function resolveAutoWakeModelRouting({
       confirmedModel: '',
       source: 'auto_wake_high_risk',
       code: 'HIGH_RISK_MODEL_UNENTITLED_NO_DOWNGRADE',
-      reason: `High-risk auto-wake requires live-entitled ${preferred}; silent downgrade is prohibited.`,
+      reason: 'Target host has no live-entitled strong model for high-risk auto-wake.',
       ...rerouteFor(preferred),
     };
   }
@@ -231,7 +235,7 @@ async function dispatchBatchBucket({
   if (!bucketOrders.length) return { dispatched: false, count: 0 };
   const first = bucketOrders[0];
   const parent = await resolveFollowupOwnerSession(store, first, { includeRollingOver: true });
-  if (shouldDeferBackgroundWake(parent)) return { dispatched: false, count: 0 };
+  if (deferBackgroundWakeForHuman(parent, { nowMs, urgent })) return { dispatched: false, count: 0 };
   if (!parent) {
     for (const order of bucketOrders) {
       await disposeWorkOrderFollowup(store, order.roomId, order.workOrderId, {
@@ -276,7 +280,6 @@ async function dispatchBatchBucket({
   const contextPreview = await buildRunnerContext(parent, { followupOrders: authorizedOrders });
   if (!contextPreview) return { dispatched: false, count: 0 };
 
-  const isLegacyOnlyBucket = authorizedOrders.every((o) => !o.followupHook?.wakeOnTerminal);
   const routingOptions = {
     riskClass: highestRisk,
     hostRecord,
@@ -284,29 +287,37 @@ async function dispatchBatchBucket({
     policy: contextPreview.policy || {},
   };
   let modelRouting = resolveAutoWakeModelRouting(routingOptions);
+  const allowDefaultFallback = modelRouting.source !== 'explicit_lock'
+    && modelRouting.code === 'MODEL_ENTITLEMENT_UNCONFIRMED';
   let reroutedHost;
-  if (!modelRouting.allowed && (highestRisk === 'high' || modelRouting.source === 'explicit_lock')) {
-    const candidates = allHosts.filter((host) => host.hostId !== parent.hostId && isHostOnline(host, nowMs)
-      && isHostExecutionHealthy(host) && findLiveEntitledModel(liveEntitledModelsOf(host), modelRouting.requestedModel)
-      && (!candidateHosts.length || candidateHosts.some((candidate) => candidate.hostId === host.hostId)));
-    for (const host of candidates) {
+  if (!modelRouting.allowed) {
+    const candidates = allHosts.filter((host) => host.hostId !== parent.hostId
+      && isHostOnline(host, nowMs) && isSuperMasterHostCapable(host, { requireConfirmedSdk: true })
+      && (!candidateHosts.length || candidateHosts.some((candidate) => candidate.hostId === host.hostId)))
+      .map((host) => ({ host, routing: resolveAutoWakeModelRouting({ ...routingOptions, hostRecord: host }) }))
+      .filter(({ routing }) => routing.allowed)
+      .sort((a, b) => Number(a.routing.code === 'OK_LIVE_FALLBACK') - Number(b.routing.code === 'OK_LIVE_FALLBACK'));
+    for (const { host, routing } of candidates) {
       const route = { ...parent, hostId: host.hostId, workspaceId: '', workspacePath: '', dshSessionId: '' };
       if (!(await Promise.all(authorizedOrders.map((order) => authorizeRunner(route, order)))).every(Boolean)) continue;
-      modelRouting = resolveAutoWakeModelRouting({ ...routingOptions, candidateHosts: [{ ...host, online: true }] });
-      if (modelRouting.rerouteHostId === host.hostId) {
-        reroutedHost = host;
-        modelRouting = { ...modelRouting, allowed: true,
-          confirmedModel: findLiveEntitledModel(liveEntitledModelsOf(host), modelRouting.requestedModel), code: 'OK_REROUTED' };
-        break;
-      }
+      reroutedHost = host;
+      modelRouting = { ...routing, rerouteHostId: host.hostId, code: 'OK_REROUTED' };
+      break;
     }
   }
-  if (!modelRouting.allowed && isLegacyOnlyBucket && highestRisk !== 'high' && modelRouting.source !== 'explicit_lock') {
+  const useHighRiskSdkDefault = !modelRouting.allowed && allowDefaultFallback && highestRisk === 'high'
+    && canUseHighRiskSdkDefault(hostRecord, nowMs);
+  if (!modelRouting.allowed && allowDefaultFallback && (highestRisk !== 'high' || useHighRiskSdkDefault)) {
     modelRouting = {
       ...modelRouting,
       allowed: true,
       confirmedModel: '',
       fallbackToSessionDefault: true,
+      code: useHighRiskSdkDefault ? 'OK_HIGH_RISK_SDK_DEFAULT' : 'OK_SESSION_DEFAULT_FALLBACK',
+      ...(useHighRiskSdkDefault ? {
+        source: 'auto_wake_sdk_default',
+        reason: 'Online readonly SDK host has no live catalog; using its configured default without a model override.',
+      } : {}),
     };
   }
 
@@ -345,7 +356,8 @@ async function dispatchBatchBucket({
       + (o.followupHook.prMergedEvidence?.mergeCommitSha ? `:${o.followupHook.prMergedEvidence.mergeCommitSha}` : ''))
     .sort()
     .join('|');
-  const hash = createHash('sha256').update(batchKey).digest('hex').slice(0, 24);
+  // An uncharged retry may pick a different host; its hidden session cannot be reused across hosts.
+  const hash = createHash('sha256').update(reroutedHost ? `${batchKey}|${reroutedHost.hostId}` : batchKey).digest('hex').slice(0, 24);
   const messageId = `m_followup_batch_${hash}`;
   const turnId = `t_followup_batch_${hash}`;
   const destination = reroutedHost ? await store.createSession({
@@ -365,7 +377,7 @@ async function dispatchBatchBucket({
     originRoundKey: originRoundKeyOf(o),
   }));
   const quietPolicy = computeFollowupQuietNotificationPolicy({
-    isRealL3: claimedOrders.some(isRealL3Followup),
+    isRealL3: claimedOrders.some(isUrgentBackgroundWake),
     isFullCompletion: false,
     quietMode: Boolean(contextPreview.policy?.quietMode),
   });
@@ -376,10 +388,13 @@ async function dispatchBatchBucket({
     if (expected.length !== claimedOrders.length) return false;
     const resolved = await resolveFollowupOwnerSession(store, claimedOrders[0]);
     if (!resolved || resolved.sessionId !== parent.sessionId || resolved.hostId !== parent.hostId
-      || shouldDeferBackgroundWake(resolved, { ignoreTurnId: ignoreTurnId || (destination === parent ? turnId : '') })) return false;
+      || (resolved.modelLocked && (!parent.modelLocked || resolved.preferredModel !== parent.preferredModel))
+      || deferBackgroundWakeForHuman(resolved, {
+        ignoreTurnId: ignoreTurnId || (destination === parent ? turnId : ''), nowMs, urgent,
+      })) return false;
     if (reroutedHost) {
       const currentHost = (await store.listHosts()).find((host) => host.hostId === destination.hostId);
-      if (!isHostOnline(currentHost) || !isHostExecutionHealthy(currentHost)
+      if (!isHostOnline(currentHost) || !isSuperMasterHostCapable(currentHost, { requireConfirmedSdk: true })
         || !liveEntitledModelsOf(currentHost).includes(modelRouting.confirmedModel)
         || !(await Promise.all(expected.map((order) => authorizeRunner(destination, order)))).every(Boolean)) return false;
     }
@@ -433,7 +448,9 @@ async function dispatchBatchBucket({
     const context = reroutedHost ? { member: contextPreview.member, policy: contextPreview.policy,
       superMasterSystemPrompt: contextPreview.superMasterSystemPrompt }
       : await buildRunnerContext(runner, { prepareCheckpoint: true, followupOrders: claimedOrders });
-    if (!context || (hasMergeHook && !await authorizeDispatch())) return { saved: false };
+    if (!context || context.policy?.lockedAutoWakeModel !== contextPreview.policy?.lockedAutoWakeModel
+      || (useHighRiskSdkDefault && !canUseHighRiskSdkDefault(await store.getHost(destination.hostId)))
+      || (hasMergeHook && !await authorizeDispatch())) return { saved: false };
     const { runnerSession, policy, handoverContext, ...runnerContext } = context;
     runner = runnerSession || runner;
     const trigger = await store.getMessage(destination.sessionId, messageId) || await store.appendMessage(destination.sessionId, {

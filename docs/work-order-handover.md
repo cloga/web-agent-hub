@@ -38,7 +38,11 @@ When a long-running work order is interrupted by a host restart or reassigned ac
 
 An authorized `dispatch_task` with `continuationOf` can replace a stopped work order without restarting it. The caller and original creator must still have access to the source and replacement routes. The replacement retains the original repository, acceptance criteria, delivery contract, execution-mode ceiling, and pivot lineage, including when it queues behind dependencies. Host delivery rechecks the route, and stopping the replacement fences its own pending delivery.
 
+Each continuation may add rework criteria, but must retain every inherited criterion after whitespace normalization. The verdict binds the complete continuation DoD, while budget and pivot accounting still belong to the root. Ledger tampering continues to suspend side effects pending audit.
+
 Automatic host-restart, lead-triage, and timeout continuation still reject a stopped source with `409 CONTINUATION_SOURCE_STOPPED`. A competing replacement returns `409 CONTINUATION_IN_PROGRESS` or `CONTINUATION_SUPERSEDED`; revoked route access returns `403 FORBIDDEN`.
+
+An isolated verifier exit or timeout without a verdict can lower that host's routing priority for ten minutes. A healthy restart or a newer recorded verdict clears the cooldown; a Hub rejection does not trigger it. If every eligible host is cooling down, the Hub can still route to an isolated verifier. Offline, unhealthy, unauthenticated, or otherwise ineligible hosts remain excluded; failed routing records host IDs and fixed reason codes rather than raw errors.
 
 ## Milestone WIP Push
 
@@ -62,7 +66,9 @@ At `implementation_complete`, `local_tests_passed`, or `critic_returned`, use th
 
 The room sweep replays a stored append receipt before resending anything. Without a receipt, it can resume the same append in its original execution session after 90 seconds if a complete, fresh heartbeat confirms the host restarted after dispatch or still does not list the turn. Host-reported activity, a live session queue entry or pending delivery, and a draining or incompletely reported host prevent replay. Heartbeat queue reconciliation can retire a stale queue entry without marking the append failed.
 
-An append records dispatch intent before delivery. A later append cannot overtake one whose dispatch is still pending. On predecessor completion, a promoted append with incomplete dispatch is retried using its original append and turn IDs; a room sweep can retry if the pending write was interrupted. If the original requester or execution route is no longer authorized, settlement records the failure and advances the queue.
+An append checks the requester's access to the owner room and the bound execution workspace before recording dispatch intent. If dispatch rejects the new, undelivered append after an authorization change, the Hub removes that append and restores its previous delivery and verification state without overwriting newer work. When rollback vacates an idle execution slot, it promotes the first queued successor in the same mutation and resumes dispatch under the successor's own authorization. A later append cannot overtake one whose dispatch is still pending. A promoted append with incomplete dispatch is retried using its original append and turn IDs; a room sweep can retry if the pending write was interrupted. If a previously accepted append loses authorization, settlement records the failure and advances the queue.
+
+An authorized host poll or ACK that wins before withdrawal keeps the append in the delivery ledger. Heartbeat recovery can inspect the pending turn without marking it delivered, and a poll with a stale binding neither delivers nor acknowledges it. The Hub retires withdrawn reservations as unsent; a retry of the same verifier rework turn uses a newer fence without replaying a genuinely acknowledged turn.
 
 Orphan recovery after confirmed dispatch preserves the append ID and requester but uses a new turn ID per attempt. It rechecks the requester's access to both the owner room and the execution workspace before sending or returning a pending turn; a read-only watch cannot authorize delivery. Concurrent sweeps share one dispatch registration, and an interrupted ledger write does not cause an active or already-enqueued attempt to be resent. The resume prompt asks the runner to check for existing commits, PRs and test evidence before making changes. After two unsuccessful recoveries, the append is marked failed and the next queued append is promoted.
 

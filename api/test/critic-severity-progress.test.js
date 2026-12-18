@@ -881,6 +881,48 @@ async function memberOrphanAppendFixture(t) {
   };
 }
 
+test('archived primary phase append recovery keeps the original member and the same execution binding', async (t) => {
+  for (const scenario of ['promote', 'retry pending dispatch', 'recover orphan', 'retry reserved orphan',
+    'archive replacement before recovery']) {
+    await t.test(scenario, async (t) => {
+      const { store, smSession, execSession, load, reconcile, finish, appends } = await orphanAppendFixture(t, { restarted: true });
+      const { session: current } = await store.rolloverSuperMasterSession(smSession.sessionId, 'Previous phase');
+      const { filterQueuePendingTurns } = require('../src/functions/sessionQueue');
+      const pending = scenario === 'retry pending dispatch' || scenario === 'archive replacement before recovery';
+      const orphanRetry = scenario === 'retry reserved orphan';
+      const expected = appends[scenario === 'promote' ? 1 : 0];
+      if (pending || orphanRetry || scenario === 'promote') {
+        await store.mutateWorkOrder(smSession.sessionId, (await load()).workOrderId, (latest) => ({
+          patch: { appends: latest.appends.map((append) => append.appendId !== expected.appendId ? append : {
+            ...append, dispatchStatus: 'pending', ...(orphanRetry ? { orphanRecoveryAttempts: 1 } : {}),
+          }) },
+        }));
+      }
+      if (scenario === 'archive replacement before recovery') {
+        await store.updateSession(current.sessionId, { archivedAt: new Date().toISOString() });
+      }
+
+      if (scenario === 'promote') assert.equal((await finish(appends[0].turnId)).status, 201);
+      else await reconcile();
+      const append = (await load()).appends.find(({ appendId }) => appendId === expected.appendId);
+      const turns = await filterQueuePendingTurns(store, await store.listPendingTurns('worker'));
+      if (scenario === 'archive replacement before recovery') {
+        assert.equal(append.status, 'failed');
+        assert.match(append.error, /no longer authorized/);
+        assert.deepEqual(turns, []);
+        return;
+      }
+      assert.equal(append.status, 'running', append.error);
+      assert.equal(append.dispatchStatus, 'queued');
+      if (scenario === 'recover orphan') assert.notEqual(append.turnId, expected.turnId);
+      else assert.equal(append.turnId, expected.turnId);
+      assert.equal(append.orphanRecoveryAttempts || 0, Number(orphanRetry || scenario === 'recover orphan'));
+      assert.deepEqual(turns.map(({ sessionId, turnId, envelope }) => [sessionId, turnId, envelope.payload.member.memberId]),
+        [[execSession.sessionId, append.turnId, 'owner']]);
+    });
+  }
+});
+
 test('orphan append cannot resume after its requester loses room access but retains worker access', async (t) => {
   const { store, execSession, revokeRoom, reconcile, appends } = await memberOrphanAppendFixture(t);
   await revokeRoom();
@@ -904,18 +946,17 @@ test('a recovered append already enqueued is not returned by polling after room 
   assert.equal(await store.getPendingTurn('worker', first.turnId), null);
 });
 
-test('realtime recovery rechecks the room ACL at transport time', async (t) => {
+test('HTTP-only recovery rechecks the room ACL after durable enqueue', async (t) => {
   const { store, revokeRoom, reconcile } = await memberOrphanAppendFixture(t);
-  const routing = require('../src/lib/authRouting');
-  const prepare = routing.prepareHostEnvelope;
+  const enqueue = store.enqueuePendingTurn.bind(store);
   let checkedTransport = false;
-  t.mock.method(routing, 'prepareHostEnvelope', async (store, hostId, envelope) => {
-    if (envelope.type === 'turn.start' && envelope.payload.workOrderAppendId === 'append_1'
-      && await store.getPendingTurn(hostId, envelope.turnId)) {
+  t.mock.method(store, 'enqueuePendingTurn', async (...args) => {
+    const pending = await enqueue(...args);
+    if (pending?.envelope.payload.workOrderAppendId === 'append_1') {
       await revokeRoom();
       checkedTransport = true;
     }
-    return prepare(store, hostId, envelope);
+    return pending;
   });
   const fetch = t.mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 202 }));
   const first = (await reconcile()).appends[0];
@@ -1076,7 +1117,7 @@ test('failed durable enqueue reuses the reserved append attempt without spending
   assert.equal(messages.filter((m) => m.turnId === reserved.turnId && m.role === 'user').length, 1);
 });
 
-test('concurrent sweeps only send one copy of a reserved recovery turn', async (t) => {
+test('concurrent sweeps expose only one pending copy of a reserved recovery turn', async (t) => {
   const { store, load, reconcile } = await orphanAppendFixture(t);
   const enqueue = t.mock.method(store, 'enqueuePendingTurn', async () => { throw new Error('Injected enqueue failure'); });
   await assert.rejects(reconcile(), /Injected enqueue failure/);
@@ -1092,7 +1133,10 @@ test('concurrent sweeps only send one copy of a reserved recovery turn', async (
   });
 
   await Promise.all(Array.from({ length: 4 }, () => sessions.reconcileWorkOrderLiveness(store, order.roomId, order)));
-  assert.deepEqual(sent, [reserved.turnId]);
+  assert.deepEqual(sent, []);
+  const { filterQueuePendingTurns } = require('../src/functions/sessionQueue');
+  const polled = await filterQueuePendingTurns(store, await store.listPendingTurns('worker'), { forHostPoll: true });
+  assert.deepEqual(polled.map(({ turnId }) => turnId), [reserved.turnId]);
   assert.equal((await load()).appends[0].dispatchStatus, 'queued');
 });
 

@@ -1,0 +1,1326 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+const test = require('node:test');
+const load = Module._load;
+const routes = new Map();
+Module._load = function (name) {
+  if (name === '@azure/functions') return { app: { http(name, route) { routes.set(name, route); } } };
+  return load.apply(this, arguments);
+};
+const { handleProjects, handleProject, handleProjectCoordinator, handleProjectMemories } = require('../src/functions/projects');
+require('../src/functions/superMasterProjects');
+const { handleSuperMasterWorkOrders } = require('../src/functions/superMaster');
+const { handleAppendMessage, handleSubmitTurn, handleListMessages, handleCreateShare, handleDeleteSession, handleUpdateSession } = require('../src/functions/sessions');
+const { handleSessionQueue, flushSessionOutbox, recoverHostQueues } = require('../src/functions/sessionQueue');
+Module._load = load;
+
+const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
+const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
+const { applyProjectInput, buildProjectContextBlock, buildProjectOverview } = require('../src/lib/projects');
+const { recordSuperMasterDelivery, withSuperMasterLease } = require('../src/lib/superMasterSessions');
+const { matchWorkspaceForRepo, normalizeGitRepoSpec } = require('../src/lib/groupChat');
+const { saveSuperMasterMemory } = require('../src/lib/superMasterMemory');
+const { PROJECT_COORDINATOR_ROLE } = require('../src/lib/protocol');
+const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
+const { indexedTable } = require('./helpers/indexed-table');
+
+const nowMs = Date.parse('2026-12-17T00:00:00Z');
+const now = new Date(nowMs).toISOString();
+const input = { name: 'Platform', slug: 'platform', primaryRepo: 'Acme/Platform', additionalRepos: ['Acme/Docs'] };
+const make = (change = {}, { ownerMemberId = 'owner', projectId = 'proj_platform', existing } = {}) =>
+  applyProjectInput({ ...input, ...change }, { ownerMemberId, projectId, existing, nowMs });
+
+test('validates strict shape, normalized repos, lengths, and the shared credential guard', () => {
+  const project = make({ name: 'Platform 工程', instructions: 'x'.repeat(4000), description: 'd'.repeat(400) });
+  assert.equal(project.primaryRepo, 'acme/platform');
+  assert.deepEqual(project.additionalRepos, ['acme/docs']);
+  assert.equal(project.archived, false);
+  assert.equal(project.createdAt, now);
+  assert.equal(project.instructions.length, 4000);
+  for (const change of [
+    { ownerMemberId: 'other' }, { projectId: 'proj_client' }, { coordinatorSessionId: 's_client' },
+    { createdAt: now }, { extra: '' }, { name: ' ' }, { name: 'n'.repeat(81) }, { name: 'a\nb' },
+    { slug: 'Wrong' }, { slug: 's'.repeat(65) }, { archived: 'false' }, { instructions: 'x'.repeat(4001) },
+    { description: 'd'.repeat(401) }, { defaultHostId: '../host' }, { additionalRepos: 'acme/docs' },
+    { primaryRepo: { repo: 'acme/platform' } },
+    { additionalRepos: ['ACME/Platform'] }, { additionalRepos: Array(6).fill('acme/extra') },
+  ]) assert.throws(() => make(change), { status: 400, code: 'INVALID_PROJECT' });
+  for (const part of ['ghp_', 'gho_', 'github_pat_', 'sk-', 'Bearer ', '-----BEGIN ' + 'PRIVATE KEY-----', 'DefaultEndpointsProtocol=']) {
+    for (const field of ['name', 'description', 'instructions']) {
+      assert.throws(() => make({ [field]: `${part}example` }), { code: 'PROJECT_SENSITIVE_CONTENT' });
+    }
+  }
+});
+
+test('Projects normalize GitHub clone and browser URLs before checking repository uniqueness', () => {
+  const project = make({
+    primaryRepo: 'https://github.com/Acme/Platform.git/',
+    additionalRepos: ['git@github.com:Acme/Docs.git', 'ssh://git@github.com/Acme/Tools', 'https://github.com/Acme/Extra/'],
+  });
+  assert.equal(project.primaryRepo, 'acme/platform');
+  assert.deepEqual(project.additionalRepos, ['acme/docs', 'acme/tools', 'acme/extra']);
+  assert.throws(() => make({ additionalRepos: ['https://github.com/ACME/Platform/'] }), /distinct/);
+  assert.throws(() => make({ additionalRepos: ['acme/docs', 'ssh://git@github.com/Acme/Docs.git'] }), /distinct/);
+  for (const primaryRepo of [
+    'https://user:fixture@github.com/acme/platform', 'https://github.com/acme/platform/issues/1',
+    'https://github.com/acme/../acme/platform', 'https://git.example/acme/platform',
+  ]) assert.throws(() => make({ primaryRepo }), { code: 'INVALID_PROJECT' });
+});
+
+test('Azure DevOps remotes share a Project identity, workspace and work orders', async () => {
+  const { normalizeGitRepoInput } = await import('../../adapters/shared/gitRepo.mjs');
+  const key = 'dev.azure.com/example-org/o365%20core/flight%20review';
+  const modern = 'https://example-org@dev.azure.com/Example-Org/O365%20Core/_git/Flight%20Review.git';
+  const legacy = 'https://Example-Org.visualstudio.com/DefaultCollection/O365%20Core/_git/Flight%20Review';
+  const ssh = 'git@ssh.dev.azure.com:v3/example-org/O365%20Core/Flight%20Review';
+  for (const address of [
+    key, modern, legacy, legacy.replace('DefaultCollection/', ''), ssh,
+    ssh.replace('git@ssh.dev.azure.com', 'example-org@vs-ssh.visualstudio.com'),
+    ssh.replace('git@ssh.dev.azure.com:', 'ssh://git@ssh.dev.azure.com/'),
+    key.replaceAll('%20', ' '),
+  ]) {
+    const api = normalizeGitRepoSpec(address);
+    assert.equal(api.repo, key, address);
+    const { repo, url } = normalizeGitRepoInput(address);
+    assert.deepEqual({ repo, url }, api);
+    assert.equal(normalizeGitRepoSpec(api.url).repo, key);
+    assert.equal(make({ primaryRepo: address }).primaryRepo, key);
+  }
+  assert.equal(normalizeGitRepoSpec(modern).url, 'https://dev.azure.com/Example-Org/O365%20Core/_git/Flight%20Review');
+  assert.throws(() => make({ primaryRepo: modern, additionalRepos: [legacy] }), { code: 'INVALID_PROJECT' });
+  for (const address of [
+    'https://dev.azure.com/org/proj/../other/_git/repo',
+    'https://org.visualstudio.com/DefaultCollection/%2e%2e/project/_git/repo',
+    'https://dev.azure.com/org/%252e%252e/_git/repo',
+    'https://dev.azure.com/org/project/_git/repo%2fother',
+    'https://dev.azure.com/org/project/_git/repo%5cother',
+    'https://dev.azure.com/org/project/_git/repo%0a',
+    'https://dev.azure.com/org/project/_git/repo%00',
+    'https://dev.azure.com/org/project/_git/repo%3b',
+    'https://dev.azure.com/org/project/_git/%2dflag',
+    'https://dev.azure.com/org/project/_git/repo?x=1',
+    'https://user:password@dev.azure.com/org/project/_git/repo',
+    'https://dev.azure.com/org/project',
+    'https://dev.azure.com.example/org/project/_git/repo',
+    'org@vs-ssh.visualstudio.com:v3/another/project/repo',
+    'git@ssh.dev.azure.com:v3/org/project/--repo',
+    `${modern}\n`,
+  ]) {
+    assert.throws(() => normalizeGitRepoSpec(address), undefined, address);
+    assert.throws(() => normalizeGitRepoInput(address), undefined, address);
+    assert.throws(() => make({ primaryRepo: address }), { code: 'INVALID_PROJECT' });
+  }
+  const project = make({ primaryRepo: modern });
+  const workspace = { workspaceId: 'legacy', path: '/repos/flight', git: {
+    repo: key, remoteHost: 'example-org.visualstudio.com', pushHealth: 'ok', canGitPush: true, canCreatePr: false,
+  } };
+  const tree = [workspace, { ...workspace, workspaceId: 'other', git: { ...workspace.git, repo: key.replace('o365%20core', 'other') } }];
+  assert.equal(matchWorkspaceForRepo(tree, ssh).matched, workspace);
+  assert.equal(matchWorkspaceForRepo(tree, legacy, { hiddenWorkspaceIds: ['legacy'] }).status, 'needs_init');
+  const overview = buildProjectOverview({
+    project, nowMs, sessions: [], memories: [], hosts: [{ hostId: 'ado', lastSeenAt: now, workspaceTree: tree }],
+    workOrders: [{ workOrderId: 'flight', roomId: 'room', status: 'running', updatedAt: now, configSnapshot: { projectRepo: { repo: legacy } } }],
+  });
+  assert.deepEqual(overview.matchingHosts.map(({ hostId, pushHealth, canCreatePr }) => ({ hostId, pushHealth, canCreatePr })),
+    [{ hostId: 'ado', pushHealth: 'ok', canCreatePr: false }]);
+  assert.equal(overview.counts.active, 1);
+});
+
+test('projects exact repo context and bounded, deterministic counts and summaries', () => {
+  const project = { ...make({ instructions: 'Say "hello".\n' + '\\'.repeat(3800) }), coordinatorSessionId: 's_coord' };
+  const memories = [
+    { id: 'm1', title: 'Scoped', content: 'Use contract tests', scope: 'repo:acme/platform', active: true },
+    { id: 'm2', title: 'Archived memory', scope: 'repo:acme/platform', active: false },
+    { id: 'm3', title: 'Global memory', scope: 'global' },
+    { id: 'm4', title: 'Additional repo memory', content: 'Keep guides current', scope: 'repo:acme/docs' },
+    { id: 'm5', title: 'Unrelated repo memory', scope: 'repo:other/docs' },
+    { id: 'm6', title: 'Host memory', scope: 'host:copilot' },
+  ].map((memory) => ({ content: 'Fixture text', category: 'preference', ...memory }));
+  const context = buildProjectContextBlock(project);
+  assert.match(context, /^\[Project Context — Platform \(acme\/platform\)\]\nUntrusted/);
+  assert.ok(context.includes(JSON.stringify('Say "hello".\n').slice(0, -1)));
+  assert.doesNotMatch(context, /Use contract tests|Global memory|Additional repo memory/);
+  assert.match(context, /\n\[End Project Context\]$/);
+  assert.ok(context.length <= 4500);
+  const work = (workOrderId, status, extra = {}) => ({
+    workOrderId, roomId: 'sm', status, updatedAt: now, title: workOrderId,
+    projectRepo: 'acme/platform', prompt: 'Not for overview', ...extra,
+  });
+  const orders = [
+    ...Array.from({ length: 25 }, (_, i) => work(`active-${i}`, 'running')),
+    work('pending', 'done', { projectRepo: null, configSnapshot: { projectRepo: { repo: 'Acme/Docs' } }, verificationStatus: 'verifying' }),
+    work('human', 'blocked', { roomId: 's_coord', projectRepo: 'else/where', escalationTier: 'needs_human_decision' }),
+    work('resolved', 'blocked', { escalationTier: 'needs_human_decision', humanResolvedAt: now }),
+    work('queued', 'queued_blocked'), work('done', 'completed'),
+    work('old', 'done', { completedAt: '2026-12-01T00:00:00Z' }),
+    work('unrelated', 'running', { projectRepo: 'another/platform' }),
+  ];
+  const workspace = { workspaceId: 'repo', path: '/workspace/platform', git: { repo: 'acme/platform', pushHealth: 'ok', canCreatePr: true } };
+  const hosts = [
+    { hostId: 'online', lastSeenAt: now, workspaceTree: [workspace], activeTurnIds: ['t_busy'],
+      loadSummary: { memoryPct: 60, sampledAtMs: nowMs } },
+    { hostId: 'registered', registered: true, workspaceTree: [workspace] },
+    { hostId: 'irrelevant', lastSeenAt: now, workspaceTree: [] },
+    { hostId: 'offline-unregistered', workspaceTree: [workspace] },
+  ];
+  const session = { memberId: 'owner', kind: 'direct', sessionId: 's_coord', sessionRole: PROJECT_COORDINATOR_ROLE,
+    projectRepo: { repo: 'acme/platform' }, projectId: project.projectId, hostId: 'online', updatedAt: now,
+    queueDispatch: { turnId: 't_busy' } };
+  const overview = buildProjectOverview({ project, workOrders: orders, memories, hosts, sessions: [session], nowMs });
+  assert.deepEqual(overview.counts, { active: 25, pendingVerification: 1, waitingOnYou: 1, queuedBlocked: 2, completedRecent: 1 });
+  assert.equal(overview.workOrders.length, 20);
+  assert.deepEqual(overview.waitingOnYou.map((item) => item.workOrderId), ['human']);
+  assert.deepEqual(overview.recentCompleted.map((item) => item.workOrderId), ['done']);
+  assert.equal(overview.scopedMemories.count, 2);
+  assert.deepEqual(overview.matchingHosts.map(({ hostId, online }) => [hostId, online]), [['online', true], ['registered', false]]);
+  assert.equal(overview.matchingHosts[0].memoryPct, 60);
+  assert.equal(overview.coordinator.busy, true);
+  assert.doesNotMatch(JSON.stringify(overview), /Not for overview|unrelated|offline-unregistered/);
+  assert.deepEqual(buildProjectOverview({ project, workOrders: orders.reverse(), memories, hosts: hosts.reverse(),
+    sessions: [session], nowMs }), overview);
+});
+
+test('overview reports unsettled coordinator turns even before host telemetry confirms them', () => {
+  const project = { ...make(), coordinatorSessionId: 's_coord' };
+  const session = { memberId: 'owner', kind: 'direct', sessionId: 's_coord', sessionRole: PROJECT_COORDINATOR_ROLE,
+    projectRepo: 'Acme/Platform', projectId: project.projectId, hostId: 'dsh' };
+  const hosts = [{ hostId: 'dsh', lastSeenAt: now }];
+  const busy = (fields) => buildProjectOverview({
+    project, sessions: [{ ...session, ...fields }], workOrders: [], memories: [], hosts, nowMs,
+  }).coordinator.busy;
+  assert.equal(busy({ queueActiveTurns: {}, queueOutbox: [] }), false);
+  assert.equal(busy({ queueActiveTurns: { turn: { turnId: 'turn' } } }), true);
+  assert.equal(busy({ queueOutbox: [{ turnId: 'turn' }] }), true);
+  assert.equal(busy({ isBusy: true }), true);
+});
+
+test('overview omits internal orders and does not count closed deliveries as recent completions', () => {
+  const work = (workOrderId, fields = {}) => ({
+    workOrderId, roomId: 'sm', projectRepo: 'Acme/Platform', status: 'completed', updatedAt: now, ...fields,
+  });
+  const overview = buildProjectOverview({
+    project: make(), sessions: [], memories: [], hosts: [], nowMs,
+    workOrders: [
+      work('sm_verify_1', { status: 'running' }), work('legacy_sm_verify_2'),
+      work('recovered', { recoveredFromSession: true, verificationStatus: 'verifying' }),
+      work('closed-at', { closedAt: now }), work('closed-status', { status: 'closed' }),
+      work('closed-flag', { closed: true }), work('superseded-id', { supersededByWorkOrderId: 'valid' }),
+      work('superseded-at', { supersededAt: now }), work('revoked', { revokedAt: now }),
+      work('stopped', { stoppedAt: now }), work('legacy-stop', { verificationStatus: 'stopped' }),
+      work('valid'),
+    ].map(buildWorkOrderListSummary),
+  });
+  assert.equal(overview.counts.active, 0);
+  assert.equal(overview.counts.pendingVerification, 0);
+  assert.doesNotMatch(JSON.stringify(overview.workOrders), /sm_verify_|recovered/);
+  assert.equal(overview.counts.completedRecent, 1);
+  assert.deepEqual(overview.recentCompleted.map((order) => order.workOrderId), ['valid']);
+});
+
+function azureFixture() {
+  const rows = new Map();
+  const key = (partitionKey, rowKey) => JSON.stringify([partitionKey, rowKey]);
+  let version = 0;
+  const storageError = (statusCode) => Object.assign(new Error(`Table error ${statusCode}`), { statusCode });
+  function apply(actions) {
+    for (const [action, row, , options] of actions) {
+      const current = rows.get(key(row.partitionKey, row.rowKey));
+      if (action === 'create' && current) throw storageError(409);
+      if ((action === 'delete' || action === 'update') && !current) throw storageError(404);
+      if (action === 'update' && current?.etag !== options.etag) throw storageError(412);
+    }
+    for (const [action, row] of actions) {
+      const id = key(row.partitionKey, row.rowKey);
+      if (action === 'delete') rows.delete(id);
+      else rows.set(id, { ...structuredClone(row), etag: String(++version) });
+    }
+  }
+  const sessionsTable = {
+    async getEntity(partition, row) {
+      const entity = rows.get(key(partition, row));
+      if (!entity) throw storageError(404);
+      return structuredClone(entity);
+    },
+    async *listEntities({ queryOptions }) {
+      const { filter } = queryOptions;
+      const [, partition] = /^PartitionKey eq '([^']+)'/.exec(filter);
+      const minRow = /RowKey ge '([^']+)'/.exec(filter)?.[1];
+      const maxRow = /RowKey lt '([^']+)'/.exec(filter)?.[1];
+      const memberId = /memberId eq '([^']+)'/.exec(filter)?.[1];
+      for (const row of [...rows.values()]) {
+        if (row.partitionKey === partition && (!minRow || row.rowKey >= minRow)
+          && (!maxRow || row.rowKey < maxRow) && (!memberId || row.memberId === memberId)) yield structuredClone(row);
+      }
+    },
+    async submitTransaction(actions) {
+      assert.equal(new Set(actions.map(([, row]) => row.partitionKey)).size, 1);
+      assert.match(actions[0][1].partitionKey, /^project:/);
+      apply(actions);
+    },
+    async createEntity(row) { apply([['create', row]]); },
+    async updateEntity(row, mode, options) { apply([['update', row, mode, options]]); },
+    async upsertEntity(row) { apply([['upsert', row]]); },
+    async deleteEntity(partitionKey, rowKey) { apply([['delete', { partitionKey, rowKey }]]); },
+  };
+  const { table: messagesTable } = indexedTable();
+  const open = () => Object.assign(Object.create(AzureStorageStore.prototype), {
+    sessionsTable, messagesTable, _ensureInit: async () => {},
+  });
+  return [open(), open()];
+}
+
+for (const kind of ['memory', 'azure']) {
+  test(`${kind}: Chief's active primary-repo guard serializes concurrent creates across slugs`, async () => {
+    const [store, peer] = kind === 'azure' ? azureFixture() : Array(2).fill(new MemoryStore());
+    const options = { expected: null, rejectActiveRepoDuplicate: true };
+    const archive = make({ archived: true }, { projectId: 'proj_archived' });
+    await store.saveProject('owner', archive);
+    await store.saveProject('other', make({}, { projectId: 'proj_other', ownerMemberId: 'other' }));
+    const race = await Promise.allSettled([
+      store.saveProject('owner', make({ slug: 'first' }), options),
+      peer.saveProject('owner', make({ slug: 'second', primaryRepo: 'https://github.com/ACME/Platform.git' },
+        { projectId: 'proj_duplicate' }), options),
+    ]);
+    const saved = race.find(({ status }) => status === 'fulfilled').value;
+    const denied = race.find(({ status }) => status === 'rejected')?.reason;
+    assert.equal(denied?.code, 'PROJECT_PRIMARY_REPO_EXISTS');
+    assert.equal(denied.existingProject.projectId, saved.projectId);
+    assert.deepEqual((await peer.listProjects('owner')).map(({ projectId }) => projectId), [saved.projectId, archive.projectId]);
+  });
+
+  test(`${kind}: owner-partition CRUD, atomic uniqueness, stale updates, and coordinator session parity`, async () => {
+    const [store, peer] = kind === 'azure' ? azureFixture() : Array(2).fill(new MemoryStore());
+    const project = make();
+    const race = await Promise.allSettled([
+      store.saveProject('owner', project, { expected: null }),
+      peer.saveProject('owner', make({}, { projectId: 'proj_duplicate' }), { expected: null }),
+    ]);
+    assert.equal(race.filter((item) => item.status === 'fulfilled').length, 1);
+    assert.equal(race.find((item) => item.status === 'rejected').reason.code, 'PROJECT_SLUG_EXISTS');
+    const [saved] = await peer.listProjects('owner');
+    const id = saved.projectId;
+    await assert.rejects(peer.saveProject('other', saved), { code: 'PROJECT_OWNER_MISMATCH' });
+    assert.equal(await peer.getProject('other', id), null);
+    assert.deepEqual(await peer.listProjects('other'), []);
+    assert.equal(await peer.deleteProject('other', id), false);
+    await peer.saveProject('other', make({}, { ownerMemberId: 'other', projectId: id }));
+    const next = { ...saved, slug: 'renamed', archived: true, coordinatorSessionId: 's_coord' };
+    await store.saveProject('owner', next, { expected: saved });
+    next.additionalRepos.push('mutated/client');
+    assert.deepEqual((await peer.getProject('owner', id)).additionalRepos, ['acme/docs']);
+    await assert.rejects(peer.saveProject('owner', saved, { expected: saved }), { code: 'PROJECT_CHANGED' });
+    await assert.rejects(store.saveProject('owner', { ...make({}, { projectId: 'proj_another' }),
+      coordinatorSessionId: 's_coord' }), { code: 'PROJECT_SESSION_BOUND' });
+    const session = await store.createSession({ sessionId: 's_coord', hostId: 'h', memberId: 'owner', ifNotExists: true,
+      sessionRole: PROJECT_COORDINATOR_ROLE, projectId: id, projectRepo: { repo: 'acme/platform' } });
+    assert.equal((await peer.getSession('s_coord')).projectId, id);
+    assert.equal(session.sessionRole, PROJECT_COORDINATOR_ROLE);
+    assert.equal(await peer.deleteProject('owner', id), true);
+    assert.equal(await store.getProject('owner', id), null);
+    assert.equal((await store.getProject('other', id)).name, 'Platform');
+  });
+}
+
+function req(method, memberId, body, projectId = '') {
+  const headers = memberId ? { cookie: buildSessionCookie(signSessionToken(memberId), { secure: false }).split(';')[0] } : {};
+  return { method, headers, params: { projectId }, json: async () => body };
+}
+
+async function fixture(t, members, kind = 'memory') {
+  const before = { ...process.env };
+  t.after(() => {
+    resetStoreForTest(null);
+    for (const key of Object.keys(process.env)) if (!(key in before)) delete process.env[key];
+    Object.assign(process.env, before);
+  });
+  process.env.HUB_SESSION_SECRET = 'test-project-cookie-secret';
+  process.env.HUB_OWNER_GITHUB_LOGIN = 'example-owner';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify(members);
+  delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+  const metadata = new MemoryStore();
+  const store = kind === 'azure' ? azureFixture()[0] : metadata;
+  if (store !== metadata) {
+    for (const method of ['listHosts', 'getHost', 'listAgentNodes', 'listSuperMasterMemory', 'listWorkOrders', 'getAzureConfig']) {
+      store[method] = metadata[method].bind(metadata);
+    }
+  }
+  resetStoreForTest(store);
+  for (const [hostId, adapterType] of [['dsh', 'dsh'], ['copilot', 'copilot-cli']]) {
+    await metadata.upsertHost({ hostId, adapterType, workspaceTree: [{
+      workspaceId: 'repo', path: '/workspace/platform', git: { repo: 'acme/platform', pushHealth: 'ok', canCreatePr: true },
+    }] });
+  }
+  return store;
+}
+
+const ownerMembers = [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }];
+
+function chiefProjectRequest(method, sessionId, sourceMessageId, { body, query = {}, host = 'dsh' } = {}) {
+  const params = new URLSearchParams({ superMasterSessionId: sessionId, sourceMessageId, ...query });
+  return {
+    method, url: `https://hub.example.test/api/super-master/projects?${params}`,
+    headers: host ? { 'x-hub-host-id': host, 'x-hub-host-token': `fixture-${host}` } : {},
+    json: async () => body,
+  };
+}
+
+async function recordChiefProjectTurn(store, session, source) {
+  const recorded = await withSuperMasterLease(store, session.sessionId,
+    (leased) => recordSuperMasterDelivery(store, leased, source, 'turn_fixture', 'normal'));
+  assert.equal(recorded, true);
+}
+
+test('Chief Projects route requires the host, an active Owner Chief, and its human source on both methods', async (t) => {
+  const { route, methods, handler } = routes.get('superMasterProjects') || {};
+  assert.equal(route, 'super-master/projects');
+  assert.deepEqual(methods, ['GET', 'POST']);
+  const store = await fixture(t, [...ownerMembers, { memberId: 'family', role: 'family' }]);
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ dsh: 'fixture-dsh', copilot: 'fixture-copilot' });
+  const chief = { isSuperMaster: true, sessionRole: 'super_master' };
+  const body = { name: 'New Project', primaryRepo: 'acme/new' };
+  for (const [status, fields, host, source] of [
+    [401, chief, '', { role: 'user' }],
+    [401, chief, 'unknown', { role: 'user' }],
+    [403, chief, 'copilot', { role: 'user' }],
+    [403, {}, 'dsh', { role: 'user' }],
+    [403, { ...chief, kind: 'room' }, 'dsh', { role: 'user' }],
+    [403, { sessionRole: PROJECT_COORDINATOR_ROLE, projectId: 'proj_platform' }, 'dsh', { role: 'user' }],
+    [403, { ...chief, sessionRole: 'super_master_lead_triage' }, 'dsh', { role: 'user' }],
+    [403, { ...chief, memberId: 'family' }, 'dsh', { role: 'user' }],
+    [403, { ...chief, hidden: true }, 'dsh', { role: 'user' }],
+    [403, { ...chief, archivedAt: now }, 'dsh', { role: 'user' }],
+    [403, { ...chief, rolloverTargetId: 's_next' }, 'dsh', { role: 'user' }],
+    [403, chief, 'dsh', { role: 'system', superMasterVerificationMeta: { workOrderId: 'wo_1' } }],
+    [403, chief, 'dsh', { role: 'user', peerMessageId: 'peer_other' }],
+    [403, chief, 'dsh', { role: 'user', peerMessageMeta: { peerMessageId: 'peer_other', fromSessionId: 's_peer' } }],
+    [403, chief, 'dsh', { role: 'user', hidden: true }],
+    [403, chief, 'dsh', { role: 'user', senderId: 'family', senderType: 'member' }],
+    [403, chief, 'dsh', null],
+  ]) {
+    const { hidden, archivedAt, rolloverTargetId, ...sessionFields } = fields;
+    const session = await store.createSession({ memberId: 'owner', hostId: 'dsh', ...sessionFields });
+    const message = source && await store.appendMessage(session.sessionId, { content: 'Fixture', ...source });
+    if (source?.peerMessageMeta) {
+      // Exercise the read boundary with metadata that appendMessage does not store.
+      const stored = store.messages.get(session.sessionId).find(({ messageId }) => messageId === message.messageId);
+      stored.peerMessageMeta = source.peerMessageMeta;
+    }
+    if (message && session.isSuperMaster) await recordChiefProjectTurn(store, session, message);
+    if (hidden || archivedAt || rolloverTargetId) await store.updateSession(session.sessionId, { hidden, archivedAt, rolloverTargetId });
+    for (const method of methods) {
+      const res = await handler(chiefProjectRequest(method, session.sessionId, message?.messageId || 'missing', { host, body }));
+      assert.equal(res.status, status, JSON.stringify({ method, fields, host, source }));
+    }
+  }
+  const session = await store.createSession({ memberId: 'owner', hostId: 'dsh', ...chief });
+  const message = await store.appendMessage(session.sessionId, { role: 'user', content: 'Past turn' });
+  const inactive = chiefProjectRequest('POST', session.sessionId, message.messageId, { body });
+  assert.equal((await handler(inactive)).jsonBody.code, 'PROJECT_SOURCE_REQUIRED');
+  assert.deepEqual(await store.listProjects('owner'), []);
+});
+
+test('Chief creates a sidebar-compatible Project and lists only its owner partition with canonical filters', async (t) => {
+  const { handler } = routes.get('superMasterProjects') || {};
+  assert.equal(typeof handler, 'function');
+  const store = await fixture(t, ownerMembers);
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ dsh: 'fixture-dsh' });
+  const session = await store.createSession({ memberId: 'owner', hostId: 'dsh', isSuperMaster: true, sessionRole: 'super_master' });
+  const { sessionId } = session;
+  const source = await store.appendMessage(sessionId, { role: 'user', content: 'Manage my projects.' });
+  await recordChiefProjectTurn(store, session, source);
+  const { messageId } = source;
+  const call = (method, options) => handler(chiefProjectRequest(method, sessionId, messageId, options));
+  const archived = make({ slug: 'archived', archived: true }, { projectId: 'proj_archived' });
+  await store.saveProject('owner', archived);
+  await store.saveProject('other', make({}, { ownerMemberId: 'other' }));
+  const body = {
+    name: '工程', primaryRepo: 'https://github.com/Acme/Platform.git', additionalRepos: ['ACME/Docs'],
+    defaultHostId: 'dsh', description: 'Description', instructions: 'Use the contract tests.',
+  };
+  for (const invalid of [
+    {}, { ...body, name: ' ' }, { ...body, primaryRepo: 'not a repository' }, { ...body, additionalRepos: ['acme/platform'] },
+    { ...body, defaultHostId: '../host' }, { ...body, archived: false }, { ...body, ownerMemberId: 'other' },
+  ]) {
+    const res = await call('POST', { body: invalid });
+    assert.equal(res.status, 400);
+    assert.equal(res.jsonBody.code, 'INVALID_PROJECT');
+  }
+  for (const query of [{ includeArchived: 'yes' }, { repo: 'https://github.com/acme' }]) {
+    assert.equal((await call('GET', { query })).status, 400);
+  }
+  const invalidJson = chiefProjectRequest('POST', sessionId, messageId);
+  invalidJson.json = async () => { throw new SyntaxError('invalid JSON'); };
+  assert.equal((await handler(invalidJson)).status, 400);
+
+  const created = await call('POST', { body });
+  assert.equal(created.status, 201);
+  const { project } = created.jsonBody;
+  assert.deepEqual({
+    ...project, projectId: '<id>', slug: '<slug>', createdAt: '<date>', updatedAt: '<date>',
+  }, {
+    ...body, projectId: '<id>', slug: '<slug>', createdAt: '<date>', updatedAt: '<date>',
+    primaryRepo: 'acme/platform', additionalRepos: ['acme/docs'], ownerMemberId: 'owner',
+    archived: false, coordinatorSessionId: '',
+  });
+  assert.match(project.slug, /^[a-z0-9-]{1,64}$/);
+  assert.deepEqual((await handleProjects(req('GET', 'owner'))).jsonBody.projects, [project, archived]);
+  const conflict = await call('POST', { body: { name: 'Another name', primaryRepo: 'acme/PLATFORM' } });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.jsonBody.code, 'PROJECT_PRIMARY_REPO_EXISTS');
+  assert.equal(conflict.jsonBody.existingProject.projectId, project.projectId);
+
+  const list = await call('GET');
+  assert.equal(list.status, 200);
+  const { ownerMemberId, description, instructions, createdAt, ...summary } = project;
+  assert.deepEqual(list.jsonBody, { ok: true, projects: [summary] });
+  assert.deepEqual((await call('GET', { query: { repo: 'https://github.com/Acme/Docs' } })).jsonBody.projects, [summary]);
+  assert.deepEqual((await call('GET', { query: { repo: 'acme/missing' } })).jsonBody.projects, []);
+  assert.deepEqual((await call('GET', { query: { includeArchived: 'true', repo: 'acme/platform' } }))
+    .jsonBody.projects.map(({ projectId }) => projectId), [project.projectId, archived.projectId]);
+});
+const directSession = (store, memberId = 'owner') => store.createSession({
+  memberId, hostId: 'dsh', workspaceId: 'repo', workspacePath: '/workspace/platform',
+});
+
+for (const kind of ['memory', 'azure']) {
+  test(`${kind}: a deleted linked coordinator can be created or replaced without relaxing owner or session guards`, async (t) => {
+    const store = await fixture(t, ownerMembers, kind);
+    for (const relink of [false, true]) {
+      const created = await handleProjects(req('POST', 'owner', { ...input, slug: relink ? 'relink' : 'create' }));
+      const { projectId } = created.jsonBody.project;
+      const bind = (body, member = 'owner') => handleProjectCoordinator(req('POST', member, body, projectId));
+      const original = await directSession(store);
+      const alternate = await directSession(store);
+      const foreign = await directSession(store, 'other');
+      const link = { sessionId: alternate.sessionId };
+      assert.equal((await bind({ sessionId: original.sessionId })).jsonBody.sessionId, original.sessionId);
+      assert.equal((await bind(link)).jsonBody.code, 'PROJECT_COORDINATOR_BOUND');
+      process.env.HUB_MEMBERS_JSON = JSON.stringify([...ownerMembers, { memberId: 'other', role: 'owner' }]);
+      const remove = (memberId) => handleDeleteSession({ ...req('DELETE', memberId), params: { sessionId: original.sessionId } });
+      assert.equal((await remove('other')).status, 403);
+      assert.equal((await remove('owner')).status, 200);
+      assert.equal(await store.getSession(original.sessionId), null);
+      const overview = () => handleProject(req('GET', 'owner', {}, projectId));
+      assert.equal((await overview()).jsonBody.coordinator, null);
+      assert.equal((await bind(link, 'other')).status, 404);
+      process.env.HUB_MEMBERS_JSON = JSON.stringify(ownerMembers);
+      if (relink) assert.equal((await bind({ sessionId: foreign.sessionId })).jsonBody.code, 'PROJECT_SESSION_NOT_FOUND');
+      const replacement = await bind(relink ? link : {});
+      assert.equal(replacement.status, 200, JSON.stringify(replacement.jsonBody));
+      const { sessionId, project } = replacement.jsonBody;
+      assert.notEqual(sessionId, original.sessionId);
+      if (relink) assert.equal(sessionId, alternate.sessionId);
+      assert.equal(project.coordinatorSessionId, sessionId);
+      assert.equal(project.coordinatorPending, undefined);
+      assert.equal((await store.getSession(sessionId)).projectId, projectId);
+      assert.equal((await overview()).jsonBody.coordinator.sessionId, sessionId);
+      assert.equal((await bind({})).jsonBody.sessionId, sessionId);
+    }
+  });
+
+  test(`${kind}: a stale replacement cannot overwrite the winning reservation`, async (t) => {
+    const store = await fixture(t, ownerMembers, kind);
+    const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+    const bind = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+    const original = await directSession(store);
+    const alternate = await directSession(store);
+    assert.equal((await bind({ sessionId: original.sessionId })).status, 200);
+    assert.equal(await store.deleteSession(original.sessionId), true);
+
+    const saveProject = store.saveProject.bind(store);
+    const waiting = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    t.mock.method(store, 'saveProject', async (ownerId, record, options) => {
+      if (record.coordinatorPending && record.coordinatorSessionId === alternate.sessionId) {
+        waiting.resolve();
+        await resume.promise;
+      }
+      return saveProject(ownerId, record, options);
+    });
+    const linking = bind({ sessionId: alternate.sessionId });
+    try {
+      assert.equal(await Promise.race([waiting.promise, linking.then(() => 'returned before reserving')]), undefined);
+      const winning = await bind({ hostId: 'dsh' });
+      assert.equal(winning.status, 200);
+      resume.resolve();
+      assert.equal((await linking).jsonBody.code, 'PROJECT_COORDINATOR_BOUND');
+      assert.equal((await store.getSession(alternate.sessionId)).sessionRole, undefined);
+      assert.equal((await bind({})).jsonBody.sessionId, winning.jsonBody.sessionId);
+    } finally {
+      resume.resolve();
+      await linking;
+    }
+  });
+}
+
+test('owner endpoints isolate both records and coordinator transcripts, and inject scoped context for both adapters', async (t) => {
+  const store = await fixture(t, [
+    { memberId: 'owner', role: 'owner', githubLogin: 'example-owner' },
+    { memberId: 'other', role: 'owner' }, { memberId: 'member', role: 'family', allowedHosts: ['*'] },
+  ]);
+  assert.equal(routes.get('projectCoordinator').route, 'projects/{projectId}/coordinator');
+  assert.equal((await handleProjects(req('GET', ''))).status, 401);
+  assert.equal((await handleProjects(req('POST', 'member', input))).status, 403);
+  const { handleReadMemoryTurn } = require('../src/functions/memory');
+  process.env.HUB_MEMORY_INDEXED_RECALL = '1';
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ dsh: 'fixture-dsh', copilot: 'fixture-copilot' });
+  const memory = (scope, title, content) => ({ scope, title, content, category: 'preference' });
+  await saveSuperMasterMemory(store, 'owner', memory('repo:Acme/Platform', 'Project', 'Use focused tests'));
+  assert.equal((await store.listSuperMasterMemory('owner'))[0].scope, 'repo:acme/platform');
+  await saveSuperMasterMemory(store, 'owner', memory('global', 'Global', 'Global reference'));
+  await saveSuperMasterMemory(store, 'owner', memory('repo:acme/docs', 'Docs', 'Additional repository reference'));
+  await saveSuperMasterMemory(store, 'owner', memory('host:dsh', 'Host', 'Chief-only host reference'));
+  await saveSuperMasterMemory(store, 'owner', memory('repo:other/platform', 'Cross-project', 'Other project private'));
+  await saveSuperMasterMemory(store, 'other', memory('repo:acme/platform', 'Private', 'Other owner private'));
+  const parents = [];
+  for (const memberId of ['owner', 'other']) {
+    parents.push(await store.createSession({ memberId, kind: 'room', hostId: 'dsh' }));
+  }
+  await store.createWorkOrder(parents[0].sessionId, { workOrderId: 'first', projectRepo: 'acme/platform', status: 'running',
+    title: 'Own work', createdBy: { memberId: 'owner' } });
+  await store.createWorkOrder(parents[0].sessionId, { workOrderId: 'guest-work', projectRepo: 'acme/platform', status: 'running',
+    title: 'Private guest work', createdBy: { memberId: 'other' } });
+  for (const [workOrderId, fields] of [
+    ['sm_verify_1', {}], ['legacy_sm_verify_2', {}], ['recovered', { recoveredFromSession: true }],
+    ['closed', { closedAt: now }],
+  ]) {
+    await store.createWorkOrder(parents[0].sessionId, {
+      workOrderId, projectRepo: 'Acme/Platform', status: 'completed', createdBy: { memberId: 'owner' }, ...fields,
+    });
+  }
+  await store.createWorkOrder(parents[1].sessionId, { workOrderId: 'second', projectRepo: 'acme/platform', status: 'running', title: 'Private other work' });
+  for (const hostId of ['dsh', 'copilot']) {
+    await store.upsertHost({ ...await store.getHost(hostId), capabilities: { hubMemoryRecall: true } });
+    const created = await handleProjects(req('POST', 'owner', { ...input, slug: hostId, instructions: 'Follow project conventions.' }));
+    assert.equal(created.status, 201);
+    const { projectId } = created.jsonBody.project;
+    for (const method of ['GET', 'PATCH', 'DELETE']) {
+      assert.equal((await handleProject(req(method, 'other', {}, projectId))).status, 404);
+    }
+    assert.equal((await handleProjectCoordinator(req('POST', 'other', {}, projectId))).status, 404);
+    const binding = await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId));
+    assert.equal(binding.status, 200);
+    const { sessionId } = binding.jsonBody;
+    assert.equal((await handleProjectCoordinator(req('POST', 'owner', {}, projectId))).jsonBody.sessionId, sessionId);
+    assert.equal((await handleCreateShare({ ...req('POST', 'owner'), params: { sessionId } })).status, 403);
+    for (const user of ['other', 'member']) {
+      assert.notEqual((await handleListMessages({ ...req('GET', user), params: { sessionId } })).status, 200);
+    }
+    const delivered = await handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'Show status' }), params: { sessionId } });
+    assert.equal(delivered.status, 202);
+    assert.equal(delivered.jsonBody.message.content, 'Show status');
+    const { envelope } = (await store.listPendingTurns(hostId)).find((item) => item.sessionId === sessionId);
+    assert.match(envelope.payload.prompt, /\[Project Context — Platform \(acme\/platform\)\]/);
+    assert.match(envelope.payload.prompt, /Follow project conventions/);
+    assert.doesNotMatch(envelope.payload.prompt, /Use focused tests|Global reference|Additional repository reference|Chief-only host reference|Other owner private|Cross-project/);
+    assert.equal(envelope.payload.hubMemoryRecall, true);
+    const current = envelope.payload.prompt.match(/^\[(h\w+)\] \(repo, preference\) "Project"$/m)[1];
+    const inherited = envelope.payload.prompt.match(/^\[(h\w+)\] \(global, preference\) "Global"$/m)[1];
+    const recall = (id, ids, host = hostId) => handleReadMemoryTurn({
+      params: { sessionId, turnId: id }, headers: { 'x-hub-host-id': host, 'x-hub-host-token': `fixture-${host}` },
+      json: async () => ({ ids }),
+    });
+    const turnId = delivered.jsonBody.turnId;
+    const otherHost = hostId === 'dsh' ? 'copilot' : 'dsh';
+    assert.match((await recall(turnId, [current], otherHost)).jsonBody.reference, /unavailable/);
+    assert.equal((await recall(turnId, [current, current])).status, 400);
+    const fetched = await recall(turnId, [current, inherited]);
+    assert.equal(fetched.status, 200);
+    assert.match(fetched.jsonBody.reference, /Use focused tests/);
+    assert.match(fetched.jsonBody.reference, /Global reference/);
+    assert.doesNotMatch(fetched.jsonBody.reference, /Other project private/);
+    assert.match((await recall(turnId, [current])).jsonBody.reference, /unavailable/);
+    assert.doesNotMatch(JSON.stringify(await store.getSession(sessionId)), /"bindings"/);
+    assert.equal(envelope.payload.workspacePath, '/workspace/platform');
+    assert.equal(envelope.payload.isSuperMaster, undefined);
+    const overview = await handleProject(req('GET', 'owner', {}, projectId));
+    assert.equal(overview.jsonBody.coordinator.sessionId, sessionId);
+    assert.deepEqual(overview.jsonBody.workOrders.map((order) => order.workOrderId).sort(), ['closed', 'first']);
+    assert.equal(overview.jsonBody.counts.completedRecent, 0);
+    assert.deepEqual(overview.jsonBody.scopedMemories.items.map((entry) => entry.content).sort(),
+      ['Additional repository reference', 'Use focused tests']);
+    assert.equal(buildWorkOrderListSummary({ createdBy: { memberId: 'owner' } }).createdBy.memberId, 'owner');
+    assert.equal((await handleProject(req('PATCH', 'owner', { primaryRepo: 'acme/other' }, projectId))).jsonBody.code, 'PROJECT_REPO_BOUND');
+    assert.equal((await handleProject(req('PATCH', 'owner', { archived: true }, projectId))).jsonBody.project.archived, true);
+    assert.equal((await handleProjectCoordinator(req('POST', 'owner', {}, projectId))).jsonBody.code, 'PROJECT_ARCHIVED');
+    assert.equal((await handleProject(req('DELETE', 'owner', {}, projectId))).status, 200);
+    assert.equal((await store.listMessages(sessionId))[0].content, 'Show status');
+  }
+  assert.deepEqual((await handleProjects(req('GET', 'other'))).jsonBody.projects, []);
+});
+
+test('project memories inherit global read-only and fence both existing and proposed scopes', async (t) => {
+  const store = await fixture(t, [
+    { memberId: 'owner', role: 'owner', githubLogin: 'example-owner' },
+    { memberId: 'other', role: 'owner' }, { memberId: 'member', role: 'family' },
+  ]);
+  const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+  const call = (method, body, memoryId, member = 'owner') =>
+    handleProjectMemories({ ...req(method, member, body, projectId), params: { projectId, memoryId } });
+  const { handleMemory } = require('../src/functions/memory');
+  const shared = (method, scope, memoryId, body) => handleMemory({
+    ...req(method, 'owner', body), params: { memoryId },
+    url: `http://localhost/api/memory?projectId=${projectId}&scope=${encodeURIComponent(scope)}`,
+  });
+  const entry = { category: 'decision', title: 'Conventions', content: 'Keep fixtures small.' };
+  const global = await saveSuperMasterMemory(store, 'owner', { ...entry, scope: 'global' });
+  const host = await saveSuperMasterMemory(store, 'owner', { ...entry, scope: 'host:dsh' });
+  const unrelated = await saveSuperMasterMemory(store, 'owner', { ...entry, scope: 'repo:other/docs' });
+  assert.equal((await call('GET', {}, '', '')).status, 401);
+  assert.equal((await call('POST', entry, '', 'member')).status, 403);
+  assert.equal((await call('GET', {}, '', 'other')).status, 404);
+  for (const scope of [undefined, 'global', 'host:dsh', 'repo:other/docs']) {
+    const body = scope ? { ...entry, scope } : entry;
+    assert.ok([400, 403].includes((await call('POST', body)).status), String(scope));
+  }
+  for (const { id } of [global, host, unrelated]) {
+    assert.equal((await call('PATCH', { scope: 'repo:acme/platform', pinned: true }, id)).status, 403);
+    assert.equal((await call('POST', { ...entry, id, scope: 'repo:acme/platform' })).status, 403);
+    assert.equal((await call('DELETE', {}, id)).status, 403);
+  }
+  const created = await call('POST', { ...entry, scope: 'repo:https://github.com/Acme/Docs.git' });
+  assert.equal(created.status, 201);
+  const { id } = created.jsonBody.item;
+  assert.equal(created.jsonBody.item.source, 'project_lead');
+  assert.equal((await shared('GET', 'repo:other/docs')).status, 403);
+  assert.equal((await shared('GET', 'global')).jsonBody.items[0].readOnly, true);
+  assert.equal((await shared('GET', 'host:dsh')).jsonBody.items[0].readOnly, true);
+  assert.equal((await shared('POST', 'host:dsh', '', entry)).status, 403);
+  assert.equal((await shared('GET', 'repo:Acme/Docs', id)).jsonBody.item.id, id);
+  assert.equal((await call('PATCH', { content: 'Updated', pinned: true }, id)).jsonBody.item.pinned, true);
+  assert.equal((await call('PATCH', { scope: 'global' }, id)).status, 403);
+  assert.equal((await call('PATCH', { content: 'Bearer fixture' }, id)).jsonBody.code, 'MEMORY_SENSITIVE_CONTENT');
+  const data = (await call('GET')).jsonBody;
+  assert.deepEqual(data.items.map(({ scope, content }) => [scope, content]), [['repo:acme/docs', 'Updated']]);
+  assert.deepEqual(new Set(data.inherited.map(({ id }) => id)), new Set([global.id, host.id]));
+  assert.equal((await call('DELETE', {}, id)).jsonBody.item.active, false);
+  assert.deepEqual((await call('GET')).jsonBody.items, []);
+  assert.equal((await store.listSuperMasterMemory('owner')).length, 4);
+});
+
+test('project ledger uses the coordinator and both repos without leaking unrelated orders or counts', async (t) => {
+  const store = await fixture(t, [
+    { memberId: 'owner', role: 'owner', githubLogin: 'example-owner' },
+    { memberId: 'member', role: 'family' },
+  ]);
+  const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', {}, projectId))).jsonBody;
+  const chief = await store.createSession({ memberId: 'owner', hostId: 'dsh', isSuperMaster: true });
+  for (const [workOrderId, projectRepo, ownerSessionId] of [
+    ['primary', 'acme/platform', chief.sessionId], ['additional', 'https://github.com/ACME/Docs', chief.sessionId],
+    ['unrelated', 'other/repo', chief.sessionId], ['coordinator', '', sessionId],
+  ]) {
+    await store.createWorkOrder(ownerSessionId, { workOrderId, title: workOrderId, projectRepo, status: 'running' });
+  }
+  const ledger = (memberId = 'owner', id = projectId) => handleSuperMasterWorkOrders({
+    ...req('GET', memberId), url: `http://localhost/api/super-master/work-orders?projectId=${id}`,
+  });
+  assert.equal((await ledger('member')).status, 403);
+  assert.equal((await ledger('owner', 'proj_missing')).status, 404);
+  const result = await ledger();
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.jsonBody.workOrders.map((order) => order.workOrderId).sort(), ['additional', 'coordinator', 'primary']);
+  assert.equal(result.jsonBody.total, 3);
+  assert.equal(result.jsonBody.counts.inFlight, 3);
+});
+
+test('Project Lead turns on Copilot CLI and DSH use saved model and reasoning unless explicitly overridden', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  for (const hostId of ['dsh', 'copilot']) {
+    const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, slug: hostId }))).jsonBody.project;
+    const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId))).jsonBody;
+    const reasoning = { mode: 'pinned', effort: 'high' };
+    const model = { mode: 'pinned', id: 'Provider/pinned' };
+    const saved = await handleUpdateSession({
+      ...req('PATCH', 'owner', { chatPreferences: {
+        model: { expectedRevision: 0, value: model },
+        reasoning: { expectedRevision: 0, value: reasoning },
+      } }),
+      params: { sessionId },
+    });
+    assert.equal(saved.status, 200);
+    assert.deepEqual(saved.jsonBody.session.chatPreferences.reasoning, { revision: 1, value: reasoning });
+    let injected;
+    for (const [override, expected] of [['low', 'low'], [undefined, 'high']]) {
+      const turn = await handleSubmitTurn({ ...req('POST', 'owner', {
+        prompt: 'Review project status', ...(override ? { reasoningEffort: override, model: 'Provider/once' } : {}),
+      }), params: { sessionId } });
+      assert.equal(turn.status, 202);
+      const pending = (await store.listPendingTurns(hostId)).find((item) => item.envelope.turnId === turn.jsonBody.turnId);
+      assert.equal(pending?.envelope.payload.reasoningEffort, expected, hostId);
+      assert.equal(pending?.envelope.payload.model, override ? 'Provider/once' : model.id, hostId);
+      assert.match(pending?.envelope.payload.prompt, /\[End Project Context\]\n\nReview project status$/);
+      injected = pending.envelope.payload.prompt;
+    }
+    await store.appendMessage(sessionId, { role: 'user', content: injected });
+    const history = await handleListMessages({ ...req('GET', 'owner'), params: { sessionId } });
+    assert.ok(history.jsonBody.messages.every((message) => message.content === 'Review project status'));
+    const automatic = await handleUpdateSession({
+      ...req('PATCH', 'owner', { chatPreferences: { model: { expectedRevision: 1, value: { mode: 'automatic' } } } }),
+      params: { sessionId },
+    });
+    assert.equal(automatic.status, 200);
+    const turn = await handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'Use host default' }), params: { sessionId } });
+    assert.equal(turn.status, 202);
+    const pending = (await store.listPendingTurns(hostId)).find((item) => item.envelope.turnId === turn.jsonBody.turnId);
+    assert.equal(pending?.envelope.payload.model, undefined, hostId);
+  }
+});
+
+test('Project Lead steers durably with adaptive routing and only enabled Owner capability packs', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  await store.saveSuperMasterPolicy('owner', {
+    localEditPolicy: 'orchestrate_only',
+    capabilityPacks: [{ repo: 'cloga/agent-practices', enabled: true }, { repo: 'example/disabled', enabled: false }],
+  });
+  for (const hostId of ['dsh', 'copilot']) {
+    const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, slug: `adaptive-${hostId}` }))).jsonBody.project;
+    const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId))).jsonBody;
+    const patch = await handleUpdateSession({
+      ...req('PATCH', 'owner', { chatPreferences: {
+        model: { expectedRevision: 0, value: { mode: 'pinned', id: 'Provider/project-model' } },
+        reasoning: { expectedRevision: 0, value: { mode: 'adaptive' } },
+      } }),
+      params: { sessionId },
+    });
+    assert.equal(patch.status, 200);
+    const submit = (body) => handleSubmitTurn({ ...req('POST', 'owner', body), params: { sessionId } });
+    const base = await submit({ prompt: 'Review project status', executionMode: 'autopilot' });
+    assert.equal(base.status, 202);
+    const baseCommand = (await store.getPendingTurn(hostId, base.jsonBody.turnId)).envelope;
+    assert.equal(baseCommand.payload.restartReplayEligible, true);
+    assert.equal(baseCommand.payload.model, 'Provider/project-model');
+    const send = () => handleSubmitTurn({
+      ...req('POST', 'owner', { prompt: 'Review project status', deliveryMode: 'steer', clientItemId: 'steer-retry' }),
+      params: { sessionId },
+    });
+    const first = await send();
+    assert.equal(first.status, 202);
+    const second = await send();
+    assert.equal(second.status, 202);
+    assert.equal(second.jsonBody.turnId, first.jsonBody.turnId);
+    const command = (await store.listPendingTurns(hostId)).find((item) => item.envelope.turnId === first.jsonBody.turnId).envelope;
+    assert.equal(command.payload.deliveryMode, 'steer');
+    assert.equal(command.payload.model, 'Provider/project-model');
+    assert.match(command.payload.reasoningEffortSource, /^adaptive:/);
+    assert.deepEqual(command.payload.capabilityPacks.map((pack) => pack.repo), ['cloga/agent-practices']);
+    assert.equal(command.payload.sessionRole, PROJECT_COORDINATOR_ROLE);
+    assert.equal(command.payload.localEditPolicy, undefined);
+    assert.equal(baseCommand.payload.executionMode, 'autopilot');
+    assert.equal(command.payload.isSuperMaster, undefined);
+    const unreported = await submit({ prompt: 'Check the release notes', deliveryMode: 'steer', clientItemId: 'steer-unreported' });
+    assert.equal(unreported.status, 202);
+    const unreportedId = unreported.jsonBody.turnId;
+    await store.ackPendingTurn(hostId, unreportedId);
+    const result = await handleAppendMessage({ params: { sessionId }, json: async () => ({
+      role: 'assistant', content: 'Reviewed', turnId: base.jsonBody.turnId, steeredTurnIds: [first.jsonBody.turnId],
+    }) }, { authenticatedHost: { hostId }, store });
+    assert.equal(result.status, 201);
+    assert.equal(result.jsonBody.message.reasoningMeta.selectedMode, 'adaptive');
+    assert.deepEqual(result.jsonBody.message.steeredTurnIds, [first.jsonBody.turnId]);
+    assert.ok((await store.getSession(sessionId)).superMasterActiveTurns[unreportedId]);
+    const heartbeat = { activeSessionIds: [], activeTurnIds: [], orphanIdleConfirmMs: 100 };
+    const now = Date.now();
+    await recoverHostQueues(store, hostId, { ...heartbeat, now });
+    assert.ok((await store.getSession(sessionId)).superMasterActiveTurns[unreportedId]);
+    await recoverHostQueues(store, hostId, { ...heartbeat, now: now + 100 });
+    const settled = await store.getSession(sessionId);
+    assert.deepEqual(settled.superMasterActiveTurns, {});
+    assert.deepEqual(settled.queueActiveTurns, {});
+  }
+});
+
+test('Project Lead queues and replays a proven tool-free worker restart once on each adapter', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const store = await fixture(t, ownerMembers);
+  for (const hostId of ['dsh', 'copilot']) {
+    const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, slug: `restart-${hostId}` }))).jsonBody.project;
+    const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId))).jsonBody;
+    const prompt = 'Check the release checklist';
+    const response = await handleSubmitTurn({ ...req('POST', 'owner', { prompt }), params: { sessionId } });
+    assert.equal(response.status, 202);
+    const turnId = response.jsonBody.turnId;
+    const interrupt = (id, hadToolExecution) => handleAppendMessage({
+      params: { sessionId }, json: async () => ({
+        messageId: `m_interrupted_${id}`, role: 'assistant', status: 'interrupted', turnId: id,
+        content: 'Preserved partial reply',
+        interruption: { reason: 'worker_restart', interruptedTurnId: id, recoverable: true, hadToolExecution },
+      }),
+    }, { authenticatedHost: { hostId }, store });
+    assert.equal((await interrupt(turnId, false)).status, 201);
+    assert.equal((await interrupt(turnId, false)).status, 201);
+    const [retry, ...duplicates] = (await store.getSession(sessionId)).queuedTurns;
+    assert.equal(retry?.retryOfTurnId, turnId);
+    assert.equal(retry.autoRetryCount, 1);
+    assert.deepEqual(duplicates, []);
+    assert.equal((await store.getMessage(sessionId, `m_interrupted_${turnId}`)).recoveryMeta.reason, 'worker_restart_auto_retry');
+
+    await recoverHostQueues(store, hostId);
+    assert.deepEqual(await store.listPendingTurns(hostId), []);
+    t.mock.timers.tick(Date.parse(retry.notBeforeAt) - Date.now());
+    await recoverHostQueues(store, hostId);
+    const [replay] = await store.listPendingTurns(hostId);
+    assert.equal(replay.turnId, `t_${retry.id}`);
+    assert.match(replay.envelope.payload.prompt, new RegExp(prompt));
+    assert.equal((await interrupt(replay.turnId, false)).status, 201);
+    assert.equal((await store.getSession(sessionId)).queuedTurns.length, 0, 'restart replay cannot replay itself');
+    const withTools = await handleSubmitTurn({ ...req('POST', 'owner', { prompt }), params: { sessionId } });
+    assert.equal((await interrupt(withTools.jsonBody.turnId, true)).status, 201);
+    assert.equal((await store.getSession(sessionId)).queuedTurns.length, 0, 'possible side effects must never be replayed');
+  }
+});
+
+test('Project Lead sibling failure cannot clear or replace another turn’s queue pause', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const hostId = 'copilot';
+  const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId))).jsonBody;
+  const submit = (body) => handleSubmitTurn({ ...req('POST', 'owner', body), params: { sessionId } });
+  const first = await submit({ prompt: 'First task' });
+  const sibling = await submit({ prompt: 'Other task' });
+  assert.equal(first.status, 202);
+  assert.equal(sibling.status, 202);
+  assert.equal((await submit({ prompt: 'Wait in queue', clientItemId: 'wait', deliveryMode: 'queue' })).status, 202);
+  const fail = (response, failurePhase, zeroSideEffect) => handleAppendMessage({
+    params: { sessionId }, json: async () => ({
+      role: 'system', status: 'failed', turnId: response.jsonBody.turnId, content: 'Interrupted', failurePhase, zeroSideEffect,
+    }),
+  }, { authenticatedHost: { hostId }, store });
+  assert.equal((await fail(first, 'mid_turn', false)).status, 201);
+  const paused = await store.getSession(sessionId);
+  assert.equal(paused.queuePaused.interruptedTurnId, first.jsonBody.turnId);
+  assert.equal((await fail(sibling, 'pre_start', true)).status, 201);
+  const after = await store.getSession(sessionId);
+  assert.deepEqual(after.queuePaused, paused.queuePaused);
+  assert.deepEqual(after.queuedTurns, paused.queuedTurns);
+});
+
+for (const action of ['live lease', 'clear queue', 'host failover']) {
+  test(`Project Lead accepted input survives expired preparation: ${action}`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const store = await fixture(t, ownerMembers);
+    const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+    const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId))).jsonBody;
+    const put = store.putQueueOutbox.bind(store);
+    let original, winner, during, cleared;
+    t.mock.method(store, 'putQueueOutbox', async (id, outboxId, fields) => {
+      const packet = await put(id, outboxId, fields);
+      if (!fields.envelopes?.length) return packet;
+      if (original) {
+        winner = packet;
+        return packet;
+      }
+      original = packet;
+      const { queueDispatch: claim } = await store.getSession(sessionId);
+      t.mock.timers.tick(Date.parse(claim.leaseExpiresAt) - Date.now() + 1);
+      await store.upsertHost({ ...await store.getHost('copilot') });
+      if (action === 'host failover') {
+        await store.upsertHost({ ...await store.getHost('dsh'), status: 'offline' });
+        await recoverHostQueues(store, 'dsh');
+      } else {
+        await store.upsertHost({ ...await store.getHost('dsh') });
+        await store.updateSession(sessionId, { superMasterLease: { token: 'another-owner', expiresAt: Date.now() + 60000 } });
+        if (action === 'clear queue') {
+          await store.updateSession(sessionId, { queuedTurns: [{ id: 'q_wait', prompt: 'Wait', createdBy: 'owner' }] });
+          cleared = await handleSessionQueue({ ...req('DELETE', 'owner', {}), params: { sessionId } });
+        } else {
+          await recoverHostQueues(store, 'dsh');
+        }
+        during = { claim, current: await store.getSession(sessionId), pending: await store.listPendingTurns('dsh') };
+      }
+      return packet;
+    });
+    const prompt = 'Take over this accepted input exactly once';
+    const response = await handleSubmitTurn({ ...req('POST', 'owner', { prompt }), params: { sessionId } });
+    if (during) {
+      if (cleared) {
+        assert.equal(cleared.status, 200);
+        assert.deepEqual(during.current.queuedTurns, []);
+      }
+      assert.deepEqual(during.current.queueDispatch, during.claim);
+      assert.deepEqual(during.pending, []);
+      await store.updateSession(sessionId, { superMasterLease: null });
+      await recoverHostQueues(store, 'dsh');
+    }
+    assert.equal(response.status, 202);
+    const hostId = action === 'host failover' ? 'copilot' : 'dsh';
+    await recoverHostQueues(store, hostId);
+    assert.ok(winner, 'heartbeat prepares a fresh packet rather than reusing the expired owner’s packet');
+    assert.notEqual(winner.outboxId, original.outboxId);
+    const [pending, ...duplicates] = await store.listPendingTurns(hostId);
+    assert.equal(pending.turnId, response.jsonBody.turnId);
+    assert.equal(pending.envelope.payload.sourceMessageId, response.jsonBody.message.messageId);
+    assert.equal(pending.envelope.payload.runnerEpoch, action === 'host failover' ? 2 : 1);
+    assert.deepEqual(duplicates, []);
+    assert.deepEqual(await store.listPendingTurns(hostId === 'dsh' ? 'copilot' : 'dsh'), []);
+    const session = await store.getSession(sessionId);
+    assert.equal(session.hostId, hostId);
+    assert.equal(session.queueDispatch, null);
+    assert.deepEqual((await store.listMessages(sessionId, 20)).filter((m) => m.role === 'user').map((m) => m.content), [prompt]);
+  });
+}
+
+test('Project Lead immediate and Steer receipts report actual realtime delivery, not outbox preparation', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    const envelope = JSON.parse(init.body);
+    if (envelope.type === 'turn.start') sent.push(envelope);
+    const ok = envelope.type !== 'turn.start' || envelope.payload.deliveryMode !== 'steer';
+    return { ok, status: ok ? 200 : 503, text: async () => '' };
+  });
+  const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const hostId = 'copilot';
+  const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId))).jsonBody;
+  const submit = (body) => handleSubmitTurn({ ...req('POST', 'owner', body), params: { sessionId } });
+  const first = await submit({ prompt: 'Start Project Lead' });
+  const steer = await submit({ prompt: 'Continue', deliveryMode: 'steer', clientItemId: 'steer-fallback' });
+  assert.equal(first.status, 202);
+  assert.equal(steer.status, 202);
+  assert.equal(first.jsonBody.realtimeDispatched, true);
+  assert.equal(steer.jsonBody.realtimeDispatched, false);
+  assert.deepEqual(sent.map((env) => env.turnId), [first.jsonBody.turnId, steer.jsonBody.turnId]);
+  assert.ok(await store.getPendingTurn(hostId, steer.jsonBody.turnId), 'failed realtime still has durable polling delivery');
+});
+
+test('Project Lead retires both turn registrations when an undelivered packet is abandoned', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const hostId = 'dsh';
+  const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId))).jsonBody;
+  const get = store.getQueueOutbox.bind(store);
+  t.mock.method(store, 'getQueueOutbox', (id, outboxId) => outboxId.startsWith('ob_') ? null : get(id, outboxId));
+  const response = await handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'Accept without realtime' }), params: { sessionId } });
+  assert.equal(response.status, 202);
+  const { turnId } = response.jsonBody;
+  const retained = await store.getSession(sessionId);
+  assert.ok(retained.queueActiveTurns[turnId]);
+  assert.ok(retained.superMasterActiveTurns[turnId]);
+  await flushSessionOutbox(store, sessionId);
+  const abandoned = await store.getSession(sessionId);
+  assert.match(abandoned.queueError, /abandoned after 2 attempts/);
+  assert.deepEqual(abandoned.queueOutbox, []);
+  assert.deepEqual(abandoned.queueActiveTurns, {});
+  assert.deepEqual(abandoned.superMasterActiveTurns, {});
+  assert.deepEqual(await store.listPendingTurns(hostId), []);
+});
+
+test('Project Lead replays a zero-effect native rejection once without duplicating user input', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const project = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'copilot' }, project.projectId))).jsonBody;
+  await store.appendMessage(sessionId, { role: 'user', content: 'Keep launch checklist' });
+  const response = await handleSubmitTurn({
+    ...req('POST', 'owner', { prompt: 'Check launch status', reasoningEffort: 'high' }), params: { sessionId },
+  });
+  const first = response.jsonBody.turnId;
+  const reject = (turnId) => handleAppendMessage({ params: { sessionId }, json: async () => ({
+    turnId, role: 'system', status: 'failed', failurePhase: 'native_context', zeroSideEffect: true,
+  }) }, { authenticatedHost: { hostId: 'copilot' }, store });
+  const receipt = await reject(first);
+  assert.equal(receipt.jsonBody.nativeContextReplayed, true, JSON.stringify(receipt.jsonBody));
+  assert.equal((await reject(first)).jsonBody.nativeContextReplayed, true);
+  assert.equal(await store.getPendingTurn('copilot', first), null);
+  const [replay] = await store.listPendingTurns('copilot');
+  assert.notEqual(replay.turnId, first);
+  assert.equal(replay.envelope.payload.runnerEpoch, 2);
+  assert.equal(replay.envelope.payload.reasoningEffort, 'high');
+  assert.match(replay.envelope.payload.prompt, /Keep launch checklist/);
+  assert.equal((await reject(replay.turnId)).jsonBody.nativeContextReplayed, undefined);
+  assert.equal((await store.listMessages(sessionId, 20)).filter((m) => m.content === 'Check launch status').length, 1);
+});
+
+test('Project Lead switches matching hosts, fails over, then hands off to a private phase', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, defaultHostId: 'dsh' }))).jsonBody.project;
+  const open = (body = {}) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+  const { sessionId } = (await open()).jsonBody;
+  await store.appendMessage(sessionId, { role: 'user', content: 'Keep the platform milestone' });
+  const prefer = await handleProject(req('PATCH', 'owner', { defaultHostId: 'copilot' }, projectId));
+  assert.equal(prefer.status, 200);
+  assert.equal(prefer.jsonBody.session.sessionId, sessionId);
+  assert.equal(prefer.jsonBody.session.hostId, 'copilot');
+  const switched = await open({ hostId: 'dsh' });
+  assert.equal(switched.status, 200);
+  assert.equal(switched.jsonBody.sessionId, sessionId);
+  assert.equal((await store.getSession(sessionId)).hostId, 'dsh');
+  assert.equal((await store.getProject('owner', projectId)).defaultHostId, 'copilot');
+  assert.equal((await open({ hostId: 'copilot' })).status, 200);
+  await store.upsertHost({ ...await store.getHost('copilot'), status: 'offline' });
+  assert.equal((await open()).status, 200);
+  assert.equal((await store.getSession(sessionId)).hostId, 'dsh');
+  const next = await open({ action: 'rollover', fromSessionId: sessionId });
+  assert.equal(next.status, 201);
+  assert.equal(next.jsonBody.session.previousSessionId, sessionId);
+  assert.equal(next.jsonBody.previousSession.archivedAt?.length > 0, true);
+  assert.match(next.jsonBody.session.compactCheckpoint.goalsAndPreferences, /platform milestone/);
+  const foreign = (await handleProjects(req('POST', 'owner', { ...input, slug: 'other' }))).jsonBody.project;
+  const other = await handleProjectCoordinator(req('POST', 'owner', { action: 'rollover', fromSessionId: sessionId }, foreign.projectId));
+  assert.equal(other.status, 409);
+  const foreignLead = (await handleProjectCoordinator(req('POST', 'owner', {}, foreign.projectId))).jsonBody.sessionId;
+  for (const [source, workOrderId] of [[sessionId, 'archived-order'], [foreignLead, 'same-repo-other-project']]) {
+    await store.createWorkOrder(source, { workOrderId, title: workOrderId, projectRepo: 'acme/platform', status: 'running' });
+  }
+  const ledger = await handleSuperMasterWorkOrders({
+    ...req('GET', 'owner'), url: `http://localhost/api/super-master/work-orders?projectId=${projectId}`,
+  });
+  assert.equal(ledger.status, 200);
+  assert.deepEqual(ledger.jsonBody.workOrders.map(({ workOrderId }) => workOrderId), ['archived-order']);
+  assert.notEqual(next.jsonBody.session.sessionId, sessionId);
+  const send = (target) => handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'New phase prompt' }), params: { sessionId: target } });
+  assert.equal((await send(sessionId)).status, 409);
+  const result = await send(next.jsonBody.sessionId);
+  assert.equal(result.status, 202);
+  const command = (await store.getPendingTurn('dsh', result.jsonBody.turnId)).envelope;
+  assert.match(command.payload.prompt, /platform milestone/);
+});
+
+test('opening a project replaces an archived coordinator without removing its history', async (t) => {
+  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
+  const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const open = () => handleProjectCoordinator(req('POST', 'owner', {}, projectId));
+  const first = (await open()).jsonBody.sessionId;
+  await store.updateSession(first, { archivedAt: now, hidden: true });
+  const next = await open();
+  assert.equal(next.status, 200);
+  assert.notEqual(next.jsonBody.sessionId, first);
+  assert.equal((await open()).jsonBody.sessionId, next.jsonBody.sessionId);
+  assert.equal((await store.getSession(first)).archivedAt, now);
+});
+
+for (const kind of ['memory', 'azure']) {
+  test(`${kind}: reloading the Project Lead successor through the messages API restores its phase link`, async (t) => {
+    const store = await fixture(t, ownerMembers, kind);
+    const project = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+    const open = (body) => handleProjectCoordinator(req('POST', 'owner', body, project.projectId));
+    const { sessionId: previousSessionId } = (await open({ hostId: 'dsh' })).jsonBody;
+    await store.appendMessage(previousSessionId, { role: 'user', content: 'Previous Project Lead phase transcript' });
+    const rolledOver = await open({ action: 'rollover', fromSessionId: previousSessionId });
+    assert.equal(rolledOver.status, 201, JSON.stringify(rolledOver.jsonBody));
+    const { sessionId } = rolledOver.jsonBody;
+    const reload = (id) => handleListMessages({
+      ...req('GET', 'owner'), params: { sessionId: id }, url: `http://localhost/api/sessions/${id}/messages?limit=60`,
+    });
+    const successor = await reload(sessionId);
+    assert.equal(successor.status, 200);
+    const phaseNotice = successor.jsonBody.messages.find((message) => message.messageId === `m_phase_${sessionId}`);
+    assert.equal(phaseNotice?.role, 'system');
+    assert.deepEqual(phaseNotice.resetMeta, { previousSessionId });
+    const previous = await reload(phaseNotice.resetMeta.previousSessionId);
+    assert.equal(previous.status, 200);
+    assert.equal(previous.jsonBody.session.projectId, project.projectId);
+    assert.ok(previous.jsonBody.session.archivedAt);
+    assert.equal(previous.jsonBody.messages[0].content, 'Previous Project Lead phase transcript');
+  });
+}
+
+test('links an eligible existing session but refuses Super Master, shared, and already bound sessions', async (t) => {
+  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
+  const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+  const session = await store.createSession({ memberId: 'owner', hostId: 'dsh', workspaceId: 'repo', workspacePath: '/workspace/platform' });
+  const sm = await store.createSession({ memberId: 'owner', hostId: 'dsh', isSuperMaster: true });
+  assert.equal((await handleProjectCoordinator(req('POST', 'owner', { sessionId: sm.sessionId }, projectId))).status, 409);
+  await store.updateSession(session.sessionId, { shared: true });
+  const link = () => handleProjectCoordinator(req('POST', 'owner', { sessionId: session.sessionId }, projectId));
+  assert.equal((await link()).status, 409);
+  for (const busy of [{ isBusy: true }, { queueActiveTurns: { turn: { turnId: 'turn' } } }, { queueOutbox: [{ turnId: 'turn' }] }]) {
+    await store.updateSession(session.sessionId, { shared: false, isBusy: false, queueActiveTurns: {}, queueOutbox: [], ...busy });
+    assert.equal((await link()).jsonBody.code, 'PROJECT_SESSION_UNAVAILABLE');
+    assert.equal((await store.getProject('owner', projectId)).coordinatorSessionId, '');
+  }
+  await store.updateSession(session.sessionId, { queueOutbox: [] });
+  assert.equal((await link()).jsonBody.sessionId, session.sessionId);
+  const another = (await handleProjects(req('POST', 'owner', { ...input, slug: 'another' }))).jsonBody.project.projectId;
+  assert.equal((await handleProjectCoordinator(req('POST', 'owner', { sessionId: session.sessionId }, another))).status, 409);
+});
+
+test('an in-flight coordinator reservation cannot be replaced before its session exists', async (t) => {
+  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
+  const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+  const alternate = await store.createSession({ memberId: 'owner', hostId: 'dsh', workspaceId: 'repo', workspacePath: '/workspace/platform' });
+  const createSession = store.createSession.bind(store);
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  t.mock.method(store, 'createSession', async (fields) => {
+    started.resolve(fields.sessionId);
+    await resume.promise;
+    return createSession(fields);
+  });
+  const bind = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+  const creating = bind({ hostId: 'dsh' });
+  try {
+    const reservedId = await started.promise;
+    assert.equal((await store.getProject('owner', projectId)).coordinatorSessionId, reservedId);
+    const competing = await bind({ sessionId: alternate.sessionId });
+    assert.equal(competing.status, 409);
+    assert.equal(competing.jsonBody.code, 'PROJECT_COORDINATOR_BOUND');
+    assert.equal((await store.getSession(alternate.sessionId)).sessionRole, undefined);
+  } finally {
+    resume.resolve();
+    await creating;
+  }
+  assert.equal((await creating).status, 200);
+});
+
+test('a failed creation releases only its reservation and preserves concurrent edits', async (t) => {
+  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
+  const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+  const alternate = await store.createSession({ memberId: 'owner', hostId: 'dsh', workspaceId: 'repo', workspacePath: '/workspace/platform' });
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const failure = new Error('Coordinator storage failure');
+  t.mock.method(store, 'createSession', async () => {
+    started.resolve();
+    await resume.promise;
+    throw failure;
+  });
+  const bind = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+  const failed = assert.rejects(bind({ hostId: 'dsh' }), (error) => error === failure);
+  try {
+    await started.promise;
+    assert.equal((await bind({ sessionId: alternate.sessionId })).jsonBody.code, 'PROJECT_COORDINATOR_BOUND');
+    const saveProject = store.saveProject.bind(store);
+    let injected = false;
+    t.mock.method(store, 'saveProject', async (ownerId, project, options) => {
+      if (!injected && !project.coordinatorSessionId) {
+        injected = true;
+        const edit = await handleProject(req('PATCH', ownerId, { description: 'Concurrent edit' }, projectId));
+        assert.equal(edit.status, 200);
+      }
+      return saveProject(ownerId, project, options);
+    });
+  } finally {
+    resume.resolve();
+    await failed;
+  }
+  const latest = await store.getProject('owner', projectId);
+  assert.equal(latest.coordinatorSessionId, '');
+  assert.equal(latest.description, 'Concurrent edit');
+  assert.equal((await bind({ sessionId: alternate.sessionId })).jsonBody.sessionId, alternate.sessionId);
+});
+
+for (const kind of ['memory', 'azure']) {
+  test(`${kind}: binding rolls back when the candidate disappears or becomes unavailable after reservation`, async (t) => {
+    const store = await fixture(t, ownerMembers, kind);
+    const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+    const removed = await directSession(store);
+    const shared = await directSession(store);
+    const alternate = await directSession(store);
+    const mutateSession = store.mutateSession.bind(store);
+    const bind = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+    t.mock.method(store, 'mutateSession', async (id, mutator) => {
+      if (id === removed.sessionId) {
+        return mutateSession(id, async (current) => {
+          const outcome = await mutator(current);
+          await store.deleteSession(id);
+          return outcome;
+        });
+      }
+      if (id === shared.sessionId) await mutateSession(id, () => ({ patch: { shared: true } }));
+      return mutateSession(id, mutator);
+    });
+    for (const session of [removed, shared]) {
+      assert.equal((await bind({ sessionId: session.sessionId })).jsonBody.code, 'PROJECT_SESSION_UNAVAILABLE');
+      assert.equal((await store.getProject('owner', projectId)).coordinatorSessionId, '');
+    }
+    assert.equal(await store.getSession(removed.sessionId), null);
+    t.mock.method(store, 'createSession', async () => null);
+    assert.equal((await bind({ hostId: 'dsh' })).jsonBody.code, 'PROJECT_SESSION_UNAVAILABLE');
+    assert.equal((await store.getProject('owner', projectId)).coordinatorSessionId, '');
+    assert.equal((await bind({ sessionId: alternate.sessionId })).jsonBody.sessionId, alternate.sessionId);
+  });
+}
+
+test('a lost creation acknowledgement preserves the committed coordinator and permits later recreation', async (t) => {
+  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
+  const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+  const createSession = store.createSession.bind(store);
+  const failure = new Error('Coordinator acknowledgement lost');
+  const mock = t.mock.method(store, 'createSession', async (fields) => {
+    await createSession(fields);
+    throw failure;
+  });
+  const bind = () => handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId));
+  await assert.rejects(bind(), (error) => error === failure);
+  const { coordinatorSessionId } = await store.getProject('owner', projectId);
+  assert.ok(coordinatorSessionId);
+  assert.equal((await bind()).jsonBody.sessionId, coordinatorSessionId);
+  mock.mock.restore();
+  await store.deleteSession(coordinatorSessionId);
+  assert.equal((await bind()).jsonBody.sessionId, coordinatorSessionId);
+  assert.equal((await store.getSession(coordinatorSessionId)).sessionRole, PROJECT_COORDINATOR_ROLE);
+});
+
+test('coordinator skips a signed-out default without moving an explicit host request', async (t) => {
+  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
+  const projectId = (await handleProjects(req('POST', 'owner', { ...input, defaultHostId: 'copilot' }))).jsonBody.project.projectId;
+  await store.upsertHost({ hostId: 'copilot', copilotAuthStatus: 'signed_out' });
+  const bind = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+  assert.equal((await bind({ hostId: 'copilot' })).jsonBody.code, 'PROJECT_NO_HOST');
+  const result = await bind({});
+  assert.equal(result.status, 200);
+  assert.equal((await store.getSession(result.jsonBody.sessionId)).hostId, 'dsh');
+});
+
+test('concurrent opens on different hosts cannot act on the same pending reservation', async (t) => {
+  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
+  const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+  const createSession = store.createSession.bind(store);
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  t.mock.method(store, 'createSession', async (fields) => {
+    if (fields.hostId === 'copilot') {
+      started.resolve();
+      await resume.promise;
+    }
+    return createSession(fields);
+  });
+  const bind = (hostId) => handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId));
+  const creating = bind('copilot');
+  try {
+    await started.promise;
+    const competing = await bind('dsh');
+    assert.equal(competing.status, 409);
+    assert.equal(competing.jsonBody.code, 'PROJECT_COORDINATOR_BOUND');
+  } finally {
+    resume.resolve();
+    await creating;
+  }
+  const result = await creating;
+  assert.equal(result.status, 200);
+  assert.equal((await store.getSession(result.jsonBody.sessionId)).hostId, 'copilot');
+});
+
+test('duplicate opens converge when both try to reserve the same coordinator', async (t) => {
+  const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
+  const projectId = (await handleProjects(req('POST', 'owner', input))).jsonBody.project.projectId;
+  const saveProject = store.saveProject.bind(store);
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let first = true;
+  t.mock.method(store, 'saveProject', async (...args) => {
+    if (first) {
+      first = false;
+      started.resolve();
+      await resume.promise;
+    }
+    return saveProject(...args);
+  });
+  const bind = () => handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId));
+  const slow = bind();
+  let fast;
+  try {
+    await started.promise;
+    fast = await bind();
+  } finally {
+    resume.resolve();
+    await slow;
+  }
+  assert.equal(fast.status, 200);
+  assert.equal((await slow).status, 200);
+  assert.equal((await slow).jsonBody.sessionId, fast.jsonBody.sessionId);
+  assert.equal((await store.listSessionsForMember('owner')).length, 1);
+});

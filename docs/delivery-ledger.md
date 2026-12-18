@@ -25,3 +25,19 @@ Each tick reads one page per open-issue label (`P0` or `delivery-tracked`, up to
 Open tracked issues without live work, blocked issues without an active handler, and multiple active orders for the same issue produce advisory findings. A merged PR needs production deployment evidence for its merge SHA (or the Hub’s existing verified production receipt covering that SHA); staging does not count. A closed linked issue needs a verified work order with a linked, merged, production-proven PR on that same order. Closure, CI, merge, acceptance, and deployment remain separate.
 
 The scope is one publicly readable GitHub.com repository (`ISSUE_PATROL_REPO`, default `cloga/web-agent-hub`), without a new secret. A timer runs hourly on timer-capable Azure Functions. Azure Static Web Apps Managed Functions are HTTP-only: an owner must run `POST` manually or configure an existing authorized scheduler to call it. Deploying the API alone does not enable scheduled sweeps on Managed SWA.
+
+## Active work and historical repair
+
+**2026-12-17 (#488).** The global directory and Super Master handover show current execution, acceptance, and human decisions, not a sample of completed work. Use the full ledger or `get_task_status(status="all")` for history. A follow-up wake is tracked separately: an undisposed wake does not reopen a terminal order, and rolling over a Super Master phase does not hide genuine work still running there.
+
+The directory, handover, task status, and Decision Inbox use the same supersession rules with only records visible to the caller. A contextual replacement does not resolve a pending approval. Merge and release receipts stay readable for audit, but cannot resolve a new delivery after an append or retry. Azure rebuilds old ledger checkpoints from Table rows and hydrates older Blob summaries before caching them; there is no manual migration.
+
+The existing paged room sweep (timer or host heartbeat) repairs closed human-decision flags as it encounters historical orders. It rechecks the order in the store's conditional mutation and leaves unchanged rows unwritten. It does not delete orders, alter decision receipts, touch follow-up audit trails, or grant approvals. A PR merged outside the Hub does not satisfy an outstanding Hub approval. Superseded roots still retain successor verdict receipts and verification budget counters without inheriting the successor's escalation state.
+
+## Decision cards and evidence
+
+Decision cards show the recorded PR, commit, CI counts, and latest review when available, followed by the blocker and the next human action. CI counts describe available check runs, not a declaration that all required checks ran. An approval authorizes the reviewed commit. GitHub pre-merge approval can request a merge; Azure DevOps completion remains manual. Neither approval confirms a merge. Closing or ignoring a card only archives the ledger entry. A chat retry opens a draft for review rather than sending or rerunning the task.
+
+**2026-12-18 (#546).** Rework on an archived Super Master phase can still append to the original execution session if the same member owns both the archived primary phase and an accessible active phase. Promotion and recovery recheck the same authorization, execution, workspace, and continuation rules before dispatch; archived regular rooms and archived execution sessions remain blocked. Decision feedback appears next to the action buttons. If the server requires a continuation, the card can open a Super Master draft with the source work order and submitted rework note without sending it.
+
+Open **View details** once to read the latest review, delivery summary, evidence links, and separate merge, deployment, and host-update states. Criteria, earlier reviews, and the copyable retained source stay collapsed. The ledger displays bounded, redacted previews; missing evidence is not inferred from task prose.

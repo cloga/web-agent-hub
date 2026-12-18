@@ -1,6 +1,7 @@
 'use strict';
 
 const { normalizeTurnActivity } = require('../lib/turnLiveness');
+const { heartbeatClaimTransition, scheduleWorkOrderClaim } = require('../lib/workOrderClaim');
 
 const crypto = require('node:crypto');
 const { app } = require('@azure/functions');
@@ -12,21 +13,26 @@ const {
   sha256Hex,
   toPublicMember,
 } = require('../lib/auth');
-const { ROLES, buildEnvelope, hostGroup, sanitizeId } = require('../lib/protocol');
+const { ROLES, sanitizeId } = require('../lib/protocol');
 const { getStore, pendingTurnDigest, sanitizeHostCapabilities } = require('../lib/store');
+const { isFencedAppendPending, matchesAppendRegistration } = require('../lib/workOrderAppendLifecycle');
 const { deriveWebAuthnContext } = require('../lib/webauthn');
-const { sendToGroup } = require('../lib/webPubSub');
 const { isBackgroundWake, normalizeControlPlaneTelemetry, runnerEpoch } = require('../lib/superMaster');
 const { sanitizeAzureAuth } = require('../lib/azureAuth');
+const { parseAdoGitRepo } = require('../lib/adoGit.cjs');
+const { sanitizeCopilotQuota } = require('../lib/copilotQuota');
+const { copilotAuthStatus, normalizeCopilotAuthStatus } = require('../lib/hostCopilotAuth');
 const { isValidProfileId, sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
-const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity, normalizeHostHeartbeatTelemetry } = require('../lib/hostCapacity');
+const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity, normalizeHostHeartbeatTelemetry,
+  projectHostTelemetry } = require('../lib/hostCapacity');
 const { isAskRuntimeId } = require('../lib/superMasterSourceAttempt');
 const { recordAnomaly, recordHostGhPushContradiction } = require('../lib/anomalyInbox');
 const { withRoomSweepDeadline } = require('../lib/roomSweepDeadline');
-const { getProductionRelease } = require('../lib/postDeployCanary');
-const { normalizeBundleSha, hostBundleSha, bundleShaMatches } = require('../lib/adapterReleaseDigest');
-const { compareSemver: compareReleaseSemver } = require('../lib/deliveryGoalGate');
+const { normalizeBundleSha } = require('../lib/adapterReleaseDigest');
+const { RECOMMENDED_ADAPTER_VERSIONS, recommendedAdapterRelease, isHostUpdateAvailable,
+  dispatchHostUpdate } = require('../lib/hostUpdates');
+const { validAgentOperations } = require('../lib/agentOperations');
 const prGovernance = require('../lib/prGovernancePatrol');
 const factoryMetamonitor = require('../lib/factoryMetamonitorTick');
 
@@ -36,8 +42,10 @@ const HEARTBEAT_CADENCE_RETRY_MS = 30_000;
 const HEARTBEAT_MAINTENANCE_CUTOFF_MS = 5_000;
 const HEARTBEAT_PENDING_CUTOFF_MS = 8_000;
 const HEARTBEAT_SWEEP_MAX_MS = 4_500;
+const VERIFICATION_BASE_RETRY_REQUEST_MS = 25_000;
 const HEARTBEAT_MAINTENANCE_MIN_MS = 500;
 const HEARTBEAT_PATROL_RETRY_MS = 30_000;
+const HOUR_MS = 60 * 60 * 1000;
 const heartbeatRuntimeState = new WeakMap();
 
 function getHeartbeatRuntimeState(store) {
@@ -87,11 +95,6 @@ function startHeartbeatPatrol(store, state, name, deadlineAtMs, tick) {
   });
 }
 
-const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
-  dsh: '0.2.117',
-  'copilot-cli': '0.2.124',
-});
-
 function parseSemverTuple(raw) {
   const m = String(raw || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)/);
   if (!m) return null;
@@ -106,23 +109,6 @@ function compareSemver(a, b) {
     if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
   }
   return 0;
-}
-
-function recommendedAdapterRelease(adapterType) {
-  if (!Object.hasOwn(RECOMMENDED_ADAPTER_VERSIONS, adapterType)) return { version: '', sha: '' };
-  const stamp = getProductionRelease();
-  return {
-    version: stamp?.versions[adapterType] || RECOMMENDED_ADAPTER_VERSIONS[adapterType],
-    sha: normalizeBundleSha(stamp?.adapterDigests?.[adapterType]),
-  };
-}
-
-function isHostUpdateAvailable(adapterType, hb, release = recommendedAdapterRelease(adapterType)) {
-  if (!release.version || !hb?.lastSeenAt) return false;
-  const current = String(hb.version || '').trim();
-  const digest = hostBundleSha(hb);
-  return !current || compareReleaseSemver(current, release.version) < 0
-    || Boolean(release.sha && digest && !bundleShaMatches(release.sha, digest));
 }
 
 function resolveBoundedAskCapability(adapterType, hb) {
@@ -164,7 +150,7 @@ function sanitizeWorkspaceTree(raw) {
     }
     let git = null;
     if (ws.git && typeof ws.git === 'object' && !Array.isArray(ws.git)) {
-      const repo = String(ws.git.repo || '').trim().toLowerCase().slice(0, 120);
+      const repo = parseAdoGitRepo(ws.git.repo)?.repo || String(ws.git.repo || '').trim().toLowerCase().slice(0, 120);
       const branch = String(ws.git.branch || '').trim().slice(0, 80);
       const commit = String(ws.git.commit || '').trim().slice(0, 16);
       const dirty = Boolean(ws.git.dirty);
@@ -200,6 +186,7 @@ function sanitizeWorkspaceTree(raw) {
       title,
       path: wsPath,
       ...(ws.managed ? { managed: true } : {}),
+      ...(ws.gitWorkspace === true ? { gitWorkspace: true } : {}),
       ...(git ? { git } : {}),
       sessions,
     });
@@ -300,6 +287,7 @@ function loadGithubReadinessBindings(store, member) {
 
 function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = null, {
   preserveReportedGitCapabilities = false,
+  includeCopilotQuota = false,
 } = {}) {
   const lastSeenAt = (hb && hb.lastSeenAt) || null;
   const lastSeenMs = Date.parse(lastSeenAt || '') || 0;
@@ -363,8 +351,12 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
       return { ...ws, git };
     });
   const adapterType = (node && node.adapterType) || (hb && hb.adapterType) || 'dsh';
+  const authStatus = adapterType === 'copilot-cli' ? copilotAuthStatus({ ...hb, adapterType }) : undefined;
   const version = (hb && hb.version) || '';
   const recommended = recommendedAdapterRelease(adapterType);
+  const updateAvailable = isHostUpdateAvailable(adapterType, hb, recommended);
+  const updateSinceMs = updateAvailable ? Date.parse(hb.updateAvailableSince) : NaN;
+  const updateLagMs = Number.isFinite(updateSinceMs) ? Math.max(0, now - updateSinceMs) : null;
   const anySessionBusy = filteredTree.some((ws) => Array.isArray(ws.sessions) && ws.sessions.some((s) => Boolean(s && s.busy)));
   const capacity = normalizeHostCapacity(hb || {}, { legacyBusy: anySessionBusy });
   const mcpServers = (hb && Array.isArray(hb.mcpServers)) ? hb.mcpServers : [];
@@ -378,7 +370,9 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     hiddenWorkspaces: (node && node.hiddenWorkspaces) || {},
     managed: Boolean(node),
     online,
+    ...(authStatus ? { copilotAuthStatus: authStatus, authDegraded: authStatus === 'signed_out' } : {}),
     ...capacity,
+    ...projectHostTelemetry(hb, now),
     lastSeenAt,
     startedAt: (hb && hb.startedAt) || null,
     machine: (hb && hb.machine) || '',
@@ -400,11 +394,16 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     ...(member && member.role === ROLES.OWNER && hb && hb.azureAuth
       ? { azureAuth: sanitizeAzureAuth(hb.azureAuth) } : {}),
     ...(member && member.role === ROLES.OWNER && hb && hb.githubAuth
-      ? { githubAuth: sanitizeGithubAuth(hb.githubAuth) } : {}),
+      ? { githubAuth: sanitizeGithubAuth(hb.githubAuth, { includeEvents: false }) } : {}),
+    ...(includeCopilotQuota && member?.role === ROLES.OWNER && adapterType === 'copilot-cli' && hb?.copilotQuota
+      ? { copilotQuota: hb.copilotQuota } : {}),
     version,
     recommendedVersion: recommended.version,
     ...(recommended.sha ? { recommendedSha: recommended.sha.slice(0, 12) } : {}),
-    updateAvailable: isHostUpdateAvailable(adapterType, hb, recommended),
+    updateAvailable,
+    updateAvailableSince: updateLagMs === null ? null : new Date(updateSinceMs).toISOString(),
+    updateLagHours: updateLagMs === null ? null : updateLagMs / HOUR_MS,
+    updateStale: updateLagMs !== null && updateLagMs > 24 * HOUR_MS,
     updateStatus: (hb && hb.updateStatus) ? hb.updateStatus : null,
     createdAt: (node && node.createdAt) || null,
     tokenRotatedAt: (node && node.tokenRotatedAt) || null,
@@ -505,7 +504,9 @@ async function handleListHosts(request) {
 
   const hosts = allIds
     .filter((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null))
-    .map((id) => mergeAgentWithHeartbeat(nodeMap.get(id) || null, hbMap.get(id) || null, now, member, githubConfig));
+    .map((id) => mergeAgentWithHeartbeat(nodeMap.get(id) || null, hbMap.get(id) || null, now, member, githubConfig, {
+      includeCopilotQuota: true,
+    }));
 
   return {
     status: 200,
@@ -532,33 +533,46 @@ async function handleHostHeartbeat(request) {
   const hasMcpServers = Object.prototype.hasOwnProperty.call(body, 'mcpServers') && Array.isArray(body.mcpServers);
   const hasScheduledTasks = Object.prototype.hasOwnProperty.call(body, 'scheduledTasks') && Array.isArray(body.scheduledTasks);
   const capacity = normalizeHostCapacity({ ...body, queuedTurnsCount: body.queuedTurnsCount ?? null, draining: body.draining === true });
-  const activeSessionIds = Array.isArray(body.activeSessionIds)
-    ? new Set(body.activeSessionIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
+  const verifiedIdle = body.turnInventoryComplete === true && body.activeTurnIds === undefined
+    && (body.activeSessionIds === undefined || (Array.isArray(body.activeSessionIds) && body.activeSessionIds.length === 0))
+    && body.busy === false && body.status !== 'busy' && body.activeTurnsCount === 0 && body.queuedTurnsCount === 0;
+  const reportedSessionIds = verifiedIdle ? [] : body.activeSessionIds;
+  const reportedTurnIds = verifiedIdle ? [] : body.activeTurnIds;
+  const activeSessionIds = Array.isArray(reportedSessionIds)
+    ? new Set(reportedSessionIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
     : null;
-  const activeTurnIds = Array.isArray(body.activeTurnIds)
-    ? new Set(body.activeTurnIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
+  const activeTurnIds = Array.isArray(reportedTurnIds)
+    ? new Set(reportedTurnIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
     : null;
   // An omitted draining session is not an idle session.
   const reportedTurns = (capacity.activeTurnsCount || 0) + (capacity.queuedTurnsCount || 0);
   const incompleteActivity = !activeSessionIds || !activeTurnIds
     || activeSessionIds.size >= 200 || activeTurnIds.size >= 200
-    || activeSessionIds.size !== body.activeSessionIds.length || activeTurnIds.size !== body.activeTurnIds.length
-    || body.activeSessionIds.some((id) => !activeSessionIds.has(id)) || body.activeTurnIds.some((id) => !activeTurnIds.has(id))
+    || activeSessionIds.size !== reportedSessionIds.length || activeTurnIds.size !== reportedTurnIds.length
+    || reportedSessionIds.some((id) => !activeSessionIds.has(id)) || reportedTurnIds.some((id) => !activeTurnIds.has(id))
     || activeTurnIds.size < reportedTurns || (activeTurnIds.size > 0 && !activeSessionIds.size)
     || ((body.busy === true || body.status === 'busy') && !capacity.draining && !activeTurnIds.size)
     || ((body.draining === true || capacity.draining) && !body.drainingSessionIds?.length)
     || (body.drainingSessionIds !== undefined && (!Array.isArray(body.drainingSessionIds)
-      || body.drainingSessionIds.length >= 200 || body.drainingSessionIds.some((id) => !activeSessionIds.has(id))));
+      || body.drainingSessionIds.length >= 200 || body.drainingSessionIds.some((id) => !activeSessionIds.has(id))))
+    || (activeTurnIds.size === 0 && activeSessionIds.size > 0);
   const nowIso = new Date().toISOString();
   const turnActivity = normalizeTurnActivity(body.turnActivity, incompleteActivity ? null : activeTurnIds, requestStartedAtMs);
   const startedAt = sanitizeIsoTimestamp(body.startedAt);
   const capabilities = sanitizeHostCapabilities(body.capabilities);
+  const adapterType = body.adapterType || node?.adapterType || 'dsh';
+  const authStatus = normalizeCopilotAuthStatus(body.copilotAuthStatus ?? body.controlPlane?.copilotAuthStatus);
+  const updaterPolicy = [body.controlPlane?.autoUpdateEnabled, body.controlPlane?.autoUpdateCapable,
+    body.controlPlane?.canDispatchSelfHeal];
+  let previous;
   const record = await store.upsertHost({
     hostId: hostAuth.hostId,
     displayName: body.displayName || (node && node.displayName) || hostAuth.hostId,
-    adapterType: body.adapterType || (node && node.adapterType) || 'dsh',
+    adapterType,
+    ...(authStatus ? { copilotAuthStatus: authStatus } : {}),
     status: body.status || (capacity.busy ? 'busy' : 'online'),
     ...capacity,
+    activeTurnsReported: Number.isSafeInteger(body.activeTurnsCount) && body.activeTurnsCount >= 0,
     ...normalizeHostHeartbeatTelemetry(body, requestStartedAtMs),
     activeTurnIds: incompleteActivity ? null : [...activeTurnIds],
     turnActivity,
@@ -570,16 +584,30 @@ async function handleHostHeartbeat(request) {
     ...(hasScheduledTasks ? { scheduledTasks: sanitizeScheduledTasks(body.scheduledTasks) } : {}),
     ...(Object.hasOwn(body, 'azureAuth') ? { azureAuth: sanitizeAzureAuth(body.azureAuth) } : {}),
     ...(Object.hasOwn(body, 'githubAuth') ? { githubAuth: sanitizeGithubAuth(body.githubAuth) } : {}),
+    ...(Object.hasOwn(body, 'copilotQuota') ? {
+      copilotQuota: (node?.adapterType || adapterType) === 'copilot-cli' ? sanitizeCopilotQuota(body.copilotQuota) : null,
+    } : {}),
     version: String(body.version || '').slice(0, 40),
     machine: String(body.machine || '').trim().slice(0, 64),
     startedAt,
     askRuntimeId: startedAt && isAskRuntimeId(body.askRuntimeId) ? body.askRuntimeId : '',
     ...(body.updateStatus ? { updateStatus: sanitizeUpdateStatus(body.updateStatus) } : {}),
     ...(capabilities !== undefined ? { capabilities } : {}),
-    ...(Object.prototype.hasOwnProperty.call(body, 'controlPlane') ? { controlPlane: normalizeControlPlaneTelemetry(body.controlPlane) } : {}),
+    ...(Object.hasOwn(body, 'controlPlane') ? {
+      controlPlane: normalizeControlPlaneTelemetry(body.controlPlane),
+    } : {}),
+    ...(updaterPolicy.some((flag) => typeof flag === 'boolean') ? { fleetUpdateVeto: updaterPolicy.includes(false) } : {}),
+  }, {
+    authObservedAtMs: requestStartedAtMs,
+    onCommitted: (prior) => { previous = prior; },
+    isUpdateAvailable: (host) => isHostUpdateAvailable(node?.adapterType || host.adapterType, host),
   });
   if (!record) {
     return { status: 409, jsonBody: { code: 'HOST_RUNTIME_SUPERSEDED', error: 'A newer host runtime is already active.' } };
+  }
+  const transition = heartbeatClaimTransition(previous, record);
+  if (transition) {
+    void scheduleWorkOrderClaim(store, record.hostId, transition.trigger, `heartbeat:${record.lastSeenAt}`, transition);
   }
   await recordHostGhPushContradiction(store, record);
   const hbState = getHeartbeatRuntimeState(store);
@@ -612,7 +640,9 @@ async function handleHostHeartbeat(request) {
   const deadlineAtMs = Math.min(maintenanceDeadlineAt, sweepStartedAt + HEARTBEAT_SWEEP_MAX_MS);
   const hasCadenceInFlight = hbState.cadenceInFlight.has(hostId);
   const sweep = !hasCadenceInFlight && deadlineAtMs - sweepStartedAt >= HEARTBEAT_MAINTENANCE_MIN_MS
-    ? require('./sessions').runRoomBatchSweepTick(store, sweepStartedAt, { deadlineAtMs }).catch((error) => {
+    ? require('./sessions').runRoomBatchSweepTick(store, sweepStartedAt, {
+      deadlineAtMs, deferBaseRetries: true,
+    }).catch((error) => {
       console.error('[hosts.heartbeat] Room batch sweep degraded; heartbeat continues.', error.message);
     })
     : null;
@@ -648,7 +678,7 @@ async function handleHostHeartbeat(request) {
       console.error('[hosts.heartbeat] Queue recovery degraded; heartbeat continues.', hostAuth.hostId, error.message);
     }
   }
-  await sweep;
+  const sweepResult = await sweep;
   const pending = typeof store.listPendingTurns === 'function'
     ? store.listPendingTurns(hostAuth.hostId, {
       limit: 50, metadataOnly: true, deadlineMs: requestStartedAtMs + HEARTBEAT_PENDING_CUTOFF_MS,
@@ -663,9 +693,26 @@ async function handleHostHeartbeat(request) {
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
       ok: true, host: record, pendingTurnCount: pendingTurns.length,
+      ...(sweepResult?.verificationBaseRetryPending ? { verificationBaseRetryPending: true } : {}),
       ...(automationFailure ? { automation: automationFailure } : {}),
     },
   };
+}
+
+async function handleHostVerificationBaseRetry(request) {
+  const deadlineAtMs = Date.now() + VERIFICATION_BASE_RETRY_REQUEST_MS;
+  const store = getStore();
+  const headers = { 'Cache-Control': 'no-store' };
+  try {
+    const hostAuth = await withRoomSweepDeadline(deadlineAtMs - 1_000, () => authenticateHostRequestAsync(request, store));
+    if (!hostAuth) return { status: 401, headers, jsonBody: { error: 'Invalid host token.' } };
+    // The host only nudges a server-owned cursor; it cannot choose the work order or runner.
+    await require('./sessions').runRoomBatchSweepTick(store, Date.now(), { deadlineAtMs, baseRetryOnly: true });
+    return { status: 204, headers };
+  } catch (error) {
+    console.warn('[hosts.verification-base-retry] Retry deferred:', error.name);
+    return { status: 503, headers, jsonBody: { code: 'VERIFICATION_BASE_RETRY_DEFERRED' } };
+  }
 }
 
 async function handleListPendingTurns(request) {
@@ -677,8 +724,8 @@ async function handleListPendingTurns(request) {
   const pendingTurns = typeof store.listPendingTurns === 'function'
     ? await store.listPendingTurns(hostAuth.hostId, { limit: 20 })
     : [];
-  const queueAuthorized = await require('./sessionQueue').filterQueuePendingTurns(store, pendingTurns);
-  const authorizedPendingTurns = await Promise.all(queueAuthorized.map(async (record) => ({
+  const queueAuthorized = await require('./sessionQueue').filterQueuePendingTurns(store, pendingTurns, { forHostPoll: true });
+  const authorizedPendingTurns = await Promise.all(queueAuthorized.map(async (record) => isFencedAppendPending(record) ? record : ({
     ...record, envelope: await authorizeStoredHostEnvelope(store, record.envelope, hostAuth.hostId),
   })));
   return {
@@ -703,10 +750,13 @@ async function handleAckPendingTurn(request) {
     && observed.envelope?.turnId === turnId && observed.envelope.sessionId === observed.sessionId ? observed : null;
   const wakeAck = isBackgroundWake(turnId);
   const expectedDigest = pending ? pendingTurnDigest(pending) : undefined;
+  const fencedAppend = isFencedAppendPending(pending);
+  let canAck = !fencedAppend;
   if (pending?.sessionId) {
     // Persist acknowledgement before deleting the delivery row, including interrupted outbox handoffs.
-    await store.mutateSession(pending.sessionId, async (latest) => {
+    const { result } = await store.mutateSession(pending.sessionId, async (latest) => {
       const active = latest.queueActiveTurns?.[turnId];
+      if (fencedAppend && !matchesAppendRegistration(active, hostAuth.hostId, pending.dispatchLeaseSeq)) return { abort: true };
       const deliveredAt = new Date().toISOString();
       const patch = {};
       if (active?.hostId === hostAuth.hostId && !active.deliveredAt
@@ -722,12 +772,13 @@ async function handleAckPendingTurn(request) {
           ...latest.superMasterActiveTurns, [turnId]: { ...wake, deliveredAt, pendingAckDigest: expectedDigest },
         };
       }
-      if (!Object.keys(patch).length) return { abort: true };
+      if (!Object.keys(patch).length) return { abort: true, result: fencedAppend && Boolean(active.deliveredAt) };
       const current = await store.getPendingTurn(hostAuth.hostId, turnId);
-      return current && pendingTurnDigest(current) === expectedDigest ? { patch } : { abort: true };
+      return current && pendingTurnDigest(current) === expectedDigest ? { patch, result: true } : { abort: true };
     });
+    canAck ||= result === true;
   }
-  const acked = pending && typeof store.ackPendingTurn === 'function'
+  const acked = canAck && pending && typeof store.ackPendingTurn === 'function'
     ? await store.ackPendingTurn(hostAuth.hostId, turnId, { expectedDigest })
     : false;
   return {
@@ -752,7 +803,9 @@ async function handleAdminListAgents(request) {
   const hbMap = new Map(heartbeats.map((h) => [h.hostId, h]));
   const nodeMap = new Map(agentNodes.map((n) => [n.agentId, n]));
   const allIds = Array.from(new Set([...nodeMap.keys(), ...hbMap.keys()]));
-  const agents = allIds.map((id) => mergeAgentWithHeartbeat(nodeMap.get(id) || null, hbMap.get(id) || null, now, member, githubConfig));
+  const agents = allIds.map((id) => mergeAgentWithHeartbeat(nodeMap.get(id) || null, hbMap.get(id) || null, now, member, githubConfig, {
+    includeCopilotQuota: true,
+  }));
 
   return {
     status: 200,
@@ -862,13 +915,6 @@ async function handleAdminUpdateAgent(request) {
   };
 }
 
-function validAgentOperations(body) {
-  return ['roles', 'mutedDefects'].every((key) => !Object.hasOwn(body, key)
-    || (Array.isArray(body[key]) && body[key].length <= 16 && body[key].every((value) => (
-      typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$/.test(value)
-    ))));
-}
-
 async function handleAdminRotateAgentToken(request) {
   const member = authenticateMemberRequest(request);
   if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
@@ -939,6 +985,13 @@ app.http('hostsHeartbeat', {
   handler: handleHostHeartbeat,
 });
 
+app.http('hostsVerificationBaseRetry', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'hosts/verification-base-retry',
+  handler: handleHostVerificationBaseRetry,
+});
+
 app.http('adminListAgents', {
   methods: ['GET'],
   authLevel: 'anonymous',
@@ -976,8 +1029,8 @@ async function handleTriggerHostUpdate(request) {
   const hostId = sanitizeId(request.params && request.params.hostId);
   if (!hostId) return { status: 400, jsonBody: { error: 'Missing hostId' } };
 
-  const env = buildEnvelope('host.update', { requestedBy: member.memberId, force: true }, { hostId });
-  const dispatch = await sendToGroup({ group: hostGroup(hostId), message: env }).catch(() => ({ sent: false }));
+  const dispatch = await dispatchHostUpdate({ hostId, requestedBy: member.memberId, force: true })
+    .catch(() => ({ sent: false }));
   return {
     status: 202,
     headers: { 'Cache-Control': 'no-store' },
@@ -1158,6 +1211,7 @@ module.exports = {
   sanitizeScheduledTasks,
   handleListHosts,
   handleHostHeartbeat,
+  handleHostVerificationBaseRetry,
   handleListPendingTurns,
   handleAckPendingTurn,
   handleTriggerHostUpdate,

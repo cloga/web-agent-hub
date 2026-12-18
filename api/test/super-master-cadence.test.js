@@ -10,6 +10,7 @@ Module._load = function (name) {
   return originalLoad.apply(this, arguments);
 };
 const { MemoryStore } = require('../src/lib/store');
+const { saveHubMemory } = require('../src/lib/hubMemory');
 const { runSuperMasterCadence, getSuperMasterCadence, setSuperMasterCadence } = require('../src/lib/superMasterCadence');
 const { captureTelemetryBaseline, loadTelemetryFlywheel } = require('../src/lib/telemetryFlywheel');
 require('../src/functions/hosts');
@@ -37,7 +38,7 @@ async function healthyHost(store, hostId, memberId) {
 const successfulDispatch = async () => ({ status: 201, jsonBody: { workOrder: { workOrderId: 'wo_dispatched' } } });
 const tick = (args) => runSuperMasterCadence({ dispatch: successfulDispatch, ...args });
 
-test('Weekly Dreaming compares before capture and fits populated telemetry into 1800 UTF-8 bytes', async () => {
+async function assertPopulatedDreamingPrompt(withReview) {
   const store = await fixture();
   const owner = { ...member, role: 'owner' };
   const nowMs = Date.now() + 1000;
@@ -60,8 +61,10 @@ test('Weekly Dreaming compares before capture and fits populated telemetry into 
   }));
   await store.appendMessage('sm_a', { role: 'assistant', content: 'PRIVATE_REASONING_BODY', createdAt: earlier(1000), senderHostId: 'h1',
     reasoningMeta: { effectiveEffort: 'high', toolCalls: 1, durationMs: 29000, ttftMs: 1200, toolBreakdown: tools } });
+  const evidenceRef = { type: 'work_order', roomId: 'sm_a', workOrderId: `wo_${'verified'.repeat(7)}` };
   await store.createWorkOrder('sm_a', {
-    workOrderId: 'full-telemetry', targetHostId: 'h1', targetWorkspaceId: 'ws', projectRepo: { repo: 'org/repo' },
+    workOrderId: evidenceRef.workOrderId, targetHostId: 'h1', targetWorkspaceId: 'ws', projectRepo: { repo: 'org/repo' },
+    ...(withReview ? { status: 'completed', verificationStatus: 'verified', verifiedAt: earlier(1000) } : {}),
     createdAt: earlier(5 * 3600000), completedAt: earlier(3 * 3600000), verificationStartedAt: earlier(2 * 3600000),
     mergeState: { status: 'merged', repo: 'org/repo', prNumber: 199, mergedAt: earlier(60000) },
     releaseStatus: { deployed: { status: 'confirmed', verifiedAt: earlier(1000) } },
@@ -70,11 +73,24 @@ test('Weekly Dreaming compares before capture and fits populated telemetry into 
       lastRoundRepeatCategories: Array.from({ length: 5 }, (_, i) => `category_${i}_${'y'.repeat(36)}`),
     },
   });
+  let target;
+  if (withReview) {
+    await store.createWorkOrder('sm_a', {
+      workOrderId: `wo_${'overflow'.repeat(7)}`, targetHostId: 'h1', projectRepo: { repo: 'org/repo' },
+      createdAt: earlier(6 * 3600000), status: 'completed', verificationStatus: 'verified', verifiedAt: earlier(1000),
+    });
+    target = await saveHubMemory(store, owner.memberId, {
+      id: `sm_${'a'.repeat(77)}`, scope: 'repo:org/repo', category: 'decision',
+      title: '\u56de\u5f52'.repeat(40), content: 'PRIVATE_MEMORY_CONTENT',
+    });
+  }
   const prompts = [];
   const outcome = await tick({ store, nowMs, members: [owner], dispatch: async ({ body }) => {
     assert.equal(body.executionMode, 'readonly');
     prompts.push(body.prompt);
-    return successfulDispatch();
+    return { status: 201, jsonBody: {
+      workOrder: { workOrderId: 'wo_dispatched', nodes: { h1: { execSessionId: 'exec', turnId: 'turn' } } },
+    } };
   } });
   assert.equal(outcome.dispatched, 1);
   assert.ok(Buffer.byteLength(prompts[0]) <= 1800);
@@ -82,10 +98,13 @@ test('Weekly Dreaming compares before capture and fits populated telemetry into 
   assert.match(boundary, /^READONLY L1\. No external communications, mail or Teams\./);
   assert.match(boundary, /Do not read private conversations.*at most 3 readonly checks within 5 minutes/);
   assert.doesNotMatch(json, /PRIVATE_/);
-  const { flywheelDigest, reasoningTelemetry } = JSON.parse(json);
+  const { flywheelDigest, reasoningTelemetry, memoryReview, sessions } = JSON.parse(json);
   assert.deepEqual(Object.values(flywheelDigest.prStageP50Ms), [7200000, 3600000, 7140000, 59000]);
   assert.equal(flywheelDigest.firstPassRate, 0);
-  assert.equal(flywheelDigest.slowTools[0][0], tools[0].tool);
+  assert.ok(flywheelDigest.slowTools.length, 'leading slow tool must remain available');
+  const [toolLabel, p95] = flywheelDigest.slowTools[0];
+  assert.ok(withReview ? tools[0].tool.startsWith(toolLabel.replace(/\.\.\.$/, '')) : toolLabel === tools[0].tool);
+  assert.equal(p95, 9900);
   assert.equal(flywheelDigest.failingTools[0][1], 1);
   assert.equal(flywheelDigest.repeatCategories[0][1], 1);
   assert.deepEqual(flywheelDigest.openP0Planes, ['cadence']);
@@ -93,13 +112,28 @@ test('Weekly Dreaming compares before capture and fits populated telemetry into 
   assert.equal(flywheelDigest.deltaVsLastBaseline.capturedAt, earlier(60000));
   assert.equal(flywheelDigest.deltaVsLastBaseline.changes.repeatCategoryBlocks, 5);
   assert.equal(reasoningTelemetry.durP95, 29000);
+  assert.deepEqual(reasoningTelemetry.tiers, { unconfirmed: 1 });
+  if (withReview) {
+    assert.ok(sessions.some((session) => session.sessionId === 'sm_a'));
+    assert.deepEqual(memoryReview.evidence.map(({ ref }) => ref), [evidenceRef]);
+    assert.equal(memoryReview.targets[0].id, target.id);
+    assert.equal(memoryReview.targets[0].kind, 'decision');
+    assert.ok(memoryReview.targets[0].title.startsWith('\u56de\u5f52'));
+    const { dreamingRun } = (await store.getSession('sm_a')).superMasterCadence.tasks.weekly_dreaming;
+    assert.deepEqual(Object.keys(dreamingRun.evidence), [`sm_a:${evidenceRef.workOrderId}`]);
+  } else assert.equal(memoryReview, undefined);
   const { report } = await loadTelemetryFlywheel({ store, member: owner, nowMs });
   assert.deepEqual(report.baselineHistory.map((row) => row.source), ['weekly_dreaming', 'manual']);
   assert.equal(report.toolHealth.topFailing.length, 5);
   assert.equal(report.toolHealth.topSlow.length, 5);
   assert.equal(report.reviewFriction.topRepeatCategories.length, 5);
   assert.ok(flywheelDigest.slowTools.length + flywheelDigest.failingTools.length + flywheelDigest.repeatCategories.length < 15);
-});
+}
+
+test('Weekly Dreaming compares before capture and fits populated telemetry into 1800 UTF-8 bytes',
+  () => assertPopulatedDreamingPrompt(false));
+test('Weekly Dreaming fits populated telemetry alongside verified evidence and a scoped target into 1800 UTF-8 bytes',
+  () => assertPopulatedDreamingPrompt(true));
 
 async function recordCriticalFallback(store, nowMs, sessionId = 'sm_a', repo = 'org/repo') {
   await store.updateSession(sessionId, { projectRepo: { repo } });
@@ -114,6 +148,7 @@ test('healthy daily cadence and isolated warning complete without an LLM handoff
   const nowMs = Date.now();
   Object.assign(store.hosts.get('h1'), {
     lastSeenAt: new Date(nowMs).toISOString(), mcpServers: [{ status: 'error' }],
+    version: '0.1.0', updateAvailableSince: new Date(nowMs - 90_000_000).toISOString(),
   });
   await setSuperMasterCadence({ store, member, settings: { weekly_dreaming: false } });
   await store.recordAnomaly({
@@ -126,6 +161,7 @@ test('healthy daily cadence and isolated warning complete without an LLM handoff
   assert.deepEqual(outcome, { completed: 1, dispatched: 0, repaired: 0, mode: 'active' });
   const daily = (await store.getSession('sm_a')).superMasterCadence.tasks.daily_proactive;
   assert.equal(daily.lastSuccessAt, new Date(nowMs).toISOString());
+  assert.equal(daily.result.findings.find((finding) => finding.defect === 'host_update_stale').hostHealth.updateLagHours, 25);
 });
 
 test('daily cadence targets corroborated inbox and failed deployment evidence without leaking samples', async () => {
@@ -252,7 +288,7 @@ test('scan failure propagates and a later tick recovers without marking failed a
   assert.equal(recovered.completed, 2);
 });
 
-test('daily cadence abandons an expired invalid backlog even when the reservation table was full', async () => {
+test('daily scan success at the exact abandonment timestamp is not recorded as a scan failure', async () => {
   const store = await fixture();
   await setSuperMasterCadence({ store, member, settings: { weekly_dreaming: false } });
   const expiredAt = new Date(NOW - 1).toISOString();
@@ -266,12 +302,31 @@ test('daily cadence abandons an expired invalid backlog even when the reservatio
   const outcome = await tick({ store, nowMs: NOW, members: [member], dispatch: () => assert.fail('Out-of-scope route') });
   assert.equal(outcome.completed, 1);
   const daily = (await getSuperMasterCadence({ store, member })).tasks[0];
+  assert.equal(daily.lastSuccessAt, new Date(NOW).toISOString());
+  assert.equal(daily.lastFailureAt, null);
+  assert.equal(daily.lastFailureCode, null);
   assert.equal(daily.nextDueAt, new Date(NOW + 86_400_000).toISOString());
-  const ledger = (await store.getSession('sm_a')).superMasterCadence.actions;
-  assert.ok(Object.values(ledger).every((record) => record.doneAt));
+  const stored = (await store.getSession('sm_a')).superMasterCadence;
+  assert.equal(stored.tasks.daily_proactive.lastFailureCode, undefined);
+  assert.equal(stored.tasks.daily_proactive.result.abandonedActions, 8);
+  assert.ok(Object.values(stored.actions).every((record) => record.abandoned && record.doneAt === daily.lastSuccessAt));
   const anomalies = await store.listAnomalies();
   assert.ok(anomalies.some((row) => row.category === 'cadence_failure' && /ACTION_ABANDONED/.test(row.message)));
   assert.doesNotMatch(JSON.stringify(anomalies), /PRIVATE_|missing_/);
+});
+
+test('already persisted same-timestamp abandonment does not appear as a daily scan failure', async () => {
+  const store = await fixture();
+  const at = new Date(NOW).toISOString();
+  await store.updateSession('sm_a', {
+    superMasterCadence: { tasks: { daily_proactive: {
+      lastSuccessAt: at, lastFailureAt: at, lastFailureCode: 'CADENCE_ACTION_ABANDONED',
+    } } },
+  });
+  const daily = (await getSuperMasterCadence({ store, member })).tasks[0];
+  assert.equal(daily.lastSuccessAt, at);
+  assert.equal(daily.lastFailureAt, null);
+  assert.equal(daily.lastFailureCode, null);
 });
 
 test('repeated dispatch failure abandons the reservation after two attempts without changing its dispatch key', async () => {
@@ -286,7 +341,10 @@ test('repeated dispatch failure abandons the reservation after two attempts with
   assert.equal((await tick({ store, nowMs: retryAt, members: [member], dispatch })).completed, 1);
   assert.equal(keys.length, 2);
   assert.equal(keys[0], keys[1]);
-  assert.equal((await getSuperMasterCadence({ store, member })).tasks[0].lastSuccessAt, new Date(retryAt).toISOString());
+  const daily = (await getSuperMasterCadence({ store, member })).tasks[0];
+  assert.equal(daily.lastSuccessAt, new Date(retryAt).toISOString());
+  assert.equal(daily.lastFailureAt, new Date(NOW).toISOString());
+  assert.equal(daily.lastFailureCode, 'CADENCE_FAILED');
   assert.doesNotMatch(JSON.stringify(await store.listAnomalies()), /PRIVATE_DISPATCH_ERROR/);
 });
 
@@ -530,6 +588,106 @@ test('actual standard automatic dispatcher durably queues one readonly Dreaming 
   await tick({ store, nowMs: nowMs + 1000, members: [member], dispatch: dispatchAutomaticWorkOrder });
   assert.equal((await store.listWorkOrders('sm_a', 200, { includeAll: true })).length, 1);
   assert.equal((await store.listPendingTurns('h1')).length, 1);
+});
+
+async function startReviewedDream(adapterType = 'copilot-cli') {
+  const { persistExecutionReceipt } = require('../src/lib/workOrderAppendLifecycle');
+  const store = await fixture();
+  await store.saveAgentNode({ ...await store.getAgentNode('h1'), adapterType });
+  store.hosts.get('h1').adapterType = adapterType;
+  const owner = { ...member, role: 'owner' };
+  const nowMs = Date.now();
+  store.hosts.get('h1').lastSeenAt = new Date(nowMs).toISOString();
+  await setSuperMasterCadence({ store, member: owner, settings: { daily_proactive: false } });
+  const evidenceRef = { type: 'work_order', roomId: 'sm_a', workOrderId: 'verified-fixture' };
+  await store.createWorkOrder('sm_a', {
+    workOrderId: evidenceRef.workOrderId, targetHostId: 'h1',
+    configSnapshot: { projectRepo: { repo: 'org/repo' } }, status: 'completed', verificationStatus: 'verified',
+    title: 'Use a focused cross-adapter smoke check', verifiedAt: new Date(nowMs - 1000).toISOString(),
+  });
+  let dispatches = 0;
+  const run = (at) => tick({ store, nowMs: at, members: [owner], dispatch: async (args) => {
+    dispatches++;
+    assert.equal(args.body.executionMode, 'readonly');
+    assert.ok(Buffer.byteLength(args.body.prompt) <= 1800);
+    assert.match(args.body.prompt, /verified-fixture/);
+    return dispatchAutomaticWorkOrder(args);
+  } });
+  await run(nowMs);
+  const order = (await store.listWorkOrders('sm_a', 200, { includeAll: true })).find((row) => row.automationMeta?.kind === 'dreaming');
+  const node = order.nodes.h1;
+  const session = await store.getSession(node.execSessionId);
+  const candidate = { op: 'add', targetMemoryId: null, evidenceRef, reason: 'Verified project decision', draft: {
+    scope: 'repo:org/repo', category: 'decision', memoryKind: 'decision', title: 'Smoke checks', content: 'Run the focused check.',
+  } };
+  const receipt = {
+    role: 'assistant', status: 'completed', senderHostId: 'h1', turnId: node.turnId,
+    content: '```json\n' + JSON.stringify({ state: 'weekly_dreaming', candidates: [candidate] }) + '\n```',
+  };
+  const finish = async (patch = {}) => {
+    assert.ok(await persistExecutionReceipt(store, session, 'h1', receipt));
+    await store.mutateWorkOrder('sm_a', order.workOrderId, () => ({
+      patch: { status: 'completed', nodes: { h1: { ...node, status: 'completed' } }, ...patch },
+    }));
+  };
+  return { store, owner, nowMs, evidenceRef, order, run, finish, dispatchCount: () => dispatches };
+}
+
+test('both runtimes use one reserved Weekly Dreaming turn; foreground recall does not wait for the queue', { timeout: 5000 }, async () => {
+  const { prepareMemoryTurn } = require('../src/lib/hubMemoryTurns');
+  for (const adapter of ['copilot-cli', 'dsh']) {
+    const f = await startReviewedDream(adapter);
+    await f.finish();
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const mutate = f.store.mutateHubMemoryProposals.bind(f.store);
+    f.store.mutateHubMemoryProposals = async (...args) => {
+      entered.resolve();
+      await release.promise;
+      return mutate(...args);
+    };
+    f.store.listMessagePage = async () => assert.fail('Cadence must not scan execution or private transcript history.');
+    const reconcile = f.run(f.nowMs + 1000);
+    try {
+      await Promise.race([entered.promise, reconcile.then(() => assert.fail('Receipt did not enter the proposal guard.'))]);
+      const foreground = await prepareMemoryTurn(f.store, 'h1', { sessionId: 'sm_a', turnId: 'foreground', payload: {
+        hubMemoryContext: true, isSuperMaster: true, prompt: 'Continue without inherited proposals.',
+      } });
+      assert.equal(foreground.payload.hubMemoryContext, undefined);
+      assert.equal(foreground.payload.superMasterSystemPrompt, undefined);
+      assert.deepEqual(await f.store.listSuperMasterMemory(f.owner.memberId), []);
+    } finally {
+      release.resolve();
+      await reconcile;
+    }
+    await Promise.all([f.run(f.nowMs + 1000), f.run(f.nowMs + 1000), f.run(f.nowMs + 2000)]);
+    assert.equal(f.dispatchCount(), 1);
+    const proposals = await f.store.listHubMemoryProposals(f.owner.memberId);
+    assert.equal(proposals.length, 1);
+    assert.equal(proposals[0].status, 'pending');
+    assert.deepEqual(proposals[0].evidenceRef, f.evidenceRef);
+    assert.doesNotMatch(JSON.stringify(proposals), /Use a focused cross-adapter smoke check/);
+  }
+});
+
+test('disabled Weekly Dreaming does not ingest an outstanding receipt, including after re-enabling', async () => {
+  const f = await startReviewedDream();
+  await setSuperMasterCadence({ store: f.store, member: f.owner, settings: { weekly_dreaming: false } });
+  await f.finish();
+  await f.run(f.nowMs + 1000);
+  await setSuperMasterCadence({ store: f.store, member: f.owner, settings: { weekly_dreaming: true } });
+  await f.run(f.nowMs + 2000);
+  assert.equal(f.dispatchCount(), 1);
+  assert.deepEqual(await f.store.listHubMemoryProposals(f.owner.memberId), []);
+});
+
+test('Weekly Dreaming rejects a canonical result no longer bound to the reserved dispatch key', async () => {
+  const f = await startReviewedDream();
+  await f.finish({ dispatchKey: 'another_dispatch' });
+  await f.run(f.nowMs + 1000);
+  const state = await getSuperMasterCadence({ store: f.store, member: f.owner });
+  assert.equal(state.tasks.find((task) => task.taskId === 'weekly_dreaming').proposalReceipt.status, 'unavailable');
+  assert.deepEqual(await f.store.listHubMemoryProposals(f.owner.memberId), []);
 });
 
 test('both adapters can runtime-preflight unknown telemetry without claiming confirmed readiness', async () => {

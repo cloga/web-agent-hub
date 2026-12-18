@@ -62,6 +62,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
         Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { copied = text; } } });
         let roomSnapshot;
         let loadedHistory = [prompt, orphan];
+        const messageRequests = [];
         const ackTurn = sessionId + '-acked';
         const ackRoot = room ? sessionId + '-ack-prompt' : ackTurn;
         window.fetch = async (url, options) => {
@@ -77,13 +78,25 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
               ...(room ? { turns: [{ turnId: ackTurn, replyToTurnId: ackRoot, hostId: 'host-0', participantId: 'host-0' }] } : {}),
             }) };
           }
-          if (url !== '/api/sessions/' + sessionId + '/messages?limit=60') throw new Error('Unexpected request: ' + url);
+          if (!url.startsWith('/api/sessions/' + sessionId + '/messages?limit=60')) throw new Error('Unexpected request: ' + url);
+          messageRequests.push(url);
           return { ok: true, json: async () => ({ messages: structuredClone(loadedHistory), ...(roomSnapshot ? { session: roomSnapshot } : {}) }) };
         };
         try {
           await loadMessages(sessionId);
           check(bubble(orphan.content) && !duration(bubble(orphan.content)) && !copyTurn(orphan.messageId) && !copyTurn(prompt.messageId),
             'initial history does not give a different turn the visible prompt, duration, or copy bundle');
+          if (mode === 'single') {
+            const revision = 'a'.repeat(64);
+            const local = { role: 'assistant', messageId: 'native-only', content: 'Native-only transcript',
+              createdAt: at(-7000) };
+            event('session.history', { messages: [local], historyRevision: revision }, '');
+            await loadMessages(sessionId, { isPoll: true });
+            check(messageRequests.at(-1).endsWith('&knownHistoryRevision=' + revision) && bubble(local.content),
+              'poll acknowledges loaded native history without removing the native-only message');
+            await loadMessages(sessionId);
+            check(!messageRequests.at(-1).includes('knownHistoryRevision'), 'explicit refresh can always request native replay');
+          }
           loadedHistory = [];
           if (room) {
             for (const [id, participant, displayName] of [[turnId, 'host-0', 'agent-a'], [otherTurn, 'agent-b', 'agent-b']]) {
@@ -104,7 +117,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
             createdAt: at(-2000), durationMs: 3700 };
           const oldTurn = sessionId + '-old';
           const oldPrompt = { messageId: 'old-prompt', role: 'user', turnId: oldTurn,
-            content: 'Previous prompt' + '\\n\\nEarlier context.'.repeat(35), createdAt: at(-11000) };
+            content: 'Previous prompt' + '\\n\\nEarlier context.'.repeat(65), createdAt: at(-11000) };
           const oldSteer = { messageId: 'old-steer', role: 'user', turnId: oldTurn + '-steer',
             content: 'Previous steering note', createdAt: at(-8000) };
           const old = { messageId: 'old-reply', role: 'assistant', turnId: oldTurn,
@@ -143,11 +156,45 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
               label, step: { ordinal, revision, status, label: 'read' } });
           }
           await settle();
+          const runaway = [
+            { code: 'doom_loop_action_error_nudge', label: '重复工具循环提醒：尝试不同方法', severity: 'warning' },
+            { code: 'tool_call_cap_wrapup', label: '运行预算上限：请输出结论', severity: 'warning' },
+            { code: 'doom_loop_periodic_cycle_abort', label: '重复工具循环熔断：已中止本轮', severity: 'error' },
+          ];
+          const alertEvent = (alert) => event('turn.tool', { label: alert.label, runawayAlert: alert, traceRevision: 3, totalCount: 2 });
+          if (!room) state.activeSessionId = '';
+          alertEvent(runaway[0]);
+          if (!room) {
+            state.activeSessionId = sessionId;
+            renderMessages();
+          }
+          const checkAlert = (alert) => {
+            const currentRow = row();
+            const banners = [...(currentRow?.querySelectorAll('.live-runaway-alert:not([hidden])') || [])];
+            check(banners.length === 1 && banners[0].textContent === alert.label, 'only the latest accepted runaway alert is displayed');
+            check([...currentRow.querySelectorAll('.live-progress-note')].every((note) =>
+              !runaway.some(({ label }) => note.textContent === label)), 'runaway alerts never become timeline notes');
+            check(document.documentElement.scrollWidth <= innerWidth, 'runaway banner does not overflow');
+          };
+          await settle();
+          checkAlert(runaway[0]);
+          for (const alert of runaway.slice(1)) {
+            alertEvent(alert);
+            await settle();
+            checkAlert(alert);
+          }
+          event('turn.state', { active: true, traceRevision: 3, totalCount: 2,
+            tool: runaway[1].label, runawayAlert: runaway[1] });
+          await settle();
+          checkAlert(runaway[2]);
+          check(!row()?.querySelector('.live-progress-current')?.textContent.includes(runaway[1].label),
+            'stale wrap-up replay does not reappear as current progress');
           const live = row();
-          check(before(bubble(first.content), live) && before(bubble(second.content), live),
-            'both progress replies must precede their live row (present: ' + !!live + ')');
+          check(before(messageRow(first.messageId), live) && before(messageRow(second.messageId), live)
+            && before(live?.querySelector('[data-text-epoch="0"]'), live?.querySelector('.live-process-card')),
+            'native progress messages keep their place and streamed narration remains before its tools');
           check(bubbles(first.content).length === 2, 'identical text in old history is not collapsed into this turn');
-          const progressBubbles = () => [bubble(first.content), bubble(second.content)];
+          const progressBubbles = () => [first, second].map((msg) => messageRow(msg.messageId)?.querySelector('.msg-bubble'));
           check(progressBubbles().every((el) => el && !duration(el)), 'live progress replies have no static turn duration');
           check(progressBubbles().every((el) => {
             const actions = el?.closest('.msg-row')?.querySelector('.msg-actions');
@@ -190,14 +237,15 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
           event('turn.state', { active: false }, room ? '' : turnId, -10);
           check(row() === live, 'an older idle snapshot cannot close this turn');
           history([{ messageId: 'later', role: 'user', turnId: 'later-question', content: 'Later question', createdAt: at(1) }]);
-          check(before(row(), bubble('Later question')), 'the live row does not move below the next question');
+          check(room ? before(row(), bubble('Later question')) : before(bubble('Later question'), row()),
+            'room streams stay threaded; direct streams stay at the bottom');
           check(trace.open && document.activeElement === trace.querySelector('summary'), 'history replay retains open trace and focus');
           if (!room) {
             event('turn.tool', { queued: true }, 'later-question');
             event('turn.tool', { label: 'Steering', steeredTurnId: 'later-question', traceRevision: 3, totalCount: 2 });
             await settle();
             check(before(bubble('Later question'), row()) && row() === live && trace.open
-              && document.activeElement === trace.querySelector('summary'), 'explicit steer moves the same live row and disclosure');
+              && document.activeElement === trace.querySelector('summary'), 'explicit steer preserves the live row and disclosure');
           } else {
             event('turn.delta', { delta: 'Other participant reply', textEpoch: 0, textEnd: 23 }, otherTurn);
             await settle();
@@ -229,7 +277,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
             tools: observed.tools, traceRevision: 3 });
           await settle();
           check(status().includes('1 项运行中') && row().querySelector('[data-turn-started-at]')?.dataset.turnStartedAt === String(now - 4000)
-            && (room ? before(bubble(second.content), row()) : before(bubble('Later question'), row())),
+            && (room ? before(messageRow(second.messageId), row()) : before(bubble('Later question'), row())),
           'reconstructed stream recovers the clock, trace, and last known anchor');
           const terminal = { role: 'assistant', messageId: 'final', turnId, content: 'Synthetic final answer',
             createdAt: at(10), toolCallCount: 2, durationMs: 8100,
