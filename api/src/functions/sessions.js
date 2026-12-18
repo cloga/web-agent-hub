@@ -8,12 +8,17 @@ const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 const crypto = require('node:crypto');
 const { redact, prepareRunawayTurnRecorder } = require('../lib/anomalyInbox');
 const { app } = require('@azure/functions');
-const { activeProjectForLead, enableShareIfNotCoordinator, isInteractiveProjectLead, isProjectCoordinator, withProjectContext } = require('../lib/projects');
+const {
+  activeProjectForLead, enableShareIfNotCoordinator, isInteractiveProjectLead, isProjectCoordinator,
+  withProjectContext, stripProjectContextFromHistory,
+} = require('../lib/projects');
 const { ensureProjectLeadHost, projectHandoverContext, projectLeadRunnerPayload } = require('../lib/projectCoordinator');
 const { resolveInteractiveTurnPolicy } = require('../lib/interactiveTurnPolicy');
 const {
   parseChatPreferenceEdits,
   applyChatPreferenceEdits,
+  resolveSessionModelPreference,
+  withSuperMasterEffectiveModel,
   resolveDirectChatReasoning,
 } = require('../lib/chatPreferences');
 const {
@@ -43,7 +48,6 @@ const {
   sessionGroup,
 } = require('../lib/protocol');
 const {
-  resolveSuperMasterEffectiveModel,
   superMasterRunnerPayload,
   advanceHostWatermark,
   runnerEpoch,
@@ -282,7 +286,7 @@ async function handleListSessions(request, context) {
       }
       sessions.push({ ...cur, ...computeRoomBusyMeta(cur, completedTurnIds, hostMap) });
     } else {
-      sessions.push(cur);
+      sessions.push(withSuperMasterEffectiveModel(cur, hostMap.get(cur.hostId)));
     }
   }
   return {
@@ -550,16 +554,11 @@ async function handleCreateSession(request) {
         }
       }
       const targetHostRec = hostMap.get(reusable.hostId) || hostRecord || null;
-      const modelRes = resolveSuperMasterEffectiveModel(reusable.preferredModel || '', targetHostRec);
       return {
         status: 200,
         headers: { 'Cache-Control': 'no-store' },
         jsonBody: {
-          session: {
-            ...reusable,
-            effectiveModel: modelRes.effectiveModel,
-            ...(modelRes.fallback ? { modelFallbackNotice: modelRes.reason } : { modelFallbackNotice: '' }),
-          },
+          session: withSuperMasterEffectiveModel(reusable, targetHostRec),
         },
       };
     }
@@ -679,7 +678,7 @@ async function handleCreateSession(request) {
   };
 }
 
-async function updateSessionChatPreferences(store, sessionId, member, body) {
+async function updateSessionChatPreferences(store, sessionId, member, body, hostMap) {
   if (Object.keys(body).length !== 1) {
     return { status: 400, jsonBody: { error: 'Update chatPreferences separately from other session settings.' } };
   }
@@ -708,7 +707,7 @@ async function updateSessionChatPreferences(store, sessionId, member, body) {
       error: 'Chat preferences changed. Reload the session before retrying.', code: 'CHAT_PREFERENCES_CONFLICT',
     } };
   }
-  return { status: 200, headers, jsonBody: { session } };
+  return { status: 200, headers, jsonBody: { session: withSuperMasterEffectiveModel(session, hostMap.get(session.hostId)) } };
 }
 
 async function handleUpdateSession(request) {
@@ -740,7 +739,7 @@ async function handleUpdateSession(request) {
     if (sessionId !== request.params.sessionId) {
       return { status: 400, jsonBody: { error: 'chatPreferences requires the exact sessionId.' } };
     }
-    return updateSessionChatPreferences(store, sessionId, member, body);
+    return updateSessionChatPreferences(store, sessionId, member, body, hostMap);
   }
 
   const patch = {};
@@ -850,12 +849,7 @@ async function handleUpdateSession(request) {
       }),
     };
   } else if (updated && updated.isSuperMaster) {
-    const modelRes = resolveSuperMasterEffectiveModel(updated.preferredModel || '', hostMap.get(updated.hostId) || null);
-    sessionOut = {
-      ...updated,
-      effectiveModel: modelRes.effectiveModel,
-      modelFallbackNotice: modelRes.fallback ? modelRes.reason : '',
-    };
+    sessionOut = withSuperMasterEffectiveModel(updated, hostMap.get(updated.hostId));
   }
   return {
     status: 200,
@@ -916,7 +910,11 @@ async function handleListMessages(request) {
         }
         return m;
       })
-    : rawMessages;
+    : rawMessages.map((message) => {
+        if (message.role !== 'user') return message;
+        const content = stripProjectContextFromHistory(message.content);
+        return content === message.content ? message : { ...message, content };
+      });
   let syncRequested = false;
   let liveSyncRequested = false;
   if (member && !before && !after && session.kind !== 'room' && !session.isSuperMaster && session.hostId) {
@@ -987,7 +985,10 @@ async function handleListMessages(request) {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
-      session: { ...responseSession, ...require('../lib/sessionQueue').queueSnapshot(responseSession) },
+      session: {
+        ...(member ? withSuperMasterEffectiveModel(responseSession, hostMap?.get(responseSession.hostId)) : responseSession),
+        ...require('../lib/sessionQueue').queueSnapshot(responseSession),
+      },
       ...(page || {}), messages, syncRequested, liveSyncRequested,
     },
   };
@@ -1119,7 +1120,7 @@ async function handleAppendMessage(request, {
     };
   }
 
-  const content = stripPageContextFromHistory(body.content);
+  const content = stripProjectContextFromHistory(stripPageContextFromHistory(body.content));
   const isWorkOrderExecution = !isRoom && session.workOrderId && session.workOrderRoomId;
   const steeredTurnIds = Array.isArray(body.steeredTurnIds)
     ? body.steeredTurnIds.map((id) => sanitizeId(id)).filter(Boolean).slice(0, 10)
@@ -2801,6 +2802,7 @@ async function submitDirectTurn({
     return { status: 409, jsonBody: { error: '原始消息不可用，无法安全重放。' } };
   }
   const isSuperMasterTurn = Boolean(session.isSuperMaster);
+  const model = resolveSessionModelPreference({ session, host: hostMap.get(session.hostId), bodyModel: body.model });
   const superMasterOrchestrateOnly = isSuperMasterTurn && options.superMasterOrchestrateOnly === true;
   const { isInteractiveHumanSession } = require('../lib/sessionQueue');
   const isDirectChatTurn = !usesRunnerLedger && session.kind !== 'room' && !session.dshSessionId && isInteractiveHumanSession(session);
@@ -2847,7 +2849,7 @@ async function submitDirectTurn({
     content: prompt,
     attachments,
     ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
-    ...(body.model ? { requestedModel: String(body.model).trim().slice(0, 80) } : {}),
+    ...(model.explicitModel ? { requestedModel: model.explicitModel } : {}),
     ...(executionMode ? { executionMode } : {}),
     ...(superMasterOrchestrateOnly ? { superMasterOrchestrateOnly: true } : {}),
   }, { insertOnly: Boolean(inputOutboxId) });
@@ -2861,18 +2863,15 @@ async function submitDirectTurn({
   }
 
   const turnPolicy = usesRunnerLedger ? await resolveInteractiveTurnPolicy({
-    store, member, session, host: hostMap.get(session.hostId), orchestrateOnly: superMasterOrchestrateOnly,
+    store, member, session, orchestrateOnly: superMasterOrchestrateOnly,
     projectLead: isProjectLeadTurn, history, turnOverrideEffort: rawSuperMasterTurnReasoningOverride,
     prompt, effectivePrompt, attachments, pageContext,
   }) : {};
   const { reasoning: superMasterReasoningRouting, systemPrompt: superMasterSystemPrompt,
-    localEditPolicy: superMasterLocalEditPolicy, capabilityPacks = [], reasoningEffort, reasoningEffortSource,
-    effectiveModel: effectiveSuperMasterModel, modelFallbackNotice: superMasterModelFallbackNotice } = turnPolicy;
+    localEditPolicy: superMasterLocalEditPolicy, capabilityPacks = [], reasoningEffort, reasoningEffortSource } = turnPolicy;
   const superMasterRestrictedEdit = isSuperMasterTurn
     && (superMasterLocalEditPolicy === 'orchestrate_only' || superMasterLocalEditPolicy === 'readonly');
   const effectiveExecutionMode = superMasterRestrictedEdit && executionMode !== 'no_tools' ? 'readonly' : executionMode;
-  const explicitTurnModel = body.model ? String(body.model).trim().slice(0, 80) : '';
-  const resolvedTurnModel = explicitTurnModel || (isSuperMasterTurn ? (effectiveSuperMasterModel || undefined) : undefined);
   const phase = isInteractiveSuperMasterSession(session) ? selectPhaseHandover(session, turnId) : null;
   const handoverPhase = phase?.base || phase?.brief ? phase : undefined;
   const handover = isSuperMasterTurn
@@ -2887,7 +2886,8 @@ async function submitDirectTurn({
       prompt: buildPromptWithPageContext([handover, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
       ...(pageContext ? { sourceMessageId: userMessage.messageId } : {}),
       attachments,
-      model: resolvedTurnModel,
+      model: model.effectiveModel || undefined,
+      ...(model.useHostDefaultModel ? { useHostDefaultModel: true } : {}),
       executionMode: effectiveExecutionMode,
       deliveryMode,
       ...(!isSuperMasterTurn && !session.workOrderId && !session.hidden && (!session.sessionRole || isProjectLeadTurn)
@@ -2962,7 +2962,7 @@ async function submitDirectTurn({
       || ['failed', 'unhealthy', 'unreachable', 'offline', 'error'].includes(currentHost?.health)) {
       const moved = await failoverSuperMasterHost(store, session, member, hostMap, nodeMap, {
         reason: 'dispatch_unreachable',
-        failedTurn: { envelope, userMessage, prompt: effectivePrompt, pageContext, explicitModel: explicitTurnModel },
+        failedTurn: { envelope, userMessage, prompt: effectivePrompt, pageContext, explicitModel: model.explicitModel },
       });
       if (moved.notice) systemMessages.push(moved.notice);
       if (moved.session.hostId !== session.hostId) {
@@ -2981,8 +2981,8 @@ async function submitDirectTurn({
       realtimeDispatched: Boolean(dispatch && dispatch.sent),
       ...(isSuperMasterTurn ? { session: await store.getSession(sessionId) } : {}),
       ...(systemMessages.length ? { systemMessages } : {}),
-      ...(isSuperMasterTurn && resolvedTurnModel ? { effectiveModel: resolvedTurnModel } : {}),
-      ...(superMasterModelFallbackNotice ? { modelFallbackNotice: superMasterModelFallbackNotice } : {}),
+      ...(isSuperMasterTurn && model.effectiveModel ? { effectiveModel: model.effectiveModel } : {}),
+      ...(model.reason ? { modelFallbackNotice: model.reason } : {}),
     },
   };
 }

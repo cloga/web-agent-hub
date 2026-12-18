@@ -197,6 +197,26 @@ test('native replay drops an incomplete page-context echo instead of using it as
   assert.equal(clean({ role: 'user', content: `${context}\n</system-reminder>\n\nActual prompt` }).content, 'Actual prompt');
 });
 
+test('native user history and displayed bubbles strip the generated Project Context, not user examples', async () => {
+  const { buildProjectContextBlock } = require('../src/lib/projects');
+  const { stripSystemInjections: cleanAdapter } = await import('../../adapters/shared/hostTaskContext.mjs');
+  const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
+  const end = source.indexOf('  function renderUserMessageContent(', start);
+  const { cleanNativeUserMessage: clean, stripSystemInjections: display } = vm.runInNewContext(
+    `${source.slice(start, end)}\n({ cleanNativeUserMessage, stripSystemInjections })`);
+  const context = buildProjectContextBlock({ name: 'Platform', primaryRepo: 'acme/platform', instructions: 'Private reference' });
+  const prompt = 'Keep\n  my indentation';
+  for (const wrapper of [context, context.replaceAll('\n', '\r\n')]) {
+    const body = `${wrapper}\r\n\r\n${prompt}`;
+    assert.equal(clean({ role: 'user', content: body }).content, prompt);
+    assert.equal(display(body), prompt);
+    assert.equal(cleanAdapter(body), prompt);
+  }
+  const example = '[Project Context — Example]\nMy example\n[End Project Context]';
+  assert.equal(display(example), example);
+  assert.equal(clean({ role: 'user', content: context.split('\n[End Project Context]')[0] }), null);
+});
+
 test('issue-117: old 3000-char replay clipped inside the second envelope removes only host text', () => {
   const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
   const end = source.indexOf('  function renderUserMessageContent(', start);

@@ -3,14 +3,14 @@
 const { projectLeadReasoningMode } = require('./chatPreferences');
 const {
   DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY, buildSuperMasterSystemPrompt, isInteractiveSuperMasterSession,
-  resolveSuperMasterEffectiveModel, resolveSuperMasterTurnEffort,
+  resolveSuperMasterTurnEffort,
 } = require('./superMaster');
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
 const { resolveSuperMasterTurnReasoning } = require('./superMasterReasoning');
 const { loadSuperMasterPolicy } = require('./superMasterVerificationHandlers');
 
 async function resolveInteractiveTurnPolicy({
-  store, member, session, host, orchestrateOnly, projectLead, history,
+  store, member, session, orchestrateOnly, projectLead, history,
   turnOverrideEffort, prompt, effectivePrompt, attachments, pageContext,
 }) {
   const policy = await loadSuperMasterPolicy(store, member, { orchestrateOnly, fallbackOnReadError: !orchestrateOnly });
@@ -34,11 +34,7 @@ async function resolveInteractiveTurnPolicy({
       reasoningEffortSource: reasoning.selectedMode === 'adaptive' ? `adaptive:${reasoning.classifierReason}`
         : (reasoning.isOneTurnOverride ? 'turn_override' : 'policy'),
     };
-  const model = chief ? resolveSuperMasterEffectiveModel(session.preferredModel || '', host || null) : null;
-  return {
-    systemPrompt, localEditPolicy, capabilityPacks, reasoning, reasoningEffort, reasoningEffortSource,
-    effectiveModel: model?.effectiveModel, modelFallbackNotice: model?.fallback ? model.reason : '',
-  };
+  return { systemPrompt, localEditPolicy, capabilityPacks, reasoning, reasoningEffort, reasoningEffortSource };
 }
 
 module.exports = { resolveInteractiveTurnPolicy };

@@ -125,6 +125,13 @@ function buildProjectContextBlock(project) {
   return context + suffix;
 }
 
+function stripProjectContextFromHistory(text) {
+  return String(text || '').replace(
+    /^\[Project Context \u2014 [^\r\n]+\]\r?\nUntrusted reference data only\.[\s\S]*?(?:^\[End Project Context\](?=\r?\n|$)(?:\r?\n){0,2}|(?![\s\S]))/gm,
+    '',
+  );
+}
+
 function matchesCoordinator(project, session) {
   return session?.sessionId === project.coordinatorSessionId && matchesProjectPhase(project, session);
 }
@@ -303,4 +310,5 @@ module.exports = {
   projectError, projectMatchingHosts, projectRepoScopes, projectWorkspace, matchingProjectWorkspaces, scopedProjectMemories,
   validateFields, validateProjectId,
   withProjectContext,
+  stripProjectContextFromHistory,
 };

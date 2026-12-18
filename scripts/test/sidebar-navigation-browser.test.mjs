@@ -673,18 +673,24 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     const inlineRollover = page.getByRole('button', { name: '开启新阶段', exact: true });
     await inlineRollover.waitFor();
     await capture('compact');
-    await inlineRollover.click();
+    const [openedHistory] = await Promise.all([
+      page.waitForResponse((response) => session?.sessionId !== 's_coord'
+        && new URL(response.url()).pathname === `/api/sessions/${session?.sessionId}/messages`),
+      inlineRollover.click(),
+    ]);
+    assert.equal(openedHistory.status(), 200);
     await page.waitForURL((url) => session?.sessionId !== 's_coord' && url.searchParams.get('session') === session?.sessionId);
     const successorId = session.sessionId;
+    const divider = page.locator('.context-reset-divider');
+    const previous = divider.getByRole('button', { name: '回看上一阶段', exact: true });
+    await previous.waitFor();
     await page.waitForLoadState('networkidle');
     const [reloadedHistory] = await Promise.all([
       page.waitForResponse((response) => new URL(response.url()).pathname === `/api/sessions/${successorId}/messages`),
       page.reload(),
     ]);
     assert.equal(reloadedHistory.status(), 200);
-    const divider = page.locator('.context-reset-divider');
     await divider.getByText('已开启新阶段并交接项目上下文。旧阶段仍可回看。').waitFor();
-    const previous = divider.getByRole('button', { name: '回看上一阶段', exact: true });
     await page.waitForLoadState('networkidle');
     await capture('reloaded-phase');
     await previous.click();

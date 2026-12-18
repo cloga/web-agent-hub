@@ -2056,7 +2056,7 @@ export function createCopilotRunner({
     const envHash = env
       ? createHash('sha256').update(JSON.stringify(Object.entries(env).sort())).digest('hex')
       : 'default';
-    const safeModel = normalizeModelId(ctx.model || defaultModel);
+    const safeModel = normalizeModelId(ctx.model || defaultModel || (ctx.useHostDefaultModel === true ? 'auto' : ''));
     const policyExecMode = isAsk ? 'readonly' : ctx.executionMode || (ctx.autoApprove ? 'autopilot' : 'hitl');
     const nativeModeManaged = !isAsk && !isolatedReport && !scoped && !ctx.externalSessionId;
     const superMasterMain = nativeModeManaged && ctx.isSuperMasterMain === true;

@@ -726,26 +726,46 @@ test('project ledger uses the coordinator and both repos without leaking unrelat
   assert.equal(result.jsonBody.counts.inFlight, 3);
 });
 
-test('Project Lead turns on Copilot CLI and DSH use saved reasoning unless explicitly overridden', async (t) => {
+test('Project Lead turns on Copilot CLI and DSH use saved model and reasoning unless explicitly overridden', async (t) => {
   const store = await fixture(t, ownerMembers);
   for (const hostId of ['dsh', 'copilot']) {
     const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, slug: hostId }))).jsonBody.project;
     const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId))).jsonBody;
     const reasoning = { mode: 'pinned', effort: 'high' };
+    const model = { mode: 'pinned', id: 'Provider/pinned' };
     const saved = await handleUpdateSession({
-      ...req('PATCH', 'owner', { chatPreferences: { reasoning: { expectedRevision: 0, value: reasoning } } }),
+      ...req('PATCH', 'owner', { chatPreferences: {
+        model: { expectedRevision: 0, value: model },
+        reasoning: { expectedRevision: 0, value: reasoning },
+      } }),
       params: { sessionId },
     });
     assert.equal(saved.status, 200);
     assert.deepEqual(saved.jsonBody.session.chatPreferences.reasoning, { revision: 1, value: reasoning });
+    let injected;
     for (const [override, expected] of [['low', 'low'], [undefined, 'high']]) {
       const turn = await handleSubmitTurn({ ...req('POST', 'owner', {
-        prompt: 'Review project status', ...(override ? { reasoningEffort: override } : {}),
+        prompt: 'Review project status', ...(override ? { reasoningEffort: override, model: 'Provider/once' } : {}),
       }), params: { sessionId } });
       assert.equal(turn.status, 202);
       const pending = (await store.listPendingTurns(hostId)).find((item) => item.envelope.turnId === turn.jsonBody.turnId);
       assert.equal(pending?.envelope.payload.reasoningEffort, expected, hostId);
+      assert.equal(pending?.envelope.payload.model, override ? 'Provider/once' : model.id, hostId);
+      assert.match(pending?.envelope.payload.prompt, /\[End Project Context\]\n\nReview project status$/);
+      injected = pending.envelope.payload.prompt;
     }
+    await store.appendMessage(sessionId, { role: 'user', content: injected });
+    const history = await handleListMessages({ ...req('GET', 'owner'), params: { sessionId } });
+    assert.ok(history.jsonBody.messages.every((message) => message.content === 'Review project status'));
+    const automatic = await handleUpdateSession({
+      ...req('PATCH', 'owner', { chatPreferences: { model: { expectedRevision: 1, value: { mode: 'automatic' } } } }),
+      params: { sessionId },
+    });
+    assert.equal(automatic.status, 200);
+    const turn = await handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'Use host default' }), params: { sessionId } });
+    assert.equal(turn.status, 202);
+    const pending = (await store.listPendingTurns(hostId)).find((item) => item.envelope.turnId === turn.jsonBody.turnId);
+    assert.equal(pending?.envelope.payload.model, undefined, hostId);
   }
 });
 
@@ -759,7 +779,10 @@ test('Project Lead steers durably with adaptive routing and only enabled Owner c
     const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, slug: `adaptive-${hostId}` }))).jsonBody.project;
     const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId))).jsonBody;
     const patch = await handleUpdateSession({
-      ...req('PATCH', 'owner', { chatPreferences: { reasoning: { expectedRevision: 0, value: { mode: 'adaptive' } } } }),
+      ...req('PATCH', 'owner', { chatPreferences: {
+        model: { expectedRevision: 0, value: { mode: 'pinned', id: 'Provider/project-model' } },
+        reasoning: { expectedRevision: 0, value: { mode: 'adaptive' } },
+      } }),
       params: { sessionId },
     });
     assert.equal(patch.status, 200);
@@ -768,6 +791,7 @@ test('Project Lead steers durably with adaptive routing and only enabled Owner c
     assert.equal(base.status, 202);
     const baseCommand = (await store.getPendingTurn(hostId, base.jsonBody.turnId)).envelope;
     assert.equal(baseCommand.payload.restartReplayEligible, true);
+    assert.equal(baseCommand.payload.model, 'Provider/project-model');
     const send = () => handleSubmitTurn({
       ...req('POST', 'owner', { prompt: 'Review project status', deliveryMode: 'steer', clientItemId: 'steer-retry' }),
       params: { sessionId },
@@ -779,6 +803,7 @@ test('Project Lead steers durably with adaptive routing and only enabled Owner c
     assert.equal(second.jsonBody.turnId, first.jsonBody.turnId);
     const command = (await store.listPendingTurns(hostId)).find((item) => item.envelope.turnId === first.jsonBody.turnId).envelope;
     assert.equal(command.payload.deliveryMode, 'steer');
+    assert.equal(command.payload.model, 'Provider/project-model');
     assert.match(command.payload.reasoningEffortSource, /^adaptive:/);
     assert.deepEqual(command.payload.capabilityPacks.map((pack) => pack.repo), ['cloga/agent-practices']);
     assert.equal(command.payload.sessionRole, PROJECT_COORDINATOR_ROLE);

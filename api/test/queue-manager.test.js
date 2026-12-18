@@ -139,7 +139,7 @@ test('real enqueue helper retains composer on failure and never clears another s
   const session = { sessionId: 'a', hostId: 'host-a', workspaceId: 'repo-a' };
   const once = { hostId: session.hostId, workspaceId: session.workspaceId, effort: 'auto' };
   const composerReasoningOverrides = new Map([[session.sessionId, once]]);
-  const context = actualFunctions(['getComposerReasoningOverride', 'clearComposerReasoningOverride', 'enqueueComposerDraft'], {
+  const context = actualFunctions(['composerModelOverride', 'getComposerReasoningOverride', 'clearComposerReasoningOverride', 'enqueueComposerDraft'], {
     state, els, getActiveSession: () => session, isReadonlyWatchSession: () => false,
     canEditComposerReasoning: () => true, composerReasoningOverrides, renderSuperMasterReasoningPicker() {},
     snapshotPageContext: () => ({ path: '/at-enqueue' }),
@@ -479,7 +479,7 @@ test('real dispatchTurn protects destination session on success and rollback aft
     promptInput: { value: '' },
     chatTitle: { textContent: '新对话' },
   };
-  const context = actualFunctions(['getComposerReasoningOverride', 'dispatchTurn'], {
+  const context = actualFunctions(['composerModelOverride', 'getComposerReasoningOverride', 'dispatchTurn'], {
     state,
     els,
     canEditComposerReasoning: () => false,
