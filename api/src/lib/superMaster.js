@@ -13,8 +13,6 @@ const {
 
 const SUPER_MASTER_COMPACT_MESSAGES = 40;
 const SUPER_MASTER_COMPACT_BYTES = 80 * 1024;
-const NATIVE_CONTEXT_MAX_MESSAGES = 1000;
-const NATIVE_CONTEXT_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_RUNNER_EPOCH = 2147483647;
 const NATIVE_CONTEXT_BOOTSTRAP_GRACE_MS = 120_000;
 const VERIFIER_COOLDOWN_MS = 10 * 60_000;
@@ -132,10 +130,9 @@ function buildCompactCheckpoint({ session, messages, activeWorkOrders = [] }) {
 }
 
 function contextPressure(session, messages, { nativeContext = false } = {}) {
-  const maxMessages = nativeContext ? NATIVE_CONTEXT_MAX_MESSAGES : SUPER_MASTER_COMPACT_MESSAGES;
-  const maxBytes = nativeContext ? NATIVE_CONTEXT_MAX_BYTES : SUPER_MASTER_COMPACT_BYTES;
-  if ((Number(session.contextMessages) || 0) - (Number(session.lastCompactedContextMessages) || 0) >= maxMessages
-    || (Number(session.contextBytes) || 0) - (Number(session.lastCompactedContextBytes) || 0) >= maxBytes) return true;
+  if (nativeContext) return false;
+  if ((Number(session.contextMessages) || 0) - (Number(session.lastCompactedContextMessages) || 0) >= SUPER_MASTER_COMPACT_MESSAGES
+    || (Number(session.contextBytes) || 0) - (Number(session.lastCompactedContextBytes) || 0) >= SUPER_MASTER_COMPACT_BYTES) return true;
   const index = messages.findIndex((m) => m.messageId === session.lastCompactedMsgId);
   const fresh = index >= 0 ? messages.slice(index + 1)
     : messages.filter((m) => !session.lastCompactedSeq || m.seq > session.lastCompactedSeq);
@@ -147,7 +144,7 @@ function contextPressure(session, messages, { nativeContext = false } = {}) {
     bytes += Buffer.byteLength(text);
     if (message.role === 'user' || message.role === 'assistant') count += 1;
   }
-  return count >= maxMessages || bytes >= maxBytes;
+  return count >= SUPER_MASTER_COMPACT_MESSAGES || bytes >= SUPER_MASTER_COMPACT_BYTES;
 }
 
 function isSuperMasterHostCapable(host, { requireConfirmedSdk = false } = {}) {

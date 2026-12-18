@@ -327,6 +327,7 @@ test('runner native context resumes after restart and fences older queued envelo
   let journalReads = 0;
   let compactionStartedAt;
   let resumeSendCount;
+  const warnings = [];
   class Client {
     async start() {}
     async stop() {}
@@ -355,7 +356,9 @@ test('runner native context resumes after restart and fences older queued envelo
               if (metadataReads === 2) return { contextInfo: { compactionThreshold: 0, promptTokenLimit: 100_000 } };
             }
             return { contextInfo: outcome === 'unknown' ? null : {
-              compactionThreshold: outcome === 'ignored-config' ? 80_000 : 81_000,
+              compactionThreshold: {
+                'ignored-config': 80_000, 'rounded-low': 80_640, 'rounded-high': 81_380, 'nearer-default': 80_499,
+              }[outcome] ?? 81_000,
               promptTokenLimit: 100_000,
             } };
           } },
@@ -407,7 +410,14 @@ test('runner native context resumes after restart and fences older queued envelo
           if (outcome === 'resume-converges') assert.ok(Date.now() >= compactionStartedAt + 3000);
           sent++;
           assert.equal(attachments[0].displayName, 'evidence.txt');
-          if (outcome === 'compaction-failed') this.emit({ type: 'session.compaction_complete', data: { success: false } });
+          if (outcome === 'compaction-progress' || outcome === 'compaction-failed') {
+            this.emit({ type: 'session.compaction_complete', agentId: 'child', data: { success: false } });
+            this.emit({ type: 'session.compaction_complete', checkpoint: true, data: { success: false } });
+            this.emit({ type: 'session.compaction_start', data: { compactionAttemptId: 'progress' } });
+            this.emit({ type: 'session.compaction_complete', data: {
+              compactionAttemptId: 'progress', success: outcome === 'compaction-progress',
+            } });
+          }
           if (['compaction-pending', 'closeout-converges', 'anonymous-completion', 'anonymous-stale'].includes(outcome)) {
             compactionStartedAt = Date.now();
           }
@@ -424,6 +434,7 @@ test('runner native context resumes after restart and fences older queued envelo
   }
   const makeRunner = () => createCopilotRunner({
     engine: 'sdk', copilotBin: 'runtime-for-sdk-test', sessionMapPath,
+    logger: { ...console, warn: (...args) => warnings.push(args.join(' ')) },
     sdkLoader: async () => {
       if (outcome === 'unavailable') throw new Error('SDK unavailable');
       return { CopilotClient: Client };
@@ -469,6 +480,34 @@ test('runner native context resumes after restart and fences older queued envelo
   });
   assert.equal(initialized, 1);
   assert.equal(sent, 8);
+
+  await t.test('verifies rounded thresholds without accepting the disabled default', async () => {
+    for (outcome of ['rounded-low', 'rounded-high']) {
+      const input = { ...resumed, sessionId: outcome };
+      assert.equal((await makeRunner().runTurn(input)).nativeContext, true);
+      assert.equal((await makeRunner().runTurn({ ...turn, sessionId: outcome })).nativeContext, true);
+    }
+    outcome = 'nearer-default';
+    const input = { ...resumed, sessionId: outcome };
+    assert.equal((await makeRunner().runTurn(input)).nativeContext, undefined);
+    await assert.rejects(makeRunner().runTurn(input), /needs a context checkpoint/);
+    assert.ok(warnings.some((warning) => /threshold_mismatch.*observed=80000.*expected=81000.*promptTokenLimit=100000/.test(warning)));
+  });
+  await t.test('relays only live primary SDK compaction progress and outcome', async () => {
+    for (outcome of ['compaction-progress', 'compaction-failed']) {
+      const progress = [];
+      const result = await makeRunner().runTurn({
+        ...resumed, sessionId: `relay-${outcome}`,
+        onTool: (text) => progress.push(text), onActivity: () => progress.push('activity'),
+      });
+      const started = '正在原生压缩上下文…';
+      const completed = outcome === 'compaction-progress' ? '原生上下文压缩完成，继续处理…' : '原生上下文压缩异常，将重建会话检查点…';
+      assert.deepEqual(progress.filter((text) => text.includes('原生')), [started, completed]);
+      const startIndex = progress.indexOf(started);
+      assert.deepEqual(progress.slice(startIndex - 1, startIndex + 3), ['activity', started, 'activity', completed]);
+      assert.equal(result.nativeContext, outcome === 'compaction-progress' ? true : undefined);
+    }
+  });
 
   const now = Date.now();
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });

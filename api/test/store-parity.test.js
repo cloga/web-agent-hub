@@ -706,7 +706,9 @@ for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
     }, { times: 1 });
     await assert.rejects(wake(() => assert.fail('the interrupted wake is already pending')), /lost its runner lease/);
     await store.upsertHost({ hostId: 'a', busy: false, activeTurnsCount: 0, queuedTurnsCount: 0 });
-    assert.equal((await checkpoint()).status, 201);
+    const compacted = await checkpoint();
+    assert.equal(compacted.status, 201);
+    assert.deepEqual((await store.getMessage('sm', compacted.message.messageId)).compactMeta, { runnerEpoch: 2, reason: 'manual' });
     assert.equal(await store.getPendingTurn('a', pending.turnId), null);
     assert.deepEqual(await store.listQueueOutboxes('sm'), []);
     assert.equal((await store.getWorkOrder('sm', 'wake')).followupHook.wakeAttempts, 0);

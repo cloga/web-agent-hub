@@ -350,7 +350,9 @@ function serviceFor(store, overrides = {}) {
       if (!canMemberAccessSession(member, session, nodeMap.get(hostId) || null, nodeMap)) return null;
       const pending = await checkpointPendingWakes(store, session, member, nodeMap, retireTurnId);
       if (!pending) return null;
-      const transition = await runnerTransitionPatch(store, session, session, member, nodeMap, history.messages, { pending });
+      const transition = await runnerTransitionPatch(store, session, session, member, nodeMap, history.messages, {
+        reason: 'native_checkpoint_recovery', pending,
+      });
       return session.superMasterLease.expiresAt > Date.now() ? { transition, pending } : null;
     },
     prepareNativeWakeReplay: async (session, member, source, wake, turnId) => {

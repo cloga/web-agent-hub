@@ -3010,8 +3010,8 @@ export function createCopilotRunner({
       };
       const verifyNativeContext = async ({ verifyThreshold = false } = {}) => {
         const stage = verifyThreshold ? 'closeout' : 'resume';
-        const reject = (reason) => {
-          if (!ctx.signal?.aborted) logger.warn(`[copilot-worker] Native context ${stage} unverified: ${reason}.`);
+        const reject = (reason, detail = '') => {
+          if (!ctx.signal?.aborted) logger.warn(`[copilot-worker] Native context ${stage} unverified: ${reason}${detail}.`);
           return reason;
         };
         if (typeof session.rpc?.eventLog?.read !== 'function') return reject('journal_unsupported');
@@ -3043,7 +3043,13 @@ export function createCopilotRunner({
               reason = 'threshold_unverified';
               if (Number.isFinite(promptTokenLimit) && promptTokenLimit > 0
                 && Number.isFinite(compactionThreshold) && compactionThreshold > 0) {
-                if (Math.abs(compactionThreshold - promptTokenLimit * nativeCompactionRatio) > 1) return reject('threshold_mismatch');
+                const expected = promptTokenLimit * nativeCompactionRatio;
+                // Allow block rounding without getting halfway from 81% to the disabled 80% default.
+                const tolerance = promptTokenLimit * 0.004;
+                if (Math.abs(compactionThreshold - expected) > tolerance) {
+                  return reject('threshold_mismatch',
+                    ` (observed=${compactionThreshold}, expected=${expected}, promptTokenLimit=${promptTokenLimit}, tolerance=${tolerance})`);
+                }
                 thresholdVerified = true;
               }
             } catch {
@@ -3100,10 +3106,16 @@ export function createCopilotRunner({
               askLifecycle.terminal('cancelled');
               confirmAskAbort();
             }
-            if (evType === 'session.compaction_start') pendingCompactions.set(evData.compactionAttemptId || '', ev);
-            if (evType === 'session.compaction_complete') {
+            if (evType === 'session.compaction_start') {
+              pendingCompactions.set(evData.compactionAttemptId || '', ev);
+              activity.touch();
+              ctx.onTool?.('正在原生压缩上下文…');
+            } else if (evType === 'session.compaction_complete') {
               pendingCompactions.delete(evData.compactionAttemptId || '');
-              if (evData.success !== true) nativeCompactionFailed = true;
+              const success = evData.success === true;
+              if (!success) nativeCompactionFailed = true;
+              activity.touch();
+              ctx.onTool?.(success ? '原生上下文压缩完成，继续处理…' : '原生上下文压缩异常，将重建会话检查点…');
             }
           }
           if (evType === 'tool.execution_start' && !ev?.checkpoint) {
