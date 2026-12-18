@@ -8,35 +8,62 @@ const timeline = fs.readFileSync(new URL('../../web/live-stream-timeline.js', im
 
 test('the Project Lead composer consumes a grant once and never into another session', () => {
   const projects = fs.readFileSync(new URL('../../web/projects.js', import.meta.url), 'utf8');
-  const chip = { hidden: true };
-  const checkbox = { checked: false };
-  const text = {};
-  const context = vm.createContext({ chip, checkbox, text, label: () => 'This turn only' });
+  const button = () => Object.assign(new EventTarget(), {
+    hidden: true,
+    setAttribute(name, value) { this[name] = value; },
+    querySelector() { return {}; },
+    click() { this.dispatchEvent(new Event('click')); },
+  });
+  const item = button();
+  const chip = button();
+  const context = vm.createContext({ label: () => 'This turn only' });
   const start = projects.indexOf('  function createLocalEditOverride(');
   assert.ok(start >= 0);
   vm.runInContext(projects.slice(start, projects.indexOf('\n  function ', start + 3)), context);
-  const control = context.createLocalEditOverride(chip, checkbox, text);
+  const control = context.createLocalEditOverride(item, chip);
   const lead = { sessionId: 'lead', memberId: 'owner', sessionRole: 'project_coordinator' };
   const project = { ownerMemberId: 'owner' };
+  const assertControls = (eligible, enabled) => {
+    assert.equal(item.hidden, !eligible);
+    assert.equal(item['aria-checked'], String(enabled));
+    assert.equal(chip.hidden, !enabled);
+  };
   control.render(lead, project);
-  assert.equal(chip.hidden, false);
-  assert.equal(checkbox.checked, false);
-  checkbox.checked = true;
+  assertControls(true, false);
+  item.click();
+  assertControls(true, true);
+  chip.click();
+  assertControls(true, false);
+  item.click();
+  item.click();
+  assertControls(true, false);
+  item.click();
   control.render(lead, project);
   assert.equal(control.take('other-session'), false);
+  assertControls(true, true);
   assert.equal(control.take('lead'), true);
-  assert.equal(checkbox.checked, false);
+  assertControls(true, false);
   assert.equal(control.take('lead'), false);
 
-  checkbox.checked = true;
-  control.render(lead, { ...project, leadLocalEditPolicy: 'allow_local_edit' });
-  assert.equal(chip.hidden, true);
+  item.click();
+  control.render({ ...lead, sessionId: 'other-lead' }, project);
+  assertControls(true, false);
+  control.render(lead, project);
   assert.equal(control.take('lead'), false);
-  for (const session of [{ ...lead, isSuperMaster: true }, { ...lead, scopeKind: 'fleet_ops' },
-    { ...lead, memberId: 'guest' }]) {
-    control.render(session, project);
-    assert.equal(chip.hidden, true);
+  const ineligible = [{ ...lead, isSuperMaster: true }, { ...lead, scopeKind: 'fleet_ops' },
+    { ...lead, memberId: 'guest' }, { ...lead, rolloverTargetId: 'successor' }, { ...lead, sessionRole: 'standard' }];
+  for (const session of [...ineligible, null]) {
+    control.render(lead, project);
+    item.click();
+    control.render(session, session ? project : null);
+    item.click();
+    assertControls(false, false);
   }
+  control.render(lead, project);
+  item.click();
+  control.render(lead, { ...project, leadLocalEditPolicy: 'allow_local_edit' });
+  assertControls(false, false);
+  assert.equal(control.take('lead'), false);
 });
 
 test('sidebar section order excludes Favorites and mounts Projects before Machines', () => {

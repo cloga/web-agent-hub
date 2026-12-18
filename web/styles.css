@@ -5853,23 +5853,27 @@ button.queue-item-quote:hover {
   box-shadow: var(--shadow);
 }
 
-.composer-local-edit:not([hidden]) {
+.composer-local-edit-pill:not([hidden]) {
   display: inline-flex;
   align-items: center;
   align-self: flex-start;
-  gap: 8px;
-  min-height: 36px;
+  gap: 6px;
+  min-height: 32px;
   max-width: 100%;
-  padding: 0 8px;
-  border: 1px solid var(--border);
+  padding: 4px 10px;
   border-radius: 999px;
-  font-size: 0.8125rem;
-  cursor: pointer;
+  background: var(--surface-muted);
+  color: var(--text);
+  font-size: 0.75rem;
+  text-align: start;
 }
 
-.composer-local-edit input {
-  margin: 0;
-  accent-color: var(--accent);
+.composer-local-edit-pill:hover {
+  background: color-mix(in srgb, var(--text) 10%, var(--surface-muted));
+}
+
+.composer-local-edit-pill svg {
+  flex: none;
 }
 
 .composer-toolbar {
@@ -6013,6 +6017,10 @@ button.queue-item-quote:hover {
   color: var(--text);
   font: 600 0.8125rem/1.25 var(--font-sans);
   text-align: left;
+}
+
+.composer-menu-option[hidden] {
+  display: none;
 }
 
 .composer-menu-option:is(:hover, :focus-visible) {
