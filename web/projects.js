@@ -139,11 +139,13 @@
       const row = node('div', '', 'project-list-row');
       const item = node('button', '', 'project-list-item');
       item.type = 'button';
+      const text = node('span', '', 'project-row-text');
       const name = node('span', project.name, 'project-row-name');
       name.title = project.name;
       const repo = node('small', `${displayRepo(project.primaryRepo)}${project.archived ? ` · ${label('archived')}` : ''}`, 'project-row-repo');
       repo.title = project.primaryRepo;
-      item.append(name, repo);
+      text.append(name, repo);
+      item.append(current.createProjectIcon(), text);
       if (current.active?.projectId === project.projectId) item.setAttribute('aria-current', 'true');
       item.disabled = current.launch?.projectId === project.projectId;
       item.addEventListener('click', () => void launchProject(current, project));
