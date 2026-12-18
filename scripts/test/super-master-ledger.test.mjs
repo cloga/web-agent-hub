@@ -15,6 +15,35 @@ function load(context, ...names) {
   }
 }
 
+test('inline native rollover shares the request lock and routes failures to the conversation', async () => {
+  const active = { sessionId: 'sm', isSuperMaster: true };
+  const requests = [];
+  const previews = [];
+  const button = {};
+  const policyError = { classList: { add() {}, remove: () => assert.fail('hidden policy error was used') } };
+  let reject;
+  const context = vm.createContext({
+    inlineSuperMasterRolloverPending: false,
+    els: { messages: { querySelector: () => button }, smRolloverBtn: {}, smPolicyError: policyError },
+    getActiveSession: () => active, isWritableSuperMasterSession: () => true,
+    api: (url, options) => {
+      requests.push([url, JSON.parse(options.body)]);
+      return new Promise((_resolve, fail) => { reject = fail; });
+    },
+    formatSyncNetworkError: (error) => error.message,
+    showTurnRailPreview: (_title, text, _duration, { tone }) => previews.push([text, tone]),
+  });
+  load(context, 'syncInlineSuperMasterRolloverButton', 'rolloverSuperMasterSession');
+  const request = context.rolloverSuperMasterSession({ inline: true });
+  await context.rolloverSuperMasterSession({ compact: true });
+  assert.equal(button.disabled, true);
+  assert.deepEqual(requests, [['/api/super-master/session/rollover', { sessionId: 'sm' }]]);
+  reject(Object.assign(new Error('Current turn is active'), { status: 409 }));
+  await request;
+  assert.deepEqual(previews, [['Current turn is active', 'error']]);
+  assert.equal(button.disabled, false);
+});
+
 test('dispatch reply summaries retain latest state, executor and ID even for long titles', () => {
   const c = vm.createContext({
     state: {}, stripSystemInjections: (v) => v,

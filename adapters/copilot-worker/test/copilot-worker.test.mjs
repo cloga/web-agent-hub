@@ -410,13 +410,21 @@ test('runner native context resumes after restart and fences older queued envelo
           if (outcome === 'resume-converges') assert.ok(Date.now() >= compactionStartedAt + 3000);
           sent++;
           assert.equal(attachments[0].displayName, 'evidence.txt');
-          if (outcome === 'compaction-progress' || outcome === 'compaction-failed') {
-            this.emit({ type: 'session.compaction_complete', agentId: 'child', data: { success: false } });
-            this.emit({ type: 'session.compaction_complete', checkpoint: true, data: { success: false } });
+          if (['compaction-progress', 'compaction-failed', 'compaction-summary'].includes(outcome)) {
+            this.emit({ type: 'session.compaction_complete', agentId: 'child', data: { success: true } });
+            this.emit({ type: 'session.compaction_complete', checkpoint: true, data: { success: true } });
             this.emit({ type: 'session.compaction_start', data: { compactionAttemptId: 'progress' } });
             this.emit({ type: 'session.compaction_complete', data: {
-              compactionAttemptId: 'progress', success: outcome === 'compaction-progress',
+              compactionAttemptId: 'progress', success: outcome !== 'compaction-failed',
             } });
+          }
+          if (outcome === 'compaction-summary') {
+            this.emit({ type: 'session.compaction_complete', data: { success: true, preCompactionTokens: 2000, messagesRemoved: 12 } });
+            this.emit({ type: 'session.compaction_complete', data: {
+              success: true, preCompactionTokens: 120000, postCompactionTokens: 38000, tokensRemoved: '82000',
+              messagesRemoved: 1.5, compactionSummary: 'private SDK text',
+            } });
+            this.emit({ type: 'session.compaction_complete', data: { success: false, error: 'private error text' } });
           }
           if (['compaction-pending', 'closeout-converges', 'anonymous-completion', 'anonymous-stale'].includes(outcome)) {
             compactionStartedAt = Date.now();
@@ -448,7 +456,9 @@ test('runner native context resumes after restart and fences older queued envelo
   assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
   assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
   outcome = 'transient';
-  assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
+  const resumedWithoutTurnCompaction = await makeRunner().runTurn(turn);
+  assert.equal(resumedWithoutTurnCompaction.nativeContext, true);
+  assert.equal(resumedWithoutTurnCompaction.nativeCompaction, undefined);
   outcome = 'ok';
   assert.equal((await makeRunner().runTurn(turn)).nativeContext, true);
   outcome = 'disconnect';
@@ -506,7 +516,14 @@ test('runner native context resumes after restart and fences older queued envelo
       const startIndex = progress.indexOf(started);
       assert.deepEqual(progress.slice(startIndex - 1, startIndex + 3), ['activity', started, 'activity', completed]);
       assert.equal(result.nativeContext, outcome === 'compaction-progress' ? true : undefined);
+      assert.deepEqual(result.nativeCompaction, outcome === 'compaction-progress' ? { count: 1 } : { failedCount: 1 });
     }
+  });
+  await t.test('summarizes only live completions and the latest successful event measurements', async () => {
+    outcome = 'compaction-summary';
+    const result = await makeRunner().runTurn({ ...turn, sessionId: outcome });
+    assert.deepEqual(result.nativeCompaction, { count: 3, failedCount: 1, preCompactionTokens: 120000, postCompactionTokens: 38000 });
+    assert.equal(result.nativeContext, undefined, 'a real failure still requires the existing checkpoint fallback');
   });
 
   const now = Date.now();
@@ -525,7 +542,9 @@ test('runner native context resumes after restart and fences older queued envelo
   await t.test('closeout attests a journal completion after three seconds', async () => {
     outcome = 'closeout-converges';
     journalReads = 0;
-    assert.equal((await runWithClock(4000)).nativeContext, true);
+    const journalOnly = await runWithClock(4000);
+    assert.equal(journalOnly.nativeContext, true);
+    assert.equal(journalOnly.nativeCompaction, undefined);
     outcome = 'ok';
     assert.equal((await makeRunner().runTurn({ ...turn, sessionId: 'closeout-converges' })).nativeContext, true);
   });

@@ -7,6 +7,7 @@ const { sanitizePageContext, buildPromptWithPageContext } = require('./pageConte
 const { sendToGroup } = require('./webPubSub');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { pendingTurnDigest } = require('./store');
+const { normalizeNativeCompaction, NATIVE_COMPACTION_REASON } = require('./storeShared');
 const {
   buildCompactCheckpoint, contextPressure, runnerEpoch, MAX_RUNNER_EPOCH,
   isOrdinarySuperMaster, isInteractiveSuperMasterSession, hasSuperMasterPhaseQueueWork, isNativeContextBootstrap,
@@ -22,8 +23,6 @@ const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { createWorkOrderInboxProjector, isActiveWorkOrder, normalizeContextualOrder } = require('./workOrderInbox');
 const { isVisibleWorkOrderOwner, canAccessWorkOrder } = require('./workOrderVisibility');
 const { roomSweepSignal, roomSweepRemainingMs, withRoomSweepCleanup } = require('./roomSweepDeadline');
-
-const PHASE_MESSAGE_THRESHOLD = 200;
 
 async function withSuperMasterLease(store, sessionId, action, { waitMs = 0, preparationOwner } = {}) {
   const token = crypto.randomBytes(12).toString('hex');
@@ -84,10 +83,10 @@ async function loadSuperMasterActiveWorkOrders(store, member, nodeMap) {
   return createWorkOrderInboxProjector(lists.flat(), { includeBrief: false }).projectAll().filter(isActiveWorkOrder);
 }
 
-async function postSuperMasterNotice(store, session, content, metadata = {}) {
+async function postSuperMasterNotice(store, session, content, metadata = {}, { insertOnly = false } = {}) {
   const message = await store.appendMessage(session.sessionId, {
     role: 'system', content, senderType: 'system', senderName: '系统提示', ...metadata,
-  });
+  }, { insertOnly });
   const delivery = await sendToGroup({
     group: sessionGroup(session.sessionId),
     message: buildEnvelope('session.message', { message }, { sessionId: session.sessionId }),
@@ -96,6 +95,29 @@ async function postSuperMasterNotice(store, session, content, metadata = {}) {
     console.warn('[super-master] Notice persisted; realtime delivery unavailable', delivery.status || delivery.error);
   }
   return message;
+}
+
+async function postNativeCompactionNotice(store, session, reply, rawStats) {
+  if (!isInteractiveSuperMasterSession(session) || reply.role !== 'assistant' || reply.hidden
+    || typeof reply.turnId !== 'string' || !reply.turnId) return;
+  const stats = normalizeNativeCompaction(rawStats);
+  if (!stats) return;
+  const messageId = `m_native_compact_${crypto.createHash('sha256').update(reply.turnId).digest('hex')}`;
+  try {
+    if (await store.getMessage(session.sessionId, messageId)) return;
+    let content = 'Copilot 已原生压缩上下文';
+    if (stats.count > 1) content += ` ×${stats.count}`;
+    if (stats.preCompactionTokens && stats.postCompactionTokens) {
+      content += ` · ${stats.preCompactionTokens.toLocaleString('en-US')} → ${stats.postCompactionTokens.toLocaleString('en-US')} tokens`;
+    } else if (stats.tokensRemoved) {
+      content += ` · 减少 ${stats.tokensRemoved.toLocaleString('en-US')} tokens`;
+    }
+    await postSuperMasterNotice(store, session, content, {
+      messageId, compactMeta: { runnerEpoch: runnerEpoch(session), reason: NATIVE_COMPACTION_REASON, native: true, ...stats },
+    }, { insertOnly: true });
+  } catch (error) {
+    console.warn('[super-master] Could not persist native compaction notice:', session.sessionId, error.message);
+  }
 }
 
 async function runnerTransitionPatch(store, session, target, member, nodeMap, messages, { reason, activeWorkOrders, pending = [] }) {
@@ -322,12 +344,12 @@ function archivedSuperMasterResponse(session) {
   } };
 }
 
-async function rolloverSuperMaster(store, session, member, nodeMap, hostMap, { automatic = false } = {}) {
+async function rolloverSuperMaster(store, session, member, nodeMap, hostMap) {
   const authorized = (next) => isPrimaryPhase(next) && next.memberId === member.memberId
     && next.previousSessionId === session.sessionId
     && canMemberAccessSession(member, next, nodeMap.get(next.hostId) || null, nodeMap);
   const forbidden = { status: 403, jsonBody: { error: 'Forbidden successor session.' } };
-  const deferred = () => automatic ? { session } : { status: 409, jsonBody: {
+  const deferred = { status: 409, jsonBody: {
     error: '当前还有执行中或待处理的指令，请处理后再开启新阶段。', code: 'SUPER_MASTER_TURN_ACTIVE',
   } };
   const successorId = session.nextSessionId || session.rolloverTargetId;
@@ -336,21 +358,19 @@ async function rolloverSuperMaster(store, session, member, nodeMap, hostMap, { a
     const successor = await store.getSession(successorId);
     if (successor && !authorized(successor)) return forbidden;
     if (session.archivedAt) {
-      if (automatic || !successor || successor.archivedAt || successor.rolloverTargetId) return archivedSuperMasterResponse(session);
+      if (!successor || successor.archivedAt || successor.rolloverTargetId) return archivedSuperMasterResponse(session);
       return { status: 200, jsonBody: { session: successor, previousSession: session } };
     }
     if (session.rolloverForce) return archivedSuperMasterResponse(session);
   } else {
     if (session.archivedAt) return archivedSuperMasterResponse(session);
-    if (automatic && Number.isInteger(session.messageCount) && session.messageCount < PHASE_MESSAGE_THRESHOLD) return { session };
     if (hasSuperMasterPhaseQueueWork(session)
       || (hostMap.get(session.hostId)?.workspaceTree || []).some((ws) => (ws.sessions || [])
         .some((s) => s.busy && [session.dshSessionId, session.sessionId].includes(s.sessionId)))
       || (await store.listPendingTurns(session.hostId, { limit: 1, sessionId: session.sessionId, metadataOnly: true })).length) {
-      return deferred();
+      return deferred;
     }
     const page = await store.listMessagePage(session.sessionId, { limit: 80 });
-    if (automatic && page.totalCount < PHASE_MESSAGE_THRESHOLD) return { session };
     const activeWorkOrders = await loadSuperMasterActiveWorkOrders(store, member, nodeMap);
     snapshot = buildPhaseSnapshot({ session, messages: page.messages, activeWorkOrders });
   }
@@ -358,16 +378,14 @@ async function rolloverSuperMaster(store, session, member, nodeMap, hostMap, { a
     handoverRecentOffset: snapshot?.recentOffset,
     leaseToken: session.superMasterLease?.token,
   });
-  if (!result) return deferred();
+  if (!result) return deferred;
   if (!authorized(result.session)) return forbidden;
   void dispatchHandoverBrief(store, result.session).catch((error) => {
     console.warn('[super-master] Could not dispatch phase handover brief:', error.message);
   });
   return { status: 201, jsonBody: {
     ...result,
-    notice: automatic
-      ? `旧阶段已达到 ${PHASE_MESSAGE_THRESHOLD} 条消息上限，已自动归档并开启新阶段，携带近期摘要与待办；旧阶段仍可回看。`
-      : '已开启新阶段，携带近期摘要与待办；旧阶段仍可回看。',
+    notice: '已开启新阶段，携带近期摘要与待办；旧阶段仍可回看。',
   } };
 }
 
@@ -856,7 +874,7 @@ async function recordSuperMasterDelivery(store, session, userMessage, turnId, de
 }
 
 module.exports = {
-  withSuperMasterLease, loadSuperMasterActiveWorkOrders, postSuperMasterNotice,
+  withSuperMasterLease, loadSuperMasterActiveWorkOrders, postSuperMasterNotice, postNativeCompactionNotice,
   switchSuperMasterHost, eligibleSuperMasterHosts, failoverSuperMasterHost,
   archivedSuperMasterResponse, rolloverSuperMaster, resetSuperMaster, sanitizeCarriedQueueTurns, compactSuperMaster,
   checkpointPendingWakes, checkpointRetirement, retireCheckpointWakes,

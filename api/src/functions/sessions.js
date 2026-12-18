@@ -58,7 +58,7 @@ const {
 const {
   withSuperMasterLease, switchSuperMasterHost, eligibleSuperMasterHosts, failoverSuperMasterHost,
   archivedSuperMasterResponse, rolloverSuperMaster, resetSuperMaster, compactSuperMaster, prepareSuperMasterHandover,
-  recordSuperMasterDelivery,
+  recordSuperMasterDelivery, postNativeCompactionNotice,
 } = require('../lib/superMasterSessions');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
 const {
@@ -1171,6 +1171,7 @@ async function handleAppendMessage(request, {
   const flushRunaway = await prepareRunawayTurnRecorder(store, { session, sessionId, hostId: hostAuth.hostId, body, persistedMessage });
   let message, sourceMessage = null;
   if (leasedSuperMaster) {
+    const nativeCompaction = !orphanRecovery && body.nativeContext === true ? body.nativeCompaction : null;
     const persisted = await withSuperMasterLease(store, sessionId, async (latest) => {
       const queuedTurn = latest.queueActiveTurns?.[body.turnId];
       const completed = latest.superMasterCompletedTurns?.[body.turnId];
@@ -1204,8 +1205,11 @@ async function handleAppendMessage(request, {
         && completed.hostId === hostAuth.hostId && completed.epoch === (latest.superMasterHostEpoch || 0)
         && (completed.runnerEpoch || 1) === runnerEpoch(latest)) {
         const existing = await store.getMessage(sessionId, completed.messageId);
-        if (existing) return { status: 201, jsonBody: { message: existing }, skipRunaway: true, sourceMessageId: completed.sourceMessageId,
-          followupWakeTurnId: completed.followupWakeTurnId };
+        if (existing) {
+          if (nativeCompaction) await postNativeCompactionNotice(store, latest, existing, nativeCompaction);
+          return { status: 201, jsonBody: { message: existing }, skipRunaway: true, sourceMessageId: completed.sourceMessageId,
+            followupWakeTurnId: completed.followupWakeTurnId };
+        }
       }
       if (latest.hostId !== hostAuth.hostId || latest.archivedAt || latest.rolloverTargetId
         || (latest.superMasterHostEpoch || 0) !== (session.superMasterHostEpoch || 0)
@@ -1326,6 +1330,7 @@ async function handleAppendMessage(request, {
       });
       if (!committed) return { status: 409, jsonBody: { error: 'This turn was retired during handover.', code: 'SUPER_MASTER_STALE_TURN' } };
       if (!backgroundWake) await store.ackPendingTurn(hostAuth.hostId, body.turnId);
+      if (nativeCompaction) await postNativeCompactionNotice(store, latest, saved, nativeCompaction);
       return { status: 201, jsonBody: { message: saved }, sourceMessageId, followupWakeTurnId };
     }, { waitMs: orphanRecovery ? 500 : leaseWaitMs });
     if (persisted.status === 409 && persisted.jsonBody?.code === 'SUPER_MASTER_TRANSITION_BUSY') {
@@ -2673,8 +2678,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
     }
     const result = await withSuperMasterLease(store, sessionId, async (latest) => {
       if (options.preparationOwner && latest.queueDispatch?.leaseOwner !== options.preparationOwner) throw preparationConflict();
-      if (latest.archivedAt) return rolloverSuperMaster(store, latest, member, nodeMap, hostMap, { automatic: true });
-      if (latest.rolloverTargetId) return archivedSuperMasterResponse(latest);
+      if (latest.archivedAt || latest.rolloverTargetId) return archivedSuperMasterResponse(latest);
       const submit = async (target) => {
         if (target.memberId !== member.memberId
           || !canMemberAccessSession(member, target, nodeMap.get(target.hostId) || null, nodeMap)) {
@@ -2708,22 +2712,6 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
         if (notice) result.jsonBody.systemMessages = [notice, ...(result.jsonBody.systemMessages || [])];
         return result;
       };
-      if (options.queueIngress && isPrimaryPhase(latest) && deliveryMode === 'normal' && !body.replyToMessageId) {
-        const phase = await rolloverSuperMaster(store, latest, member, nodeMap, hostMap, { automatic: true });
-        if (phase.status >= 400) return phase;
-        if (phase.status === 201) {
-          const { session: next, previousSession, notice } = phase.jsonBody;
-          return withSuperMasterLease(store, next.sessionId, async (current) => {
-            if (current.archivedAt || current.rolloverTargetId) return archivedSuperMasterResponse(current);
-            const result = await submit(current);
-            if (result.status < 300) {
-              result.jsonBody.session ??= current;
-              Object.assign(result.jsonBody, { previousSession, notice });
-            }
-            return result;
-          });
-        }
-      }
       return submit(latest);
     }, { waitMs: options.superMasterLeaseWaitMs, preparationOwner: options.preparationOwner });
     if (options.preparationOwner && session.queueDispatch?.inputOutboxId && result.jsonBody?.code === 'SUPER_MASTER_TRANSITION_BUSY') {

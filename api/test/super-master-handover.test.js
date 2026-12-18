@@ -2843,39 +2843,66 @@ test('manual rollover resumes a durable intent and keeps the archive and two-sta
   assert.doesNotMatch(lastPrompt(), /\[Super Master Phase Summary\]/);
 });
 
-test('the first idle normal send at exactly 200 messages opens a new phase', async (t) => {
-  const { store, submit } = await fixture(t);
+test('idle normal sends at and beyond 200 messages preserve the native session until manual rollover', async (t) => {
+  const { store, submit, sent, reply, rollover } = await fixture(t);
   for (let i = 0; i < 200; i++) await store.appendMessage('sm', msg(`history-${i}`, 'system', `Note ${i}`));
-  const result = await submit('Start the new phase');
-  assert.equal(result.status, 202);
-  assert.equal(result.jsonBody.previousSession.sessionId, 'sm');
-  assert.equal(result.jsonBody.previousSession.messageCount, 200);
-  assert.notEqual(result.jsonBody.message.sessionId, 'sm');
-  assert.match(result.jsonBody.notice, /200 条消息上限.*自动归档并开启新阶段/u);
+  await store.updateSession('sm', { nativeContextSessionId: 'sdk-session' });
+  for (const prompt of ['At the former phase boundary', 'Beyond the former phase boundary']) {
+    const result = await submit(prompt);
+    assert.equal(result.status, 202);
+    assert.equal(result.jsonBody.message.sessionId, 'sm');
+    assert.equal(result.jsonBody.previousSession, undefined);
+    assert.equal(sent.filter((event) => event.type === 'turn.start').at(-1).payload.nativeContextSessionId, 'sdk-session');
+    assert.equal((await reply(result.jsonBody.turnId, 'a', 'Reply', 'sm',
+      { nativeContext: true, externalSessionId: 'sdk-session' })).status, 201);
+  }
+  assert.equal(store.sessions.size, 1);
+  assert.equal((await store.getSession('sm')).messageCount, 204);
+  const rolled = await rollover();
+  assert.equal(rolled.status, 201);
+  assert.ok(rolled.jsonBody.previousSession.archivedAt);
+  assert.equal(rolled.jsonBody.previousSession.nextSessionId, rolled.jsonBody.session.sessionId);
 });
 
-test('busy and quoted sends stay in phase; the next idle unquoted send moves exactly once', async (t) => {
-  const { store, submit, reply, sent, headers } = await fixture(t);
-  await store.appendMessage('sm', msg('original', 'user', 'Keep this conversation in scope'));
-  for (let i = 0; i < 198; i++) await store.appendMessage('sm', msg(`history-${i}`, 'system', `Note ${i}`));
-  const boundary = await submit('Stay below the threshold');
-  assert.equal(boundary.jsonBody.session.sessionId, 'sm');
-  const busy = await submit('Stay on the busy phase');
-  assert.equal(busy.jsonBody.session.sessionId, 'sm');
-  await reply(boundary.jsonBody.turnId, 'a', 'First done');
-  await reply(busy.jsonBody.turnId, 'a', 'Second done');
-  const quoted = await handleSubmitTurn(req({ prompt: 'Reply in the original phase', replyToMessageId: 'original' },
-    headers, { sessionId: 'sm' }));
-  assert.equal(quoted.jsonBody.session.sessionId, 'sm');
-  await reply(quoted.jsonBody.turnId);
-  const next = await submit('Only in the next phase');
-  assert.equal(next.status, 202);
-  assert.notEqual(next.jsonBody.session.sessionId, 'sm');
-  assert.ok(next.jsonBody.previousSession.archivedAt);
-  assert.equal(next.jsonBody.message.sessionId, next.jsonBody.session.sessionId);
-  assert.equal(sent.filter((event) => event.type === 'turn.start'
-    && event.payload.prompt.endsWith('Only in the next phase')).length, 1);
-  assert.equal((await store.listMessages('sm')).some((message) => message.content === 'Only in the next phase'), false);
+test('native SDK compaction notice is stats-only, retries safely, and never blocks the reply', async (t) => {
+  const { store, submit, reply, sent } = await fixture(t);
+  const turn = await submit();
+  const stats = { count: 2, failedCount: 1, preCompactionTokens: 120000, postCompactionTokens: 38000 };
+  const extra = { nativeContext: true, externalSessionId: 'sdk-session', nativeCompaction: {
+    ...stats, tokensRemoved: '82000', messagesRemoved: Infinity, reason: 'wrong', runnerEpoch: 42, summary: 'private SDK text',
+  } };
+  const append = store.appendMessage.bind(store);
+  let first = true;
+  t.mock.method(store, 'appendMessage', async (id, message, options) => {
+    if (message.compactMeta?.native && first) {
+      first = false;
+      throw new Error('Temporary notice failure');
+    }
+    return append(id, message, options);
+  });
+  const deliver = () => reply(turn.jsonBody.turnId, 'a', 'Reply', 'sm', extra);
+  const result = await deliver();
+  assert.equal(result.status, 201);
+  assert.equal(result.jsonBody.message.content, 'Reply');
+  assert.ok(!(await store.listMessages('sm')).some((message) => message.compactMeta));
+  for (let i = 0; i < 2; i++) assert.equal((await deliver()).jsonBody.message.messageId, result.jsonBody.message.messageId);
+  const notices = (await store.listMessages('sm')).filter((message) => message.compactMeta);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].role, 'system');
+  assert.match(notices[0].content, /Copilot 已原生压缩上下文 ×2 · 120,000 → 38,000 tokens/u);
+  assert.deepEqual(notices[0].compactMeta, { runnerEpoch: 1, reason: 'native_sdk_compaction', native: true, ...stats });
+  assert.equal(sent.filter((event) => event.payload?.message?.messageId === notices[0].messageId).length, 1);
+});
+
+test('native SDK compaction notices require verified native context and a positive integer count', async (t) => {
+  const { store, submit, reply } = await fixture(t);
+  for (const [nativeContext, count] of [[false, 1], ['true', 1], [true, '1'], [true, 0], [true, 1.5]]) {
+    const turn = await submit();
+    assert.equal((await reply(turn.jsonBody.turnId, 'a', 'Reply', 'sm', {
+      nativeContext, externalSessionId: 'sdk-session', nativeCompaction: { count },
+    })).status, 201);
+  }
+  assert.ok(!(await store.listMessages('sm')).some((message) => message.compactMeta));
 });
 
 test('rollover does not archive a queue write that wins the race to persist', async (t) => {

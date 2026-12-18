@@ -209,15 +209,15 @@ export async function verifySuperMasterUi(evaluate, viewport) {
     const old = { sessionId: 'sm-ui-old', isSuperMaster: true, hostId: 'host-0', title: 'Super Master',
       updatedAt: new Date().toISOString() };
     const archived = { ...old, archivedAt: new Date().toISOString(), nextSessionId: 'sm-ui-new' };
-    const next = { ...old, sessionId: 'sm-ui-new', previousSessionId: old.sessionId, hostId: 'host-1',
-      superMasterRetiredTurns: [{ hostId: 'host-0', turnId: 'ui-auto-turn' }] };
+    const next = { ...old, sessionId: 'sm-ui-new', previousSessionId: old.sessionId };
+    const moved = { ...old, hostId: 'host-1', superMasterRetiredTurns: [{ hostId: 'host-0', turnId: 'ui-failover-turn' }] };
     const resetNext = { ...old, sessionId: 'sm-ui-reset', previousSessionId: old.sessionId, runnerEpoch: 1 };
     const resetArchived = { ...old, archivedAt: new Date().toISOString(), nextSessionId: resetNext.sessionId };
     let steerSession;
     const compacted = { ...old, runnerEpoch: 2 };
     const compactMessage = { messageId: 'compact-ui', role: 'system', content: 'Compacted in place',
       compactMeta: { runnerEpoch: 2 } };
-    let mode = 'busy', release, releaseSelection, calls = 0, resetCalls = 0, selected = '', preview = '', turnEntered = false, selectionEntered = false;
+    let mode = 'busy', release, calls = 0, resetCalls = 0, selected = '', preview = '', turnEntered = false;
     const pageRequests = [];
     let historyBarrier = null;
     let releaseSessionList;
@@ -253,6 +253,9 @@ export async function verifySuperMasterUi(evaluate, viewport) {
         if (path === '/api/super-master/session/rollover') {
           calls++;
           check(JSON.parse(options.body).sessionId === old.sessionId, 'rollover submits exact active session');
+          if (mode === 'native-busy') throw Object.assign(new Error('当前还有执行中或待处理的指令，请处理后再开启新阶段。'),
+            { status: 409, code: 'SUPER_MASTER_TURN_ACTIVE' });
+          if (mode === 'native-network') throw new TypeError('Failed to fetch');
           await new Promise((resolve) => { release = resolve; });
           return { session: next, previousSession: { ...archived, runnerEpoch: compacted.runnerEpoch }, notice: 'New phase opened' };
         }
@@ -304,12 +307,11 @@ export async function verifySuperMasterUi(evaluate, viewport) {
             return { ...snapshot, queued: true };
           }
           turnEntered = true;
-          if (mode === 'auto-defer') await new Promise((resolve) => { release = resolve; });
+          if (mode === 'send-defer') await new Promise((resolve) => { release = resolve; });
           return {
-          turnId: 'ui-auto-turn', session: next, previousSession: archived,
-          notice: '旧阶段已达到 200 条消息上限，已自动归档并开启新阶段。',
-          message: { messageId: 'ui-auto-user', sessionId: next.sessionId, role: 'user', content: 'Automatic phase instruction' },
-          systemMessages: [{ messageId: 'ui-notice', role: 'system', content: 'Failover notice' }],
+            turnId: 'ui-failover-turn', session: moved,
+            message: { messageId: 'ui-failover-user', sessionId: old.sessionId, role: 'user', content: 'Stay in this phase' },
+            systemMessages: [{ messageId: 'ui-notice', role: 'system', content: 'Failover notice' }],
           };
         }
         throw new Error('Unexpected request: ' + path);
@@ -318,12 +320,11 @@ export async function verifySuperMasterUi(evaluate, viewport) {
         app.saveDraft(state.activeSessionId, input.value);
         selected = id; state.activeSessionId = id; state.messages = [];
         app.restoreDraft(id, { replace: true });
-        if (mode === 'auto-defer' && id === next.sessionId) {
-          selectionEntered = true;
-          await new Promise((resolve) => { releaseSelection = resolve; });
-        }
       },
-      showTurnRailPreview: (_title, text) => { preview = text; },
+      showTurnRailPreview: (title, text, duration, options) => {
+        preview = text;
+        if (options?.tone === 'error') app.showTurnRailPreview(title, text, duration, options);
+      },
     });
     try {
       state.sessions = [old]; state.activeSessionId = old.sessionId; state.messages = [];
@@ -507,16 +508,58 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       history.value = 'sm-ui-history'; history.dispatchEvent(new Event('change'));
       check(selected === 'sm-ui-history', 'history selector opens the legacy archived session');
       state.activeSessionId = old.sessionId;
+      modal.classList.add('hidden');
       input.value = 'Carry the manual phase draft';
       app.saveDraft(next.sessionId, '');
-      await app.openSuperMasterPolicyModal();
-      button.click();
-      button.click();
-      check(calls === 3 && button.disabled, 'manual phase action submits once');
+      const rolloverAction = () => document.querySelector('[data-action="inline-sm-rollover"]');
+      const nativeMessage = (seq) => ({ messageId: 'native-' + seq, seq, role: 'system', sessionId: old.sessionId,
+        content: 'Copilot 已原生压缩上下文 ×2 · 120,000 → 38,000 tokens',
+        compactMeta: { reason: 'native_sdk_compaction', native: true, count: 2, runnerEpoch: 2 } });
+      state.messages = [{ ...compactMessage, seq: 1 }, nativeMessage(2)];
+      app.renderMessages({ forceScroll: true });
+      check(rolloverAction()?.textContent === '开启新阶段', 'latest native divider renders a direct rollover action');
+      state.messages.push(nativeMessage(3));
+      app.renderMessages({ forceScroll: true });
+      const nativeDividers = document.querySelectorAll('.context-native-compact-divider');
+      check(nativeDividers.length === 2 && !nativeDividers[0].querySelector('button')
+        && nativeDividers[1].contains(rolloverAction()), 'a new divider moves the action off the previous one');
+      const nativeBox = nativeDividers[1].getBoundingClientRect();
+      check(nativeBox.left >= 0 && nativeBox.right <= innerWidth && rolloverAction().getBoundingClientRect().height >= 34,
+        'native divider fits the viewport and has a usable touch target');
+      check(getComputedStyle(nativeDividers[1]).borderTopStyle === 'dashed', 'native divider is distinct from a checkpoint');
+      state.messagePaging.hasNewer = true;
+      app.renderMessages({ forceScroll: true });
+      check(!rolloverAction(), 'an older message window never offers rollover on an old divider');
+      state.messagePaging.hasNewer = false;
+      const oldIndex = state.sessions.findIndex((session) => session.sessionId === old.sessionId);
+      const currentOld = state.sessions[oldIndex];
+      state.sessions[oldIndex] = { ...currentOld, archivedAt: archived.archivedAt };
+      app.renderMessages({ forceScroll: true });
+      check(!rolloverAction(), 'archived phase has no rollover action');
+      state.sessions[oldIndex] = currentOld;
+      app.renderMessages({ forceScroll: true });
+      for (const [failure, expected] of [['native-busy', '还有执行中或待处理'], ['native-network', '网络连接异常']]) {
+        mode = failure;
+        rolloverAction().click();
+        await Promise.resolve();
+        const toast = document.getElementById('turn-rail-preview');
+        check(toast.classList.contains('is-error') && !toast.classList.contains('hidden') && toast.textContent.includes(expected)
+          && toast.getBoundingClientRect().width > 0 && modal.classList.contains('hidden'), failure + ' is visible in the conversation');
+        check(!rolloverAction().disabled && rolloverAction().textContent === '开启新阶段', 'failure restores the action for retry');
+      }
+      mode = 'native-success';
+      rolloverAction().click();
+      rolloverAction().click();
+      check(calls === 5 && rolloverAction().disabled && rolloverAction().textContent === '正在开启…',
+        'inline rollover has a visible pending state and submits once');
+      state.messages.push(nativeMessage(4));
+      app.renderMessages({ forceScroll: true });
+      rolloverAction().click();
+      check(calls === 5 && rolloverAction().disabled, 'a streaming rerender cannot re-enable the pending action');
       release();
       for (let i = 0; button.disabled && i < 10; i++) await Promise.resolve();
-      check(selected === next.sessionId && preview === 'New phase opened', 'manual phase action selects the successor');
-      check(input.value === 'Carry the manual phase draft', 'manual phase action preserves the draft');
+      check(selected === next.sessionId && preview === 'New phase opened', 'inline phase action selects the successor');
+      check(input.value === 'Carry the manual phase draft', 'inline phase action preserves the draft');
       const staleArchiveList = app.loadSessions('', { skipAutoSelect: true });
       releaseSessionList(); await staleArchiveList;
       await app.openSuperMasterPolicyModal();
@@ -559,33 +602,26 @@ export async function verifySuperMasterUi(evaluate, viewport) {
         app.serverQueue.append = originalAppend;
       }
       state.sessionStreams.clear(); state.streamingTurnId = null; state.queuedTurns = [];
-      state.sessions = [old]; state.activeSessionId = old.sessionId;
-      mode = 'auto-defer';
-      const sending = app.dispatchTurn({ prompt: 'Automatic phase instruction' });
+      state.sessions = [old]; state.activeSessionId = old.sessionId; state.messages = [];
+      mode = 'send-defer';
+      const sending = app.dispatchTurn({ prompt: 'Stay in this phase' });
       for (let i = 0; !turnEntered && i < 10; i++) await Promise.resolve();
       check(turnEntered, 'turn submission is pending');
       input.value = 'New instruction typed while sending';
-      release();
-      for (let i = 0; !selectionEntered && i < 10; i++) await Promise.resolve();
-      check(selectionEntered, 'successor loading remains pending');
-      check(input.value === 'New instruction typed while sending', 'transferred draft is ready before successor loading');
-      input.value = 'Newer instruction typed while successor loads';
-      releaseSelection(); await sending;
-      check(state.activeSessionId === next.sessionId, 'automatic rollover follows the returned session');
-      check(input.value === 'Newer instruction typed while successor loads', 'automatic rollover never overwrites newer input after selection');
-      input.value = ''; app.restoreDraft(next.sessionId, { replace: true });
-      check(input.value === 'Newer instruction typed while successor loads', 'new phase draft survives reload');
-      check(state.messages.some((m) => m.messageId === 'ui-auto-user'), 'automatic rollover keeps persisted user instruction');
+      release(); await sending;
+      check(state.activeSessionId === old.sessionId && state.selectedHostId === moved.hostId, 'failover keeps the current phase');
+      check(input.value === 'New instruction typed while sending', 'in-place failover never overwrites newer input');
+      input.value = ''; app.restoreDraft(old.sessionId, { replace: true });
+      check(input.value === 'New instruction typed while sending', 'same-phase draft survives reload');
+      check(state.messages.some((m) => m.messageId === 'ui-failover-user'), 'failover retains the persisted user instruction');
       check(state.messages.some((m) => m.messageId === 'ui-notice'), 'failover notice is shown in chat');
-      check(preview.includes('200 条消息上限') && preview.includes('自动归档'), 'automatic rollover shows the server reason');
-      check(state.sessionStreams.get(next.sessionId)?.turnId === 'ui-auto-turn', 'stream belongs to the new session');
-      check(!state.sessionStreams.has(old.sessionId), 'retired stream is removed');
-      app.handleHubEvent({ type: 'turn.delta', sessionId: next.sessionId, hostId: 'host-0',
-        turnId: 'ui-auto-turn', payload: { delta: 'Obsolete response' } });
-      check(!state.sessionStreams.get(next.sessionId).text.includes('Obsolete'), 'old host attempt is fenced');
-      app.handleHubEvent({ type: 'turn.delta', sessionId: next.sessionId, hostId: 'host-1',
-        turnId: 'ui-auto-turn', payload: { delta: 'Replacement host progress' } });
-      check(state.sessionStreams.get(next.sessionId).text.includes('Replacement host progress'),
+      check(state.sessionStreams.get(old.sessionId)?.turnId === 'ui-failover-turn', 'stream belongs to the current session');
+      app.handleHubEvent({ type: 'turn.delta', sessionId: old.sessionId, hostId: 'host-0',
+        turnId: 'ui-failover-turn', payload: { delta: 'Obsolete response' } });
+      check(!state.sessionStreams.get(old.sessionId).text.includes('Obsolete'), 'old host attempt is fenced');
+      app.handleHubEvent({ type: 'turn.delta', sessionId: old.sessionId, hostId: 'host-1',
+        turnId: 'ui-failover-turn', payload: { delta: 'Replacement host progress' } });
+      check(state.sessionStreams.get(old.sessionId).text.includes('Replacement host progress'),
         'replacement host streams even when it shares the retired attempt turn ID');
       app.renderSessions();
       check(document.querySelectorAll('.sm-entry-btn').length === 1, 'one primary Super Master entry');
@@ -632,8 +668,8 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       app.renderSessions(); app.renderMessages(); app.renderStreamingControls();
     }
   })()`);
-  assert.equal(result.calls, 3);
+  assert.equal(result.calls, 5);
   assert.equal(result.resetCalls, 1);
   assert.equal(result.width, viewport);
-  console.log(`[verify-web-mobile] Super Master ${viewport}px: phase rollover, in-place compaction, queue and draft preservation, failover and 3-theme containment verified.`);
+  console.log(`[verify-web-mobile] Super Master ${viewport}px: native compaction rollover, visible errors, in-place checkpoints, queue and draft preservation, failover and 3-theme containment verified.`);
 }

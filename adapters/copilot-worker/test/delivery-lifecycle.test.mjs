@@ -13,6 +13,41 @@ import {
 const SHA_A = 'a'.repeat(40);
 const SHA_B = 'b'.repeat(40);
 
+test('shared bridge persists compaction stats only with an eligible, verified native context', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-native-compaction-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stats = { count: 2, preCompactionTokens: 120000, postCompactionTokens: 38000 };
+  for (const [adapterType, eligible, verified, reported] of [
+    ['copilot-cli', true, true, true],
+    ['copilot-cli', false, true, false],
+    ['copilot-cli', true, false, false],
+    ['dsh', true, false, false],
+  ]) {
+    const messages = [];
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example', hostId: 'host-a', hostToken: 'test-token', adapterType,
+      workspacesMap: { owner: root },
+      runner: { async runTurn() {
+        return { text: 'Reply', ...(adapterType === 'copilot-cli' ? { nativeContext: verified, nativeCompaction: stats } : {}) };
+      } },
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith('/messages')) messages.push(JSON.parse(init.body));
+        return { ok: true, status: 201, json: async () => ({}) };
+      },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    bridge.publishToSession = () => {};
+    await bridge._runTurn({
+      type: 'turn.start', sessionId: 'sm', turnId: 't_compact',
+      payload: { isSuperMaster: true, nativeContextEligible: eligible, prompt: 'Continue',
+        member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' } },
+    });
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].nativeContext, reported || undefined);
+    assert.deepEqual(messages[0].nativeCompaction, reported ? stats : undefined);
+  }
+});
+
 test('Copilot runner: native display-only subagent lifecycle events strictly fail closed and never emit in_flight wait', () => {
   const observed = [];
   const state = { fullText: '', lastTransitionText: '', streamedMsgIds: new Set(), observedModel: '', sawToolRound: false };
