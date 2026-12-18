@@ -4,6 +4,26 @@ import path from 'node:path';
 import { launchBrowser } from '../ux-probe/browser.mjs';
 import { serveLocalSite, renderLocalState } from '../ux-probe/local-site.mjs';
 
+async function assertReplyFooter(footer, fields, width) {
+  await footer.waitFor();
+  assert.deepEqual(await footer.locator(':scope > span').allTextContents(), fields);
+  assert.doesNotMatch(await footer.textContent(), /未确认|未记录|请求|配置|响应报告/);
+  const fits = await footer.evaluate((line) => {
+    const row = line.parentElement;
+    const box = row.getBoundingClientRect();
+    return line.tagName === 'SPAN' && getComputedStyle(row).flexWrap === 'nowrap'
+      && row.scrollWidth <= row.clientWidth + 1 && box.right <= innerWidth + 1
+      && [...row.children].filter((el) => el.getClientRects().length && getComputedStyle(el).visibility === 'visible')
+        .every((el) => {
+          const rect = el.getBoundingClientRect();
+          return Math.abs((rect.top + rect.bottom) / 2 - (box.top + box.bottom) / 2) <= 1
+            && rect.left >= box.left - 1 && rect.right <= box.right + 1
+            && (innerWidth > 390 || el.tagName !== 'BUTTON' || rect.height >= 36);
+        });
+  });
+  assert.ok(fits, `${width}px reply footer stays on one bounded row`);
+}
+
 test('Super Master timeline handoff and archived phases work on desktop and mobile', async (t) => {
   const site = await serveLocalSite();
   t.after(() => site.close());
@@ -503,11 +523,9 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
         assert.ok((await model.boundingBox()).x < (await reasoning.boundingBox()).x, 'model precedes reasoning');
         await assertComposerBounds(page, width, { oneRow: true });
 
-        const footer = page.locator('.reply-provenance summary');
-        await footer.waitFor({ timeout: 5000 });
-        assert.deepEqual(await footer.locator('.reply-provenance-fields > span').allTextContents(), [
-          '模型：未确认', '推理：请求高，未确认', '耗时：3s', '节点：Super Master completion node',
-        ], `${width}px Super Master reply footer`);
+        await assertReplyFooter(page.locator('.reply-provenance'), [
+          '模型：未知', '推理：未知', '耗时：3s', '节点：Super Master completion node',
+        ], width);
         const slider = await reasoning.locator('svg[aria-hidden="true"] path').getAttribute('d');
 
         // The composer persists intent without changing shared policy.
@@ -1124,7 +1142,12 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
           json: {
             messages: [
               {
+                messageId: 'm_direct_footer_prompt', turnId: 't_direct_footer',
+                role: 'user', content: 'Check the reply footer', createdAt: '2026-12-15T00:00:00Z',
+              },
+              {
                 messageId: 'm_direct_a1',
+                turnId: 't_direct_footer',
                 role: 'assistant',
                 content: '单聊已按高推理深度完成分析。',
                 durationMs: 2400,
@@ -1329,11 +1352,59 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
         await page.keyboard.press('Escape');
         await assertComposerBounds(page, width, { oneRow: true });
 
-        const footer = page.locator('.reply-provenance summary');
-        await footer.waitFor({ timeout: 6000 });
-        assert.deepEqual(await footer.locator('.reply-provenance-fields > span').allTextContents(), [
-          '模型：未确认', '推理：请求高，未确认', '耗时：2s', '节点：Direct completion node',
-        ], `${width}px direct reply footer`);
+        const footer = page.locator('.reply-provenance');
+        const directFields = ['模型：未知', '推理：未知', '耗时：2s', '节点：Direct completion node'];
+        await assertReplyFooter(footer, directFields, width);
+        const row = page.locator('[data-message-id="m_direct_a1"] .msg-actions');
+        const labels = (actions, visible = '') => actions.locator(`button${visible} .msg-action-label`).allTextContents();
+        const primary = ['引用', '复制'];
+        const secondary = ['跨会话引用', '转为派单', '复制本轮'];
+        const menuLabels = ['跨会话引用', '转为派单', '复制本轮对话'];
+        assert.deepEqual(await labels(row), [...primary, ...secondary]);
+        const userActions = page.locator('[data-message-id="m_direct_footer_prompt"] .msg-actions');
+        assert.deepEqual((await labels(userActions)).slice(0, 2), primary);
+        const overflow = row.locator('.msg-action-more');
+        const verifyOverflow = async (collapsed) => {
+          await overflow.click();
+          const titles = page.locator('.msg-action-sheet-item-title, .msg-more-popover-title');
+          await titles.first().waitFor();
+          assert.deepEqual(await titles.allTextContents(), collapsed);
+          const diagnostic = page.locator('.reply-provenance-details');
+          assert.match(await diagnostic.textContent(), /节点：Direct completion node.*请求推理档位：高/s);
+          await page.keyboard.press('Escape');
+          await diagnostic.waitFor({ state: 'detached' });
+        };
+        if (width <= 390) {
+          await verifyOverflow(menuLabels);
+          await page.evaluate(() => {
+            Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+              writeText: async (text) => { window.copiedReplyTurn = text; },
+            } });
+          });
+          await overflow.tap();
+          await page.getByRole('dialog', { name: '消息操作菜单' }).getByRole('button', { name: /^复制本轮对话/ }).tap();
+          assert.match(await page.evaluate(() => window.copiedReplyTurn), /Check the reply footer.*单聊已按高推理深度完成分析/s);
+        } else {
+          assert.equal(await overflow.isVisible(), false, 'All actions fit in the wide pane');
+          for (const n of [4, 3, 2]) {
+            await row.evaluate((bar, count) => {
+              const core = [...bar.querySelectorAll('button:not(.msg-action-more)')].slice(0, count);
+              const more = bar.querySelector('.msg-action-more');
+              const gap = parseFloat(getComputedStyle(bar).columnGap);
+              const needed = [...core, more].reduce((sum, button) => sum + button.getBoundingClientRect().width + gap,
+                bar.querySelector('.reply-provenance').scrollWidth);
+              bar.parentElement.style.width = `${Math.ceil(needed) + 2}px`;
+            }, n);
+            await overflow.waitFor();
+            await footer.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            assert.deepEqual(await labels(row, ':not(.is-overflowed)'), [...primary, ...secondary].slice(0, n));
+            await assertReplyFooter(footer, directFields, width);
+            await verifyOverflow(menuLabels.slice(n - primary.length));
+          }
+          await row.evaluate((bar) => { bar.parentElement.style.width = ''; });
+          await overflow.waitFor({ state: 'hidden' });
+          assert.deepEqual(await labels(row, ':not(.is-overflowed)'), [...primary, ...secondary]);
+        }
 
         // The direct menu adds the shared reset action but still excludes adaptive.
         await reasoning.click();

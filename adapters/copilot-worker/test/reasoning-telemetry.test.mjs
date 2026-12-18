@@ -82,7 +82,11 @@ test('runner (SDK): only a producing model on the retained primary response is e
         assert.equal(opts.reasoningEffort, requestedEffort);
         let listener;
         return {
-          on(fn) { listener = fn; return () => {}; },
+          on(fn) {
+            listener = fn;
+            listener({ type: 'session.model_change', data: { newModel: 'previous-turn-model' } });
+            return () => {};
+          },
           async sendAndWait() { for (const event of events) listener(event); },
         };
       }
@@ -90,9 +94,12 @@ test('runner (SDK): only a producing model on the retained primary response is e
     logger: { log() {}, warn() {}, error() {} },
   });
   const cases = [
-    { events: [sessionModel, response('Answer', undefined)], model: undefined },
-    { events: [sessionModel, response('Answer', undefined)], effort: 'max' },
-    { events: [sessionModel, response('Answer', 'response-model'), sessionModel], model: 'response-model' },
+    { events: [sessionModel, response('Answer', undefined)], configuredModel: 'configured-model' },
+    { events: [sessionModel, response('Answer', undefined)], configuredModel: 'configured-model', effort: 'max' },
+    { events: [sessionModel, response('Answer', 'response-model'), sessionModel], configuredModel: 'configured-model', model: 'response-model' },
+    { events: [{ type: 'session.start', data: { selectedModel: 'requested-model' } },
+      { ...sessionModel, checkpoint: true }, { ...sessionModel, agentId: 'delegated' }, response('Answer', undefined)] },
+    { events: [sessionModel, { type: 'session.model_change', data: { newModel: 'auto' } }, response('Answer', undefined)] },
     { events: [{ ...response('Delegated', 'subagent-model'), agentId: 'delegated' }, response('Answer', undefined)],
       model: undefined, text: 'Answer' },
     { events: [response('First', 'first-model'), response('Second', 'second-model')], model: undefined },
@@ -110,6 +117,7 @@ test('runner (SDK): only a producing model on the retained primary response is e
     assert.equal(result.telemetry.requestedEffort, requestedEffort);
     assert.equal(result.telemetry.configuredEffort, requestedEffort);
     assert.equal(result.telemetry.effectiveEffort, undefined);
+    assert.equal(result.configuredModel, fixture.configuredModel);
     if (fixture.text) assert.equal(result.text, fixture.text);
     assert.deepEqual(result.responseEvidence, fixture.model
       ? { source: 'primary-assistant-response', model: fixture.model } : undefined);
@@ -171,6 +179,7 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
       onDelta('已完成派单。');
       return {
         text: '已完成派单。',
+        configuredModel: 'sdk-session-model',
         telemetry: {
           ttftMs: 420,
           durationMs: 1500,
@@ -227,6 +236,7 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
     { tool: 'ask_agents', calls: 1, failures: { not_found: 1 }, latency: { buckets: [1], totalMs: 50, maxMs: 50 } },
   ]);
   assert.equal(msgTel.requestedEffort, 'high');
+  assert.equal(msgTel.configuredModel, 'sdk-session-model');
   assert.equal(msgTel.effectiveEffort, undefined);
   assert.equal(msgTel.responseEvidence, undefined);
   assert.equal(msgTel.effortFallback, false);

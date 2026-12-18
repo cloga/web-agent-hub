@@ -558,14 +558,15 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     const replyFixtures = [
       { durationMs: 1200 },
       { selectedMode: 'auto', requestedEffort: 'auto' },
-      { selectedMode: 'adaptive', classifiedTier: 'high', requestedEffort: 'high', configuredEffort: 'high' },
-      { requestedEffort: 'high', responseEvidence: {
+      { selectedMode: 'adaptive', classifiedTier: 'high', requestedEffort: 'high', configuredEffort: 'high', configuredModel: 'configured-model' },
+      { requestedEffort: 'high', configuredEffort: 'high', configuredModel: 'configured-model', responseEvidence: {
         source: 'primary-assistant-response', model: 'response-model-' + 'm'.repeat(60), effort: 'medium',
       } },
       { effectiveEffort: 'xhigh', effortReported: true },
       { requestedEffort: 'max', configuredEffort: 'max' },
       { configuredEffort: 'max' },
       { requestedEffort: 'high', responseEvidence: { source: 'primary-assistant-response', effort: 'max' } },
+      { requestedEffort: 'high', configuredEffort: 'high', effortFallback: true, isOneTurnOverride: true },
     ];
     const showReplies = (mode, kind) => evaluate(`(async () => {
       const { state, renderMessages, loadMessages, stageCompletedReply, upsertSessionStream, setSuperMasterTestHooks } = layoutFixture;
@@ -586,19 +587,25 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       document.getElementById('app-view').classList.remove('hidden');
       document.querySelector('.sidebar').classList.remove('open');
       const messages = ${JSON.stringify(replyFixtures)}.map((meta, i) => ({
-        sessionId, messageId: 'reply-' + i, turnId: 'turn-' + i, role: 'assistant', seq: i + 1,
+        sessionId, messageId: 'reply-' + i, turnId: 'turn-' + i, role: 'assistant', seq: i * 2 + 2,
         content: 'Fixture reply ' + i,
-        createdAt: new Date(Date.UTC(2026, 11, 1, 0, i)).toISOString(),
-        ...(i !== 4 ? { durationMs: 1200 } : {}),
-        ...(i === 3 ? { requestedModel: 'selected-model' } : {}),
+        createdAt: new Date(Date.UTC(2026, 11, 1, 0, i * 2)).toISOString(),
+        ...(![4, 8].includes(i) ? { durationMs: 1200 } : {}),
+        ...([3, 4].includes(i) ? { requestedModel: 'selected-model' } : {}),
         effectiveModel: 'legacy-model', modelConfirmed: true,
-        reasoningMeta: i === 4 ? meta : { replyNodeAlias: 'Executing node ' + 'n'.repeat(64), ...meta },
+        reasoningMeta: i === 4 ? meta : { replyNodeAlias: i === 3 ? 'Executing node ' + 'n'.repeat(64) : 'Executing node', ...meta },
+      }));
+      const prompts = messages.filter((_, i) => i !== 4).map((reply) => ({
+        sessionId, messageId: 'prompt-' + reply.turnId, turnId: reply.turnId, role: 'user',
+        content: 'Fixture prompt', seq: reply.seq - 1,
+        createdAt: new Date(Date.parse(reply.createdAt) - 70000).toISOString(),
       }));
       const restore = setSuperMasterTestHooks({
-        api: async (path) => path.includes('/messages') ? { messages, hasMore: false } : {},
+        api: async (path) => path.includes('/messages') ? { messages: [...prompts, ...messages], hasMore: false } : {},
       });
       try {
         if (mode === 'live') {
+          state.messages = [...prompts];
           for (const msg of messages) {
             upsertSessionStream(sessionId, () => ({ turnId: msg.turnId, text: msg.content, hostId }), msg.turnId);
             stageCompletedReply({ turnId: msg.turnId, ts: msg.createdAt, hostId, payload: {
@@ -611,20 +618,23 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
         } else {
           await loadMessages(sessionId, { isPoll: mode === 'reconnect' });
         }
-        return [...document.querySelectorAll('.reply-provenance')].map((details) => {
-          details.querySelector('summary').click();
-          const actions = details.parentElement;
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return [...document.querySelectorAll('.reply-provenance')].map((line) => {
+          const actions = line.parentElement;
           const box = actions.getBoundingClientRect();
-          const rects = [...actions.children].map((el) => el.getBoundingClientRect());
-          const overlap = rects.some((a, i) => rects.slice(i + 1).some((b) =>
-            a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1));
+          const visible = (el) => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+          const rects = [...actions.children].filter(visible).map((el) => el.getBoundingClientRect());
+          const labels = (buttons) => buttons.map((btn) => btn.querySelector('.msg-action-label')?.textContent || '···');
           return {
-            fields: [...details.querySelectorAll('.reply-provenance-fields > span')].map((el) => el.textContent),
-            tooltip: details.querySelector('summary').title,
-            open: details.open,
-            overflow: actions.scrollWidth > actions.clientWidth + 1 || box.right > innerWidth + 1
-              || details.scrollWidth > details.clientWidth + 1,
-            overlap,
+            fields: [...line.children].map((el) => el.textContent),
+            tooltip: line.title,
+            inline: labels([...actions.querySelectorAll('button')].filter(visible)),
+            overflowed: labels([...actions.querySelectorAll('button.is-overflowed:not(.msg-action-more)')]),
+            clipped: line.scrollWidth > line.clientWidth,
+            aligned: line.tagName === 'SPAN' && getComputedStyle(actions).flexWrap === 'nowrap'
+              && actions.scrollWidth <= actions.clientWidth + 1 && box.right <= innerWidth + 1
+              && rects.every((rect, i) => Math.abs((rect.top + rect.bottom) / 2 - (box.top + box.bottom) / 2) <= 1
+                && (!i || rect.left >= rects[i - 1].right - 1)),
           };
         });
       } finally { restore(); }
@@ -650,22 +660,33 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
           assert.deepEqual(fields.map((field) => field.split('：')[0]), ['模型', '推理', '耗时', '节点'], label);
         }
         assert.deepEqual(live.map((row) => row.fields[1]), [
-          '推理：未确认', '推理：模型默认，未确认', '推理：请求高，未确认', '推理：响应报告中', '推理：未确认',
-          '推理：请求最高，未确认', '推理：配置最高，未确认', '推理：响应报告最高',
+          '推理：未知', '推理：未知', '推理：高', '推理：中', '推理：未知',
+          '推理：最高', '推理：最高', '推理：最高', '推理：未知',
         ], label);
-        assert.match(live[3].tooltip, /请求推理档位：高.*响应报告推理档位：中/);
-        assert.match(live[3].tooltip, /请求模型：selected-model.*响应报告模型：response-model/);
+        assert.match(live[3].tooltip, /请求推理档位：高.*响应报告推理档位：中/s);
+        assert.match(live[3].tooltip, /请求模型：selected-model.*配置模型：configured-model.*响应报告模型：response-model/s);
         assert.match(live[0].fields[2], /^耗时：1/);
         assert.match(live[0].fields[3], /^节点：Executing node/);
-        assert.match(live[3].fields[0], /^模型：响应报告 response-model/);
-        assert.deepEqual(live[4].fields, ['模型：未确认', '推理：未确认', '耗时：未记录', '节点：未记录']);
-        assert.match(live[5].tooltip, /请求推理档位：最高.*配置推理档位：最高.*实际推理档位未报告/);
-        assert.match(live[6].tooltip, /配置推理档位：最高.*实际推理档位未报告/);
-        assert.match(live[7].tooltip, /请求推理档位：高.*响应报告推理档位：最高/);
-        assert.ok(live.every(({ open, overflow, overlap }) => open && !overflow && !overlap), label);
-        assert.deepEqual(await showReplies('reconnect', kind), live, `${label} reconnect`);
+        assert.equal(live[2].fields[0], '模型：configured-model');
+        assert.match(live[3].fields[0], /^模型：response-model/);
+        assert.deepEqual(live[4].fields, ['模型：未知', '推理：未知', '耗时：未知', '节点：未知']);
+        assert.match(live[5].tooltip, /请求推理档位：最高.*配置推理档位：最高.*实际推理档位未报告/s);
+        assert.match(live[6].tooltip, /配置推理档位：最高.*实际推理档位未报告/s);
+        assert.match(live[7].tooltip, /请求推理档位：高.*响应报告推理档位：最高/s);
+        assert.equal(live[8].fields[2], '耗时：1m 10s');
+        assert.match(live[8].tooltip, /时间差，非执行计时.*已回退.*仅本轮覆写/s);
+        assert.ok(live.every(({ aligned, fields }) => aligned && !/未确认|未记录|请求|配置|响应报告/.test(fields.join(' '))), label);
+        const reconnect = await showReplies('reconnect', kind);
+        const semantics = (rows) => rows.map(({ fields, tooltip }) => ({ fields, tooltip }));
+        assert.deepEqual(semantics(reconnect), semantics(live), `${label} reconnect`);
+        const primary = ['引用', '复制'];
+        const secondary = ['跨会话引用', '转为派单', '复制本轮'];
+        assert.deepEqual(reconnect[0].inline, mobile ? [...primary, '···'] : [...primary, ...secondary], label);
+        assert.deepEqual(reconnect[3].inline, [...primary, '···'], label);
+        assert.deepEqual(reconnect[3].overflowed, secondary, label);
+        assert.ok(reconnect[3].clipped && reconnect.every(({ aligned }) => aligned), label);
         await reloadFixture();
-        assert.deepEqual(await showReplies('reload', kind), live, `${label} reload`);
+        assert.deepEqual(await showReplies('reload', kind), reconnect, `${label} reload`);
       }
       await reloadFixture();
       assert.deepEqual(await showReplies('reload', 'room'), [], `${viewport}px room rendering stays unchanged`);
