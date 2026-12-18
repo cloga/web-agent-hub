@@ -39,15 +39,15 @@ function isVisibleWorkOrderOwner(member, session, nodeMap) {
 async function resolveHumanWorkOrderLedger(store, member, session, nodeMap) {
   if (session?.sessionRole === PROJECT_COORDINATOR_ROLE) {
     if (!canMemberAccessSessionRecord(member, session, nodeMap)) return null;
-    const project = await require('./projects').activeCoordinatorProject(store, session);
-    return project ? { session, project } : null;
+    const resolved = await require('./projects').resolveProjectPhase(store, session);
+    return resolved ? { session, project: resolved.project } : null;
   }
   return session && isVisibleWorkOrderOwner(member, session, nodeMap) ? { session } : null;
 }
 
 function humanLedgerContainsOrder(ledger, order) {
   return Boolean(ledger && order && (ledger.project
-    ? require('./projects').projectOwnsOrder(ledger.project, order)
+    ? require('./projects').projectOwnsOrder(ledger.project, order, ledger.session)
     : !order.projectId));
 }
 

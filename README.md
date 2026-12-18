@@ -281,6 +281,13 @@ one-turn reasoning override is only for immediate sends. Failover may carry
 that request to another host without revalidating the effort; queue and steer
 reject it before clearing the draft.
 
+Project Lead follow-ups, stalled dependencies, and WatchBatch reports start
+scoped background turns, not Chief turns. Human sends queue behind a Project
+wake already exposed to a host. The Project directory includes in-flight orders
+from the current and archived phases of the same Project; use the order's
+`roomId` with the status, follow-up, append, or stop tool. Queued orders from an
+archived phase are retired rather than dispatched.
+
 ## Agent Games
 
 The game lobby supports **Undercover** (existing rules and APIs unchanged),

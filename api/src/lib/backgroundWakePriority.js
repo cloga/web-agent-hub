@@ -26,7 +26,8 @@ function deferBackgroundWakeForHuman(session, { urgent = false, nowMs = Date.now
 
 function hasActiveBackgroundWake(session) {
   const { isBackgroundWake, isInteractiveSuperMasterSession } = require('./superMaster');
-  return isInteractiveSuperMasterSession(session)
+  const { isInteractiveProjectLead } = require('./projects');
+  return (isInteractiveSuperMasterSession(session) || isInteractiveProjectLead(session))
     && [session.queueActiveTurns, session.superMasterActiveTurns].some((turns) => Object.keys(turns || {}).some(isBackgroundWake));
 }
 

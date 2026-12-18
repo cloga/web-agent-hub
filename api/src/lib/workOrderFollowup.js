@@ -838,6 +838,13 @@ async function markFollowupWakePending(store, roomId, workOrderId, {
 
 async function resolveFollowupOwnerSession(store, order, { includeRollingOver = false } = {}) {
   const hook = order?.followupHook;
+  if (order?.projectId) {
+    const { resolveProjectOrderCoordinator } = require('./projects');
+    const resolved = await resolveProjectOrderCoordinator(store, order, { includeRollingOver });
+    if (!resolved) return null;
+    const ownerMemberId = hook?.ownerMemberId || '';
+    return !ownerMemberId || ownerMemberId === resolved.project.ownerMemberId ? resolved.coordinator : null;
+  }
   const ownerId = sanitizeId(
     hook?.ownerSuperMasterSessionId
     || order?.dispatchedBySuperMasterSessionId
@@ -956,10 +963,15 @@ function followupDispatchToken(session, hook) {
 async function reserveUnactivatedFollowup(store, session, member, nodeMap, record) {
   const { hostId, sessionId, turnId, envelope } = record;
   const payload = envelope?.payload;
+  const { isInteractiveProjectLead } = require('./projects');
+  const projectLead = isInteractiveProjectLead(session);
+  const validRolePayload = projectLead
+    ? (!payload?.isSuperMaster && payload?.sessionRole === session.sessionRole && payload.projectId === session.projectId)
+    : payload?.isSuperMaster === true;
   if (!/^t_followup_[a-f0-9]{24}$/.test(turnId) || session.hostId !== hostId || session.sessionId !== sessionId
     || record.ackedAt || !session.superMasterLease?.token
     || envelope?.type !== EVENT_TYPES.TURN_START || envelope.hostId !== hostId || envelope.sessionId !== sessionId
-    || envelope.turnId !== turnId || payload?.isSuperMaster !== true || payload.queueManaged !== true
+    || envelope.turnId !== turnId || !validRolePayload || payload.queueManaged !== true
     || payload.executionMode !== 'readonly' || payload.autoApprove !== false || payload.deliveryMode !== 'queue'
     || payload.member?.memberId !== session.memberId || payload.runnerEpoch !== runnerEpoch(session)
     || payload.sessionEpoch !== payload.runnerEpoch || !payload.sourceMessageId) return false;
@@ -1002,7 +1014,9 @@ async function reserveUnactivatedFollowup(store, session, member, nodeMap, recor
 }
 
 async function recordFollowupWakeDelivery(store, session, trigger, turnId, payload, prompt, wakeLeaseSeq) {
-  if (prompt && trigger.hidden === true && isFollowupWakeMessage(trigger) && isInteractiveSuperMasterSession(session)) {
+  const { isInteractiveProjectLead } = require('./projects');
+  if (prompt && trigger.hidden === true && isFollowupWakeMessage(trigger)
+    && (isInteractiveSuperMasterSession(session) || isInteractiveProjectLead(session))) {
     return recordNativeBackgroundWakeDelivery(store, session, trigger, turnId, payload, prompt, wakeLeaseSeq?.toString(36));
   }
   const registered = await recordSuperMasterDelivery(store, session, trigger, turnId, 'queue', {
@@ -1084,9 +1098,13 @@ async function authorizeFollowupReplay(store, session, member, nodeMap, source, 
 
 async function authorizeFollowupWake(store, session, member, nodeMap, source, wakeTurnId) {
   const { ROUTED_FOLLOWUP_ROLE, liveEntitledModelsOf } = require('./workOrderFollowupBatch');
+  const { activeCoordinatorProject, isInteractiveProjectLead } = require('./projects');
   const routed = session.sessionRole === ROUTED_FOLLOWUP_ROLE && session.hidden && !session.archivedAt
     && source?.superMasterVerificationMeta?.routedOwnerSessionId === session.parentSuperMasterSessionId;
-  if (!isFollowupWakeMessage(source) || (!routed && !isInteractiveSuperMasterSession(session))) return false;
+  const projectLead = isInteractiveProjectLead(session);
+  if (!isFollowupWakeMessage(source) || (!routed && !isInteractiveSuperMasterSession(session) && !projectLead)) return false;
+  const activeProject = projectLead ? await activeCoordinatorProject(store, session) : null;
+  if (projectLead && (!activeProject || activeProject.ownerMemberId !== member?.memberId)) return false;
   for (const { roomId, workOrderId, followupId, wakeEventKey } of followupWakeTargets(source.superMasterVerificationMeta)) {
     const order = roomId && workOrderId && await store.getWorkOrder(roomId, workOrderId);
     const hook = order?.followupHook;
@@ -1095,6 +1113,7 @@ async function authorizeFollowupWake(store, session, member, nodeMap, source, wa
       || (wakeEventKey && wakeEventKey !== hook.wakeEventKey)
       || hook.wakeSessionId !== session.sessionId || hook.wakeHostId !== session.hostId
       || !isCurrentFollowupClaim(order, hook, Date.now())) return false;
+    if (projectLead ? order.projectId !== activeProject.projectId : Boolean(order.projectId)) return false;
     const owner = await resolveFollowupOwnerSession(store, order);
     if (!owner || (routed ? owner.sessionId !== session.parentSuperMasterSessionId
       : owner.sessionId !== session.sessionId || owner.hostId !== session.hostId)
@@ -1367,10 +1386,14 @@ async function wakeWorkOrderFollowup({
       return {};
     }
     if (!(await authorizeDispatch())) return {};
-    const { runnerSession, policy, handoverContext, ...runnerContext } = context;
+    const { runnerSession, project, policy, handoverContext, ...runnerContext } = context;
     runner = runnerSession || runner;
     const current = await store.getWorkOrder(roomId, workOrderId);
     if (!ownsLease(current)) return {};
+    const { activeCoordinatorProject, isProjectCoordinator, projectBackgroundWakeFields } = require('./projects');
+    const projectLead = isProjectCoordinator(runner);
+    const activeProject = projectLead ? (project || await activeCoordinatorProject(store, runner)) : null;
+    if (projectLead && (!activeProject || activeProject.projectId !== current.projectId)) return {};
     const curHook = current.followupHook;
     const quietPolicy = require('./workOrderFollowupBatch').computeFollowupQuietNotificationPolicy({
       isRealL3: isUrgentBackgroundWake(current),
@@ -1419,7 +1442,9 @@ async function wakeWorkOrderFollowup({
       '</untrusted_followup_packet>',
       '',
       '<followup_instructions>',
-      '重点工单跟进已持久唤醒当前 Super Master。请先调用 get_task_status 核对原工单权威状态，仅在既有授权与仓库范围内处置：',
+      projectLead
+        ? '重点工单跟进已持久唤醒当前 Project Lead。请先调用 get_task_status 核对原工单权威状态，仅在本 Project 授权与仓库范围内处置，不得跨 Project 或提升至 Chief 权限：'
+        : '重点工单跟进已持久唤醒当前 Super Master。请先调用 get_task_status 核对原工单权威状态，仅在既有授权与仓库范围内处置：',
       ...(prGateNote ? [`- ${prGateNote}`] : []),
       `- 若前置条件已证实满足且需启动后续单：调用 dispatch_task 并显式传入 followupOf: { roomId: "${roomId}", workOrderId: "${workOrderId}", followupId: "${curHook.followupId}" }（如为 pr_merged 须同时提交已核验的 prMergedEvidence）。`,
       '- 若无需派新单或确认阻塞/仍未满足条件：调用 manage_task_followup(action="dispose") 落盘处置结论（completed / no_action / blocked），禁止只口头回复而不清账。',
@@ -1427,9 +1452,9 @@ async function wakeWorkOrderFollowup({
     ].filter(Boolean).join('\n');
     const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
       ...runnerContext,
-      ...superMasterRunnerPayload(runner, { background: true }),
-      workspacePath: runner.workspacePath || undefined,
-      isSuperMaster: true,
+      ...(projectLead
+        ? projectBackgroundWakeFields(activeProject, runner)
+        : { ...superMasterRunnerPayload(runner, { background: true }), workspacePath: runner.workspacePath || undefined, isSuperMaster: true }),
       quietPolicy,
       sourceMessageId: trigger.messageId,
       reportFailureToHub: true,
@@ -1437,7 +1462,7 @@ async function wakeWorkOrderFollowup({
       executionMode: 'readonly',
       deliveryMode: 'queue',
       autoApprove: false,
-      localEditPolicy: policy?.localEditPolicy || 'orchestrate_only',
+      localEditPolicy: projectLead ? 'orchestrate_only' : (policy?.localEditPolicy || 'orchestrate_only'),
       prompt: [handoverContext, wakePrompt].filter(Boolean).join('\n'),
     }, {
       sessionId: parent.sessionId,

@@ -103,7 +103,7 @@ function makeReconciler(store, {
   });
 }
 
-test('Project follow-up sweep emits one durable receipt per verified or PR merge event', async (t) => {
+test('Project follow-up sweep flushes Project hooks through the real Project Lead wake pipeline without waking Chief', async (t) => {
   const store = new MemoryStore();
   const nowMs = Date.now();
   const repo = 'example/project';
@@ -123,67 +123,33 @@ test('Project follow-up sweep emits one durable receipt per verified or PR merge
   ]) {
     await store.createWorkOrder(roomId, {
       workOrderId, projectId, status: 'running', createdBy: { memberId: OWNER.memberId },
+      targetHostIds: ['host'],
       configSnapshot: { projectRepo: { repo } },
     });
     const registration = await registerWorkOrderFollowup(store, roomId, workOrderId, {
-      ownerMemberId: OWNER.memberId, nextGoal: 'Review the receipt', precondition, nowMs,
+      ownerMemberId: OWNER.memberId, nextGoal: 'Review the receipt', precondition, wakeOnTerminal: true, nowMs,
     });
     assert.equal(registration.ok, true);
     await store.mutateWorkOrder(roomId, workOrderId, () => ({
       patch: { status: 'completed', verificationStatus: 'verified', verificationRunId: 'run_first' },
     }));
   }
-  const writes = [];
-  const mutate = store.mutateWorkOrder.bind(store);
-  t.mock.method(store, 'mutateWorkOrder', (rid, id, update, options) => mutate(rid, id, async (current) => {
-    const result = await update(current);
-    if (result?.patch?.followupHook) writes.push([id, result.patch.followupHook.status]);
-    return result;
-  }, options));
-  const append = t.mock.method(store, 'appendMessage');
-  const broadcasts = [];
-  const seen = [];
+  const flushed = [];
   const patrol = makeReconciler(store, {
-    reconcileFollowup: async (target, order, at) => {
-      seen.push(order.workOrderId);
-      return notifyProjectFollowup(target, order, async (event) => {
-        broadcasts.push(event.message.payload.message.messageId);
-        return { sent: true };
-      }, at);
+    reconcileFollowup: async () => assert.fail('wakeOnTerminal Project hooks must flow through flushFollowupBatches'),
+    flushFollowupBatches: async (_target, orders) => {
+      flushed.push(orders.map((o) => ({ workOrderId: o.workOrderId, projectId: o.projectId })));
     },
-    flushFollowupBatches: async () => assert.fail('Project receipts must not wake a Chief turn'),
   });
-  const sweep = (offset) => patrol.reconcileAllExpiredRoomBatches(store, nowMs + offset);
-  await sweep(0);
-  const receipts = async () => Promise.all(['wo_verified', 'wo_merge'].map(async (id) =>
-    (await store.getWorkOrder(roomId, id)).followupHook));
-  const first = await receipts();
-  assert.deepEqual(first.map((hook) => [hook.status, hook.wakeTrigger]), [
-    ['received', 'verified'], ['received', 'verified_pr_check'],
-  ]);
-  assert.equal(append.mock.callCount(), 2);
-  assert.equal(writes.length, 4);
-  seen.length = 0;
-  await sweep(60_000);
-  await sweep(120_000);
-  assert.equal(seen.length, 4, 'both hooks were reconsidered on both later scans');
-  assert.deepEqual(await receipts(), first);
-  assert.equal(append.mock.callCount(), 2);
-  assert.equal(writes.length, 4);
-  assert.equal(broadcasts.length, 2);
-
-  await store.mutateWorkOrder(roomId, 'wo_merge', () => ({
-    patch: { prMergedEvidence: { repo, prNumber: 14, state: 'merged', merged: true, mergeCommitSha: SHA_1 } },
-  }));
-  await sweep(180_000);
-  await sweep(240_000);
-  const [, merged] = await receipts();
-  assert.equal(merged.wakeTrigger, 'pr_merged_verified');
-  assert.notEqual(merged.wakeEventKey, first[1].wakeEventKey);
-  assert.equal(append.mock.callCount(), 3);
-  assert.equal(writes.length, 6);
-  assert.equal(new Set(broadcasts).size, 3);
-  assert.equal(broadcasts.length, 3);
+  await patrol.reconcileAllExpiredRoomBatches(store, nowMs);
+  assert.equal(flushed.length, 1);
+  assert.deepEqual(
+    flushed[0].sort((a, b) => a.workOrderId.localeCompare(b.workOrderId)),
+    [
+      { workOrderId: 'wo_merge', projectId },
+      { workOrderId: 'wo_verified', projectId },
+    ],
+  );
 });
 
 test('regular patrol repairs archived historical gates without dispatching or reopening them', async () => {
@@ -2532,4 +2498,3 @@ test('Critic Round-6 regressions: CI-in-flight pending_verif & host_restart grac
     hostId: smHost.hostId, status: 'in_flight', observedAt: new Date(baseMs + 60_000).toISOString(),
   }, baseMs + 60_000).trusted, true, 'triageParentHostId must be accepted in boundHostIds');
 });
-

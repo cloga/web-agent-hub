@@ -275,7 +275,7 @@ function queuePatch(session, patch) {
 
 function hasActiveTurns(session) {
   return Object.keys(session.queueActiveTurns || {}).length > 0
-    || (isInteractiveSuperMasterSession(session) && Object.keys(session.superMasterActiveTurns || {}).some(isBackgroundWake))
+    || hasActiveBackgroundWake(session)
     || Boolean(session.activeHopChain && !session.activeHopChain.stopped
       && Object.keys(session.activeHopChain.activeTurns || {}).length > 0);
 }
@@ -424,6 +424,7 @@ function createQueueService({
           throw new QueueError(403, 'Only the Project Owner can grant local execution for a Project Lead turn.');
         }
         const interactiveSuperMaster = isInteractiveSuperMasterSession(latest);
+        const interactive = interactiveSuperMaster || isInteractiveProjectLead(latest);
         if (interactiveSuperMaster && latest.memberId !== member.memberId) {
           throw new QueueError(403, 'Only the Super Master owner may send this session.');
         }
@@ -448,7 +449,7 @@ function createQueueService({
           throw new QueueError(400, 'Invalid execution mode.');
         }
         let reasoningEffort = '';
-        if (interactiveSuperMaster || isInteractiveProjectLead(latest)) {
+        if (interactive) {
           reasoningEffort = String(body.reasoningEffort ?? '').trim().toLowerCase();
           if (isProjectCoordinator(latest) && reasoningEffort === 'model-default') reasoningEffort = 'auto';
           if (reasoningEffort && !SUPER_MASTER_REASONING_EFFORTS.includes(reasoningEffort)) {
@@ -488,7 +489,7 @@ function createQueueService({
           queuedTurns: queue,
           queueCollapsed: false,
           queueReceipts: [...receipts, { memberId: member.memberId, clientItemId: key, itemId: newId }].slice(-50),
-          ...(interactiveSuperMaster ? { lastHumanActivityAt: now } : {}),
+          ...(interactive ? { lastHumanActivityAt: now } : {}),
         };
       } else if (!itemId) {
         if (method === 'DELETE') {
@@ -812,7 +813,7 @@ function createQueueService({
       const previous = latest.queueDispatch;
       if (previous && Date.parse(previous.leaseExpiresAt) > now) return { abort: true };
       const rebuildInput = previous?.inputOutboxId && usesRunnerLedger(latest);
-      if (rebuildInput && latest.superMasterLease?.expiresAt > now) return { abort: true };
+      if ((rebuildInput || project) && latest.superMasterLease?.expiresAt > now) return { abort: true };
       const steerSuperMaster = steerItemId && isInteractiveSuperMasterSession(latest);
       if ((steerSuperMaster || (steerItemId && isInteractiveProjectLead(latest))) && latest.queuePaused) return { abort: true };
       if (previous && steerItemId && previous.itemId !== steerItemId) throw new QueueError(409, 'Another queued message is being dispatched.');
@@ -921,17 +922,20 @@ function createQueueService({
     };
     const clientItemId = body.clientItemId || turnId;
     const { session, result } = await store.mutateSession(sessionId, (latest) => {
-      if (body.deliveryMode !== 'steer' && isInteractiveSuperMasterSession(latest)
-        && (hasActiveBackgroundWake(latest) || latest.queueReceipts?.some((receipt) =>
+      const projectLead = isInteractiveProjectLead(latest);
+      const interactive = isInteractiveSuperMasterSession(latest) || projectLead;
+      if (body.deliveryMode !== 'steer' && interactive
+        && (hasActiveBackgroundWake(latest) || (projectLead && latest.superMasterLease?.expiresAt > Date.now())
+          || latest.queueReceipts?.some((receipt) =>
           receipt.memberId === member.memberId && receipt.clientItemId === clientItemId))) {
         return { abort: true, result: 'queue' };
       }
       return latest.queueDispatch || Date.now() - Date.parse(createdAt) >= ORPHAN_GRACE_MS
         || isClosedQueuePhase(latest)
-        || ((isInteractiveSuperMasterSession(latest) || isInteractiveProjectLead(latest))
+        || (interactive
           && ((latest.queuedTurns || []).some((item) => item.nativeReplayMessageId) || hasPendingNativeWakeReplay(latest)))
         ? { abort: true } : { patch: { queueDispatch: reservation,
-          ...(isInteractiveSuperMasterSession(latest) ? { lastHumanActivityAt: createdAt } : {}) }, result: true };
+          ...(interactive ? { lastHumanActivityAt: createdAt } : {}) }, result: true };
     });
     if (result === 'queue') {
       await store.deleteQueueOutbox(sessionId, inputOutboxId);

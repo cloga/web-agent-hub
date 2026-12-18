@@ -25,7 +25,7 @@ const { handleSuperMasterMemory } = require('./memory');
 const {
   activeCoordinatorProject, authorizeProjectCoordinatorTool, isProjectCoordinator, isProjectWorkOrder,
   matchesProjectPhase, matchingProjectWorkspaces, normalizeRepo: normalizeProjectRepo,
-  projectLedgerContainsOrder, projectRepos, PROJECT_COORDINATOR_SCOPE_DENIED, validateProjectId,
+  projectLedgerContainsOrder, projectRepos, PROJECT_COORDINATOR_SCOPE_DENIED, resolveProjectOrderCoordinator, validateProjectId,
 } = require('../lib/projects');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { azureDirectorySummary, display } = require('../lib/azureAuth');
@@ -1439,10 +1439,19 @@ async function handleLeadTriageDirectory(store, { member, superMasterSession, tr
   }
   const githubConfig = await loadGithubReadinessBindings(store, member);
   const now = Date.now();
-  const project = triageOrder.configSnapshot?.projectRepo ?? triageOrder.projectRepo;
-  const projectName = typeof project === 'string' ? project : project?.repo;
-  const repo = typeof projectName === 'string' ? projectName.toLowerCase() : '';
-  if (project && !/^[\w.-]+\/[\w.-]+$/.test(repo)) {
+  const projectScoped = triageOrder.projectId ? await resolveProjectOrderCoordinator(store, triageOrder) : null;
+  if (triageOrder.projectId && !projectScoped) {
+    return { status: 403, jsonBody: { code: TRIAGE_DIRECTORY_DENIED.code, error: TRIAGE_DIRECTORY_DENIED.error } };
+  }
+  const projectRepoInput = triageOrder.configSnapshot?.projectRepo ?? triageOrder.projectRepo;
+  const projectName = typeof projectRepoInput === 'string' ? projectRepoInput : projectRepoInput?.repo;
+  const repo = projectScoped
+    ? normalizeProjectRepo(projectName)
+    : (typeof projectName === 'string' ? projectName.toLowerCase() : '');
+  if (projectScoped && (!repo || !projectRepos(projectScoped.project).includes(repo))) {
+    return { status: 403, jsonBody: { code: TRIAGE_DIRECTORY_DENIED.code, error: TRIAGE_DIRECTORY_DENIED.error } };
+  }
+  if (!projectScoped && projectRepoInput && !/^[\w.-]+\/[\w.-]+$/.test(repo)) {
     return { status: 403, jsonBody: { code: TRIAGE_DIRECTORY_DENIED.code, error: TRIAGE_DIRECTORY_DENIED.error } };
   }
   const agents = [];
@@ -1451,13 +1460,19 @@ async function handleLeadTriageDirectory(store, { member, superMasterSession, tr
     if (!canAccessAvailableHost(member, id, node, heartbeat)
       || ['offline', 'failed', 'unhealthy'].includes(heartbeat.status)
       || ['failed', 'unhealthy'].includes(heartbeat.health)) continue;
-    const host = mergeAgentWithHeartbeat(node, heartbeat, now, member, githubConfig);
+    const host = mergeAgentWithHeartbeat(node, heartbeat, now, member, githubConfig,
+      projectScoped ? { preserveReportedGitCapabilities: true } : undefined);
     if (!host.online || host.draining || host.copilotAuthStatus === 'signed_out') continue;
-    const workspaces = host.workspaceTree.filter((ws) => /^[\w.-]+\/[\w.-]+$/.test(ws.git?.repo || '')
-      && (!repo || ws.git.repo.toLowerCase() === repo)).map((ws) => ({
-      ...(repo ? { workspaceId: ws.workspaceId } : {}),
-      git: { repo: ws.git.repo, pushHealth: ws.git.pushHealth, canGitPush: ws.git.canGitPush, canCreatePr: ws.git.canCreatePr },
-    }));
+    const workspaces = projectScoped
+      ? matchingProjectWorkspaces(host, repo).map((ws) => ({
+        workspaceId: ws.workspaceId,
+        git: { repo, pushHealth: ws.git.pushHealth, canGitPush: ws.git.canGitPush, canCreatePr: ws.git.canCreatePr },
+      }))
+      : host.workspaceTree.filter((ws) => /^[\w.-]+\/[\w.-]+$/.test(ws.git?.repo || '')
+        && (!repo || ws.git.repo.toLowerCase() === repo)).map((ws) => ({
+        ...(repo ? { workspaceId: ws.workspaceId } : {}),
+        git: { repo: ws.git.repo, pushHealth: ws.git.pushHealth, canGitPush: ws.git.canGitPush, canCreatePr: ws.git.canCreatePr },
+      }));
     if (repo && !workspaces.length) continue;
     const { toolchains, probes, canCreatePr } = host.controlPlane || {};
     agents.push({

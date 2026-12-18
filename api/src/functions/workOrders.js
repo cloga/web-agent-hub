@@ -204,7 +204,9 @@ const {
 });
 
 const { activeCoordinatorProject, authenticateProjectCoordinator, isProjectCoordinator, normalizeRepo: normalizeProjectRepo,
-  matchesProjectPhase, projectLedgerContainsOrder, projectOwnsOrder, projectRepos, matchingProjectWorkspaces } = require('../lib/projects');
+  isReadableProjectPhase, matchesProjectPhase, projectLedgerContainsOrder, projectOwnsOrder, projectRepos,
+  matchingProjectWorkspaces, resolveProjectOrderCoordinator, resolveProjectPhase } = require('../lib/projects');
+const { authorizeDependencyStallWake, isDependencyStallWakeMessage } = require('../lib/workOrderDependencyWake');
 const { ADO_HOST } = require('../lib/adoGit.cjs');
 
 function isWorkOrderOwnerSession(session) {
@@ -302,12 +304,13 @@ async function authenticateWorkOrderActor(request, store, session, {
   const coordinatorId = body.projectCoordinatorSessionId || query.get('projectCoordinatorSessionId');
   if (coordinatorId || isProjectCoordinator(session)) {
     const deny = { ok: false, ...projectRoomDenial() };
-    if ((coordinatorId && coordinatorId !== session.sessionId) || !isProjectCoordinator(session)
+    if (!isProjectCoordinator(session)
       || (body.roomId != null && body.roomId !== session.sessionId)) return deny;
     // Isolated verifiers still use their existing target/run-bound authorization below.
     if (member || coordinatorId || !sanitizeId(body.superMasterSessionId || query.get('superMasterSessionId'))) {
       if (member) {
-        if (member.role !== ROLES.OWNER || member.memberId !== session.memberId) return deny;
+        if ((coordinatorId && coordinatorId !== session.sessionId)
+          || member.role !== ROLES.OWNER || member.memberId !== session.memberId) return deny;
         const history = allowProjectHistory && !coordinatorId && session.archivedAt && !session.hidden;
         const project = history ? await store.getProject(member.memberId, session.projectId)
           : await activeCoordinatorProject(store, session);
@@ -316,9 +319,70 @@ async function authenticateWorkOrderActor(request, store, session, {
       }
       if (!coordinatorId || body.explicitApproval === true
         || !['read', 'dispatch', 'append', 'stop', 'followup'].includes(verifierAction)) return deny;
-      const actor = await authenticateProjectCoordinator(request, store, session, body.sourceMessageId || query.get('sourceMessageId'));
+      if (verifierAction === 'dispatch' && coordinatorId !== session.sessionId) return deny;
+      const coordinatorSession = coordinatorId === session.sessionId ? session : await store.getSession(coordinatorId);
+      const actor = await authenticateProjectCoordinator(
+        request, store, coordinatorSession, body.sourceMessageId || query.get('sourceMessageId'), undefined, { allowBackgroundWake: true },
+      );
       if (!actor.ok) return actor;
-      return { ...actor, actorType: 'host', dispatchSource: 'lead_auto', requestedByHostId: actor.hostId };
+      if (!isReadableProjectPhase(actor.project, session)) return deny;
+      if (actor.backgroundWake) {
+        const src = actor.sourceMessage;
+        if (isFollowupWakeMessage(src)) {
+          if (!['read', 'followup', 'dispatch'].includes(verifierAction)) return deny;
+          const meta = src.superMasterVerificationMeta;
+          const allowedItems = Array.isArray(meta.batchItems) && meta.batchItems.length > 0
+            ? meta.batchItems
+            : [{ roomId: meta.roomId, workOrderId: meta.workOrderId, followupId: meta.followupId }];
+          let matchedRef = allowedItems[0];
+          if (verifierAction === 'dispatch') {
+            const fo = body.followupOf;
+            if (!fo || typeof fo !== 'object' || Array.isArray(fo)) return deny;
+            const foRoom = sanitizeId(fo.roomId || session.sessionId);
+            const foWo = sanitizeId(fo.workOrderId);
+            const foId = sanitizeId(fo.followupId || '');
+            const matches = allowedItems.filter((item) => item.roomId === foRoom
+              && item.workOrderId === foWo && (!foId || item.followupId === foId));
+            if (matches.length !== 1) return deny;
+            [matchedRef] = matches;
+          } else if (verifierAction !== 'read') {
+            const reqWo = sanitizeId(request.params?.workOrderId);
+            matchedRef = allowedItems.find((item) => item.roomId === session.sessionId && item.workOrderId === reqWo);
+            if (!matchedRef) return deny;
+          }
+          const [boundRoom, bound] = await Promise.all([
+            store.getSession(matchedRef.roomId),
+            store.getWorkOrder(matchedRef.roomId, matchedRef.workOrderId),
+          ]);
+          const boundHook = bound?.followupHook;
+          if (!boundRoom || !bound || !isReadableProjectPhase(actor.project, boundRoom)
+            || !projectOwnsOrder(actor.project, bound, boundRoom)
+            || bound.stoppedAt || bound.status === 'stopped' || bound.supersededBy
+            || !boundHook || boundHook.followupId !== matchedRef.followupId
+            || (verifierAction !== 'read' && TERMINAL_FOLLOWUP_STATUSES.has(boundHook.status))
+            || !await canAccessWorkOrderTargets(store, actor.member, bound, nodeMap)) return deny;
+        } else if (isLeadTriageHandbackMessage(src)) {
+          if (!['read', 'append', 'stop', 'dispatch'].includes(verifierAction)) return deny;
+          const meta = src.superMasterVerificationMeta;
+          if (verifierAction === 'dispatch') {
+            let continuation;
+            try { continuation = readWorkOrderContinuation(body, String(body.prompt || '').trim().slice(0, 6000)); }
+            catch (error) { return { ok: false, status: 400, code: 'INVALID_CONTINUATION', error: error.message }; }
+            if (!continuation || continuation.roomId !== meta.roomId || continuation.workOrderId !== meta.workOrderId) return deny;
+          } else if (verifierAction !== 'read' && (session.sessionId !== meta.roomId || sanitizeId(request.params?.workOrderId) !== meta.workOrderId)) {
+            return deny;
+          }
+          const bound = await store.getWorkOrder(meta.roomId, meta.workOrderId);
+          if (!await authorizeLeadTriageHandback(store, coordinatorSession, bound, meta, actor.member, nodeMap)) return deny;
+        } else if (isDependencyStallWakeMessage(src)) {
+          if (!await authorizeDependencyStallWake(
+            store, coordinatorSession, actor.member, src, src.superMasterVerificationMeta.turnId, nodeMap,
+          )) return deny;
+        } else {
+          return deny;
+        }
+      }
+      return { ...actor, actorType: 'host', dispatchSource: 'lead_auto', requestedByHostId: actor.hostId, coordinatorSession };
     }
   }
   if (member) {
@@ -388,7 +452,7 @@ async function authenticateWorkOrderActor(request, store, session, {
       error: '执行门禁拦截：仅本群群主（Master）或授权的 Super Master 可代调工单操作。',
     };
   }
-  if (isProjectCoordinator(session) && superMasterSession?.sessionRole !== VERIFIER_ROLE) {
+  if (isProjectCoordinator(session) && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(superMasterSession?.sessionRole)) {
     return { ok: false, ...projectRoomDenial() };
   }
   const routedFollowup = superMasterSession?.sessionRole === ROUTED_FOLLOWUP_ROLE;
@@ -402,6 +466,14 @@ async function authenticateWorkOrderActor(request, store, session, {
       || session.sessionId !== triage.targetWorkOrderRoomId || targetId !== triage.targetWorkOrderId
       || bound?.triageState !== LEAD_TRIAGE || bound.triageWakeSessionId !== triage.sessionId) {
       return { ok: false, status: 403, code: 'LEAD_TRIAGE_SCOPE_DENIED', error: 'Triage is limited to reading or reworking its current bound work order.' };
+    }
+    if (isProjectCoordinator(session)) {
+      const resolved = await resolveProjectOrderCoordinator(store, bound);
+      if (!resolved || resolved.roomSession.sessionId !== session.sessionId
+        || triage.memberId !== resolved.project.ownerMemberId
+        || triage.parentSuperMasterSessionId !== resolved.coordinator.sessionId) {
+        return { ok: false, ...projectRoomDenial() };
+      }
     }
   }
   if (superMasterSession && superMasterSession.sessionRole === VERIFIER_ROLE) {
@@ -419,8 +491,8 @@ async function authenticateWorkOrderActor(request, store, session, {
       return { ok: false, status: 403, code: 'VERIFIER_SCOPE_DENIED', error: 'Verifier access is limited to its active bound work order and run.' };
     }
     if (isProjectCoordinator(session)) {
-      const project = await activeCoordinatorProject(store, session);
-      if (!project || !projectOwnsOrder(project, bound) || verifier.memberId !== project.ownerMemberId) {
+      const resolved = await resolveProjectOrderCoordinator(store, bound);
+      if (!resolved || resolved.roomSession.sessionId !== session.sessionId || verifier.memberId !== resolved.project.ownerMemberId) {
         return { ok: false, ...projectRoomDenial() };
       }
     }
@@ -1219,7 +1291,7 @@ async function handleListWorkOrders(request) {
   const legacyExecSessionIds = legacyView ? new Set() : seenExecSessionIds;
   for (const [index, wo] of rawList.entries()) {
     if (actor.project && (isInternalWorkOrder(wo) || !(actor.actorType === 'member'
-      ? projectLedgerContainsOrder(actor.project, session, wo) : projectOwnsOrder(actor.project, wo)))) continue;
+      ? projectLedgerContainsOrder(actor.project, session, wo) : projectOwnsOrder(actor.project, wo, session)))) continue;
     if (queueOnly && wo.status !== 'queued_blocked') continue;
     const reconciled = (projectLead && session.archivedAt) || (status === 'all' && index >= 50)
       ? wo
@@ -1567,18 +1639,20 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     return project && host ? mergeAgentWithHeartbeat(nodeMap.get(hostId), host, Date.now(), member, projectGithubConfig,
       { preserveReportedGitCapabilities: true }) : host;
   };
-  if (project && continuationOf && continuationOf.roomId !== sessionId) return { status: 403, jsonBody: projectRoomDenial() };
   let continuationRoot = null;
   let continuationSource = null;
   if (restartContinuation && !sameOrder(continuationOf, restartContinuation.source)) return continuationRevokedResponse(true);
   if (leadContinuation && !continuationOf) return continuationRevokedResponse(false);
   if (continuationOf) {
     const sourceSession = await store.getSession(continuationOf.roomId);
+    if (project && (!sourceSession || !isReadableProjectPhase(project, sourceSession))) {
+      return { status: 403, jsonBody: projectRoomDenial() };
+    }
     if (!sourceSession || !canMemberAccessSession(member, sourceSession, nodeMap.get(sourceSession.hostId) || null, nodeMap)) {
       return continuationFailure('forbidden');
     }
     continuationSource = await store.getWorkOrder(continuationOf.roomId, continuationOf.workOrderId);
-    if (!continuationSource || (project && !projectOwnsOrder(project, continuationSource))) return continuationFailure('not_found');
+    if (!continuationSource || (project && !projectOwnsOrder(project, continuationSource, sourceSession))) return continuationFailure('not_found');
     const sourceTargets = continuationSource.targetHostIds || Object.keys(continuationSource.nodes || {});
     if (sourceTargets.some((id) => !canMemberAccessAgentNode(member, id, nodeMap.get(id) || null))) {
       return continuationFailure('forbidden');
@@ -2094,17 +2168,15 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   let followupSourceRef = null;
   let existingFollowupSuccessorResponse = null;
   async function replaySuccessor(ref, followupDisposition) {
-    if (project && ref.roomId !== sessionId) return null;
     const [existing, ownerRoom] = await Promise.all([
       store.getWorkOrder(ref.roomId, ref.workOrderId), store.getSession(ref.roomId),
     ]);
-    if (!existing || !ownerRoom || (project && !projectOwnsOrder(project, existing))) return null;
+    if (!existing || !ownerRoom || (project && (!isReadableProjectPhase(project, ownerRoom) || !projectOwnsOrder(project, existing, ownerRoom)))) return null;
     return duplicateDispatchReceipt(store, member, nodeMap, existing, { room: ownerRoom, followupDisposition });
   }
   let derivedIdempotencyKey = body.idempotencyKey;
   if (body.followupOf && typeof body.followupOf === 'object' && !Array.isArray(body.followupOf)) {
     const fRoomId = actor.routedFollowupRef?.roomId || sanitizeId(body.followupOf.roomId || sessionId);
-    if (project && fRoomId !== sessionId) return { status: 403, jsonBody: projectRoomDenial() };
     const fWoId = sanitizeId(body.followupOf.workOrderId);
     const fId = sanitizeId(body.followupOf.followupId || '');
     if (!fRoomId || !fWoId) {
@@ -2114,7 +2186,10 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       store.getSession(fRoomId),
       store.getWorkOrder(fRoomId, fWoId),
     ]);
-    if (!predRoom || !predOrder || (project && !projectOwnsOrder(project, predOrder))) {
+    if (project && (!predRoom || !isReadableProjectPhase(project, predRoom))) {
+      return { status: 403, jsonBody: projectRoomDenial() };
+    }
+    if (!predRoom || !predOrder || (project && !projectOwnsOrder(project, predOrder, predRoom))) {
       return { status: 404, jsonBody: { code: 'FOLLOWUP_SOURCE_NOT_FOUND', error: 'Follow-up source work order not found.' } };
     }
     if (!canMemberAccessSession(member, predRoom, nodeMap.get(predRoom.hostId) || null, nodeMap)
@@ -3795,6 +3870,7 @@ async function handleGetWorkOrder(request) {
   const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
   const actor = await authenticateWorkOrderActor(request, store, session, {
     requireSourceMessage: false,
+    allowProjectHistory: true,
     nodeMap,
     verifierAction: 'read',
   });
@@ -3805,7 +3881,8 @@ async function handleGetWorkOrder(request) {
   const existing = typeof store.getWorkOrder === 'function'
     ? await store.getWorkOrder(sessionId, workOrderId)
     : null;
-  if (!existing || existing.roomId !== sessionId || (actor.project && !projectOwnsOrder(actor.project, existing))) {
+  if (!existing || existing.roomId !== sessionId || (actor.project && !(actor.actorType === 'member'
+    ? projectLedgerContainsOrder(actor.project, session, existing) : projectOwnsOrder(actor.project, existing, session)))) {
     return { status: 404, jsonBody: { error: '派单记录不存在或不属于本群。', code: 'NOT_FOUND' } };
   }
   const reconciled = await reconcileWorkOrderLiveness(store, sessionId, existing, Date.now(), { hostMap }).catch(() => existing);
@@ -3871,7 +3948,8 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
   }
   if (reworkActor && isProjectCoordinator(session)) {
-    const project = await activeCoordinatorProject(store, session);
+    const phase = await resolveProjectPhase(store, session);
+    const project = phase?.project || null;
     if (!project || actor.member.role !== ROLES.OWNER || actor.member.memberId !== project.ownerMemberId) {
       return { status: 403, jsonBody: projectRoomDenial() };
     }
@@ -3897,7 +3975,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
   const existing = typeof store.getWorkOrder === 'function'
     ? await store.getWorkOrder(sessionId, workOrderId)
     : null;
-  if (!existing || existing.roomId !== sessionId || (actor.project && !projectOwnsOrder(actor.project, existing))) {
+  if (!existing || existing.roomId !== sessionId || (actor.project && !projectOwnsOrder(actor.project, existing, session))) {
     return { status: 404, jsonBody: { error: '派单记录不存在或不属于本群。', code: 'NOT_FOUND' } };
   }
   const reworkIntent = reworkActor?.reworkIntent || (actor.verifierSession ? {
@@ -4078,8 +4156,13 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
 
   const commitAppend = (executor) => store.mutateWorkOrder(sessionId, workOrderId, async (latest) => {
     if (actor.project) {
-      const project = await activeCoordinatorProject(store, await store.getSession(sessionId));
-      if (!project || !projectOwnsOrder(project, latest)) return { abort: true, result: { projectScopeChanged: true } };
+      const phase = await resolveProjectPhase(store, await store.getSession(sessionId));
+      if (!phase || !projectOwnsOrder(phase.project, latest, phase.phaseSession)) {
+        return { abort: true, result: { projectScopeChanged: true } };
+      }
+      if (!reworkActor && !actor.verifierSession && !await resolveProjectOrderCoordinator(store, latest)) {
+        return { abort: true, result: { projectScopeChanged: true } };
+      }
     }
     if ((latest.stoppedAt || latest.verificationStatus === 'stopped')
       && (actor.actorType !== 'member' || actor.delegatedBySuperMaster || reworkIntent
@@ -4477,12 +4560,24 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   const controlled = Boolean(claimHostId || spec.candidateHostIds?.length);
   const roomSession = await store.getSession(roomId);
   const member = loadMembers().find((m) => m && m.memberId === (wo.createdBy?.memberId || roomSession?.memberId));
+  const projectScoped = Boolean(wo.projectId || isProjectCoordinator(roomSession));
+  const targetRepo = spec.projectRepo || wo.configSnapshot?.projectRepo || null;
+  const projectRouteAllowed = async (session) => {
+    if (!isProjectCoordinator(session) || member?.role !== ROLES.OWNER) return false;
+    const project = session.archivedAt ? (await resolveProjectPhase(store, session))?.project
+      : await activeCoordinatorProject(store, session);
+    const repo = normalizeProjectRepo(targetRepo);
+    return Boolean(project && member.memberId === project.ownerMemberId && projectOwnsOrder(project, wo, session)
+      && repo && repo === normalizeProjectRepo(wo.configSnapshot?.projectRepo));
+  };
+  const isArchivedPhase = (session) => Boolean(session?.archivedAt && (session.isSuperMaster || isProjectCoordinator(session)));
+  if (projectScoped && !await projectRouteAllowed(roomSession)) return noChange('room_ineligible');
   let maps = (hostMap && nodeMap) ? { hostMap, nodeMap } : null;
   if (controlled) {
     if (claimHostId && !queuedClaimHostIds(wo).includes(claimHostId)) return noChange('outside_target_scope');
     maps ||= await loadNodeAndHostMaps(store);
     if (claimHostId && !canMemberAccessAgentNode(member, claimHostId, maps.nodeMap.get(claimHostId))) return noChange('acl_denied');
-    if (!isWorkOrderOwnerSession(roomSession) || (claimHostId && roomSession.archivedAt)
+    if (!isWorkOrderOwnerSession(roomSession) || (claimHostId && roomSession.archivedAt && !projectScoped)
       || !canMemberAccessSession(member, roomSession, maps.nodeMap.get(roomSession.hostId), maps.nodeMap)) return noChange('room_ineligible');
   }
   const hasConflicts = Boolean(wo.conflictScope || wo.conflictPaths?.length);
@@ -4512,7 +4607,6 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     return read;
   });
   const nowIso = new Date(nowMs).toISOString();
-  const isArchivedPhase = (session) => session?.isSuperMaster && session.archivedAt;
   const persistEvaluation = async ({ archivedPhase = false, leaseToken = '', evaluation = depEval } = {}) => {
     const closedPrerequisitePr = archivedPhase && evaluation.blockers.some(({ kind, repo, prNumber }) =>
       kind === 'pr_merged' && closedUnmergedPrs.has(`${repo}#${prNumber}`));
@@ -4542,18 +4636,11 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   if (!member) return { changed: false, state: 'missing_member' };
   const preferredHostId = spec.targetHostId || wo.targetHostId || wo.targetHostIds?.[0] || '';
   const preferredWorkspaceId = preferredHostId ? spec.workspaceId || '' : '';
-  const targetRepo = spec.projectRepo || wo.configSnapshot?.projectRepo || null;
   const execMode = spec.executionMode || wo.configSnapshot?.executionMode || 'autopilot';
   const isWriteTask = requiresRepoWrite(execMode);
   const requiredToolchains = wo.configSnapshot?.requiredToolchains;
   const taskType = spec.taskType || wo.taskType || 'implementation';
   const smOrder = Boolean(wo.dispatchedBySuperMasterSessionId || roomSession?.isSuperMaster);
-  const projectScoped = Boolean(wo.projectId);
-  const projectRouteAllowed = async (session) => {
-    const project = await activeCoordinatorProject(store, session);
-    return project && member.role === ROLES.OWNER && member.memberId === project.ownerMemberId && projectOwnsOrder(project, wo);
-  };
-  if (projectScoped && !await projectRouteAllowed(roomSession)) return noChange('room_ineligible');
   const checkedRoute = async (targetHostId, currentRoom, currentMaps, at, loads) => {
     const reject = (reason) => ({ candidate: null, reason });
     if (!queuedClaimHostIds(wo).includes(targetHostId)) return reject('outside_target_scope');
@@ -5009,7 +5096,7 @@ async function handleStopWorkOrder(request) {
   const existing = typeof store.getWorkOrder === 'function'
     ? await store.getWorkOrder(sessionId, workOrderId)
     : null;
-  if (!existing || existing.roomId !== sessionId || (actor.project && !projectOwnsOrder(actor.project, existing))) {
+  if (!existing || existing.roomId !== sessionId || (actor.project && !projectOwnsOrder(actor.project, existing, session))) {
     return { status: 404, jsonBody: { error: '派单记录不存在或不属于本群。', code: 'NOT_FOUND' } };
   }
 
@@ -5208,10 +5295,12 @@ async function handleGetWorkOrderFollowup(request) {
   if (!session) return { status: 404, jsonBody: { error: 'Session not found' } };
   if (!isWorkOrderOwnerSession(session)) return { status: 400, jsonBody: { error: '仅群聊讨论室或 Super Master 会话支持工单跟进。' } };
   const { nodeMap } = await loadNodeAndHostMaps(store);
-  const actor = await authenticateWorkOrderActor(request, store, session, { requireSourceMessage: false, nodeMap, verifierAction: 'read' });
+  const actor = await authenticateWorkOrderActor(request, store, session, {
+    requireSourceMessage: false, allowProjectHistory: true, nodeMap, verifierAction: 'read',
+  });
   if (!actor.ok) return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
   const existing = await store.getWorkOrder(sessionId, workOrderId);
-  if (!existing || existing.roomId !== sessionId || (actor.project && !projectOwnsOrder(actor.project, existing))) {
+  if (!existing || existing.roomId !== sessionId || (actor.project && !projectOwnsOrder(actor.project, existing, session))) {
     return { status: 404, jsonBody: { error: '派单记录不存在或不属于本群。', code: 'NOT_FOUND' } };
   }
   if (!await canAccessWorkOrderTargets(store, actor.member, existing, nodeMap)) {
@@ -5244,20 +5333,13 @@ async function handleUpsertWorkOrderFollowup(request) {
   const actor = await authenticateWorkOrderActor(request, store, session, { requireSourceMessage: true, body, nodeMap, verifierAction: 'followup' });
   if (!actor.ok) return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
   const existing = await store.getWorkOrder(sessionId, workOrderId);
-  if (!existing || existing.roomId !== sessionId || (actor.project && !projectOwnsOrder(actor.project, existing))) {
+  if (!existing || existing.roomId !== sessionId || (actor.project && !projectOwnsOrder(actor.project, existing, session))) {
     return { status: 404, jsonBody: { error: '派单记录不存在或不属于本群。', code: 'NOT_FOUND' } };
   }
   if (!await canAccessWorkOrderTargets(store, actor.member, existing, nodeMap)) {
     return { status: 403, jsonBody: { error: '无权操作该工单的重点跟进。', code: 'FORBIDDEN' } };
   }
   if (String(body.action || '').trim().toLowerCase() === 'dispose') {
-    if (actor.project && body.successorWorkOrder?.roomId && body.successorWorkOrder.roomId !== sessionId) {
-      return { status: 403, jsonBody: projectRoomDenial() };
-    }
-    if (actor.project && (body.successorWorkOrder || body.disposition === 'dispatched_successor')
-      && existing.followupHook?.precondition?.kind !== 'pr_merged' && existing.followupHook?.preconditionSatisfied !== true) {
-      return { status: 409, jsonBody: { code: 'FOLLOWUP_PRECONDITION_UNMET', error: 'The follow-up precondition is not satisfied.' } };
-    }
     if (body.successorWorkOrder && body.successorWorkOrder.roomId && body.successorWorkOrder.workOrderId) {
       const sRoom = sanitizeId(body.successorWorkOrder.roomId);
       const sWo = sanitizeId(body.successorWorkOrder.workOrderId);
@@ -5265,13 +5347,20 @@ async function handleUpsertWorkOrderFollowup(request) {
         store.getSession(sRoom),
         store.getWorkOrder(sRoom, sWo),
       ]);
-      if (!succRoom || !succOrder || (actor.project && !projectOwnsOrder(actor.project, succOrder))) {
+      if (actor.project && (!succRoom || !isReadableProjectPhase(actor.project, succRoom))) {
+        return { status: 403, jsonBody: projectRoomDenial() };
+      }
+      if (!succRoom || !succOrder || (actor.project && !projectOwnsOrder(actor.project, succOrder, succRoom))) {
         return { status: 404, jsonBody: { error: 'Referenced successor work order not found.', code: 'SUCCESSOR_NOT_FOUND' } };
       }
       if (!canMemberAccessSession(actor.member, succRoom, nodeMap.get(succRoom.hostId) || null, nodeMap)
         || !await canAccessWorkOrderTargets(store, actor.member, succOrder, nodeMap)) {
         return { status: 403, jsonBody: { error: '无权关联该后继工单。', code: 'FORBIDDEN' } };
       }
+    }
+    if (actor.project && (body.successorWorkOrder || body.disposition === 'dispatched_successor')
+      && existing.followupHook?.precondition?.kind !== 'pr_merged' && existing.followupHook?.preconditionSatisfied !== true) {
+      return { status: 409, jsonBody: { code: 'FOLLOWUP_PRECONDITION_UNMET', error: 'The follow-up precondition is not satisfied.' } };
     }
     const disposed = await disposeWorkOrderFollowup(store, sessionId, workOrderId, {
       expectedWake: actor.expectedRoutedWake,
@@ -5299,7 +5388,10 @@ async function handleUpsertWorkOrderFollowup(request) {
       replace: body.replace === true,
       expectedWake: actor.expectedRoutedWake,
       ownerMemberId: actor.member.memberId,
-      ownerSuperMasterSessionId: actor.superMasterSessionId || existing.dispatchedBySuperMasterSessionId || (session.isSuperMaster ? session.sessionId : ''),
+      ownerSuperMasterSessionId: actor.superMasterSessionId
+        || (actor.project ? actor.project.coordinatorSessionId : '')
+        || existing.dispatchedBySuperMasterSessionId
+        || (session.isSuperMaster ? session.sessionId : ''),
       source: {
         originKind: actor.actorType === 'host' ? 'tool' : 'api',
         sourceMessageId: body.sourceMessageId || '',
@@ -5314,9 +5406,7 @@ async function handleUpsertWorkOrderFollowup(request) {
   if (!reg.ok) return { status: reg.status || 400, jsonBody: { error: reg.error, code: reg.code, followup: reg.followup || null } };
   let finalOrder = reg.workOrder;
   if (reg.shouldWakeNow) {
-    if (actor.project) {
-      finalOrder = await wakeFollowup(store, reg.workOrder);
-    } else if (reg.workOrder?.followupHook?.wakeOnTerminal) {
+    if (reg.workOrder?.followupHook?.wakeOnTerminal) {
       if (isUrgentFollowupTrigger(reg.workOrder, reg.workOrder.followupHook)) {
         await flushFollowupBatches(store, [reg.workOrder]);
         finalOrder = await store.getWorkOrder(sessionId, workOrderId) || reg.workOrder;
@@ -5353,7 +5443,7 @@ async function handleCancelWorkOrderFollowup(request) {
   const actor = await authenticateWorkOrderActor(request, store, session, { requireSourceMessage: true, body, nodeMap, verifierAction: 'followup' });
   if (!actor.ok) return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
   const existing = await store.getWorkOrder(sessionId, workOrderId);
-  if (!existing || existing.roomId !== sessionId || (actor.project && !projectOwnsOrder(actor.project, existing))) {
+  if (!existing || existing.roomId !== sessionId || (actor.project && !projectOwnsOrder(actor.project, existing, session))) {
     return { status: 404, jsonBody: { error: '派单记录不存在或不属于本群。', code: 'NOT_FOUND' } };
   }
   if (!await canAccessWorkOrderTargets(store, actor.member, existing, nodeMap)) {

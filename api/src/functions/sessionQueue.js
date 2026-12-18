@@ -20,7 +20,10 @@ const { sameOrder } = require('../lib/workOrderContinuation');
 
 const { app } = require('@azure/functions');
 const { authenticateMemberRequest, canMemberAccessSession, findMemberById, toPublicMember } = require('../lib/auth');
-const { activeCoordinatorProject, matchingProjectWorkspaces, projectOwnsOrder } = require('../lib/projects');
+const {
+  activeCoordinatorProject, buildProjectContextBlock, buildProjectOrchestrationPrompt,
+  matchingProjectWorkspaces, projectBackgroundWakeFields, projectOwnsOrder, resolveProjectOrderCoordinator, resolveProjectPhase,
+} = require('../lib/projects');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
 const { getStore, pendingTurnDigest } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, hostGroup, sessionGroup, sanitizeId, ROUTED_FOLLOWUP_ROLE } = require('../lib/protocol');
@@ -53,7 +56,7 @@ const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } 
 const { isDependencyStallWake, isDependencyStallWakeMessage, authorizeDependencyStallWake } = require('../lib/workOrderDependencyWake');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
 const { activeProjectForLead, isInteractiveProjectLead, isProjectCoordinator } = require('../lib/projects');
-const { projectCheckpointInputs, projectCheckpointPatch } = require('../lib/projectCoordinator');
+const { projectCheckpointInputs, projectCheckpointPatch, projectHandoverContext } = require('../lib/projectCoordinator');
 
 const GLOBAL_OUTBOX_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 const GLOBAL_OUTBOX_CLEANUP_LEASE_MS = 2 * 60 * 1000;
@@ -197,8 +200,7 @@ async function isReadonlyWatchSession(store, session) {
 }
 
 async function hasActiveProjectOrder(store, order) {
-  const project = await activeCoordinatorProject(store, await store.getSession(order.roomId));
-  return project && projectOwnsOrder(project, order);
+  return Boolean(await resolveProjectOrderCoordinator(store, order));
 }
 
 async function resolveQueueMember(store, memberId, session, targetHostId = '', envelope = null, allowLiveVerifier = false, appendCandidate = null) {
@@ -263,14 +265,19 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
       || !canMemberAccessSession(member, room, nodeMap.get(room.hostId) || null, nodeMap)
       || await isReadonlyWatchSession(store, room)) return null;
     if (room.archivedAt) {
-      if (appendOrder.projectId || !canReadPrimaryPhase(room, member, nodeMap)) return null;
-      const phases = await store.listSessionsForMember(member.memberId);
-      if (!phases.some((phase) => !phase.archivedAt && !phase.rolloverTargetId
-        && canReadPrimaryPhase(phase, member, nodeMap))) return null;
+      if (appendOrder.projectId) {
+        const phase = await resolveProjectPhase(store, room);
+        if (!phase || !projectOwnsOrder(phase.project, appendOrder, room)) return null;
+      } else {
+        if (!canReadPrimaryPhase(room, member, nodeMap)) return null;
+        const phases = await store.listSessionsForMember(member.memberId);
+        if (!phases.some((phase) => !phase.archivedAt && !phase.rolloverTargetId
+          && canReadPrimaryPhase(phase, member, nodeMap))) return null;
+      }
     }
     if (appendOrder.projectId && !workOrder) {
-      const project = await activeCoordinatorProject(store, room);
-      if (!project || !projectOwnsOrder(project, appendOrder)) return null;
+      const phase = await resolveProjectPhase(store, room);
+      if (!phase || !projectOwnsOrder(phase.project, appendOrder, room)) return null;
     }
   }
   if (envelope?.turnId?.startsWith('t_triage_handback_')) {
@@ -384,23 +391,28 @@ function serviceFor(store, overrides = {}) {
       const nodes = await store.listAgentNodes();
       const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
       if (!await authorizeNativeWakeSource(store, session, member, nodeMap, source, wake.turnId)) return null;
+      const projectLead = isInteractiveProjectLead(session);
+      const project = projectLead ? await activeCoordinatorProject(store, session) : null;
+      if (projectLead && (!project || project.ownerMemberId !== member.memberId)) return null;
       const dependencyWake = isDependencyStallWake(wake.turnId);
       const [policy, history] = await Promise.all([
-        loadSuperMasterPolicy(store, member, { orchestrateOnly: dependencyWake }),
-        store.listMessagePage(sessionId, { limit: 80 }),
+        loadSuperMasterPolicy(store, member, { orchestrateOnly: dependencyWake || projectLead }),
+        projectLead ? Promise.resolve({ messages: [] }) : store.listMessagePage(sessionId, { limit: 80 }),
       ]);
-      const handover = await prepareSuperMasterHandover(store, session, member, nodeMap, history.messages,
-        dependencyWake ? { activeWorkOrders: [] } : undefined);
+      const handover = projectLead
+        ? [buildProjectContextBlock(project), projectHandoverContext(session)].filter(Boolean).join('\n\n')
+        : await prepareSuperMasterHandover(store, session, member, nodeMap, history.messages,
+          dependencyWake ? { activeWorkOrders: [] } : undefined);
       const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
-        ...superMasterRunnerPayload(session, { background: true }),
+        ...(projectLead
+          ? projectBackgroundWakeFields(project, session)
+          : { ...superMasterRunnerPayload(session, { background: true }), workspacePath: session.workspacePath || undefined, isSuperMaster: true }),
         prompt: [handover, wake.prompt].filter(Boolean).join('\n'),
-        workspacePath: session.workspacePath || undefined,
         member: toPublicMember(member),
         sourceMessageId: source.messageId,
-        isSuperMaster: true,
-        superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy),
+        superMasterSystemPrompt: projectLead ? buildProjectOrchestrationPrompt(policy) : buildSuperMasterSystemPrompt(policy),
         hubMemoryContext: true,
-        localEditPolicy: policy.localEditPolicy || 'orchestrate_only',
+        localEditPolicy: projectLead ? 'orchestrate_only' : (policy.localEditPolicy || 'orchestrate_only'),
         executionMode: 'readonly',
         autoApprove: false,
         queueManaged: true,
@@ -481,14 +493,19 @@ async function pendingWakeRegistration(store, session, record) {
   const watchWake = turnId.startsWith('t_followup_watch_');
   const routedWake = session.sessionRole === require('../lib/workOrderFollowupBatch').ROUTED_FOLLOWUP_ROLE
     && session.hidden && !session.archivedAt && payload?.scopedFollowupRunner === true;
-  if ((!routedWake && !isInteractiveSuperMasterSession(session) && !(watchWake && isInteractiveProjectLead(session)))
+  const projectLead = isInteractiveProjectLead(session);
+  const validRolePayload = projectLead
+    ? !payload?.isSuperMaster && payload?.sessionRole === session.sessionRole && payload.projectId === session.projectId
+      && payload.turnProfile === 'project_coordinator_background'
+    : payload?.isSuperMaster === true;
+  if ((!routedWake && !isInteractiveSuperMasterSession(session) && !projectLead)
     || session.hostId !== hostId || wake?.hostId !== hostId
     || session.superMasterCompletedTurns?.[turnId] || session.superMasterLease?.expiresAt > Date.now()
     || wake.deliveredAt || existing?.deliveredAt
     || (existing && existing.hostId !== hostId)
     || envelope?.type !== EVENT_TYPES.TURN_START || envelope.hostId !== hostId
     || envelope.sessionId !== sessionId || envelope.turnId !== turnId
-    || payload?.isSuperMaster !== true || payload.queueManaged !== true
+    || !validRolePayload || payload.queueManaged !== true
     || payload.executionMode !== (watchWake ? 'no_tools' : 'readonly') || payload.autoApprove !== false
     || payload.member?.memberId !== session.memberId || payload.runnerEpoch !== runnerEpoch(session)
     || payload.runnerEpoch !== wake.runnerEpoch || !wake.sourceMessageId || payload.sourceMessageId !== wake.sourceMessageId) return null;
@@ -780,7 +797,8 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
   let isInternalHiddenRole = false;
   if (parentTurnId && hostId) {
     const current = await store.getSession(sessionId);
-    if (current && isOrdinarySuperMaster(current) && (current.archivedAt || current.rolloverTargetId)) return;
+    if (current && (isOrdinarySuperMaster(current) || isProjectCoordinator(current))
+      && (current.archivedAt || current.rolloverTargetId)) return;
     isInternalHiddenRole = Boolean(current && (
       current.sessionRole === VERIFIER_ROLE || current.sessionRole === 'super_master_lead_triage'
     ));
@@ -790,7 +808,7 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
     // An ACK removes the pending row before execution. A later Super Master
     // receipt is not evidence that an independent sibling stopped.
     const interactive = isInteractiveSuperMasterSession(current || {}) || isInteractiveProjectLead(current);
-    backgroundWake ||= Boolean(current && isOrdinarySuperMaster(current) && isBackgroundWake(parentTurnId));
+    backgroundWake ||= Boolean(current && (isOrdinarySuperMaster(current) || isProjectCoordinator(current)) && isBackgroundWake(parentTurnId));
     if (!receipt?.interruption && !interactive && current && current.kind !== 'room' && !current.workOrderId
       && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
       const parentTurn = current.queueActiveTurns[parentTurnId];
@@ -851,7 +869,7 @@ async function reconcileBackgroundWake(store, session, turnId, { idle, now, grac
   const { result } = await store.mutateSession(sessionId, async (latest) => {
     const wake = latest.superMasterActiveTurns?.[turnId];
     const queued = latest.queueActiveTurns?.[turnId];
-    if (!isInteractiveSuperMasterSession(latest) || latest.hostId !== hostId
+    if (!(isInteractiveSuperMasterSession(latest) || isInteractiveProjectLead(latest)) || latest.hostId !== hostId
       || runnerEpoch(latest) !== observed.runnerEpoch || wake?.hostId !== hostId
       || wake.runnerEpoch !== observed.runnerEpoch || wake.startedAt !== observed.startedAt
       || wake.sourceMessageId !== observed.sourceMessageId || wake.idleObservedAt !== observed.idleObservedAt
@@ -948,7 +966,7 @@ async function recoverHostQueues(store, hostId, {
     if (!assigned) continue;
     const superMaster = isInteractiveSuperMasterSession(session);
     const interactive = superMaster || isInteractiveProjectLead(session);
-    const wakes = new Set(superMaster ? Object.keys(session.superMasterActiveTurns || {}).filter((id) =>
+    const wakes = new Set(interactive ? Object.keys(session.superMasterActiveTurns || {}).filter((id) =>
       isBackgroundWake(id) && !session.queueActiveTurns?.[id]?.followupWakeTurnId) : []);
     const steers = interactive && Object.values(session.superMasterActiveTurns || {}).some((turn) => turn.steerParentTurnId);
     const hasQueueState = Boolean(

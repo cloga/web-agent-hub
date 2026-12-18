@@ -214,9 +214,71 @@ function projectRepos(project) {
   return [project.primaryRepo, ...(project.additionalRepos || [])].map(normalizeRepo).filter(Boolean);
 }
 
-function projectOwnsOrder(project, order, ledgerSessionId = project.coordinatorSessionId) {
-  return order.roomId === ledgerSessionId && order.projectId === project.projectId
+function projectOwnsOrder(project, order, ledgerSession = project?.coordinatorSessionId) {
+  if (!project || !order) return false;
+  const ledgerSessionId = typeof ledgerSession === 'string'
+    ? ledgerSession
+    : (ledgerSession && isReadableProjectPhase(project, ledgerSession) ? ledgerSession.sessionId : '');
+  return Boolean(ledgerSessionId) && order.roomId === ledgerSessionId && order.projectId === project.projectId
     && order.createdBy?.memberId === project.ownerMemberId && projectRepos(project).includes(normalizeRepo(order.configSnapshot?.projectRepo));
+}
+
+async function resolveProjectPhase(store, session) {
+  if (!isProjectCoordinator(session) || session.hidden || session.kind !== 'direct'
+    || session.isSuperMaster || session.workOrderId || session.targetWorkOrderId) return null;
+  const project = await store.getProject(session.memberId, session.projectId);
+  if (!project || project.archived || project.coordinatorPending || !isReadableProjectPhase(project, session)) return null;
+  return { project, phaseSession: session, isCurrentPhase: session.sessionId === project.coordinatorSessionId };
+}
+
+async function resolveProjectOrderCoordinator(store, order, { includeRollingOver = false } = {}) {
+  if (!order?.projectId || !order.roomId) return null;
+  const roomSession = await store.getSession(order.roomId);
+  const phase = await resolveProjectPhase(store, roomSession);
+  if (!phase || !projectOwnsOrder(phase.project, order, roomSession)) return null;
+  const { project } = phase;
+  const coordinator = project.coordinatorSessionId === roomSession.sessionId
+    ? roomSession
+    : await store.getSession(project.coordinatorSessionId);
+  if (!coordinator || !coordinator.hostId || !matchesCoordinator(project, coordinator)
+    || coordinator.hidden || coordinator.archivedAt
+    || (!includeRollingOver && coordinator.rolloverTargetId)) return null;
+  if (order.dispatchedBySuperMasterSessionId
+    && order.dispatchedBySuperMasterSessionId !== roomSession.sessionId
+    && order.dispatchedBySuperMasterSessionId !== coordinator.sessionId) {
+    const dispatchedBy = await store.getSession(order.dispatchedBySuperMasterSessionId);
+    if (!isReadableProjectPhase(project, dispatchedBy)) return null;
+  }
+  return { project, coordinator, roomSession };
+}
+
+function isProjectBackgroundWakeSource(message) {
+  const kind = message?.superMasterVerificationMeta?.kind;
+  return message?.role === 'system'
+    && ['work_order_followup', 'dependency_upstream_stalled', 'lead_triage_handback'].includes(kind);
+}
+
+function projectBackgroundWakeFields(project, session) {
+  const { runnerEpoch } = require('./superMaster');
+  const epoch = runnerEpoch(session);
+  return {
+    sessionRole: PROJECT_COORDINATOR_ROLE,
+    turnProfile: 'project_coordinator_background',
+    projectId: project.projectId,
+    projectName: project.name,
+    projectPrimaryRepo: project.primaryRepo,
+    projectRepos: projectRepos(project),
+    runnerEpoch: epoch,
+    sessionEpoch: epoch,
+    participantId: `sm_epoch_${epoch}`,
+    dshSessionId: undefined,
+    workspacePath: session.workspacePath || undefined,
+    ...(session.agentType === 'copilot' ? {
+      nativeContextEligible: true,
+      nativeContextSessionId: session.nativeContextSessionId || undefined,
+      nativeContextNeedsCheckpoint: session.nativeContextNeedsCheckpoint === true || undefined,
+    } : {}),
+  };
 }
 
 function projectLedgerContainsOrder(project, session, order) {
@@ -248,7 +310,7 @@ async function prepareProjectCoordinatorTurn(store, session, member, prompt) {
   };
 }
 
-async function authenticateProjectCoordinator(request, store, session, sourceMessageId, hostAuth) {
+async function authenticateProjectCoordinator(request, store, session, sourceMessageId, hostAuth, { allowBackgroundWake = false } = {}) {
   hostAuth ??= await authenticateHostRequestAsync(request, store);
   if (!hostAuth) return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Unauthorized' };
   const denied = PROJECT_COORDINATOR_SCOPE_DENIED;
@@ -258,10 +320,17 @@ async function authenticateProjectCoordinator(request, store, session, sourceMes
   const member = loadMembers().find((item) => item.memberId === project.ownerMemberId && item.role === ROLES.OWNER);
   if (!member || typeof sourceMessageId !== 'string' || !/^[\w.-]{1,80}$/.test(sourceMessageId)) return denied;
   const sourceMessage = await store.getMessage(session.sessionId, sourceMessageId);
-  if (sourceMessage?.role !== 'user' || sourceMessage.hidden || sourceMessage.peerMessageMeta
-    || (sourceMessage.senderId || sourceMessage.memberId) !== member.memberId
-    || (sourceMessage.senderType && !['user', 'human', 'member'].includes(sourceMessage.senderType))) return denied;
-  return { ok: true, project, member, sourceMessage, hostId: hostAuth.hostId };
+  const isHumanSource = sourceMessage?.role === 'user' && !sourceMessage.hidden && !sourceMessage.peerMessageMeta
+    && (sourceMessage.senderId || sourceMessage.memberId) === member.memberId
+    && (!sourceMessage.senderType || ['user', 'human', 'member'].includes(sourceMessage.senderType));
+  const isWakeSource = allowBackgroundWake && isProjectBackgroundWakeSource(sourceMessage);
+  if (!isHumanSource && !isWakeSource) return denied;
+  if (isWakeSource && !Object.values(session.superMasterActiveTurns || {}).some((turn) =>
+    turn.hostId === hostAuth.hostId && turn.sourceMessageId === sourceMessageId
+    && (turn.runnerEpoch || 1) === (session.runnerEpoch || 1))) {
+    return denied;
+  }
+  return { ok: true, project, member, sourceMessage, hostId: hostAuth.hostId, backgroundWake: Boolean(isWakeSource) };
 }
 
 const PROJECT_COORDINATOR_SCOPE_DENIED = {
@@ -279,7 +348,9 @@ async function authorizeProjectCoordinatorTool(request, store, query, { body, se
   const owner = authenticateMemberRequest(request);
   if (owner && (owner.role !== ROLES.OWNER || owner.memberId !== session?.memberId)) return PROJECT_COORDINATOR_SCOPE_DENIED;
   const host = owner && session?.hostId ? { hostId: session.hostId } : undefined;
-  const actor = await authenticateProjectCoordinator(request, store, session, sourceId, host);
+  const actor = await authenticateProjectCoordinator(request, store, session, sourceId, host, {
+    allowBackgroundWake: !owner,
+  });
   if (!actor.ok) return actor;
   if (!owner && !Object.values(session.superMasterActiveTurns || {}).some((turn) =>
     turn.hostId === actor.hostId && turn.sourceMessageId === sourceId && turn.runnerEpoch === (session.runnerEpoch || 1))) {
@@ -358,8 +429,10 @@ function isProjectWorkOrder(project, order, ownerSession) {
 }
 
 function projectMatchingHosts(project, hosts, nowMs) {
+  const repos = projectRepos(project);
   return hosts.flatMap((host) => {
-    const workspace = projectWorkspace(host, project.primaryRepo);
+    const workspace = projectWorkspace(host, repos[0])
+      || repos.slice(1).flatMap((repo) => matchingProjectWorkspaces(host, repo)).sort(workspaceOrder)[0];
     const online = isHostOnline(host, nowMs);
     if (!workspace || (!online && !host.registered)) return [];
     return [{
@@ -374,7 +447,7 @@ function projectMatchingHosts(project, hosts, nowMs) {
     || a.hostId.localeCompare(b.hostId)).slice(0, 20);
 }
 
-function buildProjectDirectory({ project, member, hosts, nodeMap, workOrders, nowMs }) {
+function buildProjectDirectory({ project, member, hosts, nodeMap, workOrders, phaseById, nowMs }) {
   const repos = projectRepos(project);
   const matchingHosts = hosts.flatMap((host) => {
     if (!host.registered || !isHostOnline(host, nowMs) || host.status === 'offline' || host.online === false
@@ -392,7 +465,8 @@ function buildProjectDirectory({ project, member, hosts, nodeMap, workOrders, no
       controlPlane: { toolchains }, resourcePressure, loadSummary, workspaces }];
   }).sort((a, b) => a.hostId.localeCompare(b.hostId));
   const activeOrders = workOrders.filter((order) => {
-    return projectOwnsOrder(project, order) && !isInternalWorkOrder(order)
+    const phase = phaseById.get(order.roomId);
+    return phase && projectOwnsOrder(project, order, phase) && !isInternalWorkOrder(order)
       && !order.closedAt && !order.archivedAt && !order.supersededBy && !order.stoppedAt
       && !order.humanResolvedAt && !CLOSED.has(order.status) && !CLOSED.has(order.verificationStatus)
       && (ACTIVE.has(order.status) || order.status === 'queued_blocked' || order.status === 'pending_verification'
@@ -463,10 +537,11 @@ function buildProjectOverview({ project, sessions, workOrders, memories, hosts, 
 module.exports = {
   activeCoordinatorProject, activeProjectForLead, applyProjectInput, authenticateProjectCoordinator, authorizeProjectCoordinatorTool,
   buildProjectContextBlock, buildProjectDirectory, buildProjectOrchestrationPrompt, buildProjectOverview, chooseProjectHost,
-  isReadableProjectPhase, PROJECT_COORDINATOR_SCOPE_DENIED,
+  isProjectBackgroundWakeSource, isReadableProjectPhase, projectBackgroundWakeFields, PROJECT_COORDINATOR_SCOPE_DENIED,
   canRequestProjectLeadLocalEdit, getProjectLeadLocalEditPolicy, isInteractiveProjectLead, isProjectHostHealthy, matchesProjectPhase,
   enableShareIfNotCoordinator, isProjectCoordinator, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator, normalizeRepo, optionalResourceId,
   prepareProjectCoordinatorTurn, projectError, projectLedgerContainsOrder, projectMatchingHosts, projectOwnsOrder, projectRepos, projectRepoScopes,
+  resolveProjectOrderCoordinator, resolveProjectPhase,
   projectWorkspace, matchingProjectWorkspaces, scopedProjectMemories,
   validateFields, validateProjectId,
   stripProjectContextFromHistory,

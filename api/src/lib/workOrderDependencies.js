@@ -536,7 +536,7 @@ function queuedDependencyBasis(order) {
   return [
     dependsOn, conflictScope, conflictPaths, dependencyState, dependencyRecovery, queuedDispatchSpec, targetHostIds,
     configSnapshot?.projectRepo, configSnapshot?.executionMode, configSnapshot?.deliveryContract,
-    order.roomId, order.projectRepo, order.targetHostId, order.createdBy?.memberId, order.continuationOf, order.pivotRoot, order.explicitContinuation,
+    order.roomId, order.projectId, order.projectRepo, order.targetHostId, order.createdBy?.memberId, order.continuationOf, order.pivotRoot, order.explicitContinuation,
     order.pendingApproval, order.pendingHumanApproval, order.escalationTier, order.escalationMeta?.blockerCategory,
     order.riskTier, order.verificationScopeRequiresApproval, order.dispatchSource, order.prompt, configSnapshot?.detectedHighRiskActions,
     order.triageState, order.verificationStatus, order.taskType, order.acceptanceCriteria,

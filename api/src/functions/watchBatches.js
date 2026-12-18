@@ -4,8 +4,11 @@ const { app } = require('@azure/functions');
 const { authenticateMemberRequest, authenticateHostRequestAsync, findMemberById, canMemberAccessSession } = require('../lib/auth');
 const { getStore } = require('../lib/store');
 const { sanitizeId } = require('../lib/protocol');
+const { ROLES } = require('../lib/protocol');
 const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
-const { authorizeProjectCoordinatorTool, isProjectCoordinator, PROJECT_COORDINATOR_SCOPE_DENIED } = require('../lib/projects');
+const {
+  activeCoordinatorProject, authorizeProjectCoordinatorTool, isProjectCoordinator, PROJECT_COORDINATOR_SCOPE_DENIED,
+} = require('../lib/projects');
 const { WatchBatchError, canReadProjectWatchBatch, canWatchOrder, createWatchBatch, closeWatchBatch } = require('../lib/watchBatch');
 
 const reply = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
@@ -25,10 +28,21 @@ async function handleWatchBatches(request, store = getStore()) {
     try { body = await request.json(); } catch { return reply(400, { error: 'Invalid JSON body.' }); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return reply(400, { error: 'Expected a JSON object.' });
   }
-  const projectRequest = isProjectCoordinator(session) || query.has('projectCoordinatorSessionId') || Object.hasOwn(body, 'projectCoordinatorSessionId');
-  const projectAuth = projectRequest ? await authorizeProjectCoordinatorTool(request, store, query, {
-    body, sessionId,
-  }) : null;
+  const hasCoordinatorParam = query.has('projectCoordinatorSessionId') || Object.hasOwn(body, 'projectCoordinatorSessionId');
+  const projectSession = isProjectCoordinator(session);
+  const projectRequest = projectSession || hasCoordinatorParam;
+  let projectAuth = null;
+  if (projectRequest) {
+    if (memberAuth && !hasCoordinatorParam && projectSession) {
+      const project = memberAuth.role === ROLES.OWNER && memberAuth.memberId === session.memberId
+        ? await activeCoordinatorProject(store, session) : null;
+      projectAuth = project
+        ? { ok: true, project, member: memberAuth, session, mode: 'member' }
+        : PROJECT_COORDINATOR_SCOPE_DENIED;
+    } else {
+      projectAuth = await authorizeProjectCoordinatorTool(request, store, query, { body, sessionId });
+    }
+  }
   if (projectAuth && !projectAuth.ok) return reply(projectAuth.status, projectAuth);
   const member = projectAuth?.member || memberAuth || findMemberById(session?.memberId);
   const nodeMap = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
