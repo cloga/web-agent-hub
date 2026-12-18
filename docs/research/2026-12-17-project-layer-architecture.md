@@ -72,7 +72,13 @@ Following [OWASP object-level authorization](https://owasp.org/API-Security/edit
 
 - PR snapshots require a configured GitHub repo. Read-only asks require an exact Project repo, an online matching checkout for every target, and a receipt bound to the calling phase. Unscoped remote MCP is not available on Project asks. GitHub Auth diagnostics include only profiles linked to matching GitHub workspaces, without OAuth setup IDs.
 - Reference listing, search and reads accept only the current phase and this Project's own archived phases. WatchBatch validates each order and continuation hop against those ledgers, including before a durable no-tools wake. An explicit foreign target returns `403 PROJECT_COORDINATOR_SCOPE_DENIED`, not a partial dispatch.
-- The Owner's `localEditPolicy` is enforced by both runtimes. Work-order actions continue to use the Owner's policy gates; delegation, verification and custom guards are also in the scoped system prompt. Project instructions and scoped Hub Memory remain separate. No Chief global tools, credential mutations, new runtime or storage migration.
+- Work-order actions continue to use the Owner's policy gates; delegation, verification and custom guards are also in the scoped system prompt. Project instructions and scoped Hub Memory remain separate. No Chief global tools, credential mutations, new runtime or storage migration.
+
+### Project Lead local execution controls (2026-12-18)
+
+Project Lead is `orchestrate_only` on both adapters unless the Project Owner enables `leadLocalEditPolicy: allow_local_edit` in Project Settings or checks **本轮允许本机执行** for one message. An absent or unknown stored value fails closed; Chief's separate local-edit policy is not inherited. Local execution still respects the selected execution mode, and scoped tools keep their existing human-boundary, delegation, push-health, and Owner guards.
+
+The composer resets the checkbox as it submits. The Hub checks the Owner and Project binding at dispatch, stores `localEditOverride: turn_once` on that user message, and never treats the badge or recovery history as authorization for a new turn. Turns that allow local edits run separately from steerable orchestration-only turns. The scoped directory and other Wave 2 tools remain available during the hard lock.
 
 ## Project sidebar navigation
 

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { createDeliveryLifecycleTracker } from '../../shared/deliveryLifecycle.mjs';
+import { isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
 
 const SHA_A = 'a'.repeat(40);
 
@@ -25,6 +26,7 @@ test('Project Lead exposes only ledger-bound orchestration on both adapters', as
       'read_session_reference', 'stop_task',
     ]);
     for (const tool of tools.values()) {
+      assert.equal(isToolAllowedUnderLocalEditPolicy(tool.name, 'orchestrate_only'), true, tool.name);
       assert.ok(!Object.hasOwn(tool.parameters.properties, 'roomId'));
       assert.ok(!Object.hasOwn(tool.parameters.properties, 'explicitApproval'));
     }

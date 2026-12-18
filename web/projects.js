@@ -13,6 +13,12 @@
     description: ['Description', '描述'], instructions: ['Project instructions (do not enter credentials)', '项目规则（请勿输入凭据）'],
     basics: ['Basic information', '基础信息'], routing: ['Repository & host', '仓库与宿主机'],
     guidance: ['Description & instructions', '描述与项目规则'],
+    leadLocalEditPolicy: ['Allow Project Lead to edit and run commands locally', '允许 Project Lead 本机直接编辑/运行命令'],
+    leadLocalEditHelp: ['Off: local writes and commands are blocked; dispatch coding and tests to isolated worktrees. On: this Project Lead can edit and run commands locally within the selected execution mode.',
+      '关闭：硬拦截本机编辑与命令，改代码、跑测试须派发到独立 worktree。开启：该项目的 Lead 可按所选执行模式在本机编辑和运行命令。'],
+    leadLocalEditOff: ['Off · orchestration only', '关闭 · 仅编排'],
+    leadLocalEditOn: ['On · allow local execution', '开启 · 允许本机执行'],
+    leadLocalEditOnce: ['Allow local execution this turn', '本轮允许本机执行'],
     defaultHostId: ['Preferred host', '首选宿主机'], autoHost: ['Automatic (no preference)', '自动选择（不指定）'],
     hostHelp: ['Automatic uses an eligible online host for the primary repository.', '自动选择会使用符合主仓库要求的在线宿主机。'],
     savedHostUnavailable: ['Not in the current host list', '不在当前宿主机列表中'],
@@ -45,7 +51,29 @@
   const foldStorageKey = 'hub_projects_fold_v1';
   const controls = Object.fromEntries(['inbox', 'memory', 'settings'].map((key) => [key, document.getElementById(`project-${key}-btn`)]));
   const badge = document.getElementById('project-inbox-badge');
+  const overrideChip = document.getElementById('project-local-edit-once');
+  const localEditOverride = createLocalEditOverride(overrideChip, overrideChip.querySelector('input'), overrideChip.querySelector('span'));
   let view;
+
+  function createLocalEditOverride(chip, checkbox, text) {
+    let sessionId;
+    return {
+      render(session, project) {
+        const nextId = project && session?.sessionRole === 'project_coordinator' && !session.isSuperMaster
+          && !session.rolloverTargetId && session.scopeKind !== 'fleet_ops' && session.memberId === project.ownerMemberId
+          && project.leadLocalEditPolicy !== 'allow_local_edit' ? session.sessionId : '';
+        if (nextId !== sessionId || !nextId) checkbox.checked = false;
+        sessionId = nextId;
+        chip.hidden = !sessionId;
+        text.textContent = label('leadLocalEditOnce');
+      },
+      take(targetSessionId) {
+        if (!sessionId || targetSessionId !== sessionId || !checkbox.checked) return false;
+        checkbox.checked = false;
+        return true;
+      },
+    };
+  }
 
   function node(tag, text, className) {
     const element = document.createElement(tag);
@@ -72,6 +100,7 @@
     view?.dialog.close();
     view?.dialog.remove();
     view = undefined;
+    localEditOverride.render(null, null);
     for (const control of Object.values(controls)) control?.classList.add('hidden');
   }
 
@@ -271,6 +300,7 @@
     const changed = current.active?.projectId !== project?.projectId;
     if (changed && current.active && current.dialog.open) current.dialog.close();
     current.active = project;
+    localEditOverride.render(session, project);
     if (changed) current.ledger = project ? { projectId: project.projectId, orders: [] } : null;
     for (const [key, control] of Object.entries(controls)) {
       if (!control) continue;
@@ -405,7 +435,15 @@
     const routing = group('routing', fieldRow('primaryRepo', 'input', { max: 1024, required: true, hint: 'repoHelp' }),
       fieldRow('defaultHostId', 'select', { hint: 'hostHelp' }), fieldRow('additionalRepos', 'textarea', { max: 5124 }));
     const guidance = group('guidance', fieldRow('description', 'textarea', { max: 400 }),
-      fieldRow('instructions', 'textarea', { max: 4000 }));
+      fieldRow('instructions', 'textarea', { max: 4000 }),
+      fieldRow('leadLocalEditPolicy', 'select', { hint: 'leadLocalEditHelp' }));
+    for (const [value, key] of [['orchestrate_only', 'leadLocalEditOff'], ['allow_local_edit', 'leadLocalEditOn']]) {
+      const option = node('option', label(key));
+      option.value = value;
+      fields.leadLocalEditPolicy.append(option);
+    }
+    const savedLocalEditPolicy = project?.leadLocalEditPolicy === 'allow_local_edit' ? 'allow_local_edit' : 'orchestrate_only';
+    fields.leadLocalEditPolicy.value = savedLocalEditPolicy;
     content.append(basics, routing, guidance);
 
     if (!project) {
@@ -494,6 +532,7 @@
       line.textContent = label('loading');
       try {
         const input = Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value]));
+        if (project && input.leadLocalEditPolicy === savedLocalEditPolicy) delete input.leadLocalEditPolicy;
         input.additionalRepos = input.additionalRepos.split('\n').filter((repo) => repo.trim());
         input.archived = archive.checked;
         const data = await current.api(endpoint(project?.projectId), {
@@ -657,6 +696,7 @@
   }
   window.HubProjects = {
     section, reset, refreshLedger, setCollapsed, isCollapsed: () => view?.collapsed ?? true,
+    takeLocalEditOverride: localEditOverride.take,
     remember(project) { if (view && project) rememberProject(view, project); },
   };
 })();

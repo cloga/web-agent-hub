@@ -16,7 +16,9 @@ const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { resolveDirectChatReasoning } = require('./chatPreferences');
 const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
 const { hasActiveBackgroundWake, pendingWakeYieldPatch, reconcileDeferredBackgroundWake } = require('./backgroundWakePriority');
-const { activeProjectForLead, isInteractiveProjectLead, isProjectCoordinator } = require('./projects');
+const {
+  activeProjectForLead, canRequestProjectLeadLocalEdit, getProjectLeadLocalEditPolicy, isInteractiveProjectLead, isProjectCoordinator,
+} = require('./projects');
 
 const MAX_QUEUE_ITEMS = 20;
 const EDIT_TTL_MS = 45000;
@@ -418,6 +420,9 @@ function createQueueService({
       const now = new Date().toISOString();
       let patch = {};
       if (method === 'POST') {
+        if (body.allowLocalEditOnce === true && !canRequestProjectLeadLocalEdit(latest, member)) {
+          throw new QueueError(403, 'Only the Project Owner can grant local execution for a Project Lead turn.');
+        }
         const interactiveSuperMaster = isInteractiveSuperMasterSession(latest);
         if (interactiveSuperMaster && latest.memberId !== member.memberId) {
           throw new QueueError(403, 'Only the Super Master owner may send this session.');
@@ -476,6 +481,7 @@ function createQueueService({
           ...(pageContext ? { pageContext } : {}),
           ...(body.executionMode ? { executionMode: body.executionMode } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
+          ...(body.allowLocalEditOnce === true ? { allowLocalEditOnce: true } : {}),
           clientItemId: key, createdBy: member.memberId, createdAt: now, updatedAt: now,
         });
         patch = {
@@ -801,7 +807,8 @@ function createQueueService({
     const owner = crypto.randomUUID();
     const { session, result: claim } = await store.mutateSession(sessionId, async (latest) => {
       if (isClosedQueuePhase(latest)) return { abort: true };
-      if (isProjectCoordinator(latest) && !await activeProjectForLead(store, latest)) return { abort: true };
+      const project = isProjectCoordinator(latest) ? await activeProjectForLead(store, latest) : null;
+      if (isProjectCoordinator(latest) && !project) return { abort: true };
       const previous = latest.queueDispatch;
       if (previous && Date.parse(previous.leaseExpiresAt) > now) return { abort: true };
       const rebuildInput = previous?.inputOutboxId && usesRunnerLedger(latest);
@@ -832,7 +839,9 @@ function createQueueService({
       }
       if (!previous && steerItemId && isInteractiveProjectLead(latest) && hasActiveTurns(latest)) {
         const parents = Object.values(latest.queueActiveTurns || {}).filter((turn) => !turn.parentTurnIds?.length);
-        if (parents.length !== 1 || parents[0].cancelRequestedAt || item.reasoningEffort || item.attachments?.length
+        if (parents.length !== 1 || parents[0].cancelRequestedAt || parents[0].localEditPolicy !== 'orchestrate_only'
+          || getProjectLeadLocalEditPolicy(project) !== 'orchestrate_only' || item.allowLocalEditOnce === true
+          || item.reasoningEffort || item.attachments?.length
           || item.pageContext || (item.executionMode && item.executionMode !== 'autopilot')) return { abort: true };
       }
       if (!previous && item.awaitingSettleConfirm) return { abort: true };
@@ -1046,6 +1055,7 @@ function createQueueService({
           ...(entry.envelope.payload?.turnProfile === 'super_master_interactive' ? { interactivePressure: true } : {}),
           ...(entry.envelope.payload?.turnProfile === 'super_master_interactive' || projectLead
             ? { pageContextFree: !sanitizePageContext(claim.item.pageContext) } : {}),
+          ...(projectLead && entry.envelope.payload.localEditPolicy ? { localEditPolicy: entry.envelope.payload.localEditPolicy } : {}),
           ...(entry.envelope.payload?.superMasterNativeAutopilot ? { superMasterNativeAutopilot: true } : {}),
           ...(entry.envelope.payload?.restartReplayEligible === true ? { restartReplayEligible: true } : {}),
           ...(claim.reservation.memberId ? { memberId: String(claim.reservation.memberId).slice(0, 80) } : {}),
@@ -1058,7 +1068,7 @@ function createQueueService({
           ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
             ? { nativeReplayMessageId: claim.item.nativeReplayMessageId } : {}),
           ...(claim.reservation.steeredBy ? { steeredBy: claim.reservation.steeredBy } : {}),
-          ...(claim.reservation.deliveryMode === 'steer'
+          ...(claim.reservation.deliveryMode === 'steer' && (!projectLead || entry.envelope.payload.deliveryMode === 'steer')
             ? { parentTurnIds: claim.reservation.superMasterSteerParentTurnId ? [claim.reservation.superMasterSteerParentTurnId] : parents } : {}),
         };
         const handoverPhase = envelopes[0]?.envelope.payload?.handoverPhase;

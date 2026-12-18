@@ -9,7 +9,8 @@ const crypto = require('node:crypto');
 const { redact, prepareRunawayTurnRecorder } = require('../lib/anomalyInbox');
 const { app } = require('@azure/functions');
 const {
-  activeProjectForLead, enableShareIfNotCoordinator, isInteractiveProjectLead, isProjectCoordinator,
+  activeProjectForLead, canRequestProjectLeadLocalEdit, enableShareIfNotCoordinator, getProjectLeadLocalEditPolicy,
+  isInteractiveProjectLead, isProjectCoordinator,
   prepareProjectCoordinatorTurn, stripProjectContextFromHistory,
 } = require('../lib/projects');
 const { ensureProjectLeadHost, projectHandoverContext, projectLeadRunnerPayload } = require('../lib/projectCoordinator');
@@ -2194,6 +2195,9 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   }
   const promptInput = allowContentAlias && !Object.hasOwn(body, 'prompt') ? body.content : body.prompt;
   body = { ...body, prompt: String(promptInput || '').trim() };
+  if (body.allowLocalEditOnce === true && !canRequestProjectLeadLocalEdit(session, member)) {
+    return projectLocalEditForbidden();
+  }
   if (isProjectCoordinator(session) && !await activeProjectForLead(store, session)) {
     return { status: 409, jsonBody: { error: 'Open the current Project Lead chat before sending.', code: 'PROJECT_SESSION_UNAVAILABLE' } };
   }
@@ -2218,6 +2222,10 @@ function preparationConflict() {
   return new QueueError(409, 'Preparation was cancelled or replaced; command was not dispatched.');
 }
 
+function projectLocalEditForbidden() {
+  return { status: 403, jsonBody: { error: 'Only the Project Owner can grant local execution for a Project Lead turn.' } };
+}
+
 async function submitTurnForMember(store, session, member, body, options = {}) {
   if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
     return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
@@ -2226,6 +2234,9 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
   const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
   if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
     return { status: 403, jsonBody: { error: 'Host not permitted.' } };
+  }
+  if (body.allowLocalEditOnce === true && !canRequestProjectLeadLocalEdit(session, member)) {
+    return projectLocalEditForbidden();
   }
   const dispatchPreparedTurn = options.dispatch || dispatchTurnStartReliably;
   let pageContext;
@@ -2780,7 +2791,15 @@ async function submitDirectTurn({
     ? await resolveReplyToContext(store, sessionId, rawReplyToMessageId)
     : null;
   const replyToMessageId = replyCtx ? replyCtx.messageId : '';
-  const { effectivePrompt, projectSender, projectTurnFields } = await prepareProjectCoordinatorTurn(store, session, member, buildPromptWithReplyQuote(prompt, replyCtx));
+  const { project, effectivePrompt, projectSender, projectTurnFields } = await prepareProjectCoordinatorTurn(
+    store, session, member, buildPromptWithReplyQuote(prompt, replyCtx));
+  const canEdit = project && canRequestProjectLeadLocalEdit(session, member);
+  const projectDefault = getProjectLeadLocalEditPolicy(canEdit ? project : null);
+  const localEditOverride = canEdit && projectDefault === 'orchestrate_only' && body.allowLocalEditOnce === true
+    && !options.nativeReplayMessageId ? 'turn_once' : '';
+  const projectLeadLocalEditPolicy = localEditOverride ? 'allow_local_edit' : projectDefault;
+  // A local-edit turn must start with its own tools, not inherit the running turn's tools via Steer.
+  if (isProjectLeadTurn && projectLeadLocalEditPolicy === 'allow_local_edit' && deliveryMode === 'steer') deliveryMode = 'normal';
   const replaySource = options.nativeReplayMessageId && await store.getMessage(sessionId, options.nativeReplayMessageId);
   if (options.nativeReplayMessageId && (!(isInteractiveSuperMasterSession(session) || isProjectLeadTurn)
     || replaySource?.role !== 'user' || replaySource.hidden)) {
@@ -2837,6 +2856,7 @@ async function submitDirectTurn({
     ...(model.explicitModel ? { requestedModel: model.explicitModel } : {}),
     ...(executionMode ? { executionMode } : {}),
     ...(superMasterOrchestrateOnly ? { superMasterOrchestrateOnly: true } : {}),
+    ...(localEditOverride ? { localEditOverride } : {}),
   }, { insertOnly: Boolean(inputOutboxId) });
   if (inputOutboxId) options.onInputSaved?.(userMessage);
 
@@ -2849,7 +2869,7 @@ async function submitDirectTurn({
 
   const turnPolicy = usesRunnerLedger ? await resolveInteractiveTurnPolicy({
     store, member, session, orchestrateOnly: superMasterOrchestrateOnly,
-    projectLead: isProjectLeadTurn, history, turnOverrideEffort: rawSuperMasterTurnReasoningOverride,
+    projectLead: isProjectLeadTurn, projectLeadLocalEditPolicy, history, turnOverrideEffort: rawSuperMasterTurnReasoningOverride,
     prompt, effectivePrompt, attachments, pageContext,
   }) : {};
   const { reasoning: superMasterReasoningRouting, systemPrompt: superMasterSystemPrompt,

@@ -98,8 +98,10 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       ...(adapterType === 'copilot-cli' ? { nativeContextEligible: true, nativeContextSessionId: 'native-lead' } : {}),
     };
     await start('trusted', '', payload, 'server', 'project-lead');
-    await start('untrusted', '', { ...payload, foregroundInteractive: undefined }, undefined, 'untrusted-project-lead');
-    const [trusted, untrusted] = calls;
+    await start('allowed', '', { ...payload, localEditPolicy: 'allow_local_edit' }, 'server', 'project-lead');
+    await start('default', '', { ...payload, localEditPolicy: undefined }, 'server', 'project-lead');
+    await start('untrusted', '', { ...payload, localEditPolicy: 'allow_local_edit', foregroundInteractive: undefined }, undefined, 'untrusted-project-lead');
+    const [trusted, allowed, defaulted, untrusted] = calls;
     assert.match(trusted.prompt, /<capability_packs_runtime_status>/);
     assert.match(trusted.prompt, /\.hub-capabilities\/toolkit/);
     assert.match(trusted.prompt, /已缓存/);
@@ -115,7 +117,28 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.doesNotMatch(untrusted.prompt, /capability_packs_runtime_status/);
     assert.equal(untrusted.nativeContextSessionId, undefined);
     assert.equal(untrusted.systemPrompt, undefined);
-    assert.equal(untrusted.localEditPolicy, undefined);
+    assert.equal(untrusted.localEditPolicy, 'orchestrate_only');
+    assert.equal(untrusted.executionMode, 'readonly');
+    assert.equal(allowed.localEditPolicy, 'allow_local_edit');
+    assert.equal(allowed.executionMode, 'autopilot');
+    assert.equal(defaulted.localEditPolicy, 'orchestrate_only');
+    assert.equal(defaulted.executionMode, 'readonly');
+  });
+
+  test(`${adapterType}: Steer cannot reuse a Project Lead turn with local write access`, async (t) => {
+    const h = harness(t, adapterType);
+    const lead = { sessionRole: 'project_coordinator', foregroundInteractive: true, executionMode: 'autopilot' };
+    const active = h.start('local', '', { ...lead, localEditPolicy: 'allow_local_edit' }, 'server', 'project-lead');
+    await until(() => h.gates.has('local'));
+    await h.start('next', '', { ...lead, deliveryMode: 'steer' }, 'server', 'project-lead');
+    assert.equal(h.steers.length, 0);
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 1);
+    assert.equal(h.calls[0].signal.aborted, false);
+    h.gates.get('local')();
+    await active;
+    await until(() => h.gates.has('next'));
+    assert.equal(h.calls[1].executionMode, 'readonly');
+    h.gates.get('next')();
   });
 
   test(`${adapterType}: uncapped cross-session turns run concurrently and drain in session order`, async (t) => {

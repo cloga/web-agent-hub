@@ -352,10 +352,13 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       else if (response.status() >= 400) errors.push(`${response.status()} ${response.url()}`);
     });
     let project = { name: 'Platform', slug: 'platform', primaryRepo: 'acme/platform', additionalRepos: ['acme/docs'],
-      projectId: 'proj_platform', defaultHostId: 'retired-host' };
+      projectId: 'proj_platform', ownerMemberId: 'probe', defaultHostId: 'retired-host' };
     let session, archivedPhase, created, backedPhase = false, failHostRefresh = false, role = 'member';
     let bindings = 0, scopedReads = 0, decisions = 0, chatLedgerReads = 0;
     const phaseRequests = [];
+    let releaseTurn;
+    const turnResponse = new Promise((resolve) => { releaseTurn = resolve; });
+    t.after(releaseTurn);
     const chief = { sessionId: 'chief', title: 'Chief', isSuperMaster: true, memberId: 'probe' };
     const otherLead = { sessionId: 'other-lead', title: 'Other Lead', sessionRole: 'project_coordinator',
       projectId: 'proj_other', memberId: 'probe' };
@@ -459,6 +462,19 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
         sessions: [session, archivedPhase, chief, otherLead].filter(Boolean),
       });
       const [, sessionId, endpoint] = pathname.match(/^\/api\/sessions\/([^/]+)\/(messages|work-orders)$/) || [];
+      if (pathname === `/api/sessions/${session?.sessionId}/turns` && method === 'POST') {
+        const body = route.request().postDataJSON();
+        await turnResponse;
+        const turnId = 'turn-once';
+        const message = { turnId, messageId: 'message-once', role: 'user', content: body.prompt, localEditOverride: 'turn_once' };
+        await store.appendMessage(session.sessionId, message);
+        return json({ turnId, message }, 202);
+      }
+      if (pathname === `/api/sessions/${session?.sessionId}/queue` && method === 'POST') {
+        const body = route.request().postDataJSON();
+        return json({ sessionId: session.sessionId, queueVersion: 1,
+          queuedTurns: [{ ...body, id: 'queued-without-grant', sessionId: session.sessionId }] }, 201);
+      }
       if (endpoint === 'messages') {
         if (backedPhase && (sessionId === session.sessionId || sessionId === archivedPhase?.sessionId)) {
           const result = await handleListMessages({ headers, params: { sessionId }, url: route.request().url() });
@@ -625,6 +641,11 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     assert.equal(await preferred.inputValue(), 'retired-host');
     assert.match(await preferred.locator('option:checked').textContent(), /不在当前宿主机列表中/);
     await dialog.locator('[name=name]').fill('Platform edited');
+    const policy = dialog.getByRole('combobox', { name: '允许 Project Lead 本机直接编辑/运行命令' });
+    assert.equal(await policy.inputValue(), 'orchestrate_only');
+    await policy.selectOption('allow_local_edit');
+    await policy.scrollIntoViewIfNeeded();
+    await capture('local-edit-settings');
     assert.equal(await repo.evaluate((el) => getComputedStyle(el).fontSize), touch ? '16px' : '14px');
     assert.ok(await repo.evaluate((el) => el.readOnly));
     assert.ok(await inBounds());
@@ -642,7 +663,12 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await save.click();
     await dialog.waitFor({ state: 'hidden' });
     assert.equal(project.defaultHostId, 'retired-host');
+    assert.equal(project.leadLocalEditPolicy, 'allow_local_edit');
+    const chip = page.getByRole('checkbox', { name: '本轮允许本机执行' });
+    assert.equal(await chip.isVisible(), false);
     await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
+    assert.equal(await policy.inputValue(), 'allow_local_edit');
+    await policy.selectOption('orchestrate_only');
     await card.getByRole('button', { name: '设为首选' }).click();
     assert.equal(await preferred.inputValue(), 'host-0');
     if (width === 360) {
@@ -707,6 +733,33 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     assert.equal(new URL(page.url()).searchParams.get('session'), successorId);
     assert.deepEqual(phaseRequests, [{ action: 'compact', fromSessionId: 's_coord' }, { action: 'rollover', fromSessionId: 's_coord' }]);
     await page.waitForLoadState('networkidle');
+    await chip.waitFor();
+    assert.equal(await chip.isChecked(), false);
+    assert.ok((await page.locator('#project-local-edit-once').boundingBox()).height >= 36);
+    await chip.check();
+    const prompt = page.locator('#prompt-input');
+    await prompt.fill('One local turn');
+    await capture('local-edit-once');
+    const send = page.locator('#send-btn');
+    const [submission] = await Promise.all([
+      page.waitForRequest((request) => new URL(request.url()).pathname === `/api/sessions/${successorId}/turns`),
+      send.click(),
+    ]);
+    assert.equal(submission.postDataJSON().allowLocalEditOnce, true);
+    assert.equal(await chip.isChecked(), false, 'reset before the dispatch response');
+    releaseTurn();
+    await page.getByText('本轮已允许本机执行', { exact: true }).waitFor();
+    await page.locator('#stop-btn').waitFor();
+    await prompt.fill('Next turn without local permission');
+    await page.locator('#steer-btn').waitFor();
+    assert.ok(await page.locator('.composer-toolbar').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    await capture('local-edit-streaming');
+    const [next] = await Promise.all([
+      page.waitForRequest((request) => request.method() === 'POST'
+        && new URL(request.url()).pathname === `/api/sessions/${successorId}/queue`),
+      send.click(),
+    ]);
+    assert.equal(Object.hasOwn(next.postDataJSON(), 'allowLocalEditOnce'), false);
     if (touch) await page.locator('#menu-btn').tap();
     await disclosure.click();
     assert.equal(await disclosure.getAttribute('aria-expanded'), 'false', 'an active coordinator can be manually folded');
@@ -717,6 +770,7 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     assert.equal(chiefHistory.status(), 200);
     await chiefHistory.finished();
     await page.waitForURL((url) => url.searchParams.get('session') === 'chief');
+    assert.equal(await chip.isVisible(), false);
     await page.waitForLoadState('networkidle');
     await page.goto(`${site.url}/?session=${successorId}`);
     await previous.waitFor();

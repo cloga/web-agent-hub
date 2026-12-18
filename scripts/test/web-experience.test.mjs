@@ -6,6 +6,39 @@ import { test } from 'node:test';
 const app = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
 const timeline = fs.readFileSync(new URL('../../web/live-stream-timeline.js', import.meta.url), 'utf8');
 
+test('the Project Lead composer consumes a grant once and never into another session', () => {
+  const projects = fs.readFileSync(new URL('../../web/projects.js', import.meta.url), 'utf8');
+  const chip = { hidden: true };
+  const checkbox = { checked: false };
+  const text = {};
+  const context = vm.createContext({ chip, checkbox, text, label: () => 'This turn only' });
+  const start = projects.indexOf('  function createLocalEditOverride(');
+  assert.ok(start >= 0);
+  vm.runInContext(projects.slice(start, projects.indexOf('\n  function ', start + 3)), context);
+  const control = context.createLocalEditOverride(chip, checkbox, text);
+  const lead = { sessionId: 'lead', memberId: 'owner', sessionRole: 'project_coordinator' };
+  const project = { ownerMemberId: 'owner' };
+  control.render(lead, project);
+  assert.equal(chip.hidden, false);
+  assert.equal(checkbox.checked, false);
+  checkbox.checked = true;
+  control.render(lead, project);
+  assert.equal(control.take('other-session'), false);
+  assert.equal(control.take('lead'), true);
+  assert.equal(checkbox.checked, false);
+  assert.equal(control.take('lead'), false);
+
+  checkbox.checked = true;
+  control.render(lead, { ...project, leadLocalEditPolicy: 'allow_local_edit' });
+  assert.equal(chip.hidden, true);
+  assert.equal(control.take('lead'), false);
+  for (const session of [{ ...lead, isSuperMaster: true }, { ...lead, scopeKind: 'fleet_ops' },
+    { ...lead, memberId: 'guest' }]) {
+    control.render(session, project);
+    assert.equal(chip.hidden, true);
+  }
+});
+
 test('sidebar section order excludes Favorites and mounts Projects before Machines', () => {
   const expected = ['super-master', 'projects', 'machines', 'rooms', 'game-room'];
   const context = vm.createContext({});
