@@ -43,6 +43,11 @@ function compatibleProjectModel(host, model) {
   return model && Array.isArray(host?.models) && host.models.includes(model) ? model : '';
 }
 
+function projectLeadTurnBody(body, current, target, hostMap) {
+  if (target.hostId === current.hostId && target.agentType === current.agentType) return body;
+  return { ...body, model: compatibleProjectModel(hostMap.get(target.hostId), body.model) };
+}
+
 function placementFields(session, target) {
   const fields = workspaceFields(target);
   if (fields.hostId === session.hostId && fields.agentType === session.agentType) return fields;
@@ -309,6 +314,6 @@ async function transitionProjectLead(store, project, session, hosts, { reset = f
 }
 
 module.exports = {
-  compactProjectLead, compatibleProjectModel, currentProjectHost, ensureProjectLeadHost, projectCheckpointInputs, projectCheckpointPatch,
-  projectHandoverContext, projectLeadConflict, projectLeadRunnerPayload, resetProjectLead, rolloverProjectLead, workspaceFields,
+  compactProjectLead, currentProjectHost, ensureProjectLeadHost, projectCheckpointInputs, projectCheckpointPatch, projectHandoverContext,
+  projectLeadConflict, projectLeadRunnerPayload, projectLeadTurnBody, resetProjectLead, rolloverProjectLead, workspaceFields,
 };
