@@ -76,7 +76,7 @@ Following [OWASP object-level authorization](https://owasp.org/API-Security/edit
 
 ### Project Lead local execution controls (2026-12-18)
 
-Project Lead is `orchestrate_only` on both adapters unless the Project Owner enables `leadLocalEditPolicy: allow_local_edit` in Project Settings or checks **本轮允许本机执行** for one message. An absent or unknown stored value fails closed; Chief's separate local-edit policy is not inherited. Local execution still respects the selected execution mode, and scoped tools keep their existing human-boundary, delegation, push-health, and Owner guards.
+Project Lead is `orchestrate_only` on both adapters unless the Project Owner enables `leadLocalEditPolicy: allow_local_edit` in Project Settings or selects **本轮允许本机执行** from the composer's **More** menu. A chip appears only while the override is armed; click it to cancel. Sending or queuing the message, switching sessions, or enabling the project-wide policy clears the override. An absent or unknown stored value fails closed; Chief's separate local-edit policy is not inherited. Local execution still respects the selected execution mode, and scoped tools keep their existing human-boundary, delegation, push-health, and Owner guards.
 
 The composer resets the checkbox as it submits. The Hub checks the Owner and Project binding at dispatch, stores `localEditOverride: turn_once` on that user message, and never treats the badge or recovery history as authorization for a new turn. Turns that allow local edits run separately from steerable orchestration-only turns. The scoped directory and other Wave 2 tools remain available during the hard lock.
 

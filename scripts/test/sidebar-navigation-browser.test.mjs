@@ -664,8 +664,15 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await dialog.waitFor({ state: 'hidden' });
     assert.equal(project.defaultHostId, 'retired-host');
     assert.equal(project.leadLocalEditPolicy, 'allow_local_edit');
-    const chip = page.getByRole('checkbox', { name: '本轮允许本机执行' });
+    const more = page.locator('#composer-more-btn');
+    const moreMenu = page.locator('#composer-more-menu');
+    const localEdit = moreMenu.locator('#project-local-edit-once');
+    const chip = page.locator('#project-local-edit-pill');
+    assert.equal(await localEdit.count(), 1, 'the per-turn override belongs in More');
+    await more.click();
+    assert.equal(await localEdit.isVisible(), false);
     assert.equal(await chip.isVisible(), false);
+    await more.press('Escape');
     await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
     assert.equal(await policy.inputValue(), 'allow_local_edit');
     await policy.selectOption('orchestrate_only');
@@ -733,11 +740,48 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     assert.equal(new URL(page.url()).searchParams.get('session'), successorId);
     assert.deepEqual(phaseRequests, [{ action: 'compact', fromSessionId: 's_coord' }, { action: 'rollover', fromSessionId: 's_coord' }]);
     await page.waitForLoadState('networkidle');
-    await chip.waitFor();
-    assert.equal(await chip.isChecked(), false);
-    assert.ok((await page.locator('#project-local-edit-once').boundingBox()).height >= 36);
-    await chip.check();
     const prompt = page.locator('#prompt-input');
+    const assertComposerFits = async () => {
+      assert.ok(await prompt.evaluate((el) => {
+        const composer = el.closest('.composer-box');
+        const toolbar = composer.querySelector('.composer-toolbar');
+        const box = el.getBoundingClientRect();
+        return document.documentElement.scrollWidth <= innerWidth + 1
+          && composer.scrollWidth <= composer.clientWidth + 1 && toolbar.scrollWidth <= toolbar.clientWidth + 1
+          && Math.abs(box.width - toolbar.getBoundingClientRect().width) <= 1
+          && box.bottom <= toolbar.getBoundingClientRect().top;
+      }), 'the full-width prompt and toolbar fit on separate rows');
+    };
+    assert.equal(await chip.isVisible(), false);
+    await assertComposerFits();
+    const composer = page.locator('.composer-box');
+    const idleHeight = (await composer.boundingBox()).height;
+    await more.press('ArrowDown');
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('ArrowDown');
+    const toggle = moreMenu.getByRole('menuitemcheckbox', { name: '本轮允许本机执行', exact: true });
+    assert.ok(await toggle.evaluate((el) => el === document.activeElement));
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+    assert.ok((await toggle.boundingBox()).height >= 36);
+    await capture('local-edit-menu');
+    await page.keyboard.press('Space');
+    await chip.waitFor();
+    assert.equal(await more.getAttribute('aria-expanded'), 'false');
+    assert.ok(await more.evaluate((el) => el === document.activeElement));
+    assert.equal(await localEdit.getAttribute('aria-checked'), 'true');
+    assert.ok((await chip.boundingBox()).height >= 30);
+    await assertComposerFits();
+    await page.getByRole('button', { name: '取消本轮本机执行', exact: true }).click();
+    assert.equal(await chip.isVisible(), false);
+    assert.equal(await localEdit.getAttribute('aria-checked'), 'false');
+    assert.ok(await more.evaluate((el) => el === document.activeElement));
+    assert.equal((await composer.boundingBox()).height, idleHeight, 'dismissing leaves no empty chip row');
+    const enableLocalEdit = async () => {
+      await more.click();
+      await toggle.click();
+      await chip.waitFor();
+    };
+    await enableLocalEdit();
     await prompt.fill('One local turn');
     await capture('local-edit-once');
     const send = page.locator('#send-btn');
@@ -746,20 +790,25 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       send.click(),
     ]);
     assert.equal(submission.postDataJSON().allowLocalEditOnce, true);
-    assert.equal(await chip.isChecked(), false, 'reset before the dispatch response');
+    assert.equal(await localEdit.getAttribute('aria-checked'), 'false', 'reset before the dispatch response');
+    assert.equal(await chip.isVisible(), false);
     releaseTurn();
     await page.getByText('本轮已允许本机执行', { exact: true }).waitFor();
     await page.locator('#stop-btn').waitFor();
     await prompt.fill('Next turn without local permission');
     await page.locator('#steer-btn').waitFor();
-    assert.ok(await page.locator('.composer-toolbar').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    await assertComposerFits();
+    await enableLocalEdit();
+    await assertComposerFits();
     await capture('local-edit-streaming');
+    await chip.click();
     const [next] = await Promise.all([
       page.waitForRequest((request) => request.method() === 'POST'
         && new URL(request.url()).pathname === `/api/sessions/${successorId}/queue`),
       send.click(),
     ]);
     assert.equal(Object.hasOwn(next.postDataJSON(), 'allowLocalEditOnce'), false);
+    await enableLocalEdit();
     if (touch) await page.locator('#menu-btn').tap();
     await disclosure.click();
     assert.equal(await disclosure.getAttribute('aria-expanded'), 'false', 'an active coordinator can be manually folded');
@@ -770,6 +819,8 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     assert.equal(chiefHistory.status(), 200);
     await chiefHistory.finished();
     await page.waitForURL((url) => url.searchParams.get('session') === 'chief');
+    assert.equal(await localEdit.getAttribute('aria-checked'), 'false');
+    assert.equal(await localEdit.evaluate((el) => el.hidden), true);
     assert.equal(await chip.isVisible(), false);
     await page.waitForLoadState('networkidle');
     await page.goto(`${site.url}/?session=${successorId}`);

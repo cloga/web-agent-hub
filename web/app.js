@@ -953,6 +953,7 @@
     composerForm: document.getElementById('composer-form'),
     composerMoreBtn: document.getElementById('composer-more-btn'),
     composerMoreMenu: document.getElementById('composer-more-menu'),
+    projectLocalEditPill: document.getElementById('project-local-edit-pill'),
     composerModeStatus: document.getElementById('composer-mode-status'),
     fileInput: document.getElementById('file-input'),
     folderInput: document.getElementById('folder-input'),
@@ -18750,6 +18751,10 @@
     renderCopilotQuota();
   });
   els.composerMoreMenu.addEventListener('click', (e) => {
+    if (e.target.closest('#project-local-edit-once')) {
+      closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu, true);
+      return;
+    }
     const opt = e.target.closest('[data-mode]');
     if (!opt) return;
     state.executionMode = opt.dataset.mode;
@@ -18757,6 +18762,7 @@
     renderExecutionModes();
     closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu, true);
   });
+  els.projectLocalEditPill.addEventListener('click', () => els.composerMoreBtn.focus());
 
   els.approvalAllowBtn.addEventListener('click', () => sendApprovalDecision('allowed-once'));
   els.approvalRejectBtn.addEventListener('click', () => sendApprovalDecision('rejected'));

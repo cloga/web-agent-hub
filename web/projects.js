@@ -19,6 +19,8 @@
     leadLocalEditOff: ['Off · orchestration only', '关闭 · 仅编排'],
     leadLocalEditOn: ['On · allow local execution', '开启 · 允许本机执行'],
     leadLocalEditOnce: ['Allow local execution this turn', '本轮允许本机执行'],
+    leadLocalEditOnceHint: ['Applies to the next message only', '仅对下一条消息生效'],
+    cancelLeadLocalEditOnce: ['Cancel local execution for this turn', '取消本轮本机执行'],
     defaultHostId: ['Preferred host', '首选宿主机'], autoHost: ['Automatic (no preference)', '自动选择（不指定）'],
     hostHelp: ['Automatic uses an eligible online host for the primary repository.', '自动选择会使用符合主仓库要求的在线宿主机。'],
     savedHostUnavailable: ['Not in the current host list', '不在当前宿主机列表中'],
@@ -51,25 +53,39 @@
   const foldStorageKey = 'hub_projects_fold_v1';
   const controls = Object.fromEntries(['inbox', 'memory', 'settings'].map((key) => [key, document.getElementById(`project-${key}-btn`)]));
   const badge = document.getElementById('project-inbox-badge');
-  const overrideChip = document.getElementById('project-local-edit-once');
-  const localEditOverride = createLocalEditOverride(overrideChip, overrideChip.querySelector('input'), overrideChip.querySelector('span'));
+  const localEditOverride = createLocalEditOverride(
+    document.getElementById('project-local-edit-once'), document.getElementById('project-local-edit-pill'),
+  );
   let view;
 
-  function createLocalEditOverride(chip, checkbox, text) {
+  function createLocalEditOverride(item, chip) {
+    const title = item.querySelector('strong');
+    const hint = item.querySelector('small');
+    const chipText = chip.querySelector('span');
     let sessionId;
+    let enabled = false;
+    function setEnabled(value) {
+      enabled = value;
+      item.setAttribute('aria-checked', String(enabled));
+      chip.hidden = !enabled;
+    }
+    item.addEventListener('click', () => { if (sessionId) setEnabled(!enabled); });
+    chip.addEventListener('click', () => setEnabled(false));
     return {
       render(session, project) {
         const nextId = project && session?.sessionRole === 'project_coordinator' && !session.isSuperMaster
           && !session.rolloverTargetId && session.scopeKind !== 'fleet_ops' && session.memberId === project.ownerMemberId
           && project.leadLocalEditPolicy !== 'allow_local_edit' ? session.sessionId : '';
-        if (nextId !== sessionId || !nextId) checkbox.checked = false;
+        if (nextId !== sessionId || !nextId) setEnabled(false);
         sessionId = nextId;
-        chip.hidden = !sessionId;
-        text.textContent = label('leadLocalEditOnce');
+        item.hidden = !sessionId;
+        title.textContent = chipText.textContent = label('leadLocalEditOnce');
+        hint.textContent = label('leadLocalEditOnceHint');
+        chip.setAttribute('aria-label', label('cancelLeadLocalEditOnce'));
       },
       take(targetSessionId) {
-        if (!sessionId || targetSessionId !== sessionId || !checkbox.checked) return false;
-        checkbox.checked = false;
+        if (!sessionId || targetSessionId !== sessionId || !enabled) return false;
+        setEnabled(false);
         return true;
       },
     };

@@ -594,10 +594,12 @@
                 rows="1"
                 placeholder="输入消息，支持拖拽或 Ctrl+V 粘贴文件/截图…（Enter 发送 · Shift+Enter 换行）"
               ></textarea>
-              <label id="project-local-edit-once" class="composer-local-edit" hidden>
-                <input type="checkbox" />
+              <button id="project-local-edit-pill" type="button" class="composer-local-edit-pill" aria-label="取消本轮本机执行" hidden>
                 <span>本轮允许本机执行</span>
-              </label>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+                  <path d="m6 6 12 12M18 6 6 18"/>
+                </svg>
+              </button>
               <div class="composer-toolbar">
                   <button id="attach-btn" type="button" class="composer-icon-btn" title="上传图片、文档、代码/日志或 ZIP（支持拖拽或粘贴，最大 100 MB）" aria-label="上传图片或文件">
                     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -633,6 +635,16 @@
                           <path d="m9 14 3-3 3 3m-3-3v6"/>
                         </svg>
                         <span>上传文件夹</span>
+                      </button>
+                      <button id="project-local-edit-once" type="button" class="composer-menu-option" role="menuitemcheckbox" tabindex="-1" aria-checked="false" aria-labelledby="project-local-edit-title" aria-describedby="project-local-edit-hint" hidden>
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <rect x="3" y="4" width="18" height="16" rx="2"/>
+                          <path d="m7 9 3 3-3 3m6 0h4"/>
+                        </svg>
+                        <span class="composer-mode-option-text">
+                          <strong id="project-local-edit-title">本轮允许本机执行</strong>
+                          <small id="project-local-edit-hint">仅对下一条消息生效</small>
+                        </span>
                       </button>
                       <div class="composer-menu-group" role="group" aria-labelledby="composer-mode-status">
                       <div id="composer-mode-status" class="composer-menu-title">执行模式：Autopilot</div>
