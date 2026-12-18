@@ -965,6 +965,22 @@
           : ['timeout_retry', 'approval_or_choice', 'host_offline'].includes(brief.decisionKind) ? '不再需要，关闭' : '放弃并关闭');
         card.append(actions);
       }
+      const feedback = this.messages.get(key);
+      if (feedback) {
+        const banner = element('div', `inbox-action-feedback${feedback.error ? ' inbox-action-feedback-error' : ''}`);
+        const message = element('p', 'inbox-feedback', feedback.text);
+        message.setAttribute('role', feedback.error ? 'alert' : 'status');
+        banner.append(message);
+        if (feedback.continuation) {
+          const button = element('button', 'btn-primary', '发给 Super Master 新建续跑单');
+          button.type = 'button';
+          button.disabled = this.pending.has(key);
+          button.dataset.inboxFocus = JSON.stringify([key, 'continuation']);
+          button.addEventListener('click', () => this.prepareRetry(order, false, feedback.continuation));
+          banner.append(button);
+        }
+        card.append(banner);
+      }
       const navigation = element('div', 'sm-ledger-item-actions');
       const nav = (label, callback) => {
         const button = element('button', 'btn-ghost-sm', label);
@@ -973,7 +989,7 @@
         button.addEventListener('click', async () => {
           button.disabled = true;
           try { await callback(); } catch (error) {
-            this.messages.set(key, error.message || '操作失败，请重试');
+            this.messages.set(key, { text: error.message || '操作失败，请重试', error: true });
             this.render(this.orders);
           } finally { button.disabled = false; }
         });
@@ -989,35 +1005,35 @@
       if (navigation.children.length > 0) card.append(navigation);
       card.append(this.disclosure(key, 'acceptance', '查看详情',
         (details) => this.acceptanceDetails(details, order, key, brief, label), 'sm-ledger-quote-details inbox-details'));
-      if (this.messages.has(key)) {
-        const message = element('p', 'inbox-feedback', this.messages.get(key));
-        message.setAttribute('role', 'status');
-        card.append(message);
-      }
       return card;
     }
 
-    async prepareRetry(order, recheck = false) {
+    async prepareRetry(order, recheck = false, continuation = null) {
       const key = `${order.roomId}:${order.workOrderId}`;
       if (this.pending.has(key)) return;
       this.pending.add(key);
-      this.messages.set(key, recheck ? '正在提交重检…' : '正在打开 Super Master…');
+      this.messages.set(key, { text: recheck ? '正在提交重检…' : '正在打开 Super Master…', continuation });
       this.render(this.orders);
       try {
         const title = String(order.title || '原任务').replace(/\s+/g, ' ');
         const prompt = [
           recheck ? '我已在执行节点完成登录或配置，请安全重检并继续原任务，不要索取或输出凭据。'
-            : '请核对原任务的已有交付与中断原因，保留已有成果，将剩余任务拆小后安全续跑。',
+            : continuation ? '请核对原任务的已有交付与中断原因，保留已有成果，并按以下返工意见新建续跑工单。'
+              : '请核对原任务的已有交付与中断原因，保留已有成果，将剩余任务拆小后安全续跑。',
           `原任务：${title}`,
           order.projectRepo && `仓库：${order.projectRepo}`,
           `continuationOf: ${order.roomId}/${order.workOrderId}`,
+          continuation && `返工意见：${continuation.note}`,
           '沿用原任务验收标准与权限边界；先检查节点及当前状态，避免重复执行。',
         ].filter(Boolean).join('\n');
         if (recheck) await this.recheck(order, prompt);
         else await this.chatRetry(order, prompt);
         this.messages.delete(key);
       } catch (error) {
-        this.messages.set(key, `${recheck ? '重检提交失败' : '打开聊天失败'}：${error.message || '请重试。'}`);
+        this.messages.set(key, {
+          text: `${recheck ? '重检提交失败' : '打开聊天失败'}：${error.message || '请重试。'}`,
+          error: true, continuation,
+        });
       } finally {
         this.pending.delete(key); this.render(this.orders);
       }
@@ -1145,11 +1161,12 @@
       if (this.pending.has(key)) return;
       const note = (this.drafts.get(key)?.note || '').trim();
       if (action === 'reject_rework' && !note) {
-        this.messages.set(key, '请先填写返工意见。'); this.render(this.orders); return;
+        this.messages.set(key, { text: '请先填写返工意见。', error: true }); this.render(this.orders); return;
       }
       let payload = this.requests.get(key);
       if (payload && (payload.action !== action || payload.note !== note)) {
-        this.messages.set(key, '上次请求结果未知，请保留原备注并重试同一操作。'); this.render(this.orders); return;
+        this.messages.set(key, { text: '上次请求结果未知，请保留原备注并重试同一操作。', error: true });
+        this.render(this.orders); return;
       }
       payload ||= {
         action, note, roomId: order.roomId, expectedUpdatedAt: order.updatedAt,
@@ -1159,24 +1176,28 @@
       };
       this.requests.set(key, payload);
       this.pending.add(key);
-      this.messages.set(key, '正在保存…');
+      this.messages.set(key, { text: '正在保存…' });
       this.render(this.orders);
       try {
         const result = await this.api(`/api/super-master/work-orders/${encodeURIComponent(order.workOrderId)}/decision`, {
           method: 'POST', body: JSON.stringify(payload),
         });
         this.requests.delete(key);
-        this.messages.set(key, result.syncPending ? '决策已保存，实时同步延迟；请刷新其他窗口。'
-          : action === 'approve' ? '批准已记录；若升级原因已解除，请标记解决。' : '决策已保存。');
+        this.messages.set(key, { text: result.syncPending ? '决策已保存，实时同步延迟；请刷新其他窗口。'
+          : action === 'approve' ? '批准已记录；若升级原因已解除，请标记解决。' : '决策已保存。' });
         this.onUpdate(result.workOrder);
         await this.refresh();
       } catch (error) {
         const definitive = error.status >= 400 && error.status < 500;
         if (definitive) this.requests.delete(key);
         if (error.data?.workOrder) this.onUpdate(error.data.workOrder);
-        this.messages.set(key, error.data?.continuation?.required
-          ? `${error.message} 请在 Super Master 新建续跑工单；原单及返工意见已保留。`
-          : `${error.message || '请求失败'}${definitive ? ' 请刷新后重试。' : ' 请用同一操作和备注重试（不会重复提交）。'}`);
+        const continuation = error.data?.continuation?.required === true ? { note: payload.note } : null;
+        this.messages.set(key, {
+          text: continuation
+            ? `无法直接追加返工，原单及返工意见已保留。可请 Super Master 新建续跑工单；只填草稿，不会自动发送。${error.message ? ` 原因：${error.message}` : ''}`
+            : `${error.message || '请求失败'}${definitive ? ' 请刷新后重试。' : ' 请用同一操作和备注重试（不会重复提交）。'}`,
+          error: true, continuation,
+        });
       } finally {
         this.pending.delete(key);
         this.render(this.orders);

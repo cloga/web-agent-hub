@@ -46,6 +46,7 @@ const { buildSuperMasterSystemPrompt, isOrdinarySuperMaster, isInteractiveSuperM
 const {
   prepareSuperMasterHandover, checkpointPendingWakes, checkpointRetirement, retireCheckpointWakes, runnerTransitionPatch,
 } = require('../lib/superMasterSessions');
+const { canReadPrimaryPhase } = require('../lib/superMasterHandover');
 const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } = require('../lib/workOrderFollowup');
 const { isDependencyStallWake, isDependencyStallWakeMessage, authorizeDependencyStallWake } = require('../lib/workOrderDependencyWake');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
@@ -244,9 +245,15 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
       || (append.orphanRecoveryAttempts && (!canRecoverRunningAppend(workOrder)
         || session.workOrderId !== workOrder.workOrderId || session.workOrderRoomId !== workOrder.roomId))) return null;
     const room = await store.getSession(appendOrder.roomId);
-    if (!room || room.archivedAt || (room.kind !== 'room' && !room.isSuperMaster)
+    if (!room || (room.kind !== 'room' && !room.isSuperMaster)
       || !canMemberAccessSession(member, room, nodeMap.get(room.hostId) || null, nodeMap)
       || await isReadonlyWatchSession(store, room)) return null;
+    if (room.archivedAt) {
+      if (!canReadPrimaryPhase(room, member, nodeMap)) return null;
+      const phases = await store.listSessionsForMember(member.memberId);
+      if (!phases.some((phase) => !phase.archivedAt && !phase.rolloverTargetId
+        && canReadPrimaryPhase(phase, member, nodeMap))) return null;
+    }
   }
   if (envelope?.turnId?.startsWith('t_triage_handback_')) {
     const source = await store.getMessage(session.sessionId, envelope.payload?.sourceMessageId);
@@ -263,13 +270,13 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
       || !await authorizeDependencyStallWake(store, session, member, source, envelope.turnId, nodeMap)) return null;
   }
   if (triageOrder && !await canAccessLeadTriage(store, member, session, triageOrder, nodeMap)) return null;
-  if (workOrder?.continuationOf) {
-    const snapshot = workOrder.configSnapshot?.nodes?.[targetHostId];
+  if (appendOrder?.continuationOf) {
+    const snapshot = appendOrder.configSnapshot?.nodes?.[targetHostId];
     if (!snapshot || (session.workspaceId || '') !== (snapshot.workspaceId || '')
       || (session.workspacePath || '') !== (snapshot.workspacePath || '')
-      || !await canAccessContinuation(store, member, workOrder.continuationOf, workOrder.pivotRoot,
-        { ...snapshot, kind: 'direct', hostId: targetHostId }, nodeMap, workOrder,
-        { ...explicitContinuationAccess(workOrder), targetRoomId: workOrder.roomId })) return null;
+      || !await canAccessContinuation(store, member, appendOrder.continuationOf, appendOrder.pivotRoot,
+        { ...snapshot, kind: 'direct', hostId: targetHostId }, nodeMap, appendOrder,
+        { ...explicitContinuationAccess(appendOrder), targetRoomId: appendOrder.roomId })) return null;
   }
   if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) return null;
   if (targetHostId && !canMemberAccessSession(member, { ...session, kind: 'direct', hostId: targetHostId },

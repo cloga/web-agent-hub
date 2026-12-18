@@ -769,6 +769,14 @@ async function settleWorkOrderFollowupAndVerification(store, roomId, order, nowM
 
 const APPEND_ACCESS_REVOKED = 'Append recovery cannot dispatch: the original requester or execution route is no longer authorized.';
 
+async function dispatchStoredAppend(store, order, append, index) {
+  const member = loadMembers().find((m) => m.memberId === append.requestedBy?.memberId);
+  const room = await store.getSession(order.roomId);
+  if (!room || !member) return { workOrder: order, accessDenied: true };
+  // Dispatch rechecks the bound owner phase and execution session on every attempt.
+  return dispatchWorkOrderAppendTurn(store, room, order, append, index + 1, member);
+}
+
 async function resumePendingAppendDispatch(store, order, hostId, sessionId, nowMs = Date.now()) {
   const index = (order.appends || []).findIndex((append) => append?.status === 'running'
     && append.dispatchStatus === 'pending' && !append.orphanRecoveryAttempts
@@ -776,12 +784,8 @@ async function resumePendingAppendDispatch(store, order, hostId, sessionId, nowM
   if (index < 0 || !canRecoverRunningAppend(order) || !isHostOnline(await store.getHost(hostId), nowMs)) return order;
   const append = order.appends[index];
   if (await findStoredAppendReceipt(store, order, append)) return order;
-  const room = await store.getSession(order.roomId);
-  const member = loadMembers().find((m) => m.memberId === append.requestedBy?.memberId);
-  if (room && !room.archivedAt && member) {
-    const result = await dispatchWorkOrderAppendTurn(store, room, order, append, index + 1, member);
-    if (!result.accessDenied) return result.workOrder;
-  }
+  const dispatch = await dispatchStoredAppend(store, order, append, index);
+  if (!dispatch.accessDenied) return dispatch.workOrder;
   const result = await replayWorkOrderReceipt({
     params: { sessionId },
     json: async () => ({ turnId: append.turnId, role: 'system', status: 'failed', content: APPEND_ACCESS_REVOKED }),
@@ -802,12 +806,8 @@ async function reconcileOrphanedWorkOrderAppend(store, order, append, host, nowM
     return latest;
   };
   const dispatch = async (current, pending, index) => {
-    const room = await store.getSession(order.roomId);
-    const member = loadMembers().find((m) => m.memberId === pending.requestedBy?.memberId);
-    if (room && !room.archivedAt && member) {
-      const result = await dispatchWorkOrderAppendTurn(store, room, current, pending, index + 1, member);
-      if (!result.accessDenied) return result.workOrder;
-    }
+    const result = await dispatchStoredAppend(store, current, pending, index);
+    if (!result.accessDenied) return result.workOrder;
     return settle({
       turnId: pending.turnId, role: 'system', status: 'failed',
       content: APPEND_ACCESS_REVOKED,

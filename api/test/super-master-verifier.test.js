@@ -2600,6 +2600,7 @@ test('sibling continuations atomically share one root pivot and packets refresh 
     ...f.workOrder, workOrderId, verificationStatus: 'pending_verification', verificationAttempts: 1,
     pivotRoot: { roomId: f.workOrder.roomId, workOrderId: f.workOrder.workOrderId },
     continuationOf: { roomId: f.workOrder.roomId, workOrderId: f.workOrder.workOrderId },
+    configSnapshot: { ...f.workOrder.configSnapshot, nodes: { worker: {} } },
     verificationHistory: [{ verdict: 'rejected', isolatedVerifier: true, internalDesignReview: review }],
   })));
   const runs = await Promise.all(children.map((workOrder) => f.start({ workOrder })));

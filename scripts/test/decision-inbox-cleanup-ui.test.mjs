@@ -105,7 +105,7 @@ test('Decision Inbox recheck and chat retry only use a writable Super Master', a
   t.after(() => site.close());
   const browser = await launchBrowser();
   t.after(() => browser.close());
-  for (const [scenario, width] of [['send', 1280], ['queue', 375], ['fail', 375], ['unavailable', 375], ['chat', 375]]) {
+  for (const [scenario, width] of [['send', 1280], ['queue', 375], ['fail', 375], ['unavailable', 375], ['chat', 375], ['continuation', 375]]) {
     await t.test(scenario, async (caseTest) => {
       const context = await browser.newContext({
         viewport: { width, height: 900 }, isMobile: width < 768, hasTouch: width < 768, serviceWorkers: 'block',
@@ -113,26 +113,35 @@ test('Decision Inbox recheck and chat retry only use a writable Super Master', a
       caseTest.after(() => context.close());
       const page = await context.newPage();
       const busy = scenario === 'queue';
-      const chat = scenario === 'chat';
+      const continuation = scenario === 'continuation';
+      const chat = scenario === 'chat' || continuation;
       const start = chat ? 'archived' : busy ? 'selected-sm' : 'chat';
       const target = busy ? 'selected-sm' : 'current-sm';
       const savedDraft = '  Existing Super Master draft.\n';
+      const reworkNote = '保留公开 API，只重做存储层。';
       const order = {
         roomId: chat ? 'archived' : 'room', workOrderId: 'original', title: 'Resume original delivery',
         ...(chat ? {} : { dispatchedBySuperMasterSessionId: 'archived' }),
         ownerKind: 'super_master', status: 'failed', bucket: 'needs_decision',
-        escalationMeta: { blockerCategory: chat ? 'host_offline_unreachable' : 'interactive_auth' },
+        escalationMeta: { blockerCategory: continuation ? 'self_heal_exhausted' : chat ? 'host_offline_unreachable' : 'interactive_auth' },
       };
       const waitForReply = Promise.withResolvers();
       let snapshot = { sessionId: target, queuedTurns: [], queueVersion: 0 };
       let messages = [];
       const posts = [];
+      const decisions = [];
       await page.route('**/api/**', (route) => route.fulfill({ json: {} }));
       await page.route('**/api/super-master/work-orders?*', (route) => route.fulfill({
         json: { offset: 0, total: 1, hasMore: false, workOrders: [order] },
       }));
       await page.route('**/api/sessions/*/queue', (route) => route.fulfill({ json: snapshot }));
       await page.route('**/api/sessions/*/messages?*', (route) => route.fulfill({ json: { messages, hasMore: false } }));
+      await page.route('**/api/super-master/work-orders/original/decision', (route) => {
+        decisions.push(route.request().postDataJSON());
+        return route.fulfill({ status: 403, json: {
+          error: 'Original execution session is archived', continuation: { required: true, nextAction: 'create_continuation' },
+        } });
+      });
       await page.route('**/api/sessions/*/turns', async (route) => {
         const body = route.request().postDataJSON();
         posts.push({ path: new URL(route.request().url()).pathname, body });
@@ -175,9 +184,16 @@ test('Decision Inbox recheck and chat retry only use a writable Super Master', a
       const card = modal.locator('[data-ledger-wo-id="original"]');
       const action = card.locator(`[data-decision-action="${chat ? 'chat_retry' : 'recheck'}"]`);
       const composer = page.locator('#prompt-input');
-      await action.click({ timeout: 4000 });
+      if (continuation) {
+        await card.getByRole('button', { name: '写一句方向重做' }).click({ timeout: 4000 });
+        await card.getByRole('textbox', { name: '决策备注或返工意见' }).fill(reworkNote);
+        await card.getByRole('button', { name: '提交返工意见' }).click();
+        const feedback = card.locator('.inbox-actions + .inbox-action-feedback');
+        await feedback.getByRole('alert').filter({ hasText: '不会自动发送' }).waitFor({ timeout: 4000 });
+        await feedback.getByRole('button', { name: '发给 Super Master 新建续跑单' }).click();
+      } else await action.click({ timeout: 4000 });
       if (scenario === 'unavailable') {
-        await card.getByRole('status').filter({ hasText: '未找到可用的 Super Master' }).waitFor({ timeout: 4000 });
+        await card.getByRole('alert').filter({ hasText: '未找到可用的 Super Master' }).waitFor({ timeout: 4000 });
         assert.deepEqual(posts, []);
         assert.equal(await modal.isVisible(), true);
         assert.equal(await composer.inputValue(), 'Leave this unrelated draft alone.');
@@ -190,7 +206,7 @@ test('Decision Inbox recheck and chat retry only use a writable Super Master', a
           await action.dispatchEvent('click');
         } finally { waitForReply.resolve(); }
         if (scenario === 'fail') {
-          await card.getByRole('status').filter({ hasText: 'Synthetic turn rejected' }).waitFor({ timeout: 4000 });
+          await card.getByRole('alert').filter({ hasText: 'Synthetic turn rejected' }).waitFor({ timeout: 4000 });
           assert.equal(await action.isEnabled(), true);
           assert.equal(await modal.isVisible(), true);
           assert.equal(await composer.inputValue(), 'Leave this unrelated draft alone.');
@@ -213,6 +229,10 @@ test('Decision Inbox recheck and chat retry only use a writable Super Master', a
         const draft = await composer.inputValue();
         assert.ok(draft.startsWith(`${savedDraft}\n\n`), 'existing target draft is not trimmed or replaced');
         assert.match(draft, /continuationOf: archived\/original/);
+        if (continuation) {
+          assert.ok(draft.includes(`返工意见：${reworkNote}`));
+          assert.deepEqual(decisions.map(({ action, note }) => [action, note]), [['reject_rework', reworkNote]]);
+        }
         assert.equal(await page.evaluate((key) => localStorage.getItem(key), draftKey), draft);
         assert.deepEqual(posts, [], 'chat retry only drafts');
       } else {
