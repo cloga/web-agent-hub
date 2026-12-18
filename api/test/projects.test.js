@@ -700,7 +700,87 @@ test('Copilot patrol wakes require a matching readonly host and separate factory
   const latest = await store.getProject('owner', projectId);
   await store.saveProject('owner', { ...latest, archived: true }, { expected: latest });
   assert.deepEqual(await filterQueuePendingTurns(store, [prWake], { forHostPoll: true }), []);
+  assert.equal(await store.getPendingTurn('copilot', prWake.turnId), null);
+  for (const index of ['queueActiveTurns', 'superMasterActiveTurns']) {
+    assert.equal((await store.getSession(sessionId))[index]?.[prWake.turnId], undefined);
+  }
 });
+
+for (const scenario of ['transport_veto', 'ambiguous_dispatch_error', 'lost_before_transport', 'lost_pending',
+  'polled_then_revoked', 'replaced_pending']) {
+  test(`Project patrol ${scenario} recovery fences unfinished dispatch and releases the correct turn`, async (t) => {
+    const store = await fixture(t, ownerMembers);
+    const dispatch = require('../src/lib/sessionTurnDispatch');
+    const { wakeProjectLeadOnPatrol } = require('../src/lib/projectPatrolWake');
+    const member = ownerMembers[0];
+    const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+    const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId))).jsonBody;
+    const project = await store.getProject('owner', projectId);
+    const host = await store.getHost('dsh');
+    await store.upsertHost({ ...host, controlPlane: { scopedTools: true } });
+    const deny = () => store.upsertHost({ ...host, controlPlane: { scopedTools: false } });
+    const send = dispatch.dispatchTurnStartReliably;
+    let delivery;
+    t.mock.method(dispatch, 'dispatchTurnStartReliably', (s, hostId, envelope, opts) => send(s, hostId, envelope, {
+      ...opts,
+      beforeSend: async () => {
+        delivery = await store.getPendingTurn(hostId, envelope.turnId);
+        assert.ok(delivery);
+        assert.deepEqual(await filterQueuePendingTurns(store, [delivery], { forHostPoll: true }), []);
+        assert.ok(await store.getPendingTurn(hostId, envelope.turnId), 'An in-flight writer still owns its pending row');
+        const registered = await opts.beforeSend();
+        if (scenario === 'transport_veto') await deny();
+        if (scenario === 'lost_before_transport') await store.ackPendingTurn(hostId, envelope.turnId);
+        if (scenario === 'ambiguous_dispatch_error') throw new Error('test: storage reply lost after registration');
+        return registered;
+      },
+    }));
+    const result = await wakeProjectLeadOnPatrol({ store, member, project, source: 'pr_governance',
+      findings: [{ kind: 'stalled_pr', repo: 'acme/platform', prNumber: 42 }] });
+    assert.ok(delivery);
+    const { turnId } = delivery;
+    const assertActive = async (active) => {
+      const current = await store.getSession(sessionId);
+      assert.equal(Boolean(current.queueActiveTurns?.[turnId]), active);
+      assert.equal(Boolean(current.superMasterActiveTurns?.[turnId]), active);
+    };
+    if (['transport_veto', 'ambiguous_dispatch_error', 'lost_before_transport'].includes(scenario)) {
+      assert.equal(result.reason, scenario === 'ambiguous_dispatch_error' ? 'wake_failed' : 'dispatch_deferred');
+    } else if (scenario === 'replaced_pending') {
+      assert.equal(result.reason, 'enqueued');
+      const replacement = await store.enqueuePendingTurn('dsh', turnId, delivery.envelope, { ttlMs: 120_000 });
+      assert.notEqual(replacement.expiresAt, delivery.expiresAt);
+      assert.deepEqual(await filterQueuePendingTurns(store, [delivery], { forHostPoll: true }), []);
+      assert.deepEqual(await store.getPendingTurn('dsh', turnId), replacement);
+      assert.equal((await store.getSession(sessionId)).queueActiveTurns[turnId].pollExposedAt, undefined);
+      assert.equal((await filterQueuePendingTurns(store, [replacement], { forHostPoll: true })).length, 1);
+      await assertActive(true);
+      return;
+    } else {
+      assert.equal(result.reason, 'enqueued');
+      if (scenario === 'polled_then_revoked') {
+        assert.equal((await filterQueuePendingTurns(store, [delivery], { forHostPoll: true })).length, 1);
+        await deny();
+        assert.deepEqual(await filterQueuePendingTurns(store, [delivery], { forHostPoll: true }), []);
+        assert.equal(await store.getPendingTurn('dsh', turnId), null, 'Revoked delivery must not occupy the pending queue');
+      } else {
+        await store.ackPendingTurn('dsh', turnId);
+      }
+      await assertActive(true);
+      const started = Date.now();
+      const recover = (now, activeTurnIds = []) => recoverHostQueues(store, 'dsh', {
+        idle: true, activeSessionIds: [], activeTurnIds, now, orphanIdleGraceMs: 1, orphanIdleConfirmMs: 50,
+      });
+      await recover(started + 10, [turnId]);
+      await assertActive(true);
+      await recover(started + 20);
+      await assertActive(true);
+      await recover(started + 100);
+    }
+    assert.equal(await store.getPendingTurn('dsh', turnId), null);
+    await assertActive(false);
+  });
+}
 
 test('only the production Project shows its owner’s current failed canary', async (t) => {
   const store = await fixture(t, ownerMembers);

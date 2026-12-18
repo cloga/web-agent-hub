@@ -590,8 +590,13 @@ async function evaluateRoomBatchSweepPlane({ store, nowMs, anomalies, pausedPlan
   const nextExpectedAt = isoOrNull(snapshot.notBeforeMs);
   const lagMs = Math.max(0, nowMs - snapshot.notBeforeMs);
   const missedWindows = lagMs > 0 ? Math.floor(lagMs / expectedIntervalMs) : 0;
+  const cadenceReason = lagMs >= maxLagMs
+    ? `roomBatchSweep missed expected ${Math.round(expectedIntervalMs / 1000)}s cadence by ${Math.round(lagMs / 1000)}s.` : '';
 
   if (snapshot.lastError || recentSweepFailureAnomalies.length > 0 || repeatedSlowRooms.length > 0) {
+    const failureReason = snapshot.lastError || (repeatedSlowRooms.length > 0
+      ? `roomBatchSweep has ${repeatedSlowRooms.length} room(s) failing repeatedly.`
+      : 'roomBatchSweep recorded recent execution failure anomalies.');
     return {
       ...base,
       state: PLANE_STATES.FAILED,
@@ -602,15 +607,12 @@ async function evaluateRoomBatchSweepPlane({ store, nowMs, anomalies, pausedPlan
       slowRoomFailures: repeatedSlowRooms.slice(0, MAX_EVIDENCE_ITEMS).map((item) => ({
         ...item, roomId: redact(item.roomId, 80),
       })),
-      ...scopedPatrolEvidence(patrol, snapshot.lastError || recentSweepFailureAnomalies.length),
-      reason: snapshot.lastError
-        || (repeatedSlowRooms.length > 0
-          ? `roomBatchSweep has ${repeatedSlowRooms.length} room(s) failing repeatedly.`
-          : 'roomBatchSweep recorded recent execution failure anomalies.'),
+      ...scopedPatrolEvidence(patrol, cadenceReason || snapshot.lastError || recentSweepFailureAnomalies.length),
+      reason: [cadenceReason, failureReason].filter(Boolean).join(' '),
     };
   }
 
-  if (lagMs >= maxLagMs) {
+  if (cadenceReason) {
     return {
       ...base,
       state: PLANE_STATES.MISSED_TRIGGER,
@@ -618,7 +620,7 @@ async function evaluateRoomBatchSweepPlane({ store, nowMs, anomalies, pausedPlan
       nextExpectedAt,
       lagMs,
       missedWindows: Math.max(1, missedWindows),
-      reason: `roomBatchSweep missed expected ${Math.round(expectedIntervalMs / 1000)}s cadence by ${Math.round(lagMs / 1000)}s.`,
+      reason: cadenceReason,
     };
   }
 

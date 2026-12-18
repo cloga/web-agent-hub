@@ -1,14 +1,16 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { canMemberAccessSession, sha256Hex, toPublicMember } = require('./auth');
 const { buildEnvelope, EVENT_TYPES, sessionGroup } = require('./protocol');
 const {
   activeCoordinatorProject, buildProjectOrchestrationPrompt, isProjectHostHealthy, isProjectSessionBusy,
   matchingProjectWorkspaces, projectBackgroundWakeFields, projectRepos,
 } = require('./projects');
-const { roomSweepSignal } = require('./roomSweepDeadline');
-const { queueRoutingBinding } = require('./sessionQueue');
+const { roomSweepSignal, withRoomSweepCleanup } = require('./roomSweepDeadline');
+const { findWakeReceipt, queueRoutingBinding } = require('./sessionQueue');
+const { pendingTurnDigest } = require('./storeShared');
 const { resolveReadonlyCapability, runnerEpoch, shouldDeferBackgroundWake } = require('./superMaster');
 const { recordSuperMasterDelivery, withSuperMasterLease } = require('./superMasterSessions');
 
@@ -19,7 +21,12 @@ const MAX_FINDINGS = 6;
 const PR_KINDS = new Set(['stalled_pr', 'merged_execution_unsettled']);
 
 const isProjectPatrolTurn = (turnId) => /^t_followup_patrol_[a-f0-9]{32}$/.test(turnId);
+const patrolSourceId = (turnId) => `m_patrol_${turnId.slice('t_followup_patrol_'.length)}`;
 const patrolId = (id) => typeof id === 'string' && /^[a-zA-Z0-9_.-]{1,80}$/.test(id) ? id : '';
+
+function isProjectPatrolSourceBinding(turnId, sourceMessageId) {
+  return isProjectPatrolTurn(turnId) && sourceMessageId === patrolSourceId(turnId);
+}
 
 function projectPatrolHostReady(host, node, project, session, member, nowMs) {
   return isProjectHostHealthy(host, nowMs) && !host.draining && node?.enabled !== false && !node?.disabled
@@ -35,14 +42,110 @@ function prPatrolFinding(item, repo) {
   return { kind: item.kind, repo, prNumber: item.prNumber };
 }
 
-async function authorizeProjectPatrolTurn(store, session, member, source, turnId, host, node) {
-  const project = await activeCoordinatorProject(store, session);
+function isProjectPatrolSource(source, turnId, projectId) {
   const meta = source?.superMasterVerificationMeta;
-  return Boolean(project && member?.role === 'owner' && member.memberId === project.ownerMemberId
-    && source?.role === 'system' && source.hidden === true && meta?.kind === PROJECT_PATROL_WAKE
-    && meta.turnId === turnId && meta.projectId === project.projectId && SOURCES.has(meta.source)
-    && Array.isArray(meta.repos) && meta.repos.every((repo) => projectRepos(project).includes(repo))
-    && projectPatrolHostReady(host, node, project, session, member, Date.now()));
+  return source?.role === 'system' && source.hidden === true && isProjectPatrolSourceBinding(turnId, source.messageId)
+    && meta?.kind === PROJECT_PATROL_WAKE && meta.turnId === turnId && meta.projectId === projectId && SOURCES.has(meta.source);
+}
+
+async function authorizeProjectPatrolTurn(store, session, member, source, turnId) {
+  const project = await activeCoordinatorProject(store, session);
+  if (!project || member?.role !== 'owner' || member.memberId !== project.ownerMemberId
+    || !isProjectPatrolSource(source, turnId, project.projectId)) return false;
+  const { repos } = source.superMasterVerificationMeta;
+  const allowed = projectRepos(project);
+  if (!Array.isArray(repos) || !repos.every((repo) => allowed.includes(repo))) return false;
+  const [host, node] = await Promise.all([store.getHost(session.hostId), store.getAgentNode(session.hostId)]);
+  return projectPatrolHostReady(host, node, project, session, member, Date.now());
+}
+
+function isBoundPatrolRegistration(wake, { hostId, turnId, sourceMessageId, epoch }) {
+  return isProjectPatrolSourceBinding(turnId, sourceMessageId) && wake?.hostId === hostId
+    && wake.sourceMessageId === sourceMessageId && wake.runnerEpoch === epoch;
+}
+
+function isBoundPatrolPending(pending, sessionId, { hostId, turnId, sourceMessageId, epoch }) {
+  const { envelope } = pending || {};
+  return pending?.hostId === hostId && pending.sessionId === sessionId && pending.turnId === turnId
+    && envelope?.hostId === hostId && envelope.sessionId === sessionId && envelope.turnId === turnId
+    && envelope.payload?.sourceMessageId === sourceMessageId && envelope.payload.runnerEpoch === epoch;
+}
+
+function retireUnexposedPatrol(session, binding) {
+  const { hostId, turnId } = binding;
+  const { [turnId]: wake, ...superMasterActiveTurns } = session.superMasterActiveTurns || {};
+  const { [turnId]: queued, ...queueActiveTurns } = session.queueActiveTurns || {};
+  if ((!queued || queued.hostId === hostId) && isBoundPatrolRegistration(wake, binding)
+    && ![wake, queued].some((entry) => entry?.deliveredAt || entry?.pollExposedAt)
+    && !session.superMasterCompletedTurns?.[turnId]) {
+    return { queueActiveTurns, superMasterActiveTurns };
+  }
+  return null;
+}
+
+async function dropPatrolPendingRow(store, { hostId, turnId }, digest) {
+  if (!await store.ackPendingTurn(hostId, turnId, { expectedDigest: digest })
+    && pendingTurnDigest(await store.getPendingTurn(hostId, turnId)) === digest) {
+    throw new Error('Rejected Project patrol pending delivery still exists.');
+  }
+}
+
+async function filterProjectPatrolPendingTurn(store, record, { forHostPoll, resolveMember }) {
+  const { sessionId, hostId, turnId, envelope } = record;
+  const payload = envelope?.payload;
+  const binding = { hostId, turnId, sourceMessageId: payload?.sourceMessageId, epoch: payload?.runnerEpoch };
+  const digest = pendingTurnDigest(record);
+  const { session, result } = await store.mutateSession(sessionId, async (current) => {
+    // The writer's lease protects the interval between enqueue and registration.
+    if (current.superMasterLease?.expiresAt > Date.now()
+      || pendingTurnDigest(await store.getPendingTurn(hostId, turnId)) !== digest) return { abort: true };
+    const wake = current.superMasterActiveTurns?.[turnId];
+    const queued = current.queueActiveTurns?.[turnId];
+    const bound = isBoundPatrolRegistration(wake, binding);
+    const source = bound && await store.getMessage(sessionId, binding.sourceMessageId);
+    const hasReceipt = isProjectPatrolSource(source, turnId, current.projectId)
+      && await findWakeReceipt(store, sessionId, turnId, binding.sourceMessageId);
+    const valid = bound && queued?.hostId === hostId && current.hostId === hostId && runnerEpoch(current) === binding.epoch
+      && !current.superMasterCompletedTurns?.[turnId] && !wake.deliveredAt && !queued.deliveredAt
+      && !queued.cancelRequestedAt && !hasReceipt
+      && isBoundPatrolPending(record, sessionId, binding) && envelope.type === EVENT_TYPES.TURN_START
+      && payload.turnProfile === 'project_coordinator_background'
+      && payload.sessionRole === current.sessionRole && payload.projectId === current.projectId
+      && !payload.isSuperMaster && !payload.workOrderId && !payload.workOrderRoomId
+      && payload.queueManaged === true && payload.deliveryMode === 'queue'
+      && payload.executionMode === 'readonly' && payload.localEditPolicy === 'orchestrate_only' && payload.autoApprove === false
+      && isDeepStrictEqual(payload.queueBinding, queueRoutingBinding(current, envelope))
+      && await authorizeProjectPatrolTurn(store, current, await resolveMember(current), source, turnId);
+    if (!valid) {
+      const patch = !hasReceipt && retireUnexposedPatrol(current, binding);
+      return patch ? { patch, result: 'drop' } : { abort: true, result: 'drop' };
+    }
+    if (!forHostPoll) return { abort: true, result: 'allow' };
+    // Revocation and first poll exposure compete in this same CAS.
+    const pollExposedAt = queued.pollExposedAt || new Date().toISOString();
+    return { patch: {
+      queueActiveTurns: { ...current.queueActiveTurns, [turnId]: { ...queued, pollExposedAt } },
+      superMasterActiveTurns: { ...current.superMasterActiveTurns, [turnId]: { ...wake, pollExposedAt } },
+    }, result: 'allow' };
+  }, { preserveUpdatedAt: true });
+  if (result === 'drop' || !session) await dropPatrolPendingRow(store, record, digest);
+  return result === 'allow';
+}
+
+async function retractPatrolDispatch(store, session, turnId) {
+  const { hostId, sessionId } = session;
+  const binding = { hostId, turnId, sourceMessageId: patrolSourceId(turnId), epoch: runnerEpoch(session) };
+  const { result } = await store.mutateSession(sessionId, async (latest) => {
+    if (latest.superMasterLease?.token !== session.superMasterLease.token
+      || latest.superMasterLease.expiresAt <= Date.now()) return { abort: true };
+    const pending = await store.getPendingTurn(hostId, turnId);
+    const digest = isBoundPatrolPending(pending, sessionId, binding) ? pendingTurnDigest(pending) : '';
+    const patch = retireUnexposedPatrol(latest, binding);
+    // With our live lease, a matching row without a registration has not been exposed.
+    return patch ? { patch, result: digest }
+      : { abort: true, result: latest.superMasterActiveTurns?.[turnId] || latest.queueActiveTurns?.[turnId] ? '' : digest };
+  }, { preserveUpdatedAt: true });
+  if (result) await dropPatrolPendingRow(store, binding, result);
 }
 
 async function wakeProjectLeadOnPatrol({ store, member, project, source, findings, nowMs = Date.now() }) {
@@ -79,7 +182,7 @@ async function wakeProjectLeadOnPatrol({ store, member, project, source, finding
       const nonce = randomUUID().replace(/-/g, '');
       const turnId = `t_followup_patrol_${nonce}`;
       const trigger = await store.appendMessage(session.sessionId, {
-        messageId: `m_patrol_${nonce}`, role: 'system', senderType: 'system', hidden: true, content: 'Project patrol',
+        messageId: patrolSourceId(turnId), role: 'system', senderType: 'system', hidden: true, content: 'Project patrol',
         superMasterVerificationMeta: {
           kind: PROJECT_PATROL_WAKE, projectId: current.projectId, source, turnId,
           repos: [...new Set(bounded.map(({ repo }) => repo).filter(Boolean))],
@@ -90,25 +193,35 @@ async function wakeProjectLeadOnPatrol({ store, member, project, source, finding
         ...projectBackgroundWakeFields(current, session),
         nativeContextEligible: false, nativeContextSessionId: undefined, nativeContextNeedsCheckpoint: undefined,
         member: toPublicMember(member), sourceMessageId: trigger.messageId,
-        superMasterSystemPrompt: buildProjectOrchestrationPrompt(policy), prompt,
+        superMasterSystemPrompt: buildProjectOrchestrationPrompt(policy, 'orchestrate_only'), prompt,
         executionMode: 'readonly', localEditPolicy: 'orchestrate_only', autoApprove: false,
         deliveryMode: 'queue', queueManaged: true, reportFailureToHub: true,
       }, { sessionId: session.sessionId, hostId: session.hostId, turnId, sessionGroup: sessionGroup(session.sessionId) });
       envelope.payload.queueBinding = queueRoutingBinding(session, envelope);
+      const binding = { hostId: session.hostId, turnId, sourceMessageId: trigger.messageId, epoch: runnerEpoch(session) };
+      const hasPending = async () => isBoundPatrolPending(await store.getPendingTurn(session.hostId, turnId), session.sessionId, binding);
       const authorize = async () => {
         const latest = await store.getSession(session.sessionId);
-        return latest?.hostId === session.hostId && runnerEpoch(latest) === runnerEpoch(session)
+        return latest?.hostId === session.hostId && runnerEpoch(latest) === binding.epoch
           && latest.superMasterLease?.token === session.superMasterLease.token
           && latest.superMasterLease.expiresAt > Date.now()
           && !shouldDeferBackgroundWake(latest, { ignoreTurnId: turnId })
-          && await authorizeProjectPatrolTurn(store, latest, member, trigger, turnId, host, node);
+          && await authorizeProjectPatrolTurn(store, latest, member, trigger, turnId);
       };
       const { dispatchTurnStartReliably } = require('./sessionTurnDispatch');
-      const dispatched = await dispatchTurnStartReliably(store, session.hostId, envelope, {
-        requireDurability: true, registerActive: false, authorizeDispatch: authorize, authorizeTransport: authorize,
-        beforeSend: () => recordSuperMasterDelivery(store, session, trigger, turnId, 'queue', { registerQueueActive: true }),
-      });
-      return result(dispatched.sent ? 'enqueued' : 'dispatch_deferred');
+      let accepted = false;
+      try {
+        const dispatched = await dispatchTurnStartReliably(store, session.hostId, envelope, {
+          requireDurability: true, registerActive: false, authorizeDispatch: authorize,
+          authorizeTransport: async () => await authorize() && await hasPending(),
+          beforeSend: async () => await hasPending()
+            && await recordSuperMasterDelivery(store, session, trigger, turnId, 'queue', { registerQueueActive: true }),
+        });
+        accepted = dispatched.sent;
+        return result(accepted ? 'enqueued' : 'dispatch_deferred');
+      } finally {
+        if (!accepted) await withRoomSweepCleanup(() => retractPatrolDispatch(store, session, turnId));
+      }
     });
     return wake?.reason ? wake : result(wake?.status === 409 ? 'coordinator_busy' : 'no_active_coordinator');
   } catch (error) {
@@ -118,4 +231,6 @@ async function wakeProjectLeadOnPatrol({ store, member, project, source, finding
   }
 }
 
-module.exports = { PROJECT_PATROL_WAKE, authorizeProjectPatrolTurn, isProjectPatrolTurn, patrolId, prPatrolFinding, wakeProjectLeadOnPatrol };
+module.exports = {
+  filterProjectPatrolPendingTurn, isProjectPatrolSourceBinding, isProjectPatrolTurn, patrolId, prPatrolFinding, wakeProjectLeadOnPatrol,
+};

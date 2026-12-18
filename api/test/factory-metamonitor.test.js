@@ -321,7 +321,7 @@ test('factory delegates project-only stalls but leaves mixed and fleet/global fa
   assert.ok(!global.includes('verification'));
 });
 
-test('factory scheduler and repeated sweep timeouts attribute only verified Project ledger items', async () => {
+test('factory scheduler and repeated sweep timeouts attribute only verified Project ledger items', async (t) => {
   const { store } = await seedHealthyFactory();
   const projectId = 'proj_sweep';
   const roomId = 'lead-sweep';
@@ -343,6 +343,17 @@ test('factory scheduler and repeated sweep timeouts attribute only verified Proj
   assert.equal(report.planes.roomBatchSweep.projectId, projectId);
   assert.deepEqual(report.planes.schedulerFollowup.causes, [{ projectId, roomId, workOrderId: 'own', reason: 'scheduler_recovery_exhausted' }]);
   assert.equal(report.planes.schedulerFollowup.projectId, projectId);
+  const { runFactoryMetamonitorTick } = require('../src/lib/factoryMetamonitorTick');
+  const chief = t.mock.method(require('../src/lib/superMasterThroughputWake'), 'wakeSuperMasterOnStall', async () => {});
+  const wake = t.mock.method(require('../src/lib/projectPatrolWake'), 'wakeProjectLeadOnPatrol', async () => ({ reason: 'enqueued' }));
+  await runFactoryMetamonitorTick({ store, nowMs: BASE_MS + 5 * MINUTE_MS, env: ENV });
+  const overdue = await runFactoryMetamonitorTick({ store, nowMs: BASE_MS + 10 * MINUTE_MS, env: ENV });
+  const sweepAlert = overdue.alerts.find(({ plane }) => plane === 'roomBatchSweep');
+  assert.equal(sweepAlert.projectId, undefined, 'A global heartbeat outage must win over the local timeout');
+  assert.deepEqual(sweepAlert.causes, [{ projectId, roomId, reason: 'room_sweep_timeouts' }]);
+  assert.match(sweepAlert.reason, /cadence/);
+  assert.ok(chief.mock.calls.at(-1).arguments[0].findings.some(({ plane }) => plane === 'roomBatchSweep'));
+  assert.ok(wake.mock.calls.at(-1).arguments[0].findings.every(({ plane }) => plane === 'schedulerFollowup'));
   store.roomBatchSweepCursor.slowRooms.push({ roomId: 'global-room', stage: 'orders', timeouts: 3 });
   const mixed = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: BASE_MS, env: ENV });
   assert.equal(mixed.planes.roomBatchSweep.projectId, undefined);

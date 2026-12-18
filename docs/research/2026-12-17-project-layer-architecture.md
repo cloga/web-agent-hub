@@ -86,6 +86,8 @@ PR governance routes stalls for configured primary and additional repositories t
 
 Automatic patrol turns use the same runner lease and durable pending queue as other Project Lead background turns. They require a healthy, online read-only host with the bound primary checkout, carry at most six structured findings, and have a one-hour cooldown per Project and patrol source. They cannot inherit interactive local-edit grants.
 
+A rejected unexposed dispatch releases both turn registrations and removes only its matching pending delivery. After host poll exposure, recovery waits for a terminal receipt or confirmed idle heartbeats. A missed factory sweep cadence remains a Chief alert even when the same alert includes Project-local room failures.
+
 `get_project_directory` reads scoped factory causes, recent confirmed PR stalls, and the current failed production canary only for the Hub Project and its canary owner. Both Project list routes expose a deterministic `statusSnapshot`: red for P0, owner waits or a failed canary; yellow for PR stalls, queued/blocked orders or a Lead offline; otherwise green. List responses provide counts and a short status line rather than patrol details. No reads contact GitHub or invoke a model.
 
 ## Project sidebar navigation
