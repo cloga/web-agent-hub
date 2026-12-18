@@ -28,7 +28,8 @@ const HUMAN = 'l3_human_required';
 const TOOLS = ['git', 'node', 'gh', 'python', 'az', 'dotnet', 'playwright'];
 const PROBES = ['spawnPipe', 'githubApi', 'playwrightBrowser'];
 const CAPACITY_KEYS = new Set([COPILOT, 'toolchain:missing:git', 'probe:failed:spawnPipe']);
-const AUTH_REASON = /\b(?:auth required|unauth\w*|not authenticated|signed out|token|credentials?|ssh (?:target|identity) unverified|permission denied|forbidden|(?:github|azure) (?:401|403))\b/i;
+const AUTH_REASON = /\b(?:auth required|unauth\w*|not authenticated|signed out|token|credentials?|ssh (?:auth failed|owner mismatch|(?:target|identity) unverified)|permission denied|forbidden|(?:github|azure) (?:401|403))\b/i;
+const GITHUB_OWNER_MISMATCH = /^gh 当前登录账号 \([a-z0-9._-]+\) 与仓库所有者 \([a-z0-9._-]+\) 不一致/i;
 const READ_ONLY = { readOnly: true };
 const SAMPLES = Symbol('fleetHealthSamples');
 const slotKey = (hostId) => `!fleet-health:${hostId}`;
@@ -56,7 +57,7 @@ function validFleetDefectKey(key) {
 }
 
 function isAuthFailure(reason) {
-  return typeof reason === 'string' && AUTH_REASON.test(reason.replaceAll('_', ' '));
+  return typeof reason === 'string' && (AUTH_REASON.test(reason.replaceAll('_', ' ')) || GITHUB_OWNER_MISMATCH.test(reason));
 }
 
 function githubProfileUnauthorized(profile) {
@@ -77,7 +78,7 @@ function hostPolicy(node, hb, nowMs, env) {
   const busy = Boolean(hb?.busy || hb?.status === 'busy' || hb?.activeTurnIds?.length
     || normalizeHostCapacity(hb || {}).busy
     || records(hb?.workspaceTree).some((ws) => records(ws.sessions).some((session) => session.busy)));
-  const activeTurnsCount = hb?.activeTurnsReported !== false && Number.isSafeInteger(hb?.activeTurnsCount)
+  const activeTurnsCount = hb?.activeTurnsReported === true && Number.isSafeInteger(hb.activeTurnsCount)
     && hb.activeTurnsCount >= 0 ? hb.activeTurnsCount : null;
   const enabled = Boolean(node && node.enabled !== false);
   const mutedDefects = records(node?.mutedDefects);
@@ -86,7 +87,8 @@ function hostPolicy(node, hb, nowMs, env) {
   const updateAvailable = isHostUpdateAvailable(adapterType, hb, release);
   const autoUpdateAllowed = online && autoUpdateCapable && autoUpdateEnabled !== false && canDispatchSelfHeal;
   const safeUpdateEligible = enabled && updateAvailable && autoUpdateAllowed && !busy
-    && activeTurnsCount === 0 && hb?.activeTurnIds !== null && !mutedDefects.includes(UPDATE);
+    && activeTurnsCount === 0 && Array.isArray(hb.activeTurnIds) && hb.activeTurnIds.length === 0
+    && !mutedDefects.includes(UPDATE);
   return { adapterType, online, enabled, busy, activeTurnsCount, autoUpdateCapable, autoUpdateEnabled,
     canDispatchSelfHeal, updateAvailable, autoUpdateAllowed, safeUpdateEligible, mutedDefects,
     recommendedVersion: release.version };
@@ -111,15 +113,18 @@ function findDefects(node, hb, host, nowMs, githubConfig) {
   const cp = hb?.controlPlane || {};
   const githubAuth = hb?.githubAuth;
   const profiles = records(githubAuth?.profiles);
+  const githubProbe = cp.probes?.githubApi;
+  const defaultProbe = githubProbe?.profiles?.default ?? (!githubProbe?.profiles ? githubProbe : undefined);
   const addGithub = (scope, isRepo = false) => add(isRepo ? repoDefectKey('auth:github_unauthorized', scope)
     : `auth:github_unauthorized:${scope}`, 'warning', HUMAN, isRepo ? { repo: scope } : undefined);
   for (const profile of profiles) {
     if (profileId(profile.profileId) && githubProfileUnauthorized(profile)) addGithub(profile.profileId);
   }
-  if (cp.toolchains?.gh === 'unauth' && !profiles.some((p) => p.status === 'authenticated')) {
+  if (cp.toolchains?.gh === 'unauth' && !profiles.some((p) => p.status === 'authenticated')
+    && (defaultProbe?.ok !== false || isAuthFailure(defaultProbe.reason))) {
     addGithub('default');
   }
-  for (const [id, check] of Object.entries(cp.probes?.githubApi?.profiles || {})) {
+  for (const [id, check] of Object.entries(githubProbe?.profiles || {})) {
     if (profileId(id) && check?.ok === false && isAuthFailure(check.reason)) addGithub(id);
   }
   for (const tool of TOOLS) {
@@ -138,14 +143,20 @@ function findDefects(node, hb, host, nowMs, githubConfig) {
   for (const { git } of records(hb?.workspaceTree)) {
     const repo = repoId(git?.repo);
     if (!repo) continue;
-    const boundProfile = normalizeGithubRepo(repo) && resolveGithubBindingForRepo(githubConfig, repo, githubAuth)?.profileId;
-    const toolProbe = boundProfile && cp.probes?.githubApi?.profiles?.[boundProfile];
+    const githubRepo = Boolean(normalizeGithubRepo(repo));
+    const defaultProfile = git.pushTransport === 'https' || git.githubProfileReady === false ? 'default' : '';
+    const boundProfile = githubRepo && (resolveGithubBindingForRepo(githubConfig, repo, githubAuth)?.profileId
+      || (profileId(git.githubProfileId) ? git.githubProfileId : defaultProfile));
+    const toolProbe = boundProfile === 'default' ? defaultProbe : githubProbe?.profiles?.[boundProfile];
     const profile = boundProfile && profiles.find((row) => row.profileId === boundProfile);
-    const auth = git.githubProfileReady === false || isAuthFailure(git.pushHealthReason)
+    // A failed readiness bit alone cannot override an explicit non-auth probe/transport reason.
+    const profileAuth = (githubRepo && git.githubProfileReady === false && !git.pushHealthReason && toolProbe?.ok !== false)
       || (toolProbe?.ok === false && isAuthFailure(toolProbe.reason)) || githubProfileUnauthorized(profile);
-    if (auth && normalizeGithubRepo(repo)) addGithub(repo, true);
-    if (auth || ['warning', 'blocked'].includes(git.pushHealth)) {
-      add(repoDefectKey('git:push_warning', repo), 'warning', auth ? HUMAN : DIAGNOSE, { soft: !auth, repo });
+    const pushAuth = isAuthFailure(git.pushHealthReason);
+    if ((pushAuth || profileAuth) && githubRepo) addGithub(repo, true);
+    const pushNeedsHuman = pushAuth || (profileAuth && git.pushTransport !== 'ssh');
+    if (pushNeedsHuman || ['warning', 'blocked'].includes(git.pushHealth)) {
+      add(repoDefectKey('git:push_warning', repo), 'warning', pushNeedsHuman ? HUMAN : DIAGNOSE, { soft: !pushNeedsHuman, repo });
     }
   }
   const pressure = hb?.resourcePressure ?? projectHostTelemetry(hb, nowMs).resourcePressure;
@@ -191,6 +202,17 @@ function sampleHost({ node, hb, slot, nowMs, githubConfig, env, observe }) {
   };
 }
 
+async function readFleetProbe(store, key) {
+  const slot = await store.getProtocolProbe(key, READ_ONLY);
+  if (slot) {
+    const etag = typeof slot.etag === 'string' ? slot.etag.trim() : slot.etag;
+    if (!(typeof etag === 'string' && etag && etag !== '*') && !(Number.isSafeInteger(etag) && etag > 0)) {
+      throw new Error('Fleet Health requires a storage ETag.');
+    }
+  }
+  return slot;
+}
+
 async function readFleetHealth({ store, owner, nowMs = Date.now(), env = process.env, observe = false } = {}) {
   const envelope = { checkedAt: iso(nowMs), readOnly: true, modelCalls: 0, sideEffectsDispatched: 0 };
   try {
@@ -207,7 +229,7 @@ async function readFleetHealth({ store, owner, nowMs = Date.now(), env = process
         signal.throwIfAborted();
         return sampleHost({
           node: nodesById.get(id), hb: heartbeatsById.get(id), nowMs, githubConfig, env, observe,
-          slot: await store.getProtocolProbe(slotKey(id), READ_ONLY),
+          slot: await readFleetProbe(store, slotKey(id)),
         });
       });
       const activeRepos = [...new Set(projects.filter((project) => project.archived !== true)
@@ -260,7 +282,7 @@ async function remediateFleetHost({ store, hostId, owner, nowMs = Date.now(), en
   const policy = await loadPolicy();
   if (!policy) return reject('host_not_found');
   if (!policy.safeUpdateEligible) return reject('unsafe_or_no_update');
-  const slot = await store.getProtocolProbe(key, READ_ONLY);
+  const slot = await readFleetProbe(store, key);
   const previous = slot?.value?.cooldown;
   if (previous?.inFlightUntilMs > nowMs) return reject('update_in_flight');
   if (previous?.expiresAtMs > nowMs && !bypassCooldown) return reject('cooldown_active');
@@ -282,7 +304,7 @@ async function remediateFleetHost({ store, hostId, owner, nowMs = Date.now(), en
     return reject(attempted ? 'transport_unavailable' : 'safety_recheck_failed');
   } finally {
     try {
-      const current = await store.getProtocolProbe(key, READ_ONLY);
+      const current = await readFleetProbe(store, key);
       if (current?.value?.cooldown?.token === cooldown.token) {
         await store.saveProtocolProbe(key, current.etag, {
           ...current.value, cooldown: attempted ? { expiresAtMs: cooldown.expiresAtMs } : previous,

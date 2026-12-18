@@ -50,6 +50,14 @@ function normalizeStoredHostTelemetry(host) {
   };
 }
 
+function fleetHeartbeatEvidence(host, previous) {
+  return {
+    // A partial write can preserve a veto, but cannot refresh earlier proof of idle.
+    activeTurnsReported: host.activeTurnsReported === true && measuredQueue(host.activeTurnsCount) !== null,
+    fleetUpdateVeto: typeof host.fleetUpdateVeto === 'boolean' ? host.fleetUpdateVeto : previous.fleetUpdateVeto === true,
+  };
+}
+
 function resourcePressure({ memoryPct, diskFreePct, diskFreeGb }) {
   const memoryHigh = typeof memoryPct === 'number' && memoryPct >= 90;
   const diskLow = (typeof diskFreePct === 'number' && diskFreePct <= 5)
@@ -172,6 +180,6 @@ function createHostLoadComparator(hosts, nowMs = Date.now()) {
 
 module.exports = {
   HOST_ONLINE_TTL_MS, HOST_TELEMETRY_CLOCK_SKEW_MS, isHostOnline, normalizeHostCapacity, compareHostCapacity, isHostExecutionHealthy,
-  normalizeHostHeartbeatTelemetry, normalizeStoredHostTelemetry, projectHostTelemetry, createHostLoadComparator,
+  normalizeHostHeartbeatTelemetry, normalizeStoredHostTelemetry, fleetHeartbeatEvidence, projectHostTelemetry, createHostLoadComparator,
   hasRepoWriteToolchains, opaqueMachineGroupId,
 };

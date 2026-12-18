@@ -13,7 +13,7 @@ const { sanitizeGithubConfig } = require('./githubAuth');
 const githubOperations = require('./githubOperations');
 const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
-const { normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostCapacity');
+const { normalizeHostCapacity, normalizeStoredHostTelemetry, fleetHeartbeatEvidence } = require('./hostCapacity');
 const { nextCopilotAuth } = require('./hostCopilotAuth');
 const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
@@ -218,6 +218,7 @@ class MemoryStore {
       copilotAuthFailedAt: adapterType === 'copilot-cli' ? existing.copilotAuthFailedAt : undefined,
       ...auth,
       ...normalizeHostCapacity(host),
+      ...fleetHeartbeatEvidence(host, existing),
       ...normalizeStoredHostTelemetry(host),
       activeTurnIds: host.activeTurnIds ?? null,
       turnInventory: nextTurnInventory(host, existing, nowMs),

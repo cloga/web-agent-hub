@@ -34,7 +34,7 @@ function fixture() {
   store.listProjects = async () => [{ primaryRepo: 'org/repo', archived: false }];
   const heartbeat = (hostId, nowMs, patch = {}) => store.hosts.set(hostId, {
     hostId, adapterType: 'copilot-cli', lastSeenAt: new Date(nowMs).toISOString(), version: '0.1.0',
-    activeTurnsCount: 0, controlPlane: { autoUpdateEnabled: true }, ...patch,
+    activeTurnsCount: 0, activeTurnsReported: true, activeTurnIds: [], controlPlane: { autoUpdateEnabled: true }, ...patch,
   });
   const register = (hostId, patch = {}) => store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli', ...patch });
   const read = (nowMs = NOW) => readFleetHealth({ store, owner: OWNER, nowMs });
@@ -93,6 +93,47 @@ test('soft warnings need consecutive tick samples; GETs are read-only and muting
   assert.equal(defects(await read(NOW + 7 * MIN))[key].status, 'pending');
 });
 
+test('Fleet opens real SSH and GitHub auth failures immediately but debounces inconclusive readiness', async () => {
+  const { heartbeat, register, read } = fixture();
+  await register('worker');
+  const reasons = [
+    'ssh_auth_failed', 'ssh_owner_mismatch', 'ssh_target_unverified', 'ssh_identity_unverified',
+    'github_unauthorized', 'github_forbidden', 'github_profile_not_authenticated',
+    'gh 当前登录账号 (other) 与仓库所有者 (org) 不一致，派写单前需确认推送权限',
+    'github_etimedout', 'github_dns_failed', 'spawn_eacces', 'github_probe_pending',
+  ];
+  await heartbeat('worker', NOW, {
+    workspaceTree: reasons.map((reason, i) => ({ git: {
+      repo: `org/repo-${i}`, pushHealth: 'warning', pushHealthReason: reason,
+      ...(i >= 8 ? { githubProfileReady: false } : {}),
+    } })),
+    controlPlane: { toolchains: { gh: 'unauth' }, probes: { githubApi: { ok: false, reason: 'github_etimedout',
+      profiles: { default: { ok: false, reason: 'github_etimedout' } } } } },
+  });
+  const report = await read();
+  const defects = new Map(report.hosts[0].defects.map((defect) => [defect.key, defect]));
+  for (const [i, reason] of reasons.entries()) {
+    const human = i < 8;
+    const push = defects.get(`git:push_warning:org/repo-${i}`);
+    const auth = defects.get(`auth:github_unauthorized:org/repo-${i}`);
+    assert.equal(push.remediationClass, human ? 'l3_human_required' : 'l2_cho_diagnose', reason);
+    assert.equal(push.status, human ? 'open' : 'pending', reason);
+    assert.equal(auth?.status, human ? 'open' : undefined, reason);
+    if (human) assert.equal(auth.remediationClass, 'l3_human_required', reason);
+  }
+  assert.equal(defects.has('auth:github_unauthorized:default'), false);
+  assert.equal(report.state, 'healthy');
+
+  await heartbeat('worker', NOW, {
+    workspaceTree: [{ git: { repo: 'org/ssh-ready', pushHealth: 'ok', pushTransport: 'ssh',
+      sshIdentityVerified: true, githubProfileReady: false, pushHealthReason: 'ssh_push_only_no_gh_pr' } }],
+    controlPlane: { probes: { githubApi: { ok: false, reason: 'github_unauthorized' } } },
+  });
+  const keys = (await read()).hosts[0].defects.map(({ key }) => key);
+  assert.ok(keys.includes('auth:github_unauthorized:default'));
+  assert.ok(!keys.includes('git:push_warning:org/ssh-ready'), 'GitHub CLI auth is not proof of SSH push failure');
+});
+
 test('manual/automatic remediation share fail-closed guards and one atomic persistent cooldown', async () => {
   const { store, heartbeat, register, read } = fixture();
   await register('worker');
@@ -103,7 +144,8 @@ test('manual/automatic remediation share fail-closed guards and one atomic persi
   });
   for (const patch of [
     { activeTurnsCount: null }, { activeTurnsCount: undefined }, { busy: true },
-    { activeTurnsReported: false }, { activeTurnIds: null }, { status: 'offline' }, { fleetUpdateVeto: true },
+    { activeTurnsReported: false }, { activeTurnsReported: undefined }, { activeTurnIds: null },
+    { activeTurnIds: undefined }, { activeTurnIds: {} }, { status: 'offline' }, { fleetUpdateVeto: true },
     { controlPlane: { autoUpdateCapable: false, autoUpdateEnabled: true } },
     { controlPlane: { autoUpdateCapable: true, autoUpdateEnabled: false } },
     { controlPlane: { autoUpdateCapable: true, canDispatchSelfHeal: false } },
@@ -124,6 +166,21 @@ test('manual/automatic remediation share fail-closed guards and one atomic persi
   await register('worker', { mutedDefects: ['version:update_available'] });
   assert.equal((await update(NOW + COOLDOWN_MS, true)).dispatched, false);
   assert.equal(calls.length, 3);
+});
+
+test('a Fleet cooldown without a conditional storage token fails closed even with owner bypass', async () => {
+  const { store, heartbeat, register, read } = fixture();
+  await register('worker');
+  await heartbeat('worker', NOW);
+  const load = store.getProtocolProbe.bind(store);
+  store.getProtocolProbe = async (key) => key.startsWith('!fleet-health:')
+    ? { etag: '*', value: { cooldown: { expiresAtMs: NOW + COOLDOWN_MS } } } : load(key);
+  const report = await read();
+  assert.equal(report.state, 'unreadable');
+  await assert.rejects(remediateFleetHost({
+    store, hostId: 'worker', owner: OWNER, nowMs: NOW, bypassCooldown: true,
+    dispatch: () => assert.fail('Must not dispatch without a conditional storage token'),
+  }), /requires a storage ETag/);
 });
 
 test('the scheduled tick dispatches at most one update after persistence and retains cooldown after an ambiguous send', async () => {

@@ -561,6 +561,8 @@ async function handleHostHeartbeat(request) {
   const capabilities = sanitizeHostCapabilities(body.capabilities);
   const adapterType = body.adapterType || node?.adapterType || 'dsh';
   const authStatus = normalizeCopilotAuthStatus(body.copilotAuthStatus ?? body.controlPlane?.copilotAuthStatus);
+  const updaterPolicy = [body.controlPlane?.autoUpdateEnabled, body.controlPlane?.autoUpdateCapable,
+    body.controlPlane?.canDispatchSelfHeal];
   let previous;
   const record = await store.upsertHost({
     hostId: hostAuth.hostId,
@@ -592,8 +594,8 @@ async function handleHostHeartbeat(request) {
     ...(capabilities !== undefined ? { capabilities } : {}),
     ...(Object.hasOwn(body, 'controlPlane') ? {
       controlPlane: normalizeControlPlaneTelemetry(body.controlPlane),
-      fleetUpdateVeto: body.controlPlane?.autoUpdateCapable === false || body.controlPlane?.canDispatchSelfHeal === false,
     } : {}),
+    ...(updaterPolicy.some((flag) => typeof flag === 'boolean') ? { fleetUpdateVeto: updaterPolicy.includes(false) } : {}),
   }, {
     authObservedAtMs: requestStartedAtMs,
     onCommitted: (prior) => { previous = prior; },
