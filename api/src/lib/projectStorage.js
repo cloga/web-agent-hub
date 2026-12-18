@@ -51,8 +51,8 @@ async function getRow(store, partitionKey, rowKey) {
   }
 }
 
-async function listAzureProjects(store, memberId) {
-  await store._ensureInit();
+async function listAzureProjects(store, memberId, { readOnly = false } = {}) {
+  if (!readOnly) await store._ensureInit();
   const partition = projectPartition(memberId);
   const projects = [];
   for await (const row of store.sessionsTable.listEntities({

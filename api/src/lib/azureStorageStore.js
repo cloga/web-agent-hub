@@ -1,5 +1,7 @@
 'use strict';
 
+const { sanitizeAgentLabels } = require('./agentOperations');
+
 const { closedHumanBoundaryPatch } = require('./humanBoundaryGate');
 const crypto = require('node:crypto');
 const { PROJECT_COORDINATOR_ROLE, sanitizeId } = require('./protocol');
@@ -10,7 +12,7 @@ const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig, gi
 const githubOperations = require('./githubOperations');
 const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
-const { normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostCapacity');
+const { normalizeHostCapacity, normalizeStoredHostTelemetry, fleetHeartbeatEvidence } = require('./hostCapacity');
 const { nextCopilotAuth } = require('./hostCopilotAuth');
 const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
@@ -32,7 +34,7 @@ const {
   SUPER_MASTER_RUN_CAS_ATTEMPTS, nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance,
   serializeSuperMasterRunEntity, fitWorkOrderRecordToBudget, fitHostRecordToBudget,
   WORK_ORDER_BLOB_READ_CONCURRENCY, WORK_ORDER_INBOX_PR_IDENTITY_VERSION, buildWorkOrderListSummary,
-  serializeWorkOrderListSummary, mapWithConcurrency, sanitizeHiddenWorkspaces, sanitizeAgentLabels,
+  serializeWorkOrderListSummary, mapWithConcurrency, sanitizeHiddenWorkspaces,
   normalizeReplyToMeta, rolloverSuperMasterSession, buildStoredHandover,
   ROOM_BATCH_SWEEP_ROW, QUEUE_OUTBOX_CLEANUP_ROW, POST_MERGE_DEPLOY_ROW,
   WATCH_BATCH_PARTITION, MAX_WATCH_BATCH_RECORDS, INTERNAL_SUPER_MASTER_ROLES, watchBatchProperties,
@@ -134,8 +136,8 @@ class AzureStorageStore {
   }
 
   // One overwriteable slot per host, shared by all Function instances. No new resource or business record.
-  async getProtocolProbe(hostId) {
-    await this._ensureInit();
+  async getProtocolProbe(hostId, { readOnly = false } = {}) {
+    if (!readOnly) await this._ensureInit();
     try {
       const row = await this.sessionsTable.getEntity('protocol-probe', hostId);
       return { etag: row.etag, value: JSON.parse(row.payloadJson) };
@@ -437,6 +439,7 @@ class AzureStorageStore {
         } : {}),
         status: String(host.status || parsed.status || 'online'),
         ...capacity,
+        ...fleetHeartbeatEvidence(host, parsed),
         ...normalizeStoredHostTelemetry(parsed),
         ...normalizeStoredHostTelemetry(host),
         activeTurnIds: host.activeTurnIds ?? null,
@@ -540,16 +543,16 @@ class AzureStorageStore {
     throw new Error(`Host cordon concurrency conflict for ${rowKey}`);
   }
 
-  async listHosts() {
-    await this._ensureInit();
+  async listHosts({ readOnly = false } = {}) {
+    if (!readOnly) await this._ensureInit();
     const out = [];
     for await (const entity of this.hostsTable.listEntities({
       queryOptions: { filter: "PartitionKey eq 'host'" },
     })) {
       try {
         out.push({ ...readPersistedHost(JSON.parse(entity.payloadJson)), ...readHostCordon(entity) });
-      } catch {
-        // skip malformed
+      } catch (error) {
+        if (readOnly) throw error;
       }
     }
     return out;
@@ -1778,7 +1781,7 @@ class AzureStorageStore {
     }
   }
 
-  listProjects(memberId) { return projects.listAzureProjects(this, memberId); }
+  listProjects(memberId, options) { return projects.listAzureProjects(this, memberId, options); }
   getProject(memberId, projectId) { return projects.getAzureProject(this, memberId, projectId); }
   saveProject(memberId, project, options) { return projects.saveAzureProject(this, memberId, project, options); }
   deleteProject(memberId, projectId, options) { return projects.deleteAzureProject(this, memberId, projectId, options); }
@@ -1846,8 +1849,8 @@ class AzureStorageStore {
   getActiveCopilotAuthOperation(hostId) { return copilotAuthOperations.getActiveCopilotAuthOperation(this, hostId); }
   updateCopilotAuthOperation(id, mutate) { return copilotAuthOperations.updateCopilotAuthOperation(this, id, mutate); }
 
-  async getGithubConfig(memberId) {
-    await this._ensureInit();
+  async getGithubConfig(memberId, { readOnly = false } = {}) {
+    if (!readOnly) await this._ensureInit();
     const mid = sanitizeId(memberId);
     if (!mid) return null;
     try {
@@ -2878,7 +2881,7 @@ class AzureStorageStore {
       updatedAt: now,
       tokenRotatedAt: tokenHash ? now : ((prev && prev.tokenRotatedAt) || now),
       roles: sanitizeAgentLabels(roles === undefined ? prev && prev.roles : roles),
-      mutedDefects: sanitizeAgentLabels(mutedDefects === undefined ? prev && prev.mutedDefects : mutedDefects),
+      mutedDefects: sanitizeAgentLabels(mutedDefects === undefined ? prev && prev.mutedDefects : mutedDefects, 'mutedDefects'),
     };
     await this.authTable.upsertEntity({
       partitionKey: 'agent',
@@ -2900,19 +2903,42 @@ class AzureStorageStore {
     }
   }
 
-  async listAgentNodes() {
-    await this._ensureInit();
+  async listAgentNodes({ readOnly = false } = {}) {
+    if (!readOnly) await this._ensureInit();
     const out = [];
     for await (const entity of this.authTable.listEntities({
       queryOptions: { filter: "PartitionKey eq 'agent'" },
     })) {
       try {
         out.push(JSON.parse(entity.payloadJson));
-      } catch {
-        // skip
+      } catch (error) {
+        if (readOnly) throw error;
       }
     }
     return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async mutateAgentMutedDefects(agentId, mutate) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const row = await this.authTable.getEntity('agent', agentId);
+        const node = JSON.parse(row.payloadJson);
+        const current = node.mutedDefects || [];
+        const mutedDefects = mutate(current);
+        if (mutedDefects === current) return current;
+        if (!row.etag || row.etag === '*') throw new Error('Agent mutation requires a storage ETag.');
+        await this.authTable.updateEntity({
+          partitionKey: 'agent', rowKey: agentId,
+          payloadJson: JSON.stringify({ ...node, mutedDefects, updatedAt: new Date().toISOString() }),
+        }, 'Merge', { etag: row.etag });
+        this._bumpLedgerRevision();
+        return mutedDefects;
+      } catch (error) {
+        if (error.statusCode === 404) return null;
+        if (error.statusCode !== 412) throw error;
+      }
+    }
+    throw Object.assign(new Error('Agent changed. Refresh and retry.'), { code: 'FLEET_MUTE_CONFLICT' });
   }
 
   async deleteAgentNode(agentId) {

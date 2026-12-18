@@ -1,5 +1,7 @@
 'use strict';
 
+const { sanitizeAgentLabels } = require('./agentOperations');
+
 const { closedHumanBoundaryPatch } = require('./humanBoundaryGate');
 const crypto = require('node:crypto');
 const { PROJECT_COORDINATOR_ROLE, sanitizeId } = require('./protocol');
@@ -11,7 +13,7 @@ const { sanitizeGithubConfig } = require('./githubAuth');
 const githubOperations = require('./githubOperations');
 const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
-const { normalizeHostCapacity, normalizeStoredHostTelemetry } = require('./hostCapacity');
+const { normalizeHostCapacity, normalizeStoredHostTelemetry, fleetHeartbeatEvidence } = require('./hostCapacity');
 const { nextCopilotAuth } = require('./hostCopilotAuth');
 const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
@@ -24,7 +26,7 @@ const {
   MAX_ATTACHMENT_BYTES, messagePage, contextPressurePatch, sanitizeRecoveryMeta, messageExecutionMeta,
   sanitizeRelativePath, validateAttachmentMetadata, validateAttachmentBuffer, hashKey,
   SUPER_MASTER_RUN_CAS_ATTEMPTS, nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance,
-  fitHostRecordToBudget, sanitizeHiddenWorkspaces, sanitizeAgentLabels, normalizeReplyToMeta,
+  fitHostRecordToBudget, sanitizeHiddenWorkspaces, normalizeReplyToMeta,
   rolloverSuperMasterSession, buildStoredHandover, INTERNAL_SUPER_MASTER_ROLES,
   watchBatchProperties, currentExecutor, sweepMemoryPage, observeCommittedOperations,
 } = require('./storeShared');
@@ -216,6 +218,7 @@ class MemoryStore {
       copilotAuthFailedAt: adapterType === 'copilot-cli' ? existing.copilotAuthFailedAt : undefined,
       ...auth,
       ...normalizeHostCapacity(host),
+      ...fleetHeartbeatEvidence(host, existing),
       ...normalizeStoredHostTelemetry(host),
       activeTurnIds: host.activeTurnIds ?? null,
       turnInventory: nextTurnInventory(host, existing, nowMs),
@@ -1497,7 +1500,7 @@ class MemoryStore {
       updatedAt: now,
       tokenRotatedAt: tokenHash ? now : ((prev && prev.tokenRotatedAt) || now),
       roles: sanitizeAgentLabels(roles === undefined ? prev && prev.roles : roles),
-      mutedDefects: sanitizeAgentLabels(mutedDefects === undefined ? prev && prev.mutedDefects : mutedDefects),
+      mutedDefects: sanitizeAgentLabels(mutedDefects === undefined ? prev && prev.mutedDefects : mutedDefects, 'mutedDefects'),
     };
     this.agentNodes.set(id, record);
     this._bumpLedgerRevision();
@@ -1507,6 +1510,18 @@ class MemoryStore {
   async getAgentNode(agentId) {
     const rec = this.agentNodes.get(sanitizeId(agentId));
     return rec ? { ...rec } : null;
+  }
+
+  async mutateAgentMutedDefects(agentId, mutate) {
+    const node = this.agentNodes.get(agentId);
+    if (!node) return null;
+    const current = node.mutedDefects || [];
+    const mutedDefects = mutate(current);
+    if (mutedDefects !== current) {
+      this.agentNodes.set(agentId, { ...node, mutedDefects, updatedAt: new Date().toISOString() });
+      this._bumpLedgerRevision();
+    }
+    return mutedDefects;
   }
 
   async listAgentNodes() {

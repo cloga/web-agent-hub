@@ -814,6 +814,17 @@
             <a href="#github-auth-panel">GitHub 多账号</a>
             <a href="#azure-auth-panel">Azure CLI</a>
           </nav>
+          <section id="fleet-health-panel" class="modal-section auth-settings hidden" aria-labelledby="fleet-health-title">
+            <div class="section-row">
+              <h4 id="fleet-health-title">Fleet Health · 节点健康</h4>
+              <button type="button" class="auth-button" data-fleet-refresh>刷新</button>
+            </div>
+            <details>
+              <summary data-fleet-summary>正在读取节点健康状况…</summary>
+              <div data-fleet-hosts></div>
+            </details>
+            <p class="settings-hint" data-fleet-status role="status"></p>
+          </section>
           <div class="modal-section">
             <div class="section-row">
               <h4>+ 添加 Agent 节点</h4>
@@ -1423,6 +1434,7 @@
     <script src="/game-room.js" defer></script>
     <script src="/mcp-settings.js" defer></script>
     <script src="/azure-auth.js" defer></script>
+    <script src="/fleetHealth.js" defer></script>
     <script src="/github-auth.js" defer></script>
     <script src="/copilot-auth.js" defer></script>
     <script src="/composer-menus.js" defer></script>

@@ -36,6 +36,7 @@ const { runStage1DeterministicPrecheck } = require('../src/lib/superMasterVerifi
 const { classifyWorkOrder } = require('../src/lib/workOrderInbox');
 const { isHostRestartInterruption, isSingleHostInfraFailure } = require('../src/lib/leadTriage');
 const { runFactoryMetamonitor } = require('../src/lib/factoryMetamonitor');
+const { readFleetHealth, remediateFleetHost } = require('../src/lib/fleetHealth');
 const { reconcileClosedHumanBoundary } = require('../src/lib/humanBoundaryGate');
 const { withSuperMasterLease, compactSuperMaster } = require('../src/lib/superMasterSessions');
 const { registerWorkOrderFollowup, wakeWorkOrderFollowup, FOLLOWUP_LEASE_MS } = require('../src/lib/workOrderFollowup');
@@ -177,6 +178,56 @@ const STORE_FACTORIES = [
   { name: 'AzureStorageStore(CAS)', create: () => createAzureStore({ hostsSupportsCas: true }) },
   { name: 'AzureStorageStore(non-CAS)', create: () => createAzureStore({ hostsSupportsCas: false }) },
 ];
+
+test('Store Parity: Fleet heartbeat evidence survives host reads and gates automatic/manual updates', async (t) => {
+  for (const { name, create } of STORE_FACTORIES) {
+    await t.test(name, async () => {
+      const store = create();
+      const hostId = 'fleet-worker';
+      const owner = { memberId: 'owner' };
+      await store.saveAgentNode({ agentId: hostId, adapterType: 'copilot-cli' });
+      const idle = { hostId, adapterType: 'copilot-cli', version: '0.1.0', activeTurnsCount: 0,
+        activeTurnIds: [], controlPlane: { autoUpdateEnabled: true } };
+      let sends = 0;
+      const run = () => remediateFleetHost({ store, hostId, owner, bypassCooldown: true, dispatch: async () => {
+        sends++;
+        return { sent: true };
+      } });
+      const assertBlocked = async () => {
+        const report = await readFleetHealth({ store, owner });
+        assert.equal(report.hosts[0].safeUpdateEligible, false);
+        assert.equal((await run()).reason, 'unsafe_or_no_update');
+        assert.equal(sends, 0);
+      };
+
+      await store.upsertHost({ ...idle, activeTurnsReported: false, fleetUpdateVeto: true });
+      for (const hb of [await store.getHost(hostId), ...(await store.listHosts({ readOnly: true }))]) {
+        assert.deepEqual([hb.activeTurnsReported, hb.fleetUpdateVeto], [false, true]);
+      }
+      await store.upsertHost({ ...idle, activeTurnsReported: false, fleetUpdateVeto: false });
+      await assertBlocked();
+
+      await store.upsertHost({ ...idle, activeTurnsReported: true, fleetUpdateVeto: true });
+      await assertBlocked();
+      // Neither an auth-only write nor a heartbeat omitting policy can clear a veto.
+      const reportAuth = () => store.upsertHost({ hostId, copilotAuthStatus: 'authenticated' }, { authOnly: true });
+      if (name === 'AzureStorageStore(non-CAS)') await assert.rejects(reportAuth(), /requires a storage ETag/);
+      else await reportAuth();
+      const { controlPlane, ...partial } = idle;
+      await store.upsertHost({ ...partial, activeTurnsReported: true });
+      assert.equal((await store.getHost(hostId)).fleetUpdateVeto, true);
+      await assertBlocked();
+
+      await store.upsertHost({ ...idle, activeTurnsReported: true, fleetUpdateVeto: false });
+      await store.upsertHost(idle);
+      assert.equal((await store.getHost(hostId)).activeTurnsReported, false);
+      await assertBlocked();
+      await store.upsertHost({ ...idle, activeTurnsReported: true });
+      assert.equal((await run()).dispatched, true);
+      assert.equal(sends, 1);
+    });
+  }
+});
 
 test('Store Parity: Project CRUD and workspace readiness preserve distinct ADO and GitHub identities', async (t) => {
   for (const { name, create } of STORE_FACTORIES) {

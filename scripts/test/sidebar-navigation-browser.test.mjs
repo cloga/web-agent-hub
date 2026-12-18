@@ -5,6 +5,93 @@ import { test } from 'node:test';
 import { launchBrowser } from '../ux-probe/browser.mjs';
 import { renderLocalState, serveLocalSite } from '../ux-probe/local-site.mjs';
 
+for (const width of [360, 1280]) {
+  test(`real browser: owner can mute Fleet Health findings and safely update at ${width}px`, async (t) => {
+    const site = await serveLocalSite({ bootstrap: true }); t.after(() => site.close());
+    const browser = await launchBrowser(); t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width, height: 800 }, locale: 'zh-CN',
+      hasTouch: width === 360, isMobile: width === 360 });
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    const patchKey = `git:push_warning:owner/${'r'.repeat(60)}`;
+    const writes = [];
+    let muted = false;
+    let updating = false;
+    let member = { memberId: 'owner', role: 'owner' };
+    await page.route('**/api/**', (route) => {
+      const request = route.request();
+      const { pathname } = new URL(request.url());
+      const json = (body) => route.fulfill({ json: body });
+      if (pathname === '/api/auth/me') return json({ authenticated: true, member });
+      if (pathname === '/api/fleet/health') {
+        assert.equal(member.role, 'owner');
+        return json({
+          state: 'healthy', metrics: { enabledHosts: 1, healthyOnlineHosts: 1, activeDefects: muted ? 2 : 3, mutedDefects: Number(muted) },
+          hosts: [{
+            hostId: 'worker', displayName: 'Test agent', online: true, enabled: true, registered: true,
+            updateAvailable: true, safeUpdateEligible: true,
+            cooldowns: updating ? [{ key: 'version:update_available', expiresAt: '2026-12-19T00:00:00Z' }] : [],
+            inactiveMutedDefects: [], defects: [
+              { key: 'version:update_available', remediationClass: 'l1_l2_deterministic' },
+              { key: patchKey, remediationClass: 'l2_cho_diagnose', muted },
+              { key: 'auth:copilot_signed_out', remediationClass: 'l3_human_required' },
+            ],
+          }],
+        });
+      }
+      if (pathname === '/api/fleet/hosts/worker/muted-defects') {
+        assert.equal(request.method(), 'PATCH');
+        const patch = request.postDataJSON();
+        writes.push(patch);
+        muted = patch.muted;
+        return json({ mutedDefects: muted ? [patchKey] : [] });
+      }
+      if (pathname === '/api/fleet/hosts/worker/remediate') {
+        assert.equal(request.method(), 'POST');
+        writes.push(request.postDataJSON());
+        updating = true;
+        return json({ dispatched: true });
+      }
+      if (pathname === '/api/pubsub/negotiate') return json({ mode: 'polling' });
+      return json({});
+    });
+    async function openSettings() {
+      await page.goto(site.url);
+      await page.locator('#app-view').waitFor();
+      if (width === 360) await page.locator('#menu-btn').click();
+      await page.locator('#devices-btn').click();
+      await page.locator('#admin-modal').waitFor();
+    }
+
+    await openSettings();
+    const panel = page.locator('#fleet-health-panel');
+    await page.locator('#tab-btn-agents').click();
+    await panel.getByText(/1\/1 个健康在线/).click();
+    const defect = panel.locator('.azure-profile').filter({ hasText: patchKey });
+    await defect.getByRole('button', { name: '静默', exact: true }).click();
+    await defect.getByText('已静默', { exact: true }).waitFor();
+    await defect.getByRole('button', { name: '取消静默' }).click();
+    await defect.getByRole('button', { name: '静默', exact: true }).waitFor();
+    const update = panel.getByRole('button', { name: '立即安全更新' });
+    assert.ok((await update.boundingBox()).height >= 36);
+    await update.click();
+    await panel.getByText(/冷却至/).waitFor();
+    assert.equal(await update.isDisabled(), true);
+    for (const badge of ['自动自愈 L1/L2', '需 CHO 排查 L2', '需人工处理 L3']) {
+      assert.equal(await panel.getByText(badge, { exact: true }).isVisible(), true);
+    }
+    assert.ok(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    assert.deepEqual(writes, [{ key: patchKey, muted: true }, { key: patchKey, muted: false }, { action: 'update' }]);
+
+    member = { memberId: 'reader', role: 'family' };
+    await openSettings();
+    assert.equal(await page.locator('#tab-btn-agents').isVisible(), false);
+    assert.equal(await panel.isVisible(), false);
+    assert.deepEqual(errors, []);
+  });
+}
+
 for (const [width, locale] of [[360, 'zh-CN'], [1280, 'en']]) {
   test(`real browser: owner previews, saves and resets Hub branding at ${width}px`, { timeout: 60_000 }, async t => {
     const site = await serveLocalSite({ bootstrap: true }); t.after(() => site.close());

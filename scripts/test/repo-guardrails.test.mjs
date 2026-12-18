@@ -31,7 +31,7 @@ const DSH_SHELL = 'adapters/dsh-plugin/src/index.mjs';
 const DSH_RUNTIME = 'adapters/dsh-plugin/src/runtime.mjs';
 const DSH_PACKAGE = 'adapters/dsh-plugin/package.json';
 const BRIDGE = 'adapters/shared/bridge.mjs';
-const HOSTS = 'api/src/functions/hosts.js';
+const HOSTS = 'api/src/lib/hostUpdates.js';
 
 let fixtureHome;
 let supportsRefFormat;

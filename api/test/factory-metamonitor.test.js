@@ -577,7 +577,7 @@ test('stale anchors do not trigger GitHub reads for running siblings, successors
   assert.deepEqual(waiter.dependencyState.blockers.map((b) => b.workOrderId), ['live', 'unrelated-running', 'rework']);
 });
 
-test('all four control planes report healthy with zero model calls and zero side effects when operating normally', async () => {
+test('all control planes report healthy with zero model calls and zero side effects when operating normally', async () => {
   const { store } = await seedHealthyFactory(BASE_MS);
   const report = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: BASE_MS + 30_000, env: ENV });
 
@@ -1213,6 +1213,10 @@ test('AzureStorageStore-compatible _getRoomBatchSweepEntity and ETag CAS parity'
     listSessionsForMember: (...args) => store.listSessionsForMember(...args),
     listWorkOrders: (...args) => store.listWorkOrders(...args),
     listAnomalies: (...args) => store.listAnomalies(...args),
+    listHosts: (...args) => store.listHosts(...args),
+    listAgentNodes: (...args) => store.listAgentNodes(...args),
+    listProjects: (...args) => store.listProjects(...args),
+    getGithubConfig: (...args) => store.getGithubConfig(...args),
     getProtocolProbe: (...args) => store.getProtocolProbe(...args),
     saveProtocolProbe: (...args) => store.saveProtocolProbe(...args),
     recordAnomaly: (...args) => store.recordAnomaly(...args),

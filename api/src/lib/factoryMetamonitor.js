@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { loadMembers, canMemberAccessSession } = require('./auth');
+const { readFleetHealth } = require('./fleetHealth');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const { redact, recordAnomaly } = require('./anomalyInbox');
 const { hasLiveWork, hasPendingMergeReceipt, isInternalWorkOrder } = require('./workOrderInbox');
@@ -114,6 +115,7 @@ const CONTROL_PLANES = Object.freeze([
   'schedulerFollowup',
   'verification',
   'cadence',
+  'fleetHealth',
 ]);
 
 const PLANE_STATES = Object.freeze({
@@ -142,6 +144,7 @@ const MAX_EVIDENCE_ITEMS = 8;
 const MAX_VERIFIED_PR_READS = 8;
 const MAX_PERSISTED_STALL_KEYS = 256;
 const VERIFIED_MERGE_SCAN = Symbol('verifiedMergeScan');
+const FLEET_HEALTH_REPORT = Symbol('fleetHealthReport');
 
 const P0_DETECTION_SLA_MS = 5 * 60_000;
 const P0_FIRST_ACTION_SLA_MS = 15 * 60_000;
@@ -197,6 +200,11 @@ const BOUNDED_NEXT_ACTIONS = Object.freeze({
     missed_trigger: 'audit_cadence_timer_and_authoritative_session',
     failed: 'inspect_expired_cadence_lease_and_reservations',
     unreadable: 'verify_cadence_session_read_access',
+    paused: 'confirm_intentional_pause_or_resume',
+  }),
+  fleetHealth: Object.freeze({
+    failed: 'inspect_fleet_execution_capacity',
+    unreadable: 'verify_fleet_telemetry_store_read_access',
     paused: 'confirm_intentional_pause_or_resume',
   }),
 });
@@ -1731,7 +1739,7 @@ async function mapWithConcurrency(items, concurrency, mapper) {
 }
 
 /**
- * Pure read-only evaluation of all four control planes from independent read paths.
+ * Pure read-only evaluation of the control planes from independent read paths.
  * Guarantees: zero store writes, zero model calls, zero publish/merge/dispatch side effects.
  */
 async function evaluateFactoryHealth(options = {}) {
@@ -1747,10 +1755,13 @@ async function evaluateFactorySnapshot({
   planeHeartbeats = null,
   thresholds: thresholdOverrides = null,
   existingState = null,
+  observeFleet = false,
 }, dependencyRepair = null) {
   if (!Number.isFinite(nowMs)) throw new Error('nowMs must be finite.');
   const thresholds = { ...DEFAULT_THRESHOLDS, ...(thresholdOverrides || {}) };
   const resolvedMembers = Array.isArray(members) && members.length > 0 ? members : loadMembers(env);
+  const owners = resolvedMembers.filter((member) => member.role === 'owner');
+  const fleetRead = readFleetHealth({ store, nowMs, env, owner: owners.length === 1 ? owners[0] : null, observe: observeFleet });
   const readSignal = roomSweepSignal(AbortSignal.timeout(Math.max(1_000, Number(thresholds.readTimeoutMs) || 8_000)));
 
   const controlSlot = await readControlSlot(store);
@@ -1825,7 +1836,7 @@ async function evaluateFactorySnapshot({
     anomalies = [];
   }
 
-  const [roomBatchSweep, schedulerFollowup] = await Promise.all([
+  const [roomBatchSweep, schedulerFollowup, fleetReport] = await Promise.all([
     evaluateRoomBatchSweepPlane({
       store, nowMs, anomalies, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.roomBatchSweep, thresholds,
     }),
@@ -1835,6 +1846,7 @@ async function evaluateFactorySnapshot({
       priorScan: persistedState?.verifiedMergeScan,
       store, sessionById, dependencyRepair, members: resolvedMembers,
     }),
+    fleetRead,
   ]);
   const verification = evaluateVerificationPlane({
     orders, readError: ordersReadError, nowMs, anomalies, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.verification, thresholds,
@@ -1843,7 +1855,17 @@ async function evaluateFactorySnapshot({
     sessions, members: resolvedMembers, readError: sessionsReadError, nowMs, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.cadence, thresholds,
   });
 
-  const planes = { roomBatchSweep, schedulerFollowup, verification, cadence };
+  const fleetState = pausedSet.has('fleetHealth') ? PLANE_STATES.PAUSED : fleetReport.state;
+  const fleetHealth = {
+    state: fleetState, metrics: fleetReport.metrics,
+    lastSuccessAt: fleetReport.state === PLANE_STATES.UNREADABLE ? null : fleetReport.checkedAt,
+    reason: {
+      failed: 'No enabled registered host has healthy online execution capacity for active repositories.',
+      unreadable: 'Fleet telemetry could not be read from storage.',
+      paused: 'Fleet Health is intentionally paused.',
+    }[fleetState] || null,
+  };
+  const planes = { roomBatchSweep, schedulerFollowup, verification, cadence, fleetHealth };
   const overallStatus = pickWorstState([
     ...CONTROL_PLANES.map((id) => planes[id].state),
     ...(stateReadError ? [PLANE_STATES.UNREADABLE] : []),
@@ -1877,6 +1899,7 @@ async function evaluateFactorySnapshot({
     owner: ownerInfo.owner,
     ownerSessionId: ownerInfo.ownerSessionId,
     planes,
+    [FLEET_HEALTH_REPORT]: fleetReport,
     alerts: alertsResult.active,
     resolvedAlerts: alertsResult.resolved,
     openedAlerts: alertsResult.openedAlerts,
@@ -1973,6 +1996,7 @@ async function runFactoryMetamonitor({
   persist = true,
   recordAnomalies = true,
   intervalMs,
+  observeFleet = false,
 } = {}) {
   if (!persist) {
     return evaluateFactoryHealth({ store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds });
@@ -1998,7 +2022,7 @@ async function runFactoryMetamonitor({
     }
 
     const snapshot = await evaluateFactorySnapshot({
-      store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds, existingState: slot?.value || null,
+      store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds, existingState: slot?.value || null, observeFleet,
     }, dependencyRepair);
     roomSweepSignal()?.throwIfAborted();
     const nextState = compactStateForStorage(snapshot, slot?.value || null, intervalMs);
@@ -2126,6 +2150,7 @@ async function readFactoryMetamonitorHeartbeat({ store, nowMs = Date.now() } = {
 }
 
 module.exports = {
+  FLEET_HEALTH_REPORT,
   CONTROL_PLANES,
   PLANE_STATES,
   METAMONITOR_STATE_KEY,

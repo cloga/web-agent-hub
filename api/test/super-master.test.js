@@ -975,6 +975,7 @@ test('directory controlPlane uses server-derived capabilities and allowlisted he
       ghPrOwners: ['alice'], canCreatePr: true,
     };
     assert.deepEqual(response.jsonBody.host.controlPlane, expected);
+    assert.equal((await store.getHost(hostId)).fleetUpdateVeto, true);
     const result = await directory();
     assert.equal(result.status, 200);
     const card = result.jsonBody.agents.find((agent) => agent.hostId === hostId);
@@ -986,6 +987,11 @@ test('directory controlPlane uses server-derived capabilities and allowlisted he
       toolchains: { ...expected.toolchains, az: null },
     });
     assert.ok(Buffer.byteLength(JSON.stringify(card.controlPlane)) < 500);
+    await handleHostHeartbeat(makeReq({
+      headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': hostId },
+      body: { adapterType, version: '0.1.0', controlPlane: { runtimeMode: 'http-release' } },
+    }));
+    assert.equal((await store.getHost(hostId)).fleetUpdateVeto, true, 'An observation without updater policy cannot drop a veto');
     store.hosts.get(hostId).lastSeenAt = '2000-01-01T00:00:00Z';
     const offline = (await directory()).jsonBody.agents.find((agent) => agent.hostId === hostId);
     assert.equal(offline.controlPlane.canDispatchSelfHeal, false);
