@@ -1467,6 +1467,7 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
               ctx, receipt, emptyReceipt, verification, dispatch,
               ...Array.from({ length: 20 }, (_, i) => ({
                 messageId: 'history-' + i, role: 'assistant', content: 'History ' + i + '\\n\\n' + 'Long content. '.repeat(30),
+                ...(i === 0 ? { turnId: 'provenance-turn', reasoningMeta: { replyNodeAlias: 'Fixture node', durationMs: 1200 } } : {}),
               })),
             ];
             window.fetch = async (url) => {
@@ -1494,7 +1495,10 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
             };
             assertReceiptsAbsent();
             const details = [...messages.querySelectorAll('details')];
-            check(details.length === 3, 'Context, verification and execution trace must remain');
+            check(details.length === (mode === 'room' ? 3 : 4),
+              'Context, verification and execution trace remain in every mode; single chat and Super Master add provenance');
+            check(Boolean(messages.querySelector('details.reply-provenance')) === (mode !== 'room'),
+              'Reply provenance disclosure is restricted to single chat and Super Master');
             check(details.every((el) => el.dataset.collapseKey), 'Every disclosure needs a stable key');
             const disclosureKeys = new Set(details.map((el) => el.dataset.collapseKey));
             for (const el of details) el.open = true;

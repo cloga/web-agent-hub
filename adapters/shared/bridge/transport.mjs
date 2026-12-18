@@ -7,6 +7,15 @@ import { UNIFIED_PREMERGE_CONTRACT_VERSION } from '../premerge.mjs';
 
 export const DEFERRED_DRAINING_STEER_GRACE_MS = 8000;
 
+export function buildReplyProvenanceTelemetry({ reasoningEffort, rawTel, result, isRoom, sameText }) {
+  return {
+    ...(reasoningEffort ? { requestedEffort: reasoningEffort } : {}),
+    ...(!isRoom && rawTel?.configuredEffort ? { configuredEffort: rawTel.configuredEffort } : {}),
+    ...(!isRoom && result?.configuredModel ? { configuredModel: result.configuredModel } : {}),
+    ...(!isRoom && result?.responseEvidence && sameText ? { responseEvidence: result.responseEvidence } : {}),
+  };
+}
+
 export function nativeContextReceiptFields(eligible, result) {
   if (!eligible || result?.nativeContext !== true) return {};
   return {
@@ -861,6 +870,21 @@ export const transportMethods = {
       };
     } finally {
       if (timer) clearTimeout(timer);
+    }
+  },
+
+  async _readPersistedReplyProvenance(response, turnId, isRoom) {
+    if (isRoom || typeof response?.json !== 'function' || response.status === 204) return {};
+    try {
+      const { message } = await response.json();
+      if (message?.turnId !== turnId || message.role !== 'assistant' || message.hidden === true) return {};
+      return {
+        ...(message.reasoningMeta ? { reasoningMeta: message.reasoningMeta } : {}),
+        ...(message.requestedModel ? { replyRequestedModel: message.requestedModel } : {}),
+      };
+    } catch (error) {
+      this.logger.warn?.('[web-agent-hub] Could not read saved reply metadata; history will reconcile:', error?.message);
+      return {};
     }
   },
 

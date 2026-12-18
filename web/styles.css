@@ -6046,17 +6046,45 @@ button.queue-item-quote:hover {
   cursor: default;
 }
 
-.msg-reasoning-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  font-size: 11px;
-  line-height: 1;
+.msg-actions.has-reply-provenance {
+  flex-wrap: wrap;
+}
+
+.reply-provenance {
+  flex: 0 0 100%;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.5;
   color: var(--text-muted);
-  padding: 2px 6px;
-  border-radius: 999px;
-  background: var(--surface-muted);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+
+.reply-provenance > summary {
+  min-height: 34px;
+  padding: 7px 4px;
+  cursor: pointer;
+}
+
+.reply-provenance-fields {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  max-width: calc(100% - 18px);
+  vertical-align: top;
+}
+
+.reply-provenance-fields > span {
+  min-width: 0;
+}
+
+.reply-provenance .turn-duration-meta {
+  opacity: 1;
+  margin: 0;
+  padding: 0;
+}
+
+.reply-provenance-details {
+  padding: 2px 4px 6px;
 }
 
 .composer-menu-option svg {

@@ -1,5 +1,6 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { sanitizeToolExecutionTelemetry } = require('./toolTelemetry');
 
 const SUPER_MASTER_REASONING_EFFORTS = Object.freeze(['adaptive', 'auto', 'low', 'medium', 'high', 'xhigh', 'max']);
@@ -282,6 +283,18 @@ function boundedInt(value, max = 86400000) {
   return Math.round(n);
 }
 
+function sanitizeReplyModel(value) {
+  const model = typeof value === 'string' ? value.trim() : '';
+  return /^[\w./:@+-]{1,80}$/.test(model) && model.toLowerCase() !== 'auto' ? model : '';
+}
+
+function sanitizeResponseEvidence(raw) {
+  if (raw?.source !== 'primary-assistant-response') return null;
+  const model = sanitizeReplyModel(raw.model);
+  const effort = normalizeConcreteEffort(raw.effort);
+  return model || effort ? { source: raw.source, ...(model ? { model } : {}), ...(effort ? { effort } : {}) } : null;
+}
+
 function sanitizeTurnTelemetry(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const out = {};
@@ -301,8 +314,12 @@ function sanitizeTurnTelemetry(raw) {
 
   const reqEffort = normalizeSuperMasterEffort(raw.requestedEffort);
   if (reqEffort) out.requestedEffort = reqEffort;
-  const effEffort = normalizeSuperMasterEffort(raw.effectiveEffort);
-  if (effEffort) out.effectiveEffort = effEffort;
+  const configuredEffort = normalizeConcreteEffort(raw.configuredEffort);
+  if (configuredEffort) out.configuredEffort = configuredEffort;
+  const configuredModel = sanitizeReplyModel(raw.configuredModel);
+  if (configuredModel) out.configuredModel = configuredModel;
+  const responseEvidence = sanitizeResponseEvidence(raw.responseEvidence);
+  if (responseEvidence) out.responseEvidence = responseEvidence;
   if (typeof raw.effortFallback === 'boolean') out.effortFallback = raw.effortFallback;
   const reqAgentMode = String(raw.requestedAgentMode || '').trim().toLowerCase();
   if (NATIVE_AGENT_MODES.has(reqAgentMode)) out.requestedAgentMode = reqAgentMode;
@@ -327,9 +344,8 @@ function sanitizeTurnTelemetry(raw) {
   return Object.keys(out).length > 0 ? out : null;
 }
 
-function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallbackDurationMs = null } = {}) {
+function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallbackDurationMs = null, replyNodeAlias = '' } = {}) {
   const safeTelemetry = sanitizeTurnTelemetry(turnTelemetry);
-  if (!routing && !safeTelemetry) return null;
 
   const meta = {};
   if (routing && typeof routing === 'object') {
@@ -348,7 +364,6 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
 
   if (safeTelemetry) {
     if (safeTelemetry.requestedEffort && !meta.requestedEffort) meta.requestedEffort = safeTelemetry.requestedEffort;
-    if (safeTelemetry.effectiveEffort) meta.effectiveEffort = safeTelemetry.effectiveEffort;
     if (safeTelemetry.effortFallback === true) meta.effortFallback = true;
     if (safeTelemetry.requestedAgentMode) meta.requestedAgentMode = safeTelemetry.requestedAgentMode;
     if (safeTelemetry.effectiveAgentMode) meta.effectiveAgentMode = safeTelemetry.effectiveAgentMode;
@@ -366,23 +381,41 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
     }
   }
 
-  if (!meta.effectiveEffort) {
-    meta.effectiveEffort = meta.effortFallback ? 'auto' : (meta.requestedEffort || 'auto');
-  }
   if (meta.durationMs === undefined && fallbackDurationMs !== null) {
     const dur = boundedInt(fallbackDurationMs);
     if (dur !== null) meta.durationMs = dur;
   }
 
-  // Enforce strict < 400 byte budget
+  // Keep the existing routing/timing budget; bounded reply provenance and tool data are separate.
   for (const key of ['persistMs', 'prepareMs', 'sessionOpenMs', 'clientStartMs', 'requestedAgentMode', 'agentModeFallback', 'classifierReason', 'delegatedMaxEffort', 'ttftMs', 'effectiveAgentMode']) {
     if (Buffer.byteLength(JSON.stringify(meta)) < 400) break;
     delete meta[key];
   }
-  for (const key of ['toolBreakdown', 'failureKinds', 'actionableToolFailures', 'toolBreakdownTruncated']) {
+  if (replyNodeAlias) meta.replyNodeAlias = replyNodeAlias;
+  for (const key of ['configuredEffort', 'configuredModel', 'responseEvidence',
+    'toolBreakdown', 'failureKinds', 'actionableToolFailures', 'toolBreakdownTruncated']) {
     if (safeTelemetry?.[key] !== undefined) meta[key] = safeTelemetry[key];
   }
   return Object.keys(meta).length > 0 ? meta : null;
+}
+
+function attachReplyReasoningMeta(entry, {
+  hostAuth, sessionId, turnTelemetry, fallbackDurationMs, allowResponseEvidence, leasedSuperMaster,
+}) {
+  const isAssistant = entry.role === 'assistant';
+  const replyNodeAlias = isAssistant && allowResponseEvidence
+    ? (hostAuth.agentNode?.displayName?.trim().slice(0, 80)
+      || `Node ${createHash('sha256').update(JSON.stringify([sessionId, hostAuth.hostId])).digest('hex').slice(0, 8)}`)
+    : '';
+  const input = {
+    turnTelemetry: replyNodeAlias || !turnTelemetry ? turnTelemetry : { ...turnTelemetry, responseEvidence: undefined },
+    fallbackDurationMs,
+    replyNodeAlias,
+  };
+  if (!leasedSuperMaster && isAssistant && (replyNodeAlias || Array.isArray(turnTelemetry?.toolBreakdown))) {
+    entry.reasoningMeta = buildMessageReasoningMeta(input);
+  }
+  return input;
 }
 
 function percentile(values, p) {
@@ -399,7 +432,7 @@ function roundRate(count, total) {
 
 function summarizeReasoningTelemetry(messages = []) {
   const list = Array.isArray(messages) ? messages : [];
-  const tierCounts = { low: 0, medium: 0, high: 0, xhigh: 0, auto: 0 };
+  const tierCounts = Object.fromEntries([...CONCRETE_REASONING_EFFORTS, 'unconfirmed'].map((tier) => [tier, 0]));
   const ttfts = [];
   const durations = [];
   const interactiveDurations = [];
@@ -435,7 +468,8 @@ function summarizeReasoningTelemetry(messages = []) {
     }
     sampleCount += 1;
 
-    const eff = Object.hasOwn(tierCounts, meta.effectiveEffort) ? meta.effectiveEffort : 'auto';
+    const observedEffort = sanitizeResponseEvidence(meta.responseEvidence)?.effort;
+    const eff = observedEffort && Object.hasOwn(tierCounts, observedEffort) ? observedEffort : 'unconfirmed';
     tierCounts[eff] += 1;
 
     if (Number.isFinite(meta.ttftMs) && meta.ttftMs >= 0) ttfts.push(meta.ttftMs);
@@ -446,13 +480,13 @@ function summarizeReasoningTelemetry(messages = []) {
     const selectedMode = meta.selectedMode || meta.policyMode || '';
     if (CONCRETE_REASONING_EFFORTS.includes(selectedMode)) {
       manualLockedCount += 1;
-      if (meta.classifiedTier && meta.classifiedTier !== eff) {
+      if (meta.classifiedTier && meta.classifiedTier !== selectedMode) {
         shadowDisagreementCount += 1;
       }
     }
 
     // Counterfactual under-provisioned check (no content persisted)
-    const isLowOrMed = eff === 'low' || eff === 'medium' || meta.classifiedTier === 'medium';
+    const isLowOrMed = eff === 'low' || eff === 'medium';
     if (isLowOrMed) {
       let under = (Number(meta.actionableToolFailures ?? meta.toolFailures) || 0) >= 2;
       if (!under) {
@@ -492,11 +526,11 @@ function summarizeReasoningTelemetry(messages = []) {
     }
 
     // Counterfactual over-provisioned check
-    const isHighOrXhigh = eff === 'high' || eff === 'xhigh';
+    const isHighOrAbove = EFFORT_RANK[eff] >= EFFORT_RANK.high;
     const slowTurn = (dur !== null && dur > 20000) || (Number.isFinite(meta.ttftMs) && meta.ttftMs > 15000);
     const lowTools = Number.isFinite(meta.toolCalls) && meta.toolCalls <= 1;
     const shortReply = String(msg.content || '').trim().length <= 240;
-    if (isHighOrXhigh && slowTurn && lowTools && shortReply) {
+    if (isHighOrAbove && slowTurn && lowTools && shortReply) {
       overProvisionedCount += 1;
     }
   }
@@ -532,7 +566,7 @@ function compactReasoningTelemetryForDreaming(summary) {
   if (!summary || !summary.sampleCount) return null;
   return {
     n: summary.sampleCount,
-    tiers: summary.tierCounts,
+    tiers: Object.fromEntries(Object.entries(summary.tierCounts).filter(([, count]) => count > 0)),
     ttftP50: summary.ttftMs?.p50 ?? null,
     durP95: summary.durationMs?.p95 ?? null,
     under: summary.underProvisionedRate,
@@ -558,6 +592,7 @@ module.exports = {
   resolveDerivedRoleReasoningEffort,
   sanitizeTurnTelemetry,
   buildMessageReasoningMeta,
+  attachReplyReasoningMeta,
   summarizeReasoningTelemetry,
   compactReasoningTelemetryForDreaming,
 };

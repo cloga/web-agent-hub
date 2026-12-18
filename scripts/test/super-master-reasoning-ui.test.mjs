@@ -362,6 +362,7 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
                 durationMs: 3200,
                 createdAt: new Date().toISOString(),
                 reasoningMeta: {
+                  replyNodeAlias: 'Super Master completion node',
                   policyMode: 'adaptive',
                   selectedMode: 'adaptive',
                   classifiedTier: 'high',
@@ -502,10 +503,12 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
         assert.ok((await model.boundingBox()).x < (await reasoning.boundingBox()).x, 'model precedes reasoning');
         await assertComposerBounds(page, width, { oneRow: true });
 
-        const badge = page.locator('.msg-reasoning-meta').filter({ hasText: /^高$/ });
-        await badge.waitFor({ timeout: 5000 });
+        const footer = page.locator('.reply-provenance summary');
+        await footer.waitFor({ timeout: 5000 });
+        assert.deepEqual(await footer.locator('.reply-provenance-fields > span').allTextContents(), [
+          '模型：未确认', '推理：请求高，未确认', '耗时：3s', '节点：Super Master completion node',
+        ], `${width}px Super Master reply footer`);
         const slider = await reasoning.locator('svg[aria-hidden="true"] path').getAttribute('d');
-        assert.equal(await badge.locator('svg[aria-hidden="true"] path').getAttribute('d'), slider);
 
         // The composer persists intent without changing shared policy.
         await reasoning.focus();
@@ -1129,6 +1132,7 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
                 reasoningMeta: {
                   requestedEffort: 'high',
                   effectiveEffort: 'high',
+                  replyNodeAlias: 'Direct completion node',
                 },
               },
             ],
@@ -1325,8 +1329,11 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
         await page.keyboard.press('Escape');
         await assertComposerBounds(page, width, { oneRow: true });
 
-        // Assistant message reasoning badge renders in direct chat when effectiveEffort != 'auto'
-        await page.locator('.msg-reasoning-meta').filter({ hasText: /高/ }).waitFor({ timeout: 6000 });
+        const footer = page.locator('.reply-provenance summary');
+        await footer.waitFor({ timeout: 6000 });
+        assert.deepEqual(await footer.locator('.reply-provenance-fields > span').allTextContents(), [
+          '模型：未确认', '推理：请求高，未确认', '耗时：2s', '节点：Direct completion node',
+        ], `${width}px direct reply footer`);
 
         // The direct menu adds the shared reset action but still excludes adaptive.
         await reasoning.click();

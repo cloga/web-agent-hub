@@ -9059,6 +9059,7 @@
   });
 
   const SM_EFFORT_TIER_TEXT = Object.freeze({
+    max: '最高',
     xhigh: '极高',
     high: '高',
     medium: '中',
@@ -9066,29 +9067,66 @@
     auto: '默认',
   });
 
-  function formatReasoningBadge(meta) {
-    if (!meta || typeof meta !== 'object') return null;
-    const eff = String(meta.effectiveEffort || meta.requestedEffort || '').trim().toLowerCase();
-    if (!eff || !Object.hasOwn(SM_EFFORT_TIER_TEXT, eff)) return null;
-    const mode = String(meta.selectedMode || meta.policyMode || '').trim().toLowerCase();
-    const isAdaptive = mode === 'adaptive';
-    const isFallback = meta.effortFallback === true;
-    const isOnce = meta.isOneTurnOverride === true;
-    const showMode = !isFallback && eff !== 'auto';
-    const prefix = showMode && !isAdaptive ? '🔒 ' : '';
-    const core = `${prefix}${SM_EFFORT_TIER_TEXT[eff]}`;
-    const suffixes = [];
-    if (isOnce) suffixes.push('仅本轮');
-    if (isFallback) suffixes.push('已降级');
-    const text = suffixes.length ? `${core} · ${suffixes.join(' · ')}` : core;
-    const titleParts = [`实际生效推理深度：${SM_EFFORT_TIER_TEXT[eff]}`];
-    if (mode && SM_REASONING_LABELS[mode]) titleParts.push(`策略：${SM_REASONING_LABELS[mode]}`);
-    if (isOnce) titleParts.push('仅本轮覆写');
-    if (meta.classifiedTier && SM_EFFORT_TIER_TEXT[meta.classifiedTier]) {
-      titleParts.push(`分类器建议：${SM_EFFORT_TIER_TEXT[meta.classifiedTier]}`);
+  function buildReplyProvenance(message, prompt) {
+    const meta = message.reasoningMeta || {};
+    const evidence = meta.responseEvidence?.source === 'primary-assistant-response' ? meta.responseEvidence : {};
+    const tier = (value) => value !== 'auto' && Object.hasOwn(SM_EFFORT_TIER_TEXT, value) ? SM_EFFORT_TIER_TEXT[value] : '';
+    const observedEffort = tier(evidence.effort);
+    const configuredEffort = tier(meta.configuredEffort);
+    const requestedEffort = tier(meta.requestedEffort);
+    const modelDefault = meta.selectedMode === 'auto' && !requestedEffort;
+    const requestedModel = message.requestedModel && message.requestedModel !== 'auto' ? message.requestedModel : '';
+    const recordedMs = meta.durationMs ?? message.durationMs;
+    const measured = Number.isFinite(recordedMs) && recordedMs >= 0 && recordedMs <= 86400000;
+    const durationMs = measured ? recordedMs : resolveMessageDurationMs(message, prompt);
+    const effortContext = requestedEffort ? `请求${requestedEffort}，未确认`
+      : modelDefault ? '模型默认，未确认' : configuredEffort ? `配置${configuredEffort}，未确认` : '未确认';
+    const modelContext = meta.configuredModel ? `配置 ${meta.configuredModel}，未确认`
+      : requestedModel ? `请求 ${requestedModel}，未确认` : '未确认';
+    const fields = [
+      `模型：${evidence.model ? `响应报告 ${evidence.model}` : modelContext}`,
+      `推理：${observedEffort ? `响应报告${observedEffort}` : effortContext}`,
+    ];
+    const notes = [
+      requestedModel && `请求模型：${requestedModel}`,
+      meta.configuredModel && `配置模型：${meta.configuredModel}`,
+      evidence.model ? `响应报告模型：${evidence.model}` : '实际模型未报告',
+      requestedEffort ? `请求推理档位：${requestedEffort}` : modelDefault ? '模型默认：未指定推理档位' : '',
+      configuredEffort && `配置推理档位：${configuredEffort}`,
+      observedEffort ? `响应报告推理档位：${observedEffort}` : '实际推理档位未报告',
+      !measured && durationMs !== null && '耗时为关联提问与回复的时间差，非执行计时',
+      meta.effortFallback && '请求档位未被采用，已回退',
+      meta.isOneTurnOverride && '仅本轮覆写',
+    ].filter(Boolean);
+
+    const details = document.createElement('details');
+    details.className = 'reply-provenance';
+    const summary = document.createElement('summary');
+    summary.title = notes.join(' · ');
+    const line = document.createElement('span');
+    line.className = 'reply-provenance-fields';
+    for (const field of fields) {
+      const label = document.createElement('span');
+      label.textContent = field;
+      line.appendChild(label);
     }
-    if (isFallback) titleParts.push('模型不支持该档位，已自动降级');
-    return { text, title: titleParts.join(' · '), showAdaptiveIcon: showMode && isAdaptive };
+    const timing = document.createElement('span');
+    timing.textContent = durationMs === null ? '耗时：未记录' : measured ? '耗时：' : '耗时估算：';
+    if (durationMs !== null) {
+      const value = document.createElement('span');
+      value.className = 'turn-duration-meta';
+      value.textContent = formatTurnDuration(durationMs, { live: false });
+      timing.appendChild(value);
+    }
+    const node = document.createElement('span');
+    node.textContent = `节点：${meta.replyNodeAlias || '未记录'}`;
+    line.append(timing, node);
+    summary.appendChild(line);
+    const info = document.createElement('div');
+    info.className = 'reply-provenance-details';
+    info.textContent = summary.title;
+    details.append(summary, info);
+    return details;
   }
 
   const DIRECT_REASONING_ADAPTERS = new Set(['copilot-cli', 'dsh']);
@@ -11676,35 +11714,20 @@
 
         if (!isUser) {
           globalThis.HubToolTelemetry?.decorateMessage(actions, m.reasoningMeta);
-          const activeForMeta = getActiveSession();
-          const showReasoningBadge = Boolean(
-            activeForMeta
-            && !isRoomSession(activeForMeta)
-            && m.reasoningMeta
-            && (activeForMeta.isSuperMaster
-              || m.reasoningMeta.effortFallback === true
-              || m.reasoningMeta.isOneTurnOverride === true
-              || (m.reasoningMeta.effectiveEffort && m.reasoningMeta.effectiveEffort !== 'auto')),
-          );
-          if (showReasoningBadge) {
-            const badge = formatReasoningBadge(m.reasoningMeta);
-            if (badge) {
-              const badgeEl = document.createElement('span');
-              badgeEl.className = 'msg-reasoning-meta';
-              badgeEl.textContent = badge.text;
-              if (badge.showAdaptiveIcon) badgeEl.prepend(createActionSvg('sliders', 12));
-              badgeEl.title = badge.title;
-              actions.appendChild(badgeEl);
+          if (!inRoomRender && m.role === 'assistant' && !m._nativeHistory
+            && (isTurnTerminalMessage(m) || m.reasoningMeta)) {
+            actions.classList.add('has-reply-provenance');
+            actions.appendChild(buildReplyProvenance(m, prompts.get(m.turnId)));
+          } else {
+            const durationMs = resolveMessageDurationMs(m, prompts.get(inRoomRender ? m.replyToTurnId : m.turnId));
+            if (durationMs !== null) {
+              const durText = formatTurnDuration(durationMs, { live: false });
+              const durEl = document.createElement('span');
+              durEl.className = 'turn-duration-meta';
+              durEl.textContent = durText;
+              durEl.title = `本轮执行耗时 ${durText}`;
+              actions.appendChild(durEl);
             }
-          }
-          const durationMs = resolveMessageDurationMs(m, prompts.get(inRoomRender ? m.replyToTurnId : m.turnId));
-          if (durationMs !== null) {
-            const durText = formatTurnDuration(durationMs, { live: false });
-            const durEl = document.createElement('span');
-            durEl.className = 'turn-duration-meta';
-            durEl.textContent = durText;
-            durEl.title = `本轮执行耗时 ${durText}`;
-            actions.appendChild(durEl);
           }
         }
         row.appendChild(actions);
@@ -14208,6 +14231,8 @@
       participantId,
       effectiveModel: payload?.effectiveModel || stream.effectiveModel,
       modelConfirmed: payload?.modelConfirmed,
+      ...(!room && payload.reasoningMeta ? { reasoningMeta: payload.reasoningMeta } : {}),
+      ...(!room && payload.replyRequestedModel ? { requestedModel: payload.replyRequestedModel } : {}),
       externalSessionId: payload?.externalSessionId,
       durationMs: payload?.durationMs,
       replyToTurnId: payload?.replyToTurnId || stream.replyToTurnId || (room ? turnId : undefined),

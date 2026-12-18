@@ -60,7 +60,7 @@ async function fixture() {
     await store.appendMessage(sessionId, {
       role: 'assistant', content: 'PRIVATE_BODY_NEVER_LEAVES_THE_AGGREGATOR', senderHostId: 'shared', createdAt: iso(-1),
       reasoningMeta: {
-        effectiveEffort: 'high', toolCalls: 1, durationMs: 21000, ttftMs: 1000,
+        responseEvidence: { source: 'primary-assistant-response', effort: 'high' }, toolCalls: 1, durationMs: 21000, ttftMs: 1000,
         tokenUsage: { inputTokens: 7, outputTokens: 3, totalTokens: 10, secret: 'no' },
         toolBreakdown: [{ tool: sessionId === 'sm' ? 'search' : 'different_tool', calls: 1, failures: { timeout: 1 },
           latency: { buckets: [0, 0, 0, 0, 0, 0, 0, 1], totalMs: 8000, maxMs: 8000 } }],

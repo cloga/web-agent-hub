@@ -65,6 +65,7 @@ const {
 const {
   SUPER_MASTER_REASONING_EFFORTS,
   buildMessageReasoningMeta,
+  attachReplyReasoningMeta,
 } = require('../lib/superMasterReasoning');
 const { sanitizeToolEvents } = require('../lib/toolTelemetry');
 const { VERIFIER_ROLE, reconcileVerificationRun } = require('../lib/superMasterVerifier');
@@ -1162,10 +1163,10 @@ async function handleAppendMessage(request, {
     ...(body.status ? { status: String(body.status).slice(0, 20) } : {}),
     ...senderMeta,
   };
-  if (entry.role === 'assistant' && body.turnTelemetry
-    && ((!isRoom && !isWorkOrderExecution) || Array.isArray(body.turnTelemetry.toolBreakdown))) {
-    entry.reasoningMeta = buildMessageReasoningMeta({ turnTelemetry: body.turnTelemetry, fallbackDurationMs: durationMs });
-  }
+  const replyReasoning = attachReplyReasoningMeta(entry, {
+    hostAuth, sessionId, turnTelemetry: body.turnTelemetry, fallbackDurationMs: durationMs,
+    allowResponseEvidence: !isRoom && !isWorkOrderExecution && !orphanRecovery, leasedSuperMaster,
+  });
   const flushRunaway = await prepareRunawayTurnRecorder(store, { session, sessionId, hostId: hostAuth.hostId, body, persistedMessage });
   let message, sourceMessage = null;
   if (leasedSuperMaster) {
@@ -1252,11 +1253,7 @@ async function handleAppendMessage(request, {
       }
       const reasoningMeta = entry.role === 'assistant'
         || (entry.status === 'failed' && body.turnTelemetry?.turnProfile === 'super_master_interactive')
-        ? buildMessageReasoningMeta({
-          routing: activeTurn?.reasoning || null,
-          turnTelemetry: body.turnTelemetry || null,
-          fallbackDurationMs: durationMs,
-        })
+        ? buildMessageReasoningMeta({ ...replyReasoning, routing: activeTurn?.reasoning || null })
         : null;
       const replaySourceTurnId = latest.queueActiveTurns?.[body.turnId]?.nativeReplayMessageId
         && latest.queueActiveTurns[body.turnId].sourceTurnId;

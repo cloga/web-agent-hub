@@ -35,7 +35,7 @@ import { VERIFICATION_STRATEGIES, createPrReadyTool, executeHostPrMerge } from '
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
 import { superMasterMethods } from './bridge/super-master.mjs';
 import { buildReadMemoryTool } from './bridge/hub-memory.mjs';
-import { DEFERRED_DRAINING_STEER_GRACE_MS, nativeContextReceiptFields, transportMethods } from './bridge/transport.mjs';
+import { buildReplyProvenanceTelemetry, DEFERRED_DRAINING_STEER_GRACE_MS, nativeContextReceiptFields, transportMethods } from './bridge/transport.mjs';
 import { workspaceMethods } from './bridge/workspace.mjs';
 
 function mainWorkOrderReceiptFields(binding, turnId) {
@@ -3582,8 +3582,7 @@ export class WebAgentHubBridge {
           actionableToolFailures: executionTelemetry.actionableToolFailures + toolFailures - tracedFailures,
           toolBreakdownTruncated: executionTelemetry.toolBreakdownTruncated || toolTrace.traceIncomplete || toolFailures > tracedFailures,
         } : {}),
-        requestedEffort: (rawTel && rawTel.requestedEffort) || reasoningEffort || 'auto',
-        effectiveEffort: (rawTel && rawTel.effectiveEffort) || reasoningEffort || 'auto',
+        ...buildReplyProvenanceTelemetry({ reasoningEffort, rawTel, result, isRoom: payload.isRoom, sameText: completionText === runnerText }),
         effortFallback: Boolean(rawTel && rawTel.effortFallback),
         ...(rawTel && rawTel.requestedAgentMode ? { requestedAgentMode: rawTel.requestedAgentMode } : {}),
         ...(rawTel && rawTel.effectiveAgentMode ? { effectiveAgentMode: rawTel.effectiveAgentMode } : {}),
@@ -3602,7 +3601,7 @@ export class WebAgentHubBridge {
       const deliveryFields = deliveryLifecycleTracker.buildTerminalDeliveryFields();
       const waiting = deliveryFields.deliveryState === 'in_flight';
       const persistStartedAt = Date.now();
-      await this._persistMessageWithRetry(sessionId, {
+      const persisted = await this._persistMessageWithRetry(sessionId, {
         ...(!waiting ? mainWorkOrderReceiptFields(deliveryBinding, turnId) : {}),
         turnId,
         role: 'assistant',
@@ -3649,6 +3648,7 @@ export class WebAgentHubBridge {
         ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         modelConfirmed,
+        ...await this._readPersistedReplyProvenance(persisted, turnId, payload.isRoom),
       });
     } catch (err) {
       activeState.closing = true;

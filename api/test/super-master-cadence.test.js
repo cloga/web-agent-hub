@@ -112,6 +112,7 @@ async function assertPopulatedDreamingPrompt(withReview) {
   assert.equal(flywheelDigest.deltaVsLastBaseline.capturedAt, earlier(60000));
   assert.equal(flywheelDigest.deltaVsLastBaseline.changes.repeatCategoryBlocks, 5);
   assert.equal(reasoningTelemetry.durP95, 29000);
+  assert.deepEqual(reasoningTelemetry.tiers, { unconfirmed: 1 });
   if (withReview) {
     assert.ok(sessions.some((session) => session.sessionId === 'sm_a'));
     assert.deepEqual(memoryReview.evidence.map(({ ref }) => ref), [evidenceRef]);
