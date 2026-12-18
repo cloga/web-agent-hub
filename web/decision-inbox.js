@@ -1191,6 +1191,19 @@
         const definitive = error.status >= 400 && error.status < 500;
         if (definitive) this.requests.delete(key);
         if (error.data?.workOrder) this.onUpdate(error.data.workOrder);
+        if (error.status === 409 && ['STALE_HUMAN_DECISION', 'DECISION_NOT_REQUIRED'].includes(error.data?.code)) {
+          this.messages.delete(key);
+          try {
+            await this.refresh();
+            if (this.orders.some((current) => current.roomId === order.roomId
+              && current.workOrderId === order.workOrderId && current.bucket === 'needs_decision')) {
+              this.messages.set(key, { text: '工单状态有变化，请重新确认。' });
+            }
+          } catch {
+            this.messages.set(key, { text: '无法刷新工单，请刷新后重试。', error: true });
+          }
+          return;
+        }
         const continuation = error.data?.continuation?.required === true ? { note: payload.note } : null;
         this.messages.set(key, {
           text: continuation

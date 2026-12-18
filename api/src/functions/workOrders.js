@@ -26,7 +26,7 @@ const { evaluateDequeueHostCandidate, selectDequeueHost, normalizeRequiredToolch
   requiresRepoWrite } = require('../lib/workOrderDequeueRouting');
 const { collectMachineLoads, requiredToolchainTaints } = require('../lib/clusterModel');
 const { queuedClaimHostIds, scheduleWorkOrderClaim } = require('../lib/workOrderClaim');
-const { hasHumanBoundary } = require('../lib/humanBoundaryGate');
+const { hasHumanBoundary, hasPendingHumanApproval, hasBlockedHumanDecision } = require('../lib/humanBoundaryGate');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 
 const crypto = require('node:crypto');
@@ -68,7 +68,7 @@ const {
 } = require('../lib/superMasterReasoning');
 const { loadGithubReadinessBindings, mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('./hosts');
 const { VERIFIER_ROLE, verifiedPremergePr, resetHumanDecisionState } = require('../lib/superMasterVerifier');
-const { createWorkOrderInboxProjector, isFailedHistory, normalizeContextualOrder } = require('../lib/workOrderInbox');
+const { createWorkOrderInboxProjector, hasLiveWork, isFailedHistory, normalizeContextualOrder } = require('../lib/workOrderInbox');
 const { isVisibleWorkOrderOwner, canAccessWorkOrder } = require('../lib/workOrderVisibility');
 const {
   FOLLOWUP_STATUSES,
@@ -2906,9 +2906,11 @@ async function linkManualContinuation(store, order, nowIso) {
   if (!source || order.stoppedAt || (order.status !== 'queued_blocked' && order.status !== 'running'
     && order.verificationStatus !== 'verified')) return;
   await store.mutateWorkOrder(source.roomId, source.workOrderId, (latest) => {
-    if (latest.supersededBy || !sameOrder(latest.continuationReservation?.replacement, order)) return { abort: true };
-    if (!latest.stoppedAt && (order.status === 'queued_blocked' || latest.triageState !== LEAD_TRIAGE
-      || latest.humanResolvedAt || latest.pendingHumanApproval || latest.pendingApproval)) return { abort: true };
+    if (latest.supersededBy || !sameOrder(latest.continuationReservation?.replacement, order)
+      || latest.humanResolvedAt || hasPendingHumanApproval(latest)
+      || hasBlockedHumanDecision(latest.blockedAsWork)) return { abort: true };
+    if (!latest.stoppedAt && (order.status === 'queued_blocked' || hasLiveWork(latest)
+      || (latest.triageState !== LEAD_TRIAGE && latest.verificationStatus !== LEAD_TRIAGE_INCOMPLETE))) return { abort: true };
     return { patch: {
       supersededBy: { roomId: order.roomId, workOrderId: order.workOrderId }, supersededAt: nowIso, archivedAt: nowIso,
       ...(!latest.stoppedAt ? {

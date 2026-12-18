@@ -9,6 +9,7 @@ Module._load = function (name) {
   return originalLoad.apply(this, arguments);
 };
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
+const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const { classifyWorkOrder, countWorkOrderBuckets, buildSuperMasterSystemPrompt, evaluateStrictVerificationGate } = require('../src/lib/superMaster');
 const { handleSuperMasterWorkOrders, handleSuperMasterWorkOrderDecision } = require('../src/functions/superMaster');
@@ -29,6 +30,37 @@ test('exhausted incomplete triage is visible without creating an approval gate',
   assert.equal(inbox.countWorkOrderBuckets([order], NOW).needsDecision, 1);
   assert.equal(inbox.needsHumanDecision({ ...order, triageAttempts: 1 }), false);
   assert.equal(inbox.needsHumanDecision({ ...order, humanResolvedAt: new Date(NOW).toISOString() }), false);
+});
+
+test('legacy continuation reservations supersede only with a visible, eligible replacement and no human boundary', () => {
+  const replacement = { roomId: 'other', workOrderId: 'next', status: 'running', createdAt: new Date(NOW).toISOString() };
+  const source = { ...old, status: 'blocked', completedAt: replacement.createdAt,
+    verificationStatus: 'lead_triage_incomplete', triageAttempts: 2,
+    continuationReservation: { replacement: { roomId: replacement.roomId, workOrderId: replacement.workOrderId } } };
+  const project = (raw, ...successors) => inbox.projectWorkOrderInbox([raw, ...successors].map(buildWorkOrderListSummary), NOW)[0];
+
+  for (const successor of [replacement, { ...replacement, status: 'completed', verificationStatus: 'verified' }]) {
+    const result = project(source, successor);
+    assert.equal(result.autoArchivedReason, 'superseded');
+    assert.equal(result.supersededByWorkOrderId, replacement.workOrderId);
+    assert.equal(result.bucket, 'completed_digest');
+  }
+  for (const successor of [
+    [], [{ ...replacement, roomId: 'unrelated' }], [{ ...replacement, status: 'queued_blocked' }],
+    [{ ...replacement, status: 'failed' }], [{ ...replacement, stoppedAt: new Date(NOW).toISOString() }],
+    [{ ...replacement, continuationDispatchPending: true, continuationOf: { roomId: source.roomId, workOrderId: source.workOrderId } }],
+  ]) {
+    assert.equal(project(source, ...successor).bucket, 'needs_decision');
+  }
+  for (const overrides of [
+    { pendingHumanApproval: true }, { pendingApproval: true },
+    { blockedAsWork: { state: 'awaiting_human_decision' } },
+    { nodes: { worker: { status: 'retrying' } } },
+  ]) {
+    const result = project({ ...source, ...overrides }, replacement);
+    assert.notEqual(result.bucket, 'completed_digest');
+    assert.notEqual(result.autoArchivedReason, 'superseded');
+  }
 });
 
 test('active status and Decision Inbox agree for closed deliveries and genuine review gates', () => {

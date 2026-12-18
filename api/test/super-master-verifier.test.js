@@ -2158,7 +2158,7 @@ test('one lossless same-design bounded pivot stays automatic; its failure enters
   }
 });
 
-async function stoppedContinuationFixture(t) {
+async function stoppedContinuationFixture(t, { stopSource = true } = {}) {
   const f = await fixture(t);
   const source = { roomId: f.workOrder.roomId, workOrderId: f.workOrder.workOrderId };
   const deliveryContract = { state: 'issue_created', title: 'Track the regression' };
@@ -2183,7 +2183,7 @@ async function stoppedContinuationFixture(t) {
   const stop = (workOrderId) => sessions.handleStopWorkOrder(request({
     headers: { cookie: cookie() }, params: { sessionId: source.roomId, workOrderId },
   }));
-  assert.equal((await stop(source.workOrderId)).status, 200);
+  if (stopSource) assert.equal((await stop(source.workOrderId)).status, 200);
   const body = {
     continuationOf: source, dispatchKey: 'stopped-source', prompt: 'Continue the original repository task.',
     projectRepo: 'example/project', targetHostId: 'reviewer', executionMode: 'autopilot',
@@ -2194,6 +2194,45 @@ async function stoppedContinuationFixture(t) {
   }));
   return { ...f, source, body, stop, dispatch, deliveryContract };
 }
+
+test('explicit continuation archives incomplete lead triage only when execution and approval are not active', async (t) => {
+  const { projectWorkOrderInbox } = require('../src/lib/workOrderInbox');
+  for (const [label, overrides] of [
+    ['handed back', {}],
+    ['pending approval', { pendingHumanApproval: true }],
+    ['retrying', { status: 'retrying' }],
+  ]) {
+    await t.test(label, async (sub) => {
+      const f = await stoppedContinuationFixture(sub, { stopSource: false });
+      await f.store.mutateWorkOrder(f.source.roomId, f.source.workOrderId, () => ({
+        patch: { status: 'blocked', triageState: '', verificationStatus: 'lead_triage_incomplete',
+          triageAttempts: 2, verificationAlertPending: true, ...overrides },
+      }));
+      const [before] = projectWorkOrderInbox([await f.store.getWorkOrder(f.source.roomId, f.source.workOrderId)]);
+      assert.equal(before.bucket, label === 'retrying' ? 'in_flight' : 'needs_decision');
+      const reply = await f.dispatch();
+      assert.equal(reply.status, 201, JSON.stringify(reply.jsonBody));
+      const { roomId, workOrderId, status } = reply.jsonBody.workOrder;
+      assert.equal(status, 'running');
+      const source = await f.store.getWorkOrder(f.source.roomId, f.source.workOrderId);
+      if (label !== 'handed back') {
+        assert.equal(source.pendingHumanApproval, before.pendingHumanApproval);
+        assert.equal(source.status, before.status);
+        assert.equal(source.verificationStatus, 'lead_triage_incomplete');
+        assert.ok(!source.supersededBy && !source.archivedAt);
+        return;
+      }
+      assert.deepEqual(source.supersededBy, { roomId, workOrderId });
+      assert.ok(source.supersededAt);
+      assert.equal(source.archivedAt, source.supersededAt);
+      assert.equal(source.verificationStatus, 'superseded');
+      assert.equal(source.verificationAlertPending, false);
+      assert.equal(source.verificationReworkPending, false);
+      assert.equal(source.triageState, '');
+      assert.equal(projectWorkOrderInbox([source])[0].bucket, 'completed_digest');
+    });
+  }
+});
 
 for (const queued of [false, true]) {
   test(`stopped source permits one explicit continuation (${queued ? 'queued with dependencies' : 'immediate'})`, async (t) => {
