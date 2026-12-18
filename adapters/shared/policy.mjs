@@ -107,8 +107,23 @@ export function resolveTurnLocalEditPolicy(payload, trustedInteractive) {
   const policy = String(payload.localEditPolicy || '').trim().toLowerCase();
   if (payload.isSuperMaster) return policy === 'allow_local_edit' ? 'orchestrate_only' : policy;
   if (payload.sessionRole !== 'project_coordinator') return '';
-  return trustedInteractive && payload.scopeKind !== 'fleet_ops' && payload.localEditPolicy === 'allow_local_edit'
+  return trustedInteractive === true && payload.scopeKind !== 'fleet_ops' && payload.localEditPolicy === 'allow_local_edit'
     ? 'allow_local_edit' : 'orchestrate_only';
+}
+
+export function needsSeparateProjectLeadTurn(payload, running, trustedInteractive) {
+  const activePolicy = running.projectLeadLocalEditPolicy;
+  return activePolicy === 'allow_local_edit'
+    || (payload?.sessionRole === 'project_coordinator' && (activePolicy !== 'orchestrate_only'
+      || resolveTurnLocalEditPolicy(payload, trustedInteractive) !== 'orchestrate_only'));
+}
+
+export function resolveTurnExecutionMode(payload, localEditPolicy) {
+  const rawMode = String(payload.executionMode || (payload.autoApprove ? 'autopilot' : 'hitl')).toLowerCase();
+  const mode = ['autopilot', 'hitl', 'readonly', 'no_tools'].includes(rawMode) ? rawMode : 'hitl';
+  // Peer messages can never authorize autopilot, even in a privileged turn.
+  if (payload.isPeerMessage) return mode === 'readonly' ? 'readonly' : 'hitl';
+  return mode !== 'no_tools' && isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) ? 'readonly' : mode;
 }
 
 export function isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) {
