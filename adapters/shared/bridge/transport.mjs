@@ -354,6 +354,7 @@ export const transportMethods = {
             if (hbData && Number(hbData.pendingTurnCount) > 0) {
               this.pullPendingTurns().catch(() => {});
             }
+            if (hbData?.verificationBaseRetryPending === true) this._nudgeVerificationBaseRetry();
           } catch {}
         }
       }
@@ -366,6 +367,23 @@ export const transportMethods = {
         this._githubHeartbeatPending = false;
         if (!this.stopped) this.sendHeartbeat().catch(() => this.logger.warn('[web-agent-hub] GitHub heartbeat refresh failed.'));
       }
+    }
+  },
+
+  async _nudgeVerificationBaseRetry() {
+    if (this.stopped || this.draining || this._verificationBaseRetryInFlight) return;
+    this._verificationBaseRetryInFlight = true;
+    try {
+      const response = await this._fetchWithTimeout(`${this.hubUrl}/api/hosts/verification-base-retry`, {
+        method: 'POST',
+        headers: this._authHeaders(),
+        body: '{}',
+      }, 30_000);
+      if (!response?.ok) this.logger.warn('[web-agent-hub] Verification base retry request deferred:', response?.status);
+    } catch (error) {
+      this.logger.warn('[web-agent-hub] Verification base retry request failed:', error.name);
+    } finally {
+      this._verificationBaseRetryInFlight = false;
     }
   },
 

@@ -36,7 +36,7 @@ const {
   WORK_ORDER_BLOB_READ_CONCURRENCY, WORK_ORDER_INBOX_PR_IDENTITY_VERSION, buildWorkOrderListSummary,
   serializeWorkOrderListSummary, mapWithConcurrency, sanitizeHiddenWorkspaces,
   normalizeReplyToMeta, rolloverSuperMasterSession, buildStoredHandover,
-  ROOM_BATCH_SWEEP_ROW, QUEUE_OUTBOX_CLEANUP_ROW, POST_MERGE_DEPLOY_ROW,
+  ROOM_BATCH_SWEEP_ROW, planRoomBatchSweepClaim, QUEUE_OUTBOX_CLEANUP_ROW, POST_MERGE_DEPLOY_ROW,
   WATCH_BATCH_PARTITION, MAX_WATCH_BATCH_RECORDS, INTERNAL_SUPER_MASTER_ROLES, watchBatchProperties,
   dispatchAddress, currentExecutor, sweepTableRows, observeCommittedOperations,
 } = require('./storeShared');
@@ -169,16 +169,20 @@ class AzureStorageStore {
     }
   }
 
-  async claimRoomBatchSweep(nowMs, leaseUntil) {
+  async claimRoomBatchSweep(nowMs, leaseUntil, { baseRetryOnly = false } = {}) {
     const previous = await this._getRoomBatchSweepEntity();
-    if (Date.parse(previous?.notBefore) > nowMs) return false;
     const cursorJson = previous?.cursorJson ?? 'null';
-    const entity = { ...ROOM_BATCH_SWEEP_ROW, notBefore: new Date(leaseUntil).toISOString(), cursorJson };
-    const cursor = JSON.parse(cursorJson);
+    const claim = planRoomBatchSweepClaim(JSON.parse(cursorJson), nowMs, {
+      notBefore: Date.parse(previous?.notBefore) || 0,
+      retryReady: previous?.retryReady === true, nextScanAt: previous?.nextScanAt, baseRetryOnly,
+    });
+    if (!claim) return false;
+    const entity = { ...ROOM_BATCH_SWEEP_ROW, notBefore: new Date(leaseUntil).toISOString(), cursorJson,
+      ...(baseRetryOnly ? { nextScanAt: claim.nextScanAt } : {}) };
     try {
       if (previous) await this.sessionsTable.updateEntity(entity, 'Replace', { etag: previous.etag });
       else await this.sessionsTable.createEntity(entity);
-      return { cursor };
+      return claim;
     } catch (error) {
       if (error.statusCode === (previous ? 412 : 409)) return false;
       throw error;
@@ -191,6 +195,7 @@ class AzureStorageStore {
     try {
       await this.sessionsTable.updateEntity({
         ...ROOM_BATCH_SWEEP_ROW, notBefore: new Date(nextAt).toISOString(), cursorJson: JSON.stringify(cursor),
+        retryReady: Boolean(cursor?.baseRetries?.length),
       }, 'Replace', { etag: previous.etag });
       return true;
     } catch (error) {

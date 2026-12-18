@@ -10,12 +10,19 @@ function hasPendingVerificationBaseRetry(order) {
 }
 
 function canRetryVerificationBase(order) {
-  return order?.status === 'completed' && !order.verificationReworkPending
+  const eligible = order?.status === 'completed' && !order.verificationReworkPending
     && !order.stoppedAt && !order.archivedAt && !order.cancelledAt && !order.revokedAt
-    && !order.supersededBy && !order.supersededByWorkOrderId && !order.continuationReservation
-    && !order.humanApprovedAt && !order.humanResolvedAt && !order.pendingApproval && !hasHumanBoundary(order)
+    && !order.supersededAt && !order.supersededBy && !order.supersededByWorkOrderId && !order.continuationReservation
+    && !['escalated', 'needs_human_decision', 'stopped', 'superseded'].includes(order.verificationStatus)
+    && order.escalationTier !== 'needs_human_decision'
+    && !order.humanApprovedAt && !order.humanResolvedAt && !order.pendingApproval && !order.pendingHumanApproval
     && !order.humanDecisions?.some((decision) => decision?.status === 'pending')
     && !order.appends?.some((append) => ['running', 'queued', 'retrying'].includes(append?.status));
+  if (!eligible) return false;
+  // The PR base reset retires the old approval, but legacy rows can retain its alert.
+  const staleApprovalAlert = hasPendingVerificationBaseRetry(order)
+    && order.escalationMeta?.blockerCategory === 'l3_human_approval';
+  return !hasHumanBoundary(staleApprovalAlert ? { ...order, escalationMeta: null } : order);
 }
 
 function isVerificationBaseRetryDue(order, nowMs = Date.now()) {

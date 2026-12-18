@@ -38,6 +38,10 @@ const FOLLOWUP_BATCH_WINDOW_MS = 60 * 1000;
 const FOLLOWUP_REDELIVERY_COOLDOWN_MS = 30 * 60 * 1000;
 const AUTO_WAKE_LOW_RISK_MODEL = 'gemini-4-neon';
 const AUTO_WAKE_HIGH_RISK_MODEL = 'gpt-6.3-astra';
+const HIGH_RISK_MODEL_PREFERENCES = [
+  AUTO_WAKE_HIGH_RISK_MODEL, 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra',
+  'gpt-6-sol', 'claude-opus-4.6', 'claude-opus-4.5', 'gemini-4-carbon',
+];
 
 function classifyFollowupRiskClass(order, hook) {
   if (!order || !hook) return 'low';
@@ -65,6 +69,11 @@ function findLiveEntitledModel(liveModels, target) {
   return liveModels.find((m) => m.endsWith(suffix)) || '';
 }
 
+function canUseHighRiskSdkDefault(host, nowMs) {
+  return host?.modelsSource !== 'live'
+    && isHostOnline(host, nowMs) && isSuperMasterHostCapable(host, { requireConfirmedSdk: true });
+}
+
 function resolveAutoWakeModelRouting({
   riskClass = 'low',
   hostRecord = null,
@@ -74,11 +83,8 @@ function resolveAutoWakeModelRouting({
 } = {}) {
   const isHighRisk = riskClass === 'high';
   const liveModels = liveEntitledModelsOf(hostRecord);
-  const lockedModel = String(
-    (session?.modelLocked && session?.preferredModel)
-    || policy?.lockedAutoWakeModel
-    || '',
-  ).trim();
+  const policyLock = String(policy?.lockedAutoWakeModel || '').trim();
+  const lockedModel = String((session?.modelLocked && session?.preferredModel) || policyLock || '').trim();
   const rerouteFor = (model) => {
     const candidate = candidateHosts.find((host) => host?.hostId && host.hostId !== hostRecord?.hostId
       && host.online === true && isSuperMasterHostCapable(host, { requireConfirmedSdk: true })
@@ -86,7 +92,7 @@ function resolveAutoWakeModelRouting({
     return candidate ? { rerouteHostId: candidate.hostId } : {};
   };
 
-  if (lockedModel) {
+  if (session?.modelLocked || policyLock) {
     const matchedLocked = findLiveEntitledModel(liveModels, lockedModel);
     if (matchedLocked) {
       return {
@@ -104,8 +110,9 @@ function resolveAutoWakeModelRouting({
       requestedModel: lockedModel,
       confirmedModel: '',
       source: 'explicit_lock',
-      code: liveModels.length ? 'EXPLICIT_MODEL_LOCK_UNENTITLED' : 'MODEL_ENTITLEMENT_UNCONFIRMED',
-      reason: liveModels.length
+      code: !lockedModel ? 'EXPLICIT_MODEL_LOCK_MISSING'
+        : liveModels.length ? 'EXPLICIT_MODEL_LOCK_UNENTITLED' : 'MODEL_ENTITLEMENT_UNCONFIRMED',
+      reason: !lockedModel ? 'The session model lock does not specify a model.' : liveModels.length
         ? `Locked model ${lockedModel} is not in live-entitled models on target host.`
         : 'Target host has no live-confirmed model entitlement catalog.',
       ...rerouteFor(lockedModel),
@@ -126,16 +133,23 @@ function resolveAutoWakeModelRouting({
     };
   }
 
-  const matchedPreferred = findLiveEntitledModel(liveModels, preferred);
-  if (matchedPreferred) {
-    return {
-      allowed: true,
-      riskClass,
-      requestedModel: preferred,
-      confirmedModel: matchedPreferred,
-      source: isHighRisk ? 'auto_wake_high_risk' : 'auto_wake_low_risk',
-      code: 'OK',
-    };
+  const configured = String(session?.preferredModel || '').trim();
+  const preferences = !isHighRisk ? [preferred]
+    : HIGH_RISK_MODEL_PREFERENCES.includes(configured.split('/').pop())
+      ? [configured, ...HIGH_RISK_MODEL_PREFERENCES] : HIGH_RISK_MODEL_PREFERENCES;
+  for (const model of preferences) {
+    const confirmedModel = findLiveEntitledModel(liveModels, model);
+    if (confirmedModel) {
+      return {
+        allowed: true,
+        riskClass,
+        requestedModel: model,
+        confirmedModel,
+        source: isHighRisk ? 'auto_wake_high_risk' : 'auto_wake_low_risk',
+        code: 'OK',
+        ...(model !== preferred ? { reason: `Preferred ${preferred} unavailable; using live-entitled strong model ${confirmedModel}.` } : {}),
+      };
+    }
   }
 
   if (isHighRisk) {
@@ -146,7 +160,7 @@ function resolveAutoWakeModelRouting({
       confirmedModel: '',
       source: 'auto_wake_high_risk',
       code: 'HIGH_RISK_MODEL_UNENTITLED_NO_DOWNGRADE',
-      reason: `High-risk auto-wake requires live-entitled ${preferred}; silent downgrade is prohibited.`,
+      reason: 'Target host has no live-entitled strong model for high-risk auto-wake.',
       ...rerouteFor(preferred),
     };
   }
@@ -273,7 +287,7 @@ async function dispatchBatchBucket({
     policy: contextPreview.policy || {},
   };
   let modelRouting = resolveAutoWakeModelRouting(routingOptions);
-  const allowDefaultFallback = highestRisk !== 'high' && modelRouting.source !== 'explicit_lock'
+  const allowDefaultFallback = modelRouting.source !== 'explicit_lock'
     && modelRouting.code === 'MODEL_ENTITLEMENT_UNCONFIRMED';
   let reroutedHost;
   if (!modelRouting.allowed) {
@@ -291,13 +305,19 @@ async function dispatchBatchBucket({
       break;
     }
   }
-  if (!modelRouting.allowed && allowDefaultFallback) {
+  const useHighRiskSdkDefault = !modelRouting.allowed && allowDefaultFallback && highestRisk === 'high'
+    && canUseHighRiskSdkDefault(hostRecord, nowMs);
+  if (!modelRouting.allowed && allowDefaultFallback && (highestRisk !== 'high' || useHighRiskSdkDefault)) {
     modelRouting = {
       ...modelRouting,
       allowed: true,
       confirmedModel: '',
       fallbackToSessionDefault: true,
-      code: 'OK_SESSION_DEFAULT_FALLBACK',
+      code: useHighRiskSdkDefault ? 'OK_HIGH_RISK_SDK_DEFAULT' : 'OK_SESSION_DEFAULT_FALLBACK',
+      ...(useHighRiskSdkDefault ? {
+        source: 'auto_wake_sdk_default',
+        reason: 'Online readonly SDK host has no live catalog; using its configured default without a model override.',
+      } : {}),
     };
   }
 
@@ -368,6 +388,7 @@ async function dispatchBatchBucket({
     if (expected.length !== claimedOrders.length) return false;
     const resolved = await resolveFollowupOwnerSession(store, claimedOrders[0]);
     if (!resolved || resolved.sessionId !== parent.sessionId || resolved.hostId !== parent.hostId
+      || (resolved.modelLocked && (!parent.modelLocked || resolved.preferredModel !== parent.preferredModel))
       || deferBackgroundWakeForHuman(resolved, {
         ignoreTurnId: ignoreTurnId || (destination === parent ? turnId : ''), nowMs, urgent,
       })) return false;
@@ -427,7 +448,9 @@ async function dispatchBatchBucket({
     const context = reroutedHost ? { member: contextPreview.member, policy: contextPreview.policy,
       superMasterSystemPrompt: contextPreview.superMasterSystemPrompt }
       : await buildRunnerContext(runner, { prepareCheckpoint: true, followupOrders: claimedOrders });
-    if (!context || (hasMergeHook && !await authorizeDispatch())) return { saved: false };
+    if (!context || context.policy?.lockedAutoWakeModel !== contextPreview.policy?.lockedAutoWakeModel
+      || (useHighRiskSdkDefault && !canUseHighRiskSdkDefault(await store.getHost(destination.hostId)))
+      || (hasMergeHook && !await authorizeDispatch())) return { saved: false };
     const { runnerSession, policy, handoverContext, ...runnerContext } = context;
     runner = runnerSession || runner;
     const trigger = await store.getMessage(destination.sessionId, messageId) || await store.appendMessage(destination.sessionId, {

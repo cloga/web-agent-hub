@@ -131,6 +131,7 @@ async function loadSuperMasterPolicy(store, member, { orchestrateOnly = false, f
     })
     : null;
   const policy = normalizeSuperMasterPolicy(raw);
+  if (typeof raw?.lockedAutoWakeModel === 'string') policy.lockedAutoWakeModel = raw.lockedAutoWakeModel.trim();
   if (orchestrateOnly && policy.localEditPolicy === 'allow_edit') {
     policy.localEditPolicy = DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY;
   }
