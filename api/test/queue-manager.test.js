@@ -140,7 +140,10 @@ test('real enqueue helper retains composer on failure and never clears another s
   const session = { sessionId: 'a', hostId: 'host-a', workspaceId: 'repo-a' };
   const once = { hostId: session.hostId, workspaceId: session.workspaceId, effort: 'auto' };
   const composerReasoningOverrides = new Map([[session.sessionId, once]]);
-  const context = actualFunctions(['composerModelOverride', 'getComposerReasoningOverride', 'clearComposerReasoningOverride', 'enqueueComposerDraft'], {
+  const context = actualFunctions([
+    'composerModelOverride', 'getComposerReasoningOverride', 'clearComposerReasoningOverride',
+    'isRoomSession', 'isProjectLead', 'isCoordinatorChat', 'enqueueComposerDraft',
+  ], {
     state, els, getActiveSession: () => session, isReadonlyWatchSession: () => false,
     canEditComposerReasoning: () => true, composerReasoningOverrides, renderSuperMasterReasoningPicker() {},
     window: { HubProjects: { takeLocalEditOverride(sessionId) {
@@ -393,7 +396,7 @@ test('real loadMessages reconciles a Project Lead transition and ignores an olde
   let renderCount = 0;
   const renderedHosts = [];
   const transitions = [];
-  const context = actualFunctions(['loadMessages', 'isProjectLead'], {
+  const context = actualFunctions(['loadMessages', 'isProjectLead', 'isCoordinatorChat', 'usesDirectHistory'], {
     state,
     els,
     branding: { renderActiveRole() {} },
@@ -402,7 +405,10 @@ test('real loadMessages reconciles a Project Lead transition and ignores an olde
     api: () => new Promise((resolve) => { resolvers.push(resolve); }),
     serverQueue: { accept() {} },
     mergeMessages: (_prev, incoming) => incoming,
-    mergeVisibleMessages: (incoming) => incoming,
+    mergeVisibleMessages: (incoming, { directHistory }) => {
+      assert.equal(directHistory, false, 'Project Lead history is not treated as a desktop mirror');
+      return incoming;
+    },
     mergePagedMessages: (_existing, incoming) => incoming,
     forgetProvisionalFinals() {},
     boundMessageWindow() {},
@@ -438,7 +444,7 @@ test('real loadMessages reconciles a Project Lead transition and ignores an olde
   // Newer request resolves first
   resolvers[1]({
     messages: [{ messageId: 'm-new', role: 'assistant', content: 'newer' }],
-    session: { sessionId: 's1', title: 'Newer Title', hostId: 'h2', updatedAt: '2026-01-02T00:00:00Z' },
+    session: { ...state.sessions[0], title: 'Newer Title', hostId: 'h2', updatedAt: '2026-01-02T00:00:00Z' },
   });
   await p2;
   assert.deepEqual(state.messages.map((m) => m.messageId), ['m-new']);
@@ -489,7 +495,9 @@ test('real dispatchTurn protects destination session on success and rollback aft
     promptInput: { value: '' },
     chatTitle: { textContent: '新对话' },
   };
-  const context = actualFunctions(['composerModelOverride', 'getComposerReasoningOverride', 'dispatchTurn'], {
+  const context = actualFunctions([
+    'composerModelOverride', 'getComposerReasoningOverride', 'isRoomSession', 'isProjectLead', 'isCoordinatorChat', 'dispatchTurn',
+  ], {
     state,
     els,
     canEditComposerReasoning: () => false,
