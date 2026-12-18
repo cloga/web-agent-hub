@@ -707,7 +707,7 @@ async function handleHostVerificationBaseRetry(request) {
     const hostAuth = await withRoomSweepDeadline(deadlineAtMs - 1_000, () => authenticateHostRequestAsync(request, store));
     if (!hostAuth) return { status: 401, headers, jsonBody: { error: 'Invalid host token.' } };
     // The host only nudges a server-owned cursor; it cannot choose the work order or runner.
-    await require('./sessions').runRememberedVerificationBaseRetry(store, Date.now(), deadlineAtMs);
+    await require('./sessions').runRoomBatchSweepTick(store, Date.now(), { deadlineAtMs, baseRetryOnly: true });
     return { status: 204, headers };
   } catch (error) {
     console.warn('[hosts.verification-base-retry] Retry deferred:', error.name);
