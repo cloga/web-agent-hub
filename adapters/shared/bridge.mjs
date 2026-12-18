@@ -3620,7 +3620,10 @@ export class WebAgentHubBridge {
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
-        ...(nativeContextEligible && result?.nativeContext === true ? { nativeContext: true } : {}),
+        ...(nativeContextEligible && result?.nativeContext === true ? {
+          nativeContext: true,
+          ...(result.nativeCompaction ? { nativeCompaction: result.nativeCompaction } : {}),
+        } : {}),
         ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         modelConfirmed,

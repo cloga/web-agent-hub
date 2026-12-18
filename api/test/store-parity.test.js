@@ -694,6 +694,21 @@ async function interruptedWake(t, store) {
 }
 
 for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
+  test(`${name}: native compaction stats survive message paging and insert-only retries`, async () => {
+    const store = create();
+    await store.createSession({ sessionId: 'sm', memberId: 'owner', hostId: 'a', isSuperMaster: true });
+    const compactMeta = { runnerEpoch: 3, reason: 'native_sdk_compaction', native: true, count: 2, failedCount: 1,
+      preCompactionTokens: 120000, postCompactionTokens: 38000, tokensRemoved: 82000, messagesRemoved: 37 };
+    const message = { messageId: 'native-notice', role: 'system', content: 'SDK compacted' };
+    const append = (meta) => store.appendMessage('sm', { ...message, compactMeta: meta }, { insertOnly: true });
+    await append({ ...compactMeta, summary: 'not stored' });
+    await append({ ...compactMeta, count: 5 });
+    assert.deepEqual((await store.getMessage('sm', message.messageId)).compactMeta, compactMeta);
+    const page = await store.listMessagePage('sm', { limit: 5 });
+    assert.equal(page.totalCount, 1);
+    assert.deepEqual(page.messages.map((row) => row.compactMeta), [compactMeta]);
+  });
+
   test(`${name}: lease veto after packet persistence leaves the inactive wake checkpointable`, async (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const store = create();

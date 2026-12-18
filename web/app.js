@@ -10039,12 +10039,23 @@
     }
   }
 
-  async function rolloverSuperMasterSession({ compact = false } = {}) {
+  let inlineSuperMasterRolloverPending = false;
+  function syncInlineSuperMasterRolloverButton(button = els.messages.querySelector('[data-action="inline-sm-rollover"]')) {
+    if (!button) return;
+    button.disabled = inlineSuperMasterRolloverPending;
+    button.textContent = inlineSuperMasterRolloverPending ? '正在开启…' : '开启新阶段';
+  }
+
+  async function rolloverSuperMasterSession({ compact = false, inline = false } = {}) {
     const buttons = [els.smRolloverBtn, els.smCompactBtn].filter(Boolean);
-    if (buttons.some((button) => button.disabled)) return;
-    const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
-    if (!active || !active.isSuperMaster) return;
+    if (inlineSuperMasterRolloverPending || buttons.some((button) => button.disabled)) return;
+    const active = getActiveSession();
+    if (!active?.isSuperMaster || (inline && !isWritableSuperMasterSession(active))) return;
     for (const button of buttons) button.disabled = true;
+    if (inline) {
+      inlineSuperMasterRolloverPending = true;
+      syncInlineSuperMasterRolloverButton();
+    }
     if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
     try {
       const data = await api(`/api/super-master/session/${compact ? 'compact' : 'rollover'}`, {
@@ -10064,12 +10075,18 @@
       closeSuperMasterPolicyModal();
       showTurnRailPreview('Super Master', data.notice || (compact ? '已原地压缩上下文。' : '已开启新阶段，旧阶段仍可回看。'), 4000);
     } catch (error) {
-      if (els.smPolicyError) {
+      if (inline) {
+        showTurnRailPreview('开启新阶段失败', formatSyncNetworkError(error, '请重试。'), 5000, { tone: 'error' });
+      } else if (els.smPolicyError) {
         els.smPolicyError.textContent = error.message || (compact ? '压缩上下文失败，请重试。' : '开启新阶段失败，请重试。');
         els.smPolicyError.classList.remove('hidden');
       }
     } finally {
       for (const button of buttons) button.disabled = false;
+      if (inline) {
+        inlineSuperMasterRolloverPending = false;
+        syncInlineSuperMasterRolloverButton();
+      }
     }
   }
 
@@ -10795,9 +10812,10 @@
     return query;
   }
 
-  function buildContextDivider(content, { reset = false, action, label, onClick } = {}) {
+  function buildContextDivider(content, { reset = false, native = false, action, label, onClick } = {}) {
     const divider = document.createElement('div');
     divider.className = reset ? 'context-compact-divider context-reset-divider' : 'context-compact-divider';
+    if (native) divider.classList.add('context-native-compact-divider');
     divider.setAttribute('role', 'status');
     if (!action) {
       divider.textContent = content;
@@ -10810,7 +10828,8 @@
     button.type = 'button';
     button.className = 'context-compact-action-btn';
     button.dataset.action = action;
-    button.textContent = label;
+    if (action === 'inline-sm-rollover') syncInlineSuperMasterRolloverButton(button);
+    else button.textContent = label;
     button.addEventListener('click', onClick);
     divider.append(text, button);
     return divider;
@@ -11006,8 +11025,7 @@
       if (anchor?.role === 'assistant' && !anchor.dispatchMeta && !anchor.superMasterRun
         && (trace.processTurnId || trace.turnId) === (anchor.turnId || anchor.messageId)) replyTimelines.set(anchor, trace);
     }
-    const canInlineReset = Boolean(activeSession?.isSuperMaster && !activeSession.archivedAt);
-    const latestCompactIndex = canInlineReset ? orderedMessages.findLastIndex((m) =>
+    const latestCompactIndex = isWritableSuperMasterSession(activeSession) ? orderedMessages.findLastIndex((m) =>
       m?.role === 'system' && m.compactMeta && !m.resetMeta && m.hidden !== true) : -1;
 
     // Copy owned replies even when other turns are displayed between them and the prompt.
@@ -11109,9 +11127,16 @@
         continue;
       }
       if (m.role === 'system' && m.compactMeta) {
-        appendRow(buildContextDivider(m.content, msgIdx === latestCompactIndex ? {
-          action: 'inline-sm-reset', label: '重置并交接', onClick: openInlineSuperMasterResetConfirm,
-        } : undefined));
+        const native = m.compactMeta.native === true;
+        const action = msgIdx !== latestCompactIndex || (native && state.messagePaging.hasNewer) ? undefined : native ? {
+          action: 'inline-sm-rollover',
+          onClick: () => {
+            if (state.activeSessionId === activeSession.sessionId) rolloverSuperMasterSession({ compact: false, inline: true });
+          },
+        } : { action: 'inline-sm-reset', label: '重置并交接', onClick: openInlineSuperMasterResetConfirm };
+        const divider = buildContextDivider(m.content, { native, ...action });
+        divider._renderSignature = JSON.stringify([m.content, native, action?.action]);
+        appendRow(divider);
         continue;
       }
       if (isSuperMasterReceiptMessage(m)) {
@@ -18203,23 +18228,9 @@
         return;
       }
       if (data.session && data.session.isSuperMaster) {
-        rememberSuperMasterTransition(data.session, data.previousSession, { carryQueue: false });
-        if (data.session.sessionId !== targetSessionId) {
-          const previousSessionId = targetSessionId;
-          const wasOnTarget = state.activeSessionId === previousSessionId;
-          const nextDraft = wasOnTarget ? els.promptInput.value : '';
-          targetSessionId = data.session.sessionId;
-          if (wasOnTarget) {
-            const carriedDraft = nextDraft && !readDraft(targetSessionId);
-            if (carriedDraft) saveDraft(targetSessionId, nextDraft);
-            await selectSession(targetSessionId);
-            if (carriedDraft) saveDraft(previousSessionId, '');
-            showTurnRailPreview('Super Master', data.notice || '已自动开启新阶段，携带近期摘要与待办接力。', 4000);
-          }
-        } else if (state.activeSessionId === targetSessionId) {
-          state.selectedHostId = data.session.hostId;
-        }
+        rememberSuperMasterTransition(data.session, null, { carryQueue: false });
         if (state.activeSessionId === targetSessionId) {
+          state.selectedHostId = data.session.hostId;
           for (const message of data.systemMessages || []) {
             if (!state.messages.some((m) => m.messageId === message.messageId)) state.messages.push(message);
           }

@@ -35,7 +35,7 @@ const {
   serializeSuperMasterRunEntity, fitWorkOrderRecordToBudget, fitHostRecordToBudget,
   WORK_ORDER_BLOB_READ_CONCURRENCY, WORK_ORDER_INBOX_PR_IDENTITY_VERSION, buildWorkOrderListSummary,
   serializeWorkOrderListSummary, mapWithConcurrency, sanitizeHiddenWorkspaces,
-  normalizeReplyToMeta, rolloverSuperMasterSession, buildStoredHandover,
+  normalizeReplyToMeta, normalizeCompactMeta, rolloverSuperMasterSession, buildStoredHandover,
   ROOM_BATCH_SWEEP_ROW, planRoomBatchSweepClaim, QUEUE_OUTBOX_CLEANUP_ROW, POST_MERGE_DEPLOY_ROW,
   WATCH_BATCH_PARTITION, MAX_WATCH_BATCH_RECORDS, INTERNAL_SUPER_MASTER_ROLES, watchBatchProperties,
   dispatchAddress, currentExecutor, sweepTableRows, observeCommittedOperations,
@@ -2159,6 +2159,7 @@ class AzureStorageStore {
     const preview = contentText.slice(0, 100);
     const hidden = message.hidden === true;
     const replyToMeta = normalizeReplyToMeta(message.replyToMeta);
+    const compactMeta = normalizeCompactMeta(message.compactMeta);
     const buildEntry = (seq) => ({
       messageId,
       seq,
@@ -2185,10 +2186,7 @@ class AzureStorageStore {
       ...(message.executionError ? { executionError: String(message.executionError).slice(0, 400) } : {}),
       ...(message.dispatchMeta && typeof message.dispatchMeta === 'object' ? { dispatchMeta: message.dispatchMeta } : {}),
       ...(message.superMasterRun && typeof message.superMasterRun === 'object' ? { superMasterRun: message.superMasterRun } : {}),
-      ...(message.compactMeta ? { compactMeta: {
-        runnerEpoch: message.compactMeta.runnerEpoch,
-        ...(typeof message.compactMeta.reason === 'string' ? { reason: message.compactMeta.reason.slice(0, 40) } : {}),
-      } } : {}),
+      ...(compactMeta ? { compactMeta } : {}),
       ...(message.fromSessionId ? { fromSessionId: sanitizeId(message.fromSessionId) } : {}),
       ...(message.fromSessionTitle ? { fromSessionTitle: String(message.fromSessionTitle).slice(0, 80) } : {}),
       ...(message.fromHostId ? { fromHostId: sanitizeId(message.fromHostId) } : {}),

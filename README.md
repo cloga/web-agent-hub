@@ -723,20 +723,22 @@ required; existing DSH and Copilot cancellation/turn protocols are unchanged.
 
 `POST /api/super-master/session/rollover` accepts `{ "sessionId": "..." }` using the
 owning member's cookie. It returns `{ session, previousSession, notice }`, or
-409 while this session has running or queued work. The settings action opens a new
-phase with the composer draft; its history selector reopens archived phases.
-At 200 messages, the next idle normal send that does not quote an old message
-automatically rolls over. The old row retains `archivedAt` / `nextSessionId`;
+409 while this session has running or queued work. Open a new phase from settings
+or from the latest context divider when it shows native Copilot compaction; the
+composer draft follows, and the settings history selector reopens archived phases.
+Message count never rolls a phase over. The old row retains `archivedAt` / `nextSessionId`;
 the new row inherits configuration but starts with fresh native history and a
 bounded snapshot of up to eight recent rounds plus pending tasks/instructions.
 Retries resume the same durable rollover intent instead of creating duplicates.
 Archived sessions are not reused as the primary entry. Late sends to an archived
 phase return a conflict rather than silently replaying the instruction. The
 separate `/api/super-master/session/compact` action keeps the same phase and only
-rebuilds runner context; SDK compaction and interrupted-turn recovery still apply
-within a phase. Same-host phase handover retains its two-stage summary and brief.
+rebuilds runner context. Copilot SDK compaction stays within the phase and leaves
+one stats-only divider per turn with a verified native context. DSH does not emit
+those SDK events and still uses its existing checkpoint fallback. Interrupted-turn
+recovery and the two-stage same-host phase handover still apply.
 Session leases serialize sends, switches, reply persistence and
-rollover. The rollover uses a stored message count, a bounded history page and a
+rollover. The rollover uses a bounded history page and a
 durable intent rather than copying the transcript into the successor ([Azure Table
 design](https://learn.microsoft.com/en-us/azure/storage/tables/table-storage-design-patterns),
 [Temporal Continue-As-New](https://docs.temporal.io/workflow-execution/continue-as-new),

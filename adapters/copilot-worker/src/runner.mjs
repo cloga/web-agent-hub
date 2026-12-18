@@ -2977,6 +2977,8 @@ export function createCopilotRunner({
       };
       effectiveSdkSid = session && session.sessionId ? String(session.sessionId) : (existingSid || '');
       let nativeCompactionFailed = false;
+      let nativeCompaction;
+      let failedCompactionCount = 0;
       const pendingCompactions = new Map();
       const readNativeCompactionState = async (probe) => {
         const pendingAtRead = new Map(pendingCompactions);
@@ -3114,6 +3116,17 @@ export function createCopilotRunner({
               pendingCompactions.delete(evData.compactionAttemptId || '');
               const success = evData.success === true;
               if (!success) nativeCompactionFailed = true;
+              if (nativeContextEligible && enteredSendAndWait) {
+                if (success) {
+                  // Keep all optional measurements from the same (latest) successful compaction.
+                  nativeCompaction = { count: (nativeCompaction?.count || 0) + 1 };
+                  for (const key of ['preCompactionTokens', 'postCompactionTokens', 'tokensRemoved', 'messagesRemoved']) {
+                    if (Number.isSafeInteger(evData[key]) && evData[key] > 0) nativeCompaction[key] = evData[key];
+                  }
+                } else if (evData.success === false) {
+                  failedCompactionCount++;
+                }
+              }
               activity.touch();
               ctx.onTool?.(success ? '原生上下文压缩完成，继续处理…' : '原生上下文压缩异常，将重建会话检查点…');
             }
@@ -3226,6 +3239,9 @@ export function createCopilotRunner({
           ...(!isAsk && effectiveSdkSid ? { externalSessionId: effectiveSdkSid } : {}),
           ...(observedModel ? { effectiveModel: observedModel } : {}),
           ...(nativeContextVerified ? { nativeContext: true } : {}),
+          ...(nativeCompaction || failedCompactionCount ? { nativeCompaction: {
+            ...nativeCompaction, ...(failedCompactionCount ? { failedCount: failedCompactionCount } : {}),
+          } } : {}),
           ...(nativeContextCheckpointRequired ? { nativeContextCheckpointRequired } : {}),
           ...(contextUsage || assistantUsage ? { copilotUsage: { ...contextUsage, ...assistantUsage } } : {}),
           telemetry: telemetry.snapshot(),
