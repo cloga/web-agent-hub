@@ -23,7 +23,7 @@ const { queuedClaimHostIds, claimFence } = require('./workOrderClaim');
 const {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
   invalidateWakeCheckpoint, pendingLeaseCompare, omitLegacyHostLimits, readHostCordon, nextHostCordon, updateHostLag, superMasterMemoryPartition,
-  MAX_ATTACHMENT_BYTES, messagePage, contextPressurePatch, sanitizeRecoveryMeta, messageExecutionMeta,
+  MAX_ATTACHMENT_BYTES, messagePage, contextPressurePatch, messageResetMeta, sanitizeRecoveryMeta, messageExecutionMeta,
   sanitizeRelativePath, validateAttachmentMetadata, validateAttachmentBuffer, hashKey,
   SUPER_MASTER_RUN_CAS_ATTEMPTS, nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance,
   fitHostRecordToBudget, sanitizeHiddenWorkspaces, normalizeReplyToMeta,
@@ -1119,6 +1119,7 @@ class MemoryStore {
         runnerEpoch: message.compactMeta.runnerEpoch,
         ...(typeof message.compactMeta.reason === 'string' ? { reason: message.compactMeta.reason.slice(0, 40) } : {}),
       } } : {}),
+      ...messageResetMeta(message),
       ...(message.fromSessionId ? { fromSessionId: sanitizeId(message.fromSessionId) } : {}),
       ...(message.fromSessionTitle ? { fromSessionTitle: String(message.fromSessionTitle).slice(0, 80) } : {}),
       ...(message.fromHostId ? { fromHostId: sanitizeId(message.fromHostId) } : {}),

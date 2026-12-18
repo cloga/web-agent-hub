@@ -24,6 +24,7 @@ const { matchWorkspaceForRepo, normalizeGitRepoSpec } = require('../src/lib/grou
 const { saveSuperMasterMemory } = require('../src/lib/superMasterMemory');
 const { PROJECT_COORDINATOR_ROLE } = require('../src/lib/protocol');
 const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
+const { indexedTable } = require('./helpers/indexed-table');
 
 const nowMs = Date.parse('2026-12-17T00:00:00Z');
 const now = new Date(nowMs).toISOString();
@@ -263,8 +264,9 @@ function azureFixture() {
     async upsertEntity(row) { apply([['upsert', row]]); },
     async deleteEntity(partitionKey, rowKey) { apply([['delete', { partitionKey, rowKey }]]); },
   };
+  const { table: messagesTable } = indexedTable();
   const open = () => Object.assign(Object.create(AzureStorageStore.prototype), {
-    sessionsTable, messagesTable: { async *listEntities() {} }, _ensureInit: async () => {},
+    sessionsTable, messagesTable, _ensureInit: async () => {},
   });
   return [open(), open()];
 }
@@ -1063,6 +1065,32 @@ test('opening a project replaces an archived coordinator without removing its hi
   assert.equal((await open()).jsonBody.sessionId, next.jsonBody.sessionId);
   assert.equal((await store.getSession(first)).archivedAt, now);
 });
+
+for (const kind of ['memory', 'azure']) {
+  test(`${kind}: reloading the Project Lead successor through the messages API restores its phase link`, async (t) => {
+    const store = await fixture(t, ownerMembers, kind);
+    const project = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+    const open = (body) => handleProjectCoordinator(req('POST', 'owner', body, project.projectId));
+    const { sessionId: previousSessionId } = (await open({ hostId: 'dsh' })).jsonBody;
+    await store.appendMessage(previousSessionId, { role: 'user', content: 'Previous Project Lead phase transcript' });
+    const rolledOver = await open({ action: 'rollover', fromSessionId: previousSessionId });
+    assert.equal(rolledOver.status, 201, JSON.stringify(rolledOver.jsonBody));
+    const { sessionId } = rolledOver.jsonBody;
+    const reload = (id) => handleListMessages({
+      ...req('GET', 'owner'), params: { sessionId: id }, url: `http://localhost/api/sessions/${id}/messages?limit=60`,
+    });
+    const successor = await reload(sessionId);
+    assert.equal(successor.status, 200);
+    const phaseNotice = successor.jsonBody.messages.find((message) => message.messageId === `m_phase_${sessionId}`);
+    assert.equal(phaseNotice?.role, 'system');
+    assert.deepEqual(phaseNotice.resetMeta, { previousSessionId });
+    const previous = await reload(phaseNotice.resetMeta.previousSessionId);
+    assert.equal(previous.status, 200);
+    assert.equal(previous.jsonBody.session.projectId, project.projectId);
+    assert.ok(previous.jsonBody.session.archivedAt);
+    assert.equal(previous.jsonBody.messages[0].content, 'Previous Project Lead phase transcript');
+  });
+}
 
 test('links an eligible existing session but refuses Super Master, shared, and already bound sessions', async (t) => {
   const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
