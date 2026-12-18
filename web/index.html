@@ -1399,6 +1399,36 @@
             <div id="sm-cap-list" class="sm-cap-list"></div>
           </div>
           <div class="sm-settings-divider"></div>
+          <div class="sm-settings-section">
+            <div class="sm-policy-section-title">专家画像（Agent Profiles · 按专长选型）</div>
+            <p class="mcp-settings-hint">将「适配器 / 模型 / 推理深度 / 执行模式 + 适用场景说明」保存为可复用画像，Super Master 派单时可按专长自动套用 <code>profileId</code>。</p>
+            <div class="sm-profile-add-grid">
+              <input id="sm-profile-name-input" type="text" maxlength="48" placeholder="画像名称（如：UI 精修 / 架构审查）" />
+              <select id="sm-profile-adapter-select" aria-label="适配器类型">
+                <option value="">适配器：不限</option>
+                <option value="copilot-cli">Copilot CLI</option>
+                <option value="dsh">DSH Desktop</option>
+              </select>
+              <input id="sm-profile-model-input" type="text" maxlength="120" placeholder="模型 ID（可选，如 gpt-5.4）" />
+              <select id="sm-profile-effort-select" aria-label="推理深度">
+                <option value="">推理深度：默认</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+              </select>
+              <select id="sm-profile-mode-select" aria-label="执行模式">
+                <option value="">执行模式：默认</option>
+                <option value="autopilot">autopilot</option>
+                <option value="hitl">hitl</option>
+                <option value="readonly">readonly</option>
+              </select>
+              <input id="sm-profile-when-input" type="text" maxlength="240" placeholder="适用场景（When to use，供 Super Master 选型）" />
+              <button id="sm-profile-add-btn" type="button" class="btn-secondary">添加画像</button>
+            </div>
+            <div id="sm-profile-list" class="sm-cap-list"></div>
+          </div>
+          <div class="sm-settings-divider"></div>
           <details id="sm-memory-section" class="sm-memory-section">
             <summary>长期记忆（按作用域共享）</summary>
             <p class="mcp-settings-hint">Chief 使用全局和宿主机记忆。项目负责人继承全局记忆，并可编辑所属仓库的记忆。此处可按范围查阅。记忆不能覆盖 Hub 安全红线与 ACL。</p>
@@ -1449,6 +1479,7 @@
     <script src="/projects.js" defer></script>
     <script src="/direct-history.js" defer></script>
     <script src="/git-repo-input.js" defer></script>
+    <script src="/streaming-markdown.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>

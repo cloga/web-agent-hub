@@ -58,8 +58,9 @@ export const superMasterMethods = {
     projectRepo = '',
     workspaceId = '',
     acceptanceCriteria = [],
-    executionMode = 'autopilot',
+    executionMode = '',
     taskType = 'implementation',
+    profileId = '',
     modelOverride = '',
     reasoningEffort = '',
     idempotencyKey = '',
@@ -85,6 +86,8 @@ export const superMasterMethods = {
       ? projectRepo.trim()
       : (projectRepo && typeof projectRepo === 'object' ? projectRepo : '');
     const cleanWorkspaceId = String(workspaceId || '').trim();
+    const cleanProfileId = String(profileId || '').trim();
+    const cleanExecutionMode = String(executionMode || '').trim();
     const body = {
       targetHostId: String(targetHostId || '').trim(),
       ...(candidateHostIds !== undefined ? { candidateHostIds } : {}),
@@ -94,7 +97,8 @@ export const superMasterMethods = {
       ...(normalizedRepo ? { projectRepo: normalizedRepo } : {}),
       ...(cleanWorkspaceId ? { workspaceId: cleanWorkspaceId } : {}),
       ...(criteria.length > 0 ? { acceptanceCriteria: criteria } : {}),
-      executionMode: String(executionMode || 'autopilot').trim(),
+      ...(cleanProfileId ? { profileId: cleanProfileId } : {}),
+      ...(cleanExecutionMode ? { executionMode: cleanExecutionMode } : (cleanProfileId ? {} : { executionMode: 'autopilot' })),
       taskType: String(taskType || 'implementation').trim(),
       sourceMessageId: String(sourceMessageId || '').trim(),
       ...(explicitApproval ? { explicitApproval: true } : {}),
@@ -787,6 +791,10 @@ export const superMasterMethods = {
               enum: ['implementation', 'refactor', 'research', 'review'],
               description: '任务类型，默认 implementation（重构/合并重复代码类任务可指定 refactor）',
             },
+            profileId: {
+              type: 'string',
+              description: '可选：Super Master 专家画像 ID（自动套用预设模型、推理深度与执行模式，显式参数可覆盖）',
+            },
             modelOverride: { type: 'string', description: '可选：覆盖目标节点的模型 ID' },
             reasoningEffort: {
               type: 'string',
@@ -877,8 +885,9 @@ export const superMasterMethods = {
             title: args.title,
             prompt: args.prompt,
             acceptanceCriteria: Array.isArray(args.acceptanceCriteria) ? args.acceptanceCriteria : [],
-            executionMode: args.executionMode || 'autopilot',
+            executionMode: args.executionMode || '',
             taskType: args.taskType || 'implementation',
+            profileId: args.profileId || '',
             modelOverride: args.modelOverride || '',
             reasoningEffort: args.reasoningEffort || '',
             idempotencyKey: args.idempotencyKey || '',

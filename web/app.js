@@ -204,7 +204,18 @@
     window.LiveStreamTimeline.update(timeline, stream, {
       completed, hint, finalBubble, finalText,
       finalContentKey: finalBubble && JSON.stringify([row._renderSignature, state.selectedHostId]),
-      renderMarkdown: (el, text) => renderMarkdownToElement(el, text, [], { isStreaming: true }),
+      renderMarkdown: (el, text) => {
+        const streamingMd = globalThis.StreamingMarkdown;
+        if (streamingMd && typeof streamingMd.renderStreamingMarkdownToElement === 'function') {
+          streamingMd.renderStreamingMarkdownToElement(
+            el,
+            text,
+            (target, chunk) => renderMarkdownToElement(target, chunk, [], { isStreaming: true }),
+          );
+          return;
+        }
+        renderMarkdownToElement(el, text, [], { isStreaming: true });
+      },
       mountGroup: (card, key) => restoreMessageDetails(card, `process:${row.dataset.processKey}:${key}`),
       groupTitle: (count) => executionTraceTitle(stream, count),
       appendInline: (el, text) => appendInlineMarkdown(el, text, [], 0, { readOnly: true }),
@@ -703,6 +714,14 @@
     smCapRefInput: document.getElementById('sm-cap-ref-input'),
     smCapAddBtn: document.getElementById('sm-cap-add-btn'),
     smCapList: document.getElementById('sm-cap-list'),
+    smProfileNameInput: document.getElementById('sm-profile-name-input'),
+    smProfileAdapterSelect: document.getElementById('sm-profile-adapter-select'),
+    smProfileModelInput: document.getElementById('sm-profile-model-input'),
+    smProfileEffortSelect: document.getElementById('sm-profile-effort-select'),
+    smProfileModeSelect: document.getElementById('sm-profile-mode-select'),
+    smProfileWhenInput: document.getElementById('sm-profile-when-input'),
+    smProfileAddBtn: document.getElementById('sm-profile-add-btn'),
+    smProfileList: document.getElementById('sm-profile-list'),
     smPolicyResetBtn: document.getElementById('sm-policy-reset-btn'),
     smPolicyClose: document.getElementById('sm-policy-close'),
     smPolicyError: document.getElementById('sm-policy-error'),
@@ -9670,6 +9689,115 @@
     return true;
   }
 
+  function renderSuperMasterAgentProfiles() {
+    if (!els.smProfileList) return;
+    const draft = smPanelState.draftPolicy || smPanelState.policy;
+    const profiles = Array.isArray(draft && draft.agentProfiles) ? draft.agentProfiles : [];
+    els.smProfileList.replaceChildren();
+    if (profiles.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'mcp-settings-hint';
+      empty.textContent = '尚未配置专家画像。可按任务类型保存常用模型与执行模式组合，供 Super Master 自动选型。';
+      els.smProfileList.appendChild(empty);
+      return;
+    }
+    profiles.forEach((profile, idx) => {
+      const row = document.createElement('div');
+      row.className = 'sm-cap-item';
+
+      const main = document.createElement('label');
+      main.className = 'sm-cap-item-main';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = profile.enabled !== false;
+      cb.addEventListener('change', () => {
+        profile.enabled = cb.checked;
+      });
+      const meta = document.createElement('div');
+      meta.className = 'sm-cap-item-meta';
+      const titleSpan = document.createElement('span');
+      titleSpan.className = 'sm-cap-item-repo';
+      titleSpan.textContent = `${profile.name || profile.id} (${profile.id || ''})`;
+      const specParts = [
+        profile.adapterType || '',
+        profile.model || '',
+        profile.reasoningEffort ? `effort:${profile.reasoningEffort}` : '',
+        profile.executionMode ? `mode:${profile.executionMode}` : '',
+      ].filter(Boolean);
+      const refSpan = document.createElement('span');
+      refSpan.className = 'sm-cap-item-ref';
+      refSpan.textContent = [specParts.join(' · '), profile.whenToUse || ''].filter(Boolean).join(' — ') || '默认配置';
+      meta.appendChild(titleSpan);
+      meta.appendChild(refSpan);
+      main.appendChild(cb);
+      main.appendChild(meta);
+
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'btn-ghost-sm';
+      rmBtn.textContent = '移除';
+      rmBtn.addEventListener('click', () => {
+        draft.agentProfiles.splice(idx, 1);
+        renderSuperMasterAgentProfiles();
+      });
+
+      row.appendChild(main);
+      row.appendChild(rmBtn);
+      els.smProfileList.appendChild(row);
+    });
+  }
+
+  function addAgentProfileToDraft() {
+    const name = String(els.smProfileNameInput ? els.smProfileNameInput.value : '').trim().slice(0, 48);
+    if (!name) {
+      if (els.smPolicyError) {
+        els.smPolicyError.textContent = '请输入专家画像名称。';
+        els.smPolicyError.classList.remove('hidden');
+      }
+      return false;
+    }
+    const id = name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48)
+      || `profile-${Date.now().toString(36)}`;
+    if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
+    if (!smPanelState.draftPolicy) {
+      smPanelState.draftPolicy = JSON.parse(JSON.stringify(smPanelState.policy));
+    }
+    if (!Array.isArray(smPanelState.draftPolicy.agentProfiles)) {
+      smPanelState.draftPolicy.agentProfiles = [];
+    }
+    if (smPanelState.draftPolicy.agentProfiles.some((p) => String(p.id || '').toLowerCase() === id.toLowerCase())) {
+      if (els.smPolicyStatus) els.smPolicyStatus.textContent = `专家画像 ${id} 已存在`;
+      return false;
+    }
+    if (smPanelState.draftPolicy.agentProfiles.length >= 12) {
+      if (els.smPolicyError) {
+        els.smPolicyError.textContent = '最多支持配置 12 个专家画像。';
+        els.smPolicyError.classList.remove('hidden');
+      }
+      return false;
+    }
+    const adapterType = String(els.smProfileAdapterSelect ? els.smProfileAdapterSelect.value : '').trim();
+    const model = String(els.smProfileModelInput ? els.smProfileModelInput.value : '').trim().slice(0, 120);
+    const reasoningEffort = String(els.smProfileEffortSelect ? els.smProfileEffortSelect.value : '').trim();
+    const executionMode = String(els.smProfileModeSelect ? els.smProfileModeSelect.value : '').trim();
+    const whenToUse = String(els.smProfileWhenInput ? els.smProfileWhenInput.value : '').replace(/\s+/g, ' ').trim().slice(0, 240);
+    smPanelState.draftPolicy.agentProfiles.push({
+      id,
+      name,
+      ...(adapterType ? { adapterType } : {}),
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(executionMode ? { executionMode } : {}),
+      ...(whenToUse ? { whenToUse } : {}),
+      enabled: true,
+    });
+    if (els.smProfileNameInput) els.smProfileNameInput.value = '';
+    if (els.smProfileModelInput) els.smProfileModelInput.value = '';
+    if (els.smProfileWhenInput) els.smProfileWhenInput.value = '';
+    renderSuperMasterAgentProfiles();
+    return true;
+  }
+
   function renderSuperMasterHostSelect() {
     if (!els.smSettingsHostSelect) return;
     const hosts = Array.isArray(state.hosts) ? state.hosts : [];
@@ -9747,6 +9875,7 @@
     smPanelState.draftPolicy = JSON.parse(JSON.stringify(smPanelState.policy));
     renderSuperMasterPolicyForm();
     renderSuperMasterCapabilityPacks();
+    renderSuperMasterAgentProfiles();
     renderSuperMasterTopbarBadges();
     void renderToolkitCatalog(els.smCapPresets, (toolkits) => {
       for (const toolkit of toolkits) {
@@ -9781,6 +9910,7 @@
           actionRules: smPanelState.draftPolicy.actionRules || {},
           customGuards: smPanelState.draftPolicy.customGuards || [],
           capabilityPacks: smPanelState.draftPolicy.capabilityPacks || [],
+          agentProfiles: smPanelState.draftPolicy.agentProfiles || [],
         }),
       });
       if (data && data.policy) {
@@ -9802,6 +9932,7 @@
       renderSuperMasterHostSelect();
       renderSuperMasterPolicyForm();
       renderSuperMasterCapabilityPacks();
+      renderSuperMasterAgentProfiles();
       renderSuperMasterTopbarBadges();
       if (els.smPolicyStatus) {
         els.smPolicyStatus.textContent = hostSwitched
@@ -9881,6 +10012,9 @@
       const existingPacks = (smPanelState.draftPolicy && Array.isArray(smPanelState.draftPolicy.capabilityPacks))
         ? smPanelState.draftPolicy.capabilityPacks
         : [];
+      const existingProfiles = (smPanelState.draftPolicy && Array.isArray(smPanelState.draftPolicy.agentProfiles))
+        ? smPanelState.draftPolicy.agentProfiles
+        : [];
       smPanelState.draftPolicy = {
         version: 1,
         defaultDecision: 'allow',
@@ -9891,9 +10025,11 @@
         actionRules,
         customGuards: [],
         capabilityPacks: existingPacks,
+        agentProfiles: existingProfiles,
       };
       renderSuperMasterPolicyForm();
-      if (els.smPolicyStatus) els.smPolicyStatus.textContent = '已恢复行为策略与权限护栏默认值（保留能力包配置），点击「保存配置」生效';
+      renderSuperMasterAgentProfiles();
+      if (els.smPolicyStatus) els.smPolicyStatus.textContent = '已恢复行为策略与权限护栏默认值（保留能力包与专家画像），点击「保存配置」生效';
     });
   }
   if (els.smSettingsHostSelect) {
@@ -9908,6 +10044,11 @@
         els.smCapRefInput ? els.smCapRefInput.value : 'main',
       );
       if (ok && els.smCapRepoInput) els.smCapRepoInput.value = '';
+    });
+  }
+  if (els.smProfileAddBtn) {
+    els.smProfileAddBtn.addEventListener('click', () => {
+      addAgentProfileToDraft();
     });
   }
   if (els.smPolicySaveBtn) {

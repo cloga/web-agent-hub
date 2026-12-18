@@ -591,9 +591,24 @@ test('archive frames preserve complete inline code and omit an over-budget span'
   assert.equal(boundArchivedText('Read `#334`.'), 'Read `#334`.');
 });
 
-test('DeltaBatcher: coalesces rapid chunks', async () => {
+test('DeltaBatcher: leading+trailing flushes first chunk immediately and coalesces burst', async () => {
   const flushed = [];
   const batcher = new DeltaBatcher((text) => flushed.push(text), { intervalMs: 30, maxChars: 100 });
+  batcher.push('你');
+  assert.deepEqual(flushed, ['你']);
+  batcher.push('好');
+  batcher.push('！');
+  assert.deepEqual(flushed, ['你']);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(flushed, ['你', '好！']);
+  await new Promise((r) => setTimeout(r, 40));
+  batcher.push('再见');
+  assert.deepEqual(flushed, ['你', '好！', '再见']);
+});
+
+test('DeltaBatcher: leading=false coalesces all rapid chunks on trailing edge', async () => {
+  const flushed = [];
+  const batcher = new DeltaBatcher((text) => flushed.push(text), { intervalMs: 30, maxChars: 100, leading: false });
   batcher.push('你');
   batcher.push('好');
   batcher.push('！');
@@ -692,6 +707,7 @@ test('WebAgentHubBridge: executes turn, streams deltas, handles approval, and pe
   assert.ok(types.includes('turn.delta'));
   assert.ok(types.includes('turn.done'));
   assert.deepEqual(sentFrames.filter((f) => f.data?.type === 'turn.delta').map((f) => f.data.payload), [
+    { delta: 'This transition is still buffered.', textEpoch: 0, textEnd: 'This transition is still buffered.'.length },
     { delta: '', textEpoch: 1, textEnd: 0, archivedText: 'This transition is still buffered.' },
     { delta: '收到问题：1+1等于几？', textEpoch: 1, textEnd: '收到问题：1+1等于几？'.length },
   ]);
