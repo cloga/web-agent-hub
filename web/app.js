@@ -8511,7 +8511,7 @@
     const showMore = visible < buttons.length || used + textWidth > width;
     if (showMore) {
       used += moreWidth;
-      // Protect quote and copy before spending the remaining space on text.
+      // Protect copy and quote before spending the remaining space on text.
       while (visible > 0) {
         const secondary = buttons[visible - 1].classList.contains('msg-action-secondary');
         if (used + (secondary ? textWidth : Math.min(textWidth, 24)) <= width) break;
@@ -11673,6 +11673,22 @@
           && (isTurnTerminalMessage(m) || m.reasoningMeta) ? buildReplyProvenance(m, prompts.get(m.turnId)) : null;
         const primaryItems = [];
 
+        if (m.content) {
+          const copyBtn = createMessageCopyButton(() => m.content, '复制此条消息');
+          actions.appendChild(copyBtn);
+          primaryItems.push({
+            button: copyBtn,
+            icon: 'copy',
+            title: '复制消息',
+            desc: '复制此条消息完整正文',
+            onSelect: async () => {
+              if (await copyRawText(m.content)) {
+                flashMsgActionBtnCopied(copyBtn, '复制', '已复制');
+                showMsgActionToast('已复制消息');
+              }
+            },
+          });
+        }
         if (canReplyQuote) {
           const replyQuoteBtn = createMsgIconActionBtn({
             icon: 'reply',
@@ -11692,22 +11708,6 @@
             title: '引用回复',
             desc: replyQuoteBtn.title,
             onSelect: quote,
-          });
-        }
-        if (m.content) {
-          const copyBtn = createMessageCopyButton(() => m.content, '复制此条消息');
-          actions.appendChild(copyBtn);
-          primaryItems.push({
-            button: copyBtn,
-            icon: 'copy',
-            title: '复制消息',
-            desc: '复制此条消息完整正文',
-            onSelect: async () => {
-              if (await copyRawText(m.content)) {
-                flashMsgActionBtnCopied(copyBtn, '复制', '已复制');
-                showMsgActionToast('已复制消息');
-              }
-            },
           });
         }
 
