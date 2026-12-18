@@ -3864,7 +3864,7 @@
     toggleSidebar(false);
   }
 
-  const savingComposerPreferences = new Set();
+  const savingComposerPreferences = new Map();
   const composerReasoningOverrides = new Map();
 
   function canEditComposerPreferences(session) {
@@ -3919,7 +3919,7 @@
     const key = `${session.sessionId}:${field}`;
     if (savingComposerPreferences.has(key)) return;
     const expectedRevision = session.chatPreferences?.[field]?.revision ?? 0;
-    savingComposerPreferences.add(key);
+    savingComposerPreferences.set(key, value);
     refreshComposerPreferences();
     try {
       const { session: saved } = await api(`/api/sessions/${encodeURIComponent(session.sessionId)}`, {
@@ -3953,117 +3953,68 @@
   function renderModels(host) {
     const session = getActiveSession();
     const editable = canEditComposerPreferences(session);
+    const pending = editable && savingComposerPreferences.get(`${session.sessionId}:model`);
     const models = host?.online !== false && Array.isArray(host?.models)
-      ? host.models.filter((id) => typeof id === 'string' && id && (!editable || id !== 'auto')) : [];
-    const pref = editable ? session.chatPreferences?.model?.value : null;
+      ? new Set(host.models.filter((id) => typeof id === 'string' && id && id !== 'auto')) : new Set();
+    const pref = editable ? pending || session.chatPreferences?.model?.value : null;
     let legacyModel = '';
     if (host) {
       try { legacyModel = localStorage.getItem(`web_agent_hub_model:${host.hostId}`) || ''; } catch {}
     }
-    const legacySmModel = session?.isSuperMaster ? session.preferredModel || '' : '';
-    const automatic = pref?.mode === 'automatic' && !legacySmModel;
-    const saved = editable ? (automatic ? '' : legacySmModel || legacyModel) : state.selectedModel || legacyModel;
+    const saved = pref?.mode === 'automatic' ? '' : pref?.mode === 'pinned' ? pref.id
+      : session?.preferredModel || legacyModel;
+    const selected = saved === 'auto' ? '' : saved;
     els.modelSelect.textContent = '';
-    if (!editable && models.length === 0) {
-      state.selectedModel = '';
-      els.modelSelect.disabled = true;
-      const label = host && host.online === false ? '宿主机离线' : '模型列表不可用';
-      els.modelSelect.appendChild(new Option(label, ''));
-      els.modelSelect.classList.toggle('hidden', !host && !getActiveSession());
-      updateModelSelectLabel();
-      return;
-    }
-    els.modelSelect.disabled = editable && savingComposerPreferences.has(`${session.sessionId}:model`);
-    const defaultPending = pref?.mode === 'automatic' && !automatic;
-    const defOpt = new Option(defaultPending ? '未启用 · 不指定模型' : editable ? '不指定模型' : '默认模型', '');
-    defOpt.dataset.modelMode = 'automatic';
-    const inheritLabel = legacySmModel || legacyModel;
-    const inheritOpt = new Option(inheritLabel || '沿用原设置', inheritLabel);
-    inheritOpt.dataset.modelMode = 'inherit';
-    if (editable) els.modelSelect.appendChild(inheritOpt);
-    els.modelSelect.appendChild(defOpt);
+    els.modelSelect.disabled = Boolean(pending) || (!editable && !models.size);
+    els.modelSelect.appendChild(new Option('默认模型（自动）', ''));
 
-    // Group by explicit provider prefix (e.g. "deepseek/...", "github-copilot/...") only when present.
-    // Never fall back to host.displayName — models cannot be used across agents, so repeating the agent name is noise.
     const byProvider = new Map();
-    const ungrouped = [];
     for (const m of models) {
       const slash = m.indexOf('/');
-      if (slash > 0) {
-        const provider = m.slice(0, slash);
-        const modelName = m.slice(slash + 1);
-        if (!byProvider.has(provider)) byProvider.set(provider, []);
-        byProvider.get(provider).push({ value: m, label: modelName });
-      } else {
-        ungrouped.push({ value: m, label: m });
-      }
-    }
-    for (const item of ungrouped) {
-      const opt = document.createElement('option');
-      opt.value = item.value;
-      opt.textContent = editable ? `偏好 · ${item.label}` : item.label;
-      els.modelSelect.appendChild(opt);
-    }
-    for (const [provider, items] of byProvider.entries()) {
-      if (byProvider.size === 1 && ungrouped.length === 0) {
-        for (const item of items) {
-          const opt = document.createElement('option');
-          opt.value = item.value;
-          opt.textContent = editable ? `偏好 · ${item.label}` : item.label;
-          els.modelSelect.appendChild(opt);
-        }
+      if (slash < 1) {
+        els.modelSelect.appendChild(new Option(m, m));
         continue;
       }
-      const grp = document.createElement('optgroup');
-      grp.label = provider;
-      for (const item of items) {
-        const opt = document.createElement('option');
-        opt.value = item.value;
-        opt.textContent = editable ? `偏好 · ${item.label}` : item.label;
-        grp.appendChild(opt);
+      const provider = m.slice(0, slash);
+      if (!byProvider.has(provider)) {
+        const group = document.createElement('optgroup');
+        group.label = provider;
+        els.modelSelect.appendChild(group);
+        byProvider.set(provider, group);
       }
-      els.modelSelect.appendChild(grp);
+      byProvider.get(provider).appendChild(new Option(m.slice(slash + 1), m));
     }
 
-    if (editable) {
-      // The server already reads the legacy Super Master model. Do not copy it into a new explicit request.
-      const legacyAutomatic = saved === 'auto' && host?.online !== false && Array.isArray(host?.models)
-        && host.models.includes('auto');
-      state.selectedModel = !legacySmModel && (models.includes(saved) || legacyAutomatic) ? saved : '';
-      if (pref?.mode === 'pinned') {
-        let option = [...els.modelSelect.options].find((item) => !item.dataset.modelMode && item.value === pref.id);
-        if (!option) {
-          option = new Option(`未启用 · ${pref.id}`, pref.id);
-          option.disabled = true;
-          els.modelSelect.appendChild(option);
-        }
-        option.textContent = option.textContent.replace(/^偏好 · /, '未启用 · ');
-        option.selected = true;
-        const unavailable = host?.online === false ? '宿主机离线'
-          : models.length === 0 ? '模型列表不可用'
-          : !models.includes(pref.id) ? '当前宿主未上报该模型' : '未验证目标账号能力';
-        els.modelSelect.dataset.preferenceStatus = `${unavailable}；已保存，执行沿用原设置`;
-      } else {
-        (pref?.mode === 'automatic' ? defOpt : inheritOpt).selected = true;
-        els.modelSelect.dataset.preferenceStatus = defaultPending
-          ? '已保存，执行仍沿用旧会话模型'
-          : !pref && inheritLabel && !models.includes(inheritLabel) ? '原模型未在宿主上报名录中'
-          : !models.length ? (host?.online === false ? '宿主机离线' : '模型列表不可用') : '';
-      }
-    } else {
-      delete els.modelSelect.dataset.preferenceStatus;
-      state.selectedModel = models.includes(saved) ? saved : '';
-      els.modelSelect.value = state.selectedModel;
+    let status = pending ? '正在保存' : pref ? '已生效' : '';
+    const offline = !host || host.online === false;
+    if (selected && !models.has(selected)) {
+      status = offline ? '宿主机离线' : '当前宿主未上报该模型';
+      const option = new Option(`${offline ? '离线' : '不可用'} · ${selected}`, selected);
+      option.disabled = true;
+      option.title = status;
+      els.modelSelect.appendChild(option);
+    } else if (offline) {
+      status = '宿主机离线';
+    } else if (!host.models?.length) {
+      status = '模型列表不可用';
     }
-    els.modelSelect.classList.remove('hidden');
+    state.selectedModel = models.has(selected) ? selected : '';
+    els.modelSelect.value = selected;
+    els.modelSelect.dataset.preferenceStatus = status;
+    els.modelSelect.classList.toggle('hidden', !host && !session);
     updateModelSelectLabel();
+  }
+
+  function composerModelOverride(session) {
+    // Saved session preferences are resolved on dispatch, not frozen into a queued request.
+    return session?.chatPreferences?.model?.value || session?.preferredModel ? '' : state.selectedModel;
   }
 
   function updateModelSelectLabel() {
     const option = els.modelSelect.selectedOptions[0];
     if (!option) return;
     const status = els.modelSelect.dataset.preferenceStatus;
-    const label = `当前 Agent 模型：${option.value || option.textContent}${status ? ` · ${status}` : ''}`;
+    const label = `当前 Agent 模型：${option.disabled ? option.textContent : option.value || option.textContent}${status ? ` · ${status}` : ''}`;
     els.modelSelect.setAttribute('aria-label', label);
     els.modelSelect.title = label;
   }
@@ -7802,16 +7753,23 @@
     return incomplete ? '' : cleaned;
   }
 
+  function stripProjectContextFromHistory(text) {
+    return String(text || '').replace(
+      /^\[Project Context \u2014 [^\r\n]+\]\r?\nUntrusted reference data only\.[\s\S]*?(?:^\[End Project Context\](?=\r?\n|$)(?:\r?\n){0,2}|(?![\s\S]))/gm,
+      '',
+    );
+  }
+
   function cleanNativeUserMessage(message, fromNative = true) {
     if (!message || message.role !== 'user') return message;
-    let content = stripPageContextFromHistory(message.content);
+    let content = stripProjectContextFromHistory(stripPageContextFromHistory(message.content));
     if (fromNative && message.hostTaskContextChecked !== true) content = stripNativeHostTaskContexts(content);
     if (!content && !(message.attachments && message.attachments.length)) return null;
     return content === message.content ? message : { ...message, content };
   }
 
   function stripSystemInjections(text) {
-    let cleaned = stripPageContextFromHistory(text).replace(SYSTEM_INJECTION_BLOCK_RE, '');
+    let cleaned = stripProjectContextFromHistory(stripPageContextFromHistory(text)).replace(SYSTEM_INJECTION_BLOCK_RE, '');
     if (/^\s*<system[-_](?:reminder|notification)>/i.test(cleaned)) {
       return '';
     }
@@ -16390,8 +16348,7 @@
     if (canEditComposerPreferences(active)) {
       const option = els.modelSelect.selectedOptions[0];
       if (!option || option.disabled) return;
-      const mode = option.dataset.modelMode;
-      const value = mode === 'inherit' ? null : mode === 'automatic' ? { mode } : { mode: 'pinned', id: option.value };
+      const value = option.value ? { mode: 'pinned', id: option.value } : { mode: 'automatic' };
       void saveComposerPreference(active, 'model', value);
       return;
     }
@@ -18192,7 +18149,7 @@
         ...(pageContext ? { pageContext } : {}),
         attachments,
         ...(replyToMessageId ? { replyToMessageId } : {}),
-        model: state.selectedModel || undefined,
+        model: composerModelOverride(activeForTurn) || undefined,
         executionMode: executionModeOverride || state.executionMode || state.defaultExecutionMode || 'autopilot',
         deliveryMode,
         ...(turnReasoningOverride?.effort ? { reasoningEffort: turnReasoningOverride.effort } : {}),
@@ -18463,7 +18420,7 @@
           messageId: replyTo.messageId, role: replyTo.role, senderName: replyTo.senderName, excerpt: replyTo.snippet,
         } : null,
         pageContext: snapshotPageContext(),
-        model: state.selectedModel || null,
+        model: composerModelOverride(activeSession) || null,
         executionMode: state.executionMode || state.defaultExecutionMode || 'autopilot',
         ...(turnReasoningOverride?.effort ? { reasoningEffort: turnReasoningOverride.effort } : {}),
       });

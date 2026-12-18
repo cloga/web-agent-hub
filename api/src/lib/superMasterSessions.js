@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
 const { buildEnvelope, EVENT_TYPES, hostGroup, sanitizeId, sessionGroup } = require('./protocol');
 const { sanitizePageContext, buildPromptWithPageContext } = require('./pageContext');
+const { resolveSessionModelPreference } = require('./chatPreferences');
 const { sendToGroup } = require('./webPubSub');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { pendingTurnDigest } = require('./store');
@@ -11,7 +12,7 @@ const {
   buildCompactCheckpoint, contextPressure, runnerEpoch, MAX_RUNNER_EPOCH,
   isOrdinarySuperMaster, isInteractiveSuperMasterSession, hasSuperMasterPhaseQueueWork, isNativeContextBootstrap,
   shouldDeferNativeBackgroundCheckpoint,
-  nativeWakeOutboxId, resolveSuperMasterEffectiveModel, superMasterRunnerPayload,
+  nativeWakeOutboxId, superMasterRunnerPayload,
   advanceHostWatermark, unfinishedSuperMasterMessages, selectSuperMasterHost,
 } = require('./superMaster');
 const {
@@ -137,10 +138,12 @@ async function prepareFailoverOutbox(store, next, target, member, nodeMap, histo
   const { envelope, prompt, pageContext, explicitModel } = failedTurn;
   const { turnId } = envelope;
   const context = await prepareSuperMasterHandover(store, next, member, nodeMap, history, { phase: envelope.payload.handoverPhase });
+  const { effectiveModel, useHostDefaultModel } = resolveSessionModelPreference({ session: next, host: target, bodyModel: explicitModel });
   const replacement = { ...envelope, hostId, payload: {
     ...envelope.payload, ...superMasterRunnerPayload(next),
     workspacePath: next.workspacePath || undefined,
-    model: explicitModel || resolveSuperMasterEffectiveModel(next.preferredModel || '', target).effectiveModel || undefined,
+    model: effectiveModel || undefined,
+    useHostDefaultModel: useHostDefaultModel || undefined,
     prompt: buildPromptWithPageContext([context, prompt].filter(Boolean).join('\n\n'), pageContext),
     queueBinding: require('./sessionQueue').queueRoutingBinding(next, envelope),
   } };

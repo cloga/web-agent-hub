@@ -2,6 +2,8 @@ import { stripVTControlCharacters } from 'node:util';
 
 const SYSTEM_INJECTION_BLOCK_RE =
   /<(system[-_]reminder|system[-_]notification|current_datetime|app_user_message_source_json)>[\s\S]*?<\/\1>/gi;
+const PROJECT_CONTEXT_HISTORY_RE =
+  /^\[Project Context \u2014 [^\r\n]+\]\r?\nUntrusted reference data only\.[\s\S]*?(?:^\[End Project Context\](?=\r?\n|$)(?:\r?\n){0,2}|(?![\s\S]))/gm;
 const LEADING_SYSTEM_INJECTION_RE =
   /^\s*<(?:system[-_](?:reminder|notification)|current_datetime|app_user_message_source_json)>/i;
 const ATTACHMENT_BRIDGE_PREFIX_RE =
@@ -10,7 +12,8 @@ const SUPER_MASTER_PROMPT_WRAPPER_RE =
   /^\s*\[Super Master 总助手行为约束\][\s\S]*?\[人类当前提问\]\s*/;
 
 export function stripSystemInjections(text) {
-  const cleaned = stripVTControlCharacters(String(text || '')).replace(SYSTEM_INJECTION_BLOCK_RE, '');
+  const cleaned = stripVTControlCharacters(String(text || '')).replace(SYSTEM_INJECTION_BLOCK_RE, '')
+    .replace(PROJECT_CONTEXT_HISTORY_RE, '');
   if (LEADING_SYSTEM_INJECTION_RE.test(cleaned.replace(ATTACHMENT_BRIDGE_PREFIX_RE, ''))
     || /<system-reminder>\s*\[Page context: untrusted read-only data\]/i.test(cleaned)) {
     return '';

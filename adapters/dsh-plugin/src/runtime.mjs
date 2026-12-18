@@ -649,8 +649,12 @@ export function createCordisRunner(ctx) {
       : undefined;
     const requestedReasoningEffort = normalizeReasoningEffort(options.reasoningEffort);
     const permissionPolicy = options.permissionPolicy || null;
+    const resetToDefault = !requestedModel && options.useHostDefaultModel === true;
     const effectiveSelection = parseModelSelection(requestedModel, defaultSelection, requestedReasoningEffort);
 
+    if (resetToDefault && (!defaultSelection?.provider || !defaultSelection.model)) {
+      throw new Error('DSH 未配置默认模型。');
+    }
     if (requestedModel && (!effectiveSelection || !effectiveSelection.provider || !effectiveSelection.model)) {
       throw new Error(`无法解析指定模型 "${requestedModel}"，请选择节点上报的完整 provider/model。`);
     }
@@ -660,7 +664,7 @@ export function createCordisRunner(ctx) {
       const currentSelection = typeof agent.model.current === 'function'
         ? agent.model.current()
         : (agent.model.selection || defaultSelection);
-      if (!requestedModel && !requestedReasoningEffort) {
+      if (!requestedModel && !requestedReasoningEffort && !resetToDefault) {
         if (options.isExternalSession || !currentSelection || !currentSelection.reasoningEffort) return '';
         if (!currentSelection.provider || !currentSelection.model) return '';
         const { reasoningEffort: _cleared, ...clearedSelection } = currentSelection;
@@ -671,8 +675,9 @@ export function createCordisRunner(ctx) {
         }
         return '';
       }
-      const fallbackSelection = !requestedModel ? currentSelection : defaultSelection;
-      const targetSelection = parseModelSelection(requestedModel, fallbackSelection, requestedReasoningEffort);
+      const targetSelection = requestedModel || resetToDefault
+        ? effectiveSelection
+        : parseModelSelection(requestedModel, currentSelection, requestedReasoningEffort);
       if (!targetSelection || !targetSelection.provider || !targetSelection.model) return '';
       try {
         agent.model.select(targetSelection);
@@ -681,6 +686,7 @@ export function createCordisRunner(ctx) {
         if (requestedModel) {
           throw new Error(`切换模型 ${requestedModel} 失败：${err && err.message ? err.message : err}`);
         }
+        if (resetToDefault) throw new Error('切换至 DSH 默认模型失败。', { cause: err });
         ctx.logger?.warn?.('[web-agent-hub] Failed to apply reasoningEffort on DSH agent:', err && err.message ? err.message : err);
         return '';
       }
@@ -848,7 +854,7 @@ export function createCordisRunner(ctx) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
       }
@@ -895,6 +901,7 @@ export function createCordisRunner(ctx) {
         const opened = await openAgent(dshSessionId, workspaceDir, model, effectiveHubTools, isSuperMasterAsk,
           trackPrompt ? signal : undefined, {
             reasoningEffort: normalizedReasoningEffort,
+            useHostDefaultModel,
             permissionPolicy,
             isExternalSession,
             onSettingsApplied: (settings) => { appliedSettings = settings; },

@@ -14,7 +14,7 @@ Module._load = function (name) {
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
 const { signSessionToken } = require('../src/lib/auth');
 const { handleSessionQueue, recoverHostQueues, drainSessionQueue } = require('../src/functions/sessionQueue');
-const { handleSubmitTurn, submitTurnForMember, dispatchTurnStartReliably, handlePostMessage, handleAppendMessage, handleListMessages, handleStopSession } = require('../src/functions/sessions');
+const { handleSubmitTurn, submitTurnForMember, dispatchTurnStartReliably, handlePostMessage, handleAppendMessage, handleListMessages, handleStopSession, handleUpdateSession } = require('../src/functions/sessions');
 const { handleCreateWorkOrder, handleAppendWorkOrder, promoteQueuedBlockedWorkOrder, handleGetWorkOrder, handleGetWorkOrderFollowup, handleUpsertWorkOrderFollowup,
   reconcileAllExpiredRoomBatches } = require('../src/functions/sessions');
 const { handleSuperMasterAsk } = require('../src/functions/superMaster');
@@ -60,6 +60,31 @@ async function fixture(t, adapterType = 'dsh') {
   await store.createSession({ sessionId: 's', memberId: 'owner', hostId: 'home-pc', agentType: adapterType === 'dsh' ? 'dsh' : 'copilot' });
   return { store, events, destinations };
 }
+
+test('queued direct chat resolves the current saved model at dispatch but keeps a one-turn override', async (t) => {
+  const { store, events } = await fixture(t);
+  const pin = (expectedRevision, value) => handleUpdateSession(request({
+    method: 'PATCH', body: { chatPreferences: { model: { expectedRevision, value } } },
+  }));
+  assert.equal((await pin(0, { mode: 'pinned', id: 'Provider/old' })).status, 200);
+  const first = await handleSubmitTurn(request({ body: { prompt: 'First' } }));
+  assert.equal(first.status, 202);
+  for (const [i, model] of [undefined, 'Provider/once', undefined].entries()) {
+    assert.equal((await handleSessionQueue(request({ body: { prompt: `Queued ${i}`, clientItemId: `queued-${i}`, model } }))).status, 201);
+  }
+  assert.equal((await pin(1, { mode: 'pinned', id: 'Provider/new' })).status, 200);
+  let turnId = first.jsonBody.turnId;
+  for (const [i, expected] of ['Provider/new', 'Provider/once', undefined].entries()) {
+    if (i === 2) assert.equal((await pin(2, { mode: 'automatic' })).status, 200);
+    assert.equal((await handleAppendMessage(request({ host: 'home-pc', body: { turnId, content: 'Done' } }))).status, 201);
+    await drainSessionQueue(store, 's');
+    const next = events.filter((event) => event.type === 'turn.start').at(-1);
+    assert.notEqual(next.turnId, turnId);
+    assert.equal(next.payload.model, expected);
+    assert.equal(next.payload.useHostDefaultModel, i === 2 ? true : undefined);
+    turnId = next.turnId;
+  }
+});
 
 test('durable background dispatch skips PubSub only after its dispatch and transport guards pass', async (t) => {
   const { store, events } = await fixture(t);
