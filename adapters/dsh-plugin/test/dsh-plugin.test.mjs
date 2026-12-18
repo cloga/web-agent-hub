@@ -5646,6 +5646,26 @@ test('issue-275: reasoningEffort wires through DSH create, resume, and live reus
   });
   assert.equal(resClearLive.telemetry.effectiveReasoningEffort, undefined);
 
+  await runner.runTurn({
+    sessionId: 's_effort_1',
+    turnId: 't_pinned_model',
+    model: 'github-copilot/another-model',
+    prompt: 'switch away from default',
+    signal: new AbortController().signal,
+  });
+  assert.equal(selectedModels.at(-1).selection.model, 'another-model');
+  await runner.runTurn({
+    sessionId: 's_effort_1',
+    turnId: 't_default_model',
+    useHostDefaultModel: true,
+    reasoningEffort: 'medium',
+    prompt: 'use the host default on the same live agent',
+    signal: new AbortController().signal,
+  });
+  assert.deepEqual(selectedModels.at(-1).selection, {
+    provider: 'github-copilot', model: 'gpt-5.3-codex', reasoningEffort: 'medium',
+  });
+
   // 5. Persisted resume carrying a stale pinned reasoningEffort clears it when resumed with empty reasoningEffort
   liveAgents.clear();
   const prevResume = ctx.agents.resume;

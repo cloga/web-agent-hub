@@ -495,8 +495,8 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
         assert.equal((await reasoning.textContent()).trim(), '', 'reasoning is icon only');
         const modelId = 'ExampleProvider/A-very-long-model-name-for-testing-truncation';
         assert.match(await model.getAttribute('aria-label'), /ExampleProvider\/legacy-model/);
-        await model.selectOption({ label: '偏好 · A-very-long-model-name-for-testing-truncation' });
-        await page.getByRole('combobox', { name: /A-very-long-model-name-for-testing-truncation.*已保存/ }).waitFor();
+        await model.selectOption({ label: 'A-very-long-model-name-for-testing-truncation' });
+        await page.getByRole('combobox', { name: /A-very-long-model-name-for-testing-truncation.*已生效/ }).waitFor();
         assert.deepEqual(preferencePatches.at(-1), { model: { expectedRevision: 0, value: { mode: 'pinned', id: modelId } } });
         assert.equal(await page.evaluate(() => localStorage.getItem('web_agent_hub_model:host-1')), null);
         assert.ok((await model.boundingBox()).x < (await reasoning.boundingBox()).x, 'model precedes reasoning');
@@ -535,7 +535,7 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
         await page.locator('#send-btn').click();
         await page.getByRole('button', { name: /推理深度：动态.*已保存.*极高/ }).waitFor();
         assert.equal(turnPosts.at(-1)?.reasoningEffort, 'low');
-        assert.equal(turnPosts.at(-1)?.model, undefined, 'an unverified pin never reaches the runtime');
+        assert.equal(turnPosts.at(-1)?.model, undefined, 'the API applies the saved model without a one-turn override');
         assert.equal(turnPosts.at(-1)?.executionMode, 'hitl');
 
         await more.click();
@@ -695,7 +695,7 @@ test('composer preferences reload per session and automatic model uses the exist
       await page.evaluate(renderLocalState, 'idle');
       await page.evaluate(async ({ id, inheritedModel, pendingModel }) => {
         const { state, loadSessions } = window.uxFixture;
-        state.hosts[0].models = [inheritedModel, pendingModel];
+        state.hosts[0].models = [inheritedModel, pendingModel, inheritedModel];
         localStorage.setItem('web_agent_hub_model:host-0', inheritedModel);
         await loadSessions(id);
       }, { id, inheritedModel, pendingModel });
@@ -706,8 +706,11 @@ test('composer preferences reload per session and automatic model uses the exist
     await page.goto(site.url);
     await open('a');
     await page.getByRole('combobox', { name: /Provider\/legacy/ }).waitFor();
-    await model.selectOption({ label: '不指定模型' });
-    await page.getByRole('combobox', { name: /不指定模型/ }).waitFor();
+    assert.deepEqual(await model.locator('option').evaluateAll((options) =>
+      options.map(({ value, textContent }) => [value, textContent])),
+    [['', '默认模型（自动）'], [inheritedModel, 'legacy'], [pendingModel, 'unverified']]);
+    await model.selectOption({ value: '' });
+    await page.getByRole('combobox', { name: /默认模型（自动）/ }).waitFor();
     await reasoning.click();
     const savedReasoning = page.waitForResponse((response) =>
       response.request().method() === 'PATCH' && response.request().postDataJSON()?.chatPreferences?.reasoning);
@@ -724,7 +727,7 @@ test('composer preferences reload per session and automatic model uses the exist
     await page.locator('#sm-reasoning-menu [data-effort="inherit"][aria-checked="true"]').waitFor();
     await page.reload();
     await open('a');
-    await page.getByRole('combobox', { name: /不指定模型/ }).waitFor();
+    await page.getByRole('combobox', { name: /默认模型（自动）/ }).waitFor();
     await reasoning.click();
     await page.locator('#sm-reasoning-menu [data-effort="auto"][aria-checked="true"]').waitFor();
     await page.keyboard.press('Escape');
@@ -750,8 +753,8 @@ test('composer preferences reload per session and automatic model uses the exist
     await page.locator('#session-rename-save').click();
     await rename;
     await page.locator('#session-rename-close').click();
-    await model.selectOption({ label: '偏好 · legacy' });
-    await page.getByRole('combobox', { name: /Provider\/legacy.*已保存/ }).waitFor();
+    await model.selectOption({ value: inheritedModel });
+    await page.getByRole('combobox', { name: /Provider\/legacy.*已生效/ }).waitFor();
     const renamed = page.waitForResponse((response) => response.request().postDataJSON()?.title === 'Renamed while saving a preference');
     releaseRename();
     await renamed;
@@ -760,10 +763,25 @@ test('composer preferences reload per session and automatic model uses the exist
       { revision: 2, value: { mode: 'pinned', id: inheritedModel } });
 
     sessions[0].chatPreferences.model = { revision: 3, value: { mode: 'pinned', id: pendingModel } };
-    await model.selectOption({ label: '不指定模型' });
-    await page.getByRole('combobox', { name: /Provider\/unverified.*已保存/ }).waitFor();
+    await model.selectOption({ value: '' });
+    await page.getByRole('combobox', { name: /Provider\/unverified.*已生效/ }).waitFor();
     assert.deepEqual(sessions[0].chatPreferences.model, { revision: 3, value: { mode: 'pinned', id: pendingModel } });
     assert.equal(sessions[1].chatPreferences, undefined);
+
+    await page.evaluate(({ inheritedModel }) => {
+      const { state, renderHosts } = window.uxFixture;
+      state.hosts[0].models = [inheritedModel];
+      renderHosts();
+    }, { inheritedModel });
+    assert.equal(await model.locator('option:checked').textContent(), `不可用 · ${pendingModel}`);
+    assert.match(await model.getAttribute('title'), /当前宿主未上报该模型/);
+    await page.evaluate(() => {
+      const { state, renderHosts } = window.uxFixture;
+      state.hosts[0].online = false;
+      renderHosts();
+    });
+    assert.equal(await model.locator('option:checked').textContent(), `离线 · ${pendingModel}`);
+    assert.match(await model.getAttribute('title'), /宿主机离线/);
   } finally {
     if (browser) await browser.close();
     await site.close();

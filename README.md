@@ -239,7 +239,7 @@ all three modes; no execution inputs or transport are changed.
 ### Session chat preference storage
 
 The session author can save requested preferences on an editable Hub-created
-direct session (single chat or ordinary Super Master, not an imported session)
+direct session (single chat, Project Lead, or ordinary Super Master, not an imported session)
 through `PATCH /api/sessions/{sessionId}`:
 
 ```json
@@ -261,13 +261,16 @@ revision. Model intent can be `automatic` or `pinned`; reasoning intent can be
 The composer saves these fields without writing global reasoning policy or
 per-host model defaults. A missing or cleared field inherits the existing
 choice, including the legacy Super Master model and reasoning policy. Selecting
-**No model override** omits the model argument on new sends and queue items
-where there is no legacy Super Master model to supersede. It does not reset
-the runtime's current model. Ordinary chat's model-default reasoning does not
-add an effort argument.
+**默认模型（自动）** uses the host default even after a pinned turn. Selecting a
+specific model pins it for later turns unless the request explicitly sends
+`model`. Queued turns without an explicit model use the preference at dispatch.
+An unsupported Super Master pin falls back to the host default without clearing
+the pin. The host-reported model list is not account authorization. Existing
+hosts need a bundle that supports the explicit reset for warm sessions.
 
-The host-reported model list is not account authorization. Pinned model intent
-and saved Super Master reasoning intent are not applied by this UI (#58, #44).
+Project Lead receives Project Context in runner input; native history and chat
+bubbles strip that block. Ordinary chat's model-default reasoning does not add
+an effort argument. Saved Super Master reasoning intent is not applied (#44).
 Ordinary chat keeps the existing DSH and Copilot support for saved reasoning
 and one-turn overrides, including queued sends. The legacy Super Master
 one-turn reasoning override is only for immediate sends. Failover may carry

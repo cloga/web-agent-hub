@@ -332,6 +332,20 @@ test('warm session switches model and reasoningEffort in-place via setModel/setR
   assert.equal(rMode.telemetry.sessionReused, false);
 });
 
+test('automatic model on a warm Copilot chat reapplies the worker default or native auto', async (t) => {
+  for (const defaultModel of ['', 'gpt-6.3-astra']) {
+    const { root, clients, runner } = makeSdkFixture(t, { runnerOptions: { defaultModel } });
+    const base = {
+      sessionId: 'automatic-model', executionMode: 'autopilot', workspaceDir: root, prompt: 'hi',
+      member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' }, onDelta() {},
+    };
+    await runner.runTurn({ ...base, model: 'gemini-4-neon' });
+    await runner.runTurn({ ...base, useHostDefaultModel: true });
+    assert.deepEqual(clients[0].modelSwitches.map(({ model }) => model), [defaultModel || 'auto']);
+    assert.equal(clients[0].resumes.length, 0);
+  }
+});
+
 test('warm session in-place setModel retries without unsupported reasoningEffort and falls back to resumeSession when switch fails or SDK lacks setModel', async (t) => {
   // 1. Unsupported reasoningEffort retries setModel(model) cleanly without disconnecting.
   const f1 = makeSdkFixture(t, {

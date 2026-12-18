@@ -5001,7 +5001,7 @@ async function chatPreferenceFixture(t) {
   return { store, create, req, update, sent };
 }
 
-test('chat preferences round-trip per session without changing legacy DSH or Copilot turn envelopes', async (t) => {
+test('chat preferences dispatch the pinned model without changing the DSH or Copilot turn profile', async (t) => {
   const { store, create, req, update, sent } = await chatPreferenceFixture(t);
   const policy = await store.saveSuperMasterPolicy('owner', { reasoningEffort: 'xhigh', localEditPolicy: 'orchestrate_only' });
   const pinned = { mode: 'pinned', id: 'OtherProvider/SameModel' };
@@ -5028,7 +5028,7 @@ test('chat preferences round-trip per session without changing legacy DSH or Cop
   assert.equal(turns[0].payload.turnProfile, undefined);
   assert.equal(turns[1].payload.turnProfile, 'super_master_interactive');
   assert.deepEqual(turns.map((event) => [event.hostId, event.payload.model, event.payload.reasoningEffort]), [
-    ['desktop', undefined, undefined], ['worker', 'Legacy/Manual', 'xhigh'],
+    ['desktop', pinned.id, undefined], ['worker', 'Legacy/Manual', 'xhigh'],
   ]);
   assert.equal(turns[1].payload.executionMode, 'readonly');
   assert.ok(turns.every((event) => !Object.hasOwn(event.payload, 'chatPreferences')));
@@ -5037,6 +5037,28 @@ test('chat preferences round-trip per session without changing legacy DSH or Cop
   const nativeTurn = sent.filter((event) => event.type === 'turn.start').at(-1);
   assert.equal(nativeTurn.payload.foregroundInteractive, true);
   assert.equal(nativeTurn.payload.turnProfile, undefined);
+});
+
+test('Super Master model preferences agree across PATCH, GET and dispatch, including host fallback', async (t) => {
+  const { req, update, sent } = await chatPreferenceFixture(t);
+  for (const [revision, value, effectiveModel, fallback] of [
+    [0, { mode: 'pinned', id: 'OtherProvider/SameModel' }, '', true],
+    [1, { mode: 'pinned', id: 'Legacy/Manual' }, 'Legacy/Manual', false],
+    [2, { mode: 'automatic' }, '', false],
+    [3, null, 'Legacy/Manual', false],
+  ]) {
+    const saved = await update('sm', { model: { expectedRevision: revision, value } });
+    const listed = (await handleListSessions(req())).jsonBody.sessions.find((session) => session.sessionId === 'sm');
+    for (const session of [saved.jsonBody.session, listed]) {
+      assert.equal(session.preferredModel, 'Legacy/Manual');
+      assert.equal(session.effectiveModel, effectiveModel);
+      assert.equal(Boolean(session.modelFallbackNotice), fallback);
+    }
+    const turn = await handleSubmitTurn(req('sm', { prompt: 'Check the selected model' }));
+    assert.equal(turn.status, 202);
+    assert.equal(sent.find((event) => event.type === 'turn.start' && event.turnId === turn.jsonBody.turnId).payload.model,
+      effectiveModel || undefined);
+  }
 });
 
 test('chat preferences merge disjoint concurrent edits and reject stale edits atomically', async (t) => {
