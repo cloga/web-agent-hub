@@ -683,12 +683,13 @@ test('Copilot patrol wakes require a matching readonly host and separate factory
   assert.equal((await wake('factory_metamonitor', factory)).reason, 'readonly_host_unavailable');
   await store.upsertHost({ ...host, controlPlane: { sdkAvailable: true, readonlyCapable: true } });
   assert.equal((await wake('factory_metamonitor', factory)).reason, 'enqueued');
-  assert.equal((await wake('factory_metamonitor', factory)).reason, 'cooldown');
+  assert.equal((await wake('factory_metamonitor', factory)).reason, 'unchanged_cooldown');
   const [pending] = await store.listPendingTurns('copilot');
   assert.match(pending.envelope.payload.prompt, /own-order/);
   assert.doesNotMatch(pending.envelope.payload.prompt, /foreign-ledger|not-patrol-metadata/);
   assert.equal(pending.envelope.payload.localEditPolicy, 'orchestrate_only');
-  assert.equal((await filterQueuePendingTurns(store, [pending], { forHostPoll: true })).length, 1);
+  const [allowed] = await filterQueuePendingTurns(store, [pending], { forHostPoll: true });
+  assert.equal(allowed.envelope.payload.reasoningEffort, 'low');
   await handleAppendMessage({
     params: { sessionId }, json: async () => ({
       role: 'assistant', content: 'Patrol report', turnId: pending.turnId,
