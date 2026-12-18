@@ -155,7 +155,7 @@ const FACTORY_PATROL_REASONS = {
 };
 
 function buildFactoryPatrolFinding({ plane, state, ...cause }) {
-  if (!['failed', 'missed_trigger'].includes(state) || !Object.hasOwn(FACTORY_PATROL_REASONS, plane)
+  if (!['failed', 'missed_trigger', 'unreadable'].includes(state) || !Object.hasOwn(FACTORY_PATROL_REASONS, plane)
     || !FACTORY_PATROL_REASONS[plane].includes(cause.reason) || !patrolId(cause.roomId)
     || (cause.workOrderId && !patrolId(cause.workOrderId))) return null;
   return {
@@ -185,13 +185,19 @@ function projectPatrolEvidence(groups, projectForItem) {
   }
   // Decide ownership across all offending items, before reducing the report.
   const projectId = scopes.size === 1 ? scopes.values().next().value : null;
-  return { ...(projectId ? { projectId } : {}), causes: [...firstByProject.values(), ...causes].slice(0, MAX_EVIDENCE_ITEMS) };
+  return {
+    ...(projectId ? { projectId } : {}),
+    hasUnscopedCause: scopes.has(null),
+    // Keep at least one cause per Project for live routing; storage has its own cap.
+    causes: [...firstByProject.values(), ...causes.slice(0, Math.max(0, MAX_EVIDENCE_ITEMS - firstByProject.size))],
+  };
 }
 
 function scopedPatrolEvidence(evidence, globalFailure) {
   return {
     ...(evidence.causes.length ? { causes: evidence.causes } : {}),
     ...(!globalFailure && evidence.projectId ? { projectId: evidence.projectId } : {}),
+    ...(globalFailure || evidence.hasUnscopedCause ? { hasGlobalCause: true } : {}),
   };
 }
 const MAX_VERIFIED_PR_READS = 8;
@@ -541,19 +547,15 @@ async function evaluateRoomBatchSweepPlane({ store, nowMs, anomalies, pausedPlan
     };
   }
 
-  const hbOverride = evaluateExplicitHeartbeat('roomBatchSweep', planeHeartbeat, nowMs, expectedIntervalMs, maxLagMs);
-  if (hbOverride && hbOverride.state !== PLANE_STATES.HEALTHY) {
-    return {
-      ...base,
-      ...hbOverride,
-    };
-  }
-
   const slowRooms = Array.isArray(snapshot.cursor?.slowRooms) ? snapshot.cursor.slowRooms : [];
   const repeatedSlowRooms = slowRooms
     .filter((entry) => entry && Number(entry.timeouts || 0) >= 3)
     .map((entry) => ({ roomId: entry.roomId, stage: String(entry.stage || ''), timeouts: Number(entry.timeouts || 0) }));
   const patrol = projectPatrolEvidence([['room_sweep_timeouts', repeatedSlowRooms]], projectForItem);
+  const hbOverride = evaluateExplicitHeartbeat('roomBatchSweep', planeHeartbeat, nowMs, expectedIntervalMs, maxLagMs);
+  if (hbOverride && hbOverride.state !== PLANE_STATES.HEALTHY) {
+    return { ...base, ...hbOverride, ...scopedPatrolEvidence(patrol, true) };
+  }
 
   const recentSweepFailureAnomalies = (Array.isArray(anomalies) ? anomalies : [])
     .filter((a) => a && !String(a.source || '').startsWith('factory_metamonitor:')
@@ -1252,6 +1254,7 @@ async function evaluateSchedulerFollowupPlane({
   if (verifiedMergeChecks.unavailable > 0) {
     return {
       ...summary,
+      ...patrolDetails,
       state: PLANE_STATES.UNREADABLE,
       reason: `GitHub PR state could not be confirmed for ${verifiedMergeChecks.unavailable} verified merge candidate(s).`,
       nextAction: 'inspect_verified_pr_read_access',
@@ -1736,10 +1739,11 @@ function buildAlertsSnapshot(planes, existingAlerts, ownerInfo, nowMs, threshold
     const severity = isPaused ? 'P2' : 'P0';
     const nextAction = planeReport.nextAction || BOUNDED_NEXT_ACTIONS[planeId]?.[planeReport.state] || 'inspect_control_plane_readonly';
 
-    const { projectId, causes, ...priorFields } = prior || {};
+    const { projectId, causes, hasGlobalCause, ...priorFields } = prior || {};
     const patrol = {
       ...(planeReport.projectId ? { projectId: planeReport.projectId } : {}),
       ...(planeReport.causes?.length ? { causes: planeReport.causes } : {}),
+      ...(planeReport.hasGlobalCause === true ? { hasGlobalCause: true } : {}),
     };
     if (prior && prior.dedupeKey === dedupeKey && prior.status === 'open') {
       deduplicatedCount += 1;
@@ -1890,9 +1894,10 @@ async function evaluateFactorySnapshot({
     try {
       if (owners.length === 1) {
         const projects = await store.listProjects(owners[0].memberId, { abortSignal: readSignal, readOnly: true });
-        const activeById = new Map(projects.filter((project) => !project.archived).map((project) => [project.projectId, project]));
+        // Archived Projects retain attribution; only the wake router decides whether to notify a Lead.
+        const projectsById = new Map(projects.map((project) => [project.projectId, project]));
         for (const session of sessions) {
-          const project = activeById.get(session.projectId);
+          const project = projectsById.get(session.projectId);
           if (project && isReadableProjectPhase(project, session)) projectByRoom.set(session.sessionId, project);
         }
       }
@@ -1903,7 +1908,8 @@ async function evaluateFactorySnapshot({
       if (typeof store.listWorkOrders !== 'function') {
         throw new Error('Store does not expose listWorkOrders.');
       }
-      const ownerRooms = sessions.filter((s) => isOperationalWorkOrderOwner(s) && (!s.archivedAt || projectByRoom.has(s.sessionId))
+      const ownerRooms = sessions.filter((s) => isOperationalWorkOrderOwner(s)
+        && (!s.archivedAt || (projectByRoom.has(s.sessionId) && !projectByRoom.get(s.sessionId).archived))
         && (s.sessionRole !== PROJECT_COORDINATOR_ROLE || owners.some((owner) => canMemberAccessSession(owner, s))));
       const lists = await mapWithConcurrency(ownerRooms, thresholds.roomReadConcurrency, async (room) => ({
         roomId: room.sessionId,
@@ -2051,7 +2057,8 @@ function compactStateForStorage(snapshot, priorState, intervalMs) {
     reason: redact(alert.reason || '', 200),
     lagMs: alert.lagMs ?? null,
     ...(alert.status === 'open' && alert.projectId ? { projectId: alert.projectId } : {}),
-    ...(alert.status === 'open' && alert.causes?.length ? { causes: alert.causes } : {}),
+    ...(alert.status === 'open' && alert.causes?.length ? { causes: alert.causes.slice(0, MAX_EVIDENCE_ITEMS) } : {}),
+    ...(alert.hasGlobalCause === true ? { hasGlobalCause: true } : {}),
   });
 
   const payload = {

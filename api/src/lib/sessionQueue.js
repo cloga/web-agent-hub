@@ -1052,6 +1052,7 @@ function createQueueService({
         }
         const active = { ...(latest.queueActiveTurns || {}) };
         const parents = Object.entries(active).filter(([, turn]) => !turn.parentTurnIds?.length).map(([id]) => id);
+        const reasoning = latest.superMasterActiveTurns?.[claim.reservation.turnId]?.reasoning;
         const nowIso = new Date().toISOString();
         for (const entry of envelopes) active[entry.turnId] = {
           hostId: entry.hostId,
@@ -1061,6 +1062,8 @@ function createQueueService({
             ? { pageContextFree: !sanitizePageContext(claim.item.pageContext) } : {}),
           ...(projectLead && entry.envelope.payload.localEditPolicy ? { localEditPolicy: entry.envelope.payload.localEditPolicy } : {}),
           ...(entry.envelope.payload?.superMasterNativeAutopilot ? { superMasterNativeAutopilot: true } : {}),
+          ...(entry.turnId === claim.reservation.turnId && reasoning?.isOneTurnOverride
+            ? { reasoningEffort: reasoning.selectedMode } : {}),
           ...(entry.envelope.payload?.restartReplayEligible === true ? { restartReplayEligible: true } : {}),
           ...(claim.reservation.memberId ? { memberId: String(claim.reservation.memberId).slice(0, 80) } : {}),
           ...(Number.isInteger(Number(claim.reservation.autoRetryCount)) && Number(claim.reservation.autoRetryCount) > 0
@@ -1332,6 +1335,7 @@ function createQueueService({
           sourceTurnId,
           retryOfTurnId: safeTurnId,
           notBeforeAt,
+          ...(effectiveActiveTurn?.reasoningEffort ? { reasoningEffort: effectiveActiveTurn.reasoningEffort } : {}),
           ...(requireSettleConfirm ? { awaitingSettleConfirm: true } : {}),
           ...(effectiveActiveTurn?.nativeContextRetries ? { nativeContextRetries: effectiveActiveTurn.nativeContextRetries } : {}),
           ...(sourceMessageId ? { nativeReplayMessageId: sourceMessageId } : {}),

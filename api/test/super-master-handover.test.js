@@ -3875,10 +3875,10 @@ test('force reset carries a recovered factory wake without granting the successo
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const { store, reply, sent, headers } = await fixture(t);
   await store.saveSuperMasterPolicy('owner', { localEditPolicy: 'allow_edit' });
-  assert.equal(await wakeSuperMasterOnStall({
+  assert.equal((await wakeSuperMasterOnStall({
     store, member: { memberId: 'owner', role: 'owner' }, source: 'factory_metamonitor', nowMs: Date.now(),
     findings: [{ kind: 'critical_factory_health', plane: 'cadence', state: 'failed' }],
-  }), true);
+  })).reason, 'enqueued');
   const first = sent.find((event) => event.type === 'turn.start' && event.sessionId === 'sm');
   assert.equal((await reply(first.turnId, 'a', 'Pre-start disconnect', 'sm', {
     role: 'system', status: 'failed', failurePhase: 'pre_start', zeroSideEffect: true,
@@ -3899,6 +3899,7 @@ test('force reset carries a recovered factory wake without granting the successo
   assert.match(wake.payload.prompt, /\[Automatic Hub throughput alert: factory_metamonitor\]/);
   assert.equal(wake.payload.localEditPolicy, 'orchestrate_only');
   assert.equal(wake.payload.executionMode, 'readonly');
+  assert.equal(wake.payload.reasoningEffort, 'medium');
   assert.equal(wake.payload.autoApprove, false);
   assert.equal(wake.payload.superMasterNativeAutopilot, true);
 

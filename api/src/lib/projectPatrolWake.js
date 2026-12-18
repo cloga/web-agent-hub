@@ -3,6 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { canMemberAccessSession, sha256Hex, toPublicMember } = require('./auth');
+const { patrolWakeCooldown } = require('./patrolWakeCooldown');
 const { buildEnvelope, EVENT_TYPES, sessionGroup } = require('./protocol');
 const {
   activeCoordinatorProject, buildProjectOrchestrationPrompt, isProjectHostHealthy, isProjectSessionBusy,
@@ -16,7 +17,6 @@ const { recordSuperMasterDelivery, withSuperMasterLease } = require('./superMast
 
 const PROJECT_PATROL_WAKE = 'project_patrol';
 const SOURCES = new Set(['pr_governance', 'factory_metamonitor']);
-const COOLDOWN_MS = 60 * 60_000;
 const MAX_FINDINGS = 6;
 const PR_KINDS = new Set(['stalled_pr', 'merged_execution_unsettled']);
 
@@ -156,20 +156,24 @@ async function wakeProjectLeadOnPatrol({ store, member, project, source, finding
   if (!project.coordinatorSessionId || project.coordinatorPending) return result('no_active_coordinator');
   const key = `!project-patrol-wake:${sha256Hex(`${member.memberId}/${project.projectId}`)}:${source}`;
   try {
+    const repos = projectRepos(project);
+    const { buildFactoryPatrolFinding } = require('./factoryMetamonitor');
+    const scoped = findings.flatMap((item) => {
+      const finding = source === 'pr_governance'
+        ? (repos.includes(item.repo) && prPatrolFinding(item, item.repo))
+        : (item.projectId === project.projectId && buildFactoryPatrolFinding(item));
+      return finding ? [finding] : [];
+    });
+    if (!scoped.length) return result('no_scoped_findings');
     const slot = await store.getProtocolProbe(key);
-    if (slot?.value?.nextWakeAtMs > nowMs) return result('cooldown');
+    const cooldown = patrolWakeCooldown(slot?.value, scoped, nowMs);
+    if (cooldown.reason) return result(cooldown.reason);
     const wake = await withSuperMasterLease(store, project.coordinatorSessionId, async (session) => {
       const current = await activeCoordinatorProject(store, session);
       if (current?.projectId !== project.projectId) return result('no_active_coordinator');
-      const repos = projectRepos(current);
-      const { buildFactoryPatrolFinding } = require('./factoryMetamonitor');
-      const bounded = findings.flatMap((item) => {
-        const finding = source === 'pr_governance'
-          ? (repos.includes(item.repo) && prPatrolFinding(item, item.repo))
-          : (item.projectId === current.projectId && buildFactoryPatrolFinding(item));
-        return finding ? [finding] : [];
-      }).slice(0, MAX_FINDINGS);
-      if (!bounded.length) return result('no_scoped_findings');
+      const currentRepos = projectRepos(current);
+      if (scoped.some(({ repo }) => repo && !currentRepos.includes(repo))) return result('project_scope_changed');
+      const bounded = scoped.slice(0, MAX_FINDINGS);
       const [host, node] = await Promise.all([store.getHost(session.hostId), store.getAgentNode(session.hostId)]);
       if (!projectPatrolHostReady(host, node, current, session, member, nowMs)) return result('readonly_host_unavailable');
       if (shouldDeferBackgroundWake(session) || isProjectSessionBusy(session, host, nowMs)) return result('coordinator_busy');
@@ -178,7 +182,7 @@ async function wakeProjectLeadOnPatrol({ store, member, project, source, finding
       const policy = await loadSuperMasterPolicy(store, member, { orchestrateOnly: true });
       roomSweepSignal()?.throwIfAborted();
       // Reserve before queuing: an ambiguous response may follow durable acceptance.
-      if (!await store.saveProtocolProbe(key, slot?.etag, { nextWakeAtMs: nowMs + COOLDOWN_MS })) return result('cooldown');
+      if (!await store.saveProtocolProbe(key, slot?.etag, cooldown.reservation)) return result('reservation_contended');
       const nonce = randomUUID().replace(/-/g, '');
       const turnId = `t_followup_patrol_${nonce}`;
       const trigger = await store.appendMessage(session.sessionId, {
@@ -194,7 +198,7 @@ async function wakeProjectLeadOnPatrol({ store, member, project, source, finding
         nativeContextEligible: false, nativeContextSessionId: undefined, nativeContextNeedsCheckpoint: undefined,
         member: toPublicMember(member), sourceMessageId: trigger.messageId,
         superMasterSystemPrompt: buildProjectOrchestrationPrompt(policy, 'orchestrate_only'), prompt,
-        executionMode: 'readonly', localEditPolicy: 'orchestrate_only', autoApprove: false,
+        executionMode: 'readonly', reasoningEffort: 'low', localEditPolicy: 'orchestrate_only', autoApprove: false,
         deliveryMode: 'queue', queueManaged: true, reportFailureToHub: true,
       }, { sessionId: session.sessionId, hostId: session.hostId, turnId, sessionGroup: sessionGroup(session.sessionId) });
       envelope.payload.queueBinding = queueRoutingBinding(session, envelope);
