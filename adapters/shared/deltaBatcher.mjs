@@ -19,32 +19,55 @@ export function boundArchivedText(text, limit = 4000) {
 
 /**
  * Coalesces rapid token deltas to keep Azure Web PubSub Free Tier message usage low.
+ * Uses leading + trailing coalescing by default: the first chunk after an idle window
+ * flushes synchronously for minimal TTFT, while bursts within `intervalMs` coalesce.
  */
 export class DeltaBatcher {
-  constructor(onFlush, { intervalMs = 120, maxChars = 240 } = {}) {
+  constructor(onFlush, { intervalMs = 120, maxChars = 240, leading = true, now = () => Date.now() } = {}) {
     this.onFlush = onFlush;
-    this.intervalMs = intervalMs;
-    this.maxChars = maxChars;
+    this.intervalMs = Math.max(0, Number(intervalMs) || 0);
+    this.maxChars = Math.max(1, Number(maxChars) || 240);
+    this.leading = leading !== false;
+    this._now = typeof now === 'function' ? now : () => Date.now();
     this.buffer = '';
     this.timer = null;
+    this.lastFlushAt = -Infinity;
   }
 
   push(chunk) {
     if (!chunk) return;
-    this.buffer += String(chunk);
+    const text = String(chunk);
+    const now = this._now();
+    if (this.leading && !this.timer && !this.buffer && (now - this.lastFlushAt >= this.intervalMs)) {
+      this.lastFlushAt = now;
+      this.onFlush(text);
+      return;
+    }
+    this.buffer += text;
     if (this.buffer.length >= this.maxChars) {
       this.flush();
       return;
     }
     if (!this.timer) {
-      this.timer = setTimeout(() => this.flush(), this.intervalMs);
+      const elapsed = now - this.lastFlushAt;
+      const delay = this.leading && Number.isFinite(elapsed)
+        ? Math.max(1, this.intervalMs - Math.max(0, elapsed))
+        : this.intervalMs;
+      this.timer = setTimeout(() => this.flush(), delay);
     }
   }
 
   flush() {
     const text = this.buffer;
-    this.clear();
-    if (text) this.onFlush(text);
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.buffer = '';
+    if (text) {
+      this.lastFlushAt = this._now();
+      this.onFlush(text);
+    }
   }
 
   clear() {
@@ -53,6 +76,7 @@ export class DeltaBatcher {
       this.timer = null;
     }
     this.buffer = '';
+    this.lastFlushAt = -Infinity;
   }
 
   dispose() {

@@ -4,6 +4,7 @@ import { resolveGitHubProfileForRepo } from '../githubAuth.mjs';
 import { applyGitHubHttpsReadiness } from '../gitRepo.mjs';
 import { ADO_PR_LIFECYCLE_CONTRACT_VERSION } from '../adoPr.mjs';
 import { UNIFIED_PREMERGE_CONTRACT_VERSION } from '../premerge.mjs';
+import { boundSessionEventPayload } from '../protocolBounds.mjs';
 
 export const DEFERRED_DRAINING_STEER_GRACE_MS = 8000;
 
@@ -794,7 +795,7 @@ export const transportMethods = {
         turnId,
         hostId: this.hostId,
         ts: new Date().toISOString(),
-        payload: payload || {},
+        payload: boundSessionEventPayload(type, payload || {}),
       },
     });
   },

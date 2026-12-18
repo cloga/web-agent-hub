@@ -138,7 +138,8 @@ function normalizePositiveInt(value) {
 
 function isTrustedWaitSource(kind, wait) {
   const source = wait?.source;
-  if (!source) return true; // Backwards-compatible for legacy structured host payloads without source descriptor
+  // COMPAT(legacyWaitPayloadWithoutSource): added in v0.2.x, remove after 2027-06-18 once all hosts send wait.source descriptors.
+  if (!source) return true;
   if (typeof source !== 'object') return false;
   if (source.authoritative !== true || source.deliveryBound !== true) return false;
   if (kind === 'critic' && source.readOnlyScopeVerified !== true) return false;

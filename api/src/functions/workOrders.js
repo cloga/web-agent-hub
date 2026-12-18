@@ -56,6 +56,7 @@ const {
 const {
   evaluateStrictDelegationGate,
   normalizeAcceptanceCriteria,
+  resolveAgentProfile,
   readWorkOrderContinuation,
   loadBoundedPivotRoot,
   isWorkOrderTimeout,
@@ -1593,15 +1594,38 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     }
   }
 
-  const rawMode = String(body.executionMode || resolveDefaultExecutionMode()).toLowerCase();
+  const isSuperMasterDispatch = Boolean(project || actor.delegatedBySuperMaster || session.isSuperMaster);
+  const delegated = Boolean(actor.delegatedBySuperMaster || (project && actor.actorType === 'host'));
+  const superMasterPolicy = isSuperMasterDispatch ? await loadSuperMasterPolicy(store, member) : null;
+  const delegationConfirmed = Boolean(actor.delegatedBySuperMaster && body.explicitApproval === true);
+
+  const requestedProfileId = typeof body.profileId === 'string' ? body.profileId.trim() : '';
+  let selectedProfile = null;
+  if (requestedProfileId) {
+    selectedProfile = superMasterPolicy ? resolveAgentProfile(superMasterPolicy, requestedProfileId) : null;
+    if (!selectedProfile) {
+      return {
+        status: 400,
+        jsonBody: {
+          error: `指定的专家画像（profileId=${requestedProfileId.slice(0, 64)}）不存在或未启用。`,
+          code: 'INVALID_AGENT_PROFILE',
+        },
+      };
+    }
+  }
+
+  const explicitModeProvided = typeof body.executionMode === 'string' && body.executionMode.trim().length > 0;
+  const rawMode = String(
+    explicitModeProvided ? body.executionMode : (selectedProfile?.executionMode || resolveDefaultExecutionMode()),
+  ).toLowerCase();
   let executionMode = EXECUTION_MODES.includes(rawMode) ? rawMode : resolveDefaultExecutionMode();
   // Never escalate beyond host/member role boundaries (e.g. kid role cannot use autopilot)
   if (member.role === ROLES.KID && executionMode === 'autopilot') {
     executionMode = 'hitl';
   }
-  const rawWorkOrderEffort = body.reasoningEffort !== undefined && body.reasoningEffort !== null
+  const rawWorkOrderEffort = (body.reasoningEffort !== undefined && body.reasoningEffort !== null && String(body.reasoningEffort).trim())
     ? String(body.reasoningEffort).trim().toLowerCase()
-    : '';
+    : (selectedProfile?.reasoningEffort || '');
   if (rawWorkOrderEffort && !CONCRETE_REASONING_EFFORTS.includes(rawWorkOrderEffort)) {
     return {
       status: 400,
@@ -1631,12 +1655,15 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     }
   }
   const modelOverrides = (body.modelOverrides && typeof body.modelOverrides === 'object' && !Array.isArray(body.modelOverrides))
-    ? body.modelOverrides
+    ? { ...body.modelOverrides }
     : {};
-  const isSuperMasterDispatch = Boolean(project || actor.delegatedBySuperMaster || session.isSuperMaster);
-  const delegated = Boolean(actor.delegatedBySuperMaster || (project && actor.actorType === 'host'));
-  const superMasterPolicy = isSuperMasterDispatch ? await loadSuperMasterPolicy(store, member) : null;
-  const delegationConfirmed = Boolean(actor.delegatedBySuperMaster && body.explicitApproval === true);
+  if (selectedProfile?.model) {
+    for (const hid of targetHostIds) {
+      if (!modelOverrides[hid]) {
+        modelOverrides[hid] = selectedProfile.model;
+      }
+    }
+  }
 
   // Constrained-autonomy execution gate (phase, lead-only/permissions, stopped state, high-risk explicit approval)
   if (delegated) {
@@ -2712,6 +2739,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const configSnapshot = {
     executionMode,
     taskType,
+    ...(selectedProfile ? { profileId: selectedProfile.id, profileName: selectedProfile.name } : {}),
     ...(requiredToolchains.length ? { requiredToolchains } : {}),
     ...deliveryFields(nowIso),
     dispatchSource,

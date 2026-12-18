@@ -10610,6 +10610,30 @@ a.inbox-status-chip { min-height: 36px; color: var(--link); }
   color: var(--text-muted);
 }
 
+.sm-profile-add-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sm-profile-add-grid input,
+.sm-profile-add-grid select {
+  flex: 1 1 140px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+#sm-profile-when-input {
+  flex: 2 1 220px;
+}
+
 .sm-settings-divider {
   height: 1px;
   background: var(--border);

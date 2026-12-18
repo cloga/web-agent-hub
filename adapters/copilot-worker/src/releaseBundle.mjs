@@ -49,6 +49,7 @@ const INCLUDE_FILES = [
   'adapters/shared/skillMetadata.mjs',
   'adapters/shared/policy.mjs',
   'adapters/shared/premerge.mjs',
+  'adapters/shared/protocolBounds.mjs',
   'adapters/shared/releaseBundle.mjs',
   'adapters/shared/runawayGuard.mjs',
   'adapters/shared/sleepInhibitor.mjs',

@@ -177,6 +177,12 @@ const MAX_CUSTOM_GUARDS = 20;
 const MAX_CUSTOM_GUARD_CHARS = 200;
 const MAX_CAPABILITY_PACKS = 8;
 const MAX_CAPABILITY_PACK_DESC_CHARS = 160;
+const MAX_AGENT_PROFILES = 12;
+const MAX_AGENT_PROFILE_NAME_CHARS = 48;
+const MAX_AGENT_PROFILE_WHEN_TO_USE_CHARS = 240;
+const AGENT_PROFILE_ADAPTER_TYPES = Object.freeze(['', 'copilot-cli', 'dsh']);
+const AGENT_PROFILE_EXECUTION_MODES = Object.freeze(['', 'autopilot', 'hitl', 'readonly']);
+const AGENT_PROFILE_REASONING_EFFORTS = Object.freeze(['', 'low', 'medium', 'high', 'xhigh']);
 const MAX_ACCEPTANCE_CRITERIA = 10;
 const MAX_ACCEPTANCE_CRITERION_CHARS = 240;
 const MAX_VERIFICATION_REJECTIONS = 2;
@@ -411,6 +417,54 @@ function resolveSuperMasterEffectiveModel(preferredModel, hostRecord = null) {
   };
 }
 
+function normalizeAgentProfileId(raw, fallbackName = '') {
+  const source = String(raw || fallbackName || '').trim().toLowerCase();
+  return source
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+}
+
+function normalizeAgentProfiles(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const name = String(item.name || '').trim().slice(0, MAX_AGENT_PROFILE_NAME_CHARS);
+    const id = normalizeAgentProfileId(item.id, name);
+    if (!name || !id || seen.has(id)) continue;
+    seen.add(id);
+    const adapterRaw = String(item.adapterType || '').trim().toLowerCase();
+    const adapterType = AGENT_PROFILE_ADAPTER_TYPES.includes(adapterRaw) ? adapterRaw : '';
+    const model = String(item.model || '').trim().slice(0, 120);
+    const effortRaw = String(item.reasoningEffort || '').trim().toLowerCase();
+    const reasoningEffort = AGENT_PROFILE_REASONING_EFFORTS.includes(effortRaw) ? effortRaw : '';
+    const modeRaw = String(item.executionMode || '').trim().toLowerCase();
+    const executionMode = AGENT_PROFILE_EXECUTION_MODES.includes(modeRaw) ? modeRaw : '';
+    const whenToUse = String(item.whenToUse || '').replace(/\s+/g, ' ').trim().slice(0, MAX_AGENT_PROFILE_WHEN_TO_USE_CHARS);
+    out.push({
+      id,
+      name,
+      ...(adapterType ? { adapterType } : {}),
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(executionMode ? { executionMode } : {}),
+      ...(whenToUse ? { whenToUse } : {}),
+      enabled: item.enabled !== false,
+    });
+    if (out.length >= MAX_AGENT_PROFILES) break;
+  }
+  return out;
+}
+
+function resolveAgentProfile(policy, profileId) {
+  const key = normalizeAgentProfileId(profileId);
+  if (!key) return null;
+  const norm = normalizeSuperMasterPolicy(policy);
+  return norm.agentProfiles.find((p) => p && p.enabled !== false && p.id === key) || null;
+}
+
 function createDefaultSuperMasterPolicy(updatedAt = '') {
   const actionRules = {};
   for (const key of SUPER_MASTER_POLICY_ACTION_KEYS) {
@@ -426,6 +480,7 @@ function createDefaultSuperMasterPolicy(updatedAt = '') {
     actionRules,
     customGuards: [],
     capabilityPacks: [],
+    agentProfiles: [],
     updatedAt: String(updatedAt || ''),
   };
 }
@@ -471,6 +526,9 @@ function normalizeSuperMasterPolicy(raw) {
   }
   if (Array.isArray(raw.capabilityPacks)) {
     base.capabilityPacks = normalizeCapabilityPacks(raw.capabilityPacks);
+  }
+  if (Array.isArray(raw.agentProfiles)) {
+    base.agentProfiles = normalizeAgentProfiles(raw.agentProfiles);
   }
   return base;
 }
@@ -602,6 +660,52 @@ function validateSuperMasterPolicyInput(body) {
       }
     }
   }
+  if (body.agentProfiles !== undefined) {
+    if (!Array.isArray(body.agentProfiles)) {
+      return { ok: false, status: 400, code: 'INVALID_AGENT_PROFILES', error: 'agentProfiles 必须为数组。' };
+    }
+    if (body.agentProfiles.length > MAX_AGENT_PROFILES) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'TOO_MANY_AGENT_PROFILES',
+        error: `专家画像最多允许配置 ${MAX_AGENT_PROFILES} 个。`,
+      };
+    }
+    const seenIds = new Set();
+    for (const item of body.agentProfiles) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        return { ok: false, status: 400, code: 'INVALID_AGENT_PROFILE_ITEM', error: '专家画像每项必须为对象。' };
+      }
+      const name = String(item.name || '').trim();
+      if (!name || name.length > MAX_AGENT_PROFILE_NAME_CHARS) {
+        return { ok: false, status: 400, code: 'INVALID_AGENT_PROFILE_NAME', error: `专家画像名称必填且不超过 ${MAX_AGENT_PROFILE_NAME_CHARS} 字符。` };
+      }
+      const id = normalizeAgentProfileId(item.id, name);
+      if (!id) {
+        return { ok: false, status: 400, code: 'INVALID_AGENT_PROFILE_ID', error: '专家画像 ID 无效。' };
+      }
+      if (seenIds.has(id)) {
+        return { ok: false, status: 400, code: 'DUPLICATE_AGENT_PROFILE_ID', error: `专家画像 ID 重复：${id}` };
+      }
+      seenIds.add(id);
+      const adapterType = String(item.adapterType || '').trim().toLowerCase();
+      if (adapterType && !AGENT_PROFILE_ADAPTER_TYPES.includes(adapterType)) {
+        return { ok: false, status: 400, code: 'INVALID_AGENT_PROFILE_ADAPTER', error: `不支持的适配器类型：${adapterType}` };
+      }
+      const effort = String(item.reasoningEffort || '').trim().toLowerCase();
+      if (effort && !AGENT_PROFILE_REASONING_EFFORTS.includes(effort)) {
+        return { ok: false, status: 400, code: 'INVALID_AGENT_PROFILE_EFFORT', error: `不支持的推理深度：${effort}` };
+      }
+      const execMode = String(item.executionMode || '').trim().toLowerCase();
+      if (execMode && !AGENT_PROFILE_EXECUTION_MODES.includes(execMode)) {
+        return { ok: false, status: 400, code: 'INVALID_AGENT_PROFILE_MODE', error: `不支持的执行模式：${execMode}` };
+      }
+      if (typeof item.whenToUse === 'string' && item.whenToUse.trim().length > MAX_AGENT_PROFILE_WHEN_TO_USE_CHARS) {
+        return { ok: false, status: 400, code: 'AGENT_PROFILE_WHEN_TO_USE_TOO_LONG', error: `适用场景说明不能超过 ${MAX_AGENT_PROFILE_WHEN_TO_USE_CHARS} 字符。` };
+      }
+    }
+  }
   const normalized = normalizeSuperMasterPolicy({
     reasoningEffort: body.reasoningEffort,
     localEditPolicy: body.localEditPolicy,
@@ -611,6 +715,7 @@ function validateSuperMasterPolicyInput(body) {
     actionRules: body.actionRules || {},
     customGuards: body.customGuards || [],
     capabilityPacks: body.capabilityPacks || [],
+    agentProfiles: body.agentProfiles || [],
     updatedAt: new Date().toISOString(),
   });
   return { ok: true, policy: normalized };
@@ -1332,6 +1437,24 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
     });
   }
 
+  const enabledProfiles = Array.isArray(normPolicy.agentProfiles)
+    ? normPolicy.agentProfiles.filter((p) => p && p.enabled !== false)
+    : [];
+  if (enabledProfiles.length > 0) {
+    lines.push('', '[已配置专家画像（Agent Profiles · 按专长选型）]');
+    lines.push('- 派单调用 `dispatch_task` 时可传 `profileId` 自动套用预设模型、推理深度与执行模式（显式参数优先）；若画像指定了适配器类型，优先匹配对应类型的健康节点。');
+    enabledProfiles.forEach((p, idx) => {
+      const specs = [
+        p.adapterType ? `adapter=${p.adapterType}` : '',
+        p.model ? `model=${p.model}` : '',
+        p.reasoningEffort ? `effort=${p.reasoningEffort}` : '',
+        p.executionMode ? `mode=${p.executionMode}` : '',
+      ].filter(Boolean).join(', ');
+      const when = p.whenToUse ? ` — 适用：${p.whenToUse}` : '';
+      lines.push(`  ${idx + 1}. \`${p.id}\` (${p.name}${specs ? ` · ${specs}` : ''})${when}`);
+    });
+  }
+
   if (memoryBlock) {
     lines.push(
       '',
@@ -1732,6 +1855,15 @@ module.exports = {
   MAX_CUSTOM_GUARD_CHARS,
   MAX_CAPABILITY_PACKS,
   MAX_CAPABILITY_PACK_DESC_CHARS,
+  MAX_AGENT_PROFILES,
+  MAX_AGENT_PROFILE_NAME_CHARS,
+  MAX_AGENT_PROFILE_WHEN_TO_USE_CHARS,
+  AGENT_PROFILE_ADAPTER_TYPES,
+  AGENT_PROFILE_EXECUTION_MODES,
+  AGENT_PROFILE_REASONING_EFFORTS,
+  normalizeAgentProfileId,
+  normalizeAgentProfiles,
+  resolveAgentProfile,
   MAX_ACCEPTANCE_CRITERIA,
   MAX_ACCEPTANCE_CRITERION_CHARS,
   MAX_VERIFICATION_REJECTIONS,
