@@ -1528,6 +1528,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   const projectWorkspace = marked.projectId
     && require('./projects').projectWorkspace(chosenHost, marked.configSnapshot?.projectRepo);
   const verifierWorkspace = delegatedWorkspace || projectWorkspace;
+  const workspaceBinding = verifierWorkspace
+    ? { workspaceId: verifierWorkspace.workspaceId, workspacePath: verifierWorkspace.path } : null;
   const verifierId = marked.verifierSessionId;
   let verifier = await store.getSession(verifierId);
   if (!verifier) {
@@ -1537,8 +1539,12 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       isSuperMaster: true, sourceSessionId: marked.verifierParentSessionId,
       sessionRole: VERIFIER_ROLE, parentSuperMasterSessionId: marked.verifierParentSessionId,
       targetWorkOrderId: workOrder.workOrderId, targetWorkOrderRoomId: roomId,
-      verificationRunId: marked.verificationRunId,
+      verificationRunId: marked.verificationRunId, ...workspaceBinding,
     });
+  } else if (workspaceBinding && (!verifier.workspaceId || !verifier.workspacePath)
+    && (!verifier.workspaceId || verifier.workspaceId === workspaceBinding.workspaceId)
+    && (!verifier.workspacePath || verifier.workspacePath === workspaceBinding.workspacePath)) {
+    verifier = await store.updateSession(verifierId, workspaceBinding);
   }
   const trigger = await store.appendMessage(verifierId, {
     messageId: sanitizeId(`packet_${marked.verificationRunId}`),
@@ -1627,7 +1633,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     ].join('\n'),
     attachments: [], executionMode: 'readonly', deliveryMode: 'queue', autoApprove: false,
     ...(ado || delegated || projectWorkspace ? { projectRepo: { repo: ado ? target.repo : delegated?.repo || target.repo } } : {}),
-    ...(verifierWorkspace ? { workspaceId: verifierWorkspace.workspaceId, workspacePath: verifierWorkspace.path } : {}),
+    ...workspaceBinding,
     isSuperMaster: true, sessionRole: VERIFIER_ROLE, sourceMessageId: trigger.messageId, superMasterSystemPrompt: systemPrompt,
     reportFailureToHub: true,
     localEditPolicy: 'orchestrate_only', member,
