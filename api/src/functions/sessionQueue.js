@@ -51,6 +51,8 @@ const { canReadPrimaryPhase } = require('../lib/superMasterHandover');
 const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } = require('../lib/workOrderFollowup');
 const { isDependencyStallWake, isDependencyStallWakeMessage, authorizeDependencyStallWake } = require('../lib/workOrderDependencyWake');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
+const { activeProjectForLead, isInteractiveProjectLead, isProjectCoordinator } = require('../lib/projects');
+const { projectCheckpointInputs, projectCheckpointPatch } = require('../lib/projectCoordinator');
 
 const GLOBAL_OUTBOX_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 const GLOBAL_OUTBOX_CLEANUP_LEASE_MS = 2 * 60 * 1000;
@@ -229,6 +231,9 @@ async function resolveQueueMember(store, memberId, session, targetHostId = '', e
   }
   const member = findMemberById(memberId);
   if (!member) return null;
+  if (isProjectCoordinator(session) && (session.memberId !== memberId || !await activeProjectForLead(store, session)
+    || (envelope && (envelope.payload?.sessionRole !== session.sessionRole
+      || envelope.payload.runnerEpoch !== runnerEpoch(session))))) return null;
   const nodes = await store.listAgentNodes();
   const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
   // Some older rework execution sessions lack backlink fields. In that case,
@@ -341,6 +346,12 @@ function serviceFor(store, overrides = {}) {
         || Object.keys(session.superMasterActiveTurns || {}).some((id) => id !== retireTurnId)
         || (session.queueOutbox || []).some((entry) => entry.turnId !== retireTurnId)) return null;
       const { sessionId, hostId } = session;
+      if (isInteractiveProjectLead(session)) {
+        const { messages, activeWorkOrders } = await projectCheckpointInputs(store, session,
+          session.superMasterActiveTurns?.[retireTurnId]?.sourceMessageId);
+        const transition = projectCheckpointPatch(session, messages, activeWorkOrders);
+        return session.superMasterLease?.expiresAt > Date.now() ? { transition, pending: [] } : null;
+      }
       const [agentNodes, history] = await Promise.all([
         store.listAgentNodes(),
         store.listMessagePage(sessionId, { limit: 80 }),
@@ -394,7 +405,10 @@ function serviceFor(store, overrides = {}) {
     dispatch: async (store, hostId, envelope, options) => {
       const delivery = await require('./sessions').dispatchTurnStartReliably(store, hostId, {
         ...envelope, payload: { ...envelope.payload, queueManaged: true },
-      }, { ttlMs: 7 * 86400000, registerActive: false, ...options });
+      }, {
+        ttlMs: 7 * 86400000, registerActive: false, ...options,
+        ...(isProjectCoordinator(envelope.payload) ? { requireDurability: true } : {}),
+      });
       if (delivery.sent && envelope.payload.queuePressure) {
         // Cover a queue mutation whose signal overtook turn.start during dispatch.
         try {
@@ -761,7 +775,7 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
     }
     // An ACK removes the pending row before execution. A later Super Master
     // receipt is not evidence that an independent sibling stopped.
-    const interactive = current && isInteractiveSuperMasterSession(current);
+    const interactive = isInteractiveSuperMasterSession(current || {}) || isInteractiveProjectLead(current);
     backgroundWake ||= Boolean(current && isOrdinarySuperMaster(current) && isBackgroundWake(parentTurnId));
     if (!receipt?.interruption && !interactive && current && current.kind !== 'room' && !current.workOrderId
       && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
@@ -914,12 +928,13 @@ async function recoverHostQueues(store, hostId, {
   const legacyPerSessionSweep = Boolean(forceStaleSweep && typeof store.listAllQueueOutboxes !== 'function');
   const sessions = await store.listSessionsForMember('', true);
   for (const session of sessions) {
-    if (isOrdinarySuperMaster(session) && (session.archivedAt || session.rolloverTargetId)) continue;
+    if ((isOrdinarySuperMaster(session) || isProjectCoordinator(session)) && (session.archivedAt || session.rolloverTargetId)) continue;
     const assigned = session.hostId === hostId || (session.kind === 'room'
       && (session.participants || []).some((pid) => (session.participantConfigs?.[pid]?.hostId || pid) === hostId));
     if (!assigned) continue;
-    const interactive = isInteractiveSuperMasterSession(session);
-    const wakes = new Set(interactive ? Object.keys(session.superMasterActiveTurns || {}).filter((id) =>
+    const superMaster = isInteractiveSuperMasterSession(session);
+    const interactive = superMaster || isInteractiveProjectLead(session);
+    const wakes = new Set(superMaster ? Object.keys(session.superMasterActiveTurns || {}).filter((id) =>
       isBackgroundWake(id) && !session.queueActiveTurns?.[id]?.followupWakeTurnId) : []);
     const steers = interactive && Object.values(session.superMasterActiveTurns || {}).some((turn) => turn.steerParentTurnId);
     const hasQueueState = Boolean(
@@ -1064,7 +1079,7 @@ async function recoverHostQueues(store, hostId, {
             if (result.status >= 400) throw new QueueError(result.status, result.jsonBody.error);
           }
         }
-        if (sessionIdle && !interactive) {
+        if (sessionIdle && !interactive && !isProjectCoordinator(session)) {
           const candidates = Object.entries(session.queueActiveTurns || {}).filter(([turnId, turn]) =>
             turn.hostId === hostId && turn.parentTurnIds?.length && !(activeTurnSet && activeTurnSet.has(turnId)));
           if (candidates.length) {
@@ -1334,6 +1349,9 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
     if (method !== 'GET' && session.sessionRole === VERIFIER_ROLE) {
       return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
     }
+    if (method !== 'GET' && isProjectCoordinator(session) && !await activeProjectForLead(store, session)) {
+      throw new QueueError(409, 'Open the current Project Lead chat before changing its queue.', 'PROJECT_SESSION_UNAVAILABLE');
+    }
     if (method !== 'GET' && isOrdinarySuperMaster(session)) {
       if (session.memberId !== member.memberId) {
         throw new QueueError(403, 'Only the Super Master owner may modify this session queue.');
@@ -1350,7 +1368,7 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
       };
     }
     if (method === 'STEER') {
-      if (isInteractiveSuperMasterSession(session)) {
+      if (isInteractiveSuperMasterSession(session) || isInteractiveProjectLead(session)) {
         if (session.memberId !== member.memberId) throw new QueueError(403, 'Only the Super Master owner may send this session.');
         if (!session.queuedTurns?.some((item) => item.id === itemId)) throw new QueueError(404, 'Queued message not found.');
         const drained = await service.drain(sessionId, { steerItemId: itemId, member }) ?? await service.drain(sessionId);

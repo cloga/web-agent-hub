@@ -1443,21 +1443,21 @@ test('Project Lead reasoning saves a session preference and sends a one-turn ove
         await picker.click();
         await options.waitFor({ state: 'visible' });
         assert.equal(await unavailable.isVisible(), false);
-        await assertMenuTypography(page.locator('#sm-reasoning-menu'), width, 7);
+        await assertMenuTypography(page.locator('#sm-reasoning-menu'), width, 8);
         if (process.env.COMPOSER_SCREENSHOT_DIR) {
           await page.screenshot({ path: path.join(process.env.COMPOSER_SCREENSHOT_DIR, `project-lead-${adapterType}-${width}.png`) });
         }
 
         await page.route('**/api/sessions/lead', (route) => route.fulfill({ json: {
-          session: { ...sessions[0], chatPreferences: { reasoning: { revision: 1, value: { mode: 'pinned', effort: 'high' } } } },
+          session: { ...sessions[0], chatPreferences: { reasoning: { revision: 1, value: { mode: 'adaptive' } } } },
         } }));
         const saved = page.waitForRequest((req) => req.method() === 'PATCH' && req.url().endsWith('/api/sessions/lead'));
-        await options.locator('[data-effort="high"]').click();
+        await options.locator('[data-effort="adaptive"]').click();
         assert.deepEqual((await saved).postDataJSON().chatPreferences, {
-          reasoning: { expectedRevision: 0, value: { mode: 'pinned', effort: 'high' } },
+          reasoning: { expectedRevision: 0, value: { mode: 'adaptive' } },
         });
-        const pinned = page.getByRole('button', { name: /推理深度：高 · 当前会话/ });
-        await pinned.click();
+        const adaptive = page.getByRole('button', { name: /推理深度：动态 · 当前会话/ });
+        await adaptive.click();
         await page.locator('#sm-reasoning-once-toggle').click();
         await options.locator('[data-effort="low"]').click();
         await page.getByRole('button', { name: /推理深度：低 · 仅本轮/ }).waitFor();
@@ -1466,7 +1466,7 @@ test('Project Lead reasoning saves a session preference and sends a one-turn ove
         const submitted = page.waitForRequest((req) => req.method() === 'POST' && req.url().endsWith('/api/sessions/lead/turns'));
         await page.locator('#send-btn').click();
         assert.equal((await submitted).postDataJSON().reasoningEffort, 'low');
-        await pinned.waitFor();
+        await adaptive.waitFor();
 
         for (const [id] of blocked) {
           await select(id);

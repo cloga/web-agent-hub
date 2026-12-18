@@ -515,7 +515,7 @@ class MemoryStore {
         ...(Array.isArray(toolkits) && toolkits.length > 0 ? { toolkits } : {}),
       } : {}),
       ...(!isRoom && !superMaster && sessionRole === PROJECT_COORDINATOR_ROLE
-        ? { sessionRole, projectId, projectRepo } : {}),
+        ? { sessionRole, projectId, projectRepo, ...(previousSessionId ? { previousSessionId: sanitizeId(previousSessionId) } : {}) } : {}),
       workspaceKey: workspaceKey || memberId,
       workspaceId: String(workspaceId || '').slice(0, 80),
       workspaceTitle: String(workspaceTitle || '').slice(0, 60),

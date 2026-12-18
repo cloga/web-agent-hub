@@ -12,8 +12,8 @@ Module._load = function (name) {
 const { handleProjects, handleProject, handleProjectCoordinator, handleProjectMemories } = require('../src/functions/projects');
 require('../src/functions/superMasterProjects');
 const { handleSuperMasterWorkOrders } = require('../src/functions/superMaster');
-const { handleSubmitTurn, handleListMessages, handleCreateShare, handleDeleteSession, handleUpdateSession } = require('../src/functions/sessions');
-require('../src/functions/sessionQueue');
+const { handleAppendMessage, handleSubmitTurn, handleListMessages, handleCreateShare, handleDeleteSession, handleUpdateSession } = require('../src/functions/sessions');
+const { recoverHostQueues } = require('../src/functions/sessionQueue');
 Module._load = load;
 
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
@@ -745,6 +745,134 @@ test('Project Lead turns on Copilot CLI and DSH use saved reasoning unless expli
       assert.equal(pending?.envelope.payload.reasoningEffort, expected, hostId);
     }
   }
+});
+
+test('Project Lead steers durably with adaptive routing and only enabled Owner capability packs', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  await store.saveSuperMasterPolicy('owner', {
+    localEditPolicy: 'orchestrate_only',
+    capabilityPacks: [{ repo: 'cloga/agent-practices', enabled: true }, { repo: 'example/disabled', enabled: false }],
+  });
+  for (const hostId of ['dsh', 'copilot']) {
+    const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, slug: `adaptive-${hostId}` }))).jsonBody.project;
+    const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId))).jsonBody;
+    const patch = await handleUpdateSession({
+      ...req('PATCH', 'owner', { chatPreferences: { reasoning: { expectedRevision: 0, value: { mode: 'adaptive' } } } }),
+      params: { sessionId },
+    });
+    assert.equal(patch.status, 200);
+    const submit = (body) => handleSubmitTurn({ ...req('POST', 'owner', body), params: { sessionId } });
+    const base = await submit({ prompt: 'Review project status', executionMode: 'autopilot' });
+    assert.equal(base.status, 202);
+    const baseCommand = (await store.getPendingTurn(hostId, base.jsonBody.turnId)).envelope;
+    assert.equal(baseCommand.payload.restartReplayEligible, true);
+    const send = () => handleSubmitTurn({
+      ...req('POST', 'owner', { prompt: 'Review project status', deliveryMode: 'steer', clientItemId: 'steer-retry' }),
+      params: { sessionId },
+    });
+    const first = await send();
+    assert.equal(first.status, 202);
+    const second = await send();
+    assert.equal(second.status, 202);
+    assert.equal(second.jsonBody.turnId, first.jsonBody.turnId);
+    const command = (await store.listPendingTurns(hostId)).find((item) => item.envelope.turnId === first.jsonBody.turnId).envelope;
+    assert.equal(command.payload.deliveryMode, 'steer');
+    assert.match(command.payload.reasoningEffortSource, /^adaptive:/);
+    assert.deepEqual(command.payload.capabilityPacks.map((pack) => pack.repo), ['cloga/agent-practices']);
+    assert.equal(command.payload.sessionRole, PROJECT_COORDINATOR_ROLE);
+    assert.equal(command.payload.localEditPolicy, undefined);
+    assert.equal(baseCommand.payload.executionMode, 'autopilot');
+    assert.equal(command.payload.isSuperMaster, undefined);
+    const unreported = await submit({ prompt: 'Check the release notes', deliveryMode: 'steer', clientItemId: 'steer-unreported' });
+    assert.equal(unreported.status, 202);
+    const unreportedId = unreported.jsonBody.turnId;
+    await store.ackPendingTurn(hostId, unreportedId);
+    const result = await handleAppendMessage({ params: { sessionId }, json: async () => ({
+      role: 'assistant', content: 'Reviewed', turnId: base.jsonBody.turnId, steeredTurnIds: [first.jsonBody.turnId],
+    }) }, { authenticatedHost: { hostId }, store });
+    assert.equal(result.status, 201);
+    assert.equal(result.jsonBody.message.reasoningMeta.selectedMode, 'adaptive');
+    assert.deepEqual(result.jsonBody.message.steeredTurnIds, [first.jsonBody.turnId]);
+    assert.ok((await store.getSession(sessionId)).superMasterActiveTurns[unreportedId]);
+    const heartbeat = { activeSessionIds: [], activeTurnIds: [], orphanIdleConfirmMs: 100 };
+    const now = Date.now();
+    await recoverHostQueues(store, hostId, { ...heartbeat, now });
+    assert.ok((await store.getSession(sessionId)).superMasterActiveTurns[unreportedId]);
+    await recoverHostQueues(store, hostId, { ...heartbeat, now: now + 100 });
+    const settled = await store.getSession(sessionId);
+    assert.deepEqual(settled.superMasterActiveTurns, {});
+    assert.deepEqual(settled.queueActiveTurns, {});
+  }
+});
+
+test('Project Lead replays a zero-effect native rejection once without duplicating user input', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const project = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'copilot' }, project.projectId))).jsonBody;
+  await store.appendMessage(sessionId, { role: 'user', content: 'Keep launch checklist' });
+  const response = await handleSubmitTurn({
+    ...req('POST', 'owner', { prompt: 'Check launch status', reasoningEffort: 'high' }), params: { sessionId },
+  });
+  const first = response.jsonBody.turnId;
+  const reject = (turnId) => handleAppendMessage({ params: { sessionId }, json: async () => ({
+    turnId, role: 'system', status: 'failed', failurePhase: 'native_context', zeroSideEffect: true,
+  }) }, { authenticatedHost: { hostId: 'copilot' }, store });
+  const receipt = await reject(first);
+  assert.equal(receipt.jsonBody.nativeContextReplayed, true, JSON.stringify(receipt.jsonBody));
+  assert.equal((await reject(first)).jsonBody.nativeContextReplayed, true);
+  assert.equal(await store.getPendingTurn('copilot', first), null);
+  const [replay] = await store.listPendingTurns('copilot');
+  assert.notEqual(replay.turnId, first);
+  assert.equal(replay.envelope.payload.runnerEpoch, 2);
+  assert.equal(replay.envelope.payload.reasoningEffort, 'high');
+  assert.match(replay.envelope.payload.prompt, /Keep launch checklist/);
+  assert.equal((await reject(replay.turnId)).jsonBody.nativeContextReplayed, undefined);
+  assert.equal((await store.listMessages(sessionId, 20)).filter((m) => m.content === 'Check launch status').length, 1);
+});
+
+test('Project Lead switches matching hosts, fails over, then hands off to a private phase', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, defaultHostId: 'dsh' }))).jsonBody.project;
+  const open = (body = {}) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+  const { sessionId } = (await open()).jsonBody;
+  await store.appendMessage(sessionId, { role: 'user', content: 'Keep the platform milestone' });
+  const prefer = await handleProject(req('PATCH', 'owner', { defaultHostId: 'copilot' }, projectId));
+  assert.equal(prefer.status, 200);
+  assert.equal(prefer.jsonBody.session.sessionId, sessionId);
+  assert.equal(prefer.jsonBody.session.hostId, 'copilot');
+  const switched = await open({ hostId: 'dsh' });
+  assert.equal(switched.status, 200);
+  assert.equal(switched.jsonBody.sessionId, sessionId);
+  assert.equal((await store.getSession(sessionId)).hostId, 'dsh');
+  assert.equal((await store.getProject('owner', projectId)).defaultHostId, 'copilot');
+  assert.equal((await open({ hostId: 'copilot' })).status, 200);
+  await store.upsertHost({ ...await store.getHost('copilot'), status: 'offline' });
+  assert.equal((await open()).status, 200);
+  assert.equal((await store.getSession(sessionId)).hostId, 'dsh');
+  const next = await open({ action: 'rollover', fromSessionId: sessionId });
+  assert.equal(next.status, 201);
+  assert.equal(next.jsonBody.session.previousSessionId, sessionId);
+  assert.equal(next.jsonBody.previousSession.archivedAt?.length > 0, true);
+  assert.match(next.jsonBody.session.compactCheckpoint.goalsAndPreferences, /platform milestone/);
+  const foreign = (await handleProjects(req('POST', 'owner', { ...input, slug: 'other' }))).jsonBody.project;
+  const other = await handleProjectCoordinator(req('POST', 'owner', { action: 'rollover', fromSessionId: sessionId }, foreign.projectId));
+  assert.equal(other.status, 409);
+  const foreignLead = (await handleProjectCoordinator(req('POST', 'owner', {}, foreign.projectId))).jsonBody.sessionId;
+  for (const [source, workOrderId] of [[sessionId, 'archived-order'], [foreignLead, 'same-repo-other-project']]) {
+    await store.createWorkOrder(source, { workOrderId, title: workOrderId, projectRepo: 'acme/platform', status: 'running' });
+  }
+  const ledger = await handleSuperMasterWorkOrders({
+    ...req('GET', 'owner'), url: `http://localhost/api/super-master/work-orders?projectId=${projectId}`,
+  });
+  assert.equal(ledger.status, 200);
+  assert.deepEqual(ledger.jsonBody.workOrders.map(({ workOrderId }) => workOrderId), ['archived-order']);
+  assert.notEqual(next.jsonBody.session.sessionId, sessionId);
+  const send = (target) => handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'New phase prompt' }), params: { sessionId: target } });
+  assert.equal((await send(sessionId)).status, 409);
+  const result = await send(next.jsonBody.sessionId);
+  assert.equal(result.status, 202);
+  const command = (await store.getPendingTurn('dsh', result.jsonBody.turnId)).envelope;
+  assert.match(command.payload.prompt, /platform milestone/);
 });
 
 test('opening a project replaces an archived coordinator without removing its history', async (t) => {

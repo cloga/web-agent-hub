@@ -68,7 +68,7 @@ const {
 } = require('../lib/superMasterReasoning');
 const { loadGithubReadinessBindings, mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('./hosts');
 const { VERIFIER_ROLE, verifiedPremergePr, resetHumanDecisionState } = require('../lib/superMasterVerifier');
-const { createWorkOrderInboxProjector, hasLiveWork, isFailedHistory, normalizeContextualOrder } = require('../lib/workOrderInbox');
+const { createWorkOrderInboxProjector, hasLiveWork, isFailedHistory, isInternalWorkOrder, normalizeContextualOrder } = require('../lib/workOrderInbox');
 const { isVisibleWorkOrderOwner, canAccessWorkOrder } = require('../lib/workOrderVisibility');
 const {
   FOLLOWUP_STATUSES,
@@ -1139,8 +1139,15 @@ async function handleListWorkOrders(request) {
   const store = getStore();
   const session = await store.getSession(sessionId);
   if (!session) return { status: 404, jsonBody: { error: 'Session not found' } };
-  if (!isWorkOrderOwnerSession(session)) {
+  const projectLead = session.sessionRole === PROJECT_COORDINATOR_ROLE;
+  if (!isWorkOrderOwnerSession(session) && !projectLead) {
     return { status: 400, jsonBody: { error: '仅群聊讨论室或 Super Master 会话支持派单工作台。' } };
+  }
+  if (projectLead) {
+    const member = authenticateMemberRequest(request);
+    if (!member || member.role !== 'owner' || session.memberId !== member.memberId) {
+      return { status: member ? 403 : 401, jsonBody: { error: 'Only the Project owner can read its work orders.' } };
+    }
   }
   const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
   const actor = await authenticateWorkOrderActor(request, store, session, {
@@ -1174,8 +1181,9 @@ async function handleListWorkOrders(request) {
   const legacyWorkOrderIds = legacyView ? new Set() : seenWorkOrderIds;
   const legacyExecSessionIds = legacyView ? new Set() : seenExecSessionIds;
   for (const [index, wo] of rawList.entries()) {
+    if (projectLead && (isInternalWorkOrder(wo) || (wo.createdBy?.memberId && wo.createdBy.memberId !== member.memberId))) continue;
     if (queueOnly && wo.status !== 'queued_blocked') continue;
-    const reconciled = status === 'all' && index >= 50
+    const reconciled = (projectLead && session.archivedAt) || (status === 'all' && index >= 50)
       ? wo
       : await reconcileWorkOrderLiveness(store, sessionId, wo, nowMs, { hostMap }).catch(() => wo);
     if (!reconciled) continue;

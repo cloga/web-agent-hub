@@ -27,6 +27,8 @@
     healthy: ['Execution ready', '可执行'], unhealthy: ['Execution unavailable', '暂不可执行'],
     unknownExecution: ['Execution unknown', '执行状态未知'],
     matchingHosts: ['Matching hosts', '匹配的宿主机'], otherHosts: ['Other hosts', '其他宿主机'], useHost: ['Set as preferred', '设为首选'],
+    switchHost: ['Switch chat host', '切换当前会话宿主'], compact: ['Compact context', '压缩上下文'],
+    rollover: ['Start a new phase', '开启新阶段'], chooseHost: ['Select a matching host first.', '请先选择匹配的宿主机。'],
     enterRepo: ['Enter a valid primary repository to find matching hosts.', '输入有效的主仓库地址以查找匹配的宿主机。'],
     noMatch: ['No host reports a workspace for this repository. Other hosts are listed in the picker.',
       '没有宿主机上报此仓库的工作区。下拉框仍会列出其他宿主机。'],
@@ -395,6 +397,42 @@
       content.append(row);
     }
     const line = status();
+    const activeLead = project && !project.archived && current.activeSession?.sessionId === project.coordinatorSessionId
+      && current.activeSession.projectId === project.projectId && !current.activeSession.archivedAt;
+    if (activeLead) {
+      const sessionId = project.coordinatorSessionId;
+      const leadActions = node('div', '', 'project-actions');
+      const run = async (action) => {
+        if (current.getActiveSessionId() !== sessionId || save.disabled) return;
+        save.disabled = true;
+        for (const control of leadActions.children) control.disabled = true;
+        line.textContent = label('loading');
+        try {
+          if (action === 'switchHost') {
+            const hostId = fields.defaultHostId.value;
+            if (!hostId) throw new Error(label('chooseHost'));
+            const data = await current.api(`${endpoint(project.projectId)}/coordinator`, {
+              method: 'POST', body: JSON.stringify({ hostId }),
+            });
+            rememberProject(current, data.project);
+            current.rememberSession(data.session);
+          } else {
+            await current.changePhase(action);
+          }
+          if (panel.isConnected) current.dialog.close();
+        } catch (error) {
+          line.dataset.state = 'error';
+          line.textContent = error.message;
+        } finally {
+          save.disabled = false;
+          for (const control of leadActions.children) control.disabled = false;
+        }
+      };
+      for (const action of ['switchHost', 'compact', 'rollover']) {
+        leadActions.append(button(action, () => void run(action), 'secondary'));
+      }
+      content.append(leadActions);
+    }
     const footer = node('footer', '', 'project-editor-footer');
     const actions = node('div', '', 'project-actions project-editor-actions');
     const save = button('save', null, 'primary');
@@ -436,6 +474,7 @@
           renderList(current);
         } else {
           rememberProject(current, data.project);
+          if (data.session) current.rememberSession(data.session);
           if (current.ledger?.projectId === project?.projectId) void refreshLedger(current);
         }
         if (!current.dialog.open || !panel.isConnected) return;
@@ -582,5 +621,8 @@
   for (const [key, open] of [['inbox', openLedger], ['memory', openMemory], ['settings', openEditor]]) {
     controls[key]?.addEventListener('click', () => { if (view?.active) open(view, view.active); });
   }
-  window.HubProjects = { section, reset, refreshLedger };
+  window.HubProjects = {
+    section, reset, refreshLedger,
+    remember(project) { if (view && project) rememberProject(view, project); },
+  };
 })();

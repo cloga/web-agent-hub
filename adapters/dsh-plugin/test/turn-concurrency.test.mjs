@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -64,10 +65,50 @@ function harness(t, adapterType, options = {}) {
     await Promise.all(promises);
     fs.rmSync(root, { recursive: true, force: true });
   });
-  return { bridge, calls, events, requests, gates, start, pubsub, warnings, steers };
+  return { bridge, calls, events, requests, gates, start, pubsub, warnings, steers, root };
 }
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: only a trusted Project Lead start mounts cached packs, without Chief tools`, async (t) => {
+    const calls = [];
+    const { root, start } = harness(t, adapterType, {
+      runner: { async runTurn(context) { calls.push(context); return { text: 'Ready' }; } },
+    });
+    const pack = { id: 'toolkit', repo: 'example-owner/toolkit', ref: 'main', enabled: true };
+    const base = path.join(root, '.hub-capabilities');
+    const checkout = path.join(base, pack.id);
+    fs.mkdirSync(checkout, { recursive: true });
+    fs.writeFileSync(path.join(checkout, 'AGENTS.md'), 'Use the toolkit for this fixture.');
+    const git = (...args) => execFileSync('git', args, { cwd: checkout, encoding: 'utf8' }).trim();
+    git('init', '--quiet');
+    git('add', 'AGENTS.md');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+      'commit', '--quiet', '-m', 'Seed capability cache');
+    const commit = git('rev-parse', '--verify', '--short', 'HEAD^{commit}');
+    const generation = 'fixture';
+    fs.mkdirSync(path.join(base, '@sync-complete'));
+    fs.writeFileSync(path.join(base, '@sync-complete', pack.id), generation);
+    fs.writeFileSync(path.join(base, 'toolkit.hub-sync-meta.json'),
+      JSON.stringify({ ...pack, generation, commit, syncedAtMs: Date.now() }));
+    const payload = {
+      sessionRole: 'project_coordinator', foregroundInteractive: true, executionMode: 'autopilot',
+      capabilityPacks: [pack], superMasterSystemPrompt: 'Not for Project Lead', localEditPolicy: 'orchestrate_only',
+      ...(adapterType === 'copilot-cli' ? { nativeContextEligible: true, nativeContextSessionId: 'native-lead' } : {}),
+    };
+    await start('trusted', '', payload, 'server', 'project-lead');
+    await start('untrusted', '', { ...payload, foregroundInteractive: undefined }, undefined, 'untrusted-project-lead');
+    const [trusted, untrusted] = calls;
+    assert.match(trusted.prompt, /<capability_packs_runtime_status>/);
+    assert.match(trusted.prompt, /\.hub-capabilities\/toolkit/);
+    assert.match(trusted.prompt, /已缓存/);
+    assert.equal(trusted.nativeContextSessionId, adapterType === 'copilot-cli' ? 'native-lead' : undefined);
+    assert.equal(trusted.executionMode, 'autopilot');
+    assert.equal(trusted.systemPrompt, undefined);
+    assert.ok(!trusted.hubTools.some((tool) => tool.name === 'dispatch_task'));
+    assert.doesNotMatch(untrusted.prompt, /capability_packs_runtime_status/);
+    assert.equal(untrusted.nativeContextSessionId, undefined);
+  });
+
   test(`${adapterType}: uncapped cross-session turns run concurrently and drain in session order`, async (t) => {
     const h = harness(t, adapterType, { maxQueuedTurns: 2 });
     const ids = Array.from({ length: 6 }, (_, index) => `session-${index + 1}`);

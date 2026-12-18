@@ -320,8 +320,12 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     });
     let project = { name: 'Platform', slug: 'platform', primaryRepo: 'acme/platform', additionalRepos: ['acme/docs'],
       projectId: 'proj_platform', defaultHostId: 'retired-host' };
-    let session, created, failHostRefresh = false;
-    let bindings = 0, scopedReads = 0, decisions = 0;
+    let session, archivedPhase, compactMessage, created, failHostRefresh = false;
+    let bindings = 0, scopedReads = 0, decisions = 0, chatLedgerReads = 0;
+    const phaseRequests = [];
+    const chief = { sessionId: 'chief', title: 'Chief', isSuperMaster: true, memberId: 'probe' };
+    const otherLead = { sessionId: 'other-lead', title: 'Other Lead', sessionRole: 'project_coordinator',
+      projectId: 'proj_other', memberId: 'probe' };
     const items = [];
     const git = { repo: 'acme/platform', remoteHost: 'github.com', pushHealth: 'ok', canCreatePr: true };
     const matchingHost = { hostId: 'host-0', displayName: 'Matching fixture host', online: true, managed: true,
@@ -361,6 +365,24 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       }
       if (pathname === '/api/projects/proj_platform/coordinator') {
         assert.equal(method, 'POST');
+        const body = route.request().postDataJSON();
+        if (body.hostId) {
+          session = { ...session, hostId: body.hostId, runnerEpoch: 2 };
+          return json({ project, sessionId: session.sessionId, session });
+        }
+        if (body.action) {
+          phaseRequests.push(body);
+          if (body.action === 'compact') {
+            session = { ...session, runnerEpoch: 3 };
+            compactMessage = { messageId: 'm_compact', role: 'system', seq: 1, content: '项目上下文已压缩',
+              compactMeta: { runnerEpoch: 3 } };
+            return json({ project, session, message: compactMessage }, 201);
+          }
+          archivedPhase = { ...session, archivedAt: new Date().toISOString(), previousSessionId: 'chief', nextSessionId: 'other-lead' };
+          session = { ...session, sessionId: 's_phase', previousSessionId: 's_coord', runnerEpoch: 1 };
+          project = { ...project, coordinatorSessionId: session.sessionId };
+          return json({ project, session, previousSession: archivedPhase }, 201);
+        }
         bindings++;
         session = { memberId: 'probe', sessionId: 's_coord', sessionRole: 'project_coordinator', kind: 'direct',
           projectId: project.projectId, title: project.name, hostId: 'host-0', workspaceId: 'repo', updatedAt: new Date().toISOString() };
@@ -396,9 +418,18 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
         return json({ item: items[0] });
       }
       if (pathname === '/api/sessions') return json({
-        sessions: session ? [session] : [], favorites: { memberId: 'probe', revision: 1, items: [] },
+        sessions: [session, archivedPhase, chief, otherLead].filter(Boolean), favorites: { memberId: 'probe', revision: 1, items: [] },
       });
-      if (pathname === '/api/sessions/s_coord/messages') return json({ session, messages: [] });
+      if (pathname === '/api/sessions/s_coord/messages') return json({
+        session: archivedPhase || session, messages: compactMessage ? [compactMessage] : [],
+      });
+      if (pathname === '/api/sessions/s_phase/messages') return json({ session, messages: [{
+        messageId: 'm_phase', role: 'system', seq: 1, content: '项目已开启新阶段', resetMeta: { previousSessionId: 's_coord' },
+      }] });
+      if (/^\/api\/sessions\/s_(coord|phase)\/work-orders$/.test(pathname)) {
+        chatLedgerReads++;
+        return json({ workOrders: [] });
+      }
       if (pathname.endsWith('/queue')) return json({ queue: { items: [] } });
       return json({});
     });
@@ -577,6 +608,33 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await dialog.waitFor({ state: 'hidden' });
     assert.equal(project.defaultHostId, 'host-0');
     assert.equal(await page.evaluate(() => window.uxFixture.state.activeSessionId), 's_coord');
+    assert.ok(chatLedgerReads > 0);
+    hosts.push({ ...matchingHost, hostId: 'host-next', displayName: 'Second matching host' });
+    await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
+    await preferred.locator('option[value="host-next"]').waitFor({ state: 'attached' });
+    await preferred.selectOption('host-next');
+    await dialog.getByRole('button', { name: '切换当前会话宿主', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(session.hostId, 'host-next');
+    assert.equal(project.defaultHostId, 'host-0', 'a chat-only switch does not overwrite the preferred host');
+    await page.getByRole('button', { name: '项目设置与宿主机', exact: true }).click();
+    await dialog.getByRole('button', { name: '压缩上下文', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    const inlineRollover = page.getByRole('button', { name: '开启新阶段', exact: true });
+    await inlineRollover.waitFor();
+    await capture('compact');
+    await inlineRollover.click();
+    const previous = page.getByRole('button', { name: '回看上一阶段', exact: true });
+    await previous.click();
+    const archive = page.locator('#sm-archived-phase');
+    await archive.waitFor();
+    assert.equal(await page.locator('#composer-wrap').isVisible(), false);
+    assert.equal(await archive.getByRole('button', { name: '上一阶段', exact: true }).count(), 0);
+    assert.equal(await archive.getByRole('button', { name: '下一阶段', exact: true }).count(), 0);
+    await capture('archived-phase');
+    await archive.getByRole('button', { name: '返回当前会话' }).click();
+    await previous.waitFor();
+    assert.deepEqual(phaseRequests, [{ action: 'compact', fromSessionId: 's_coord' }, { action: 'rollover', fromSessionId: 's_coord' }]);
     assert.deepEqual(expectedErrors, width === 360 ? [503] : []);
     assert.deepEqual(errors, []);
     assert.deepEqual(site.unexpected, []);
