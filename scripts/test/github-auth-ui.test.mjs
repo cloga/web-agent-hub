@@ -170,13 +170,13 @@ test('one auth card per machine, legacy card fallback, and advisory OAuth warnin
   await Promise.all([360, 390, 1280].map(async (width) => {
     const f = await fixture(width, PROFILE_ID, true), { page } = f;
     try {
-      const pause = await page.evaluate(() => Date.now() + 100);
-      await page.clock.pauseAt(pause);
+      const now = Date.now();
+      await page.clock.setFixedTime(now);
       const clientId = 'Iv1.exampleApp', machineGroupId = `mg_${'4'.repeat(32)}`;
       const group = { machineGroupId, hosts: [{ hostId: 'host-0' }, { hostId: 'host-1' }],
         representativeHostId: 'host-0', loginHostId: 'host-1', profiles: [{ profileId: PROFILE_ID, status: 'partial_mismatch' }] };
-      const prior = new Date(pause - 60000).toISOString();
-      const latest = new Date(pause - 20000).toISOString();
+      const prior = new Date(now - 60000).toISOString();
+      const latest = new Date(now - 20000).toISOString();
       f.setOauthClientId(clientId);
       f.setProfile({ status: 'authenticated', login: LOGIN, tokenFingerprint: 'abc123ab' }, 'host-1');
       f.setMachineConfig({ machineGroups: [group], oauthSlotSummary: { limit: 10, unknownMachineCount: 1, clients: [{
@@ -206,7 +206,7 @@ test('one auth card per machine, legacy card fallback, and advisory OAuth warnin
       await add.click();
       assert.equal(await warning.count(), 0, 'exactly 60 seconds is outside the warning condition');
       await dialog.getByRole('button', { name: '关闭' }).click();
-      await page.clock.runFor(1);
+      await page.clock.setFixedTime(now + 1);
       await add.click();
       await warning.waitFor();
       await dialog.getByLabel('账号 profile').fill(PROFILE_ID);
