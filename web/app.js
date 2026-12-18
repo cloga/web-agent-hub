@@ -11608,6 +11608,12 @@
       }
       const bubble = document.createElement('div');
       bubble.className = isUser ? 'msg-bubble' : 'msg-bubble md-body';
+      if (isUser && m.localEditOverride === 'turn_once') {
+        const badge = document.createElement('span');
+        badge.className = 'msg-sender-badge';
+        badge.textContent = window.SidebarI18n.getLanguage() === 'en' ? 'Local execution allowed this turn' : '本轮已允许本机执行';
+        row.appendChild(badge);
+      }
       if (isUser) {
         renderUserMessageContent(bubble, m.content || '');
       } else {
@@ -18326,6 +18332,7 @@
     executionModeOverride = '',
     replyTo = null,
     retrySteerBody = null,
+    allowLocalEditOnce = false,
   }) {
     if (state.sendingTurn) return;
     state.sendingTurn = true;
@@ -18379,6 +18386,7 @@
         model: composerModelOverride(activeForTurn) || undefined,
         executionMode: executionModeOverride || state.executionMode || state.defaultExecutionMode || 'autopilot',
         deliveryMode,
+        ...(allowLocalEditOnce ? { allowLocalEditOnce: true } : {}),
         ...(turnReasoningOverride?.effort ? { reasoningEffort: turnReasoningOverride.effort } : {}),
       };
       if (retrySteerBody || (deliveryMode === 'steer' && (canManageProjectLead(activeForTurn) || (activeForTurn?.isSuperMaster
@@ -18626,6 +18634,7 @@
       return;
     }
     if (!raw.trim() && !attachments.length) return;
+    const allowLocalEditOnce = window.HubProjects?.takeLocalEditOverride(sessionId);
     try {
       await serverQueue.append(sessionId, {
         prompt: raw.trim(), attachments,
@@ -18635,6 +18644,7 @@
         pageContext: snapshotPageContext(),
         model: composerModelOverride(activeSession) || null,
         executionMode: state.executionMode || state.defaultExecutionMode || 'autopilot',
+        ...(allowLocalEditOnce ? { allowLocalEditOnce: true } : {}),
         ...(turnReasoningOverride?.effort ? { reasoningEffort: turnReasoningOverride.effort } : {}),
       });
       if (turnReasoningOverride?.effort) clearComposerReasoningOverride(sessionId, turnReasoningOverride);
@@ -18674,7 +18684,8 @@
     const draft = consumeComposerDraft();
     if (!draft) return;
 
-    await dispatchTurn({ ...draft, deliveryMode: retrySteerBody ? 'steer' : deliveryMode, retrySteerBody });
+    const allowLocalEditOnce = window.HubProjects?.takeLocalEditOverride(session?.sessionId);
+    await dispatchTurn({ ...draft, deliveryMode: retrySteerBody ? 'steer' : deliveryMode, retrySteerBody, allowLocalEditOnce });
   }
 
   els.composerForm.addEventListener('submit', async (e) => {

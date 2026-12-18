@@ -7,8 +7,8 @@ const { normalizeBundleSha, hostBundleSha, bundleShaMatches } = require('./adapt
 const { compareSemver } = require('./deliveryGoalGate');
 
 const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
-  dsh: '0.2.120',
-  'copilot-cli': '0.2.128',
+  dsh: '0.2.121',
+  'copilot-cli': '0.2.129',
 });
 
 function recommendedAdapterRelease(adapterType, env) {

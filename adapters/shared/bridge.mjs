@@ -18,7 +18,10 @@ import {
   isToolAllowedUnderLocalEditPolicy,
   isSuperMasterRestrictedLocalEditPolicy,
   isPermissionAllowedUnderLocalEditPolicy,
+  needsSeparateProjectLeadTurn,
   resolveMemberWorkspace,
+  resolveTurnExecutionMode,
+  resolveTurnLocalEditPolicy,
   validateRequestedWorkspacePath,
 } from './policy.mjs';
 import {
@@ -181,7 +184,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.120',
+    version = '0.2.121',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -1089,6 +1092,7 @@ export class WebAgentHubBridge {
 
   async _trySteerRunningTurn(env, queueKey, running, nativeSteer) {
     const { sessionId, turnId, payload = {} } = env;
+    if (needsSeparateProjectLeadTurn(payload, running, env[TRUSTED_INTERACTIVE_START])) return false;
     const controller = nativeSteer ? new AbortController() : null;
     if (controller) {
       // Keep ambiguous SDK delivery visible to heartbeat recovery until it resolves.
@@ -2141,7 +2145,8 @@ export class WebAgentHubBridge {
       if (running) {
         // Neither runner guarantees same-turn delivery for these prompts.
         const nativeSteer = nativeSuperMasterSteer(running);
-        if (deliveryMode === 'steer' && (!isInteractiveSuperMaster(env.payload) || nativeSteer)) {
+        if (deliveryMode === 'steer' && !needsSeparateProjectLeadTurn(env.payload, running, env[TRUSTED_INTERACTIVE_START])
+          && (!isInteractiveSuperMaster(env.payload) || nativeSteer)) {
           const steered = await this._trySteerRunningTurn(env, queueKey, running, nativeSteer);
           if (!steered && !this.stopped) await this._queueSteeredTurn(env, { interrupt: !nativeSteer });
           if (nativeSteer) {
@@ -3010,17 +3015,14 @@ export class WebAgentHubBridge {
     const participantId = payload.participantId ? String(payload.participantId).trim().slice(0, 80) : '';
     const runnerSessionId = resolveTurnQueueKey(sessionId, participantId);
     const member = payload.member || { memberId: 'family', role: 'family', workspaceKey: 'family' };
-    const rawExecMode = String(payload.executionMode || (payload.autoApprove ? 'autopilot' : 'hitl')).toLowerCase();
-    const baseExecMode = ['autopilot', 'hitl', 'readonly', 'no_tools'].includes(rawExecMode) ? rawExecMode : 'hitl';
     const isSuperMasterTurn = Boolean(payload.isSuperMaster);
     const isProjectLeadTurn = payload.sessionRole === 'project_coordinator' && !isSuperMasterTurn
       && env[TRUSTED_INTERACTIVE_START] === true;
     const directChat = !isSuperMasterTurn && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId;
     const copilotDirectChat = directChat && this.adapterType === 'copilot-cli';
-    const localEditPolicy = isSuperMasterTurn || isProjectLeadTurn ? String(payload.localEditPolicy || '').trim().toLowerCase() : '';
-    // Peer messages can never authorize autopilot. Restricted Super Master turns stay read-only.
-    const executionMode = payload.isPeerMessage ? (baseExecMode === 'readonly' ? 'readonly' : 'hitl')
-      : baseExecMode !== 'no_tools' && isSuperMasterRestrictedLocalEditPolicy(localEditPolicy) ? 'readonly' : baseExecMode;
+    const localEditPolicy = resolveTurnLocalEditPolicy(payload, env[TRUSTED_INTERACTIVE_START] === true);
+    if (payload.sessionRole === 'project_coordinator' && !isSuperMasterTurn) activeState.projectLeadLocalEditPolicy = localEditPolicy;
+    const executionMode = resolveTurnExecutionMode(payload, localEditPolicy);
     const watchBatchReport = isSuperMasterTurn && payload.watchBatchReport === true && executionMode === 'no_tools';
     const preflightInput = { executionMode, taskType: String(payload.taskType || '').trim().toLowerCase(), workOrderId: payload.workOrderId };
     const requiresPreflight = needsTurnPreflight(preflightInput);

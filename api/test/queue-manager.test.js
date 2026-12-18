@@ -129,6 +129,7 @@ test('real queue snapshots can only advance the matching Super Master runner', (
 test('real enqueue helper retains composer on failure and never clears another session draft', async () => {
   let fail = true;
   let consume = 0;
+  let localEditOnce = true;
   const state = {
     activeSessionId: 'a', pendingAttachments: [{ attachmentId: 'image' }],
     pendingReplyTo: { messageId: 'quote', role: 'assistant', senderName: 'Alex', snippet: 'The conclusion' },
@@ -142,6 +143,12 @@ test('real enqueue helper retains composer on failure and never clears another s
   const context = actualFunctions(['composerModelOverride', 'getComposerReasoningOverride', 'clearComposerReasoningOverride', 'enqueueComposerDraft'], {
     state, els, getActiveSession: () => session, isReadonlyWatchSession: () => false,
     canEditComposerReasoning: () => true, composerReasoningOverrides, renderSuperMasterReasoningPicker() {},
+    window: { HubProjects: { takeLocalEditOverride(sessionId) {
+      assert.equal(sessionId, 'a');
+      const selected = localEditOnce;
+      localEditOnce = false;
+      return selected;
+    } } },
     snapshotPageContext: () => ({ path: '/at-enqueue' }),
     alert() {}, consumeComposerDraft() { consume++; },
     serverQueue: { async append(sessionId, body) {
@@ -152,6 +159,8 @@ test('real enqueue helper retains composer on failure and never clears another s
     } },
   });
   await context.enqueueComposerDraft();
+  assert.equal(sent[0].body.allowLocalEditOnce, true);
+  assert.equal(localEditOnce, false);
   assert.equal(els.promptInput.value, 'draft');
   assert.equal(state.pendingAttachments.length, 1);
   assert.equal(composerReasoningOverrides.get('a'), once);
@@ -159,6 +168,7 @@ test('real enqueue helper retains composer on failure and never clears another s
   fail = false;
   await context.enqueueComposerDraft();
   assert.equal(sent[1].sessionId, 'a');
+  assert.equal(Object.hasOwn(sent[1].body, 'allowLocalEditOnce'), false);
   assert.deepEqual({ ...sent[1].body.replyTo }, {
     messageId: 'quote', role: 'assistant', senderName: 'Alex', excerpt: 'The conclusion',
   });

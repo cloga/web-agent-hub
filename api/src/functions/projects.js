@@ -16,7 +16,7 @@ const { compactProjectLead, ensureProjectLeadHost, projectLeadConflict, rollover
 const { loadGithubReadinessBindings, mergeAgentWithHeartbeat } = require('./hosts');
 const {
   activeCoordinatorProject, applyProjectInput, authenticateProjectCoordinator, buildProjectDirectory, buildProjectOverview,
-  chooseProjectHost, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator, matchesProjectPhase,
+  chooseProjectHost, getProjectLeadLocalEditPolicy, isProjectSessionBusy, isProjectWorkOrder, matchesCoordinator, matchesProjectPhase,
   matchingProjectWorkspaces, normalizeRepo, optionalResourceId, projectError, projectMatchingHosts,
   validateFields, validateProjectId,
 } = require('../lib/projects');
@@ -83,8 +83,11 @@ const handleProjectDirectory = ownerRoute(async (request, store, member, boundPr
   return actor;
 });
 
-async function getProject(request, store, member) {
+async function getProject(request, store, member, { localEditUpdate = false } = {}) {
   const project = await store.getProject(member.memberId, validateProjectId(request.params?.projectId));
+  if (!project && localEditUpdate) {
+    throw projectError(403, 'PROJECT_LOCAL_EDIT_FORBIDDEN', 'Only the Project Owner can change its local edit policy.');
+  }
   if (!project) throw projectError(404, 'PROJECT_NOT_FOUND', 'Project not found.');
   return project;
 }
@@ -126,21 +129,26 @@ async function overview(store, project) {
 }
 
 const handleProjects = ownerRoute(async (request, store, member) => {
-  if (request.method === 'GET') return reply(200, { projects: await store.listProjects(member.memberId) });
+  if (request.method === 'GET') return reply(200, { projects: (await store.listProjects(member.memberId)).map(projectSettings) });
   const project = applyProjectInput(await readJson(request), {
     ownerMemberId: member.memberId, projectId: `proj_${randomUUID()}`, nowMs: Date.now(),
   });
   return reply(201, { project: await store.saveProject(member.memberId, project, { expected: null }) });
 });
 
+function projectSettings(project) {
+  return { ...project, leadLocalEditPolicy: getProjectLeadLocalEditPolicy(project) };
+}
+
 const handleProject = ownerRoute(async (request, store, member) => {
-  const existing = await getProject(request, store, member);
-  if (request.method === 'GET') return reply(200, await overview(store, existing));
+  const input = request.method === 'PATCH' ? await readJson(request) : null;
+  const existing = await getProject(request, store, member, { localEditUpdate: input != null && Object.hasOwn(input, 'leadLocalEditPolicy') });
+  if (request.method === 'GET') return reply(200, await overview(store, projectSettings(existing)));
   if (request.method === 'DELETE') {
     await store.deleteProject(member.memberId, existing.projectId, { expected: existing });
     return reply(200, { deleted: true, projectId: existing.projectId });
   }
-  const project = applyProjectInput(await readJson(request), {
+  const project = applyProjectInput(input, {
     ownerMemberId: member.memberId, projectId: existing.projectId, existing, nowMs: Date.now(),
   });
   if (!project.archived && !existing.archived && project.defaultHostId && project.defaultHostId !== existing.defaultHostId
