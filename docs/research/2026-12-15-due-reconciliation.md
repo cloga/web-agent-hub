@@ -85,15 +85,21 @@ Each room sweep now runs in two ordered phases while preserving single-pass stor
 
 The heartbeat's ordinary 4.5-second scan cannot satisfy the verifier's minimum 8 seconds of remaining
 time (half for GitHub reads, half for persistence and dispatch). The scan records bounded due base-review
-references in its existing durable cursor. A later heartbeat can run one referenced retry in parallel
-with the ordinary scan, under the same sweep lease, with a cutoff nine seconds from request entry.
-The retry rereads the order and fences the claim by generation and retry marker. Stale references
-are discarded; a real human decision or approval still prevents dispatch. The ordinary scan and
-pending-turn count retain their own deadlines.
+references in its existing durable cursor and advertises a boolean hint only after saving. Both
+adapters use the same host-authenticated `POST /api/hosts/verification-base-retry` for the hint, with
+a 30-second client timeout and a 25-second API cutoff. One retry consumes the same cross-instance
+sweep lease without advancing the scan throttle. The endpoint accepts no work-order or destination
+selection, rereads the order, and fences the claim by generation and retry marker. Stale references
+are discarded; a real human decision or approval still prevents dispatch. The heartbeat never waits
+for this request. Older adapters ignore the hint until the shared bridge update lands; timer-capable
+deployments continue to run inline retries on the normal timer.
 
 The [Kubernetes controller loop](https://kubernetes.io/docs/concepts/architecture/controller/) and
 [Azure Scheduler Agent Supervisor](https://learn.microsoft.com/en-us/azure/architecture/patterns/scheduler-agent-supervisor)
-were rechecked on 2026-12-18. Recheck if the heartbeat timeout, verifier read floor, or shared lease changes.
+were rechecked on 2026-12-18. [Managed SWA](https://learn.microsoft.com/en-us/azure/static-web-apps/apis-overview)
+allows HTTP requests of up to 45 seconds; [Functions reliability guidance](https://learn.microsoft.com/en-us/azure/azure-functions/performance-reliability#make-sure-background-tasks-complete)
+rules out dispatch relying on post-response background work. Recheck if any request cutoff, verifier
+read floor, or shared lease changes.
 
 ## Verification
 

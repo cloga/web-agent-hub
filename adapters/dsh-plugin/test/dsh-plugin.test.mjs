@@ -2864,6 +2864,40 @@ test('shared heartbeat includes work-order slots that are still settling on both
   }
 });
 
+test('shared heartbeat does not await or overlap the hinted verification retry request on either adapter', async (t) => {
+  for (const adapterType of ['dsh', 'copilot-cli']) await t.test(adapterType, async (t) => {
+    let advertised = false;
+    let calls = 0;
+    let finish;
+    const gate = new Promise((resolve) => { finish = resolve; });
+    t.after(finish);
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example', hostId: 'test', hostToken: 'test-token', adapterType,
+      fetchImpl: async (url, opts) => {
+        if (url.endsWith('/api/hosts/heartbeat')) {
+          return { ok: true, json: async () => ({ verificationBaseRetryPending: advertised }) };
+        }
+        assert.ok(url.endsWith('/api/hosts/verification-base-retry'));
+        assert.equal(opts.method, 'POST');
+        calls += 1;
+        await gate;
+        return { ok: true, status: 204 };
+      },
+    });
+    t.after(() => bridge.stop());
+    await bridge.sendHeartbeat();
+    assert.equal(calls, 0);
+    advertised = true;
+    await bridge.sendHeartbeat();
+    await bridge.sendHeartbeat();
+    assert.equal(calls, 1, 'one maintenance request must be in flight without blocking heartbeats');
+    finish();
+    await new Promise((resolve) => setImmediate(resolve));
+    await bridge.sendHeartbeat();
+    assert.equal(calls, 2, 'a later hint can resume work');
+  });
+});
+
 test('shared heartbeats separate SSH Git push and GitHub PR readiness on both adapters', async () => {
   const payloads = [];
   for (const adapterType of ['dsh', 'copilot-cli']) {

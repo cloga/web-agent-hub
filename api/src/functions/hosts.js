@@ -42,7 +42,7 @@ const HEARTBEAT_CADENCE_RETRY_MS = 30_000;
 const HEARTBEAT_MAINTENANCE_CUTOFF_MS = 5_000;
 const HEARTBEAT_PENDING_CUTOFF_MS = 8_000;
 const HEARTBEAT_SWEEP_MAX_MS = 4_500;
-const HEARTBEAT_BASE_RETRY_CUTOFF_MS = 9_000;
+const VERIFICATION_BASE_RETRY_REQUEST_MS = 25_000;
 const HEARTBEAT_MAINTENANCE_MIN_MS = 500;
 const HEARTBEAT_PATROL_RETRY_MS = 30_000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -641,7 +641,7 @@ async function handleHostHeartbeat(request) {
   const hasCadenceInFlight = hbState.cadenceInFlight.has(hostId);
   const sweep = !hasCadenceInFlight && deadlineAtMs - sweepStartedAt >= HEARTBEAT_MAINTENANCE_MIN_MS
     ? require('./sessions').runRoomBatchSweepTick(store, sweepStartedAt, {
-      deadlineAtMs, baseRetryDeadlineAtMs: requestStartedAtMs + HEARTBEAT_BASE_RETRY_CUTOFF_MS,
+      deadlineAtMs, deferBaseRetries: true,
     }).catch((error) => {
       console.error('[hosts.heartbeat] Room batch sweep degraded; heartbeat continues.', error.message);
     })
@@ -678,9 +678,7 @@ async function handleHostHeartbeat(request) {
       console.error('[hosts.heartbeat] Queue recovery degraded; heartbeat continues.', hostAuth.hostId, error.message);
     }
   }
-  // If a base retry is still running, count pending turns within their own response budget.
-  await runWithTimeout(sweep, Math.max(1, maintenanceDeadlineAt + 1_000 - Date.now()), 'room sweep wait')
-    .catch((error) => { if (error.code !== 'TIMEOUT') throw error; });
+  const sweepResult = await sweep;
   const pending = typeof store.listPendingTurns === 'function'
     ? store.listPendingTurns(hostAuth.hostId, {
       limit: 50, metadataOnly: true, deadlineMs: requestStartedAtMs + HEARTBEAT_PENDING_CUTOFF_MS,
@@ -689,15 +687,32 @@ async function handleHostHeartbeat(request) {
       return [];
     })
     : [];
-  const [pendingTurns] = await Promise.all([pending, sweep, ...patrols]);
+  const [pendingTurns] = await Promise.all([pending, ...patrols]);
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
       ok: true, host: record, pendingTurnCount: pendingTurns.length,
+      ...(sweepResult?.verificationBaseRetryPending ? { verificationBaseRetryPending: true } : {}),
       ...(automationFailure ? { automation: automationFailure } : {}),
     },
   };
+}
+
+async function handleHostVerificationBaseRetry(request) {
+  const deadlineAtMs = Date.now() + VERIFICATION_BASE_RETRY_REQUEST_MS;
+  const store = getStore();
+  const headers = { 'Cache-Control': 'no-store' };
+  try {
+    const hostAuth = await withRoomSweepDeadline(deadlineAtMs - 1_000, () => authenticateHostRequestAsync(request, store));
+    if (!hostAuth) return { status: 401, headers, jsonBody: { error: 'Invalid host token.' } };
+    // The host only nudges a server-owned cursor; it cannot choose the work order or runner.
+    await require('./sessions').runRememberedVerificationBaseRetry(store, Date.now(), deadlineAtMs);
+    return { status: 204, headers };
+  } catch (error) {
+    console.warn('[hosts.verification-base-retry] Retry deferred:', error.name);
+    return { status: 503, headers, jsonBody: { code: 'VERIFICATION_BASE_RETRY_DEFERRED' } };
+  }
 }
 
 async function handleListPendingTurns(request) {
@@ -970,6 +985,13 @@ app.http('hostsHeartbeat', {
   handler: handleHostHeartbeat,
 });
 
+app.http('hostsVerificationBaseRetry', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'hosts/verification-base-retry',
+  handler: handleHostVerificationBaseRetry,
+});
+
 app.http('adminListAgents', {
   methods: ['GET'],
   authLevel: 'anonymous',
@@ -1189,6 +1211,7 @@ module.exports = {
   sanitizeScheduledTasks,
   handleListHosts,
   handleHostHeartbeat,
+  handleHostVerificationBaseRetry,
   handleListPendingTurns,
   handleAckPendingTurn,
   handleTriggerHostUpdate,

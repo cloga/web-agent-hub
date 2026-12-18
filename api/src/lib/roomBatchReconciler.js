@@ -1899,7 +1899,7 @@ function createRoomBatchReconciler({
     };
   }
 
-  async function runRoomBatchSweepTick(store = getStore(), nowMs = Date.now(), { deadlineAtMs, baseRetryDeadlineAtMs } = {}) {
+  async function runRoomBatchSweepTick(store = getStore(), nowMs = Date.now(), { deadlineAtMs, deferBaseRetries = false } = {}) {
     const previous = roomSweepState.get(store);
     if (previous?.running || previous?.nextAt > nowMs) return;
     const leaseUntil = nowMs + ROOM_SWEEP_LEASE_MS;
@@ -1914,16 +1914,7 @@ function createRoomBatchReconciler({
       let cursor = claim.cursor ? roomCursor : null;
       let watchBatchAfter = priorWatchBatchAfter || '';
       state.nextAt = nowMs + ROOM_SWEEP_INTERVAL_MS;
-      const deferredBaseRetries = Number.isFinite(baseRetryDeadlineAtMs) ? baseRetries : undefined;
-      const retryDeadline = Math.min(baseRetryDeadlineAtMs ?? 0, leaseUntil - ROOM_SWEEP_CHECKPOINT_MS);
-      // The verifier reserves half its scope for writes and requires at least 4s for GitHub reads.
-      const ref = retryDeadline - Date.now() >= 8_000 ? deferredBaseRetries?.[0] : null;
-      const retry = ref && withRoomSweepDeadline(retryDeadline, () =>
-        dispatchRememberedVerificationBaseRetry(store, ref, nowMs, triggerSuperMasterWorkOrderVerification))
-        .catch((error) => {
-          console.warn('[room.reconciler] Base retry deferred.', redact(ref.workOrderId, 100), redact(error.message, 240));
-          return false;
-        });
+      let saved;
       try {
         if (typeof store.listActiveWatchBatchSessions === 'function') {
           const watchDeadline = Math.min(scanDeadline, Date.now() + 1200);
@@ -1936,25 +1927,41 @@ function createRoomBatchReconciler({
           }
         }
         const sweep = await reconcileAllExpiredRoomBatches(store, nowMs, {
-          deadlineAtMs: scanDeadline, cursor, deferredBaseRetries,
+          deadlineAtMs: scanDeadline, cursor, deferredBaseRetries: deferBaseRetries ? baseRetries : undefined,
         });
         cursor = sweep.cursor;
         if (sweep.interrupted) state.nextAt = Date.now();
       } finally {
-        if (ref) {
-          const settled = await retry;
-          baseRetries.shift();
-          if (!settled) baseRetries.push(ref);
-        }
         if (baseRetries.length) cursor = { ...cursor, baseRetries };
-        const checkpointDeadline = Math.min(leaseUntil,
-          Math.max(scanDeadline + ROOM_SWEEP_CHECKPOINT_MS, ref ? retryDeadline + 500 : 0));
-        const saved = await withRoomSweepDeadline(checkpointDeadline,
+        const checkpointDeadline = Math.min(leaseUntil, scanDeadline + ROOM_SWEEP_CHECKPOINT_MS);
+        saved = await withRoomSweepDeadline(checkpointDeadline,
           () => store.finishRoomBatchSweep(leaseUntil, state.nextAt, watchBatchAfter ? { ...cursor, watchBatchAfter } : cursor));
         if (!saved) console.warn('[room.reconciler] Sweep lease lost before saving checkpoint.');
       }
+      return { verificationBaseRetryPending: saved && baseRetries.length > 0 };
     } finally {
       state.running = false;
+    }
+  }
+
+  async function runRememberedVerificationBaseRetry(store, nowMs, deadlineAtMs) {
+    const leaseUntil = nowMs + ROOM_SWEEP_LEASE_MS;
+    const workDeadline = Math.min(deadlineAtMs, leaseUntil) - ROOM_SWEEP_CHECKPOINT_MS;
+    if (Date.now() >= workDeadline) return;
+    const claim = await withRoomSweepDeadline(workDeadline, () =>
+      store.claimRoomBatchSweep(nowMs, leaseUntil, { baseRetryOnly: true }));
+    if (!claim) return;
+    const { baseRetries: [ref, ...remaining], ...cursor } = claim.cursor;
+    let settled = false;
+    try {
+      settled = await withRoomSweepDeadline(workDeadline, () =>
+        dispatchRememberedVerificationBaseRetry(store, ref, nowMs, triggerSuperMasterWorkOrderVerification));
+    } finally {
+      if (!settled) remaining.push(ref);
+      if (remaining.length) cursor.baseRetries = remaining;
+      const saved = await withRoomSweepDeadline(Math.min(deadlineAtMs, leaseUntil), () =>
+        store.finishRoomBatchSweep(leaseUntil, claim.nextScanAt, cursor));
+      if (!saved) throw new Error('Verification base retry lost its sweep lease before saving.');
     }
   }
 
@@ -1967,6 +1974,7 @@ function createRoomBatchReconciler({
     reconcileRoomBatchTimeout,
     reconcileAllExpiredRoomBatches,
     runRoomBatchSweepTick,
+    runRememberedVerificationBaseRetry,
   };
 }
 

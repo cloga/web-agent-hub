@@ -225,6 +225,7 @@ const {
   reconcileRoomBatchTimeout,
   reconcileAllExpiredRoomBatches,
   runRoomBatchSweepTick,
+  runRememberedVerificationBaseRetry,
 } = createRoomBatchReconciler({
   getStore,
   sendToGroup,
@@ -3623,6 +3624,7 @@ module.exports = {
   repairSuperMasterFinding,
   runSuperMasterAutomationTick,
   runRoomBatchSweepTick,
+  runRememberedVerificationBaseRetry,
   handleAppendWorkOrder,
   appendHumanDecisionRework,
   handleStopWorkOrder,

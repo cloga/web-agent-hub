@@ -15,14 +15,14 @@ Module._load = function loadWithAzureStub(request) {
   if (request === '@azure/functions') return { app: { http() {} } };
   return originalLoad.apply(this, arguments);
 };
-let storeModule, auth, verifier, sessions, superMaster, handleHostHeartbeat, handleListPendingTurns, sessionQueue;
+let storeModule, auth, verifier, sessions, superMaster, handleHostHeartbeat, handleListPendingTurns, handleHostVerificationBaseRetry, sessionQueue;
 try {
   storeModule = require('../src/lib/store');
   auth = require('../src/lib/auth');
   verifier = require('../src/lib/superMasterVerifier');
   sessions = require('../src/functions/sessions');
   superMaster = require('../src/functions/superMaster');
-  ({ handleHostHeartbeat, handleListPendingTurns } = require('../src/functions/hosts'));
+  ({ handleHostHeartbeat, handleListPendingTurns, handleHostVerificationBaseRetry } = require('../src/functions/hosts'));
   sessionQueue = require('../src/functions/sessionQueue');
 } finally {
   Module._load = originalLoad;
@@ -6111,7 +6111,7 @@ test('room sweep re-dispatches a due base retry from an archived phase with a st
   assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).verificationRunAttempt, 2);
 });
 
-test('Managed SWA heartbeats start a due full base retry within two sweeps without replay', async (t) => {
+test('Managed SWA keeps heartbeat fast and starts a due base retry despite slow storage preflight', async (t) => {
   const f = await fixture(t);
   const nowMs = Date.now();
   t.mock.timers.enable({ apis: ['Date'], now: nowMs });
@@ -6125,27 +6125,66 @@ test('Managed SWA heartbeats start a due full base retry within two sweeps witho
     ...f.workOrder, workOrderId: 'wo_later_human_block',
     verificationBaseRetry: { notBefore: nowMs + 1, forceFull: true },
   });
+  const hostRequest = (hostId) => request({
+    headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': hostId },
+  });
   const heartbeat = async (hostId) => {
-    const result = await handleHostHeartbeat(request({
-      headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': hostId },
-    }));
+    const entered = Date.now();
+    const result = await handleHostHeartbeat(hostRequest(hostId));
     assert.equal(result.status, 200);
+    assert.ok(Date.now() - entered < 9_000, 'heartbeat response must retain margin from the adapter timeout');
+    return result.jsonBody;
   };
+  const loadWorkOrder = f.store.getWorkOrder.bind(f.store);
+  let retryPreflight = false;
+  t.mock.method(f.store, 'getWorkOrder', async (...args) => {
+    if (retryPreflight && args[1] === workOrderId) t.mock.timers.setTime(Date.now() + 1_100);
+    return loadWorkOrder(...args);
+  });
+  const finish = f.store.finishRoomBatchSweep.bind(f.store);
+  t.mock.method(f.store, 'finishRoomBatchSweep', async (...args) => {
+    const { roomSweepRemainingMs } = require('../src/lib/roomSweepDeadline');
+    if (!retryPreflight) assert.ok(roomSweepRemainingMs() <= 6_000, 'heartbeat checkpoint must not take the retry budget');
+    return finish(...args);
+  });
   t.mock.timers.setTime(nowMs + 1);
-  await heartbeat('worker');
+  assert.equal((await heartbeat('worker')).verificationBaseRetryPending, true);
+  assert.equal((await loadWorkOrder(roomId, workOrderId)).verificationStatus, 'pending_verification');
   await f.store.mutateWorkOrder(roomId, gated.workOrderId, () => ({
     patch: { humanDecisions: [{ status: 'pending' }] },
   }));
   t.mock.timers.setTime(nowMs + 60_001);
-  await Promise.all([heartbeat('worker'), heartbeat('reviewer')]);
-  const order = await f.store.getWorkOrder(roomId, workOrderId);
+  assert.equal((await heartbeat('worker')).verificationBaseRetryPending, true);
+  assert.equal((await loadWorkOrder(roomId, workOrderId)).verificationStatus, 'pending_verification',
+    'a heartbeat does not execute even a previously checkpointed retry');
+  assert.equal((await handleHostVerificationBaseRetry(request())).status, 401);
+  const { promise: reading, resolve: readStarted } = Promise.withResolvers();
+  const { promise: release, resolve: finishRead } = Promise.withResolvers();
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (new URL(url).hostname === 'api.github.com') {
+      readStarted();
+      await release;
+    }
+    return fetch(url, options);
+  });
+  retryPreflight = true;
+  const retry = handleHostVerificationBaseRetry(hostRequest('worker'));
+  try {
+    assert.equal(await Promise.race([reading.then(() => 'reading'), retry.then(() => 'returned')]), 'reading');
+    await heartbeat('reviewer');
+    assert.equal((await handleHostVerificationBaseRetry(hostRequest('reviewer'))).status, 204);
+  } finally {
+    finishRead();
+  }
+  assert.equal((await retry).status, 204);
+  const order = await loadWorkOrder(roomId, workOrderId);
   assert.equal(order.verificationStatus, 'verifying');
   assert.equal(order.verificationRunAttempt, 1);
   const [packet] = await f.store.listMessages(order.verifierSessionId, 5);
   assert.equal(JSON.parse(packet.content).reviewScope.mode, 'full');
-  t.mock.timers.setTime(nowMs + 120_002);
-  await heartbeat('worker');
-  assert.equal((await f.store.getWorkOrder(roomId, workOrderId)).verificationRunId, order.verificationRunId);
+  assert.equal((await handleHostVerificationBaseRetry(hostRequest('worker'))).status, 204);
+  assert.equal((await loadWorkOrder(roomId, workOrderId)).verificationRunId, order.verificationRunId);
   assert.equal((await f.store.getWorkOrder(roomId, gated.workOrderId)).verificationStatus, 'pending_verification');
   assert.equal(f.pendingWrites.filter(({ envelope }) =>
     envelope.sessionId === order.verifierSessionId).length, 1);
