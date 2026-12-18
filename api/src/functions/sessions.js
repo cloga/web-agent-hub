@@ -10,7 +10,7 @@ const { redact, prepareRunawayTurnRecorder } = require('../lib/anomalyInbox');
 const { app } = require('@azure/functions');
 const {
   activeProjectForLead, enableShareIfNotCoordinator, isInteractiveProjectLead, isProjectCoordinator,
-  withProjectContext, stripProjectContextFromHistory,
+  prepareProjectCoordinatorTurn, stripProjectContextFromHistory,
 } = require('../lib/projects');
 const { ensureProjectLeadHost, projectHandoverContext, projectLeadRunnerPayload } = require('../lib/projectCoordinator');
 const { resolveInteractiveTurnPolicy } = require('../lib/interactiveTurnPolicy');
@@ -2780,7 +2780,7 @@ async function submitDirectTurn({
     ? await resolveReplyToContext(store, sessionId, rawReplyToMessageId)
     : null;
   const replyToMessageId = replyCtx ? replyCtx.messageId : '';
-  const effectivePrompt = await withProjectContext(store, session, member, buildPromptWithReplyQuote(prompt, replyCtx));
+  const { effectivePrompt, projectSender, projectTurnFields } = await prepareProjectCoordinatorTurn(store, session, member, buildPromptWithReplyQuote(prompt, replyCtx));
   const replaySource = options.nativeReplayMessageId && await store.getMessage(sessionId, options.nativeReplayMessageId);
   if (options.nativeReplayMessageId && (!(isInteractiveSuperMasterSession(session) || isProjectLeadTurn)
     || replaySource?.role !== 'user' || replaySource.hidden)) {
@@ -2828,7 +2828,7 @@ async function submitDirectTurn({
 
   // The original request and a reclaiming heartbeat can both reach the first transcript write.
   const userMessage = replaySource || options.preparedUserMessage || await store.appendMessage(sessionId, {
-    ...messageIdentity,
+    ...messageIdentity, ...projectSender,
     turnId,
     role: 'user',
     content: prompt,
@@ -2869,6 +2869,7 @@ async function submitDirectTurn({
     EVENT_TYPES.TURN_START,
     {
       prompt: buildPromptWithPageContext([handover, effectivePrompt].filter(Boolean).join('\n\n'), pageContext),
+      ...projectTurnFields,
       ...(pageContext ? { sourceMessageId: userMessage.messageId } : {}),
       attachments,
       model: model.effectiveModel || undefined,

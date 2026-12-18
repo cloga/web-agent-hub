@@ -69,7 +69,7 @@ function harness(t, adapterType, options = {}) {
 }
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
-  test(`${adapterType}: only a trusted Project Lead start mounts cached packs, without Chief tools`, async (t) => {
+  test(`${adapterType}: only a trusted Project Lead start mounts cached packs and scoped orchestration tools`, async (t) => {
     const calls = [];
     const { root, start } = harness(t, adapterType, {
       runner: { async runTurn(context) { calls.push(context); return { text: 'Ready' }; } },
@@ -92,6 +92,8 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       JSON.stringify({ ...pack, generation, commit, syncedAtMs: Date.now() }));
     const payload = {
       sessionRole: 'project_coordinator', foregroundInteractive: true, executionMode: 'autopilot',
+      projectId: 'proj_platform', sourceMessageId: 'm_owner',
+      member: { memberId: 'owner', role: 'owner', workspaceKey: 'family' },
       capabilityPacks: [pack], superMasterSystemPrompt: 'Not for Project Lead', localEditPolicy: 'orchestrate_only',
       ...(adapterType === 'copilot-cli' ? { nativeContextEligible: true, nativeContextSessionId: 'native-lead' } : {}),
     };
@@ -104,7 +106,9 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(trusted.nativeContextSessionId, adapterType === 'copilot-cli' ? 'native-lead' : undefined);
     assert.equal(trusted.executionMode, 'autopilot');
     assert.equal(trusted.systemPrompt, undefined);
-    assert.ok(!trusted.hubTools.some((tool) => tool.name === 'dispatch_task'));
+    const scopedTools = ['append_task', 'dispatch_task', 'get_project_directory', 'get_task_status', 'manage_task_followup', 'stop_task'];
+    assert.deepEqual(trusted.hubTools.map((tool) => tool.name).sort(), scopedTools);
+    assert.ok(!untrusted.hubTools.some((tool) => scopedTools.includes(tool.name)));
     assert.doesNotMatch(untrusted.prompt, /capability_packs_runtime_status/);
     assert.equal(untrusted.nativeContextSessionId, undefined);
   });

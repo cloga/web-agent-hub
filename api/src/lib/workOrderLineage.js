@@ -1,6 +1,8 @@
 'use strict';
 
-const { normalizeRepo } = require('./githubAuth');
+const { normalizeRepo: normalizeGitHubRepo } = require('./githubAuth');
+const { parseAdoGitRepo } = require('./adoGit.cjs');
+const normalizeRepo = (value) => parseAdoGitRepo(value)?.repo || normalizeGitHubRepo(value);
 const { boundWorkOrderPr } = require('./workOrderDeliveryEvidence');
 const { isInternalWorkOrder } = require('./workOrderInbox');
 const { isActiveAppend } = require('./workOrderAppendLifecycle');

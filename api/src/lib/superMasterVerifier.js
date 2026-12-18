@@ -5,7 +5,7 @@ const { canMemberAccessAgentNode, findMemberById } = require('./auth');
 const { compareHostCapacity, isHostExecutionHealthy, isHostOnline, normalizeHostCapacity } = require('./hostCapacity');
 const { matchWorkspaceForRepo } = require('./groupChat');
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
-const { sanitizeId, buildEnvelope, EVENT_TYPES, ROLES, sessionGroup, hostGroup } = require('./protocol');
+const { sanitizeId, buildEnvelope, EVENT_TYPES, ROLES, PROJECT_COORDINATOR_ROLE, sessionGroup, hostGroup } = require('./protocol');
 const {
   LOSSLESS_INTERNAL_REFACTOR_POLICY, MAX_VERIFICATION_REJECTIONS, normalizeSuperMasterPolicy, resolveSuperMasterEffectiveModel,
   resolveReadonlyCapability, loadReadonlyCapabilityFailures, loadBoundedPivotRoot, resolveSuperMasterTurnEffort,
@@ -955,7 +955,8 @@ async function loadInFlightVerifierCounts(store, roomId, sessions) {
   for (const session of sessions) {
     if (session.sessionRole === VERIFIER_ROLE) {
       if (session.targetWorkOrderRoomId && !session.archivedAt) rooms.add(session.targetWorkOrderRoomId);
-    } else if (session.kind === 'room' || session.isSuperMaster) {
+    } else if (session.kind === 'room' || session.isSuperMaster
+      || (session.sessionRole === PROJECT_COORDINATOR_ROLE && !session.archivedAt && !session.hidden)) {
       rooms.add(session.sessionId);
     }
   }
@@ -1524,6 +1525,9 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   const chosenHost = hosts.find((h) => h.hostId === marked.verifierHostId);
   const delegated = delegatedReviewBase(marked);
   const delegatedWorkspace = delegated && verifierRepositoryWorkspace(chosenHost, delegated.repo);
+  const projectWorkspace = marked.projectId
+    && require('./projects').projectWorkspace(chosenHost, marked.configSnapshot?.projectRepo);
+  const verifierWorkspace = delegatedWorkspace || projectWorkspace;
   const verifierId = marked.verifierSessionId;
   let verifier = await store.getSession(verifierId);
   if (!verifier) {
@@ -1544,7 +1548,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     superMasterVerificationMeta: { workOrderId: marked.workOrderId, roomId, verificationRunId: marked.verificationRunId },
   });
   const systemPrompt = buildVerifierSystemPrompt(policy,
-    await loadSuperMasterMemoryBlock(store, smSession.memberId),
+    marked.projectId ? '' : await loadSuperMasterMemoryBlock(store, smSession.memberId),
     { verificationStrategy: marked.verificationStrategy || VERIFICATION_STRATEGIES.LEGACY_DUAL, ado });
   const model = resolveSuperMasterEffectiveModel(smSession.preferredModel || '', chosenHost);
   const { reasoningEffortSource } = resolveSuperMasterTurnEffort(policy, { isVerification: true });
@@ -1622,8 +1626,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       '</verification_task>',
     ].join('\n'),
     attachments: [], executionMode: 'readonly', deliveryMode: 'queue', autoApprove: false,
-    ...(delegated || ado ? { projectRepo: { repo: ado ? target.repo : delegated.repo } } : {}),
-    ...(delegatedWorkspace ? { workspaceId: delegatedWorkspace.workspaceId, workspacePath: delegatedWorkspace.path } : {}),
+    ...(ado || delegated || projectWorkspace ? { projectRepo: { repo: ado ? target.repo : delegated?.repo || target.repo } } : {}),
+    ...(verifierWorkspace ? { workspaceId: verifierWorkspace.workspaceId, workspacePath: verifierWorkspace.path } : {}),
     isSuperMaster: true, sessionRole: VERIFIER_ROLE, sourceMessageId: trigger.messageId, superMasterSystemPrompt: systemPrompt,
     reportFailureToHub: true,
     localEditPolicy: 'orchestrate_only', member,
@@ -1821,7 +1825,9 @@ async function authorizedMergeOwner(store, order) {
   if (!member || !room || (room.kind === 'room' && room.archivedAt)
     || (order.createdBy?.memberId && member.memberId !== order.createdBy.memberId)) return null;
   const repo = typeof room.projectRepo === 'string' ? room.projectRepo : room.projectRepo?.repo;
-  if ((room.kind === 'room' || room.projectRepo) && normalizeRepo(repo) !== order.mergeState.repo) return null;
+  // A Project Lead's primary repo is not the work order's frozen repo. The parent
+  // lookup above revalidates the active Project binding and the order's repo scope.
+  if (!order.projectId && (room.kind === 'room' || room.projectRepo) && normalizeRepo(repo) !== order.mergeState.repo) return null;
   const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
   const hostId = order.mergeState.hostId;
   if (nodeMap.get(hostId)?.enabled === false || !canMemberAccessAgentNode(member, hostId, nodeMap.get(hostId))

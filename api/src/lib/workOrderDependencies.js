@@ -2,7 +2,8 @@
 
 const { createHash, randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
-const { normalizeRepo, premergeReadTokenForRepo } = require('./githubAuth');
+const { normalizeRepo: normalizeGitHubRepo, premergeReadTokenForRepo } = require('./githubAuth');
+const { parseAdoGitRepo } = require('./adoGit.cjs');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const { LEAD_TRIAGE_INCOMPLETE, hasExhaustedLeadTriage } = require('./leadTriage');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
@@ -23,6 +24,7 @@ const DEQUEUE_LEASE_MS = 60 * 1000;
 const DEAD_PREREQUISITE_AGE_MS = 15 * 60 * 1000;
 const MAX_PR_READS = 16;
 const VALID_DEPENDENCY_KINDS = new Set(['verified', 'terminal', 'pr_merged']);
+const normalizeRepo = (value) => parseAdoGitRepo(value)?.repo || normalizeGitHubRepo(value);
 
 function createDependencyPrReader({ signal, env = process.env } = {}) {
   return async (repo, prNumber) => {
@@ -100,6 +102,9 @@ function normalizeDependsOn(raw, { defaultRoomId = '', boundRepo = '' } = {}) {
     const depRepo = entry.repo ? normalizeRepo(entry.repo) : normBoundRepo;
     if (entry.repo && !depRepo) {
       return { ok: false, code: 'INVALID_DEPENDENCY', error: `Invalid dependency repo: ${String(entry.repo)}` };
+    }
+    if (kind === 'pr_merged' && (parseAdoGitRepo(normBoundRepo) || parseAdoGitRepo(depRepo))) {
+      return { ok: false, code: 'INVALID_DEPENDENCY', error: 'PR-merge dependencies require GitHub evidence; use verified or terminal for Azure DevOps.' };
     }
     if (normBoundRepo && depRepo && depRepo !== normBoundRepo) {
       return {

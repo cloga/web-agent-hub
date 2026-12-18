@@ -6,6 +6,7 @@ const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
 const { createHostLoadComparator, hasRepoWriteToolchains, isHostExecutionHealthy, isHostOnline, normalizeHostCapacity } = require('./hostCapacity');
 const { ROLES } = require('./protocol');
 const { COPILOT_SIGNED_OUT, copilotAuthStatus } = require('./hostCopilotAuth');
+const { parseAdoGitRepo } = require('./adoGit.cjs');
 
 function requiresRepoWrite(executionMode) {
   return executionMode !== 'readonly' && executionMode !== 'no_tools';
@@ -17,12 +18,11 @@ function normalizeRequiredToolchains(raw) {
   return [...new Set(raw)].sort();
 }
 
-function hasVerifiedWriteReadiness(workspace) {
-  const git = workspace?.git;
-  return git?.pushHealth === 'ok' && git.canCreatePr === true && git.canGitPush === true;
+function hasVerifiedWriteReadiness(git, ado = false) {
+  return git?.pushHealth === 'ok' && (ado || git.canCreatePr === true) && git.canGitPush === true;
 }
 
-function workspaceWriteRejection(git) {
+function workspaceWriteRejection(git, ado) {
   if (git?.pushHealth === 'blocked') return 'push_health_blocked';
   if (git?.pushHealth === 'warning') {
     const reason = git.pushHealthReason;
@@ -30,25 +30,28 @@ function workspaceWriteRejection(git) {
       ? `push_health_warning:${reason}` : 'push_health_warning';
   }
   if (git?.canGitPush === false) return 'cannot_git_push';
-  if (git?.canCreatePr === false) return 'cannot_create_pr';
+  if (!ado && git?.canCreatePr === false) return 'cannot_create_pr';
   return '';
 }
 
 function selectWorkspaceForDequeueHost(workspaceTree, repo, {
-  preferredWorkspaceId, hiddenWorkspaceIds, isWriteTask, requireVerifiedWriteReadiness,
+  preferredWorkspaceId, hiddenWorkspaceIds, isWriteTask, requireVerifiedWriteReadiness, projectScoped,
 } = {}) {
   if (!repo) return { workspace: null, reason: '' };
-  const match = matchWorkspaceForRepo(workspaceTree, repo, { preferredWorkspaceId, hiddenWorkspaceIds });
+  const ado = Boolean(projectScoped && parseAdoGitRepo(repo));
+  const tree = projectScoped ? require('./projects').matchingProjectWorkspaces({ workspaceTree }, repo) : workspaceTree;
+  const match = matchWorkspaceForRepo(tree, repo, { preferredWorkspaceId, hiddenWorkspaceIds });
   const candidates = match.status === 'ready' ? [match.matched]
     : match.status === 'ambiguous' ? match.candidates : [];
-  candidates.sort((a, b) => (isWriteTask ? Number(hasVerifiedWriteReadiness(b)) - Number(hasVerifiedWriteReadiness(a)) : 0)
+  candidates.sort((a, b) => (isWriteTask ? Number(hasVerifiedWriteReadiness(b.git, ado)) - Number(hasVerifiedWriteReadiness(a.git, ado)) : 0)
     || Number(b.workspaceId.startsWith('managed:')) - Number(a.workspaceId.startsWith('managed:'))
     || a.workspaceId.localeCompare(b.workspaceId));
 
   let rejection = '';
   for (const workspace of candidates) {
-    const reason = isWriteTask ? workspaceWriteRejection(workspace.git)
-      || (requireVerifiedWriteReadiness && !hasVerifiedWriteReadiness(workspace) ? 'write_capability_unverified' : '') : '';
+    const reason = isWriteTask ? workspaceWriteRejection(workspace.git, ado)
+      || ((ado || requireVerifiedWriteReadiness) && !hasVerifiedWriteReadiness(workspace.git, ado)
+        ? 'write_capability_unverified' : '') : '';
     if (!reason) return { workspace, reason: '' };
     rejection ||= reason;
   }
@@ -58,10 +61,12 @@ function selectWorkspaceForDequeueHost(workspaceTree, repo, {
 function evaluateDequeueHostCandidate(hostId, {
   hostMap, nodeMap, member, roomHostIds, preferredWorkspaceId, targetRepo, isWriteTask, nowMs, mergeHost,
   requireVerifiedWriteReadiness, allowMaintenance = false, machineLoads, requireAvailableCapacity = false, requiredToolchains,
+  projectScoped,
 }) {
   const reject = (reason, temporary = false) => ({ candidate: null, reason, ...(temporary ? { temporary } : {}) });
   if (roomHostIds && !roomHostIds.has(hostId)) return reject('outside_room_scope');
   const node = nodeMap.get(hostId);
+  if (projectScoped && (!node || node.enabled === false || node.disabled === true)) return reject('host_unregistered');
   if (!canMemberAccessAgentNode(member, hostId, node)) return reject('acl_denied');
   const host = hostMap.get(hostId);
   if (!host) return reject('host_offline');
@@ -69,6 +74,7 @@ function evaluateDequeueHostCandidate(hostId, {
   if (offline && !requireAvailableCapacity) return reject('host_offline');
   const merged = mergeHost(node, host);
   const probes = merged.controlPlane?.probes;
+  const ado = Boolean(projectScoped && parseAdoGitRepo(targetRepo?.repo));
   // The merged directory view does not retain the raw heartbeat's health field.
   const healthOptions = { requireSdk: merged.adapterType === 'copilot-cli' };
   const healthy = isHostExecutionHealthy(host, healthOptions) && isHostExecutionHealthy(merged, healthOptions);
@@ -76,9 +82,10 @@ function evaluateDequeueHostCandidate(hostId, {
   const availability = offline ? 'host_offline' : signedOut ? COPILOT_SIGNED_OUT : !healthy ? 'host_unhealthy'
     : normalizeHostCapacity(merged).draining ? 'host_draining'
       : probes?.spawnPipe?.ok === false ? 'spawn_pipe_unhealthy'
-        : isWriteTask && targetRepo?.repo && probes?.githubApi?.ok === false ? 'github_api_unhealthy' : '';
+        : isWriteTask && targetRepo?.repo && !ado && probes?.githubApi?.ok === false ? 'github_api_unhealthy' : '';
   const workspaceOptions = {
     preferredWorkspaceId,
+    projectScoped,
     hiddenWorkspaceIds: member.role !== ROLES.OWNER ? node?.hiddenWorkspaces?.[member.memberId] : [],
   };
   const checkToolchains = () => {
@@ -134,12 +141,13 @@ function hasHostBacklog(host) {
 
 function selectDequeueHost({
   hostMap, nodeMap, roomSession, member, preferredHostId, preferredWorkspaceId,
-  targetRepo, isWriteTask, nowMs, mergeHost, candidateHostIds = null, requiredToolchains,
+  targetRepo, isWriteTask, nowMs, mergeHost, candidateHostIds = null, requiredToolchains, projectScoped = false,
 }) {
-  const roomHostIds = roomSession?.isSuperMaster ? null : new Set(getRoomHostIds(roomSession));
+  const roomHostIds = roomSession?.isSuperMaster || projectScoped ? null : new Set(getRoomHostIds(roomSession));
+  const ado = Boolean(projectScoped && parseAdoGitRepo(targetRepo?.repo));
   const candidateScope = candidateHostIds && new Set(candidateHostIds);
   const evaluate = (hostId, allowMaintenance, machineLoads) => evaluateDequeueHostCandidate(hostId, {
-    hostMap, nodeMap, member, roomHostIds, targetRepo, isWriteTask, nowMs, mergeHost, requiredToolchains,
+    hostMap, nodeMap, member, roomHostIds, targetRepo, isWriteTask, nowMs, mergeHost, requiredToolchains, projectScoped,
     requireVerifiedWriteReadiness: Boolean(candidateScope),
     preferredWorkspaceId: hostId === preferredHostId ? preferredWorkspaceId : '',
     allowMaintenance, machineLoads, requireAvailableCapacity: Boolean(candidateScope),
@@ -172,7 +180,8 @@ function selectDequeueHost({
     const byLoad = createHostLoadComparator(loadHosts.values(), nowMs);
     const preferredAdapter = nodeMap.get(preferredHostId)?.adapterType || hostMap.get(preferredHostId)?.adapterType;
     const adapterRank = ({ host }) => Number(host.adapterType === (preferredAdapter || 'copilot-cli'));
-    const priorityRank = (a, b) => (isWriteTask ? Number(hasVerifiedWriteReadiness(b.workspace)) - Number(hasVerifiedWriteReadiness(a.workspace)) : 0)
+    const priorityRank = (a, b) => (isWriteTask
+      ? Number(hasVerifiedWriteReadiness(b.workspace?.git, ado)) - Number(hasVerifiedWriteReadiness(a.workspace?.git, ado)) : 0)
       || a.scorePenalty - b.scorePenalty;
     const loadRank = (a, b, priority) => byLoad(loadHosts.get(a.hostId), loadHosts.get(b.hostId), priority);
     candidates.sort((a, b) => (candidateScope
@@ -193,4 +202,4 @@ function selectDequeueHost({
 }
 
 module.exports = { evaluateDequeueHostCandidate, selectDequeueHost, selectWorkspaceForDequeueHost, hasHostBacklog,
-  normalizeRequiredToolchains, requiresRepoWrite };
+  hasVerifiedWriteReadiness, normalizeRequiredToolchains, requiresRepoWrite };

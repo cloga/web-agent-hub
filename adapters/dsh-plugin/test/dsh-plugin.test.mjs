@@ -5117,8 +5117,9 @@ test('WebAgentHubBridge: _fetchWithTimeout aborts hung requests and start() conn
   }
 });
 
-test('WebAgentHubBridge: WS liveness watchdog probes silent sockets and closes unanswered half-open sockets', async () => {
-  let probeSent = false;
+test('WebAgentHubBridge: WS liveness watchdog probes silent sockets and closes unanswered half-open sockets', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
+  const joins = [];
   let closeCalls = 0;
 
   class SilentFakeWebSocket {
@@ -5126,8 +5127,6 @@ test('WebAgentHubBridge: WS liveness watchdog probes silent sockets and closes u
       this.url = url;
       this.readyState = 1;
       this.listeners = new Map();
-      this.joinCount = 0;
-      setTimeout(() => this._emit('open', {}), 5);
     }
     addEventListener(type, fn) {
       const arr = this.listeners.get(type) || [];
@@ -5139,17 +5138,7 @@ test('WebAgentHubBridge: WS liveness watchdog probes silent sockets and closes u
     }
     send(raw) {
       const frame = JSON.parse(raw);
-      if (frame.type === 'joinGroup') {
-        this.joinCount += 1;
-        if (this.joinCount === 1) {
-          // Ack initial join, then go completely silent on subsequent watchdog probes
-          setTimeout(() => this._emit('message', {
-            data: JSON.stringify({ type: 'ack', ackId: frame.ackId, success: true }),
-          }), 5);
-        } else {
-          probeSent = true;
-        }
-      }
+      if (frame.type === 'joinGroup') joins.push(frame);
     }
     close() {
       closeCalls += 1;
@@ -5178,9 +5167,18 @@ test('WebAgentHubBridge: WS liveness watchdog probes silent sockets and closes u
 
   try {
     await bridge._connect();
-    await new Promise((r) => setTimeout(r, 320));
-    assert.equal(probeSent, true, 'watchdog must send a joinGroup probe after wsSilentTimeoutMs');
-    assert.ok(closeCalls >= 1, 'watchdog must close half-open socket after wsPingTimeoutMs without reply');
+    const ws = bridge.ws;
+    ws._emit('open', {});
+    assert.equal(joins.length, 1, 'socket must join before the watchdog probes it');
+    ws._emit('message', { data: JSON.stringify({ type: 'ack', ackId: joins[0].ackId, success: true }) });
+    t.mock.timers.tick(49);
+    assert.equal(joins.length, 1, 'watchdog must wait out wsSilentTimeoutMs');
+    t.mock.timers.tick(1);
+    assert.equal(joins.length, 2, 'watchdog must send a joinGroup probe after wsSilentTimeoutMs');
+    t.mock.timers.tick(49);
+    assert.equal(closeCalls, 0, 'watchdog must wait out wsPingTimeoutMs');
+    t.mock.timers.tick(1);
+    assert.equal(closeCalls, 1, 'watchdog must close half-open socket after wsPingTimeoutMs without reply');
   } finally {
     bridge.stop();
   }

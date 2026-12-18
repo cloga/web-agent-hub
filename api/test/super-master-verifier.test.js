@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const Module = require('node:module');
 const { createHash } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
+const { PROJECT_COORDINATOR_ROLE } = require('../src/lib/protocol');
 const { registerWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
 const { FOLLOWUP_BATCH_WINDOW_MS, FOLLOWUP_REDELIVERY_COOLDOWN_MS } = require('../src/lib/workOrderFollowupBatch');
 const { roomSweepSignal, withRoomSweepDeadline } = require('../src/lib/roomSweepDeadline');
@@ -339,33 +340,55 @@ test('ADO review accepts legacy receipts and fails closed on incomplete or unres
 
 for (const [adapterType, outcome] of [
   ['copilot-cli', 'approve'], ['dsh', 'approve'], ['dsh', 'reject_rework'],
-  ['dsh', 'expired review'], ['dsh', 'lost repo binding'],
+  ['dsh', 'expired review'], ['dsh', 'lost repo binding'], ['copilot-cli', 'Project owner approval'],
 ]) {
   test(`ADO Critic uses a capable ${adapterType} host and ${outcome} never dispatches GitHub merge`, async (t) => {
     const f = await fixture(t, adapterType);
     delete process.env.WAH_ADO_PR_NO_APPROVAL_REPOS;
     const { explainVerificationStrategy } = require('../src/lib/workOrders');
+    const projectId = outcome === 'Project owner approval' ? 'proj_adoreview' : '';
+    const projectRepo = { repo: 'example/primary' };
+    let smSession = f.smSession;
+    if (projectId) {
+      const { applyProjectInput } = require('../src/lib/projects');
+      const project = applyProjectInput({ name: 'ADO review', slug: 'ado-review', primaryRepo: projectRepo.repo, additionalRepos: [ADO_REPO] },
+        { projectId, ownerMemberId: 'owner', nowMs: Date.now() });
+      await f.store.saveProject('owner', { ...project, coordinatorSessionId: smSession.sessionId });
+      await f.store.updateSession(smSession.sessionId, { isSuperMaster: false, sessionRole: PROJECT_COORDINATOR_ROLE, projectId, projectRepo });
+      smSession = await f.store.getSession(smSession.sessionId);
+      const { saveSuperMasterMemory } = require('../src/lib/superMasterMemory');
+      await saveSuperMasterMemory(f.store, 'owner', { category: 'preference', title: 'Global memory', content: PRIVATE_HISTORY });
+    }
     const strategy = explainVerificationStrategy({ isSuperMasterWorkOrder: true, projectRepo: ADO_REPO });
     assert.equal(strategy.verificationStrategy, 'hub_unified_premerge');
     const { workOrder } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({
       patch: {
         ...strategy, configSnapshot: { ...f.workOrder.configSnapshot, projectRepo: { repo: ADO_REPO, ref: 'main' } },
+        ...(projectId ? { projectId, createdBy: { memberId: 'owner' } } : {}),
         deliveryEvidence: ADO_READY, resultPreview: `PR #123 ${ADO_URL} at ${SHA}. Regression tests PASSED.`,
       },
     }));
     const mcpServers = [{ serverId: 'ado', status: 'connected', authenticated: true }];
     const hosts = f.hosts.map(host => host.hostId === 'reviewer'
       ? { ...host, adapterType, mcpServers,
+        workspaceTree: [{ workspaceId: 'ado-review', path: '/workspace/ado-review', git: { repo: ADO_REPO } }],
         capabilities: { adoReadonlyPrReview: true, superMaster: true, scopedTools: true, github: false } }
       : { ...host, mcpServers, capabilities: { superMaster: true } });
     const precheck = verifier.runStage1DeterministicPrecheck(workOrder);
     assert.equal(precheck.passed, true, JSON.stringify(precheck.blockers));
     assert.equal(verifier.selectVerifierHost({ workOrder: { ...workOrder, verificationPrecheck: precheck },
       hosts: [hosts[0], { ...hosts[2], mcpServers: [], online: true }, { ...hosts[2], online: false }] }), null);
-    const started = await f.start({ workOrder, hosts });
+    const started = await f.start({ workOrder, hosts, smSession });
     assert.equal(started.verifierSession.hostId, 'reviewer');
     assert.equal(f.dispatched[0].envelope.payload.executionMode, 'readonly');
     assert.match(f.dispatched[0].envelope.payload.prompt, /Azure Pipelines.*verify_task\.adoReview/s);
+    if (projectId) {
+      const { projectRepo, workspaceId, superMasterSystemPrompt } = f.dispatched[0].envelope.payload;
+      assert.deepEqual(projectRepo, { repo: ADO_REPO });
+      assert.equal(workspaceId, 'ado-review');
+      assert.match(superMasterSystemPrompt, /Azure DevOps/);
+      assert.ok(!superMasterSystemPrompt.includes(PRIVATE_HISTORY));
+    }
     const pass = { evidence: `VERDICT: PASS\n${EVIDENCE}` };
     for (const observation of [undefined, { ...ADO_OBSERVATION, prNumber: 456 },
       { ...ADO_OBSERVATION, prUrl: ADO_URL.replace('/Project/', '/Other/') },
@@ -1505,6 +1528,25 @@ test('concurrent Critic starts across members spread before heartbeats update', 
       member: { memberId: 'reader', role: 'family' } }),
   ]);
   assert.deepEqual(results.map(({ workOrder }) => workOrder.verifierHostId).sort(), ['reviewer', 'reviewer-b']);
+});
+
+test('Project Lead verifier load counts preparing orders before a verifier session exists', async (t) => {
+  const f = await fixture(t);
+  const reviewer = f.hosts.find((host) => host.hostId === 'reviewer');
+  const idle = { ...reviewer, hostId: 'reviewer-b' };
+  for (const [host, archivedAt] of [[reviewer, ''], [idle, new Date(0).toISOString()]]) {
+    const lead = await f.store.createSession({
+      sessionId: `lead_${host.hostId}`, hostId: f.smSession.hostId, memberId: 'owner',
+      sessionRole: PROJECT_COORDINATOR_ROLE, projectId: `proj_${host.hostId}`, projectRepo: 'example/project',
+    });
+    if (archivedAt) await f.store.updateSession(lead.sessionId, { archivedAt });
+    await f.store.createWorkOrder(lead.sessionId, delivery({
+      ownerKind: PROJECT_COORDINATOR_ROLE, projectId: lead.projectId,
+      verificationStatus: 'preparing', verifierHostId: host.hostId,
+    }));
+  }
+  const { workOrder } = await f.start({ hosts: [...f.hosts, idle] });
+  assert.equal(workOrder.verifierHostId, idle.hostId);
 });
 
 test('host selection uses in-flight verifying load without double-counting heartbeat turns', () => {

@@ -222,6 +222,7 @@ function summarizeWorkOrder(workOrder) {
   return {
     workOrderId: workOrder.workOrderId,
     roomId: workOrder.roomId,
+    ...(workOrder.projectId ? { projectId: workOrder.projectId } : {}),
     title: workOrder.title || '派单任务',
     status: lifecycleStatus ? workOrder.status : deriveWorkOrderStatus(nodes, targetIds, appends),
     executionMode: (workOrder.configSnapshot && workOrder.configSnapshot.executionMode) || 'hitl',
@@ -477,6 +478,9 @@ function workOrderDeliveryBaseline(workOrder, execMode) {
     return `${prefix}推送前执行 git fetch origin && git rebase origin/main，运行 npm run verify:fast（仅修改 web/ 或浏览器探针时加 --browser=auto）与 node scripts/agent-risk-tier.mjs --base origin/main --json；开出 PR 并等待该精确 headSha 的云端必需 CI 全绿后，交付 pr_ready 结构化证据。不要在本会话重复启动本地 Critic，也不要自行合入 PR——由 Hub 执行单次独立只读合前审校并在通过后下发零 LLM 确定性合入。
 Call submit_pr_ready before finishing. After it stages the candidate, give a short plain-text summary, not duplicate JSON. Only when the tool is unavailable, return one standalone JSON object with state="pr_ready", prNumber, prUrl, headSha, riskTier, requiredChecks and checkRuns for that SHA.`;
   }
+  if (workOrder?.projectId && workOrderGitProvider(workOrder).provider === 'ado') {
+    return 'Azure DevOps delivery: work in an isolated worktree and follow the bound repository validation and approval gates. Do not use GitHub PR tools or self-merge. Return the exact commit, passing tests, and any authorized ADO review evidence.';
+  }
   const legacyCloseout = workOrder?.verificationStrategy === VERIFICATION_STRATEGIES.LEGACY_DUAL
     ? '\n(legacy_dual) You own PR closeout: when authorized, merge the exact reviewed head after independent review, required CI, and all repository and human approval gates. Do not wait for a Hub pre-merge or merge command.'
     : '';
@@ -508,7 +512,8 @@ function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '', continu
   const lines = [
     isSuperMasterDirect ? SUPER_MASTER_DISPATCH_HEADER : WORK_ORDER_DISPATCH_HEADER,
     '<work_order_context>',
-    isSuperMasterDirect ? `来源会话：${roomTitle || 'Super Master'}` : `来源群聊：${roomTitle || 'Group Chat'}`,
+    workOrder?.projectId ? `Project Lead: ${roomTitle}`
+      : isSuperMasterDirect ? `来源会话：${roomTitle || 'Super Master'}` : `来源群聊：${roomTitle || 'Group Chat'}`,
     `派单标题：${(workOrder && workOrder.title) || '派单任务'}`,
     `执行模式：${executionModeLabel(execMode)}`,
   ];

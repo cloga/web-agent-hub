@@ -23,7 +23,8 @@ const { getStore } = require('../lib/store');
 const { createHostLoadComparator, opaqueMachineGroupId, projectHostTelemetry } = require('../lib/hostCapacity');
 const { handleSuperMasterMemory } = require('./memory');
 const {
-  isProjectCoordinator, isProjectWorkOrder, matchesCoordinator, matchesProjectPhase, normalizeRepo: normalizeProjectRepo, validateProjectId,
+  isProjectCoordinator, isProjectWorkOrder, matchesProjectPhase, normalizeRepo: normalizeProjectRepo,
+  projectLedgerContainsOrder, validateProjectId,
 } = require('../lib/projects');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { azureDirectorySummary, display } = require('../lib/azureAuth');
@@ -90,6 +91,7 @@ const {
 } = require('../lib/workOrderInbox');
 const {
   canMemberAccessSessionRecord, workOrderTargetIds, canAccessWorkOrder, isVisibleWorkOrderOwner,
+  resolveHumanWorkOrderLedger, humanLedgerContainsOrder,
 } = require('../lib/workOrderVisibility');
 const { LedgerSnapshotCache } = require('../lib/ledgerSnapshotCache');
 
@@ -369,16 +371,25 @@ async function loadAccessibleWorkOrders(store, member, nodeMap, allSessions, { p
   return { accessibleSessions, workOrdersByOwner };
 }
 
-async function loadInboxRecords(store, member, nodeMap, { unavailableIds, sources } = {}) {
-  const workOrdersByOwner = sources
-    || (await loadAccessibleWorkOrders(store, member, nodeMap)).workOrdersByOwner;
+async function loadInboxRecords(store, member, nodeMap, { unavailableIds, sources, scopedProject } = {}) {
+  const workOrdersByOwner = sources || await Promise.all(
+    (await loadHumanWorkOrderLedgers(store, member, nodeMap)).map(async ({ session: ownerSession, project }) => ({
+      ownerSession, project,
+      list: await store.listWorkOrders(ownerSession.sessionId, 200, { includeAll: true }),
+    })),
+  );
   const records = [];
   const seen = new Set();
-  for (const { ownerSession, list } of workOrdersByOwner) {
+  for (const { ownerSession, project, list } of workOrdersByOwner) {
+    // Pre-binding coordinator orders stay visible only in their Project's cockpit.
+    const inProjectCockpit = scopedProject && project?.projectId === scopedProject.projectId;
     for (const wo of list) {
       const key = `${ownerSession.sessionId}/${wo?.workOrderId}`;
       if (!wo?.workOrderId || seen.has(key)) continue;
-      if (isInternalWorkOrder(wo) || !canAccessWorkOrder(member, wo, nodeMap)) {
+      const inLedger = inProjectCockpit ? projectLedgerContainsOrder(project, ownerSession, wo)
+        : humanLedgerContainsOrder({ session: ownerSession, project }, wo);
+      if (isInternalWorkOrder(wo) || !inLedger
+        || !canAccessWorkOrder(member, wo, nodeMap)) {
         unavailableIds?.add(wo.workOrderId);
         continue;
       }
@@ -387,6 +398,16 @@ async function loadInboxRecords(store, member, nodeMap, { unavailableIds, source
     }
   }
   return records;
+}
+
+async function loadHumanWorkOrderLedgers(store, member, nodeMap, sessions, scopedProject) {
+  sessions ??= await store.listSessionsForMember(member.memberId, member.role === 'owner');
+  return (await Promise.all(sessions.map((session) => {
+    if (scopedProject && session.archivedAt && !session.hidden && matchesProjectPhase(scopedProject, session)
+      && canMemberAccessSessionRecord(member, session, nodeMap)) return { session, project: scopedProject };
+    return resolveHumanWorkOrderLedger(store, member, session, nodeMap);
+  })))
+    .filter(Boolean);
 }
 
 function projectInboxRecords(records, now = Date.now()) {
@@ -498,14 +519,15 @@ async function readLedgerSnapshot(store, member, { status, bucket, requestedSnap
     store.listAgentNodes(), store.listSessionsForMember(member.memberId, member.role === 'owner'),
   ]);
   const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
-  const owners = sessions.filter((session) => (!project || session.memberId === member.memberId)
-    && (project && isProjectCoordinator(session) ? !session.hidden && matchesProjectPhase(project, session)
-      : isVisibleWorkOrderOwner(member, session, nodeMap)))
-    .sort((a, b) => a.sessionId.localeCompare(b.sessionId));
+  const scopedSessions = project ? sessions.filter((session) => session.memberId === member.memberId
+    && (!isProjectCoordinator(session) || matchesProjectPhase(project, session))) : sessions;
+  const owners = (await loadHumanWorkOrderLedgers(store, member, nodeMap, scopedSessions, project))
+    .sort((a, b) => a.session.sessionId.localeCompare(b.session.sessionId));
   const scope = [
     [...(member.allowedHosts || [])].sort(),
     [...nodeMap].map(([id, node]) => [id, canMemberAccessAgentNode(member, id, node)]).sort(),
-    owners.map(({ sessionId, isSuperMaster, title, projectRepo }) => [sessionId, isSuperMaster, title, projectRepo]),
+    owners.map(({ session: { sessionId, isSuperMaster, title, projectRepo }, project: ledgerProject }) =>
+      [sessionId, isSuperMaster, title, projectRepo, ledgerProject && [ledgerProject.projectId, ledgerProject.primaryRepo, ledgerProject.additionalRepos]]),
     ...(project ? [[project.projectId, project.coordinatorSessionId, project.primaryRepo, project.additionalRepos]] : []),
   ];
   const viewKey = crypto.createHash('sha256').update(JSON.stringify([
@@ -514,7 +536,7 @@ async function readLedgerSnapshot(store, member, { status, bucket, requestedSnap
   const slice = (snapshot) => ({ ...snapshot, orders: snapshot.orders.slice(offset, offset + limit) });
 
   for (let attempt = 0; attempt < 4; attempt++) {
-    const source = await store.getWorkOrderLedgerSources(owners.map(({ sessionId }) => sessionId));
+    const source = await store.getWorkOrderLedgerSources(owners.map(({ session }) => session.sessionId));
     const revision = crypto.createHash('sha256').update(JSON.stringify([scope, source.revision])).digest('hex');
     const cacheOptions = { memberId: member.memberId, role: member.role, status, bucket, revision, nowMs };
     const cached = ledgerSnapshotCache.get(store, { ...cacheOptions, snapshotKey: offset > 0 ? requestedSnapshotKey : '' })
@@ -526,10 +548,11 @@ async function readLedgerSnapshot(store, member, { status, bucket, requestedSnap
 
     const lists = await source.load();
     if (!lists) continue;
-    const sources = owners.map((ownerSession, i) => ({ ownerSession, list: lists[i] }));
-    const accessible = await loadInboxRecords(store, member, nodeMap, { sources });
-    const records = projectInboxRecords(accessible, nowMs).filter(({ order, ownerSession }) => !project
-      || ((!order.createdBy?.memberId || order.createdBy.memberId === member.memberId) && isProjectWorkOrder(project, order, ownerSession)));
+    const sources = owners.map(({ session: ownerSession, project }, i) => ({ ownerSession, project, list: lists[i] }));
+    const accessible = await loadInboxRecords(store, member, nodeMap, { sources, scopedProject: project });
+    const records = projectInboxRecords(project ? accessible.filter(({ order, ownerSession }) =>
+      (!order.createdBy?.memberId || order.createdBy.memberId === member.memberId)
+        && isProjectWorkOrder(project, order, ownerSession)) : accessible, nowMs);
     const orders = [];
     let expiresAt = null;
     for (const { ownerSession, order, projection } of records) {
@@ -629,14 +652,13 @@ async function ledgerIssueAccess(request, store) {
   const nodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
   return async (roomId, workOrderId) => {
     const session = await store.getSession(roomId);
-    if (!session || !canMemberAccessSessionRecord(member, session, nodes)
-      || !canMemberAccessSession(member, session, nodes.get(session.hostId), nodes)
-      || (session.kind !== 'room' && !session.isSuperMaster)
-      || [VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) return null;
+    const ledger = await resolveHumanWorkOrderLedger(store, member, session, nodes);
+    if (!ledger || !canMemberAccessSession(member, session, nodes.get(session.hostId), nodes)) return null;
     const order = await store.getWorkOrder(roomId, workOrderId);
-    if (!order || order.roomId !== roomId || isInternalWorkOrder(order) || !canAccessWorkOrder(member, order, nodes)) return null;
+    if (!humanLedgerContainsOrder(ledger, order) || order.roomId !== roomId
+      || isInternalWorkOrder(order) || !canAccessWorkOrder(member, order, nodes)) return null;
     const repo = repoSlug(order.configSnapshot?.projectRepo || order.projectRepo);
-    if (repo && (session.kind === 'room' || session.projectRepo) && repo !== repoSlug(session.projectRepo)) return null;
+    if (!ledger.project && repo && (session.kind === 'room' || session.projectRepo) && repo !== repoSlug(session.projectRepo)) return null;
     if (member.role !== 'owner' && workOrderTargetIds(order).some((id) => {
       const node = nodes.get(id);
       const workspaceId = order.configSnapshot?.nodes?.[id]?.workspaceId || order.nodes?.[id]?.workspaceId;
@@ -858,8 +880,8 @@ async function sendBulkResolutionNotifications(store, member, orders, context, s
           getSessionCached(roomId), store.getWorkOrder(roomId, workOrderId),
         ]);
         if (signal.aborted) return true;
-        if (!session || !order || order.roomId !== roomId || session.sessionRole === VERIFIER_ROLE || !(session.kind === 'room' || session.isSuperMaster)
-          || !canMemberAccessSessionRecord(member, session, nodeMap) || !canAccessWorkOrder(member, order, nodeMap)) {
+        const ledger = await resolveHumanWorkOrderLedger(store, member, session, nodeMap);
+        if (!humanLedgerContainsOrder(ledger, order) || order.roomId !== roomId || !canAccessWorkOrder(member, order, nodeMap)) {
           context?.warn?.('Bulk resolution saved; work-order access changed before realtime delivery');
           return true;
         }
@@ -1018,11 +1040,12 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
     }
     for (const { ownerSession, order: reviewed, reserved } of selected) {
       const claim = await store.mutateWorkOrder(reviewed.roomId, reviewed.workOrderId, async (latest) => {
-        const session = sessionCache.get(reviewed.roomId) || await store.getSession(reviewed.roomId);
-        if (session) sessionCache.set(reviewed.roomId, session);
-        if (!session || session.sessionRole === VERIFIER_ROLE || !(session.kind === 'room' || session.isSuperMaster)
-          || latest.roomId !== reviewed.roomId || !canMemberAccessSessionRecord(member, session, nodeMap)
-          || !canAccessWorkOrder(member, latest, nodeMap)) {
+        const session = (!reviewed.projectId && sessionCache.get(reviewed.roomId)) || await store.getSession(reviewed.roomId);
+        if (session && !reviewed.projectId) sessionCache.set(reviewed.roomId, session);
+        const currentNodes = reviewed.projectId ? new Map((await store.listAgentNodes()).map((node) => [node.agentId, node])) : nodeMap;
+        const ledger = await resolveHumanWorkOrderLedger(store, member, session, currentNodes);
+        if (!humanLedgerContainsOrder(ledger, latest) || latest.roomId !== reviewed.roomId
+          || !canAccessWorkOrder(member, latest, currentNodes)) {
           return { abort: true, result: { error: { status: 403, code: 'FORBIDDEN', error: 'Work-order access changed.' } } };
         }
         const previous = previousDecision(latest);
@@ -1090,14 +1113,6 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
   };
 }
 
-async function canDecideInSession(store, member, session, nodeMap) {
-  if (!session || session.sessionRole === VERIFIER_ROLE || !canMemberAccessSessionRecord(member, session, nodeMap)) return false;
-  if (session.kind === 'room' || session.isSuperMaster) return true;
-  if (!isProjectCoordinator(session) || member.role !== ROLES.OWNER || session.hidden || session.archivedAt) return false;
-  const project = await store.getProject(member.memberId, session.projectId);
-  return Boolean(project && !project.archived && matchesCoordinator(project, session));
-}
-
 async function handleSuperMasterWorkOrderDecision(request, context) {
   const member = authenticateMemberRequest(request);
   if (!member) return { status: 401, jsonBody: { error: 'Unauthorized', code: 'UNAUTHORIZED' } };
@@ -1115,7 +1130,7 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
     const store = getStore();
     const [session, nodes] = await Promise.all([store.getSession(body.roomId), store.listAgentNodes()]);
     const nodeMap = new Map(nodes.map((node) => [node.agentId, node]));
-    if (!await canDecideInSession(store, member, session, nodeMap)) {
+    if (!await resolveHumanWorkOrderLedger(store, member, session, nodeMap)) {
       return { status: 403, jsonBody: { error: 'Forbidden', code: 'FORBIDDEN' } };
     }
     const fingerprint = crypto.createHash('sha256').update(JSON.stringify([
@@ -1126,7 +1141,8 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       if (latest.roomId !== body.roomId) return { abort: true, result: { error: { status: 403, code: 'FORBIDDEN', error: 'Forbidden' } } };
       const currentSession = await store.getSession(body.roomId);
       const currentNodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
-      if (!await canDecideInSession(store, member, currentSession, currentNodes)
+      const ledger = await resolveHumanWorkOrderLedger(store, member, currentSession, currentNodes);
+      if (!humanLedgerContainsOrder(ledger, latest)
         || !canAccessWorkOrder(member, latest, currentNodes)) {
         return { abort: true, result: { error: { status: 403, code: 'FORBIDDEN', error: 'Work-order execution node access is required.' } } };
       }
@@ -1200,6 +1216,9 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
             humanApprovedAt: now, approvalNote: decision.note, approvedHeadSha: latest.headSha || '',
             pendingHumanApproval: false, pendingApproval: false,
           } : {};
+      if (ledger.project && !humanLedgerContainsOrder(
+        await resolveHumanWorkOrderLedger(store, member, await store.getSession(body.roomId), currentNodes), latest,
+      )) return { abort: true, result: { error: { status: 403, code: 'FORBIDDEN', error: 'Project work-order access changed.' } } };
       return { patch: {
         ...fields, ...adoApprovalPatch, humanDecisionVersion: (latest.humanDecisionVersion || 0) + 1,
         humanDecisions: [...(latest.humanDecisions || []), decision],

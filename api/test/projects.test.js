@@ -9,11 +9,12 @@ Module._load = function (name) {
   if (name === '@azure/functions') return { app: { http(name, route) { routes.set(name, route); } } };
   return load.apply(this, arguments);
 };
-const { handleProjects, handleProject, handleProjectCoordinator, handleProjectMemories } = require('../src/functions/projects');
+const { handleProjects, handleProject, handleProjectCoordinator, handleProjectDirectory, handleProjectMemories } = require('../src/functions/projects');
 require('../src/functions/superMasterProjects');
-const { handleSuperMasterWorkOrders } = require('../src/functions/superMaster');
+const { handleSuperMasterWorkOrders, handleSuperMasterWorkOrderDecision } = require('../src/functions/superMaster');
 const { handleAppendMessage, handleSubmitTurn, handleListMessages, handleCreateShare, handleDeleteSession, handleUpdateSession } = require('../src/functions/sessions');
 const { handleSessionQueue, flushSessionOutbox, recoverHostQueues } = require('../src/functions/sessionQueue');
+const { promoteQueuedBlockedWorkOrder, wakeTriage } = require('../src/functions/workOrders');
 Module._load = load;
 
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
@@ -25,6 +26,8 @@ const { saveSuperMasterMemory } = require('../src/lib/superMasterMemory');
 const { PROJECT_COORDINATOR_ROLE } = require('../src/lib/protocol');
 const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
 const { indexedTable } = require('./helpers/indexed-table');
+const { notifyProjectFollowup } = require('../src/lib/workOrderFollowup');
+const { buildWorkOrderPrompt } = require('../src/lib/workOrders');
 
 const nowMs = Date.parse('2026-12-17T00:00:00Z');
 const now = new Date(nowMs).toISOString();
@@ -484,6 +487,141 @@ const directSession = (store, memberId = 'owner') => store.createSession({
   memberId, hostId: 'dsh', workspaceId: 'repo', workspacePath: '/workspace/platform',
 });
 
+test('a Project L3 order is visible and can be approved only by its owner for the reviewed head', async (t) => {
+  const store = await fixture(t, [...ownerMembers, { memberId: 'other', role: 'owner' }]);
+  const { jsonBody: { project: { projectId } } } = await handleProjects(req('POST', 'owner', input));
+  const { jsonBody: { sessionId: roomId } } = await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId));
+  const headSha = 'a'.repeat(40);
+  const workOrderId = 'wo_project_l3';
+  const order = await store.createWorkOrder(roomId, {
+    workOrderId, roomId, projectId, createdBy: { memberId: 'owner' }, status: 'completed',
+    configSnapshot: { projectRepo: { repo: 'acme/docs' } },
+    headSha, verificationStatus: 'escalated', escalationTier: 'needs_human_decision',
+    pendingHumanApproval: true, verificationStrategy: 'hub_unified_premerge',
+    mergeState: { status: 'awaiting_l3_approval', reviewedHeadSha: headSha },
+  });
+  const inbox = (member, bucket = 'needs_decision') => handleSuperMasterWorkOrders({
+    ...req('GET', member), url: `http://localhost/api/super-master/work-orders?bucket=${bucket}`,
+  });
+  const approve = (member, patch = {}) => {
+    const request = req('POST', member, { action: 'approve', roomId, expectedUpdatedAt: order.updatedAt,
+      expectedDecisionVersion: 0, idempotencyKey: 'approve_project', ...patch });
+    request.params.workOrderId = workOrderId;
+    return handleSuperMasterWorkOrderDecision(request);
+  };
+  const denied = await inbox('other');
+  const visible = await inbox('owner');
+  const intruder = await approve('other', { approvedHeadSha: headSha });
+  const missing = await approve('owner');
+  const mismatch = await approve('owner', { approvedHeadSha: 'b'.repeat(40) });
+  assert.equal(denied.jsonBody.total, 0);
+  assert.equal(visible.jsonBody.workOrders.some((item) => item.workOrderId === workOrderId), true);
+  assert.equal(intruder.status, 403);
+  assert.equal(missing.jsonBody.code, 'APPROVAL_HEAD_REQUIRED');
+  assert.equal(mismatch.jsonBody.code, 'APPROVAL_HEAD_MISMATCH');
+  const approved = await approve('owner', { approvedHeadSha: headSha });
+  assert.equal(approved.status, 200, JSON.stringify(approved.jsonBody));
+  assert.equal((await store.getWorkOrder(roomId, workOrderId)).approvedHeadSha, headSha);
+  assert.equal((await inbox('owner', 'all')).jsonBody.total, 1);
+  const mutate = store.mutateWorkOrder.bind(store);
+  store.mutateWorkOrder = async (id, wid, apply, options) => {
+    if (wid === workOrderId) {
+      store.mutateWorkOrder = mutate;
+      const changed = await handleProject(req('PATCH', 'owner', { additionalRepos: [] }, projectId));
+      assert.equal(changed.status, 200);
+    }
+    return mutate(id, wid, apply, options);
+  };
+  assert.equal((await approve('owner', { approvedHeadSha: headSha })).status, 403, 'replay must reauthorize scope at commit');
+  assert.equal((await inbox('owner', 'all')).jsonBody.total, 0, 'cached inbox must honor current repo scope');
+  assert.equal((await store.getWorkOrder(roomId, workOrderId)).humanDecisionVersion, 1);
+});
+
+test('Project directory resolves named GitHub credentials and rejects unverified SSH push', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  await store.saveAgentNode({ agentId: 'dsh', enabled: true });
+  await store.saveGithubConfig('owner', { bindings: { 'acme/platform': { profileId: 'work' } } });
+  await store.upsertHost({
+    hostId: 'dsh', controlPlane: { toolchains: { node: '22.1', git: '2.50' }, ghPrOwners: ['acme'], canCreatePr: true },
+    githubAuth: { cliAvailable: true, profiles: [{ profileId: 'work', host: 'github.com', login: 'acme', status: 'authenticated' }] },
+    workspaceTree: [
+      { workspaceId: 'https', path: '/repo/https', git: { repo: 'acme/platform', remoteHost: 'github.com', pushTransport: 'https',
+        pushHealth: 'warning', canGitPush: false, canCreatePr: false, pushHealthReason: 'gh 未安装或未登录 github.com，HTTPS 推送与 PR 操作可能受阻' } },
+      { workspaceId: 'ssh', path: '/repo/ssh', git: { repo: 'acme/platform', remoteHost: 'github.com', pushTransport: 'ssh',
+        pushHealth: 'ok', canGitPush: true, canCreatePr: false } },
+    ],
+  });
+  const { jsonBody: { project: { projectId } } } = await handleProjects(req('POST', 'owner', input));
+  const directory = await handleProjectDirectory(req('GET', 'owner', null, projectId));
+  assert.deepEqual(directory.jsonBody.hosts[0].workspaces.map(({ workspaceId, git }) => ({
+    workspaceId, ...git,
+  })), [
+    { workspaceId: 'https', repo: 'acme/platform', canCreatePr: true, pushHealth: 'ok', canGitPush: true },
+    { workspaceId: 'ssh', repo: 'acme/platform', canCreatePr: true, pushHealth: 'warning', canGitPush: false },
+  ]);
+  const { jsonBody: { sessionId } } = await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId));
+  const dispatch = async (target, prompt) => routes.get('sessionWorkOrdersCreate').handler({
+    ...req('POST', 'owner', { ...target, prompt, acceptanceCriteria: ['Focused tests pass'] }), params: { sessionId },
+  });
+  for (const [target, prompt] of [[{ targetHostId: 'dsh', workspaceId: 'https' }, 'Implement pinned'],
+    [{ candidateHostIds: ['dsh'] }, 'Implement via candidates']]) {
+    const result = await dispatch(target, prompt);
+    assert.equal(result.status, 201, JSON.stringify(result.jsonBody));
+    const snapshot = result.jsonBody.workOrder.configSnapshot.nodes.dsh;
+    assert.equal(snapshot.workspaceId, 'https');
+    for (const key of ['canCreatePr', 'canGitPush', 'pushHealth']) {
+      assert.equal(snapshot.matchedGit[key], directory.jsonBody.hosts[0].workspaces[0].git[key]);
+    }
+  }
+});
+
+test('Project ADO work-order baseline preserves the chosen receipt contract without delegating PR closeout', () => {
+  const prompt = (repo, verificationStrategy = 'legacy_dual') => buildWorkOrderPrompt({ workOrder: {
+    projectId: 'proj_one', taskType: 'implementation', verificationStrategy,
+    configSnapshot: { projectRepo: { repo }, executionMode: 'autopilot' },
+  } }).match(/<delivery_baseline>\s*([\s\S]*?)<\/delivery_baseline>/)[1];
+  const ado = prompt('dev.azure.com/acme/evaluations/sydney');
+  assert.match(ado, /exact commit/i);
+  assert.match(ado, /do not .*self-merge/i);
+  assert.doesNotMatch(ado, /You own PR closeout|merge the exact reviewed head|submit_pr_ready/);
+  const premerge = prompt('dev.azure.com/acme/evaluations/sydney', 'hub_unified_premerge');
+  assert.match(premerge, /state="pr_ready", provider="ado".*headSha.*requiredChecks and checkRuns/);
+  assert.match(premerge, /Do not complete the PR.*Do not call the GitHub submit_pr_ready tool/);
+  assert.doesNotMatch(premerge, /You own PR closeout|merge the exact reviewed head/);
+  assert.match(prompt('acme/platform'), /You own PR closeout/);
+});
+
+test('Project triage without an authorized recovery leaves one durable scoped handback, even without a follow-up', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const { jsonBody: { project: { projectId } } } = await handleProjects(req('POST', 'owner', input));
+  const { jsonBody: { sessionId: roomId } } = await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId));
+  const seed = (workOrderId, patch = {}) => store.createWorkOrder(roomId, {
+    workOrderId, roomId, projectId, createdBy: { memberId: 'owner' }, status: 'completed',
+    configSnapshot: { projectRepo: { repo: 'acme/platform' } }, dispatchedBySuperMasterSessionId: roomId,
+    verificationStatus: 'needs_lead_triage', triageState: 'needs_lead_triage', triageAttempts: 1,
+    triageReason: 'No verifier capacity', triageHistory: [{ failureKey: 'verify:overloaded' }], ...patch,
+  });
+  const order = await seed('wo_project_triage');
+  const append = store.appendMessage.bind(store);
+  store.appendMessage = async (id, message, options) => {
+    store.appendMessage = append;
+    throw new Error('synthetic transcript write failed');
+  };
+  await assert.rejects(wakeTriage(store, order), /synthetic transcript write failed/);
+  assert.equal((await store.getWorkOrder(roomId, order.workOrderId)).triageParentHandbackAttempt, undefined);
+  await Promise.all([wakeTriage(store, order), wakeTriage(store, order)]);
+  await wakeTriage(store, await store.getWorkOrder(roomId, order.workOrderId));
+  const pending = await seed('wo_project_triage_l3', { pendingHumanApproval: true });
+  await wakeTriage(store, pending);
+  const closed = await store.getWorkOrder(roomId, order.workOrderId);
+  assert.equal(closed.verificationStatus, 'lead_triage_incomplete');
+  assert.equal(closed.triageHistory.at(-1).handbackBoundary?.boundary, 'project_scope_handback');
+  const { messages } = await store.listMessagePage(roomId, { limit: 20 });
+  assert.equal(messages.filter((message) => message.content.includes(order.workOrderId)).length, 1);
+  assert.equal(messages.some((message) => message.content.includes(pending.workOrderId)), false);
+  assert.deepEqual((await store.listSessionsForMember('owner')).map(({ sessionId }) => sessionId), [roomId]);
+});
+
 for (const kind of ['memory', 'azure']) {
   test(`${kind}: a deleted linked coordinator can be created or replaced without relaxing owner or session guards`, async (t) => {
     const store = await fixture(t, ownerMembers, kind);
@@ -635,6 +773,12 @@ test('owner endpoints isolate both records and coordinator transcripts, and inje
     assert.doesNotMatch(JSON.stringify(await store.getSession(sessionId)), /"bindings"/);
     assert.equal(envelope.payload.workspacePath, '/workspace/platform');
     assert.equal(envelope.payload.isSuperMaster, undefined);
+    assert.equal(envelope.payload.sessionRole, PROJECT_COORDINATOR_ROLE);
+    assert.equal(envelope.payload.projectId, projectId);
+    assert.equal(envelope.payload.projectName, 'Platform');
+    assert.equal(envelope.payload.projectPrimaryRepo, 'acme/platform');
+    assert.deepEqual(envelope.payload.projectRepos, ['acme/platform', 'acme/docs']);
+    assert.equal(envelope.payload.sourceMessageId, delivered.jsonBody.message.messageId);
     const overview = await handleProject(req('GET', 'owner', {}, projectId));
     assert.equal(overview.jsonBody.coordinator.sessionId, sessionId);
     assert.deepEqual(overview.jsonBody.workOrders.map((order) => order.workOrderId).sort(), ['closed', 'first']);
@@ -707,10 +851,13 @@ test('project ledger uses the coordinator and both repos without leaking unrelat
   ]);
   const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
   const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', {}, projectId))).jsonBody;
+  const { projectId: otherProjectId } = (await handleProjects(req('POST', 'owner', { ...input, slug: 'other' }))).jsonBody.project;
+  const { sessionId: otherSessionId } = (await handleProjectCoordinator(req('POST', 'owner', {}, otherProjectId))).jsonBody;
   const chief = await store.createSession({ memberId: 'owner', hostId: 'dsh', isSuperMaster: true });
   for (const [workOrderId, projectRepo, ownerSessionId] of [
     ['primary', 'acme/platform', chief.sessionId], ['additional', 'https://github.com/ACME/Docs', chief.sessionId],
     ['unrelated', 'other/repo', chief.sessionId], ['coordinator', '', sessionId],
+    ['wrong-repo', 'other/repo', sessionId], ['other-project', 'acme/platform', otherSessionId],
   ]) {
     await store.createWorkOrder(ownerSessionId, { workOrderId, title: workOrderId, projectRepo, status: 'running' });
   }
@@ -724,6 +871,9 @@ test('project ledger uses the coordinator and both repos without leaking unrelat
   assert.deepEqual(result.jsonBody.workOrders.map((order) => order.workOrderId).sort(), ['additional', 'coordinator', 'primary']);
   assert.equal(result.jsonBody.total, 3);
   assert.equal(result.jsonBody.counts.inFlight, 3);
+  const unscoped = await handleSuperMasterWorkOrders(req('GET', 'owner'));
+  assert.equal(unscoped.status, 200);
+  assert.deepEqual(unscoped.jsonBody.workOrders.map((order) => order.workOrderId).sort(), ['additional', 'primary', 'unrelated']);
 });
 
 test('Project Lead turns on Copilot CLI and DSH use saved model and reasoning unless explicitly overridden', async (t) => {
@@ -1069,6 +1219,11 @@ test('Project Lead switches matching hosts, fails over, then hands off to a priv
   });
   assert.equal(ledger.status, 200);
   assert.deepEqual(ledger.jsonBody.workOrders.map(({ workOrderId }) => workOrderId), ['archived-order']);
+  const listArchived = await routes.get('sessionWorkOrdersList').handler({
+    ...req('GET', 'owner'), params: { sessionId }, url: 'http://localhost/?compact=true',
+  });
+  assert.equal(listArchived.status, 200, JSON.stringify(listArchived.jsonBody));
+  assert.deepEqual(listArchived.jsonBody.workOrders.map(({ workOrderId }) => workOrderId), ['archived-order']);
   assert.notEqual(next.jsonBody.session.sessionId, sessionId);
   const send = (target) => handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'New phase prompt' }), params: { sessionId: target } });
   assert.equal((await send(sessionId)).status, 409);
@@ -1116,6 +1271,180 @@ for (const kind of ['memory', 'azure']) {
     assert.equal(previous.jsonBody.messages[0].content, 'Previous Project Lead phase transcript');
   });
 }
+
+test('Project Lead list, directory, and lifecycle stay in the owner ledger for GitHub and ADO', async (t) => {
+  const store = await fixture(t, [...ownerMembers, { memberId: 'other', role: 'owner' }, { memberId: 'guest', role: 'family' }]);
+  const ado = 'dev.azure.com/acme/evaluations/sydney';
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ dsh: 'fixture-dsh', copilot: 'fixture-copilot' });
+  process.env.HUB_GITHUB_PREMERGE_READ_REPO = 'acme/platform';
+  for (const [hostId, adapterType] of [['dsh', 'dsh'], ['copilot', 'copilot-cli'], ['other', 'dsh']]) {
+    await store.saveAgentNode({ agentId: hostId, adapterType, enabled: true });
+  }
+  const works = (workspaceId, repo, canCreatePr) => ({
+    workspaceId, path: `/private/${workspaceId}`, sessions: [{ sessionId: 'private-chat' }],
+    git: { repo, pushHealth: 'ok', canGitPush: true, canCreatePr },
+  });
+  await store.upsertHost({ hostId: 'dsh', adapterType: 'dsh', workspaceTree: [works('repo', 'acme/platform', true)] });
+  await store.upsertHost({
+    hostId: 'copilot', adapterType: 'copilot-cli', version: '99.0.0',
+    controlPlane: { toolchains: { node: '22.1', git: '2.50', unrelated: 'private' }, unifiedPremerge: true, unifiedPremergeContractVersion: 1 },
+    workspaceTree: [works('gh', 'acme/platform', true), works('ado', ado, false), works('unrelated', 'secret/other', true)],
+  });
+  await store.upsertHost({ hostId: 'other', workspaceTree: [works('elsewhere', 'secret/other', true)] });
+  const { jsonBody: { project: { projectId } } } = await handleProjects(req('POST', 'owner', { ...input, additionalRepos: [ado] }));
+  const { jsonBody: { project: { projectId: otherProjectId } } } = await handleProjects(req('POST', 'owner', { ...input, slug: 'other' }));
+  const { jsonBody: { sessionId } } = await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId));
+  const { jsonBody: { sessionId: otherRoomId } } = await handleProjectCoordinator(req('POST', 'owner', { hostId: 'copilot' }, otherProjectId));
+  const human = await store.appendMessage(sessionId, { role: 'user', senderType: 'member', senderId: 'owner', content: 'Implement the task' });
+  const hostHeaders = { 'x-hub-host-id': 'dsh', 'x-hub-host-token': 'fixture-dsh' };
+  const caller = { projectCoordinatorSessionId: sessionId, sourceMessageId: human.messageId };
+  const request = (method, body, { roomId = sessionId, workOrderId, headers = hostHeaders, id = projectId, query = {} } = {}) => ({
+    method, headers, params: { sessionId: roomId, workOrderId, projectId: id },
+    url: `http://localhost/?${new URLSearchParams({ ...caller, ...query })}`,
+    json: async () => ({ ...caller, ...body }),
+  });
+  const route = (name) => routes.get(name).handler;
+  const dispatch = route('sessionWorkOrdersCreate');
+  const read = route('sessionWorkOrdersGet');
+  const followup = route('sessionWorkOrdersFollowupUpsert');
+  const task = { prompt: 'Implement the requested behavior', targetHostId: 'copilot', acceptanceCriteria: ['Focused tests pass'] };
+  const foreign = await dispatch(request('POST', task, { roomId: otherRoomId }));
+  assert.equal(foreign.status, 403);
+  assert.equal((await dispatch(request('POST', { ...task, roomId: otherRoomId }))).status, 403);
+  const outOfScope = await dispatch(request('POST', { ...task, projectRepo: 'acme/unauthorized' }));
+  assert.equal(outOfScope.status, 403);
+  assert.equal(outOfScope.jsonBody.code, 'PROJECT_REPO_OUT_OF_SCOPE');
+  assert.equal((await dispatch(request('POST', { ...task, dependsOn: [{ kind: 'terminal', roomId: otherRoomId, workOrderId: 'wo_other' }] }))).status, 403);
+  assert.equal((await dispatch(request('POST', { ...task, explicitApproval: true }))).status, 403);
+  const github = await dispatch(request('POST', task));
+  assert.equal(github.status, 201, JSON.stringify(github.jsonBody));
+  const githubOrder = github.jsonBody.workOrder;
+  assert.equal(githubOrder.configSnapshot.projectRepo.repo, 'acme/platform');
+  assert.equal(githubOrder.verificationStrategy, 'hub_unified_premerge');
+  const azure = await dispatch(request('POST', { ...task, targetHostId: '', candidateHostIds: ['copilot'], projectRepo: ado,
+    conflictPaths: ['src/task.js'], wakeOnTerminal: true, followup: { precondition: { kind: 'terminal' }, nextGoal: 'Review the delivery' } }));
+  assert.equal(azure.status, 201, JSON.stringify(azure.jsonBody));
+  const azureOrder = azure.jsonBody.workOrder;
+  assert.equal(azureOrder.roomId, sessionId);
+  assert.equal(azureOrder.projectId, projectId);
+  assert.equal(azureOrder.configSnapshot.projectRepo.repo, ado);
+  assert.equal(azureOrder.verificationStrategy, 'hub_unified_premerge');
+  assert.equal(azureOrder.configSnapshot.nodes.copilot.workspaceId, 'ado');
+  assert.equal(azureOrder.followupHook.wakeOnTerminal, true);
+  assert.equal(azureOrder.followupHook.projectRepo, ado);
+  const key = { workOrderId: azureOrder.workOrderId };
+  assert.equal((await read(request('GET', {}, key))).status, 200);
+  assert.equal((await read(request('GET', {}, { ...key, roomId: otherRoomId }))).status, 403);
+  const list = (roomId) => route('sessionWorkOrdersList')(request('GET', {}, { roomId, query: { compact: 'true' } }));
+  const foreignList = await list(otherRoomId);
+  assert.equal(foreignList.status, 403);
+  assert.equal(foreignList.jsonBody.code, 'PROJECT_COORDINATOR_SCOPE_DENIED');
+  const ownList = await list(sessionId);
+  assert.equal(ownList.status, 200, JSON.stringify(ownList.jsonBody));
+  assert.deepEqual(ownList.jsonBody.workOrders.map(({ workOrderId }) => workOrderId).sort(),
+    [azureOrder.workOrderId, githubOrder.workOrderId].sort());
+  assert.equal((await followup(request('POST', { action: 'dispose', disposition: 'dispatched_successor',
+    successorWorkOrder: { roomId: otherRoomId, workOrderId: 'wo_other' } }, key))).status, 403);
+  const registered = await followup(request('POST', { nextGoal: 'Check results', precondition: { kind: 'terminal' } },
+    { workOrderId: githubOrder.workOrderId }));
+  assert.equal(registered.status, 201, JSON.stringify(registered.jsonBody));
+  const appended = await route('sessionWorkOrdersAppend')(request('POST', { content: 'Also update the README' }, key));
+  assert.equal(appended.status, 200, JSON.stringify(appended.jsonBody));
+  assert.equal(appended.jsonBody.append.status, 'queued');
+  const directory = await handleProjectDirectory(request('GET'));
+  assert.equal(directory.status, 200);
+  assert.equal(directory.headers['Cache-Control'], 'no-store');
+  assert.deepEqual(directory.jsonBody.additionalRepos, [ado]);
+  assert.deepEqual(directory.jsonBody.hosts.flatMap((host) => host.workspaces.map((ws) => ws.workspaceId)), ['gh', 'ado', 'repo']);
+  assert.deepEqual(directory.jsonBody.hosts[0].controlPlane.toolchains, { node: '22.1', git: '2.50' });
+  assert.deepEqual(directory.jsonBody.workOrders.map((order) => order.workOrderId).sort(), [azureOrder.workOrderId, githubOrder.workOrderId].sort());
+  assert.doesNotMatch(JSON.stringify(directory.jsonBody), /unrelated|private-chat|\/private|secret\/other|Implement the requested/);
+  assert.equal((await handleProjectDirectory(request('GET', {}, { id: otherProjectId }))).status, 403);
+  assert.equal((await handleProjectDirectory(request('GET', {}, { headers: { 'x-hub-host-id': 'copilot', 'x-hub-host-token': 'fixture-copilot' } }))).status, 403);
+  assert.equal((await handleProjectDirectory(req('GET', 'guest', {}, projectId))).status, 403);
+  assert.equal((await handleProjectDirectory(req('GET', 'other', {}, projectId))).status, 404);
+  const broadcasts = [];
+  const send = async (event) => { broadcasts.push(event); };
+  const notify = async () => notifyProjectFollowup(store, await store.getWorkOrder(sessionId, githubOrder.workOrderId), send);
+  assert.equal((await notify()).followupHook.status, 'registered');
+  await store.mutateWorkOrder(sessionId, githubOrder.workOrderId, () => ({ patch: { status: 'completed', verificationStatus: 'verified' } }));
+  const receipt = (await notify()).followupHook;
+  assert.equal(receipt.status, 'received');
+  assert.equal(receipt.receivedMessageId, receipt.wakeMessageId);
+  assert.equal((await notify()).followupHook.receivedMessageId, receipt.receivedMessageId);
+  assert.equal(broadcasts.length, 1);
+  assert.equal((await route('sessionWorkOrdersStop')(request('POST', {}, key))).status, 200);
+  await handleProject(req('PATCH', 'owner', { archived: true }, projectId));
+  assert.equal((await handleProjectDirectory(request('GET'))).status, 403);
+  assert.equal((await dispatch(request('POST', task))).status, 403);
+});
+
+test('pinned Project ADO writes require a matching push-ready workspace at enqueue and dequeue', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const ado = 'dev.azure.com/acme/evaluations/sydney';
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ dsh: 'fixture-dsh' });
+  await store.saveAgentNode({ agentId: 'copilot', adapterType: 'copilot-cli', enabled: true });
+  const workspace = (git) => ({
+    workspaceId: 'ado', path: '/workspace/ado', git: { repo: ado, canCreatePr: false, ...git },
+  });
+  const heartbeat = (workspaceTree) => store.upsertHost({ hostId: 'copilot', adapterType: 'copilot-cli', workspaceTree });
+  const healthy = workspace({ pushHealth: 'ok', canGitPush: true });
+  const unknown = workspace({});
+  const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, additionalRepos: [ado] }))).jsonBody.project;
+  const { jsonBody: { sessionId } } = await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId));
+  const { messageId } = await store.appendMessage(sessionId, { role: 'user', senderId: 'owner', senderType: 'member', content: 'Dispatch' });
+  await store.createWorkOrder(sessionId, {
+    workOrderId: 'wo_prerequisite', projectId, status: 'running', createdBy: { memberId: 'owner' },
+    configSnapshot: { projectRepo: { repo: ado } }, conflictPaths: ['src/change.js'],
+  });
+  const create = (overrides) => routes.get('sessionWorkOrdersCreate').handler({
+    method: 'POST', url: 'http://localhost/', params: { sessionId },
+    headers: { 'x-hub-host-id': 'dsh', 'x-hub-host-token': 'fixture-dsh' },
+    json: async () => ({
+      projectCoordinatorSessionId: sessionId, sourceMessageId: messageId, targetHostId: 'copilot', projectRepo: ado,
+      prompt: 'Implement Project change', acceptanceCriteria: ['Focused tests pass'], ...overrides,
+    }),
+  });
+  await t.test('enqueue rejects either missing or unverified workspace before reserving an order', async () => {
+    for (const [tree, code] of [
+      [[], 'NO_MATCHING_WORKSPACE'],
+      [[unknown], 'TARGET_WORKSPACE_PUSH_UNVERIFIED'],
+    ]) {
+      await heartbeat(tree);
+      for (const dependency of [{ dependsOn: ['wo_prerequisite'] }, { conflictPaths: ['src/change.js'] }]) {
+        const result = await create(dependency);
+        assert.equal(result.jsonBody.code, code, JSON.stringify(result.jsonBody));
+        assert.equal(result.status, 409);
+      }
+    }
+    assert.deepEqual((await store.listWorkOrders(sessionId)).map((order) => order.workOrderId), ['wo_prerequisite']);
+  });
+  await t.test('dequeue waits for fresh push readiness without blocking readonly work', async () => {
+    await heartbeat([healthy]);
+    const result = await create({ dependsOn: ['wo_prerequisite'], prompt: 'Write after verification' });
+    assert.equal(result.status, 201, JSON.stringify(result.jsonBody));
+    assert.equal(result.jsonBody.queuedBlocked, true);
+    const id = result.jsonBody.workOrder.workOrderId;
+    await heartbeat([unknown]);
+    const readOnly = await create({ dependsOn: ['wo_prerequisite'], executionMode: 'readonly', prompt: 'Inspect the change' });
+    assert.equal(readOnly.status, 201, JSON.stringify(readOnly.jsonBody));
+    assert.equal(readOnly.jsonBody.queuedBlocked, true);
+    await store.mutateWorkOrder(sessionId, 'wo_prerequisite', () => ({
+      patch: { status: 'completed', verificationStatus: 'verified' },
+    }));
+    const promote = (orderId) => promoteQueuedBlockedWorkOrder(store, sessionId, orderId);
+    for (const tree of [[], [unknown]]) {
+      await heartbeat(tree);
+      assert.equal((await promote(id)).state, 'no_healthy_host');
+      assert.equal((await store.getWorkOrder(sessionId, id)).status, 'queued_blocked');
+      assert.equal((await store.listPendingTurns('copilot')).length, 0);
+    }
+    assert.equal((await promote(readOnly.jsonBody.workOrder.workOrderId)).state, 'dispatched');
+    await heartbeat([healthy]);
+    assert.equal((await promote(id)).state, 'dispatched');
+    assert.equal((await store.getWorkOrder(sessionId, id)).configSnapshot.nodes.copilot.workspaceId, 'ado');
+  });
+});
 
 test('links an eligible existing session but refuses Super Master, shared, and already bound sessions', async (t) => {
   const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
