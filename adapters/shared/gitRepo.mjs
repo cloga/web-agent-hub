@@ -8,7 +8,8 @@ import { promisify } from 'node:util';
 import { resolveGhExecutable, resolveGitExecutable } from './gitExec.mjs';
 import adoGit from '../../api/src/lib/adoGit.cjs';
 
-const { ADO_HOST, isAdoGitHost, parseAdoGitRepo } = adoGit;
+const { ADO_HOST, isAdoGitHost, parseAdoGitRepo, parseAdoPrUrl } = adoGit;
+export { parseAdoGitRepo, parseAdoPrUrl };
 const SAFE_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/;
 const SAFE_HOST_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,120}[a-zA-Z0-9])?$/;
 const SAFE_REF_RE = /^[a-zA-Z0-9._/-]{1,120}$/;

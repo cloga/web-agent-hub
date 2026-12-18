@@ -23,6 +23,7 @@ const INCLUDE_FILES = [
   'adapters/copilot-worker/src/supervisor.mjs',
   'adapters/copilot-worker/src/releaseBundle.mjs',
   'adapters/shared/abortable.mjs',
+  'adapters/shared/adoPr.mjs',
   'adapters/shared/attachments.mjs',
   'adapters/shared/azureAuth.mjs',
   'adapters/shared/azureProcess.mjs',

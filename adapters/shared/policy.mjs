@@ -56,6 +56,7 @@ const ADO_MCP_SERVERS = new Set(['ado', 'azure-devops']);
 const ADO_MCP_READ_TOOLS = new Set([
   'repo_repository', 'repo_get_repo_by_name_or_id',
   'repo_pull_request', 'repo_get_pull_request_by_id', 'repo_list_pull_request_policy_evaluations',
+  'repo_pull_request_thread',
   'repo_list_pull_request_iterations', 'repo_list_pull_request_iteration_changes', 'repo_get_pull_request_changes',
   'repo_file', 'repo_get_file_content', 'repo_list_directory',
   'pipelines_build', 'pipelines_list_builds', 'pipelines_get_builds', 'pipelines_get_build_status',

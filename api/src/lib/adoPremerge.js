@@ -23,6 +23,9 @@ function validateAdoReview(candidate, observation, baselineRef) {
   const identity = normalizeAdoPr(observation, candidate.repo);
   if (!identity || identity.headSha !== candidate.headSha || identity.prNumber !== candidate.prNumber) return null;
 
+  const hasThreadReview = Object.hasOwn(observation, 'threadsReviewed') || Object.hasOwn(observation, 'unresolvedThreadCount');
+  if (hasThreadReview && (observation.threadsReviewed !== true || observation.unresolvedThreadCount !== 0)) return null;
+
   const targetSha = fullSha(observation.targetSha);
   const mergeBaseSha = fullSha(observation.mergeBaseSha);
   const mergeSha = fullSha(observation.mergeSha);
@@ -53,6 +56,7 @@ function validateAdoReview(candidate, observation, baselineRef) {
   }
   return {
     ...identity, status: 'active', isDraft: false, diffReviewed: true, requiredPoliciesReviewed: true,
+    ...(hasThreadReview ? { threadsReviewed: true, unresolvedThreadCount: 0 } : {}),
     targetRef, targetSha, mergeBaseSha, ...(mergeSha ? { mergeSha } : {}), requiredChecks: names, checkRuns,
   };
 }

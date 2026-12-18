@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { stripVTControlCharacters } from 'node:util';
 import { resolveGitHubProfileForRepo } from '../githubAuth.mjs';
 import { applyGitHubHttpsReadiness } from '../gitRepo.mjs';
+import { ADO_PR_LIFECYCLE_CONTRACT_VERSION } from '../adoPr.mjs';
 import { UNIFIED_PREMERGE_CONTRACT_VERSION } from '../premerge.mjs';
 
 export const DEFERRED_DRAINING_STEER_GRACE_MS = 8000;
@@ -273,6 +274,7 @@ export const transportMethods = {
           unifiedPremerge: true,
           unifiedPremergeContractVersion: UNIFIED_PREMERGE_CONTRACT_VERSION,
           adoReadonlyPrReview: true,
+          adoPrLifecycleContractVersion: ADO_PR_LIFECYCLE_CONTRACT_VERSION,
           pendingTurnWakeup: true,
           hubMemoryRecall: true,
         },

@@ -324,6 +324,19 @@ test('ADO required check names use one case-insensitive, unambiguous binding', (
   }
 });
 
+test('ADO review accepts legacy receipts and fails closed on incomplete or unresolved opt-in thread review', () => {
+  const { validateAdoReview } = require('../src/lib/adoPremerge');
+  const review = (patch) => validateAdoReview(ADO_READY, { ...ADO_OBSERVATION, ...patch }, 'main');
+  assert.equal(Object.hasOwn(review({}), 'threadsReviewed'), false);
+  const threads = { threadsReviewed: true, unresolvedThreadCount: 0 };
+  assert.deepEqual(review(threads), { ...ADO_OBSERVATION, ...threads });
+  for (const patch of [
+    { threadsReviewed: true }, { unresolvedThreadCount: 0 },
+    { ...threads, threadsReviewed: false }, { ...threads, unresolvedThreadCount: 1 },
+    { ...threads, unresolvedThreadCount: '0' },
+  ]) assert.equal(review(patch), null);
+});
+
 for (const [adapterType, outcome] of [
   ['copilot-cli', 'approve'], ['dsh', 'approve'], ['dsh', 'reject_rework'],
   ['dsh', 'expired review'], ['dsh', 'lost repo binding'],

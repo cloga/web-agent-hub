@@ -1,3 +1,5 @@
+import { parseAdoGitRepo } from './gitRepo.mjs';
+
 const FULL_SHA_RE = /^[a-f0-9]{40}$/i;
 const TRUSTED_WAIT_KINDS = new Set(['critic', 'ci', 'background_job', 'subagent']);
 const IN_FLIGHT_STATUSES = new Set(['queued', 'in_progress', 'waiting']);
@@ -20,7 +22,8 @@ export function normalizeDeliveryBinding(raw) {
   const roomId = String(raw.roomId || raw.workOrderRoomId || '').trim().slice(0, 120);
   const sessionId = String(raw.sessionId || '').trim().slice(0, 120);
   const turnId = String(raw.turnId || '').trim().slice(0, 120);
-  const repo = String(raw.repo || raw.projectRepo?.repo || '').trim().slice(0, 160);
+  const rawRepo = String(raw.repo || raw.projectRepo?.repo || '').trim();
+  const repo = parseAdoGitRepo(rawRepo)?.repo === rawRepo ? rawRepo : rawRepo.slice(0, 160);
   const prNumber = normalizePositiveInt(raw.prNumber);
   const headSha = normalizeFullSha(raw.headSha || raw.commitSha || '');
   const deliveryKey = String(raw.deliveryKey || '').trim().slice(0, 80);

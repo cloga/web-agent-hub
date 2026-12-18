@@ -1,5 +1,7 @@
 import { stripVTControlCharacters } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import { parseAdoRepoParts } from './adoPr.mjs';
+import { parseAdoPrUrl } from './gitRepo.mjs';
 import {
   githubChildEnvironment,
   launchGitHubProcess,
@@ -19,6 +21,7 @@ const RISK_TIERS = new Set(['L1', 'L2', 'L3']);
 const PASSING_CONCLUSIONS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 const PENDING_STATUSES = new Set(['QUEUED', 'IN_PROGRESS', 'PENDING', 'WAITING', 'REQUESTED', 'EXPECTED']);
 const BLOCKED_MERGE_STATES = new Set(['DIRTY', 'BEHIND', 'BLOCKED', 'DRAFT']);
+const ADO_LIVE_E2E_TRACKS = ['canary_observation', 'protocol_live', 'api_live', 'web_live'];
 
 export function normalizeFullSha(value) {
   const raw = String(value || '').trim();
@@ -28,7 +31,9 @@ export function normalizeFullSha(value) {
 // A candidate belongs to one execution turn. Only the final receipt can publish it.
 export function createPrReadyTool(binding) {
   const { repo, workOrderId, roomId, sessionId, turnId } = binding;
-  if (!workOrderId || !roomId || !sessionId || !turnId || !REPO_SLUG_RE.test(repo)) return null;
+  const ado = parseAdoRepoParts(repo);
+  const isAdo = Boolean(ado && ado.canonicalRepo === repo);
+  if (!workOrderId || !roomId || !sessionId || !turnId || (!isAdo && !REPO_SLUG_RE.test(repo))) return null;
   let candidate;
   let closed = false;
   let conflict = false;
@@ -42,11 +47,16 @@ export function createPrReadyTool(binding) {
       description: 'Names of checks observed completed/success on this exact head, including all required checks.',
     },
     requiresHumanApproval: { type: 'boolean' },
+    ...(isAdo ? {
+      prUrl: { type: 'string', description: 'Optional browser PR URL in the bound Azure DevOps repository.' },
+      live_e2e: { type: 'object', properties: { track: { type: 'string', enum: ADO_LIVE_E2E_TRACKS } },
+        required: ['track'], additionalProperties: false },
+    } : {}),
   };
   return {
     name: 'submit_pr_ready',
     turnBound: true,
-    description: `Stage the final PR candidate for ${repo} after green CI. This does not approve or merge; the Hub independently verifies GitHub.`,
+    description: `Stage the final PR candidate for ${repo} after green CI. This does not approve or merge; the Hub independently verifies ${isAdo ? 'Azure DevOps' : 'GitHub'}.`,
     parameters: { type: 'object', properties, required: ['prNumber', 'headSha', 'riskTier', 'passedChecks'], additionalProperties: false },
     execute(args = {}) {
       if (closed) return { ok: false, code: 'TURN_INACTIVE', error: 'The delivery turn has ended.' };
@@ -55,8 +65,16 @@ export function createPrReadyTool(binding) {
       }
       const { prNumber, riskTier, passedChecks, requiresHumanApproval } = args;
       const headSha = typeof args.headSha === 'string' && normalizeFullSha(args.headSha);
+      const validNumber = Number.isSafeInteger(prNumber) && prNumber > 0;
+      const adoPr = isAdo && validNumber
+        ? parseAdoPrUrl(Object.hasOwn(args, 'prUrl') ? args.prUrl : `${ado.webBaseUrl}/pullrequest/${prNumber}`) : null;
+      const liveE2e = args.live_e2e;
       if (Object.keys(args).some((name) => !Object.hasOwn(properties, name))
-        || !Number.isSafeInteger(prNumber) || prNumber < 1 || !headSha || !RISK_TIERS.has(riskTier)
+        || !validNumber || !headSha || !RISK_TIERS.has(riskTier)
+        || (isAdo && (!adoPr || adoPr.repo !== repo || adoPr.prNumber !== prNumber))
+        || (Object.hasOwn(args, 'live_e2e') && (!liveE2e || typeof liveE2e !== 'object' || Array.isArray(liveE2e)
+          || !Object.hasOwn(liveE2e, 'track')
+          || Object.keys(liveE2e).length !== 1 || !ADO_LIVE_E2E_TRACKS.includes(liveE2e.track)))
         || (binding.prNumber && binding.prNumber !== prNumber) || (binding.headSha && binding.headSha !== headSha)
         || (requiresHumanApproval !== undefined && typeof requiresHumanApproval !== 'boolean')
         || !Array.isArray(passedChecks) || !passedChecks.length || passedChecks.length > 64
@@ -66,7 +84,9 @@ export function createPrReadyTool(binding) {
       }
       const requiredChecks = passedChecks.map((name) => name.trim()).sort();
       const next = {
-        state: 'pr_ready', repo, prNumber, prUrl: `https://github.com/${repo}/pull/${prNumber}`, headSha, riskTier,
+        state: 'pr_ready', repo, prNumber, prUrl: adoPr?.prUrl ?? `https://github.com/${repo}/pull/${prNumber}`, headSha, riskTier,
+        ...(isAdo ? { provider: 'ado' } : {}),
+        ...(liveE2e ? { live_e2e: { track: liveE2e.track } } : {}),
         ...(requiresHumanApproval || riskTier === 'L3' ? { requiresHumanApproval: true } : {}),
         requiredChecks,
         checkRuns: requiredChecks.map((name) => ({ name, headSha, status: 'completed', conclusion: 'success' })),
