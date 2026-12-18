@@ -59,7 +59,11 @@ CAS that reserves the human queue head. A durable withdrawal intent rearms
 the exact work-order receipts without charging a retry; heartbeat drain
 reconciles interruptions. After poll exposure (even before ACK), human input
 stays queued and gets a message sequence only on dequeue. Explicit native
-Steer and Native Replay keep their existing paths. Regression coverage:
+Steer and Native Replay keep their existing paths. A normal send or composer
+Steer returns the saved turn when its own input was dequeued during the
+request, or a fresh queue snapshot if the input is still waiting. Draining
+an older item does not acknowledge the new input as dispatched. Explicit
+Queue still acknowledges enqueue with the latest snapshot. Regression coverage:
 `session-queue-api.test.js`, `work-order-followup.test.js`, and
 `chat-rendering.test.js`.
    Legacy replies can preview the source when it is loaded in the current timeline.

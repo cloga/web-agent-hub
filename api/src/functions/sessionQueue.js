@@ -5,6 +5,7 @@ const {
 } = require('../lib/turnLiveness');
 
 const { isDeepStrictEqual } = require('node:util');
+const { randomUUID } = require('node:crypto');
 const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
 const {
   appendDispatchLeaseSeq, bindWorkOrderTurn, findBoundAppend, findBoundMainNode, findStoredAppendReceipt, getMainReceipt, isActiveAppend,
@@ -641,18 +642,56 @@ async function submitSessionTurn(store, sessionId, member, body, options) {
   }
 }
 
-async function submitInteractiveSessionTurn(store, session, member, body) {
-  const { submitTurnForMember } = require('./sessions');
-  const response = await submitTurnForMember(store, session, member, body, { queueIngress: true, superMasterLeaseWaitMs: 3000 });
-  if (response.status === 202 && response.jsonBody.queued) {
-    const { sessionId } = response.jsonBody;
-    try {
-      await drainSessionQueue(store, sessionId);
-    } catch (error) {
-      console.error('[session.queue] Accepted input retained for heartbeat drain.', sessionId, error.message);
+function submittedQueueItemId(session, member, clientItemId) {
+  return session.queueReceipts?.find((receipt) =>
+    receipt.memberId === member.memberId && receipt.clientItemId === clientItemId)?.itemId;
+}
+
+async function queuedSubmissionBody(store, session, member, clientItemId, drained) {
+  if (!session) throw new QueueError(404, 'Session not found.');
+  const itemId = submittedQueueItemId(session, member, clientItemId);
+  if (itemId) {
+    const turnId = `t_${itemId}`;
+    if (drained?.status === 202 && drained.jsonBody.turnId === turnId) return drained.jsonBody;
+    if (session.queuedTurns?.some((item) => item.id === itemId)) {
+      return { ...queueSnapshot(session), queued: true };
+    }
+    // Another drain (or the original request on a retry) may already have consumed this item.
+    const message = await store.getMessage(session.sessionId, `m_${turnId}`);
+    if (message?.role === 'user' && message.turnId === turnId) {
+      return { turnId, message, realtimeDispatched: false };
     }
   }
-  return response;
+  throw new QueueError(409, 'The submitted message is no longer queued and no saved turn was found.');
+}
+
+async function submitInteractiveSessionTurn(store, session, member, body) {
+  const { submitTurnForMember } = require('./sessions');
+  const clientItemId = String(body.clientItemId || randomUUID());
+  const response = await submitTurnForMember(store, session, member, { ...body, clientItemId }, {
+    queueIngress: true, superMasterLeaseWaitMs: 3000,
+  });
+  if (response.status !== 202 || !response.jsonBody.queued) return response;
+  const { sessionId, session: successor, previousSession, notice, systemMessages } = response.jsonBody;
+  let drained;
+  try {
+    drained = await drainSessionQueue(store, sessionId);
+  } catch (error) {
+    console.error('[session.queue] Drain failed after input was accepted.', sessionId, error.message);
+  }
+  try {
+    const result = await queuedSubmissionBody(store, await store.getSession(sessionId), member, clientItemId, drained);
+    return {
+      ...response,
+      jsonBody: {
+        ...(successor ? { session: successor, previousSession, notice } : {}),
+        ...result,
+        ...(systemMessages?.length ? { systemMessages: [...systemMessages, ...(result.systemMessages || [])] } : {}),
+      },
+    };
+  } catch (error) {
+    return errorResponse(error);
+  }
 }
 
 const TURN_ID_EPOCH_RE = /^t_(\d{13})_/;
@@ -1305,13 +1344,13 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
       if (isInteractiveSuperMasterSession(session)) {
         if (session.memberId !== member.memberId) throw new QueueError(403, 'Only the Super Master owner may send this session.');
         if (!session.queuedTurns?.some((item) => item.id === itemId)) throw new QueueError(404, 'Queued message not found.');
-        const steered = await service.drain(sessionId, { steerItemId: itemId, member });
-        if (!steered) await service.drain(sessionId);
+        const drained = await service.drain(sessionId, { steerItemId: itemId, member }) ?? await service.drain(sessionId);
+        const receipt = drained?.jsonBody.turnId === `t_${itemId}` ? drained : null;
         const snapshot = queueSnapshot(await store.getSession(sessionId));
         return {
-          status: steered?.status ?? 202,
+          status: receipt?.status ?? 202,
           headers: { 'Cache-Control': 'no-store' },
-          jsonBody: { ...steered?.jsonBody, ...snapshot, queued: snapshot.queuedTurns.some((item) => item.id === itemId) },
+          jsonBody: { ...receipt?.jsonBody, ...snapshot, queued: snapshot.queuedTurns.some((item) => item.id === itemId) },
         };
       }
       const response = await service.drain(sessionId, { steerItemId: itemId, member });
@@ -1336,12 +1375,16 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
     const body = suppliedBody || await readBody(request, method === 'DELETE');
     await service.mutate(sessionId, member, method, itemId, body);
     if (method === 'POST' && steerOnEnqueue) {
+      const clientItemId = String(body.clientItemId);
       const current = await store.getSession(sessionId);
-      const item = current.queuedTurns?.find((row) => row.clientItemId === body.clientItemId && row.createdBy === member.memberId);
-      if (item) {
-        const steered = await service.drain(sessionId, { steerItemId: item.id, member });
-        if (steered) return steered;
-      }
+      const steerItemId = submittedQueueItemId(current, member, clientItemId);
+      const steered = current.queuedTurns?.some((item) => item.id === steerItemId)
+        ? await service.drain(sessionId, { steerItemId, member }) : null;
+      const drained = steered ?? await service.drain(sessionId);
+      return {
+        status: 202, headers: { 'Cache-Control': 'no-store' },
+        jsonBody: await queuedSubmissionBody(store, await store.getSession(sessionId), member, clientItemId, drained),
+      };
     }
     // Editing, clearing or sorting while idle can be the last event after the previous host turn ended.
     await service.drain(sessionId);
