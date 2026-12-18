@@ -144,7 +144,7 @@ async function compactProjectLead(store, session, host) {
     role: 'system', content: '已原地压缩上下文，历史消息与队列完整保留。',
     compactMeta: { runnerEpoch: updated.runnerEpoch },
   });
-  return { session: updated, message };
+  return { session: updated, message, notice: message.content };
 }
 
 async function rolloverProjectLead(store, project, session, host) {
@@ -174,8 +174,9 @@ async function rolloverProjectLead(store, project, session, host) {
   });
   if (!matchesProjectPhase(project, next) || next.previousSessionId !== previousId) throw projectLeadConflict();
   const successor = await store.updateSession(nextId, { compactCheckpoint: session.compactCheckpoint, projectHandoverPending: true });
+  const notice = '已开启新阶段并交接项目上下文。旧阶段仍可回看。';
   await store.appendMessage(nextId, {
-    messageId: `m_phase_${nextId}`, role: 'system', content: '已开启新阶段并交接项目上下文。旧阶段仍可回看。',
+    messageId: `m_phase_${nextId}`, role: 'system', content: notice,
     resetMeta: { previousSessionId: previousId },
   }, { insertOnly: true });
   const previousSession = await store.updateSession(previousId, {
@@ -186,7 +187,7 @@ async function rolloverProjectLead(store, project, session, host) {
     if (!latest || latest.archived || latest.coordinatorPending || !matchesCoordinator(latest, session)) throw projectLeadConflict();
     try {
       const saved = await store.saveProject(memberId, { ...latest, coordinatorSessionId: nextId }, { expected: latest });
-      return { project: saved, session: successor, previousSession, sessionId: nextId };
+      return { project: saved, session: successor, previousSession, sessionId: nextId, notice };
     } catch (error) {
       if (error.code !== 'PROJECT_CHANGED' || attempt === 7) throw error;
     }

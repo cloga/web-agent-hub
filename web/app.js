@@ -2142,8 +2142,14 @@
     return session?.sessionRole === 'project_coordinator' && !session.isSuperMaster
       && !isRoomSession(session) && !session.workOrderId && !session.targetWorkOrderId;
   }
+  function isCoordinatorChat(session) {
+    return Boolean(session?.isSuperMaster || isProjectLead(session));
+  }
+  function usesDirectHistory(session) {
+    return !isRoomSession(session) && !isCoordinatorChat(session);
+  }
   function isArchivedChatPhase(session) {
-    return Boolean((session?.isSuperMaster || isProjectLead(session)) && (session.archivedAt || session.rolloverTargetId));
+    return Boolean(isCoordinatorChat(session) && (session.archivedAt || session.rolloverTargetId));
   }
   function canManageProjectLead(session) {
     return isProjectLead(session) && session.memberId === state.member?.memberId
@@ -9236,7 +9242,7 @@
     const isSm = editable && active.isSuperMaster;
     const once = editable ? getComposerReasoningOverride(active) : null;
     const pref = editable ? active.chatPreferences?.reasoning?.value : null;
-    const allowsAdaptive = editable && (isSm || isProjectLead(active));
+    const allowsAdaptive = editable && isCoordinatorChat(active);
     const current = pref?.mode === 'model-default' ? 'auto' : pref?.mode === 'adaptive' && allowsAdaptive ? 'adaptive' : pref?.effort;
     let label = '推理深度：当前会话不可调整';
     if (once?.effort) {
@@ -9250,7 +9256,7 @@
     els.smReasoningOptions.classList.toggle('hidden', !editable);
     els.smReasoningUnavailable.classList.toggle('hidden', editable);
     els.smReasoningScopeNote.classList.toggle('hidden', !isSm);
-    els.smReasoningOnceToggle.querySelector('strong').textContent = isSm ? '仅本轮覆写（旧版即时发送）' : '仅本轮覆写';
+    els.smReasoningOnceToggle.querySelector('strong').textContent = allowsAdaptive ? '仅本轮覆写（旧版即时发送）' : '仅本轮覆写';
     els.smReasoningOnceToggle.querySelector('small').classList.toggle('hidden', !isSm);
     els.smReasoningOnceToggle.setAttribute('aria-checked', String(Boolean(once)));
     els.smReasoningStatus.textContent = label;
@@ -10191,10 +10197,15 @@
   }
 
   let inlineSuperMasterRolloverPending = false;
-  function syncInlineSuperMasterRolloverButton(button = els.messages.querySelector('[data-action="inline-sm-rollover"]')) {
-    if (!button) return;
-    button.disabled = inlineSuperMasterRolloverPending;
-    button.textContent = inlineSuperMasterRolloverPending ? '正在开启…' : '开启新阶段';
+  let projectPhaseAction = '';
+  function syncInlineRolloverButtons(button) {
+    const buttons = button ? [button] : els.messages.querySelectorAll('[data-action="inline-sm-rollover"], [data-action="inline-project-rollover"]');
+    for (const control of buttons) {
+      const project = control.dataset.action === 'inline-project-rollover';
+      control.disabled = project ? Boolean(projectPhaseAction) : inlineSuperMasterRolloverPending;
+      const opening = project ? projectPhaseAction === 'rollover' : inlineSuperMasterRolloverPending;
+      control.textContent = opening ? '正在开启…' : '开启新阶段';
+    }
   }
 
   async function rolloverSuperMasterSession({ compact = false, inline = false } = {}) {
@@ -10205,7 +10216,7 @@
     for (const button of buttons) button.disabled = true;
     if (inline) {
       inlineSuperMasterRolloverPending = true;
-      syncInlineSuperMasterRolloverButton();
+      syncInlineRolloverButtons();
     }
     if (els.smPolicyError) els.smPolicyError.classList.add('hidden');
     try {
@@ -10236,33 +10247,42 @@
       for (const button of buttons) button.disabled = false;
       if (inline) {
         inlineSuperMasterRolloverPending = false;
-        syncInlineSuperMasterRolloverButton();
+        syncInlineRolloverButtons();
       }
     }
   }
 
-  let projectPhaseChanging = false;
-  async function changeProjectLeadPhase(action) {
+  async function changeProjectLeadPhase(action, { inlineSessionId } = {}) {
     const active = getActiveSession();
-    if (!canManageProjectLead(active) || projectPhaseChanging) throw new Error('当前项目会话无法切换阶段。');
-    projectPhaseChanging = true;
+    if ((inlineSessionId && state.activeSessionId !== inlineSessionId) || !canManageProjectLead(active) || projectPhaseAction) {
+      if (inlineSessionId) return;
+      throw new Error('当前项目会话无法切换阶段。');
+    }
+    projectPhaseAction = action;
+    syncInlineRolloverButtons();
     try {
       const data = await api(`/api/projects/${encodeURIComponent(active.projectId)}/coordinator`, {
         method: 'POST', body: JSON.stringify({ action, fromSessionId: active.sessionId }),
       });
       rememberSuperMasterTransition(data.session, data.previousSession, { carryQueue: false });
       window.HubProjects?.remember(data.project);
-      if (state.activeSessionId !== active.sessionId) return;
-      if (data.session.sessionId !== active.sessionId) {
-        const draft = els.promptInput.value;
-        if (draft && !readDraft(data.session.sessionId)) saveDraft(data.session.sessionId, draft);
-        await selectSession(data.session.sessionId);
-      } else if (data.message) {
-        state.messages = mergePagedMessages(state.messages, [data.message]);
-        renderMessages();
+      if (state.activeSessionId === active.sessionId) {
+        if (data.session.sessionId !== active.sessionId) {
+          const draft = els.promptInput.value;
+          if (draft && !readDraft(data.session.sessionId)) saveDraft(data.session.sessionId, draft);
+          await selectSession(data.session.sessionId);
+        } else if (data.message) {
+          state.messages = mergePagedMessages(state.messages, [data.message]);
+          renderMessages();
+        }
       }
+      showTurnRailPreview('Project Lead', data.notice || (action === 'compact' ? '已原地压缩上下文。' : '已开启新阶段，旧阶段仍可回看。'), 4000);
+    } catch (error) {
+      if (!inlineSessionId) throw error;
+      showTurnRailPreview('开启新阶段失败', formatSyncNetworkError(error, '请重试。'), 5000, { tone: 'error' });
     } finally {
-      projectPhaseChanging = false;
+      projectPhaseAction = '';
+      syncInlineRolloverButtons();
     }
   }
 
@@ -11020,7 +11040,7 @@
     button.type = 'button';
     button.className = 'context-compact-action-btn';
     button.dataset.action = action;
-    if (action === 'inline-sm-rollover') syncInlineSuperMasterRolloverButton(button);
+    if (action === 'inline-sm-rollover' || action === 'inline-project-rollover') syncInlineRolloverButtons(button);
     else button.textContent = label;
     button.addEventListener('click', onClick);
     divider.append(text, button);
@@ -11107,7 +11127,7 @@
     }
     const activeRoomForOrder = activeSession;
     const inRoomRender = isRoomSession(activeRoomForOrder);
-    const directHistory = !inRoomRender && !activeRoomForOrder?.isSuperMaster;
+    const directHistory = usesDirectHistory(activeSession);
     const activeSingleStream = !inRoomRender && state.streamingTurnId
       ? state.sessionStreams.get(state.activeSessionId) || {
         turnId: state.streamingTurnId, text: state.streamingText, tool: state.streamingTool, tools: state.streamingTools,
@@ -11326,9 +11346,8 @@
         if (msgIdx === latestCompactIndex && !(native && state.messagePaging.hasNewer)) {
           if (isProjectLead(activeSession)) {
             action = {
-              action: 'inline-project-rollover', label: '开启新阶段',
-              onClick: () => changeProjectLeadPhase('rollover').catch((error) =>
-                showTurnRailPreview('开启新阶段失败', error.message, 5000, { tone: 'error' })),
+              action: 'inline-project-rollover',
+              onClick: () => changeProjectLeadPhase('rollover', { inlineSessionId: activeSession.sessionId }),
             };
           } else if (native) {
             action = {
@@ -14366,7 +14385,7 @@
     const targetSid = env.sessionId || state.activeSessionId;
     const isActive = !env.sessionId || env.sessionId === state.activeSessionId;
     const roomSession = state.sessions.find((s) => s.sessionId === targetSid);
-    const directHistory = !isRoomSession(roomSession) && !roomSession?.isSuperMaster;
+    const directHistory = usesDirectHistory(roomSession);
     const incomingTurn = env.turnId || env.payload?.turnId;
     if (['turn.delta', 'turn.tool', 'turn.approval_request', 'turn.question_request'].includes(env.type)
       || (env.type === 'turn.state' && env.payload?.active)) {
@@ -15499,7 +15518,7 @@
       forgetProvisionalFinals(sessionId, incoming);
       state.messages = mergePagedMessages(state.messages,
         mergePendingSuperMasterRuns(paging, incoming, incoming[0], state.messages[0] || incoming.at(-1), !data.hasMore),
-        { directHistory: !isRoomSession(active) && !active?.isSuperMaster });
+        { directHistory: usesDirectHistory(active) });
       paging.hasMore = Boolean(data.hasMore);
       paging.nextBeforeCursor = data.nextBeforeCursor;
       paging.viewingOlder = true;
@@ -15604,7 +15623,7 @@
     }
     const active = data.session || state.sessions.find((session) => session.sessionId === sessionId);
     forgetProvisionalFinals(sessionId, incoming);
-    state.messages = mergeVisibleMessages(incoming, { latestPage: true, directHistory: active?.kind !== 'room' && !active?.isSuperMaster });
+    state.messages = mergeVisibleMessages(incoming, { latestPage: true, directHistory: usesDirectHistory(active) });
     boundMessageWindow();
     if (data.session) {
       if (state.member?.role === 'owner' && data.session.githubAuthStatuses?.length) getGithubAuth().restoreSession(data.session);
@@ -18373,10 +18392,10 @@
       renderMessages({ forceScroll: true });
 
       const activeForTurn = state.sessions.find((s) => s.sessionId === targetSessionId);
-      const handoff = activeForTurn?.isSuperMaster && Boolean(activeForTurn.lastSuperMasterHostId
+      const handoff = isCoordinatorChat(activeForTurn) && Boolean(activeForTurn.lastSuperMasterHostId
         && activeForTurn.lastSuperMasterHostId !== activeForTurn.hostId);
       const handoffLabel = '正在准备交接上下文…';
-      const turnReasoningOverride = !retrySteerBody && (!activeForTurn?.isSuperMaster || deliveryMode === 'normal')
+      const turnReasoningOverride = !retrySteerBody && (!isCoordinatorChat(activeForTurn) || deliveryMode === 'normal')
         ? getComposerReasoningOverride(activeForTurn) : null;
       const body = retrySteerBody || {
         prompt,
@@ -18433,7 +18452,7 @@
         if (state.activeSessionId === targetSessionId) {
           state.messages = state.messages.filter((message) => message.messageId !== optimisticId);
           renderMessages();
-          showTurnRailPreview('Super Master', '消息已加入队列，将按顺序执行。', 4000);
+          showTurnRailPreview(isProjectLead(activeForTurn) ? 'Project Lead' : 'Super Master', '消息已加入队列，将按顺序执行。', 4000);
         }
         return;
       }
@@ -18622,7 +18641,7 @@
     const activeSession = getActiveSession();
     if (!sessionId || isReadonlyWatchSession(activeSession)) return;
     const turnReasoningOverride = getComposerReasoningOverride(activeSession);
-    if (activeSession?.isSuperMaster && turnReasoningOverride?.effort) {
+    if (isCoordinatorChat(activeSession) && turnReasoningOverride?.effort) {
       showMsgActionToast('旧版仅本轮推理不支持排队，请关闭覆写后加入队列。');
       return;
     }
@@ -18659,7 +18678,7 @@
   async function submitComposerDraft(deliveryMode) {
     if (isComposerPreferenceSavePending()) return;
     const session = getActiveSession();
-    if (deliveryMode === 'steer' && (session?.isSuperMaster || isProjectLead(session)) && getComposerReasoningOverride(session)?.effort) {
+    if (deliveryMode === 'steer' && isCoordinatorChat(session) && getComposerReasoningOverride(session)?.effort) {
       showMsgActionToast('旧版仅本轮推理不支持插队，请先关闭覆写。');
       return;
     }

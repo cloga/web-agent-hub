@@ -19,12 +19,12 @@ test('inline native rollover shares the request lock and routes failures to the 
   const active = { sessionId: 'sm', isSuperMaster: true };
   const requests = [];
   const previews = [];
-  const button = {};
+  const button = { dataset: { action: 'inline-sm-rollover' } };
   const policyError = { classList: { add() {}, remove: () => assert.fail('hidden policy error was used') } };
   let reject;
   const context = vm.createContext({
     inlineSuperMasterRolloverPending: false,
-    els: { messages: { querySelector: () => button }, smRolloverBtn: {}, smPolicyError: policyError },
+    els: { messages: { querySelectorAll: () => [button] }, smRolloverBtn: {}, smPolicyError: policyError },
     getActiveSession: () => active, isWritableSuperMasterSession: () => true,
     api: (url, options) => {
       requests.push([url, JSON.parse(options.body)]);
@@ -33,7 +33,7 @@ test('inline native rollover shares the request lock and routes failures to the 
     formatSyncNetworkError: (error) => error.message,
     showTurnRailPreview: (_title, text, _duration, { tone }) => previews.push([text, tone]),
   });
-  load(context, 'syncInlineSuperMasterRolloverButton', 'rolloverSuperMasterSession');
+  load(context, 'syncInlineRolloverButtons', 'rolloverSuperMasterSession');
   const request = context.rolloverSuperMasterSession({ inline: true });
   await context.rolloverSuperMasterSession({ compact: true });
   assert.equal(button.disabled, true);
@@ -158,7 +158,7 @@ function fixture() {
     showTurnRailPreview(...args) { calls.errors.push(args); },
   });
   load(context, 'computeMessagesRenderSignature', 'captureMessageDetails', 'restoreMessageDetails',
-    'isProjectLead', 'isArchivedChatPhase',
+    'isProjectLead', 'isCoordinatorChat', 'usesDirectHistory', 'isArchivedChatPhase',
     'mergeWorkOrderSnapshot', 'findCachedWorkOrderById', 'upsertSuperMasterWorkOrder', 'refreshSuperMasterWorkOrderViews',
     'getRoomWorkOrders', 'upsertRoomWorkOrder', 'renderSuperMasterLedgerError',
     'readWorkOrderLedger', 'loadSuperMasterPanelState', 'reloadSuperMasterPanelState', 'syncSuperMasterAndSessionState', 'handleHubEvent',

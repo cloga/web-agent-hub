@@ -9,6 +9,7 @@ const { sendToGroup } = require('./webPubSub');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { pendingTurnDigest } = require('./store');
 const { normalizeNativeCompaction, NATIVE_COMPACTION_REASON } = require('./storeShared');
+const { isInteractiveProjectLead } = require('./projects');
 const {
   buildCompactCheckpoint, contextPressure, runnerEpoch, MAX_RUNNER_EPOCH,
   isOrdinarySuperMaster, isInteractiveSuperMasterSession, hasSuperMasterPhaseQueueWork, isNativeContextBootstrap,
@@ -99,7 +100,7 @@ async function postSuperMasterNotice(store, session, content, metadata = {}, { i
 }
 
 async function postNativeCompactionNotice(store, session, reply, rawStats) {
-  if (!isInteractiveSuperMasterSession(session) || reply.role !== 'assistant' || reply.hidden
+  if ((!isInteractiveSuperMasterSession(session) && !isInteractiveProjectLead(session)) || reply.role !== 'assistant' || reply.hidden
     || typeof reply.turnId !== 'string' || !reply.turnId) return;
   const stats = normalizeNativeCompaction(rawStats);
   if (!stats) return;
