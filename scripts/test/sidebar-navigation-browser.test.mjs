@@ -338,17 +338,18 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       locale: 'zh-CN', reducedMotion: 'reduce', serviceWorkers: 'block' });
     page.setDefaultTimeout(8000);
     const errors = [];
-    const hostError = (url) => new URL(url, site.url).pathname === '/api/projects/proj_platform/hosts';
+    const allowed503 = (url) => ['/api/projects/proj_platform/hosts', '/api/projects/proj_platform/coordinator']
+      .includes(new URL(url, site.url).pathname);
     const expectedErrors = [];
     page.on('console', (message) => {
-      if (message.type() === 'error' && !(hostError(message.location().url) && message.text().includes('503'))) {
+      if (message.type() === 'error' && !(allowed503(message.location().url) && message.text().includes('503'))) {
         errors.push(message.text());
       }
     });
     page.on('pageerror', (error) => errors.push(error.message));
     page.on('requestfailed', (request) => errors.push(`${request.method()} ${request.url()}: ${request.failure()?.errorText}`));
     page.on('response', (response) => {
-      if (response.status() === 503 && hostError(response.url())) expectedErrors.push(503);
+      if (response.status() === 503 && allowed503(response.url())) expectedErrors.push(new URL(response.url()).pathname);
       else if (response.status() >= 400) errors.push(`${response.status()} ${response.url()}`);
     });
     let project = { name: 'Platform', slug: 'platform', primaryRepo: 'acme/platform', additionalRepos: ['acme/docs'],
@@ -356,6 +357,10 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     let session, archivedPhase, created, backedPhase = false, failHostRefresh = false, role = 'member';
     let bindings = 0, scopedReads = 0, decisions = 0, chatLedgerReads = 0;
     const phaseRequests = [];
+    let rejectRollover = true;
+    let releaseRollover;
+    const rolloverResponse = new Promise((resolve) => { releaseRollover = resolve; });
+    t.after(releaseRollover);
     let releaseTurn;
     const turnResponse = new Promise((resolve) => { releaseTurn = resolve; });
     t.after(releaseTurn);
@@ -410,6 +415,13 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
         }
         if (body.action) {
           phaseRequests.push(body);
+          if (body.action === 'rollover') {
+            if (rejectRollover) {
+              rejectRollover = false;
+              return json({ error: 'Failed to fetch from fixture' }, 503);
+            }
+            await rolloverResponse;
+          }
           if (!backedPhase) {
             const host = hosts.find((record) => record.hostId === session.hostId);
             await store.upsertHost({ ...host, adapterType: 'dsh' });
@@ -698,18 +710,41 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await dialog.waitFor({ state: 'hidden' });
     const inlineRollover = page.getByRole('button', { name: '开启新阶段', exact: true });
     await inlineRollover.waitFor();
+    const preview = page.locator('#turn-rail-preview');
+    await preview.getByText('已原地压缩上下文', { exact: false }).waitFor();
     await capture('compact');
+    await inlineRollover.click();
+    await page.locator('#turn-rail-preview.is-error').getByText(/网络连接异常/).waitFor();
+    await inlineRollover.waitFor();
+    assert.equal(await inlineRollover.isEnabled(), true);
+    const oldAction = await inlineRollover.elementHandle();
     const [openedHistory] = await Promise.all([
       page.waitForResponse((response) => session?.sessionId !== 's_coord'
         && new URL(response.url()).pathname === `/api/sessions/${session?.sessionId}/messages`),
-      inlineRollover.click(),
+      (async () => {
+        const action = page.locator('[data-action="inline-project-rollover"]');
+        await action.evaluate((button) => { button.click(); button.dispatchEvent(new Event('click')); });
+        await page.getByRole('button', { name: '正在开启…', exact: true }).waitFor();
+        assert.equal(await action.isDisabled(), true);
+        assert.equal(await page.getByText('当前项目会话无法切换阶段。', { exact: true }).count(), 0);
+        assert.ok(await action.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          return box.height >= 34 && box.left >= 0 && box.right <= innerWidth && document.documentElement.scrollWidth <= innerWidth + 1;
+        }));
+        await capture('inline-rollover-pending');
+        releaseRollover();
+      })(),
     ]);
     assert.equal(openedHistory.status(), 200);
     await page.waitForURL((url) => session?.sessionId !== 's_coord' && url.searchParams.get('session') === session?.sessionId);
+    await preview.getByText(/已开启新阶段.*旧阶段仍可回看/).waitFor();
     const successorId = session.sessionId;
     const divider = page.locator('.context-reset-divider');
     const previous = divider.getByRole('button', { name: '回看上一阶段', exact: true });
     await previous.waitFor();
+    await oldAction.evaluate((button) => button.dispatchEvent(new Event('click')));
+    await oldAction.dispose();
+    session = await store.updateSession(successorId, { lastSuperMasterHostId: 'host-0' });
     await page.waitForLoadState('networkidle');
     const [reloadedHistory] = await Promise.all([
       page.waitForResponse((response) => new URL(response.url()).pathname === `/api/sessions/${successorId}/messages`),
@@ -731,7 +766,7 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await archive.getByRole('button', { name: '返回当前会话' }).click();
     await previous.waitFor();
     assert.equal(new URL(page.url()).searchParams.get('session'), successorId);
-    assert.deepEqual(phaseRequests, [{ action: 'compact', fromSessionId: 's_coord' }, { action: 'rollover', fromSessionId: 's_coord' }]);
+    assert.deepEqual(phaseRequests, ['compact', 'rollover', 'rollover'].map((action) => ({ action, fromSessionId: 's_coord' })));
     await page.waitForLoadState('networkidle');
     await chip.waitFor();
     assert.equal(await chip.isChecked(), false);
@@ -747,7 +782,10 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     ]);
     assert.equal(submission.postDataJSON().allowLocalEditOnce, true);
     assert.equal(await chip.isChecked(), false, 'reset before the dispatch response');
+    const handoff = page.getByText('正在准备交接上下文…', { exact: true });
+    await handoff.waitFor();
     releaseTurn();
+    await handoff.waitFor({ state: 'hidden' });
     await page.getByText('本轮已允许本机执行', { exact: true }).waitFor();
     await page.locator('#stop-btn').waitFor();
     await prompt.fill('Next turn without local permission');
@@ -790,7 +828,10 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       assert.equal((await settings.boundingBox()).width, 28);
     }
     await capture('sidebar');
-    assert.deepEqual(expectedErrors, width === 360 ? [503] : []);
+    assert.deepEqual(expectedErrors, [
+      ...(width === 360 ? ['/api/projects/proj_platform/hosts'] : []),
+      '/api/projects/proj_platform/coordinator',
+    ]);
     assert.deepEqual(errors, []);
     assert.deepEqual(site.unexpected, []);
   });

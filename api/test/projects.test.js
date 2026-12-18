@@ -22,7 +22,7 @@ Module._load = load;
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const { applyProjectInput, buildProjectContextBlock, buildProjectOverview } = require('../src/lib/projects');
-const { recordSuperMasterDelivery, withSuperMasterLease } = require('../src/lib/superMasterSessions');
+const { postNativeCompactionNotice, recordSuperMasterDelivery, withSuperMasterLease } = require('../src/lib/superMasterSessions');
 const { matchWorkspaceForRepo, normalizeGitRepoSpec } = require('../src/lib/groupChat');
 const { saveSuperMasterMemory } = require('../src/lib/superMasterMemory');
 const { PROJECT_COORDINATOR_ROLE } = require('../src/lib/protocol');
@@ -1678,6 +1678,35 @@ test('Project Lead retires both turn registrations when an undelivered packet is
   assert.deepEqual(abandoned.queueActiveTurns, {});
   assert.deepEqual(abandoned.superMasterActiveTurns, {});
   assert.deepEqual(await store.listPendingTurns(hostId), []);
+});
+
+test('Project Lead persists one native compaction divider per assistant turn, without admitting other sessions', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'copilot' }, projectId))).jsonBody;
+  const response = await handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'Check launch status' }), params: { sessionId } });
+  assert.equal(response.status, 202);
+  const stats = { count: 1, preCompactionTokens: 120000, postCompactionTokens: 38000 };
+  const body = { turnId: response.jsonBody.turnId, role: 'assistant', content: 'Launch status checked.',
+    nativeContext: true, externalSessionId: 'sdk-session', nativeCompaction: stats };
+  const deliver = () => handleAppendMessage({ params: { sessionId }, json: async () => body },
+    { authenticatedHost: { hostId: 'copilot' }, store });
+  const first = await deliver();
+  assert.equal(first.status, 201);
+  assert.equal((await deliver()).jsonBody.message.messageId, first.jsonBody.message.messageId);
+  const notices = async (id) => (await store.listMessages(id)).filter((message) => message.compactMeta?.native);
+  const lead = await store.getSession(sessionId);
+  const direct = await store.createSession({ memberId: 'owner', hostId: 'copilot' });
+  for (const session of [{ ...lead, archivedAt: now }, { ...lead, rolloverTargetId: 'next' }, direct]) {
+    await postNativeCompactionNotice(store, session, { role: 'assistant', turnId: 'different-turn' }, stats);
+  }
+  assert.equal((await notices(direct.sessionId)).length, 0);
+  const saved = await notices(sessionId);
+  assert.deepEqual(saved.map(({ role, content, compactMeta }) => ({ role, content, compactMeta })), [{
+    role: 'system',
+    content: 'Copilot 已原生压缩上下文 · 120,000 → 38,000 tokens',
+    compactMeta: { runnerEpoch: 1, reason: 'native_sdk_compaction', native: true, ...stats },
+  }]);
 });
 
 test('Project Lead replays a zero-effect native rejection once without duplicating user input', async (t) => {

@@ -6,6 +6,44 @@ import { test } from 'node:test';
 const app = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
 const timeline = fs.readFileSync(new URL('../../web/live-stream-timeline.js', import.meta.url), 'utf8');
 
+test('legacy one-turn reasoning leaves coordinator queue drafts untouched but works in direct chats', async () => {
+  const state = { activeSessionId: 's', pendingAttachments: [] };
+  const toasts = [];
+  const submissions = [];
+  const context = vm.createContext({
+    state, els: { promptInput: { value: 'Keep this draft' } }, window: {},
+    isReadonlyWatchSession: () => false,
+    getComposerReasoningOverride: () => ({ effort: 'high' }),
+    showMsgActionToast: (message) => toasts.push(message),
+    snapshotPageContext: () => null,
+    composerModelOverride: () => '',
+    serverQueue: { append: async (_id, body) => submissions.push(body) },
+    clearComposerReasoningOverride() {}, consumeComposerDraft() {},
+  });
+  vm.runInContext(app.slice(app.indexOf('  function getActiveSession('), app.indexOf('  function getHostInfo('))
+    + app.slice(app.indexOf('  async function enqueueComposerDraft('), app.indexOf('  async function submitComposerDraft(')), context);
+  for (const fields of [{ isSuperMaster: true }, { sessionRole: 'project_coordinator' }, {}]) {
+    state.sessions = [{ kind: 'direct', sessionId: 's', ...fields }];
+    await context.enqueueComposerDraft();
+  }
+  assert.equal(toasts.length, 2);
+  assert.match(toasts[1], /不支持排队/);
+  assert.deepEqual(submissions.map(({ prompt, reasoningEffort }) => [prompt, reasoningEffort]), [['Keep this draft', 'high']]);
+});
+
+test('only ordinary direct sessions use desktop-mirror history reconciliation', () => {
+  const context = vm.createContext({});
+  vm.runInContext(app.slice(app.indexOf('  function isProjectLead('), app.indexOf('  function getHostInfo(')), context);
+  const direct = { kind: 'direct' };
+  assert.equal(context.usesDirectHistory(direct), true);
+  for (const session of [
+    { ...direct, isSuperMaster: true },
+    { ...direct, sessionRole: 'project_coordinator' },
+    { ...direct, sessionRole: 'project_coordinator', archivedAt: '2026-12-18T00:00:00Z' },
+    { kind: 'room' },
+  ]) assert.equal(context.usesDirectHistory(session), false, JSON.stringify(session));
+});
+
 test('the Project Lead composer consumes a grant once and never into another session', () => {
   const projects = fs.readFileSync(new URL('../../web/projects.js', import.meta.url), 'utf8');
   const chip = { hidden: true };
