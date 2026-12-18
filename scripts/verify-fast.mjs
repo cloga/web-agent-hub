@@ -73,6 +73,7 @@ const browserAuthPaths = new Set([
 const browserProbePaths = new Set(['web/styles.css', 'web/index.html', ...webProbeScripts]);
 const browserSuitePaths = new Set([
   'web/decision-inbox.js',
+  'web/decision-inbox-modal.js',
   'web/game-room.js',
   'web/mcp-settings.js',
   'web/pr-metrics.js',

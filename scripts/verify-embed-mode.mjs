@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timelineJs, brandingJs) {
   const composerMenusJs = readFileSync(new URL('../web/composer-menus.js', import.meta.url), 'utf8');
   const directHistoryJs = readFileSync(new URL('../web/direct-history.js', import.meta.url), 'utf8');
+  const inboxScripts = ['decision-inbox.js', 'ledger-issue.js', 'decision-inbox-modal.js']
+    .map((file) => readFileSync(new URL(`../web/${file}`, import.meta.url), 'utf8'));
   const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
   const source = appJs.replaceAll(boot, `window.embedFixture = {
     state, embedState, bootstrapEmbed, loadHosts, selectSession, createNewSession,
@@ -112,6 +114,7 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
       win.eval(${JSON.stringify(timelineJs)});
       win.eval(${JSON.stringify(composerMenusJs)});
       win.eval(${JSON.stringify(directHistoryJs)});
+      for (const script of ${JSON.stringify(inboxScripts)}) win.eval(script);
       win.eval(${JSON.stringify(source)});
       const f = win.embedFixture;
       authenticated = false;

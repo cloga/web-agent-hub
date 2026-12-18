@@ -677,12 +677,6 @@
     smLedgerBadge: document.getElementById('sm-ledger-badge'),
     smPolicyBtn: document.getElementById('sm-policy-btn'),
     smPolicyBadge: document.getElementById('sm-policy-badge'),
-    smLedgerModal: document.getElementById('sm-ledger-modal'),
-    smLedgerFilters: document.getElementById('sm-ledger-filters'),
-    smLedgerRefreshBtn: document.getElementById('sm-ledger-refresh-btn'),
-    smLedgerClose: document.getElementById('sm-ledger-close'),
-    smLedgerError: document.getElementById('sm-ledger-error'),
-    smLedgerList: document.getElementById('sm-ledger-list'),
     smPolicyModal: document.getElementById('sm-policy-modal'),
     smSettingsHostSelect: document.getElementById('sm-settings-host-select'),
     smSettingsHostHint: document.getElementById('sm-settings-host-hint'),
@@ -6439,7 +6433,7 @@
       createSidebarSection, createSidebarAddButton, icon: () => createSidebarSectionIcon('folder'),
       api, loadSessions, getSessions: () => state.sessions, getActiveSessionId: () => state.activeSessionId, selectSession, toggleSidebar,
       readLedger: (projectId) => readWorkOrderLedger(`&projectId=${encodeURIComponent(projectId)}`),
-      inboxOptions: projectInboxOptions,
+      inboxModal: decisionInboxModal, inboxOptions,
       changePhase: changeProjectLeadPhase,
       rememberSession: (session) => rememberSuperMasterTransition(session),
     });
@@ -9086,7 +9080,6 @@
     error: '',
     lastSyncAt: 0,
     syncing: false,
-    inbox: null,
     delegatedWorkOrders: [],
     activeWorkOrders: [],
     pendingVerifications: [],
@@ -9349,7 +9342,7 @@
   }
 
   async function loadSuperMasterPanelState({ afterBulk = false } = {}) {
-    const pausedForBulk = () => smPanelState.inbox?.bulkPending && !afterBulk;
+    const pausedForBulk = () => decisionInboxModal.isBulkPending(globalInboxSource) && !afterBulk;
     if (pausedForBulk()) return;
     if (smPanelState.loading) return smPanelState.loadPromise;
     smPanelState.loading = true;
@@ -9381,17 +9374,14 @@
         if (!pausedForBulk()) smPanelState.error = `台账刷新失败，当前显示可能已过期。${err.message || err} 请点击“刷新”重试。`;
       } finally {
         smPanelState.loading = false;
-        renderSuperMasterLedgerError();
-        if (els.smLedgerModal && !els.smLedgerModal.classList.contains('hidden')) {
-          renderSuperMasterLedgerList();
-        }
+        decisionInboxModal.render(globalInboxSource);
       }
     })();
     return smPanelState.loadPromise;
   }
 
   async function reloadSuperMasterPanelState({ afterBulk = false } = {}) {
-    if (!afterBulk && smPanelState.inbox?.bulkPending) return;
+    if (!afterBulk && decisionInboxModal.isBulkPending(globalInboxSource)) return;
     if (afterBulk && smPanelState.ledgerRefreshTimer) {
       clearTimeout(smPanelState.ledgerRefreshTimer);
       smPanelState.ledgerRefreshTimer = null;
@@ -9403,7 +9393,7 @@
 
   function scheduleSuperMasterLedgerRefresh() {
     if (embedMode || smPanelState.ledgerRefreshTimer) return;
-    if (smPanelState.inbox?.bulkPending) {
+    if (decisionInboxModal.isBulkPending(globalInboxSource)) {
       if (smPanelState.bulkLedgerReconciling) smPanelState.bulkLedgerRefreshQueued = true;
       return;
     }
@@ -9411,12 +9401,6 @@
       smPanelState.ledgerRefreshTimer = null;
       await Promise.all([reloadSuperMasterPanelState(), window.HubProjects?.refreshLedger()]);
     }, 150);
-  }
-
-  function renderSuperMasterLedgerError() {
-    if (!els.smLedgerError) return;
-    els.smLedgerError.textContent = smPanelState.error;
-    els.smLedgerError.classList.toggle('hidden', !smPanelState.error || Boolean(smPanelState.issueLedger?.active));
   }
 
   async function syncSuperMasterAndSessionState({ force = false } = {}) {
@@ -9439,20 +9423,31 @@
     }
   }
 
-  function projectInboxOptions(project, closeLedger, refresh) {
+  function applyInboxUpdates(orders) {
+    for (const order of orders) upsertSuperMasterWorkOrder(order.roomId, order, { refresh: false });
+    if (!orders.length) return;
+    refreshSuperMasterWorkOrderViews();
+    window.HubProjects?.applyLedgerUpdates(orders);
+  }
+
+  function inboxOptions(closeLedger, refresh, isActive, project) {
     const writable = (session) => session?.sessionRole === 'project_coordinator'
       && session.projectId === project.projectId && session.sessionId === project.coordinatorSessionId
       && session.memberId === state.member?.memberId && !session.archivedAt && !session.hidden && !isReadonlyWatchSession(session);
     return {
       renderMarkdown: (target, text) => renderMarkdownToElement(target, text, [], { readOnly: true, lightweightCode: true }),
       copyText: (text) => copyRawText(text, { exact: true }),
+      getMemberId: () => state.member?.memberId,
+      onUpdate: (order) => applyInboxUpdates([order]),
+      onBulkUpdate: applyInboxUpdates,
       ...window.DecisionInbox.createChatActions({
         api, serverQueue, isQueueSnapshot: QueueManager.isQueueSnapshot, getSessions: () => state.sessions,
         getExecutionMode: () => state.executionMode || state.defaultExecutionMode || 'autopilot',
-        getActiveSession, getCurrentSuperMasterSession: () => state.sessions.find(writable),
-        isWritableSuperMasterSession: writable, selectSession, closeLedger, promptInput: els.promptInput,
+        getActiveSession, getCurrentSuperMasterSession: project ? () => state.sessions.find(writable) : getCurrentSuperMasterSession,
+        isWritableSuperMasterSession: project ? writable : isWritableSuperMasterSession,
+        selectSession, closeLedger, isActive, promptInput: els.promptInput,
         saveDraft, autoResizePrompt, syncComposerActionButtons, showTurnRailPreview, formatSyncNetworkError,
-        chatLabel: 'Project Lead',
+        ...(project ? { chatLabel: 'Project Lead' } : {}),
       }),
       navigate: async (sessionId, room = false) => {
         closeLedger();
@@ -9463,127 +9458,47 @@
         await api(`/api/sessions/${encodeURIComponent(order.roomId)}/work-orders/${encodeURIComponent(order.workOrderId)}/stop`, {
           method: 'POST', body: '{}',
         });
-        await refresh();
+        await (project ? refresh() : loadSuperMasterPanelState());
       },
     };
   }
 
-  function renderSuperMasterLedgerList(focusWorkOrderId = '') {
-    if (!els.smLedgerList) return;
-    renderSuperMasterLedgerError();
-    if (!smPanelState.issueLedger && window.LedgerIssue) {
-      smPanelState.issueLedger = new window.LedgerIssue({
-        api,
-        search: document.getElementById('sm-ledger-issue-search'),
-        panel: document.getElementById('sm-ledger-issue-panel'),
-        setOpen: (open) => {
-          els.smLedgerFilters.classList.toggle('hidden', open);
-          els.smLedgerList.classList.toggle('hidden', open);
-          renderSuperMasterLedgerError();
-        },
-      });
-    }
-    if (!smPanelState.inbox) {
-      smPanelState.inbox = new window.DecisionInbox({
-        tabs: els.smLedgerFilters, list: els.smLedgerList, api,
-        renderMarkdown: (target, text) => renderMarkdownToElement(target, text, [], { readOnly: true, lightweightCode: true }),
-        copyText: (text) => copyRawText(text, { exact: true }),
-        getMemberId: () => state.member && state.member.memberId,
-        ...window.DecisionInbox.createChatActions({
-          api, serverQueue, isQueueSnapshot: QueueManager.isQueueSnapshot, getSessions: () => state.sessions,
-          getExecutionMode: () => state.executionMode || state.defaultExecutionMode || 'autopilot',
-          getActiveSession, getCurrentSuperMasterSession, isWritableSuperMasterSession, selectSession,
-          closeLedger: closeSuperMasterLedgerModal, promptInput: els.promptInput,
-          saveDraft, autoResizePrompt, syncComposerActionButtons, showTurnRailPreview, formatSyncNetworkError,
-        }),
-        openIssue: smPanelState.issueLedger && ((order) => smPanelState.issueLedger.openOrder(order)),
-        onUpdate: (order) => upsertSuperMasterWorkOrder(order.roomId, order),
-        onBulkUpdate: (orders) => {
-          for (const order of orders) upsertSuperMasterWorkOrder(order.roomId, order, { refresh: false });
-          if (orders.length) refreshSuperMasterWorkOrderViews();
-        },
-        refresh: reloadSuperMasterPanelState,
-        onBulkSettled: () => {
-          smPanelState.bulkLedgerReconciling = false;
-          if (smPanelState.bulkLedgerRefreshQueued) {
-            smPanelState.bulkLedgerRefreshQueued = false;
-            scheduleSuperMasterLedgerRefresh();
-          }
-        },
-        navigate: async (sessionId, room = false) => {
-          closeSuperMasterLedgerModal();
-          await selectSession(sessionId);
-          if (room) { state.roomActiveTab = 'workorders'; syncRoomSubviewUI(); }
-        },
-        stop: async (order) => {
-          await api(`/api/sessions/${encodeURIComponent(order.roomId)}/work-orders/${encodeURIComponent(order.workOrderId)}/stop`, {
-            method: 'POST', body: JSON.stringify({}),
-          });
-          await loadSuperMasterPanelState();
-        },
-      });
-    }
-    const modal = els.smLedgerModal;
-    const focused = modal && document.activeElement;
-    const focusWasInside = modal?.contains(focused);
-    smPanelState.inbox.render(getGlobalLedgerWorkOrders(), { focusWorkOrderId });
-    if (focusWasInside && !modal.contains(document.activeElement)) {
-      const replacement = focused.id && document.getElementById(focused.id);
-      (replacement && modal.contains(replacement) ? replacement : els.smLedgerClose)?.focus({ preventScroll: true });
+  const decisionInboxModal = window.createDecisionInboxModal((...args) => api(...args));
+  const globalInboxSource = {
+    title: '任务看板',
+    getOrders: getGlobalLedgerWorkOrders,
+    getError: () => smPanelState.error,
+    refresh: reloadSuperMasterPanelState,
+    options: (close, isActive) => ({
+      ...inboxOptions(close, reloadSuperMasterPanelState, isActive),
+      onBulkSettled: settleGlobalInboxBulk,
+    }),
+  };
+
+  function settleGlobalInboxBulk() {
+    smPanelState.bulkLedgerReconciling = false;
+    if (smPanelState.bulkLedgerRefreshQueued) {
+      smPanelState.bulkLedgerRefreshQueued = false;
+      scheduleSuperMasterLedgerRefresh();
     }
   }
 
-  async function openSuperMasterLedgerModal(focusWorkOrderId = '', opener = document.activeElement) {
-    if (!els.smLedgerModal) return;
-    if (els.smLedgerModal.classList.contains('hidden')) {
-      const sessionId = state.activeSessionId;
-      const linksKey = opener?.closest('.sm-order-links')?.dataset.renderKey;
-      smPanelState.restoreLedgerFocus = () => {
+  function openSuperMasterLedgerModal(focusWorkOrderId = '', opener = document.activeElement) {
+    const sessionId = state.activeSessionId;
+    const linksKey = opener?.closest('.sm-order-links')?.dataset.renderKey;
+    const projectSource = focusWorkOrderId && window.HubProjects?.inboxSourceFor(focusWorkOrderId);
+    return decisionInboxModal.open(projectSource || globalInboxSource, {
+      focusWorkOrderId,
+      restoreFocus: () => {
         if (state.activeSessionId !== sessionId) return;
-        if (opener?.isConnected && opener.getClientRects().length) {
-          opener.focus({ preventScroll: true });
-        } else if (linksKey) {
-          const links = Array.from(els.messages.querySelectorAll('.sm-order-links'))
-            .find((row) => row.dataset.renderKey === linksKey);
-          (findSuperMasterOrderFocus(links, opener) || els.smLedgerBtn)?.focus({ preventScroll: true });
-        }
-      };
-    }
-    if (focusWorkOrderId) {
-      smPanelState.ledgerFilter = 'all';
-      smPanelState.issueLedger?.reset();
-    }
-    if (els.smLedgerError) els.smLedgerError.classList.add('hidden');
-    els.smLedgerModal.classList.remove('hidden');
-    const highlightFocus = () => {
-      if (!focusWorkOrderId || !els.smLedgerList) return;
-      const items = els.smLedgerList.querySelectorAll('[data-ledger-wo-id]');
-      for (const el of items) {
-        if (el.dataset.ledgerWoId === String(focusWorkOrderId)) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          el.classList.remove('is-focus-highlight');
-          void el.offsetWidth;
-          el.classList.add('is-focus-highlight');
-          break;
-        }
-      }
-    };
-    renderSuperMasterLedgerList(focusWorkOrderId);
-    highlightFocus();
-    els.smLedgerClose?.focus({ preventScroll: true });
-    const restoreFocus = smPanelState.restoreLedgerFocus;
-    await loadSuperMasterPanelState();
-    if (smPanelState.restoreLedgerFocus !== restoreFocus) return;
-    renderSuperMasterLedgerList(focusWorkOrderId);
-    highlightFocus();
-  }
-
-  function closeSuperMasterLedgerModal({ restoreFocus = true } = {}) {
-    smPanelState.issueLedger?.reset();
-    if (els.smLedgerModal) els.smLedgerModal.classList.add('hidden');
-    const restore = smPanelState.restoreLedgerFocus;
-    smPanelState.restoreLedgerFocus = null;
-    if (restoreFocus) restore?.();
+        const links = linksKey && [...els.messages.querySelectorAll('.sm-order-links')]
+          .find((row) => row.dataset.renderKey === linksKey);
+        const fallback = projectSource ? document.getElementById('project-inbox-btn') : els.smLedgerBtn;
+        const target = opener?.isConnected && opener.getClientRects().length ? opener
+          : (links && findSuperMasterOrderFocus(links, opener)) || fallback;
+        target?.focus({ preventScroll: true });
+      },
+    });
   }
 
   function renderSuperMasterPolicyForm() {
@@ -9915,22 +9830,7 @@
     }
   }
 
-  if (els.smLedgerBtn) els.smLedgerBtn.addEventListener('click', () => { openSuperMasterLedgerModal(); });
-  if (els.smLedgerRefreshBtn) els.smLedgerRefreshBtn.addEventListener('click', () => {
-    if (smPanelState.issueLedger?.active) smPanelState.issueLedger.refresh();
-    else loadSuperMasterPanelState();
-  });
-  if (els.smLedgerClose) els.smLedgerClose.addEventListener('click', () => closeSuperMasterLedgerModal());
-  if (els.smLedgerModal) {
-    els.smLedgerModal.addEventListener('click', (e) => {
-      if (e.target === els.smLedgerModal) closeSuperMasterLedgerModal();
-    });
-    els.smLedgerModal.addEventListener('keydown', (e) => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return;
-      e.preventDefault();
-      closeSuperMasterLedgerModal();
-    });
-  }
+  if (els.smLedgerBtn) els.smLedgerBtn.addEventListener('click', () => { void openSuperMasterLedgerModal('', els.smLedgerBtn); });
 
   if (els.smPolicyBtn) els.smPolicyBtn.addEventListener('click', () => { openSuperMasterPolicyModal(); });
   if (els.smPolicyClose) els.smPolicyClose.addEventListener('click', closeSuperMasterPolicyModal);
@@ -10412,7 +10312,7 @@
   function refreshSuperMasterWorkOrderViews() {
     refreshRenderedSmVerificationCards();
     renderSuperMasterTopbarBadges();
-    if (els.smLedgerModal && !els.smLedgerModal.classList.contains('hidden')) renderSuperMasterLedgerList();
+    decisionInboxModal.render(globalInboxSource);
   }
 
   function resolveLiveWorkOrderVerificationState(workOrderId, msg) {
@@ -15127,6 +15027,7 @@
     exitGameRoomView();
     const prevSessionId = state.activeSessionId;
     const changed = prevSessionId !== sessionId;
+    if (changed) decisionInboxModal.close({ restoreFocus: false });
     if (changed && prevSessionId) githubAuth?.leaveSession(prevSessionId);
     if (changed && queueEdit) finishQueueEdit();
     if (changed && els.promptInput && (prevSessionId || els.promptInput.value)) {
@@ -16528,6 +16429,8 @@
   els.logoutBtn.addEventListener('click', async () => {
     const wasGithub = state.authMethod === 'github';
     await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    decisionInboxModal.close({ restoreFocus: false });
+    decisionInboxModal.forget(globalInboxSource);
     state.member = null;
     window.HubProjects?.reset();
     els.sessionList.replaceChildren();

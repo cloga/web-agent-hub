@@ -123,9 +123,6 @@
   margin: 0;
   max-height: min(calc(100dvh - 80px - env(safe-area-inset-top) - env(safe-area-inset-bottom)), 48rem);
 }
-.project-dialog[data-panel="inbox"] { width: min(58rem, calc(100% - 24px)); }
-.project-dialog .sm-ledger-filters { flex-wrap: wrap; }
-.project-dialog .sm-ledger-list { overflow: visible; }
 .project-dialog .sm-memory-list { margin-block: 12px; }
 .project-dialog .sm-memory-item p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .project-panel [role="alert"] { color: var(--danger); }

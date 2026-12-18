@@ -156,7 +156,7 @@ export async function verifySuperMasterWorkOrderLinks(evaluate, viewport) {
         const focusedOrder = ledger.querySelector('.is-focus-highlight')?.dataset.ledgerWoId;
         const settledFocus = ledger.contains(document.activeElement);
         const preservedTab = document.activeElement.id === tab.id && !tab.isConnected;
-        layoutFixture.renderSuperMasterLedgerList('other');
+        ledger.querySelector('#inbox-tab-in_flight')?.click();
         const open = !ledger.classList.contains('hidden');
         document.getElementById('sm-ledger-close').click();
         return { requests, open, focusedOrder, initialFocus, settledFocus, preservedTab, closed: ledger.classList.contains('hidden'),

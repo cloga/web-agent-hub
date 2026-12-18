@@ -9717,7 +9717,8 @@ button.queue-item-quote:hover {
 .modal-card-sm-ledger .modal-header { flex: 0 0 auto; flex-wrap: nowrap; min-width: 0; gap: 8px; }
 .modal-card-sm-ledger .mcp-modal-title-wrap { flex: 1 1 auto; }
 .modal-card-sm-ledger .mcp-modal-header-actions { flex: 0 0 auto; }
-#sm-ledger-modal-title { white-space: nowrap; font-size: 18px; }
+#sm-ledger-modal-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 18px; }
+#sm-ledger-modal[data-inbox-scope="project"] #sm-pr-metrics-strip { display: none; }
 .modal-card-sm-ledger .sm-modal-body { flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 #sm-ledger-filters { flex: 0 0 auto; flex-wrap: nowrap; }
 #sm-ledger-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; padding: 0 2px 4px; }

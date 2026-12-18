@@ -51,8 +51,8 @@
   }
 
   class LedgerIssue {
-    constructor({ api, search, panel, setOpen }) {
-      Object.assign(this, { api, search, panel, setOpen, epoch: 0, active: false });
+    constructor({ api, search, panel, setOpen, getProjectId = () => '' }) {
+      Object.assign(this, { api, search, panel, setOpen, getProjectId, epoch: 0, active: false });
       this.query = search.elements[0];
       search.addEventListener('submit', (event) => {
         event.preventDefault();
@@ -60,10 +60,11 @@
       });
     }
 
-    reset() {
+    reset({ clearQuery = false } = {}) {
       ++this.epoch;
       this.active = false;
       this.refresh = null;
+      if (clearQuery) this.query.value = '';
       this.panel.replaceChildren();
       this.panel.classList.add('hidden');
       this.setOpen(false);
@@ -203,7 +204,8 @@
       this.query.value = issue;
       const token = this.begin(() => this.lookup(issue, false, page), focus);
       try {
-        const suffix = page > 1 ? `&prPage=${page}` : '';
+        const projectId = this.getProjectId();
+        const suffix = (page > 1 ? `&prPage=${page}` : '') + (projectId ? `&projectId=${encodeURIComponent(projectId)}` : '');
         const data = await this.api(`${endpoint}/github-issue?issue=${encodeURIComponent(issue)}${suffix}`, { timeoutMs: 12000 });
         if (token !== this.epoch) return;
         if (!data?.issue || !Array.isArray(data.workOrders) || !Array.isArray(data.pullRequests)) {

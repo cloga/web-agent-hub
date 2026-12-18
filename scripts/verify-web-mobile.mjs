@@ -128,6 +128,7 @@ for (const [name, src] of [
   ['web/copilot-auth.js', copilotAuthJs],
   ['web/embed.js', embedJs],
   ['web/decision-inbox.js', inboxJs],
+  ['web/decision-inbox-modal.js', fs.readFileSync(path.join(root, 'web', 'decision-inbox-modal.js'), 'utf8')],
 ]) {
   try { new vm.Script(src, { filename: name }); }
   catch (err) { errors.push(`Syntax error in ${name}: ${err.message}`); }
