@@ -18,8 +18,7 @@ function normalizeRequiredToolchains(raw) {
   return [...new Set(raw)].sort();
 }
 
-function hasVerifiedWriteReadiness(workspace, ado = false) {
-  const git = workspace?.git;
+function hasVerifiedWriteReadiness(git, ado = false) {
   return git?.pushHealth === 'ok' && (ado || git.canCreatePr === true) && git.canGitPush === true;
 }
 
@@ -44,14 +43,15 @@ function selectWorkspaceForDequeueHost(workspaceTree, repo, {
   const match = matchWorkspaceForRepo(tree, repo, { preferredWorkspaceId, hiddenWorkspaceIds });
   const candidates = match.status === 'ready' ? [match.matched]
     : match.status === 'ambiguous' ? match.candidates : [];
-  candidates.sort((a, b) => (isWriteTask ? Number(hasVerifiedWriteReadiness(b, ado)) - Number(hasVerifiedWriteReadiness(a, ado)) : 0)
+  candidates.sort((a, b) => (isWriteTask ? Number(hasVerifiedWriteReadiness(b.git, ado)) - Number(hasVerifiedWriteReadiness(a.git, ado)) : 0)
     || Number(b.workspaceId.startsWith('managed:')) - Number(a.workspaceId.startsWith('managed:'))
     || a.workspaceId.localeCompare(b.workspaceId));
 
   let rejection = '';
   for (const workspace of candidates) {
     const reason = isWriteTask ? workspaceWriteRejection(workspace.git, ado)
-      || (requireVerifiedWriteReadiness && !hasVerifiedWriteReadiness(workspace, ado) ? 'write_capability_unverified' : '') : '';
+      || ((ado || requireVerifiedWriteReadiness) && !hasVerifiedWriteReadiness(workspace.git, ado)
+        ? 'write_capability_unverified' : '') : '';
     if (!reason) return { workspace, reason: '' };
     rejection ||= reason;
   }
@@ -181,7 +181,7 @@ function selectDequeueHost({
     const preferredAdapter = nodeMap.get(preferredHostId)?.adapterType || hostMap.get(preferredHostId)?.adapterType;
     const adapterRank = ({ host }) => Number(host.adapterType === (preferredAdapter || 'copilot-cli'));
     const priorityRank = (a, b) => (isWriteTask
-      ? Number(hasVerifiedWriteReadiness(b.workspace, ado)) - Number(hasVerifiedWriteReadiness(a.workspace, ado)) : 0)
+      ? Number(hasVerifiedWriteReadiness(b.workspace?.git, ado)) - Number(hasVerifiedWriteReadiness(a.workspace?.git, ado)) : 0)
       || a.scorePenalty - b.scorePenalty;
     const loadRank = (a, b, priority) => byLoad(loadHosts.get(a.hostId), loadHosts.get(b.hostId), priority);
     candidates.sort((a, b) => (candidateScope
@@ -202,4 +202,4 @@ function selectDequeueHost({
 }
 
 module.exports = { evaluateDequeueHostCandidate, selectDequeueHost, selectWorkspaceForDequeueHost, hasHostBacklog,
-  normalizeRequiredToolchains, requiresRepoWrite };
+  hasVerifiedWriteReadiness, normalizeRequiredToolchains, requiresRepoWrite };

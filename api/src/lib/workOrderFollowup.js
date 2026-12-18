@@ -812,7 +812,8 @@ async function markFollowupWakePending(store, roomId, workOrderId, {
       ? (eventKey || `${trigger}:${deliveryKeyOf(latest)}`)
       : (evaluated.prMergedEvidence ? evaluated.eventKey : eventKey || evaluated.eventKey);
     const effTrigger = isRecovery ? trigger : evaluated.trigger;
-    if (prev.status === FOLLOWUP_STATUSES.ENQUEUED && prev.wakeEventKey === effEventKey) {
+    if (prev.wakeEventKey === effEventKey && (prev.status === FOLLOWUP_STATUSES.ENQUEUED
+      || (latest.projectId && [FOLLOWUP_STATUSES.WAKE_PENDING, FOLLOWUP_STATUSES.RECEIVED].includes(prev.status)))) {
       return { abort: true, result: { triggered: false, coalesced: true, followup: prev } };
     }
     const suppliedEvidence = evaluated?.prMergedEvidence || prMergedEvidence;
@@ -877,17 +878,24 @@ async function notifyProjectFollowup(store, order, send, nowMs = Date.now()) {
     content: `Follow-up ${hook.followupId} for ${order.workOrderId}: ${hook.wakeTrigger}. `
       + (hook.preconditionSatisfied ? 'Check the work order before taking the next step.' : 'The precondition is not satisfied; do not advance.'),
   }, { insertOnly: true });
-  await send({ group: sessionGroup(order.roomId),
-    message: buildEnvelope(EVENT_TYPES.MESSAGE_CREATED, { message }, { sessionId: order.roomId }) });
   const updatedAt = new Date(nowMs).toISOString();
-  const { workOrder } = await store.mutateWorkOrder(order.roomId, order.workOrderId, (current) => {
+  const { workOrder, result } = await store.mutateWorkOrder(order.roomId, order.workOrderId, (current) => {
     const active = current.followupHook;
-    if (!matchesFollowupWake(active, hook) || active.status !== FOLLOWUP_STATUSES.WAKE_PENDING) return { abort: true };
+    if (!matchesFollowupWake(active, hook) || active.wakeEventKey !== hook.wakeEventKey
+      || isOrderStoppedOrSuperseded(current)) return { abort: true };
     return { patch: { followupHook: { ...active, status: FOLLOWUP_STATUSES.RECEIVED, wakeMessageId: messageId,
       wakeSessionId: order.roomId, receivedAt: updatedAt, receivedMessageId: messageId, updatedAt,
       auditTrail: appendAudit(active.auditTrail, { state: FOLLOWUP_STATUSES.RECEIVED, at: updatedAt, reason: 'project_inbox' }),
-    } } };
+    } }, result: true };
   });
+  if (result === true) {
+    // Only the writer that records the durable receipt can emit its realtime notification.
+    const sent = await send({ group: sessionGroup(order.roomId),
+      message: buildEnvelope(EVENT_TYPES.MESSAGE_CREATED, { message }, { sessionId: order.roomId }) });
+    if (sent?.sent === false && sent.reason !== 'pubsub_not_configured') {
+      console.warn('[work-order] Project follow-up saved; realtime delivery unconfirmed.', order.workOrderId);
+    }
+  }
   return workOrder || latest;
 }
 

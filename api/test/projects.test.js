@@ -14,7 +14,7 @@ require('../src/functions/superMasterProjects');
 const { handleSuperMasterWorkOrders, handleSuperMasterWorkOrderDecision } = require('../src/functions/superMaster');
 const { handleAppendMessage, handleSubmitTurn, handleListMessages, handleCreateShare, handleDeleteSession, handleUpdateSession } = require('../src/functions/sessions');
 const { handleSessionQueue, flushSessionOutbox, recoverHostQueues } = require('../src/functions/sessionQueue');
-const { wakeTriage } = require('../src/functions/workOrders');
+const { promoteQueuedBlockedWorkOrder, wakeTriage } = require('../src/functions/workOrders');
 Module._load = load;
 
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
@@ -1377,6 +1377,73 @@ test('Project Lead list, directory, and lifecycle stay in the owner ledger for G
   await handleProject(req('PATCH', 'owner', { archived: true }, projectId));
   assert.equal((await handleProjectDirectory(request('GET'))).status, 403);
   assert.equal((await dispatch(request('POST', task))).status, 403);
+});
+
+test('pinned Project ADO writes require a matching push-ready workspace at enqueue and dequeue', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const ado = 'dev.azure.com/acme/evaluations/sydney';
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ dsh: 'fixture-dsh' });
+  await store.saveAgentNode({ agentId: 'copilot', adapterType: 'copilot-cli', enabled: true });
+  const workspace = (git) => ({
+    workspaceId: 'ado', path: '/workspace/ado', git: { repo: ado, canCreatePr: false, ...git },
+  });
+  const heartbeat = (workspaceTree) => store.upsertHost({ hostId: 'copilot', adapterType: 'copilot-cli', workspaceTree });
+  const healthy = workspace({ pushHealth: 'ok', canGitPush: true });
+  const unknown = workspace({});
+  const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, additionalRepos: [ado] }))).jsonBody.project;
+  const { jsonBody: { sessionId } } = await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId));
+  const { messageId } = await store.appendMessage(sessionId, { role: 'user', senderId: 'owner', senderType: 'member', content: 'Dispatch' });
+  await store.createWorkOrder(sessionId, {
+    workOrderId: 'wo_prerequisite', projectId, status: 'running', createdBy: { memberId: 'owner' },
+    configSnapshot: { projectRepo: { repo: ado } }, conflictPaths: ['src/change.js'],
+  });
+  const create = (overrides) => routes.get('sessionWorkOrdersCreate').handler({
+    method: 'POST', url: 'http://localhost/', params: { sessionId },
+    headers: { 'x-hub-host-id': 'dsh', 'x-hub-host-token': 'fixture-dsh' },
+    json: async () => ({
+      projectCoordinatorSessionId: sessionId, sourceMessageId: messageId, targetHostId: 'copilot', projectRepo: ado,
+      prompt: 'Implement Project change', acceptanceCriteria: ['Focused tests pass'], ...overrides,
+    }),
+  });
+  await t.test('enqueue rejects either missing or unverified workspace before reserving an order', async () => {
+    for (const [tree, code] of [
+      [[], 'NO_MATCHING_WORKSPACE'],
+      [[unknown], 'TARGET_WORKSPACE_PUSH_UNVERIFIED'],
+    ]) {
+      await heartbeat(tree);
+      for (const dependency of [{ dependsOn: ['wo_prerequisite'] }, { conflictPaths: ['src/change.js'] }]) {
+        const result = await create(dependency);
+        assert.equal(result.jsonBody.code, code, JSON.stringify(result.jsonBody));
+        assert.equal(result.status, 409);
+      }
+    }
+    assert.deepEqual((await store.listWorkOrders(sessionId)).map((order) => order.workOrderId), ['wo_prerequisite']);
+  });
+  await t.test('dequeue waits for fresh push readiness without blocking readonly work', async () => {
+    await heartbeat([healthy]);
+    const result = await create({ dependsOn: ['wo_prerequisite'], prompt: 'Write after verification' });
+    assert.equal(result.status, 201, JSON.stringify(result.jsonBody));
+    assert.equal(result.jsonBody.queuedBlocked, true);
+    const id = result.jsonBody.workOrder.workOrderId;
+    await heartbeat([unknown]);
+    const readOnly = await create({ dependsOn: ['wo_prerequisite'], executionMode: 'readonly', prompt: 'Inspect the change' });
+    assert.equal(readOnly.status, 201, JSON.stringify(readOnly.jsonBody));
+    assert.equal(readOnly.jsonBody.queuedBlocked, true);
+    await store.mutateWorkOrder(sessionId, 'wo_prerequisite', () => ({
+      patch: { status: 'completed', verificationStatus: 'verified' },
+    }));
+    const promote = (orderId) => promoteQueuedBlockedWorkOrder(store, sessionId, orderId);
+    for (const tree of [[], [unknown]]) {
+      await heartbeat(tree);
+      assert.equal((await promote(id)).state, 'no_healthy_host');
+      assert.equal((await store.getWorkOrder(sessionId, id)).status, 'queued_blocked');
+      assert.equal((await store.listPendingTurns('copilot')).length, 0);
+    }
+    assert.equal((await promote(readOnly.jsonBody.workOrder.workOrderId)).state, 'dispatched');
+    await heartbeat([healthy]);
+    assert.equal((await promote(id)).state, 'dispatched');
+    assert.equal((await store.getWorkOrder(sessionId, id)).configSnapshot.nodes.copilot.workspaceId, 'ado');
+  });
 });
 
 test('links an eligible existing session but refuses Super Master, shared, and already bound sessions', async (t) => {

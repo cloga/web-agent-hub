@@ -22,7 +22,7 @@ const { copilotAuthStatus } = require('../lib/hostCopilotAuth');
 const {
   reportedTurnState, isWorkOrderTurnOrphaned, hasRecentWorkOrderTurnActivity, ORPHAN_RUNNING_REASON,
 } = require('../lib/turnLiveness');
-const { evaluateDequeueHostCandidate, selectDequeueHost, normalizeRequiredToolchains,
+const { evaluateDequeueHostCandidate, selectDequeueHost, hasVerifiedWriteReadiness, normalizeRequiredToolchains,
   requiresRepoWrite } = require('../lib/workOrderDequeueRouting');
 const { collectMachineLoads, requiredToolchainTaints } = require('../lib/clusterModel');
 const { queuedClaimHostIds, scheduleWorkOrderClaim } = require('../lib/workOrderClaim');
@@ -1683,6 +1683,18 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const taskType = gate.taskType;
   if (taskType === 'review' && requiresRepoWrite(executionMode)) executionMode = 'readonly';
   const isWriteTask = requiresRepoWrite(executionMode);
+  const projectWorkspaceRejection = (hostRecord, agentNode, wsCheck) => {
+    if (!project) return null;
+    if (!agentNode || agentNode.enabled === false || agentNode.disabled === true
+      || !matchingProjectWorkspaces(hostRecord, effectiveProjectRepo.repo)
+        .some((workspace) => workspace.workspaceId === wsCheck.workspaceId && workspace.path === wsCheck.workspacePath)) {
+      return { status: 409, jsonBody: { code: 'NO_MATCHING_WORKSPACE', error: 'Target has no matching registered Project workspace.' } };
+    }
+    if (projectAdo && executionMode !== 'readonly' && !hasVerifiedWriteReadiness(wsCheck.matchedGit, true)) {
+      return { status: 409, jsonBody: { code: 'TARGET_WORKSPACE_PUSH_UNVERIFIED', error: 'Azure DevOps push readiness has not been verified for this workspace.' } };
+    }
+    return null;
+  };
   const requiredToolchains = normalizeRequiredToolchains(body.requiredToolchains ?? continuationSource?.configSnapshot?.requiredToolchains);
   if (!requiredToolchains || (Object.hasOwn(body, 'requiredToolchains') && (!candidateHostIds || body.requiredToolchains === null))) {
     return { status: 400, jsonBody: { code: 'INVALID_REQUIRED_TOOLCHAINS',
@@ -1923,12 +1935,16 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           if (continuationOf) return continuationFailure('forbidden');
           return { status: 403, jsonBody: { error: perm.reason || '无权派单给目标节点。', code: 'FORBIDDEN' } };
         }
-        const hostRecord = hostForWorkspace(hid);
+        const hostRecord = hostMap.get(hid) || null;
         const agentNode = nodeMap.get(hid) || null;
         const wsCheck = resolveWorkOrderNodeWorkspace({
-          hostId: hid, hostInfo: pInfo, hostRecord, agentNode, member,
+          hostId: hid, hostInfo: pInfo, hostRecord: hostForWorkspace(hid), agentNode, member,
           projectRepo: effectiveProjectRepo, overrideWorkspaceId: workspaceOverrides[hid] || (project ? pInfo.workspaceId : ''),
         });
+        if (projectAdo && isWriteTask) {
+          const rejection = projectWorkspaceRejection(hostRecord, agentNode, wsCheck);
+          if (rejection) return rejection;
+        }
         queuedTarget = { hostId: hid, workspaceId: wsCheck.workspaceId || workspaceOverrides[hid], workspacePath: wsCheck.workspacePath };
         const strictGate = evaluateStrictDelegationGate({
           policy: superMasterPolicy,
@@ -2348,15 +2364,8 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       projectRepo: effectiveProjectRepo,
       overrideWorkspaceId: workspaceOverrides[hid] || (project ? pInfo.workspaceId : ''),
     });
-    if (project && (!agentNode || agentNode.enabled === false || agentNode.disabled === true
-      || !matchingProjectWorkspaces(hostRecord, effectiveProjectRepo.repo)
-      .some((workspace) => workspace.workspaceId === wsCheck.workspaceId && workspace.path === wsCheck.workspacePath))) {
-      return { status: 409, jsonBody: { code: 'NO_MATCHING_WORKSPACE', error: 'Target has no matching registered Project workspace.' } };
-    }
-    if (projectAdo && executionMode !== 'readonly'
-      && (wsCheck.matchedGit?.canGitPush !== true || wsCheck.matchedGit?.pushHealth !== 'ok')) {
-      return { status: 409, jsonBody: { code: 'TARGET_WORKSPACE_PUSH_UNVERIFIED', error: 'Azure DevOps push readiness has not been verified for this workspace.' } };
-    }
+    const rejection = projectWorkspaceRejection(hostRecord, agentNode, wsCheck);
+    if (rejection) return rejection;
     if (continuationOf && (!perm.allowed || !canMemberAccessSession(member, {
       kind: 'direct', hostId: hid, workspaceId: wsCheck.workspaceId || workspaceOverrides[hid],
     }, agentNode, nodeMap))) return continuationFailure('forbidden');
