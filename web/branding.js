@@ -143,7 +143,7 @@
       const badge = byId('chat-role-badge');
       let role;
       if (session?.sessionRole === 'super_master_verifier') role = 'reviewer';
-      else if (session?.sessionRole === 'super_master_lead_triage') role = 'lead';
+      else if (['super_master_lead_triage', 'project_coordinator'].includes(session?.sessionRole)) role = 'lead';
       else if (isWorkOrderExecutionSession(session)) role = 'builder';
       else if (session?.isSuperMaster && (!session.sessionRole || session.sessionRole === 'super_master')) role = 'chief';
       const useChiefTitle = role === 'chief' && !session.titleCustom && (!session.title || session.title === 'Super Master');
@@ -181,10 +181,9 @@
       const subtitle = byId('login-brand-subtitle');
       subtitle.textContent = config.brand.subtitle;
       subtitle.hidden = !config.brand.subtitle;
-      const chiefSettings = t('brandingChiefSettings', displayRole('chief'));
+      const chiefSettings = t('brandingCoordinatorSettings', displayRole('chief'));
       byId('sm-policy-btn').title = chiefSettings;
       byId('sm-policy-btn').setAttribute('aria-label', chiefSettings);
-      byId('sm-policy-modal-title').textContent = chiefSettings;
       for (const node of document.querySelectorAll('[data-hub-role]')) {
         setDisplayRole(node, node.dataset.hubRole, node.dataset.hubRoleSuffix);
       }

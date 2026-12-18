@@ -12,7 +12,9 @@ const { mapWithConcurrency } = require('../lib/storeShared');
 const { handleProjectMemories } = require('./memory');
 const { isInternalWorkOrder } = require('../lib/workOrderInbox');
 const { withSuperMasterLease } = require('../lib/superMasterSessions');
-const { compactProjectLead, ensureProjectLeadHost, projectLeadConflict, rolloverProjectLead, workspaceFields } = require('../lib/projectCoordinator');
+const {
+  compactProjectLead, currentProjectHost, ensureProjectLeadHost, projectLeadConflict, resetProjectLead, rolloverProjectLead, workspaceFields,
+} = require('../lib/projectCoordinator');
 const { loadGithubReadinessBindings, mergeAgentWithHeartbeat } = require('./hosts');
 const {
   activeCoordinatorProject, applyProjectInput, authenticateProjectCoordinator, buildProjectDirectory, buildProjectOverview,
@@ -21,7 +23,7 @@ const {
   validateFields, validateProjectId,
 } = require('../lib/projects');
 
-const COORDINATOR_FIELDS = new Set(['sessionId', 'hostId', 'action', 'fromSessionId']);
+const COORDINATOR_FIELDS = new Set(['sessionId', 'hostId', 'action', 'fromSessionId', 'carryQueue']);
 const reply = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
 
 async function readJson(request) {
@@ -166,16 +168,20 @@ const handleProject = ownerRoute(async (request, store, member) => {
   const project = applyProjectInput(input, {
     ownerMemberId: member.memberId, projectId: existing.projectId, existing, nowMs: Date.now(),
   });
-  if (!project.archived && !existing.archived && project.defaultHostId && project.defaultHostId !== existing.defaultHostId
-    && existing.coordinatorSessionId && !existing.coordinatorPending) {
+  if (!project.archived && !existing.archived && existing.coordinatorSessionId && !existing.coordinatorPending) {
     const bound = await store.getSession(existing.coordinatorSessionId);
-    if (matchesCoordinator(existing, bound) && !bound.archivedAt && !bound.hidden) {
+    if (matchesCoordinator(existing, bound) && !bound.archivedAt && !bound.hidden && !bound.rolloverTargetId) {
       const { hosts } = await loadProjectHosts(store);
-      return withSuperMasterLease(store, bound.sessionId, async (current) => {
-        const session = await ensureProjectLeadHost(store, current, hosts, { requestedHostId: project.defaultHostId });
-        const saved = await store.saveProject(member.memberId, project, { expected: existing });
-        return reply(200, { project: saved, session });
-      });
+      const changed = project.defaultHostId !== (existing.defaultHostId || '');
+      if (changed || !currentProjectHost(existing, bound, hosts)) {
+        return withSuperMasterLease(store, bound.sessionId, async (current) => {
+          const session = await ensureProjectLeadHost(store, current, hosts, {
+            requestedHostId: project.defaultHostId, automatic: changed && !project.defaultHostId, allowFallback: !changed,
+          });
+          const saved = await store.saveProject(member.memberId, project, { expected: existing });
+          return reply(200, { project: saved, session });
+        });
+      }
     }
   }
   return reply(200, { project: await store.saveProject(member.memberId, project, { expected: existing }) });
@@ -183,8 +189,34 @@ const handleProject = ownerRoute(async (request, store, member) => {
 
 const handleProjectHosts = ownerRoute(async (request, store, member) => {
   const project = await getProject(request, store, member);
-  const { hosts } = await loadProjectHosts(store);
-  return reply(200, { matchingHosts: projectMatchingHosts(project, hosts, Date.now()) });
+  const [{ hosts }, session] = await Promise.all([
+    loadProjectHosts(store, { member, nowMs: Date.now() }),
+    project.coordinatorSessionId && !project.coordinatorPending ? store.getSession(project.coordinatorSessionId) : null,
+  ]);
+  let currentHost = null;
+  if (matchesCoordinator(project, session) && !session.hidden && !session.archivedAt) {
+    const host = hosts.find((item) => item.hostId === session.hostId);
+    currentHost = {
+      hostId: session.hostId, displayName: host?.displayName || session.hostId,
+      online: host?.status !== 'offline' && isHostOnline(host, Date.now()),
+      eligible: Boolean(currentProjectHost(project, session, hosts)),
+    };
+  }
+  return reply(200, { matchingHosts: projectMatchingHosts(project, hosts, Date.now()), currentHost });
+});
+
+const handleProjectPhases = ownerRoute(async (request, store, member) => {
+  const project = await getProject(request, store, member);
+  const sessions = await store.listSessionsForMember(member.memberId);
+  const phases = sessions.filter((session) => isReadableProjectPhase(project, session)
+    && (!project.coordinatorPending || session.sessionId !== project.coordinatorSessionId))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt)
+      || Number(b.sessionId === project.coordinatorSessionId) - Number(a.sessionId === project.coordinatorSessionId)
+      || (b.archivedAt || '').localeCompare(a.archivedAt || '') || a.sessionId.localeCompare(b.sessionId))
+    .map(({ sessionId, title, createdAt, archivedAt }) => ({
+      sessionId, title, createdAt, archivedAt, current: sessionId === project.coordinatorSessionId,
+    }));
+  return reply(200, { phases });
 });
 
 function ensureLinkable(session, project, hosts, nodeMap) {
@@ -265,17 +297,21 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
   const requestedHostId = optionalResourceId(body.hostId ?? '', 'hostId');
   const fromSessionId = optionalResourceId(body.fromSessionId ?? '', 'fromSessionId');
   const action = body.action ?? '';
-  if (requestedSessionId && requestedHostId) {
+  const switchHost = action === 'switchHost';
+  const phaseAction = ['compact', 'rollover', 'reset'].includes(action);
+  const hasHost = Object.hasOwn(body, 'hostId');
+  if (requestedSessionId && hasHost) {
     throw projectError(400, 'INVALID_PROJECT', 'Choose either an existing session or a host.');
   }
-  if (!['', 'compact', 'rollover'].includes(action) || Boolean(action) !== Boolean(fromSessionId)
-    || (action && (requestedHostId || requestedSessionId))) {
+  if ((!phaseAction && !switchHost && action !== '') || (phaseAction && (!fromSessionId || hasHost || requestedSessionId))
+    || (!action && fromSessionId) || (switchHost && (!hasHost || requestedSessionId || typeof body.hostId !== 'string'))
+    || (Object.hasOwn(body, 'carryQueue') && (action !== 'reset' || typeof body.carryQueue !== 'boolean'))) {
     throw projectError(400, 'INVALID_PROJECT', 'Choose a current session and a valid phase action.');
   }
   const reservedId = project.coordinatorSessionId;
   const bound = reservedId && await store.getSession(reservedId);
   const inactive = matchesCoordinator(project, bound) && (bound.archivedAt || bound.hidden);
-  if (action && (fromSessionId !== reservedId || project.coordinatorPending || !matchesCoordinator(project, bound))) {
+  if (action && ((fromSessionId && fromSessionId !== reservedId) || project.coordinatorPending || !matchesCoordinator(project, bound))) {
     throw projectLeadConflict();
   }
   if (project.coordinatorPending) {
@@ -289,11 +325,14 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
       project = await getProject(request, store, member);
       if (project.archived || project.coordinatorPending || !matchesCoordinator(project, session)) throw projectLeadConflict();
       const host = hosts.find((item) => item.hostId === session.hostId);
-      if (action === 'rollover' || (!action && !requestedHostId && session.rolloverTargetId)) {
-        return reply(201, await rolloverProjectLead(store, project, session, host));
+      if (action === 'reset' || (!action && !hasHost && session.rolloverTargetId && session.rolloverForce)) {
+        return reply(201, await resetProjectLead(store, project, session, hosts, { carryQueue: body.carryQueue }));
+      }
+      if (action === 'rollover' || (!action && !hasHost && session.rolloverTargetId)) {
+        return reply(201, await rolloverProjectLead(store, project, session, hosts));
       }
       if (action === 'compact') return reply(201, { project, ...await compactProjectLead(store, session, host) });
-      const updated = await ensureProjectLeadHost(store, session, hosts, { requestedHostId });
+      const updated = await ensureProjectLeadHost(store, session, hosts, { requestedHostId, automatic: hasHost && body.hostId === '' });
       return reply(200, { project, sessionId: updated.sessionId, session: updated });
     });
   }
@@ -309,7 +348,7 @@ const handleProjectCoordinator = ownerRoute(async (request, store, member) => {
   if (linking) {
     ensureLinkable(await store.getSession(sessionId), project, hosts, nodeMap);
   } else {
-    hostChoice = chooseProjectHost(project, hosts, requestedHostId);
+    hostChoice = chooseProjectHost(hasHost && body.hostId === '' ? { ...project, defaultHostId: '' } : project, hosts, requestedHostId);
     if (!hostChoice) throw projectError(409, 'PROJECT_NO_HOST', 'No healthy online host has a matching primary repository workspace.');
   }
 
@@ -367,6 +406,7 @@ app.http('projectCoordinator', {
   methods: ['POST'], route: 'projects/{projectId}/coordinator', authLevel: 'anonymous', handler: handleProjectCoordinator,
 });
 app.http('projectHosts', { methods: ['GET'], route: 'projects/{projectId}/hosts', authLevel: 'anonymous', handler: handleProjectHosts });
+app.http('projectPhases', { methods: ['GET'], route: 'projects/{projectId}/phases', authLevel: 'anonymous', handler: handleProjectPhases });
 app.http('projectMemories', {
   methods: ['GET', 'POST'], route: 'projects/{projectId}/memories', authLevel: 'anonymous', handler: handleProjectMemories,
 });
@@ -374,4 +414,4 @@ app.http('projectMemoryItem', {
   methods: ['PATCH', 'DELETE'], route: 'projects/{projectId}/memories/{memoryId}', authLevel: 'anonymous', handler: handleProjectMemories,
 });
 
-module.exports = { handleProjects, handleProject, handleProjectCoordinator, handleProjectDirectory, handleProjectMemories };
+module.exports = { handleProjects, handleProject, handleProjectCoordinator, handleProjectDirectory, handleProjectMemories, handleProjectPhases };

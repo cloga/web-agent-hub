@@ -1318,115 +1318,122 @@
       </div>
     </dialog>
 
-    <div id="sm-policy-modal" class="modal-backdrop modal-backdrop-fullscreen-mobile hidden" role="dialog" aria-modal="true" aria-labelledby="sm-policy-modal-title">
-      <div class="modal-card modal-card-sm-policy">
+    <dialog id="sm-policy-modal" class="modal-card modal-card-sm-policy coordinator-settings hidden" aria-labelledby="sm-policy-modal-title">
         <div class="modal-header room-sheet-header">
           <div class="mcp-modal-title-wrap">
-            <h3 id="sm-policy-modal-title">赛博智囊配置</h3>
-            <span class="mcp-host-badge">承载宿主 · 模型 · 行为策略 · 能力包 · 护栏</span>
+            <h3 id="sm-policy-modal-title" tabindex="-1"></h3>
           </div>
           <div class="mcp-modal-header-actions">
-            <button id="sm-policy-reset-btn" type="button" class="btn-ghost-sm" title="恢复行为策略与权限护栏为默认值">恢复默认</button>
-            <button id="sm-policy-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+            <button id="sm-policy-reset-btn" type="button" class="btn-ghost-sm" data-settings-copy="coordinatorDefaults" data-chief-settings>恢复默认</button>
+            <button id="sm-policy-close" type="button" class="icon-btn" data-settings-label="coordinatorClose" aria-label="关闭">×</button>
           </div>
         </div>
         <div class="sm-modal-body">
-          <div class="sm-settings-section">
-            <div class="sm-policy-section-title">承载宿主（Agent 节点）</div>
-            <select id="sm-settings-host-select" class="sm-settings-host-select" aria-label="选择 Super Master 承载宿主"></select>
-            <p id="sm-settings-host-hint" class="mcp-settings-hint">默认自动选择在线节点；修改后点击「保存配置」即切换到指定宿主继续对话。</p>
-          </div>
-          <div class="sm-settings-divider"></div>
-          <div class="sm-settings-section">
-            <div class="sm-phase-actions">
-              <button id="sm-rollover-btn" type="button" class="btn-ghost-sm">开启新阶段</button>
-              <button id="sm-compact-btn" type="button" class="btn-ghost-sm">压缩上下文</button>
-              <button id="sm-reset-btn" type="button" class="btn-danger-outline sm-reset-btn">重置并交接新会话</button>
+          <div class="sm-settings-section" aria-labelledby="coordinator-host-title">
+            <h4 id="coordinator-host-title" class="sm-policy-section-title" data-settings-copy="coordinatorHost"></h4>
+            <div class="sm-settings-section" data-chief-settings>
+              <p id="sm-settings-host-hint" class="coordinator-current-host" role="status"></p>
+              <div class="project-actions coordinator-host-controls">
+                <select id="sm-settings-host-select" class="sm-settings-host-select" aria-labelledby="coordinator-host-title"></select>
+                <button id="sm-settings-host-switch" type="button" class="btn-secondary" data-settings-copy="coordinatorSwitch"></button>
+              </div>
+              <p id="sm-settings-host-feedback" class="project-status" role="status"></p>
             </div>
-            <div id="sm-reset-confirm" class="sm-reset-confirm hidden" role="region" aria-label="确认重置并交接新会话">
-              <p id="sm-reset-confirm-text" class="sm-reset-confirm-text">将归档当前会话、取消残留或运行中的轮次，并开启新会话携带近期摘要与活跃工单继续工作。</p>
+            <div id="lead-settings-host" class="sm-settings-section hidden"></div>
+          </div>
+          <div class="sm-settings-section coordinator-segment">
+            <h4 class="sm-policy-section-title" data-settings-copy="coordinatorPhase"></h4>
+            <div class="sm-phase-actions">
+              <button id="sm-rollover-btn" type="button" class="btn-ghost-sm" data-settings-copy="coordinatorRollover">开启新阶段</button>
+              <button id="sm-compact-btn" type="button" class="btn-ghost-sm" data-settings-copy="coordinatorCompact">压缩上下文</button>
+              <button id="sm-reset-btn" type="button" class="btn-danger-outline sm-reset-btn" data-settings-copy="coordinatorReset">重置并交接新会话</button>
+            </div>
+            <div id="sm-reset-confirm" class="sm-reset-confirm hidden" role="region" data-settings-label="coordinatorConfirmReset">
+              <p id="sm-reset-confirm-text" class="sm-reset-confirm-text" data-settings-copy="coordinatorResetText"></p>
               <label id="sm-reset-carry-wrap" class="sm-reset-carry-label">
                 <input id="sm-reset-carry-checkbox" type="checkbox" checked />
-                <span id="sm-reset-carry-label-text">自动将待发送队列带入新会话继续发送</span>
+                <span id="sm-reset-carry-label-text" data-settings-copy="coordinatorCarry">自动将待发送队列带入新会话继续发送</span>
               </label>
               <div class="sm-reset-confirm-actions">
-                <button id="sm-reset-confirm-btn" type="button" class="btn-danger-outline sm-reset-btn">确认重置并交接</button>
-                <button id="sm-reset-cancel-btn" type="button" class="btn-ghost-sm">取消</button>
+                <button id="sm-reset-confirm-btn" type="button" class="btn-danger-outline sm-reset-btn" data-settings-copy="coordinatorConfirmReset">确认重置并交接</button>
+                <button id="sm-reset-cancel-btn" type="button" class="btn-ghost-sm" data-settings-copy="coordinatorCancel">取消</button>
               </div>
             </div>
-            <p class="mcp-settings-hint">空闲时可归档旧阶段并携带摘要继续，或原地压缩以保留当前会话。若队列或上下文卡住，可使用「重置并交接新会话」。</p>
-            <select id="sm-history-select" class="sm-settings-host-select" aria-label="回看 Super Master 历史阶段"></select>
+            <select id="sm-history-select" class="sm-settings-host-select" data-settings-label="coordinatorHistory"></select>
+            <p id="sm-history-error" class="error-text hidden" role="alert"></p>
+            <p id="coordinator-phase-error" class="error-text hidden" role="alert"></p>
           </div>
-          <div class="sm-settings-divider"></div>
+          <section id="chief-managed-projects" class="sm-settings-section coordinator-segment" data-chief-settings></section>
+          <section id="lead-settings-scope" class="sm-settings-section coordinator-segment hidden"></section>
+          <section id="lead-settings-policy" class="sm-settings-section coordinator-segment hidden"></section>
+          <div class="sm-settings-section coordinator-segment" data-chief-settings>
           <div class="sm-settings-section sm-behavior-section">
-            <div class="sm-policy-section-title">行为与硬门禁策略</div>
+            <h4 class="sm-policy-section-title" data-settings-copy="coordinatorPolicy"></h4>
             <div class="sm-behavior-grid">
               <div class="sm-behavior-field">
-                <label class="sm-behavior-label" for="sm-behavior-local-edit-select">本机编辑权限（硬门禁）</label>
-                <select id="sm-behavior-local-edit-select" class="sm-settings-host-select" aria-label="选择 Super Master 本机编辑权限">
-                  <option value="orchestrate_only">纯编排·禁写代码（默认·硬门禁）</option>
-                  <option value="readonly">仅只读查询（硬门禁）</option>
-                  <option value="allow_edit">允许本机编辑</option>
+                <label class="sm-behavior-label" for="sm-behavior-local-edit-select" data-settings-copy="coordinatorLocalEdit"></label>
+                <select id="sm-behavior-local-edit-select" class="sm-settings-host-select">
+                  <option value="orchestrate_only" data-settings-copy="coordinatorOrchestrate"></option>
+                  <option value="readonly" data-settings-copy="coordinatorReadonly"></option>
+                  <option value="allow_edit" data-settings-copy="coordinatorAllowEdit"></option>
                 </select>
-                <p class="mcp-settings-hint">硬门禁开启时宿主机直接拦截本机写文件与写命令，始终放行只读工具与 Hub 编排工具。</p>
+                <p class="mcp-settings-hint" data-settings-copy="coordinatorLocalGateHelp"></p>
               </div>
               <div class="sm-behavior-field">
-                <label class="sm-behavior-label" for="sm-behavior-delegation-select">派单策略（Delegation）</label>
-                <select id="sm-behavior-delegation-select" class="sm-settings-host-select" aria-label="选择 Super Master 派单策略">
-                  <option value="strict">严格派单（默认·无健康节点回报阻塞）</option>
-                  <option value="prefer_delegate">优先派单（无节点时可酌情处理）</option>
+                <label class="sm-behavior-label" for="sm-behavior-delegation-select" data-settings-copy="coordinatorDelegation"></label>
+                <select id="sm-behavior-delegation-select" class="sm-settings-host-select">
+                  <option value="strict" data-settings-copy="coordinatorDelegation_strict"></option>
+                  <option value="prefer_delegate" data-settings-copy="coordinatorDelegation_prefer_delegate"></option>
                 </select>
-                <p class="mcp-settings-hint">严格模式下无健康节点时直接回报阻塞并请示，不越界代劳。</p>
               </div>
               <div class="sm-behavior-field">
-                <label class="sm-behavior-label" for="sm-behavior-verification-select">验收严格度（Verification）</label>
-                <select id="sm-behavior-verification-select" class="sm-settings-host-select" aria-label="选择 Super Master 验收严格度">
-                  <option value="strict">严格证据验收（默认·核验 commit/测试/CI）</option>
-                  <option value="light">轻量验收（核对交付摘要与核心结果）</option>
+                <label class="sm-behavior-label" for="sm-behavior-verification-select" data-settings-copy="coordinatorVerification"></label>
+                <select id="sm-behavior-verification-select" class="sm-settings-host-select">
+                  <option value="strict" data-settings-copy="coordinatorVerification_strict"></option>
+                  <option value="light" data-settings-copy="coordinatorVerification_light"></option>
                 </select>
-                <p class="mcp-settings-hint">详细核验证据落盘到任务台账，聊天流仅回传极简结论。</p>
               </div>
             </div>
           </div>
           <div class="sm-settings-divider"></div>
           <div class="sm-settings-section">
             <div class="sm-cap-header-row">
-              <div class="sm-policy-section-title">通用能力包（Capability Packs · 跨宿主只读）</div>
+              <div class="sm-policy-section-title" data-settings-copy="coordinatorPacks"></div>
               <div id="sm-cap-presets"></div>
             </div>
-            <p class="mcp-settings-hint">挂载 GitHub 能力仓库后，任意宿主承载 Super Master 时都会只读同步到隔离目录 <code>.hub-capabilities/</code> 并加载按需 Skill 索引，不污染本机全局配置。</p>
+            <p class="mcp-settings-hint" data-settings-copy="coordinatorPackHint"></p>
             <div class="sm-cap-add-row">
-              <input id="sm-cap-repo-input" type="text" maxlength="1024" placeholder="owner/repo 或完整 GitHub 仓库地址" />
-              <input id="sm-cap-ref-input" type="text" maxlength="80" placeholder="分支或 SHA（默认 main）" value="main" />
-              <button id="sm-cap-add-btn" type="button" class="btn-secondary">添加</button>
+              <input id="sm-cap-repo-input" type="text" maxlength="1024" data-settings-placeholder="coordinatorPackRepo" />
+              <input id="sm-cap-ref-input" type="text" maxlength="80" data-settings-placeholder="coordinatorPackRef" value="main" />
+              <button id="sm-cap-add-btn" type="button" class="btn-secondary" data-settings-copy="coordinatorAdd"></button>
             </div>
             <div id="sm-cap-list" class="sm-cap-list"></div>
           </div>
           <div class="sm-settings-divider"></div>
           <details id="sm-memory-section" class="sm-memory-section">
-            <summary>长期记忆（按作用域共享）</summary>
-            <p class="mcp-settings-hint">Chief 使用全局和宿主机记忆。项目负责人继承全局记忆，并可编辑所属仓库的记忆。此处可按范围查阅。记忆不能覆盖 Hub 安全红线与 ACL。</p>
+            <summary data-settings-copy="coordinatorMemory"></summary>
+            <p class="mcp-settings-hint" data-settings-copy="coordinatorMemoryHint"></p>
           </details>
           <div class="sm-settings-divider"></div>
-          <div class="sm-policy-section-title">Opt-in 权限护栏（默认全自主）</div>
-          <p class="mcp-settings-hint">默认所有操作均为「自主推进」，无需逐项审批。仅对你不想让 Super Master 擅自执行的操作开启「需我确认」或「禁止」。</p>
+          <div class="sm-policy-section-title" data-settings-copy="coordinatorActionRules"></div>
+          <p class="mcp-settings-hint" data-settings-copy="coordinatorActionHint"></p>
           <p id="sm-policy-error" class="error-text hidden" role="alert"></p>
           <div id="sm-policy-actions-list" class="sm-policy-actions-list"></div>
           <div class="sm-policy-custom-section">
-            <div class="sm-policy-section-title">自定义补充规则（自然语言）</div>
+            <div class="sm-policy-section-title" data-settings-copy="coordinatorCustom"></div>
             <div class="sm-policy-custom-add">
-              <input id="sm-policy-custom-input" type="text" maxlength="200" placeholder="例如：禁止自动向公司全员群发消息" />
-              <button id="sm-policy-custom-add-btn" type="button" class="btn-secondary">添加</button>
+              <input id="sm-policy-custom-input" type="text" maxlength="200" data-settings-placeholder="coordinatorCustomPlaceholder" />
+              <button id="sm-policy-custom-add-btn" type="button" class="btn-secondary" data-settings-copy="coordinatorAdd"></button>
             </div>
             <div id="sm-policy-custom-list" class="sm-policy-custom-list"></div>
           </div>
           <div class="sm-policy-footer">
             <span id="sm-policy-status" class="sm-policy-status"></span>
-            <button id="sm-policy-save-btn" type="button" class="btn-primary">保存配置</button>
+            <button id="sm-policy-save-btn" type="button" class="btn-primary" data-settings-copy="coordinatorSave"></button>
+          </div>
           </div>
         </div>
-      </div>
-    </div>
+    </dialog>
 
     <script src="/qr.js" defer></script>
     <script src="/queue-manager.js" defer></script>

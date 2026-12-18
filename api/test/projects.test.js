@@ -1755,6 +1755,143 @@ test('Project Lead switches matching hosts, fails over, then hands off to a priv
   assert.match(command.payload.prompt, /platform milestone/);
 });
 
+test('Project Lead explicit, automatic, and PATCH recovery replace stale placement and only incompatible models', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, defaultHostId: 'dsh' }))).jsonBody.project;
+  const open = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+  const patch = (body) => handleProject(req('PATCH', 'owner', body, projectId));
+  const { sessionId } = (await open({})).jsonBody;
+  const dsh = await store.getHost('dsh');
+  await store.upsertHost({ ...await store.getHost('copilot'), models: ['shared-model'] });
+  const reasoning = { revision: 3, value: { mode: 'adaptive' } };
+  await store.updateSession(sessionId, {
+    preferredModel: 'shared-model',
+    chatPreferences: { reasoning, model: { revision: 4, value: { mode: 'pinned', id: 'dsh-model' } } },
+  });
+  await store.upsertHost({ ...dsh, workspaceTree: [] });
+  const explicit = await open({ action: 'switchHost', fromSessionId: sessionId, hostId: 'copilot' });
+  assert.equal(explicit.status, 200);
+  assert.equal(explicit.jsonBody.session.hostId, 'copilot');
+  assert.equal(explicit.jsonBody.session.agentType, 'copilot');
+  assert.equal(explicit.jsonBody.session.preferredModel, 'shared-model');
+  assert.deepEqual(explicit.jsonBody.session.chatPreferences, { reasoning, model: { revision: 5, value: null } });
+  assert.equal((await open({ action: 'switchHost', hostId: 'dsh' })).jsonBody.code, 'PROJECT_NO_HOST');
+  await store.upsertHost(dsh);
+  await open({ hostId: 'dsh' });
+  await store.upsertHost({ ...dsh, workspaceTree: [] });
+  const healed = await patch({ description: 'Heal an existing bad binding without changing the saved preference' });
+  assert.equal(healed.status, 200);
+  assert.equal(healed.jsonBody.session.hostId, 'copilot');
+  assert.equal(healed.jsonBody.project.defaultHostId, 'dsh');
+  await store.upsertHost(dsh);
+  await open({ hostId: 'dsh' });
+  const automatic = await patch({ defaultHostId: '' });
+  assert.equal(automatic.status, 200);
+  assert.equal(automatic.jsonBody.session.hostId, 'copilot', 'clearing a preference reselects even a healthy current binding');
+  await open({ hostId: 'dsh' });
+  assert.equal((await open({ action: 'switchHost', hostId: '' })).jsonBody.session.hostId, 'copilot');
+  const hosts = await routes.get('projectHosts').handler(req('GET', 'owner', null, projectId));
+  assert.equal(hosts.jsonBody.currentHost.eligible, true);
+  assert.ok(hosts.jsonBody.matchingHosts.every((host) => host.primaryMatch));
+});
+
+for (const missing of ['workspace', 'online status']) {
+  test(`Project Lead rollover routes around a host missing ${missing}`, async (t) => {
+    const store = await fixture(t, ownerMembers);
+    const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, defaultHostId: 'dsh' }))).jsonBody.project;
+    const open = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+    const { sessionId } = (await open({})).jsonBody;
+    await store.updateSession(sessionId, {
+      preferredModel: 'dsh-model', chatPreferences: { model: { revision: 2, value: { mode: 'pinned', id: 'dsh-model' } } },
+    });
+    await store.upsertHost({ ...await store.getHost('dsh'), ...(missing === 'workspace' ? { workspaceTree: [] } : { status: 'offline' }) });
+    const next = await open({ action: 'rollover', fromSessionId: sessionId });
+    assert.equal(next.status, 201);
+    assert.equal(next.jsonBody.session.hostId, 'copilot');
+    assert.equal(next.jsonBody.session.workspacePath, '/workspace/platform');
+    assert.ok(!next.jsonBody.session.preferredModel);
+    assert.deepEqual(next.jsonBody.session.chatPreferences.model, { revision: 3, value: null });
+    assert.equal(next.jsonBody.previousSession.hostId, 'dsh');
+  });
+}
+
+for (const carryQueue of [true, false]) {
+  test(`Project Lead reset fences running turns, ${carryQueue ? 'carries' : 'drops'} the pending queue, and lists only readable phases`, async (t) => {
+    const store = await fixture(t, ownerMembers);
+    const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, defaultHostId: 'dsh' }))).jsonBody.project;
+    const open = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+    const { sessionId } = (await open({})).jsonBody;
+    const running = await handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'Remember this active phase' }), params: { sessionId } });
+    assert.equal(running.status, 202);
+    const turnId = running.jsonBody.turnId;
+    const pending = await store.getPendingTurn('dsh', turnId);
+    assert.ok(pending);
+    await store.updateSession(sessionId, { queuedTurns: [{ id: 'q_previous', prompt: 'Next task', model: 'old-model',
+      clientItemId: 'queued-input', createdBy: 'owner' }] });
+    await store.upsertHost({ ...await store.getHost('dsh'), workspaceTree: [] });
+    const body = { action: 'reset', fromSessionId: sessionId, carryQueue };
+    assert.equal((await open({ ...body, carryQueue: 'false' })).status, 400);
+    await withSuperMasterLease(store, sessionId, async () => assert.equal((await open(body)).status, 409));
+    const result = await open(body);
+    assert.equal(result.status, 201);
+    const { session, previousSession, message } = result.jsonBody;
+    assert.equal(session.hostId, 'copilot');
+    assert.equal(session.previousSessionId, sessionId);
+    assert.match(session.compactCheckpoint.goalsAndPreferences, /Remember this active phase/);
+    assert.equal(previousSession.nextSessionId, session.sessionId);
+    assert.ok(previousSession.archivedAt);
+    assert.deepEqual(previousSession.queueActiveTurns, {});
+    assert.deepEqual(previousSession.queuedTurns, []);
+    assert.equal(await store.getPendingTurn('dsh', turnId), null);
+    assert.deepEqual(await filterQueuePendingTurns(store, [pending], { forHostPoll: true }), []);
+    assert.equal(message.resetMeta.carriedQueueCount, Number(carryQueue));
+    assert.equal(session.queuedTurns?.length || 0, Number(carryQueue));
+    if (carryQueue) {
+      const [item] = session.queuedTurns;
+      assert.equal(item.prompt, 'Next task');
+      assert.equal(item.sessionId, session.sessionId);
+      assert.notEqual(item.id, 'q_previous');
+      assert.equal(item.model, '');
+    }
+    assert.equal((await open(body)).status, 409);
+
+    for (const [id, patch] of [['hidden', { hidden: true, archivedAt: now }], ['unlinked', {}],
+      ['foreign', { archivedAt: now, projectRepo: 'acme/foreign' }]]) {
+      await store.createSession({ sessionId: id, projectId, memberId: 'owner', hostId: 'dsh',
+        sessionRole: PROJECT_COORDINATOR_ROLE, projectRepo: 'acme/platform' });
+      await store.updateSession(id, patch);
+    }
+    const phases = routes.get('projectPhases').handler;
+    assert.equal((await phases(req('GET', null, null, projectId))).status, 401);
+    const history = (await phases(req('GET', 'owner', null, projectId))).jsonBody.phases;
+    assert.deepEqual(history.map(({ sessionId, current }) => [sessionId, current]), [[session.sessionId, true], [sessionId, false]]);
+    assert.ok(history.every((phase) => !Object.hasOwn(phase, 'compactCheckpoint')));
+  });
+}
+
+test('a failed Project Lead successor write can resume the same reset without losing the queue', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const open = (body) => handleProjectCoordinator(req('POST', 'owner', body, projectId));
+  const { sessionId } = (await open({})).jsonBody;
+  await store.updateSession(sessionId, { queuedTurns: [{ id: 'q_previous', prompt: 'Keep this input', createdBy: 'owner' }] });
+  const create = store.createSession.bind(store);
+  const write = t.mock.method(store, 'createSession', async (fields) => {
+    await create(fields);
+    throw new Error('Lost successor acknowledgement');
+  });
+  const reset = { action: 'reset', fromSessionId: sessionId, carryQueue: true };
+  await assert.rejects(() => open(reset), /Lost successor acknowledgement/);
+  write.mock.restore();
+  const previous = await store.getSession(sessionId);
+  assert.ok(previous.rolloverTargetId);
+  assert.deepEqual(previous.queuedTurns, []);
+  const retry = await open({ ...reset, carryQueue: false });
+  assert.equal(retry.status, 201);
+  assert.equal(retry.jsonBody.sessionId, previous.rolloverTargetId);
+  assert.deepEqual(retry.jsonBody.session.queuedTurns.map(({ prompt }) => prompt), ['Keep this input']);
+});
+
 test('opening a project replaces an archived coordinator without removing its history', async (t) => {
   const store = await fixture(t, [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }]);
   const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
