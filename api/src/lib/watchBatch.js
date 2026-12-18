@@ -14,6 +14,7 @@ const { queueRoutingBinding } = require('./sessionQueue');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const {
   activeCoordinatorProject, isProjectCoordinator, isReadableProjectPhase, projectLedgerContainsOrder, PROJECT_COORDINATOR_SCOPE_DENIED,
+  normalizeRepo: normalizeProjectRepo,
 } = require('./projects');
 
 const WATCH_BATCH_WAKE = 'watch_batch_wake';
@@ -28,7 +29,8 @@ const keyFor = (...parts) => createHash('sha256').update(JSON.stringify(parts)).
 const nowIso = (nowMs) => new Date(nowMs).toISOString();
 const watchReceiptId = (turnId) => `m_receipt_${turnId}`;
 const watchBatchParticipantId = (turnId) => `sm_watch_${keyFor(turnId)}`;
-const repoOf = (order) => normalizeRepo(order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo || order.projectRepo).slice(0, 200);
+const orderRepo = (order) => order.configSnapshot?.projectRepo?.repo || order.projectRepo?.repo || order.projectRepo;
+const repoOf = (order) => normalizeRepo(orderRepo(order)).slice(0, 200);
 const wakeItems = (batch) => batch.wake.isFullCompletion ? batch.items
   : batch.items.filter((item) => batch.wake.keys.includes(item.blockerKey));
 
@@ -174,6 +176,12 @@ async function createWatchBatch(store, session, member, body, nodeMap) {
     if (!await authorize(order) || (project && (order.supersededBy || order.continuationReservation?.replacement)
       && !await resolveWatchItem(store, { roomId, originalWorkOrderId: workOrderId, repo: repoOf(order) }, authorize))) {
       throw new WatchBatchError(403, scopeCode, 'Work order is outside the authorized scope.');
+    }
+    if (project && Object.hasOwn(item, 'repo')) {
+      const requestedRepo = normalizeProjectRepo(item.repo);
+      if (!requestedRepo || requestedRepo !== normalizeProjectRepo(orderRepo(order))) {
+        throw new WatchBatchError(403, scopeCode, 'Repository is outside the work order scope.');
+      }
     }
     const repo = repoOf(order);
     const binding = boundWorkOrderPr(order);

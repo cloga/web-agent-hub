@@ -1112,6 +1112,12 @@ test('Project Lead tool routes accept only matching repos, hosts, phases, and wo
     await deny(create('foreign-phase'));
     await deny(create('chief'));
     await deny(create('own-phase', 'wo_foreign'));
+    for (const targetState of ['pr_merged', 'terminal']) {
+      await deny(call('watchBatchCollection', { method: 'POST', body: {
+        title: 'Foreign repository watch', targetState,
+        items: [{ roomId: 'own-phase', workOrderId: 'wo_one', repo: 'acme/foreign' }],
+      } }));
+    }
     const created = await create('own-phase');
     assert.equal(created.status, 201, JSON.stringify(created.jsonBody));
     const { batchId } = created.jsonBody.batch;
