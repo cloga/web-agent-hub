@@ -220,8 +220,20 @@ body:not(.embed-mode) .embed-only {
 .github-auth-actions > *,
 .github-auth-card .github-auth-actions .btn-primary,
 .github-auth-card .github-auth-actions .btn-secondary { min-width: 0; max-width: 100%; min-height: 36px; box-sizing: border-box; }
-.github-oauth-slots, .github-machine-members, .github-machine-member-profile { min-width: 0; overflow-wrap: anywhere; }
-.github-machine-member-profile { flex: 1 1 100%; }
+.github-oauth-slots { min-width: 0; overflow-wrap: anywhere; }
+#github-auth-panel .auth-profile-info h6 { margin: 0; font-size: inherit; }
+.github-auth-shared-token, .github-machine-agents { flex: 1 1 100%; min-width: 0; }
+.github-machine-agents {
+  display: grid;
+  gap: 6px;
+  margin: 2px 0 0;
+  padding: 0;
+  padding-inline-start: 10px;
+  border-inline-start: 1px solid var(--border);
+  list-style: none;
+}
+.github-machine-agents > li { min-width: 0; }
+.github-machine-agent-id { color: var(--text-muted); }
 .github-oauth-warning { border-inline-start: 2px solid currentColor; padding-inline-start: 8px; }
 .github-auth-timeline {
   flex: 1 1 100%;

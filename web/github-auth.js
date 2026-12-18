@@ -29,6 +29,7 @@
   const fingerprint = (value) => typeof value === 'string' && /^[a-f0-9]{8}$/.test(value) ? `fp:${value}` : '';
   const httpStatus = (value) => Number.isInteger(value) && value >= 100 && value <= 599 ? `HTTP ${value}` : '';
   const displayTime = (value) => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : '';
+  const machineLabel = (host) => host.machine || host.displayName?.trim() || host.hostId;
   const LOGIN_SETUP = '请先在 GitHub 多账号治理中配置已启用 Device Flow 的 OAuth App Client ID。';
   const WAIT_FOR_UPDATE = 'Hub 已配置 Client ID；此宿主尚不支持远程下发，请等待适配器热更新后刷新。';
   const LOGIN_UNAVAILABLE = '当前同机暂无可用的登录节点，请检查宿主状态后刷新重试。';
@@ -124,7 +125,20 @@
     if (positive) el.dataset.state = 'positive';
     return el;
   }
-  function appendDiagnostics(row, info, item, hostId, openTimelines) {
+  function sharedToken(observed) {
+    const profiles = observed.map(({ item }) => item);
+    const login = profiles[0]?.login?.toLowerCase();
+    if (!login || profiles.some((item) => item?.status !== 'authenticated' || item.login?.toLowerCase() !== login)) return null;
+    const fingerprints = new Set(profiles.map((item) => item.tokenFingerprint).filter(Boolean));
+    if (fingerprints.size > 1) return null;
+    profiles.sort((a, b) => (Date.parse(b.checkedAt) || 0) - (Date.parse(a.checkedAt) || 0));
+    return {
+      tokenExpiresAt: profiles.find((item) => item.tokenExpiresAt)?.tokenExpiresAt,
+      lastRefreshedAt: profiles.find((item) => item.lastRefreshedAt)?.lastRefreshedAt,
+      tokenFingerprint: fingerprints.values().next().value,
+    };
+  }
+  function appendTokenPills(info, item) {
     const expires = Date.parse(item.tokenExpiresAt);
     if (Number.isFinite(expires)) {
       const minutes = Math.ceil((expires - Date.now()) / 60000);
@@ -135,16 +149,20 @@
     }
     const refreshed = displayTime(item.lastRefreshedAt);
     if (refreshed) info.append(badge(`刷新于 ${refreshed}`));
+    const fp = fingerprint(item.tokenFingerprint);
+    if (fp) info.append(badge(fp));
+  }
+  function appendFailurePills(info, item) {
+    const failures = Number.isInteger(item.consecutiveFailures) && item.consecutiveFailures > 0;
+    if (item.status === 'authenticated' && !failures) return;
     const failure = labelFor(AUTH_REASONS, item.lastFailureReason
-      || (item.status !== 'authenticated' && item.lastReason !== 'github_auth_required' && item.lastReason));
+      || (item.lastReason !== 'github_auth_required' && item.lastReason));
     if (failure) info.append(badge(`最近异常：${failure}`));
     const http = httpStatus(item.lastHttpStatus);
     if (http) info.append(badge(http));
-    const fp = fingerprint(item.tokenFingerprint);
-    if (fp) info.append(badge(fp));
-    if (item.status !== 'authenticated' && Number.isInteger(item.consecutiveFailures) && item.consecutiveFailures > 0) {
-      info.append(badge(`连续异常 ${item.consecutiveFailures} 次`));
-    }
+    if (failures) info.append(badge(`连续异常 ${item.consecutiveFailures} 次`));
+  }
+  function appendTimeline(row, item, hostId, openTimelines) {
     if (!Array.isArray(item.recentEvents) || !item.recentEvents.length) return;
     const timeline = node('details', '', 'github-auth-timeline');
     timeline.dataset.profileKey = JSON.stringify([hostId, item.profileId]);
@@ -165,6 +183,31 @@
       timeline.append(node('summary', `状态日志（${list.childElementCount}）`), list);
       row.append(timeline);
     }
+  }
+  function appendAgents(row, evidence, token, mismatch, openTimelines) {
+    const list = node('ul', '', 'github-machine-agents');
+    list.setAttribute('role', 'list');
+    list.setAttribute('aria-label', 'Agent');
+    for (const { member, item } of evidence) {
+      const agent = node('li');
+      const info = node('div', '', 'auth-item-title');
+      const name = member.displayName?.trim() || member.hostId;
+      info.append(node('span', name));
+      if (name !== member.hostId) info.append(node('small', member.hostId, 'github-machine-agent-id'));
+      const signedIn = item?.status === 'authenticated';
+      const diverged = mismatch || (signedIn && (!token || (item.tokenExpiresAt && item.tokenExpiresAt !== token.tokenExpiresAt)));
+      const state = !member.online ? '离线（历史状态）' : member.githubAuth?.probeTimedOut ? '探测超时'
+        : signedIn ? (diverged ? '状态不一致' : '已同步') : item?.status === 'error' ? '探测失败' : '未登录';
+      info.append(badge(state, state === '已同步'));
+      agent.append(info);
+      if (item) {
+        if (!member.online || !signedIn || diverged) appendTokenPills(info, item);
+        appendFailurePills(info, item);
+        appendTimeline(agent, item, member.hostId, openTimelines);
+      }
+      list.append(agent);
+    }
+    row.append(list);
   }
   function input(form, title, maxLength, pattern = '') {
     const label = node('label', title), element = node('input', '', 'text-input');
@@ -206,6 +249,9 @@
       return this.hostFor({ hostId: action === 'login' ? group.loginHostId : group.representativeHostId });
     }
     settingsKey(host) { return host.machineGroupId ? `machine:${host.machineGroupId}` : host.hostId; }
+    machineTooltip(host) {
+      return [...new Set([host.machineName, ...host.members.map((member) => this.hostTooltip(member))])].join('\n');
+    }
     operationPath(entry) {
       return entry.settings && entry.machineGroupId
         ? `/api/github-auth/machines/${encodeURIComponent(entry.machineGroupId)}`
@@ -943,8 +989,8 @@
       this.dialogTrigger = trigger;
       this.dialogTarget = host;
       this.dialogEntry = previous;
-      this.dialogHost.textContent = [host.displayName || host.hostId, previous?.profileId].filter(Boolean).join(' · ');
-      this.dialogHost.title = this.hostTooltip(host);
+      this.dialogHost.textContent = [host.machineName, previous?.profileId].filter(Boolean).join(' · ');
+      this.dialogHost.title = this.machineTooltip(host);
       this.newProfile.value = '';
       this.dialog.showModal();
       this.renderDialog();
@@ -963,7 +1009,7 @@
       const key = this.settingsKey(host);
       this.clearBusy(this.settingsEntries.get(key));
       const entry = this.dialogEntry = { settings: true, hostId: host.hostId, machineGroupId: host.machineGroupId, profileId, force };
-      this.dialogHost.textContent = `${host.displayName || host.hostId} · ${profileId}`;
+      this.dialogHost.textContent = `${host.machineName} · ${profileId}`;
       this.settingsEntries.set(key, entry);
       this.dialogClose.focus();
       this.begin(entry, action);
@@ -1109,11 +1155,14 @@
         if (!members.length) continue;
         members.forEach(({ hostId }) => grouped.add(hostId));
         const rep = byId.get(group.representativeHostId) || members[0];
+        const machineName = group.machineName || (members.length > 1 ? `机器组 (${members.length} 个 Agent)`
+          : machineLabel(members[0]));
         this.machineCards.push({ ...rep, machineGroupId: group.machineGroupId, members, group,
-          displayName: rep.displayName || rep.hostId, online: members.some((member) => member.online) });
+          machineName, online: members.some((member) => member.online) });
       }
       for (const host of byId.values()) {
-        if (!grouped.has(host.hostId)) this.machineCards.push({ ...host, machineGroupId: null, members: [host] });
+        if (!grouped.has(host.hostId)) this.machineCards.push({ ...host, machineGroupId: null, members: [host],
+          machineName: machineLabel(host) });
       }
       const profiles = new Set(this.machineCards.flatMap((host) => (host.group?.profiles || host.githubAuth?.profiles || [])
         .map((profile) => profile.profileId).filter(validProfile)));
@@ -1130,53 +1179,61 @@
         const actionHost = this.actionHost(host, 'refresh');
         const section = node('section', '', 'azure-host');
         const head = node('header', '', 'auth-host-head');
-        const title = node('h5', host.displayName || host.hostId);
-        head.title = title.title = this.hostTooltip(host);
+        const title = node('h5', host.machineName);
+        head.title = title.title = this.machineTooltip(host);
         title.id = `github-auth-host-${host.machineGroupId || host.hostId}`;
+        section.setAttribute('aria-labelledby', title.id);
         const add = button('+ 添加账号', (event) => this.openSettingsDialog(host, event.currentTarget));
         add.setAttribute('aria-describedby', title.id);
         add.classList.add('auth-host-action');
         if (!host.online) add.dataset.offline = 'true';
         if (!this.canDeviceLogin(loginHost)) add.dataset.loginUnconfigured = 'true';
         this.hostAddButtons.set(key, add);
-        const accounts = host.group?.profiles || host.githubAuth?.profiles || [];
-        const shared = !host.group && accounts.filter((item) => item.status === 'authenticated' && signedInMachines.get(item.profileId) > 1)
+        const accounts = (host.group?.profiles || host.githubAuth?.profiles || []).filter(({ profileId }) => validProfile(profileId));
+        const sameProfileElsewhere = host.group ? [] : accounts.filter((item) => item.status === 'authenticated'
+          && signedInMachines.get(item.profileId) > 1)
           .map((item) => item.profileId);
-        const cli = !host.githubAuth
+        const relevantMembers = host.online ? host.members.filter((member) => member.online) : host.members;
+        const auths = relevantMembers.map((member) => member.githubAuth).filter(Boolean);
+        const cliAuth = auths.find((auth) => auth.cliAvailable && !auth.cliUpgradeRequired && !auth.probeTimedOut)
+          || actionHost?.githubAuth || auths[0];
+        const cli = !cliAuth
           ? '尚无 GitHub CLI 状态。'
-          : !host.githubAuth.cliAvailable
-            ? (host.githubAuth.probeTimedOut ? 'GitHub CLI 状态探测超时' : 'GitHub CLI 不可用')
-            : host.githubAuth.cliUpgradeRequired
-              ? `GitHub CLI 版本过旧${host.githubAuth.cliVersion ? ` (${host.githubAuth.cliVersion})` : ''}，需升级`
-              : host.githubAuth.probeTimedOut
+          : !cliAuth.cliAvailable
+            ? (cliAuth.probeTimedOut ? 'GitHub CLI 状态探测超时' : 'GitHub CLI 不可用')
+            : cliAuth.cliUpgradeRequired
+              ? `GitHub CLI 版本过旧${cliAuth.cliVersion ? ` (${cliAuth.cliVersion})` : ''}，需升级`
+              : cliAuth.probeTimedOut
                 ? 'GitHub CLI 可用 · 最近一次探测超时'
                 : 'GitHub CLI 可用';
-        head.append(title, badge(host.online ? '在线' : '离线', host.online), add,
-          node('p', [cli, shared?.length && `其他节点也登录了同名档位：${shared.join('、')}`].filter(Boolean).join(' · '), 'settings-hint'));
-        if (host.group) {
-          head.append(node('p', `同机节点：${host.members.map((member) =>
-            `${member.hostId}${member.online ? '' : '（离线）'}`).join(' + ')}`, 'settings-hint github-machine-members'));
+        head.append(title, add, node('p',
+          `${host.online ? '在线' : '离线'} · ${host.members.length} 个 Agent · ${cli}`, 'settings-hint'));
+        if (sameProfileElsewhere.length) {
+          head.append(node('p', `其他节点也登录了同名档位：${sameProfileElsewhere.join('、')}`, 'settings-hint'));
+        }
+        if (host.group && !accounts.length) {
+          head.append(node('p', `Agent：${host.members.map((member) =>
+            member.displayName || member.hostId).join('、')}`, 'settings-hint'));
         }
         const hint = this.loginHint(host);
         if (hint) head.append(node('p', hint, 'settings-hint'));
-        if (host.online && host.githubAuth?.probeTimedOut) head.append(node('p', PROBE_TIMEOUT_HINT, 'settings-hint'));
+        if (host.online && cliAuth?.probeTimedOut) head.append(node('p', PROBE_TIMEOUT_HINT, 'settings-hint'));
         const notice = node('p', '', 'settings-hint github-host-notice');
         notice.setAttribute('role', 'status');
         const busyActions = node('div', '', 'github-auth-actions github-host-busy-actions');
         busyActions.hidden = true;
         section.append(head, notice, busyActions);
         for (const account of accounts) {
-          if (!validProfile(account.profileId)) continue;
-          const evidence = host.members.flatMap((member) => (member.githubAuth?.profiles || [])
-            .filter((profile) => profile.profileId === account.profileId).map((item) => ({ member, item })));
-          const observed = host.group && host.online ? evidence.filter(({ member }) => member.online) : evidence;
-          const signedIn = observed.find(({ item }) => item.status === 'authenticated');
-          const item = signedIn?.item || observed[0]?.item || account;
+          const evidence = host.members.map((member) => ({ member,
+            item: member.githubAuth?.profiles?.find(({ profileId }) => profileId === account.profileId) }));
+          const observed = host.online ? evidence.filter(({ member }) => member.online) : evidence;
+          const signedIn = observed.find(({ item }) => item?.status === 'authenticated');
+          const item = signedIn?.item || observed.find(({ item }) => item)?.item || account;
           const row = node('div', '', 'azure-profile'), actions = node('div', '', 'github-auth-actions');
           const info = node('div', '', 'auth-item-title auth-profile-info');
           const authenticated = host.group ? account.status === 'authorized' : Boolean(signedIn);
           const mismatch = account.status === 'partial_mismatch';
-          info.append(node('strong', item.profileId),
+          info.append(node('h6', account.profileId),
             badge(account.status === 'refreshing' ? '操作进行中' : mismatch ? '同机节点状态不一致'
               : authenticated ? ['已登录', item.login].filter(Boolean).join(' ')
               : item.status === 'error'
@@ -1208,19 +1265,13 @@
             actions.append(control);
           }
           row.append(actions);
-          for (const { member, item: diagnostic } of evidence) {
-            if (evidence.length === 1 && (!host.group || member.online)) {
-              appendDiagnostics(row, info, diagnostic, member.hostId, openTimelines);
-            } else {
-              const details = node('div', '', 'github-machine-member-profile');
-              const label = node('div', '', 'auth-item-title auth-profile-info');
-              label.append(node('span', member.online ? member.hostId : `${member.hostId}（离线，历史状态）`),
-                badge(labelFor(AUTH_STATES, diagnostic.status), member.online && diagnostic.status === 'authenticated'));
-              details.append(label);
-              appendDiagnostics(details, label, diagnostic, member.hostId, openTimelines);
-              row.append(details);
-            }
+          const token = host.online && (authenticated || account.status === 'refreshing') ? sharedToken(observed) : null;
+          if (token) {
+            const pills = node('div', '', 'auth-item-title github-auth-shared-token');
+            appendTokenPills(pills, token);
+            if (pills.childElementCount) row.append(pills);
           }
+          appendAgents(row, evidence, token, mismatch, openTimelines);
           section.append(row);
         }
         this.hostList.append(section);
