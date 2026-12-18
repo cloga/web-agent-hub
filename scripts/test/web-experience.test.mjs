@@ -21,7 +21,7 @@ test('sidebar mounts Projects after Favorites without changing the order of othe
   const nodes = { smSec: expected[0], renderFavoritesSection: () => expected[1], isMachineViewActive: false,
     window: { HubProjects: { section: () => expected[2] } }, embedMode: false, state: {}, api() {},
     isGameRoomActive: false, activeSession: null,
-    loadSessions() {}, selectSession() {}, toggleSidebar() {}, projectInboxOptions() {},
+    loadSessions() {}, selectSession() {}, toggleSidebar() {}, projectInboxOptions() {}, changeProjectLeadPhase() {},
     machinesSec: expected[3], roomSec: expected[4], gameNavSec: expected[5] };
   const mounted = [];
   vm.runInNewContext(mount[0], { ...nodes, orderSidebarSections: context.orderSidebarSections,
