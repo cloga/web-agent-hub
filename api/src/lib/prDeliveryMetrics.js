@@ -5,6 +5,7 @@ const { normalizeRepo } = require('./githubAuth');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { isInternalWorkOrder } = require('./workOrderInbox');
+const { isOperationalWorkOrderOwner } = require('./workOrderOwnerSession');
 const { discoverAuthorizedVisibleRepos, filterWorkspacesForMember, readPrGovernanceSnapshot, READBACK_STATES } = require('./prGovernancePatrol');
 
 const HOUR_MS = 3600000;
@@ -227,7 +228,7 @@ function authorizedMetricRepos(scope, repoFilter) {
 
 async function loadDeliveryMetricOrders({ store, member, scope, repoFilter }) {
   const repos = authorizedMetricRepos(scope, repoFilter);
-  const owners = scope.accessibleSessions.filter((session) => (session.kind === 'room' || session.isSuperMaster)
+  const owners = scope.accessibleSessions.filter((session) => isOperationalWorkOrderOwner(session)
     && canAccessTelemetrySession(member, session, scope));
   const summaries = await Promise.all(owners.map(async (session) => {
     const orders = await store.listWorkOrders(session.sessionId, 200, { includeAll: true, projection: 'summary', allowBlobRead: false });

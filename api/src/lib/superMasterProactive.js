@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
 const { isWorkOrderTimeout, resolveReadonlyCapability, loadReadonlyCapabilityFailures } = require('./superMaster');
 const { classifyWorkOrder } = require('./workOrderInbox');
+const { isOperationalWorkOrderOwner } = require('./workOrderOwnerSession');
 const { readPostDeployCanary } = require('./postDeployCanary');
 const { SOURCE_REPO, DEPLOY_REPO, POST_MERGE_DEPLOY_SOURCE, sha } = require('./postMergeDeployEvidence');
 const { CONTROL_PLANES, BOUNDED_NEXT_ACTIONS, readFactoryMetamonitorHeartbeat } = require('./factoryMetamonitor');
@@ -84,7 +85,7 @@ async function loadProactiveScope(store, member, nowMs, knownSessions) {
     }));
   const hostMap = new Map(hosts.map((h) => [h.hostId, h]));
   const orders = [];
-  const ownerSessions = accessibleSessions.filter((s) => s.isSuperMaster || s.kind === 'room');
+  const ownerSessions = accessibleSessions.filter(isOperationalWorkOrderOwner);
   const listsByOwner = await Promise.all(ownerSessions.map(async (session) => ({
     session,
     list: await store.listWorkOrders(session.sessionId, 200, { includeAll: true, projection: 'summary' }),

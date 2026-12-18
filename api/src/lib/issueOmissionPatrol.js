@@ -4,10 +4,11 @@ const { ISSUE_PATROL_CATEGORY } = require('./anomalyInbox');
 const { createGitHubIssueReader, ISSUE_PATROL_LABELS, MAX_EVIDENCE_PRS, parseIssueRef } = require('./githubIssueEvidence');
 const { normalizeRepo } = require('./githubAuth');
 const { hasLiveWork, isInternalWorkOrder, TERMINAL_STATUSES } = require('./workOrderInbox');
-const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE } = require('./leadTriage');
-const { VERIFIER_ROLE } = require('./superMasterVerifier');
+const { LEAD_TRIAGE } = require('./leadTriage');
 const { POST_MERGE_DEPLOY_SOURCE, SOURCE_REPO } = require('./postMergeDeployEvidence');
+const { isProjectCoordinator, matchesProjectPhase, projectOwnsOrder } = require('./projects');
 const { MAX_PATROL_LINKS } = require('./workOrderIssueLinks');
+const { isOperationalWorkOrderOwner } = require('./workOrderOwnerSession');
 
 const DEFAULT_REPO = 'cloga/web-agent-hub';
 const MESSAGES = {
@@ -49,12 +50,21 @@ async function readOrders(store, issue, signal) {
       const [session, order] = await Promise.all([
         store.getSession(link.roomId, readOptions), store.getWorkOrder(link.roomId, link.workOrderId, readOptions),
       ]);
-      if (!session || (session.kind !== 'room' && !session.isSuperMaster)
-        || [VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)
+      if (!isOperationalWorkOrderOwner(session)
         || !order || order.roomId !== link.roomId || order.workOrderId !== link.workOrderId
         || isInternalWorkOrder(order) || repoOf(order.configSnapshot?.projectRepo || order.projectRepo) !== issue.repo
-        || ((session.kind === 'room' || session.projectRepo) && repoOf(session.projectRepo) !== issue.repo)
         || (order.createdAt || '') !== link.sourceCreatedAt || link.issue.key !== issue.key || !orderStatusKnown(order)) {
+        complete = false;
+        continue;
+      }
+      if (isProjectCoordinator(session)) {
+        const project = await store.getProject(session.memberId, session.projectId);
+        signal.throwIfAborted();
+        if (!project || !matchesProjectPhase(project, session) || !projectOwnsOrder(project, order, session.sessionId)) {
+          complete = false;
+          continue;
+        }
+      } else if ((session.kind === 'room' || session.projectRepo) && repoOf(session.projectRepo) !== issue.repo) {
         complete = false;
         continue;
       }

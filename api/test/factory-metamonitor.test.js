@@ -350,6 +350,23 @@ async function seedWorkOrder(store, roomId, wo) {
   return created;
 }
 
+test('Patch B: factory verification backlog includes only visible, owner-bound Project Lead sessions', async () => {
+  const { store } = await seedHealthyFactory();
+  for (const [sessionId, extras] of [
+    ['lead', {}], ['hidden-lead', {}], ['family-lead', { memberId: 'reader' }],
+    ['internal-triage', { isSuperMaster: true, sessionRole: 'super_master_lead_triage' }],
+  ]) {
+    await store.createSession({ sessionId, hostId: 'h1', memberId: 'owner', sessionRole: 'project_coordinator', ...extras });
+    if (sessionId === 'hidden-lead') await store.mutateSession(sessionId, () => ({ patch: { hidden: true } }));
+    await seedWorkOrder(store, sessionId, {
+      workOrderId: sessionId, status: 'completed', verificationStatus: 'pending_verification',
+      completedAt: new Date(BASE_MS - 10 * MINUTE_MS).toISOString(),
+    });
+  }
+  const report = await evaluateFactoryHealth({ store, members: MEMBERS, nowMs: BASE_MS, env: ENV });
+  assert.deepEqual(report.planes.verification.stalledPending.map(({ workOrderId }) => workOrderId), ['lead']);
+});
+
 function makeHttpRequest({ cookie = '', url = 'https://hub.example.test/api/super-master/factory-health' } = {}) {
   const headers = new Headers();
   if (cookie) headers.set('cookie', cookie);

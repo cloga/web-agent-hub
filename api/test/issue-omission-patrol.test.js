@@ -86,6 +86,30 @@ function github({ tracked = [], linked = {}, prStates = {}, production = {}, fai
 
 const kinds = ({ findings }) => findings.map((item) => [item.kind, item.issue, item.prNumber]);
 
+test('Patch B: issue patrol recognizes a linked Project Lead order in an additional repo', async () => {
+  const { store, link } = fixture('memory');
+  const session = {
+    sessionId: 'room', kind: 'direct', sessionRole: 'project_coordinator', memberId: 'owner',
+    projectId: 'proj_lead', projectRepo: { repo: 'example/primary' },
+  };
+  store.getSession = async () => session;
+  const project = { projectId: session.projectId, ownerMemberId: 'owner', primaryRepo: 'example/primary', additionalRepos: [repo] };
+  store.getProject = async (memberId, projectId) => memberId === 'owner' && projectId === project.projectId ? project : null;
+  const order = { status: 'running', projectId: project.projectId, createdBy: { memberId: 'owner' }, configSnapshot: { projectRepo: { repo } } };
+  await link(11, 'project-active', order);
+  const reader = github({ tracked: [issue(11)], linked: { 11: issue(11) } });
+  const scan = () => runIssueOmissionPatrol({ store, repo, reader, now });
+  const result = await scan();
+  assert.deepEqual(kinds(result), []);
+  assert.equal(result.issues[0].orders[0].active, true);
+  for (const patch of [{ hidden: true }, { sessionRole: 'super_master_routed_followup', isSuperMaster: true }, { memberId: 'other' }]) {
+    store.getSession = async () => ({ ...session, ...patch });
+    const excluded = await scan();
+    assert.deepEqual(kinds(excluded), [['orders_unknown', ref(11).key, undefined]]);
+    assert.deepEqual(excluded.issues[0].orders, []);
+  }
+});
+
 for (const kind of ['memory', 'azure']) {
   test(`${kind}: reports omissions and retries do not duplicate or conflate inbox items`, async () => {
     const { store, link } = fixture(kind);

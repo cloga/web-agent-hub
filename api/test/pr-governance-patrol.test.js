@@ -1176,6 +1176,30 @@ for (const factory of createStoreFactoryList()) {
   });
 }
 
+test('Patch B: PR governance correlates visible Project Lead work and removes it when hidden', async () => {
+  const store = new MemoryStore();
+  await seedStandardHosts(store);
+  const repo = 'acme/alpha';
+  for (const [sessionId, extras] of [
+    ['lead', {}], ['hidden-lead', {}], ['foreign-lead', { memberId: 'other' }],
+    ['verifier', { isSuperMaster: true, sessionRole: 'super_master_verifier' }],
+  ]) {
+    await store.createSession({ sessionId, memberId: OWNER.memberId, hostId: 'shared',
+      sessionRole: 'project_coordinator', projectRepo: { repo }, ...extras });
+    if (sessionId === 'hidden-lead') await store.mutateSession(sessionId, () => ({ patch: { hidden: true } }));
+    await store.createWorkOrder(sessionId, { workOrderId: sessionId, targetHostId: 'shared', status: 'running',
+      deliveryEvidence: { repo, prNumber: 1, headSha: sha(1) } });
+  }
+  const fetchImpl = async (url) => new URL(url).pathname === `/repos/${repo}/pulls`
+    ? Response.json([makePr(repo, 1)]) : Response.json({ total_count: 0, check_runs: [] });
+  const opts = { store, member: OWNER, repoFilter: repo, nowMs: BASE_TIME };
+  const scan = await runPrGovernancePatrol({ ...opts, fetchImpl, respectSchedule: false });
+  assert.deepEqual(scan.snapshot.pullRequests[0].linkedWorkOrders.map(({ workOrderId }) => workOrderId), ['lead']);
+  await store.mutateSession('lead', () => ({ patch: { hidden: true } }));
+  const reread = await readPrGovernanceSnapshot(opts);
+  assert.deepEqual(reread.pullRequests[0].linkedWorkOrders, []);
+});
+
 test('Blocked-as-Work uses exact evidence, reuses the work-order probe, and projects current ACL', async () => {
   const store = new MemoryStore();
   await seedStandardHosts(store);

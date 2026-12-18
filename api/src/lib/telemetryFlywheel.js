@@ -9,6 +9,7 @@ const {
   canAccessTelemetrySession, canAccessWorkspace, sessionBindings,
 } = require('./prDeliveryMetrics');
 const { discoverAuthorizedVisibleRepos, filterWorkspacesForMember, registeredWorkspaceRepo } = require('./prGovernancePatrol');
+const { PROJECT_COORDINATOR_ROLE } = require('./protocol');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const { summarizeReasoningTelemetry } = require('./superMasterReasoning');
 const { summarizeToolTelemetry } = require('./toolTelemetry');
@@ -58,7 +59,8 @@ function baselineScopeFor(member, scope, authorizedSessions, repoFilter, windowH
   const sessions = authorizedSessions.map((s) => ({
     created: Date.parse(s.createdAt),
     binding: JSON.stringify([s.sessionId, s.memberId, Boolean(s.isSuperMaster),
-      s.kind || '', repoOf(s.projectRepo), ordered(sessionBindings(s))]),
+      s.kind || '', repoOf(s.projectRepo), ordered(sessionBindings(s)),
+      ...(s.sessionRole === PROJECT_COORDINATOR_ROLE ? [PROJECT_COORDINATOR_ROLE] : [])]),
   })).sort((a, b) => ordinal(a.binding, b.binding));
   return {
     key: `!telemetry-flywheel:${hash([member.memberId, repoFilter, windowHours])}`,
@@ -155,7 +157,8 @@ async function readToolHealth(store, sessions, sinceMs, nowMs) {
 }
 
 async function readReasoning(store, member, sessions, sinceMs, nowMs) {
-  const selected = sessions.filter((s) => s.isSuperMaster && s.memberId === member.memberId).sort(latestFirst);
+  const selected = sessions.filter((s) => s.memberId === member.memberId
+    && (s.isSuperMaster || s.sessionRole === PROJECT_COORDINATOR_ROLE)).sort(latestFirst);
   const pages = await Promise.all(selected.slice(0, 4)
     .map((s) => store.listMessagePage(s.sessionId, { limit: 100, readOnly: true })));
   const messages = pages.flatMap((page, i) => {
