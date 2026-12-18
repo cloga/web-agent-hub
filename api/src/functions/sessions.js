@@ -14,7 +14,7 @@ const {
   prepareProjectCoordinatorTurn, stripProjectContextFromHistory,
 } = require('../lib/projects');
 const { ensureProjectLeadHost, projectHandoverContext, projectLeadRunnerPayload, projectLeadTurnBody } = require('../lib/projectCoordinator');
-const { resolveInteractiveTurnPolicy } = require('../lib/interactiveTurnPolicy');
+const { parseInteractiveTurnReasoning, resolveInteractiveTurnPolicy } = require('../lib/interactiveTurnPolicy');
 const {
   parseChatPreferenceEdits,
   applyChatPreferenceEdits,
@@ -64,7 +64,6 @@ const {
   recordSuperMasterDelivery, postNativeCompactionNotice,
 } = require('../lib/superMasterSessions');
 const {
-  SUPER_MASTER_REASONING_EFFORTS,
   buildMessageReasoningMeta,
   attachReplyReasoningMeta,
 } = require('../lib/superMasterReasoning');
@@ -2811,18 +2810,9 @@ async function submitDirectTurn({
   const superMasterOrchestrateOnly = isSuperMasterTurn && options.superMasterOrchestrateOnly === true;
   const isDirectChatTurn = !usesRunnerLedger && session.kind !== 'room' && !session.dshSessionId && isInteractiveHumanSession(session);
   let directChatReasoningEffort = '';
-  const rawEffort = usesRunnerLedger ? String(body.reasoningEffort ?? '').trim().toLowerCase() : '';
-  const rawSuperMasterTurnReasoningOverride = isProjectLeadTurn && rawEffort === 'model-default' ? 'auto' : rawEffort;
-  if (usesRunnerLedger && rawSuperMasterTurnReasoningOverride
-    && !SUPER_MASTER_REASONING_EFFORTS.includes(rawSuperMasterTurnReasoningOverride)) {
-    return {
-      status: 400,
-      jsonBody: {
-        error: `推理深度（reasoningEffort）无效（仅支持 ${SUPER_MASTER_REASONING_EFFORTS.join(' / ')}）。`,
-        code: 'INVALID_REASONING_EFFORT',
-      },
-    };
-  }
+  const { effort: turnOverrideEffort = '', error: invalidEffort } =
+    usesRunnerLedger ? parseInteractiveTurnReasoning(body.reasoningEffort, isProjectLeadTurn) : {};
+  if (invalidEffort) return invalidEffort;
   if (isDirectChatTurn) {
     const directHostAdapter = hostMap.get(session.hostId)?.adapterType
       || nodeMap.get(session.hostId)?.adapterType
@@ -2847,7 +2837,7 @@ async function submitDirectTurn({
 
   const resolvePolicy = () => resolveInteractiveTurnPolicy({
     store, member, session, orchestrateOnly: superMasterOrchestrateOnly,
-    projectLead: isProjectLeadTurn, projectLeadLocalEditPolicy, history, turnOverrideEffort: rawSuperMasterTurnReasoningOverride,
+    projectLead: isProjectLeadTurn, projectLeadLocalEditPolicy, history, turnOverrideEffort,
     prompt, effectivePrompt, attachments, pageContext,
   });
   const steerParentTurnId = options.coordinatorSteerParentTurnId;

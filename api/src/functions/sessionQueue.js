@@ -710,7 +710,8 @@ function submittedQueueItemId(session, member, clientItemId) {
 
 async function attemptQueueSteer(service, sessionId, itemId, member) {
   const attempt = itemId ? await service.drain(sessionId, { steerItemId: itemId, member }) : null;
-  const declined = attempt?.jsonBody.steerDeclinedReason ? attempt.jsonBody : null;
+  const { steerDeclinedReason, steerDeclinedMessage } = attempt?.jsonBody || {};
+  const declined = steerDeclinedReason ? { steerDeclinedReason, steerDeclinedMessage } : null;
   // Normal drain preserves FIFO and cannot bypass a running turn. An unexposed background wake may yield.
   const drained = !attempt || declined ? await service.drain(sessionId) : attempt;
   return { drained, declined };

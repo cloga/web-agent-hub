@@ -6,9 +6,19 @@ const {
   resolveSuperMasterTurnEffort,
 } = require('./superMaster');
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
-const { resolveSuperMasterTurnReasoning } = require('./superMasterReasoning');
+const { resolveSuperMasterTurnReasoning, SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { loadSuperMasterPolicy } = require('./superMasterVerificationHandlers');
 const { buildProjectOrchestrationPrompt } = require('./projects');
+
+function parseInteractiveTurnReasoning(input, projectLead) {
+  const raw = String(input ?? '').trim().toLowerCase();
+  const effort = projectLead && raw === 'model-default' ? 'auto' : raw;
+  if (!effort || SUPER_MASTER_REASONING_EFFORTS.includes(effort)) return { effort };
+  return { error: { status: 400, jsonBody: {
+    error: `推理深度（reasoningEffort）无效（仅支持 ${SUPER_MASTER_REASONING_EFFORTS.join(' / ')}）。`,
+    code: 'INVALID_REASONING_EFFORT',
+  } } };
+}
 
 async function resolveInteractiveTurnPolicy({
   store, member, session, orchestrateOnly, projectLead, projectLeadLocalEditPolicy, history,
@@ -40,4 +50,4 @@ async function resolveInteractiveTurnPolicy({
   return { systemPrompt, localEditPolicy, capabilityPacks, reasoning, reasoningEffort, reasoningEffortSource };
 }
 
-module.exports = { resolveInteractiveTurnPolicy };
+module.exports = { parseInteractiveTurnReasoning, resolveInteractiveTurnPolicy };
