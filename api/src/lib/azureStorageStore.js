@@ -32,7 +32,7 @@ const {
   sanitizeRelativePath, validateAttachmentMetadata, validateAttachmentBuffer, buildContentDisposition,
   normalizeBlobPublicBaseUrl, rewriteBlobPublicUrl, parseStorageConnectionString, escapeOdata, hashKey,
   SUPER_MASTER_RUN_CAS_ATTEMPTS, nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance,
-  serializeSuperMasterRunEntity, fitWorkOrderRecordToBudget, fitHostRecordToBudget,
+  serializeSuperMasterRunEntity, fitHostRecordToBudget,
   WORK_ORDER_BLOB_READ_CONCURRENCY, WORK_ORDER_INBOX_PR_IDENTITY_VERSION, buildWorkOrderListSummary,
   serializeWorkOrderListSummary, mapWithConcurrency, sanitizeHiddenWorkspaces,
   normalizeReplyToMeta, normalizeCompactMeta, rolloverSuperMasterSession, buildStoredHandover,
@@ -1297,6 +1297,8 @@ class AzureStorageStore {
   }
 
   async _packWorkOrderPayload(record) {
+    // Frozen role instructions and receipts are used on retry and verification.
+    // Spill the canonical record intact; bound only the list projection.
     const raw = JSON.stringify(record);
     const packed = packMessagePayloadForTable(raw);
     if (packed.mode !== 'blob') return packed.fields;
@@ -1353,13 +1355,13 @@ class AzureStorageStore {
     const rid = sanitizeId(roomId);
     const wid = sanitizeId(workOrder && workOrder.workOrderId) || `wo_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const now = new Date().toISOString();
-    const record = fitWorkOrderRecordToBudget({
+    const record = {
       ...workOrder,
       workOrderId: wid,
       roomId: rid,
       createdAt: (workOrder && workOrder.createdAt) || now,
       updatedAt: now,
-    });
+    };
     const entity = {
       partitionKey: `wo_${rid}`,
       rowKey: wid,
@@ -2111,9 +2113,8 @@ class AzureStorageStore {
         }
       }
       const patch = outcome.patch && typeof outcome.patch === 'object' ? outcome.patch : {};
-      const nextOrder = { ...existing, ...patch, updatedAt: outcome.maintenance ? existing.updatedAt : new Date().toISOString() };
-      Object.assign(nextOrder, closedHumanBoundaryPatch(nextOrder));
-      const updated = outcome.maintenance ? nextOrder : fitWorkOrderRecordToBudget(nextOrder);
+      const updated = { ...existing, ...patch, updatedAt: outcome.maintenance ? existing.updatedAt : new Date().toISOString() };
+      Object.assign(updated, closedHumanBoundaryPatch(updated));
       const payloadFields = await this._packWorkOrderPayload(updated);
       try {
         const next = {

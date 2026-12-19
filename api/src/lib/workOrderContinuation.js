@@ -69,15 +69,10 @@ async function canAccessWorkOrderTargets(store, member, order, nodeMap) {
   return true;
 }
 
-async function evaluateContinuationAccess(store, member, sourceRef, rootRef, target, nodeMap, replacement = null, options) {
+async function evaluateContinuationLineage(store, member, sourceRef, rootRef, nodeMap, { target, targetRoom, env } = {}) {
   if (!sourceRef?.roomId || !sourceRef.workOrderId) return denied('not_found');
-  if (!member || !target.hostId || (target.workspacePath && !target.workspaceId)) return denied('forbidden');
+  if (!member) return denied('forbidden');
   const access = (actor, session) => canMemberAccessSession(actor, session, nodeMap.get(session.hostId), nodeMap);
-  const targetNode = nodeMap.get(target.hostId);
-  if (targetNode?.enabled === false || !access(member, target)) return denied('forbidden');
-  const targetRoomId = options?.targetRoomId;
-  const targetRoom = targetRoomId && await store.getSession(targetRoomId);
-  if (targetRoomId && (!targetRoom || !access(member, targetRoom))) return denied('forbidden');
   const seen = new Set();
   let source;
   for (let ref = sourceRef; ref;) {
@@ -89,15 +84,28 @@ async function evaluateContinuationAccess(store, member, sourceRef, rootRef, tar
     if (!sameOrder(order, ref)) return denied('not_found');
     if (sameOrder(ref, sourceRef)) source = order;
     const creatorId = Object.hasOwn(order, 'createdBy') ? order.createdBy?.memberId : room.memberId;
-    const creator = creatorId === member.memberId ? member : findMemberById(creatorId, options?.env);
-    if (!creator || !access(creator, room) || !access(creator, target)
+    const creator = creatorId === member.memberId ? member : findMemberById(creatorId, env);
+    if (!creator || !access(creator, room) || (target && !access(creator, target))
       || (targetRoom && !access(creator, targetRoom))) return denied('forbidden');
     if (!await canAccessWorkOrderTargets(store, member, order, nodeMap)
       || (creator !== member && !await canAccessWorkOrderTargets(store, creator, order, nodeMap))) return denied('forbidden');
     ref = order.continuationOf || (rootRef && !seen.has(`${rootRef.roomId}/${rootRef.workOrderId}`) ? rootRef : null);
   }
-  const state = continuationSourceState(source, replacement, options);
-  return state.ok ? { ...state, sourceOrder: source } : state;
+  return { ok: true, sourceOrder: source };
+}
+
+async function evaluateContinuationAccess(store, member, sourceRef, rootRef, target, nodeMap, replacement = null, options) {
+  if (!sourceRef?.roomId || !sourceRef.workOrderId) return denied('not_found');
+  if (!member || !target.hostId || (target.workspacePath && !target.workspaceId)) return denied('forbidden');
+  const access = (session) => canMemberAccessSession(member, session, nodeMap.get(session.hostId), nodeMap);
+  if (nodeMap.get(target.hostId)?.enabled === false || !access(target)) return denied('forbidden');
+  const targetRoomId = options?.targetRoomId;
+  const targetRoom = targetRoomId && await store.getSession(targetRoomId);
+  if (targetRoomId && (!targetRoom || !access(targetRoom))) return denied('forbidden');
+  const lineage = await evaluateContinuationLineage(store, member, sourceRef, rootRef, nodeMap, { target, targetRoom, env: options?.env });
+  if (!lineage.ok) return lineage;
+  const state = continuationSourceState(lineage.sourceOrder, replacement, options);
+  return state.ok ? { ...state, sourceOrder: lineage.sourceOrder } : state;
 }
 
 async function canAccessContinuation(...args) {
@@ -105,6 +113,6 @@ async function canAccessContinuation(...args) {
 }
 
 module.exports = {
-  sameOrder, reserveWorkOrderContinuation, evaluateContinuationAccess, canAccessContinuation,
+  sameOrder, reserveWorkOrderContinuation, evaluateContinuationAccess, evaluateContinuationLineage, canAccessContinuation,
   canAccessWorkOrderTargets, explicitContinuationAccess,
 };

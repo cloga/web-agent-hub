@@ -19,7 +19,6 @@ Module._load = function patchedLoad(request) {
 const {
   MemoryStore,
   AzureStorageStore,
-  fitWorkOrderRecordToBudget,
   buildWorkOrderListSummary,
 } = require('../src/lib/store');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
@@ -434,15 +433,14 @@ for (const { name, create } of STORE_FACTORIES) {
     assert.deepEqual(listSummary[0].handoverSnapshot, r2.handoverSnapshot);
     assert.equal(listSummary[0].handoverSnapshotLastRejection.code, 'remote_sha_unconfirmed');
 
-    // 7. fitWorkOrderRecordToBudget trims huge previews/prompts without touching handoverSnapshot.
-    const fitted = fitWorkOrderRecordToBudget({
+    // 7. The list projection compacts display data without touching handoverSnapshot.
+    const summary = buildWorkOrderListSummary({
       ...fullAfterBlob,
       prompt: 'q'.repeat(30_000),
       nodes: { 'host-a': { hostId: 'host-a', resultPreview: 'r'.repeat(20_000) } },
       appends: [],
     });
-    assert.deepEqual(fitted.handoverSnapshot, r2.handoverSnapshot);
-    assert.deepEqual(buildWorkOrderListSummary(fitted).handoverSnapshot, r2.handoverSnapshot);
+    assert.deepEqual(summary.handoverSnapshot, r2.handoverSnapshot);
   });
 
   test(`Store Parity [${name}]: exact 4,096 / 4,097 UTF-8 byte boundary with ASCII and multi-byte UTF-8`, async () => {

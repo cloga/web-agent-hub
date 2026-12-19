@@ -3,7 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { MemoryStore, resetStoreForTest, fitWorkOrderRecordToBudget } = require('../src/lib/store');
+const { MemoryStore, resetStoreForTest, buildWorkOrderListSummary } = require('../src/lib/store');
 const { signSessionToken, buildSessionCookie } = require('../src/lib/auth');
 const { handleCreateSession } = require('../src/functions/sessions');
 const {
@@ -204,7 +204,7 @@ test('createWorkOrder and appendWorkOrder preserve >6000-char payloads and >240-
   assert.deepEqual(endToEndPacket.acceptanceCriteria, criteria15);
   assert.equal(endToEndPacket.appendEvidence[0].requirement, append12k);
 
-  // 3. Exact ceilings: 32,000-char prompt, 20 x 1,000-char criteria (with duplicates ignored), 32,000-char append
+  // 3. Exact ceilings: 32,000-char prompt, 20 x 1,000-char criteria, 32,000-char append
   const exactPromptTail = 'EXACT_32K_END';
   const exactPrompt = `${'X'.repeat(MAX_WORK_ORDER_PROMPT_CHARS - exactPromptTail.length)}${exactPromptTail}`;
   const exactCriteria = Array.from({ length: MAX_ACCEPTANCE_CRITERIA }, (_, i) => {
@@ -218,8 +218,7 @@ test('createWorkOrder and appendWorkOrder preserve >6000-char payloads and >240-
       targetHostId: 'node-ok',
       title: 'Exact Ceiling Test',
       prompt: exactPrompt,
-      // Include a blank item and a duplicate to confirm dedup consistency with normalizeAcceptanceCriteria.
-      acceptanceCriteria: [`1. ${exactCriteria[0]}`, ...exactCriteria, ''],
+      acceptanceCriteria: [`1. ${exactCriteria[0]}`, ...exactCriteria.slice(1)],
     },
   }));
   assert.equal(atCeiling.status, 201, JSON.stringify(atCeiling.jsonBody));
@@ -262,22 +261,20 @@ test('createWorkOrder and appendWorkOrder explicitly reject oversize inputs with
   assert.equal(overPrompt.jsonBody.maxLength, MAX_WORK_ORDER_PROMPT_CHARS);
   assert.equal((await store.listWorkOrders(roomId, 20)).length, 0);
 
-  // 2. acceptanceCriteria > 20 unique items -> 400 TOO_MANY_ACCEPTANCE_CRITERIA
-  const tooManyCriteria = await handleCreateWorkOrder(makeReq({
-    headers: { cookie: ownerCookie },
-    params: { sessionId: roomId },
-    body: {
-      targetHostId: 'node-ok',
-      prompt: 'Valid prompt',
-      acceptanceCriteria: Array.from({ length: MAX_ACCEPTANCE_CRITERIA + 1 }, (_, i) => `Item ${i + 1}`),
-    },
-  }));
-  assert.equal(tooManyCriteria.status, 400);
-  assert.equal(tooManyCriteria.jsonBody.code, 'TOO_MANY_ACCEPTANCE_CRITERIA');
-  assert.equal(tooManyCriteria.jsonBody.field, 'acceptanceCriteria');
-  assert.equal(tooManyCriteria.jsonBody.actualCount, MAX_ACCEPTANCE_CRITERIA + 1);
-  assert.equal(tooManyCriteria.jsonBody.maxCount, MAX_ACCEPTANCE_CRITERIA);
-  assert.equal((await store.listWorkOrders(roomId, 20)).length, 0);
+  const criteriaAtLimit = Array.from({ length: MAX_ACCEPTANCE_CRITERIA }, (_, i) => `Item ${i + 1}`);
+  for (const extra of ['Another item', 'Item 1', '']) {
+    const tooManyCriteria = await handleCreateWorkOrder(makeReq({
+      headers: { cookie: ownerCookie },
+      params: { sessionId: roomId },
+      body: { targetHostId: 'node-ok', prompt: 'Valid prompt', acceptanceCriteria: [...criteriaAtLimit, extra] },
+    }));
+    assert.equal(tooManyCriteria.status, 400);
+    assert.equal(tooManyCriteria.jsonBody.code, 'TOO_MANY_ACCEPTANCE_CRITERIA');
+    assert.equal(tooManyCriteria.jsonBody.field, 'acceptanceCriteria');
+    assert.equal(tooManyCriteria.jsonBody.actualCount, MAX_ACCEPTANCE_CRITERIA + 1);
+    assert.equal(tooManyCriteria.jsonBody.maxCount, MAX_ACCEPTANCE_CRITERIA);
+    assert.equal((await store.listWorkOrders(roomId, 20)).length, 0);
+  }
 
   // 3. acceptanceCriteria item > 1,000 chars -> 400 ACCEPTANCE_CRITERION_TOO_LONG with exact index
   const longCriterion = `2026 ${'L'.repeat(MAX_ACCEPTANCE_CRITERION_CHARS - 4)}`;
@@ -298,9 +295,14 @@ test('createWorkOrder and appendWorkOrder explicitly reject oversize inputs with
   assert.equal(tooLongCriterion.jsonBody.maxLength, MAX_ACCEPTANCE_CRITERION_CHARS);
   assert.equal((await store.listWorkOrders(roomId, 20)).length, 0);
 
-  // 4. automaticActor allows > 32,000 up to 64,000, and rejects 64,001 with structured 400
+  // 4. A validated continuation allows > 32,000 up to 64,000.
   const roomSession = await store.getSession(roomId);
   const autoMember = { memberId: 'owner', role: 'owner', displayName: 'Owner' };
+  await store.createWorkOrder(roomId, {
+    workOrderId: 'original', status: 'failed', targetHostIds: ['node-ok'],
+    configSnapshot: { projectRepo: roomSession.projectRepo, executionMode: 'autopilot' },
+  });
+  const continuationOf = { roomId, workOrderId: 'original' };
   const autoOver = await dispatchAutomaticWorkOrder({
     store,
     ownerSession: roomSession,
@@ -308,6 +310,7 @@ test('createWorkOrder and appendWorkOrder explicitly reject oversize inputs with
     body: {
       targetHostId: 'node-ok',
       prompt: 'C'.repeat(MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS + 1),
+      continuationOf,
     },
   });
   assert.equal(autoOver.status, 400);
@@ -325,6 +328,7 @@ test('createWorkOrder and appendWorkOrder explicitly reject oversize inputs with
     body: {
       targetHostId: 'node-ok',
       prompt: autoPrompt,
+      continuationOf,
       acceptanceCriteria: ['Preserve full 64K continuation prompt'],
     },
   });
@@ -367,7 +371,7 @@ test('implicit dispatch identity includes the full normalized DoD; explicit repl
       const first = await dispatch({ ...request, acceptanceCriteria: original });
       assert.equal(first.status, 201, JSON.stringify(first.jsonBody).slice(0, 400));
       if (mode === 'queued') assert.equal(first.jsonBody.workOrder.status, 'queued_blocked');
-      const replay = await dispatch({ ...request, acceptanceCriteria: [`- ${original[0]}`, ...original] });
+      const replay = await dispatch({ ...request, acceptanceCriteria: [`- ${original[0]}`, ...original.slice(1)] });
       assert.equal(replay.jsonBody.workOrder?.workOrderId, first.jsonBody.workOrder.workOrderId);
       const different = await dispatch({ ...request, acceptanceCriteria: changed });
       assert.equal(different.status, first.status, JSON.stringify(different.jsonBody).slice(0, 400));
@@ -405,7 +409,7 @@ test('readWorkOrderContinuation parses continuationOf marker past char 6000', ()
   );
 });
 
-test('fitWorkOrderRecordToBudget preserves instructions, receipt evidence, and handoverSnapshot while trimming role previews', () => {
+test('work-order list projection compacts previews without altering the canonical order', () => {
   const prompt = `${'P'.repeat(31980)}AUTHORITATIVE_END`;
   const criteria = Array.from({ length: 20 }, (_, i) => `C${i}:${'D'.repeat(990)}`);
   const append1 = `${'A'.repeat(25000)}APPEND_1_END`;
@@ -443,20 +447,13 @@ test('fitWorkOrderRecordToBudget preserves instructions, receipt evidence, and h
     ],
   };
 
-  for (const fitted of [
-    fitWorkOrderRecordToBudget(bulkyRecord),
-    fitWorkOrderRecordToBudget(bulkyRecord, 10000),
-  ]) {
-    assert.equal(fitted.prompt, prompt);
-    assert.deepEqual(fitted.acceptanceCriteria, criteria);
-    assert.equal(fitted.appends[0].content, append1);
-    assert.equal(fitted.appends[1].content, append2);
-    assert.deepEqual(fitted.handoverSnapshot, handoverSnapshot);
-    assert.equal(fitted.resultPreview, bulkyRecord.resultPreview);
-    assert.deepEqual(fitted.nodes, bulkyRecord.nodes);
-    assert.deepEqual(fitted.appends, bulkyRecord.appends);
-    assert.ok(fitted.configSnapshot.nodes.worker.rolePrompt.length < 2000, 'bulky rolePrompt must still be trimmed');
-  }
+  const original = structuredClone(bulkyRecord);
+  const summary = buildWorkOrderListSummary(bulkyRecord);
+  assert.ok(JSON.stringify(summary).length < 16000);
+  assert.equal(summary.configSnapshot.nodes.worker.rolePrompt, undefined);
+  assert.equal(summary.appends[0].content, undefined);
+  assert.deepEqual(summary.handoverSnapshot, handoverSnapshot);
+  assert.deepEqual(bulkyRecord, original);
 });
 
 test('superMasterVerifier and pendingAppendEvidence preserve >6000-char objective, >1000-char append requirement, and 20x1000 acceptanceCriteria', () => {

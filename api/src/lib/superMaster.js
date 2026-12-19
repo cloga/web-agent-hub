@@ -177,11 +177,10 @@ const MAX_CUSTOM_GUARDS = 20;
 const MAX_CUSTOM_GUARD_CHARS = 200;
 const MAX_CAPABILITY_PACKS = 8;
 const MAX_CAPABILITY_PACK_DESC_CHARS = 160;
-const MAX_WORK_ORDER_PROMPT_CHARS = 32000;
-const MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS = 64000;
-const MAX_WORK_ORDER_APPEND_CHARS = 32000;
-const MAX_ACCEPTANCE_CRITERIA = 20;
-const MAX_ACCEPTANCE_CRITERION_CHARS = 1000;
+const {
+  MAX_WORK_ORDER_PROMPT_CHARS, MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS, MAX_WORK_ORDER_APPEND_CHARS,
+  MAX_ACCEPTANCE_CRITERIA, MAX_ACCEPTANCE_CRITERION_CHARS,
+} = require('./workOrderLimits');
 const MAX_VERIFICATION_REJECTIONS = 2;
 const LOSSLESS_INTERNAL_REFACTOR_POLICY = [
   'Lossless Internal Refactor Boundary (L1/L2 internal implementation freedom): internal storage, design or code organization changes continue autonomously when ALL five invariants hold:',
@@ -218,14 +217,14 @@ function canUseBoundedPivot(workOrder, review, { isolatedVerifier = false } = {}
     && previous.internalDesignReview?.design === review.design);
 }
 
-function readWorkOrderContinuation(body, prompt) {
-  const markers = [...String(prompt || '').matchAll(/^continuationOf:[ \t]*([^\r\n]*)$/gm)];
+function readWorkOrderContinuation(body, prompt, { structuredOnly = false } = {}) {
+  const markers = structuredOnly ? [] : [...String(prompt || '').matchAll(/^continuationOf:[ \t]*([^\r\n]*)$/gm)];
   const raw = body.continuationOf ?? (markers.length === 1 ? markers[0][1].trim() : undefined);
   if (markers.length > 1 || (body.continuationOf !== undefined && markers.length)) {
     throw new Error('Supply exactly one continuationOf reference.');
   }
   if (raw === undefined) {
-    if (body.boundedPivot !== undefined || /\bboundedPivot(?:\.count|["']?\s*:)/.test(prompt)) {
+    if (body.boundedPivot !== undefined || (!structuredOnly && /\bboundedPivot(?:\.count|["']?\s*:)/.test(prompt))) {
       throw new Error('A claimed pivot budget requires a verifiable continuationOf reference.');
     }
     return null;
@@ -663,40 +662,35 @@ function validateAcceptanceCriteriaInput(raw) {
   const rawList = Array.isArray(raw)
     ? raw
     : (typeof raw === 'string' ? raw.split(/\r?\n/) : []);
-  const items = [];
-  const seen = new Set();
-  for (const rawItem of rawList) {
-    const text = cleanAcceptanceCriterion(rawItem);
-    if (!text || seen.has(text)) continue;
-    seen.add(text);
-    items.push(text);
-  }
-  if (items.length > MAX_ACCEPTANCE_CRITERIA) {
+  if (rawList.length > MAX_ACCEPTANCE_CRITERIA) {
     return {
       ok: false,
       status: 400,
       code: 'TOO_MANY_ACCEPTANCE_CRITERIA',
       field: 'acceptanceCriteria',
-      actualCount: items.length,
+      actualCount: rawList.length,
       maxCount: MAX_ACCEPTANCE_CRITERIA,
-      error: `验收标准条数（${items.length} 条）超出上限（${MAX_ACCEPTANCE_CRITERIA} 条），请合并或精简后重试。`,
+      error: `验收标准条数（${rawList.length} 条）超出上限（${MAX_ACCEPTANCE_CRITERIA} 条），请合并或精简后重试。`,
     };
   }
-  for (let index = 0; index < items.length; index += 1) {
-    if (items[index].length > MAX_ACCEPTANCE_CRITERION_CHARS) {
+  const items = new Set();
+  for (let index = 0; index < rawList.length; index += 1) {
+    const text = cleanAcceptanceCriterion(rawList[index]);
+    if (text.length > MAX_ACCEPTANCE_CRITERION_CHARS) {
       return {
         ok: false,
         status: 400,
         code: 'ACCEPTANCE_CRITERION_TOO_LONG',
         field: 'acceptanceCriteria',
         index,
-        actualLength: items[index].length,
+        actualLength: text.length,
         maxLength: MAX_ACCEPTANCE_CRITERION_CHARS,
-        error: `验收标准第 ${index + 1} 条长度（${items[index].length} 字符）超出上限（${MAX_ACCEPTANCE_CRITERION_CHARS} 字符），请精简后重试。`,
+        error: `验收标准第 ${index + 1} 条长度（${text.length} 字符）超出上限（${MAX_ACCEPTANCE_CRITERION_CHARS} 字符），请精简后重试。`,
       };
     }
+    if (text) items.add(text);
   }
-  return { ok: true, items };
+  return { ok: true, items: [...items] };
 }
 
 function normalizeAcceptanceCriteria(raw) {

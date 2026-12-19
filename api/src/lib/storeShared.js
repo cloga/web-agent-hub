@@ -608,24 +608,6 @@ function serializeSuperMasterRunEntity(record) {
   }
   throw new Error('Super Master run exceeds storage budget.');
 }
-const MAX_WORK_ORDER_PAYLOAD_CHARS = 256000;
-
-function fitWorkOrderRecordToBudget(record, maxChars = MAX_WORK_ORDER_PAYLOAD_CHARS) {
-  if (!record?.configSnapshot?.nodes || JSON.stringify(record).length <= maxChars) return record;
-  // Receipt previews are Stage-1 evidence. Only compact role snapshots here; keep
-  // instructions, receipts and handover intact for Table chunks / Blob overflow.
-  const next = JSON.parse(JSON.stringify(record));
-  const snapshots = Object.values(next.configSnapshot.nodes);
-  for (const roleLimit of [1200, 400, 120, 0]) {
-    for (const snap of snapshots) {
-      if (typeof snap?.rolePrompt === 'string' && snap.rolePrompt.length > roleLimit) {
-        snap.rolePrompt = `${snap.rolePrompt.slice(0, roleLimit)}…`;
-      }
-    }
-    if (JSON.stringify(next).length <= maxChars) return next;
-  }
-  return next;
-}
 
 function trimGithubEventsToHostBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
   // Discard the oldest timeline entries before optional profile inventory or live host state.
@@ -1273,7 +1255,7 @@ module.exports = {
   normalizeBlobPublicBaseUrl, rewriteBlobPublicUrl, parseStorageConnectionString, escapeOdata, hashKey,
   MAX_HOST_PAYLOAD_CHARS, SUPER_MASTER_RUN_CAS_ATTEMPTS,
   nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance, serializeSuperMasterRunEntity,
-  fitWorkOrderRecordToBudget, fitHostRecordToBudget, trimGithubEventsToHostBudget, WORK_ORDER_BLOB_READ_CONCURRENCY,
+  fitHostRecordToBudget, trimGithubEventsToHostBudget, WORK_ORDER_BLOB_READ_CONCURRENCY,
   WORK_ORDER_INBOX_PR_IDENTITY_VERSION, buildWorkOrderListSummary, serializeWorkOrderListSummary, mapWithConcurrency,
   sanitizeHiddenWorkspaces, normalizeReplyToMeta, normalizeCompactMeta, normalizeNativeCompaction, NATIVE_COMPACTION_REASON,
   rolloverSuperMasterSession, buildStoredHandover,

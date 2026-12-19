@@ -139,7 +139,7 @@ function buildHostRestartReassignPrompt(order, originalHostId = '', restart = tr
     '</prior_evidence>',
     ...previousNodes.filter((node) => node?.rolePrompt).map((node) => `<frozen_role>\n${escapeXmlText(node.rolePrompt)}\n</frozen_role>`),
     '<original_task>',
-    escapeXmlText(String(order?.prompt || '').replace(/^continuationOf:[^\r\n]*(?:\r?\n|$)/gm, '')),
+    escapeXmlText(String(order?.prompt || '')),
     ...((order?.appends || []).map((append, index) => (
       `[Task update ${index + 1}; later restrictions and rework instructions remain binding]\n${escapeXmlText(String(append?.content || ''))}`
     ))),

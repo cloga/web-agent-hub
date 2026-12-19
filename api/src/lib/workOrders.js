@@ -16,7 +16,7 @@ const {
   MAX_WORK_ORDER_APPEND_CHARS,
   MAX_ACCEPTANCE_CRITERIA,
   MAX_ACCEPTANCE_CRITERION_CHARS,
-} = require('./superMaster');
+} = require('./workOrderLimits');
 
 const DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS = 5 * 60 * 1000;
 const MIN_WORK_ORDER_OFFLINE_GRACE_MS = 30 * 1000;

@@ -85,9 +85,6 @@ export const superMasterMethods = {
   } = {}) {
     const sid = String(sessionId || '').trim();
     if (!sid) return { ok: false, httpStatus: 400, error: 'sessionId is required' };
-    const criteria = Array.isArray(acceptanceCriteria)
-      ? acceptanceCriteria.map((c) => String(c || '').trim()).filter(Boolean)
-      : [];
     const normalizedRepo = typeof projectRepo === 'string'
       ? projectRepo.trim()
       : (projectRepo && typeof projectRepo === 'object' ? projectRepo : '');
@@ -100,7 +97,7 @@ export const superMasterMethods = {
       prompt: String(prompt || '').trim(),
       ...(normalizedRepo ? { projectRepo: normalizedRepo } : {}),
       ...(cleanWorkspaceId ? { workspaceId: cleanWorkspaceId } : {}),
-      ...(criteria.length > 0 ? { acceptanceCriteria: criteria } : {}),
+      ...(Array.isArray(acceptanceCriteria) && acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
       executionMode: String(executionMode || 'autopilot').trim(),
       taskType: String(taskType || 'implementation').trim(),
       sourceMessageId: String(sourceMessageId || '').trim(),

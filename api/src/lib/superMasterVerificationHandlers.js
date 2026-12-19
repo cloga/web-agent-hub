@@ -76,7 +76,7 @@ const { evaluateHumanBoundaryGate, humanDecisionPatch, isRetiredWorkOrder } = re
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, LEAD_TRIAGE_INCOMPLETE, TRIAGE_DEADLINE_MS, hasAutonomyExhaustionSignal, planLeadTriage,
   leadTriageFailureKey, recordLeadTriage, wakeLeadTriage, canAccessLeadTriage, closeIncompleteLeadTriage,
   handbackIncompleteLeadTriage, resolveLeadTriageParent, isSingleHostInfraFailure, leadTriageFailureDetails,
-  HOST_INFRA_RECOVERY, handbackAttempt, isIncompleteForHandback } = require('./leadTriage');
+  HOST_INFRA_RECOVERY, handbackAttempt, isIncompleteForHandback, leadTriageScope, incompleteTriageContext } = require('./leadTriage');
 const {
   hostRecoveryExecutionMode,
   isEligibleForHostRestartRecovery,
@@ -532,6 +532,7 @@ function createSuperMasterVerificationHandlers({
       return { handled: false, boundary: 'acl_denied',
         reason: '安全改派受限：当前子分诊会话无权访问绑定工单或目标节点。' };
     }
+    if (!leadTriageScope(order)) return { handled: false, ...incompleteTriageContext() };
     const priorHosts = new Set(order.targetHostIds || Object.keys(order.nodes || {}));
     const isWriteTask = requiresRepoWrite(order.configSnapshot?.executionMode);
     const githubConfig = projectResolved && isWriteTask ? await loadGithubReadinessBindings(store, member) : null;
@@ -577,6 +578,8 @@ function createSuperMasterVerificationHandlers({
       : await closeAndHandBackTriage(store, order, handbackReason, {
         boundary: recovery.boundary || 'reassign_unavailable',
         reason: handbackReason,
+        ...(recovery.boundary === 'continuation_prompt_too_long'
+          ? { actualLength: recovery.actualLength, maxLength: recovery.maxLength } : {}),
         ...(failureSummary ? { failureSummary } : {}),
         checkedControlPlanes: ['directory', 'work-order-ledger'],
         at: new Date().toISOString(),

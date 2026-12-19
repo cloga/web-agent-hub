@@ -383,14 +383,14 @@ test('dispatchWorkOrder and tool schemas forward >10 acceptanceCriteria and >600
     assert.deepEqual(sent[0].body.acceptanceCriteria, criteria15);
 
     // Oversize (>20) criteria must still be forwarded verbatim so Hub returns explicit 400 rather than silent client slicing.
-    const criteria21 = Array.from({ length: 21 }, (_, i) => `Item ${i + 1}`);
+    const criteria21 = [...Array.from({ length: 19 }, (_, i) => `Item ${i + 1}`), 'Item 1', ''];
     await bridge.dispatchWorkOrder({
       sessionId: 'sm_1',
       targetHostId: 'worker-1',
       prompt: 'Forward all 21 criteria to Hub',
       acceptanceCriteria: criteria21,
     });
-    assert.equal(sent[1].body.acceptanceCriteria.length, 21);
+    assert.deepEqual(sent[1].body.acceptanceCriteria, criteria21);
 
     const longAppend = `${'A'.repeat(11000)} END_APPEND_MARKER`;
     await appendTool.execute({

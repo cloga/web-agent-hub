@@ -132,7 +132,8 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
     return exhausted;
   }
   if (root[field]?.state === 'blocked') {
-    return { handled: false, reason: root[field].reason };
+    const { reason, boundary, actualLength, maxLength } = root[field];
+    return { handled: false, reason, boundary, actualLength, maxLength };
   }
   const candidates = hosts.filter((host) => host.online === true && host.status !== 'offline'
     && isHostExecutionHealthy(host, { requireSdk: true })
@@ -186,7 +187,7 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
     '</prior_evidence>',
     ...previousNodes.filter((node) => node.rolePrompt).map((node) => `<frozen_role>\n${escapeXmlText(node.rolePrompt)}\n</frozen_role>`),
     '<original_task>',
-    escapeXmlText(String(workOrder.prompt || '').replace(/^continuationOf:[^\r\n]*(?:\r?\n|$)/gm, '')),
+    escapeXmlText(String(workOrder.prompt || '')),
     ...((workOrder.appends || []).map((append, index) =>
       `[Task update ${index + 1}; later restrictions and rework instructions remain binding]\n${escapeXmlText(String(append.content || ''))}`)),
     '</original_task>',
@@ -199,13 +200,18 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
     '</continuation_instructions>',
   ].join('\n');
   if (prompt.length > MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS) {
-    const reason = 'Effective task history exceeds the continuation prompt budget; a human must preserve and narrow its boundaries.';
+    const boundary = {
+      boundary: 'continuation_prompt_too_long',
+      actualLength: prompt.length,
+      maxLength: MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS,
+      reason: `Effective task history is ${prompt.length} characters, exceeding the ${MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS}-character continuation limit. Preserve and narrow its boundaries before retrying.`,
+    };
     await store.mutateWorkOrder(root.roomId, root.workOrderId, (latest) => (
       latest[field]?.leaseId === leaseId
-        ? { patch: { [field]: { ...latest[field], state: 'blocked', reason } } }
+        ? { patch: { [field]: { ...latest[field], state: 'blocked', ...boundary } } }
         : { abort: true }
     ));
-    return { handled: false, reason };
+    return { handled: false, ...boundary };
   }
   const response = await dispatch({
     store, ownerSession, member,

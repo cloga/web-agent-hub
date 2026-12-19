@@ -801,6 +801,7 @@ test('escalation API enforces repository-wide liveness, bounded metadata and int
       const [source] = await store.listMessages(session.sessionId, 10);
       const order = await store.createWorkOrder(session.sessionId, {
         workOrderId: 'escalation_order', status: 'blocked', ownerKind: 'super_master',
+        prompt: 'Complete and verify the planned repository change.', acceptanceCriteria: [],
         dispatchedBySuperMasterSessionId: session.sessionId,
         targetHostIds: ['worker'], nodes: { worker: { hostId: 'worker', status: 'blocked' } },
         configSnapshot: { projectRepo },
@@ -887,6 +888,7 @@ test('escalation API enforces repository-wide liveness, bounded metadata and int
       assert.equal(ownerless.jsonBody.workOrder.verificationAlertPending, false);
       const delegated = await store.createWorkOrder(room.sessionId, {
         workOrderId: 'delegated', ownerKind: 'room', status: 'blocked', dispatchedBySuperMasterSessionId: session.sessionId, targetHostIds: ['worker'],
+        prompt: 'Complete and verify the delegated change.', acceptanceCriteria: [],
       });
       assert.equal((await verify({}, room, delegated, { cookie })).jsonBody.verdict, 'needs_lead_triage');
     });
