@@ -2019,6 +2019,9 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
   } catch {
     return { status: 400, jsonBody: { error: 'Invalid JSON body.', code: 'INVALID_BODY' } };
   }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { status: 400, jsonBody: { error: 'Invalid JSON body.', code: 'INVALID_BODY' } };
+  }
 
   const store = getStore();
   const auth = await resolveSuperMasterCaller(request, store, {

@@ -1416,7 +1416,7 @@ test('Project Lead tool routes accept only matching repos, hosts, phases, and wo
     routes.get(name).handler({
       method, headers, params: { sessionId: routeId, ...params }, query: new URLSearchParams({ ...caller, ...query }),
       url: `http://localhost/?${new URLSearchParams({ ...caller, ...query })}`,
-      json: async () => ({ ...caller, ...body }),
+      json: async () => body === null ? null : { ...caller, ...body },
     });
   const deny = async (result, reason) => {
     const response = await result;
@@ -1489,6 +1489,9 @@ test('Project Lead tool routes accept only matching repos, hosts, phases, and wo
     await store.updateSession(sessionId, { runnerEpoch: originalEpoch, superMasterActiveTurns: active.superMasterActiveTurns });
   });
   await t.test('an omitted repo defaults to primary and a matching stale host is offline, not forbidden', async (t) => {
+    const invalid = await call('superMasterBoundedAsk', { method: 'POST', body: null });
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.jsonBody.code, 'INVALID_BODY');
     const getHosts = store.listHosts.bind(store);
     const stale = t.mock.method(store, 'listHosts', async () => (await getHosts()).map((host) => host.hostId === 'dsh'
       ? { ...host, lastSeenAt: new Date(0).toISOString() } : host));
@@ -1516,7 +1519,8 @@ test('Project Lead tool routes accept only matching repos, hosts, phases, and wo
   });
   await t.test('archived receipts survive Windows spelling and missing heartbeats, but not scope revocation', async (t) => {
     const runId = 'smr_history';
-    const oldPath = 'C:\\Work\\Docs';
+    const oldPath = ['C:', 'Work', 'Docs'].join('\\');
+    const normalizedPath = ['c:', 'Work', 'Docs'].join('/');
     const hash = (path) => createHash('sha256').update(path).digest('hex');
     const record = {
       runId, superMasterSessionId: 'own-phase', memberId: 'owner', projectRepo: 'acme/docs',
@@ -1552,11 +1556,11 @@ test('Project Lead tool routes accept only matching repos, hosts, phases, and wo
       await deny(read(), 'receipt_scope_mismatch');
       await store.updateSession('own-phase', { hidden: false });
       await expectReceipt();
-      targetHeartbeat = { ...heartbeat, lastSeenAt: now, workspaceTree: [docs('c:/Work/Docs/')] };
+      targetHeartbeat = { ...heartbeat, lastSeenAt: now, workspaceTree: [docs(`${normalizedPath}/`)] };
       await expectReceipt();
       await store.saveSuperMasterRun({ ...record, sourceRoutes: [{ ...record.sourceRoutes[0], pathHash: hash(`${oldPath}\\`) }] });
       await expectReceipt();
-      await store.saveSuperMasterRun({ ...record, sourceRoutes: [{ ...record.sourceRoutes[0], pathHash: hash('c:/Work/Docs') }] });
+      await store.saveSuperMasterRun({ ...record, sourceRoutes: [{ ...record.sourceRoutes[0], pathHash: hash(normalizedPath) }] });
       await expectReceipt();
       targetHeartbeat = null;
       await expectReceipt();
@@ -1567,7 +1571,7 @@ test('Project Lead tool routes accept only matching repos, hosts, phases, and wo
       await store.saveAgentNode({ agentId: 'dsh', hiddenWorkspaces: {}, enabled: false });
       await deny(read(), 'receipt_scope_mismatch');
       await store.saveAgentNode({ agentId: 'dsh', enabled: true });
-      for (const item of [docs(oldPath, 'acme/foreign'), docs('C:\\Work\\Other'), docs('C:\\work\\docs')]) {
+      for (const item of [docs(oldPath, 'acme/foreign'), docs(oldPath.replace('Docs', 'Other')), docs(oldPath.toLowerCase())]) {
         targetHeartbeat = { ...heartbeat, lastSeenAt: now, workspaceTree: [item] };
         await deny(read(), 'receipt_scope_mismatch');
       }
