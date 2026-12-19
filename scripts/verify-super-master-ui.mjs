@@ -215,7 +215,7 @@ export async function verifySuperMasterUi(evaluate, viewport) {
     const resetArchived = { ...old, archivedAt: new Date().toISOString(), nextSessionId: resetNext.sessionId };
     let steerSession;
     const compacted = { ...old, runnerEpoch: 2 };
-    const compactMessage = { messageId: 'compact-ui', role: 'system', content: 'Compacted in place',
+    const compactMessage = { messageId: 'compact-ui', role: 'system', content: '已临时重建执行会话，历史消息与队列完整保留',
       compactMeta: { runnerEpoch: 2 } };
     let mode = 'busy', release, calls = 0, resetCalls = 0, selected = '', preview = '', turnEntered = false;
     const pageRequests = [];
@@ -243,16 +243,10 @@ export async function verifySuperMasterUi(evaluate, viewport) {
           if (historyBarrier) await historyBarrier;
           return { session: compacted, messages, hasMore: end > 60, nextBeforeCursor: messages[0].messageId, totalCount: tail };
         }
-        if (path === '/api/super-master/session/compact') {
-          calls++;
-          check(JSON.parse(options.body).sessionId === old.sessionId, 'compaction submits exact active session');
-          if (mode === 'busy') throw new Error('Current turn is still active');
-          if (mode === 'defer') await new Promise((resolve) => { release = resolve; });
-          return { session: compacted, previousSession: old, notice: 'Context compacted', message: compactMessage };
-        }
         if (path === '/api/super-master/session/rollover') {
           calls++;
           check(JSON.parse(options.body).sessionId === old.sessionId, 'rollover submits exact active session');
+          if (mode === 'busy') throw new Error('Current turn is still active');
           if (mode === 'native-busy') throw Object.assign(new Error('当前还有执行中或待处理的指令，请处理后再开启新阶段。'),
             { status: 409, code: 'SUPER_MASTER_TURN_ACTIVE' });
           if (mode === 'native-network') throw new TypeError('Failed to fetch');
@@ -333,22 +327,17 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       state.selectedModel = '';
       input.value = 'Preserve draft through rollover';
       await app.openSuperMasterPolicyModal();
-      await app.rolloverSuperMasterSession({ compact: true });
-      check(state.activeSessionId === old.sessionId && !compactButton.disabled, 'busy compaction keeps current session and re-enables button');
+      check(!compactButton, 'settings never offer in-place compaction');
+      await app.rolloverSuperMasterSession();
+      check(state.activeSessionId === old.sessionId && !button.disabled, 'busy rollover keeps current session and re-enables button');
       check(document.getElementById('sm-policy-error').textContent.includes('still active'), 'busy failure is explicit');
-      mode = 'defer';
-      const pending = app.rolloverSuperMasterSession({ compact: true });
-      await Promise.resolve();
-      check(button.disabled && compactButton.disabled, 'pending compaction disables both phase actions');
-      compactButton.click();
-      check(calls === 2, 'double-click never submits a second compaction');
-      release(); await pending;
-      check(selected === '' && state.activeSessionId === old.sessionId && preview === 'Context compacted',
-        'compaction never selects another session or reconnects its subscription');
-      check(input.value.includes('Preserve draft'), 'manual compaction preserves composer draft');
-      check(state.queuedTurns[0].sessionId === old.sessionId, 'queue remains attached to the permanent session');
-      check(!state.sessions.find((s) => s.sessionId === old.sessionId).archivedAt, 'current history is never archived');
-      check(document.querySelector('.context-compact-divider .context-compact-text')?.textContent === 'Compacted in place', 'compaction divider rendered in the same stream');
+      state.sessions = [compacted];
+      state.messages = [compactMessage];
+      app.renderMessages({ forceScroll: true });
+      check(state.activeSessionId === old.sessionId && input.value.includes('Preserve draft')
+        && state.queuedTurns[0].sessionId === old.sessionId, 'checkpoint never switches phase, discards draft, or moves queue');
+      check(document.querySelector('.context-compact-divider')?.textContent.includes('已临时重建执行会话'),
+        'checkpoint divider is rendered without compaction copy');
       state.sessions.push(
         { ...archived, sessionId: 'sm-ui-history', archivedAt: '2026-12-12T00:00:00Z', updatedAt: '2026-12-17T00:00:00Z' },
         { ...archived, sessionId: 'sm-ui-recent-b', archivedAt: '2026-12-16T00:00:00Z', updatedAt: '2026-12-16T00:00:00Z' },
@@ -362,8 +351,8 @@ export async function verifySuperMasterUi(evaluate, viewport) {
         document.documentElement.dataset.theme = theme;
         const box = modal.getBoundingClientRect();
         check(box.left >= 0 && box.right <= innerWidth, 'settings modal fits viewport');
-        check([button, compactButton].every((node) => node.getBoundingClientRect().height >= 32), 'phase action touch targets');
-        check(![modal.querySelector('.sm-modal-body'), button, compactButton, history].some((node) => node.scrollWidth > node.clientWidth + 1),
+        check([button, resetBtn].every((node) => node.getBoundingClientRect().height >= 32), 'phase action touch targets');
+        check(![modal.querySelector('.sm-modal-body'), button, resetBtn, history].some((node) => node.scrollWidth > node.clientWidth + 1),
           'no rollover/settings horizontal overflow: ' + theme);
       }
       app.closeSuperMasterPolicyModal();
@@ -518,11 +507,14 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       state.messages = [{ ...compactMessage, seq: 1 }, nativeMessage(2)];
       app.renderMessages({ forceScroll: true });
       check(rolloverAction()?.textContent === '开启新阶段', 'latest native divider renders a direct rollover action');
-      state.messages.push(nativeMessage(3));
+      state.messages.push({ ...nativeMessage(3), content: 'Copilot 原生压缩未成功，Hub 会在需要时接管上下文切换',
+        compactMeta: { reason: 'native_sdk_compaction', native: true, failed: true, failedCount: 1 } });
       app.renderMessages({ forceScroll: true });
       const nativeDividers = document.querySelectorAll('.context-native-compact-divider');
       check(nativeDividers.length === 2 && !nativeDividers[0].querySelector('button')
         && nativeDividers[1].contains(rolloverAction()), 'a new divider moves the action off the previous one');
+      check(nativeDividers[1].classList.contains('context-native-compact-failed')
+        && nativeDividers[1].textContent.includes('Copilot 原生压缩未成功'), 'failure is a distinct native outcome');
       const nativeBox = nativeDividers[1].getBoundingClientRect();
       check(nativeBox.left >= 0 && nativeBox.right <= innerWidth && rolloverAction().getBoundingClientRect().height >= 34,
         'native divider fits the viewport and has a usable touch target');
@@ -550,12 +542,12 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       mode = 'native-success';
       rolloverAction().click();
       rolloverAction().click();
-      check(calls === 5 && rolloverAction().disabled && rolloverAction().textContent === '正在开启…',
+      check(calls === 4 && rolloverAction().disabled && rolloverAction().textContent === '正在开启…',
         'inline rollover has a visible pending state and submits once');
       state.messages.push(nativeMessage(4));
       app.renderMessages({ forceScroll: true });
       rolloverAction().click();
-      check(calls === 5 && rolloverAction().disabled, 'a streaming rerender cannot re-enable the pending action');
+      check(calls === 4 && rolloverAction().disabled, 'a streaming rerender cannot re-enable the pending action');
       release();
       for (let i = 0; button.disabled && i < 10; i++) await Promise.resolve();
       check(selected === next.sessionId && preview === 'New phase opened', 'inline phase action selects the successor');
@@ -658,6 +650,20 @@ export async function verifySuperMasterUi(evaluate, viewport) {
         'stale out-of-order queue snapshot cannot overwrite accepted reset queue');
       check(state.queuedTurns.filter((item) => item.sessionId === resetNext.sessionId).length === 2,
         'migrated queue remains intact after stale snapshot rejection');
+      state.sessions = [old, next]; state.activeSessionId = old.sessionId; state.messages = [];
+      state.sendingTurn = false;
+      input.value = 'Draft surviving an automatic phase';
+      app.saveDraft(next.sessionId, '');
+      app.handleHubEvent({ type: 'session.phase.changed', sessionId: old.sessionId, payload: {
+        previousSessionId: old.sessionId, sessionId: next.sessionId, automatic: true, reason: 'native_checkpoint_recovery',
+      } });
+      check(state.activeSessionId === next.sessionId && input.value === 'Draft surviving an automatic phase',
+        'automatic phase event switches only the active conversation and keeps its draft');
+      state.messages = [{ messageId: 'auto-phase-ui', role: 'system', content: 'Hub 已自动开启新阶段',
+        resetMeta: { previousSessionId: old.sessionId, automatic: true, reason: 'native_checkpoint_recovery' } }];
+      app.renderMessages({ forceScroll: true });
+      check(document.querySelector('.context-automatic-phase-divider')?.textContent.includes('Hub 已自动开启新阶段'),
+        'automatic phase is not rendered as a native compaction or checkpoint');
       return { calls, resetCalls, width: innerWidth };
     } finally {
       restore(); Object.assign(state, saved);
@@ -668,7 +674,7 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       app.renderSessions(); app.renderMessages(); app.renderStreamingControls();
     }
   })()`);
-  assert.equal(result.calls, 5);
+  assert.equal(result.calls, 4);
   assert.equal(result.resetCalls, 1);
   assert.equal(result.width, viewport);
   console.log(`[verify-web-mobile] Super Master ${viewport}px: native compaction rollover, visible errors, in-place checkpoints, queue and draft preservation, failover and 3-theme containment verified.`);

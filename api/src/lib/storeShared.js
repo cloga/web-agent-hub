@@ -200,6 +200,10 @@ function messageResetMeta({ role, resetMeta }) {
   if (role !== 'system' || typeof previousSessionId !== 'string' || !previousSessionId
     || sanitizeId(previousSessionId) !== previousSessionId) return {};
   const meta = { previousSessionId };
+  if (resetMeta.automatic === true && ['native_checkpoint_recovery', 'legacy_pressure'].includes(resetMeta.reason)) {
+    meta.automatic = true;
+    meta.reason = resetMeta.reason;
+  }
   for (const key of ['carriedQueueCount', 'cancelledTurnCount']) {
     if (Number.isSafeInteger(resetMeta[key]) && resetMeta[key] >= 0) meta[key] = resetMeta[key];
   }
@@ -1044,13 +1048,12 @@ function normalizeReplyToMeta(raw) {
 const NATIVE_COMPACTION_REASON = 'native_sdk_compaction';
 
 function normalizeNativeCompaction(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)
-    || !Number.isSafeInteger(raw.count) || raw.count <= 0) return null;
-  const stats = { count: raw.count };
-  for (const key of ['failedCount', 'preCompactionTokens', 'postCompactionTokens', 'tokensRemoved', 'messagesRemoved']) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const stats = {};
+  for (const key of ['count', 'failedCount', 'preCompactionTokens', 'postCompactionTokens', 'tokensRemoved', 'messagesRemoved']) {
     if (Number.isSafeInteger(raw[key]) && raw[key] > 0) stats[key] = raw[key];
   }
-  return stats;
+  return stats.count || stats.failedCount ? stats : null;
 }
 
 function normalizeCompactMeta(raw) {
@@ -1060,7 +1063,7 @@ function normalizeCompactMeta(raw) {
   return {
     ...(Number.isSafeInteger(raw.runnerEpoch) && raw.runnerEpoch > 0 ? { runnerEpoch: raw.runnerEpoch } : {}),
     ...(reason ? { reason } : {}),
-    ...(stats ? { native: true, ...stats } : {}),
+    ...(stats ? { native: true, ...stats, ...(stats.failedCount ? { failed: true } : {}) } : {}),
   };
 }
 
@@ -1099,6 +1102,7 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary, opt
         rolloverTargetId: targetId,
         rolloverSummary: boundHandoverText(handoverSummary, HANDOVER_BYTES),
         rolloverRecentOffset: options.handoverRecentOffset ?? null,
+        ...(options.automaticReason ? { automaticRolloverReason: options.automaticReason } : {}),
         ...(force ? {
           rolloverForce: true,
           rolloverCarriedTurns: boundCarried,
@@ -1141,6 +1145,15 @@ async function rolloverSuperMasterSession(store, sessionId, handoverSummary, opt
   }
   if (session.previousSessionId !== previous.sessionId || session.memberId !== previous.memberId) {
     throw new Error('Super Master successor lineage does not match the rollover intent.');
+  }
+  const reason = previous.automaticRolloverReason;
+  if (reason || (options.phaseNotice && !previous.rolloverForce)) {
+    await store.appendMessage(targetId, {
+      messageId: `m_phase_${targetId}`, role: 'system', senderType: 'system', senderName: '系统提示',
+      content: reason ? 'Hub 已自动开启新阶段，携带近期摘要与待办；旧阶段仍可回看。'
+        : '已开启新阶段，携带近期摘要与待办；旧阶段仍可回看。',
+      resetMeta: { previousSessionId: sessionId, ...(reason ? { automatic: true, reason } : {}) },
+    }, { insertOnly: true });
   }
   if (previous.archivedAt && previous.nextSessionId === targetId) {
     return { session, previousSession: previous, ...(retiredState ? { retiredState } : {}) };

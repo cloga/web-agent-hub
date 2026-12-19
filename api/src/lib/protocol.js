@@ -15,6 +15,7 @@ function resolveDefaultExecutionMode(env = process.env) {
 const EVENT_TYPES = Object.freeze({
   MESSAGE_CREATED: 'session.message',
   SESSION_QUEUE_UPDATED: 'session.queue.updated',
+  SESSION_PHASE_CHANGED: 'session.phase.changed',
   TURN_START: 'turn.start',
   TURN_QUEUE_PRESSURE: 'turn.queue_pressure',
   TURN_DELTA: 'turn.delta',

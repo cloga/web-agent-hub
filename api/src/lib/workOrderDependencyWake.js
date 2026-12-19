@@ -84,7 +84,7 @@ async function recordDependencyStallWake(store, order, member, fallback, nowMs, 
   const loadNodes = async () => new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
   const { roomId, workOrderId } = order;
   const episode = dependencyStallEpisode(order);
-  return withSuperMasterLease(store, parent.sessionId, async (runner) => {
+  const deliver = async (runner, { phasePrepared = false } = {}) => {
     const current = await store.getWorkOrder(roomId, workOrderId);
     const nodeMap = await loadNodes();
     const host = await store.getHost(runner.hostId);
@@ -136,14 +136,25 @@ async function recordDependencyStallWake(store, order, member, fallback, nowMs, 
     const projectLead = isProjectCoordinator(runner);
     const activeProject = projectLead ? await activeCoordinatorProject(store, runner) : null;
     if (projectLead && (!activeProject || activeProject.projectId !== current.projectId)) return;
-    const [policy, { messages }] = await Promise.all([
+    const [policy, { messages }, hosts] = await Promise.all([
       loadSuperMasterPolicy(store, member, { orchestrateOnly: true }),
       store.listMessagePage(runner.sessionId, { limit: 80 }),
+      store.listHosts(),
     ]);
+    const hostMap = new Map(hosts.map((record) => [record.hostId, record]));
+    const { coordinatorContextSwitchReason } = require('./coordinatorContext');
+    const reason = coordinatorContextSwitchReason(runner, messages, host);
+    if (reason && !phasePrepared) {
+      const phase = await require('./coordinatorPhase').rolloverCoordinatorIfNeeded(store, runner, member, nodeMap, hostMap, { messages });
+      if (phase) {
+        budget.wrote();
+        return withSuperMasterLease(store, phase.session.sessionId, (next) => deliver(next, { phasePrepared: true }));
+      }
+    }
     if (projectLead) {
-      if (runner.nativeContextNeedsCheckpoint) {
+      if (reason) {
         try {
-          const compacted = await compactProjectLead(store, runner, host);
+          const compacted = await compactProjectLead(store, runner, host, { reason });
           runner = compacted.session;
           budget.wrote();
         } catch (error) {
@@ -151,8 +162,7 @@ async function recordDependencyStallWake(store, order, member, fallback, nowMs, 
           throw error;
         }
       }
-    } else if (runner.nativeContextNeedsCheckpoint || runner.nativeContextSessionId) {
-      const hostMap = new Map((await store.listHosts()).map((host) => [host.hostId, host]));
+    } else if (reason) {
       const compacted = await compactSuperMaster(store, runner, member, nodeMap, hostMap, { automatic: true, background: true,
         messages, activeWorkOrders: [] });
       if (compacted.status === 201) budget.wrote();
@@ -220,7 +230,8 @@ async function recordDependencyStallWake(store, order, member, fallback, nowMs, 
       },
     });
     if (activated) await markDelivered(sessionId);
-  });
+  };
+  return withSuperMasterLease(store, parent.sessionId, deliver);
 }
 
 module.exports = { DEPENDENCY_STALL_WAKE, isDependencyStallWake, isDependencyStallWakeMessage, hasStalledDependency, currentDependencyStallNotice,

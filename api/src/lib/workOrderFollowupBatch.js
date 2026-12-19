@@ -237,7 +237,7 @@ async function dispatchBatchBucket({
 }) {
   if (!bucketOrders.length) return { dispatched: false, count: 0 };
   const first = bucketOrders[0];
-  const parent = await resolveFollowupOwnerSession(store, first, { includeRollingOver: true });
+  let parent = await resolveFollowupOwnerSession(store, first, { includeRollingOver: true });
   if (deferBackgroundWakeForHuman(parent, { nowMs, urgent })) return { dispatched: false, count: 0 };
   if (!parent) {
     for (const order of bucketOrders) {
@@ -290,6 +290,14 @@ async function dispatchBatchBucket({
     return { dispatched, count: dispatched ? 1 : 0, turnId };
   }
 
+  const nextPhase = await require('./coordinatorPhase').prepareBackgroundCoordinatorPhase(store, parent);
+  if (nextPhase.sessionId !== parent.sessionId) {
+    for (const order of authorizedOrders) {
+      if ((await resolveFollowupOwnerSession(store, order))?.sessionId !== nextPhase.sessionId
+        || !await authorizeRunner(nextPhase, order)) return { dispatched: false, count: 0 };
+    }
+    parent = nextPhase;
+  }
   const allHosts = typeof store.listHosts === 'function' ? await store.listHosts() : [];
   const hostRecord = allHosts.find((h) => h && h.hostId === parent.hostId) || null;
   const highestRisk = authorizedOrders.some((o) => classifyFollowupRiskClass(o, o.followupHook) === 'high') ? 'high' : 'low';

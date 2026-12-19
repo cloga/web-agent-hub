@@ -3684,14 +3684,17 @@ test('cold SWA follow-up flush isolates a slow reread and queues its due sibling
   if (!completedInSlice || historicalReads) t.mock.timers.tick(3_500);
   const response = await flushing;
   assert.equal(response.status, 200);
-  assert.equal(historicalReads, 0, 'neither wake handover nor native compaction may scan unrelated room history');
+  assert.equal(historicalReads, 0, 'automatic phase handover must not scan unrelated room history');
   assert.equal(response.jsonBody.pendingTurnCount, 1, 'a slow reread must not consume the whole flush budget');
   assert.ok(completedInSlice, 'the slow storage read was cancelled before the sweep deadline');
   const readyHook = (await read(...ready)).followupHook;
   assert.equal(readyHook.status, 'enqueued');
-  assert.ok(await cold.getPendingTurn('sm-host', readyHook.wakeTurnId));
+  const pending = await cold.getPendingTurn('sm-host', readyHook.wakeTurnId);
+  const nextId = (await cold.getSession(smSession.sessionId)).nextSessionId;
+  assert.ok(nextId);
+  assert.equal(pending.sessionId, nextId);
   // Settle the first wake turn so single-flight permits the recovered slow hook on the next sweep.
-  await cold.updateSession(smSession.sessionId, { queueActiveTurns: {}, superMasterActiveTurns: {} });
+  await cold.updateSession(nextId, { queueActiveTurns: {}, superMasterActiveTurns: {} });
 
   const recovered = coldRoomSweepStore(cold);
   t.mock.timers.tick(FOLLOWUP_BATCH_WINDOW_MS);

@@ -526,10 +526,15 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
   const {
     superMasterRunnerPayload, runnerEpoch, shouldDeferNativeBackgroundCheckpoint,
   } = require('./superMaster');
-  const parent = await resolveLeadTriageParent(store, latest);
+  let parent = await resolveLeadTriageParent(store, latest);
   const now = Number.isFinite(nowMs) ? nowMs : Date.now();
   if (!parent || deferBackgroundWakeForHuman(parent, { nowMs: now, urgent: isUrgentBackgroundWake(latest) })
     || !await authorizeRunner(parent, latest)) return latest;
+  const nextPhase = await require('./coordinatorPhase').prepareBackgroundCoordinatorPhase(store, parent);
+  if (nextPhase.sessionId !== parent.sessionId) {
+    if (!await authorizeRunner(nextPhase, latest)) return latest;
+    parent = nextPhase;
+  }
   const leaseUntil = now + 120000;
   const claimed = await store.mutateWorkOrder(roomId, workOrderId, (current) => (
     pending(current) && !(Number(current.triageParentHandbackLeaseUntil) > now)

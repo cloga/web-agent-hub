@@ -697,7 +697,7 @@ for (const { name, create } of STORE_FACTORIES.slice(0, 2)) {
   test(`${name}: native compaction stats survive message paging and insert-only retries`, async () => {
     const store = create();
     await store.createSession({ sessionId: 'sm', memberId: 'owner', hostId: 'a', isSuperMaster: true });
-    const compactMeta = { runnerEpoch: 3, reason: 'native_sdk_compaction', native: true, count: 2, failedCount: 1,
+    const compactMeta = { runnerEpoch: 3, reason: 'native_sdk_compaction', native: true, count: 2, failed: true, failedCount: 1,
       preCompactionTokens: 120000, postCompactionTokens: 38000, tokensRemoved: 82000, messagesRemoved: 37 };
     const message = { messageId: 'native-notice', role: 'system', content: 'SDK compacted' };
     const append = (meta) => store.appendMessage('sm', { ...message, compactMeta: meta }, { insertOnly: true });

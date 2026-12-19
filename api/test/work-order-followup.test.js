@@ -959,8 +959,13 @@ test('AC1-AC4 HTTP E2E: API register/query/cancel/stop + verified wake + followu
     assert.equal(verifyA.status, 200);
     const pendingOnSm = await store.listPendingTurns('host_sm');
     assert.equal(pendingOnSm.length, 1, 'Verified A must enqueue real Super Master wake turn');
-    assert.equal(pendingOnSm[0].envelope.payload.runnerEpoch, 2, 'The wake must use the recovered runner epoch');
-    assert.equal((await store.getSession(sm.sessionId)).nativeContextNeedsCheckpoint, false);
+    const archived = await store.getSession(sm.sessionId);
+    const nextId = archived.nextSessionId;
+    assert.ok(archived.archivedAt && nextId);
+    assert.equal(archived.automaticRolloverReason, 'native_checkpoint_recovery');
+    assert.equal(pendingOnSm[0].sessionId, nextId, 'The wake must target the new phase');
+    assert.equal(pendingOnSm[0].envelope.payload.runnerEpoch, 1);
+    assert.notEqual((await store.getSession(nextId)).nativeContextNeedsCheckpoint, true);
     assert.equal(verifyA.jsonBody.workOrder.followupHook.status, FOLLOWUP_STATUSES.ENQUEUED);
 
     // Reconciler tick during active enqueue produces zero duplicate wakes
@@ -968,7 +973,7 @@ test('AC1-AC4 HTTP E2E: API register/query/cancel/stop + verified wake + followu
     assert.equal((await store.listPendingTurns('host_sm')).length, 1);
 
     // Super Master dispatches successor B with followupOf -> links & disposes A; duplicate call returns existing B (0 dupes)
-    const resB1 = await handleCreateWorkOrder(makeReq({ sessionId: sm.sessionId }, {
+    const resB1 = await handleCreateWorkOrder(makeReq({ sessionId: nextId }, {
       targetHostId: 'host_worker',
       projectRepo: 'cloga/web-agent-hub',
       title: 'Order B',
@@ -980,7 +985,7 @@ test('AC1-AC4 HTTP E2E: API register/query/cancel/stop + verified wake + followu
     assert.deepEqual(resB1.jsonBody.followupDisposition, { followupId: fuId, status: FOLLOWUP_STATUSES.DISPOSED });
     const woBId = resB1.jsonBody.workOrder.workOrderId;
 
-    const resB2 = await handleCreateWorkOrder(makeReq({ sessionId: sm.sessionId }, {
+    const resB2 = await handleCreateWorkOrder(makeReq({ sessionId: nextId }, {
       targetHostId: 'host_worker',
       projectRepo: 'cloga/web-agent-hub',
       title: 'Order B duplicate attempt',
@@ -998,22 +1003,22 @@ test('AC1-AC4 HTTP E2E: API register/query/cancel/stop + verified wake + followu
     assert.equal(afterGetA.jsonBody.followup.successorWorkOrder.workOrderId, woBId);
 
     // 3. Retroactive register on B + stop B -> cancels hook and never revives
-    const retroReg = await handleUpsertWorkOrderFollowup(makeReq({ sessionId: sm.sessionId, workOrderId: woBId }, {
+    const retroReg = await handleUpsertWorkOrderFollowup(makeReq({ sessionId: nextId, workOrderId: woBId }, {
       precondition: { kind: 'verified' },
       nextGoal: 'Order C after B',
     }));
     assert.equal(retroReg.status, 201);
-    const stopB = await handleStopWorkOrder(makeReq({ sessionId: sm.sessionId, workOrderId: woBId }, {}));
+    const stopB = await handleStopWorkOrder(makeReq({ sessionId: nextId, workOrderId: woBId }, {}));
     assert.equal(stopB.status, 200);
     assert.equal(stopB.jsonBody.workOrder.followupHook.status, FOLLOWUP_STATUSES.CANCELLED);
 
     // Explicit DELETE cancel on already-cancelled hook is idempotent
-    const delB = await handleCancelWorkOrderFollowup(makeReq({ sessionId: sm.sessionId, workOrderId: woBId }, { reason: 'cleanup' }));
+    const delB = await handleCancelWorkOrderFollowup(makeReq({ sessionId: nextId, workOrderId: woBId }, { reason: 'cleanup' }));
     assert.equal(delB.status, 200);
     assert.equal(delB.jsonBody.followup.status, FOLLOWUP_STATUSES.CANCELLED);
 
     // 4. Rejected verdict (rework) must NOT prematurely wake Super Master as blocked_handback
-    const resR = await handleCreateWorkOrder(makeReq({ sessionId: sm.sessionId }, {
+    const resR = await handleCreateWorkOrder(makeReq({ sessionId: nextId }, {
       targetHostId: 'host_worker',
       projectRepo: 'cloga/web-agent-hub',
       title: 'Order Rework',
@@ -1024,7 +1029,7 @@ test('AC1-AC4 HTTP E2E: API register/query/cancel/stop + verified wake + followu
     assert.equal(resR.status, 201);
     const woRId = resR.jsonBody.workOrder.workOrderId;
     const pendingBeforeReject = (await store.listPendingTurns('host_sm')).length;
-    const rejRes = await handleVerifyWorkOrder(makeReq({ sessionId: sm.sessionId, workOrderId: woRId }, {
+    const rejRes = await handleVerifyWorkOrder(makeReq({ sessionId: nextId, workOrderId: woRId }, {
       verdict: 'rejected',
       evidence: 'Missing unit test coverage, needs rework.',
     }));
@@ -1033,31 +1038,31 @@ test('AC1-AC4 HTTP E2E: API register/query/cancel/stop + verified wake + followu
     assert.equal((await store.listPendingTurns('host_sm')).length, pendingBeforeReject, 'Rejected verdict must not wake follow-up');
 
     // 5. Cross-repo followupOf is rejected (FOLLOWUP_REPO_MISMATCH) and terminal-without-successor rejects followupOf
-    const crossRepo = await handleCreateWorkOrder(makeReq({ sessionId: sm.sessionId }, {
+    const crossRepo = await handleCreateWorkOrder(makeReq({ sessionId: nextId }, {
       targetHostId: 'host_worker',
       projectRepo: 'other/repo',
       title: 'Cross Repo B',
       prompt: 'Wrong repo',
       acceptanceCriteria: ['Should fail repo check'],
-      followupOf: { roomId: sm.sessionId, workOrderId: woRId, followupId: resR.jsonBody.workOrder.followupHook.followupId },
+      followupOf: { roomId: nextId, workOrderId: woRId, followupId: resR.jsonBody.workOrder.followupHook.followupId },
     }));
     assert.equal(crossRepo.status, 403);
     assert.equal(crossRepo.jsonBody.code, 'FOLLOWUP_REPO_MISMATCH');
 
     // Dispose woRId as no_action -> subsequent followupOf must be rejected (409 FOLLOWUP_ALREADY_TERMINAL)
-    const dispR = await handleUpsertWorkOrderFollowup(makeReq({ sessionId: sm.sessionId, workOrderId: woRId }, {
+    const dispR = await handleUpsertWorkOrderFollowup(makeReq({ sessionId: nextId, workOrderId: woRId }, {
       action: 'dispose',
       disposition: 'no_action',
       note: 'No follow-up needed',
     }));
     assert.equal(dispR.status, 200);
-    const afterNoAction = await handleCreateWorkOrder(makeReq({ sessionId: sm.sessionId }, {
+    const afterNoAction = await handleCreateWorkOrder(makeReq({ sessionId: nextId }, {
       targetHostId: 'host_worker',
       projectRepo: 'cloga/web-agent-hub',
       title: 'Orphan Attempt',
       prompt: 'Should reject',
       acceptanceCriteria: ['Should fail terminal check'],
-      followupOf: { roomId: sm.sessionId, workOrderId: woRId, followupId: resR.jsonBody.workOrder.followupHook.followupId },
+      followupOf: { roomId: nextId, workOrderId: woRId, followupId: resR.jsonBody.workOrder.followupHook.followupId },
     }));
     assert.equal(afterNoAction.status, 409);
     assert.equal(afterNoAction.jsonBody.code, 'FOLLOWUP_ALREADY_TERMINAL');

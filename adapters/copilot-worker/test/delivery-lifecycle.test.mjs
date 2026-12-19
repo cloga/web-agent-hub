@@ -13,14 +13,15 @@ import {
 const SHA_A = 'a'.repeat(40);
 const SHA_B = 'b'.repeat(40);
 
-test('shared bridge persists compaction stats only with an eligible, verified native context', async (t) => {
+test('shared bridge preserves compaction outcomes independently of native context proof', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-native-compaction-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const stats = { count: 2, preCompactionTokens: 120000, postCompactionTokens: 38000 };
-  for (const [adapterType, eligible, verified, reported] of [
+  for (const [adapterType, eligible, verified, reported, rejects] of [
     ['copilot-cli', true, true, true],
     ['copilot-cli', false, true, false],
-    ['copilot-cli', true, false, false],
+    ['copilot-cli', true, false, true],
+    ['copilot-cli', true, false, true, true],
     ['dsh', true, false, false],
   ]) {
     const messages = [];
@@ -28,7 +29,10 @@ test('shared bridge persists compaction stats only with an eligible, verified na
       hubUrl: 'https://hub.example', hostId: 'host-a', hostToken: 'test-token', adapterType,
       workspacesMap: { owner: root },
       runner: { async runTurn() {
-        return { text: 'Reply', ...(adapterType === 'copilot-cli' ? { nativeContext: verified, nativeCompaction: stats } : {}) };
+        if (rejects) throw Object.assign(new Error('SDK turn stopped.'), { nativeCompaction: { failedCount: 1 } });
+        return { text: 'Reply', ...(adapterType === 'copilot-cli' ? {
+          nativeContext: verified, nativeCompaction: verified ? stats : { failedCount: 1 },
+        } : {}) };
       } },
       fetchImpl: async (url, init) => {
         if (String(url).endsWith('/messages')) messages.push(JSON.parse(init.body));
@@ -39,12 +43,13 @@ test('shared bridge persists compaction stats only with an eligible, verified na
     bridge.publishToSession = () => {};
     await bridge._runTurn({
       type: 'turn.start', sessionId: 'sm', turnId: 't_compact',
-      payload: { isSuperMaster: true, nativeContextEligible: eligible, prompt: 'Continue',
+      payload: { isSuperMaster: true, nativeContextEligible: eligible, prompt: 'Continue', reportFailureToHub: true,
         member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' } },
     });
     assert.equal(messages.length, 1);
-    assert.equal(messages[0].nativeContext, reported || undefined);
-    assert.deepEqual(messages[0].nativeCompaction, reported ? stats : undefined);
+    if (rejects) assert.equal(messages[0].status, 'failed');
+    assert.equal(messages[0].nativeContext, eligible && verified || undefined);
+    assert.deepEqual(messages[0].nativeCompaction, reported ? (verified ? stats : { failedCount: 1 }) : undefined);
   }
 });
 

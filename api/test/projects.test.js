@@ -1711,6 +1711,11 @@ test('Project Lead replays a zero-effect native rejection once without duplicati
   const receipt = await reject(first);
   assert.equal(receipt.jsonBody.nativeContextReplayed, true, JSON.stringify(receipt.jsonBody));
   assert.equal((await reject(first)).jsonBody.nativeContextReplayed, true);
+  const checkpoint = (await store.listMessages(sessionId, 20)).find((m) =>
+    m.compactMeta?.reason === 'native_checkpoint_recovery');
+  assert.equal(checkpoint.compactMeta.runnerEpoch, 2);
+  assert.match(checkpoint.content, /已临时重建执行会话.*可开启新阶段/);
+  assert.equal((await store.getSession(sessionId)).nextSessionId, undefined);
   assert.equal(await store.getPendingTurn('copilot', first), null);
   const [replay] = await store.listPendingTurns('copilot');
   assert.notEqual(replay.turnId, first);
@@ -1719,6 +1724,55 @@ test('Project Lead replays a zero-effect native rejection once without duplicati
   assert.match(replay.envelope.payload.prompt, /Keep launch checklist/);
   assert.equal((await reject(replay.turnId)).jsonBody.nativeContextReplayed, undefined);
   assert.equal((await store.listMessages(sessionId, 20)).filter((m) => m.content === 'Check launch status').length, 1);
+});
+
+test('Project Lead persists successful and failed Copilot native compaction', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'copilot' }, projectId))).jsonBody;
+  for (const nativeContext of [true, false]) {
+    const turn = await handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'Check launch status' }), params: { sessionId } });
+    assert.equal(turn.status, 202);
+    const nativeCompaction = nativeContext
+      ? { count: 1, preCompactionTokens: 120000, postCompactionTokens: 38000, tokensRemoved: 82000 }
+      : { failedCount: 1 };
+    const receipt = await handleAppendMessage({ params: { sessionId }, json: async () => ({
+      turnId: turn.jsonBody.turnId, content: 'Reply', nativeContext, externalSessionId: 'sdk-lead', nativeCompaction,
+      ...(!nativeContext ? { role: 'system', status: 'failed', failurePhase: 'mid_turn' } : {}),
+    }) }, { authenticatedHost: { hostId: 'copilot' }, store });
+    assert.equal(receipt.status, 201);
+    const notice = (await store.listMessages(sessionId, 20)).filter((m) => m.compactMeta?.native).at(-1);
+    assert.match(notice?.content || '', nativeContext ? /Copilot 已原生压缩上下文/ : /Copilot 原生压缩未成功/);
+    assert.deepEqual(notice.compactMeta, { runnerEpoch: 1, reason: 'native_sdk_compaction', native: true,
+      ...nativeCompaction, ...(!nativeContext ? { failed: true } : {}) });
+    if (!nativeContext) {
+      const { phaseChange } = receipt.jsonBody;
+      assert.equal(phaseChange?.reason, 'native_checkpoint_recovery');
+      assert.equal((await store.getProject('owner', projectId)).coordinatorSessionId, phaseChange.sessionId);
+      assert.equal((await store.getSession(sessionId)).nextSessionId, phaseChange.sessionId);
+      const resumed = await handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'Continue on the new phase' }), params: { sessionId } });
+      assert.equal(resumed.status, 202);
+      assert.equal(resumed.jsonBody.message.sessionId, phaseChange.sessionId);
+      assert.equal(resumed.jsonBody.session.projectId, projectId);
+    }
+  }
+});
+
+test('DSH Project Lead uses the Hub phase threshold without a native compaction event', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
+  const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId))).jsonBody;
+  await store.appendMessage(sessionId, { role: 'user', content: 'Keep the launch goal.' });
+  await store.appendMessage(sessionId, { role: 'assistant', content: 'x'.repeat(80 * 1024) });
+  const response = await handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'Continue launch' }), params: { sessionId } });
+  assert.equal(response.status, 202);
+  const nextId = response.jsonBody.message.sessionId;
+  assert.notEqual(nextId, sessionId);
+  assert.equal(response.jsonBody.phaseChange.reason, 'legacy_pressure');
+  const [delivery] = await store.listPendingTurns('dsh');
+  assert.equal(delivery.sessionId, nextId);
+  assert.match(delivery.envelope.payload.prompt, /Keep the launch goal/);
+  assert.ok(!(await store.listMessages(sessionId, 20)).some((message) => message.compactMeta));
 });
 
 test('Project Lead switches matching hosts, fails over, then hands off to a private phase', async (t) => {

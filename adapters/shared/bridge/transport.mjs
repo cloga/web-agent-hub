@@ -17,10 +17,12 @@ export function buildReplyProvenanceTelemetry({ reasoningEffort, rawTel, result,
 }
 
 export function nativeContextReceiptFields(eligible, result) {
-  if (!eligible || result?.nativeContext !== true) return {};
+  if (!eligible) return {};
+  const stats = result?.nativeCompaction;
+  const hasStats = [stats?.count, stats?.failedCount].some((value) => Number.isSafeInteger(value) && value > 0);
   return {
-    nativeContext: true,
-    ...(result.nativeCompaction ? { nativeCompaction: result.nativeCompaction } : {}),
+    ...(result?.nativeContext === true ? { nativeContext: true } : {}),
+    ...(hasStats ? { nativeCompaction: stats } : {}),
   };
 }
 
