@@ -1747,6 +1747,66 @@
 
       els.adminAgentList.appendChild(row);
 
+      if (ag.adapterType === 'copilot-cli' && ag.managed) {
+        const acctSnap = ag.copilotAccounts || {};
+        const known = Array.isArray(acctSnap.accounts) ? acctSnap.accounts : [];
+        const cliActive = acctSnap.activeAccount || '';
+        const curDefault = ag.defaultCopilotAccount || '';
+        if (known.length > 0 || curDefault) {
+          const acctBar = document.createElement('div');
+          acctBar.className = 'ws-acl-bar copilot-host-account-bar';
+          const acctLbl = document.createElement('label');
+          acctLbl.className = 'ws-acl-label';
+          acctLbl.textContent = '默认 Copilot 账号（新会话继承）：';
+          const acctSel = document.createElement('select');
+          acctSel.className = 'host-select copilot-host-account-select';
+          acctSel.setAttribute('aria-label', `${ag.displayName} 默认 Copilot 账号`);
+          const cliOpt = document.createElement('option');
+          cliOpt.value = '';
+          cliOpt.textContent = cliActive ? `跟随宿主 CLI 当前账号 (@${cliActive})` : '跟随宿主 CLI 当前账号';
+          acctSel.appendChild(cliOpt);
+          const seenLogins = new Set();
+          for (const item of known) {
+            if (!item?.login || seenLogins.has(item.login.toLowerCase())) continue;
+            seenLogins.add(item.login.toLowerCase());
+            const opt = document.createElement('option');
+            opt.value = item.login;
+            opt.textContent = `@${item.login}`;
+            acctSel.appendChild(opt);
+          }
+          if (curDefault && !seenLogins.has(curDefault.toLowerCase())) {
+            const curOpt = document.createElement('option');
+            curOpt.value = curDefault;
+            curOpt.textContent = `@${curDefault}`;
+            acctSel.appendChild(curOpt);
+          }
+          acctSel.value = curDefault;
+          acctSel.addEventListener('change', async () => {
+            const prevVal = ag.defaultCopilotAccount || '';
+            const nextVal = acctSel.value;
+            acctSel.disabled = true;
+            els.adminError.classList.add('hidden');
+            try {
+              await api(`/api/agents/manage/${encodeURIComponent(ag.agentId)}`, {
+                method: 'PATCH',
+                body: JSON.stringify({ defaultCopilotAccount: nextVal }),
+              });
+              ag.defaultCopilotAccount = nextVal;
+              await loadHosts();
+              renderCopilotQuota();
+            } catch (err) {
+              acctSel.value = prevVal;
+              els.adminError.textContent = err.message;
+              els.adminError.classList.remove('hidden');
+            } finally {
+              acctSel.disabled = false;
+            }
+          });
+          acctBar.append(acctLbl, acctSel);
+          els.adminAgentList.appendChild(acctBar);
+        }
+      }
+
       if (ag.updateAvailable) {
         const updDetails = document.createElement('details');
         updDetails.className = 'ws-acl-details update-guide-details';
@@ -8509,10 +8569,11 @@
     const widths = buttons.map((btn) => btn.getBoundingClientRect().width + gap);
     const moreWidth = more.getBoundingClientRect().width + gap;
     const textWidth = provenance.scrollWidth;
-    let visible = compact ? buttons.findIndex((btn) => btn.classList.contains('msg-action-secondary')) : buttons.length;
-    if (visible < 0) visible = buttons.length;
+    // Keep only primary actions (quote/copy) visible inline; tuck secondary actions & full provenance into `⋯`.
+    const firstSecondary = buttons.findIndex((btn) => btn.classList.contains('msg-action-secondary'));
+    let visible = firstSecondary >= 0 ? firstSecondary : buttons.length;
     let used = widths.slice(0, visible).reduce((sum, size) => sum + size, 0);
-    const showMore = visible < buttons.length || used + textWidth > width;
+    const showMore = visible < buttons.length || used + textWidth > width || Boolean(provenance.textContent);
     if (showMore) {
       used += moreWidth;
       // Protect quote and copy before spending the remaining space on text.
@@ -9197,6 +9258,7 @@
       `推理：${observedEffort || (!meta.effortFallback && configuredEffort) || '未知'}`,
       `耗时：${durationMs === null ? '未知' : formatTurnDuration(durationMs, { live: false })}`,
       `节点：${meta.replyNodeAlias || '未知'}`,
+      ...(state.member?.role === 'owner' && meta.copilotAccount ? [`账号：@${meta.copilotAccount}`] : []),
     ];
     const notes = [
       requestedModel && `请求模型：${requestedModel}`,
@@ -12167,14 +12229,27 @@
 
   const { bindComposerMenu, closeComposerMenu, createCopilotQuotaSection } = window.HubComposerMenus;
   const quotaSection = createCopilotQuotaSection({
-    group: els.copilotQuotaGroup, menu: els.composerMoreMenu, button: els.composerMoreBtn,
+    group: els.copilotQuotaGroup,
+    menu: els.composerMoreMenu,
+    button: els.composerMoreBtn,
+    onSelectAccount: async (sessionId, copilotAccount) => {
+      const res = await api(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ copilotAccount }),
+      });
+      if (res?.session) {
+        const idx = state.sessions.findIndex((s) => s.sessionId === sessionId);
+        if (idx >= 0) state.sessions[idx] = { ...state.sessions[idx], ...res.session };
+      }
+      renderCopilotQuota();
+    },
   });
 
   function copilotQuotaContext(session) {
     if (embedMode || !session || isRoomSession(session) || session.archivedAt || state.member?.role !== 'owner') return null;
     const host = getHostInfo(session.hostId);
     return (host?.adapterType || session.agentType) === 'copilot-cli'
-      ? { key: JSON.stringify([state.member.memberId, session.sessionId, session.hostId, session.runnerEpoch || 1]), host }
+      ? { key: JSON.stringify([state.member.memberId, session.sessionId, session.hostId, session.runnerEpoch || 1]), host, session }
       : null;
   }
 

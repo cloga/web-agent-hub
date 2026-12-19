@@ -3399,6 +3399,8 @@ export class WebAgentHubBridge {
         groupTimeline: payload.groupTimeline || null,
         model: payload.model,
         ...(payload.useHostDefaultModel === true ? { useHostDefaultModel: true } : {}),
+        ...(typeof payload.copilotAccount === 'string' && payload.copilotAccount.trim()
+          ? { copilotAccount: payload.copilotAccount.trim() } : {}),
         ...(nativeContextEligible ? {
           nativeContextEligible, nativeContextSessionId: payload.nativeContextSessionId,
           nativeContextNeedsCheckpoint: payload.nativeContextNeedsCheckpoint,

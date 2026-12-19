@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const { sanitizeId, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { sanitizeAzureAuth } = require('./azureAuth');
 const { sanitizeGithubAuth } = require('./githubAuth');
-const { sanitizeCopilotQuota } = require('./copilotQuota');
+const { sanitizeCopilotQuota, sanitizeCopilotAccounts } = require('./copilotQuota');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { hasBlockedHumanDecision } = require('./humanBoundaryGate');
 const anomalyInbox = require('./anomalyInbox');
@@ -102,10 +102,16 @@ function updateHostLag(record, previous, isUpdateAvailable) {
 }
 
 function normalizeHostCopilotQuota(record) {
-  if (!Object.hasOwn(record, 'copilotQuota')) return;
-  const quota = record.adapterType === 'copilot-cli' && sanitizeCopilotQuota(record.copilotQuota);
-  if (quota) record.copilotQuota = quota;
-  else delete record.copilotQuota;
+  if (Object.hasOwn(record, 'copilotQuota')) {
+    const quota = record.adapterType === 'copilot-cli' && sanitizeCopilotQuota(record.copilotQuota);
+    if (quota) record.copilotQuota = quota;
+    else delete record.copilotQuota;
+  }
+  if (Object.hasOwn(record, 'copilotAccounts')) {
+    const accounts = record.adapterType === 'copilot-cli' && sanitizeCopilotAccounts(record.copilotAccounts);
+    if (accounts) record.copilotAccounts = accounts;
+    else delete record.copilotAccounts;
+  }
 }
 
 function sanitizeHostCapabilities(raw) {

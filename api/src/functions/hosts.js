@@ -20,7 +20,7 @@ const { deriveWebAuthnContext } = require('../lib/webauthn');
 const { isBackgroundWake, normalizeControlPlaneTelemetry, runnerEpoch } = require('../lib/superMaster');
 const { sanitizeAzureAuth } = require('../lib/azureAuth');
 const { parseAdoGitRepo } = require('../lib/adoGit.cjs');
-const { sanitizeCopilotQuota } = require('../lib/copilotQuota');
+const { sanitizeCopilotQuota, sanitizeCopilotAccounts, sanitizeCopilotAccountLogin } = require('../lib/copilotQuota');
 const { copilotAuthStatus, normalizeCopilotAuthStatus } = require('../lib/hostCopilotAuth');
 const { isValidProfileId, sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
@@ -397,6 +397,10 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
       ? { githubAuth: sanitizeGithubAuth(hb.githubAuth, { includeEvents: false }) } : {}),
     ...(includeCopilotQuota && member?.role === ROLES.OWNER && adapterType === 'copilot-cli' && hb?.copilotQuota
       ? { copilotQuota: hb.copilotQuota } : {}),
+    ...(member?.role === ROLES.OWNER && adapterType === 'copilot-cli' && hb?.copilotAccounts
+      ? { copilotAccounts: hb.copilotAccounts } : {}),
+    ...(member?.role === ROLES.OWNER && adapterType === 'copilot-cli' && node?.defaultCopilotAccount
+      ? { defaultCopilotAccount: node.defaultCopilotAccount } : {}),
     version,
     recommendedVersion: recommended.version,
     ...(recommended.sha ? { recommendedSha: recommended.sha.slice(0, 12) } : {}),
@@ -586,6 +590,9 @@ async function handleHostHeartbeat(request) {
     ...(Object.hasOwn(body, 'githubAuth') ? { githubAuth: sanitizeGithubAuth(body.githubAuth) } : {}),
     ...(Object.hasOwn(body, 'copilotQuota') ? {
       copilotQuota: (node?.adapterType || adapterType) === 'copilot-cli' ? sanitizeCopilotQuota(body.copilotQuota) : null,
+    } : {}),
+    ...(Object.hasOwn(body, 'copilotAccounts') ? {
+      copilotAccounts: (node?.adapterType || adapterType) === 'copilot-cli' ? sanitizeCopilotAccounts(body.copilotAccounts) : null,
     } : {}),
     version: String(body.version || '').slice(0, 40),
     machine: String(body.machine || '').trim().slice(0, 64),
@@ -897,6 +904,10 @@ async function handleAdminUpdateAgent(request) {
   if (!validAgentOperations(body)) return { status: 400, jsonBody: { error: 'roles and mutedDefects must be arrays of at most 16 valid labels (96 characters each).' } };
   const existing = await store.getAgentNode(agentId);
   if (!existing) return { status: 404, jsonBody: { error: '未找到该 Agent 节点。' } };
+  if (Object.hasOwn(body, 'defaultCopilotAccount') && body.defaultCopilotAccount
+    && !sanitizeCopilotAccountLogin(body.defaultCopilotAccount)) {
+    return { status: 400, jsonBody: { error: '无效的默认 Copilot 账号名称。' } };
+  }
 
   const saved = await store.saveAgentNode({
     agentId,
@@ -904,6 +915,7 @@ async function handleAdminUpdateAgent(request) {
     adapterType: ['dsh', 'copilot-cli', 'other'].includes(body.adapterType) ? body.adapterType : existing.adapterType,
     allowedMembers: Array.isArray(body.allowedMembers) ? body.allowedMembers : existing.allowedMembers,
     hiddenWorkspaces: body.hiddenWorkspaces !== undefined ? body.hiddenWorkspaces : existing.hiddenWorkspaces,
+    ...(Object.hasOwn(body, 'defaultCopilotAccount') ? { defaultCopilotAccount: sanitizeCopilotAccountLogin(body.defaultCopilotAccount) } : {}),
     roles: body.roles,
     mutedDefects: body.mutedDefects,
   });

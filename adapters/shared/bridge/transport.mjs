@@ -261,6 +261,8 @@ export const transportMethods = {
         adapterType: this.adapterType,
         ...(this.adapterType === 'copilot-cli' && typeof this.runner?.getCopilotQuota === 'function'
           ? { copilotQuota: this.runner.getCopilotQuota() } : {}),
+        ...(this.adapterType === 'copilot-cli' && typeof this.runner?.getCopilotAccounts === 'function'
+          ? { copilotAccounts: this.runner.getCopilotAccounts() } : {}),
         status: busy ? 'busy' : 'online',
         busy,
         activeTurnsCount,

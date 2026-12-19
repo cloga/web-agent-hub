@@ -38,6 +38,7 @@
         return;
       }
       if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      if (event.target && event.target.tagName === 'SELECT') return;
       event.preventDefault();
       const visible = items();
       const i = visible.indexOf(document.activeElement);
@@ -55,8 +56,9 @@
     });
   }
 
-  function createCopilotQuotaSection({ group, menu, button }) {
+  function createCopilotQuotaSection({ group, menu, button, onSelectAccount }) {
     const arc = group.querySelector('.copilot-quota-arc');
+    const heading = group.querySelector('#copilot-quota-heading');
     const details = group.querySelector('.copilot-quota-details');
     const usageBySession = new Map();
 
@@ -66,10 +68,22 @@
       if (!context) {
         delete group.dataset.quotaState;
         arc.setAttribute('stroke-dasharray', '0 100');
+        if (heading) heading.textContent = 'Copilot 配额 · 宿主默认账号';
         return null;
       }
-      const { host, key } = context;
+      const { host, session, key } = context;
       const quota = host?.copilotQuota;
+      const accountsSnap = host?.copilotAccounts;
+      const knownAccounts = Array.isArray(accountsSnap?.accounts) ? accountsSnap.accounts : [];
+      const hostCliActive = accountsSnap?.activeAccount || quota?.account || '';
+      const hostDefaultAccount = host?.defaultCopilotAccount || hostCliActive || '';
+      const sessionAccount = session?.copilotAccount || '';
+      const effectiveAccount = sessionAccount || hostDefaultAccount;
+      if (heading) {
+        heading.textContent = effectiveAccount
+          ? `Copilot 配额 · @${effectiveAccount}`
+          : 'Copilot 配额 · 宿主默认账号';
+      }
       const snapshots = quota?.quotaSnapshots || {};
       const buckets = Object.keys(labels);
       const primaryKey = buckets.find((bucket) => !snapshots[bucket]?.isUnlimitedEntitlement
@@ -97,6 +111,56 @@
         line.textContent = text;
         details.appendChild(line);
       };
+      if (session && knownAccounts.length > 0 && typeof onSelectAccount === 'function') {
+        const row = document.createElement('div');
+        row.className = 'copilot-account-row';
+        const lbl = document.createElement('label');
+        lbl.className = 'copilot-account-label';
+        lbl.setAttribute('for', 'composer-copilot-account-select');
+        lbl.textContent = '本会话账号';
+        const sel = document.createElement('select');
+        sel.id = 'composer-copilot-account-select';
+        sel.className = 'copilot-account-select';
+        sel.setAttribute('aria-label', '本会话 Copilot 账号');
+        const defOpt = document.createElement('option');
+        defOpt.value = '';
+        defOpt.textContent = hostDefaultAccount ? `跟随宿主默认 (@${hostDefaultAccount})` : '跟随宿主默认';
+        sel.appendChild(defOpt);
+        const listed = new Set();
+        for (const item of knownAccounts) {
+          if (!item?.login || listed.has(item.login.toLowerCase())) continue;
+          listed.add(item.login.toLowerCase());
+          const opt = document.createElement('option');
+          opt.value = item.login;
+          opt.textContent = `@${item.login}`;
+          sel.appendChild(opt);
+        }
+        if (sessionAccount && !listed.has(sessionAccount.toLowerCase())) {
+          const curOpt = document.createElement('option');
+          curOpt.value = sessionAccount;
+          curOpt.textContent = `@${sessionAccount} (已指定)`;
+          sel.appendChild(curOpt);
+        }
+        sel.value = sessionAccount;
+        sel.addEventListener('click', (ev) => ev.stopPropagation());
+        sel.addEventListener('change', async () => {
+          const prevVal = sessionAccount;
+          const nextVal = sel.value;
+          sel.disabled = true;
+          try {
+            await onSelectAccount(session.sessionId, nextVal);
+          } catch {
+            sel.value = prevVal;
+          } finally {
+            sel.disabled = false;
+          }
+        });
+        row.append(lbl, sel);
+        details.appendChild(row);
+        if (effectiveAccount && hostCliActive && effectiveAccount.toLowerCase() !== hostCliActive.toLowerCase()) {
+          addLine(`下方配额为宿主 CLI 当前账号 @${hostCliActive}；本会话下轮将以 @${effectiveAccount} 隔离运行`, 'copilot-quota-note');
+        }
+      }
       if (notices[status]) addLine(notices[status], 'copilot-quota-note');
       for (const [bucket, name] of Object.entries(labels)) {
         const entry = snapshots[bucket];

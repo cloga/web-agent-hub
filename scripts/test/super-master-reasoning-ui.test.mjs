@@ -1386,27 +1386,13 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
           await diagnostic.waitFor({ state: 'detached' });
           assert.match(await page.evaluate(() => window.copiedReplyTurn), /Check the reply footer.*单聊已按高推理深度完成分析/s);
         } else {
-          assert.equal(await overflow.isVisible(), false, 'All actions fit in the wide pane');
-          for (const n of [4, 3, 2]) {
-            await row.evaluate((bar, count) => {
-              const core = [...bar.querySelectorAll('button:not(.msg-action-more)')].slice(0, count);
-              const more = bar.querySelector('.msg-action-more');
-              const gap = parseFloat(getComputedStyle(bar).columnGap);
-              const needed = [...core, more].reduce((sum, button) => sum + button.getBoundingClientRect().width + gap,
-                bar.querySelector('.reply-provenance').scrollWidth);
-              bar.parentElement.style.width = `${Math.ceil(needed) + 2}px`;
-            }, n);
-            await overflow.waitFor();
-            await footer.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-            assert.deepEqual(await labels(row, ':not(.is-overflowed)'), [...primary, ...secondary].slice(0, n));
-            await assertReplyFooter(footer, directFields, width);
-            const diagnostic = await verifyOverflow(menuLabels.slice(n - primary.length));
-            await page.keyboard.press('Escape');
-            await diagnostic.waitFor({ state: 'detached' });
-          }
-          await row.evaluate((bar) => { bar.parentElement.style.width = ''; });
-          await overflow.waitFor({ state: 'hidden' });
-          assert.deepEqual(await labels(row, ':not(.is-overflowed)'), [...primary, ...secondary]);
+          await overflow.waitFor();
+          assert.equal(await overflow.isVisible(), true, 'Secondary actions and full provenance live in the more menu on desktop');
+          assert.deepEqual(await labels(row, ':not(.is-overflowed)'), primary);
+          await assertReplyFooter(footer, directFields, width);
+          const diagnostic = await verifyOverflow(menuLabels);
+          await page.keyboard.press('Escape');
+          await diagnostic.waitFor({ state: 'detached' });
         }
 
         // The direct menu adds the shared reset action but still excludes adaptive.

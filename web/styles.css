@@ -5993,6 +5993,39 @@ button.queue-item-quote:hover {
 .copilot-quota-arc[stroke-dasharray="0 100"] { visibility: hidden; }
 .copilot-quota-unlimited { display: none; fill: currentColor; font-size: 11px; }
 .copilot-quota-group[data-quota-state="unlimited"] .copilot-quota-unlimited { display: initial; }
+.copilot-account-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.copilot-account-label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.copilot-account-select {
+  min-width: 0;
+  max-width: 175px;
+  flex: 1 1 auto;
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+}
+.copilot-host-account-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.copilot-host-account-select {
+  min-width: 0;
+  max-width: 240px;
+}
 .copilot-quota-details > * { margin-block-start: 3px; }
 .copilot-quota-note { color: var(--text-muted); }
 

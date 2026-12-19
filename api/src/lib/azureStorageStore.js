@@ -459,6 +459,7 @@ class AzureStorageStore {
         ...(azureAuth ? { azureAuth } : {}),
         ...(githubAuth ? { githubAuth } : {}),
         copilotQuota: Object.hasOwn(host, 'copilotQuota') ? host.copilotQuota : parsed.copilotQuota,
+        copilotAccounts: Object.hasOwn(host, 'copilotAccounts') ? host.copilotAccounts : parsed.copilotAccounts,
         ...(controlPlane !== undefined ? { controlPlane } : {}),
         ...(capabilities !== undefined ? { capabilities } : {}),
         version: String(Object.hasOwn(host, 'version') ? (host.version || '') : (parsed.version || '')),
@@ -2903,12 +2904,16 @@ class AzureStorageStore {
     }
   }
 
-  async saveAgentNode({ agentId, displayName, adapterType = 'dsh', tokenHash, allowedMembers = [], hiddenWorkspaces, enabled, roles, mutedDefects }) {
+  async saveAgentNode({ agentId, displayName, adapterType = 'dsh', tokenHash, allowedMembers = [], hiddenWorkspaces, enabled, roles, mutedDefects, defaultCopilotAccount }) {
     await this._ensureInit();
     const id = sanitizeId(agentId);
     if (!id) throw new Error('Invalid agentId.');
     const now = new Date().toISOString();
     const prev = await this.getAgentNode(id);
+    const { sanitizeCopilotAccountLogin } = require('./copilotQuota');
+    const cleanDefaultAcct = defaultCopilotAccount !== undefined
+      ? sanitizeCopilotAccountLogin(defaultCopilotAccount)
+      : sanitizeCopilotAccountLogin(prev && prev.defaultCopilotAccount);
     const record = {
       agentId: id,
       enabled: enabled === undefined ? !(prev && prev.enabled === false) : enabled === true,
@@ -2921,6 +2926,7 @@ class AzureStorageStore {
       hiddenWorkspaces: hiddenWorkspaces !== undefined
         ? sanitizeHiddenWorkspaces(hiddenWorkspaces)
         : sanitizeHiddenWorkspaces(prev && prev.hiddenWorkspaces),
+      ...(cleanDefaultAcct ? { defaultCopilotAccount: cleanDefaultAcct } : {}),
       createdAt: (prev && prev.createdAt) || now,
       updatedAt: now,
       tokenRotatedAt: tokenHash ? now : ((prev && prev.tokenRotatedAt) || now),
