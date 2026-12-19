@@ -25,7 +25,8 @@ const { handleSuperMasterMemory } = require('./memory');
 const {
   activeCoordinatorProject, authorizeProjectCoordinatorTool, isProjectCoordinator, isProjectWorkOrder,
   matchesProjectPhase, matchingProjectWorkspaces, normalizeRepo: normalizeProjectRepo,
-  projectLedgerContainsOrder, projectRepos, PROJECT_COORDINATOR_SCOPE_DENIED, resolveProjectOrderCoordinator, validateProjectId,
+  projectLedgerContainsOrder, projectRepos, PROJECT_COORDINATOR_SCOPE_DENIED, resolveProjectOrderCoordinator, resolveProjectPhase,
+  validateProjectId,
 } = require('../lib/projects');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { azureDirectorySummary, display } = require('../lib/azureAuth');
@@ -206,7 +207,18 @@ const TRIAGE_DIRECTORY_DENIED = {
 const CALLER_HOST_FORBIDDEN = {
   ok: false, status: 403, code: 'ACL_FORBIDDEN', error: 'The current member cannot access the Super Master host.',
 };
-const projectScopeDenied = () => ({ status: 403, jsonBody: PROJECT_COORDINATOR_SCOPE_DENIED });
+const PROJECT_SCOPE_ERRORS = {
+  repo_out_of_scope: 'Choose a repository configured for this Project. For a new ask, omit projectRepo to use the primary repository.',
+  target_workspace_not_matched: 'Choose an accessible Project host with a matching workspace, and use its exact workspaceId if specified.',
+  receipt_scope_mismatch: 'Use a receipt from a readable phase of this Project with source workspaces still in scope.',
+  unsupported_ask_option: 'Project Lead asks require a local read-only workspace. Remove requiredMcp and do not disable requireLocalWorkspace.',
+};
+const projectScopeDenied = (reason) => ({
+  status: 403, jsonBody: { ...PROJECT_COORDINATOR_SCOPE_DENIED, reason, error: PROJECT_SCOPE_ERRORS[reason] },
+});
+const projectReceiptDenied = (project) => project
+  ? projectScopeDenied('receipt_scope_mismatch') : { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
+const callerErrorBody = ({ code, error, reason }) => ({ code, error, ...(reason ? { reason } : {}) });
 
 async function resolveSuperMasterCaller(request, store, { body = null, requireSourceMessage = false, allowVerifier = false,
   allowLeadTriageDirectory = false, allowProjectCoordinator = false } = {}) {
@@ -1307,14 +1319,14 @@ async function handleSuperMasterPullRequests(request) {
   const respond = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
   const store = getStore();
   const auth = await resolveSuperMasterCaller(request, store, { requireSourceMessage: true, allowProjectCoordinator: true });
-  if (!auth.ok) return respond(auth.status, { ok: false, code: auth.code, error: auth.error });
+  if (!auth.ok) return respond(auth.status, { ok: false, ...callerErrorBody(auth) });
   if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(auth.superMasterSession.sessionRole)) {
     return respond(403, { ok: false, status: 'forbidden', error: 'The PR snapshot is limited to the main Super Master session.' });
   }
 
   const params = new URL(request.url || 'http://localhost/', 'http://localhost').searchParams;
   const repo = normalizeRepo(params.get('repo'));
-  if (auth.project && !projectRepos(auth.project).includes(repo)) return respond(403, PROJECT_COORDINATOR_SCOPE_DENIED);
+  if (auth.project && !projectRepos(auth.project).includes(repo)) return respond(403, projectScopeDenied('repo_out_of_scope').jsonBody);
   const state = params.get('state') ?? 'open';
   const limit = params.get('limit') ?? '20';
   const includeChecks = params.get('includeChecks') ?? 'true';
@@ -1353,7 +1365,7 @@ async function handleSuperMasterGithubAuth(request) {
   const respond = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
   const store = getStore();
   const auth = await resolveSuperMasterCaller(request, store, { requireSourceMessage: true, allowProjectCoordinator: true });
-  if (!auth.ok) return respond(auth.status, { ok: false, code: auth.code, error: auth.error });
+  if (!auth.ok) return respond(auth.status, { ok: false, ...callerErrorBody(auth) });
   if (auth.member.role !== ROLES.OWNER) {
     return respond(403, { ok: false, status: 'forbidden', error: 'GitHub Auth diagnostics are limited to owners.' });
   }
@@ -1878,15 +1890,42 @@ function collaborationCardId(runId) {
   return sanitizeId(`smrun_${runId}`);
 }
 
-async function canReadBoundedRun(store, run, member, onlyHostId) {
+function canonicalAskWorkspacePath(path) {
+  const raw = path.trim();
+  if (!/^[a-z]:[\\/]/i.test(raw)) return raw;
+  return `${raw[0].toLowerCase()}:/${raw.slice(3).replaceAll('\\', '/').replace(/\/+$/, '')}`;
+}
+
+function matchesAskWorkspacePathHash(path, pathHash) {
+  const raw = path.trim();
+  if (hashSourceValue(raw) === pathHash) return true;
+  if (!/^[a-z]:[\\/]/i.test(raw)) return false;
+  const canonical = canonicalAskWorkspacePath(raw);
+  // Old receipts hashed the adapter's unnormalized spelling. Keep component case intact.
+  for (const drive of [canonical[0], canonical[0].toUpperCase()]) {
+    for (const separator of ['/', '\\']) {
+      const legacy = `${drive}${canonical.slice(1).replaceAll('/', separator)}`;
+      if (hashSourceValue(legacy) === pathHash
+        || (!legacy.endsWith(separator) && hashSourceValue(legacy + separator) === pathHash)) return true;
+    }
+  }
+  return false;
+}
+
+const isHiddenProjectAskWorkspace = (node, member, workspaceId) =>
+  node?.hiddenWorkspaces?.[member.memberId]?.includes(workspaceId) === true;
+
+async function canReadBoundedRun(store, run, member, { onlyHostId, callerProject } = {}) {
   if (!member || member.memberId !== run.memberId) return false;
   const sources = run.results.filter((r) => !(r.status === 'forbidden' && r.stages?.dispatch === 'not_sent')
     && (!onlyHostId || onlyHostId === r.hostId));
   const routes = (run.sourceRoutes || []).filter((r) => !onlyHostId || onlyHostId === r.hostId);
   const session = await store.getSession(run.superMasterSessionId, { readOnly: true });
   if (!session || session.memberId !== member.memberId) return false;
-  const project = await activeCoordinatorProject(store, session);
-  if (!session.isSuperMaster && (!project || !projectRepos(project).includes(run.projectRepo))) return false;
+  const project = session.isSuperMaster ? null : onlyHostId
+    ? await activeCoordinatorProject(store, session) : (await resolveProjectPhase(store, session))?.project;
+  if (callerProject && project?.projectId !== callerProject.projectId) return false;
+  if (!session.isSuperMaster && (!session.hostId || !project || !projectRepos(project).includes(run.projectRepo))) return false;
   const nodeIds = new Set([session.hostId, ...sources.map((r) => r.hostId)]);
   if (session.kind === 'room' && Array.isArray(session.participants)) {
     for (const pid of session.participants) nodeIds.add(String(session.participantConfigs?.[pid]?.hostId || pid));
@@ -1901,15 +1940,24 @@ async function canReadBoundedRun(store, run, member, onlyHostId) {
     if (!canMemberAccessAgentNode(member, source.hostId, node)) return false;
     const route = routes.find((r) => r.hostId === source.hostId);
     const hb = hosts.get(source.hostId);
-    const tree = filterWorkspaceTreeForMember(hb?.workspaceTree || [], member, node);
     if (project) {
-      return matchingProjectWorkspaces({ workspaceTree: tree }, run.projectRepo).some((ws) => route
-        ? ws.workspaceId === route.workspaceId && hashSourceValue(ws.path.trim()) === route.pathHash
-        : !run.workspaceId || ws.workspaceId === run.workspaceId);
+      if (!canAccessAvailableHost(member, source.hostId, node, hb)) return false;
+      const tree = Array.isArray(hb?.workspaceTree) ? hb.workspaceTree : [];
+      const matching = matchingProjectWorkspaces({ workspaceTree: tree }, run.projectRepo);
+      if (!route) return matching.some((ws) => (!run.workspaceId || ws.workspaceId === run.workspaceId)
+        && !isHiddenProjectAskWorkspace(node, member, ws.workspaceId));
+      if (!route.workspaceId || route.projectRepo !== run.projectRepo
+        || isHiddenProjectAskWorkspace(node, member, route.workspaceId)) return false;
+      const pinned = tree.filter((ws) => ws?.workspaceId === route.workspaceId);
+      if (pinned.length) return pinned.length === 1 && matching.includes(pinned[0])
+        && matchesAskWorkspacePathHash(pinned[0].path, route.pathHash);
+      // Only a settled read may rely on the saved route, and only while the node remains registered.
+      return Boolean(!onlyHostId && run.completedAt && node && /^[a-f0-9]{64}$/.test(route.pathHash));
     }
     if (!route) return true;
+    const tree = filterWorkspaceTreeForMember(hb?.workspaceTree || [], member, node);
     const { workspace } = resolveAskTargetWorkspace({ workspaceTree: tree }, route);
-    return Boolean(workspace && hashSourceValue(workspace.path.trim()) === route.pathHash);
+    return Boolean(workspace && matchesAskWorkspacePathHash(workspace.path, route.pathHash));
   });
 }
 
@@ -1971,20 +2019,24 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
   } catch {
     return { status: 400, jsonBody: { error: 'Invalid JSON body.', code: 'INVALID_BODY' } };
   }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { status: 400, jsonBody: { error: 'Invalid JSON body.', code: 'INVALID_BODY' } };
+  }
 
   const store = getStore();
   const auth = await resolveSuperMasterCaller(request, store, {
     body, requireSourceMessage: true, allowVerifier: true, allowProjectCoordinator: true,
   });
   if (!auth.ok) {
-    return { status: auth.status, jsonBody: { error: auth.error, code: auth.code } };
+    return { status: auth.status, jsonBody: callerErrorBody(auth) };
   }
 
-  const projectRepo = typeof body?.projectRepo === 'string' ? body.projectRepo : body?.projectRepo?.repo;
+  const projectRepo = auth.project && body?.projectRepo === undefined ? auth.project.primaryRepo
+    : typeof body?.projectRepo === 'string' ? body.projectRepo : body?.projectRepo?.repo;
   const canonicalRepo = auth.project ? normalizeProjectRepo(projectRepo) : normalizeRepo(projectRepo);
-  if (auth.project && (!projectRepos(auth.project).includes(canonicalRepo)
-    || body.requireLocalWorkspace === false || String(body.requiredMcp || '').trim())) {
-    return projectScopeDenied();
+  if (auth.project && !projectRepos(auth.project).includes(canonicalRepo)) return projectScopeDenied('repo_out_of_scope');
+  if (auth.project && (body.requireLocalWorkspace === false || String(body.requiredMcp || '').trim())) {
+    return projectScopeDenied('unsupported_ask_option');
   }
   if (typeof projectRepo === 'string' && (REPO_CONTROL.test(projectRepo) || (!canonicalRepo && projectRepo.includes('/')))) {
     return { status: 400, jsonBody: { code: 'INVALID_PROJECT_REPO', error: '请使用仓库名、owner/repo 或完整 GitHub 仓库地址。' } };
@@ -2012,22 +2064,23 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
   const nowIso = new Date(now).toISOString();
   const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
   if (waitMode && !canMemberAccessSession(member, smSession, nodeMap.get(smSession.hostId), nodeMap)) {
-    return auth.project ? projectScopeDenied() : { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
+    return { status: 403, jsonBody: auth.project ? PROJECT_COORDINATOR_SCOPE_DENIED : { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
   }
   const projectWorkspaces = new Map();
   if (auth.project) {
-    if (body.targets.length !== validated.targets.length || body.targets.some((id) => !validated.targets.includes(id))) {
-      return projectScopeDenied();
+    if (body.targets.some((id) => typeof id !== 'string' || !validated.targets.includes(id.trim()))) {
+      return projectScopeDenied('target_workspace_not_matched');
     }
     for (const hostId of validated.targets) {
       const hb = hbMap.get(hostId), node = nodeMap.get(hostId);
-      if (!canAccessAvailableHost(member, hostId, node, hb) || !(Date.parse(hb?.lastSeenAt) >= now - ONLINE_TTL_MS)) {
-        return projectScopeDenied();
+      if (!canAccessAvailableHost(member, hostId, node, hb)) {
+        return projectScopeDenied('target_workspace_not_matched');
       }
       const tree = filterWorkspaceTreeForMember(hb?.workspaceTree || [], member, node);
       const matches = matchingProjectWorkspaces({ workspaceTree: tree }, canonicalRepo)
-        .filter((ws) => !validated.workspaceId || ws.workspaceId === validated.workspaceId);
-      if (!matches.length) return projectScopeDenied();
+        .filter((ws) => (!validated.workspaceId || ws.workspaceId === validated.workspaceId)
+          && !isHiddenProjectAskWorkspace(node, member, ws.workspaceId));
+      if (!matches.length) return projectScopeDenied('target_workspace_not_matched');
       if (matches.length !== 1) return { status: 409, jsonBody: {
         code: 'ASK_WORKSPACE_AMBIGUOUS', error: 'Specify one matching workspaceId for each target.',
       } };
@@ -2220,6 +2273,11 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
       payload, { sessionId: smSession.sessionId, hostId: target.hostId },
     )];
   }));
+  const routeTargets = auth.project
+    ? [...projectWorkspaces].map(([hostId, ws]) => ({
+      hostId, workspaceId: ws.workspaceId, workspacePath: ws.path, projectRepo: canonicalRepo,
+    }))
+    : toDispatch.filter((target) => target.workspaceId);
   const sourceAttempts = toDispatch.flatMap((target) => target.attempt ? [target.attempt] : []);
 
   const record = {
@@ -2243,9 +2301,9 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
     completedAt: toDispatch.length > 0 ? '' : nowIso,
     deadlineAt,
     ...(waitMode ? { askWaitMode: waitMode, askStartedAt: startedAt, askRequestKey: requestKey, answerReceiptTelemetry: true,
-      sourceRoutes: toDispatch.filter((target) => target.workspaceId).map((target) => ({
+      sourceRoutes: routeTargets.map((target) => ({
         hostId: target.hostId, workspaceId: target.workspaceId, projectRepo: target.projectRepo,
-        pathHash: hashSourceValue(target.workspacePath),
+        pathHash: hashSourceValue(canonicalAskWorkspacePath(target.workspacePath)),
       })) } : {}),
     ...(validated.async ? {
       async: true,
@@ -2266,7 +2324,8 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
     if (reserved.existing) {
       if (reserved.existing.askRequestKey !== requestKey
         || !await canReadBoundedRun(store, reserved.existing, member)) {
-        return auth.project ? projectScopeDenied() : { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: '无权回查原批次。' } };
+        return auth.project ? projectReceiptDenied(auth.project)
+          : { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: '无权回查原批次。' } };
       }
       const existing = settleSuperMasterRun(reserved.existing);
       return { status: 200, headers: { 'Cache-Control': 'no-store' },
@@ -2313,11 +2372,11 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
       }));
     const pending = latest.status === 'running';
     if (waitMode && !await canReadBoundedRun(store, latest, findMemberById(latest.memberId))) {
-      return auth.project ? projectScopeDenied() : { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
+      return projectReceiptDenied(auth.project);
     }
     const warnings = pending ? [] : await publishSuperMasterRun(store, latest, { context });
     if (warnings.includes('receipt_scope_changed')) {
-      return auth.project ? projectScopeDenied() : { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
+      return projectReceiptDenied(auth.project);
     }
     return {
       status: 200,
@@ -2485,7 +2544,7 @@ async function handleSuperMasterRunReply(request) {
       (latest, attempt) => authorizeSourceClaim(store, latest, attempt));
   }
   if (['ask.received', 'ask.started'].includes(body.kind)) {
-    if (!await canReadBoundedRun(store, run, findMemberById(run.memberId), hostId)) {
+    if (!await canReadBoundedRun(store, run, findMemberById(run.memberId), { onlyHostId: hostId })) {
       return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
     }
     return recordUnboundAskStage(store, runId, hostId, body.kind);
@@ -2494,7 +2553,7 @@ async function handleSuperMasterRunReply(request) {
     if (!run.askWaitMode || run.answerReceiptTelemetry !== true) {
       return { status: 409, jsonBody: { code: 'ANSWER_RECEIPT_CONFLICT', error: 'This run does not accept answer observations.' } };
     }
-    if (!await canReadBoundedRun(store, run, findMemberById(run.memberId), hostId)) {
+    if (!await canReadBoundedRun(store, run, findMemberById(run.memberId), { onlyHostId: hostId })) {
       return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
     }
     return recordAnswerReceipt(store, run, hostId, body);
@@ -2507,7 +2566,7 @@ async function handleSuperMasterRunReply(request) {
   }
   if (run.askWaitMode) {
     const member = findMemberById(run.memberId);
-    if (!await canReadBoundedRun(store, run, member, hostId)) {
+    if (!await canReadBoundedRun(store, run, member, { onlyHostId: hostId })) {
       return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
     }
   }
@@ -2619,8 +2678,7 @@ async function handleSuperMasterRunGet(request) {
 
   const run = await store.getSuperMasterRun(runId);
   if (projectCaller) {
-    if (!run?.askWaitMode || run.superMasterSessionId !== projectCaller.session.sessionId
-      || !projectRepos(projectCaller.project).includes(run.projectRepo)) return projectScopeDenied();
+    if (!run?.askWaitMode) return projectReceiptDenied(projectCaller.project);
     member = projectCaller.member;
   } else if (!run) return { status: 404, jsonBody: { error: 'Run not found' } };
   const scope = url.searchParams.get('superMasterSessionId');
@@ -2636,11 +2694,11 @@ async function handleSuperMasterRunGet(request) {
     member = caller.member;
   }
   if (run.memberId !== member.memberId && (scope !== null || run.askWaitMode || member.role !== 'owner')) {
-    return { status: 403, jsonBody: { error: 'Forbidden' } };
+    return projectCaller ? projectReceiptDenied(projectCaller.project) : { status: 403, jsonBody: { error: 'Forbidden' } };
   }
   if (run.askWaitMode) {
-    if (!await canReadBoundedRun(store, run, member)) {
-      return projectCaller ? projectScopeDenied() : { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
+    if (!await canReadBoundedRun(store, run, member, { callerProject: projectCaller?.project })) {
+      return projectReceiptDenied(projectCaller?.project);
     }
   } else if (scope !== null) {
     const [session, ...checked] = await Promise.all([
@@ -2649,7 +2707,7 @@ async function handleSuperMasterRunGet(request) {
         .map(async (r) => canMemberAccessAgentNode(member, r.hostId, await store.getAgentNode(r.hostId))),
     ]);
     if (!session?.isSuperMaster || checked.includes(false)) {
-      return projectCaller ? projectScopeDenied() : { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
+      return projectReceiptDenied(projectCaller?.project);
     }
   }
   const settled = settleSuperMasterRun(run);
@@ -2662,7 +2720,7 @@ async function handleSuperMasterRunGet(request) {
     ? await publishSuperMasterRun(store, latest, { onlyIfCardMissing: Boolean(run.askWaitMode) })
     : [];
   if (warnings.includes('receipt_scope_changed')) {
-    return { status: 403, jsonBody: { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
+    return projectReceiptDenied(projectCaller?.project);
   }
   return {
     status: 200,
