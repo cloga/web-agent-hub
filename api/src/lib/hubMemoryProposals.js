@@ -5,6 +5,8 @@ const { ROLES } = require('./protocol');
 const {
   MEMORY_ID, buildMemoryWrite, checkMemoryWriteLimits, hasSensitiveMemoryContent, memoryError, memoryScope,
   memoryStatus, memoryVersion, normalizeScope, projectRepoScopes, reviseMemory, validateInput,
+  activeReaddGuards, deactivatedMemoryGuards, memoryKind, memorySubjectKey, normalizeMemorySubject, readdGuard,
+  readdGuardError, readdGuardId,
 } = require('./hubMemory');
 const { evidenceKey, hash, validId, verifyDreamingEvidence } = require('./hubMemoryDreamingEvidence');
 
@@ -71,18 +73,24 @@ function parseCandidates(content) {
   return parsed.candidates;
 }
 
-const subject = (title) => title.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
-const kind = ({ memoryKind, category }) => memoryKind || ({ routing_rule: 'rule', cluster_lesson: 'decision' }[category] || category);
 const pending = (row, nowMs) => row.status === 'pending' && nowMs < Date.parse(row.reviewBy);
 const versions = (ids, items) => ids.map((id) => memoryVersion(items.find((item) => item.id === id)));
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
-function planCandidate(items, candidate, scope, proposalId, nowMs) {
+function planCandidate(items, guards, candidate, scope, proposalId, nowMs) {
   const { op, targetMemoryId, draft } = candidate;
   if (draft && normalizeScope(draft.scope) !== scope) throw unavailable();
   const sameScope = items.filter((item) => memoryScope(item) === scope && memoryStatus(item, nowMs) === 'active');
-  const matches = draft ? sameScope.filter((item) => kind(item) === kind(draft) && subject(item.title) === subject(draft.title)) : [];
+  const subjectKey = draft && memorySubjectKey(draft);
+  const matches = draft ? sameScope.filter((item) => memorySubjectKey(item) === subjectKey) : [];
   const target = targetMemoryId ? sameScope.find((item) => item.id === targetMemoryId) : matches[0];
+  const guarded = draft && guards.has(readdGuardId(subjectKey));
+  if (guarded) {
+    const archivedTarget = !target && targetMemoryId && items.find((item) => item.id === targetMemoryId
+      && memoryScope(item) === scope && memoryStatus(item, nowMs) !== 'invalid');
+    if (op === 'add' || (archivedTarget && memorySubjectKey(archivedTarget) === subjectKey)
+      || (target && memorySubjectKey(target) !== subjectKey)) throw readdGuardError();
+  }
   if (targetMemoryId && !target) throw stale();
   if (target?.pinned) throw conflict('DREAMING_PINNED', 'Dreaming cannot change a pinned memory.');
   if (matches.length > 1 || (targetMemoryId && matches.some((item) => item !== target))) {
@@ -90,12 +98,13 @@ function planCandidate(items, candidate, scope, proposalId, nowMs) {
   }
   const contentChanged = target && draft && target.content.normalize('NFC').trim() !== draft.content.normalize('NFC').trim();
   if (target && draft) {
-    if (kind(target) !== kind(draft)) throw stale();
-    if (!contentChanged && subject(target.title) === subject(draft.title) && draft.category === target.category
+    if (memoryKind(target) !== memoryKind(draft)) throw stale();
+    if (!contentChanged && normalizeMemorySubject(target.title) === normalizeMemorySubject(draft.title) && draft.category === target.category
       && (!draft.tags || equal(draft.tags, target.tags || []))
       && (!Object.hasOwn(draft, 'expiresAt') || target.memoryKind === 'fact' || draft.expiresAt === (target.expiresAt || null))) return null;
   }
   const replace = target && draft && target.memoryKind === 'fact' && draft.memoryKind === 'fact' && contentChanged;
+  if (replace && guarded) throw readdGuardError();
   if (op === 'add' && target && !replace) throw conflict('DREAMING_AMBIGUOUS', 'This subject already has an active memory.');
   const mode = replace ? 'replace' : op;
   const input = { ...draft, scope, source: 'dreaming' };
@@ -115,7 +124,7 @@ function planCandidate(items, candidate, scope, proposalId, nowMs) {
 }
 
 const receiptResult = (status, counts = {}) => ({
-  status, queued: 0, rejected: 0, noOp: 0, saturated: 0, ...counts,
+  status, queued: 0, rejected: 0, noOp: 0, saturated: 0, suppressed: 0, ...counts,
 });
 
 async function queueDreamingProposals(store, member, run, content, nowMs, isCurrent) {
@@ -127,6 +136,7 @@ async function queueDreamingProposals(store, member, run, content, nowMs, isCurr
     const result = receiptResult(candidates ? 'processed' : 'invalid_receipt');
     const writes = [];
     const known = new Set(proposals.map(({ id }) => id));
+    const guards = activeReaddGuards(proposals, nowMs);
     const remaining = MAX_PENDING - proposals.filter((row) => pending(row, nowMs)).length;
     const resolved = new Map();
     for (const candidate of candidates || []) {
@@ -138,14 +148,15 @@ async function queueDreamingProposals(store, member, run, content, nowMs, isCurr
       if (!resolved.has(key)) resolved.set(key, await verifyDreamingEvidence(store, member, evidenceRef, fingerprint, nowMs));
       const scope = resolved.get(key);
       if (!scope || scope !== run.scope) { result.rejected++; continue; }
-      const id = `dream_${hash([run.runId, op, targetMemoryId ?? [scope, kind(draft), subject(draft.title)], key])}`;
+      const id = `dream_${hash([run.runId, op, targetMemoryId ?? JSON.parse(memorySubjectKey(draft)), key])}`;
       if (known.has(id)) { result.noOp++; continue; }
       known.add(id);
       let plan;
-      try { plan = planCandidate(items, candidate, scope, id, nowMs); }
+      try { plan = planCandidate(items, guards, candidate, scope, id, nowMs); }
       catch (error) {
         if (![400, 403, 409].includes(error.status)) throw error;
-        result.rejected++;
+        if (error.code === 'DREAMING_READD_GUARDED') result.suppressed++;
+        else result.rejected++;
         continue;
       }
       if (!plan) { result.noOp++; continue; }
@@ -208,7 +219,7 @@ async function reviewDreamingProposal(store, member, id, action, revision, at) {
     if (action === 'apply') {
       if (!equal(beforeVersions, row.before.map(memoryVersion))) throw stale();
       if (await verifyDreamingEvidence(store, member, row.evidenceRef, row.fingerprint, nowMs) !== row.scope) throw unavailable();
-      const plan = planCandidate(items, row, row.scope, id, nowMs);
+      const plan = planCandidate(items, activeReaddGuards(proposals, nowMs), row, row.scope, id, nowMs);
       if (!plan || plan.mode !== row.mode || !equal(plan.writes.map((item) => item.id), ids)) throw stale();
       writes = plan.writes;
       revised.status = 'applied';
@@ -231,7 +242,12 @@ async function reviewDreamingProposal(store, member, id, action, revision, at) {
       const projectScopes = (await store.listProjects(member.memberId)).filter((project) => !project.archived).map(projectRepoScopes);
       checkMemoryWriteLimits(items, writes, row.scope, projectScopes, nowMs);
     }
-    return { items: writes, proposals: [revised], result: publicProposal(revised) };
+    const markers = deactivatedMemoryGuards(items, writes, nowMs);
+    if (action !== 'apply') {
+      const marker = readdGuard(row.after[0], nowMs);
+      markers.set(marker.id, marker);
+    }
+    return { items: writes, proposals: [revised, ...markers.values()], result: publicProposal(revised) };
   });
 }
 
