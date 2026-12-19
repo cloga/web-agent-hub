@@ -655,7 +655,7 @@ function evaluateSuperMasterActionPolicy(policy, actionKey, { explicitApproval =
 }
 
 function cleanAcceptanceCriterion(item) {
-  return String(item || '').replace(/^\s*[-*•\d.)]+\s*/, '').trim();
+  return String(item || '').trim().replace(/^(?:(?:[-*•]|\d+[.)])(?:\s+|$))+/, '');
 }
 
 function validateAcceptanceCriteriaInput(raw) {

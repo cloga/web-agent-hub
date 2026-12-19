@@ -159,7 +159,7 @@ test('createWorkOrder and appendWorkOrder preserve >6000-char payloads and >240-
   const pendingTurns = await store.listPendingTurns('node-ok');
   const mainTurn = pendingTurns.find((item) => item.envelope?.payload?.workOrderId === wo.workOrderId);
   assert.ok(mainTurn, 'main work-order turn must be durably enqueued');
-  assert.ok(mainTurn.envelope.payload.prompt.includes(tailSentinel));
+  assert.ok(mainTurn.envelope.payload.prompt.includes(prompt12k));
   assert.ok(mainTurn.envelope.payload.prompt.includes(criteria15[14]));
 
   // 2. >6000-char append content (12,000 chars) + exact 32,000-char append ceiling
@@ -178,7 +178,7 @@ test('createWorkOrder and appendWorkOrder preserve >6000-char payloads and >240-
   const pendingAfterAppend = await store.listPendingTurns('node-ok');
   const appendTurn = pendingAfterAppend.find((item) => item.envelope?.payload?.workOrderAppendId === appended.jsonBody.append.appendId);
   assert.ok(appendTurn, 'append turn must be durably enqueued');
-  assert.ok(appendTurn.envelope.payload.prompt.includes(appendTail));
+  assert.ok(appendTurn.envelope.payload.prompt.includes(append12k));
 
   // Verify get_task_status (GET /work-orders/:id) -> verifier objective / pendingAppendEvidence end-to-end fidelity
   const fetchedStatus = await handleGetWorkOrder(makeReq({
@@ -206,7 +206,7 @@ test('createWorkOrder and appendWorkOrder preserve >6000-char payloads and >240-
   const exactPromptTail = 'EXACT_32K_END';
   const exactPrompt = `${'X'.repeat(MAX_WORK_ORDER_PROMPT_CHARS - exactPromptTail.length)}${exactPromptTail}`;
   const exactCriteria = Array.from({ length: MAX_ACCEPTANCE_CRITERIA }, (_, i) => {
-    const prefix = `DoD#${i + 1}:`;
+    const prefix = i === 0 ? '2026 release: ' : `DoD#${i + 1}:`;
     return `${prefix}${'Z'.repeat(MAX_ACCEPTANCE_CRITERION_CHARS - prefix.length)}`;
   });
   const atCeiling = await handleCreateWorkOrder(makeReq({
@@ -217,13 +217,16 @@ test('createWorkOrder and appendWorkOrder preserve >6000-char payloads and >240-
       title: 'Exact Ceiling Test',
       prompt: exactPrompt,
       // Include a blank item and a duplicate to confirm dedup consistency with normalizeAcceptanceCriteria.
-      acceptanceCriteria: [...exactCriteria, '', exactCriteria[0]],
+      acceptanceCriteria: [`1. ${exactCriteria[0]}`, ...exactCriteria, ''],
     },
   }));
   assert.equal(atCeiling.status, 201, JSON.stringify(atCeiling.jsonBody));
   assert.equal(atCeiling.jsonBody.workOrder.prompt.length, MAX_WORK_ORDER_PROMPT_CHARS);
-  assert.equal(atCeiling.jsonBody.workOrder.acceptanceCriteria.length, MAX_ACCEPTANCE_CRITERIA);
-  assert.equal(atCeiling.jsonBody.workOrder.acceptanceCriteria[19].length, MAX_ACCEPTANCE_CRITERION_CHARS);
+  assert.deepEqual(atCeiling.jsonBody.workOrder.acceptanceCriteria, exactCriteria);
+  const exactTurn = (await store.listPendingTurns('node-ok'))
+    .find((item) => item.envelope.payload.workOrderId === atCeiling.jsonBody.workOrder.workOrderId);
+  assert.ok(exactTurn.envelope.payload.prompt.includes(exactPrompt));
+  assert.ok(exactCriteria.every((criterion) => exactTurn.envelope.payload.prompt.includes(criterion)));
 
   const exactAppend = 'Y'.repeat(MAX_WORK_ORDER_APPEND_CHARS);
   const appendAtCeiling = await handleAppendWorkOrder(makeReq({
@@ -232,7 +235,10 @@ test('createWorkOrder and appendWorkOrder preserve >6000-char payloads and >240-
     body: { content: exactAppend },
   }));
   assert.ok([200, 201, 202].includes(appendAtCeiling.status), JSON.stringify(appendAtCeiling.jsonBody));
-  assert.equal(appendAtCeiling.jsonBody.append.content.length, MAX_WORK_ORDER_APPEND_CHARS);
+  assert.equal(appendAtCeiling.jsonBody.append.content, exactAppend);
+  const exactAppendTurn = (await store.listPendingTurns('node-ok'))
+    .find((item) => item.envelope.payload.workOrderAppendId === appendAtCeiling.jsonBody.append.appendId);
+  assert.ok(exactAppendTurn.envelope.payload.prompt.includes(exactAppend));
 });
 
 test('createWorkOrder and appendWorkOrder explicitly reject oversize inputs with structured 400 and never silently slice', async (t) => {
@@ -272,20 +278,21 @@ test('createWorkOrder and appendWorkOrder explicitly reject oversize inputs with
   assert.equal((await store.listWorkOrders(roomId, 20)).length, 0);
 
   // 3. acceptanceCriteria item > 1,000 chars -> 400 ACCEPTANCE_CRITERION_TOO_LONG with exact index
+  const longCriterion = `2026 ${'L'.repeat(MAX_ACCEPTANCE_CRITERION_CHARS - 4)}`;
   const tooLongCriterion = await handleCreateWorkOrder(makeReq({
     headers: { cookie: ownerCookie },
     params: { sessionId: roomId },
     body: {
       targetHostId: 'node-ok',
       prompt: 'Valid prompt',
-      acceptanceCriteria: ['Short 1', 'Short 2', 'L'.repeat(MAX_ACCEPTANCE_CRITERION_CHARS + 5)],
+      acceptanceCriteria: ['Short 1', 'Short 2', longCriterion],
     },
   }));
   assert.equal(tooLongCriterion.status, 400);
   assert.equal(tooLongCriterion.jsonBody.code, 'ACCEPTANCE_CRITERION_TOO_LONG');
   assert.equal(tooLongCriterion.jsonBody.field, 'acceptanceCriteria');
   assert.equal(tooLongCriterion.jsonBody.index, 2);
-  assert.equal(tooLongCriterion.jsonBody.actualLength, MAX_ACCEPTANCE_CRITERION_CHARS + 5);
+  assert.equal(tooLongCriterion.jsonBody.actualLength, longCriterion.length);
   assert.equal(tooLongCriterion.jsonBody.maxLength, MAX_ACCEPTANCE_CRITERION_CHARS);
   assert.equal((await store.listWorkOrders(roomId, 20)).length, 0);
 
@@ -307,20 +314,23 @@ test('createWorkOrder and appendWorkOrder explicitly reject oversize inputs with
   assert.equal(autoOver.jsonBody.actualLength, MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS + 1);
   assert.equal(autoOver.jsonBody.maxLength, MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS);
 
-  const auto40kTail = 'AUTO_40K_TAIL';
-  const auto40k = `${'C'.repeat(40000 - auto40kTail.length)}${auto40kTail}`;
+  const autoTail = 'AUTO_64K_TAIL';
+  const autoPrompt = `${'C'.repeat(MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS - autoTail.length)}${autoTail}`;
   const autoOk = await dispatchAutomaticWorkOrder({
     store,
     ownerSession: roomSession,
     member: autoMember,
     body: {
       targetHostId: 'node-ok',
-      prompt: auto40k,
-      acceptanceCriteria: ['Preserve full 40K continuation prompt'],
+      prompt: autoPrompt,
+      acceptanceCriteria: ['Preserve full 64K continuation prompt'],
     },
   });
   assert.equal(autoOk.status, 201, JSON.stringify(autoOk.jsonBody));
-  assert.equal(autoOk.jsonBody.workOrder.prompt, auto40k);
+  assert.equal(autoOk.jsonBody.workOrder.prompt, autoPrompt);
+  const autoTurn = (await store.listPendingTurns('node-ok'))
+    .find((item) => item.envelope.payload.workOrderId === autoOk.jsonBody.workOrder.workOrderId);
+  assert.ok(autoTurn.envelope.payload.prompt.includes(autoPrompt));
 
   // 5. appendWorkOrder > 32,000 chars -> 400 CONTENT_TOO_LONG, appends remain untouched
   const woId = autoOk.jsonBody.workOrder.workOrderId;

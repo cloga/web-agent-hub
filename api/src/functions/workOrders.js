@@ -56,7 +56,6 @@ const {
 const {
   evaluateStrictDelegationGate,
   validateAcceptanceCriteriaInput,
-  normalizeAcceptanceCriteria,
   readWorkOrderContinuation,
   loadBoundedPivotRoot,
   isWorkOrderTimeout,
@@ -1798,7 +1797,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     const { ok: _ok, status, ...details } = criteriaCheck;
     return { status, jsonBody: details };
   }
-  const acceptanceCriteria = normalizeAcceptanceCriteria(criteriaCheck.items);
+  const acceptanceCriteria = criteriaCheck.items;
   let deliveryContract;
   try {
     deliveryContract = dispatchDeliveryContract(acceptanceCriteria);
