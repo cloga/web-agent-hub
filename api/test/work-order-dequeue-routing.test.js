@@ -26,6 +26,40 @@ const inputs = {
   mergeHost: (_, heartbeat) => heartbeat,
 };
 
+test('base drift filters an eligible preferred host before dispatch and does not spend failure budgets', () => {
+  const reason = 'workspace_base_drift_exceeded';
+  const controlPlane = { toolchains: { node: '22.1', git: '2.47' } };
+  const stale = host({ controlPlane, workspaceTree: [workspace('stale', { ...ready, behindBase: 21, baseBranch: 'main' })] });
+  const fresh = host({ controlPlane, workspaceTree: [workspace('fresh', { ...ready, behindBase: 20 })] });
+  const hostMap = new Map([['stale', stale], ['fresh', fresh]]);
+  const options = { ...inputs, hostMap, preferredHostId: 'stale' };
+  const metadata = { consumeRetryBudget: false, tripCircuitBreaker: false, behindBase: 21, threshold: 20, baseBranch: 'main' };
+  assert.deepEqual(evaluateDequeueHostCandidate('stale', options), { candidate: null, reason, temporary: true, metadata });
+  assert.equal(selectDequeueHost(options).chosen.hostId, 'fresh');
+  assert.equal(selectDequeueHost({ ...options, maxBaseDriftCommits: 21 }).chosen.hostId, 'stale');
+  assert.equal(selectDequeueHost({ ...options, allowStaleBase: true }).chosen.hostId, 'stale');
+  assert.deepEqual(selectDequeueHost({ ...options, candidateHostIds: ['stale'] }).baseDriftRejection, { reason, metadata });
+  assert.deepEqual(selectDequeueHost({ ...options, candidateHostIds: ['stale'] }).capacityBlockers, [reason]);
+});
+
+test('unknown drift fails open and only visible, otherwise eligible workspaces produce a drift rejection', () => {
+  for (const behindBase of [undefined, null, '21', 0, -1, 21.5, Infinity]) {
+    const ws = workspace('legacy', { behindBase });
+    assert.equal(selectWorkspaceForDequeueHost([ws], repo, { maxBaseDriftCommits: 0 }).workspace, ws);
+  }
+  const tree = [
+    workspace('managed:stale', { ...ready, behindBase: 42 }),
+    workspace('fresh', { ...ready, behindBase: 1 }),
+  ];
+  assert.equal(selectWorkspaceForDequeueHost(tree, repo, { isWriteTask: true }).workspace.workspaceId, 'fresh');
+  assert.equal(selectWorkspaceForDequeueHost(tree, repo, {
+    preferredWorkspaceId: 'managed:stale',
+  }).reason, 'workspace_base_drift_exceeded');
+  assert.equal(selectWorkspaceForDequeueHost(tree, repo, {
+    hiddenWorkspaceIds: ['managed:stale', 'fresh'],
+  }).reason, 'workspace_not_found');
+});
+
 test('readonly fallback excludes signed-out nodes and requires requested tools but not GitHub or push readiness', () => {
   const noPush = { pushHealth: 'blocked', canGitPush: false, canCreatePr: false };
   const hostMap = new Map([

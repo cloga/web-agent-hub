@@ -5,7 +5,7 @@ const { sanitizeId, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { sanitizeAzureAuth } = require('./azureAuth');
 const { sanitizeGithubAuth } = require('./githubAuth');
 const { sanitizeCopilotQuota } = require('./copilotQuota');
-const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
+const { HOST_ONLINE_TTL_MS, workspaceBaseDrift } = require('./hostCapacity');
 const { hasBlockedHumanDecision } = require('./humanBoundaryGate');
 const anomalyInbox = require('./anomalyInbox');
 const { askElapsed, TERMINAL_WINDOW_MS } = require('./superMasterSourceAttempt');
@@ -648,6 +648,19 @@ function trimGithubEventsToHostBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS)
 }
 
 function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
+  if (Object.hasOwn(record, 'workspaceBaseDriftSamples')) {
+    const { workspaceBaseDriftSamples, ...baseRecord } = record;
+    record = baseRecord;
+    if (Array.isArray(workspaceBaseDriftSamples) && Array.isArray(record.workspaceTree)) {
+      const workspaceTree = record.workspaceTree.map((ws, index) => {
+        const sample = workspaceBaseDriftSamples[index];
+        const drift = sample?.workspaceId === ws?.workspaceId && workspaceBaseDrift(sample?.drift);
+        return ws?.git && drift ? { ...ws, git: { ...ws.git, ...drift } } : ws;
+      });
+      const enriched = { ...record, workspaceTree };
+      if (JSON.stringify(enriched).length <= maxChars) record = enriched;
+    }
+  }
   normalizeHostCopilotQuota(record);
   if (record.controlPlane && Object.hasOwn(record.controlPlane, 'probes')) {
     const { probes: raw, ...controlPlane } = record.controlPlane;

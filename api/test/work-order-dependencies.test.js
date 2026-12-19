@@ -1233,6 +1233,38 @@ test('dependency edits during asynchronous dequeue invalidate both pre-lease and
   }
 });
 
+test('all-drift dequeue stays queued without a lease, retry, circuit break, or pending turn', async (t) => {
+  const { store, smSession } = await createDependencyFixture(t);
+  const roomId = smSession.sessionId;
+  const workOrderId = 'wo_drift';
+  const projectRepo = { repo: 'example/project' };
+  const writeHost = (behindBase) => store.upsertHost({ hostId: 'worker-a',
+    workspaceTree: [{ workspaceId: 'repo', path: '/workspace/project', git: { ...projectRepo, behindBase } }],
+  });
+  await writeHost(12);
+  await store.createWorkOrder(roomId, {
+    workOrderId, status: 'queued_blocked', createdBy: { memberId: 'owner' }, batchAttempt: 1, summaryAttempt: 0,
+    configSnapshot: { maxBaseDriftCommits: 10 },
+    queuedDispatchSpec: { targetHostId: 'worker-a', projectRepo },
+  });
+  const promote = () => sessions.promoteQueuedBlockedWorkOrder(store, roomId, workOrderId);
+  for (let i = 0; i < 2; i++) {
+    const wait = await promote();
+    assert.equal(wait.state, 'workspace_base_drift_exceeded');
+    assert.equal(wait.metadata.consumeRetryBudget, false);
+    assert.equal(wait.metadata.tripCircuitBreaker, false);
+    const held = await store.getWorkOrder(roomId, workOrderId);
+    assert.equal(held.status, 'queued_blocked');
+    assert.equal(held.batchAttempt, 1);
+    assert.equal(held.summaryAttempt, 0);
+    assert.ok(!held.dequeueLease);
+    assert.equal((await store.listPendingTurns('worker-a')).length, 0);
+  }
+  await writeHost(10);
+  assert.equal((await promote()).hostId, 'worker-a');
+  assert.equal((await store.listPendingTurns('worker-a')).length, 1);
+});
+
 test('Group dequeue waits rather than using a hidden, forbidden, or out-of-room route and retries on recovery', async (t) => {
   const { store } = await createDependencyFixture(t);
   const previousMembers = process.env.HUB_MEMBERS_JSON;

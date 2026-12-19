@@ -210,7 +210,7 @@ for (const [kind, build] of promptBuilders) {
     });
     assert.match(prompt, /<delivery_baseline>/);
     assert.match(prompt, /基于最新 origin\/main 在同仓隔离 worktree 开发/);
-    assert.match(prompt, /不改主工作区或全局 `\.gitconfig`/);
+    assert.match(prompt, /<permission_boundary>[\s\S]*保持锁定主工作区文件与分支不变[\s\S]*修改全局 `\.gitconfig`[\s\S]*<\/permission_boundary>/);
     assert.match(prompt, /git fetch origin && git rebase origin\/main/);
     assert.match(prompt, /npm run verify:fast/);
     assert.doesNotMatch(prompt, /node scripts\/verify-ci-local\.mjs/);
@@ -249,7 +249,7 @@ for (const [kind, build] of promptBuilders) {
     }
     assert.match(prompt, /回复首行标注 `\[WORK_ORDER_BLOCKED\]`/);
     assert.match(prompt, /① 已核查的事实与根因/);
-    assert.match(prompt, /② 已尝试的自愈及为何无法在本机授权范围内解决/);
+    assert.match(prompt, /② 已尝试的自愈、为何不能在授权内解决/);
     assert.match(prompt, /③ 最小解除条件\/可选方案/);
     assert.match(prompt, /不得绕过权限或以“已完成”口吻结束/);
   });

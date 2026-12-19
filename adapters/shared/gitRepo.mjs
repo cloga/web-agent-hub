@@ -364,6 +364,32 @@ async function runGitInspection(execFileSyncImpl, dirPath, args, timeoutMs, { tr
   return trim ? output.trim() : output;
 }
 
+async function inspectLocalBaseDrift(execFileSyncImpl, dirPath, timeoutMs, env) {
+  const deadline = performance.now() + Math.min(timeoutMs, 2000);
+  const read = (args) => {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) return Promise.resolve('');
+    return runGitInspection(execFileSyncImpl, dirPath, ['--no-lazy-fetch', ...args], remaining,
+      { env: { ...env, GIT_ALLOW_PROTOCOL: '' } });
+  };
+  try {
+    const [ref, shallow] = await Promise.all([
+      read(['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']),
+      read(['rev-parse', '--is-shallow-repository']),
+    ]);
+    const baseBranch = /^refs\/remotes\/origin\/([A-Za-z0-9._/-]{1,120})$/.exec(ref)?.[1];
+    if (!baseBranch || baseBranch === 'HEAD' || baseBranch.includes('..') || shallow !== 'false') return {};
+    const count = await read(['rev-list', '--count', `HEAD..${ref}`, '--']);
+    const behindBase = Number(count);
+    if (/^\d+$/.test(count) && Number.isSafeInteger(behindBase)) {
+      return { behindBase, baseBranch, baseDriftCheckedAt: new Date().toISOString() };
+    }
+  } catch {
+    // Absent local refs, unsupported Git, and timeouts are unknown, not zero drift.
+  }
+  return {};
+}
+
 export async function resolveGitSshClient({ env, readGit, platform = process.platform }) {
   const envValue = (name) => env[Object.keys(env).find((key) => platform === 'win32'
     ? key.toUpperCase() === name : key === name)];
@@ -590,6 +616,7 @@ export async function inspectGitWorkspace(dirPath, {
         .then((out) => out.length > 0)
         .catch(() => false),
       detectProxyInsteadOf(execFileSyncImpl, resolved, timeoutMs),
+      inspectLocalBaseDrift(execFileSyncImpl, resolved, timeoutMs, env),
     ]);
     const [remoteUrl, state] = await Promise.all([remotePromise, statePromise]);
 
@@ -615,7 +642,7 @@ export async function inspectGitWorkspace(dirPath, {
       return storeCache({ ...(repo ? { repo } : {}), ...(remoteHost ? { remoteHost } : {}) });
     }
 
-    const [fullBranch, commit, dirty, proxyRewrite] = state;
+    const [fullBranch, commit, dirty, proxyRewrite, baseDrift] = state;
     const branch = fullBranch.slice(0, 80);
     if (!repo && !branch && !commit) {
       return storeCache(null);
@@ -720,6 +747,7 @@ export async function inspectGitWorkspace(dirPath, {
       ...(repo ? { repo } : {}),
       ...(branch ? { branch } : {}),
       ...(commit ? { commit } : {}),
+      ...baseDrift,
       dirty,
       ...(remoteHost ? { remoteHost } : {}),
       ...(ghUser ? { ghUser } : {}),

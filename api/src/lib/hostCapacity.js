@@ -34,12 +34,37 @@ function measuredLoad(raw, sampledAtMs) {
     : { cpuPct, memoryPct, diskFreePct, diskFreeGb, orphanWorktreesCount, sampledAtMs };
 }
 
+function workspaceBaseDrift(git) {
+  const behindBase = measuredQueue(git?.behindBase);
+  if (behindBase === null) return null;
+  const { baseBranch, baseDriftCheckedAt } = git;
+  return {
+    behindBase,
+    ...(typeof baseBranch === 'string' && /^[A-Za-z0-9._/-]{1,120}$/.test(baseBranch) ? { baseBranch } : {}),
+    ...(typeof baseDriftCheckedAt === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(baseDriftCheckedAt)
+      && Number.isFinite(Date.parse(baseDriftCheckedAt)) ? { baseDriftCheckedAt } : {}),
+  };
+}
+
+function collectWorkspaceBaseDrift(tree) {
+  if (!Array.isArray(tree)) return null;
+  // Keep the sanitizer's row order so a duplicated workspace ID cannot borrow another row's sample.
+  const entries = tree.slice(0, 20).flatMap((ws) => {
+    if (!ws || typeof ws !== 'object') return [];
+    const workspaceId = String(ws.workspaceId || '').trim().slice(0, 80);
+    return workspaceId ? [{ workspaceId, drift: workspaceBaseDrift(ws.git) }] : [];
+  });
+  return entries.some(({ drift }) => drift) ? entries : null;
+}
+
 function normalizeHostHeartbeatTelemetry(body, receivedAtMs) {
   const { ageMs, freshness } = body.loadSummary || {};
+  const workspaceBaseDriftSamples = collectWorkspaceBaseDrift(body.workspaceTree);
   return {
     machineGroupId: opaqueMachineGroupId(body.machineGroupId),
     loadSummary: freshness === 'fresh' && Number.isSafeInteger(ageMs) && ageMs >= 0 && ageMs <= HOST_LOAD_TTL_MS
       ? measuredLoad(body.loadSummary, receivedAtMs - ageMs) : null,
+    ...(workspaceBaseDriftSamples ? { workspaceBaseDriftSamples } : {}),
   };
 }
 
@@ -47,6 +72,8 @@ function normalizeStoredHostTelemetry(host) {
   return {
     ...(Object.hasOwn(host, 'machineGroupId') ? { machineGroupId: opaqueMachineGroupId(host.machineGroupId) } : {}),
     ...(Object.hasOwn(host, 'loadSummary') ? { loadSummary: measuredLoad(host.loadSummary, host.loadSummary?.sampledAtMs) } : {}),
+    ...(Array.isArray(host.workspaceTree) && Array.isArray(host.workspaceBaseDriftSamples)
+      ? { workspaceBaseDriftSamples: host.workspaceBaseDriftSamples.slice(0, 20) } : {}),
   };
 }
 
@@ -181,5 +208,6 @@ function createHostLoadComparator(hosts, nowMs = Date.now()) {
 module.exports = {
   HOST_ONLINE_TTL_MS, HOST_TELEMETRY_CLOCK_SKEW_MS, isHostOnline, normalizeHostCapacity, compareHostCapacity, isHostExecutionHealthy,
   normalizeHostHeartbeatTelemetry, normalizeStoredHostTelemetry, fleetHeartbeatEvidence, projectHostTelemetry, createHostLoadComparator,
+  workspaceBaseDrift,
   hasRepoWriteToolchains, opaqueMachineGroupId,
 };

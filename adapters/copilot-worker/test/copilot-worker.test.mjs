@@ -1445,6 +1445,9 @@ test('collectCopilotWorkspaceTree: enriches workspaces with git metadata and mer
     execFileSync('git', ['add', 'a.txt'], { cwd: repoDir, stdio: 'ignore' });
     execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
 
+    execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main'], { cwd: repoDir, stdio: 'ignore' });
+
     registerManagedWorkspace(managedRoot, {
       repo: 'example-owner/copilot-demo-repo',
       url: 'https://github.com/example-owner/copilot-demo-repo.git',
@@ -1465,6 +1468,9 @@ test('collectCopilotWorkspaceTree: enriches workspaces with git metadata and mer
     assert.equal(matched.git.branch, 'main');
     assert.equal(matched.git.pushTransport, 'ssh');
     assert.equal(matched.git.dirty, false);
+    assert.equal(matched.git.behindBase, 0);
+    assert.equal(matched.git.baseBranch, 'main');
+    assert.ok(Number.isFinite(Date.parse(matched.git.baseDriftCheckedAt)));
     assert.equal(matched.managed, true);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

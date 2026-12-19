@@ -16,6 +16,22 @@ const load = (memoryPct, ageMs = 0, cpuPct = 10) => ({ cpuPct, memoryPct, sample
 const byType = (conditions, type) => conditions.find((item) => item.type === type);
 const keys = (taints) => taints.map(({ key }) => key);
 
+test('base drift is optional workspace telemetry, not a runtime readiness or tooling taint', () => {
+  const checkedAt = iso(nowMs - 200);
+  const stale = host({ machineGroupId: group, workspaceTree: [{ git: { behindBase: 22, baseBranch: 'release/v1', baseDriftCheckedAt: checkedAt } }] });
+  const runtime = buildClusterTopology([stale], nowMs).runtimes[0];
+  assert.deepEqual(byType(runtime.conditions, 'WorkspaceBaseDrift'), {
+    type: 'WorkspaceBaseDrift', status: 'True', reason: 'WorkspaceBaseDriftExceeded',
+    message: 'A reported workspace is 22 commits behind its local base (default limit: 20).', lastTransitionTime: checkedAt,
+  });
+  assert.equal(byType(runtime.conditions, 'Ready').status, 'True');
+  assert.equal(byType(runtime.conditions, 'ToolingLimited').status, 'Unknown');
+  assert.deepEqual(runtime.taints, []);
+  const mixed = buildClusterTopology([host({ hostId: 'legacy', machineGroupId: group }), stale], nowMs);
+  assert.equal(byType(mixed.machines.find((machine) => machine.hostIds.includes('worker')).conditions, 'WorkspaceBaseDrift').status, 'True');
+  assert.equal(byType(deriveNodeConditions(stale, nowMs + 90_000), 'WorkspaceBaseDrift'), undefined);
+});
+
 test('conditions distinguish actual failures, missing data, and expired heartbeat observations', () => {
   const legacy = deriveNodeConditions(host(), nowMs);
   assert.deepEqual(legacy.map(({ type, status }) => [type, status]), [

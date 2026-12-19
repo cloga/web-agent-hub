@@ -3,7 +3,7 @@
 const { normalizeRepo } = require('./githubAuth');
 const {
   HOST_ONLINE_TTL_MS, hasRepoWriteToolchains, isHostExecutionHealthy, isHostOnline,
-  normalizeHostCapacity, opaqueMachineGroupId, projectHostTelemetry,
+  normalizeHostCapacity, opaqueMachineGroupId, projectHostTelemetry, workspaceBaseDrift,
 } = require('./hostCapacity');
 const { sanitizeId } = require('./protocol');
 const { COPILOT_SIGNED_OUT, copilotAuthStatus } = require('./hostCopilotAuth');
@@ -17,6 +17,7 @@ const PLAYWRIGHT = 'node.hub/playwright-required';
 const AZ = 'node.hub/az-required';
 const NO_SCHEDULE = 'NoSchedule';
 const PREFER_NO_SCHEDULE = 'PreferNoSchedule';
+const DEFAULT_MAX_BASE_DRIFT_COMMITS = 20;
 
 const iso = (ms) => Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 const measured = (pct) => Number.isFinite(pct) && pct >= 0 && pct <= 100;
@@ -65,6 +66,19 @@ function collectMachineLoads(hosts, nowMs) {
 function condition(type, value, reason, message, at) {
   return { type, status: value === null ? 'Unknown' : value ? 'True' : 'False',
     reason, message, lastTransitionTime: iso(at) };
+}
+
+function workspaceBaseDriftCondition(host) {
+  let worst = null;
+  for (const workspace of Array.isArray(host.workspaceTree) ? host.workspaceTree : []) {
+    const sample = workspaceBaseDrift(workspace?.git);
+    if (sample && (!worst || sample.behindBase > worst.behindBase)) worst = sample;
+  }
+  if (!worst) return [];
+  const drifted = worst.behindBase > DEFAULT_MAX_BASE_DRIFT_COMMITS;
+  return [condition('WorkspaceBaseDrift', drifted, drifted ? 'WorkspaceBaseDriftExceeded' : 'WorkspaceBaseDriftWithinLimit',
+    `A reported workspace is ${worst.behindBase} commits behind its local base (default limit: ${DEFAULT_MAX_BASE_DRIFT_COMMITS}).`,
+    Date.parse(worst.baseDriftCheckedAt))];
 }
 
 function playwrightReadiness(host) {
@@ -146,6 +160,7 @@ function deriveNodeConditions(host, nowMs = Date.now(), load = freshLoad(host, n
     toolingLimited === null ? 'No current core toolchain result.'
       : toolingLimited ? 'A core toolchain or Playwright is unavailable.' : 'Node.js and Git are available.',
     toolingLimited === null ? null : firstTimestamp(probes?.checkedAt, host.lastSeenAt)),
+    ...(isOnline ? workspaceBaseDriftCondition(host) : []),
   ];
 }
 
@@ -197,8 +212,9 @@ function buildClusterTopology(hosts, nowMs = Date.now()) {
   });
   const machines = [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([machineId, group]) => {
     const { machineGroupId, runtimes: members, load } = group;
-    const conditions = members[0].conditions.map(({ type }, index) => {
-      const observations = members.map((runtime) => runtime.conditions[index]);
+    const types = new Set(members.flatMap((runtime) => runtime.conditions.map(({ type }) => type)));
+    const conditions = [...types].map((type) => {
+      const observations = members.flatMap((runtime) => runtime.conditions.filter((item) => item.type === type));
       if (type === 'Cordoned' && observations.some(({ status }) => status === 'False')) {
         if (observations.some(({ status }) => status === 'True')) {
           return condition(type, false, 'SomeRuntimesCordoned', 'Some, but not all, runtimes are cordoned.');
@@ -256,4 +272,5 @@ function evaluateHostSchedulability(host, {
 
 module.exports = {
   deriveNodeConditions, deriveNodeTaints, buildClusterTopology, evaluateHostSchedulability, collectMachineLoads, requiredToolchainTaints,
+  DEFAULT_MAX_BASE_DRIFT_COMMITS,
 };
