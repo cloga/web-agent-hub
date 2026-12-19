@@ -6,8 +6,9 @@ const {
   matchesCoordinator, matchesProjectPhase, projectError,
 } = require('./projects');
 const { buildCompactCheckpoint, hasSuperMasterPhaseQueueWork, MAX_RUNNER_EPOCH, runnerEpoch } = require('./superMaster');
+const { checkpointRecoveryNotice } = require('./coordinatorContext');
 const { boundHandoverText, CROSS_HOST_HANDOVER_BYTES } = require('./superMasterHandover');
-const { sanitizeCarriedQueueTurns } = require('./superMasterSessions');
+const { postSuperMasterNotice, sanitizeCarriedQueueTurns } = require('./superMasterSessions');
 const { buildEnvelope, EVENT_TYPES, hostGroup } = require('./protocol');
 const { sendToGroup } = require('./webPubSub');
 const { isInternalWorkOrder } = require('./workOrderInbox');
@@ -185,23 +186,26 @@ async function ensureProjectLeadHost(store, session, hosts, {
   return updated;
 }
 
-async function compactProjectLead(store, session, host) {
+async function compactProjectLead(store, session, host, { reason = '', preparationOwner, excludeMessageId } = {}) {
   if (!await activeProjectForLead(store, session)) throw projectLeadConflict();
-  const { messages, activeWorkOrders } = await projectCheckpointInputs(store, session);
-  const { session: updated, result } = await store.mutateSession(session.sessionId, (latest) =>
-    ownsTransition(session, latest) && !latest.rolloverTargetId && !latest.archivedAt && !isProjectSessionBusy(latest, host)
-      && !Object.keys(latest.superMasterActiveTurns || {}).length
-      ? { patch: projectCheckpointPatch(latest, messages, activeWorkOrders), result: true } : { abort: true });
-  if (!result) throw busy();
-  const message = await store.appendMessage(session.sessionId, {
-    role: 'system', content: '已原地压缩上下文，历史消息与队列完整保留。',
-    compactMeta: { runnerEpoch: updated.runnerEpoch },
+  const { messages, activeWorkOrders } = await projectCheckpointInputs(store, session, excludeMessageId);
+  const { session: updated, result } = await store.mutateSession(session.sessionId, (latest) => {
+    const ownPreparation = preparationOwner && latest.queueDispatch?.leaseOwner === preparationOwner;
+    if (!ownsTransition(session, latest) || latest.rolloverTargetId || latest.archivedAt
+      || (preparationOwner && !ownPreparation) || Object.keys(latest.superMasterActiveTurns || {}).length
+      || isProjectSessionBusy(ownPreparation ? { ...latest, queueDispatch: null } : latest, host)) return { abort: true };
+    return { patch: projectCheckpointPatch(latest, messages, activeWorkOrders), result: true };
   });
-  return { session: updated, message };
+  if (!result) throw busy();
+  const notice = checkpointRecoveryNotice(reason, updated.runnerEpoch);
+  const message = await postSuperMasterNotice(store, updated, notice, {
+    compactMeta: { runnerEpoch: updated.runnerEpoch, ...(reason ? { reason } : {}) },
+  });
+  return { session: updated, message, notice };
 }
 
-function rolloverProjectLead(store, project, session, hosts) {
-  return transitionProjectLead(store, project, session, hosts);
+function rolloverProjectLead(store, project, session, hosts, options) {
+  return transitionProjectLead(store, project, session, hosts, options);
 }
 
 function resetProjectLead(store, project, session, hosts, { carryQueue = true } = {}) {
@@ -228,7 +232,7 @@ async function retireResetTurns(store, previous, cancelled) {
   }
 }
 
-async function transitionProjectLead(store, project, session, hosts, { reset = false, carryQueue = false } = {}) {
+async function transitionProjectLead(store, project, session, hosts, { reset = false, carryQueue = false, automaticReason } = {}) {
   if (!matchesCoordinator(project, session) || session.hidden) throw projectLeadConflict();
   const previousId = session.sessionId;
   let next = session.rolloverTargetId && await store.getSession(session.rolloverTargetId);
@@ -258,6 +262,7 @@ async function transitionProjectLead(store, project, session, hosts, { reset = f
       }
       return { patch: {
         rolloverTargetId: targetId,
+        ...(automaticReason ? { automaticRolloverReason: automaticReason } : {}),
         compactCheckpoint: buildCompactCheckpoint({ session: latest, messages, activeWorkOrders }),
         ...(reset ? {
           rolloverForce: true,
@@ -273,7 +278,7 @@ async function transitionProjectLead(store, project, session, hosts, { reset = f
     if (reset) await retireResetTurns(store, intent.result.latest, intent.result.cancelled);
   }
   const { memberId, projectId, projectRepo, sessionRole, title, workspaceKey, chatPreferences, preferredModel, azureContext,
-    rolloverTargetId: nextId, rolloverForce, rolloverCarriedTurns } = session;
+    rolloverTargetId: nextId, rolloverForce, rolloverCarriedTurns, automaticRolloverReason: reason } = session;
   if (!next) {
     const queuedTurns = (rolloverCarriedTurns || []).map((item) => ({
       ...item, replyTo: null, model: compatibleProjectModel(target.host, item.model),
@@ -287,11 +292,14 @@ async function transitionProjectLead(store, project, session, hosts, { reset = f
   if (!matchesProjectPhase(project, next) || next.previousSessionId !== previousId || next.hidden || next.archivedAt) throw projectLeadConflict();
   const successor = await store.updateSession(nextId, { compactCheckpoint: session.compactCheckpoint, projectHandoverPending: true });
   const carriedQueueCount = next.queuedTurns?.length || 0;
+  const notice = rolloverForce
+    ? 'Project Lead reset and handed over context. Old turns are isolated; the previous phase remains readable.'
+    : reason ? 'Hub 已自动开启新阶段并交接项目上下文。旧阶段仍可回看。'
+      : '已开启新阶段并交接项目上下文。旧阶段仍可回看。';
   const message = await store.appendMessage(nextId, {
-    messageId: `m_phase_${nextId}`, role: 'system', content: rolloverForce
-      ? 'Project Lead reset and handed over context. Old turns are isolated; the previous phase remains readable.'
-      : '已开启新阶段并交接项目上下文。旧阶段仍可回看。',
-    resetMeta: { previousSessionId: previousId, ...(rolloverForce ? { carriedQueueCount } : {}) },
+    messageId: `m_phase_${nextId}`, role: 'system', content: notice,
+    resetMeta: { previousSessionId: previousId, ...(rolloverForce ? { carriedQueueCount } : {}),
+      ...(reason ? { automatic: true, reason } : {}) },
   }, { insertOnly: true });
   const { session: previousSession, result: archived } = await store.mutateSession(previousId, (latest) => {
     if (!ownsTransition(session, latest) || latest.rolloverTargetId !== nextId) return { abort: true };
@@ -305,7 +313,7 @@ async function transitionProjectLead(store, project, session, hosts, { reset = f
     if (!latest || latest.archived || latest.coordinatorPending || !matchesCoordinator(latest, session)) throw projectLeadConflict();
     try {
       const saved = await store.saveProject(memberId, { ...latest, coordinatorSessionId: nextId }, { expected: latest });
-      return { project: saved, session: successor, previousSession, sessionId: nextId, message,
+      return { project: saved, session: successor, previousSession, sessionId: nextId, message, notice,
         ...(rolloverForce ? { reset: true, carriedQueueCount } : {}) };
     } catch (error) {
       if (error.code !== 'PROJECT_CHANGED' || attempt === 7) throw error;

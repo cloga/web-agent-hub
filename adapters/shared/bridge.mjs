@@ -185,7 +185,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.121',
+    version = '0.2.122',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -2847,7 +2847,7 @@ export class WebAgentHubBridge {
 
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs, steeredTurnIds = [],
-    failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry, authRequired = null,
+    failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry, authRequired = null, nativeCompaction,
     deliveryBinding = { sessionId, turnId },
   } = {}) {
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
@@ -2876,6 +2876,7 @@ export class WebAgentHubBridge {
       ...(safeFailurePhase ? { failurePhase: safeFailurePhase } : {}),
       ...(typeof safeZeroSideEffect === 'boolean' ? { zeroSideEffect: safeZeroSideEffect } : {}),
       ...(safeAuthRequired ? { authRequired: safeAuthRequired } : {}),
+      ...(nativeCompaction ? { nativeCompaction } : {}),
       ...(externalSessionId ? { externalSessionId: String(externalSessionId).trim() } : {}),
       ...(Number.isFinite(durationMs) ? { durationMs: Math.max(0, durationMs) } : {}),
       ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
@@ -3018,6 +3019,8 @@ export class WebAgentHubBridge {
     const isSuperMasterTurn = Boolean(payload.isSuperMaster);
     const isProjectLeadTurn = payload.sessionRole === 'project_coordinator' && !isSuperMasterTurn
       && (env[TRUSTED_INTERACTIVE_START] === true || env[TRUSTED_PROJECT_LEAD_BG] === true);
+    const isLeadTriageTurn = isSuperMasterTurn && String(payload.sessionRole || '').trim() === 'super_master_lead_triage';
+    const nativeContextEligible = (isSuperMasterTurn || isProjectLeadTurn) && !isLeadTriageTurn && payload.nativeContextEligible === true;
     const localEditPolicy = resolveTurnLocalEditPolicy(payload, env[TRUSTED_INTERACTIVE_START] === true);
     if (payload.sessionRole === 'project_coordinator' && !isSuperMasterTurn) activeState.projectLeadLocalEditPolicy = localEditPolicy;
     const executionMode = resolveTurnExecutionMode(payload, localEditPolicy);
@@ -3285,7 +3288,6 @@ export class WebAgentHubBridge {
         }
       }
       let recordedTriageDecision = null;
-      const isLeadTriageTurn = isSuperMasterTurn && String(payload.sessionRole || '').trim() === 'super_master_lead_triage';
       const scopedFollowupRunner = isSuperMasterTurn && payload.scopedFollowupRunner === true;
       const effortRank = { low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
       let delegatedMaxEffort = '';
@@ -3340,7 +3342,6 @@ export class WebAgentHubBridge {
       const azureConfigDir = payload.azureContext
         ? resolveAzureProfile(payload.azureContext.profileId, this.azurePromptOptions).configDir : '';
       const turnPromptWithPacks = capabilityPacksTurnPrefix ? `${capabilityPacksTurnPrefix}${promptText}` : promptText;
-      const nativeContextEligible = (isSuperMasterTurn || isProjectLeadTurn) && !isLeadTriageTurn && payload.nativeContextEligible === true;
       const waitPersistOptions = {
         maxAttempts: 2, baseDelayMs: 200, maxRetryDelayMs: 200, timeoutMs: Math.min(this.httpTimeoutMs, 1000),
       };
@@ -3676,6 +3677,7 @@ export class WebAgentHubBridge {
       const failurePhase = zeroSideEffect && err && err.failurePhase === 'pre_start'
         ? 'pre_start'
         : (err && ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(err.failurePhase) ? err.failurePhase : 'mid_turn');
+      const failure = { timedOut, durationMs, failurePhase, zeroSideEffect };
       const authRequired = resolveTurnAuthRequired(err, msg);
       if (authRequired && activeState.githubProfileId && activeState.githubProfileId !== 'default') {
         void this._publishGitHubTurnAuthStatus({
@@ -3688,10 +3690,7 @@ export class WebAgentHubBridge {
       }
       this.publishToSession(sessionId, 'turn.error', turnId, {
         message: msg,
-        timedOut,
-        durationMs,
-        failurePhase,
-        zeroSideEffect,
+        ...failure,
         ...(runawayBreach ? { runawayAlert: runawayBreach } : {}),
         ...(authRequired ? { authRequired } : {}),
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
@@ -3703,15 +3702,13 @@ export class WebAgentHubBridge {
         await this._reportTurnFailure(sessionId, turnId, msg, payload.model || '', participantId, {
           partialText,
           externalSessionId: effectiveExternalSessionId,
-          timedOut,
-          durationMs,
+          ...failure,
           steeredTurnIds,
-          failurePhase,
-          zeroSideEffect,
           authRequired,
           handoffStatus: interactiveWrap?.handoffStatus,
           turnTelemetry,
           deliveryBinding,
+          ...nativeContextReceiptFields(nativeContextEligible, { nativeCompaction: err?.nativeCompaction }),
         });
       }
     } finally {

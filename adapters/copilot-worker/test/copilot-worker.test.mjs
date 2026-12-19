@@ -426,6 +426,10 @@ test('runner native context resumes after restart and fences older queued envelo
             } });
             this.emit({ type: 'session.compaction_complete', data: { success: false, error: 'private error text' } });
           }
+          if (outcome === 'compaction-failed-turn') {
+            this.emit({ type: 'session.compaction_complete', data: { success: false } });
+            throw new Error('SDK turn stopped.');
+          }
           if (['compaction-pending', 'closeout-converges', 'anonymous-completion', 'anonymous-stale'].includes(outcome)) {
             compactionStartedAt = Date.now();
           }
@@ -510,8 +514,9 @@ test('runner native context resumes after restart and fences older queued envelo
         ...resumed, sessionId: `relay-${outcome}`,
         onTool: (text) => progress.push(text), onActivity: () => progress.push('activity'),
       });
-      const started = '正在原生压缩上下文…';
-      const completed = outcome === 'compaction-progress' ? '原生上下文压缩完成，继续处理…' : '原生上下文压缩异常，将重建会话检查点…';
+      const started = 'Copilot 正在原生压缩上下文…';
+      const completed = outcome === 'compaction-progress'
+        ? 'Copilot 原生压缩完成，继续处理…' : 'Copilot 原生压缩未成功，当前轮次继续处理…';
       assert.deepEqual(progress.filter((text) => text.includes('原生')), [started, completed]);
       const startIndex = progress.indexOf(started);
       assert.deepEqual(progress.slice(startIndex - 1, startIndex + 3), ['activity', started, 'activity', completed]);
@@ -524,6 +529,14 @@ test('runner native context resumes after restart and fences older queued envelo
     const result = await makeRunner().runTurn({ ...turn, sessionId: outcome });
     assert.deepEqual(result.nativeCompaction, { count: 3, failedCount: 1, preCompactionTokens: 120000, postCompactionTokens: 38000 });
     assert.equal(result.nativeContext, undefined, 'a real failure still requires the existing checkpoint fallback');
+  });
+  await t.test('retains compaction statistics when the SDK turn itself rejects', async () => {
+    outcome = 'compaction-failed-turn';
+    const input = { ...turn, sessionId: outcome };
+    await assert.rejects(makeRunner().runTurn(input), {
+      failurePhase: 'mid_turn', zeroSideEffect: false, nativeCompaction: { failedCount: 1 },
+    });
+    await assert.rejects(makeRunner().runTurn(input), /needs a context checkpoint/);
   });
 
   const now = Date.now();

@@ -1248,7 +1248,7 @@ function createQueueService({
         if (prepared) await store.putQueueOutbox(sessionId, prepared.outboxId, prepared);
         return {
           patch,
-          result: { pending, completedOutboxId: queuedActive.nativeWakeOutboxId || completedOutbox?.outboxId },
+          result: { pending, visible, completedOutboxId: queuedActive.nativeWakeOutboxId || completedOutbox?.outboxId },
         };
       } catch (error) {
         if (!(error instanceof QueueError) || error.status !== 413) throw error;
@@ -1258,7 +1258,7 @@ function createQueueService({
     });
     if (!result) return null;
     await retireCheckpointWakes(store, hostId, result.pending);
-    return { session: updated, completedOutboxId: result.completedOutboxId };
+    return { session: updated, visible: result.visible, completedOutboxId: result.completedOutboxId };
   }
 
   async function continueNativeContextReplay(sessionId, completedOutboxId) {

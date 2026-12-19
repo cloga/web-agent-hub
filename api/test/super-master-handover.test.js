@@ -27,7 +27,7 @@ const {
 const {
   compactSuperMaster, loadSuperMasterActiveWorkOrders, recordSuperMasterDelivery, sanitizeCarriedQueueTurns, withSuperMasterLease,
 } = require('../src/lib/superMasterSessions');
-const { handleSessionQueue, recoverHostQueues, filterQueuePendingTurns } = require('../src/functions/sessionQueue');
+const { handleSessionQueue, recoverHostQueues, filterQueuePendingTurns, submitInteractiveSessionTurn } = require('../src/functions/sessionQueue');
 const { handleAckPendingTurn, handleListPendingTurns } = require('../src/functions/hosts');
 const { wakeSuperMasterOnStall } = require('../src/lib/superMasterThroughputWake');
 const {
@@ -782,7 +782,7 @@ test('native context exceeds 1,000 messages and 2 MiB without rotating until man
   assert.equal(compacted.status, 201);
   assert.equal(compacted.jsonBody.session.runnerEpoch, 2);
   assert.deepEqual(compacted.jsonBody.message.compactMeta, { runnerEpoch: 2, reason: 'manual' });
-  assert.match(compacted.jsonBody.notice, /已手动原地压缩上下文.*历史消息与队列完整保留/);
+  assert.match(compacted.jsonBody.notice, /已临时重建执行会话.*历史消息与队列完整保留/);
   assert.equal(compacted.jsonBody.message.content, compacted.jsonBody.notice);
   assert.deepEqual((await store.getMessage('sm', 'unanswered')).attachments, [attachment]);
   assert.match(JSON.stringify(compacted.jsonBody.session.compactCheckpoint), /Keep this unanswered message/);
@@ -794,18 +794,28 @@ test('native context exceeds 1,000 messages and 2 MiB without rotating until man
 
 const nativeContextLoss = { role: 'system', status: 'failed', failurePhase: 'native_context', zeroSideEffect: true };
 
-test('native context automatic checkpoint announces the rebuild and not a manual compaction or host switch', async (t) => {
+test('native context loss opens a new idle Chief phase and transparently routes the next input', async (t) => {
   const { store, submit, reply, sent } = await fixture(t);
   const first = await submit('Bind native context');
   await reply(first.jsonBody.turnId, 'a', 'Ready', 'sm', { nativeContext: true, externalSessionId: 'native-original' });
   const next = await submit('Lose native context proof on closeout');
-  await reply(next.jsonBody.turnId, 'a', 'Finished without native proof');
-  await submit('Resume after native checkpoint');
-  const notice = (await store.listMessages('sm')).find((message) => message.compactMeta);
-  assert.deepEqual(notice?.compactMeta, { runnerEpoch: 2, reason: 'native_checkpoint_recovery' });
-  assert.match(notice.content, /已原地重建原生上下文检查点.*历史消息与队列完整保留/);
-  const prompt = sent.filter((e) => e.type === 'turn.start').at(-1).payload.prompt;
-  assert.match(prompt, /mode="warm_start" transition_kind="same_host_checkpoint" reason="native_checkpoint_recovery"/);
+  const completed = await reply(next.jsonBody.turnId, 'a', 'Finished without native proof');
+  const change = completed.jsonBody.phaseChange;
+  assert.deepEqual(change, { previousSessionId: 'sm', sessionId: change?.sessionId,
+    automatic: true, reason: 'native_checkpoint_recovery' });
+  assert.ok(change.sessionId && change.sessionId !== 'sm');
+  assert.ok((await store.getSession('sm')).archivedAt);
+  assert.ok(await store.getMessage('sm', completed.jsonBody.message.messageId));
+  assert.equal((await reply(next.jsonBody.turnId, 'a', 'Duplicate callback')).jsonBody.message.messageId,
+    completed.jsonBody.message.messageId);
+  const [notice] = (await store.listMessages(change.sessionId)).filter((message) => message.resetMeta);
+  assert.match(notice.content, /Hub 已自动开启新阶段/);
+  assert.deepEqual(notice.resetMeta, { previousSessionId: 'sm', automatic: true, reason: 'native_checkpoint_recovery' });
+  const resumed = await submit('Send from a stale Chief tab');
+  assert.equal(resumed.jsonBody.message.sessionId, change.sessionId);
+  assert.deepEqual(resumed.jsonBody.phaseChange, change);
+  assert.deepEqual(sent.find((e) => e.type === 'session.phase.changed').payload, change);
+  assert.equal(sent.filter((e) => e.type === 'turn.start' && e.sessionId === change.sessionId).length, 1);
 });
 
 test('native context gives the replacement epoch a turn before applying legacy pressure', async (t) => {
@@ -823,14 +833,34 @@ test('native context gives the replacement epoch a turn before applying legacy p
     nativeContext: true, externalSessionId: 'native-original',
   })).status, 409);
 
-  await reply(fresh.jsonBody.turnId, 'a', 'Ready without SDK proof');
-  await submit('Legacy path after the first unverified closeout');
-  const legacy = sent.filter((event) => event.type === 'turn.start').at(-1).payload;
-  assert.equal(legacy.runnerEpoch, 3);
-  assert.match(legacy.prompt, /mode="warm_start" transition_kind="same_host_checkpoint" reason="legacy_pressure"/);
-  const notice = (await store.listMessages('sm')).find((message) => message.compactMeta?.runnerEpoch === 3);
-  assert.equal(notice?.compactMeta.reason, 'legacy_pressure');
-  assert.match(notice.content, /已按传统上下文压力阈值原地压缩/);
+  const closed = await reply(fresh.jsonBody.turnId, 'a', 'Ready without SDK proof');
+  const { sessionId, reason } = closed.jsonBody.phaseChange;
+  assert.equal(reason, 'legacy_pressure');
+  await submit('Legacy path after the first unverified closeout', sessionId);
+  const legacy = sent.filter((event) => event.type === 'turn.start').at(-1);
+  assert.equal(legacy.sessionId, sessionId);
+  assert.equal(legacy.payload.runnerEpoch, 1);
+});
+
+test('a waiting Chief input keeps its session and gets a checkpoint notice when native proof is lost', async (t) => {
+  const { store, submit, reply, headers, sent } = await fixture(t);
+  const running = await submit('Current turn');
+  await store.updateSession('sm', { nativeContextSessionId: 'native-old' });
+  const accepted = await handleSessionQueue(req({ prompt: 'Preserve the next input', clientItemId: 'checkpoint-fifo' },
+    headers, { sessionId: 'sm' }), { operation: 'POST' });
+  assert.equal(accepted.status, 201);
+  assert.equal(accepted.jsonBody.queuedTurns.length, 1);
+  const completed = await reply(running.jsonBody.turnId, 'a', 'Context proof lost');
+  assert.equal(completed.jsonBody.phaseChange, undefined);
+  const session = await store.getSession('sm');
+  assert.equal(session.runnerEpoch, 2);
+  assert.ok(!session.archivedAt && !session.nextSessionId);
+  const messages = await store.listMessages('sm', 20);
+  const checkpoint = messages.find((message) => message.compactMeta?.reason === 'native_checkpoint_recovery');
+  assert.match(checkpoint?.content || '', /已临时重建执行会话.*可开启新阶段/);
+  assert.equal(messages.filter((message) => message.content === 'Preserve the next input').length, 1);
+  const starts = sent.filter((event) => event.type === 'turn.start');
+  assert.deepEqual(starts.map((event) => [event.sessionId, event.payload.runnerEpoch]), [['sm', 1], ['sm', 2]]);
 });
 
 async function registerBackgroundTurn(store, turnId, hidden = true) {
@@ -1190,14 +1220,16 @@ test('native context never replays without the execution-only page snapshot', as
 
 test('native context recovery does not replay a possibly side-effecting or mid-turn failure', async (t) => {
   const { store, submit, reply, sent } = await fixture(t);
+  let sessionId = 'sm';
   for (const extra of [{ ...nativeContextLoss, zeroSideEffect: false }, { ...nativeContextLoss, failurePhase: 'mid_turn' }]) {
-    const turn = await submit('Do not silently replay');
+    const turn = await submit('Do not silently replay', sessionId);
     const count = sent.filter((event) => event.type === 'turn.start').length;
-    const receipt = await reply(turn.jsonBody.turnId, 'a', 'A real error', 'sm', extra);
+    const receipt = await reply(turn.jsonBody.turnId, 'a', 'A real error', sessionId, extra);
     assert.equal(receipt.status, 201);
     assert.equal(receipt.jsonBody.nativeContextReplayed, undefined);
-    assert.equal((await store.getSession('sm')).runnerEpoch, 1 + Number(extra.failurePhase === 'mid_turn'));
+    assert.equal((await store.getSession(sessionId)).runnerEpoch, 1);
     assert.equal(sent.filter((event) => event.type === 'turn.start').length, count);
+    sessionId = receipt.jsonBody.phaseChange?.sessionId || sessionId;
   }
 });
 
@@ -1993,7 +2025,7 @@ test('a host ACK during failover preparation wins over a failed realtime send', 
 for (const takeover of ['retry', 'heartbeat', 'heartbeat preparing', 'busy runner', 'offline host', 'Stop']) {
   test(`native context: ${takeover} after the lease expires loading history before checkpoint`, async (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    const { store, submit, headers, sent } = await fixture(t);
+    const { store, headers, sent } = await fixture(t);
     await store.updateSession('sm', { nativeContextNeedsCheckpoint: true });
     const list = store.listMessagePage.bind(store);
     const resume = Promise.withResolvers();
@@ -2021,7 +2053,9 @@ for (const takeover of ['retry', 'heartbeat', 'heartbeat preparing', 'busy runne
       return history;
     }, { times: 1 });
 
-    const response = await submit('Survive slow history').finally(async () => {
+    // This input is already bound to the old queue when preparation starts.
+    const response = await submitInteractiveSessionTurn(store, await store.getSession('sm'),
+      { memberId: 'owner', role: 'owner' }, { prompt: 'Survive slow history' }).finally(async () => {
       resume.resolve();
       await recovering;
     });
@@ -2185,19 +2219,12 @@ test('native context does not rotate a cold replacement again for an adjacent ba
   assert.equal(failed.nativeContextNeedsCheckpoint, true);
   assert.equal(sent.some((event) => event.turnId?.startsWith('t_native_wake_')), false);
 
-  const member = { memberId: 'owner', role: 'owner' };
-  const hostMap = new Map([['a', { adapterType: 'copilot-cli', controlPlane: { sdkAvailable: true } }]]);
-  const compactBackground = () => withSuperMasterLease(store, 'sm', (runner) =>
-    compactSuperMaster(store, runner, member, new Map(), hostMap, { automatic: true, background: true }));
-  const followup = await compactBackground();
-  assert.equal(followup.session.runnerEpoch, 2);
-  assert.equal(followup.session.nativeContextNeedsCheckpoint, true, 'background must defer, not send to the failed epoch');
+  const { phaseChange } = rejected.jsonBody;
+  assert.equal(phaseChange?.reason, 'native_checkpoint_recovery');
+  const successor = await store.getSession(phaseChange.sessionId);
+  assert.equal(successor.runnerEpoch, 1);
+  assert.notEqual(successor.nativeContextNeedsCheckpoint, true);
   assert.equal((await store.listMessages('sm')).filter((message) => message.compactMeta).length, 1);
-
-  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(failed.lastCompactedAt) + 120_000 });
-  const recovered = await compactBackground();
-  assert.equal(recovered.session.runnerEpoch, 3);
-  assert.equal(recovered.session.nativeContextNeedsCheckpoint, false);
 });
 
 test('Super Master: polling a split pending wake restores only the authorized matching command', async (t) => {
@@ -2785,7 +2812,7 @@ test('cloud memory survives actual host switching and rollover on the first new 
     /Keep this cloud decision across hosts and phases/);
 });
 
-test('legacy context pressure compacts at the next idle boundary without replacing the outer session', async (t) => {
+test('legacy context pressure preserves a busy queue and starts a phase when safe', async (t) => {
   const { store, submit, compact, headers, reply, sent } = await fixture(t);
   for (let i = 0; i < 60; i++) await store.appendMessage('sm', msg(`m${i}`, i % 2 ? 'assistant' : 'user', `History ${i}`, `t${Math.floor(i / 2)}`));
   await store.updateSession('sm', { superMasterActiveTurns: { running: { hostId: 'a' } } });
@@ -2794,26 +2821,26 @@ test('legacy context pressure compacts at the next idle boundary without replaci
   assert.equal(blocked.jsonBody.session.sessionId, 'sm');
   assert.equal(blocked.jsonBody.session.runnerEpoch, 1);
   await handleStopSession(req({}, headers, { sessionId: 'sm' }));
-  const next = await submit('Trigger safe automatic compaction');
+  const next = await submit('Trigger safe automatic handover');
   assert.equal(next.status, 202);
-  assert.equal(next.jsonBody.session.sessionId, 'sm');
-  assert.equal(next.jsonBody.session.runnerEpoch, 2);
-  assert.equal(next.jsonBody.previousSession, undefined);
-  assert.ok((await store.getSession('sm')).queueActiveTurns[next.jsonBody.turnId]);
-  assert.ok((await store.listMessages('sm', 500)).length > 60);
-  assert.match(JSON.stringify(next.jsonBody.session.compactCheckpoint), /Queued, not rolled/);
-  assert.equal(store.sessions.size, 1);
+  const sessionId = next.jsonBody.session.sessionId;
+  assert.notEqual(sessionId, 'sm');
+  assert.equal(next.jsonBody.session.runnerEpoch, 1);
+  assert.equal(next.jsonBody.previousSession.sessionId, 'sm');
+  assert.ok((await store.getSession(sessionId)).queueActiveTurns[next.jsonBody.turnId]);
+  assert.ok((await store.listMessages('sm', 500)).length >= 60);
+  assert.match(next.jsonBody.session.handoverSummary, /Queued, not rolled/);
+  assert.equal(store.sessions.size, 2);
   const { handleSessionQueue } = require('../src/functions/sessionQueue');
-  const queued = await handleSessionQueue(req({ prompt: 'Queued after compaction', clientItemId: 'after-compact' },
+  const queued = await handleSessionQueue(req({ prompt: 'Queued after handover', clientItemId: 'after-rollover' },
     headers, { sessionId: 'sm' }), { operation: 'POST' });
   assert.equal(queued.status, 201);
-  await reply(next.jsonBody.turnId);
+  assert.equal(queued.jsonBody.sessionId, sessionId);
+  await reply(next.jsonBody.turnId, 'a', 'Reply', sessionId);
   const stale = await reply(blocked.jsonBody.turnId, 'a', 'Obsolete output must never enter history');
-  assert.equal(stale.status, 201);
-  assert.equal(stale.jsonBody.message.status, 'cancelled');
-  assert.ok(!(await store.getSession('sm')).queueActiveTurns[blocked.jsonBody.turnId]);
-  assert.equal((await store.getSession('sm')).queuedTurns.length, 0);
-  assert.match(sent.filter((event) => event.type === 'turn.start').at(-1).payload.prompt, /Queued after compaction/);
+  assert.equal(stale.status, 409);
+  assert.equal((await store.getSession(sessionId)).queuedTurns.length, 0);
+  assert.match(sent.filter((event) => event.type === 'turn.start').at(-1).payload.prompt, /Queued after handover/);
   assert.ok(!(await store.listMessages('sm', 500)).some((message) => message.content.includes('Obsolete output must never enter history')));
 });
 
@@ -2904,19 +2931,28 @@ test('native SDK compaction notice is stats-only, retries safely, and never bloc
   assert.equal(notices.length, 1);
   assert.equal(notices[0].role, 'system');
   assert.match(notices[0].content, /Copilot 已原生压缩上下文 ×2 · 120,000 → 38,000 tokens/u);
-  assert.deepEqual(notices[0].compactMeta, { runnerEpoch: 1, reason: 'native_sdk_compaction', native: true, ...stats });
+  assert.deepEqual(notices[0].compactMeta, { runnerEpoch: 1, reason: 'native_sdk_compaction', native: true, failed: true, ...stats });
   assert.equal(sent.filter((event) => event.payload?.message?.messageId === notices[0].messageId).length, 1);
 });
 
-test('native SDK compaction notices require verified native context and a positive integer count', async (t) => {
+test('native SDK compaction notices require positive integer statistics, not native context proof', async (t) => {
   const { store, submit, reply } = await fixture(t);
-  for (const [nativeContext, count] of [[false, 1], ['true', 1], [true, '1'], [true, 0], [true, 1.5]]) {
+  for (const [nativeContext, count] of [[false, '1'], ['true', 0], [true, '1'], [true, 0], [true, 1.5]]) {
     const turn = await submit();
     assert.equal((await reply(turn.jsonBody.turnId, 'a', 'Reply', 'sm', {
       nativeContext, externalSessionId: 'sdk-session', nativeCompaction: { count },
     })).status, 201);
   }
   assert.ok(!(await store.listMessages('sm')).some((message) => message.compactMeta));
+  const turn = await submit();
+  assert.equal((await reply(turn.jsonBody.turnId, 'a', 'Reply', 'sm', {
+    nativeContext: false, nativeCompaction: { failedCount: 1 },
+  })).status, 201);
+  const [notice] = (await store.listMessages('sm')).filter((message) => message.compactMeta?.native);
+  assert.match(notice?.content || '', /Copilot 原生压缩未成功/);
+  assert.deepEqual(notice.compactMeta, {
+    runnerEpoch: 1, reason: 'native_sdk_compaction', native: true, failed: true, failedCount: 1,
+  });
 });
 
 test('rollover does not archive a queue write that wins the race to persist', async (t) => {
@@ -3166,21 +3202,24 @@ test('rollover endpoint rejects anonymous, non-Super-Master, verifier and non-ow
   assert.equal((await rollover()).status, 403);
 });
 
-test('40 new conversation messages and 80 KiB of text compact legacy context once per idle boundary', async (t) => {
+test('40 new conversation messages and 80 KiB of text trigger distinct idle phases', async (t) => {
   const { store, submit, reply, sent } = await fixture(t);
   for (let i = 0; i < 40; i++) await store.appendMessage('sm', msg(`pressure${i}`, i % 2 ? 'assistant' : 'user', 'x', `p${i >> 1}`));
   const turn = await submit('Boundary');
-  assert.equal(turn.jsonBody.session.runnerEpoch, 2);
-  await reply(turn.jsonBody.turnId);
-  const unchanged = await submit('Small delta');
-  assert.equal(unchanged.jsonBody.session.runnerEpoch, 2);
-  await reply(unchanged.jsonBody.turnId);
-  await store.appendMessage('sm', msg('large', 'assistant', 'x'.repeat(80 * 1024)));
-  const large = await submit('Large text boundary');
-  assert.equal(large.jsonBody.session.runnerEpoch, 3);
+  const phaseId = turn.jsonBody.session.sessionId;
+  assert.equal(turn.jsonBody.phaseChange.reason, 'legacy_pressure');
+  await reply(turn.jsonBody.turnId, 'a', 'Reply', phaseId);
+  const unchanged = await submit('Small delta', phaseId);
+  assert.equal(unchanged.jsonBody.session.sessionId, phaseId);
+  await reply(unchanged.jsonBody.turnId, 'a', 'Reply', phaseId);
+  await store.appendMessage(phaseId, msg('large', 'assistant', 'x'.repeat(80 * 1024)));
+  const large = await submit('Large text boundary', phaseId);
+  assert.equal(large.jsonBody.phaseChange.reason, 'legacy_pressure');
+  const lastId = large.jsonBody.session.sessionId;
+  assert.notEqual(lastId, phaseId);
   const starts = sent.filter((e) => e.type === 'turn.start');
-  assert.deepEqual(starts.map((e) => e.payload.participantId), ['sm_epoch_2', 'sm_epoch_2', 'sm_epoch_3']);
-  assert.ok(starts.every((e) => e.sessionId === 'sm' && e.sessionGroup === 'session:sm'));
+  assert.deepEqual(starts.map((e) => [e.sessionId, e.sessionGroup, e.payload.runnerEpoch]),
+    [[phaseId, `session:${phaseId}`, 1], [phaseId, `session:${phaseId}`, 1], [lastId, `session:${lastId}`, 1]]);
 });
 
 test('long system work-order cards become pointers, while large/cross-epoch/missing deltas warm-start', () => {
@@ -3626,7 +3665,8 @@ test('issue-280: hidden follow-up completion cleans nativeWakeOutboxId, and patr
   const smAfter = await store.getSession('sm');
   assert.ok(smAfter.superMasterRetiredTurns?.some((entry) => entry.turnId === lostTurnId && entry.hostId === 'a'));
   assert.equal(smAfter.nativeContextSessionId || '', '');
-  assert.equal(sent.at(-1).payload.runnerEpoch, 2);
+  assert.equal(sent.at(-1).sessionId, smAfter.nextSessionId);
+  assert.equal(sent.at(-1).payload.runnerEpoch, 1);
 
   // Part D: exhausting maxWakeAttempts also retires the lost active turn slot so the session is never wedged.
   const finalTurnId = recovered.followupHook.wakeTurnId;
@@ -3640,7 +3680,7 @@ test('issue-280: hidden follow-up completion cleans nativeWakeOutboxId, and patr
     nowMs: now0 + 2 * (FOLLOWUP_MISSED_CHECK_MS + 1000),
   });
   assert.equal(exhausted.followupHook.status, 'blocked');
-  const smExhausted = await store.getSession('sm');
+  const smExhausted = await store.getSession(smAfter.nextSessionId);
   assert.equal(smExhausted.superMasterActiveTurns?.[finalTurnId], undefined);
   assert.equal(smExhausted.queueActiveTurns?.[finalTurnId], undefined);
 });

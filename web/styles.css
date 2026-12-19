@@ -4113,6 +4113,15 @@ body.is-resizing-sidebar {
   border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
 }
 
+.context-native-compact-failed {
+  border-color: var(--warn-border);
+}
+
+.context-automatic-phase-divider {
+  border-top-style: solid;
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+}
+
 .context-compact-action-btn {
   min-height: 34px;
   max-width: 100%;

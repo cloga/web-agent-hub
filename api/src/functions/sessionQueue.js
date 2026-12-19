@@ -46,17 +46,20 @@ const {
   DRAIN_RECOVERY_GRACE_MS,
 } = require('../lib/sessionQueue');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
+const { prepareCoordinatorIngress, withAutomaticPhase } = require('../lib/coordinatorPhase');
+const { checkpointRecoveryNotice } = require('../lib/coordinatorContext');
 const { buildSuperMasterSystemPrompt, isOrdinarySuperMaster, isInteractiveSuperMasterSession, MAX_RUNNER_EPOCH, runnerEpoch,
   isBackgroundWake, isNativeWakeReplay, nativeWakeOutboxId, superMasterRunnerPayload } = require('../lib/superMaster');
 const {
-  prepareSuperMasterHandover, checkpointPendingWakes, checkpointRetirement, retireCheckpointWakes, runnerTransitionPatch,
+  prepareSuperMasterHandover, checkpointPendingWakes, checkpointRetirement, retireCheckpointWakes, runnerTransitionPatch, postSuperMasterNotice,
 } = require('../lib/superMasterSessions');
 const { canReadPrimaryPhase } = require('../lib/superMasterHandover');
 const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } = require('../lib/workOrderFollowup');
 const { isDependencyStallWake, isDependencyStallWakeMessage, authorizeDependencyStallWake } = require('../lib/workOrderDependencyWake');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
-const { activeProjectForLead, isInteractiveProjectLead, isProjectCoordinator } = require('../lib/projects');
+const { activeProjectForLead, canRequestProjectLeadLocalEdit, isInteractiveProjectLead, isProjectCoordinator } = require('../lib/projects');
 const { projectCheckpointInputs, projectCheckpointPatch, projectHandoverContext } = require('../lib/projectCoordinator');
+const { projectLocalEditForbidden } = require('./sessionTurnIngress');
 
 const GLOBAL_OUTBOX_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 const GLOBAL_OUTBOX_CLEANUP_LEASE_MS = 2 * 60 * 1000;
@@ -682,7 +685,17 @@ async function flushSessionOutbox(store, sessionId) {
 }
 
 async function recoverNativeContextTurn(store, session, turnId, hostId) {
-  return serviceFor(store).recoverNativeContext(session, turnId, hostId);
+  const replay = await serviceFor(store).recoverNativeContext(session, turnId, hostId);
+  if (replay?.visible) {
+    try {
+      await postSuperMasterNotice(store, replay.session, checkpointRecoveryNotice('native_checkpoint_recovery', runnerEpoch(replay.session)), {
+        messageId: `m_checkpoint_${turnId}`, compactMeta: { reason: 'native_checkpoint_recovery', runnerEpoch: runnerEpoch(replay.session) },
+      }, { insertOnly: true });
+    } catch (error) {
+      console.warn('[session.queue] Replay retained; checkpoint notice failed.', session.sessionId, turnId, error.message);
+    }
+  }
+  return replay;
 }
 
 async function continueNativeContextReplay(store, sessionId, hostId, turnId, completedOutboxId) {
@@ -1383,7 +1396,9 @@ function errorResponse(error) {
 
 async function handleSessionQueue(request, { operation, body: suppliedBody, steerOnEnqueue = false } = {}) {
   try {
-    const { store, member, sessionId, session } = await authorizeQueue(request);
+    const { store, member, sessionId: requestedSessionId, session: requestedSession } = await authorizeQueue(request);
+    let sessionId = requestedSessionId;
+    let session = requestedSession;
     const service = serviceFor(store);
     const method = operation || request.method;
     if (method !== 'GET' && await isReadonlyWatchSession(store, session)) {
@@ -1391,6 +1406,20 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
     }
     if (method !== 'GET' && session.sessionRole === VERIFIER_ROLE) {
       return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
+    }
+    let phase;
+    const postBody = method === 'POST' ? suppliedBody || await readBody(request) : null;
+    if ((postBody?.prompt || postBody?.attachments?.length) && (isOrdinarySuperMaster(session) || isProjectCoordinator(session))) {
+      const { nodeMap, hostMap } = await require('../lib/roomParticipants').loadNodeAndHostMaps(store);
+      phase = await prepareCoordinatorIngress(store, session, member, nodeMap, hostMap, postBody.clientItemId);
+      if (phase?.status === 409) return phase;
+      if (phase?.session) {
+        session = phase.session;
+        sessionId = session.sessionId;
+      }
+    }
+    if (postBody?.allowLocalEditOnce === true && !canRequestProjectLeadLocalEdit(session, member)) {
+      return projectLocalEditForbidden();
     }
     if (method !== 'GET' && isProjectCoordinator(session) && !await activeProjectForLead(store, session)) {
       throw new QueueError(409, 'Open the current Project Lead chat before changing its queue.', 'PROJECT_SESSION_UNAVAILABLE');
@@ -1442,7 +1471,7 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
         jsonBody: { ok: true, action: body.action, ...snapshot },
       };
     }
-    const body = suppliedBody || await readBody(request, method === 'DELETE');
+    const body = postBody || suppliedBody || await readBody(request, method === 'DELETE');
     await service.mutate(sessionId, member, method, itemId, body);
     if (method === 'POST' && steerOnEnqueue) {
       const clientItemId = String(body.clientItemId);
@@ -1451,18 +1480,18 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
       const steered = current.queuedTurns?.some((item) => item.id === steerItemId)
         ? await service.drain(sessionId, { steerItemId, member }) : null;
       const drained = steered ?? await service.drain(sessionId);
-      return {
+      return withAutomaticPhase({
         status: 202, headers: { 'Cache-Control': 'no-store' },
         jsonBody: await queuedSubmissionBody(store, await store.getSession(sessionId), member, clientItemId, drained),
-      };
+      }, phase);
     }
     // Editing, clearing or sorting while idle can be the last event after the previous host turn ended.
     await service.drain(sessionId);
-    return {
+    return withAutomaticPhase({
       status: method === 'POST' ? 201 : 200,
       headers: { 'Cache-Control': 'no-store' },
       jsonBody: queueSnapshot(await store.getSession(sessionId)),
-    };
+    }, phase);
   } catch (error) {
     return errorResponse(error);
   }

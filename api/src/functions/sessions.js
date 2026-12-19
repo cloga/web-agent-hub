@@ -13,7 +13,12 @@ const {
   isInteractiveProjectLead, isProjectCoordinator,
   prepareProjectCoordinatorTurn, stripProjectContextFromHistory,
 } = require('../lib/projects');
-const { ensureProjectLeadHost, projectHandoverContext, projectLeadRunnerPayload, projectLeadTurnBody } = require('../lib/projectCoordinator');
+const { compactProjectLead, ensureProjectLeadHost, projectHandoverContext, projectLeadRunnerPayload,
+  projectLeadTurnBody } = require('../lib/projectCoordinator');
+const { rolloverCoordinatorAfterTurn } = require('../lib/coordinatorPhase');
+const { handleSubmitTurn, projectLocalEditForbidden } = require('./sessionTurnIngress');
+const { coordinatorContextSwitchReason } = require('../lib/coordinatorContext');
+const { normalizeNativeCompaction } = require('../lib/storeShared');
 const { resolveInteractiveTurnPolicy } = require('../lib/interactiveTurnPolicy');
 const {
   parseChatPreferenceEdits,
@@ -1046,6 +1051,20 @@ async function handleAppendMessage(request, {
   const projectLead = isProjectCoordinator(session);
   const leasedSuperMaster = projectLead || (session.isSuperMaster && ![VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole));
   const orphanRecovery = orphanedAt !== undefined;
+  const nativeCompaction = !orphanRecovery && leasedSuperMaster && body.nativeCompaction
+    && (await store.getHost(hostAuth.hostId))?.adapterType === 'copilot-cli'
+    ? normalizeNativeCompaction(body.nativeCompaction) : null;
+  if (!orphanRecovery && session.archivedAt && session.automaticRolloverReason) {
+    const completed = session.superMasterCompletedTurns?.[body.turnId];
+    if (completed?.messageId && completed.hostId === hostAuth.hostId
+      && completed.epoch === (session.superMasterHostEpoch || 0) && (completed.runnerEpoch || 1) === runnerEpoch(session)) {
+      const saved = await store.getMessage(sessionId, completed.messageId);
+      if (saved) {
+        if (nativeCompaction) await postNativeCompactionNotice(store, session, saved, nativeCompaction);
+        return { status: 201, jsonBody: { message: saved } };
+      }
+    }
+  }
   if (!orphanRecovery && leasedSuperMaster
     && !session.queueActiveTurns?.[body.turnId]?.cancelRequestedAt
     && (session.archivedAt || (session.superMasterHostEpoch > 0
@@ -1175,7 +1194,6 @@ async function handleAppendMessage(request, {
   const flushRunaway = await prepareRunawayTurnRecorder(store, { session, sessionId, hostId: hostAuth.hostId, body, persistedMessage });
   let message, sourceMessage = null;
   if (leasedSuperMaster) {
-    const nativeCompaction = !orphanRecovery && body.nativeContext === true ? body.nativeCompaction : null;
     const persisted = await withSuperMasterLease(store, sessionId, async (latest) => {
       const queuedTurn = latest.queueActiveTurns?.[body.turnId];
       const completed = latest.superMasterCompletedTurns?.[body.turnId];
@@ -1252,6 +1270,7 @@ async function handleAppendMessage(request, {
       if (canReplayNativeSource) {
         const replay = await require('./sessionQueue').recoverNativeContextTurn(store, latest, body.turnId, hostAuth.hostId);
         if (replay) {
+          if (nativeCompaction && visibleRecoverySource) await postNativeCompactionNotice(store, latest, entry, nativeCompaction);
           console.info('[super-master] Native context checkpoint and replay queued.', sessionId, body.turnId, runnerEpoch(replay.session));
           return { status: 201, jsonBody: { nativeContextReplayed: true }, completedOutboxId: replay.completedOutboxId };
         }
@@ -1298,6 +1317,7 @@ async function handleAppendMessage(request, {
         && failurePhase === 'pre_start' && entry.zeroSideEffect === true
         && (body.externalSessionId == null || body.externalSessionId === '' || body.externalSessionId === previousNativeContextId);
       const contextLost = latest.nativeContextNeedsCheckpoint === true || failurePhase === 'native_context'
+        || (nativeCompaction?.failedCount > 0 && body.nativeContext !== true)
         || Boolean(previousNativeContextId && !sameContextBeforeSend && previousNativeContextId !== observedNativeContextId);
       const { result: committed } = await store.mutateSession(sessionId, (current) => {
         if (current.superMasterLease?.token !== latest.superMasterLease.token || current.hostId !== hostAuth.hostId
@@ -2060,11 +2080,14 @@ async function handleAppendMessage(request, {
     await settleWorkOrderExecutionReceipt({ store, session, sessionId, hostAuth, body, message, settleQueue, orphanRecovery });
   }
 
+  const phaseChange = body.turnId && await rolloverCoordinatorAfterTurn(store, session);
+
   return {
     status: 201,
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
       message,
+      ...(phaseChange ? { phaseChange } : {}),
       ...(handoff ? { handoff } : {}),
       ...(batchDispatched ? { batch: batchDispatched } : {}),
     },
@@ -2166,68 +2189,9 @@ function buildPromptWithReplyQuote(prompt, replyCtx) {
   return `[${quoteLabel}（messageId=${replyCtx.messageId}，发送者=${replyCtx.senderName}）]\n> ${quotedLines}\n\n[用户当前回复]\n${cleanPrompt}`;
 }
 
-async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
-  const sessionId = sanitizeId(request.params && request.params.sessionId);
-  if (!sessionId) return { status: 400, jsonBody: { error: 'Missing sessionId' } };
-
-  const member = authenticateMemberRequest(request);
-  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
-
-  const store = getStore();
-  const session = await store.getSession(sessionId);
-  if (!session || session.sessionRole === ROUTED_FOLLOWUP_ROLE) return { status: 404, jsonBody: { error: 'Session not found' } };
-  if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
-    return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
-  }
-
-  const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
-  if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
-    return { status: 403, jsonBody: { error: 'Host not permitted.' } };
-  }
-
-  let body = {};
-  try {
-    body = await request.json();
-  } catch {
-    return { status: 400, jsonBody: { error: 'Invalid JSON body.' } };
-  }
-  if (!isPlainObject(body)) {
-    return { status: 400, jsonBody: { error: 'JSON body must be an object.' } };
-  }
-  if (allowContentAlias && Object.hasOwn(body, 'prompt') && Object.hasOwn(body, 'content') && body.prompt !== body.content) {
-    return { status: 400, jsonBody: { error: 'Specify either prompt or content, not conflicting values.' } };
-  }
-  const promptInput = allowContentAlias && !Object.hasOwn(body, 'prompt') ? body.content : body.prompt;
-  body = { ...body, prompt: String(promptInput || '').trim() };
-  if (body.allowLocalEditOnce === true && !canRequestProjectLeadLocalEdit(session, member)) {
-    return projectLocalEditForbidden();
-  }
-  if (isProjectCoordinator(session) && !await activeProjectForLead(store, session)) {
-    return { status: 409, jsonBody: { error: 'Open the current Project Lead chat before sending.', code: 'PROJECT_SESSION_UNAVAILABLE' } };
-  }
-  if (body.deliveryMode === 'queue') {
-    return require('./sessionQueue').enqueueSessionTurn(request, body);
-  }
-  if ((isInteractiveSuperMasterSession(session) || isInteractiveProjectLead(session)) && String(body.deliveryMode || '').toLowerCase() === 'steer') {
-    return require('./sessionQueue').enqueueSessionTurn(request, {
-      ...body,
-      clientItemId: body.clientItemId ?? crypto.randomUUID(),
-      replyTo: body.replyToMessageId ? { ...(isPlainObject(body.replyTo) ? body.replyTo : {}), messageId: body.replyToMessageId } : null,
-    }, { steer: true });
-  }
-  if (session.isSuperMaster) {
-    return require('./sessionQueue').submitInteractiveSessionTurn(store, session, member, body);
-  }
-  return require('./sessionQueue').submitSessionTurn(store, sessionId, member, body);
-}
-
 function preparationConflict() {
   const { QueueError } = require('../lib/sessionQueue');
   return new QueueError(409, 'Preparation was cancelled or replaced; command was not dispatched.');
-}
-
-function projectLocalEditForbidden() {
-  return { status: 403, jsonBody: { error: 'Only the Project Owner can grant local execution for a Project Lead turn.' } };
 }
 
 async function submitTurnForMember(store, session, member, body, options = {}) {
@@ -2783,6 +2747,20 @@ async function submitDirectTurn({
     session = compacted.session;
     compactNotice = compacted.message;
     if (compactNotice) history = [...history, compactNotice];
+  } else if (isProjectLeadTurn) {
+    const host = hostMap.get(session.hostId);
+    const reason = coordinatorContextSwitchReason(session, history, host);
+    if (reason) {
+      try {
+        const checkpoint = await compactProjectLead(store, session, host, {
+          reason, preparationOwner: options.preparationOwner, excludeMessageId: inputMessageId,
+        });
+        session = checkpoint.session;
+        compactNotice = checkpoint.message;
+      } catch (error) {
+        if (error.code !== 'PROJECT_COORDINATOR_BUSY') throw error;
+      }
+    }
   }
   const ownSlot = inputOutboxId && session.superMasterActiveTurns?.[options.turnId]?.sourceMessageId === inputMessageId
     ? options.turnId : null;
@@ -2791,9 +2769,16 @@ async function submitDirectTurn({
   }
   const turnId = options.turnId || `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const rawReplyToMessageId = sanitizeId(body.replyToMessageId);
-  const replyCtx = rawReplyToMessageId
+  let replyCtx = rawReplyToMessageId
     ? await resolveReplyToContext(store, sessionId, rawReplyToMessageId)
     : null;
+  if (rawReplyToMessageId && !replyCtx && usesRunnerLedger && session.previousSessionId) {
+    const previous = await store.getSession(session.previousSessionId);
+    if (previous?.automaticRolloverReason && previous.nextSessionId === sessionId && previous.memberId === member.memberId
+      && canMemberAccessSession(member, previous, nodeMap.get(previous.hostId) || null, nodeMap)) {
+      replyCtx = await resolveReplyToContext(store, previous.sessionId, rawReplyToMessageId);
+    }
+  }
   const replyToMessageId = replyCtx ? replyCtx.messageId : '';
   const { project, effectivePrompt, projectSender, projectTurnFields } = await prepareProjectCoordinatorTurn(
     store, session, member, buildPromptWithReplyQuote(prompt, replyCtx));

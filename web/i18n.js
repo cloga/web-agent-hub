@@ -57,7 +57,7 @@
     coordinatorPrReady: ['工作区可创建 PR', 'PR-ready workspace'], coordinatorPrUnverified: ['PR 未验证', 'PR unverified'],
     coordinatorRam: ['内存 {0}%', 'RAM {0}%'], coordinatorRamUnknown: ['内存未知', 'RAM unknown'],
     coordinatorPhase: ['会话阶段', 'Session lifecycle'],
-    coordinatorRollover: ['开启新阶段', 'Start a new phase'], coordinatorCompact: ['压缩上下文', 'Compact context'],
+    coordinatorRollover: ['开启新阶段', 'Start a new phase'],
     coordinatorReset: ['重置并交接新会话', 'Reset and hand over'],
     coordinatorResetText: ['归档当前阶段、隔离运行中的轮次，并将近期上下文与活跃工单交接至新会话。',
       'Archive the current phase, isolate running turns, and hand recent context and active work orders to a new session.'],

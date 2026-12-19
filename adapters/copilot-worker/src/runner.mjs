@@ -2983,6 +2983,9 @@ export function createCopilotRunner({
       effectiveSdkSid = session && session.sessionId ? String(session.sessionId) : (existingSid || '');
       let nativeCompactionFailed = false;
       let nativeCompaction;
+      const compactionReceipt = () => nativeCompaction || failedCompactionCount ? {
+        nativeCompaction: { ...nativeCompaction, ...(failedCompactionCount ? { failedCount: failedCompactionCount } : {}) },
+      } : {};
       let failedCompactionCount = 0;
       const pendingCompactions = new Map();
       const readNativeCompactionState = async (probe) => {
@@ -3123,7 +3126,7 @@ export function createCopilotRunner({
             if (evType === 'session.compaction_start') {
               pendingCompactions.set(evData.compactionAttemptId || '', ev);
               activity.touch();
-              ctx.onTool?.('正在原生压缩上下文…');
+              ctx.onTool?.('Copilot 正在原生压缩上下文…');
             } else if (evType === 'session.compaction_complete') {
               pendingCompactions.delete(evData.compactionAttemptId || '');
               const success = evData.success === true;
@@ -3140,7 +3143,7 @@ export function createCopilotRunner({
                 }
               }
               activity.touch();
-              ctx.onTool?.(success ? '原生上下文压缩完成，继续处理…' : '原生上下文压缩异常，将重建会话检查点…');
+              ctx.onTool?.(success ? 'Copilot 原生压缩完成，继续处理…' : 'Copilot 原生压缩未成功，当前轮次继续处理…');
             }
           }
           if (evType === 'tool.execution_start' && !ev?.checkpoint) {
@@ -3253,9 +3256,7 @@ export function createCopilotRunner({
           ...(configuredModel ? { configuredModel } : {}),
           responseEvidence: copilotReplyEvidence(state),
           ...(nativeContextVerified ? { nativeContext: true } : {}),
-          ...(nativeCompaction || failedCompactionCount ? { nativeCompaction: {
-            ...nativeCompaction, ...(failedCompactionCount ? { failedCount: failedCompactionCount } : {}),
-          } } : {}),
+          ...compactionReceipt(),
           ...(nativeContextCheckpointRequired ? { nativeContextCheckpointRequired } : {}),
            ...(contextUsage || assistantUsage ? { copilotUsage: { ...contextUsage, ...assistantUsage } } : {}),
           telemetry: {
@@ -3267,6 +3268,7 @@ export function createCopilotRunner({
       } catch (error) {
         if (!enteredSendAndWait && error?.failurePhase === 'native_context') throw error;
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);
+        Object.assign(err, compactionReceipt());
         turnAuthFailed = isCopilotAuthError(err.message);
         if (turnAuthFailed) quota.invalidateAuth(false);
         err.telemetry = telemetry.snapshot();
@@ -3545,7 +3547,7 @@ export function createCopilotRunner({
           const msg = err && err.message ? err.message : String(err || '');
           const transientPreStart = err?.failurePhase === 'pre_start' && err.zeroSideEffect === true
             && (SDK_DISCONNECT_RE.test(msg) || msg.startsWith('Copilot SDK 恢复会话超时'));
-          if (needsNativeResume && !transientPreStart) {
+          if ((needsNativeResume || (nativeEligible && err?.nativeCompaction?.failedCount > 0)) && !transientPreStart) {
             writeNativeBinding(bindingKey, '!checkpoint');
             if (err?.zeroSideEffect === true && err.failurePhase !== 'mid_turn') {
               throw nativeFailure(formatCopilotError(msg, copilotBin));

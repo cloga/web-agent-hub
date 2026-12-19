@@ -43,3 +43,13 @@ Single and batched follow-up wakes reuse the same checkpoint gate under their ex
 
 - Warm-start prompts tag the active runner epoch as a same-host checkpoint or cross-host handover and include the transition reason. The ordinary Hub compaction notice records whether the trigger was manual, native checkpoint recovery, or legacy pressure. The queue's atomic recovery path stays silent and carries the native recovery reason in the resumed prompt instead.
 - Allow the SDK readback threshold to differ from the requested 81% by at most 0.4 percentage points of the prompt token limit. This tolerates token/block rounding while still excluding the disabled 80% default. Real mismatches log observed and expected tokens and the prompt budget. Live primary SDK compaction start and completion refresh the activity lease and use the existing tool status relay; replayed and subagent events do not. DSH has no equivalent native SDK event or threshold readback and retains Hub checkpointing.
+
+## Chief and Project Lead phase policy (verified 2026-12-19)
+
+Recheck when the SDK compaction event, DSH runner event surface, or phase/queue lease contract changes. The [Copilot SDK event schema](https://github.com/github/copilot-sdk/blob/main/nodejs/src/generated/session-events.ts) distinguishes compaction start from its applied outcome. Transport count and failure statistics independently of context attestation; a failed notice never certifies the next turn's context.
+
+Use the existing phase lease and [Azure Table conditional write](https://learn.microsoft.com/en-us/rest/api/storageservices/update-entity2) for Hub handover. On native-context loss or legacy pressure, the idle coordinator archives its old phase and records a successor with an automatic reason. Foreground ingress and hidden wake routing resolve that successor before accepting input. A waiting queue or a zero-side-effect inline replay retains its session ID and uses the existing checkpoint fence instead. DSH exposes no comparable native start/completion hook; Project Lead on DSH follows the Hub pressure and handover path rather than synthesizing a Copilot event.
+
+When PubSub or history polling reports an unknown successor, the browser resolves it through the authorized session list. A one-turn Project Lead local-edit grant is checked on the resolved phase before submission or queue changes, without transferring the grant to subsequent turns.
+
+The handover, Project Lead, adapter transport and Web viewport tests distinguish the automatic phase, checkpoint fallback, and native completion paths. Deployed asset versions are stamped from content hashes in SWA build output; do not hand-edit `?v=` in the source HTML.

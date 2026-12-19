@@ -713,7 +713,6 @@
     smPolicyStatus: document.getElementById('sm-policy-status'),
     smPolicySaveBtn: document.getElementById('sm-policy-save-btn'),
     smRolloverBtn: document.getElementById('sm-rollover-btn'),
-    smCompactBtn: document.getElementById('sm-compact-btn'),
     smResetBtn: document.getElementById('sm-reset-btn'),
     smResetConfirm: document.getElementById('sm-reset-confirm'),
     smResetConfirmText: document.getElementById('sm-reset-confirm-text'),
@@ -9833,7 +9832,7 @@
   }
 
   function setCoordinatorPhaseButtons(enabled) {
-    for (const button of [els.smResetBtn, els.smRolloverBtn, els.smCompactBtn]) button.disabled = !enabled;
+    for (const button of [els.smResetBtn, els.smRolloverBtn]) button.disabled = !enabled;
   }
 
   function showCoordinatorError(element, message) {
@@ -10121,7 +10120,6 @@
     els.smPolicySaveBtn.addEventListener('click', () => { saveSuperMasterPolicyDraft(); });
   }
   els.smRolloverBtn.addEventListener('click', () => { void runCoordinatorPhase('rollover'); });
-  els.smCompactBtn.addEventListener('click', () => { void runCoordinatorPhase('compact'); });
   els.smResetBtn.addEventListener('click', () => {
     const sessionId = coordinatorSettings?.session?.sessionId;
     if (!sessionId) return;
@@ -10190,7 +10188,7 @@
         return;
       }
       if (action === 'reset') await resetSuperMasterSession({ carryQueue, errorTarget: coordinatorPhaseError });
-      else await rolloverSuperMasterSession({ compact: action === 'compact', errorTarget: coordinatorPhaseError });
+      else await rolloverSuperMasterSession({ errorTarget: coordinatorPhaseError });
       return;
     }
     context.phasePending = true;
@@ -10255,6 +10253,34 @@
     else renderSessions();
   }
 
+  let pinnedCoordinatorPhase = '';
+  let queueingComposerDraft = false;
+  async function followAutomaticCoordinatorPhase(change, receipt) {
+    const previousId = change?.previousSessionId;
+    const nextId = change?.sessionId;
+    const canFollow = () => state.activeSessionId === previousId && pinnedCoordinatorPhase !== previousId
+      && (receipt || (!state.sendingTurn && !queueingComposerDraft));
+    if (change?.automatic !== true || !nextId || nextId === previousId || !canFollow()) return false;
+    const previous = receipt?.previousSession || getActiveSession();
+    if (!previous?.isSuperMaster && !isProjectLead(previous)) return false;
+    let next = receipt?.session || state.sessions.find((session) => session.sessionId === nextId);
+    if (!next) {
+      await loadSessions('', { skipAutoSelect: true });
+      next = state.sessions.find((session) => session.sessionId === nextId);
+    }
+    if (!next || next.sessionId !== nextId || next.previousSessionId !== previousId
+      || (isProjectLead(previous) ? !sameProjectPhaseScope(previous, next) : !next.isSuperMaster) || !canFollow()) return false;
+    const draft = els.promptInput.value;
+    if (draft && !readDraft(nextId)) saveDraft(nextId, draft);
+    rememberSuperMasterTransition(next, receipt?.previousSession || {
+      ...previous, nextSessionId: nextId, archivedAt: previous.archivedAt || new Date().toISOString(),
+    }, { carryQueue: false });
+    if (coordinatorSettings?.session?.sessionId === previousId) closeSuperMasterPolicyModal();
+    await selectSession(nextId, { expandTree: false });
+    if (isProjectLead(next)) await window.HubProjects?.refreshLedger();
+    return true;
+  }
+
   function countCoordinatorQueuedTurns(sessionId) {
     return state.queuedTurns.filter((item) => item?.sessionId === sessionId).length;
   }
@@ -10273,7 +10299,7 @@
   }
 
   async function resetSuperMasterSession({ carryQueue, errorTarget = els.smPolicyError } = {}) {
-    if (els.smResetConfirmBtn?.disabled || els.smRolloverBtn?.disabled || els.smCompactBtn?.disabled) return;
+    if (els.smResetConfirmBtn?.disabled || els.smRolloverBtn?.disabled) return;
     const active = getActiveSession();
     if (!active?.isSuperMaster || active.archivedAt) return;
     const shouldCarry = typeof carryQueue === 'boolean'
@@ -10284,7 +10310,6 @@
     if (els.smResetConfirmBtn) els.smResetConfirmBtn.disabled = true;
     if (els.smResetCancelBtn) els.smResetCancelBtn.disabled = true;
     if (els.smRolloverBtn) els.smRolloverBtn.disabled = true;
-    if (els.smCompactBtn) els.smCompactBtn.disabled = true;
     if (errorTarget) errorTarget.classList.add('hidden');
     try {
       const data = await api('/api/super-master/session/reset', {
@@ -10320,7 +10345,6 @@
       if (els.smResetConfirmBtn) els.smResetConfirmBtn.disabled = false;
       if (els.smResetCancelBtn) els.smResetCancelBtn.disabled = false;
       if (els.smRolloverBtn) els.smRolloverBtn.disabled = false;
-      if (els.smCompactBtn) els.smCompactBtn.disabled = false;
       const currentActive = state.sessions.find((s) => s.sessionId === state.activeSessionId);
       if (els.smResetBtn) {
         els.smResetBtn.disabled = !Boolean(currentActive && currentActive.isSuperMaster && !currentActive.archivedAt);
@@ -10335,8 +10359,8 @@
     button.textContent = inlineSuperMasterRolloverPending ? '正在开启…' : '开启新阶段';
   }
 
-  async function rolloverSuperMasterSession({ compact = false, inline = false, errorTarget = els.smPolicyError } = {}) {
-    const buttons = [els.smRolloverBtn, els.smCompactBtn].filter(Boolean);
+  async function rolloverSuperMasterSession({ inline = false, errorTarget = els.smPolicyError } = {}) {
+    const buttons = [els.smRolloverBtn, els.smResetBtn];
     if (inlineSuperMasterRolloverPending || buttons.some((button) => button.disabled)) return;
     const active = getActiveSession();
     if (!active?.isSuperMaster || (inline && !isWritableSuperMasterSession(active))) return;
@@ -10347,7 +10371,7 @@
     }
     errorTarget?.classList.add('hidden');
     try {
-      const data = await api(`/api/super-master/session/${compact ? 'compact' : 'rollover'}`, {
+      const data = await api('/api/super-master/session/rollover', {
         method: 'POST', body: JSON.stringify({ sessionId: active.sessionId }),
       });
       rememberSuperMasterTransition(data.session, data.previousSession, { carryQueue: false });
@@ -10362,7 +10386,7 @@
         }
       }
       closeSuperMasterPolicyModal();
-      showTurnRailPreview('Super Master', data.notice || (compact ? '已原地压缩上下文。' : '已开启新阶段，旧阶段仍可回看。'), 4000);
+      showTurnRailPreview('Super Master', data.notice || '已开启新阶段，旧阶段仍可回看。', 4000);
     } catch (error) {
       if (inline) {
         showTurnRailPreview('开启新阶段失败', formatSyncNetworkError(error, '请重试。'), 5000, { tone: 'error' });
@@ -11144,10 +11168,12 @@
     return query;
   }
 
-  function buildContextDivider(content, { reset = false, native = false, action, label, onClick } = {}) {
+  function buildContextDivider(content, { reset = false, automatic = false, native = false, failed = false, action, label, onClick } = {}) {
     const divider = document.createElement('div');
     divider.className = reset ? 'context-compact-divider context-reset-divider' : 'context-compact-divider';
     if (native) divider.classList.add('context-native-compact-divider');
+    if (failed) divider.classList.add('context-native-compact-failed');
+    if (automatic) divider.classList.add('context-automatic-phase-divider');
     divider.setAttribute('role', 'status');
     if (!action) {
       divider.textContent = content;
@@ -11456,33 +11482,35 @@
         const previousId = typeof m.resetMeta.previousSessionId === 'string' ? m.resetMeta.previousSessionId.trim() : '';
         appendRow(buildContextDivider(m.content || '已重置并交接至新会话。', previousId
           && (!isProjectLead(activeSession) || projectPhaseInView(activeSession, previousId)) ? {
-          reset: true, action: 'open-previous-sm-phase', label: '回看上一阶段', onClick: () => openSuperMasterPhase(previousId),
-        } : { reset: true }));
+          reset: true, automatic: m.resetMeta.automatic === true,
+          action: 'open-previous-sm-phase', label: '回看上一阶段', onClick: () => openSuperMasterPhase(previousId),
+        } : { reset: true, automatic: m.resetMeta.automatic === true }));
         continue;
       }
       if (m.role === 'system' && m.compactMeta) {
         const native = m.compactMeta.native === true;
         let action;
-        if (msgIdx === latestCompactIndex && !(native && state.messagePaging.hasNewer)) {
+        if (msgIdx === latestCompactIndex && !state.messagePaging.hasNewer && !isArchivedChatPhase(activeSession)) {
           if (isProjectLead(activeSession)) {
             action = {
               action: 'inline-project-rollover', label: '开启新阶段',
               onClick: () => changeProjectLeadPhase('rollover').catch((error) =>
                 showTurnRailPreview('开启新阶段失败', error.message, 5000, { tone: 'error' })),
             };
-          } else if (native) {
+          } else if (isWritableSuperMasterSession(activeSession) && !native && !m.compactMeta.reason) {
+            action = { action: 'inline-sm-reset', label: '重置并交接', onClick: openInlineSuperMasterResetConfirm };
+          } else if (isWritableSuperMasterSession(activeSession)) {
             action = {
               action: 'inline-sm-rollover',
               onClick: () => {
-                if (state.activeSessionId === activeSession.sessionId) rolloverSuperMasterSession({ compact: false, inline: true });
+                if (state.activeSessionId === activeSession.sessionId) rolloverSuperMasterSession({ inline: true });
               },
             };
-          } else {
-            action = { action: 'inline-sm-reset', label: '重置并交接', onClick: openInlineSuperMasterResetConfirm };
           }
         }
-        const divider = buildContextDivider(m.content, { native, ...action });
-        divider._renderSignature = JSON.stringify([m.content, native, action?.action]);
+        const failed = native && m.compactMeta.failed === true;
+        const divider = buildContextDivider(m.content, { native, failed, ...action });
+        divider._renderSignature = JSON.stringify([m.content, native, failed, action?.action]);
         appendRow(divider);
         continue;
       }
@@ -14503,6 +14531,11 @@
       serverQueue.accept(env.payload, env.sessionId);
       return;
     }
+    if (env.type === 'session.phase.changed' && env.sessionId === env.payload?.previousSessionId) {
+      void followAutomaticCoordinatorPhase(env.payload).catch((error) =>
+        console.warn('[coordinator-phase] Waiting for history to reconcile the new phase.', error.message));
+      return;
+    }
     const targetSid = env.sessionId || state.activeSessionId;
     const isActive = !env.sessionId || env.sessionId === state.activeSessionId;
     const roomSession = state.sessions.find((s) => s.sessionId === targetSid);
@@ -15267,6 +15300,9 @@
     exitGameRoomView();
     const prevSessionId = state.activeSessionId;
     const changed = prevSessionId !== sessionId;
+    if (changed) {
+      pinnedCoordinatorPhase = isArchivedChatPhase(state.sessions.find((s) => s.sessionId === sessionId)) ? sessionId : '';
+    }
     if (changed && prevSessionId) githubAuth?.leaveSession(prevSessionId);
     if (changed && queueEdit) finishQueueEdit();
     if (changed && els.promptInput && (prevSessionId || els.promptInput.value)) {
@@ -15690,6 +15726,10 @@
     const knownHistory = isPoll && !paging.viewingOlder && state.messages.length && paging.nativeHistoryRevision
       ? `&knownHistoryRevision=${encodeURIComponent(paging.nativeHistoryRevision)}` : '';
     const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=60${knownHistory}`);
+    if (isPoll && requestSeq === state.loadMessagesSeq && data.session?.automaticRolloverReason && data.session.nextSessionId
+      && await followAutomaticCoordinatorPhase({ automatic: true, previousSessionId: sessionId, sessionId: data.session.nextSessionId })) {
+      return;
+    }
     if (data.queueSnapshot) serverQueue.accept(data.queueSnapshot, sessionId);
     if (data.session?.queuedTurns) serverQueue.accept({
       sessionId, queuedTurns: data.session.queuedTurns, editLock: data.session.queueEditLock,
@@ -18554,7 +18594,7 @@
         }
         if (queuedSteerBody) {
           const acknowledged = result?.queued
-            ? result.queued === true && QueueManager.isQueueSnapshot(result, targetSessionId)
+            ? result.queued === true && QueueManager.isQueueSnapshot(result, result.phaseChange?.sessionId || targetSessionId)
             : typeof result?.turnId === 'string' && result.turnId
               && typeof result.message?.messageId === 'string' && result.message.messageId;
           if (!acknowledged) throw new Error('未收到有效的提交回执，请用原草稿重试。');
@@ -18568,6 +18608,14 @@
         state.pendingComposerSteer = null;
       }
       if (turnReasoningOverride?.effort) clearComposerReasoningOverride(targetSessionId, turnReasoningOverride);
+      if (data.phaseChange) {
+        try {
+          await followAutomaticCoordinatorPhase(data.phaseChange, data);
+        } catch (error) {
+          console.warn('[coordinator-phase] Message accepted; history will reconcile the new phase.', error.message);
+        }
+        targetSessionId = data.phaseChange.sessionId;
+      }
       if (data.queued) {
         serverQueue.accept(data, targetSessionId);
         if (state.activeSessionId === targetSessionId) {
@@ -18760,7 +18808,7 @@
   async function enqueueComposerDraft() {
     const sessionId = state.activeSessionId;
     const activeSession = getActiveSession();
-    if (!sessionId || isReadonlyWatchSession(activeSession)) return;
+    if (!sessionId || queueingComposerDraft || isReadonlyWatchSession(activeSession)) return;
     const turnReasoningOverride = getComposerReasoningOverride(activeSession);
     if (activeSession?.isSuperMaster && turnReasoningOverride?.effort) {
       showMsgActionToast('旧版仅本轮推理不支持排队，请关闭覆写后加入队列。');
@@ -18775,8 +18823,9 @@
     }
     if (!raw.trim() && !attachments.length) return;
     const allowLocalEditOnce = window.HubProjects?.takeLocalEditOverride(sessionId);
+    queueingComposerDraft = true;
     try {
-      await serverQueue.append(sessionId, {
+      const data = await serverQueue.append(sessionId, {
         prompt: raw.trim(), attachments,
         replyTo: replyTo ? {
           messageId: replyTo.messageId, role: replyTo.role, senderName: replyTo.senderName, excerpt: replyTo.snippet,
@@ -18793,7 +18842,16 @@
         && attachments.every((item, index) => state.pendingAttachments[index] === item)) {
         consumeComposerDraft();
       }
-    } catch (err) { alert(`加入队列失败，输入内容已保留，请重试：${err.message}`); }
+      if (data.phaseChange) {
+        serverQueue.accept(data, data.phaseChange.sessionId);
+        await followAutomaticCoordinatorPhase(data.phaseChange, data).catch((error) =>
+          console.warn('[coordinator-phase] Queue accepted; history will reconcile the new phase.', error.message));
+      }
+    } catch (err) {
+      alert(`加入队列失败，输入内容已保留，请重试：${err.message}`);
+    } finally {
+      queueingComposerDraft = false;
+    }
   }
 
   async function submitComposerDraft(deliveryMode) {

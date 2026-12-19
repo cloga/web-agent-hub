@@ -137,11 +137,12 @@ test('real enqueue helper retains composer on failure and never clears another s
   };
   const els = { promptInput: { value: 'draft' } };
   const sent = [];
+  const alerts = [];
   const session = { sessionId: 'a', hostId: 'host-a', workspaceId: 'repo-a' };
   const once = { hostId: session.hostId, workspaceId: session.workspaceId, effort: 'auto' };
   const composerReasoningOverrides = new Map([[session.sessionId, once]]);
   const context = actualFunctions(['composerModelOverride', 'getComposerReasoningOverride', 'clearComposerReasoningOverride', 'enqueueComposerDraft'], {
-    state, els, getActiveSession: () => session, isReadonlyWatchSession: () => false,
+    state, els, queueingComposerDraft: false, getActiveSession: () => session, isReadonlyWatchSession: () => false,
     canEditComposerReasoning: () => true, composerReasoningOverrides, renderSuperMasterReasoningPicker() {},
     window: { HubProjects: { takeLocalEditOverride(sessionId) {
       assert.equal(sessionId, 'a');
@@ -150,12 +151,13 @@ test('real enqueue helper retains composer on failure and never clears another s
       return selected;
     } } },
     snapshotPageContext: () => ({ path: '/at-enqueue' }),
-    alert() {}, consumeComposerDraft() { consume++; },
+    alert(message) { alerts.push(message); }, consumeComposerDraft() { consume++; },
     serverQueue: { async append(sessionId, body) {
       sent.push({ sessionId, body });
       if (fail) throw new Error('offline');
       state.activeSessionId = 'b';
       els.promptInput.value = 'other session draft';
+      return snapshot(sessionId, 1);
     } },
   });
   await context.enqueueComposerDraft();
@@ -178,6 +180,8 @@ test('real enqueue helper retains composer on failure and never clears another s
   assert.equal(composerReasoningOverrides.has('a'), false);
   assert.equal(els.promptInput.value, 'other session draft');
   assert.equal(consume, 0);
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0], /offline/);
 });
 
 test('real cancel releases captured lock and retains draft even when release fails', async () => {

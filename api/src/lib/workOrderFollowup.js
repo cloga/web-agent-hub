@@ -1283,7 +1283,7 @@ async function wakeWorkOrderFollowup({
     return res.workOrder;
   }
 
-  const parent = await resolveFollowupOwnerSession(store, latest, { includeRollingOver: true });
+  let parent = await resolveFollowupOwnerSession(store, latest, { includeRollingOver: true });
   if (deferBackgroundWakeForHuman(parent, { nowMs, urgent: isUrgentFollowupTrigger(latest) })) return latest;
   if (!parent || !(await authorizeRunner(parent, latest))) {
     const res = await disposeWorkOrderFollowup(store, roomId, workOrderId, {
@@ -1293,6 +1293,11 @@ async function wakeWorkOrderFollowup({
     return res.workOrder;
   }
 
+  const nextPhase = await require('./coordinatorPhase').prepareBackgroundCoordinatorPhase(store, parent);
+  if (nextPhase.sessionId !== parent.sessionId) {
+    if (!await authorizeRunner(nextPhase, latest)) return latest;
+    parent = nextPhase;
+  }
   const leaseStartedAt = Date.now();
   const leaseUntil = nowMs + FOLLOWUP_LEASE_MS;
   const nextAttempt = Number(hook.wakeAttempts || 0) + 1;

@@ -203,14 +203,17 @@ function createSuperMasterVerificationHandlers({
       if (isProjectCoordinator(session)) {
         const project = await activeCoordinatorProject(store, session);
         if (!project || member.role !== ROLES.OWNER || member.memberId !== project.ownerMemberId) return null;
-        const [policy, { hostMap }] = await Promise.all([
+        const [policy, { hostMap }, history] = await Promise.all([
           loadSuperMasterPolicy(store, member, { orchestrateOnly: true }),
           loadNodeAndHostMaps(store),
+          prepareCheckpoint ? store.listMessagePage(session.sessionId, { limit: 80 }) : null,
         ]);
         let runnerSession = session;
-        if (prepareCheckpoint && runnerSession.nativeContextNeedsCheckpoint) {
+        const host = hostMap.get(session.hostId);
+        const reason = history && require('./coordinatorContext').coordinatorContextSwitchReason(session, history.messages, host);
+        if (reason) {
           try {
-            const compacted = await compactProjectLead(store, runnerSession, hostMap.get(runnerSession.hostId));
+            const compacted = await compactProjectLead(store, runnerSession, host, { reason });
             runnerSession = compacted.session;
           } catch (error) {
             if (error?.code === 'PROJECT_COORDINATOR_BUSY') return null;
@@ -234,7 +237,7 @@ function createSuperMasterVerificationHandlers({
       ]);
       // Legacy singleton reconciliation shares the sweep deadline but does not receive the batch's deferredRooms.
       const activeWorkOrders = deferredRooms || roomSweepSignal() ? followupOrders : undefined;
-      const { session: runnerSession } = prepareCheckpoint && (session.nativeContextNeedsCheckpoint || session.nativeContextSessionId)
+      const { session: runnerSession } = prepareCheckpoint
         ? await compactSuperMaster(store, session, member, nodeMap, hostMap, {
           automatic: true, background: true, messages: history.messages, activeWorkOrders,
         })
@@ -615,9 +618,9 @@ function createSuperMasterVerificationHandlers({
         '前置自治恢复预算已用完，需排查或改派。', hasAutonomyExhaustionSignal,
         { evidence: workOrder.verificationEvidence || '前置自治恢复预算已用完。' }) };
     }
-    const smSession = await resolveLeadTriageParent(store, workOrder);
+    let smSession = await resolveLeadTriageParent(store, workOrder);
     if (!smSession) return null;
-    const smSessionId = smSession.sessionId;
+    let smSessionId = smSession.sessionId;
     const member = loadMembers().find((m) => m && m.memberId === smSession.memberId);
     if (!member) throw new Error('Super Master verification owner is unavailable.');
     const policy = await loadSuperMasterPolicy(store, member);
@@ -777,6 +780,10 @@ function createSuperMasterVerificationHandlers({
       && !order.appends?.some((append) => ['running', 'queued'].includes(append.status))
       && ['', 'pending_delivery', 'pending_verification'].includes(order.verificationStatus || '')
       && !alreadyNotified(order);
+    if (currentDelivery(workOrder)) {
+      smSession = await require('./coordinatorPhase').prepareBackgroundCoordinatorPhase(store, smSession);
+      smSessionId = smSession.sessionId;
+    }
     const { workOrder: markedWo, result: markResult } = await store.mutateWorkOrder(roomId, workOrder.workOrderId, (latest) => {
       if (!currentDelivery(latest)) return { abort: true };
       return {
