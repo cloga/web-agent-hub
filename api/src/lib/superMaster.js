@@ -177,8 +177,11 @@ const MAX_CUSTOM_GUARDS = 20;
 const MAX_CUSTOM_GUARD_CHARS = 200;
 const MAX_CAPABILITY_PACKS = 8;
 const MAX_CAPABILITY_PACK_DESC_CHARS = 160;
-const MAX_ACCEPTANCE_CRITERIA = 10;
-const MAX_ACCEPTANCE_CRITERION_CHARS = 240;
+const MAX_WORK_ORDER_PROMPT_CHARS = 32000;
+const MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS = 64000;
+const MAX_WORK_ORDER_APPEND_CHARS = 32000;
+const MAX_ACCEPTANCE_CRITERIA = 20;
+const MAX_ACCEPTANCE_CRITERION_CHARS = 1000;
 const MAX_VERIFICATION_REJECTIONS = 2;
 const LOSSLESS_INTERNAL_REFACTOR_POLICY = [
   'Lossless Internal Refactor Boundary (L1/L2 internal implementation freedom): internal storage, design or code organization changes continue autonomously when ALL five invariants hold:',
@@ -651,6 +654,51 @@ function evaluateSuperMasterActionPolicy(policy, actionKey, { explicitApproval =
   return { allowed: true, decision };
 }
 
+function cleanAcceptanceCriterion(item) {
+  return String(item || '').trim().replace(/^(?:(?:[-*•]|\d+[.)])(?:\s+|$))+/, '');
+}
+
+function validateAcceptanceCriteriaInput(raw) {
+  if (!raw) return { ok: true, items: [] };
+  const rawList = Array.isArray(raw)
+    ? raw
+    : (typeof raw === 'string' ? raw.split(/\r?\n/) : []);
+  const items = [];
+  const seen = new Set();
+  for (const rawItem of rawList) {
+    const text = cleanAcceptanceCriterion(rawItem);
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    items.push(text);
+  }
+  if (items.length > MAX_ACCEPTANCE_CRITERIA) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'TOO_MANY_ACCEPTANCE_CRITERIA',
+      field: 'acceptanceCriteria',
+      actualCount: items.length,
+      maxCount: MAX_ACCEPTANCE_CRITERIA,
+      error: `验收标准条数（${items.length} 条）超出上限（${MAX_ACCEPTANCE_CRITERIA} 条），请合并或精简后重试。`,
+    };
+  }
+  for (let index = 0; index < items.length; index += 1) {
+    if (items[index].length > MAX_ACCEPTANCE_CRITERION_CHARS) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'ACCEPTANCE_CRITERION_TOO_LONG',
+        field: 'acceptanceCriteria',
+        index,
+        actualLength: items[index].length,
+        maxLength: MAX_ACCEPTANCE_CRITERION_CHARS,
+        error: `验收标准第 ${index + 1} 条长度（${items[index].length} 字符）超出上限（${MAX_ACCEPTANCE_CRITERION_CHARS} 字符），请精简后重试。`,
+      };
+    }
+  }
+  return { ok: true, items };
+}
+
 function normalizeAcceptanceCriteria(raw) {
   if (!raw) return [];
   const rawList = Array.isArray(raw)
@@ -659,7 +707,7 @@ function normalizeAcceptanceCriteria(raw) {
   const out = [];
   const seen = new Set();
   for (const item of rawList) {
-    const text = String(item || '').replace(/^\s*[-*•\d.)]+\s*/, '').trim().slice(0, MAX_ACCEPTANCE_CRITERION_CHARS).trim();
+    const text = cleanAcceptanceCriterion(item).slice(0, MAX_ACCEPTANCE_CRITERION_CHARS).trim();
     if (!text || seen.has(text)) continue;
     seen.add(text);
     out.push(text);
@@ -1732,6 +1780,9 @@ module.exports = {
   MAX_CUSTOM_GUARD_CHARS,
   MAX_CAPABILITY_PACKS,
   MAX_CAPABILITY_PACK_DESC_CHARS,
+  MAX_WORK_ORDER_PROMPT_CHARS,
+  MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS,
+  MAX_WORK_ORDER_APPEND_CHARS,
   MAX_ACCEPTANCE_CRITERIA,
   MAX_ACCEPTANCE_CRITERION_CHARS,
   MAX_VERIFICATION_REJECTIONS,
@@ -1765,6 +1816,7 @@ module.exports = {
   compactSuperMasterDirectory,
   resolveReadonlyCapability,
   loadReadonlyCapabilityFailures,
+  validateAcceptanceCriteriaInput,
   normalizeAcceptanceCriteria,
   buildSuperMasterSystemPrompt,
   escapeXmlText,

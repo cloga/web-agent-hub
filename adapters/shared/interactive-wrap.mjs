@@ -226,7 +226,7 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
       }
       const lane = body.idempotencyKey
         ? ['dispatch-key', room, body.idempotencyKey.slice(0, 120)]
-        : ['dispatch', room, canonicalHubId(body.targetHostId), body.prompt.slice(0, 6000).trim()];
+        : ['dispatch', room, canonicalHubId(body.targetHostId), String(body.prompt || '').trim()];
       return serialize(JSON.stringify(lane), () => send(body));
     },
     denyTool(name, registeredHubTool = false, args) {
