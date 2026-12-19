@@ -86,12 +86,12 @@ async function recover({ store, order, nowMs, loadNodeAndHostMaps, wakeTriage, r
     if (!await authorized(parent)) return;
     const preparationExpired = order.verificationStatus === 'preparing' && Date.parse(order.verificationDeadlineAt) <= nowMs;
     if (!ended && !preparationExpired && order.verificationStatus === 'preparing') {
-      const preparationGuard = (current, lease = order.verificationLeaseUntil) =>
+      const preparationGuard = (current, lease = order.verificationLeaseUntil, expectedRun = order) =>
         eligible(current) && current.verificationStatus === 'preparing' && current.verificationLeaseUntil === lease
-        && current.verificationRunId === order.verificationRunId
-        && current.verifierSessionId === order.verifierSessionId && current.verifierHostId === order.verifierHostId
-        && handbackDelivery(current) === handbackDelivery(order)
-        && !current.verificationHistory?.some(h => h.verificationRunId === order.verificationRunId && h.verdict);
+        && current.verificationRunId === expectedRun.verificationRunId
+        && current.verifierSessionId === expectedRun.verifierSessionId && current.verifierHostId === order.verifierHostId
+        && handbackDelivery(current) === handbackDelivery(expectedRun)
+        && !current.verificationHistory?.some(h => h.verificationRunId === expectedRun.verificationRunId && h.verdict);
       await resumePreparation(store, order.roomId, order, { preparationGuard });
       return;
     }

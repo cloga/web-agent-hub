@@ -203,6 +203,9 @@ Server-generated room follow-ups and summaries capture the same routing binding
 as user-queued turns. Live isolated-verifier pending commands are allowed only
 for their server-registered readonly run while the bound work order is preparing
 or verifying; user submissions and archived/stale verifier runs remain denied.
+Preparation recovery reuses the authorized checkout bound to the verifier
+session. If polling already denied its turn, recovery retains that denial and
+checks current authorization before dispatching a fresh run and turn.
 Steer retains the queued item's original author and approval policy; the member
 requesting Steer is authorized separately, including again at target handoff.
 Active-turn metadata retains the Steer actor until settlement so pending polling

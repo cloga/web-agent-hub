@@ -754,13 +754,13 @@ function createSuperMasterVerificationHandlers({
           delegatedBySuperMaster: true, dispatchSource: 'lead_auto', requestedByHostId: smSession.hostId,
         }),
         preparationGuard: baseRetry
-          ? (latest, leaseUntil) => (leaseUntil
+          ? (latest, leaseUntil, expectedRun) => (leaseUntil
             ? latest?.verificationLeaseUntil === leaseUntil && canRetryVerificationBase(latest)
             : isVerificationBaseRetryDue(latest))
-            && (!opts.preparationGuard || opts.preparationGuard(latest, leaseUntil))
+            && (!opts.preparationGuard || opts.preparationGuard(latest, leaseUntil, expectedRun))
           : routeBlockedToIsolatedVerifier
-          ? (latest, leaseUntil) => isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy })
-            && (!opts.preparationGuard || opts.preparationGuard(latest, leaseUntil))
+          ? (latest, leaseUntil, expectedRun) => isEligibleIsolatedBottleneckBlockedDelivery(latest, { policy })
+            && (!opts.preparationGuard || opts.preparationGuard(latest, leaseUntil, expectedRun))
           : opts.preparationGuard,
       });
       if (result?.deterministic) return { ...result, workOrder: await routeVerifiedFollowup(store, result.workOrder) };
