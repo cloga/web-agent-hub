@@ -3399,8 +3399,7 @@ export class WebAgentHubBridge {
         groupTimeline: payload.groupTimeline || null,
         model: payload.model,
         ...(payload.useHostDefaultModel === true ? { useHostDefaultModel: true } : {}),
-        ...(typeof payload.copilotAccount === 'string' && payload.copilotAccount.trim()
-          ? { copilotAccount: payload.copilotAccount.trim() } : {}),
+        ...(payload.copilotAccount?.trim?.() ? { copilotAccount: payload.copilotAccount.trim() } : {}),
         ...(nativeContextEligible ? {
           nativeContextEligible, nativeContextSessionId: payload.nativeContextSessionId,
           nativeContextNeedsCheckpoint: payload.nativeContextNeedsCheckpoint,
@@ -3591,6 +3590,7 @@ export class WebAgentHubBridge {
         ...(rawTel && rawTel.requestedAgentMode ? { requestedAgentMode: rawTel.requestedAgentMode } : {}),
         ...(rawTel && rawTel.effectiveAgentMode ? { effectiveAgentMode: rawTel.effectiveAgentMode } : {}),
         ...(rawTel && rawTel.agentModeFallback === true ? { agentModeFallback: true } : {}),
+        ...(rawTel?.copilotAccount?.trim?.() ? { copilotAccount: rawTel.copilotAccount.trim() } : {}),
         ...(mergedDelegatedEffort ? { delegatedMaxEffort: mergedDelegatedEffort } : {}),
         ...(runawayTelemetry() ? { runaway: runawayTelemetry() } : {}),
         ...interactiveTelemetry(Math.max(0, runnerCompletedAt - startedAt)),

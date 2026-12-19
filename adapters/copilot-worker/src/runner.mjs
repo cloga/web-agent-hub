@@ -1995,13 +1995,22 @@ export function createCopilotRunner({
   const quota = createCopilotQuotaCollector({
     logger,
     onAvailable: onQuotaAvailable,
-    createClient: () => {
-      const acctCtx = resolveCopilotAccountContext({ configDir: baseConfigDir });
+    listAccounts: () => readCopilotAccountsSnapshot({ configDir: baseConfigDir }).accounts.map((a) => a.login),
+    getActiveAccount: () => readCopilotAccountsSnapshot({ configDir: baseConfigDir }).activeAccount,
+    createClient: (account = '') => {
+      const acctCtx = resolveCopilotAccountContext({ requestedAccount: account, configDir: baseConfigDir });
       const effectiveDir = acctCtx.configDir || baseConfigDir;
+      const quotaEnv = { ...taskEnvironment({}) };
+      if (effectiveDir) {
+        for (const k of Object.keys(quotaEnv)) {
+          if (k.toLowerCase() === 'copilot_home') delete quotaEnv[k];
+        }
+        quotaEnv.COPILOT_HOME = effectiveDir;
+      }
       return new quotaSdk.CopilotClient(buildCopilotClientOptions(quotaSdk, {
         copilotBin,
         cliArgs: buildBaseCopilotArgs({ disableBuiltinMcps, configDir: effectiveDir }),
-        env: { ...taskEnvironment({}), ...(effectiveDir ? { COPILOT_HOME: effectiveDir } : {}) },
+        env: quotaEnv,
       }));
     },
   });

@@ -79,18 +79,26 @@
       const hostDefaultAccount = host?.defaultCopilotAccount || hostCliActive || '';
       const sessionAccount = session?.copilotAccount || '';
       const effectiveAccount = sessionAccount || hostDefaultAccount;
+      const byAccount = quota?.byAccount && typeof quota.byAccount === 'object' ? quota.byAccount : null;
+      const matchedAccountKey = effectiveAccount && byAccount
+        ? Object.keys(byAccount).find((k) => k.toLowerCase() === effectiveAccount.toLowerCase()) || ''
+        : '';
+      const activeQuota = matchedAccountKey ? byAccount[matchedAccountKey] : quota;
+      const quotaMatchesEffective = !effectiveAccount
+        || Boolean(matchedAccountKey)
+        || (hostCliActive && effectiveAccount.toLowerCase() === hostCliActive.toLowerCase());
       if (heading) {
         heading.textContent = effectiveAccount
           ? `Copilot 配额 · @${effectiveAccount}`
           : 'Copilot 配额 · 宿主默认账号';
       }
-      const snapshots = quota?.quotaSnapshots || {};
+      const snapshots = activeQuota?.quotaSnapshots || {};
       const buckets = Object.keys(labels);
       const primaryKey = buckets.find((bucket) => !snapshots[bucket]?.isUnlimitedEntitlement
         && Number.isFinite(snapshots[bucket]?.remainingPercentage))
         ?? buckets.find((bucket) => snapshots[bucket]?.isUnlimitedEntitlement);
       const primary = snapshots[primaryKey];
-      const updatedAt = Date.parse(quota?.fetchedAt);
+      const updatedAt = Date.parse(activeQuota?.fetchedAt);
       const remaining = primary?.remainingPercentage;
       const used = Number.isFinite(remaining) ? 100 - remaining : null;
       const status = !host?.online ? 'offline' : !Number.isFinite(updatedAt) ? 'unknown'
@@ -157,8 +165,8 @@
         });
         row.append(lbl, sel);
         details.appendChild(row);
-        if (effectiveAccount && hostCliActive && effectiveAccount.toLowerCase() !== hostCliActive.toLowerCase()) {
-          addLine(`下方配额为宿主 CLI 当前账号 @${hostCliActive}；本会话下轮将以 @${effectiveAccount} 隔离运行`, 'copilot-quota-note');
+        if (!quotaMatchesEffective && hostCliActive) {
+          addLine(`暂未拉取到 @${effectiveAccount} 配额，当前显示 @${hostCliActive} 配额（请升级宿主机至最新版本或等待刷新）`, 'copilot-quota-note');
         }
       }
       if (notices[status]) addLine(notices[status], 'copilot-quota-note');
