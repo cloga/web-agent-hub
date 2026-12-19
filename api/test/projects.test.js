@@ -394,7 +394,8 @@ for (const kind of ['memory', 'azure']) {
     const repo = 'acme/platform';
     const drive = 'Q:';
     const root = `${drive.toLowerCase()}/Work/Platform`;
-    const path = `${drive}\\Work/Platform\\Repo\\\\`;
+    const backslash = '\\';
+    const path = `${drive}${backslash}Work/Platform${backslash}Repo${backslash.repeat(2)}`;
     const workspace = (projectRepo = repo, location = `${root}/Repo/`, workspaceId = 'repo') =>
       ({ workspaceId, path: location, git: { repo: projectRepo, remoteHost: 'github.com' } });
     const receipt = (hostId, { pathHash = createHash('sha256').update(path).digest('hex'),
