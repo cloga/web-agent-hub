@@ -746,16 +746,16 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await currentHost.getByText(/Matching fixture host.*可执行/).waitFor();
     await switchedQueueItem.waitFor({ state: 'detached' });
     assert.deepEqual(hostRequests.map(({ hostId }) => hostId), ['host-next', '']);
-    await dialog.getByRole('button', { name: '压缩上下文', exact: true }).click();
-    await dialog.waitFor({ state: 'hidden' });
-    const inlineRollover = page.getByRole('button', { name: '开启新阶段', exact: true });
-    await inlineRollover.waitFor();
-    await capture('compact');
+    assert.equal(await dialog.getByRole('button', { name: '压缩上下文', exact: true }).count(), 0);
+    await dialog.getByRole('button', { name: '重置并交接新会话', exact: true }).waitFor();
+    const rollover = dialog.getByRole('button', { name: '开启新阶段', exact: true });
+    await rollover.waitFor();
     const [openedHistory] = await Promise.all([
       page.waitForResponse((response) => session?.sessionId !== 's_coord'
         && new URL(response.url()).pathname === `/api/sessions/${session?.sessionId}/messages`),
-      inlineRollover.click(),
+      rollover.click(),
     ]);
+    await dialog.waitFor({ state: 'hidden' });
     assert.equal(openedHistory.status(), 200);
     await page.waitForURL((url) => session?.sessionId !== 's_coord' && url.searchParams.get('session') === session?.sessionId);
     const successorId = session.sessionId;
@@ -783,7 +783,7 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     await archive.getByRole('button', { name: '返回当前会话' }).click();
     await previous.waitFor();
     assert.equal(new URL(page.url()).searchParams.get('session'), successorId);
-    assert.deepEqual(phaseRequests, [{ action: 'compact', fromSessionId: 's_coord' }, { action: 'rollover', fromSessionId: 's_coord' }]);
+    assert.deepEqual(phaseRequests, [{ action: 'rollover', fromSessionId: 's_coord' }]);
     await page.waitForLoadState('networkidle');
     await chip.waitFor();
     assert.equal(await chip.isChecked(), false);
