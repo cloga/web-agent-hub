@@ -18,6 +18,8 @@ const {
   MAX_WORK_ORDER_APPEND_CHARS,
   MAX_ACCEPTANCE_CRITERIA,
   MAX_ACCEPTANCE_CRITERION_CHARS,
+  computeDispatchKey,
+  findDuplicateWorkOrder,
   pendingAppendEvidence,
 } = require('../src/lib/workOrders');
 const superMaster = require('../src/lib/superMaster');
@@ -348,6 +350,53 @@ test('createWorkOrder and appendWorkOrder explicitly reject oversize inputs with
   assert.equal((stored.appends || []).length, 0);
 });
 
+test('implicit dispatch identity includes the full normalized DoD; explicit replay still wins', async (t) => {
+  const { ownerCookie, roomId } = await setupApiFixture(t);
+  const dispatch = (body) => handleCreateWorkOrder(makeReq({
+    headers: { cookie: ownerCookie },
+    params: { sessionId: roomId },
+    body: { targetHostId: 'node-ok', ...body },
+  }));
+  const gate = await dispatch({ prompt: 'Complete prerequisite.' });
+  assert.equal(gate.status, 201);
+  const original = Array.from({ length: 20 }, (_, i) => `Requirement ${i + 1}`);
+  const changed = [...original.slice(0, -1), 'Changed twentieth requirement'];
+  for (const [mode, dependsOn] of [['room', []], ['queued', [gate.jsonBody.workOrder.workOrderId]]]) {
+    await t.test(mode, async () => {
+      const request = { prompt: `Same ${mode} objective.`, dependsOn };
+      const first = await dispatch({ ...request, acceptanceCriteria: original });
+      assert.equal(first.status, 201, JSON.stringify(first.jsonBody).slice(0, 400));
+      if (mode === 'queued') assert.equal(first.jsonBody.workOrder.status, 'queued_blocked');
+      const replay = await dispatch({ ...request, acceptanceCriteria: [`- ${original[0]}`, ...original] });
+      assert.equal(replay.jsonBody.workOrder?.workOrderId, first.jsonBody.workOrder.workOrderId);
+      const different = await dispatch({ ...request, acceptanceCriteria: changed });
+      assert.equal(different.status, first.status, JSON.stringify(different.jsonBody).slice(0, 400));
+      assert.notEqual(different.jsonBody.workOrder?.workOrderId, first.jsonBody.workOrder.workOrderId);
+      assert.deepEqual(different.jsonBody.workOrder.acceptanceCriteria, changed);
+    });
+  }
+  const explicit = { prompt: 'Same explicit objective.', idempotencyKey: 'explicit-dod-replay' };
+  const first = await dispatch({ ...explicit, acceptanceCriteria: original });
+  assert.equal(first.status, 201);
+  const replay = await dispatch({ ...explicit, acceptanceCriteria: changed });
+  assert.equal(replay.jsonBody.workOrder?.workOrderId, first.jsonBody.workOrder.workOrderId);
+  assert.deepEqual(replay.jsonBody.workOrder.acceptanceCriteria, original);
+});
+
+test('legacy inferred keys replay only when the stored criteria match', () => {
+  for (const projectRepo of ['', 'example/repo']) {
+    const identity = { roomId: 'room', projectRepo, prompt: 'Same objective' };
+    const legacy = { dispatchKey: computeDispatchKey(identity).key, status: 'running', acceptanceCriteria: ['Keep original DoD'] };
+    assert.equal(findDuplicateWorkOrder([legacy], computeDispatchKey({
+      ...identity, acceptanceCriteria: ['Keep original DoD'],
+    })), legacy);
+    assert.equal(findDuplicateWorkOrder([legacy], computeDispatchKey({
+      ...identity, acceptanceCriteria: ['New DoD'],
+    })), null);
+    assert.equal(findDuplicateWorkOrder([legacy], computeDispatchKey(identity)), null);
+  }
+});
+
 test('readWorkOrderContinuation parses continuationOf marker past char 6000', () => {
   const promptWithLateMarker = `${'K'.repeat(9000)}\ncontinuationOf: sm_room/wo_origin\nComplete the remaining work.`;
   assert.deepEqual(
@@ -356,7 +405,7 @@ test('readWorkOrderContinuation parses continuationOf marker past char 6000', ()
   );
 });
 
-test('fitWorkOrderRecordToBudget never truncates authoritative prompt, appends[].content, acceptanceCriteria, or handoverSnapshot while trimming bulky previews', () => {
+test('fitWorkOrderRecordToBudget preserves instructions, receipt evidence, and handoverSnapshot while trimming role previews', () => {
   const prompt = `${'P'.repeat(31980)}AUTHORITATIVE_END`;
   const criteria = Array.from({ length: 20 }, (_, i) => `C${i}:${'D'.repeat(990)}`);
   const append1 = `${'A'.repeat(25000)}APPEND_1_END`;
@@ -394,7 +443,6 @@ test('fitWorkOrderRecordToBudget never truncates authoritative prompt, appends[]
     ],
   };
 
-  // Both default 256K budget (triggered by >400K previews) and tight custom budget preserve authoritative fields verbatim.
   for (const fitted of [
     fitWorkOrderRecordToBudget(bulkyRecord),
     fitWorkOrderRecordToBudget(bulkyRecord, 10000),
@@ -404,9 +452,10 @@ test('fitWorkOrderRecordToBudget never truncates authoritative prompt, appends[]
     assert.equal(fitted.appends[0].content, append1);
     assert.equal(fitted.appends[1].content, append2);
     assert.deepEqual(fitted.handoverSnapshot, handoverSnapshot);
-    assert.ok(fitted.nodes.worker.resultPreview.length < 2000, 'bulky node resultPreview must still be trimmed');
+    assert.equal(fitted.resultPreview, bulkyRecord.resultPreview);
+    assert.deepEqual(fitted.nodes, bulkyRecord.nodes);
+    assert.deepEqual(fitted.appends, bulkyRecord.appends);
     assert.ok(fitted.configSnapshot.nodes.worker.rolePrompt.length < 2000, 'bulky rolePrompt must still be trimmed');
-    assert.ok(fitted.appends[0].resultPreview.length < 2000, 'bulky append resultPreview must still be trimmed');
   }
 });
 
@@ -449,8 +498,8 @@ test('superMasterVerifier and pendingAppendEvidence preserve >6000-char objectiv
   assert.equal(packet.appendEvidence[0].requirement, longAppend);
 });
 
-test('hostRestartRecovery reassigns cleanly with 30000-char continuation prompt and declines cleanly beyond 64000 chars', async () => {
-  const runCase = async (promptChars) => {
+test('hostRestartRecovery distinguishes successful reassignment, budget overflow and dispatch rejection', async () => {
+  const runCase = async (promptChars, reject = false) => {
     const store = new MemoryStore();
     const t0 = Date.parse('2026-12-16T00:00:00.000Z');
     const parent = await store.createSession({
@@ -522,6 +571,7 @@ test('hostRestartRecovery reassigns cleanly with 30000-char continuation prompt 
       ]),
       reassignOrder: async (payload) => {
         capturedPrompt = payload.prompt;
+        if (reject) return { status: 409, jsonBody: { code: 'WORK_ORDER_DISPATCH_IN_PROGRESS' } };
         await reserveWorkOrderContinuation(
           store,
           payload.source,
@@ -550,4 +600,10 @@ test('hostRestartRecovery reassigns cleanly with 30000-char continuation prompt 
   const overRun = await runCase(MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS + 100);
   assert.equal(overRun.capturedPrompt, '');
   assert.equal(overRun.outcome.handled, false);
+  assert.equal(overRun.outcome.boundary, 'continuation_prompt_too_long');
+
+  const rejected = await runCase(30000, true);
+  assert.ok(rejected.capturedPrompt);
+  assert.equal(rejected.outcome.boundary, 'alternate_dispatch_unconfirmed');
+  assert.match(rejected.outcome.reason, /WORK_ORDER_DISPATCH_IN_PROGRESS/);
 });

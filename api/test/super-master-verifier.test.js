@@ -904,6 +904,29 @@ test('deterministic readonly recovery honors the frozen toolchain on both host r
   });
 });
 
+test('restart recovery records the full continuation budget boundary despite a healthy alternate', async (t) => {
+  const f = await hostRestartPathB(t, 'copilot-cli');
+  const { buildHostRestartReassignPrompt } = require('../src/lib/hostRestartRecovery');
+  const { MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS } = require('../src/lib/workOrders');
+  const { workOrder } = await f.store.mutateWorkOrder(f.source.roomId, f.source.workOrderId, () => ({
+    patch: {
+      prompt: 'P'.repeat(32000),
+      appends: [{ appendId: 'large_update', status: 'completed', content: '&'.repeat(32000) }],
+    },
+  }));
+  const actualLength = buildHostRestartReassignPrompt(workOrder, 'worker').length;
+  assert.ok(actualLength > MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS);
+  await f.recover();
+  const saved = await f.store.getWorkOrder(f.source.roomId, f.source.workOrderId);
+  const boundary = saved.triageHistory.at(-1).handbackBoundary;
+  assert.equal(boundary.boundary, 'continuation_prompt_too_long');
+  assert.equal(boundary.actualLength, actualLength);
+  assert.equal(boundary.maxLength, MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS);
+  assert.match(boundary.reason, new RegExp(`${actualLength}.*${MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS}`));
+  assert.equal(saved.supersededBy, undefined);
+  assert.deepEqual(await f.store.listPendingTurns('reviewer'), []);
+});
+
 test('restart recovery withdraws a pending replacement if its required tool disappears before transport', async (t) => {
   const f = await hostRestartPathB(t, 'copilot-cli');
   await f.store.upsertHost({ hostId: 'reviewer', controlPlane: { toolchains: { playwright: true } } });

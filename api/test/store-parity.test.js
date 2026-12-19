@@ -1216,16 +1216,16 @@ test('delivery evidence round-trips through MemoryStore and Azure Table/Blob, in
     const original = prReady();
     const followup = prReady('b'.repeat(40));
     const prompt = 'Work order context. '.repeat(2000);
-    const bulkyPreview = 'R'.repeat(280_000);
+    const bulkyRole = 'R'.repeat(280_000);
     await store.createWorkOrder('room', {
       workOrderId: 'evidence', prompt, deliveryEvidence: original,
-      nodes: { worker: { hostId: 'worker', status: 'completed', resultPreview: bulkyPreview } },
+      configSnapshot: { nodes: { worker: { rolePrompt: bulkyRole } } },
       appends: [{ appendId: 'followup', deliveryEvidence: followup }],
     });
     const fromTable = await store.getWorkOrder('room', 'evidence');
     assert.equal(fromTable.prompt, prompt);
     if (store instanceof AzureStorageStore) {
-      assert.ok(fromTable.nodes.worker.resultPreview.length < bulkyPreview.length);
+      assert.ok(fromTable.configSnapshot.nodes.worker.rolePrompt.length < bulkyRole.length);
       const tableEntity = await store.sessionsTable.getEntity('wo_room', 'evidence');
       assert.ok(tableEntity.payloadJson || Number(tableEntity.payloadChunkCount) > 0);
     }
@@ -1243,6 +1243,45 @@ test('delivery evidence round-trips through MemoryStore and Azure Table/Blob, in
     assert.equal(fromBlob.appends[0].content.length, 340_000);
     assert.deepEqual(fromBlob.deliveryEvidence, original);
     assert.deepEqual(fromBlob.appends[0].deliveryEvidence, followup);
+  }
+});
+
+test('large work orders keep Stage-1 receipt evidence identical in Azure and Memory', async () => {
+  const sha = '9b'.repeat(20);
+  const receipt = `${'Delivery details. '.repeat(13)}\ncommit ${sha}\n12/12 tests passed`;
+  for (const source of ['append', 'latestAppendPreview', 'resultPreview', 'order']) {
+    const node = { status: 'completed', ...(source !== 'append' && source !== 'order' ? { [source]: receipt } : {}) };
+    const order = {
+      workOrderId: 'evidence', status: 'completed', prompt: 'P'.repeat(32000),
+      nodes: { worker: node }, targetHostIds: ['worker'],
+      configSnapshot: { nodes: { worker: { rolePrompt: 'Worker role' } } },
+      ...(source === 'order' ? { resultPreview: receipt } : {}),
+      appends: Array.from({ length: 8 }, (_, i) => ({
+        appendId: `append_${i}`, status: 'completed', content: 'A'.repeat(32000),
+        ...(source === 'append' && i === 7 ? { resultPreview: receipt } : {}),
+      })),
+    };
+    for (const store of [new MemoryStore(), createAzureStore()]) {
+      await store.createWorkOrder('room', order);
+      const assertReceipt = async () => {
+        const persisted = await store.getWorkOrder('room', order.workOrderId);
+        const { passed, headSha, detectedAnchors } = runStage1DeterministicPrecheck(persisted);
+        assert.equal(passed, true, `${source} in ${store.constructor.name}`);
+        assert.equal(headSha, sha);
+        assert.ok(detectedAnchors.tests.includes('12/12 tests'));
+      };
+      await assertReceipt();
+      await store.mutateWorkOrder('room', order.workOrderId, (current) => ({ patch: {
+        appends: [
+          ...Array.from({ length: 3 }, (_, i) => ({ appendId: `additional_${i}`, status: 'completed', content: 'B'.repeat(32000) })),
+          ...current.appends,
+        ],
+      } }));
+      if (store instanceof AzureStorageStore) {
+        assert.ok((await store.sessionsTable.getEntity('wo_room', order.workOrderId)).payloadBlobKey);
+      }
+      await assertReceipt();
+    }
   }
 });
 

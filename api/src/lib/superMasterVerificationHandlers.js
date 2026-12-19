@@ -413,6 +413,8 @@ function createSuperMasterVerificationHandlers({
         return closeAndHandBackTriage(store, order, recovery.reason, {
           boundary: recovery.boundary || 'host_restart_unavailable',
           reason: recovery.reason,
+          ...(recovery.boundary === 'continuation_prompt_too_long'
+            ? { actualLength: recovery.actualLength, maxLength: recovery.maxLength } : {}),
           checkedControlPlanes: ['host-heartbeat', 'work-order-ledger'],
           at: new Date(nowMs).toISOString(),
         }, nowMs);

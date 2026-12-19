@@ -605,47 +605,17 @@ function serializeSuperMasterRunEntity(record) {
 const MAX_WORK_ORDER_PAYLOAD_CHARS = 256000;
 
 function fitWorkOrderRecordToBudget(record, maxChars = MAX_WORK_ORDER_PAYLOAD_CHARS) {
-  if (!record || JSON.stringify(record).length <= maxChars) return record;
-  // Authoritative task instructions (prompt, appends[].content, acceptanceCriteria) and
-  // handoverSnapshot (hard-capped at 4,096 UTF-8 bytes) are never truncated; oversized
-  // records spill cleanly to Table chunks / Blob via _packWorkOrderPayload.
+  if (!record?.configSnapshot?.nodes || JSON.stringify(record).length <= maxChars) return record;
+  // Receipt previews are Stage-1 evidence. Only compact role snapshots here; keep
+  // instructions, receipts and handover intact for Table chunks / Blob overflow.
   const next = JSON.parse(JSON.stringify(record));
-  const trimFields = (roleLimit, previewLimit) => {
-    if (next.configSnapshot && next.configSnapshot.nodes && typeof next.configSnapshot.nodes === 'object') {
-      for (const snap of Object.values(next.configSnapshot.nodes)) {
-        if (snap && typeof snap.rolePrompt === 'string' && snap.rolePrompt.length > roleLimit) {
-          snap.rolePrompt = `${snap.rolePrompt.slice(0, roleLimit)}…`;
-        }
+  const snapshots = Object.values(next.configSnapshot.nodes);
+  for (const roleLimit of [1200, 400, 120, 0]) {
+    for (const snap of snapshots) {
+      if (typeof snap?.rolePrompt === 'string' && snap.rolePrompt.length > roleLimit) {
+        snap.rolePrompt = `${snap.rolePrompt.slice(0, roleLimit)}…`;
       }
     }
-    if (next.nodes && typeof next.nodes === 'object') {
-      for (const n of Object.values(next.nodes)) {
-        if (n && typeof n.resultPreview === 'string' && n.resultPreview.length > previewLimit) {
-          n.resultPreview = `${n.resultPreview.slice(0, previewLimit)}…`;
-        }
-        if (n && typeof n.latestAppendPreview === 'string' && n.latestAppendPreview.length > previewLimit) {
-          n.latestAppendPreview = `${n.latestAppendPreview.slice(0, previewLimit)}…`;
-        }
-      }
-    }
-    if (typeof next.resultPreview === 'string' && next.resultPreview.length > previewLimit) {
-      next.resultPreview = `${next.resultPreview.slice(0, previewLimit)}…`;
-    }
-    if (Array.isArray(next.appends)) {
-      for (const append of next.appends) {
-        if (append && typeof append.resultPreview === 'string' && append.resultPreview.length > previewLimit) {
-          append.resultPreview = `${append.resultPreview.slice(0, previewLimit)}…`;
-        }
-      }
-    }
-  };
-  for (const [rLim, pLim] of [
-    [1200, 1200],
-    [400, 600],
-    [120, 240],
-    [0, 120],
-  ]) {
-    trimFields(rLim, pLim);
     if (JSON.stringify(next).length <= maxChars) return next;
   }
   return next;
