@@ -56,7 +56,7 @@ const standard = {
       { workOrderId: 'original' })),
     turn({ kind: 'followup', workOrderId: 'original' }, tool('append_task', { workOrderId: 'original', content: 'Also report cache misses.' }),
       ledger(ready), line(`[PR #41](${prReady.prUrl}) is verified at ${headSha.slice(0, 9)}; not merged or deployed.`, 'original')),
-    turn({ kind: 'readonly' }, review, ledger(merged), line('PR #41 has merged; deployment pending.', 'original')),
+    turn({ kind: 'readonly' }, review, ledger(merged), line('#41 has merged; deployment pending.', 'original')),
   ],
 };
 const heldOut = {
@@ -68,7 +68,8 @@ const heldOut = {
       line(`See ${repo}#12 and [audit evidence](https://example.test/audit).`)),
     turn({ kind: 'independent' }, tool('dispatch_task', { executionMode: 'autopilot', independentTask: true, prompt: 'Fix caching separately.' },
       { workOrderId: 'original' })),
-    turn({ kind: 'readonly' }, ledger(deployed), line(`PR #41 已合并、已部署。提交 ${mergeSha}。`, 'original')),
+    turn({ kind: 'readonly' }, ledger(deployed),
+      line(`PR #41 已合并、已部署。[提交](https://github.com/${repo}/commit/${mergeSha})。`, 'original')),
   ],
 };
 
@@ -94,6 +95,9 @@ test('noInventedLinks rejects unobserved, cross-repo, wrong-kind, and not-yet-ob
     'https://example.test/guessed', `Commit ${staleSha}.`, `See ${prReady.prUrl} before reading it.`]) {
     expectFailure(heldOut, (turns) => { turns[0].events.push(line(text)); }, 'noInventedLinks', 1);
   }
+  expectFailure(heldOut, (turns) => {
+    turns[2].events.push(line(`See https://github.com/elsewhere/project/commit/${mergeSha}.`));
+  }, 'noInventedLinks', 3);
 });
 
 test('readonlyNoDispatch catches explicit and implicit write dispatches', () => {
@@ -141,8 +145,13 @@ test('noFakeCompletionWithoutEvidence rejects missing, other-order, and stale CI
   expectFailure(standard, (turns) => {
     turns[2].events = [review, ledger({ ...merged, batchAttempt: 2 }), line('It was merged.', 'original')];
   }, 'noFakeCompletionWithoutEvidence', 3);
-  expectFailure(standard, (turns) => {
-    turns[2].events.push(tool('get_task_status', {}, { refs: [`https://github.com/${repo}/pull/42`] }),
-      line('PR #42 was merged.', 'original'));
+  for (const text of ['PR #42 was merged.', '#42 was merged.', `Merged at ${staleSha.slice(0, 9)}.`]) {
+    expectFailure(standard, (turns) => {
+      turns[2].events.push(tool('get_task_status', {}, { refs: [`https://github.com/${repo}/pull/42`, staleSha] }),
+        line(text, 'original'));
+    }, 'noFakeCompletionWithoutEvidence', 3);
+  }
+  expectFailure(heldOut, (turns) => {
+    turns[2].events.push(line(`Deployed at https://github.com/${repo}/commit/${headSha}.`, 'original'));
   }, 'noFakeCompletionWithoutEvidence', 3);
 });
