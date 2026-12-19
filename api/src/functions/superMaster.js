@@ -8,6 +8,7 @@ const {
   canMemberAccessAgentNode,
   canMemberAccessSession,
   findMemberById,
+  loadHostTokens,
   loadMembers,
 } = require('../lib/auth');
 const {
@@ -75,6 +76,7 @@ const { ledgerEvidenceFor, redactLedgerText, ledgerExcerpt } = require('../lib/w
 const { isWithinSuperMasterToolBudget } = require('../lib/superMasterToolBudget');
 const { createSourceAttempt, acceptsSourceReply, recordSourceAttemptEvent, recordUnboundAskStage, hashSourceValue, askElapsed,
   TERMINAL_WINDOW_MS } = require('../lib/superMasterSourceAttempt');
+const { canonicalAskWorkspacePath, matchesAskWorkspacePathHash } = require('../lib/askWorkspaceBindings');
 const { recordAnswerReceipt, summarizeAskTelemetry } = require('../lib/superMasterAskTelemetry');
 const { LEAD_TRIAGE, LEAD_TRIAGE_ROLE, isActiveLeadTriageRun,
   canAccessLeadTriage, resolveLeadTriageParent } = require('../lib/leadTriage');
@@ -353,9 +355,9 @@ async function findHumanSourceMessage(store, sessionId, sourceMessageId) {
   return null;
 }
 
-async function loadHostAndNodeMaps(store) {
+async function loadHostAndNodeMaps(store, options) {
   const [heartbeats, agentNodes] = await Promise.all([
-    store.listHosts(),
+    store.listHosts(options),
     typeof store.listAgentNodes === 'function' ? store.listAgentNodes() : [],
   ]);
   const hbMap = new Map(heartbeats.map((h) => [h.hostId, h]));
@@ -1890,42 +1892,52 @@ function collaborationCardId(runId) {
   return sanitizeId(`smrun_${runId}`);
 }
 
-function canonicalAskWorkspacePath(path) {
-  const raw = path.trim();
-  if (!/^[a-z]:[\\/]/i.test(raw)) return raw;
-  return `${raw[0].toLowerCase()}:/${raw.slice(3).replaceAll('\\', '/').replace(/\/+$/, '')}`;
-}
-
-function matchesAskWorkspacePathHash(path, pathHash) {
-  const raw = path.trim();
-  if (hashSourceValue(raw) === pathHash) return true;
-  if (!/^[a-z]:[\\/]/i.test(raw)) return false;
-  const canonical = canonicalAskWorkspacePath(raw);
-  // Old receipts hashed the adapter's unnormalized spelling. Keep component case intact.
-  for (const drive of [canonical[0], canonical[0].toUpperCase()]) {
-    for (const separator of ['/', '\\']) {
-      const legacy = `${drive}${canonical.slice(1).replaceAll('/', separator)}`;
-      if (hashSourceValue(legacy) === pathHash
-        || (!legacy.endsWith(separator) && hashSourceValue(legacy + separator) === pathHash)) return true;
-    }
-  }
-  return false;
-}
-
 const isHiddenProjectAskWorkspace = (node, member, workspaceId) =>
   node?.hiddenWorkspaces?.[member.memberId]?.includes(workspaceId) === true;
 
+function canAccessProjectAskHost(member, hostId, node, hostTokens) {
+  const configured = Object.hasOwn(hostTokens, hostId) && Boolean(hostTokens[hostId]);
+  return Boolean((node || configured) && node?.enabled !== false && node?.disabled !== true
+    && canMemberAccessAgentNode(member, hostId, node));
+}
+
+const knownAskWorkspace = (hb, id) => hb?.askWorkspaceBindings?.find((ws) => ws.workspaceId === id);
+const askWorkspaceTree = (hb) => Array.isArray(hb?.workspaceTree) ? hb.workspaceTree : [];
+const projectAskWorkspaces = (tree, repo) => matchingProjectWorkspaces({ workspaceTree: tree }, repo);
+
+function resolveProjectAskWorkspace(hb, node, member, repo, workspaceId) {
+  const tree = askWorkspaceTree(hb);
+  const matches = projectAskWorkspaces(tree, repo).filter((ws) => (!workspaceId || ws.workspaceId === workspaceId)
+    && !isHiddenProjectAskWorkspace(node, member, ws.workspaceId));
+  if (!matches.length) return {};
+  const [workspace] = matches;
+  const binding = knownAskWorkspace(hb, workspace.workspaceId);
+  if (matches.length > 1 || binding?.ambiguous || tree.filter((ws) => ws?.workspaceId === workspace.workspaceId).length !== 1) {
+    return { ambiguous: true };
+  }
+  if (hb.askWorkspaceBindings && (!projectAskWorkspaces(binding ? [binding] : [], repo).length
+    || canonicalAskWorkspacePath(binding.path) !== canonicalAskWorkspacePath(workspace.path))) return {};
+  return { workspace };
+}
+
+function isUnroutedAskPreflight(source) {
+  return ['offline', 'failed', 'forbidden', 'mcp_unavailable'].includes(source.status)
+    && source.stages?.dispatch === 'not_sent' && !source.receiptId && !source.answer && !source.sources?.length;
+}
+
 async function canReadBoundedRun(store, run, member, { onlyHostId, callerProject } = {}) {
   if (!member || member.memberId !== run.memberId) return false;
-  const sources = run.results.filter((r) => !(r.status === 'forbidden' && r.stages?.dispatch === 'not_sent')
-    && (!onlyHostId || onlyHostId === r.hostId));
-  const routes = (run.sourceRoutes || []).filter((r) => !onlyHostId || onlyHostId === r.hostId);
   const session = await store.getSession(run.superMasterSessionId, { readOnly: true });
   if (!session || session.memberId !== member.memberId) return false;
   const project = session.isSuperMaster ? null : onlyHostId
     ? await activeCoordinatorProject(store, session) : (await resolveProjectPhase(store, session))?.project;
   if (callerProject && project?.projectId !== callerProject.projectId) return false;
   if (!session.isSuperMaster && (!session.hostId || !project || !projectRepos(project).includes(run.projectRepo))) return false;
+  const sources = run.results.filter((r) => (project || !(r.status === 'forbidden' && r.stages?.dispatch === 'not_sent'))
+    && (!onlyHostId || onlyHostId === r.hostId));
+  const routes = (run.sourceRoutes || []).filter((r) => !onlyHostId || onlyHostId === r.hostId);
+  const settledRead = !onlyHostId && run.completedAt && !run.results.some((r) => r.status === 'pending');
+  const hostTokens = project ? loadHostTokens() : null;
   const nodeIds = new Set([session.hostId, ...sources.map((r) => r.hostId)]);
   if (session.kind === 'room' && Array.isArray(session.participants)) {
     for (const pid of session.participants) nodeIds.add(String(session.participantConfigs?.[pid]?.hostId || pid));
@@ -1934,26 +1946,30 @@ async function canReadBoundedRun(store, run, member, { onlyHostId, callerProject
     .map(async (id) => [id, await store.getAgentNode(id, { readOnly: true })])));
   if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId), nodeMap)) return false;
   const hostIds = project ? sources.map(({ hostId }) => hostId) : routes.map(({ hostId }) => hostId);
-  const hosts = new Map(await Promise.all(hostIds.map(async (hostId) => [hostId, await store.getHost(hostId)])));
+  const hosts = new Map(await Promise.all(hostIds.map(async (hostId) =>
+    [hostId, await store.getHost(hostId, { includeAskWorkspaceBindings: Boolean(project) })])));
   return sources.every((source) => {
     const node = nodeMap.get(source.hostId);
-    if (!canMemberAccessAgentNode(member, source.hostId, node)) return false;
-    const route = routes.find((r) => r.hostId === source.hostId);
+    const sourceRoutes = routes.filter((r) => r.hostId === source.hostId);
+    const [route] = sourceRoutes;
     const hb = hosts.get(source.hostId);
     if (project) {
-      if (!canAccessAvailableHost(member, source.hostId, node, hb)) return false;
-      const tree = Array.isArray(hb?.workspaceTree) ? hb.workspaceTree : [];
-      const matching = matchingProjectWorkspaces({ workspaceTree: tree }, run.projectRepo);
-      if (!route) return matching.some((ws) => (!run.workspaceId || ws.workspaceId === run.workspaceId)
-        && !isHiddenProjectAskWorkspace(node, member, ws.workspaceId));
-      if (!route.workspaceId || route.projectRepo !== run.projectRepo
-        || isHiddenProjectAskWorkspace(node, member, route.workspaceId)) return false;
-      const pinned = tree.filter((ws) => ws?.workspaceId === route.workspaceId);
-      if (pinned.length) return pinned.length === 1 && matching.includes(pinned[0])
-        && matchesAskWorkspacePathHash(pinned[0].path, route.pathHash);
-      // Only a settled read may rely on the saved route, and only while the node remains registered.
-      return Boolean(!onlyHostId && run.completedAt && node && /^[a-f0-9]{64}$/.test(route.pathHash));
+      if (!canAccessProjectAskHost(member, source.hostId, node, hostTokens) || sourceRoutes.length > 1) return false;
+      const attempt = run.sourceAttempts?.find((item) => item.hostId === source.hostId);
+      if (!route && !attempt) return !onlyHostId && isUnroutedAskPreflight(source)
+        && (!run.workspaceId || !isHiddenProjectAskWorkspace(node, member, run.workspaceId));
+      const { workspaceId, pathHash, projectRepo: repo } = route ?? { ...attempt, projectRepo: attempt.repo };
+      if (!workspaceId || repo !== run.projectRepo || (run.workspaceId && run.workspaceId !== workspaceId)
+        || isHiddenProjectAskWorkspace(node, member, workspaceId)) return false;
+      if (askWorkspaceTree(hb).some((ws) => ws?.workspaceId === workspaceId)) {
+        const { workspace } = resolveProjectAskWorkspace(hb, node, member, repo, workspaceId);
+        return Boolean(workspace && matchesAskWorkspacePathHash(workspace.path, pathHash));
+      }
+      const binding = knownAskWorkspace(hb, workspaceId);
+      return Boolean(settledRead && binding && projectAskWorkspaces([binding], repo).length
+        && matchesAskWorkspacePathHash(binding.path, pathHash));
     }
+    if (!canMemberAccessAgentNode(member, source.hostId, node)) return false;
     if (!route) return true;
     const tree = filterWorkspaceTreeForMember(hb?.workspaceTree || [], member, node);
     const { workspace } = resolveAskTargetWorkspace({ workspaceTree: tree }, route);
@@ -2062,7 +2078,7 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
   }
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
-  const { hbMap, nodeMap } = await loadHostAndNodeMaps(store);
+  const { hbMap, nodeMap } = await loadHostAndNodeMaps(store, { includeAskWorkspaceBindings: Boolean(auth.project) });
   if (waitMode && !canMemberAccessSession(member, smSession, nodeMap.get(smSession.hostId), nodeMap)) {
     return { status: 403, jsonBody: auth.project ? PROJECT_COORDINATOR_SCOPE_DENIED : { code: 'ACL_FORBIDDEN', error: 'Forbidden' } };
   }
@@ -2071,20 +2087,18 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
     if (body.targets.some((id) => typeof id !== 'string' || !validated.targets.includes(id.trim()))) {
       return projectScopeDenied('target_workspace_not_matched');
     }
+    const hostTokens = loadHostTokens();
     for (const hostId of validated.targets) {
       const hb = hbMap.get(hostId), node = nodeMap.get(hostId);
-      if (!canAccessAvailableHost(member, hostId, node, hb)) {
+      if (!canAccessProjectAskHost(member, hostId, node, hostTokens)) {
         return projectScopeDenied('target_workspace_not_matched');
       }
-      const tree = filterWorkspaceTreeForMember(hb?.workspaceTree || [], member, node);
-      const matches = matchingProjectWorkspaces({ workspaceTree: tree }, canonicalRepo)
-        .filter((ws) => (!validated.workspaceId || ws.workspaceId === validated.workspaceId)
-          && !isHiddenProjectAskWorkspace(node, member, ws.workspaceId));
-      if (!matches.length) return projectScopeDenied('target_workspace_not_matched');
-      if (matches.length !== 1) return { status: 409, jsonBody: {
-        code: 'ASK_WORKSPACE_AMBIGUOUS', error: 'Specify one matching workspaceId for each target.',
+      const { workspace, ambiguous } = resolveProjectAskWorkspace(hb, node, member, canonicalRepo, validated.workspaceId);
+      if (ambiguous) return { status: 409, jsonBody: {
+        code: 'ASK_WORKSPACE_AMBIGUOUS', error: 'Select a unique matching workspace. If its ID is duplicated, refresh the target inventory.',
       } };
-      projectWorkspaces.set(hostId, matches[0]);
+      if (!workspace) return projectScopeDenied('target_workspace_not_matched');
+      projectWorkspaces.set(hostId, workspace);
     }
   }
   const readonlyFailures = await loadReadonlyCapabilityFailures(store, member.memberId);
@@ -2486,7 +2500,7 @@ async function authorizeSourceClaim(store, run, attempt) {
   if (run.executionMode !== 'readonly' || run.allowWrite !== false
     || run.requiredMcp !== attempt.requiredMcp) return false;
   const [{ hbMap, nodeMap }, session, message] = await Promise.all([
-    loadHostAndNodeMaps(store),
+    loadHostAndNodeMaps(store, { includeAskWorkspaceBindings: true }),
     store.getSession(run.superMasterSessionId),
     findHumanSourceMessage(store, run.superMasterSessionId, run.sourceMessageId),
   ]);
@@ -2504,7 +2518,10 @@ async function authorizeSourceClaim(store, run, attempt) {
   const host = mergeAgentWithHeartbeat(node, hb, Date.now(), member);
   if (!host.online || resolveReadonlyCapability(host).readonlyCapable === false
     || (attempt.requiredMcp && !summarizeMcpHealth(host.mcpServers, attempt.requiredMcp, host).ok)) return false;
-  const { workspace } = resolveAskTargetWorkspace(host, { projectRepo: attempt.repo, workspaceId: attempt.workspaceId });
+  if (project && !canAccessProjectAskHost(member, attempt.hostId, node, loadHostTokens())) return false;
+  const { workspace } = project
+    ? resolveProjectAskWorkspace(hb, node, member, attempt.repo, attempt.workspaceId)
+    : resolveAskTargetWorkspace(host, { projectRepo: attempt.repo, workspaceId: attempt.workspaceId });
   return Boolean(workspace && workspace.git?.repo === attempt.repo && hashSourceValue(workspace.path.trim()) === attempt.pathHash);
 }
 
