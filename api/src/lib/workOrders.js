@@ -10,6 +10,13 @@ const { isWithinSuperMasterToolBudget } = require('./superMasterToolBudget');
 const { buildHandoverInjectionBlock, escapeHandoverTags } = require('./workOrderHandover');
 const { sameOrder } = require('./workOrderContinuation');
 const { gitProvider, workOrderGitProvider } = require('./workOrderGitProvider');
+const {
+  MAX_WORK_ORDER_PROMPT_CHARS,
+  MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS,
+  MAX_WORK_ORDER_APPEND_CHARS,
+  MAX_ACCEPTANCE_CRITERIA,
+  MAX_ACCEPTANCE_CRITERION_CHARS,
+} = require('./superMaster');
 
 const DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS = 5 * 60 * 1000;
 const MIN_WORK_ORDER_OFFLINE_GRACE_MS = 30 * 1000;
@@ -183,7 +190,8 @@ function pendingAppendEvidence(order) {
   return deliveryAppends(order.appends)
     .slice(acceptedBatch === Number(order.batchAttempt || 1) ? acceptedCount : 0)
     .map((append) => ({
-      appendId: append.appendId, status: append.status, requirement: String(append.content || '').slice(0, 1000),
+      appendId: append.appendId, status: append.status,
+      requirement: String(append.content || '').slice(0, MAX_WORK_ORDER_APPEND_CHARS),
       evidence: String(append.resultPreview || append.error || '').slice(0, 1600),
     }));
 }
@@ -919,6 +927,11 @@ function formatWorkOrderAppendSummary(workOrder, append, appendIndex = 1) {
 }
 
 module.exports = {
+  MAX_WORK_ORDER_PROMPT_CHARS,
+  MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS,
+  MAX_WORK_ORDER_APPEND_CHARS,
+  MAX_ACCEPTANCE_CRITERIA,
+  MAX_ACCEPTANCE_CRITERION_CHARS,
   canonicalAcceptanceCriteria,
   retainsAcceptanceCriteria,
   DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS,

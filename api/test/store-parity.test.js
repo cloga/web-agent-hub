@@ -1216,14 +1216,18 @@ test('delivery evidence round-trips through MemoryStore and Azure Table/Blob, in
     const original = prReady();
     const followup = prReady('b'.repeat(40));
     const prompt = 'Work order context. '.repeat(2000);
+    const bulkyPreview = 'R'.repeat(280_000);
     await store.createWorkOrder('room', {
       workOrderId: 'evidence', prompt, deliveryEvidence: original,
+      nodes: { worker: { hostId: 'worker', status: 'completed', resultPreview: bulkyPreview } },
       appends: [{ appendId: 'followup', deliveryEvidence: followup }],
     });
     const fromTable = await store.getWorkOrder('room', 'evidence');
+    assert.equal(fromTable.prompt, prompt);
     if (store instanceof AzureStorageStore) {
-      assert.ok(fromTable.prompt.length < prompt.length);
-      assert.ok((await store.sessionsTable.getEntity('wo_room', 'evidence')).payloadJson);
+      assert.ok(fromTable.nodes.worker.resultPreview.length < bulkyPreview.length);
+      const tableEntity = await store.sessionsTable.getEntity('wo_room', 'evidence');
+      assert.ok(tableEntity.payloadJson || Number(tableEntity.payloadChunkCount) > 0);
     }
     assert.deepEqual(fromTable.deliveryEvidence, original);
     assert.deepEqual(fromTable.appends[0].deliveryEvidence, followup);
@@ -1235,6 +1239,8 @@ test('delivery evidence round-trips through MemoryStore and Azure Table/Blob, in
       assert.ok((await store.sessionsTable.getEntity('wo_room', 'evidence')).payloadBlobKey);
     }
     const fromBlob = await store.getWorkOrder('room', 'evidence');
+    assert.equal(fromBlob.prompt, prompt);
+    assert.equal(fromBlob.appends[0].content.length, 340_000);
     assert.deepEqual(fromBlob.deliveryEvidence, original);
     assert.deepEqual(fromBlob.appends[0].deliveryEvidence, followup);
   }

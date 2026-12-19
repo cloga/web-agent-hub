@@ -55,6 +55,7 @@ const {
 } = require('../lib/protocol');
 const {
   evaluateStrictDelegationGate,
+  validateAcceptanceCriteriaInput,
   normalizeAcceptanceCriteria,
   readWorkOrderContinuation,
   loadBoundedPivotRoot,
@@ -110,6 +111,9 @@ const {
   ROOM_TIMELINE_LIST_LIMIT,
 } = require('../lib/groupChat');
 const {
+  MAX_WORK_ORDER_PROMPT_CHARS,
+  MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS,
+  MAX_WORK_ORDER_APPEND_CHARS,
   WORK_ORDER_NODE_STATUSES,
   WORK_ORDER_APPEND_STATUSES,
   VERIFICATION_STRATEGIES,
@@ -366,7 +370,7 @@ async function authenticateWorkOrderActor(request, store, session, {
           const meta = src.superMasterVerificationMeta;
           if (verifierAction === 'dispatch') {
             let continuation;
-            try { continuation = readWorkOrderContinuation(body, String(body.prompt || '').trim().slice(0, 6000)); }
+            try { continuation = readWorkOrderContinuation(body, String(body.prompt || '').trim()); }
             catch (error) { return { ok: false, status: 400, code: 'INVALID_CONTINUATION', error: error.message }; }
             if (!continuation || continuation.roomId !== meta.roomId || continuation.workOrderId !== meta.workOrderId) return deny;
           } else if (verifierAction !== 'read' && (session.sessionId !== meta.roomId || sanitizeId(request.params?.workOrderId) !== meta.workOrderId)) {
@@ -561,7 +565,7 @@ async function authenticateWorkOrderActor(request, store, session, {
       if (body.explicitApproval || !['read', 'append', 'verify', 'stop', 'dispatch'].includes(verifierAction)) return deny;
       if (verifierAction === 'dispatch') {
         let continuation;
-        try { continuation = readWorkOrderContinuation(body, String(body.prompt || '').trim().slice(0, 6000)); }
+        try { continuation = readWorkOrderContinuation(body, String(body.prompt || '').trim()); }
         catch (error) { return { ok: false, status: 400, code: 'INVALID_CONTINUATION', error: error.message }; }
         if (!continuation || continuation.roomId !== meta.roomId || continuation.workOrderId !== meta.workOrderId) return deny;
       } else if (session.sessionId !== meta.roomId || sanitizeId(request.params?.workOrderId) !== meta.workOrderId) {
@@ -1552,9 +1556,24 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     return { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'Automatic dispatch owner access is required.' } };
   }
 
-  const prompt = String(body.prompt || '').trim().slice(0, automaticActor ? 24000 : 6000);
+  const prompt = String(body.prompt || '').trim();
   if (!prompt) {
     return { status: 400, jsonBody: { error: '任务指令不能为空。' } };
+  }
+  const maxPromptChars = automaticActor
+    ? MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS
+    : MAX_WORK_ORDER_PROMPT_CHARS;
+  if (prompt.length > maxPromptChars) {
+    return {
+      status: 400,
+      jsonBody: {
+        code: 'PROMPT_TOO_LONG',
+        field: 'prompt',
+        actualLength: prompt.length,
+        maxLength: maxPromptChars,
+        error: `任务指令长度（${prompt.length} 字符）超出上限（${maxPromptChars} 字符），请精简后重试。`,
+      },
+    };
   }
 
   const rawTargets = [];
@@ -1774,7 +1793,12 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     return { status: 400, jsonBody: { code: 'INVALID_REQUIRED_TOOLCHAINS',
       error: 'requiredToolchains accepts az and/or playwright with candidateHostIds.' } };
   }
-  const acceptanceCriteria = normalizeAcceptanceCriteria(body.acceptanceCriteria);
+  const criteriaCheck = validateAcceptanceCriteriaInput(body.acceptanceCriteria);
+  if (!criteriaCheck.ok) {
+    const { ok: _ok, status, ...details } = criteriaCheck;
+    return { status, jsonBody: details };
+  }
+  const acceptanceCriteria = normalizeAcceptanceCriteria(criteriaCheck.items);
   let deliveryContract;
   try {
     deliveryContract = dispatchDeliveryContract(acceptanceCriteria);
@@ -4001,9 +4025,21 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
       content: `[自动验收返工] ${existing.verificationReworkEvidence}`, explicitApproval: false,
     };
   }
-  const content = String(body.content || '').trim().slice(0, 6000);
+  const content = String(body.content || '').trim();
   if (!content) {
     return { status: 400, jsonBody: { error: '追加需求内容不能为空。', code: 'EMPTY_CONTENT' } };
+  }
+  if (content.length > MAX_WORK_ORDER_APPEND_CHARS) {
+    return {
+      status: 400,
+      jsonBody: {
+        code: 'CONTENT_TOO_LONG',
+        field: 'content',
+        actualLength: content.length,
+        maxLength: MAX_WORK_ORDER_APPEND_CHARS,
+        error: `追加需求内容长度（${content.length} 字符）超出上限（${MAX_WORK_ORDER_APPEND_CHARS} 字符），请精简后重试。`,
+      },
+    };
   }
 
   const snap = existing.configSnapshot || {};

@@ -6,7 +6,7 @@ const { compareHostCapacity, HOST_ONLINE_TTL_MS, isHostExecutionHealthy, hasRepo
 const { escapeXmlText, loadBoundedPivotRoot } = require('./superMaster');
 const { sameOrder } = require('./workOrderContinuation');
 const { EXECUTION_MODES } = require('./protocol');
-const { isReadOnlyWorkOrder } = require('./workOrders');
+const { isReadOnlyWorkOrder, MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS } = require('./workOrders');
 const { requiresRepoWrite } = require('./workOrderDequeueRouting');
 const { requiredToolchainTaints } = require('./clusterModel');
 const { withRoomSweepCleanup } = require('./roomSweepDeadline');
@@ -382,7 +382,7 @@ async function tryDeterministicHostRestartRecovery({
         const source = reference(current);
         const dispatchKey = `host_restart_${createHash('sha256').update(`${current.roomId}/${current.workOrderId}/${attempt}`).digest('hex').slice(0, 32)}`;
         const prompt = buildHostRestartReassignPrompt(current, targetHostId, restart);
-        if (prompt.length <= 24000) {
+        if (prompt.length <= MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS) {
           const automationMeta = {
             kind: HOST_RESTART_CONTINUATION,
             root: reference(root),

@@ -7,6 +7,7 @@ const { LEAD_TRIAGE, LEAD_TRIAGE_CONTINUATION, leadContinuationAuthorized } = re
 const { canMemberAccessSession } = require('./auth');
 const { canAccessContinuation } = require('./workOrderContinuation');
 const { requiresRepoWrite } = require('./workOrderDequeueRouting');
+const { MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS } = require('./workOrders');
 const { requiredToolchainTaints } = require('./clusterModel');
 
 const TIMEOUT_SUGGESTION = '自动超时续跑额度已用尽。任务体量可能过大，建议拆成 2 个独立 PR，先核查残留 worktree 与已交付证据，再处理剩余缺口。';
@@ -197,7 +198,7 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
     '保留原仓库、DoD 和全部权限边界；不得扩大授权或绕过 L3 人类审批。不要重启宿主、申请新凭据或向外发送邮件/Teams。',
     '</continuation_instructions>',
   ].join('\n');
-  if (prompt.length > 24000) {
+  if (prompt.length > MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS) {
     const reason = 'Effective task history exceeds the continuation prompt budget; a human must preserve and narrow its boundaries.';
     await store.mutateWorkOrder(root.roomId, root.workOrderId, (latest) => (
       latest[field]?.leaseId === leaseId

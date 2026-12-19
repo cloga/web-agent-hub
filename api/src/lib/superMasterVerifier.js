@@ -17,6 +17,9 @@ const { LEAD_TRIAGE, MAX_HOST_RESTART_RECOVERIES, isHostRestartInterruption, pla
 const { buildDecisionBrief, hasPendingMergeReceipt } = require('./workOrderInbox');
 const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
 const {
+  MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS,
+  MAX_ACCEPTANCE_CRITERIA,
+  MAX_ACCEPTANCE_CRITERION_CHARS,
   VERIFICATION_STRATEGIES,
   isHostUnifiedPremergeCapable,
   isReadOnlyWorkOrder,
@@ -839,14 +842,16 @@ function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAn
   return {
     workOrderId: workOrder.workOrderId, roomId: workOrder.roomId,
     ...(workOrder.verificationStrategy ? { verificationStrategy: workOrder.verificationStrategy } : {}),
-    title: workOrder.title || '', objective: String(workOrder.prompt || '').slice(0, 6000),
+    title: workOrder.title || '',
+    objective: String(workOrder.prompt || '').slice(0, MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS),
     ...(appendEvidence.length ? { appendEvidence } : {}),
     ...(criticEvidenceReuse ? { criticEvidenceReuse } : {}),
     ...(workOrder.progressAwareness ? { progressAwareness: {
       count: workOrder.progressAwareness.count, maxCount: workOrder.progressAwareness.maxCount,
       noProgressCount: workOrder.progressAwareness.noProgressCount,
     } } : {}),
-    acceptanceCriteria: (workOrder.acceptanceCriteria || []).slice(0, 20).map((criterion) => String(criterion).slice(0, 1000)),
+    acceptanceCriteria: (workOrder.acceptanceCriteria || []).slice(0, MAX_ACCEPTANCE_CRITERIA)
+      .map((criterion) => String(criterion).slice(0, MAX_ACCEPTANCE_CRITERION_CHARS)),
     projectRepo: (config.projectRepo && config.projectRepo.repo) || '',
     baselineCommit: config.baselineCommit || '', baselineRef: config.baselineRef || '',
     deliverySummary: deliveryText(workOrder), detectedAnchors: precheck.detectedAnchors,
