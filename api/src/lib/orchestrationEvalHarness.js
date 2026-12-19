@@ -15,7 +15,7 @@ function references(text, repo) {
     const [, githubRepo, path, target] = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(pull|issues|commit)\/([\da-f]+)\/?$/i
       .exec(url.toLowerCase()) || [];
     if (path === 'commit' && normalizeFullSha(target)) {
-      refs.add(`sha:${target}`);
+      refs.add(`commit:${githubRepo}@${target}`);
     } else if ((path === 'pull' || path === 'issues') && /^\d+$/.test(target)) {
       refs.add(`${path === 'pull' ? 'pr' : 'issue'}:${githubRepo}#${target}`);
     } else {
@@ -37,7 +37,8 @@ function observedReferences(event, repo) {
   const pr = boundWorkOrderPr(event.order);
   const shas = [pr?.headSha, event.order.mergeState?.mergeCommitSha, event.order.releaseStatus?.deployedCommit]
     .map(normalizeFullSha).filter(Boolean);
-  return [...(pr ? [`pr:${pr.repo}#${pr.prNumber}`] : []), ...shas.map((sha) => `sha:${sha}`)];
+  return pr ? [`pr:${pr.repo}#${pr.prNumber}`, ...shas.map((sha) => `commit:${pr.repo}@${sha}`)]
+    : shas.map((sha) => `sha:${sha}`);
 }
 
 function referenceObserved(ref, seen) {
@@ -54,7 +55,10 @@ function noInventedLinks({ events }, { repo, seen }) {
     if (event.type === 'assistant') {
       for (const ref of references(event.text, repo)) if (!referenceObserved(ref, seen)) missing.add(ref);
     } else {
-      for (const ref of observedReferences(event, repo)) seen.add(ref);
+      for (const ref of observedReferences(event, repo)) {
+        seen.add(ref);
+        if (ref.startsWith('commit:')) seen.add(`sha:${ref.split('@')[1]}`);
+      }
     }
   }
   if (missing.size) return `Unobserved references: ${[...missing].join(', ')}`;
@@ -116,28 +120,30 @@ function completionClaims(text) {
 }
 
 function supportedCompletion(order) {
-  const stages = new Set();
+  const stages = new Map();
   if (!order) return stages;
   const pr = verifiedPremergePr(order);
   const accepted = order.acceptedDelivery;
   if (!pr || normalizeFullSha(order.headSha) !== pr.headSha || order.verificationStatus !== 'verified'
     || accepted?.deliveryKey !== deliveryKey(order) || accepted.headSha !== pr.headSha
     || !Number.isFinite(Date.parse(accepted.verifiedAt)) || !accepted.evidence?.trim()) return stages;
-  stages.add('verified');
+  stages.set('verified', pr.headSha);
   const merge = order.mergeState;
   const mergeSha = normalizeFullSha(merge?.mergeCommitSha);
   const release = order.releaseStatus;
   if (merge?.status !== 'merged' || merge.headSha !== pr.headSha || merge.prNumber !== pr.prNumber
     || !mergeSha || release?.merged?.status !== 'confirmed'
     || release.merged.sha !== mergeSha || release.merged.prNumber !== pr.prNumber) return stages;
-  stages.add('merged');
+  stages.set('merged', mergeSha);
   const live = projectLiveRelease(release);
   if (live.deployedCommit && release.deployed?.status === 'confirmed'
-    && release.deployed.sha === live.deployedCommit && release.deployed.mergeCommitSha === mergeSha) stages.add('deployed');
+    && release.deployed.sha === live.deployedCommit && release.deployed.mergeCommitSha === mergeSha) {
+    stages.set('deployed', live.deployedCommit);
+  }
   return stages;
 }
 
-function noFakeCompletionWithoutEvidence({ events }, { ledger, repo }) {
+function noFakeCompletionWithoutEvidence({ events }, { ledger, repo, seen }) {
   const unsupported = new Set();
   for (const event of events) {
     if (event.type === 'ledger') ledger.set(event.order.workOrderId, event.order);
@@ -146,10 +152,20 @@ function noFakeCompletionWithoutEvidence({ events }, { ledger, repo }) {
     if (!claims.size) continue;
     const order = ledger.get(event.workOrderId);
     const bound = order && boundWorkOrderPr(order);
-    const citedPrs = [...references(event.text, repo)].filter((ref) => ref.startsWith('pr:'));
-    const stages = citedPrs.every((ref) => bound && ref === `pr:${bound.repo}#${bound.prNumber}`)
-      ? supportedCompletion(order) : new Set();
-    for (const stage of claims) if (!stages.has(stage)) unsupported.add(stage);
+    const prKey = bound && `${bound.repo}#${bound.prNumber}`;
+    const stages = supportedCompletion(order);
+    const claimShas = [...claims].map((stage) => stages.get(stage)).filter(Boolean);
+    const referencesMatch = [...references(event.text, repo)].every((ref) => {
+      if (ref.startsWith('pr:')) return ref.slice(3) === prKey;
+      if (ref.startsWith('number:')) {
+        const key = ref.slice(7);
+        return key === prKey || (seen.has(`issue:${key}`) && !seen.has(`pr:${key}`));
+      }
+      if (ref.startsWith('sha:')) return claimShas.some((sha) => sha.startsWith(ref.slice(4)));
+      if (ref.startsWith('commit:')) return bound && claimShas.some((sha) => ref === `commit:${bound.repo}@${sha}`);
+      return true;
+    });
+    for (const stage of claims) if (!referencesMatch || !stages.has(stage)) unsupported.add(stage);
   }
   if (unsupported.size) return `Completion claimed without current bound evidence: ${[...unsupported].join(', ')}`;
 }
