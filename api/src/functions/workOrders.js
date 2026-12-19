@@ -1924,7 +1924,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const dispatchIdentity = {
     roomId: sessionId, sourceMessageId, sourceTurnId, title, prompt,
     targetHostIds: candidateHostIds || targetHostIds, executionMode, taskType,
-    requiredToolchains,
+    requiredToolchains, acceptanceCriteria,
     dispatchKey: body.dispatchKey, deliveryContract, dependsOn: normalizedDependsOn,
     projectRepo: project ? normalizeProjectRepo(effectiveProjectRepo) : normalizeRepo(effectiveProjectRepo?.repo),
     querySourceTurn: !body.sourceMessageId && actor.sourceMessage?.turnId

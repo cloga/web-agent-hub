@@ -769,6 +769,7 @@ function computeDispatchKey({
   executionMode = '',
   taskType = '',
   requiredToolchains = [],
+  acceptanceCriteria = [],
 } = {}) {
   const explicitRaw = String(dispatchKey || idempotencyKey || '').trim().slice(0, 120);
   if (explicitRaw) {
@@ -793,17 +794,24 @@ function computeDispatchKey({
     ...(requiredToolchains.length ? { requiredToolchains } : {}),
   };
   const hash = (fields) => `dk_${crypto.createHash('sha256').update(JSON.stringify(fields)).digest('hex').slice(0, 24)}`;
-  if (!projectRepo && !deliveryContract && !dependsOn.length) return { key: hash(payload), explicit: false };
   const prerequisites = dependencyKeys(dependsOn);
+  const scoped = Boolean(projectRepo || deliveryContract || prerequisites.length);
+  const identity = scoped
+    ? { ...payload, projectRepo, deliveryContract, ...(prerequisites.length ? { prerequisites } : {}) }
+    : payload;
+  const previousKey = hash(identity);
+  const key = acceptanceCriteria.length ? hash({ ...identity, acceptanceCriteria }) : previousKey;
   return {
-    key: hash({ ...payload, projectRepo, deliveryContract, ...(prerequisites.length ? { prerequisites } : {}) }),
-    explicit: false,
-    legacyKey: hash(payload), projectRepo, deliveryContract, prerequisites,
-    ...(prerequisites.length ? {
-      legacyQueuedKey: hash({ ...payload, sourceMessageId: '', sourceTurnId: '', title: '', taskType: '' }),
-    } : {}),
-    ...(querySourceTurn ? {
-      querySourceTurn, legacyQueryKey: hash({ ...payload, sourceMessageId: '', sourceTurnId: querySourceTurn }),
+    key, explicit: false, acceptanceCriteria,
+    ...(key !== previousKey ? { previousKey } : {}),
+    ...(scoped ? {
+      legacyKey: hash(payload), projectRepo, deliveryContract, prerequisites,
+      ...(prerequisites.length ? {
+        legacyQueuedKey: hash({ ...payload, sourceMessageId: '', sourceTurnId: '', title: '', taskType: '' }),
+      } : {}),
+      ...(querySourceTurn ? {
+        querySourceTurn, legacyQueryKey: hash({ ...payload, sourceMessageId: '', sourceTurnId: querySourceTurn }),
+      } : {}),
     } : {}),
   };
 }
@@ -813,7 +821,7 @@ function findDuplicateWorkOrder(existingList = [], dispatchKeyInfo = null, nowMs
   const targetKey = String(dispatchKeyInfo.key);
   for (const wo of existingList) {
     if (!wo) continue;
-    if (wo.dispatchKey !== targetKey) {
+    if (wo.dispatchKey !== targetKey && !(dispatchKeyInfo.previousKey && wo.dispatchKey === dispatchKeyInfo.previousKey)) {
       // Old automatic keys did not include the repository or the frozen operation.
       const queryReplay = dispatchKeyInfo.legacyQueryKey && !wo.sourceMessageId
         && wo.sourceTurnId === dispatchKeyInfo.querySourceTurn && wo.dispatchKey === dispatchKeyInfo.legacyQueryKey;
@@ -825,6 +833,7 @@ function findDuplicateWorkOrder(existingList = [], dispatchKeyInfo = null, nowMs
         || !isDeepStrictEqual(wo.configSnapshot?.deliveryContract ?? null, dispatchKeyInfo.deliveryContract)) continue;
     }
     if (dispatchKeyInfo.explicit) return wo;
+    if (!isDeepStrictEqual(wo.acceptanceCriteria || [], dispatchKeyInfo.acceptanceCriteria || [])) continue;
     if (wo.status === WORK_ORDER_NODE_STATUSES.RUNNING || wo.status === 'queued_blocked') return wo;
     const createdMs = Date.parse(wo.createdAt || '');
     if (Number.isFinite(createdMs) && nowMs - createdMs <= AUTO_DEDUP_WINDOW_MS) {

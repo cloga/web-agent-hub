@@ -447,7 +447,18 @@ async function tryDeterministicHostRestartRecovery({
           if (reassigned?.status === 403 || reassigned?.code === 'FORBIDDEN') {
             return { handled: false, fallback: 'close_only', reason: '同仓库备选节点改派未通过 ACL 授权校验。' };
           }
+          const code = reassigned?.jsonBody?.code || reassigned?.code;
+          const detail = code && /^[A-Z_]{1,60}$/.test(code) ? `（${code}）` : '';
+          return {
+            handled: false, fallback: 'handback', boundary: 'alternate_dispatch_unconfirmed',
+            reason: `已找到同仓库健康备选节点，但未确认改派成功${detail}，已回交父 Super Master 主会话处理。`,
+          };
         }
+        return {
+          handled: false, fallback: 'handback', boundary: 'continuation_prompt_too_long',
+          actualLength: prompt.length, maxLength: MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS,
+          reason: `续跑指令长度（${prompt.length} 字符）超出上限（${MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS} 字符），已回交父 Super Master 保留并精简任务边界后重试。`,
+        };
       }
     }
 
