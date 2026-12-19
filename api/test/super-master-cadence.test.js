@@ -329,7 +329,8 @@ test('already persisted same-timestamp abandonment does not appear as a daily sc
   assert.equal(daily.lastFailureCode, null);
 });
 
-test('repeated dispatch failure abandons the reservation after two attempts without changing its dispatch key', async () => {
+test('repeated dispatch failure abandons the reservation after two attempts without changing its dispatch key', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
   const store = await fixture();
   await setSuperMasterCadence({ store, member, settings: { weekly_dreaming: false } });
   await recordCriticalFallback(store, NOW);
@@ -337,6 +338,7 @@ test('repeated dispatch failure abandons the reservation after two attempts with
   const dispatch = async ({ body }) => { keys.push(body.dispatchKey); throw new Error('PRIVATE_DISPATCH_ERROR'); };
   await assert.rejects(tick({ store, nowMs: NOW, members: [member], dispatch }), /PRIVATE_DISPATCH_ERROR/);
   const retryAt = NOW + 300_001;
+  t.mock.timers.setTime(retryAt);
   store.hosts.get('h1').lastSeenAt = new Date(retryAt).toISOString();
   assert.equal((await tick({ store, nowMs: retryAt, members: [member], dispatch })).completed, 1);
   assert.equal(keys.length, 2);
