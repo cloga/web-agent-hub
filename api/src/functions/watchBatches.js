@@ -92,6 +92,10 @@ async function handleWatchBatches(request, store = getStore()) {
     return reply(400, { code: 'INVALID_WATCH_BATCH_ACTION' });
   } catch (error) {
     if (!(error instanceof WatchBatchError)) throw error;
+    if (error.code === PROJECT_COORDINATOR_SCOPE_DENIED.code) {
+      return reply(error.status, { code: error.code, reason: 'project_scope_mismatch',
+        error: `${error.message} Choose an authorized work order from a readable Project phase.` });
+    }
     return reply(error.status, { code: error.code, error: error.message });
   }
 }

@@ -257,6 +257,49 @@ test('bounded ask: a denial or missing scope acknowledgement redacts cached answ
   }
 });
 
+test('bounded ask: Project Lead receipt reads and polls preserve safe scope diagnostics', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 });
+  const diagnostic = {
+    code: 'PROJECT_COORDINATOR_SCOPE_DENIED', reason: 'receipt_scope_mismatch',
+    error: 'Use a receipt from a readable phase of this Project.',
+  };
+  const bridge = new WebAgentHubBridge({
+    fetchImpl: async (url, opts) => {
+      if (opts.method === 'GET') {
+        assert.match(url, /projectCoordinatorSessionId=lead&sourceMessageId=turn$/);
+        return Response.json(diagnostic, { status: 403 });
+      }
+      return Response.json({ pending: true, run: {
+        runId: 'original', elapsedMs: 2, results: [{ status: 'ok', answer: 'Synthetic private answer' }],
+      } });
+    },
+  });
+  const caller = { projectCoordinatorSessionId: 'lead', sourceMessageId: 'turn' };
+  const pending = bridge.askAgents(caller);
+  await new Promise(setImmediate);
+  t.mock.timers.tick(2000);
+  for (const answer of [await pending, await bridge.askAgents({ ...caller, receiptRunId: 'original' })]) {
+    assert.deepEqual(answer, { ok: false, httpStatus: 403, ...diagnostic });
+  }
+});
+
+test('bounded ask: Project Lead can omit the repo but does not silently default an explicit empty repo', async () => {
+  const bodies = [];
+  const bridge = new WebAgentHubBridge({
+    fetchImpl: async (_url, opts) => {
+      bodies.push(JSON.parse(opts.body));
+      return Response.json({ error: 'Unavailable' }, { status: 503 });
+    },
+  });
+  const caller = { projectCoordinatorSessionId: 'lead', sourceMessageId: 'turn' };
+  const unconfirmed = await bridge.askAgents(caller);
+  assert.equal(unconfirmed.code, 'ASK_AGENTS_POST_UNCONFIRMED');
+  assert.equal(unconfirmed.receiptRunId, undefined);
+  assert.equal(Object.hasOwn(bodies[0], 'projectRepo'), false);
+  await bridge.askAgents({ ...caller, projectRepo: '' });
+  assert.equal(bodies[1].projectRepo, '');
+});
+
 test('bounded ask: background polls once even if dispatch consumes three of five seconds', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 });
   const calls = [];

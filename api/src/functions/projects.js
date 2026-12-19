@@ -47,7 +47,8 @@ function ownerRoute(handler, hostCaller) {
       }
       if (hostCaller) {
         const actor = await hostCaller(request, store);
-        if (!actor.ok) return reply(actor.status, { error: actor.error, code: actor.code });
+        if (!actor.ok) return reply(actor.status, { error: actor.error, code: actor.code,
+          ...(actor.reason ? { reason: actor.reason } : {}) });
         return await handler(request, store, actor.member, actor.project);
       }
       return reply(401, { error: 'Unauthorized' });
@@ -89,7 +90,8 @@ const handleProjectDirectory = ownerRoute(async (request, store, member, boundPr
     allowBackgroundWake: true,
   });
   if (actor.ok && actor.project.projectId !== validateProjectId(request.params?.projectId)) {
-    return { ok: false, status: 403, code: 'PROJECT_COORDINATOR_SCOPE_DENIED', error: 'Project Lead cannot read another Project.' };
+    return { ok: false, status: 403, code: 'PROJECT_COORDINATOR_SCOPE_DENIED', reason: 'project_scope_mismatch',
+      error: 'Use the directory for the Project bound to this Project Lead session.' };
   }
   return actor;
 });

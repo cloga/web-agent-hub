@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const Module = require('node:module');
 const test = require('node:test');
 const load = Module._load;
@@ -1417,10 +1418,14 @@ test('Project Lead tool routes accept only matching repos, hosts, phases, and wo
       url: `http://localhost/?${new URLSearchParams({ ...caller, ...query })}`,
       json: async () => ({ ...caller, ...body }),
     });
-  const deny = async (result) => {
+  const deny = async (result, reason) => {
     const response = await result;
     assert.equal(response.status, 403, JSON.stringify(response.jsonBody));
     assert.equal(response.jsonBody.code, 'PROJECT_COORDINATOR_SCOPE_DENIED');
+    assert.ok(response.jsonBody.reason);
+    if (reason) assert.equal(response.jsonBody.reason, reason);
+    assert.ok(response.jsonBody.error);
+    assert.doesNotMatch(response.jsonBody.error, /acme\/foreign|foreign-phase|copilot|\/workspace\//i);
   };
   const asksSent = [];
   const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -1448,15 +1453,27 @@ test('Project Lead tool routes accept only matching repos, hosts, phases, and wo
     await deny(call('superMasterGithubAuth', { query: { profileId: 'foreign' } }));
     await deny(call('superMasterGithubAuth', { headers: req('GET', 'guest').headers }));
   });
-  await t.test('asks must use the scoped online workspace and receipts stay source-bound', async () => {
+  await t.test('asks enforce repository, target and active-turn scope', async () => {
     process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key;Version=1.0;';
     const ask = (body) => call('superMasterBoundedAsk', { method: 'POST', body: {
       targets: ['dsh'], question: 'Check project readiness', async: true, waitMode: 'fast', projectRepo: 'acme/docs', ...body,
     } });
-    for (const body of [{ projectRepo: '' }, { projectRepo: 'acme/foreign' }, { targets: ['dsh', 'copilot'] },
-      { workspaceId: 'other' }, { requireLocalWorkspace: false }, { requiredMcp: 'github-mcp-server' }]) await deny(ask(body));
+    for (const [body, reason] of [
+      [{ projectRepo: '' }, 'repo_out_of_scope'],
+      [{ projectRepo: 'acme/foreign' }, 'repo_out_of_scope'],
+      [{ targets: ['dsh', 'copilot'] }, 'target_workspace_not_matched'],
+      [{ targets: ['dsh', 'd!sh'] }, 'target_workspace_not_matched'],
+      [{ workspaceId: 'other' }, 'target_workspace_not_matched'],
+      [{ requireLocalWorkspace: false }, 'unsupported_ask_option'],
+      [{ requiredMcp: 'github-mcp-server' }, 'unsupported_ask_option'],
+    ]) await deny(ask(body), reason);
     assert.equal(asksSent.length, 0);
-    const result = await ask({ workspaceId: 'docs' });
+    const active = await store.getSession(sessionId);
+    const { turn_fixture: { runnerEpoch: originalEpoch, ...legacyTurn } } = active.superMasterActiveTurns;
+    await store.updateSession(sessionId, { runnerEpoch: 2, superMasterActiveTurns: { turn_fixture: legacyTurn } });
+    await deny(ask({ workspaceId: 'docs' }), 'active_turn_mismatch');
+    await store.updateSession(sessionId, { runnerEpoch: 1 });
+    const result = await ask({ workspaceId: 'docs', targets: [' dsh ', 'dsh'] });
     assert.equal(result.status, 200, JSON.stringify(result.jsonBody));
     assert.ok(result.jsonBody.run?.runId);
     const runId = result.jsonBody.run.runId;
@@ -1468,9 +1485,102 @@ test('Project Lead tool routes accept only matching repos, hosts, phases, and wo
     const receipt = await call('superMasterRunGet', { runId });
     assert.equal(receipt.status, 200, JSON.stringify(receipt.jsonBody));
     assert.equal(receipt.jsonBody.receiptScopeVerified, true);
-    await deny(call('superMasterRunGet', { runId, query: { sourceMessageId: 'foreign' } }));
-    await store.saveSuperMasterRun({ ...await store.getSuperMasterRun(runId), runId: 'smr_foreign', superMasterSessionId: 'chief' });
-    await deny(call('superMasterRunGet', { runId: 'smr_foreign' }));
+    await deny(call('superMasterRunGet', { runId, query: { sourceMessageId: 'foreign' } }), 'active_turn_mismatch');
+    await store.updateSession(sessionId, { runnerEpoch: originalEpoch, superMasterActiveTurns: active.superMasterActiveTurns });
+  });
+  await t.test('an omitted repo defaults to primary and a matching stale host is offline, not forbidden', async (t) => {
+    const getHosts = store.listHosts.bind(store);
+    const stale = t.mock.method(store, 'listHosts', async () => (await getHosts()).map((host) => host.hostId === 'dsh'
+      ? { ...host, lastSeenAt: new Date(0).toISOString() } : host));
+    const sent = asksSent.length;
+    try {
+      const ask = () => call('superMasterBoundedAsk', { method: 'POST', body: {
+        targets: ['dsh'], question: 'Check the primary repo', async: true, waitMode: 'fast',
+      } });
+      await store.saveAgentNode({ agentId: 'dsh', hiddenWorkspaces: { owner: ['platform'] } });
+      await deny(ask(), 'target_workspace_not_matched');
+      await store.saveAgentNode({ agentId: 'dsh', hiddenWorkspaces: {} });
+      const response = await ask();
+      assert.equal(response.status, 200, JSON.stringify(response.jsonBody));
+      assert.equal(response.jsonBody.run.results[0].status, 'offline');
+      assert.equal((await store.getSuperMasterRun(response.jsonBody.runId)).projectRepo, 'acme/platform');
+      assert.equal(asksSent.length, sent);
+      t.mock.method(store, 'getHost', async () => null);
+      const receipt = await call('superMasterRunGet', { runId: response.jsonBody.runId });
+      assert.equal(receipt.status, 200, JSON.stringify(receipt.jsonBody));
+      assert.equal(receipt.jsonBody.run.results[0].status, 'offline');
+    } finally {
+      stale.mock.restore();
+      await store.saveAgentNode({ agentId: 'dsh', hiddenWorkspaces: {} });
+    }
+  });
+  await t.test('archived receipts survive Windows spelling and missing heartbeats, but not scope revocation', async (t) => {
+    const runId = 'smr_history';
+    const oldPath = 'C:\\Work\\Docs';
+    const hash = (path) => createHash('sha256').update(path).digest('hex');
+    const record = {
+      runId, superMasterSessionId: 'own-phase', memberId: 'owner', projectRepo: 'acme/docs',
+      askWaitMode: 'fast', status: 'completed', createdAt: now, completedAt: now,
+      results: [{ hostId: 'dsh', status: 'ok', answer: 'Scoped evidence' }],
+      sourceRoutes: [{ hostId: 'dsh', projectRepo: 'acme/docs', workspaceId: 'docs', pathHash: hash(oldPath) }],
+    };
+    const read = () => call('superMasterRunGet', { runId });
+    const expectReceipt = async () => {
+      const response = await read();
+      assert.equal(response.status, 200, JSON.stringify(response.jsonBody));
+      assert.equal(response.jsonBody.receiptScopeVerified, true);
+      assert.equal(response.jsonBody.run.results[0].answer, 'Scoped evidence');
+    };
+    const getHost = store.getHost.bind(store);
+    const heartbeat = await getHost('dsh');
+    const docs = (path = oldPath, repo = 'acme/docs') => ({ ...workspace('docs', repo, 'docs'), path });
+    let targetHeartbeat = { ...heartbeat, workspaceTree: [docs()] };
+    const get = t.mock.method(store, 'getHost', (hostId) => hostId === 'dsh' ? targetHeartbeat : getHost(hostId));
+    try {
+      await store.createSession({ sessionId: 'ordinary', memberId: 'owner', hostId: 'dsh', kind: 'direct' });
+      const { project: another } = (await handleProjects(req('POST', 'owner', { ...input, slug: 'another-project' }))).jsonBody;
+      const { sessionId: anotherLead } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, another.projectId))).jsonBody;
+      for (const change of [
+        { superMasterSessionId: anotherLead }, { superMasterSessionId: 'chief' }, { superMasterSessionId: 'ordinary' },
+        { projectRepo: 'acme/foreign' }, { superMasterSessionId: 'unknown-phase' },
+      ]) {
+        await store.saveSuperMasterRun({ ...record, ...change });
+        await deny(read(), 'receipt_scope_mismatch');
+      }
+      await store.saveSuperMasterRun(record);
+      await store.updateSession('own-phase', { hidden: true });
+      await deny(read(), 'receipt_scope_mismatch');
+      await store.updateSession('own-phase', { hidden: false });
+      await expectReceipt();
+      targetHeartbeat = { ...heartbeat, lastSeenAt: now, workspaceTree: [docs('c:/Work/Docs/')] };
+      await expectReceipt();
+      await store.saveSuperMasterRun({ ...record, sourceRoutes: [{ ...record.sourceRoutes[0], pathHash: hash(`${oldPath}\\`) }] });
+      await expectReceipt();
+      await store.saveSuperMasterRun({ ...record, sourceRoutes: [{ ...record.sourceRoutes[0], pathHash: hash('c:/Work/Docs') }] });
+      await expectReceipt();
+      targetHeartbeat = null;
+      await expectReceipt();
+      targetHeartbeat = { ...heartbeat, workspaceTree: [] };
+      await expectReceipt();
+      await store.saveAgentNode({ agentId: 'dsh', hiddenWorkspaces: { owner: ['docs'] } });
+      await deny(read(), 'receipt_scope_mismatch');
+      await store.saveAgentNode({ agentId: 'dsh', hiddenWorkspaces: {}, enabled: false });
+      await deny(read(), 'receipt_scope_mismatch');
+      await store.saveAgentNode({ agentId: 'dsh', enabled: true });
+      for (const item of [docs(oldPath, 'acme/foreign'), docs('C:\\Work\\Other'), docs('C:\\work\\docs')]) {
+        targetHeartbeat = { ...heartbeat, lastSeenAt: now, workspaceTree: [item] };
+        await deny(read(), 'receipt_scope_mismatch');
+      }
+      targetHeartbeat = null;
+      const getNode = store.getAgentNode.bind(store);
+      const node = t.mock.method(store, 'getAgentNode', (hostId, options) => hostId === 'dsh' ? null : getNode(hostId, options));
+      await deny(read(), 'receipt_scope_mismatch');
+      node.mock.restore();
+      await store.saveSuperMasterRun({ ...record, status: 'running', completedAt: '', results: [{ hostId: 'dsh', status: 'pending' }] });
+      await deny(read(), 'receipt_scope_mismatch');
+    } finally {
+      get.mock.restore();
+    }
   });
   await t.test('reference listing, search and direct reads isolate current and archived phases', async () => {
     const read = (query, routeId) => call('sessionPeerReferencesRead', { query, routeId });
