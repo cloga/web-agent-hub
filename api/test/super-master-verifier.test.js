@@ -6082,6 +6082,164 @@ test('private legacy PRs delegate a full review and accept the bound readonly ve
   });
 });
 
+for (const scenario of [
+  'Project Lead', 'delegated review', 'resumed preparation', 'Chief', 'changed path', 'lost workspace',
+  'resumed rank swap', 'resumed revoked workspace', 'resumed denied turn', 'resumed denied turn with revoked access',
+]) {
+  test(`verifier workspace binding: ${scenario}`, async (t) => {
+    const delegated = scenario === 'delegated review';
+    const project = !delegated && scenario !== 'Chief';
+    const f = await fixture(t, delegated ? 'dsh' : 'copilot-cli');
+    const { store, workOrder: original } = f;
+    const { repo, prNumber } = PR_BASE;
+    const workspace = {
+      workspaceId: 'review', path: '/repos/review',
+      git: { repo, remoteHost: 'github.com', pushHealth: 'ok', canCreatePr: true },
+    };
+    const alternate = { workspaceId: 'other', path: '/repos/other', git: { repo: 'example/other' } };
+    const otherCheckout = { ...alternate, git: { ...workspace.git, pushHealth: 'unknown', canCreatePr: false } };
+    const checkoutChanged = ['resumed rank swap', 'resumed revoked workspace'].includes(scenario);
+    const deniedBeforeResume = scenario.startsWith('resumed denied turn');
+    const hostId = delegated ? 'sm-host' : 'reviewer';
+    const workspaceTree = scenario === 'Chief' ? [] : [checkoutChanged ? otherCheckout : alternate, workspace];
+    await store.upsertHost({ hostId, workspaceTree });
+    await store.saveGithubConfig('owner', { bindings: { [repo]: { profileId: 'scoped-review' } } });
+    let hosts = f.hosts.map((host) => host.hostId === hostId
+      ? { ...host, workspaceTree, capabilities: { superMaster: true, scopedTools: true } } : host);
+    const fetch = globalThis.fetch;
+    t.mock.method(globalThis, 'fetch', (url, options) => {
+      const { origin, pathname } = new URL(url);
+      if (origin === 'https://api.github.com') {
+        if (delegated && pathname.endsWith(`/pulls/${prNumber}`)) return new Response(null, { status: 404 });
+        if (pathname.endsWith('/actions/workflows/ci.yml/runs')) return Response.json({
+          total_count: 1, workflow_runs: [{
+            id: 1, check_suite_id: 2, path: '.github/workflows/ci.yml', event: 'pull_request', head_sha: SHA,
+            status: 'completed', conclusion: 'success', pull_requests: [{ number: prNumber, head: { sha: SHA } }],
+          }],
+        });
+        if (pathname.endsWith('/check-suites/2/check-runs')) return Response.json({
+          total_count: PREMERGE_REQUIRED_CHECKS.length,
+          check_runs: PREMERGE_REQUIRED_CHECKS.map((name) => ({
+            name, head_sha: SHA, app: { id: 15368 }, status: 'completed', conclusion: 'success',
+          })),
+        });
+      }
+      return fetch(url, options);
+    });
+    let smSession = f.smSession;
+    let workOrder = original;
+    if (project) {
+      const projectId = 'proj_review';
+      const { applyProjectInput } = require('../src/lib/projects');
+      const config = applyProjectInput({ name: 'Review', slug: 'review', primaryRepo: repo },
+        { projectId, ownerMemberId: 'owner', nowMs: Date.now() });
+      await store.saveProject('owner', { ...config, coordinatorSessionId: smSession.sessionId });
+      smSession = await store.updateSession(smSession.sessionId, {
+        isSuperMaster: false, sessionRole: PROJECT_COORDINATOR_ROLE, projectId, projectRepo: { repo },
+      });
+      ({ workOrder } = await store.mutateWorkOrder(original.roomId, original.workOrderId, () => ({ patch: {
+        projectId, createdBy: { memberId: 'owner' }, verificationStrategy: 'hub_unified_premerge',
+        deliveryEvidence: { state: 'pr_ready', repo, prNumber, prUrl: `https://github.com/${repo}/pull/${prNumber}`, headSha: SHA, riskTier: 'L2' },
+      } })));
+    }
+
+    let interrupted;
+    let deniedTurn;
+    let deniedAt;
+    if (scenario.startsWith('resumed')) {
+      await assert.rejects(f.start({ workOrder, hosts, smSession, dispatch: async (store, host, envelope, options) => {
+        if (deniedBeforeResume) {
+          // Emulate an older preparation that enqueued before persisting its workspace binding.
+          await store.updateSession(envelope.sessionId, { workspaceId: '', workspacePath: '' });
+          await sessions.dispatchTurnStartReliably(store, host, envelope, { ...options, requireDurability: true });
+          const [pending] = await store.listPendingTurns(host);
+          deniedTurn = pending.turnId;
+          assert.deepEqual(await sessionQueue.filterQueuePendingTurns(store, [pending], { forHostPoll: true }), []);
+          const child = await store.getSession(envelope.sessionId);
+          deniedAt = child.queueOutbox.find((row) => row.turnId === deniedTurn)?.deniedAt;
+          assert.ok(deniedAt);
+        }
+        throw new Error('injected interruption');
+      } }), /injected interruption/);
+      interrupted = await store.getWorkOrder(original.roomId, original.workOrderId);
+      assert.equal(interrupted.verificationStatus, 'preparing');
+      if (scenario === 'resumed preparation') {
+        await store.updateSession(interrupted.verifierSessionId, { workspaceId: '', workspacePath: '' });
+      }
+      if (checkoutChanged) {
+        const preferred = { ...otherCheckout, git: workspace.git };
+        const currentTree = scenario === 'resumed revoked workspace' ? [preferred]
+          : [{ ...workspace, git: otherCheckout.git }, preferred];
+        await store.upsertHost({ hostId, workspaceTree: currentTree });
+        hosts = hosts.map((host) => host.hostId === hostId ? { ...host, workspaceTree: currentTree } : host);
+      }
+      if (scenario === 'resumed denied turn with revoked access') {
+        await store.saveAgentNode({ ...(await store.listAgentNodes()).find((node) => node.agentId === hostId), enabled: false });
+      }
+      ({ workOrder } = await store.mutateWorkOrder(original.roomId, original.workOrderId,
+        () => ({ patch: { verificationLeaseUntil: new Date(0).toISOString() } })));
+    }
+    let transport;
+    let started;
+    if (scenario === 'resumed denied turn') {
+      await store.upsertHost({ hostId: 'worker', workspaceTree: [workspace] });
+      await sessions.reconcileAllExpiredRoomBatches(store);
+      const resumed = await store.getWorkOrder(original.roomId, original.workOrderId);
+      started = {
+        workOrder: resumed, verifierSession: await store.getSession(resumed.verifierSessionId),
+        turnId: `t_${resumed.verificationRunId}`,
+      };
+    } else {
+      started = await f.start({ workOrder, hosts, smSession, dispatch: async (store, host, envelope, options) => {
+        const result = await sessions.dispatchTurnStartReliably(store, host, envelope, { ...options, requireDurability: true });
+        transport = result.transport;
+        return result;
+      } });
+    }
+    if (scenario === 'resumed revoked workspace' || scenario === 'resumed denied turn with revoked access') {
+      assert.equal(started.workOrder.verificationStatus, 'needs_lead_triage');
+      assert.match(started.workOrder.verificationEvidence, /no longer authorized/i);
+      assert.equal(transport, undefined);
+      assert.deepEqual(await store.listPendingTurns(hostId), []);
+      assert.ok((await store.getSession(interrupted.verifierSessionId)).archivedAt);
+      return;
+    }
+    assert.equal(started.workOrder.verificationStatus, 'verifying',
+      started.workOrder.triageReason || started.workOrder.verificationEvidence
+      || `run ${started.workOrder.verificationRunId}, lease ${started.workOrder.verificationLeaseUntil}`);
+    if (scenario !== 'resumed denied turn') assert.equal(transport, 'http_pending_queue');
+    assert.match(started.turnId, /^t_sm_verify_/);
+    assert.equal(started.verifierSession.hostId, hostId);
+    if (deniedBeforeResume) {
+      assert.notEqual(started.verifierSession.sessionId, interrupted.verifierSessionId);
+      assert.notEqual(started.workOrder.verificationRunId, interrupted.verificationRunId);
+      assert.notEqual(started.turnId, deniedTurn);
+      assert.equal(started.workOrder.verificationRunAttempt, interrupted.verificationRunAttempt + 1);
+      assert.equal(started.workOrder.verificationDeadlineAt, interrupted.verificationDeadlineAt);
+      const old = await store.getSession(interrupted.verifierSessionId);
+      assert.ok(old.archivedAt);
+      assert.equal(old.queueOutbox.find((row) => row.turnId === deniedTurn)?.deniedAt, deniedAt);
+    } else if (interrupted) {
+      assert.equal(started.verifierSession.sessionId, interrupted.verifierSessionId);
+    }
+    const pending = await store.listPendingTurns(hostId);
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].turnId, started.turnId);
+    assert.equal(pending[0].envelope.payload.workspacePath || '', scenario === 'Chief' ? '' : workspace.path);
+    assert.deepEqual(pending[0].envelope.payload.githubContext, delegated ? { repo, profileId: 'scoped-review' } : undefined);
+
+    if (scenario === 'changed path') pending[0].envelope.payload.workspacePath = alternate.path;
+    if (scenario === 'lost workspace') await store.upsertHost({ hostId, workspaceTree: [alternate] });
+    const denied = scenario === 'changed path' || scenario === 'lost workspace';
+    const polled = await sessionQueue.filterQueuePendingTurns(store, pending, { forHostPoll: true });
+    const child = await store.getSession(started.verifierSession.sessionId);
+    assert.deepEqual(polled.map(({ turnId }) => turnId), denied ? [] : [started.turnId], child.queueError);
+    assert.equal(child.workspaceId, scenario === 'Chief' ? '' : workspace.workspaceId);
+    assert.equal(child.workspacePath, scenario === 'Chief' ? '' : workspace.path);
+    assert.equal(Boolean(child.queueOutbox?.find((row) => row.turnId === started.turnId)?.deniedAt), denied);
+  });
+}
+
 test('a base retry with a legacy L3 alert remains blocked by a current human boundary', () => {
   const { isVerificationBaseRetryDue } = require('../src/lib/workOrderSerialVerification');
   const order = {

@@ -12,7 +12,7 @@ const {
   escapeXmlText,
 } = require('./superMaster');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
-const { LEAD_TRIAGE, MAX_HOST_RESTART_RECOVERIES, isHostRestartInterruption, planLeadTriage, leadTriageFailureKey,
+const { LEAD_TRIAGE, MAX_HOST_RESTART_RECOVERIES, isHostRestartInterruption, planLeadTriage, recordLeadTriage, leadTriageFailureKey,
   canAccessLeadTriage, resolveLeadTriageParent } = require('./leadTriage');
 const { buildDecisionBrief, hasPendingMergeReceipt } = require('./workOrderInbox');
 const { resolveDerivedRoleReasoningEffort } = require('./superMasterReasoning');
@@ -878,9 +878,32 @@ function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAn
   };
 }
 
-function verifierRepositoryWorkspace(host, repo) {
-  return (host.workspaceTree || host.workspaces || []).find((ws) => ws?.workspaceId && ws.path
-    && normalizeRepo(ws.git?.repo) === repo && (!ws.git.remoteHost || ws.git.remoteHost === 'github.com'));
+function verifierRepositoryWorkspace(host, repo, matchesBinding = () => true) {
+  return (host?.workspaceTree || host?.workspaces || []).find((ws) => ws?.workspaceId && ws.path
+    && normalizeRepo(ws.git?.repo) === repo && (!ws.git.remoteHost || ws.git.remoteHost === 'github.com') && matchesBinding(ws));
+}
+
+function resolveVerifierWorkspace(host, order, delegated, binding) {
+  const isBound = Boolean(binding?.workspaceId || binding?.workspacePath);
+  const matchesBinding = (ws) => (!binding?.workspaceId || ws.workspaceId === binding.workspaceId)
+    && (!binding?.workspacePath || ws.path === binding.workspacePath);
+  const delegatedWorkspace = delegated && verifierRepositoryWorkspace(host, delegated.repo, matchesBinding);
+  if (delegatedWorkspace) return delegatedWorkspace;
+  if (order.projectId) {
+    const { matchingProjectWorkspaces, projectWorkspace } = require('./projects');
+    const repo = order.configSnapshot?.projectRepo;
+    return isBound ? matchingProjectWorkspaces(host, repo).find(matchesBinding) : projectWorkspace(host, repo);
+  }
+  if (isBound && !delegated) return host?.workspaceTree?.find((ws) => ws?.workspaceId && ws.path && matchesBinding(ws));
+}
+
+function verificationRunIdFor(workOrderId, ordinal) {
+  const suffix = `_r${ordinal}`;
+  const semanticLimit = 64 - 'packet_sm_verify_'.length - suffix.length;
+  const semanticId = workOrderId.length > semanticLimit
+    ? `${workOrderId.slice(0, semanticLimit - 9)}_${crypto.createHash('sha256').update(workOrderId).digest('hex').slice(0, 8)}`
+    : workOrderId;
+  return sanitizeId(`sm_verify_${semanticId}${suffix}`);
 }
 
 function verifierRepoAccess(host, repo) {
@@ -1292,12 +1315,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       return { abort: true };
     }
     const ordinal = recovering ? Number(latest.verificationRunAttempt || 1) : Number(latest.verificationRunAttempt || 0) + 1;
-    const suffix = `_r${ordinal}`;
-    const semanticLimit = 64 - 'packet_sm_verify_'.length - suffix.length;
-    const semanticId = latest.workOrderId.length > semanticLimit
-      ? `${latest.workOrderId.slice(0, semanticLimit - 9)}_${crypto.createHash('sha256').update(latest.workOrderId).digest('hex').slice(0, 8)}`
-      : latest.workOrderId;
-    const runId = recovering ? latest.verificationRunId : sanitizeId(`sm_verify_${semanticId}${suffix}`);
+    const runId = recovering ? latest.verificationRunId : verificationRunIdFor(latest.workOrderId, ordinal);
     if (deterministic && precheck.passed) {
       const evidence = precheck.reviewVerdict
         ? `Accepted the read-only review report (VERDICT: ${precheck.reviewVerdict}); this does not approve or merge the reviewed PR.`
@@ -1435,6 +1453,14 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       failureKey: `verify-route:${deliveryKey}`, reason: reason + formatVerifierExclusions(exclusions),
     });
     if (!routeHost && !triage) return { abort: true };
+    const previousVerifier = recovering && routeHost && latest.verifierSessionId
+      ? await store.getSession(latest.verifierSessionId) : null;
+    const deniedVerifier = previousVerifier?.verificationRunId === runId && previousVerifier?.queueOutbox?.some((entry) =>
+      entry.turnId === sanitizeId(`t_${runId}`) && entry.hostId === latest.verifierHostId && entry.deniedAt)
+      ? previousVerifier : null;
+    // Keep the original deadline and review scope; only a terminal queue denial needs a new identity.
+    const dispatchAttempt = deniedVerifier ? ordinal + 1 : ordinal;
+    const dispatchRunId = deniedVerifier ? verificationRunIdFor(latest.workOrderId, dispatchAttempt) : runId;
     const verificationAncestry = (recovering ? latest.verificationAncestry : sameDelivery && observedAncestry) || null;
     const claimReviewScope = routeHost
       ? resolveVerificationReviewScope({ ...latest, verificationAncestry }, scopedPrecheck, isAncestor)
@@ -1445,7 +1471,8 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
           ? { boundedPivot: pivotRoot.boundedPivot || { count: 0 } } : {}),
         verificationDeliveryKey: deliveryKey, verificationStatus: 'preparing',
         verificationAlertPending: false,
-        verificationRunAttempt: ordinal, verificationRunId: runId, verifierSessionId: routeHost || recovering ? runId : '',
+        verificationRunAttempt: dispatchAttempt, verificationRunId: dispatchRunId,
+        verifierSessionId: routeHost || recovering ? dispatchRunId : '',
         verifierParentSessionId: recovering ? (latest.verifierParentSessionId || latest.dispatchedBySuperMasterSessionId || roomId)
           : smSession.sessionId,
         verifierHostId: recovering ? latest.verifierHostId : (routeHost?.hostId || ''),
@@ -1462,7 +1489,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         ...(claimReviewScope ? {
           verificationAncestry,
           reviewMetrics: updateReviewMetrics(latest.reviewMetrics, {
-            runId,
+            runId: dispatchRunId,
             reviewScopeMode: claimReviewScope.mode || 'full',
             fallbackReason: claimReviewScope.fallbackReason || '',
             recordRound: false,
@@ -1470,7 +1497,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
         } : {}),
         ...resetHumanDecisionState(), headSha: precheck.headSha,
         ...triage,
-      }, result: { claimed: true },
+      }, result: { claimed: true, recovering, deniedVerifier },
     };
   });
   const claim = offlineExecution || deterministicOrder ? await claimVerification() : await withVerifierRoutingLock(store, claimVerification);
@@ -1523,13 +1550,39 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     return { workOrder: marked };
   }
   const chosenHost = hosts.find((h) => h.hostId === marked.verifierHostId);
+  const { recovering, deniedVerifier } = claim.result;
+  const holdsPreparation = (current) => current && !current.stoppedAt && !current.supersededBy
+    && current.verificationStatus === 'preparing' && current.verificationRunId === marked.verificationRunId
+    && current.verificationLeaseUntil === marked.verificationLeaseUntil
+    && (!preparationGuard || (Date.parse(marked.verificationLeaseUntil) > Date.now()
+      && preparationGuard(current, marked.verificationLeaseUntil, marked)));
+  const rejectRecovery = async () => {
+    const rejected = await recordLeadTriage(store, marked, {
+      failureKey: leadTriageFailureKey(marked, 'verification-workspace-authorization'),
+      reason: 'Verifier workspace or host access is no longer authorized; the preparation was not dispatched.',
+    }, holdsPreparation);
+    if (rejected.result?.applied) {
+      await archiveVerifierSession(store, rejected.workOrder);
+      if (rejected.workOrder.triageState === LEAD_TRIAGE) await wakeTriage?.(rejected.workOrder);
+      else if (rejected.workOrder.verificationAlertPending) await notifyVerificationEscalation(store, rejected.workOrder, send);
+    }
+    return { workOrder: rejected.workOrder };
+  };
+  if (deniedVerifier) await archiveVerifierSession(store, {
+    verifierSessionId: deniedVerifier.sessionId, verifierHostId: deniedVerifier.hostId,
+    verificationRunId: deniedVerifier.verificationRunId,
+  });
   const delegated = delegatedReviewBase(marked);
-  const delegatedWorkspace = delegated && verifierRepositoryWorkspace(chosenHost, delegated.repo);
-  const projectWorkspace = marked.projectId
-    && require('./projects').projectWorkspace(chosenHost, marked.configSnapshot?.projectRepo);
-  const verifierWorkspace = delegatedWorkspace || projectWorkspace;
   const verifierId = marked.verifierSessionId;
   let verifier = await store.getSession(verifierId);
+  const bindingSource = deniedVerifier || verifier;
+  const workspaceHost = recovering ? await store.getHost(marked.verifierHostId) : chosenHost;
+  const verifierWorkspace = resolveVerifierWorkspace(workspaceHost, marked, delegated, bindingSource);
+  if (recovering && !verifierWorkspace && (bindingSource?.workspaceId || bindingSource?.workspacePath || marked.projectId)) {
+    return rejectRecovery();
+  }
+  const workspaceBinding = verifierWorkspace
+    ? { workspaceId: verifierWorkspace.workspaceId, workspacePath: verifierWorkspace.path } : null;
   if (!verifier) {
     verifier = await store.createSession({
       sessionId: verifierId, hostId: marked.verifierHostId, memberId: smSession.memberId,
@@ -1537,8 +1590,10 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       isSuperMaster: true, sourceSessionId: marked.verifierParentSessionId,
       sessionRole: VERIFIER_ROLE, parentSuperMasterSessionId: marked.verifierParentSessionId,
       targetWorkOrderId: workOrder.workOrderId, targetWorkOrderRoomId: roomId,
-      verificationRunId: marked.verificationRunId,
+      verificationRunId: marked.verificationRunId, ...workspaceBinding,
     });
+  } else if (workspaceBinding && (!verifier.workspaceId || !verifier.workspacePath)) {
+    verifier = await store.updateSession(verifierId, workspaceBinding);
   }
   const trigger = await store.appendMessage(verifierId, {
     messageId: sanitizeId(`packet_${marked.verificationRunId}`),
@@ -1626,8 +1681,9 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       '</verification_task>',
     ].join('\n'),
     attachments: [], executionMode: 'readonly', deliveryMode: 'queue', autoApprove: false,
-    ...(ado || delegated || projectWorkspace ? { projectRepo: { repo: ado ? target.repo : delegated?.repo || target.repo } } : {}),
-    ...(verifierWorkspace ? { workspaceId: verifierWorkspace.workspaceId, workspacePath: verifierWorkspace.path } : {}),
+    ...(ado || delegated || (marked.projectId && workspaceBinding)
+      ? { projectRepo: { repo: ado ? target.repo : delegated?.repo || target.repo } } : {}),
+    ...workspaceBinding,
     isSuperMaster: true, sessionRole: VERIFIER_ROLE, sourceMessageId: trigger.messageId, superMasterSystemPrompt: systemPrompt,
     reportFailureToHub: true,
     localEditPolicy: 'orchestrate_only', member,
@@ -1640,26 +1696,23 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   });
   const authorizeDispatch = async () => {
     const current = await store.getWorkOrder(roomId, marked.workOrderId);
-    if (preparationGuard && (!preparationGuard(current, marked.verificationLeaseUntil)
-      || Date.parse(marked.verificationLeaseUntil) <= Date.now())) return false;
-    if (!current || current.stoppedAt || !['preparing', 'verifying'].includes(current.verificationStatus)
-      || current.verificationRunId !== marked.verificationRunId) {
-      await store.updateSession(verifierId, { hidden: true, archivedAt: new Date().toISOString() });
-      await store.deletePendingTurnsForSession(marked.verifierHostId, verifierId);
-      return false;
+    if ((!current || current.stoppedAt || !['preparing', 'verifying'].includes(current.verificationStatus)
+      || current.verificationRunId !== marked.verificationRunId)
+      && (!preparationGuard || preparationGuard(current, marked.verificationLeaseUntil, marked))) {
+      await archiveVerifierSession(store, marked);
     }
-    return current.verificationStatus === 'preparing';
+    return holdsPreparation(current);
   };
   if (!await authorizeDispatch()) return { workOrder: await store.getWorkOrder(roomId, marked.workOrderId) };
+  if (recovering && !await require('../functions/sessionQueue').resolveQueueMember(
+    store, member?.memberId, verifier, marked.verifierHostId, envelope, true,
+  )) return rejectRecovery();
   const delivery = await dispatch(store, marked.verifierHostId, envelope, { authorizeDispatch });
   if (delivery?.reason === 'already_delivered') {
     return { workOrder: await store.getWorkOrder(roomId, marked.workOrderId) };
   }
   const result = await store.mutateWorkOrder(roomId, marked.workOrderId, (latest) => {
-    if (preparationGuard && (!preparationGuard(latest, marked.verificationLeaseUntil)
-      || Date.parse(marked.verificationLeaseUntil) <= Date.now())) return { abort: true };
-    if (latest.stoppedAt || latest.verificationRunId !== marked.verificationRunId
-      || latest.verificationStatus !== 'preparing') return { abort: true };
+    if (!holdsPreparation(latest)) return { abort: true };
     const verificationDispatchedAt = new Date().toISOString();
     const patch = { verificationStatus: 'verifying', verificationDispatchedAt };
     if (latest.verificationAutoRestartPending && latest.verificationRestartOfRunId !== latest.verificationRunId) {
