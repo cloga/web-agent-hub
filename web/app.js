@@ -10263,8 +10263,11 @@
     if (change?.automatic !== true || !nextId || nextId === previousId || !canFollow()) return false;
     const previous = receipt?.previousSession || getActiveSession();
     if (!previous?.isSuperMaster && !isProjectLead(previous)) return false;
-    const next = receipt?.session || state.sessions.find((session) => session.sessionId === nextId)
-      || (await api(`/api/sessions/${encodeURIComponent(nextId)}`)).session;
+    let next = receipt?.session || state.sessions.find((session) => session.sessionId === nextId);
+    if (!next) {
+      await loadSessions('', { skipAutoSelect: true });
+      next = state.sessions.find((session) => session.sessionId === nextId);
+    }
     if (!next || next.sessionId !== nextId || next.previousSessionId !== previousId
       || (isProjectLead(previous) ? !sameProjectPhaseScope(previous, next) : !next.isSuperMaster) || !canFollow()) return false;
     const draft = els.promptInput.value;

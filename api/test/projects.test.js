@@ -475,6 +475,41 @@ test('a queued Project Lead grant runs separately and the next Steer cannot inhe
   assert.equal((await store.getMessage(sessionId, nextPayload.sourceMessageId)).localEditOverride, undefined);
 });
 
+test('one-turn local edit authorizes the active successor of an automatically archived Project Lead', async (t) => {
+  const store = await fixture(t, [...ownerMembers, { memberId: 'other', role: 'owner' }]);
+  const { rolloverCoordinatorAfterTurn } = require('../src/lib/coordinatorPhase');
+  const submit = (sessionId, deliveryMode, memberId = 'owner') => routes.get('sessionTurnsSubmit').handler({
+    ...req('POST', memberId, { prompt: 'Check the project', clientItemId: `grant-${deliveryMode}`,
+      deliveryMode, allowLocalEditOnce: true, executionMode: 'hitl' }),
+    params: { sessionId },
+  });
+  const chief = await store.createSession({ hostId: 'copilot', memberId: 'owner', isSuperMaster: true });
+
+  for (const deliveryMode of ['normal', 'queue', 'steer']) {
+    const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, slug: `grant-${deliveryMode}` }))).jsonBody.project;
+    const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'copilot' }, projectId))).jsonBody;
+    await store.updateSession(sessionId, { nativeContextNeedsCheckpoint: true });
+    const { sessionId: successor } = await rolloverCoordinatorAfterTurn(store, await store.getSession(sessionId));
+    const archived = await store.createSession({ hostId: 'copilot', memberId: 'owner',
+      sessionRole: PROJECT_COORDINATOR_ROLE, projectId, projectRepo: 'acme/platform' });
+    await store.updateSession(archived.sessionId, { archivedAt: new Date().toISOString(),
+      automaticRolloverReason: 'native_checkpoint_recovery', nextSessionId: `missing-${deliveryMode}` });
+
+    assert.equal((await submit(chief.sessionId, deliveryMode)).status, 403, `${deliveryMode}: not a Project Lead`);
+    assert.equal((await submit(archived.sessionId, deliveryMode)).status, 403, `${deliveryMode}: no valid successor`);
+    assert.equal((await submit(sessionId, deliveryMode, 'other')).status, 403, `${deliveryMode}: not the Project Owner`);
+    assert.equal((await store.listMessages(successor, 20)).filter((m) => m.role === 'user').length, 0);
+
+    const receipt = await submit(sessionId, deliveryMode);
+    assert.equal(receipt.status, 202, deliveryMode);
+    assert.equal(receipt.jsonBody.phaseChange.sessionId, successor);
+    const [message] = (await store.listMessages(successor, 20)).filter((m) => m.role === 'user');
+    assert.equal(message?.localEditOverride, 'turn_once', deliveryMode);
+    assert.equal((await store.getPendingTurn('copilot', message.turnId)).envelope.payload.localEditPolicy, 'allow_local_edit');
+    assert.equal((await store.listMessages(sessionId, 20)).filter((m) => m.role === 'user').length, 0);
+  }
+});
+
 function chiefProjectRequest(method, sessionId, sourceMessageId, { body, query = {}, host = 'dsh' } = {}) {
   const params = new URLSearchParams({ superMasterSessionId: sessionId, sourceMessageId, ...query });
   return {

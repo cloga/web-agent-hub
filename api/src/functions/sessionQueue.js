@@ -57,8 +57,9 @@ const { canReadPrimaryPhase } = require('../lib/superMasterHandover');
 const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } = require('../lib/workOrderFollowup');
 const { isDependencyStallWake, isDependencyStallWakeMessage, authorizeDependencyStallWake } = require('../lib/workOrderDependencyWake');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
-const { activeProjectForLead, isInteractiveProjectLead, isProjectCoordinator } = require('../lib/projects');
+const { activeProjectForLead, canRequestProjectLeadLocalEdit, isInteractiveProjectLead, isProjectCoordinator } = require('../lib/projects');
 const { projectCheckpointInputs, projectCheckpointPatch, projectHandoverContext } = require('../lib/projectCoordinator');
+const { projectLocalEditForbidden } = require('./sessionTurnIngress');
 
 const GLOBAL_OUTBOX_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 const GLOBAL_OUTBOX_CLEANUP_LEASE_MS = 2 * 60 * 1000;
@@ -1416,6 +1417,9 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
         session = phase.session;
         sessionId = session.sessionId;
       }
+    }
+    if (postBody?.allowLocalEditOnce === true && !canRequestProjectLeadLocalEdit(session, member)) {
+      return projectLocalEditForbidden();
     }
     if (method !== 'GET' && isProjectCoordinator(session) && !await activeProjectForLead(store, session)) {
       throw new QueueError(409, 'Open the current Project Lead chat before changing its queue.', 'PROJECT_SESSION_UNAVAILABLE');

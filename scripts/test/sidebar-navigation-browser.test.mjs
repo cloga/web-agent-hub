@@ -305,6 +305,103 @@ async function checkSidebarLanguage(page, language) {
   assert.deepEqual(leaks, [], `${language}: unexpected language in the rendered sidebar, including accessible names and tooltips`);
 }
 
+test('real browser: automatic coordinator phases follow PubSub and polling through registered session routes', async (t) => {
+  const require = createRequire(import.meta.url);
+  const routes = [];
+  const load = Module._load;
+  const registration = t.mock.method(Module, '_load', function (name, ...args) {
+    return name === '@azure/functions' ? { app: { http: (_, route) => routes.push(route) } } : load.call(this, name, ...args);
+  });
+  require('../../api/src/functions/sessions.js');
+  require('../../api/src/functions/sessionQueue.js');
+  registration.mock.restore();
+  const { signSessionToken } = require('../../api/src/lib/auth.js');
+  const { MemoryStore, resetStoreForTest } = require('../../api/src/lib/store.js');
+  const member = { memberId: 'probe', role: 'owner', githubLogin: 'fixture-owner' };
+  for (const [key, value] of Object.entries({
+    HUB_MEMBERS_JSON: JSON.stringify([member]), HUB_OWNER_GITHUB_LOGIN: member.githubLogin,
+    HUB_SESSION_SECRET: 'automatic-phase-browser-fixture', WEB_PUBSUB_CONNECTION_STRING: undefined,
+  })) {
+    const old = process.env[key];
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+  }
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest(null));
+  const headers = { cookie: `hub_session=${signSessionToken(member.memberId)}` };
+  const site = await serveLocalSite();
+  t.after(() => site.close());
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const host = { hostId: 'host-0', online: true, adapterType: 'copilot-cli' };
+  await store.upsertHost(host);
+
+  for (const trigger of ['PubSub', 'polling']) await t.test(trigger, async (t) => {
+    const page = await browser.newPage({ viewport: { width: trigger === 'PubSub' ? 360 : 1280, height: 800 } });
+    t.after(() => page.close());
+    const calls = [];
+    await page.route('**/api/**', async (route) => {
+      const request = route.request();
+      const { pathname } = new URL(request.url());
+      const parts = pathname.slice('/api/'.length).split('/');
+      if (parts[0] !== 'sessions') return route.fulfill({ json: {} });
+      for (const { route: pattern, methods, handler } of routes) {
+        const segments = pattern?.split('/');
+        if (!methods.includes(request.method()) || segments?.length !== parts.length) continue;
+        const params = {};
+        if (!segments.every((segment, i) => {
+          if (!segment.startsWith('{')) return segment === parts[i];
+          params[segment.slice(1, -1)] = decodeURIComponent(parts[i]);
+          return true;
+        })) continue;
+        const result = await handler({ method: request.method(), url: request.url(), headers, params });
+        calls.push({ pathname, status: result.status });
+        return route.fulfill({ status: result.status, json: result.jsonBody });
+      }
+      calls.push({ pathname, status: 404 });
+      return route.fulfill({ status: 404, json: { error: 'Route not registered' } });
+    });
+
+    const fields = { hostId: host.hostId, memberId: member.memberId, ...(trigger === 'PubSub' ? { isSuperMaster: true }
+      : { sessionRole: 'project_coordinator', projectId: 'proj_phase', projectRepo: 'acme/platform' }) };
+    const previous = await store.createSession({ ...fields, title: 'Previous phase' });
+    const project = fields.projectId && { projectId: fields.projectId, ownerMemberId: member.memberId,
+      primaryRepo: fields.projectRepo, name: 'Platform', slug: 'platform' };
+    if (project) await store.saveProject(member.memberId, { ...project, coordinatorSessionId: previous.sessionId });
+    await store.appendMessage(previous.sessionId, { role: 'assistant', content: 'Previous phase transcript' });
+    await page.goto(site.url);
+    await page.evaluate(async ({ member, host, previousId }) => {
+      const app = window.uxFixture;
+      app.state.member = member;
+      app.state.hosts = [host];
+      app.showApp();
+      await app.loadSessions(previousId);
+    }, { member, host, previousId: previous.sessionId });
+    assert.equal(await page.getByText('Previous phase transcript', { exact: true }).count(), 1);
+    await page.locator('#prompt-input').fill('Draft survives the switch');
+    const next = await store.createSession({ ...fields, title: 'Successor phase' });
+    await store.updateSession(next.sessionId, { previousSessionId: previous.sessionId });
+    await store.updateSession(previous.sessionId, { archivedAt: new Date().toISOString(), nextSessionId: next.sessionId,
+      automaticRolloverReason: 'native_checkpoint_recovery' });
+    if (project) await store.saveProject(member.memberId, { ...project, coordinatorSessionId: next.sessionId });
+    await store.appendMessage(next.sessionId, { role: 'assistant', content: 'Successor phase transcript' });
+    calls.length = 0;
+    const change = { automatic: true, previousSessionId: previous.sessionId, sessionId: next.sessionId };
+    try {
+      await page.evaluate(({ trigger, change }) => trigger === 'PubSub'
+        ? window.uxFixture.handleHubEvent({ type: 'session.phase.changed', sessionId: change.previousSessionId, payload: change })
+        : window.uxFixture.loadMessages(change.previousSessionId, { isPoll: true }), { trigger, change });
+      await page.getByText('Successor phase transcript', { exact: true }).waitFor({ timeout: 5000 });
+    } finally {
+      assert.deepEqual(calls.filter(({ status }) => status >= 400), [], `${trigger}: session requests must use registered routes`);
+    }
+    assert.ok(calls.some(({ pathname }) => pathname === '/api/sessions'));
+    assert.equal(new URL(page.url()).searchParams.get('session'), next.sessionId);
+    assert.equal(await page.locator('#prompt-input').inputValue(), 'Draft survives the switch');
+  });
+});
+
 for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
   test(`real browser: Project Lead workspace and scoped tools at ${width}px`, { timeout: 60000 }, async (t) => {
     const require = createRequire(import.meta.url);

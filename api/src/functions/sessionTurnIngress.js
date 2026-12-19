@@ -45,7 +45,6 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   }
   const prompt = allowContentAlias && !Object.hasOwn(body, 'prompt') ? body.content : body.prompt;
   body = { ...body, prompt: String(prompt || '').trim() };
-  if (body.allowLocalEditOnce === true && !canRequestProjectLeadLocalEdit(session, member)) return projectLocalEditForbidden();
 
   const queue = require('./sessionQueue');
   if (body.deliveryMode === 'queue') return queue.enqueueSessionTurn(request, body);
@@ -60,6 +59,7 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
     ? await prepareCoordinatorIngress(store, session, member, nodeMap, hostMap, body.clientItemId) : null;
   if (phase?.status === 409) return phase;
   const target = phase?.session || session;
+  if (body.allowLocalEditOnce === true && !canRequestProjectLeadLocalEdit(target, member)) return projectLocalEditForbidden();
   if (isProjectCoordinator(target) && !await activeProjectForLead(store, target)) {
     return { status: 409, jsonBody: { error: 'Open the current Project Lead chat before sending.', code: 'PROJECT_SESSION_UNAVAILABLE' } };
   }

@@ -50,4 +50,6 @@ Recheck when the SDK compaction event, DSH runner event surface, or phase/queue 
 
 Use the existing phase lease and [Azure Table conditional write](https://learn.microsoft.com/en-us/rest/api/storageservices/update-entity2) for Hub handover. On native-context loss or legacy pressure, the idle coordinator archives its old phase and records a successor with an automatic reason. Foreground ingress and hidden wake routing resolve that successor before accepting input. A waiting queue or a zero-side-effect inline replay retains its session ID and uses the existing checkpoint fence instead. DSH exposes no comparable native start/completion hook; Project Lead on DSH follows the Hub pressure and handover path rather than synthesizing a Copilot event.
 
+When PubSub or history polling reports an unknown successor, the browser resolves it through the authorized session list. A one-turn Project Lead local-edit grant is checked on the resolved phase before submission or queue changes, without transferring the grant to subsequent turns.
+
 The handover, Project Lead, adapter transport and Web viewport tests distinguish the automatic phase, checkpoint fallback, and native completion paths. Deployed asset versions are stamped from content hashes in SWA build output; do not hand-edit `?v=` in the source HTML.
