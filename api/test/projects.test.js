@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const Module = require('node:module');
 const test = require('node:test');
 const load = Module._load;
@@ -274,8 +275,10 @@ function azureFixture() {
     async deleteEntity(partitionKey, rowKey) { apply([['delete', { partitionKey, rowKey }]]); },
   };
   const { table: messagesTable } = indexedTable();
+  const { table: hostsTable } = indexedTable();
+  const { table: authTable } = indexedTable();
   const open = () => Object.assign(Object.create(AzureStorageStore.prototype), {
-    sessionsTable, messagesTable, _ensureInit: async () => {},
+    sessionsTable, messagesTable, hostsTable, authTable, _ensureInit: async () => {},
   });
   return [open(), open()];
 }
@@ -368,6 +371,183 @@ async function fixture(t, members, kind = 'memory') {
 }
 
 const ownerMembers = [{ memberId: 'owner', role: 'owner', githubLogin: 'example-owner' }];
+
+for (const kind of ['memory', 'azure']) {
+  test(`${kind}: bounded Project receipts preserve workspace authority across heartbeat gaps`, async (t) => {
+    const memory = await fixture(t, ownerMembers);
+    const [writer, reader] = kind === 'azure' ? azureFixture() : [memory, memory];
+    resetStoreForTest(reader);
+    process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ 'configured-ask': 'fixture-configured' });
+    const lead = 'ask-lead';
+    const phase = 'ask-previous';
+    const project = { ...make(), coordinatorSessionId: lead };
+    await writer.saveProject('owner', project);
+    for (const sessionId of [lead, phase]) {
+      await writer.createSession({ sessionId, hostId: 'dsh', memberId: 'owner', kind: 'direct',
+        sessionRole: PROJECT_COORDINATOR_ROLE, projectId: project.projectId, projectRepo: project.primaryRepo });
+    }
+    await writer.updateSession(phase, { archivedAt: now });
+    const source = await writer.appendMessage(lead, { role: 'user', senderId: 'owner', content: 'Read evidence' });
+    const caller = { projectCoordinatorSessionId: lead, sourceMessageId: source.messageId };
+    const headers = req('GET', 'owner').headers;
+    const runId = 'smr_historical_scope';
+    const repo = 'acme/platform';
+    const drive = 'Q:';
+    const root = `${drive.toLowerCase()}/Work/Platform`;
+    const backslash = '\\';
+    const path = `${drive}${backslash}Work/Platform${backslash}Repo${backslash.repeat(2)}`;
+    const workspace = (projectRepo = repo, location = `${root}/Repo/`, workspaceId = 'repo') =>
+      ({ workspaceId, path: location, git: { repo: projectRepo, remoteHost: 'github.com' } });
+    const receipt = (hostId, { pathHash = createHash('sha256').update(path).digest('hex'),
+      additional = [], completedAt = now } = {}) => writer.saveSuperMasterRun({
+      runId, superMasterSessionId: phase, memberId: 'owner', projectRepo: repo,
+      askWaitMode: 'fast', status: completedAt ? 'completed' : 'running', createdAt: now, completedAt,
+      results: [{ hostId, status: 'ok', answer: 'Scoped answer' }, ...additional],
+      sourceRoutes: [{ hostId, projectRepo: repo, workspaceId: 'repo', pathHash }],
+    });
+    const read = () => routes.get('superMasterRunGet').handler({
+      headers, params: { runId }, url: `http://localhost/?${new URLSearchParams(caller)}`,
+    });
+    const expectRead = async (status) => {
+      const response = await read();
+      assert.equal(response.status, status);
+      if (status === 200) assert.equal(response.jsonBody.run.results[0].answer, 'Scoped answer');
+      else {
+        assert.equal(response.jsonBody.reason, 'receipt_scope_mismatch');
+        assert.doesNotMatch(JSON.stringify(response.jsonBody), /Scoped answer|foreign|Platform/);
+      }
+    };
+    const canonicalHash = createHash('sha256').update(`${root}/Repo`).digest('hex');
+    const put = (hostId, ...workspaceTree) => writer.upsertHost({ hostId, workspaceTree });
+    const target = 'registered-ask';
+    await writer.saveAgentNode({ agentId: target, enabled: true });
+
+    await t.test('legacy mixed Windows separators and doubled trailing separators still bind the same path', async () => {
+      await put(target, workspace());
+      await receipt(target);
+      await expectRead(200);
+      await put(target, workspace(repo, `${root}/Other/`));
+      await expectRead(403);
+    });
+
+    await t.test('observed foreign repo, path, or duplicate survives subsequent omitted inventories', async () => {
+      for (const conflict of [
+        [workspace('acme/foreign')],
+        [workspace(repo, `${root}/Other/`)],
+        [workspace(), workspace('acme/foreign')],
+      ]) {
+        await put(target, workspace());
+        await receipt(target, { pathHash: canonicalHash });
+        await expectRead(200);
+        await put(target);
+        await expectRead(200);
+        await put(target, ...conflict);
+        await expectRead(403);
+        await put(target, workspace(repo, `${root}/Unrelated/`, 'other-id'));
+        await writer.upsertHost({ hostId: target });
+        await expectRead(403);
+      }
+    });
+
+    await t.test('first post-upgrade heartbeat carries forward the last legacy observation', async () => {
+      for (const [repo, status] of [['acme/platform', 200], ['acme/foreign', 403]]) {
+        const legacyHost = { hostId: target, workspaceTree: [workspace(repo)], lastSeenAt: now };
+        if (kind === 'azure') {
+          await writer.hostsTable.upsertEntity({ partitionKey: 'host', rowKey: target, payloadJson: JSON.stringify(legacyHost) }, 'Replace');
+        } else {
+          writer.hosts.set(target, legacyHost);
+        }
+        await receipt(target, { pathHash: canonicalHash });
+        await put(target);
+        await expectRead(status);
+      }
+    });
+
+    await t.test('ordinary host reads do not disclose the last observed workspace after inventory disappears', async () => {
+      await put(target, workspace('acme/foreign', `${root}/NotInCurrentInventory`));
+      const updated = await put(target);
+      const current = await reader.getHost(target);
+      const listed = (await reader.listHosts()).find(({ hostId }) => hostId === target);
+      for (const host of [updated, current, listed]) {
+        assert.deepEqual(host.workspaceTree, []);
+        assert.doesNotMatch(JSON.stringify(host), /NotInCurrentInventory|acme\/foreign/);
+      }
+    });
+
+    await t.test('configured host keeps proved binding, not a revoked or unproved one', async () => {
+      const hostId = 'configured-ask';
+      await put(hostId, workspace());
+      await receipt(hostId, { pathHash: canonicalHash });
+      await expectRead(200);
+      await put(hostId);
+      await expectRead(200);
+      await receipt(hostId, { pathHash: 'f'.repeat(64) });
+      await expectRead(403);
+      await receipt(hostId, { pathHash: canonicalHash, completedAt: '' });
+      await expectRead(403);
+      await receipt(hostId, { pathHash: canonicalHash });
+      const configured = process.env.HUB_HOST_TOKENS_JSON;
+      try {
+        process.env.HUB_HOST_TOKENS_JSON = '{}';
+        await expectRead(403);
+      } finally {
+        process.env.HUB_HOST_TOKENS_JSON = configured;
+      }
+      assert.equal(await writer.deleteHost(hostId), true);
+      await expectRead(403);
+    });
+
+    await t.test('legacy mixed batches keep a scoped answer plus a route-less offline result', async () => {
+      await put(target, workspace());
+      const offline = { hostId: 'configured-ask', status: 'offline', stages: { dispatch: 'not_sent' } };
+      await receipt(target, { pathHash: canonicalHash, additional: [offline] });
+      await expectRead(200);
+      await receipt(target, { pathHash: canonicalHash, additional: [{ ...offline, answer: 'Unexpected answer' }] });
+      await expectRead(403);
+    });
+
+    await t.test('source claims still require a unique live binding in the active phase', async () => {
+      const hostId = 'configured-ask';
+      const runtimeId = 'a2010000-0000-4000-8000-000000000001';
+      const ws = workspace();
+      const attempt = { hostId, runtimeId, id: 'a2010000-0000-4000-8000-000000000002', dispatchHash: 'fixture-dispatch',
+        repo, workspaceId: ws.workspaceId, pathHash: createHash('sha256').update(ws.path).digest('hex'),
+        memberRole: 'owner', memberWorkspaceKey: 'owner', requiredMcp: '' };
+      const run = { runId, superMasterSessionId: lead, sourceMessageId: source.messageId, memberId: 'owner', projectRepo: repo,
+        executionMode: 'readonly', allowWrite: false, requiredMcp: '', askWaitMode: 'fast', askStartedAt: Date.now(),
+        deadlineAt: new Date(Date.now() + 15000).toISOString(),
+        results: [{ hostId, status: 'pending' }], sourceAttempts: [attempt] };
+      const claim = () => routes.get('superMasterRunReply').handler({
+        params: { runId }, headers: { 'x-hub-host-id': hostId, 'x-hub-host-token': 'fixture-configured' },
+        json: async () => ({ kind: 'attempt.claim', attempt, resolvedPathHash: attempt.pathHash }),
+      });
+      await writer.upsertHost({ hostId, askRuntimeId: runtimeId, startedAt: new Date().toISOString(),
+        controlPlane: { scopedTools: true }, version: '99.0.0', workspaceTree: [ws] });
+      await writer.saveSuperMasterRun(run);
+      assert.equal((await claim()).status, 200);
+      for (const workspaceTree of [[], [ws, workspace('acme/foreign')]]) {
+        await put(hostId, ...workspaceTree);
+        await writer.saveSuperMasterRun(run);
+        assert.equal((await claim()).status, 409);
+      }
+    });
+
+    await t.test('duplicate workspace ID fails before reserve or dispatch even if one repo matches', async (t) => {
+      await put(target, workspace(), workspace('acme/foreign'));
+      const reserve = t.mock.method(reader, 'reserveSuperMasterAsk');
+      const response = await routes.get('superMasterBoundedAsk').handler({
+        headers, url: 'http://localhost/', json: async () => ({
+          ...caller, targets: [target], workspaceId: 'repo', question: 'Read project status', async: true, waitMode: 'fast',
+        }),
+      });
+      assert.equal(response.status, 409);
+      assert.equal(response.jsonBody.code, 'ASK_WORKSPACE_AMBIGUOUS');
+      assert.equal(response.jsonBody.runId, undefined);
+      assert.equal(reserve.mock.callCount(), 0);
+      assert.doesNotMatch(JSON.stringify(response.jsonBody), /foreign|Platform/);
+    });
+  });
+}
 
 test('Project local-edit settings default closed and only accept explicit Owner changes', async (t) => {
   const store = await fixture(t, [...ownerMembers, { memberId: 'guest', role: 'family' }, { memberId: 'other', role: 'owner' }]);
@@ -1415,12 +1595,16 @@ test('Project Lead tool routes accept only matching repos, hosts, phases, and wo
     routes.get(name).handler({
       method, headers, params: { sessionId: routeId, ...params }, query: new URLSearchParams({ ...caller, ...query }),
       url: `http://localhost/?${new URLSearchParams({ ...caller, ...query })}`,
-      json: async () => ({ ...caller, ...body }),
+      json: async () => body === null ? null : { ...caller, ...body },
     });
-  const deny = async (result) => {
+  const deny = async (result, reason) => {
     const response = await result;
     assert.equal(response.status, 403, JSON.stringify(response.jsonBody));
     assert.equal(response.jsonBody.code, 'PROJECT_COORDINATOR_SCOPE_DENIED');
+    assert.ok(response.jsonBody.reason);
+    if (reason) assert.equal(response.jsonBody.reason, reason);
+    assert.ok(response.jsonBody.error);
+    assert.doesNotMatch(response.jsonBody.error, /acme\/foreign|foreign-phase|copilot|\/workspace\//i);
   };
   const asksSent = [];
   const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -1448,15 +1632,27 @@ test('Project Lead tool routes accept only matching repos, hosts, phases, and wo
     await deny(call('superMasterGithubAuth', { query: { profileId: 'foreign' } }));
     await deny(call('superMasterGithubAuth', { headers: req('GET', 'guest').headers }));
   });
-  await t.test('asks must use the scoped online workspace and receipts stay source-bound', async () => {
+  await t.test('asks enforce repository, target and active-turn scope', async () => {
     process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key;Version=1.0;';
     const ask = (body) => call('superMasterBoundedAsk', { method: 'POST', body: {
       targets: ['dsh'], question: 'Check project readiness', async: true, waitMode: 'fast', projectRepo: 'acme/docs', ...body,
     } });
-    for (const body of [{ projectRepo: '' }, { projectRepo: 'acme/foreign' }, { targets: ['dsh', 'copilot'] },
-      { workspaceId: 'other' }, { requireLocalWorkspace: false }, { requiredMcp: 'github-mcp-server' }]) await deny(ask(body));
+    for (const [body, reason] of [
+      [{ projectRepo: '' }, 'repo_out_of_scope'],
+      [{ projectRepo: 'acme/foreign' }, 'repo_out_of_scope'],
+      [{ targets: ['dsh', 'copilot'] }, 'target_workspace_not_matched'],
+      [{ targets: ['dsh', 'd!sh'] }, 'target_workspace_not_matched'],
+      [{ workspaceId: 'other' }, 'target_workspace_not_matched'],
+      [{ requireLocalWorkspace: false }, 'unsupported_ask_option'],
+      [{ requiredMcp: 'github-mcp-server' }, 'unsupported_ask_option'],
+    ]) await deny(ask(body), reason);
     assert.equal(asksSent.length, 0);
-    const result = await ask({ workspaceId: 'docs' });
+    const active = await store.getSession(sessionId);
+    const { turn_fixture: { runnerEpoch: originalEpoch, ...legacyTurn } } = active.superMasterActiveTurns;
+    await store.updateSession(sessionId, { runnerEpoch: 2, superMasterActiveTurns: { turn_fixture: legacyTurn } });
+    await deny(ask({ workspaceId: 'docs' }), 'active_turn_mismatch');
+    await store.updateSession(sessionId, { runnerEpoch: 1 });
+    const result = await ask({ workspaceId: 'docs', targets: [' dsh ', 'dsh'] });
     assert.equal(result.status, 200, JSON.stringify(result.jsonBody));
     assert.ok(result.jsonBody.run?.runId);
     const runId = result.jsonBody.run.runId;
@@ -1468,9 +1664,103 @@ test('Project Lead tool routes accept only matching repos, hosts, phases, and wo
     const receipt = await call('superMasterRunGet', { runId });
     assert.equal(receipt.status, 200, JSON.stringify(receipt.jsonBody));
     assert.equal(receipt.jsonBody.receiptScopeVerified, true);
-    await deny(call('superMasterRunGet', { runId, query: { sourceMessageId: 'foreign' } }));
-    await store.saveSuperMasterRun({ ...await store.getSuperMasterRun(runId), runId: 'smr_foreign', superMasterSessionId: 'chief' });
-    await deny(call('superMasterRunGet', { runId: 'smr_foreign' }));
+    await deny(call('superMasterRunGet', { runId, query: { sourceMessageId: 'foreign' } }), 'active_turn_mismatch');
+    await store.updateSession(sessionId, { runnerEpoch: originalEpoch, superMasterActiveTurns: active.superMasterActiveTurns });
+  });
+  await t.test('an omitted repo defaults to primary and a matching stale host is offline, not forbidden', async (t) => {
+    const invalid = await call('superMasterBoundedAsk', { method: 'POST', body: null });
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.jsonBody.code, 'INVALID_BODY');
+    const heartbeat = await store.getHost('dsh');
+    const getHosts = store.listHosts.bind(store);
+    const stale = t.mock.method(store, 'listHosts', async () => (await getHosts()).map((host) => host.hostId === 'dsh'
+      ? { ...host, lastSeenAt: new Date(0).toISOString() } : host));
+    const sent = asksSent.length;
+    try {
+      const ask = () => call('superMasterBoundedAsk', { method: 'POST', body: {
+        targets: ['dsh'], question: 'Check the primary repo', async: true, waitMode: 'fast',
+      } });
+      await store.saveAgentNode({ agentId: 'dsh', hiddenWorkspaces: { owner: ['platform'] } });
+      await deny(ask(), 'target_workspace_not_matched');
+      await store.saveAgentNode({ agentId: 'dsh', hiddenWorkspaces: {} });
+      const response = await ask();
+      assert.equal(response.status, 200, JSON.stringify(response.jsonBody));
+      assert.equal(response.jsonBody.run.results[0].status, 'offline');
+      assert.equal((await store.getSuperMasterRun(response.jsonBody.runId)).projectRepo, 'acme/platform');
+      assert.equal(asksSent.length, sent);
+      await store.upsertHost({ hostId: 'dsh', workspaceTree: [] });
+      const receipt = await call('superMasterRunGet', { runId: response.jsonBody.runId });
+      assert.equal(receipt.status, 200, JSON.stringify(receipt.jsonBody));
+      assert.equal(receipt.jsonBody.run.results[0].status, 'offline');
+    } finally {
+      stale.mock.restore();
+      await store.upsertHost({ hostId: 'dsh', workspaceTree: heartbeat.workspaceTree });
+      await store.saveAgentNode({ agentId: 'dsh', hiddenWorkspaces: {} });
+    }
+  });
+  await t.test('archived receipts survive Windows spelling and inventory gaps, but not scope revocation', async () => {
+    const runId = 'smr_history';
+    const oldPath = ['C:', 'Work', 'Docs'].join('\\');
+    const normalizedPath = ['c:', 'Work', 'Docs'].join('/');
+    const hash = (path) => createHash('sha256').update(path).digest('hex');
+    const record = {
+      runId, superMasterSessionId: 'own-phase', memberId: 'owner', projectRepo: 'acme/docs',
+      askWaitMode: 'fast', status: 'completed', createdAt: now, completedAt: now,
+      results: [{ hostId: 'dsh', status: 'ok', answer: 'Scoped evidence' }],
+      sourceRoutes: [{ hostId: 'dsh', projectRepo: 'acme/docs', workspaceId: 'docs', pathHash: hash(oldPath) }],
+    };
+    const read = () => call('superMasterRunGet', { runId });
+    const expectReceipt = async () => {
+      const response = await read();
+      assert.equal(response.status, 200, JSON.stringify(response.jsonBody));
+      assert.equal(response.jsonBody.receiptScopeVerified, true);
+      assert.equal(response.jsonBody.run.results[0].answer, 'Scoped evidence');
+    };
+    const heartbeat = await store.getHost('dsh');
+    const docs = (path = oldPath, repo = 'acme/docs') => ({ ...workspace('docs', repo, 'docs'), path });
+    const put = (...workspaceTree) => store.upsertHost({ hostId: 'dsh', workspaceTree });
+    await put(docs());
+    try {
+      await store.createSession({ sessionId: 'ordinary', memberId: 'owner', hostId: 'dsh', kind: 'direct' });
+      const { project: another } = (await handleProjects(req('POST', 'owner', { ...input, slug: 'another-project' }))).jsonBody;
+      const { sessionId: anotherLead } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, another.projectId))).jsonBody;
+      for (const change of [
+        { superMasterSessionId: anotherLead }, { superMasterSessionId: 'chief' }, { superMasterSessionId: 'ordinary' },
+        { projectRepo: 'acme/foreign' }, { superMasterSessionId: 'unknown-phase' },
+      ]) {
+        await store.saveSuperMasterRun({ ...record, ...change });
+        await deny(read(), 'receipt_scope_mismatch');
+      }
+      await store.saveSuperMasterRun(record);
+      await store.updateSession('own-phase', { hidden: true });
+      await deny(read(), 'receipt_scope_mismatch');
+      await store.updateSession('own-phase', { hidden: false });
+      await expectReceipt();
+      await put(docs(`${normalizedPath}/`));
+      await expectReceipt();
+      await store.saveSuperMasterRun({ ...record, sourceRoutes: [{ ...record.sourceRoutes[0], pathHash: hash(`${oldPath}\\`) }] });
+      await expectReceipt();
+      await store.saveSuperMasterRun({ ...record, sourceRoutes: [{ ...record.sourceRoutes[0], pathHash: hash(normalizedPath) }] });
+      await expectReceipt();
+      await put();
+      await expectReceipt();
+      await store.saveAgentNode({ agentId: 'dsh', hiddenWorkspaces: { owner: ['docs'] } });
+      await deny(read(), 'receipt_scope_mismatch');
+      await store.saveAgentNode({ agentId: 'dsh', hiddenWorkspaces: {}, enabled: false });
+      await deny(read(), 'receipt_scope_mismatch');
+      await store.saveAgentNode({ agentId: 'dsh', enabled: true });
+      for (const item of [docs(oldPath, 'acme/foreign'), docs(oldPath.replace('Docs', 'Other')), docs(oldPath.toLowerCase())]) {
+        await put(item);
+        await deny(read(), 'receipt_scope_mismatch');
+      }
+      await put(docs());
+      await expectReceipt();
+      await put();
+      await store.saveSuperMasterRun({ ...record, status: 'running', completedAt: '', results: [{ hostId: 'dsh', status: 'pending' }] });
+      await deny(read(), 'receipt_scope_mismatch');
+    } finally {
+      await put(...heartbeat.workspaceTree);
+    }
   });
   await t.test('reference listing, search and direct reads isolate current and archived phases', async () => {
     const read = (query, routeId) => call('sessionPeerReferencesRead', { query, routeId });

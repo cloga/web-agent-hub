@@ -14,6 +14,7 @@ const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
 const { normalizeHostCapacity, normalizeStoredHostTelemetry, fleetHeartbeatEvidence } = require('./hostCapacity');
 const { nextCopilotAuth } = require('./hostCopilotAuth');
+const { nextAskWorkspaceBindings } = require('./askWorkspaceBindings');
 const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
 const { roomSweepSignal, roomSweepStorageOptions } = require('./roomSweepDeadline');
@@ -381,6 +382,15 @@ class AzureStorageStore {
     this._initialized = true;
   }
 
+  _readHostEntity(entity, includeAskWorkspaceBindings) {
+    return {
+      ...readPersistedHost(JSON.parse(entity.payloadJson)),
+      ...readHostCordon(entity),
+      ...(includeAskWorkspaceBindings && entity.askWorkspaceBindingsJson
+        ? { askWorkspaceBindings: JSON.parse(entity.askWorkspaceBindingsJson) } : {}),
+    };
+  }
+
   async upsertHost(host, { maxRetries = 8, onCommitted, isUpdateAvailable, authOnly = false, authObservedAtMs = Date.now() } = {}) {
     await this._ensureInit();
     const safeHostId = sanitizeId(host.hostId);
@@ -390,6 +400,7 @@ class AzureStorageStore {
       const nowMs = Date.now();
       const now = new Date(nowMs).toISOString();
       const parsed = existing ? readPersistedHost(JSON.parse(existing.payloadJson || '{}')) : {};
+      const askWorkspaceBindings = existing?.askWorkspaceBindingsJson ? JSON.parse(existing.askWorkspaceBindingsJson) : undefined;
       const cordon = readHostCordon(existing);
       const adapterType = String(host.adapterType || parsed.adapterType || 'dsh');
       const auth = adapterType === 'copilot-cli' ? nextCopilotAuth(parsed, host.copilotAuthStatus, authObservedAtMs) : null;
@@ -399,6 +410,7 @@ class AzureStorageStore {
         const record = fitHostRecordToBudget({ ...parsed, ...auth });
         return { record: { ...record, ...cordon }, entity: {
           partitionKey: 'host', rowKey: safeHostId, lastSeenAt: existing.lastSeenAt, ...cordon,
+          ...(existing.askWorkspaceBindingsJson ? { askWorkspaceBindingsJson: existing.askWorkspaceBindingsJson } : {}),
           payloadJson: JSON.stringify(record),
         } };
       }
@@ -473,6 +485,7 @@ class AzureStorageStore {
       };
       updateHostLag(merged, parsed, isUpdateAvailable);
       const record = fitHostRecordToBudget(merged);
+      const bindings = nextAskWorkspaceBindings(host.workspaceTree, { workspaceTree: parsed.workspaceTree, askWorkspaceBindings });
       return {
         record: { ...record, ...cordon },
         previous: existing ? { ...parsed, ...cordon } : null,
@@ -480,6 +493,7 @@ class AzureStorageStore {
           partitionKey: 'host',
           rowKey: record.hostId,
           payloadJson: JSON.stringify(record),
+          askWorkspaceBindingsJson: JSON.stringify(bindings),
           lastSeenAt: now,
           ...cordon,
         },
@@ -517,10 +531,10 @@ class AzureStorageStore {
     throw new Error(`Host update concurrency conflict for ${safeHostId}`);
   }
 
-  async getHost(hostId) {
+  async getHost(hostId, { includeAskWorkspaceBindings = false } = {}) {
     try {
       const entity = await this.hostsTable.getEntity('host', sanitizeId(hostId));
-      return { ...readPersistedHost(JSON.parse(entity.payloadJson)), ...readHostCordon(entity) };
+      return this._readHostEntity(entity, includeAskWorkspaceBindings);
     } catch (error) {
       if (error.statusCode === 404) return null;
       throw error;
@@ -548,14 +562,14 @@ class AzureStorageStore {
     throw new Error(`Host cordon concurrency conflict for ${rowKey}`);
   }
 
-  async listHosts({ readOnly = false } = {}) {
+  async listHosts({ readOnly = false, includeAskWorkspaceBindings = false } = {}) {
     if (!readOnly) await this._ensureInit();
     const out = [];
     for await (const entity of this.hostsTable.listEntities({
       queryOptions: { filter: "PartitionKey eq 'host'" },
     })) {
       try {
-        out.push({ ...readPersistedHost(JSON.parse(entity.payloadJson)), ...readHostCordon(entity) });
+        out.push(this._readHostEntity(entity, includeAskWorkspaceBindings));
       } catch (error) {
         if (readOnly) throw error;
       }

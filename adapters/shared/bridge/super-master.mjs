@@ -416,7 +416,7 @@ export const superMasterMethods = {
     question = '',
     targets = [],
     requiredMcp = '',
-    projectRepo = '',
+    projectRepo,
     workspaceId = '',
     reasoningEffort = '',
     purpose = '',
@@ -429,10 +429,16 @@ export const superMasterMethods = {
     const sessionId = String(projectCoordinatorSessionId || superMasterSessionId || '').trim();
     const caller = projectCoordinatorSessionId
       ? { projectCoordinatorSessionId: sessionId, sourceMessageId } : { superMasterSessionId: sessionId };
+    const receiptDenied = (response) => ({
+      ok: false, httpStatus: response.httpStatus, code: response.code || 'ASK_RECEIPT_ACCESS_DENIED',
+      error: response.data?.error || '无法继续访问本批次回执。',
+      ...(response.data?.reason ? { reason: response.data.reason } : {}),
+    });
     if (receiptRunId) {
       const query = new URLSearchParams(caller);
       const res = await this._hubApiRequest('GET',
         `/api/super-master/runs/${encodeURIComponent(receiptRunId)}?${query}`, null, { timeoutMs: 5000 });
+      if (res.httpStatus === 403) return receiptDenied(res);
       if (res.ok && res.data?.receiptScopeVerified !== true) {
         return { ok: false, code: 'ASK_RECEIPT_SCOPE_UNCONFIRMED', error: '服务端未确认原批次属于当前会话。' };
       }
@@ -454,7 +460,8 @@ export const superMasterMethods = {
       waitMode,
       overallTimeoutMs,
       ...(requiredMcp ? { requiredMcp: String(requiredMcp).trim() } : {}),
-      ...(projectRepo ? { projectRepo: askProjectRepoInput(projectRepo) } : {}),
+      ...((projectCoordinatorSessionId ? projectRepo !== undefined : projectRepo)
+        ? { projectRepo: askProjectRepoInput(projectRepo) } : {}),
       ...(workspaceId ? { workspaceId: String(workspaceId).trim() } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(purpose ? { purpose: String(purpose).trim() } : {}),
@@ -466,6 +473,10 @@ export const superMasterMethods = {
       timeoutMs: Math.min(15000, Math.max(1, deadline - Date.now())),
     });
     if (!res.ok && (res.httpStatus === 0 || res.httpStatus >= 500)) {
+      if (projectCoordinatorSessionId && projectRepo === undefined) {
+        return { ok: false, httpStatus: res.httpStatus, code: 'ASK_AGENTS_POST_UNCONFIRMED',
+          error: '询问提交未确认；请在项目会话中查找回执，不要重新派发。' };
+      }
       // Same normalized receipt key as the bounded API, including on an exact replay.
       const id = (value) => String(value || '').trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64);
       const scope = canonicalAskScope(body);
@@ -515,8 +526,7 @@ export const superMasterMethods = {
         { timeoutMs: Math.min(15000, Math.max(1, deadline - Date.now())) },
       );
       if (poll.httpStatus === 401 || poll.httpStatus === 403 || (scoped && poll.httpStatus >= 400 && poll.httpStatus < 500)) {
-        return { ok: false, httpStatus: poll.httpStatus, code: poll.code || 'ASK_RECEIPT_ACCESS_DENIED',
-          error: '无法继续访问本批次回执。' };
+        return receiptDenied(poll);
       }
       if (scoped && poll.ok && poll.data?.receiptScopeVerified !== true) {
         return { ok: false, code: 'ASK_RECEIPT_SCOPE_UNCONFIRMED', error: '服务端未确认原批次属于当前会话。' };
@@ -593,7 +603,7 @@ export const superMasterMethods = {
   buildProjectCoordinatorToolSpecs({ sessionId, projectId, sourceMessageId, onTool } = {}) {
     const descriptions = {
       list_repo_pull_requests: 'Read an exact-head GitHub PR snapshot for a repository in this Project without dispatching an agent.',
-      ask_agents: 'Ask online matching hosts for bounded local read-only checks in an explicit Project repository, or read a receipt from this coordinator phase.',
+      ask_agents: 'Ask matching hosts for bounded local read-only checks, or read a receipt from a readable phase of this Project.',
       get_github_auth_status: 'Owner only: Read sanitized auth status for GitHub profiles bound to this Project’s matching host workspaces.',
       read_session_reference: 'List, search or read only this Project Lead’s current and archived phases.',
       manage_watch_batch: 'Create or manage a durable WatchBatch of work orders from this Project Lead’s current and archived phases.',
@@ -620,13 +630,14 @@ export const superMasterMethods = {
           properties.wakeOnTerminal = { type: 'boolean', description: 'Queue an active Project Lead wake when the order reaches a terminal or approval state.' };
         } else if (['list_repo_pull_requests', 'ask_agents', 'get_github_auth_status', 'read_session_reference'].includes(spec.name)) {
           if (properties.repo) properties.repo = { type: 'string', description: 'Exact GitHub owner/repo from the Project directory.' };
-          if (properties.projectRepo) properties.projectRepo = { type: 'string', description: 'Required for a new ask: exact repository from the Project directory.' };
+          if (properties.projectRepo) properties.projectRepo = { type: 'string', description: 'Exact repository from the Project directory. Omit to use the primary repository.' };
           if (properties.hostId) properties.hostId = { type: 'string', description: 'Exact matching hostId from the Project directory.' };
           if (properties.listPhases) properties.listPhases = { type: 'boolean', description: 'List current and archived phases of this Project Lead.' };
         }
         return { ...spec, description: descriptions[spec.name], parameters: { ...spec.parameters, properties },
           execute: (args = {}) => (!selectsPhase && args.roomId != null) || args.explicitApproval
-            ? { ok: false, httpStatus: 403, code: 'PROJECT_COORDINATOR_SCOPE_DENIED', error: 'Project calls cannot override the ledger or grant approval.' }
+            ? { ok: false, httpStatus: 403, code: 'PROJECT_COORDINATOR_SCOPE_DENIED', reason: 'project_scope_mismatch',
+              error: 'Use an authorized Project phase without overriding the ledger or granting approval.' }
             : spec.execute(args) };
       });
     return [{
@@ -762,7 +773,7 @@ export const superMasterMethods = {
             targets: list,
             question: args.question || '',
             requiredMcp: args.requiredMcp || '',
-            projectRepo: args.projectRepo || '',
+            projectRepo: args.projectRepo,
             workspaceId: args.workspaceId || '',
             reasoningEffort: args.reasoningEffort || '',
             purpose: args.purpose || '',
