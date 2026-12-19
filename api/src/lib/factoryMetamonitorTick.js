@@ -2,7 +2,7 @@
 
 const { randomUUID } = require('node:crypto');
 const { loadMembers } = require('./auth');
-const { FLEET_HEALTH_REPORT, runFactoryMetamonitor } = require('./factoryMetamonitor');
+const { FLEET_HEALTH_REPORT, PATROL_EVIDENCE, runFactoryMetamonitor } = require('./factoryMetamonitor');
 const { persistFleetObservations, remediateFleetDefects } = require('./fleetHealth');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const throughputWake = require('./superMasterThroughputWake');
@@ -58,19 +58,22 @@ async function runFactoryMetamonitorTick({
     for (const alert of result.alerts) {
       if (alert.severity !== 'P0' || alert.status !== 'open' || alert.occurrences <= 1
         || !(nowMs - Date.parse(alert.firstSeenAt) >= FACTORY_HEARTBEAT_INTERVAL_MS)) continue;
-      const { projectId, plane, state, causes } = alert;
-      if (!projectId) {
-        findings.push({ kind: 'critical_factory_health', plane, state });
-        continue;
+      const { plane, state } = alert;
+      const { projectCauses = [], globalCauses = [] } = result.planes[plane][PATROL_EVIDENCE] || {};
+      for (const causeId of globalCauses) {
+        findings.push({ kind: 'critical_factory_health', plane, state, causeId });
       }
-      if (!byProject.has(projectId)) byProject.set(projectId, []);
-      byProject.get(projectId).push(...causes.map((cause) => ({ ...cause, plane, state })));
+      for (const cause of projectCauses) {
+        const { projectId } = cause;
+        if (!byProject.has(projectId)) byProject.set(projectId, []);
+        byProject.get(projectId).push({ ...cause, plane, state });
+      }
     }
     for (const [projectId, scoped] of byProject) {
       const source = 'factory_metamonitor';
       try {
         const project = await store.getProject(member.memberId, projectId, { readOnly: true });
-        projectWakes.push(project && !project.archived
+        projectWakes.push(project?.coordinatorSessionId && !project.archived && !project.coordinatorPending
           ? await projectPatrol.wakeProjectLeadOnPatrol({ store, member, project, source, findings: scoped, nowMs })
           : { projectId, source, reason: 'project_inactive' });
       } catch (error) {
@@ -79,8 +82,10 @@ async function runFactoryMetamonitorTick({
         projectWakes.push({ projectId, source, reason: 'wake_failed' });
       }
     }
-    await throughputWake.wakeSuperMasterOnStall({ store, member, source: 'factory_metamonitor', findings, nowMs })
-      .catch((error) => console.warn('[factory-metamonitor] Throughput wake failed after health check persisted.', error.name));
+    if (findings.length) {
+      await throughputWake.wakeSuperMasterOnStall({ store, member, source: 'factory_metamonitor', findings, nowMs })
+        .catch((error) => console.warn('[factory-metamonitor] Throughput wake failed after health check persisted.', error.name));
+    }
   }
   let fleetRemediation = { modelCalls: 0, dispatched: 0 };
   const { [FLEET_HEALTH_REPORT]: fleetReport, ...snapshot } = result;

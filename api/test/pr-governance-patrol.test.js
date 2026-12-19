@@ -13,7 +13,7 @@ Module._load = function (request) {
   return originalLoad.apply(this, arguments);
 };
 
-const { signSessionToken } = require('../src/lib/auth');
+const { signSessionToken, sha256Hex } = require('../src/lib/auth');
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
 const { roomSweepSignal } = require('../src/lib/roomSweepDeadline');
 const { evaluateWorkOrderDependencies } = require('../src/lib/workOrderDependencies');
@@ -476,6 +476,7 @@ test('persistent PR stall wakes the owner once across cold starts, while healthy
       assert.equal(sessionId, ownerSessionId);
       assert.equal(member.memberId, 'owner');
       assert.equal(body.executionMode, 'readonly');
+      assert.equal(body.reasoningEffort, 'low');
       assert.match(body.prompt, /"kind":"stalled_pr","repo":"acme\/alpha","prNumber":21/);
       if (Date.now() >= BASE_TIME + 150 * MIN_MS) return submit(activeStore, sessionId, member, body, options);
       return { status: 202, jsonBody: { turnId: 'queued-wake' } };
@@ -494,9 +495,9 @@ test('persistent PR stall wakes the owner once across cold starts, while healthy
     });
     const result = await runPrGovernancePatrolTick({ store: current, members: [OWNER], nowMs, fetchImpl });
     assert.equal(result.ok, true, JSON.stringify(result.errors));
-    assert.equal(enqueue.mock.callCount(), minute < 30 ? 0 : minute < 90 ? 1 : 2);
+    assert.equal(enqueue.mock.callCount(), minute < 30 ? 0 : 1);
   }
-  const nowMs = BASE_TIME + 150 * MIN_MS;
+  const nowMs = BASE_TIME + 270 * MIN_MS;
   t.mock.timers.setTime(nowMs);
   await store.upsertHost({ hostId: 'shared', lastSeenAt: new Date(nowMs).toISOString() });
   const attempt = () => wake.wakeSuperMasterOnStall({
@@ -504,11 +505,12 @@ test('persistent PR stall wakes the owner once across cold starts, while healthy
     findings: [{ kind: 'stalled_pr', repo, prNumber: 21 }],
   });
   await Promise.all([attempt(), attempt()]);
-  assert.equal(enqueue.mock.callCount(), 3);
+  assert.equal(enqueue.mock.callCount(), 2);
   const pending = await store.listPendingTurns('shared');
   assert.equal(pending.length, 1);
   assert.equal(pending[0].sessionId, ownerSessionId);
   assert.equal(pending[0].envelope.payload.executionMode, 'readonly');
+  assert.equal(pending[0].envelope.payload.reasoningEffort, 'low');
 });
 
 test('PR governance delegates primary and additional repo stalls without waking Chief for unavailable Leads', async (t) => {
@@ -560,6 +562,7 @@ test('PR governance delegates primary and additional repo stalls without waking 
   assert.equal(payload.isSuperMaster, undefined);
   assert.equal(payload.turnProfile, 'project_coordinator_background');
   assert.equal(payload.executionMode, 'readonly');
+  assert.equal(payload.reasoningEffort, 'low');
   assert.equal(payload.localEditPolicy, 'orchestrate_only');
   assert.match(payload.prompt, /acme\/alpha/);
   assert.match(payload.prompt, /acme\/docs/);
@@ -567,7 +570,54 @@ test('PR governance delegates primary and additional repo stalls without waking 
   assert.deepEqual((await patrol.readProjectPrStalls(createAzureStore(backing).store, 'owner', repos.slice(0, 2), Date.now()))
     .map(({ repo }) => repo), repos.slice(0, 2));
   const { filterQueuePendingTurns } = require('../src/functions/sessionQueue');
-  assert.equal((await filterQueuePendingTurns(store, [pending], { forHostPoll: true })).length, 1);
+  const [allowed] = await filterQueuePendingTurns(store, [pending], { forHostPoll: true });
+  assert.equal(allowed.envelope.payload.reasoningEffort, 'low');
+});
+
+test('Project patrol backs off the whole scoped set across restarts and resets for new scoped findings', async (t) => {
+  const { store, backing } = createAzureStore();
+  const { wakeProjectLeadOnPatrol } = require('../src/lib/projectPatrolWake');
+  t.mock.timers.enable({ apis: ['Date'], now: BASE_TIME });
+  const repo = 'acme/alpha';
+  const project = {
+    projectId: 'proj_alpha', slug: 'alpha', ownerMemberId: 'owner', primaryRepo: repo, coordinatorSessionId: 'lead',
+  };
+  await store.saveProject('owner', project);
+  await store.saveAgentNode({ agentId: 'shared', adapterType: 'dsh', allowedMembers: ['owner'] });
+  await store.createSession({
+    sessionId: 'lead', memberId: 'owner', hostId: 'shared', kind: 'direct', workspaceId: 'ws0', workspacePath: '/work/ws0',
+    sessionRole: 'project_coordinator', projectId: project.projectId, projectRepo: { repo },
+  });
+  const dispatch = t.mock.method(require('../src/lib/sessionTurnDispatch'), 'dispatchTurnStartReliably', async () => ({ sent: true }));
+  const key = `!project-patrol-wake:${sha256Hex('owner/proj_alpha')}:pr_governance`;
+  await store.saveProtocolProbe(key, undefined, { nextWakeAtMs: BASE_TIME + HOUR_MS });
+  const stable = Array.from({ length: 7 }, (_, index) => ({ kind: 'stalled_pr', repo, prNumber: index + 1 }));
+  const changed = [...stable, { kind: 'merged_execution_unsettled', repo, prNumber: 8 }];
+  const wakeAt = async (nowMs, findings) => {
+    t.mock.timers.setTime(nowMs);
+    const current = createAzureStore(backing).store;
+    await current.upsertHost({
+      hostId: 'shared', adapterType: 'dsh', lastSeenAt: new Date(nowMs).toISOString(),
+      controlPlane: { scopedTools: true }, workspaceTree: [{ ...makeWorkspace('ws0', repo), path: '/work/ws0' }],
+    });
+    return (await wakeProjectLeadOnPatrol({
+      store: current, member: OWNER, project, source: 'pr_governance', findings, nowMs,
+    })).reason;
+  };
+  let last = BASE_TIME + HOUR_MS;
+  assert.equal(await wakeAt(last - 1, stable), 'cooldown');
+  assert.equal(await wakeAt(last, stable), 'enqueued');
+  const reordered = [...stable].reverse().concat(stable[0], { kind: 'stalled_pr', repo: 'acme/other', prNumber: 99 });
+  assert.equal(await wakeAt(last + HOUR_MS, reordered), 'unchanged_cooldown');
+  for (const hours of [4, 12, 24]) {
+    assert.equal(await wakeAt(last + hours * HOUR_MS - 1, reordered), 'unchanged_cooldown');
+    last += hours * HOUR_MS;
+    assert.equal(await wakeAt(last, reordered), 'enqueued');
+  }
+  assert.equal(await wakeAt(last + HOUR_MS - 1, changed), 'cooldown');
+  assert.equal(await wakeAt(last + HOUR_MS, changed), 'enqueued');
+  assert.equal(await wakeAt(last + 5 * HOUR_MS, changed), 'enqueued');
+  assert.equal(dispatch.mock.callCount(), 6);
 });
 
 test('constants match #124 P0 acceptance specification', () => {
