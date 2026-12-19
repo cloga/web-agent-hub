@@ -6,7 +6,12 @@ const assert = require('node:assert/strict');
 const { MemoryStore, resetStoreForTest, fitWorkOrderRecordToBudget } = require('../src/lib/store');
 const { signSessionToken, buildSessionCookie } = require('../src/lib/auth');
 const { handleCreateSession } = require('../src/functions/sessions');
-const { dispatchAutomaticWorkOrder, handleCreateWorkOrder, handleAppendWorkOrder } = require('../src/functions/workOrders');
+const {
+  dispatchAutomaticWorkOrder,
+  handleCreateWorkOrder,
+  handleGetWorkOrder,
+  handleAppendWorkOrder,
+} = require('../src/functions/workOrders');
 const {
   MAX_WORK_ORDER_PROMPT_CHARS,
   MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS,
@@ -174,6 +179,28 @@ test('createWorkOrder and appendWorkOrder preserve >6000-char payloads and >240-
   const appendTurn = pendingAfterAppend.find((item) => item.envelope?.payload?.workOrderAppendId === appended.jsonBody.append.appendId);
   assert.ok(appendTurn, 'append turn must be durably enqueued');
   assert.ok(appendTurn.envelope.payload.prompt.includes(appendTail));
+
+  // Verify get_task_status (GET /work-orders/:id) -> verifier objective / pendingAppendEvidence end-to-end fidelity
+  const fetchedStatus = await handleGetWorkOrder(makeReq({
+    method: 'GET',
+    headers: { cookie: ownerCookie },
+    params: { sessionId: roomId, workOrderId: wo.workOrderId },
+  }));
+  assert.equal(fetchedStatus.status, 200);
+  assert.equal(fetchedStatus.jsonBody.workOrder.prompt, prompt12k);
+  assert.deepEqual(fetchedStatus.jsonBody.workOrder.acceptanceCriteria, criteria15);
+  assert.equal(fetchedStatus.jsonBody.workOrder.appends[0].content, append12k);
+
+  const endToEndPacket = buildVerificationPacket({
+    workOrder: {
+      ...fetchedStatus.jsonBody.workOrder,
+      status: 'completed',
+      appends: fetchedStatus.jsonBody.workOrder.appends.map((item) => ({ ...item, status: 'completed', resultPreview: 'Applied.' })),
+    },
+  });
+  assert.equal(endToEndPacket.objective, prompt12k);
+  assert.deepEqual(endToEndPacket.acceptanceCriteria, criteria15);
+  assert.equal(endToEndPacket.appendEvidence[0].requirement, append12k);
 
   // 3. Exact ceilings: 32,000-char prompt, 20 x 1,000-char criteria (with duplicates ignored), 32,000-char append
   const exactPromptTail = 'EXACT_32K_END';
