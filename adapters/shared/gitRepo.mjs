@@ -365,7 +365,7 @@ async function runGitInspection(execFileSyncImpl, dirPath, args, timeoutMs, { tr
 }
 
 async function inspectLocalBaseDrift(execFileSyncImpl, dirPath, timeoutMs, env) {
-  const deadline = performance.now() + Math.min(timeoutMs, 2000);
+  const deadline = performance.now() + Math.min(timeoutMs, 4000);
   const read = (args) => {
     const remaining = Math.floor(deadline - performance.now());
     if (remaining <= 0) return Promise.resolve('');

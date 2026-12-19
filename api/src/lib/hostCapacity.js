@@ -38,11 +38,11 @@ function workspaceBaseDrift(git) {
   const behindBase = measuredQueue(git?.behindBase);
   if (behindBase === null) return null;
   const { baseBranch, baseDriftCheckedAt } = git;
+  const checkedAt = typeof baseDriftCheckedAt === 'string' ? Date.parse(baseDriftCheckedAt) : NaN;
   return {
     behindBase,
     ...(typeof baseBranch === 'string' && /^[A-Za-z0-9._/-]{1,120}$/.test(baseBranch) ? { baseBranch } : {}),
-    ...(typeof baseDriftCheckedAt === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(baseDriftCheckedAt)
-      && Number.isFinite(Date.parse(baseDriftCheckedAt)) ? { baseDriftCheckedAt } : {}),
+    ...(Number.isFinite(checkedAt) && new Date(checkedAt).toISOString() === baseDriftCheckedAt ? { baseDriftCheckedAt } : {}),
   };
 }
 
