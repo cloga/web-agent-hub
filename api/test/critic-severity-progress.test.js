@@ -1153,7 +1153,7 @@ test('a failed latest delivery append goes to triage even if the original node w
         verdict: 'rejected', isolatedVerifier: true, internalDesignReview: readInternalDesignReview(BOTTLENECK_EVIDENCE),
       }],
       nodes: { worker: { ...latest.nodes.worker, status: 'blocked', resultPreview: BOTTLENECK_EVIDENCE } },
-      appends: [{ appendId: 'failed', status: 'failed', error: BOTTLENECK_EVIDENCE }],
+      appends: [{ appendId: 'failed', content: 'Preserve the accepted scope during rework.', status: 'failed', error: BOTTLENECK_EVIDENCE }],
     },
   }));
   const routed = await sessions.triggerSuperMasterWorkOrderVerification(store, sessionId, failed);

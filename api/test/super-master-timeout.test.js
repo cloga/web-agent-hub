@@ -281,7 +281,9 @@ test('continuation preserves ordered append restrictions and refuses truncation 
   }));
   const result = await large.run();
   assert.equal(result.handled, false);
-  assert.match(result.reason, /history exceeds/);
+  assert.equal(result.boundary, 'continuation_prompt_too_long');
+  assert.equal(result.maxLength, MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS);
+  assert.ok(result.actualLength > result.maxLength);
   assert.equal(large.calls.length, 0);
   assert.equal((await large.store.getWorkOrder('sm', 'original')).supersededBy, undefined);
 });

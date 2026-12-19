@@ -124,13 +124,13 @@ test('concurrent callbacks enqueue one hidden Super Master turn, without a paren
         const context = packet.orderContext;
         assert.equal(context.title.length, 160);
         assert.equal(context.projectRepo, 'org/repo');
-        assert.equal(context.promptSummary.length, 1800);
-        assert.match(context.promptSummary, /original authorized objective/);
-        assert.equal(context.acceptanceCriteria.length, 10);
-        assert.equal(context.acceptanceCriteria[0].length, 220);
+        assert.equal(context.objective, order.prompt.replace('synthetic-secret', '[redacted]'));
+        assert.deepEqual(context.acceptanceCriteria, order.acceptanceCriteria.map((criterion) => (
+          criterion.replace('synthetic-secret', '[redacted]')
+        )));
         assert.deepEqual(context.latestNodeDeliveries, [{ hostId: 'worker', status: 'blocked',
           resultPreview: 'r'.repeat(600), error: 'e'.repeat(400), latestAppendPreview: 'a'.repeat(600) }]);
-        assert.deepEqual(context.latestAppend, { appendId: 'last', status: 'blocked', content: 'c'.repeat(500) });
+        assert.deepEqual(context.latestAppend, { appendId: 'last', content: 'c'.repeat(510) });
         assert.doesNotMatch(JSON.stringify(context), /synthetic-secret/);
         dispatches++;
         await storage.enqueuePendingTurn(hostId, envelope.turnId, envelope);
@@ -207,6 +207,7 @@ test('wakeLeadTriage redacts and bounds all free-text fields across packet histo
     workOrderId: 'wo_redact', status: 'failed', dispatchedBySuperMasterSessionId: owner.sessionId,
     title: 'token=synthetic-title-secret',
     prompt: 'Bearer synthetic-prompt-secret',
+    acceptanceCriteria: [],
     verificationHistory: [
       {
         verdict: 'rejected',
@@ -306,7 +307,7 @@ test('wakeLeadTriage: after lease A expires and B takes over, resumed A cannot d
   });
   const baseOrder = await store.createWorkOrder(owner.sessionId, {
     workOrderId: 'wo_lease', status: 'failed', dispatchedBySuperMasterSessionId: owner.sessionId,
-    title: 'Lease handover test', prompt: 'Original objective',
+    title: 'Lease handover test', prompt: 'Original objective', acceptanceCriteria: [],
   });
   const { workOrder: triaging } = await recordLeadTriage(store, baseOrder, {
     failureKey: 'lease-test-1', reason: 'Transient failure.',
@@ -402,6 +403,7 @@ test('wakeLeadTriage: stale instance hitting failure/denial path after B takeove
   });
   const baseOrder = await store.createWorkOrder(owner.sessionId, {
     workOrderId: 'wo_lease_close', status: 'failed', dispatchedBySuperMasterSessionId: owner.sessionId,
+    prompt: 'Original objective', acceptanceCriteria: [],
   });
   const { workOrder: triaging } = await recordLeadTriage(store, baseOrder, {
     failureKey: 'lease-close-1', reason: 'Failure.',
