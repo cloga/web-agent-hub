@@ -392,8 +392,10 @@ for (const kind of ['memory', 'azure']) {
     const headers = req('GET', 'owner').headers;
     const runId = 'smr_historical_scope';
     const repo = 'acme/platform';
-    const path = 'C:\\Work/Platform\\Repo\\\\';
-    const workspace = (projectRepo = repo, location = 'c:/Work/Platform/Repo/', workspaceId = 'repo') =>
+    const drive = 'Q:';
+    const root = `${drive.toLowerCase()}/Work/Platform`;
+    const path = `${drive}\\Work/Platform\\Repo\\\\`;
+    const workspace = (projectRepo = repo, location = `${root}/Repo/`, workspaceId = 'repo') =>
       ({ workspaceId, path: location, git: { repo: projectRepo, remoteHost: 'github.com' } });
     const receipt = (hostId, { pathHash = createHash('sha256').update(path).digest('hex'),
       additional = [], completedAt = now } = {}) => writer.saveSuperMasterRun({
@@ -414,7 +416,7 @@ for (const kind of ['memory', 'azure']) {
         assert.doesNotMatch(JSON.stringify(response.jsonBody), /Scoped answer|foreign|Platform/);
       }
     };
-    const canonicalHash = createHash('sha256').update('c:/Work/Platform/Repo').digest('hex');
+    const canonicalHash = createHash('sha256').update(`${root}/Repo`).digest('hex');
     const put = (hostId, ...workspaceTree) => writer.upsertHost({ hostId, workspaceTree });
     const target = 'registered-ask';
     await writer.saveAgentNode({ agentId: target, enabled: true });
@@ -423,14 +425,14 @@ for (const kind of ['memory', 'azure']) {
       await put(target, workspace());
       await receipt(target);
       await expectRead(200);
-      await put(target, workspace(repo, 'c:/Work/Platform/Other/'));
+      await put(target, workspace(repo, `${root}/Other/`));
       await expectRead(403);
     });
 
     await t.test('observed foreign repo, path, or duplicate survives subsequent omitted inventories', async () => {
       for (const conflict of [
         [workspace('acme/foreign')],
-        [workspace(repo, 'c:/Work/Platform/Other/')],
+        [workspace(repo, `${root}/Other/`)],
         [workspace(), workspace('acme/foreign')],
       ]) {
         await put(target, workspace());
@@ -440,7 +442,7 @@ for (const kind of ['memory', 'azure']) {
         await expectRead(200);
         await put(target, ...conflict);
         await expectRead(403);
-        await put(target, workspace(repo, 'c:/Unrelated/', 'other-id'));
+        await put(target, workspace(repo, `${root}/Unrelated/`, 'other-id'));
         await writer.upsertHost({ hostId: target });
         await expectRead(403);
       }
@@ -461,7 +463,7 @@ for (const kind of ['memory', 'azure']) {
     });
 
     await t.test('ordinary host reads do not disclose the last observed workspace after inventory disappears', async () => {
-      await put(target, workspace('acme/foreign', 'C:\\NotInCurrentInventory'));
+      await put(target, workspace('acme/foreign', `${root}/NotInCurrentInventory`));
       const updated = await put(target);
       const current = await reader.getHost(target);
       const listed = (await reader.listHosts()).find(({ hostId }) => hostId === target);
