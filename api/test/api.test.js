@@ -558,6 +558,35 @@ test('attachments: same-origin download uses RFC 5987 UTF-8 filename and rewrite
   }
 });
 
+test('heartbeat preserves only validated base drift and clears it on a new legacy workspace report', async (t) => {
+  const prevEnv = { ...process.env };
+  Object.assign(process.env, makeEnv());
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => { process.env = prevEnv; resetStoreForTest(null); });
+  const heartbeat = async (body) => {
+    const response = await handleHostHeartbeat(makeReq({
+      headers: { authorization: 'Bearer secret-home-token', 'x-hub-host-id': 'home-pc' }, body,
+    }));
+    assert.equal(response.status, 200);
+    return store.getHost('home-pc');
+  };
+  const git = { repo: 'example/project', commit: 'abc1234' };
+  const ws = { workspaceId: 'ws', path: '/repo', git };
+  const checkedAt = '2026-12-19T00:00:00.000Z';
+  const drift = { behindBase: 22, baseBranch: 'release/stable', baseDriftCheckedAt: checkedAt };
+  const host = await heartbeat({ workspaceTree: [null,
+    { ...ws, git: { ...git, ...drift } },
+    { ...ws, git: { ...git, behindBase: '23', baseBranch: 'untrusted\nbranch' } },
+  ] });
+  assert.deepEqual(host.workspaceTree.map(({ git: sample }) => sample), [
+    { ...git, dirty: false, ...drift }, { ...git, dirty: false },
+  ]);
+  assert.equal(Object.hasOwn(host, 'workspaceBaseDriftSamples'), false);
+  assert.equal((await heartbeat({})).workspaceTree[0].git.behindBase, 22);
+  assert.equal((await heartbeat({ workspaceTree: [ws] })).workspaceTree[0].git.behindBase, undefined);
+});
+
 test('heartbeat: enforces Azure Table payload budget (< 28k chars) and preserves workspaceTree on keepalive', async () => {
   const env = makeEnv();
   const prevEnv = { ...process.env };

@@ -79,7 +79,7 @@ test('Golden Eval [P0-Conflict]: Work order delivery baseline aligns with AGENTS
   });
   assert.match(implPrompt, /npm run verify:fast/);
   assert.doesNotMatch(implPrompt, /node scripts\/verify-ci-local\.mjs/);
-  assert.match(implPrompt, /最小清晰改动，不做无关顺手重构/);
+  assert.match(implPrompt, /仅做目标所需的最小改动/);
 
   const refactorPrompt = buildWorkOrderPrompt({
     workOrder: {
@@ -89,7 +89,7 @@ test('Golden Eval [P0-Conflict]: Work order delivery baseline aligns with AGENTS
       configSnapshot: { executionMode: 'autopilot' },
     },
   });
-  assert.match(refactorPrompt, /合并重复逻辑并改善结构/);
+  assert.match(refactorPrompt, /仅在范围内去重\/重构，保持外部契约/);
 
   const appendPrompt = buildWorkOrderAppendPrompt({
     workOrder: { title: 'Fix API race', workOrderId: 'wo_1', configSnapshot: { executionMode: 'autopilot' } },

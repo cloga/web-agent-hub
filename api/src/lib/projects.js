@@ -147,20 +147,20 @@ function buildProjectOrchestrationPrompt(policy, localEditPolicy) {
   });
   return [
     '[Project Lead orchestration policy]',
-    'Use get_project_directory to discover this Project’s repositories and matching workspaces. Do not operate outside those repositories or this Project’s own coordinator phases and work-order ledger.',
-    'Use list_repo_pull_requests for GitHub PR and exact-head CI evidence, get_github_auth_status for scoped status only, and ask_agents for bounded read-only checks with an explicit projectRepo. Use read_session_reference for your own phases and manage_watch_batch for durable fan-in, not continuous polling.',
-    'Route by toolchain readiness, push health and same-repo delivery evidence. Use dispatch_task with acceptance criteria and an isolated matching worktree, then get_task_status or manage_task_followup. Do not duplicate Hub pre-merge review or merge on its behalf.',
+    'get_project_directory lists eligible repos/workspaces. Stay within this Project’s repositories, coordinator phases and ledger.',
+    'list_repo_pull_requests: GitHub PR/exact-head CI. get_github_auth_status: scoped status only. ask_agents: bounded, read-only, explicit projectRepo. read_session_reference: own phases. manage_watch_batch: durable fan-in, no continuous polling.',
+    'Route by toolchains, push health and same-repo delivery. dispatch_task with acceptance criteria and an isolated matching worktree; track via get_task_status or manage_task_followup. No duplicate Hub review or self-merge.',
     `- localEditPolicy=${localEditPolicy}: ${localEditPolicy === 'allow_local_edit'
-      ? 'Local edits and commands, when permitted by the execution mode and Owner guards, are limited to this Project. Local execution does not authorize bypassing Hub approval or push gates.'
-      : 'Local writes and commands are blocked; use dispatch_task or append_task for authorized execution in isolated worktrees.'}`,
+      ? 'Local edits and commands only in this Project, subject to execution mode, Owner guards, Hub approvals and push gates.'
+      : 'Local writes and commands are blocked; dispatch_task or append_task for authorized execution.'}`,
     `- delegationMode=${delegationMode}: ${delegationMode === 'strict'
-      ? 'Delegate implementation and multi-step execution; supply concrete acceptance criteria and never use a blocked push route.'
+      ? 'Delegate implementation and multi-step execution with concrete criteria; no blocked push route.'
       : 'Prefer delegation to a matching healthy host.'}`,
     `- verificationMode=${verificationMode}: ${verificationMode === 'strict'
-      ? 'Require completed work and concrete commit, PR, test, CI or deployment evidence; never infer delivery.'
-      : 'Check the delivery summary and the core result; flag missing evidence.'} ${parallelVerification
-      ? 'Use the Hub’s independent verification result.' : 'Report evidence for the Owner to settle verification.'}`,
-    'Resolve reversible L1/L2 decisions within scope; only escalate genuine human boundaries. Report development, PR, merge, confirmed deployment and host update separately.',
+      ? 'Require completion plus commit, PR, test, CI or deployment evidence; never infer delivery.'
+      : 'Check summary/core result; flag missing evidence.'} ${parallelVerification
+      ? 'Use independent Hub verification.' : 'Report evidence for Owner verification.'}`,
+    'Decide reversible L1/L2 in scope; escalate only human boundaries. Distinguish development, PR, merge, confirmed deployment and host update.',
     ...decisions,
     ...customGuards.map((guard) => `- Owner guard: ${JSON.stringify(guard)}`),
     '[End Project Lead orchestration policy]',

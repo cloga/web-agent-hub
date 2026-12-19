@@ -1,9 +1,10 @@
 'use strict';
 
 const { canMemberAccessAgentNode, canMemberDispatchHost } = require('./auth');
-const { collectMachineLoads, evaluateHostSchedulability, requiredToolchainTaints } = require('./clusterModel');
+const { collectMachineLoads, evaluateHostSchedulability, requiredToolchainTaints, DEFAULT_MAX_BASE_DRIFT_COMMITS } = require('./clusterModel');
 const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
-const { createHostLoadComparator, hasRepoWriteToolchains, isHostExecutionHealthy, isHostOnline, normalizeHostCapacity } = require('./hostCapacity');
+const { createHostLoadComparator, hasRepoWriteToolchains, isHostExecutionHealthy, isHostOnline, normalizeHostCapacity,
+  workspaceBaseDrift } = require('./hostCapacity');
 const { ROLES } = require('./protocol');
 const { COPILOT_SIGNED_OUT, copilotAuthStatus } = require('./hostCopilotAuth');
 const { parseAdoGitRepo } = require('./adoGit.cjs');
@@ -34,8 +35,20 @@ function workspaceWriteRejection(git, ado) {
   return '';
 }
 
+function workspaceBaseDriftRejection(git, { maxBaseDriftCommits, allowStaleBase } = {}) {
+  const sample = workspaceBaseDrift(git);
+  const threshold = Number.isSafeInteger(maxBaseDriftCommits) && maxBaseDriftCommits >= 0
+    ? maxBaseDriftCommits : DEFAULT_MAX_BASE_DRIFT_COMMITS;
+  return sample && sample.behindBase > threshold && allowStaleBase !== true ? {
+    reason: 'workspace_base_drift_exceeded',
+    metadata: { consumeRetryBudget: false, tripCircuitBreaker: false, behindBase: sample.behindBase,
+      threshold, baseBranch: sample.baseBranch ?? null },
+  } : null;
+}
+
 function selectWorkspaceForDequeueHost(workspaceTree, repo, {
   preferredWorkspaceId, hiddenWorkspaceIds, isWriteTask, requireVerifiedWriteReadiness, projectScoped,
+  maxBaseDriftCommits, allowStaleBase,
 } = {}) {
   if (!repo) return { workspace: null, reason: '' };
   const ado = Boolean(projectScoped && parseAdoGitRepo(repo));
@@ -48,22 +61,31 @@ function selectWorkspaceForDequeueHost(workspaceTree, repo, {
     || a.workspaceId.localeCompare(b.workspaceId));
 
   let rejection = '';
+  let baseDriftRejection;
   for (const workspace of candidates) {
     const reason = isWriteTask ? workspaceWriteRejection(workspace.git, ado)
       || ((ado || requireVerifiedWriteReadiness) && !hasVerifiedWriteReadiness(workspace.git, ado)
         ? 'write_capability_unverified' : '') : '';
-    if (!reason) return { workspace, reason: '' };
-    rejection ||= reason;
+    if (reason) {
+      rejection ||= reason;
+      continue;
+    }
+    const drift = workspaceBaseDriftRejection(workspace.git, { maxBaseDriftCommits, allowStaleBase });
+    if (!drift) return { workspace, reason: '' };
+    baseDriftRejection ||= drift;
   }
-  return { workspace: null, reason: rejection || 'workspace_not_found' };
+  return baseDriftRejection ? { workspace: null, ...baseDriftRejection }
+    : { workspace: null, reason: rejection || 'workspace_not_found' };
 }
 
 function evaluateDequeueHostCandidate(hostId, {
   hostMap, nodeMap, member, roomHostIds, preferredWorkspaceId, targetRepo, isWriteTask, nowMs, mergeHost,
   requireVerifiedWriteReadiness, allowMaintenance = false, machineLoads, requireAvailableCapacity = false, requiredToolchains,
-  projectScoped,
+  projectScoped, maxBaseDriftCommits, allowStaleBase,
 }) {
-  const reject = (reason, temporary = false) => ({ candidate: null, reason, ...(temporary ? { temporary } : {}) });
+  const reject = (reason, temporary = false, metadata) => ({
+    candidate: null, reason, ...(temporary ? { temporary } : {}), ...(metadata ? { metadata } : {}),
+  });
   if (roomHostIds && !roomHostIds.has(hostId)) return reject('outside_room_scope');
   const node = nodeMap.get(hostId);
   if (projectScoped && (!node || node.enabled === false || node.disabled === true)) return reject('host_unregistered');
@@ -86,6 +108,8 @@ function evaluateDequeueHostCandidate(hostId, {
   const workspaceOptions = {
     preferredWorkspaceId,
     projectScoped,
+    maxBaseDriftCommits,
+    allowStaleBase,
     hiddenWorkspaceIds: member.role !== ROLES.OWNER ? node?.hiddenWorkspaces?.[member.memberId] : [],
   };
   const checkToolchains = () => {
@@ -95,8 +119,8 @@ function evaluateDequeueHostCandidate(hostId, {
   if (availability && availability !== COPILOT_SIGNED_OUT) {
     if (!requireAvailableCapacity) return reject(availability);
     // An availability fault is not evidence that an unrelated workspace could run this order.
-    const { workspace, reason } = selectWorkspaceForDequeueHost(merged.workspaceTree, targetRepo?.repo, workspaceOptions);
-    if (reason) return reject(reason);
+    const { workspace, reason, metadata } = selectWorkspaceForDequeueHost(merged.workspaceTree, targetRepo?.repo, workspaceOptions);
+    if (reason) return reject(reason, Boolean(metadata), metadata);
     if (!canMemberDispatchHost(member, hostId, { workspaceId: workspace?.workspaceId || preferredWorkspaceId }, nodeMap).allowed) {
       return reject('acl_denied');
     }
@@ -106,10 +130,11 @@ function evaluateDequeueHostCandidate(hostId, {
     return reject('toolchains_unready');
   }
 
-  const { workspace, reason } = selectWorkspaceForDequeueHost(merged.workspaceTree, targetRepo?.repo, {
+  const { workspace, reason, metadata } = selectWorkspaceForDequeueHost(merged.workspaceTree, targetRepo?.repo, {
     ...workspaceOptions, isWriteTask: isWriteTask && !signedOut, requireVerifiedWriteReadiness,
   });
   if (reason) {
+    if (metadata) return reject(reason, true, metadata);
     if (requireAvailableCapacity && isWriteTask) {
       const { workspace: reported } = selectWorkspaceForDequeueHost(merged.workspaceTree, targetRepo?.repo, workspaceOptions);
       if (reported && (reported.git?.githubProfileReady === false || reason === 'push_health_warning:github_auth_required') && canMemberDispatchHost(
@@ -142,12 +167,14 @@ function hasHostBacklog(host) {
 function selectDequeueHost({
   hostMap, nodeMap, roomSession, member, preferredHostId, preferredWorkspaceId,
   targetRepo, isWriteTask, nowMs, mergeHost, candidateHostIds = null, requiredToolchains, projectScoped = false,
+  maxBaseDriftCommits, allowStaleBase,
 }) {
   const roomHostIds = roomSession?.isSuperMaster || projectScoped ? null : new Set(getRoomHostIds(roomSession));
   const ado = Boolean(projectScoped && parseAdoGitRepo(targetRepo?.repo));
   const candidateScope = candidateHostIds && new Set(candidateHostIds);
   const evaluate = (hostId, allowMaintenance, machineLoads) => evaluateDequeueHostCandidate(hostId, {
     hostMap, nodeMap, member, roomHostIds, targetRepo, isWriteTask, nowMs, mergeHost, requiredToolchains, projectScoped,
+    maxBaseDriftCommits, allowStaleBase,
     requireVerifiedWriteReadiness: Boolean(candidateScope),
     preferredWorkspaceId: hostId === preferredHostId ? preferredWorkspaceId : '',
     allowMaintenance, machineLoads, requireAvailableCapacity: Boolean(candidateScope),
@@ -157,6 +184,7 @@ function selectDequeueHost({
   let chosen = preferred?.candidate || null;
   const blockingTaintKeys = new Set();
   const capacityBlockers = new Set();
+  let baseDriftRejection;
   if (!chosen) {
     const candidates = [];
     const loadHosts = new Map();
@@ -166,12 +194,13 @@ function selectDequeueHost({
       const heartbeat = hostMap.get(hostId);
       const alreadyEvaluated = preferred && hostId === preferredHostId;
       const eligibleForEvaluation = !candidateScope || candidateScope.has(hostId);
-      const { candidate, blockingTaints, temporary, reason } = alreadyEvaluated ? preferred
+      const { candidate, blockingTaints, temporary, reason, metadata } = alreadyEvaluated ? preferred
         : eligibleForEvaluation ? evaluate(hostId, false, machineLoads) : {};
       if (eligibleForEvaluation && !alreadyEvaluated) evaluatedCount++;
       if (candidate) candidates.push(candidate);
       for (const { key } of blockingTaints || []) blockingTaintKeys.add(key);
       if (temporary) capacityBlockers.add(reason);
+      if (metadata) baseDriftRejection ||= { reason, metadata };
       if (candidate || (isHostOnline(heartbeat, nowMs) && heartbeat.status !== 'offline' && heartbeat.online !== false
         && canMemberAccessAgentNode(member, hostId, nodeMap.get(hostId)))) {
         loadHosts.set(hostId, candidate ? { ...heartbeat, ...candidate.host } : heartbeat);
@@ -197,9 +226,11 @@ function selectDequeueHost({
     preferredRejectionReason: preferred?.reason || '',
     blockingTaintKeys: [...blockingTaintKeys].sort(),
     capacityBlockers: [...capacityBlockers].sort(),
+    ...(!chosen && baseDriftRejection ? { baseDriftRejection } : {}),
     evaluatedCount,
   };
 }
 
 module.exports = { evaluateDequeueHostCandidate, selectDequeueHost, selectWorkspaceForDequeueHost, hasHostBacklog,
-  hasVerifiedWriteReadiness, normalizeRequiredToolchains, requiresRepoWrite };
+  hasVerifiedWriteReadiness, normalizeRequiredToolchains, requiresRepoWrite, workspaceBaseDriftRejection,
+  DEFAULT_MAX_BASE_DRIFT_COMMITS };

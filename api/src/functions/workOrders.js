@@ -23,7 +23,7 @@ const {
   reportedTurnState, isWorkOrderTurnOrphaned, hasRecentWorkOrderTurnActivity, ORPHAN_RUNNING_REASON,
 } = require('../lib/turnLiveness');
 const { evaluateDequeueHostCandidate, selectDequeueHost, hasVerifiedWriteReadiness, normalizeRequiredToolchains,
-  requiresRepoWrite } = require('../lib/workOrderDequeueRouting');
+  requiresRepoWrite, workspaceBaseDriftRejection } = require('../lib/workOrderDequeueRouting');
 const { collectMachineLoads, requiredToolchainTaints } = require('../lib/clusterModel');
 const { queuedClaimHostIds, scheduleWorkOrderClaim } = require('../lib/workOrderClaim');
 const { hasHumanBoundary, hasPendingHumanApproval, hasBlockedHumanDecision } = require('../lib/humanBoundaryGate');
@@ -1774,6 +1774,17 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     return { status: 400, jsonBody: { code: 'INVALID_REQUIRED_TOOLCHAINS',
       error: 'requiredToolchains accepts az and/or playwright with candidateHostIds.' } };
   }
+  if ((Object.hasOwn(body, 'maxBaseDriftCommits') && (!Number.isSafeInteger(body.maxBaseDriftCommits) || body.maxBaseDriftCommits < 0))
+    || (Object.hasOwn(body, 'allowStaleBase') && typeof body.allowStaleBase !== 'boolean')) {
+    return { status: 400, jsonBody: { code: 'INVALID_BASE_DRIFT_OPTIONS',
+      error: 'maxBaseDriftCommits must be a non-negative integer and allowStaleBase must be a boolean.' } };
+  }
+  const maxBaseDriftCommits = body.maxBaseDriftCommits ?? continuationSource?.configSnapshot?.maxBaseDriftCommits;
+  const allowStaleBase = body.allowStaleBase ?? continuationSource?.configSnapshot?.allowStaleBase;
+  const driftOptions = {
+    ...(maxBaseDriftCommits !== undefined ? { maxBaseDriftCommits } : {}),
+    ...(allowStaleBase !== undefined ? { allowStaleBase } : {}),
+  };
   const acceptanceCriteria = normalizeAcceptanceCriteria(body.acceptanceCriteria);
   let deliveryContract;
   try {
@@ -1792,6 +1803,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     return { status: 400, jsonBody: { code: 'CONTINUATION_CRITERIA_REQUIRED', error: 'A continuation must retain all original acceptance criteria.' } };
   }
   let capacityWait = false;
+  let baseDriftWait;
   if (candidateHostIds) {
     if (!effectiveProjectRepo?.repo || continuationOf || (isWriteTask && !['implementation', 'refactor'].includes(taskType))
       || explicitWorkspaceId || Object.keys(workspaceOverrides).length
@@ -1806,8 +1818,9 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       const { status, allowed, ...details } = strictGate;
       return { status, jsonBody: details };
     }
-    const { chosen, blockingTaintKeys, capacityBlockers } = selectDequeueHost({
+    const { chosen, blockingTaintKeys, capacityBlockers, baseDriftRejection } = selectDequeueHost({
       hostMap, nodeMap, roomSession: session, member, candidateHostIds, requiredToolchains,
+      ...driftOptions,
       projectScoped: Boolean(project),
       targetRepo: effectiveProjectRepo, isWriteTask, nowMs: routeNowMs,
       mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, routeNowMs, member, githubConfig, {
@@ -1815,6 +1828,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       }),
     });
     capacityWait = !chosen && capacityBlockers.length > 0;
+    baseDriftWait = baseDriftRejection;
     if (!chosen && !capacityWait) {
       return { status: 409, jsonBody: { code: 'NO_QUALIFIED_ROUTING_HOST',
         error: blockingTaintKeys.length ? `No candidate is schedulable; cluster taints blocked eligible hosts: ${blockingTaintKeys.join(', ')}.`
@@ -1901,7 +1915,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const dispatchIdentity = {
     roomId: sessionId, sourceMessageId, sourceTurnId, title, prompt,
     targetHostIds: candidateHostIds || targetHostIds, executionMode, taskType,
-    requiredToolchains,
+    requiredToolchains, ...driftOptions,
     dispatchKey: body.dispatchKey, deliveryContract, dependsOn: normalizedDependsOn,
     projectRepo: project ? normalizeProjectRepo(effectiveProjectRepo) : normalizeRepo(effectiveProjectRepo?.repo),
     querySourceTurn: !body.sourceMessageId && actor.sourceMessage?.turnId
@@ -1951,7 +1965,9 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   let initialDependencyState = null;
   const capacityWaitState = (checkedAt) => ({
     status: 'waiting', blockers: [], waitingOn: 'host',
-    reason: 'Dependencies satisfied; waiting for a schedulable host.', checkedAt,
+    reason: baseDriftWait ? `Dependencies satisfied; waiting for a schedulable host (${baseDriftWait.reason}).`
+      : 'Dependencies satisfied; waiting for a schedulable host.',
+    checkedAt,
   });
   if (hasDependencyOrConflict && !automaticActor) {
     const roomOrders = typeof store.listWorkOrders === 'function'
@@ -2133,6 +2149,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       configSnapshot: {
         executionMode,
         taskType,
+        ...driftOptions,
         ...(requiredToolchains.length ? { requiredToolchains } : {}),
         detectedHighRiskActions: Array.isArray(body.riskActions) && body.riskActions.some((action) => String(action || '').trim())
           ? gate.detectedHighRiskActions : [],
@@ -2521,6 +2538,9 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
           },
         };
       }
+      const drift = workspaceBaseDriftRejection(wsCheck.matchedGit, driftOptions);
+      if (drift) return { status: 409, jsonBody: { code: drift.reason, ...drift.metadata, hostId: hid,
+        error: 'The target workspace is too far behind its locally recorded default branch.' } };
     }
     resolvedTargets.push({ hid, online, perm, wsCheck, nodeSnap });
   }
@@ -2787,6 +2807,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const configSnapshot = {
     executionMode,
     taskType,
+    ...driftOptions,
     ...(requiredToolchains.length ? { requiredToolchains } : {}),
     ...deliveryFields(nowIso),
     dispatchSource,
@@ -4639,6 +4660,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   const execMode = spec.executionMode || wo.configSnapshot?.executionMode || 'autopilot';
   const isWriteTask = requiresRepoWrite(execMode);
   const requiredToolchains = wo.configSnapshot?.requiredToolchains;
+  const { maxBaseDriftCommits, allowStaleBase } = wo.configSnapshot || {};
   const taskType = spec.taskType || wo.taskType || 'implementation';
   const smOrder = Boolean(wo.dispatchedBySuperMasterSessionId || roomSession?.isSuperMaster);
   const checkedRoute = async (targetHostId, currentRoom, currentMaps, at, loads) => {
@@ -4665,7 +4687,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     const result = evaluateDequeueHostCandidate(targetHostId, {
       ...currentMaps, member, roomHostIds: currentRoom.isSuperMaster || projectScoped ? null : new Set(getRoomHostIds(currentRoom)),
       projectScoped,
-      preferredWorkspaceId, requiredToolchains,
+      preferredWorkspaceId, requiredToolchains, maxBaseDriftCommits, allowStaleBase,
       targetRepo, isWriteTask, nowMs: at, requireVerifiedWriteReadiness: true, requireAvailableCapacity: true,
       machineLoads: loads || collectMachineLoads([...currentMaps.hostMap.values()], at),
       mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, at, member, github, { preserveReportedGitCapabilities: true }),
@@ -4680,19 +4702,21 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
   };
   const githubConfig = !claimHostId && isWriteTask && targetRepo?.repo ? await loadGithubReadinessBindings(store, member) : null;
   const claimed = claimHostId ? await checkedRoute(claimHostId, roomSession, maps, nowMs, machineLoads) : null;
-  if (claimed && !claimed.candidate) return noChange(claimed.reason);
-  const { chosen: selected, rerouted, preferredRejectionReason, blockingTaintKeys } = claimed ? {
+  const rejectedRoute = ({ reason, metadata }) => ({ ...noChange(reason), ...(metadata ? { metadata } : {}) });
+  if (claimed && !claimed.candidate) return rejectedRoute(claimed);
+  const { chosen: selected, rerouted, preferredRejectionReason, blockingTaintKeys, baseDriftRejection } = claimed ? {
     chosen: claimed.candidate, rerouted: !preferredHostId, preferredRejectionReason: '',
   } : selectDequeueHost({
     ...maps, roomSession, member, preferredHostId, preferredWorkspaceId, projectScoped,
     candidateHostIds: controlled ? queuedClaimHostIds(wo) : spec.candidateHostIds,
     targetRepo, isWriteTask, nowMs, requiredToolchains,
+    maxBaseDriftCommits, allowStaleBase,
     mergeHost: (node, host) => mergeAgentWithHeartbeat(node, host, nowMs, member, githubConfig, {
       preserveReportedGitCapabilities: true,
     }),
   });
   const checked = claimed || (controlled && selected ? await checkedRoute(selected.hostId, roomSession, maps, nowMs) : null);
-  if (checked && !checked.candidate) return noChange(checked.reason);
+  if (checked && !checked.candidate) return rejectedRoute(checked);
   const chosen = checked?.candidate || selected;
   // An append can reopen a prerequisite while the PR read or host lookup is in flight.
   const recheckDependencies = (options) => evaluate(
@@ -4708,11 +4732,13 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
       waitingOn: 'host',
       reason: blockingTaintKeys.length
         ? `Dependencies satisfied; waiting for a schedulable host (cluster taints: ${blockingTaintKeys.join(', ')}).`
+        : baseDriftRejection ? `Dependencies satisfied; waiting for a schedulable host (${baseDriftRejection.reason}).`
         : preferredRejectionReason
         ? `Dependencies satisfied; waiting for a healthy host (preferred ${preferredHostId} ineligible: ${preferredRejectionReason}).`
         : 'Dependencies satisfied; waiting for a healthy host.',
     }, { nowMs });
-    return { changed: Boolean(updated), state: queueChanged ? 'queue_changed' : 'no_healthy_host' };
+    return { changed: Boolean(updated), state: queueChanged ? 'queue_changed' : baseDriftRejection?.reason || 'no_healthy_host',
+      ...(!queueChanged && baseDriftRejection ? { metadata: baseDriftRejection.metadata } : {}) };
   }
 
   // Acquire an atomic dequeue lease to prevent concurrent double-dispatch across simultaneous sweeps.

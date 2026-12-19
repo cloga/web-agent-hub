@@ -446,11 +446,11 @@ function isUnifiedPremergeOrder(workOrder) {
 }
 
 function workOrderPermissionBoundary(workOrder, execMode, isAppend = false) {
-  const safety = '严禁跨项目切换到其他仓库、突破宿主机已有权限或修改全局 `.gitconfig`；Windows 查 Git 参数统一用 `git <子命令> -h`（禁止 `git <子命令> --help` 或 `git help`，避免拉起系统浏览器）。';
+  const safety = '严禁跨项目切换到其他仓库、突破宿主机已有权限或修改全局 `.gitconfig`；Windows 只用 `git <子命令> -h`，禁用 `git <子命令> --help` 和 `git help`。';
   if (isReadOnlyWorkOrder(workOrder, execMode)) {
-    return `[权限边界] ${isAppend ? '沿用' : '当前为'}「只读分析」模式：仅可阅读、检索与分析，不得修改文件或执行写操作。${safety}`;
+    return `[权限边界] ${isAppend ? '沿用' : ''}只读分析：不得修改文件或执行写操作。${safety}`;
   }
-  return `[权限边界] 以已核对的锁定工作区确认目标仓库；明确允许在同一目标仓库的隔离 git worktree 中开发与验证（可通过 git worktree add 创建），保持锁定主工作区文件与分支不变。${safety}${isAppend ? '不得突破原工单授权。' : ''}`;
+  return `[权限边界] 核对锁定仓库；明确允许在同一目标仓库的隔离 git worktree 中开发与验证（git worktree add），保持锁定主工作区文件与分支不变。${safety}${isAppend ? '不得突破原工单授权。' : ''}`;
 }
 
 function workOrderDeliveryBaseline(workOrder, execMode) {
@@ -472,11 +472,9 @@ function workOrderDeliveryBaseline(workOrder, execMode) {
     if (workOrderGitProvider(workOrder).provider === 'ado') {
       return 'Azure DevOps PR delivery: work in an isolated worktree of the bound repository. Run the repository validation and wait for required branch policy / Azure Pipelines checks for the exact source SHA. Do not complete the PR, enable autocomplete, or run a duplicate Critic. Return one standalone JSON object with state="pr_ready", provider="ado", prNumber, prUrl, headSha, riskTier, requiredChecks and checkRuns. Use the actual ADO browser PR URL; the Hub routes an independent readonly Critic and normally requires a head-bound Decision Inbox approval before an authorized owner completes the PR in ADO. Do not call the GitHub submit_pr_ready tool.';
     }
-    const prefix = taskType === 'refactor'
-      ? '统一合前审校重构交付（hub_unified_premerge）：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；可在任务范围内合并重复逻辑并改善结构，但保持外部契约不变；'
-      : '统一合前审校实现交付（hub_unified_premerge）：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；聚焦本次目标做最小清晰改动，不做无关顺手重构；';
-    return `${prefix}推送前执行 git fetch origin && git rebase origin/main，运行 npm run verify:fast（仅修改 web/ 或浏览器探针时加 --browser=auto）与 node scripts/agent-risk-tier.mjs --base origin/main --json；开出 PR 并等待该精确 headSha 的云端必需 CI 全绿后，交付 pr_ready 结构化证据。不要在本会话重复启动本地 Critic，也不要自行合入 PR——由 Hub 执行单次独立只读合前审校并在通过后下发零 LLM 确定性合入。
-Call submit_pr_ready before finishing. After it stages the candidate, give a short plain-text summary, not duplicate JSON. Only when the tool is unavailable, return one standalone JSON object with state="pr_ready", prNumber, prUrl, headSha, riskTier, requiredChecks and checkRuns for that SHA.`;
+    const scope = taskType === 'refactor' ? '仅在范围内去重/重构，保持外部契约' : '仅做目标所需的最小改动';
+    return `hub_unified_premerge：基于最新 origin/main 在同仓隔离 worktree 开发；${scope}。推送前 git fetch origin && git rebase origin/main；运行 npm run verify:fast（仅 web/ 或浏览器探针加 --browser=auto）及 node scripts/agent-risk-tier.mjs --base origin/main --json。开 PR，等精确 headSha 的云端必需 CI 全绿。不要在本会话重复启动本地 Critic，也不要自行合入 PR；由 Hub 单次独立只读审校，通过后确定性零 LLM 合入。
+Call submit_pr_ready, then give a short plain-text summary without duplicate JSON. Only if unavailable, return one standalone JSON object: state="pr_ready", prNumber, prUrl, headSha, riskTier, requiredChecks, checkRuns for that SHA.`;
   }
   if (workOrder?.projectId && workOrderGitProvider(workOrder).provider === 'ado') {
     return 'Azure DevOps delivery: work in an isolated worktree and follow the bound repository validation and approval gates. Do not use GitHub PR tools or self-merge. Return the exact commit, passing tests, and any authorized ADO review evidence.';
@@ -486,21 +484,21 @@ Call submit_pr_ready before finishing. After it stages the candidate, give a sho
     : '';
   if (taskType && !['implementation', 'refactor'].includes(taskType)) return legacyCloseout.trim();
   const prefix = taskType === 'refactor'
-    ? '重构交付：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；可在任务范围内合并重复逻辑并改善结构，但保持外部契约不变；'
-    : '实现交付：基于最新 origin/main 在同仓隔离 worktree 开发，不改主工作区或全局 `.gitconfig`；聚焦本次目标做最小清晰改动，不做无关顺手重构；';
-  return `${prefix}合入/推送前执行 git fetch origin && git rebase origin/main，按目标仓库 AGENTS.md 的分层本地验证策略校验（本仓默认 npm run verify:fast，仅修改 web/ 或浏览器探针时加 --browser=auto，非调试 CI 失败不跑全量重套）；交付附可核验 commit/PR、测试与部署证据（不适用项说明原因），核验云端 CI 与部署后清理临时 worktree 与分支。${legacyCloseout}`;
+    ? '重构交付：仅在范围内去重/重构，保持外部契约。'
+    : '实现交付：仅做目标所需的最小改动。';
+  return `${prefix}基于最新 origin/main 在同仓隔离 worktree 开发。推送/合入前 git fetch origin && git rebase origin/main，按 AGENTS.md 验证（本仓 npm run verify:fast，仅 web/ 或浏览器探针加 --browser=auto；仅调试 CI 失败跑全量）。附可核验 commit/PR、测试与部署证据（注明不适用项）；核验云端 CI 与部署后清理临时 worktree 与分支。${legacyCloseout}`;
 }
 
 const WORK_ORDER_EXECUTION_GUIDANCE = [
-  '遇阻换路：遇到普通技术障碍（命令报错、超时、锁文件、工具返回空结果）时，先诊断根因并在当前任务范围与已有权限内切换方案继续推进，不要过早停下。',
-  '进度播报：开始前用 1 句话说明执行计划；长耗时操作中每完成关键阶段或约 60 秒给出 1 句简报（说明已有结果与下一步），纯等待无变化时跳过例行播报。',
-  '阻塞上报：先核查事实与根因并尝试本机授权范围内的自愈；仅在真正需要人工介入（OAuth/2FA 登录、新 Secret/凭据、显式 L3 人工审批、目标机不可达）或本机可自愈路径已穷尽时，才在回复首行标注 `[WORK_ORDER_BLOCKED]`，并简明列出：① 已核查的事实与根因；② 已尝试的自愈及为何无法在本机授权范围内解决；③ 最小解除条件/可选方案。不得绕过权限或以“已完成”口吻结束。',
+  '遇阻换路：普通技术障碍先定位根因，在任务与授权范围内换路。',
+  '进度：开工一句计划；关键点或约 60 秒一句结果与下一步；无变化不报。',
+  '阻塞：先核查事实与根因并尝试本机授权范围内的自愈。仅在真正需要人工介入（OAuth/2FA 登录、新 Secret/凭据、显式 L3 人工审批、目标机不可达）或本机可自愈路径已穷尽时，回复首行标注 `[WORK_ORDER_BLOCKED]`：① 已核查的事实与根因；② 已尝试的自愈、为何不能在授权内解决；③ 最小解除条件/可选方案。不得绕过权限或以“已完成”口吻结束。',
 ].join('\n');
 
 function executionGuidance(order) {
   return isUnifiedPremergeOrder(order)
     ? WORK_ORDER_EXECUTION_GUIDANCE
-    : `${WORK_ORDER_EXECUTION_GUIDANCE}\n同步等审：若本轮启动后台独立 Critic 或子代理审查，必须同步阻塞等待最终 VERDICT: PASS 并完成必要修复复审后再交付，禁止在 Critic 尚未返回时提前结束本轮交卷。`;
+    : `${WORK_ORDER_EXECUTION_GUIDANCE}\n同步等审：启动独立 Critic/子代理审查后，须完成修复复审并等最终 VERDICT: PASS 再交付。`;
 }
 
 function buildWorkOrderPrompt({ workOrder, nodeSnapshot, roomTitle = '', continuationSource = null }) {
@@ -761,6 +759,8 @@ function computeDispatchKey({
   executionMode = '',
   taskType = '',
   requiredToolchains = [],
+  maxBaseDriftCommits,
+  allowStaleBase,
 } = {}) {
   const explicitRaw = String(dispatchKey || idempotencyKey || '').trim().slice(0, 120);
   if (explicitRaw) {
@@ -783,6 +783,8 @@ function computeDispatchKey({
     executionMode: String(executionMode || ''),
     taskType: String(taskType || ''),
     ...(requiredToolchains.length ? { requiredToolchains } : {}),
+    ...(maxBaseDriftCommits !== undefined ? { maxBaseDriftCommits } : {}),
+    ...(allowStaleBase === true ? { allowStaleBase } : {}),
   };
   const hash = (fields) => `dk_${crypto.createHash('sha256').update(JSON.stringify(fields)).digest('hex').slice(0, 24)}`;
   if (!projectRepo && !deliveryContract && !dependsOn.length) return { key: hash(payload), explicit: false };

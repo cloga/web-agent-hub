@@ -278,8 +278,8 @@ test('strict verification pure gate requires completed status and substantive an
     ...input, isSuperMasterSession: false, workOrder: { status: 'blocked', dispatchedBySuperMasterSessionId: 'sm' },
   }).code, 'STRICT_VERIFICATION_STATUS_NOT_COMPLETED');
   const prompt = buildSuperMasterSystemPrompt(input.policy);
-  assert.match(prompt, /strict · 严格派单 · API 硬门禁已生效/);
-  assert.match(prompt, /strict · 严格证据验收 · API 硬门禁已生效/);
+  assert.match(prompt, /派单策略（strict）.*acceptanceCriteria.*API 拒绝 pushHealth=blocked/);
+  assert.match(prompt, /验收（strict）.*仅 status=completed 可 verified/);
 });
 
 test('Super Master direct dispatch ranks only authorized repo-ready candidates and keeps a stable replay identity', async (t) => {
@@ -373,6 +373,19 @@ test('Super Master direct dispatch ranks only authorized repo-ready candidates a
     executionMode: 'readonly', taskType: 'research', independentTask: true, prompt: 'Inspect the existing code.' });
   assert.equal(mixed.status, 201, JSON.stringify(mixed.jsonBody));
   assert.equal(mixed.jsonBody.workOrder.dependencyState.waitingOn, 'host');
+
+  const [ws] = (await store.getHost('a-busy')).workspaceTree;
+  await store.upsertHost({ hostId: 'a-busy', workspaceTree: [{ ...ws, git: { ...ws.git, behindBase: 24 } }] });
+  const candidatesWithDrift = { candidateHostIds: ['a-busy'], independentTask: true, maxBaseDriftCommits: 23 };
+  const stale = await dispatch(candidatesWithDrift);
+  assert.equal(stale.status, 201);
+  assert.equal(stale.jsonBody.workOrder.status, 'queued_blocked');
+  assert.match(stale.jsonBody.workOrder.dependencyState.reason, /workspace_base_drift_exceeded/);
+  assert.equal((await store.listPendingTurns('a-busy')).length, 0);
+  const override = await dispatch({ ...candidatesWithDrift, allowStaleBase: true });
+  assert.equal(override.status, 201, JSON.stringify(override.jsonBody));
+  assert.deepEqual(override.jsonBody.workOrder.targetHostIds, ['a-busy']);
+  assert.equal(override.jsonBody.workOrder.configSnapshot.allowStaleBase, true);
 });
 
 test('a late-bound dispatch keeps its executor reservation and honors only the approval it received', { timeout: 5000 }, async (t) => {
@@ -782,9 +795,9 @@ test('strict escalation gate requires genuine human blockers and explicit self-h
   assert.ok(bounded.checkedControlPlanes.every((value) => value.length <= 80));
   assert.equal(bounded.whyNotSelfHealable.length, 600);
   const prompt = buildSuperMasterSystemPrompt();
-  assert.match(prompt, /\[根因自查与防伪升级硬纪律\]/);
+  assert.match(prompt, /blockerCategory、checkedControlPlanes、whyNotSelfHealable/);
   assert.match(prompt, /controlPlane/);
-  assert.match(prompt, /两次 rejected.*自动熔断/);
+  assert.match(prompt, /两次 rejected 熔断/);
 });
 
 test('escalation API enforces repository-wide liveness, bounded metadata and internal circuit breaking on both adapters', async (t) => {
@@ -3459,7 +3472,7 @@ test('deadline-aware replies stay pending during unacknowledged payload write', 
 test('system prompt separates wait and execution budgets and directs the model to the original receipt', () => {
   const prompt = buildSuperMasterSystemPrompt();
   assert.match(prompt, /ask_agents.*25 秒.*waitMode=background.*75 秒.*120 秒/);
-  assert.match(prompt, /receiptRunId.*不重新派发.*等待超时不证明执行停止/);
+  assert.match(prompt, /receiptRunId.*不重派或持续轮询.*等待超时不证明执行停止/);
 });
 
 test('a late timeout promotion cannot claim a polling timeout with the same status', async (t) => {
@@ -5528,11 +5541,11 @@ test('Super Master 4 behavior configs: defaults, validation, persistence, turn.s
     // 3. System prompt reflects behavior config + concise receipt rules
     const defaultPrompt = buildSuperMasterSystemPrompt(getDef.jsonBody.policy);
     assert.match(defaultPrompt, /orchestrate_only/);
-    assert.match(defaultPrompt, /严格派单/);
-    assert.match(defaultPrompt, /严格证据验收/);
-    assert.match(defaultPrompt, /极简验收回执/);
+    assert.match(defaultPrompt, /派单策略（strict）/);
+    assert.match(defaultPrompt, /验收（strict）/);
+    assert.match(defaultPrompt, /内部 needs_lead_triage 和普通 blocked 不提醒/);
     assert.match(defaultPrompt, /verify_task\(evidence\)/);
-    assert.match(defaultPrompt, /仅用 1 句话/);
+    assert.match(defaultPrompt, /一句 verified 结果与可用时间/);
 
     // 4. Create Super Master session & submit turn under default policy (orchestrate_only + high)
     const createRes = await handleCreateSession(makeReq({
@@ -6139,10 +6152,9 @@ test('Super Master explicit roomId dispatch, completion receipt, and verify do n
 
 test('Super Master autonomously decides non-L3 engineering tradeoffs without polling the user', () => {
   const prompt = buildSuperMasterSystemPrompt();
-  assert.match(prompt, /\[L1\/L2 自主决策与 L3 唯一人类边界（对话层硬约束）\]/);
-  assert.match(prompt, /Ask for guidance if uncertain/);
-  assert.match(prompt, /禁止.*选择题.*伪.*轮询/);
-  assert.match(prompt, /新增云资源.*ACL.*OAuth.*human-approval-paths\.json.*穷尽/);
+  assert.match(prompt, /显式 confirm\/deny 优先于自主推进，自主规则优先于通用提问习惯/);
+  assert.match(prompt, /不抛选择题或要求用户定时续跑/);
+  assert.match(prompt, /仅显式 confirm 或真 L3.*新增云资源.*ACL.*OAuth.*human-approval-paths\.json.*耗尽/);
   for (const [reply, code] of [
     ['选模式 1 还是模式 2？', 'engineering_choice'],
     ['请拍板选方案。', 'engineering_choice'],
