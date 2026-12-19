@@ -51,7 +51,7 @@ function isoDate(raw) {
   return new Date(time).toISOString();
 }
 
-function sanitizeCopilotQuota(raw) {
+function sanitizeSingleQuotaEntry(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const fetchedAt = typeof raw.fetchedAt === 'string' && raw.fetchedAt.includes('T') && isoDate(raw.fetchedAt);
   const source = raw.quotaSnapshots;
@@ -77,10 +77,31 @@ function sanitizeCopilotQuota(raw) {
     if (resetDate) out.resetDate = resetDate;
     if (Object.keys(out).length) quotaSnapshots[key] = out;
   }
+  return Object.keys(quotaSnapshots).length ? { fetchedAt, quotaSnapshots } : null;
+}
+
+function sanitizeCopilotQuota(raw) {
+  const base = sanitizeSingleQuotaEntry(raw);
+  if (!base) return null;
   const account = sanitizeCopilotAccountLogin(raw.account);
-  return Object.keys(quotaSnapshots).length
-    ? { fetchedAt, quotaSnapshots, ...(account ? { account } : {}) }
-    : null;
+  const byAccount = {};
+  if (raw.byAccount && typeof raw.byAccount === 'object' && !Array.isArray(raw.byAccount)) {
+    let count = 0;
+    for (const [rawLogin, entry] of Object.entries(raw.byAccount)) {
+      if (count >= 8) break;
+      const login = sanitizeCopilotAccountLogin(rawLogin);
+      if (!login) continue;
+      const cleanEntry = sanitizeSingleQuotaEntry(entry);
+      if (!cleanEntry) continue;
+      byAccount[login] = cleanEntry;
+      count += 1;
+    }
+  }
+  return {
+    ...base,
+    ...(account ? { account } : {}),
+    ...(Object.keys(byAccount).length > 0 ? { byAccount } : {}),
+  };
 }
 
 function parseSessionCopilotAccountPatch(body, memberRole, sessionKind = '') {

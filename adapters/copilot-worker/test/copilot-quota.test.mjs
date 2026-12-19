@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import os from 'node:os';
+import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { createCopilotQuotaCollector } from '../src/copilotQuota.mjs';
@@ -193,7 +195,8 @@ for (const elapsed of [30_000, 60_001]) {
       },
     };
     const runner = createCopilotRunner({
-      engine: 'sdk', copilotBin: 'fake-copilot', sessionMapPath: '', sdkLoader: async () => sdk,
+      engine: 'sdk', copilotBin: 'fake-copilot', configDir: path.join(os.tmpdir(), 'wah-quota-auth-fixture-empty'),
+      sessionMapPath: '', sdkLoader: async () => sdk,
       logger: { log() {}, warn() {}, error() {} },
     });
     t.after(() => runner.stop());
@@ -286,4 +289,30 @@ test('a stalled quota cleanup cannot block worker shutdown or start another quot
   await shutdown;
   await setImmediate();
   assert.equal(created, 1, 'no auth retry after stop');
+});
+
+test('multi-account quota collector fetches per-account byAccount snapshots without duplicating active account', async () => {
+  const calls = [];
+  const collector = createCopilotQuotaCollector({
+    logger: { warn() {} },
+    listAccounts: () => ['cloga', 'lochen_microsoft'],
+    getActiveAccount: () => 'cloga',
+    createClient: (account) => {
+      calls.push(account);
+      const pct = account === 'lochen_microsoft' ? 49.7 : 24;
+      return {
+        async start() {},
+        async forceStop() {},
+        rpc: { account: { getQuota: async () => rpcResult(pct) } },
+      };
+    },
+  });
+  collector.start();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const snap = collector.getSnapshot();
+  assert.deepEqual(calls, ['cloga', 'lochen_microsoft']);
+  assert.equal(snap.quotaSnapshots.premium_interactions.remainingPercentage, 24);
+  assert.equal(snap.byAccount.cloga.quotaSnapshots.premium_interactions.remainingPercentage, 24);
+  assert.equal(snap.byAccount.lochen_microsoft.quotaSnapshots.premium_interactions.remainingPercentage, 49.7);
+  await collector.stop();
 });

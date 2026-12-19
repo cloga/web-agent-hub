@@ -3591,6 +3591,8 @@ export class WebAgentHubBridge {
         ...(rawTel && rawTel.requestedAgentMode ? { requestedAgentMode: rawTel.requestedAgentMode } : {}),
         ...(rawTel && rawTel.effectiveAgentMode ? { effectiveAgentMode: rawTel.effectiveAgentMode } : {}),
         ...(rawTel && rawTel.agentModeFallback === true ? { agentModeFallback: true } : {}),
+        ...(rawTel && typeof rawTel.copilotAccount === 'string' && rawTel.copilotAccount.trim()
+          ? { copilotAccount: rawTel.copilotAccount.trim() } : {}),
         ...(mergedDelegatedEffort ? { delegatedMaxEffort: mergedDelegatedEffort } : {}),
         ...(runawayTelemetry() ? { runaway: runawayTelemetry() } : {}),
         ...interactiveTelemetry(Math.max(0, runnerCompletedAt - startedAt)),

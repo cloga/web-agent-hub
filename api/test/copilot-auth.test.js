@@ -445,5 +445,21 @@ test('Copilot account inventory, host default, session override, and reply prove
     replyNodeAlias: 'Home Copilot',
   });
   assert.equal(badMeta.copilotAccount, undefined);
+
+  // Per-account quota snapshots (byAccount) are sanitized, bounded, and preserved
+  const { sanitizeCopilotQuota } = require('../src/lib/copilotQuota');
+  const q = sanitizeCopilotQuota({
+    fetchedAt: '2026-12-19T13:00:00Z',
+    account: 'cloga',
+    quotaSnapshots: { premium_interactions: { remainingPercentage: 24, usedRequests: 760000, entitlementRequests: 1000000 } },
+    byAccount: {
+      cloga: { fetchedAt: '2026-12-19T13:00:00Z', quotaSnapshots: { premium_interactions: { remainingPercentage: 24 } } },
+      lochen_microsoft: { fetchedAt: '2026-12-19T13:00:01Z', quotaSnapshots: { premium_interactions: { remainingPercentage: 49.7 } } },
+      '..': { fetchedAt: '2026-12-19T13:00:01Z', quotaSnapshots: { premium_interactions: { remainingPercentage: 99 } } },
+    },
+  });
+  assert.equal(q.byAccount.cloga.quotaSnapshots.premium_interactions.remainingPercentage, 24);
+  assert.equal(q.byAccount.lochen_microsoft.quotaSnapshots.premium_interactions.remainingPercentage, 49.7);
+  assert.equal(q.byAccount['..'], undefined);
 });
 

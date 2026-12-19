@@ -57,7 +57,7 @@ export function readCopilotUsageEvent(event) {
   return Object.keys(usage).length ? usage : null;
 }
 
-export function createCopilotQuotaCollector({ createClient, onAvailable, logger = console }) {
+export function createCopilotQuotaCollector({ createClient, listAccounts, getActiveAccount, onAvailable, logger = console }) {
   let latest = null;
   let running = false;
   let closed = false;
@@ -69,6 +69,46 @@ export function createCopilotQuotaCollector({ createClient, onAvailable, logger 
   let retryAfterAuth = false;
   let lastAttemptAt = -Infinity;
 
+  async function fetchAccountSnapshot(account, signal, warnUnavailable) {
+    let client;
+    let phase = 'create client';
+    try {
+      return await withAbortSignal(async () => {
+        client = createClient(account);
+        phase = 'start';
+        await client.start();
+        signal.throwIfAborted();
+        phase = 'account.getQuota';
+        const rpcAccount = client.rpc?.account;
+        if (typeof rpcAccount?.getQuota !== 'function') {
+          warnUnavailable(phase, 'RPC not supported by this SDK');
+          return null;
+        }
+        const quota = await rpcAccount.getQuota({});
+        signal.throwIfAborted();
+        phase = 'snapshot';
+        const snapshot = snapshotFromSdk(quota);
+        if (!snapshot) {
+          warnUnavailable(phase, 'empty quota snapshot');
+          return null;
+        }
+        return snapshot;
+      }, signal);
+    } catch (error) {
+      if (!signal.aborted) warnUnavailable(phase, sdkFailureReason(error));
+      else if (signal.reason === 'timeout') warnUnavailable(phase, `timed out after ${FETCH_TIMEOUT_MS}ms`);
+      return null;
+    } finally {
+      // This disposable client owns no turn sessions. Close its connection even if the RPC never replied.
+      try {
+        if (typeof client?.forceStop === 'function') await client.forceStop();
+        else await client?.stop?.();
+      } catch (error) {
+        logger.warn(`[copilot-worker] Failed to stop the quota SDK client: ${sdkFailureReason(error)}.`);
+      }
+    }
+  }
+
   function refresh() {
     if (!running || inFlight) return;
     clearTimeout(afterTurnTimer);
@@ -76,32 +116,49 @@ export function createCopilotQuotaCollector({ createClient, onAvailable, logger 
     lastAttemptAt = Date.now();
     controller = new AbortController();
     const { signal } = controller;
-    const timeout = setTimeout(() => controller.abort('timeout'), FETCH_TIMEOUT_MS);
+    const activeAcct = typeof getActiveAccount === 'function' ? String(getActiveAccount() || '').trim() : '';
+    const rawAccounts = typeof listAccounts === 'function' ? listAccounts() : [];
+    const deduped = Array.isArray(rawAccounts)
+      ? [...new Set(rawAccounts.map((a) => String(a || '').trim()).filter(Boolean))].slice(0, 6)
+      : [];
+    const accounts = activeAcct
+      ? [...deduped.filter((a) => a.toLowerCase() === activeAcct.toLowerCase()),
+        ...deduped.filter((a) => a.toLowerCase() !== activeAcct.toLowerCase())]
+      : deduped;
+    const timeoutMs = FETCH_TIMEOUT_MS * Math.max(1, accounts.length);
+    const timeout = setTimeout(() => controller.abort('timeout'), timeoutMs);
     timeout.unref?.();
-    let client;
-    let phase = 'create client';
-    const warnUnavailable = (reason) => logger.warn(`[copilot-worker] Copilot account quota unavailable (${phase}): ${reason}.`);
-    inFlight = withAbortSignal(async () => {
-      client = createClient();
-      phase = 'start';
-      await client.start();
-      signal.throwIfAborted();
-      phase = 'account.getQuota';
-      const account = client.rpc?.account;
-      if (typeof account?.getQuota !== 'function') {
-        warnUnavailable('RPC not supported by this SDK');
-        return;
+    const warnUnavailable = (phase, reason) => logger.warn(`[copilot-worker] Copilot account quota unavailable (${phase}): ${reason}.`);
+    inFlight = (async () => {
+      const byAccount = {};
+      let primary = null;
+      if (accounts.length > 0) {
+        for (const acct of accounts) {
+          if (signal.aborted) break;
+          const isPrimary = !primary && (!activeAcct || acct.toLowerCase() === activeAcct.toLowerCase());
+          const snap = await fetchAccountSnapshot(acct, signal, isPrimary
+            ? warnUnavailable
+            : (phase, reason) => logger.warn(`[copilot-worker] Copilot quota for @${acct} unavailable (${phase}): ${reason}.`));
+          if (snap) {
+            byAccount[acct] = snap;
+            if (isPrimary) primary = snap;
+          }
+        }
       }
-      const quota = await account.getQuota({});
-      signal.throwIfAborted();
-      phase = 'snapshot';
-      const snapshot = snapshotFromSdk(quota);
-      if (!snapshot) {
-        warnUnavailable('empty quota snapshot');
-        return;
+      if (!primary && !signal.aborted) {
+        primary = await fetchAccountSnapshot('', signal, warnUnavailable);
+        if (primary && activeAcct && !Object.keys(byAccount).some((k) => k.toLowerCase() === activeAcct.toLowerCase())) {
+          byAccount[activeAcct] = primary;
+        }
       }
+      if (signal.aborted) return;
+      const fallbackPrimary = primary || Object.values(byAccount)[0] || null;
+      if (!fallbackPrimary) return;
+      const merged = Object.keys(byAccount).length > 0
+        ? { ...fallbackPrimary, byAccount }
+        : fallbackPrimary;
       const becameAvailable = latest === null;
-      latest = snapshot;
+      latest = merged;
       if (becameAvailable && onAvailable) {
         void Promise.resolve().then(() => {
           if (!signal.aborted) return onAvailable();
@@ -109,24 +166,13 @@ export function createCopilotQuotaCollector({ createClient, onAvailable, logger 
           logger.warn(`[copilot-worker] Quota heartbeat request failed: ${sdkFailureReason(error)}.`);
         });
       }
-    }, signal).catch((error) => {
-      if (!signal.aborted) warnUnavailable(sdkFailureReason(error));
-      else if (signal.reason === 'timeout') warnUnavailable(`timed out after ${FETCH_TIMEOUT_MS}ms`);
-    }).finally(async () => {
+    })().finally(() => {
       clearTimeout(timeout);
-      // This disposable client owns no turn sessions. Close its connection even if the RPC never replied.
-      try {
-        if (typeof client?.forceStop === 'function') await client.forceStop();
-        else await client?.stop?.();
-      } catch (error) {
-        logger.warn(`[copilot-worker] Failed to stop the quota SDK client: ${sdkFailureReason(error)}.`);
-      } finally {
-        inFlight = undefined;
-        controller = undefined;
-        if (retryAfterAuth) {
-          retryAfterAuth = false;
-          refresh();
-        }
+      inFlight = undefined;
+      controller = undefined;
+      if (retryAfterAuth) {
+        retryAfterAuth = false;
+        refresh();
       }
     });
   }
