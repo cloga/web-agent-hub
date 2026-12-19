@@ -51,6 +51,7 @@ import {
 import { normalizeModelId } from './models.mjs';
 import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
 import { createCopilotQuotaCollector, readCopilotUsageEvent } from './copilotQuota.mjs';
+import { readCopilotAccountsSnapshot, resolveCopilotAccountContext } from './copilotAccounts.mjs';
 import { createAskClientPool } from './ask-client-pool.mjs';
 import {
   createTurnClientPool, DEFAULT_TURN_POOL_MAX, DEFAULT_TURN_SESSION_IDLE_MS, DEFAULT_TURN_CLIENT_IDLE_MS,
@@ -1989,15 +1990,29 @@ export function createCopilotRunner({
   };
   const askPool = createAskClientPool({ destroy: (handle) => destroyScopedClient(handle, true) });
   let quotaSdk;
+  const baseConfigDir = configDir || process.env.COPILOT_HOME || '';
+  let lastObservedCliAccount = readCopilotAccountsSnapshot({ configDir: baseConfigDir }).activeAccount;
   const quota = createCopilotQuotaCollector({
     logger,
     onAvailable: onQuotaAvailable,
-    createClient: () => new quotaSdk.CopilotClient(buildCopilotClientOptions(quotaSdk, {
-      copilotBin,
-      cliArgs: buildBaseCopilotArgs({ disableBuiltinMcps, configDir }),
-      env: { ...taskEnvironment({}), ...(configDir ? { COPILOT_HOME: configDir } : {}) },
-    })),
+    createClient: () => {
+      const acctCtx = resolveCopilotAccountContext({ configDir: baseConfigDir });
+      const effectiveDir = acctCtx.configDir || baseConfigDir;
+      return new quotaSdk.CopilotClient(buildCopilotClientOptions(quotaSdk, {
+        copilotBin,
+        cliArgs: buildBaseCopilotArgs({ disableBuiltinMcps, configDir: effectiveDir }),
+        env: { ...taskEnvironment({}), ...(effectiveDir ? { COPILOT_HOME: effectiveDir } : {}) },
+      }));
+    },
   });
+  const syncHostCliAccountChange = () => {
+    const snap = readCopilotAccountsSnapshot({ configDir: baseConfigDir });
+    if (snap.activeAccount !== lastObservedCliAccount) {
+      lastObservedCliAccount = snap.activeAccount;
+      quota.invalidateAuth(true);
+    }
+    return snap;
+  };
   const turnPool = createTurnClientPool({
     destroyClient: (handle, force = false) => stopClientSafely(handle?.client, force),
     disconnectSession: (session) => disconnectSdkSession(session),
@@ -2047,10 +2062,21 @@ export function createCopilotRunner({
       throw new Error(`Required built-in MCP "${mcpScope.name}" is disabled by host policy.`);
     }
     const effectiveDisableBuiltinMcps = disableBuiltinMcps || (scoped && !(mcpScope && mcpScope.isBuiltin));
-    const cliArgs = buildBaseCopilotArgs({ disableBuiltinMcps: effectiveDisableBuiltinMcps, configDir });
-    const env = (isAsk || ctx.azureConfigDir || ctx.githubConfigDir || process.platform === 'win32')
+    const baseConfigDir = configDir || process.env.COPILOT_HOME || '';
+    const accountCtx = resolveCopilotAccountContext({ requestedAccount: ctx.copilotAccount, configDir: baseConfigDir });
+    const effectiveConfigDir = accountCtx.configDir || configDir;
+    const cliArgs = buildBaseCopilotArgs({ disableBuiltinMcps: effectiveDisableBuiltinMcps, configDir: effectiveConfigDir });
+    const baseEnv = (isAsk || ctx.azureConfigDir || ctx.githubConfigDir || accountCtx.isolated || process.platform === 'win32')
       ? taskEnvironment(ctx)
       : undefined;
+    const env = accountCtx.isolated
+      ? (() => {
+        const nextEnv = { ...(baseEnv || process.env) };
+        for (const k of Object.keys(nextEnv)) if (k.toUpperCase() === 'COPILOT_HOME') delete nextEnv[k];
+        nextEnv.COPILOT_HOME = accountCtx.configDir;
+        return nextEnv;
+      })()
+      : baseEnv;
     const createClient = () => {
       const client = new CopilotClient(buildCopilotClientOptions(mod, {
         copilotBin, cliArgs, cwd: ctx.workspaceDir, env,
@@ -2137,12 +2163,12 @@ export function createCopilotRunner({
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
       copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
       ctx.member?.memberId, ctx.member?.workspaceKey, ctx.member?.role,
-      ctx.githubConfigDir, ctx.azureConfigDir, envHash,
+      ctx.githubConfigDir, ctx.azureConfigDir, accountCtx.account || '', envHash,
     ]) : '';
     const turnPoolKey = !isAsk ? JSON.stringify([
       copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, scoped ? mcpScope.key : '', persistentScope,
       ctx.workspaceDir || '', ctx.member?.memberId || '', ctx.member?.workspaceKey || '', ctx.member?.role || '',
-      ctx.githubConfigDir || '', ctx.azureConfigDir || '', envHash,
+      ctx.githubConfigDir || '', ctx.azureConfigDir || '', accountCtx.account || '', envHash,
     ]) : '';
     const supportsAutopilotExecutionConfig = Boolean(
       mod?.RuntimeConnection?.forSpawnedStdio || mod?.default?.RuntimeConnection?.forSpawnedStdio,
@@ -3263,6 +3289,7 @@ export function createCopilotRunner({
             ...telemetry.snapshot(),
             // Acceptance by the SDK describes the session configuration, not the response.
             ...(!usedEffortFallback && reasoningEffort ? { configuredEffort: reasoningEffort } : {}),
+            ...(accountCtx.account ? { copilotAccount: accountCtx.account } : {}),
           },
         };
       } catch (error) {
@@ -3409,7 +3436,13 @@ export function createCopilotRunner({
       quotaSdk = mod;
       quota.start();
     },
-    getCopilotQuota: quota.getSnapshot,
+    getCopilotQuota: () => {
+      syncHostCliAccountChange();
+      const snap = quota.getSnapshot();
+      if (!snap) return null;
+      return lastObservedCliAccount ? { ...snap, account: lastObservedCliAccount } : snap;
+    },
+    getCopilotAccounts: () => syncHostCliAccountChange(),
     getSkillBudgetInfo() {
       return skillBudgetInfo ? { ...skillBudgetInfo } : null;
     },

@@ -1525,11 +1525,15 @@ class MemoryStore {
     return this.passkeys.delete(hashKey(credentialId));
   }
 
-  async saveAgentNode({ agentId, displayName, adapterType = 'dsh', tokenHash, allowedMembers = [], hiddenWorkspaces, enabled, roles, mutedDefects }) {
+  async saveAgentNode({ agentId, displayName, adapterType = 'dsh', tokenHash, allowedMembers = [], hiddenWorkspaces, enabled, roles, mutedDefects, defaultCopilotAccount }) {
     const id = sanitizeId(agentId);
     if (!id) throw new Error('Invalid agentId.');
     const now = new Date().toISOString();
     const prev = this.agentNodes.get(id);
+    const { sanitizeCopilotAccountLogin } = require('./copilotQuota');
+    const cleanDefaultAcct = defaultCopilotAccount !== undefined
+      ? sanitizeCopilotAccountLogin(defaultCopilotAccount)
+      : sanitizeCopilotAccountLogin(prev && prev.defaultCopilotAccount);
     const record = {
       agentId: id,
       enabled: enabled === undefined ? !(prev && prev.enabled === false) : enabled === true,
@@ -1542,6 +1546,7 @@ class MemoryStore {
       hiddenWorkspaces: hiddenWorkspaces !== undefined
         ? sanitizeHiddenWorkspaces(hiddenWorkspaces)
         : sanitizeHiddenWorkspaces(prev && prev.hiddenWorkspaces),
+      ...(cleanDefaultAcct ? { defaultCopilotAccount: cleanDefaultAcct } : {}),
       createdAt: (prev && prev.createdAt) || now,
       updatedAt: now,
       tokenRotatedAt: tokenHash ? now : ((prev && prev.tokenRotatedAt) || now),

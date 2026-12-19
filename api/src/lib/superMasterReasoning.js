@@ -328,6 +328,10 @@ function sanitizeTurnTelemetry(raw) {
   if (typeof raw.agentModeFallback === 'boolean') out.agentModeFallback = raw.agentModeFallback;
   const delEffort = normalizeConcreteEffort(raw.delegatedMaxEffort);
   if (delEffort) out.delegatedMaxEffort = delEffort;
+  if (typeof raw.copilotAccount === 'string') {
+    const cleanAcct = raw.copilotAccount.trim().replace(/^@/, '');
+    if (/^[a-zA-Z0-9](?:[a-zA-Z0-9._-]{0,62}[a-zA-Z0-9])?$/.test(cleanAcct)) out.copilotAccount = cleanAcct;
+  }
 
   if (raw.turnProfile === INTERACTIVE_PROFILE) {
     out.turnProfile = INTERACTIVE_PROFILE;
@@ -392,7 +396,7 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
     delete meta[key];
   }
   if (replyNodeAlias) meta.replyNodeAlias = replyNodeAlias;
-  for (const key of ['configuredEffort', 'configuredModel', 'responseEvidence',
+  for (const key of ['configuredEffort', 'configuredModel', 'copilotAccount', 'responseEvidence',
     'toolBreakdown', 'failureKinds', 'actionableToolFailures', 'toolBreakdownTruncated']) {
     if (safeTelemetry?.[key] !== undefined) meta[key] = safeTelemetry[key];
   }

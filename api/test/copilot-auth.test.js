@@ -349,3 +349,101 @@ test('a failed auth observation cannot abort work-order and queue settlement', a
   assert.match(JSON.stringify(warning.mock.calls.map(({ arguments: args }) => args)), /COPILOT_AUTH_OBSERVATION_FAILED/);
   assert.doesNotMatch(JSON.stringify(warning.mock.calls.map(({ arguments: args }) => args)), /private storage diagnostic/);
 });
+
+test('Copilot account inventory, host default, session override, and reply provenance copilotAccount work end to end', async (t) => {
+  const { store } = setup(t);
+  const { handleListHosts, handleAdminUpdateAgent } = require('../src/functions/hosts');
+  const { handleUpdateSession } = require('../src/functions/sessions');
+  const { resolveEffectiveCopilotAccount } = require('../src/lib/copilotQuota');
+  const { buildMessageReasoningMeta } = require('../src/lib/superMasterReasoning');
+
+  await store.saveAgentNode({
+    agentId: 'pc', displayName: 'Home Copilot', adapterType: 'copilot-cli', allowedMembers: ['*'],
+  });
+  await handleHostHeartbeat(hostReq({
+    adapterType: 'copilot-cli',
+    copilotAccounts: {
+      activeAccount: 'cloga',
+      accounts: [
+        { login: 'lochen_microsoft', host: 'https://github.com' },
+        { login: 'cloga', host: 'https://github.com' },
+        { login: 'bad/user', host: 'http://evil' },
+      ],
+    },
+    copilotQuota: {
+      fetchedAt: new Date().toISOString(),
+      account: 'cloga',
+      quotaSnapshots: { premium_interactions: { remainingPercentage: 24.1, usedRequests: 759000, entitlementRequests: 1000000 } },
+    },
+  }));
+
+  // Owner sees sanitized copilotAccounts & quota.account; non-owner does not.
+  const ownerHosts = await handleListHosts(memberReq({}, 'owner'));
+  const pcOwner = ownerHosts.jsonBody.hosts.find((h) => h.hostId === 'pc');
+  assert.equal(pcOwner.copilotAccounts.activeAccount, 'cloga');
+  assert.deepEqual(pcOwner.copilotAccounts.accounts.map((a) => a.login), ['lochen_microsoft', 'cloga']);
+  assert.equal(pcOwner.copilotQuota.account, 'cloga');
+
+  const guestHosts = await handleListHosts(memberReq({}, 'family'));
+  const pcGuest = guestHosts.jsonBody.hosts.find((h) => h.hostId === 'pc');
+  assert.equal(pcGuest.copilotAccounts, undefined);
+  assert.equal(pcGuest.defaultCopilotAccount, undefined);
+
+  // Host default account switch via PATCH /api/agents/manage/:id
+  const updHost = await handleAdminUpdateAgent(memberReq({ defaultCopilotAccount: '@lochen_microsoft' }, 'owner', { agentId: 'pc' }));
+  assert.equal(updHost.status, 200);
+  assert.equal((await store.getAgentNode('pc')).defaultCopilotAccount, 'lochen_microsoft');
+
+  // Session-level override via PATCH /api/sessions/:id (owner only)
+  await store.createSession({ sessionId: 'sess-acct', hostId: 'pc', memberId: 'owner', agentType: 'copilot' });
+  const nodeMap = new Map([['pc', await store.getAgentNode('pc')]]);
+  const hostMap = new Map([['pc', await store.getHost('pc')]]);
+  assert.equal(resolveEffectiveCopilotAccount(await store.getSession('sess-acct'), nodeMap, hostMap), 'lochen_microsoft');
+
+  const denied = await handleUpdateSession(memberReq({ copilotAccount: 'cloga' }, 'family', { sessionId: 'sess-acct' }));
+  assert.equal(denied.status, 403);
+
+  const badHost = await handleAdminUpdateAgent(memberReq({ defaultCopilotAccount: '..' }, 'owner', { agentId: 'pc' }));
+  assert.equal(badHost.status, 400);
+
+  const badAcct = await handleUpdateSession(memberReq({ copilotAccount: '..' }, 'owner', { sessionId: 'sess-acct' }));
+  assert.equal(badAcct.status, 400);
+
+  await store.createSession({ sessionId: 'room-acct', kind: 'room', memberId: 'owner', participants: ['pc'] });
+  const roomReject = await handleUpdateSession(memberReq({ copilotAccount: 'cloga' }, 'owner', { sessionId: 'room-acct' }));
+  assert.equal(roomReject.status, 400);
+
+  const setSess = await handleUpdateSession(memberReq({ copilotAccount: 'cloga' }, 'owner', { sessionId: 'sess-acct' }));
+  assert.equal(setSess.status, 200);
+  assert.equal(resolveEffectiveCopilotAccount(await store.getSession('sess-acct'), nodeMap, hostMap), 'cloga');
+
+  // Non-owner members must not see session.copilotAccount or reasoningMeta.copilotAccount in list/messages APIs
+  const { handleListMessages } = require('../src/functions/sessions');
+  await store.createSession({ sessionId: 'sess-family', hostId: 'pc', memberId: 'family', agentType: 'copilot' });
+  await store.updateSession('sess-family', { copilotAccount: 'lochen_microsoft' });
+  await handleAppendMessage(hostReq({
+    turnId: 't_priv', role: 'assistant', status: 'completed', content: 'hi',
+    turnTelemetry: { configuredModel: 'gpt-5', copilotAccount: 'lochen_microsoft' },
+  }, 'pc', { sessionId: 'sess-family' }), { store });
+  const famMsgs = await handleListMessages(memberReq({}, 'family', { sessionId: 'sess-family' }));
+  assert.equal(famMsgs.status, 200);
+  assert.equal(famMsgs.jsonBody.session.copilotAccount, undefined);
+  assert.equal(famMsgs.jsonBody.messages.find((m) => m.turnId === 't_priv')?.reasoningMeta?.copilotAccount, undefined);
+
+  const clearSess = await handleUpdateSession(memberReq({ copilotAccount: '' }, 'owner', { sessionId: 'sess-acct' }));
+  assert.equal(clearSess.status, 200);
+  assert.equal(resolveEffectiveCopilotAccount(await store.getSession('sess-acct'), nodeMap, hostMap), 'lochen_microsoft');
+
+  // Reply provenance reasoningMeta preserves sanitized copilotAccount and rejects '..'
+  const meta = buildMessageReasoningMeta({
+    turnTelemetry: { configuredModel: 'gpt-5', copilotAccount: '@lochen_microsoft' },
+    replyNodeAlias: 'Home Copilot',
+  });
+  assert.equal(meta.copilotAccount, 'lochen_microsoft');
+  const badMeta = buildMessageReasoningMeta({
+    turnTelemetry: { configuredModel: 'gpt-5', copilotAccount: '..' },
+    replyNodeAlias: 'Home Copilot',
+  });
+  assert.equal(badMeta.copilotAccount, undefined);
+});
+

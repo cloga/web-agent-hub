@@ -7,6 +7,7 @@ const INCLUDE_FILES = [
   'api/src/lib/adoGit.cjs',
   'adapters/copilot-worker/package.json',
   'adapters/copilot-worker/src/index.mjs',
+  'adapters/copilot-worker/src/copilotAccounts.mjs',
   'adapters/copilot-worker/src/copilotDeviceAuth.mjs',
   'adapters/copilot-worker/src/copilotQuota.mjs',
   'adapters/copilot-worker/src/mcp.mjs',

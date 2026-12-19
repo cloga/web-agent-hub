@@ -299,7 +299,7 @@ async function handleListSessions(request, context) {
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
-    jsonBody: { sessions, memberId: member.memberId, favorites: favoriteRecord
+    jsonBody: { sessions: require('../lib/copilotQuota').redactCopilotAccountForMember(member, { sessions }).sessions, memberId: member.memberId, favorites: favoriteRecord
       ? projectFavorites(member, favoriteRecord, favoriteRecord.refs.length
         ? createFavoriteResolver(member, allSessions, { hostMap, nodeMap }, nowMs) : () => null)
       : null },
@@ -771,6 +771,11 @@ async function handleUpdateSession(request) {
   if (session.isSuperMaster && typeof body.preferredModel === 'string') {
     patch.preferredModel = String(body.preferredModel).trim().slice(0, 100);
   }
+  if (Object.hasOwn(body, 'copilotAccount')) {
+    const acctRes = require('../lib/copilotQuota').parseSessionCopilotAccountPatch(body, member.role, session.kind);
+    if (acctRes?.error) return { status: acctRes.status, jsonBody: { error: acctRes.error } };
+    if (acctRes) patch.copilotAccount = acctRes.copilotAccount;
+  }
   if (session.kind === 'room') {
     const rawConfigsForAcl = body.participantConfigs !== undefined ? body.participantConfigs : (session.participantConfigs || {});
     if (Array.isArray(body.participants)) {
@@ -865,7 +870,7 @@ async function handleUpdateSession(request) {
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
-    jsonBody: { session: sessionOut },
+    jsonBody: { session: require('../lib/copilotQuota').redactCopilotAccountForMember(member, { session: sessionOut }).session },
   };
 }
 
@@ -992,15 +997,19 @@ async function handleListMessages(request) {
     }
     responseSession = { ...responseSession, ...computeRoomBusyMeta(responseSession, completedTurnIds, hostMap) };
   }
+  const redacted = require('../lib/copilotQuota').redactCopilotAccountForMember(member, {
+    session: {
+      ...(member ? withSuperMasterEffectiveModel(responseSession, hostMap?.get(responseSession.hostId)) : responseSession),
+      ...require('../lib/sessionQueue').queueSnapshot(responseSession),
+    },
+    messages,
+  });
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
-      session: {
-        ...(member ? withSuperMasterEffectiveModel(responseSession, hostMap?.get(responseSession.hostId)) : responseSession),
-        ...require('../lib/sessionQueue').queueSnapshot(responseSession),
-      },
-      ...(page || {}), messages, syncRequested, liveSyncRequested,
+      session: redacted.session,
+      ...(page || {}), messages: redacted.messages, syncRequested, liveSyncRequested,
     },
   };
 }
@@ -2874,6 +2883,7 @@ async function submitDirectTurn({
   const superMasterSteerParentTurnId = options.superMasterSteerParentTurnId;
   const recordDelivery = (preparationOwner) => recordSuperMasterDelivery(store, session, userMessage, turnId, deliveryMode,
     { reasoning: superMasterReasoningRouting, superMasterSteerParentTurnId, preparationOwner, handoverPhase });
+  const effectiveCopilotAccount = require('../lib/copilotQuota').resolveEffectiveCopilotAccount(session, nodeMap, hostMap);
   const envelope = buildEnvelope(
     EVENT_TYPES.TURN_START,
     {
@@ -2883,6 +2893,7 @@ async function submitDirectTurn({
       attachments,
       model: model.effectiveModel || undefined,
       ...(model.useHostDefaultModel ? { useHostDefaultModel: true } : {}),
+      ...(effectiveCopilotAccount ? { copilotAccount: effectiveCopilotAccount } : {}),
       executionMode: effectiveExecutionMode,
       deliveryMode,
       ...(!isSuperMasterTurn && !session.workOrderId && !session.hidden && (!session.sessionRole || isProjectLeadTurn)
