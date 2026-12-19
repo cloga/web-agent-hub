@@ -304,6 +304,74 @@ test('Chief patrol preserves legacy cooldown and backs off stable findings until
   assert.equal(submit.mock.callCount(), 7);
 });
 
+test('Chief restores the previous backoff on rejection without overwriting another source', async (t) => {
+  const { store } = await seedHealthyFactory();
+  const key = `!throughput-wake:${sha256Hex('owner')}`;
+  const source = 'factory_metamonitor';
+  const hour = 60 * MINUTE_MS;
+  const wake = async (nowMs, submit) => {
+    await store.upsertHost({ hostId: 'h1', adapterType: 'dsh', lastSeenAt: new Date(nowMs).toISOString() });
+    return wakeSuperMasterOnStall({
+      store, source, member: MEMBERS[0], nowMs, submit,
+      findings: [{ kind: 'critical_factory_health', plane: 'cadence', state: 'failed' }],
+    });
+  };
+  const accepted = async () => ({ status: 202, jsonBody: { turnId: 'wake' } });
+  await wake(BASE_MS, accepted);
+  await wake(BASE_MS + 4 * hour, accepted);
+  const previous = (await store.getProtocolProbe(key)).value[source];
+  const due = BASE_MS + 16 * hour;
+  const legacyDeadline = due + hour;
+  await assert.rejects(() => wake(due, async () => {
+    const current = await store.getProtocolProbe(key);
+    await store.saveProtocolProbe(key, current.etag, { ...current.value, pr_governance: legacyDeadline });
+    return { status: 409, jsonBody: { error: 'Queue busy' } };
+  }), /not accepted/);
+  assert.deepEqual((await store.getProtocolProbe(key)).value, { [source]: previous, pr_governance: legacyDeadline });
+  assert.equal((await wake(due, async () => ({ status: 202, jsonBody: { queued: true } }))).reason, 'enqueued');
+  assert.equal((await wake(due + 1, accepted)).reason, 'unchanged_cooldown');
+
+  const uncertain = due + 24 * hour;
+  await assert.rejects(() => wake(uncertain, async () => { throw new Error('test: enqueue reply lost'); }), /reply lost/);
+  assert.equal((await wake(uncertain + 1, accepted)).reason, 'unchanged_cooldown');
+
+  const replaced = { ...previous, lastWakeAtMs: uncertain + 24 * hour, reservationId: 'new-owner' };
+  await assert.rejects(() => wake(replaced.lastWakeAtMs, async () => {
+    const current = await store.getProtocolProbe(key);
+    await store.saveProtocolProbe(key, current.etag, { ...current.value, [source]: replaced });
+    return { status: 403, jsonBody: { error: 'Not authorized' } };
+  }), /not accepted/);
+  assert.deepEqual((await store.getProtocolProbe(key)).value[source], replaced);
+});
+
+test('Chief restarts backoff for a different platform cause on the same failed plane', async (t) => {
+  const { runFactoryMetamonitorTick } = require('../src/lib/factoryMetamonitorTick');
+  const { store } = await seedHealthyFactory();
+  t.mock.timers.enable({ apis: ['Date'], now: BASE_MS });
+  await store.saveProtocolProbe('!factory-metamonitor:control', undefined, {
+    pausedPlanes: CONTROL_PLANES.filter((plane) => plane !== 'verification'),
+  });
+  const submit = t.mock.fn(async () => ({ status: 202, jsonBody: { turnId: 'wake' } }));
+  const wake = t.mock.method(require('../src/lib/superMasterThroughputWake'), 'wakeSuperMasterOnStall',
+    (args) => wakeSuperMasterOnStall({ ...args, submit }));
+  const observe = async (minutes, signalKey) => {
+    const nowMs = BASE_MS + minutes * MINUTE_MS;
+    t.mock.timers.setTime(nowMs);
+    await store.upsertHost({ hostId: 'h1', adapterType: 'dsh', lastSeenAt: new Date(nowMs).toISOString() });
+    await store.recordAnomaly({ category: 'api_5xx', source: 'verification_runtime', severity: 'critical', signalKey });
+    const report = await runFactoryMetamonitorTick({ store, env: ENV, nowMs });
+    assert.equal(report.planes.verification.state, 'failed');
+  };
+  await observe(0, 'verifier_capacity_lost');
+  await observe(5, 'verifier_capacity_lost');
+  assert.equal((await wake.mock.calls.at(-1).result).reason, 'enqueued');
+  await observe(65, 'verifier_capacity_lost');
+  assert.equal((await wake.mock.calls.at(-1).result).reason, 'unchanged_cooldown');
+  await observe(85, 'verifier_result_store_failed');
+  assert.equal((await wake.mock.calls.at(-1).result).reason, 'enqueued');
+  assert.equal(submit.mock.callCount(), 2);
+});
+
 test('factory delegates each project-only P0 and does not escalate archived or inactive Projects', async (t) => {
   const { runFactoryMetamonitorTick } = require('../src/lib/factoryMetamonitorTick');
   const { store } = await seedHealthyFactory();
@@ -357,6 +425,32 @@ test('factory delegates each project-only P0 and does not escalate archived or i
     assert.deepEqual(findings.map(({ plane }) => plane).sort(), ['schedulerFollowup', 'verification']);
     assert.ok(findings.every(({ projectId }) => projectId === project.projectId));
   }
+
+  const alphaVerification = async (at) => {
+    await store.claimRoomBatchSweep(at, at + MINUTE_MS);
+    await store.finishRoomBatchSweep(at + MINUTE_MS, at, null);
+    await runFactoryMetamonitorTick({ store, env: ENV, nowMs: at });
+    return wakes.mock.calls.findLast(({ arguments: [args] }) => args.project.projectId === 'proj_alpha')
+      .arguments[0].findings.filter(({ plane }) => plane === 'verification').map(({ workOrderId }) => workOrderId).sort();
+  };
+  await store.mutateWorkOrder('lead-last', 'verify', () => ({ patch: { verificationStatus: 'verified' } }));
+  const baselineAt = nowMs + 5 * MINUTE_MS;
+  assert.deepEqual(await alphaVerification(baselineAt), ['verify']);
+  await seedWorkOrder(store, 'lead-alpha', {
+    workOrderId: 'verify-extra', status: 'completed', verificationStatus: 'pending_verification',
+    createdAt: new Date(BASE_MS - 120 * MINUTE_MS).toISOString(),
+    completedAt: new Date(BASE_MS - 60 * MINUTE_MS).toISOString(), projectId: 'proj_alpha',
+    createdBy: { memberId: 'owner' }, configSnapshot: { projectRepo: { repo: 'org/alpha' } },
+  });
+  const changedAt = baselineAt + 60 * MINUTE_MS;
+  assert.deepEqual(await alphaVerification(changedAt), ['verify', 'verify-extra']);
+  const activeSamples = async () => (await store.getProtocolProbe(METAMONITOR_STATE_KEY)).value.alerts.active
+    .find(({ plane }) => plane === 'verification').causes;
+  assert.equal((await activeSamples()).length, 8);
+  assert.ok(!(await activeSamples()).some(({ workOrderId }) => workOrderId === 'verify-extra'));
+  await store.mutateWorkOrder('lead-south', 'verify', () => ({ patch: { verificationStatus: 'verified' } }));
+  assert.deepEqual(await alphaVerification(changedAt + 5 * MINUTE_MS), ['verify', 'verify-extra']);
+  assert.equal((await activeSamples()).length, 8);
 });
 
 test('factory delegates mixed evidence to its Project and Chief, and unscoped fleet/cadence only to Chief', async (t) => {

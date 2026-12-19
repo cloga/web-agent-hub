@@ -20,7 +20,7 @@ const { promoteQueuedBlockedWorkOrder, wakeTriage, triggerSuperMasterWorkOrderVe
 Module._load = load;
 
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
-const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
+const { buildSessionCookie, sha256Hex, signSessionToken } = require('../src/lib/auth');
 const { applyProjectInput, buildProjectContextBlock, buildProjectOverview } = require('../src/lib/projects');
 const { recordSuperMasterDelivery, withSuperMasterLease } = require('../src/lib/superMasterSessions');
 const { matchWorkspaceForRepo, normalizeGitRepoSpec } = require('../src/lib/groupChat');
@@ -722,8 +722,12 @@ for (const scenario of ['transport_veto', 'ambiguous_dispatch_error', 'lost_befo
     await store.upsertHost({ ...host, controlPlane: { scopedTools: true } });
     const deny = () => store.upsertHost({ ...host, controlPlane: { scopedTools: false } });
     const send = dispatch.dispatchTurnStartReliably;
+    const nowMs = Date.now();
+    const key = `!project-patrol-wake:${sha256Hex(`owner/${projectId}`)}:pr_governance`;
+    const legacy = { nextWakeAtMs: nowMs };
+    await store.saveProtocolProbe(key, undefined, legacy);
     let delivery;
-    t.mock.method(dispatch, 'dispatchTurnStartReliably', (s, hostId, envelope, opts) => send(s, hostId, envelope, {
+    const dispatchMock = t.mock.method(dispatch, 'dispatchTurnStartReliably', (s, hostId, envelope, opts) => send(s, hostId, envelope, {
       ...opts,
       beforeSend: async () => {
         delivery = await store.getPendingTurn(hostId, envelope.turnId);
@@ -737,8 +741,9 @@ for (const scenario of ['transport_veto', 'ambiguous_dispatch_error', 'lost_befo
         return registered;
       },
     }));
-    const result = await wakeProjectLeadOnPatrol({ store, member, project, source: 'pr_governance',
+    const wake = () => wakeProjectLeadOnPatrol({ store, member, project, nowMs, source: 'pr_governance',
       findings: [{ kind: 'stalled_pr', repo: 'acme/platform', prNumber: 42 }] });
+    const result = await wake();
     assert.ok(delivery);
     const { turnId } = delivery;
     const assertActive = async (active) => {
@@ -781,6 +786,14 @@ for (const scenario of ['transport_veto', 'ambiguous_dispatch_error', 'lost_befo
     }
     assert.equal(await store.getPendingTurn('dsh', turnId), null);
     await assertActive(false);
+    if (result.reason === 'dispatch_deferred') {
+      assert.deepEqual((await store.getProtocolProbe(key)).value, legacy);
+      await store.upsertHost({ ...host, controlPlane: { scopedTools: true } });
+      dispatchMock.mock.restore();
+      assert.equal((await wake()).reason, 'enqueued');
+    } else if (result.reason === 'wake_failed') {
+      assert.equal((await wake()).reason, 'unchanged_cooldown');
+    }
   });
 }
 

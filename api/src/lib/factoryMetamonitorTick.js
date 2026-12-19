@@ -2,7 +2,7 @@
 
 const { randomUUID } = require('node:crypto');
 const { loadMembers } = require('./auth');
-const { FLEET_HEALTH_REPORT, runFactoryMetamonitor } = require('./factoryMetamonitor');
+const { FLEET_HEALTH_REPORT, PATROL_EVIDENCE, runFactoryMetamonitor } = require('./factoryMetamonitor');
 const { persistFleetObservations, remediateFleetDefects } = require('./fleetHealth');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const throughputWake = require('./superMasterThroughputWake');
@@ -58,13 +58,13 @@ async function runFactoryMetamonitorTick({
     for (const alert of result.alerts) {
       if (alert.severity !== 'P0' || alert.status !== 'open' || alert.occurrences <= 1
         || !(nowMs - Date.parse(alert.firstSeenAt) >= FACTORY_HEARTBEAT_INTERVAL_MS)) continue;
-      const { plane, state, causes, hasGlobalCause } = alert;
-      if (!causes?.length || hasGlobalCause === true) {
-        findings.push({ kind: 'critical_factory_health', plane, state });
+      const { plane, state } = alert;
+      const { projectCauses = [], globalCauses = [] } = result.planes[plane][PATROL_EVIDENCE] || {};
+      for (const causeId of globalCauses) {
+        findings.push({ kind: 'critical_factory_health', plane, state, causeId });
       }
-      for (const cause of causes || []) {
+      for (const cause of projectCauses) {
         const { projectId } = cause;
-        if (!projectId) continue;
         if (!byProject.has(projectId)) byProject.set(projectId, []);
         byProject.get(projectId).push({ ...cause, plane, state });
       }

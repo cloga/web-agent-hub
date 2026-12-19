@@ -2,7 +2,7 @@
 
 const { canMemberAccessSession, sha256Hex } = require('./auth');
 const { HOST_ONLINE_TTL_MS, isHostExecutionHealthy } = require('./hostCapacity');
-const { patrolWakeCooldown } = require('./patrolWakeCooldown');
+const { patrolWakeCooldown, releasePatrolWakeCooldown } = require('./patrolWakeCooldown');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const { isInteractiveSuperMasterSession, shouldDeferBackgroundWake } = require('./superMaster');
 const { withSuperMasterLease } = require('./superMasterSessions');
@@ -45,8 +45,9 @@ async function wakeSuperMasterOnStall({
       || [host, host.capabilities, host.controlPlane].some((entry) => entry?.readonlyCapable === false)
       || !canMemberAccessSession(member, session, node)) return { reason: 'readonly_host_unavailable' };
     // Reserve before queuing: an ambiguous response may follow durable acceptance.
+    const reservationId = session.superMasterLease.token;
     const reserved = await store.saveProtocolProbe(key, slot?.etag, {
-      ...slot?.value, [source]: cooldown.reservation,
+      ...slot?.value, [source]: { ...cooldown.reservation, reservationId },
     });
     if (!reserved) return { reason: 'reservation_contended' };
     const response = await submit(store, session.sessionId, member, {
@@ -58,10 +59,15 @@ async function wakeSuperMasterOnStall({
       superMasterLeaseToken: session.superMasterLease.token,
       ...(factoryWake ? { superMasterOrchestrateOnly: true } : {}),
     });
-    if (response?.status !== 202 || !response.jsonBody?.turnId) {
-      throw new Error(`Throughput wake was not accepted (${Number(response?.status) || 'unknown status'}).`);
+    const status = response?.status;
+    if (status === 202 && (response.jsonBody?.turnId || response.jsonBody?.queued === true)) {
+      return { reason: 'enqueued' };
     }
-    return { reason: 'enqueued' };
+    if (Number.isInteger(status) && status >= 400 && status < 500) {
+      await releasePatrolWakeCooldown(store, key, reservationId, slot?.value?.[source], source);
+      throw new Error(`Throughput wake was not accepted (${status}).`);
+    }
+    throw new Error(`Throughput wake acceptance is uncertain (${Number.isInteger(status) ? status : 'unknown status'}).`);
   });
   return result?.reason ? result : { reason: 'owner_busy' };
 }
