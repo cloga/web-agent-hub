@@ -15,6 +15,7 @@ const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
 const { normalizeHostCapacity, normalizeStoredHostTelemetry, fleetHeartbeatEvidence } = require('./hostCapacity');
 const { nextCopilotAuth } = require('./hostCopilotAuth');
+const { nextAskWorkspaceBindings } = require('./askWorkspaceBindings');
 const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
 const { compareMessages } = require('./messageTableIndex');
@@ -211,18 +212,19 @@ class MemoryStore {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
     const existing = this.hosts.get(host.hostId) || {};
+    const { askWorkspaceBindings: previousBindings, ...previous } = existing;
     const adapterType = host.adapterType || existing.adapterType;
     const auth = adapterType === 'copilot-cli' ? nextCopilotAuth(existing, host.copilotAuthStatus, authObservedAtMs) : null;
     if (authOnly) {
       if (!auth || !existing.hostId) return null;
-      const record = { ...existing, ...auth };
-      this.hosts.set(host.hostId, record);
+      const record = { ...previous, ...auth };
+      this.hosts.set(host.hostId, { ...record, askWorkspaceBindings: previousBindings });
       return record;
     }
     const askRuntimeFenceAt = nextAskRuntimeFence(host, existing, nowMs);
     if (askRuntimeFenceAt === null) return null;
     const { cordoned, cordonedAt, cordonedReason, ...merged } = {
-      ...existing,
+      ...previous,
       ...host,
       copilotAuthStatus: adapterType === 'copilot-cli' ? existing.copilotAuthStatus : undefined,
       copilotAuthObservedAt: adapterType === 'copilot-cli' ? existing.copilotAuthObservedAt : undefined,
@@ -249,13 +251,20 @@ class MemoryStore {
     };
     updateHostLag(merged, existing, isUpdateAvailable);
     const record = { ...fitHostRecordToBudget(omitLegacyHostLimits(merged)), ...readHostCordon(existing) };
-    this.hosts.set(host.hostId, record);
-    onCommitted?.(existing.hostId ? existing : null);
+    const askWorkspaceBindings = nextAskWorkspaceBindings(host.workspaceTree, existing);
+    this.hosts.set(host.hostId, { ...record, askWorkspaceBindings });
+    onCommitted?.(existing.hostId ? previous : null);
     return record;
   }
 
-  async getHost(hostId) {
-    return this.hosts.get(sanitizeId(hostId)) || null;
+  _readHostRecord(host, includeAskWorkspaceBindings) {
+    if (!host) return null;
+    const { askWorkspaceBindings, ...record } = host;
+    return includeAskWorkspaceBindings && askWorkspaceBindings ? { ...record, askWorkspaceBindings } : record;
+  }
+
+  async getHost(hostId, { includeAskWorkspaceBindings = false } = {}) {
+    return this._readHostRecord(this.hosts.get(sanitizeId(hostId)), includeAskWorkspaceBindings);
   }
 
   async setHostCordon(hostId, cordoned, reason, { nowMs = Date.now(), onCommitted } = {}) {
@@ -268,8 +277,8 @@ class MemoryStore {
     return state;
   }
 
-  async listHosts() {
-    return Array.from(this.hosts.values());
+  async listHosts({ includeAskWorkspaceBindings = false } = {}) {
+    return Array.from(this.hosts.values(), (host) => this._readHostRecord(host, includeAskWorkspaceBindings));
   }
 
   async deleteHost(hostId) {
