@@ -608,13 +608,15 @@ function serializeSuperMasterRunEntity(record) {
   }
   throw new Error('Super Master run exceeds storage budget.');
 }
-const MAX_WORK_ORDER_PAYLOAD_CHARS = 28000;
+const MAX_WORK_ORDER_PAYLOAD_CHARS = 256000;
 
 function fitWorkOrderRecordToBudget(record, maxChars = MAX_WORK_ORDER_PAYLOAD_CHARS) {
   if (!record || JSON.stringify(record).length <= maxChars) return record;
-  // handoverSnapshot is already hard-capped at 4,096 UTF-8 bytes and preserved atomically.
+  // Authoritative task instructions (prompt, appends[].content, acceptanceCriteria) and
+  // handoverSnapshot (hard-capped at 4,096 UTF-8 bytes) are never truncated; oversized
+  // records spill cleanly to Table chunks / Blob via _packWorkOrderPayload.
   const next = JSON.parse(JSON.stringify(record));
-  const trimFields = (roleLimit, previewLimit, promptLimit) => {
+  const trimFields = (roleLimit, previewLimit) => {
     if (next.configSnapshot && next.configSnapshot.nodes && typeof next.configSnapshot.nodes === 'object') {
       for (const snap of Object.values(next.configSnapshot.nodes)) {
         if (snap && typeof snap.rolePrompt === 'string' && snap.rolePrompt.length > roleLimit) {
@@ -627,19 +629,29 @@ function fitWorkOrderRecordToBudget(record, maxChars = MAX_WORK_ORDER_PAYLOAD_CH
         if (n && typeof n.resultPreview === 'string' && n.resultPreview.length > previewLimit) {
           n.resultPreview = `${n.resultPreview.slice(0, previewLimit)}…`;
         }
+        if (n && typeof n.latestAppendPreview === 'string' && n.latestAppendPreview.length > previewLimit) {
+          n.latestAppendPreview = `${n.latestAppendPreview.slice(0, previewLimit)}…`;
+        }
       }
     }
-    if (typeof next.prompt === 'string' && next.prompt.length > promptLimit) {
-      next.prompt = `${next.prompt.slice(0, promptLimit)}…`;
+    if (typeof next.resultPreview === 'string' && next.resultPreview.length > previewLimit) {
+      next.resultPreview = `${next.resultPreview.slice(0, previewLimit)}…`;
+    }
+    if (Array.isArray(next.appends)) {
+      for (const append of next.appends) {
+        if (append && typeof append.resultPreview === 'string' && append.resultPreview.length > previewLimit) {
+          append.resultPreview = `${append.resultPreview.slice(0, previewLimit)}…`;
+        }
+      }
     }
   };
-  for (const [rLim, pLim, prLim] of [
-    [1200, 1200, 4000],
-    [400, 600, 2000],
-    [120, 240, 1000],
-    [0, 120, 400],
+  for (const [rLim, pLim] of [
+    [1200, 1200],
+    [400, 600],
+    [120, 240],
+    [0, 120],
   ]) {
-    trimFields(rLim, pLim, prLim);
+    trimFields(rLim, pLim);
     if (JSON.stringify(next).length <= maxChars) return next;
   }
   return next;
