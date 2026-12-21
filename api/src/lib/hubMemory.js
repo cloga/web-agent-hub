@@ -12,6 +12,7 @@ const MAX_MEMORY_DETAIL_BYTES = 6912;
 const PIN_BYTES = 2048;
 const INDEX_LINE_BYTES = 64;
 const DAY_MS = 86400000;
+const READD_GUARD_WINDOW_MS = 14 * 86_400_000;
 const MEMORY_CATEGORIES = Object.freeze(['preference', 'decision', 'cluster_lesson', 'routing_rule']);
 const MEMORY_KINDS = Object.freeze(['preference', 'decision', 'rule', 'fact']);
 const SOURCES = ['owner_explicit', 'super_master', 'dreaming', 'project_lead'];
@@ -79,6 +80,32 @@ function normalizeScope(scope) {
 
 function memoryScope(entry) {
   return entry ? (entry.scope === undefined ? 'global' : normalizeScope(entry.scope)) : '';
+}
+
+const normalizeMemorySubject = (title) => title.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+const memoryKind = ({ memoryKind, category }) => memoryKind || ({ routing_rule: 'rule', cluster_lesson: 'decision' }[category] || category);
+const memorySubjectKey = (entry) => JSON.stringify([memoryScope(entry), memoryKind(entry), normalizeMemorySubject(entry.title)]);
+
+// Private proposal-trail rows bound the guard to one marker per subject. Clearing
+// a guard never rewrites archived memories or past proposal reviews.
+const readdGuardId = (key) => `readd_${crypto.createHash('sha256').update(key).digest('hex')}`;
+const readdGuard = (entry, nowMs) => ({
+  id: readdGuardId(memorySubjectKey(entry)), readdGuardedUntil: new Date(nowMs + READD_GUARD_WINDOW_MS).toISOString(),
+});
+const activeReaddGuards = (trail, nowMs) => new Set(trail.filter((row) => row.id.startsWith('readd_')
+  && nowMs < Date.parse(row.readdGuardedUntil)).map(({ id }) => id));
+const readdGuardError = (status = 409) => memoryError(status, 'DREAMING_READD_GUARDED', 'Dreaming cannot re-add this recently removed subject.');
+
+function deactivatedMemoryGuards(items, writes, nowMs) {
+  const markers = new Map();
+  for (const next of writes) {
+    const previous = items.find(({ id }) => id === next.id);
+    if ((!previous?.supersededBy && next.supersededBy) || (previous?.active !== false && next.active === false)) {
+      const marker = readdGuard(previous || next, nowMs);
+      markers.set(marker.id, marker);
+    }
+  }
+  return markers;
 }
 
 function isChiefMemory(entry) {
@@ -261,10 +288,27 @@ function checkMemoryWriteLimits(items, writes, scope, projectScopes, nowMs) {
   enforceProjectionLimits(before, after, scope, projectScopes);
 }
 
-async function saveHubMemory(store, memberId, input, options = {}) {
+async function saveHubMemory(store, memberId, input, { nowMs = Date.now(), ...options } = {}) {
   validateInput(input);
   const projectScopes = (await store.listProjects(memberId)).filter((project) => !project.archived).map(projectRepoScopes);
-  return store.mutateSuperMasterMemory(memberId, (items) => buildMemoryWrite(items, input, { ...options, projectScopes }));
+  return store.mutateHubMemoryProposals(memberId, undefined, (items, trail) => {
+    const writes = buildMemoryWrite(items, input, { ...options, projectScopes, nowMs });
+    const [next] = writes;
+    const markers = deactivatedMemoryGuards(items, writes, nowMs);
+    const key = memorySubjectKey(next);
+    const id = readdGuardId(key);
+    const active = memoryStatus(next, nowMs) === 'active';
+    if (input.source === 'dreaming') {
+      if (active && activeReaddGuards(trail, nowMs).has(id)) {
+        const previous = items.find((item) => item.id === next.id);
+        if (memoryStatus(previous, nowMs) !== 'active' || memorySubjectKey(previous) !== key) throw readdGuardError(400);
+      }
+    } else if (active || (input.active !== false && !markers.has(id))) {
+      if (trail.some((row) => row.id === id && row.readdGuardedUntil)) markers.set(id, { id, readdGuardedUntil: null });
+      else markers.delete(id);
+    }
+    return { items: writes, proposals: [...markers.values()], result: next };
+  });
 }
 
 function sortHubMemory(entries) {
@@ -390,6 +434,8 @@ module.exports = {
   hasSensitiveMemoryContent: (value) => SENSITIVE.test(value),
   chiefScope, isChiefMemory, memoryScope, normalizeScope, projectRepoScopes, saveHubMemory, sortHubMemory,
   buildMemoryWrite, checkMemoryWriteLimits, memoryVersion, reviseMemory, validateInput,
+  READD_GUARD_WINDOW_MS, normalizeMemorySubject, memoryKind, memorySubjectKey,
+  readdGuardId, readdGuard, activeReaddGuards, readdGuardError, deactivatedMemoryGuards,
   memoryStatus, eligibleMemory, memoryError, projectMemory, formatMemoryDetail, pruneMemoryTurns,
   saveSuperMasterMemory: saveHubMemory, sortSuperMasterMemory: sortHubMemory,
   formatSuperMasterMemoryBlock, loadSuperMasterMemoryBlock,

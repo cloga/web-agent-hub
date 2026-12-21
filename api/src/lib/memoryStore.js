@@ -912,8 +912,9 @@ class MemoryStore {
       const revision = this.hubMemoryGuards.get(partition);
       const items = this.superMasterMemory.get(partition) || [];
       const queue = proposals ? this.hubMemoryProposals.get(partition) || [] : [];
-      const next = proposals ? await mutator(structuredClone(items), structuredClone(queue),
+      const mutation = proposals ? mutator(structuredClone(items), structuredClone(queue),
         structuredClone(this.hubMemoryProposalReceipts.get(receiptKey))) : mutator(structuredClone(items));
+      const next = typeof mutation?.then === 'function' ? await mutation : mutation;
       if (this.hubMemoryGuards.get(partition) !== revision) continue;
       merge(this.superMasterMemory, items, next.items);
       merge(this.hubMemoryProposals, queue, next.proposals);

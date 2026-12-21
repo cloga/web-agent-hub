@@ -500,6 +500,7 @@ test('Dreaming updates in place and archive undo restores the reviewed row witho
   const [archive] = (await f.list()).proposals;
   const applied = await f.review(archive, 'apply');
   assert.equal((await f.first.getHubMemory('owner', original.id)).active, false);
+  assert.equal((await f.queue([f.candidate()])).suppressed, 1);
   await f.review(applied, 'undo');
   const restored = await f.first.getHubMemory('owner', original.id);
   assert.equal(restored.active, true);
@@ -508,6 +509,69 @@ test('Dreaming updates in place and archive undo restores the reviewed row witho
 });
 
 for (const azure of [false, true]) {
+  test(`${azure ? 'Azure' : 'Memory'} archives without resurrection, including stale pending adds, until the 14-day boundary`, async () => {
+    const f = await dreamingFixture(azure);
+    const { draft } = f.candidate();
+    const renamed = f.candidate({ draft: { ...draft, title: ' ＶERIFICATION   Standard ' } });
+    await f.queue([renamed]);
+    const [early] = (await f.list()).proposals;
+    const original = await saveSuperMasterMemory(f.first, 'owner', draft, { nowMs: f.now });
+    await saveSuperMasterMemory(f.second, 'owner', { active: false }, { memoryId: original.id, nowMs: f.now + 1 });
+    const until = f.now + 1 + 14 * dreamDay;
+    await assert.rejects(f.review(early, 'apply', until - 1), { code: 'DREAMING_READD_GUARDED' });
+    const run = f.nextRun();
+    const blocked = await f.queue([renamed], { run, at: until - 1, store: f.second });
+    assert.equal(blocked.suppressed, 1);
+    assert.equal(blocked.queued, 0);
+    assert.equal(blocked.rejected, 0);
+    assert.deepEqual(await f.queue([renamed], { run, at: until }), blocked, 'replay retains the original receipt');
+    assert.equal((await f.queue([renamed], { at: until })).queued, 1);
+    assert.deepEqual((await f.first.listSuperMasterMemory('owner')).map(({ id, active }) => ({ id, active })),
+      [{ id: original.id, active: false }]);
+  });
+
+  test(`${azure ? 'Azure' : 'Memory'} ignores and undoes by subject; active manual writes clear only the matching guard`, async () => {
+    const f = await dreamingFixture(azure);
+    const { draft } = f.candidate();
+    const otherKind = f.candidate({ draft: { ...draft, memoryKind: 'fact' } });
+    await f.queue([f.candidate(), otherKind]);
+    const [ignored, added] = (await f.list()).proposals;
+    await f.review(ignored, 'ignore');
+    const applied = await f.review(added, 'apply');
+    await f.review(applied, 'undo', f.now + 1, f.second);
+    const [archived] = await f.first.listSuperMasterMemory('owner');
+    assert.equal(archived.active, false);
+    assert.equal((await f.queue([f.candidate(), otherKind], { at: f.now + 2 })).suppressed, 2);
+    await saveSuperMasterMemory(f.first, 'owner', { ...draft, scope: 'repo:acme/other' }, { nowMs: f.now + 2 });
+    assert.equal((await f.queue([f.candidate()], { at: f.now + 2 })).suppressed, 1);
+    const manual = await saveSuperMasterMemory(f.second, 'owner', draft, { nowMs: f.now + 3 });
+    assert.equal((await f.queue([f.candidate(), otherKind], { at: f.now + 3 })).suppressed, 1);
+    assert.equal((await f.queue([f.candidate()], { at: f.now + 3 })).noOp, 1);
+    await assert.rejects(saveSuperMasterMemory(f.first, 'owner', { active: true, source: 'dreaming' },
+      { memoryId: archived.id, nowMs: f.now + 4 }), { code: 'DREAMING_READD_GUARDED' });
+    await saveSuperMasterMemory(f.first, 'owner', { active: true }, { memoryId: archived.id, nowMs: f.now + 4 });
+    assert.equal((await f.queue([otherKind], { at: f.now + 4 })).noOp, 1);
+    await saveSuperMasterMemory(f.first, 'owner', { title: 'Moved decision' }, { memoryId: manual.id, nowMs: f.now + 5 });
+    assert.equal((await f.queue([f.candidate()], { at: f.now + 5 })).queued, 1, 'a later rename does not revive cleared suppression');
+  });
+
+  test(`${azure ? 'Azure' : 'Memory'} preserves superseded history and guards reintroduction by update`, async () => {
+    const f = await dreamingFixture(azure);
+    const { draft } = f.candidate();
+    const old = await saveSuperMasterMemory(f.first, 'owner', draft, { nowMs: f.now });
+    const replacement = await saveSuperMasterMemory(f.second, 'owner',
+      { ...draft, title: 'Replacement decision', supersedes: old.id }, { nowMs: f.now + 1 });
+    assert.equal((await f.first.getHubMemory('owner', old.id)).supersededBy, replacement.id);
+    const result = await f.queue([f.candidate({ op: 'update', targetMemoryId: replacement.id })], { at: f.now + 2 });
+    assert.equal(result.suppressed, 1);
+    assert.equal(result.queued, 0);
+    assert.equal((await f.first.listSuperMasterMemory('owner')).length, 2);
+    await saveSuperMasterMemory(f.first, 'owner', { content: 'Owner-corrected historical note.' },
+      { memoryId: old.id, nowMs: f.now + 3 });
+    assert.equal((await f.queue([f.candidate()], { at: f.now + 3 })).queued, 1);
+    assert.equal((await f.first.getHubMemory('owner', old.id)).supersededBy, replacement.id);
+  });
+
   test(`${azure ? 'Azure' : 'Memory'} Dreaming queue atomically dedupes, caps pending rows at 20, and expires at 30 days`, async () => {
     const f = await dreamingFixture(azure);
     const candidates = (first, count) => Array.from({ length: count }, (_, index) => (
