@@ -12824,7 +12824,8 @@
         try {
           const result = await queueRequest(item.sessionId, 'POST', item.id, {}, 'steer');
           if (result.queued && state.activeSessionId === item.sessionId) {
-            showTurnRailPreview('Super Master', '消息保留在原队列位置，将按顺序执行。', 4000);
+            const steerSession = state.sessions.find((s) => s.sessionId === item.sessionId) || activeSession;
+            showTurnRailPreview(isProjectLead(steerSession) ? 'Project Lead' : 'Super Master', '消息保留在原队列位置，将按顺序执行。', 4000);
           }
           await refreshQueue(item.sessionId);
           if (state.activeSessionId === item.sessionId) await loadMessages(item.sessionId, { isPoll: true });
@@ -18696,7 +18697,8 @@
         if (state.activeSessionId === targetSessionId) {
           state.messages = state.messages.filter((message) => message.messageId !== optimisticId);
           renderMessages();
-          showTurnRailPreview('Super Master', '消息已加入队列，将按顺序执行。', 4000);
+          const queuedSession = state.sessions.find((s) => s.sessionId === targetSessionId) || activeForTurn;
+          showTurnRailPreview(isProjectLead(queuedSession) ? 'Project Lead' : 'Super Master', '消息已加入队列，将按顺序执行。', 4000);
         }
         return;
       }

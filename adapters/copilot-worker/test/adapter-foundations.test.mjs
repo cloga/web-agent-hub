@@ -60,6 +60,44 @@ test('Project Lead local tool policy fails closed without an explicit trusted gr
   assert.equal(isToolAllowedUnderLocalEditPolicy('powershell', chief), false);
 });
 
+test('needsSeparateProjectLeadTurn allows same-policy same-mode trusted steers and fails closed otherwise', async () => {
+  const { needsSeparateProjectLeadTurn } = await import('../../shared/policy.mjs');
+  // Non-Project-Lead sessions are unaffected.
+  assert.equal(needsSeparateProjectLeadTurn({ executionMode: 'autopilot' }, { executionMode: 'autopilot' }, true), false);
+  assert.equal(needsSeparateProjectLeadTurn({ isSuperMaster: true, executionMode: 'autopilot' }, { executionMode: 'autopilot' }, true), false);
+
+  const editRunning = { projectLeadLocalEditPolicy: 'allow_local_edit', executionMode: 'autopilot', projectLeadLocalEditOverride: '', projectLeadTrustedInteractive: true };
+  const editLead = { sessionRole: 'project_coordinator', localEditPolicy: 'allow_local_edit', executionMode: 'autopilot' };
+  const orchRunning = { projectLeadLocalEditPolicy: 'orchestrate_only', executionMode: 'readonly', projectLeadLocalEditOverride: '', projectLeadTrustedInteractive: true };
+  const orchLead = { sessionRole: 'project_coordinator', localEditPolicy: 'orchestrate_only', executionMode: 'autopilot' };
+
+  // Matching trusted Project Lead turns can steer.
+  assert.equal(needsSeparateProjectLeadTurn(editLead, editRunning, true), false);
+  assert.equal(needsSeparateProjectLeadTurn({ ...editLead, executionMode: 'hitl' }, { ...editRunning, executionMode: 'hitl' }, true), false);
+  assert.equal(needsSeparateProjectLeadTurn(orchLead, orchRunning, true), false);
+
+  // Cross-policy, cross-mode, override, untrusted, background, or spoofed turns must run separately.
+  assert.equal(needsSeparateProjectLeadTurn(orchLead, editRunning, true), true);
+  assert.equal(needsSeparateProjectLeadTurn(editLead, orchRunning, true), true);
+  assert.equal(needsSeparateProjectLeadTurn({ ...editLead, executionMode: 'hitl' }, editRunning, true), true);
+  assert.equal(needsSeparateProjectLeadTurn({ ...editLead, executionMode: 'readonly' }, editRunning, true), true);
+  assert.equal(needsSeparateProjectLeadTurn({ ...editLead, scopeKind: 'fleet_ops' }, editRunning, true), true);
+  assert.equal(needsSeparateProjectLeadTurn(editLead, editRunning, false), true);
+  assert.equal(needsSeparateProjectLeadTurn(editLead, { ...editRunning, projectLeadTrustedInteractive: false }, true), true);
+  for (const untrusted of [undefined, null, 'true', 1, false]) {
+    assert.equal(needsSeparateProjectLeadTurn(editLead, { ...editRunning, projectLeadTrustedInteractive: untrusted }, true), true);
+    assert.equal(needsSeparateProjectLeadTurn(orchLead, { ...orchRunning, projectLeadTrustedInteractive: untrusted }, true), true);
+  }
+  assert.equal(needsSeparateProjectLeadTurn(editLead, { ...editRunning, projectLeadLocalEditOverride: 'turn_once' }, true), true);
+  assert.equal(needsSeparateProjectLeadTurn({ ...editLead, localEditOverride: 'turn_once' }, editRunning, true), true);
+  assert.equal(needsSeparateProjectLeadTurn({ ...editLead, allowLocalEditOnce: true }, editRunning, true), true);
+  assert.equal(needsSeparateProjectLeadTurn({ ...editLead, allowLocalEditOnce: 'yes' }, editRunning, true), true);
+  assert.equal(needsSeparateProjectLeadTurn({ ...editLead, isSuperMaster: true }, editRunning, true), true);
+  assert.equal(needsSeparateProjectLeadTurn(editLead, { projectLeadLocalEditPolicy: 'allow_local_edit' }, true), true);
+  assert.equal(needsSeparateProjectLeadTurn(editLead, { executionMode: 'autopilot' }, true), true);
+  assert.equal(needsSeparateProjectLeadTurn({ executionMode: 'autopilot' }, editRunning, true), true);
+});
+
 test('Copilot and DSH expose memory recall on indexed Chief and Project Lead turns, never on fallback', async (t) => {
   const workspace = temporary(t);
   for (const adapterType of ['copilot-cli', 'dsh']) {
@@ -1400,4 +1438,3 @@ test('collectCopilotWorkspaceTree inspects workspaces concurrently after slicing
   assert.ok(maxActive >= 2, `expected concurrent git inspection, got maxActive=${maxActive}`);
   assert.equal(tree.some((w) => w.path === '/should-not-be-read'), false);
 });
-

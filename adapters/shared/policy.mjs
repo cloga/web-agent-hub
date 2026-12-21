@@ -111,11 +111,27 @@ export function resolveTurnLocalEditPolicy(payload, trustedInteractive) {
     ? 'allow_local_edit' : 'orchestrate_only';
 }
 
+export function applyProjectLeadActiveState(activeState, payload, localEditPolicy, executionMode, trustedInteractive) {
+  activeState.executionMode = executionMode;
+  if (payload?.sessionRole === 'project_coordinator' && !payload?.isSuperMaster) {
+    activeState.projectLeadLocalEditPolicy = localEditPolicy;
+    activeState.projectLeadLocalEditOverride = payload.localEditOverride || '';
+    activeState.projectLeadTrustedInteractive = trustedInteractive === true;
+  }
+}
+
 export function needsSeparateProjectLeadTurn(payload, running, trustedInteractive) {
-  const activePolicy = running.projectLeadLocalEditPolicy;
-  return activePolicy === 'allow_local_edit'
-    || (payload?.sessionRole === 'project_coordinator' && (activePolicy !== 'orchestrate_only'
-      || resolveTurnLocalEditPolicy(payload, trustedInteractive) !== 'orchestrate_only'));
+  const activePolicy = running?.projectLeadLocalEditPolicy;
+  const incomingIsProjectCoordinator = payload?.sessionRole === 'project_coordinator';
+  if (!activePolicy && !incomingIsProjectCoordinator) return false;
+  if (!incomingIsProjectCoordinator || payload?.isSuperMaster || trustedInteractive !== true) return true;
+  if (running?.projectLeadTrustedInteractive !== true) return true;
+  if (activePolicy !== 'orchestrate_only' && activePolicy !== 'allow_local_edit') return true;
+  if (running?.projectLeadLocalEditOverride || payload?.localEditOverride || payload?.allowLocalEditOnce) return true;
+  const nextPolicy = resolveTurnLocalEditPolicy(payload, true);
+  if (nextPolicy !== activePolicy) return true;
+  const nextMode = resolveTurnExecutionMode(payload, nextPolicy);
+  return !running?.executionMode || running.executionMode !== nextMode;
 }
 
 export function resolveTurnExecutionMode(payload, localEditPolicy) {

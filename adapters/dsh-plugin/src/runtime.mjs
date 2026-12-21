@@ -11,7 +11,7 @@ import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
 import { isAdoMcpTool, isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.122';
+export const RUNTIME_VERSION = '0.2.123';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');
@@ -472,6 +472,7 @@ function parseModelSelection(requestedModel, fallbackSelection, requestedReasoni
 export function createCordisRunner(ctx) {
   const handles = new Map(); // dshSessionId -> AgentHandle
   const activeByDshSession = new Map(); // dshSessionId -> { sessionId, turnId, member }
+  const activeSteerableTurns = new Map(); // queueKey -> { agent, canSteer }
   const registeredHubTools = new Map();
   const appliedPermissions = new Map();
   const asksLifetime = new AbortController();
@@ -790,6 +791,7 @@ export function createCordisRunner(ctx) {
       const pending = Array.from(handles.values());
       handles.clear();
       activeByDshSession.clear();
+      activeSteerableTurns.clear();
       appliedPermissions.clear();
       for (const tools of registeredHubTools.values()) {
         for (const { dispose } of tools.values()) if (typeof dispose === 'function') dispose();
@@ -854,6 +856,14 @@ export function createCordisRunner(ctx) {
     },
 
     askAttemptEvidence: true,
+    async steer(sessionId, { prompt, requireSuperMasterAutopilot = false } = {}) {
+      if (requireSuperMasterAutopilot) return false;
+      const text = String(prompt || '').trim();
+      const entry = text ? activeSteerableTurns.get(sessionId) : null;
+      if (!entry || !entry.canSteer()) return false;
+      entry.agent.steer(createUserPromptMessage(text));
+      return true;
+    },
     async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
@@ -979,6 +989,14 @@ export function createCordisRunner(ctx) {
         const ownHubNames = new Set((registeredHubTools.get(dshSessionId) || new Map()).keys());
         let ownNativeTurn;
         let nativeEnded = false;
+        let steerClosed = false;
+        const steerable = !isSuperMasterAsk && !isolatedReport ? {
+          agent,
+          canSteer: () => !signal?.aborted && !nativeEnded && !steerClosed
+            && typeof agent?.steer === 'function'
+            && (!trackPrompt || ownNativeTurn !== undefined)
+            && agent.status === 'running',
+        } : null;
         const isOwnTool = (exec) => exec.agent === agent && ownNativeTurn !== undefined && !nativeEnded;
         const denyWrap = (exec) => isOwnTool(exec)
           ? interactiveWrap?.denyTool(exec.name, ownHubNames.has(exec.name), exec.arguments)
@@ -1264,6 +1282,7 @@ export function createCordisRunner(ctx) {
             signal.throwIfAborted();
             submittedPromptId = message.id;
           }
+          if (steerable) activeSteerableTurns.set(sessionId, steerable);
           if (typeof agent.followup === 'function') {
             askLifecycle?.submitted();
             agent.followup(message);
@@ -1286,6 +1305,8 @@ export function createCordisRunner(ctx) {
               await withAbortSignal(() => agent.whenIdle(), isSuperMasterAsk ? signal : undefined);
             }
           }
+          steerClosed = true;
+          if (steerable && activeSteerableTurns.get(sessionId) === steerable) activeSteerableTurns.delete(sessionId);
           interactiveWrap?.stop();
           if (trackPrompt && !nativeEnded && !signal.aborted) removePendingPrompt();
           if (trackPrompt && turnError) throw turnError;
@@ -1317,6 +1338,8 @@ export function createCordisRunner(ctx) {
           err.externalSessionId = effectiveSessionId;
           throw err;
         } finally {
+          steerClosed = true;
+          if (steerable && activeSteerableTurns.get(sessionId) === steerable) activeSteerableTurns.delete(sessionId);
           interactiveWrap?.stop();
           if (activeByDshSession.get(effectiveSessionId) === activeTurn) activeByDshSession.delete(effectiveSessionId);
           signal.removeEventListener('abort', onAbort);

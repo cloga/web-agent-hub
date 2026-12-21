@@ -462,6 +462,8 @@ test('a queued Project Lead grant runs separately and the next Steer cannot inhe
   const { payload: grantPayload } = (await store.getPendingTurn(hostId, grantTurn)).envelope;
   assert.equal(grantPayload.deliveryMode, 'normal');
   assert.equal(grantPayload.localEditPolicy, 'allow_local_edit');
+  assert.equal(grantPayload.localEditOverride, 'turn_once');
+  assert.equal((await store.getSession(sessionId)).queueActiveTurns[grantTurn].localEditOverride, 'turn_once');
   assert.equal((await store.getMessage(sessionId, grantPayload.sourceMessageId)).localEditOverride, 'turn_once');
 
   const next = await submit({ deliveryMode: 'steer', clientItemId: 'no-grant' });
@@ -472,7 +474,164 @@ test('a queued Project Lead grant runs separately and the next Steer cannot inhe
   const { payload: nextPayload } = (await store.getPendingTurn(hostId, nextTurn)).envelope;
   assert.equal(nextPayload.deliveryMode, 'normal');
   assert.equal(nextPayload.localEditPolicy, 'orchestrate_only');
+  assert.equal(nextPayload.localEditOverride, undefined);
   assert.equal((await store.getMessage(sessionId, nextPayload.sourceMessageId)).localEditOverride, undefined);
+});
+
+test('allow_local_edit Project Lead supports direct and queued Steer while enforcing policy, mode, and override parity', async (t) => {
+  const store = await fixture(t, ownerMembers);
+  const settle = async (sessionId, hostId, turnId, steeredTurnIds = []) => {
+    await store.ackPendingTurn(hostId, turnId);
+    for (const id of steeredTurnIds) await store.ackPendingTurn(hostId, id);
+    await handleAppendMessage({ params: { sessionId }, json: async () => ({
+      role: 'assistant', content: 'Done', turnId, ...(steeredTurnIds.length ? { steeredTurnIds } : {}),
+    }) }, { authenticatedHost: { hostId }, store });
+    await drainSessionQueue(store, sessionId);
+  };
+
+  for (const hostId of ['dsh', 'copilot']) {
+    const { jsonBody: { project: { projectId } } } = await handleProjects(req('POST', 'owner', { ...input, slug: `steer-edit-${hostId}` }));
+    assert.equal((await handleProject(req('PATCH', 'owner', { leadLocalEditPolicy: 'allow_local_edit' }, projectId))).status, 200);
+    const { jsonBody: { sessionId } } = await handleProjectCoordinator(req('POST', 'owner', { hostId }, projectId));
+    const submit = (body) => handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'Work on project', ...body }), params: { sessionId } });
+
+    // 1. Direct composer Steer & queued '立即插队' succeed when parent & steer share allow_local_edit + autopilot.
+    const parent = await submit({ executionMode: 'autopilot' });
+    assert.equal(parent.status, 202);
+    const parentActive = (await store.getSession(sessionId)).queueActiveTurns[parent.jsonBody.turnId];
+    assert.equal(parentActive.localEditPolicy, 'allow_local_edit');
+    assert.equal(parentActive.executionMode, 'autopilot');
+    assert.equal(parentActive.localEditOverride, undefined);
+
+    const directSteer = await submit({ prompt: 'Direct steer', deliveryMode: 'steer', clientItemId: `direct-${hostId}` });
+    assert.equal(directSteer.status, 202);
+    assert.equal(directSteer.jsonBody.queued, undefined);
+    const directEnv = (await store.getPendingTurn(hostId, directSteer.jsonBody.turnId)).envelope;
+    assert.equal(directEnv.payload.deliveryMode, 'steer');
+    assert.equal(directEnv.payload.localEditPolicy, 'allow_local_edit');
+    assert.equal(directEnv.payload.executionMode, 'autopilot');
+    assert.equal(directEnv.payload.localEditOverride, undefined);
+    assert.deepEqual((await store.getSession(sessionId)).queueActiveTurns[directSteer.jsonBody.turnId].parentTurnIds, [parent.jsonBody.turnId]);
+
+    const enqueued = await handleSessionQueue({
+      ...req('POST', 'owner', { prompt: 'Queued then steer', clientItemId: `queued-${hostId}`, executionMode: 'autopilot' }),
+      params: { sessionId },
+    });
+    assert.equal(enqueued.status, 201);
+    const queuedItemId = enqueued.jsonBody.queuedTurns[0].id;
+    const queuedSteer = await handleSessionQueue({
+      ...req('POST', 'owner', {}),
+      params: { sessionId, itemId: queuedItemId },
+    }, { operation: 'STEER' });
+    assert.equal(queuedSteer.status, 202);
+    assert.equal(queuedSteer.jsonBody.queued, false);
+    const queuedSteerTurnId = `t_${queuedItemId}`;
+    const queuedEnv = (await store.getPendingTurn(hostId, queuedSteerTurnId)).envelope;
+    assert.equal(queuedEnv.payload.deliveryMode, 'steer');
+    assert.equal(queuedEnv.payload.localEditPolicy, 'allow_local_edit');
+    assert.equal(queuedEnv.payload.executionMode, 'autopilot');
+
+    // One-time grant flag and non-autopilot executionMode are still kept queued on steer.
+    const onceSteer = await submit({ prompt: 'Once flag', deliveryMode: 'steer', clientItemId: `once-${hostId}`, allowLocalEditOnce: true });
+    assert.equal(onceSteer.jsonBody.queued, true);
+    const hitlSteer = await submit({ prompt: 'HITL steer', deliveryMode: 'steer', clientItemId: `hitl-${hostId}`, executionMode: 'hitl' });
+    assert.equal(hitlSteer.jsonBody.queued, true);
+    assert.equal((await store.getSession(sessionId)).queuedTurns.length, 2);
+    assert.equal((await handleSessionQueue({ ...req('DELETE', 'owner', {}), params: { sessionId } })).status, 200);
+
+    // Switching project back to orchestrate_only while allow_local_edit parent runs blocks Steer (cross-policy).
+    assert.equal((await handleProject(req('PATCH', 'owner', { leadLocalEditPolicy: 'orchestrate_only' }, projectId))).status, 200);
+    const crossDown = await submit({ prompt: 'After downgrade', deliveryMode: 'steer', clientItemId: `down-${hostId}` });
+    assert.equal(crossDown.jsonBody.queued, true);
+    const crossDownTurn = `t_${crossDown.jsonBody.queuedTurns[0].id}`;
+    assert.equal(await store.getPendingTurn(hostId, crossDownTurn), null);
+
+    await settle(sessionId, hostId, parent.jsonBody.turnId, [directSteer.jsonBody.turnId, queuedSteerTurnId]);
+    const downEnv = (await store.getPendingTurn(hostId, crossDownTurn)).envelope;
+    assert.equal(downEnv.payload.deliveryMode, 'normal');
+    assert.equal(downEnv.payload.localEditPolicy, 'orchestrate_only');
+    assert.equal(downEnv.payload.executionMode, 'readonly');
+
+    // Switching project to allow_local_edit while orchestrate_only parent runs also blocks Steer (cross-policy).
+    assert.equal((await handleProject(req('PATCH', 'owner', { leadLocalEditPolicy: 'allow_local_edit' }, projectId))).status, 200);
+    const crossUp = await submit({ prompt: 'After upgrade', deliveryMode: 'steer', clientItemId: `up-${hostId}` });
+    assert.equal(crossUp.jsonBody.queued, true);
+    const crossUpTurn = `t_${crossUp.jsonBody.queuedTurns[0].id}`;
+    assert.equal(await store.getPendingTurn(hostId, crossUpTurn), null);
+    await settle(sessionId, hostId, crossDownTurn);
+    const upEnv = (await store.getPendingTurn(hostId, crossUpTurn)).envelope;
+    assert.equal(upEnv.payload.deliveryMode, 'normal');
+    assert.equal(upEnv.payload.localEditPolicy, 'allow_local_edit');
+    assert.equal(upEnv.payload.executionMode, 'autopilot');
+    await settle(sessionId, hostId, crossUpTurn);
+
+    // Parent in allow_local_edit + hitl blocks an autopilot Steer (cross-executionMode).
+    const hitlParent = await submit({ prompt: 'HITL parent', executionMode: 'hitl' });
+    assert.equal(hitlParent.status, 202);
+    // Matching HITL Steer succeeds through BOTH direct composer Steer and queued-item Steer.
+    const hitlDirect = await submit({ prompt: 'HITL direct steer', deliveryMode: 'steer', clientItemId: `hitl-direct-${hostId}`, executionMode: 'hitl' });
+    assert.equal(hitlDirect.status, 202);
+    assert.equal(hitlDirect.jsonBody.queued, undefined);
+    const hitlDirectEnv = (await store.getPendingTurn(hostId, hitlDirect.jsonBody.turnId)).envelope;
+    assert.equal(hitlDirectEnv.payload.deliveryMode, 'steer');
+    assert.equal(hitlDirectEnv.payload.localEditPolicy, 'allow_local_edit');
+    assert.equal(hitlDirectEnv.payload.executionMode, 'hitl');
+    assert.equal(hitlDirectEnv.payload.autoApprove, false);
+    assert.deepEqual((await store.getSession(sessionId)).queueActiveTurns[hitlDirect.jsonBody.turnId].parentTurnIds, [hitlParent.jsonBody.turnId]);
+
+    const hitlQueued = await handleSessionQueue({
+      ...req('POST', 'owner', { prompt: 'HITL queued then steer', clientItemId: `hitl-q-${hostId}`, executionMode: 'hitl' }),
+      params: { sessionId },
+    });
+    assert.equal(hitlQueued.status, 201);
+    const hitlQueuedId = hitlQueued.jsonBody.queuedTurns[0].id;
+    const hitlQueuedSteer = await handleSessionQueue({
+      ...req('POST', 'owner', {}),
+      params: { sessionId, itemId: hitlQueuedId },
+    }, { operation: 'STEER' });
+    assert.equal(hitlQueuedSteer.status, 202);
+    assert.equal(hitlQueuedSteer.jsonBody.queued, false);
+    const hitlQueuedTurnId = `t_${hitlQueuedId}`;
+    const hitlQueuedEnv = (await store.getPendingTurn(hostId, hitlQueuedTurnId)).envelope;
+    assert.equal(hitlQueuedEnv.payload.deliveryMode, 'steer');
+    assert.equal(hitlQueuedEnv.payload.localEditPolicy, 'allow_local_edit');
+    assert.equal(hitlQueuedEnv.payload.executionMode, 'hitl');
+    assert.equal(hitlQueuedEnv.payload.autoApprove, false);
+
+    const mismatchSteer = await submit({ prompt: 'Autopilot steer', deliveryMode: 'steer', clientItemId: `mode-${hostId}`, executionMode: 'autopilot' });
+    assert.equal(mismatchSteer.jsonBody.queued, true);
+    const mismatchTurn = `t_${mismatchSteer.jsonBody.queuedTurns[0].id}`;
+    assert.equal(await store.getPendingTurn(hostId, mismatchTurn), null);
+    await settle(sessionId, hostId, hitlParent.jsonBody.turnId, [hitlDirect.jsonBody.turnId, hitlQueuedTurnId]);
+    await settle(sessionId, hostId, mismatchTurn);
+
+    // Legacy orchestrate_only active turn lacking executionMode still allows matching orchestrate_only Steer;
+    // explicit non-autopilot executionMode on orchestrate_only remains blocked, and legacy allow_local_edit lacking executionMode fails closed.
+    assert.equal((await handleProject(req('PATCH', 'owner', { leadLocalEditPolicy: 'orchestrate_only' }, projectId))).status, 200);
+    const legacyOrch = await submit({ prompt: 'Legacy orchestrate' });
+    await store.mutateSession(sessionId, (latest) => {
+      const { executionMode: _drop, ...rest } = latest.queueActiveTurns[legacyOrch.jsonBody.turnId];
+      return { patch: { queueActiveTurns: { ...latest.queueActiveTurns, [legacyOrch.jsonBody.turnId]: rest } } };
+    });
+    const orchHitl = await submit({ prompt: 'Orch HITL steer', deliveryMode: 'steer', clientItemId: `orch-hitl-${hostId}`, executionMode: 'hitl' });
+    assert.equal(orchHitl.jsonBody.queued, true);
+    assert.equal((await handleSessionQueue({ ...req('DELETE', 'owner', {}), params: { sessionId } })).status, 200);
+    const legacyOrchSteer = await submit({ prompt: 'Steer legacy orch', deliveryMode: 'steer', clientItemId: `leg-orch-${hostId}` });
+    assert.equal(legacyOrchSteer.jsonBody.queued, undefined);
+    assert.equal((await store.getPendingTurn(hostId, legacyOrchSteer.jsonBody.turnId)).envelope.payload.deliveryMode, 'steer');
+    await settle(sessionId, hostId, legacyOrch.jsonBody.turnId, [legacyOrchSteer.jsonBody.turnId]);
+
+    assert.equal((await handleProject(req('PATCH', 'owner', { leadLocalEditPolicy: 'allow_local_edit' }, projectId))).status, 200);
+    const legacyEdit = await submit({ prompt: 'Legacy edit' });
+    await store.mutateSession(sessionId, (latest) => {
+      const { executionMode: _drop, ...rest } = latest.queueActiveTurns[legacyEdit.jsonBody.turnId];
+      return { patch: { queueActiveTurns: { ...latest.queueActiveTurns, [legacyEdit.jsonBody.turnId]: rest } } };
+    });
+    const legacyEditSteer = await submit({ prompt: 'Steer legacy edit', deliveryMode: 'steer', clientItemId: `leg-edit-${hostId}` });
+    assert.equal(legacyEditSteer.jsonBody.queued, true);
+    await settle(sessionId, hostId, legacyEdit.jsonBody.turnId);
+    await settle(sessionId, hostId, `t_${legacyEditSteer.jsonBody.queuedTurns[0].id}`);
+  }
 });
 
 test('one-turn local edit authorizes the active successor of an automatically archived Project Lead', async (t) => {
