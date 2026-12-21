@@ -154,13 +154,13 @@ function emitWorkOrderExecutionReceiptLifecycle(workOrder, {
   });
 }
 
-async function handleWorkOrderFallbackLegacy(request, {
-  store = getStore(),
-  env = process.env,
-  nowMs = Date.now(),
-  queueSender,
-  logger,
-} = {}) {
+async function handleWorkOrderFallbackLegacy(request, contextOrOptions = {}) {
+  const opts = contextOrOptions && typeof contextOrOptions === 'object' ? contextOrOptions : {};
+  const store = opts.store || getStore();
+  const env = opts.env || process.env;
+  const nowMs = opts.nowMs ?? Date.now();
+  const queueSender = opts.queueSender;
+  const logger = opts.logger || (typeof opts.warn === 'function' ? opts : undefined);
   const member = authenticateMemberRequest(request, env);
   if (!member) {
     return { status: 401, jsonBody: { error: 'Authentication required.', code: 'UNAUTHORIZED' } };

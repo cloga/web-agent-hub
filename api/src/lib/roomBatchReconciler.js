@@ -1645,7 +1645,8 @@ function createRoomBatchReconciler({
           for (const order of orders) {
             checkDeadline();
             if (handoff.remaining <= 0) break;
-            if (!allDueIds.has(order.workOrderId) && !isPausedByInconclusive(order) && !isHandledBySlaRecovery(order)) {
+            if (!allDueIds.has(order.workOrderId) && !isPausedByInconclusive(order) && !isHandledBySlaRecovery(order)
+              && !(order.orchestrationEngine === 'durable_v1' && order.durableShadowMode !== true)) {
               await reconcileMissedHandoff({
                 store, room, order, nowMs, loadNodeAndHostMaps, wakeTriage,
                 resumePreparation: triggerSuperMasterWorkOrderVerification, send: sendToGroup,
@@ -1686,6 +1687,7 @@ function createRoomBatchReconciler({
       const processRegularBatch = async (orders) => {
         for (let order of orders) {
           checkDeadline();
+          if (order.orchestrationEngine === 'durable_v1' && order.durableShadowMode !== true) { regularCursor = checkpoint.afterOrderId = order.workOrderId; continue; }
           try {
             const repaired = await reconcileClosedHumanBoundary(store, order);
             if (repaired) {
@@ -1716,9 +1718,7 @@ function createRoomBatchReconciler({
               abortSignal?.throwIfAborted();
               if (sweepState !== WORK_ORDER_SWEEP_STATES.TERMINAL) {
                 regularActiveReconciled += 1;
-                if (regularActiveReconciled >= regularActiveBudget) {
-                  return true;
-                }
+                if (regularActiveReconciled >= regularActiveBudget) return true;
               }
             }
           }

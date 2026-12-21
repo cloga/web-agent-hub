@@ -294,6 +294,98 @@ test('anti-split-brain guard: roomBatchReconciler skips durable_v1 orders and st
   assert.equal(reconciledIds.includes('wo-legacy'), true);
 });
 
+test('anti-split-brain guard: roomBatchReconciler skips durable_v1 in processHandoff and neither mutates closed human boundary nor consumes regularActiveBudget', async () => {
+  const reconciledIds = [];
+  const handoffTouchedIds = [];
+  let mutateCalls = 0;
+
+  const durableOrder = {
+    roomId: 'room-1',
+    workOrderId: 'wo-001-durable',
+    status: 'completed',
+    orchestrationEngine: ORCHESTRATION_ENGINES.DURABLE_V1,
+    durableShadowMode: false,
+    verificationStatus: 'lead_triage',
+    triageState: 'lead_triage',
+    humanApprovalStatus: 'pending',
+    stoppedAt: '2026-12-21T07:30:00.000Z',
+    createdAt: '2026-12-21T07:00:00.000Z',
+    updatedAt: '2026-12-21T07:30:00.000Z',
+    nodes: { h1: { status: 'completed', completedAt: '2026-12-21T07:30:00.000Z' } },
+  };
+  const durableRunning = {
+    roomId: 'room-1',
+    workOrderId: 'wo-002-durable-running',
+    status: 'running',
+    orchestrationEngine: ORCHESTRATION_ENGINES.DURABLE_V1,
+    durableShadowMode: false,
+    createdAt: '2026-12-21T07:00:00.000Z',
+    updatedAt: '2026-12-21T07:00:00.000Z',
+    nodes: { h1: { status: 'running', startedAt: '2026-12-21T07:00:00.000Z' } },
+  };
+  const legacyOrder = {
+    roomId: 'room-1',
+    workOrderId: 'wo-003-legacy',
+    status: 'running',
+    orchestrationEngine: ORCHESTRATION_ENGINES.LEGACY_SWEEP,
+    durableShadowMode: false,
+    createdAt: '2026-12-21T07:00:00.000Z',
+    updatedAt: '2026-12-21T07:00:00.000Z',
+    nodes: { h1: { status: 'running', startedAt: '2026-12-21T07:00:00.000Z' } },
+  };
+
+  const room = {
+    sessionId: 'room-1',
+    kind: 'room',
+    memberId: 'owner-1',
+    dueSweep: { lastHandoffSweepAt: '2026-12-21T07:00:00.000Z' },
+  };
+  const orders = [durableOrder, durableRunning, legacyOrder];
+  const store = {
+    async listSessions() { return [room]; },
+    async listSessionsForMember() { return [room]; },
+    async listHosts() { return []; },
+    async listAgentNodes() { return []; },
+    async listWorkOrders() { return orders; },
+    async getSession() { return room; },
+    async updateSession() { return room; },
+    async mutateSession() { return { session: room, result: null }; },
+    async mutateWorkOrder(_roomId, workOrderId) {
+      mutateCalls += 1;
+      handoffTouchedIds.push(workOrderId);
+      return { workOrder: orders.find((o) => o.workOrderId === workOrderId), result: null };
+    },
+  };
+
+  const reconciler = createRoomBatchReconciler({
+    getStore: () => store,
+    loadNodeAndHostMaps: async () => ({ hostMap: new Map(), nodeMap: new Map() }),
+    reconcileWorkOrderLiveness: async (_store, _roomId, wo) => {
+      reconciledIds.push(wo.workOrderId);
+      return wo;
+    },
+    reconcileWorkOrderTimeout: async (_store, _roomId, wo) => wo,
+    triggerSuperMasterWorkOrderVerification: async (_store, _roomId, wo) => {
+      handoffTouchedIds.push(wo.workOrderId);
+      return {};
+    },
+    wakeTriage: async (_store, wo) => {
+      handoffTouchedIds.push(wo.workOrderId);
+    },
+    reconcileFollowup: async () => {},
+  });
+
+  await reconciler.reconcileAllExpiredRoomBatches(store, Date.parse('2026-12-21T08:00:00.000Z'), {
+    allowEmptyCursor: true,
+    dueSweep: { regularActiveBudget: 1 },
+  });
+
+  assert.equal(mutateCalls, 0);
+  assert.deepEqual(handoffTouchedIds, []);
+  // Even with regularActiveBudget=1, skipped durable_v1 orders must not starve wo-003-legacy
+  assert.deepEqual(reconciledIds, ['wo-003-legacy']);
+});
+
 test('anti-split-brain guard: dueWorkOrderSweep/reconcile skips durable_v1 orders across discovery, inconclusive, and SLA reconciliation', async () => {
   const nowMs = Date.parse('2026-12-21T08:00:00.000Z');
   const durableOrder = {
