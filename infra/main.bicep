@@ -60,6 +60,16 @@ param webPubSubSku string = 'Free_F1'
 @description('Optional Static Web App name override. Leave empty to auto-generate.')
 param staticWebAppName string = ''
 
+@description('Opt-in to provision the standalone Azure Durable Functions Flex Consumption + DTS control plane. Defaults to false so open-source SWA Free deployments stay $0 and unchanged.')
+param enableDurableWorkflows bool = false
+
+@allowed(['dts_consumption', 'azure_storage'])
+@description('Durable Functions backend when enableDurableWorkflows is true. Defaults to Durable Task Scheduler (Consumption).')
+param durableBackend string = 'dts_consumption'
+
+@description('Optional Azure region override for Durable Functions + DTS resources. Leave empty to use location.')
+param durableLocation string = ''
+
 var effectiveRgName = !empty(resourceGroupName) ? resourceGroupName : 'rg-${environmentName}'
 
 resource rg 'Microsoft.Resources/resourceGroups@2024-03-01' = {
@@ -88,6 +98,9 @@ module resources './resources.bicep' = {
     webPubSubName: webPubSubName
     webPubSubSku: webPubSubSku
     staticWebAppName: staticWebAppName
+    enableDurableWorkflows: enableDurableWorkflows
+    durableBackend: durableBackend
+    durableLocation: durableLocation
   }
 }
 
@@ -97,4 +110,9 @@ output STATIC_WEB_APP_NAME string = resources.outputs.staticWebAppName
 output WEB_PUBSUB_NAME string = resources.outputs.webPubSubName
 output STORAGE_ACCOUNT_NAME string = resources.outputs.storageAccountName
 output INITIAL_HOST_ID string = resources.outputs.initialHostId
+output DURABLE_WORKFLOWS_ENABLED bool = resources.outputs.durableWorkflowsEnabled
+output DURABLE_FUNCTION_APP_NAME string = resources.outputs.durableFunctionAppName
+output DURABLE_FUNCTION_APP_URL string = resources.outputs.durableFunctionAppUrl
+output DURABLE_SCHEDULER_ENDPOINT string = resources.outputs.durableSchedulerEndpoint
+output DURABLE_TASK_HUB_NAME string = resources.outputs.durableTaskHubName
 output CLEANUP_COMMAND string = 'az group delete --name ${rg.name} --yes --no-wait'
