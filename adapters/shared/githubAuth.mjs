@@ -586,17 +586,21 @@ function localRepoBindings(env) {
   if (!raw) return [];
   const invalid = () => new Error('Invalid HUB_GITHUB_REPO_PROFILES_JSON; expected an object mapping owner/repo or owner/* to a profile ID.');
   let bindings;
-  try {
-    bindings = JSON.parse(raw);
-  } catch {
-    throw invalid();
-  }
+  try { bindings = JSON.parse(raw); } catch { throw invalid(); }
   if (!bindings || typeof bindings !== 'object' || Array.isArray(bindings)) throw invalid();
   const entries = Object.entries(bindings);
   if (entries.some(([repo, profileId]) =>
-    !/^[a-z0-9][a-z0-9._-]{0,99}\/(?:\*|[a-z0-9][a-z0-9._-]{0,99})$/i.test(repo) ||
-    !validateGitHubProfileId(profileId))) throw invalid();
+    !/^[a-z0-9][a-z0-9._-]{0,99}\/(?:\*|[a-z0-9][a-z0-9._-]{0,99})$/i.test(repo) || !validateGitHubProfileId(profileId))) throw invalid();
   return entries;
+}
+
+export function hasPossibleGitHubRepoBinding(bindings = {}, profileOptions) {
+  if (Array.isArray(bindings) ? bindings.some((item) => item?.repo && item?.profileId)
+    : Boolean(bindings && typeof bindings === 'object' && Object.keys(bindings).length)) return true;
+  const raw = (profileOptions?.env ?? process.env)?.HUB_GITHUB_REPO_PROFILES_JSON;
+  if (typeof raw === 'string' && raw.trim()) return true;
+  if (!profileOptions) return false;
+  try { return listGitHubProfileIds(profileOptions).length > 0; } catch { return true; }
 }
 
 export function resolveGitHubProfileForRepo(repo, bindings = {}, profileOptions) {
@@ -606,21 +610,13 @@ export function resolveGitHubProfileForRepo(repo, bindings = {}, profileOptions)
   if (!spec || spec.host !== 'github.com') return null;
   const entries = Array.isArray(bindings) ? bindings.map((item) => [item?.repo, item?.profileId]) : Object.entries(bindings || {});
   const login = spec.owner.toLowerCase();
-  const lookup = (entries) => {
-    const matches = (entry, key) => typeof entry[0] === 'string' && entry[0].toLowerCase() === key;
-    return (entries.find((entry) => matches(entry, spec.repo)) ||
-      entries.find((entry) => matches(entry, `${login}/*`)))?.[1];
-  };
+  const lookup = (list) => (list.find((e) => typeof e[0] === 'string' && e[0].toLowerCase() === spec.repo)
+    || list.find((e) => typeof e[0] === 'string' && e[0].toLowerCase() === `${login}/*`))?.[1];
   const binding = lookup(entries) ?? lookup(localRepoBindings(profileOptions?.env ?? process.env));
   const profileId = (binding && typeof binding === 'object' ? binding.profileId : binding) ?? null;
   if (profileId !== null && !validateGitHubProfileId(profileId)) throw new Error('Invalid GitHub repository binding.');
   if (!profileId && profileOptions && login !== 'default' && validateGitHubProfileId(login)) {
-    try {
-      const { configDir } = resolveGitHubProfile(login, profileOptions);
-      if ((profileOptions.fsImpl || fs).existsSync(configDir)) return login;
-    } catch {
-      // Unsafe owner directories must not become an implicit binding.
-    }
+    try { if ((profileOptions.fsImpl || fs).existsSync(resolveGitHubProfile(login, profileOptions).configDir)) return login; } catch {}
   }
   return profileId;
 }
@@ -631,6 +627,7 @@ export function annotateGitHubPrompt(prompt, context, options = {}) {
     return `${prompt}\n\nUse the scoped GitHub MCP for GitHub queries if available; otherwise report that it is unavailable. Do not invoke the gh CLI or shell, change GitHub state, or print credentials.`;
   }
   const { configDir } = resolveGitHubProfile(context.profileId, options);
+  if (options.directChat && (context.profileId === 'default' || options.environmentScoped)) return prompt;
   const login = safeLogin(context.login);
   return `${prompt}\n\n[Host GitHub task context - command scoping required; not a security sandbox]
 Profile: ${context.profileId}; hostname: github.com; expected login: ${login || 'verify before writes'}.

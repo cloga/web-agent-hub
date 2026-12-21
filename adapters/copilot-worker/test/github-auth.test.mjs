@@ -10,7 +10,7 @@ import { PassThrough } from 'node:stream';
 import { setImmediate as nextTick, setTimeout as delay } from 'node:timers/promises';
 import {
   validateGitHubProfileId, resolveGitHubProfile, githubChildEnvironment, probeGitHubAuth,
-  parseGitHubDeviceCode, resolveGitHubProfileForRepo, annotateGitHubPrompt, createGitHubAuthController,
+  parseGitHubDeviceCode, hasPossibleGitHubRepoBinding, resolveGitHubProfileForRepo, annotateGitHubPrompt, createGitHubAuthController,
   launchGitHubProcess, resolveGhExecutable,
 } from '../../shared/githubAuth.mjs';
 import { authorizeGitHubDevice, refreshGitHubAccessToken } from '../../shared/githubDeviceFlow.mjs';
@@ -782,6 +782,14 @@ test('prompt annotation scopes commands, expected identity and secret redaction 
   assert.equal(fs.existsSync(path.join(homeDir, '.web-agent-hub')), false);
   assert.equal(annotateGitHubPrompt('unchanged', null), 'unchanged');
   assert.match(annotateGitHubPrompt('read', { profileId: 'default' }, { homeDir }), /read-only/);
+  assert.equal(annotateGitHubPrompt('read', { profileId: 'default' }, { homeDir, directChat: true }), 'read');
+  assert.equal(annotateGitHubPrompt('read', { profileId: 'example-owner', login: 'example-owner' }, { homeDir, directChat: true, environmentScoped: true }), 'read');
+  assert.match(annotateGitHubPrompt('read', { profileId: 'example-owner', login: 'example-owner' }, { homeDir, directChat: true, environmentScoped: false }), /on EACH gh/);
+  assert.match(annotateGitHubPrompt('read', { profileId: 'default' }, { homeDir, directChat: true, readOnly: true }), /scoped GitHub MCP/);
+  assert.throws(() => annotateGitHubPrompt('read', { profileId: '../escape' }, { homeDir, directChat: true, environmentScoped: true }));
+  assert.equal(hasPossibleGitHubRepoBinding({}, { homeDir, env: {} }), false);
+  assert.equal(hasPossibleGitHubRepoBinding({ 'example-owner/*': 'work' }, { homeDir, env: {} }), true);
+  assert.equal(hasPossibleGitHubRepoBinding({}, { homeDir, env: { HUB_GITHUB_REPO_PROFILES_JSON: '{"a/*":"work"}' } }), true);
   const unknown = annotateGitHubPrompt('read', { profileId: 'work' }, { homeDir });
   assert.match(unknown, /expected login: verify before writes/);
   assert.doesNotMatch(unknown, /expected login: work/);
@@ -1375,7 +1383,11 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     }
     for (const turn of turns) {
       assert.equal(turn.githubConfigDir, path.join(homeDir, '.web-agent-hub', 'gh-profiles', 'example-owner'));
-      assert.match(turn.prompt, /expected login: example-owner/);
+      if (adapterType === 'copilot-cli') {
+        assert.equal(turn.prompt, 'read only');
+      } else {
+        assert.match(turn.prompt, /expected login: example-owner/);
+      }
     }
     const notifications = posts.filter(({ url }) => url.endsWith('/status'));
     assert.equal(notifications.length, 1);
@@ -1456,6 +1468,7 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
       const waiting = new Promise((resolve) => { reached = resolve; });
       const bridge = new WebAgentHubBridge({
         githubAuthOptions: { homeDir },
+        githubBindings: { 'example-owner/*': 'work' },
         inspectGitWorkspaceImpl: async () => {
           if (timing === 'inspection') { reached(); await new Promise((resolve) => { release = resolve; }); }
           return null;
@@ -1485,6 +1498,7 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
       let inspections = 0;
       const bridge = new WebAgentHubBridge({
         githubAuthOptions: { homeDir }, workspacesMap: { owner: homeDir },
+        githubBindings: { 'example-owner/*': 'work' },
         inspectGitWorkspaceImpl: async () => {
           if (timing === 'inspection' && !inspections++) { reached(); await new Promise((resolve) => { release = resolve; }); }
           return null;

@@ -5,10 +5,10 @@ import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { boundArchivedText, DeltaBatcher } from './deltaBatcher.mjs';
 import { annotateAzurePrompt, createAzureAuthController, resolveAzureProfile, validateAzureProfileId } from './azureAuth.mjs';
-import { annotateGitHubPrompt, createGitHubAuthController, resolveGitHubProfile, resolveGitHubProfileForRepo } from './githubAuth.mjs';
+import { createGitHubAuthController } from './githubAuth.mjs';
 import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syncCapabilityPacks } from './capabilityPacks.mjs';
 import { cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
-import { hasGitWorkspace, needsTurnPreflight, runTurnPreflight, workspacePreflightReason } from './hostPreflight.mjs';
+import { needsTurnPreflight, runTurnPreflight, workspacePreflightReason } from './hostPreflight.mjs';
 import { createHostTelemetry } from './hostTelemetry.mjs';
 import { getCachedHostToolchains } from './toolchains.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -1106,7 +1106,13 @@ export class WebAgentHubBridge {
       const githubContext = await this._githubContextForTurn(payload, running.workspaceDir, sessionId, turnId);
       if (controller?.signal.aborted) return true;
       if (this.activeSessionTurns.get(queueKey) !== running || (nativeSteer && running.closing) || this.stopped) return false;
-      const prompt = annotateGitHubPrompt(annotateAzurePrompt(String(payload.prompt || '').trim(), payload.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions);
+      const steerDirect = !payload.isSuperMaster && payload.sessionRole !== 'project_coordinator'
+        && !payload.isRoom && !payload.isPeerMessage && !turnDeliveryBinding(env).workOrderId;
+      const steerCopilot = steerDirect && this.adapterType === 'copilot-cli';
+      const prompt = this._annotateTurnPrompt(String(payload.prompt || '').trim(), payload, githubContext, {
+        directChat: steerDirect, azureScoped: steerCopilot && Boolean(payload.azureContext),
+        githubScoped: steerCopilot && Boolean(githubContext?.profileId !== 'default' && githubContext?.configDir),
+      });
       if (!prompt || typeof this.runner?.steer !== 'function'
         || (running.azureProfileId || '') !== (payload.azureContext?.profileId || '')
         || (running.githubProfileId || '') !== (githubContext?.profileId || '')) return false;
@@ -1595,30 +1601,6 @@ export class WebAgentHubBridge {
     } catch {
       this.logger.warn('[web-agent-hub] GitHub profile probe failed.');
     }
-  }
-
-  async _githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext) {
-    if (preflightContext === null) return null;
-    let repo = preflightContext?.repo || payload.githubContext?.repo || payload.projectRepo?.repo || payload.projectRepo || '';
-    if (!repo && workspaceDir) {
-      if (this.inspectGitWorkspace === inspectGitWorkspace && !hasGitWorkspace(workspaceDir)) return null;
-      const workspace = await this.inspectGitWorkspace(workspaceDir, { identityOnly: true });
-      if (workspace?.remoteHost && workspace.remoteHost !== 'github.com') return null;
-      repo = workspace?.repo || '';
-    }
-    const profileId = preflightContext?.profileId
-      || resolveGitHubProfileForRepo(repo, payload.githubBindings ?? this.githubBindings, this.githubPromptOptions);
-    if (!profileId) return null;
-    repo = normalizeGitRepoInput(repo).repo;
-    const configDir = preflightContext?.configDir
-      || resolveGitHubProfile(profileId, { ...this.githubPromptOptions, create: profileId !== 'default' }).configDir;
-    const cached = this.githubAuth.getCached().profiles.find((item) => item.profileId === profileId);
-    const expectedLogin = cached?.login || '';
-    if (typeof sessionId === 'string' && sessionId && sessionId.length <= 256) {
-      // Network probes and card delivery must never delay ordinary/read-only conversation.
-      void this._publishGitHubTurnAuthStatus({ sessionId, turnId, profileId, repo });
-    }
-    return { profileId, configDir, ...(repo ? { repo } : {}), ...(expectedLogin ? { login: expectedLogin } : {}) };
   }
 
   async handleEnvelope(env, { fromHub = false, serverFrame = false, fromPendingRecovery = false, steerFallback = false } = {}) {
@@ -3387,10 +3369,9 @@ export class WebAgentHubBridge {
           activeTurnEntry.lastActivityAt = activeState.lastActivityAt = lastActivityAt;
           activeState.runnerToolCount = inFlightToolCount;
         },
-        prompt: annotateGitHubPrompt(annotateAzurePrompt(turnPromptWithPacks, payload.azureContext, {
-          ...this.azurePromptOptions, environmentScoped: copilotDirectChat && Boolean(azureConfigDir),
-        }), githubContext, {
-          ...this.githubPromptOptions, environmentScoped: copilotDirectChat && Boolean(githubConfigDir),
+        prompt: this._annotateTurnPrompt(turnPromptWithPacks, payload, githubContext, {
+          directChat: directChat && !isProjectLeadTurn, azureScoped: copilotDirectChat && Boolean(azureConfigDir),
+          githubScoped: copilotDirectChat && !isProjectLeadTurn && Boolean(githubConfigDir),
         }),
         ...(githubConfigDir ? { githubConfigDir } : {}),
         ...(azureConfigDir ? { azureConfigDir } : {}),
