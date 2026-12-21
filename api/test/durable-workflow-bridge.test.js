@@ -261,7 +261,8 @@ test('scheduleDurableWorkflowEvent dispatches asynchronously without blocking ca
   assert.equal(events.length, 1);
 });
 
-test('createAzureStorageQueueSender formats SharedKey POST request with base64 QueueMessage XML', async () => {
+test('createAzureStorageQueueSender formats canonical 12-line SharedKey POST request with base64 QueueMessage XML', async () => {
+  const crypto = require('node:crypto');
   const requests = [];
   const fakeKey = Buffer.from('0123456789abcdef0123456789abcdef').toString('base64');
   const sender = createAzureStorageQueueSender({
@@ -285,7 +286,31 @@ test('createAzureStorageQueueSender formats SharedKey POST request with base64 Q
   assert.equal(requests.length, 1);
   assert.equal(requests[0].url, 'https://testacct.queue.core.windows.net/durable-wo-ingress/messages');
   assert.equal(requests[0].init.method, 'POST');
-  assert.match(requests[0].init.headers.Authorization, /^SharedKey testacct:[A-Za-z0-9+/=]+$/);
+
+  const headers = requests[0].init.headers;
+  const expectedStringToSign = [
+    'POST',
+    '',
+    '',
+    headers['Content-Length'],
+    '',
+    headers['Content-Type'],
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    `x-ms-date:${headers['x-ms-date']}`,
+    `x-ms-version:${headers['x-ms-version']}`,
+    '/testacct/durable-wo-ingress/messages',
+  ].join('\n');
+  const expectedSig = crypto
+    .createHmac('sha256', Buffer.from(fakeKey, 'base64'))
+    .update(expectedStringToSign, 'utf8')
+    .digest('base64');
+  assert.equal(headers.Authorization, `SharedKey testacct:${expectedSig}`);
+
   const match = requests[0].init.body.match(/^<QueueMessage><MessageText>([A-Za-z0-9+/=]+)<\/MessageText><\/QueueMessage>$/);
   assert.ok(match);
   const decoded = JSON.parse(Buffer.from(match[1], 'base64').toString('utf8'));

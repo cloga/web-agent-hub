@@ -198,50 +198,66 @@ export function* workOrderLifecycleOrchestrator(context) {
 
   while (state !== WORK_ORDER_STATES.COMPLETED && state !== WORK_ORDER_STATES.CANCELLED) {
     if (state === WORK_ORDER_STATES.AWAITING_EXECUTION) {
-      const deadline = new Date(nowMs(context) + input.livenessTimeoutMs);
-      const receiptTask = context.df.waitForExternalEvent(DURABLE_EVENT_TYPES.EXECUTION_RECEIPT);
-      const stopTask = context.df.waitForExternalEvent(DURABLE_EVENT_TYPES.STOP_OR_SUPERSEDE);
-      const timerTask = context.df.createTimer(deadline);
+      const livenessDeadlineMs = nowMs(context) + input.livenessTimeoutMs;
 
-      const winner = yield context.df.Task.any([receiptTask, stopTask, timerTask]);
-      if (winner === stopTask) {
-        cancelTaskSafely(timerTask);
-        const stopEvent = stopTask.result || {};
-        if (isDuplicateEvent(stopEvent)) continue;
-        cancelReason = stopEvent.reason || 'stopped_or_superseded';
-        yield* recordIntent(state, WORK_ORDER_STATES.CANCELLED, 'StopOrSupersede', {
-          observedLegacyState: stopEvent.observedLegacyState,
-          detail: { reason: cancelReason },
+      while (state === WORK_ORDER_STATES.AWAITING_EXECUTION) {
+        const remainingMs = livenessDeadlineMs - nowMs(context);
+        if (remainingMs <= 0) {
+          if (inconclusiveWindowStartMs === null) {
+            inconclusiveWindowStartMs = nowMs(context);
+          }
+          yield* recordIntent(state, WORK_ORDER_STATES.EXECUTION_INCONCLUSIVE, 'LivenessDeadlineExpired', {
+            detail: { livenessTimeoutMs: input.livenessTimeoutMs },
+          });
+          state = WORK_ORDER_STATES.EXECUTION_INCONCLUSIVE;
+          break;
+        }
+
+        const deadline = new Date(livenessDeadlineMs);
+        const receiptTask = context.df.waitForExternalEvent(DURABLE_EVENT_TYPES.EXECUTION_RECEIPT);
+        const stopTask = context.df.waitForExternalEvent(DURABLE_EVENT_TYPES.STOP_OR_SUPERSEDE);
+        const timerTask = context.df.createTimer(deadline);
+
+        const winner = yield context.df.Task.any([receiptTask, stopTask, timerTask]);
+        if (winner === stopTask) {
+          cancelTaskSafely(timerTask);
+          const stopEvent = stopTask.result || {};
+          if (isDuplicateEvent(stopEvent)) continue;
+          cancelReason = stopEvent.reason || 'stopped_or_superseded';
+          yield* recordIntent(state, WORK_ORDER_STATES.CANCELLED, 'StopOrSupersede', {
+            observedLegacyState: stopEvent.observedLegacyState,
+            detail: { reason: cancelReason },
+          });
+          state = WORK_ORDER_STATES.CANCELLED;
+          break;
+        }
+
+        if (winner === receiptTask) {
+          cancelTaskSafely(timerTask);
+          const receipt = receiptTask.result || {};
+          if (isDuplicateEvent(receipt)) continue;
+          currentReceipt = receipt;
+          currentHeadSha = receipt.headSha || currentHeadSha;
+          currentPrNumber = receipt.prNumber || currentPrNumber;
+          currentRiskTier = receipt.riskTier || currentRiskTier;
+          currentMergeStateStatus = String(receipt.mergeStateStatus || currentMergeStateStatus || 'CLEAN').toUpperCase();
+          yield* recordIntent(state, WORK_ORDER_STATES.VERIFY_PRECHECK, 'ExecutionReceiptReceived', {
+            observedLegacyState: receipt.observedLegacyState,
+            detail: { prNumber: currentPrNumber, headSha: currentHeadSha },
+          });
+          state = WORK_ORDER_STATES.VERIFY_PRECHECK;
+          break;
+        }
+
+        // Liveness deadline fired
+        if (inconclusiveWindowStartMs === null) {
+          inconclusiveWindowStartMs = nowMs(context);
+        }
+        yield* recordIntent(state, WORK_ORDER_STATES.EXECUTION_INCONCLUSIVE, 'LivenessDeadlineExpired', {
+          detail: { livenessTimeoutMs: input.livenessTimeoutMs },
         });
-        state = WORK_ORDER_STATES.CANCELLED;
-        continue;
+        state = WORK_ORDER_STATES.EXECUTION_INCONCLUSIVE;
       }
-
-      if (winner === receiptTask) {
-        cancelTaskSafely(timerTask);
-        const receipt = receiptTask.result || {};
-        if (isDuplicateEvent(receipt)) continue;
-        currentReceipt = receipt;
-        currentHeadSha = receipt.headSha || currentHeadSha;
-        currentPrNumber = receipt.prNumber || currentPrNumber;
-        currentRiskTier = receipt.riskTier || currentRiskTier;
-        currentMergeStateStatus = String(receipt.mergeStateStatus || currentMergeStateStatus || 'CLEAN').toUpperCase();
-        yield* recordIntent(state, WORK_ORDER_STATES.VERIFY_PRECHECK, 'ExecutionReceiptReceived', {
-          observedLegacyState: receipt.observedLegacyState,
-          detail: { prNumber: currentPrNumber, headSha: currentHeadSha },
-        });
-        state = WORK_ORDER_STATES.VERIFY_PRECHECK;
-        continue;
-      }
-
-      // Liveness deadline fired
-      if (inconclusiveWindowStartMs === null) {
-        inconclusiveWindowStartMs = nowMs(context);
-      }
-      yield* recordIntent(state, WORK_ORDER_STATES.EXECUTION_INCONCLUSIVE, 'LivenessDeadlineExpired', {
-        detail: { livenessTimeoutMs: input.livenessTimeoutMs },
-      });
-      state = WORK_ORDER_STATES.EXECUTION_INCONCLUSIVE;
       continue;
     }
 
@@ -524,12 +540,22 @@ export function* workOrderLifecycleOrchestrator(context) {
     }
 
     if (state === WORK_ORDER_STATES.ZERO_LLM_MERGE) {
-      if (currentMergeStateStatus === 'BEHIND' && branchSyncAttempts < input.maxBranchSyncAttempts) {
-        yield* recordIntent(state, WORK_ORDER_STATES.TIER1_BRANCH_SYNC, 'Tier1BranchSyncRequired', {
-          detail: { branchSyncAttempts, maxBranchSyncAttempts: input.maxBranchSyncAttempts },
-        });
-        state = WORK_ORDER_STATES.TIER1_BRANCH_SYNC;
-        continue;
+      if (currentMergeStateStatus === 'BEHIND') {
+        if (currentRiskTier === 'L3') {
+          blockedReason = 'l3_behind_requires_reapproval';
+          yield* recordIntent(state, WORK_ORDER_STATES.BLOCKED_HANDOFF, 'L3BehindBranchSyncBlocked', {
+            detail: { headSha: currentHeadSha, riskTier: currentRiskTier },
+          });
+          state = WORK_ORDER_STATES.BLOCKED_HANDOFF;
+          continue;
+        }
+        if (branchSyncAttempts < input.maxBranchSyncAttempts) {
+          yield* recordIntent(state, WORK_ORDER_STATES.TIER1_BRANCH_SYNC, 'Tier1BranchSyncRequired', {
+            detail: { branchSyncAttempts, maxBranchSyncAttempts: input.maxBranchSyncAttempts },
+          });
+          state = WORK_ORDER_STATES.TIER1_BRANCH_SYNC;
+          continue;
+        }
       }
 
       mergeDispatchIntents += 1;
@@ -537,61 +563,81 @@ export function* workOrderLifecycleOrchestrator(context) {
         detail: { prNumber: currentPrNumber, headSha: currentHeadSha, attempt: mergeDispatchIntents },
       });
 
-      const mergeDeadline = new Date(nowMs(context) + input.mergeLeaseTimeoutMs);
-      const mergeTask = context.df.waitForExternalEvent(DURABLE_EVENT_TYPES.MERGE_RESULT);
-      const stopTask = context.df.waitForExternalEvent(DURABLE_EVENT_TYPES.STOP_OR_SUPERSEDE);
-      const timerTask = context.df.createTimer(mergeDeadline);
+      const mergeDeadlineMs = nowMs(context) + input.mergeLeaseTimeoutMs;
 
-      const winner = yield context.df.Task.any([mergeTask, stopTask, timerTask]);
-      if (winner === stopTask) {
-        cancelTaskSafely(timerTask);
-        const stopEvent = stopTask.result || {};
-        if (isDuplicateEvent(stopEvent)) continue;
-        cancelReason = stopEvent.reason || 'stopped_or_superseded';
-        yield* recordIntent(state, WORK_ORDER_STATES.CANCELLED, 'StopOrSupersede', {
-          observedLegacyState: stopEvent.observedLegacyState,
-          detail: { reason: cancelReason },
-        });
-        state = WORK_ORDER_STATES.CANCELLED;
-        continue;
-      }
-
-      if (winner === mergeTask) {
-        cancelTaskSafely(timerTask);
-        const mergeEvent = mergeTask.result || {};
-        if (isDuplicateEvent(mergeEvent)) continue;
-        const status = String(mergeEvent.status || '').trim().toLowerCase();
-        if (status === 'merged' && mergeEvent.mergeCommitSha) {
-          mergeCommitSha = String(mergeEvent.mergeCommitSha).trim();
-          yield* recordIntent(state, WORK_ORDER_STATES.POST_MERGE_DEPLOY_PROOF, 'MergeConfirmed', {
-            observedLegacyState: mergeEvent.observedLegacyState,
-            detail: { mergeCommitSha },
-          });
-          state = WORK_ORDER_STATES.POST_MERGE_DEPLOY_PROOF;
-          continue;
-        }
-        if (status === 'unconfirmed') {
-          yield* recordIntent(state, WORK_ORDER_STATES.MERGE_RECONCILING, 'MergeUnconfirmedReconcile', {
-            observedLegacyState: mergeEvent.observedLegacyState,
-            detail: { headSha: currentHeadSha },
+      while (state === WORK_ORDER_STATES.ZERO_LLM_MERGE) {
+        const remainingMs = mergeDeadlineMs - nowMs(context);
+        if (remainingMs <= 0) {
+          yield* recordIntent(state, WORK_ORDER_STATES.MERGE_RECONCILING, 'MergeLeaseTimeoutReconcile', {
+            detail: { mergeLeaseTimeoutMs: input.mergeLeaseTimeoutMs },
           });
           state = WORK_ORDER_STATES.MERGE_RECONCILING;
-          continue;
+          break;
         }
-        blockedReason = mergeEvent.reason || `merge_${status || 'failed'}`;
-        yield* recordIntent(state, WORK_ORDER_STATES.BLOCKED_HANDOFF, 'MergeFailed', {
-          observedLegacyState: mergeEvent.observedLegacyState,
-          detail: { status, reason: blockedReason },
-        });
-        state = WORK_ORDER_STATES.BLOCKED_HANDOFF;
-        continue;
-      }
 
-      // 120s merge lease timeout -> never re-merge; transition to MergeReconciling.
-      yield* recordIntent(state, WORK_ORDER_STATES.MERGE_RECONCILING, 'MergeLeaseTimeoutReconcile', {
-        detail: { mergeLeaseTimeoutMs: input.mergeLeaseTimeoutMs },
-      });
-      state = WORK_ORDER_STATES.MERGE_RECONCILING;
+        const mergeDeadline = new Date(mergeDeadlineMs);
+        const mergeTask = context.df.waitForExternalEvent(DURABLE_EVENT_TYPES.MERGE_RESULT);
+        const stopTask = context.df.waitForExternalEvent(DURABLE_EVENT_TYPES.STOP_OR_SUPERSEDE);
+        const timerTask = context.df.createTimer(mergeDeadline);
+
+        const winner = yield context.df.Task.any([mergeTask, stopTask, timerTask]);
+        if (winner === stopTask) {
+          cancelTaskSafely(timerTask);
+          const stopEvent = stopTask.result || {};
+          if (isDuplicateEvent(stopEvent)) continue;
+          cancelReason = stopEvent.reason || 'stopped_or_superseded';
+          yield* recordIntent(state, WORK_ORDER_STATES.CANCELLED, 'StopOrSupersede', {
+            observedLegacyState: stopEvent.observedLegacyState,
+            detail: { reason: cancelReason },
+          });
+          state = WORK_ORDER_STATES.CANCELLED;
+          break;
+        }
+
+        if (winner === mergeTask) {
+          cancelTaskSafely(timerTask);
+          const mergeEvent = mergeTask.result || {};
+          if (isDuplicateEvent(mergeEvent)) continue;
+          if (mergeEvent.headSha && currentHeadSha && mergeEvent.headSha !== currentHeadSha) {
+            staleDecisionsRejected += 1;
+            yield* recordIntent(state, state, 'StaleMergeResultIgnored', {
+              detail: { eventHeadSha: mergeEvent.headSha, currentHeadSha },
+            });
+            continue;
+          }
+          const status = String(mergeEvent.status || '').trim().toLowerCase();
+          if (status === 'merged' && mergeEvent.mergeCommitSha) {
+            mergeCommitSha = String(mergeEvent.mergeCommitSha).trim();
+            yield* recordIntent(state, WORK_ORDER_STATES.POST_MERGE_DEPLOY_PROOF, 'MergeConfirmed', {
+              observedLegacyState: mergeEvent.observedLegacyState,
+              detail: { mergeCommitSha },
+            });
+            state = WORK_ORDER_STATES.POST_MERGE_DEPLOY_PROOF;
+            break;
+          }
+          if (status === 'unconfirmed') {
+            yield* recordIntent(state, WORK_ORDER_STATES.MERGE_RECONCILING, 'MergeUnconfirmedReconcile', {
+              observedLegacyState: mergeEvent.observedLegacyState,
+              detail: { headSha: currentHeadSha },
+            });
+            state = WORK_ORDER_STATES.MERGE_RECONCILING;
+            break;
+          }
+          blockedReason = mergeEvent.reason || `merge_${status || 'failed'}`;
+          yield* recordIntent(state, WORK_ORDER_STATES.BLOCKED_HANDOFF, 'MergeFailed', {
+            observedLegacyState: mergeEvent.observedLegacyState,
+            detail: { status, reason: blockedReason },
+          });
+          state = WORK_ORDER_STATES.BLOCKED_HANDOFF;
+          break;
+        }
+
+        // 120s merge lease timeout -> never re-merge; transition to MergeReconciling.
+        yield* recordIntent(state, WORK_ORDER_STATES.MERGE_RECONCILING, 'MergeLeaseTimeoutReconcile', {
+          detail: { mergeLeaseTimeoutMs: input.mergeLeaseTimeoutMs },
+        });
+        state = WORK_ORDER_STATES.MERGE_RECONCILING;
+      }
       continue;
     }
 

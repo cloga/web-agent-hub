@@ -629,3 +629,133 @@ test('shadow activities are strictly read-only and registration wires expected f
   assert.equal(queues[0].name, WORK_ORDER_INGRESS_FUNCTION_NAME);
   assert.equal(queues[0].opts.queueName, 'durable-wo-ingress');
 });
+
+test('duplicate or stale MergeResult in ZeroLlmMerge does NOT re-dispatch merge or extend lease timer', () => {
+  const { result, calls } = runLifecycleHarness({
+    input: {
+      roomId: 'room-dup-merge',
+      workOrderId: 'wo-dup-merge',
+      mergeLeaseTimeoutMs: 120_000,
+    },
+    startTimeIso: '2026-12-21T09:00:00.000Z',
+    script: [
+      {
+        type: 'event',
+        name: DURABLE_EVENT_TYPES.EXECUTION_RECEIPT,
+        payload: { idempotencyKey: 'r-m1', prNumber: 710, headSha: 'sha-m1', ciStatus: 'passed', riskTier: 'L2' },
+      },
+      {
+        type: 'event',
+        name: DURABLE_EVENT_TYPES.CRITIC_VERDICT,
+        payload: { idempotencyKey: 'c-m1', reviewedHeadSha: 'sha-m1', verdict: 'PASS', riskTier: 'L2' },
+      },
+      // Duplicate event (reuses receipt key) while waiting in ZeroLlmMerge
+      {
+        type: 'event',
+        name: DURABLE_EVENT_TYPES.MERGE_RESULT,
+        advanceMs: 30_000,
+        payload: { idempotencyKey: 'r-m1', status: 'merged', headSha: 'sha-m1', mergeCommitSha: 'ignored' },
+      },
+      // Stale headSha MergeResult while waiting in ZeroLlmMerge
+      {
+        type: 'event',
+        name: DURABLE_EVENT_TYPES.MERGE_RESULT,
+        advanceMs: 30_000,
+        payload: { idempotencyKey: 'm-stale', status: 'merged', headSha: 'sha-old', mergeCommitSha: 'ignored-2' },
+      },
+      // Valid MergeResult for exact currentHeadSha
+      {
+        type: 'event',
+        name: DURABLE_EVENT_TYPES.MERGE_RESULT,
+        advanceMs: 10_000,
+        payload: { idempotencyKey: 'm-valid', status: 'merged', headSha: 'sha-m1', mergeCommitSha: 'merge-exact-710' },
+      },
+    ],
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.mergeDispatchIntents, 1, 'must NOT re-dispatch merge on duplicate/stale events');
+  assert.equal(result.duplicateEventsIgnored, 1);
+  assert.equal(result.staleDecisionsRejected, 1);
+  assert.equal(result.mergeCommitSha, 'merge-exact-710');
+
+  // All timers created in ZeroLlmMerge must share the same fixed deadline (09:02:00.000Z)
+  const mergeTimers = calls
+    .filter((c) => c.type === 'timer_created' && c.fireAt.startsWith('2026-12-21T09:02:'))
+    .map((c) => c.fireAt);
+  assert.equal(mergeTimers.length, 3);
+  assert.equal(new Set(mergeTimers).size, 1);
+});
+
+test('L3 PR with mergeStateStatus BEHIND blocks instead of auto-syncing to an unapproved SHA', () => {
+  const { result } = runLifecycleHarness({
+    input: {
+      roomId: 'room-l3-behind',
+      workOrderId: 'wo-l3-behind',
+    },
+    script: [
+      {
+        type: 'event',
+        name: DURABLE_EVENT_TYPES.EXECUTION_RECEIPT,
+        payload: {
+          idempotencyKey: 'r-l3b',
+          prNumber: 711,
+          headSha: 'sha-l3-approved',
+          ciStatus: 'passed',
+          riskTier: 'L3',
+          mergeStateStatus: 'BEHIND',
+        },
+      },
+      {
+        type: 'event',
+        name: DURABLE_EVENT_TYPES.CRITIC_VERDICT,
+        payload: { idempotencyKey: 'c-l3b', reviewedHeadSha: 'sha-l3-approved', verdict: 'PASS', riskTier: 'L3' },
+      },
+      {
+        type: 'event',
+        name: DURABLE_EVENT_TYPES.HUMAN_DECISION,
+        payload: { idempotencyKey: 'd-l3b', action: 'approve', approvedHeadSha: 'sha-l3-approved' },
+      },
+    ],
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.branchSyncAttempts, 0);
+  assert.equal(result.mergeDispatchIntents, 0);
+  assert.equal(result.blockedReason, 'l3_behind_requires_reapproval');
+});
+
+test('workOrderIngress ignores redelivered WorkOrderCreated when instance is already Completed', async () => {
+  const secret = 'ingress-terminal-idempotency-secret';
+  const nowMs = Date.parse('2026-12-21T09:10:00.000Z');
+  const envelope = apiBridge.createSignedEventEnvelope({
+    eventType: DURABLE_EVENT_TYPES.WORK_ORDER_CREATED,
+    roomId: 'room-done',
+    workOrderId: 'wo-done',
+    mode: 'shadow',
+    secret,
+    nowMs,
+    payload: { generationKey: 'g1' },
+  });
+
+  let startCalls = 0;
+  const handler = createWorkOrderIngressHandler(
+    {
+      getClient: () => ({
+        async getStatus() {
+          return { runtimeStatus: 'Completed' };
+        },
+        async startNew() {
+          startCalls += 1;
+        },
+      }),
+    },
+    { env: { HUB_DURABLE_BRIDGE_SECRET: secret }, nowProvider: () => nowMs },
+  );
+
+  const res = await handler(envelope, {});
+  assert.equal(res.accepted, true);
+  assert.equal(res.action, 'already_exists');
+  assert.equal(res.runtimeStatus, 'Completed');
+  assert.equal(startCalls, 0);
+});

@@ -54,10 +54,11 @@ export function createWorkOrderIngressHandler(df, {
     if (eventType === DURABLE_EVENT_TYPES.WORK_ORDER_CREATED) {
       const existing = typeof client.getStatus === 'function' ? await client.getStatus(instanceId) : null;
       const runtimeStatus = String(existing?.runtimeStatus || '').trim();
-      if (runtimeStatus === 'Running' || runtimeStatus === 'Pending' || runtimeStatus === 'ContinuedAsNew') {
+      if (runtimeStatus) {
         return {
           accepted: true,
-          action: 'already_running',
+          action: 'already_exists',
+          runtimeStatus,
           instanceId,
           idempotencyKey,
         };

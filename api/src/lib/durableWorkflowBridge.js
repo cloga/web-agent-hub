@@ -226,12 +226,21 @@ function buildQueueSharedKeyHeader({
   accountKey,
   queueName,
   xMsDate,
+  contentLength = '',
   contentType = 'application/xml; charset=utf-8',
 }) {
   const stringToSign = [
     'POST',
     '',
+    '',
+    String(contentLength),
+    '',
     contentType,
+    '',
+    '',
+    '',
+    '',
+    '',
     '',
     `x-ms-date:${xMsDate}`,
     `x-ms-version:${AZURE_STORAGE_QUEUE_API_VERSION}`,
@@ -266,12 +275,14 @@ function createAzureStorageQueueSender({
     const encodedMessage = Buffer.from(JSON.stringify(envelope), 'utf8').toString('base64');
     const xmlBody = `<QueueMessage><MessageText>${encodedMessage}</MessageText></QueueMessage>`;
     const contentType = 'application/xml; charset=utf-8';
+    const contentLength = String(Buffer.byteLength(xmlBody, 'utf8'));
     const xMsDate = new Date().toUTCString();
     const authorization = buildQueueSharedKeyHeader({
       accountName,
       accountKey,
       queueName: cleanQueue,
       xMsDate,
+      contentLength,
       contentType,
     });
 
@@ -279,7 +290,7 @@ function createAzureStorageQueueSender({
       method: 'POST',
       headers: {
         'Content-Type': contentType,
-        'Content-Length': String(Buffer.byteLength(xmlBody, 'utf8')),
+        'Content-Length': contentLength,
         'x-ms-date': xMsDate,
         'x-ms-version': AZURE_STORAGE_QUEUE_API_VERSION,
         Authorization: authorization,
