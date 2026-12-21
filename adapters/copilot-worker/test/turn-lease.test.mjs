@@ -584,6 +584,129 @@ test('probe circuit denies only the same probe, not authorized handoffs', async 
   assert.match(wrap.handoffStatus, /未确认持久交接回执/);
 });
 
+test('deterministic handoff rejections do not leave a warning after a successful retry', async (t) => {
+  for (const httpStatus of [400, 403, 404, 409, 422]) {
+    const wrap = createInteractiveWrap({ turnId: 'rejection', signal: new AbortController().signal, onRequest() {} });
+    t.after(wrap.stop);
+    wrap.start({ advisories: false });
+    const rejected = { ok: false, httpStatus };
+    const confirmed = { ok: true, workOrder: {
+      workOrderId: 'wo_retry', followupHook: { followupId: 'fu_retry', status: 'registered' },
+    } };
+    const dispatch = wrap.wrapTool({
+      name: 'dispatch_task',
+      execute: ({ explicitApproval }) => explicitApproval ? confirmed : rejected,
+    });
+    const args = { targetHostId: 'worker', prompt: 'Implement', followup: { nextGoal: 'Report' } };
+    assert.equal(await dispatch.execute(args), rejected);
+    assert.equal(wrap.handoffStatus, '', `HTTP ${httpStatus}`);
+    assert.equal(wrap.telemetry.handoff, 'none');
+    assert.equal(await dispatch.execute({ ...args, explicitApproval: true }), confirmed);
+    wrap.stop();
+    assert.equal(wrap.handoffStatus, '持久跟进已登记（回执：fu_retry）。');
+    assert.equal(wrap.telemetry.handoff, 'registered');
+  }
+});
+
+test('unresolved handoff failures still fail closed', async (t) => {
+  const confirmedFields = { persisted: true, registered: true, status: 'registered' };
+  for (const [label, outcome] of [
+    ['transport timeout', { ok: false, httpStatus: 0 }],
+    ['HTTP timeout', { ok: false, httpStatus: 408 }],
+    ['HTTP 503', { ok: false, httpStatus: 503 }],
+    ['missing ID', { ok: true, receipt: confirmedFields }],
+    ['invalid ID', { ok: true, receipt: { ...confirmedFields, followupId: 'invalid id' } }],
+    ['exception', new Error('transport threw')],
+  ]) {
+    const wrap = createInteractiveWrap({ turnId: 'unconfirmed', signal: new AbortController().signal, onRequest() {} });
+    t.after(wrap.stop);
+    wrap.start({ advisories: false });
+    const register = wrap.wrapTool({
+      name: 'manage_task_followup',
+      execute() {
+        if (outcome instanceof Error) throw outcome;
+        return outcome;
+      },
+    });
+    const sent = register.execute({ action: 'register', workOrderId: 'wo_retry', nextGoal: 'Report' });
+    if (outcome instanceof Error) await assert.rejects(sent, outcome);
+    else assert.equal(await sent, outcome);
+    wrap.stop();
+    assert.equal(wrap.handoffStatus, '未确认持久交接回执；不会自动重派或重试登记。', label);
+    assert.equal(wrap.telemetry.handoff, 'unconfirmed', label);
+  }
+});
+
+test('a verified retry clears only the unconfirmed handoff for the same target', async (t) => {
+  const wrap = createInteractiveWrap({ turnId: 'retry', sessionId: 'room', signal: new AbortController().signal, onRequest() {} });
+  t.after(wrap.stop);
+  wrap.start({ advisories: false });
+  const register = wrap.wrapTool({
+    name: 'manage_task_followup',
+    execute: ({ nextGoal, workOrderId }) => nextGoal === 'Retry'
+      ? { ok: true, receipt: { persisted: true, registered: true, followupId: `fu_${workOrderId}`, status: 'registered' } }
+      : { ok: false, httpStatus: nextGoal === 'Rejected' ? 403 : 503 },
+  });
+  const target = { action: 'register', workOrderId: 'first' };
+  const other = { action: 'register', workOrderId: 'other' };
+  await register.execute({ ...target, nextGoal: 'Unknown' });
+  await register.execute({ ...target, nextGoal: 'Rejected' });
+  assert.equal(wrap.telemetry.handoff, 'unconfirmed');
+  await register.execute({ ...other, nextGoal: 'Unknown' });
+  await register.execute({ ...target, roomId: 'room', nextGoal: 'Retry' });
+  assert.equal(wrap.telemetry.handoff, 'partial');
+  assert.match(wrap.handoffStatus, /未确认持久交接回执/);
+  await register.execute({ ...other, nextGoal: 'Retry' });
+  wrap.stop();
+  assert.equal(wrap.handoffStatus, '持久跟进已登记（回执：fu_first、fu_other）。');
+  assert.equal(wrap.telemetry.handoff, 'registered');
+});
+
+test('a dispatch with the same idempotency key can confirm a previously unconfirmed handoff', async (t) => {
+  const wrap = createInteractiveWrap({ turnId: 'dispatch-retry', sessionId: 'room', signal: new AbortController().signal, onRequest() {} });
+  t.after(wrap.stop);
+  wrap.start({ advisories: false });
+  const dispatch = wrap.wrapTool({
+    name: 'dispatch_task',
+    execute: ({ targetHostId, idempotencyKey }) => targetHostId === 'worker'
+      ? { ok: true, workOrder: {
+        workOrderId: `wo_${idempotencyKey}`, followupHook: { followupId: `fu_${idempotencyKey}`, status: 'registered' },
+      } }
+      : { ok: false, httpStatus: 503 },
+  });
+  const args = { prompt: 'Implement', idempotencyKey: 'same-order', followup: { nextGoal: 'Report' } };
+  await dispatch.execute({ ...args, targetHostId: 'unreachable' });
+  await dispatch.execute({ ...args, targetHostId: 'worker', idempotencyKey: 'different-order' });
+  assert.equal(wrap.telemetry.handoff, 'partial');
+  await dispatch.execute({ ...args, roomId: 'room', targetHostId: 'worker' });
+  wrap.stop();
+  assert.equal(wrap.handoffStatus, '持久跟进已登记（回执：fu_different-order、fu_same-order）。');
+  assert.equal(wrap.telemetry.handoff, 'registered');
+});
+
+test('an overlapping dispatch receipt does not clear a failure observed after it started', async (t) => {
+  const wrap = createInteractiveWrap({ turnId: 'dispatch-overlap', signal: new AbortController().signal, onRequest() {} });
+  t.after(wrap.stop);
+  wrap.start({ advisories: false });
+  const pending = Promise.withResolvers();
+  const confirmed = { ok: true, workOrder: {
+    workOrderId: 'wo_overlap', followupHook: { followupId: 'fu_overlap', status: 'registered' },
+  } };
+  let calls = 0;
+  const dispatch = wrap.wrapTool({
+    name: 'dispatch_task',
+    execute: () => [pending.promise, { ok: false, httpStatus: 503 }, confirmed][calls++],
+  });
+  const args = { targetHostId: 'worker', prompt: 'Implement', followup: { nextGoal: 'Report' } };
+  const earlier = dispatch.execute(args);
+  await dispatch.execute(args);
+  pending.resolve(confirmed);
+  await earlier;
+  assert.equal(wrap.telemetry.handoff, 'partial');
+  await dispatch.execute(args);
+  assert.equal(wrap.telemetry.handoff, 'registered');
+});
+
 test('cancellation during a dispatch never confirms a late follow-up receipt', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const controller = new AbortController();

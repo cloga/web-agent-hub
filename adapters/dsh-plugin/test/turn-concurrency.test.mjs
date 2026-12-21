@@ -1214,6 +1214,44 @@ for (const pending of [false, true]) {
 }
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: completed reply appends only distinct receipts not already in the body`, async (t) => {
+    const saves = [];
+    const reply = '持久跟进已登记（回执：`fu_shown`）。See fu_extra_long for context.';
+    const h = harness(t, adapterType, {
+      runner: {
+        async runTurn(ctx) {
+          ctx.interactiveWrap.start({ advisories: false });
+          const register = ctx.hubTools.find((tool) => tool.name === 'manage_task_followup');
+          await register.execute({ action: 'register', workOrderId: 'shown', nextGoal: 'Rejected goal' });
+          for (const workOrderId of ['shown', 'extra', 'extra', 'last']) {
+            await register.execute({ action: 'register', workOrderId, nextGoal: 'Report the evidence' });
+          }
+          return { text: reply };
+        },
+      },
+      fetchImpl: async (url, init) => {
+        const match = /\/work-orders\/([^/]+)\/followup$/.exec(url);
+        if (match) {
+          if (JSON.parse(init.body).nextGoal === 'Rejected goal') {
+            return { ok: false, status: adapterType === 'dsh' ? 400 : 403, json: async () => ({ ok: false }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, receipt: {
+            persisted: true, registered: true, followupId: `fu_${match[1]}`, status: 'registered',
+          } }) };
+        }
+        if (url.endsWith('/messages')) saves.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+    await h.start('receipt-summary', '', {
+      isSuperMaster: true, sessionRole: 'super_master', turnProfile: 'super_master_interactive',
+      sourceMessageId: 'human', member: { role: 'owner', workspaceKey: 'family' }, reportFailureToHub: true,
+    });
+    assert.equal(saves.length, 1);
+    assert.equal(saves[0].status, 'completed');
+    assert.equal(saves[0].content, `${reply}\n\n持久跟进已登记（回执：fu_extra、fu_last）。`);
+  });
+
   test(`${adapterType}: Hub tool wrapper returns structured { ok: false, code, error } instead of throwing`, async (t) => {
     const starts = [];
     const runner = interactiveRunner(adapterType, (turn) => starts.push(turn));

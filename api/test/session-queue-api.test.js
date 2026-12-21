@@ -499,7 +499,7 @@ test('Super Master native Steer targets the active Copilot turn without dispatch
   assert.deepEqual(Object.keys(session.superMasterActiveTurns), []);
 });
 
-for (const mode of ['dispatch', 'reuse', 'registration failure']) {
+for (const mode of ['dispatch', 'reuse', 'registration rejection']) {
   test(`slow interactive investigation: ${mode}, FIFO, and durable wake only after terminal evidence`, async (t) => {
     const adapterType = mode === 'reuse' ? 'copilot-cli' : 'dsh';
     const { store, events, destinations } = await fixture(t, adapterType);
@@ -604,10 +604,11 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
             assert.equal(retry.workOrder.workOrderId, first.workOrder.workOrderId);
           } else {
             const args = { workOrderId: orderId, action: 'register', ...followup };
-            if (mode === 'registration failure') args.precondition = { kind: 'pr_merged' };
+            if (mode === 'registration rejection') args.precondition = { kind: 'pr_merged' };
             const result = await tool('manage_task_followup')(args);
-            assert.equal(result.ok, mode !== 'registration failure');
+            assert.equal(result.ok, mode !== 'registration rejection');
             if (result.ok) assert.equal(result.receipt.persisted, true);
+            else assert.equal(result.httpStatus, 400);
           }
           return { text: 'A: source cannot run an isolated read; log contents remain unknown.' };
         },
@@ -651,9 +652,9 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
     const answer = messages.find((msg) => msg.role === 'assistant' && msg.turnId === a.turnId);
     assert.match(answer.content, /log contents remain unknown/);
     assert.equal(answer.reasoningMeta.probeCircuitBroken, true);
-    assert.equal(answer.reasoningMeta.handoff, mode === 'registration failure' ? 'unconfirmed' : 'registered');
-    if (mode === 'registration failure') {
-      assert.match(answer.content, /未确认持久交接回执/);
+    assert.equal(answer.reasoningMeta.handoff, mode === 'registration rejection' ? 'none' : 'registered');
+    if (mode === 'registration rejection') {
+      assert.doesNotMatch(answer.content, /未确认持久交接回执/);
       assert.doesNotMatch(answer.content, /已登记/);
       assert.equal(Boolean(inFlight.followupHook?.followupId), false);
     } else {
@@ -675,7 +676,7 @@ for (const mode of ['dispatch', 'reuse', 'registration failure']) {
     await reconcileAllExpiredRoomBatches(store);
     const terminal = await store.getWorkOrder('s', orderId);
     assert.equal(terminal.status, 'completed');
-    if (mode === 'registration failure') {
+    if (mode === 'registration rejection') {
       assert.equal(Boolean(terminal.followupHook?.wakeTurnId), false);
     } else {
       assert.equal(terminal.followupHook.wakeAttempts, 1, JSON.stringify({
