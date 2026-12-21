@@ -151,6 +151,8 @@ async function runnerTransitionPatch(store, session, target, member, nodeMap, me
     lastCompactedAt: new Date().toISOString(),
     lastCompactedContextMessages: session.contextMessages || 0,
     lastCompactedContextBytes: session.contextBytes || 0,
+    lastCompactedApiCalls: session.sessionApiCalls || 0,
+    contextPeakTokens: 0,
     compactCheckpoint: buildCompactCheckpoint({ session, messages, activeWorkOrders }),
     dshSessionId: '',
     nativeContextSessionId: '',

@@ -191,11 +191,20 @@ function messagePage(messages, totalCount, hasMore) {
 }
 
 function contextPressurePatch(session, message) {
-  if (!session.isSuperMaster) return {};
-  if (message.role === 'assistant' && message.hidden === true) return {};
+  if (!session.isSuperMaster && session.sessionRole !== 'project_coordinator') return {};
+  const meta = message.reasoningMeta;
+  const turnApiCalls = Number.isSafeInteger(meta?.apiCalls) && meta.apiCalls > 0 ? meta.apiCalls : 0;
+  const turnPeakTokens = Number.isSafeInteger(meta?.peakContextTokens) && meta.peakContextTokens > 0 ? meta.peakContextTokens : 0;
+  const usagePatch = {
+    ...(turnApiCalls > 0 ? { sessionApiCalls: (Number(session.sessionApiCalls) || 0) + turnApiCalls } : {}),
+    ...(turnPeakTokens > 0 && turnPeakTokens > (Number(session.contextPeakTokens) || 0)
+      ? { contextPeakTokens: turnPeakTokens } : {}),
+  };
+  if (message.role === 'assistant' && message.hidden === true) return usagePatch;
   const { formatHandoverMessage } = require('./superMaster');
   const pointer = message.role === 'system' && (message.dispatchMeta?.workOrderId || message.superMasterVerificationMeta?.workOrderId);
   return {
+    ...usagePatch,
     contextMessages: (session.contextMessages || 0) + (['user', 'assistant'].includes(message.role) ? 1 : 0),
     contextBytes: (session.contextBytes || 0) + Buffer.byteLength(pointer ? formatHandoverMessage(message) : String(message.content || '')),
   };
@@ -206,7 +215,7 @@ function messageResetMeta({ role, resetMeta }) {
   if (role !== 'system' || typeof previousSessionId !== 'string' || !previousSessionId
     || sanitizeId(previousSessionId) !== previousSessionId) return {};
   const meta = { previousSessionId };
-  if (resetMeta.automatic === true && ['native_checkpoint_recovery', 'legacy_pressure'].includes(resetMeta.reason)) {
+  if (resetMeta.automatic === true && ['native_checkpoint_recovery', 'legacy_pressure', 'context_hard_cap', 'api_call_hard_cap'].includes(resetMeta.reason)) {
     meta.automatic = true;
     meta.reason = resetMeta.reason;
   }

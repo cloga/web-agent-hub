@@ -3579,6 +3579,7 @@ export class WebAgentHubBridge {
         ...(typeof rawTel?.clientReused === 'boolean' ? { clientReused: rawTel.clientReused } : {}),
         ...(typeof rawTel?.sessionReused === 'boolean' ? { sessionReused: rawTel.sessionReused } : {}),
         ...(toolTrace.traceIncomplete ? {} : { toolCalls: toolTrace.totalCount }),
+        ...(rawTel?.apiCalls > 0 ? { apiCalls: Math.round(rawTel.apiCalls) } : {}), ...(rawTel?.peakContextTokens > 0 ? { peakContextTokens: Math.round(rawTel.peakContextTokens) } : {}),
         toolFailures,
         ...(executionTelemetry.toolBreakdown.length ? {
           ...executionTelemetry,

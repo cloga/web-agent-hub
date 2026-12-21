@@ -73,6 +73,8 @@ function projectCheckpointPatch(session, messages, activeWorkOrders) {
     lastCompactedAt: new Date().toISOString(),
     lastCompactedContextMessages: session.contextMessages || 0,
     lastCompactedContextBytes: session.contextBytes || 0,
+    lastCompactedApiCalls: session.sessionApiCalls || 0,
+    contextPeakTokens: 0,
   };
 }
 

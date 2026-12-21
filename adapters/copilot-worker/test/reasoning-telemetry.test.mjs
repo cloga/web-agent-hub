@@ -66,6 +66,8 @@ test('runner (SDK): telemetry records ttftMs, toolCalls/Failures, and effortFall
   assert.equal(res.telemetry.configuredEffort, undefined);
   assert.equal(res.responseEvidence, undefined);
   assert.equal(res.telemetry.effortFallback, true);
+  assert.equal(res.telemetry.apiCalls, 1);
+  assert.equal(res.telemetry.peakContextTokens, 25);
   assert.deepEqual(res.copilotUsage, { currentTokens: 25, tokenLimit: 100, inputTokens: 12, outputTokens: 0 });
 });
 

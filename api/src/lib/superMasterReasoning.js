@@ -308,6 +308,10 @@ function sanitizeTurnTelemetry(raw) {
   }
   const toolCalls = boundedInt(raw.toolCalls, 10000);
   if (toolCalls !== null) out.toolCalls = toolCalls;
+  const apiCalls = boundedInt(raw.apiCalls, 10000);
+  if (apiCalls !== null && apiCalls > 0) out.apiCalls = apiCalls;
+  const peakContextTokens = boundedInt(raw.peakContextTokens, 10_000_000);
+  if (peakContextTokens !== null && peakContextTokens > 0) out.peakContextTokens = peakContextTokens;
   const toolFailures = boundedInt(raw.toolFailures, 10000);
   if (toolFailures !== null) out.toolFailures = toolFailures;
   Object.assign(out, sanitizeToolExecutionTelemetry(raw, toolFailures ?? 0));
@@ -397,6 +401,7 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
   }
   if (replyNodeAlias) meta.replyNodeAlias = replyNodeAlias;
   for (const key of ['configuredEffort', 'configuredModel', 'copilotAccount', 'responseEvidence',
+    'apiCalls', 'peakContextTokens',
     'toolBreakdown', 'failureKinds', 'actionableToolFailures', 'toolBreakdownTruncated']) {
     if (safeTelemetry?.[key] !== undefined) meta[key] = safeTelemetry[key];
   }

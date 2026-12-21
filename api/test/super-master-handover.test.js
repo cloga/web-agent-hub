@@ -501,6 +501,51 @@ test('phase search reports phase, per-phase, total-message, result and payload c
   assert.equal(payload.truncated, true);
 });
 
+test('coordinator hard caps trigger automatic phase rollover at 180K context or 60 API calls even with nativeContext', async (t) => {
+  const { coordinatorContextSwitchReason } = require('../src/lib/coordinatorContext');
+  const { rolloverCoordinatorAfterTurn } = require('../src/lib/coordinatorPhase');
+  const { store } = await fixture(t);
+  const sdkHost = { hostId: 'a', adapterType: 'copilot-cli', controlPlane: { sdkAvailable: true } };
+  await store.upsertHost({ ...sdkHost, status: 'online', capabilities: ['super_master'] });
+  await store.updateSession('sm', { nativeContextSessionId: 'sdk-ctx-1' });
+
+  // Below both hard caps with nativeContext active -> stays on current phase.
+  await store.appendMessage('sm', {
+    messageId: 'm_cap_1', turnId: 't_cap_1', role: 'assistant', content: 'ok', hidden: true,
+    reasoningMeta: { apiCalls: 59, peakContextTokens: 179_999 },
+  });
+  let current = await store.getSession('sm');
+  assert.equal(current.sessionApiCalls, 59);
+  assert.equal(current.contextPeakTokens, 179_999);
+  assert.equal(coordinatorContextSwitchReason(current, [], sdkHost), '');
+
+  // Hitting 60 API calls (including hidden background wakes) forces api_call_hard_cap rollover.
+  await store.appendMessage('sm', {
+    messageId: 'm_cap_2', turnId: 't_cap_2', role: 'assistant', content: 'ok', hidden: true,
+    reasoningMeta: { apiCalls: 1, peakContextTokens: 120_000 },
+  });
+  current = await store.getSession('sm');
+  assert.equal(coordinatorContextSwitchReason(current, [], sdkHost), 'api_call_hard_cap');
+  const phase1 = await rolloverCoordinatorAfterTurn(store, current);
+  assert.equal(phase1?.automatic, true);
+  assert.equal(phase1?.reason, 'api_call_hard_cap');
+  const next1 = await store.getSession(phase1.sessionId);
+  assert.equal(next1.sessionApiCalls || 0, 0);
+  assert.equal(next1.contextPeakTokens || 0, 0);
+
+  // Hitting 180K peakContextTokens forces context_hard_cap rollover even with 1 API call.
+  await store.updateSession(next1.sessionId, { nativeContextSessionId: 'sdk-ctx-2' });
+  await store.appendMessage(next1.sessionId, {
+    messageId: 'm_cap_3', turnId: 't_cap_3', role: 'assistant', content: 'large',
+    reasoningMeta: { apiCalls: 1, peakContextTokens: 180_000 },
+  });
+  const current2 = await store.getSession(next1.sessionId);
+  assert.equal(coordinatorContextSwitchReason(current2, [], sdkHost), 'context_hard_cap');
+  const phase2 = await rolloverCoordinatorAfterTurn(store, current2);
+  assert.equal(phase2?.automatic, true);
+  assert.equal(phase2?.reason, 'context_hard_cap');
+});
+
 test('completion retries on a migrated host return the committed message without duplicates', async (t) => {
   const { store, submit, switchHost, reply } = await fixture(t);
   await switchHost('b');

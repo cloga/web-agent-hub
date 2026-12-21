@@ -3117,6 +3117,8 @@ export function createCopilotRunner({
       const mcpMeta = { servers: new Map() };
       let contextUsage = null;
       let assistantUsage = null;
+      let turnApiCalls = 0;
+      let peakContextTokens = 0;
       let configuredModel = '';
       const askLifecycle = isAsk ? ctx.askLifecycle : null;
       let askTurnStarted = false;
@@ -3141,8 +3143,20 @@ export function createCopilotRunner({
           }
           if (enteredSendAndWait && !isAsk) {
             const usage = readCopilotUsageEvent(ev);
-            if (usage && evType === 'session.usage_info') contextUsage = usage;
-            else if (usage) assistantUsage = usage;
+            if (usage && evType === 'session.usage_info') {
+              contextUsage = usage;
+              if (Number.isSafeInteger(usage.currentTokens) && usage.currentTokens > peakContextTokens) {
+                peakContextTokens = usage.currentTokens;
+              }
+              ctx.runawayGuard?.observeApiUsage({ currentTokens: usage.currentTokens });
+            } else if (usage) {
+              assistantUsage = usage;
+              turnApiCalls += 1;
+              if (Number.isSafeInteger(usage.inputTokens) && usage.inputTokens > peakContextTokens) {
+                peakContextTokens = usage.inputTokens;
+              }
+              ctx.runawayGuard?.observeApiUsage({ inputTokens: usage.inputTokens, apiCalls: 1 });
+            }
           }
           if (!ev?.checkpoint && hasCopilotProgress(evType, evData)) activity.touch();
           if (!ev?.agentId && !ev?.checkpoint) {
@@ -3296,6 +3310,8 @@ export function createCopilotRunner({
            ...(contextUsage || assistantUsage ? { copilotUsage: { ...contextUsage, ...assistantUsage } } : {}),
           telemetry: {
             ...telemetry.snapshot(),
+            ...(turnApiCalls > 0 ? { apiCalls: turnApiCalls } : {}),
+            ...(peakContextTokens > 0 ? { peakContextTokens } : {}),
             // Acceptance by the SDK describes the session configuration, not the response.
             ...(!usedEffortFallback && reasoningEffort ? { configuredEffort: reasoningEffort } : {}),
             ...(accountCtx.account ? { copilotAccount: accountCtx.account } : {}),

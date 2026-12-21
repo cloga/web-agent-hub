@@ -4,6 +4,10 @@ import { safeToolIdentifier } from './tool-telemetry.mjs';
 
 export const DEFAULT_TURN_TOOL_CALL_WARN = 150;
 export const DEFAULT_TURN_TOOL_CALL_CAP = 300;
+export const DEFAULT_TURN_CONTEXT_TOKEN_WARN = 140_000;
+export const DEFAULT_TURN_CONTEXT_TOKEN_CAP = 180_000;
+export const DEFAULT_TURN_API_CALL_WARN = 45;
+export const DEFAULT_TURN_API_CALL_CAP = 60;
 export const DEFAULT_SUBAGENT_STEP_WARN = 80;
 export const DEFAULT_SUBAGENT_STEP_CAP = 200;
 export const DEFAULT_CRITIC_SUBAGENT_STEP_WARN = 60;
@@ -135,6 +139,10 @@ export function resolveRunawayBudgets({
   env = process.env,
   toolCallWarn,
   toolCallCap,
+  contextTokenWarn,
+  contextTokenCap,
+  apiCallWarn,
+  apiCallCap,
   subagentStepWarn,
   subagentStepCap,
   criticSubagentStepWarn,
@@ -145,6 +153,10 @@ export function resolveRunawayBudgets({
   return {
     toolCallWarn: parseBudget(toolCallWarn ?? env?.HUB_TURN_TOOL_CALL_WARN, DEFAULT_TURN_TOOL_CALL_WARN),
     toolCallCap: parseBudget(toolCallCap ?? env?.HUB_TURN_TOOL_CALL_CAP, DEFAULT_TURN_TOOL_CALL_CAP),
+    contextTokenWarn: parseBudget(contextTokenWarn ?? env?.HUB_TURN_CONTEXT_TOKEN_WARN, DEFAULT_TURN_CONTEXT_TOKEN_WARN),
+    contextTokenCap: parseBudget(contextTokenCap ?? env?.HUB_TURN_CONTEXT_TOKEN_CAP, DEFAULT_TURN_CONTEXT_TOKEN_CAP),
+    apiCallWarn: parseBudget(apiCallWarn ?? env?.HUB_TURN_API_CALL_WARN, DEFAULT_TURN_API_CALL_WARN),
+    apiCallCap: parseBudget(apiCallCap ?? env?.HUB_TURN_API_CALL_CAP, DEFAULT_TURN_API_CALL_CAP),
     subagentStepWarn: parseBudget(subagentStepWarn ?? env?.HUB_SUBAGENT_STEP_WARN, DEFAULT_SUBAGENT_STEP_WARN),
     subagentStepCap: parseBudget(subagentStepCap ?? env?.HUB_SUBAGENT_STEP_CAP, DEFAULT_SUBAGENT_STEP_CAP),
     criticSubagentStepWarn: parseBudget(
@@ -170,6 +182,10 @@ export function createTurnRunawayGuard({
 } = {}) {
   const budgets = resolveRunawayBudgets({ env, ...budgetOverrides });
   let rootToolCalls = 0;
+  let turnApiCalls = 0;
+  let peakContextTokens = 0;
+  let contextTokenWarned = false;
+  let apiCallWarned = false;
   let criticRounds = 0;
   let maxSubagentSteps = 0;
   let maxCriticSubagentSteps = 0;
@@ -360,11 +376,46 @@ export function createTurnRunawayGuard({
     return alert;
   };
 
+  const observeApiUsage = ({ currentTokens, inputTokens, apiCalls = 0 } = {}) => {
+    const safeCurrent = Number.isSafeInteger(currentTokens) && currentTokens > 0 ? currentTokens : 0;
+    const safeInput = Number.isSafeInteger(inputTokens) && inputTokens > 0 ? inputTokens : 0;
+    const safeCalls = Number.isSafeInteger(apiCalls) && apiCalls > 0 ? apiCalls : 0;
+    if (safeCurrent > peakContextTokens) peakContextTokens = safeCurrent;
+    if (safeInput > peakContextTokens) peakContextTokens = safeInput;
+    if (safeCalls > 0) turnApiCalls += safeCalls;
+    if (breach || wrapup) return null;
+    const { contextTokenWarn, contextTokenCap, apiCallWarn, apiCallCap } = budgets;
+    if (contextTokenCap > 0 && peakContextTokens >= contextTokenCap) {
+      return enterWrapup(root, { code: 'context_token_cap_wrapup', count: peakContextTokens, limit: contextTokenCap },
+        `本轮上下文体积达到硬封顶（${peakContextTokens}/${contextTokenCap} tokens）`, 'context_token_cap');
+    }
+    if (apiCallCap > 0 && turnApiCalls >= apiCallCap) {
+      return enterWrapup(root, { code: 'api_call_cap_wrapup', count: turnApiCalls, limit: apiCallCap },
+        `本轮 API 调用次数达到硬封顶（${turnApiCalls}/${apiCallCap}）`, 'api_call_cap');
+    }
+    if (!contextTokenWarned && contextTokenWarn > 0 && peakContextTokens >= contextTokenWarn) {
+      contextTokenWarned = true;
+      return emitWarning(root, {
+        code: 'context_token_warn', stage: 'nudge', severity: 'warning', count: peakContextTokens, limit: contextTokenWarn,
+        label: `上下文预算提醒：当前上下文已达 ${peakContextTokens} tokens（硬封顶 ${contextTokenCap || contextTokenWarn}），请尽快收口或输出精简 Handover Snapshot。`,
+      }, 'Context is approaching the hard cap. Wrap up or prepare a compact handover snapshot now.');
+    }
+    if (!apiCallWarned && apiCallWarn > 0 && turnApiCalls >= apiCallWarn) {
+      apiCallWarned = true;
+      return emitWarning(root, {
+        code: 'api_call_warn', stage: 'nudge', severity: 'warning', count: turnApiCalls, limit: apiCallWarn,
+        label: `调用预算提醒：本轮 API 调用已达 ${turnApiCalls} 次（硬封顶 ${apiCallCap || apiCallWarn}），请尽快收口或输出精简 Handover Snapshot。`,
+      }, 'API calls are approaching the hard cap. Wrap up or prepare a compact handover snapshot now.');
+    }
+    return null;
+  };
+
   return {
     budgets,
     observeRootToolStart,
     observeToolFinish,
     observeSubagentEvent,
+    observeApiUsage,
     takePendingNudge(subId = '') {
       if (breach) return;
       if (wrapup) {
@@ -392,6 +443,8 @@ export function createTurnRunawayGuard({
       breach,
       stats: {
         rootToolCalls,
+        turnApiCalls,
+        peakContextTokens,
         maxSubagentSteps,
         maxCriticSubagentSteps,
         criticRounds,

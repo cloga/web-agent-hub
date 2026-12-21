@@ -18,6 +18,10 @@ test('runawayGuard: resolves default budgets, env overrides, and 0-disables', ()
   assert.deepEqual(defaults, {
     toolCallWarn: 150,
     toolCallCap: 300,
+    contextTokenWarn: 140_000,
+    contextTokenCap: 180_000,
+    apiCallWarn: 45,
+    apiCallCap: 60,
     subagentStepWarn: 80,
     subagentStepCap: 200,
     criticSubagentStepWarn: 60,
@@ -46,6 +50,39 @@ test('runawayGuard: resolves default budgets, env overrides, and 0-disables', ()
   assert.equal(custom.subagentStepCap, 200);
   assert.equal(custom.criticRoundWarn, 2);
   assert.equal(custom.criticRoundCap, 4);
+});
+
+test('runawayGuard: enforces 180K context token and 60 API-call hard caps with wrapup and 0-disables', () => {
+  const ctxAlerts = [];
+  const ctxGuard = createTurnRunawayGuard({
+    contextTokenWarn: 140_000,
+    contextTokenCap: 180_000,
+    apiCallWarn: 0,
+    apiCallCap: 0,
+    onWarn: (a) => ctxAlerts.push(a),
+  });
+  assert.equal(ctxGuard.observeApiUsage({ currentTokens: 100_000, apiCalls: 1 }), null);
+  const w1 = ctxGuard.observeApiUsage({ currentTokens: 145_000, apiCalls: 1 });
+  assert.equal(w1?.code, 'context_token_warn');
+  const cap1 = ctxGuard.observeApiUsage({ inputTokens: 182_000, apiCalls: 1 });
+  assert.equal(cap1?.code, 'context_token_cap_wrapup');
+  assert.equal(cap1?.stage, 'wrapup');
+  assert.equal(ctxGuard.snapshot().stats.peakContextTokens, 182_000);
+  assert.equal(ctxGuard.snapshot().stats.turnApiCalls, 3);
+  assert.match(ctxGuard.denyToolForWrapup('view', 'after-ctx-cap'), /Stop calling/);
+
+  const callGuard = createTurnRunawayGuard({
+    contextTokenWarn: 0,
+    contextTokenCap: 0,
+    apiCallWarn: 2,
+    apiCallCap: 3,
+  });
+  assert.equal(callGuard.observeApiUsage({ inputTokens: 10_000, apiCalls: 1 }), null);
+  assert.equal(callGuard.observeApiUsage({ inputTokens: 10_000, apiCalls: 1 })?.code, 'api_call_warn');
+  const cap2 = callGuard.observeApiUsage({ inputTokens: 10_000, apiCalls: 1 });
+  assert.equal(cap2?.code, 'api_call_cap_wrapup');
+  assert.equal(cap2?.count, 3);
+  assert.equal(cap2?.limit, 3);
 });
 
 test('runawayGuard: ignores lifecycle tools during counting and wrap-up, and breaches once after grace', () => {
