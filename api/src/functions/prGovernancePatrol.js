@@ -1,6 +1,7 @@
 'use strict';
 
 const { app } = require('@azure/functions');
+const { isPollingMonitoringEnabled } = require('../lib/pollingMonitorConfig');
 const { getStore } = require('../lib/store');
 const { resolveGovernanceCaller } = require('../lib/prGovernanceAuth');
 const {
@@ -155,7 +156,7 @@ app.http('superMasterPrGovernance', {
   handler: (request) => handlePrGovernance(request),
 });
 
-if (typeof app.timer === 'function') {
+if (typeof app.timer === 'function' && isPollingMonitoringEnabled()) {
   app.timer('prGovernancePatrolSweep', {
     schedule: '0 */15 * * * *',
     handler: (timer, context) => runPrGovernancePatrolSweep(timer, context),

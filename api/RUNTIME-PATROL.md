@@ -1,5 +1,16 @@
 # Runtime anomaly inbox and patrol foundation
 
+## Automatic polling is opt-in (2026-12-21)
+
+Set the API app setting `HUB_ENABLE_POLLING_MONITORS` to `1` or `true`
+(case-insensitive, surrounding whitespace ignored) to enable Super Master
+cadence, PR governance patrol, factory metamonitor, issue omission patrol
+timers, and patrol-initiated LLM wakes. Unset or any other value leaves these
+off. Room batch timeouts, WatchBatch, queue recovery, follow-up hooks,
+terminal wakes, dependency dequeue, and verification retries still run.
+Manual read-only GETs remain available with no model calls; stored patrol
+snapshots can become stale while automatic polling is off.
+
 ## Work-order closure (2026-12-17, #517)
 
 - A continuation without a replacement follow-up registers a fresh hook with

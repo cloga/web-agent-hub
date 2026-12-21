@@ -1355,6 +1355,7 @@ test('active lead triage directory exposes only budgeted ACL-visible routing and
 
 test('due cadence gets the heartbeat budget before a competing room sweep, which runs on the next heartbeat', async (t) => {
   await createAskFixture(t, ['worker']);
+  process.env.HUB_ENABLE_POLLING_MONITORS = '1';
   const sessions = require('../src/functions/sessions');
   const calls = [];
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
@@ -1374,6 +1375,7 @@ test('due cadence gets the heartbeat budget before a competing room sweep, which
 
 test('cadence failure is explicit but cannot block authenticated heartbeat and pending-turn discovery', async (t) => {
   const { store } = await createAskFixture(t, ['worker']);
+  process.env.HUB_ENABLE_POLLING_MONITORS = '1';
   const diagnostics = [];
   t.mock.method(console, 'error', (...args) => diagnostics.push(args));
   t.mock.method(require('../src/functions/sessions'), 'runSuperMasterAutomationTick', async () => {
@@ -1980,6 +1982,7 @@ test('directory reconciles only queued_blocked orders with durable closure evide
 
 test('heartbeat throttles super-master cadence per host and isolates recoverHostQueues failures', async (t) => {
   await createAskFixture(t, ['worker']);
+  process.env.HUB_ENABLE_POLLING_MONITORS = '1';
   let cadenceCalls = 0;
   const diagnostics = [];
   t.mock.method(console, 'error', (...args) => diagnostics.push(args));

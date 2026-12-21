@@ -1,6 +1,7 @@
 'use strict';
 
 const { app } = require('@azure/functions');
+const { isPollingMonitoringEnabled } = require('../lib/pollingMonitorConfig');
 const { authenticateMemberRequest } = require('../lib/auth');
 const { getStore } = require('../lib/store');
 const { runIssueOmissionPatrol } = require('../lib/issueOmissionPatrol');
@@ -30,7 +31,7 @@ app.http('issueOmissionPatrol', {
   handler: handleIssueOmissionPatrol,
 });
 
-if (typeof app.timer === 'function') {
+if (typeof app.timer === 'function' && isPollingMonitoringEnabled()) {
   app.timer('issueOmissionPatrolSweep', {
     schedule: '0 10 * * * *',
     handler: async (_timer, context) => {

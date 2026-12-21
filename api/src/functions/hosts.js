@@ -5,6 +5,7 @@ const { heartbeatClaimTransition, scheduleWorkOrderClaim } = require('../lib/wor
 
 const crypto = require('node:crypto');
 const { app } = require('@azure/functions');
+const { isPollingMonitoringEnabled } = require('../lib/pollingMonitorConfig');
 const {
   authenticateHostRequestAsync,
   authenticateMemberRequest,
@@ -618,6 +619,7 @@ async function handleHostHeartbeat(request) {
   }
   await recordHostGhPushContradiction(store, record);
   const hbState = getHeartbeatRuntimeState(store);
+  const pollingEnabled = isPollingMonitoringEnabled();
   const nowMs = Date.now();
   const maintenanceDeadlineAt = requestStartedAtMs + HEARTBEAT_MAINTENANCE_CUTOFF_MS;
   const { hostId } = hostAuth;
@@ -626,7 +628,7 @@ async function handleHostHeartbeat(request) {
   const cadenceBudgetMs = maintenanceDeadlineAt - nowMs;
   let automationFailure;
   // Give cadence first use of the shared budget; the cooperative room sweep can use what remains.
-  if (cadenceDue && !cadenceRunning && cadenceBudgetMs >= 2 * HEARTBEAT_MAINTENANCE_MIN_MS) {
+  if (pollingEnabled && cadenceDue && !cadenceRunning && cadenceBudgetMs >= 2 * HEARTBEAT_MAINTENANCE_MIN_MS) {
     hbState.cadenceNextAt.set(hostId, nowMs + HEARTBEAT_CADENCE_RETRY_MS);
     hbState.cadenceInFlight.add(hostId);
     const cadence = withRoomSweepDeadline(maintenanceDeadlineAt - HEARTBEAT_MAINTENANCE_MIN_MS,
@@ -653,7 +655,7 @@ async function handleHostHeartbeat(request) {
       console.error('[hosts.heartbeat] Room batch sweep degraded; heartbeat continues.', error.message);
     })
     : null;
-  const patrols = hasCadenceInFlight ? [] : [
+  const patrols = !pollingEnabled || hasCadenceInFlight ? [] : [
     startHeartbeatPatrol(store, hbState, 'PR governance patrol',
       deadlineAtMs, prGovernance.runPrGovernancePatrolTick),
     startHeartbeatPatrol(store, hbState, 'factory metamonitor',

@@ -1,5 +1,6 @@
 'use strict';
 
+const { isPollingMonitoringEnabled } = require('./pollingMonitorConfig');
 const { randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { canMemberAccessSession, sha256Hex, toPublicMember } = require('./auth');
@@ -152,7 +153,10 @@ async function retractPatrolDispatch(store, session, turnId) {
   return Boolean(result);
 }
 
-async function wakeProjectLeadOnPatrol({ store, member, project, source, findings, nowMs = Date.now() }) {
+async function wakeProjectLeadOnPatrol({ store, member, project, source, findings, nowMs = Date.now(), env = process.env }) {
+  if (!isPollingMonitoringEnabled(env)) {
+    return { projectId: project?.projectId || null, source, reason: 'polling_monitors_disabled' };
+  }
   const result = (reason) => ({ projectId: project.projectId, source, reason });
   if (!SOURCES.has(source) || member?.role !== 'owner' || member.memberId !== project.ownerMemberId || project.archived) {
     return result('invalid_scope');

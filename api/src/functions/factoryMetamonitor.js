@@ -1,6 +1,7 @@
 'use strict';
 
 const { app } = require('@azure/functions');
+const { isPollingMonitoringEnabled } = require('../lib/pollingMonitorConfig');
 const { authenticateMemberRequest } = require('../lib/auth');
 const { redact } = require('../lib/anomalyInbox');
 const { withRoomSweepDeadline } = require('../lib/roomSweepDeadline');
@@ -180,7 +181,7 @@ for (const [name, route, methods, handler] of [
   app.http(name, { route, methods, authLevel: 'anonymous', handler });
 }
 
-if (typeof app.timer === 'function') {
+if (typeof app.timer === 'function' && isPollingMonitoringEnabled()) {
   // Independent 1-minute timer offset 30s from roomBatchTimeoutSweep (:00 every 1m) so a silent
   // sweep process cannot vouch for its own health and worst-case detection stays <= 5m P0 SLA.
   // Managed SWA does not execute this timer; host heartbeats drive the same leased check.

@@ -8,6 +8,7 @@ const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
 const crypto = require('node:crypto');
 const { redact, prepareRunawayTurnRecorder } = require('../lib/anomalyInbox');
 const { app } = require('@azure/functions');
+const { isPollingMonitoringEnabled } = require('../lib/pollingMonitorConfig');
 const {
   activeProjectForLead, canRequestProjectLeadLocalEdit, enableShareIfNotCoordinator, getProjectLeadLocalEditPolicy,
   isInteractiveProjectLead, isProjectCoordinator,
@@ -3583,7 +3584,7 @@ if (typeof app.timer === 'function') {
     schedule: '0 */1 * * * *',
     handler: async () => {
       await runRoomBatchSweepTick();
-      await runSuperMasterAutomationTick();
+      if (isPollingMonitoringEnabled()) await runSuperMasterAutomationTick();
     },
   });
 }

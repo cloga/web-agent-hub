@@ -3917,6 +3917,7 @@ test('force reset carries a recovered factory wake without granting the successo
   await store.saveSuperMasterPolicy('owner', { localEditPolicy: 'allow_edit' });
   assert.equal((await wakeSuperMasterOnStall({
     store, member: { memberId: 'owner', role: 'owner' }, source: 'factory_metamonitor', nowMs: Date.now(),
+    env: { HUB_ENABLE_POLLING_MONITORS: '1' },
     findings: [{ kind: 'critical_factory_health', plane: 'cadence', state: 'failed' }],
   })).reason, 'enqueued');
   const first = sent.find((event) => event.type === 'turn.start' && event.sessionId === 'sm');

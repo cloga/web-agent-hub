@@ -40,6 +40,7 @@ const ENV = {
   HUB_SESSION_SECRET: 'factory-metamonitor-test-secret-0123456789',
   HUB_MEMBERS_JSON: JSON.stringify(MEMBERS),
 };
+const POLLING_ENV = { ...ENV, HUB_ENABLE_POLLING_MONITORS: '1' };
 
 function loadFactoryFunctionsWithCapture() {
   const httpRoutes = [];
@@ -202,7 +203,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       return response;
     };
     assert.equal((await wakeSuperMasterOnStall({
-      store, source: 'factory_metamonitor', member: MEMBERS[0], nowMs: BASE_MS, submit,
+      store, source: 'factory_metamonitor', member: MEMBERS[0], nowMs: BASE_MS, submit, env: POLLING_ENV,
       findings: [{ kind: 'critical_factory_health', plane: 'cadence', state: 'failed' }],
     })).reason, 'enqueued');
     const pending = await store.listPendingTurns('h1');
@@ -237,7 +238,7 @@ test('throughput wakes keep owner, idle, host and per-source CAS cooldown gates'
   const key = `!throughput-wake:${sha256Hex('owner')}`;
   const submit = t.mock.fn(async () => ({ status: 202, jsonBody: { turnId: 'wake' } }));
   const wake = (overrides = {}) => wakeSuperMasterOnStall({
-    store, source: 'factory_metamonitor', member: MEMBERS[0], nowMs: BASE_MS, submit,
+    store, source: 'factory_metamonitor', member: MEMBERS[0], nowMs: BASE_MS, submit, env: POLLING_ENV,
     findings: [{ kind: 'critical_factory_health', plane: 'cadence', state: 'failed' }], ...overrides,
   });
   assert.equal((await wake({ member: MEMBERS[1] })).reason, 'owner_required');
@@ -284,7 +285,9 @@ test('Chief patrol preserves legacy cooldown and backs off stable findings until
   const submit = t.mock.fn(async () => ({ status: 202, jsonBody: { turnId: 'wake' } }));
   const wake = async (nowMs, findings = [first, second]) => {
     await store.upsertHost({ hostId: 'h1', adapterType: 'dsh', lastSeenAt: new Date(nowMs).toISOString() });
-    return (await wakeSuperMasterOnStall({ store, member: MEMBERS[0], source: 'factory_metamonitor', findings, nowMs, submit })).reason;
+    return (await wakeSuperMasterOnStall({
+      store, member: MEMBERS[0], source: 'factory_metamonitor', findings, nowMs, submit, env: POLLING_ENV,
+    })).reason;
   };
   await store.saveProtocolProbe(key, undefined, { factory_metamonitor: BASE_MS + hour });
   assert.equal(await wake(BASE_MS + hour - 1), 'cooldown');
@@ -312,7 +315,7 @@ test('Chief restores the previous backoff on rejection without overwriting anoth
   const wake = async (nowMs, submit) => {
     await store.upsertHost({ hostId: 'h1', adapterType: 'dsh', lastSeenAt: new Date(nowMs).toISOString() });
     return wakeSuperMasterOnStall({
-      store, source, member: MEMBERS[0], nowMs, submit,
+      store, source, member: MEMBERS[0], nowMs, submit, env: POLLING_ENV,
       findings: [{ kind: 'critical_factory_health', plane: 'cadence', state: 'failed' }],
     });
   };
@@ -359,7 +362,7 @@ test('Chief restarts backoff for a different platform cause on the same failed p
     t.mock.timers.setTime(nowMs);
     await store.upsertHost({ hostId: 'h1', adapterType: 'dsh', lastSeenAt: new Date(nowMs).toISOString() });
     await store.recordAnomaly({ category: 'api_5xx', source: 'verification_runtime', severity: 'critical', signalKey });
-    const report = await runFactoryMetamonitorTick({ store, env: ENV, nowMs });
+    const report = await runFactoryMetamonitorTick({ store, env: POLLING_ENV, nowMs });
     assert.equal(report.planes.verification.state, 'failed');
   };
   await observe(0, 'verifier_capacity_lost');
@@ -1520,8 +1523,21 @@ test('AzureStorageStore-compatible _getRoomBatchSweepEntity and ETag CAS parity'
   assert.equal(res.planes.roomBatchSweep.lastSuccessAt, new Date(BASE_MS).toISOString());
 });
 
-test('HTTP endpoints and independent timer: auth, plane filter, read-only GET, heartbeat self-check', async () => {
-  const { mod, httpRoutes, timers } = loadFactoryFunctionsWithCapture();
+test('independent factory timer preserves its schedule when polling is enabled', (t) => {
+  const previous = process.env.HUB_ENABLE_POLLING_MONITORS;
+  process.env.HUB_ENABLE_POLLING_MONITORS = '1';
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUB_ENABLE_POLLING_MONITORS;
+    else process.env.HUB_ENABLE_POLLING_MONITORS = previous;
+  });
+  const { timers } = loadFactoryFunctionsWithCapture();
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].name, 'factoryMetamonitorSweep');
+  assert.equal(timers[0].schedule, '30 */1 * * * *');
+});
+
+test('HTTP endpoints: auth, plane filter, read-only GET, heartbeat self-check', async () => {
+  const { mod, httpRoutes } = loadFactoryFunctionsWithCapture();
   assert.deepEqual(
     httpRoutes.map((r) => `${r.methods.join(',')} ${r.route}`).sort(),
     [
@@ -1530,10 +1546,6 @@ test('HTTP endpoints and independent timer: auth, plane filter, read-only GET, h
       'POST super-master/factory-health/check',
     ],
   );
-  assert.equal(timers.length, 1);
-  assert.equal(timers[0].name, 'factoryMetamonitorSweep');
-  assert.equal(timers[0].schedule, '30 */1 * * * *');
-
   const { store } = await seedHealthyFactory(BASE_MS);
   const ownerCookie = buildSessionCookie(signSessionToken('owner', ENV)).split(';')[0];
   const readerCookie = buildSessionCookie(signSessionToken('reader', ENV)).split(';')[0];
