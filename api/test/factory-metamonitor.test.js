@@ -1485,7 +1485,7 @@ test('strict read-only invariant and zero collision with protocolLive probes', a
     { store, env: ENV },
   );
   assert.equal(probeRead.status, 200);
-  const hb = await readFactoryMetamonitorHeartbeat({ store, nowMs: BASE_MS + 35_000 });
+  const hb = await readFactoryMetamonitorHeartbeat({ store, nowMs: BASE_MS + 35_000, env: POLLING_ENV });
   assert.equal(hb.ok, true);
   assert.equal(hb.checkCount, 1);
 });
@@ -1536,6 +1536,104 @@ test('independent factory timer preserves its schedule when polling is enabled',
   assert.equal(timers[0].schedule, '30 */1 * * * *');
 });
 
+test('default-off factory health GET reports paused cadence and retains live room sweep faults', async () => {
+  const { mod } = loadFactoryFunctionsWithCapture();
+  const { store, sm } = await seedHealthyFactory();
+  await store.updateSession(sm.sessionId, { superMasterCadence: { tasks: {} } });
+  const cookie = buildSessionCookie(signSessionToken('owner', ENV)).split(';')[0];
+  const response = await mod.handleFactoryHealthGet(makeHttpRequest({ cookie }), null, {
+    store, env: ENV, nowMs: BASE_MS + 3 * MINUTE_MS,
+  });
+  assert.equal(response.status, 200);
+  const { planes, alerts, modelCalls, readOnly } = response.jsonBody;
+  assert.equal(planes.cadence.state, PLANE_STATES.PAUSED);
+  assert.equal(planes.cadence.reason, 'polling_monitors_disabled');
+  assert.equal(planes.roomBatchSweep.state, PLANE_STATES.MISSED_TRIGGER);
+  assert.deepEqual(alerts.filter((a) => a.severity === 'P0').map((a) => a.plane), ['roomBatchSweep']);
+  assert.equal(modelCalls, 0);
+  assert.equal(readOnly, true);
+  assert.equal(await store.getProtocolProbe(METAMONITOR_STATE_KEY), null);
+});
+
+test('default-off manual factory check persists a pause but no false critical cadence incident', async () => {
+  const { mod } = loadFactoryFunctionsWithCapture();
+  const { store, sm } = await seedHealthyFactory();
+  await store.updateSession(sm.sessionId, { superMasterCadence: { tasks: {} } });
+  const cookie = buildSessionCookie(signSessionToken('owner', ENV)).split(';')[0];
+  const options = { store, env: ENV, nowMs: BASE_MS + 3 * MINUTE_MS };
+  const request = makeHttpRequest({ cookie });
+  const response = await mod.handleFactoryHealthCheckPost(request, null, options);
+  assert.equal(response.status, 200);
+  const { planes, openedAlerts, persisted, modelCalls } = response.jsonBody;
+  assert.equal(persisted, true);
+  assert.equal(modelCalls, 0);
+  assert.equal(planes.cadence.state, PLANE_STATES.PAUSED);
+  assert.equal(planes.cadence.reason, 'polling_monitors_disabled');
+  assert.deepEqual(openedAlerts.filter((a) => a.severity === 'P0').map((a) => a.plane), ['roomBatchSweep']);
+  assert.deepEqual((await store.listAnomalies()).map((a) => a.source), ['factory_metamonitor:roomBatchSweep']);
+
+  const heartbeat = (await mod.handleFactoryHeartbeatGet(request, null, options)).jsonBody;
+  assert.equal(heartbeat.metamonitorStatus, PLANE_STATES.PAUSED);
+  assert.equal(heartbeat.stale, false, 'A recent manual snapshot is still fresh');
+  assert.equal(heartbeat.overallStatus, PLANE_STATES.MISSED_TRIGGER, 'A room sweep fault is still visible');
+
+  const optedIn = (await mod.handleFactoryHealthCheckPost(request, null, { ...options, env: POLLING_ENV })).jsonBody;
+  assert.equal(optedIn.planes.cadence.state, PLANE_STATES.MISSED_TRIGGER);
+  assert.ok(optedIn.openedAlerts.some((a) => a.plane === 'cadence' && a.severity === 'P0'));
+});
+
+test('default-off factory heartbeat distinguishes missing or stale patrol snapshots from active faults', async () => {
+  const { mod } = loadFactoryFunctionsWithCapture();
+  const store = new MemoryStore();
+  const cookie = buildSessionCookie(signSessionToken('owner', ENV)).split(';')[0];
+  const request = makeHttpRequest({ cookie });
+  const options = { store, env: ENV, nowMs: BASE_MS + 10 * MINUTE_MS };
+  const read = async (env = ENV) => {
+    const response = await mod.handleFactoryHeartbeatGet(request, null, { ...options, env });
+    assert.equal(response.status, 200);
+    assert.equal(response.jsonBody.readOnly, true);
+    assert.equal(response.jsonBody.modelCalls, 0);
+    return response.jsonBody;
+  };
+  assert.equal((await read(POLLING_ENV)).metamonitorStatus, PLANE_STATES.MISSED_TRIGGER);
+  const absent = await read();
+  assert.equal(absent.metamonitorStatus, PLANE_STATES.PAUSED);
+  assert.equal(absent.overallStatus, PLANE_STATES.PAUSED);
+  assert.equal(absent.reason, 'polling_monitors_disabled');
+  assert.equal(absent.lastCheckedAt, null);
+
+  const snapshot = {
+    lastCheckedAt: new Date(BASE_MS).toISOString(),
+    overallStatus: PLANE_STATES.MISSED_TRIGGER,
+    planeStates: { cadence: { state: PLANE_STATES.MISSED_TRIGGER }, verification: { state: PLANE_STATES.HEALTHY } },
+    alerts: { active: [{ plane: 'cadence', state: PLANE_STATES.MISSED_TRIGGER, severity: 'P0' }] },
+  };
+  await store.saveProtocolProbe(METAMONITOR_STATE_KEY, undefined, snapshot);
+  const cadenceOnly = await read();
+  assert.equal(cadenceOnly.stale, true);
+  assert.equal(cadenceOnly.metamonitorStatus, PLANE_STATES.PAUSED);
+  assert.equal(cadenceOnly.overallStatus, PLANE_STATES.PAUSED);
+  assert.equal(cadenceOnly.planeStates.cadence.state, PLANE_STATES.PAUSED);
+  assert.deepEqual(cadenceOnly.alerts, []);
+  const slot = await store.getProtocolProbe(METAMONITOR_STATE_KEY);
+  assert.deepEqual(slot.value, snapshot, 'Read-only projection must not rewrite persisted history');
+
+  snapshot.planeStates.verification.state = PLANE_STATES.FAILED;
+  snapshot.alerts.active.push({ plane: 'verification', state: PLANE_STATES.FAILED, severity: 'P0' });
+  await store.saveProtocolProbe(METAMONITOR_STATE_KEY, slot.etag, snapshot);
+  const activeFault = await read();
+  assert.equal(activeFault.metamonitorStatus, PLANE_STATES.PAUSED);
+  assert.equal(activeFault.overallStatus, PLANE_STATES.FAILED);
+  assert.equal(activeFault.activeAlertCount, 1);
+  assert.equal(activeFault.alerts[0].plane, 'verification');
+
+  const brokenStore = Object.create(store);
+  brokenStore.getProtocolProbe = async () => { throw new Error('State slot unavailable'); };
+  const unavailable = (await mod.handleFactoryHeartbeatGet(request, null, { ...options, store: brokenStore })).jsonBody;
+  assert.equal(unavailable.metamonitorStatus, PLANE_STATES.UNREADABLE);
+  assert.match(unavailable.readError, /State slot unavailable/);
+});
+
 test('HTTP endpoints: auth, plane filter, read-only GET, heartbeat self-check', async () => {
   const { mod, httpRoutes } = loadFactoryFunctionsWithCapture();
   assert.deepEqual(
@@ -1568,7 +1666,7 @@ test('HTTP endpoints: auth, plane filter, read-only GET, heartbeat self-check', 
   const hbEmpty = await mod.handleFactoryHeartbeatGet(
     makeHttpRequest({ cookie: ownerCookie, url: 'https://hub.example.test/api/super-master/factory-health/heartbeat' }),
     null,
-    { store, env: ENV, nowMs: BASE_MS + 30_000 },
+    { store, env: POLLING_ENV, nowMs: BASE_MS },
   );
   assert.equal(hbEmpty.status, 200);
   assert.equal(hbEmpty.headers['Cache-Control'], 'no-store');
@@ -1591,7 +1689,7 @@ test('HTTP endpoints: auth, plane filter, read-only GET, heartbeat self-check', 
   const postRes = await mod.handleFactoryHealthCheckPost(
     makeHttpRequest({ cookie: ownerCookie, url: 'https://hub.example.test/api/super-master/factory-health/check' }),
     null,
-    { store, env: ENV, nowMs: BASE_MS + 30_000 },
+    { store, env: POLLING_ENV, nowMs: BASE_MS + 30_000 },
   );
   assert.equal(postRes.status, 200);
   assert.equal(postRes.jsonBody.persisted, true);
@@ -1601,7 +1699,7 @@ test('HTTP endpoints: auth, plane filter, read-only GET, heartbeat self-check', 
   const hbFresh = await mod.handleFactoryHeartbeatGet(
     makeHttpRequest({ cookie: ownerCookie }),
     null,
-    { store, env: ENV, nowMs: BASE_MS + 90_000 },
+    { store, env: POLLING_ENV, nowMs: BASE_MS + 90_000 },
   );
   assert.equal(hbFresh.jsonBody.ok, true);
   assert.equal(hbFresh.jsonBody.stale, false);
@@ -1609,7 +1707,7 @@ test('HTTP endpoints: auth, plane filter, read-only GET, heartbeat self-check', 
   const hbStale = await mod.handleFactoryHeartbeatGet(
     makeHttpRequest({ cookie: ownerCookie }),
     null,
-    { store, env: ENV, nowMs: BASE_MS + 30_000 + P0_DETECTION_SLA_MS + 10_000 },
+    { store, env: POLLING_ENV, nowMs: BASE_MS + 30_000 + P0_DETECTION_SLA_MS + 10_000 },
   );
   assert.equal(hbStale.jsonBody.ok, false);
   assert.equal(hbStale.jsonBody.stale, true);

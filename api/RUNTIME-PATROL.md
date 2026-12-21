@@ -8,8 +8,10 @@ cadence, PR governance patrol, factory metamonitor, issue omission patrol
 timers, and patrol-initiated LLM wakes. Unset or any other value leaves these
 off. Room batch timeouts, WatchBatch, queue recovery, follow-up hooks,
 terminal wakes, dependency dequeue, and verification retries still run.
-Manual read-only GETs remain available with no model calls; stored patrol
-snapshots can become stale while automatic polling is off.
+Factory health reports cadence and metamonitor liveness as `paused` with
+reason `polling_monitors_disabled`, not as a missed trigger. Snapshot age
+and genuine active control-plane faults are still reported. Manual read-only
+GETs remain available with no model calls.
 
 ## Work-order closure (2026-12-17, #517)
 
