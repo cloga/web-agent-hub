@@ -2233,7 +2233,7 @@ export function createCopilotRunner({
     let session;
     let turnRef = null;
     let effectiveSdkSid = existingSid || '';
-    let usedEffortFallback = false;
+    let usedEffortFallback = false, sessionModeDirty = false;
     let nativeContextVerified = false;
     let healthy = false;
     let reconnect = false;
@@ -2982,7 +2982,11 @@ export function createCopilotRunner({
           nativeMode = 'interactive';
         }
       }
-      await syncNativeSessionMode(session, nativeMode);
+      const cachedWarmMode = sessionReused && !superMasterAutopilot && !turnLease?.warmSession?.agentModeFallback
+        ? normalizeNativeAgentMode(turnLease?.warmSession?.effectiveAgentMode) : '';
+      if (cachedWarmMode && (!nativeMode || cachedWarmMode === nativeMode)) {
+        telemetry.setAgentMode({ requested: desiredNativeMode, effective: cachedWarmMode, fallback: false });
+      } else await syncNativeSessionMode(session, nativeMode);
       nativeAutopilotActive = superMasterAutopilot && telemetry.snapshot().effectiveAgentMode === 'autopilot';
 
       if (scoped) {
@@ -3149,6 +3153,7 @@ export function createCopilotRunner({
               const observedMode = normalizeNativeAgentMode(evData.agentMode);
               if (observedMode) telemetry.observeAgentMode(observedMode);
             }
+            if (evType === 'session.mode_changed' || evType === 'session.autopilot_stopped') sessionModeDirty = true;
             if (askLifecycle && enteredSendAndWait && evType === 'assistant.turn_start' && !askTurnStarted) {
               askTurnStarted = true;
               askLifecycle.started?.();
@@ -3412,18 +3417,14 @@ export function createCopilotRunner({
             logger.warn('[copilot-worker] Copilot session cleanup failed; retiring pooled client.');
           }
         }
+        const warmModeSnapshot = canKeepWarmSession && !sessionModeDirty ? telemetry.snapshot() : null;
         await turnLease.release({
-          healthy: canReuseClient,
+          healthy: canReuseClient, replaceHandle: handle,
           warmSession: canKeepWarmSession ? {
-            session,
-            sessionId: effectiveSdkSid,
-            sessionKey,
-            model: safeModel,
-            reasoningEffort,
-            turnRef,
-            effortFallback: usedEffortFallback,
+            session, sessionId: effectiveSdkSid, sessionKey, model: safeModel, reasoningEffort, turnRef,
+            effortFallback: usedEffortFallback, effectiveAgentMode: warmModeSnapshot?.effectiveAgentMode || '',
+            agentModeFallback: Boolean(warmModeSnapshot?.agentModeFallback),
           } : null,
-          replaceHandle: handle,
         });
       } else {
         await safeStopClient(client);

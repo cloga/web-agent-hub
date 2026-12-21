@@ -17,6 +17,7 @@ function makeSdkFixture(t, {
   onSetReasoningEffort,
   supportsSetModel = true,
   supportsSetReasoningEffort = true,
+  modeRpc = null,
   failPingOnClient,
   failResumeDisconnectOnClient,
   runnerOptions = {},
@@ -38,6 +39,8 @@ function makeSdkFixture(t, {
       this.disconnected = [];
       this.modelSwitches = [];
       this.effortSwitches = [];
+      this.modeGets = 0;
+      this.modeSets = [];
       clients.push(this);
     }
     async start() {
@@ -78,17 +81,35 @@ function makeSdkFixture(t, {
             }
           },
         } : {}),
-        ...(supportsSetReasoningEffort ? {
+        ...((supportsSetReasoningEffort || modeRpc) ? {
           rpc: {
-            model: {
-              async setReasoningEffort(params) {
-                client.effortSwitches.push({ sessionId, ...params });
-                if (typeof onSetReasoningEffort === 'function') {
-                  await onSetReasoningEffort({ client, sessionId, ...params });
-                }
-                return { reasoningEffort: params?.reasoningEffort || '' };
+            ...(supportsSetReasoningEffort ? {
+              model: {
+                async setReasoningEffort(params) {
+                  client.effortSwitches.push({ sessionId, ...params });
+                  if (typeof onSetReasoningEffort === 'function') {
+                    await onSetReasoningEffort({ client, sessionId, ...params });
+                  }
+                  return { reasoningEffort: params?.reasoningEffort || '' };
+                },
               },
-            },
+            } : {}),
+            ...(modeRpc ? {
+              mode: {
+                async get() {
+                  client.modeGets += 1;
+                  return { mode: typeof modeRpc.get === 'function' ? await modeRpc.get({ client, sessionId }) : modeRpc.current };
+                },
+                async set(params) {
+                  client.modeSets.push({ sessionId, ...params });
+                  if (typeof modeRpc.set === 'function') {
+                    return modeRpc.set({ client, sessionId, params });
+                  }
+                  modeRpc.current = params.mode;
+                  return { mode: modeRpc.current, modeApplied: true };
+                },
+              },
+            } : {}),
           },
         } : {}),
         async sendAndWait(payload) {
@@ -427,6 +448,71 @@ test('turnPool strictly isolates member, workspaceDir, githubConfigDir, azureCon
   assert.equal(desktop2.telemetry.sessionReused, false);
   assert.ok(clients[0].disconnected.includes('desktop-sid-1'));
 });
+
+test('warm-reused 1:1 SDK session skips redundant rpc.mode.get and re-verifies after session.mode_changed or session.autopilot_stopped', async (t) => {
+  const modeRpc = { current: 'interactive' };
+  let turnIndex = 0;
+  const { root, clients, runner } = makeSdkFixture(t, {
+    modeRpc,
+    onSend({ emit }) {
+      turnIndex += 1;
+      if (turnIndex === 3) {
+        modeRpc.current = 'interactive';
+        emit({ type: 'session.mode_changed', data: { newMode: 'interactive' } });
+      } else if (turnIndex === 4) {
+        modeRpc.current = 'interactive';
+        emit({ type: 'session.autopilot_stopped', data: {} });
+      }
+      emit({ type: 'assistant.message_delta', data: { deltaContent: `reply-${turnIndex}` } });
+      emit({ type: 'assistant.message', data: { messageId: `m-${turnIndex}`, content: `reply-${turnIndex}` } });
+      emit({ type: 'session.idle', data: {} });
+    },
+  });
+  const base = {
+    sessionId: 'hub-direct-mode-cache',
+    executionMode: 'autopilot',
+    workspaceDir: root,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    prompt: 'hello',
+    onDelta() {},
+  };
+
+  // Turn 1 (cold): queries mode.get, switches interactive -> autopilot, verifies via mode.get.
+  const r1 = await runner.runTurn(base);
+  assert.equal(r1.telemetry.sessionReused, false);
+  assert.equal(r1.telemetry.effectiveAgentMode, 'autopilot');
+  assert.equal(clients[0].modeGets, 2);
+  assert.equal(clients[0].modeSets.length, 1);
+
+  // Turn 2 (warm): reuses cached verified mode with zero extra mode RPCs.
+  const r2 = await runner.runTurn(base);
+  assert.equal(r2.telemetry.sessionReused, true);
+  assert.equal(r2.telemetry.requestedAgentMode, 'autopilot');
+  assert.equal(r2.telemetry.effectiveAgentMode, 'autopilot');
+  assert.equal(r2.telemetry.agentModeFallback, undefined);
+  assert.equal(clients[0].modeGets, 2, 'warm turn must not call rpc.mode.get again');
+  assert.equal(clients[0].modeSets.length, 1);
+
+  // Turn 3 (warm): starts with zero mode RPCs, then emits session.mode_changed during execution.
+  const r3 = await runner.runTurn(base);
+  assert.equal(r3.telemetry.sessionReused, true);
+  assert.equal(clients[0].modeGets, 2);
+
+  // Turn 4 (warm after mode_changed): cache was invalidated so it re-verifies and re-applies autopilot.
+  const r4 = await runner.runTurn(base);
+  assert.equal(r4.telemetry.sessionReused, true);
+  assert.equal(r4.telemetry.effectiveAgentMode, 'autopilot');
+  assert.equal(clients[0].modeGets, 4, 'mode_changed must invalidate warm mode cache');
+  assert.equal(clients[0].modeSets.length, 2);
+
+  // Turn 5 (warm after autopilot_stopped in turn 4): cache was invalidated again and re-syncs autopilot.
+  const r5 = await runner.runTurn(base);
+  assert.equal(r5.telemetry.sessionReused, true);
+  assert.equal(r5.telemetry.effectiveAgentMode, 'autopilot');
+  assert.equal(clients[0].modeGets, 6, 'autopilot_stopped must invalidate warm mode cache');
+  assert.equal(clients[0].modeSets.length, 3);
+});
+
 
 test('turnPool overflows to ephemeral client when all slots are busy and transparently reconnects on stale idle client', async (t) => {
   const gate = Promise.withResolvers();
