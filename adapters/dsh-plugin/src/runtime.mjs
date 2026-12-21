@@ -5,7 +5,7 @@ import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, merge
 import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.mjs';
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
-import { fingerprintRunawayArgs, fingerprintRunawayOutcome } from '../../shared/runawayGuard.mjs';
+import { fingerprintRunawayArgs, fingerprintRunawayOutcome, hasRunawayOutcome } from '../../shared/runawayGuard.mjs';
 import { classifyToolFailure } from '../../shared/tool-telemetry.mjs';
 import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
@@ -976,6 +976,7 @@ export function createCordisRunner(ctx) {
         const scopedTools = (restricted || interactiveWrap || runawayHooks)
           ? (agent.ctx && (typeof agent.ctx.get === 'function' ? agent.ctx.get('tools') : agent.ctx.tools)) || agent.tools
           : null;
+        const dshToolNames = new Map();
         const ownHubNames = new Set((registeredHubTools.get(dshSessionId) || new Map()).keys());
         let ownNativeTurn;
         let nativeEnded = false;
@@ -1027,9 +1028,9 @@ export function createCordisRunner(ctx) {
             if (decision.kind === 'accept') {
               observeFailure(exec, result);
               const outcome = fingerprintRunawayOutcome(!result.isError, result.content ?? result.message?.content,
-                result.error?.message ?? result.error?.info?.message);
-              if (outcome.outcomeHash) runawayHooks?.observeToolFinish({
-                callId: exec.callId, argsHash: fingerprintRunawayArgs(exec.arguments), ...outcome,
+                result.error?.message ?? result.error?.info?.message, { toolName: exec.name });
+              if (hasRunawayOutcome(outcome)) runawayHooks?.observeToolFinish({
+                callId: exec.callId, toolName: exec.name, argsHash: fingerprintRunawayArgs(exec.arguments), ...outcome,
               });
             }
             const notice = [interactiveWrap?.takeNotice(), runawayHooks?.takePendingNudge()].filter(Boolean).join('\n\n');
@@ -1109,11 +1110,9 @@ export function createCordisRunner(ctx) {
               textBoundary = partialText.length;
               onReset({ archivedText });
             }
+            if (event.data.callId && dshToolNames.size < 256) dshToolNames.set(event.data.callId, event.data.name);
             const argsHash = fingerprintRunawayArgs(event.data.arguments);
-            onTool(`正在调用 ${event.data.name}…`, {
-              id: event.data.callId, phase: 'start', name: event.data.name, at: event.time,
-              ...(argsHash !== undefined ? { runaway: { argsHash } } : {}),
-            });
+            onTool(`正在调用 ${event.data.name}…`, { id: event.data.callId, phase: 'start', name: event.data.name, at: event.time, ...(argsHash !== undefined ? { runaway: { argsHash } } : {}) });
             if (typeof onDeliveryLifecycle === 'function') {
               if (event.data.deliveryLifecycle && typeof event.data.deliveryLifecycle === 'object') {
                 onDeliveryLifecycle(event.data.deliveryLifecycle);
@@ -1138,14 +1137,10 @@ export function createCordisRunner(ctx) {
             const failed = message?.isError === true || Boolean(event.data?.error);
             const callId = [message?.toolCallId, message?.source?.callId, message?.callId, event.data?.callId]
               .find((v) => typeof v === 'string' && v.trim());
-            const outcome = fingerprintRunawayOutcome(failed ? false : message ? true : undefined,
-              message?.content ?? event.data?.result, event.data?.error ?? event.data?.result?.error);
-            onTool(failed ? '工具执行失败，正在调整方案…' : '工具执行完成，正在分析结果…', {
-              id: callId, phase: 'finish', at: event.time, success: failed ? false : message ? true : undefined,
-              ...(outcome.outcomeHash ? { runaway: outcome } : {}),
-              ...(failed ? { errorKind: classifyToolFailure(event.data.error, event.data.result, message,
-                ...(Array.isArray(message?.content) ? message.content.slice(0, 3) : [])) } : {}),
-            });
+            const resultToolName = String(event.data?.name || event.data?.toolName || message?.toolName || message?.name || (callId && dshToolNames.get(callId)) || '').trim();
+            if (callId) dshToolNames.delete(callId);
+            const outcome = fingerprintRunawayOutcome(failed ? false : message ? true : undefined, message?.content ?? event.data?.result, event.data?.error ?? event.data?.result?.error, { toolName: resultToolName });
+            onTool(failed ? '工具执行失败，正在调整方案…' : '工具执行完成，正在分析结果…', { id: callId, phase: 'finish', at: event.time, success: failed ? false : message ? true : undefined, ...(hasRunawayOutcome(outcome) ? { runaway: outcome } : {}), ...(failed ? { errorKind: classifyToolFailure(event.data.error, event.data.result, message, ...(Array.isArray(message?.content) ? message.content.slice(0, 3) : [])) } : {}) });
             if (typeof onDeliveryLifecycle === 'function' && event.data?.deliveryLifecycle && typeof event.data.deliveryLifecycle === 'object') {
               onDeliveryLifecycle(event.data.deliveryLifecycle);
             }

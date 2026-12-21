@@ -19,7 +19,7 @@ import { azureChildEnvironment } from '../../shared/azureProcess.mjs';
 import { headlessGitEnvironment } from '../../shared/gitExec.mjs';
 import { githubChildEnvironment } from '../../shared/githubAuth.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
-import { fingerprintRunawayArgs, fingerprintRunawayOutcome } from '../../shared/runawayGuard.mjs';
+import { fingerprintRunawayArgs, fingerprintRunawayOutcome, hasRunawayOutcome } from '../../shared/runawayGuard.mjs';
 import { TOOL_TRACE_ID_LIMIT } from '../../shared/tool-trace.mjs';
 import { classifyToolFailure, safeToolIdentifier } from '../../shared/tool-telemetry.mjs';
 import fs from 'node:fs';
@@ -701,11 +701,9 @@ function getToolCallId(data) {
   return typeof id === 'string' && id.length <= 256 ? id : '';
 }
 
-function fingerprintCopilotOutcome(data) {
+function fingerprintCopilotOutcome(data, toolName) {
   const result = data.result;
-  return fingerprintRunawayOutcome(data.success,
-    result?.structuredContent ?? result?.content ?? result?.contents ?? result,
-    data.error ?? result?.error);
+  return fingerprintRunawayOutcome(data.success, result?.structuredContent ?? result?.content ?? result?.contents ?? result, data.error ?? result?.error, { toolName });
 }
 
 function resolveAbortError(signal, { preferReason = false } = {}) {
@@ -806,10 +804,10 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
           map.set(agentId, entry);
         }
         if (callId) {
-          const ids = entry.toolIds ??= new Set();
+          const ids = entry.toolIds ??= new Map();
           if (ids.has(callId)) return;
-          if (ids.size >= MAX_ACTIVE_TOOLS) ids.delete(ids.values().next().value);
-          ids.add(callId);
+          if (ids.size >= MAX_ACTIVE_TOOLS) ids.delete(ids.keys().next().value);
+          ids.set(callId, rawName);
         }
         entry.steps += 1;
         onSubagentEvent?.({
@@ -830,7 +828,8 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
         }
       }
     } else if (etype === 'tool.execution_complete' && callId) {
-      onSubagentEvent?.({ type: 'tool_finish', subId: agentId, callId, ...fingerprintCopilotOutcome(data) });
+      const subToolName = sanitizeRelayText(String(data.toolName || data.name || (rawEntry && typeof rawEntry === 'object' ? rawEntry.toolIds?.get(callId) : '') || ''), 80);
+      onSubagentEvent?.({ type: 'tool_finish', subId: agentId, callId, ...(subToolName ? { toolName: subToolName } : {}), ...fingerprintCopilotOutcome(data, subToolName) });
     } else if (etype === 'assistant.intent') {
       const intent = sanitizeRelayText(data.intent || data.text || '', 100);
       if (intent && (!state.lastSubagentHintAt || now - state.lastSubagentHintAt >= SUBAGENT_HINT_THROTTLE_MS)) {
@@ -993,9 +992,9 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
       state.taskCompleteSummary = '';
     }
     const resultContent = data.result?.content;
-    const outcome = fingerprintCopilotOutcome(data);
+    const outcome = fingerprintCopilotOutcome(data, toolName);
     const lifecycle = { id: callId, phase: 'finish', name: toolName, at: ev.timestamp, success: data.success,
-      ...(outcome.outcomeHash ? { runaway: outcome } : {}),
+      ...(hasRunawayOutcome(outcome) ? { runaway: outcome } : {}),
       ...(failed ? { errorKind: classifyToolFailure(data, data.result,
         ...(Array.isArray(resultContent) ? resultContent.slice(0, 3) : [resultContent])) } : {}) };
     if (!failed && toolName === 'report_intent') {
@@ -1566,8 +1565,8 @@ export function createCopilotRunner({
             if (id && name && (acpToolNames.has(id) || acpToolNames.size < TOOL_TRACE_ID_LIMIT)) acpToolNames.set(id, name);
             const argsHash = terminal ? undefined : fingerprintRunawayArgs(u.rawInput);
             const outcome = terminal && status !== 'cancelled'
-              ? fingerprintRunawayOutcome(status === 'completed', u.rawOutput ?? u.content, u.error) : {};
-            const runaway = argsHash !== undefined ? { argsHash } : outcome.outcomeHash ? outcome : undefined;
+              ? fingerprintRunawayOutcome(status === 'completed', u.rawOutput ?? u.content, u.error, { toolName: name }) : {};
+            const runaway = argsHash !== undefined ? { argsHash } : hasRunawayOutcome(outcome) ? outcome : undefined;
             const lifecycle = terminal || (kind === 'tool_call' && name) || status === 'in_progress'
               ? { id, phase: terminal ? 'finish' : 'start', name, at: Date.now(),
                 ...(runaway ? { runaway } : {}),
@@ -2356,11 +2355,11 @@ export function createCopilotRunner({
         && (kind === 'custom-tool' || kind === 'hook') && !req.serverName && req.readOnly !== false
         && req.managedApprovalRequired !== true && req.requestSandboxBypass !== true && !ctx.signal?.aborted;
       const wrapAtToolBoundary = (req = {}, failed = false) => {
-        const { toolResult, toolCallId, agentId, toolArgs } = req;
-        const outcome = fingerprintRunawayOutcome(!failed, toolResult?.textResultForLlm, req.error);
-        if (toolCallId && outcome.outcomeHash) {
+        const { toolName, toolResult, toolCallId, agentId, toolArgs } = req;
+        const outcome = fingerprintRunawayOutcome(!failed, toolResult?.textResultForLlm, req.error, { toolName });
+        if (toolCallId && hasRunawayOutcome(outcome)) {
           runawayGuard?.observeToolFinish({
-            callId: toolCallId, subId: agentId, argsHash: fingerprintRunawayArgs(toolArgs),
+            callId: toolCallId, toolName, subId: agentId, argsHash: fingerprintRunawayArgs(toolArgs),
             ...outcome,
           });
         }

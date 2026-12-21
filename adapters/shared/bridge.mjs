@@ -3227,7 +3227,7 @@ export class WebAgentHubBridge {
       if (lifecycle?.phase === 'start') {
         runawayGuard.observeRootToolStart(lifecycle.name, lifecycle.id, lifecycle.runaway?.argsHash);
       } else if (lifecycle?.phase === 'finish') {
-        runawayGuard.observeToolFinish({ callId: lifecycle.id, ...lifecycle.runaway });
+        runawayGuard.observeToolFinish({ callId: lifecycle.id, toolName: lifecycle.name, ...lifecycle.runaway });
       }
     };
     try {

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+import { fingerprintRunawayArgs, fingerprintRunawayOutcome } from '../../shared/runawayGuard.mjs';
 
 test('DSH bridge: enforces shared root tool-call warning and circuit breaker even when runner resolves after abort', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-runaway-dsh-'));
@@ -68,6 +69,80 @@ test('DSH bridge: enforces shared root tool-call warning and circuit breaker eve
     assert.match(persisted[0].content, /运行预算熔断/);
     assert.equal(persisted[0].turnTelemetry?.runaway?.breach?.code, 'tool_call_cap');
     assert.equal(persisted[0].turnTelemetry?.runaway?.stats?.rootToolCalls, 3);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('DSH bridge: emits soft-brake checkpoint on non-converging rework and completes cleanly when agent wraps up', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-runaway-dsh-conv-'));
+  try {
+    const published = [];
+    const persisted = [];
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example.test',
+      hostId: 'host-dsh',
+      hostToken: 'secret-token',
+      adapterType: 'dsh',
+      workspacesBaseRoot: tmpDir,
+      runawayBudgets: {
+        toolCallWarn: 0,
+        toolCallCap: 0,
+        progressLeaseWindow: 0,
+        convergenceWindowLimit: 3,
+      },
+      fetchImpl: async (url, init) => {
+        if (String(url).includes('/messages')) {
+          persisted.push(JSON.parse(init.body));
+        }
+        return { ok: true, status: 201, text: async () => JSON.stringify({ message: { messageId: 'm-dsh-conv' } }) };
+      },
+      runner: {
+        async runTurn({ onTool, runawayGuard }) {
+          for (let i = 1; i <= 3; i += 1) {
+            const id = `dsh-test-${i}`;
+            const argsHash = fingerprintRunawayArgs({ command: `npm test #${i}` });
+            onTool('Running tests', { id, phase: 'start', name: 'powershell', runaway: { argsHash } });
+            onTool('Tests failed', {
+              id,
+              phase: 'finish',
+              name: 'powershell',
+              success: false,
+              runaway: fingerprintRunawayOutcome(
+                false,
+                'AssertionError: boom\n2 failed',
+                'AssertionError: boom\n2 failed',
+                { toolName: 'powershell' },
+              ),
+            });
+          }
+          const checkpointNotice = runawayGuard.takePendingNudge();
+          assert.match(checkpointNotice || '', /Soft-brake checkpoint reached/);
+          return { text: 'Committed incremental work and reported blocker.', externalSessionId: 'dsh-ext-99' };
+        },
+      },
+    });
+    bridge.publishToSession = (sessionId, type, turnId, payload) => {
+      published.push({ sessionId, type, turnId, payload });
+    };
+
+    await bridge._runTurn({
+      sessionId: 's-dsh-conv',
+      turnId: 't-dsh-conv',
+      payload: {
+        prompt: 'Fix flaky tests',
+        reportFailureToHub: true,
+        executionMode: 'readonly',
+      },
+    });
+
+    assert.ok(published.some((e) => e.payload?.runawayAlert?.code === 'non_converging_rework_nudge'));
+    const cpEvent = published.find((e) => e.payload?.runawayAlert?.code === 'non_converging_rework_wrapup');
+    assert.equal(cpEvent?.payload?.runawayAlert?.checkpoint?.reason, 'non_converging_rework');
+    assert.equal(persisted.length, 1);
+    assert.equal(persisted[0].status, 'completed');
+    assert.equal(persisted[0].turnTelemetry?.runaway?.breach, null);
+    assert.equal(persisted[0].turnTelemetry?.runaway?.stats?.checkpointsEmitted, 1);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
