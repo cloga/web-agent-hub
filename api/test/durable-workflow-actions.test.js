@@ -1,0 +1,315 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const {
+  DURABLE_ACTION_SCHEMA_VERSION,
+  DURABLE_LIVE_ACTIONS,
+  computeDurableActionSignature,
+  handleDurableWorkflowAction,
+  verifySignedDurableAction,
+} = require('../src/lib/durableWorkflowActions');
+const { buildWorkOrderInstanceId } = require('../src/lib/durableWorkflowBridge');
+
+const SECRET = 'test-durable-bridge-secret-slice1d';
+const NOW_MS = Date.parse('2026-12-21T10:00:00.000Z');
+
+function makeSignedBody({
+  action = DURABLE_LIVE_ACTIONS.DISPATCH_ZERO_LLM_MERGE,
+  roomId = 'room-1',
+  workOrderId = 'wo-1',
+  idempotencyKey = 'wo:room-1:wo-1:g1:act:1',
+  payload = {},
+  emittedAtMs = NOW_MS,
+  secret = SECRET,
+} = {}) {
+  const unsigned = {
+    schemaVersion: DURABLE_ACTION_SCHEMA_VERSION,
+    action,
+    instanceId: buildWorkOrderInstanceId(roomId, workOrderId),
+    roomId,
+    workOrderId,
+    idempotencyKey,
+    emittedAt: new Date(emittedAtMs).toISOString(),
+    emittedAtMs,
+    payload,
+  };
+  return {
+    ...unsigned,
+    signature: computeDurableActionSignature(unsigned, secret),
+  };
+}
+
+function makeRequest(body, headers = {}) {
+  return {
+    headers,
+    async json() {
+      return body;
+    },
+  };
+}
+
+function createMemoryStore(initialOrder) {
+  let current = structuredClone(initialOrder);
+  return {
+    getCurrent() {
+      return current;
+    },
+    async getWorkOrder(roomId, workOrderId) {
+      if (current && current.roomId === roomId && current.workOrderId === workOrderId) {
+        return structuredClone(current);
+      }
+      return null;
+    },
+    async mutateWorkOrder(roomId, workOrderId, mutator) {
+      if (!current || current.roomId !== roomId || current.workOrderId !== workOrderId) {
+        return { workOrder: null, result: null };
+      }
+      const outcome = await mutator(structuredClone(current));
+      if (outcome?.abort) {
+        return { workOrder: structuredClone(current), result: outcome.result || null };
+      }
+      current = { ...current, ...(outcome?.patch || {}) };
+      return { workOrder: structuredClone(current), result: outcome?.result || null };
+    },
+    async getSession(sessionId) {
+      return { sessionId, memberId: 'member-owner', hostId: 'host-1', superMasterPolicy: {} };
+    },
+    async listHosts() {
+      return [{ hostId: 'host-1', lastSeenAt: new Date(NOW_MS - 5_000).toISOString() }];
+    },
+    async listAgentNodes() {
+      return [];
+    },
+  };
+}
+
+test('verifySignedDurableAction enforces HMAC signature, replay window, secret presence, and request schema', () => {
+  const valid = makeSignedBody();
+  assert.equal(verifySignedDurableAction(valid, { secret: SECRET, nowMs: NOW_MS }).valid, true);
+
+  // Missing secret -> 503
+  const missingSecret = verifySignedDurableAction(valid, { secret: '', nowMs: NOW_MS });
+  assert.equal(missingSecret.valid, false);
+  assert.equal(missingSecret.status, 503);
+
+  // Tampered payload -> 401
+  const tampered = { ...valid, payload: { prNumber: 999 } };
+  const badSig = verifySignedDurableAction(tampered, { secret: SECRET, nowMs: NOW_MS });
+  assert.equal(badSig.valid, false);
+  assert.equal(badSig.status, 401);
+  assert.equal(badSig.reason, 'signature_mismatch');
+
+  // Expired (>5m) -> 401
+  const expired = makeSignedBody({ emittedAtMs: NOW_MS - (5 * 60 * 1000 + 1000) });
+  const expiredCheck = verifySignedDurableAction(expired, { secret: SECRET, nowMs: NOW_MS });
+  assert.equal(expiredCheck.valid, false);
+  assert.equal(expiredCheck.status, 401);
+  assert.equal(expiredCheck.reason, 'replay_window_exceeded');
+
+  // Unsupported action -> 400
+  const unsupported = makeSignedBody({ action: 'UnknownAction' });
+  const unsupportedCheck = verifySignedDurableAction(unsupported, { secret: SECRET, nowMs: NOW_MS });
+  assert.equal(unsupportedCheck.valid, false);
+  assert.equal(unsupportedCheck.status, 400);
+  assert.equal(unsupportedCheck.reason, 'unsupported_action');
+
+  // Mismatched instanceId -> 400
+  const badInstance = { ...valid, instanceId: 'wo:other:wo-1' };
+  const badInstanceCheck = verifySignedDurableAction(badInstance, { secret: SECRET, nowMs: NOW_MS });
+  assert.equal(badInstanceCheck.valid, false);
+  assert.equal(badInstanceCheck.status, 400);
+  assert.equal(badInstanceCheck.reason, 'instance_id_mismatch');
+});
+
+test('handleDurableWorkflowAction returns 503 when secret unset and 401 on invalid signature', async () => {
+  const body = makeSignedBody();
+  const res503 = await handleDurableWorkflowAction(makeRequest(body), { env: {}, nowMs: NOW_MS });
+  assert.equal(res503.status, 503);
+  assert.equal(res503.jsonBody.code, 'BRIDGE_SECRET_UNCONFIGURED');
+
+  const res401 = await handleDurableWorkflowAction(
+    makeRequest({ ...body, signature: 'sha256=deadbeef' }),
+    { env: { HUB_DURABLE_BRIDGE_SECRET: SECRET }, nowMs: NOW_MS },
+  );
+  assert.equal(res401.status, 401);
+  assert.equal(res401.jsonBody.code, 'INVALID_SIGNATURE');
+});
+
+test('side-effecting actions route to canonical Hub services and deduplicate on repeated idempotencyKey', async () => {
+  const store = createMemoryStore({
+    roomId: 'room-1',
+    workOrderId: 'wo-1',
+    createdByMemberId: 'member-owner',
+    configSnapshot: { projectRepo: { repo: 'cloga/web-agent-hub' } },
+    followupHook: { status: 'registered', precondition: { kind: 'terminal' } },
+    verificationReworkPending: true,
+  });
+
+  const env = { HUB_DURABLE_BRIDGE_SECRET: SECRET };
+  const calls = { critic: 0, rework: 0, merge: 0, blocked: 0, followup: 0 };
+  const deps = {
+    store,
+    env,
+    nowMs: NOW_MS,
+    loadMembers: () => [{ memberId: 'member-owner', role: 'owner' }],
+    startIsolatedVerification: async () => {
+      calls.critic += 1;
+      return { started: true, verificationRunId: 'vrun-1' };
+    },
+    returnVerifierRework: async () => {
+      calls.rework += 1;
+    },
+    authorizedMergeOwner: async () => ({ memberId: 'member-owner', sessionId: 'sm-1' }),
+    dispatchHostPrMerge: async ({ workOrder }) => {
+      calls.merge += 1;
+      return { dispatched: true, workOrder: { ...workOrder, mergeState: { status: 'merging' } } };
+    },
+    notifyVerificationEscalation: async () => {
+      calls.blocked += 1;
+    },
+    markFollowupWakePending: async () => ({ triggered: true, workOrder: store.getCurrent() }),
+    wakeWorkOrderFollowup: async () => {
+      calls.followup += 1;
+    },
+  };
+
+  // 1. DispatchCriticTurn + replay deduplication
+  const criticReq = makeSignedBody({ action: DURABLE_LIVE_ACTIONS.DISPATCH_CRITIC_TURN, idempotencyKey: 'k-critic-1' });
+  const c1 = await handleDurableWorkflowAction(makeRequest(criticReq), deps);
+  const c2 = await handleDurableWorkflowAction(makeRequest(criticReq), deps);
+  assert.equal(c1.status, 200);
+  assert.equal(c1.jsonBody.dispatched, true);
+  assert.equal(c1.jsonBody.deduplicated, false);
+  assert.equal(c2.status, 200);
+  assert.equal(c2.jsonBody.deduplicated, true);
+  assert.equal(c2.jsonBody.sideEffectExecuted, false);
+  assert.equal(calls.critic, 1);
+
+  // 2. DispatchReworkTurn + replay deduplication
+  const reworkReq = makeSignedBody({
+    action: DURABLE_LIVE_ACTIONS.DISPATCH_REWORK_TURN,
+    idempotencyKey: 'k-rework-1',
+    payload: { detail: { reworkAttempt: 1 } },
+  });
+  const r1 = await handleDurableWorkflowAction(makeRequest(reworkReq), deps);
+  const r2 = await handleDurableWorkflowAction(makeRequest(reworkReq), deps);
+  assert.equal(r1.status, 200);
+  assert.equal(r1.jsonBody.dispatched, true);
+  assert.equal(r2.jsonBody.deduplicated, true);
+  assert.equal(calls.rework, 1);
+
+  // 3. DispatchZeroLlmMerge + replay deduplication
+  const mergeReq = makeSignedBody({ action: DURABLE_LIVE_ACTIONS.DISPATCH_ZERO_LLM_MERGE, idempotencyKey: 'k-merge-1' });
+  const m1 = await handleDurableWorkflowAction(makeRequest(mergeReq), deps);
+  const m2 = await handleDurableWorkflowAction(makeRequest(mergeReq), deps);
+  assert.equal(m1.status, 200);
+  assert.equal(m1.jsonBody.dispatched, true);
+  assert.equal(m2.jsonBody.deduplicated, true);
+  assert.equal(calls.merge, 1);
+
+  // 4. ProjectBlockedHandoff + replay deduplication
+  const blockReq = makeSignedBody({
+    action: DURABLE_LIVE_ACTIONS.PROJECT_BLOCKED_HANDOFF,
+    idempotencyKey: 'k-block-1',
+    payload: { detail: { blockedReason: 'merge_reconciliation_exhausted' } },
+  });
+  const b1 = await handleDurableWorkflowAction(makeRequest(blockReq), deps);
+  const b2 = await handleDurableWorkflowAction(makeRequest(blockReq), deps);
+  assert.equal(b1.status, 200);
+  assert.equal(b1.jsonBody.blockedReason, 'merge_reconciliation_exhausted');
+  assert.equal(b2.jsonBody.deduplicated, true);
+  assert.equal(calls.blocked, 1);
+
+  // 5. EmitFollowupWake + replay deduplication
+  const wakeReq = makeSignedBody({
+    action: DURABLE_LIVE_ACTIONS.EMIT_FOLLOWUP_WAKE,
+    idempotencyKey: 'k-wake-1',
+    payload: { detail: { urgent: true } },
+  });
+  const w1 = await handleDurableWorkflowAction(makeRequest(wakeReq), deps);
+  const w2 = await handleDurableWorkflowAction(makeRequest(wakeReq), deps);
+  assert.equal(w1.status, 200);
+  assert.equal(w1.jsonBody.wakeupTriggered, true);
+  assert.equal(w2.jsonBody.deduplicated, true);
+  assert.equal(calls.followup, 1);
+});
+
+test('read/probe actions route cleanly to canonical evidence, GitHub CI/merge, and deploy-proof readers', async () => {
+  const headSha = 'a'.repeat(40);
+  const mergeSha = 'b'.repeat(40);
+  const store = createMemoryStore({
+    roomId: 'room-2',
+    workOrderId: 'wo-2',
+    createdAt: new Date(NOW_MS - 60_000).toISOString(),
+    configSnapshot: { projectRepo: { repo: 'cloga/web-agent-hub' } },
+    mergeState: { repo: 'cloga/web-agent-hub', prNumber: 555, headSha, dispatchedAt: new Date(NOW_MS - 30_000).toISOString() },
+  });
+  const env = { HUB_DURABLE_BRIDGE_SECRET: SECRET, HUB_PUBLIC_URL: 'https://ai.cloga.cc' };
+
+  const deps = {
+    store,
+    env,
+    nowMs: NOW_MS,
+    probeWorkOrderEvidence: async () => ({
+      verdict: 'confirmed_completed',
+      completedReceipt: { prNumber: 555, headSha },
+      evidenceGaps: [],
+    }),
+    createGitHubIssueReader: () => ({
+      verifyPremerge: async () => ({ status: 'passed', runId: 12345 }),
+      readMergeReceipt: async () => ({ mergeCommitSha: mergeSha, mergedAt: new Date(NOW_MS - 10_000).toISOString() }),
+    }),
+    createPostMergeDeployReader: () => ({
+      enabled: true,
+      liveDeployment: async () => ({ sha: mergeSha }),
+      compare: async () => 'identical',
+    }),
+  };
+
+  const probeRes = await handleDurableWorkflowAction(
+    makeRequest(makeSignedBody({ roomId: 'room-2', workOrderId: 'wo-2', action: DURABLE_LIVE_ACTIONS.PROBE_EVIDENCE })),
+    deps,
+  );
+  assert.equal(probeRes.status, 200);
+  assert.equal(probeRes.jsonBody.outcome, 'confirmed_completed');
+  assert.equal(probeRes.jsonBody.receipt.prNumber, 555);
+
+  const ciRes = await handleDurableWorkflowAction(
+    makeRequest(makeSignedBody({
+      roomId: 'room-2',
+      workOrderId: 'wo-2',
+      action: DURABLE_LIVE_ACTIONS.CHECK_CI_STATUS,
+      payload: { repo: 'cloga/web-agent-hub', prNumber: 555, headSha },
+    })),
+    deps,
+  );
+  assert.equal(ciRes.status, 200);
+  assert.equal(ciRes.jsonBody.status, 'passed');
+
+  const mergeReadRes = await handleDurableWorkflowAction(
+    makeRequest(makeSignedBody({
+      roomId: 'room-2',
+      workOrderId: 'wo-2',
+      action: DURABLE_LIVE_ACTIONS.READ_GITHUB_MERGE,
+      payload: { repo: 'cloga/web-agent-hub', prNumber: 555, headSha, attempt: 1 },
+    })),
+    deps,
+  );
+  assert.equal(mergeReadRes.status, 200);
+  assert.equal(mergeReadRes.jsonBody.merged, true);
+  assert.equal(mergeReadRes.jsonBody.mergeCommitSha, mergeSha);
+
+  const deployRes = await handleDurableWorkflowAction(
+    makeRequest(makeSignedBody({
+      roomId: 'room-2',
+      workOrderId: 'wo-2',
+      action: DURABLE_LIVE_ACTIONS.VERIFY_DEPLOY_PROOF,
+      payload: { repo: 'cloga/web-agent-hub', mergeCommitSha: mergeSha },
+    })),
+    deps,
+  );
+  assert.equal(deployRes.status, 200);
+  assert.equal(deployRes.jsonBody.status, 'confirmed');
+  assert.equal(deployRes.jsonBody.deployCommitSha, mergeSha);
+});

@@ -23,6 +23,9 @@ export function normalizeWorkOrderInput(rawInput) {
   const workOrderId = String(input.workOrderId || '').trim();
   const instanceId = buildWorkOrderInstanceId(roomId, workOrderId);
 
+  // Slice 1D: default to read-only shadow mode unless explicitly started with shadowMode: false.
+  const shadowMode = input.shadowMode !== false;
+
   return {
     roomId,
     workOrderId,
@@ -30,9 +33,8 @@ export function normalizeWorkOrderInput(rawInput) {
     generationKey: String(input.generationKey || 'g0').trim() || 'g0',
     repo: String(input.repo || '').trim(),
     deliveryMode: String(input.deliveryMode || 'unified_premerge').trim() || 'unified_premerge',
-    // Slice 1B strictly enforces read-only shadow mode regardless of caller input.
-    shadowMode: true,
-    requestedShadowMode: input.shadowMode !== false,
+    shadowMode,
+    requestedShadowMode: shadowMode,
     livenessTimeoutMs: positiveIntOr(input.livenessTimeoutMs, DEFAULT_LIVENESS_TIMEOUT_MS),
     inconclusiveWindowMs: positiveIntOr(input.inconclusiveWindowMs, DEFAULT_INCONCLUSIVE_WINDOW_MS),
     maxInconclusiveAttempts: positiveIntOr(input.maxInconclusiveAttempts, DEFAULT_MAX_INCONCLUSIVE_ATTEMPTS),

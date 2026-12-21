@@ -23,6 +23,11 @@ import {
   SHADOW_ACTIVITY_NAMES,
   registerWorkOrderShadowActivities,
 } from '../activities/workOrderShadowActivities.js';
+import {
+  LIVE_ACTION_BY_INTENT,
+  LIVE_ACTIVITY_NAMES,
+  registerWorkOrderLiveActivities,
+} from '../activities/workOrderLiveActivities.js';
 
 export {
   DEFAULT_CI_POLL_INTERVAL_MS,
@@ -80,6 +85,7 @@ export function* workOrderLifecycleOrchestrator(context) {
   let branchSyncAttempts = 0;
   let mergeReconcileReads = 0;
   let mergeDispatchIntents = 0;
+  let sideEffectsDispatched = 0;
   let staleDecisionsRejected = 0;
   let duplicateEventsIgnored = 0;
 
@@ -92,19 +98,44 @@ export function* workOrderLifecycleOrchestrator(context) {
       stage: intent,
       attempt: stepCounter,
     });
-    const result = yield context.df.callActivity(SHADOW_ACTIVITY_NAMES.RECORD_SHADOW_INTENT, {
-      instanceId: input.instanceId,
-      fromState,
-      toState,
-      intent,
-      idempotencyKey,
-      observedLegacyState,
-      timestampIso: nowIso(context),
-      detail,
-    });
-    if (result?.durableShadowParity) {
-      durableShadowParity.push(result.durableShadowParity);
+
+    let result = null;
+    if (input.shadowMode) {
+      result = yield context.df.callActivity(SHADOW_ACTIVITY_NAMES.RECORD_SHADOW_INTENT, {
+        instanceId: input.instanceId,
+        fromState,
+        toState,
+        intent,
+        idempotencyKey,
+        observedLegacyState,
+        timestampIso: nowIso(context),
+        detail,
+      });
+      if (result?.durableShadowParity) {
+        durableShadowParity.push(result.durableShadowParity);
+      }
+    } else {
+      const liveAction = LIVE_ACTION_BY_INTENT[intent];
+      if (liveAction) {
+        result = yield context.df.callActivity(LIVE_ACTIVITY_NAMES.EXECUTE_LIFECYCLE_ACTION, {
+          action: liveAction,
+          instanceId: input.instanceId,
+          roomId: input.roomId,
+          workOrderId: input.workOrderId,
+          repo: input.repo,
+          fromState,
+          toState,
+          intent,
+          idempotencyKey,
+          timestampIso: nowIso(context),
+          detail,
+        });
+        if (result?.sideEffectExecuted !== false) {
+          sideEffectsDispatched += 1;
+        }
+      }
     }
+
     if (fromState !== toState) {
       transitions.push({ from: fromState, to: toState, intent, at: nowIso(context) });
     }
@@ -203,8 +234,14 @@ export function* workOrderLifecycleOrchestrator(context) {
         stage: 'ProbeEvidence',
         attempt: inconclusiveAttempts,
       });
-      const probe = yield context.df.callActivity(SHADOW_ACTIVITY_NAMES.PROBE_SHADOW_EVIDENCE, {
+      const probeActivity = input.shadowMode
+        ? SHADOW_ACTIVITY_NAMES.PROBE_SHADOW_EVIDENCE
+        : LIVE_ACTIVITY_NAMES.PROBE_LIVE_EVIDENCE;
+      const probe = yield context.df.callActivity(probeActivity, {
         instanceId: input.instanceId,
+        roomId: input.roomId,
+        workOrderId: input.workOrderId,
+        repo: input.repo,
         idempotencyKey: probeKey,
         attempt: inconclusiveAttempts,
       });
@@ -305,8 +342,14 @@ export function* workOrderLifecycleOrchestrator(context) {
           observedLegacyState = event.observedLegacyState || null;
         } else {
           ciPollAttempt += 1;
-          const pollResult = yield context.df.callActivity(SHADOW_ACTIVITY_NAMES.CHECK_SHADOW_CI_STATUS, {
+          const ciActivity = input.shadowMode
+            ? SHADOW_ACTIVITY_NAMES.CHECK_SHADOW_CI_STATUS
+            : LIVE_ACTIVITY_NAMES.CHECK_LIVE_CI_STATUS;
+          const pollResult = yield context.df.callActivity(ciActivity, {
             instanceId: input.instanceId,
+            roomId: input.roomId,
+            workOrderId: input.workOrderId,
+            repo: input.repo,
             prNumber: currentPrNumber,
             headSha: currentHeadSha,
             attempt: ciPollAttempt,
@@ -620,8 +663,14 @@ export function* workOrderLifecycleOrchestrator(context) {
           updatedSha = event.headSha || null;
         } else {
           syncPollAttempt += 1;
-          const poll = yield context.df.callActivity(SHADOW_ACTIVITY_NAMES.CHECK_SHADOW_CI_STATUS, {
+          const syncCiActivity = input.shadowMode
+            ? SHADOW_ACTIVITY_NAMES.CHECK_SHADOW_CI_STATUS
+            : LIVE_ACTIVITY_NAMES.CHECK_LIVE_CI_STATUS;
+          const poll = yield context.df.callActivity(syncCiActivity, {
             instanceId: input.instanceId,
+            roomId: input.roomId,
+            workOrderId: input.workOrderId,
+            repo: input.repo,
             prNumber: currentPrNumber,
             headSha: currentHeadSha,
             stage: 'tier1_sync',
@@ -667,8 +716,14 @@ export function* workOrderLifecycleOrchestrator(context) {
         }
         yield context.df.createTimer(new Date(nowMs(context) + delayMs));
         mergeReconcileReads += 1;
-        const readResult = yield context.df.callActivity(SHADOW_ACTIVITY_NAMES.READ_SHADOW_GITHUB_MERGE, {
+        const readMergeActivity = input.shadowMode
+          ? SHADOW_ACTIVITY_NAMES.READ_SHADOW_GITHUB_MERGE
+          : LIVE_ACTIVITY_NAMES.READ_LIVE_GITHUB_MERGE;
+        const readResult = yield context.df.callActivity(readMergeActivity, {
           instanceId: input.instanceId,
+          roomId: input.roomId,
+          workOrderId: input.workOrderId,
+          repo: input.repo,
           prNumber: currentPrNumber,
           headSha: currentHeadSha,
           attempt: mergeReconcileReads,
@@ -703,8 +758,13 @@ export function* workOrderLifecycleOrchestrator(context) {
     }
 
     if (state === WORK_ORDER_STATES.POST_MERGE_DEPLOY_PROOF) {
-      const deployProof = yield context.df.callActivity(SHADOW_ACTIVITY_NAMES.VERIFY_SHADOW_DEPLOY_PROOF, {
+      const deployProofActivity = input.shadowMode
+        ? SHADOW_ACTIVITY_NAMES.VERIFY_SHADOW_DEPLOY_PROOF
+        : LIVE_ACTIVITY_NAMES.VERIFY_LIVE_DEPLOY_PROOF;
+      const deployProof = yield context.df.callActivity(deployProofActivity, {
         instanceId: input.instanceId,
+        roomId: input.roomId,
+        workOrderId: input.workOrderId,
         repo: input.repo,
         mergeCommitSha,
         idempotencyKey: buildActivityIdempotencyKey({
@@ -754,9 +814,9 @@ export function* workOrderLifecycleOrchestrator(context) {
     ok: state === WORK_ORDER_STATES.COMPLETED && !blockedReason,
     orchestrator: WORK_ORDER_LIFECYCLE_ORCHESTRATOR_NAME,
     instanceId: input.instanceId,
-    shadowMode: true,
-    enforcedShadowMode: true,
-    sideEffectsDispatched: 0,
+    shadowMode: input.shadowMode,
+    enforcedShadowMode: input.shadowMode,
+    sideEffectsDispatched,
     finalState: state,
     blockedReason,
     cancelReason,
@@ -776,7 +836,8 @@ export function* workOrderLifecycleOrchestrator(context) {
   };
 }
 
-export function registerWorkOrderLifecycleWorkflow(df) {
+export function registerWorkOrderLifecycleWorkflow(df, options = {}) {
   df.app.orchestration(WORK_ORDER_LIFECYCLE_ORCHESTRATOR_NAME, workOrderLifecycleOrchestrator);
   registerWorkOrderShadowActivities(df);
+  registerWorkOrderLiveActivities(df, options);
 }
