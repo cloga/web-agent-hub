@@ -229,9 +229,9 @@ for (const [width, locale] of [[360, 'zh-CN'], [1280, 'en']]) {
 }
 
 const copy = {
-  'zh-CN': { heads: ['机器', '群聊', '项目', '游戏房'], games: ['谁是卧底', '狼人杀', '角色扮演沙盒'],
+  'zh-CN': { heads: ['项目', '收藏', '群聊', '游戏房', '机器'], games: ['谁是卧底', '狼人杀', '角色扮演沙盒'],
     times: ['刚刚', '7分钟', '3小时', '1天'], count: '5局' },
-  en: { heads: ['Machines', 'Group Chat', 'Projects', 'Game Room'], games: ["Who's the Spy", 'Werewolf', 'RPG Sandbox'],
+  en: { heads: ['Projects', 'Favorites', 'Group Chat', 'Game Room', 'Machines'], games: ["Who's the Spy", 'Werewolf', 'RPG Sandbox'],
     times: ['just now', '7m', '3h', '1d'], count: '5 live' },
 };
 const header = '.sidebar-section-header .sidebar-section-title-wrap';

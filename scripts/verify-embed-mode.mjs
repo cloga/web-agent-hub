@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timelineJs, brandingJs) {
   const composerMenusJs = readFileSync(new URL('../web/composer-menus.js', import.meta.url), 'utf8');
   const directHistoryJs = readFileSync(new URL('../web/direct-history.js', import.meta.url), 'utf8');
+  const favoritesJs = readFileSync(new URL('../web/favorites.js', import.meta.url), 'utf8');
   const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
   const source = appJs.replaceAll(boot, `window.embedFixture = {
     state, embedState, bootstrapEmbed, loadHosts, selectSession, createNewSession,
@@ -112,6 +113,7 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
       win.eval(${JSON.stringify(timelineJs)});
       win.eval(${JSON.stringify(composerMenusJs)});
       win.eval(${JSON.stringify(directHistoryJs)});
+      win.eval(${JSON.stringify(favoritesJs)});
       win.eval(${JSON.stringify(source)});
       const f = win.embedFixture;
       authenticated = false;

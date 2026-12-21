@@ -577,6 +577,7 @@
       : { active: false, view: 'lobby', activeGameType: 'undercover', expandedGameTypes: new Set(), catalog: [], games: [], gamesLoaded: false, activeGame: null },
     foldableMachineKeys: [],
     foldableAgentIds: [],
+    hasFoldableFavorites: false,
     hasFoldableProjects: false,
     hasFoldableRooms: false,
     hasFoldableGameRooms: false,
@@ -4289,7 +4290,7 @@
     try {
       await api(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
       state.sessions = state.sessions.filter((s) => s.sessionId !== sessionId);
-      invalidateSidebarSessions();
+      hubFavorites.onSessionDeleted(sessionId);
       state.queuedTurns = state.queuedTurns.filter((q) => q.sessionId !== sessionId);
       saveDraft(sessionId, '');
       if (state.activeSessionId === sessionId) {
@@ -4535,6 +4536,7 @@
     return state.foldableWorkspaceKeys.length > 0
       || state.foldableMachineKeys.length > 0
       || state.foldableAgentIds.length > 0
+      || state.hasFoldableFavorites
       || state.hasFoldableProjects
       || state.hasFoldableRooms
       || state.hasFoldableGameRooms;
@@ -4559,6 +4561,7 @@
   function toggleAllWorkspaces() {
     if (!hasFoldableSidebarSections()) return;
     const shouldExpand = !state.anyWorkspaceExpanded;
+    if (state.hasFoldableFavorites) hubFavorites.setCollapsed(!shouldExpand);
     if (state.hasFoldableProjects) {
       window.HubProjects.setCollapsed(!shouldExpand);
     }
@@ -4669,6 +4672,7 @@
   function revealActiveSession({ openMobileSidebar = false, flash = true } = {}) {
     const loc = findActiveSessionLocation();
     if (!loc) return;
+    hubFavorites.clearSelectedKey();
     if (loc.isRoom) {
       if (state.roomsCollapsed) {
         state.roomsCollapsed = false;
@@ -4936,35 +4940,16 @@
     return actions;
   }
 
-  let sidebarSessionsRequest = 0;
-  let sidebarSessionsApplied = 0;
-
-  function invalidateSidebarSessions() {
-    sidebarSessionsApplied = sidebarSessionsRequest;
-  }
-
-  async function fetchSidebarSessions() {
-    const member = state.member;
-    const sequence = ++sidebarSessionsRequest;
-    const data = await api('/api/sessions').catch((error) => {
-      if (state.member === member && [401, 403].includes(error.status)) invalidateSidebarSessions();
-      throw error;
-    });
-    if (state.member !== member || (data.memberId && data.memberId !== member?.memberId)) {
-      if (state.member === member) invalidateSidebarSessions();
-      throw new Error('账号已切换，请重新加载页面。');
-    }
-    if (sequence <= sidebarSessionsApplied) return null;
-    sidebarSessionsApplied = sequence;
-    return data;
-  }
-
-  function createMachineSessionItem(row, status, ...actions) {
+  const hubFavorites = window.HubFavorites.createFavoritesController({ state, els, embedMode, api: (...a) => api(...a), nav, renderSessions, refreshSessionsStatus, selectSession: (...a) => selectSession(...a), createNewSession: (...a) => createNewSession(...a), toggleSidebar, uncollapseMachineForHost, setWorkspaceExpanded, createSidebarSection, createSidebarSessionMeta, createSidebarLeadingIcon, createActionSvg, resolveUnifiedSessionStatus, formatRelativeTime });
+  const currentFavorites = () => hubFavorites.currentFavorites();
+  const fetchSidebarSessions = () => hubFavorites.fetchSidebarSessions();
+  function createMachineSessionItem(row, status, hostId, dshSessionId, sessionId, title, ...actions) {
     if (!actions.length && (embedMode || !state.member)) return row;
     const wrap = document.createElement('div');
     wrap.className = `tree-session-item state-${status.state}`;
     wrap.appendChild(row);
     if (actions.length) wrap.appendChild(createSidebarSessionActions(...actions));
+    hubFavorites.decorateMachineSessionItem(wrap, row, hostId, dshSessionId, sessionId, title);
     return wrap;
   }
 
@@ -5015,7 +5000,7 @@
     return button;
   }
 
-  const SIDEBAR_SECTION_ORDER = Object.freeze(['machines', 'rooms', 'super-master', 'projects', 'game-room']);
+  const SIDEBAR_SECTION_ORDER = Object.freeze(['super-master', 'projects', 'favorites', 'rooms', 'game-room', 'machines']);
 
   function orderSidebarSections(sections) {
     return SIDEBAR_SECTION_ORDER.map((key) => sections[key]).filter(Boolean);
@@ -5028,6 +5013,7 @@
       return;
     }
     closeSidebarActionMenu();
+    const favoriteFocus = document.activeElement?.dataset.favoriteControl;
     els.sessionList.textContent = '';
     const hosts = state.hosts.length > 0
       ? state.hosts
@@ -5042,6 +5028,7 @@
       state.foldableWorkspaceKeys = [];
       state.foldableMachineKeys = [];
       state.foldableAgentIds = [];
+      state.hasFoldableFavorites = false;
       state.hasFoldableProjects = false;
       state.hasFoldableRooms = false;
       state.hasFoldableGameRooms = false;
@@ -5054,6 +5041,8 @@
       const reason = ['no_online_hosts', 'no_healthy_hosts', 'no_matching_workspace'].includes(embedState.emptyReasonCode)
         ? embedState.emptyReasonCode : 'noRepo';
       empty.textContent = nav(embedMode ? reason : 'noAgents', embedState.site?.repoDisplay || embedState.site?.repo);
+      const favoritesSection = hubFavorites.renderSection();
+      if (favoritesSection) els.sessionList.appendChild(favoritesSection);
       window.HubProjects?.reset();
       els.sessionList.appendChild(empty);
       return;
@@ -5065,6 +5054,8 @@
     const isSuperMasterActive = !isGameRoomActive && Boolean(activeSession && activeSession.isSuperMaster);
     const isMachineViewActive = !isGameRoomActive && !isRoomActive && !isSuperMasterActive
       && activeSession?.sessionRole !== 'project_coordinator' && !isWorkOrderExecutionSession(activeSession);
+    const favoriteSelected = hubFavorites.isFavoriteSelected(isMachineViewActive, activeSession);
+    const locatedSessionId = hubFavorites.getLocatedSessionId();
 
     // Pinned single Super Master entry at the very top of the sidebar
     const primarySmSession = getCurrentSuperMasterSession();
@@ -5421,10 +5412,10 @@
     const unlinkedOfflineHosts = hosts.filter((h) => !h.online && !normalizeMachineKey(h.machine));
     const foldableWorkspaceKeys = [];
     const foldableAgentIds = hosts.map((h) => h.hostId);
+    const hasFoldableFavorites = !embedMode && Boolean(state.member);
     const hasFoldableRooms = roomSessions.length > 0;
     const hasFoldableGameRooms = !embedMode && gameCatalog.length > 0;
-    let anyWorkspaceExpanded = (hasFoldableRooms && !state.roomsCollapsed)
-      || (hasFoldableGameRooms && !state.gameRoomsCollapsed);
+    let anyWorkspaceExpanded = (hasFoldableFavorites && !currentFavorites().collapsed) || (hasFoldableRooms && !state.roomsCollapsed) || (hasFoldableGameRooms && !state.gameRoomsCollapsed);
 
     const createDragHandleIcon = (titleText) => {
       const handle = document.createElement('span');
@@ -5716,7 +5707,7 @@
     // A native session can be mirrored in multiple workspaces. Mark only one visible destination.
     let machineDestinationMarked = false;
     const markMachineDestination = (row, isActive) => {
-      if (!isActive || machineDestinationMarked) return;
+      if (!isActive || favoriteSelected || machineDestinationMarked) return;
       machineDestinationMarked = true;
       row.classList.add('active');
       row.setAttribute('aria-current', 'true');
@@ -5902,6 +5893,7 @@
         if (!isWorkOrderExecutionSession(session)) hostSessions.push(session);
         else if (session.dshSessionId) executionNativeIds.add(session.dshSessionId);
       }
+      const locatedBinding = hostSessions.find((session) => session.sessionId === locatedSessionId);
       const webByDshId = new Map();
       const allWebByDshId = new Map();
       for (const s of hostSessions) {
@@ -5909,7 +5901,7 @@
         if (!allWebByDshId.has(s.dshSessionId)) allWebByDshId.set(s.dshSessionId, []);
         allWebByDshId.get(s.dshSessionId).push(s);
         const prev = webByDshId.get(s.dshSessionId);
-        const preferredBinding = state.activeSessionId;
+          const preferredBinding = locatedBinding?.dshSessionId === s.dshSessionId ? locatedBinding.sessionId : state.activeSessionId;
         if (
           !prev
           || s.sessionId === preferredBinding
@@ -6100,7 +6092,8 @@
         }
         for (const s of hostSessions) {
           if (matchedWebIds.has(s.sessionId)) continue;
-          if (s.dshSessionId && seenDsh.has(s.dshSessionId)) {
+          if ((s.dshSessionId && s.dshSessionId === locatedBinding?.dshSessionId && s !== locatedBinding)
+            || (s.dshSessionId && seenDsh.has(s.dshSessionId))) {
             matchedWebIds.add(s.sessionId);
             continue;
           }
@@ -6341,7 +6334,7 @@
               });
               const actions = item.hubSessionId ? [createSessionRenameButton(item.hubSessionId, item.title)] : [];
               if (item.kind === 'web' && item.hubSessionId) actions.push(createSessionDeleteButton(item.hubSessionId, item.title));
-              listEl.appendChild(createMachineSessionItem(row, itemStatus, ...actions));
+                      listEl.appendChild(createMachineSessionItem(row, itemStatus, host.hostId, item.dshSessionId, item.hubSessionId, rowTitle, ...actions));
             }
             if (canToggleMore) {
               listEl.appendChild(createWorkspaceMoreButton(wsKey, hiddenCount, isListExpanded));
@@ -6460,8 +6453,7 @@
                   selectSession(s.sessionId);
                   toggleSidebar(false);
                 });
-                listEl.appendChild(createMachineSessionItem(row, sStatus,
-                  createSessionRenameButton(s.sessionId, fullLooseTitle), createSessionDeleteButton(s.sessionId, fullLooseTitle)));
+                listEl.appendChild(createMachineSessionItem(row, sStatus, host.hostId, s.dshSessionId, s.sessionId, fullLooseTitle, createSessionRenameButton(s.sessionId, fullLooseTitle), createSessionDeleteButton(s.sessionId, fullLooseTitle)));
               }
               if (canToggleMore) {
                 listEl.appendChild(createWorkspaceMoreButton(looseWsKey, hiddenCount, isListExpanded));
@@ -6511,6 +6503,7 @@
     for (const section of orderSidebarSections({
       'super-master': smSec,
       projects: projectSection,
+      favorites: hubFavorites.renderSection(isMachineViewActive ? activeSession : null),
       'game-room': gameNavSec,
       rooms: roomSec,
       machines: machinesSec,
@@ -6536,6 +6529,7 @@
     state.foldableWorkspaceKeys = foldableWorkspaceKeys;
     state.foldableMachineKeys = foldableMachineKeys;
     state.foldableAgentIds = foldableAgentIds;
+    state.hasFoldableFavorites = hasFoldableFavorites;
     state.hasFoldableProjects = Boolean(projectSection);
     state.hasFoldableRooms = hasFoldableRooms;
     state.hasFoldableGameRooms = hasFoldableGameRooms;
@@ -6543,6 +6537,7 @@
     state.canReorderSidebar = orderedMachineGroups.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1);
     updateSidebarFoldAllButton();
     updateSidebarReorderButton();
+    hubFavorites.restoreFocus(favoriteFocus);
   }
 
   function renderSidebarDisclosure(button) {
@@ -15367,7 +15362,8 @@
     } catch {}
   }
 
-  async function selectSession(sessionId, { expandTree = true } = {}) {
+  async function selectSession(sessionId, { expandTree = true, favoriteSource = '' } = {}) {
+    hubFavorites.onSelectSession(favoriteSource);
     closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
     closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
     if (embedMode && !state.sessions.some((session) => session.sessionId === sessionId)) {
@@ -16786,6 +16782,7 @@
     await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
     state.member = null;
     window.HubProjects?.reset();
+    currentFavorites();
     els.sessionList.replaceChildren();
     state.authMethod = null;
     state.sessions = [];
@@ -16807,7 +16804,7 @@
     showLogin(false);
   });
 
-  window.addEventListener('offline', invalidateSidebarSessions);
+  window.addEventListener('offline', () => hubFavorites.onOffline());
   window.addEventListener('online', () => { if (!embedMode && state.member) refreshSessionsStatus().catch(() => {}); });
 
   renderSidebarChrome();
@@ -19229,10 +19226,10 @@
   const queueGameViewRefresh = (payload) => gameRoom?.queueGameViewRefresh(payload);
   const pauseGameAutoPlay = () => gameRoom?.pauseGameAutoPlay();
   const exitGameRoomView = () => gameRoom?.exitGameRoomView();
-  const openGameRoomLobby = () => gameRoom?.openGameRoomLobby();
+  const openGameRoomLobby = () => { hubFavorites.clearOpenIntent(); return gameRoom?.openGameRoomLobby(); };
   const loadGameRoomList = (opts) => (gameRoom ? gameRoom.loadGameRoomList(opts) : Promise.resolve());
   const deleteGameMatch = (gameId) => gameRoom?.deleteGameMatch(gameId);
-  const openGameMatch = (gameId, opts) => gameRoom?.openGameMatch(gameId, opts);
+  const openGameMatch = (gameId, opts) => { hubFavorites.clearOpenIntent(); return gameRoom?.openGameMatch(gameId, opts); };
 
   bindComposerMenu(els.smReasoningBtn, els.smReasoningMenu, () => {
     closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
