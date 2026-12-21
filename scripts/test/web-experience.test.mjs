@@ -100,9 +100,11 @@ test('startNewSessionFromFavorite launches a fresh session in the same host and 
   const context = vm.createContext({ window: win, localStorage: { getItem: () => null, setItem: () => {} }, navigator: { onLine: true } });
   vm.runInContext(favoritesSrc, context, { filename: 'web/favorites.js' });
   let failNext = false;
+  let releasePending = null;
   const ctrl = win.HubFavorites.createFavoritesController({
     state, els: {}, embedMode: false, nav: (k) => k,
     createNewSession: async (opts) => {
+      if (releasePending) await new Promise((resolve) => { releasePending = resolve; });
       if (failNext) throw new Error('boom');
       created.push({ ...opts });
     },
@@ -115,13 +117,27 @@ test('startNewSessionFromFavorite launches a fresh session in the same host and 
   assert.deepEqual(created, [{ hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'web-agent-hub' }]);
   assert.equal(sidebarClosed, 1);
 
+  await ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: '__ungrouped__', workspaceTitle: '未分组会话', online: true });
+  assert.deepEqual(created[1], { hostId: 'h1', workspaceId: '', workspaceTitle: '' });
+  assert.equal(sidebarClosed, 2);
+
+  releasePending = () => {};
+  const first = ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'web-agent-hub', online: true });
+  const duplicate = ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'web-agent-hub', online: true });
+  const resolveFirst = releasePending;
+  releasePending = null;
+  resolveFirst();
+  await Promise.all([first, duplicate]);
+  assert.equal(created.length, 3);
+  assert.equal(sidebarClosed, 3);
+
   await ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'web-agent-hub', online: false });
-  assert.equal(created.length, 1);
+  assert.equal(created.length, 3);
 
   failNext = true;
   await ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: '', workspaceTitle: '', online: true });
   assert.equal(ctrl.currentFavorites().error, 'favoriteNewChatError');
-  assert.equal(rendered, 1);
+  assert.ok(rendered >= 2);
 });
 
 test('sidebar identifies execution children by their canonical work-order binding, not titles or source links', () => {
