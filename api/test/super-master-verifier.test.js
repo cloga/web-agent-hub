@@ -16,14 +16,14 @@ Module._load = function loadWithAzureStub(request) {
   if (request === '@azure/functions') return { app: { http() {} } };
   return originalLoad.apply(this, arguments);
 };
-let storeModule, auth, verifier, sessions, superMaster, handleHostHeartbeat, handleListPendingTurns, handleHostVerificationBaseRetry, sessionQueue;
+let storeModule, auth, verifier, sessions, superMaster, handleHostHeartbeat, flushHeartbeatOrchestrationSweeps, handleListPendingTurns, handleHostVerificationBaseRetry, sessionQueue;
 try {
   storeModule = require('../src/lib/store');
   auth = require('../src/lib/auth');
   verifier = require('../src/lib/superMasterVerifier');
   sessions = require('../src/functions/sessions');
   superMaster = require('../src/functions/superMaster');
-  ({ handleHostHeartbeat, handleListPendingTurns, handleHostVerificationBaseRetry } = require('../src/functions/hosts'));
+  ({ handleHostHeartbeat, flushHeartbeatOrchestrationSweeps, handleListPendingTurns, handleHostVerificationBaseRetry } = require('../src/functions/hosts'));
   sessionQueue = require('../src/functions/sessionQueue');
 } finally {
   Module._load = originalLoad;
@@ -3349,14 +3349,18 @@ test('HTTP heartbeats alone flush due batches and recover a lost follow-up turn'
   assert.equal((await loadHook()).status, 'wake_pending');
 
   await Promise.all([heartbeat('sm-host'), heartbeat('worker'), heartbeat('reviewer')]);
+  await flushHeartbeatOrchestrationSweeps(f.store);
   assert.equal((await loadHook()).status, 'wake_pending');
   assert.equal(sweepClaims.callCount(), 1);
   t.mock.timers.setTime(nowMs + FOLLOWUP_BATCH_WINDOW_MS - 1);
   await heartbeat('worker');
+  await flushHeartbeatOrchestrationSweeps(f.store);
   assert.equal((await loadHook()).status, 'wake_pending');
   assert.equal(sweepClaims.callCount(), 1);
 
   t.mock.timers.setTime(nowMs + FOLLOWUP_BATCH_WINDOW_MS);
+  await heartbeat('sm-host');
+  await flushHeartbeatOrchestrationSweeps(f.store);
   const parentHeartbeat = await heartbeat('sm-host');
   const first = await loadHook();
   assert.equal(first.status, 'enqueued');
@@ -3367,6 +3371,7 @@ test('HTTP heartbeats alone flush due batches and recover a lost follow-up turn'
 
   t.mock.timers.setTime(nowMs + FOLLOWUP_BATCH_WINDOW_MS + FOLLOWUP_REDELIVERY_COOLDOWN_MS);
   await Promise.all([heartbeat('sm-host'), heartbeat('worker')]);
+  await flushHeartbeatOrchestrationSweeps(f.store);
   const recovered = await loadHook();
   assert.equal(recovered.status, 'enqueued');
   assert.equal(recovered.wakeAttempts, 2);
@@ -3424,6 +3429,7 @@ test('heartbeats deduct pre-sweep IO from the scan budget and skip below 500ms',
     const response = await handleHostHeartbeat(request({
       headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'worker' },
     }));
+    await flushHeartbeatOrchestrationSweeps(f.store);
     assert.equal(response.status, 200);
     assert.equal(response.jsonBody.pendingTurnCount, 1);
     return enteredAt;
@@ -3478,9 +3484,10 @@ test('heartbeat with a slow sweep and a slow pending-turn page replies in under 
   }));
   const elapsed = performance.now() - started;
   t.diagnostic(`Heartbeat: ${Math.round(elapsed)}ms; pendingTurnCount=${response.jsonBody.pendingTurnCount}`);
-  assert.ok(elapsed < 9_000, `heartbeat took ${elapsed}ms`);
+  assert.ok(elapsed < 6_000, `heartbeat took ${elapsed}ms`);
   assert.equal(response.status, 200);
   assert.equal(response.jsonBody.pendingTurnCount, 1);
+  await flushHeartbeatOrchestrationSweeps(store);
   assert.ok(sweepAborted && slowPageStarted && queueAborted);
   assert.equal(deletes, 0, 'heartbeat must not delete expired rows');
   assert.equal(downloads, 0, 'a persisted overflow turn should count without loading its payload');
@@ -3574,13 +3581,17 @@ async function assertColdRoomBackoff(t, slowStage) {
     keepSlow(current);
   };
   const tick = async () => {
-    const result = heartbeat();
+    const response = await heartbeat();
+    assert.equal(response?.status, 200, `heartbeat did not settle after visiting ${visited.join(', ')}`);
+    const flushing = flushHeartbeatOrchestrationSweeps(current);
     await new Promise((resolve) => setImmediate(resolve));
     if (activeReads) t.mock.timers.tick(4_500);
-    const response = await Promise.race([result, new Promise((resolve) => setImmediate(resolve))]);
-    assert.equal(response?.status, 200, `heartbeat did not settle after visiting ${visited.join(', ')}`);
+    await flushing;
     assert.equal(activeReads, 0, 'the SDK scan must be settled, not simply unawaited');
-    return response.jsonBody;
+    return {
+      ...response.jsonBody,
+      pendingTurnCount: (await current.listPendingTurns('sm-host', { limit: 50, metadataOnly: true })).length,
+    };
   };
   keepSlow(current);
   await tick();
@@ -3675,17 +3686,19 @@ test('cold SWA follow-up flush isolates a slow reread and queues its due sibling
     headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': 'sm-host' },
     body: { models: ['gemini-4-neon', 'gpt-6.3-astra'], modelsSource: 'live' },
   }));
-  const flushing = heartbeat();
+  const response = await heartbeat();
+  assert.equal(response.status, 200);
+  const flushing = flushHeartbeatOrchestrationSweeps(cold);
   await new Promise((resolve) => setImmediate(resolve));
   assert.ok(slowReadStarted);
   t.mock.timers.tick(1_000);
   await new Promise((resolve) => setImmediate(resolve));
   const completedInSlice = slowReadAborted;
   if (!completedInSlice || historicalReads) t.mock.timers.tick(3_500);
-  const response = await flushing;
-  assert.equal(response.status, 200);
+  await flushing;
   assert.equal(historicalReads, 0, 'automatic phase handover must not scan unrelated room history');
-  assert.equal(response.jsonBody.pendingTurnCount, 1, 'a slow reread must not consume the whole flush budget');
+  assert.equal((await cold.listPendingTurns('sm-host', { limit: 50, metadataOnly: true })).length, 1,
+    'a slow reread must not consume the whole flush budget');
   assert.ok(completedInSlice, 'the slow storage read was cancelled before the sweep deadline');
   const readyHook = (await read(...ready)).followupHook;
   assert.equal(readyHook.status, 'enqueued');
@@ -3699,6 +3712,7 @@ test('cold SWA follow-up flush isolates a slow reread and queues its due sibling
   const recovered = coldRoomSweepStore(cold);
   t.mock.timers.tick(FOLLOWUP_BATCH_WINDOW_MS);
   assert.equal((await heartbeat()).status, 200);
+  await flushHeartbeatOrchestrationSweeps(recovered);
   const slowHook = (await recovered.getWorkOrder(...slow)).followupHook;
   assert.equal(slowHook.status, 'enqueued', 'a deferred hook remains recoverable from durable state');
   assert.ok(await recovered.getPendingTurn('sm-host', slowHook.wakeTurnId));
@@ -6351,12 +6365,16 @@ test('Managed SWA keeps heartbeat fast and starts a due base retry despite slow 
     return finish(...args);
   });
   t.mock.timers.setTime(nowMs + 1);
+  await heartbeat('worker');
+  await flushHeartbeatOrchestrationSweeps(f.store);
   assert.equal((await heartbeat('worker')).verificationBaseRetryPending, true);
   assert.equal((await loadWorkOrder(roomId, workOrderId)).verificationStatus, 'pending_verification');
   await f.store.mutateWorkOrder(roomId, gated.workOrderId, () => ({
     patch: { humanDecisions: [{ status: 'pending' }] },
   }));
   t.mock.timers.setTime(nowMs + 60_001);
+  await heartbeat('worker');
+  await flushHeartbeatOrchestrationSweeps(f.store);
   assert.equal((await heartbeat('worker')).verificationBaseRetryPending, true);
   assert.equal((await loadWorkOrder(roomId, workOrderId)).verificationStatus, 'pending_verification',
     'a heartbeat does not execute even a previously checkpointed retry');
