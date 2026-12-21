@@ -1,6 +1,6 @@
 'use strict';
 
-const { ROLES } = require('./protocol');
+const { ROLES, PROJECT_COORDINATOR_ROLE, sanitizeId } = require('./protocol');
 const { isHostOnline } = require('./hostCapacity');
 const { matchWorkspaceForRepo, resolveParticipantHostId } = require('./groupChat');
 
@@ -12,6 +12,45 @@ async function loadNodeAndHostMaps(store) {
   const hostMap = new Map((hosts || []).map((h) => [h.hostId, h]));
   const nodeMap = new Map((agentNodes || []).map((n) => [n.agentId, n]));
   return { hostMap, nodeMap };
+}
+
+function canUseSingleHostLookup(session) {
+  return Boolean(
+    session
+    && session.kind !== 'room'
+    && !session.isSuperMaster
+    && session.sessionRole !== PROJECT_COORDINATOR_ROLE
+    && sanitizeId(session.hostId),
+  );
+}
+
+async function loadNodeAndHostMapsForHost(store, hostId) {
+  const safeHostId = sanitizeId(hostId);
+  if (!safeHostId) return { hostMap: new Map(), nodeMap: new Map() };
+  const [host, agentNode] = await Promise.all([
+    typeof store.getHost === 'function'
+      ? store.getHost(safeHostId)
+      : (typeof store.listHosts === 'function'
+        ? store.listHosts().then((hosts) => (hosts || []).find((h) => h && h.hostId === safeHostId) || null)
+        : null),
+    typeof store.getAgentNode === 'function'
+      ? store.getAgentNode(safeHostId)
+      : (typeof store.listAgentNodes === 'function'
+        ? store.listAgentNodes().then((nodes) => (nodes || []).find((n) => n && n.agentId === safeHostId) || null)
+        : null),
+  ]);
+  const hostMap = new Map();
+  const nodeMap = new Map();
+  if (host && host.hostId) hostMap.set(host.hostId, host);
+  if (agentNode && agentNode.agentId) nodeMap.set(agentNode.agentId, agentNode);
+  return { hostMap, nodeMap };
+}
+
+async function loadNodeAndHostMapsForSession(store, session) {
+  if (canUseSingleHostLookup(session)) {
+    return loadNodeAndHostMapsForHost(store, session.hostId);
+  }
+  return loadNodeAndHostMaps(store);
 }
 
 function buildParticipantInfos(participants, hostMap, nodeMap, participantConfigs = {}, {
@@ -142,6 +181,9 @@ function checkParticipantRepoDispatchReady(hostInfo, projectRepo) {
 
 module.exports = {
   loadNodeAndHostMaps,
+  canUseSingleHostLookup,
+  loadNodeAndHostMapsForHost,
+  loadNodeAndHostMapsForSession,
   buildParticipantInfos,
   checkParticipantRepoDispatchReady,
 };

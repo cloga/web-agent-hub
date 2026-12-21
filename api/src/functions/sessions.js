@@ -117,7 +117,7 @@ const {
   isLeadTriageHandbackMessage,
 } = require('../lib/leadTriage');
 const {
-  loadNodeAndHostMaps,
+  loadNodeAndHostMaps, loadNodeAndHostMapsForSession,
   buildParticipantInfos,
   checkParticipantRepoDispatchReady,
 } = require('../lib/roomParticipants');
@@ -1557,7 +1557,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
     return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
   }
   const sessionId = session.sessionId;
-  const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
+  const { hostMap, nodeMap } = await loadNodeAndHostMapsForSession(store, session);
   if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
     return { status: 403, jsonBody: { error: 'Host not permitted.' } };
   }
