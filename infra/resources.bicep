@@ -44,6 +44,16 @@ param webPubSubSku string = 'Free_F1'
 
 param staticWebAppName string = ''
 
+@description('Opt-in to provision the standalone Azure Durable Functions Flex Consumption + DTS control plane. Defaults to false so open-source SWA Free deployments stay $0 and unchanged.')
+param enableDurableWorkflows bool = false
+
+@allowed(['dts_consumption', 'azure_storage'])
+@description('Durable Functions backend when enableDurableWorkflows is true. Defaults to Durable Task Scheduler (Consumption).')
+param durableBackend string = 'dts_consumption'
+
+@description('Optional Azure region override for Durable Functions + DTS resources. Defaults to the Resource Group location.')
+param durableLocation string = ''
+
 var resourceToken = toLower(uniqueString(subscription().id, resourceGroup().id, environmentName))
 var effectiveStorageName = !empty(storageAccountName) ? toLower(storageAccountName) : 'wahst${take(resourceToken, 10)}'
 var effectiveWebPubSubName = !empty(webPubSubName) ? webPubSubName : 'wah-wps-${take(resourceToken, 8)}'
@@ -193,9 +203,28 @@ resource swaAppSettings 'Microsoft.Web/staticSites/config@2023-12-01' = {
   properties: union(baseAppSettings, ownerAppSetting, blobBaseUrlSetting, hostTokensSetting)
 }
 
+module durableWorkflows './durable-workflows.bicep' = if (enableDurableWorkflows) {
+  name: 'web-agent-hub-durable-workflows'
+  params: {
+    environmentName: environmentName
+    location: !empty(durableLocation) ? durableLocation : location
+    resourceToken: resourceToken
+    storageAccountName: storageAccount.name
+    durableBackend: durableBackend
+  }
+  dependsOn: [
+    blobService
+  ]
+}
+
 output hubUrl string = publicHubUrl
 output defaultHostname string = staticWebApp.properties.defaultHostname
 output staticWebAppName string = staticWebApp.name
 output webPubSubName string = webPubSub.name
 output storageAccountName string = storageAccount.name
 output initialHostId string = initialHostId
+output durableWorkflowsEnabled bool = enableDurableWorkflows
+output durableFunctionAppName string = enableDurableWorkflows ? (durableWorkflows.?outputs.?functionAppName ?? '') : ''
+output durableFunctionAppUrl string = enableDurableWorkflows ? (durableWorkflows.?outputs.?functionAppUrl ?? '') : ''
+output durableSchedulerEndpoint string = enableDurableWorkflows ? (durableWorkflows.?outputs.?durableSchedulerEndpoint ?? '') : ''
+output durableTaskHubName string = enableDurableWorkflows ? (durableWorkflows.?outputs.?taskHubName ?? '') : ''
