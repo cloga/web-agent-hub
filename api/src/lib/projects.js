@@ -148,7 +148,7 @@ function buildProjectOrchestrationPrompt(policy, localEditPolicy) {
   return [
     '[Project Lead orchestration policy]',
     'Use get_project_directory to discover this Project’s repositories and matching workspaces. Do not operate outside those repositories or this Project’s own coordinator phases and work-order ledger.',
-    'Use list_repo_pull_requests for GitHub PR and exact-head CI evidence, get_github_auth_status for scoped status only, and ask_agents for bounded read-only checks with an explicit projectRepo. Use read_session_reference for your own phases and manage_watch_batch for durable fan-in, not continuous polling.',
+    'Use list_repo_pull_requests for GitHub PR and exact-head CI evidence, get_github_auth_status for scoped status only, and ask_agents for bounded read-only checks (projectRepo defaults to the primary repo) or receipts from your readable phases. Use read_session_reference for your own phases and manage_watch_batch for durable fan-in, not continuous polling.',
     'Route by toolchain readiness, push health and same-repo delivery evidence. Use dispatch_task with acceptance criteria and an isolated matching worktree, then get_task_status or manage_task_followup. Do not duplicate Hub pre-merge review or merge on its behalf.',
     `- localEditPolicy=${localEditPolicy}: ${localEditPolicy === 'allow_local_edit'
       ? 'Local edits and commands, when permitted by the execution mode and Owner guards, are limited to this Project. Local execution does not authorize bypassing Hub approval or push gates.'
@@ -319,24 +319,30 @@ async function authenticateProjectCoordinator(request, store, session, sourceMes
   const project = await activeCoordinatorProject(store, session);
   if (!project) return denied;
   const member = loadMembers().find((item) => item.memberId === project.ownerMemberId && item.role === ROLES.OWNER);
-  if (!member || typeof sourceMessageId !== 'string' || !/^[\w.-]{1,80}$/.test(sourceMessageId)) return denied;
+  if (!member) return denied;
+  if (typeof sourceMessageId !== 'string' || !/^[\w.-]{1,80}$/.test(sourceMessageId)) return ACTIVE_PROJECT_TURN_DENIED;
   const sourceMessage = await store.getMessage(session.sessionId, sourceMessageId);
   const isHumanSource = sourceMessage?.role === 'user' && !sourceMessage.hidden && !sourceMessage.peerMessageMeta
     && (sourceMessage.senderId || sourceMessage.memberId) === member.memberId
     && (!sourceMessage.senderType || ['user', 'human', 'member'].includes(sourceMessage.senderType));
   const isWakeSource = allowBackgroundWake && isProjectBackgroundWakeSource(sourceMessage);
-  if (!isHumanSource && !isWakeSource) return denied;
+  if (!isHumanSource && !isWakeSource) return ACTIVE_PROJECT_TURN_DENIED;
   if (isWakeSource && !Object.values(session.superMasterActiveTurns || {}).some((turn) =>
     turn.hostId === hostAuth.hostId && turn.sourceMessageId === sourceMessageId
     && (turn.runnerEpoch || 1) === (session.runnerEpoch || 1))) {
-    return denied;
+    return ACTIVE_PROJECT_TURN_DENIED;
   }
   return { ok: true, project, member, sourceMessage, hostId: hostAuth.hostId, backgroundWake: Boolean(isWakeSource) };
 }
 
 const PROJECT_COORDINATOR_SCOPE_DENIED = {
   ok: false, status: 403, code: 'PROJECT_COORDINATOR_SCOPE_DENIED',
-  error: 'Project Lead access requires its owner-bound session, source message, and matching Project scope.',
+  reason: 'project_scope_mismatch',
+  error: 'Use the current owner-bound Project Lead session and a resource in its authorized Project scope.',
+};
+const ACTIVE_PROJECT_TURN_DENIED = {
+  ...PROJECT_COORDINATOR_SCOPE_DENIED, reason: 'active_turn_mismatch',
+  error: 'Retry from the current Project Lead turn with its authorized source message.',
 };
 
 async function authorizeProjectCoordinatorTool(request, store, query, { body, sessionId } = {}) {
@@ -354,8 +360,9 @@ async function authorizeProjectCoordinatorTool(request, store, query, { body, se
   });
   if (!actor.ok) return actor;
   if (!owner && !Object.values(session.superMasterActiveTurns || {}).some((turn) =>
-    turn.hostId === actor.hostId && turn.sourceMessageId === sourceId && turn.runnerEpoch === (session.runnerEpoch || 1))) {
-    return PROJECT_COORDINATOR_SCOPE_DENIED;
+    turn.hostId === actor.hostId && turn.sourceMessageId === sourceId
+    && (turn.runnerEpoch || 1) === (session.runnerEpoch || 1))) {
+    return ACTIVE_PROJECT_TURN_DENIED;
   }
   return { ...actor, session, sourceMessageId: sourceId, mode: owner ? 'member' : 'host' };
 }

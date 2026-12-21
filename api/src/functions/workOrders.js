@@ -218,7 +218,12 @@ function isWorkOrderOwnerSession(session) {
 }
 
 function projectRoomDenial() {
-  return { status: 403, code: 'PROJECT_COORDINATOR_SCOPE_DENIED', error: 'Project Lead operations are limited to its own session ledger.' };
+  return { status: 403, code: 'PROJECT_COORDINATOR_SCOPE_DENIED', reason: 'project_scope_mismatch',
+    error: 'Choose a work order or phase in this Project Lead session ledger.' };
+}
+
+function workOrderActorDenial({ status, error, code, reason }) {
+  return { status, jsonBody: { error, code, ...(reason ? { reason } : {}) } };
 }
 
 function normalizeProjectRepoInput(raw) {
@@ -1269,7 +1274,7 @@ async function handleListWorkOrders(request) {
     verifierAction: 'read',
   });
   if (!actor.ok) {
-    return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
+    return workOrderActorDenial(actor);
   }
   const member = actor.member;
 
@@ -1542,7 +1547,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     verifierAction: 'dispatch',
   });
   if (!actor.ok) {
-    return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
+    return workOrderActorDenial(actor);
   }
   if (actor.routedOwner && session.sessionRole === ROUTED_FOLLOWUP_ROLE) {
     session = actor.routedOwner;
@@ -3801,7 +3806,7 @@ async function handleListRoomAgents(request) {
     nodeMap,
   });
   if (!actor.ok) {
-    return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
+    return workOrderActorDenial(actor);
   }
   const member = actor.member;
   const nowMs = Date.now();
@@ -3886,7 +3891,7 @@ async function handleGetWorkOrder(request) {
     verifierAction: 'read',
   });
   if (!actor.ok) {
-    return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
+    return workOrderActorDenial(actor);
   }
 
   const existing = typeof store.getWorkOrder === 'function'
@@ -3956,7 +3961,7 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
     verifierAction: 'append',
   });
   if (!actor.ok) {
-    return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
+    return workOrderActorDenial(actor);
   }
   if (reworkActor && isProjectCoordinator(session)) {
     const phase = await resolveProjectPhase(store, session);
@@ -4964,7 +4969,7 @@ async function handleUpdateWorkOrderDependencies(request) {
   try { body = await request.json(); } catch { return { status: 400, jsonBody: { error: 'Invalid JSON body.' } }; }
   const { nodeMap } = await loadNodeAndHostMaps(store);
   const actor = await authenticateWorkOrderActor(request, store, session, { body, nodeMap, verifierAction: 'dependencies' });
-  if (!actor.ok) return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
+  if (!actor.ok) return workOrderActorDenial(actor);
 
   if (actor.delegatedBySuperMaster) {
     const smPolicy = await loadSuperMasterPolicy(store, actor.member);
@@ -5086,7 +5091,7 @@ async function handleStopWorkOrder(request) {
     verifierAction: 'stop',
   });
   if (!actor.ok) {
-    return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
+    return workOrderActorDenial(actor);
   }
   if (actor.delegatedBySuperMaster || (actor.project && actor.actorType === 'host')) {
     const policyCheck = await checkSuperMasterPolicyGate(store, { ...actor, delegatedBySuperMaster: true },
@@ -5310,7 +5315,7 @@ async function handleGetWorkOrderFollowup(request) {
   const actor = await authenticateWorkOrderActor(request, store, session, {
     requireSourceMessage: false, allowProjectHistory: true, nodeMap, verifierAction: 'read',
   });
-  if (!actor.ok) return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
+  if (!actor.ok) return workOrderActorDenial(actor);
   const existing = await store.getWorkOrder(sessionId, workOrderId);
   if (!existing || existing.roomId !== sessionId || (actor.project && !projectOwnsOrder(actor.project, existing, session))) {
     return { status: 404, jsonBody: { error: '派单记录不存在或不属于本群。', code: 'NOT_FOUND' } };
@@ -5343,7 +5348,7 @@ async function handleUpsertWorkOrderFollowup(request) {
   try { body = await request.json(); } catch { return { status: 400, jsonBody: { error: 'Invalid JSON body.' } }; }
   const { nodeMap } = await loadNodeAndHostMaps(store);
   const actor = await authenticateWorkOrderActor(request, store, session, { requireSourceMessage: true, body, nodeMap, verifierAction: 'followup' });
-  if (!actor.ok) return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
+  if (!actor.ok)   return workOrderActorDenial(actor);
   const existing = await store.getWorkOrder(sessionId, workOrderId);
   if (!existing || existing.roomId !== sessionId || (actor.project && !projectOwnsOrder(actor.project, existing, session))) {
     return { status: 404, jsonBody: { error: '派单记录不存在或不属于本群。', code: 'NOT_FOUND' } };
@@ -5453,7 +5458,7 @@ async function handleCancelWorkOrderFollowup(request) {
   try { body = await request.json(); } catch { body = {}; }
   const { nodeMap } = await loadNodeAndHostMaps(store);
   const actor = await authenticateWorkOrderActor(request, store, session, { requireSourceMessage: true, body, nodeMap, verifierAction: 'followup' });
-  if (!actor.ok) return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
+  if (!actor.ok)   return workOrderActorDenial(actor);
   const existing = await store.getWorkOrder(sessionId, workOrderId);
   if (!existing || existing.roomId !== sessionId || (actor.project && !projectOwnsOrder(actor.project, existing, session))) {
     return { status: 404, jsonBody: { error: '派单记录不存在或不属于本群。', code: 'NOT_FOUND' } };
