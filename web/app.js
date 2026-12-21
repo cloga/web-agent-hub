@@ -5014,7 +5014,7 @@
     return button;
   }
 
-  const SIDEBAR_SECTION_ORDER = Object.freeze(['super-master', 'projects', 'machines', 'rooms', 'game-room']);
+  const SIDEBAR_SECTION_ORDER = Object.freeze(['machines', 'rooms', 'super-master', 'projects', 'game-room']);
 
   function orderSidebarSections(sections) {
     return SIDEBAR_SECTION_ORDER.map((key) => sections[key]).filter(Boolean);

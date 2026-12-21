@@ -39,8 +39,8 @@ test('the Project Lead composer consumes a grant once and never into another ses
   }
 });
 
-test('sidebar section order excludes Favorites and mounts Projects before Machines', () => {
-  const expected = ['super-master', 'projects', 'machines', 'rooms', 'game-room'];
+test('sidebar section order excludes Favorites and mounts Machines first', () => {
+  const expected = ['machines', 'rooms', 'super-master', 'projects', 'game-room'];
   const context = vm.createContext({});
   const renderStart = app.indexOf('  function renderSessions(');
   vm.runInContext(app.slice(app.indexOf('  const SIDEBAR_SECTION_ORDER'), renderStart), context);
@@ -51,8 +51,8 @@ test('sidebar section order excludes Favorites and mounts Projects before Machin
   const renderer = app.slice(renderStart, app.indexOf('  function renderSidebarDisclosure('));
   const mount = renderer.match(/for \(const section of orderSidebarSections\(\{[\s\S]+?\n    \}\)\) \{\s+els\.sessionList\.appendChild\(section\);\s+\}/);
   assert.ok(mount, 'renderSessions must mount through orderSidebarSections');
-  const nodes = { smSec: expected[0], projectSection: expected[1],
-    machinesSec: expected[2], roomSec: expected[3], gameNavSec: expected[4] };
+  const nodes = { machinesSec: expected[0], roomSec: expected[1],
+    smSec: expected[2], projectSection: expected[3], gameNavSec: expected[4] };
   const mounted = [];
   vm.runInNewContext(mount[0], { ...nodes, orderSidebarSections: context.orderSidebarSections,
     els: { sessionList: { appendChild: (node) => mounted.push(node) } } });
