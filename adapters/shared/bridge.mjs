@@ -3668,9 +3668,9 @@ export class WebAgentHubBridge {
       const durationMs = Math.max(0, Date.now() - startedAt);
       const baseTurnTelemetry = interactiveTelemetry(durationMs);
       const runaway = runawayTelemetry();
-      const turnTelemetry = baseTurnTelemetry || runaway
-        ? { ...(baseTurnTelemetry || {}), ...(runaway ? { runaway } : {}) }
-        : undefined;
+      const errApiCalls = Math.round(Math.max(Number(err?.telemetry?.apiCalls) || 0, Number(runaway?.stats?.turnApiCalls) || 0));
+      const errPeakTokens = Math.round(Math.max(Number(err?.telemetry?.peakContextTokens) || 0, Number(runaway?.stats?.peakContextTokens) || 0));
+      const turnTelemetry = baseTurnTelemetry || runaway || errApiCalls > 0 || errPeakTokens > 0 ? { ...(baseTurnTelemetry || {}), ...(runaway ? { runaway } : {}), ...(errApiCalls > 0 ? { apiCalls: errApiCalls } : {}), ...(errPeakTokens > 0 ? { peakContextTokens: errPeakTokens } : {}) } : undefined;
       const telemetryToolCalls = err && err.telemetry && Number.isFinite(Number(err.telemetry.toolCalls))
         ? Number(err.telemetry.toolCalls)
         : 0;

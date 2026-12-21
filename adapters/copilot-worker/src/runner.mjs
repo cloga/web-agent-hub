@@ -3323,7 +3323,11 @@ export function createCopilotRunner({
         Object.assign(err, compactionReceipt());
         turnAuthFailed = isCopilotAuthError(err.message);
         if (turnAuthFailed) quota.invalidateAuth(false);
-        err.telemetry = telemetry.snapshot();
+        err.telemetry = {
+          ...telemetry.snapshot(),
+          ...(turnApiCalls > 0 ? { apiCalls: turnApiCalls } : {}),
+          ...(peakContextTokens > 0 ? { peakContextTokens } : {}),
+        };
         err.failurePhase = 'mid_turn';
         err.zeroSideEffect = false;
         // The SDK's own maximum-wait timer may win the race at the same deadline.

@@ -1285,7 +1285,8 @@ async function handleAppendMessage(request, {
         }
       }
       const reasoningMeta = entry.role === 'assistant'
-        || (entry.status === 'failed' && body.turnTelemetry?.turnProfile === 'super_master_interactive')
+        || (entry.status === 'failed' && (body.turnTelemetry?.turnProfile === 'super_master_interactive'
+          || body.turnTelemetry?.apiCalls > 0 || body.turnTelemetry?.peakContextTokens > 0))
         ? buildMessageReasoningMeta({ ...replyReasoning, routing: activeTurn?.reasoning || null })
         : null;
       const replaySourceTurnId = latest.queueActiveTurns?.[body.turnId]?.nativeReplayMessageId

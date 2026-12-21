@@ -546,6 +546,20 @@ test('coordinator hard caps trigger automatic phase rollover at 180K context or 
   assert.equal(phase2?.reason, 'context_hard_cap');
 });
 
+test('failed/breached coordinator turns persist apiCalls and peakContextTokens and trigger hard-cap rollover', async (t) => {
+  const { store, submit, reply } = await fixture(t);
+  await store.updateSession('sm', { nativeContextSessionId: '' });
+  const failedTurn = await submit('Run long task');
+  const failRes = await reply(failedTurn.jsonBody.turnId, 'a', 'aborted by cap', 'sm', {
+    role: 'system', status: 'failed',
+    turnTelemetry: { apiCalls: 60, peakContextTokens: 185_000 },
+  });
+  assert.equal(failRes.status, 201);
+  assert.equal(failRes.jsonBody.message.reasoningMeta?.apiCalls, 60);
+  assert.equal(failRes.jsonBody.message.reasoningMeta?.peakContextTokens, 185_000);
+  assert.equal(failRes.jsonBody.phaseChange?.reason, 'context_hard_cap');
+});
+
 test('completion retries on a migrated host return the committed message without duplicates', async (t) => {
   const { store, submit, switchHost, reply } = await fixture(t);
   await switchHost('b');
