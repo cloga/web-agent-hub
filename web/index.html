@@ -12,6 +12,7 @@
     <link rel="stylesheet" href="/pr-metrics.css" />
     <link rel="stylesheet" href="/tool-telemetry.css" />
     <link rel="stylesheet" href="/projects.css" />
+    <link rel="stylesheet" href="/host-switcher.css" />
   </head>
   <body>
     <div id="boot-view" class="boot-view" role="status" aria-live="polite">
@@ -357,8 +358,24 @@
                 </button>
               </div>
               <div class="status-row">
-                <span id="host-status-dot" class="status-dot offline"></span>
-                <span id="host-status-text" class="status-text">正在连接家里电脑…</span>
+                <div class="host-switcher-wrap">
+                  <button
+                    id="host-switcher-btn"
+                    type="button"
+                    class="host-switcher-trigger"
+                    aria-haspopup="menu"
+                    aria-expanded="false"
+                    aria-controls="host-switcher-menu"
+                    title="切换宿主机或新建对话"
+                  >
+                    <span id="host-status-dot" class="status-dot offline"></span>
+                    <span id="host-status-text" class="status-text">正在连接家里电脑…</span>
+                    <svg class="host-switcher-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polyline points="6 9 12 15 18 9"/>
+                    </svg>
+                  </button>
+                  <div id="host-switcher-menu" class="host-switcher-menu hidden" role="menu" aria-label="快速切换宿主机"></div>
+                </div>
                 <span id="transport-pill" class="transport-pill">连接中</span>
               </div>
             </div>
@@ -592,7 +609,7 @@
               <textarea
                 id="prompt-input"
                 rows="1"
-                placeholder="输入消息，支持拖拽或 Ctrl+V 粘贴文件/截图…（Enter 发送 · Shift+Enter 换行）"
+                placeholder="输入消息…"
               ></textarea>
               <label id="project-local-edit-once" class="composer-local-edit" hidden>
                 <input type="checkbox" />
@@ -1459,6 +1476,7 @@
     <script src="/projects.js" defer></script>
     <script src="/direct-history.js" defer></script>
     <script src="/git-repo-input.js" defer></script>
+    <script src="/host-switcher.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>

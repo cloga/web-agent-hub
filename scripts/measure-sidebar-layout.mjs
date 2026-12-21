@@ -100,7 +100,9 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
   const composerMenusJs = fs.readFileSync(new URL('../web/composer-menus.js', import.meta.url), 'utf8');
   const timelineJs = fs.readFileSync(new URL('../web/live-stream-timeline.js', import.meta.url), 'utf8');
   const directHistoryJs = fs.readFileSync(new URL('../web/direct-history.js', import.meta.url), 'utf8');
+  const hostSwitcherJs = fs.readFileSync(new URL('../web/host-switcher.js', import.meta.url), 'utf8');
   const timelineCss = fs.readFileSync(new URL('../web/live-stream-timeline.css', import.meta.url), 'utf8');
+  const hostSwitcherCss = fs.readFileSync(new URL('../web/host-switcher.css', import.meta.url), 'utf8');
   const browserPath = [
     process.env.BROWSER_PATH,
     path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
@@ -118,6 +120,9 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     } else if (req.url === '/live-stream-timeline.css') {
       res.setHeader('Content-Type', 'text/css');
       res.end(timelineCss);
+    } else if (req.url === '/host-switcher.css') {
+      res.setHeader('Content-Type', 'text/css');
+      res.end(hostSwitcherCss);
     } else {
       res.setHeader('Content-Type', 'text/html');
       res.end(html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, ''));
@@ -218,6 +223,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       await evaluate(composerMenusJs);
       await evaluate(timelineJs);
       await evaluate(directHistoryJs);
+      await evaluate(hostSwitcherJs);
       await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
       refreshSessionsStatus, deleteWebSession, toggleSidebar,
@@ -509,6 +515,58 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
         else document.documentElement.removeAttribute('data-theme');
         renderHosts();
         renderSessions();
+      })()`);
+      await evaluate(`(() => {
+        const { state, renderHosts } = layoutFixture;
+        const trigger = document.getElementById('host-switcher-btn');
+        const menu = document.getElementById('host-switcher-menu');
+        const promptInput = document.getElementById('prompt-input');
+        if (!trigger || !menu) throw new Error('Missing topbar host switcher elements');
+        const mobile = ${viewport} <= 768;
+        if (mobile && /Ctrl|Shift|Enter/i.test(promptInput.placeholder)) {
+          throw new Error('Mobile composer placeholder must not include desktop keyboard shortcut hints: ' + promptInput.placeholder);
+        }
+        if (!mobile && !/Ctrl\\+V/.test(promptInput.placeholder)) {
+          throw new Error('Desktop composer placeholder missing desktop shortcut hint: ' + promptInput.placeholder);
+        }
+        renderHosts();
+        const triggerRect = trigger.getBoundingClientRect();
+        if (mobile && triggerRect.height < 30) {
+          throw new Error('Mobile host switcher touch target too small: ' + triggerRect.height);
+        }
+        if (document.documentElement.scrollWidth > innerWidth + 1) {
+          throw new Error('Document overflow before opening host switcher');
+        }
+        trigger.click();
+        if (menu.classList.contains('hidden') || trigger.getAttribute('aria-expanded') !== 'true') {
+          throw new Error('Host switcher menu failed to open');
+        }
+        const rows = [...menu.querySelectorAll('.host-switcher-row')];
+        if (rows.length !== state.hosts.length) {
+          throw new Error('Host switcher row count mismatch: ' + rows.length + ' vs ' + state.hosts.length);
+        }
+        const menuRect = menu.getBoundingClientRect();
+        if (menuRect.left < -1 || menuRect.right > innerWidth + 1 || document.documentElement.scrollWidth > innerWidth + 1) {
+          throw new Error('Host switcher menu overflows viewport: ' + JSON.stringify({ left: menuRect.left, right: menuRect.right, innerWidth }));
+        }
+        const offlineRow = rows.find((r) => r.dataset.hostId === 'offline');
+        if (!offlineRow || !offlineRow.classList.contains('is-offline')) {
+          throw new Error('Offline host row missing offline state');
+        }
+      })()`);
+      if (process.env.HOST_SWITCHER_SCREENSHOT_DIR && ((viewport === 360) || (viewport === 1280 && sidebar === 288))) {
+        fs.mkdirSync(process.env.HOST_SWITCHER_SCREENSHOT_DIR, { recursive: true });
+        await delay(150);
+        const shot = await send('Page.captureScreenshot', { format: 'png' });
+        fs.writeFileSync(path.join(process.env.HOST_SWITCHER_SCREENSHOT_DIR, `host-switcher-${viewport}.png`), Buffer.from(shot.data, 'base64'));
+      }
+      await evaluate(`(() => {
+        const trigger = document.getElementById('host-switcher-btn');
+        const menu = document.getElementById('host-switcher-menu');
+        menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        if (!menu.classList.contains('hidden') || trigger.getAttribute('aria-expanded') !== 'false') {
+          throw new Error('Host switcher menu failed to close on Escape');
+        }
       })()`);
       if (verifyQueuePage) await verifyQueuePage(evaluate, viewport);
       if (verifyAzurePage) await verifyAzurePage(evaluate, viewport, async (name) => {

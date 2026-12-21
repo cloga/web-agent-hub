@@ -118,6 +118,7 @@ for (const [name, src] of [
   ['web/live-stream-timeline.js', timelineJs],
   ['web/projects.js', projectsJs],
   ['web/direct-history.js', fs.readFileSync(path.join(root, 'web', 'direct-history.js'), 'utf8')],
+  ['web/host-switcher.js', fs.readFileSync(path.join(root, 'web', 'host-switcher.js'), 'utf8')],
   ...(gameRoomJs !== null ? [['web/game-room.js', gameRoomJs]] : []),
   ...(mcpSettingsJs !== null ? [['web/mcp-settings.js', mcpSettingsJs]] : []),
   ['web/i18n.js', i18nJs],
@@ -135,7 +136,9 @@ for (const [name, src] of [
     errors.push(`${name}: forbidden DOM HTML sink (innerHTML/outerHTML/insertAdjacentHTML) found.`);
   }
 }
-if (/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(azureJs + copilotAuthJs + inboxJs + projectsJs + (gameRoomJs || '') + (mcpSettingsJs || ''))) {
+const hostSwitcherJs = fs.readFileSync(path.join(root, 'web', 'host-switcher.js'), 'utf8');
+const hostSwitcherCss = fs.readFileSync(path.join(root, 'web', 'host-switcher.css'), 'utf8');
+if (/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(azureJs + copilotAuthJs + inboxJs + projectsJs + hostSwitcherJs + (gameRoomJs || '') + (mcpSettingsJs || ''))) {
   errors.push('Web modules: inline styles and event attributes are forbidden.');
 }
 if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(html) || /\s(?:style|on\w+)\s*=\s*["']/i.test(html)) {
@@ -220,14 +223,16 @@ assert.match(css.slice(css.indexOf('.activity-trace {')).split('}')[0],
 }
 
 // 5. Undefined CSS custom property check (catches typos like var(--ok))
-for (const [cssName, cssSrc] of [['web/styles.css', css]]) {
+{
   const definedVars = new Set();
-  for (const m of cssSrc.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
+  for (const m of css.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
     definedVars.add(m[1]);
   }
-  for (const m of cssSrc.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
-    if (!definedVars.has(m[1])) {
-      errors.push(`${cssName}: undefined CSS custom property ${m[1]} referenced.`);
+  for (const [cssName, cssSrc] of [['web/styles.css', css], ['web/host-switcher.css', hostSwitcherCss]]) {
+    for (const m of cssSrc.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
+      if (!definedVars.has(m[1])) {
+        errors.push(`${cssName}: undefined CSS custom property ${m[1]} referenced.`);
+      }
     }
   }
 }

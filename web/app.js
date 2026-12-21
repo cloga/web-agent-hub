@@ -3675,6 +3675,7 @@
     renderDevicesUpdateBadge();
     renderModels(current);
     renderSessions();
+    hostSwitcher?.refresh();
   }
 
   function renderDevicesUpdateBadge() {
@@ -16813,8 +16814,7 @@
   document.getElementById('sidebar-language-btn').addEventListener('click', () => {
     const locale = window.SidebarI18n.getLanguage() === 'en' ? 'zh-CN' : 'en';
     window.SidebarI18n.setLanguage(locale);
-    renderSidebarChrome();
-    renderSessions();
+    renderSidebarChrome(); renderSessions(); syncPromptPlaceholder(); hostSwitcher?.refresh();
   });
   els.menuBtn.addEventListener('click', () => toggleSidebar(!els.sidebar.classList.contains('open')));
   els.sidebarBackdrop.addEventListener('click', () => toggleSidebar(false));
@@ -16872,16 +16872,15 @@
   mcpSettings?.bindModalEvents();
 
   const isCoarsePointer = () => Boolean(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
-
-  function syncPromptPlaceholder() {
-    if (!els.promptInput) return;
-    const compact = isCoarsePointer() || window.innerWidth <= 768;
-    els.promptInput.placeholder = compact
-      ? '输入消息…'
-      : '输入消息，支持拖拽或 Ctrl+V 粘贴文件/截图…（Enter 发送 · Shift+Enter 换行）';
-  }
-  syncPromptPlaceholder();
-  window.addEventListener('resize', syncPromptPlaceholder, { passive: true });
+  const syncPromptPlaceholder = window.HostSwitcher?.bindResponsivePlaceholder(els.promptInput, () => window.SidebarI18n.getLanguage()) || (() => {});
+  const hostSwitcher = window.HostSwitcher?.createHostSwitcher({
+    button: document.getElementById('host-switcher-btn'), menu: document.getElementById('host-switcher-menu'),
+    getState: () => state, getActiveSession, hostActivityLabel, getLanguage: () => window.SidebarI18n.getLanguage(),
+    findLatestHostSession: (hostId) => state.sessions.filter((s) => s && s.hostId === hostId && !isRoomSession(s) && !s.isSuperMaster && !s.archivedAt && s.sessionRole !== 'project_coordinator' && !isWorkOrderExecutionSession(s)).sort((a, b) => Date.parse(b.updatedAt || b.createdAt || 0) - Date.parse(a.updatedAt || a.createdAt || 0))[0] || null,
+    onSelectHost: async (host, latest) => { if (latest && latest.sessionId !== state.activeSessionId) { await selectSession(latest.sessionId); } else if (!latest && host.online) { await createNewSession({ hostId: host.hostId }); } else if (host.online) { state.selectedHostId = host.hostId; renderHosts(); } },
+    onNewChatOnHost: async (host) => { if (host && host.online) await createNewSession({ hostId: host.hostId }); },
+    onManageHosts: () => openAdminModal(),
+  });
 
   // Desktop resizable sidebar drawer (persisted to localStorage; double-click to reset)
   (() => {
