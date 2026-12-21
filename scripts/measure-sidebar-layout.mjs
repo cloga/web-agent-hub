@@ -737,7 +737,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
         const reconnect = await showReplies('reconnect', kind);
         const semantics = (rows) => rows.map(({ fields, tooltip }) => ({ fields, tooltip }));
         assert.deepEqual(semantics(reconnect), semantics(live), `${label} reconnect`);
-        const primary = ['引用', '复制'];
+        const primary = ['复制', '引用'];
         const secondary = ['跨会话引用', '转为派单', '复制本轮'];
         assert.deepEqual(reconnect[0].inline, [...primary, '···'], label);
         assert.deepEqual(reconnect[3].inline, [...primary, '···'], label);

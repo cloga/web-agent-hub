@@ -1357,7 +1357,7 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
         await assertReplyFooter(footer, directFields, width);
         const row = page.locator('[data-message-id="m_direct_a1"] .msg-actions');
         const labels = (actions, visible = '') => actions.locator(`button${visible} .msg-action-label`).allTextContents();
-        const primary = ['引用', '复制'];
+        const primary = ['复制', '引用'];
         const secondary = ['跨会话引用', '转为派单', '复制本轮'];
         const menuLabels = ['跨会话引用', '转为派单', '复制本轮对话'];
         assert.deepEqual(await labels(row), [...primary, ...secondary]);

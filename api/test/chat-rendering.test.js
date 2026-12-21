@@ -1503,8 +1503,8 @@ test('real browser: chat updates retain disclosures, DOM identity, and scroll po
                 'The footer uses the completion snapshot, with Unknown for missing fields');
             }
             const userActions = messages.querySelector('[data-message-id="ctx"] .msg-actions');
-            check(userActions?.children[0]?.classList.contains('msg-action-reply')
-              && userActions?.children[1]?.classList.contains('msg-action-copy'), 'User quote precedes copy');
+            check(userActions?.children[0]?.classList.contains('msg-action-copy')
+              && userActions?.children[1]?.classList.contains('msg-action-reply'), 'User copy precedes quote');
             check(details.every((el) => el.dataset.collapseKey), 'Every disclosure needs a stable key');
             const disclosureKeys = new Set(details.map((el) => el.dataset.collapseKey));
             for (const el of details) el.open = true;
