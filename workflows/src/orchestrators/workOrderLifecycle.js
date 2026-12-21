@@ -4,8 +4,16 @@ import {
   buildActivityIdempotencyKey,
 } from '../lib/workOrderEnvelope.js';
 import {
+  DEFAULT_MERGE_RECONCILE_DELAYS_MS,
+  evaluateCriticVerdict,
+  evaluateVerifyPrecheck,
+  normalizeWorkOrderInput,
+} from '../lib/workOrderRules.js';
+export {
   DEFAULT_CI_POLL_INTERVAL_MS,
   DEFAULT_CI_WAIT_WINDOW_MS,
+  DEFAULT_DEPLOY_PROOF_POLL_INTERVAL_MS,
+  DEFAULT_DEPLOY_PROOF_WINDOW_MS,
   DEFAULT_INCONCLUSIVE_WINDOW_MS,
   DEFAULT_LIVENESS_TIMEOUT_MS,
   DEFAULT_MAX_BRANCH_SYNC_ATTEMPTS,
@@ -15,29 +23,17 @@ import {
   DEFAULT_MERGE_RECONCILE_DELAYS_MS,
   DEFAULT_MERGE_RECONCILE_WINDOW_MS,
   DEFAULT_TIER1_SYNC_WINDOW_MS,
-  evaluateCriticVerdict,
-  evaluateVerifyPrecheck,
   normalizeWorkOrderInput,
 } from '../lib/workOrderRules.js';
 import {
   SHADOW_ACTIVITY_NAMES,
   registerWorkOrderShadowActivities,
 } from '../activities/workOrderShadowActivities.js';
-
-export {
-  DEFAULT_CI_POLL_INTERVAL_MS,
-  DEFAULT_CI_WAIT_WINDOW_MS,
-  DEFAULT_INCONCLUSIVE_WINDOW_MS,
-  DEFAULT_LIVENESS_TIMEOUT_MS,
-  DEFAULT_MAX_BRANCH_SYNC_ATTEMPTS,
-  DEFAULT_MAX_INCONCLUSIVE_ATTEMPTS,
-  DEFAULT_MAX_VERIFICATION_REJECTIONS,
-  DEFAULT_MERGE_LEASE_TIMEOUT_MS,
-  DEFAULT_MERGE_RECONCILE_DELAYS_MS,
-  DEFAULT_MERGE_RECONCILE_WINDOW_MS,
-  DEFAULT_TIER1_SYNC_WINDOW_MS,
-  normalizeWorkOrderInput,
-};
+import {
+  LIVE_ACTION_BY_INTENT,
+  LIVE_ACTIVITY_NAMES,
+  registerWorkOrderLiveActivities,
+} from '../activities/workOrderLiveActivities.js';
 
 export const WORK_ORDER_LIFECYCLE_ORCHESTRATOR_NAME = 'workOrderLifecycleOrchestrator';
 
@@ -80,6 +76,7 @@ export function* workOrderLifecycleOrchestrator(context) {
   let branchSyncAttempts = 0;
   let mergeReconcileReads = 0;
   let mergeDispatchIntents = 0;
+  let sideEffectsDispatched = 0;
   let staleDecisionsRejected = 0;
   let duplicateEventsIgnored = 0;
 
@@ -92,23 +89,67 @@ export function* workOrderLifecycleOrchestrator(context) {
       stage: intent,
       attempt: stepCounter,
     });
-    const result = yield context.df.callActivity(SHADOW_ACTIVITY_NAMES.RECORD_SHADOW_INTENT, {
-      instanceId: input.instanceId,
-      fromState,
-      toState,
-      intent,
-      idempotencyKey,
-      observedLegacyState,
-      timestampIso: nowIso(context),
-      detail,
-    });
-    if (result?.durableShadowParity) {
-      durableShadowParity.push(result.durableShadowParity);
+
+    let result = null;
+    if (input.shadowMode) {
+      result = yield context.df.callActivity(SHADOW_ACTIVITY_NAMES.RECORD_SHADOW_INTENT, {
+        instanceId: input.instanceId,
+        fromState,
+        toState,
+        intent,
+        idempotencyKey,
+        observedLegacyState,
+        timestampIso: nowIso(context),
+        detail,
+      });
+      if (result?.durableShadowParity) {
+        durableShadowParity.push(result.durableShadowParity);
+      }
+    } else {
+      const liveAction = LIVE_ACTION_BY_INTENT[intent];
+      if (liveAction) {
+        result = yield context.df.callActivity(LIVE_ACTIVITY_NAMES.EXECUTE_LIFECYCLE_ACTION, {
+          action: liveAction,
+          instanceId: input.instanceId,
+          roomId: input.roomId,
+          workOrderId: input.workOrderId,
+          repo: input.repo,
+          fromState,
+          toState,
+          intent,
+          idempotencyKey,
+          timestampIso: nowIso(context),
+          detail,
+        });
+        if (result?.sideEffectExecuted !== false) {
+          sideEffectsDispatched += 1;
+        }
+      }
     }
+
     if (fromState !== toState) {
       transitions.push({ from: fromState, to: toState, intent, at: nowIso(context) });
     }
     return result;
+  }
+
+  function* callModeActivity(shadowName, liveName, stage, attempt, extra = {}) {
+    const idempotencyKey = buildActivityIdempotencyKey({
+      roomId: input.roomId,
+      workOrderId: input.workOrderId,
+      generationKey: input.generationKey,
+      stage,
+      attempt,
+    });
+    return yield context.df.callActivity(input.shadowMode ? shadowName : liveName, {
+      instanceId: input.instanceId,
+      roomId: input.roomId,
+      workOrderId: input.workOrderId,
+      repo: input.repo,
+      idempotencyKey,
+      attempt,
+      ...extra,
+    });
   }
 
   function isDuplicateEvent(event) {
@@ -120,6 +161,17 @@ export function* workOrderLifecycleOrchestrator(context) {
     }
     seenEventKeys.add(key);
     return false;
+  }
+
+  function* applyStopEvent(stopEvent) {
+    if (isDuplicateEvent(stopEvent)) return false;
+    cancelReason = stopEvent.reason || 'stopped_or_superseded';
+    yield* recordIntent(state, WORK_ORDER_STATES.CANCELLED, 'StopOrSupersede', {
+      observedLegacyState: stopEvent.observedLegacyState,
+      detail: { reason: cancelReason },
+    });
+    state = WORK_ORDER_STATES.CANCELLED;
+    return true;
   }
 
   // Initial transition: Dispatched -> AwaitingExecution
@@ -154,15 +206,8 @@ export function* workOrderLifecycleOrchestrator(context) {
         const winner = yield context.df.Task.any([receiptTask, stopTask, timerTask]);
         if (winner === stopTask) {
           cancelTaskSafely(timerTask);
-          const stopEvent = stopTask.result || {};
-          if (isDuplicateEvent(stopEvent)) continue;
-          cancelReason = stopEvent.reason || 'stopped_or_superseded';
-          yield* recordIntent(state, WORK_ORDER_STATES.CANCELLED, 'StopOrSupersede', {
-            observedLegacyState: stopEvent.observedLegacyState,
-            detail: { reason: cancelReason },
-          });
-          state = WORK_ORDER_STATES.CANCELLED;
-          break;
+          if (yield* applyStopEvent(stopTask.result || {})) break;
+          continue;
         }
 
         if (winner === receiptTask) {
@@ -196,18 +241,12 @@ export function* workOrderLifecycleOrchestrator(context) {
 
     if (state === WORK_ORDER_STATES.EXECUTION_INCONCLUSIVE) {
       inconclusiveAttempts += 1;
-      const probeKey = buildActivityIdempotencyKey({
-        roomId: input.roomId,
-        workOrderId: input.workOrderId,
-        generationKey: input.generationKey,
-        stage: 'ProbeEvidence',
-        attempt: inconclusiveAttempts,
-      });
-      const probe = yield context.df.callActivity(SHADOW_ACTIVITY_NAMES.PROBE_SHADOW_EVIDENCE, {
-        instanceId: input.instanceId,
-        idempotencyKey: probeKey,
-        attempt: inconclusiveAttempts,
-      });
+      const probe = yield* callModeActivity(
+        SHADOW_ACTIVITY_NAMES.PROBE_SHADOW_EVIDENCE,
+        LIVE_ACTIVITY_NAMES.PROBE_LIVE_EVIDENCE,
+        'ProbeEvidence',
+        inconclusiveAttempts,
+      );
 
       if (probe?.outcome === 'confirmed_completed') {
         currentReceipt = probe.receipt || currentReceipt || {};
@@ -278,15 +317,8 @@ export function* workOrderLifecycleOrchestrator(context) {
         const winner = yield context.df.Task.any([ciEventTask, stopTask, timerTask]);
         if (winner === stopTask) {
           cancelTaskSafely(timerTask);
-          const stopEvent = stopTask.result || {};
-          if (isDuplicateEvent(stopEvent)) continue;
-          cancelReason = stopEvent.reason || 'stopped_or_superseded';
-          yield* recordIntent(state, WORK_ORDER_STATES.CANCELLED, 'StopOrSupersede', {
-            observedLegacyState: stopEvent.observedLegacyState,
-            detail: { reason: cancelReason },
-          });
-          state = WORK_ORDER_STATES.CANCELLED;
-          break;
+          if (yield* applyStopEvent(stopTask.result || {})) break;
+          continue;
         }
 
         let ciStatus;
@@ -305,19 +337,13 @@ export function* workOrderLifecycleOrchestrator(context) {
           observedLegacyState = event.observedLegacyState || null;
         } else {
           ciPollAttempt += 1;
-          const pollResult = yield context.df.callActivity(SHADOW_ACTIVITY_NAMES.CHECK_SHADOW_CI_STATUS, {
-            instanceId: input.instanceId,
-            prNumber: currentPrNumber,
-            headSha: currentHeadSha,
-            attempt: ciPollAttempt,
-            idempotencyKey: buildActivityIdempotencyKey({
-              roomId: input.roomId,
-              workOrderId: input.workOrderId,
-              generationKey: input.generationKey,
-              stage: 'CheckCiStatus',
-              attempt: ciPollAttempt,
-            }),
-          });
+          const pollResult = yield* callModeActivity(
+            SHADOW_ACTIVITY_NAMES.CHECK_SHADOW_CI_STATUS,
+            LIVE_ACTIVITY_NAMES.CHECK_LIVE_CI_STATUS,
+            'CheckCiStatus',
+            ciPollAttempt,
+            { prNumber: currentPrNumber, headSha: currentHeadSha },
+          );
           ciStatus = String(pollResult?.status || 'in_flight').trim().toLowerCase();
           observedLegacyState = pollResult?.observedLegacyState || null;
         }
@@ -350,15 +376,8 @@ export function* workOrderLifecycleOrchestrator(context) {
         const winner = yield context.df.Task.any([verdictTask, stopTask]);
 
         if (winner === stopTask) {
-          const stopEvent = stopTask.result || {};
-          if (isDuplicateEvent(stopEvent)) continue;
-          cancelReason = stopEvent.reason || 'stopped_or_superseded';
-          yield* recordIntent(state, WORK_ORDER_STATES.CANCELLED, 'StopOrSupersede', {
-            observedLegacyState: stopEvent.observedLegacyState,
-            detail: { reason: cancelReason },
-          });
-          state = WORK_ORDER_STATES.CANCELLED;
-          break;
+          if (yield* applyStopEvent(stopTask.result || {})) break;
+          continue;
         }
 
         const verdictEvent = verdictTask.result || {};
@@ -419,15 +438,8 @@ export function* workOrderLifecycleOrchestrator(context) {
         const winner = yield context.df.Task.any([decisionTask, stopTask]);
 
         if (winner === stopTask) {
-          const stopEvent = stopTask.result || {};
-          if (isDuplicateEvent(stopEvent)) continue;
-          cancelReason = stopEvent.reason || 'stopped_or_superseded';
-          yield* recordIntent(state, WORK_ORDER_STATES.CANCELLED, 'StopOrSupersede', {
-            observedLegacyState: stopEvent.observedLegacyState,
-            detail: { reason: cancelReason },
-          });
-          state = WORK_ORDER_STATES.CANCELLED;
-          break;
+          if (yield* applyStopEvent(stopTask.result || {})) break;
+          continue;
         }
 
         const decision = decisionTask.result || {};
@@ -516,15 +528,8 @@ export function* workOrderLifecycleOrchestrator(context) {
         const winner = yield context.df.Task.any([mergeTask, stopTask, timerTask]);
         if (winner === stopTask) {
           cancelTaskSafely(timerTask);
-          const stopEvent = stopTask.result || {};
-          if (isDuplicateEvent(stopEvent)) continue;
-          cancelReason = stopEvent.reason || 'stopped_or_superseded';
-          yield* recordIntent(state, WORK_ORDER_STATES.CANCELLED, 'StopOrSupersede', {
-            observedLegacyState: stopEvent.observedLegacyState,
-            detail: { reason: cancelReason },
-          });
-          state = WORK_ORDER_STATES.CANCELLED;
-          break;
+          if (yield* applyStopEvent(stopTask.result || {})) break;
+          continue;
         }
 
         if (winner === mergeTask) {
@@ -599,15 +604,8 @@ export function* workOrderLifecycleOrchestrator(context) {
         const winner = yield context.df.Task.any([ciEventTask, stopTask, timerTask]);
         if (winner === stopTask) {
           cancelTaskSafely(timerTask);
-          const stopEvent = stopTask.result || {};
-          if (isDuplicateEvent(stopEvent)) continue;
-          cancelReason = stopEvent.reason || 'stopped_or_superseded';
-          yield* recordIntent(state, WORK_ORDER_STATES.CANCELLED, 'StopOrSupersede', {
-            observedLegacyState: stopEvent.observedLegacyState,
-            detail: { reason: cancelReason },
-          });
-          state = WORK_ORDER_STATES.CANCELLED;
-          break;
+          if (yield* applyStopEvent(stopTask.result || {})) break;
+          continue;
         }
 
         let syncStatus;
@@ -620,20 +618,13 @@ export function* workOrderLifecycleOrchestrator(context) {
           updatedSha = event.headSha || null;
         } else {
           syncPollAttempt += 1;
-          const poll = yield context.df.callActivity(SHADOW_ACTIVITY_NAMES.CHECK_SHADOW_CI_STATUS, {
-            instanceId: input.instanceId,
-            prNumber: currentPrNumber,
-            headSha: currentHeadSha,
-            stage: 'tier1_sync',
-            attempt: syncPollAttempt,
-            idempotencyKey: buildActivityIdempotencyKey({
-              roomId: input.roomId,
-              workOrderId: input.workOrderId,
-              generationKey: input.generationKey,
-              stage: 'CheckTier1Sync',
-              attempt: syncPollAttempt,
-            }),
-          });
+          const poll = yield* callModeActivity(
+            SHADOW_ACTIVITY_NAMES.CHECK_SHADOW_CI_STATUS,
+            LIVE_ACTIVITY_NAMES.CHECK_LIVE_CI_STATUS,
+            'CheckTier1Sync',
+            syncPollAttempt,
+            { prNumber: currentPrNumber, headSha: currentHeadSha, stage: 'tier1_sync' },
+          );
           syncStatus = String(poll?.status || 'in_flight').trim().toLowerCase();
           updatedSha = poll?.headSha || null;
         }
@@ -667,19 +658,13 @@ export function* workOrderLifecycleOrchestrator(context) {
         }
         yield context.df.createTimer(new Date(nowMs(context) + delayMs));
         mergeReconcileReads += 1;
-        const readResult = yield context.df.callActivity(SHADOW_ACTIVITY_NAMES.READ_SHADOW_GITHUB_MERGE, {
-          instanceId: input.instanceId,
-          prNumber: currentPrNumber,
-          headSha: currentHeadSha,
-          attempt: mergeReconcileReads,
-          idempotencyKey: buildActivityIdempotencyKey({
-            roomId: input.roomId,
-            workOrderId: input.workOrderId,
-            generationKey: input.generationKey,
-            stage: 'ReadGitHubMerge',
-            attempt: mergeReconcileReads,
-          }),
-        });
+        const readResult = yield* callModeActivity(
+          SHADOW_ACTIVITY_NAMES.READ_SHADOW_GITHUB_MERGE,
+          LIVE_ACTIVITY_NAMES.READ_LIVE_GITHUB_MERGE,
+          'ReadGitHubMerge',
+          mergeReconcileReads,
+          { prNumber: currentPrNumber, headSha: currentHeadSha },
+        );
         if (readResult?.merged) {
           mergeCommitSha = readResult.mergeCommitSha || mergeCommitSha;
           confirmed = true;
@@ -703,30 +688,46 @@ export function* workOrderLifecycleOrchestrator(context) {
     }
 
     if (state === WORK_ORDER_STATES.POST_MERGE_DEPLOY_PROOF) {
-      const deployProof = yield context.df.callActivity(SHADOW_ACTIVITY_NAMES.VERIFY_SHADOW_DEPLOY_PROOF, {
-        instanceId: input.instanceId,
-        repo: input.repo,
-        mergeCommitSha,
-        idempotencyKey: buildActivityIdempotencyKey({
-          roomId: input.roomId,
-          workOrderId: input.workOrderId,
-          generationKey: input.generationKey,
-          stage: 'VerifyDeployProof',
-          attempt: 1,
-        }),
-      });
-      const proofStatus = String(deployProof?.status || 'not_applicable').trim().toLowerCase();
-      if (proofStatus === 'confirmed' || proofStatus === 'not_applicable') {
-        yield* recordIntent(state, WORK_ORDER_STATES.FOLLOWUP_SIGNAL, 'DeployProofSatisfied', {
-          observedLegacyState: deployProof?.observedLegacyState,
-          detail: { proofStatus, deployCommitSha: deployProof?.deployCommitSha || null },
-        });
-        state = WORK_ORDER_STATES.FOLLOWUP_SIGNAL;
-      } else {
-        blockedReason = `deploy_proof_${proofStatus}`;
+      const proofStartMs = nowMs(context);
+      let proofAttempt = 0;
+
+      while (state === WORK_ORDER_STATES.POST_MERGE_DEPLOY_PROOF) {
+        proofAttempt += 1;
+        const deployProof = yield* callModeActivity(
+          SHADOW_ACTIVITY_NAMES.VERIFY_SHADOW_DEPLOY_PROOF,
+          LIVE_ACTIVITY_NAMES.VERIFY_LIVE_DEPLOY_PROOF,
+          'VerifyDeployProof',
+          proofAttempt,
+          { mergeCommitSha },
+        );
+        const proofStatus = String(deployProof?.status || 'not_applicable').trim().toLowerCase();
+        if (proofStatus === 'confirmed' || proofStatus === 'not_applicable') {
+          yield* recordIntent(state, WORK_ORDER_STATES.FOLLOWUP_SIGNAL, 'DeployProofSatisfied', {
+            observedLegacyState: deployProof?.observedLegacyState,
+            detail: { proofStatus, deployCommitSha: deployProof?.deployCommitSha || null },
+          });
+          state = WORK_ORDER_STATES.FOLLOWUP_SIGNAL;
+          break;
+        }
+        if (proofStatus === 'pending') {
+          const remainingMs = input.deployProofWindowMs - (nowMs(context) - proofStartMs);
+          if (remainingMs > 0) {
+            const delayMs = Math.min(input.deployProofPollIntervalMs, remainingMs);
+            const stopTask = context.df.waitForExternalEvent(DURABLE_EVENT_TYPES.STOP_OR_SUPERSEDE);
+            const timerTask = context.df.createTimer(new Date(nowMs(context) + delayMs));
+            const winner = yield context.df.Task.any([stopTask, timerTask]);
+            if (winner === stopTask) {
+              cancelTaskSafely(timerTask);
+              if (yield* applyStopEvent(stopTask.result || {})) break;
+              continue;
+            }
+            continue;
+          }
+        }
+        blockedReason = proofStatus === 'pending' ? 'deploy_proof_timeout' : `deploy_proof_${proofStatus}`;
         yield* recordIntent(state, WORK_ORDER_STATES.BLOCKED_HANDOFF, 'DeployProofFailed', {
           observedLegacyState: deployProof?.observedLegacyState,
-          detail: { proofStatus },
+          detail: { proofStatus, attempts: proofAttempt },
         });
         state = WORK_ORDER_STATES.BLOCKED_HANDOFF;
       }
@@ -754,9 +755,9 @@ export function* workOrderLifecycleOrchestrator(context) {
     ok: state === WORK_ORDER_STATES.COMPLETED && !blockedReason,
     orchestrator: WORK_ORDER_LIFECYCLE_ORCHESTRATOR_NAME,
     instanceId: input.instanceId,
-    shadowMode: true,
-    enforcedShadowMode: true,
-    sideEffectsDispatched: 0,
+    shadowMode: input.shadowMode,
+    enforcedShadowMode: input.shadowMode,
+    sideEffectsDispatched,
     finalState: state,
     blockedReason,
     cancelReason,
@@ -776,7 +777,8 @@ export function* workOrderLifecycleOrchestrator(context) {
   };
 }
 
-export function registerWorkOrderLifecycleWorkflow(df) {
+export function registerWorkOrderLifecycleWorkflow(df, options = {}) {
   df.app.orchestration(WORK_ORDER_LIFECYCLE_ORCHESTRATOR_NAME, workOrderLifecycleOrchestrator);
   registerWorkOrderShadowActivities(df);
+  registerWorkOrderLiveActivities(df, options);
 }

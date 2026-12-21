@@ -212,7 +212,7 @@ test('happy path L2 work order completes full shadow lifecycle deterministically
       workOrderId: 'wo-100',
       generationKey: 'g1',
       repo: 'cloga/web-agent-hub',
-      shadowMode: false, // Slice 1B must enforce shadowMode: true regardless
+      shadowMode: true,
       observedLegacyState: WORK_ORDER_STATES.AWAITING_EXECUTION,
     },
     script: [
@@ -624,7 +624,7 @@ test('shadow activities are strictly read-only and registration wires expected f
 
   assert.equal(orchestrations.length, 1);
   assert.equal(orchestrations[0].name, WORK_ORDER_LIFECYCLE_ORCHESTRATOR_NAME);
-  assert.equal(activities.length, 5);
+  assert.equal(activities.length, 10); // 5 shadow activities + 5 live activities
   assert.equal(queues.length, 1);
   assert.equal(queues[0].name, WORK_ORDER_INGRESS_FUNCTION_NAME);
   assert.equal(queues[0].opts.queueName, 'durable-wo-ingress');

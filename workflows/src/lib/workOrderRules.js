@@ -11,6 +11,8 @@ export const DEFAULT_TIER1_SYNC_WINDOW_MS = 30 * 60 * 1000;
 export const DEFAULT_MAX_BRANCH_SYNC_ATTEMPTS = 1;
 export const DEFAULT_MERGE_RECONCILE_DELAYS_MS = Object.freeze([60 * 1000, 120 * 1000, 240 * 1000]);
 export const DEFAULT_MERGE_RECONCILE_WINDOW_MS = 15 * 60 * 1000;
+export const DEFAULT_DEPLOY_PROOF_WINDOW_MS = 15 * 60 * 1000;
+export const DEFAULT_DEPLOY_PROOF_POLL_INTERVAL_MS = 60 * 1000;
 
 function positiveIntOr(value, fallback) {
   const parsed = Number(value);
@@ -23,6 +25,9 @@ export function normalizeWorkOrderInput(rawInput) {
   const workOrderId = String(input.workOrderId || '').trim();
   const instanceId = buildWorkOrderInstanceId(roomId, workOrderId);
 
+  // Slice 1D: default to read-only shadow mode unless explicitly started with shadowMode: false.
+  const shadowMode = input.shadowMode !== false;
+
   return {
     roomId,
     workOrderId,
@@ -30,9 +35,8 @@ export function normalizeWorkOrderInput(rawInput) {
     generationKey: String(input.generationKey || 'g0').trim() || 'g0',
     repo: String(input.repo || '').trim(),
     deliveryMode: String(input.deliveryMode || 'unified_premerge').trim() || 'unified_premerge',
-    // Slice 1B strictly enforces read-only shadow mode regardless of caller input.
-    shadowMode: true,
-    requestedShadowMode: input.shadowMode !== false,
+    shadowMode,
+    requestedShadowMode: shadowMode,
     livenessTimeoutMs: positiveIntOr(input.livenessTimeoutMs, DEFAULT_LIVENESS_TIMEOUT_MS),
     inconclusiveWindowMs: positiveIntOr(input.inconclusiveWindowMs, DEFAULT_INCONCLUSIVE_WINDOW_MS),
     maxInconclusiveAttempts: positiveIntOr(input.maxInconclusiveAttempts, DEFAULT_MAX_INCONCLUSIVE_ATTEMPTS),
@@ -43,6 +47,8 @@ export function normalizeWorkOrderInput(rawInput) {
     tier1SyncWindowMs: positiveIntOr(input.tier1SyncWindowMs, DEFAULT_TIER1_SYNC_WINDOW_MS),
     maxBranchSyncAttempts: positiveIntOr(input.maxBranchSyncAttempts, DEFAULT_MAX_BRANCH_SYNC_ATTEMPTS),
     mergeReconcileWindowMs: positiveIntOr(input.mergeReconcileWindowMs, DEFAULT_MERGE_RECONCILE_WINDOW_MS),
+    deployProofWindowMs: positiveIntOr(input.deployProofWindowMs, DEFAULT_DEPLOY_PROOF_WINDOW_MS),
+    deployProofPollIntervalMs: positiveIntOr(input.deployProofPollIntervalMs, DEFAULT_DEPLOY_PROOF_POLL_INTERVAL_MS),
     observedLegacyState: input.observedLegacyState || null,
   };
 }
