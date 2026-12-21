@@ -74,7 +74,7 @@ async function runFactoryMetamonitorTick({
       try {
         const project = await store.getProject(member.memberId, projectId, { readOnly: true });
         projectWakes.push(project?.coordinatorSessionId && !project.archived && !project.coordinatorPending
-          ? await projectPatrol.wakeProjectLeadOnPatrol({ store, member, project, source, findings: scoped, nowMs })
+          ? await projectPatrol.wakeProjectLeadOnPatrol({ store, member, project, source, findings: scoped, nowMs, env })
           : { projectId, source, reason: 'project_inactive' });
       } catch (error) {
         signal?.throwIfAborted();
@@ -83,7 +83,7 @@ async function runFactoryMetamonitorTick({
       }
     }
     if (findings.length) {
-      await throughputWake.wakeSuperMasterOnStall({ store, member, source: 'factory_metamonitor', findings, nowMs })
+      await throughputWake.wakeSuperMasterOnStall({ store, member, source: 'factory_metamonitor', findings, nowMs, env })
         .catch((error) => console.warn('[factory-metamonitor] Throughput wake failed after health check persisted.', error.name));
     }
   }

@@ -712,7 +712,9 @@ test('Copilot patrol wakes require a matching readonly host and separate factory
   const factory = [{ ...foreign, plane: 'verification', state: 'missed_trigger' },
     { ...foreign, projectId, roomId: sessionId, workOrderId: 'own-order', plane: 'verification', state: 'missed_trigger',
       raw: 'not-patrol-metadata' }];
-  const wake = (source, findings) => wakeProjectLeadOnPatrol({ store, member, project, source, findings });
+  const wake = (source, findings) => wakeProjectLeadOnPatrol({
+    store, member, project, source, findings, env: { HUB_ENABLE_POLLING_MONITORS: '1' },
+  });
   const host = await store.getHost('copilot');
   await store.upsertHost({ ...host, controlPlane: { sdkAvailable: true, readonlyCapable: false } });
   assert.equal((await wake('factory_metamonitor', factory)).reason, 'readonly_host_unavailable');
@@ -777,6 +779,7 @@ for (const scenario of ['transport_veto', 'ambiguous_dispatch_error', 'lost_befo
       },
     }));
     const wake = () => wakeProjectLeadOnPatrol({ store, member, project, nowMs, source: 'pr_governance',
+      env: { HUB_ENABLE_POLLING_MONITORS: '1' },
       findings: [{ kind: 'stalled_pr', repo: 'acme/platform', prNumber: 42 }] });
     const result = await wake();
     assert.ok(delivery);

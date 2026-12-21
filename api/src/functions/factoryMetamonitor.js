@@ -1,6 +1,7 @@
 'use strict';
 
 const { app } = require('@azure/functions');
+const { isPollingMonitoringEnabled } = require('../lib/pollingMonitorConfig');
 const { authenticateMemberRequest } = require('../lib/auth');
 const { redact } = require('../lib/anomalyInbox');
 const { withRoomSweepDeadline } = require('../lib/roomSweepDeadline');
@@ -39,6 +40,10 @@ function authorizeOwner(request, env = process.env) {
   return { ok: true, member };
 }
 
+function factoryInspectionOptions(store, env, nowMs) {
+  return { store, env, nowMs, cadencePollingPaused: !isPollingMonitoringEnabled(env) };
+}
+
 async function handleFactoryHealthGet(request, _context, { store, env = process.env, nowMs } = {}) {
   const auth = authorizeOwner(request, env);
   if (!auth.ok) return auth.response;
@@ -67,7 +72,7 @@ async function handleFactoryHealthGet(request, _context, { store, env = process.
       readError: resolved.error,
     });
   }
-  const report = await evaluateFactoryHealth({ store: resolved.store, nowMs: effectiveNow, env });
+  const report = await evaluateFactoryHealth(factoryInspectionOptions(resolved.store, env, effectiveNow));
 
   const body = {
     ok: plane ? report.planes[plane].state === 'healthy' : report.ok,
@@ -111,7 +116,7 @@ async function handleFactoryHeartbeatGet(request, _context, { store, env = proce
       readError: resolved.error,
     });
   }
-  const heartbeat = await readFactoryMetamonitorHeartbeat({ store: resolved.store, nowMs: effectiveNow });
+  const heartbeat = await readFactoryMetamonitorHeartbeat({ store: resolved.store, nowMs: effectiveNow, env });
   return reply(200, {
     ...heartbeat,
     readOnly: true,
@@ -140,9 +145,7 @@ async function handleFactoryHealthCheckPost(request, _context, { store, env = pr
     });
   }
   const result = await runFactoryMetamonitor({
-    store: resolved.store,
-    nowMs: effectiveNow,
-    env,
+    ...factoryInspectionOptions(resolved.store, env, effectiveNow),
     persist: true,
   });
   return reply(200, {
@@ -180,7 +183,7 @@ for (const [name, route, methods, handler] of [
   app.http(name, { route, methods, authLevel: 'anonymous', handler });
 }
 
-if (typeof app.timer === 'function') {
+if (typeof app.timer === 'function' && isPollingMonitoringEnabled()) {
   // Independent 1-minute timer offset 30s from roomBatchTimeoutSweep (:00 every 1m) so a silent
   // sweep process cannot vouch for its own health and worst-case detection stays <= 5m P0 SLA.
   // Managed SWA does not execute this timer; host heartbeats drive the same leased check.

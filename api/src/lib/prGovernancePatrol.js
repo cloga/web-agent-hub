@@ -2089,7 +2089,7 @@ async function readProjectPrStalls(store, memberId, repos, nowMs) {
   })).flat();
 }
 
-async function routePrStallWakes({ store, member, nowMs, findings }) {
+async function routePrStallWakes({ store, member, nowMs, findings, env }) {
   if (!findings.length) return [];
   const projects = (await store.listProjects(member.memberId)).filter((project) => !project.archived);
   const ownedRepos = new Set();
@@ -2100,12 +2100,12 @@ async function routePrStallWakes({ store, member, nowMs, findings }) {
     if (!owned.length) continue;
     for (const { repo } of owned) ownedRepos.add(repo);
     wakes.push(await projectPatrol.wakeProjectLeadOnPatrol({
-      store, member, project, nowMs, source: 'pr_governance', findings: owned,
+      store, member, project, nowMs, source: 'pr_governance', findings: owned, env,
     }));
   }
   const unowned = findings.filter(({ repo }) => !ownedRepos.has(repo));
   if (unowned.length) await throughputWake.wakeSuperMasterOnStall({
-    store, member, nowMs, source: 'pr_governance', findings: unowned,
+    store, member, nowMs, source: 'pr_governance', findings: unowned, env,
   });
   return wakes;
 }
@@ -2157,7 +2157,7 @@ async function runPrGovernancePatrolTick({
       });
       if (!result.skipped && owner.length === 1 && owner[0] === member) {
         results.at(-1).projectWakes = await routePrStallWakes({
-          store, member, nowMs,
+          store, member, nowMs, env,
           findings: [...result.mergeStalls, ...result.snapshot.pullRequests.map((pr) => stalledPrFinding(pr, nowMs)).filter(Boolean)],
         });
       }

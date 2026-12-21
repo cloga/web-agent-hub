@@ -1,5 +1,6 @@
 'use strict';
 
+const { isPollingMonitoringEnabled } = require('./pollingMonitorConfig');
 const { canMemberAccessSession, sha256Hex } = require('./auth');
 const { HOST_ONLINE_TTL_MS, isHostExecutionHealthy } = require('./hostCapacity');
 const { patrolWakeCooldown, releasePatrolWakeCooldown } = require('./patrolWakeCooldown');
@@ -20,8 +21,10 @@ const FACTORY_INSTRUCTIONS = 'Inspect live GitHub and Hub ledger evidence first;
 
 async function wakeSuperMasterOnStall({
   store, member, source, findings, nowMs,
+  env = process.env,
   submit = (...args) => require('../functions/sessionQueue').submitSessionTurn(...args),
 }) {
+  if (!isPollingMonitoringEnabled(env)) return { reason: 'polling_monitors_disabled' };
   if (!findings.length) return { reason: 'no_findings' };
   if (member?.role !== 'owner') return { reason: 'owner_required' };
   const factoryWake = source === 'factory_metamonitor';

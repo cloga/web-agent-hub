@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { loadMembers, canMemberAccessSession } = require('./auth');
+const { isPollingMonitoringEnabled } = require('./pollingMonitorConfig');
 const { PROJECT_COORDINATOR_ROLE } = require('./protocol');
 const { readFleetHealth } = require('./fleetHealth');
 const { roomSweepSignal } = require('./roomSweepDeadline');
@@ -223,6 +224,7 @@ const P0_DETECTION_SLA_MS = 5 * 60_000;
 const P0_FIRST_ACTION_SLA_MS = 15 * 60_000;
 const METAMONITOR_INTERVAL_MS = 60_000;
 const METAMONITOR_STALE_MS = P0_DETECTION_SLA_MS;
+const POLLING_PAUSE_REASON = 'polling_monitors_disabled';
 
 const DAY_MS = 24 * 60 * 60_000;
 const ROOM_SWEEP_INTERVAL_MS = 60_000;
@@ -1503,7 +1505,9 @@ function evaluateVerificationPlane({ orders, readError, nowMs, anomalies, paused
   };
 }
 
-function evaluateCadencePlane({ sessions, members, readError, nowMs, pausedPlanes, planeHeartbeat, thresholds }) {
+function evaluateCadencePlane({
+  sessions, members, readError, nowMs, pausedPlanes, planeHeartbeat, thresholds, cadencePollingPaused,
+}) {
   const graceMs = thresholds.cadenceGraceMs;
   const base = {
     plane: 'cadence',
@@ -1514,12 +1518,13 @@ function evaluateCadencePlane({ sessions, members, readError, nowMs, pausedPlane
     readError: null,
   };
 
-  if (pausedPlanes.has('cadence') || planeHeartbeat?.paused === true) {
+  if (cadencePollingPaused || pausedPlanes.has('cadence') || planeHeartbeat?.paused === true) {
     return {
       ...base,
       state: PLANE_STATES.PAUSED,
       lastSuccessAt: isoOrNull(parseMs(planeHeartbeat?.lastSuccessAt)),
-      reason: redact(planeHeartbeat?.reason || 'cadence control plane is explicitly paused.', 240),
+      reason: cadencePollingPaused ? POLLING_PAUSE_REASON
+        : redact(planeHeartbeat?.reason || 'cadence control plane is explicitly paused.', 240),
     };
   }
 
@@ -1875,6 +1880,7 @@ async function evaluateFactorySnapshot({
   env = process.env,
   pausedPlanes = null,
   planeHeartbeats = null,
+  cadencePollingPaused = false,
   thresholds: thresholdOverrides = null,
   existingState = null,
   observeFleet = false,
@@ -1998,6 +2004,7 @@ async function evaluateFactorySnapshot({
   });
   const cadence = evaluateCadencePlane({
     sessions, members: resolvedMembers, readError: sessionsReadError, nowMs, pausedPlanes: pausedSet, planeHeartbeat: mergedHeartbeats.cadence, thresholds,
+    cadencePollingPaused,
   });
 
   const fleetState = pausedSet.has('fleetHealth') ? PLANE_STATES.PAUSED : fleetReport.state;
@@ -2144,15 +2151,15 @@ async function runFactoryMetamonitor({
   env = process.env,
   pausedPlanes = null,
   planeHeartbeats = null,
+  cadencePollingPaused = false,
   thresholds = null,
   persist = true,
   recordAnomalies = true,
   intervalMs,
   observeFleet = false,
 } = {}) {
-  if (!persist) {
-    return evaluateFactoryHealth({ store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds });
-  }
+  const options = { store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds, cadencePollingPaused };
+  if (!persist) return evaluateFactoryHealth(options);
 
   let savedSnapshot = null;
   let persisted = false;
@@ -2167,14 +2174,12 @@ async function runFactoryMetamonitor({
       slot = await readPersistedStateSlot(store);
     } catch (error) {
       persistError = redact(error?.message || String(error), 240);
-      savedSnapshot = await evaluateFactorySnapshot({
-        store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds, existingState: null,
-      }, { ...dependencyRepair, remaining: 0, noticesRemaining: 0 });
+      savedSnapshot = await evaluateFactorySnapshot(options, { ...dependencyRepair, remaining: 0, noticesRemaining: 0 });
       break;
     }
 
     const snapshot = await evaluateFactorySnapshot({
-      store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds, existingState: slot?.value || null, observeFleet,
+      ...options, existingState: slot?.value || null, observeFleet,
     }, dependencyRepair);
     roomSweepSignal()?.throwIfAborted();
     const nextState = compactStateForStorage(snapshot, slot?.value || null, intervalMs);
@@ -2201,9 +2206,7 @@ async function runFactoryMetamonitor({
   }
 
   if (!savedSnapshot) {
-    savedSnapshot = await evaluateFactorySnapshot({
-      store, members, nowMs, env, pausedPlanes, planeHeartbeats, thresholds,
-    }, { ...dependencyRepair, remaining: 0, noticesRemaining: 0 });
+    savedSnapshot = await evaluateFactorySnapshot(options, { ...dependencyRepair, remaining: 0, noticesRemaining: 0 });
     persistError ||= 'Concurrent metamonitor state update exceeded CAS retries.';
   }
 
@@ -2241,46 +2244,51 @@ async function runFactoryMetamonitor({
 /**
  * Independent liveness check of the metamonitor itself from persisted heartbeat.
  */
-async function readFactoryMetamonitorHeartbeat({ store, nowMs = Date.now() } = {}) {
+async function readFactoryMetamonitorHeartbeat({ store, nowMs = Date.now(), env = process.env } = {}) {
   try {
     const slot = await readPersistedStateSlot(store);
-    const state = slot?.value || null;
-    if (!state || !state.lastCheckedAt) {
-      return {
-        ok: false,
-        metamonitorStatus: PLANE_STATES.MISSED_TRIGGER,
-        stale: true,
-        lastCheckedAt: null,
-        ageMs: null,
-        expectedIntervalMs: METAMONITOR_INTERVAL_MS,
-        staleThresholdMs: METAMONITOR_STALE_MS,
-        checkCount: 0,
-        overallStatus: PLANE_STATES.MISSED_TRIGGER,
-        planeStates: null,
-        activeAlertCount: 0,
-        alerts: [],
-      };
-    }
-    const lastMs = parseMs(state.lastCheckedAt);
+    const state = slot?.value?.lastCheckedAt ? slot.value : null;
+    const lastMs = parseMs(state?.lastCheckedAt);
     const ageMs = Number.isFinite(lastMs) ? Math.max(0, nowMs - lastMs) : Infinity;
-    const expectedIntervalMs = state.intervalMs || METAMONITOR_INTERVAL_MS;
+    const expectedIntervalMs = state?.intervalMs || METAMONITOR_INTERVAL_MS;
     const staleThresholdMs = Math.max(METAMONITOR_STALE_MS, expectedIntervalMs + METAMONITOR_INTERVAL_MS);
     const stale = !Number.isFinite(lastMs) || ageMs > staleThresholdMs;
-    const metamonitorStatus = stale ? PLANE_STATES.MISSED_TRIGGER : PLANE_STATES.HEALTHY;
-    const overallStatus = stale ? PLANE_STATES.MISSED_TRIGGER : (state.overallStatus || PLANE_STATES.UNREADABLE);
+    const paused = !isPollingMonitoringEnabled(env);
+    const metamonitorStatus = paused ? PLANE_STATES.PAUSED : stale ? PLANE_STATES.MISSED_TRIGGER : PLANE_STATES.HEALTHY;
+    let planeStates = state?.planeStates || null;
+    let alerts = Array.isArray(state?.alerts?.active) ? state.alerts.active : [];
+    let overallStatus = stale ? PLANE_STATES.MISSED_TRIGGER : (state?.overallStatus || PLANE_STATES.UNREADABLE);
+    if (paused) {
+      const historicalCadenceState = planeStates?.cadence?.state ?? alerts.find((alert) => alert?.plane === 'cadence')?.state;
+      if (planeStates) {
+        planeStates = {
+          ...planeStates,
+          cadence: { ...planeStates.cadence, state: PLANE_STATES.PAUSED, lagMs: null, reason: POLLING_PAUSE_REASON },
+        };
+      }
+      alerts = alerts.filter((alert) => alert?.plane !== 'cadence' || alert.state === PLANE_STATES.PAUSED);
+      // Staleness describes the snapshot, not an outage in a disabled scheduler.
+      overallStatus = pickWorstState([
+        PLANE_STATES.PAUSED,
+        state?.overallStatus === historicalCadenceState ? null : state?.overallStatus,
+        ...CONTROL_PLANES.map((id) => planeStates?.[id]?.state),
+        ...alerts.map((alert) => alert?.state),
+      ]);
+    }
     return {
-      ok: !stale && overallStatus === PLANE_STATES.HEALTHY,
+      ok: metamonitorStatus === PLANE_STATES.HEALTHY && overallStatus === PLANE_STATES.HEALTHY,
       metamonitorStatus,
+      ...(paused ? { reason: POLLING_PAUSE_REASON } : {}),
       stale,
-      lastCheckedAt: state.lastCheckedAt,
+      lastCheckedAt: state?.lastCheckedAt || null,
       ageMs: Number.isFinite(ageMs) ? ageMs : null,
       expectedIntervalMs,
       staleThresholdMs,
-      checkCount: Number(state.checkCount || 0),
+      checkCount: Number(state?.checkCount || 0),
       overallStatus,
-      planeStates: state.planeStates || null,
-      activeAlertCount: Array.isArray(state.alerts?.active) ? state.alerts.active.length : 0,
-      alerts: Array.isArray(state.alerts?.active) ? state.alerts.active : [],
+      planeStates,
+      activeAlertCount: alerts.length,
+      alerts,
     };
   } catch (error) {
     return {

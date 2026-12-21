@@ -205,7 +205,10 @@ function makeWorkspace(workspaceId, repo, remoteHost = 'github.com') {
 
 function setEnv(t, values) {
   const before = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
-  Object.assign(process.env, values);
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   t.after(() => {
     for (const [key, value] of Object.entries(before)) {
       if (value === undefined) delete process.env[key];
@@ -265,11 +268,39 @@ async function seedStandardHosts(store) {
   });
 }
 
+test('default heartbeat keeps room batch sweep and queue recovery without polling monitors', async (t) => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest(null));
+  setEnv(t, {
+    HUB_HOST_TOKENS_JSON: JSON.stringify({ shared: 'heartbeat-token' }),
+    HUB_ENABLE_POLLING_MONITORS: undefined,
+  });
+  const cadence = t.mock.method(sessions, 'runSuperMasterAutomationTick', async () => {});
+  const prTick = t.mock.method(patrol, 'runPrGovernancePatrolTick', async () => {});
+  const factoryTick = t.mock.method(factoryMonitor, 'runFactoryMetamonitorTick', async () => {});
+  const sweep = t.mock.method(sessions, 'runRoomBatchSweepTick', async () => ({ verificationBaseRetryPending: true }));
+  const recover = t.mock.method(require('../src/functions/sessionQueue'), 'recoverHostQueues', async () => {});
+
+  const response = await handleHostHeartbeat({
+    headers: new Headers({ authorization: 'Bearer heartbeat-token', 'x-hub-host-id': 'shared' }),
+    json: async () => ({}),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.jsonBody.verificationBaseRetryPending, true);
+  assert.equal(sweep.mock.callCount(), 1);
+  assert.deepEqual(recover.mock.calls[0]?.arguments.slice(0, 2), [store, 'shared']);
+  assert.deepEqual([cadence, prTick, factoryTick].map(({ mock }) => mock.callCount()), [0, 0, 0]);
+});
+
 test('authenticated heartbeat isolates a cancelled PR patrol and throttles each patrol independently', async (t) => {
   const store = new MemoryStore();
   resetStoreForTest(store);
   t.after(() => resetStoreForTest(null));
-  setEnv(t, { HUB_HOST_TOKENS_JSON: JSON.stringify({ shared: 'heartbeat-token', other: 'other-token' }) });
+  setEnv(t, {
+    HUB_HOST_TOKENS_JSON: JSON.stringify({ shared: 'heartbeat-token', other: 'other-token' }),
+    HUB_ENABLE_POLLING_MONITORS: '1',
+  });
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: BASE_TIME });
   t.mock.method(sessions, 'runRoomBatchSweepTick', async () => {});
   const cadenceStarted = Promise.withResolvers();
@@ -465,7 +496,7 @@ test('persistent PR stall wakes the owner once across cold starts, while healthy
   const { store, backing } = createAzureStore();
   const repo = 'acme/alpha';
   const ownerSessionId = 'sm-owner';
-  setEnv(t, { HUB_MEMBERS_JSON: JSON.stringify([OWNER]) });
+  setEnv(t, { HUB_MEMBERS_JSON: JSON.stringify([OWNER]), HUB_ENABLE_POLLING_MONITORS: '1' });
   t.mock.timers.enable({ apis: ['Date'], now: BASE_TIME });
   await store.saveAgentNode({ agentId: 'shared', allowedMembers: ['owner'] });
   await store.createSession({ sessionId: ownerSessionId, memberId: 'owner', hostId: 'shared', isSuperMaster: true });
@@ -515,7 +546,7 @@ test('persistent PR stall wakes the owner once across cold starts, while healthy
 
 test('PR governance delegates primary and additional repo stalls without waking Chief for unavailable Leads', async (t) => {
   const { store, backing } = createAzureStore();
-  setEnv(t, { HUB_MEMBERS_JSON: JSON.stringify([OWNER]) });
+  setEnv(t, { HUB_MEMBERS_JSON: JSON.stringify([OWNER]), HUB_ENABLE_POLLING_MONITORS: '1' });
   t.mock.timers.enable({ apis: ['Date'], now: BASE_TIME });
   const repos = ['acme/alpha', 'acme/docs', 'acme/unbound-lead', 'acme/global'];
   const [primaryRepo, additionalRepo, unboundRepo] = repos;
@@ -602,6 +633,7 @@ test('Project patrol backs off the whole scoped set across restarts and resets f
     });
     return (await wakeProjectLeadOnPatrol({
       store: current, member: OWNER, project, source: 'pr_governance', findings, nowMs,
+      env: { HUB_ENABLE_POLLING_MONITORS: '1' },
     })).reason;
   };
   let last = BASE_TIME + HOUR_MS;
