@@ -66,10 +66,10 @@ test('needsSeparateProjectLeadTurn allows same-policy same-mode trusted steers a
   assert.equal(needsSeparateProjectLeadTurn({ executionMode: 'autopilot' }, { executionMode: 'autopilot' }, true), false);
   assert.equal(needsSeparateProjectLeadTurn({ isSuperMaster: true, executionMode: 'autopilot' }, { executionMode: 'autopilot' }, true), false);
 
-  const editRunning = { projectLeadLocalEditPolicy: 'allow_local_edit', executionMode: 'autopilot', projectLeadLocalEditOverride: '', projectLeadTrustedInteractive: true };
-  const editLead = { sessionRole: 'project_coordinator', localEditPolicy: 'allow_local_edit', executionMode: 'autopilot' };
-  const orchRunning = { projectLeadLocalEditPolicy: 'orchestrate_only', executionMode: 'readonly', projectLeadLocalEditOverride: '', projectLeadTrustedInteractive: true };
-  const orchLead = { sessionRole: 'project_coordinator', localEditPolicy: 'orchestrate_only', executionMode: 'autopilot' };
+  const editRunning = { turnId: 'parent', projectLeadLocalEditPolicy: 'allow_local_edit', executionMode: 'autopilot', projectLeadLocalEditOverride: '', projectLeadTrustedInteractive: true };
+  const editLead = { projectLeadSteerParentTurnId: 'parent', sessionRole: 'project_coordinator', localEditPolicy: 'allow_local_edit', executionMode: 'autopilot' };
+  const orchRunning = { ...editRunning, projectLeadLocalEditPolicy: 'orchestrate_only', executionMode: 'readonly' };
+  const orchLead = { ...editLead, localEditPolicy: 'orchestrate_only' };
 
   // Matching trusted Project Lead turns can steer.
   assert.equal(needsSeparateProjectLeadTurn(editLead, editRunning, true), false);
@@ -82,6 +82,10 @@ test('needsSeparateProjectLeadTurn allows same-policy same-mode trusted steers a
   assert.equal(needsSeparateProjectLeadTurn({ ...editLead, executionMode: 'hitl' }, editRunning, true), true);
   assert.equal(needsSeparateProjectLeadTurn({ ...editLead, executionMode: 'readonly' }, editRunning, true), true);
   assert.equal(needsSeparateProjectLeadTurn({ ...editLead, scopeKind: 'fleet_ops' }, editRunning, true), true);
+  assert.equal(needsSeparateProjectLeadTurn({ ...orchLead, scopeKind: 'fleet_ops' }, orchRunning, true), true);
+  for (const extra of [{ attachments: [{}] }, { pageContext: {} }, { reasoningEffortSource: 'turn_override' }]) {
+    assert.equal(needsSeparateProjectLeadTurn({ ...editLead, ...extra }, editRunning, true), true);
+  }
   assert.equal(needsSeparateProjectLeadTurn(editLead, editRunning, false), true);
   assert.equal(needsSeparateProjectLeadTurn(editLead, { ...editRunning, projectLeadTrustedInteractive: false }, true), true);
   for (const untrusted of [undefined, null, 'true', 1, false]) {

@@ -1112,6 +1112,7 @@ export class WebAgentHubBridge {
         || (running.githubProfileId || '') !== (githubContext?.profileId || '')) return false;
       accepted = await this.runner.steer(queueKey, {
         prompt, turnId, ...(nativeSteer ? { requireSuperMasterAutopilot: true } : {}),
+        ...(running.projectLeadLocalEditPolicy ? { projectLeadSteer: true } : {}),
       });
       if (accepted) this._publishSteeredTurn(running, turnId);
       return Boolean(accepted || controller?.signal.aborted);
@@ -1651,7 +1652,7 @@ export class WebAgentHubBridge {
     if (env.type === 'turn.start') {
       if (this.shuttingDown) return;
       if (!fromHub || env.hostId !== this.hostId) {
-        if (env.payload?.queuePressure != null || env.payload?.superMasterSteerParentTurnId
+        if (env.payload?.queuePressure != null || env.payload?.superMasterSteerParentTurnId || env.payload?.projectLeadSteerParentTurnId
           || env.payload?.restartReplayEligible || env.payload?.foregroundInteractive) return;
       } else {
         const trustedSuperMaster = isInteractiveSuperMaster(env.payload) || isBackgroundSuperMaster(env.payload);
@@ -2143,7 +2144,6 @@ export class WebAgentHubBridge {
       }
 
       if (running) {
-        // Neither runner guarantees same-turn delivery for these prompts.
         const nativeSteer = nativeSuperMasterSteer(running);
         if (deliveryMode === 'steer' && !needsSeparateProjectLeadTurn(env.payload, running, env[TRUSTED_INTERACTIVE_START])
           && (!isInteractiveSuperMaster(env.payload) || nativeSteer)) {
@@ -3406,6 +3406,7 @@ export class WebAgentHubBridge {
         } : {}),
         sessionEpoch: Number(payload.sessionEpoch || 0),
         executionMode,
+        ...(activeState.projectLeadTrustedInteractive ? { projectLeadSteer: true } : {}),
         ...(watchBatchReport ? { watchBatchReport: true } : {}),
         ...(isSuperMasterMain(payload) ? { isSuperMasterMain: true } : {}),
         ...(isReadonlySuperMasterContext(payload) ? { readonlySuperMaster: true } : {}),

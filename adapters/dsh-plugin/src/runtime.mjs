@@ -856,15 +856,22 @@ export function createCordisRunner(ctx) {
     },
 
     askAttemptEvidence: true,
-    async steer(sessionId, { prompt, requireSuperMasterAutopilot = false } = {}) {
-      if (requireSuperMasterAutopilot) return false;
+    async steer(sessionId, { prompt, projectLeadSteer } = {}) {
+      if (projectLeadSteer !== true) return false;
       const text = String(prompt || '').trim();
       const entry = text ? activeSteerableTurns.get(sessionId) : null;
       if (!entry || !entry.canSteer()) return false;
-      entry.agent.steer(createUserPromptMessage(text));
-      return true;
+      const { agent } = entry;
+      const inbox = agent.inbox;
+      if (!Array.isArray(inbox?.nextStep) || typeof inbox.remove !== 'function') return false;
+      const message = createUserPromptMessage(text);
+      agent.steer(message);
+      if (inbox.nextStep.some((item) => item.id === message.id)) return true;
+      // DSH routes waking input to the next-turn inbox when the native activity has aborted.
+      inbox.remove(message.id);
+      return false;
     },
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', projectLeadSteer = false, reasoningEffort = '', isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
       }
@@ -899,7 +906,7 @@ export function createCordisRunner(ctx) {
       const effectiveHubTools = isSuperMasterAsk || executionMode === 'no_tools' ? []
         : (restricted ? hubTools.filter((spec) => allowedTool(spec.name)) : hubTools);
       const boundTools = effectiveHubTools.filter((tool) => tool?.turnBound);
-      const trackPrompt = Boolean(interactiveWrap || boundTools.length);
+      const requiresPromptTracking = Boolean(interactiveWrap || boundTools.length);
       let askHandle;
       let cleanup;
       const disposeAsk = () => {
@@ -909,7 +916,7 @@ export function createCordisRunner(ctx) {
       };
       const open = async () => {
         const opened = await openAgent(dshSessionId, workspaceDir, model, effectiveHubTools, isSuperMasterAsk,
-          trackPrompt ? signal : undefined, {
+          requiresPromptTracking ? signal : undefined, {
             reasoningEffort: normalizedReasoningEffort,
             useHostDefaultModel,
             permissionPolicy,
@@ -975,6 +982,10 @@ export function createCordisRunner(ctx) {
 
       async function runAgentTurn(agent) {
         const effectiveSessionId = resolveAgentSessionId(agent, dshSessionId);
+        const supportsSteer = projectLeadSteer && typeof agent.steer === 'function'
+          && Array.isArray(agent.inbox?.nextStep) && typeof agent.inbox.remove === 'function'
+          && typeof agent.whenIdle === 'function' && typeof agent.cancel === 'function';
+        const trackPrompt = requiresPromptTracking || supportsSteer;
         let askEndKind = '';
         let askIdle;
         const recordAskIdle = () => {
@@ -990,11 +1001,11 @@ export function createCordisRunner(ctx) {
         let ownNativeTurn;
         let nativeEnded = false;
         let steerClosed = false;
-        const steerable = !isSuperMasterAsk && !isolatedReport ? {
+        const steerable = supportsSteer && !isSuperMasterAsk && !isolatedReport ? {
           agent,
           canSteer: () => !signal?.aborted && !nativeEnded && !steerClosed
             && typeof agent?.steer === 'function'
-            && (!trackPrompt || ownNativeTurn !== undefined)
+            && ownNativeTurn !== undefined
             && agent.status === 'running',
         } : null;
         const isOwnTool = (exec) => exec.agent === agent && ownNativeTurn !== undefined && !nativeEnded;

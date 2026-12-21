@@ -126,6 +126,9 @@ export function needsSeparateProjectLeadTurn(payload, running, trustedInteractiv
   if (!activePolicy && !incomingIsProjectCoordinator) return false;
   if (!incomingIsProjectCoordinator || payload?.isSuperMaster || trustedInteractive !== true) return true;
   if (running?.projectLeadTrustedInteractive !== true) return true;
+  if (!running.turnId || payload.projectLeadSteerParentTurnId !== running.turnId) return true;
+  if (payload.scopeKind === 'fleet_ops' || payload.turnProfile === 'project_coordinator_background'
+    || payload.attachments?.length || payload.pageContext || payload.reasoningEffortSource === 'turn_override') return true;
   if (activePolicy !== 'orchestrate_only' && activePolicy !== 'allow_local_edit') return true;
   if (running?.projectLeadLocalEditOverride || payload?.localEditOverride || payload?.allowLocalEditOnce) return true;
   const nextPolicy = resolveTurnLocalEditPolicy(payload, true);

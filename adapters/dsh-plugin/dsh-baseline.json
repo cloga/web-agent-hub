@@ -23,6 +23,8 @@
       "agent": {
         "sessionIdPath": "agent.session.id",
         "followup": "agent.followup(UserMessage) => void",
+        "steer": "agent.steer(UserMessage) => void; inserts into inbox.nextStep for a live turn, or inbox.nextTurn after native abort",
+        "inbox": "agent.inbox.nextStep is a readonly UserMessage[]; agent.inbox.remove(messageId) => boolean",
         "cancel": "agent.cancel({ kind: 'user' }) => void",
         "whenIdle": "agent.whenIdle() => Promise<void>"
       }

@@ -2797,7 +2797,7 @@ async function submitDirectTurn({
     && !options.nativeReplayMessageId ? 'turn_once' : '';
   const projectLeadLocalEditPolicy = localEditOverride ? 'allow_local_edit' : projectDefault;
   // A one-time local-edit override must start with its own tools, not inherit the running turn's tools via Steer.
-  if (isProjectLeadTurn && (localEditOverride || body.allowLocalEditOnce === true) && deliveryMode === 'steer') deliveryMode = 'normal';
+  if (isProjectLeadTurn && localEditOverride && deliveryMode === 'steer') deliveryMode = 'normal';
   const replaySource = options.nativeReplayMessageId && await store.getMessage(sessionId, options.nativeReplayMessageId);
   if (options.nativeReplayMessageId && (!(isInteractiveSuperMasterSession(session) || isProjectLeadTurn)
     || replaySource?.role !== 'user' || replaySource.hidden)) {
@@ -2917,6 +2917,8 @@ async function submitDirectTurn({
         superMasterSystemPrompt,
         localEditPolicy: superMasterLocalEditPolicy,
         ...(localEditOverride ? { localEditOverride } : {}),
+        ...(deliveryMode === 'steer' && options.projectLeadSteerParentTurnId
+          ? { projectLeadSteerParentTurnId: options.projectLeadSteerParentTurnId } : {}),
       } : {}),
       ...(isSuperMasterTurn ? {
         isSuperMaster: true,

@@ -508,6 +508,7 @@ test('allow_local_edit Project Lead supports direct and queued Steer while enfor
     assert.equal(directSteer.jsonBody.queued, undefined);
     const directEnv = (await store.getPendingTurn(hostId, directSteer.jsonBody.turnId)).envelope;
     assert.equal(directEnv.payload.deliveryMode, 'steer');
+    assert.equal(directEnv.payload.projectLeadSteerParentTurnId, parent.jsonBody.turnId);
     assert.equal(directEnv.payload.localEditPolicy, 'allow_local_edit');
     assert.equal(directEnv.payload.executionMode, 'autopilot');
     assert.equal(directEnv.payload.localEditOverride, undefined);
@@ -528,6 +529,7 @@ test('allow_local_edit Project Lead supports direct and queued Steer while enfor
     const queuedSteerTurnId = `t_${queuedItemId}`;
     const queuedEnv = (await store.getPendingTurn(hostId, queuedSteerTurnId)).envelope;
     assert.equal(queuedEnv.payload.deliveryMode, 'steer');
+    assert.equal(queuedEnv.payload.projectLeadSteerParentTurnId, parent.jsonBody.turnId);
     assert.equal(queuedEnv.payload.localEditPolicy, 'allow_local_edit');
     assert.equal(queuedEnv.payload.executionMode, 'autopilot');
 
@@ -574,6 +576,7 @@ test('allow_local_edit Project Lead supports direct and queued Steer while enfor
     assert.equal(hitlDirect.jsonBody.queued, undefined);
     const hitlDirectEnv = (await store.getPendingTurn(hostId, hitlDirect.jsonBody.turnId)).envelope;
     assert.equal(hitlDirectEnv.payload.deliveryMode, 'steer');
+    assert.equal(hitlDirectEnv.payload.projectLeadSteerParentTurnId, hitlParent.jsonBody.turnId);
     assert.equal(hitlDirectEnv.payload.localEditPolicy, 'allow_local_edit');
     assert.equal(hitlDirectEnv.payload.executionMode, 'hitl');
     assert.equal(hitlDirectEnv.payload.autoApprove, false);
@@ -594,6 +597,7 @@ test('allow_local_edit Project Lead supports direct and queued Steer while enfor
     const hitlQueuedTurnId = `t_${hitlQueuedId}`;
     const hitlQueuedEnv = (await store.getPendingTurn(hostId, hitlQueuedTurnId)).envelope;
     assert.equal(hitlQueuedEnv.payload.deliveryMode, 'steer');
+    assert.equal(hitlQueuedEnv.payload.projectLeadSteerParentTurnId, hitlParent.jsonBody.turnId);
     assert.equal(hitlQueuedEnv.payload.localEditPolicy, 'allow_local_edit');
     assert.equal(hitlQueuedEnv.payload.executionMode, 'hitl');
     assert.equal(hitlQueuedEnv.payload.autoApprove, false);

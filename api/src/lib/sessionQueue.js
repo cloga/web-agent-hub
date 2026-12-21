@@ -846,19 +846,20 @@ function createQueueService({
         if (steerItemId) throw new QueueError(404, 'Queued message already consumed or removed.');
         return { abort: true };
       }
+      let projectLeadSteerParentTurnId = previous?.projectLeadSteerParentTurnId;
       if (!previous && steerItemId && isInteractiveProjectLead(latest) && hasActiveTurns(latest)) {
-        const parents = Object.values(latest.queueActiveTurns || {}).filter((turn) => !turn.parentTurnIds?.length);
+        const parents = Object.entries(latest.queueActiveTurns || {}).filter(([, turn]) => !turn.parentTurnIds?.length);
+        const [parentTurnId, parent] = parents[0] || [];
         const projectPolicy = getProjectLeadLocalEditPolicy(canRequestProjectLeadLocalEdit(latest, member) ? project : null);
-        const parentMode = parents[0]?.executionMode
-          || (parents[0]?.localEditPolicy === 'orchestrate_only' ? 'readonly' : '');
+        const parentMode = parent?.executionMode || (parent?.localEditPolicy === 'orchestrate_only' ? 'readonly' : '');
         const nextMode = resolveProjectLeadExecutionMode(item.executionMode, projectPolicy);
-        if (parents.length !== 1 || parents[0].hostId !== latest.hostId
-          || parents[0].cancelRequestedAt || parents[0].localEditOverride
-          || parents[0].localEditPolicy !== projectPolicy || !parentMode || parentMode !== nextMode
+        if (parents.length !== 1 || parent.hostId !== latest.hostId || parent.cancelRequestedAt || parent.localEditOverride
+          || parent.localEditPolicy !== projectPolicy || parentMode !== nextMode
           || item.allowLocalEditOnce || (item.createdBy && item.createdBy !== latest.memberId)
           || item.reasoningEffort || item.attachments?.length
           || item.pageContext
           || (projectPolicy === 'orchestrate_only' && item.executionMode && item.executionMode !== 'autopilot')) return { abort: true };
+        projectLeadSteerParentTurnId = parentTurnId;
       }
       if (!previous && item.awaitingSettleConfirm) return { abort: true };
       if (!previous && !steerItemId && item.notBeforeAt) {
@@ -904,8 +905,9 @@ function createQueueService({
           ? { sourceTurnId: sanitizeId(item.sourceTurnId || previous.sourceTurnId) } : {}),
         ...(previous?.steeredBy || steerItemId ? { steeredBy: previous?.steeredBy || member.memberId } : {}),
         ...(superMasterSteerParentTurnId ? { superMasterSteerParentTurnId } : {}),
+        ...(projectLeadSteerParentTurnId ? { projectLeadSteerParentTurnId } : {}),
         deliveryMode: previous?.deliveryMode || (steerItemId
-          && (!isInteractiveProjectLead(latest) || hasActiveTurns(latest)) ? 'steer' : 'normal'),
+          && (!isInteractiveProjectLead(latest) || projectLeadSteerParentTurnId) ? 'steer' : 'normal'),
         leaseOwner: owner, leaseExpiresAt: new Date(now + PREPARATION_TTL_MS).toISOString(),
       };
       return { patch: { ...wakeYield, queueDispatch: reservation },
@@ -994,6 +996,7 @@ function createQueueService({
           preparationOwner: owner,
           superMasterLeaseToken: claim.reservation.superMasterLeaseToken,
           superMasterSteerParentTurnId: claim.reservation.superMasterSteerParentTurnId,
+          projectLeadSteerParentTurnId: claim.reservation.projectLeadSteerParentTurnId,
           superMasterOrchestrateOnly: claim.item.superMasterOrchestrateOnly === true,
           messageCreatedAt: claim.reservation.createdAt,
           ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
@@ -1067,6 +1070,7 @@ function createQueueService({
         }
         const active = { ...(latest.queueActiveTurns || {}) };
         const parents = Object.entries(active).filter(([, turn]) => !turn.parentTurnIds?.length).map(([id]) => id);
+        const steerParentId = claim.reservation.superMasterSteerParentTurnId || claim.reservation.projectLeadSteerParentTurnId;
         const reasoning = latest.superMasterActiveTurns?.[claim.reservation.turnId]?.reasoning;
         const nowIso = new Date().toISOString();
         for (const entry of envelopes) active[entry.turnId] = {
@@ -1092,8 +1096,8 @@ function createQueueService({
           ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
             ? { nativeReplayMessageId: claim.item.nativeReplayMessageId } : {}),
           ...(claim.reservation.steeredBy ? { steeredBy: claim.reservation.steeredBy } : {}),
-          ...(claim.reservation.deliveryMode === 'steer' && (!projectLead || entry.envelope.payload.deliveryMode === 'steer')
-            ? { parentTurnIds: claim.reservation.superMasterSteerParentTurnId ? [claim.reservation.superMasterSteerParentTurnId] : parents } : {}),
+          ...(claim.reservation.deliveryMode === 'steer' && (!projectLead || (steerParentId && entry.envelope.payload.deliveryMode === 'steer'))
+            ? { parentTurnIds: steerParentId ? [steerParentId] : parents } : {}),
         };
         const handoverPhase = envelopes[0]?.envelope.payload?.handoverPhase;
         const handover = deliveryPatch(latest, claim.reservation.turnId, handoverPhase);
