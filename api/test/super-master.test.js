@@ -34,7 +34,7 @@ const {
   resolveReadonlyCapability,
   loadReadonlyCapabilityFailures,
 } = require('../src/lib/superMaster');
-const { handleHostHeartbeat, handleAdminUpdateAgent, ONLINE_TTL_MS, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
+const { handleHostHeartbeat, flushHeartbeatOrchestrationSweeps, handleAdminUpdateAgent, ONLINE_TTL_MS, RECOMMENDED_ADAPTER_VERSIONS } = require('../src/functions/hosts');
 const { handleHostCordon } = require('../src/functions/clusterTopology');
 const {
   handleSuperMasterDirectory,
@@ -1354,7 +1354,7 @@ test('active lead triage directory exposes only budgeted ACL-visible routing and
 });
 
 test('due cadence gets the heartbeat budget before a competing room sweep, which runs on the next heartbeat', async (t) => {
-  await createAskFixture(t, ['worker']);
+  const { store } = await createAskFixture(t, ['worker']);
   const sessions = require('../src/functions/sessions');
   const calls = [];
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
@@ -1367,9 +1367,49 @@ test('due cadence gets the heartbeat budget before a competing room sweep, which
     headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'worker' },
   }));
   assert.equal((await heartbeat()).status, 200);
+  await flushHeartbeatOrchestrationSweeps(store);
   assert.deepEqual(calls, ['cadence']);
   assert.equal((await heartbeat()).status, 200);
+  await flushHeartbeatOrchestrationSweeps(store);
   assert.deepEqual(calls, ['cadence', 'sweep']);
+});
+
+test('heartbeat returns immediately without awaiting stalled secondary orchestration sweeps', async (t) => {
+  const { store } = await createAskFixture(t, ['worker']);
+  const sessions = require('../src/functions/sessions');
+  const patrol = require('../src/lib/prGovernancePatrol');
+  const factoryMonitor = require('../src/lib/factoryMetamonitorTick');
+  const release = Promise.withResolvers();
+  let sweepStarted = false;
+  let patrolStarted = false;
+  let factoryStarted = false;
+  t.mock.method(sessions, 'runSuperMasterAutomationTick', async () => {});
+  t.mock.method(sessions, 'runRoomBatchSweepTick', async () => {
+    sweepStarted = true;
+    await release.promise;
+  });
+  t.mock.method(patrol, 'runPrGovernancePatrolTick', async () => {
+    patrolStarted = true;
+    await release.promise;
+  });
+  t.mock.method(factoryMonitor, 'runFactoryMetamonitorTick', async () => {
+    factoryStarted = true;
+    await release.promise;
+  });
+  const started = performance.now();
+  const response = await handleHostHeartbeat(makeReq({
+    headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'worker' },
+    body: { activeTurnsCount: 0 },
+  }));
+  const elapsedMs = performance.now() - started;
+  assert.equal(response.status, 200);
+  assert.equal(response.jsonBody.ok, true);
+  assert.equal(typeof response.jsonBody.pendingTurnCount, 'number');
+  assert.ok(elapsedMs < 500, `heartbeat blocked on secondary sweeps (${Math.round(elapsedMs)}ms)`);
+  await new Promise(setImmediate);
+  assert.ok(sweepStarted && patrolStarted && factoryStarted, 'secondary sweeps still run asynchronously after response');
+  release.resolve();
+  await flushHeartbeatOrchestrationSweeps(store);
 });
 
 test('cadence failure is explicit but cannot block authenticated heartbeat and pending-turn discovery', async (t) => {
@@ -1379,18 +1419,22 @@ test('cadence failure is explicit but cannot block authenticated heartbeat and p
   t.mock.method(require('../src/functions/sessions'), 'runSuperMasterAutomationTick', async () => {
     throw new Error('Cadence queue unavailable; private text');
   });
-  const response = await handleHostHeartbeat(makeReq({
+  const req = () => makeReq({
     headers: { authorization: 'Bearer batch1-host-token', 'x-hub-host-id': 'worker' },
     body: { activeTurnsCount: 1 },
-  }));
+  });
+  const response = await handleHostHeartbeat(req());
   assert.equal(response.status, 200);
   assert.equal(response.jsonBody.host.activeTurnsCount, 1);
   assert.equal(typeof response.jsonBody.pendingTurnCount, 'number');
-  assert.deepEqual(response.jsonBody.automation, { status: 'failed', code: 'CADENCE_FAILED' });
+  await flushHeartbeatOrchestrationSweeps(store);
   assert.match(diagnostics[0].join(' '), /CADENCE_FAILED/);
   const anomalies = await store.listAnomalies();
   assert.ok(anomalies.some((item) => item.category === 'cadence_failure' && item.hostId === 'worker'));
   assert.doesNotMatch(JSON.stringify([diagnostics, anomalies]), /private text/);
+  const followUp = await handleHostHeartbeat(req());
+  assert.equal(followUp.status, 200);
+  assert.deepEqual(followUp.jsonBody.automation, { status: 'failed', code: 'CADENCE_FAILED' });
 });
 
 test('Azure heartbeat storage retains normalized readonly telemetry across omitted updates and clears explicit unknowns', async () => {

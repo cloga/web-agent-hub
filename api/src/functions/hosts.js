@@ -38,9 +38,10 @@ const factoryMetamonitor = require('../lib/factoryMetamonitorTick');
 
 const HEARTBEAT_CADENCE_INTERVAL_MS = 5 * 60 * 1000;
 const HEARTBEAT_CADENCE_RETRY_MS = 30_000;
-// Both adapters abort heartbeat HTTP at 10s. Reserve checkpoint, pending-turn scan and response time.
+// Both adapters abort heartbeat HTTP at 10s. Secondary factory sweeps run off the response path.
 const HEARTBEAT_MAINTENANCE_CUTOFF_MS = 5_000;
-const HEARTBEAT_PENDING_CUTOFF_MS = 8_000;
+const HEARTBEAT_RECOVERY_CUTOFF_MS = 2_000;
+const HEARTBEAT_PENDING_CUTOFF_MS = 5_000;
 const HEARTBEAT_SWEEP_MAX_MS = 4_500;
 const VERIFICATION_BASE_RETRY_REQUEST_MS = 25_000;
 const HEARTBEAT_MAINTENANCE_MIN_MS = 500;
@@ -52,10 +53,9 @@ function getHeartbeatRuntimeState(store) {
   let state = heartbeatRuntimeState.get(store);
   if (!state) {
     state = {
-      cadenceNextAt: new Map(),
-      cadenceInFlight: new Set(),
-      recoverInFlight: new Map(),
-      patrols: new Map(),
+      cadenceNextAt: new Map(), cadenceInFlight: new Set(), automationFailure: new Map(),
+      recoverInFlight: new Map(), patrols: new Map(), pendingSweeps: new Set(),
+      verificationBaseRetryPending: false,
     };
     heartbeatRuntimeState.set(store, state);
   }
@@ -93,6 +93,68 @@ function startHeartbeatPatrol(store, state, name, deadlineAtMs, tick) {
   return runWithTimeout(work, budgetMs, name).catch((error) => {
     console.error(`[hosts.heartbeat] ${name} degraded; heartbeat continues.`, error.message);
   });
+}
+
+async function runHeartbeatOrchestrationSweeps(store, hbState, hostId, requestStartedAtMs) {
+  const nowMs = Date.now();
+  const maintenanceDeadlineAt = requestStartedAtMs + HEARTBEAT_MAINTENANCE_CUTOFF_MS;
+  const cadenceDue = nowMs >= (hbState.cadenceNextAt.get(hostId) ?? -Infinity);
+  const cadenceRunning = hbState.cadenceInFlight.has(hostId);
+  const cadenceBudgetMs = maintenanceDeadlineAt - nowMs;
+  if (cadenceDue && !cadenceRunning && cadenceBudgetMs >= 2 * HEARTBEAT_MAINTENANCE_MIN_MS) {
+    hbState.cadenceNextAt.set(hostId, nowMs + HEARTBEAT_CADENCE_RETRY_MS);
+    hbState.cadenceInFlight.add(hostId);
+    const cadence = withRoomSweepDeadline(maintenanceDeadlineAt - HEARTBEAT_MAINTENANCE_MIN_MS,
+      () => require('./sessions').runSuperMasterAutomationTick({ store, triggerHostId: hostId }))
+      .then(() => {
+        hbState.cadenceNextAt.set(hostId, nowMs + HEARTBEAT_CADENCE_INTERVAL_MS);
+        hbState.automationFailure.delete(hostId);
+      })
+      .finally(() => hbState.cadenceInFlight.delete(hostId));
+    try {
+      await runWithTimeout(cadence, maintenanceDeadlineAt - Date.now() - 250, 'super-master cadence');
+    } catch {
+      console.error('[super-master] CADENCE_FAILED: heartbeat cadence did not complete.');
+      hbState.automationFailure.set(hostId, { status: 'failed', code: 'CADENCE_FAILED' });
+      await withRoomSweepDeadline(maintenanceDeadlineAt, () => recordAnomaly(store, {
+        category: 'cadence_failure', source: 'host_heartbeat', hostId, message: 'CADENCE_FAILED',
+      })).catch(() => {});
+    }
+  }
+  const sweepStartedAt = Date.now();
+  const deadlineAtMs = Math.min(maintenanceDeadlineAt, sweepStartedAt + HEARTBEAT_SWEEP_MAX_MS);
+  const hasCadenceInFlight = hbState.cadenceInFlight.has(hostId);
+  const sweep = !hasCadenceInFlight && deadlineAtMs - sweepStartedAt >= HEARTBEAT_MAINTENANCE_MIN_MS
+    ? require('./sessions').runRoomBatchSweepTick(store, sweepStartedAt, { deadlineAtMs, deferBaseRetries: true })
+      .then((result) => {
+        if (typeof result?.verificationBaseRetryPending === 'boolean') {
+          hbState.verificationBaseRetryPending = result.verificationBaseRetryPending;
+        }
+        return result;
+      })
+      .catch((error) => {
+        console.error('[hosts.heartbeat] Room batch sweep degraded; heartbeat continues.', error.message);
+      })
+    : null;
+  const patrols = hasCadenceInFlight ? [] : [
+    startHeartbeatPatrol(store, hbState, 'PR governance patrol', deadlineAtMs, prGovernance.runPrGovernancePatrolTick),
+    startHeartbeatPatrol(store, hbState, 'factory metamonitor', deadlineAtMs, factoryMetamonitor.runFactoryMetamonitorTick),
+  ];
+  await Promise.all([sweep, ...patrols]);
+}
+
+function scheduleHeartbeatOrchestrationSweeps(store, hbState, hostId, requestStartedAtMs) {
+  const work = Promise.resolve()
+    .then(() => runHeartbeatOrchestrationSweeps(store, hbState, hostId, requestStartedAtMs))
+    .catch((error) => console.error('[hosts.heartbeat] Background orchestration sweep degraded.', error?.message || error));
+  hbState.pendingSweeps.add(work);
+  work.finally(() => { hbState.pendingSweeps.delete(work); });
+  return work;
+}
+
+async function flushHeartbeatOrchestrationSweeps(store = getStore()) {
+  const hbState = heartbeatRuntimeState.get(store);
+  while (hbState?.pendingSweeps?.size > 0) await Promise.allSettled([...hbState.pendingSweeps]);
 }
 
 function parseSemverTuple(raw) {
@@ -618,51 +680,11 @@ async function handleHostHeartbeat(request) {
   }
   await recordHostGhPushContradiction(store, record);
   const hbState = getHeartbeatRuntimeState(store);
-  const nowMs = Date.now();
-  const maintenanceDeadlineAt = requestStartedAtMs + HEARTBEAT_MAINTENANCE_CUTOFF_MS;
   const { hostId } = hostAuth;
-  const cadenceDue = nowMs >= (hbState.cadenceNextAt.get(hostId) ?? -Infinity);
-  const cadenceRunning = hbState.cadenceInFlight.has(hostId);
-  const cadenceBudgetMs = maintenanceDeadlineAt - nowMs;
-  let automationFailure;
-  // Give cadence first use of the shared budget; the cooperative room sweep can use what remains.
-  if (cadenceDue && !cadenceRunning && cadenceBudgetMs >= 2 * HEARTBEAT_MAINTENANCE_MIN_MS) {
-    hbState.cadenceNextAt.set(hostId, nowMs + HEARTBEAT_CADENCE_RETRY_MS);
-    hbState.cadenceInFlight.add(hostId);
-    const cadence = withRoomSweepDeadline(maintenanceDeadlineAt - HEARTBEAT_MAINTENANCE_MIN_MS,
-      () => require('./sessions').runSuperMasterAutomationTick({ store, triggerHostId: hostId }))
-      .then(() => hbState.cadenceNextAt.set(hostId, nowMs + HEARTBEAT_CADENCE_INTERVAL_MS))
-      .finally(() => hbState.cadenceInFlight.delete(hostId));
-    try {
-      await runWithTimeout(cadence, maintenanceDeadlineAt - Date.now() - 250, 'super-master cadence');
-    } catch {
-      console.error('[super-master] CADENCE_FAILED: heartbeat cadence did not complete.');
-      automationFailure = { status: 'failed', code: 'CADENCE_FAILED' };
-      await withRoomSweepDeadline(maintenanceDeadlineAt, () => recordAnomaly(store, {
-        category: 'cadence_failure', source: 'host_heartbeat', hostId, message: 'CADENCE_FAILED',
-      }));
-    }
-  }
-  const sweepStartedAt = Date.now();
-  const deadlineAtMs = Math.min(maintenanceDeadlineAt, sweepStartedAt + HEARTBEAT_SWEEP_MAX_MS);
-  const hasCadenceInFlight = hbState.cadenceInFlight.has(hostId);
-  const sweep = !hasCadenceInFlight && deadlineAtMs - sweepStartedAt >= HEARTBEAT_MAINTENANCE_MIN_MS
-    ? require('./sessions').runRoomBatchSweepTick(store, sweepStartedAt, {
-      deadlineAtMs, deferBaseRetries: true,
-    }).catch((error) => {
-      console.error('[hosts.heartbeat] Room batch sweep degraded; heartbeat continues.', error.message);
-    })
-    : null;
-  const patrols = hasCadenceInFlight ? [] : [
-    startHeartbeatPatrol(store, hbState, 'PR governance patrol',
-      deadlineAtMs, prGovernance.runPrGovernancePatrolTick),
-    startHeartbeatPatrol(store, hbState, 'factory metamonitor',
-      deadlineAtMs, factoryMetamonitor.runFactoryMetamonitorTick),
-  ];
-  const recoveryBudgetMs = maintenanceDeadlineAt - Date.now();
-  if (!hasCadenceInFlight && recoveryBudgetMs >= HEARTBEAT_MAINTENANCE_MIN_MS && !hbState.recoverInFlight.has(hostId)) {
+  const recoveryBudgetMs = requestStartedAtMs + HEARTBEAT_RECOVERY_CUTOFF_MS - Date.now();
+  if (recoveryBudgetMs >= HEARTBEAT_MAINTENANCE_MIN_MS && !hbState.recoverInFlight.has(hostId)) {
     const recoveryPromise = Promise.resolve()
-      .then(() => require('./sessionQueue').recoverHostQueues(store, hostAuth.hostId, {
+      .then(() => require('./sessionQueue').recoverHostQueues(store, hostId, {
         // The per-session activity list includes turns owned by an older draining worker.
         idle: body.busy === false && !capacity.busy,
         activeSessionIds,
@@ -674,33 +696,31 @@ async function handleHostHeartbeat(request) {
         hostStartedAt: record.startedAt || '',
       }))
       .finally(() => {
-        if (hbState.recoverInFlight.get(hostAuth.hostId) === recoveryPromise) {
-          hbState.recoverInFlight.delete(hostAuth.hostId);
-        }
+        if (hbState.recoverInFlight.get(hostId) === recoveryPromise) hbState.recoverInFlight.delete(hostId);
       });
-    hbState.recoverInFlight.set(hostAuth.hostId, recoveryPromise);
+    hbState.recoverInFlight.set(hostId, recoveryPromise);
     try {
       await runWithTimeout(recoveryPromise, recoveryBudgetMs, 'host queue recovery');
     } catch (error) {
-      console.error('[hosts.heartbeat] Queue recovery degraded; heartbeat continues.', hostAuth.hostId, error.message);
+      console.error('[hosts.heartbeat] Queue recovery degraded; heartbeat continues.', hostId, error.message);
     }
   }
-  const sweepResult = await sweep;
-  const pending = typeof store.listPendingTurns === 'function'
-    ? store.listPendingTurns(hostAuth.hostId, {
+  scheduleHeartbeatOrchestrationSweeps(store, hbState, hostId, requestStartedAtMs);
+  const pendingTurns = typeof store.listPendingTurns === 'function'
+    ? await store.listPendingTurns(hostId, {
       limit: 50, metadataOnly: true, deadlineMs: requestStartedAtMs + HEARTBEAT_PENDING_CUTOFF_MS,
     }).catch((error) => {
       console.error('[hosts.heartbeat] Pending-turn scan degraded; heartbeat continues.', error.message);
       return [];
     })
     : [];
-  const [pendingTurns] = await Promise.all([pending, ...patrols]);
+  const automationFailure = hbState.automationFailure.get(hostId);
   return {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
       ok: true, host: record, pendingTurnCount: pendingTurns.length,
-      ...(sweepResult?.verificationBaseRetryPending ? { verificationBaseRetryPending: true } : {}),
+      ...(hbState.verificationBaseRetryPending ? { verificationBaseRetryPending: true } : {}),
       ...(automationFailure ? { automation: automationFailure } : {}),
     },
   };
@@ -714,7 +734,9 @@ async function handleHostVerificationBaseRetry(request) {
     const hostAuth = await withRoomSweepDeadline(deadlineAtMs - 1_000, () => authenticateHostRequestAsync(request, store));
     if (!hostAuth) return { status: 401, headers, jsonBody: { error: 'Invalid host token.' } };
     // The host only nudges a server-owned cursor; it cannot choose the work order or runner.
-    await require('./sessions').runRoomBatchSweepTick(store, Date.now(), { deadlineAtMs, baseRetryOnly: true });
+    const retryResult = await require('./sessions').runRoomBatchSweepTick(store, Date.now(), { deadlineAtMs, baseRetryOnly: true });
+    const hbState = heartbeatRuntimeState.get(store);
+    if (hbState) hbState.verificationBaseRetryPending = retryResult?.verificationBaseRetryPending === true;
     return { status: 204, headers };
   } catch (error) {
     console.warn('[hosts.verification-base-retry] Retry deferred:', error.name);
@@ -1174,40 +1196,13 @@ async function handleHostPair(request) {
   };
 }
 
-app.http('adminCreateHostPairingCode', {
-  methods: ['POST'],
-  authLevel: 'anonymous',
-  route: 'agents/pairing-codes',
-  handler: handleAdminCreateHostPairingCode,
-});
-
-app.http('hostsPair', {
-  methods: ['POST'],
-  authLevel: 'anonymous',
-  route: 'hosts/pair',
-  handler: handleHostPair,
-});
-
-app.http('hostsPendingTurnsList', {
-  methods: ['GET'],
-  authLevel: 'anonymous',
-  route: 'hosts/pending-turns',
-  handler: handleListPendingTurns,
-});
-
-app.http('hostsPendingTurnAck', {
-  methods: ['POST'],
-  authLevel: 'anonymous',
-  route: 'hosts/pending-turns/{turnId}/ack',
-  handler: handleAckPendingTurn,
-});
-
-app.http('adminDeleteAgent', {
-  methods: ['DELETE'],
-  authLevel: 'anonymous',
-  route: 'agents/manage/{agentId}',
-  handler: handleAdminDeleteAgent,
-});
+for (const [name, methods, route, handler] of [
+  ['adminCreateHostPairingCode', ['POST'], 'agents/pairing-codes', handleAdminCreateHostPairingCode],
+  ['hostsPair', ['POST'], 'hosts/pair', handleHostPair],
+  ['hostsPendingTurnsList', ['GET'], 'hosts/pending-turns', handleListPendingTurns],
+  ['hostsPendingTurnAck', ['POST'], 'hosts/pending-turns/{turnId}/ack', handleAckPendingTurn],
+  ['adminDeleteAgent', ['DELETE'], 'agents/manage/{agentId}', handleAdminDeleteAgent],
+]) app.http(name, { methods, authLevel: 'anonymous', route, handler });
 
 module.exports = {
   sanitizeAzureAuth,
@@ -1223,6 +1218,7 @@ module.exports = {
   sanitizeScheduledTasks,
   handleListHosts,
   handleHostHeartbeat,
+  flushHeartbeatOrchestrationSweeps,
   handleHostVerificationBaseRetry,
   handleListPendingTurns,
   handleAckPendingTurn,
