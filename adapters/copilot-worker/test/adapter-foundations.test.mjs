@@ -84,9 +84,14 @@ test('needsSeparateProjectLeadTurn allows same-policy same-mode trusted steers a
   assert.equal(needsSeparateProjectLeadTurn({ ...editLead, scopeKind: 'fleet_ops' }, editRunning, true), true);
   assert.equal(needsSeparateProjectLeadTurn(editLead, editRunning, false), true);
   assert.equal(needsSeparateProjectLeadTurn(editLead, { ...editRunning, projectLeadTrustedInteractive: false }, true), true);
+  for (const untrusted of [undefined, null, 'true', 1, false]) {
+    assert.equal(needsSeparateProjectLeadTurn(editLead, { ...editRunning, projectLeadTrustedInteractive: untrusted }, true), true);
+    assert.equal(needsSeparateProjectLeadTurn(orchLead, { ...orchRunning, projectLeadTrustedInteractive: untrusted }, true), true);
+  }
   assert.equal(needsSeparateProjectLeadTurn(editLead, { ...editRunning, projectLeadLocalEditOverride: 'turn_once' }, true), true);
   assert.equal(needsSeparateProjectLeadTurn({ ...editLead, localEditOverride: 'turn_once' }, editRunning, true), true);
   assert.equal(needsSeparateProjectLeadTurn({ ...editLead, allowLocalEditOnce: true }, editRunning, true), true);
+  assert.equal(needsSeparateProjectLeadTurn({ ...editLead, allowLocalEditOnce: 'yes' }, editRunning, true), true);
   assert.equal(needsSeparateProjectLeadTurn({ ...editLead, isSuperMaster: true }, editRunning, true), true);
   assert.equal(needsSeparateProjectLeadTurn(editLead, { projectLeadLocalEditPolicy: 'allow_local_edit' }, true), true);
   assert.equal(needsSeparateProjectLeadTurn(editLead, { executionMode: 'autopilot' }, true), true);

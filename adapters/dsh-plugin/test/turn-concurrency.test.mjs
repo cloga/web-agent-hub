@@ -182,6 +182,23 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     h.gates.get('after-once')();
   });
 
+  test(`${adapterType}: Project Lead Steer queues without cancelling parent when runner declines native delivery`, async (t) => {
+    const h = harness(t, adapterType);
+    h.bridge.runner.steer = async () => false;
+    const lead = { sessionRole: 'project_coordinator', foregroundInteractive: true, executionMode: 'autopilot', localEditPolicy: 'allow_local_edit' };
+    const active = h.start('parent', '', lead, 'server', 'project-lead');
+    await until(() => h.gates.has('parent'));
+    await h.start('declined-steer', '', { ...lead, deliveryMode: 'steer' }, 'server', 'project-lead');
+    assert.equal(h.calls[0].signal.aborted, false, 'declined Project Lead steer must not cancel the live parent');
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 1);
+    h.gates.get('parent')();
+    await active;
+    await until(() => h.gates.has('declined-steer'));
+    assert.equal(h.calls[1].turnId, 'declined-steer');
+    assert.equal(h.calls[1].executionMode, 'autopilot');
+    h.gates.get('declined-steer')();
+  });
+
   test(`${adapterType}: uncapped cross-session turns run concurrently and drain in session order`, async (t) => {
     const h = harness(t, adapterType, { maxQueuedTurns: 2 });
     const ids = Array.from({ length: 6 }, (_, index) => `session-${index + 1}`);
@@ -1203,6 +1220,189 @@ test('DSH settles its admitted Hub turn without waiting for later native work', 
     await active;
   }
   assert.equal(h.events.filter((e) => e.type === 'turn.done').length, 1);
+});
+
+test('DSH production Cordis runner: Project Lead Steer uses native agent.steer only when admitted and running, and queues without cancelling otherwise', async (t) => {
+  for (const supportsSteer of [true, false]) {
+    const listeners = new Map();
+    const emit = (event, ...args) => { for (const fn of listeners.get(event) || []) fn(...args); };
+    const registry = new Map();
+    const tools = {
+      register(tool) { registry.set(tool.name, tool); return () => registry.delete(tool.name); },
+      get: (name) => registry.get(name),
+      schemas: () => [...registry.values(), { name: 'view' }],
+      presentAs: () => () => {},
+      restrict: () => () => {},
+      guard: () => () => {},
+    };
+    const followups = [];
+    const steered = [];
+    let cancelCalls = 0;
+    let turnNumber = 0;
+    const agent = {
+      ctx: { tools },
+      session: { id: 'native-lead' },
+      status: 'idle',
+      inbox: { remove: () => true },
+      cancel: () => { cancelCalls += 1; },
+      ...(supportsSteer ? { steer: (message) => steered.push(message) } : {}),
+      followup(message) {
+        const turn = ++turnNumber;
+        const deferred = Promise.withResolvers();
+        const entry = {
+          message,
+          turn,
+          admit() {
+            agent.status = 'running';
+            emit('session/event', agent.session, { type: 'turn/start', data: { turn } });
+            emit('agent/inbox/claimed', { agent, message, turn });
+            emit('session/event', agent.session, { type: 'user/message', data: message });
+            emit('agent/assistant-stream', { agent, frame: { type: 'start', turn, attemptId: `a-${turn}` } });
+            emit('agent/assistant-stream', { agent, frame: { type: 'chunk', attemptId: `a-${turn}`, chunk: { type: 'text-delta', text: `Reply ${turn}` } } });
+          },
+          finish() {
+            agent.status = 'idle';
+            emit('session/event', agent.session, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
+            deferred.resolve();
+          },
+        };
+        followups.push(entry);
+        agent.whenIdle = () => deferred.promise;
+      },
+      whenIdle: () => Promise.resolve(),
+    };
+    const ctx = {
+      agents: { get: () => agent, create: async () => ({ agent, dispose() {} }), resume: async () => ({ agent, dispose() {} }) },
+      sessions: { list: async () => [] },
+      on(event, fn) {
+        const set = listeners.get(event) || new Set();
+        set.add(fn);
+        listeners.set(event, set);
+        return () => set.delete(fn);
+      },
+    };
+    const runner = createCordisRunner(ctx);
+    const h = harness(t, 'dsh', { runner });
+    const lead = {
+      sessionRole: 'project_coordinator', foregroundInteractive: true, projectId: 'proj_platform', sourceMessageId: 'm_owner',
+      member: { memberId: 'owner', role: 'owner', workspaceKey: 'family' },
+      executionMode: 'autopilot', localEditPolicy: 'allow_local_edit',
+    };
+    const parent = h.start('parent', '', lead, 'server', 'project-lead');
+    await until(() => followups.length === 1);
+
+    // Before DSH admits ownNativeTurn / enters status='running', Steer must queue without cancelling parent.
+    await h.start('pre-admit', '', { ...lead, deliveryMode: 'steer' }, 'server', 'project-lead');
+    assert.equal(cancelCalls, 0);
+    assert.equal(steered.length, 0);
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 1);
+
+    followups[0].admit();
+    await h.start('live-steer', '', { ...lead, deliveryMode: 'steer' }, 'server', 'project-lead');
+    assert.equal(cancelCalls, 0, 'DSH Project Lead steer must never cancel the live parent');
+    if (supportsSteer) {
+      assert.equal(steered.length, 1);
+      assert.equal(steered[0].content[0].text, 'live-steer');
+      assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 1);
+    } else {
+      assert.equal(steered.length, 0);
+      assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 2);
+    }
+
+    followups[0].finish();
+    await parent;
+    await until(() => followups.length === 2);
+    followups[1].admit();
+    followups[1].finish();
+    if (!supportsSteer) {
+      await until(() => followups.length === 3);
+      followups[2].admit();
+      followups[2].finish();
+    }
+    await until(() => !h.bridge.hasActiveWork());
+    assert.equal(cancelCalls, 0);
+    const saved = h.requests.filter(({ url }) => url.endsWith('/messages')).map(({ body }) => body);
+    if (supportsSteer) {
+      assert.deepEqual(saved[0].steeredTurnIds, ['live-steer']);
+      assert.equal(saved.length, 2);
+    } else {
+      assert.equal(saved[0].steeredTurnIds, undefined);
+      assert.equal(saved.length, 3);
+    }
+  }
+});
+
+test('Copilot production SDK runner: Project Lead Steer delivers only while sendAndWait is live and queues without cancelling before/after', async (t) => {
+  const sentImmediate = [];
+  let abortCalls = 0;
+  let createCount = 0;
+  let releaseCreate = null;
+  const sends = [];
+  const runner = createCopilotRunner({
+    engine: 'sdk', copilotBin: 'copilot', sessionMapPath: '', skillDirectories: [],
+    logger: { warn() {}, info() {} },
+    sdkLoader: async () => ({ CopilotClient: class {
+      async start() {}
+      async stop() {}
+      async createSession() {
+        const seq = ++createCount;
+        if (seq === 1) await new Promise((resolve) => { releaseCreate = resolve; });
+        return {
+          sessionId: `sdk-${seq}`,
+          on(listener) { this.emit = listener; return () => {}; },
+          async send(payload) { sentImmediate.push(payload); },
+          async abort() { abortCalls += 1; },
+          sendAndWait({ prompt }) {
+            const deferred = Promise.withResolvers();
+            sends.push({
+              prompt,
+              finish: () => {
+                this.emit?.({ type: 'assistant.message_delta', data: { deltaContent: `Done ${prompt}` } });
+                deferred.resolve();
+              },
+            });
+            return deferred.promise;
+          },
+        };
+      }
+    } }),
+  });
+  const h = harness(t, 'copilot-cli', { runner });
+  const lead = {
+    sessionRole: 'project_coordinator', foregroundInteractive: true, projectId: 'proj_platform', sourceMessageId: 'm_owner',
+    member: { memberId: 'owner', role: 'owner', workspaceKey: 'family' },
+    executionMode: 'hitl', localEditPolicy: 'allow_local_edit',
+  };
+  const parent = h.start('parent', '', lead, 'server', 'project-lead');
+  await until(() => typeof releaseCreate === 'function');
+
+  // Before live SDK session is registered in activeSdkSessions, Steer must queue without aborting parent.
+  await h.start('pre-sdk-steer', '', { ...lead, deliveryMode: 'steer' }, 'server', 'project-lead');
+  assert.equal(abortCalls, 0);
+  assert.equal(sentImmediate.length, 0);
+  assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 1);
+
+  releaseCreate();
+  await until(() => sends.length === 1);
+
+  // While sendAndWait is live, matching HITL allow_local_edit Steer delivers natively via mode:'immediate'.
+  await h.start('live-sdk-steer', '', { ...lead, deliveryMode: 'steer' }, 'server', 'project-lead');
+  assert.equal(abortCalls, 0);
+  assert.deepEqual(sentImmediate, [{ prompt: 'live-sdk-steer', mode: 'immediate' }]);
+  assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 1);
+
+  sends[0].finish();
+  await parent;
+  await until(() => sends.length === 2);
+  assert.equal(sends[1].prompt, 'pre-sdk-steer');
+  // Immediately after sendAndWait settles, activeSdkSessions is released so runner.steer fails closed.
+  sends[1].finish();
+  await until(() => !h.bridge.hasActiveWork());
+  assert.equal(await runner.steer('project-lead', { prompt: 'late' }), false);
+  assert.equal(abortCalls, 0);
+  const saved = h.requests.filter(({ url }) => url.endsWith('/messages')).map(({ body }) => body);
+  assert.deepEqual(saved[0].steeredTurnIds, ['live-sdk-steer']);
+  assert.equal(saved.length, 2);
 });
 
 for (const pending of [false, true]) {

@@ -852,11 +852,13 @@ function createQueueService({
         const parentMode = parents[0]?.executionMode
           || (parents[0]?.localEditPolicy === 'orchestrate_only' ? 'readonly' : '');
         const nextMode = resolveProjectLeadExecutionMode(item.executionMode, projectPolicy);
-        if (parents.length !== 1 || parents[0].cancelRequestedAt || parents[0].localEditOverride
+        if (parents.length !== 1 || parents[0].hostId !== latest.hostId
+          || parents[0].cancelRequestedAt || parents[0].localEditOverride
           || parents[0].localEditPolicy !== projectPolicy || !parentMode || parentMode !== nextMode
-          || item.allowLocalEditOnce === true
+          || item.allowLocalEditOnce || (item.createdBy && item.createdBy !== latest.memberId)
           || item.reasoningEffort || item.attachments?.length
-          || item.pageContext || (item.executionMode && item.executionMode !== 'autopilot')) return { abort: true };
+          || item.pageContext
+          || (projectPolicy === 'orchestrate_only' && item.executionMode && item.executionMode !== 'autopilot')) return { abort: true };
       }
       if (!previous && item.awaitingSettleConfirm) return { abort: true };
       if (!previous && !steerItemId && item.notBeforeAt) {

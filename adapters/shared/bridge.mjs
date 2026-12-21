@@ -1105,7 +1105,7 @@ export class WebAgentHubBridge {
     try {
       const githubContext = await this._githubContextForTurn(payload, running.workspaceDir, sessionId, turnId);
       if (controller?.signal.aborted) return true;
-      if (this.activeSessionTurns.get(queueKey) !== running || (nativeSteer && running.closing) || this.stopped) return false;
+      if (this.activeSessionTurns.get(queueKey) !== running || running.closing || this.stopped) return false;
       const prompt = annotateGitHubPrompt(annotateAzurePrompt(String(payload.prompt || '').trim(), payload.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions);
       if (!prompt || typeof this.runner?.steer !== 'function'
         || (running.azureProfileId || '') !== (payload.azureContext?.profileId || '')
@@ -2126,7 +2126,7 @@ export class WebAgentHubBridge {
           this._ensureExternalLockPoll();
         }
         const queuePosition = this._enqueueTurn(env, {
-          interrupt: deliveryMode === 'steer' && !isInteractiveSuperMaster(env.payload),
+          interrupt: deliveryMode === 'steer' && !isInteractiveSuperMaster(env.payload) && env.payload?.sessionRole !== 'project_coordinator',
         });
         if (!queuePosition) return this._rejectTurnAtCapacity(env);
         this._probeExternalDrainingSessions();
@@ -2148,7 +2148,7 @@ export class WebAgentHubBridge {
         if (deliveryMode === 'steer' && !needsSeparateProjectLeadTurn(env.payload, running, env[TRUSTED_INTERACTIVE_START])
           && (!isInteractiveSuperMaster(env.payload) || nativeSteer)) {
           const steered = await this._trySteerRunningTurn(env, queueKey, running, nativeSteer);
-          if (!steered && !this.stopped) await this._queueSteeredTurn(env, { interrupt: !nativeSteer });
+          if (!steered && !this.stopped) await this._queueSteeredTurn(env, { interrupt: !nativeSteer && !running.projectLeadLocalEditPolicy });
           if (nativeSteer) {
             this._notifyActiveSessions();
             this._maybeReleaseDrainingSession(sid);

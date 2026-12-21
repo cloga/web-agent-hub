@@ -125,9 +125,9 @@ export function needsSeparateProjectLeadTurn(payload, running, trustedInteractiv
   const incomingIsProjectCoordinator = payload?.sessionRole === 'project_coordinator';
   if (!activePolicy && !incomingIsProjectCoordinator) return false;
   if (!incomingIsProjectCoordinator || payload?.isSuperMaster || trustedInteractive !== true) return true;
-  if (running?.projectLeadTrustedInteractive === false) return true;
+  if (running?.projectLeadTrustedInteractive !== true) return true;
   if (activePolicy !== 'orchestrate_only' && activePolicy !== 'allow_local_edit') return true;
-  if (running?.projectLeadLocalEditOverride || payload?.localEditOverride || payload?.allowLocalEditOnce === true) return true;
+  if (running?.projectLeadLocalEditOverride || payload?.localEditOverride || payload?.allowLocalEditOnce) return true;
   const nextPolicy = resolveTurnLocalEditPolicy(payload, true);
   if (nextPolicy !== activePolicy) return true;
   const nextMode = resolveTurnExecutionMode(payload, nextPolicy);

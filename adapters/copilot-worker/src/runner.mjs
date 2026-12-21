@@ -3232,7 +3232,6 @@ export function createCopilotRunner({
       try {
         if (ctx.signal?.aborted) throw resolveAbortError(ctx.signal, { preferReason: isAsk });
         if (ctx.signal) ctx.signal.addEventListener('abort', onAbort, { once: true });
-        if (!isAsk) for (const key of activeSessionKeys) activeSdkSessions.set(key, session);
         const sdkAttachments = (ctx.attachments || [])
           .filter((a) => a && a.localPath)
           .map((a) => ({ type: 'file', path: a.localPath, displayName: a.filename || '' }));
@@ -3252,6 +3251,7 @@ export function createCopilotRunner({
         enteredSendAndWait = true;
         askLifecycle?.submitted();
         interactiveWrap?.start({ advisories: !nativeAutopilotActive });
+        if (!isAsk) for (const key of activeSessionKeys) activeSdkSessions.set(key, session);
         if (nativeAutopilotActive) activeSuperMasterAutopilot.add(session);
         const sendPromise = Promise.resolve(
           session.sendAndWait(
@@ -3266,6 +3266,10 @@ export function createCopilotRunner({
         // Prevent unhandled rejection if guardPromise settles first and sendPromise rejects later
         sendPromise.catch(() => {});
         await Promise.race([sendPromise, guardPromise]);
+        activeSuperMasterAutopilot.delete(session);
+        for (const key of activeSessionKeys) {
+          if (activeSdkSessions.get(key) === session) activeSdkSessions.delete(key);
+        }
         stopLease();
         interactiveWrap?.stop();
         askLifecycle?.terminal(state.errors.length ? 'failed' : 'completed');
