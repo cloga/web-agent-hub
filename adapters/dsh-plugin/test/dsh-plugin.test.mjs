@@ -2680,10 +2680,10 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     try {
       await started;
       const tools = events.filter((event) => event.type === 'turn.tool').map((event) => event.payload);
-      assert.equal(tools.length, 104, 'preserve all real-time notices');
-      assert.equal(tools[1].label, 'x'.repeat(159), 'strip ANSI before truncating without splitting a surrogate pair');
+      assert.equal(tools.length, 103, 'preserve all real-time notices without synthetic pre-turn status row');
+      assert.equal(tools[0].label, 'x'.repeat(159), 'strip ANSI before truncating without splitting a surrogate pair');
       assert.ok(tools.every((payload) => payload.label.length <= 160));
-      assert.equal(tools[1].totalCount, 0, 'startup and thinking do not increase the count');
+      assert.equal(tools[0].totalCount, 0, 'startup and thinking do not increase the count');
       const active = bridge.activeSessionTurns.get('trace-session');
       assert.equal(active.trace.snapshot().tools.length, 80);
       const priorBindings = bindings.length;
@@ -6080,6 +6080,84 @@ test('WebAgentHubBridge: suppresses unwatched turn.delta and turn.tool WS frames
     const visEvents = published.filter((e) => e.sid === 's_visible_1');
     assert.ok(visEvents.some((e) => e.type === 'turn.delta'), 'visible session must stream turn.delta');
     assert.ok(visEvents.some((e) => e.type === 'turn.tool'), 'visible session must stream turn.tool');
+    bridge.stop();
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('WebAgentHubBridge (dsh): ordinary 1:1 direct chat suppresses synthetic pre-turn status and skips workspace deliverable walks while keeping explicit links', async (t) => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-dsh-direct-overhead-'));
+  try {
+    const published = [];
+    const uploaded = [];
+    const bridge = new WebAgentHubBridge({
+      adapterType: 'dsh',
+      hubUrl: 'https://hub.example.com',
+      hostId: 'dsh-host',
+      hostToken: 'test-token',
+      workspacesMap: { owner: wsDir },
+      fetchImpl: async (url, opts = {}) => {
+        if (String(url).endsWith('/api/attachments/presign')) return { ok: true, status: 200, json: async () => ({ mode: 'inline' }) };
+        if (String(url).endsWith('/api/attachments')) {
+          const { filename } = JSON.parse(opts.body);
+          uploaded.push(filename);
+          return { ok: true, status: 200, json: async () => ({ attachmentId: filename, filename }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      },
+      logger: { info() {}, warn() {}, error() {} },
+      runner: {
+        async runTurn({ turnId, onTool, onDelta }) {
+          if (turnId === 'dsh_direct_write') {
+            fs.writeFileSync(path.join(wsDir, 'unlinked.md'), 'generated');
+            onTool('Shell', { id: 'sh_1', phase: 'finish', name: 'powershell', success: true });
+            onDelta('done');
+            return { text: 'done' };
+          }
+          if (turnId === 'dsh_direct_link') {
+            fs.writeFileSync(path.join(wsDir, 'linked.md'), 'linked');
+            onDelta('See [Linked](linked.md)');
+            return { text: 'See [Linked](linked.md)' };
+          }
+          onDelta('hi');
+          return { text: 'hi' };
+        },
+      },
+    });
+    bridge.publishToSession = (sid, type, turnId, payload) => published.push({ sid, type, turnId, payload });
+
+    const realRoot = fs.realpathSync(wsDir);
+    let walks = 0;
+    const origReaddirSync = fs.readdirSync;
+    t.mock.method(fs, 'readdirSync', (dir, ...args) => {
+      if (dir === realRoot) walks += 1;
+      return origReaddirSync(dir, ...args);
+    });
+
+    await bridge.handleEnvelope({
+      v: '1.0', type: 'turn.start', sessionId: 'dsh_s1', turnId: 'dsh_direct_plain',
+      payload: { prompt: 'hello', member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' } },
+    });
+    assert.deepEqual(
+      published.filter((e) => e.turnId === 'dsh_direct_plain' && e.type === 'turn.tool'),
+      [],
+      'ordinary 1:1 DSH direct chat must not flash synthetic pre-turn status row',
+    );
+
+    await bridge.handleEnvelope({
+      v: '1.0', type: 'turn.start', sessionId: 'dsh_s1', turnId: 'dsh_direct_write',
+      payload: { prompt: 'write file', member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' } },
+    });
+    assert.equal(walks, 0, 'ordinary 1:1 DSH direct chat must not recursively scan workspace after write tools');
+    assert.deepEqual(uploaded, []);
+
+    await bridge.handleEnvelope({
+      v: '1.0', type: 'turn.start', sessionId: 'dsh_s1', turnId: 'dsh_direct_link',
+      payload: { prompt: 'link file', member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' } },
+    });
+    assert.equal(walks, 0);
+    assert.deepEqual(uploaded, ['linked.md']);
     bridge.stop();
   } finally {
     fs.rmSync(wsDir, { recursive: true, force: true });

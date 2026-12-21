@@ -655,11 +655,13 @@ export function extractReferencedDeliverables(text, workspaceDir, {
   maxBytes = MAX_DELIVERABLE_BYTES,
 } = {}) {
   if (!text || !workspaceDir) return [];
+  const content = String(text);
+  if (!content.includes('](')) return [];
   const found = [];
   const seen = new Set();
   const linkRe = /!?\[[^\]]*\]\((?:<([^>\r\n]+)>|([^)\r\n]+))\)/g;
   let match;
-  while ((match = linkRe.exec(String(text))) !== null && found.length < maxFiles) {
+  while ((match = linkRe.exec(content)) !== null && found.length < maxFiles) {
     const rawPath = (match[1] || match[2] || '').trim();
     if (!rawPath || /^(?:https?:\/\/|mailto:|data:|#)/i.test(rawPath)) continue;
     try {
