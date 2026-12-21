@@ -14,7 +14,7 @@
     "api/src/functions/games.js": 1721,
     "api/src/functions/hosts.js": 1238,
     "api/src/functions/sessionQueue.js": 1536,
-    "api/src/functions/sessions.js": 3647,
+    "api/src/functions/sessions.js": 2553,
     "api/src/functions/superMaster.js": 3115,
     "api/src/functions/workOrders.js": 5588,
     "api/src/lib/azureStorageStore.js": 3056,
