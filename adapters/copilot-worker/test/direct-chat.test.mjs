@@ -182,7 +182,7 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
   });
 }
 
-test('only environment-scoped Copilot direct turns omit repeated config-path instructions', async (t) => {
+test('only environment-scoped Copilot direct turns omit GitHub task context and repeated Azure config-path instructions', async (t) => {
   const subscriptionId = 'c28af34f-b915-4d81-9824-2cc32f595845';
   const tenantId = '1c2a498f-9f3f-4b14-bd9e-c4d8ec96d114';
   for (const adapterType of ['copilot-cli', 'dsh']) {
@@ -208,15 +208,69 @@ test('only environment-scoped Copilot direct turns omit repeated config-path ins
       assert.equal(call.githubConfigDir, githubConfigDir);
       assert.match(call.prompt, new RegExp(`--subscription ${subscriptionId}`));
       assert.match(call.prompt, new RegExp(tenantId));
-      assert.match(call.prompt, /Verify gh api user/);
       if (adapterType === 'copilot-cli' && ['one', 'two', 'isolated', 'hidden'].includes(call.turnId)) {
+        assert.doesNotMatch(call.prompt, /\[Host GitHub task context/);
+        assert.doesNotMatch(call.prompt, /Verify gh api user/);
         assert.doesNotMatch(call.prompt, /on EACH (gh|Azure CLI)/);
       } else {
+        assert.match(call.prompt, /\[Host GitHub task context/);
+        assert.match(call.prompt, /Verify gh api user/);
         assert.match(call.prompt, /on EACH gh/);
         assert.match(call.prompt, /on EACH Azure CLI/);
       }
       assert.equal(call.systemPrompt, call.turnId === 'sm' ? 'Stable system prompt' : undefined);
       if (adapterType !== 'copilot-cli' || !['one', 'two'].includes(call.turnId)) assert.equal(call.onQuestion, undefined);
     }
+  }
+});
+
+test('1:1 direct chat strips default GitHub task context on both adapters and skips inspectGitWorkspace when no bindings exist', async (t) => {
+  for (const adapterType of ['copilot-cli', 'dsh']) {
+    const calls = [];
+    const steered = [];
+    let inspectCalls = 0;
+    const f = fixture(t, adapterType, async (ctx) => { calls.push(ctx); return { text: 'reply' }; });
+    f.bridge.inspectGitWorkspace = async () => {
+      inspectCalls += 1;
+      return { repo: 'example-owner/project', remoteHost: 'github.com' };
+    };
+    f.bridge.runner.steer = async (_queueKey, req) => { steered.push(req); return true; };
+
+    // No bindings and no isolated profile dirs -> inspectGitWorkspace is never called on hot path.
+    await f.turn('plain-direct', { prompt: 'hello world' });
+    assert.equal(inspectCalls, 0);
+    assert.equal(calls.at(-1).prompt, 'hello world');
+    assert.equal(calls.at(-1).githubConfigDir, undefined);
+
+    // Explicit default profile binding: 1:1 direct chat omits [Host GitHub task context] on both adapters,
+    // while room / Super Master / work-order turns preserve it.
+    const defaultPayload = {
+      prompt: 'check status',
+      githubContext: { repo: 'example-owner/project', profileId: 'default' },
+      githubBindings: { 'example-owner/project': 'default' },
+    };
+    await f.turn('default-direct', defaultPayload);
+    await f.turn('default-room', { ...defaultPayload, isRoom: true });
+    await f.turn('default-sm', { ...defaultPayload, isSuperMaster: true });
+    await f.turn('default-order', { ...defaultPayload, workOrderId: 'wo_default' });
+
+    const byId = Object.fromEntries(calls.map((c) => [c.turnId, c]));
+    assert.equal(byId['default-direct'].prompt, 'check status');
+    assert.equal(byId['default-direct'].githubConfigDir, undefined);
+    for (const id of ['default-room', 'default-sm', 'default-order']) {
+      assert.match(byId[id].prompt, /\[Host GitHub task context/);
+      assert.match(byId[id].prompt, /Default configuration is read-only/);
+    }
+
+    // Steer on 1:1 direct chat also omits [Host GitHub task context] for default profile.
+    f.bridge.activeSessionTurns.set('session', {
+      sessionId: 'session', turnId: 'active-1', workspaceDir: f.root, githubProfileId: 'default', azureProfileId: '',
+    });
+    await f.bridge.handleEnvelope({
+      type: 'turn.start', sessionId: 'session', turnId: 'steer-default',
+      payload: { ...defaultPayload, prompt: 'steer message', deliveryMode: 'steer', member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' } },
+    });
+    assert.equal(steered.at(-1)?.prompt, 'steer message');
+    f.bridge.activeSessionTurns.delete('session');
   }
 });

@@ -1,9 +1,50 @@
 import { materializeAttachments, resolveAuthorizedLocalFile, uploadDeliverables } from '../attachments.mjs';
-import { clearGitInspectCache, mapWithConcurrency } from '../gitRepo.mjs';
+import { annotateAzurePrompt } from '../azureAuth.mjs';
+import { annotateGitHubPrompt, hasPossibleGitHubRepoBinding, resolveGitHubProfile, resolveGitHubProfileForRepo } from '../githubAuth.mjs';
+import { clearGitInspectCache, inspectGitWorkspace, mapWithConcurrency, normalizeGitRepoInput } from '../gitRepo.mjs';
+import { hasGitWorkspace } from '../hostPreflight.mjs';
 import { hasWorkspaceGitMarker } from '../hostTelemetry.mjs';
 import { resolveMemberWorkspace } from '../policy.mjs';
 
 export const workspaceMethods = {
+  _annotateTurnPrompt(promptText, payload, githubContext, { directChat = false, azureScoped = false, githubScoped = false } = {}) {
+    const withAzure = annotateAzurePrompt(promptText, payload?.azureContext, {
+      ...this.azurePromptOptions,
+      environmentScoped: azureScoped,
+    });
+    return annotateGitHubPrompt(withAzure, githubContext, {
+      ...this.githubPromptOptions,
+      directChat,
+      environmentScoped: githubScoped,
+    });
+  },
+
+  async _githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext) {
+    if (preflightContext === null) return null;
+    const bindings = payload.githubBindings ?? this.githubBindings;
+    let repo = preflightContext?.repo || payload.githubContext?.repo || payload.projectRepo?.repo || payload.projectRepo || '';
+    if (!repo && !preflightContext?.profileId && workspaceDir) {
+      if (!hasPossibleGitHubRepoBinding(bindings, this.githubPromptOptions)) return null;
+      if (this.inspectGitWorkspace === inspectGitWorkspace && !hasGitWorkspace(workspaceDir)) return null;
+      const workspace = await this.inspectGitWorkspace(workspaceDir, { identityOnly: true });
+      if (workspace?.remoteHost && workspace.remoteHost !== 'github.com') return null;
+      repo = workspace?.repo || '';
+    }
+    const profileId = preflightContext?.profileId
+      || resolveGitHubProfileForRepo(repo, bindings, this.githubPromptOptions);
+    if (!profileId) return null;
+    repo = normalizeGitRepoInput(repo).repo;
+    const configDir = preflightContext?.configDir
+      || resolveGitHubProfile(profileId, { ...this.githubPromptOptions, create: profileId !== 'default' }).configDir;
+    const cached = this.githubAuth.getCached().profiles.find((item) => item.profileId === profileId);
+    const expectedLogin = cached?.login || '';
+    if (typeof sessionId === 'string' && sessionId && sessionId.length <= 256) {
+      // Network probes and card delivery must never delay ordinary/read-only conversation.
+      void this._publishGitHubTurnAuthStatus({ sessionId, turnId, profileId, repo });
+    }
+    return { profileId, configDir, ...(repo ? { repo } : {}), ...(expectedLogin ? { login: expectedLogin } : {}) };
+  },
+
   _invalidateWorkspaceTreeCache() {
     this._workspaceTreeCache = null;
   },
