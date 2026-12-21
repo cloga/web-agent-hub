@@ -586,7 +586,7 @@ if (!staticOnly) {
     assert.equal(layout.hoverWidth, layout.widths[0], `${label}: hover must not shrink title.`);
     assert.equal(layout.focusWidth, layout.widths[0], `${label}: keyboard focus must not shrink title.`);
     assert.equal(layout.overflow, false, `${label}: nested sidebar must not overflow horizontally.`);
-    assert.deepEqual(layout.sectionDividers, [1, 0, 0, 0], `${label}: only the pinned entry has a divider.`);
+    assert.deepEqual(layout.sectionDividers, [0, 0, 1, 0], `${label}: only the pinned entry has a divider.`);
     assert.equal(layout.offlineDivider, 'dashed', `${label}: disconnected agents remain visually separate.`);
     assert.equal(layout.noTopGuides, true, `${label}: first-level lists must not draw a vertical guide.`);
     assert.equal(layout.nestedGuides, true, `${label}: expanded nested groups must retain their vertical guides.`);
