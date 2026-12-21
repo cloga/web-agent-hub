@@ -280,6 +280,91 @@ test('shadowMode=false routes inconclusive probe, rework, merge reconcile, and b
   assert.equal(result.sideEffectsDispatched, 6);
 });
 
+test('POST_MERGE_DEPLOY_PROOF polls while pending until confirmed and times out cleanly when window expires', () => {
+  let deployChecks = 0;
+  const confirmed = runOrchestrator({
+    input: {
+      roomId: 'room-dp',
+      workOrderId: 'wo-dp-1',
+      repo: 'cloga/web-agent-hub',
+      shadowMode: false,
+      deployProofWindowMs: 180_000,
+      deployProofPollIntervalMs: 60_000,
+    },
+    script: [
+      {
+        eventName: DURABLE_EVENT_TYPES.EXECUTION_RECEIPT,
+        advanceMs: 1_000,
+        payload: { idempotencyKey: 'r1', prNumber: 800, headSha: 'a'.repeat(40), riskTier: 'L2', ciStatus: 'passed' },
+      },
+      {
+        eventName: DURABLE_EVENT_TYPES.CRITIC_VERDICT,
+        advanceMs: 1_000,
+        payload: { idempotencyKey: 'c1', verdict: 'PASS', reviewedHeadSha: 'a'.repeat(40), riskTier: 'L2' },
+      },
+      {
+        eventName: DURABLE_EVENT_TYPES.MERGE_RESULT,
+        advanceMs: 1_000,
+        payload: { idempotencyKey: 'm1', status: 'merged', headSha: 'a'.repeat(40), mergeCommitSha: 'b'.repeat(40) },
+      },
+      { type: 'timer' }, // poll #2 after first pending
+    ],
+    activityHandlers: {
+      [LIVE_ACTIVITY_NAMES.EXECUTE_LIFECYCLE_ACTION]: (arg) => ({ ok: true, sideEffectExecuted: true, action: arg.action }),
+      [LIVE_ACTIVITY_NAMES.VERIFY_LIVE_DEPLOY_PROOF]: () => {
+        deployChecks += 1;
+        return deployChecks === 1
+          ? { status: 'pending', deployCommitSha: null }
+          : { status: 'confirmed', deployCommitSha: 'b'.repeat(40) };
+      },
+    },
+  });
+  assert.equal(confirmed.result.ok, true);
+  assert.equal(confirmed.result.blockedReason, null);
+  assert.equal(deployChecks, 2);
+
+  let timeoutChecks = 0;
+  const timedOut = runOrchestrator({
+    input: {
+      roomId: 'room-dp',
+      workOrderId: 'wo-dp-2',
+      repo: 'cloga/web-agent-hub',
+      shadowMode: false,
+      deployProofWindowMs: 120_000,
+      deployProofPollIntervalMs: 60_000,
+    },
+    script: [
+      {
+        eventName: DURABLE_EVENT_TYPES.EXECUTION_RECEIPT,
+        advanceMs: 1_000,
+        payload: { idempotencyKey: 'r2', prNumber: 801, headSha: 'a'.repeat(40), riskTier: 'L2', ciStatus: 'passed' },
+      },
+      {
+        eventName: DURABLE_EVENT_TYPES.CRITIC_VERDICT,
+        advanceMs: 1_000,
+        payload: { idempotencyKey: 'c2', verdict: 'PASS', reviewedHeadSha: 'a'.repeat(40), riskTier: 'L2' },
+      },
+      {
+        eventName: DURABLE_EVENT_TYPES.MERGE_RESULT,
+        advanceMs: 1_000,
+        payload: { idempotencyKey: 'm2', status: 'merged', headSha: 'a'.repeat(40), mergeCommitSha: 'b'.repeat(40) },
+      },
+      { type: 'timer' }, // +60s
+      { type: 'timer' }, // +120s -> window exhausted
+    ],
+    activityHandlers: {
+      [LIVE_ACTIVITY_NAMES.EXECUTE_LIFECYCLE_ACTION]: (arg) => ({ ok: true, sideEffectExecuted: true, action: arg.action }),
+      [LIVE_ACTIVITY_NAMES.VERIFY_LIVE_DEPLOY_PROOF]: () => {
+        timeoutChecks += 1;
+        return { status: 'pending', deployCommitSha: null };
+      },
+    },
+  });
+  assert.equal(timedOut.result.ok, false);
+  assert.equal(timedOut.result.blockedReason, 'deploy_proof_timeout');
+  assert.equal(timeoutChecks, 3);
+});
+
 test('createLiveActivityHandlers signs requests verified by api/durableWorkflowActions and rejects missing config', async () => {
   const secret = 'cross-pkg-live-secret-v1';
   const nowMs = Date.parse('2026-12-21T10:00:00.000Z');

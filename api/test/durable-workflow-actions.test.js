@@ -313,3 +313,121 @@ test('read/probe actions route cleanly to canonical evidence, GitHub CI/merge, a
   assert.equal(deployRes.jsonBody.status, 'confirmed');
   assert.equal(deployRes.jsonBody.deployCommitSha, mergeSha);
 });
+
+test('contracts & error recovery: generation object, followup callbacks, host online/agentId, humanBoundary patch, and retry after transient failure', async () => {
+  const store = createMemoryStore({
+    roomId: 'room-3',
+    workOrderId: 'wo-3',
+    batchAttempt: 2,
+    createdByMemberId: 'member-1',
+    nodes: { 'host-1': { turnId: 'turn-42', status: 'running' } },
+    followupHook: { status: 'registered', precondition: { kind: 'terminal' } },
+  });
+  store.listAgentNodes = async () => [{ agentId: 'host-1', allowedMembers: ['member-1'] }];
+  const env = { HUB_DURABLE_BRIDGE_SECRET: SECRET };
+
+  // 1. ProbeEvidence receives canonical workOrderGeneration object
+  let seenGeneration = null;
+  const probeRes = await handleDurableWorkflowAction(
+    makeRequest(makeSignedBody({ roomId: 'room-3', workOrderId: 'wo-3', action: DURABLE_LIVE_ACTIONS.PROBE_EVIDENCE })),
+    {
+      store,
+      env,
+      nowMs: NOW_MS,
+      probeWorkOrderEvidence: async ({ generation }) => {
+        seenGeneration = generation;
+        return { verdict: 'confirmed_not_executed', evidenceGaps: [] };
+      },
+    },
+  );
+  assert.equal(probeRes.status, 200);
+  assert.equal(probeRes.jsonBody.outcome, 'not_executed');
+  assert.equal(typeof seenGeneration, 'object');
+  assert.equal(seenGeneration.batchAttempt, 2);
+  assert.ok(Array.isArray(seenGeneration.activeTurnIds));
+
+  // 2. DispatchCriticTurn enriches hosts with online=true and releases idempotencyKey on transient failure
+  let criticAttempts = 0;
+  let seenHosts = null;
+  const criticReq = makeSignedBody({
+    roomId: 'room-3',
+    workOrderId: 'wo-3',
+    action: DURABLE_LIVE_ACTIONS.DISPATCH_CRITIC_TURN,
+    idempotencyKey: 'k-transient-retry',
+  });
+  await assert.rejects(
+    () => handleDurableWorkflowAction(makeRequest(criticReq), {
+      store,
+      env,
+      nowMs: NOW_MS,
+      loadMembers: () => [{ memberId: 'member-1', role: 'member' }],
+      startIsolatedVerification: async ({ hosts }) => {
+        criticAttempts += 1;
+        seenHosts = hosts;
+        throw new Error('transient_pubsub_503');
+      },
+    }),
+    /transient_pubsub_503/,
+  );
+  assert.equal(seenHosts.length, 1);
+  assert.equal(seenHosts[0].online, true);
+  // Retry with the SAME idempotencyKey must re-execute instead of silently deduplicating
+  const retryRes = await handleDurableWorkflowAction(makeRequest(criticReq), {
+    store,
+    env,
+    nowMs: NOW_MS,
+    loadMembers: () => [{ memberId: 'member-1', role: 'member' }],
+    startIsolatedVerification: async () => {
+      criticAttempts += 1;
+      return { started: true, verificationRunId: 'vrun-retry' };
+    },
+  });
+  assert.equal(retryRes.status, 200);
+  assert.equal(retryRes.jsonBody.deduplicated, false);
+  assert.equal(retryRes.jsonBody.dispatched, true);
+  assert.equal(criticAttempts, 2);
+
+  // 3. ProjectBlockedHandoff sets canonical humanDecisionPatch fields
+  const blockRes = await handleDurableWorkflowAction(
+    makeRequest(makeSignedBody({
+      roomId: 'room-3',
+      workOrderId: 'wo-3',
+      action: DURABLE_LIVE_ACTIONS.PROJECT_BLOCKED_HANDOFF,
+      idempotencyKey: 'k-block-hb',
+      payload: { detail: { blockedReason: 'deploy_proof_timeout' } },
+    })),
+    {
+      store,
+      env,
+      nowMs: NOW_MS,
+      notifyVerificationEscalation: async () => {},
+    },
+  );
+  assert.equal(blockRes.status, 200);
+  assert.equal(store.getCurrent().verificationStatus, 'escalated');
+  assert.equal(store.getCurrent().escalationTier, 'needs_human_decision');
+
+  // 4. EmitFollowupWake supplies dispatch, authorizeRunner, and buildRunnerContext callbacks
+  let wakeArgs = null;
+  const wakeRes = await handleDurableWorkflowAction(
+    makeRequest(makeSignedBody({
+      roomId: 'room-3',
+      workOrderId: 'wo-3',
+      action: DURABLE_LIVE_ACTIONS.EMIT_FOLLOWUP_WAKE,
+      idempotencyKey: 'k-wake-cb',
+    })),
+    {
+      store,
+      env,
+      nowMs: NOW_MS,
+      markFollowupWakePending: async () => ({ triggered: true, workOrder: store.getCurrent() }),
+      wakeWorkOrderFollowup: async (args) => {
+        wakeArgs = args;
+      },
+    },
+  );
+  assert.equal(wakeRes.status, 200);
+  assert.equal(typeof wakeArgs.dispatch, 'function');
+  assert.equal(typeof wakeArgs.authorizeRunner, 'function');
+  assert.equal(typeof wakeArgs.buildRunnerContext, 'function');
+});

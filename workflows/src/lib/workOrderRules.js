@@ -11,6 +11,8 @@ export const DEFAULT_TIER1_SYNC_WINDOW_MS = 30 * 60 * 1000;
 export const DEFAULT_MAX_BRANCH_SYNC_ATTEMPTS = 1;
 export const DEFAULT_MERGE_RECONCILE_DELAYS_MS = Object.freeze([60 * 1000, 120 * 1000, 240 * 1000]);
 export const DEFAULT_MERGE_RECONCILE_WINDOW_MS = 15 * 60 * 1000;
+export const DEFAULT_DEPLOY_PROOF_WINDOW_MS = 15 * 60 * 1000;
+export const DEFAULT_DEPLOY_PROOF_POLL_INTERVAL_MS = 60 * 1000;
 
 function positiveIntOr(value, fallback) {
   const parsed = Number(value);
@@ -45,6 +47,8 @@ export function normalizeWorkOrderInput(rawInput) {
     tier1SyncWindowMs: positiveIntOr(input.tier1SyncWindowMs, DEFAULT_TIER1_SYNC_WINDOW_MS),
     maxBranchSyncAttempts: positiveIntOr(input.maxBranchSyncAttempts, DEFAULT_MAX_BRANCH_SYNC_ATTEMPTS),
     mergeReconcileWindowMs: positiveIntOr(input.mergeReconcileWindowMs, DEFAULT_MERGE_RECONCILE_WINDOW_MS),
+    deployProofWindowMs: positiveIntOr(input.deployProofWindowMs, DEFAULT_DEPLOY_PROOF_WINDOW_MS),
+    deployProofPollIntervalMs: positiveIntOr(input.deployProofPollIntervalMs, DEFAULT_DEPLOY_PROOF_POLL_INTERVAL_MS),
     observedLegacyState: input.observedLegacyState || null,
   };
 }

@@ -1,16 +1,23 @@
 'use strict';
 
-const crypto = require('node:crypto');
 const { loadMembers, canMemberAccessAgentNode } = require('./auth');
+const { workOrderGeneration } = require('./dueWorkOrderSweep/classify');
 const { probeWorkOrderEvidence } = require('./dueWorkOrderSweep/evidenceProbe');
-const { buildWorkOrderInstanceId, stableStringify } = require('./durableWorkflowBridge');
+const {
+  DURABLE_ACTION_REPLAY_WINDOW_MS,
+  DURABLE_ACTION_SCHEMA_VERSION,
+  DURABLE_LIVE_ACTIONS,
+  computeDurableActionSignature,
+  verifySignedDurableAction,
+} = require('./durableWorkflowActionAuth');
 const { extractWorkOrderRepo } = require('./durableWorkOrderCutover');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
+const { humanDecisionPatch } = require('./humanBoundaryGate');
 const { SOURCE_REPO, createPostMergeDeployReader } = require('./postMergeDeployEvidence');
 const { dispatchTurnStartReliably } = require('./sessionTurnDispatch');
 const { getStore } = require('./store');
-const { normalizeSuperMasterPolicy } = require('./superMaster');
+const { buildSuperMasterSystemPrompt, normalizeSuperMasterPolicy } = require('./superMaster');
 const {
   authorizedMergeOwner,
   confirmedMergePatch,
@@ -26,118 +33,8 @@ const {
   wakeWorkOrderFollowup,
 } = require('./workOrderFollowup');
 
-const DURABLE_ACTION_SCHEMA_VERSION = 1;
-const DURABLE_ACTION_REPLAY_WINDOW_MS = 5 * 60 * 1000;
 const MAX_APPLIED_ACTION_KEYS = 64;
 const DEFAULT_GITHUB_READ_TIMEOUT_MS = 8500;
-
-const DURABLE_LIVE_ACTIONS = Object.freeze({
-  PROBE_EVIDENCE: 'ProbeEvidence',
-  CHECK_CI_STATUS: 'CheckCiStatus',
-  DISPATCH_CRITIC_TURN: 'DispatchCriticTurn',
-  DISPATCH_REWORK_TURN: 'DispatchReworkTurn',
-  DISPATCH_ZERO_LLM_MERGE: 'DispatchZeroLlmMerge',
-  READ_GITHUB_MERGE: 'ReadGitHubMerge',
-  VERIFY_DEPLOY_PROOF: 'VerifyDeployProof',
-  PROJECT_BLOCKED_HANDOFF: 'ProjectBlockedHandoff',
-  EMIT_FOLLOWUP_WAKE: 'EmitFollowupWake',
-});
-
-const ALLOWED_LIVE_ACTIONS = new Set(Object.values(DURABLE_LIVE_ACTIONS));
-
-function computeDurableActionSignature(unsignedBody, secret) {
-  const cleanSecret = String(secret || '').trim();
-  if (!cleanSecret) {
-    throw new Error('HUB_DURABLE_BRIDGE_SECRET is required to verify durable workflow actions.');
-  }
-  const canonical = stableStringify({
-    schemaVersion: unsignedBody.schemaVersion,
-    action: unsignedBody.action,
-    instanceId: unsignedBody.instanceId,
-    roomId: unsignedBody.roomId,
-    workOrderId: unsignedBody.workOrderId,
-    idempotencyKey: unsignedBody.idempotencyKey,
-    emittedAt: unsignedBody.emittedAt,
-    emittedAtMs: unsignedBody.emittedAtMs,
-    payload: unsignedBody.payload,
-  });
-  const hex = crypto.createHmac('sha256', cleanSecret).update(canonical, 'utf8').digest('hex');
-  return `sha256=${hex}`;
-}
-
-function readHeader(headers, name) {
-  if (!headers) return '';
-  if (typeof headers.get === 'function') return String(headers.get(name) || '').trim();
-  const lower = name.toLowerCase();
-  for (const [key, value] of Object.entries(headers)) {
-    if (String(key).toLowerCase() === lower) return String(value || '').trim();
-  }
-  return '';
-}
-
-function verifySignedDurableAction(body, {
-  secret,
-  nowMs = Date.now(),
-  maxSkewMs = DURABLE_ACTION_REPLAY_WINDOW_MS,
-  headers = null,
-} = {}) {
-  const cleanSecret = String(secret || '').trim();
-  if (!cleanSecret) {
-    return { valid: false, status: 503, code: 'BRIDGE_SECRET_UNCONFIGURED', reason: 'missing_secret' };
-  }
-  if (!body || typeof body !== 'object') {
-    return { valid: false, status: 400, code: 'INVALID_REQUEST', reason: 'invalid_body' };
-  }
-  if (body.schemaVersion !== DURABLE_ACTION_SCHEMA_VERSION) {
-    return { valid: false, status: 400, code: 'INVALID_REQUEST', reason: 'unsupported_schema_version' };
-  }
-  if (!ALLOWED_LIVE_ACTIONS.has(body.action)) {
-    return { valid: false, status: 400, code: 'INVALID_REQUEST', reason: 'unsupported_action' };
-  }
-  let expectedInstanceId;
-  try {
-    expectedInstanceId = buildWorkOrderInstanceId(body.roomId, body.workOrderId);
-  } catch {
-    return { valid: false, status: 400, code: 'INVALID_REQUEST', reason: 'invalid_identifiers' };
-  }
-  if (body.instanceId !== expectedInstanceId) {
-    return { valid: false, status: 400, code: 'INVALID_REQUEST', reason: 'instance_id_mismatch' };
-  }
-  if (!String(body.idempotencyKey || '').trim()) {
-    return { valid: false, status: 400, code: 'INVALID_REQUEST', reason: 'missing_idempotency_key' };
-  }
-
-  const emittedAtMs = Number(body.emittedAtMs);
-  if (!Number.isFinite(emittedAtMs)) {
-    return { valid: false, status: 401, code: 'INVALID_TIMESTAMP', reason: 'invalid_timestamp' };
-  }
-  if (Math.abs(Number(nowMs) - emittedAtMs) > Number(maxSkewMs)) {
-    return { valid: false, status: 401, code: 'REPLAY_WINDOW_EXCEEDED', reason: 'replay_window_exceeded' };
-  }
-
-  const headerTimestamp = readHeader(headers, 'x-hub-durable-timestamp');
-  if (headerTimestamp && Number(headerTimestamp) !== emittedAtMs) {
-    return { valid: false, status: 401, code: 'INVALID_TIMESTAMP', reason: 'header_timestamp_mismatch' };
-  }
-
-  const providedSig = String(body.signature || readHeader(headers, 'x-hub-durable-signature') || '');
-  if (!providedSig.startsWith('sha256=')) {
-    return { valid: false, status: 401, code: 'INVALID_SIGNATURE', reason: 'invalid_signature_format' };
-  }
-  const headerSig = readHeader(headers, 'x-hub-durable-signature');
-  if (headerSig && body.signature && headerSig !== body.signature) {
-    return { valid: false, status: 401, code: 'INVALID_SIGNATURE', reason: 'header_signature_mismatch' };
-  }
-
-  const expectedSig = computeDurableActionSignature(body, cleanSecret);
-  const providedBuf = Buffer.from(providedSig, 'utf8');
-  const expectedBuf = Buffer.from(expectedSig, 'utf8');
-  if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
-    return { valid: false, status: 401, code: 'INVALID_SIGNATURE', reason: 'signature_mismatch' };
-  }
-
-  return { valid: true, status: 200, code: null, reason: null };
-}
 
 function hasAppliedActionKey(workOrder, idempotencyKey) {
   const keys = Array.isArray(workOrder?.durableAppliedActionKeys) ? workOrder.durableAppliedActionKeys : [];
@@ -171,6 +68,24 @@ async function claimActionIdempotency(store, roomId, workOrderId, idempotencyKey
   };
 }
 
+async function releaseActionIdempotency(store, roomId, workOrderId, idempotencyKey) {
+  if (typeof store?.mutateWorkOrder !== 'function') return;
+  try {
+    await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
+      const existing = Array.isArray(latest?.durableAppliedActionKeys) ? latest.durableAppliedActionKeys : [];
+      if (!existing.includes(idempotencyKey)) return { abort: true };
+      return { patch: { durableAppliedActionKeys: existing.filter((k) => k !== idempotencyKey) } };
+    });
+  } catch {
+    // Best-effort rollback so Durable retries can re-execute after transient errors.
+  }
+}
+
+function isHostOnlineAt(host, nowMs) {
+  const seen = Date.parse(host?.lastSeenAt || '');
+  return Number.isFinite(seen) && (nowMs - seen < HOST_ONLINE_TTL_MS);
+}
+
 function resolveMember(memberId, membersProvider) {
   const members = typeof membersProvider === 'function' ? membersProvider() : loadMembers();
   if (!Array.isArray(members) || members.length === 0) return null;
@@ -181,33 +96,32 @@ function resolveMember(memberId, membersProvider) {
   return members.find((item) => item.role === 'owner') || members[0] || null;
 }
 
-async function loadHostsForMember(store, member) {
+async function loadHostsForMember(store, member, nowMs = Date.now()) {
   const [hosts, nodes] = await Promise.all([
     typeof store.listHosts === 'function' ? store.listHosts() : [],
     typeof store.listAgentNodes === 'function' ? store.listAgentNodes() : [],
   ]);
-  const nodeMap = new Map((Array.isArray(nodes) ? nodes : []).map((n) => [n.hostId, n]));
-  return (Array.isArray(hosts) ? hosts : []).filter((host) => (
-    !member || canMemberAccessAgentNode(member, host.hostId, nodeMap.get(host.hostId) || null)
-  ));
+  const nodeMap = new Map((Array.isArray(nodes) ? nodes : []).map((n) => [n.agentId || n.hostId, n]));
+  return (Array.isArray(hosts) ? hosts : [])
+    .filter((host) => !member || canMemberAccessAgentNode(member, host.hostId, nodeMap.get(host.hostId) || null))
+    .map((host) => ({
+      ...host,
+      online: host.online !== false && isHostOnlineAt(host, nowMs),
+    }));
 }
 
-async function runProbeEvidence({ store, roomId, workOrderId, workOrder, nowMs, deps }) {
+async function runProbeEvidence({ store, roomId, workOrder, nowMs, deps }) {
   const probeFn = deps.probeWorkOrderEvidence || probeWorkOrderEvidence;
   const room = typeof store.getSession === 'function' ? await store.getSession(roomId) : null;
   const hosts = typeof store.listHosts === 'function' ? await store.listHosts() : [];
   const hostMap = new Map((Array.isArray(hosts) ? hosts : []).map((h) => [h.hostId, h]));
-  const isHostOnline = (host) => {
-    const seen = Date.parse(host?.lastSeenAt || '');
-    return Number.isFinite(seen) && (nowMs - seen < HOST_ONLINE_TTL_MS);
-  };
   const probe = await probeFn({
     store,
     room,
     order: workOrder,
-    generation: `${Number(workOrder.batchAttempt || 1)}:${Array.isArray(workOrder.appends) ? workOrder.appends.length : 0}`,
+    generation: workOrderGeneration(workOrder),
     hostMap,
-    isHostOnline,
+    isHostOnline: (host) => isHostOnlineAt(host, nowMs),
     nowMs,
   });
 
@@ -281,7 +195,7 @@ async function runCheckCiStatus({ store, workOrder, payload, nowMs, deps }) {
   };
 }
 
-async function runDispatchCriticTurn({ store, roomId, workOrderId, workOrder, idempotencyKey, nowIso, deps }) {
+async function runDispatchCriticTurn({ store, roomId, workOrderId, workOrder, idempotencyKey, nowMs, nowIso, deps }) {
   const claim = await claimActionIdempotency(store, roomId, workOrderId, idempotencyKey, nowIso, {
     durableState: 'CriticReview',
   });
@@ -294,39 +208,52 @@ async function runDispatchCriticTurn({ store, roomId, workOrderId, workOrder, id
     };
   }
 
-  const targetOrder = claim.workOrder || workOrder;
-  const smSessionId = targetOrder.dispatchedBySuperMasterSessionId || roomId;
-  const smSession = typeof store.getSession === 'function' ? await store.getSession(smSessionId) : null;
-  const member = resolveMember(smSession?.memberId || targetOrder.createdByMemberId, deps.loadMembers);
-  const hosts = await loadHostsForMember(store, member);
-  const policy = normalizeSuperMasterPolicy(smSession?.superMasterPolicy || {});
+  try {
+    const targetOrder = claim.workOrder || workOrder;
+    const smSessionId = targetOrder.dispatchedBySuperMasterSessionId || roomId;
+    const smSession = typeof store.getSession === 'function' ? await store.getSession(smSessionId) : null;
+    const member = resolveMember(smSession?.memberId || targetOrder.createdByMemberId, deps.loadMembers);
+    if (!member) {
+      await releaseActionIdempotency(store, roomId, workOrderId, idempotencyKey);
+      return {
+        ok: true,
+        action: DURABLE_LIVE_ACTIONS.DISPATCH_CRITIC_TURN,
+        deduplicated: false,
+        sideEffectExecuted: false,
+        dispatched: false,
+        reason: 'member_not_found',
+      };
+    }
+    const hosts = await loadHostsForMember(store, member, nowMs);
+    const policy = normalizeSuperMasterPolicy(smSession?.superMasterPolicy || {});
+    const startVerification = deps.startIsolatedVerification || startIsolatedVerification;
+    const dispatchFn = deps.dispatchTurnStart || ((s, h, envlp, opts) => dispatchTurnStartReliably(
+      s, h, envlp, { ...opts, requireDurability: true },
+    ));
+    const result = await startVerification({
+      store,
+      roomId,
+      workOrder: targetOrder,
+      smSession,
+      policy,
+      hosts,
+      member,
+      dispatch: dispatchFn,
+      send: deps.sendToGroup || sendToGroup,
+    });
 
-  const startVerification = deps.startIsolatedVerification || startIsolatedVerification;
-  const dispatchFn = deps.dispatchTurnStart || ((s, h, envlp, opts) => dispatchTurnStartReliably(
-    s, h, envlp, { ...opts, requireDurability: true },
-  ));
-  const sendFn = deps.sendToGroup || sendToGroup;
-
-  const result = await startVerification({
-    store,
-    roomId,
-    workOrder: targetOrder,
-    smSession,
-    policy,
-    hosts,
-    member,
-    dispatch: dispatchFn,
-    send: sendFn,
-  });
-
-  return {
-    ok: true,
-    action: DURABLE_LIVE_ACTIONS.DISPATCH_CRITIC_TURN,
-    deduplicated: false,
-    sideEffectExecuted: true,
-    dispatched: Boolean(result?.started || result?.ok || result?.verificationRunId),
-    verificationRunId: result?.verificationRunId || result?.workOrder?.verificationRunId || null,
-  };
+    return {
+      ok: true,
+      action: DURABLE_LIVE_ACTIONS.DISPATCH_CRITIC_TURN,
+      deduplicated: false,
+      sideEffectExecuted: true,
+      dispatched: Boolean(result?.started || result?.ok || result?.verificationRunId),
+      verificationRunId: result?.verificationRunId || result?.workOrder?.verificationRunId || null,
+    };
+  } catch (err) {
+    await releaseActionIdempotency(store, roomId, workOrderId, idempotencyKey);
+    throw err;
+  }
 }
 
 async function runDispatchReworkTurn({ store, roomId, workOrderId, workOrder, idempotencyKey, payload, nowIso, deps }) {
@@ -345,40 +272,47 @@ async function runDispatchReworkTurn({ store, roomId, workOrderId, workOrder, id
     };
   }
 
-  const targetOrder = claim.workOrder || workOrder;
-  const returnRework = deps.returnVerifierRework || (() => {
-    try {
-      return require('../functions/workOrders').returnVerifierRework;
-    } catch {
-      return null;
+  try {
+    const targetOrder = claim.workOrder || workOrder;
+    const returnRework = deps.returnVerifierRework || (() => {
+      try {
+        return require('../functions/workOrders').returnVerifierRework;
+      } catch {
+        return null;
+      }
+    })();
+
+    let dispatched = false;
+    if (typeof returnRework === 'function' && targetOrder.verificationReworkPending) {
+      const smSessionId = targetOrder.dispatchedBySuperMasterSessionId || roomId;
+      const smSession = typeof store.getSession === 'function' ? await store.getSession(smSessionId) : null;
+      const member = resolveMember(smSession?.memberId || targetOrder.createdByMemberId, deps.loadMembers);
+      if (member) {
+        await returnRework(store, targetOrder, {
+          ok: true,
+          actorType: 'host',
+          member,
+          hostId: smSession?.hostId || '',
+          delegatedBySuperMaster: true,
+          dispatchSource: 'durable_live_rework',
+          requestedByHostId: smSession?.hostId || '',
+        });
+        dispatched = true;
+      }
     }
-  })();
 
-  let dispatched = false;
-  if (typeof returnRework === 'function' && targetOrder.verificationReworkPending) {
-    const smSessionId = targetOrder.dispatchedBySuperMasterSessionId || roomId;
-    const smSession = typeof store.getSession === 'function' ? await store.getSession(smSessionId) : null;
-    const member = resolveMember(smSession?.memberId || targetOrder.createdByMemberId, deps.loadMembers);
-    await returnRework(store, targetOrder, {
+    return {
       ok: true,
-      actorType: 'host',
-      member,
-      hostId: smSession?.hostId || '',
-      delegatedBySuperMaster: true,
-      dispatchSource: 'durable_live_rework',
-      requestedByHostId: smSession?.hostId || '',
-    });
-    dispatched = true;
+      action: DURABLE_LIVE_ACTIONS.DISPATCH_REWORK_TURN,
+      deduplicated: false,
+      sideEffectExecuted: true,
+      dispatched,
+      reworkAttempt,
+    };
+  } catch (err) {
+    await releaseActionIdempotency(store, roomId, workOrderId, idempotencyKey);
+    throw err;
   }
-
-  return {
-    ok: true,
-    action: DURABLE_LIVE_ACTIONS.DISPATCH_REWORK_TURN,
-    deduplicated: false,
-    sideEffectExecuted: true,
-    dispatched,
-    reworkAttempt,
-  };
 }
 
 async function runDispatchZeroLlmMerge({ store, roomId, workOrderId, workOrder, idempotencyKey, nowMs, nowIso, deps }) {
@@ -394,29 +328,43 @@ async function runDispatchZeroLlmMerge({ store, roomId, workOrderId, workOrder, 
     };
   }
 
-  const targetOrder = claim.workOrder || workOrder;
-  const ownerFn = deps.authorizedMergeOwner || authorizedMergeOwner;
-  const parent = await ownerFn(store, targetOrder);
-  const member = resolveMember(parent?.memberId || targetOrder.createdByMemberId, deps.loadMembers);
-  const mergeFn = deps.dispatchHostPrMerge || dispatchHostPrMerge;
-  const sendUserFn = deps.sendToUser || sendToUser;
+  try {
+    const targetOrder = claim.workOrder || workOrder;
+    const ownerFn = deps.authorizedMergeOwner || authorizedMergeOwner;
+    const parent = await ownerFn(store, targetOrder);
+    const member = resolveMember(parent?.memberId || targetOrder.createdByMemberId, deps.loadMembers);
+    if (!member) {
+      await releaseActionIdempotency(store, roomId, workOrderId, idempotencyKey);
+      return {
+        ok: true,
+        action: DURABLE_LIVE_ACTIONS.DISPATCH_ZERO_LLM_MERGE,
+        deduplicated: false,
+        sideEffectExecuted: false,
+        dispatched: false,
+        reason: 'member_not_found',
+      };
+    }
+    const mergeFn = deps.dispatchHostPrMerge || dispatchHostPrMerge;
+    const result = await mergeFn({
+      store,
+      workOrder: targetOrder,
+      member,
+      sendToUser: deps.sendToUser || sendToUser,
+      nowMs,
+    });
 
-  const result = await mergeFn({
-    store,
-    workOrder: targetOrder,
-    member,
-    sendToUser: sendUserFn,
-    nowMs,
-  });
-
-  return {
-    ok: true,
-    action: DURABLE_LIVE_ACTIONS.DISPATCH_ZERO_LLM_MERGE,
-    deduplicated: false,
-    sideEffectExecuted: true,
-    dispatched: Boolean(result?.dispatched || result?.ok || result?.workOrder?.mergeState?.status === 'merging'),
-    mergeStatus: result?.workOrder?.mergeState?.status || null,
-  };
+    return {
+      ok: true,
+      action: DURABLE_LIVE_ACTIONS.DISPATCH_ZERO_LLM_MERGE,
+      deduplicated: false,
+      sideEffectExecuted: true,
+      dispatched: Boolean(result?.dispatched || result?.ok || result?.workOrder?.mergeState?.status === 'merging'),
+      mergeStatus: result?.workOrder?.mergeState?.status || null,
+    };
+  } catch (err) {
+    await releaseActionIdempotency(store, roomId, workOrderId, idempotencyKey);
+    throw err;
+  }
 }
 
 async function runReadGitHubMerge({ store, roomId, workOrderId, workOrder, payload, nowMs, nowIso, deps }) {
@@ -532,9 +480,13 @@ async function runVerifyDeployProof({ workOrder, payload, env, nowMs, deps }) {
 async function runProjectBlockedHandoff({ store, roomId, workOrderId, workOrder, idempotencyKey, payload, nowIso, deps }) {
   const blockedReason = String(payload?.detail?.blockedReason || 'durable_blocked_handoff').trim();
   const claim = await claimActionIdempotency(store, roomId, workOrderId, idempotencyKey, nowIso, {
+    ...humanDecisionPatch({
+      blockerCategory: 'durable_blocked_handoff',
+      reason: blockedReason,
+      source: 'durable_v1',
+    }),
     durableState: 'BlockedHandoff',
     durableBlockedReason: blockedReason,
-    verificationAlertPending: true,
   });
   if (claim.deduplicated) {
     return {
@@ -546,19 +498,28 @@ async function runProjectBlockedHandoff({ store, roomId, workOrderId, workOrder,
     };
   }
 
-  const notifyFn = deps.notifyVerificationEscalation || notifyVerificationEscalation;
-  const sendFn = deps.sendToGroup || sendToGroup;
-  if (typeof notifyFn === 'function') {
-    await notifyFn(store, claim.workOrder || workOrder, sendFn);
-  }
+  try {
+    const notifyFn = deps.notifyVerificationEscalation || notifyVerificationEscalation;
+    const sendFn = deps.sendToGroup || sendToGroup;
+    let notified = false;
+    if (typeof notifyFn === 'function') {
+      await notifyFn(store, claim.workOrder || workOrder, sendFn);
+      const after = typeof store.getWorkOrder === 'function' ? await store.getWorkOrder(roomId, workOrderId) : null;
+      notified = after ? after.verificationAlertPending === false : true;
+    }
 
-  return {
-    ok: true,
-    action: DURABLE_LIVE_ACTIONS.PROJECT_BLOCKED_HANDOFF,
-    deduplicated: false,
-    sideEffectExecuted: true,
-    blockedReason,
-  };
+    return {
+      ok: true,
+      action: DURABLE_LIVE_ACTIONS.PROJECT_BLOCKED_HANDOFF,
+      deduplicated: false,
+      sideEffectExecuted: true,
+      notified,
+      blockedReason,
+    };
+  } catch (err) {
+    await releaseActionIdempotency(store, roomId, workOrderId, idempotencyKey);
+    throw err;
+  }
 }
 
 async function runEmitFollowupWake({ store, roomId, workOrderId, workOrder, idempotencyKey, payload, nowMs, nowIso, deps }) {
@@ -576,32 +537,53 @@ async function runEmitFollowupWake({ store, roomId, workOrderId, workOrder, idem
     };
   }
 
-  const targetOrder = claim.workOrder || workOrder;
-  let wakeupTriggered = false;
-  if (targetOrder?.followupHook?.status === FOLLOWUP_STATUSES.REGISTERED) {
-    const markFn = deps.markFollowupWakePending || markFollowupWakePending;
-    const wakeFn = deps.wakeWorkOrderFollowup || wakeWorkOrderFollowup;
-    const marked = await markFn(store, roomId, workOrderId, { terminalOnly: false, nowMs });
-    if (marked?.triggered && typeof wakeFn === 'function') {
-      await wakeFn({
-        store,
-        order: marked.workOrder || targetOrder,
-        nowMs,
-        sendToGroup: deps.sendToGroup || sendToGroup,
-        sendToUser: deps.sendToUser || sendToUser,
-      });
-      wakeupTriggered = true;
+  try {
+    const targetOrder = claim.workOrder || workOrder;
+    let wakeupTriggered = false;
+    if (targetOrder?.followupHook?.status === FOLLOWUP_STATUSES.REGISTERED) {
+      const markFn = deps.markFollowupWakePending || markFollowupWakePending;
+      const wakeFn = deps.wakeWorkOrderFollowup || wakeWorkOrderFollowup;
+      const marked = await markFn(store, roomId, workOrderId, { terminalOnly: false, nowMs });
+      if (marked?.triggered && typeof wakeFn === 'function') {
+        const authorizeRunner = deps.authorizeRunner || (async (session) => {
+          const member = resolveMember(session?.memberId, deps.loadMembers);
+          if (!member || !session?.hostId) return false;
+          const hosts = await loadHostsForMember(store, member, nowMs);
+          return hosts.some((h) => h.hostId === session.hostId && h.online);
+        });
+        const buildRunnerContext = deps.buildRunnerContext || (async (session) => {
+          const member = resolveMember(session?.memberId, deps.loadMembers);
+          const host = member && session?.hostId && typeof store.getHost === 'function'
+            ? await store.getHost(session.hostId)
+            : null;
+          if (!member || !host) return null;
+          const policy = normalizeSuperMasterPolicy(session?.superMasterPolicy || {});
+          return { session, host, member, policy, systemPrompt: buildSuperMasterSystemPrompt(policy) };
+        });
+        await wakeFn({
+          store,
+          order: marked.workOrder || targetOrder,
+          nowMs,
+          dispatch: deps.dispatchTurnStart || dispatchTurnStartReliably,
+          authorizeRunner,
+          buildRunnerContext,
+        });
+        wakeupTriggered = true;
+      }
     }
-  }
 
-  return {
-    ok: true,
-    action: DURABLE_LIVE_ACTIONS.EMIT_FOLLOWUP_WAKE,
-    deduplicated: false,
-    sideEffectExecuted: true,
-    wakeupTriggered,
-    urgent: Boolean(payload?.detail?.urgent),
-  };
+    return {
+      ok: true,
+      action: DURABLE_LIVE_ACTIONS.EMIT_FOLLOWUP_WAKE,
+      deduplicated: false,
+      sideEffectExecuted: true,
+      wakeupTriggered,
+      urgent: Boolean(payload?.detail?.urgent),
+    };
+  } catch (err) {
+    await releaseActionIdempotency(store, roomId, workOrderId, idempotencyKey);
+    throw err;
+  }
 }
 
 async function executeDurableWorkflowAction(body, deps = {}) {
