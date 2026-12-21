@@ -804,10 +804,10 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
           map.set(agentId, entry);
         }
         if (callId) {
-          const ids = entry.toolIds ??= new Set();
+          const ids = entry.toolIds ??= new Map();
           if (ids.has(callId)) return;
-          if (ids.size >= MAX_ACTIVE_TOOLS) ids.delete(ids.values().next().value);
-          ids.add(callId);
+          if (ids.size >= MAX_ACTIVE_TOOLS) ids.delete(ids.keys().next().value);
+          ids.set(callId, rawName);
         }
         entry.steps += 1;
         onSubagentEvent?.({
@@ -828,7 +828,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
         }
       }
     } else if (etype === 'tool.execution_complete' && callId) {
-      const subToolName = sanitizeRelayText(String(data.toolName || data.name || ''), 80);
+      const subToolName = sanitizeRelayText(String(data.toolName || data.name || (rawEntry && typeof rawEntry === 'object' ? rawEntry.toolIds?.get(callId) : '') || ''), 80);
       onSubagentEvent?.({ type: 'tool_finish', subId: agentId, callId, ...(subToolName ? { toolName: subToolName } : {}), ...fingerprintCopilotOutcome(data, subToolName) });
     } else if (etype === 'assistant.intent') {
       const intent = sanitizeRelayText(data.intent || data.text || '', 100);

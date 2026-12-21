@@ -27,8 +27,8 @@ const WRAPUP_INSTRUCTION = 'Stop calling exploratory or write tools. Return your
 const CHECKPOINT_WRAPUP_INSTRUCTION = 'Soft-brake checkpoint reached. Stop exploratory or rework tool calls. Preserve or commit verified incremental work if safe, then return a concise checkpoint summary with: (1) completed work, (2) the concrete blocker or non-converging failure, and (3) the minimum unblock condition or next step.';
 const VOLATILE_KEY = /^(?:(?:tool_?)?call_?id|request_?id|timestamp|traceparent|tracestate|trace_?id|span_?id)$/i;
 const CRITIC_SUBAGENT_RE = /(?:^|[^a-z])(?:critic|code[-_ ]?review(?:er)?|security[-_ ]?review(?:er)?)(?:[^a-z]|$)/i;
-const FILE_MUTATING_TOOL_RE = /^(?:edit|create|apply_patch|patch|write_file|create_file|delete_file|str_replace_editor|replace_string_in_file|multi_replace_string_in_file|insert_edit_into_file|edit_file|update_file)$/;
-const VERIFICATION_TOOL_RE = /^(?:powershell|bash|shell|sh|zsh|cmd|terminal|run_in_terminal|run_command|exec|execute|run_tests|test|build|lint)$/;
+const FILE_MUTATING_TOOL_RE = /^(?:edit|create|apply_patch|patch|write|write_file|create_file|delete_file|str_replace|str_replace_editor|replace_string_in_file|multi_replace_string_in_file|insert_edit_into_file|edit_file|update_file)$/;
+const VERIFICATION_TOOL_RE = /^(?:powershell|pwsh|bash|shell|sh|zsh|cmd|terminal|run_in_terminal|run_command|exec|execute|run_tests|test|build|lint)$/;
 const MILESTONE_TOOL_RE = /^(?:create_pull_request|create_issue|merge_pull_request|git_commit|git_push)$/;
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[a-zA-Z]/g;
 const FAILURE_LINE_RE = /\b(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|Error|FAIL|FAILED|ERR_[A-Z0-9_]+|error TS\d+|not ok \d+|expected|received|Traceback|Exception|panic:)\b/i;
@@ -123,36 +123,48 @@ function normalizeToolName(toolName) {
 function extractFailureCount(text, success) {
   if (text) {
     const patterns = [
-      /(?:^|\n)\s*(?:ℹ\s*)?fail\s+(\d+)\b/i,
-      /\b(\d+)\s+failed\b/i,
-      /\bFound\s+(\d+)\s+errors?\b/i,
-      /\b(\d+)\s+(?:test\s+)?failures?\b/i,
+      /(?:^|\n)\s*(?:ℹ\s*)?fail\s+(\d+)\b/gi,
+      /\b(\d+)\s+failed\b/gi,
+      /\bFound\s+(\d+)\s+errors?\b/gi,
+      /\b(\d+)\s+(?:test\s+)?failures?\b/gi,
     ];
-    for (const re of patterns) {
-      const match = text.match(re);
-      if (match) {
-        const count = Number(match[1]);
-        if (Number.isSafeInteger(count) && count >= 0) {
-          if (success === true && count > 0) continue;
-          return count;
+    if (success === true) {
+      let sawZero = false;
+      for (const re of patterns) {
+        for (const match of text.matchAll(re)) {
+          const count = Number(match[1]);
+          if (!Number.isSafeInteger(count)) continue;
+          if (count > 0) return undefined;
+          if (count === 0) sawZero = true;
         }
       }
-    }
-    if (success === false) {
-      const errMatch = text.match(/\b(\d+)\s+errors?\b/i);
-      if (errMatch) {
-        const count = Number(errMatch[1]);
-        if (Number.isSafeInteger(count) && count > 0) return count;
+      for (const match of text.matchAll(/\b(\d+)\s+errors?\b/gi)) {
+        const count = Number(match[1]);
+        if (Number.isSafeInteger(count) && count > 0) return undefined;
+        if (count === 0) sawZero = true;
       }
-      const tapFails = text.match(/^not ok \d+/gm);
-      if (tapFails && tapFails.length > 0) return tapFails.length;
-      const tsErrors = text.match(/\berror\s+TS\d+:/g);
-      if (tsErrors && tsErrors.length > 0) return tsErrors.length;
-      return 1;
+      if (sawZero || TEST_PASS_RE.test(text)) return 0;
+      return undefined;
     }
-    if (success === true && (/\b0\s+errors?\b/i.test(text) || TEST_PASS_RE.test(text))) {
-      return 0;
+    for (const re of patterns) {
+      let total = 0;
+      for (const match of text.matchAll(re)) {
+        const count = Number(match[1]);
+        if (Number.isSafeInteger(count) && count > 0) total += count;
+      }
+      if (total > 0) return total;
     }
+    let errTotal = 0;
+    for (const match of text.matchAll(/\b(\d+)\s+errors?\b/gi)) {
+      const count = Number(match[1]);
+      if (Number.isSafeInteger(count) && count > 0) errTotal += count;
+    }
+    if (errTotal > 0) return errTotal;
+    const tapFails = text.match(/^not ok \d+/gm);
+    if (tapFails && tapFails.length > 0) return tapFails.length;
+    const tsErrors = text.match(/\berror\s+TS\d+:/g);
+    if (tsErrors && tsErrors.length > 0) return tsErrors.length;
+    return 1;
   }
   return success === false ? 1 : undefined;
 }
@@ -191,14 +203,15 @@ export function extractRunawayProgressSignal({ toolName, success, result, error 
     } else if (VERIFICATION_TOOL_RE.test(normalizedTool)) {
       if (GIT_COMMIT_OUT_RE.test(text) || GITHUB_ITEM_URL_RE.test(text) || GIT_PUSH_OUT_RE.test(text)) {
         signal.progressKind = 'git_commit_or_pr';
-      } else if (TEST_PASS_RE.test(text)) {
-        signal.progressKind = 'test_pass';
+      }
+      const fc = extractFailureCount(text, true);
+      if (fc === 0) {
+        signal.failureCount = 0;
+        if (!signal.progressKind && TEST_PASS_RE.test(text)) signal.progressKind = 'test_pass';
       }
     } else if (FILE_MUTATING_TOOL_RE.test(normalizedTool)) {
       signal.progressKind = 'file_change';
     }
-    const fc = extractFailureCount(text, true);
-    if (fc === 0) signal.failureCount = 0;
     return signal;
   }
 
@@ -588,7 +601,7 @@ export function createTurnRunawayGuard({
         const convAlert = evaluateProgressAndConvergence(scope, entry);
         if (convAlert) alert = convAlert;
       }
-      if (!wrapup && budgets.progressLeaseWindow > 0 && budgets.progressLeaseMaxZeroWindows > 0
+      if (!wrapup && scope.waiting.length === 0 && budgets.progressLeaseWindow > 0 && budgets.progressLeaseMaxZeroWindows > 0
         && scope.leaseCalls >= budgets.progressLeaseWindow) {
         const leaseAlert = closeLeaseWindow(scope);
         if (leaseAlert) alert = leaseAlert;

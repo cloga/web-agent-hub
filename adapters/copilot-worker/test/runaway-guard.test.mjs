@@ -594,3 +594,73 @@ test('runawayGuard: monotonic convergence detects non-converging rework loops an
   assert.equal(guard.getBreach()?.code, 'non_converging_rework_abort');
   assert.doesNotMatch(JSON.stringify(guard.snapshot()), /secret|private|\b[0-9a-f]{64}\b/);
 });
+
+test('runawayGuard: readonly reads with test-pass text do not renew lease or reset convergence; multi-suite fail counts aggregate', () => {
+  const alerts = [];
+  const guard = createTurnRunawayGuard({
+    env: {},
+    toolCallWarn: 0,
+    toolCallCap: 0,
+    progressLeaseWindow: 3,
+    progressLeaseMaxZeroWindows: 2,
+    convergenceWindowLimit: 3,
+    onWarn: (a) => alerts.push(a),
+  });
+
+  // Multi-suite output: earlier passing suite ("ℹ fail 0") before later failing suite ("ℹ fail 5 -> 3 -> 1") must converge.
+  const runMultiSuite = (id, text, success = false) => {
+    guard.observeRootToolStart('powershell', id, fingerprintRunawayArgs({ command: `verify ${id}` }));
+    guard.observeToolFinish({
+      callId: id,
+      toolName: 'powershell',
+      ...fingerprintRunawayOutcome(success, text, success ? undefined : text, { toolName: 'powershell' }),
+    });
+  };
+  runMultiSuite('m1', 'ℹ pass 10\nℹ fail 0\nAssertionError: broken\nℹ fail 5');
+  runMultiSuite('m2', 'ℹ pass 10\nℹ fail 0\nAssertionError: broken\nℹ fail 3');
+  runMultiSuite('m3', 'ℹ pass 10\nℹ fail 0\nAssertionError: broken\nℹ fail 1');
+  assert.equal(alerts.length, 0);
+  assert.equal(guard.snapshot().stats.leaseRenewals, 2);
+
+  // Wrapper exiting 0 with positive failure count must NOT emit test_pass or failureCount: 0.
+  const falseGreen = fingerprintRunawayOutcome(true, 'ℹ pass 18\nℹ fail 2', undefined, { toolName: 'powershell' });
+  assert.equal(falseGreen.progressKind, undefined);
+  assert.equal(falseGreen.failureCount, undefined);
+
+  // Read-only view/grep returning "0 failed / 12 passed" must neither renew lease nor reset active convergence streak.
+  const viewResult = fingerprintRunawayOutcome(true, '0 failed, 12 passed, 0 errors', undefined, { toolName: 'view' });
+  assert.equal(viewResult.progressKind, undefined);
+  assert.equal(viewResult.failureCount, undefined);
+
+  // Interleave failing test -> view ("0 failed") -> same failing test -> view -> same failing test => must trip convergence!
+  for (let i = 1; i <= 3; i += 1) {
+    runMultiSuite(`loop-${i}`, 'ℹ pass 10\nℹ fail 0\nTypeError: stuck\n2 failed');
+    if (i < 3) {
+      const vid = `view-${i}`;
+      guard.observeRootToolStart('view', vid, fingerprintRunawayArgs({ path: `test-${i}.mjs` }));
+      guard.observeToolFinish({
+        callId: vid,
+        toolName: 'view',
+        ...fingerprintRunawayOutcome(true, '0 failed, all tests passed', undefined, { toolName: 'view' }),
+      });
+    }
+  }
+  assert.ok(alerts.some((a) => a.code === 'non_converging_rework_nudge'));
+  assert.ok(alerts.some((a) => a.code === 'non_converging_rework_wrapup'));
+});
+
+test('processCopilotJsonlEvent: preserves subagent toolName when tool.execution_complete omits it', () => {
+  const state = { fullText: '', streamedMsgIds: new Set(), errors: [] };
+  const subEvents = [];
+  const emit = (ev) => processCopilotJsonlEvent(ev, state, {
+    onDelta: () => {},
+    onTool: () => {},
+    onSubagentEvent: (event) => subEvents.push(event),
+  });
+  emit({ type: 'subagent.started', data: { agentId: 'sub-edit', agentDisplayName: 'worker' } });
+  emit({ type: 'tool.execution_start', agentId: 'sub-edit', data: { toolCallId: 'e1', toolName: 'edit', arguments: { path: 'a.mjs' } } });
+  emit({ type: 'tool.execution_complete', agentId: 'sub-edit', data: { toolCallId: 'e1', success: true, result: { content: 'ok' } } });
+  const finish = subEvents.find((e) => e.type === 'tool_finish');
+  assert.equal(finish?.toolName, 'edit');
+  assert.equal(finish?.progressKind, 'file_change');
+});
