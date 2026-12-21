@@ -759,3 +759,92 @@ test('workOrderIngress ignores redelivered WorkOrderCreated when instance is alr
   assert.equal(res.runtimeStatus, 'Completed');
   assert.equal(startCalls, 0);
 });
+
+test('workOrderIngress terminates running instance on StopOrSupersede fallback_legacy and handles already_terminal/not_found', async () => {
+  const secret = 'ingress-terminate-secret-v1';
+  const nowMs = Date.parse('2026-12-21T09:20:00.000Z');
+  const envelope = apiBridge.createSignedEventEnvelope({
+    eventType: DURABLE_EVENT_TYPES.STOP_OR_SUPERSEDE,
+    roomId: 'room-rb',
+    workOrderId: 'wo-rb',
+    mode: 'off',
+    secret,
+    nowMs,
+    payload: {
+      action: 'fallback_legacy',
+      terminate: true,
+      reason: 'operator_fallback',
+      stoppedAt: '2026-12-21T09:20:00.000Z',
+    },
+  });
+
+  const terminated = [];
+  const makeHandler = (runtimeStatus) => createWorkOrderIngressHandler(
+    {
+      getClient: () => ({
+        async getStatus() {
+          return runtimeStatus ? { runtimeStatus } : null;
+        },
+        async terminate(instanceId, reason) {
+          terminated.push({ instanceId, reason });
+        },
+        async raiseEvent() {
+          throw new Error('raiseEvent should not be called when terminate is handled');
+        },
+      }),
+    },
+    { env: { HUB_DURABLE_BRIDGE_SECRET: secret }, nowProvider: () => nowMs },
+  );
+
+  const runningRes = await makeHandler('Running')(envelope, {});
+  assert.equal(runningRes.accepted, true);
+  assert.equal(runningRes.action, 'terminated');
+  assert.equal(terminated.length, 1);
+  assert.deepEqual(terminated[0], { instanceId: 'wo:room-rb:wo-rb', reason: 'operator_fallback' });
+
+  const doneRes = await makeHandler('Completed')(envelope, {});
+  assert.equal(doneRes.accepted, true);
+  assert.equal(doneRes.action, 'already_terminal');
+  assert.equal(terminated.length, 1);
+
+  const missingRes = await makeHandler(null)(envelope, {});
+  assert.equal(missingRes.accepted, true);
+  assert.equal(missingRes.action, 'not_found');
+  assert.equal(terminated.length, 1);
+});
+
+test('workOrderIngress propagates canary orchestrationEngine and shadowMode=false on WorkOrderCreated', async () => {
+  const secret = 'ingress-canary-secret-v1';
+  const nowMs = Date.parse('2026-12-21T09:30:00.000Z');
+  const envelope = apiBridge.createSignedEventEnvelope({
+    eventType: DURABLE_EVENT_TYPES.WORK_ORDER_CREATED,
+    roomId: 'room-canary',
+    workOrderId: 'wo-canary',
+    mode: 'canary',
+    secret,
+    nowMs,
+    payload: {
+      generationKey: '1:0',
+      repo: 'cloga/web-agent-hub',
+      orchestrationEngine: 'durable_v1',
+    },
+  });
+
+  const started = [];
+  const handler = createWorkOrderIngressHandler(
+    {
+      getClient: () => ({
+        async getStatus() { return null; },
+        async startNew(name, options) { started.push({ name, options }); },
+      }),
+    },
+    { env: { HUB_DURABLE_BRIDGE_SECRET: secret }, nowProvider: () => nowMs },
+  );
+
+  const res = await handler(envelope, {});
+  assert.equal(res.accepted, true);
+  assert.equal(res.action, 'started');
+  assert.equal(started.length, 1);
+  assert.equal(started[0].options.input.orchestrationEngine, 'durable_v1');
+  assert.equal(started[0].options.input.shadowMode, false);
+});

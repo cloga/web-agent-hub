@@ -1030,7 +1030,7 @@ function createRoomBatchReconciler({
       }
     };
     async function reconcileOrder(room, wo, { appendOnly = false } = {}) {
-      if (wo.stoppedAt || wo.verificationStatus === 'stopped') return;
+      if (wo.stoppedAt || wo.verificationStatus === 'stopped' || (wo.orchestrationEngine === 'durable_v1' && wo.durableShadowMode !== true)) return;
       if (isRetiredWorkOrder(wo)) {
         await runFollowupReconcile(wo);
         return;

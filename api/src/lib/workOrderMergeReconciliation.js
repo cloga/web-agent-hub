@@ -1,6 +1,7 @@
 'use strict';
 
 const { isDeepStrictEqual } = require('node:util');
+const { isDurableManagedWorkOrder } = require('./durableWorkflowBridge');
 const { normalizeRepo } = require('./githubAuth');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
@@ -35,6 +36,7 @@ function exhausted(check, at) {
 }
 
 async function reconcileTier1Sync({ store, order, nowMs, send, hosts }) {
+  if (isDurableManagedWorkOrder(order)) return order;
   const { mergeState: merge } = order;
   if (!hasPendingMergeReceipt(order)) return order;
   if (merge.status === 'waiting_sync_ci') {
@@ -66,6 +68,7 @@ async function reconcileTier1Sync({ store, order, nowMs, send, hosts }) {
 }
 
 async function reconcileMergeReceipt({ store, order, nowMs, send, hosts = [] }) {
+  if (isDurableManagedWorkOrder(order)) return order;
   if (['waiting_sync_ci', 'sync_ready'].includes(order.mergeState?.status)) {
     return reconcileTier1Sync({ store, order, nowMs, send, hosts });
   }
@@ -122,6 +125,7 @@ async function reconcileMergeReceipt({ store, order, nowMs, send, hosts = [] }) 
 }
 
 function runningMergeScope(order, nowMs) {
+  if (isDurableManagedWorkOrder(order)) return null;
   if (order.status !== 'running' || order.stoppedAt || order.supersededBy || order.humanResolvedAt || order.continuationReservation
     || order.verificationStatus === 'stopped' || hasPendingMergeReceipt(order)
     || order.configSnapshot?.executionMode === 'readonly'
@@ -233,6 +237,7 @@ async function observeRunningMerge(store, order, nowMs, readIssueLink) {
 }
 
 async function reconcileRunningMergedOrder({ store, order, reader, nowMs, send, openNumbers, ownsLease, readIssueLink }) {
+  if (isDurableManagedWorkOrder(order)) return null;
   const observed = await observeRunningMerge(store, order, nowMs, readIssueLink);
   if (!observed || openNumbers.has(observed.candidate.prNumber)) return null;
   const { candidate } = observed;
