@@ -120,5 +120,31 @@ test('Azure discovers the work-order routes once and sessions keeps its legacy e
 test('sessions.js stays at or below its post-extraction line count', () => {
   const source = readFileSync(require.resolve('../src/functions/sessions'), 'utf8');
   const lines = source.replace(/\r?\n$/, '').split(/\r?\n/).length;
-  assert.ok(lines <= 3650, `sessions.js has ${lines} lines; the ratchet is 3650`);
+  assert.ok(lines <= 2560, `sessions.js has ${lines} lines; the ratchet is 2560`);
+});
+
+test('extracted session CRUD and control handler modules stay under default cap and match sessions exports', () => {
+  const crud = require('../src/lib/sessionCrudHandlers');
+  const control = require('../src/lib/sessionControlHandlers');
+  const sessions = require('../src/functions/sessions');
+
+  assert.equal(typeof crud.computeRoomBusyMeta, 'function');
+  assert.equal(typeof crud.createSessionCrudHandlers, 'function');
+  for (const name of [
+    'handleStopSession',
+    'handleSuperMasterRollover',
+    'handleSuperMasterCompact',
+    'handleSuperMasterReset',
+    'handleDeleteSession',
+    'handleCreateShare',
+    'handleInitRoomRepo',
+  ]) {
+    assert.equal(typeof control[name], 'function', name);
+    assert.equal(sessions[name], control[name], name);
+  }
+
+  for (const mod of ['../src/lib/sessionCrudHandlers', '../src/lib/sessionControlHandlers']) {
+    const lines = readFileSync(require.resolve(mod), 'utf8').replace(/\r?\n$/, '').split(/\r?\n/).length;
+    assert.ok(lines <= 800, `${mod} has ${lines} lines; must stay <= 800`);
+  }
 });
