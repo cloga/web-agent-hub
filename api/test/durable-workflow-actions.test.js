@@ -319,10 +319,11 @@ test('contracts & error recovery: generation object, followup callbacks, host on
     roomId: 'room-3',
     workOrderId: 'wo-3',
     batchAttempt: 2,
-    createdByMemberId: 'member-1',
+    createdBy: { memberId: 'member-1' },
     nodes: { 'host-1': { turnId: 'turn-42', status: 'running' } },
     followupHook: { status: 'registered', precondition: { kind: 'terminal' } },
   });
+  store.getSession = async (sessionId) => ({ sessionId, memberId: 'member-1', hostId: 'host-1', superMasterPolicy: {} });
   store.listAgentNodes = async () => [{ agentId: 'host-1', allowedMembers: ['member-1'] }];
   const env = { HUB_DURABLE_BRIDGE_SECRET: SECRET };
 
@@ -430,4 +431,114 @@ test('contracts & error recovery: generation object, followup callbacks, host on
   assert.equal(typeof wakeArgs.dispatch, 'function');
   assert.equal(typeof wakeArgs.authorizeRunner, 'function');
   assert.equal(typeof wakeArgs.buildRunnerContext, 'function');
+
+  // 5. buildRunnerContext redacts member.passcode and emits canonical runnerSession + superMasterSystemPrompt
+  store.getHost = async (hostId) => ({ hostId, label: 'h1', secretField: 'internal' });
+  const runnerCtx = await wakeArgs.buildRunnerContext({ sessionId: 'sm-1', memberId: 'member-1', hostId: 'host-1' });
+  // Without loadMembers override above, test with explicit member containing passcode:
+  let redactionCtx = null;
+  const store2 = createMemoryStore({
+    roomId: 'room-4',
+    workOrderId: 'wo-4',
+    createdBy: { memberId: 'revoked-user' },
+    followupHook: { status: 'registered', precondition: { kind: 'terminal' } },
+  });
+  store2.getHost = async (hostId) => ({ hostId, label: 'h1' });
+
+  // 6. Unauthorized merge owner fails closed and never invokes dispatchHostPrMerge
+  let mergeCalled = false;
+  const unauthMerge = await handleDurableWorkflowAction(
+    makeRequest(makeSignedBody({
+      roomId: 'room-4',
+      workOrderId: 'wo-4',
+      action: DURABLE_LIVE_ACTIONS.DISPATCH_ZERO_LLM_MERGE,
+      idempotencyKey: 'k-unauth-merge',
+    })),
+    {
+      store: store2,
+      env,
+      nowMs: NOW_MS,
+      loadMembers: () => [{ memberId: 'owner-1', role: 'owner', passcode: 'super-secret' }],
+      authorizedMergeOwner: async () => null,
+      dispatchHostPrMerge: async () => {
+        mergeCalled = true;
+        return { dispatched: true };
+      },
+    },
+  );
+  assert.equal(unauthMerge.status, 200);
+  assert.equal(unauthMerge.jsonBody.dispatched, false);
+  assert.equal(unauthMerge.jsonBody.reason, 'merge_owner_unauthorized');
+  assert.equal(mergeCalled, false);
+
+  // 7. Unknown/revoked memberId fails closed (no owner escalation)
+  const revokedCritic = await handleDurableWorkflowAction(
+    makeRequest(makeSignedBody({
+      roomId: 'room-4',
+      workOrderId: 'wo-4',
+      action: DURABLE_LIVE_ACTIONS.DISPATCH_CRITIC_TURN,
+      idempotencyKey: 'k-revoked-critic',
+    })),
+    {
+      store: { ...store2, getSession: async () => ({ sessionId: 'sm-x', memberId: 'revoked-user' }) },
+      env,
+      nowMs: NOW_MS,
+      loadMembers: () => [{ memberId: 'owner-1', role: 'owner', passcode: 'super-secret' }],
+      startIsolatedVerification: async () => {
+        throw new Error('must not execute for revoked member');
+      },
+    },
+  );
+  assert.equal(revokedCritic.status, 200);
+  assert.equal(revokedCritic.jsonBody.dispatched, false);
+  assert.equal(revokedCritic.jsonBody.reason, 'member_not_found');
+
+  // 8. buildRunnerContext redaction check
+  await handleDurableWorkflowAction(
+    makeRequest(makeSignedBody({
+      roomId: 'room-4',
+      workOrderId: 'wo-4',
+      action: DURABLE_LIVE_ACTIONS.EMIT_FOLLOWUP_WAKE,
+      idempotencyKey: 'k-redact-ctx',
+    })),
+    {
+      store: store2,
+      env,
+      nowMs: NOW_MS,
+      loadMembers: () => [{ memberId: 'owner-1', displayName: 'Owner', role: 'owner', passcode: 'top-secret-pin' }],
+      markFollowupWakePending: async () => ({ triggered: true, workOrder: store2.getCurrent() }),
+      wakeWorkOrderFollowup: async ({ buildRunnerContext }) => {
+        redactionCtx = await buildRunnerContext({ sessionId: 'sm-owner', memberId: 'owner-1', hostId: 'host-1' });
+      },
+    },
+  );
+  assert.ok(redactionCtx);
+  assert.equal(redactionCtx.runnerSession.sessionId, 'sm-owner');
+  assert.equal(typeof redactionCtx.superMasterSystemPrompt, 'string');
+  assert.equal(redactionCtx.member.memberId, 'owner-1');
+  assert.equal(Object.hasOwn(redactionCtx.member, 'passcode'), false);
+  assert.equal(Object.hasOwn(redactionCtx, 'session'), false);
+  assert.equal(Object.hasOwn(redactionCtx, 'host'), false);
+  assert.equal(runnerCtx, null);
+
+  // 9. ReadGitHubMerge handles missing workOrder.mergeState without throwing TypeError
+  const noMergeStateRes = await handleDurableWorkflowAction(
+    makeRequest(makeSignedBody({
+      roomId: 'room-4',
+      workOrderId: 'wo-4',
+      action: DURABLE_LIVE_ACTIONS.READ_GITHUB_MERGE,
+      payload: { repo: 'cloga/web-agent-hub', prNumber: 670, headSha: 'a'.repeat(40), attempt: 1 },
+    })),
+    {
+      store: store2,
+      env,
+      nowMs: NOW_MS,
+      createGitHubIssueReader: () => ({
+        readMergeReceipt: async () => ({ mergeCommitSha: 'b'.repeat(40), mergedAt: new Date(NOW_MS).toISOString() }),
+      }),
+    },
+  );
+  assert.equal(noMergeStateRes.status, 200);
+  assert.equal(noMergeStateRes.jsonBody.merged, true);
+  assert.equal(noMergeStateRes.jsonBody.mergeCommitSha, 'b'.repeat(40));
 });

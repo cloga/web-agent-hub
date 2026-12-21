@@ -1,6 +1,6 @@
 'use strict';
 
-const { loadMembers, canMemberAccessAgentNode } = require('./auth');
+const { loadMembers, canMemberAccessAgentNode, toPublicMember } = require('./auth');
 const { workOrderGeneration } = require('./dueWorkOrderSweep/classify');
 const { probeWorkOrderEvidence } = require('./dueWorkOrderSweep/evidenceProbe');
 const {
@@ -14,6 +14,7 @@ const { extractWorkOrderRepo } = require('./durableWorkOrderCutover');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { humanDecisionPatch } = require('./humanBoundaryGate');
+const { canAccessLeadTriage } = require('./leadTriage');
 const { SOURCE_REPO, createPostMergeDeployReader } = require('./postMergeDeployEvidence');
 const { dispatchTurnStartReliably } = require('./sessionTurnDispatch');
 const { getStore } = require('./store');
@@ -87,13 +88,11 @@ function isHostOnlineAt(host, nowMs) {
 }
 
 function resolveMember(memberId, membersProvider) {
+  const cleanId = String(memberId || '').trim();
+  if (!cleanId) return null;
   const members = typeof membersProvider === 'function' ? membersProvider() : loadMembers();
   if (!Array.isArray(members) || members.length === 0) return null;
-  if (memberId) {
-    const exact = members.find((item) => item.memberId === memberId);
-    if (exact) return exact;
-  }
-  return members.find((item) => item.role === 'owner') || members[0] || null;
+  return members.find((item) => item.memberId === cleanId) || null;
 }
 
 async function loadHostsForMember(store, member, nowMs = Date.now()) {
@@ -212,7 +211,7 @@ async function runDispatchCriticTurn({ store, roomId, workOrderId, workOrder, id
     const targetOrder = claim.workOrder || workOrder;
     const smSessionId = targetOrder.dispatchedBySuperMasterSessionId || roomId;
     const smSession = typeof store.getSession === 'function' ? await store.getSession(smSessionId) : null;
-    const member = resolveMember(smSession?.memberId || targetOrder.createdByMemberId, deps.loadMembers);
+    const member = resolveMember(smSession?.memberId || targetOrder.createdBy?.memberId, deps.loadMembers);
     if (!member) {
       await releaseActionIdempotency(store, roomId, workOrderId, idempotencyKey);
       return {
@@ -286,7 +285,7 @@ async function runDispatchReworkTurn({ store, roomId, workOrderId, workOrder, id
     if (typeof returnRework === 'function' && targetOrder.verificationReworkPending) {
       const smSessionId = targetOrder.dispatchedBySuperMasterSessionId || roomId;
       const smSession = typeof store.getSession === 'function' ? await store.getSession(smSessionId) : null;
-      const member = resolveMember(smSession?.memberId || targetOrder.createdByMemberId, deps.loadMembers);
+      const member = resolveMember(smSession?.memberId || targetOrder.createdBy?.memberId, deps.loadMembers);
       if (member) {
         await returnRework(store, targetOrder, {
           ok: true,
@@ -332,7 +331,18 @@ async function runDispatchZeroLlmMerge({ store, roomId, workOrderId, workOrder, 
     const targetOrder = claim.workOrder || workOrder;
     const ownerFn = deps.authorizedMergeOwner || authorizedMergeOwner;
     const parent = await ownerFn(store, targetOrder);
-    const member = resolveMember(parent?.memberId || targetOrder.createdByMemberId, deps.loadMembers);
+    if (!parent?.memberId) {
+      await releaseActionIdempotency(store, roomId, workOrderId, idempotencyKey);
+      return {
+        ok: true,
+        action: DURABLE_LIVE_ACTIONS.DISPATCH_ZERO_LLM_MERGE,
+        deduplicated: false,
+        sideEffectExecuted: false,
+        dispatched: false,
+        reason: 'merge_owner_unauthorized',
+      };
+    }
+    const member = resolveMember(parent.memberId, deps.loadMembers);
     if (!member) {
       await releaseActionIdempotency(store, roomId, workOrderId, idempotencyKey);
       return {
@@ -393,7 +403,7 @@ async function runReadGitHubMerge({ store, roomId, workOrderId, workOrder, paylo
 
   if (receipt?.mergeCommitSha && typeof store.mutateWorkOrder === 'function') {
     await store.mutateWorkOrder(roomId, workOrderId, (latest) => {
-      if (latest?.mergeState?.status === 'merged' && latest.mergeState.mergeCommitSha) {
+      if (!latest?.mergeState || (latest.mergeState.status === 'merged' && latest.mergeState.mergeCommitSha)) {
         return { abort: true };
       }
       return {
@@ -545,11 +555,16 @@ async function runEmitFollowupWake({ store, roomId, workOrderId, workOrder, idem
       const wakeFn = deps.wakeWorkOrderFollowup || wakeWorkOrderFollowup;
       const marked = await markFn(store, roomId, workOrderId, { terminalOnly: false, nowMs });
       if (marked?.triggered && typeof wakeFn === 'function') {
-        const authorizeRunner = deps.authorizeRunner || (async (session) => {
+        const authorizeRunner = deps.authorizeRunner || (async (session, bound) => {
           const member = resolveMember(session?.memberId, deps.loadMembers);
           if (!member || !session?.hostId) return false;
-          const hosts = await loadHostsForMember(store, member, nowMs);
-          return hosts.some((h) => h.hostId === session.hostId && h.online);
+          const [hosts, nodes] = await Promise.all([
+            loadHostsForMember(store, member, nowMs),
+            typeof store.listAgentNodes === 'function' ? store.listAgentNodes() : [],
+          ]);
+          if (!hosts.some((h) => h.hostId === session.hostId && h.online)) return false;
+          const nodeMap = new Map((Array.isArray(nodes) ? nodes : []).map((n) => [n.agentId || n.hostId, n]));
+          return canAccessLeadTriage(store, member, session, bound || targetOrder, nodeMap);
         });
         const buildRunnerContext = deps.buildRunnerContext || (async (session) => {
           const member = resolveMember(session?.memberId, deps.loadMembers);
@@ -558,7 +573,13 @@ async function runEmitFollowupWake({ store, roomId, workOrderId, workOrder, idem
             : null;
           if (!member || !host) return null;
           const policy = normalizeSuperMasterPolicy(session?.superMasterPolicy || {});
-          return { session, host, member, policy, systemPrompt: buildSuperMasterSystemPrompt(policy) };
+          return {
+            runnerSession: session,
+            member: toPublicMember(member),
+            policy,
+            superMasterSystemPrompt: buildSuperMasterSystemPrompt(policy),
+            handoverContext: '',
+          };
         });
         await wakeFn({
           store,
