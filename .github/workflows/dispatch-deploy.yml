@@ -1,0 +1,112 @@
+name: Dispatch Private Deploy
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: dispatch-deploy-main
+  cancel-in-progress: false
+
+jobs:
+  dispatch-deploy:
+    if: >-
+      github.repository == 'cloga/web-agent-hub' &&
+      (
+        github.event_name == 'workflow_dispatch' ||
+        (
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.head_branch == 'main'
+        )
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch private deploy-swa workflow
+        env:
+          DEPLOY_DISPATCH_TOKEN: ${{ secrets.DEPLOY_DISPATCH_TOKEN }}
+          DEPLOY_REPO: ${{ vars.HUB_PRIVATE_DEPLOY_REPO || 'cloga/web-agent-hub-deploy' }}
+          DEPLOY_WORKFLOW: ${{ vars.HUB_PRIVATE_DEPLOY_WORKFLOW || 'deploy-swa.yml' }}
+          TRIGGER_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${DEPLOY_DISPATCH_TOKEN}" ]; then
+            echo "::notice::DEPLOY_DISPATCH_TOKEN is not configured; skipping automatic private deploy dispatch."
+            exit 0
+          fi
+
+          if ! [[ "${DEPLOY_REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Invalid DEPLOY_REPO format."
+            exit 1
+          fi
+
+          if ! [[ "${DEPLOY_WORKFLOW}" =~ ^[A-Za-z0-9_.-]+\.(yml|yaml)$ ]]; then
+            echo "::error::Invalid DEPLOY_WORKFLOW filename."
+            exit 1
+          fi
+
+          if ! [[ "${TRIGGER_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid TRIGGER_SHA format."
+            exit 1
+          fi
+
+          API_BASE="https://api.github.com/repos/${DEPLOY_REPO}"
+          AUTH_HEADER="Authorization: Bearer ${DEPLOY_DISPATCH_TOKEN}"
+          ACCEPT_HEADER="Accept: application/vnd.github+json"
+          VERSION_HEADER="X-GitHub-Api-Version: 2022-11-28"
+
+          PAUSE_BODY="$(mktemp)"
+          PAUSE_CODE="$(curl -sS -o "${PAUSE_BODY}" -w '%{http_code}' \
+            -H "${AUTH_HEADER}" -H "${ACCEPT_HEADER}" -H "${VERSION_HEADER}" \
+            "${API_BASE}/actions/variables/HUB_AUTO_DEPLOY_PAUSED")"
+          if [ "${PAUSE_CODE}" = "200" ]; then
+            PAUSED_VAL="$(jq -r '.value // ""' "${PAUSE_BODY}")"
+            if [ "${PAUSED_VAL}" = "true" ]; then
+              echo "HUB_AUTO_DEPLOY_PAUSED=true on ${DEPLOY_REPO}; skipping deploy dispatch."
+              rm -f "${PAUSE_BODY}"
+              exit 0
+            fi
+          elif [ "${PAUSE_CODE}" = "404" ] || [ "${PAUSE_CODE}" = "403" ]; then
+            echo "HUB_AUTO_DEPLOY_PAUSED variable unavailable (HTTP ${PAUSE_CODE}); proceeding with dispatch check."
+          else
+            echo "::error::Unexpected HTTP ${PAUSE_CODE} checking HUB_AUTO_DEPLOY_PAUSED."
+            rm -f "${PAUSE_BODY}"
+            exit 1
+          fi
+          rm -f "${PAUSE_BODY}"
+
+          QUEUED_BODY="$(mktemp)"
+          QUEUED_CODE="$(curl -sS -o "${QUEUED_BODY}" -w '%{http_code}' \
+            -H "${AUTH_HEADER}" -H "${ACCEPT_HEADER}" -H "${VERSION_HEADER}" \
+            "${API_BASE}/actions/workflows/${DEPLOY_WORKFLOW}/runs?status=queued&per_page=1")"
+          if [ "${QUEUED_CODE}" != "200" ]; then
+            echo "::error::Failed to query queued workflow runs (HTTP ${QUEUED_CODE})."
+            rm -f "${QUEUED_BODY}"
+            exit 1
+          fi
+          QUEUED_COUNT="$(jq -r '.total_count // 0' "${QUEUED_BODY}")"
+          rm -f "${QUEUED_BODY}"
+
+          if [ "${QUEUED_COUNT}" -gt 0 ]; then
+            echo "${DEPLOY_WORKFLOW} already has ${QUEUED_COUNT} queued run(s); skipping duplicate dispatch."
+            exit 0
+          fi
+
+          DISPATCH_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+            -H "${AUTH_HEADER}" -H "${ACCEPT_HEADER}" -H "${VERSION_HEADER}" \
+            -H "Content-Type: application/json" \
+            -d '{"ref":"main","inputs":{"ref":"main","dry_run":"false","skip_ci_check":"false"}}' \
+            "${API_BASE}/actions/workflows/${DEPLOY_WORKFLOW}/dispatches")"
+
+          if [ "${DISPATCH_CODE}" != "204" ]; then
+            echo "::error::Failed to dispatch ${DEPLOY_WORKFLOW} on ${DEPLOY_REPO} (HTTP ${DISPATCH_CODE})."
+            exit 1
+          fi
+
+          echo "Dispatched ${DEPLOY_WORKFLOW} on ${DEPLOY_REPO} (ref=main) after green main CI for ${TRIGGER_SHA}."

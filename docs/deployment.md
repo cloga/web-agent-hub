@@ -12,6 +12,8 @@ For a concise, non-interactive runbook aimed at AI Agents, see [`SETUP_BY_AGENT.
 
 Check out the engine at an approved tag resolved to an immutable SHA, or use the SHA directly. Run engine CI without deployment credentials. From the private deployment checkout use a trusted `main` push or dispatch to build the Web/API and adapter release bundles, then generate the SWA config, deploy, and probe the configured public URL. Never deploy fork PRs or use hosted credentials on a PR job.
 
+To trigger private deployments automatically as soon as `main` CI turns green (without polling or scheduled LLM sessions), [`.github/workflows/dispatch-deploy.yml`](../.github/workflows/dispatch-deploy.yml) listens for completed `CI` `workflow_run` events on `main` and dispatches `deploy-swa.yml` when the optional `DEPLOY_DISPATCH_TOKEN` secret is configured (a fine-grained PAT scoped strictly to the private deploy repository with `Actions: Read and write` and optional `Variables: Read` for `HUB_AUTO_DEPLOY_PAUSED`). When `DEPLOY_DISPATCH_TOKEN` is unset, the workflow safely no-ops.
+
 | Scope | Setting | Contract |
 |---|---|---|
 | Deploy job | `AZURE_STATIC_WEB_APPS_API_TOKEN` | Secret; only pass it to the SWA CLI deployment step as `SWA_CLI_DEPLOYMENT_TOKEN`. |
