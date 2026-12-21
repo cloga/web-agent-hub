@@ -12,7 +12,7 @@ const SAFE_GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,79}$/;
 const DEFAULT_SYNC_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_GIT_TIMEOUT_MS = 15000;
 const MAX_SKILLS_PER_PACK = 20;
-const MAX_APPENDIX_CHARS = 2800;
+const MAX_APPENDIX_CHARS = 1600;
 const GIT_REPOSITORY_ENV = /^(?:GIT_(?:DIR|WORK_TREE|IMPLICIT_WORK_TREE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|GRAFT_FILE|INDEX_FILE|PREFIX|SHALLOW_FILE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS|CONFIG|CONFIG_PARAMETERS))$/i;
 const execFileAsync = promisify(execFile);
 const packSyncs = new Map();
@@ -616,8 +616,8 @@ export function formatCapabilityPacksPromptAppendix(syncResults = [], { maxChars
       lines.push(`  · 常驻指令文件（按需读取）：${res.instructionFiles.map((f) => `${res.relPath}/${f}`).join('、')}`);
     }
     if (Array.isArray(res.skills) && res.skills.length > 0) {
-      const skillSummaries = res.skills.map((s) => (s.description ? `${s.name}（${s.description}）` : s.name));
-      lines.push(`  · 可用 Skills（按需读 ${res.relPath}/skills/<name>/SKILL.md）：${skillSummaries.join('；')}`);
+      const skillNames = res.skills.map((s) => s.name).filter(Boolean);
+      lines.push(`  · 可用 Skills（按需读 ${res.relPath}/skills/<name>/SKILL.md）：${skillNames.join('、')}`);
     }
   }
   const text = lines.join('\n');

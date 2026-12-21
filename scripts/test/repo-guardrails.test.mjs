@@ -549,7 +549,8 @@ nodeTest('normal repository passes dependency, version, actual release build, ca
   assert.equal(result.release.version, result.versions['copilot-cli']);
   const root = verifyPublicRootCommit();
   assert.deepEqual(result.publicRoot, root);
-  assert.equal(output.length, 8);
+  assert.equal(output.length, 9);
+  assert.ok(output.some((line) => line.includes('source file line ratchet')));
   assert.ok(output.some((line) => line.includes('server-frame routing')));
   assert.ok(output.some((line) => line.startsWith('[verify-repo-guardrails] OK: public root commit ')
     && line.includes(root.mode === 'verified' ? PUBLIC_ROOT_COMMIT : root.reason)));

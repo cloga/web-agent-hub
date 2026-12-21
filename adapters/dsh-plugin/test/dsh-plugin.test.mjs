@@ -4557,7 +4557,8 @@ test('capabilityPacks: syncs read-only into workspace .hub-capabilities, caches 
     const appendix1 = formatCapabilityPacksPromptAppendix(res1);
     assert.match(appendix1, /example-toolkit/);
     assert.match(appendix1, /\.hub-capabilities\/example-owner-example-toolkit/);
-    assert.match(appendix1, /Spec-first contract drafting/);
+    assert.match(appendix1, /可用 Skills（按需读 .*SKILL\.md）：spec/);
+    assert.doesNotMatch(appendix1, /Spec-first contract drafting/);
 
     // Within TTL: must reuse cache without running clone/fetch again
     const callsAfterSync = gitCalls;

@@ -641,7 +641,7 @@ test('REST memory CRUD enforces member isolation, auth, limits and explicit fail
     const active = await handleSuperMasterMemory(req('GET', 'alice'));
     assert.equal(active.jsonBody.activeCount, 0);
     assert.equal(active.jsonBody.maxItems, 40);
-    assert.equal(active.jsonBody.maxPromptChars, 2400);
+    assert.equal(active.jsonBody.maxPromptChars, 1600);
     assert.equal(active.jsonBody.promptChars, 0);
     assert.equal((await handleSuperMasterMemory(req('GET', 'alice', {}, '', '?includeArchived=1&category=preference&scope=global'))).jsonBody.items.length, 1);
     const malformed = req('POST', 'alice');
