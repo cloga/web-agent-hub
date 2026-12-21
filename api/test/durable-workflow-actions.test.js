@@ -493,7 +493,8 @@ test('contracts & error recovery: generation object, followup callbacks, host on
   assert.equal(revokedCritic.jsonBody.dispatched, false);
   assert.equal(revokedCritic.jsonBody.reason, 'member_not_found');
 
-  // 8. buildRunnerContext redaction check
+  // 8. buildRunnerContext redaction & authorizeRunner fail-closed checks
+  let capturedAuthorizeRunner = null;
   await handleDurableWorkflowAction(
     makeRequest(makeSignedBody({
       roomId: 'room-4',
@@ -505,9 +506,13 @@ test('contracts & error recovery: generation object, followup callbacks, host on
       store: store2,
       env,
       nowMs: NOW_MS,
-      loadMembers: () => [{ memberId: 'owner-1', displayName: 'Owner', role: 'owner', passcode: 'top-secret-pin' }],
+      loadMembers: () => [
+        { memberId: 'owner-1', displayName: 'Owner', role: 'owner', passcode: 'top-secret-pin' },
+        { memberId: 'member-2', displayName: 'Member', role: 'member', passcode: 'member-pin' },
+      ],
       markFollowupWakePending: async () => ({ triggered: true, workOrder: store2.getCurrent() }),
-      wakeWorkOrderFollowup: async ({ buildRunnerContext }) => {
+      wakeWorkOrderFollowup: async ({ authorizeRunner, buildRunnerContext }) => {
+        capturedAuthorizeRunner = authorizeRunner;
         redactionCtx = await buildRunnerContext({ sessionId: 'sm-owner', memberId: 'owner-1', hostId: 'host-1' });
       },
     },
@@ -520,6 +525,46 @@ test('contracts & error recovery: generation object, followup callbacks, host on
   assert.equal(Object.hasOwn(redactionCtx, 'session'), false);
   assert.equal(Object.hasOwn(redactionCtx, 'host'), false);
   assert.equal(runnerCtx, null);
+
+  // authorizeRunner denies unknown/revoked member, missing/offline host, and ACL-denied member; approves authorized owner
+  assert.equal(await capturedAuthorizeRunner({ sessionId: 'sm-1', memberId: 'revoked-user', hostId: 'host-1' }, store2.getCurrent()), false);
+  assert.equal(await capturedAuthorizeRunner({ sessionId: 'sm-1', memberId: 'owner-1', hostId: 'offline-host' }, store2.getCurrent()), false);
+  store2.listAgentNodes = async () => [{ agentId: 'host-1', allowedMembers: ['owner-1'] }];
+  assert.equal(await capturedAuthorizeRunner({ sessionId: 'sm-1', memberId: 'member-2', hostId: 'host-1' }, store2.getCurrent()), false);
+  assert.equal(await capturedAuthorizeRunner({ sessionId: 'sm-1', memberId: 'owner-1', hostId: 'host-1' }, store2.getCurrent()), true);
+
+  // 8b. DispatchReworkTurn fails closed without mutating verificationStatus when member is missing/revoked
+  const store3 = createMemoryStore({
+    roomId: 'room-5',
+    workOrderId: 'wo-5',
+    createdBy: { memberId: 'revoked-user' },
+    verificationReworkPending: true,
+    verificationStatus: 'rejected',
+  });
+  store3.getSession = async () => ({ sessionId: 'sm-r', memberId: 'revoked-user' });
+  const revokedRework = await handleDurableWorkflowAction(
+    makeRequest(makeSignedBody({
+      roomId: 'room-5',
+      workOrderId: 'wo-5',
+      action: DURABLE_LIVE_ACTIONS.DISPATCH_REWORK_TURN,
+      idempotencyKey: 'k-revoked-rework',
+    })),
+    {
+      store: store3,
+      env,
+      nowMs: NOW_MS,
+      loadMembers: () => [{ memberId: 'owner-1', role: 'owner' }],
+      returnVerifierRework: async () => {
+        throw new Error('must not dispatch rework for revoked member');
+      },
+    },
+  );
+  assert.equal(revokedRework.status, 200);
+  assert.equal(revokedRework.jsonBody.dispatched, false);
+  assert.equal(revokedRework.jsonBody.sideEffectExecuted, false);
+  assert.equal(revokedRework.jsonBody.reason, 'member_not_found');
+  assert.equal(store3.getCurrent().verificationStatus, 'rejected');
+  assert.equal((store3.getCurrent().durableAppliedActionKeys || []).includes('k-revoked-rework'), false);
 
   // 9. ReadGitHubMerge handles missing workOrder.mergeState without throwing TypeError
   const noMergeStateRes = await handleDurableWorkflowAction(

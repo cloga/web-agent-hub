@@ -257,6 +257,42 @@ async function runDispatchCriticTurn({ store, roomId, workOrderId, workOrder, id
 
 async function runDispatchReworkTurn({ store, roomId, workOrderId, workOrder, idempotencyKey, payload, nowIso, deps }) {
   const reworkAttempt = Number(payload?.detail?.reworkAttempt || (workOrder?.durableReworkAttempt || 0) + 1);
+  if (hasAppliedActionKey(workOrder, idempotencyKey)) {
+    return {
+      ok: true,
+      action: DURABLE_LIVE_ACTIONS.DISPATCH_REWORK_TURN,
+      deduplicated: true,
+      sideEffectExecuted: false,
+    };
+  }
+
+  const returnRework = deps.returnVerifierRework || (() => {
+    try {
+      return require('../functions/workOrders').returnVerifierRework;
+    } catch {
+      return null;
+    }
+  })();
+
+  let smSession = null;
+  let member = null;
+  if (typeof returnRework === 'function' && workOrder.verificationReworkPending) {
+    const smSessionId = workOrder.dispatchedBySuperMasterSessionId || roomId;
+    smSession = typeof store.getSession === 'function' ? await store.getSession(smSessionId) : null;
+    member = resolveMember(smSession?.memberId || workOrder.createdBy?.memberId, deps.loadMembers);
+    if (!member) {
+      return {
+        ok: true,
+        action: DURABLE_LIVE_ACTIONS.DISPATCH_REWORK_TURN,
+        deduplicated: false,
+        sideEffectExecuted: false,
+        dispatched: false,
+        reason: 'member_not_found',
+        reworkAttempt,
+      };
+    }
+  }
+
   const claim = await claimActionIdempotency(store, roomId, workOrderId, idempotencyKey, nowIso, {
     durableState: 'ReworkLoop',
     durableReworkAttempt: reworkAttempt,
@@ -273,31 +309,18 @@ async function runDispatchReworkTurn({ store, roomId, workOrderId, workOrder, id
 
   try {
     const targetOrder = claim.workOrder || workOrder;
-    const returnRework = deps.returnVerifierRework || (() => {
-      try {
-        return require('../functions/workOrders').returnVerifierRework;
-      } catch {
-        return null;
-      }
-    })();
-
     let dispatched = false;
-    if (typeof returnRework === 'function' && targetOrder.verificationReworkPending) {
-      const smSessionId = targetOrder.dispatchedBySuperMasterSessionId || roomId;
-      const smSession = typeof store.getSession === 'function' ? await store.getSession(smSessionId) : null;
-      const member = resolveMember(smSession?.memberId || targetOrder.createdBy?.memberId, deps.loadMembers);
-      if (member) {
-        await returnRework(store, targetOrder, {
-          ok: true,
-          actorType: 'host',
-          member,
-          hostId: smSession?.hostId || '',
-          delegatedBySuperMaster: true,
-          dispatchSource: 'durable_live_rework',
-          requestedByHostId: smSession?.hostId || '',
-        });
-        dispatched = true;
-      }
+    if (typeof returnRework === 'function' && targetOrder.verificationReworkPending && member) {
+      await returnRework(store, targetOrder, {
+        ok: true,
+        actorType: 'host',
+        member,
+        hostId: smSession?.hostId || '',
+        delegatedBySuperMaster: true,
+        dispatchSource: 'durable_live_rework',
+        requestedByHostId: smSession?.hostId || '',
+      });
+      dispatched = true;
     }
 
     return {
