@@ -141,6 +141,47 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     h.gates.get('next')();
   });
 
+  test(`${adapterType}: Project Lead Steer reuses matching allow_local_edit turns but isolates overrides, cross-mode, and untrusted steers`, async (t) => {
+    const h = harness(t, adapterType);
+    const lead = { sessionRole: 'project_coordinator', foregroundInteractive: true, executionMode: 'autopilot', localEditPolicy: 'allow_local_edit' };
+
+    // Same policy + same executionMode + non-override + trusted interactive -> steers running turn.
+    const active = h.start('local-1', '', lead, 'server', 'project-lead');
+    await until(() => h.gates.has('local-1'));
+    await h.start('steer-ok', '', { ...lead, deliveryMode: 'steer' }, 'server', 'project-lead');
+    assert.equal(h.steers.length, 1);
+    assert.equal(h.steers[0].turnId, 'steer-ok');
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 0);
+    assert.equal(h.calls[0].signal.aborted, false);
+
+    // Cross-executionMode, one-time override, allowLocalEditOnce, and untrusted steers stay queued.
+    await h.start('steer-hitl', '', { ...lead, executionMode: 'hitl', deliveryMode: 'steer' }, 'server', 'project-lead');
+    await h.start('steer-override', '', { ...lead, localEditOverride: 'turn_once', deliveryMode: 'steer' }, 'server', 'project-lead');
+    await h.start('steer-once', '', { ...lead, allowLocalEditOnce: true, deliveryMode: 'steer' }, 'server', 'project-lead');
+    await h.start('steer-untrusted', '', { ...lead, foregroundInteractive: undefined, deliveryMode: 'steer' }, undefined, 'project-lead');
+    assert.equal(h.steers.length, 1);
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 4);
+    assert.equal(h.calls[0].signal.aborted, false);
+    h.gates.get('local-1')();
+    await active;
+    for (const id of ['steer-hitl', 'steer-override', 'steer-once', 'steer-untrusted']) {
+      await until(() => h.gates.has(id));
+      h.gates.get(id)();
+    }
+    await until(() => !h.bridge.hasActiveWork());
+
+    // Running one-time override turn refuses even an identical allow_local_edit trusted steer.
+    const overrideTurn = h.start('once-parent', '', { ...lead, localEditOverride: 'turn_once' }, 'server', 'project-lead');
+    await until(() => h.gates.has('once-parent'));
+    await h.start('after-once', '', { ...lead, deliveryMode: 'steer' }, 'server', 'project-lead');
+    assert.equal(h.steers.length, 1);
+    assert.equal(h.bridge.getActiveTurnDiagnostics().queuedTurns, 1);
+    h.gates.get('once-parent')();
+    await overrideTurn;
+    await until(() => h.gates.has('after-once'));
+    h.gates.get('after-once')();
+  });
+
   test(`${adapterType}: uncapped cross-session turns run concurrently and drain in session order`, async (t) => {
     const h = harness(t, adapterType, { maxQueuedTurns: 2 });
     const ids = Array.from({ length: 6 }, (_, index) => `session-${index + 1}`);

@@ -2,7 +2,7 @@
 
 const { isDeepStrictEqual } = require('node:util');
 const crypto = require('node:crypto');
-const { EXECUTION_MODES, sanitizeId } = require('./protocol');
+const { EXECUTION_MODES, resolveDefaultExecutionMode, sanitizeId } = require('./protocol');
 const { sanitizePageContext } = require('./pageContext');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
@@ -19,6 +19,14 @@ const { hasActiveBackgroundWake, pendingWakeYieldPatch, reconcileDeferredBackgro
 const {
   activeProjectForLead, canRequestProjectLeadLocalEdit, getProjectLeadLocalEditPolicy, isInteractiveProjectLead, isProjectCoordinator,
 } = require('./projects');
+
+function resolveProjectLeadExecutionMode(rawExecutionMode, localEditPolicy) {
+  const raw = String(rawExecutionMode || '').trim().toLowerCase();
+  const base = EXECUTION_MODES.includes(raw) ? raw : resolveDefaultExecutionMode();
+  return (localEditPolicy === 'orchestrate_only' || localEditPolicy === 'readonly') && base !== 'no_tools'
+    ? 'readonly'
+    : base;
+}
 
 const MAX_QUEUE_ITEMS = 20;
 const EDIT_TTL_MS = 45000;
@@ -840,8 +848,13 @@ function createQueueService({
       }
       if (!previous && steerItemId && isInteractiveProjectLead(latest) && hasActiveTurns(latest)) {
         const parents = Object.values(latest.queueActiveTurns || {}).filter((turn) => !turn.parentTurnIds?.length);
-        if (parents.length !== 1 || parents[0].cancelRequestedAt || parents[0].localEditPolicy !== 'orchestrate_only'
-          || getProjectLeadLocalEditPolicy(project) !== 'orchestrate_only' || item.allowLocalEditOnce === true
+        const projectPolicy = getProjectLeadLocalEditPolicy(canRequestProjectLeadLocalEdit(latest, member) ? project : null);
+        const parentMode = parents[0]?.executionMode
+          || (parents[0]?.localEditPolicy === 'orchestrate_only' ? 'readonly' : '');
+        const nextMode = resolveProjectLeadExecutionMode(item.executionMode, projectPolicy);
+        if (parents.length !== 1 || parents[0].cancelRequestedAt || parents[0].localEditOverride
+          || parents[0].localEditPolicy !== projectPolicy || !parentMode || parentMode !== nextMode
+          || item.allowLocalEditOnce === true
           || item.reasoningEffort || item.attachments?.length
           || item.pageContext || (item.executionMode && item.executionMode !== 'autopilot')) return { abort: true };
       }
@@ -1061,6 +1074,8 @@ function createQueueService({
           ...(entry.envelope.payload?.turnProfile === 'super_master_interactive' || projectLead
             ? { pageContextFree: !sanitizePageContext(claim.item.pageContext) } : {}),
           ...(projectLead && entry.envelope.payload.localEditPolicy ? { localEditPolicy: entry.envelope.payload.localEditPolicy } : {}),
+          ...(projectLead && entry.envelope.payload.executionMode ? { executionMode: entry.envelope.payload.executionMode } : {}),
+          ...(projectLead && entry.envelope.payload.localEditOverride ? { localEditOverride: entry.envelope.payload.localEditOverride } : {}),
           ...(entry.envelope.payload?.superMasterNativeAutopilot ? { superMasterNativeAutopilot: true } : {}),
           ...(entry.turnId === claim.reservation.turnId && reasoning?.isOneTurnOverride
             ? { reasoningEffort: reasoning.selectedMode } : {}),

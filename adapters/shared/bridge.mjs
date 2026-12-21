@@ -18,7 +18,7 @@ import {
   isToolAllowedUnderLocalEditPolicy,
   isSuperMasterRestrictedLocalEditPolicy,
   isPermissionAllowedUnderLocalEditPolicy,
-  needsSeparateProjectLeadTurn,
+  applyProjectLeadActiveState, needsSeparateProjectLeadTurn,
   resolveMemberWorkspace,
   resolveTurnExecutionMode,
   resolveTurnLocalEditPolicy,
@@ -185,7 +185,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.122',
+    version = '0.2.123',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -3022,8 +3022,8 @@ export class WebAgentHubBridge {
     const isLeadTriageTurn = isSuperMasterTurn && String(payload.sessionRole || '').trim() === 'super_master_lead_triage';
     const nativeContextEligible = (isSuperMasterTurn || isProjectLeadTurn) && !isLeadTriageTurn && payload.nativeContextEligible === true;
     const localEditPolicy = resolveTurnLocalEditPolicy(payload, env[TRUSTED_INTERACTIVE_START] === true);
-    if (payload.sessionRole === 'project_coordinator' && !isSuperMasterTurn) activeState.projectLeadLocalEditPolicy = localEditPolicy;
     const executionMode = resolveTurnExecutionMode(payload, localEditPolicy);
+    applyProjectLeadActiveState(activeState, payload, localEditPolicy, executionMode, env[TRUSTED_INTERACTIVE_START] === true);
     const watchBatchReport = (isSuperMasterTurn || isProjectLeadTurn) && payload.watchBatchReport === true && executionMode === 'no_tools';
     const directChat = !isSuperMasterTurn && !watchBatchReport && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId;
     const copilotDirectChat = directChat && this.adapterType === 'copilot-cli';
