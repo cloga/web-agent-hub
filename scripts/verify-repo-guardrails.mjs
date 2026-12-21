@@ -507,11 +507,47 @@ export function verifyHumanApprovalPolicy(repoRoot = ROOT) {
   return policy;
 }
 
+export function verifySourceFileLineRatchet(repoRoot = ROOT) {
+  const cfgPath = path.join(repoRoot, 'config', 'file-size-ratchet.json');
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  const maxDefault = Number(cfg.maxDefaultLines) || 800;
+  const ratchet = cfg.ratchet && typeof cfg.ratchet === 'object' ? cfg.ratchet : {};
+  const roots = ['api/src', 'adapters', 'web', 'scripts'];
+  const violations = [];
+  let checked = 0;
+  function walk(dir) {
+    if (!fs.existsSync(dir)) return;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (['node_modules', 'dist', 'test', 'vendor', '.release-build'].includes(ent.name)) continue;
+        if (path.relative(repoRoot, full).replace(/\\/g, '/') === 'adapters/dsh-plugin/lib') continue;
+        walk(full);
+      } else if (/\.(?:js|mjs|css)$/.test(ent.name) && !/\.(?:test|spec)\.(?:js|mjs)$/.test(ent.name)) {
+        checked += 1;
+        const rel = path.relative(repoRoot, full).replace(/\\/g, '/');
+        const lines = fs.readFileSync(full, 'utf8').split(/\r?\n/).length;
+        const ceiling = Object.hasOwn(ratchet, rel) ? Number(ratchet[rel]) : maxDefault;
+        if (lines > ceiling) {
+          violations.push(`${rel}: ${lines} lines > ceiling ${ceiling}`);
+        }
+      }
+    }
+  }
+  for (const r of roots) walk(path.join(repoRoot, r));
+  if (violations.length > 0) {
+    throw new Error(`Source file line-count ratchet exceeded:\n  - ${violations.join('\n  - ')}`);
+  }
+  return { checked, maxDefault, grandfathered: Object.keys(ratchet).length };
+}
+
 export async function verifyRepoGuardrails({ repoRoot = ROOT, baseRef, expectedRoot, log = console.log } = {}) {
   const publicRoot = verifyPublicRootCommit({ repoRoot, expectedRoot });
   log(`[verify-repo-guardrails] OK: public root commit ${publicRoot.mode === 'verified' ? publicRoot.expectedRoot : `not verified (${publicRoot.mode}: ${publicRoot.reason})`}.`);
   verifyHumanApprovalPolicy(repoRoot);
   log('[verify-repo-guardrails] OK: Opt-In approval policy and self-protected files.');
+  const ratchet = verifySourceFileLineRatchet(repoRoot);
+  log(`[verify-repo-guardrails] OK: source file line ratchet (${ratchet.checked} files checked; default cap ${ratchet.maxDefault}, ${ratchet.grandfathered} grandfathered).`);
   const frames = verifyServerFrameDelivery(repoRoot);
   log(`[verify-repo-guardrails] OK: server-frame routing (${frames.files} API files; ${frames.types.join(', ')}).`);
   const runtimeFiles = verifyReleaseIncludes(repoRoot);

@@ -57,14 +57,18 @@ test('SUPER_MASTER_REASONING_EFFORTS includes adaptive and preserves existing pe
   assert.equal(validateSuperMasterPolicyInput({ reasoningEffort: 'bogus' }).ok, false);
 });
 
-test('classifySuperMasterTurnEffort is deterministic, fail-high (>= medium), and < 2ms per call', () => {
+test('classifySuperMasterTurnEffort is deterministic, stratifies low for routine/ack/status, and < 2ms per call', () => {
   const quick = classifySuperMasterTurnEffort({ prompt: '好的' });
-  assert.equal(quick.classifiedTier, 'medium');
+  assert.equal(quick.classifiedTier, 'low');
   assert.equal(quick.classifierReason, 'quick_ack');
 
   const status = classifySuperMasterTurnEffort({ prompt: '看一下节点状态' });
-  assert.equal(status.classifiedTier, 'medium');
+  assert.equal(status.classifiedTier, 'low');
   assert.equal(status.classifierReason, 'status_lookup');
+
+  const routine = classifySuperMasterTurnEffort({ prompt: '输出今日巡检简报' });
+  assert.equal(routine.classifiedTier, 'low');
+  assert.equal(routine.classifierReason, 'routine_low');
 
   const withAttach = classifySuperMasterTurnEffort({ prompt: '看图', attachments: [{ name: 'err.png' }] });
   assert.equal(withAttach.classifiedTier, 'high');
@@ -112,7 +116,7 @@ for (const [source, withHistory] of [
   })],
 ]) {
   for (const count of [11, 12, 48]) {
-    test(`adaptive keeps acknowledgments at medium with ${source}=${count}`, () => {
+    test(`adaptive keeps acknowledgments at low with ${source}=${count}`, () => {
       for (const prompt of ['收到。', 'OK!']) {
         const { classifiedTier, classifierReason, requestedEffort } = resolveSuperMasterTurnReasoning({
           policyEffort: 'adaptive',
@@ -120,13 +124,13 @@ for (const [source, withHistory] of [
           ...withHistory(count),
         });
         assert.deepEqual({ classifiedTier, classifierReason, requestedEffort }, {
-          classifiedTier: 'medium', classifierReason: 'quick_ack', requestedEffort: 'medium',
+          classifiedTier: 'low', classifierReason: 'quick_ack', requestedEffort: 'low',
         }, prompt);
       }
 
       assert.deepEqual(classifySuperMasterTurnEffort({ prompt: 'OK, check status', ...withHistory(count) }), count >= 12
         ? { classifiedTier: 'high', classifierReason: 'long_history_context' }
-        : { classifiedTier: 'medium', classifierReason: 'status_lookup' });
+        : { classifiedTier: 'low', classifierReason: 'status_lookup' });
     });
   }
 }
@@ -158,7 +162,7 @@ test('long-history acknowledgment leaves manual, auto, and turn overrides in con
   for (const [policyEffort, turnOverrideEffort, requestedEffort] of [
     ['high', '', 'high'],
     ['auto', '', ''],
-    ['high', 'adaptive', 'medium'],
+    ['high', 'adaptive', 'low'],
     ['adaptive', 'low', 'low'],
     ['adaptive', 'auto', ''],
   ]) {
@@ -168,7 +172,7 @@ test('long-history acknowledgment leaves manual, auto, and turn overrides in con
       policyMode: policyEffort,
       selectedMode: turnOverrideEffort || policyEffort,
       isOneTurnOverride: Boolean(turnOverrideEffort),
-      classifiedTier: 'medium',
+      classifiedTier: 'low',
       classifierReason: 'quick_ack',
       requestedEffort,
     }, `${policyEffort} / ${turnOverrideEffort || 'no override'}`);
@@ -176,14 +180,14 @@ test('long-history acknowledgment leaves manual, auto, and turn overrides in con
 });
 
 test('resolveSuperMasterTurnReasoning enforces strict priority and Shadow classification', () => {
-  // Adaptive drives effective effort from classifiedTier (>= medium)
+  // Adaptive drives effective effort from classifiedTier (low for routine/ack/status)
   const adaptiveRes = resolveSuperMasterTurnReasoning({
     policyEffort: 'adaptive',
     prompt: '好的',
   });
   assert.equal(adaptiveRes.selectedMode, 'adaptive');
-  assert.equal(adaptiveRes.requestedEffort, 'medium');
-  assert.equal(adaptiveRes.classifiedTier, 'medium');
+  assert.equal(adaptiveRes.requestedEffort, 'low');
+  assert.equal(adaptiveRes.classifiedTier, 'low');
   assert.equal(adaptiveRes.isOneTurnOverride, false);
 
   // Manual lock strictly obeyed while Shadow classifier still runs
@@ -205,7 +209,7 @@ test('resolveSuperMasterTurnReasoning enforces strict priority and Shadow classi
   assert.equal(overrideRes.selectedMode, 'medium');
   assert.equal(overrideRes.isOneTurnOverride, true);
   assert.equal(overrideRes.requestedEffort, 'medium');
-  assert.equal(overrideRes.classifiedTier, 'medium');
+  assert.equal(overrideRes.classifiedTier, 'low');
 
   // Auto mode omits requestedEffort while still running shadow classifier
   const autoRes = resolveSuperMasterTurnReasoning({
@@ -271,9 +275,9 @@ test('delivery reminders do not inflate effort or hide actual requirements in th
   }), 'medium');
   assert.equal(resolveSuperMasterTurnReasoning({
     policyEffort: 'adaptive', prompt: 'Change the queue icon. Keep all guardrails unchanged.',
-  }).requestedEffort, 'medium');
+  }).requestedEffort, 'low');
   assert.equal(classifySuperMasterTurnEffort({ prompt: '允许未通过门禁的 PR 合并' }).classifiedTier, 'xhigh');
-  assert.equal(classifySuperMasterTurnEffort({ prompt: '保持现有 CI 门禁不变。' }).classifiedTier, 'medium');
+  assert.equal(classifySuperMasterTurnEffort({ prompt: '保持现有 CI 门禁不变。' }).classifiedTier, 'low');
 });
 
 test('sanitizeTurnTelemetry & buildMessageReasoningMeta strictly whitelist fields (< 400 bytes, zero private text)', () => {

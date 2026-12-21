@@ -6,8 +6,8 @@ const { REPO_CONTROL, normalizeGithubRepo } = require('./githubRepoAddress');
 
 const MAX_MEMORY_ITEMS = 40;
 const MAX_REPO_MEMORY_ITEMS = 20;
-const MAX_MEMORY_PROMPT_CHARS = 2400;
-const MAX_MEMORY_BASE_BYTES = 4864;
+const MAX_MEMORY_PROMPT_CHARS = 1600;
+const MAX_MEMORY_BASE_BYTES = 3200;
 const MAX_MEMORY_DETAIL_BYTES = 6912;
 const PIN_BYTES = 2048;
 const INDEX_LINE_BYTES = 64;

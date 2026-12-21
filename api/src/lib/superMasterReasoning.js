@@ -42,8 +42,10 @@ const HANDOFF_OUTCOMES = new Set(['none', 'registered', 'unconfirmed', 'partial'
 const CLASSIFIER_REASONS = new Set([
   'failure_or_critic_triage', 'security_or_acl_gate', 'deploy_or_migration', 'architecture_or_refactor',
   'multi_pr_orchestration', 'root_cause_diagnosis', 'has_attachments', 'work_order_synthesis', 'analysis_or_review',
-  'long_history_context', 'multi_part_or_long_prompt', 'quick_ack', 'status_lookup',
+  'long_history_context', 'multi_part_or_long_prompt', 'routine_low', 'quick_ack', 'status_lookup',
 ]);
+
+const LOW_ROUTINE_RE = /(?:巡检|patrol|简报|日报|周报|汇总|摘要|summary|digest|typo|拼写|格式微调|lint\s*fix)/i;
 
 function normalizeConcreteEffort(raw) {
   const val = String(raw || '').trim().toLowerCase();
@@ -143,9 +145,12 @@ function classifySuperMasterTurnEffort(input = {}) {
   }
 
   if (isQuickAck) {
-    return { classifiedTier: 'medium', classifierReason: 'quick_ack' };
+    return { classifiedTier: 'low', classifierReason: 'quick_ack' };
   }
-  return { classifiedTier: 'medium', classifierReason: 'status_lookup' };
+  if (LOW_ROUTINE_RE.test(text)) {
+    return { classifiedTier: 'low', classifierReason: 'routine_low' };
+  }
+  return { classifiedTier: 'low', classifierReason: 'status_lookup' };
 }
 
 function resolveSuperMasterTurnReasoning({
