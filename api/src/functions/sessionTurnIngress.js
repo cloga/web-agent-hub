@@ -7,7 +7,7 @@ const { LEAD_TRIAGE_ROLE } = require('../lib/leadTriage');
 const { isPlainObject } = require('../lib/pageContext');
 const { activeProjectForLead, canRequestProjectLeadLocalEdit, isProjectCoordinator } = require('../lib/projects');
 const { sanitizeId, ROUTED_FOLLOWUP_ROLE } = require('../lib/protocol');
-const { loadNodeAndHostMaps } = require('../lib/roomParticipants');
+const { loadNodeAndHostMapsForSession } = require('../lib/roomParticipants');
 const { getStore } = require('../lib/store');
 const { isOrdinarySuperMaster } = require('../lib/superMaster');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
@@ -28,7 +28,7 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
     return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
   }
-  const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
+  const { hostMap, nodeMap } = await loadNodeAndHostMapsForSession(store, session);
   if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
     return { status: 403, jsonBody: { error: 'Host not permitted.' } };
   }
