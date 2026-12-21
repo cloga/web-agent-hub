@@ -441,9 +441,11 @@ test('contracts & error recovery: generation object, followup callbacks, host on
     roomId: 'room-4',
     workOrderId: 'wo-4',
     createdBy: { memberId: 'revoked-user' },
+    targetHostIds: ['host-1'],
     followupHook: { status: 'registered', precondition: { kind: 'terminal' } },
   });
   store2.getHost = async (hostId) => ({ hostId, label: 'h1' });
+  store2.getSession = async (sessionId) => ({ sessionId, memberId: 'owner-1', hostId: 'host-1', superMasterPolicy: {} });
 
   // 6. Unauthorized merge owner fails closed and never invokes dispatchHostPrMerge
   let mergeCalled = false;
