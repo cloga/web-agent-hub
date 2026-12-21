@@ -5,6 +5,10 @@ const { parseStorageConnectionString } = require('./storeShared');
 
 const DURABLE_WORKFLOW_MODES = Object.freeze(['off', 'shadow', 'canary', 'on']);
 const DEFAULT_DURABLE_WORKFLOW_MODE = 'off';
+const ORCHESTRATION_ENGINES = Object.freeze({
+  LEGACY_SWEEP: 'legacy_sweep',
+  DURABLE_V1: 'durable_v1',
+});
 const DEFAULT_INGRESS_QUEUE = 'durable-wo-ingress';
 const DEFAULT_REPLAY_WINDOW_MS = 5 * 60 * 1000;
 const DEFAULT_QUEUE_TIMEOUT_MS = 2000;
@@ -28,6 +32,16 @@ function normalizeDurableWorkflowMode(rawMode) {
   return DURABLE_WORKFLOW_MODES.includes(normalized) ? normalized : DEFAULT_DURABLE_WORKFLOW_MODE;
 }
 
+function parseCsvList(raw, { lowercase = false } = {}) {
+  return String(raw || '')
+    .split(',')
+    .map((entry) => {
+      const trimmed = entry.trim();
+      return lowercase ? trimmed.toLowerCase() : trimmed;
+    })
+    .filter(Boolean);
+}
+
 function getDurableWorkflowConfig(env = process.env) {
   const mode = normalizeDurableWorkflowMode(env?.HUB_DURABLE_WORKFLOW_MODE);
   const ingressQueueName = String(env?.HUB_DURABLE_INGRESS_QUEUE || DEFAULT_INGRESS_QUEUE).trim() || DEFAULT_INGRESS_QUEUE;
@@ -36,16 +50,120 @@ function getDurableWorkflowConfig(env = process.env) {
     env?.HUB_STORAGE_CONNECTION_STRING || env?.AzureWebJobsStorage || '',
   ).trim();
   const queueEndpoint = String(env?.HUB_DURABLE_QUEUE_ENDPOINT || '').trim();
+  const canaryRepos = parseCsvList(
+    env?.HUB_DURABLE_WORKFLOW_CANARY_REPOS ?? env?.HUB_DURABLE_CANARY_REPOS ?? '',
+    { lowercase: true },
+  );
+  const canaryRooms = parseCsvList(
+    env?.HUB_DURABLE_WORKFLOW_CANARY_ROOMS ?? env?.HUB_DURABLE_CANARY_ROOMS ?? '',
+  );
 
   return {
     mode,
     enabled: mode !== 'off',
     shadowMode: mode === 'shadow',
+    canaryRepos,
+    canaryRooms,
     ingressQueueName,
     bridgeSecret,
     storageConnectionString,
     queueEndpoint,
   };
+}
+
+function matchesCanaryScope({ repo = '', roomId = '', config } = {}) {
+  if (!config) return false;
+  const normalizedRepo = String(repo || '').trim().toLowerCase();
+  const cleanRoomId = String(roomId || '').trim();
+  if (normalizedRepo && Array.isArray(config.canaryRepos) && config.canaryRepos.includes(normalizedRepo)) {
+    return true;
+  }
+  if (cleanRoomId && Array.isArray(config.canaryRooms) && config.canaryRooms.includes(cleanRoomId)) {
+    return true;
+  }
+  return false;
+}
+
+function resolveWorkOrderOrchestration({
+  roomId = '',
+  workOrderId = '',
+  repo = '',
+  sessionType = '',
+  env = process.env,
+} = {}) {
+  const config = getDurableWorkflowConfig(env);
+  if (String(sessionType || '').trim().toLowerCase() === 'direct') {
+    return {
+      orchestrationEngine: ORCHESTRATION_ENGINES.LEGACY_SWEEP,
+      durableInstanceId: '',
+      durableShadowMode: false,
+      mode: config.mode,
+      shouldEmit: false,
+      reason: 'direct_chat_excluded',
+    };
+  }
+  const cleanRoomId = String(roomId || '').trim();
+  const cleanWorkOrderId = String(workOrderId || '').trim();
+  const instanceId = cleanRoomId && cleanWorkOrderId
+    ? buildWorkOrderInstanceId(cleanRoomId, cleanWorkOrderId)
+    : '';
+
+  if (config.mode === 'off') {
+    return {
+      orchestrationEngine: ORCHESTRATION_ENGINES.LEGACY_SWEEP,
+      durableInstanceId: '',
+      durableShadowMode: false,
+      mode: config.mode,
+      shouldEmit: false,
+      reason: 'mode_off',
+    };
+  }
+  if (config.mode === 'shadow') {
+    return {
+      orchestrationEngine: ORCHESTRATION_ENGINES.LEGACY_SWEEP,
+      durableInstanceId: instanceId,
+      durableShadowMode: true,
+      mode: config.mode,
+      shouldEmit: Boolean(instanceId),
+      reason: 'shadow_mode',
+    };
+  }
+  if (config.mode === 'canary') {
+    if (matchesCanaryScope({ repo, roomId: cleanRoomId, config })) {
+      return {
+        orchestrationEngine: ORCHESTRATION_ENGINES.DURABLE_V1,
+        durableInstanceId: instanceId,
+        durableShadowMode: false,
+        mode: config.mode,
+        shouldEmit: Boolean(instanceId),
+        reason: 'canary_matched',
+      };
+    }
+    return {
+      orchestrationEngine: ORCHESTRATION_ENGINES.LEGACY_SWEEP,
+      durableInstanceId: '',
+      durableShadowMode: false,
+      mode: config.mode,
+      shouldEmit: false,
+      reason: 'canary_not_matched',
+    };
+  }
+  return {
+    orchestrationEngine: ORCHESTRATION_ENGINES.DURABLE_V1,
+    durableInstanceId: instanceId,
+    durableShadowMode: false,
+    mode: config.mode,
+    shouldEmit: Boolean(instanceId),
+    reason: 'mode_on',
+  };
+}
+
+function isDurableManagedWorkOrder(order) {
+  return Boolean(
+    order
+    && order.orchestrationEngine === ORCHESTRATION_ENGINES.DURABLE_V1
+    && order.durableShadowMode !== true,
+  );
 }
 
 function sanitizeSegment(value, fallback = 'none') {
@@ -310,16 +428,21 @@ async function emitDurableWorkflowEvent({
   eventType,
   roomId,
   workOrderId,
+  repo,
+  orchestrationEngine,
   sessionType,
   payload = {},
   idempotencyKey,
+  allowWhenOff = false,
+  forceEmit = false,
   env = process.env,
   nowMs,
   queueSender,
   logger,
 } = {}) {
   const config = getDurableWorkflowConfig(env);
-  if (!config.enabled) {
+  const allowStopWhileOff = allowWhenOff === true && eventType === DURABLE_EVENT_TYPES.STOP_OR_SUPERSEDE;
+  if (!config.enabled && !allowStopWhileOff) {
     return { emitted: false, mode: config.mode, skippedReason: 'mode_off' };
   }
   if (String(sessionType || '').trim().toLowerCase() === 'direct') {
@@ -327,6 +450,13 @@ async function emitDurableWorkflowEvent({
   }
   if (!String(roomId || '').trim() || !String(workOrderId || '').trim()) {
     return { emitted: false, mode: config.mode, skippedReason: 'not_work_order' };
+  }
+  if (config.mode === 'canary' && !forceEmit && !allowStopWhileOff) {
+    const effectiveRepo = repo || payload?.repo || '';
+    const isDurableOrder = orchestrationEngine === ORCHESTRATION_ENGINES.DURABLE_V1;
+    if (!isDurableOrder && !matchesCanaryScope({ repo: effectiveRepo, roomId, config })) {
+      return { emitted: false, mode: config.mode, skippedReason: 'canary_not_matched' };
+    }
   }
   if (!config.bridgeSecret) {
     return { emitted: false, mode: config.mode, skippedReason: 'missing_bridge_secret' };
@@ -402,7 +532,9 @@ async function emitDurableWorkflowEvent({
 
 function scheduleDurableWorkflowEvent(options = {}) {
   const config = getDurableWorkflowConfig(options.env);
-  if (!config.enabled) {
+  const allowStopWhileOff = options.allowWhenOff === true
+    && options.eventType === DURABLE_EVENT_TYPES.STOP_OR_SUPERSEDE;
+  if (!config.enabled && !allowStopWhileOff) {
     return { scheduled: false, mode: config.mode, skippedReason: 'mode_off' };
   }
   if (String(options.sessionType || '').trim().toLowerCase() === 'direct') {
@@ -410,6 +542,13 @@ function scheduleDurableWorkflowEvent(options = {}) {
   }
   if (!String(options.roomId || '').trim() || !String(options.workOrderId || '').trim()) {
     return { scheduled: false, mode: config.mode, skippedReason: 'not_work_order' };
+  }
+  if (config.mode === 'canary' && !options.forceEmit && !allowStopWhileOff) {
+    const effectiveRepo = options.repo || options.payload?.repo || '';
+    const isDurableOrder = options.orchestrationEngine === ORCHESTRATION_ENGINES.DURABLE_V1;
+    if (!isDurableOrder && !matchesCanaryScope({ repo: effectiveRepo, roomId: options.roomId, config })) {
+      return { scheduled: false, mode: config.mode, skippedReason: 'canary_not_matched' };
+    }
   }
 
   const task = new Promise((resolve) => {
@@ -426,13 +565,18 @@ function scheduleDurableWorkflowEvent(options = {}) {
 module.exports = {
   DURABLE_WORKFLOW_MODES,
   DEFAULT_DURABLE_WORKFLOW_MODE,
+  ORCHESTRATION_ENGINES,
   DEFAULT_INGRESS_QUEUE,
   DEFAULT_REPLAY_WINDOW_MS,
   DEFAULT_QUEUE_TIMEOUT_MS,
   ENVELOPE_SCHEMA_VERSION,
   DURABLE_EVENT_TYPES,
   normalizeDurableWorkflowMode,
+  parseCsvList,
   getDurableWorkflowConfig,
+  matchesCanaryScope,
+  resolveWorkOrderOrchestration,
+  isDurableManagedWorkOrder,
   buildWorkOrderInstanceId,
   stableStringify,
   buildEventIdempotencyKey,

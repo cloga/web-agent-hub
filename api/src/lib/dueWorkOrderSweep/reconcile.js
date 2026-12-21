@@ -63,7 +63,7 @@ async function reconcileInconclusiveWorkOrder({
   backoffBaseMs = DEFAULT_INCONCLUSIVE_BACKOFF_BASE_MS,
   authorizeOwner = null,
 }) {
-  if (!store || !order || isClosedForSweep(order)) {
+  if (!store || !order || isClosedForSweep(order) || (order.orchestrationEngine === 'durable_v1' && order.durableShadowMode !== true)) {
     return { workOrder: order, changed: false, verdict: 'closed' };
   }
   const gen = workOrderGeneration(order);
@@ -452,7 +452,7 @@ async function reconcileSlaOverdueWorkOrder({
   maxInconclusiveAttempts = DEFAULT_INCONCLUSIVE_MAX_ATTEMPTS,
   backoffBaseMs = DEFAULT_INCONCLUSIVE_BACKOFF_BASE_MS,
 }) {
-  if (!store || !order || isClosedForSweep(order)) {
+  if (!store || !order || isClosedForSweep(order) || (order.orchestrationEngine === 'durable_v1' && order.durableShadowMode !== true)) {
     return { workOrder: order, created: false, compensated: false, mode: 'none' };
   }
   if (!isSlaBreached(order, nowMs) && !currentSlaRecovery(order)) {
@@ -923,7 +923,7 @@ async function collectDuePriorityCandidates({
   let resolvedHostMap = hostMap;
 
   const inspectOrder = async (order) => {
-    if (!order || !order.workOrderId || seenIds.has(order.workOrderId)) return;
+    if (!order || !order.workOrderId || seenIds.has(order.workOrderId) || (order.orchestrationEngine === 'durable_v1' && order.durableShadowMode !== true)) return;
     if (!resolvedHostMap && typeof getHostMap === 'function' && isHighPriorityWorkOrder(order)
       && !hasPendingVerificationBaseRetry(order) && !isClosedForSweep(order)) {
       resolvedHostMap = await getHostMap();

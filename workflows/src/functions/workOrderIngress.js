@@ -70,12 +70,44 @@ export function createWorkOrderIngressHandler(df, {
           ...(payload && typeof payload === 'object' ? payload : {}),
           roomId,
           workOrderId,
-          shadowMode: true,
+          orchestrationEngine: payload?.orchestrationEngine || (envelope.shadowMode ? 'legacy_sweep' : 'durable_v1'),
+          shadowMode: envelope.shadowMode !== false,
         },
       });
       return {
         accepted: true,
         action: 'started',
+        instanceId,
+        idempotencyKey,
+      };
+    }
+
+    if (eventType === DURABLE_EVENT_TYPES.STOP_OR_SUPERSEDE
+      && payload?.terminate === true
+      && typeof client.terminate === 'function') {
+      const existing = typeof client.getStatus === 'function' ? await client.getStatus(instanceId) : null;
+      const runtimeStatus = String(existing?.runtimeStatus || '').trim();
+      if (!runtimeStatus) {
+        return {
+          accepted: true,
+          action: 'not_found',
+          instanceId,
+          idempotencyKey,
+        };
+      }
+      if (['Completed', 'Terminated', 'Failed', 'Canceled'].includes(runtimeStatus)) {
+        return {
+          accepted: true,
+          action: 'already_terminal',
+          runtimeStatus,
+          instanceId,
+          idempotencyKey,
+        };
+      }
+      await client.terminate(instanceId, String(payload?.reason || 'operator_fallback'));
+      return {
+        accepted: true,
+        action: 'terminated',
         instanceId,
         idempotencyKey,
       };

@@ -28,6 +28,10 @@ const { collectMachineLoads, requiredToolchainTaints } = require('../lib/cluster
 const { queuedClaimHostIds, scheduleWorkOrderClaim } = require('../lib/workOrderClaim');
 const { hasHumanBoundary, hasPendingHumanApproval, hasBlockedHumanDecision } = require('../lib/humanBoundaryGate');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
+const {
+  stampWorkOrderOrchestration, emitWorkOrderCreatedLifecycle, emitWorkOrderStoppedLifecycle,
+  emitWorkOrderExecutionReceiptLifecycle, handleWorkOrderFallbackLegacy,
+} = require('../lib/durableWorkOrderCutover');
 
 const crypto = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
@@ -852,6 +856,7 @@ async function settleWorkOrderExecutionReceipt({ store, session, sessionId, host
     const continued = !message.workOrderWait || woResult?.waitExpired || woResult?.completedAppend
       ? await resumePendingAppendDispatch(store, updatedWo, hostAuth.hostId, sessionId) : updatedWo;
     await settleWorkOrderFollowupAndVerification(store, session.workOrderRoomId, continued);
+    emitWorkOrderExecutionReceiptLifecycle(continued, { turnId: message?.turnId, sessionType: session?.type });
   }
 }
 
@@ -2148,10 +2153,12 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     };
     const hook = buildDispatchFollowup(queuedWo, nowIsoQueued);
     if (hook) queuedWo.followupHook = hook;
+    stampWorkOrderOrchestration(queuedWo, { repo: effectiveProjectRepo?.repo || '', sessionType: session.type });
     return queuedWo;
   }
 
   async function publishQueuedOrder(savedQueued, followupDisposition) {
+    emitWorkOrderCreatedLifecycle(savedQueued, { repo: effectiveProjectRepo?.repo || '', sessionType: session.type });
     const queuedSummary = summarizeWorkOrder(savedQueued);
     await sendToGroup({
       group: sessionGroup(sessionId),
@@ -2875,6 +2882,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   };
   const dispatchFollowup = buildDispatchFollowup(workOrder, nowIso);
   if (dispatchFollowup) workOrder.followupHook = dispatchFollowup;
+  stampWorkOrderOrchestration(workOrder, { repo: effectiveProjectRepo?.repo || '', sessionType: session.type });
 
   if (continuationReserved) {
     const discardExecutionSessions = async () => {
@@ -2959,6 +2967,9 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     if (executorReservation && (!workOrderPersisted || executorReservation.temporary)) {
       await releaseFeatureExecutor(store, sessionId, executorReservation, workOrderId);
     }
+  }
+  if (workOrderPersisted) {
+    emitWorkOrderCreatedLifecycle(workOrder, { repo: effectiveProjectRepo?.repo || '', sessionType: session.type });
   }
 
   if (noticeMessage) {
@@ -5273,6 +5284,7 @@ async function stopWorkOrder(store, ref, nowIso, recoverySource) {
   }
 
   if (updatedWo) {
+    emitWorkOrderStoppedLifecycle(updatedWo, { stoppedAt: nowIso });
     await sendToGroup({
       group: sessionGroup(sessionId),
       message: buildEnvelope(
@@ -5461,102 +5473,27 @@ async function handleCancelWorkOrderFollowup(request) {
   };
 }
 
-app.http('sessionWorkOrdersList', {
-  methods: ['GET'],
-  authLevel: 'anonymous',
-  route: 'sessions/{sessionId}/work-orders',
-  handler: handleListWorkOrders,
-});
-
-app.http('sessionWorkOrdersCreate', {
-  methods: ['POST'],
-  authLevel: 'anonymous',
-  route: 'sessions/{sessionId}/work-orders',
-  handler: handleCreateWorkOrder,
-});
-
-app.http('sessionWorkOrdersRetry', {
-  methods: ['POST'],
-  authLevel: 'anonymous',
-  route: 'sessions/{sessionId}/work-orders/{workOrderId}/retry',
-  handler: handleRetryWorkOrder,
-});
-
-app.http('sessionWorkOrdersGet', {
-  methods: ['GET'],
-  authLevel: 'anonymous',
-  route: 'sessions/{sessionId}/work-orders/{workOrderId}',
-  handler: handleGetWorkOrder,
-});
-
-app.http('sessionWorkOrdersAppend', {
-  methods: ['POST'],
-  authLevel: 'anonymous',
-  route: 'sessions/{sessionId}/work-orders/{workOrderId}/append',
-  handler: handleAppendWorkOrder,
-});
-
-app.http('sessionWorkOrdersStop', {
-  methods: ['POST'],
-  authLevel: 'anonymous',
-  route: 'sessions/{sessionId}/work-orders/{workOrderId}/stop',
-  handler: handleStopWorkOrder,
-});
-
-app.http('sessionWorkOrdersDependencies', {
-  methods: ['PATCH'],
-  authLevel: 'anonymous',
-  route: 'sessions/{sessionId}/work-orders/{workOrderId}/dependencies',
-  handler: handleUpdateWorkOrderDependencies,
-});
-
-app.http('sessionWorkOrdersVerify', {
-  methods: ['POST'],
-  authLevel: 'anonymous',
-  route: 'sessions/{sessionId}/work-orders/{workOrderId}/verify',
-  handler: handleVerifyWorkOrder,
-});
-
-app.http('sessionWorkOrdersMergeResult', {
-  methods: ['POST'],
-  authLevel: 'anonymous',
-  route: 'sessions/{sessionId}/work-orders/{workOrderId}/merge-result',
-  handler: handleWorkOrderMergeResult,
-});
-
-app.http('sessionWorkOrdersFollowupGet', {
-  methods: ['GET'],
-  authLevel: 'anonymous',
-  route: 'sessions/{sessionId}/work-orders/{workOrderId}/followup',
-  handler: handleGetWorkOrderFollowup,
-});
-
-app.http('sessionWorkOrdersFollowupUpsert', {
-  methods: ['POST'],
-  authLevel: 'anonymous',
-  route: 'sessions/{sessionId}/work-orders/{workOrderId}/followup',
-  handler: handleUpsertWorkOrderFollowup,
-});
-
-app.http('sessionWorkOrdersFollowupCancel', {
-  methods: ['DELETE'],
-  authLevel: 'anonymous',
-  route: 'sessions/{sessionId}/work-orders/{workOrderId}/followup',
-  handler: handleCancelWorkOrderFollowup,
-});
-
-app.http('sessionRoomAgentsList', {
-  methods: ['GET'],
-  authLevel: 'anonymous',
-  route: 'sessions/{sessionId}/agents',
-  handler: handleListRoomAgents,
-});
+app.http('sessionWorkOrdersList', { methods: ['GET'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders', handler: handleListWorkOrders });
+app.http('sessionWorkOrdersCreate', { methods: ['POST'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders', handler: handleCreateWorkOrder });
+app.http('sessionWorkOrdersRetry', { methods: ['POST'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders/{workOrderId}/retry', handler: handleRetryWorkOrder });
+app.http('sessionWorkOrdersGet', { methods: ['GET'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders/{workOrderId}', handler: handleGetWorkOrder });
+app.http('sessionWorkOrdersAppend', { methods: ['POST'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders/{workOrderId}/append', handler: handleAppendWorkOrder });
+app.http('sessionWorkOrdersStop', { methods: ['POST'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders/{workOrderId}/stop', handler: handleStopWorkOrder });
+app.http('sessionWorkOrdersDependencies', { methods: ['PATCH'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders/{workOrderId}/dependencies', handler: handleUpdateWorkOrderDependencies });
+app.http('sessionWorkOrdersVerify', { methods: ['POST'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders/{workOrderId}/verify', handler: handleVerifyWorkOrder });
+app.http('sessionWorkOrdersMergeResult', { methods: ['POST'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders/{workOrderId}/merge-result', handler: handleWorkOrderMergeResult });
+app.http('sessionWorkOrdersFollowupGet', { methods: ['GET'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders/{workOrderId}/followup', handler: handleGetWorkOrderFollowup });
+app.http('sessionWorkOrdersFollowupUpsert', { methods: ['POST'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders/{workOrderId}/followup', handler: handleUpsertWorkOrderFollowup });
+app.http('sessionWorkOrdersFollowupCancel', { methods: ['DELETE'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders/{workOrderId}/followup', handler: handleCancelWorkOrderFollowup });
+app.http('sessionRoomAgentsList', { methods: ['GET'], authLevel: 'anonymous', route: 'sessions/{sessionId}/agents', handler: handleListRoomAgents });
+app.http('superMasterWorkOrderFallbackLegacy', { methods: ['POST'], authLevel: 'anonymous', route: 'super-master/work-orders/{roomId}/{workOrderId}/fallback-legacy', handler: handleWorkOrderFallbackLegacy });
 
 module.exports = {
   handleListRoomAgents,
   handleListWorkOrders,
   handleGetWorkOrder,
   handleCreateWorkOrder,
+  handleWorkOrderFallbackLegacy,
   dispatchAutomaticWorkOrder,
   repairSuperMasterFinding,
   runSuperMasterAutomationTick,
