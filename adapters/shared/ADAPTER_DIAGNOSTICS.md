@@ -135,6 +135,25 @@ idle stall checks. Both adapters share `adapters/shared/runawayGuard.mjs` inside
   streak. Oversized or unverifiable data does not become an identical observation.
   Fingerprints never enter the live alert or persisted anomaly.
 
+- **Progress Lease**: Track objective progress per scope in windows of `50`
+  non-lifecycle tool calls (`HUB_PROGRESS_LEASE_WINDOW`), tripping soft-brake
+  checkpoint wrap-up after `3` consecutive zero-progress windows
+  (`HUB_PROGRESS_LEASE_MAX_ZERO_WINDOWS`, nudging at `max - 1`). Meaningful file
+  mutations (`edit`, `create`, `apply_patch`, etc. with distinct signatures),
+  commit/push/PR milestones, passing verification runs, or strictly decreasing
+  failure counts renew the lease so legitimate complex tasks are never killed by
+  a crude low fixed call cap.
+- **Monotonic Convergence Detection**: Track normalized failure fingerprints and
+  parsed failure counts across verification/execution attempts (default limit
+  `3`, `HUB_CONVERGENCE_WINDOW_LIMIT`). Repeated identical failure fingerprints
+  without strictly decreasing failure counts nudge at `limit - 1` and trigger a
+  soft-brake checkpoint at `limit`; strictly fewer failures or a passing check
+  resets the streak and renews the progress lease.
+- **Soft-Brake Checkpoint**: Progress-lease and non-converging-rework wrap-ups
+  emit a structured `checkpoint` payload (`reason`, `action`, `requiredFields`,
+  `graceAttempts`, `graceMs`) instructing the agent to preserve/commit verified
+  incremental work and report the concrete blocker before hard-tripping on
+  continued non-lifecycle tool calls.
 - **Root tool calls**: warn at `150` (`HUB_TURN_TOOL_CALL_WARN`), wrap up at
   `300` (`HUB_TURN_TOOL_CALL_CAP`).
 - **Single subagent steps** (Copilot CLI/SDK JSONL/SDK stream, unthrottled per

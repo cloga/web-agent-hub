@@ -24,6 +24,9 @@ test('runawayGuard: resolves default budgets, env overrides, and 0-disables', ()
     criticSubagentStepCap: 160,
     criticRoundWarn: 3,
     criticRoundCap: 0,
+    progressLeaseWindow: 50,
+    progressLeaseMaxZeroWindows: 3,
+    convergenceWindowLimit: 3,
   });
 
   const custom = resolveRunawayBudgets({
@@ -36,6 +39,9 @@ test('runawayGuard: resolves default budgets, env overrides, and 0-disables', ()
       HUB_SUBAGENT_STEP_CAP: 'not-a-number',
       HUB_CRITIC_ROUND_WARN: '2',
       HUB_CRITIC_ROUND_CAP: '4',
+      HUB_PROGRESS_LEASE_WINDOW: '20',
+      HUB_PROGRESS_LEASE_MAX_ZERO_WINDOWS: '4',
+      HUB_CONVERGENCE_WINDOW_LIMIT: '0',
     },
   });
   assert.equal(custom.toolCallWarn, 0);
@@ -46,6 +52,9 @@ test('runawayGuard: resolves default budgets, env overrides, and 0-disables', ()
   assert.equal(custom.subagentStepCap, 200);
   assert.equal(custom.criticRoundWarn, 2);
   assert.equal(custom.criticRoundCap, 4);
+  assert.equal(custom.progressLeaseWindow, 20);
+  assert.equal(custom.progressLeaseMaxZeroWindows, 4);
+  assert.equal(custom.convergenceWindowLimit, 0);
 });
 
 test('runawayGuard: ignores lifecycle tools during counting and wrap-up, and breaches once after grace', () => {
@@ -464,4 +473,124 @@ test('WebAgentHubBridge: uses root fingerprints and persists loop wrap-up withou
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('runawayGuard: progress lease renews on objective progress and emits soft-brake checkpoint after zero-progress windows', () => {
+  const alerts = [];
+  const guard = createTurnRunawayGuard({
+    env: {},
+    toolCallWarn: 0,
+    toolCallCap: 0,
+    progressLeaseWindow: 4,
+    progressLeaseMaxZeroWindows: 3,
+    onWarn: (a) => alerts.push(a),
+  });
+
+  // Productive multi-step task: 3 reads + 1 distinct edit repeated 5 times (20 calls > 4 * 3) must keep renewing lease.
+  for (let round = 1; round <= 5; round += 1) {
+    for (let step = 1; step <= 3; step += 1) {
+      const id = `r-${round}-${step}`;
+      guard.observeRootToolStart('view', id, fingerprintRunawayArgs({ path: `src/f-${round}-${step}.mjs` }));
+      guard.observeToolFinish({
+        callId: id,
+        toolName: 'view',
+        ...fingerprintRunawayOutcome(true, `content-${round}-${step}`, undefined, { toolName: 'view' }),
+      });
+    }
+    const editId = `e-${round}`;
+    guard.observeRootToolStart('edit', editId, fingerprintRunawayArgs({ path: `src/f-${round}.mjs`, change: round }));
+    guard.observeToolFinish({
+      callId: editId,
+      toolName: 'edit',
+      ...fingerprintRunawayOutcome(true, `updated-${round}`, undefined, { toolName: 'edit' }),
+    });
+  }
+  assert.equal(alerts.length, 0);
+  assert.equal(guard.snapshot().stats.leaseRenewals, 5);
+  assert.equal(guard.isBreached(), false);
+
+  // Now stall for 3 consecutive windows (12 zero-progress reads).
+  for (let i = 1; i <= 12; i += 1) {
+    const id = `stall-${i}`;
+    guard.observeRootToolStart('view', id, fingerprintRunawayArgs({ path: `stall-${i}.mjs` }));
+    guard.observeToolFinish({
+      callId: id,
+      toolName: 'view',
+      ...fingerprintRunawayOutcome(true, `stall-content-${i}`, undefined, { toolName: 'view' }),
+    });
+  }
+  assert.deepEqual(alerts.map((a) => a.code), ['progress_lease_nudge', 'progress_lease_wrapup']);
+  const checkpointAlert = alerts[1];
+  assert.equal(checkpointAlert.stage, 'wrapup');
+  assert.equal(checkpointAlert.checkpoint?.reason, 'progress_lease');
+  assert.equal(checkpointAlert.checkpoint?.action, 'commit_incremental_and_report_blocker');
+  assert.match(guard.takePendingNudge(), /Soft-brake checkpoint reached/);
+  assert.equal(guard.isBreached(), false);
+
+  // Continued work past wrap-up grace hard-trips with progress_lease_abort.
+  for (let i = 1; i <= 3; i += 1) {
+    assert.match(guard.denyToolForWrapup('grep', `post-${i}`), /Soft-brake checkpoint reached/);
+  }
+  assert.equal(guard.isBreached(), true);
+  assert.equal(guard.getBreach()?.code, 'progress_lease_abort');
+  assert.equal(guard.snapshot().stats.checkpointsEmitted, 1);
+  assert.doesNotMatch(JSON.stringify(guard.snapshot()), /\b[0-9a-f]{64}\b/);
+});
+
+test('runawayGuard: monotonic convergence detects non-converging rework loops and rewards decreasing failures', () => {
+  const alerts = [];
+  const guard = createTurnRunawayGuard({
+    env: {},
+    toolCallWarn: 0,
+    toolCallCap: 0,
+    progressLeaseWindow: 0,
+    convergenceWindowLimit: 3,
+    onWarn: (a) => alerts.push(a),
+  });
+
+  const runTest = (id, output, success = false) => {
+    guard.observeRootToolStart('powershell', id, fingerprintRunawayArgs({ command: `npm test -- ${id}` }));
+    return guard.observeToolFinish({
+      callId: id,
+      toolName: 'powershell',
+      ...fingerprintRunawayOutcome(success, output, success ? undefined : output, { toolName: 'powershell' }),
+    });
+  };
+
+  // Decreasing failures (5 -> 3 -> 1) are converging and renew lease without warning.
+  const largePrefix = `${'x'.repeat(35_000)}\n`;
+  assert.equal(runTest('t1', `${largePrefix}AssertionError: secret expected 1\nℹ fail 5`), null);
+  assert.equal(runTest('t2', `${largePrefix}AssertionError: secret expected 1\nℹ fail 3`), null);
+  assert.equal(runTest('t3', `${largePrefix}AssertionError: secret expected 1\nℹ fail 1`), null);
+  assert.equal(alerts.length, 0);
+  assert.equal(guard.snapshot().stats.leaseRenewals, 2);
+
+  // Passing run resets convergence cleanly.
+  assert.equal(runTest('t4', 'ℹ pass 12\nℹ fail 0', true), null);
+  assert.equal(guard.snapshot().stats.leaseRenewals, 3);
+
+  // Non-converging rework: edit + same failure fingerprint with non-decreasing failure count (2 -> 2 -> 3).
+  for (let i = 1; i <= 3; i += 1) {
+    const editId = `rework-edit-${i}`;
+    guard.observeRootToolStart('edit', editId, fingerprintRunawayArgs({ path: 'src/a.mjs', attempt: i }));
+    guard.observeToolFinish({
+      callId: editId,
+      toolName: 'edit',
+      ...fingerprintRunawayOutcome(true, `edited-${i}`, undefined, { toolName: 'edit' }),
+    });
+    const failCount = i === 3 ? 3 : 2;
+    runTest(`rework-test-${i}`, `2026-12-21T12:00:0${i}Z 12${i}ms\nTypeError: private cannot read x\n${failCount} failed`);
+  }
+
+  assert.deepEqual(alerts.map((a) => a.code), ['non_converging_rework_nudge', 'non_converging_rework_wrapup']);
+  assert.equal(alerts[1].checkpoint?.reason, 'non_converging_rework');
+  assert.match(guard.takePendingNudge(), /Soft-brake checkpoint reached/);
+  assert.equal(guard.isBreached(), false);
+
+  for (let i = 1; i <= 3; i += 1) {
+    guard.observeRootToolStart('edit', `after-cp-${i}`);
+  }
+  assert.equal(guard.isBreached(), true);
+  assert.equal(guard.getBreach()?.code, 'non_converging_rework_abort');
+  assert.doesNotMatch(JSON.stringify(guard.snapshot()), /secret|private|\b[0-9a-f]{64}\b/);
 });

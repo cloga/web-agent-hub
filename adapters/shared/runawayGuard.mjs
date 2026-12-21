@@ -10,6 +10,9 @@ export const DEFAULT_CRITIC_SUBAGENT_STEP_WARN = 60;
 export const DEFAULT_CRITIC_SUBAGENT_STEP_CAP = 160;
 export const DEFAULT_CRITIC_ROUND_WARN = 3;
 export const DEFAULT_CRITIC_ROUND_CAP = 0;
+export const DEFAULT_PROGRESS_LEASE_WINDOW = 50;
+export const DEFAULT_PROGRESS_LEASE_MAX_ZERO_WINDOWS = 3;
+export const DEFAULT_CONVERGENCE_WINDOW_LIMIT = 3;
 
 const MAX_ALERTS = 8;
 const MAX_TRACKED_SUBAGENTS = 64;
@@ -17,11 +20,22 @@ const MAX_TRACKED_ROOT_TOOL_IDS = 2048;
 const WINDOW_SIZE = 20;
 const MAX_PATTERNS = 64;
 const MAX_FINGERPRINT_CHARS = 32_768;
+const MAX_OUTCOME_TEXT_CHARS = 16_384;
 const WRAPUP_GRACE_MS = 15_000;
 const WRAPUP_GRACE_ATTEMPTS = 2;
 const WRAPUP_INSTRUCTION = 'Stop calling exploratory or write tools. Return your final summary or structured verdict now, including any unresolved limits.';
+const CHECKPOINT_WRAPUP_INSTRUCTION = 'Soft-brake checkpoint reached. Stop exploratory or rework tool calls. Preserve or commit verified incremental work if safe, then return a concise checkpoint summary with: (1) completed work, (2) the concrete blocker or non-converging failure, and (3) the minimum unblock condition or next step.';
 const VOLATILE_KEY = /^(?:(?:tool_?)?call_?id|request_?id|timestamp|traceparent|tracestate|trace_?id|span_?id)$/i;
 const CRITIC_SUBAGENT_RE = /(?:^|[^a-z])(?:critic|code[-_ ]?review(?:er)?|security[-_ ]?review(?:er)?)(?:[^a-z]|$)/i;
+const FILE_MUTATING_TOOL_RE = /^(?:edit|create|apply_patch|patch|write_file|create_file|delete_file|str_replace_editor|replace_string_in_file|multi_replace_string_in_file|insert_edit_into_file|edit_file|update_file)$/;
+const VERIFICATION_TOOL_RE = /^(?:powershell|bash|shell|sh|zsh|cmd|terminal|run_in_terminal|run_command|exec|execute|run_tests|test|build|lint)$/;
+const MILESTONE_TOOL_RE = /^(?:create_pull_request|create_issue|merge_pull_request|git_commit|git_push)$/;
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[a-zA-Z]/g;
+const FAILURE_LINE_RE = /\b(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|Error|FAIL|FAILED|ERR_[A-Z0-9_]+|error TS\d+|not ok \d+|expected|received|Traceback|Exception|panic:)\b/i;
+const GIT_COMMIT_OUT_RE = /\[[\w/.-]+\s+[0-9a-f]{7,40}\]/;
+const GITHUB_ITEM_URL_RE = /https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/(?:pull|issues)\/\d+/i;
+const GIT_PUSH_OUT_RE = /\bTo\s+(?:https?:\/\/|git@)\S+[\s\S]{0,200}->\s*\S+/;
+const TEST_PASS_RE = /(?:(?:^|\n)\s*(?:ℹ\s*)?(?:pass\s+[1-9]\d*|fail\s+0)\b|\b[1-9]\d*\s+passed\b|\b0\s+failed\b|\ball\s+tests\s+passed\b)/i;
 
 // Drop unrepresentable payloads rather than equating different data with the same truncated prefix.
 function fingerprint(value) {
@@ -72,11 +86,149 @@ export function fingerprintRunawayArgs(args) {
   return args === undefined ? undefined : fingerprint(args) ?? null;
 }
 
-export function fingerprintRunawayOutcome(success, result, error) {
+function extractOutcomeText(value, depth = 0) {
+  if (depth > 4 || value === null || value === undefined) return '';
+  if (typeof value === 'string') {
+    if (value.length <= MAX_OUTCOME_TEXT_CHARS) return value;
+    return `${value.slice(0, 4096)}\n${value.slice(-(MAX_OUTCOME_TEXT_CHARS - 4097))}`;
+  }
+  if (Array.isArray(value)) {
+    const parts = [];
+    let len = 0;
+    for (const item of value) {
+      const part = extractOutcomeText(item, depth + 1);
+      if (!part) continue;
+      parts.push(part);
+      len += part.length;
+      if (len >= MAX_OUTCOME_TEXT_CHARS) break;
+    }
+    return parts.join('\n').slice(0, MAX_OUTCOME_TEXT_CHARS);
+  }
+  if (typeof value === 'object') {
+    const candidates = [value.text, value.content, value.stdout, value.stderr, value.message, value.output];
+    const parts = [];
+    for (const item of candidates) {
+      const part = extractOutcomeText(item, depth + 1);
+      if (part) parts.push(part);
+    }
+    return parts.join('\n').slice(0, MAX_OUTCOME_TEXT_CHARS);
+  }
+  return '';
+}
+
+function normalizeToolName(toolName) {
+  return safeToolIdentifier(typeof toolName === 'string' ? toolName.trim().toLowerCase() : '');
+}
+
+function extractFailureCount(text, success) {
+  if (text) {
+    const patterns = [
+      /(?:^|\n)\s*(?:ℹ\s*)?fail\s+(\d+)\b/i,
+      /\b(\d+)\s+failed\b/i,
+      /\bFound\s+(\d+)\s+errors?\b/i,
+      /\b(\d+)\s+(?:test\s+)?failures?\b/i,
+    ];
+    for (const re of patterns) {
+      const match = text.match(re);
+      if (match) {
+        const count = Number(match[1]);
+        if (Number.isSafeInteger(count) && count >= 0) {
+          if (success === true && count > 0) continue;
+          return count;
+        }
+      }
+    }
+    if (success === false) {
+      const errMatch = text.match(/\b(\d+)\s+errors?\b/i);
+      if (errMatch) {
+        const count = Number(errMatch[1]);
+        if (Number.isSafeInteger(count) && count > 0) return count;
+      }
+      const tapFails = text.match(/^not ok \d+/gm);
+      if (tapFails && tapFails.length > 0) return tapFails.length;
+      const tsErrors = text.match(/\berror\s+TS\d+:/g);
+      if (tsErrors && tsErrors.length > 0) return tsErrors.length;
+      return 1;
+    }
+    if (success === true && (/\b0\s+errors?\b/i.test(text) || TEST_PASS_RE.test(text))) {
+      return 0;
+    }
+  }
+  return success === false ? 1 : undefined;
+}
+
+function fingerprintFailureText(text) {
+  if (!text) return undefined;
+  const clean = text.replace(ANSI_ESCAPE_RE, '').replace(/\r\n?/g, '\n');
+  const lines = clean.split('\n').map((line) => line.trim()).filter(Boolean);
+  if (lines.length === 0) return undefined;
+  const matched = lines.filter((line) => FAILURE_LINE_RE.test(line)).slice(0, 24);
+  const selected = (matched.length > 0 ? matched : lines.slice(-12)).join('\n').slice(0, 2048);
+  const normalized = selected
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, '<ts>')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|µs|us|ns|s)\b/gi, '<dur>')
+    .replace(/\b(pass|fail|passed|failed|skipped|errors?|failures?|found)\s+\d+\b/gi, '$1 <n>')
+    .replace(/\b\d+\s+(passed|failed|skipped|errors?|failures?)\b/gi, '<n> $1')
+    .replace(/\b[0-9a-f]{8,64}\b/gi, '<hex>')
+    .replace(/\bwah-[a-z0-9-]+\b/gi, '<tmp>')
+    .replace(/\bpid[=: ]+\d+\b/gi, 'pid=<pid>')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized) return undefined;
+  return createHash('sha256').update(normalized).digest('hex');
+}
+
+export function extractRunawayProgressSignal({ toolName, success, result, error } = {}) {
+  if (typeof success !== 'boolean') return {};
+  const normalizedTool = normalizeToolName(toolName);
+  const rawDetail = success ? result : (typeof error === 'string' ? error : error?.message ?? result);
+  const text = extractOutcomeText(rawDetail) || (!success ? extractOutcomeText(result) : '');
+  const signal = {};
+
+  if (success) {
+    if (MILESTONE_TOOL_RE.test(normalizedTool)) {
+      signal.progressKind = 'git_commit_or_pr';
+    } else if (VERIFICATION_TOOL_RE.test(normalizedTool)) {
+      if (GIT_COMMIT_OUT_RE.test(text) || GITHUB_ITEM_URL_RE.test(text) || GIT_PUSH_OUT_RE.test(text)) {
+        signal.progressKind = 'git_commit_or_pr';
+      } else if (TEST_PASS_RE.test(text)) {
+        signal.progressKind = 'test_pass';
+      }
+    } else if (FILE_MUTATING_TOOL_RE.test(normalizedTool)) {
+      signal.progressKind = 'file_change';
+    }
+    const fc = extractFailureCount(text, true);
+    if (fc === 0) signal.failureCount = 0;
+    return signal;
+  }
+
+  const failureCount = extractFailureCount(text, false);
+  if (failureCount !== undefined) signal.failureCount = failureCount;
+  const failureFingerprint = fingerprintFailureText(text);
+  if (failureFingerprint) signal.failureFingerprint = failureFingerprint;
+  return signal;
+}
+
+export function hasRunawayOutcome(outcome) {
+  return Boolean(outcome && (
+    outcome.outcomeHash
+    || outcome.progressKind
+    || outcome.failureFingerprint
+    || outcome.failureCount !== undefined
+  ));
+}
+
+export function fingerprintRunawayOutcome(success, result, error, { toolName } = {}) {
   if (typeof success !== 'boolean') return {};
   const outcomeKind = success ? 'success' : 'error';
   const detail = success ? result : typeof error === 'string' ? error : error?.message ?? result;
-  return { outcomeKind, outcomeHash: !success && detail === '' ? undefined : fingerprint(detail) };
+  const outcomeHash = !success && detail === '' ? undefined : fingerprint(detail);
+  const signal = extractRunawayProgressSignal({ toolName, success, result, error });
+  return {
+    outcomeKind,
+    ...(outcomeHash ? { outcomeHash } : {}),
+    ...signal,
+  };
 }
 
 function remember(map, key, value, limit) {
@@ -141,6 +293,9 @@ export function resolveRunawayBudgets({
   criticSubagentStepCap,
   criticRoundWarn,
   criticRoundCap,
+  progressLeaseWindow,
+  progressLeaseMaxZeroWindows,
+  convergenceWindowLimit,
 } = {}) {
   return {
     toolCallWarn: parseBudget(toolCallWarn ?? env?.HUB_TURN_TOOL_CALL_WARN, DEFAULT_TURN_TOOL_CALL_WARN),
@@ -157,6 +312,18 @@ export function resolveRunawayBudgets({
     ),
     criticRoundWarn: parseBudget(criticRoundWarn ?? env?.HUB_CRITIC_ROUND_WARN, DEFAULT_CRITIC_ROUND_WARN),
     criticRoundCap: parseBudget(criticRoundCap ?? env?.HUB_CRITIC_ROUND_CAP, DEFAULT_CRITIC_ROUND_CAP),
+    progressLeaseWindow: parseBudget(
+      progressLeaseWindow ?? env?.HUB_PROGRESS_LEASE_WINDOW,
+      DEFAULT_PROGRESS_LEASE_WINDOW,
+    ),
+    progressLeaseMaxZeroWindows: parseBudget(
+      progressLeaseMaxZeroWindows ?? env?.HUB_PROGRESS_LEASE_MAX_ZERO_WINDOWS,
+      DEFAULT_PROGRESS_LEASE_MAX_ZERO_WINDOWS,
+    ),
+    convergenceWindowLimit: parseBudget(
+      convergenceWindowLimit ?? env?.HUB_CONVERGENCE_WINDOW_LIMIT,
+      DEFAULT_CONVERGENCE_WINDOW_LIMIT,
+    ),
   };
 }
 
@@ -173,6 +340,10 @@ export function createTurnRunawayGuard({
   let criticRounds = 0;
   let maxSubagentSteps = 0;
   let maxCriticSubagentSteps = 0;
+  let leaseRenewals = 0;
+  let maxZeroProgressWindows = 0;
+  let nonConvergingStreaks = 0;
+  let checkpointsEmitted = 0;
   let criticRoundWarned = false;
   let wrapup = null;
   let wrapupAttempts = 0;
@@ -181,8 +352,12 @@ export function createTurnRunawayGuard({
   let breach = null;
   let latestAlert = null;
   const alerts = [];
-  const newScope = (label) => ({ label, steps: 0, sequence: 0, warned: false, started: false, ids: new Map(),
-    waiting: [], window: [], patterns: new Map(), notice: undefined });
+  const newScope = (label) => ({
+    label, steps: 0, sequence: 0, warned: false, started: false, ids: new Map(),
+    waiting: [], window: [], patterns: new Map(), notice: undefined,
+    leaseCalls: 0, zeroProgressWindows: 0, leaseNudged: false, lastProgressSignature: '',
+    convergence: { fingerprint: '', minFailureCount: Infinity, streak: 0, nudged: false },
+  });
   const root = newScope('');
   const subagents = new Map();
   const graceIds = new Map();
@@ -209,13 +384,35 @@ export function createTurnRunawayGuard({
     return alert;
   };
 
-  const enterWrapup = (scope, details, description, abortCode, loop = false) => {
-    wrapup = { ...details, abortCode, description, loop };
+  const enterWrapup = (scope, details, description, abortCode, { loop = false, checkpointReason = '' } = {}) => {
+    const isCheckpoint = Boolean(checkpointReason);
+    const checkpoint = isCheckpoint ? {
+      reason: checkpointReason,
+      action: 'commit_incremental_and_report_blocker',
+      requiredFields: ['completed_work', 'concrete_blocker', 'next_step'],
+      graceAttempts: WRAPUP_GRACE_ATTEMPTS,
+      graceMs: WRAPUP_GRACE_MS,
+    } : undefined;
+    if (isCheckpoint) checkpointsEmitted += 1;
+    const instruction = isCheckpoint ? CHECKPOINT_WRAPUP_INSTRUCTION : WRAPUP_INSTRUCTION;
+    const prefix = checkpointReason === 'progress_lease'
+      ? '进展租约软刹车'
+      : checkpointReason === 'non_converging_rework'
+        ? '非收敛返工软刹车'
+        : loop
+          ? '重复工具循环'
+          : '运行预算上限';
+    wrapup = { ...details, abortCode, description, loop, checkpointReason, instruction };
     wrapupDeadline = now() + WRAPUP_GRACE_MS;
     return emitWarning(scope, {
-      ...details, stage: 'wrapup', severity: 'warning',
-      label: `${loop ? '重复工具循环' : '运行预算上限'}：${description}，已请求停止工具调用并输出结论。`,
-    }, WRAPUP_INSTRUCTION);
+      ...details,
+      stage: 'wrapup',
+      severity: 'warning',
+      ...(checkpoint ? { checkpoint } : {}),
+      label: isCheckpoint
+        ? `${prefix}：${description}，已触发检查点收尾，请保留增量成果并回报具体阻塞点。`
+        : `${prefix}：${description}，已请求停止工具调用并输出结论。`,
+    }, instruction);
   };
 
   const countWrapupAttempt = (callId, key) => {
@@ -225,15 +422,129 @@ export function createTurnRunawayGuard({
     if (id) remember(graceIds, id, true, WRAPUP_GRACE_ATTEMPTS + 1);
     // Only renewed tool activity exhausts the grace period, not time spent writing the final answer.
     if (++wrapupAttempts <= WRAPUP_GRACE_ATTEMPTS && now() < wrapupDeadline) return null;
-    const { abortCode, description, loop, count, limit, subagentLabel } = wrapup;
+    const { abortCode, description, loop, checkpointReason, count, limit, subagentLabel } = wrapup;
+    const prefix = checkpointReason === 'progress_lease'
+      ? '进展租约熔断'
+      : checkpointReason === 'non_converging_rework'
+        ? '非收敛返工熔断'
+        : loop
+          ? '重复工具循环熔断'
+          : '运行预算熔断';
     breach = {
       code: abortCode, stage: 'breach', severity: 'error', count, limit,
       ...(subagentLabel ? { subagentLabel } : {}),
-      label: `${loop ? '重复工具循环熔断' : '运行预算熔断'}：${description}，收尾后仍在调用工具，已中止本轮。`,
+      label: `${prefix}：${description}，收尾后仍在调用工具，已中止本轮。`,
     };
     recordAlert(breach);
     onBreach?.(breach);
     return breach;
+  };
+
+  const renewLease = (scope) => {
+    scope.leaseCalls = 0;
+    scope.zeroProgressWindows = 0;
+    scope.leaseNudged = false;
+    leaseRenewals += 1;
+  };
+
+  const closeLeaseWindow = (scope) => {
+    const { progressLeaseWindow, progressLeaseMaxZeroWindows } = budgets;
+    if (wrapup || progressLeaseWindow <= 0 || progressLeaseMaxZeroWindows <= 0) return null;
+    scope.leaseCalls = 0;
+    scope.zeroProgressWindows += 1;
+    maxZeroProgressWindows = Math.max(maxZeroProgressWindows, scope.zeroProgressWindows);
+    const sub = scope.label ? { subagentLabel: scope.label } : {};
+    const who = scope.label ? `子代理 ${scope.label}` : '本轮执行';
+    if (scope.zeroProgressWindows >= progressLeaseMaxZeroWindows) {
+      return enterWrapup(
+        scope,
+        { code: 'progress_lease_wrapup', count: scope.zeroProgressWindows, limit: progressLeaseMaxZeroWindows, ...sub },
+        `${who}连续 ${scope.zeroProgressWindows} 个窗口（每窗 ${progressLeaseWindow} 次调用）无客观进展`,
+        'progress_lease_abort',
+        { checkpointReason: 'progress_lease' },
+      );
+    }
+    const nudgeAt = Math.max(1, progressLeaseMaxZeroWindows - 1);
+    if (scope.zeroProgressWindows >= nudgeAt && !scope.leaseNudged) {
+      scope.leaseNudged = true;
+      return emitWarning(scope, {
+        code: 'progress_lease_nudge',
+        stage: 'nudge',
+        severity: 'warning',
+        count: scope.zeroProgressWindows,
+        limit: progressLeaseMaxZeroWindows,
+        ...sub,
+        label: `进展租约提醒：${who}已连续 ${scope.zeroProgressWindows}/${progressLeaseMaxZeroWindows} 个窗口无客观进展。`,
+      }, 'Produce verifiable progress (meaningful code edit, passing check, or commit) or prepare to summarize the concrete blocker.');
+    }
+    return null;
+  };
+
+  const evaluateProgressAndConvergence = (scope, entry) => {
+    const { toolName, argsHash, outcomeKind, outcomeHash, progressKind, failureCount, failureFingerprint, explicitConvergence } = entry;
+    if (outcomeKind === 'success' && (failureCount === 0 || progressKind === 'test_pass')) {
+      scope.convergence = { fingerprint: '', minFailureCount: Infinity, streak: 0, nudged: false };
+      renewLease(scope);
+      return null;
+    }
+    if (progressKind) {
+      const sig = `${progressKind}:${toolName || ''}:${argsHash || ''}:${outcomeHash || ''}`;
+      if (progressKind !== 'file_change' || sig !== scope.lastProgressSignature) {
+        scope.lastProgressSignature = sig;
+        renewLease(scope);
+      }
+      return null;
+    }
+    if (failureFingerprint && (outcomeKind === 'error' || (Number.isSafeInteger(failureCount) && failureCount > 0))) {
+      const eligible = Boolean(
+        explicitConvergence
+        || VERIFICATION_TOOL_RE.test(toolName || '')
+        || (Number.isSafeInteger(failureCount) && failureCount > 1),
+      );
+      if (!eligible) return null;
+      const count = Number.isSafeInteger(failureCount) && failureCount > 0 ? failureCount : 1;
+      const conv = scope.convergence;
+      if (conv.fingerprint === failureFingerprint) {
+        if (count < conv.minFailureCount) {
+          conv.minFailureCount = count;
+          conv.streak = 1;
+          conv.nudged = false;
+          renewLease(scope);
+          return null;
+        }
+        conv.streak += 1;
+        nonConvergingStreaks = Math.max(nonConvergingStreaks, conv.streak);
+        const { convergenceWindowLimit } = budgets;
+        if (convergenceWindowLimit <= 0) return null;
+        const sub = scope.label ? { subagentLabel: scope.label } : {};
+        const who = scope.label ? `子代理 ${scope.label}` : '本轮执行';
+        if (conv.streak >= convergenceWindowLimit) {
+          return enterWrapup(
+            scope,
+            { code: 'non_converging_rework_wrapup', count: conv.streak, limit: convergenceWindowLimit, ...sub },
+            `${who}连续 ${conv.streak} 次出现相同失败指纹且失败数未收敛`,
+            'non_converging_rework_abort',
+            { checkpointReason: 'non_converging_rework' },
+          );
+        }
+        const nudgeAt = Math.max(2, convergenceWindowLimit - 1);
+        if (conv.streak >= nudgeAt && !conv.nudged) {
+          conv.nudged = true;
+          return emitWarning(scope, {
+            code: 'non_converging_rework_nudge',
+            stage: 'nudge',
+            severity: 'warning',
+            count: conv.streak,
+            limit: convergenceWindowLimit,
+            ...sub,
+            label: `非收敛返工提醒：${who}已连续 ${conv.streak}/${convergenceWindowLimit} 次命中相同失败指纹且失败数未下降。`,
+          }, 'Failure fingerprint repeated without decreasing failure count. Change root-cause strategy instead of repeating similar rework.');
+        }
+      } else {
+        scope.convergence = { fingerprint: failureFingerprint, minFailureCount: count, streak: 1, nudged: false };
+      }
+    }
+    return null;
   };
 
   const budgetAlert = (scope, code, count, warnLimit, capLimit, what, capExceeded, warnExceeded, warnOnce = true) => {
@@ -254,71 +565,125 @@ export function createTurnRunawayGuard({
   const flushObservations = (scope) => {
     let alert = null;
     while (scope.waiting[0]?.finished && !wrapup) {
-      const { toolName, argsHash, outcomeHash, outcomeKind, sequence } = scope.waiting.shift();
+      const entry = scope.waiting.shift();
+      const { toolName, argsHash, outcomeHash, outcomeKind, sequence } = entry;
       scope.window.push({ toolName, argsHash, outcomeKind, outcomeHash });
       if (scope.window.length > WINDOW_SIZE) scope.window.shift();
       const loop = detectLoop(scope.window);
-      if (!loop) continue;
-      const { code, count, limit, description, key } = loop;
-      const details = { count, limit, ...(scope.label ? { subagentLabel: scope.label } : {}) };
-      const nudgedAt = scope.patterns.get(key);
-      if (nudgedAt === undefined) {
-        remember(scope.patterns, key, scope.sequence, MAX_PATTERNS);
-        alert = emitWarning(scope, {
-          ...details, code: `${code}_nudge`, stage: 'nudge', severity: 'warning',
-          label: `重复工具循环提醒：${description}。`,
-        }, 'Do not repeat this pattern. Try a different approach, or summarize what you know.');
-      } else if (count >= limit && sequence > nudgedAt) {
-        alert = enterWrapup(scope, { ...details, code: `${code}_wrapup` }, description, `${code}_abort`, true);
+      if (loop) {
+        const { code, count, limit, description, key } = loop;
+        const details = { count, limit, ...(scope.label ? { subagentLabel: scope.label } : {}) };
+        const nudgedAt = scope.patterns.get(key);
+        if (nudgedAt === undefined) {
+          remember(scope.patterns, key, scope.sequence, MAX_PATTERNS);
+          alert = emitWarning(scope, {
+            ...details, code: `${code}_nudge`, stage: 'nudge', severity: 'warning',
+            label: `重复工具循环提醒：${description}。`,
+          }, 'Do not repeat this pattern. Try a different approach, or summarize what you know.');
+        } else if (count >= limit && sequence > nudgedAt) {
+          alert = enterWrapup(scope, { ...details, code: `${code}_wrapup` }, description, `${code}_abort`, { loop: true });
+        }
+      }
+      if (!wrapup) {
+        const convAlert = evaluateProgressAndConvergence(scope, entry);
+        if (convAlert) alert = convAlert;
+      }
+      if (!wrapup && budgets.progressLeaseWindow > 0 && budgets.progressLeaseMaxZeroWindows > 0
+        && scope.leaseCalls >= budgets.progressLeaseWindow) {
+        const leaseAlert = closeLeaseWindow(scope);
+        if (leaseAlert) alert = leaseAlert;
       }
     }
     return alert;
   };
 
   const observeStart = (scope, key, name, callId, argsHash) => {
-    if (breach || isTurnLifecycleToolName(name)) return false;
-    const toolName = safeToolIdentifier(typeof name === 'string' ? name.trim().toLowerCase() : '');
+    if (breach || isTurnLifecycleToolName(name)) return { counted: false, alert: null };
+    const toolName = normalizeToolName(name);
     if (callId && scope.ids.has(callId)) {
       const pending = scope.waiting.find((entry) => entry.callId === callId && !entry.finished);
       if (pending) {
         pending.toolName ||= toolName;
         if (pending.argsHash === undefined) pending.argsHash = argsHash;
       }
-      return false;
+      return { counted: false, alert: null };
     }
     if (callId) remember(scope.ids, callId, true, scope === root ? MAX_TRACKED_ROOT_TOOL_IDS : WINDOW_SIZE * 2);
     if (wrapup) {
       countWrapupAttempt(callId, key);
-      return false;
+      return { counted: false, alert: null };
     }
+    let startAlert = null;
+    if (budgets.progressLeaseWindow > 0 && budgets.progressLeaseMaxZeroWindows > 0
+      && scope.leaseCalls >= budgets.progressLeaseWindow) {
+      startAlert = closeLeaseWindow(scope);
+      if (wrapup) return { counted: false, alert: startAlert };
+    }
+    scope.leaseCalls += 1;
     scope.waiting.push({ callId, toolName, argsHash, finished: !callId, sequence: ++scope.sequence });
     if (scope.waiting.length > WINDOW_SIZE) {
       scope.waiting.shift();
       scope.window.length = 0; // A missing result must not join two otherwise unrelated sequences.
     }
-    flushObservations(scope);
-    return true;
+    const flushAlert = flushObservations(scope);
+    return { counted: true, alert: flushAlert || startAlert };
   };
 
   const observeRootToolStart = (toolName, callId, argsHash) => {
-    if (!observeStart(root, '', toolName, subKey(callId), argsHash)) return null;
+    const { counted, alert: startAlert } = observeStart(root, '', toolName, subKey(callId), argsHash);
+    if (!counted) return startAlert;
     rootToolCalls += 1;
-    if (wrapup) return null;
+    if (wrapup) return startAlert;
     const { toolCallWarn, toolCallCap } = budgets;
     const alert = budgetAlert(root, 'tool_call', rootToolCalls, toolCallWarn, toolCallCap, '本轮工具调用次数',
       rootToolCalls >= toolCallCap, rootToolCalls >= toolCallWarn, !root.warned);
     if (alert) root.warned = true;
-    return alert;
+    return alert || startAlert;
   };
 
-  const observeToolFinish = ({ callId, argsHash, outcomeKind, outcomeHash, subId } = {}) => {
+  const observeToolFinish = ({
+    callId,
+    toolName,
+    argsHash,
+    outcomeKind,
+    outcomeHash,
+    progressKind,
+    failureCount,
+    failureFingerprint,
+    subId,
+  } = {}) => {
     if (wrapup || !subKey(callId)) return null;
     const scope = subId ? subagents.get(subKey(subId)) : root;
     const entry = scope?.waiting.find((item) => item.callId === callId && !item.finished);
     if (!entry) return null;
+    if (!entry.toolName && toolName) entry.toolName = normalizeToolName(toolName);
     if (entry.argsHash === undefined) entry.argsHash = argsHash;
-    Object.assign(entry, { finished: true, outcomeKind, outcomeHash });
+    Object.assign(entry, {
+      finished: true,
+      outcomeKind,
+      outcomeHash,
+      ...(progressKind ? { progressKind } : {}),
+      ...(failureCount !== undefined ? { failureCount } : {}),
+      ...(failureFingerprint ? { failureFingerprint } : {}),
+    });
     return flushObservations(scope);
+  };
+
+  const observeProgress = ({ kind, hash, failureCount, failureFingerprint, subId } = {}) => {
+    if (breach || wrapup) return null;
+    const key = subKey(subId);
+    const scope = key ? subagents.get(key) : root;
+    if (!scope) return null;
+    return evaluateProgressAndConvergence(scope, {
+      toolName: '',
+      argsHash: hash,
+      outcomeKind: failureFingerprint ? 'error' : 'success',
+      outcomeHash: hash,
+      progressKind: kind,
+      failureCount,
+      failureFingerprint,
+      explicitConvergence: Boolean(failureFingerprint),
+    });
   };
 
   const observeSubagentEvent = (event) => {
@@ -347,23 +712,26 @@ export function createTurnRunawayGuard({
       return alert;
     }
     const steps = Number.isSafeInteger(event.steps) ? event.steps : 0;
-    if (steps <= scope.steps || !observeStart(scope, key, toolName, key ? subKey(event.callId) : '', event.argsHash)) return null;
+    if (steps <= scope.steps) return null;
+    const { counted, alert: startAlert } = observeStart(scope, key, toolName, key ? subKey(event.callId) : '', event.argsHash);
+    if (!counted) return startAlert;
     scope.steps = steps;
     maxSubagentSteps = Math.max(steps, maxSubagentSteps);
     if (isCritic) maxCriticSubagentSteps = Math.max(steps, maxCriticSubagentSteps);
-    if (wrapup) return null;
+    if (wrapup) return startAlert;
     const warn = isCritic ? budgets.criticSubagentStepWarn : budgets.subagentStepWarn;
     const cap = isCritic ? budgets.criticSubagentStepCap : budgets.subagentStepCap;
     const alert = budgetAlert(scope, isCritic ? 'critic_subagent_step' : 'subagent_step', steps, warn, cap,
       `子代理 ${scope.label} 的工具步数`, steps >= cap, steps >= warn, !scope.warned);
     if (alert) scope.warned = true;
-    return alert;
+    return alert || startAlert;
   };
 
   return {
     budgets,
     observeRootToolStart,
     observeToolFinish,
+    observeProgress,
     observeSubagentEvent,
     takePendingNudge(subId = '') {
       if (breach) return;
@@ -381,7 +749,7 @@ export function createTurnRunawayGuard({
     denyToolForWrapup(toolName, callId, subId) {
       if (!wrapup || isTurnLifecycleToolName(toolName)) return;
       countWrapupAttempt(subKey(callId), subKey(subId));
-      return WRAPUP_INSTRUCTION;
+      return wrapup.instruction || WRAPUP_INSTRUCTION;
     },
     isBreached: () => Boolean(breach),
     getLatestAlert: () => latestAlert,
@@ -395,6 +763,10 @@ export function createTurnRunawayGuard({
         maxSubagentSteps,
         maxCriticSubagentSteps,
         criticRounds,
+        leaseRenewals,
+        maxZeroProgressWindows,
+        nonConvergingStreaks,
+        checkpointsEmitted,
       },
     }),
   };
