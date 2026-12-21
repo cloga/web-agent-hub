@@ -1225,7 +1225,7 @@ async function checkGameNavigation(page, touch) {
   await checkCurrent(page, '.game-match-subitem');
 }
 
-for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US', 'en'], [390, 844, true, 'zh-TW', 'zh-CN']]) {
+for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US', 'en'], [360, 800, true, 'zh-TW', 'zh-CN']]) {
   test(`real browser: bilingual sidebar at ${width}×${height}: alignment, selection, actions and persisted language`, { timeout: 60000 }, async t => {
     const site = await serveLocalSite(); t.after(() => site.close());
     const browser = await launchBrowser(); t.after(() => browser.close());
@@ -1285,6 +1285,27 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
       }
     }
     await projectRows.first().waitFor();
+    const item = projectRows.locator('.project-list-item');
+    const leading = await item.evaluate(el => {
+      const icon = el.firstElementChild;
+      const { x, y, width, height } = icon.getBoundingClientRect();
+      const row = el.getBoundingClientRect();
+      const sidebar = el.closest('.sidebar');
+      const peers = ['.sm-entry-icon', '[data-sidebar-disclosure="machines"] .sidebar-section-icon',
+        '[data-sidebar-disclosure="games"] .sidebar-section-icon', '.game-entity-main .sidebar-leading-icon'];
+      return {
+        decorative: icon instanceof SVGSVGElement && icon.getAttribute('aria-hidden') === 'true',
+        monochrome: icon.getAttribute('stroke') === 'currentColor' && icon.getAttribute('fill') === 'none',
+        styledInline: icon.matches('[style]') || !!icon.querySelector('[style]'),
+        width, height,
+        centered: Math.abs(y + height / 2 - (row.y + row.height / 2)) <= 1,
+        aligned: peers.every(selector => Math.abs(x - sidebar.querySelector(selector).getBoundingClientRect().x) <= 2),
+        beforeTitle: x + width < el.querySelector('.project-row-name').getBoundingClientRect().x,
+      };
+    });
+    assert.deepEqual(leading, { decorative: true, monochrome: true, styledInline: false, width: 16, height: 16,
+      centered: true, aligned: true, beforeTitle: true });
+    await checkLayout(page);
     const repo = projectRows.locator('.project-row-repo');
     assert.equal(await repo.textContent(), projectRepo.replace('dev.azure.com/', '').replace('%20', ' '));
     assert.equal(await repo.getAttribute('title'), projectRepo);
