@@ -97,6 +97,17 @@ test('public engine deploy-swa workflow is workflow_dispatch-only with private r
   assert.match(deploy, /^\s+if:\s*github\.ref == 'refs\/heads\/main' && github\.event\.repository\.private\s*$/m);
 });
 
+test('dispatch-deploy workflow restricts workflow_run to base-repo main pushes with least-privilege permissions', () => {
+  const dispatch = read('.github/workflows/dispatch-deploy.yml');
+  assert.match(dispatch, /^permissions:\s*\{\}\s*$/m);
+  assert.match(dispatch, /github\.repository == 'cloga\/web-agent-hub'/);
+  assert.match(dispatch, /github\.event\.workflow_run\.event == 'push'/);
+  assert.match(dispatch, /github\.event\.workflow_run\.head_repository\.full_name == 'cloga\/web-agent-hub'/);
+  assert.match(dispatch, /github\.event\.workflow_run\.conclusion == 'success'/);
+  assert.match(dispatch, /github\.event\.workflow_run\.head_branch == 'main'/);
+  assert.doesNotMatch(dispatch, /pull_request/);
+});
+
 test('all documented first deployments use the guarded bootstrap instead of a raw production upload', () => {
   const azd = read('azure.yaml');
   for (const hook of ['preup', 'predeploy']) {
