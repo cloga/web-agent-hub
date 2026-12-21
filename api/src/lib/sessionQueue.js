@@ -2,7 +2,7 @@
 
 const { isDeepStrictEqual } = require('node:util');
 const crypto = require('node:crypto');
-const { EXECUTION_MODES, sanitizeId } = require('./protocol');
+const { EXECUTION_MODES, resolveDefaultExecutionMode, sanitizeId } = require('./protocol');
 const { sanitizePageContext } = require('./pageContext');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
@@ -19,6 +19,14 @@ const { hasActiveBackgroundWake, pendingWakeYieldPatch, reconcileDeferredBackgro
 const {
   activeProjectForLead, canRequestProjectLeadLocalEdit, getProjectLeadLocalEditPolicy, isInteractiveProjectLead, isProjectCoordinator,
 } = require('./projects');
+
+function resolveProjectLeadExecutionMode(rawExecutionMode, localEditPolicy) {
+  const raw = String(rawExecutionMode || '').trim().toLowerCase();
+  const base = EXECUTION_MODES.includes(raw) ? raw : resolveDefaultExecutionMode();
+  return (localEditPolicy === 'orchestrate_only' || localEditPolicy === 'readonly') && base !== 'no_tools'
+    ? 'readonly'
+    : base;
+}
 
 const MAX_QUEUE_ITEMS = 20;
 const EDIT_TTL_MS = 45000;
@@ -838,12 +846,20 @@ function createQueueService({
         if (steerItemId) throw new QueueError(404, 'Queued message already consumed or removed.');
         return { abort: true };
       }
+      let projectLeadSteerParentTurnId = previous?.projectLeadSteerParentTurnId;
       if (!previous && steerItemId && isInteractiveProjectLead(latest) && hasActiveTurns(latest)) {
-        const parents = Object.values(latest.queueActiveTurns || {}).filter((turn) => !turn.parentTurnIds?.length);
-        if (parents.length !== 1 || parents[0].cancelRequestedAt || parents[0].localEditPolicy !== 'orchestrate_only'
-          || getProjectLeadLocalEditPolicy(project) !== 'orchestrate_only' || item.allowLocalEditOnce === true
+        const parents = Object.entries(latest.queueActiveTurns || {}).filter(([, turn]) => !turn.parentTurnIds?.length);
+        const [parentTurnId, parent] = parents[0] || [];
+        const projectPolicy = getProjectLeadLocalEditPolicy(canRequestProjectLeadLocalEdit(latest, member) ? project : null);
+        const parentMode = parent?.executionMode || (parent?.localEditPolicy === 'orchestrate_only' ? 'readonly' : '');
+        const nextMode = resolveProjectLeadExecutionMode(item.executionMode, projectPolicy);
+        if (parents.length !== 1 || parent.hostId !== latest.hostId || parent.cancelRequestedAt || parent.localEditOverride
+          || parent.localEditPolicy !== projectPolicy || parentMode !== nextMode
+          || item.allowLocalEditOnce || (item.createdBy && item.createdBy !== latest.memberId)
           || item.reasoningEffort || item.attachments?.length
-          || item.pageContext || (item.executionMode && item.executionMode !== 'autopilot')) return { abort: true };
+          || item.pageContext
+          || (projectPolicy === 'orchestrate_only' && item.executionMode && item.executionMode !== 'autopilot')) return { abort: true };
+        projectLeadSteerParentTurnId = parentTurnId;
       }
       if (!previous && item.awaitingSettleConfirm) return { abort: true };
       if (!previous && !steerItemId && item.notBeforeAt) {
@@ -889,8 +905,9 @@ function createQueueService({
           ? { sourceTurnId: sanitizeId(item.sourceTurnId || previous.sourceTurnId) } : {}),
         ...(previous?.steeredBy || steerItemId ? { steeredBy: previous?.steeredBy || member.memberId } : {}),
         ...(superMasterSteerParentTurnId ? { superMasterSteerParentTurnId } : {}),
+        ...(projectLeadSteerParentTurnId ? { projectLeadSteerParentTurnId } : {}),
         deliveryMode: previous?.deliveryMode || (steerItemId
-          && (!isInteractiveProjectLead(latest) || hasActiveTurns(latest)) ? 'steer' : 'normal'),
+          && (!isInteractiveProjectLead(latest) || projectLeadSteerParentTurnId) ? 'steer' : 'normal'),
         leaseOwner: owner, leaseExpiresAt: new Date(now + PREPARATION_TTL_MS).toISOString(),
       };
       return { patch: { ...wakeYield, queueDispatch: reservation },
@@ -979,6 +996,7 @@ function createQueueService({
           preparationOwner: owner,
           superMasterLeaseToken: claim.reservation.superMasterLeaseToken,
           superMasterSteerParentTurnId: claim.reservation.superMasterSteerParentTurnId,
+          projectLeadSteerParentTurnId: claim.reservation.projectLeadSteerParentTurnId,
           superMasterOrchestrateOnly: claim.item.superMasterOrchestrateOnly === true,
           messageCreatedAt: claim.reservation.createdAt,
           ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
@@ -1052,6 +1070,7 @@ function createQueueService({
         }
         const active = { ...(latest.queueActiveTurns || {}) };
         const parents = Object.entries(active).filter(([, turn]) => !turn.parentTurnIds?.length).map(([id]) => id);
+        const steerParentId = claim.reservation.superMasterSteerParentTurnId || claim.reservation.projectLeadSteerParentTurnId;
         const reasoning = latest.superMasterActiveTurns?.[claim.reservation.turnId]?.reasoning;
         const nowIso = new Date().toISOString();
         for (const entry of envelopes) active[entry.turnId] = {
@@ -1061,6 +1080,8 @@ function createQueueService({
           ...(entry.envelope.payload?.turnProfile === 'super_master_interactive' || projectLead
             ? { pageContextFree: !sanitizePageContext(claim.item.pageContext) } : {}),
           ...(projectLead && entry.envelope.payload.localEditPolicy ? { localEditPolicy: entry.envelope.payload.localEditPolicy } : {}),
+          ...(projectLead && entry.envelope.payload.executionMode ? { executionMode: entry.envelope.payload.executionMode } : {}),
+          ...(projectLead && entry.envelope.payload.localEditOverride ? { localEditOverride: entry.envelope.payload.localEditOverride } : {}),
           ...(entry.envelope.payload?.superMasterNativeAutopilot ? { superMasterNativeAutopilot: true } : {}),
           ...(entry.turnId === claim.reservation.turnId && reasoning?.isOneTurnOverride
             ? { reasoningEffort: reasoning.selectedMode } : {}),
@@ -1075,8 +1096,8 @@ function createQueueService({
           ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
             ? { nativeReplayMessageId: claim.item.nativeReplayMessageId } : {}),
           ...(claim.reservation.steeredBy ? { steeredBy: claim.reservation.steeredBy } : {}),
-          ...(claim.reservation.deliveryMode === 'steer' && (!projectLead || entry.envelope.payload.deliveryMode === 'steer')
-            ? { parentTurnIds: claim.reservation.superMasterSteerParentTurnId ? [claim.reservation.superMasterSteerParentTurnId] : parents } : {}),
+          ...(claim.reservation.deliveryMode === 'steer' && (!projectLead || (steerParentId && entry.envelope.payload.deliveryMode === 'steer'))
+            ? { parentTurnIds: steerParentId ? [steerParentId] : parents } : {}),
         };
         const handoverPhase = envelopes[0]?.envelope.payload?.handoverPhase;
         const handover = deliveryPatch(latest, claim.reservation.turnId, handoverPhase);

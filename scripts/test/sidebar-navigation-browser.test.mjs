@@ -456,6 +456,8 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     const archives = new Map();
     const hostRequests = [];
     let bindings = 0, scopedReads = 0, decisions = 0, chatLedgerReads = 0;
+    let queuedItems = [];
+    let queueVersion = 0;
     const phaseRequests = [];
     let releaseTurn;
     const turnResponse = new Promise((resolve) => { releaseTurn = resolve; });
@@ -588,6 +590,11 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       const [, sessionId, endpoint] = pathname.match(/^\/api\/sessions\/([^/]+)\/(messages|work-orders)$/) || [];
       if (pathname === `/api/sessions/${session?.sessionId}/turns` && method === 'POST') {
         const body = route.request().postDataJSON();
+        if (body.deliveryMode === 'steer') {
+          queueVersion += 1;
+          queuedItems = [...queuedItems, { ...body, id: 'queued-composer-steer', sessionId: session.sessionId }];
+          return json({ sessionId: session.sessionId, queueVersion, queuedTurns: queuedItems, queued: true }, 202);
+        }
         await turnResponse;
         const turnId = 'turn-once';
         const message = { turnId, messageId: 'message-once', role: 'user', content: body.prompt, localEditOverride: 'turn_once' };
@@ -596,8 +603,16 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       }
       if (pathname === `/api/sessions/${session?.sessionId}/queue` && method === 'POST') {
         const body = route.request().postDataJSON();
-        return json({ sessionId: session.sessionId, queueVersion: 1,
-          queuedTurns: [{ ...body, id: 'queued-without-grant', sessionId: session.sessionId }] }, 201);
+        queueVersion += 1;
+        queuedItems = [{ ...body, id: 'queued-without-grant', sessionId: session.sessionId }];
+        return json({ sessionId: session.sessionId, queueVersion, queuedTurns: queuedItems }, 201);
+      }
+      if (pathname === `/api/sessions/${session?.sessionId}/queue/queued-without-grant/steer` && method === 'POST') {
+        queueVersion += 1;
+        return json({ sessionId: session.sessionId, queueVersion, queuedTurns: queuedItems, queued: true }, 202);
+      }
+      if (pathname === `/api/sessions/${session?.sessionId}/queue` && method === 'GET') {
+        return json({ sessionId: session.sessionId, queueVersion, queuedTurns: queuedItems });
       }
       if (endpoint === 'messages') {
         if (backedPhase && (sessionId === session.sessionId || archives.has(sessionId))) {
@@ -909,6 +924,25 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
       send.click(),
     ]);
     assert.equal(Object.hasOwn(next.postDataJSON(), 'allowLocalEditOnce'), false);
+    const previewBadge = page.locator('#turn-rail-preview .turn-rail-preview-idx');
+    const previewText = page.locator('#turn-rail-preview .turn-rail-preview-text');
+    const queuedSteerBtn = page.locator('#queue-banner').getByRole('button', { name: '立即插队第 1 条' });
+    await queuedSteerBtn.waitFor();
+    await Promise.all([
+      page.waitForResponse((response) => response.request().method() === 'POST'
+        && new URL(response.url()).pathname === `/api/sessions/${successorId}/queue/queued-without-grant/steer`),
+      queuedSteerBtn.click(),
+    ]);
+    await previewText.getByText('消息保留在原队列位置，将按顺序执行。', { exact: true }).waitFor();
+    assert.equal(await previewBadge.textContent(), 'Project Lead');
+    await prompt.fill('Composer steer fallback');
+    await Promise.all([
+      page.waitForResponse((response) => response.request().method() === 'POST'
+        && new URL(response.url()).pathname === `/api/sessions/${successorId}/turns`),
+      page.locator('#steer-btn').click(),
+    ]);
+    await previewText.getByText('消息已加入队列，将按顺序执行。', { exact: true }).waitFor();
+    assert.equal(await previewBadge.textContent(), 'Project Lead');
     if (touch) await page.locator('#menu-btn').tap();
     await disclosure.click();
     assert.equal(await disclosure.getAttribute('aria-expanded'), 'false', 'an active coordinator can be manually folded');

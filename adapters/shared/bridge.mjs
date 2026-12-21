@@ -18,7 +18,7 @@ import {
   isToolAllowedUnderLocalEditPolicy,
   isSuperMasterRestrictedLocalEditPolicy,
   isPermissionAllowedUnderLocalEditPolicy,
-  needsSeparateProjectLeadTurn,
+  applyProjectLeadActiveState, needsSeparateProjectLeadTurn,
   resolveMemberWorkspace,
   resolveTurnExecutionMode,
   resolveTurnLocalEditPolicy,
@@ -185,7 +185,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.122',
+    version = '0.2.123',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -1105,13 +1105,14 @@ export class WebAgentHubBridge {
     try {
       const githubContext = await this._githubContextForTurn(payload, running.workspaceDir, sessionId, turnId);
       if (controller?.signal.aborted) return true;
-      if (this.activeSessionTurns.get(queueKey) !== running || (nativeSteer && running.closing) || this.stopped) return false;
+      if (this.activeSessionTurns.get(queueKey) !== running || running.closing || this.stopped) return false;
       const prompt = annotateGitHubPrompt(annotateAzurePrompt(String(payload.prompt || '').trim(), payload.azureContext, this.azurePromptOptions), githubContext, this.githubPromptOptions);
       if (!prompt || typeof this.runner?.steer !== 'function'
         || (running.azureProfileId || '') !== (payload.azureContext?.profileId || '')
         || (running.githubProfileId || '') !== (githubContext?.profileId || '')) return false;
       accepted = await this.runner.steer(queueKey, {
         prompt, turnId, ...(nativeSteer ? { requireSuperMasterAutopilot: true } : {}),
+        ...(running.projectLeadLocalEditPolicy ? { projectLeadSteer: true } : {}),
       });
       if (accepted) this._publishSteeredTurn(running, turnId);
       return Boolean(accepted || controller?.signal.aborted);
@@ -1651,7 +1652,7 @@ export class WebAgentHubBridge {
     if (env.type === 'turn.start') {
       if (this.shuttingDown) return;
       if (!fromHub || env.hostId !== this.hostId) {
-        if (env.payload?.queuePressure != null || env.payload?.superMasterSteerParentTurnId
+        if (env.payload?.queuePressure != null || env.payload?.superMasterSteerParentTurnId || env.payload?.projectLeadSteerParentTurnId
           || env.payload?.restartReplayEligible || env.payload?.foregroundInteractive) return;
       } else {
         const trustedSuperMaster = isInteractiveSuperMaster(env.payload) || isBackgroundSuperMaster(env.payload);
@@ -2126,7 +2127,7 @@ export class WebAgentHubBridge {
           this._ensureExternalLockPoll();
         }
         const queuePosition = this._enqueueTurn(env, {
-          interrupt: deliveryMode === 'steer' && !isInteractiveSuperMaster(env.payload),
+          interrupt: deliveryMode === 'steer' && !isInteractiveSuperMaster(env.payload) && env.payload?.sessionRole !== 'project_coordinator',
         });
         if (!queuePosition) return this._rejectTurnAtCapacity(env);
         this._probeExternalDrainingSessions();
@@ -2143,12 +2144,11 @@ export class WebAgentHubBridge {
       }
 
       if (running) {
-        // Neither runner guarantees same-turn delivery for these prompts.
         const nativeSteer = nativeSuperMasterSteer(running);
         if (deliveryMode === 'steer' && !needsSeparateProjectLeadTurn(env.payload, running, env[TRUSTED_INTERACTIVE_START])
           && (!isInteractiveSuperMaster(env.payload) || nativeSteer)) {
           const steered = await this._trySteerRunningTurn(env, queueKey, running, nativeSteer);
-          if (!steered && !this.stopped) await this._queueSteeredTurn(env, { interrupt: !nativeSteer });
+          if (!steered && !this.stopped) await this._queueSteeredTurn(env, { interrupt: !nativeSteer && !running.projectLeadLocalEditPolicy });
           if (nativeSteer) {
             this._notifyActiveSessions();
             this._maybeReleaseDrainingSession(sid);
@@ -3022,8 +3022,8 @@ export class WebAgentHubBridge {
     const isLeadTriageTurn = isSuperMasterTurn && String(payload.sessionRole || '').trim() === 'super_master_lead_triage';
     const nativeContextEligible = (isSuperMasterTurn || isProjectLeadTurn) && !isLeadTriageTurn && payload.nativeContextEligible === true;
     const localEditPolicy = resolveTurnLocalEditPolicy(payload, env[TRUSTED_INTERACTIVE_START] === true);
-    if (payload.sessionRole === 'project_coordinator' && !isSuperMasterTurn) activeState.projectLeadLocalEditPolicy = localEditPolicy;
     const executionMode = resolveTurnExecutionMode(payload, localEditPolicy);
+    applyProjectLeadActiveState(activeState, payload, localEditPolicy, executionMode, env[TRUSTED_INTERACTIVE_START] === true);
     const watchBatchReport = (isSuperMasterTurn || isProjectLeadTurn) && payload.watchBatchReport === true && executionMode === 'no_tools';
     const directChat = !isSuperMasterTurn && !watchBatchReport && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId;
     const copilotDirectChat = directChat && this.adapterType === 'copilot-cli';
@@ -3406,6 +3406,7 @@ export class WebAgentHubBridge {
         } : {}),
         sessionEpoch: Number(payload.sessionEpoch || 0),
         executionMode,
+        ...(activeState.projectLeadTrustedInteractive ? { projectLeadSteer: true } : {}),
         ...(watchBatchReport ? { watchBatchReport: true } : {}),
         ...(isSuperMasterMain(payload) ? { isSuperMasterMain: true } : {}),
         ...(isReadonlySuperMasterContext(payload) ? { readonlySuperMaster: true } : {}),
