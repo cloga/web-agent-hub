@@ -3008,6 +3008,7 @@ export class WebAgentHubBridge {
     const executionMode = resolveTurnExecutionMode(payload, localEditPolicy);
     const watchBatchReport = (isSuperMasterTurn || isProjectLeadTurn) && payload.watchBatchReport === true && executionMode === 'no_tools';
     const directChat = !isSuperMasterTurn && !watchBatchReport && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId;
+    const ordinaryDirectChat = directChat && !isProjectLeadTurn && !payload.workOrderRoomId;
     const copilotDirectChat = directChat && this.adapterType === 'copilot-cli';
     const preflightInput = { executionMode, taskType: String(payload.taskType || '').trim().toLowerCase(), workOrderId: payload.workOrderId };
     const requiresPreflight = needsTurnPreflight(preflightInput);
@@ -3216,7 +3217,7 @@ export class WebAgentHubBridge {
       const rawAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
       if (rawAttachments.length > 0) {
         emitTool(`宿主机已收到，正在下载 ${rawAttachments.length} 个附件…`);
-      } else {
+      } else if (!ordinaryDirectChat) {
         emitTool('宿主机已收到，正在准备执行…');
       }
       const downloaded = await this._materializeAttachments(rawAttachments, workspaceDir, turnId);
@@ -3358,6 +3359,7 @@ export class WebAgentHubBridge {
         deliveryBinding,
         onDeliveryLifecycle: (ev) => deliveryLifecycleTracker.observe(ev),
         restartReplayEligible: activeState.restartReplayEligible,
+        ...(ordinaryDirectChat ? { directChat: true } : {}),
         automatedTurn: Boolean(deliveryBinding.workOrderId || payload.isRoom || payload.isPeerMessage
           || (payload.isSuperMaster && !isInteractiveSuperMaster(payload))),
         onRuntimeTurnStart: ({ externalSessionId, hasToolAdmissionGate }) => {
@@ -3496,8 +3498,12 @@ export class WebAgentHubBridge {
         interactiveWrap?.handoffStatus,
       ].filter(Boolean).join('\n\n');
       const explicitAttachments = Array.isArray(result && result.attachments) ? result.attachments : [];
+      // Ordinary 1:1 direct chat skips recursive workspace deliverable scans to match native CLI
+      // latency; explicit result.attachments and Markdown file links are still extracted below.
+      const shouldScanWorkspaceDeliverables = !ordinaryDirectChat
+        && (mayProduceFiles || [...observedToolIds.values()].includes(false));
       // Tool progress can arrive after a fast write; use the runner start time, not the event time.
-      const newlyGenerated = mayProduceFiles || [...observedToolIds.values()].includes(false)
+      const newlyGenerated = shouldScanWorkspaceDeliverables
         ? collectNewDeliverables(workspaceDir, null, { changedSince: runnerStartedAt })
         : [];
       const referencedFiles = extractReferencedDeliverables(finalText, workspaceDir);

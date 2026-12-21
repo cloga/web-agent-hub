@@ -43,13 +43,13 @@ function fixture(t, adapterType, runTurn) {
   });
   return {
     root, bridge, events, outputs,
-    turn(turnId, payload = {}) {
+    turn(turnId, payload = {}, opts) {
       const envelope = {
-        type: 'turn.start', sessionId: 'session', turnId,
+        type: 'turn.start', sessionId: 'session', hostId: bridge.hostId, turnId,
         payload: { prompt: 'A question', member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' }, ...payload },
       };
       envelopes.set(turnId, envelope);
-      return bridge.handleEnvelope(envelope);
+      return bridge.handleEnvelope(envelope, opts);
     },
   };
 }
@@ -108,7 +108,7 @@ test('direct Copilot question routes a scoped answer and cleans up on cancellati
 });
 
 for (const adapterType of ['copilot-cli', 'dsh']) {
-  test(`${adapterType} scans only after possible file writes and handles explicit links without scanning`, async (t) => {
+  test(`${adapterType} skips workspace deliverable walks on 1:1 direct chat while preserving explicit links, attachments, and non-direct-chat scans`, async (t) => {
     const f = fixture(t, adapterType, async (ctx) => {
       if (ctx.turnId === 'read') {
         ctx.onTool('Read a file', { id: 'read', phase: 'start', name: 'view' });
@@ -127,12 +127,15 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
         fs.writeFileSync(path.join(f.root, `${ctx.turnId}.md`), 'new output');
         ctx.onTool('Shell completed', { id: 'write', phase: 'finish', name: 'powershell' });
       }
-      if (ctx.turnId === 'unknown') {
+      if (ctx.turnId.startsWith('unknown')) {
         ctx.onTool('Finished unrecognized tool', { id: 'read', phase: 'finish' });
       }
       if (ctx.turnId === 'reference-new') {
         fs.writeFileSync(path.join(f.root, 'linked.md'), 'linked output');
         return { text: '[Report](linked.md)' };
+      }
+      if (ctx.turnId === 'explicit-att') {
+        return { text: 'Attached directly', attachments: [{ attachmentId: 'att-1', filename: 'chart.png' }] };
       }
       return { text: ctx.turnId === 'reference' ? '[Report](prior.md)' : 'Reply' };
     });
@@ -145,10 +148,12 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     t.mock.method(fs, 'statSync', (file, ...args) => {
       const stat = statSync(file, ...args);
       if (file === path.join(root, 'write.md') && stat) {
-        // A filesystem can stamp a new write using the preceding kernel clock tick.
         stat.mtimeMs = stat.birthtimeMs = now + 995;
       } else if (file === path.join(root, 'write-order.md') && stat) {
-        stat.mtimeMs = stat.birthtimeMs = now + 2000;
+        // A filesystem can stamp a new write using the preceding kernel clock tick.
+        stat.mtimeMs = stat.birthtimeMs = now + 1995;
+      } else if (file === path.join(root, 'write-room.md') && stat) {
+        stat.mtimeMs = stat.birthtimeMs = now + 3000;
       }
       return stat;
     });
@@ -164,21 +169,62 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     assert.equal(walks, 0);
     await f.turn('reference');
     await f.turn('reference-new', { workOrderId: 'wo_fixture' });
+    await f.turn('explicit-att');
     assert.equal(walks, 0);
     assert.deepEqual(f.outputs, ['prior.md', 'linked.md']);
+    const attDone = f.events.find(({ type, turnId }) => type === 'turn.done' && turnId === 'explicit-att');
+    assert.deepEqual(attDone?.payload?.attachments, [{ attachmentId: 'att-1', filename: 'chart.png' }]);
     fs.utimesSync(path.join(root, 'linked.md'), new Date(0), new Date(0));
+
+    // Ordinary 1:1 direct chat skips workspace walks even after write/unknown tools.
     t.mock.timers.tick(1000);
     await f.turn('write');
-    assert.equal(walks, 1);
-    assert.deepEqual(f.outputs, ['prior.md', 'linked.md', 'write.md']);
+    await f.turn('unknown-direct');
+    assert.equal(walks, 0, 'ordinary 1:1 direct chat must not walk the workspace');
+    assert.deepEqual(f.outputs, ['prior.md', 'linked.md']);
+    fs.utimesSync(path.join(root, 'write.md'), new Date(0), new Date(0));
+
+    // Work orders and group rooms still scan after write tools and unmatched completions.
     t.mock.timers.tick(1000);
     await f.turn('write-order', { workOrderId: 'wo_fixture' });
-    assert.equal(walks, 2);
-    assert.deepEqual(f.outputs, ['prior.md', 'linked.md', 'write.md', 'write-order.md']);
+    assert.equal(walks, 1);
+    assert.deepEqual(f.outputs, ['prior.md', 'linked.md', 'write-order.md']);
+    fs.utimesSync(path.join(root, 'write-order.md'), new Date(0), new Date(0));
+
     t.mock.timers.tick(1000);
-    await f.turn('unknown');
-    assert.equal(walks, 3, 'an unmatched completion still scans; IDs are not shared across turns');
-    assert.deepEqual(f.outputs, ['prior.md', 'linked.md', 'write.md', 'write-order.md']);
+    await f.turn('write-room', { isRoom: true });
+    assert.equal(walks, 2);
+    assert.deepEqual(f.outputs, ['prior.md', 'linked.md', 'write-order.md', 'write-room.md']);
+
+    t.mock.timers.tick(1000);
+    await f.turn('unknown-order', { workOrderId: 'wo_fixture' });
+    assert.equal(walks, 3, 'an unmatched completion in non-direct-chat still scans');
+    assert.deepEqual(f.outputs, ['prior.md', 'linked.md', 'write-order.md', 'write-room.md']);
+  });
+
+  test(`${adapterType} suppresses synthetic pre-turn status row on ordinary 1:1 direct chat while preserving it for attachments and orchestrated turns`, async (t) => {
+    const calls = [];
+    const f = fixture(t, adapterType, async (ctx) => {
+      calls.push({ turnId: ctx.turnId, directChat: ctx.directChat });
+      return { text: 'ok' };
+    });
+
+    await f.turn('direct-plain');
+    await f.turn('direct-with-att', { attachments: [{ filename: 'note.txt', contentBase64: Buffer.from('hi').toString('base64') }] });
+    await f.turn('room-turn', { isRoom: true });
+    await f.turn('sm-turn', { isSuperMaster: true });
+    await f.turn('order-turn', { workOrderId: 'wo_1', foregroundInteractive: true }, { fromHub: true });
+
+    const toolsFor = (id) => f.events.filter(({ type, turnId }) => type === 'turn.tool' && turnId === id).map(({ payload }) => payload.label);
+    assert.deepEqual(toolsFor('direct-plain'), [], 'ordinary 1:1 direct chat emits zero synthetic pre-turn status rows');
+    assert.equal(calls.find((c) => c.turnId === 'direct-plain')?.directChat, true);
+    assert.ok(toolsFor('direct-with-att').some((l) => l.includes('正在下载 1 个附件')));
+    assert.ok(toolsFor('room-turn').includes('宿主机已收到，正在准备执行…'));
+    assert.ok(toolsFor('sm-turn').includes('宿主机已收到，正在准备执行…'));
+    assert.ok(toolsFor('order-turn').includes('宿主机已收到，正在准备执行…'));
+    for (const id of ['room-turn', 'sm-turn', 'order-turn']) {
+      assert.equal(calls.find((c) => c.turnId === id)?.directChat, undefined);
+    }
   });
 }
 

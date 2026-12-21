@@ -3240,7 +3240,7 @@ export function createCopilotRunner({
         const sdkAttachments = (ctx.attachments || [])
           .filter((a) => a && a.localPath)
           .map((a) => ({ type: 'file', path: a.localPath, displayName: a.filename || '' }));
-        if (typeof ctx.onTool === 'function') ctx.onTool('正在思考…');
+        if (typeof ctx.onTool === 'function' && !(ctx.directChat && sessionReused)) ctx.onTool('正在思考…');
         if (nativeContextSessionId && await verifyNativeContext()) {
           if (ctx.signal?.aborted || aborted) throw new Error('Copilot turn cancelled.');
           throw Object.assign(new Error('SDK compaction is pending, failed, or unverified; a checkpoint is needed.'), {

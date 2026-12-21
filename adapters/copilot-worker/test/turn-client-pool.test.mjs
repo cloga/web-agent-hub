@@ -513,6 +513,39 @@ test('warm-reused 1:1 SDK session skips redundant rpc.mode.get and re-verifies a
   assert.equal(clients[0].modeSets.length, 3);
 });
 
+test('warm-reused 1:1 direct chat SDK turn suppresses synthetic thinking status while cold and non-direct-chat turns keep it', async (t) => {
+  const { root, runner } = makeSdkFixture(t);
+  const runWithTools = async (overrides = {}) => {
+    const tools = [];
+    const res = await runner.runTurn({
+      sessionId: 'hub-direct-no-flash',
+      executionMode: 'autopilot',
+      workspaceDir: root,
+      member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+      prompt: 'hi',
+      onDelta() {},
+      onTool(label) { tools.push(label); },
+      ...overrides,
+    });
+    return { res, tools };
+  };
+
+  // Cold 1:1 direct chat emits cold-start labels and transitions to 正在思考….
+  const cold = await runWithTools({ directChat: true });
+  assert.equal(cold.res.telemetry.sessionReused, false);
+  assert.ok(cold.tools.includes('正在思考…'));
+
+  // Warm 1:1 direct chat emits zero synthetic status labels.
+  const warmDirect = await runWithTools({ directChat: true });
+  assert.equal(warmDirect.res.telemetry.sessionReused, true);
+  assert.deepEqual(warmDirect.tools, []);
+
+  // Warm non-direct-chat turn still emits 正在思考….
+  const warmOrchestrated = await runWithTools({ directChat: false });
+  assert.equal(warmOrchestrated.res.telemetry.sessionReused, true);
+  assert.deepEqual(warmOrchestrated.tools, ['正在思考…']);
+});
+
 
 test('turnPool overflows to ephemeral client when all slots are busy and transparently reconnects on stale idle client', async (t) => {
   const gate = Promise.withResolvers();
