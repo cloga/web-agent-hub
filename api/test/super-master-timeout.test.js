@@ -264,13 +264,26 @@ test('continuation preserves ordered append restrictions and refuses truncation 
   await f.run();
   assert.match(f.calls[0].prompt, /Restrict all remaining edits to API only/);
   assert.match(f.calls[0].prompt, /Verifier rework: add the missing ACL regression/);
+  const raised = await fixture();
+  const raisedMarker = 'RAISED_CONTINUATION_TAIL_MARKER';
+  await raised.store.mutateWorkOrder('sm', 'original', () => ({
+    patch: { appends: [{ content: `${'b'.repeat(29000)} ${raisedMarker}`, status: 'failed' }] },
+  }));
+  const raisedResult = await raised.run();
+  assert.equal(raisedResult.handled, true);
+  assert.equal(raised.calls.length, 1);
+  assert.ok(raised.calls[0].prompt.length > 24000, 'continuation prompt > 24000 chars should now succeed');
+  assert.ok(raised.calls[0].prompt.includes(raisedMarker), 'raised continuation prompt must not truncate tail');
   const large = await fixture();
+  const { MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS } = require('../src/lib/workOrders');
   await large.store.mutateWorkOrder('sm', 'original', () => ({
-    patch: { appends: [{ content: 'a'.repeat(24000), status: 'failed' }] },
+    patch: { appends: [{ content: 'a'.repeat(MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS), status: 'failed' }] },
   }));
   const result = await large.run();
   assert.equal(result.handled, false);
-  assert.match(result.reason, /history exceeds/);
+  assert.equal(result.boundary, 'continuation_prompt_too_long');
+  assert.equal(result.maxLength, MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS);
+  assert.ok(result.actualLength > result.maxLength);
   assert.equal(large.calls.length, 0);
   assert.equal((await large.store.getWorkOrder('sm', 'original')).supersededBy, undefined);
 });

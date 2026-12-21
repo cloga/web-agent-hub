@@ -339,3 +339,64 @@ test('DSH adapter: generic tool_activity fails closed and authoritative failure 
   assert.ok(failMsg, 'Authoritative failure lifecycle must persist failed_or_timed_out');
   assert.match(failMsg.error, /Cloud CI check failed/);
 });
+
+test('dispatchWorkOrder and tool schemas forward >10 acceptanceCriteria and >6000-char payloads without client-side slicing on both adapters', async () => {
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    const sent = [];
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example',
+      hostId: 'host-sm',
+      hostToken: 'fixture',
+      adapterType,
+      runner: {},
+    });
+    bridge._hubApiRequest = async (method, apiPath, body) => {
+      sent.push({ method, apiPath, body });
+      return { ok: true, httpStatus: 201, data: { workOrder: { workOrderId: 'wo_limits' } } };
+    };
+
+    const tools = new Map(bridge.buildSuperMasterToolSpecs({
+      sessionId: 'sm_1',
+      sourceMessageId: 'm_1',
+    }).map((t) => [t.name, t]));
+
+    const dispatchTool = tools.get('dispatch_task');
+    const appendTool = tools.get('append_task');
+    assert.match(dispatchTool.parameters.properties.prompt.description, /32000/);
+    assert.match(dispatchTool.parameters.properties.prompt.description, /PROMPT_TOO_LONG/);
+    assert.match(dispatchTool.parameters.properties.acceptanceCriteria.description, /20/);
+    assert.match(dispatchTool.parameters.properties.acceptanceCriteria.description, /1000/);
+    assert.match(appendTool.parameters.properties.content.description, /32000/);
+    assert.match(appendTool.parameters.properties.content.description, /CONTENT_TOO_LONG/);
+
+    const criteria15 = Array.from({ length: 15 }, (_, i) => `Criterion ${i + 1}: ${'x'.repeat(300)}`);
+    const longPrompt = `${'P'.repeat(9500)} END_PROMPT_MARKER`;
+    await dispatchTool.execute({
+      targetHostId: 'worker-1',
+      title: 'Long dispatch',
+      prompt: longPrompt,
+      acceptanceCriteria: criteria15,
+    });
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].body.prompt, longPrompt);
+    assert.equal(sent[0].body.acceptanceCriteria.length, 15);
+    assert.deepEqual(sent[0].body.acceptanceCriteria, criteria15);
+
+    // Oversize (>20) criteria must still be forwarded verbatim so Hub returns explicit 400 rather than silent client slicing.
+    const criteria21 = [...Array.from({ length: 19 }, (_, i) => `Item ${i + 1}`), 'Item 1', ''];
+    await bridge.dispatchWorkOrder({
+      sessionId: 'sm_1',
+      targetHostId: 'worker-1',
+      prompt: 'Forward all 21 criteria to Hub',
+      acceptanceCriteria: criteria21,
+    });
+    assert.deepEqual(sent[1].body.acceptanceCriteria, criteria21);
+
+    const longAppend = `${'A'.repeat(11000)} END_APPEND_MARKER`;
+    await appendTool.execute({
+      workOrderId: 'wo_limits',
+      content: longAppend,
+    });
+    assert.equal(sent[2].body.content, longAppend);
+  }
+});

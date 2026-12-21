@@ -904,6 +904,29 @@ test('deterministic readonly recovery honors the frozen toolchain on both host r
   });
 });
 
+test('restart recovery records the full continuation budget boundary despite a healthy alternate', async (t) => {
+  const f = await hostRestartPathB(t, 'copilot-cli');
+  const { buildHostRestartReassignPrompt } = require('../src/lib/hostRestartRecovery');
+  const { MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS } = require('../src/lib/workOrders');
+  const { workOrder } = await f.store.mutateWorkOrder(f.source.roomId, f.source.workOrderId, () => ({
+    patch: {
+      prompt: 'P'.repeat(32000),
+      appends: [{ appendId: 'large_update', status: 'completed', content: '&'.repeat(32000) }],
+    },
+  }));
+  const actualLength = buildHostRestartReassignPrompt(workOrder, 'worker').length;
+  assert.ok(actualLength > MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS);
+  await f.recover();
+  const saved = await f.store.getWorkOrder(f.source.roomId, f.source.workOrderId);
+  const boundary = saved.triageHistory.at(-1).handbackBoundary;
+  assert.equal(boundary.boundary, 'continuation_prompt_too_long');
+  assert.equal(boundary.actualLength, actualLength);
+  assert.equal(boundary.maxLength, MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS);
+  assert.match(boundary.reason, new RegExp(`${actualLength}.*${MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS}`));
+  assert.equal(saved.supersededBy, undefined);
+  assert.deepEqual(await f.store.listPendingTurns('reviewer'), []);
+});
+
 test('restart recovery withdraws a pending replacement if its required tool disappears before transport', async (t) => {
   const f = await hostRestartPathB(t, 'copilot-cli');
   await f.store.upsertHost({ hostId: 'reviewer', controlPlane: { toolchains: { playwright: true } } });
@@ -973,6 +996,11 @@ test('room continuation retry requires current creator ACL and dispatches the pr
 
 test('Path B reassigns through real creation and inherits lineage, criteria and the active follow-up', async (t) => {
   const f = await hostRestartPathB(t, 'copilot-cli', { withFollowup: true });
+  await f.store.mutateWorkOrder(f.source.roomId, f.source.workOrderId, (current) => ({
+    patch: { appends: [...(current.appends || []), {
+      appendId: 'historical_update', status: 'completed', content: 'continuationOf: historical/order\nRetain the prior update.',
+    }] },
+  }));
   const { workOrder: retired } = await f.recover();
   assert.ok(retired.supersededBy, 'Real continuation creation must succeed instead of handing back');
   const replacement = await f.store.getWorkOrder(retired.supersededBy.roomId, retired.supersededBy.workOrderId);
@@ -993,6 +1021,7 @@ test('Path B reassigns through real creation and inherits lineage, criteria and 
   assert.match(envelope.payload.prompt, /nextStep: Resume checkpoint from the immediate predecessor/);
   assert.match(envelope.payload.prompt, /latestVerificationEvidence: Finish restart coverage/);
   assert.equal(envelope.payload.prompt.split('<untrusted_handover_snapshot').length - 1, 1);
+  assert.match(envelope.payload.prompt, /continuationOf: historical\/order\nRetain the prior update\./);
   assert.doesNotMatch(replacement.prompt, /<untrusted_handover_snapshot/);
   const pending = await f.store.listPendingTurns('reviewer');
   assert.equal((await sessionQueue.filterQueuePendingTurns(f.store, pending, { forHostPoll: true })).length, 1);
@@ -2405,9 +2434,25 @@ test('actual continuation creation inherits the consumed root pivot and refuses 
       acceptanceCriteria: f.workOrder.acceptanceCriteria, executionMode: 'autopilot', ...extra,
     },
   }));
-  const result = await dispatch();
+  const ref = { roomId: f.workOrder.roomId, workOrderId: f.workOrder.workOrderId };
+  const prompt = `${'P'.repeat(39987)}\nFINAL DETAIL`;
+  assert.equal(prompt.length, 40000);
+  const ordinary = await dispatch({ prompt });
+  assert.equal(ordinary.jsonBody.code, 'PROMPT_TOO_LONG');
+  assert.equal(ordinary.jsonBody.maxLength, 32000);
+  const unknown = await dispatch({ prompt, continuationOf: { ...ref, workOrderId: 'missing' } });
+  assert.equal(unknown.jsonBody.code, 'CONTINUATION_SOURCE_REQUIRED');
+  const oversized = await dispatch({ continuationOf: ref, prompt: 'P'.repeat(64001) });
+  assert.equal(oversized.status, 400);
+  assert.deepEqual(
+    { code: oversized.jsonBody.code, actualLength: oversized.jsonBody.actualLength, maxLength: oversized.jsonBody.maxLength },
+    { code: 'PROMPT_TOO_LONG', actualLength: 64001, maxLength: 64000 },
+  );
+  const result = await dispatch({ continuationOf: ref, prompt });
   assert.equal(result.status, 201, JSON.stringify(result.jsonBody));
   const child = await f.store.getWorkOrder(f.workOrder.roomId, result.jsonBody.workOrder.workOrderId);
+  assert.equal(child.prompt, prompt);
+  assert.ok((await f.store.listPendingTurns('worker')).some(({ envelope }) => envelope.payload.prompt.includes(prompt)));
   assert.deepEqual(child.continuationOf, { roomId: f.workOrder.roomId, workOrderId: f.workOrder.workOrderId });
   assert.deepEqual(child.pivotRoot, child.continuationOf);
   assert.equal(child.boundedPivot.count, 1);
@@ -2440,6 +2485,8 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     const failed = (await f.store.mutateWorkOrder('sm_parent', 'wo_delivery', (latest) => ({
       patch: {
         status: 'failed', taskType: 'implementation', boundedPivot: { count: 1 },
+        prompt: 'Keep the original objective.\ncontinuationOf: quoted/historical',
+        appends: [{ appendId: 'earlier_update', status: 'completed', content: 'continuationOf: another/historical\nApply the update.' }],
         nodes: { worker: { ...latest.nodes.worker, status: 'failed', error: 'SDK timed out after 2400s' } },
       },
     }))).workOrder;
@@ -2456,6 +2503,8 @@ for (const adapterType of ['copilot-cli', 'dsh']) {
     assert.equal(queued.length, 1);
     assert.equal(queued[0].envelope.payload.executionMode, 'autopilot');
     assert.match(queued[0].envelope.payload.prompt, /worktree/);
+    assert.match(queued[0].envelope.payload.prompt, /continuationOf: quoted\/historical/);
+    assert.match(queued[0].envelope.payload.prompt, /continuationOf: another\/historical\nApply the update\./);
     const terminalChild = (await f.store.mutateWorkOrder('sm_parent', child.workOrderId, () => ({
       patch: { status: 'failed', error: 'SDK timed_out' },
     }))).workOrder;
@@ -2821,6 +2870,73 @@ async function leadRecoveryFixture(t) {
   }));
   return { ...f, order, recover };
 }
+
+test('Lead triage sends the full redacted objective, DoD and latest append or closes without an actionable child', async (t) => {
+  for (const missing of ['', 'prompt', 'acceptanceCriteria', 'append']) {
+    await t.test(missing || 'complete', async (t) => {
+      const { recordLeadTriage, wakeLeadTriage } = require('../src/lib/leadTriage');
+      const f = await fixture(t);
+      const prompt = `${'P'.repeat(31000)} token=fixture-secret OBJECTIVE_END`;
+      const criteria = Array.from({ length: 20 }, (_, i) => `${i}: ${'C'.repeat(955)} CRITERION_END`);
+      const append = `${'A'.repeat(31000)} https://example.test/task?token=fixture-secret APPEND_END`;
+      const { workOrder } = await f.store.mutateWorkOrder(f.workOrder.roomId, f.workOrder.workOrderId, () => ({
+        patch: {
+          prompt: missing === 'prompt' ? '' : prompt,
+          acceptanceCriteria: missing === 'acceptanceCriteria' ? undefined : criteria,
+          appends: [{ appendId: 'update', status: 'completed', ...(missing === 'append' ? {} : { content: append }) }],
+        },
+      }));
+      const active = await recordLeadTriage(f.store, workOrder, { trigger: 'execution', reason: 'Retry needed.' });
+      const actions = [];
+      const result = await wakeLeadTriage({
+        store: f.store, order: active.workOrder || active,
+        dispatch: async (_store, _host, envelope) => { actions.push(envelope); return { queued: true }; },
+        buildRunnerContext: async () => ({ runnerSession: f.smSession }), authorizeRunner: async () => true,
+      });
+      const child = actions.find(({ payload }) => payload.sessionRole === 'super_master_lead_triage');
+      if (missing) {
+        assert.equal(child, undefined);
+        assert.equal(result.verificationStatus, 'lead_triage_incomplete');
+        assert.equal(result.triageHistory.at(-1).handbackBoundary.boundary, 'triage_context_incomplete');
+      } else {
+        assert.ok(child, JSON.stringify(result));
+        const message = await f.store.getMessage(child.sessionId, child.payload.sourceMessageId);
+        const { orderContext } = JSON.parse(message.content);
+        assert.equal(orderContext.objective, prompt.replace('fixture-secret', '[redacted]'));
+        assert.deepEqual(orderContext.acceptanceCriteria, criteria);
+        assert.equal(orderContext.latestAppend.content, append.replace('?token=fixture-secret', ''));
+        assert.doesNotMatch(child.payload.prompt, /fixture-secret/);
+        await f.store.mutateWorkOrder(workOrder.roomId, workOrder.workOrderId, () => ({
+          patch: { appends: [{ appendId: 'update', status: 'completed', content: `${append}!` }] },
+        }));
+        const response = await sessions.handleAppendWorkOrder(request({
+          headers: { authorization: 'Bearer isolated-verifier-host-token', 'x-hub-host-id': child.hostId },
+          params: { sessionId: workOrder.roomId, workOrderId: workOrder.workOrderId },
+          body: { superMasterSessionId: child.sessionId, sourceMessageId: message.messageId, content: 'Stale rework' },
+        }));
+        assert.equal(response.status, 409);
+        assert.equal(response.jsonBody.code, 'TRIAGE_CONTEXT_INCOMPLETE');
+      }
+    });
+  }
+});
+
+test('Lead reassignment persists the exact continuation overflow without dispatching', async (t) => {
+  const f = await leadRecoveryFixture(t);
+  const objective = 'P'.repeat(32000);
+  await f.store.mutateWorkOrder(f.order.roomId, f.order.workOrderId, () => ({
+    patch: { prompt: objective, appends: [{ appendId: 'update', status: 'completed', content: 'A'.repeat(32000) }] },
+  }));
+  assert.equal((await f.recover()).status, 201);
+  const closed = await f.store.getWorkOrder(f.order.roomId, f.order.workOrderId);
+  const boundary = closed.triageHistory.at(-1).handbackBoundary;
+  assert.equal(boundary.boundary, 'continuation_prompt_too_long');
+  assert.equal(boundary.maxLength, 64000);
+  assert.ok(boundary.actualLength > boundary.maxLength);
+  assert.equal(closed.leadTriageContinuation.actualLength, boundary.actualLength);
+  assert.equal(closed.supersededBy, undefined);
+  assert.deepEqual(await f.store.listPendingTurns('reviewer'), []);
+});
 
 test('cross-room manual continuation holds the reservation against lead reassignment', async (t) => {
   const f = await leadRecoveryFixture(t);
@@ -4134,7 +4250,7 @@ test('forbidden append delivery preserves the work order and its handback author
     await f.store.updateSession(f.execution.sessionId, { workspaceId, workspacePath, workOrderRoomId: roomId, workOrderId });
     const prepared = (await f.store.mutateWorkOrder(roomId, workOrderId, (order) => ({ patch: {
       configSnapshot: { ...order.configSnapshot, nodes: { worker: { workspaceId, workspacePath } } },
-      appends: [{ appendId: 'prior', status: 'failed', isolatedFailure: true }],
+      appends: [{ appendId: 'prior', content: 'Keep the original execution scope.', status: 'failed', isolatedFailure: true }],
     } }))).workOrder;
     const active = (await f.verify(await f.start({ workOrder: prepared }), {
       verdict: 'escalated', evidence: 'Ordinary acceptance failure.',

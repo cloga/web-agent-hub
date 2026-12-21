@@ -185,7 +185,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.122',
+    version = '0.2.123',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -2334,7 +2334,7 @@ export class WebAgentHubBridge {
           properties: {
             targetHostId: { type: 'string', description: '目标 Slave 节点 ID（必须属于本群且工作目录匹配项目仓库）' },
             title: { type: 'string', description: '简洁工单标题（建议 20 字以内）' },
-            prompt: { type: 'string', description: '完整的执行任务说明与验收标准' },
+            prompt: { type: 'string', description: '完整的执行任务说明与验收标准（上限 32000 字符；超限返回 400 PROMPT_TOO_LONG，不再静默截断）' },
             executionMode: {
               type: 'string',
               enum: ['autopilot', 'hitl', 'readonly'],
@@ -2373,7 +2373,7 @@ export class WebAgentHubBridge {
           type: 'object',
           properties: {
             workOrderId: { type: 'string', description: '目标工单 ID（可先通过 hub_get_task_status 查询本群工单）' },
-            content: { type: 'string', description: '需要追加的具体需求内容' },
+            content: { type: 'string', description: '需要追加的具体需求内容（上限 32000 字符；超限返回 400 CONTENT_TOO_LONG，不再静默截断）' },
             idempotencyKey: { type: 'string', description: '可选：幂等去重键' },
           },
           required: ['workOrderId', 'content'],

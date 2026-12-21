@@ -59,7 +59,7 @@ const {
 } = require('../lib/protocol');
 const {
   evaluateStrictDelegationGate,
-  normalizeAcceptanceCriteria,
+  validateAcceptanceCriteriaInput,
   readWorkOrderContinuation,
   loadBoundedPivotRoot,
   isWorkOrderTimeout,
@@ -114,6 +114,9 @@ const {
   ROOM_TIMELINE_LIST_LIMIT,
 } = require('../lib/groupChat');
 const {
+  MAX_WORK_ORDER_PROMPT_CHARS,
+  MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS,
+  MAX_WORK_ORDER_APPEND_CHARS,
   WORK_ORDER_NODE_STATUSES,
   WORK_ORDER_APPEND_STATUSES,
   VERIFICATION_STRATEGIES,
@@ -158,9 +161,10 @@ const {
   needsLeadTriageHandback,
   resolveLeadTriageParent,
   canAccessLeadTriage,
+  matchesLeadTriageScope,
 } = require('../lib/leadTriage');
 const {
-  evaluateContinuationAccess, canAccessWorkOrderTargets, reserveWorkOrderContinuation, sameOrder, explicitContinuationAccess,
+  evaluateContinuationAccess, evaluateContinuationLineage, canAccessWorkOrderTargets, reserveWorkOrderContinuation, sameOrder, explicitContinuationAccess,
 } = require('../lib/workOrderContinuation');
 const {
   HOST_RESTART_CONTINUATION, isHostRestartContinuationAuthorized, appendOrphanReason, MAX_APPEND_ORPHAN_RECOVERIES,
@@ -370,14 +374,15 @@ async function authenticateWorkOrderActor(request, store, session, {
           const meta = src.superMasterVerificationMeta;
           if (verifierAction === 'dispatch') {
             let continuation;
-            try { continuation = readWorkOrderContinuation(body, String(body.prompt || '').trim().slice(0, 6000)); }
+            try { continuation = readWorkOrderContinuation(body, String(body.prompt || '').trim()); }
             catch (error) { return { ok: false, status: 400, code: 'INVALID_CONTINUATION', error: error.message }; }
             if (!continuation || continuation.roomId !== meta.roomId || continuation.workOrderId !== meta.workOrderId) return deny;
           } else if (verifierAction !== 'read' && (session.sessionId !== meta.roomId || sanitizeId(request.params?.workOrderId) !== meta.workOrderId)) {
             return deny;
           }
           const bound = await store.getWorkOrder(meta.roomId, meta.workOrderId);
-          if (!await authorizeLeadTriageHandback(store, coordinatorSession, bound, meta, actor.member, nodeMap)) return deny;
+          if (!await authorizeLeadTriageHandback(store, coordinatorSession, bound, meta, actor.member, nodeMap)
+            || (verifierAction !== 'read' && !matchesLeadTriageScope(bound, src))) return deny;
         } else if (isDependencyStallWakeMessage(src)) {
           if (!await authorizeDependencyStallWake(
             store, coordinatorSession, actor.member, src, src.superMasterVerificationMeta.turnId, nodeMap,
@@ -460,6 +465,7 @@ async function authenticateWorkOrderActor(request, store, session, {
     return { ok: false, ...projectRoomDenial() };
   }
   const routedFollowup = superMasterSession?.sessionRole === ROUTED_FOLLOWUP_ROLE;
+  const members = loadMembers();
   if (session.sessionRole === ROUTED_FOLLOWUP_ROLE
     && (!routedFollowup || verifierAction !== 'dispatch' || session.sessionId !== superMasterSession.sessionId)) return routedDeny;
   if (superMasterSession?.sessionRole === LEAD_TRIAGE_ROLE) {
@@ -477,6 +483,17 @@ async function authenticateWorkOrderActor(request, store, session, {
         || triage.memberId !== resolved.project.ownerMemberId
         || triage.parentSuperMasterSessionId !== resolved.coordinator.sessionId) {
         return { ok: false, ...projectRoomDenial() };
+      }
+    }
+    if (verifierAction === 'append') {
+      const owner = members.find((candidate) => candidate.memberId === triage.memberId);
+      if (!await canAccessLeadTriage(store, owner, triage, bound, nodeMap)) {
+        return { ok: false, status: 403, code: 'LEAD_TRIAGE_SCOPE_DENIED', error: 'Triage cannot access its bound work order.' };
+      }
+      const packetId = `packet_${triage.sessionId}`;
+      const source = superMasterSourceMsgId === packetId ? await store.getMessage(triage.sessionId, packetId) : null;
+      if (!matchesLeadTriageScope(bound, source)) {
+        return { ok: false, status: 409, code: 'TRIAGE_CONTEXT_INCOMPLETE', error: 'The current bound task must be fully available before triage can append.' };
       }
     }
   }
@@ -502,7 +519,6 @@ async function authenticateWorkOrderActor(request, store, session, {
     }
   }
 
-  const members = loadMembers();
   let sourceMessage = null;
   let effectiveMember = null;
   let routedOwner = null;
@@ -565,14 +581,15 @@ async function authenticateWorkOrderActor(request, store, session, {
       if (body.explicitApproval || !['read', 'append', 'verify', 'stop', 'dispatch'].includes(verifierAction)) return deny;
       if (verifierAction === 'dispatch') {
         let continuation;
-        try { continuation = readWorkOrderContinuation(body, String(body.prompt || '').trim().slice(0, 6000)); }
+        try { continuation = readWorkOrderContinuation(body, String(body.prompt || '').trim()); }
         catch (error) { return { ok: false, status: 400, code: 'INVALID_CONTINUATION', error: error.message }; }
         if (!continuation || continuation.roomId !== meta.roomId || continuation.workOrderId !== meta.workOrderId) return deny;
       } else if (session.sessionId !== meta.roomId || sanitizeId(request.params?.workOrderId) !== meta.workOrderId) {
         return deny;
       }
       const bound = await store.getWorkOrder(meta.roomId, meta.workOrderId);
-      if (!await authorizeLeadTriageHandback(store, superMasterSession, bound, meta, effectiveMember, nodeMap)) return deny;
+      if (!await authorizeLeadTriageHandback(store, superMasterSession, bound, meta, effectiveMember, nodeMap)
+        || (verifierAction !== 'read' && !matchesLeadTriageScope(bound, sourceMessage))) return deny;
     }
     if (routedFollowup && (!isFollowupWakeMessage(sourceMessage) || !sourceMessage.hidden || !superMasterSession.hidden
       || superMasterSession.archivedAt || !superMasterSession.parentSuperMasterSessionId
@@ -1557,11 +1574,10 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     return { status: 403, jsonBody: { code: 'FORBIDDEN', error: 'Automatic dispatch owner access is required.' } };
   }
 
-  const prompt = String(body.prompt || '').trim().slice(0, automaticActor ? 24000 : 6000);
+  const prompt = String(body.prompt || '').trim();
   if (!prompt) {
     return { status: 400, jsonBody: { error: '任务指令不能为空。' } };
   }
-
   const rawTargets = [];
   if (typeof body.targetHostId === 'string' && body.targetHostId.trim()) {
     rawTargets.push(body.targetHostId);
@@ -1589,7 +1605,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   }
   let continuationOf;
   try {
-    continuationOf = readWorkOrderContinuation(body, prompt);
+    continuationOf = readWorkOrderContinuation(body, prompt, { structuredOnly: Boolean(automaticActor) });
   } catch (error) {
     return { status: 400, jsonBody: { code: 'INVALID_CONTINUATION', error: error.message } };
   }
@@ -1658,18 +1674,27 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     }
     continuationSource = await store.getWorkOrder(continuationOf.roomId, continuationOf.workOrderId);
     if (!continuationSource || (project && !projectOwnsOrder(project, continuationSource, sourceSession))) return continuationFailure('not_found');
-    const sourceTargets = continuationSource.targetHostIds || Object.keys(continuationSource.nodes || {});
-    if (sourceTargets.some((id) => !canMemberAccessAgentNode(member, id, nodeMap.get(id) || null))) {
-      return continuationFailure('forbidden');
-    }
-    if (String(continuationSource.configSnapshot?.projectRepo?.repo || '').toLowerCase()
-      !== String(effectiveProjectRepo?.repo || '').toLowerCase()) {
-      return { status: 409, jsonBody: { code: 'CONTINUATION_SCOPE_MISMATCH', error: 'A continuation must retain the original repository.' } };
-    }
     try { continuationRoot = await loadBoundedPivotRoot(store, continuationSource); } catch (error) {
       console.warn('[super-master] Continuation lineage unavailable', error.message);
       return { status: 409, jsonBody: { code: 'CONTINUATION_LINEAGE_UNAVAILABLE', error: 'Cannot verify the original pivot budget. Restore the source record before continuing.' } };
     }
+    const lineage = await evaluateContinuationLineage(store, member, continuationOf, continuationRoot, nodeMap, { targetRoom: session });
+    if (!lineage.ok) return continuationFailure(lineage.reason);
+    if (String(continuationSource.configSnapshot?.projectRepo?.repo || '').toLowerCase()
+      !== String(effectiveProjectRepo?.repo || '').toLowerCase()) {
+      return { status: 409, jsonBody: { code: 'CONTINUATION_SCOPE_MISMATCH', error: 'A continuation must retain the original repository.' } };
+    }
+  }
+
+  const maxPromptChars = continuationSource ? MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS : MAX_WORK_ORDER_PROMPT_CHARS;
+  if (prompt.length > maxPromptChars) {
+    return {
+      status: 400,
+      jsonBody: {
+        code: 'PROMPT_TOO_LONG', field: 'prompt', actualLength: prompt.length, maxLength: maxPromptChars,
+        error: `任务指令长度（${prompt.length} 字符）超出上限（${maxPromptChars} 字符），请精简后重试。`,
+      },
+    };
   }
 
   const rawMode = String(body.executionMode || resolveDefaultExecutionMode()).toLowerCase();
@@ -1779,7 +1804,12 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     return { status: 400, jsonBody: { code: 'INVALID_REQUIRED_TOOLCHAINS',
       error: 'requiredToolchains accepts az and/or playwright with candidateHostIds.' } };
   }
-  const acceptanceCriteria = normalizeAcceptanceCriteria(body.acceptanceCriteria);
+  const criteriaCheck = validateAcceptanceCriteriaInput(body.acceptanceCriteria);
+  if (!criteriaCheck.ok) {
+    const { ok: _ok, status, ...details } = criteriaCheck;
+    return { status, jsonBody: details };
+  }
+  const acceptanceCriteria = criteriaCheck.items;
   let deliveryContract;
   try {
     deliveryContract = dispatchDeliveryContract(acceptanceCriteria);
@@ -1906,7 +1936,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   const dispatchIdentity = {
     roomId: sessionId, sourceMessageId, sourceTurnId, title, prompt,
     targetHostIds: candidateHostIds || targetHostIds, executionMode, taskType,
-    requiredToolchains,
+    requiredToolchains, acceptanceCriteria,
     dispatchKey: body.dispatchKey, deliveryContract, dependsOn: normalizedDependsOn,
     projectRepo: project ? normalizeProjectRepo(effectiveProjectRepo) : normalizeRepo(effectiveProjectRepo?.repo),
     querySourceTurn: !body.sourceMessageId && actor.sourceMessage?.turnId
@@ -2092,7 +2122,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       dispatchSource: gate.dispatchSource,
       title: queuedTitle,
       prompt,
-      ...(acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
+      acceptanceCriteria,
       ...(isSuperMasterDispatch ? {
         dispatchedBySuperMasterSessionId: project || session.isSuperMaster ? session.sessionId : (actor.superMasterSessionId || ''),
         ...verificationForTargets(verificationTargets(Date.parse(nowIsoQueued))),
@@ -2844,7 +2874,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     reasoningEffort: workOrderReasoningEffort,
     title,
     prompt,
-    ...(acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
+    acceptanceCriteria,
     ...(followupSourceRef
       ? { followupOf: { roomId: followupSourceRef.roomId, workOrderId: followupSourceRef.workOrderId, followupId: followupSourceRef.followupId } }
       : (continuationSource?.followupOf ? { followupOf: continuationSource.followupOf } : {})),
@@ -4012,9 +4042,21 @@ async function appendWorkOrder(request, reworkActor = null, store = getStore()) 
       content: `[自动验收返工] ${existing.verificationReworkEvidence}`, explicitApproval: false,
     };
   }
-  const content = String(body.content || '').trim().slice(0, 6000);
+  const content = String(body.content || '').trim();
   if (!content) {
     return { status: 400, jsonBody: { error: '追加需求内容不能为空。', code: 'EMPTY_CONTENT' } };
+  }
+  if (content.length > MAX_WORK_ORDER_APPEND_CHARS) {
+    return {
+      status: 400,
+      jsonBody: {
+        code: 'CONTENT_TOO_LONG',
+        field: 'content',
+        actualLength: content.length,
+        maxLength: MAX_WORK_ORDER_APPEND_CHARS,
+        error: `追加需求内容长度（${content.length} 字符）超出上限（${MAX_WORK_ORDER_APPEND_CHARS} 字符），请精简后重试。`,
+      },
+    };
   }
 
   const snap = existing.configSnapshot || {};

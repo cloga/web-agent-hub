@@ -1070,14 +1070,20 @@ test('pre-upgrade query-only operation receipts are reusable only on the bound s
     title: 'Issue', taskType: 'implementation', prompt: 'Create the requested issue.',
     sourceMessageId: '', sourceTurnId, acceptanceCriteria: [`deliveryContract: issue_created ${contract.title}`],
   };
-  const { key } = computeDispatchKey({ ...base, ...task, roomId: 's', projectRepo: '', targetHostIds: ['worker'] });
+  const { key } = computeDispatchKey({
+    ...base, ...task, roomId: 's', projectRepo: '', targetHostIds: ['worker'], acceptanceCriteria: [],
+  });
   await store.createWorkOrder('s', {
     workOrderId: 'legacy-query', status: 'running', dispatchKey: key, sourceMessageId: '', sourceTurnId,
+    acceptanceCriteria: task.acceptanceCriteria,
     targetHostIds: ['worker'], configSnapshot: { projectRepo: { repo: base.projectRepo }, deliveryContract: contract },
   });
   const replay = await dispatch(task, `https://hub.example/?sourceMessageId=${source.messageId}`);
   assert.equal(replay.status, 200);
   assert.equal(replay.jsonBody.workOrder.workOrderId, 'legacy-query');
+  const changedCriteria = await dispatch({ ...task, acceptanceCriteria: [...task.acceptanceCriteria, 'Verify the issue body.'] },
+    `https://hub.example/?sourceMessageId=${source.messageId}`);
+  assert.equal(changedCriteria.status, 201);
   const other = await store.appendMessage('s', { role: 'user', turnId: 'other-turn', content: 'A new issue.' });
   assert.equal((await dispatch({ ...task, sourceTurnId: 'other-turn' },
     `https://hub.example/?sourceMessageId=${other.messageId}`)).status, 201);
@@ -1088,13 +1094,16 @@ test('rolling dispatch keys reuse matching old receipts but separate repositorie
   for (const contract of [null, { state: 'issue_created', title: 'Old title' }]) {
     const title = contract ? 'Issue' : 'Feature';
     const task = { title, taskType: 'implementation', targetHostId: 'legacy' };
-    const { key } = computeDispatchKey({ ...base, ...task, roomId: 's', projectRepo: '', targetHostIds: ['legacy'] });
+    const acceptanceCriteria = contract ? ['deliveryContract: issue_created Old title'] : base.acceptanceCriteria;
+    const { key } = computeDispatchKey({
+      ...base, ...task, roomId: 's', projectRepo: '', targetHostIds: ['legacy'], acceptanceCriteria: [],
+    });
     await store.createWorkOrder('s', {
       workOrderId: title, status: 'running', dispatchKey: key, sourceMessageId: base.sourceMessageId,
-      targetHostIds: ['legacy'], verificationStrategy: 'legacy_dual',
+      acceptanceCriteria, targetHostIds: ['legacy'], verificationStrategy: 'legacy_dual',
       configSnapshot: { projectRepo: { repo: base.projectRepo }, deliveryContract: contract },
     });
-    const replay = await dispatch({ ...task, ...(contract ? { acceptanceCriteria: ['deliveryContract: issue_created Old title'] } : {}) });
+    const replay = await dispatch({ ...task, acceptanceCriteria });
     assert.equal(replay.status, 200);
     assert.equal(replay.jsonBody.workOrder.workOrderId, title);
     assert.equal((await dispatch({ ...task, projectRepo: 'sample/other' })).status, 201);

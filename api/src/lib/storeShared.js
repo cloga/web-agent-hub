@@ -608,42 +608,6 @@ function serializeSuperMasterRunEntity(record) {
   }
   throw new Error('Super Master run exceeds storage budget.');
 }
-const MAX_WORK_ORDER_PAYLOAD_CHARS = 28000;
-
-function fitWorkOrderRecordToBudget(record, maxChars = MAX_WORK_ORDER_PAYLOAD_CHARS) {
-  if (!record || JSON.stringify(record).length <= maxChars) return record;
-  // handoverSnapshot is already hard-capped at 4,096 UTF-8 bytes and preserved atomically.
-  const next = JSON.parse(JSON.stringify(record));
-  const trimFields = (roleLimit, previewLimit, promptLimit) => {
-    if (next.configSnapshot && next.configSnapshot.nodes && typeof next.configSnapshot.nodes === 'object') {
-      for (const snap of Object.values(next.configSnapshot.nodes)) {
-        if (snap && typeof snap.rolePrompt === 'string' && snap.rolePrompt.length > roleLimit) {
-          snap.rolePrompt = `${snap.rolePrompt.slice(0, roleLimit)}…`;
-        }
-      }
-    }
-    if (next.nodes && typeof next.nodes === 'object') {
-      for (const n of Object.values(next.nodes)) {
-        if (n && typeof n.resultPreview === 'string' && n.resultPreview.length > previewLimit) {
-          n.resultPreview = `${n.resultPreview.slice(0, previewLimit)}…`;
-        }
-      }
-    }
-    if (typeof next.prompt === 'string' && next.prompt.length > promptLimit) {
-      next.prompt = `${next.prompt.slice(0, promptLimit)}…`;
-    }
-  };
-  for (const [rLim, pLim, prLim] of [
-    [1200, 1200, 4000],
-    [400, 600, 2000],
-    [120, 240, 1000],
-    [0, 120, 400],
-  ]) {
-    trimFields(rLim, pLim, prLim);
-    if (JSON.stringify(next).length <= maxChars) return next;
-  }
-  return next;
-}
 
 function trimGithubEventsToHostBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
   // Discard the oldest timeline entries before optional profile inventory or live host state.
@@ -1291,7 +1255,7 @@ module.exports = {
   normalizeBlobPublicBaseUrl, rewriteBlobPublicUrl, parseStorageConnectionString, escapeOdata, hashKey,
   MAX_HOST_PAYLOAD_CHARS, SUPER_MASTER_RUN_CAS_ATTEMPTS,
   nextAskRuntimeFence, materializeAskReplies, sourceScopeCanAdvance, serializeSuperMasterRunEntity,
-  fitWorkOrderRecordToBudget, fitHostRecordToBudget, trimGithubEventsToHostBudget, WORK_ORDER_BLOB_READ_CONCURRENCY,
+  fitHostRecordToBudget, trimGithubEventsToHostBudget, WORK_ORDER_BLOB_READ_CONCURRENCY,
   WORK_ORDER_INBOX_PR_IDENTITY_VERSION, buildWorkOrderListSummary, serializeWorkOrderListSummary, mapWithConcurrency,
   sanitizeHiddenWorkspaces, normalizeReplyToMeta, normalizeCompactMeta, normalizeNativeCompaction, NATIVE_COMPACTION_REASON,
   rolloverSuperMasterSession, buildStoredHandover,

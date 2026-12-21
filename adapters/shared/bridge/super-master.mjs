@@ -85,9 +85,6 @@ export const superMasterMethods = {
   } = {}) {
     const sid = String(sessionId || '').trim();
     if (!sid) return { ok: false, httpStatus: 400, error: 'sessionId is required' };
-    const criteria = Array.isArray(acceptanceCriteria)
-      ? acceptanceCriteria.map((c) => String(c || '').trim()).filter(Boolean).slice(0, 10)
-      : [];
     const normalizedRepo = typeof projectRepo === 'string'
       ? projectRepo.trim()
       : (projectRepo && typeof projectRepo === 'object' ? projectRepo : '');
@@ -100,7 +97,7 @@ export const superMasterMethods = {
       prompt: String(prompt || '').trim(),
       ...(normalizedRepo ? { projectRepo: normalizedRepo } : {}),
       ...(cleanWorkspaceId ? { workspaceId: cleanWorkspaceId } : {}),
-      ...(criteria.length > 0 ? { acceptanceCriteria: criteria } : {}),
+      ...(Array.isArray(acceptanceCriteria) && acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
       executionMode: String(executionMode || 'autopilot').trim(),
       taskType: String(taskType || 'implementation').trim(),
       sourceMessageId: String(sourceMessageId || '').trim(),
@@ -788,7 +785,7 @@ export const superMasterMethods = {
             projectRepo: { type: 'string', description: '可选：目标项目仓库（如 "org/repo"），用于严格校验目标节点本地工作区匹配' },
             workspaceId: { type: 'string', description: '可选：精确指定目标节点的工作区 ID' },
             title: { type: 'string', description: '简洁工单标题' },
-            prompt: { type: 'string', description: 'One end-to-end objective. Omit routine delivery boilerplate. Use append_task for changes to the same feature.' },
+            prompt: { type: 'string', description: 'One end-to-end objective (up to 32000 chars; oversize prompts return 400 PROMPT_TOO_LONG instead of truncating). Omit routine delivery boilerplate. Use append_task for changes to the same feature.' },
             executionMode: {
               type: 'string',
               enum: ['autopilot', 'hitl', 'readonly'],
@@ -808,7 +805,7 @@ export const superMasterMethods = {
             acceptanceCriteria: {
               type: 'array',
               items: { type: 'string' },
-              description: 'Verifiable feature-specific acceptance criteria (up to 10). Include actual risk requirements, not stock CI or release rules.',
+              description: 'Verifiable feature-specific acceptance criteria (up to 20 items, each up to 1000 chars; oversize inputs return 400 instead of truncating). Include actual risk requirements, not stock CI or release rules.',
             },
             independentTask: { type: 'boolean', description: 'Only for genuinely independent work in the same request and repository. Not for a second review or merge of a unified delivery.' },
             idempotencyKey: { type: 'string', description: '可选：幂等去重键' },
@@ -918,7 +915,7 @@ export const superMasterMethods = {
           properties: {
             roomId: { type: 'string', description: '可选：工单所属项目 Group 的 sessionId；直派工单省略即可（默认使用当前 Super Master 会话）' },
             workOrderId: { type: 'string', description: '目标工单 ID' },
-            content: { type: 'string', description: '需要追加的具体需求内容' },
+            content: { type: 'string', description: '需要追加的具体需求内容（上限 32000 字符；超限返回 400 CONTENT_TOO_LONG，不再静默截断）' },
             idempotencyKey: { type: 'string', description: '可选：幂等去重键' },
             explicitApproval: { type: 'boolean', description: '仅在 Opt-in 权限护栏设为 confirm 且用户已在本轮明确同意时传 true' },
           },

@@ -2669,6 +2669,7 @@ test('native context serial verification failure settles verification and drains
   await store.saveSuperMasterPolicy('owner', { parallelVerification: false });
   const order = await store.createWorkOrder('sm', {
     workOrderId: 'verify-native-context', dispatchedBySuperMasterSessionId: 'sm',
+    prompt: 'Complete the task while preserving the conversation queue.', acceptanceCriteria: [],
     batchAttempt: 1, status: 'completed', targetHostIds: ['b'],
     nodes: { b: { status: 'completed', resultPreview: 'Test passed' } },
   });

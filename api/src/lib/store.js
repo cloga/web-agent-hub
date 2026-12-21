@@ -9,7 +9,7 @@ const {
 } = require('./tablePayload');
 const {
   TABLES, BLOB_CONTAINER, MAX_ATTACHMENT_BYTES, MAX_DIRECT_ATTACHMENT_BYTES, MAX_HOST_PAYLOAD_CHARS,
-  fitHostRecordToBudget, fitWorkOrderRecordToBudget, buildWorkOrderListSummary,
+  fitHostRecordToBudget, buildWorkOrderListSummary,
   sanitizeHostCapabilities, sanitizeHostProbes, pendingTurnDigest, wakeCheckpointGuard,
   ALLOWED_MIME_TYPES, EXTENSION_TO_MIME, sanitizeRelativePath, resolveAttachmentType,
   validateAttachmentMetadata, validateAttachmentBuffer, buildContentDisposition,
@@ -45,7 +45,6 @@ module.exports = {
   packMessagePayloadForTable,
   unpackMessagePayloadFromTable,
   fitHostRecordToBudget,
-  fitWorkOrderRecordToBudget,
   buildWorkOrderListSummary,
   sanitizeHostCapabilities,
   sanitizeHostProbes,

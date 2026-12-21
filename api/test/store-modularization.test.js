@@ -9,7 +9,7 @@ test('store facade preserves the legacy CommonJS exports', () => {
   assert.deepEqual(Object.keys(store), [
     'TABLES', 'BLOB_CONTAINER', 'MAX_ATTACHMENT_BYTES', 'MAX_DIRECT_ATTACHMENT_BYTES', 'MAX_HOST_PAYLOAD_CHARS',
     'MESSAGE_TABLE_CHUNK_CHARS', 'MESSAGE_TABLE_MAX_CHUNKS', 'packMessagePayloadForTable', 'unpackMessagePayloadFromTable',
-    'fitHostRecordToBudget', 'fitWorkOrderRecordToBudget', 'buildWorkOrderListSummary',
+    'fitHostRecordToBudget',     'buildWorkOrderListSummary',
     'sanitizeHostCapabilities', 'sanitizeHostProbes', 'pendingTurnDigest', 'wakeCheckpointGuard',
     'ALLOWED_MIME_TYPES', 'EXTENSION_TO_MIME', 'sanitizeRelativePath', 'resolveAttachmentType',
     'validateAttachmentMetadata', 'validateAttachmentBuffer', 'buildContentDisposition',

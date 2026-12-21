@@ -964,6 +964,7 @@ test('Project triage runs isolated Lead Triage for authorized Project orders and
   const { jsonBody: { sessionId: roomId } } = await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId));
   const seed = (workOrderId, patch = {}) => store.createWorkOrder(roomId, {
     workOrderId, roomId, projectId, createdBy: { memberId: 'owner' }, status: 'completed',
+    prompt: 'Complete the work in the authorized project repository.', acceptanceCriteria: ['Unit tests pass.'],
     targetHostIds: ['dsh'], nodes: { dsh: { status: 'failed', error: 'unit test failed' } },
     configSnapshot: { projectRepo: { repo: 'acme/platform' }, executionMode: 'autopilot', taskType: 'implementation' },
     dispatchedBySuperMasterSessionId: roomId,

@@ -6,7 +6,7 @@ const { compareHostCapacity, HOST_ONLINE_TTL_MS, isHostExecutionHealthy, hasRepo
 const { escapeXmlText, loadBoundedPivotRoot } = require('./superMaster');
 const { sameOrder } = require('./workOrderContinuation');
 const { EXECUTION_MODES } = require('./protocol');
-const { isReadOnlyWorkOrder } = require('./workOrders');
+const { isReadOnlyWorkOrder, MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS } = require('./workOrders');
 const { requiresRepoWrite } = require('./workOrderDequeueRouting');
 const { requiredToolchainTaints } = require('./clusterModel');
 const { withRoomSweepCleanup } = require('./roomSweepDeadline');
@@ -139,7 +139,7 @@ function buildHostRestartReassignPrompt(order, originalHostId = '', restart = tr
     '</prior_evidence>',
     ...previousNodes.filter((node) => node?.rolePrompt).map((node) => `<frozen_role>\n${escapeXmlText(node.rolePrompt)}\n</frozen_role>`),
     '<original_task>',
-    escapeXmlText(String(order?.prompt || '').replace(/^continuationOf:[^\r\n]*(?:\r?\n|$)/gm, '')),
+    escapeXmlText(String(order?.prompt || '')),
     ...((order?.appends || []).map((append, index) => (
       `[Task update ${index + 1}; later restrictions and rework instructions remain binding]\n${escapeXmlText(String(append?.content || ''))}`
     ))),
@@ -382,7 +382,7 @@ async function tryDeterministicHostRestartRecovery({
         const source = reference(current);
         const dispatchKey = `host_restart_${createHash('sha256').update(`${current.roomId}/${current.workOrderId}/${attempt}`).digest('hex').slice(0, 32)}`;
         const prompt = buildHostRestartReassignPrompt(current, targetHostId, restart);
-        if (prompt.length <= 24000) {
+        if (prompt.length <= MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS) {
           const automationMeta = {
             kind: HOST_RESTART_CONTINUATION,
             root: reference(root),
@@ -447,7 +447,18 @@ async function tryDeterministicHostRestartRecovery({
           if (reassigned?.status === 403 || reassigned?.code === 'FORBIDDEN') {
             return { handled: false, fallback: 'close_only', reason: '同仓库备选节点改派未通过 ACL 授权校验。' };
           }
+          const code = reassigned?.jsonBody?.code || reassigned?.code;
+          const detail = code && /^[A-Z_]{1,60}$/.test(code) ? `（${code}）` : '';
+          return {
+            handled: false, fallback: 'handback', boundary: 'alternate_dispatch_unconfirmed',
+            reason: `已找到同仓库健康备选节点，但未确认改派成功${detail}，已回交父 Super Master 主会话处理。`,
+          };
         }
+        return {
+          handled: false, fallback: 'handback', boundary: 'continuation_prompt_too_long',
+          actualLength: prompt.length, maxLength: MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS,
+          reason: `续跑指令长度（${prompt.length} 字符）超出上限（${MAX_WORK_ORDER_CONTINUATION_PROMPT_CHARS} 字符），已回交父 Super Master 保留并精简任务边界后重试。`,
+        };
       }
     }
 
