@@ -6,9 +6,12 @@ targetScope = 'subscription'
 // Minimum RBAC required:
 //   - Subscription-scoped deploy (`azd up` / `az deployment sub create`):
 //       `Contributor` on the target Azure Subscription (creates RG + resources).
-//       Subscription `Owner` is NOT required.
+//       Subscription `Owner` is NOT required when `enableDurableWorkflows=false`.
 //   - Resource-Group-scoped deploy (`az deployment group create -f infra/resources.bicep`):
 //       `Contributor` on a single pre-existing Resource Group only.
+//   - Opt-in Durable Workflows (`enableDurableWorkflows=true`):
+//       Also requires `Role Based Access Control Administrator` or `User Access
+//       Administrator` (or `Owner`) on the target scope to assign Managed Identity roles.
 // ============================================================================
 
 @minLength(2)

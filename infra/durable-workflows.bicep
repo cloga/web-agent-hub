@@ -191,7 +191,7 @@ var baseFunctionAppSettings = [
 
 var dtsEndpoint = useDts ? (durableScheduler.?properties.?endpoint ?? '') : ''
 
-var dtsFunctionAppSettings = useDts ? [
+var backendFunctionAppSettings = useDts ? [
   {
     name: 'DURABLE_TASK_SCHEDULER_CONNECTION_STRING'
     value: 'Endpoint=${dtsEndpoint};Authentication=ManagedIdentity'
@@ -200,7 +200,20 @@ var dtsFunctionAppSettings = useDts ? [
     name: 'DTS_ENDPOINT'
     value: dtsEndpoint
   }
-] : []
+] : [
+  {
+    name: 'AzureFunctionsJobHost__extensions__durableTask__storageProvider__type'
+    value: 'AzureStorage'
+  }
+  {
+    name: 'AzureFunctionsJobHost__extensions__durableTask__storageProvider__connectionStringName'
+    value: 'AzureWebJobsStorage'
+  }
+  {
+    name: 'AzureFunctionsJobHost__extensions__durableTask__storageProvider__maxQueuePollingInterval'
+    value: '00:00:30'
+  }
+]
 
 resource functionApp 'Microsoft.Web/sites@2024-04-01' = {
   name: effectiveFunctionAppName
@@ -235,7 +248,7 @@ resource functionApp 'Microsoft.Web/sites@2024-04-01' = {
     siteConfig: {
       minTlsVersion: '1.2'
       ftpsState: 'Disabled'
-      appSettings: concat(baseFunctionAppSettings, dtsFunctionAppSettings)
+      appSettings: concat(baseFunctionAppSettings, backendFunctionAppSettings)
     }
   }
   tags: union(commonTags, {

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { buildHealthPayload, healthHandler } from '../src/functions/health.js';
+import { buildHealthPayload, healthHandler, registerHealthFunction } from '../src/functions/health.js';
 import {
   DEFAULT_SMOKE_DELAY_SECONDS,
   MAX_SMOKE_DELAY_SECONDS,
@@ -11,6 +11,7 @@ import {
   SMOKE_ORCHESTRATOR_NAME,
   createSmokeStartHandler,
   normalizeSmokeInput,
+  registerSmokeWorkflow,
   smokeEchoActivity,
   smokeOrchestrator,
 } from '../src/orchestrators/smoke.js';
@@ -182,4 +183,64 @@ test('createSmokeStartHandler starts smokeOrchestrator and returns check-status 
     { name: SMOKE_ORCHESTRATOR_NAME, options: { input: { message: 'check', delaySeconds: 3 } } },
   ]);
   assert.deepEqual(response, { status: 202, jsonBody: { id: 'smoke-instance-123' } });
+});
+
+test('registerHealthFunction and registerSmokeWorkflow enforce expected routes and auth levels', () => {
+  const httpRoutes = [];
+  const orchestrations = [];
+  const activities = [];
+  const fakeApp = {
+    http(name, options) {
+      httpRoutes.push({ name, options });
+    },
+  };
+  const fakeDf = {
+    app: {
+      orchestration(name, handler) {
+        orchestrations.push({ name, handler });
+      },
+      activity(name, options) {
+        activities.push({ name, options });
+      },
+    },
+    input: {
+      durableClient: () => ({ type: 'durableClient' }),
+    },
+  };
+
+  registerHealthFunction(fakeApp);
+  registerSmokeWorkflow(fakeDf, fakeApp);
+
+  const healthRoute = httpRoutes.find((r) => r.name === 'health');
+  assert.ok(healthRoute);
+  assert.equal(healthRoute.options.authLevel, 'anonymous');
+  assert.deepEqual(healthRoute.options.methods, ['GET']);
+  assert.equal(healthRoute.options.route, 'health');
+
+  const smokeRoute = httpRoutes.find((r) => r.name === 'smokeStart');
+  assert.ok(smokeRoute);
+  assert.equal(smokeRoute.options.authLevel, 'function');
+  assert.deepEqual(smokeRoute.options.methods, ['POST']);
+  assert.equal(smokeRoute.options.route, 'orchestrators/smoke');
+
+  assert.equal(orchestrations.length, 1);
+  assert.equal(orchestrations[0].name, SMOKE_ORCHESTRATOR_NAME);
+  assert.equal(activities.length, 1);
+  assert.equal(activities[0].name, SMOKE_ACTIVITY_NAME);
+});
+
+test('host.json and durable-workflows.bicep stay consistent across dts_consumption and azure_storage backends', () => {
+  const hostJson = JSON.parse(fs.readFileSync(path.join(workflowsRoot, 'host.json'), 'utf8'));
+  assert.equal(hostJson.extensions.durableTask.hubName, '%TASKHUB_NAME%');
+  assert.equal(hostJson.extensions.durableTask.storageProvider.type, 'azureManaged');
+  assert.equal(
+    hostJson.extensions.durableTask.storageProvider.connectionStringName,
+    'DURABLE_TASK_SCHEDULER_CONNECTION_STRING',
+  );
+
+  const bicepPath = path.resolve(workflowsRoot, '..', 'infra', 'durable-workflows.bicep');
+  const bicep = fs.readFileSync(bicepPath, 'utf8');
+  assert.match(bicep, /name:\s*'DURABLE_TASK_SCHEDULER_CONNECTION_STRING'/);
+  assert.match(bicep, /name:\s*'AzureFunctionsJobHost__extensions__durableTask__storageProvider__type'\s+value:\s*'AzureStorage'/);
+  assert.match(bicep, /name:\s*'AzureFunctionsJobHost__extensions__durableTask__storageProvider__connectionStringName'\s+value:\s*'AzureWebJobsStorage'/);
 });
