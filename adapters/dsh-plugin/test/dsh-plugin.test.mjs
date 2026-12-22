@@ -3110,6 +3110,44 @@ test('WebAgentHubBridge.sendHeartbeat: schedules fast bounded retry on transient
   assert.equal(attempts, 3, 'permanent 401 rejection must not schedule fast retry');
 });
 
+test('WebAgentHubBridge._invalidateGitWorkspaceReadiness: does not reuse or accept stale pre-invalidation in-flight scan', async (t) => {
+  const sent = [];
+  let calls = 0;
+  let releaseStaleScan = null;
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.com',
+    hostId: 'home-pc',
+    hostToken: 'tok',
+    workspaceTreeInitialWaitMs: 500,
+    heartbeatCollectTimeoutMs: 500,
+    getWorkspaceTree: () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise((resolve) => {
+          releaseStaleScan = () => resolve([{ workspaceId: 'ws-stale', git: { repo: 'a/b' } }]);
+        });
+      }
+      return [{ workspaceId: 'ws-fresh', git: { repo: 'a/b' } }];
+    },
+    fetchImpl: async (_url, opts) => {
+      sent.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    logger: { warn() {}, info() {}, error() {} },
+  });
+  t.after(() => bridge.stop());
+
+  const staleRefresh = bridge._refreshWorkspaceTreeBackground({ forceFresh: true });
+  bridge._invalidateGitWorkspaceReadiness();
+  await bridge.sendHeartbeat();
+  assert.equal(calls, 2, 'post-invalidation heartbeat must start a fresh scan instead of reusing pre-invalidation scan');
+  assert.deepEqual(sent[0].workspaceTree.map((w) => w.workspaceId), ['ws-fresh']);
+
+  releaseStaleScan();
+  await staleRefresh;
+  assert.deepEqual(bridge._lastWorkspaceTree.map((w) => w.workspaceId), ['ws-fresh'], 'stale scan must not overwrite fresh snapshot');
+});
+
 test('collectWorkspaceTree: pre-sorts ungrouped sessions by header time before reading cold logs', async () => {
   let openCalls = 0;
   const snapshots = Array.from({ length: 120 }, (_, i) => ({
