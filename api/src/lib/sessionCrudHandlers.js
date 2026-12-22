@@ -27,7 +27,8 @@ const {
   eligibleSuperMasterHosts,
 } = require('./superMasterSessions');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
-const { isRelayOnlySnapshot, mergeCapabilitiesMonotonic, sanitizeAdapterType, sanitizeAdapterLabel } = require('./cloudAgentSanitizers');
+const cloud = require('./cloudAgentSanitizers');
+const { isRelayOnlySnapshot, mergeCapabilitiesMonotonic, sanitizeAdapterType, sanitizeAdapterLabel } = cloud;
 const {
   clampMaxHops,
   clampMaxParallelWorkers,
@@ -276,12 +277,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
     const isRoom = body.kind === 'room';
 
     if (isRoom) {
-      if (body.relayOnly === true) {
-        return {
-          status: 400,
-          jsonBody: { error: 'Relay-only mode is only supported for direct sessions.', code: 'RELAY_ONLY_DIRECT_ONLY' },
-        };
-      }
+      if (body.relayOnly === true) return cloud.RELAY_ONLY_DIRECT_ONLY_RESPONSE;
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
       const requested = normalizeParticipants(body.participants);
       if (requested.length === 0) {
@@ -292,12 +288,8 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
         if (!canMemberAccessAgentNode(member, hid, nodeMap.get(hid) || null)) {
           return { status: 403, jsonBody: { error: `无权将节点 ${hid} 加入群聊。` } };
         }
-        const participantCaps = resolveHostCapabilities(hostMap.get(hid), nodeMap.get(hid));
-        if (participantCaps.relayOnly === true) {
-          return {
-            status: 400,
-            jsonBody: { error: 'Relay-only mode is only supported for direct sessions.', code: 'RELAY_ONLY_DIRECT_ONLY' },
-          };
+        if (resolveHostCapabilities(hostMap.get(hid), nodeMap.get(hid)).relayOnly === true) {
+          return cloud.RELAY_ONLY_DIRECT_ONLY_RESPONSE;
         }
       }
       let projectRepo = null;
@@ -397,12 +389,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
     const hostRecord = hostMap.get(hostId) || null;
     const hostCaps = resolveHostCapabilities(hostRecord, agentNode);
     const effectiveRelayOnly = hostCaps.relayOnly === true || body.relayOnly === true;
-    if (effectiveRelayOnly && isSuperMaster) {
-      return {
-        status: 400,
-        jsonBody: { error: 'Relay-only mode is only supported for direct sessions.', code: 'RELAY_ONLY_DIRECT_ONLY' },
-      };
-    }
+    if (effectiveRelayOnly && isSuperMaster) return cloud.RELAY_ONLY_DIRECT_ONLY_RESPONSE;
     const workspaceMode = hostCaps.workspaceMode || 'local';
     const allowsVirtualWorkspace = workspaceMode === 'cloud' || workspaceMode === 'none';
     const dshSessionId = body.dshSessionId ? String(body.dshSessionId).trim().slice(0, 100) : '';
@@ -677,6 +664,9 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
       if (acctRes?.error) return { status: acctRes.status, jsonBody: { error: acctRes.error } };
       if (acctRes) patch.copilotAccount = acctRes.copilotAccount;
     }
+    const relayPatch = await cloud.resolveSessionRelayOnlyPatch(store, session, body, hostMap, nodeMap);
+    if (relayPatch.response) return relayPatch.response;
+    if (relayPatch.upgrade) patch.relayOnly = true;
     if (session.kind === 'room') {
       const rawConfigsForAcl = body.participantConfigs !== undefined ? body.participantConfigs : (session.participantConfigs || {});
       if (Array.isArray(body.participants)) {
@@ -763,7 +753,9 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
       }
     }
 
-    const updated = await store.updateSession(sessionId, patch);
+    const applied = await cloud.applySessionPatchWithRelayGuard(store, sessionId, patch, relayPatch.upgrade);
+    if (applied.response) return applied.response;
+    const updated = applied.session;
     let sessionOut = updated;
     if (updated && updated.kind === 'room') {
       const { hostMap: latestHostMap, nodeMap: latestNodeMap } = await loadNodeAndHostMaps(store);

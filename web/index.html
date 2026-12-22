@@ -662,6 +662,19 @@
                         </svg>
                         <span>上传文件夹</span>
                       </button>
+                      <div id="composer-relay-group" class="composer-menu-group hidden" role="group" aria-labelledby="composer-relay-heading">
+                        <div id="composer-relay-heading" class="composer-menu-title">隐私模式</div>
+                        <button id="composer-relay-toggle" type="button" class="composer-menu-option" role="menuitemcheckbox" tabindex="-1" aria-checked="false">
+                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M12 3 5 6v6c0 5 3.5 8 7 9 3.5-1 7-4 7-9V6l-7-3Z"/>
+                            <path d="M9.5 12.2 11.2 14l3.5-3.8"/>
+                          </svg>
+                          <span class="composer-mode-option-text">
+                            <strong>Pure Relay 纯中继</strong>
+                            <small id="composer-relay-desc">仅中继消息，云端零落盘</small>
+                          </span>
+                        </button>
+                      </div>
                       <div id="composer-fleet-group" class="composer-menu-group hidden" role="group" aria-labelledby="composer-fleet-heading">
                         <div id="composer-fleet-heading" class="composer-menu-title">并行编排（Copilot）</div>
                         <button id="composer-fleet-toggle" type="button" class="composer-menu-option" role="menuitemcheckbox" tabindex="-1" aria-checked="false">

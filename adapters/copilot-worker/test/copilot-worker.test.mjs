@@ -5233,5 +5233,41 @@ test('runner (SDK): Fleet mode keeps turn and preToolUse hooks active until back
   );
 });
 
+test('createCopilotHubBridge resolves host-level relayOnly from COPILOT_HUB_RELAY_ONLY, WEB_AGENT_HUB_RELAY_ONLY, and overrides while preserving local workspaceMode', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-relay-env-'));
+  try {
+    const baseEnv = {
+      COPILOT_HUB_URL: 'https://hub.example.test',
+      COPILOT_HUB_HOST_ID: 'copilot-relay-test',
+      COPILOT_HUB_HOST_TOKEN: 'tok-test',
+      COPILOT_HUB_WORKSPACES_ROOT: tmpDir,
+    };
+
+    const bridgeSpecific = createCopilotHubBridge({ ...baseEnv, COPILOT_HUB_RELAY_ONLY: '1' });
+    assert.equal(bridgeSpecific.relayOnly, true);
+    assert.equal(bridgeSpecific.workspaceMode, 'local');
+    assert.equal(bridgeSpecific._buildHeartbeatCapabilities({}).relayOnly, true);
+
+    const bridgeGlobal = createCopilotHubBridge({ ...baseEnv, WEB_AGENT_HUB_RELAY_ONLY: 'true' });
+    assert.equal(bridgeGlobal.relayOnly, true);
+    assert.equal(bridgeGlobal.workspaceMode, 'local');
+
+    const bridgeOverrideOff = createCopilotHubBridge({
+      ...baseEnv,
+      WEB_AGENT_HUB_RELAY_ONLY: '1',
+      COPILOT_HUB_RELAY_ONLY: '0',
+    });
+    assert.equal(bridgeOverrideOff.relayOnly, false);
+
+    const bridgeExplicit = createCopilotHubBridge(
+      { ...baseEnv, COPILOT_HUB_RELAY_ONLY: '0' },
+      { relayOnly: true },
+    );
+    assert.equal(bridgeExplicit.relayOnly, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 

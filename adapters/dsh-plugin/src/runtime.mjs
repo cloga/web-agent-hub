@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { WebAgentHubBridge, buildPeerMessagePrompt } from '../../shared/bridge.mjs';
+import { resolveAdapterRelayOnly } from '../../shared/bridge/relay.mjs';
 import { withAbortSignal } from '../../shared/abortable.mjs';
 import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, mergeManagedWorkspacesIntoTree } from '../../shared/gitRepo.mjs';
 import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.mjs';
@@ -1365,6 +1366,12 @@ export function startRuntime(ctx, opts = {}) {
   const sharedSessionMap = opts.dshToHubSession instanceof Map;
   const dshToHubSession = sharedSessionMap ? opts.dshToHubSession : new Map();
 
+  const relayOnly = resolveAdapterRelayOnly({
+    explicit: opts.relayOnly,
+    configValue: config.relayOnly,
+    env,
+    specificKey: 'DSH_HUB_RELAY_ONLY',
+  });
   const runner = createCordisRunner(ctx);
   // Cordis has no verified per-turn child-env seam; shared prompts scope Azure/GitHub commands without mutating process.env.
   const bridge = new WebAgentHubBridge({
@@ -1374,6 +1381,7 @@ export function startRuntime(ctx, opts = {}) {
     displayName,
     machine,
     adapterType: 'dsh',
+    relayOnly,
     staleTurnIdleMs: 10 * 60_000,
     staleToolIdleMs: 20 * 60_000,
     version: effectiveVersion,

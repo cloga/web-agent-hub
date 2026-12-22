@@ -3685,7 +3685,7 @@
     renderHostUpdateBanner(current);
     renderDevicesUpdateBadge();
     renderModels(current);
-    window.CloudAgentUi.syncCapabilityControls(els, getActiveCapabilities(current, activeSession), { sessionId: activeSession?.sessionId || '', hasActiveSession: Boolean(activeSession) });
+    window.CloudAgentUi.syncCapabilityControls(els, getActiveCapabilities(current, activeSession), { sessionId: activeSession?.sessionId || '', hasActiveSession: Boolean(activeSession), draftRelayArmed: Boolean(!activeSession && typeof relaySection !== 'undefined' && relaySection?.isDraftEnabled()) });
     renderSessions();
     hostSwitcher?.refresh();
   }
@@ -4158,40 +4158,7 @@
     return window.CloudAgentUi.resolveHostCapabilities(host || getHostInfo(active?.hostId || state.selectedHostId), active);
   }
   const createAgentHostIconSvg = (adapterType = '', hostOrCaps = null) => window.CloudAgentUi.createAdapterIconSvg(adapterType, hostOrCaps);
-
-  function createWorkspaceIconSvg({ isOpen = false, isUngrouped = false } = {}) {
-    const ns = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('viewBox', '0 0 16 16');
-    svg.setAttribute('width', '15');
-    svg.setAttribute('height', '15');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('aria-hidden', 'true');
-    svg.classList.add('workspace-icon');
-    if (isOpen) svg.classList.add('open');
-    if (isUngrouped) svg.classList.add('ungrouped');
-
-    const path = document.createElementNS(ns, 'path');
-    path.setAttribute('stroke', 'currentColor');
-    path.setAttribute('stroke-width', '1.35');
-    path.setAttribute('stroke-linecap', 'round');
-    path.setAttribute('stroke-linejoin', 'round');
-
-    if (isUngrouped) {
-      // Inbox / tray icon for ungrouped sessions
-      path.setAttribute('d', 'M2.25 9.25V4.5A1.5 1.5 0 0 1 3.75 3h8.5a1.5 1.5 0 0 1 1.5 1.5v4.75M2.25 9.25h3.1l1.15 1.5h3l1.15-1.5h3.1M2.25 9.25v2.25A1.5 1.5 0 0 0 3.75 13h8.5a1.5 1.5 0 0 0 1.5-1.5V9.25');
-      svg.appendChild(path);
-    } else if (isOpen) {
-      // Open folder icon
-      path.setAttribute('d', 'M2 12.25V4.25A1.25 1.25 0 0 1 3.25 3h2.9c.38 0 .74.18.97.48l.63.84c.23.3.59.48.97.48h3.78A1.25 1.25 0 0 1 13.75 6v1M2.15 12.5h9.95a1.1 1.1 0 0 0 1.06-.8l1.05-3.6A.9.9 0 0 0 13.35 7H4.3a1.1 1.1 0 0 0-1.06.8l-1.09 4.7Z');
-      svg.appendChild(path);
-    } else {
-      // Closed folder icon
-      path.setAttribute('d', 'M2 4.25A1.25 1.25 0 0 1 3.25 3h2.9c.38 0 .74.18.97.48l.63.84c.23.3.59.48.97.48h4.03A1.25 1.25 0 0 1 14 5.8v5.95A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z');
-      svg.appendChild(path);
-    }
-    return svg;
-  }
+  const createWorkspaceIconSvg = (opts) => window.HubComposerMenus.createWorkspaceIconSvg(opts);
 
   async function deleteWebSession(sessionId, title) {
     if (!sessionId) return;
@@ -5996,6 +5963,7 @@
               : ((ds.title && ds.title !== '未命名') ? ds.title : (linkedTitle || ds.title || '')),
             updatedAt: mergedUpdatedAt,
             busy: Boolean(ds.busy || linked?.busy),
+            relayOnly: Boolean(linked?.relayOnly),
             source: ds.source || '',
           });
         }
@@ -6020,6 +5988,7 @@
               title: s.title || '',
               updatedAt: s.updatedAt || s.createdAt || '',
               busy: Boolean(s.busy),
+              relayOnly: Boolean(s.relayOnly),
             });
           }
         }
@@ -6223,6 +6192,7 @@
               row.appendChild(iconSpan);
               t.textContent = rowTitle;
               row.appendChild(t);
+              window.HubComposerMenus.appendRelaySessionBadge(row, item);
               row.appendChild(createSidebarSessionMeta(itemStatus, formatRelativeTime(item.updatedAt)));
               row.addEventListener('click', () => {
                 state.selectedHostId = host.hostId;
@@ -6356,6 +6326,7 @@
                 t.textContent = fullLooseTitle;
                 row.title = `${fullLooseTitle} · ${sStatus.label}`;
                 row.appendChild(t);
+                window.HubComposerMenus.appendRelaySessionBadge(row, s);
                 row.appendChild(createSidebarSessionMeta(sStatus, formatRelativeTime(s.updatedAt)));
                 row.addEventListener('click', () => {
                   state.selectedHostId = host.hostId;
@@ -6656,10 +6627,8 @@
       triggerAttachmentDownload(existing.url, existing.filename, existing.size);
       return;
     }
-    if (typeof getActiveCapabilities === 'function' && typeof getHostInfo === 'function' && !getActiveCapabilities(getHostInfo(options.hostId || state.selectedHostId)).supportsFileFetch) {
-      showMsgActionToast('当前节点不支持本地文件拉取。');
-      return;
-    }
+    const activeCaps = typeof getActiveCapabilities === 'function' && typeof getHostInfo === 'function' ? getActiveCapabilities(getHostInfo(options.hostId || state.selectedHostId), getActiveSession()) : null;
+    if (activeCaps && !activeCaps.supportsFileFetch) return showMsgActionToast(activeCaps.relayOnly ? 'Pure Relay 模式禁止通过云端拉取本地文件。' : '当前节点不支持本地文件拉取。');
     if (!state.wsConnected || !state.activeSessionId || !(options.hostId || state.selectedHostId)) {
       alert('当前未连接到家里电脑，请稍候重连后再点击下载。');
       return;
@@ -6884,7 +6853,7 @@
       return true;
     }
     if (options.plainText) return false;
-    if (options.readOnly || (typeof getActiveCapabilities === 'function' && typeof getHostInfo === 'function' && !getActiveCapabilities(getHostInfo(options.hostId || state.selectedHostId)).supportsFileFetch)) {
+    if (options.readOnly || (typeof getActiveCapabilities === 'function' && typeof getHostInfo === 'function' && !getActiveCapabilities(getHostInfo(options.hostId || state.selectedHostId), getActiveSession()).supportsFileFetch)) {
       appendInlineCodeLabel(parent, label || (image ? '图片' : ''));
       return true;
     }
@@ -11897,10 +11866,15 @@
     readonly: { label: '只读聊天', desc: '仅问答不修改文件' },
   };
 
-  const { bindComposerMenu, closeComposerMenu, createCopilotQuotaSection, createCopilotFleetSection } = window.HubComposerMenus;
+  const { bindComposerMenu, closeComposerMenu, createCopilotQuotaSection, createCopilotFleetSection, createRelaySessionController } = window.HubComposerMenus;
   const fleetSection = createCopilotFleetSection({
     menu: els.composerMoreMenu, button: els.composerMoreBtn, getActiveSession, onChange: () => renderCopilotQuota(),
     isAvailable: (s) => !embedMode && !state.gameRoom?.active && (s ? !isRoomSession(s) && !s.archivedAt && !s.isSuperMaster && !isReadonlyWatchSession(s) && (getHostInfo(s.hostId)?.adapterType || s.agentType) === 'copilot-cli' : getHostInfo(state.selectedHostId)?.adapterType === 'copilot-cli'),
+  });
+  const relaySection = createRelaySessionController({
+    menu: els.composerMoreMenu, button: els.composerMoreBtn, state, els, relayStore, embedMode,
+    getActiveSession, getHostInfo, isRoomSession, isReadonlyWatchSession, api, saveDraft, createNewSession,
+    autoResizePrompt, renderHosts, renderPendingAttachments, syncComposerActionButtons, showToast: showMsgActionToast,
   });
   const quotaSection = createCopilotQuotaSection({
     group: els.copilotQuotaGroup, menu: els.composerMoreMenu, button: els.composerMoreBtn,
@@ -11922,7 +11896,8 @@
   function renderCopilotQuota() {
     const active = getActiveSession();
     const fleetActive = fleetSection.render(active, { executionMode: state.executionMode || state.defaultExecutionMode || 'autopilot' });
-    quotaSection.render(state.gameRoom?.active ? null : copilotQuotaContext(active), `${els.composerModeStatus.textContent}${fleetActive ? ' · Fleet 已开启' : ''}`);
+    const relayState = relaySection.render();
+    quotaSection.render(state.gameRoom?.active ? null : copilotQuotaContext(active), `${els.composerModeStatus.textContent}${fleetActive ? ' · Fleet 已开启' : ''}${relayState?.visible && relayState.checked ? ' · Pure Relay' : ''}`);
   }
 
   function renderExecutionModes() {
@@ -12897,7 +12872,7 @@
     els.sendBtn.setAttribute('aria-label', busy && !inRoom ? '排队' : '发送');
     if (els.steerBtn) els.steerBtn.classList.toggle('hidden', !showSteer);
     els.stopBtn.classList.toggle('hidden', !busy);
-    window.CloudAgentUi.syncCapabilityControls(els, caps, { sessionId: active?.sessionId || '', hasActiveSession: Boolean(active) });
+    window.CloudAgentUi.syncCapabilityControls(els, caps, { sessionId: active?.sessionId || '', hasActiveSession: Boolean(active), draftRelayArmed: Boolean(!active && typeof relaySection !== 'undefined' && relaySection?.isDraftEnabled()) });
   }
 
   function renderStreamingControls() {
@@ -13415,7 +13390,8 @@
     try {
       const key = draftStorageKey(sessionId);
       const _rs = typeof state !== 'undefined' && Array.isArray(state.sessions) ? state.sessions.find((s) => s && s.sessionId === sessionId) : null;
-      const _isRelay = Boolean(_rs?.relayOnly || (typeof getActiveCapabilities === 'function' && typeof getHostInfo === 'function' && (_rs?.hostId || state?.selectedHostId) && getActiveCapabilities(getHostInfo(_rs?.hostId || state?.selectedHostId), _rs).relayOnly));
+      const _draftArmed = !sessionId && typeof relaySection !== 'undefined' && Boolean(relaySection?.isDraftEnabled());
+      const _isRelay = Boolean(_draftArmed || _rs?.relayOnly || (typeof getActiveCapabilities === 'function' && typeof getHostInfo === 'function' && (_rs?.hostId || state?.selectedHostId) && getActiveCapabilities(getHostInfo(_rs?.hostId || state?.selectedHostId), _rs).relayOnly));
       if (!_isRelay && text && text.trim()) localStorage.setItem(key, text);
       else localStorage.removeItem(key);
     } catch {}
@@ -15090,9 +15066,7 @@
       state.loadMessagesSeq += 1;
       hideMentionPopover();
       clearPendingReplyTo();
-      state.messages = relayStore.hasMessages(sessionId)
-        ? relayStore.getMessages(sessionId)
-        : getProvisionalFinals(sessionId);
+      state.messages = relayStore.hasMessages(sessionId) ? relayStore.getMessages(sessionId) : getProvisionalFinals(sessionId);
       state.messagePaging = { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false };
       state.deferredRenderMessages = false;
       if (state.liveStreamRenderTimer) {
@@ -15564,10 +15538,7 @@
     forgetProvisionalFinals(sessionId, incoming);
     const isRelaySession = typeof getActiveCapabilities === 'function' ? getActiveCapabilities(typeof getHostInfo === 'function' ? getHostInfo(active?.hostId) : null, active).relayOnly : Boolean(active?.relayOnly);
     if (isRelaySession && typeof relayStore !== 'undefined') {
-      if (active?.dshSessionId) relayStore.setExternalSessionId(sessionId, active.dshSessionId);
-      const relayMerged = relayStore.mergeCloudMessages(sessionId, incoming);
-      const inflightOpt = state.messages.filter((m) => m._optimistic && !relayMerged.some((r) => isSameMessage(r, m)));
-      state.messages = inflightOpt.length ? [...relayMerged, ...inflightOpt] : relayMerged;
+      state.messages = window.HubComposerMenus.mergeRelayVisibleMessages(relayStore, sessionId, active, incoming, state.messages, isSameMessage);
     } else {
       state.messages = mergeVisibleMessages(incoming, { latestPage: true, directHistory: active?.kind !== 'room' && !active?.isSuperMaster });
     }
@@ -15730,7 +15701,7 @@
     renderMessages();
   }
 
-  async function createNewSession({ hostId, workspaceId = '', workspaceTitle = '', title = '新对话' } = {}) {
+  async function createNewSession({ hostId, workspaceId = '', workspaceTitle = '', title = '新对话', relayOnly } = {}) {
     const targetHostId = hostId || state.selectedHostId;
     if (embedMode) {
       const host = state.hosts.find((entry) => entry.hostId === targetHostId && entry.online);
@@ -15740,15 +15711,12 @@
       if (!workspace) throw new Error('工作区不属于当前站点仓库。');
       workspaceTitle = workspace.title || host.workspaceTitle;
     }
+    const effectiveRelayOnly = typeof relayOnly === 'boolean' ? relayOnly : (typeof relaySection !== 'undefined' && relaySection.isDraftEnabled());
     const data = await api('/api/sessions', {
       method: 'POST',
-      body: JSON.stringify({
-        hostId: targetHostId,
-        title,
-        workspaceId,
-        workspaceTitle,
-      }),
+      body: JSON.stringify({ hostId: targetHostId, title, workspaceId, workspaceTitle, ...(effectiveRelayOnly ? { relayOnly: true } : {}) }),
     });
+    if (typeof relayOnly !== 'boolean' && typeof relaySection !== 'undefined') relaySection.setDraftEnabled(false);
     if (!state.sessions.some((s) => s.sessionId === data.session.sessionId)) {
       state.sessions.unshift(data.session);
     }
@@ -15915,7 +15883,7 @@
   }
 
   async function handleSelectedFiles(rawFiles, { isFolder = false } = {}) {
-    if (typeof getActiveCapabilities === 'function' && !getActiveCapabilities().allowCloudUpload) {
+    if ((typeof getActiveCapabilities === 'function' && !getActiveCapabilities().allowCloudUpload) || (!state.activeSessionId && typeof relaySection !== 'undefined' && relaySection?.isDraftEnabled())) {
       showMsgActionToast(window.CloudAgentUi.RELAY_ATTACH_TITLE);
       return;
     }
@@ -18342,13 +18310,15 @@
 
     els.sendBtn.disabled = true;
     if (els.steerBtn) els.steerBtn.disabled = true;
-    let createdFreshSessionId = '';
+    let createdFreshSessionId = '', createdFreshRelayOnly = false, wasRelayTurn = false;
     let targetSessionId = '';
     let queuedSteerBody = null;
     try {
       if (!state.activeSessionId) {
+        const armedDraftRelay = typeof relaySection !== 'undefined' && Boolean(relaySection?.isDraftEnabled());
         await createNewSession();
         createdFreshSessionId = state.activeSessionId || '';
+        createdFreshRelayOnly = Boolean(armedDraftRelay || state.sessions.find((s) => s.sessionId === createdFreshSessionId)?.relayOnly);
       }
       targetSessionId = state.activeSessionId;
 
@@ -18365,6 +18335,7 @@
         ? getComposerReasoningOverride(activeForTurn) : null;
       const effectiveExecMode = executionModeOverride || state.executionMode || state.defaultExecutionMode || 'autopilot';
       const turnCaps = typeof getActiveCapabilities === 'function' ? getActiveCapabilities(typeof getHostInfo === 'function' ? getHostInfo(activeForTurn?.hostId || state.selectedHostId) : null, activeForTurn) : { relayOnly: Boolean(activeForTurn?.relayOnly) };
+      wasRelayTurn = Boolean(turnCaps.relayOnly || createdFreshRelayOnly);
       const relayExtId = turnCaps.relayOnly && typeof relayStore !== 'undefined' ? relayStore.getExternalSessionId(targetSessionId, activeForTurn) : '';
       const body = retrySteerBody || {
         prompt,
@@ -18534,20 +18505,18 @@
       const isTargetActive = !targetSessionId || state.activeSessionId === targetSessionId;
       if (queuedSteerBody) {
         const clientItemId = serverQueue.pendingAppendId(targetSessionId, queuedSteerBody);
-        state.pendingComposerSteer = clientItemId
-          ? { sessionId: targetSessionId, body: { ...queuedSteerBody, clientItemId } }
-          : null;
+        state.pendingComposerSteer = clientItemId ? { sessionId: targetSessionId, body: { ...queuedSteerBody, clientItemId } } : null;
       }
       if (isTargetActive) {
         const optIdx = state.messages.findIndex((m) => m.messageId === optimisticId);
         if (optIdx >= 0) state.messages.splice(optIdx, 1);
       }
-      // Roll back an empty shell session created solely for this failed first turn
       if (createdFreshSessionId && (!isTargetActive || state.messages.length === 0)) {
         api(`/api/sessions/${encodeURIComponent(createdFreshSessionId)}`, { method: 'DELETE' }).catch(() => {});
         state.sessions = state.sessions.filter((s) => s.sessionId !== createdFreshSessionId);
         if (state.activeSessionId === createdFreshSessionId) {
           state.activeSessionId = null;
+          if (createdFreshRelayOnly && typeof relaySection !== 'undefined') relaySection?.setDraftEnabled(true);
           renderCopilotQuota();
           saveActiveSessionId('');
           syncSessionQuery('');
@@ -18555,26 +18524,15 @@
         renderSessions();
       }
       if (isTargetActive) {
-        if (!els.promptInput.value.trim()) {
-          els.promptInput.value = prompt;
-          autoResizePrompt();
-        }
-        if (attachments.length > 0 && state.pendingAttachments.length === 0) {
-          state.pendingAttachments = attachments;
-          renderPendingAttachments();
-        }
-        if (replyTo && replyTo.messageId && !state.pendingReplyTo) {
-          state.pendingReplyTo = replyTo;
-          renderReplyQuoteBanner();
-        }
-        saveDraft(state.activeSessionId, els.promptInput.value);
+        if (!els.promptInput.value.trim()) { els.promptInput.value = prompt; autoResizePrompt(); }
+        if (attachments.length > 0 && state.pendingAttachments.length === 0) { state.pendingAttachments = attachments; renderPendingAttachments(); }
+        if (replyTo && replyTo.messageId && !state.pendingReplyTo) { state.pendingReplyTo = replyTo; renderReplyQuoteBanner(); }
+        if (!wasRelayTurn) saveDraft(state.activeSessionId, els.promptInput.value);
         renderMessages();
         alert(`发送失败，消息已保留在输入框：${(err && err.message) || '网络异常，请重试'}`);
       } else {
-        if (targetSessionId && prompt && !readDraft(targetSessionId)) {
-          saveDraft(targetSessionId, prompt);
-        }
-        alert(`发送失败，消息已保存为原会话草稿：${(err && err.message) || '网络异常，请重试'}`);
+        if (!wasRelayTurn && targetSessionId && prompt && !readDraft(targetSessionId)) saveDraft(targetSessionId, prompt);
+        alert(`发送失败${wasRelayTurn ? '（Pure Relay 模式不写入本地草稿）' : '，消息已保存为原会话草稿'}：${(err && err.message) || '网络异常，请重试'}`);
       }
     } finally {
       state.sendingTurn = false;

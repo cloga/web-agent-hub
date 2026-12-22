@@ -422,9 +422,9 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
         await page.keyboard.press('Enter');
         await moreMenu.waitFor({ state: 'visible' });
         assert.equal(await page.locator(':focus').getAttribute('id'), 'mcp-settings-btn');
-        const moreStyles = await assertMenuTypography(moreMenu, width, 5);
-        assert.ok(await moreMenu.getByRole('group').evaluate((group) => parseFloat(getComputedStyle(group).borderTopWidth) > 0),
-          'execution modes are separated from composer actions');
+        const moreStyles = await assertMenuTypography(moreMenu, width, 6);
+        assert.ok(await moreMenu.getByRole('group').evaluateAll((groups) => groups.length >= 2 && groups.every((group) => parseFloat(getComputedStyle(group).borderTopWidth) > 0)),
+          'execution modes and privacy sections are separated from composer actions');
         t.diagnostic(`${width}px More (no clipping/wrapping): ${JSON.stringify(moreStyles)}`);
         await page.keyboard.press('Escape');
         assert.equal(await more.getAttribute('aria-expanded'), 'false');

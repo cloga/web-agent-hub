@@ -436,4 +436,284 @@ test('syncCapabilityControls and readAdminAdapterPayload enforce capability visi
     agentLabelInput: { value: '' },
   });
   assert.ok(bad.error);
+
+  // Local workspace + relayOnly preserves local workspace compatibility while disabling cloud uploads & file.fetch
+  const localRelayHost = ui.resolveHostCapabilities({
+    hostId: 'h-local-relay',
+    adapterType: 'copilot-cli',
+    capabilities: { workspaceMode: 'local', relayOnly: true, supportsFileFetch: true, supportsFiles: true },
+  });
+  assert.equal(localRelayHost.workspaceMode, 'local');
+  assert.equal(localRelayHost.allowLocalWorkspace, true);
+  assert.equal(localRelayHost.relayOnly, true);
+  assert.equal(localRelayHost.supportsFileFetch, false);
+  assert.equal(localRelayHost.supportsFiles, false);
+  assert.equal(localRelayHost.allowLocalFolderPicker, false);
+  assert.equal(localRelayHost.allowCloudUpload, false);
+  assert.equal(localRelayHost.allowShare, false);
+
+  // Per-session relayOnly on a normal local host also disables supportsFileFetch & supportsFiles
+  const localPerSessionRelay = ui.resolveHostCapabilities(
+    { hostId: 'h-local', adapterType: 'dsh' },
+    { sessionId: 's-relay', relayOnly: true },
+  );
+  assert.equal(localPerSessionRelay.relayOnly, true);
+  assert.equal(localPerSessionRelay.allowLocalWorkspace, true);
+  assert.equal(localPerSessionRelay.supportsFileFetch, false);
+  assert.equal(localPerSessionRelay.supportsFiles, false);
+
+  // Armed draft Pure Relay shows the topbar badge AND blocks cloud attachment/folder uploads before first session creation
+  ui.syncCapabilityControls(els, localCaps, { sessionId: '', hasActiveSession: false, draftRelayArmed: true });
+  assert.equal(els.relayModeBadge.classList.contains('hidden'), false);
+  assert.equal(els.relayModeBadge.textContent, 'Relay');
+  assert.equal(els.attachBtn.disabled, true);
+  assert.equal(els.attachBtn.title, ui.RELAY_ATTACH_TITLE);
+  assert.equal(els.folderBtn.classList.contains('hidden'), true);
+  ui.syncCapabilityControls(els, localCaps, { sessionId: '', hasActiveSession: false, draftRelayArmed: false });
+  assert.equal(els.relayModeBadge.classList.contains('hidden'), true);
+  assert.equal(els.attachBtn.disabled, false);
+  assert.equal(els.folderBtn.classList.contains('hidden'), false);
 });
+
+test('createRelayModeSection enforces host-forced, draft, empty-session, and post-first-message lock states', async () => {
+  const menus = require('./composer-menus.js');
+  const doc = createMockDocument();
+  const group = doc.createElement('div');
+  const toggle = doc.createElement('button');
+  const desc = doc.createElement('small');
+  const button = doc.createElement('button');
+  const toggles = [];
+
+  let currentCtx = { available: false };
+  const section = menus.createRelayModeSection({
+    group,
+    toggle,
+    desc,
+    button,
+    getContext: () => currentCtx,
+    onToggle: async (evt) => {
+      toggles.push(evt);
+    },
+  });
+
+  // 1. Unavailable (e.g. room / embed / archived)
+  section.render();
+  assert.equal(group.classList.contains('hidden'), true);
+  assert.equal(button.dataset.relay, undefined);
+
+  // 2. Host-enforced relayOnly: checked & disabled, click is a no-op
+  currentCtx = { available: true, hostRelayOnly: true, session: null, hasMessages: false, sessionBusy: false };
+  section.render();
+  assert.equal(group.classList.contains('hidden'), false);
+  assert.equal(toggle.getAttribute('aria-checked'), 'true');
+  assert.equal(toggle.getAttribute('aria-disabled'), 'true');
+  assert.equal(button.dataset.relay, 'on');
+  await section.handleClick();
+  assert.equal(toggles.length, 0);
+
+  // 3. Welcome screen draft toggle arms & disarms cleanly
+  currentCtx = { available: true, hostRelayOnly: false, session: null, hasMessages: false, sessionBusy: false };
+  section.render();
+  assert.equal(toggle.getAttribute('aria-checked'), 'false');
+  assert.equal(toggle.getAttribute('aria-disabled'), 'false');
+  assert.equal(button.dataset.relay, undefined);
+  await section.handleClick();
+  assert.equal(section.isDraftEnabled(), true);
+  assert.equal(toggle.getAttribute('aria-checked'), 'true');
+  assert.equal(button.dataset.relay, 'on');
+  assert.equal(toggles.at(-1).mode, 'draft');
+  assert.equal(toggles.at(-1).nextEnabled, true);
+  assert.equal(section.consumeDraftForNewSession(false), false);
+  assert.equal(section.isDraftEnabled(), true);
+  assert.equal(section.consumeDraftForNewSession(), true);
+  assert.equal(section.isDraftEnabled(), false);
+
+  // 4. Active empty direct session can be toggled ON and OFF before first message
+  currentCtx = {
+    available: true,
+    hostRelayOnly: false,
+    session: { sessionId: 's-empty', relayOnly: false, dshSessionId: '' },
+    hasMessages: false,
+    sessionBusy: false,
+  };
+  section.render();
+  assert.equal(toggle.getAttribute('aria-disabled'), 'false');
+  await section.handleClick();
+  assert.equal(toggles.at(-1).mode, 'session');
+  assert.equal(toggles.at(-1).nextEnabled, true);
+
+  currentCtx = {
+    available: true,
+    hostRelayOnly: false,
+    session: { sessionId: 's-empty', relayOnly: true, dshSessionId: '' },
+    hasMessages: false,
+    sessionBusy: false,
+  };
+  section.render();
+  assert.equal(toggle.getAttribute('aria-checked'), 'true');
+  assert.equal(toggle.getAttribute('aria-disabled'), 'false');
+  await section.handleClick();
+  assert.equal(toggles.at(-1).mode, 'session');
+  assert.equal(toggles.at(-1).nextEnabled, false);
+
+  // 5. Once messages exist or external session is bound, toggle is locked
+  const beforeLocked = toggles.length;
+  currentCtx = {
+    available: true,
+    hostRelayOnly: false,
+    session: { sessionId: 's-used', relayOnly: true, dshSessionId: 'ext-1' },
+    hasMessages: true,
+    sessionBusy: false,
+  };
+  section.render();
+  assert.equal(toggle.getAttribute('aria-checked'), 'true');
+  assert.equal(toggle.getAttribute('aria-disabled'), 'true');
+  await section.handleClick();
+  assert.equal(toggles.length, beforeLocked);
+});
+
+test('createRelaySessionController clears staged cloud attachments when arming draft Pure Relay or upgrading an empty session', async () => {
+  const menus = require('./composer-menus.js');
+  const doc = createMockDocument();
+  const menu = doc.createElement('div');
+  const group = doc.createElement('div');
+  const toggle = doc.createElement('button');
+  const desc = doc.createElement('small');
+  menu.querySelector = (sel) => ({ '#composer-relay-group': group, '#composer-relay-toggle': toggle, '#composer-relay-desc': desc }[sel] || null);
+  const button = doc.createElement('button');
+
+  const state = {
+    selectedHostId: 'h-1',
+    activeSessionId: null,
+    sessions: [],
+    messages: [],
+    queuedTurns: [],
+    pendingAttachments: [{ attachmentId: 'att-1', filename: 'secret.pdf' }],
+    gameRoom: { active: false },
+  };
+  let renderedAttachments = 0;
+  const savedDrafts = [];
+  const toasts = [];
+  const relayStore = ui.createRelaySessionStore();
+  const controller = menus.createRelaySessionController({
+    menu,
+    button,
+    state,
+    els: { promptInput: { value: '' } },
+    relayStore,
+    embedMode: false,
+    getActiveSession: () => state.sessions.find((s) => s.sessionId === state.activeSessionId) || null,
+    getHostInfo: () => ({ hostId: 'h-1', adapterType: 'dsh' }),
+    isRoomSession: () => false,
+    isReadonlyWatchSession: () => false,
+    api: async (_url, opts) => ({ session: { sessionId: 's-1', ...JSON.parse(opts.body) } }),
+    saveDraft: (sid, text) => savedDrafts.push([sid, text]),
+    createNewSession: async () => {},
+    autoResizePrompt: () => {},
+    renderHosts: () => {},
+    renderPendingAttachments: () => { renderedAttachments += 1; },
+    syncComposerActionButtons: () => {},
+    showToast: (msg) => toasts.push(msg),
+  });
+
+  // Draft mode: arming Pure Relay clears staged attachments & draft
+  await controller.handleClick();
+  assert.equal(controller.isDraftEnabled(), true);
+  assert.equal(state.pendingAttachments.length, 0);
+  assert.equal(renderedAttachments, 1);
+  assert.deepEqual(savedDrafts.at(-1), ['', '']);
+
+  // Empty active session upgrade: PATCHes relayOnly=true and clears staged attachments
+  state.activeSessionId = 's-1';
+  state.sessions.push({ sessionId: 's-1', hostId: 'h-1', relayOnly: false, dshSessionId: '' });
+  state.pendingAttachments = [{ attachmentId: 'att-2', filename: 'notes.txt' }];
+  await controller.handleClick();
+  assert.equal(state.sessions[0].relayOnly, true);
+  assert.equal(state.pendingAttachments.length, 0);
+  assert.equal(renderedAttachments, 2);
+  assert.deepEqual(savedDrafts.at(-1), ['s-1', '']);
+  assert.ok(toasts.some((t) => t.includes('待上传附件')));
+});
+
+test('dispatchTurn rollback re-arms draft Pure Relay and suppresses localStorage draft writes on failed first turn', async () => {
+  const fs = require('node:fs');
+  const vm = require('node:vm');
+  const appSrc = fs.readFileSync(new URL('./app.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const extract = (name) => {
+    const start = appSrc.search(new RegExp(`^  (?:async )?function ${name}\\(`, 'm'));
+    assert.ok(start >= 0, `expected ${name} in web/app.js`);
+    const end = appSrc.indexOf('\n  }\n', start);
+    assert.ok(end > start, `expected closing brace for ${name}`);
+    return appSrc.slice(start, end + 4);
+  };
+  let draftRelayArmed = true;
+  const deleted = [];
+  const savedDrafts = [];
+  const alerts = [];
+  const state = {
+    selectedHostId: 'h-1',
+    activeSessionId: null,
+    sendingTurn: false,
+    sessions: [],
+    messages: [],
+    sessionStreams: new Map(),
+    roomStreams: new Map(),
+    streamingTurnId: null,
+    retiredTraceTurns: new Set(),
+    pendingAttachments: [],
+    pendingReplyTo: null,
+    selectedModel: '',
+    executionMode: 'autopilot',
+    defaultExecutionMode: 'autopilot',
+    autoScrollPinned: false,
+  };
+  const els = { sendBtn: { disabled: false }, steerBtn: { disabled: false }, promptInput: { value: '' }, chatTitle: { textContent: '' } };
+  const ctx = vm.createContext({
+    state,
+    els,
+    relaySection: { isDraftEnabled: () => draftRelayArmed, setDraftEnabled: (v) => { draftRelayArmed = Boolean(v); } },
+    createNewSession: async () => {
+      draftRelayArmed = false;
+      state.sessions.unshift({ sessionId: 's-fresh-relay', hostId: 'h-1', relayOnly: true });
+      state.activeSessionId = 's-fresh-relay';
+    },
+    canEditComposerReasoning: () => false,
+    getActiveSession: () => state.sessions.find((s) => s.sessionId === state.activeSessionId) || null,
+    getHostInfo: () => ({ hostId: 'h-1', adapterType: 'dsh' }),
+    getActiveCapabilities: (h, s) => ui.resolveHostCapabilities(h, s),
+    api: async (url, opts) => {
+      if (opts?.method === 'DELETE') { deleted.push(url); return {}; }
+      throw new Error('offline');
+    },
+    mergeAttachmentFields: (a) => a,
+    isSameMessage: (a, b) => a.messageId === b.messageId,
+    readDraft: () => '',
+    saveDraft: (sid, text) => savedDrafts.push([sid, text]),
+    saveActiveSessionId: () => {},
+    syncSessionQuery: () => {},
+    renderCopilotQuota: () => {},
+    renderSessions: () => {},
+    renderMessages: () => {},
+    renderStreamingControls: () => {},
+    autoResizePrompt: () => {},
+    renderPendingAttachments: () => {},
+    renderReplyQuoteBanner: () => {},
+    refreshQueue: () => {},
+    alert: (msg) => alerts.push(msg),
+    Date,
+    Math,
+    Promise,
+    encodeURIComponent,
+  });
+  vm.runInContext(`${extract('composerModelOverride')}\n${extract('getComposerReasoningOverride')}\n${extract('dispatchTurn')}`, ctx);
+
+  await ctx.dispatchTurn({ prompt: 'secret relay prompt' });
+  assert.equal(state.activeSessionId, null);
+  assert.equal(state.sessions.length, 0);
+  assert.equal(draftRelayArmed, true);
+  assert.equal(els.promptInput.value, 'secret relay prompt');
+  assert.equal(savedDrafts.length, 0);
+  assert.deepEqual(deleted, ['/api/sessions/s-fresh-relay']);
+  assert.equal(alerts.length, 1);
+});
+

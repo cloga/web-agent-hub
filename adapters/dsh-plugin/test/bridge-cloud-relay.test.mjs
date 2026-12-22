@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+import { parseBooleanEnvFlag, resolveAdapterRelayOnly } from '../../shared/bridge/relay.mjs';
+import { startRuntime } from '../src/runtime.mjs';
 
 function capturePublished(bridge) {
   const events = [];
@@ -313,4 +315,219 @@ test('relayOnly bridge fails closed on _reportTurnFailure, _persistMessageWithRe
   assert.ok(reapedErr);
   assert.equal(reapedErr.payload.relayOnly, true);
   assert.equal(bridge._relayHistory.get('sess-relay-err').length, 2);
+});
+
+test('parseBooleanEnvFlag and resolveAdapterRelayOnly honor explicit > config > specific env > global env precedence', () => {
+  assert.equal(parseBooleanEnvFlag('1'), true);
+  assert.equal(parseBooleanEnvFlag('TRUE'), true);
+  assert.equal(parseBooleanEnvFlag('yes'), true);
+  assert.equal(parseBooleanEnvFlag('on'), true);
+  assert.equal(parseBooleanEnvFlag('0'), false);
+  assert.equal(parseBooleanEnvFlag('false'), false);
+  assert.equal(parseBooleanEnvFlag('off'), false);
+  assert.equal(parseBooleanEnvFlag(''), null);
+  assert.equal(parseBooleanEnvFlag('maybe'), null);
+
+  assert.equal(resolveAdapterRelayOnly({ env: { WEB_AGENT_HUB_RELAY_ONLY: '1' }, specificKey: 'DSH_HUB_RELAY_ONLY' }), true);
+  assert.equal(
+    resolveAdapterRelayOnly({
+      env: { WEB_AGENT_HUB_RELAY_ONLY: '1', DSH_HUB_RELAY_ONLY: '0' },
+      specificKey: 'DSH_HUB_RELAY_ONLY',
+    }),
+    false,
+  );
+  assert.equal(
+    resolveAdapterRelayOnly({
+      configValue: true,
+      env: { DSH_HUB_RELAY_ONLY: '0' },
+      specificKey: 'DSH_HUB_RELAY_ONLY',
+    }),
+    true,
+  );
+  assert.equal(
+    resolveAdapterRelayOnly({
+      explicit: false,
+      configValue: true,
+      env: { DSH_HUB_RELAY_ONLY: '1' },
+      specificKey: 'DSH_HUB_RELAY_ONLY',
+    }),
+    false,
+  );
+});
+
+test('per-session relayOnly on a normal local bridge blocks file.fetch, _reportTurnFailure, and _persistMessageWithRetry without affecting local workspace', async (t) => {
+  const httpCalls = [];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test',
+    hostId: 'local-mixed-host',
+    hostToken: 'fixture-token',
+    adapterType: 'dsh',
+    relayOnly: false,
+    getToolchains: null,
+    fetchImpl: async (url, opts = {}) => {
+      httpCalls.push({ url: String(url), method: opts.method || 'GET', body: opts.body });
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+    runner: {
+      async runTurn() {
+        return { text: 'Local relay reply', externalSessionId: 'local-ext-1' };
+      },
+    },
+  });
+  t.after(() => bridge.stop());
+  const events = capturePublished(bridge);
+
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'turn.start',
+    sessionId: 'sess-per-relay',
+    turnId: 'turn-per-1',
+    hostId: 'local-mixed-host',
+    payload: {
+      prompt: 'Private local question',
+      relayOnly: true,
+      member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+    },
+  });
+
+  // Subsequent file.fetch (even without payload.relayOnly) must fail closed and never upload to cloud storage.
+  events.length = 0;
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'file.fetch',
+    sessionId: 'sess-per-relay',
+    hostId: 'local-mixed-host',
+    payload: { requestId: 'req-per-1', path: '/tmp/secret.txt' },
+  });
+  const fileReady = events.find((e) => e.type === 'file.ready' && e.payload.requestId === 'req-per-1');
+  assert.ok(fileReady);
+  assert.match(fileReady.payload.error, /relay-only/i);
+
+  // Subsequent peer-send slash command on a relay session must never call cloud /peer-send or /messages.
+  events.length = 0;
+  await bridge._handlePeerSendCommand(
+    { sessionId: 'sess-per-relay', turnId: 'turn-peer-1', payload: { relayOnly: true } },
+    'sess-other',
+    'secret cross-session message',
+  );
+  const peerDone = events.find((e) => e.type === 'turn.done' && e.turnId === 'turn-peer-1');
+  assert.ok(peerDone);
+  assert.equal(peerDone.payload.relayOnly, true);
+  assert.match(peerDone.payload.text, /Pure Relay/);
+  assert.equal(httpCalls.filter((c) => c.url.includes('/peer-send')).length, 0);
+
+  // Subsequent error reporting & persistence for the same session must also skip POST /messages.
+  await bridge._reportTurnFailure('sess-per-relay', 'turn-per-2', 'boom', 'm1', '', { partialText: 'secret' });
+  const persisted = await bridge._persistMessageWithRetry('sess-per-relay', { role: 'assistant', content: 'secret' });
+  assert.equal(persisted, null);
+  assert.equal(httpCalls.filter((c) => c.url.includes('/messages') || c.url.includes('/attachments')).length, 0);
+});
+
+test('local workspace relayOnly bridge preserves workspaceMode=local and replays native local history over session.sync without cloud writes', async (t) => {
+  const httpCalls = [];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test',
+    hostId: 'local-relay-host',
+    hostToken: 'fixture-token',
+    adapterType: 'dsh',
+    relayOnly: true,
+    getToolchains: null,
+    readSessionHistory: async (dshSessionId, hubSessionId) => [
+      { messageId: 'nat-1', role: 'user', content: `Local history for ${dshSessionId || hubSessionId}` },
+      { messageId: 'nat-2', role: 'assistant', content: 'Local answer from disk' },
+    ],
+    fetchImpl: async (url, opts = {}) => {
+      httpCalls.push({ url: String(url), method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null });
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+    runner: { async runTurn() { return { text: 'ok' }; } },
+  });
+  t.after(() => bridge.stop());
+  const events = capturePublished(bridge);
+
+  await bridge.sendHeartbeat();
+  const hb = httpCalls.find((c) => c.url.includes('/api/hosts/heartbeat'));
+  assert.ok(hb);
+  assert.equal(hb.body.capabilities.relayOnly, true);
+  assert.equal(bridge.workspaceMode, 'local');
+
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.sync',
+    sessionId: 'sess-local-native-1',
+    hostId: 'local-relay-host',
+    payload: { dshSessionId: 'dsh-existing-42', relayOnly: true },
+  });
+
+  const hist = events.find((e) => e.type === 'session.history' && e.sessionId === 'sess-local-native-1');
+  assert.ok(hist);
+  assert.equal(hist.payload.relayOnly, true);
+  assert.equal(hist.payload.dshSessionId, 'dsh-existing-42');
+  assert.equal(hist.payload.messages.length, 2);
+  assert.equal(hist.payload.messages[0].content, 'Local history for dsh-existing-42');
+  assert.equal(hist.payload.messages[0].relayOnly, true);
+
+  // Even when dshSessionId is empty (e.g. copilot-worker mapping hubSessionId -> native session after restart),
+  // local relay sync must still call readSessionHistory('', hubSessionId) to replay disk history.
+  events.length = 0;
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.sync',
+    sessionId: 'sess-local-mapped-only',
+    hostId: 'local-relay-host',
+    payload: { dshSessionId: '', relayOnly: true },
+  });
+  const mappedHist = events.find((e) => e.type === 'session.history' && e.sessionId === 'sess-local-mapped-only');
+  assert.ok(mappedHist);
+  assert.equal(mappedHist.payload.messages.length, 2);
+  assert.equal(mappedHist.payload.messages[0].content, 'Local history for sess-local-mapped-only');
+  assert.equal(httpCalls.filter((c) => c.url.includes('/messages')).length, 0);
+});
+
+test('DSH startRuntime enables relayOnly from DSH_HUB_RELAY_ONLY, WEB_AGENT_HUB_RELAY_ONLY, or config.relayOnly', async (t) => {
+  const makeCtx = () => ({
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+    on: () => () => {},
+    get: () => null,
+  });
+  class NoopWebSocket {
+    constructor() { this.readyState = 1; }
+    addEventListener() {}
+    send() {}
+    close() {}
+  }
+  const fetchImpl = async () => ({ ok: true, status: 200, json: async () => ({ url: 'wss://example.test/ws' }) });
+
+  const rtEnv = startRuntime(makeCtx(), {
+    hubUrl: 'https://hub.example.test',
+    hostId: 'dsh-relay-env',
+    hostToken: 'tok',
+    env: { DSH_HUB_RELAY_ONLY: '1' },
+    fetchImpl,
+    WebSocketImpl: NoopWebSocket,
+  });
+  const rtOverrideOff = startRuntime(makeCtx(), {
+    hubUrl: 'https://hub.example.test',
+    hostId: 'dsh-relay-off',
+    hostToken: 'tok',
+    env: { WEB_AGENT_HUB_RELAY_ONLY: '1', DSH_HUB_RELAY_ONLY: '0' },
+    fetchImpl,
+    WebSocketImpl: NoopWebSocket,
+  });
+  const rtConfig = startRuntime(makeCtx(), {
+    hubUrl: 'https://hub.example.test',
+    hostId: 'dsh-relay-cfg',
+    hostToken: 'tok',
+    config: { relayOnly: true, env: { DSH_HUB_RELAY_ONLY: '0' } },
+    fetchImpl,
+    WebSocketImpl: NoopWebSocket,
+  });
+  t.after(async () => {
+    await Promise.all([rtEnv.stop(), rtOverrideOff.stop(), rtConfig.stop()]);
+  });
+
+  assert.equal(rtEnv.bridge.relayOnly, true);
+  assert.equal(rtEnv.bridge.workspaceMode, 'local');
+  assert.equal(rtOverrideOff.bridge.relayOnly, false);
+  assert.equal(rtConfig.bridge.relayOnly, true);
 });

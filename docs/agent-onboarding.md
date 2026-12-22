@@ -17,6 +17,7 @@
 | `DSH_HUB_DISPLAY_NAME` *(兼容旧 `WEB_AGENT_HUB_DISPLAY_NAME`)* | 网页上显示的节点名称 | `开发节点 DSH` |
 | `DSH_HUB_WORKSPACES_ROOT` *(可选，兼容旧 `WEB_AGENT_HUB_WORKSPACES_ROOT`)* | 成员隔离工作目录根路径 | `<workspace-root>`（或 `C:\workspaces`） |
 | `DSH_HUB_PREVENT_SLEEP` *(可选，默认 `1`，兼容旧 `WEB_AGENT_HUB_PREVENT_SLEEP`)* | 阻止宿主机因空闲进入系统睡眠（允许正常熄屏/锁屏）；设为 `0` 可关闭 | `1` / `0` |
+| `DSH_HUB_RELAY_ONLY` *(可选，默认 `0`，兼容全局 `WEB_AGENT_HUB_RELAY_ONLY` / 插件 `config.relayOnly`)* | 强制该节点进入 Pure Relay 纯中继模式（消息、附件与本地文件不写入云端存储；仍支持本地工作区历史实时中继回放） | `1` / `0` |
 
 > **同机多适配器隔离规范**：DSH 插件优先使用 `DSH_HUB_*`（向后兼容旧 `WEB_AGENT_HUB_*`），Copilot Worker 严格使用 `COPILOT_HUB_*`（绝不借用 DSH 的 `HOST_ID` / `HOST_TOKEN`），一台机器可同时安全运行两个节点。
 
@@ -293,6 +294,7 @@ npm --prefix adapters/copilot-worker install --no-audit --no-fund
 - 优雅重启保留部分输出和结构化中断回执。只有后端已登记、可复原且能证明未调用工具的普通单聊才进入一次受限重放；未知、已调用工具或已取消的回合不会盲目重放。
 - `COPILOT_CLI_BIN`：指定新版 `copilot` 可执行文件路径（避免旧版内置 runtime 无法复用桌面端 OAuth 凭据）
 - `COPILOT_HUB_WORKSPACES_ROOT`：显式指定宿主机真实工作根目录（避免回落到 worker 运行目录导致 `file.fetch` 拦截外部交付文件）
+- `COPILOT_HUB_RELAY_ONLY` *(可选，默认 `0`，兼容全局 `WEB_AGENT_HUB_RELAY_ONLY`)*：设为 `1` 强制该节点启用 Pure Relay 纯中继模式（消息、附件与本地文件均不落盘到云端存储；若只想对单个新对话开启，可直接在 Web 端输入框 `⋯` 菜单中勾选「Pure Relay 纯中继」）
 - `COPILOT_WORKER_OWNER_ONLY`：默认 `1`（仅允许 `owner`）
 - `COPILOT_WORKER_DISABLE_BUILTIN_MCPS`：`ownerOnly` 节点默认启用内置 MCP（如 WorkIQ）及 `~/.copilot/mcp-config.json`；显式设为 `1` 可强制隔离内置 MCP（非 `ownerOnly` 共享节点默认隔离）。若远程 OAuth MCP 需重新认证，可直接在 Web 端点击「Sign in」并通过 Loopback 回调接力完成认证。
 - `COPILOT_WORKER_SKILL_DIRS`：额外加载的 Skill 目录列表（Windows 用 `;`、macOS/Linux 用 `:` 分隔），默认自动加载 `~/.copilot/skills`（含 `turing-artifact-publish` 等本地 Skill）

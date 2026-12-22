@@ -814,7 +814,7 @@ export const transportMethods = {
       && !this.externalDrainingSessions.has(sessionId) && !this._isExternallyLocked(sessionId)) {
       this.publishToSession(sessionId, 'turn.state', '', { active: false });
     }
-    if (this._syncRelaySession(sessionId, payload) || !this.readSessionHistory) return;
+    if (await this._syncRelaySession(sessionId, payload) || !this.readSessionHistory) return;
     const messages = await this.readSessionHistory(dshSessionId, String(sessionId));
     if (!Array.isArray(messages) || (!messages.length && !dshSessionId)
       || (this.draining && !this._hasSessionWork(sessionId))) return;
@@ -893,7 +893,7 @@ export const transportMethods = {
   },
 
   async _persistMessageWithRetry(sessionId, bodyObj, { maxAttempts = 3, baseDelayMs = 400, timeoutMs = this.httpTimeoutMs, maxRetryDelayMs = Infinity } = {}) {
-    if (this.relayOnly || bodyObj?.relayOnly === true) return null;
+    if (this._isRelaySession(sessionId, bodyObj)) return null;
     const url = `${this.hubUrl}/api/sessions/${encodeURIComponent(sessionId)}/messages`;
     const serialized = JSON.stringify(bodyObj);
     let delayMs = 0;
