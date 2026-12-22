@@ -33,6 +33,12 @@
       : 'local';
     const isLocalWorkspace = workspaceMode === 'local';
     const relayOnly = Boolean(session?.relayOnly || host?.relayOnly || caps.relayOnly);
+    const rawSupportsFileFetch = typeof caps.supportsFileFetch === 'boolean'
+      ? caps.supportsFileFetch
+      : (typeof caps.supportsFiles === 'boolean' ? caps.supportsFiles : isLocalWorkspace);
+    const rawSupportsFiles = typeof caps.supportsFiles === 'boolean'
+      ? caps.supportsFiles
+      : (typeof caps.supportsFileFetch === 'boolean' ? caps.supportsFileFetch : isLocalWorkspace);
     const subModes = Array.isArray(caps.subModes)
       ? caps.subModes
         .filter((entry) => entry && trimString(entry.id, 64))
@@ -49,10 +55,11 @@
       adapterLabel: formatAdapterLabel(host, session),
       workspaceMode,
       isCloudOrStateless: !isLocalWorkspace,
+      allowLocalWorkspace: isLocalWorkspace,
       relayOnly,
       subModes,
-      supportsFileFetch: typeof caps.supportsFileFetch === 'boolean' ? caps.supportsFileFetch : (typeof caps.supportsFiles === 'boolean' ? caps.supportsFiles : isLocalWorkspace),
-      supportsFiles: typeof caps.supportsFiles === 'boolean' ? caps.supportsFiles : (typeof caps.supportsFileFetch === 'boolean' ? caps.supportsFileFetch : isLocalWorkspace),
+      supportsFileFetch: !relayOnly && rawSupportsFileFetch,
+      supportsFiles: !relayOnly && rawSupportsFiles,
       supportsAttachments: typeof caps.supportsAttachments === 'boolean' ? caps.supportsAttachments : true,
       supportsModelSwitch: typeof caps.supportsModelSwitch === 'boolean' ? caps.supportsModelSwitch : true,
       supportsRepoInit: typeof caps.supportsRepoInit === 'boolean' ? caps.supportsRepoInit : isLocalWorkspace,
@@ -637,25 +644,28 @@
     };
   }
 
-  function syncCapabilityControls(els, caps, { sessionId = '', hasActiveSession = false } = {}) {
+  function syncCapabilityControls(els, caps, { sessionId = '', hasActiveSession = false, draftRelayArmed = false } = {}) {
     if (!els || !caps) return;
+    const showDraftRelay = !hasActiveSession && Boolean(draftRelayArmed);
+    const effectiveRelay = Boolean(caps.relayOnly || showDraftRelay);
     if (els.relayModeBadge) {
-      const showRelay = Boolean(caps.relayOnly && hasActiveSession);
-      els.relayModeBadge.classList.toggle('hidden', !showRelay);
-      if (showRelay) {
+      els.relayModeBadge.classList.toggle('hidden', !effectiveRelay);
+      if (effectiveRelay) {
         els.relayModeBadge.textContent = 'Relay';
-        els.relayModeBadge.title = RELAY_BADGE_TITLE;
+        els.relayModeBadge.title = showDraftRelay && !caps.relayOnly
+          ? 'Pure Relay Mode armed — the next new session will not store messages in cloud storage'
+          : RELAY_BADGE_TITLE;
       }
     }
     if (els.attachBtn) {
-      const blocked = !caps.allowCloudUpload;
+      const blocked = !caps.allowCloudUpload || effectiveRelay;
       els.attachBtn.disabled = blocked;
       els.attachBtn.classList.toggle('is-capability-disabled', blocked);
       els.attachBtn.title = blocked ? RELAY_ATTACH_TITLE : DEFAULT_ATTACH_TITLE;
       els.attachBtn.setAttribute('aria-label', blocked ? RELAY_ATTACH_TITLE : DEFAULT_ATTACH_ARIA);
     }
     if (els.folderBtn) {
-      els.folderBtn.classList.toggle('hidden', Boolean(caps.hideFolderPicker));
+      els.folderBtn.classList.toggle('hidden', Boolean(caps.hideFolderPicker || effectiveRelay));
     }
     if (els.mcpSettingsBtn) {
       els.mcpSettingsBtn.classList.toggle('hidden', !caps.supportsMcp);

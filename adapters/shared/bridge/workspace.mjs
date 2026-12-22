@@ -164,7 +164,8 @@ export const workspaceMethods = {
     const member = payload.member || { memberId: payload.memberId || 'owner', role: payload.role || 'family', workspaceKey: payload.workspaceKey || '' };
     if (!sessionId || !requestId) return;
 
-    if (this.workspaceMode !== 'local' || this.relayOnly) {
+    const isRelay = this._isRelaySession(sessionId, payload);
+    if (this.workspaceMode !== 'local' || isRelay) {
       if (typeof this.fetchFile === 'function') {
         try {
           const result = await this.fetchFile({ sessionId, requestId, path: rawPath, member, payload });
@@ -179,7 +180,7 @@ export const workspaceMethods = {
       }
       this.publishToSession(sessionId, 'file.ready', '', {
         requestId,
-        error: this.relayOnly
+        error: isRelay
           ? 'File fetch to cloud storage is disabled in relay-only mode.'
           : 'Local file fetch is not supported in non-local workspace mode.',
       });

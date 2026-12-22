@@ -38,6 +38,7 @@ const {
   handleUploadAttachment,
 } = require('../src/functions/attachments');
 const { handleSessionQueue } = require('../src/functions/sessionQueue');
+const { handlePubsubCommand } = require('../src/functions/pubsub');
 
 function makeEnv() {
   return {
@@ -837,4 +838,202 @@ test('non-relay cloud host persists sanitized citations/externalArtifacts and fo
   }));
   assert.equal(groupedRoomRes.status, 201);
   assert.equal(groupedRoomRes.jsonBody.session.participantConfigs['cloud-normal-1'].model, 'deep-1');
+});
+
+test('per-session PATCH relayOnly monotonicity, local-workspace relay host, and file.fetch guard', async (t) => {
+  const previous = { ...process.env };
+  const originalFetch = globalThis.fetch;
+  const env = makeEnv();
+  Object.assign(process.env, env);
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+
+  const dispatchedFrames = [];
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes('unit-test.webpubsub.local')) {
+      dispatchedFrames.push({ url: String(url), body: opts && opts.body ? JSON.parse(opts.body) : null });
+      return { ok: true, status: 202, text: async () => '' };
+    }
+    return originalFetch(url, opts);
+  };
+
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    resetStoreForTest(null);
+    for (const key of Object.keys(process.env)) {
+      if (!(key in previous)) delete process.env[key];
+    }
+    Object.assign(process.env, previous);
+  });
+
+  await handleHostHeartbeat(makeReq({
+    headers: { 'x-hub-host-id': 'local-pc-1', 'x-hub-host-token': 'secret-local-token' },
+    body: {
+      displayName: 'Local PC',
+      adapterType: 'copilot-cli',
+      workspaceTree: [{ workspaceId: 'ws-alpha', title: 'Alpha Repo', path: '/workspaces/alpha' }],
+      capabilities: { workspaceMode: 'local' },
+    },
+  }));
+  await handleHostHeartbeat(makeReq({
+    headers: { 'x-hub-host-id': 'copilot-a-relay', 'x-hub-host-token': 'secret-copilot-relay-token' },
+    body: {
+      displayName: 'Local Relay PC',
+      adapterType: 'copilot-cli',
+      workspaceTree: [{ workspaceId: 'ws-secure', title: 'Secure Repo', path: '/workspaces/secure' }],
+      capabilities: { workspaceMode: 'local', relayOnly: true },
+    },
+  }));
+
+  const headers = ownerHeaders(env);
+
+  // Local workspace host with relayOnly: true preserves workspaceMode: 'local' and binds whitelisted workspaceId.
+  const localRelayHostSessionRes = await handleCreateSession(makeReq({
+    headers,
+    body: { hostId: 'copilot-a-relay', workspaceId: 'ws-secure', title: 'Local Relay WS' },
+  }));
+  assert.equal(localRelayHostSessionRes.status, 201);
+  assert.equal(localRelayHostSessionRes.jsonBody.session.relayOnly, true);
+  assert.equal(localRelayHostSessionRes.jsonBody.session.workspaceId, 'ws-secure');
+  assert.equal(localRelayHostSessionRes.jsonBody.session.workspacePath, '/workspaces/secure');
+
+  // Empty direct session on a normal local host can be upgraded monotonically to relayOnly: true via PATCH.
+  const emptyRes = await handleCreateSession(makeReq({
+    headers,
+    body: { hostId: 'local-pc-1', workspaceId: 'ws-alpha', title: 'Upgradable Session' },
+  }));
+  assert.equal(emptyRes.status, 201);
+  const emptySessionId = emptyRes.jsonBody.session.sessionId;
+  assert.equal(emptyRes.jsonBody.session.relayOnly, undefined);
+
+  const upgradeRes = await handleUpdateSession(makeReq({
+    method: 'PATCH',
+    headers,
+    params: { sessionId: emptySessionId },
+    body: { relayOnly: true },
+  }));
+  assert.equal(upgradeRes.status, 200);
+  assert.equal(upgradeRes.jsonBody.session.relayOnly, true);
+  assert.equal(upgradeRes.jsonBody.session.workspacePath, '/workspaces/alpha');
+
+  // Idempotent PATCH relayOnly: true remains 200; downgrading to false is rejected (monotonic).
+  const idempotentRes = await handleUpdateSession(makeReq({
+    method: 'PATCH',
+    headers,
+    params: { sessionId: emptySessionId },
+    body: { relayOnly: true },
+  }));
+  assert.equal(idempotentRes.status, 200);
+
+  const downgradeRes = await handleUpdateSession(makeReq({
+    method: 'PATCH',
+    headers,
+    params: { sessionId: emptySessionId },
+    body: { relayOnly: false },
+  }));
+  assert.equal(downgradeRes.status, 400);
+  assert.equal(downgradeRes.jsonBody.code, 'RELAY_ONLY_IMMUTABLE');
+
+  // PubSub file.fetch is blocked for BOTH per-session relayOnly and host-level relayOnly sessions.
+  dispatchedFrames.length = 0;
+  const perSessionFetchRes = await handlePubsubCommand(makeReq({
+    headers,
+    body: {
+      hostId: 'local-pc-1',
+      sessionId: emptySessionId,
+      type: 'file.fetch',
+      payload: { path: '/workspaces/alpha/secret.txt', requestId: 'req-1' },
+    },
+  }));
+  assert.equal(perSessionFetchRes.status, 400);
+  assert.equal(perSessionFetchRes.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_ATTACHMENTS');
+  assert.equal(dispatchedFrames.length, 0);
+
+  const hostRelayFetchRes = await handlePubsubCommand(makeReq({
+    headers,
+    body: {
+      hostId: 'copilot-a-relay',
+      sessionId: localRelayHostSessionRes.jsonBody.session.sessionId,
+      type: 'file.fetch',
+      payload: { path: '/workspaces/secure/secret.txt', requestId: 'req-2' },
+    },
+  }));
+  assert.equal(hostRelayFetchRes.status, 400);
+  assert.equal(hostRelayFetchRes.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_ATTACHMENTS');
+  assert.equal(dispatchedFrames.length, 0);
+
+  // Non-empty normal session rejects PATCH relayOnly: true (409) and STILL allows file.fetch.
+  const normalRes = await handleCreateSession(makeReq({
+    headers,
+    body: { hostId: 'local-pc-1', workspaceId: 'ws-alpha', title: 'Normal Session' },
+  }));
+  assert.equal(normalRes.status, 201);
+  const normalSessionId = normalRes.jsonBody.session.sessionId;
+  await store.appendMessage(normalSessionId, { role: 'user', content: 'Already persisted' });
+
+  const nonEmptyUpgradeRes = await handleUpdateSession(makeReq({
+    method: 'PATCH',
+    headers,
+    params: { sessionId: normalSessionId },
+    body: { relayOnly: true },
+  }));
+  assert.equal(nonEmptyUpgradeRes.status, 409);
+  assert.equal(nonEmptyUpgradeRes.jsonBody.code, 'RELAY_ONLY_SESSION_NOT_EMPTY');
+
+  const normalFetchRes = await handlePubsubCommand(makeReq({
+    headers,
+    body: {
+      hostId: 'local-pc-1',
+      sessionId: normalSessionId,
+      type: 'file.fetch',
+      payload: { path: '/workspaces/alpha/README.md', requestId: 'req-3' },
+    },
+  }));
+  assert.equal(normalFetchRes.status, 202);
+  assert.equal(dispatchedFrames.length, 1);
+
+  // Session with active queueDispatch reservation rejects PATCH relayOnly: true with 409 and aborts mutation (no write).
+  const dispatchingRes = await handleCreateSession(makeReq({
+    headers,
+    body: { hostId: 'local-pc-1', workspaceId: 'ws-alpha', title: 'Dispatching Session' },
+  }));
+  assert.equal(dispatchingRes.status, 201);
+  const dispatchingId = dispatchingRes.jsonBody.session.sessionId;
+  const reserved = await store.updateSession(dispatchingId, {
+    queueDispatch: { itemId: 'item-1', turnId: 'turn-1', startedAt: new Date().toISOString() },
+  });
+  const beforeUpdatedAt = reserved.updatedAt;
+  let mutateWriteCount = 0;
+  const origMutate = store.mutateSession.bind(store);
+  store.mutateSession = async (sid, fn) => origMutate(sid, async (latest) => {
+    const out = await fn(latest);
+    if (out && !out.abort) mutateWriteCount += 1;
+    return out;
+  });
+  const busyUpgradeRes = await handleUpdateSession(makeReq({
+    method: 'PATCH',
+    headers,
+    params: { sessionId: dispatchingId },
+    body: { relayOnly: true },
+  }));
+  store.mutateSession = origMutate;
+  assert.equal(busyUpgradeRes.status, 409);
+  assert.equal(busyUpgradeRes.jsonBody.code, 'RELAY_ONLY_SESSION_NOT_EMPTY');
+  assert.equal(mutateWriteCount, 0);
+  assert.equal((await store.getSession(dispatchingId)).updatedAt, beforeUpdatedAt);
+
+  // Room session rejects PATCH relayOnly: true.
+  const roomRes = await handleCreateSession(makeReq({
+    headers,
+    body: { kind: 'room', title: 'Room A', participants: ['local-pc-1'] },
+  }));
+  assert.equal(roomRes.status, 201);
+  const roomPatchRes = await handleUpdateSession(makeReq({
+    method: 'PATCH',
+    headers,
+    params: { sessionId: roomRes.jsonBody.session.sessionId },
+    body: { relayOnly: true },
+  }));
+  assert.equal(roomPatchRes.status, 400);
+  assert.equal(roomPatchRes.jsonBody.code, 'RELAY_ONLY_DIRECT_ONLY');
 });

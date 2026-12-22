@@ -4,6 +4,39 @@ import { nativeContextReceiptFields } from './transport.mjs';
 const VALID_WORKSPACE_MODES = new Set(['local', 'cloud', 'none']);
 const MAX_RELAY_SESSIONS = 50;
 const MAX_RELAY_MESSAGES_PER_SESSION = 200;
+const TRUTHY_ENV_VALUES = new Set(['1', 'true', 'yes', 'on']);
+const FALSY_ENV_VALUES = new Set(['0', 'false', 'no', 'off']);
+
+export function parseBooleanEnvFlag(value) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    if (value === 1) return true;
+    if (value === 0) return false;
+    return null;
+  }
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return null;
+  if (TRUTHY_ENV_VALUES.has(normalized)) return true;
+  if (FALSY_ENV_VALUES.has(normalized)) return false;
+  return null;
+}
+
+export function resolveAdapterRelayOnly({ explicit, configValue, env, specificKey } = {}) {
+  const fromExplicit = parseBooleanEnvFlag(explicit);
+  if (fromExplicit !== null) return fromExplicit;
+  const fromConfig = parseBooleanEnvFlag(configValue);
+  if (fromConfig !== null) return fromConfig;
+  if (specificKey && env && typeof env === 'object') {
+    const fromSpecific = parseBooleanEnvFlag(env[specificKey]);
+    if (fromSpecific !== null) return fromSpecific;
+  }
+  if (env && typeof env === 'object') {
+    const fromGlobal = parseBooleanEnvFlag(env.WEB_AGENT_HUB_RELAY_ONLY);
+    if (fromGlobal !== null) return fromGlobal;
+  }
+  return false;
+}
 
 export function normalizeWorkspaceMode(raw) {
   const value = String(raw || '').trim().toLowerCase();
@@ -124,8 +157,22 @@ export const relayMethods = {
       ? { ...capabilities }
       : null;
     this.fetchFile = typeof fetchFile === 'function' ? fetchFile : null;
+    this._relaySessions = new Map();
     this._relaySessionIds = new Map();
     this._relayHistory = new Map();
+  },
+
+  _markRelaySession(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid || !this._relaySessions) return;
+    lruSet(this._relaySessions, sid, true, MAX_RELAY_SESSIONS);
+  },
+
+  _isRelaySession(sessionId, payload) {
+    if (this.relayOnly || (payload && payload.relayOnly === true)) return true;
+    const sid = String(sessionId || '').trim();
+    if (!sid) return false;
+    return Boolean(this._relaySessions?.has(sid) || this._relayHistory?.has(sid));
   },
 
   _buildHeartbeatFields(baseCapabilities = {}) {
@@ -150,8 +197,10 @@ export const relayMethods = {
     return merged;
   },
 
-  _isRelayOnlyTurn(payload) {
-    return Boolean(this.relayOnly || (payload && payload.relayOnly === true));
+  _isRelayOnlyTurn(payload, sessionId = '') {
+    const isRelay = this._isRelaySession(sessionId, payload);
+    if (isRelay && sessionId) this._markRelaySession(sessionId);
+    return isRelay;
   },
 
   _extractTurnOptions(payload) {
@@ -177,6 +226,7 @@ export const relayMethods = {
   _recordRelayMessage(sessionId, entry) {
     const sid = String(sessionId || '').trim();
     if (!sid || !this._relayHistory) return;
+    this._markRelaySession(sid);
     const existing = this._relayHistory.get(sid) || [];
     const next = [...existing, { ...entry, relayOnly: true }];
     const bounded = next.length > MAX_RELAY_MESSAGES_PER_SESSION
@@ -186,7 +236,7 @@ export const relayMethods = {
   },
 
   _recordRelayUserPrompt(sessionId, turnId, payload) {
-    if (!this._isRelayOnlyTurn(payload)) return;
+    if (!this._isRelayOnlyTurn(payload, sessionId)) return;
     const prompt = String(payload?.prompt || '');
     const model = String(payload?.model || '').trim().slice(0, 80);
     this._recordRelayMessage(sessionId, {
@@ -199,12 +249,19 @@ export const relayMethods = {
     });
   },
 
-  _syncRelaySession(sessionId, payload) {
+  async _syncRelaySession(sessionId, payload) {
     if (!sessionId) return false;
-    const isRelay = this.relayOnly || payload?.relayOnly === true || Boolean(this._relayHistory?.has(sessionId));
+    const isRelay = this._isRelaySession(sessionId, payload);
     if (!isRelay) return false;
-    const messages = this._relayHistory?.get(sessionId) || [];
+    this._markRelaySession(sessionId);
+    let messages = this._relayHistory?.get(sessionId) || [];
     const dshSessionId = this._relaySessionIds?.get(sessionId) || String(payload?.dshSessionId || '');
+    if (messages.length === 0 && this.workspaceMode === 'local' && typeof this.readSessionHistory === 'function') {
+      const nativeHistory = await Promise.resolve(this.readSessionHistory(dshSessionId, String(sessionId))).catch(() => null);
+      if (Array.isArray(nativeHistory) && nativeHistory.length > 0) {
+        messages = nativeHistory.slice(-60).map((entry) => ({ ...entry, relayOnly: true }));
+      }
+    }
     const historyRevision = createHash('sha256')
       .update(JSON.stringify([dshSessionId, messages, true]))
       .digest('hex');
@@ -217,6 +274,23 @@ export const relayMethods = {
       });
     }
     return true;
+  },
+
+  _publishRelayAssistantSummary(sessionId, turnId, summary) {
+    const messageId = `m_${turnId}_a`;
+    this._recordRelayMessage(sessionId, {
+      messageId,
+      turnId,
+      role: 'assistant',
+      content: summary,
+      createdAt: new Date().toISOString(),
+    });
+    this.publishToSession(sessionId, 'turn.done', turnId, {
+      text: summary,
+      messageId,
+      length: summary.length,
+      relayOnly: true,
+    });
   },
 
   async _completeTurnOutput({
@@ -258,7 +332,7 @@ export const relayMethods = {
       ...(externalArtifacts.length > 0 ? { externalArtifacts } : {}),
     };
 
-    if (this._isRelayOnlyTurn(payload)) {
+    if (this._isRelayOnlyTurn(payload, sessionId)) {
       if (effectiveExternalSessionId) {
         this._setRelayExternalSessionId(sessionId, effectiveExternalSessionId);
       }

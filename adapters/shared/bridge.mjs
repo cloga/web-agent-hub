@@ -1050,7 +1050,7 @@ export class WebAgentHubBridge {
   async _reportUnstartedTurn(env, message, metadata = {}) {
     const { sessionId, turnId, payload = {} } = env;
     const { participantId } = payload;
-    const isRelay = this._isRelayOnlyTurn(payload);
+    const isRelay = this._isRelayOnlyTurn(payload, sessionId);
     const failure = { failurePhase: 'pre_start', zeroSideEffect: true };
     if (!mutesFollowupEvents(payload)) this.publishToSession(sessionId, 'turn.error', turnId, {
       message, ...failure, ...metadata, ...(isRelay ? { relayOnly: true } : {}), ...(participantId ? { participantId } : {}),
@@ -2487,6 +2487,7 @@ export class WebAgentHubBridge {
 
   async _handlePeerSendCommand(env, targetSessionId, peerText) {
     const { sessionId, turnId } = env;
+    if (this._isRelaySession(sessionId, env?.payload)) return this._publishRelayAssistantSummary(sessionId, turnId, 'Pure Relay 模式下不支持跨会话发消息（不会经云端投递）。');
     const res = await this.sendPeerMessage({
       fromSessionId: sessionId,
       targetSessionId,
@@ -2858,9 +2859,9 @@ export class WebAgentHubBridge {
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs, steeredTurnIds = [],
     failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry, authRequired = null, nativeCompaction,
-    deliveryBinding = { sessionId, turnId },
+    deliveryBinding = { sessionId, turnId }, relayOnly = false,
   } = {}) {
-    if (this.relayOnly) return;
+    if (this._isRelaySession(sessionId, { relayOnly })) return;
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
     const progress = String(partialText || '').trim();
     const warning = [`⚠️ ${safeMsg}${progress ? '（已保留失败前最后进展，可断点续跑）' : ''}`, handoffStatus]
@@ -3039,7 +3040,7 @@ export class WebAgentHubBridge {
     const directChat = !isSuperMasterTurn && !watchBatchReport && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId;
     const ordinaryDirectChat = directChat && !isProjectLeadTurn && !payload.workOrderRoomId;
     const copilotDirectChat = directChat && this.adapterType === 'copilot-cli';
-    const isRelayOnly = this._isRelayOnlyTurn(payload);
+    const isRelayOnly = this._isRelayOnlyTurn(payload, sessionId);
     activeState.relayOnly = isRelayOnly;
     const preflightInput = { executionMode, taskType: String(payload.taskType || '').trim().toLowerCase(), workOrderId: payload.workOrderId };
     const requiresPreflight = this.workspaceMode === 'local' && needsTurnPreflight(preflightInput);

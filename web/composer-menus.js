@@ -1,6 +1,7 @@
 (() => {
   'use strict';
 
+  const globalScope = typeof window !== 'undefined' ? window : globalThis;
   const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
   const labels = { premium_interactions: 'Premium requests', chat: 'Chat', completions: 'Completions' };
   const notices = { offline: '宿主离线', stale: '配额数据已过期', unknown: '暂无配额数据' };
@@ -297,11 +298,283 @@
     return { isEnabled, setEnabled, adoptDraft, render, shouldUseFleet, payloadFor };
   }
 
-  window.HubComposerMenus = {
+  function createRelayModeSection({ group, toggle, desc, menu, button, getContext, onToggle } = {}) {
+    const groupEl = group || menu?.querySelector?.('#composer-relay-group') || null;
+    const toggleEl = toggle || menu?.querySelector?.('#composer-relay-toggle') || null;
+    const descEl = desc || menu?.querySelector?.('#composer-relay-desc') || null;
+    let draftRelayOnly = false;
+    let busy = false;
+
+    function resolveState(explicitCtx) {
+      const ctx = explicitCtx || (typeof getContext === 'function' ? getContext() : null);
+      if (!ctx || !ctx.available) {
+        return { visible: false, checked: false, disabled: true, reason: 'hidden', desc: '' };
+      }
+      if (ctx.hostRelayOnly) {
+        return {
+          visible: true,
+          checked: true,
+          disabled: true,
+          reason: 'host',
+          desc: '宿主机强制开启，云端零落盘',
+        };
+      }
+      if (!ctx.session) {
+        return {
+          visible: true,
+          checked: draftRelayOnly,
+          disabled: busy,
+          reason: 'draft',
+          desc: draftRelayOnly
+            ? '下条新会话启用，云端零落盘'
+            : '仅中继消息，云端零落盘',
+        };
+      }
+      const isRelay = Boolean(ctx.session.relayOnly);
+      const canToggleEmpty = !ctx.hasMessages && !ctx.session.dshSessionId && !ctx.sessionBusy && !ctx.session.busy;
+      if (canToggleEmpty) {
+        return {
+          visible: true,
+          checked: isRelay,
+          disabled: busy,
+          reason: 'empty-session',
+          desc: isRelay
+            ? '已开启，首条消息前可关闭'
+            : '仅中继消息，云端零落盘',
+        };
+      }
+      return {
+        visible: true,
+        checked: isRelay,
+        disabled: true,
+        reason: 'locked',
+        desc: isRelay
+          ? '已锁定，首条消息后不可关闭'
+          : '仅可在首条消息发送前开启',
+      };
+    }
+
+    function render(explicitCtx) {
+      const st = resolveState(explicitCtx);
+      if (groupEl) groupEl.classList.toggle('hidden', !st.visible);
+      if (toggleEl) {
+        toggleEl.setAttribute('aria-checked', String(st.checked));
+        toggleEl.setAttribute('aria-disabled', String(st.disabled));
+      }
+      if (descEl && st.desc) descEl.textContent = st.desc;
+      if (button) {
+        if (st.visible && st.checked) button.dataset.relay = 'on';
+        else delete button.dataset.relay;
+      }
+      return st;
+    }
+
+    async function handleClick(event) {
+      event?.stopPropagation?.();
+      if (busy) return;
+      const ctx = typeof getContext === 'function' ? getContext() : null;
+      const st = resolveState(ctx);
+      if (!st.visible || st.disabled) return;
+      if (st.reason === 'draft') {
+        draftRelayOnly = !draftRelayOnly;
+        render(ctx);
+        if (typeof onToggle === 'function') {
+          await Promise.resolve(onToggle({ mode: 'draft', nextEnabled: draftRelayOnly, session: null }));
+        }
+        return;
+      }
+      if (st.reason === 'empty-session' && ctx?.session) {
+        busy = true;
+        render(ctx);
+        try {
+          if (typeof onToggle === 'function') {
+            await Promise.resolve(onToggle({
+              mode: 'session',
+              nextEnabled: !st.checked,
+              session: ctx.session,
+            }));
+          }
+        } finally {
+          busy = false;
+          render();
+        }
+      }
+    }
+
+    if (toggleEl?.addEventListener) {
+      toggleEl.addEventListener('click', (e) => { void handleClick(e); });
+    }
+
+    function isDraftEnabled() {
+      return draftRelayOnly;
+    }
+
+    function setDraftEnabled(enabled) {
+      draftRelayOnly = Boolean(enabled);
+      return draftRelayOnly;
+    }
+
+    function consumeDraftForNewSession(explicitRelayOnly) {
+      if (typeof explicitRelayOnly === 'boolean') return explicitRelayOnly;
+      const next = draftRelayOnly;
+      draftRelayOnly = false;
+      return next;
+    }
+
+    return {
+      isDraftEnabled,
+      setDraftEnabled,
+      consumeDraftForNewSession,
+      resolveState,
+      render,
+      handleClick,
+    };
+  }
+
+  function createRelaySessionController({
+    menu, button, state, els, relayStore, embedMode,
+    getActiveSession, getHostInfo, isRoomSession, isReadonlyWatchSession,
+    api, saveDraft, createNewSession, autoResizePrompt, renderHosts,
+    renderPendingAttachments, syncComposerActionButtons, showToast,
+  } = {}) {
+    const clearStagedAttachments = () => {
+      if (!Array.isArray(state?.pendingAttachments) || state.pendingAttachments.length === 0) return false;
+      state.pendingAttachments = [];
+      renderPendingAttachments?.();
+      return true;
+    };
+    return createRelayModeSection({
+      menu,
+      button,
+      getContext: () => {
+        if (embedMode || state.gameRoom?.active) return { available: false };
+        const s = getActiveSession();
+        if (s && (isRoomSession(s) || s.archivedAt || s.isSuperMaster || isReadonlyWatchSession(s))) {
+          return { available: false };
+        }
+        const targetHost = getHostInfo(s?.hostId || state.selectedHostId);
+        if (!s && !targetHost) return { available: false };
+        const hostRelayOnly = Boolean(targetHost?.relayOnly || targetHost?.capabilities?.relayOnly);
+        const hasMessages = Boolean(s && (
+          (state.activeSessionId === s.sessionId && state.messages.length > 0)
+          || relayStore.hasMessages(s.sessionId)
+          || state.queuedTurns.some((q) => q.sessionId === s.sessionId)
+        ));
+        const sessionBusy = Boolean(s && (s.busy || (state.activeSessionId === s.sessionId && (state.streamingTurnId || state.sendingTurn))));
+        return { available: true, hostRelayOnly, session: s || null, hasMessages, sessionBusy };
+      },
+      onToggle: async ({ mode, nextEnabled, session }) => {
+        if (mode === 'draft') {
+          let cleared = false;
+          if (nextEnabled) {
+            saveDraft('', '');
+            cleared = clearStagedAttachments();
+          }
+          renderHosts();
+          syncComposerActionButtons();
+          showToast(nextEnabled
+            ? (cleared ? '已开启新会话 Pure Relay 模式并清空待上传附件' : '已为下一条新会话开启 Pure Relay 模式')
+            : '已取消新会话 Pure Relay 模式');
+          return;
+        }
+        if (!session?.sessionId) return;
+        try {
+          if (nextEnabled) {
+            const res = await api(`/api/sessions/${encodeURIComponent(session.sessionId)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ relayOnly: true }),
+            });
+            if (res?.session) {
+              const idx = state.sessions.findIndex((item) => item.sessionId === session.sessionId);
+              if (idx >= 0) state.sessions[idx] = { ...state.sessions[idx], ...res.session };
+            }
+            saveDraft(session.sessionId, '');
+            const cleared = clearStagedAttachments();
+            renderHosts();
+            syncComposerActionButtons();
+            showToast(cleared
+              ? '当前会话已开启 Pure Relay 模式并清空待上传附件'
+              : '当前会话已开启 Pure Relay 模式（云端零落盘）');
+          } else {
+            const oldId = session.sessionId;
+            const unsentText = els.promptInput?.value || '';
+            await createNewSession({
+              hostId: session.hostId,
+              workspaceId: session.workspaceId || '',
+              workspaceTitle: session.workspaceTitle || '',
+              title: session.title || '新对话',
+              relayOnly: false,
+            });
+            if (unsentText && els.promptInput) {
+              els.promptInput.value = unsentText;
+              autoResizePrompt();
+              syncComposerActionButtons();
+            }
+            api(`/api/sessions/${encodeURIComponent(oldId)}`, { method: 'DELETE' }).catch(() => {});
+            state.sessions = state.sessions.filter((item) => item.sessionId !== oldId);
+            renderHosts();
+            showToast('已关闭 Pure Relay 模式');
+          }
+        } catch (err) {
+          showToast(err?.message || '切换 Pure Relay 模式失败');
+        }
+      },
+    });
+  }
+
+  function appendRelaySessionBadge(row, session, doc = globalScope.document) {
+    if (!row || !session?.relayOnly || !doc) return;
+    const pill = Object.assign(doc.createElement('span'), { className: 'tree-session-relay-badge', textContent: 'Relay' });
+    row.appendChild(pill);
+  }
+
+  function mergeRelayVisibleMessages(relayStore, sessionId, active, incoming, currentMessages, isSameMessage) {
+    if (active?.dshSessionId) relayStore.setExternalSessionId(sessionId, active.dshSessionId);
+    const relayMerged = relayStore.mergeCloudMessages(sessionId, incoming);
+    const inflightOpt = (currentMessages || []).filter((m) => m._optimistic && !relayMerged.some((r) => isSameMessage(r, m)));
+    return inflightOpt.length ? [...relayMerged, ...inflightOpt] : relayMerged;
+  }
+
+  function createWorkspaceIconSvg({ isOpen = false, isUngrouped = false } = {}, doc = globalScope.document) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = doc.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', '15');
+    svg.setAttribute('height', '15');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.classList.add('workspace-icon');
+    if (isOpen) svg.classList.add('open');
+    if (isUngrouped) svg.classList.add('ungrouped');
+
+    const path = doc.createElementNS(ns, 'path');
+    path.setAttribute('stroke', 'currentColor');
+    path.setAttribute('stroke-width', '1.35');
+    path.setAttribute('stroke-linecap', 'round');
+    path.setAttribute('stroke-linejoin', 'round');
+    path.setAttribute('d', isUngrouped
+      ? 'M2.25 9.25V4.5A1.5 1.5 0 0 1 3.75 3h8.5a1.5 1.5 0 0 1 1.5 1.5v4.75M2.25 9.25h3.1l1.15 1.5h3l1.15-1.5h3.1M2.25 9.25v2.25A1.5 1.5 0 0 0 3.75 13h8.5a1.5 1.5 0 0 0 1.5-1.5V9.25'
+      : isOpen
+        ? 'M2 12.25V4.25A1.25 1.25 0 0 1 3.25 3h2.9c.38 0 .74.18.97.48l.63.84c.23.3.59.48.97.48h3.78A1.25 1.25 0 0 1 13.75 6v1M2.15 12.5h9.95a1.1 1.1 0 0 0 1.06-.8l1.05-3.6A.9.9 0 0 0 13.35 7H4.3a1.1 1.1 0 0 0-1.06.8l-1.09 4.7Z'
+        : 'M2 4.25A1.25 1.25 0 0 1 3.25 3h2.9c.38 0 .74.18.97.48l.63.84c.23.3.59.48.97.48h4.03A1.25 1.25 0 0 1 14 5.8v5.95A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z');
+    svg.appendChild(path);
+    return svg;
+  }
+
+  const api = {
     bindComposerMenu,
     closeComposerMenu,
     createCopilotQuotaSection,
     createCopilotFleetSection,
+    createRelayModeSection,
+    createRelaySessionController,
+    appendRelaySessionBadge,
+    mergeRelayVisibleMessages,
+    createWorkspaceIconSvg,
     isFleetSlashPrompt,
   };
+  globalScope.HubComposerMenus = api;
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  }
 })();

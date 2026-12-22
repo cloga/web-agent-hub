@@ -12,6 +12,7 @@ const { hostGroup, memberGroup, sessionGroup, sanitizeId, buildEnvelope, ROUTED_
 const { getStore } = require('../lib/store');
 const { createClientAccessUrl, sendToGroup } = require('../lib/webPubSub');
 const { getRoomHostIds, resolveParticipantHostId } = require('../lib/groupChat');
+const { isRelayOnlySnapshot } = require('../lib/cloudAgentSanitizers');
 
 const COMMAND_TYPES = new Set([
   'mcp.list', 'mcp.reconnect', 'turn.cancel', 'turn.approval_decision', 'turn.question_answer', 'file.fetch',
@@ -74,6 +75,14 @@ async function resolveCommandTarget(store, member, body) {
     || !canMemberAccessAgentNode(member, body.hostId, node)
     || !canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
     return { error: response(403, { error: 'Forbidden' }) };
+  }
+  if (body.type === 'file.fetch' && isRelayOnlySnapshot(session, heartbeat, node)) {
+    return {
+      error: response(400, {
+        error: 'Cloud file fetch is disabled in relay-only mode.',
+        code: 'RELAY_ONLY_NO_CLOUD_ATTACHMENTS',
+      }),
+    };
   }
   let workspace = session;
   if (session.kind === 'room') {

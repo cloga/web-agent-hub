@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+import { resolveAdapterRelayOnly } from '../../shared/bridge/relay.mjs';
 import { loadCopilotSdk } from './sdkLoader.mjs';
 import { sanitizeRelayText } from './sanitize.mjs';
 
@@ -254,6 +255,12 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
       logger,
     });
 
+  const relayOnly = resolveAdapterRelayOnly({
+    explicit: overrides.relayOnly,
+    env,
+    specificKey: 'COPILOT_HUB_RELAY_ONLY',
+  });
+
   bridge = new WebAgentHubBridge({
     hubUrl,
     hostId,
@@ -261,6 +268,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     displayName,
     machine,
     adapterType: 'copilot-cli',
+    relayOnly,
     version: COPILOT_WORKER_VERSION,
     maxConcurrentTurns: env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots: env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS,

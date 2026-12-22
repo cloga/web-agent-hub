@@ -313,6 +313,90 @@ function isAnyRelayOnly(sessions, hostMap, nodeMap) {
   return sessions.some((s) => s && isRelayOnlySnapshot(s, hostMap.get(s.hostId), nodeMap.get(s.hostId)));
 }
 
+const RELAY_ONLY_DIRECT_ONLY_RESPONSE = Object.freeze({
+  status: 400,
+  jsonBody: { error: 'Relay-only mode is only supported for direct sessions.', code: 'RELAY_ONLY_DIRECT_ONLY' },
+});
+
+function isSessionBusyOrNonEmptyForRelay(session) {
+  return Boolean(
+    session.archivedAt
+    || session.busy
+    || session.dshSessionId
+    || session.queueDispatch
+    || (session.queuedTurns || []).length > 0
+    || Object.keys(session.queueActiveTurns || {}).length > 0,
+  );
+}
+
+async function resolveSessionRelayOnlyPatch(store, session, body, hostMap, nodeMap) {
+  if (!Object.hasOwn(body || {}, 'relayOnly')) return { upgrade: false };
+  if (typeof body.relayOnly !== 'boolean') {
+    return { response: { status: 400, jsonBody: { error: 'relayOnly must be a boolean.' } } };
+  }
+  if (session.kind === 'room' || session.isSuperMaster) {
+    return { response: RELAY_ONLY_DIRECT_ONLY_RESPONSE };
+  }
+  const sessionHostCaps = mergeCapabilitiesMonotonic(hostMap.get(session.hostId), nodeMap.get(session.hostId));
+  if (body.relayOnly === false) {
+    if (session.relayOnly === true || sessionHostCaps.relayOnly === true) {
+      return {
+        response: {
+          status: 400,
+          jsonBody: {
+            error: 'Relay-only mode cannot be disabled once enabled on a session or host.',
+            code: 'RELAY_ONLY_IMMUTABLE',
+          },
+        },
+      };
+    }
+    return { upgrade: false };
+  }
+  if (session.relayOnly === true) return { upgrade: false };
+  const existingMessages = await store.listMessages(session.sessionId, { limit: 1 });
+  if (isSessionBusyOrNonEmptyForRelay(session) || (Array.isArray(existingMessages) && existingMessages.length > 0)) {
+    return {
+      response: {
+        status: 409,
+        jsonBody: {
+          error: 'Pure Relay can only be enabled before the first message is sent.',
+          code: 'RELAY_ONLY_SESSION_NOT_EMPTY',
+        },
+      },
+    };
+  }
+  return { upgrade: true };
+}
+
+async function applySessionPatchWithRelayGuard(store, sessionId, patch, requireEmptyForRelayUpgrade) {
+  if (!requireEmptyForRelayUpgrade) {
+    return { session: await store.updateSession(sessionId, patch) };
+  }
+  const mutation = await store.mutateSession(sessionId, async (latest) => {
+    if (latest.relayOnly === true && Object.keys(patch).every((k) => k === 'relayOnly')) {
+      return { abort: true, result: { conflict: false } };
+    }
+    if (isSessionBusyOrNonEmptyForRelay(latest)) return { abort: true, result: { conflict: true } };
+    const existingMessages = await store.listMessages(sessionId, { limit: 1 });
+    if (Array.isArray(existingMessages) && existingMessages.length > 0) {
+      return { abort: true, result: { conflict: true } };
+    }
+    return { patch, result: { conflict: false } };
+  });
+  if (mutation?.result?.conflict) {
+    return {
+      response: {
+        status: 409,
+        jsonBody: {
+          error: 'Pure Relay can only be enabled before the first message is sent.',
+          code: 'RELAY_ONLY_SESSION_NOT_EMPTY',
+        },
+      },
+    };
+  }
+  return { session: mutation?.session || null };
+}
+
 module.exports = {
   RELAY_ONLY_NO_CLOUD_STORAGE_ERROR,
   RELAY_ONLY_NO_CLOUD_QUEUE_ERROR,
@@ -336,4 +420,7 @@ module.exports = {
   assertSessionAllowsCloudMessage,
   isRelayOnlyTarget,
   isAnyRelayOnly,
+  RELAY_ONLY_DIRECT_ONLY_RESPONSE,
+  resolveSessionRelayOnlyPatch,
+  applySessionPatchWithRelayGuard,
 };
