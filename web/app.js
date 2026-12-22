@@ -4953,7 +4953,157 @@
     return actions;
   }
 
-  const hubFavorites = window.HubFavorites.createFavoritesController({ state, els, embedMode, api: (...a) => api(...a), nav, renderSessions, refreshSessionsStatus, selectSession: (...a) => selectSession(...a), createNewSession: (...a) => createNewSession(...a), toggleSidebar, uncollapseMachineForHost, setWorkspaceExpanded, createSidebarSection, createSidebarSessionMeta, createSidebarLeadingIcon, createActionSvg, resolveUnifiedSessionStatus, formatRelativeTime });
+  function createDragHandleIcon(titleText) {
+    const handle = document.createElement('span');
+    handle.className = 'sidebar-drag-handle';
+    handle.title = titleText || nav('drag');
+    handle.setAttribute('aria-hidden', 'true');
+    const svgNs = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNs, 'svg');
+    svg.setAttribute('width', '12');
+    svg.setAttribute('height', '12');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('fill', 'currentColor');
+    for (const [cx, cy] of [[5, 3.5], [11, 3.5], [5, 8], [11, 8], [5, 12.5], [11, 12.5]]) {
+      const dot = document.createElementNS(svgNs, 'circle');
+      dot.setAttribute('cx', String(cx));
+      dot.setAttribute('cy', String(cy));
+      dot.setAttribute('r', '1.35');
+      svg.appendChild(dot);
+    }
+    handle.appendChild(svg);
+    return handle;
+  }
+
+  function bindSidebarReorder({ itemEl, dragEl, handleEl, kind, key, scope, onCommit }) {
+    itemEl.dataset.dragKind = kind;
+    itemEl.dataset.dragKey = key;
+    itemEl.dataset.dragScope = scope;
+    dragEl.draggable = true;
+    dragEl.classList.add('is-reorderable');
+
+    let suppressClickUntil = 0;
+
+    dragEl.addEventListener('click', (e) => {
+      if (Date.now() < suppressClickUntil) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }, true);
+
+    dragEl.addEventListener('dragstart', (e) => {
+      state.activeSidebarDrag = { kind, key, scope, onCommit, targetKey: '', position: 'before' };
+      itemEl.classList.add('is-dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        try { e.dataTransfer.setData('text/plain', key); } catch {}
+      }
+    });
+
+    dragEl.addEventListener('dragend', () => {
+      finalizeSidebarDrag(false);
+    });
+
+    if (handleEl) {
+      handleEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+      });
+    }
+
+    // Touch / pen drag support: immediate in reorder-mode or on grip handle,
+    // otherwise 350ms long-press on the row (cancels on >8px move to preserve scrolling).
+    dragEl.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' || e.button > 0) return;
+      const fromHandle = Boolean(handleEl && (e.target === handleEl || handleEl.contains(e.target)));
+      const immediate = fromHandle || state.sidebarReorderMode;
+      if (!immediate && e.target instanceof Element && e.target.closest('.sidebar-more-btn, .tree-action-btn, .agent-update-pill, .favorite-icon')) {
+        return;
+      }
+
+      const pointerId = e.pointerId;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let dragStarted = false;
+      let longPressTimer = null;
+
+      const blockTouchScroll = (ev) => {
+        if (dragStarted) ev.preventDefault();
+      };
+
+      const beginTouchDrag = () => {
+        if (dragStarted) return;
+        dragStarted = true;
+        if (longPressTimer) {
+          clearTimeout(longPressTimer);
+          longPressTimer = null;
+        }
+        try { dragEl.setPointerCapture(pointerId); } catch {}
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          try { navigator.vibrate(15); } catch {}
+        }
+        state.activeSidebarDrag = { kind, key, scope, onCommit, targetKey: '', position: 'before' };
+        itemEl.classList.add('is-dragging');
+        window.addEventListener('touchmove', blockTouchScroll, { passive: false });
+      };
+
+      const cleanup = (commitReorder) => {
+        if (longPressTimer) {
+          clearTimeout(longPressTimer);
+          longPressTimer = null;
+        }
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+        window.removeEventListener('touchmove', blockTouchScroll);
+        if (dragStarted) {
+          suppressClickUntil = Date.now() + 400;
+          finalizeSidebarDrag(commitReorder);
+        }
+      };
+
+      const onMove = (ev) => {
+        if (ev.pointerId !== pointerId) return;
+        if (!dragStarted) {
+          const dx = ev.clientX - startX;
+          const dy = ev.clientY - startY;
+          if (Math.hypot(dx, dy) > 8) {
+            cleanup(false);
+          }
+          return;
+        }
+        ev.preventDefault();
+        const drag = state.activeSidebarDrag;
+        if (!drag) return;
+        const resolved = resolveSidebarDropTarget(drag, ev.clientY);
+        applySidebarDropIndicator(resolved);
+        drag.targetKey = resolved ? resolved.targetKey : '';
+        drag.position = resolved ? resolved.position : 'before';
+      };
+
+      const onUp = (ev) => {
+        if (ev.pointerId !== pointerId) return;
+        cleanup(true);
+      };
+      const onCancel = (ev) => {
+        if (ev.pointerId !== pointerId) return;
+        cleanup(false);
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
+
+      if (immediate) {
+        e.preventDefault();
+        e.stopPropagation();
+        beginTouchDrag();
+      } else {
+        longPressTimer = setTimeout(beginTouchDrag, 350);
+      }
+    });
+  }
+
+  const hubFavorites = window.HubFavorites.createFavoritesController({ state, els, embedMode, api: (...a) => api(...a), nav, renderSessions, refreshSessionsStatus, selectSession: (...a) => selectSession(...a), createNewSession: (...a) => createNewSession(...a), toggleSidebar, uncollapseMachineForHost, setWorkspaceExpanded, createSidebarSection, createSidebarSessionMeta, createSidebarLeadingIcon, createActionSvg, resolveUnifiedSessionStatus, formatRelativeTime, createDragHandleIcon, bindSidebarReorder });
   const currentFavorites = () => hubFavorites.currentFavorites();
   const fetchSidebarSessions = () => hubFavorites.fetchSidebarSessions();
   function createMachineSessionItem(row, status, hostId, dshSessionId, sessionId, title, ...actions) {
@@ -5046,7 +5196,7 @@
       state.hasFoldableRooms = false;
       state.hasFoldableGameRooms = false;
       state.anyWorkspaceExpanded = false;
-      state.canReorderSidebar = false;
+      state.canReorderSidebar = !embedMode && navigator.onLine !== false && (currentFavorites().snapshot?.items?.length || 0) > 1;
       updateSidebarFoldAllButton();
       updateSidebarReorderButton();
       const empty = document.createElement('div');
@@ -5429,156 +5579,6 @@
     const hasFoldableRooms = roomSessions.length > 0;
     const hasFoldableGameRooms = !embedMode && gameCatalog.length > 0;
     let anyWorkspaceExpanded = (hasFoldableFavorites && !currentFavorites().collapsed) || (hasFoldableRooms && !state.roomsCollapsed) || (hasFoldableGameRooms && !state.gameRoomsCollapsed);
-
-    const createDragHandleIcon = (titleText) => {
-      const handle = document.createElement('span');
-      handle.className = 'sidebar-drag-handle';
-      handle.title = titleText || nav('drag');
-      handle.setAttribute('aria-hidden', 'true');
-      const svgNs = 'http://www.w3.org/2000/svg';
-      const svg = document.createElementNS(svgNs, 'svg');
-      svg.setAttribute('width', '12');
-      svg.setAttribute('height', '12');
-      svg.setAttribute('viewBox', '0 0 16 16');
-      svg.setAttribute('fill', 'currentColor');
-      for (const [cx, cy] of [[5, 3.5], [11, 3.5], [5, 8], [11, 8], [5, 12.5], [11, 12.5]]) {
-        const dot = document.createElementNS(svgNs, 'circle');
-        dot.setAttribute('cx', String(cx));
-        dot.setAttribute('cy', String(cy));
-        dot.setAttribute('r', '1.35');
-        svg.appendChild(dot);
-      }
-      handle.appendChild(svg);
-      return handle;
-    };
-
-    const bindSidebarReorder = ({ itemEl, dragEl, handleEl, kind, key, scope, onCommit }) => {
-      itemEl.dataset.dragKind = kind;
-      itemEl.dataset.dragKey = key;
-      itemEl.dataset.dragScope = scope;
-      dragEl.draggable = true;
-      dragEl.classList.add('is-reorderable');
-
-      let suppressClickUntil = 0;
-
-      dragEl.addEventListener('click', (e) => {
-        if (Date.now() < suppressClickUntil) {
-          e.preventDefault();
-          e.stopPropagation();
-        }
-      }, true);
-
-      dragEl.addEventListener('dragstart', (e) => {
-        state.activeSidebarDrag = { kind, key, scope, onCommit, targetKey: '', position: 'before' };
-        itemEl.classList.add('is-dragging');
-        if (e.dataTransfer) {
-          e.dataTransfer.effectAllowed = 'move';
-          try { e.dataTransfer.setData('text/plain', key); } catch {}
-        }
-      });
-
-      dragEl.addEventListener('dragend', () => {
-        finalizeSidebarDrag(false);
-      });
-
-      if (handleEl) {
-        handleEl.addEventListener('click', (e) => {
-          e.stopPropagation();
-        });
-      }
-
-      // Touch / pen drag support: immediate in reorder-mode or on grip handle,
-      // otherwise 350ms long-press on the row (cancels on >8px move to preserve scrolling).
-      dragEl.addEventListener('pointerdown', (e) => {
-        if (e.pointerType === 'mouse' || e.button > 0) return;
-        const fromHandle = Boolean(handleEl && (e.target === handleEl || handleEl.contains(e.target)));
-        const immediate = fromHandle || state.sidebarReorderMode;
-        if (!immediate && e.target instanceof Element && e.target.closest('.sidebar-more-btn, .tree-action-btn, .agent-update-pill')) {
-          return;
-        }
-
-        const pointerId = e.pointerId;
-        const startX = e.clientX;
-        const startY = e.clientY;
-        let dragStarted = false;
-        let longPressTimer = null;
-
-        const blockTouchScroll = (ev) => {
-          if (dragStarted) ev.preventDefault();
-        };
-
-        const beginTouchDrag = () => {
-          if (dragStarted) return;
-          dragStarted = true;
-          if (longPressTimer) {
-            clearTimeout(longPressTimer);
-            longPressTimer = null;
-          }
-          try { dragEl.setPointerCapture(pointerId); } catch {}
-          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-            try { navigator.vibrate(15); } catch {}
-          }
-          state.activeSidebarDrag = { kind, key, scope, onCommit, targetKey: '', position: 'before' };
-          itemEl.classList.add('is-dragging');
-          window.addEventListener('touchmove', blockTouchScroll, { passive: false });
-        };
-
-        const cleanup = (commitReorder) => {
-          if (longPressTimer) {
-            clearTimeout(longPressTimer);
-            longPressTimer = null;
-          }
-          window.removeEventListener('pointermove', onMove);
-          window.removeEventListener('pointerup', onUp);
-          window.removeEventListener('pointercancel', onCancel);
-          window.removeEventListener('touchmove', blockTouchScroll);
-          if (dragStarted) {
-            suppressClickUntil = Date.now() + 400;
-            finalizeSidebarDrag(commitReorder);
-          }
-        };
-
-        const onMove = (ev) => {
-          if (ev.pointerId !== pointerId) return;
-          if (!dragStarted) {
-            const dx = ev.clientX - startX;
-            const dy = ev.clientY - startY;
-            if (Math.hypot(dx, dy) > 8) {
-              cleanup(false);
-            }
-            return;
-          }
-          ev.preventDefault();
-          const drag = state.activeSidebarDrag;
-          if (!drag) return;
-          const resolved = resolveSidebarDropTarget(drag, ev.clientY);
-          applySidebarDropIndicator(resolved);
-          drag.targetKey = resolved ? resolved.targetKey : '';
-          drag.position = resolved ? resolved.position : 'before';
-        };
-
-        const onUp = (ev) => {
-          if (ev.pointerId !== pointerId) return;
-          cleanup(true);
-        };
-        const onCancel = (ev) => {
-          if (ev.pointerId !== pointerId) return;
-          cleanup(false);
-        };
-
-        window.addEventListener('pointermove', onMove);
-        window.addEventListener('pointerup', onUp);
-        window.addEventListener('pointercancel', onCancel);
-
-        if (immediate) {
-          e.preventDefault();
-          e.stopPropagation();
-          beginTouchDrag();
-        } else {
-          longPressTimer = setTimeout(beginTouchDrag, 350);
-        }
-      });
-    };
 
     const createOfflineAgentGroup = (host, reorderCtx = null) => {
       const group = document.createElement('div');
@@ -6547,7 +6547,8 @@
     state.hasFoldableRooms = hasFoldableRooms;
     state.hasFoldableGameRooms = hasFoldableGameRooms;
     state.anyWorkspaceExpanded = anyWorkspaceExpanded || (state.hasFoldableProjects && !window.HubProjects.isCollapsed());
-    state.canReorderSidebar = orderedMachineGroups.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1);
+    const hasReorderableFavorites = !embedMode && navigator.onLine !== false && (currentFavorites().snapshot?.items?.length || 0) > 1;
+    state.canReorderSidebar = orderedMachineGroups.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1) || hasReorderableFavorites;
     updateSidebarFoldAllButton();
     updateSidebarReorderButton();
     hubFavorites.restoreFocus(favoriteFocus);

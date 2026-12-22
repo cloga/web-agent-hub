@@ -4,10 +4,50 @@
 }
 
 .favorite-row {
+  position: relative;
   display: flex;
   align-items: center;
   min-width: 0;
   border-radius: var(--radius-sm);
+}
+
+@media (hover: hover) {
+  .favorite-row:hover .sidebar-drag-handle,
+  .favorite-row:focus-within .sidebar-drag-handle {
+    opacity: 0.78;
+    pointer-events: auto;
+    color: var(--text);
+  }
+}
+
+.favorite-row:focus-visible .sidebar-drag-handle {
+  opacity: 0.78;
+  pointer-events: auto;
+  color: var(--text);
+}
+
+.favorite-item.is-dragging > .favorite-row .sidebar-drag-handle {
+  display: inline-flex;
+  opacity: 0.9;
+  pointer-events: auto;
+  color: var(--accent);
+}
+
+.session-list.reorder-mode .favorite-row.is-reorderable {
+  touch-action: none;
+  cursor: grab;
+}
+
+.favorite-item.is-dragging {
+  opacity: 0.45;
+}
+
+.favorite-item.drag-over-before {
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+
+.favorite-item.drag-over-after {
+  box-shadow: inset 0 -2px 0 0 var(--accent);
 }
 
 .favorite-row:hover,

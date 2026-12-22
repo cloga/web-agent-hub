@@ -145,7 +145,7 @@
     settingsUpdates: ['设置与管理（{0} 个节点可更新）', 'Settings and management (agent updates: {0})'],
     oneGame: ['1局', '1 game'], totalGames: ['{0}局', '{0} games'],
     viewAgentUpdates: ['查看 {0} 个可更新节点', 'View agent updates ({0})'], updates: ['{0} 个可更新', 'Updates: {0}'],
-    dragAgent: ['拖动调整节点顺序', 'Drag to reorder agents'], dragMachine: ['拖动调整机器顺序', 'Drag to reorder machines'], drag: ['拖动调整顺序', 'Drag to reorder'],
+    dragAgent: ['拖动调整节点顺序', 'Drag to reorder agents'], dragMachine: ['拖动调整机器顺序', 'Drag to reorder machines'], dragFavorite: ['拖动调整收藏顺序', 'Drag to reorder favorites'], drag: ['拖动调整顺序', 'Drag to reorder'],
     machine: ['机器：{0}', 'Machine: {0}'], unknownMachine: ['未知机器', 'Unknown machine'], unknownAgent: ['未知节点', 'Unknown agent'],
     ungrouped: ['未分组', 'Ungrouped'], workspace: ['工作区', 'Workspace'], untitled: ['未命名', 'Untitled'], newChat: ['新对话', 'New chat'],
     newChatIn: ['在「{0}」新建对话', 'New chat in {0}'], webChats: ['网页对话', 'Web chats'], noChats: ['暂无会话，点击 + 开始', 'No chats yet. Use + to start one.'],

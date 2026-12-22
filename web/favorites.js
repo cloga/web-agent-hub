@@ -55,6 +55,8 @@
       createActionSvg,
       resolveUnifiedSessionStatus,
       formatRelativeTime,
+      createDragHandleIcon,
+      bindSidebarReorder,
     } = deps;
 
     let favorites;
@@ -349,7 +351,9 @@
       }
       if (view.collapsed) return section;
 
-      for (const [index, item] of (view.expanded ? items : items.slice(0, 8)).entries()) {
+      const visibleItems = view.expanded ? items : items.slice(0, 8);
+      const canDragReorder = visibleItems.length > 1 && typeof createDragHandleIcon === 'function' && typeof bindSidebarReorder === 'function';
+      for (const [index, item] of visibleItems.entries()) {
         const group = document.createElement('div');
         group.className = 'favorite-item';
         const row = document.createElement('div');
@@ -409,7 +413,25 @@
           view.details = view.details === item.key ? '' : item.key;
           renderSessions();
         });
+        let dragHandle = null;
+        if (canDragReorder) {
+          dragHandle = createDragHandleIcon(nav('dragFavorite'));
+          row.appendChild(dragHandle);
+        }
         row.append(button, newChatBtn, createFavoriteStar(item.key, item.title, 'favorites'), details);
+        if (canDragReorder) {
+          bindSidebarReorder({
+            itemEl: group,
+            dragEl: row,
+            handleEl: dragHandle,
+            kind: 'favorite',
+            key: item.key,
+            scope: '__favorites__',
+            onCommit: (draggedKey, targetKey, pos) => editFavorite({
+              action: 'move', key: draggedKey, anchor: targetKey, position: pos,
+            }),
+          });
+        }
         group.appendChild(row);
         if (view.details === item.key) {
           const panel = document.createElement('div');
