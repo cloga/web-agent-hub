@@ -334,9 +334,10 @@ export function readCopilotSessionHistory(sessionId, {
     let turnEnded = false;
     let transition = null;
     let plainReplies = [];
+    const syntheticToolRows = new WeakSet();
     const cleanAssistant = (text) => sanitizeRelayText(text || '', maxMessageChars + 1);
     const normalizeForDedup = (s) => s.replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-    const pushAssistant = (sanitized, id, ts, { isTaskCompleteSummary = false } = {}) => {
+    const pushAssistant = (sanitized, id, ts, { isTaskCompleteSummary = false, isSyntheticToolRow = false } = {}) => {
       const content = sanitized.slice(0, maxMessageChars).trim();
       if (!content) return;
       const contentTruncated = sanitized.length > maxMessageChars;
@@ -352,20 +353,23 @@ export function readCopilotSessionHistory(sessionId, {
           const turnJoined = out.slice(turnStart).filter((row) => row.role === 'assistant')
             .map((row) => normalizeForDedup(row.content)).join('\n\n');
           if (turnJoined.includes(normContent)) return;
-          if (normContent.includes(normPrev) && (normPrev.length >= 16 || normContent.startsWith(normPrev))) {
-            prev.content = content;
-            if (contentTruncated) prev.contentTruncated = true;
-            else delete prev.contentTruncated;
+          if (!syntheticToolRows.has(prev)) {
+            if (normContent.includes(normPrev) && (normPrev.length >= 16 || normContent.startsWith(normPrev))) {
+              prev.content = content;
+              if (contentTruncated) prev.contentTruncated = true;
+              else delete prev.contentTruncated;
+              return;
+            }
+            const combined = `${prev.content}\n\n${content}`;
+            prev.content = combined.slice(0, maxMessageChars).trim();
+            if (contentTruncated || combined.length > maxMessageChars) prev.contentTruncated = true;
             return;
           }
-          const combined = `${prev.content}\n\n${content}`;
-          prev.content = combined.slice(0, maxMessageChars).trim();
-          if (contentTruncated || combined.length > maxMessageChars) prev.contentTruncated = true;
-          return;
         }
       }
       const row = { messageId: String(id || `a_${out.length}`), role: 'assistant', content, createdAt: ts,
         ...(contentTruncated ? { contentTruncated } : {}) };
+      if (isSyntheticToolRow) syntheticToolRows.add(row);
       out.push(row);
       return row;
     };
@@ -459,9 +463,9 @@ export function readCopilotSessionHistory(sessionId, {
         const tName = String(data.toolName || '');
         const tArgs = data.arguments && typeof data.arguments === 'object' ? data.arguments : {};
         if (tName === 'ask_user' && (tArgs.message || tArgs.question)) {
-          pushAssistant(cleanAssistant(`❓ ${tArgs.message || tArgs.question}`), ev.id || data.toolCallId, ts);
+          pushAssistant(cleanAssistant(`❓ ${tArgs.message || tArgs.question}`), ev.id || data.toolCallId, ts, { isSyntheticToolRow: true });
         } else if (tName === 'exit_plan_mode' && tArgs.summary) {
-          pushAssistant(cleanAssistant(`📋 **执行计划**\n\n${tArgs.summary}`), ev.id || data.toolCallId, ts);
+          pushAssistant(cleanAssistant(`📋 **执行计划**\n\n${tArgs.summary}`), ev.id || data.toolCallId, ts, { isSyntheticToolRow: true });
         }
       } else if (etype === 'session.idle' || etype === 'session.shutdown' || etype === 'session.error' || etype === 'abort') {
         // assistant.turn_end only ends a model round; more work can follow.

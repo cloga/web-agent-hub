@@ -2240,6 +2240,21 @@ test('readCopilotSessionHistory: ignores autopilot continuation user.message and
           data: { summary: '已生成完整研究报告。', success: true },
         }),
         JSON.stringify({ type: 'session.idle', id: 'idle2', timestamp: '2026-12-22T05:16:00.100Z', data: {} }),
+        // Third turn: synthetic ask_user / exit_plan_mode tool bubbles must NOT absorb task_complete summary
+        JSON.stringify({ type: 'user.message', id: 'u3', timestamp: '2026-12-22T05:17:00.000Z', data: { content: '先问我再改' } }),
+        JSON.stringify({
+          type: 'tool.execution_start',
+          id: 'ask1',
+          timestamp: '2026-12-22T05:17:05.000Z',
+          data: { toolName: 'ask_user', arguments: { question: 'Which branch?' } },
+        }),
+        JSON.stringify({
+          type: 'session.task_complete',
+          id: 'tc3',
+          timestamp: '2026-12-22T05:17:30.000Z',
+          data: { summary: 'Fixed the bug on main.', success: true },
+        }),
+        JSON.stringify({ type: 'session.idle', id: 'idle3', timestamp: '2026-12-22T05:17:30.100Z', data: {} }),
       ].join('\n'),
       'utf8',
     );
@@ -2256,6 +2271,9 @@ test('readCopilotSessionHistory: ignores autopilot continuation user.message and
         },
         { id: 'u2', role: 'user', content: '嗯 搞吧' },
         { id: 'tc2', role: 'assistant', content: '已生成完整研究报告。' },
+        { id: 'u3', role: 'user', content: '先问我再改' },
+        { id: 'ask1', role: 'assistant', content: '❓ Which branch?' },
+        { id: 'tc3', role: 'assistant', content: 'Fixed the bug on main.' },
       ],
     );
 
