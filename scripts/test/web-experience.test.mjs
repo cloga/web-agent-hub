@@ -153,6 +153,79 @@ test('sidebar identifies execution children by their canonical work-order bindin
   assert.equal(matches({ isSuperMaster: true, ...binding }), false);
 });
 
+test('favorites section binds unified sidebar drag-and-drop reorder when 2+ items exist and commits move edits', async () => {
+  const favoritesSrc = fs.readFileSync(new URL('../../web/favorites.js', import.meta.url), 'utf8');
+  const makeEl = (tag) => {
+    const el = {
+      tag, className: '', dataset: {}, children: [], attrs: {}, textContent: '', title: '',
+      appendChild(c) { this.children.push(c); return c; },
+      append(...cs) { this.children.push(...cs); },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      addEventListener() {},
+      classList: { add() {}, toggle() {} },
+    };
+    return el;
+  };
+  const win = {};
+  const context = vm.createContext({
+    window: win,
+    document: { createElement: makeEl, createElementNS: (_ns, t) => makeEl(t) },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    navigator: { onLine: true },
+  });
+  vm.runInContext(favoritesSrc, context, { filename: 'web/favorites.js' });
+  const bindings = [];
+  const apiCalls = [];
+  const ctrl = win.HubFavorites.createFavoritesController({
+    state: { member: { memberId: 'owner' } },
+    els: {},
+    embedMode: false,
+    api: async (url, opts) => {
+      apiCalls.push({ url, body: JSON.parse(opts.body) });
+      return { favorites: { memberId: 'owner', revision: 2, items: [] } };
+    },
+    nav: (k) => k,
+    renderSessions: () => {},
+    refreshSessionsStatus: async () => {},
+    createSidebarSection: () => ({ section: makeEl('section') }),
+    createSidebarSessionMeta: () => makeEl('span'),
+    createSidebarLeadingIcon: () => makeEl('span'),
+    createActionSvg: () => makeEl('svg'),
+    resolveUnifiedSessionStatus: () => ({ state: 'idle', label: 'idle' }),
+    formatRelativeTime: () => '1m',
+    createDragHandleIcon: (label) => ({ ...makeEl('span'), label }),
+    bindSidebarReorder: (cfg) => bindings.push(cfg),
+  });
+  ctrl.currentFavorites().snapshot = {
+    memberId: 'owner',
+    revision: 1,
+    items: [
+      { key: 'fav-1', sessionId: 's1', hostId: 'h1', title: 'First', online: true },
+      { key: 'fav-2', sessionId: 's2', hostId: 'h1', title: 'Second', online: true },
+    ],
+  };
+  ctrl.renderSection(null);
+  assert.equal(bindings.length, 2);
+  assert.equal(bindings[0].kind, 'favorite');
+  assert.equal(bindings[0].scope, '__favorites__');
+  assert.equal(bindings[0].handleEl.label, 'dragFavorite');
+  await bindings[0].onCommit('fav-1', 'fav-2', 'after');
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, '/api/session-favorites');
+  assert.deepEqual(apiCalls[0].body, {
+    action: 'move', key: 'fav-1', anchor: 'fav-2', position: 'after', memberId: 'owner', revision: 1,
+  });
+
+  bindings.length = 0;
+  ctrl.currentFavorites().snapshot = {
+    memberId: 'owner',
+    revision: 2,
+    items: [{ key: 'fav-1', sessionId: 's1', hostId: 'h1', title: 'Only', online: true }],
+  };
+  ctrl.renderSection(null);
+  assert.equal(bindings.length, 0);
+});
+
 test('host status shows only connectivity and the active turn count', () => {
   const context = vm.createContext({});
   vm.runInContext(app.slice(app.indexOf('  function hostActivityLabel('),

@@ -3787,7 +3787,7 @@ body.is-resizing-sidebar {
 .session-list.reorder-mode .sidebar-drag-handle,
 .machine-group.is-dragging > .machine-group-header .sidebar-drag-handle,
 .agent-group.is-dragging > .agent-header .sidebar-drag-handle {
-  opacity: 0.9;
+  display: inline-flex; opacity: 0.9;
   pointer-events: auto;
   color: var(--accent);
 }
