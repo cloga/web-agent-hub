@@ -664,3 +664,122 @@ test('processCopilotJsonlEvent: preserves subagent toolName when tool.execution_
   assert.equal(finish?.toolName, 'edit');
   assert.equal(finish?.progressKind, 'file_change');
 });
+
+test('runawayGuard: isolates subagent wrapup and containment without aborting main session or sibling subagents', () => {
+  const warns = [];
+  const breaches = [];
+  const guard = createTurnRunawayGuard({
+    env: {},
+    toolCallWarn: 0,
+    toolCallCap: 50,
+    subagentStepWarn: 2,
+    subagentStepCap: 3,
+    onWarn: (a) => warns.push(a),
+    onBreach: (b) => breaches.push(b),
+  });
+
+  guard.observeSubagentEvent({ type: 'started', subId: 'sub-a', label: 'pr2-stage-archive-tabs' });
+  guard.observeSubagentEvent({ type: 'started', subId: 'sub-b', label: 'pr3-ui-polish' });
+  for (let s = 1; s <= 3; s += 1) {
+    guard.observeSubagentEvent({ type: 'step', subId: 'sub-a', label: 'pr2-stage-archive-tabs', steps: s, toolName: 'view', callId: `a-${s}` });
+  }
+  const wrapAlert = warns.find((a) => a.code === 'subagent_step_cap_wrapup');
+  assert.ok(wrapAlert, 'sub-a enters wrapup');
+  assert.deepEqual(wrapAlert.checkpoint?.requiredFields, ['completed_work', 'branch_or_files', 'concrete_blocker', 'next_step']);
+
+  // Nudge is routed only to sub-a, with structured Checkpoint handoff instructions.
+  assert.equal(guard.takePendingNudge(), undefined);
+  assert.equal(guard.takePendingNudge('sub-b'), undefined);
+  const subANudge = guard.takePendingNudge('sub-a');
+  assert.match(subANudge || '', /Checkpoint handoff/);
+  assert.match(subANudge || '', /branch\/worktree\/PR/);
+  assert.equal(guard.takePendingNudge('sub-a'), undefined);
+
+  // Repeated hook denials on sub-a contain ONLY sub-a and never breach the main turn.
+  for (let i = 1; i <= 5; i += 1) {
+    const denial = guard.denyToolForWrapup('powershell', `deny-a-${i}`, 'sub-a');
+    assert.match(denial || '', /Checkpoint handoff/);
+  }
+  assert.equal(guard.isBreached(), false);
+  assert.equal(breaches.length, 0);
+  assert.equal(guard.snapshot().stats.containedSubagents, 1);
+  assert.ok(warns.some((a) => a.code === 'subagent_step_cap_contained' && a.stage === 'contained'));
+
+  // Main session and sibling subagent sub-b remain completely unaffected.
+  assert.equal(guard.denyToolForWrapup('edit', 'root-edit-1'), undefined);
+  assert.equal(guard.observeRootToolStart('edit', 'root-edit-1'), null);
+  assert.equal(guard.denyToolForWrapup('edit', 'b-edit-1', 'sub-b'), undefined);
+  assert.equal(guard.observeSubagentEvent({ type: 'step', subId: 'sub-b', label: 'pr3-ui-polish', steps: 1, toolName: 'edit', callId: 'b-edit-1' }), null);
+});
+
+test('runawayGuard: auto-renews step cap on objective progress up to maxBudgetRenewals, then wraps up cleanly', () => {
+  const warns = [];
+  const guard = createTurnRunawayGuard({
+    env: {},
+    toolCallWarn: 0,
+    toolCallCap: 0,
+    subagentStepWarn: 0,
+    subagentStepCap: 4,
+    maxBudgetRenewals: 2,
+    onWarn: (a) => warns.push(a),
+  });
+
+  guard.observeSubagentEvent({ type: 'started', subId: 'sub-coder', label: 'coder' });
+  const doStep = (step, toolName, progress = false) => {
+    const id = `s-${step}`;
+    const argsHash = fingerprintRunawayArgs({ path: `src/f-${step}.mjs` });
+    const startAlert = guard.observeSubagentEvent({ type: 'step', subId: 'sub-coder', label: 'coder', steps: step, toolName, callId: id, argsHash });
+    guard.observeSubagentEvent({
+      type: 'tool_finish',
+      subId: 'sub-coder',
+      callId: id,
+      toolName,
+      ...fingerprintRunawayOutcome(true, progress ? `updated-${step}` : `read-${step}`, undefined, { toolName }),
+    });
+    return startAlert;
+  };
+
+  // Steps 1..3 include an edit -> step 4 auto-renews cap from 4 -> 6.
+  assert.equal(doStep(1, 'view'), null);
+  assert.equal(doStep(2, 'edit', true), null);
+  assert.equal(doStep(3, 'view'), null);
+  const renew1 = doStep(4, 'view');
+  assert.equal(renew1?.code, 'subagent_step_budget_renewed');
+  assert.equal(renew1?.limit, 6);
+  assert.equal(guard.denyToolForWrapup('view', 'probe-1', 'sub-coder'), undefined);
+
+  // Step 5 edits again -> step 6 auto-renews cap from 6 -> 8 (max renewals reached).
+  assert.equal(doStep(5, 'edit', true), null);
+  const renew2 = doStep(6, 'view');
+  assert.equal(renew2?.code, 'subagent_step_budget_renewed');
+  assert.equal(renew2?.limit, 8);
+
+  // Even with another edit at step 7, step 8 hits hard ceiling and enters wrapup.
+  assert.equal(doStep(7, 'edit', true), null);
+  const capWrap = doStep(8, 'view');
+  assert.equal(capWrap?.code, 'subagent_step_cap_wrapup');
+  assert.equal(capWrap?.limit, 8);
+  assert.equal(guard.snapshot().stats.budgetRenewals, 2);
+  assert.equal(guard.isBreached(), false);
+
+  // HUB_MAX_BUDGET_RENEWALS=0 via env disables auto-renewal even when objective progress occurred.
+  const disabledGuard = createTurnRunawayGuard({
+    env: { HUB_MAX_BUDGET_RENEWALS: '0' },
+    toolCallWarn: 0,
+    toolCallCap: 4,
+    progressLeaseWindow: 0,
+    convergenceWindowLimit: 0,
+  });
+  disabledGuard.observeRootToolStart('edit', 'e1', fingerprintRunawayArgs({ path: 'a.mjs' }));
+  disabledGuard.observeToolFinish({
+    callId: 'e1',
+    toolName: 'edit',
+    ...fingerprintRunawayOutcome(true, 'updated', undefined, { toolName: 'edit' }),
+  });
+  disabledGuard.observeRootToolStart('view', 'v2');
+  disabledGuard.observeRootToolStart('view', 'v3');
+  const noRenewWrap = disabledGuard.observeRootToolStart('view', 'v4');
+  assert.equal(noRenewWrap?.code, 'tool_call_cap_wrapup');
+  assert.equal(disabledGuard.snapshot().stats.budgetRenewals, 0);
+});
+

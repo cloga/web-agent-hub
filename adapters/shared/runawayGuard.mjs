@@ -1,6 +1,20 @@
-import { createHash } from 'node:crypto';
 import { isTurnLifecycleToolName } from './policy.mjs';
-import { safeToolIdentifier } from './tool-telemetry.mjs';
+import {
+  VERIFICATION_TOOL_RE,
+  detectLoop,
+  extractRunawayProgressSignal,
+  fingerprintRunawayArgs,
+  fingerprintRunawayOutcome,
+  hasRunawayOutcome,
+  normalizeToolName,
+} from './runawayFingerprints.mjs';
+
+export {
+  extractRunawayProgressSignal,
+  fingerprintRunawayArgs,
+  fingerprintRunawayOutcome,
+  hasRunawayOutcome,
+};
 
 export const DEFAULT_TURN_TOOL_CALL_WARN = 150;
 export const DEFAULT_TURN_TOOL_CALL_CAP = 300;
@@ -13,268 +27,22 @@ export const DEFAULT_CRITIC_ROUND_CAP = 0;
 export const DEFAULT_PROGRESS_LEASE_WINDOW = 50;
 export const DEFAULT_PROGRESS_LEASE_MAX_ZERO_WINDOWS = 3;
 export const DEFAULT_CONVERGENCE_WINDOW_LIMIT = 3;
+export const DEFAULT_MAX_BUDGET_RENEWALS = 3;
 
 const MAX_ALERTS = 8;
 const MAX_TRACKED_SUBAGENTS = 64;
 const MAX_TRACKED_ROOT_TOOL_IDS = 2048;
 const WINDOW_SIZE = 20;
 const MAX_PATTERNS = 64;
-const MAX_FINGERPRINT_CHARS = 32_768;
-const MAX_OUTCOME_TEXT_CHARS = 16_384;
 const WRAPUP_GRACE_MS = 15_000;
 const WRAPUP_GRACE_ATTEMPTS = 2;
-const WRAPUP_INSTRUCTION = 'Stop calling exploratory or write tools. Return your final summary or structured verdict now, including any unresolved limits.';
-const CHECKPOINT_WRAPUP_INSTRUCTION = 'Soft-brake checkpoint reached. Stop exploratory or rework tool calls. Preserve or commit verified incremental work if safe, then return a concise checkpoint summary with: (1) completed work, (2) the concrete blocker or non-converging failure, and (3) the minimum unblock condition or next step.';
-const VOLATILE_KEY = /^(?:(?:tool_?)?call_?id|request_?id|timestamp|traceparent|tracestate|trace_?id|span_?id)$/i;
+const WRAPUP_INSTRUCTION = 'Stop calling exploratory or write tools. Return your final summary or structured verdict now as a concise Checkpoint handoff with: (1) completed work & verification status, (2) branch/worktree/PR links & key files, and (3) remaining items or concrete blocker & next step.';
+const CHECKPOINT_WRAPUP_INSTRUCTION = 'Soft-brake checkpoint reached. Stop exploratory or rework tool calls. Preserve or commit verified incremental work if safe, then return a concise Checkpoint handoff with: (1) completed work & verification status, (2) branch/worktree/PR links & key files, and (3) concrete blocker or non-converging failure & next step.';
 const CRITIC_SUBAGENT_RE = /(?:^|[^a-z])(?:critic|code[-_ ]?review(?:er)?|security[-_ ]?review(?:er)?)(?:[^a-z]|$)/i;
-const FILE_MUTATING_TOOL_RE = /^(?:edit|create|apply_patch|patch|write|write_file|create_file|delete_file|str_replace|str_replace_editor|replace_string_in_file|multi_replace_string_in_file|insert_edit_into_file|edit_file|update_file)$/;
-const VERIFICATION_TOOL_RE = /^(?:powershell|pwsh|bash|shell|sh|zsh|cmd|terminal|run_in_terminal|run_command|exec|execute|run_tests|test|build|lint)$/;
-const MILESTONE_TOOL_RE = /^(?:create_pull_request|create_issue|merge_pull_request|git_commit|git_push)$/;
-const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[a-zA-Z]/g;
-const FAILURE_LINE_RE = /\b(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|Error|FAIL|FAILED|ERR_[A-Z0-9_]+|error TS\d+|not ok \d+|expected|received|Traceback|Exception|panic:)\b/i;
-const GIT_COMMIT_OUT_RE = /\[[\w/.-]+\s+[0-9a-f]{7,40}\]/;
-const GITHUB_ITEM_URL_RE = /https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/(?:pull|issues)\/\d+/i;
-const GIT_PUSH_OUT_RE = /\bTo\s+(?:https?:\/\/|git@)\S+[\s\S]{0,200}->\s*\S+/;
-const TEST_PASS_RE = /(?:(?:^|\n)\s*(?:ℹ\s*)?(?:pass\s+[1-9]\d*|fail\s+0)\b|\b[1-9]\d*\s+passed\b|\b0\s+failed\b|\ball\s+tests\s+passed\b)/i;
-
-// Drop unrepresentable payloads rather than equating different data with the same truncated prefix.
-function fingerprint(value) {
-  let remaining = MAX_FINGERPRINT_CHARS;
-  let nodes = 128;
-  const hash = createHash('sha256');
-  const add = (text) => {
-    remaining -= text.length;
-    if (remaining < 0) return false;
-    hash.update(text);
-    return true;
-  };
-  const visit = (item, depth) => {
-    if (--nodes < 0 || depth > 8) return false;
-    if (item === null || typeof item === 'boolean' || Number.isFinite(item)) return add(JSON.stringify(item));
-    if (typeof item === 'string') return item.length <= remaining && add(JSON.stringify(item));
-    if (!item || typeof item !== 'object') return false;
-    if (Array.isArray(item)) {
-      if (item.length > nodes || !add('[')) return false;
-      for (const child of item) if (!visit(child, depth + 1) || !add(',')) return false;
-      return add(']');
-    }
-    if (Object.getPrototypeOf(item) !== Object.prototype && Object.getPrototypeOf(item) !== null) return false;
-    const keys = [];
-    let inspected = 0;
-    for (const key in item) {
-      if (++inspected > 128 || key.length > 256) return false;
-      if (Object.hasOwn(item, key) && !VOLATILE_KEY.test(key)) keys.push(key);
-    }
-    if (!add('{')) return false;
-    for (const key of keys.sort()) {
-      if (!add(JSON.stringify(key)) || !add(':') || !visit(item[key], depth + 1) || !add(',')) return false;
-    }
-    return add('}');
-  };
-  return visit(value, 0) ? hash.digest('hex') : undefined;
-}
-
-export function fingerprintRunawayArgs(args) {
-  if (typeof args === 'string' && args.length <= MAX_FINGERPRINT_CHARS && /^\s*(?:\{|\[)/.test(args)) {
-    try {
-      args = JSON.parse(args);
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-    }
-  }
-  // Distinguish missing input (error-only evidence) from input we could not fingerprint.
-  return args === undefined ? undefined : fingerprint(args) ?? null;
-}
-
-function extractOutcomeText(value, depth = 0) {
-  if (depth > 4 || value === null || value === undefined) return '';
-  if (typeof value === 'string') {
-    if (value.length <= MAX_OUTCOME_TEXT_CHARS) return value;
-    return `${value.slice(0, 4096)}\n${value.slice(-(MAX_OUTCOME_TEXT_CHARS - 4097))}`;
-  }
-  if (Array.isArray(value)) {
-    const parts = [];
-    let len = 0;
-    for (const item of value) {
-      const part = extractOutcomeText(item, depth + 1);
-      if (!part) continue;
-      parts.push(part);
-      len += part.length;
-      if (len >= MAX_OUTCOME_TEXT_CHARS) break;
-    }
-    return parts.join('\n').slice(0, MAX_OUTCOME_TEXT_CHARS);
-  }
-  if (typeof value === 'object') {
-    const candidates = [value.text, value.content, value.stdout, value.stderr, value.message, value.output];
-    const parts = [];
-    for (const item of candidates) {
-      const part = extractOutcomeText(item, depth + 1);
-      if (part) parts.push(part);
-    }
-    return parts.join('\n').slice(0, MAX_OUTCOME_TEXT_CHARS);
-  }
-  return '';
-}
-
-function normalizeToolName(toolName) {
-  return safeToolIdentifier(typeof toolName === 'string' ? toolName.trim().toLowerCase() : '');
-}
-
-function extractFailureCount(text, success) {
-  if (text) {
-    const patterns = [
-      /(?:^|\n)\s*(?:ℹ\s*)?fail\s+(\d+)\b/gi,
-      /\b(\d+)\s+failed\b/gi,
-      /\bFound\s+(\d+)\s+errors?\b/gi,
-      /\b(\d+)\s+(?:test\s+)?failures?\b/gi,
-    ];
-    if (success === true) {
-      let sawZero = false;
-      for (const re of patterns) {
-        for (const match of text.matchAll(re)) {
-          const count = Number(match[1]);
-          if (!Number.isSafeInteger(count)) continue;
-          if (count > 0) return undefined;
-          if (count === 0) sawZero = true;
-        }
-      }
-      for (const match of text.matchAll(/\b(\d+)\s+errors?\b/gi)) {
-        const count = Number(match[1]);
-        if (Number.isSafeInteger(count) && count > 0) return undefined;
-        if (count === 0) sawZero = true;
-      }
-      if (sawZero || TEST_PASS_RE.test(text)) return 0;
-      return undefined;
-    }
-    for (const re of patterns) {
-      let total = 0;
-      for (const match of text.matchAll(re)) {
-        const count = Number(match[1]);
-        if (Number.isSafeInteger(count) && count > 0) total += count;
-      }
-      if (total > 0) return total;
-    }
-    let errTotal = 0;
-    for (const match of text.matchAll(/\b(\d+)\s+errors?\b/gi)) {
-      const count = Number(match[1]);
-      if (Number.isSafeInteger(count) && count > 0) errTotal += count;
-    }
-    if (errTotal > 0) return errTotal;
-    const tapFails = text.match(/^not ok \d+/gm);
-    if (tapFails && tapFails.length > 0) return tapFails.length;
-    const tsErrors = text.match(/\berror\s+TS\d+:/g);
-    if (tsErrors && tsErrors.length > 0) return tsErrors.length;
-    return 1;
-  }
-  return success === false ? 1 : undefined;
-}
-
-function fingerprintFailureText(text) {
-  if (!text) return undefined;
-  const clean = text.replace(ANSI_ESCAPE_RE, '').replace(/\r\n?/g, '\n');
-  const lines = clean.split('\n').map((line) => line.trim()).filter(Boolean);
-  if (lines.length === 0) return undefined;
-  const matched = lines.filter((line) => FAILURE_LINE_RE.test(line)).slice(0, 24);
-  const selected = (matched.length > 0 ? matched : lines.slice(-12)).join('\n').slice(0, 2048);
-  const normalized = selected
-    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, '<ts>')
-    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|µs|us|ns|s)\b/gi, '<dur>')
-    .replace(/\b(pass|fail|passed|failed|skipped|errors?|failures?|found)\s+\d+\b/gi, '$1 <n>')
-    .replace(/\b\d+\s+(passed|failed|skipped|errors?|failures?)\b/gi, '<n> $1')
-    .replace(/\b[0-9a-f]{8,64}\b/gi, '<hex>')
-    .replace(/\bwah-[a-z0-9-]+\b/gi, '<tmp>')
-    .replace(/\bpid[=: ]+\d+\b/gi, 'pid=<pid>')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!normalized) return undefined;
-  return createHash('sha256').update(normalized).digest('hex');
-}
-
-export function extractRunawayProgressSignal({ toolName, success, result, error } = {}) {
-  if (typeof success !== 'boolean') return {};
-  const normalizedTool = normalizeToolName(toolName);
-  const rawDetail = success ? result : (typeof error === 'string' ? error : error?.message ?? result);
-  const text = extractOutcomeText(rawDetail) || (!success ? extractOutcomeText(result) : '');
-  const signal = {};
-
-  if (success) {
-    if (MILESTONE_TOOL_RE.test(normalizedTool)) {
-      signal.progressKind = 'git_commit_or_pr';
-    } else if (VERIFICATION_TOOL_RE.test(normalizedTool)) {
-      if (GIT_COMMIT_OUT_RE.test(text) || GITHUB_ITEM_URL_RE.test(text) || GIT_PUSH_OUT_RE.test(text)) {
-        signal.progressKind = 'git_commit_or_pr';
-      }
-      const fc = extractFailureCount(text, true);
-      if (fc === 0) {
-        signal.failureCount = 0;
-        if (!signal.progressKind && TEST_PASS_RE.test(text)) signal.progressKind = 'test_pass';
-      }
-    } else if (FILE_MUTATING_TOOL_RE.test(normalizedTool)) {
-      signal.progressKind = 'file_change';
-    }
-    return signal;
-  }
-
-  const failureCount = extractFailureCount(text, false);
-  if (failureCount !== undefined) signal.failureCount = failureCount;
-  const failureFingerprint = fingerprintFailureText(text);
-  if (failureFingerprint) signal.failureFingerprint = failureFingerprint;
-  return signal;
-}
-
-export function hasRunawayOutcome(outcome) {
-  return Boolean(outcome && (
-    outcome.outcomeHash
-    || outcome.progressKind
-    || outcome.failureFingerprint
-    || outcome.failureCount !== undefined
-  ));
-}
-
-export function fingerprintRunawayOutcome(success, result, error, { toolName } = {}) {
-  if (typeof success !== 'boolean') return {};
-  const outcomeKind = success ? 'success' : 'error';
-  const detail = success ? result : typeof error === 'string' ? error : error?.message ?? result;
-  const outcomeHash = !success && detail === '' ? undefined : fingerprint(detail);
-  const signal = extractRunawayProgressSignal({ toolName, success, result, error });
-  return {
-    outcomeKind,
-    ...(outcomeHash ? { outcomeHash } : {}),
-    ...signal,
-  };
-}
 
 function remember(map, key, value, limit) {
   if (!map.has(key) && map.size >= limit) map.delete(map.keys().next().value);
   map.set(key, value);
-}
-
-function detectLoop(window) {
-  const last = window.at(-1);
-  if (!last.outcomeHash || last.argsHash === null || !last.toolName) return;
-  const actionError = last.outcomeKind === 'error';
-  const same = (left, right) => left?.toolName === right?.toolName && left?.argsHash === right?.argsHash
-    && left?.outcomeKind === right?.outcomeKind && left?.outcomeHash === right?.outcomeHash;
-  for (let period = 1; period <= 4; period += 1) {
-    const cycle = window.slice(-period);
-    if (period > 1 && cycle.some((entry) => !entry.toolName || !entry.argsHash || !entry.outcomeHash)) continue;
-    if (period === 1 && !actionError && !last.argsHash) continue;
-    let count = 1;
-    for (let end = window.length - period; end >= period; end -= period) {
-      if (!cycle.every((entry, index) => same(entry, window[end - period + index]))) break;
-      count += 1;
-    }
-    if (count < 3) continue;
-    const parts = cycle.map(({ toolName, argsHash, outcomeKind, outcomeHash }) => `${toolName}:${argsHash}:${outcomeKind}:${outcomeHash}`);
-    // Phase shifts (A-B versus B-A) are the same periodic cycle.
-    const key = parts.map((_, i) => parts.slice(i).concat(parts.slice(0, i)).join('|')).sort()[0];
-    return {
-      key, count, limit: period === 1 && actionError ? 5 : 4,
-      code: period > 1 ? 'doom_loop_periodic_cycle' : actionError ? 'doom_loop_action_error' : 'doom_loop_identical_observation',
-      description: period > 1 ? `${period} 步工具序列已完整重复 ${count} 轮`
-        : `${last.toolName} ${actionError ? '连续返回同一错误' : '以相同输入返回同一结果'} ${count} 次`,
-    };
-  }
 }
 
 function parseBudget(raw, fallback) {
@@ -346,39 +114,47 @@ export function createTurnRunawayGuard({
   onNudge,
   onBreach,
   now = () => performance.now(),
+  maxBudgetRenewals,
   ...budgetOverrides
 } = {}) {
   const budgets = resolveRunawayBudgets({ env, ...budgetOverrides });
+  const budgetRenewalCap = parseBudget(maxBudgetRenewals ?? env?.HUB_MAX_BUDGET_RENEWALS, DEFAULT_MAX_BUDGET_RENEWALS);
   let rootToolCalls = 0;
   let criticRounds = 0;
   let maxSubagentSteps = 0;
   let maxCriticSubagentSteps = 0;
   let leaseRenewals = 0;
+  let budgetRenewals = 0;
+  let containedSubagents = 0;
   let maxZeroProgressWindows = 0;
   let nonConvergingStreaks = 0;
   let checkpointsEmitted = 0;
   let criticRoundWarned = false;
-  let wrapup = null;
-  let wrapupAttempts = 0;
-  let wrapupDeadline = 0;
-  let wrapupNotice;
   let breach = null;
   let latestAlert = null;
   const alerts = [];
-  const newScope = (label) => ({
-    label, steps: 0, sequence: 0, warned: false, started: false, ids: new Map(),
+  const newScope = (label, isSubagent = false) => ({
+    label, isSubagent, steps: 0, sequence: 0, warned: false, started: false, ids: new Map(),
     waiting: [], window: [], patterns: new Map(), notice: undefined,
     leaseCalls: 0, zeroProgressWindows: 0, leaseNudged: false, lastProgressSignature: '',
     convergence: { fingerprint: '', minFailureCount: Infinity, streak: 0, nudged: false },
+    hasProgressSinceRenew: false, budgetRenewals: 0,
+    wrapup: null, wrapupAttempts: 0, wrapupDeadline: 0, wrapupNotice: undefined, graceIds: new Map(),
+    contained: false,
   });
-  const root = newScope('');
+  const root = newScope('', false);
   const subagents = new Map();
-  const graceIds = new Map();
   const subKey = (id) => typeof id === 'string' && id.length <= 256 ? id : '';
   const getScope = (key, label) => {
     if (!key) return root;
-    if (!subagents.has(key)) remember(subagents, key, newScope(label), MAX_TRACKED_SUBAGENTS);
+    if (!subagents.has(key)) remember(subagents, key, newScope(label, true), MAX_TRACKED_SUBAGENTS);
     return subagents.get(key);
+  };
+  const activeWrapup = (scope) => root.wrapup || scope.wrapup;
+  const effectiveStepCap = (scope, baseCap) => {
+    if (baseCap <= 0) return 0;
+    const chunk = Math.max(2, Math.floor(baseCap * 0.5));
+    return baseCap + scope.budgetRenewals * chunk;
   };
 
   const recordAlert = (alert) => {
@@ -388,24 +164,24 @@ export function createTurnRunawayGuard({
   };
 
   const emitWarning = (scope, alert, instruction) => {
-    const notice = `${alert.label} ${instruction}`;
-    if (alert.stage === 'wrapup') wrapupNotice = notice;
-    else scope.notice = scope.notice ? `${scope.notice}\n\n${notice}`.slice(-1024) : notice;
+    const notice = instruction ? `${alert.label} ${instruction}` : '';
+    if (alert.stage === 'wrapup') scope.wrapupNotice = notice;
+    else if (notice) scope.notice = scope.notice ? `${scope.notice}\n\n${notice}`.slice(-1024) : notice;
     recordAlert(alert);
     onWarn?.(alert);
-    onNudge?.(alert);
+    if (notice) onNudge?.(alert);
     return alert;
   };
 
   const enterWrapup = (scope, details, description, abortCode, { loop = false, checkpointReason = '' } = {}) => {
     const isCheckpoint = Boolean(checkpointReason);
-    const checkpoint = isCheckpoint ? {
-      reason: checkpointReason,
+    const checkpoint = {
+      reason: checkpointReason || (loop ? 'doom_loop' : 'step_budget'),
       action: 'commit_incremental_and_report_blocker',
-      requiredFields: ['completed_work', 'concrete_blocker', 'next_step'],
+      requiredFields: ['completed_work', 'branch_or_files', 'concrete_blocker', 'next_step'],
       graceAttempts: WRAPUP_GRACE_ATTEMPTS,
       graceMs: WRAPUP_GRACE_MS,
-    } : undefined;
+    };
     if (isCheckpoint) checkpointsEmitted += 1;
     const instruction = isCheckpoint ? CHECKPOINT_WRAPUP_INSTRUCTION : WRAPUP_INSTRUCTION;
     const prefix = checkpointReason === 'progress_lease'
@@ -415,27 +191,52 @@ export function createTurnRunawayGuard({
         : loop
           ? '重复工具循环'
           : '运行预算上限';
-    wrapup = { ...details, abortCode, description, loop, checkpointReason, instruction };
-    wrapupDeadline = now() + WRAPUP_GRACE_MS;
+    scope.wrapup = { ...details, abortCode, description, loop, checkpointReason, instruction };
+    scope.notice = undefined;
+    scope.wrapupAttempts = 0;
+    scope.wrapupDeadline = now() + WRAPUP_GRACE_MS;
+    const subIsolationHint = scope.isSubagent ? '（仅限制该子代理，主会话不受影响）' : '';
     return emitWarning(scope, {
       ...details,
       stage: 'wrapup',
       severity: 'warning',
-      ...(checkpoint ? { checkpoint } : {}),
+      checkpoint,
       label: isCheckpoint
-        ? `${prefix}：${description}，已触发检查点收尾，请保留增量成果并回报具体阻塞点。`
-        : `${prefix}：${description}，已请求停止工具调用并输出结论。`,
+        ? `${prefix}：${description}，已触发检查点收尾，请保留增量成果并回报具体阻塞点${subIsolationHint}。`
+        : `${prefix}：${description}，已请求停止工具调用并输出检查点结论${subIsolationHint}。`,
     }, instruction);
   };
 
-  const countWrapupAttempt = (callId, key) => {
+  const countWrapupAttempt = (scope, callId, key, { fromHook = false } = {}) => {
     if (breach) return breach;
+    const target = root.wrapup ? root : scope;
+    if (!target.wrapup) return null;
     const id = callId && JSON.stringify([key, callId]);
-    if (id && graceIds.has(id)) return null;
-    if (id) remember(graceIds, id, true, WRAPUP_GRACE_ATTEMPTS + 1);
+    if (id && target.graceIds.has(id)) return null;
+    if (id) remember(target.graceIds, id, true, WRAPUP_GRACE_ATTEMPTS + 4);
     // Only renewed tool activity exhausts the grace period, not time spent writing the final answer.
-    if (++wrapupAttempts <= WRAPUP_GRACE_ATTEMPTS && now() < wrapupDeadline) return null;
-    const { abortCode, description, loop, checkpointReason, count, limit, subagentLabel } = wrapup;
+    if (++target.wrapupAttempts <= WRAPUP_GRACE_ATTEMPTS && now() < target.wrapupDeadline) return null;
+    // When PreToolUse hook is actively intercepting a subagent, contain only that subagent without aborting the main turn.
+    if (fromHook && target.isSubagent) {
+      if (!target.contained) {
+        target.contained = true;
+        containedSubagents += 1;
+        const { abortCode, description, count, limit, subagentLabel } = target.wrapup;
+        const containedAlert = {
+          code: `${abortCode}_contained`,
+          stage: 'contained',
+          severity: 'warning',
+          count,
+          limit,
+          ...(subagentLabel ? { subagentLabel } : {}),
+          label: `子代理已隔离止损：${description}，已拦截其后续工具调用并等待检查点交接，主会话继续运行。`,
+        };
+        recordAlert(containedAlert);
+        onWarn?.(containedAlert);
+      }
+      return null;
+    }
+    const { abortCode, description, loop, checkpointReason, count, limit, subagentLabel } = target.wrapup;
     const prefix = checkpointReason === 'progress_lease'
       ? '进展租约熔断'
       : checkpointReason === 'non_converging_rework'
@@ -457,12 +258,13 @@ export function createTurnRunawayGuard({
     scope.leaseCalls = 0;
     scope.zeroProgressWindows = 0;
     scope.leaseNudged = false;
+    scope.hasProgressSinceRenew = true;
     leaseRenewals += 1;
   };
 
   const closeLeaseWindow = (scope) => {
     const { progressLeaseWindow, progressLeaseMaxZeroWindows } = budgets;
-    if (wrapup || progressLeaseWindow <= 0 || progressLeaseMaxZeroWindows <= 0) return null;
+    if (activeWrapup(scope) || progressLeaseWindow <= 0 || progressLeaseMaxZeroWindows <= 0) return null;
     scope.leaseCalls = 0;
     scope.zeroProgressWindows += 1;
     maxZeroProgressWindows = Math.max(maxZeroProgressWindows, scope.zeroProgressWindows);
@@ -560,9 +362,27 @@ export function createTurnRunawayGuard({
     return null;
   };
 
-  const budgetAlert = (scope, code, count, warnLimit, capLimit, what, capExceeded, warnExceeded, warnOnce = true) => {
+  const budgetAlert = (scope, code, count, warnLimit, baseCap, what, capExceeded, warnExceeded, warnOnce = true, { allowRenewal = false } = {}) => {
     const sub = scope.label ? { subagentLabel: scope.label } : {};
-    if (capLimit > 0 && capExceeded) {
+    const capLimit = allowRenewal ? effectiveStepCap(scope, baseCap) : baseCap;
+    const isCapExceeded = allowRenewal ? (capLimit > 0 && count >= capLimit) : capExceeded;
+    if (capLimit > 0 && isCapExceeded) {
+      if (allowRenewal && scope.hasProgressSinceRenew && scope.budgetRenewals < budgetRenewalCap && !activeWrapup(scope)) {
+        const prevCap = capLimit;
+        scope.budgetRenewals += 1;
+        scope.hasProgressSinceRenew = false;
+        budgetRenewals += 1;
+        const nextCap = effectiveStepCap(scope, baseCap);
+        return emitWarning(scope, {
+          code: `${code}_budget_renewed`,
+          stage: 'renewed',
+          severity: 'info',
+          count,
+          limit: nextCap,
+          ...sub,
+          label: `进展预算续期：${what}持续产出有效进展，已自动延长上限（${prevCap} → ${nextCap}，第 ${scope.budgetRenewals}/${budgetRenewalCap} 次）。`,
+        }, '');
+      }
       return enterWrapup(scope, { code: `${code}_cap_wrapup`, count, limit: capLimit, ...sub },
         `${what}达到安全上限（${count}/${capLimit}）`, `${code}_cap`);
     }
@@ -577,7 +397,7 @@ export function createTurnRunawayGuard({
 
   const flushObservations = (scope) => {
     let alert = null;
-    while (scope.waiting[0]?.finished && !wrapup) {
+    while (scope.waiting[0]?.finished && !activeWrapup(scope)) {
       const entry = scope.waiting.shift();
       const { toolName, argsHash, outcomeHash, outcomeKind, sequence } = entry;
       scope.window.push({ toolName, argsHash, outcomeKind, outcomeHash });
@@ -597,11 +417,11 @@ export function createTurnRunawayGuard({
           alert = enterWrapup(scope, { ...details, code: `${code}_wrapup` }, description, `${code}_abort`, { loop: true });
         }
       }
-      if (!wrapup) {
+      if (!activeWrapup(scope)) {
         const convAlert = evaluateProgressAndConvergence(scope, entry);
         if (convAlert) alert = convAlert;
       }
-      if (!wrapup && scope.waiting.length === 0 && budgets.progressLeaseWindow > 0 && budgets.progressLeaseMaxZeroWindows > 0
+      if (!activeWrapup(scope) && scope.waiting.length === 0 && budgets.progressLeaseWindow > 0 && budgets.progressLeaseMaxZeroWindows > 0
         && scope.leaseCalls >= budgets.progressLeaseWindow) {
         const leaseAlert = closeLeaseWindow(scope);
         if (leaseAlert) alert = leaseAlert;
@@ -622,15 +442,15 @@ export function createTurnRunawayGuard({
       return { counted: false, alert: null };
     }
     if (callId) remember(scope.ids, callId, true, scope === root ? MAX_TRACKED_ROOT_TOOL_IDS : WINDOW_SIZE * 2);
-    if (wrapup) {
-      countWrapupAttempt(callId, key);
+    if (activeWrapup(scope)) {
+      countWrapupAttempt(scope, callId, key);
       return { counted: false, alert: null };
     }
     let startAlert = null;
     if (budgets.progressLeaseWindow > 0 && budgets.progressLeaseMaxZeroWindows > 0
       && scope.leaseCalls >= budgets.progressLeaseWindow) {
       startAlert = closeLeaseWindow(scope);
-      if (wrapup) return { counted: false, alert: startAlert };
+      if (activeWrapup(scope)) return { counted: false, alert: startAlert };
     }
     scope.leaseCalls += 1;
     scope.waiting.push({ callId, toolName, argsHash, finished: !callId, sequence: ++scope.sequence });
@@ -646,11 +466,11 @@ export function createTurnRunawayGuard({
     const { counted, alert: startAlert } = observeStart(root, '', toolName, subKey(callId), argsHash);
     if (!counted) return startAlert;
     rootToolCalls += 1;
-    if (wrapup) return startAlert;
+    if (activeWrapup(root)) return startAlert;
     const { toolCallWarn, toolCallCap } = budgets;
     const alert = budgetAlert(root, 'tool_call', rootToolCalls, toolCallWarn, toolCallCap, '本轮工具调用次数',
-      rootToolCalls >= toolCallCap, rootToolCalls >= toolCallWarn, !root.warned);
-    if (alert) root.warned = true;
+      rootToolCalls >= toolCallCap, rootToolCalls >= toolCallWarn, !root.warned, { allowRenewal: true });
+    if (alert && alert.stage === 'nudge') root.warned = true;
     return alert || startAlert;
   };
 
@@ -665,9 +485,10 @@ export function createTurnRunawayGuard({
     failureFingerprint,
     subId,
   } = {}) => {
-    if (wrapup || !subKey(callId)) return null;
+    if (breach || !subKey(callId)) return null;
     const scope = subId ? subagents.get(subKey(subId)) : root;
-    const entry = scope?.waiting.find((item) => item.callId === callId && !item.finished);
+    if (!scope || activeWrapup(scope)) return null;
+    const entry = scope.waiting.find((item) => item.callId === callId && !item.finished);
     if (!entry) return null;
     if (!entry.toolName && toolName) entry.toolName = normalizeToolName(toolName);
     if (entry.argsHash === undefined) entry.argsHash = argsHash;
@@ -683,10 +504,10 @@ export function createTurnRunawayGuard({
   };
 
   const observeProgress = ({ kind, hash, failureCount, failureFingerprint, subId } = {}) => {
-    if (breach || wrapup) return null;
+    if (breach) return null;
     const key = subKey(subId);
     const scope = key ? subagents.get(key) : root;
-    if (!scope) return null;
+    if (!scope || activeWrapup(scope)) return null;
     return evaluateProgressAndConvergence(scope, {
       toolName: '',
       argsHash: hash,
@@ -715,11 +536,11 @@ export function createTurnRunawayGuard({
     if (type === 'started') {
       if (scope.started && key) return null;
       scope.started = true;
-      if (wrapup) return null;
+      if (root.wrapup) return null;
       if (!isCritic) return null;
       criticRounds += 1;
       const { criticRoundWarn, criticRoundCap } = budgets;
-      const alert = budgetAlert(scope, 'critic_round', criticRounds, criticRoundWarn, criticRoundCap,
+      const alert = budgetAlert(root, 'critic_round', criticRounds, criticRoundWarn, criticRoundCap,
         '本轮 Critic 子代理启动次数', criticRounds > criticRoundCap, criticRounds > criticRoundWarn, !criticRoundWarned);
       if (alert) criticRoundWarned = true;
       return alert;
@@ -731,12 +552,12 @@ export function createTurnRunawayGuard({
     scope.steps = steps;
     maxSubagentSteps = Math.max(steps, maxSubagentSteps);
     if (isCritic) maxCriticSubagentSteps = Math.max(steps, maxCriticSubagentSteps);
-    if (wrapup) return startAlert;
+    if (activeWrapup(scope)) return startAlert;
     const warn = isCritic ? budgets.criticSubagentStepWarn : budgets.subagentStepWarn;
     const cap = isCritic ? budgets.criticSubagentStepCap : budgets.subagentStepCap;
     const alert = budgetAlert(scope, isCritic ? 'critic_subagent_step' : 'subagent_step', steps, warn, cap,
-      `子代理 ${scope.label} 的工具步数`, steps >= cap, steps >= warn, !scope.warned);
-    if (alert) scope.warned = true;
+      `子代理 ${scope.label} 的工具步数`, steps >= cap, steps >= warn, !scope.warned, { allowRenewal: true });
+    if (alert && alert.stage === 'nudge') scope.warned = true;
     return alert || startAlert;
   };
 
@@ -748,21 +569,36 @@ export function createTurnRunawayGuard({
     observeSubagentEvent,
     takePendingNudge(subId = '') {
       if (breach) return;
-      if (wrapup) {
-        const notice = wrapupNotice;
-        wrapupNotice = undefined;
+      const key = subKey(subId);
+      const scope = key ? subagents.get(key) : root;
+      if (root.wrapup) {
+        if (!key || !scope?.wrapupNotice) {
+          const notice = root.wrapupNotice;
+          root.wrapupNotice = undefined;
+          return notice;
+        }
+      }
+      if (!scope) return;
+      if (scope.wrapup) {
+        const notice = scope.wrapupNotice;
+        scope.wrapupNotice = undefined;
         return notice;
       }
-      const scope = subId ? subagents.get(subKey(subId)) : root;
-      if (!scope) return;
       const notice = scope.notice;
       scope.notice = undefined;
       return notice;
     },
     denyToolForWrapup(toolName, callId, subId) {
-      if (!wrapup || isTurnLifecycleToolName(toolName)) return;
-      countWrapupAttempt(subKey(callId), subKey(subId));
-      return wrapup.instruction || WRAPUP_INSTRUCTION;
+      if (isTurnLifecycleToolName(toolName)) return;
+      const key = subKey(subId);
+      if (root.wrapup) {
+        countWrapupAttempt(root, subKey(callId), key, { fromHook: true });
+        return root.wrapup.instruction || WRAPUP_INSTRUCTION;
+      }
+      const scope = key ? subagents.get(key) : null;
+      if (!scope?.wrapup) return;
+      countWrapupAttempt(scope, subKey(callId), key, { fromHook: true });
+      return scope.wrapup.instruction || WRAPUP_INSTRUCTION;
     },
     isBreached: () => Boolean(breach),
     getLatestAlert: () => latestAlert,
@@ -777,6 +613,8 @@ export function createTurnRunawayGuard({
         maxCriticSubagentSteps,
         criticRounds,
         leaseRenewals,
+        budgetRenewals,
+        containedSubagents,
         maxZeroProgressWindows,
         nonConvergingStreaks,
         checkpointsEmitted,
