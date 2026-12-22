@@ -631,8 +631,7 @@
       (node) => [node.dataset.timelineKey, node]));
     let cursor = timeline.firstElementChild;
     const items = Array.isArray(options.partsOverride) ? options.partsOverride : parts(stream, options);
-    const toolGroupCount = items.filter((item) => item.type === 'tool_group').length;
-    const groupOptions = toolGroupCount > 1 ? { ...options, segmented: true } : options;
+    const totalMainCalls = Math.max(stream?.totalCount || 0, (stream?.tools || []).length);
     for (const part of items) {
       let node = nodes.get(part.key);
       if (!node && part.type === 'tool_group' && part.active && Array.isArray(options.partsOverride)) {
@@ -656,7 +655,10 @@
       cursor = node.nextElementSibling;
       nodes.delete(part.key);
       if (part.type === 'text') updateText(node, part, options);
-      else updateGroup(node, part, groupOptions);
+      else {
+        const segmented = part.from > 0 || (totalMainCalls > 0 && part.total < totalMainCalls);
+        updateGroup(node, part, segmented ? { ...options, segmented: true } : options);
+      }
     }
     for (const node of nodes.values()) {
       if (node.dataset.timelinePart === 'tool_group' || Array.isArray(options.partsOverride)) node.remove();
