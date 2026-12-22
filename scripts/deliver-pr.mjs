@@ -118,6 +118,10 @@ export function runDeliverPr(options = {}, deps = {}) {
   const ackL3 = Boolean(options.ackL3);
   const exec = deps.runCmd || runCmd;
   const git = deps.git || resolveGitExecutable();
+  const baseEnv = deps.env || process.env;
+  const childEnv = git !== 'git'
+    ? { ...baseEnv, PATH: `${path.dirname(git)}${path.delimiter}${baseEnv.PATH || ''}` }
+    : baseEnv;
 
   const branchRes = exec(git, ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, capture: true });
   if (branchRes.status !== 0) {
@@ -158,12 +162,12 @@ export function runDeliverPr(options = {}, deps = {}) {
   const verifyArgs = plan.browserAuto
     ? ['scripts/verify-fast.mjs', '--browser=auto']
     : ['scripts/verify-fast.mjs'];
-  const verifyRes = exec(process.execPath, verifyArgs, { cwd });
+  const verifyRes = exec(process.execPath, verifyArgs, { cwd, env: childEnv });
   if (verifyRes.status !== 0) {
     return { ok: false, stage: 'verify-fast', error: `verify:fast failed (exit ${verifyRes.status}).` };
   }
 
-  const riskRes = exec(process.execPath, ['scripts/agent-risk-tier.mjs', '--base', base, '--json'], { cwd, capture: true });
+  const riskRes = exec(process.execPath, ['scripts/agent-risk-tier.mjs', '--base', base, '--json'], { cwd, capture: true, env: childEnv });
   if (riskRes.status !== 0) {
     return { ok: false, stage: 'risk-tier', error: riskRes.stderr.trim() || 'agent-risk-tier classifier failed.' };
   }
@@ -174,14 +178,24 @@ export function runDeliverPr(options = {}, deps = {}) {
     return { ok: false, stage: 'risk-tier-parse', error: `Invalid risk-tier JSON: ${err.message}` };
   }
 
-  const tier = String(risk?.tier || risk?.risk_tier || '').toUpperCase();
-  if (tier === 'L3' && !ackL3) {
+  const tier = String(risk?.tier || '').toUpperCase();
+  const requiresHumanApproval = risk?.requiresHumanApproval === true;
+  if (tier !== 'L1' && tier !== 'L2' && tier !== 'L3') {
+    return {
+      ok: false,
+      stage: 'risk-tier-unknown',
+      tier: tier || 'UNKNOWN',
+      risk,
+      error: `Classifier returned unrecognized risk tier "${tier || '(empty)'}". Failing closed.`,
+    };
+  }
+  if ((tier === 'L3' || requiresHumanApproval) && !(tier === 'L3' && ackL3)) {
     return {
       ok: false,
       stage: 'l3-gate',
       tier,
       risk,
-      error: 'Change classified as L3 (requires explicit owner approval). Re-run with --ack-l3 only after human confirmation.',
+      error: 'Change requires explicit owner approval (L3 / requiresHumanApproval). Re-run with --ack-l3 only after human confirmation.',
     };
   }
 

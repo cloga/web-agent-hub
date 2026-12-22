@@ -2167,8 +2167,9 @@ export function createCopilotRunner({
     const nativeCompactionRatio = 0.81;
     const { interactiveWrap, runawayGuard } = ctx;
     const toolGuardConfig = resolveToolGuardConfig();
-    const hasPostToolHooks = Boolean(runawayGuard || interactiveWrap || superMasterMain || toolGuardConfig.redactOutput || toolGuardConfig.maxOutputChars > 0);
-    const hasPreToolHook = hasPostToolHooks || toolGuardConfig.inputGuard || readonly || isNoTools || Boolean(ctx.restartReplayEligible);
+    const hasToolOutputGuard = Boolean(toolGuardConfig.redactOutput || toolGuardConfig.maxOutputChars > 0);
+    const hasPostToolHooks = Boolean(runawayGuard || interactiveWrap || superMasterMain);
+    const hasPreToolHook = hasPostToolHooks || readonly || isNoTools || Boolean(ctx.restartReplayEligible);
     const hasUserInputHandler = !isAsk && !isNoTools && !ctx.automatedTurn && typeof ctx.onQuestion === 'function';
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
       copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
@@ -2699,24 +2700,16 @@ export function createCopilotRunner({
           ...(builtinGitHubRead ? { githubMcpToolConfig: { additionalTools: [...GITHUB_MCP_READ_TOOLS] } } : {}),
           ...(isNoTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
           ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
-          ...(hasPreToolHook ? {
+          ...(hasPreToolHook || hasToolOutputGuard || toolGuardConfig.inputGuard ? {
             hooks: {
-              onPreToolUse: turnRef
-                ? (args) => {
-                  if (!turnRef.current) {
-                    return { permissionDecision: 'deny', permissionDecisionReason: 'Copilot turn is no longer active.' };
-                  }
-                  return turnRef.current.onPreToolUse(args);
-                }
-                : turnBindings.onPreToolUse,
-              ...(hasPostToolHooks ? {
-                onPostToolUse: turnRef ? (args) => turnRef.current?.onPostToolUse?.(args) : turnBindings.onPostToolUse,
-                // The SDK failure hook's text may come from tool output, not the transport.
-                onPostToolUseFailure: turnRef ? (args) => turnRef.current?.onPostToolUseFailure?.(args) : turnBindings.onPostToolUseFailure,
+              ...(hasPreToolHook || toolGuardConfig.inputGuard ? {
+                onPreToolUse: turnRef
+                  ? (args) => (turnRef.current ? turnRef.current.onPreToolUse(args) : { permissionDecision: 'deny', permissionDecisionReason: 'Copilot turn is no longer active.' })
+                  : turnBindings.onPreToolUse,
               } : {}),
-              ...(superMasterMain ? {
-                onUserPromptSubmitted: () => turnRef.current?.onUserPromptSubmitted?.(),
-              } : {}),
+              ...(hasPostToolHooks || hasToolOutputGuard ? { onPostToolUse: turnRef ? (args) => turnRef.current?.onPostToolUse?.(args) : turnBindings.onPostToolUse } : {}),
+              ...(hasPostToolHooks ? { onPostToolUseFailure: turnRef ? (args) => turnRef.current?.onPostToolUseFailure?.(args) : turnBindings.onPostToolUseFailure } : {}),
+              ...(superMasterMain ? { onUserPromptSubmitted: () => turnRef.current?.onUserPromptSubmitted?.() } : {}),
             },
           } : {}),
           ...(sdkTools.length > 0 ? { tools: sdkTools } : {}),

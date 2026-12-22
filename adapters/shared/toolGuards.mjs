@@ -1,8 +1,7 @@
 // Shared in-memory PreToolUse / PostToolUse guards (<5ms, zero external deps).
 // - PostToolUse: secret redaction + head/tail truncation for oversized tool output.
 // - PreToolUse: conservative anti-pager rewrite for shell `git` read commands.
-// Both adapters (copilot-worker + dsh-plugin) share this module; see each runner
-// for runtime-specific hook seams.
+// Shared host adapters import this module; see each runner for runtime-specific hook seams.
 
 export const DEFAULT_TOOL_OUTPUT_MAX_CHARS = 64_000;
 const MIN_POSITIVE_OUTPUT_MAX_CHARS = 4_000;

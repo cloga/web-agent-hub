@@ -68,4 +68,23 @@ test('deliver-pr: enforces L3 stop-gate unless --ack-l3 is passed, and supports 
   assert.equal(l3Acked.ok, true);
   assert.equal(l3Acked.tier, 'L3');
   assert.equal(l3Acked.pushed, true);
+
+  const unknownBlocked = runDeliverPr({ skipRebase: true, ackL3: true }, { git: 'git', runCmd: makeRunner('') });
+  assert.equal(unknownBlocked.ok, false);
+  assert.equal(unknownBlocked.stage, 'risk-tier-unknown');
+
+  const seenEnvs = [];
+  const withCustomGit = runDeliverPr({ skipRebase: true }, {
+    git: '/opt/custom-git/bin/git',
+    env: { PATH: '/usr/bin' },
+    runCmd: (cmd, args, opts) => {
+      if (args[0] === 'scripts/verify-fast.mjs' || args[0] === 'scripts/agent-risk-tier.mjs') {
+        seenEnvs.push(opts?.env?.PATH || '');
+      }
+      return makeRunner('L2')(cmd, args);
+    },
+  });
+  assert.equal(withCustomGit.ok, true);
+  assert.equal(seenEnvs.length, 2);
+  assert.ok(seenEnvs.every((p) => p.startsWith('/opt/custom-git/bin')));
 });
