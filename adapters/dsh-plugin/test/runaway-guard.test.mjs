@@ -147,3 +147,65 @@ test('DSH bridge: emits soft-brake checkpoint on non-converging rework and compl
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('DSH bridge: auto-renews root tool budget when objective progress occurs', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-runaway-dsh-renew-'));
+  try {
+    const published = [];
+    const persisted = [];
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example.test',
+      hostId: 'host-dsh',
+      hostToken: 'secret-token',
+      adapterType: 'dsh',
+      workspacesBaseRoot: tmpDir,
+      runawayBudgets: {
+        toolCallWarn: 0,
+        toolCallCap: 4,
+        progressLeaseWindow: 0,
+        convergenceWindowLimit: 0,
+      },
+      fetchImpl: async (url, init) => {
+        if (String(url).includes('/messages')) persisted.push(JSON.parse(init.body));
+        return { ok: true, status: 201, text: async () => JSON.stringify({ message: { messageId: 'm-dsh-renew' } }) };
+      },
+      runner: {
+        async runTurn({ onTool, runawayGuard }) {
+          for (let i = 1; i <= 5; i += 1) {
+            const id = `edit-${i}`;
+            const toolName = i === 2 ? 'edit' : 'view';
+            const argsHash = fingerprintRunawayArgs({ path: `src/file-${i}.mjs` });
+            onTool(`Tool ${i}`, { id, phase: 'start', name: toolName, runaway: { argsHash } });
+            onTool(`Done ${i}`, {
+              id,
+              phase: 'finish',
+              name: toolName,
+              success: true,
+              runaway: fingerprintRunawayOutcome(true, `ok-${i}`, undefined, { toolName }),
+            });
+          }
+          assert.equal(runawayGuard.denyToolForWrapup('view', 'probe'), undefined);
+          return { text: 'Completed within renewed budget.', externalSessionId: 'dsh-ext-100' };
+        },
+      },
+    });
+    bridge.publishToSession = (sessionId, type, turnId, payload) => {
+      published.push({ sessionId, type, turnId, payload });
+    };
+
+    await bridge._runTurn({
+      sessionId: 's-dsh-renew',
+      turnId: 't-dsh-renew',
+      payload: { prompt: 'Implement feature', reportFailureToHub: true, executionMode: 'readonly' },
+    });
+
+    assert.ok(published.some((e) => e.payload?.runawayAlert?.code === 'tool_call_budget_renewed'));
+    assert.equal(persisted.length, 1);
+    assert.equal(persisted[0].status, 'completed');
+    assert.equal(persisted[0].turnTelemetry?.runaway?.breach, null);
+    assert.equal(persisted[0].turnTelemetry?.runaway?.stats?.budgetRenewals, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
