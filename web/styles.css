@@ -4209,7 +4209,7 @@ body.is-resizing-sidebar {
   min-width: 0;
   margin: 0 auto;
 }
-.msg-row:not(.streaming):not(.has-open-menu) { content-visibility: auto; contain-intrinsic-size: auto 120px; }
+.msg-row:not(.streaming):not(.has-open-menu) { contain: layout style; }
 
 .msg-row.user {
   align-items: flex-end;

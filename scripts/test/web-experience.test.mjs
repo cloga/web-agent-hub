@@ -1056,7 +1056,7 @@ test('PWA background transition pauses live turn timer/animations, virtualizes h
 
   assert.equal(manifest.background_color, '#141517');
   assert.equal(manifest.theme_color, '#141517');
-  assert.match(css, /\.msg-row:not\(\.streaming\):not\(\.has-open-menu\)\s*\{[^}]*content-visibility:\s*auto/s);
+  assert.match(css, /\.msg-row:not\(\.streaming\):not\(\.has-open-menu\)\s*\{[^}]*contain:\s*layout style/s);
   assert.match(css, /html\.page-hidden\s+\*[\s\S]*?animation-play-state:\s*paused\s*!important/);
 
   assert.match(app, /tech:\s*'#141517'/);
