@@ -219,3 +219,138 @@ test('persisted legacy executionTrace sits alongside turns without any trace dat
   assert.equal(ordered.at(-1), plain);
   assert.equal(ordered.length, 3);
 });
+
+test('mid-turn steer splits pre-steer prose and tool groups before the steer and post-steer after', () => {
+  const { segments, splitCompletedTimelines, placeLiveSteerSegments } = scope.window.LiveStreamTimeline;
+  let stream = { turnId: 'root', text: '', tools: [], steeredTurnIds: [] };
+  const delta = (textEpoch, text, extra) => {
+    stream = { ...stream, ...scope.mergeStreamTextWithProgress(stream, { textEpoch, delta: text, ...extra }) };
+  };
+  const tool = (ordinal, label) => {
+    stream = { ...stream, ...scope.appendExecutionStep(stream, label, {
+      traceRevision: ordinal, totalCount: ordinal, step: { ordinal, revision: ordinal, label, status: 'success' },
+    }) };
+  };
+  const steer = (steeredTurnId) => {
+    stream = { ...stream, steeredTurnIds: [...stream.steeredTurnIds, steeredTurnId],
+      ...scope.appendExecutionStep(stream, '⚡ 已插队注入新指令，正在转向当前任务…', { steeredTurnId, steerRevision: stream.steeredTurnIds.length + 1 }) };
+  };
+  delta(0, 'Initial plan');
+  tool(1, 'Inspect job');
+  tool(2, 'Check UI');
+  delta(1, 'Found two issues');
+  delta(2, '', { archivedText: 'Found two issues' });
+  tool(3, 'Query tenant');
+  steer('steer-1');
+  delta(2, 'Searching Teams now');
+  tool(4, 'Search Teams');
+  delta(3, 'Found sample TSV');
+
+  const summarize = (list) => Array.from(list, (part) => part.type === 'text' ? part.text : [part.active, part.total]);
+  const split = segments(stream, [{ turnId: 'steer-1', at: 0 }]);
+  assert.equal(split.before.length, 1);
+  assert.equal(split.before[0].turnId, 'steer-1');
+  assert.deepEqual(summarize(split.before[0].parts), ['Initial plan', [false, 2], 'Found two issues', [false, 1]]);
+  assert.deepEqual(summarize(split.tail), ['Searching Teams now', [false, 1], 'Found sample TSV']);
+
+  // Live placement puts pre-steer segment immediately before the steered user message.
+  const u1 = { role: 'user', messageId: 'm1', turnId: 'root', content: 'Run FSR job' };
+  const u2 = { role: 'user', messageId: 'm2', turnId: 'steer-1', content: 'Search Xin Teams' };
+  const before = new Map();
+  const covered = new Set();
+  const prompts = new Map([[u1.turnId, u1], [u2.turnId, u2]]);
+  const placed = placeLiveSteerSegments(stream, [u1, u2], prompts, before, covered, {
+    getMessageTimestampMs: () => 0, coveredAssistantProgress: () => [],
+  });
+  assert.equal(placed.length, 1);
+  assert.equal(before.get(u2)?.[0]?._steerSegmentAnchor?.beforeTurnId, 'steer-1');
+
+  // Completed trace keeps pre-steer segment before u2 and trims final reply to post-steer tail.
+  const finalMsg = { role: 'assistant', messageId: 'm3', turnId: 'root', content: 'Found sample TSV', steeredTurnIds: ['steer-1'] };
+  const done = splitCompletedTimelines([u1, u2, finalMsg], new Map([[finalMsg, stream]]), () => 0);
+  assert.deepEqual(Array.from(done.orderedMessages, (item) => item._steerSegmentAnchor?.beforeTurnId || item.messageId),
+    ['m1', 'steer-1', 'm2', 'm3']);
+  assert.deepEqual(summarize(done.overrides.get(finalMsg)), ['Searching Teams now', [false, 1], 'Found sample TSV']);
+});
+
+test('multiple steers, early empty steer, combineTraces, and timestamp fallback all split cleanly', () => {
+  const { segments, recordSteerPoint } = scope.window.LiveStreamTimeline;
+  const summarize = (list) => Array.from(list, (part) => part.type === 'text' ? part.text : part.total);
+
+  // Early steer before any output emits no empty pre-steer segment.
+  let early = { turnId: 't0', text: '', tools: [] };
+  early = { ...early, ...recordSteerPoint(early, 's0', 0, { authoritative: true }), text: 'After early steer' };
+  const earlySplit = segments(early, [{ turnId: 's0', at: 0 }]);
+  assert.equal(earlySplit.before.length, 0);
+  assert.deepEqual(summarize(earlySplit.tail), ['After early steer']);
+
+  // Multiple steers in one turn split into 3 chronological segments.
+  const multi = {
+    turnId: 't1', totalCount: 3, textEpoch: 2, text: 'Third', textAfter: 3,
+    textParts: [{ textEpoch: 0, text: 'First', after: 0 }, { textEpoch: 1, text: 'Second', after: 1 }],
+    tools: [1, 2, 3].map((ordinal) => ({ ordinal, revision: ordinal, label: `Tool ${ordinal}`, status: 'success' })),
+    steerPoints: [
+      { turnId: 's1', after: 1, afterEpoch: 0, authoritative: true },
+      { turnId: 's2', after: 2, afterEpoch: 1, authoritative: true },
+    ],
+  };
+  const multiSplit = segments(multi, [{ turnId: 's1' }, { turnId: 's2' }]);
+  assert.deepEqual(Array.from(multiSplit.before, (seg) => [seg.turnId, summarize(seg.parts)]), [
+    ['s1', ['First', 1]],
+    ['s2', ['Second', 1]],
+  ]);
+  assert.deepEqual(summarize(multiSplit.tail), [1, 'Third']);
+
+  // combineTraces preserves and offsets steerPoints.
+  const combined = scope.combineExecutionTraces([
+    { turnId: 'frag', totalCount: 2, tools: [{ ordinal: 1, label: 'A' }, { ordinal: 2, label: 'B' }] },
+    multi,
+  ], 't1');
+  assert.deepEqual(Array.from(combined.steerPoints, (pt) => [pt.turnId, pt.after]), [['s1', 3], ['s2', 4]]);
+
+  // Timestamp fallback splits tools when steerPoints were not observed live (e.g. reconnect).
+  const reconnect = {
+    turnId: 't2', totalCount: 2, text: 'Done', textAfter: 2,
+    tools: [
+      { ordinal: 1, label: 'Before', at: 1000, status: 'success' },
+      { ordinal: 2, label: 'After', at: 3000, status: 'success' },
+    ],
+  };
+  const fallbackSplit = segments(reconnect, [{ turnId: 's-late', at: 2000 }]);
+  assert.equal(fallbackSplit.before.length, 1);
+  assert.deepEqual(summarize(fallbackSplit.before[0].parts), [1]);
+  assert.deepEqual(summarize(fallbackSplit.tail), [1, 'Done']);
+
+  // Completed split never moves finalKey into pre-steer segment even when textEpoch did not bump.
+  const sameEpoch = {
+    turnId: 't3', totalCount: 1, textEpoch: 0, text: 'Pre-steer draft', textAfter: 0,
+    tools: [{ ordinal: 1, label: 'Work', status: 'success' }],
+    steeredTurnIds: ['s3'],
+    steerPoints: [{ turnId: 's3', after: 1, afterEpoch: 0, authoritative: true }],
+  };
+  const u1 = { role: 'user', messageId: 'm1', turnId: 't3', content: 'Start' };
+  const u2 = { role: 'user', messageId: 'm2', turnId: 's3', content: 'Steer' };
+  const finalMsg = { role: 'assistant', messageId: 'm3', turnId: 't3', content: 'Final post-steer answer', steeredTurnIds: ['s3'] };
+  const doneSame = scope.window.LiveStreamTimeline.splitCompletedTimelines([u1, u2, finalMsg], new Map([[finalMsg, sameEpoch]]), () => 0);
+  assert.deepEqual(summarize(doneSame.overrides.get(finalMsg)), ['Final post-steer answer']);
+
+  // steerSplitKey detects running->success transition and provisional->authoritative upgrade.
+  const { steerSplitKey } = scope.window.LiveStreamTimeline;
+  const prompts = [{ turnId: 's4', at: 0 }];
+  const runningStream = {
+    turnId: 't4', totalCount: 2,
+    tools: [{ ordinal: 1, label: 'A', status: 'success' }, { ordinal: 2, label: 'B', status: 'running' }],
+    steerPoints: [{ turnId: 's4', after: 2, authoritative: false }],
+  };
+  const finishedStream = {
+    ...runningStream,
+    tools: [{ ordinal: 1, label: 'A', status: 'success' }, { ordinal: 2, label: 'B', status: 'success' }],
+  };
+  const authStream = {
+    ...finishedStream,
+    steerPoints: [{ turnId: 's4', after: 2, authoritative: true }],
+  };
+  assert.notEqual(steerSplitKey(runningStream, prompts), steerSplitKey(finishedStream, prompts));
+  assert.notEqual(steerSplitKey(finishedStream, prompts), steerSplitKey(authStream, prompts));
+});
+
