@@ -1050,3 +1050,25 @@ test('Copilot Fleet composer toggle defaults OFF per session, disables in readon
   assert.equal(fleet.isEnabled(null), false);
 });
 
+test('PWA background transition pauses live turn timer/animations, virtualizes historical rows, and aligns dark manifest colors', () => {
+  const css = fs.readFileSync(new URL('../../web/styles.css', import.meta.url), 'utf8');
+  const manifest = JSON.parse(fs.readFileSync(new URL('../../web/manifest.webmanifest', import.meta.url), 'utf8'));
+
+  assert.equal(manifest.background_color, '#141517');
+  assert.equal(manifest.theme_color, '#141517');
+  assert.match(app, /row\.dataset\.liveSingleStream\s*=\s*'1'/);
+  assert.match(app, /row\.dataset\.liveRoomStreamTurnId\s*=/);
+  assert.match(css, /\.msg-row:not\(\[data-live-single-stream\]\):not\(\[data-live-room-stream-turn-id\]\):not\(\.has-open-menu\)\s*\{[^}]*contain:\s*layout style/s);
+  assert.match(css, /html\.page-hidden\s+\*[\s\S]*?animation-play-state:\s*paused\s*!important/);
+
+  assert.match(app, /tech:\s*'#141517'/);
+  assert.match(app, /function ensureLiveTurnTimerTicker\(\)\s*\{\s*if \(document\.visibilityState === 'hidden'\) return;/);
+
+  const visStart = app.indexOf("document.addEventListener('visibilitychange', () => {");
+  assert.ok(visStart > 0);
+  const visBlock = app.slice(visStart, visStart + 650);
+  assert.match(visBlock, /document\.documentElement\.classList\.toggle\('page-hidden',\s*hidden\)/);
+  assert.match(visBlock, /clearInterval\(liveTurnTimerInterval\)/);
+  assert.match(visBlock, /ensureLiveTurnTimerTicker\(\)/);
+});
+

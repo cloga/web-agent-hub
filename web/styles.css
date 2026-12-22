@@ -435,9 +435,8 @@ html, body {
   -webkit-tap-highlight-color: transparent;
 }
 
-.hidden {
-  display: none !important;
-}
+.hidden { display: none !important; }
+html.page-hidden *, html.page-hidden *::before, html.page-hidden *::after { animation-play-state: paused !important; }
 
 /* Boot splash (prevents blank white screen during script load or API cold start) */
 @media (prefers-color-scheme: dark) {
@@ -4210,6 +4209,7 @@ body.is-resizing-sidebar {
   min-width: 0;
   margin: 0 auto;
 }
+.msg-row:not([data-live-single-stream]):not([data-live-room-stream-turn-id]):not(.has-open-menu) { contain: layout style; }
 
 .msg-row.user {
   align-items: flex-end;
