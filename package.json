@@ -4,12 +4,13 @@
   "private": true,
   "description": "Mobile-first Web Agent Hub for remotely controlling local Copilot & DSH agents over Azure SWA + Web PubSub + Storage",
   "scripts": {
-    "test:api": "node --test api/test/*.test.js",
+    "test:api": "node --test --test-timeout=60000 api/test/*.test.js",
     "test:dsh": "pnpm --dir adapters/dsh-plugin test",
     "test:copilot": "node --test adapters/copilot-worker/test/*.test.mjs",
     "test:web": "node scripts/verify-web-mobile.mjs",
     "test:ci": "node scripts/verify-ci-local.mjs",
     "verify:fast": "node scripts/verify-fast.mjs",
+    "gc:worktrees": "node scripts/gc-worktrees.mjs",
     "build:dsh": "pnpm --dir adapters/dsh-plugin build",
     "test": "npm run test:api && npm run test:dsh && npm run test:copilot && npm run test:web"
   }

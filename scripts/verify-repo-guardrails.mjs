@@ -541,11 +541,47 @@ export function verifySourceFileLineRatchet(repoRoot = ROOT) {
   return { checked, maxDefault, grandfathered: Object.keys(ratchet).length };
 }
 
+export function verifyScheduledPatrolGuards(repoRoot = ROOT) {
+  const functionsDir = path.join(repoRoot, 'api', 'src', 'functions');
+  if (!fs.existsSync(functionsDir)) return { timersChecked: 0, filesChecked: 0 };
+  const violations = [];
+  let timersChecked = 0;
+  let filesChecked = 0;
+  for (const ent of fs.readdirSync(functionsDir, { withFileTypes: true })) {
+    if (!ent.isFile() || !ent.name.endsWith('.js')) continue;
+    filesChecked += 1;
+    const rel = `api/src/functions/${ent.name}`;
+    const source = fs.readFileSync(path.join(functionsDir, ent.name), 'utf8');
+    const timerMatches = [...source.matchAll(/\bapp\.timer\s*\(\s*(['"`])([^'"`]+)\1/g)];
+    for (const match of timerMatches) {
+      timersChecked += 1;
+      const timerName = match[2];
+      const windowSlice = source.slice(match.index, match.index + 600);
+      if (!/\bisScheduledPatrolsEnabled\s*\(/.test(windowSlice)) {
+        violations.push(`${rel}: timer "${timerName}" must gate background patrol work with isScheduledPatrolsEnabled()`);
+      }
+    }
+    if (ent.name === 'hosts.js' && /\bstartHeartbeatPatrol\s*\(/.test(source)) {
+      const sweepIdx = source.indexOf('async function runHeartbeatOrchestrationSweeps');
+      const sweepSlice = sweepIdx >= 0 ? source.slice(sweepIdx, sweepIdx + 2500) : '';
+      if (!/\bisScheduledPatrolsEnabled\s*\(/.test(sweepSlice)) {
+        violations.push(`${rel}: runHeartbeatOrchestrationSweeps must gate heartbeat patrols with isScheduledPatrolsEnabled()`);
+      }
+    }
+  }
+  if (violations.length > 0) {
+    throw new Error(`Scheduled patrol guardrail failed (background patrols must be opt-in only):\n  - ${violations.join('\n  - ')}`);
+  }
+  return { timersChecked, filesChecked };
+}
+
 export async function verifyRepoGuardrails({ repoRoot = ROOT, baseRef, expectedRoot, log = console.log } = {}) {
   const publicRoot = verifyPublicRootCommit({ repoRoot, expectedRoot });
   log(`[verify-repo-guardrails] OK: public root commit ${publicRoot.mode === 'verified' ? publicRoot.expectedRoot : `not verified (${publicRoot.mode}: ${publicRoot.reason})`}.`);
   verifyHumanApprovalPolicy(repoRoot);
   log('[verify-repo-guardrails] OK: Opt-In approval policy and self-protected files.');
+  const patrols = verifyScheduledPatrolGuards(repoRoot);
+  log(`[verify-repo-guardrails] OK: scheduled patrol opt-in guard (${patrols.timersChecked} timers across ${patrols.filesChecked} function files).`);
   const ratchet = verifySourceFileLineRatchet(repoRoot);
   log(`[verify-repo-guardrails] OK: source file line ratchet (${ratchet.checked} files checked; default cap ${ratchet.maxDefault}, ${ratchet.grandfathered} grandfathered).`);
   const frames = verifyServerFrameDelivery(repoRoot);
