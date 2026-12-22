@@ -90,35 +90,68 @@ test('ordinary sidebar session reads ignore stale responses, hydrate favorites, 
   await assert.rejects(beforeSwitch, /账号已切换/);
 });
 
-test('startNewSessionFromFavorite launches a fresh session in the same host and workspace', async () => {
+test('startNewSessionFromFavorite launches a fresh session in the same host and workspace and favorites it by default', async () => {
   const favoritesSrc = fs.readFileSync(new URL('../../web/favorites.js', import.meta.url), 'utf8');
-  const state = { member: { memberId: 'owner' }, selectedHostId: '' };
+  const state = { member: { memberId: 'owner' }, selectedHostId: '', activeSessionId: '' };
   const created = [];
+  const favoriteEdits = [];
   let sidebarClosed = 0;
   let rendered = 0;
+  let nextSessionNum = 0;
+  let failFavoriteEdit = null;
   const win = {};
   const context = vm.createContext({ window: win, localStorage: { getItem: () => null, setItem: () => {} }, navigator: { onLine: true } });
   vm.runInContext(favoritesSrc, context, { filename: 'web/favorites.js' });
   let failNext = false;
   let releasePending = null;
+  let items = [];
+  let revision = 1;
   const ctrl = win.HubFavorites.createFavoritesController({
     state, els: {}, embedMode: false, nav: (k) => k,
+    api: async (url, opts) => {
+      const body = JSON.parse(opts.body);
+      favoriteEdits.push({ url, body });
+      if (failFavoriteEdit) {
+        const err = failFavoriteEdit;
+        failFavoriteEdit = null;
+        throw err;
+      }
+      revision += 1;
+      const [sessionId] = JSON.parse(body.key);
+      items = [...items, { key: body.key, sessionId, hostId: 'h1', title: '新对话', online: true }];
+      return { favorites: { memberId: 'owner', revision, items } };
+    },
     createNewSession: async (opts) => {
       if (releasePending) await new Promise((resolve) => { releasePending = resolve; });
       if (failNext) throw new Error('boom');
+      nextSessionNum += 1;
+      const session = { sessionId: `s_${nextSessionNum}`, hostId: opts.hostId };
+      state.activeSessionId = session.sessionId;
       created.push({ ...opts });
+      return session;
     },
     toggleSidebar: (open) => { if (open === false) sidebarClosed += 1; },
     renderSessions: () => { rendered += 1; },
+    refreshSessionsStatus: async () => {},
   });
-  ctrl.currentFavorites().snapshot = { memberId: 'owner', revision: 1, items: [] };
+  ctrl.currentFavorites().snapshot = { memberId: 'owner', revision, items };
   await ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'web-agent-hub', online: true });
   assert.equal(state.selectedHostId, 'h1');
   assert.deepEqual(created, [{ hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'web-agent-hub' }]);
+  assert.equal(favoriteEdits.length, 1);
+  assert.equal(favoriteEdits[0].url, '/api/session-favorites');
+  assert.deepEqual(favoriteEdits[0].body, {
+    key: JSON.stringify(['s_1']), action: 'add', memberId: 'owner', revision: 1,
+  });
+  assert.equal(ctrl.currentFavorites().selectedKey, JSON.stringify(['s_1']));
+  assert.equal(ctrl.currentFavorites().expanded, false);
   assert.equal(sidebarClosed, 1);
 
   await ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: '__ungrouped__', workspaceTitle: '未分组会话', online: true });
   assert.deepEqual(created[1], { hostId: 'h1', workspaceId: '', workspaceTitle: '' });
+  assert.deepEqual(favoriteEdits[1].body, {
+    key: JSON.stringify(['s_2']), action: 'add', memberId: 'owner', revision: 2,
+  });
   assert.equal(sidebarClosed, 2);
 
   releasePending = () => {};
@@ -129,13 +162,35 @@ test('startNewSessionFromFavorite launches a fresh session in the same host and 
   resolveFirst();
   await Promise.all([first, duplicate]);
   assert.equal(created.length, 3);
+  assert.equal(favoriteEdits.length, 3);
   assert.equal(sidebarClosed, 3);
 
   await ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'web-agent-hub', online: false });
   assert.equal(created.length, 3);
 
+  // Expanding when adding a 9th favorite so the newly created session is immediately visible
+  items = Array.from({ length: 8 }, (_, idx) => ({
+    key: JSON.stringify([`existing_${idx}`]), sessionId: `existing_${idx}`, hostId: 'h1', title: `Fav ${idx}`, online: true,
+  }));
+  revision = 10;
+  ctrl.currentFavorites().snapshot = { memberId: 'owner', revision, items };
+  ctrl.currentFavorites().expanded = false;
+  await ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'web-agent-hub', online: true });
+  assert.equal(ctrl.currentFavorites().expanded, true);
+  assert.equal(ctrl.currentFavorites().selectedKey, JSON.stringify(['s_4']));
+
+  // Favorite save failure preserves the created session and surfaces the favorite error without claiming chat creation failed
+  failFavoriteEdit = Object.assign(new Error('limit'), { code: 'FAVORITES_LIMIT_UNAVAILABLE' });
+  await ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'web-agent-hub', online: true });
+  assert.equal(created.length, 5);
+  assert.equal(ctrl.currentFavorites().error, 'favoriteLimit');
+  assert.equal(ctrl.currentFavorites().canClearUnavailable, true);
+  assert.equal(sidebarClosed, 5);
+
   failNext = true;
+  const editsBeforeCreateFailure = favoriteEdits.length;
   await ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: '', workspaceTitle: '', online: true });
+  assert.equal(favoriteEdits.length, editsBeforeCreateFailure);
   assert.equal(ctrl.currentFavorites().error, 'favoriteNewChatError');
   assert.ok(rendered >= 2);
 });
