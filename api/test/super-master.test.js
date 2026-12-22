@@ -1353,7 +1353,17 @@ test('active lead triage directory exposes only budgeted ACL-visible routing and
   assert.equal((await handleSuperMasterDirectory(req)).jsonBody.code, 'LEAD_TRIAGE_SCOPE_DENIED');
 });
 
+function enableScheduledPatrolsForTest(t) {
+  const prev = process.env.HUB_ENABLE_SCHEDULED_PATROLS;
+  process.env.HUB_ENABLE_SCHEDULED_PATROLS = '1';
+  t.after(() => {
+    if (prev === undefined) delete process.env.HUB_ENABLE_SCHEDULED_PATROLS;
+    else process.env.HUB_ENABLE_SCHEDULED_PATROLS = prev;
+  });
+}
+
 test('due cadence gets the heartbeat budget before a competing room sweep, which runs on the next heartbeat', async (t) => {
+  enableScheduledPatrolsForTest(t);
   const { store } = await createAskFixture(t, ['worker']);
   const sessions = require('../src/functions/sessions');
   const calls = [];
@@ -1375,6 +1385,7 @@ test('due cadence gets the heartbeat budget before a competing room sweep, which
 });
 
 test('heartbeat returns immediately without awaiting stalled secondary orchestration sweeps', async (t) => {
+  enableScheduledPatrolsForTest(t);
   const { store } = await createAskFixture(t, ['worker']);
   const sessions = require('../src/functions/sessions');
   const patrol = require('../src/lib/prGovernancePatrol');
@@ -1413,6 +1424,7 @@ test('heartbeat returns immediately without awaiting stalled secondary orchestra
 });
 
 test('cadence failure is explicit but cannot block authenticated heartbeat and pending-turn discovery', async (t) => {
+  enableScheduledPatrolsForTest(t);
   const { store } = await createAskFixture(t, ['worker']);
   const diagnostics = [];
   t.mock.method(console, 'error', (...args) => diagnostics.push(args));
@@ -2024,6 +2036,12 @@ test('directory reconciles only queued_blocked orders with durable closure evide
 
 test('heartbeat throttles super-master cadence per host and isolates recoverHostQueues failures', async (t) => {
   await createAskFixture(t, ['worker']);
+  const prevScheduled = process.env.HUB_ENABLE_SCHEDULED_PATROLS;
+  process.env.HUB_ENABLE_SCHEDULED_PATROLS = '1';
+  t.after(() => {
+    if (prevScheduled === undefined) delete process.env.HUB_ENABLE_SCHEDULED_PATROLS;
+    else process.env.HUB_ENABLE_SCHEDULED_PATROLS = prevScheduled;
+  });
   let cadenceCalls = 0;
   const diagnostics = [];
   t.mock.method(console, 'error', (...args) => diagnostics.push(args));

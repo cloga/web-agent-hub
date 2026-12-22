@@ -3,6 +3,7 @@
 const { app } = require('@azure/functions');
 const { getStore } = require('../lib/store');
 const { resolveGovernanceCaller } = require('../lib/prGovernanceAuth');
+const { isScheduledPatrolsEnabled } = require('../lib/scheduledPatrols');
 const {
   readPrGovernanceSnapshot,
   runPrGovernancePatrol,
@@ -158,7 +159,10 @@ app.http('superMasterPrGovernance', {
 if (typeof app.timer === 'function') {
   app.timer('prGovernancePatrolSweep', {
     schedule: '0 */15 * * * *',
-    handler: (timer, context) => runPrGovernancePatrolSweep(timer, context),
+    handler: (timer, context) => {
+      if (!isScheduledPatrolsEnabled()) return;
+      return runPrGovernancePatrolSweep(timer, context);
+    },
   });
 }
 

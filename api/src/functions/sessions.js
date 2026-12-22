@@ -2489,7 +2489,7 @@ if (typeof app.timer === 'function') {
     schedule: '0 */1 * * * *',
     handler: async () => {
       await runRoomBatchSweepTick();
-      await runSuperMasterAutomationTick();
+      if (require('../lib/scheduledPatrols').isScheduledPatrolsEnabled()) await runSuperMasterAutomationTick();
     },
   });
 }

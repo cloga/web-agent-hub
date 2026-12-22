@@ -269,7 +269,10 @@ test('authenticated heartbeat isolates a cancelled PR patrol and throttles each 
   const store = new MemoryStore();
   resetStoreForTest(store);
   t.after(() => resetStoreForTest(null));
-  setEnv(t, { HUB_HOST_TOKENS_JSON: JSON.stringify({ shared: 'heartbeat-token', other: 'other-token' }) });
+  setEnv(t, {
+    HUB_HOST_TOKENS_JSON: JSON.stringify({ shared: 'heartbeat-token', other: 'other-token' }),
+    HUB_ENABLE_SCHEDULED_PATROLS: '1',
+  });
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: BASE_TIME });
   t.mock.method(sessions, 'runRoomBatchSweepTick', async () => {});
   const cadenceStarted = Promise.withResolvers();
