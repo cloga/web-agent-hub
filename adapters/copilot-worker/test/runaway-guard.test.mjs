@@ -17,11 +17,11 @@ test('runawayGuard: resolves default budgets, env overrides, and 0-disables', ()
   const defaults = resolveRunawayBudgets({ env: {} });
   assert.deepEqual(defaults, {
     toolCallWarn: 150,
-    toolCallCap: 300,
+    toolCallCap: 0,
     subagentStepWarn: 80,
-    subagentStepCap: 200,
+    subagentStepCap: 0,
     criticSubagentStepWarn: 60,
-    criticSubagentStepCap: 160,
+    criticSubagentStepCap: 0,
     criticRoundWarn: 3,
     criticRoundCap: 0,
     progressLeaseWindow: 50,
@@ -49,12 +49,61 @@ test('runawayGuard: resolves default budgets, env overrides, and 0-disables', ()
   assert.equal(custom.criticSubagentStepWarn, 5);
   assert.equal(custom.criticSubagentStepCap, 10);
   assert.equal(custom.subagentStepWarn, 80);
-  assert.equal(custom.subagentStepCap, 200);
+  assert.equal(custom.subagentStepCap, 0);
   assert.equal(custom.criticRoundWarn, 2);
   assert.equal(custom.criticRoundCap, 4);
   assert.equal(custom.progressLeaseWindow, 20);
   assert.equal(custom.progressLeaseMaxZeroWindows, 4);
   assert.equal(custom.convergenceWindowLimit, 0);
+});
+
+test('runawayGuard: default budgets emit soft warnings without hard-capping productive long turns or subagents', () => {
+  const warns = [];
+  const breaches = [];
+  const guard = createTurnRunawayGuard({
+    env: {},
+    onWarn: (a) => warns.push(a),
+    onBreach: (b) => breaches.push(b),
+  });
+
+  for (let i = 1; i <= 350; i += 1) {
+    const id = `root-${i}`;
+    guard.observeRootToolStart('view', id, fingerprintRunawayArgs({ path: `src/file-${i}.mjs` }));
+    guard.observeToolFinish({ callId: id, ...fingerprintRunawayOutcome(true, `content-${i}`) });
+    if (i % 40 === 0) guard.observeProgress({ kind: 'file_change', hash: `h-${i}` });
+  }
+  for (let i = 1; i <= 220; i += 1) {
+    const genId = `gen-${i}`;
+    guard.observeSubagentEvent({
+      type: 'step', subId: 'sub-gen', label: 'explore', steps: i, toolName: 'view',
+      callId: genId, argsHash: fingerprintRunawayArgs({ path: `gen-${i}` }),
+    });
+    guard.observeSubagentEvent({
+      type: 'tool_finish', subId: 'sub-gen', callId: genId,
+      ...fingerprintRunawayOutcome(true, `gen-out-${i}`),
+    });
+    if (i % 40 === 0) guard.observeProgress({ kind: 'file_change', hash: `gh-${i}`, subId: 'sub-gen' });
+  }
+  for (let i = 1; i <= 180; i += 1) {
+    const critId = `crit-${i}`;
+    guard.observeSubagentEvent({
+      type: 'step', subId: 'sub-crit', label: 'critic', steps: i, toolName: 'view',
+      callId: critId, argsHash: fingerprintRunawayArgs({ path: `crit-${i}` }),
+    });
+    guard.observeSubagentEvent({
+      type: 'tool_finish', subId: 'sub-crit', callId: critId,
+      ...fingerprintRunawayOutcome(true, `crit-out-${i}`),
+    });
+    if (i % 40 === 0) guard.observeProgress({ kind: 'file_change', hash: `ch-${i}`, subId: 'sub-crit' });
+  }
+
+  assert.deepEqual(
+    warns.map((w) => w.code),
+    ['tool_call_warn', 'subagent_step_warn', 'critic_subagent_step_warn'],
+  );
+  assert.equal(breaches.length, 0);
+  assert.equal(guard.isBreached(), false);
+  assert.equal(guard.denyToolForWrapup('view', 'after-350'), undefined);
 });
 
 test('runawayGuard: ignores lifecycle tools during counting and wrap-up, and breaches once after grace', () => {
