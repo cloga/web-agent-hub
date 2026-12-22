@@ -154,14 +154,16 @@ idle stall checks. Both adapters share `adapters/shared/runawayGuard.mjs` inside
   `graceAttempts`, `graceMs`) instructing the agent to preserve/commit verified
   incremental work and report the concrete blocker before hard-tripping on
   continued non-lifecycle tool calls.
-- **Root tool calls**: warn at `150` (`HUB_TURN_TOOL_CALL_WARN`), wrap up at
-  `300` (`HUB_TURN_TOOL_CALL_CAP`).
+- **Root tool calls**: warn at `150` (`HUB_TURN_TOOL_CALL_WARN`); hard cap
+  defaults to `0` (`HUB_TURN_TOOL_CALL_CAP`, disabled by default so productive
+  multi-phase turns rely on loop/progress-lease/convergence guards unless an
+  operator opts in).
 - **Single subagent steps** (Copilot CLI/SDK JSONL/SDK stream, unthrottled per
   non-lifecycle `tool.execution_start`):
-  - Critic/review subagents: warn at `60` (`HUB_CRITIC_SUBAGENT_STEP_WARN`),
-    wrap up at `160` (`HUB_CRITIC_SUBAGENT_STEP_CAP`).
-  - General subagents: warn at `80` (`HUB_SUBAGENT_STEP_WARN`), wrap up at
-    `200` (`HUB_SUBAGENT_STEP_CAP`).
+  - Critic/review subagents: warn at `60` (`HUB_CRITIC_SUBAGENT_STEP_WARN`);
+    hard cap defaults to `0` (`HUB_CRITIC_SUBAGENT_STEP_CAP`).
+  - General subagents: warn at `80` (`HUB_SUBAGENT_STEP_WARN`); hard cap
+    defaults to `0` (`HUB_SUBAGENT_STEP_CAP`).
 - **Repeated Critic subagent rounds in one turn**: warn above `3` (`2+1`,
   `HUB_CRITIC_ROUND_WARN=3`); hard cap defaults to `0` (`HUB_CRITIC_ROUND_CAP`)
   so legitimate multi-PR orchestration turns are not false-positively killed.
