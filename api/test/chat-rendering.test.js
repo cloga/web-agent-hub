@@ -775,6 +775,15 @@ test('real browser: issue-117 native history is idempotent and user actions stay
   }
 });
 
+test('loadMessages does not re-arm session syncing indicator on background fallback polls', () => {
+  const start = source.indexOf('      const recentUserTurn = Boolean(');
+  const end = source.indexOf('      } else {', start);
+  assert.ok(start > 0 && end > start, 'expected recentUserTurn branch in web/app.js');
+  const branch = source.slice(start, end);
+  assert.match(branch, /if\s*\(!isPoll\s*&&\s*data\.liveSyncRequested\)/,
+    'fallback polls must not reset the 12s setSessionSyncing timer');
+});
+
 test('direct tool-only turns project one disclosure per evidenced user without a live or final text row', async () => {
   const start = source.indexOf('  function executionStepLabel(');
   const end = source.indexOf('  function startFrontendVersionChecks(', start);

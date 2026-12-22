@@ -15690,7 +15690,7 @@
       if (recentUserTurn) {
         state.pendingReplyPollUntil = Math.max(state.pendingReplyPollUntil, Date.now() + 90 * 1000);
         startFallbackPolling();
-        if (data.liveSyncRequested) {
+        if (!isPoll && data.liveSyncRequested) {
           setSessionSyncing(true, { timeoutMs: 12000, label: '正在同步宿主机最新进度…' });
         }
       } else {

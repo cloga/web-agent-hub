@@ -4,6 +4,7 @@ import { resolveGitHubProfileForRepo } from '../githubAuth.mjs';
 import { applyGitHubHttpsReadiness } from '../gitRepo.mjs';
 import { ADO_PR_LIFECYCLE_CONTRACT_VERSION } from '../adoPr.mjs';
 import { UNIFIED_PREMERGE_CONTRACT_VERSION } from '../premerge.mjs';
+import { createWsLivenessController } from './wsLiveness.mjs';
 
 export const DEFERRED_DRAINING_STEER_GRACE_MS = 8000;
 
@@ -539,6 +540,9 @@ export const transportMethods = {
           this.logger.error('[web-agent-hub] recovered envelope error:', err);
         });
       }
+      if (recovered > 0 && this.wsConnected && this._wsLiveness && (Date.now() - (this._wsOpenedAt || 0)) >= 5000) {
+        this._wsLiveness.probeNow();
+      }
       return recovered;
     } catch (err) {
       this.logger.warn('[web-agent-hub] pullPendingTurns failed:', err && err.message ? err.message : err);
@@ -604,21 +608,37 @@ export const transportMethods = {
       let wsOpenedAt = 0;
       let sawQuotaDisconnect = false;
       let joinAckId = null;
-      let livenessAckId = null;
-      let livenessSentAt = 0;
+      let liveness = null;
 
       const clearWsLiveness = () => {
-        if (this._wsLivenessTimer) {
-          clearInterval(this._wsLivenessTimer);
-          this._wsLivenessTimer = null;
-        }
-        livenessAckId = null;
-        livenessSentAt = 0;
+        if (liveness) liveness.clear();
+        if (this.ws === ws) this._wsLiveness = null;
       };
+
+      const forceReconnectWs = (reason) => {
+        if (this.ws !== ws || this.stopped) return;
+        if (reason) this.logger.warn(reason);
+        clearWsLiveness();
+        if (this._wsStableTimer) {
+          clearTimeout(this._wsStableTimer);
+          this._wsStableTimer = null;
+        }
+        // Detach the half-open socket immediately so fallback polling and reconnect
+        // do not wait for OS TCP timeouts on ws.close().
+        this.ws = null;
+        this.wsConnected = false;
+        this._startFallbackPoll();
+        if (!this.draining) this.pullPendingTurns().catch(() => {});
+        try { ws.close(); } catch {}
+        this._scheduleReconnect(1000);
+      };
+
+      liveness = createWsLivenessController({ bridge: this, ws, onForceReconnect: forceReconnectWs });
 
       ws.addEventListener('open', () => {
         if (this.ws !== ws) return;
         wsOpenedAt = Date.now();
+        this._wsOpenedAt = wsOpenedAt;
         this._wsLastMessageAt = wsOpenedAt;
         this.wsConnected = true;
         if (!this.wsQuotaDegraded) {
@@ -645,42 +665,8 @@ export const transportMethods = {
         }, Math.min(this.fastCloseThresholdMs, 5000));
         if (typeof this._wsStableTimer.unref === 'function') this._wsStableTimer.unref();
 
-        clearWsLiveness();
-        if (this.wsLivenessCheckIntervalMs > 0) {
-          this._wsLivenessTimer = setInterval(() => {
-            if (this.ws !== ws || !this.wsConnected || this.stopped) {
-              clearWsLiveness();
-              return;
-            }
-            const now = Date.now();
-            if (livenessAckId !== null) {
-              if ((now - livenessSentAt) >= this.wsPingTimeoutMs) {
-                this.logger.warn(
-                  `[web-agent-hub] WebSocket liveness probe timed out after ${now - livenessSentAt}ms for host:${this.hostId}; forcing reconnect.`,
-                );
-                clearWsLiveness();
-                this._startFallbackPoll();
-                try { ws.close(); } catch {}
-              }
-              return;
-            }
-            if ((now - this._wsLastMessageAt) >= this.wsSilentTimeoutMs) {
-              livenessAckId = this.ackSeq++;
-              livenessSentAt = now;
-              const sent = this._sendWs({
-                type: 'joinGroup',
-                group: `host:${this.hostId}`,
-                ackId: livenessAckId,
-              });
-              if (!sent) {
-                clearWsLiveness();
-                this._startFallbackPoll();
-                try { ws.close(); } catch {}
-              }
-            }
-          }, this.wsLivenessCheckIntervalMs);
-          if (typeof this._wsLivenessTimer.unref === 'function') this._wsLivenessTimer.unref();
-        }
+        this._wsLiveness = liveness;
+        liveness.start();
       });
 
       ws.addEventListener('message', (event) => {
@@ -699,9 +685,7 @@ export const transportMethods = {
           }
           return;
         }
-        if (frame.type === 'ack' && livenessAckId !== null && frame.ackId === livenessAckId) {
-          livenessAckId = null;
-          livenessSentAt = 0;
+        if (frame.type === 'ack' && liveness.onAck(frame.ackId)) {
           return;
         }
         if (frame.type === 'ack' && joinAckId !== null && frame.ackId === joinAckId && frame.success !== false) {
@@ -719,15 +703,14 @@ export const transportMethods = {
       });
 
       ws.addEventListener('close', () => {
+        if (this.ws !== ws) return;
         clearWsLiveness();
         if (this._wsStableTimer) {
           clearTimeout(this._wsStableTimer);
           this._wsStableTimer = null;
         }
-        if (this.ws === ws) {
-          this.ws = null;
-          this.wsConnected = false;
-        }
+        this.ws = null;
+        this.wsConnected = false;
         if (this.stopped) return;
         this._startFallbackPoll();
         const livedMs = wsOpenedAt > 0 ? Math.max(0, Date.now() - wsOpenedAt) : 0;
@@ -761,6 +744,7 @@ export const transportMethods = {
       });
 
       ws.addEventListener('error', (err) => {
+        if (this.ws !== ws) return;
         this.logger.warn('[web-agent-hub] WebSocket error:', err && err.message ? err.message : err);
       });
     } catch (err) {

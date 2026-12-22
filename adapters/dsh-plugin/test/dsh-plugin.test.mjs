@@ -5185,6 +5185,187 @@ test('WebAgentHubBridge: WS liveness watchdog probes silent sockets and closes u
   }
 });
 
+test('WebAgentHubBridge: half-open ws.close() hang still detaches, starts fallback poll, reconnects, and ignores stale close', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Date.parse('2026-01-01T00:00:00Z') });
+  const sockets = [];
+  let pendingPulls = 0;
+
+  class HangingCloseSocket {
+    constructor() {
+      this.readyState = 1;
+      this.listeners = new Map();
+      this.joins = [];
+      this.closeCalls = 0;
+      sockets.push(this);
+    }
+    addEventListener(type, fn) {
+      const arr = this.listeners.get(type) || [];
+      arr.push(fn);
+      this.listeners.set(type, arr);
+    }
+    _emit(type, evt) {
+      for (const fn of this.listeners.get(type) || []) fn(evt);
+    }
+    send(raw) {
+      const frame = JSON.parse(raw);
+      if (frame.type === 'joinGroup') this.joins.push(frame);
+    }
+    close() {
+      // Simulate half-open TCP socket: close() does NOT emit 'close' promptly.
+      this.closeCalls += 1;
+      this.readyState = 2;
+    }
+  }
+
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example',
+    hostId: 'half-open-host',
+    hostToken: 'tok',
+    wsLivenessCheckIntervalMs: 1000,
+    wsSilentTimeoutMs: 1000,
+    wsPingTimeoutMs: 100,
+    fallbackPollIntervalMs: 500,
+    runner: { runTurn: async () => ({ text: 'ok' }) },
+    WebSocketImpl: HangingCloseSocket,
+    logger: { info() {}, warn() {}, error() {} },
+    fetchImpl: async (url) => {
+      if (String(url).includes('/api/pubsub/negotiate')) {
+        return { ok: true, status: 200, json: async () => ({ mode: 'webpubsub', url: 'wss://fake.example/ws' }) };
+      }
+      if (String(url).includes('/api/hosts/pending-turns')) {
+        pendingPulls += 1;
+      }
+      return { ok: true, status: 200, json: async () => ({ pendingTurns: [] }) };
+    },
+  });
+
+  try {
+    await bridge._connect();
+    const ws1 = sockets[0];
+    ws1._emit('open', {});
+    ws1._emit('message', { data: JSON.stringify({ type: 'ack', ackId: ws1.joins[0].ackId, success: true }) });
+    const pullsBeforeTimeout = pendingPulls;
+
+    // Trigger liveness probe at 1000ms, then dedicated ping timeout at +100ms (without waiting for next 1000ms interval!)
+    t.mock.timers.tick(1000);
+    assert.equal(ws1.joins.length, 2, 'must send liveness probe after wsSilentTimeoutMs');
+    t.mock.timers.tick(100);
+    assert.equal(ws1.closeCalls, 1, 'must attempt close on timed-out socket');
+    assert.equal(bridge.wsConnected, false, 'must immediately mark wsConnected=false on half-open timeout');
+    assert.equal(bridge.ws, null, 'must immediately detach half-open socket');
+    assert.ok(bridge.fallbackPollTimer, 'must start fallback polling immediately');
+    assert.ok(bridge.reconnectTimer, 'must schedule reconnect without waiting for dead socket close event');
+    await Promise.resolve();
+    assert.ok(pendingPulls > pullsBeforeTimeout, 'must immediately pull pending turns on half-open timeout');
+
+    // Reconnect fires at +1000ms and opens ws2
+    t.mock.timers.tick(1000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(sockets.length, 2, 'must open replacement WebSocket');
+    const ws2 = sockets[1];
+    ws2._emit('open', {});
+    assert.equal(bridge.ws, ws2);
+    assert.equal(bridge.wsConnected, true);
+
+    // Delayed 'close' from stale ws1 must NOT tear down ws2 or its liveness timer
+    ws1._emit('close', { code: 1006 });
+    assert.equal(bridge.ws, ws2, 'stale socket close must not detach active replacement socket');
+    assert.equal(bridge.wsConnected, true, 'stale socket close must not clear wsConnected on active socket');
+    assert.ok(bridge._wsLivenessTimer, 'stale socket close must not clear replacement liveness timer');
+  } finally {
+    bridge.stop();
+  }
+});
+
+test('WebAgentHubBridge: pullPendingTurns recovery while wsConnected triggers immediate on-demand liveness probe', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Date.parse('2026-01-01T00:00:00Z') });
+  const joins = [];
+  let closeCalls = 0;
+
+  class SilentSocket {
+    readyState = 1;
+    listeners = new Map();
+    addEventListener(type, fn) {
+      const arr = this.listeners.get(type) || [];
+      arr.push(fn);
+      this.listeners.set(type, arr);
+    }
+    _emit(type, evt) {
+      for (const fn of this.listeners.get(type) || []) fn(evt);
+    }
+    send(raw) {
+      const frame = JSON.parse(raw);
+      if (frame.type === 'joinGroup') joins.push(frame);
+    }
+    close() {
+      closeCalls += 1;
+      this.readyState = 3;
+    }
+  }
+
+  let servePending = false;
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example',
+    hostId: 'ondemand-probe-host',
+    hostToken: 'tok',
+    wsLivenessCheckIntervalMs: 60000,
+    wsSilentTimeoutMs: 300000,
+    wsPingTimeoutMs: 100,
+    runner: { runTurn: async () => ({ text: 'ok' }) },
+    WebSocketImpl: SilentSocket,
+    logger: { info() {}, warn() {}, error() {} },
+    fetchImpl: async (url) => {
+      if (String(url).includes('/api/pubsub/negotiate')) {
+        return { ok: true, status: 200, json: async () => ({ mode: 'webpubsub', url: 'wss://fake.example/ws' }) };
+      }
+      if (String(url).includes('/api/hosts/pending-turns') && servePending) {
+        servePending = false;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            pendingTurns: [{
+              envelope: {
+                v: '1.0',
+                type: 'turn.start',
+                turnId: 't_missed_1',
+                sessionId: 's_missed_1',
+                payload: { prompt: 'hello' },
+              },
+            }],
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ pendingTurns: [] }) };
+    },
+  });
+  bridge.handleEnvelope = async () => {};
+
+  try {
+    await bridge._connect();
+    const ws = bridge.ws;
+    ws._emit('open', {});
+    ws._emit('message', { data: JSON.stringify({ type: 'ack', ackId: joins[0].ackId, success: true }) });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(joins.length, 1);
+
+    // Advance 6s (well below 300s wsSilentTimeoutMs), then recover a missed turn via HTTP
+    t.mock.timers.tick(6000);
+    servePending = true;
+    const recovered = await bridge.pullPendingTurns();
+    assert.equal(recovered, 1);
+    assert.equal(joins.length, 2, 'recovering a missed turn while wsConnected must trigger immediate liveness probe');
+
+    // No ack arrives within wsPingTimeoutMs (100ms) -> force reconnect immediately!
+    t.mock.timers.tick(100);
+    assert.equal(closeCalls, 1, 'unacked on-demand liveness probe must force-close half-open socket');
+    assert.equal(bridge.wsConnected, false, 'unacked on-demand liveness probe must mark wsConnected=false');
+    assert.ok(bridge.reconnectTimer, 'unacked on-demand liveness probe must schedule reconnect');
+  } finally {
+    bridge.stop();
+  }
+});
+
 test('WebAgentHubBridge: default watchdog waits five minutes before probing', async (t) => {
   const joins = [];
   let onTick;
