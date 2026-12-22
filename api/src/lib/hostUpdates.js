@@ -8,7 +8,7 @@ const { compareSemver } = require('./deliveryGoalGate');
 
 const RECOMMENDED_ADAPTER_VERSIONS = Object.freeze({
   dsh: '0.2.124',
-  'copilot-cli': '0.2.134',
+  'copilot-cli': '0.2.135',
 });
 
 function recommendedAdapterRelease(adapterType, env) {
