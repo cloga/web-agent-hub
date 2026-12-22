@@ -7,8 +7,8 @@
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#FAF7F2",
-  "theme_color": "#FAF7F2",
+  "background_color": "#141517",
+  "theme_color": "#141517",
   "lang": "zh-CN",
   "categories": ["productivity", "developer"],
   "launch_handler": {

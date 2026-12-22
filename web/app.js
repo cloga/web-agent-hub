@@ -3,7 +3,7 @@
 
   const nav = window.SidebarI18n.t;
   const THEME_META_COLOR = {
-    tech: '#0E1116',
+    tech: '#141517',
     business: '#F6F7F9',
     playful: '#FAF7F2',
   };
@@ -13800,6 +13800,7 @@
   }
 
   function ensureLiveTurnTimerTicker() {
+    if (document.visibilityState === 'hidden') return;
     refreshLiveTurnTimers();
     const hasLive = Boolean(els.messages && els.messages.querySelector('[data-turn-started-at], [data-live-wait-clock]'));
     if (hasLive && !liveTurnTimerInterval) {
@@ -18899,11 +18900,14 @@
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
+      document.documentElement.classList.add('page-hidden');
+      if (liveTurnTimerInterval) { clearInterval(liveTurnTimerInterval); liveTurnTimerInterval = null; }
       state.hiddenAt = Date.now();
       pauseGameAutoPlay();
       return;
     }
     if (document.visibilityState === 'visible') {
+      document.documentElement.classList.remove('page-hidden');
       ensureLiveTurnTimerTicker();
       if (state.member) resumeFromBackground().catch(() => {});
       else if (queueSyncRetry.failed && state.activeSessionId && queueSyncRetry.sessionId === state.activeSessionId) {
