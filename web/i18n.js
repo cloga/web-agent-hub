@@ -11,7 +11,7 @@
     undercover: ['谁是卧底', "Who's the Spy"], werewolf: ['狼人杀', 'Werewolf'], sandbox_rpg: ['角色扮演沙盒', 'RPG Sandbox'],
     now: ['刚刚', 'just now'], minutes: ['{0}分钟', '{0}m'], hours: ['{0}小时', '{0}h'], days: ['{0}天', '{0}d'], months: ['{0}个月', '{0}mo'],
     history: ['历史对话', 'Chat history'], settings: ['设置', 'Settings'], logout: ['退出登录', 'Sign out'],
-    toolTelemetry: ['工具遥测', 'Tool telemetry'],
+    toolTelemetry: ['工具遥测', 'Tool telemetry'], installApp: ['安装应用', 'Install app'],
     switchLanguage: ['切换到英语', 'Switch to Chinese'], closeSidebar: ['关闭侧边栏', 'Close sidebar'],
     toggleSidebar: ['切换侧边栏', 'Toggle sidebar'], resize: ['调整侧边栏宽度', 'Resize sidebar'],
     dragResize: ['拖动调整宽度（双击恢复默认）', 'Drag to resize; double-click to reset'],
