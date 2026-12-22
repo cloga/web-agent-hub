@@ -47,17 +47,22 @@ export const workspaceMethods = {
 
   _invalidateWorkspaceTreeCache() {
     this._workspaceTreeCache = null;
+    this._workspaceTreeInFlight = null;
+    this._workspaceTreeDirty = true;
+    this._workspaceTreeInvalidationGen = (this._workspaceTreeInvalidationGen || 0) + 1;
   },
 
-  async _getCachedWorkspaceTree({ forceFresh = false } = {}) {
+  async _getCachedWorkspaceTree({ forceFresh = false, reuseInFlight = false } = {}) {
     const fn = this.getWorkspaceTree;
     if (typeof fn !== 'function') return [];
+    const gen = this._workspaceTreeInvalidationGen || 0;
     const ttl = this.workspaceTreeCacheTtlMs;
     const cached = this._workspaceTreeCache;
-    if (!forceFresh && ttl > 0 && cached && cached.fn === fn && (Date.now() - cached.at) < ttl) {
+    if (!forceFresh && ttl > 0 && cached && cached.fn === fn && cached.gen === gen && (Date.now() - cached.at) < ttl) {
       return cached.value;
     }
-    if (!forceFresh && this._workspaceTreeInFlight && this._workspaceTreeInFlight.fn === fn) {
+    if ((!forceFresh || reuseInFlight) && this._workspaceTreeInFlight
+      && this._workspaceTreeInFlight.fn === fn && this._workspaceTreeInFlight.gen === gen) {
       return this._workspaceTreeInFlight.promise;
     }
     const promise = Promise.resolve()
@@ -74,12 +79,12 @@ export const workspaceMethods = {
               return ws;
             }
           });
-        if (this.getWorkspaceTree === fn && ttl > 0) {
-          this._workspaceTreeCache = { fn, at: Date.now(), value: list };
+        if (this.getWorkspaceTree === fn && ttl > 0 && (this._workspaceTreeInvalidationGen || 0) === gen) {
+          this._workspaceTreeCache = { fn, gen, at: Date.now(), value: list };
         }
         return list;
       });
-    const entry = { fn, promise };
+    const entry = { fn, gen, promise };
     this._workspaceTreeInFlight = entry;
     try {
       return await promise;
@@ -88,8 +93,69 @@ export const workspaceMethods = {
     }
   },
 
+  _refreshWorkspaceTreeBackground({ forceFresh = false } = {}) {
+    const fn = this.getWorkspaceTree;
+    if (typeof fn !== 'function') return Promise.resolve([]);
+    const gen = this._workspaceTreeInvalidationGen || 0;
+    return this._getCachedWorkspaceTree({ forceFresh, reuseInFlight: true })
+      .then((list) => {
+        const normalized = Array.isArray(list) ? list : [];
+        if (this.getWorkspaceTree !== fn || (this._workspaceTreeInvalidationGen || 0) !== gen) {
+          return Array.isArray(this._lastWorkspaceTree) ? this._lastWorkspaceTree : [];
+        }
+        this._lastWorkspaceTree = normalized;
+        this._lastWorkspaceTreeFn = fn;
+        this._workspaceTreeSnapshotAt = Date.now();
+        this._workspaceTreeDirty = false;
+        if (this.workspaceMode === 'local') {
+          this.hostTelemetry.setWorkspacePaths(normalized.map((ws) => ws?.path));
+        }
+        return normalized;
+      })
+      .catch(() => (Array.isArray(this._lastWorkspaceTree) ? this._lastWorkspaceTree : []));
+  },
+
+  _readWorkspaceTreeForHeartbeat(timeoutSentinel) {
+    const fn = this.getWorkspaceTree;
+    if (typeof fn !== 'function') return Promise.resolve([]);
+    const hasSnapshot = Array.isArray(this._lastWorkspaceTree)
+      && this._lastWorkspaceTreeFn === fn
+      && !this._workspaceTreeDirty;
+    if (hasSnapshot) {
+      if (Date.now() - (this._workspaceTreeSnapshotAt || 0) >= this.workspaceTreeRefreshIntervalMs) {
+        this._refreshWorkspaceTreeBackground({ forceFresh: true }).catch(() => {});
+      }
+      return Promise.resolve(this._lastWorkspaceTree);
+    }
+    const waitMs = Math.min(this.heartbeatCollectTimeoutMs, this.workspaceTreeInitialWaitMs);
+    return this._withTimeout(
+      this._refreshWorkspaceTreeBackground({ forceFresh: true }),
+      waitMs,
+      timeoutSentinel,
+    );
+  },
+
+  _startWorkspaceTreeRefreshTimer() {
+    this._stopWorkspaceTreeRefreshTimer();
+    if (typeof this.getWorkspaceTree !== 'function' || !(this.workspaceTreeRefreshIntervalMs > 0)) return;
+    this._workspaceTreeTimer = setInterval(() => {
+      if (!this.stopped && !this.draining) {
+        this._refreshWorkspaceTreeBackground({ forceFresh: true }).catch(() => {});
+      }
+    }, this.workspaceTreeRefreshIntervalMs);
+    this._workspaceTreeTimer.unref?.();
+  },
+
+  _stopWorkspaceTreeRefreshTimer() {
+    if (this._workspaceTreeTimer) {
+      clearInterval(this._workspaceTreeTimer);
+      this._workspaceTreeTimer = null;
+    }
+  },
+
   _invalidateGitWorkspaceReadiness() {
     clearGitInspectCache();
+    this._invalidateWorkspaceTreeCache();
     if (this._lastWorkspaceTree) this._lastWorkspaceTree = this._lastWorkspaceTree.map(({ git, ...ws }) => ws);
   },
 

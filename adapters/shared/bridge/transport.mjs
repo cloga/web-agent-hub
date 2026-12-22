@@ -67,6 +67,25 @@ export const transportMethods = {
     }).unref?.();
   },
 
+  _clearHeartbeatRetry() {
+    if (this._heartbeatRetryTimer) { clearTimeout(this._heartbeatRetryTimer); this._heartbeatRetryTimer = null; }
+  },
+
+  _scheduleHeartbeatRetry() {
+    if (this.stopped || this.draining || this._heartbeatRetryTimer || !(this.heartbeatRetryDelayMs > 0)) return;
+    this._heartbeatRetryTimer = setTimeout(() => {
+      this._heartbeatRetryTimer = null;
+      if (!this.stopped && !this.draining) this.sendHeartbeat().catch(() => {});
+    }, this.heartbeatRetryDelayMs);
+    this._heartbeatRetryTimer.unref?.();
+  },
+
+  _stopHeartbeatTimers() {
+    if (this.heartbeatTimer) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = null; }
+    this._clearHeartbeatRetry();
+    this._stopWorkspaceTreeRefreshTimer();
+  },
+
   async sendHeartbeat() {
     this._notifyActiveSessions();
     if (!this.hubUrl || !this.hostToken || this._heartbeatInFlight) return;
@@ -82,13 +101,7 @@ export const transportMethods = {
             [],
           )
           : [],
-        this.getWorkspaceTree
-          ? this._withTimeout(
-            this._getCachedWorkspaceTree({ forceFresh: true }).catch(() => []),
-            this.heartbeatCollectTimeoutMs,
-            TIMEOUT,
-          )
-          : [],
+        this._readWorkspaceTreeForHeartbeat(TIMEOUT),
         this.getMcpServers
           ? this._withTimeout(
             Promise.resolve().then(() => this.getMcpServers()).catch(() => null),
@@ -252,7 +265,6 @@ export const transportMethods = {
           profileMetadata.set(profileId, { profileId, host: 'github.com', status: 'auth_required', ...diagnostics });
         }
       }
-      if (this.workspaceMode === 'local' && Array.isArray(treeResult)) this.hostTelemetry.setWorkspacePaths(treeResult.map((workspace) => workspace?.path));
       const payload = {
         azureAuth: this.azureAuth.getCached(),
         githubAuth: { ...githubAuth, cliAvailable: githubAuth.cliAvailable || Boolean(ghActiveProfiles),
@@ -304,8 +316,9 @@ export const transportMethods = {
       };
 
       if (treeResult === TIMEOUT) {
+        const waitMs = Math.min(this.heartbeatCollectTimeoutMs, this.workspaceTreeInitialWaitMs);
         this.logger.warn(
-          `[web-agent-hub] getWorkspaceTree timed out after ${this.heartbeatCollectTimeoutMs}ms; sending keepalive heartbeat`,
+          `[web-agent-hub] getWorkspaceTree timed out after ${waitMs}ms; sending keepalive heartbeat`,
         );
         if (Array.isArray(this._lastWorkspaceTree)) {
           payload.workspaceTree = this._lastWorkspaceTree;
@@ -367,7 +380,9 @@ export const transportMethods = {
         }
         this._lastHeartbeatError = `HTTP ${status}${detail ? `: ${detail}` : ''}`;
         this.logger.warn(`[web-agent-hub] heartbeat rejected (${this._lastHeartbeatError})`);
+        if (status === 408 || status === 429 || (typeof status === 'number' && status >= 500)) this._scheduleHeartbeatRetry();
       } else {
+        this._clearHeartbeatRetry();
         this._lastHeartbeatOkAt = Date.now();
         this._lastHeartbeatError = '';
         if (!this.draining && typeof res.json === 'function') {
@@ -383,6 +398,7 @@ export const transportMethods = {
     } catch (err) {
       this._lastHeartbeatError = err && err.message ? err.message : String(err);
       this.logger.warn('[web-agent-hub] heartbeat failed:', this._lastHeartbeatError);
+      this._scheduleHeartbeatRetry();
     } finally {
       this._heartbeatInFlight = false;
       if (this._githubHeartbeatPending) {
