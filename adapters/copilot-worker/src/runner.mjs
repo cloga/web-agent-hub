@@ -20,6 +20,7 @@ import { headlessGitEnvironment } from '../../shared/gitExec.mjs';
 import { githubChildEnvironment } from '../../shared/githubAuth.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { fingerprintRunawayArgs, fingerprintRunawayOutcome, hasRunawayOutcome } from '../../shared/runawayGuard.mjs';
+import { guardCopilotToolResult, guardToolInputArgs, resolveToolGuardConfig } from '../../shared/toolGuards.mjs';
 import { TOOL_TRACE_ID_LIMIT } from '../../shared/tool-trace.mjs';
 import { classifyToolFailure, safeToolIdentifier } from '../../shared/tool-telemetry.mjs';
 import fs from 'node:fs';
@@ -2165,6 +2166,8 @@ export function createCopilotRunner({
     // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
     const nativeCompactionRatio = 0.81;
     const { interactiveWrap, runawayGuard } = ctx;
+    const toolGuardConfig = resolveToolGuardConfig();
+    const hasToolOutputGuard = Boolean(toolGuardConfig.redactOutput || toolGuardConfig.maxOutputChars > 0);
     const hasPostToolHooks = Boolean(runawayGuard || interactiveWrap || superMasterMain);
     const hasPreToolHook = hasPostToolHooks || readonly || isNoTools || Boolean(ctx.restartReplayEligible);
     const hasUserInputHandler = !isAsk && !isNoTools && !ctx.automatedTurn && typeof ctx.onQuestion === 'function';
@@ -2357,15 +2360,10 @@ export function createCopilotRunner({
       const wrapAtToolBoundary = (req = {}, failed = false) => {
         const { toolName, toolResult, toolCallId, agentId, toolArgs } = req;
         const outcome = fingerprintRunawayOutcome(!failed, toolResult?.textResultForLlm, req.error, { toolName });
-        if (toolCallId && hasRunawayOutcome(outcome)) {
-          runawayGuard?.observeToolFinish({
-            callId: toolCallId, toolName, subId: agentId, argsHash: fingerprintRunawayArgs(toolArgs),
-            ...outcome,
-          });
-        }
-        const additionalContext = [interactiveWrap?.takeNotice(), runawayGuard?.takePendingNudge(agentId)]
-          .filter(Boolean).join('\n\n');
-        return additionalContext ? { additionalContext } : undefined;
+        if (toolCallId && hasRunawayOutcome(outcome)) runawayGuard?.observeToolFinish({ callId: toolCallId, toolName, subId: agentId, argsHash: fingerprintRunawayArgs(toolArgs), ...outcome });
+        const modifiedResult = !failed ? guardCopilotToolResult(toolResult, toolGuardConfig)?.modifiedResult : undefined;
+        const additionalContext = [interactiveWrap?.takeNotice(), runawayGuard?.takePendingNudge(agentId)].filter(Boolean).join('\n\n');
+        return (modifiedResult || additionalContext) ? { ...(modifiedResult ? { modifiedResult } : {}), ...(additionalContext ? { additionalContext } : {}) } : undefined;
       };
       const turnBindings = {
         toolHandlers: new Map(allowedHubToolSpecs.map((spec) => [spec.name, (args) => {
@@ -2398,9 +2396,9 @@ export function createCopilotRunner({
           const policyDecision = turnBindings.readonlyPreToolUse(req, rawToolName, lowerToolName);
           if (policyDecision?.permissionDecision === 'deny') return policyDecision;
           const runawayDenial = runawayGuard?.denyToolForWrapup(rawToolName, req.toolCallId, req.agentId);
-          return runawayDenial
-            ? { permissionDecision: 'deny', permissionDecisionReason: runawayDenial }
-            : policyDecision;
+          if (runawayDenial) return { permissionDecision: 'deny', permissionDecisionReason: runawayDenial };
+          const modifiedArgs = guardToolInputArgs(rawToolName, toolArgs, toolGuardConfig)?.modifiedArgs;
+          return modifiedArgs ? { ...(policyDecision || {}), modifiedArgs } : policyDecision;
         },
         readonlyPreToolUse: (req, rawToolName, lowerToolName) => {
           const projectTool = isLocalProjectToolRequest(req, lowerToolName);
@@ -2702,24 +2700,16 @@ export function createCopilotRunner({
           ...(builtinGitHubRead ? { githubMcpToolConfig: { additionalTools: [...GITHUB_MCP_READ_TOOLS] } } : {}),
           ...(isNoTools ? { availableTools: [], includedBuiltinAgents: [] } : {}),
           ...(readonly ? { excludedTools: [...READONLY_EXCLUDED_TOOLS], includedBuiltinAgents: [] } : {}),
-          ...(hasPreToolHook ? {
+          ...(hasPreToolHook || hasToolOutputGuard || toolGuardConfig.inputGuard ? {
             hooks: {
-              onPreToolUse: turnRef
-                ? (args) => {
-                  if (!turnRef.current) {
-                    return { permissionDecision: 'deny', permissionDecisionReason: 'Copilot turn is no longer active.' };
-                  }
-                  return turnRef.current.onPreToolUse(args);
-                }
-                : turnBindings.onPreToolUse,
-              ...(hasPostToolHooks ? {
-                onPostToolUse: turnRef ? (args) => turnRef.current?.onPostToolUse?.(args) : turnBindings.onPostToolUse,
-                // The SDK failure hook's text may come from tool output, not the transport.
-                onPostToolUseFailure: turnRef ? (args) => turnRef.current?.onPostToolUseFailure?.(args) : turnBindings.onPostToolUseFailure,
+              ...(hasPreToolHook || toolGuardConfig.inputGuard ? {
+                onPreToolUse: turnRef
+                  ? (args) => (turnRef.current ? turnRef.current.onPreToolUse(args) : { permissionDecision: 'deny', permissionDecisionReason: 'Copilot turn is no longer active.' })
+                  : turnBindings.onPreToolUse,
               } : {}),
-              ...(superMasterMain ? {
-                onUserPromptSubmitted: () => turnRef.current?.onUserPromptSubmitted?.(),
-              } : {}),
+              ...(hasPostToolHooks || hasToolOutputGuard ? { onPostToolUse: turnRef ? (args) => turnRef.current?.onPostToolUse?.(args) : turnBindings.onPostToolUse } : {}),
+              ...(hasPostToolHooks ? { onPostToolUseFailure: turnRef ? (args) => turnRef.current?.onPostToolUseFailure?.(args) : turnBindings.onPostToolUseFailure } : {}),
+              ...(superMasterMain ? { onUserPromptSubmitted: () => turnRef.current?.onUserPromptSubmitted?.() } : {}),
             },
           } : {}),
           ...(sdkTools.length > 0 ? { tools: sdkTools } : {}),

@@ -14,7 +14,7 @@ function readWorkerPackageVersion() {
       return pkg.version.trim();
     }
   } catch {}
-  return '0.2.133';
+  return '0.2.134';
 }
 
 export const COPILOT_WORKER_VERSION = readWorkerPackageVersion();

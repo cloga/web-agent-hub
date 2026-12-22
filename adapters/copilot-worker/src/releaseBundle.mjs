@@ -53,6 +53,7 @@ const INCLUDE_FILES = [
   'adapters/shared/releaseBundle.mjs',
   'adapters/shared/runawayGuard.mjs',
   'adapters/shared/sleepInhibitor.mjs',
+  'adapters/shared/toolGuards.mjs',
   'adapters/shared/tool-telemetry.mjs',
   'adapters/shared/tool-trace.mjs',
   'adapters/shared/turnTrace.mjs',

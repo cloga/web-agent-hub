@@ -6,12 +6,13 @@ import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { fingerprintRunawayArgs, fingerprintRunawayOutcome, hasRunawayOutcome } from '../../shared/runawayGuard.mjs';
+import { guardDshToolResult, resolveToolGuardConfig } from '../../shared/toolGuards.mjs';
 import { classifyToolFailure } from '../../shared/tool-telemetry.mjs';
 import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
 import { isAdoMcpTool, isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
 
-export const RUNTIME_VERSION = '0.2.123';
+export const RUNTIME_VERSION = '0.2.124';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');
@@ -1015,7 +1016,9 @@ export function createCordisRunner(ctx) {
         let openNativeTurn;
         let claimedNativeTurn;
         let ownAttemptId;
-        if (interactiveWrap || runawayHooks) {
+        const toolGuardConfig = resolveToolGuardConfig();
+        const hasToolOutputGuard = Boolean(trackPrompt && (toolGuardConfig.redactOutput || toolGuardConfig.maxOutputChars > 0));
+        if (interactiveWrap || runawayHooks || hasToolOutputGuard) {
           const observeFailure = (exec, result) => {
             if (interactiveWrap && isOwnTool(exec) && result.isError && !ownHubNames.has(exec.name)) {
               interactiveWrap.observeNativeFailure(exec.name, exec.arguments, result.error?.info?.code);
@@ -1029,18 +1032,11 @@ export function createCordisRunner(ctx) {
               observeFailure(exec, result);
               const outcome = fingerprintRunawayOutcome(!result.isError, result.content ?? result.message?.content,
                 result.error?.message ?? result.error?.info?.message, { toolName: exec.name });
-              if (hasRunawayOutcome(outcome)) runawayHooks?.observeToolFinish({
-                callId: exec.callId, toolName: exec.name, argsHash: fingerprintRunawayArgs(exec.arguments), ...outcome,
-              });
+              if (hasRunawayOutcome(outcome)) runawayHooks?.observeToolFinish({ callId: exec.callId, toolName: exec.name, argsHash: fingerprintRunawayArgs(exec.arguments), ...outcome });
+              if (hasToolOutputGuard && !result.isError) guardDshToolResult(result, toolGuardConfig);
             }
             const notice = [interactiveWrap?.takeNotice(), runawayHooks?.takePendingNudge()].filter(Boolean).join('\n\n');
-            return notice ? {
-              ...decision,
-              additionalContexts: [
-                ...(decision.additionalContexts || []),
-                { ...createUserPromptMessage(notice), source: { kind: 'tool', callId: exec.callId } },
-              ],
-            } : decision;
+            return notice ? { ...decision, additionalContexts: [...(decision.additionalContexts || []), { ...createUserPromptMessage(notice), source: { kind: 'tool', callId: exec.callId } }] } : decision;
           }));
         }
         const nativeSettlement = trackPrompt ? Promise.withResolvers() : null;
