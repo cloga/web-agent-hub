@@ -334,9 +334,10 @@ export function readCopilotSessionHistory(sessionId, {
     let turnEnded = false;
     let transition = null;
     let plainReplies = [];
+    const syntheticToolRows = new WeakSet();
     const cleanAssistant = (text) => sanitizeRelayText(text || '', maxMessageChars + 1);
     const normalizeForDedup = (s) => s.replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-    const pushAssistant = (sanitized, id, ts, { isTaskCompleteSummary = false } = {}) => {
+    const pushAssistant = (sanitized, id, ts, { isTaskCompleteSummary = false, isSyntheticToolRow = false } = {}) => {
       const content = sanitized.slice(0, maxMessageChars).trim();
       if (!content) return;
       const contentTruncated = sanitized.length > maxMessageChars;
@@ -347,20 +348,28 @@ export function readCopilotSessionHistory(sessionId, {
         const normPrev = normalizeForDedup(prev.content);
         if (normPrev === normContent) return;
         if (isTaskCompleteSummary) {
-          // Avoid a second bubble when the summary repeats the visible reply.
+          // Avoid a second bubble when the summary repeats or complements the visible reply
+          // (mirrors runner.mjs finalizeCopilotText so history sync matches Hub turn.done).
           const turnJoined = out.slice(turnStart).filter((row) => row.role === 'assistant')
             .map((row) => normalizeForDedup(row.content)).join('\n\n');
           if (turnJoined.includes(normContent)) return;
-          if (normContent.includes(normPrev) && normPrev.length >= 16) {
-            prev.content = content;
-            if (contentTruncated) prev.contentTruncated = true;
-            else delete prev.contentTruncated;
+          if (!syntheticToolRows.has(prev)) {
+            if (normContent.includes(normPrev) && (normPrev.length >= 16 || normContent.startsWith(normPrev))) {
+              prev.content = content;
+              if (contentTruncated) prev.contentTruncated = true;
+              else delete prev.contentTruncated;
+              return;
+            }
+            const combined = `${prev.content}\n\n${content}`;
+            prev.content = combined.slice(0, maxMessageChars).trim();
+            if (contentTruncated || combined.length > maxMessageChars) prev.contentTruncated = true;
             return;
           }
         }
       }
       const row = { messageId: String(id || `a_${out.length}`), role: 'assistant', content, createdAt: ts,
         ...(contentTruncated ? { contentTruncated } : {}) };
+      if (isSyntheticToolRow) syntheticToolRows.add(row);
       out.push(row);
       return row;
     };
@@ -400,10 +409,11 @@ export function readCopilotSessionHistory(sessionId, {
       if (etype !== 'user.message' && ACTIVE_TURN_EVENT_TYPES.has(etype)) turnEnded = false;
 
       if (etype === 'user.message') {
-        // Immediate steering can log a user message without ending the active turn.
-        if (turnEnded || (!transition && !plainReplies.length)) finishTurn();
-        turnStart = out.length;
-        turnEnded = false;
+        // Copilot CLI Autopilot injects empty internal continuation user.message events
+        // mid-turn; never let them split turnStart or prematurely close the active turn.
+        if (data.isAutopilotContinuation === true || String(data.source || '').trim().toLowerCase() === 'autopilot') {
+          continue;
+        }
         // Never relay transformedContent. If the two fields isolate a generated
         // suffix, content is already the display text (even when it quotes one).
         // Older Hub turns passed the annotated prompt itself as content.
@@ -414,19 +424,22 @@ export function readCopilotSessionHistory(sessionId, {
         const display = separateScope ? authored : stripHostTaskContexts(authored);
         const sanitized = sanitizeRelayText(stripSystemInjections(display), maxMessageChars + 1);
         const content = sanitized.slice(0, maxMessageChars).trimEnd();
-        if (content) {
-          out.push({
-            messageId: String(ev.id || data.messageId || `u_${out.length}`),
-            role: 'user',
-            content,
-            ...(sanitized.length > maxMessageChars ? { contentTruncated: true } : {}),
-            ...(['idle', 'steering'].includes(data.delivery) ? { delivery: data.delivery } : {}),
-            ...(typeof data.interactionId === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(data.interactionId)
-              ? { interactionId: data.interactionId } : {}),
-            hostTaskContextChecked: true,
-            createdAt: ts,
-          });
-        }
+        if (!content) continue;
+        // Immediate steering can log a user message without ending the active turn.
+        if (turnEnded || (!transition && !plainReplies.length)) finishTurn();
+        turnStart = out.length;
+        turnEnded = false;
+        out.push({
+          messageId: String(ev.id || data.messageId || `u_${out.length}`),
+          role: 'user',
+          content,
+          ...(sanitized.length > maxMessageChars ? { contentTruncated: true } : {}),
+          ...(['idle', 'steering'].includes(data.delivery) ? { delivery: data.delivery } : {}),
+          ...(typeof data.interactionId === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(data.interactionId)
+            ? { interactionId: data.interactionId } : {}),
+          hostTaskContextChecked: true,
+          createdAt: ts,
+        });
       } else if (etype === 'assistant.message') {
         const content = cleanAssistant(data.content || data.text);
         const id = ev.id || data.messageId;
@@ -450,9 +463,9 @@ export function readCopilotSessionHistory(sessionId, {
         const tName = String(data.toolName || '');
         const tArgs = data.arguments && typeof data.arguments === 'object' ? data.arguments : {};
         if (tName === 'ask_user' && (tArgs.message || tArgs.question)) {
-          pushAssistant(cleanAssistant(`❓ ${tArgs.message || tArgs.question}`), ev.id || data.toolCallId, ts);
+          pushAssistant(cleanAssistant(`❓ ${tArgs.message || tArgs.question}`), ev.id || data.toolCallId, ts, { isSyntheticToolRow: true });
         } else if (tName === 'exit_plan_mode' && tArgs.summary) {
-          pushAssistant(cleanAssistant(`📋 **执行计划**\n\n${tArgs.summary}`), ev.id || data.toolCallId, ts);
+          pushAssistant(cleanAssistant(`📋 **执行计划**\n\n${tArgs.summary}`), ev.id || data.toolCallId, ts, { isSyntheticToolRow: true });
         }
       } else if (etype === 'session.idle' || etype === 'session.shutdown' || etype === 'session.error' || etype === 'abort') {
         // assistant.turn_end only ends a model round; more work can follow.

@@ -163,12 +163,11 @@ test('sessions: discovers local sessions, detects busy locks with fail-closed id
     assert.equal(parsed.summary, '第一行标题 第二行说明');
     assert.equal(parsed.repository, 'example-owner/web-agent-hub');
 
-    // History sync redacts secrets, includes Autopilot session.task_complete, and excludes subagent messages
+    // History sync redacts secrets, merges complementary Autopilot session.task_complete into the turn reply, and excludes subagent messages
     const history = readCopilotSessionHistory(sid, { sessionStateRoot: root, maxMessageChars: 140 });
-    assert.equal(history.length, 3);
+    assert.equal(history.length, 2);
     assert.equal(history[0].content, '请检查 [REDACTED]', 'scope blocks are stripped before the history length cap');
-    assert.equal(history[1].content, '已定位根因');
-    assert.equal(history[2].content, 'Autopilot 最终总结：已完成修复');
+    assert.equal(history[1].content, '已定位根因\n\nAutopilot 最终总结：已完成修复');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -2199,6 +2198,93 @@ test('Copilot history hides work-tool progress and only falls back at a turn bou
   const ask = event('tool.execution_start', 'ask', { toolName: 'ask_user', arguments: { question: 'Which file?' } });
   const plan = event('tool.execution_start', 'plan', { toolName: 'exit_plan_mode', arguments: { summary: 'Read the file' } });
   assert.deepEqual(ids(...steps, ask, plan, idle), ['u1', 'ask', 'plan']);
+});
+
+test('readCopilotSessionHistory: ignores autopilot continuation user.message and merges complementary task_complete summary', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-autopilot-cont-'));
+  try {
+    const sid = 'sess-autopilot-cont';
+    const dir = path.join(root, sid);
+    fs.mkdirSync(dir, { recursive: true });
+    const eventsPath = path.join(dir, 'events.jsonl');
+    fs.writeFileSync(
+      eventsPath,
+      [
+        JSON.stringify({ type: 'user.message', id: 'u1', timestamp: '2026-12-22T05:14:20.000Z', data: { content: 'A是更注重复利和低回撤吗？' } }),
+        JSON.stringify({ type: 'assistant.message', id: 'a1', timestamp: '2026-12-22T05:14:47.000Z', data: { content: '你的理解基本准确，但还有两点差异。' } }),
+        JSON.stringify({
+          type: 'user.message',
+          id: 'u-cont',
+          timestamp: '2026-12-22T05:14:48.000Z',
+          data: { content: '', source: 'autopilot', isAutopilotContinuation: true },
+        }),
+        JSON.stringify({
+          type: 'user.message',
+          id: 'u-empty',
+          timestamp: '2026-12-22T05:14:49.000Z',
+          data: { content: '   ' },
+        }),
+        JSON.stringify({
+          type: 'session.task_complete',
+          id: 'tc1',
+          timestamp: '2026-12-22T05:15:40.852Z',
+          data: { summary: '已完成三类组合再平衡范式对比分析。', success: true },
+        }),
+        JSON.stringify({ type: 'session.idle', id: 'idle1', timestamp: '2026-12-22T05:15:40.900Z', data: {} }),
+        // Second turn: standalone task_complete with no prior visible assistant.message still emits a bubble
+        JSON.stringify({ type: 'user.message', id: 'u2', timestamp: '2026-12-22T05:15:42.000Z', data: { content: '嗯 搞吧' } }),
+        JSON.stringify({
+          type: 'session.task_complete',
+          id: 'tc2',
+          timestamp: '2026-12-22T05:16:00.000Z',
+          data: { summary: '已生成完整研究报告。', success: true },
+        }),
+        JSON.stringify({ type: 'session.idle', id: 'idle2', timestamp: '2026-12-22T05:16:00.100Z', data: {} }),
+        // Third turn: synthetic ask_user / exit_plan_mode tool bubbles must NOT absorb task_complete summary
+        JSON.stringify({ type: 'user.message', id: 'u3', timestamp: '2026-12-22T05:17:00.000Z', data: { content: '先问我再改' } }),
+        JSON.stringify({
+          type: 'tool.execution_start',
+          id: 'ask1',
+          timestamp: '2026-12-22T05:17:05.000Z',
+          data: { toolName: 'ask_user', arguments: { question: 'Which branch?' } },
+        }),
+        JSON.stringify({
+          type: 'session.task_complete',
+          id: 'tc3',
+          timestamp: '2026-12-22T05:17:30.000Z',
+          data: { summary: 'Fixed the bug on main.', success: true },
+        }),
+        JSON.stringify({ type: 'session.idle', id: 'idle3', timestamp: '2026-12-22T05:17:30.100Z', data: {} }),
+      ].join('\n'),
+      'utf8',
+    );
+
+    const history = readCopilotSessionHistory(sid, { sessionStateRoot: root, maxMessageChars: 200 });
+    assert.deepEqual(
+      history.map((m) => ({ id: m.messageId, role: m.role, content: m.content })),
+      [
+        { id: 'u1', role: 'user', content: 'A是更注重复利和低回撤吗？' },
+        {
+          id: 'a1',
+          role: 'assistant',
+          content: '你的理解基本准确，但还有两点差异。\n\n已完成三类组合再平衡范式对比分析。',
+        },
+        { id: 'u2', role: 'user', content: '嗯 搞吧' },
+        { id: 'tc2', role: 'assistant', content: '已生成完整研究报告。' },
+        { id: 'u3', role: 'user', content: '先问我再改' },
+        { id: 'ask1', role: 'assistant', content: '❓ Which branch?' },
+        { id: 'tc3', role: 'assistant', content: 'Fixed the bug on main.' },
+      ],
+    );
+
+    // Combined complementary summary exceeding maxMessageChars truncates cleanly with contentTruncated=true
+    const capped = readCopilotSessionHistory(sid, { sessionStateRoot: root, maxMessageChars: 24 });
+    assert.equal(capped[1].role, 'assistant');
+    assert.equal(capped[1].contentTruncated, true);
+    assert.ok(capped[1].content.length <= 24);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('runner (SDK): resolves and forwards skillDirectories to createSession and resumeSession', async () => {
