@@ -5911,7 +5911,8 @@ button.queue-item-quote:hover {
   position: relative;
 }
 
-.composer-more-btn:is([data-quota-state="warning"], [data-quota-state="critical"])::after {
+.composer-more-btn:is([data-quota-state="warning"], [data-quota-state="critical"])::after,
+.composer-more-btn[data-fleet="on"]::after {
   content: "";
   position: absolute;
   inset-block-start: 5px;
@@ -5919,13 +5920,12 @@ button.queue-item-quote:hover {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--attention);
+  background: var(--accent);
   pointer-events: none;
 }
 
-.composer-more-btn[data-quota-state="critical"]::after {
-  background: var(--danger);
-}
+.composer-more-btn[data-quota-state="warning"]::after { background: var(--attention); }
+.composer-more-btn[data-quota-state="critical"]::after { background: var(--danger); }
 
 .composer-icon-btn[aria-expanded="true"] {
   background: var(--surface-muted);

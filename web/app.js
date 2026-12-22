@@ -11966,20 +11966,16 @@
     readonly: { label: '只读聊天', desc: '仅问答不修改文件' },
   };
 
-  const { bindComposerMenu, closeComposerMenu, createCopilotQuotaSection } = window.HubComposerMenus;
+  const { bindComposerMenu, closeComposerMenu, createCopilotQuotaSection, createCopilotFleetSection } = window.HubComposerMenus;
+  const fleetSection = createCopilotFleetSection({
+    menu: els.composerMoreMenu, button: els.composerMoreBtn, getActiveSession, onChange: () => renderCopilotQuota(),
+    isAvailable: (s) => !embedMode && !state.gameRoom?.active && (s ? !isRoomSession(s) && !s.archivedAt && !s.isSuperMaster && !isReadonlyWatchSession(s) && (getHostInfo(s.hostId)?.adapterType || s.agentType) === 'copilot-cli' : getHostInfo(state.selectedHostId)?.adapterType === 'copilot-cli'),
+  });
   const quotaSection = createCopilotQuotaSection({
-    group: els.copilotQuotaGroup,
-    menu: els.composerMoreMenu,
-    button: els.composerMoreBtn,
+    group: els.copilotQuotaGroup, menu: els.composerMoreMenu, button: els.composerMoreBtn,
     onSelectAccount: async (sessionId, copilotAccount) => {
-      const res = await api(`/api/sessions/${encodeURIComponent(sessionId)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ copilotAccount }),
-      });
-      if (res?.session) {
-        const idx = state.sessions.findIndex((s) => s.sessionId === sessionId);
-        if (idx >= 0) state.sessions[idx] = { ...state.sessions[idx], ...res.session };
-      }
+      const res = await api(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'PATCH', body: JSON.stringify({ copilotAccount }) });
+      if (res?.session) { const idx = state.sessions.findIndex((s) => s.sessionId === sessionId); if (idx >= 0) state.sessions[idx] = { ...state.sessions[idx], ...res.session }; }
       renderCopilotQuota();
     },
   });
@@ -11993,8 +11989,9 @@
   }
 
   function renderCopilotQuota() {
-    const context = state.gameRoom?.active ? null : copilotQuotaContext(getActiveSession());
-    quotaSection.render(context, els.composerModeStatus.textContent);
+    const active = getActiveSession();
+    const fleetActive = fleetSection.render(active, { executionMode: state.executionMode || state.defaultExecutionMode || 'autopilot' });
+    quotaSection.render(state.gameRoom?.active ? null : copilotQuotaContext(active), `${els.composerModeStatus.textContent}${fleetActive ? ' · Fleet 已开启' : ''}`);
   }
 
   function renderExecutionModes() {
@@ -18372,14 +18369,16 @@
       const handoffLabel = '正在准备交接上下文…';
       const turnReasoningOverride = !retrySteerBody && (!activeForTurn?.isSuperMaster || deliveryMode === 'normal')
         ? getComposerReasoningOverride(activeForTurn) : null;
+      const effectiveExecMode = executionModeOverride || state.executionMode || state.defaultExecutionMode || 'autopilot';
       const body = retrySteerBody || {
         prompt,
         ...(pageContext ? { pageContext } : {}),
         attachments,
         ...(replyToMessageId ? { replyToMessageId } : {}),
         model: composerModelOverride(activeForTurn) || undefined,
-        executionMode: executionModeOverride || state.executionMode || state.defaultExecutionMode || 'autopilot',
+        executionMode: effectiveExecMode,
         deliveryMode,
+        ...(typeof fleetSection !== 'undefined' ? fleetSection.payloadFor(activeForTurn, effectiveExecMode, prompt) : {}),
         ...(allowLocalEditOnce ? { allowLocalEditOnce: true } : {}),
         ...(turnReasoningOverride?.effort ? { reasoningEffort: turnReasoningOverride.effort } : {}),
       };
@@ -18639,6 +18638,7 @@
     const allowLocalEditOnce = window.HubProjects?.takeLocalEditOverride(sessionId);
     queueingComposerDraft = true;
     try {
+      const queueExecMode = state.executionMode || state.defaultExecutionMode || 'autopilot';
       const data = await serverQueue.append(sessionId, {
         prompt: raw.trim(), attachments,
         replyTo: replyTo ? {
@@ -18646,7 +18646,8 @@
         } : null,
         pageContext: snapshotPageContext(),
         model: composerModelOverride(activeSession) || null,
-        executionMode: state.executionMode || state.defaultExecutionMode || 'autopilot',
+        executionMode: queueExecMode,
+        ...(typeof fleetSection !== 'undefined' ? fleetSection.payloadFor(activeSession, queueExecMode, raw.trim()) : {}),
         ...(allowLocalEditOnce ? { allowLocalEditOnce: true } : {}),
         ...(turnReasoningOverride?.effort ? { reasoningEffort: turnReasoningOverride.effort } : {}),
       });
