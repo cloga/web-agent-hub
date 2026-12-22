@@ -1769,7 +1769,7 @@ export function createCopilotRunner({
     const cliAutopilot = !externalSessionId && cliExecMode === 'autopilot' && !cliRestricted && !interactiveWrap;
     const cliFleet = fleetMode === true && !cliRestricted && !interactiveWrap;
     const cliSys = [typeof systemPrompt === 'string' ? systemPrompt.trim() : '', interactiveWrap?.instructions].filter(Boolean).join('\n\n');
-    const cleanCliPrompt = cliFleet ? stripFleetSlashPrefix(prompt) : String(prompt || '');
+    const cleanCliPrompt = (cliFleet ? stripFleetSlashPrefix(prompt) : '') || String(prompt || '');
     const cliPromptText = cliSys ? `${cliSys}\n\n[人类当前提问]\n${cleanCliPrompt}` : cleanCliPrompt;
     const args = [
       '-p',
@@ -3254,7 +3254,7 @@ export function createCopilotRunner({
         const sendPromise = Promise.resolve(runSdkTurnWithFleetFallback({
           session, prompt: ctx.prompt, attachments: sdkAttachments, timeoutMs: leaseBudgets.maxTurnTimeoutMs || Infinity,
           fleetMode: ctx.fleetMode === true && !isAsk && !isolatedReport && !readonly && !isNoTools,
-          signal: ctx.signal, isAborted: () => aborted, hasOutput: () => state.fullText.length > 0, onTool: ctx.onTool, logger,
+          signal: ctx.signal, isAborted: () => aborted, hasActivity: () => state.fullText.length > 0 || state.sawToolRound === true || Boolean(state.activeSubagents?.size), onTool: ctx.onTool, logger,
         }));
         // Prevent unhandled rejection if guardPromise settles first and sendPromise rejects later
         sendPromise.catch(() => {});

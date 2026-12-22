@@ -4898,6 +4898,11 @@ test('runner (SDK & CLI): Copilot Fleet mode invokes session.rpc.fleet.start wit
               fleetCalls.push(params);
               if (fleetBehavior === 'not_started') return { started: false };
               if (fleetBehavior === 'unsupported') throw new Error('RPC method not found: session.fleet.start');
+              if (fleetBehavior === 'runtime_err') throw new Error('fleet subagent quota exceeded');
+              if (fleetBehavior === 'unsupported_after_tool') {
+                emit?.({ type: 'tool.execution_start', data: { toolCallId: 't1', toolName: 'edit' } });
+                throw new Error('RPC method not found');
+              }
               emit?.({ type: 'assistant.message', data: { content: `fleet:${params.prompt}` } });
               emit?.({ type: 'session.idle', data: {} });
               return { started: true };
@@ -4968,6 +4973,54 @@ test('runner (SDK & CLI): Copilot Fleet mode invokes session.rpc.fleet.start wit
   });
   assert.equal(rFallback2.text, 'send:regular fleet prompt');
   assert.equal(sendCalls.length, 2);
+
+  // 3b. Bare /fleet on fallback never sends empty prompt to sendAndWait
+  const rBareFallback = await runner.runTurn({
+    sessionId: 'hub-fleet-bare',
+    prompt: '/fleet',
+    fleetMode: true,
+    executionMode: 'autopilot',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(rBareFallback.text, 'send:/fleet');
+  assert.equal(sendCalls.length, 3);
+
+  // 3c. Non-unsupported runtime error mentioning "fleet" must NOT fall back to sendAndWait
+  fleetBehavior = 'runtime_err';
+  await assert.rejects(
+    () => runner.runTurn({
+      sessionId: 'hub-fleet-runtime-err',
+      prompt: 'do work',
+      fleetMode: true,
+      executionMode: 'autopilot',
+      workspaceDir: os.tmpdir(),
+      member: { memberId: 'owner', role: 'owner' },
+      onDelta() {},
+      onTool() {},
+    }),
+    /fleet subagent quota exceeded/,
+  );
+  assert.equal(sendCalls.length, 3, 'runtime error mentioning fleet must not silently re-run via sendAndWait');
+
+  // 3d. Unsupported error AFTER tool activity must NOT fall back and re-run side effects
+  fleetBehavior = 'unsupported_after_tool';
+  await assert.rejects(
+    () => runner.runTurn({
+      sessionId: 'hub-fleet-after-tool',
+      prompt: 'edit file',
+      fleetMode: true,
+      executionMode: 'autopilot',
+      workspaceDir: os.tmpdir(),
+      member: { memberId: 'owner', role: 'owner' },
+      onDelta() {},
+      onTool() {},
+    }),
+    /method not found/,
+  );
+  assert.equal(sendCalls.length, 3, 'must not fall back after tool activity has occurred');
 
   // 4. Readonly mode never invokes fleet.start
   fleetBehavior = 'ok';

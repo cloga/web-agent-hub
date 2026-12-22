@@ -899,5 +899,13 @@ test('Copilot Fleet composer toggle defaults OFF per session, disables in readon
   assert.equal(group.classList.contains('hidden'), true);
   assert.equal(button.dataset.fleet, undefined);
   assert.equal(fleet.shouldUseFleet(s1, { available: false, executionMode: 'autopilot', prompt: '/fleet do both' }), false);
+
+  // Draft toggle migrates to newly created session and clears __draft__
+  fleet.setEnabled(null, true);
+  assert.equal(fleet.isEnabled(null), true);
+  const sNew = { sessionId: 's-new' };
+  assert.equal(fleet.adoptDraft(sNew), true);
+  assert.equal(fleet.isEnabled(sNew), true);
+  assert.equal(fleet.isEnabled(null), false);
 });
 

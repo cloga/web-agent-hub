@@ -282,11 +282,19 @@
       return isEnabled(session) || isFleetSlashPrompt(prompt);
     }
 
+    function adoptDraft(session) {
+      if (!session?.sessionId || !enabledBySession.has('__draft__')) return false;
+      enabledBySession.delete('__draft__');
+      enabledBySession.set(keyFor(session), true);
+      onChange?.();
+      return true;
+    }
+
     function payloadFor(session, executionMode, prompt) {
       return shouldUseFleet(session, { executionMode, prompt }) ? { fleetMode: true } : {};
     }
 
-    return { isEnabled, setEnabled, render, shouldUseFleet, payloadFor };
+    return { isEnabled, setEnabled, adoptDraft, render, shouldUseFleet, payloadFor };
   }
 
   window.HubComposerMenus = {

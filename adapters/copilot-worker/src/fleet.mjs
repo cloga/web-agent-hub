@@ -12,15 +12,17 @@ export async function runSdkTurnWithFleetFallback({
   fleetMode = false,
   signal,
   isAborted = () => false,
-  hasOutput = () => false,
+  hasActivity = () => false,
   onTool,
   logger,
 }) {
   const useFleet = fleetMode === true && typeof session?.rpc?.fleet?.start === 'function';
-  const effectivePrompt = useFleet ? stripFleetSlashPrefix(prompt) : String(prompt || '');
+  const rawPrompt = String(prompt || '');
+  const effectivePrompt = useFleet ? stripFleetSlashPrefix(rawPrompt) : rawPrompt;
+  const fallbackPrompt = effectivePrompt || rawPrompt.trim();
   const runSendAndWait = () => session.sendAndWait(
     {
-      prompt: effectivePrompt,
+      prompt: fallbackPrompt,
       ...(attachments.length > 0 ? { attachments } : {}),
     },
     timeoutMs,
@@ -34,7 +36,7 @@ export async function runSdkTurnWithFleetFallback({
       ...(attachments.length > 0 ? { attachments } : {}),
       wait: true,
     });
-    if (fleetRes && fleetRes.started === false) {
+    if (fleetRes && fleetRes.started === false && !hasActivity()) {
       logger?.warn?.('[copilot-worker] session.rpc.fleet.start returned started=false; falling back to sendAndWait.');
       return await runSendAndWait();
     }
@@ -42,7 +44,9 @@ export async function runSdkTurnWithFleetFallback({
   } catch (fleetErr) {
     if (signal?.aborted || isAborted()) throw fleetErr;
     const msg = String(fleetErr?.message || fleetErr || '');
-    if (/method not found|not supported|unknown method|invalid method|fleet/i.test(msg) && !hasOutput()) {
+    const isUnsupportedMethod = fleetErr?.code === -32601
+      || /method not found|not supported|unknown method|invalid method|unimplemented/i.test(msg);
+    if (isUnsupportedMethod && !hasActivity()) {
       logger?.warn?.('[copilot-worker] session.rpc.fleet.start unavailable; falling back to sendAndWait:', msg);
       return await runSendAndWait();
     }

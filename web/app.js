@@ -18364,6 +18364,7 @@
       renderMessages({ forceScroll: true });
 
       const activeForTurn = state.sessions.find((s) => s.sessionId === targetSessionId);
+      if (createdFreshSessionId && typeof fleetSection !== 'undefined') fleetSection.adoptDraft(activeForTurn);
       const handoff = activeForTurn?.isSuperMaster && Boolean(activeForTurn.lastSuperMasterHostId
         && activeForTurn.lastSuperMasterHostId !== activeForTurn.hostId);
       const handoffLabel = '正在准备交接上下文…';
