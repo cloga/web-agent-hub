@@ -1404,9 +1404,8 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
     if (method !== 'GET' && await isReadonlyWatchSession(store, session)) {
       throw new QueueError(403, 'Imported Copilot Desktop sessions are readonly watch sessions; create a new web session.');
     }
-    if (method !== 'GET' && session.sessionRole === VERIFIER_ROLE) {
-      return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
-    }
+    if (method !== 'GET' && session.sessionRole === VERIFIER_ROLE) return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
+    if (method !== 'GET' && await require('../lib/cloudAgentSanitizers').isRelayOnlyTarget(store, session)) return require('../lib/cloudAgentSanitizers').RELAY_ONLY_NO_CLOUD_QUEUE_ERROR;
     let phase;
     const postBody = method === 'POST' ? suppliedBody || await readBody(request) : null;
     if ((postBody?.prompt || postBody?.attachments?.length) && (isOrdinarySuperMaster(session) || isProjectCoordinator(session))) {

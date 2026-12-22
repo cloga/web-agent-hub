@@ -1,19 +1,149 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
-const { authenticateMemberRequest, canMemberAccessSession } = require('../lib/auth');
+const { authenticateMemberRequest, canMemberAccessSession, canMemberDispatchHost } = require('../lib/auth');
+const { resolveSessionModelPreference } = require('../lib/chatPreferences');
 const { prepareCoordinatorIngress, withAutomaticPhase } = require('../lib/coordinatorPhase');
 const { LEAD_TRIAGE_ROLE } = require('../lib/leadTriage');
 const { isPlainObject } = require('../lib/pageContext');
 const { activeProjectForLead, canRequestProjectLeadLocalEdit, isProjectCoordinator } = require('../lib/projects');
-const { sanitizeId, ROUTED_FOLLOWUP_ROLE } = require('../lib/protocol');
+const {
+  EVENT_TYPES,
+  EXECUTION_MODES,
+  ROUTED_FOLLOWUP_ROLE,
+  buildEnvelope,
+  hostGroup,
+  resolveDefaultExecutionMode,
+  sanitizeId,
+  sessionGroup,
+} = require('../lib/protocol');
 const { loadNodeAndHostMapsForSession } = require('../lib/roomParticipants');
 const { getStore } = require('../lib/store');
+const {
+  sanitizeExternalSessionId,
+  sanitizeTurnOptions,
+} = require('../lib/storeShared');
 const { isOrdinarySuperMaster } = require('../lib/superMaster');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
+const { sendToGroup } = require('../lib/webPubSub');
 
 function projectLocalEditForbidden() {
   return { status: 403, jsonBody: { error: 'Only the Project Owner can grant local execution for a Project Lead turn.' } };
+}
+
+async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHostRecord, nodeMap }) {
+  if (session.kind === 'room' || session.isSuperMaster) {
+    return {
+      status: 400,
+      jsonBody: {
+        error: 'Relay-only mode is only supported for direct sessions.',
+        code: 'RELAY_ONLY_DIRECT_ONLY',
+      },
+    };
+  }
+  const dispatchPerm = canMemberDispatchHost(member, session.hostId, session, nodeMap);
+  if (!dispatchPerm || !dispatchPerm.allowed) {
+    return { status: 403, jsonBody: { error: dispatchPerm?.reason || 'Host not permitted.' } };
+  }
+  if (Array.isArray(body.attachments) && body.attachments.length > 0) {
+    return {
+      status: 400,
+      jsonBody: {
+        error: 'Cloud file attachments are disabled in relay-only mode. Use external URLs instead.',
+        code: 'RELAY_ONLY_NO_CLOUD_ATTACHMENTS',
+      },
+    };
+  }
+  if (String(body.deliveryMode || '').trim().toLowerCase() === 'queue') {
+    return {
+      status: 400,
+      jsonBody: {
+        error: 'Cloud turn queuing is disabled in relay-only mode.',
+        code: 'RELAY_ONLY_NO_CLOUD_QUEUE',
+      },
+    };
+  }
+  if (!body.prompt) {
+    return { status: 400, jsonBody: { error: 'Prompt is required.' } };
+  }
+
+  const turnId = `t_${Date.now()}_${randomUUID().slice(0, 8)}`;
+  const messageId = `m_${turnId}`;
+  const nowIso = new Date().toISOString();
+  const resolvedModel = resolveSessionModelPreference({ session, host: targetHostRecord, bodyModel: body.model });
+  const model = typeof resolvedModel.effectiveModel === 'string' ? resolvedModel.effectiveModel.trim().slice(0, 120) : '';
+  const turnOptions = sanitizeTurnOptions(body);
+  const externalSessionId = sanitizeExternalSessionId(body.externalSessionId || session.dshSessionId || '');
+  const deliveryMode = String(body.deliveryMode || '').trim().toLowerCase() === 'steer' ? 'steer' : 'normal';
+  const rawExecMode = String(body.executionMode || '').trim().toLowerCase();
+  const executionMode = Object.values(EXECUTION_MODES).includes(rawExecMode)
+    ? rawExecMode
+    : resolveDefaultExecutionMode(member.role);
+  const sGroup = sessionGroup(sessionId);
+  const memberPayload = {
+    memberId: member.memberId,
+    displayName: member.displayName || member.memberId,
+    role: member.role,
+    workspaceKey: member.workspaceKey || '',
+  };
+
+  const env = buildEnvelope(
+    EVENT_TYPES.TURN_START,
+    {
+      prompt: body.prompt,
+      ...(model ? { model } : {}),
+      ...turnOptions,
+      ...(externalSessionId ? { externalSessionId, dshSessionId: externalSessionId } : {}),
+      relayOnly: true,
+      sessionGroup: sGroup,
+      workspacePath: session.workspacePath || '',
+      executionMode,
+      deliveryMode,
+      autoApprove: executionMode === EXECUTION_MODES.AUTOPILOT,
+      reportFailureToHub: false,
+      member: memberPayload,
+    },
+    {
+      sessionId,
+      turnId,
+      hostId: session.hostId,
+      sessionGroup: sGroup,
+    },
+  );
+
+  const delivery = await sendToGroup({
+    group: hostGroup(session.hostId),
+    message: env,
+  }).catch(() => ({ sent: false, reason: 'dispatch_exception' }));
+
+  if (!delivery || !delivery.sent) {
+    return {
+      status: 503,
+      headers: { 'Cache-Control': 'no-store' },
+      jsonBody: {
+        error: 'Relay host is offline or realtime transport unavailable.',
+        code: 'RELAY_HOST_UNAVAILABLE',
+      },
+    };
+  }
+
+  return {
+    status: 202,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: {
+      turnId,
+      relayOnly: true,
+      realtimeDispatched: true,
+      message: {
+        messageId,
+        turnId,
+        role: 'user',
+        content: body.prompt,
+        createdAt: nowIso,
+        relayOnly: true,
+      },
+    },
+  };
 }
 
 async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
@@ -29,7 +159,9 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
     return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
   }
   const { hostMap, nodeMap } = await loadNodeAndHostMapsForSession(store, session);
-  if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
+  const targetAgentNode = nodeMap.get(session.hostId) || null;
+  const targetHostRecord = hostMap.get(session.hostId) || null;
+  if (!canMemberAccessSession(member, session, targetAgentNode, nodeMap)) {
     return { status: 403, jsonBody: { error: 'Host not permitted.' } };
   }
 
@@ -45,6 +177,13 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   }
   const prompt = allowContentAlias && !Object.hasOwn(body, 'prompt') ? body.content : body.prompt;
   body = { ...body, prompt: String(prompt || '').trim() };
+
+  const isRelayOnly = session.relayOnly === true
+    || targetHostRecord?.capabilities?.relayOnly === true
+    || targetAgentNode?.capabilities?.relayOnly === true;
+  if (isRelayOnly) {
+    return handleRelayOnlyTurn({ session, sessionId, member, body, targetHostRecord, nodeMap });
+  }
 
   const queue = require('./sessionQueue');
   if (body.deliveryMode === 'queue') return queue.enqueueSessionTurn(request, body);

@@ -23,7 +23,7 @@ export const workspaceMethods = {
     if (preflightContext === null) return null;
     const bindings = payload.githubBindings ?? this.githubBindings;
     let repo = preflightContext?.repo || payload.githubContext?.repo || payload.projectRepo?.repo || payload.projectRepo || '';
-    if (!repo && !preflightContext?.profileId && workspaceDir) {
+    if (!repo && !preflightContext?.profileId && workspaceDir && this.workspaceMode === 'local') {
       if (!hasPossibleGitHubRepoBinding(bindings, this.githubPromptOptions)) return null;
       if (this.inspectGitWorkspace === inspectGitWorkspace && !hasGitWorkspace(workspaceDir)) return null;
       const workspace = await this.inspectGitWorkspace(workspaceDir, { identityOnly: true });
@@ -63,15 +63,17 @@ export const workspaceMethods = {
     const promise = Promise.resolve()
       .then(() => fn())
       .then(async (tree) => {
-        const list = await mapWithConcurrency(tree, 4, async (ws) => {
-          if (!ws?.path || ws.git || ws.managed === true) return ws;
-          try {
-            return await hasWorkspaceGitMarker(ws.path) ? { ...ws, gitWorkspace: true } : ws;
-          } catch {
-            this.logger.warn('[web-agent-hub] Could not check a workspace Git marker.');
-            return ws;
-          }
-        });
+        const list = this.workspaceMode !== 'local'
+          ? (Array.isArray(tree) ? tree : [])
+          : await mapWithConcurrency(tree, 4, async (ws) => {
+            if (!ws?.path || ws.git || ws.managed === true) return ws;
+            try {
+              return await hasWorkspaceGitMarker(ws.path) ? { ...ws, gitWorkspace: true } : ws;
+            } catch {
+              this.logger.warn('[web-agent-hub] Could not check a workspace Git marker.');
+              return ws;
+            }
+          });
         if (this.getWorkspaceTree === fn && ttl > 0) {
           this._workspaceTreeCache = { fn, at: Date.now(), value: list };
         }
@@ -161,6 +163,28 @@ export const workspaceMethods = {
     const rawPath = String(payload.path || '').trim();
     const member = payload.member || { memberId: payload.memberId || 'owner', role: payload.role || 'family', workspaceKey: payload.workspaceKey || '' };
     if (!sessionId || !requestId) return;
+
+    if (this.workspaceMode !== 'local' || this.relayOnly) {
+      if (typeof this.fetchFile === 'function') {
+        try {
+          const result = await this.fetchFile({ sessionId, requestId, path: rawPath, member, payload });
+          this.publishToSession(sessionId, 'file.ready', '', { requestId, ...(result || {}) });
+        } catch (err) {
+          this.publishToSession(sessionId, 'file.ready', '', {
+            requestId,
+            error: err && err.message ? err.message : 'Unable to fetch requested file.',
+          });
+        }
+        return;
+      }
+      this.publishToSession(sessionId, 'file.ready', '', {
+        requestId,
+        error: this.relayOnly
+          ? 'File fetch to cloud storage is disabled in relay-only mode.'
+          : 'Local file fetch is not supported in non-local workspace mode.',
+      });
+      return;
+    }
 
     try {
       const allowedRoots = await this._getAllowedDownloadRoots(member, payload.workspacePath || '');

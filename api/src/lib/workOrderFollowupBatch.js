@@ -57,7 +57,7 @@ function liveEntitledModelsOf(hostRecord) {
   if (!hostRecord || typeof hostRecord !== 'object') return [];
   if (hostRecord.modelsSource !== 'live') return [];
   const list = Array.isArray(hostRecord.models) ? hostRecord.models : [];
-  return [...new Set(list.map((m) => String(m || '').trim()).filter(Boolean))];
+  return [...new Set(list.map((m) => (typeof m === 'string' ? m.trim() : String((m && (m.id || m.name)) || '').trim())).filter(Boolean))];
 }
 
 function findLiveEntitledModel(liveModels, target) {

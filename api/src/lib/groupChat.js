@@ -340,9 +340,7 @@ function normalizeParticipantConfigs(rawConfigs, participants = [], {
   const input = (rawConfigs && typeof rawConfigs === 'object' && !Array.isArray(rawConfigs)) ? rawConfigs : {};
   const prev = (prevConfigs && typeof prevConfigs === 'object') ? prevConfigs : {};
   const isOwner = Boolean(member && member.role === 'owner');
-  const boundRepoKey = (projectRepo && typeof projectRepo === 'object' && projectRepo.repo)
-    ? String(projectRepo.repo).trim().toLowerCase()
-    : '';
+  const boundRepoKey = (projectRepo && typeof projectRepo === 'object' && projectRepo.repo) ? String(projectRepo.repo).trim().toLowerCase() : '';
 
   for (const pid of participants) {
     const raw = (input[pid] && typeof input[pid] === 'object') ? input[pid] : {};
@@ -350,13 +348,13 @@ function normalizeParticipantConfigs(rawConfigs, participants = [], {
     const hostId = sanitizeId(raw.hostId) || sanitizeId(oldCfg.hostId) || pid;
     const host = hostMap.get(hostId) || null;
     const node = nodeMap.get(hostId) || null;
-    const displayName = typeof raw.displayName === 'string'
-      ? raw.displayName.trim().slice(0, 60)
-      : '';
+    if (host?.capabilities?.relayOnly === true || node?.capabilities?.relayOnly === true) throw Object.assign(new Error('Relay-only hosts cannot join group rooms.'), { code: 'RELAY_ONLY_DIRECT_ONLY' });
+    const displayName = typeof raw.displayName === 'string' ? raw.displayName.trim().slice(0, 60) : '';
 
     // 1. Model: validate against backing host's reported models if available
     let model = typeof raw.model === 'string' ? raw.model.trim().slice(0, 80) : '';
-    if (model && host && Array.isArray(host.models) && host.models.length > 0 && !host.models.includes(model)) {
+    const hostModelIds = Array.isArray(host?.models) ? host.models.map((m) => (typeof m === 'string' ? m.trim() : String((m && (m.id || m.name)) || '').trim())).filter(Boolean) : [];
+    if (model && hostModelIds.length > 0 && !hostModelIds.includes(model)) {
       throw new Error(`节点「${(node && node.displayName) || hostId}」不支持所选模型：${model}`);
     }
 

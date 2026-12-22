@@ -15,6 +15,7 @@ const {
 } = require('../lib/auth');
 const { ROLES, sanitizeId } = require('../lib/protocol');
 const { getStore, pendingTurnDigest, sanitizeHostCapabilities } = require('../lib/store');
+const { sanitizeAdapterType, resolveAdapterTypeInput, sanitizeAdapterLabel, sanitizeHostModels, agentNodeInputCloudFields, mergeCapabilitiesMonotonic } = require('../lib/cloudAgentSanitizers');
 const { isFencedAppendPending, matchesAppendRegistration } = require('../lib/workOrderAppendLifecycle');
 const { deriveWebAuthnContext } = require('../lib/webauthn');
 const { isBackgroundWake, normalizeControlPlaneTelemetry, runnerEpoch } = require('../lib/superMaster');
@@ -413,7 +414,8 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
       else delete git.pushHealthReason;
       return { ...ws, git };
     });
-  const adapterType = (node && node.adapterType) || (hb && hb.adapterType) || 'dsh';
+  const adapterType = sanitizeAdapterType((node && node.adapterType) || (hb && hb.adapterType) || 'dsh', 'dsh');
+  const adapterLabel = sanitizeAdapterLabel((node && node.adapterLabel) || (hb && hb.adapterLabel) || '');
   const authStatus = adapterType === 'copilot-cli' ? copilotAuthStatus({ ...hb, adapterType }) : undefined;
   const version = (hb && hb.version) || '';
   const recommended = recommendedAdapterRelease(adapterType);
@@ -429,6 +431,7 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     hostId: node ? node.agentId : hb.hostId,
     displayName: (node && node.displayName) || (hb && hb.displayName) || (node ? node.agentId : hb.hostId),
     adapterType,
+    ...(adapterLabel ? { adapterLabel } : {}),
     allowedMembers: node ? node.allowedMembers : ['*'],
     hiddenWorkspaces: (node && node.hiddenWorkspaces) || {},
     managed: Boolean(node),
@@ -439,7 +442,7 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     lastSeenAt,
     startedAt: (hb && hb.startedAt) || null,
     machine: (hb && hb.machine) || '',
-    models: (hb && hb.models) || [],
+    models: sanitizeHostModels((hb && hb.models) || []),
     workspaceTree: filteredTree,
     mcpServers,
     scheduledTasks,
@@ -450,10 +453,7 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
       } } } : controlPlane,
     roles: Array.isArray(node?.roles) ? node.roles : [],
     mutedDefects: Array.isArray(node?.mutedDefects) ? node.mutedDefects : [],
-    capabilities: {
-      ...((hb && hb.capabilities && typeof hb.capabilities === 'object' && !Array.isArray(hb.capabilities)) ? hb.capabilities : {}),
-      ...((node && node.capabilities && typeof node.capabilities === 'object' && !Array.isArray(node.capabilities)) ? node.capabilities : {}),
-    },
+    capabilities: mergeCapabilitiesMonotonic(hb, node),
     ...(member && member.role === ROLES.OWNER && hb && hb.azureAuth
       ? { azureAuth: sanitizeAzureAuth(hb.azureAuth) } : {}),
     ...(member && member.role === ROLES.OWNER && hb && hb.githubAuth
@@ -627,7 +627,8 @@ async function handleHostHeartbeat(request) {
   const turnActivity = normalizeTurnActivity(body.turnActivity, incompleteActivity ? null : activeTurnIds, requestStartedAtMs);
   const startedAt = sanitizeIsoTimestamp(body.startedAt);
   const capabilities = sanitizeHostCapabilities(body.capabilities);
-  const adapterType = body.adapterType || node?.adapterType || 'dsh';
+  const adapterType = sanitizeAdapterType(body.adapterType || node?.adapterType || 'dsh', 'dsh');
+  const adapterLabel = Object.hasOwn(body, 'adapterLabel') ? sanitizeAdapterLabel(body.adapterLabel) : undefined;
   const authStatus = normalizeCopilotAuthStatus(body.copilotAuthStatus ?? body.controlPlane?.copilotAuthStatus);
   const updaterPolicy = [body.controlPlane?.autoUpdateEnabled, body.controlPlane?.autoUpdateCapable,
     body.controlPlane?.canDispatchSelfHeal];
@@ -636,6 +637,7 @@ async function handleHostHeartbeat(request) {
     hostId: hostAuth.hostId,
     displayName: body.displayName || (node && node.displayName) || hostAuth.hostId,
     adapterType,
+    ...(adapterLabel !== undefined ? { adapterLabel } : {}),
     ...(authStatus ? { copilotAuthStatus: authStatus } : {}),
     status: body.status || (capacity.busy ? 'busy' : 'online'),
     ...capacity,
@@ -643,7 +645,7 @@ async function handleHostHeartbeat(request) {
     ...normalizeHostHeartbeatTelemetry(body, requestStartedAtMs),
     activeTurnIds: incompleteActivity ? null : [...activeTurnIds],
     turnActivity,
-    models: Array.isArray(body.models) ? body.models.slice(0, 50) : [],
+    models: sanitizeHostModels(body.models),
     ...(body.modelsSource === 'live' || body.modelsSource === 'fallback' ? { modelsSource: body.modelsSource } : {}),
     workspaces: Array.isArray(body.workspaces) ? body.workspaces.slice(0, 20) : [],
     ...(hasWorkspaceTree ? { workspaceTree: sanitizeWorkspaceTree(body.workspaceTree) } : {}),
@@ -869,9 +871,7 @@ async function handleAdminCreateAgent(request) {
 
   const rawId = String(body.agentId || '').trim();
   const agentId = sanitizeId(rawId) || `agent-${crypto.randomBytes(3).toString('hex')}`;
-  const adapterType = ['dsh', 'copilot-cli', 'other'].includes(body.adapterType)
-    ? body.adapterType
-    : 'dsh';
+  const adapterType = resolveAdapterTypeInput(body, 'dsh');
   const allowedMembers = Array.isArray(body.allowedMembers) ? body.allowedMembers : ['owner'];
 
   const store = getStore();
@@ -889,7 +889,7 @@ async function handleAdminCreateAgent(request) {
   const saved = await store.saveAgentNode({
     agentId,
     displayName,
-    adapterType,
+    adapterType, ...agentNodeInputCloudFields(body),
     tokenHash,
     allowedMembers,
     roles: body.roles,
@@ -936,7 +936,7 @@ async function handleAdminUpdateAgent(request) {
   const saved = await store.saveAgentNode({
     agentId,
     displayName: body.displayName ? String(body.displayName).trim().slice(0, 60) : existing.displayName,
-    adapterType: ['dsh', 'copilot-cli', 'other'].includes(body.adapterType) ? body.adapterType : existing.adapterType,
+    adapterType: resolveAdapterTypeInput(body, existing.adapterType), ...agentNodeInputCloudFields(body),
     allowedMembers: Array.isArray(body.allowedMembers) ? body.allowedMembers : existing.allowedMembers,
     hiddenWorkspaces: body.hiddenWorkspaces !== undefined ? body.hiddenWorkspaces : existing.hiddenWorkspaces,
     ...(Object.hasOwn(body, 'defaultCopilotAccount') ? { defaultCopilotAccount: sanitizeCopilotAccountLogin(body.defaultCopilotAccount) } : {}),
@@ -1093,9 +1093,7 @@ async function handleAdminCreateHostPairingCode(request) {
     body = {};
   }
 
-  const adapterType = ['dsh', 'copilot-cli', 'other'].includes(body.adapterType)
-    ? body.adapterType
-    : 'copilot-cli';
+  const adapterType = resolveAdapterTypeInput(body, 'copilot-cli');
   const agentId = sanitizeId(body.agentId || '');
   const displayName = String(body.displayName || '').trim().slice(0, 60);
   const allowedMembers = Array.isArray(body.allowedMembers) && body.allowedMembers.length > 0
@@ -1164,7 +1162,7 @@ async function handleHostPair(request) {
 
   const requestedAgentId = sanitizeId(body.agentId || body.hostId || '');
   const agentId = record.agentId || requestedAgentId || `agent-${crypto.randomBytes(3).toString('hex')}`;
-  const adapterType = record.adapterType || (['dsh', 'copilot-cli', 'other'].includes(body.adapterType) ? body.adapterType : 'copilot-cli');
+  const adapterType = record.adapterType || resolveAdapterTypeInput(body, 'copilot-cli');
   const displayName = (record.displayName || String(body.displayName || '').trim() || agentId).slice(0, 60);
 
   const hostToken = crypto.randomBytes(32).toString('base64url');

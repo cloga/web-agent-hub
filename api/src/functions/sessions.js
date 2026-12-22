@@ -19,6 +19,7 @@ const { rolloverCoordinatorAfterTurn } = require('../lib/coordinatorPhase');
 const { handleSubmitTurn, projectLocalEditForbidden } = require('./sessionTurnIngress');
 const { coordinatorContextSwitchReason } = require('../lib/coordinatorContext');
 const { normalizeNativeCompaction } = require('../lib/storeShared');
+const { isRelayOnlyTarget, RELAY_ONLY_NO_CLOUD_STORAGE_ERROR, messageRichFields, sanitizeTurnOptions } = require('../lib/cloudAgentSanitizers');
 const { resolveInteractiveTurnPolicy } = require('../lib/interactiveTurnPolicy');
 const {
   resolveSessionModelPreference,
@@ -262,9 +263,11 @@ async function handleListMessages(request) {
     || (before && after) || [before, after].some((cursor) => cursor && sanitizeId(cursor) !== cursor)) {
     return { status: 400, jsonBody: { error: 'Supply limit=1..200 and at most one valid before/after messageId.' } };
   }
-  const page = await store.listMessagePage(sessionId, { limit: limitValue === null ? 150 : Number(limitValue), before, after });
+  const isRelayOnly = await isRelayOnlyTarget(store, session, hostMap, nodeMap);
+  const page = isRelayOnly ? { messages: [], hasMore: false, nextCursor: null }
+    : await store.listMessagePage(sessionId, { limit: limitValue === null ? 150 : Number(limitValue), before, after });
   if (!page) return { status: 404, jsonBody: { error: 'Message cursor not found.' } };
-  const rawMessages = page.messages.filter((message) => !isLeadTriageHandbackMessage(message) && !(member && message?.hidden === true));
+  const rawMessages = isRelayOnly ? [] : page.messages.filter((message) => !isLeadTriageHandbackMessage(message) && !(member && message?.hidden === true));
   const dshFallbackSid = session.kind === 'room'
     ? `hub-${crypto.createHash('sha256').update(String(sessionId)).digest('hex').slice(0, 32)}`
     : '';
@@ -285,20 +288,13 @@ async function handleListMessages(request) {
   if (member && !before && !after && session.kind !== 'room' && !session.isSuperMaster && session.hostId) {
     const hostOnline = Boolean(hostMap && isHostOnline(hostMap.get(session.hostId)));
     const knownHistoryRevision = params.get('knownHistoryRevision') || '';
-    const syncEnv = buildEnvelope(
-      'session.sync',
-      {
-        dshSessionId: session.dshSessionId || '',
-        ...(/^[a-f0-9]{64}$/.test(knownHistoryRevision) ? { knownHistoryRevision } : {}),
-      },
-      { sessionId, hostId: session.hostId, sessionGroup: sessionGroup(sessionId) },
-    );
-    const dispatch = await sendToGroup({
-      group: hostGroup(session.hostId),
-      message: syncEnv,
-    }).catch(() => ({ sent: false }));
+    const syncEnv = buildEnvelope('session.sync', {
+      dshSessionId: session.dshSessionId || '', ...(isRelayOnly ? { relayOnly: true } : {}),
+      ...(/^[a-f0-9]{64}$/.test(knownHistoryRevision) ? { knownHistoryRevision } : {}),
+    }, { sessionId, hostId: session.hostId, sessionGroup: sessionGroup(sessionId) });
+    const dispatch = await sendToGroup({ group: hostGroup(session.hostId), message: syncEnv }).catch(() => ({ sent: false }));
     const sent = Boolean(dispatch && dispatch.sent);
-    syncRequested = Boolean(session.dshSessionId && sent);
+    syncRequested = Boolean((session.dshSessionId || isRelayOnly) && sent);
     liveSyncRequested = Boolean(hostOnline && sent);
   }
   let responseSession = session;
@@ -358,7 +354,9 @@ async function handleListMessages(request) {
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
       session: redacted.session,
-      ...(page || {}), messages: redacted.messages, syncRequested, liveSyncRequested,
+      ...(page || {}), messages: isRelayOnly ? [] : redacted.messages,
+      ...(isRelayOnly ? { relayOnly: true } : {}),
+      syncRequested, liveSyncRequested,
     },
   };
 }
@@ -387,9 +385,8 @@ async function handleAppendMessage(request, {
       ? getRoomHostIds(session).includes(hostAuth.hostId)
       : session.hostId === hostAuth.hostId
   );
-  if (!authorizedHost) {
-    return { status: 403, jsonBody: { error: 'Only an assigned host adapter can persist assistant messages.' } };
-  }
+  if (!authorizedHost) return { status: 403, jsonBody: { error: 'Only an assigned host adapter can persist assistant messages.' } };
+  if (!isRoom && await isRelayOnlyTarget(store, session)) return RELAY_ONLY_NO_CLOUD_STORAGE_ERROR;
 
   let body = {};
   try {
@@ -526,7 +523,7 @@ async function handleAppendMessage(request, {
     role: body.role === 'system' ? 'system' : 'assistant',
     content,
     attachments: Array.isArray(body.attachments) ? body.attachments : [],
-    artifacts: Array.isArray(body.artifacts) ? body.artifacts : [],
+    artifacts: Array.isArray(body.artifacts) ? body.artifacts : [], ...messageRichFields(body),
     toolEvents: sanitizeToolEvents(body.toolEvents),
     senderHostId: hostAuth.hostId,
     ...(body.role === 'assistant' && (hasVisibleAssistantPayload || (!isRoom && !session.isSuperMaster && body.toolCallCount > 0))
@@ -2240,7 +2237,7 @@ async function submitDirectTurn({
       attachments,
       model: model.effectiveModel || undefined,
       ...(model.useHostDefaultModel ? { useHostDefaultModel: true } : {}),
-      ...(effectiveCopilotAccount ? { copilotAccount: effectiveCopilotAccount } : {}),
+      ...(effectiveCopilotAccount ? { copilotAccount: effectiveCopilotAccount } : {}), ...sanitizeTurnOptions(body),
       executionMode: effectiveExecutionMode,
       deliveryMode,
       ...((body.fleetMode === true || /^\/fleet(?:\s+[\s\S]*)?$/i.test(String(body.prompt || '').trim())) && effectiveExecutionMode !== 'readonly' && !isSuperMasterTurn && session.kind !== 'room' ? { fleetMode: true } : {}),

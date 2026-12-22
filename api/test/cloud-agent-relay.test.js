@@ -1,0 +1,840 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  sha256Hex,
+  signSessionToken,
+  buildSessionCookie,
+} = require('../src/lib/auth');
+const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
+const {
+  sanitizeAdapterType,
+  sanitizeAdapterLabel,
+  sanitizeHostCapabilities,
+  sanitizeHostModels,
+  sanitizeMessageCitations,
+  sanitizeExternalArtifacts,
+  sanitizeTurnOptions,
+} = require('../src/lib/storeShared');
+const {
+  handleHostHeartbeat,
+  handleListHosts,
+  handleAdminCreateAgent,
+  handleAdminUpdateAgent,
+} = require('../src/functions/hosts');
+const {
+  handleCreateSession,
+  handleUpdateSession,
+  handleSubmitTurn,
+  handleAppendMessage,
+  handleListMessages,
+  handleCreateShare,
+  handleCreateRoomArtifact,
+  handleSendPeerMessage,
+} = require('../src/functions/sessions');
+const {
+  handlePresignAttachment,
+  handleUploadAttachment,
+} = require('../src/functions/attachments');
+const { handleSessionQueue } = require('../src/functions/sessionQueue');
+
+function makeEnv() {
+  return {
+    HUB_SESSION_SECRET: 'test-cloud-relay-secret-key-9876543210',
+    HUB_MEMBERS_JSON: JSON.stringify([
+      {
+        memberId: 'owner',
+        displayName: 'Owner',
+        role: 'owner',
+        passcode: `sha256:${sha256Hex('owner-pass')}`,
+        allowedHosts: ['*'],
+      },
+    ]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({
+      'cloud-relay-1': 'secret-cloud-relay-token',
+      'cloud-normal-1': 'secret-cloud-normal-token',
+      'local-pc-1': 'secret-local-token',
+      'copilot-a-relay': 'secret-copilot-relay-token',
+      'copilot-z-normal': 'secret-copilot-normal-token',
+    }),
+    WEB_PUBSUB_CONNECTION_STRING:
+      'Endpoint=https://unit-test.webpubsub.local;AccessKey=dGVzdC1hY2Nlc3Mta2V5LTEyMzQ1Njc4OTA=;Version=1.0;',
+  };
+}
+
+function makeReq({ method = 'POST', url = 'http://localhost/api/test', headers = {}, body = null, params = {}, query = {} } = {}) {
+  return {
+    method,
+    url,
+    headers: {
+      get(name) {
+        const lower = name.toLowerCase();
+        for (const [k, v] of Object.entries(headers)) {
+          if (k.toLowerCase() === lower) return v;
+        }
+        return null;
+      },
+    },
+    params,
+    query,
+    async json() {
+      if (body === null) throw new Error('No body');
+      return body;
+    },
+  };
+}
+
+function ownerHeaders(env) {
+  const token = signSessionToken('owner', env);
+  const cookie = buildSessionCookie(token).split(';')[0];
+  return { cookie };
+}
+
+test('storeShared sanitizers validate custom adapterType, adapterLabel, grouped models, capabilities, citations, and externalArtifacts', () => {
+  assert.equal(sanitizeAdapterType('dsh'), 'dsh');
+  assert.equal(sanitizeAdapterType('copilot-cli'), 'copilot-cli');
+  assert.equal(sanitizeAdapterType('other'), 'other');
+  assert.equal(sanitizeAdapterType('cloud-agent'), 'cloud-agent');
+  assert.equal(sanitizeAdapterType('Custom-Worker-2'), 'custom-worker-2');
+  assert.equal(sanitizeAdapterType('bad slug!'), 'other');
+  assert.equal(sanitizeAdapterType('1starts-with-digit'), 'other');
+  assert.equal(sanitizeAdapterType('a'), 'other');
+
+  assert.equal(sanitizeAdapterLabel('  Cloud\x00\nWorker  '), 'Cloud  Worker');
+  assert.equal(sanitizeAdapterLabel('x'.repeat(80)).length, 48);
+
+  const models = sanitizeHostModels([
+    { id: 'model-alpha', label: 'Model Alpha', group: 'Reasoning' },
+    { id: 'model-beta', label: 'Model Beta' },
+    { id: '', label: 'Skip Me' },
+  ]);
+  assert.deepEqual(models, [
+    { id: 'model-alpha', label: 'Model Alpha', group: 'Reasoning' },
+    { id: 'model-beta', label: 'Model Beta' },
+  ]);
+
+  const caps = sanitizeHostCapabilities({
+    unifiedPremerge: true,
+    workspaceMode: 'cloud',
+    relayOnly: true,
+    subModes: [
+      { id: 'research', label: 'Deep Research', group: 'Analysis' },
+      { id: 'quick', label: 'Quick Answer' },
+      { id: '', label: 'Invalid' },
+    ],
+    supportsFileFetch: false,
+    supportsRepoInit: false,
+    supportsMcp: false,
+    supportsSteer: true,
+    supportsApprovals: false,
+    supportsQuestions: false,
+    supportsCitations: true,
+    supportsExternalArtifacts: true,
+    supportsNamedAgents: true,
+    supportsContextFileUrls: true,
+  });
+  assert.equal(caps.unifiedPremerge, true);
+  assert.equal(caps.workspaceMode, 'cloud');
+  assert.equal(caps.relayOnly, true);
+  assert.deepEqual(caps.subModes, [
+    { id: 'research', label: 'Deep Research', group: 'Analysis' },
+    { id: 'quick', label: 'Quick Answer' },
+  ]);
+  assert.equal(caps.supportsFileFetch, false);
+  assert.equal(caps.supportsCitations, true);
+  assert.equal(caps.supportsExternalArtifacts, true);
+  assert.equal(caps.supportsNamedAgents, true);
+  assert.equal(caps.supportsContextFileUrls, true);
+
+  const citations = sanitizeMessageCitations([
+    { title: 'Design Doc', url: 'https://docs.example.test/design', source: 'Wiki', snippet: 'Architecture overview', label: '[1]' },
+    { title: 'Title Only Without Url' },
+    { title: 'XSS Link', url: 'javascript:alert(1)' },
+    { url: 'data:text/html,<script>alert(1)</script>' },
+    { url: 'vbscript:msgbox(1)' },
+    { title: '', url: 'not-a-url' },
+  ]);
+  assert.equal(citations.length, 3);
+  assert.equal(citations[0].url, 'https://docs.example.test/design');
+  assert.equal(citations[1].title, 'Title Only Without Url');
+  assert.equal(citations[2].title, 'XSS Link');
+  assert.equal(citations[2].url, undefined);
+
+  const artifacts = sanitizeExternalArtifacts([
+    { title: 'Q4 Report', url: 'https://artifacts.example.test/q4', kind: 'report', subtitle: 'Updated today', badge: 'Draft' },
+    { title: 'Bad JS', url: 'javascript:alert(1)' },
+    { title: 'Bad Data', url: 'data:text/plain;base64,SGk=' },
+    { title: '', url: 'https://artifacts.example.test/no-title' },
+    { title: 'No URL' },
+  ]);
+  assert.deepEqual(artifacts, [
+    { title: 'Q4 Report', url: 'https://artifacts.example.test/q4', kind: 'report', subtitle: 'Updated today', badge: 'Draft' },
+  ]);
+
+  const turnOpts = sanitizeTurnOptions({
+    subMode: 'research',
+    namedAgentId: 'agent-analyst-1',
+    timeZone: 'America/Los_Angeles',
+    contextFileUrls: [
+      'https://files.example.test/a.pdf',
+      'javascript:alert(1)',
+      'https://files.example.test/a.pdf',
+      'http://files.example.test/b.md',
+    ],
+  });
+  assert.deepEqual(turnOpts, {
+    subMode: 'research',
+    namedAgentId: 'agent-analyst-1',
+    timeZone: 'America/Los_Angeles',
+    contextFileUrls: [
+      'https://files.example.test/a.pdf',
+      'http://files.example.test/b.md',
+    ],
+  });
+});
+
+test('MemoryStore persists citations, externalArtifacts, relayOnly, adapterLabel, and custom adapterType', async () => {
+  const store = new MemoryStore();
+  await store.upsertHost({
+    hostId: 'cloud-normal-1',
+    displayName: 'Cloud Normal',
+    adapterType: 'cloud-agent',
+    adapterLabel: 'Cloud Agent',
+    models: [{ id: 'fast-1', label: 'Fast 1', group: 'Standard' }],
+    capabilities: { workspaceMode: 'cloud', supportsCitations: true, supportsExternalArtifacts: true },
+  });
+  const host = await store.getHost('cloud-normal-1');
+  assert.equal(host.adapterType, 'cloud-agent');
+  assert.equal(host.adapterLabel, 'Cloud Agent');
+  assert.deepEqual(host.models, [{ id: 'fast-1', label: 'Fast 1', group: 'Standard' }]);
+  assert.equal(host.capabilities.workspaceMode, 'cloud');
+  assert.equal(host.capabilities.supportsCitations, true);
+
+  const relaySession = await store.createSession({
+    memberId: 'owner',
+    hostId: 'cloud-normal-1',
+    agentType: 'cloud-agent',
+    adapterLabel: 'Cloud Agent',
+    relayOnly: true,
+    workspacePath: 'virtual://cloud-space',
+  });
+  assert.equal(relaySession.agentType, 'cloud-agent');
+  assert.equal(relaySession.adapterLabel, 'Cloud Agent');
+  assert.equal(relaySession.relayOnly, true);
+  await assert.rejects(
+    () => store.appendMessage(relaySession.sessionId, { turnId: 't_blocked', role: 'assistant', content: 'blocked' }),
+    (err) => err && err.code === 'RELAY_ONLY_NO_CLOUD_STORAGE',
+  );
+
+  const session = await store.createSession({
+    memberId: 'owner',
+    hostId: 'cloud-normal-1',
+    agentType: 'cloud-agent',
+    adapterLabel: 'Cloud Agent',
+    workspacePath: 'virtual://cloud-space',
+  });
+  assert.equal(session.agentType, 'cloud-agent');
+  assert.equal(session.adapterLabel, 'Cloud Agent');
+  assert.equal(session.relayOnly, undefined);
+
+  const savedMsg = await store.appendMessage(session.sessionId, {
+    turnId: 't_1',
+    role: 'assistant',
+    content: 'Summary with sources',
+    citations: [
+      { title: 'Spec', url: 'https://example.test/spec', source: 'Docs' },
+      { url: 'javascript:evil()' },
+    ],
+    externalArtifacts: [
+      { title: 'Deck', url: 'https://example.test/deck', kind: 'slides' },
+      { title: 'Unsafe', url: 'data:text/html,bad' },
+    ],
+  });
+  assert.equal(savedMsg.citations.length, 1);
+  assert.equal(savedMsg.citations[0].url, 'https://example.test/spec');
+  assert.equal(savedMsg.externalArtifacts.length, 1);
+  assert.equal(savedMsg.externalArtifacts[0].kind, 'slides');
+
+  const listed = await store.listMessages(session.sessionId);
+  assert.equal(listed.length, 1);
+  assert.deepEqual(listed[0].citations, savedMsg.citations);
+  assert.deepEqual(listed[0].externalArtifacts, savedMsg.externalArtifacts);
+});
+
+test('hosts heartbeat, GET /api/hosts, and admin node CRUD preserve custom adapterType, adapterLabel, grouped models, and capabilities', async (t) => {
+  const previous = { ...process.env };
+  const env = makeEnv();
+  Object.assign(process.env, env);
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => {
+    resetStoreForTest(null);
+    for (const key of Object.keys(process.env)) {
+      if (!(key in previous)) delete process.env[key];
+    }
+    Object.assign(process.env, previous);
+  });
+
+  const hbRes = await handleHostHeartbeat(makeReq({
+    headers: {
+      'x-hub-host-id': 'cloud-relay-1',
+      'x-hub-host-token': 'secret-cloud-relay-token',
+    },
+    body: {
+      displayName: 'Cloud Relay Worker',
+      adapterType: 'cloud-agent',
+      adapterLabel: 'Cloud Relay',
+      models: [
+        { id: 'balanced', label: 'Balanced', group: 'Default' },
+        { id: 'deep', label: 'Deep Think', group: 'Advanced' },
+      ],
+      capabilities: {
+        workspaceMode: 'cloud',
+        relayOnly: true,
+        subModes: [{ id: 'chat', label: 'Chat' }, { id: 'analyst', label: 'Analyst', group: 'Pro' }],
+        supportsCitations: true,
+        supportsExternalArtifacts: true,
+        supportsFileFetch: false,
+      },
+    },
+  }));
+  assert.equal(hbRes.status, 200);
+
+  const listRes = await handleListHosts(makeReq({ method: 'GET', headers: ownerHeaders(env) }));
+  assert.equal(listRes.status, 200);
+  const listed = listRes.jsonBody.hosts.find((h) => h.hostId === 'cloud-relay-1');
+  assert.ok(listed);
+  assert.equal(listed.adapterType, 'cloud-agent');
+  assert.equal(listed.adapterLabel, 'Cloud Relay');
+  assert.deepEqual(listed.models, [
+    { id: 'balanced', label: 'Balanced', group: 'Default' },
+    { id: 'deep', label: 'Deep Think', group: 'Advanced' },
+  ]);
+  assert.equal(listed.capabilities.workspaceMode, 'cloud');
+  assert.equal(listed.capabilities.relayOnly, true);
+  assert.equal(listed.capabilities.subModes.length, 2);
+
+  const createNodeRes = await handleAdminCreateAgent(makeReq({
+    headers: ownerHeaders(env),
+    body: {
+      agentId: 'custom-worker-9',
+      displayName: 'Custom Node',
+      adapterType: 'custom-worker',
+      adapterLabel: 'Custom Worker',
+      capabilities: { workspaceMode: 'none', supportsNamedAgents: true },
+    },
+  }));
+  assert.equal(createNodeRes.status, 201);
+  assert.equal(createNodeRes.jsonBody.agent.adapterType, 'custom-worker');
+  assert.equal(createNodeRes.jsonBody.agent.adapterLabel, 'Custom Worker');
+  assert.equal(createNodeRes.jsonBody.agent.capabilities.workspaceMode, 'none');
+
+  const patchNodeRes = await handleAdminUpdateAgent(makeReq({
+    method: 'PATCH',
+    headers: ownerHeaders(env),
+    params: { agentId: 'custom-worker-9' },
+    body: {
+      adapterType: 'cloud-agent',
+      adapterLabel: 'Updated Cloud',
+      capabilities: { workspaceMode: 'cloud', relayOnly: true },
+    },
+  }));
+  assert.equal(patchNodeRes.status, 200);
+  assert.equal(patchNodeRes.jsonBody.agent.adapterType, 'cloud-agent');
+  assert.equal(patchNodeRes.jsonBody.agent.adapterLabel, 'Updated Cloud');
+  assert.equal(patchNodeRes.jsonBody.agent.capabilities.relayOnly, true);
+});
+
+test('Pure Relay Mode end-to-end server contract enforces zero cloud persistence and dispatches turn.start over Web PubSub', async (t) => {
+  const previous = { ...process.env };
+  const originalFetch = globalThis.fetch;
+  const env = makeEnv();
+  Object.assign(process.env, env);
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+
+  const dispatchedFrames = [];
+  let failPubSub = false;
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes('unit-test.webpubsub.local')) {
+      if (failPubSub) {
+        return { ok: false, status: 503, text: async () => 'service unavailable' };
+      }
+      dispatchedFrames.push({
+        url: String(url),
+        body: opts && opts.body ? JSON.parse(opts.body) : null,
+      });
+      return { ok: true, status: 202, text: async () => '' };
+    }
+    return originalFetch(url, opts);
+  };
+
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    resetStoreForTest(null);
+    for (const key of Object.keys(process.env)) {
+      if (!(key in previous)) delete process.env[key];
+    }
+    Object.assign(process.env, previous);
+  });
+
+  await handleHostHeartbeat(makeReq({
+    headers: { 'x-hub-host-id': 'cloud-relay-1', 'x-hub-host-token': 'secret-cloud-relay-token' },
+    body: {
+      displayName: 'Cloud Relay',
+      adapterType: 'cloud-agent',
+      adapterLabel: 'Zero-Persist Relay',
+      capabilities: { workspaceMode: 'cloud', relayOnly: true, supportsCitations: true },
+    },
+  }));
+  await handleHostHeartbeat(makeReq({
+    headers: { 'x-hub-host-id': 'local-pc-1', 'x-hub-host-token': 'secret-local-token' },
+    body: {
+      displayName: 'Local PC',
+      adapterType: 'dsh',
+      capabilities: { workspaceMode: 'local' },
+    },
+  }));
+
+  const headers = ownerHeaders(env);
+
+  // Local host ignores raw client-supplied workspacePath (never trusts unwhitelisted paths) and rejects ungrouped creation.
+  const localRawPathRes = await handleCreateSession(makeReq({
+    headers,
+    body: { hostId: 'local-pc-1', workspacePath: 'relative/not-allowed' },
+  }));
+  assert.equal(localRawPathRes.status, 201);
+  assert.equal(localRawPathRes.jsonBody.session.workspacePath, '');
+  const localUngroupedRes = await handleCreateSession(makeReq({
+    headers,
+    body: { hostId: 'local-pc-1', workspaceId: '__ungrouped__' },
+  }));
+  assert.equal(localUngroupedRes.status, 400);
+
+  // Relay-only host rejects room sessions.
+  const roomRes = await handleCreateSession(makeReq({
+    headers,
+    body: { kind: 'room', hostId: 'cloud-relay-1', participants: ['cloud-relay-1', 'local-pc-1'] },
+  }));
+  assert.equal(roomRes.status, 400);
+  assert.equal(roomRes.jsonBody.code, 'RELAY_ONLY_DIRECT_ONLY');
+
+  // Direct session on relay-only cloud host succeeds with empty/virtual workspace and forces relayOnly: true.
+  const createRes = await handleCreateSession(makeReq({
+    headers,
+    body: { hostId: 'cloud-relay-1', workspacePath: 'virtual://workspace-a', title: 'Private Relay Chat' },
+  }));
+  assert.equal(createRes.status, 201);
+  const session = createRes.jsonBody.session;
+  assert.equal(session.agentType, 'cloud-agent');
+  assert.equal(session.adapterLabel, 'Zero-Persist Relay');
+  assert.equal(session.relayOnly, true);
+  assert.equal(session.workspacePath, 'virtual://workspace-a');
+  assert.equal(session.dshSessionId, '');
+
+  // Reject attachments on relay-only turn submit.
+  const attSubmitRes = await handleSubmitTurn(makeReq({
+    headers,
+    params: { sessionId: session.sessionId },
+    body: { prompt: 'Check file', attachments: [{ id: 'a1', name: 'doc.txt', url: 'https://example.test/doc.txt' }] },
+  }));
+  assert.equal(attSubmitRes.status, 400);
+  assert.equal(attSubmitRes.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_ATTACHMENTS');
+
+  // Reject deliveryMode === 'queue' on relay-only turn submit.
+  const queueSubmitRes = await handleSubmitTurn(makeReq({
+    headers,
+    params: { sessionId: session.sessionId },
+    body: { prompt: 'Queue me', deliveryMode: 'queue' },
+  }));
+  assert.equal(queueSubmitRes.status, 400);
+  assert.equal(queueSubmitRes.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_QUEUE');
+
+  // Reject queue route mutations on relay-only session.
+  const queueRouteRes = await handleSessionQueue(makeReq({
+    method: 'POST',
+    headers,
+    params: { sessionId: session.sessionId },
+    body: { prompt: 'Queue item' },
+  }));
+  assert.equal(queueRouteRes.status, 400);
+  assert.equal(queueRouteRes.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_QUEUE');
+
+  // Successful relay-only turn submit dispatches over Web PubSub and persists ZERO messages / ZERO pending turns.
+  dispatchedFrames.length = 0;
+  const submitRes = await handleSubmitTurn(makeReq({
+    headers,
+    params: { sessionId: session.sessionId },
+    body: {
+      prompt: 'Sensitive prompt that must never touch cloud storage',
+      model: 'balanced',
+      subMode: 'research',
+      namedAgentId: 'agent-briefing',
+      timeZone: 'UTC',
+      contextFileUrls: ['https://files.example.test/brief.pdf', 'javascript:alert(1)'],
+      externalSessionId: 'ext-conv-42',
+    },
+  }));
+  assert.equal(submitRes.status, 202);
+  assert.equal(submitRes.jsonBody.relayOnly, true);
+  assert.equal(submitRes.jsonBody.realtimeDispatched, true);
+  assert.equal(submitRes.jsonBody.message.role, 'user');
+  assert.equal(submitRes.jsonBody.message.relayOnly, true);
+  assert.equal(submitRes.jsonBody.message.content, 'Sensitive prompt that must never touch cloud storage');
+
+  assert.equal((await store.listMessages(session.sessionId)).length, 0);
+  assert.equal((await store.listPendingTurns('cloud-relay-1')).length, 0);
+  assert.equal((await store.getSession(session.sessionId)).title, 'Private Relay Chat');
+
+  assert.equal(dispatchedFrames.length, 1);
+  assert.ok(dispatchedFrames[0].url.includes(encodeURIComponent('host:cloud-relay-1')));
+  const envFrame = dispatchedFrames[0].body;
+  assert.equal(envFrame.type, 'turn.start');
+  assert.equal(envFrame.sessionId, session.sessionId);
+  assert.equal(envFrame.turnId, submitRes.jsonBody.turnId);
+  assert.equal(envFrame.payload.relayOnly, true);
+  assert.equal(envFrame.payload.prompt, 'Sensitive prompt that must never touch cloud storage');
+  assert.equal(envFrame.payload.subMode, 'research');
+  assert.equal(envFrame.payload.namedAgentId, 'agent-briefing');
+  assert.equal(envFrame.payload.timeZone, 'UTC');
+  assert.deepEqual(envFrame.payload.contextFileUrls, ['https://files.example.test/brief.pdf']);
+  assert.equal(envFrame.payload.externalSessionId, 'ext-conv-42');
+  assert.equal(envFrame.payload.workspacePath, 'virtual://workspace-a');
+
+  // If Web PubSub fails, return 503 RELAY_HOST_UNAVAILABLE and NEVER persist to pending turns.
+  failPubSub = true;
+  const offlineRes = await handleSubmitTurn(makeReq({
+    headers,
+    params: { sessionId: session.sessionId },
+    body: { prompt: 'Offline test prompt' },
+  }));
+  assert.equal(offlineRes.status, 503);
+  assert.equal(offlineRes.jsonBody.code, 'RELAY_HOST_UNAVAILABLE');
+  assert.equal((await store.listMessages(session.sessionId)).length, 0);
+  assert.equal((await store.listPendingTurns('cloud-relay-1')).length, 0);
+  failPubSub = false;
+
+  // Reject POST /messages on relay-only session with 403 RELAY_ONLY_NO_CLOUD_STORAGE.
+  const appendRes = await handleAppendMessage(makeReq({
+    headers: { 'x-hub-host-id': 'cloud-relay-1', 'x-hub-host-token': 'secret-cloud-relay-token' },
+    params: { sessionId: session.sessionId },
+    body: { turnId: submitRes.jsonBody.turnId, role: 'assistant', content: 'Must not be saved' },
+  }));
+  assert.equal(appendRes.status, 403);
+  assert.equal(appendRes.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_STORAGE');
+  assert.equal((await store.listMessages(session.sessionId)).length, 0);
+
+  // Reject attachment presign & upload on relay-only session with 403 RELAY_ONLY_NO_CLOUD_STORAGE.
+  const presignRes = await handlePresignAttachment(makeReq({
+    headers,
+    params: { sessionId: session.sessionId },
+    body: { sessionId: session.sessionId, name: 'report.pdf', contentType: 'application/pdf', size: 1024 },
+  }));
+  assert.equal(presignRes.status, 403);
+  assert.equal(presignRes.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_STORAGE');
+
+  const uploadRes = await handleUploadAttachment(makeReq({
+    headers,
+    params: { sessionId: session.sessionId },
+    body: { name: 'report.txt', contentType: 'text/plain', dataBase64: Buffer.from('hello').toString('base64') },
+  }));
+  assert.equal(uploadRes.status, 403);
+  assert.equal(uploadRes.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_STORAGE');
+
+  // Reject share link creation on relay-only session with 403 RELAY_ONLY_NO_CLOUD_STORAGE.
+  const shareRes = await handleCreateShare(makeReq({
+    headers,
+    params: { sessionId: session.sessionId },
+    body: {},
+  }));
+  assert.equal(shareRes.status, 403);
+  assert.equal(shareRes.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_STORAGE');
+
+  // GET /messages triggers session.sync with relayOnly: true and returns empty cloud message list.
+  dispatchedFrames.length = 0;
+  const listMsgRes = await handleListMessages(makeReq({
+    method: 'GET',
+    url: `http://localhost/api/sessions/${session.sessionId}/messages`,
+    headers,
+    params: { sessionId: session.sessionId },
+  }));
+  assert.equal(listMsgRes.status, 200);
+  assert.deepEqual(listMsgRes.jsonBody.messages, []);
+  assert.equal(listMsgRes.jsonBody.relayOnly, true);
+  assert.equal(listMsgRes.jsonBody.syncRequested, true);
+  assert.equal(dispatchedFrames.length, 1);
+  assert.equal(dispatchedFrames[0].body.type, 'session.sync');
+  assert.equal(dispatchedFrames[0].body.payload.relayOnly, true);
+
+  // Relay-only host authenticating via hostAuth cannot upload/presign attachments even without sessionId.
+  const hostNoSidPresign = await handlePresignAttachment(makeReq({
+    headers: { 'x-hub-host-id': 'cloud-relay-1', 'x-hub-host-token': 'secret-cloud-relay-token' },
+    body: { memberId: 'owner-1', filename: 'leak.txt', mime: 'text/plain', size: 10 },
+  }));
+  assert.equal(hostNoSidPresign.status, 403);
+  assert.equal(hostNoSidPresign.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_STORAGE');
+
+  // Defense-in-depth: store.appendMessage rejects relayOnly sessions directly.
+  await assert.rejects(
+    () => store.appendMessage(session.sessionId, { role: 'assistant', content: 'blocked' }),
+    (err) => err && err.code === 'RELAY_ONLY_NO_CLOUD_STORAGE',
+  );
+
+  // Room PATCH cannot add a relayOnly host participant.
+  const localRoomRes = await handleCreateSession(makeReq({
+    headers,
+    body: { kind: 'room', title: 'Local Room', participants: ['local-pc-1'] },
+  }));
+  assert.equal(localRoomRes.status, 201);
+  const patchRoomRes = await handleUpdateSession(makeReq({
+    method: 'PATCH',
+    headers,
+    params: { sessionId: localRoomRes.jsonBody.session.sessionId },
+    body: { participants: ['local-pc-1', 'cloud-relay-1'] },
+  }));
+  assert.equal(patchRoomRes.status, 400);
+  assert.equal(patchRoomRes.jsonBody.code, 'RELAY_ONLY_DIRECT_ONLY');
+
+  // Creating a child session from a relay-only sourceSessionId does NOT persist a dispatch notice into the relay-only source session.
+  const childFromRelayRes = await handleCreateSession(makeReq({
+    headers,
+    body: { hostId: 'local-pc-1', sourceSessionId: session.sessionId, title: 'Spawned Task' },
+  }));
+  assert.equal(childFromRelayRes.status, 201);
+  assert.equal((await store.listMessages(session.sessionId)).length, 0);
+
+  // Pinned chatPreferences.model is honored on relayOnly turns when body.model is omitted.
+  const pinRes = await handleUpdateSession(makeReq({
+    method: 'PATCH',
+    headers,
+    params: { sessionId: session.sessionId },
+    body: { chatPreferences: { model: { expectedRevision: 0, value: { mode: 'pinned', id: 'deep-mode' } } } },
+  }));
+  assert.equal(pinRes.status, 200);
+  dispatchedFrames.length = 0;
+  const pinnedTurnRes = await handleSubmitTurn(makeReq({
+    headers,
+    params: { sessionId: session.sessionId },
+    body: { prompt: 'Run with pinned model' },
+  }));
+  assert.equal(pinnedTurnRes.status, 202);
+  const pinnedFrame = dispatchedFrames.find((f) => f.body?.type === 'turn.start');
+  assert.equal(pinnedFrame.body.payload.model, 'deep-mode');
+
+  // Peer-message between a local session and a relay-only session fails closed.
+  const peerRes = await handleSendPeerMessage(makeReq({
+    headers: { 'x-hub-host-id': 'local-pc-1', 'x-hub-host-token': 'secret-local-token' },
+    params: { sessionId: session.sessionId },
+    body: { fromSessionId: localRawPathRes.jsonBody.session.sessionId, text: 'Do not persist' },
+  }));
+  assert.equal(peerRes.status, 403);
+  assert.equal(peerRes.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_STORAGE');
+
+  // Monotonic relayOnly merge: admin node capabilities.relayOnly=false cannot override live heartbeat relayOnly=true.
+  const adminCreateRelay = await handleAdminCreateAgent(makeReq({
+    headers,
+    body: {
+      agentId: 'cloud-relay-1',
+      displayName: 'Cloud Relay',
+      adapterType: 'cloud-agent',
+      capabilities: { workspaceMode: 'cloud', relayOnly: false, supportsAttachments: false, supportsFiles: false, supportsModelSwitch: false, allowQueue: false },
+    },
+  }));
+  assert.equal(adminCreateRelay.status, 201);
+  const listHostsAfter = await handleListHosts(makeReq({ method: 'GET', headers }));
+  const mergedRelay = listHostsAfter.jsonBody.hosts.find((h) => h.hostId === 'cloud-relay-1');
+  assert.equal(mergedRelay.capabilities.relayOnly, true);
+  assert.equal(mergedRelay.capabilities.supportsAttachments, false);
+  assert.equal(mergedRelay.capabilities.supportsFiles, false);
+  assert.equal(mergedRelay.capabilities.supportsModelSwitch, false);
+  assert.equal(mergedRelay.capabilities.allowQueue, false);
+
+  // Even when admin node has relayOnly=false, session creation MUST remain monotonically relayOnly=true:
+  // direct sessions still set relayOnly=true, and rooms / super-master sessions are still rejected.
+  const directAfterAdminOverride = await handleCreateSession(makeReq({
+    headers,
+    body: { hostId: 'cloud-relay-1', workspacePath: 'virtual://workspace-b' },
+  }));
+  assert.equal(directAfterAdminOverride.status, 201);
+  assert.equal(directAfterAdminOverride.jsonBody.session.relayOnly, true);
+
+  const roomAfterAdminOverride = await handleCreateSession(makeReq({
+    headers,
+    body: { kind: 'room', title: 'Blocked Room', participants: ['cloud-relay-1', 'local-pc-1'] },
+  }));
+  assert.equal(roomAfterAdminOverride.status, 400);
+  assert.equal(roomAfterAdminOverride.jsonBody.code, 'RELAY_ONLY_DIRECT_ONLY');
+
+  // Room PATCH sending participantConfigs WITHOUT participants cannot swap an existing participant onto a relayOnly host.
+  const patchConfigOnlyRes = await handleUpdateSession(makeReq({
+    method: 'PATCH',
+    headers,
+    params: { sessionId: localRoomRes.jsonBody.session.sessionId },
+    body: { participantConfigs: { 'local-pc-1': { hostId: 'cloud-relay-1' } } },
+  }));
+  assert.equal(patchConfigOnlyRes.status, 400);
+  assert.equal(patchConfigOnlyRes.jsonBody.code, 'RELAY_ONLY_DIRECT_ONLY');
+
+  // POST /artifacts and store.saveRoomArtifact reject relayOnly sessions.
+  const artifactRes = await handleCreateRoomArtifact(makeReq({
+    headers,
+    params: { sessionId: session.sessionId },
+    body: { kind: 'report', filename: 'secret.txt', content: 'must not persist' },
+  }));
+  assert.equal(artifactRes.status, 403);
+  assert.equal(artifactRes.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_STORAGE');
+  await assert.rejects(
+    () => store.saveRoomArtifact(session.sessionId, { filename: 'secret.txt', content: 'must not persist' }),
+    (err) => err && err.code === 'RELAY_ONLY_NO_CLOUD_STORAGE',
+  );
+
+  // Room with virtual participant (pid !== hostId): partial participantConfigs PATCH preserves existing backing hostId.
+  const virtualRoomRes = await handleCreateSession(makeReq({
+    headers,
+    body: {
+      kind: 'room',
+      title: 'Virtual Room',
+      participants: ['coder-1'],
+      participantConfigs: { 'coder-1': { hostId: 'local-pc-1' } },
+    },
+  }));
+  assert.equal(virtualRoomRes.status, 201);
+  const partialPatchRes = await handleUpdateSession(makeReq({
+    method: 'PATCH',
+    headers,
+    params: { sessionId: virtualRoomRes.jsonBody.session.sessionId },
+    body: { participantConfigs: { 'coder-1': { displayName: 'Coder One' } } },
+  }));
+  assert.equal(partialPatchRes.status, 200);
+  assert.equal(partialPatchRes.jsonBody.session.hostId, 'local-pc-1');
+  assert.equal(partialPatchRes.jsonBody.session.participantConfigs['coder-1'].hostId, 'local-pc-1');
+
+  // Super Master host auto-selection & eligibleSuperMasterHosts must exclude relayOnly hosts even when they sort first and are copilot-cli.
+  const relayHbRes = await handleHostHeartbeat(makeReq({
+    headers: { 'x-hub-host-id': 'copilot-a-relay', 'x-hub-host-token': 'secret-copilot-relay-token' },
+    body: {
+      displayName: 'Copilot Relay',
+      adapterType: 'copilot-cli',
+      capabilities: { workspaceMode: 'cloud', relayOnly: true, sdkAvailable: true, readonlyCapable: true },
+    },
+  }));
+  assert.equal(relayHbRes.status, 200);
+  const normalHbRes = await handleHostHeartbeat(makeReq({
+    headers: { 'x-hub-host-id': 'copilot-z-normal', 'x-hub-host-token': 'secret-copilot-normal-token' },
+    body: {
+      displayName: 'Copilot Normal',
+      adapterType: 'copilot-cli',
+      capabilities: { workspaceMode: 'local', sdkAvailable: true, readonlyCapable: true },
+    },
+  }));
+  assert.equal(normalHbRes.status, 200);
+  const smAutoRes = await handleCreateSession(makeReq({
+    headers,
+    body: { isSuperMaster: true, hostId: '', title: 'Chief Auto' },
+  }));
+  assert.equal(smAutoRes.status, 201);
+  assert.equal(smAutoRes.jsonBody.session.hostId, 'copilot-z-normal');
+});
+
+test('non-relay cloud host persists sanitized citations/externalArtifacts and forwards generic turn options', async (t) => {
+  const previous = { ...process.env };
+  const originalFetch = globalThis.fetch;
+  const env = makeEnv();
+  Object.assign(process.env, env);
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+
+  const dispatchedFrames = [];
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes('unit-test.webpubsub.local')) {
+      dispatchedFrames.push({ url: String(url), body: opts && opts.body ? JSON.parse(opts.body) : null });
+      return { ok: true, status: 202, text: async () => '' };
+    }
+    return originalFetch(url, opts);
+  };
+
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    resetStoreForTest(null);
+    for (const key of Object.keys(process.env)) {
+      if (!(key in previous)) delete process.env[key];
+    }
+    Object.assign(process.env, previous);
+  });
+
+  await handleHostHeartbeat(makeReq({
+    headers: { 'x-hub-host-id': 'cloud-normal-1', 'x-hub-host-token': 'secret-cloud-normal-token' },
+    body: {
+      displayName: 'Cloud Normal',
+      adapterType: 'cloud-agent',
+      models: [{ id: 'deep-1', label: 'Deep Research', group: 'Reasoning' }, 'fast-1'],
+      capabilities: { workspaceMode: 'none', supportsCitations: true, supportsExternalArtifacts: true },
+    },
+  }));
+
+  const headers = ownerHeaders(env);
+  const createRes = await handleCreateSession(makeReq({
+    headers,
+    body: { hostId: 'cloud-normal-1', workspacePath: '' },
+  }));
+  assert.equal(createRes.status, 201);
+  const session = createRes.jsonBody.session;
+  assert.equal(session.relayOnly, undefined);
+  assert.equal(session.agentType, 'cloud-agent');
+
+  const submitRes = await handleSubmitTurn(makeReq({
+    headers,
+    params: { sessionId: session.sessionId },
+    body: {
+      prompt: 'Summarize documents',
+      subMode: 'summary',
+      namedAgentId: 'agent-docs',
+      timeZone: 'Europe/London',
+      contextFileUrls: ['https://docs.example.test/file1.md'],
+    },
+  }));
+  assert.equal(submitRes.status, 202);
+  const turnStart = dispatchedFrames.find((f) => f.body?.type === 'turn.start');
+  assert.ok(turnStart);
+  assert.equal(turnStart.body.payload.subMode, 'summary');
+  assert.equal(turnStart.body.payload.namedAgentId, 'agent-docs');
+  assert.equal(turnStart.body.payload.timeZone, 'Europe/London');
+  assert.deepEqual(turnStart.body.payload.contextFileUrls, ['https://docs.example.test/file1.md']);
+
+  const appendRes = await handleAppendMessage(makeReq({
+    headers: { 'x-hub-host-id': 'cloud-normal-1', 'x-hub-host-token': 'secret-cloud-normal-token' },
+    params: { sessionId: session.sessionId },
+    body: {
+      turnId: submitRes.jsonBody.turnId,
+      role: 'assistant',
+      content: 'Here is the summary.',
+      citations: [
+        { title: 'Source A', url: 'https://docs.example.test/file1.md', source: 'Drive', label: '[1]' },
+        { url: 'javascript:alert(1)' },
+      ],
+      externalArtifacts: [
+        { title: 'Generated Sheet', url: 'https://docs.example.test/sheet', kind: 'spreadsheet', badge: 'New' },
+        { title: 'Bad Link', url: 'data:text/html,xss' },
+      ],
+    },
+  }));
+  assert.equal(appendRes.status, 201);
+  assert.equal(appendRes.jsonBody.message.citations.length, 1);
+  assert.equal(appendRes.jsonBody.message.citations[0].title, 'Source A');
+  assert.equal(appendRes.jsonBody.message.externalArtifacts.length, 1);
+  assert.equal(appendRes.jsonBody.message.externalArtifacts[0].title, 'Generated Sheet');
+
+  // Non-relay host with grouped model objects validates participantConfigs.model against object IDs.
+  const groupedRoomRes = await handleCreateSession(makeReq({
+    headers,
+    body: {
+      kind: 'room',
+      title: 'Grouped Model Room',
+      participants: ['cloud-normal-1'],
+      participantConfigs: { 'cloud-normal-1': { model: 'deep-1' } },
+    },
+  }));
+  assert.equal(groupedRoomRes.status, 201);
+  assert.equal(groupedRoomRes.jsonBody.session.participantConfigs['cloud-normal-1'].model, 'deep-1');
+});

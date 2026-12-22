@@ -114,20 +114,17 @@ function normalizeHostCopilotQuota(record) {
   }
 }
 
-function sanitizeHostCapabilities(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const { unifiedPremerge, unifiedPremergeContractVersion, adoReadonlyPrReview, adoPrLifecycleContractVersion, pendingTurnWakeup, hubMemoryRecall } = raw;
-  return {
-    ...(typeof adoReadonlyPrReview === 'boolean' ? { adoReadonlyPrReview } : {}),
-    ...(Number.isSafeInteger(adoPrLifecycleContractVersion) && adoPrLifecycleContractVersion >= 1
-      ? { adoPrLifecycleContractVersion } : {}),
-    ...(typeof pendingTurnWakeup === 'boolean' ? { pendingTurnWakeup } : {}),
-    ...(typeof hubMemoryRecall === 'boolean' ? { hubMemoryRecall } : {}),
-    ...(typeof unifiedPremerge === 'boolean' ? { unifiedPremerge } : {}),
-    ...(Number.isSafeInteger(unifiedPremergeContractVersion) && unifiedPremergeContractVersion >= 1
-      ? { unifiedPremergeContractVersion } : {}),
-  };
-}
+const {
+  sanitizeHttpUrl,
+  sanitizeAdapterType,
+  sanitizeAdapterLabel,
+  sanitizeHostModels,
+  sanitizeMessageCitations,
+  sanitizeExternalArtifacts,
+  sanitizeTurnOptions,
+  sanitizeExternalSessionId,
+  sanitizeHostCapabilities,
+} = require('./cloudAgentSanitizers');
 
 const HOST_PROBE_REASONS = {
   spawnPipe: new Set(['spawn_eperm', 'spawn_eacces', 'spawn_etimedout', 'spawn_enoent', 'spawn_invalid_output', 'spawn_failed']),
@@ -1284,6 +1281,8 @@ module.exports = {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
   wakeCheckpointGuard, invalidateWakeCheckpoint, pendingLeaseCompare,
   omitLegacyHostLimits, readPersistedHost, readHostCordon, nextHostCordon, updateHostLag, sanitizeHostCapabilities, sanitizeHostProbes,
+  sanitizeAdapterType, sanitizeAdapterLabel, sanitizeHostModels, sanitizeHttpUrl,
+  sanitizeMessageCitations, sanitizeExternalArtifacts, sanitizeTurnOptions, sanitizeExternalSessionId,
   superMasterMemoryPartition, TABLES, BLOB_CONTAINER, MAX_ATTACHMENT_BYTES, MAX_DIRECT_ATTACHMENT_BYTES,
   messagePage, contextPressurePatch, messageResetMeta, sanitizeRecoveryMeta, messageExecutionMeta,
   ALLOWED_MIME_TYPES, EXTENSION_TO_MIME, sanitizeRelativePath, resolveAttachmentType,

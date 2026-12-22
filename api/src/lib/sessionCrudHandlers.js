@@ -27,6 +27,7 @@ const {
   eligibleSuperMasterHosts,
 } = require('./superMasterSessions');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
+const { isRelayOnlySnapshot, mergeCapabilitiesMonotonic, sanitizeAdapterType, sanitizeAdapterLabel } = require('./cloudAgentSanitizers');
 const {
   clampMaxHops,
   clampMaxParallelWorkers,
@@ -48,6 +49,16 @@ const { loadNodeAndHostMaps, buildParticipantInfos } = require('./roomParticipan
 
 const ROOM_BUSY_TTL_MS = 15 * 60 * 1000;
 const TERMINAL_WORKER_STATUSES = new Set(['done', 'failed', 'timed_out', 'skipped', 'cancelled']);
+
+function resolveSessionAgentType(adapterType) {
+  const clean = sanitizeAdapterType(adapterType, 'dsh');
+  if (clean === 'copilot-cli') return 'copilot';
+  return clean;
+}
+
+function resolveHostCapabilities(hostRecord, agentNode) {
+  return mergeCapabilitiesMonotonic(hostRecord, agentNode);
+}
 
 function computeRoomBusyMeta(session, completedTurnIds = null, hostMap = null) {
   if (!session || session.kind !== 'room') return null;
@@ -117,13 +128,17 @@ async function openFavoriteSession(store, member, body) {
   if (!target) return favoriteResponse(404, { error: 'Favorite session is not available.' });
   if (target.sessionId) return favoriteResponse(200, { session: sessions.find((session) => session.sessionId === target.sessionId) });
   if (!target.online) return favoriteResponse(409, { error: 'The original Agent is offline.' });
-  const adapterType = maps.nodeMap.get(target.hostId)?.adapterType || maps.hostMap.get(target.hostId)?.adapterType;
+  const adapterType = maps.nodeMap.get(target.hostId)?.adapterType || maps.hostMap.get(target.hostId)?.adapterType || 'dsh';
+  const adapterLabel = sanitizeAdapterLabel(maps.nodeMap.get(target.hostId)?.adapterLabel || maps.hostMap.get(target.hostId)?.adapterLabel || '');
+  const hostCaps = resolveHostCapabilities(maps.hostMap.get(target.hostId), maps.nodeMap.get(target.hostId));
   // This is the same Hub alias used to open native history, not a copy of the conversation.
   const session = await store.createSession({
     ...nativeSessionBinding(target.hostId, target.dshSessionId),
     hostId: target.hostId, memberId: member.memberId, workspaceKey: member.workspaceKey,
     workspaceId: target.workspaceId, workspaceTitle: target.workspaceTitle, workspacePath: target.workspacePath,
-    dshSessionId: target.dshSessionId, title: target.title, agentType: adapterType === 'copilot-cli' ? 'copilot' : 'dsh',
+    dshSessionId: target.dshSessionId, title: target.title, agentType: resolveSessionAgentType(adapterType),
+    ...(adapterLabel ? { adapterLabel } : {}),
+    ...(hostCaps.relayOnly === true ? { relayOnly: true } : {}),
   });
   if (!createFavoriteResolver(member, [session], maps)({ ...ref, sessionId: session.sessionId })) {
     return favoriteResponse(404, { error: 'Favorite session is not available.' });
@@ -254,6 +269,12 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
     const isRoom = body.kind === 'room';
 
     if (isRoom) {
+      if (body.relayOnly === true) {
+        return {
+          status: 400,
+          jsonBody: { error: 'Relay-only mode is only supported for direct sessions.', code: 'RELAY_ONLY_DIRECT_ONLY' },
+        };
+      }
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
       const requested = normalizeParticipants(body.participants);
       if (requested.length === 0) {
@@ -263,6 +284,13 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
         const hid = resolveParticipantHostId(pid, body.participantConfigs);
         if (!canMemberAccessAgentNode(member, hid, nodeMap.get(hid) || null)) {
           return { status: 403, jsonBody: { error: `无权将节点 ${hid} 加入群聊。` } };
+        }
+        const participantCaps = resolveHostCapabilities(hostMap.get(hid), nodeMap.get(hid));
+        if (participantCaps.relayOnly === true) {
+          return {
+            status: 400,
+            jsonBody: { error: 'Relay-only mode is only supported for direct sessions.', code: 'RELAY_ONLY_DIRECT_ONLY' },
+          };
         }
       }
       let projectRepo = null;
@@ -290,7 +318,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
           projectRepo,
         });
       } catch (err) {
-        return { status: 400, jsonBody: { error: err.message || '群成员配置无效。' } };
+        return { status: 400, jsonBody: { error: err.message || '群成员配置无效。', ...(err.code ? { code: err.code } : {}) } };
       }
       let leadHostId = '';
       try {
@@ -344,7 +372,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
     let hostId = sanitizeId(body.hostId || '');
     if (!hostId && isSuperMaster) {
       const candidateIds = Array.from(new Set([...nodeMap.keys(), ...hostMap.keys()]))
-        .filter((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null))
+        .filter((id) => canMemberAccessAgentNode(member, id, nodeMap.get(id) || null) && !isRelayOnlySnapshot(null, hostMap.get(id), nodeMap.get(id)))
         .filter((id) => isHostExecutionHealthy(hostMap.get(id) || {}, { requireSdk: true }));
       const onlineCandidate = selectSuperMasterHost(eligibleSuperMasterHosts(member, hostMap, nodeMap))?.hostId;
       if (automaticSwitch && !onlineCandidate) {
@@ -360,15 +388,26 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
       return { status: 403, jsonBody: { error: 'Host not permitted for this member.' } };
     }
     const hostRecord = hostMap.get(hostId) || null;
+    const hostCaps = resolveHostCapabilities(hostRecord, agentNode);
+    const effectiveRelayOnly = hostCaps.relayOnly === true || body.relayOnly === true;
+    if (effectiveRelayOnly && isSuperMaster) {
+      return {
+        status: 400,
+        jsonBody: { error: 'Relay-only mode is only supported for direct sessions.', code: 'RELAY_ONLY_DIRECT_ONLY' },
+      };
+    }
+    const workspaceMode = hostCaps.workspaceMode || 'local';
+    const allowsVirtualWorkspace = workspaceMode === 'cloud' || workspaceMode === 'none';
     const dshSessionId = body.dshSessionId ? String(body.dshSessionId).trim().slice(0, 100) : '';
     const workspaceId = body.workspaceId ? String(body.workspaceId).trim().slice(0, 80) : '';
     let workspaceTitle = body.workspaceTitle ? String(body.workspaceTitle).trim().slice(0, 60) : '';
     let workspacePath = '';
 
-    // Never trust raw client-supplied workspacePath: resolve strictly from synced host workspaceTree whitelist.
+    // Never trust raw client-supplied workspacePath for local hosts: resolve strictly from synced host workspaceTree whitelist.
+    // Hosts declaring workspaceMode 'cloud' or 'none' permit empty or virtual workspace paths.
     if (workspaceId) {
       if (workspaceId === '__ungrouped__') {
-        if (!dshSessionId) {
+        if (!dshSessionId && !allowsVirtualWorkspace) {
           return { status: 400, jsonBody: { error: '不能将未分组目录设为新建会话的工作区。' } };
         }
       } else {
@@ -381,13 +420,24 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
         const syncedTree = (hostRecord && Array.isArray(hostRecord.workspaceTree)) ? hostRecord.workspaceTree : [];
         if (syncedTree.length > 0) {
           const matchedWs = syncedTree.find((w) => w && String(w.workspaceId) === workspaceId);
-          if (!matchedWs || !matchedWs.path || typeof matchedWs.path !== 'string') {
+          if (!allowsVirtualWorkspace && (!matchedWs || !matchedWs.path || typeof matchedWs.path !== 'string')) {
             return { status: 400, jsonBody: { error: '所选工作区不存在或未在目标节点同步。' } };
           }
-          workspacePath = matchedWs.path.trim().slice(0, 260);
-          workspaceTitle = String(matchedWs.title || workspaceTitle || workspaceId).trim().slice(0, 60);
+          if (matchedWs) {
+            workspacePath = typeof matchedWs.path === 'string' ? matchedWs.path.trim().slice(0, 260) : '';
+            workspaceTitle = String(matchedWs.title || workspaceTitle || workspaceId).trim().slice(0, 60);
+          } else if (allowsVirtualWorkspace) {
+            workspacePath = typeof body.workspacePath === 'string'
+              ? body.workspacePath.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 260)
+              : '';
+            workspaceTitle = workspaceTitle || workspaceId.slice(0, 60);
+          }
+        } else if (allowsVirtualWorkspace && typeof body.workspacePath === 'string') {
+          workspacePath = body.workspacePath.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 260);
         }
       }
+    } else if (allowsVirtualWorkspace && typeof body.workspacePath === 'string') {
+      workspacePath = body.workspacePath.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 260);
     }
 
     if (isSuperMaster) {
@@ -455,9 +505,17 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
       }
     }
 
-    const resolvedAdapterType = (agentNode && agentNode.adapterType)
+    const resolvedAdapterType = sanitizeAdapterType(
+      (agentNode && agentNode.adapterType)
       || (hostRecord && hostRecord.adapterType)
-      || (body.agentType === 'copilot' ? 'copilot-cli' : 'dsh');
+      || (body.agentType === 'copilot' ? 'copilot-cli' : (body.agentType || 'dsh')),
+      'dsh',
+    );
+    const resolvedAdapterLabel = sanitizeAdapterLabel(
+      (agentNode && agentNode.adapterLabel)
+      || (hostRecord && hostRecord.adapterLabel)
+      || '',
+    );
     const rawSourceSessionId = sanitizeId(body.sourceSessionId || body.sourceRoomSessionId);
     const rawSourceTurnId = String(body.sourceTurnId || body.replyToTurnId || '').trim().slice(0, 80);
     let verifiedSourceSession = null;
@@ -473,7 +531,9 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
       memberId: member.memberId,
       hostId,
       title: body.title || (isSuperMaster ? 'Super Master' : '新对话'),
-      agentType: resolvedAdapterType === 'copilot-cli' ? 'copilot' : 'dsh',
+      agentType: resolveSessionAgentType(resolvedAdapterType),
+      ...(resolvedAdapterLabel ? { adapterLabel: resolvedAdapterLabel } : {}),
+      ...(effectiveRelayOnly ? { relayOnly: true } : {}),
       ...(isSuperMaster ? {
         isSuperMaster: true,
         sessionRole: 'super_master',
@@ -509,6 +569,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
         ? verifiedSourceSession
         : await store.getSession(noticeSourceSessionId);
       const eligibleSource = noticeSource
+        && !isRelayOnlySnapshot(noticeSource, hostMap.get(noticeSource.hostId), nodeMap.get(noticeSource.hostId))
         && (appendDispatchNotice || noticeSource.kind === 'room')
         && canMemberAccessSession(member, noticeSource, nodeMap.get(noticeSource.hostId) || null, nodeMap);
       if (eligibleSource) {
@@ -616,14 +677,24 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
         if (nextParticipants.length === 0) {
           return { status: 400, jsonBody: { error: 'Group Chat 至少需要保留 1 个 Agent 节点。' } };
         }
-        for (const pid of nextParticipants) {
-          const hid = resolveParticipantHostId(pid, rawConfigsForAcl);
+        patch.participants = nextParticipants;
+      }
+      const effectiveParticipantsForAcl = patch.participants || session.participants || [];
+      if (Array.isArray(body.participants) || body.participantConfigs !== undefined) {
+        const prevCfgMap = (session.participantConfigs && typeof session.participantConfigs === 'object') ? session.participantConfigs : {};
+        const resolveEffectiveHid = (pid) => sanitizeId(rawConfigsForAcl?.[pid]?.hostId) || sanitizeId(prevCfgMap?.[pid]?.hostId) || pid;
+        for (const pid of effectiveParticipantsForAcl) {
+          const hid = resolveEffectiveHid(pid);
           if (!canMemberAccessAgentNode(member, hid, nodeMap.get(hid) || null)) {
             return { status: 403, jsonBody: { error: `无权将节点 ${hid} 加入群聊。` } };
           }
+          if (isRelayOnlySnapshot(null, hostMap.get(hid), nodeMap.get(hid))) {
+            return { status: 400, jsonBody: { error: 'Relay-only hosts cannot join group rooms.', code: 'RELAY_ONLY_DIRECT_ONLY' } };
+          }
         }
-        patch.participants = nextParticipants;
-        patch.hostId = resolveParticipantHostId(nextParticipants[0], rawConfigsForAcl);
+        if (effectiveParticipantsForAcl.length > 0) {
+          patch.hostId = resolveEffectiveHid(effectiveParticipantsForAcl[0]);
+        }
       }
       if (body.maxHops !== undefined) {
         patch.maxHops = clampMaxHops(body.maxHops, DEFAULT_MAX_HOPS);
@@ -680,7 +751,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
             },
           );
         } catch (err) {
-          return { status: 400, jsonBody: { error: err.message || '群成员配置无效。' } };
+          return { status: 400, jsonBody: { error: err.message || '群成员配置无效。', ...(err.code ? { code: err.code } : {}) } };
         }
       }
     }

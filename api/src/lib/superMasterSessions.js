@@ -22,6 +22,7 @@ const {
   HANDOVER_BYTES, CROSS_HOST_HANDOVER_BYTES, isPrimaryPhase,
 } = require('./superMasterHandover');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
+const { isRelayOnlySnapshot, mergeCapabilitiesMonotonic } = require('./cloudAgentSanitizers');
 const { createWorkOrderInboxProjector, isActiveWorkOrder, normalizeContextualOrder } = require('./workOrderInbox');
 const { isVisibleWorkOrderOwner, canAccessWorkOrder } = require('./workOrderVisibility');
 const { roomSweepSignal, roomSweepRemainingMs, withRoomSweepCleanup } = require('./roomSweepDeadline');
@@ -314,11 +315,8 @@ async function switchSuperMasterHost(store, session, target, member, nodeMap, { 
 }
 
 function eligibleSuperMasterHosts(member, hostMap, nodeMap) {
-  return [...hostMap.values()].filter((h) => canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null))
-    .map((h) => ({
-      ...nodeMap.get(h.hostId), ...h,
-      online: Boolean(h.lastSeenAt && Date.now() - Date.parse(h.lastSeenAt) < 90000),
-    }));
+  return [...hostMap.values()].filter((h) => canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null) && !isRelayOnlySnapshot(null, h, nodeMap.get(h.hostId)))
+    .map((h) => ({ ...nodeMap.get(h.hostId), ...h, capabilities: mergeCapabilitiesMonotonic(h, nodeMap.get(h.hostId)), online: Boolean(h.lastSeenAt && Date.now() - Date.parse(h.lastSeenAt) < 90000) }));
 }
 
 function formatFailoverReason(reason) {

@@ -121,6 +121,7 @@ for (const [name, src] of [
   ['web/lazy-loader.js', fs.readFileSync(path.join(root, 'web', 'lazy-loader.js'), 'utf8')],
   ['web/code-highlight.js', fs.readFileSync(path.join(root, 'web', 'code-highlight.js'), 'utf8')],
   ['web/direct-history.js', fs.readFileSync(path.join(root, 'web', 'direct-history.js'), 'utf8')],
+  ['web/cloud-agent-ui.js', fs.readFileSync(path.join(root, 'web', 'cloud-agent-ui.js'), 'utf8')],
   ['web/host-switcher.js', fs.readFileSync(path.join(root, 'web', 'host-switcher.js'), 'utf8')],
   ['web/pwa.js', fs.readFileSync(path.join(root, 'web', 'pwa.js'), 'utf8')],
   ['web/sw.js', fs.readFileSync(path.join(root, 'web', 'sw.js'), 'utf8')],
@@ -143,9 +144,11 @@ for (const [name, src] of [
 }
 const favoritesJs = fs.readFileSync(path.join(root, 'web', 'favorites.js'), 'utf8');
 const favoritesCss = fs.readFileSync(path.join(root, 'web', 'favorites.css'), 'utf8');
+const cloudAgentUiJs = fs.readFileSync(path.join(root, 'web', 'cloud-agent-ui.js'), 'utf8');
+const cloudAgentUiCss = fs.readFileSync(path.join(root, 'web', 'cloud-agent-ui.css'), 'utf8');
 const hostSwitcherJs = fs.readFileSync(path.join(root, 'web', 'host-switcher.js'), 'utf8');
 const hostSwitcherCss = fs.readFileSync(path.join(root, 'web', 'host-switcher.css'), 'utf8');
-if (/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(azureJs + copilotAuthJs + inboxJs + projectsJs + favoritesJs + hostSwitcherJs + (gameRoomJs || '') + (mcpSettingsJs || ''))) {
+if (/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(azureJs + copilotAuthJs + inboxJs + projectsJs + favoritesJs + cloudAgentUiJs + hostSwitcherJs + (gameRoomJs || '') + (mcpSettingsJs || ''))) {
   errors.push('Web modules: inline styles and event attributes are forbidden.');
 }
 if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(html) || /\s(?:style|on\w+)\s*=\s*["']/i.test(html)) {
@@ -240,7 +243,7 @@ if (/\bfavorite-more\b|\bfavorite-details\b/.test(favoritesJs) || /\bfavorite-mo
   for (const m of css.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
     definedVars.add(m[1]);
   }
-  for (const [cssName, cssSrc] of [['web/styles.css', css], ['web/favorites.css', favoritesCss], ['web/host-switcher.css', hostSwitcherCss]]) {
+  for (const [cssName, cssSrc] of [['web/styles.css', css], ['web/favorites.css', favoritesCss], ['web/host-switcher.css', hostSwitcherCss], ['web/cloud-agent-ui.css', cloudAgentUiCss]]) {
     for (const m of cssSrc.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
       if (!definedVars.has(m[1])) {
         errors.push(`${cssName}: undefined CSS custom property ${m[1]} referenced.`);

@@ -40,6 +40,7 @@ const {
   WATCH_BATCH_PARTITION, MAX_WATCH_BATCH_RECORDS, INTERNAL_SUPER_MASTER_ROLES, watchBatchProperties,
   dispatchAddress, currentExecutor, sweepTableRows, observeCommittedOperations,
 } = require('./storeShared');
+const { sanitizeAdapterType, sanitizeHostModels, messageRichFields, sessionCloudFields, agentNodeCloudFields, hostUpsertCloudFields, assertSessionAllowsCloudMessage } = require('./cloudAgentSanitizers');
 
 const BRANDING_ROW = { partitionKey: 'maintenance', rowKey: 'branding' };
 
@@ -391,7 +392,7 @@ class AzureStorageStore {
       const now = new Date(nowMs).toISOString();
       const parsed = existing ? readPersistedHost(JSON.parse(existing.payloadJson || '{}')) : {};
       const cordon = readHostCordon(existing);
-      const adapterType = String(host.adapterType || parsed.adapterType || 'dsh');
+      const { adapterType, adapterLabelField } = hostUpsertCloudFields(host, parsed);
       const auth = adapterType === 'copilot-cli' ? nextCopilotAuth(parsed, host.copilotAuthStatus, authObservedAtMs) : null;
       if (authOnly) {
         if (!auth || !existing) return null;
@@ -435,7 +436,7 @@ class AzureStorageStore {
       const merged = {
         hostId: safeHostId,
         displayName: String(host.displayName || parsed.displayName || host.hostId).slice(0, 60),
-        adapterType,
+        adapterType, ...adapterLabelField,
         ...(adapterType === 'copilot-cli' ? {
           copilotAuthStatus: parsed.copilotAuthStatus,
           copilotAuthObservedAt: parsed.copilotAuthObservedAt,
@@ -450,7 +451,7 @@ class AzureStorageStore {
         activeTurnIds: host.activeTurnIds ?? null,
         turnInventory: nextTurnInventory(host, parsed, nowMs),
         turnActivity: host.turnActivity ?? null,
-        models: Array.isArray(host.models) ? host.models : (Array.isArray(parsed.models) ? parsed.models : []),
+        models: Array.isArray(host.models) ? sanitizeHostModels(host.models) : (Array.isArray(parsed.models) ? sanitizeHostModels(parsed.models) : []),
         ...(host.modelsSource || parsed.modelsSource ? { modelsSource: String(host.modelsSource || parsed.modelsSource).slice(0, 24) } : {}),
         workspaces: Array.isArray(host.workspaces) ? host.workspaces : (Array.isArray(parsed.workspaces) ? parsed.workspaces : []),
         workspaceTree,
@@ -1010,7 +1011,7 @@ class AzureStorageStore {
     memberId,
     hostId,
     title,
-    agentType = 'dsh',
+    agentType = 'dsh', adapterLabel = '', relayOnly = false,
     kind = 'direct',
     participants = null,
     participantConfigs = null,
@@ -1071,7 +1072,7 @@ class AzureStorageStore {
       sessionId: id,
       memberId,
       hostId,
-      agentType,
+      agentType, ...sessionCloudFields({ adapterLabel, relayOnly, isRoom, isSuperMaster: superMaster }),
       kind: isRoom ? 'room' : 'direct',
       ...(superMaster ? {
         isSuperMaster: true,
@@ -2137,6 +2138,7 @@ class AzureStorageStore {
     await this._ensureInit();
     const session = await this.getSession(sessionId);
     if (!session) throw new Error('Cannot append messages to a missing session.');
+    assertSessionAllowsCloudMessage(session);
     const partitionKey = sanitizeId(sessionId);
     await this._ensureMessageIndex(partitionKey);
     const createdAt = message.createdAt || new Date().toISOString();
@@ -2157,13 +2159,13 @@ class AzureStorageStore {
       content: contentText,
       ...messageExecutionMeta(message),
       attachments: Array.isArray(message.attachments) ? message.attachments : [],
-      ...(Array.isArray(message.artifacts) && message.artifacts.length > 0 ? { artifacts: message.artifacts } : {}),
+      ...(Array.isArray(message.artifacts) && message.artifacts.length > 0 ? { artifacts: message.artifacts } : {}), ...messageRichFields(message),
       toolEvents: Array.isArray(message.toolEvents) ? message.toolEvents : [],
       ...(message.senderType ? { senderType: String(message.senderType).slice(0, 20) } : {}),
       ...(message.senderId ? { senderId: sanitizeId(message.senderId) } : {}),
       ...(message.senderHostId ? { senderHostId: sanitizeId(message.senderHostId) } : {}),
       ...(message.senderName ? { senderName: String(message.senderName).slice(0, 60) } : {}),
-      ...(message.senderAdapterType ? { senderAdapterType: String(message.senderAdapterType).slice(0, 24) } : {}),
+      ...(message.senderAdapterType ? { senderAdapterType: sanitizeAdapterType(message.senderAdapterType, String(message.senderAdapterType).slice(0, 32)) } : {}),
       ...(message.externalSessionId ? { externalSessionId: String(message.externalSessionId).trim().slice(0, 100) } : {}),
       ...(Number.isFinite(Number(message.hopDepth)) ? { hopDepth: Math.max(0, Math.floor(Number(message.hopDepth))) } : {}),
       ...(message.replyToTurnId ? { replyToTurnId: String(message.replyToTurnId).slice(0, 80) } : {}),
@@ -2341,6 +2343,7 @@ class AzureStorageStore {
     await this._ensureInit();
     const safeSid = sanitizeId(sessionId);
     if (!safeSid) throw new Error('Invalid sessionId for artifact.');
+    assertSessionAllowsCloudMessage(await this.getSession(safeSid));
     const buf = Buffer.isBuffer(buffer) ? Buffer.from(buffer) : Buffer.from(String(content || ''), 'utf8');
     if (buf.length > MAX_ATTACHMENT_BYTES) {
       throw new Error(`Artifact exceeds ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB limit.`);
@@ -2647,7 +2650,7 @@ class AzureStorageStore {
       codeHash: String(codeHash || ''),
       agentId: sanitizeId(agentId),
       displayName: String(displayName || '').trim().slice(0, 60),
-      adapterType: ['dsh', 'copilot-cli', 'other'].includes(adapterType) ? adapterType : 'copilot-cli',
+      adapterType: sanitizeAdapterType(adapterType, 'copilot-cli'),
       allowedMembers: Array.isArray(allowedMembers) && allowedMembers.length > 0
         ? allowedMembers.map((m) => (m === '*' ? '*' : sanitizeId(m))).filter(Boolean)
         : ['owner'],
@@ -2891,7 +2894,7 @@ class AzureStorageStore {
     }
   }
 
-  async saveAgentNode({ agentId, displayName, adapterType = 'dsh', tokenHash, allowedMembers = [], hiddenWorkspaces, enabled, roles, mutedDefects, defaultCopilotAccount }) {
+  async saveAgentNode({ agentId, displayName, adapterType = 'dsh', adapterLabel, capabilities, tokenHash, allowedMembers = [], hiddenWorkspaces, enabled, roles, mutedDefects, defaultCopilotAccount }) {
     await this._ensureInit();
     const id = sanitizeId(agentId);
     if (!id) throw new Error('Invalid agentId.');
@@ -2905,7 +2908,7 @@ class AzureStorageStore {
       agentId: id,
       enabled: enabled === undefined ? !(prev && prev.enabled === false) : enabled === true,
       displayName: String(displayName || id).slice(0, 60),
-      adapterType: String(adapterType || 'dsh').slice(0, 30),
+      ...agentNodeCloudFields({ adapterType, adapterLabel, capabilities }, prev),
       tokenHash: tokenHash || (prev && prev.tokenHash) || '',
       allowedMembers: Array.isArray(allowedMembers)
         ? Array.from(new Set(allowedMembers.map((m) => (m === '*' ? '*' : sanitizeId(m))).filter(Boolean)))

@@ -351,9 +351,20 @@ async function handleCreateShare(request) {
   const store = getStore();
   const session = await store.getSession(sessionId);
   if (!session || session.sessionRole === ROUTED_FOLLOWUP_ROLE) return { status: 404, jsonBody: { error: 'Session not found' } };
-  const { nodeMap } = await loadNodeAndHostMaps(store);
+  const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
   if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
     return { status: 403, jsonBody: { error: 'Forbidden' } };
+  }
+  const targetHost = hostMap.get(session.hostId) || null;
+  const targetNode = nodeMap.get(session.hostId) || null;
+  if (session.relayOnly === true || targetHost?.capabilities?.relayOnly === true || targetNode?.capabilities?.relayOnly === true) {
+    return {
+      status: 403,
+      jsonBody: {
+        error: 'Relay-only sessions cannot create cloud share links.',
+        code: 'RELAY_ONLY_NO_CLOUD_STORAGE',
+      },
+    };
   }
 
   const shareError = await enableShareIfNotCoordinator(store, sessionId);
