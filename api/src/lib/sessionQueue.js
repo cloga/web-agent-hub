@@ -480,7 +480,7 @@ function createQueueService({
           id: newId, sessionId, prompt: body.prompt, attachments,
           replyTo: sanitizeQueuedReplyTo(body.replyTo), model: String(body.model || '').slice(0, 100),
           ...(pageContext ? { pageContext } : {}),
-          ...(body.executionMode ? { executionMode: body.executionMode } : {}),
+          ...(body.executionMode ? { executionMode: body.executionMode } : {}), ...(body.fleetMode === true ? { fleetMode: true } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
           ...(body.allowLocalEditOnce === true ? { allowLocalEditOnce: true } : {}),
           clientItemId: key, createdBy: member.memberId, createdAt: now, updatedAt: now,

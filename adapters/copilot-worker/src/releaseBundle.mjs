@@ -10,6 +10,7 @@ const INCLUDE_FILES = [
   'adapters/copilot-worker/src/copilotAccounts.mjs',
   'adapters/copilot-worker/src/copilotDeviceAuth.mjs',
   'adapters/copilot-worker/src/copilotQuota.mjs',
+  'adapters/copilot-worker/src/fleet.mjs',
   'adapters/copilot-worker/src/mcp.mjs',
   'adapters/copilot-worker/src/models.mjs',
   'adapters/copilot-worker/src/runner.mjs',

@@ -839,3 +839,73 @@ test('renderMessages guards hidden messages, empty assistant rows, and orphan co
 test('turn.done suppresses completed trace retention for silent empty replies', () => {
   assert.match(app, /hasSilentEmptyReply[\s\S]*?env\.payload\.length === 0/);
 });
+
+test('Copilot Fleet composer toggle defaults OFF per session, disables in readonly, and recognizes /fleet prompts', () => {
+  const menusSrc = fs.readFileSync(new URL('../../web/composer-menus.js', import.meta.url), 'utf8');
+  const ctx = vm.createContext({ window: {} });
+  vm.runInContext(menusSrc, ctx);
+  const { isFleetSlashPrompt, createCopilotFleetSection } = ctx.window.HubComposerMenus;
+
+  assert.equal(isFleetSlashPrompt('/fleet build A and B'), true);
+  assert.equal(isFleetSlashPrompt('  /FLEET\nparallelize'), true);
+  assert.equal(isFleetSlashPrompt('/fleet'), true);
+  assert.equal(isFleetSlashPrompt('/fleetx not fleet'), false);
+  assert.equal(isFleetSlashPrompt('normal prompt'), false);
+
+  const mkEl = () => {
+    const attrs = new Map();
+    const classes = new Set();
+    return {
+      disabled: false,
+      dataset: {},
+      classList: {
+        toggle: (c, f) => (f ? classes.add(c) : classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k),
+      removeAttribute: (k) => attrs.delete(k),
+    };
+  };
+  const group = mkEl();
+  const toggle = mkEl();
+  const button = mkEl();
+  const fleet = createCopilotFleetSection({ group, toggle, button });
+  const s1 = { sessionId: 's1' };
+  const s2 = { sessionId: 's2' };
+
+  assert.equal(fleet.isEnabled(s1), false);
+  assert.equal(fleet.render(s1, { available: true, executionMode: 'autopilot' }), false);
+  assert.equal(group.classList.contains('hidden'), false);
+  assert.equal(toggle.getAttribute('aria-checked'), 'false');
+  assert.equal(toggle.getAttribute('aria-disabled'), 'false');
+  assert.equal(button.dataset.fleet, undefined);
+  assert.equal(fleet.shouldUseFleet(s1, { available: true, executionMode: 'autopilot', prompt: '/fleet do both' }), true);
+  assert.equal(fleet.shouldUseFleet(s1, { available: true, executionMode: 'autopilot', prompt: 'normal' }), false);
+
+  fleet.setEnabled(s1, true);
+  assert.equal(fleet.render(s1, { available: true, executionMode: 'autopilot' }), true);
+  assert.equal(toggle.getAttribute('aria-checked'), 'true');
+  assert.equal(button.dataset.fleet, 'on');
+  assert.equal(fleet.shouldUseFleet(s1, { available: true, executionMode: 'autopilot', prompt: 'normal' }), true);
+  assert.equal(fleet.isEnabled(s2), false);
+
+  assert.equal(fleet.render(s1, { available: true, executionMode: 'readonly' }), false);
+  assert.equal(toggle.getAttribute('aria-disabled'), 'true');
+  assert.equal(button.dataset.fleet, undefined);
+  assert.equal(fleet.shouldUseFleet(s1, { available: true, executionMode: 'readonly', prompt: '/fleet do both' }), false);
+
+  assert.equal(fleet.render(s1, { available: false, executionMode: 'autopilot' }), false);
+  assert.equal(group.classList.contains('hidden'), true);
+  assert.equal(button.dataset.fleet, undefined);
+  assert.equal(fleet.shouldUseFleet(s1, { available: false, executionMode: 'autopilot', prompt: '/fleet do both' }), false);
+
+  // Draft toggle migrates to newly created session and clears __draft__
+  fleet.setEnabled(null, true);
+  assert.equal(fleet.isEnabled(null), true);
+  const sNew = { sessionId: 's-new' };
+  assert.equal(fleet.adoptDraft(sNew), true);
+  assert.equal(fleet.isEnabled(sNew), true);
+  assert.equal(fleet.isEnabled(null), false);
+});
+

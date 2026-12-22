@@ -222,5 +222,86 @@
     return { render, remember };
   }
 
-  window.HubComposerMenus = { bindComposerMenu, closeComposerMenu, createCopilotQuotaSection };
+  const FLEET_SLASH_RE = /^\/fleet(?:\s+[\s\S]*)?$/i;
+
+  function isFleetSlashPrompt(text) {
+    return FLEET_SLASH_RE.test(String(text || '').trim());
+  }
+
+  function createCopilotFleetSection({ group, toggle, menu, button, getActiveSession, isAvailable, onChange } = {}) {
+    const groupEl = group || menu?.querySelector?.('#composer-fleet-group') || null;
+    const toggleEl = toggle || menu?.querySelector?.('#composer-fleet-toggle') || null;
+    const enabledBySession = new Map();
+
+    function keyFor(session) {
+      return session?.sessionId ? String(session.sessionId) : '__draft__';
+    }
+
+    function isEnabled(session) {
+      return Boolean(enabledBySession.get(keyFor(session)));
+    }
+
+    function setEnabled(session, enabled) {
+      const key = keyFor(session);
+      if (enabled) enabledBySession.set(key, true);
+      else enabledBySession.delete(key);
+    }
+
+    if (toggleEl?.addEventListener && typeof getActiveSession === 'function') {
+      toggleEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (toggleEl.getAttribute('aria-disabled') === 'true') return;
+        const active = getActiveSession();
+        setEnabled(active, !isEnabled(active));
+        onChange?.();
+      });
+    }
+
+    function checkAvailable(session, explicit) {
+      if (typeof explicit === 'boolean') return explicit;
+      return typeof isAvailable === 'function' ? Boolean(isAvailable(session)) : false;
+    }
+
+    function render(session, { available, executionMode = 'autopilot' } = {}) {
+      if (!groupEl || !toggleEl) return false;
+      const show = checkAvailable(session, available);
+      groupEl.classList.toggle('hidden', !show);
+      const on = show && isEnabled(session);
+      const readonly = executionMode === 'readonly';
+      toggleEl.setAttribute('aria-checked', String(on));
+      toggleEl.setAttribute('aria-disabled', String(readonly));
+      if (button) {
+        if (on && !readonly) button.dataset.fleet = 'on';
+        else delete button.dataset.fleet;
+      }
+      return on && !readonly;
+    }
+
+    function shouldUseFleet(session, { available, executionMode = 'autopilot', prompt = '' } = {}) {
+      if (!checkAvailable(session, available) || executionMode === 'readonly') return false;
+      return isEnabled(session) || isFleetSlashPrompt(prompt);
+    }
+
+    function adoptDraft(session) {
+      if (!session?.sessionId || !enabledBySession.has('__draft__')) return false;
+      enabledBySession.delete('__draft__');
+      enabledBySession.set(keyFor(session), true);
+      onChange?.();
+      return true;
+    }
+
+    function payloadFor(session, executionMode, prompt) {
+      return shouldUseFleet(session, { executionMode, prompt }) ? { fleetMode: true } : {};
+    }
+
+    return { isEnabled, setEnabled, adoptDraft, render, shouldUseFleet, payloadFor };
+  }
+
+  window.HubComposerMenus = {
+    bindComposerMenu,
+    closeComposerMenu,
+    createCopilotQuotaSection,
+    createCopilotFleetSection,
+    isFleetSlashPrompt,
+  };
 })();

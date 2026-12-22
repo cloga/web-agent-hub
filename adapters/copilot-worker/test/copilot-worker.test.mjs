@@ -29,6 +29,7 @@ import {
   resolveDisableBuiltinMcps,
   resolveLatestCopilotBin,
   resolveSkillDirectories,
+  stripFleetSlashPrefix,
 } from '../src/runner.mjs';
 import { createCopilotHubBridge, defaultWorkspacesBaseRoot } from '../src/index.mjs';
 import { CopilotWorkerSupervisor } from '../src/supervisor.mjs';
@@ -4871,5 +4872,205 @@ test('processCopilotJsonlEvent tracks per-subagent step counts across throttle w
   assert.equal(tools[4].label, '子代理完成：critic-pr2（共 4 步）');
   assert.ok(tools.every((entry) => entry.lifecycle === undefined), 'subagent hints must never emit root ToolTrace lifecycle');
 });
+
+test('runner (SDK & CLI): Copilot Fleet mode invokes session.rpc.fleet.start with stripped /fleet prompt, falls back safely, and skips readonly', async (t) => {
+  assert.equal(stripFleetSlashPrefix('/fleet  parallelize unit tests'), 'parallelize unit tests');
+  assert.equal(stripFleetSlashPrefix('  /FLEET\nbuild A and B'), 'build A and B');
+  assert.equal(stripFleetSlashPrefix('/fleet'), '');
+  assert.equal(stripFleetSlashPrefix('normal prompt'), 'normal prompt');
+
+  const fleetCalls = [];
+  const sendCalls = [];
+  let fleetBehavior = 'ok';
+  class FleetClient {
+    async start() {}
+    async stop() {}
+    async forceStop() {}
+    async createSession() {
+      let emit = null;
+      return {
+        sessionId: 'sdk-fleet-1',
+        on(fn) { emit = fn; return () => {}; },
+        async disconnect() {},
+        rpc: {
+          fleet: {
+            async start(params) {
+              fleetCalls.push(params);
+              if (fleetBehavior === 'not_started') return { started: false };
+              if (fleetBehavior === 'unsupported') throw new Error('RPC method not found: session.fleet.start');
+              if (fleetBehavior === 'runtime_err') throw new Error('fleet subagent quota exceeded');
+              if (fleetBehavior === 'unsupported_after_tool') {
+                emit?.({ type: 'tool.execution_start', data: { toolCallId: 't1', toolName: 'edit' } });
+                throw new Error('RPC method not found');
+              }
+              emit?.({ type: 'assistant.message', data: { content: `fleet:${params.prompt}` } });
+              emit?.({ type: 'session.idle', data: {} });
+              return { started: true };
+            },
+          },
+        },
+        async sendAndWait(req) {
+          sendCalls.push(req);
+          emit?.({ type: 'assistant.message', data: { content: `send:${req.prompt}` } });
+          emit?.({ type: 'session.idle', data: {} });
+        },
+      };
+    }
+  }
+
+  const runner = createCopilotRunner({
+    engine: 'sdk',
+    copilotBin: 'copilot',
+    sessionMapPath: '',
+    sdkLoader: async () => ({ CopilotClient: FleetClient }),
+    logger: { warn() {}, info() {}, error() {} },
+  });
+  t.after(() => runner.stop());
+
+  // 1. Happy path: fleet.start receives wait:true and stripped prompt
+  const rOk = await runner.runTurn({
+    sessionId: 'hub-fleet-ok',
+    prompt: '/fleet run A and B in parallel',
+    fleetMode: true,
+    executionMode: 'autopilot',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(rOk.text, 'fleet:run A and B in parallel');
+  assert.equal(fleetCalls.length, 1);
+  assert.equal(fleetCalls[0].wait, true);
+  assert.equal(fleetCalls[0].prompt, 'run A and B in parallel');
+  assert.equal(sendCalls.length, 0);
+
+  // 2. started:false falls back to sendAndWait
+  fleetBehavior = 'not_started';
+  const rFallback1 = await runner.runTurn({
+    sessionId: 'hub-fleet-fallback-1',
+    prompt: '/fleet fallback task',
+    fleetMode: true,
+    executionMode: 'autopilot',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(rFallback1.text, 'send:fallback task');
+  assert.equal(sendCalls.length, 1);
+
+  // 3. Unsupported RPC error before output falls back to sendAndWait
+  fleetBehavior = 'unsupported';
+  const rFallback2 = await runner.runTurn({
+    sessionId: 'hub-fleet-fallback-2',
+    prompt: 'regular fleet prompt',
+    fleetMode: true,
+    executionMode: 'autopilot',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(rFallback2.text, 'send:regular fleet prompt');
+  assert.equal(sendCalls.length, 2);
+
+  // 3b. Bare /fleet on fallback never sends empty prompt to sendAndWait
+  const rBareFallback = await runner.runTurn({
+    sessionId: 'hub-fleet-bare',
+    prompt: '/fleet',
+    fleetMode: true,
+    executionMode: 'autopilot',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(rBareFallback.text, 'send:/fleet');
+  assert.equal(sendCalls.length, 3);
+
+  // 3c. Non-unsupported runtime error mentioning "fleet" must NOT fall back to sendAndWait
+  fleetBehavior = 'runtime_err';
+  await assert.rejects(
+    () => runner.runTurn({
+      sessionId: 'hub-fleet-runtime-err',
+      prompt: 'do work',
+      fleetMode: true,
+      executionMode: 'autopilot',
+      workspaceDir: os.tmpdir(),
+      member: { memberId: 'owner', role: 'owner' },
+      onDelta() {},
+      onTool() {},
+    }),
+    /fleet subagent quota exceeded/,
+  );
+  assert.equal(sendCalls.length, 3, 'runtime error mentioning fleet must not silently re-run via sendAndWait');
+
+  // 3d. Unsupported error AFTER tool activity must NOT fall back and re-run side effects
+  fleetBehavior = 'unsupported_after_tool';
+  await assert.rejects(
+    () => runner.runTurn({
+      sessionId: 'hub-fleet-after-tool',
+      prompt: 'edit file',
+      fleetMode: true,
+      executionMode: 'autopilot',
+      workspaceDir: os.tmpdir(),
+      member: { memberId: 'owner', role: 'owner' },
+      onDelta() {},
+      onTool() {},
+    }),
+    /method not found/,
+  );
+  assert.equal(sendCalls.length, 3, 'must not fall back after tool activity has occurred');
+
+  // 4. Readonly mode never invokes fleet.start
+  fleetBehavior = 'ok';
+  const beforeFleetCount = fleetCalls.length;
+  const rReadonly = await runner.runTurn({
+    sessionId: 'hub-fleet-ro',
+    prompt: '/fleet inspect only',
+    fleetMode: true,
+    executionMode: 'readonly',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(fleetCalls.length, beforeFleetCount, 'readonly turn must not start fleet');
+  assert.equal(rReadonly.text, 'send:/fleet inspect only');
+
+  // 5. CLI backend passes --fleet and strips /fleet prefix
+  const cliArgs = [];
+  const cliRunner = createCopilotRunner({
+    engine: 'cli',
+    copilotBin: 'cli-for-test',
+    sessionMapPath: '',
+    spawnImpl(_bin, args) {
+      cliArgs.push(args);
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      queueMicrotask(() => {
+        child.stdout.write(`${JSON.stringify({ type: 'assistant.message', data: { content: 'cli-fleet-ok' } })}\n`);
+        child.stdout.end();
+        child.emit('close', 0);
+      });
+      return child;
+    },
+  });
+  const rCli = await cliRunner.runTurn({
+    sessionId: 'cli-fleet-1',
+    prompt: '/fleet parallel check',
+    fleetMode: true,
+    executionMode: 'autopilot',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(rCli.text, 'cli-fleet-ok');
+  assert.equal(cliArgs[0].includes('--fleet'), true);
+  assert.equal(cliArgs[0][cliArgs[0].indexOf('-p') + 1], 'parallel check');
+});
+
 
 

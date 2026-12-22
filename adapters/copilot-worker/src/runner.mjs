@@ -33,6 +33,8 @@ import {
 } from './turnLease.mjs';
 import { stripVTControlCharacters } from 'node:util';
 import { parseSkillFrontmatter } from '../../shared/skillMetadata.mjs';
+import { runSdkTurnWithFleetFallback, stripFleetSlashPrefix } from './fleet.mjs';
+export { stripFleetSlashPrefix };
 import {
   GITHUB_MCP_READ_TOOLS,
   adoMcpToolServer,
@@ -1743,6 +1745,7 @@ export function createCopilotRunner({
     model,
     executionMode,
     autoApprove = false,
+    fleetMode = false,
     localEditPolicy = '',
     workspaceDir,
     azureConfigDir,
@@ -1764,8 +1767,10 @@ export function createCopilotRunner({
     const cliRestricted = isSuperMasterRestrictedLocalEditPolicy(String(localEditPolicy || '').trim().toLowerCase())
       || cliExecMode === 'readonly' || cliExecMode === 'no_tools';
     const cliAutopilot = !externalSessionId && cliExecMode === 'autopilot' && !cliRestricted && !interactiveWrap;
+    const cliFleet = fleetMode === true && !cliRestricted && !interactiveWrap;
     const cliSys = [typeof systemPrompt === 'string' ? systemPrompt.trim() : '', interactiveWrap?.instructions].filter(Boolean).join('\n\n');
-    const cliPromptText = cliSys ? `${cliSys}\n\n[人类当前提问]\n${String(prompt || '')}` : String(prompt || '');
+    const cleanCliPrompt = (cliFleet ? stripFleetSlashPrefix(prompt) : '') || String(prompt || '');
+    const cliPromptText = cliSys ? `${cliSys}\n\n[人类当前提问]\n${cleanCliPrompt}` : cleanCliPrompt;
     const args = [
       '-p',
       cliPromptText,
@@ -1778,9 +1783,8 @@ export function createCopilotRunner({
       '--no-ask-user',
       ...buildBaseCopilotArgs({ model: model || defaultModel, disableBuiltinMcps, configDir }),
     ];
-    if (cliAutopilot) {
-      args.push('--autopilot', '--max-autopilot-continues', String(safeAutopilotMaxContinues), '--allow-all-tools');
-    }
+    if (cliAutopilot) args.push('--autopilot', '--max-autopilot-continues', String(safeAutopilotMaxContinues), '--allow-all-tools');
+    if (cliFleet) args.push('--fleet');
     if (resumeId) {
       args.push('--resume', resumeId);
     }
@@ -3247,16 +3251,11 @@ export function createCopilotRunner({
         askLifecycle?.submitted();
         interactiveWrap?.start({ advisories: !nativeAutopilotActive });
         if (nativeAutopilotActive) activeSuperMasterAutopilot.add(session);
-        const sendPromise = Promise.resolve(
-          session.sendAndWait(
-            {
-              prompt: String(ctx.prompt || ''),
-              ...(sdkAttachments.length > 0 ? { attachments: sdkAttachments } : {}),
-            },
-            // The supported SDK chunks long timers; Infinity leaves the activity lease in charge.
-            leaseBudgets.maxTurnTimeoutMs || Infinity,
-          ),
-        );
+        const sendPromise = Promise.resolve(runSdkTurnWithFleetFallback({
+          session, prompt: ctx.prompt, attachments: sdkAttachments, timeoutMs: leaseBudgets.maxTurnTimeoutMs || Infinity,
+          fleetMode: ctx.fleetMode === true && !isAsk && !isolatedReport && !readonly && !isNoTools,
+          signal: ctx.signal, isAborted: () => aborted, hasActivity: () => state.fullText.length > 0 || state.sawToolRound === true || Boolean(state.activeSubagents?.size), onTool: ctx.onTool, logger,
+        }));
         // Prevent unhandled rejection if guardPromise settles first and sendPromise rejects later
         sendPromise.catch(() => {});
         await Promise.race([sendPromise, guardPromise]);

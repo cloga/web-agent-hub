@@ -3254,6 +3254,7 @@ export class WebAgentHubBridge {
       const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
         ? rawReasoningEffort
         : '';
+      const fleetMode = payload.fleetMode === true && executionMode !== 'readonly' && !watchBatchReport;
       const superMasterSystemPrompt = ((isSuperMasterTurn || isProjectLeadTurn) && payload.superMasterSystemPrompt)
         ? String(payload.superMasterSystemPrompt).trim()
         : '';
@@ -3401,6 +3402,7 @@ export class WebAgentHubBridge {
         ...(activeState.nativeAutopilot ? { superMasterNativeAutopilot: true } : {}),
         ...(localEditPolicy ? { localEditPolicy } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(fleetMode ? { fleetMode: true } : {}),
         autoApprove: executionMode === 'autopilot',
         member,
         workspaceDir,
