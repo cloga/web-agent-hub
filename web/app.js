@@ -181,9 +181,8 @@
     }
   }
 
-  function executionTraceTitle(stream, count) {
-    if (!Number.isSafeInteger(stream.traceRevision)) return '执行轨迹（调用总数未知）';
-    return stream.traceIncomplete ? `执行轨迹（已确认 ${count} 次，实际总数未知）` : `执行轨迹（累计 ${count} 次）`;
+  function executionTraceTitle(stream, count, meta) {
+    return window.LiveStreamTimeline.formatTraceTitle(stream, count, meta);
   }
 
   function describeProcessTool(step, hasTime) {
@@ -209,7 +208,7 @@
       finalContentKey: finalBubble && JSON.stringify([row._renderSignature, state.selectedHostId]),
       renderMarkdown: (el, text) => renderMarkdownToElement(el, text, [], { isStreaming: true }),
       mountGroup: (card, key) => restoreMessageDetails(card, `process:${row.dataset.processKey}:${key}`),
-      groupTitle: (count) => executionTraceTitle(stream, count),
+      groupTitle: (count, meta) => executionTraceTitle(stream, count, meta),
       appendInline: (el, text) => appendInlineMarkdown(el, text, [], 0, { readOnly: true }),
       describeTool: describeProcessTool,
     });

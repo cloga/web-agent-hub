@@ -56,6 +56,71 @@
     return /^运行预算(?:告警|熔断)：/.test(clean(label)) || isAlertEcho(label, stream.runawayAlert);
   }
 
+  function parseSubagentNote(text) {
+    const s = clean(text);
+    if (!s.startsWith('子代理')) return null;
+    let m = s.match(/^子代理\s+(.+?)（第\s*(\d+)\s*步）(?:：|$)/);
+    if (m) return { name: m[1].trim(), steps: Number(m[2]), kind: 'progress' };
+    m = s.match(/^子代理(启动|完成|失败)：(.+?)(?:（共\s*(\d+)\s*步）)?$/);
+    if (m) {
+      return {
+        name: m[2].trim(),
+        steps: m[3] ? Number(m[3]) : 0,
+        kind: m[1] === '启动' ? 'started' : m[1] === '完成' ? 'completed' : 'failed',
+      };
+    }
+    if (/^子代理已隔离止损：/.test(s)) return { name: '', steps: 0, kind: 'isolated' };
+    m = s.match(/^子代理\s+([^：]+)：/);
+    if (m) return { name: m[1].trim(), steps: 0, kind: 'progress' };
+    return null;
+  }
+
+  function coalesceSubagentRows(group) {
+    const out = [];
+    let progressByName = new Map();
+    for (const entry of group) {
+      if (entry.ordinal) {
+        progressByName = new Map();
+        out.push(entry);
+        continue;
+      }
+      const parsed = entry.note ? parseSubagentNote(entry.note.text) : null;
+      if (!parsed) {
+        out.push(entry);
+        continue;
+      }
+      const decorated = { ...entry, subagent: parsed };
+      if (parsed.kind === 'progress' && parsed.name) {
+        const prevIdx = progressByName.get(parsed.name);
+        if (prevIdx != null) {
+          // Keep the first row's key so the DOM node updates in place without flicker.
+          out[prevIdx] = { ...decorated, key: out[prevIdx].key };
+          continue;
+        }
+        progressByName.set(parsed.name, out.length);
+      } else if (parsed.name && (parsed.kind === 'completed' || parsed.kind === 'failed')) {
+        progressByName.delete(parsed.name);
+      }
+      out.push(decorated);
+    }
+    return out;
+  }
+
+  function summarizeSubagents(rows, hint) {
+    const maxByName = new Map();
+    const record = (parsed) => {
+      if (!parsed?.name || !parsed.steps) return;
+      maxByName.set(parsed.name, Math.max(maxByName.get(parsed.name) || 0, parsed.steps));
+    };
+    for (const entry of rows) {
+      record(entry.subagent || (entry.note ? parseSubagentNote(entry.note.text) : null));
+    }
+    if (hint) record(parseSubagentNote(hint));
+    let subagentSteps = 0;
+    for (const steps of maxByName.values()) subagentSteps += steps;
+    return { subagentCount: maxByName.size, subagentSteps };
+  }
+
   function noteFromHint(stream, label, after, steeredTurnId = '') {
     const notes = stream.timelineNotes || [];
     const last = notes.at(-1);
@@ -65,6 +130,19 @@
       || isRunawayHint(stream, label)
       || stream.textParts?.some((part) => isEcho(label, part.text))
       || (last?.after === after && last.afterEpoch === afterEpoch && isEcho(last.text, label))) return {};
+    const parsed = parseSubagentNote(label);
+    if (parsed?.kind === 'progress' && parsed.name) {
+      for (let i = notes.length - 1; i >= 0; i--) {
+        const prev = notes[i];
+        if (prev.after !== after || prev.afterEpoch !== afterEpoch) break;
+        const prevParsed = parseSubagentNote(prev.text);
+        if (prevParsed?.kind === 'progress' && prevParsed.name === parsed.name) {
+          const updated = notes.slice();
+          updated[i] = { ...prev, text: clean(label) };
+          return { timelineNotes: updated };
+        }
+      }
+    }
     return {
       timelineNotes: [...notes.slice(1 - limit), {
         id: (last?.id || 0) + 1, text: clean(label), after, afterEpoch,
@@ -120,14 +198,17 @@
         || (segRows[cursor].after === through && segRows[cursor].afterText < origIdx))) cursor++;
       const group = segRows.slice(start, cursor);
       if (through > from || group.length) {
+        const coalesced = coalesceSubagentRows(group);
         const total = Math.max(0, through - from);
         const active = isTail && !completed && !text.key;
         const current = active && !isRunawayHint(stream, hint) && !texts.some((part) => isEcho(hint, part.text)) ? hint : '';
+        const { subagentCount, subagentSteps } = summarizeSubagents(coalesced, current);
         output.push({
-          type: 'tool_group', key: `group:${lastKey}`, active, total,
-          rows: group.slice(-limit), hint: current,
-          omitted: group.length > limit || (prevKey === 'start' && !start && notes[0]?.id > 1)
-            || total > group.filter((entry) => entry.ordinal).length,
+          type: 'tool_group', key: `group:${lastKey}`, active, from, total,
+          subagentCount, subagentSteps,
+          rows: coalesced.slice(-limit), hint: current,
+          omitted: coalesced.length > limit || (prevKey === 'start' && !start && notes[0]?.id > 1)
+            || total > coalesced.filter((entry) => entry.ordinal).length,
         });
       }
       if (text.key) {
@@ -427,9 +508,13 @@
     globalThis.HubToolTelemetry?.decorateStep(label, step);
   }
 
-  function updateGroup(card, part, { groupTitle, appendInline, describeTool }) {
+  function updateGroup(card, part, { groupTitle, appendInline, describeTool, segmented = false }) {
     const { disclosure, label, list, current, omitted, syncPanel, nodes } = card._process;
-    const title = groupTitle(part.total);
+    const title = groupTitle(part.total, {
+      segmented: Boolean(segmented || part.from > 0),
+      subagentCount: part.subagentCount || 0,
+      subagentSteps: part.subagentSteps || 0,
+    });
     if (disclosure.title !== title) disclosure.title = title;
     const heading = `${part.active ? '处理过程' : '处理完成'} · ${title}`;
     if (label.textContent !== heading) label.textContent = heading;
@@ -456,6 +541,10 @@
       }
       if (entry.note) {
         node.classList.add('live-progress-note');
+        const sub = entry.subagent || parseSubagentNote(entry.note.text);
+        node.classList.toggle('live-progress-subagent', Boolean(sub));
+        if (sub) node.dataset.subagentKind = sub.kind;
+        else delete node.dataset.subagentKind;
         node.classList.toggle('live-progress-current', index === active);
         if (node._text !== entry.note.text) {
           node.textContent = '';
@@ -542,6 +631,8 @@
       (node) => [node.dataset.timelineKey, node]));
     let cursor = timeline.firstElementChild;
     const items = Array.isArray(options.partsOverride) ? options.partsOverride : parts(stream, options);
+    const toolGroupCount = items.filter((item) => item.type === 'tool_group').length;
+    const groupOptions = toolGroupCount > 1 ? { ...options, segmented: true } : options;
     for (const part of items) {
       let node = nodes.get(part.key);
       if (!node && part.type === 'tool_group' && part.active && Array.isArray(options.partsOverride)) {
@@ -565,7 +656,7 @@
       cursor = node.nextElementSibling;
       nodes.delete(part.key);
       if (part.type === 'text') updateText(node, part, options);
-      else updateGroup(node, part, options);
+      else updateGroup(node, part, groupOptions);
     }
     for (const node of nodes.values()) {
       if (node.dataset.timelinePart === 'tool_group' || Array.isArray(options.partsOverride)) node.remove();
@@ -628,8 +719,18 @@
     return steerPrompts;
   }
 
+  function formatTraceTitle(stream, count, { segmented = false, subagentCount = 0, subagentSteps = 0 } = {}) {
+    if (!Number.isSafeInteger(stream?.traceRevision)) return '执行轨迹（调用总数未知）';
+    const subagentSuffix = subagentSteps > 0
+      ? (subagentCount > 1 ? ` · ${subagentCount} 个子代理共 ${subagentSteps} 步` : ` · 子代理 ${subagentSteps} 步`)
+      : '';
+    if (stream.traceIncomplete) return `执行轨迹（已确认 ${count} 次，实际总数未知${subagentSuffix}）`;
+    const mainLabel = segmented ? `本段 ${count} 次主调用` : `累计 ${count} 次`;
+    return `执行轨迹（${mainLabel}${subagentSuffix}）`;
+  }
+
   window.LiveStreamTimeline = Object.freeze({
     recordText, noteFromHint, recordSteerPoint, parts, segments, combineTraces, splitCompletedTimelines, placeLiveSteerSegments,
-    textRecords, textKey, update, steerSplitKey, isAlertEcho, normalizeAlert, patchAlert, mergeAlerts,
+    textRecords, textKey, update, steerSplitKey, isAlertEcho, normalizeAlert, patchAlert, mergeAlerts, formatTraceTitle,
   });
 })();

@@ -354,3 +354,70 @@ test('multiple steers, early empty steer, combineTraces, and timestamp fallback 
   assert.notEqual(steerSplitKey(finishedStream, prompts), steerSplitKey(authStream, prompts));
 });
 
+test('subagent progress notes coalesce in place and trace title clarifies segment vs cumulative counts', () => {
+  let stream = {
+    turnId: 'sub1',
+    traceRevision: 40,
+    totalCount: 40,
+    textEpoch: 1,
+    textParts: [{ textEpoch: 0, text: 'Earlier prose', after: 39 }],
+    tools: [{ ordinal: 40, revision: 40, label: 'read_agent', status: 'running' }],
+  };
+  stream = { ...stream, ...noteFromHint(stream, '子代理启动：hub-core-api-bridge-sync', 40) };
+  stream = { ...stream, ...noteFromHint(stream, '子代理 hub-core-api-bridge-sync（第 261 步）：正在调用 powershell：test A', 40) };
+  stream = { ...stream, ...noteFromHint(stream, '子代理 explore（第 12 步）：正在调用 grep', 40) };
+  stream = { ...stream, ...noteFromHint(stream, '子代理 hub-core-api-bridge-sync（第 263 步）：正在调用 powershell：test B', 40) };
+  stream = { ...stream, ...noteFromHint(stream, '子代理 explore（第 15 步）：正在调用 view', 40) };
+
+  // In-place coalescing keeps 1 start row + 1 latest progress row per subagent.
+  assert.deepEqual(
+    Array.from(stream.timelineNotes, (n) => n.text),
+    [
+      '子代理启动：hub-core-api-bridge-sync',
+      '子代理 hub-core-api-bridge-sync（第 263 步）：正在调用 powershell：test B',
+      '子代理 explore（第 15 步）：正在调用 view',
+    ],
+  );
+
+  // parts() also coalesces replayed/persisted notes and computes subagent step totals + segment offset.
+  const replayed = {
+    ...stream,
+    timelineNotes: [
+      { id: 1, text: '子代理 hub-core-api-bridge-sync（第 261 步）：正在调用 powershell：test A', after: 40, afterEpoch: 0 },
+      { id: 2, text: '子代理 hub-core-api-bridge-sync（第 263 步）：正在调用 powershell：test B', after: 40, afterEpoch: 0 },
+      { id: 3, text: '子代理完成：hub-core-api-bridge-sync（共 265 步）', after: 40, afterEpoch: 0 },
+    ],
+  };
+  const timelineParts = parts(replayed);
+  const tailGroup = timelineParts.at(-1);
+  assert.equal(tailGroup.type, 'tool_group');
+  assert.equal(tailGroup.from, 39);
+  assert.equal(tailGroup.total, 1);
+  assert.equal(tailGroup.subagentCount, 1);
+  assert.equal(tailGroup.subagentSteps, 265);
+  assert.deepEqual(
+    Array.from(tailGroup.rows, (r) => (r.ordinal ? `tool:${r.ordinal}` : `${r.subagent?.kind}:${r.note.text}`)),
+    [
+      'tool:40',
+      'progress:子代理 hub-core-api-bridge-sync（第 263 步）：正在调用 powershell：test B',
+      'completed:子代理完成：hub-core-api-bridge-sync（共 265 步）',
+    ],
+  );
+
+  // Header label distinguishes single cumulative trace from multi-segment main call count + subagent steps.
+  assert.equal(scope.executionTraceTitle(stream, 5), '执行轨迹（累计 5 次）');
+  assert.equal(
+    scope.executionTraceTitle(stream, 1, { segmented: true, subagentCount: 1, subagentSteps: 263 }),
+    '执行轨迹（本段 1 次主调用 · 子代理 263 步）',
+  );
+  assert.equal(
+    scope.executionTraceTitle(stream, 2, { segmented: true, subagentCount: 2, subagentSteps: 278 }),
+    '执行轨迹（本段 2 次主调用 · 2 个子代理共 278 步）',
+  );
+  assert.equal(
+    scope.executionTraceTitle({ traceRevision: undefined }, 1, { segmented: true, subagentCount: 1, subagentSteps: 10 }),
+    '执行轨迹（调用总数未知）',
+  );
+});
+
+
