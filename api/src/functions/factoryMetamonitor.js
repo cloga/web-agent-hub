@@ -6,6 +6,7 @@ const { redact } = require('../lib/anomalyInbox');
 const { withRoomSweepDeadline } = require('../lib/roomSweepDeadline');
 const { getStore } = require('../lib/store');
 const { FACTORY_TICK_LEASE_MS, runFactoryMetamonitorTick } = require('../lib/factoryMetamonitorTick');
+const { isScheduledPatrolsEnabled } = require('../lib/scheduledPatrols');
 const {
   CONTROL_PLANES,
   PLANE_STATES,
@@ -181,12 +182,12 @@ for (const [name, route, methods, handler] of [
 }
 
 if (typeof app.timer === 'function') {
-  // Independent 1-minute timer offset 30s from roomBatchTimeoutSweep (:00 every 1m) so a silent
-  // sweep process cannot vouch for its own health and worst-case detection stays <= 5m P0 SLA.
-  // Managed SWA does not execute this timer; host heartbeats drive the same leased check.
+  // Independent 1-minute timer offset 30s from roomBatchTimeoutSweep (:00 every 1m).
+  // Disabled by default (on-demand HTTP endpoints only) unless HUB_ENABLE_SCHEDULED_PATROLS=1.
   app.timer('factoryMetamonitorSweep', {
     schedule: '30 */1 * * * *',
     handler: async () => {
+      if (!isScheduledPatrolsEnabled()) return;
       await runFactoryMetamonitorTimerTick();
     },
   });

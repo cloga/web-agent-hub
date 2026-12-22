@@ -35,6 +35,7 @@ const { RECOMMENDED_ADAPTER_VERSIONS, recommendedAdapterRelease, isHostUpdateAva
 const { validAgentOperations } = require('../lib/agentOperations');
 const prGovernance = require('../lib/prGovernancePatrol');
 const factoryMetamonitor = require('../lib/factoryMetamonitorTick');
+const { isScheduledPatrolsEnabled } = require('../lib/scheduledPatrols');
 
 const HEARTBEAT_CADENCE_INTERVAL_MS = 5 * 60 * 1000;
 const HEARTBEAT_CADENCE_RETRY_MS = 30_000;
@@ -98,7 +99,8 @@ function startHeartbeatPatrol(store, state, name, deadlineAtMs, tick) {
 async function runHeartbeatOrchestrationSweeps(store, hbState, hostId, requestStartedAtMs) {
   const nowMs = Date.now();
   const maintenanceDeadlineAt = requestStartedAtMs + HEARTBEAT_MAINTENANCE_CUTOFF_MS;
-  const cadenceDue = nowMs >= (hbState.cadenceNextAt.get(hostId) ?? -Infinity);
+  const patrolsEnabled = isScheduledPatrolsEnabled();
+  const cadenceDue = patrolsEnabled && nowMs >= (hbState.cadenceNextAt.get(hostId) ?? -Infinity);
   const cadenceRunning = hbState.cadenceInFlight.has(hostId);
   const cadenceBudgetMs = maintenanceDeadlineAt - nowMs;
   if (cadenceDue && !cadenceRunning && cadenceBudgetMs >= 2 * HEARTBEAT_MAINTENANCE_MIN_MS) {
@@ -136,7 +138,7 @@ async function runHeartbeatOrchestrationSweeps(store, hbState, hostId, requestSt
         console.error('[hosts.heartbeat] Room batch sweep degraded; heartbeat continues.', error.message);
       })
     : null;
-  const patrols = hasCadenceInFlight ? [] : [
+  const patrols = (!patrolsEnabled || hasCadenceInFlight) ? [] : [
     startHeartbeatPatrol(store, hbState, 'PR governance patrol', deadlineAtMs, prGovernance.runPrGovernancePatrolTick),
     startHeartbeatPatrol(store, hbState, 'factory metamonitor', deadlineAtMs, factoryMetamonitor.runFactoryMetamonitorTick),
   ];

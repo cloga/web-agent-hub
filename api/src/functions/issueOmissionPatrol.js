@@ -4,6 +4,7 @@ const { app } = require('@azure/functions');
 const { authenticateMemberRequest } = require('../lib/auth');
 const { getStore } = require('../lib/store');
 const { runIssueOmissionPatrol } = require('../lib/issueOmissionPatrol');
+const { isScheduledPatrolsEnabled } = require('../lib/scheduledPatrols');
 
 const reply = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
 
@@ -34,6 +35,7 @@ if (typeof app.timer === 'function') {
   app.timer('issueOmissionPatrolSweep', {
     schedule: '0 10 * * * *',
     handler: async (_timer, context) => {
+      if (!isScheduledPatrolsEnabled()) return;
       const report = await runIssueOmissionPatrol({
         store: getStore(), repo: process.env.ISSUE_PATROL_REPO, persist: true,
       });

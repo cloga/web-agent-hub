@@ -2024,6 +2024,12 @@ test('directory reconciles only queued_blocked orders with durable closure evide
 
 test('heartbeat throttles super-master cadence per host and isolates recoverHostQueues failures', async (t) => {
   await createAskFixture(t, ['worker']);
+  const prevScheduled = process.env.HUB_ENABLE_SCHEDULED_PATROLS;
+  process.env.HUB_ENABLE_SCHEDULED_PATROLS = '1';
+  t.after(() => {
+    if (prevScheduled === undefined) delete process.env.HUB_ENABLE_SCHEDULED_PATROLS;
+    else process.env.HUB_ENABLE_SCHEDULED_PATROLS = prevScheduled;
+  });
   let cadenceCalls = 0;
   const diagnostics = [];
   t.mock.method(console, 'error', (...args) => diagnostics.push(args));
