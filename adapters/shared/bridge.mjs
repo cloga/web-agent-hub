@@ -193,7 +193,7 @@ export class WebAgentHubBridge {
     relayOnly = false,
     capabilities = null,
     fetchFile = null,
-    version = '0.2.126',
+    version = '0.2.127',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -227,7 +227,10 @@ export class WebAgentHubBridge {
     deltaIntervalMs = 120,
     heartbeatIntervalMs = 30000,
     heartbeatCollectTimeoutMs = 8000,
+    heartbeatRetryDelayMs = 5000,
     workspaceTreeCacheTtlMs = 15000,
+    workspaceTreeRefreshIntervalMs = undefined,
+    workspaceTreeInitialWaitMs = 1500,
     heartbeatTimeoutMs = 10000,
     httpTimeoutMs = 15000,
     ackTimeoutMs = 8000,
@@ -273,8 +276,11 @@ export class WebAgentHubBridge {
     this.getModels = typeof getModels === 'function' ? getModels : null;
     this.getWorkspaceTree = typeof getWorkspaceTree === 'function' ? getWorkspaceTree : null;
     this.workspaceTreeCacheTtlMs = Number.isFinite(Number(workspaceTreeCacheTtlMs))
-      ? Math.max(0, Math.floor(Number(workspaceTreeCacheTtlMs)))
-      : 15000;
+      ? Math.max(0, Math.floor(Number(workspaceTreeCacheTtlMs))) : 15000;
+    this.workspaceTreeRefreshIntervalMs = workspaceTreeRefreshIntervalMs === 0 ? 0
+      : Math.max(100, Number(workspaceTreeRefreshIntervalMs) || Math.max(heartbeatIntervalMs, 60000));
+    this.workspaceTreeInitialWaitMs = Math.max(50, Number(workspaceTreeInitialWaitMs) || 1500);
+    this.heartbeatRetryDelayMs = heartbeatRetryDelayMs === 0 ? 0 : Math.max(50, Number(heartbeatRetryDelayMs) || 5000);
     this.runawayBudgets = runawayBudgets && typeof runawayBudgets === 'object' ? runawayBudgets : {};
     this._workspaceTreeCache = null; // { fn, at, value }
     this._workspaceTreeInFlight = null; // { fn, promise }
@@ -475,6 +481,7 @@ export class WebAgentHubBridge {
   async start() {
     this.stopped = false;
     this.hostTelemetry.start();
+    this._startWorkspaceTreeRefreshTimer();
     this.heartbeatTimer = setInterval(() => {
       this.sendHeartbeat().catch(() => {});
     }, this.heartbeatIntervalMs);
@@ -673,10 +680,7 @@ export class WebAgentHubBridge {
     }
     this._recentlyCompletedSessions.clear();
     // Stop heartbeats immediately so only the newly started runtime/worker reports version & status.
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
+    this._stopHeartbeatTimers();
     this._stopFallbackPoll();
     if (this.runner && typeof this.runner.drainIdle === 'function') {
       Promise.resolve(this.runner.drainIdle()).catch(() => {});
@@ -1322,10 +1326,7 @@ export class WebAgentHubBridge {
     clearImmediate(this._githubHeartbeatImmediate);
     this._githubHeartbeatImmediate = null;
     this.copilotAuth?.dispose?.();
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
+    this._stopHeartbeatTimers();
     if (this.staleTurnTimer) {
       clearInterval(this.staleTurnTimer);
       this.staleTurnTimer = null;

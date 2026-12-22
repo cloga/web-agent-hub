@@ -3026,6 +3026,88 @@ test('WebAgentHubBridge.sendHeartbeat: prevents re-entry, falls back on timeout,
   assert.ok(bridge._lastHeartbeatError.includes('HTTP 500'));
   assert.ok(bridge._lastHeartbeatError.includes('PropertyValueTooLarge'));
   assert.ok(warnings.some((w) => w.includes('heartbeat rejected')));
+  bridge.stop();
+});
+
+test('WebAgentHubBridge.sendHeartbeat: steady-state heartbeat reads cached workspaceTree without blocking and deduplicates background refreshes', async (t) => {
+  const sentBodies = [];
+  let treeCalls = 0;
+  let releaseSecondTree = null;
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.com',
+    hostId: 'home-pc',
+    hostToken: 'tok',
+    workspaceTreeRefreshIntervalMs: 100,
+    workspaceTreeInitialWaitMs: 500,
+    heartbeatCollectTimeoutMs: 500,
+    getWorkspaceTree: () => {
+      treeCalls += 1;
+      if (treeCalls === 1) return [{ workspaceId: 'ws-v1', title: 'v1', sessions: [] }];
+      return new Promise((resolve) => {
+        releaseSecondTree = () => resolve([{ workspaceId: 'ws-v2', title: 'v2', sessions: [] }]);
+      });
+    },
+    fetchImpl: async (_url, opts) => {
+      sentBodies.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    logger: { warn() {}, info() {}, error() {} },
+  });
+  t.after(() => bridge.stop());
+
+  // Cold start populates snapshot quickly.
+  await bridge.sendHeartbeat();
+  assert.equal(treeCalls, 1);
+  assert.deepEqual(sentBodies[0].workspaceTree.map((w) => w.workspaceId), ['ws-v1']);
+
+  // Mark snapshot stale so steady-state heartbeats trigger background refresh without waiting.
+  bridge._workspaceTreeSnapshotAt = Date.now() - 200;
+  const startedAt = Date.now();
+  await bridge.sendHeartbeat();
+  await bridge.sendHeartbeat();
+  assert.ok(Date.now() - startedAt < 250, 'steady-state heartbeats must not block on slow getWorkspaceTree');
+  assert.equal(treeCalls, 2, 'concurrent background refreshes must be single-flight deduplicated');
+  assert.deepEqual(sentBodies[1].workspaceTree.map((w) => w.workspaceId), ['ws-v1']);
+  assert.deepEqual(sentBodies[2].workspaceTree.map((w) => w.workspaceId), ['ws-v1']);
+
+  // Once the background refresh resolves, the next heartbeat picks up the new snapshot immediately.
+  releaseSecondTree();
+  await new Promise((r) => setTimeout(r, 20));
+  await bridge.sendHeartbeat();
+  assert.deepEqual(sentBodies[3].workspaceTree.map((w) => w.workspaceId), ['ws-v2']);
+});
+
+test('WebAgentHubBridge.sendHeartbeat: schedules fast bounded retry on transient failure but not on 401', async (t) => {
+  let attempts = 0;
+  let mode = 'throw';
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.com',
+    hostId: 'home-pc',
+    hostToken: 'tok',
+    heartbeatIntervalMs: 60000,
+    heartbeatRetryDelayMs: 60,
+    getWorkspaceTree: () => [],
+    fetchImpl: async () => {
+      attempts += 1;
+      if (mode === 'throw' && attempts === 1) throw new Error('fetch failed');
+      if (mode === '401') return { ok: false, status: 401, text: async () => 'unauthorized' };
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    logger: { warn() {}, info() {}, error() {} },
+  });
+  t.after(() => bridge.stop());
+
+  await bridge.sendHeartbeat();
+  assert.equal(attempts, 1);
+  await new Promise((r) => setTimeout(r, 140));
+  assert.equal(attempts, 2, 'transient network failure must trigger fast retry');
+  assert.equal(bridge._lastHeartbeatError, '');
+
+  mode = '401';
+  await bridge.sendHeartbeat();
+  assert.equal(attempts, 3);
+  await new Promise((r) => setTimeout(r, 140));
+  assert.equal(attempts, 3, 'permanent 401 rejection must not schedule fast retry');
 });
 
 test('collectWorkspaceTree: pre-sorts ungrouped sessions by header time before reading cold logs', async () => {
