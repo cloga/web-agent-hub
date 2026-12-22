@@ -55,6 +55,7 @@ const INCLUDE_FILES = [
   'adapters/shared/sleepInhibitor.mjs',
   'adapters/shared/tool-telemetry.mjs',
   'adapters/shared/tool-trace.mjs',
+  'adapters/shared/turnTrace.mjs',
   'adapters/shared/toolchains.mjs',
   'adapters/shared/winEnv.mjs',
 ];

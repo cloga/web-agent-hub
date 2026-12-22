@@ -32,6 +32,7 @@ import {
 } from './attachments.mjs';
 
 import { TOOL_TRACE_ID_LIMIT, ToolTrace } from './tool-trace.mjs';
+import { createTurnTraceTracker } from './turnTrace.mjs';
 import { createTurnRunawayGuard } from './runawayGuard.mjs';
 import { createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
 import { VERIFICATION_STRATEGIES, createPrReadyTool, executeHostPrMerge } from './premerge.mjs';
@@ -185,7 +186,7 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
-    version = '0.2.122',
+    version = '0.2.123',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -3105,6 +3106,11 @@ export class WebAgentHubBridge {
       preflightContext = result.githubTaskContext;
     }
 
+    const turnTrace = createTurnTraceTracker({
+      turnId, sessionId, hostId: this.hostId, adapterType: this.adapterType, version: this.version,
+      requestedModel: payload.model, dispatchedAt: env.ts || payload.queuedAt, startedAt: activeState.startedAt,
+      transport: env._transport || 'pubsub', logger: this.logger,
+    });
     let textEpoch = 0;
     let fullText = '';
     const batcher = new DeltaBatcher(
@@ -3424,9 +3430,9 @@ export class WebAgentHubBridge {
           this.readRoomMessageFull({ sessionId, participantId, ...opts }),
         onDelta: (chunk) => {
           touchActivity();
-          if (firstDeltaAt === null && String(chunk || '').length > 0) {
-            firstDeltaAt = Date.now();
-          }
+          const chunkLen = String(chunk || '').length;
+          if (firstDeltaAt === null && chunkLen > 0) firstDeltaAt = Date.now();
+          turnTrace.recordDelta(chunkLen);
           fullText += chunk;
           activeState.text = fullText;
           activeState.textEpoch = textEpoch;
@@ -3620,6 +3626,7 @@ export class WebAgentHubBridge {
       }, waiting ? waitPersistOptions : { maxAttempts: 5, baseDelayMs: 1000 });
       const persistMs = Math.max(0, Date.now() - persistStartedAt);
       const doneTurnTelemetry = { ...turnTelemetry, persistMs };
+      turnTrace.finish({ status: waiting ? 'in_flight' : 'completed', durationMs, persistMs, outputLength: completionText.length, effectiveModel: confirmedModel, modelConfirmed, effortFallback: turnTelemetry.effortFallback, agentModeFallback: turnTelemetry.agentModeFallback, toolCalls: turnTelemetry.toolCalls, toolFailures });
 
       if (waiting) {
         this.publishToSession(sessionId, 'turn.state', turnId, { active: false, deliveryState: 'in_flight' });
@@ -3667,6 +3674,7 @@ export class WebAgentHubBridge {
         ? 'pre_start'
         : (err && ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(err.failurePhase) ? err.failurePhase : 'mid_turn');
       const failure = { timedOut, durationMs, failurePhase, zeroSideEffect };
+      turnTrace.finish({ status: 'failed', ...failure, errorCode: runawayBreach?.code || err?.code });
       const authRequired = resolveTurnAuthRequired(err, msg);
       if (authRequired && activeState.githubProfileId && activeState.githubProfileId !== 'default') {
         void this._publishGitHubTurnAuthStatus({
