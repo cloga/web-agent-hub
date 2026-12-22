@@ -33,7 +33,7 @@ import {
 } from './turnLease.mjs';
 import { stripVTControlCharacters } from 'node:util';
 import { parseSkillFrontmatter } from '../../shared/skillMetadata.mjs';
-import { runSdkTurnWithFleetFallback, stripFleetSlashPrefix } from './fleet.mjs';
+import { createFleetLifecycleTracker, runSdkTurnWithFleetFallback, stripFleetSlashPrefix } from './fleet.mjs';
 export { stripFleetSlashPrefix };
 import {
   GITHUB_MCP_READ_TOOLS,
@@ -726,6 +726,8 @@ function hasCopilotProgress(type, data) {
   if (type === 'tool.execution_partial_result') return typeof data.partialOutput === 'string' && data.partialOutput.length > 0;
   if (type === 'tool.execution_progress') return Boolean(data.progressMessage || data.structuredContent);
   if (type === 'assistant.server_tool_progress') return Boolean(data.kind && data.status);
+  if (type === 'subagent.started' || type === 'subagent.completed' || type === 'subagent.failed'
+    || type === 'session.background_tasks_changed' || type === 'assistant.turn_start') return true;
   return /^assistant\.(?:message|reasoning)(?:_delta)?$/.test(type) && Boolean(data.deltaContent || data.content);
 }
 
@@ -740,7 +742,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
   if (etype === 'subagent.started' || etype === 'subagent.completed' || etype === 'subagent.failed') {
     const label = String(data.agentDisplayName || data.agentName || 'subagent');
     const safeLabel = sanitizeRelayText(label, 60) || 'subagent';
-    const subId = String(data.agentId || agentId || '').trim();
+    const subId = String(data.agentId || agentId || data.toolCallId || '').trim();
     let finalSteps = 0;
     if (subId) {
       const subs = state.activeSubagents ??= new Map();
@@ -3126,10 +3128,12 @@ export function createCopilotRunner({
           if (typeof ctx.onDelta === 'function') ctx.onDelta(chunk);
         },
       };
+      const fleetLifecycle = createFleetLifecycleTracker();
       const unsub = typeof session.on === 'function'
         ? session.on((ev) => {
           const evType = ev && typeof ev === 'object' ? ev.type : '';
           const evData = (ev && typeof ev === 'object' && ev.data && typeof ev.data === 'object') ? ev.data : {};
+          if (enteredSendAndWait) fleetLifecycle.observe(ev);
           if (enteredSendAndWait && evType === 'session.model_change' && !ev.checkpoint && !ev.agentId && !ev.agent_id
             && typeof evData.newModel === 'string') {
             // Legacy effectiveModel can also come from session history and is not turn configuration.
@@ -3179,7 +3183,13 @@ export function createCopilotRunner({
               ctx.onTool?.(success ? 'Copilot 原生压缩完成，继续处理…' : 'Copilot 原生压缩未成功，当前轮次继续处理…');
             }
           }
-          if (evType === 'tool.execution_start' && !ev?.checkpoint) {
+          if (evType === 'subagent.started' && !ev?.checkpoint) {
+            const subKey = String(evData.toolCallId || evData.agentId || ev?.agentId || '').trim();
+            if (subKey) activity.tool(`subagent:${subKey}`, 'start');
+          } else if ((evType === 'subagent.completed' || evType === 'subagent.failed') && !ev?.checkpoint) {
+            const subKey = String(evData.toolCallId || evData.agentId || ev?.agentId || '').trim();
+            if (subKey) activity.tool(`subagent:${subKey}`, 'finish');
+          } else if (evType === 'tool.execution_start' && !ev?.checkpoint) {
             ctx.onToolInvocation?.();
             activity.tool(getToolCallId(evData), 'start');
             telemetry.recordToolStart(evData.toolName || evData.name || '');
@@ -3207,7 +3217,7 @@ export function createCopilotRunner({
       guardPromise.catch(() => {});
       const triggerAbort = (error) => {
         if (aborted) return;
-        aborted = true;
+        aborted = true; fleetLifecycle.dispose();
         if (rejectWait) rejectWait(retainTurnContext(error, state.fullText, effectiveSdkSid));
         if (typeof session.abort === 'function') {
           Promise.resolve().then(() => session.abort()).catch(() => {});
@@ -3254,7 +3264,7 @@ export function createCopilotRunner({
         const sendPromise = Promise.resolve(runSdkTurnWithFleetFallback({
           session, prompt: ctx.prompt, attachments: sdkAttachments, timeoutMs: leaseBudgets.maxTurnTimeoutMs || Infinity,
           fleetMode: ctx.fleetMode === true && !isAsk && !isolatedReport && !readonly && !isNoTools,
-          signal: ctx.signal, isAborted: () => aborted, hasActivity: () => state.fullText.length > 0 || state.sawToolRound === true || Boolean(state.activeSubagents?.size), onTool: ctx.onTool, logger,
+          signal: ctx.signal, isAborted: () => aborted, hasActivity: () => state.fullText.length > 0 || state.sawToolRound === true || Boolean(state.activeSubagents?.size), lifecycle: fleetLifecycle, onTool: ctx.onTool, logger,
         }));
         // Prevent unhandled rejection if guardPromise settles first and sendPromise rejects later
         sendPromise.catch(() => {});
@@ -3316,7 +3326,7 @@ export function createCopilotRunner({
           interactiveWrap?.stop();
           if (!turnAuthFailed) quota.afterTurn();
         }
-        stopLease();
+        fleetLifecycle.dispose(); stopLease();
         if (askAborted && askTurnStarted && aborted) {
           // An abort RPC or wait timeout alone does not mean the isolated turn stopped.
           await withAbortSignal(() => askAborted, AbortSignal.timeout(1200)).catch((error) => {

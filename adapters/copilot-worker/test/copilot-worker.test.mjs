@@ -5072,5 +5072,166 @@ test('runner (SDK & CLI): Copilot Fleet mode invokes session.rpc.fleet.start wit
   assert.equal(cliArgs[0][cliArgs[0].indexOf('-p') + 1], 'parallel check');
 });
 
+test('runner (SDK): Fleet mode keeps turn and preToolUse hooks active until background subagents and wake-up wave finish', async (t) => {
+  const preToolDecisions = [];
+  let capturedHooks = null;
+  let emit = null;
+  let scenario = 'wave2';
+
+  const runner = createCopilotRunner({
+    engine: 'sdk',
+    sessionMapPath: '',
+    sdkLoader: async () => ({
+      CopilotClient: class FakeFleetDrainClient {
+        async start() {}
+        async stop() {}
+        async createSession(opts) {
+          capturedHooks = opts.hooks;
+          return {
+            sessionId: 'sdk-fleet-drain-1',
+            on(cb) { emit = cb; return () => {}; },
+            async sendAndWait() { throw new Error('should not fall back to sendAndWait'); },
+            async abort() {},
+            rpc: {
+              fleet: {
+                async start() {
+                  if (scenario === 'wave2') {
+                    emit({ type: 'subagent.started', data: { toolCallId: 'sub-1', agentName: 'worker-a', agentDisplayName: 'Worker A' } });
+                    emit({ type: 'subagent.started', data: { toolCallId: 'sub-2', agentName: 'worker-b', agentDisplayName: 'Worker B' } });
+                    emit({ type: 'assistant.message', data: { messageId: 'm-wave1', content: 'Waiting for Wave 1 subagents.' } });
+                    setTimeout(() => {
+                      emit({ type: 'subagent.completed', data: { toolCallId: 'sub-1', agentName: 'worker-a', agentDisplayName: 'Worker A' } });
+                      // Intermediate idle while sub-2 is still running must not end the Hub turn.
+                      emit({ type: 'session.idle', data: {} });
+                    }, 15);
+                    setTimeout(() => {
+                      emit({ type: 'subagent.completed', data: { toolCallId: 'sub-2', agentName: 'worker-b', agentDisplayName: 'Worker B' } });
+                      emit({ type: 'assistant.turn_start', data: {} });
+                      preToolDecisions.push(capturedHooks.onPreToolUse({ toolName: 'read_agent' }));
+                      emit({ type: 'tool.execution_start', data: { toolCallId: 't-read', toolName: 'read_agent' } });
+                      emit({ type: 'tool.execution_complete', data: { toolCallId: 't-read', toolName: 'read_agent', success: true } });
+                      preToolDecisions.push(capturedHooks.onPreToolUse({ toolName: 'task_complete' }));
+                      emit({ type: 'assistant.message', data: { messageId: 'm-wave2', content: 'Wave 2 complete' } });
+                      emit({ type: 'session.idle', data: {} });
+                    }, 35);
+                    return { started: true };
+                  }
+                  if (scenario === 'bg_changed') {
+                    emit({ type: 'session.background_tasks_changed', data: {} });
+                    setTimeout(() => {
+                      preToolDecisions.push(capturedHooks.onPreToolUse({ toolName: 'view' }));
+                      emit({ type: 'assistant.message', data: { messageId: 'm-bg', content: 'Background task finished' } });
+                      emit({ type: 'session.idle', data: {} });
+                    }, 20);
+                    return { started: true };
+                  }
+                  if (scenario === 'autopilot_stopped_then_idle') {
+                    emit({ type: 'subagent.started', data: { toolCallId: 'sub-ap', agentName: 'worker-ap', agentDisplayName: 'Worker AP' } });
+                    emit({ type: 'session.background_tasks_changed', data: {} });
+                    emit({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+                    setTimeout(() => {
+                      emit({ type: 'subagent.completed', data: { toolCallId: 'sub-ap', agentName: 'worker-ap', agentDisplayName: 'Worker AP' } });
+                      emit({ type: 'assistant.message', data: { messageId: 'm-ap', content: 'Autopilot drained cleanly' } });
+                      emit({ type: 'session.idle', data: { mode: 'autopilot' } });
+                    }, 20);
+                    return { started: true };
+                  }
+                  if (scenario === 'terminal_before_return') {
+                    emit({ type: 'subagent.started', data: { toolCallId: 'sub-err', agentName: 'worker-err', agentDisplayName: 'Worker Err' } });
+                    emit({ type: 'session.error', data: { message: 'fleet boom' } });
+                    return { started: true };
+                  }
+                  emit({ type: 'subagent.started', data: { toolCallId: 'sub-abort', agentName: 'worker-c', agentDisplayName: 'Worker C' } });
+                  return { started: true };
+                },
+              },
+            },
+          };
+        }
+        async resumeSession() { throw new Error('not expected'); }
+      },
+    }),
+  });
+  t.after(() => runner.dispose?.());
+
+  const toolHints = [];
+  const waveResult = await runner.runTurn({
+    sessionId: 'hub-fleet-drain-wave2',
+    prompt: '/fleet run wave 1 then wave 2',
+    fleetMode: true,
+    executionMode: 'autopilot',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool(hint) { toolHints.push(hint); },
+  });
+  assert.equal(waveResult.text, 'Wave 2 complete');
+  assert.equal(preToolDecisions.length, 2, 'Wave 2 tools must invoke active preToolUse hook');
+  assert.equal(preToolDecisions.every((d) => !d || d.permissionDecision !== 'deny'), true,
+    'preToolUse must not deny Wave 2 tools with "Copilot turn is no longer active."');
+  assert.equal(toolHints.some((h) => /等待 2 个后台子代理完成/.test(h)), true);
+
+  scenario = 'bg_changed';
+  preToolDecisions.length = 0;
+  const bgResult = await runner.runTurn({
+    sessionId: 'hub-fleet-drain-bg',
+    prompt: 'run bg task',
+    fleetMode: true,
+    executionMode: 'autopilot',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(bgResult.text, 'Background task finished');
+  assert.equal(preToolDecisions.length, 1);
+  assert.equal(!preToolDecisions[0] || preToolDecisions[0].permissionDecision !== 'deny', true);
+
+  scenario = 'autopilot_stopped_then_idle';
+  const apResult = await runner.runTurn({
+    sessionId: 'hub-fleet-drain-ap',
+    prompt: 'run autopilot fleet',
+    fleetMode: true,
+    executionMode: 'autopilot',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(apResult.text, 'Autopilot drained cleanly');
+
+  scenario = 'terminal_before_return';
+  await assert.rejects(
+    runner.runTurn({
+      sessionId: 'hub-fleet-drain-err',
+      prompt: 'run fleet error before return',
+      fleetMode: true,
+      workspaceDir: os.tmpdir(),
+      member: { memberId: 'owner', role: 'owner' },
+      onDelta() {},
+      onTool() {},
+    }),
+    /fleet boom/,
+  );
+
+  scenario = 'abort';
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(new Error('user stopped fleet')), 20);
+  await assert.rejects(
+    () => runner.runTurn({
+      sessionId: 'hub-fleet-drain-abort',
+      prompt: 'long fleet task',
+      fleetMode: true,
+      executionMode: 'autopilot',
+      workspaceDir: os.tmpdir(),
+      member: { memberId: 'owner', role: 'owner' },
+      signal: ac.signal,
+      onDelta() {},
+      onTool() {},
+    }),
+    /已取消执行|user stopped fleet|cancelled|aborted/i,
+  );
+});
+
 
 
