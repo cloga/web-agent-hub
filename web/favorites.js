@@ -298,19 +298,29 @@
 
     async function startNewSessionFromFavorite(item) {
       const view = currentFavorites();
-      if (!view.snapshot || view.startingNewChat || navigator.onLine === false || !item.online || !item.hostId) return;
+      if (!view.snapshot || view.startingNewChat || view.pending || navigator.onLine === false || !item.online || !item.hostId) return;
       view.startingNewChat = true;
       view.error = '';
       renderSessions();
       try {
         const ungrouped = item.workspaceId === '__ungrouped__';
         state.selectedHostId = item.hostId;
-        await createNewSession({
+        const session = await createNewSession({
           hostId: item.hostId,
           workspaceId: ungrouped ? '' : (item.workspaceId || ''),
           workspaceTitle: ungrouped ? '' : (item.workspaceTitle || ''),
         });
         if (currentFavorites() !== view) return;
+        if (session?.sessionId) {
+          const key = JSON.stringify([session.sessionId]);
+          await editFavorite({ key, action: 'add' });
+          if (currentFavorites() !== view) return;
+          const addedIndex = view.snapshot?.items?.findIndex((entry) => entry.key === key) ?? -1;
+          if (addedIndex >= 0) {
+            if (addedIndex >= 8) view.expanded = true;
+            if (state.activeSessionId === session.sessionId) view.selectedKey = key;
+          }
+        }
         toggleSidebar(false);
       } catch {
         if (currentFavorites() !== view) return;
@@ -397,7 +407,7 @@
         const newChatTarget = [item.workspaceTitle || agent, machine].filter(Boolean).join(' · ');
         newChatBtn.setAttribute('aria-label', nav('newFavoriteChat', newChatTarget));
         newChatBtn.title = `${nav('newFavoriteChatTitle')} (${newChatTarget})`;
-        newChatBtn.setAttribute('aria-disabled', String(offline || view.startingNewChat || !item.online || !item.hostId));
+        newChatBtn.setAttribute('aria-disabled', String(offline || view.startingNewChat || view.pending || !item.online || !item.hostId));
         newChatBtn.appendChild(createActionSvg('plus'));
         newChatBtn.addEventListener('click', () => startNewSessionFromFavorite(item));
 

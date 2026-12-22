@@ -15780,6 +15780,7 @@
       setWorkspaceExpanded(`${targetHostId}:__web_loose__`, true);
     }
     await selectSession(data.session.sessionId);
+    return data.session;
   }
 
   async function openRoomAgentSession({ hostId, externalSessionId = '', senderName = '', roomTitle = 'Group Chat' }) {
