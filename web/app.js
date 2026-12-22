@@ -90,9 +90,10 @@
     const trace = Number.isSafeInteger(payload.traceRevision) || Number.isSafeInteger(stream.traceRevision)
       ? mergeIdentifiedTrace(stream, payload, payload.step ? [payload.step] : []) : { tools: stream.tools };
     if (payload.runawayAlert && window.LiveStreamTimeline.isAlertEcho(label, payload.runawayAlert)) return trace;
-    const note = payload.step || payload.queued ? {} : window.LiveStreamTimeline.noteFromHint(
-      stream, label, trace.totalCount ?? traceCount(stream));
-    return { ...trace, tool: label, ...note };
+    const count = trace.totalCount ?? traceCount(stream);
+    const note = payload.step || payload.queued ? {} : window.LiveStreamTimeline.noteFromHint(stream, label, count, payload.steeredTurnId || '');
+    const steerPoint = payload.steeredTurnId ? window.LiveStreamTimeline.recordSteerPoint?.(stream, payload.steeredTurnId, count, { authoritative: true }) : null;
+    return { ...trace, tool: label, ...note, ...steerPoint };
   }
 
   function snapshotToolHint(stream, payload, fallback = '') {
@@ -159,7 +160,8 @@
     return saved ? { turnId, ...restoreExecutionTrace({ tools: [] }, saved),
       ...(Number.isSafeInteger(saved.traceStartedAt) && saved.traceStartedAt > 0 ? { traceStartedAt: saved.traceStartedAt } : {}),
       ...(Number.isSafeInteger(saved.steerRevision) ? { steerRevision: saved.steerRevision } : {}),
-      ...(Array.isArray(saved.steeredTurnIds) ? { steeredTurnIds: saved.steeredTurnIds } : {}) } : null;
+      ...(Array.isArray(saved.steeredTurnIds) ? { steeredTurnIds: saved.steeredTurnIds } : {}),
+      ...(Array.isArray(saved.steerPoints) ? { steerPoints: saved.steerPoints } : {}) } : null;
   }
 
   function persistExecutionTraceSnapshot(sessionId, stream) {
@@ -169,7 +171,8 @@
       entries.push([sessionId, { turnId: stream.turnId,
         tools: stream.tools.map(normalizeExecutionStep), totalCount: traceCount(stream),
         traceRevision: stream.traceRevision, traceIncomplete: stream.traceIncomplete, traceStartedAt: stream.traceStartedAt,
-        steerRevision: stream.steerRevision, steeredTurnIds: stream.steeredTurnIds }]);
+        steerRevision: stream.steerRevision, steeredTurnIds: stream.steeredTurnIds,
+        ...(stream.steerPoints?.length ? { steerPoints: stream.steerPoints } : {}) }]);
     }
     try {
       localStorage.setItem(executionTraceStorageKey(), JSON.stringify(entries.slice(-EXECUTION_TRACE_LIMIT)));
@@ -200,9 +203,9 @@
     return timeline;
   }
 
-  function updateTurnTimeline(row, timeline, stream, { completed = false, hint = '', finalBubble, finalText } = {}) {
+  function updateTurnTimeline(row, timeline, stream, { completed = false, hint = '', finalBubble, finalText, partsOverride, omitAlert } = {}) {
     window.LiveStreamTimeline.update(timeline, stream, {
-      completed, hint, finalBubble, finalText,
+      completed, hint, finalBubble, finalText, partsOverride, omitAlert,
       finalContentKey: finalBubble && JSON.stringify([row._renderSignature, state.selectedHostId]),
       renderMarkdown: (el, text) => renderMarkdownToElement(el, text, [], { isStreaming: true }),
       mountGroup: (card, key) => restoreMessageDetails(card, `process:${row.dataset.processKey}:${key}`),
@@ -213,37 +216,13 @@
   }
 
   function combineExecutionTraces(parts, turnId) {
-    if (parts.length === 1 && parts[0].turnId === turnId) return parts[0];
-    let totalCount = 0;
-    const tools = [];
-    const timelineNotes = [];
-    const textParts = [];
-    for (const part of parts) {
-      const count = Math.max(traceCount(part), part.tools.length);
-      part.tools.forEach((step, index) => {
-        tools.push({ ...normalizeExecutionStep(step), ordinal: totalCount + (step.ordinal || count - part.tools.length + index + 1) });
-      });
-      for (const note of part.timelineNotes || []) {
-        const afterTextKey = note.afterTextKey ?? (note.afterEpoch == null ? textParts.at(-1)?.key
-          : window.LiveStreamTimeline.textKey(part, note.afterEpoch));
-        timelineNotes.push({ ...note, after: totalCount + note.after, afterTextKey, id: timelineNotes.length + 1 });
-      }
-      if (part.text || part.textParts?.length) {
-        for (const text of window.LiveStreamTimeline.textRecords(part, count)) {
-          textParts.push({ ...text, after: totalCount + text.after });
-        }
-      }
-      totalCount += count;
-    }
-    const last = parts.at(-1);
-    const counted = (part) => Number.isSafeInteger(part.traceRevision);
-    return { turnId, tools, totalCount, timelineNotes, textParts, processTurnId: last.turnId,
-      textEpoch: last.textEpoch, finalTextKey: last.finalTextKey || (textParts.length ? window.LiveStreamTimeline.textKey(last) : undefined),
-      ...globalThis.LiveStreamTimeline?.mergeAlerts?.(parts),
-      traceRevision: parts.some(counted) ? 0 : undefined,
-      traceIncomplete: parts.some((part) => (part.traceIncomplete && hasExecutionEvidence(part))
-        || (!counted(part) && part.tools.length)),
-    };
+    const fn = (typeof window !== 'undefined' ? window.LiveStreamTimeline : globalThis.LiveStreamTimeline)?.combineTraces;
+    if (fn) return fn(parts, turnId, { traceCount, normalizeExecutionStep, hasExecutionEvidence });
+    const list = parts.filter((part) => hasExecutionEvidence(part));
+    if (list.length <= 1) return list[0] || null;
+    const tools = [], steered = new Set(); let totalCount = 0;
+    for (const part of list) { totalCount += traceCount(part); for (const id of part.steeredTurnIds || []) if (id) steered.add(id); for (const raw of part.tools || []) { const s = normalizeExecutionStep(raw, tools.length + 1); if (s) tools.push(s); } }
+    return { ...list.at(-1), turnId: turnId || list.at(-1).turnId || '', tools, totalCount: Math.max(totalCount, tools.length), ...(steered.size ? { steeredTurnIds: [...steered] } : {}) };
   }
 
   function directTraceFragmentAnchors(messages, history, traces, isVisibleAnchor) {
@@ -300,7 +279,7 @@
 
   function attachCompletedExecutionTraces(orderedMessages, completedTraces, { isVisibleAnchor, directHistory = false, history = orderedMessages } = {}) {
     const isVisibleAnchorMessage = (message) => {
-      if (!message || typeof message !== 'object' || message._completedExecutionTrace || message._liveTurnAnchor) {
+      if (!message || typeof message !== 'object' || message._completedExecutionTrace || message._liveTurnAnchor || message._steerSegmentAnchor) {
         return false;
       }
       if (message._optimistic) return false;
@@ -8676,9 +8655,11 @@
 
     const hint = stream.tool || '';
     const fragments = row._liveTurn.traceFragments;
-    const displayedTrace = fragments?.length
-      ? combineExecutionTraces([...fragments, stream], stream.turnId) : stream;
-    updateTurnTimeline(row, timeline, displayedTrace, { hint: !waiting ? hint : '' });
+    const displayedTrace = fragments?.length ? combineExecutionTraces([...fragments, stream], stream.turnId) : stream;
+    const liveHint = !waiting ? hint : '';
+    const partsOverride = row._liveTurn.steerPrompts?.length
+      ? globalThis.LiveStreamTimeline?.segments?.(displayedTrace, row._liveTurn.steerPrompts, { hint: liveHint }).tail : undefined;
+    updateTurnTimeline(row, timeline, displayedTrace, { hint: liveHint, partsOverride });
 
     let actions = row.querySelector('[data-live-stream-actions]');
     if (!actions && timeline.querySelector('[data-text-epoch]')) {
@@ -8760,6 +8741,7 @@
     }
     const ordered = inRoom ? unthreaded.flatMap((msg) => msg.role === 'user' && replies.has(msg.turnId)
       ? [msg, ...replies.get(msg.turnId)] : [msg]) : messages;
+    const before = new Map();
     const after = new Map();
     const covered = new Set();
     for (const [key, final] of finals) {
@@ -8783,6 +8765,7 @@
       const progress = ordered.filter((msg) => msg._nativeHistory && owned(msg));
       const duplicates = coveredAssistantProgress(progress, stream.text);
       for (const msg of duplicates) covered.add(msg);
+      const steerPrompts = !inRoom ? globalThis.LiveStreamTimeline?.placeLiveSteerSegments?.(stream, ordered, prompts, before, covered, { getMessageTimestampMs, coveredAssistantProgress }) : null;
       if (!after.has(anchor)) after.set(anchor, []);
       const sourceLabel = promptAnchor || (ownedAnchor && !directHistory)
         ? '' : unplacedLiveTurnSource(stream, promptRoot, oldestMessageAt, directHistory, inRoom);
@@ -8791,7 +8774,7 @@
       const separatedFromPrompt = promptIdx >= 0 && anchorIdx > promptIdx
         && ordered.slice(promptIdx + 1, anchorIdx + 1).some((msg) => !covered.has(msg) && visibleTimelineMessage(msg));
       after.get(anchor).push({ _liveTurnAnchor: {
-        stream, root, progress, covered: duplicates, sourceLabel,
+        stream, root, progress, covered: duplicates, sourceLabel, steerPrompts,
         promptContext: separatedFromPrompt ? formatTimelinePrompt(promptAnchor) : '',
         promptMessageId: separatedFromPrompt ? promptAnchor.messageId : '',
       } });
@@ -8817,7 +8800,7 @@
     }
     return {
       entries: [...ordered.flatMap((msg) => [
-        ...(covered.has(msg) ? [] : [msg]), ...(after.get(msg) || []),
+        ...(before.get(msg) || []), ...(covered.has(msg) ? [] : [msg]), ...(after.get(msg) || []),
       ]), ...(after.get(null) || [])],
       prompts,
       roots,
@@ -8830,7 +8813,8 @@
     if (!previous || !stream || stream.turnId !== previous.stream.turnId
       || stream.replyToTurnId !== previous.stream.replyToTurnId
       || stream.traceStartedAt !== previous.stream.traceStartedAt
-      || (stream.steeredTurnIds || []).join() !== (previous.stream.steeredTurnIds || []).join()) return false;
+      || (stream.steeredTurnIds || []).join() !== (previous.stream.steeredTurnIds || []).join()
+      || globalThis.LiveStreamTimeline?.steerSplitKey?.(stream, previous.steerPrompts) !== globalThis.LiveStreamTimeline?.steerSplitKey?.(previous.stream, previous.steerPrompts)) return false;
     if (stream.text !== previous.stream.text) {
       const covered = coveredAssistantProgress(previous.progress, stream.text);
       if (covered.length !== previous.covered.length || covered.some((msg, index) => msg !== previous.covered[index])) return false;
@@ -11017,12 +11001,13 @@
     const renderedAnchorRows = new WeakMap();
     const appendRow = (row) => {
       const m = renderingMessage;
-      if (m && !m._completedExecutionTrace && !m._liveTurnAnchor) {
+      if (m && !m._completedExecutionTrace && !m._liveTurnAnchor && !m._steerSegmentAnchor) {
         if (phaseQuery) phaseMatches++;
         renderedAnchors.add(m);
         renderedAnchorRows.set(m, row);
       }
-      const identity = row.dataset.liveSingleStream || row.dataset.completedTraceTurnId
+      const identity = row.dataset.steerSegmentKey ? `steer-seg:${row.dataset.steerSegmentKey}`
+        : row.dataset.liveSingleStream || row.dataset.completedTraceTurnId
         ? `trace:${row.dataset.completedTraceTurnId || state.streamingTurnId || 'active'}`
         : row.dataset.liveRoomStreamTurnId
           ? `room-stream:${row.dataset.liveRoomStreamTurnId}`
@@ -11177,7 +11162,7 @@
     const visibleMessages = state.messages.filter((message) => !isHiddenSuperMasterReceipt(message));
     const { entries, prompts, roots, replyContexts } = orderChatMessages(visibleMessages, liveStreams, inRoomRender,
       state.messagePaging, directHistory);
-    const orderedMessages = attachCompletedExecutionTraces(entries, completedTraces, {
+    let orderedMessages = attachCompletedExecutionTraces(entries, completedTraces, {
       directHistory, history: visibleMessages, isVisibleAnchor: (message) => !isSuperMasterReceiptMessage(message),
     });
     const replyTimelines = new Map();
@@ -11185,6 +11170,10 @@
       if (anchor?.role === 'assistant' && !anchor.dispatchMeta && !anchor.superMasterRun
         && (trace.processTurnId || trace.turnId) === (anchor.turnId || anchor.messageId)) replyTimelines.set(anchor, trace);
     }
+    const splitCompleted = !inRoomRender && replyTimelines.size && globalThis.LiveStreamTimeline?.splitCompletedTimelines
+      ? globalThis.LiveStreamTimeline.splitCompletedTimelines(orderedMessages, replyTimelines, getMessageTimestampMs) : null;
+    if (splitCompleted) orderedMessages = splitCompleted.orderedMessages;
+    const replyTimelineOverrides = splitCompleted?.overrides || new Map();
     const canInlineReset = isWritableSuperMasterSession(activeSession) || canManageProjectLead(activeSession);
     const latestCompactIndex = canInlineReset ? orderedMessages.findLastIndex((m) =>
       m?.role === 'system' && m.compactMeta && !m.resetMeta && m.hidden !== true) : -1;
@@ -11264,6 +11253,17 @@
         appendRow(row);
         const anchorRow = renderedAnchorRows.get(anchorMsg);
         if (anchorMsg?.role === 'assistant' && anchorRow) anchorRow.before(row);
+        continue;
+      }
+      if (m?._steerSegmentAnchor) {
+        if (!phaseQuery) {
+          const { stream, turnId, beforeTurnId, parts } = m._steerSegmentAnchor;
+          const row = Object.assign(document.createElement('div'), { className: 'msg-row assistant',
+            _completedTimeline: { trace: stream, completed: true, partsOverride: parts, omitAlert: true } });
+          row.dataset.steerSegmentKey = `${turnId}:${beforeTurnId}`;
+          mountTurnTimeline(row, `${turnId}:before:${beforeTurnId}`);
+          appendRow(row);
+        }
         continue;
       }
       if (m?._liveTurnAnchor) {
@@ -11624,7 +11624,7 @@
       const timelineTrace = replyTimelines.get(m);
       if (timelineTrace) {
         if (hasExecutionEvidence(timelineTrace)) row.dataset.completedTraceTurnId = timelineTrace.turnId;
-        row._completedTimeline = { trace: timelineTrace, completed: true, finalText: m.content || '', finalBubble: bubble };
+        row._completedTimeline = { trace: timelineTrace, completed: true, finalText: m.content || '', finalBubble: bubble, ...(replyTimelineOverrides.has(m) ? { partsOverride: replyTimelineOverrides.get(m) } : {}) };
         mountTurnTimeline(row, timelineTrace.processTurnId || timelineTrace.turnId);
       } else {
         row.appendChild(bubble);
@@ -12560,6 +12560,9 @@
       const btn = button(label, `立即插队第 ${idx + 1} 条`, async () => {
         try {
           const result = await queueRequest(item.sessionId, 'POST', item.id, {}, 'steer');
+          if (result?.turnId && state.sessionStreams.has(item.sessionId)) {
+            upsertSessionStream(item.sessionId, (prev) => ({ ...prev, ...globalThis.LiveStreamTimeline?.recordSteerPoint?.(prev, result.turnId, traceCount(prev)) }));
+          }
           if (result.queued && state.activeSessionId === item.sessionId) {
             showTurnRailPreview('Super Master', '消息保留在原队列位置，将按顺序执行。', 4000);
           }
@@ -13929,8 +13932,8 @@
           state.sessionStreams.delete(staleKey);
         }
       }
-      if (JSON.stringify([prev.turnId, prev.tools, prev.totalCount, prev.traceRevision, prev.traceStartedAt, prev.steerRevision, prev.steeredTurnIds])
-        !== JSON.stringify([next.turnId, next.tools, next.totalCount, next.traceRevision, next.traceStartedAt, next.steerRevision, next.steeredTurnIds])) {
+      if (JSON.stringify([prev.turnId, prev.tools, prev.totalCount, prev.traceRevision, prev.traceStartedAt, prev.steerRevision, prev.steeredTurnIds, prev.steerPoints])
+        !== JSON.stringify([next.turnId, next.tools, next.totalCount, next.traceRevision, next.traceStartedAt, next.steerRevision, next.steeredTurnIds, next.steerPoints])) {
         persistExecutionTraceSnapshot(sessionId, next);
       }
     } else {
@@ -14228,6 +14231,7 @@
       traceRevision: trace.traceRevision,
       traceIncomplete: trace.traceIncomplete || !(terminal || (previous && !previous.traceIncomplete)),
       steeredTurnIds: (source.steeredTurnIds || []).slice(),
+      ...(source.steerPoints?.length ? { steerPoints: source.steerPoints.slice() } : {}),
       replyToTurnId: source.replyToTurnId || (trace.textParts?.length ? turnId : undefined),
       timelineNotes: trace.timelineNotes,
       runawayAlert: trace.runawayAlert,
@@ -18513,23 +18517,18 @@
           renderSessions();
           if (isTargetActive) renderRoomBatchBanner(roomSess);
         }
-      } else if (deliveryMode !== 'steer' || !state.sessionStreams.has(targetSessionId)) {
+      } else if ((deliveryMode !== 'steer' && data.delivery !== 'steering') || !state.sessionStreams.has(targetSessionId)) {
         const existing = state.sessionStreams.get(targetSessionId);
         if (!state.retiredTraceTurns.has(JSON.stringify([targetSessionId, data.turnId]))
           && (!existing || (existing.turnId !== data.turnId && existing.startedAt < getMessageTimestampMs(optimisticMsg)))) {
           upsertSessionStream(targetSessionId, () => ({
-            turnId: data.turnId,
-            awaiting: true,
-            handoff,
-            text: '',
-            tool: '已发送到宿主机，等待响应…',
-            tools: [],
+            turnId: data.turnId, awaiting: true, handoff, text: '', tool: '已发送到宿主机，等待响应…', tools: [],
           }));
         }
       } else {
         upsertSessionStream(targetSessionId, (s) => {
-          const label = '⚡ 已插队注入新指令，正在转向…';
-          return { ...s, ...appendExecutionStep(s, label) };
+          const next = { ...s, ...appendExecutionStep(s, '⚡ 已插队注入新指令，正在转向…') };
+          return data.turnId ? { ...next, ...globalThis.LiveStreamTimeline?.recordSteerPoint?.(next, data.turnId, traceCount(next)) } : next;
         });
       }
       if (isTargetActive) {

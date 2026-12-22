@@ -56,7 +56,7 @@
     return /^运行预算(?:告警|熔断)：/.test(clean(label)) || isAlertEcho(label, stream.runawayAlert);
   }
 
-  function noteFromHint(stream, label, after) {
+  function noteFromHint(stream, label, after, steeredTurnId = '') {
     const notes = stream.timelineNotes || [];
     const last = notes.at(-1);
     // Non-stepped events share a tool ordinal with both preceding and following prose.
@@ -65,7 +65,28 @@
       || isRunawayHint(stream, label)
       || stream.textParts?.some((part) => isEcho(label, part.text))
       || (last?.after === after && last.afterEpoch === afterEpoch && isEcho(last.text, label))) return {};
-    return { timelineNotes: [...notes.slice(1 - limit), { id: (last?.id || 0) + 1, text: clean(label), after, afterEpoch }] };
+    return {
+      timelineNotes: [...notes.slice(1 - limit), {
+        id: (last?.id || 0) + 1, text: clean(label), after, afterEpoch,
+        ...(steeredTurnId ? { steeredTurnId } : {}),
+      }],
+    };
+  }
+
+  function recordSteerPoint(stream, turnId, after, { authoritative = false } = {}) {
+    if (!turnId || typeof turnId !== 'string') return {};
+    const existing = Array.isArray(stream?.steerPoints) ? stream.steerPoints : [];
+    const prev = existing.find((pt) => pt.turnId === turnId);
+    if (prev && (prev.authoritative || !authoritative)) return {};
+    const afterEpoch = clean(stream?.text) ? stream.textEpoch || 0 : stream?.textParts?.at(-1)?.textEpoch;
+    const point = {
+      turnId,
+      after: Math.max(0, Number.isSafeInteger(after) ? after : 0),
+      ...(afterEpoch != null ? { afterEpoch } : {}),
+      ...(authoritative ? { authoritative: true } : {}),
+    };
+    const next = prev ? existing.map((pt) => pt === prev ? point : pt) : [...existing.slice(-9), point];
+    return { steerPoints: next };
   }
 
   function textRecords(stream, count, finalText) {
@@ -81,7 +102,47 @@
     return records;
   }
 
-  function parts(stream, { completed = false, hint = '', finalText } = {}) {
+  function buildPartsSlice(stream, texts, segRows, {
+    fromOrdinal, throughOrdinal, fromTextIdx, throughTextIdx, prevKey, finalKey, isTail, completed, hint, notes,
+  }) {
+    const segTexts = throughTextIdx >= fromTextIdx ? texts.slice(fromTextIdx, throughTextIdx + 1) : [];
+    const output = [];
+    let prevAfter = fromOrdinal;
+    let lastKey = prevKey;
+    let cursor = 0;
+    const items = [...segTexts, { after: throughOrdinal, _sentinel: true }];
+    for (const [localIdx, text] of items.entries()) {
+      const origIdx = fromTextIdx + localIdx;
+      const from = Math.min(throughOrdinal, prevAfter);
+      const through = Math.max(from, Math.min(throughOrdinal, text.after));
+      const start = cursor;
+      while (cursor < segRows.length && (text._sentinel || segRows[cursor].after < through
+        || (segRows[cursor].after === through && segRows[cursor].afterText < origIdx))) cursor++;
+      const group = segRows.slice(start, cursor);
+      if (through > from || group.length) {
+        const total = Math.max(0, through - from);
+        const active = isTail && !completed && !text.key;
+        const current = active && !isRunawayHint(stream, hint) && !texts.some((part) => isEcho(hint, part.text)) ? hint : '';
+        output.push({
+          type: 'tool_group', key: `group:${lastKey}`, active, total,
+          rows: group.slice(-limit), hint: current,
+          omitted: group.length > limit || (prevKey === 'start' && !start && notes[0]?.id > 1)
+            || total > group.filter((entry) => entry.ordinal).length,
+        });
+      }
+      if (text.key) {
+        output.push({
+          ...text, type: 'text', final: text.key === finalKey,
+          active: isTail && !completed && text.key === finalKey,
+        });
+        prevAfter = Math.max(prevAfter, text.after);
+        lastKey = text.key;
+      }
+    }
+    return output;
+  }
+
+  function prepareTimelineData(stream, finalText) {
     const notes = stream.timelineNotes || [];
     const tools = stream.tools || [];
     const count = Math.max(stream.totalCount || 0, tools.length);
@@ -97,32 +158,180 @@
       rows.push({ key: `note:${note.id}`, after: note.after, afterText: textOrder.get(key) ?? -1, note });
     }
     rows.sort((a, b) => a.after - b.after || a.afterText - b.afterText);
-    const output = [];
-    let previous;
-    let cursor = 0;
-    for (const [index, text] of [...texts, { after: count }].entries()) {
-      const from = Math.min(count, previous?.after ?? 0);
-      const through = Math.min(count, text.after);
-      const start = cursor;
-      while (cursor < rows.length && (rows[cursor].after < through
-        || (rows[cursor].after === through && rows[cursor].afterText < index))) cursor++;
-      const group = rows.slice(start, cursor);
-      if (through > from || group.length) {
-        const total = through - from;
-        const active = !completed && !text.key;
-        const current = active && !isRunawayHint(stream, hint) && !texts.some((part) => isEcho(hint, part.text)) ? hint : '';
-        output.push({
-          type: 'tool_group', key: `group:${previous?.key || 'start'}`, active, total,
-          rows: group.slice(-limit), hint: current,
-          omitted: group.length > limit || (!start && notes[0]?.id > 1)
-            || total > group.filter((entry) => entry.ordinal).length,
-        });
+    return { notes, tools, count, finalKey, texts, textOrder, rows };
+  }
+
+  function parts(stream, { completed = false, hint = '', finalText } = {}) {
+    const { notes, count, finalKey, texts, rows } = prepareTimelineData(stream, finalText);
+    return buildPartsSlice(stream, texts, rows, {
+      fromOrdinal: 0, throughOrdinal: count, fromTextIdx: 0, throughTextIdx: texts.length - 1,
+      prevKey: 'start', finalKey, isTail: true, completed, hint, notes,
+    });
+  }
+
+  function resolveSteerBoundaries(stream, steerPrompts, { tools, count, texts, textOrder, finalKey }, completed = false) {
+    if (!Array.isArray(steerPrompts) || !steerPrompts.length) return [];
+    const points = new Map((stream.steerPoints || []).map((pt) => [pt.turnId, pt]));
+    const firstRunning = completed ? Infinity : tools.reduce((min, step, index) => (
+      step?.status === 'running' ? Math.min(min, step.ordinal || count - tools.length + index + 1) : min
+    ), Infinity);
+    const maxAfter = Number.isFinite(firstRunning) ? Math.max(0, firstRunning - 1) : count;
+    const maxTextIdx = completed && finalKey && textOrder.has(finalKey) ? textOrder.get(finalKey) - 1 : texts.length - 1;
+    const boundaries = [];
+    let minAfter = 0;
+    let minTextIdx = -1;
+    for (const item of steerPrompts) {
+      const turnId = typeof item === 'string' ? item : item?.turnId;
+      if (!turnId) continue;
+      const pt = points.get(turnId);
+      let after = null;
+      let afterTextIdx = -1;
+      if (pt) {
+        after = Math.max(minAfter, Math.min(maxAfter, pt.after || 0));
+        const key = pt.afterTextKey ?? (pt.afterEpoch == null ? null : textKey(stream, pt.afterEpoch));
+        if (key != null && textOrder.has(key)) {
+          afterTextIdx = textOrder.get(key);
+        } else if (pt.afterEpoch != null) {
+          for (let i = 0; i < texts.length; i++) {
+            if (texts[i].after < after || (texts[i].after === after && texts[i].textEpoch <= pt.afterEpoch)) afterTextIdx = i;
+          }
+        } else {
+          for (let i = 0; i < texts.length; i++) {
+            if (texts[i].after < after) afterTextIdx = i;
+          }
+        }
+      } else if (Number.isFinite(item?.at) && item.at > 0) {
+        const timed = tools.map((step, index) => ({
+          ordinal: step?.ordinal || count - tools.length + index + 1,
+          at: typeof step?.at === 'number' ? step.at : NaN,
+        })).filter((entry) => Number.isFinite(entry.at) && entry.at > 0);
+        const beforeAt = timed.filter((entry) => entry.at <= item.at);
+        const afterAt = timed.filter((entry) => entry.at > item.at);
+        if (beforeAt.length && afterAt.length) {
+          after = Math.max(minAfter, Math.min(maxAfter, beforeAt.at(-1).ordinal));
+          for (let i = 0; i < texts.length; i++) {
+            if (texts[i].after <= after) afterTextIdx = i;
+          }
+        }
       }
-      if (text.key) output.push({ ...text, type: 'text', final: text.key === finalKey,
-        active: !completed && text.key === finalKey });
-      previous = text;
+      if (after === null) continue;
+      afterTextIdx = Math.max(minTextIdx, Math.min(maxTextIdx, afterTextIdx));
+      boundaries.push({ turnId, after, afterTextIdx });
+      minAfter = after;
+      minTextIdx = afterTextIdx;
     }
-    return output;
+    return boundaries;
+  }
+
+  function steerSplitKey(stream, steerPrompts = []) {
+    const pts = (stream?.steerPoints || []).map((pt) => `${pt.turnId}:${pt.after}:${pt.afterEpoch ?? ''}:${pt.authoritative ? 1 : 0}`).join(',');
+    if (!Array.isArray(steerPrompts) || !steerPrompts.length) return pts;
+    const boundaries = resolveSteerBoundaries(stream, steerPrompts, prepareTimelineData(stream), false);
+    return `${pts}|${boundaries.map((b) => `${b.turnId}:${b.after}:${b.afterTextIdx}`).join(',')}`;
+  }
+
+  function segments(stream, steerPrompts = [], { completed = false, hint = '', finalText } = {}) {
+    const data = prepareTimelineData(stream, finalText);
+    const boundaries = resolveSteerBoundaries(stream, steerPrompts, data, completed);
+    if (!boundaries.length) {
+      return {
+        before: [],
+        tail: buildPartsSlice(stream, data.texts, data.rows, {
+          fromOrdinal: 0, throughOrdinal: data.count, fromTextIdx: 0, throughTextIdx: data.texts.length - 1,
+          prevKey: 'start', finalKey: data.finalKey, isTail: true, completed, hint, notes: data.notes,
+        }),
+      };
+    }
+    const splitTurnIds = new Set(boundaries.map((b) => b.turnId));
+    const activeRows = data.rows.filter((row) => !(row.note?.steeredTurnId && splitTurnIds.has(row.note.steeredTurnId)));
+    const before = [];
+    let rowCursor = 0;
+    let prevBoundary = null;
+    for (const boundary of boundaries) {
+      const start = rowCursor;
+      while (rowCursor < activeRows.length) {
+        const row = activeRows[rowCursor];
+        const inSeg = row.ordinal
+          ? row.ordinal <= boundary.after
+          : row.after < boundary.after || (row.after === boundary.after && row.afterText <= boundary.afterTextIdx);
+        if (!inSeg) break;
+        rowCursor++;
+      }
+      const segParts = buildPartsSlice(stream, data.texts, activeRows.slice(start, rowCursor), {
+        fromOrdinal: prevBoundary ? prevBoundary.after : 0,
+        throughOrdinal: boundary.after,
+        fromTextIdx: prevBoundary ? prevBoundary.afterTextIdx + 1 : 0,
+        throughTextIdx: boundary.afterTextIdx,
+        prevKey: prevBoundary ? `steer:${prevBoundary.turnId}` : 'start',
+        finalKey: data.finalKey,
+        isTail: false,
+        completed: true,
+        hint: '',
+        notes: data.notes,
+      });
+      if (segParts.length) before.push({ turnId: boundary.turnId, parts: segParts });
+      prevBoundary = boundary;
+    }
+    const tail = buildPartsSlice(stream, data.texts, activeRows.slice(rowCursor), {
+      fromOrdinal: prevBoundary.after,
+      throughOrdinal: data.count,
+      fromTextIdx: prevBoundary.afterTextIdx + 1,
+      throughTextIdx: data.texts.length - 1,
+      prevKey: `steer:${prevBoundary.turnId}`,
+      finalKey: data.finalKey,
+      isTail: true,
+      completed,
+      hint,
+      notes: data.notes,
+    });
+    return { before, tail };
+  }
+
+  function combineTraces(traceParts, turnId, { traceCount, normalizeExecutionStep, hasExecutionEvidence }) {
+    if (traceParts.length === 1 && traceParts[0].turnId === turnId) return traceParts[0];
+    let totalCount = 0;
+    const tools = [];
+    const timelineNotes = [];
+    const textParts = [];
+    const steerPoints = [];
+    const steeredTurnIds = [];
+    for (const part of traceParts) {
+      const count = Math.max(traceCount(part), part.tools.length);
+      part.tools.forEach((step, index) => {
+        tools.push({ ...normalizeExecutionStep(step), ordinal: totalCount + (step.ordinal || count - part.tools.length + index + 1) });
+      });
+      for (const note of part.timelineNotes || []) {
+        const afterTextKey = note.afterTextKey ?? (note.afterEpoch == null ? textParts.at(-1)?.key : textKey(part, note.afterEpoch));
+        timelineNotes.push({ ...note, after: totalCount + note.after, afterTextKey, id: timelineNotes.length + 1 });
+      }
+      for (const pt of part.steerPoints || []) {
+        const afterTextKey = pt.afterTextKey ?? (pt.afterEpoch == null ? textParts.at(-1)?.key : textKey(part, pt.afterEpoch));
+        if (!steerPoints.some((item) => item.turnId === pt.turnId)) {
+          steerPoints.push({ ...pt, after: totalCount + pt.after, ...(afterTextKey ? { afterTextKey } : {}) });
+        }
+      }
+      for (const id of part.steeredTurnIds || []) {
+        if (id && !steeredTurnIds.includes(id)) steeredTurnIds.push(id);
+      }
+      if (part.text || part.textParts?.length) {
+        for (const text of textRecords(part, count)) {
+          textParts.push({ ...text, after: totalCount + text.after });
+        }
+      }
+      totalCount += count;
+    }
+    const last = traceParts.at(-1);
+    const counted = (part) => Number.isSafeInteger(part.traceRevision);
+    return {
+      turnId, tools, totalCount, timelineNotes, textParts, processTurnId: last.turnId,
+      ...(steerPoints.length ? { steerPoints } : {}),
+      ...(steeredTurnIds.length ? { steeredTurnIds } : {}),
+      textEpoch: last.textEpoch, finalTextKey: last.finalTextKey || (textParts.length ? textKey(last) : undefined),
+      ...mergeAlerts(traceParts),
+      traceRevision: traceParts.some(counted) ? 0 : undefined,
+      traceIncomplete: traceParts.some((part) => (part.traceIncomplete && hasExecutionEvidence(part))
+        || (!counted(part) && part.tools.length)),
+    };
   }
 
   function normalizeAlert(raw) {
@@ -332,8 +541,17 @@
     const nodes = new Map(Array.from(timeline.querySelectorAll(':scope > [data-timeline-key]'),
       (node) => [node.dataset.timelineKey, node]));
     let cursor = timeline.firstElementChild;
-    for (const part of parts(stream, options)) {
+    const items = Array.isArray(options.partsOverride) ? options.partsOverride : parts(stream, options);
+    for (const part of items) {
       let node = nodes.get(part.key);
+      if (!node && part.type === 'tool_group' && part.active && Array.isArray(options.partsOverride)) {
+        const reused = [...nodes.values()].findLast((n) => n.dataset.timelinePart === 'tool_group');
+        if (reused) {
+          nodes.delete(reused.dataset.timelineKey);
+          reused.dataset.timelineKey = part.key;
+          node = reused;
+        }
+      }
       if (!node) {
         node = part.type === 'text' ? document.createElement('div') : createGroup();
         node.dataset.timelineKey = part.key;
@@ -350,12 +568,68 @@
       else updateGroup(node, part, options);
     }
     for (const node of nodes.values()) {
-      if (node.dataset.timelinePart === 'tool_group') node.remove();
+      if (node.dataset.timelinePart === 'tool_group' || Array.isArray(options.partsOverride)) node.remove();
     }
-    updateAlert(timeline, stream.runawayAlert);
+    updateAlert(timeline, options.omitAlert ? null : stream.runawayAlert);
+  }
+
+  function splitCompletedTimelines(orderedMessages, replyTimelines, getMessageTimestampMs) {
+    const before = new Map();
+    const overrides = new Map();
+    for (const [anchor, trace] of replyTimelines) {
+      if (!trace?.steeredTurnIds?.length) continue;
+      const anchorIdx = orderedMessages.indexOf(anchor);
+      if (anchorIdx <= 0) continue;
+      const steerSet = new Set(trace.steeredTurnIds);
+      const steerPrompts = [];
+      for (let i = 0; i < anchorIdx; i++) {
+        const msg = orderedMessages[i];
+        if (msg?.role === 'user' && msg.turnId && steerSet.has(msg.turnId)) {
+          steerPrompts.push({ turnId: msg.turnId, at: getMessageTimestampMs(msg), msg });
+        }
+      }
+      if (!steerPrompts.length) continue;
+      const { before: segs, tail } = segments(trace, steerPrompts, { completed: true, finalText: anchor.content || '' });
+      if (!segs.length) continue;
+      overrides.set(anchor, tail);
+      for (const seg of segs) {
+        const target = steerPrompts.find((p) => p.turnId === seg.turnId)?.msg;
+        if (!target) continue;
+        if (!before.has(target)) before.set(target, []);
+        before.get(target).push({
+          _steerSegmentAnchor: { stream: trace, turnId: trace.turnId, beforeTurnId: seg.turnId, parts: seg.parts, completed: true },
+        });
+      }
+    }
+    if (!before.size) return { orderedMessages, overrides };
+    return {
+      orderedMessages: orderedMessages.flatMap((msg) => [...(before.get(msg) || []), msg]),
+      overrides,
+    };
+  }
+
+  function placeLiveSteerSegments(stream, ordered, prompts, before, covered, { getMessageTimestampMs, coveredAssistantProgress }) {
+    if (!stream?.steeredTurnIds?.length) return null;
+    const steered = stream.steeredTurnIds.map((id) => prompts.get(id)).filter(Boolean)
+      .sort((a, b) => ordered.indexOf(a) - ordered.indexOf(b));
+    if (!steered.length) return null;
+    const steerPrompts = steered.map((msg) => ({ turnId: msg.turnId, at: getMessageTimestampMs(msg) }));
+    for (const seg of segments(stream, steerPrompts, { hint: stream.tool || '' }).before) {
+      const target = prompts.get(seg.turnId);
+      if (!target) continue;
+      if (!before.has(target)) before.set(target, []);
+      before.get(target).push({ _steerSegmentAnchor: { stream, turnId: stream.turnId, beforeTurnId: seg.turnId, parts: seg.parts } });
+      const segText = seg.parts.filter((part) => part.type === 'text').map((part) => part.text).join('\n\n');
+      if (segText) {
+        const preNative = ordered.slice(0, ordered.indexOf(target)).filter((msg) => msg.role === 'assistant' && msg._nativeHistory);
+        for (const msg of coveredAssistantProgress(preNative, segText)) covered.add(msg);
+      }
+    }
+    return steerPrompts;
   }
 
   window.LiveStreamTimeline = Object.freeze({
-    recordText, noteFromHint, parts, textRecords, textKey, update, isAlertEcho, normalizeAlert, patchAlert, mergeAlerts,
+    recordText, noteFromHint, recordSteerPoint, parts, segments, combineTraces, splitCompletedTimelines, placeLiveSteerSegments,
+    textRecords, textKey, update, steerSplitKey, isAlertEcho, normalizeAlert, patchAlert, mergeAlerts,
   });
 })();
