@@ -3116,7 +3116,6 @@ export class WebAgentHubBridge {
     const batcher = new DeltaBatcher(
       (delta) => {
         if (activeState.suppressStreamPublish) return;
-        turnTrace.recordDelta(delta.length);
         this.publishToSession(sessionId, 'turn.delta', turnId, {
           delta,
           textEpoch,
@@ -3431,9 +3430,9 @@ export class WebAgentHubBridge {
           this.readRoomMessageFull({ sessionId, participantId, ...opts }),
         onDelta: (chunk) => {
           touchActivity();
-          if (firstDeltaAt === null && String(chunk || '').length > 0) {
-            firstDeltaAt = Date.now();
-          }
+          const chunkLen = String(chunk || '').length;
+          if (firstDeltaAt === null && chunkLen > 0) firstDeltaAt = Date.now();
+          turnTrace.recordDelta(chunkLen);
           fullText += chunk;
           activeState.text = fullText;
           activeState.textEpoch = textEpoch;
@@ -3570,7 +3569,6 @@ export class WebAgentHubBridge {
         prepareMs,
         ...(rawTel && Number.isFinite(rawTel.clientStartMs) ? { clientStartMs: Math.max(0, Math.round(rawTel.clientStartMs)) } : {}),
         ...(rawTel && Number.isFinite(rawTel.sessionOpenMs) ? { sessionOpenMs: Math.max(0, Math.round(rawTel.sessionOpenMs)) } : {}),
-        ...(turnTrace.getTtftMs() !== null ? { ttftMs: turnTrace.getTtftMs() } : {}),
         ...(typeof rawTel?.clientReused === 'boolean' ? { clientReused: rawTel.clientReused } : {}),
         ...(typeof rawTel?.sessionReused === 'boolean' ? { sessionReused: rawTel.sessionReused } : {}),
         ...(toolTrace.traceIncomplete ? {} : { toolCalls: toolTrace.totalCount }),

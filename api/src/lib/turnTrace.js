@@ -75,9 +75,12 @@ function shouldEmitTurnTrace(env = process.env) {
 function emitTurnTrace(phase, fields = {}, { logger, env = process.env, now, forceEmit = false } = {}) {
   const record = buildTurnTraceRecord(phase, fields, now);
   if (!forceEmit && !shouldEmitTurnTrace(env)) return record;
-  const logFn = typeof logger === 'function' ? logger : (logger?.info || logger?.log || console.log);
+  const line = `[turn-trace] ${JSON.stringify(record)}`;
   try {
-    logFn(`[turn-trace] ${JSON.stringify(record)}`);
+    if (typeof logger === 'function') logger(line);
+    else if (logger && typeof logger.info === 'function') logger.info(line);
+    else if (logger && typeof logger.log === 'function') logger.log(line);
+    else console.log(line);
   } catch {}
   return record;
 }

@@ -70,3 +70,14 @@ test('shouldEmitHostTurnTrace stays silent in test env unless explicitly enabled
   assert.equal(shouldEmitHostTurnTrace({ NODE_ENV: 'test', HUB_TURN_TRACE: '1' }), true);
   assert.equal(shouldEmitHostTurnTrace({ NODE_ENV: 'production' }), true);
 });
+
+test('createTurnTraceTracker preserves receiver binding for class-based loggers', () => {
+  class ClassLogger {
+    constructor() { this.lines = []; }
+    info(line) { this.lines.push(line); }
+  }
+  const logger = new ClassLogger();
+  const tracker = createTurnTraceTracker({ turnId: 't_cls', logger, forceEmit: true });
+  tracker.finish({ status: 'completed', durationMs: 50 });
+  assert.equal(logger.lines.length, 2);
+});
