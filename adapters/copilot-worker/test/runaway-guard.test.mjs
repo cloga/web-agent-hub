@@ -761,5 +761,25 @@ test('runawayGuard: auto-renews step cap on objective progress up to maxBudgetRe
   assert.equal(capWrap?.limit, 8);
   assert.equal(guard.snapshot().stats.budgetRenewals, 2);
   assert.equal(guard.isBreached(), false);
+
+  // HUB_MAX_BUDGET_RENEWALS=0 via env disables auto-renewal even when objective progress occurred.
+  const disabledGuard = createTurnRunawayGuard({
+    env: { HUB_MAX_BUDGET_RENEWALS: '0' },
+    toolCallWarn: 0,
+    toolCallCap: 4,
+    progressLeaseWindow: 0,
+    convergenceWindowLimit: 0,
+  });
+  disabledGuard.observeRootToolStart('edit', 'e1', fingerprintRunawayArgs({ path: 'a.mjs' }));
+  disabledGuard.observeToolFinish({
+    callId: 'e1',
+    toolName: 'edit',
+    ...fingerprintRunawayOutcome(true, 'updated', undefined, { toolName: 'edit' }),
+  });
+  disabledGuard.observeRootToolStart('view', 'v2');
+  disabledGuard.observeRootToolStart('view', 'v3');
+  const noRenewWrap = disabledGuard.observeRootToolStart('view', 'v4');
+  assert.equal(noRenewWrap?.code, 'tool_call_cap_wrapup');
+  assert.equal(disabledGuard.snapshot().stats.budgetRenewals, 0);
 });
 

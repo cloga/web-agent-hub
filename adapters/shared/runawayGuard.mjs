@@ -114,7 +114,7 @@ export function createTurnRunawayGuard({
   onNudge,
   onBreach,
   now = () => performance.now(),
-  maxBudgetRenewals = DEFAULT_MAX_BUDGET_RENEWALS,
+  maxBudgetRenewals,
   ...budgetOverrides
 } = {}) {
   const budgets = resolveRunawayBudgets({ env, ...budgetOverrides });
