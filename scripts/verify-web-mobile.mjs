@@ -122,6 +122,8 @@ for (const [name, src] of [
   ['web/code-highlight.js', fs.readFileSync(path.join(root, 'web', 'code-highlight.js'), 'utf8')],
   ['web/direct-history.js', fs.readFileSync(path.join(root, 'web', 'direct-history.js'), 'utf8')],
   ['web/host-switcher.js', fs.readFileSync(path.join(root, 'web', 'host-switcher.js'), 'utf8')],
+  ['web/pwa.js', fs.readFileSync(path.join(root, 'web', 'pwa.js'), 'utf8')],
+  ['web/sw.js', fs.readFileSync(path.join(root, 'web', 'sw.js'), 'utf8')],
   ...(gameRoomJs !== null ? [['web/game-room.js', gameRoomJs]] : []),
   ...(mcpSettingsJs !== null ? [['web/mcp-settings.js', mcpSettingsJs]] : []),
   ['web/i18n.js', i18nJs],
