@@ -19,6 +19,7 @@
     <link rel="stylesheet" href="/projects.css" />
     <link rel="stylesheet" href="/favorites.css" />
     <link rel="stylesheet" href="/host-switcher.css" />
+    <link rel="stylesheet" href="/cloud-agent-ui.css" />
   </head>
   <body>
     <div id="boot-view" class="boot-view" role="status" aria-live="polite">
@@ -359,6 +360,7 @@
               <div class="chat-title-row">
                 <h2 id="chat-title" class="chat-title">新对话</h2>
                 <span id="chat-role-badge" class="chat-role-badge hidden"></span>
+                <span id="relay-mode-badge" class="relay-mode-badge hidden" title="Pure Relay Mode — messages stay on your host and are not stored in cloud storage">Relay</span>
                 <span id="embed-repo-badge" class="embed-repo-badge embed-only"></span>
                 <button id="room-rename-btn" type="button" class="title-edit-btn hidden" title="重命名 Group Chat" aria-label="重命名 Group Chat">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -900,7 +902,26 @@
                   <option value="dsh">DSH Desktop</option>
                   <option value="copilot-cli">Copilot CLI</option>
                   <option value="other">其他适配器</option>
+                  <option value="custom">自定义适配器…</option>
                 </select>
+              </div>
+              <div id="agent-custom-adapter-row" class="form-row-2 agent-custom-adapter-row hidden">
+                <input
+                  id="agent-custom-type-input"
+                  type="text"
+                  maxlength="32"
+                  class="text-input"
+                  placeholder="自定义标识（如 cloud-agent）"
+                  aria-label="自定义适配器标识"
+                />
+                <input
+                  id="agent-label-input"
+                  type="text"
+                  maxlength="48"
+                  class="text-input"
+                  placeholder="显示名称（可选，如 Cloud Assistant）"
+                  aria-label="适配器显示名称"
+                />
               </div>
               <div class="field-label">允许访问的家庭成员（管理员默认全部可访问）</div>
               <div id="agent-members-checks" class="member-checks"></div>
@@ -1501,6 +1522,7 @@
     <script src="/favorites.js" defer></script>
     <script src="/direct-history.js" defer></script>
     <script src="/git-repo-input.js" defer></script>
+    <script src="/cloud-agent-ui.js" defer></script>
     <script src="/host-switcher.js" defer></script>
     <script src="/pwa.js" defer></script>
     <script src="/app.js" defer></script>

@@ -4779,7 +4779,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     }
     const preferredAdapter = maps.nodeMap.get(preferredHostId)?.adapterType || maps.hostMap.get(preferredHostId)?.adapterType;
     const keepModel = !rerouted || (preferredAdapter && preferredAdapter === chosen.host.adapterType
-      && Array.isArray(chosen.host.models) && chosen.host.models.includes(spec.modelOverride));
+      && Array.isArray(chosen.host.models) && chosen.host.models.some((m) => (typeof m === 'string' ? m.trim() : String((m && (m.id || m.name)) || '').trim()) === spec.modelOverride));
 
     await store.createSession({
       sessionId: execSessionId,

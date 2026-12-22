@@ -166,8 +166,10 @@
 
   function persistExecutionTraceSnapshot(sessionId, stream) {
     const entries = loadExecutionTraceSnapshots().filter(([id]) => id !== sessionId);
+    const _rs = typeof state !== 'undefined' && Array.isArray(state.sessions) ? state.sessions.find((s) => s && s.sessionId === sessionId) : null;
+    const _isRelay = Boolean(_rs?.relayOnly || (typeof getActiveCapabilities === 'function' && typeof getHostInfo === 'function' && (_rs?.hostId || state?.selectedHostId) && getActiveCapabilities(getHostInfo(_rs?.hostId || state?.selectedHostId), _rs).relayOnly));
     const hasStartedAt = Number.isSafeInteger(stream?.traceStartedAt) && stream.traceStartedAt > 0;
-    if (stream?.turnId && (stream.tools.length || Number.isSafeInteger(stream.traceRevision) || hasStartedAt || stream.steeredTurnIds?.length)) {
+    if (!_isRelay && stream?.turnId && (stream.tools.length || Number.isSafeInteger(stream.traceRevision) || hasStartedAt || stream.steeredTurnIds?.length)) {
       entries.push([sessionId, { turnId: stream.turnId,
         tools: stream.tools.map(normalizeExecutionStep), totalCount: traceCount(stream),
         traceRevision: stream.traceRevision, traceIncomplete: stream.traceIncomplete, traceStartedAt: stream.traceStartedAt,
@@ -767,6 +769,7 @@
     roomMemberApplyBtn: document.getElementById('room-member-apply-btn'),
     copySessionIdBtn: document.getElementById('copy-session-id-btn'),
     copySessionIdLabel: document.getElementById('copy-session-id-label'),
+    relayModeBadge: document.getElementById('relay-mode-badge'),
     shareSessionBtn: document.getElementById('share-session-btn'),
     shareBtnLabel: document.getElementById('share-btn-label'),
     bootView: document.getElementById('boot-view'),
@@ -833,6 +836,9 @@
     agentNameInput: document.getElementById('agent-name-input'),
     agentIdInput: document.getElementById('agent-id-input'),
     agentTypeSelect: document.getElementById('agent-type-select'),
+    agentCustomAdapterRow: document.getElementById('agent-custom-adapter-row'),
+    agentCustomTypeInput: document.getElementById('agent-custom-type-input'),
+    agentLabelInput: document.getElementById('agent-label-input'),
     agentOnboardingLink: document.getElementById('agent-onboarding-link'),
     agentMembersChecks: document.getElementById('agent-members-checks'),
     agentCreateBtn: document.getElementById('agent-create-btn'),
@@ -1680,8 +1686,11 @@
         ? `最近心跳 ${new Date(ag.lastSeenAt).toLocaleTimeString('zh-CN')}`
         : '尚未连线';
       const renderSubText = (allowedList) => {
+        const adapterDisplay = window.CloudAgentUi ? window.CloudAgentUi.formatAdapterLabel(ag) : ag.adapterType;
         const parts = [
-          ag.adapterType,
+          adapterDisplay,
+          ...(ag.adapterLabel && ag.adapterType && adapterDisplay !== ag.adapterType ? [ag.adapterType] : []),
+          ...(ag.capabilities?.relayOnly || ag.relayOnly ? ['Relay'] : []),
           ...(ag.version ? [`v${ag.version}`] : []),
           ag.online ? '在线' : '离线',
           ...(ag.machine ? [`物理机 ${ag.machine}`] : []),
@@ -1736,6 +1745,11 @@
         actions.appendChild(rotBtn);
         actions.appendChild(delBtn);
         row.appendChild(actions);
+        window.CloudAgentUi?.mountAdminEditAction({
+          agent: ag, actionsEl: actions, listRowEl: row, api,
+          onSaved: () => Promise.all([loadAdminAgents(), loadHosts()]),
+          onError: (msg) => { els.adminError.textContent = msg; els.adminError.classList.remove('hidden'); },
+        });
       }
 
       els.adminAgentList.appendChild(row);
@@ -2710,12 +2724,15 @@
       } else {
         const initPill = document.createElement('span');
         initPill.className = 'room-summary-pill room-repo-pill is-warn';
-        initPill.textContent = pending && pending.status === 'error'
-          ? `克隆失败：${pending.error}`
-          : '待初始化';
+        const hostCaps = getActiveCapabilities(host);
+        initPill.textContent = !hostCaps.supportsRepoInit
+          ? '该节点不支持本地克隆'
+          : (pending && pending.status === 'error'
+            ? `克隆失败：${pending.error}`
+            : '待初始化');
         tags.appendChild(initPill);
 
-        if (state.editingRoomId) {
+        if (state.editingRoomId && hostCaps.supportsRepoInit) {
           const initBtn = document.createElement('button');
           initBtn.type = 'button';
           initBtn.className = 'room-init-btn';
@@ -2870,7 +2887,7 @@
       els.roomMemberMeta.title = hostTooltip(host);
       els.roomMemberMeta.textContent = [
         `宿主机：${host.displayName || host.hostId}`,
-        String(host.adapterType || 'dsh').toUpperCase(),
+        window.CloudAgentUi.formatAdapterLabel(host),
         host.machine || '',
       ].filter(Boolean).join(' · ');
     }
@@ -2885,8 +2902,8 @@
       defModelOpt.value = '';
       defModelOpt.textContent = '默认模型';
       els.roomMemberModelSelect.appendChild(defModelOpt);
-      const hostModels = Array.isArray(host.models) ? host.models : [];
-      if (cfg.model && !hostModels.includes(cfg.model)) {
+      const hostModels = Array.isArray(host.models) ? host.models.map((m) => (typeof m === 'string' ? { id: m.trim(), label: m.trim() } : { id: String(m?.id || m?.name || '').trim(), label: String(m?.label || m?.id || m?.name || '').trim() })).filter((m) => m.id) : [];
+      if (cfg.model && !hostModels.some((m) => m.id === cfg.model)) {
         const savedOpt = document.createElement('option');
         savedOpt.value = cfg.model;
         savedOpt.textContent = cfg.model;
@@ -2894,8 +2911,8 @@
       }
       for (const m of hostModels) {
         const opt = document.createElement('option');
-        opt.value = m;
-        opt.textContent = m;
+        opt.value = m.id;
+        opt.textContent = m.label || m.id;
         els.roomMemberModelSelect.appendChild(opt);
       }
       els.roomMemberModelSelect.value = cfg.model || '';
@@ -3055,7 +3072,7 @@
       const hostId = (draft.hostId && String(draft.hostId)) || pid;
       const h = getHostInfo(hostId);
       const selectedModel = String(draft.model || '').trim();
-      const defaultModel = (h && Array.isArray(h.models) && h.models[0]) ? String(h.models[0]) : '';
+      const defaultModel = (h && Array.isArray(h.models) && h.models[0]) ? (typeof h.models[0] === 'string' ? h.models[0] : String(h.models[0].label || h.models[0].id || '')) : '';
       const modelLabel = selectedModel || (defaultModel ? `默认: ${defaultModel}` : '默认模型');
       const offlineSuffix = (h && h.online) ? '' : '（离线）';
       const labelName = (draft.displayName && String(draft.displayName).trim()) || (h && h.displayName) || pid;
@@ -3098,7 +3115,7 @@
     }
     saved = String(saved || '').trim();
     if (!saved) return '';
-    const models = Array.isArray(host.models) ? host.models : [];
+    const models = Array.isArray(host.models) ? host.models.map((m) => (typeof m === 'string' ? m.trim() : String((m && (m.id || m.name)) || '').trim())).filter(Boolean) : [];
     if (models.length > 0 && !models.includes(saved)) return '';
     return saved;
   }
@@ -3190,7 +3207,7 @@
     meta.className = 'room-agent-check-meta';
     meta.textContent = [
       isExtra ? `宿主机：${host.displayName || host.hostId}` : '',
-      String(host.adapterType || 'dsh').toUpperCase(),
+      window.CloudAgentUi.formatAdapterLabel(host),
       host.machine || '',
     ].filter(Boolean).join(' · ');
     nameWrap.appendChild(name);
@@ -3406,8 +3423,8 @@
         token: meta.displayName || pid,
         label: `@${meta.displayName || pid}`,
         sub: meta.sameHostShared
-          ? `同机 · ${String(meta.adapterType || 'dsh').toUpperCase()}`
-          : String(meta.adapterType || 'dsh').toUpperCase(),
+          ? `同机 · ${window.CloudAgentUi.formatAdapterLabel(meta)}`
+          : window.CloudAgentUi.formatAdapterLabel(meta),
         online: meta.online,
         isLead,
       };
@@ -3578,6 +3595,7 @@
     if (state.gameRoom && state.gameRoom.active) {
       if (els.hostUpdateBanner) els.hostUpdateBanner.classList.add('hidden');
       if (els.roomSubviewTabs) els.roomSubviewTabs.classList.add('hidden');
+      if (els.relayModeBadge) els.relayModeBadge.classList.add('hidden');
       if (els.composerWrap) els.composerWrap.classList.add('hidden');
       if (els.composer) els.composer.classList.add('hidden');
       renderDevicesUpdateBadge();
@@ -3610,9 +3628,10 @@
       if (els.smLedgerBtn) els.smLedgerBtn.classList.add('hidden');
       if (els.smPolicyBtn) els.smPolicyBtn.classList.add('hidden');
       renderSuperMasterReasoningPicker();
+      if (els.relayModeBadge) els.relayModeBadge.classList.add('hidden');
       renderHostUpdateBanner(null);
       renderDevicesUpdateBadge();
-      if (els.modelSelect) { els.modelSelect.classList.add('hidden'); els.modelSelect.textContent = ''; }
+      if (els.modelSelect) { els.modelSelect.classList.add('hidden'); els.modelSelect.textContent = ''; if (els.modelSelect.dataset) { els.modelSelect.dataset.baseHidden = '1'; delete els.modelSelect.dataset.capabilityDisabled; } }
       renderSessions();
       return;
     }
@@ -3667,6 +3686,7 @@
     renderHostUpdateBanner(current);
     renderDevicesUpdateBadge();
     renderModels(current);
+    window.CloudAgentUi.syncCapabilityControls(els, getActiveCapabilities(current, activeSession), { sessionId: activeSession?.sessionId || '', hasActiveSession: Boolean(activeSession) });
     renderSessions();
     hostSwitcher?.refresh();
   }
@@ -3778,9 +3798,10 @@
   function openHostUpdateModal(host) {
     if (!host || !els.hostUpdateModal) return;
     const name = host.displayName || host.hostId;
-    const adapterLabel = host.adapterType === 'dsh'
-      ? 'DSH 插件'
-      : (host.adapterType === 'copilot-cli' ? 'Copilot Worker' : (host.adapterType || '适配器'));
+    const adapterLabel = host.adapterLabel
+      || (host.adapterType === 'dsh'
+        ? 'DSH 插件'
+        : (host.adapterType === 'copilot-cli' ? 'Copilot Worker' : window.CloudAgentUi.formatAdapterLabel(host)));
 
     if (els.hostUpdateModalTitle) {
       els.hostUpdateModalTitle.textContent = `升级「${name}」`;
@@ -3862,7 +3883,7 @@
     const { target, summary } = hostUpdateVersionLabels(host);
     const adapterLabel = host.adapterType === 'dsh'
       ? 'DSH 插件'
-      : (host.adapterType === 'copilot-cli' ? 'Copilot Worker' : '适配器');
+      : (host.adapterType === 'copilot-cli' ? 'Copilot Worker' : window.CloudAgentUi.formatAdapterLabel(host));
     const isOwner = Boolean(state.member && state.member.role === 'owner');
     const name = host.displayName || host.hostId;
     const updStatus = host.updateStatus && typeof host.updateStatus === 'object' ? host.updateStatus : null;
@@ -4015,54 +4036,13 @@
     const session = getActiveSession();
     const editable = canEditComposerPreferences(session);
     const pending = editable && savingComposerPreferences.get(`${session.sessionId}:model`);
-    const models = host?.online !== false && Array.isArray(host?.models)
-      ? new Set(host.models.filter((id) => typeof id === 'string' && id && id !== 'auto')) : new Set();
     const pref = editable ? pending || session.chatPreferences?.model?.value : null;
     let legacyModel = '';
-    if (host) {
-      try { legacyModel = localStorage.getItem(`web_agent_hub_model:${host.hostId}`) || ''; } catch {}
-    }
-    const saved = pref?.mode === 'automatic' ? '' : pref?.mode === 'pinned' ? pref.id
-      : session?.preferredModel || legacyModel;
-    const selected = saved === 'auto' ? '' : saved;
-    els.modelSelect.textContent = '';
-    els.modelSelect.disabled = Boolean(pending) || (!editable && !models.size);
-    els.modelSelect.appendChild(new Option('默认模型（自动）', ''));
-
-    const byProvider = new Map();
-    for (const m of models) {
-      const slash = m.indexOf('/');
-      if (slash < 1) {
-        els.modelSelect.appendChild(new Option(m, m));
-        continue;
-      }
-      const provider = m.slice(0, slash);
-      if (!byProvider.has(provider)) {
-        const group = document.createElement('optgroup');
-        group.label = provider;
-        els.modelSelect.appendChild(group);
-        byProvider.set(provider, group);
-      }
-      byProvider.get(provider).appendChild(new Option(m.slice(slash + 1), m));
-    }
-
-    let status = pending ? '正在保存' : pref ? '已生效' : '';
-    const offline = !host || host.online === false;
-    if (selected && !models.has(selected)) {
-      status = offline ? '宿主机离线' : '当前宿主未上报该模型';
-      const option = new Option(`${offline ? '离线' : '不可用'} · ${selected}`, selected);
-      option.disabled = true;
-      option.title = status;
-      els.modelSelect.appendChild(option);
-    } else if (offline) {
-      status = '宿主机离线';
-    } else if (!host.models?.length) {
-      status = '模型列表不可用';
-    }
-    state.selectedModel = models.has(selected) ? selected : '';
-    els.modelSelect.value = selected;
-    els.modelSelect.dataset.preferenceStatus = status;
-    els.modelSelect.classList.toggle('hidden', !host && !session);
+    if (host) { try { legacyModel = localStorage.getItem(`web_agent_hub_model:${host.hostId}`) || ''; } catch {} }
+    const saved = pref?.mode === 'automatic' ? '' : pref?.mode === 'pinned' ? pref.id : session?.preferredModel || legacyModel;
+    state.selectedModel = window.CloudAgentUi.populateModelSelect(els.modelSelect, {
+      host, session, editable, pending, pref, selected: saved === 'auto' ? '' : saved,
+    }).selectedModel;
     updateModelSelectLabel();
   }
 
@@ -4173,72 +4153,12 @@
     sRow.appendChild(mBadge);
   }
 
-  function createAgentHostIconSvg(adapterType = '') {
-    const ns = 'http://www.w3.org/2000/svg';
-    const type = String(adapterType || '').toLowerCase();
-    const svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('viewBox', '0 0 16 16');
-    svg.setAttribute('width', '15');
-    svg.setAttribute('height', '15');
-    svg.setAttribute('aria-hidden', 'true');
-    svg.classList.add('agent-host-svg');
-
-    if (type === 'copilot-cli' || type === 'copilot') {
-      // Official GitHub Octicons copilot-16.svg (viewBox 0 0 16 16)
-      svg.setAttribute('viewBox', '0 0 16 16');
-      svg.setAttribute('fill', 'currentColor');
-      const visor = document.createElementNS(ns, 'path');
-      visor.setAttribute(
-        'd',
-        'M7.998 15.035c-4.562 0-7.873-2.914-7.998-3.749V9.338c.085-.628.677-1.686 1.588-2.065.013-.07.024-.143.036-.218.029-.183.06-.384.126-.612-.201-.508-.254-1.084-.254-1.656 0-.87.128-1.769.693-2.484.579-.733 1.494-1.124 2.724-1.261 1.206-.134 2.262.034 2.944.765.05.053.096.108.139.165.044-.057.094-.112.143-.165.682-.731 1.738-.899 2.944-.765 1.23.137 2.145.528 2.724 1.261.566.715.693 1.614.693 2.484 0 .572-.053 1.148-.254 1.656.066.228.098.429.126.612.012.076.024.148.037.218.924.385 1.522 1.471 1.591 2.095v1.872c0 .766-3.351 3.795-8.002 3.795Zm0-1.485c2.28 0 4.584-1.11 5.002-1.433V7.862l-.023-.116c-.49.21-1.075.291-1.727.291-1.146 0-2.059-.327-2.71-.991A3.222 3.222 0 0 1 8 6.303a3.24 3.24 0 0 1-.544.743c-.65.664-1.563.991-2.71.991-.652 0-1.236-.081-1.727-.291l-.023.116v4.255c.419.323 2.722 1.433 5.002 1.433ZM6.762 2.83c-.193-.206-.637-.413-1.682-.297-1.019.113-1.479.404-1.713.7-.247.312-.369.789-.369 1.554 0 .793.129 1.171.308 1.371.162.181.519.379 1.442.379.853 0 1.339-.235 1.638-.54.315-.322.527-.827.617-1.553.117-.935-.037-1.395-.241-1.614Zm4.155-.297c-1.044-.116-1.488.091-1.681.297-.204.219-.359.679-.242 1.614.091.726.303 1.231.618 1.553.299.305.784.54 1.638.54.922 0 1.28-.198 1.442-.379.179-.2.308-.578.308-1.371 0-.765-.123-1.242-.37-1.554-.233-.296-.693-.587-1.713-.7Z',
-      );
-      svg.appendChild(visor);
-      const eyes = document.createElementNS(ns, 'path');
-      eyes.setAttribute('d', 'M6.25 9.037a.75.75 0 0 1 .75.75v1.501a.75.75 0 0 1-1.5 0V9.787a.75.75 0 0 1 .75-.75Zm4.25.75v1.501a.75.75 0 0 1-1.5 0V9.787a.75.75 0 0 1 1.5 0Z');
-      svg.appendChild(eyes);
-      return svg;
-    }
-
-    if (type === 'dsh') {
-      // Official DeepSeek whale SVG (viewBox 0 0 24 24, scaled proportionally)
-      svg.setAttribute('viewBox', '0 0 24 24');
-      svg.setAttribute('fill', 'currentColor');
-      svg.setAttribute('fill-rule', 'evenodd');
-      const whale = document.createElementNS(ns, 'path');
-      whale.setAttribute(
-        'd',
-        'M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588zM11.581 18c-2.089-1.642-3.102-2.183-3.52-2.16-.392.024-.321.471-.235.763.09.288.207.486.371.739.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.167-1.361-.802-2.5-1.86-3.301-3.307-.774-1.393-1.224-2.887-1.298-4.482-.02-.386.093-.522.477-.592a4.696 4.696 0 011.529-.039c2.132.312 3.946 1.265 5.468 2.774.868.86 1.525 1.887 2.202 2.891.72 1.066 1.494 2.082 2.48 2.914.348.292.625.514.891.677-.802.09-2.14.11-3.054-.614zm1-6.44a.306.306 0 01.415-.287.302.302 0 01.2.288.306.306 0 01-.31.307.303.303 0 01-.304-.308zm3.11 1.596c-.2.081-.399.151-.59.16a1.245 1.245 0 01-.798-.254c-.274-.23-.47-.358-.552-.758a1.73 1.73 0 01.016-.588c.07-.327-.008-.537-.239-.727-.187-.156-.426-.199-.688-.199a.559.559 0 01-.254-.078c-.11-.054-.2-.19-.114-.358.028-.054.16-.186.192-.21.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.391.451.462.576.685.914.176.265.336.537.445.848.067.195-.019.354-.25.452z',
-      );
-      svg.appendChild(whale);
-      return svg;
-    }
-
-    // Fallback monochrome Bot / AI Agent icon
-    svg.setAttribute('fill', 'none');
-    const body = document.createElementNS(ns, 'path');
-    body.setAttribute('stroke', 'currentColor');
-    body.setAttribute('stroke-width', '1.35');
-    body.setAttribute('stroke-linecap', 'round');
-    body.setAttribute('stroke-linejoin', 'round');
-    body.setAttribute('d', 'M8 2.25v2M3.25 6A1.75 1.75 0 0 1 5 4.25h6A1.75 1.75 0 0 1 12.75 6v5.25A1.75 1.75 0 0 1 11 13H5a1.75 1.75 0 0 1-1.75-1.75V6ZM1.75 8.5h1.5M12.75 8.5h1.5');
-    svg.appendChild(body);
-
-    const eyeL = document.createElementNS(ns, 'circle');
-    eyeL.setAttribute('cx', '6.25');
-    eyeL.setAttribute('cy', '8.5');
-    eyeL.setAttribute('r', '0.95');
-    eyeL.setAttribute('fill', 'currentColor');
-    svg.appendChild(eyeL);
-
-    const eyeR = document.createElementNS(ns, 'circle');
-    eyeR.setAttribute('cx', '9.75');
-    eyeR.setAttribute('cy', '8.5');
-    eyeR.setAttribute('r', '0.95');
-    eyeR.setAttribute('fill', 'currentColor');
-    svg.appendChild(eyeR);
-
-    return svg;
+  const relayStore = window.CloudAgentUi.createRelaySessionStore();
+  function getActiveCapabilities(host = null, session = null) {
+    const active = session || getActiveSession();
+    return window.CloudAgentUi.resolveHostCapabilities(host || getHostInfo(active?.hostId || state.selectedHostId), active);
   }
+  const createAgentHostIconSvg = (adapterType = '', hostOrCaps = null) => window.CloudAgentUi.createAdapterIconSvg(adapterType, hostOrCaps);
 
   function createWorkspaceIconSvg({ isOpen = false, isUngrouped = false } = {}) {
     const ns = 'http://www.w3.org/2000/svg';
@@ -5571,7 +5491,7 @@
       inner.className = 'agent-toggle offline-toggle';
       const avatar = document.createElement('span');
       avatar.className = 'agent-avatar';
-      avatar.appendChild(createAgentHostIconSvg(host.adapterType));
+      avatar.appendChild(createAgentHostIconSvg(host.adapterType, host));
       const dot = document.createElement('span');
       dot.className = 'agent-status-badge offline';
       dot.setAttribute('aria-hidden', 'true');
@@ -5922,7 +5842,7 @@
 
       const avatar = document.createElement('span');
       avatar.className = 'agent-avatar';
-      avatar.appendChild(createAgentHostIconSvg(host.adapterType));
+      avatar.appendChild(createAgentHostIconSvg(host.adapterType, host));
       const badge = document.createElement('span');
       badge.className = `agent-status-badge ${host.online ? 'online' : 'offline'}`;
       const identity = hostTooltip(host);
@@ -5943,7 +5863,7 @@
         meta.appendChild(activity);
       }
 
-      const adapterLabel = String(host.adapterType || 'dsh').toUpperCase();
+      const adapterLabel = window.CloudAgentUi.formatAdapterLabel(host);
       const machine = host.machine && !sameHostLabel(host.machine, host.hostId) ? ` · ${host.machine}` : '';
       header.title = toggleBtn.title = `${identity} (${adapterLabel}${machine})`;
       nameSpan.title = toggleBtn.title;
@@ -6736,6 +6656,10 @@
       triggerAttachmentDownload(existing.url, existing.filename, existing.size);
       return;
     }
+    if (typeof getActiveCapabilities === 'function' && typeof getHostInfo === 'function' && !getActiveCapabilities(getHostInfo(options.hostId || state.selectedHostId)).supportsFileFetch) {
+      showMsgActionToast('当前节点不支持本地文件拉取。');
+      return;
+    }
     if (!state.wsConnected || !state.activeSessionId || !(options.hostId || state.selectedHostId)) {
       alert('当前未连接到家里电脑，请稍候重连后再点击下载。');
       return;
@@ -6960,7 +6884,7 @@
       return true;
     }
     if (options.plainText) return false;
-    if (options.readOnly) {
+    if (options.readOnly || (typeof getActiveCapabilities === 'function' && typeof getHostInfo === 'function' && !getActiveCapabilities(getHostInfo(options.hostId || state.selectedHostId)).supportsFileFetch)) {
       appendInlineCodeLabel(parent, label || (image ? '图片' : ''));
       return true;
     }
@@ -11145,7 +11069,7 @@
       if (rs.adapterType) {
         const sBadge = document.createElement('span');
         sBadge.className = 'msg-sender-badge';
-        sBadge.textContent = String(rs.adapterType).toUpperCase();
+        sBadge.textContent = window.CloudAgentUi.formatAdapterLabel(getHostInfo(rs.hostId || pid) || rs.adapterType);
         sRow.appendChild(sBadge);
       }
       const streamModel = rs.effectiveModel || resolveRoomParticipantModel(activeRoomForOrder, pid);
@@ -11537,7 +11461,7 @@
         if (!isUser && m.senderAdapterType) {
           const sBadge = document.createElement('span');
           sBadge.className = 'msg-sender-badge';
-          sBadge.textContent = String(m.senderAdapterType).toUpperCase();
+          sBadge.textContent = window.CloudAgentUi.formatAdapterLabel(getHostInfo(m.senderId) || m.senderAdapterType);
           sRow.appendChild(sBadge);
         }
         if (!isUser) {
@@ -11629,6 +11553,7 @@
       }
       const attNodes = buildAttachmentNodes(m.attachments);
       if (attNodes) row.appendChild(attNodes);
+      if (!isUser) window.CloudAgentUi.appendMessageRichMetadata(row, m);
       const hasAttachments = Array.isArray(m.attachments) && m.attachments.length > 0;
       const canReplyQuote = m.role !== 'system'
         && Boolean(m.messageId)
@@ -12953,16 +12878,19 @@
   }
 
   function syncComposerActionButtons() {
-    const inRoom = isRoomSession(getActiveSession());
+    const active = getActiveSession();
+    const inRoom = isRoomSession(active);
+    const caps = getActiveCapabilities(null, active);
     const busy = inRoom ? countLiveRoomStreams(state.activeSessionId) > 0 : Boolean(state.streamingTurnId);
     const hasDraft = hasComposerDraft();
-    const showSend = !busy || hasDraft;
-    const showSteer = busy && !inRoom && hasDraft;
+    const showSend = !busy || (hasDraft && (inRoom || caps.allowQueue));
+    const showSteer = busy && !inRoom && hasDraft && caps.supportsSteer;
     els.sendBtn.classList.toggle('hidden', !showSend);
     els.sendBtn.title = busy ? (inRoom ? '发送 (Enter)' : '排队 (Enter)') : '发送 (Enter)';
     els.sendBtn.setAttribute('aria-label', busy && !inRoom ? '排队' : '发送');
     if (els.steerBtn) els.steerBtn.classList.toggle('hidden', !showSteer);
     els.stopBtn.classList.toggle('hidden', !busy);
+    window.CloudAgentUi.syncCapabilityControls(els, caps, { sessionId: active?.sessionId || '', hasActiveSession: Boolean(active) });
   }
 
   function renderStreamingControls() {
@@ -13479,7 +13407,9 @@
   function saveDraft(sessionId, text) {
     try {
       const key = draftStorageKey(sessionId);
-      if (text && text.trim()) localStorage.setItem(key, text);
+      const _rs = typeof state !== 'undefined' && Array.isArray(state.sessions) ? state.sessions.find((s) => s && s.sessionId === sessionId) : null;
+      const _isRelay = Boolean(_rs?.relayOnly || (typeof getActiveCapabilities === 'function' && typeof getHostInfo === 'function' && (_rs?.hostId || state?.selectedHostId) && getActiveCapabilities(getHostInfo(_rs?.hostId || state?.selectedHostId), _rs).relayOnly));
+      if (!_isRelay && text && text.trim()) localStorage.setItem(key, text);
       else localStorage.removeItem(key);
     } catch {}
   }
@@ -14315,6 +14245,8 @@
       ...(!room && payload.replyRequestedModel ? { requestedModel: payload.replyRequestedModel } : {}),
       externalSessionId: payload?.externalSessionId,
       durationMs: payload?.durationMs,
+      ...(Array.isArray(payload?.citations) && payload.citations.length ? { citations: payload.citations } : {}),
+      ...(Array.isArray(payload?.externalArtifacts) && payload.externalArtifacts.length ? { externalArtifacts: payload.externalArtifacts } : {}),
       replyToTurnId: payload?.replyToTurnId || stream.replyToTurnId || (room ? turnId : undefined),
       steeredTurnIds: payload?.steeredTurnIds || stream.steeredTurnIds,
       _provisionalFinal: true,
@@ -14460,17 +14392,21 @@
       && env.payload.length === 0
       && !(Array.isArray(env.payload.attachments) && env.payload.attachments.length > 0),
     );
+    const targetHost = getHostInfo(roomSession?.hostId || env.hostId);
+    const isRelayTarget = !isRoomSession(roomSession) && Boolean(env.payload?.relayOnly || getActiveCapabilities(targetHost, roomSession).relayOnly);
+    let relayDoneResult = null;
     if (env.type === 'turn.done') {
       const copilotUsage = env.payload?.copilotUsage;
       const quotaContext = copilotUsage && copilotQuotaContext(roomSession);
-      if (quotaContext && env.hostId === roomSession.hostId) {
-        quotaSection.remember(quotaContext.key, copilotUsage, executionStepAt(env.ts));
-      }
+      if (quotaContext && env.hostId === roomSession.hostId) quotaSection.remember(quotaContext.key, copilotUsage, executionStepAt(env.ts));
       if (isActive) renderCopilotQuota();
-      stageCompletedReply(env, targetSid, isRoomSession(roomSession), isActive, hasSilentEmptyReply);
+      if (isRelayTarget) {
+        relayDoneResult = relayStore.finalizeAssistantTurn(targetSid, env, { stream: state.sessionStreams.get(targetSid), host: targetHost });
+        if (relayDoneResult.externalSessionId && roomSession) roomSession.dshSessionId = relayDoneResult.externalSessionId;
+      } else stageCompletedReply(env, targetSid, isRoomSession(roomSession), isActive, hasSilentEmptyReply);
     } else if (env.type === 'turn.error') {
-      discardProvisionalFinal(targetSid, { turnId: env.turnId, participantId: env.payload?.participantId,
-        role: 'system', status: 'failed' }, isActive);
+      discardProvisionalFinal(targetSid, { turnId: env.turnId, participantId: env.payload?.participantId, role: 'system', status: 'failed' }, isActive);
+      if (isRelayTarget) relayStore.recordTurnError(targetSid, { turnId: env.turnId || '', senderHostId: env.hostId || roomSession?.hostId || '', content: `⚠️ ${env.payload?.message || '执行出错，请稍后重试。'}`, createdAt: env.ts || new Date().toISOString(), relayOnly: true });
     }
     if (!isActive) {
       // Keep background session streaming, unread, and attention states alive so the sidebar reflects them immediately.
@@ -14526,6 +14462,10 @@
         }
       } else if (env.type === 'session.history') {
         forgetProvisionalFinals(targetSid, Array.isArray(env.payload?.messages) ? env.payload.messages : []);
+        if (isRelayTarget) {
+          relayStore.reconcileHistory(targetSid, env.payload);
+          if (env.payload?.dshSessionId && roomSession) roomSession.dshSessionId = env.payload.dshSessionId;
+        }
       } else if (env.type === 'turn.done') {
         if (isRoomSession(roomSession)) {
           retireTraceTurn(targetSid, env.turnId);
@@ -14575,6 +14515,16 @@
     }
 
     if (env.type === 'session.history') {
+      if (isRelayTarget) {
+        const previous = computeMessagesRenderSignature(state.messages);
+        const needRender = state.loadingSession || state.syncingSessionState;
+        setSessionLoading(false); setSessionSyncing(false);
+        state.messages = relayStore.reconcileHistory(targetSid, env.payload);
+        if (env.payload?.dshSessionId && roomSession) roomSession.dshSessionId = env.payload.dshSessionId;
+        if (!state.messagePaging.viewingOlder) state.messagePaging.nativeHistoryRevision = env.payload?.historyRevision || '';
+        if (previous !== computeMessagesRenderSignature(state.messages) || needRender) renderMessages();
+        return;
+      }
       const synced = reconcileNativeHistory((env.payload && Array.isArray(env.payload.messages))
         ? env.payload.messages.map((message) => cleanNativeUserMessage(message)).filter(Boolean) : [], directHistory);
       const previous = computeMessagesRenderSignature(state.messages);
@@ -14919,12 +14869,13 @@
       if (state.pendingQuestion?.turnId === env.turnId) state.pendingQuestion = null;
       if (targetSid && !state.pendingApproval && !state.pendingQuestion
         && (activeIsRoom || !state.sessionStreams.has(targetSid))) state.sessionAttention.delete(targetSid);
+      if (isRelayTarget && relayDoneResult) state.messages = relayDoneResult.messages;
       renderApproval();
       renderQuestion();
       renderStreamingControls();
       renderSessions();
       renderMessages();
-      if (state.activeSessionId) {
+      if (state.activeSessionId && !isRelayTarget) {
         loadMessages(state.activeSessionId, { isPoll: true })
           .catch(() => {})
           .finally(() => refreshQueue(state.activeSessionId));
@@ -15129,7 +15080,9 @@
       state.loadMessagesSeq += 1;
       hideMentionPopover();
       clearPendingReplyTo();
-      state.messages = getProvisionalFinals(sessionId);
+      state.messages = relayStore.hasMessages(sessionId)
+        ? relayStore.getMessages(sessionId)
+        : getProvisionalFinals(sessionId);
       state.messagePaging = { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false };
       state.deferredRenderMessages = false;
       if (state.liveStreamRenderTimer) {
@@ -15171,7 +15124,7 @@
     renderBackToSourceButton(known || null);
     syncPeerControls(known || null);
     if (els.shareSessionBtn) {
-      els.shareSessionBtn.classList.toggle('hidden', !sessionId);
+      els.shareSessionBtn.classList.toggle('hidden', !sessionId || !getActiveCapabilities(null, known).allowShare);
     }
     if (expandTree && changed && sessionId) {
       const loc = findActiveSessionLocation();
@@ -15599,7 +15552,15 @@
     }
     const active = data.session || state.sessions.find((session) => session.sessionId === sessionId);
     forgetProvisionalFinals(sessionId, incoming);
-    state.messages = mergeVisibleMessages(incoming, { latestPage: true, directHistory: active?.kind !== 'room' && !active?.isSuperMaster });
+    const isRelaySession = typeof getActiveCapabilities === 'function' ? getActiveCapabilities(typeof getHostInfo === 'function' ? getHostInfo(active?.hostId) : null, active).relayOnly : Boolean(active?.relayOnly);
+    if (isRelaySession && typeof relayStore !== 'undefined') {
+      if (active?.dshSessionId) relayStore.setExternalSessionId(sessionId, active.dshSessionId);
+      const relayMerged = relayStore.mergeCloudMessages(sessionId, incoming);
+      const inflightOpt = state.messages.filter((m) => m._optimistic && !relayMerged.some((r) => isSameMessage(r, m)));
+      state.messages = inflightOpt.length ? [...relayMerged, ...inflightOpt] : relayMerged;
+    } else {
+      state.messages = mergeVisibleMessages(incoming, { latestPage: true, directHistory: active?.kind !== 'room' && !active?.isSuperMaster });
+    }
     boundMessageWindow();
     if (data.session) {
       if (state.member?.role === 'owner' && data.session.githubAuthStatuses?.length) getGithubAuth().restoreSession(data.session);
@@ -15645,6 +15606,9 @@
         }
         if (data.session.leadHostId !== undefined) existing.leadHostId = data.session.leadHostId;
         if (data.session.autoSummarizeAll !== undefined) existing.autoSummarizeAll = data.session.autoSummarizeAll;
+        if (typeof data.session.relayOnly === 'boolean') existing.relayOnly = data.session.relayOnly;
+        if (data.session.adapterLabel) existing.adapterLabel = data.session.adapterLabel;
+        if (data.session.dshSessionId && !existing.dshSessionId) existing.dshSessionId = data.session.dshSessionId;
         existing.activeBatch = data.session.activeBatch || null;
         existing.chainPhase = data.session.chainPhase || '';
         if (data.session.turnRoots) existing.turnRoots = data.session.turnRoots;
@@ -15663,6 +15627,7 @@
         renderHosts();
       } else {
         renderCopilotQuota();
+        syncComposerActionButtons();
       }
     }
     if (state.messages.length > 0 || !data.syncRequested) {
@@ -15889,6 +15854,7 @@
     const presign = await api('/api/attachments/presign', {
       method: 'POST',
       body: JSON.stringify({
+        ...(state.activeSessionId ? { sessionId: state.activeSessionId } : {}),
         filename: file.name,
         mime: file.type || '',
         size: file.size,
@@ -15929,6 +15895,7 @@
     return api('/api/attachments', {
       method: 'POST',
       body: JSON.stringify({
+        ...(state.activeSessionId ? { sessionId: state.activeSessionId } : {}),
         filename: file.name,
         mime: file.type || 'application/octet-stream',
         relativePath,
@@ -15938,6 +15905,10 @@
   }
 
   async function handleSelectedFiles(rawFiles, { isFolder = false } = {}) {
+    if (typeof getActiveCapabilities === 'function' && !getActiveCapabilities().allowCloudUpload) {
+      showMsgActionToast(window.CloudAgentUi.RELAY_ATTACH_TITLE);
+      return;
+    }
     const filtered = isFolder
       ? rawFiles.filter((f) => f && f.size > 0 && !shouldSkipFolderFile(f))
       : rawFiles.filter((f) => f && f.size > 0);
@@ -16396,6 +16367,12 @@
     ).map((el) => el.value);
     const allowedMembers = ['owner', ...checkedMembers];
 
+    const adp = window.CloudAgentUi.readAdminAdapterPayload(els);
+    if (adp.error) {
+      els.adminError.textContent = adp.error;
+      els.adminError.classList.remove('hidden');
+      return;
+    }
     els.agentCreateBtn.disabled = true;
     try {
       const res = await api('/api/agents/manage', {
@@ -16403,12 +16380,14 @@
         body: JSON.stringify({
           displayName,
           agentId: els.agentIdInput.value.trim(),
-          adapterType: els.agentTypeSelect.value,
+          ...adp,
           allowedMembers,
         }),
       });
       els.agentNameInput.value = '';
       els.agentIdInput.value = '';
+      if (els.agentCustomTypeInput) els.agentCustomTypeInput.value = '';
+      if (els.agentLabelInput) els.agentLabelInput.value = '';
       showAgentTokenBox(`已创建「${res.agent.displayName}」（直接复制发给新机器 Agent）`, res.setupCommand, res.agentPrompt);
       await Promise.all([loadAdminAgents(), loadHosts()]);
     } catch (err) {
@@ -16785,7 +16764,7 @@
       const hostId = getDraftParticipantHostId(pid);
       const host = getHostInfo(hostId);
       const rawModels = (host && Array.isArray(host.models))
-        ? host.models.map((m) => String(m || '').trim()).filter(Boolean)
+        ? host.models.map((m) => (typeof m === 'string' ? m.trim() : String((m && (m.id || m.name)) || '').trim())).filter(Boolean)
         : [];
       if (rawModels.length === 0) continue;
       const concreteModels = rawModels.filter((m) => m.toLowerCase() !== 'auto');
@@ -18029,7 +18008,7 @@
       name.textContent = h.displayName || h.hostId;
       const adp = document.createElement('span');
       adp.className = 'wo-pill';
-      adp.textContent = String(h.adapterType || 'dsh').toUpperCase();
+      adp.textContent = window.CloudAgentUi.formatAdapterLabel(h);
       top.appendChild(dot);
       top.appendChild(name);
       top.appendChild(adp);
@@ -18116,7 +18095,7 @@
       modelSelect.setAttribute('aria-label', `${h.displayName || h.hostId} 执行模型`);
 
       const availableModels = Array.isArray(h.models)
-        ? h.models.map((m) => String(m || '').trim()).filter(Boolean)
+        ? h.models.map((m) => (typeof m === 'string' ? m.trim() : String((m && (m.id || m.name)) || '').trim())).filter(Boolean)
         : [];
       const fallbackDefaultModel = h.defaultModel || availableModels[0] || '';
       const defaultOpt = document.createElement('option');
@@ -18375,11 +18354,14 @@
       const turnReasoningOverride = !retrySteerBody && (!activeForTurn?.isSuperMaster || deliveryMode === 'normal')
         ? getComposerReasoningOverride(activeForTurn) : null;
       const effectiveExecMode = executionModeOverride || state.executionMode || state.defaultExecutionMode || 'autopilot';
+      const turnCaps = typeof getActiveCapabilities === 'function' ? getActiveCapabilities(typeof getHostInfo === 'function' ? getHostInfo(activeForTurn?.hostId || state.selectedHostId) : null, activeForTurn) : { relayOnly: Boolean(activeForTurn?.relayOnly) };
+      const relayExtId = turnCaps.relayOnly && typeof relayStore !== 'undefined' ? relayStore.getExternalSessionId(targetSessionId, activeForTurn) : '';
       const body = retrySteerBody || {
         prompt,
         ...(pageContext ? { pageContext } : {}),
         attachments,
         ...(replyToMessageId ? { replyToMessageId } : {}),
+        ...(relayExtId ? { externalSessionId: relayExtId } : {}),
         model: composerModelOverride(activeForTurn) || undefined,
         executionMode: effectiveExecMode,
         deliveryMode,
@@ -18454,11 +18436,14 @@
       }
 
       const isTargetActive = state.activeSessionId === targetSessionId;
+      const persistedMsg = mergeAttachmentFields(
+        { ...data.message, _localSent: true, _localSentAt: Date.now() },
+        optimisticMsg,
+      );
+      if ((data.relayOnly || turnCaps.relayOnly) && typeof relayStore !== 'undefined') {
+        relayStore.recordUserMessage(targetSessionId, persistedMsg);
+      }
       if (isTargetActive) {
-        const persistedMsg = mergeAttachmentFields(
-          { ...data.message, _localSent: true, _localSentAt: Date.now() },
-          optimisticMsg,
-        );
         const optIdx = state.messages.findIndex((m) => m.messageId === optimisticId);
         if (optIdx >= 0) {
           const nativeIds = confirmedNativeMessageIds.get(state.messages[optIdx]);
@@ -18621,7 +18606,8 @@
   async function enqueueComposerDraft() {
     const sessionId = state.activeSessionId;
     const activeSession = getActiveSession();
-    if (!sessionId || queueingComposerDraft || isReadonlyWatchSession(activeSession)) return;
+    if (!sessionId || queueingComposerDraft || isReadonlyWatchSession(activeSession)
+      || (typeof getActiveCapabilities === 'function' && !getActiveCapabilities(null, activeSession).allowQueue)) return;
     const turnReasoningOverride = getComposerReasoningOverride(activeSession);
     if (activeSession?.isSuperMaster && turnReasoningOverride?.effort) {
       showMsgActionToast('旧版仅本轮推理不支持排队，请关闭覆写后加入队列。');
@@ -18689,8 +18675,13 @@
         state.pendingComposerSteer = null;
       }
     }
+    if (deliveryMode === 'steer' && !getActiveCapabilities(null, session).supportsSteer) return;
     if (!retrySteerBody && deliveryMode === 'normal' && state.activeSessionId && (state.streamingTurnId || state.sendingTurn
       || state.queuedTurns.some((item) => item.sessionId === state.activeSessionId))) {
+      if (!getActiveCapabilities(null, session).allowQueue) {
+        showMsgActionToast('Pure Relay Mode: 当前回复完成后再发送。');
+        return;
+      }
       await enqueueComposerDraft();
       return;
     }
@@ -19061,6 +19052,7 @@
     renderSuperMasterReasoningPicker();
   });
 
+  window.CloudAgentUi.bindAdminAdapterControls(els);
   startFrontendVersionChecks();
   bootstrap().catch((err) => showBootError(err && err.message));
 })();

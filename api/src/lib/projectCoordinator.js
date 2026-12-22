@@ -41,7 +41,7 @@ function noHost() {
 }
 
 function compatibleProjectModel(host, model) {
-  return model && Array.isArray(host?.models) && host.models.includes(model) ? model : '';
+  return model && Array.isArray(host?.models) && host.models.some((m) => (typeof m === 'string' ? m.trim() : String((m && (m.id || m.name)) || '').trim()) === model) ? model : '';
 }
 
 function projectLeadTurnBody(body, current, target, hostMap) {

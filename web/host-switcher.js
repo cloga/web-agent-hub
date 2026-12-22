@@ -40,9 +40,12 @@
     return sync;
   }
 
-  function adapterBadgeLabel(adapterType) {
+  function adapterBadgeLabel(adapterType, adapterLabel) {
+    const customLabel = typeof adapterLabel === 'string' ? adapterLabel.trim() : '';
+    if (customLabel) return customLabel;
     if (adapterType === 'dsh') return 'DSH';
     if (adapterType === 'copilot-cli') return 'Copilot CLI';
+    if (adapterType === 'other') return 'Other';
     return adapterType ? String(adapterType) : '';
   }
 
@@ -204,8 +207,9 @@
         metaEl.className = 'host-switcher-item-meta';
         const metaParts = [];
         if (host.machine) metaParts.push(String(host.machine));
-        const adapter = adapterBadgeLabel(host.adapterType);
+        const adapter = adapterBadgeLabel(host.adapterType, host.adapterLabel);
         if (adapter) metaParts.push(adapter);
+        if (host.relayOnly || host.capabilities?.relayOnly) metaParts.push('Relay');
         if (host.online) {
           const activity = typeof hostActivityLabel === 'function' ? hostActivityLabel(host) : '';
           metaParts.push(activity || (en ? 'Online' : '在线'));

@@ -26,12 +26,9 @@ const {
   sliceUtf8Page,
   utf8ByteLength,
 } = require('./groupChat');
-const {
-  boundHandoverText, isPrimaryPhase, canReadPrimaryPhase, listAccessibleSuperMasterPhases, resolvePreviousPhase,
-} = require('./superMasterHandover');
-const {
-  authorizeProjectCoordinatorTool, isProjectCoordinator, isReadableProjectPhase, PROJECT_COORDINATOR_SCOPE_DENIED,
-} = require('./projects');
+const { boundHandoverText, isPrimaryPhase, canReadPrimaryPhase, listAccessibleSuperMasterPhases, resolvePreviousPhase } = require('./superMasterHandover');
+const { authorizeProjectCoordinatorTool, isProjectCoordinator, isReadableProjectPhase, PROJECT_COORDINATOR_SCOPE_DENIED } = require('./projects');
+const { isAnyRelayOnly, isRelayOnlyTarget, RELAY_ONLY_NO_CLOUD_STORAGE_ERROR } = require('./cloudAgentSanitizers');
 
 const PEER_MESSAGE_MAX_CHARS = 16000;
 const PEER_RATE_LIMIT_WINDOW_MS = 60 * 1000;
@@ -522,6 +519,7 @@ function createRoomCollaborationHandlers({
       return { status: 403, jsonBody: { ok: false, error: 'Forbidden: source session member is not authorized.' } };
     }
     const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
+    if (isAnyRelayOnly([fromSession, targetSession], hostMap, nodeMap)) return RELAY_ONLY_NO_CLOUD_STORAGE_ERROR;
     const targetNode = nodeMap.get(targetSession.hostId) || null;
     if (!canMemberAccessSession(member, targetSession, targetNode, nodeMap)) {
       return { status: 403, jsonBody: { ok: false, error: 'Forbidden: 无权访问目标会话或工作区。' } };
@@ -930,6 +928,7 @@ function createRoomCollaborationHandlers({
     if (!auth.authorized) {
       return { status: auth.status, jsonBody: { error: auth.error, code: auth.code } };
     }
+    if (await isRelayOnlyTarget(store, session)) return RELAY_ONLY_NO_CLOUD_STORAGE_ERROR;
 
     let body = {};
     try {

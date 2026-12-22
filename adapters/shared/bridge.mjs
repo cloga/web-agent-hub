@@ -41,6 +41,7 @@ import { isBackgroundProjectLead, superMasterMethods } from './bridge/super-mast
 import { buildReadMemoryTool } from './bridge/hub-memory.mjs';
 import { buildReplyProvenanceTelemetry, DEFERRED_DRAINING_STEER_GRACE_MS, nativeContextReceiptFields, transportMethods } from './bridge/transport.mjs';
 import { workspaceMethods } from './bridge/workspace.mjs';
+import { relayMethods } from './bridge/relay.mjs';
 
 function mainWorkOrderReceiptFields(binding, turnId) {
   return binding.workOrderId && !binding.workOrderAppendId
@@ -186,6 +187,11 @@ export class WebAgentHubBridge {
     hostToken,
     displayName,
     adapterType = 'dsh',
+    adapterLabel = '',
+    workspaceMode = undefined,
+    relayOnly = false,
+    capabilities = null,
+    fetchFile = null,
     version = '0.2.125',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
@@ -250,6 +256,7 @@ export class WebAgentHubBridge {
     this.hostToken = String(hostToken || '');
     this.displayName = String(displayName || this.hostId);
     this.adapterType = String(adapterType || 'dsh');
+    this._initCloudAndRelayOptions({ workspaceMode, relayOnly, adapterLabel, capabilities, fetchFile });
     this.version = String(version || '0.2.3');
     this.machine = String(machine || os.hostname() || '').trim().slice(0, 64);
     this.startedAt = startedAt ? String(startedAt).trim().slice(0, 40) : new Date().toISOString();
@@ -284,8 +291,10 @@ export class WebAgentHubBridge {
     this.WebSocketImpl = WebSocketImpl;
     this.logger = logger;
     this.hostTelemetry = createHostTelemetry({
-      hubUrl: this.hubUrl, logger, workspaceBase: this.workspacesBaseRoot,
-      workspaces: Object.values(this.workspacesMap), managedRoot: this.managedReposRoot,
+      hubUrl: this.hubUrl, logger,
+      workspaceBase: this.workspaceMode === 'local' ? this.workspacesBaseRoot : '',
+      workspaces: this.workspaceMode === 'local' ? Object.values(this.workspacesMap) : [],
+      managedRoot: this.workspaceMode === 'local' ? this.managedReposRoot : '',
     });
     this.deltaIntervalMs = deltaIntervalMs;
     this.heartbeatIntervalMs = heartbeatIntervalMs;
@@ -1039,11 +1048,17 @@ export class WebAgentHubBridge {
   async _reportUnstartedTurn(env, message, metadata = {}) {
     const { sessionId, turnId, payload = {} } = env;
     const { participantId } = payload;
+    const isRelay = this._isRelayOnlyTurn(payload);
     const failure = { failurePhase: 'pre_start', zeroSideEffect: true };
     if (!mutesFollowupEvents(payload)) this.publishToSession(sessionId, 'turn.error', turnId, {
-      message, ...failure, ...metadata, ...(participantId ? { participantId } : {}),
+      message, ...failure, ...metadata, ...(isRelay ? { relayOnly: true } : {}), ...(participantId ? { participantId } : {}),
     });
-    if (payload.reportFailureToHub) {
+    if (isRelay) {
+      this._recordRelayMessage(sessionId, {
+        messageId: `relay_err_${turnId}`, turnId, role: 'system', status: 'failed',
+        content: `⚠️ ${String(message || '执行失败').slice(0, 400)}`, createdAt: new Date().toISOString(),
+      });
+    } else if (payload.reportFailureToHub) {
       await this._reportTurnFailure(sessionId, turnId, message, payload.model || '', participantId, {
         ...failure, deliveryBinding: turnDeliveryBinding(env),
       });
@@ -1163,6 +1178,7 @@ export class WebAgentHubBridge {
       } catch {}
       if (entry.sessionId) {
         const sid = entry.sessionId;
+        const isRelay = Boolean(this.relayOnly || entry.activityState?.relayOnly);
         const partialText = typeof entry.getPartialText === 'function' ? entry.getPartialText() : '';
         const externalSessionId = typeof entry.getExternalSessionId === 'function' ? entry.getExternalSessionId() : '';
         const durationMs = Math.max(0, now - (entry.startedAt || now));
@@ -1172,19 +1188,29 @@ export class WebAgentHubBridge {
             ...(tooling ? { code: 'TURN_TOOL_STALL_TIMEOUT' } : {}),
             timedOut: true,
             durationMs,
+            ...(isRelay ? { relayOnly: true } : {}),
             ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
             ...(externalSessionId ? { externalSessionId } : {}),
             ...(entry.participantId ? { participantId: entry.participantId } : {}),
           });
         } catch {}
-        this._reportTurnFailure(sid, turnId, msg, entry.requestedModel || '', entry.participantId || '', {
-          partialText,
-          externalSessionId,
-          timedOut: true,
-          durationMs,
-          steeredTurnIds,
-          deliveryBinding: entry.deliveryBinding,
-        }).catch(() => {});
+        if (isRelay) {
+          this._recordRelayMessage(sid, {
+            messageId: `relay_err_${turnId}`, turnId, role: 'system', status: 'failed', timedOut: true, durationMs,
+            content: partialText ? `${String(partialText).slice(-1400)}\n\n---\n⚠️ ${msg}` : `⚠️ ${msg}`,
+            ...(externalSessionId ? { externalSessionId } : {}),
+            createdAt: new Date().toISOString(),
+          });
+        } else {
+          this._reportTurnFailure(sid, turnId, msg, entry.requestedModel || '', entry.participantId || '', {
+            partialText,
+            externalSessionId,
+            timedOut: true,
+            durationMs,
+            steeredTurnIds,
+            deliveryBinding: entry.deliveryBinding,
+          }).catch(() => {});
+        }
         const finalizeReapedSession = () => {
           this._reapingSessionLocks.delete(queueKey);
           if (this.stopped) return;
@@ -1254,11 +1280,13 @@ export class WebAgentHubBridge {
         this.publishToSession(sessionId, 'turn.error', state.turnId, {
           message: reason,
           interruption,
+          ...(this.relayOnly || state.relayOnly ? { relayOnly: true } : {}),
           ...(participantId ? { participantId } : {}),
         });
       } catch (error) {
         this.logger.warn('[web-agent-hub] failed to publish interrupted turn:', error.message);
       }
+      if (this.relayOnly || state.relayOnly) return;
       await this._persistMessageWithRetry(sessionId, {
         ...(state.restartReplayEligible ? {
           messageId: `m_restart_${crypto.createHash('sha256').update(state.turnId).digest('hex').slice(0, 40)}`,
@@ -2833,6 +2861,7 @@ export class WebAgentHubBridge {
     failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry, authRequired = null, nativeCompaction,
     deliveryBinding = { sessionId, turnId },
   } = {}) {
+    if (this.relayOnly) return;
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
     const progress = String(partialText || '').trim();
     const warning = [`⚠️ ${safeMsg}${progress ? '（已保留失败前最后进展，可断点续跑）' : ''}`, handoffStatus]
@@ -3011,17 +3040,19 @@ export class WebAgentHubBridge {
     const directChat = !isSuperMasterTurn && !watchBatchReport && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId;
     const ordinaryDirectChat = directChat && !isProjectLeadTurn && !payload.workOrderRoomId;
     const copilotDirectChat = directChat && this.adapterType === 'copilot-cli';
+    const isRelayOnly = this._isRelayOnlyTurn(payload);
+    activeState.relayOnly = isRelayOnly;
     const preflightInput = { executionMode, taskType: String(payload.taskType || '').trim().toLowerCase(), workOrderId: payload.workOrderId };
-    const requiresPreflight = needsTurnPreflight(preflightInput);
+    const requiresPreflight = this.workspaceMode === 'local' && needsTurnPreflight(preflightInput);
     const reportPreflightFailure = async (reason) => {
       const code = 'INFRA_PREFLIGHT_FAILED';
       const message = `[WORK_ORDER_BLOCKED] [${code}] ${reason}: host preflight failed before starting the runner.`;
       const turnTelemetry = interactiveTelemetry(Date.now() - activeState.startedAt);
       const failure = { failurePhase: 'pre_start', zeroSideEffect: true, ...(turnTelemetry ? { turnTelemetry } : {}) };
       this.publishToSession(sessionId, 'turn.error', turnId, {
-        message, code, reason, ...failure, ...(participantId ? { participantId } : {}),
+        message, code, reason, ...failure, ...(isRelayOnly ? { relayOnly: true } : {}), ...(participantId ? { participantId } : {}),
       });
-      if (payload.reportFailureToHub) {
+      if (payload.reportFailureToHub && !isRelayOnly) {
         await this._reportTurnFailure(sessionId, turnId, message, payload.model || '', participantId, {
           ...failure, deliveryBinding,
         });
@@ -3029,7 +3060,9 @@ export class WebAgentHubBridge {
     };
     let workspaceDir;
     try {
-      if (payload.workspacePath && typeof payload.workspacePath === 'string') {
+      if (this.workspaceMode !== 'local') {
+        workspaceDir = typeof payload.workspacePath === 'string' ? payload.workspacePath.trim() : '';
+      } else if (payload.workspacePath && typeof payload.workspacePath === 'string') {
         const collectAllowedPaths = async (forceFresh = false) => {
           const paths = [];
           if (member.role !== 'owner') {
@@ -3080,9 +3113,10 @@ export class WebAgentHubBridge {
       const msg = err && err.message ? err.message : '工作目录校验失败';
       this.publishToSession(sessionId, 'turn.error', turnId, {
         message: msg,
+        ...(isRelayOnly ? { relayOnly: true } : {}),
         ...(participantId ? { participantId } : {}),
       });
-      if (payload.reportFailureToHub) {
+      if (payload.reportFailureToHub && !isRelayOnly) {
         await this._reportTurnFailure(sessionId, turnId, msg, payload.model || '', participantId, {
           turnTelemetry: interactiveTelemetry(Date.now() - activeState.startedAt),
           deliveryBinding,
@@ -3126,7 +3160,7 @@ export class WebAgentHubBridge {
       { intervalMs: this.deltaIntervalMs },
     );
 
-    let dshSessionId = !watchBatchReport && payload.dshSessionId ? String(payload.dshSessionId) : '';
+    let dshSessionId = !watchBatchReport ? this._getRelayExternalSessionId(sessionId, payload) : '';
     const cancelTurn = activeState.cancel;
     const startedAt = activeState.startedAt;
     activeState.workspaceDir = workspaceDir;
@@ -3221,12 +3255,14 @@ export class WebAgentHubBridge {
     };
     try {
       const rawAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
-      if (rawAttachments.length > 0) {
+      if (rawAttachments.length > 0 && this.workspaceMode === 'local' && !isRelayOnly) {
         emitTool(`宿主机已收到，正在下载 ${rawAttachments.length} 个附件…`);
       } else if (!ordinaryDirectChat) {
         emitTool('宿主机已收到，正在准备执行…');
       }
-      const downloaded = await this._materializeAttachments(rawAttachments, workspaceDir, turnId);
+      const downloaded = (this.workspaceMode !== 'local' || isRelayOnly)
+        ? []
+        : await this._materializeAttachments(rawAttachments, workspaceDir, turnId);
       touchActivity();
       const timelineHydration = await this._hydrateGroupTimeline({
         sessionId,
@@ -3338,7 +3374,7 @@ export class WebAgentHubBridge {
       const deliveryLifecycleTracker = createDeliveryLifecycleTracker({
         binding: deliveryBinding,
         onPersistWait: async (waitPayload) => {
-          if (activeTurnEntry.reaped) return;
+          if (activeTurnEntry.reaped || isRelayOnly) return;
           await this._persistMessageWithRetry(sessionId, {
             turnId,
             role: 'assistant',
@@ -3357,12 +3393,15 @@ export class WebAgentHubBridge {
       const prepareMs = Math.max(0, runnerStartedAt - (activeState.startedAt || startedAt));
       abortController.signal.throwIfAborted();
       activeState.runnerEntered = true;
+      this._recordRelayUserPrompt(sessionId, turnId, payload);
       const result = await this.runner.runTurn({
         sessionId: runnerSessionId,
         hubSessionId: sessionId,
         ...(participantId ? { participantId } : {}),
         turnId,
         externalSessionId: dshSessionId,
+        ...this._extractTurnOptions(payload),
+        ...(isRelayOnly ? { relayOnly: true } : {}),
         deliveryBinding,
         onDeliveryLifecycle: (ev) => deliveryLifecycleTracker.observe(ev),
         restartReplayEligible: activeState.restartReplayEligible,
@@ -3460,7 +3499,7 @@ export class WebAgentHubBridge {
         onTool: emitTool,
         runawayGuard,
         onSubagentEvent: (event) => runawayGuard.observeSubagentEvent(event),
-        ...(copilotDirectChat && !activeState.suppressStreamPublish && executionMode !== 'no_tools' ? {
+        ...((copilotDirectChat || (this.capabilities?.supportsQuestions === true && !payload.isRoom && !payload.isSuperMaster)) && !activeState.suppressStreamPublish && executionMode !== 'no_tools' ? {
           onQuestion: (request) => this._requestCopilotQuestion(request, {
             sessionId, participantId, turnId, signal: abortController.signal,
           }),
@@ -3505,16 +3544,17 @@ export class WebAgentHubBridge {
         runnerText || (interactiveWrap?.requested ? '未取得可确认的调查结论。' : '(已完成)'),
         interactiveWrap?.handoffStatus,
       ].filter(Boolean).join('\n\n');
-      const explicitAttachments = Array.isArray(result && result.attachments) ? result.attachments : [];
+      const explicitAttachments = isRelayOnly ? [] : (Array.isArray(result && result.attachments) ? result.attachments : []);
       // Ordinary 1:1 direct chat skips recursive workspace deliverable scans to match native CLI
       // latency; explicit result.attachments and Markdown file links are still extracted below.
-      const shouldScanWorkspaceDeliverables = !ordinaryDirectChat
+      const allowLocalDeliverables = this.workspaceMode === 'local' && !isRelayOnly;
+      const shouldScanWorkspaceDeliverables = allowLocalDeliverables && !ordinaryDirectChat
         && (mayProduceFiles || [...observedToolIds.values()].includes(false));
       // Tool progress can arrive after a fast write; use the runner start time, not the event time.
       const newlyGenerated = shouldScanWorkspaceDeliverables
         ? collectNewDeliverables(workspaceDir, null, { changedSince: runnerStartedAt })
         : [];
-      const referencedFiles = extractReferencedDeliverables(finalText, workspaceDir);
+      const referencedFiles = allowLocalDeliverables ? extractReferencedDeliverables(finalText, workspaceDir) : [];
       const seenPaths = new Set(newlyGenerated.map((f) => f.localPath));
       const generatedFiles = [...newlyGenerated];
       for (const refFile of referencedFiles) {
@@ -3524,7 +3564,7 @@ export class WebAgentHubBridge {
         }
       }
       let uploadedDeliverables = [];
-      if (generatedFiles.length > 0 && member && member.memberId) {
+      if (allowLocalDeliverables && generatedFiles.length > 0 && member && member.memberId) {
         emitTool(`正在回传 ${generatedFiles.length} 个生成的文件到网页…`);
         uploadedDeliverables = await uploadDeliverables({
           files: generatedFiles,
@@ -3599,56 +3639,14 @@ export class WebAgentHubBridge {
       }
       const deliveryFields = deliveryLifecycleTracker.buildTerminalDeliveryFields();
       const waiting = deliveryFields.deliveryState === 'in_flight';
-      const persistStartedAt = Date.now();
-      const persisted = await this._persistMessageWithRetry(sessionId, {
-        ...(!waiting ? mainWorkOrderReceiptFields(deliveryBinding, turnId) : {}),
-        turnId,
-        role: 'assistant',
-        ...(!waiting
-          ? { status: deliveryFields.deliveryState === 'has_result' ? 'completed' : 'failed' } : {}),
-        content: completionText,
-        ...(deliveryEvidence && deliveryFields.deliveryState === 'has_result' && !/\[WORK_ORDER_BLOCKED\]/i.test(completionText)
-          ? { deliveryEvidence } : {}),
-        attachments: outputAttachments,
-        durationMs,
-        ...(recordedTriageDecision ? { triageDecision: recordedTriageDecision } : {}),
-        ...(toolTrace.traceIncomplete ? {} : { toolCallCount: toolTrace.totalCount }),
-        // Snapshot rows contain only bounded display metadata, never tool inputs or outputs.
-        ...(directToolOnly ? { toolEvents: activeState.trace.snapshot().tools } : {}),
-        turnTelemetry,
-        ...(confirmedReadMessageIds.length > 0 ? { readMessageIds: confirmedReadMessageIds } : {}),
-        ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
-        ...(participantId ? { participantId } : {}),
-        ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
-        ...nativeContextReceiptFields(nativeContextEligible, result),
-        ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
-        ...(requestedModel ? { requestedModel } : {}),
-        modelConfirmed,
-        ...deliveryFields,
-      }, waiting ? waitPersistOptions : { maxAttempts: 5, baseDelayMs: 1000 });
-      const persistMs = Math.max(0, Date.now() - persistStartedAt);
-      const doneTurnTelemetry = { ...turnTelemetry, persistMs };
-      turnTrace.finish({ status: waiting ? 'in_flight' : 'completed', durationMs, persistMs, outputLength: completionText.length, effectiveModel: confirmedModel, modelConfirmed, effortFallback: turnTelemetry.effortFallback, agentModeFallback: turnTelemetry.agentModeFallback, toolCalls: turnTelemetry.toolCalls, toolFailures });
-
-      if (waiting) {
-        this.publishToSession(sessionId, 'turn.state', turnId, { active: false, deliveryState: 'in_flight' });
-        return;
-      }
-      this.publishToSession(sessionId, 'turn.done', turnId, {
-        length: completionText.length,
-        attachments: outputAttachments,
-        durationMs,
-        ...toolTrace,
-        turnTelemetry: doneTurnTelemetry,
-        ...(this.adapterType === 'copilot-cli' && (directChat || isSuperMasterMain(payload)) && !watchBatchReport && result?.copilotUsage
-          ? { copilotUsage: result.copilotUsage } : {}),
-        ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
-        ...(participantId ? { participantId } : {}),
-        ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
-        ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
-        ...(requestedModel ? { requestedModel } : {}),
-        modelConfirmed,
-        ...await this._readPersistedReplyProvenance(persisted, turnId, payload.isRoom),
+      await this._completeTurnOutput({
+        sessionId, turnId, payload, result, completionText, outputAttachments, durationMs, toolTrace,
+        turnTelemetry, steeredTurnIds, participantId, effectiveExternalSessionId, confirmedModel,
+        requestedModel, modelConfirmed, directToolOnly, activeState, deliveryBinding, deliveryEvidence,
+        deliveryFields, waiting, waitPersistOptions, recordedTriageDecision, confirmedReadMessageIds,
+        nativeContextEligible, directChat, watchBatchReport,
+        isSuperMasterMainTurn: isSuperMasterMain(payload),
+        mainWorkOrderReceiptFields, turnTrace,
       });
     } catch (err) {
       activeState.closing = true;
@@ -3690,6 +3688,7 @@ export class WebAgentHubBridge {
       this.publishToSession(sessionId, 'turn.error', turnId, {
         message: msg,
         ...failure,
+        ...(isRelayOnly ? { relayOnly: true } : {}),
         ...(runawayBreach ? { runawayAlert: runawayBreach } : {}),
         ...(authRequired ? { authRequired } : {}),
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
@@ -3697,7 +3696,7 @@ export class WebAgentHubBridge {
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
         ...(participantId ? { participantId } : {}),
       });
-      if (payload.reportFailureToHub) {
+      if (payload.reportFailureToHub && !isRelayOnly) {
         await this._reportTurnFailure(sessionId, turnId, msg, payload.model || '', participantId, {
           partialText,
           externalSessionId: effectiveExternalSessionId,
@@ -3989,7 +3988,7 @@ export class WebAgentHubBridge {
 
 // Domain methods share the bridge instance without importing it. Keep class-method
 // descriptors and the existing receiver (including adapter and test overrides).
-for (const methods of [transportMethods, superMasterMethods, workspaceMethods]) {
+for (const methods of [transportMethods, superMasterMethods, workspaceMethods, relayMethods]) {
   for (const [name, value] of Object.entries(methods)) {
     Object.defineProperty(WebAgentHubBridge.prototype, name, { value, writable: true, configurable: true });
   }

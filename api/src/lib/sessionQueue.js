@@ -478,7 +478,7 @@ function createQueueService({
         }
         queue.push({
           id: newId, sessionId, prompt: body.prompt, attachments,
-          replyTo: sanitizeQueuedReplyTo(body.replyTo), model: String(body.model || '').slice(0, 100),
+          replyTo: sanitizeQueuedReplyTo(body.replyTo), model: String(body.model || '').slice(0, 100), ...require('./cloudAgentSanitizers').sanitizeTurnOptions(body),
           ...(pageContext ? { pageContext } : {}),
           ...(body.executionMode ? { executionMode: body.executionMode } : {}), ...(body.fleetMode === true ? { fleetMode: true } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),

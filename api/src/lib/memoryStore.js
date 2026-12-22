@@ -1,7 +1,6 @@
 'use strict';
 
 const { sanitizeAgentLabels } = require('./agentOperations');
-
 const { closedHumanBoundaryPatch } = require('./humanBoundaryGate');
 const crypto = require('node:crypto');
 const { PROJECT_COORDINATOR_ROLE, sanitizeId } = require('./protocol');
@@ -30,6 +29,7 @@ const {
   rolloverSuperMasterSession, buildStoredHandover, INTERNAL_SUPER_MASTER_ROLES,
   watchBatchProperties, planRoomBatchSweepClaim, currentExecutor, sweepMemoryPage, observeCommittedOperations,
 } = require('./storeShared');
+const { sanitizeAdapterType, messageRichFields, sessionCloudFields, agentNodeCloudFields, hostUpsertCloudFields, assertSessionAllowsCloudMessage } = require('./cloudAgentSanitizers');
 
 class MemoryStore {
   #messageToolTelemetry = new WeakMap();
@@ -211,7 +211,7 @@ class MemoryStore {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
     const existing = this.hosts.get(host.hostId) || {};
-    const adapterType = host.adapterType || existing.adapterType;
+    const { adapterType, memoryPatch } = hostUpsertCloudFields(host, existing);
     const auth = adapterType === 'copilot-cli' ? nextCopilotAuth(existing, host.copilotAuthStatus, authObservedAtMs) : null;
     if (authOnly) {
       if (!auth || !existing.hostId) return null;
@@ -222,8 +222,7 @@ class MemoryStore {
     const askRuntimeFenceAt = nextAskRuntimeFence(host, existing, nowMs);
     if (askRuntimeFenceAt === null) return null;
     const { cordoned, cordonedAt, cordonedReason, ...merged } = {
-      ...existing,
-      ...host,
+      ...existing, ...host, ...memoryPatch,
       copilotAuthStatus: adapterType === 'copilot-cli' ? existing.copilotAuthStatus : undefined,
       copilotAuthObservedAt: adapterType === 'copilot-cli' ? existing.copilotAuthObservedAt : undefined,
       copilotAuthFailedAt: adapterType === 'copilot-cli' ? existing.copilotAuthFailedAt : undefined,
@@ -432,7 +431,7 @@ class MemoryStore {
     memberId,
     hostId,
     title,
-    agentType = 'dsh',
+    agentType = 'dsh', adapterLabel = '', relayOnly = false,
     kind = 'direct',
     participants = null,
     participantConfigs = null,
@@ -493,7 +492,7 @@ class MemoryStore {
       sessionId: id,
       memberId,
       hostId,
-      agentType,
+      agentType, ...sessionCloudFields({ adapterLabel, relayOnly, isRoom, isSuperMaster: superMaster }),
       kind: isRoom ? 'room' : 'direct',
       ...(superMaster ? {
         isSuperMaster: true,
@@ -1086,6 +1085,8 @@ class MemoryStore {
   }
 
   async appendMessage(sessionId, message, { insertOnly = false } = {}) {
+    const existingSession = this.sessions.get(sessionId);
+    assertSessionAllowsCloudMessage(existingSession);
     const list = this.messages.get(sessionId) || [];
     const messageId = sanitizeId(message.messageId) || `m_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const existingIdx = list.findIndex((m) => m.messageId === messageId);
@@ -1096,7 +1097,6 @@ class MemoryStore {
     const explicitSeq = !insertOnly && Number.isSafeInteger(Number(message.seq)) && Number(message.seq) > 0
       ? Number(message.seq) : 0;
     const maxListSeq = list.reduce((mx, m) => Math.max(mx, Number.isInteger(m && m.seq) ? m.seq : 0), 0);
-    const existingSession = this.sessions.get(sessionId);
     const sessionSeq = Number.isInteger(existingSession && existingSession.messageSeq) ? existingSession.messageSeq : 0;
     const seq = existingSeq || explicitSeq || (Math.max(maxListSeq, sessionSeq, list.length) + 1);
     const replyToMeta = normalizeReplyToMeta(message.replyToMeta);
@@ -1110,13 +1110,13 @@ class MemoryStore {
       content: String(message.content || ''),
       ...messageExecutionMeta(message),
       attachments: Array.isArray(message.attachments) ? message.attachments : [],
-      ...(Array.isArray(message.artifacts) && message.artifacts.length > 0 ? { artifacts: message.artifacts } : {}),
+      ...(Array.isArray(message.artifacts) && message.artifacts.length > 0 ? { artifacts: message.artifacts } : {}), ...messageRichFields(message),
       toolEvents: Array.isArray(message.toolEvents) ? message.toolEvents : [],
       ...(message.senderType ? { senderType: String(message.senderType).slice(0, 20) } : {}),
       ...(message.senderId ? { senderId: sanitizeId(message.senderId) } : {}),
       ...(message.senderHostId ? { senderHostId: sanitizeId(message.senderHostId) } : {}),
       ...(message.senderName ? { senderName: String(message.senderName).slice(0, 60) } : {}),
-      ...(message.senderAdapterType ? { senderAdapterType: String(message.senderAdapterType).slice(0, 24) } : {}),
+      ...(message.senderAdapterType ? { senderAdapterType: sanitizeAdapterType(message.senderAdapterType, String(message.senderAdapterType).slice(0, 32)) } : {}),
       ...(message.externalSessionId ? { externalSessionId: String(message.externalSessionId).trim().slice(0, 100) } : {}),
       ...(Number.isFinite(Number(message.hopDepth)) ? { hopDepth: Math.max(0, Math.floor(Number(message.hopDepth))) } : {}),
       ...(message.replyToTurnId ? { replyToTurnId: String(message.replyToTurnId).slice(0, 80) } : {}),
@@ -1223,17 +1223,10 @@ class MemoryStore {
     return messagePage(list.slice(start, end), list.length, start > 0);
   }
 
-  async saveRoomArtifact(sessionId, {
-    artifactId = '',
-    kind = 'report',
-    filename = 'artifact.txt',
-    mime = 'text/plain; charset=utf-8',
-    content = '',
-    buffer = null,
-    createdBy = '',
-  } = {}) {
+  async saveRoomArtifact(sessionId, { artifactId = '', kind = 'report', filename = 'artifact.txt', mime = 'text/plain; charset=utf-8', content = '', buffer = null, createdBy = '' } = {}) {
     const safeSid = sanitizeId(sessionId);
     if (!safeSid) throw new Error('Invalid sessionId for artifact.');
+    assertSessionAllowsCloudMessage(this.sessions.get(safeSid));
     const buf = Buffer.isBuffer(buffer) ? Buffer.from(buffer) : Buffer.from(String(content || ''), 'utf8');
     if (buf.length > MAX_ATTACHMENT_BYTES) {
       throw new Error(`Artifact exceeds ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB limit.`);
@@ -1383,7 +1376,7 @@ class MemoryStore {
       codeHash: String(codeHash || ''),
       agentId: sanitizeId(agentId),
       displayName: String(displayName || '').trim().slice(0, 60),
-      adapterType: ['dsh', 'copilot-cli', 'other'].includes(adapterType) ? adapterType : 'copilot-cli',
+      adapterType: sanitizeAdapterType(adapterType, 'copilot-cli'),
       allowedMembers: Array.isArray(allowedMembers) && allowedMembers.length > 0
         ? allowedMembers.map((m) => (m === '*' ? '*' : sanitizeId(m))).filter(Boolean)
         : ['owner'],
@@ -1525,7 +1518,7 @@ class MemoryStore {
     return this.passkeys.delete(hashKey(credentialId));
   }
 
-  async saveAgentNode({ agentId, displayName, adapterType = 'dsh', tokenHash, allowedMembers = [], hiddenWorkspaces, enabled, roles, mutedDefects, defaultCopilotAccount }) {
+  async saveAgentNode({ agentId, displayName, adapterType = 'dsh', adapterLabel, capabilities, tokenHash, allowedMembers = [], hiddenWorkspaces, enabled, roles, mutedDefects, defaultCopilotAccount }) {
     const id = sanitizeId(agentId);
     if (!id) throw new Error('Invalid agentId.');
     const now = new Date().toISOString();
@@ -1538,7 +1531,7 @@ class MemoryStore {
       agentId: id,
       enabled: enabled === undefined ? !(prev && prev.enabled === false) : enabled === true,
       displayName: String(displayName || id).slice(0, 60),
-      adapterType: String(adapterType || 'dsh').slice(0, 30),
+      ...agentNodeCloudFields({ adapterType, adapterLabel, capabilities }, prev),
       tokenHash: tokenHash || (prev && prev.tokenHash) || '',
       allowedMembers: Array.isArray(allowedMembers)
         ? Array.from(new Set(allowedMembers.map((m) => (m === '*' ? '*' : sanitizeId(m))).filter(Boolean)))

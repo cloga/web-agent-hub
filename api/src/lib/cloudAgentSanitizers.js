@@ -1,0 +1,339 @@
+const HOST_WORKSPACE_MODES = new Set(['local', 'cloud', 'none']);
+const ADAPTER_TYPE_SLUG_RE = /^[a-z][a-z0-9-]{1,31}$/;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
+const HOST_CAPABILITY_BOOLEAN_FLAGS = [
+  'adoReadonlyPrReview',
+  'pendingTurnWakeup',
+  'hubMemoryRecall',
+  'unifiedPremerge',
+  'sdkAvailable',
+  'relayOnly',
+  'supportsFileFetch',
+  'supportsFiles',
+  'supportsAttachments',
+  'supportsModelSwitch',
+  'allowQueue',
+  'supportsRepoInit',
+  'supportsMcp',
+  'supportsSteer',
+  'supportsApprovals',
+  'supportsQuestions',
+  'supportsCitations',
+  'supportsExternalArtifacts',
+  'supportsNamedAgents',
+  'supportsContextFileUrls',
+];
+
+const RELAY_ONLY_NO_CLOUD_STORAGE_ERROR = Object.freeze({
+  status: 403,
+  jsonBody: Object.freeze({
+    error: 'Relay-only sessions do not persist messages to cloud storage.',
+    code: 'RELAY_ONLY_NO_CLOUD_STORAGE',
+  }),
+});
+
+const RELAY_ONLY_NO_CLOUD_QUEUE_ERROR = Object.freeze({
+  status: 400,
+  jsonBody: Object.freeze({
+    error: 'Cloud turn queuing is disabled in relay-only mode.',
+    code: 'RELAY_ONLY_NO_CLOUD_QUEUE',
+  }),
+});
+
+function cleanSingleLineText(raw, maxLen) {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(CONTROL_CHARS_RE, ' ').trim().slice(0, maxLen);
+}
+
+function sanitizeHttpUrl(raw, maxLen = 2048) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > maxLen || CONTROL_CHARS_RE.test(trimmed)) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (!parsed.hostname) return '';
+    return trimmed;
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeAdapterType(raw, fallback = 'other') {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (value === 'dsh' || value === 'copilot-cli' || value === 'other' || ADAPTER_TYPE_SLUG_RE.test(value)) {
+    return value;
+  }
+  return fallback;
+}
+
+function resolveAdapterTypeInput(body, fallback) {
+  if (!body || typeof body !== 'object') return fallback;
+  if (!Object.hasOwn(body, 'adapterType') || body.adapterType === '' || body.adapterType === undefined) {
+    return fallback;
+  }
+  return sanitizeAdapterType(body.adapterType, 'other');
+}
+
+function sanitizeAdapterLabel(raw) {
+  return cleanSingleLineText(raw, 48);
+}
+
+function sanitizeHostSubModes(raw) {
+  if (!Array.isArray(raw)) return undefined;
+  const out = [];
+  const seen = new Set();
+  for (const item of raw.slice(0, 100)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const id = cleanSingleLineText(item.id, 64);
+    const label = cleanSingleLineText(item.label, 80);
+    if (!id || !label || seen.has(id)) continue;
+    seen.add(id);
+    const group = cleanSingleLineText(item.group, 64);
+    out.push({
+      id,
+      label,
+      ...(group ? { group } : {}),
+    });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function sanitizeHostModels(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw.slice(0, 50)) {
+    if (typeof item === 'string') {
+      if (item.trim()) out.push(item);
+      continue;
+    }
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const hasId = typeof item.id === 'string' && item.id.trim() !== '';
+    const hasName = typeof item.name === 'string' && item.name.trim() !== '';
+    if (!hasId && !hasName) continue;
+    const next = { ...item };
+    if (hasId) next.id = cleanSingleLineText(item.id, 120);
+    if (Object.hasOwn(item, 'group')) {
+      const group = cleanSingleLineText(item.group, 64);
+      if (group) next.group = group;
+      else delete next.group;
+    }
+    out.push(next);
+  }
+  return out;
+}
+
+function sanitizeMessageCitations(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw.slice(0, 200)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const title = cleanSingleLineText(item.title, 200);
+    const hasRawUrl = item.url !== undefined && item.url !== null && String(item.url).trim() !== '';
+    const url = hasRawUrl ? sanitizeHttpUrl(item.url, 2048) : '';
+    if (!title && !url) continue;
+    const source = cleanSingleLineText(item.source, 80);
+    const snippet = cleanSingleLineText(item.snippet, 400);
+    const label = cleanSingleLineText(item.label, 80);
+    out.push({
+      ...(title ? { title } : {}),
+      ...(url ? { url } : {}),
+      ...(source ? { source } : {}),
+      ...(snippet ? { snippet } : {}),
+      ...(label ? { label } : {}),
+    });
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
+function sanitizeExternalArtifacts(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw.slice(0, 100)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const title = cleanSingleLineText(item.title, 200);
+    const url = sanitizeHttpUrl(item.url, 2048);
+    if (!title || !url) continue;
+    const kind = cleanSingleLineText(item.kind, 40);
+    const subtitle = cleanSingleLineText(item.subtitle, 160);
+    const badge = cleanSingleLineText(item.badge, 40);
+    out.push({
+      title,
+      url,
+      ...(kind ? { kind } : {}),
+      ...(subtitle ? { subtitle } : {}),
+      ...(badge ? { badge } : {}),
+    });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function sanitizeTurnOptions(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const subMode = cleanSingleLineText(raw.subMode, 64);
+  const namedAgentId = cleanSingleLineText(raw.namedAgentId, 128);
+  const timeZone = cleanSingleLineText(raw.timeZone, 64);
+  const contextFileUrls = [];
+  if (Array.isArray(raw.contextFileUrls)) {
+    const seen = new Set();
+    for (const entry of raw.contextFileUrls.slice(0, 50)) {
+      const safeUrl = sanitizeHttpUrl(entry, 2048);
+      if (!safeUrl || seen.has(safeUrl)) continue;
+      seen.add(safeUrl);
+      contextFileUrls.push(safeUrl);
+      if (contextFileUrls.length >= 10) break;
+    }
+  }
+  return {
+    ...(subMode ? { subMode } : {}),
+    ...(namedAgentId ? { namedAgentId } : {}),
+    ...(timeZone ? { timeZone } : {}),
+    ...(contextFileUrls.length > 0 ? { contextFileUrls } : {}),
+  };
+}
+
+function sanitizeExternalSessionId(raw) {
+  return cleanSingleLineText(raw, 128);
+}
+
+function sanitizeHostCapabilities(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const { unifiedPremergeContractVersion, adoPrLifecycleContractVersion } = raw;
+  const workspaceMode = typeof raw.workspaceMode === 'string' && HOST_WORKSPACE_MODES.has(raw.workspaceMode.trim())
+    ? raw.workspaceMode.trim()
+    : '';
+  const subModes = Object.hasOwn(raw, 'subModes') ? sanitizeHostSubModes(raw.subModes) : undefined;
+  const next = {};
+  for (const flag of HOST_CAPABILITY_BOOLEAN_FLAGS) {
+    if (typeof raw[flag] === 'boolean') next[flag] = raw[flag];
+  }
+  if (Number.isSafeInteger(adoPrLifecycleContractVersion) && adoPrLifecycleContractVersion >= 1) {
+    next.adoPrLifecycleContractVersion = adoPrLifecycleContractVersion;
+  }
+  if (Number.isSafeInteger(unifiedPremergeContractVersion) && unifiedPremergeContractVersion >= 1) {
+    next.unifiedPremergeContractVersion = unifiedPremergeContractVersion;
+  }
+  if (workspaceMode) next.workspaceMode = workspaceMode;
+  if (subModes !== undefined) next.subModes = subModes;
+  return next;
+}
+
+function messageRichFields(raw) {
+  const citations = sanitizeMessageCitations(raw?.citations);
+  const externalArtifacts = sanitizeExternalArtifacts(raw?.externalArtifacts);
+  return {
+    ...(citations.length > 0 ? { citations } : {}),
+    ...(externalArtifacts.length > 0 ? { externalArtifacts } : {}),
+  };
+}
+
+function sessionCloudFields({ adapterLabel, relayOnly, isRoom, isSuperMaster }) {
+  const cleanAdapterLabel = sanitizeAdapterLabel(adapterLabel);
+  return {
+    ...(cleanAdapterLabel ? { adapterLabel: cleanAdapterLabel } : {}),
+    ...(!isRoom && !isSuperMaster && relayOnly === true ? { relayOnly: true } : {}),
+  };
+}
+
+function agentNodeCloudFields({ adapterType, adapterLabel, capabilities }, prev = null) {
+  const cleanAdapterLabel = adapterLabel !== undefined
+    ? sanitizeAdapterLabel(adapterLabel)
+    : sanitizeAdapterLabel(prev && prev.adapterLabel);
+  const cleanCapabilities = capabilities !== undefined
+    ? sanitizeHostCapabilities(capabilities)
+    : sanitizeHostCapabilities(prev && prev.capabilities);
+  return {
+    adapterType: sanitizeAdapterType(adapterType, 'dsh'),
+    ...(cleanAdapterLabel ? { adapterLabel: cleanAdapterLabel } : {}),
+    ...(cleanCapabilities && Object.keys(cleanCapabilities).length > 0 ? { capabilities: cleanCapabilities } : {}),
+  };
+}
+
+function agentNodeInputCloudFields(body) {
+  if (!body || typeof body !== 'object') return {};
+  return {
+    ...(Object.hasOwn(body, 'adapterLabel') ? { adapterLabel: sanitizeAdapterLabel(body.adapterLabel) } : {}),
+    ...(Object.hasOwn(body, 'capabilities') ? { capabilities: sanitizeHostCapabilities(body.capabilities) } : {}),
+  };
+}
+
+function hostUpsertCloudFields(host, prev = null) {
+  const adapterType = sanitizeAdapterType(host?.adapterType || prev?.adapterType || 'dsh', 'dsh');
+  const adapterLabel = host && Object.hasOwn(host, 'adapterLabel')
+    ? sanitizeAdapterLabel(host.adapterLabel)
+    : sanitizeAdapterLabel(prev?.adapterLabel);
+  return {
+    adapterType,
+    adapterLabel,
+    ...(adapterLabel ? { adapterLabelField: { adapterLabel } } : { adapterLabelField: {} }),
+    memoryPatch: {
+      adapterType,
+      adapterLabel: adapterLabel || undefined,
+      ...(Array.isArray(host?.models) ? { models: sanitizeHostModels(host.models) } : {}),
+    },
+  };
+}
+
+function isRelayOnlySnapshot(session, host, node) {
+  if (session && session.relayOnly === true) return true;
+  if (session && session.kind === 'room') return false;
+  return host?.capabilities?.relayOnly === true || node?.capabilities?.relayOnly === true;
+}
+
+function mergeCapabilitiesMonotonic(hb, node) {
+  const hbCaps = (hb && hb.capabilities && typeof hb.capabilities === 'object' && !Array.isArray(hb.capabilities)) ? hb.capabilities : {};
+  const nodeCaps = (node && node.capabilities && typeof node.capabilities === 'object' && !Array.isArray(node.capabilities)) ? node.capabilities : {};
+  const merged = { ...hbCaps, ...nodeCaps };
+  if (hbCaps.relayOnly === true || nodeCaps.relayOnly === true) merged.relayOnly = true;
+  return merged;
+}
+
+function assertSessionAllowsCloudMessage(session) {
+  if (session && session.relayOnly === true) {
+    throw Object.assign(
+      new Error('Relay-only sessions do not persist messages to cloud storage.'),
+      { code: 'RELAY_ONLY_NO_CLOUD_STORAGE', status: 403 },
+    );
+  }
+}
+
+async function isRelayOnlyTarget(store, session, hostMap = null, nodeMap = null) {
+  if (!session) return false;
+  if (session.relayOnly === true) return true;
+  if (session.kind === 'room' || !session.hostId) return false;
+  const host = hostMap ? hostMap.get(session.hostId) : (store && typeof store.getHost === 'function' ? await store.getHost(session.hostId) : null);
+  const node = nodeMap ? nodeMap.get(session.hostId) : (store && typeof store.getAgentNode === 'function' ? await store.getAgentNode(session.hostId) : null);
+  return isRelayOnlySnapshot(session, host, node);
+}
+
+function isAnyRelayOnly(sessions, hostMap, nodeMap) {
+  return sessions.some((s) => s && isRelayOnlySnapshot(s, hostMap.get(s.hostId), nodeMap.get(s.hostId)));
+}
+
+module.exports = {
+  RELAY_ONLY_NO_CLOUD_STORAGE_ERROR,
+  RELAY_ONLY_NO_CLOUD_QUEUE_ERROR,
+  sanitizeHttpUrl,
+  sanitizeAdapterType,
+  resolveAdapterTypeInput,
+  sanitizeAdapterLabel,
+  sanitizeHostModels,
+  sanitizeMessageCitations,
+  sanitizeExternalArtifacts,
+  sanitizeTurnOptions,
+  sanitizeExternalSessionId,
+  sanitizeHostCapabilities,
+  messageRichFields,
+  sessionCloudFields,
+  agentNodeCloudFields,
+  agentNodeInputCloudFields,
+  hostUpsertCloudFields,
+  isRelayOnlySnapshot,
+  mergeCapabilitiesMonotonic,
+  assertSessionAllowsCloudMessage,
+  isRelayOnlyTarget,
+  isAnyRelayOnly,
+};

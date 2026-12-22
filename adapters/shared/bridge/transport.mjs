@@ -251,7 +251,7 @@ export const transportMethods = {
           profileMetadata.set(profileId, { profileId, host: 'github.com', status: 'auth_required', ...diagnostics });
         }
       }
-      if (Array.isArray(treeResult)) this.hostTelemetry.setWorkspacePaths(treeResult.map((workspace) => workspace?.path));
+      if (this.workspaceMode === 'local' && Array.isArray(treeResult)) this.hostTelemetry.setWorkspacePaths(treeResult.map((workspace) => workspace?.path));
       const payload = {
         azureAuth: this.azureAuth.getCached(),
         githubAuth: { ...githubAuth, cliAvailable: githubAuth.cliAvailable || Boolean(ghActiveProfiles),
@@ -291,14 +291,14 @@ export const transportMethods = {
         ...(mcpServers.length > 0 ? { mcpServers } : {}),
         ...(Array.isArray(scheduledResult) && scheduledResult.length > 0 ? { scheduledTasks: scheduledResult } : {}),
         ...(updateStatus && typeof updateStatus === 'object' ? { updateStatus } : {}),
-        capabilities: {
+        ...this._buildHeartbeatFields({
           unifiedPremerge: true,
           unifiedPremergeContractVersion: UNIFIED_PREMERGE_CONTRACT_VERSION,
           adoReadonlyPrReview: true,
           adoPrLifecycleContractVersion: ADO_PR_LIFECYCLE_CONTRACT_VERSION,
           pendingTurnWakeup: true,
           hubMemoryRecall: true,
-        },
+        }),
         ...(controlPlane ? { controlPlane } : {}),
       };
 
@@ -814,7 +814,7 @@ export const transportMethods = {
       && !this.externalDrainingSessions.has(sessionId) && !this._isExternallyLocked(sessionId)) {
       this.publishToSession(sessionId, 'turn.state', '', { active: false });
     }
-    if (!this.readSessionHistory) return;
+    if (this._syncRelaySession(sessionId, payload) || !this.readSessionHistory) return;
     const messages = await this.readSessionHistory(dshSessionId, String(sessionId));
     if (!Array.isArray(messages) || (!messages.length && !dshSessionId)
       || (this.draining && !this._hasSessionWork(sessionId))) return;
@@ -892,9 +892,8 @@ export const transportMethods = {
     }
   },
 
-  async _persistMessageWithRetry(sessionId, bodyObj, {
-    maxAttempts = 3, baseDelayMs = 400, timeoutMs = this.httpTimeoutMs, maxRetryDelayMs = Infinity,
-  } = {}) {
+  async _persistMessageWithRetry(sessionId, bodyObj, { maxAttempts = 3, baseDelayMs = 400, timeoutMs = this.httpTimeoutMs, maxRetryDelayMs = Infinity } = {}) {
+    if (this.relayOnly || bodyObj?.relayOnly === true) return null;
     const url = `${this.hubUrl}/api/sessions/${encodeURIComponent(sessionId)}/messages`;
     const serialized = JSON.stringify(bodyObj);
     let delayMs = 0;

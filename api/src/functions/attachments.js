@@ -5,6 +5,31 @@ const { authenticateHostRequestAsync, authenticateMemberRequest } = require('../
 const { ROLES, sanitizeId } = require('../lib/protocol');
 const { buildContentDisposition, getStore } = require('../lib/store');
 
+async function rejectRelayOnlyAttachment(store, sessionId, hostAuth = null) {
+  const relayErr = {
+    status: 403,
+    jsonBody: {
+      error: 'Relay-only sessions do not store attachments in cloud storage.',
+      code: 'RELAY_ONLY_NO_CLOUD_STORAGE',
+    },
+  };
+  if (hostAuth?.hostId) {
+    const authHost = typeof store.getHost === 'function' ? await store.getHost(hostAuth.hostId) : null;
+    const authNode = typeof store.getAgentNode === 'function' ? await store.getAgentNode(hostAuth.hostId) : null;
+    if (authHost?.capabilities?.relayOnly === true || authNode?.capabilities?.relayOnly === true) return relayErr;
+  }
+  const safeSessionId = sanitizeId(sessionId);
+  if (!safeSessionId) return null;
+  const session = await store.getSession(safeSessionId);
+  if (!session) return null;
+  const host = session.hostId && typeof store.getHost === 'function' ? await store.getHost(session.hostId) : null;
+  const node = session.hostId && typeof store.getAgentNode === 'function' ? await store.getAgentNode(session.hostId) : null;
+  if (session.relayOnly === true || host?.capabilities?.relayOnly === true || node?.capabilities?.relayOnly === true) {
+    return relayErr;
+  }
+  return null;
+}
+
 async function handlePresignAttachment(request) {
   const store = getStore();
   const hostAuth = await authenticateHostRequestAsync(request, store);
@@ -19,6 +44,9 @@ async function handlePresignAttachment(request) {
   } catch {
     return { status: 400, jsonBody: { error: 'Invalid JSON body.' } };
   }
+
+  const relayBlocked = await rejectRelayOnlyAttachment(store, request.params?.sessionId || body.sessionId, hostAuth);
+  if (relayBlocked) return relayBlocked;
 
   const targetMemberId = hostAuth
     ? sanitizeId(body.memberId)
@@ -65,6 +93,9 @@ async function handleUploadAttachment(request) {
   } catch {
     return { status: 400, jsonBody: { error: 'Invalid JSON body.' } };
   }
+
+  const relayBlocked = await rejectRelayOnlyAttachment(store, request.params?.sessionId || body.sessionId, hostAuth);
+  if (relayBlocked) return relayBlocked;
 
   const targetMemberId = hostAuth
     ? sanitizeId(body.memberId)
@@ -166,10 +197,24 @@ app.http('attachmentsPresign', {
   handler: handlePresignAttachment,
 });
 
+app.http('sessionAttachmentsPresign', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'sessions/{sessionId}/attachments/presign',
+  handler: handlePresignAttachment,
+});
+
 app.http('attachmentsUpload', {
   methods: ['POST'],
   authLevel: 'anonymous',
   route: 'attachments',
+  handler: handleUploadAttachment,
+});
+
+app.http('sessionAttachmentsUpload', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'sessions/{sessionId}/attachments',
   handler: handleUploadAttachment,
 });
 
