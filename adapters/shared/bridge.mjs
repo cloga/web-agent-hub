@@ -192,7 +192,7 @@ export class WebAgentHubBridge {
     relayOnly = false,
     capabilities = null,
     fetchFile = null,
-    version = '0.2.125',
+    version = '0.2.126',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -346,6 +346,7 @@ export class WebAgentHubBridge {
     this.fallbackPollTimer = null;
     this._wsStableTimer = null;
     this._wsLivenessTimer = null;
+    this._wsLiveness = null;
     this._wsLastMessageAt = 0;
     this._reapingSessionLocks = new Map(); // queueKey -> sessionId
     this._reapGraceTimers = new Set();
@@ -1336,10 +1337,8 @@ export class WebAgentHubBridge {
       clearTimeout(this._wsStableTimer);
       this._wsStableTimer = null;
     }
-    if (this._wsLivenessTimer) {
-      clearInterval(this._wsLivenessTimer);
-      this._wsLivenessTimer = null;
-    }
+    this._wsLiveness?.clear();
+    this._wsLiveness = null;
     for (const timer of this._reapGraceTimers) {
       clearTimeout(timer);
     }
