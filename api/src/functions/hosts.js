@@ -641,6 +641,7 @@ async function handleHostHeartbeat(request) {
     ...capacity,
     activeTurnsReported: Number.isSafeInteger(body.activeTurnsCount) && body.activeTurnsCount >= 0,
     ...normalizeHostHeartbeatTelemetry(body, requestStartedAtMs),
+    activeSessionIds: activeSessionIds ? [...activeSessionIds] : null,
     activeTurnIds: incompleteActivity ? null : [...activeTurnIds],
     turnActivity,
     models: Array.isArray(body.models) ? body.models.slice(0, 50) : [],

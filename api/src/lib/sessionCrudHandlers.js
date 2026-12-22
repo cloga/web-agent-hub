@@ -204,7 +204,14 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
         }
         sessions.push({ ...cur, ...computeRoomBusyMeta(cur, completedTurnIds, hostMap) });
       } else {
-        sessions.push(withSuperMasterEffectiveModel(cur, hostMap.get(cur.hostId)));
+        const host = hostMap.get(cur.hostId);
+        const hostActive = Boolean(
+          host && isHostOnline(host, nowMs)
+          && Array.isArray(host.activeSessionIds)
+          && host.activeSessionIds.includes(cur.sessionId),
+        );
+        const projected = withSuperMasterEffectiveModel(cur, host);
+        sessions.push(hostActive ? { ...projected, busy: true } : projected);
       }
     }
     return {

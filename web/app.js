@@ -6075,7 +6075,7 @@
               ? linkedTitle
               : ((ds.title && ds.title !== '未命名') ? ds.title : (linkedTitle || ds.title || '')),
             updatedAt: mergedUpdatedAt,
-            busy: Boolean(ds.busy),
+            busy: Boolean(ds.busy || linked?.busy),
             source: ds.source || '',
           });
         }
@@ -6099,6 +6099,7 @@
               dshSessionId: s.dshSessionId || '',
               title: s.title || '',
               updatedAt: s.updatedAt || s.createdAt || '',
+              busy: Boolean(s.busy),
             });
           }
         }
@@ -13940,6 +13941,7 @@
     if (sessionId === state.activeSessionId) {
       applyActiveStreamSnapshot(sessionId);
     }
+    if (Boolean(prev.turnId) !== Boolean(next && next.turnId) && typeof renderSessions === 'function') renderSessions();
     return next;
   }
 
@@ -14260,6 +14262,7 @@
     if (sessionId === state.activeSessionId) {
       applyActiveStreamSnapshot(sessionId);
     }
+    if (stream?.turnId && typeof renderSessions === 'function') renderSessions();
   }
 
   // Keep the handoff available across session switches, including turns completed in the background.

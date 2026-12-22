@@ -447,6 +447,7 @@ class AzureStorageStore {
         ...fleetHeartbeatEvidence(host, parsed),
         ...normalizeStoredHostTelemetry(parsed),
         ...normalizeStoredHostTelemetry(host),
+        activeSessionIds: host.activeSessionIds ?? null,
         activeTurnIds: host.activeTurnIds ?? null,
         turnInventory: nextTurnInventory(host, parsed, nowMs),
         turnActivity: host.turnActivity ?? null,

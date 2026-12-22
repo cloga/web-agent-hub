@@ -231,7 +231,7 @@ class MemoryStore {
       ...normalizeHostCapacity(host),
       ...fleetHeartbeatEvidence(host, existing),
       ...normalizeStoredHostTelemetry(host),
-      activeTurnIds: host.activeTurnIds ?? null,
+      activeSessionIds: host.activeSessionIds ?? null, activeTurnIds: host.activeTurnIds ?? null,
       turnInventory: nextTurnInventory(host, existing, nowMs),
       turnActivity: host.turnActivity ?? null,
       ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
