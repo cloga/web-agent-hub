@@ -259,7 +259,7 @@ test('issue-117: unmarked native history preserves unfenced authored host exampl
   }
 });
 
-function directHistoryFunctions() {
+function directHistoryFunctions(overrides = {}) {
   const slice = (start, end) => source.slice(source.indexOf(`  ${start}`), source.indexOf(`  ${end}`));
   const ctx = vm.createContext({
     normalizeUserTextForMatch: (s) => s,
@@ -270,6 +270,7 @@ function directHistoryFunctions() {
     isRoomSession: (session) => session.kind === 'room',
     EXECUTION_TRACE_LIMIT: 80,
     window: {},
+    ...overrides,
   });
   const functions = vm.runInContext(`${directHistorySource}
     ${slice('function normalizeAssistantTextForMatch(', '// Detect overlap')}
@@ -495,6 +496,43 @@ const replayEcho = (row, seconds, fields = {}) => ({
 });
 const directReplay = { directHistory: true };
 const replayIds = (rows) => Array.from(rows, (row) => row.messageId || 'live');
+
+test('direct-chat fleet replay deduplicates Fleet deployed native prompts and replies', () => {
+  const start = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE');
+  const end = source.indexOf('  function renderUserMessageContent(', start);
+  const { cleanNativeUserMessage, normalizeUserTextForMatch } = vm.runInNewContext(
+    `${source.slice(start, end)}\n({ cleanNativeUserMessage, normalizeUserTextForMatch })`,
+  );
+  for (const arrival of ['hub', 'history']) {
+    for (const hubText of ['我们是不是应该迁移到公司的repo里面?', '/fleet 我们是不是应该迁移到公司的repo里面?']) {
+      const { ctx, reconcile, merge } = directHistoryFunctions({ normalizeUserTextForMatch });
+      const user = replayRow('user', 'fleet-u1', 1, 10, hubText);
+      const reply = { ...replayRow('assistant', 'fleet-a1', 2, 35, '不建议整体迁进公司 repo。', user.turnId), toolCallCount: 1 };
+      const nativeUser = {
+        ...replayEcho(user, 11),
+        content: 'Fleet deployed: 我们是不是应该迁移到公司的repo里面?',
+      };
+      const nativeReply = replayEcho(reply, 34);
+      const stored = [user, reply];
+      const history = [nativeUser, nativeReply];
+      ctx.state = { messages: arrival === 'history' ? [] : stored };
+      const rows = reconcile(history, true);
+      const merged = arrival === 'history' ? merge(rows, stored, directReplay) : merge(stored, rows, directReplay);
+      assert.deepEqual(replayIds(merged), ['fleet-u1', 'fleet-a1'], `${arrival} / ${hubText}`);
+    }
+  }
+  const { buildProjectContextBlock } = require('../src/lib/projects');
+  const projectContext = buildProjectContextBlock({ name: 'Platform', primaryRepo: 'acme/platform', instructions: 'Private reference' });
+  const withProjectContext = cleanNativeUserMessage({
+    role: 'user',
+    content: `Fleet deployed: ${projectContext}\n\n我们是不是应该迁移到公司的repo里面?`,
+  }, true);
+  assert.equal(withProjectContext.content, '我们是不是应该迁移到公司的repo里面?');
+  const hubAuthored = cleanNativeUserMessage({ role: 'user', content: 'Fleet deployed: literal user text' }, false);
+  assert.equal(hubAuthored.content, 'Fleet deployed: literal user text');
+  const barePrefix = cleanNativeUserMessage({ role: 'user', content: 'Fleet deployed:   ' }, true);
+  assert.equal(barePrefix.content, 'Fleet deployed:   ');
+});
 
 test('direct-chat steering replay keeps one reply on the steer for stored and legacy Hub rows', () => {
   for (const arrival of ['hub', 'history', 'mirror']) {

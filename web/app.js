@@ -7555,7 +7555,8 @@
 
   function cleanNativeUserMessage(message, fromNative = true) {
     if (!message || message.role !== 'user') return message;
-    let content = stripProjectContextFromHistory(stripPageContextFromHistory(message.content));
+    const raw = fromNative ? String(message.content || '').replace(/^Fleet deployed:\s+(?=\S)/i, '') : message.content;
+    let content = stripProjectContextFromHistory(stripPageContextFromHistory(raw));
     if (fromNative && message.hostTaskContextChecked !== true) content = stripNativeHostTaskContexts(content);
     if (!content && !(message.attachments && message.attachments.length)) return null;
     return content === message.content ? message : { ...message, content };
@@ -7574,7 +7575,7 @@
   }
 
   function normalizeUserTextForMatch(text) {
-    return stripSystemInjections(text).replace(/\r\n?/g, '\n').replace(/^⚡\s*/, '').trim();
+    return stripSystemInjections(String(text || '').replace(/^Fleet deployed:\s+(?=\S)/i, '')).replace(/\r\n?/g, '\n').replace(/^⚡\s*/, '').replace(/^\/fleet\s+(?=\S)/i, '').trim();
   }
 
   function renderUserMessageContent(container, rawText) {
