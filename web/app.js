@@ -14392,21 +14392,21 @@
       && env.payload.length === 0
       && !(Array.isArray(env.payload.attachments) && env.payload.attachments.length > 0),
     );
-    const targetHost = getHostInfo(roomSession?.hostId || env.hostId);
-    const isRelayTarget = !isRoomSession(roomSession) && Boolean(env.payload?.relayOnly || getActiveCapabilities(targetHost, roomSession).relayOnly);
+    const targetHost = typeof getHostInfo === 'function' ? getHostInfo(roomSession?.hostId || env.hostId) : null;
+    const isRelayTarget = !isRoomSession(roomSession) && Boolean(env.payload?.relayOnly || (typeof getActiveCapabilities === 'function' ? getActiveCapabilities(targetHost, roomSession).relayOnly : roomSession?.relayOnly));
     let relayDoneResult = null;
     if (env.type === 'turn.done') {
       const copilotUsage = env.payload?.copilotUsage;
       const quotaContext = copilotUsage && copilotQuotaContext(roomSession);
       if (quotaContext && env.hostId === roomSession.hostId) quotaSection.remember(quotaContext.key, copilotUsage, executionStepAt(env.ts));
       if (isActive) renderCopilotQuota();
-      if (isRelayTarget) {
+      if (isRelayTarget && typeof relayStore !== 'undefined') {
         relayDoneResult = relayStore.finalizeAssistantTurn(targetSid, env, { stream: state.sessionStreams.get(targetSid), host: targetHost });
         if (relayDoneResult.externalSessionId && roomSession) roomSession.dshSessionId = relayDoneResult.externalSessionId;
       } else stageCompletedReply(env, targetSid, isRoomSession(roomSession), isActive, hasSilentEmptyReply);
     } else if (env.type === 'turn.error') {
       discardProvisionalFinal(targetSid, { turnId: env.turnId, participantId: env.payload?.participantId, role: 'system', status: 'failed' }, isActive);
-      if (isRelayTarget) relayStore.recordTurnError(targetSid, { turnId: env.turnId || '', senderHostId: env.hostId || roomSession?.hostId || '', content: `⚠️ ${env.payload?.message || '执行出错，请稍后重试。'}`, createdAt: env.ts || new Date().toISOString(), relayOnly: true });
+      if (isRelayTarget && typeof relayStore !== 'undefined') relayStore.recordTurnError(targetSid, { turnId: env.turnId || '', senderHostId: env.hostId || roomSession?.hostId || '', content: `⚠️ ${env.payload?.message || '执行出错，请稍后重试。'}`, createdAt: env.ts || new Date().toISOString(), relayOnly: true });
     }
     if (!isActive) {
       // Keep background session streaming, unread, and attention states alive so the sidebar reflects them immediately.
