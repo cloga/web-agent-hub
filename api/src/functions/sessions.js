@@ -545,10 +545,8 @@ async function handleAppendMessage(request, {
     ...(body.status ? { status: String(body.status).slice(0, 20) } : {}),
     ...senderMeta,
   };
-  const replyReasoning = attachReplyReasoningMeta(entry, {
-    hostAuth, sessionId, turnTelemetry: body.turnTelemetry, fallbackDurationMs: durationMs,
-    allowResponseEvidence: !isRoom && !isWorkOrderExecution && !orphanRecovery, leasedSuperMaster,
-  });
+  const replyReasoning = attachReplyReasoningMeta(entry, { hostAuth, sessionId, turnTelemetry: body.turnTelemetry, fallbackDurationMs: durationMs, allowResponseEvidence: !isRoom && !isWorkOrderExecution && !orphanRecovery, leasedSuperMaster });
+  require('../lib/turnTrace').emitPersistedTurnTrace({ body, entry, sessionId, hostId: hostAuth.hostId, durationMs, failurePhase });
   const flushRunaway = await prepareRunawayTurnRecorder(store, { session, sessionId, hostId: hostAuth.hostId, body, persistedMessage });
   let message, sourceMessage = null;
   if (leasedSuperMaster) {

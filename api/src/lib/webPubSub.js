@@ -218,6 +218,12 @@ async function sendToGroup({ group, message, ...options }) {
     const { prepareHostEnvelope } = require('./authRouting');
     const targetHostId = typeof group === 'string' && group.startsWith('host:') ? group.slice(5) : message.hostId;
     message = await prepareHostEnvelope(require('./store').getStore(), targetHostId, message);
+    if (message.type === 'turn.start') {
+      require('./turnTrace').emitTurnTrace('dispatched', {
+        turnId: message.turnId, sessionId: message.sessionId, hostId: targetHostId,
+        transport: 'pubsub', requestedModel: message.payload?.model,
+      });
+    }
     if (message.type === 'room.work_order' && message.payload?.workOrder) {
       const { workOrderInboxState } = require('./workOrderInbox');
       const inboxState = workOrderInboxState(message.payload.workOrder);
