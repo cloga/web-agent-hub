@@ -122,7 +122,7 @@ test('moderator assets enforce CSP, bounded layout, reduced motion and clean URL
   for (const file of ['werewolf-stage.js', 'werewolf-audio.js']) {
     const source = fs.readFileSync(new URL(file, web), 'utf8');
     assert.doesNotMatch(source, /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b|setAttribute\(['"](?:style|on\w+)['"]/);
-    assert.match(html, new RegExp(`<script src="/${file.replace('.', '\\.')}" defer>`));
+    assert.match(html, new RegExp(`<script(?: type="text/x-lazy-script" data-lazy-group="game-room")? src="/${file.replace('.', '\\.')}"(?: defer)?>`));
     assert.ok(source.split('\n').length < 600);
   }
   assert.match(css, /\.ww-stage\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/);
