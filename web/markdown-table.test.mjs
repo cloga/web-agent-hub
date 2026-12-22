@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
+const codeHighlightSource = readFileSync(new URL('./code-highlight.js', import.meta.url), 'utf8');
 const source = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
 const start = source.indexOf('  function extractPathBasename(');
 const end = source.indexOf('  function isNearMessageBottom(', start);
@@ -23,6 +24,7 @@ function element(tagName) {
 
 const scope = {
   URL,
+  window: {},
   document: {
     createElement: element,
     createElementNS: (_namespace, tag) => element(tag),
@@ -30,7 +32,8 @@ const scope = {
     createTextNode: (textContent) => ({ textContent }),
   },
 };
-runInNewContext(`${source.slice(start, end)}
+runInNewContext(`${codeHighlightSource}
+${source.slice(start, end)}
 this.render = renderMarkdownToElement;
 this.renderProgress = (root, text) => appendInlineMarkdown(root, text, [], 0, { readOnly: true });
 this.renderUser = renderUserMessageContent;`, scope);

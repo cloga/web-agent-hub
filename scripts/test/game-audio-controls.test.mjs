@@ -25,7 +25,7 @@ test('shared stop assets retain CSP-safe loading and idle, hover and keyboard-fo
   const html = fs.readFileSync(new URL('../../web/index.html', import.meta.url), 'utf8');
   const css = fs.readFileSync(new URL('../../web/styles.css', import.meta.url), 'utf8');
   assert.doesNotMatch(controls(), /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b|setAttribute\(['"](?:style|on\w+)['"]/);
-  assert.match(html, /<script src="\/game-audio-controls\.js" defer>/);
+  assert.match(html, /<script(?: type="text\/x-lazy-script" data-lazy-group="game-room")? src="\/game-audio-controls\.js"(?: defer)?>/);
   assert.ok(html.indexOf('src="/game-audio-controls.js"') < html.indexOf('src="/werewolf-stage.js"'));
   assert.match(css, /\.game-audio-stop\s*\{[^}]*min-height:\s*36px;[^}]*border:\s*1px solid var\(--text-muted\);[^}]*background:\s*var\(--surface-muted\);/);
   assert.match(css, /\.game-audio-stop\.is-active\s*\{[^}]*border-color:\s*var\(--danger\);/);
