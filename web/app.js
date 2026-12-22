@@ -7024,9 +7024,10 @@
         if (span) tokenRe.lastIndex = span.end;
         if (span && !options.plainText) {
           appendMarkdownText(parent, text.slice(match.index, opening), false);
-          const code = document.createElement('code');
-          code.textContent = text.slice(span.openEnd, span.close).replace(/\n/g, ' ');
-          parent.appendChild(code);
+          const code = Object.assign(document.createElement('code'), { textContent: text.slice(span.openEnd, span.close).replace(/\n/g, ' ') });
+          const url = code.textContent.trim();
+          const link = !/[{}"']/.test(url) && isMarkdownWebUrl(url, options) ? createNavigationLink(url) : null;
+          if (link) { link.appendChild(code); parent.appendChild(link); } else parent.appendChild(code);
         } else {
           appendMarkdownText(parent, text.slice(match.index, tokenRe.lastIndex), options.plainText);
         }
