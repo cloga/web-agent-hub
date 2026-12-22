@@ -89,17 +89,22 @@ test('concurrent host heartbeats coalesce room batch sweeps to a single in-fligh
   assert.equal(calls, 2);
 });
 
-test('heartbeat liveness returns 200 OK even when anomaly contradiction persistence degrades', async (t) => {
+test('heartbeat liveness returns 200 OK within bounded timeout when anomaly contradiction persistence stalls', async (t) => {
   const store = new MemoryStore();
   resetStoreForTest(store);
   t.after(() => resetStoreForTest(null));
 
   await registerHost(store, 'host-degraded', 'tok-deg');
 
+  let recordAnomalyCalls = 0;
+  let releaseStall;
   t.mock.method(store, 'recordAnomaly', async () => {
-    throw new Error('simulated storage timeout');
+    recordAnomalyCalls += 1;
+    await new Promise((resolve) => { releaseStall = resolve; });
   });
+  t.after(() => { if (releaseStall) releaseStall(); });
 
+  const startedAt = Date.now();
   const res = await handleHostHeartbeat(makeHeartbeatRequest('host-degraded', 'tok-deg', {
     workspaceTree: [{
       workspaceId: 'ws-1',
@@ -109,18 +114,23 @@ test('heartbeat liveness returns 200 OK even when anomaly contradiction persiste
         repo: 'acme/repo',
         remoteHost: 'github.com',
         pushTransport: 'https',
-        pushHealth: 'ok',
-        canGitPush: true,
+        pushHealth: 'blocked',
+        pushHealthReason: 'gh not authenticated',
       },
       sessions: [],
     }],
     controlPlane: {
-      canCreatePr: false,
-      toolchains: { gh: { available: false, authenticated: false } },
+      canCreatePr: true,
+      ghPrOwners: ['acme'],
+      toolchains: { gh: 'auth:acme' },
     },
   }));
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(recordAnomalyCalls, 1);
   assert.equal(res.status, 200);
   assert.equal(res.jsonBody.ok, true);
+  assert.ok(elapsedMs < 3000, `expected bounded heartbeat timeout, took ${elapsedMs}ms`);
+  if (releaseStall) releaseStall();
   await flushHeartbeatOrchestrationSweeps(store);
 });
 
