@@ -198,8 +198,10 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
           check(progressBubbles().every((el) => el && !duration(el)), 'live progress replies have no static turn duration');
           check(progressBubbles().every((el) => {
             const actions = el?.closest('.msg-row')?.querySelector('.msg-actions');
-            return actions?.querySelector('.msg-action-copy') && actions.querySelector('.msg-action-reply');
-          }), 'progress replies retain copy and quote actions');
+            const copy = actions?.querySelector('.msg-action-copy');
+            const reply = actions?.querySelector('.msg-action-reply');
+            return copy && reply && before(copy, reply);
+          }), 'progress replies retain copy before quote actions');
           messageRow(second.messageId)?.querySelector('.msg-action-reply')?.click();
           check(state.pendingReplyTo?.messageId === second.messageId, 'history quote targets its stable message without sending');
           document.querySelector('.reply-quote-close')?.click();

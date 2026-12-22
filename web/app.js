@@ -11643,6 +11643,22 @@
           && (isTurnTerminalMessage(m) || m.reasoningMeta) ? buildReplyProvenance(m, prompts.get(m.turnId)) : null;
         const primaryItems = [];
 
+        if (m.content) {
+          const copyBtn = createMessageCopyButton(() => m.content, '复制此条消息');
+          actions.appendChild(copyBtn);
+          primaryItems.push({
+            button: copyBtn,
+            icon: 'copy',
+            title: '复制消息',
+            desc: '复制此条消息完整正文',
+            onSelect: async () => {
+              if (await copyRawText(m.content)) {
+                flashMsgActionBtnCopied(copyBtn, '复制', '已复制');
+                showMsgActionToast('已复制消息');
+              }
+            },
+          });
+        }
         if (canReplyQuote) {
           const replyQuoteBtn = createMsgIconActionBtn({
             icon: 'reply',
@@ -11662,22 +11678,6 @@
             title: '引用回复',
             desc: replyQuoteBtn.title,
             onSelect: quote,
-          });
-        }
-        if (m.content) {
-          const copyBtn = createMessageCopyButton(() => m.content, '复制此条消息');
-          actions.appendChild(copyBtn);
-          primaryItems.push({
-            button: copyBtn,
-            icon: 'copy',
-            title: '复制消息',
-            desc: '复制此条消息完整正文',
-            onSelect: async () => {
-              if (await copyRawText(m.content)) {
-                flashMsgActionBtnCopied(copyBtn, '复制', '已复制');
-                showMsgActionToast('已复制消息');
-              }
-            },
           });
         }
 
