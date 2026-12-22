@@ -11620,6 +11620,13 @@
 
         const secondaryItems = [];
         if (!isUser) {
+          if (window.HubChiefHandoff?.canForwardMessageToChief({ message: m, activeSession: activeRoom, hasChiefTarget: Boolean(getCurrentSuperMasterSession() || state.superMasterHostId || state.hosts.some((h) => h.online)) })) {
+            const chiefLabel = branding.displayRole('chief');
+            secondaryItems.push({
+              key: 'forward-chief', icon: 'compass', title: `转交 ${chiefLabel}`, desc: `携带来源链接与正文跳至 ${chiefLabel} 输入框`,
+              onSelect: () => window.HubChiefHandoff.forwardMessageToChief({ message: m, sourceSession: activeRoom, buildMessageReferenceUrl, getCurrentSuperMasterSession, createSuperMasterSession, selectSession, promptInput: () => els.promptInput, saveDraft, showToast: showMsgActionToast, chiefLabel, superMasterHostId: state.superMasterHostId || '' }).catch(() => {}),
+            });
+          }
           secondaryItems.push({
             key: 'cross-quote',
             icon: 'link',

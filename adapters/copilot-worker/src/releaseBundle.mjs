@@ -31,6 +31,7 @@ const INCLUDE_FILES = [
   'adapters/shared/azureProcess.mjs',
   'adapters/shared/bridge.mjs',
   'adapters/shared/bridge/hub-memory.mjs',
+  'adapters/shared/bridge/chief-handoff.mjs',
   'adapters/shared/bridge/relay.mjs',
   'adapters/shared/bridge/super-master.mjs',
   'adapters/shared/bridge/transport.mjs',

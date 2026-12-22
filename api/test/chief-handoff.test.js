@@ -1,0 +1,169 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const Module = require('node:module');
+
+const origLoad = Module._load;
+Module._load = function (name, ...args) {
+  return name === '@azure/functions' ? { app: { http() {} } } : origLoad.call(this, name, ...args);
+};
+const { handleChiefHandoff } = require('../src/functions/chiefHandoff');
+require('../src/functions/sessions');
+const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
+Module._load = origLoad;
+
+const HOST_TOKEN = 'synthetic-host-token-handoff-test';
+
+function makeRequest(body, token = HOST_TOKEN) {
+  return {
+    headers: token ? { authorization: `Bearer ${token}` } : {},
+    json: async () => body,
+  };
+}
+
+async function setupFixture(t, { withChief = true } = {}) {
+  const prevEnv = {
+    HUB_SESSION_SECRET: process.env.HUB_SESSION_SECRET,
+    HUB_MEMBERS_JSON: process.env.HUB_MEMBERS_JSON,
+    HUB_HOST_TOKENS_JSON: process.env.HUB_HOST_TOKENS_JSON,
+  };
+  process.env.HUB_SESSION_SECRET = 'synthetic-handoff-secret-for-tests';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    { memberId: 'owner-1', displayName: 'Owner', role: 'owner', passcode: 'p1', allowedHosts: [] },
+  ]);
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({
+    'host-a': HOST_TOKEN,
+    'host-b': 'synthetic-other-host-token',
+  });
+  t.after(() => {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest(null));
+
+  const now = new Date().toISOString();
+  await store.saveAgentNode({ agentId: 'host-a', allowedMembers: ['owner-1'], displayName: 'Home Copilot' });
+  await store.saveAgentNode({ agentId: 'host-b', allowedMembers: ['owner-1'], displayName: 'Chief Host' });
+  await store.upsertHost({ hostId: 'host-a', adapterType: 'copilot-cli', lastSeenAt: now });
+  await store.upsertHost({ hostId: 'host-b', adapterType: 'copilot-cli', lastSeenAt: now });
+
+  await store.createSession({
+    sessionId: 's_ordinary',
+    hostId: 'host-a',
+    memberId: 'owner-1',
+    title: 'agent-practices sync',
+    workspaceTitle: 'agent-practices',
+  });
+  await store.createSession({
+    sessionId: 's_workorder',
+    hostId: 'host-a',
+    memberId: 'owner-1',
+    workOrderId: 'wo_1',
+    title: 'WO child',
+  });
+  if (withChief) {
+    await store.createSession({
+      sessionId: 's_chief',
+      hostId: 'host-b',
+      memberId: 'owner-1',
+      isSuperMaster: true,
+      title: 'Chief',
+    });
+  }
+  return store;
+}
+
+test('handleChiefHandoff enforces host auth, source ownership, session kind, and action approval', async (t) => {
+  await setupFixture(t);
+
+  const unauth = await handleChiefHandoff(makeRequest({ sourceSessionId: 's_ordinary', sourceTurnId: 't1', summary: 's', prompt: 'p' }, ''));
+  assert.equal(unauth.status, 401);
+
+  const spoofedHost = await handleChiefHandoff(makeRequest(
+    { sourceSessionId: 's_ordinary', sourceTurnId: 't1', summary: 's', prompt: 'p', scope: 'readonly' },
+    'synthetic-other-host-token',
+  ));
+  assert.equal(spoofedHost.status, 403);
+  assert.equal(spoofedHost.jsonBody.code, 'SOURCE_SESSION_FORBIDDEN');
+
+  const fromChief = await handleChiefHandoff(makeRequest(
+    { sourceSessionId: 's_chief', sourceTurnId: 't1', summary: 's', prompt: 'p', scope: 'readonly' },
+    'synthetic-other-host-token',
+  ));
+  assert.equal(fromChief.status, 403);
+  assert.equal(fromChief.jsonBody.code, 'HANDOFF_SOURCE_NOT_ALLOWED');
+
+  const fromWo = await handleChiefHandoff(makeRequest(
+    { sourceSessionId: 's_workorder', sourceTurnId: 't1', summary: 's', prompt: 'p', scope: 'readonly' },
+  ));
+  assert.equal(fromWo.status, 403);
+  assert.equal(fromWo.jsonBody.code, 'HANDOFF_SOURCE_NOT_ALLOWED');
+
+  const unapprovedAction = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't1',
+    summary: 'Sync practices across fleet',
+    prompt: 'Sync agent-practices PR #62 to all hosts',
+    scope: 'action',
+    userApproved: false,
+  }));
+  assert.equal(unapprovedAction.status, 403);
+  assert.equal(unapprovedAction.jsonBody.code, 'HANDOFF_APPROVAL_REQUIRED');
+});
+
+test('handleChiefHandoff returns 404 when member has no active Chief session', async (t) => {
+  await setupFixture(t, { withChief: false });
+  const res = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't1',
+    summary: 'Check fleet',
+    prompt: 'Which hosts are online?',
+    scope: 'readonly',
+  }));
+  assert.equal(res.status, 404);
+  assert.equal(res.jsonBody.code, 'CHIEF_SESSION_NOT_FOUND');
+});
+
+test('handleChiefHandoff dispatches readonly and approved action handoffs to Chief with provenance', async (t) => {
+  const store = await setupFixture(t);
+
+  const readonlyRes = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_ro_1',
+    summary: 'Check online hosts',
+    prompt: 'List online hosts and their versions.',
+    scope: 'readonly',
+  }));
+  assert.equal(readonlyRes.status, 202);
+  assert.equal(readonlyRes.jsonBody.ok, true);
+  assert.equal(readonlyRes.jsonBody.chiefSessionId, 's_chief');
+  assert.equal(readonlyRes.jsonBody.scope, 'readonly');
+
+  const actionRes = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_act_1',
+    summary: 'Sync agent-practices PR #62',
+    prompt: 'Sync agent-practices@main to all online hosts.',
+    scope: 'action',
+    userApproved: true,
+  }));
+  assert.equal(actionRes.status, 202);
+  assert.equal(actionRes.jsonBody.ok, true);
+  assert.equal(actionRes.jsonBody.scope, 'action');
+
+  const chiefSession = await store.getSession('s_chief');
+  const msgs = await store.listMessages('s_chief', 20);
+  const allPrompts = [
+    ...msgs.map((m) => m.content || ''),
+    ...(chiefSession?.queuedTurns || []).map((q) => q.prompt || ''),
+  ].join('\n');
+  assert.match(allPrompts, /\[受控会话转交 · readonly · 只读查询\]/);
+  assert.match(allPrompts, /\[受控会话转交 · action · 用户已确认执行\]/);
+  assert.match(allPrompts, /s_ordinary/);
+});

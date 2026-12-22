@@ -451,6 +451,49 @@ test('active session stream start and clear trigger sidebar re-render without sp
   assert.equal(renderCount, 2, 'clearing an already-absent stream must not re-render sidebar');
 });
 
+test('HubChiefHandoff formats handoff draft and forwards assistant messages into Chief composer', async () => {
+  const chiefHandoffSrc = fs.readFileSync(new URL('../../web/chief-handoff.js', import.meta.url), 'utf8');
+  const win = {};
+  vm.runInContext(chiefHandoffSrc, vm.createContext({ window: win }));
+  const { canForwardMessageToChief, buildChiefHandoffDraft, forwardMessageToChief } = win.HubChiefHandoff;
+
+  const ordinarySession = { sessionId: 's_1', hostId: 'home-copilot', title: 'Sync PR #62', workspaceTitle: 'agent-practices' };
+  const chiefSession = { sessionId: 's_chief', isSuperMaster: true, title: 'Chief' };
+  const assistantMsg = { role: 'assistant', content: '请帮我把 agent-practices PR #62 同步到所有宿主机' };
+
+  assert.equal(canForwardMessageToChief({ message: assistantMsg, activeSession: ordinarySession, hasChiefTarget: true }), true);
+  assert.equal(canForwardMessageToChief({ message: assistantMsg, activeSession: chiefSession, hasChiefTarget: true }), false);
+  assert.equal(canForwardMessageToChief({ message: { role: 'user', content: 'hi' }, activeSession: ordinarySession, hasChiefTarget: true }), false);
+
+  const draft = buildChiefHandoffDraft({ message: assistantMsg, sourceSession: ordinarySession, refUrl: 'https://ai.cloga.cc/?session=s_1' });
+  assert.match(draft, /\[来自会话转交\]/);
+  assert.match(draft, /Sync PR #62/);
+  assert.match(draft, /https:\/\/ai\.cloga\.cc\/\?session=s_1/);
+  assert.match(draft, /PR #62 同步到所有宿主机/);
+
+  let selectedId = '';
+  let savedDraft = null;
+  let toastText = '';
+  let focused = false;
+  const input = { value: '已有草稿', focus() { focused = true; }, dispatchEvent() {} };
+  await forwardMessageToChief({
+    message: assistantMsg,
+    sourceSession: ordinarySession,
+    buildMessageReferenceUrl: () => 'https://ai.cloga.cc/?session=s_1',
+    getCurrentSuperMasterSession: () => chiefSession,
+    selectSession: async (id) => { selectedId = id; },
+    promptInput: () => input,
+    saveDraft: (sid, val) => { savedDraft = { sid, val }; },
+    showToast: (msg) => { toastText = msg; },
+    chiefLabel: 'Chief',
+  });
+  assert.equal(selectedId, 's_chief');
+  assert.equal(focused, true);
+  assert.ok(input.value.startsWith('已有草稿\n\n[来自会话转交]'));
+  assert.equal(savedDraft?.sid, 's_chief');
+  assert.match(toastText, /Chief/);
+});
+
 test('metadata-only Super Master reset notices can anchor a timeline receipt', () => {
   const context = vm.createContext({});
   vm.runInContext(helpers, context);

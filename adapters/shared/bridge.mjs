@@ -39,6 +39,7 @@ import { VERIFICATION_STRATEGIES, createPrReadyTool, executeHostPrMerge } from '
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
 import { isBackgroundProjectLead, superMasterMethods } from './bridge/super-master.mjs';
 import { buildReadMemoryTool } from './bridge/hub-memory.mjs';
+import { buildHandoffToChiefTool } from './bridge/chief-handoff.mjs';
 import { buildReplyProvenanceTelemetry, DEFERRED_DRAINING_STEER_GRACE_MS, nativeContextReceiptFields, transportMethods } from './bridge/transport.mjs';
 import { workspaceMethods } from './bridge/workspace.mjs';
 import { relayMethods } from './bridge/relay.mjs';
@@ -192,7 +193,7 @@ export class WebAgentHubBridge {
     relayOnly = false,
     capabilities = null,
     fetchFile = null,
-    version = '0.2.125',
+    version = '0.2.126',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -1392,27 +1393,26 @@ export class WebAgentHubBridge {
     }
   }
 
-  async requestWebApproval({ sessionId, participantId = '', turnId, member, toolName, summary, permissionRequest, executionMode = 'hitl', localEditPolicy = '', timeoutMs = 300000, signal }) {
+  async requestWebApproval({ sessionId, participantId = '', turnId, member, toolName, title = '', summary, permissionRequest, executionMode = 'hitl', localEditPolicy = '', forcePrompt = false, timeoutMs = 300000, signal }) {
     if (signal && signal.aborted) return 'cancelled';
     if (executionMode === 'no_tools') return 'rejected';
-    if (executionMode === 'readonly' || isSuperMasterRestrictedLocalEditPolicy(localEditPolicy)) {
+    if (!forcePrompt && (executionMode === 'readonly' || isSuperMasterRestrictedLocalEditPolicy(localEditPolicy))) {
       return isPermissionAllowedUnderLocalEditPolicy({ ...permissionRequest, toolName }, 'readonly')
         ? 'allowed-once'
         : 'rejected';
     }
-    if (executionMode === 'autopilot') return 'allowed-once';
+    if (!forcePrompt && executionMode === 'autopilot') return 'allowed-once';
 
-    const effectivePolicy = executionMode === 'readonly'
-      ? 'deny_unsafe'
-      : (executionMode === 'hitl' ? 'safe_auto_relay_rest' : (member && member.approvalPolicy));
-    const decision = evaluateApprovalPolicy({
-      approvalPolicy: effectivePolicy,
-      role: member && member.role,
-      toolName,
-      summary,
-    });
-    if (decision.action === 'allow') return 'allowed-once';
-    if (decision.action === 'reject') return 'rejected';
+    if (!forcePrompt) {
+      const effectivePolicy = executionMode === 'readonly'
+        ? 'deny_unsafe'
+        : (executionMode === 'hitl' ? 'safe_auto_relay_rest' : (member && member.approvalPolicy));
+      const decision = evaluateApprovalPolicy({
+        approvalPolicy: effectivePolicy, role: member && member.role, toolName, summary,
+      });
+      if (decision.action === 'allow') return 'allowed-once';
+      if (decision.action === 'reject') return 'rejected';
+    }
 
     const approvalId = `apr_${crypto.randomBytes(6).toString('hex')}`;
     return new Promise((resolve) => {
@@ -1438,7 +1438,7 @@ export class WebAgentHubBridge {
       });
       this.publishToSession(sessionId, 'turn.approval_request', turnId, {
         approvalId,
-        title: `确认操作：${toolName}`,
+        title: title || `确认操作：${toolName}`,
         summary: summary || `家里电脑请求执行 ${toolName}`,
         ...(participantId ? { participantId } : {}),
       });
@@ -3360,6 +3360,9 @@ export class WebAgentHubBridge {
           : (prReadyTool ? [prReadyTool] : []));
       if (payload.hubMemoryRecall === true && executionMode !== 'no_tools') {
         hubTools.push(buildReadMemoryTool(this, sessionId, turnId));
+      }
+      if (ordinaryDirectChat && !payload.sessionRole && env[TRUSTED_INTERACTIVE_START] === true && executionMode !== 'no_tools' && !isRelayOnly) {
+        hubTools.push(buildHandoffToChiefTool(this, { sessionId, turnId, participantId, member, executionMode, signal: abortController.signal, onTool: emitTool }));
       }
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext);
       activeState.githubProfileId = githubContext?.profileId || '';
