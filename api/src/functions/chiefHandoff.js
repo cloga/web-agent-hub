@@ -2,9 +2,9 @@
 
 const { app } = require('@azure/functions');
 const { authenticateHostRequestAsync, findMemberById } = require('../lib/auth');
-const { EXECUTION_MODES, sanitizeId } = require('../lib/protocol');
+const { sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
-const { isOrdinarySuperMaster } = require('../lib/superMaster');
+const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
 const { submitInteractiveSessionTurn } = require('./sessionQueue');
 
 const MAX_SUMMARY_CHARS = 200;
@@ -28,7 +28,7 @@ function formatHandoffPrompt({ sourceSession, sourceTurnId, summary, prompt, sco
 
 function findPrimaryChiefSession(sessions, memberId) {
   return (sessions || [])
-    .filter((s) => s && s.memberId === memberId && isOrdinarySuperMaster(s) && !s.hidden)
+    .filter((s) => s && s.memberId === memberId && isInteractiveSuperMasterSession(s))
     .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))[0]
     || null;
 }
@@ -120,7 +120,7 @@ async function handleChiefHandoff(request) {
   const turnBody = {
     prompt: formattedPrompt,
     clientItemId,
-    ...(scope === 'readonly' ? { executionMode: EXECUTION_MODES.READONLY } : {}),
+    ...(scope === 'readonly' ? { executionMode: 'readonly' } : {}),
   };
 
   const dispatched = await submitInteractiveSessionTurn(store, chiefSession, member, turnBody);

@@ -132,6 +132,19 @@ test('handleChiefHandoff returns 404 when member has no active Chief session', a
 
 test('handleChiefHandoff dispatches readonly and approved action handoffs to Chief with provenance', async (t) => {
   const store = await setupFixture(t);
+  await store.createSession({
+    sessionId: 's_chief_archived',
+    hostId: 'host-b',
+    memberId: 'owner-1',
+    isSuperMaster: true,
+    title: 'Chief (archived)',
+  });
+  const futureTs = new Date(Date.now() + 60_000).toISOString();
+  await store.updateSession('s_chief_archived', {
+    archivedAt: futureTs,
+    rolloverTargetId: 's_chief',
+    updatedAt: futureTs,
+  });
 
   const readonlyRes = await handleChiefHandoff(makeRequest({
     sourceSessionId: 's_ordinary',
@@ -144,6 +157,9 @@ test('handleChiefHandoff dispatches readonly and approved action handoffs to Chi
   assert.equal(readonlyRes.jsonBody.ok, true);
   assert.equal(readonlyRes.jsonBody.chiefSessionId, 's_chief');
   assert.equal(readonlyRes.jsonBody.scope, 'readonly');
+
+  const pendingReadonly = await store.getPendingTurn('host-b', readonlyRes.jsonBody.turnId);
+  assert.equal(pendingReadonly?.envelope?.payload?.executionMode, 'readonly');
 
   const actionRes = await handleChiefHandoff(makeRequest({
     sourceSessionId: 's_ordinary',
