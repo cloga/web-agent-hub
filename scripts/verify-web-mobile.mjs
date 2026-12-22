@@ -229,6 +229,11 @@ assert.match(css.slice(css.indexOf('.activity-trace {')).split('}')[0],
   }
 }
 
+// Favorites rows keep only open, new-chat (+), and star actions without the redundant three-dot drawer.
+if (/\bfavorite-more\b|\bfavorite-details\b/.test(favoritesJs) || /\bfavorite-more\b|\bfavorite-details\b/.test(favoritesCss)) {
+  errors.push('web/favorites.js and web/favorites.css must not render the removed .favorite-more button or .favorite-details drawer.');
+}
+
 // 5. Undefined CSS custom property check (catches typos like var(--ok))
 {
   const definedVars = new Set();
