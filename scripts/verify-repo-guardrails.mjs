@@ -553,10 +553,13 @@ export function verifyScheduledPatrolGuards(repoRoot = ROOT) {
     const rel = `api/src/functions/${ent.name}`;
     const source = fs.readFileSync(path.join(functionsDir, ent.name), 'utf8');
     const timerMatches = [...source.matchAll(/\bapp\.timer\s*\(\s*(['"`])([^'"`]+)\1/g)];
-    for (const match of timerMatches) {
+    for (let i = 0; i < timerMatches.length; i += 1) {
+      const match = timerMatches[i];
+      const nextMatch = timerMatches[i + 1];
       timersChecked += 1;
       const timerName = match[2];
-      const windowSlice = source.slice(match.index, match.index + 600);
+      const end = Math.min(match.index + 600, nextMatch ? nextMatch.index : source.length);
+      const windowSlice = source.slice(match.index, end);
       if (!/\bisScheduledPatrolsEnabled\s*\(/.test(windowSlice)) {
         violations.push(`${rel}: timer "${timerName}" must gate background patrol work with isScheduledPatrolsEnabled()`);
       }

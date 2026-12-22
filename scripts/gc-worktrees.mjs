@@ -66,6 +66,7 @@ export function classifyWorktree(entry, {
   isDirty,
   isMergedIntoBase,
   isUpstreamGone = false,
+  includeGone = false,
   exists = true,
 }) {
   const entryNorm = normPath(entry.path);
@@ -76,7 +77,8 @@ export function classifyWorktree(entry, {
   if (entry.locked) return { action: 'keep', reason: 'locked' };
   if (entry.prunable || !exists) return { action: 'prune', reason: 'missing_dir' };
   if (isDirty) return { action: 'keep', reason: 'dirty' };
-  if (!isMergedIntoBase && !isUpstreamGone) return { action: 'keep', reason: 'unmerged' };
+  const allowGone = includeGone && isUpstreamGone;
+  if (!isMergedIntoBase && !allowGone) return { action: 'keep', reason: isUpstreamGone ? 'upstream_gone_opt_in' : 'unmerged' };
   const reason = isMergedIntoBase
     ? (entry.detached ? 'clean_merged_detached' : 'clean_merged_branch')
     : 'clean_upstream_gone';
@@ -95,6 +97,7 @@ export function runWorktreeGc({
   repoRoot = ROOT,
   baseRef = 'origin/main',
   apply = false,
+  includeGone = false,
   cwd = process.cwd(),
   log = console.log,
 } = {}) {
@@ -140,12 +143,12 @@ export function runWorktreeGc({
         const ancestor = runGit(gitExe, repoRoot, ['merge-base', '--is-ancestor', entry.head, baseRef]);
         isMergedIntoBase = ancestor.status === 0;
       }
-      if (isMergedIntoBase || isUpstreamGone) {
+      if (isMergedIntoBase || (includeGone && isUpstreamGone)) {
         const status = runGit(gitExe, entry.path, ['status', '--porcelain'], 5_000);
         isDirty = status.status !== 0 || status.stdout.trim().length > 0;
       }
     }
-    const decision = classifyWorktree(entry, { mainPath, cwdPath: cwd, isDirty, isMergedIntoBase, isUpstreamGone, exists });
+    const decision = classifyWorktree(entry, { mainPath, cwdPath: cwd, isDirty, isMergedIntoBase, isUpstreamGone, includeGone, exists });
     if (decision.action === 'remove') removable.push({ ...entry, ...decision });
     else if (decision.action === 'prune') prunable.push({ ...entry, ...decision });
     else kept.push({ ...entry, ...decision });
@@ -187,5 +190,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(scriptPath
   const args = new Set(process.argv.slice(2));
   const baseIdx = process.argv.indexOf('--base');
   const baseRef = baseIdx >= 0 && process.argv[baseIdx + 1] ? process.argv[baseIdx + 1] : 'origin/main';
-  runWorktreeGc({ apply: args.has('--apply'), baseRef });
+  runWorktreeGc({ apply: args.has('--apply'), includeGone: args.has('--delete-gone'), baseRef });
 }

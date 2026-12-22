@@ -8,20 +8,20 @@ import { verifyScheduledPatrolGuards } from '../verify-repo-guardrails.mjs';
 
 test('parseWorktreeListPorcelain parses branches, detached HEAD, locked, and prunable entries', () => {
   const raw = [
-    'worktree C:/repo',
+    'worktree /repo',
     'HEAD 1111111111111111111111111111111111111111',
     'branch refs/heads/main',
     '',
-    'worktree C:/repo/.worktrees/merged-feat',
+    'worktree /repo/.worktrees/merged-feat',
     'HEAD 2222222222222222222222222222222222222222',
     'branch refs/heads/feat/merged',
     '',
-    'worktree C:/repo/.worktrees/detached-old',
+    'worktree /repo/.worktrees/detached-old',
     'HEAD 3333333333333333333333333333333333333333',
     'detached',
     'locked reason',
     '',
-    'worktree C:/repo/.worktrees/gone',
+    'worktree /repo/.worktrees/gone',
     'HEAD 4444444444444444444444444444444444444444',
     'detached',
     'prunable gitdir file points to non-existent location',
@@ -37,9 +37,9 @@ test('parseWorktreeListPorcelain parses branches, detached HEAD, locked, and pru
   assert.equal(entries[3].prunable, true);
 });
 
-test('classifyWorktree keeps main, cwd, dirty, locked, and unmerged worktrees; removes only clean merged', () => {
-  const mainPath = 'C:/repo';
-  const cwdPath = 'C:/repo/.worktrees/active';
+test('classifyWorktree keeps main, cwd, dirty, locked, unmerged, and default upstream-gone worktrees', () => {
+  const mainPath = '/repo';
+  const cwdPath = '/repo/.worktrees/active';
 
   assert.equal(
     classifyWorktree({ path: mainPath, branch: 'refs/heads/main', detached: false, locked: false, prunable: false },
@@ -52,44 +52,52 @@ test('classifyWorktree keeps main, cwd, dirty, locked, and unmerged worktrees; r
     'current_cwd',
   );
   assert.equal(
-    classifyWorktree({ path: 'C:/repo/.worktrees/dirty', branch: 'refs/heads/feat/x', detached: false, locked: false, prunable: false },
+    classifyWorktree({ path: '/repo/.worktrees/dirty', branch: 'refs/heads/feat/x', detached: false, locked: false, prunable: false },
       { mainPath, cwdPath, isDirty: true, isMergedIntoBase: true }).reason,
     'dirty',
   );
   assert.equal(
-    classifyWorktree({ path: 'C:/repo/.worktrees/wip', branch: 'refs/heads/feat/wip', detached: false, locked: false, prunable: false },
+    classifyWorktree({ path: '/repo/.worktrees/wip', branch: 'refs/heads/feat/wip', detached: false, locked: false, prunable: false },
       { mainPath, cwdPath, isDirty: false, isMergedIntoBase: false }).reason,
     'unmerged',
   );
   assert.equal(
-    classifyWorktree({ path: 'C:/repo/.worktrees/locked', branch: 'refs/heads/feat/l', detached: false, locked: true, prunable: false },
+    classifyWorktree({ path: '/repo/.worktrees/locked', branch: 'refs/heads/feat/l', detached: false, locked: true, prunable: false },
       { mainPath, cwdPath, isDirty: false, isMergedIntoBase: true }).reason,
     'locked',
   );
   assert.equal(
-    classifyWorktree({ path: 'C:/repo/.worktrees/missing', branch: '', detached: true, locked: false, prunable: true },
+    classifyWorktree({ path: '/repo/.worktrees/missing', branch: '', detached: true, locked: false, prunable: true },
       { mainPath, cwdPath, isDirty: false, isMergedIntoBase: false, exists: false }).action,
     'prune',
   );
 
   const removable = classifyWorktree(
-    { path: 'C:/repo/.worktrees/done', branch: 'refs/heads/feat/done', detached: false, locked: false, prunable: false },
+    { path: '/repo/.worktrees/done', branch: 'refs/heads/feat/done', detached: false, locked: false, prunable: false },
     { mainPath, cwdPath, isDirty: false, isMergedIntoBase: true },
   );
   assert.equal(removable.action, 'remove');
   assert.equal(removable.reason, 'clean_merged_branch');
   assert.equal(removable.branchName, 'feat/done');
 
-  const squashMerged = classifyWorktree(
-    { path: 'C:/repo/.worktrees/squashed', branch: 'refs/heads/feat/squashed', detached: false, locked: false, prunable: false },
+  // Upstream [gone] is kept by default to prevent deleting unmerged local commits.
+  const goneDefault = classifyWorktree(
+    { path: '/repo/.worktrees/squashed', branch: 'refs/heads/feat/squashed', detached: false, locked: false, prunable: false },
     { mainPath, cwdPath, isDirty: false, isMergedIntoBase: false, isUpstreamGone: true },
   );
-  assert.equal(squashMerged.action, 'remove');
-  assert.equal(squashMerged.reason, 'clean_upstream_gone');
-  assert.equal(squashMerged.branchName, 'feat/squashed');
+  assert.equal(goneDefault.action, 'keep');
+  assert.equal(goneDefault.reason, 'upstream_gone_opt_in');
+
+  const goneOptIn = classifyWorktree(
+    { path: '/repo/.worktrees/squashed', branch: 'refs/heads/feat/squashed', detached: false, locked: false, prunable: false },
+    { mainPath, cwdPath, isDirty: false, isMergedIntoBase: false, isUpstreamGone: true, includeGone: true },
+  );
+  assert.equal(goneOptIn.action, 'remove');
+  assert.equal(goneOptIn.reason, 'clean_upstream_gone');
+  assert.equal(goneOptIn.branchName, 'feat/squashed');
 });
 
-test('verifyScheduledPatrolGuards rejects unguarded app.timer and passes guarded timers', () => {
+test('verifyScheduledPatrolGuards rejects unguarded app.timer even when followed by a guarded timer', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'patrol-guard-'));
   try {
     const fnDir = path.join(tmp, 'api', 'src', 'functions');
@@ -98,6 +106,13 @@ test('verifyScheduledPatrolGuards rejects unguarded app.timer and passes guarded
       app.timer('sneakyPatrol', {
         schedule: '0 */5 * * * *',
         handler: async () => { await runExpensivePatrol(); },
+      });
+      app.timer('guardedPatrol', {
+        schedule: '0 */15 * * * *',
+        handler: async () => {
+          if (!isScheduledPatrolsEnabled()) return;
+          await runOtherPatrol();
+        },
       });
     `);
     assert.throws(() => verifyScheduledPatrolGuards(tmp), /sneakyPatrol/);
