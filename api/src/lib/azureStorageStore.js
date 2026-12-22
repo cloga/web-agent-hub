@@ -879,35 +879,25 @@ class AzureStorageStore {
     const cap = Math.max(1, Math.min(50, Number(limit) || 20));
     if (metadataOnly) return this._listPendingTurnRefs(filter, cap, now, deadlineMs);
     await this._ensureInit();
-    const out = [];
+    const candidates = [];
     const expiredRows = [];
-    for await (const entity of this.messagesTable.listEntities({
-      queryOptions: { filter },
-    })) {
+    for await (const entity of this.messagesTable.listEntities({ queryOptions: { filter } })) {
       const exp = Date.parse(entity.expiresAt || '');
-      if (Number.isFinite(exp) && exp <= now) {
-        expiredRows.push({ rowKey: entity.rowKey, etag: entity.etag });
-        continue;
-      }
-      if (entity.ackedAt) continue;
+      if (Number.isFinite(exp) && exp <= now) { expiredRows.push({ rowKey: entity.rowKey, etag: entity.etag }); continue; }
+      if (!entity.ackedAt) candidates.push(entity);
+    }
+    const out = (await mapWithConcurrency(candidates, WORK_ORDER_BLOB_READ_CONCURRENCY, async (entity) => {
       try {
         const unpacked = unpackMessagePayloadFromTable(entity);
-        let raw = unpacked.json;
-        if (unpacked.mode === 'blob' && unpacked.blobKey) {
-          raw = (await this._downloadJsonBlob(unpacked.blobKey)).toString('utf8');
-        }
-        if (!raw) continue;
+        const raw = (unpacked.mode === 'blob' && unpacked.blobKey)
+          ? (await this._downloadJsonBlob(unpacked.blobKey)).toString('utf8') : unpacked.json;
+        if (!raw) return null;
         const parsed = JSON.parse(raw);
         const recExp = Date.parse(parsed.expiresAt || '');
-        if (Number.isFinite(recExp) && recExp <= now) {
-          expiredRows.push({ rowKey: entity.rowKey, etag: entity.etag });
-          continue;
-        }
-        out.push(parsed);
-      } catch {
-        // skip malformed entry
-      }
-    }
+        if (Number.isFinite(recExp) && recExp <= now) { expiredRows.push({ rowKey: entity.rowKey, etag: entity.etag }); return null; }
+        return parsed;
+      } catch { return null; }
+    })).filter(Boolean);
     for (const { rowKey, etag } of expiredRows) {
       // Don't delete a new fenced reservation that replaced the expired list result.
       await this.messagesTable.deleteEntity(pk, rowKey, { etag }).catch((error) => {
@@ -2034,28 +2024,25 @@ class AzureStorageStore {
     await this._ensureInit();
     const mid = sanitizeId(memberId);
     const gtype = String(gameType || '').trim().toLowerCase();
-    const out = [];
-    for await (const entity of this.sessionsTable.listEntities({
-      queryOptions: { filter: "PartitionKey eq 'game'" },
-    })) {
+    const filter = (!includeAll && mid) ? `PartitionKey eq 'game' and memberId eq '${escapeOdata(mid)}'` : "PartitionKey eq 'game'";
+    const candidates = [];
+    for await (const entity of this.sessionsTable.listEntities({ queryOptions: { filter } })) {
+      if (gtype && entity.gameType && String(entity.gameType).toLowerCase() !== gtype) continue;
+      candidates.push(entity);
+    }
+    const decoded = await mapWithConcurrency(candidates, WORK_ORDER_BLOB_READ_CONCURRENCY, async (entity) => {
       try {
         const unpacked = unpackMessagePayloadFromTable(entity);
-        let raw = unpacked.json;
-        if (unpacked.mode === 'blob' && unpacked.blobKey) {
-          const client = this.blobContainer.getBlockBlobClient(unpacked.blobKey);
-          const buf = await client.downloadToBuffer();
-          raw = buf.toString('utf8');
-        }
-        if (!raw) continue;
+        const raw = (unpacked.mode === 'blob' && unpacked.blobKey)
+          ? (await this.blobContainer.getBlockBlobClient(unpacked.blobKey).downloadToBuffer()).toString('utf8') : unpacked.json;
+        if (!raw) return null;
         const parsed = JSON.parse(raw);
-        if (!includeAll && mid && parsed.memberId !== mid) continue;
-        if (gtype && String(parsed.gameType || '').toLowerCase() !== gtype) continue;
-        out.push(parsed);
-      } catch {
-        // skip malformed
-      }
-    }
-    return out
+        if (!includeAll && mid && parsed.memberId !== mid) return null;
+        if (gtype && String(parsed.gameType || '').toLowerCase() !== gtype) return null;
+        return parsed;
+      } catch { return null; }
+    });
+    return decoded.filter(Boolean)
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
       .slice(0, Math.max(1, Math.min(100, Number(limit) || 40)));
   }
