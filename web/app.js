@@ -6925,6 +6925,10 @@
     return !username && !password;
   }
 
+  function isStandaloneCodeUrl(target, options) {
+    return !/[{}"']/.test(target) && isMarkdownWebUrl(target, options);
+  }
+
   function trimBareUrl(candidate) {
     const pairs = { '(': ')', '[': ']', '{': '}' };
     const stack = [];
@@ -7024,9 +7028,17 @@
         if (span) tokenRe.lastIndex = span.end;
         if (span && !options.plainText) {
           appendMarkdownText(parent, text.slice(match.index, opening), false);
+          const codeText = text.slice(span.openEnd, span.close).replace(/\n/g, ' ');
           const code = document.createElement('code');
-          code.textContent = text.slice(span.openEnd, span.close).replace(/\n/g, ' ');
-          parent.appendChild(code);
+          code.textContent = codeText;
+          const trimmed = codeText.trim();
+          if (isStandaloneCodeUrl(trimmed, options)) {
+            const link = createNavigationLink(trimmed);
+            link.appendChild(code);
+            parent.appendChild(link);
+          } else {
+            parent.appendChild(code);
+          }
         } else {
           appendMarkdownText(parent, text.slice(match.index, tokenRe.lastIndex), options.plainText);
         }

@@ -236,10 +236,12 @@ test('autolinks encoded URLs, query strings, hashes and trailing slashes without
   assert.equal(root.textContent, text.replace(`<${artifact}>`, artifact));
 });
 
-test('does not link code spans or either fence type, even inside quotes', () => {
+test('links standalone web URL code spans while keeping commands, templates, and fences inert', () => {
+  const inlineUrl = 'https://artifacts.turing.azure.com/sites/lochen-bizchat-migration-val-20261222-bc0d194a/';
   const outside = 'https://example.test/visible';
   const text = [
-    'Use `https://example.test/inline` and `` ` https://example.test/double ``.',
+    `Use \`${inlineUrl}\` and \`\` \` https://example.test/double \`\`.`,
+    'Command `curl https://example.test/cmd` and template `https://example.test/items/{id}` and unsafe `javascript:alert(1)`.',
     'Across `two lines:',
     'https://example.test/multiline`.',
     '```sh',
@@ -257,11 +259,29 @@ test('does not link code spans or either fence type, even inside quotes', () => 
     '  ```',
     outside,
   ].join('\n');
-  assertLinks(render(text), [outside]);
+  const rendered = render(text);
+  assertLinks(rendered, [inlineUrl, outside]);
+  const [inlineLink] = findLinks(rendered);
+  assert.equal(inlineLink.children.length, 1);
+  assert.equal(inlineLink.children[0].tagName, 'code');
+  assert.equal(inlineLink.children[0].textContent, inlineUrl);
   const user = element('root');
   scope.renderUser(user, text);
   assertLinks(user, [outside]);
   assert.equal(user.textContent, text);
+});
+
+test('inline-code URL linking honors readOnly credential guard and never nests links inside Markdown labels', () => {
+  const credUrl = 'https://user:pass@example.test/private';
+  const okUrl = 'https://example.test/report';
+  const readonly = element('root');
+  scope.render(readonly, `\`${credUrl}\` \`${okUrl}\``, [], { readOnly: true, lightweightCode: true });
+  assertLinks(readonly, [okUrl]);
+
+  const explicit = render(`[\`${okUrl}\`](https://example.test/dest)`);
+  assertLinks(explicit, ['https://example.test/dest']);
+  const [link] = findLinks(explicit);
+  assert.equal(find(link, 'code')?.textContent, okUrl);
 });
 
 test('honors Markdown links and images without autolinking their labels or destinations', () => {
