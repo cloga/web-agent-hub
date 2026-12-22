@@ -5082,7 +5082,7 @@
     });
   }
 
-  const hubFavorites = window.HubFavorites.createFavoritesController({ state, els, embedMode, api: (...a) => api(...a), nav, renderSessions, refreshSessionsStatus, selectSession: (...a) => selectSession(...a), createNewSession: (...a) => createNewSession(...a), toggleSidebar, uncollapseMachineForHost, setWorkspaceExpanded, createSidebarSection, createSidebarSessionMeta, createSidebarLeadingIcon, createActionSvg, resolveUnifiedSessionStatus, formatRelativeTime, createDragHandleIcon, bindSidebarReorder });
+  const hubFavorites = window.HubFavorites.createFavoritesController({ state, els, embedMode, api: (...a) => api(...a), nav, renderSessions, refreshSessionsStatus, selectSession: (...a) => selectSession(...a), createNewSession: (...a) => createNewSession(...a), toggleSidebar, createSidebarSection, createSidebarSessionMeta, createSidebarLeadingIcon, createActionSvg, resolveUnifiedSessionStatus, formatRelativeTime, createDragHandleIcon, bindSidebarReorder });
   const currentFavorites = () => hubFavorites.currentFavorites();
   const fetchSidebarSessions = () => hubFavorites.fetchSidebarSessions();
   function createMachineSessionItem(row, status, hostId, dshSessionId, sessionId, title, ...actions) {
@@ -5197,7 +5197,6 @@
     const isMachineViewActive = !isGameRoomActive && !isRoomActive && !isSuperMasterActive
       && activeSession?.sessionRole !== 'project_coordinator' && !isWorkOrderExecutionSession(activeSession);
     const favoriteSelected = hubFavorites.isFavoriteSelected(isMachineViewActive, activeSession);
-    const locatedSessionId = hubFavorites.getLocatedSessionId();
 
     // Pinned single Super Master entry at the very top of the sidebar
     const primarySmSession = getCurrentSuperMasterSession();
@@ -5885,7 +5884,6 @@
         if (!isWorkOrderExecutionSession(session)) hostSessions.push(session);
         else if (session.dshSessionId) executionNativeIds.add(session.dshSessionId);
       }
-      const locatedBinding = hostSessions.find((session) => session.sessionId === locatedSessionId);
       const webByDshId = new Map();
       const allWebByDshId = new Map();
       for (const s of hostSessions) {
@@ -5893,7 +5891,7 @@
         if (!allWebByDshId.has(s.dshSessionId)) allWebByDshId.set(s.dshSessionId, []);
         allWebByDshId.get(s.dshSessionId).push(s);
         const prev = webByDshId.get(s.dshSessionId);
-          const preferredBinding = locatedBinding?.dshSessionId === s.dshSessionId ? locatedBinding.sessionId : state.activeSessionId;
+        const preferredBinding = state.activeSessionId;
         if (
           !prev
           || s.sessionId === preferredBinding
@@ -6084,8 +6082,7 @@
         }
         for (const s of hostSessions) {
           if (matchedWebIds.has(s.sessionId)) continue;
-          if ((s.dshSessionId && s.dshSessionId === locatedBinding?.dshSessionId && s !== locatedBinding)
-            || (s.dshSessionId && seenDsh.has(s.dshSessionId))) {
+          if (s.dshSessionId && seenDsh.has(s.dshSessionId)) {
             matchedWebIds.add(s.sessionId);
             continue;
           }

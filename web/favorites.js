@@ -47,8 +47,6 @@
       selectSession,
       createNewSession,
       toggleSidebar,
-      uncollapseMachineForHost,
-      setWorkspaceExpanded,
       createSidebarSection,
       createSidebarSessionMeta,
       createSidebarLeadingIcon,
@@ -65,8 +63,8 @@
       if (favorites?.member !== state.member) {
         favorites = {
           member: state.member, snapshot: null, request: 0, applied: 0, listApplied: 0, invalidatedThrough: 0,
-          error: '', pending: false, collapsed: loadFavoritesCollapsed(), expanded: false, details: '',
-          selectedKey: '', locatedSessionId: '', itemRevisions: new Map(), openIntent: null, openedBinding: null,
+          error: '', pending: false, collapsed: loadFavoritesCollapsed(), expanded: false,
+          selectedKey: '', itemRevisions: new Map(), openIntent: null, openedBinding: null,
         };
       }
       return favorites;
@@ -224,39 +222,10 @@
 
     function decorateMachineSessionItem(wrap, row, hostId, dshSessionId, sessionId, title) {
       const key = favoriteKey(hostId, dshSessionId, sessionId);
-      row.dataset.favoriteOriginal = key;
       row.dataset.favoriteControl = `original:${key}`;
-      if (dshSessionId) row.dataset.favoriteNative = JSON.stringify([hostId, dshSessionId]);
       if (!embedMode && state.member) {
         wrap.classList.add('has-favorite-star');
         wrap.appendChild(createFavoriteStar(key, title, 'tree'));
-      }
-    }
-
-    function locateFavorite(item) {
-      const host = state.hosts.find((entry) => entry.hostId === item.hostId);
-      if (!host?.online) return;
-      const workspace = host.workspaceTree?.find((ws) => (ws.sessions || []).some((s) => s.sessionId === item.dshSessionId))
-        || host.workspaceTree?.find((ws) => ws.workspaceId === item.workspaceId);
-      const wsKey = `${item.hostId}:${workspace?.workspaceId || '__web_loose__'}`;
-      currentFavorites().locatedSessionId = item.sessionId;
-      currentFavorites().selectedKey = '';
-      state.machinesSectionCollapsed = false;
-      uncollapseMachineForHost(item.hostId);
-      state.collapsedAgents.delete(item.hostId);
-      setWorkspaceExpanded(wsKey, true);
-      state.expandedSessionLists.add(wsKey);
-      renderSessions();
-      const rows = Array.from(els.sessionList.querySelectorAll('[data-favorite-original]'));
-      const row = rows.find((entry) => entry.dataset.favoriteOriginal === item.key)
-        || (!item.sessionId && item.dshSessionId
-          && rows.find((entry) => entry.dataset.favoriteNative === JSON.stringify([item.hostId, item.dshSessionId])));
-      if (row) {
-        row.focus({ preventScroll: true });
-        row.scrollIntoView({ block: 'center' });
-      } else {
-        currentFavorites().error = 'notInTree';
-        renderSessions();
       }
     }
 
@@ -411,24 +380,12 @@
         newChatBtn.appendChild(createActionSvg('plus'));
         newChatBtn.addEventListener('click', () => startNewSessionFromFavorite(item));
 
-        const details = document.createElement('button');
-        details.type = 'button';
-        details.className = 'favorite-icon favorite-more';
-        details.dataset.favoriteControl = `details:${item.key}`;
-        details.setAttribute('aria-label', nav('details', item.title));
-        details.setAttribute('aria-expanded', String(view.details === item.key));
-        details.title = fullPath;
-        details.appendChild(createActionSvg('more'));
-        details.addEventListener('click', () => {
-          view.details = view.details === item.key ? '' : item.key;
-          renderSessions();
-        });
         let dragHandle = null;
         if (canDragReorder) {
           dragHandle = createDragHandleIcon(nav('dragFavorite'));
           row.appendChild(dragHandle);
         }
-        row.append(button, newChatBtn, createFavoriteStar(item.key, item.title, 'favorites'), details);
+        row.append(button, newChatBtn, createFavoriteStar(item.key, item.title, 'favorites'));
         if (canDragReorder) {
           bindSidebarReorder({
             itemEl: group,
@@ -443,27 +400,6 @@
           });
         }
         group.appendChild(row);
-        if (view.details === item.key) {
-          const panel = document.createElement('div');
-          panel.className = 'favorite-details';
-          const pathLabel = document.createElement('div');
-          pathLabel.textContent = fullPath;
-          panel.appendChild(pathLabel);
-          for (const [id, text, disabled, onClick] of [
-            ['locate', nav('locate'), !item.online, () => locateFavorite(item)],
-            ['up', nav('up'), view.pending || !items[index - 1], () => editFavorite({ action: 'move', key: item.key, anchor: items[index - 1].key, position: 'before' })],
-            ['down', nav('down'), view.pending || !items[index + 1], () => editFavorite({ action: 'move', key: item.key, anchor: items[index + 1].key, position: 'after' })],
-          ]) {
-            const action = document.createElement('button');
-            action.type = 'button';
-            action.dataset.favoriteControl = `${id}:${item.key}`;
-            action.textContent = text;
-            action.setAttribute('aria-disabled', String(disabled));
-            if (!disabled) action.addEventListener('click', onClick);
-            panel.appendChild(action);
-          }
-          group.appendChild(panel);
-        }
         section.appendChild(group);
       }
       if (items.length > 8) {
@@ -491,12 +427,6 @@
           : item.hostId === activeSession.hostId && item.dshSessionId && item.dshSessionId === activeSession.dshSessionId)));
     }
 
-    function getLocatedSessionId() {
-      const view = currentFavorites();
-      return !embedMode && view.snapshot?.items.some((item) => item.sessionId === view.locatedSessionId)
-        ? view.locatedSessionId : '';
-    }
-
     function onSessionDeleted(sessionId) {
       if (embedMode) return;
       const view = currentFavorites();
@@ -509,7 +439,6 @@
       if (embedMode) return;
       const view = currentFavorites();
       view.selectedKey = favoriteSource;
-      view.locatedSessionId = '';
       view.openIntent = null;
     }
 
@@ -534,7 +463,6 @@
       renderSection,
       startNewSessionFromFavorite,
       isFavoriteSelected,
-      getLocatedSessionId,
       onSessionDeleted,
       onSelectSession,
       onOffline,

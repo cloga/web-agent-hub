@@ -82,7 +82,6 @@
 }
 
 .favorite-source,
-.favorite-details,
 .favorite-notice {
   color: var(--text-muted);
   font-size: 11px;
@@ -112,8 +111,7 @@
 }
 
 .favorite-icon:hover,
-.favorite-icon[aria-pressed="true"],
-.favorite-more[aria-expanded="true"] {
+.favorite-icon[aria-pressed="true"] {
   color: var(--accent);
 }
 
@@ -124,8 +122,7 @@
   transition: opacity 0.14s ease;
 }
 
-.favorite-row:is(:hover, :focus-within) .favorite-icon,
-.favorite-row .favorite-more[aria-expanded="true"] {
+.favorite-row:is(:hover, :focus-within) .favorite-icon {
   opacity: 1;
   pointer-events: auto;
 }
@@ -141,8 +138,7 @@
 }
 
 .favorite-icon[aria-disabled="true"],
-.favorite-open[aria-disabled="true"],
-.favorite-details button[aria-disabled="true"] {
+.favorite-open[aria-disabled="true"] {
   opacity: 0.6;
   cursor: default;
 }
@@ -205,27 +201,12 @@
   }
 }
 
-.favorite-notice,
-.favorite-details {
+.favorite-notice {
   padding: 4px 6px;
 }
 
 .favorite-notice[role="alert"] {
   color: var(--danger);
-}
-
-.favorite-details button {
-  min-height: 32px;
-  margin-right: 4px;
-  padding: 0 6px;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text);
-  font-size: 12px;
-}
-
-.favorite-details button:hover {
-  background: var(--bg);
 }
 
 @media (max-width: 768px), (hover: none) {
