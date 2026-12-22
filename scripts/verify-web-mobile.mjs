@@ -117,6 +117,7 @@ for (const [name, src] of [
   ['web/composer-menus.js', fs.readFileSync(path.join(root, 'web', 'composer-menus.js'), 'utf8')],
   ['web/live-stream-timeline.js', timelineJs],
   ['web/projects.js', projectsJs],
+  ['web/favorites.js', fs.readFileSync(path.join(root, 'web', 'favorites.js'), 'utf8')],
   ['web/direct-history.js', fs.readFileSync(path.join(root, 'web', 'direct-history.js'), 'utf8')],
   ['web/host-switcher.js', fs.readFileSync(path.join(root, 'web', 'host-switcher.js'), 'utf8')],
   ...(gameRoomJs !== null ? [['web/game-room.js', gameRoomJs]] : []),
@@ -136,9 +137,11 @@ for (const [name, src] of [
     errors.push(`${name}: forbidden DOM HTML sink (innerHTML/outerHTML/insertAdjacentHTML) found.`);
   }
 }
+const favoritesJs = fs.readFileSync(path.join(root, 'web', 'favorites.js'), 'utf8');
+const favoritesCss = fs.readFileSync(path.join(root, 'web', 'favorites.css'), 'utf8');
 const hostSwitcherJs = fs.readFileSync(path.join(root, 'web', 'host-switcher.js'), 'utf8');
 const hostSwitcherCss = fs.readFileSync(path.join(root, 'web', 'host-switcher.css'), 'utf8');
-if (/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(azureJs + copilotAuthJs + inboxJs + projectsJs + hostSwitcherJs + (gameRoomJs || '') + (mcpSettingsJs || ''))) {
+if (/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(azureJs + copilotAuthJs + inboxJs + projectsJs + favoritesJs + hostSwitcherJs + (gameRoomJs || '') + (mcpSettingsJs || ''))) {
   errors.push('Web modules: inline styles and event attributes are forbidden.');
 }
 if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(html) || /\s(?:style|on\w+)\s*=\s*["']/i.test(html)) {
@@ -228,7 +231,7 @@ assert.match(css.slice(css.indexOf('.activity-trace {')).split('}')[0],
   for (const m of css.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
     definedVars.add(m[1]);
   }
-  for (const [cssName, cssSrc] of [['web/styles.css', css], ['web/host-switcher.css', hostSwitcherCss]]) {
+  for (const [cssName, cssSrc] of [['web/styles.css', css], ['web/favorites.css', favoritesCss], ['web/host-switcher.css', hostSwitcherCss]]) {
     for (const m of cssSrc.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
       if (!definedVars.has(m[1])) {
         errors.push(`${cssName}: undefined CSS custom property ${m[1]} referenced.`);
@@ -591,14 +594,14 @@ if (!staticOnly) {
     assert.equal(layout.hoverWidth, layout.widths[0], `${label}: hover must not shrink title.`);
     assert.equal(layout.focusWidth, layout.widths[0], `${label}: keyboard focus must not shrink title.`);
     assert.equal(layout.overflow, false, `${label}: nested sidebar must not overflow horizontally.`);
-    assert.deepEqual(layout.sectionDividers, [0, 0, 1, 0], `${label}: only the pinned entry has a divider.`);
+    assert.deepEqual(layout.sectionDividers, [1, 0, 0, 0, 0], `${label}: only the pinned entry has a divider.`);
     assert.equal(layout.offlineDivider, 'dashed', `${label}: disconnected agents remain visually separate.`);
     assert.equal(layout.noTopGuides, true, `${label}: first-level lists must not draw a vertical guide.`);
     assert.equal(layout.nestedGuides, true, `${label}: expanded nested groups must retain their vertical guides.`);
     assert.equal(layout.sidebarVisible, true, `${label}: measure an open, visible sidebar.`);
     assert.equal(layout.leadingDisclosures, true, `${label}: foldable titles must begin with a chevron SVG.`);
     for (const coordinates of [layout.topIcons, layout.topLabels]) {
-      assert.equal(coordinates.length, 4, `${label}: all member-visible top-level entries must render.`);
+      assert.equal(coordinates.length, 5, `${label}: all member-visible top-level entries must render.`);
       assert.ok(Math.max(...coordinates) - Math.min(...coordinates) <= 2, `${label}: top-level axes must align within 2px (${coordinates}).`);
     }
     assert.ok(layout.wsCounts.length >= 2, `${label}: measure both regular and Web chats workspace counts.`);
@@ -625,7 +628,7 @@ if (!staticOnly) {
         assert.equal(interaction.clearOfTitle, true, `${label}: overlay/fade must not cover the title.`);
       }
     }
-    for (const { label: rowLabel, state, count, mobile, idle, hover, focus } of layout.actionRows) {
+    for (const { label: rowLabel, state, count, star, mobile, idle, hover, focus } of layout.actionRows) {
       const transparent = 'rgba(0, 0, 0, 0)';
       const selected = state === 'current' || state === 'wrapper-active';
       for (const [interaction, row] of Object.entries({ idle, hover, focus })) {
@@ -633,15 +636,20 @@ if (!staticOnly) {
         assert.equal(row.count, count, `${context}: exercise the expected action count.`);
         assert.equal(row.marked, selected, `${context}: keep the selection stripe only on selected rows.`);
         if (selected) assert.notEqual(row.itemBackground, transparent, `${context}: selected rows must retain their tint.`);
+        assert.equal(row.hasStar, star, `${context}: measure the actual star layout.`);
         assert.equal(row.actionsVisible, mobile || interaction !== 'idle', `${context}: action visibility.`);
         if (mobile) {
           assert.deepEqual([row.actionBackground, row.fadeBackground, row.actionImage, row.fadeImage],
             [transparent, transparent, 'none', 'none'], `${context}: touch actions and fade must not paint a backdrop.`);
           assert.ok(row.fitsButtons, `${context}: action group must fit its buttons.`);
-          assert.ok(row.clearOfTitle, `${context}: actions must sit clear of the title.`);
-          const minTitle = state === 'narrow' ? 90 : 110;
-          assert.ok(row.singleRow && row.rowHeight >= 42 && row.rowHeight <= 44 && row.titleWidth >= minTitle,
-            `${context}: expected a centered ~42px row and >=${minTitle}px title, measured ${row.rowHeight}px / ${row.titleWidth}px.`);
+          assert.deepEqual([row.clearOfTitle, row.starClear, row.starAlignedWithActions], [true, true, true],
+            `${context}: actions and star must sit clear of the title and align with each other.`);
+          if (state === 'narrow') {
+            assert.ok(!row.singleRow && row.fallbackSpaced, `${context}: narrow fallback must have breathing room above and below.`);
+          } else {
+            assert.ok(row.singleRow && row.rowHeight >= 42 && row.rowHeight <= 44 && row.titleWidth >= 110,
+              `${context}: expected a centered ~42px row and >=110px title, measured ${row.rowHeight}px / ${row.titleWidth}px.`);
+          }
         } else if (row.actionsVisible) {
           assert.equal(row.rowBackground, transparent, `${context}: the wrapper must own the painted backdrop.`);
           assert.notEqual(row.itemBackground, transparent, `${context}: expected a painted hover/focus surface.`);

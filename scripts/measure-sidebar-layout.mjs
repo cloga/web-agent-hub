@@ -45,6 +45,7 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
         const actions = item.querySelector('.tree-session-actions');
         const box = actions.getBoundingClientRect();
         const fade = getComputedStyle(actions, '::before');
+        const star = item.querySelector('.favorite-star')?.getBoundingClientRect();
         const buttons = [...actions.querySelectorAll('button')];
         const rowBox = row.getBoundingClientRect();
         const itemStyle = getComputedStyle(item);
@@ -63,7 +64,11 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
           fitsButtons: Math.abs(box.width - buttons.reduce((sum, button) => sum + button.getBoundingClientRect().width, 0)) <= 0.1,
           rowHeight: rowBox.height, titleWidth: title.width,
           clearOfTitle: separate({ ...box.toJSON(), left: box.left - parseFloat(fade.width) }, title),
+          hasStar: Boolean(star),
+          starClear: !star || (separate(star, title) && separate(star, box)),
+          starAlignedWithActions: !star || centered(star, box),
           singleRow: centered(title, box) && centered(title, rowBox),
+          fallbackSpaced: title.top - rowBox.top >= 4 && box.top > title.bottom && rowBox.bottom - box.bottom >= 4,
         };
       })()`);
       const idle = await measure();
@@ -83,7 +88,7 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
         else row.setAttribute('aria-current', current);
         item.parentElement.style.inlineSize = inlineSize;
       })()`);
-      results.push({ label, state, count, mobile: touch || viewport <= 768, idle, hover, focus });
+      results.push({ label, state, count, star: selector !== room, mobile: touch || viewport <= 768, idle, hover, focus });
     }
   }
   await evaluate(`(() => {
@@ -100,8 +105,10 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
   const composerMenusJs = fs.readFileSync(new URL('../web/composer-menus.js', import.meta.url), 'utf8');
   const timelineJs = fs.readFileSync(new URL('../web/live-stream-timeline.js', import.meta.url), 'utf8');
   const directHistoryJs = fs.readFileSync(new URL('../web/direct-history.js', import.meta.url), 'utf8');
+  const favoritesJs = fs.readFileSync(new URL('../web/favorites.js', import.meta.url), 'utf8');
   const hostSwitcherJs = fs.readFileSync(new URL('../web/host-switcher.js', import.meta.url), 'utf8');
   const timelineCss = fs.readFileSync(new URL('../web/live-stream-timeline.css', import.meta.url), 'utf8');
+  const favoritesCss = fs.readFileSync(new URL('../web/favorites.css', import.meta.url), 'utf8');
   const hostSwitcherCss = fs.readFileSync(new URL('../web/host-switcher.css', import.meta.url), 'utf8');
   const browserPath = [
     process.env.BROWSER_PATH,
@@ -120,6 +127,9 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     } else if (req.url === '/live-stream-timeline.css') {
       res.setHeader('Content-Type', 'text/css');
       res.end(timelineCss);
+    } else if (req.url === '/favorites.css') {
+      res.setHeader('Content-Type', 'text/css');
+      res.end(favoritesCss);
     } else if (req.url === '/host-switcher.css') {
       res.setHeader('Content-Type', 'text/css');
       res.end(hostSwitcherCss);
@@ -223,10 +233,11 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       await evaluate(composerMenusJs);
       await evaluate(timelineJs);
       await evaluate(directHistoryJs);
+      await evaluate(favoritesJs);
       await evaluate(hostSwitcherJs);
       await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
-      refreshSessionsStatus, deleteWebSession, toggleSidebar,
+      refreshSessionsStatus, deleteWebSession, currentFavorites, toggleSidebar,
       renderMessages, buildSuperMasterOrders, handleHubEvent, upsertSessionStream, stageCompletedReply,
       loadMessages, loadEarlierMessages, boundMessageWindow, refreshSessionsStatus, loadSessions,
       updateLiveSingleStreamRowInPlace, updateLiveRoomStreamRowInPlace,

@@ -39,8 +39,8 @@ test('the Project Lead composer consumes a grant once and never into another ses
   }
 });
 
-test('sidebar section order excludes Favorites and mounts Machines first', () => {
-  const expected = ['machines', 'rooms', 'super-master', 'projects', 'game-room'];
+test('sidebar section order restores Favorites and places Machines last', () => {
+  const expected = ['super-master', 'projects', 'favorites', 'rooms', 'game-room', 'machines'];
   const context = vm.createContext({});
   const renderStart = app.indexOf('  function renderSessions(');
   vm.runInContext(app.slice(app.indexOf('  const SIDEBAR_SECTION_ORDER'), renderStart), context);
@@ -51,35 +51,93 @@ test('sidebar section order excludes Favorites and mounts Machines first', () =>
   const renderer = app.slice(renderStart, app.indexOf('  function renderSidebarDisclosure('));
   const mount = renderer.match(/for \(const section of orderSidebarSections\(\{[\s\S]+?\n    \}\)\) \{\s+els\.sessionList\.appendChild\(section\);\s+\}/);
   assert.ok(mount, 'renderSessions must mount through orderSidebarSections');
-  const nodes = { machinesSec: expected[0], roomSec: expected[1],
-    smSec: expected[2], projectSection: expected[3], gameNavSec: expected[4] };
+  const nodes = { smSec: expected[0], projectSection: expected[1],
+    roomSec: expected[3], gameNavSec: expected[4], machinesSec: expected[5],
+    isMachineViewActive: false, activeSession: null, hubFavorites: { renderSection: () => expected[2] } };
   const mounted = [];
   vm.runInNewContext(mount[0], { ...nodes, orderSidebarSections: context.orderSidebarSections,
     els: { sessionList: { appendChild: (node) => mounted.push(node) } } });
   assert.deepEqual(mounted, expected);
   assert.deepEqual(Array.from(renderer.matchAll(/els\.sessionList\.appendChild\((\w+)\)/g), ([, node]) => node),
-    ['empty', 'section', 'offlineSection']);
+    ['favoritesSection', 'empty', 'section', 'offlineSection']);
 });
 
-test('ordinary sidebar session reads ignore stale responses and respond to account changes', async () => {
+test('ordinary sidebar session reads ignore stale responses, hydrate favorites, and respond to account changes', async () => {
+  const favoritesSrc = fs.readFileSync(new URL('../../web/favorites.js', import.meta.url), 'utf8');
   const state = { member: { memberId: 'owner' } };
   const pending = [];
-  const context = vm.createContext({ state, api: (route) => {
-    assert.equal(route, '/api/sessions');
-    return new Promise((resolve) => pending.push(resolve));
-  } });
-  vm.runInContext(app.slice(app.indexOf('  let sidebarSessionsRequest'), app.indexOf('  function createMachineSessionItem(')), context);
-  const older = context.fetchSidebarSessions();
-  const newer = context.fetchSidebarSessions();
-  const response = { memberId: 'owner', sessions: [{ sessionId: 'latest' }] };
+  const win = {};
+  const context = vm.createContext({ window: win, localStorage: { getItem: () => null, setItem: () => {} }, navigator: { onLine: true } });
+  vm.runInContext(favoritesSrc, context, { filename: 'web/favorites.js' });
+  const ctrl = win.HubFavorites.createFavoritesController({
+    state, els: {}, embedMode: false, nav: (k) => k, renderSessions: () => {},
+    api: (route) => {
+      assert.equal(route, '/api/sessions');
+      return new Promise((resolve) => pending.push(resolve));
+    },
+  });
+  const older = ctrl.fetchSidebarSessions();
+  const newer = ctrl.fetchSidebarSessions();
+  const response = { memberId: 'owner', sessions: [{ sessionId: 'latest' }], favorites: { memberId: 'owner', revision: 2, items: [] } };
   pending[1](response);
   assert.equal(await newer, response);
-  pending[0]({ memberId: 'owner', sessions: [] });
+  assert.equal(ctrl.currentFavorites().snapshot.revision, 2);
+  pending[0]({ memberId: 'owner', sessions: [], favorites: { memberId: 'owner', revision: 1, items: [] } });
   assert.equal(await older, null);
-  const beforeSwitch = context.fetchSidebarSessions();
+  const beforeSwitch = ctrl.fetchSidebarSessions();
   state.member = { memberId: 'member' };
   pending[2](response);
   await assert.rejects(beforeSwitch, /账号已切换/);
+});
+
+test('startNewSessionFromFavorite launches a fresh session in the same host and workspace', async () => {
+  const favoritesSrc = fs.readFileSync(new URL('../../web/favorites.js', import.meta.url), 'utf8');
+  const state = { member: { memberId: 'owner' }, selectedHostId: '' };
+  const created = [];
+  let sidebarClosed = 0;
+  let rendered = 0;
+  const win = {};
+  const context = vm.createContext({ window: win, localStorage: { getItem: () => null, setItem: () => {} }, navigator: { onLine: true } });
+  vm.runInContext(favoritesSrc, context, { filename: 'web/favorites.js' });
+  let failNext = false;
+  let releasePending = null;
+  const ctrl = win.HubFavorites.createFavoritesController({
+    state, els: {}, embedMode: false, nav: (k) => k,
+    createNewSession: async (opts) => {
+      if (releasePending) await new Promise((resolve) => { releasePending = resolve; });
+      if (failNext) throw new Error('boom');
+      created.push({ ...opts });
+    },
+    toggleSidebar: (open) => { if (open === false) sidebarClosed += 1; },
+    renderSessions: () => { rendered += 1; },
+  });
+  ctrl.currentFavorites().snapshot = { memberId: 'owner', revision: 1, items: [] };
+  await ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'web-agent-hub', online: true });
+  assert.equal(state.selectedHostId, 'h1');
+  assert.deepEqual(created, [{ hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'web-agent-hub' }]);
+  assert.equal(sidebarClosed, 1);
+
+  await ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: '__ungrouped__', workspaceTitle: '未分组会话', online: true });
+  assert.deepEqual(created[1], { hostId: 'h1', workspaceId: '', workspaceTitle: '' });
+  assert.equal(sidebarClosed, 2);
+
+  releasePending = () => {};
+  const first = ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'web-agent-hub', online: true });
+  const duplicate = ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'web-agent-hub', online: true });
+  const resolveFirst = releasePending;
+  releasePending = null;
+  resolveFirst();
+  await Promise.all([first, duplicate]);
+  assert.equal(created.length, 3);
+  assert.equal(sidebarClosed, 3);
+
+  await ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'web-agent-hub', online: false });
+  assert.equal(created.length, 3);
+
+  failNext = true;
+  await ctrl.startNewSessionFromFavorite({ hostId: 'h1', workspaceId: '', workspaceTitle: '', online: true });
+  assert.equal(ctrl.currentFavorites().error, 'favoriteNewChatError');
+  assert.ok(rendered >= 2);
 });
 
 test('sidebar identifies execution children by their canonical work-order binding, not titles or source links', () => {

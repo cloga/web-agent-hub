@@ -229,9 +229,9 @@ for (const [width, locale] of [[360, 'zh-CN'], [1280, 'en']]) {
 }
 
 const copy = {
-  'zh-CN': { heads: ['机器', '群聊', '项目', '游戏房'], games: ['谁是卧底', '狼人杀', '角色扮演沙盒'],
+  'zh-CN': { heads: ['项目', '收藏', '群聊', '游戏房', '机器'], games: ['谁是卧底', '狼人杀', '角色扮演沙盒'],
     times: ['刚刚', '7分钟', '3小时', '1天'], count: '5局' },
-  en: { heads: ['Machines', 'Group Chat', 'Projects', 'Game Room'], games: ["Who's the Spy", 'Werewolf', 'RPG Sandbox'],
+  en: { heads: ['Projects', 'Favorites', 'Group Chat', 'Game Room', 'Machines'], games: ["Who's the Spy", 'Werewolf', 'RPG Sandbox'],
     times: ['just now', '7m', '3h', '1d'], count: '5 live' },
 };
 const header = '.sidebar-section-header .sidebar-section-title-wrap';
@@ -1080,10 +1080,10 @@ async function checkLayout(page) {
       font: getComputedStyle(node.querySelector('.sidebar-section-title')).fontSize,
       weight: getComputedStyle(node.querySelector('.sidebar-section-title')).fontWeight };
   }));
-  assert.equal(heads.length, 4);
+  assert.equal(heads.length, 5);
   assert.ok(heads.every(h => h.chevron < h.icon && h.icon < h.title && h.chevronSize === 14 && h.iconSize === 15 && h.font === '13px' && h.weight === '600')
     && ['chevron', 'icon', 'title'].every(key => spread(heads.map(h => h[key])) <= 2),
-  `four headings must share leading chevron/icon/title columns: ${JSON.stringify(heads)}`);
+  `five headings must share leading chevron/icon/title columns: ${JSON.stringify(heads)}`);
   const xs = await page.locator('.game-entity-name, .machine-group-name, .room-list .tree-session-title')
     .evaluateAll(nodes => nodes.map(n => ({ name: n.textContent, x: n.getBoundingClientRect().x })));
   assert.ok(xs.length === 6 && spread(xs.map(n => n.x)) <= 2, `first-level text alignment: ${JSON.stringify(xs)}`);
@@ -1250,7 +1250,7 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     const smIcon = await page.locator('.super-master-section .sm-entry-icon')
       .evaluate(el => [...el.children].map(c => c.tagName.toLowerCase()));
     assert.deepEqual(smIcon, ['circle', 'polygon'], 'Super Master keeps its compass icon');
-    assert.equal(await page.locator('.favorites-section, .favorite-star, .has-favorite-star').count(), 0);
+    assert.equal(await page.locator('.favorites-section').count(), 1);
     const dots = await page.locator('.machine-status-dot.online').evaluateAll(nodes => nodes.map(n => {
       const s = getComputedStyle(n), r = n.getBoundingClientRect(); return [r.width, r.height, s.backgroundColor];
     }));
