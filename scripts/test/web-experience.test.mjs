@@ -1056,7 +1056,9 @@ test('PWA background transition pauses live turn timer/animations, virtualizes h
 
   assert.equal(manifest.background_color, '#141517');
   assert.equal(manifest.theme_color, '#141517');
-  assert.match(css, /\.msg-row:not\(\.streaming\):not\(\.has-open-menu\)\s*\{[^}]*contain:\s*layout style/s);
+  assert.match(app, /row\.dataset\.liveSingleStream\s*=\s*'1'/);
+  assert.match(app, /row\.dataset\.liveRoomStreamTurnId\s*=/);
+  assert.match(css, /\.msg-row:not\(\[data-live-single-stream\]\):not\(\[data-live-room-stream-turn-id\]\):not\(\.has-open-menu\)\s*\{[^}]*contain:\s*layout style/s);
   assert.match(css, /html\.page-hidden\s+\*[\s\S]*?animation-play-state:\s*paused\s*!important/);
 
   assert.match(app, /tech:\s*'#141517'/);
@@ -1065,9 +1067,8 @@ test('PWA background transition pauses live turn timer/animations, virtualizes h
   const visStart = app.indexOf("document.addEventListener('visibilitychange', () => {");
   assert.ok(visStart > 0);
   const visBlock = app.slice(visStart, visStart + 650);
-  assert.match(visBlock, /document\.documentElement\.classList\.add\('page-hidden'\)/);
+  assert.match(visBlock, /document\.documentElement\.classList\.toggle\('page-hidden',\s*hidden\)/);
   assert.match(visBlock, /clearInterval\(liveTurnTimerInterval\)/);
-  assert.match(visBlock, /document\.documentElement\.classList\.remove\('page-hidden'\)/);
   assert.match(visBlock, /ensureLiveTurnTimerTicker\(\)/);
 });
 

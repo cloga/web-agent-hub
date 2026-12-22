@@ -18899,15 +18899,13 @@
   }
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') {
-      document.documentElement.classList.add('page-hidden');
+    const hidden = document.visibilityState === 'hidden';
+    document.documentElement.classList.toggle('page-hidden', hidden);
+    if (hidden) {
       if (liveTurnTimerInterval) { clearInterval(liveTurnTimerInterval); liveTurnTimerInterval = null; }
-      state.hiddenAt = Date.now();
-      pauseGameAutoPlay();
-      return;
+      state.hiddenAt = Date.now(); pauseGameAutoPlay(); return;
     }
     if (document.visibilityState === 'visible') {
-      document.documentElement.classList.remove('page-hidden');
       ensureLiveTurnTimerTicker();
       if (state.member) resumeFromBackground().catch(() => {});
       else if (queueSyncRetry.failed && state.activeSessionId && queueSyncRetry.sessionId === state.activeSessionId) {
