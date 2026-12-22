@@ -93,31 +93,84 @@ test('host heartbeat skips all background patrols by default while keeping room 
   assert.equal(metamonitorCalls, 1, 'factory metamonitor patrol runs on heartbeat when explicitly opted in');
 });
 
-test('all scheduled patrol timers are no-ops by default', async (t) => {
+test('all scheduled patrol timers are no-ops by default and execute when HUB_ENABLE_SCHEDULED_PATROLS=1', async (t) => {
   saveEnv(t, ['HUB_ENABLE_SCHEDULED_PATROLS']);
   delete process.env.HUB_ENABLE_SCHEDULED_PATROLS;
 
   const store = new MemoryStore();
-  resetStoreForTest(store);
-  t.after(() => { resetStoreForTest(null); });
+  let claimRoomSweepCalls = 0;
+  const origClaimRoomBatchSweep = store.claimRoomBatchSweep.bind(store);
+  store.claimRoomBatchSweep = async (...args) => {
+    claimRoomSweepCalls += 1;
+    return origClaimRoomBatchSweep(...args);
+  };
 
+  // Spy on real tick invocations by re-requiring the 4 timer function modules with stubbed exports,
+  // avoiding false positives from destructured top-level imports.
+  const localTimers = new Map();
   let factoryCalls = 0;
   let prCalls = 0;
   let issueCalls = 0;
-  t.mock.method(factoryMetamonitor, 'runFactoryMetamonitorTick', async () => { factoryCalls += 1; return { status: 'ok' }; });
-  t.mock.method(prGovernance, 'runPrGovernancePatrolTick', async () => { prCalls += 1; return { status: 'ok' }; });
-  t.mock.method(issueOmission, 'runIssueOmissionPatrol', async () => { issueCalls += 1; return { status: 'ok', checkpointSaved: true }; });
+  let cadenceTimerCalls = 0;
+  const prevLoad = Module._load;
+  Module._load = function spyLoad(request, parent, ...rest) {
+    if (request === '@azure/functions') {
+      return { app: { http() {}, timer(name, opts) { localTimers.set(name, opts.handler); }, hook: { postInvocation() {} } } };
+    }
+    const mod = prevLoad.call(this, request, parent, ...rest);
+    if (request === '../lib/factoryMetamonitorTick') {
+      return { ...mod, runFactoryMetamonitorTick: async () => { factoryCalls += 1; return { status: 'ok' }; } };
+    }
+    if (request === '../lib/prGovernancePatrol') {
+      return { ...mod, runPrGovernancePatrolTick: async () => { prCalls += 1; return { status: 'ok' }; } };
+    }
+    if (request === '../lib/issueOmissionPatrol') {
+      return { ...mod, runIssueOmissionPatrol: async () => { issueCalls += 1; return { status: 'ok', checkpointSaved: true }; } };
+    }
+    if (request === './workOrders' && parent?.filename?.endsWith('sessions.js')) {
+      return { ...mod, runSuperMasterAutomationTick: async () => { cadenceTimerCalls += 1; return { status: 'ok' }; } };
+    }
+    return mod;
+  };
+  t.after(() => { Module._load = prevLoad; });
 
-  assert.ok(registeredTimers.has('roomBatchTimeoutSweep'));
-  assert.ok(registeredTimers.has('factoryMetamonitorSweep'));
-  assert.ok(registeredTimers.has('prGovernancePatrolSweep'));
-  assert.ok(registeredTimers.has('issueOmissionPatrolSweep'));
+  for (const modPath of [
+    '../src/functions/sessions',
+    '../src/functions/factoryMetamonitor',
+    '../src/functions/prGovernancePatrol',
+    '../src/functions/issueOmissionPatrol',
+  ]) {
+    delete require.cache[require.resolve(modPath)];
+    require(modPath);
+  }
 
-  await registeredTimers.get('factoryMetamonitorSweep')({}, {});
-  await registeredTimers.get('prGovernancePatrolSweep')({}, {});
-  await registeredTimers.get('issueOmissionPatrolSweep')({}, {});
+  resetStoreForTest(store);
+  t.after(() => { resetStoreForTest(null); });
 
+  assert.ok(localTimers.has('roomBatchTimeoutSweep'));
+  assert.ok(localTimers.has('factoryMetamonitorSweep'));
+  assert.ok(localTimers.has('prGovernancePatrolSweep'));
+  assert.ok(localTimers.has('issueOmissionPatrolSweep'));
+
+  // Default disabled: all 3 patrol timers skip work; roomBatchTimeoutSweep runs room sweep without cadence.
+  await localTimers.get('factoryMetamonitorSweep')({}, {});
+  await localTimers.get('prGovernancePatrolSweep')({}, {});
+  await localTimers.get('issueOmissionPatrolSweep')({}, {});
+  await localTimers.get('roomBatchTimeoutSweep')({}, {});
   assert.equal(factoryCalls, 0, 'factoryMetamonitorSweep must be a no-op by default');
   assert.equal(prCalls, 0, 'prGovernancePatrolSweep must be a no-op by default');
   assert.equal(issueCalls, 0, 'issueOmissionPatrolSweep must be a no-op by default');
+  assert.equal(claimRoomSweepCalls, 1, 'roomBatchTimeoutSweep must still run room batch sweep');
+  assert.equal(cadenceTimerCalls, 0, 'roomBatchTimeoutSweep must skip super-master cadence by default');
+
+  // Opt-in enabled: proves spies intercept real timer invocations (not false-positive mocks).
+  process.env.HUB_ENABLE_SCHEDULED_PATROLS = '1';
+  await localTimers.get('factoryMetamonitorSweep')({}, {});
+  await localTimers.get('prGovernancePatrolSweep')({}, {});
+  await localTimers.get('issueOmissionPatrolSweep')({}, {});
+  await localTimers.get('roomBatchTimeoutSweep')({}, {});
+  assert.equal(factoryCalls, 1, 'factoryMetamonitorSweep runs when opted in');
+  assert.equal(prCalls, 1, 'prGovernancePatrolSweep runs when opted in');
+  assert.equal(issueCalls, 1, 'issueOmissionPatrolSweep runs when opted in');
+  assert.equal(cadenceTimerCalls, 1, 'roomBatchTimeoutSweep runs super-master cadence when opted in');
 });
