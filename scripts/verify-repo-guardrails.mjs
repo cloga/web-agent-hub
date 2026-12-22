@@ -8,7 +8,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { loadHumanApprovalPolicy } from './agent-risk-tier.mjs';
 import { verifyServerFrameDelivery } from './lib/server-frame-delivery.mjs';
+import { verifyDocPathReferences } from './lib/doc-path-guardrails.mjs';
 import { readWebAssetReferences, stampWebAssetHashes } from './configure-swa-deployment.mjs';
+
+export { verifyDocPathReferences };
 
 const scriptPath = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(scriptPath), '..');
@@ -78,7 +81,10 @@ export function verifyReleaseIncludes(repoRoot = ROOT) {
   const included = new Set(readReleaseIncludeFiles(repoRoot));
   const missing = runtimeFiles.filter((file) => !included.has(file));
   if (missing.length) {
-    throw new Error(`${INCLUDE_SOURCE}: runtime files missing from INCLUDE_FILES:\n${missing.join('\n')}`);
+    throw new Error(
+      `${INCLUDE_SOURCE}: runtime files missing from INCLUDE_FILES:\n${missing.join('\n')}\n`
+      + `Fix: add the missing relative path(s) to INCLUDE_FILES in ${INCLUDE_SOURCE}.`,
+    );
   }
   return runtimeFiles;
 }
@@ -123,13 +129,23 @@ export function verifyAdapterVersions(repoRoot = ROOT) {
     }
     versions[group.adapter] = packageVersion;
   }
-  if (errors.length) throw new Error(errors.join('\n'));
+  if (errors.length) {
+    throw new Error(
+      `${errors.join('\n')}\n`
+      + `Fix: align versions across package.json, runtime/shell/bridge constants (${ENTRY_POINTS[0]}, ${BRIDGE_FILE}, ${DSH_SHELL_FILE}, ${DSH_RUNTIME_FILE}), and ${hostsFile} (RECOMMENDED_ADAPTER_VERSIONS).`,
+    );
+  }
   for (const [file, pattern] of [
     [DSH_SHELL_FILE, /\bSHELL_VERSION\s*=\s*['"]([^'"]+)['"]/],
     [DSH_RUNTIME_FILE, /\bRUNTIME_VERSION\s*=\s*['"]([^'"]+)['"]/],
   ]) {
     const actual = requiredMatch(read(file), pattern, file);
-    if (actual !== versions.dsh) throw new Error(`${file}: DSH version ${actual} must match ${DSH_PACKAGE_FILE} ${versions.dsh}.`);
+    if (actual !== versions.dsh) {
+      throw new Error(
+        `${file}: DSH version ${actual} must match ${DSH_PACKAGE_FILE} ${versions.dsh}.\n`
+        + `Fix: update the version constant in ${file} to '${versions.dsh}', then run npm run build:dsh && node adapters/dsh-plugin/scripts/verify-dsh-contract.mjs.`,
+      );
+    }
   }
   const dshPackage = JSON.parse(read(DSH_PACKAGE_FILE));
   const minimum = dshPackage.dsh?.minShellVersion;
@@ -252,7 +268,12 @@ export function verifyAdapterVersionFloor({
       errors.push('DSH minShellVersion changes require a new shell package version.');
     }
   }
-  if (errors.length) throw new Error(errors.join('\n'));
+  if (errors.length) {
+    throw new Error(
+      `${errors.join('\n')}\n`
+      + 'Fix: rebase onto origin/main and either keep the baseline semver (digest-driven rollout) or advance to a strictly higher semver across all synced version files.',
+    );
+  }
 
   return { baseRef: baseline, baseVersions, currentVersions };
 }
@@ -448,7 +469,10 @@ export function verifyCacheBusting({ repoRoot = ROOT } = {}) {
   const references = readWebAssetReferences(html);
   for (const { asset, url } of references) {
     if (url.searchParams.has('v')) {
-      throw new Error(`web/index.html: /${asset} has a manual ?v= parameter; SWA deployment adds it automatically`);
+      throw new Error(
+        `web/index.html: /${asset} has a manual ?v= parameter; SWA deployment adds it automatically\n`
+        + `Fix: remove ?v=... from /${asset} in web/index.html; scripts/configure-swa-deployment.mjs stamps SHA-256 hashes at deploy time.`,
+      );
     }
   }
   for (const asset of REQUIRED_WEB_ASSETS) {
@@ -536,7 +560,10 @@ export function verifySourceFileLineRatchet(repoRoot = ROOT) {
   }
   for (const r of roots) walk(path.join(repoRoot, r));
   if (violations.length > 0) {
-    throw new Error(`Source file line-count ratchet exceeded:\n  - ${violations.join('\n  - ')}`);
+    throw new Error(
+      `Source file line-count ratchet exceeded:\n  - ${violations.join('\n  - ')}\n`
+      + 'Fix: extract cohesive helpers into a new module (e.g. api/src/lib/, adapters/shared/, or scripts/lib/) instead of raising config/file-size-ratchet.json.',
+    );
   }
   return { checked, maxDefault, grandfathered: Object.keys(ratchet).length };
 }
@@ -573,7 +600,10 @@ export function verifyScheduledPatrolGuards(repoRoot = ROOT) {
     }
   }
   if (violations.length > 0) {
-    throw new Error(`Scheduled patrol guardrail failed (background patrols must be opt-in only):\n  - ${violations.join('\n  - ')}`);
+    throw new Error(
+      `Scheduled patrol guardrail failed (background patrols must be opt-in only):\n  - ${violations.join('\n  - ')}\n`
+      + 'Fix: return early unless isScheduledPatrolsEnabled() is true before running background patrol work.',
+    );
   }
   return { timersChecked, filesChecked };
 }
@@ -587,6 +617,8 @@ export async function verifyRepoGuardrails({ repoRoot = ROOT, baseRef, expectedR
   log(`[verify-repo-guardrails] OK: scheduled patrol opt-in guard (${patrols.timersChecked} timers across ${patrols.filesChecked} function files).`);
   const ratchet = verifySourceFileLineRatchet(repoRoot);
   log(`[verify-repo-guardrails] OK: source file line ratchet (${ratchet.checked} files checked; default cap ${ratchet.maxDefault}, ${ratchet.grandfathered} grandfathered).`);
+  const docs = verifyDocPathReferences(repoRoot);
+  log(`[verify-repo-guardrails] OK: doc path references (${docs.checkedPaths} paths across ${docs.checkedDocs} docs).`);
   const frames = verifyServerFrameDelivery(repoRoot);
   log(`[verify-repo-guardrails] OK: server-frame routing (${frames.files} API files; ${frames.types.join(', ')}).`);
   const runtimeFiles = verifyReleaseIncludes(repoRoot);

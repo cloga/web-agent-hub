@@ -178,7 +178,7 @@ test('adapter version gate accepts matching versions and reports all mismatched 
   assert.deepEqual(verifyAdapterVersions(root), { 'copilot-cli': '1.2.3', dsh: '4.5.6' });
   writeVersions(root, { worker: '1.2.4', recommendedDsh: '4.5.7' });
   assert.throws(() => verifyAdapterVersions(root), (error) => {
-    for (const evidence of [WORKER, BRIDGE, HOSTS, 'adapters/copilot-worker/package.json', 'adapters/dsh-plugin/package.json', '1.2.3', '1.2.4', '4.5.6', '4.5.7']) {
+    for (const evidence of [WORKER, BRIDGE, HOSTS, 'adapters/copilot-worker/package.json', 'adapters/dsh-plugin/package.json', '1.2.3', '1.2.4', '4.5.6', '4.5.7', 'Fix:']) {
       assert.ok(error.message.includes(evidence), evidence);
     }
     return true;
@@ -549,9 +549,10 @@ nodeTest('normal repository passes dependency, version, actual release build, ca
   assert.equal(result.release.version, result.versions['copilot-cli']);
   const root = verifyPublicRootCommit();
   assert.deepEqual(result.publicRoot, root);
-  assert.equal(output.length, 10);
+  assert.equal(output.length, 11);
   assert.ok(output.some((line) => line.includes('scheduled patrol opt-in guard')));
   assert.ok(output.some((line) => line.includes('source file line ratchet')));
+  assert.ok(output.some((line) => line.includes('doc path references')));
   assert.ok(output.some((line) => line.includes('server-frame routing')));
   assert.ok(output.some((line) => line.startsWith('[verify-repo-guardrails] OK: public root commit ')
     && line.includes(root.mode === 'verified' ? PUBLIC_ROOT_COMMIT : root.reason)));
