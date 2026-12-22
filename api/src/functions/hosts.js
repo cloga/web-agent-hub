@@ -56,7 +56,7 @@ function getHeartbeatRuntimeState(store) {
     state = {
       cadenceNextAt: new Map(), cadenceInFlight: new Set(), automationFailure: new Map(),
       recoverInFlight: new Map(), patrols: new Map(), pendingSweeps: new Set(),
-      verificationBaseRetryPending: false,
+      roomBatchSweepInFlight: false, verificationBaseRetryPending: false,
     };
     heartbeatRuntimeState.set(store, state);
   }
@@ -126,17 +126,16 @@ async function runHeartbeatOrchestrationSweeps(store, hbState, hostId, requestSt
   const sweepStartedAt = Date.now();
   const deadlineAtMs = Math.min(maintenanceDeadlineAt, sweepStartedAt + HEARTBEAT_SWEEP_MAX_MS);
   const hasCadenceInFlight = hbState.cadenceInFlight.has(hostId);
-  const sweep = !hasCadenceInFlight && deadlineAtMs - sweepStartedAt >= HEARTBEAT_MAINTENANCE_MIN_MS
-    ? require('./sessions').runRoomBatchSweepTick(store, sweepStartedAt, { deadlineAtMs, deferBaseRetries: true })
+  const canSweep = !hasCadenceInFlight && !hbState.roomBatchSweepInFlight && deadlineAtMs - sweepStartedAt >= HEARTBEAT_MAINTENANCE_MIN_MS;
+  if (canSweep) hbState.roomBatchSweepInFlight = true;
+  const sweep = canSweep
+    ? Promise.resolve().then(() => require('./sessions').runRoomBatchSweepTick(store, sweepStartedAt, { deadlineAtMs, deferBaseRetries: true }))
       .then((result) => {
-        if (typeof result?.verificationBaseRetryPending === 'boolean') {
-          hbState.verificationBaseRetryPending = result.verificationBaseRetryPending;
-        }
+        if (typeof result?.verificationBaseRetryPending === 'boolean') hbState.verificationBaseRetryPending = result.verificationBaseRetryPending;
         return result;
       })
-      .catch((error) => {
-        console.error('[hosts.heartbeat] Room batch sweep degraded; heartbeat continues.', error.message);
-      })
+      .catch((error) => { console.error('[hosts.heartbeat] Room batch sweep degraded; heartbeat continues.', error.message); })
+      .finally(() => { hbState.roomBatchSweepInFlight = false; })
     : null;
   const patrols = (!patrolsEnabled || hasCadenceInFlight) ? [] : [
     startHeartbeatPatrol(store, hbState, 'PR governance patrol', deadlineAtMs, prGovernance.runPrGovernancePatrolTick),
@@ -680,7 +679,8 @@ async function handleHostHeartbeat(request) {
   if (transition) {
     void scheduleWorkOrderClaim(store, record.hostId, transition.trigger, `heartbeat:${record.lastSeenAt}`, transition);
   }
-  await recordHostGhPushContradiction(store, record);
+  await runWithTimeout(Promise.resolve().then(() => recordHostGhPushContradiction(store, record)), HEARTBEAT_MAINTENANCE_MIN_MS, 'host gh push contradiction')
+    .catch((error) => console.error('[hosts.heartbeat] Anomaly contradiction check degraded; heartbeat continues.', error.message));
   const hbState = getHeartbeatRuntimeState(store);
   const { hostId } = hostAuth;
   const recoveryBudgetMs = requestStartedAtMs + HEARTBEAT_RECOVERY_CUTOFF_MS - Date.now();
