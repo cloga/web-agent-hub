@@ -20,6 +20,7 @@ import { headlessGitEnvironment } from '../../shared/gitExec.mjs';
 import { githubChildEnvironment } from '../../shared/githubAuth.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { fingerprintRunawayArgs, fingerprintRunawayOutcome, hasRunawayOutcome } from '../../shared/runawayGuard.mjs';
+import { guardCopilotToolResult, guardToolInputArgs, resolveToolGuardConfig } from '../../shared/toolGuards.mjs';
 import { TOOL_TRACE_ID_LIMIT } from '../../shared/tool-trace.mjs';
 import { classifyToolFailure, safeToolIdentifier } from '../../shared/tool-telemetry.mjs';
 import fs from 'node:fs';
@@ -2165,8 +2166,9 @@ export function createCopilotRunner({
     // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
     const nativeCompactionRatio = 0.81;
     const { interactiveWrap, runawayGuard } = ctx;
-    const hasPostToolHooks = Boolean(runawayGuard || interactiveWrap || superMasterMain);
-    const hasPreToolHook = hasPostToolHooks || readonly || isNoTools || Boolean(ctx.restartReplayEligible);
+    const toolGuardConfig = resolveToolGuardConfig();
+    const hasPostToolHooks = Boolean(runawayGuard || interactiveWrap || superMasterMain || toolGuardConfig.redactOutput || toolGuardConfig.maxOutputChars > 0);
+    const hasPreToolHook = hasPostToolHooks || toolGuardConfig.inputGuard || readonly || isNoTools || Boolean(ctx.restartReplayEligible);
     const hasUserInputHandler = !isAsk && !isNoTools && !ctx.automatedTurn && typeof ctx.onQuestion === 'function';
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
       copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
@@ -2357,15 +2359,10 @@ export function createCopilotRunner({
       const wrapAtToolBoundary = (req = {}, failed = false) => {
         const { toolName, toolResult, toolCallId, agentId, toolArgs } = req;
         const outcome = fingerprintRunawayOutcome(!failed, toolResult?.textResultForLlm, req.error, { toolName });
-        if (toolCallId && hasRunawayOutcome(outcome)) {
-          runawayGuard?.observeToolFinish({
-            callId: toolCallId, toolName, subId: agentId, argsHash: fingerprintRunawayArgs(toolArgs),
-            ...outcome,
-          });
-        }
-        const additionalContext = [interactiveWrap?.takeNotice(), runawayGuard?.takePendingNudge(agentId)]
-          .filter(Boolean).join('\n\n');
-        return additionalContext ? { additionalContext } : undefined;
+        if (toolCallId && hasRunawayOutcome(outcome)) runawayGuard?.observeToolFinish({ callId: toolCallId, toolName, subId: agentId, argsHash: fingerprintRunawayArgs(toolArgs), ...outcome });
+        const modifiedResult = !failed ? guardCopilotToolResult(toolResult, toolGuardConfig)?.modifiedResult : undefined;
+        const additionalContext = [interactiveWrap?.takeNotice(), runawayGuard?.takePendingNudge(agentId)].filter(Boolean).join('\n\n');
+        return (modifiedResult || additionalContext) ? { ...(modifiedResult ? { modifiedResult } : {}), ...(additionalContext ? { additionalContext } : {}) } : undefined;
       };
       const turnBindings = {
         toolHandlers: new Map(allowedHubToolSpecs.map((spec) => [spec.name, (args) => {
@@ -2398,9 +2395,9 @@ export function createCopilotRunner({
           const policyDecision = turnBindings.readonlyPreToolUse(req, rawToolName, lowerToolName);
           if (policyDecision?.permissionDecision === 'deny') return policyDecision;
           const runawayDenial = runawayGuard?.denyToolForWrapup(rawToolName, req.toolCallId, req.agentId);
-          return runawayDenial
-            ? { permissionDecision: 'deny', permissionDecisionReason: runawayDenial }
-            : policyDecision;
+          if (runawayDenial) return { permissionDecision: 'deny', permissionDecisionReason: runawayDenial };
+          const modifiedArgs = guardToolInputArgs(rawToolName, toolArgs, toolGuardConfig)?.modifiedArgs;
+          return modifiedArgs ? { ...(policyDecision || {}), modifiedArgs } : policyDecision;
         },
         readonlyPreToolUse: (req, rawToolName, lowerToolName) => {
           const projectTool = isLocalProjectToolRequest(req, lowerToolName);

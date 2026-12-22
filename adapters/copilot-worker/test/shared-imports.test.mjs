@@ -22,6 +22,7 @@ const EXPECTED_SHARED_MODULES = [
   'policy.mjs',
   'runawayGuard.mjs',
   'sleepInhibitor.mjs',
+  'toolGuards.mjs',
   'toolchains.mjs',
   'winEnv.mjs',
 ];
