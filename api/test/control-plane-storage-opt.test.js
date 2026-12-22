@@ -97,12 +97,19 @@ test('heartbeat liveness returns 200 OK within bounded timeout when anomaly cont
   await registerHost(store, 'host-degraded', 'tok-deg');
 
   let recordAnomalyCalls = 0;
+  let stallTimer = null;
   let releaseStall;
   t.mock.method(store, 'recordAnomaly', async () => {
     recordAnomalyCalls += 1;
-    await new Promise((resolve) => { releaseStall = resolve; });
+    await new Promise((resolve) => {
+      releaseStall = resolve;
+      stallTimer = setTimeout(resolve, 1500);
+    });
   });
-  t.after(() => { if (releaseStall) releaseStall(); });
+  t.after(() => {
+    if (stallTimer) clearTimeout(stallTimer);
+    if (releaseStall) releaseStall();
+  });
 
   const startedAt = Date.now();
   const res = await handleHostHeartbeat(makeHeartbeatRequest('host-degraded', 'tok-deg', {
@@ -130,6 +137,7 @@ test('heartbeat liveness returns 200 OK within bounded timeout when anomaly cont
   assert.equal(res.status, 200);
   assert.equal(res.jsonBody.ok, true);
   assert.ok(elapsedMs < 3000, `expected bounded heartbeat timeout, took ${elapsedMs}ms`);
+  if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
   if (releaseStall) releaseStall();
   await flushHeartbeatOrchestrationSweeps(store);
 });
