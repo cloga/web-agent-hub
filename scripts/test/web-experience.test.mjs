@@ -408,6 +408,49 @@ vm.runInContext(app.slice(app.indexOf('  function getWorkOrderNoticeOwnership(')
   app.indexOf('  function applyWorkOrderNoticeOwnership(')), ownershipContext);
 const ownership = (meta, live) => ownershipContext.getWorkOrderNoticeOwnership(meta, live);
 
+test('active session stream start and clear trigger sidebar re-render without spamming on deltas', () => {
+  let renderCount = 0;
+  const state = {
+    activeSessionId: 's-active',
+    sessions: [{ sessionId: 's-active', hostId: 'h1' }],
+    sessionStreams: new Map(),
+  };
+  const context = vm.createContext({
+    state,
+    Date,
+    Number,
+    Array,
+    Boolean,
+    Math,
+    JSON,
+    restoreExecutionTraceSnapshot: () => null,
+    normalizeExecutionStep: (s) => s,
+    traceCount: (s) => (Array.isArray(s?.tools) ? s.tools.length : 0),
+    computeMessagesRenderSignature: (arr) => JSON.stringify(arr),
+    persistExecutionTraceSnapshot: () => {},
+    applyActiveStreamSnapshot: () => {},
+    isDesktopMirrorTurn: () => false,
+    retireTraceTurn: () => {},
+    rememberCompletedTrace: () => {},
+    renderSessions: () => { renderCount += 1; },
+  });
+  const upsertSrc = app.slice(app.indexOf('  function upsertSessionStream('), app.indexOf('  const SESSION_READ_STORAGE_KEY'));
+  const clearSrc = app.slice(app.indexOf('  function clearSessionStream('), app.indexOf('  // Keep the handoff available'));
+  vm.runInContext(`${upsertSrc}\n${clearSrc}`, context);
+
+  context.upsertSessionStream('s-active', (cur) => ({ ...cur, turnId: 't1', text: 'hello' }), 't1');
+  assert.equal(renderCount, 1, 'starting a live stream for the active session must refresh sidebar status');
+
+  context.upsertSessionStream('s-active', (cur) => ({ ...cur, turnId: 't1', text: 'hello world' }), 't1');
+  assert.equal(renderCount, 1, 'subsequent deltas on an already-streaming session must not re-render sidebar');
+
+  context.clearSessionStream('s-active', { expectedTurnId: 't1' });
+  assert.equal(renderCount, 2, 'clearing the active session stream must refresh sidebar status');
+
+  context.clearSessionStream('s-active', { expectedTurnId: 't1' });
+  assert.equal(renderCount, 2, 'clearing an already-absent stream must not re-render sidebar');
+});
+
 test('metadata-only Super Master reset notices can anchor a timeline receipt', () => {
   const context = vm.createContext({});
   vm.runInContext(helpers, context);

@@ -250,3 +250,33 @@ test('Azure storage conditionally updates only the member row and propagates a w
   await assert.rejects(store.saveSessionFavorites('alpha', 1, []), /injected storage write failure/);
   assert.deepEqual(await store.getSessionFavorites('alpha'), { revision: 1, refs: [{ key: hubKey }] });
 });
+
+test('online host activeSessionIds marks single-chat sessions and favorites busy without native lockfiles', async (t) => {
+  const store = await fixture(t);
+  await store.upsertHost({
+    hostId: 'fixture-dsh',
+    adapterType: 'dsh',
+    machine: 'Machine dsh',
+    lastSeenAt: new Date().toISOString(),
+    activeSessionIds: ['hub-chat'],
+    workspaceTree: [{
+      workspaceId: 'repo',
+      title: 'Synthetic Workspace',
+      path: '/synthetic/repo',
+      sessions: [{ sessionId: 'same-native-id', title: 'Shared title', busy: false }],
+    }],
+  });
+  assert.equal((await edit({ action: 'add', key: hubKey, revision: 0 })).status, 200);
+  const res = await handleListSessions(request());
+  const session = res.jsonBody.sessions.find((s) => s.sessionId === 'hub-chat');
+  const favorite = res.jsonBody.favorites.items.find((item) => item.key === hubKey);
+  assert.equal(session?.busy, true);
+  assert.equal(favorite?.busy, true);
+
+  store.hosts.get('fixture-dsh').lastSeenAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  const offlineRes = await handleListSessions(request());
+  const offlineSession = offlineRes.jsonBody.sessions.find((s) => s.sessionId === 'hub-chat');
+  const offlineFavorite = offlineRes.jsonBody.favorites.items.find((item) => item.key === hubKey);
+  assert.notEqual(offlineSession?.busy, true);
+  assert.equal(offlineFavorite?.busy, false);
+});

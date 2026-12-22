@@ -60,6 +60,11 @@ function createFavoriteResolver(member, sessions, { hostMap, nodeMap }, now = Da
     const title = (bound?.titleCustom ? bound.title : native?.title) || bound?.title || '未命名';
     const machine = String(host?.machine || '').trim();
     const online = Date.parse(host?.lastSeenAt) >= now - HOST_ONLINE_TTL_MS;
+    const hostActive = Boolean(
+      bound?.sessionId
+      && Array.isArray(host?.activeSessionIds)
+      && host.activeSessionIds.includes(bound.sessionId),
+    );
     return {
       key, hostId, sessionId: bound?.sessionId || '', dshSessionId: externalId, workspaceId,
       bindingGeneration: bound?.nativeBindingGeneration,
@@ -67,7 +72,7 @@ function createFavoriteResolver(member, sessions, { hostMap, nodeMap }, now = Da
       workspacePath: workspace?.path || bound?.workspacePath || '',
       machine, agent: node?.displayName || host?.displayName || hostId, title,
       updatedAt: [native?.updatedAt, bound?.updatedAt || bound?.createdAt].filter(Boolean).sort().at(-1) || '',
-      busy: online && Boolean(native?.busy || bound?.busy), online,
+      busy: online && Boolean(native?.busy || bound?.busy || hostActive), online,
     };
   };
 }
