@@ -106,6 +106,8 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
   const timelineJs = fs.readFileSync(new URL('../web/live-stream-timeline.js', import.meta.url), 'utf8');
   const directHistoryJs = fs.readFileSync(new URL('../web/direct-history.js', import.meta.url), 'utf8');
   const favoritesJs = fs.readFileSync(new URL('../web/favorites.js', import.meta.url), 'utf8');
+  const lazyLoaderJs = fs.readFileSync(new URL('../web/lazy-loader.js', import.meta.url), 'utf8');
+  const codeHighlightJs = fs.readFileSync(new URL('../web/code-highlight.js', import.meta.url), 'utf8');
   const hostSwitcherJs = fs.readFileSync(new URL('../web/host-switcher.js', import.meta.url), 'utf8');
   const timelineCss = fs.readFileSync(new URL('../web/live-stream-timeline.css', import.meta.url), 'utf8');
   const favoritesCss = fs.readFileSync(new URL('../web/favorites.css', import.meta.url), 'utf8');
@@ -234,6 +236,8 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       await evaluate(timelineJs);
       await evaluate(directHistoryJs);
       await evaluate(favoritesJs);
+      await evaluate(lazyLoaderJs);
+      await evaluate(codeHighlightJs);
       await evaluate(hostSwitcherJs);
       await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
