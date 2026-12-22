@@ -38,6 +38,7 @@ const html = fs.readFileSync(htmlPath, 'utf8');
 const css = fs.readFileSync(cssPath, 'utf8');
 const appJs = fs.readFileSync(appJsPath, 'utf8');
 const timelineJs = fs.readFileSync(path.join(root, 'web', 'live-stream-timeline.js'), 'utf8');
+const traceJs = fs.readFileSync(path.join(root, 'web', 'execution-trace.js'), 'utf8');
 const projectsJs = fs.readFileSync(path.join(root, 'web', 'projects.js'), 'utf8');
 const gameRoomJs = fs.existsSync(gameRoomJsPath) ? fs.readFileSync(gameRoomJsPath, 'utf8') : null;
 const mcpSettingsJs = fs.existsSync(mcpSettingsJsPath) ? fs.readFileSync(mcpSettingsJsPath, 'utf8') : null;
@@ -61,10 +62,8 @@ if (gameRoomJs === null) errors.push('web/game-room.js: required extracted modul
 if (mcpSettingsJs === null) errors.push('web/mcp-settings.js: required extracted module is missing.');
 
 {
-  const start = appJs.indexOf('  function mergeStreamText(');
-  const end = appJs.indexOf('  function executionStepLabel(', start);
-  assert.ok(start >= 0 && end > start);
-  const merge = vm.runInNewContext(`${appJs.slice(start, end)}\nmergeStreamText`);
+  const merge = vm.runInNewContext(`${timelineJs}\n${traceJs}\nwindow.HubExecutionTrace.mergeStreamTextWithProgress`,
+    { window: {} });
   let stream = merge({ text: '' }, { delta: 'Checking a long list of logs' });
   stream = merge(stream, { delta: '', textEpoch: 1 });
   assert.equal(stream.text, '');
@@ -116,6 +115,7 @@ for (const [name, src] of [
   ['web/app.js', appJs],
   ['web/composer-menus.js', fs.readFileSync(path.join(root, 'web', 'composer-menus.js'), 'utf8')],
   ['web/live-stream-timeline.js', timelineJs],
+  ['web/execution-trace.js', traceJs],
   ['web/projects.js', projectsJs],
   ['web/favorites.js', fs.readFileSync(path.join(root, 'web', 'favorites.js'), 'utf8')],
   ['web/lazy-loader.js', fs.readFileSync(path.join(root, 'web', 'lazy-loader.js'), 'utf8')],

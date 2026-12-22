@@ -104,6 +104,7 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
 export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8'), brandingJs = fs.readFileSync(new URL('../web/branding.js', import.meta.url), 'utf8'), queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage, replyProvenanceViewports = [] }) {
   const composerMenusJs = fs.readFileSync(new URL('../web/composer-menus.js', import.meta.url), 'utf8');
   const timelineJs = fs.readFileSync(new URL('../web/live-stream-timeline.js', import.meta.url), 'utf8');
+  const traceJs = fs.readFileSync(new URL('../web/execution-trace.js', import.meta.url), 'utf8');
   const directHistoryJs = fs.readFileSync(new URL('../web/direct-history.js', import.meta.url), 'utf8');
   const favoritesJs = fs.readFileSync(new URL('../web/favorites.js', import.meta.url), 'utf8');
   const lazyLoaderJs = fs.readFileSync(new URL('../web/lazy-loader.js', import.meta.url), 'utf8');
@@ -239,6 +240,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       if (inboxJs) await evaluate(inboxJs);
       await evaluate(composerMenusJs);
       await evaluate(timelineJs);
+      await evaluate(traceJs);
       await evaluate(directHistoryJs);
       await evaluate(favoritesJs);
       await evaluate(lazyLoaderJs);

@@ -8,6 +8,7 @@
     "test:dsh": "pnpm --dir adapters/dsh-plugin test",
     "test:copilot": "node --test adapters/copilot-worker/test/*.test.mjs",
     "test:web": "node scripts/verify-web-mobile.mjs",
+    "test:minify-web": "node --import esbuild --test scripts/test/minify-web.test.mjs",
     "test:ci": "node scripts/verify-ci-local.mjs",
     "verify:fast": "node scripts/verify-fast.mjs",
     "deliver:pr": "node scripts/deliver-pr.mjs",
@@ -15,5 +16,8 @@
     "gc:worktrees": "node scripts/gc-worktrees.mjs",
     "build:dsh": "pnpm --dir adapters/dsh-plugin build",
     "test": "npm run test:api && npm run test:dsh && npm run test:copilot && npm run test:web"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
   }
 }

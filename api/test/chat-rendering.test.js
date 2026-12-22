@@ -9,12 +9,13 @@ const vm = require('node:vm');
 const root = path.resolve(__dirname, '..', '..');
 const source = fs.readFileSync(path.join(root, 'web', 'app.js'), 'utf8');
 const directHistorySource = fs.readFileSync(path.join(root, 'web', 'direct-history.js'), 'utf8');
+const executionTraceSource = fs.readFileSync(path.join(root, 'web', 'execution-trace.js'), 'utf8');
 
-const traceHelpers = `const EXECUTION_TRACE_LIMIT = 80;${source.slice(
-  source.indexOf('  function executionStepLabel('),
+const traceHelpers = `${executionTraceSource}\nObject.assign(globalThis, window.HubExecutionTrace);\n${source.slice(
+  source.indexOf('  function directTraceFragmentAnchors('),
   source.indexOf('  function startFrontendVersionChecks('),
 )}`;
-const attachCompletedTraces = vm.runInNewContext(`${traceHelpers}\nattachCompletedExecutionTraces`);
+const attachCompletedTraces = vm.runInNewContext(`${traceHelpers}\nattachCompletedExecutionTraces`, { window: {} });
 const rememberTraceSource = source.slice(source.indexOf('  function rememberCompletedTrace('),
   source.indexOf('  function isDesktopMirrorTurn('));
 
@@ -59,7 +60,7 @@ test('text-only completions have no process card before or after history reload'
   const stream = { tools: [], text: answer.content };
   const completedExecutionTraces = new Map();
   const remember = vm.runInNewContext(`${traceHelpers}${rememberTraceSource}\nrememberCompletedTrace`,
-    { state: { completedExecutionTraces } });
+    { window: {}, state: { completedExecutionTraces } });
   for (const [label, terminal, stored] of [
     ['explicit zero', { traceRevision: 0, totalCount: 0 }, { ...answer, toolCallCount: 0 }],
     ['legacy or history first', null, answer],
@@ -87,7 +88,7 @@ test('completed process evidence does not require final text or a complete tool 
   const tools = [{ label: 'Read' }];
   const completedExecutionTraces = new Map();
   const remember = vm.runInNewContext(`${traceHelpers}${rememberTraceSource}\nrememberCompletedTrace`,
-    { state: { completedExecutionTraces } });
+    { window: {}, state: { completedExecutionTraces } });
   for (const [stream, terminal, expected] of [
     [{ tools, text: '' }, null, [1, ['Read'], []]],
     [{ tools: [], text: '', timelineNotes: notes }, { traceRevision: 0, totalCount: 0 }, [0, [], ['Checking first']]],
@@ -785,9 +786,6 @@ test('loadMessages does not re-arm session syncing indicator on background fallb
 });
 
 test('direct tool-only turns project one disclosure per evidenced user without a live or final text row', async () => {
-  const start = source.indexOf('  function executionStepLabel(');
-  const end = source.indexOf('  function startFrontendVersionChecks(', start);
-  const project = vm.runInNewContext(`const EXECUTION_TRACE_LIMIT = 80;${source.slice(start, end)}\nattachCompletedExecutionTraces`);
   const prompt = (turnId, seq) => ({ role: 'user', messageId: `u-${turnId}`, turnId, seq, content: 'Go' });
   const receipt = (turnId, label, count) => ({ role: 'assistant', messageId: `m-${turnId}`, turnId, content: '',
     toolCallCount: count, toolEvents: [{ label, ordinal: count, revision: 3, status: 'success', at: 1000 }] });
@@ -795,7 +793,7 @@ test('direct tool-only turns project one disclosure per evidenced user without a
   const history = [receipt('no-prompt', 'unowned', 7), a, receipt('a', 'read', 2),
     receipt('sub', 'check', 1), b, receipt('unknown', 'foreign', 8), receipt('b', 'list', 3)];
   history[3].replyToTurnId = 'a';
-  const entries = project(history, [], { directHistory: true });
+  const entries = attachCompletedTraces(history, [], { directHistory: true });
   const traces = Array.from(entries.filter((m) => m._completedExecutionTrace), (m) => [m._traceAnchorMessage.messageId,
     m._completedExecutionTrace.totalCount, Array.from(m._completedExecutionTrace.tools, (s) => s.label).sort()]);
   assert.deepEqual(traces, [['u-a', 3, ['check', 'read']], ['u-b', 3, ['list']]]);
@@ -803,11 +801,11 @@ test('direct tool-only turns project one disclosure per evidenced user without a
   const older = native({ role: 'user', messageId: 'native-user', content: 'Earlier prompt' }, 1);
   const nativeSegment = [native(receipt('orphan', 'orphan', 4), 0), older, native(receipt('native-sub', 'read', 7), 2),
     native({ ...receipt('other', 'foreign', 8), replyToTurnId: 'missing' }, 3), native(b, 5)];
-  const segmented = project(nativeSegment, [], { directHistory: true }).filter((m) => m._completedExecutionTrace);
+  const segmented = attachCompletedTraces(nativeSegment, [], { directHistory: true }).filter((m) => m._completedExecutionTrace);
   assert.deepEqual(Array.from(segmented, (m) => [m._traceAnchorMessage.messageId, m._completedExecutionTrace.totalCount]),
     [['native-user', 7]], 'pure native tool segment between two users does not need a visible assistant');
   const { messages } = await loadToolOnlyTimeline('host-1');
-  const projected = project(messages, [], { directHistory: true });
+  const projected = attachCompletedTraces(messages, [], { directHistory: true });
   assert.deepEqual(Array.from(projected.filter((m) => m._completedExecutionTrace), (m) =>
     [m._traceAnchorMessage.messageId, m._completedExecutionTrace.totalCount, m._completedExecutionTrace.tools[0].label]),
   [['u-one', 5, 'step-one'], ['u-two', 2, 'step-two']]);

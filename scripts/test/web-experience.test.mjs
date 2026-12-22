@@ -5,6 +5,19 @@ import { test } from 'node:test';
 
 const app = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
 const timeline = fs.readFileSync(new URL('../../web/live-stream-timeline.js', import.meta.url), 'utf8');
+const executionTrace = fs.readFileSync(new URL('../../web/execution-trace.js', import.meta.url), 'utf8');
+
+test('the classic entry loads execution trace helpers after their dependencies and before app', () => {
+  const html = fs.readFileSync(new URL('../../web/index.html', import.meta.url), 'utf8');
+  const scripts = [...html.matchAll(/<script src="\/([^"]+)" defer><\/script>/g)].map(([, asset]) => asset);
+  const trace = scripts.indexOf('execution-trace.js');
+  assert.notEqual(trace, -1, 'execution-trace.js must be a deferred classic script with a clean source URL');
+  for (const dependency of ['tool-telemetry.js', 'live-stream-timeline.js']) {
+    const index = scripts.indexOf(dependency);
+    assert.ok(index >= 0 && index < trace, `${dependency} must load before execution-trace.js`);
+  }
+  assert.ok(scripts.indexOf('app.js') > trace, 'app.js must load after execution-trace.js');
+});
 
 test('the Project Lead composer consumes a grant once and never into another session', () => {
   const projects = fs.readFileSync(new URL('../../web/projects.js', import.meta.url), 'utf8');
@@ -402,7 +415,10 @@ test('host update dismissal is pinned to one build and the sidebar can reopen it
   assert.equal(els.hostUpdateBanner.dataset.dismissKey, dismissKey);
 });
 
-const helpers = app.slice(app.indexOf('  const EXECUTION_TRACE_LIMIT'), app.indexOf('  const embedParams'));
+const helpers = `globalThis.window ??= {};
+${executionTrace}
+Object.assign(globalThis, window.HubExecutionTrace);
+${app.slice(app.indexOf('  function executionTraceStorageKey('), app.indexOf('  const embedParams'))}`;
 const ownershipContext = vm.createContext({});
 vm.runInContext(app.slice(app.indexOf('  function getWorkOrderNoticeOwnership('),
   app.indexOf('  function applyWorkOrderNoticeOwnership(')), ownershipContext);

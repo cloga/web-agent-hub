@@ -23,6 +23,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '20'
+      - name: Install the pinned Web minifier
+        run: npm ci --include=dev --no-audit --no-fund
+      - name: Minify Web entry in the deployment checkout
+        run: node scripts/minify-web.mjs --web-dir web
       - name: Validate required deployment variables and generate production CSP
         id: config
         env:

@@ -39,6 +39,10 @@ Adapter identity contract (verified 2026-12-16; revisit if the bundle format, co
 
 Asset cache contract (verified 2026-12-15): following [Vite's separation of development URLs and production hashes](https://vite.dev/guide/assets.html), keep source paths unversioned. Use [Node's `createHash`](https://nodejs.org/api/crypto.html#cryptocreatehashalgorithm-options) on deployed file bytes, without adding a bundler, renaming files, or maintaining a manual bump list. The generated open-source workflow uses `--html-only` to stamp URLs without changing its baseline CSP; the managed workflow always runs the default preflight. Repository checks and deployment boundary tests verify coverage and repeatability. Recheck this contract if the upload path or entry-point asset loading changes.
 
+The private deployment template installs the locked esbuild `0.28.2` and minifies only `web/app.js` before the preflight hashes it. The file stays a classic script with its legal comments and existing URL path; CSP and headers are unchanged. The exported workflow and bootstrap still upload readable JavaScript by default. To opt in manually, run `npm ci --include=dev` and `node scripts/minify-web.mjs --web-dir web` in a **disposable deployment checkout**, before URL stamping or bootstrap staging. Never run it against a working source checkout.
+
+Benchmark (2026-12-23): `npm run test:minify-web` measured 874,363 → 471,872 decoded bytes (46.0% smaller) and 198,363 → 143,402 gzip bytes (27.7% smaller). The test requires at least 25% decoded savings and no gzip growth.
+
 ### 1. Prerequisites, RBAC & Cost Boundaries
 
 - **Azure Subscription**:
