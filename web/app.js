@@ -11471,12 +11471,6 @@
           && turnBundle.replies.length > 0
           && (isUser || turnBundle.replies.at(-1) === m),
         );
-        const canDispatch = Boolean(
-          m.content
-          && m.role !== 'system'
-          && state.hosts.length > 0
-          && activeRoom,
-        );
 
         const secondaryItems = [];
         if (!isUser) {
@@ -11496,17 +11490,6 @@
               const refUrl = buildMessageReferenceUrl(m, activeRoom);
               const ok = await copyRawText(refUrl);
               if (ok) showMsgActionToast('已复制跨会话引用链接');
-            },
-          });
-        }
-        if (canDispatch) {
-          secondaryItems.push({
-            key: 'dispatch',
-            icon: 'send',
-            title: '转为派单',
-            desc: '指定节点与模式生成正式工单',
-            onSelect: () => {
-              openDispatchModal({ message: m, sourceSession: activeRoom });
             },
           });
         }
@@ -17219,7 +17202,7 @@
       const title = document.createElement('strong');
       title.textContent = '本群还没有正式派单';
       const hint = document.createElement('span');
-      hint.textContent = '在「讨论」页任意消息下方点击「转为派单」，指定执行人与执行模式后即可在此集中跟踪进度与重试。';
+      hint.textContent = '本群当前没有进行中或历史派单记录。';
       empty.appendChild(title);
       empty.appendChild(hint);
       els.workordersList.appendChild(empty);
