@@ -742,19 +742,20 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
           '推理：未知', '推理：未知', '推理：高', '推理：中', '推理：未知',
           '推理：最高', '推理：最高', '推理：最高', '推理：未知',
         ], label);
-        assert.match(live[3].tooltip, /请求推理档位：高.*响应报告推理档位：中/s);
-        assert.match(live[3].tooltip, /请求模型：selected-model.*配置模型：configured-model.*响应报告模型：response-model/s);
+        assert.match(live[3].tooltip, /^模型：response-model-m{60} · 推理：中 · /);
         assert.match(live[0].fields[2], /^耗时：1/);
         assert.match(live[0].fields[3], /^节点：Executing node/);
         assert.equal(live[2].fields[0], '模型：configured-model');
         assert.match(live[3].fields[0], /^模型：response-model/);
         assert.deepEqual(live[4].fields, ['模型：未知', '推理：未知', '耗时：未知', '节点：未知']);
-        assert.match(live[5].tooltip, /请求推理档位：最高.*配置推理档位：最高.*实际推理档位未报告/s);
-        assert.match(live[6].tooltip, /配置推理档位：最高.*实际推理档位未报告/s);
-        assert.match(live[7].tooltip, /请求推理档位：高.*响应报告推理档位：最高/s);
+        assert.match(live[5].tooltip, /^模型：未知 · 推理：最高 · /);
+        assert.match(live[6].tooltip, /^模型：未知 · 推理：最高 · /);
+        assert.match(live[7].tooltip, /^模型：未知 · 推理：最高 · /);
         assert.equal(live[8].fields[2], '耗时：1m 10s');
         assert.match(live[8].tooltip, /时间差，非执行计时.*已回退.*仅本轮覆写/s);
-        assert.ok(live.every(({ aligned, fields }) => aligned && !/未确认|未记录|请求|配置|响应报告/.test(fields.join(' '))), label);
+        assert.ok(live.every(({ aligned, fields, tooltip }) => aligned
+          && !/未确认|未记录|请求|配置|响应报告/.test(fields.join(' '))
+          && !/请求模型|配置模型|响应报告模型|实际模型未报告|请求推理档位|配置推理档位|响应报告推理档位|实际推理档位未报告|模型默认：未指定推理档位/.test(tooltip)), label);
         const reconnect = await showReplies('reconnect', kind);
         const semantics = (rows) => rows.map(({ fields, tooltip }) => ({ fields, tooltip }));
         assert.deepEqual(semantics(reconnect), semantics(live), `${label} reconnect`);

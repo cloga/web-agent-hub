@@ -8862,9 +8862,6 @@
     const tier = (value) => value !== 'auto' && Object.hasOwn(SM_EFFORT_TIER_TEXT, value) ? SM_EFFORT_TIER_TEXT[value] : '';
     const observedEffort = tier(evidence.effort);
     const configuredEffort = tier(meta.configuredEffort);
-    const requestedEffort = tier(meta.requestedEffort);
-    const modelDefault = meta.selectedMode === 'auto' && !requestedEffort;
-    const requestedModel = message.requestedModel && message.requestedModel !== 'auto' ? message.requestedModel : '';
     const recordedMs = meta.durationMs ?? message.durationMs;
     const measured = Number.isFinite(recordedMs) && recordedMs >= 0 && recordedMs <= 86400000;
     const durationMs = measured ? recordedMs : resolveMessageDurationMs(message, prompt);
@@ -8876,12 +8873,6 @@
       ...(state.member?.role === 'owner' && meta.copilotAccount ? [`账号：@${meta.copilotAccount}`] : []),
     ];
     const notes = [
-      requestedModel && `请求模型：${requestedModel}`,
-      meta.configuredModel && `配置模型：${meta.configuredModel}`,
-      evidence.model ? `响应报告模型：${evidence.model}` : '实际模型未报告',
-      requestedEffort ? `请求推理档位：${requestedEffort}` : modelDefault ? '模型默认：未指定推理档位' : '',
-      configuredEffort && `配置推理档位：${configuredEffort}`,
-      observedEffort ? `响应报告推理档位：${observedEffort}` : '实际推理档位未报告',
       measured ? '耗时为执行计时' : durationMs !== null && '耗时为关联提问与回复的时间差，非执行计时',
       meta.effortFallback && '请求档位未被采用，已回退',
       meta.isOneTurnOverride && '仅本轮覆写',
