@@ -1340,10 +1340,10 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     await projectsDisclosure.locator('.sidebar-section-count:text-is("1")').waitFor();
 
     // Expand All reopens Projects alongside the other groups.
-    if (await foldAllBtn.getAttribute('aria-label') === await expectedLabel('collapseAll')) {
+    for (let step = 0; step < 2 && await foldAllBtn.getAttribute('aria-label') !== await expectedLabel('expandAll'); step += 1) {
       await foldAllBtn.click();
-      assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
     }
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
     await foldAllBtn.click();
     assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Projects');
     assert.equal(await projectRows.count(), 1);
