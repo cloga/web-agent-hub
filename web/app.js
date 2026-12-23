@@ -4404,12 +4404,38 @@
       || state.hasFoldableGameRooms;
   }
 
+  function getSidebarFoldMode() {
+    if (!state.anyWorkspaceExpanded) return 'expand-all';
+    const path = state.activeSidebarPath;
+    if (!path) return 'collapse-all';
+    const hasOtherSectionExpanded = (
+      (path.section !== 'favorites' && state.hasFoldableFavorites && !currentFavorites().collapsed)
+      || (path.section !== 'projects' && state.hasFoldableProjects && !window.HubProjects.isCollapsed())
+      || (path.section !== 'rooms' && state.hasFoldableRooms && !state.roomsCollapsed)
+      || (path.section !== 'game-room' && state.hasFoldableGameRooms && !state.gameRoomsCollapsed)
+      || (path.section !== 'machines' && (state.foldableMachineKeys.length > 0 || state.foldableAgentIds.length > 0) && !state.machinesSectionCollapsed)
+    );
+    if (hasOtherSectionExpanded) return 'collapse-others';
+    if (path.section === 'machines' && !state.machinesSectionCollapsed) {
+      const hasOtherMachine = state.foldableMachineKeys.some((mKey) => mKey !== path.machineKey && !state.collapsedMachines.has(mKey));
+      const hasOtherAgent = state.foldableAgentIds.some((hid) => hid !== path.agentId && !state.collapsedAgents.has(hid));
+      const hasOtherWs = (state.expandedWorkspaceKeys || []).some((wsKey) => wsKey !== path.wsKey);
+      if (hasOtherMachine || hasOtherAgent || hasOtherWs) return 'collapse-others';
+    }
+    return 'collapse-all';
+  }
+
   function updateSidebarFoldAllButton() {
     if (!els.sidebarFoldAllBtn) return;
     const hasFoldable = hasFoldableSidebarSections();
     els.sidebarFoldAllBtn.classList.toggle('hidden', !hasFoldable);
-    const expandAction = !state.anyWorkspaceExpanded;
-    const label = nav(expandAction ? 'expandAll' : 'collapseAll');
+    const foldMode = getSidebarFoldMode();
+    const expandAction = foldMode === 'expand-all';
+    const labelKey = foldMode === 'expand-all'
+      ? 'expandAll'
+      : (foldMode === 'collapse-others' ? 'collapseOthers' : 'collapseAll');
+    const label = nav(labelKey);
+    els.sidebarFoldAllBtn.dataset.foldMode = foldMode;
     els.sidebarFoldAllBtn.title = label;
     els.sidebarFoldAllBtn.setAttribute('aria-label', label);
     if (els.sidebarFoldCollapseIcon) {
@@ -4422,12 +4448,11 @@
 
   function toggleAllWorkspaces() {
     if (!hasFoldableSidebarSections()) return;
-    const shouldExpand = !state.anyWorkspaceExpanded;
-    if (state.hasFoldableFavorites) hubFavorites.setCollapsed(!shouldExpand);
-    if (state.hasFoldableProjects) {
-      window.HubProjects.setCollapsed(!shouldExpand);
-    }
-    if (shouldExpand) {
+    const foldMode = getSidebarFoldMode();
+    const path = state.activeSidebarPath;
+    if (foldMode === 'expand-all') {
+      if (state.hasFoldableFavorites) hubFavorites.setCollapsed(false);
+      if (state.hasFoldableProjects) window.HubProjects.setCollapsed(false);
       state.roomsCollapsed = false;
       state.gameRoomsCollapsed = false;
       state.machinesSectionCollapsed = false;
@@ -4445,7 +4470,43 @@
           }
         }
       }
+      for (const wsKey of state.foldableWorkspaceKeys) {
+        state.workspaceExpandPref[wsKey] = true;
+      }
+    } else if (foldMode === 'collapse-others' && path) {
+      if (state.hasFoldableFavorites) hubFavorites.setCollapsed(path.section !== 'favorites');
+      if (state.hasFoldableProjects) window.HubProjects.setCollapsed(path.section !== 'projects');
+      state.roomsCollapsed = path.section !== 'rooms';
+      state.gameRoomsCollapsed = path.section !== 'game-room';
+      if (path.section !== 'game-room' && state.gameRoom && state.gameRoom.expandedGameTypes) {
+        state.gameRoom.expandedGameTypes.clear();
+      }
+      if (path.section === 'machines') {
+        state.machinesSectionCollapsed = false;
+        for (const mKey of state.foldableMachineKeys) {
+          if (mKey === path.machineKey) state.collapsedMachines.delete(mKey);
+          else state.collapsedMachines.add(mKey);
+        }
+        saveCollapsedMachines();
+        for (const hid of state.foldableAgentIds) {
+          if (hid === path.agentId) state.collapsedAgents.delete(hid);
+          else state.collapsedAgents.add(hid);
+        }
+        for (const wsKey of state.foldableWorkspaceKeys) {
+          state.workspaceExpandPref[wsKey] = wsKey === path.wsKey;
+        }
+        if (path.wsKey) state.workspaceExpandPref[path.wsKey] = true;
+      } else {
+        state.machinesSectionCollapsed = true;
+        for (const mKey of state.foldableMachineKeys) state.collapsedMachines.add(mKey);
+        saveCollapsedMachines();
+        for (const hid of state.foldableAgentIds) state.collapsedAgents.add(hid);
+        for (const wsKey of state.foldableWorkspaceKeys) state.workspaceExpandPref[wsKey] = false;
+      }
+      state.expandedSessionLists.clear();
     } else {
+      if (state.hasFoldableFavorites) hubFavorites.setCollapsed(true);
+      if (state.hasFoldableProjects) window.HubProjects.setCollapsed(true);
       state.roomsCollapsed = true;
       state.gameRoomsCollapsed = true;
       if (state.gameRoom && state.gameRoom.expandedGameTypes) {
@@ -4460,9 +4521,9 @@
         state.collapsedAgents.add(hid);
       }
       state.expandedSessionLists.clear();
-    }
-    for (const wsKey of state.foldableWorkspaceKeys) {
-      state.workspaceExpandPref[wsKey] = shouldExpand;
+      for (const wsKey of state.foldableWorkspaceKeys) {
+        state.workspaceExpandPref[wsKey] = false;
+      }
     }
     saveWorkspaceExpandPref();
     renderSessions();
@@ -4965,9 +5026,10 @@
     return wrap;
   }
 
-  function createSidebarSection({ key, className, icon, collapsed, count, setCollapsed }) {
+  function createSidebarSection({ key, className, icon, collapsed, count, setCollapsed, hasActive = false }) {
     const section = document.createElement('section');
-    section.className = `sidebar-section ${className}${collapsed ? ' collapsed' : ''}`;
+    const isCollapsedActive = Boolean(collapsed && hasActive);
+    section.className = `sidebar-section ${className}${collapsed ? ' collapsed' : ''}${isCollapsedActive ? ' has-collapsed-active' : ''}`;
     // Keep the room aliases used by embed mode and existing room controls.
     const part = (name) => `sidebar-section-${name}${key === 'rooms' ? ` room-section-${name}` : ''}`;
     const header = document.createElement('div');
@@ -4986,6 +5048,12 @@
     chevron.classList.add(...part('chev').split(' '));
     icon.classList.add('sidebar-section-icon');
     disclosure.append(chevron, icon, label);
+    if (isCollapsedActive) {
+      const dot = document.createElement('span');
+      dot.className = 'sidebar-active-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      disclosure.appendChild(dot);
+    }
     if (collapsed && count != null) {
       const badge = document.createElement('span');
       badge.className = part('count');
@@ -5045,6 +5113,8 @@
       state.hasFoldableRooms = false;
       state.hasFoldableGameRooms = false;
       state.anyWorkspaceExpanded = false;
+      state.expandedWorkspaceKeys = [];
+      state.activeSidebarPath = null;
       state.canReorderSidebar = !embedMode && navigator.onLine !== false && (currentFavorites().snapshot?.items?.length || 0) > 1;
       updateSidebarFoldAllButton();
       updateSidebarReorderButton();
@@ -5064,9 +5134,13 @@
     const isGameRoomActive = Boolean(state.gameRoom && state.gameRoom.active);
     const isRoomActive = !isGameRoomActive && Boolean(activeSession && activeSession.kind === 'room');
     const isSuperMasterActive = !isGameRoomActive && Boolean(activeSession && activeSession.isSuperMaster);
-    const isMachineViewActive = !isGameRoomActive && !isRoomActive && !isSuperMasterActive
-      && activeSession?.sessionRole !== 'project_coordinator' && !isWorkOrderExecutionSession(activeSession);
+    const isProjectActive = !isGameRoomActive && !isRoomActive && !isSuperMasterActive
+      && (activeSession?.sessionRole === 'project_coordinator' || isWorkOrderExecutionSession(activeSession));
+    const isMachineViewActive = !isGameRoomActive && !isRoomActive && !isSuperMasterActive && !isProjectActive;
     const favoriteSelected = hubFavorites.isFavoriteSelected(isMachineViewActive, activeSession);
+    const hasActiveFavorite = hubFavorites.hasActiveFavorite(isMachineViewActive, activeSession);
+    const activeLoc = (isMachineViewActive && !hasActiveFavorite) ? findActiveSessionLocation() : null;
+    const expandedWorkspaceKeys = [];
 
     // Pinned single Super Master entry at the very top of the sidebar
     const primarySmSession = getCurrentSuperMasterSession();
@@ -5133,6 +5207,7 @@
       key: 'games', className: 'game-room-nav-section', icon: createSidebarSectionIcon('gamepad'),
       collapsed: state.gameRoomsCollapsed, count: gameCatalog.length,
       setCollapsed: (value) => { state.gameRoomsCollapsed = value; },
+      hasActive: isGameRoomActive,
     });
 
     const gameEntityList = document.createElement('div');
@@ -5310,6 +5385,7 @@
       key: 'rooms', className: 'room-section', icon: createSidebarSectionIcon('users'),
       collapsed: state.roomsCollapsed, count: roomSessions.length,
       setCollapsed: (value) => { state.roomsCollapsed = value; },
+      hasActive: isRoomActive,
     });
     const roomStatuses = roomSessions.map((room) => {
       const isActive = isRoomActive && room.sessionId === state.activeSessionId;
@@ -5561,6 +5637,7 @@
       key: 'machines', className: 'machines-section', icon: createSidebarSectionIcon('server'),
       collapsed: state.machinesSectionCollapsed, count: showMachineHeaders ? orderedMachineGroups.length : groupedHosts.length,
       setCollapsed: (value) => { state.machinesSectionCollapsed = value; },
+      hasActive: Boolean(isMachineViewActive && !hasActiveFavorite && activeLoc && activeLoc.hostId),
     });
 
     const machinesList = document.createElement('div');
@@ -5586,7 +5663,11 @@
         const updatableHosts = mGroup.hosts.filter((h) => h && h.updateAvailable);
         container.className = `machine-group${isMachineCollapsed ? ' collapsed' : ''}`;
         const mh = document.createElement('div');
-        mh.className = 'machine-group-header';
+        const machineHasCollapsedActive = Boolean(
+          isMachineCollapsed && activeLoc && !activeLoc.isRoom
+          && mGroup.hosts.some((h) => h.hostId === activeLoc.hostId),
+        );
+        mh.className = `machine-group-header${machineHasCollapsedActive ? ' has-collapsed-active' : ''}`;
 
         let machineDragHandle = null;
         if (orderedMachineGroups.length > 1) {
@@ -5625,6 +5706,12 @@
         mToggle.appendChild(mChev);
         mToggle.appendChild(mIcon);
         mToggle.appendChild(mName);
+        if (machineHasCollapsedActive) {
+          const dot = document.createElement('span');
+          dot.className = 'sidebar-active-dot';
+          dot.setAttribute('aria-hidden', 'true');
+          mToggle.appendChild(dot);
+        }
         mToggle.appendChild(mCount);
         mToggle.dataset.sidebarDisclosure = `machine:${mGroup.key}`;
         mToggle.addEventListener('click', () => {
@@ -5776,8 +5863,9 @@
 
       const isAgentCollapsed = state.collapsedAgents.has(host.hostId);
       if (!isAgentCollapsed) anyWorkspaceExpanded = true;
+      const agentHasCollapsedActive = Boolean(isAgentCollapsed && activeLoc && !activeLoc.isRoom && activeLoc.hostId === host.hostId);
       const header = document.createElement('div');
-      header.className = 'agent-header';
+      header.className = `agent-header${agentHasCollapsedActive ? ' has-collapsed-active' : ''}`;
 
       const toggleBtn = document.createElement('button');
       toggleBtn.type = 'button';
@@ -6031,12 +6119,16 @@
         for (const { ws, wsKey, wsSessions, hasActive } of preparedWorkspaces) {
           const isWsExpanded = resolveWsExpanded(wsKey, wsSessions.length > 0, hasActive);
           const isWsCollapsed = !isWsExpanded;
-          if (isWsExpanded) anyWorkspaceExpanded = true;
+          if (isWsExpanded) {
+            anyWorkspaceExpanded = true;
+            expandedWorkspaceKeys.push(wsKey);
+          }
           const wsGroup = document.createElement('div');
           wsGroup.className = 'workspace-group';
 
           const wsHeader = document.createElement('div');
-          wsHeader.className = 'workspace-header';
+          const wsHasCollapsedActive = Boolean(isWsCollapsed && hasActive && isMachineViewActive && !hasActiveFavorite);
+          wsHeader.className = `workspace-header${wsHasCollapsedActive ? ' has-collapsed-active' : ''}`;
 
           const wsToggle = document.createElement('button');
           wsToggle.type = 'button';
@@ -6216,11 +6308,15 @@
           const isLooseExpanded = isLooseFoldable
             ? resolveWsExpanded(looseWsKey, true, looseHasActive)
             : true;
-          if (isLooseFoldable && isLooseExpanded) anyWorkspaceExpanded = true;
+          if (isLooseFoldable && isLooseExpanded) {
+            anyWorkspaceExpanded = true;
+            expandedWorkspaceKeys.push(looseWsKey);
+          }
 
           if (syncedTree.length > 0) {
             const wsHeader = document.createElement('div');
-            wsHeader.className = 'workspace-header';
+            const looseHasCollapsedActive = Boolean(!isLooseExpanded && looseHasActive && isMachineViewActive && !hasActiveFavorite);
+            wsHeader.className = `workspace-header${looseHasCollapsedActive ? ' has-collapsed-active' : ''}`;
             const wsToggle = document.createElement('button');
             wsToggle.type = 'button';
             wsToggle.className = 'workspace-toggle';
@@ -6352,6 +6448,7 @@
     }
     const projectSection = window.HubProjects?.section({
       member: embedMode ? null : state.member, activeSession: isGameRoomActive ? null : activeSession,
+      hasActive: isProjectActive,
       createSidebarSection, createSidebarAddButton, icon: () => createSidebarSectionIcon('folder'),
       api, loadSessions, getSessions: () => state.sessions, getActiveSessionId: () => state.activeSessionId, selectSession, toggleSidebar,
       readLedger: (projectId) => readWorkOrderLedger(`&projectId=${encodeURIComponent(projectId)}`),
@@ -6367,7 +6464,7 @@
     for (const section of orderSidebarSections({
       'super-master': smSec,
       projects: projectSection,
-      favorites: hubFavorites.renderSection(isMachineViewActive ? activeSession : null),
+      favorites: hubFavorites.renderSection(isMachineViewActive ? activeSession : null, hasActiveFavorite),
       'game-room': gameNavSec,
       rooms: roomSec,
       machines: machinesSec,
@@ -6390,6 +6487,26 @@
       els.sessionList.appendChild(offlineSection);
     }
 
+    const activeMachineGroup = (activeLoc && activeLoc.hostId && showMachineHeaders)
+      ? orderedMachineGroups.find((g) => g.hosts.some((h) => h.hostId === activeLoc.hostId))
+      : null;
+    state.activeSidebarPath = isGameRoomActive
+      ? { section: 'game-room' }
+      : isRoomActive
+        ? { section: 'rooms' }
+        : isProjectActive
+          ? { section: 'projects' }
+          : hasActiveFavorite
+            ? { section: 'favorites' }
+            : (isMachineViewActive && activeLoc && activeLoc.hostId)
+              ? {
+                section: 'machines',
+                machineKey: activeMachineGroup ? activeMachineGroup.key : '',
+                agentId: activeLoc.hostId,
+                wsKey: activeLoc.wsKey || '',
+              }
+              : null;
+    state.expandedWorkspaceKeys = expandedWorkspaceKeys;
     state.foldableWorkspaceKeys = foldableWorkspaceKeys;
     state.foldableMachineKeys = foldableMachineKeys;
     state.foldableAgentIds = foldableAgentIds;

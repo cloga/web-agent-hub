@@ -492,6 +492,35 @@ if (!staticOnly) {
       }
       state.gameRoom.active = false;
       resetFolds();
+      // Verify two-stage collapse button + collapsed ancestor highlight.
+      state.activeSessionId = 'host-0-linked';
+      state.selectedHostId = 'host-0';
+      renderSessions();
+      const foldBtn = document.getElementById('sidebar-fold-all-btn');
+      check(foldBtn && foldBtn.dataset.foldMode === 'collapse-others', 'two-stage fold: starts in collapse-others');
+      foldBtn.click();
+      check(state.roomsCollapsed === true && state.gameRoomsCollapsed === true && state.machinesSectionCollapsed === false,
+        'two-stage fold: 1st click collapses other sections while keeping active Machines expanded');
+      check(state.workspaceExpandPref['host-0:repo'] === true && state.workspaceExpandPref['host-0:__web_loose__'] === false,
+        'two-stage fold: 1st click keeps active workspace expanded and collapses sibling workspace');
+      check(foldBtn.dataset.foldMode === 'collapse-all', 'two-stage fold: transitions to collapse-all');
+      foldBtn.click();
+      check(state.machinesSectionCollapsed === true, 'two-stage fold: 2nd click collapses active section too');
+      check(count('.machines-section.collapsed.has-collapsed-active') === 1
+        && count('.machines-section.collapsed.has-collapsed-active .sidebar-active-dot') === 1,
+        'collapsed-active highlight: collapsed Machines section shows active ancestor indicator');
+      check(!count('.machines-section :is(.machine-group,.agent-header,.workspace-header).active'),
+        'collapsed-active highlight: never sets .active on ancestors');
+      check(foldBtn.dataset.foldMode === 'expand-all', 'two-stage fold: transitions to expand-all');
+      foldBtn.click();
+      check(state.machinesSectionCollapsed === false && state.roomsCollapsed === false
+        && count('.has-collapsed-active') === 0,
+        'two-stage fold: 3rd click expands all and clears collapsed-active highlight');
+      // Super Master skips collapse-others and goes straight to collapse-all.
+      state.activeSessionId = 'sm';
+      renderSessions();
+      check(foldBtn.dataset.foldMode === 'collapse-all', 'two-stage fold: Super Master goes directly to collapse-all');
+      resetFolds();
     })()`);
     console.log('[verify-web-mobile] Sidebar active exclusivity: Super Master/game/room/single, both adapters, stale selections and fold clicks verified.');
     await verifyLiveTurnTimers(evaluate);

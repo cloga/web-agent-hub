@@ -21,7 +21,7 @@
     repoChat: ['新建当前仓库对话', 'New repository chat'], workbench: ['AI 工作台', 'AI Workspace'], family: ['家庭 AI 助手', 'Family AI Assistant'],
     owner: ['管理员', 'Owner'], member: ['家庭成员', 'Family member'], kid: ['学习模式', 'Learning mode'],
     expand: ['展开{0}', 'Expand {0}'], collapse: ['收起{0}', 'Collapse {0}'],
-    expandAll: ['全部展开', 'Expand all'], collapseAll: ['全部收起', 'Collapse all'],
+    expandAll: ['全部展开', 'Expand all'], collapseAll: ['全部收起', 'Collapse all'], collapseOthers: ['收起其他分组', 'Collapse other groups'],
     reorder: ['调整排序', 'Reorder'], doneReordering: ['完成排序', 'Finish reordering'],
     star: ['{0}：收藏', 'Favorite: {0}'], saveFavorite: ['添加收藏', 'Add to favorites'], removeFavorite: ['取消收藏', 'Remove from favorites'],
     newFavoriteChat: ['在 {0} 新建对话', 'New chat in {0}'], newFavoriteChatTitle: ['在此工作区新建对话', 'New chat here'],

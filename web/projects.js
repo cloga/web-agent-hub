@@ -181,7 +181,7 @@
     if (view === current) renderList(current);
   }
 
-  function section({ member, activeSession, createSidebarSection, createSidebarAddButton, icon, ...actions }) {
+  function section({ member, activeSession, hasActive = false, createSidebarSection, createSidebarAddButton, icon, ...actions }) {
     if (member?.role !== 'owner') { reset(); return null; }
     if (view?.memberId !== member.memberId) {
       reset();
@@ -201,6 +201,7 @@
     const { section, header, disclosure } = createSidebarSection({
       key: 'projects', className: 'project-section', icon: icon(), collapsed: current.collapsed,
       count: current.loaded && !current.error ? current.projects.length : '', setCollapsed,
+      hasActive: Boolean(hasActive),
     });
     current.disclosure = disclosure;
     disclosure.setAttribute('aria-controls', current.list.id);

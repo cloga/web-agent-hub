@@ -6569,6 +6569,32 @@ button.queue-item-quote:hover {
   display: none;
 }
 
+.sidebar-section.collapsed.has-collapsed-active > .sidebar-section-header,
+.machine-group-header.has-collapsed-active,
+.agent-header.has-collapsed-active,
+.workspace-header.has-collapsed-active {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  box-shadow: inset 2.5px 0 0 var(--accent);
+  border-radius: var(--radius-sm);
+}
+
+.sidebar-section.collapsed.has-collapsed-active > .sidebar-section-header :is(.sidebar-section-title, .sidebar-section-icon, .sidebar-section-chev),
+.machine-group-header.has-collapsed-active :is(.machine-group-name, .machine-chevron),
+.agent-header.has-collapsed-active :is(.agent-name, .tree-chevron),
+.workspace-header.has-collapsed-active :is(.workspace-title, .tree-chevron) {
+  color: var(--accent);
+  opacity: 1;
+}
+
+.sidebar-active-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+  margin-inline-start: auto;
+}
+
 .game-entity-list,
 .room-list,
 .machine-list,
