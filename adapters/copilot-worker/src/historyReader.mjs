@@ -458,7 +458,6 @@ export function createCopilotSessionHistoryStore({
       execArgv: [],
       workerData: { copilotHistoryWorker: true },
     });
-    w.unref?.();
     stats.workerSpawns += 1;
     worker = w;
 
@@ -485,6 +484,8 @@ export function createCopilotSessionHistoryStore({
       terminateWorker(`worker exited (${code})`);
     });
 
+    // Unref after attaching listeners because `on('message')` implicitly refs the worker port.
+    w.unref?.();
     return w;
   };
 
@@ -503,12 +504,13 @@ export function createCopilotSessionHistoryStore({
     const id = nextReqId;
     nextReqId += 1;
     return new Promise((resolve, reject) => {
+      // Keep the bounded request timeout ref'd while an op is actively awaited;
+      // every completion/error/timeout/dispose path clears it, while the idle worker stays unref'd.
       const timer = setTimeout(() => {
         if (!pending.has(id)) return;
         stats.workerErrors += 1;
         terminateWorker('request timeout');
       }, safeRequestTimeout);
-      timer.unref?.();
       pending.set(id, { resolve, reject, timer });
       try {
         w.postMessage({ ...req, id });

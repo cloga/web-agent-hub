@@ -642,20 +642,25 @@ test('worker lifecycle: idle auto-termination, request timeout worker recycle, d
   const second = await idleStore.readHistory(sid2, { limit: 10 });
   assert.equal(second[0].messageId, 'u-life-2');
   assert.equal(idleStore.getStats().workerSpawns, 2);
-  idleStore.dispose();
+  await idleStore.dispose();
   assert.equal(idleStore.getStats().workerActive, false);
   assert.equal(idleStore.getStats().workerTerminations, 2);
 
   // 2. Request timeout recycles a wedged worker without leaking pending promises
   let spawnedCount = 0;
+  let lastWorker = null;
   class WedgedThenHealthyWorker extends EventEmitter {
     constructor() {
       super();
       spawnedCount += 1;
       this.instanceNum = spawnedCount;
       this.terminated = false;
+      this.unrefAfterMessageListener = false;
+      lastWorker = this;
     }
-    unref() {}
+    unref() {
+      this.unrefAfterMessageListener = this.listenerCount('message') > 0;
+    }
     postMessage(msg) {
       if (this.instanceNum === 1) return; // wedge forever on 1st worker
       queueMicrotask(() => {
@@ -705,6 +710,7 @@ test('worker lifecycle: idle auto-termination, request timeout worker recycle, d
   const recovered = await timeoutStore.readHistory(sid, { limit: 10 });
   assert.deepEqual(recovered.map((m) => m.messageId), ['u-life-1']);
   assert.equal(timeoutStore.getStats().workerSpawns, 2);
+  assert.equal(lastWorker?.unrefAfterMessageListener, true);
 
   // 3. releaseBundle.mjs INCLUDE_FILES parity (includes new modules and every src/*.mjs file)
   assert.ok(INCLUDE_FILES.includes('adapters/copilot-worker/src/historyReader.mjs'));
