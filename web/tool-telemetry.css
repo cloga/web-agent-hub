@@ -44,3 +44,79 @@
 }
 
 .tool-telemetry-badge.is-actionable { color: var(--danger); }
+.tool-telemetry-badge.is-healthy { color: var(--accent); }
+.tool-telemetry-badge.is-elevated { color: #b45309; }
+
+.tool-telemetry-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.cost-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 10px 0;
+}
+
+@media (min-width: 560px) {
+  .cost-kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
+.cost-kpi-card {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  min-width: 0;
+}
+
+.cost-kpi-label {
+  display: block;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.cost-kpi-value {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.98rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.cost-trend-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-top: 6px;
+}
+
+.cost-axis-line { stroke: var(--border); stroke-width: 1; }
+.cost-baseline-line { stroke: var(--text-muted); stroke-width: 1; stroke-dasharray: 4 3; opacity: 0.7; }
+.cost-budget-line { stroke: var(--danger); stroke-width: 1.25; stroke-dasharray: 5 3; opacity: 0.85; }
+.cost-bar { fill: var(--accent, currentColor); opacity: 0.86; }
+.cost-bar.is-partial { opacity: 0.42; }
+.cost-bar.is-spike { fill: var(--danger); opacity: 0.92; }
+.cost-axis-label { fill: var(--text-muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.cost-trend-legend { font-size: 12px; }
+
+.cost-setup-box {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-top: 8px;
+}
+
+.cost-setup-list {
+  margin: 6px 0;
+  padding-inline-start: 20px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}

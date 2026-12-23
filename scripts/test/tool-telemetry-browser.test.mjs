@@ -98,3 +98,82 @@ test('tool telemetry stays out of message footers, labels trace steps, and repor
     }
   }
 });
+
+test('Azure cost telemetry tab renders daily trend SVG, health badge, service breakdown, and unconfigured state on desktop and mobile', async (t) => {
+  const site = await serveLocalSite();
+  t.after(() => site.close());
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const costSample = {
+    ok: true,
+    configured: true,
+    days: 14,
+    currency: 'USD',
+    scopeLabel: 'rg/web-agent-hub',
+    totals: {
+      totalCost: 6.4,
+      dailyAverage: 0.45,
+      latestCompleteDay: { date: '2026-12-22', cost: 2.1 },
+      todayCost: 0.15,
+      projectedMonthlyCost: 13.5,
+      dailyBudget: 2.0,
+    },
+    health: { status: 'spike', baselineDailyCost: 0.42, ratioToBaseline: 5.0, reason: 'over_daily_budget' },
+    daily: Array.from({ length: 14 }, (_, idx) => ({
+      date: `2026-12-${String(idx + 10).padStart(2, '0')}`,
+      cost: idx === 12 ? 2.1 : idx === 13 ? 0.15 : 0.4,
+      partial: idx === 13,
+    })),
+    topServices: [
+      { service: 'Azure Functions', cost: 4.2, share: 0.6563 },
+      { service: 'Storage', cost: 2.2, share: 0.3437 },
+    ],
+  };
+
+  for (const width of [1440, 390]) {
+    await t.test(`${width}px`, async () => {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: width < 768, serviceWorkers: 'block' });
+      try {
+        await page.addInitScript(() => localStorage.setItem('hub_sidebar_language_v1', 'zh-CN'));
+        let mode = 'configured';
+        await page.route('**/api/tool-telemetry?*', (route) => route.fulfill({ status: 200, json: { totals: { calls: 0 } } }));
+        await page.route('**/api/cost-telemetry*', (route) => {
+          if (mode === 'unconfigured') {
+            return route.fulfill({
+              status: 200,
+              json: {
+                ok: true,
+                configured: false,
+                days: 30,
+                setupGuide: {
+                  rbacRole: 'Cost Management Reader',
+                  requiredEnvVars: ['AZURE_COST_SUBSCRIPTION_ID', 'AZURE_COST_TENANT_ID'],
+                  optionalEnvVars: ['AZURE_COST_RESOURCE_GROUP'],
+                },
+              },
+            });
+          }
+          return route.fulfill({ status: 200, json: costSample });
+        });
+        await page.goto(site.url);
+        await page.evaluate(renderLocalState, 'idle');
+        if (width < 768) await page.locator('#menu-btn').click();
+        await page.getByRole('button', { name: '工具遥测', exact: true }).click();
+        const panel = page.getByRole('dialog', { name: '工具遥测', exact: true });
+        await panel.getByRole('tab', { name: 'Azure 费用', exact: true }).click();
+        await panel.getByText('异常飙升', { exact: true }).waitFor();
+        assert.equal(await panel.locator('.cost-trend-svg rect.cost-bar').count(), 14);
+        await panel.getByText('Azure Functions', { exact: true }).waitFor();
+        assert.ok(await panel.evaluate((node) => [node, ...node.querySelectorAll('li, .cost-kpi-card')].every((el) =>
+          el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth + 1)));
+        assert.ok(await panel.evaluate((node) => [...node.querySelectorAll('button')].every((el) => el.offsetHeight >= 36)));
+
+        mode = 'unconfigured';
+        await panel.getByRole('button', { name: '30d', exact: true }).click();
+        await panel.getByText('AZURE_COST_SUBSCRIPTION_ID（必填）', { exact: true }).waitFor();
+      } finally {
+        await page.close();
+      }
+    });
+  }
+});
