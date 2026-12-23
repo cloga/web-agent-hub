@@ -10923,7 +10923,7 @@ a.inbox-status-chip { min-height: 36px; color: var(--link); }
   border-radius: var(--radius-sm);
 }
 
-.game-entity-chev::before { content: ''; position: absolute; inset: 0 -8px; }
+.game-entity-chev::before { content: ''; position: absolute; inset: 0 0 0 -16px; }
 
 .game-entity-chev:hover {
   color: var(--text);
