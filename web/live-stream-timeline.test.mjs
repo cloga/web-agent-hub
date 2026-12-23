@@ -5,10 +5,11 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
 const timeline = readFileSync(new URL('./live-stream-timeline.js', import.meta.url), 'utf8');
-const start = source.indexOf('  const EXECUTION_TRACE_LIMIT');
+const executionTrace = readFileSync(new URL('./execution-trace.js', import.meta.url), 'utf8');
+const start = source.indexOf('  function executionTraceTitle(');
 const end = source.indexOf('  function startFrontendVersionChecks', start);
 const scope = { window: {} };
-runInNewContext(`${timeline}\n${source.slice(start, end)}`, scope);
+runInNewContext(`${timeline}\n${executionTrace}\nObject.assign(globalThis, window.HubExecutionTrace);\n${source.slice(start, end)}`, scope);
 const { noteFromHint, parts } = scope.window.LiveStreamTimeline;
 
 test('ordered parts keep both prose epochs, merge consecutive calls, and ignore legacy echoes', () => {

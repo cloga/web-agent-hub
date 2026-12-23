@@ -97,6 +97,11 @@ test('public engine deploy-swa workflow is workflow_dispatch-only with private r
   assert.match(deploy, /^\s+if:\s*github\.ref == 'refs\/heads\/main' && github\.event\.repository\.private\s*$/m);
 });
 
+test('the private workflow installs the locked minifier and runs it before hashing upload assets', () => {
+  const deploy = read('.github/workflows/deploy-swa.yml');
+  assert.match(deploy, /run: npm ci\b[\s\S]*?run: node scripts\/minify-web\.mjs --web-dir web\r?\n[\s\S]*?run: node scripts\/configure-swa-deployment\.mjs\r?\n/);
+});
+
 test('dispatch-deploy workflow restricts workflow_run to base-repo main pushes with least-privilege permissions', () => {
   const dispatch = read('.github/workflows/dispatch-deploy.yml');
   assert.match(dispatch, /^permissions:\s*\{\}\s*$/m);

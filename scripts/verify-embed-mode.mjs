@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 // Exercise the real main engine at an embed URL, never a parallel chat fixture.
 export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timelineJs, brandingJs) {
   const composerMenusJs = readFileSync(new URL('../web/composer-menus.js', import.meta.url), 'utf8');
+  const traceJs = readFileSync(new URL('../web/execution-trace.js', import.meta.url), 'utf8');
   const directHistoryJs = readFileSync(new URL('../web/direct-history.js', import.meta.url), 'utf8');
   const favoritesJs = readFileSync(new URL('../web/favorites.js', import.meta.url), 'utf8');
   const lazyLoaderJs = readFileSync(new URL('../web/lazy-loader.js', import.meta.url), 'utf8');
@@ -114,6 +115,7 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
       win.eval(${JSON.stringify(brandingJs)});
       win.eval(${JSON.stringify(queueJs)});
       win.eval(${JSON.stringify(timelineJs)});
+      win.eval(${JSON.stringify(traceJs)});
       win.eval(${JSON.stringify(composerMenusJs)});
       win.eval(${JSON.stringify(directHistoryJs)});
       win.eval(${JSON.stringify(favoritesJs)});
