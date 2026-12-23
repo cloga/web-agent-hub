@@ -235,11 +235,26 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
         return;
       }
 
+      const readHistoryForWatch = async (limit, { requireMeta = false } = {}) => {
+        if (typeof historyStore.readHistoryWithStatus === 'function') {
+          return historyStore.readHistoryWithStatus(copSid, { limit });
+        }
+        try {
+          const messages = await historyStore.readHistory(copSid, { limit });
+          const missingMeta = requireMeta
+            && typeof historyStore.getCacheEntryMeta === 'function'
+            && !historyStore.getCacheEntryMeta(copSid);
+          return { messages: Array.isArray(messages) ? messages : [], failed: missingMeta };
+        } catch {
+          return { messages: [], failed: true };
+        }
+      };
+
       const syncWatchedStateFromScan = (history, fallbackStat) => {
         watchedSeenIds = new Set(history.map((m) => m.messageId));
         watchedLastMessageId = history.length > 0 ? history[history.length - 1].messageId : '';
         watchedParserState = createHistoryParserState();
-        const meta = historyStore.getCacheEntryMeta(copSid);
+        const meta = historyStore.getCacheEntryMeta?.(copSid);
         const fallbackSize = Number.isFinite(fallbackStat?.size) ? fallbackStat.size : st.size;
         const nextSize = Number.isFinite(meta?.size) ? meta.size : fallbackSize;
         watchedOffset = Number.isFinite(meta?.parsedOffset) ? meta.parsedOffset : nextSize;
@@ -254,9 +269,9 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
 
       const truncatedOrReplaced = (watchedIno && st.ino !== watchedIno) || st.size < watchedOffset;
       if (truncatedOrReplaced) {
-        const history = await historyStore.readHistory(copSid, { limit: 60 });
-        if (token !== watchedSessionToken || bridge.stopped) return;
-        syncWatchedStateFromScan(history, st);
+        const scan = await readHistoryForWatch(60);
+        if (token !== watchedSessionToken || bridge.stopped || scan.failed) return;
+        syncWatchedStateFromScan(scan.messages, st);
         return;
       }
 
@@ -278,16 +293,18 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
           watchedParserState = createHistoryParserState();
           return;
         }
-        if (delta.resetRequired) {
-          const history = await historyStore.readHistory(copSid, { limit: 60 });
-          if (token !== watchedSessionToken || bridge.stopped) return;
-          syncWatchedStateFromScan(history, { size: deltaSize, ino: deltaIno, mtimeMs: deltaMtime });
+        const inoReplaced = Boolean(watchedIno && deltaIno && deltaIno !== watchedIno);
+        if (delta.resetRequired || inoReplaced) {
+          const isOverflow = Boolean(delta.overflow && !delta.truncated && !inoReplaced);
+          const scan = await readHistoryForWatch(60, { requireMeta: isOverflow });
+          if (token !== watchedSessionToken || bridge.stopped || scan.failed) return;
+          syncWatchedStateFromScan(scan.messages, { size: deltaSize, ino: deltaIno, mtimeMs: deltaMtime });
           // On >maxDeltaBytes overflow while idle, reconcile via a single session.history frame
           // instead of emitting individual session.message frames (which would retroactively dump
-          // pre-bind or externally-drained history). On truncation, silently reseed without dumping.
-          if (delta.overflow && !delta.truncated && !isWatchedSessionBusy(hubSid) && history.length > 0) {
-            const historyRevision = createHash('sha256').update(JSON.stringify([copSid, history])).digest('hex');
-            bridge.publishToSession(hubSid, 'session.history', '', { dshSessionId: copSid, messages: history, historyRevision });
+          // pre-bind or externally-drained history). On truncation/replacement, silently reseed.
+          if (isOverflow && !isWatchedSessionBusy(hubSid) && scan.messages.length > 0) {
+            const historyRevision = createHash('sha256').update(JSON.stringify([copSid, scan.messages])).digest('hex');
+            bridge.publishToSession(hubSid, 'session.history', '', { dshSessionId: copSid, messages: scan.messages, historyRevision });
           }
           return;
         }

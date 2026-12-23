@@ -315,7 +315,7 @@ export function readCopilotHistoryDeltaSync(eventsPath, fromOffset, toOffset, {
     }
     return {
       nextOffset,
-      readEndOffset: effectiveEnd,
+      readEndOffset: pos,
       events,
       truncated: false,
       fileSize: fstat.size,
@@ -541,10 +541,10 @@ export function createCopilotSessionHistoryStore({
     };
   };
 
-  const readHistory = async (sessionId, opts = {}) => {
-    if (disposed) return [];
+  const readHistoryWithStatus = async (sessionId, opts = {}) => {
+    if (disposed) return { messages: [], failed: true };
     const resolved = resolveEventsPath(sessionId);
-    if (!resolved) return [];
+    if (!resolved) return { messages: [], failed: false };
     const { cacheKey, eventsPath } = resolved;
     const effectiveLimit = Math.max(1, Math.floor(Number(opts.limit) || 60));
     const effectiveMaxMessageChars = Math.max(1, Math.floor(Number(opts.maxMessageChars) || maxMessageChars));
@@ -558,28 +558,32 @@ export function createCopilotSessionHistoryStore({
     const activeFlight = inFlight.get(cacheKey);
     if (activeFlight) {
       if (activeFlight.maxMessageChars === effectiveMaxMessageChars && activeFlight.limit >= effectiveLimit) {
-        const sharedMessages = await activeFlight.promise;
-        return boundHistoryMessages(sharedMessages, effectiveLimit, effectiveMaxTotalChars);
+        const shared = await activeFlight.promise;
+        return { messages: boundHistoryMessages(shared.messages, effectiveLimit, effectiveMaxTotalChars), failed: Boolean(shared.failed) };
       }
       await activeFlight.promise.catch(() => {});
-      if (disposed) return [];
-      return readHistory(sessionId, opts);
+      if (disposed) return { messages: [], failed: true };
+      return readHistoryWithStatus(sessionId, opts);
     }
 
     const run = async () => {
+      const cached = cache.get(cacheKey);
       let st;
       try {
         st = await fs.promises.stat(eventsPath);
-      } catch {
-        cache.delete(cacheKey);
-        return [];
+      } catch (err) {
+        if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+          cache.delete(cacheKey);
+          return { messages: [], failed: false };
+        }
+        return { messages: cached ? cached.messages : [], failed: true };
       }
-      if (!st.isFile() || st.size <= 0) {
+      if (!st.isFile()) return { messages: [], failed: true };
+      if (st.size <= 0) {
         cache.delete(cacheKey);
-        return [];
+        return { messages: [], failed: false };
       }
 
-      const cached = cache.get(cacheKey);
       const hasEnoughCached = cached
         && (cached.limit >= effectiveLimit
           || (cached.reachedStart && cached.messages.length < cached.limit));
@@ -591,7 +595,7 @@ export function createCopilotSessionHistoryStore({
         && hasEnoughCached) {
         stats.cacheHits += 1;
         touchCache(cacheKey, cached);
-        return cached.messages;
+        return { messages: cached.messages, failed: false };
       }
 
       const canDelta = Boolean(
@@ -629,7 +633,7 @@ export function createCopilotSessionHistoryStore({
               maxTotalChars: Math.max(effectiveMaxTotalChars, maxTotalChars),
             });
             touchCache(cacheKey, cached);
-            return cached.messages;
+            return { messages: cached.messages, failed: false };
           }
         } catch (err) {
           logger?.warn?.('[copilot-worker] history delta read failed, falling back to bounded scan:', err?.message || String(err));
@@ -655,7 +659,7 @@ export function createCopilotSessionHistoryStore({
             maxSingleLineBytes,
           },
         });
-        if (res.failed) return preservedCached ? preservedCached.messages : [];
+        if (res.failed) return { messages: preservedCached ? preservedCached.messages : [], failed: true };
         const entry = {
           ino: res.ino,
           size: res.fileSize,
@@ -668,22 +672,24 @@ export function createCopilotSessionHistoryStore({
           reachedStart: Boolean(res.reachedStart),
         };
         touchCache(cacheKey, entry);
-        return entry.messages;
+        return { messages: entry.messages, failed: false };
       } catch (err) {
         logger?.warn?.('[copilot-worker] history scan failed:', err?.message || String(err));
-        return preservedCached ? preservedCached.messages : [];
+        return { messages: preservedCached ? preservedCached.messages : [], failed: true };
       }
     };
 
     const promise = run();
     inFlight.set(cacheKey, { promise, limit: effectiveLimit, maxMessageChars: effectiveMaxMessageChars });
     try {
-      const messages = await promise;
-      return boundHistoryMessages(messages, effectiveLimit, effectiveMaxTotalChars);
+      const outcome = await promise;
+      return { messages: boundHistoryMessages(outcome.messages, effectiveLimit, effectiveMaxTotalChars), failed: Boolean(outcome.failed) };
     } finally {
       if (inFlight.get(cacheKey)?.promise === promise) inFlight.delete(cacheKey);
     }
   };
+
+  const readHistory = async (sessionId, opts = {}) => (await readHistoryWithStatus(sessionId, opts)).messages;
 
   const readDelta = async (sessionId, {
     fromOffset = 0,
@@ -725,13 +731,16 @@ export function createCopilotSessionHistoryStore({
 
     try {
       stats.watchDeltas += 1;
-      const res = await runOp({
-        op: 'delta',
-        eventsPath,
-        fromOffset: safeFrom,
-        toOffset: safeFrom + safeMaxDelta,
-        options: { chunkBytes, maxSingleLineBytes },
-      });
+      const inlineSmallDelta = useWorker && WorkerImpl === Worker && !worker && (st.size - safeFrom) <= 65536;
+      const res = inlineSmallDelta
+        ? readCopilotHistoryDeltaSync(eventsPath, safeFrom, safeFrom + 65536, { chunkBytes, maxSingleLineBytes })
+        : await runOp({
+          op: 'delta',
+          eventsPath,
+          fromOffset: safeFrom,
+          toOffset: safeFrom + safeMaxDelta,
+          options: { chunkBytes, maxSingleLineBytes },
+        });
       if (res.failed) return failResult(st);
       if (res.truncated || (st.ino && res.ino && res.ino !== st.ino)) {
         return { size: res.fileSize, readEndOffset: res.fileSize, ino: res.ino, mtimeMs: res.mtimeMs, nextOffset: res.fileSize, messages: [], resetRequired: true, truncated: true, overflow: false, failed: false };
@@ -772,6 +781,7 @@ export function createCopilotSessionHistoryStore({
 
   return {
     readHistory,
+    readHistoryWithStatus,
     readDelta,
     getCacheEntryMeta,
     getStats: () => ({ ...stats, cacheSize: cache.size, workerActive: Boolean(worker) }),

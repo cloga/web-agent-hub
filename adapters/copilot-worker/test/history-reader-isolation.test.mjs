@@ -1196,3 +1196,117 @@ test('P2 regressions: delta failure falls back to scan/cache, terminate ignores 
   assert.equal(ownBridgeStopped, true);
 });
 
+test('R2 P1 regression: transient scan failure during delta.overflow does not advance watcher or emit stale history (cold & warm cache)', async (t) => {
+  const root = makeTempStateRoot(t, 'wah-r2-ovf-');
+  const wsDir = makeTempStateRoot(t, 'wah-r2-ovf-ws-');
+  const pre1 = jsonLine({ id: 'pre1', type: 'user.message', timestamp: '2026-12-23T12:00:00Z', data: { content: 'pre-overflow' } });
+  const bigNoise = jsonLine({ id: 'n1', type: 'permission.requested', timestamp: '2026-12-23T12:00:01Z', data: { pad: 'z'.repeat(6000) } });
+  const post1 = jsonLine({ id: 'a-post', type: 'assistant.message', timestamp: '2026-12-23T12:00:02Z', data: { content: 'post-overflow-recovered' } });
+
+  const runScenario = async (label, preWarmCache) => {
+    const sid = `sess-r2-${label}`;
+    const eventsPath = makeSessionEventsPath(root, sid);
+    fs.writeFileSync(eventsPath, pre1, 'utf8');
+
+    let scanAttempts = 0;
+    let failFirstOverflowScan = false;
+
+    class FlakyOverflowWorker extends EventEmitter {
+      unref() {}
+      postMessage(msg) {
+        queueMicrotask(() => {
+          if (msg.op === 'scan') {
+            scanAttempts += 1;
+            if (failFirstOverflowScan) {
+              failFirstOverflowScan = false;
+              this.emit('message', { id: msg.id, ok: false, error: 'synthetic scan failure on overflow' });
+              return;
+            }
+            const r = readCopilotHistoryTailSync(msg.eventsPath, msg.options);
+            this.emit('message', {
+              id: msg.id,
+              ok: true,
+              result: {
+                serializedState: serializeHistoryParserState(r.parserState),
+                trailingEvent: r.trailingEvent,
+                messages: r.messages,
+                parsedOffset: r.parsedOffset,
+                fileSize: r.fileSize,
+                ino: r.ino,
+                mtimeMs: r.mtimeMs,
+                reachedStart: r.reachedStart,
+                scanBytes: r.scanBytes,
+                hitBudget: r.hitBudget,
+                failed: r.failed,
+              },
+            });
+            return;
+          }
+          const r = readCopilotHistoryDeltaSync(msg.eventsPath, msg.fromOffset, msg.toOffset, msg.options);
+          this.emit('message', { id: msg.id, ok: true, result: r });
+        });
+      }
+      async terminate() { return 0; }
+    }
+
+    const store = createCopilotSessionHistoryStore({
+      sessionStateRoot: root,
+      useWorker: true,
+      maxDeltaBytes: 4096,
+      WorkerImpl: FlakyOverflowWorker,
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    t.after(() => store.dispose());
+
+    if (preWarmCache) {
+      const warmed = await store.readHistory(sid, { limit: 60 });
+      assert.deepEqual(warmed.map((m) => m.messageId), ['pre1']);
+      assert.equal(scanAttempts, 1);
+    }
+
+    const published = [];
+    const bridge = createCopilotHubBridge(
+      {
+        COPILOT_HUB_URL: 'https://hub.example',
+        COPILOT_HUB_HOST_ID: `watch-r2-${label}`,
+        COPILOT_HUB_HOST_TOKEN: 'tok',
+        COPILOT_HUB_WORKSPACES_ROOT: wsDir,
+        COPILOT_SESSION_STATE_ROOT: root,
+      },
+      {
+        historyStore: store,
+        watchPollIntervalMs: 25,
+        getWorkspaceTree: () => [],
+        getToolchains: () => null,
+        getMcpServers: () => [],
+        runner: { runTurn: async () => ({ text: 'ok' }) },
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+      },
+    );
+    bridge.publishToSession = (sessionId, type, turnId, payload) => published.push({ sessionId, type, turnId, payload });
+    t.after(() => bridge.stop());
+
+    bridge.onSessionBound(sid, `hub-r2-${label}`);
+
+    // Fail the first post-overflow scan, then allow the next poll's retry to succeed
+    failFirstOverflowScan = true;
+    const expectedMinScans = scanAttempts + 2;
+    fs.appendFileSync(eventsPath, bigNoise + post1, 'utf8');
+
+    assert.equal(await waitFor(() => published.filter((p) => p.type === 'session.history').length === 1), true);
+    await sleep(80);
+
+    assert.ok(scanAttempts >= expectedMinScans, `${label}: expected failed scan + successful retry, got scanAttempts=${scanAttempts}`);
+    assert.equal(published.filter((p) => p.type === 'session.message').length, 0, `${label}: must not emit individual session.message frames`);
+    const historyFrames = published.filter((p) => p.type === 'session.history');
+    assert.equal(historyFrames.length, 1, `${label}: must emit exactly 1 reconciled session.history frame (never stale pre-overflow history)`);
+    assert.deepEqual(
+      historyFrames[0].payload.messages.map((m) => m.messageId),
+      ['pre1', 'a-post'],
+    );
+  };
+
+  await runScenario('cold', false);
+  await runScenario('warm', true);
+});
+
