@@ -1351,7 +1351,7 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     assert.equal(await roomsDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Rooms');
     assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Game Room');
     assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 1);
-    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'));
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseOthers'));
     assert.equal(await page.evaluate(() => localStorage.getItem('hub_projects_fold_v1')), 'false');
 
     // Persistence across reload (expanded state).
