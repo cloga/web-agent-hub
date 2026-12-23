@@ -8791,13 +8791,27 @@
     const recordedMs = meta.durationMs ?? message.durationMs;
     const measured = Number.isFinite(recordedMs) && recordedMs >= 0 && recordedMs <= 86400000;
     const durationMs = measured ? recordedMs : resolveMessageDurationMs(message, prompt);
-    const fields = [
-      `模型：${evidence.model || meta.configuredModel || '未知'}`,
-      `推理：${observedEffort || (!meta.effortFallback && configuredEffort) || modelDefaultEffort || '未知'}`,
-      `耗时：${durationMs === null ? '未知' : formatTurnDuration(durationMs, { live: false })}`,
-      `节点：${meta.replyNodeAlias || '未知'}`,
-      ...(state.member?.role === 'owner' && meta.copilotAccount ? [`账号：@${meta.copilotAccount}`] : []),
-    ];
+    const active = getActiveSession();
+    const isCloudReply = Boolean(active && window.CloudAgentUi?.resolveHostCapabilities(getHostInfo(active.hostId), active)?.isCloudOrStateless);
+    const modelVal = evidence.model || meta.configuredModel || '';
+    const effortVal = observedEffort || (!meta.effortFallback && configuredEffort) || modelDefaultEffort || '';
+    const durationVal = durationMs === null ? '' : formatTurnDuration(durationMs, { live: false });
+    const nodeVal = meta.replyNodeAlias || '';
+    const fields = isCloudReply
+      ? [
+        ...(modelVal ? [`模型：${modelVal}`] : []),
+        ...(effortVal ? [`推理：${effortVal}`] : []),
+        ...(durationVal ? [`耗时：${durationVal}`] : []),
+        ...(nodeVal ? [`节点：${nodeVal}`] : []),
+      ]
+      : [
+        `模型：${modelVal || '未知'}`,
+        `推理：${effortVal || '未知'}`,
+        `耗时：${durationVal || '未知'}`,
+        `节点：${nodeVal || '未知'}`,
+        ...(state.member?.role === 'owner' && meta.copilotAccount ? [`账号：@${meta.copilotAccount}`] : []),
+      ];
+    if (!fields.length) return null;
     const notes = [
       measured ? '耗时为执行计时' : durationMs !== null && '耗时为关联提问与回复的时间差，非执行计时',
       meta.effortFallback && '请求档位未被采用，已回退',
@@ -8811,7 +8825,7 @@
       if (i) line.append(' · ');
       const label = document.createElement('span');
       label.textContent = field;
-      if (i === 2 && durationMs !== null) {
+      if (field.startsWith('耗时：') && durationMs !== null) {
         const value = document.createElement('span');
         value.className = 'turn-duration-meta';
         value.textContent = field.slice('耗时：'.length);
@@ -8827,7 +8841,8 @@
 
   function renderSuperMasterReasoningPicker() {
     const active = getActiveSession();
-    const inChat = Boolean(active && !isRoomSession(active) && !state.gameRoom?.active);
+    const isCloudSession = Boolean(active && window.CloudAgentUi?.resolveHostCapabilities(getHostInfo(active.hostId), active)?.isCloudOrStateless);
+    const inChat = Boolean(active && !isRoomSession(active) && !state.gameRoom?.active && !isCloudSession);
     els.smReasoningPicker.classList.toggle('hidden', !inChat);
     if (!inChat) closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
     const editable = inChat && canEditComposerReasoning(active);
