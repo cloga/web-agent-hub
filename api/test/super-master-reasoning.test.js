@@ -847,3 +847,90 @@ test('verifier caps Stage-1-passing L1 docs/tests-only work orders at medium and
     title: 'Docs re-review', stage1Passed: true, riskTier: 'L1', changedFiles: ['README.md'], verificationAttempts: 1,
   }), 'xhigh');
 });
+
+test('direct-chat reply persistence records model-default selectedMode=auto for copilot-cli and dsh (#733)', async (t) => {
+  const { handlePostMessage } = require('../src/functions/sessions');
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest(null));
+  for (const adapterType of ['copilot-cli', 'dsh']) {
+    const hostId = `host-direct-${adapterType}`;
+    const hostToken = `tok-direct-${adapterType}`;
+    await store.upsertHost({ hostId, displayName: `Direct ${adapterType}`, adapterType, online: true });
+    await store.saveAgentNode({
+      agentId: hostId,
+      displayName: `Direct ${adapterType}`,
+      adapterType,
+      enabled: true,
+      tokenHash: `sha256:${crypto.createHash('sha256').update(hostToken).digest('hex')}`,
+      allowedMembers: ['owner-direct'],
+    });
+    const session = await store.createSession({
+      hostId,
+      ownerMemberId: 'owner-direct',
+      title: `Direct ${adapterType}`,
+      agentType: adapterType,
+    });
+    const hostHeaders = {
+      get: (k) => {
+        const low = k.toLowerCase();
+        if (low === 'x-hub-host-id') return hostId;
+        if (low === 'x-hub-host-token') return hostToken;
+        return null;
+      },
+    };
+    const defaultRes = await handlePostMessage({
+      params: { sessionId: session.sessionId },
+      headers: hostHeaders,
+      json: async () => ({
+        turnId: `t-default-${adapterType}`,
+        role: 'assistant',
+        content: 'Default reply',
+        turnTelemetry: {
+          durationMs: 1200,
+          responseEvidence: { source: 'primary-assistant-response', model: 'gemini-4-neon' },
+        },
+      }),
+    });
+    assert.equal(defaultRes.status, 201);
+    assert.equal(defaultRes.jsonBody.message.reasoningMeta.selectedMode, 'auto');
+    assert.equal(defaultRes.jsonBody.message.reasoningMeta.requestedEffort, 'auto');
+    assert.equal(defaultRes.jsonBody.message.reasoningMeta.responseEvidence.model, 'gemini-4-neon');
+
+    const pinnedRes = await handlePostMessage({
+      params: { sessionId: session.sessionId },
+      headers: hostHeaders,
+      json: async () => ({
+        turnId: `t-pinned-${adapterType}`,
+        role: 'assistant',
+        content: 'Pinned reply',
+        turnTelemetry: {
+          durationMs: 1500,
+          requestedEffort: 'high',
+          configuredEffort: 'high',
+        },
+      }),
+    });
+    assert.equal(pinnedRes.status, 201);
+    assert.equal(pinnedRes.jsonBody.message.reasoningMeta.selectedMode, undefined);
+    assert.equal(pinnedRes.jsonBody.message.reasoningMeta.requestedEffort, 'high');
+    assert.equal(pinnedRes.jsonBody.message.reasoningMeta.configuredEffort, 'high');
+
+    const fallbackRes = await handlePostMessage({
+      params: { sessionId: session.sessionId },
+      headers: hostHeaders,
+      json: async () => ({
+        turnId: `t-fallback-${adapterType}`,
+        role: 'assistant',
+        content: 'Fallback reply',
+        turnTelemetry: {
+          durationMs: 900,
+          effortFallback: true,
+        },
+      }),
+    });
+    assert.equal(fallbackRes.status, 201);
+    assert.equal(fallbackRes.jsonBody.message.reasoningMeta.selectedMode, undefined);
+    assert.equal(fallbackRes.jsonBody.message.reasoningMeta.effortFallback, true);
+  }
+});
