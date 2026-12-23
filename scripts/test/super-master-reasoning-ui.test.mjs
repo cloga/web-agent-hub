@@ -1372,7 +1372,9 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
           if (width <= 390) await page.evaluate(() => window.uxFixture.renderMessages());
           assert.deepEqual(await titles.allTextContents(), collapsed);
           const diagnostic = page.locator('.reply-provenance-details');
-          assert.match(await diagnostic.textContent(), /节点：Direct completion node.*请求推理档位：高/s);
+          const diagnosticText = await diagnostic.textContent();
+          assert.match(diagnosticText, /模型：未知 · 推理：未知 · 耗时：2s · 节点：Direct completion node/s);
+          assert.doesNotMatch(diagnosticText, /请求模型|配置模型|响应报告模型|实际模型未报告|请求推理档位|配置推理档位|响应报告推理档位|实际推理档位未报告/);
           return diagnostic;
         };
         if (width <= 390) {
