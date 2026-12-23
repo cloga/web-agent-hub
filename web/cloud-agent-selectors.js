@@ -169,7 +169,11 @@
 
     let status = pending ? '正在保存' : pref ? '已生效' : '';
     const offline = !host || host.online === false;
-    const effectiveSelected = subModeBlocksModels ? '' : selected;
+    const isSubModeScoped = Boolean(subMode && resolvedSubModes.length);
+    const rawSelected = subModeBlocksModels ? '' : selected;
+    const effectiveSelected = (isSubModeScoped && online && rawSelected && !validIds.has(rawSelected))
+      ? ''
+      : rawSelected;
     if (effectiveSelected && !validIds.has(effectiveSelected)) {
       status = offline ? '宿主机离线' : '当前宿主未上报该模型';
       selectEl.appendChild(createOptionEl(doc, `${offline ? '离线' : '不可用'} · ${effectiveSelected}`, effectiveSelected, {
@@ -183,7 +187,7 @@
     }
     const selectedModel = validIds.has(effectiveSelected) ? effectiveSelected : '';
     selectEl.value = effectiveSelected;
-    const hideForSubMode = Boolean(subMode && resolvedSubModes.length && (subModeBlocksModels || (!validIds.size && !effectiveSelected)));
+    const hideForSubMode = Boolean(isSubModeScoped && (subModeBlocksModels || (!validIds.size && !effectiveSelected)));
     const baseHidden = (!host && !session) || hideForSubMode;
     if (selectEl.dataset) {
       selectEl.dataset.preferenceStatus = status;

@@ -3986,24 +3986,30 @@
     }
   }
 
+  function modelStorageKey(hostId, subMode = '') {
+    const cleanSubMode = String(subMode || '').trim();
+    return cleanSubMode ? `web_agent_hub_model:${hostId}:${cleanSubMode}` : `web_agent_hub_model:${hostId}`;
+  }
+
   function renderModels(host) {
     const session = getActiveSession();
     const editable = canEditComposerPreferences(session);
     const pending = editable && savingComposerPreferences.get(`${session.sessionId}:model`);
     const pref = editable ? pending || session.chatPreferences?.model?.value : null;
     let savedSubMode = state.selectedSubMode;
-    let legacyModel = '';
-    if (host) {
-      if (!savedSubMode) {
-        try { savedSubMode = localStorage.getItem(`web_agent_hub_submode:${host.hostId}`) || ''; } catch {}
-      }
-      try { legacyModel = localStorage.getItem(`web_agent_hub_model:${host.hostId}`) || ''; } catch {}
+    if (host && !savedSubMode) {
+      try { savedSubMode = localStorage.getItem(`web_agent_hub_submode:${host.hostId}`) || ''; } catch {}
     }
     const subModeResult = window.CloudAgentUi.populateSubModeSelect(els.subModeSelect, {
       host, session, selected: savedSubMode,
     });
     state.selectedSubMode = subModeResult.selectedSubMode;
     updateSubModeSelectLabel();
+
+    let legacyModel = '';
+    if (host) {
+      try { legacyModel = localStorage.getItem(modelStorageKey(host.hostId, state.selectedSubMode)) || ''; } catch {}
+    }
 
     const saved = pref?.mode === 'automatic' ? '' : pref?.mode === 'pinned' ? pref.id : session?.preferredModel || legacyModel;
     state.selectedModel = window.CloudAgentUi.populateModelSelect(els.modelSelect, {
@@ -16594,7 +16600,7 @@
     state.selectedModel = els.modelSelect.value;
     updateModelSelectLabel();
     try {
-      localStorage.setItem(`web_agent_hub_model:${state.selectedHostId}`, state.selectedModel);
+      localStorage.setItem(modelStorageKey(state.selectedHostId, state.selectedSubMode), state.selectedModel);
     } catch {}
   });
 
@@ -16602,6 +16608,7 @@
     els.subModeSelect.addEventListener('change', () => {
       const host = state.hosts.find((item) => item.hostId === state.selectedHostId) || null;
       state.selectedSubMode = els.subModeSelect.value;
+      state.selectedModel = '';
       updateSubModeSelectLabel();
       try {
         if (state.selectedHostId) {
@@ -16609,6 +16616,10 @@
         }
       } catch {}
       renderModels(host);
+      const active = getActiveSession();
+      if (canEditComposerPreferences(active) && active.chatPreferences?.model?.value?.mode === 'pinned' && !state.selectedModel) {
+        void saveComposerPreference(active, 'model', { mode: 'automatic' });
+      }
     });
   }
 

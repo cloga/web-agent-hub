@@ -270,6 +270,14 @@ test('populateSubModeSelect and populateModelSelect separate subModes from model
   assert.equal(codeModels.selectedModel, 'model-b');
   assert.equal(codeModels.validIds.size, 2);
 
+  // Switching to tasks mode with a code-only model resets cleanly to Automatic instead of showing "不可用 · model-b"
+  const crossSubModeModels = ui.populateModelSelect(modelSelect, {
+    host, selected: 'model-b', subMode: tasksMode.selectedSubMode, subModes: tasksMode.subModes, doc,
+  });
+  assert.equal(crossSubModeModels.selectedModel, '');
+  assert.equal(modelSelect.value, '');
+  assert.equal(modelSelect.children.some((opt) => opt.value === 'model-b'), false);
+
   // Plain host without subModes hides subModeSelect
   const plainSub = ui.populateSubModeSelect(subModeSelect, { host: { hostId: 'plain-1', online: true }, doc });
   assert.equal(plainSub.selectedSubMode, '');
