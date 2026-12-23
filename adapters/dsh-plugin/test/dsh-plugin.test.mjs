@@ -2615,6 +2615,26 @@ test('WebAgentHubBridge: replays active turn.state snapshot on session.sync for 
   assert.deepEqual(stateFrame.data.payload.tools, [], 'status is replayed separately from the call rows');
   assert.equal(stateFrame.data.payload.totalCount, 0);
 
+  // Reconnecting WebSocket while a turn is active must proactively replay turn.state without waiting for session.sync.
+  const beforeReconnect = sentFrames.length;
+  const listeners = [];
+  class ReconnectMockWs {
+    constructor() { this.readyState = 1; }
+    addEventListener(type, fn) { if (type === 'open') listeners.push(fn); }
+    send(raw) { sentFrames.push(JSON.parse(raw)); }
+    close() { this.readyState = 3; }
+  }
+  bridge.WebSocketImpl = ReconnectMockWs;
+  await bridge._connect();
+  for (const fn of listeners) fn();
+  const reconnectState = sentFrames.slice(beforeReconnect).find(
+    (f) => f.type === 'sendToGroup' && f.group === 'session:s_live_1' && f.data?.type === 'turn.state',
+  );
+  assert.ok(reconnectState, 'expected proactive turn.state replay on WS reconnect open');
+  assert.equal(reconnectState.data.payload.active, true);
+  assert.equal(reconnectState.data.payload.turnId, 't_live_1');
+  assert.equal(reconnectState.data.payload.text, '部分已生成内容');
+
   releaseTurn();
   await runPromise;
 
