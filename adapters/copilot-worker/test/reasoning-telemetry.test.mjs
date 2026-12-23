@@ -103,6 +103,18 @@ test('runner (SDK): only a producing model on the retained primary response is e
     { events: [{ ...response('Delegated', 'subagent-model'), agentId: 'delegated' }, response('Answer', undefined)],
       model: undefined, text: 'Answer' },
     { events: [response('First', 'first-model'), response('Second', 'second-model')], model: undefined },
+    { events: [response('First', 'response-model'), response('Second', 'response-model')], model: 'response-model' },
+    { events: [
+      response('Working...', 'work-model', { toolRequests: [{ name: 'view' }] }),
+      { type: 'tool.execution_start', data: { toolName: 'view' } },
+      response('', 'gemini-4-neon', { toolRequests: [{ name: 'task_complete' }] }),
+      { type: 'tool.execution_start', data: { toolName: 'task_complete', arguments: { summary: 'Done via task_complete' } } },
+    ], model: 'gemini-4-neon', text: 'Done via task_complete' },
+    { events: [
+      response('Part 1', 'model-a'),
+      response('', 'model-b', { toolRequests: [{ name: 'task_complete' }] }),
+      { type: 'tool.execution_start', data: { toolName: 'task_complete', arguments: { summary: 'Part 2' } } },
+    ], model: undefined },
     { events: [response('Thinking aloud', 'discarded-model'), { type: 'tool.execution_start', data: { toolName: 'view' } },
       response('Answer', undefined)], model: undefined },
   ];

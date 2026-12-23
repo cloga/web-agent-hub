@@ -408,20 +408,31 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
   return Object.keys(meta).length > 0 ? meta : null;
 }
 
+const DIRECT_REASONING_ADAPTERS = new Set(['copilot-cli', 'dsh']);
+
 function attachReplyReasoningMeta(entry, {
-  hostAuth, sessionId, turnTelemetry, fallbackDurationMs, allowResponseEvidence, leasedSuperMaster,
+  session, hostAuth, sessionId, turnTelemetry, fallbackDurationMs, allowResponseEvidence, leasedSuperMaster, routing,
 }) {
   const isAssistant = entry.role === 'assistant';
   const replyNodeAlias = isAssistant && allowResponseEvidence
     ? (hostAuth.agentNode?.displayName?.trim().slice(0, 80)
       || `Node ${createHash('sha256').update(JSON.stringify([sessionId, hostAuth.hostId])).digest('hex').slice(0, 8)}`)
     : '';
+  const directAdapter = String(hostAuth?.adapterType || hostAuth?.agentNode?.adapterType || session?.agentType || '').trim().toLowerCase();
+  const effectiveRouting = routing || (
+    !leasedSuperMaster && isAssistant && allowResponseEvidence && !session?.isSuperMaster
+    && DIRECT_REASONING_ADAPTERS.has(directAdapter)
+    && !turnTelemetry?.requestedEffort && !turnTelemetry?.effortFallback
+      ? { selectedMode: 'auto', requestedEffort: 'auto' }
+      : null
+  );
   const input = {
+    ...(effectiveRouting ? { routing: effectiveRouting } : {}),
     turnTelemetry: replyNodeAlias || !turnTelemetry ? turnTelemetry : { ...turnTelemetry, responseEvidence: undefined },
     fallbackDurationMs,
     replyNodeAlias,
   };
-  if (!leasedSuperMaster && isAssistant && (replyNodeAlias || Array.isArray(turnTelemetry?.toolBreakdown))) {
+  if (!leasedSuperMaster && isAssistant && (replyNodeAlias || effectiveRouting || Array.isArray(turnTelemetry?.toolBreakdown))) {
     entry.reasoningMeta = buildMessageReasoningMeta(input);
   }
   return input;

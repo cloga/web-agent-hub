@@ -34,6 +34,7 @@ import {
 import { stripVTControlCharacters } from 'node:util';
 import { parseSkillFrontmatter } from '../../shared/skillMetadata.mjs';
 import { createFleetLifecycleTracker, runSdkTurnWithFleetFallback, stripFleetSlashPrefix } from './fleet.mjs';
+import { copilotReplyEvidence, recordCopilotReplyModel, resetCopilotReplyEvidence } from './replyEvidence.mjs';
 export { stripFleetSlashPrefix };
 import {
   GITHUB_MCP_READ_TOOLS,
@@ -856,7 +857,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
   }
 
   const archiveTransition = () => {
-    state.replyModelCandidate = null;
+    resetCopilotReplyEvidence(state);
     const text = state.fullText;
     if (text) {
       if (text.trim()) state.lastTransitionText = text;
@@ -911,15 +912,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
       state.fullText += prefix + text;
       onDelta(prefix + text);
     }
-    if (normText && normText === state.fullText.trim()) {
-      // Session/model-change events are configuration; only this completed primary message identifies its producer.
-      const model = typeof data.model === 'string' ? data.model.trim() : '';
-      const candidate = state.replyModelCandidate;
-      state.replyModelCandidate = {
-        text: normText,
-        model: candidate?.text === normText && candidate.model !== model ? '' : model,
-      };
-    }
+    recordCopilotReplyModel(state, data, normText);
   } else if (etype === 'assistant.intent') {
     const intent = sanitizeRelayText(data.intent || data.text || '', 120);
     if (intent) onTool(intent);
@@ -1085,13 +1078,6 @@ function finalizeCopilotText(state, { onDelta, onReset }) {
     state.fullText += prefix + summary;
     onDelta(prefix + summary);
   }
-}
-
-function copilotReplyEvidence(state) {
-  const candidate = state.replyModelCandidate;
-  return candidate?.model && candidate.model.toLowerCase() !== 'auto' && candidate.text === state.fullText.trim()
-    ? { source: 'primary-assistant-response', model: candidate.model }
-    : undefined;
 }
 
 export function resolveDisableBuiltinMcps({ ownerOnly = true, env = process.env } = {}) {
