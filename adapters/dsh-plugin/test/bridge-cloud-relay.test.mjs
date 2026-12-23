@@ -484,6 +484,95 @@ test('local workspace relayOnly bridge preserves workspaceMode=local and replays
   assert.equal(httpCalls.filter((c) => c.url.includes('/messages')).length, 0);
 });
 
+test('local workspace relayOnly bridge merges pre-restart native history with post-restart in-memory relay turns', async (t) => {
+  const diskHistory = [
+    { messageId: 'nat-1', role: 'user', content: '继续', createdAt: '2026-12-23T06:00:00.000Z' },
+    { messageId: 'nat-2', role: 'assistant', content: 'Pre-restart answer 1', createdAt: '2026-12-23T06:01:00.000Z' },
+    { messageId: 'nat-3', role: 'user', content: 'Older turn before restart', createdAt: '2026-12-23T07:27:00.000Z' },
+    { messageId: 'nat-4', role: 'assistant', content: 'Pre-restart answer 2', createdAt: '2026-12-23T07:35:00.000Z' },
+    { messageId: 'nat-5', role: 'user', content: '继续', createdAt: '2026-12-23T07:55:54.000Z' },
+    { messageId: 'nat-6', role: 'assistant', content: 'Post-restart answer', createdAt: '2026-12-23T07:56:26.000Z' },
+  ];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test',
+    hostId: 'local-relay-host',
+    hostToken: 'fixture-token',
+    adapterType: 'copilot-cli',
+    relayOnly: true,
+    workspacesMap: { owner: process.cwd() },
+    getToolchains: null,
+    readSessionHistory: async () => diskHistory,
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    runner: {
+      async runTurn() {
+        return { text: 'Post-restart answer', effectiveModel: 'gemini-4-neon', modelConfirmed: true };
+      },
+    },
+  });
+  t.after(() => bridge.stop());
+  const events = capturePublished(bridge);
+
+  // Simulate 1 new turn arriving after a host restart (populates _relayHistory with only the post-restart turn).
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'turn.start',
+    sessionId: 'sess-restarted-relay',
+    turnId: 't-after-restart',
+    hostId: 'local-relay-host',
+    payload: {
+      prompt: '继续',
+      relayOnly: true,
+      member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+    },
+  });
+  for (let i = 0; i < 40 && !events.some((e) => e.type === 'turn.done' && e.turnId === 't-after-restart'); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(events.some((e) => e.type === 'turn.done' && e.turnId === 't-after-restart'));
+
+  // Also record a not-yet-flushed user message to verify unmatched relay entries are preserved at the tail.
+  bridge._recordRelayMessage('sess-restarted-relay', {
+    messageId: 'm_inflight_u',
+    turnId: 't-inflight',
+    role: 'user',
+    content: 'In-flight prompt not yet on disk',
+    createdAt: '2026-12-23T07:57:00.000Z',
+  });
+
+  events.length = 0;
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.sync',
+    sessionId: 'sess-restarted-relay',
+    hostId: 'local-relay-host',
+    payload: { dshSessionId: '', relayOnly: true },
+  });
+
+  const hist = events.find((e) => e.type === 'session.history' && e.sessionId === 'sess-restarted-relay');
+  assert.ok(hist);
+  const msgs = hist.payload.messages;
+  assert.equal(msgs.length, 7);
+  assert.deepEqual(
+    msgs.map((m) => [m.role, m.content]),
+    [
+      ['user', '继续'],
+      ['assistant', 'Pre-restart answer 1'],
+      ['user', 'Older turn before restart'],
+      ['assistant', 'Pre-restart answer 2'],
+      ['user', '继续'],
+      ['assistant', 'Post-restart answer'],
+      ['user', 'In-flight prompt not yet on disk'],
+    ],
+  );
+  // Right-to-left dedup binds the post-restart turnId/model metadata to the NEWEST "继续" (index 4/5), not index 0.
+  assert.equal(msgs[0].turnId, undefined);
+  assert.equal(msgs[4].turnId, 't-after-restart');
+  assert.equal(msgs[5].turnId, 't-after-restart');
+  assert.equal(msgs[5].effectiveModel, 'gemini-4-neon');
+  assert.equal(msgs[6].messageId, 'm_inflight_u');
+  assert.ok(msgs.every((m) => m.relayOnly === true));
+});
+
 test('relayOnly bridge supports host-side in-memory turn queue (enqueue, edit, lock, reorder, delete, auto-drain, sync) with zero cloud persistence', async (t) => {
   const httpCalls = [];
   const executedPrompts = [];

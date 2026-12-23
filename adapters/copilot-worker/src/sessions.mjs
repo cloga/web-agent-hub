@@ -314,7 +314,7 @@ export function readCopilotSessionHistory(sessionId, {
   limit = 40,
   maxMessageChars = 3000,
   maxTotalChars = 150000,
-  tailBytes = 2 * 1024 * 1024,
+  tailBytes = 8 * 1024 * 1024,
 } = {}) {
   const safeSid = String(sessionId || '').replace(/[^a-zA-Z0-9._-]/g, '');
   if (!safeSid) return [];
@@ -476,8 +476,8 @@ export function readCopilotSessionHistory(sessionId, {
     return out;
   };
 
-  // Adaptive tail windows: fast (<20ms) for normal files, widens automatically if last 2MB is all tool/subagent logs
-  const windows = [tailBytes, 8 * 1024 * 1024, 32 * 1024 * 1024, stat.size];
+  // Adaptive tail windows: fast (<20ms) for normal files, widens automatically if last tail window is all tool/subagent logs
+  const windows = [...new Set([tailBytes, 8 * 1024 * 1024, 32 * 1024 * 1024, stat.size])].sort((a, b) => a - b);
   let out = [];
   for (const win of windows) {
     let raw = '';
