@@ -10,6 +10,7 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
   const codeHighlightJs = readFileSync(new URL('../web/code-highlight.js', import.meta.url), 'utf8');
   const cloudAgentSelectorsJs = readFileSync(new URL('../web/cloud-agent-selectors.js', import.meta.url), 'utf8');
   const cloudAgentUiJs = readFileSync(new URL('../web/cloud-agent-ui.js', import.meta.url), 'utf8');
+  const sidebarCollapseJs = readFileSync(new URL('../web/sidebar-collapse.js', import.meta.url), 'utf8');
   const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
   const source = appJs.replaceAll(boot, `window.embedFixture = {
     state, embedState, bootstrapEmbed, loadHosts, selectSession, createNewSession,
@@ -124,6 +125,7 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
       win.eval(${JSON.stringify(codeHighlightJs)});
       win.eval(${JSON.stringify(cloudAgentSelectorsJs)});
       win.eval(${JSON.stringify(cloudAgentUiJs)});
+      win.eval(${JSON.stringify(sidebarCollapseJs)});
       win.eval(${JSON.stringify(source)});
       const f = win.embedFixture;
       authenticated = false;

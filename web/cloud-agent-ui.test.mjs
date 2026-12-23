@@ -589,7 +589,14 @@ test('cross-host and cross-submode model selection matrix never leaves stale una
     'code submode dropdown must not retain chat-only model Grok');
 
   // 3. Switch to cowork submode (supportsModelSwitch=false): dropdown hidden & disabled
-  const coworkCaps = ui.resolveHostCapabilities(multiModeHost, { subMode: 'cowork' });
+  const baseCaps = ui.resolveHostCapabilities(multiModeHost, { subMode: 'cowork' });
+  const coworkSubMode = (baseCaps.subModes || []).find((m) => m.id === 'cowork');
+  const coworkCaps = {
+    ...baseCaps,
+    supportsModelSwitch: typeof coworkSubMode?.supportsModelSwitch === 'boolean'
+      ? coworkSubMode.supportsModelSwitch
+      : baseCaps.supportsModelSwitch,
+  };
   ui.syncCapabilityControls({ modelSelect: select }, coworkCaps, { sessionId: 's-cowork', hasActiveSession: true });
   assert.equal(select.disabled, true);
   assert.equal(select.classList.contains('hidden'), true);

@@ -111,9 +111,11 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
   const codeHighlightJs = fs.readFileSync(new URL('../web/code-highlight.js', import.meta.url), 'utf8');
   const cloudAgentUiJs = fs.readFileSync(new URL('../web/cloud-agent-selectors.js', import.meta.url), 'utf8') + '\n' + fs.readFileSync(new URL('../web/cloud-agent-ui.js', import.meta.url), 'utf8');
   const hostSwitcherJs = fs.readFileSync(new URL('../web/host-switcher.js', import.meta.url), 'utf8');
+  const sidebarCollapseJs = fs.readFileSync(new URL('../web/sidebar-collapse.js', import.meta.url), 'utf8');
   const timelineCss = fs.readFileSync(new URL('../web/live-stream-timeline.css', import.meta.url), 'utf8');
   const favoritesCss = fs.readFileSync(new URL('../web/favorites.css', import.meta.url), 'utf8');
   const hostSwitcherCss = fs.readFileSync(new URL('../web/host-switcher.css', import.meta.url), 'utf8');
+  const sidebarCollapseCss = fs.readFileSync(new URL('../web/sidebar-collapse.css', import.meta.url), 'utf8');
   const cloudAgentUiCss = fs.readFileSync(new URL('../web/cloud-agent-ui.css', import.meta.url), 'utf8');
   const browserPath = [
     process.env.BROWSER_PATH,
@@ -138,6 +140,9 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     } else if (req.url === '/host-switcher.css') {
       res.setHeader('Content-Type', 'text/css');
       res.end(hostSwitcherCss);
+    } else if (req.url === '/sidebar-collapse.css') {
+      res.setHeader('Content-Type', 'text/css');
+      res.end(sidebarCollapseCss);
     } else if (req.url === '/cloud-agent-ui.css') {
       res.setHeader('Content-Type', 'text/css');
       res.end(cloudAgentUiCss);
@@ -247,6 +252,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       await evaluate(codeHighlightJs);
       await evaluate(cloudAgentUiJs);
       await evaluate(hostSwitcherJs);
+      await evaluate(sidebarCollapseJs);
       await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner, renderPendingAttachments,
       refreshSessionsStatus, deleteWebSession, currentFavorites, toggleSidebar,
