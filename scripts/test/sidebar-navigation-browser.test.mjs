@@ -1305,15 +1305,20 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     }
     assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true');
     assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 1);
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseOthers'));
+
+    await foldAllBtn.click();
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'Stage 1 collapses non-active Projects');
+    assert.equal(await projectRows.count(), 0);
+    assert.equal(await projectsDisclosure.locator('.sidebar-section-count').textContent(), '1');
+    assert.equal(await roomsDisclosure.getAttribute('aria-expanded'), 'false', 'Stage 1 collapses non-active Rooms');
+    assert.equal(await machinesDisclosure.getAttribute('aria-expanded'), 'false', 'Stage 1 collapses non-active Machines');
+    assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true', 'Stage 1 keeps active Game Room path expanded');
+    assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 1);
     assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'));
 
     await foldAllBtn.click();
-    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Projects');
-    assert.equal(await projectRows.count(), 0);
-    assert.equal(await projectsDisclosure.locator('.sidebar-section-count').textContent(), '1');
-    assert.equal(await machinesDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Machines');
-    assert.equal(await roomsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Rooms');
-    assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Game Room');
+    assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'false', 'Stage 2 collapses active Game Room too');
     assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 0);
     assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
     assert.equal(await page.evaluate(() => localStorage.getItem('hub_projects_fold_v1')), 'true');
@@ -1321,11 +1326,11 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     await projectsDisclosure.click();
     assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'true');
     assert.equal(await projectRows.count(), 1);
-    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'),
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseOthers'),
       'button must not report all collapsed while Projects is expanded');
     await foldAllBtn.click();
-    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All folds Projects when only Projects is open');
-    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse Others folds Projects and focuses active Game Room');
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'));
     assert.equal(await page.evaluate(() => localStorage.getItem('hub_projects_fold_v1')), 'true');
 
     // Persistence across reload (collapsed state).
@@ -1335,10 +1340,10 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     await projectsDisclosure.locator('.sidebar-section-count:text-is("1")').waitFor();
 
     // Expand All reopens Projects alongside the other groups.
-    if (await foldAllBtn.getAttribute('aria-label') === await expectedLabel('collapseAll')) {
+    for (let step = 0; step < 2 && await foldAllBtn.getAttribute('aria-label') !== await expectedLabel('expandAll'); step += 1) {
       await foldAllBtn.click();
-      assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
     }
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
     await foldAllBtn.click();
     assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Projects');
     assert.equal(await projectRows.count(), 1);
@@ -1346,7 +1351,7 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     assert.equal(await roomsDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Rooms');
     assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Game Room');
     assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 1);
-    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'));
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseOthers'));
     assert.equal(await page.evaluate(() => localStorage.getItem('hub_projects_fold_v1')), 'false');
 
     // Persistence across reload (expanded state).

@@ -102,19 +102,15 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
 // Native Chromium/CDP keeps the rendered-layout gate dependency-free.
 // Contract: https://learn.microsoft.com/microsoft-edge/devtools/protocol/
 export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8'), brandingJs = fs.readFileSync(new URL('../web/branding.js', import.meta.url), 'utf8'), queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage, replyProvenanceViewports = [] }) {
-  const composerMenusJs = fs.readFileSync(new URL('../web/composer-menus.js', import.meta.url), 'utf8');
-  const timelineJs = fs.readFileSync(new URL('../web/live-stream-timeline.js', import.meta.url), 'utf8');
-  const traceJs = fs.readFileSync(new URL('../web/execution-trace.js', import.meta.url), 'utf8');
-  const directHistoryJs = fs.readFileSync(new URL('../web/direct-history.js', import.meta.url), 'utf8');
-  const favoritesJs = fs.readFileSync(new URL('../web/favorites.js', import.meta.url), 'utf8');
-  const lazyLoaderJs = fs.readFileSync(new URL('../web/lazy-loader.js', import.meta.url), 'utf8');
-  const codeHighlightJs = fs.readFileSync(new URL('../web/code-highlight.js', import.meta.url), 'utf8');
-  const cloudAgentUiJs = fs.readFileSync(new URL('../web/cloud-agent-selectors.js', import.meta.url), 'utf8') + '\n' + fs.readFileSync(new URL('../web/cloud-agent-ui.js', import.meta.url), 'utf8');
-  const hostSwitcherJs = fs.readFileSync(new URL('../web/host-switcher.js', import.meta.url), 'utf8');
-  const timelineCss = fs.readFileSync(new URL('../web/live-stream-timeline.css', import.meta.url), 'utf8');
-  const favoritesCss = fs.readFileSync(new URL('../web/favorites.css', import.meta.url), 'utf8');
-  const hostSwitcherCss = fs.readFileSync(new URL('../web/host-switcher.css', import.meta.url), 'utf8');
-  const cloudAgentUiCss = fs.readFileSync(new URL('../web/cloud-agent-ui.css', import.meta.url), 'utf8');
+  const readWeb = (name) => fs.readFileSync(new URL(`../web/${name}`, import.meta.url), 'utf8');
+  const fixtureScripts = [
+    'composer-menus.js', 'live-stream-timeline.js', 'execution-trace.js', 'direct-history.js',
+    'favorites.js', 'lazy-loader.js', 'code-highlight.js', 'cloud-agent-selectors.js',
+    'cloud-agent-ui.js', 'host-switcher.js', 'sidebar-collapse.js',
+  ].map(readWeb);
+  const extraCss = Object.fromEntries([
+    'live-stream-timeline.css', 'favorites.css', 'host-switcher.css', 'sidebar-collapse.css', 'cloud-agent-ui.css',
+  ].map((name) => [`/${name}`, readWeb(name)]));
   const browserPath = [
     process.env.BROWSER_PATH,
     path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
@@ -129,18 +125,9 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     if (req.url.startsWith('/styles.css')) {
       res.setHeader('Content-Type', 'text/css');
       res.end(css);
-    } else if (req.url === '/live-stream-timeline.css') {
+    } else if (Object.prototype.hasOwnProperty.call(extraCss, req.url)) {
       res.setHeader('Content-Type', 'text/css');
-      res.end(timelineCss);
-    } else if (req.url === '/favorites.css') {
-      res.setHeader('Content-Type', 'text/css');
-      res.end(favoritesCss);
-    } else if (req.url === '/host-switcher.css') {
-      res.setHeader('Content-Type', 'text/css');
-      res.end(hostSwitcherCss);
-    } else if (req.url === '/cloud-agent-ui.css') {
-      res.setHeader('Content-Type', 'text/css');
-      res.end(cloudAgentUiCss);
+      res.end(extraCss[req.url]);
     } else {
       res.setHeader('Content-Type', 'text/html');
       res.end(html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, ''));
@@ -238,15 +225,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       if (mcpSettingsJs) await evaluate(mcpSettingsJs);
       if (azureJs) await evaluate(azureJs);
       if (inboxJs) await evaluate(inboxJs);
-      await evaluate(composerMenusJs);
-      await evaluate(timelineJs);
-      await evaluate(traceJs);
-      await evaluate(directHistoryJs);
-      await evaluate(favoritesJs);
-      await evaluate(lazyLoaderJs);
-      await evaluate(codeHighlightJs);
-      await evaluate(cloudAgentUiJs);
-      await evaluate(hostSwitcherJs);
+      for (const script of fixtureScripts) await evaluate(script);
       await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
       state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner, renderPendingAttachments,
       refreshSessionsStatus, deleteWebSession, currentFavorites, toggleSidebar,

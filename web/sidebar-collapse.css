@@ -1,0 +1,128 @@
+.sidebar-collapse-arrow-right {
+  display: none;
+}
+
+.sidebar-hover-rail {
+  display: none;
+}
+
+.sidebar-expand-btn {
+  display: none;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.sidebar-expand-btn:hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+@media (min-width: 769px) {
+  body:not(.embed-mode) .app-shell.sidebar-collapsed .sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: var(--sidebar-width);
+    transform: translateX(calc(-100% - 12px));
+    opacity: 0;
+    pointer-events: none;
+    transition: transform 0.18s ease, opacity 0.16s ease;
+    box-shadow: var(--shadow);
+    z-index: 30;
+  }
+
+  body:not(.embed-mode) .app-shell.sidebar-collapsed.sidebar-peeking .sidebar {
+    transform: translateX(0);
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  body:not(.embed-mode) .app-shell.sidebar-collapsed .sidebar-resizer {
+    display: none;
+  }
+
+  body:not(.embed-mode) .app-shell.sidebar-collapsed .sidebar-hover-rail {
+    display: block;
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: 14px;
+    z-index: 25;
+  }
+
+  body:not(.embed-mode) .app-shell.sidebar-collapsed .sidebar-expand-btn {
+    display: inline-flex;
+  }
+
+  body:not(.embed-mode) .app-shell.sidebar-collapsed .sidebar-collapse-arrow-left {
+    display: none;
+  }
+
+  body:not(.embed-mode) .app-shell.sidebar-collapsed .sidebar-collapse-arrow-right {
+    display: inline;
+  }
+}
+
+.sidebar-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.sidebar-fold-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  background: transparent;
+}
+
+.sidebar-fold-btn:hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.sidebar-reorder-btn.active {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.sidebar-section.collapsed.has-collapsed-active > .sidebar-section-header,
+.machine-group-header.has-collapsed-active,
+.agent-header.has-collapsed-active,
+.workspace-header.has-collapsed-active {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  box-shadow: inset 2.5px 0 0 var(--accent);
+  border-radius: var(--radius-sm);
+}
+
+.sidebar-section.collapsed.has-collapsed-active > .sidebar-section-header :is(.sidebar-section-title, .sidebar-section-icon, .sidebar-section-chev),
+.machine-group-header.has-collapsed-active :is(.machine-group-name, .machine-chevron),
+.agent-header.has-collapsed-active :is(.agent-name, .tree-chevron),
+.workspace-header.has-collapsed-active :is(.workspace-title, .tree-chevron) {
+  color: var(--accent);
+  opacity: 1;
+}
+
+.sidebar-active-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+  margin-inline-start: auto;
+}
