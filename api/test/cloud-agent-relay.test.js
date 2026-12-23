@@ -7,7 +7,8 @@ const {
   signSessionToken,
   buildSessionCookie,
 } = require('../src/lib/auth');
-const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
+const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
+const { indexedTable } = require('./helpers/indexed-table');
 const {
   sanitizeAdapterType,
   sanitizeAdapterLabel,
@@ -1037,3 +1038,116 @@ test('per-session PATCH relayOnly monotonicity, local-workspace relay host, and 
   assert.equal(roomPatchRes.status, 400);
   assert.equal(roomPatchRes.jsonBody.code, 'RELAY_ONLY_DIRECT_ONLY');
 });
+
+test('AzureStorageStore: PATCH relayOnly succeeds on empty session with zero message-table writes and rejects non-empty sessions', async (t) => {
+  const previous = { ...process.env };
+  const env = makeEnv();
+  Object.assign(process.env, env);
+
+  const hosts = indexedTable();
+  const sessions = indexedTable();
+  const messages = indexedTable();
+  const auth = indexedTable();
+  const store = Object.assign(Object.create(AzureStorageStore.prototype), {
+    hostsTable: hosts.table,
+    sessionsTable: sessions.table,
+    messagesTable: messages.table,
+    authTable: auth.table,
+    blobContainer: { createIfNotExists: async () => {} },
+    storageCredential: null,
+    blobPublicBaseUrl: '',
+    _initialized: false,
+    _ledgerRevision: 0,
+  });
+  resetStoreForTest(store);
+  t.after(() => {
+    resetStoreForTest(null);
+    for (const key of Object.keys(process.env)) {
+      if (!(key in previous)) delete process.env[key];
+    }
+    Object.assign(process.env, previous);
+  });
+
+  await handleHostHeartbeat(makeReq({
+    headers: { 'x-hub-host-id': 'local-az-1', 'x-hub-host-token': 'secret-az-token' },
+    body: {
+      displayName: 'Azure Test PC',
+      adapterType: 'copilot-cli',
+      workspaceTree: [{ workspaceId: 'ws-az', title: 'AZ Repo', path: '/workspaces/az' }],
+      capabilities: { workspaceMode: 'local' },
+    },
+  }));
+  const headers = ownerHeaders(env);
+
+  // 1. Empty session upgrade succeeds (200) without writing any index/message entity to messagesTable.
+  const emptyRes = await handleCreateSession(makeReq({
+    headers,
+    body: { hostId: 'local-az-1', workspaceId: 'ws-az', title: 'Empty Azure Session' },
+  }));
+  assert.equal(emptyRes.status, 201);
+  const emptyId = emptyRes.jsonBody.session.sessionId;
+  const upgradeRes = await handleUpdateSession(makeReq({
+    method: 'PATCH',
+    headers,
+    params: { sessionId: emptyId },
+    body: { relayOnly: true },
+  }));
+  assert.equal(upgradeRes.status, 200);
+  assert.equal(upgradeRes.jsonBody.session.relayOnly, true);
+  assert.equal(messages.rows.size, 0, 'empty Pure Relay upgrade must not write message-index rows');
+
+  // 2. Session with an indexed message rejects upgrade with 409.
+  const indexedRes = await handleCreateSession(makeReq({
+    headers,
+    body: { hostId: 'local-az-1', workspaceId: 'ws-az', title: 'Indexed Session' },
+  }));
+  const indexedId = indexedRes.jsonBody.session.sessionId;
+  await store.appendMessage(indexedId, { role: 'user', content: 'persisted indexed message' });
+  const indexedUpgradeRes = await handleUpdateSession(makeReq({
+    method: 'PATCH',
+    headers,
+    params: { sessionId: indexedId },
+    body: { relayOnly: true },
+  }));
+  assert.equal(indexedUpgradeRes.status, 409);
+  assert.equal(indexedUpgradeRes.jsonBody.code, 'RELAY_ONLY_SESSION_NOT_EMPTY');
+
+  // 3. Session with an unindexed legacy message row rejects upgrade with 409 without mutating messagesTable.
+  const legacyRes = await handleCreateSession(makeReq({
+    headers,
+    body: { hostId: 'local-az-1', workspaceId: 'ws-az', title: 'Legacy Session' },
+  }));
+  const legacyId = legacyRes.jsonBody.session.sessionId;
+  const legacyMsg = {
+    messageId: 'm_legacy_1',
+    sessionId: legacyId,
+    role: 'user',
+    content: 'legacy row',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    seq: 1,
+  };
+  await messages.table.createEntity({
+    partitionKey: legacyId,
+    rowKey: '2026-01-01T00:00:00.000Z_m_legacy_1',
+    messageId: legacyMsg.messageId,
+    seq: '1',
+    createdAt: legacyMsg.createdAt,
+    payloadJson: JSON.stringify(legacyMsg),
+  });
+  const rowsBeforeLegacyCheck = messages.rows.size;
+  const legacyUpgradeRes = await handleUpdateSession(makeReq({
+    method: 'PATCH',
+    headers,
+    params: { sessionId: legacyId },
+    body: { relayOnly: true },
+  }));
+  assert.equal(legacyUpgradeRes.status, 409);
+  assert.equal(legacyUpgradeRes.jsonBody.code, 'RELAY_ONLY_SESSION_NOT_EMPTY');
+  assert.equal(messages.rows.size, rowsBeforeLegacyCheck);
+
+  // 4. Both MemoryStore and AzureStorageStore reject non-integer listMessages limits loudly.
+  const mem = new MemoryStore();
+  await assert.rejects(() => mem.listMessages(emptyId, { limit: 1 }), TypeError);
+  await assert.rejects(() => store.listMessages(emptyId, { limit: 1 }), TypeError);
+});
+

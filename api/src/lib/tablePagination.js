@@ -14,6 +14,9 @@ async function* tableRows(table, partitionKey, range, { pageSize, select, abortS
 }
 
 async function readRange(table, partitionKey, range, limit, { select, abortSignal } = {}) {
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    throw new TypeError(`readRange limit must be a positive integer, received ${typeof limit}`);
+  }
   const filter = keyFilter(partitionKey, range);
   const query = table.listEntities({ queryOptions: { filter, select }, abortSignal });
   const rows = [];

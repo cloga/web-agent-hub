@@ -329,6 +329,17 @@ function isSessionBusyOrNonEmptyForRelay(session) {
   );
 }
 
+async function hasExistingSessionMessages(store, sessionId) {
+  if (typeof store.listMessagePage === 'function') {
+    const page = await store.listMessagePage(sessionId, { limit: 1, readOnly: true, includeLegacy: true });
+    if (!page?.unavailable) {
+      return Array.isArray(page?.messages) && page.messages.length > 0;
+    }
+  }
+  const existingMessages = await store.listMessages(sessionId, 1);
+  return Array.isArray(existingMessages) && existingMessages.length > 0;
+}
+
 async function resolveSessionRelayOnlyPatch(store, session, body, hostMap, nodeMap) {
   if (!Object.hasOwn(body || {}, 'relayOnly')) return { upgrade: false };
   if (typeof body.relayOnly !== 'boolean') {
@@ -353,8 +364,7 @@ async function resolveSessionRelayOnlyPatch(store, session, body, hostMap, nodeM
     return { upgrade: false };
   }
   if (session.relayOnly === true) return { upgrade: false };
-  const existingMessages = await store.listMessages(session.sessionId, { limit: 1 });
-  if (isSessionBusyOrNonEmptyForRelay(session) || (Array.isArray(existingMessages) && existingMessages.length > 0)) {
+  if (isSessionBusyOrNonEmptyForRelay(session) || await hasExistingSessionMessages(store, session.sessionId)) {
     return {
       response: {
         status: 409,
@@ -376,9 +386,7 @@ async function applySessionPatchWithRelayGuard(store, sessionId, patch, requireE
     if (latest.relayOnly === true && Object.keys(patch).every((k) => k === 'relayOnly')) {
       return { abort: true, result: { conflict: false } };
     }
-    if (isSessionBusyOrNonEmptyForRelay(latest)) return { abort: true, result: { conflict: true } };
-    const existingMessages = await store.listMessages(sessionId, { limit: 1 });
-    if (Array.isArray(existingMessages) && existingMessages.length > 0) {
+    if (isSessionBusyOrNonEmptyForRelay(latest) || await hasExistingSessionMessages(store, sessionId)) {
       return { abort: true, result: { conflict: true } };
     }
     return { patch, result: { conflict: false } };

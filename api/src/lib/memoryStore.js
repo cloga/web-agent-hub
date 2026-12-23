@@ -1194,6 +1194,9 @@ class MemoryStore {
   }
 
   async listMessages(sessionId, limit = 100) {
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new TypeError(`listMessages limit must be a positive integer, received ${typeof limit}`);
+    }
     const list = this.messages.get(sessionId) || [];
     return list.slice(-limit);
   }

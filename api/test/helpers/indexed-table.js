@@ -73,6 +73,7 @@ function indexedTable({ emptyPage = false, serverPageSize = Infinity } = {}) {
       if (select) candidates = candidates.map((row) => Object.fromEntries(select.map(property).map((field) => [field, row[field]])));
       metrics.queries.push(queryOptions);
       const pages = async function* ({ maxPageSize = 1000, continuationToken } = {}) {
+        if (!Number.isSafeInteger(maxPageSize) || maxPageSize < 1) throw error(400);
         const start = continuationToken === 'empty' ? 0 : Number(continuationToken || 0);
         const size = Math.min(maxPageSize, serverPageSize);
         if (emptyPage && !continuationToken && candidates.length) {

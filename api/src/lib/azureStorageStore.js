@@ -2293,6 +2293,9 @@ class AzureStorageStore {
   }
 
   async listMessages(sessionId, limit = 100) {
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new TypeError(`listMessages limit must be a positive integer, received ${typeof limit}`);
+    }
     return (await this.listMessagePage(sessionId, { limit })).messages;
   }
 
