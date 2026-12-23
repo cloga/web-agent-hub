@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { nativeContextReceiptFields } from './transport.mjs';
+import { mergeRelayAndNativeHistory } from './relayHistory.mjs';
 
 const VALID_WORKSPACE_MODES = new Set(['local', 'cloud', 'none']);
 const MAX_RELAY_SESSIONS = 50;
@@ -581,17 +582,22 @@ export const relayMethods = {
     }
   },
 
+  _mergeRelayAndNativeHistory(nativeHistory, relayMessages) {
+    return mergeRelayAndNativeHistory(nativeHistory, relayMessages, MAX_RELAY_MESSAGES_PER_SESSION);
+  },
+
   async _syncRelaySession(sessionId, payload) {
     if (!sessionId) return false;
     const isRelay = this._isRelaySession(sessionId, payload);
     if (!isRelay) return false;
     this._markRelaySession(sessionId);
-    let messages = this._relayHistory?.get(sessionId) || [];
+    const relayMessages = this._relayHistory?.get(sessionId) || [];
+    let messages = relayMessages;
     const dshSessionId = this._relaySessionIds?.get(sessionId) || String(payload?.dshSessionId || '');
-    if (messages.length === 0 && this.workspaceMode === 'local' && typeof this.readSessionHistory === 'function') {
+    if (this.workspaceMode === 'local' && typeof this.readSessionHistory === 'function') {
       const nativeHistory = await Promise.resolve(this.readSessionHistory(dshSessionId, String(sessionId))).catch(() => null);
       if (Array.isArray(nativeHistory) && nativeHistory.length > 0) {
-        messages = nativeHistory.slice(-60).map((entry) => ({ ...entry, relayOnly: true }));
+        messages = this._mergeRelayAndNativeHistory(nativeHistory, relayMessages);
       }
     }
     const historyRevision = createHash('sha256')
