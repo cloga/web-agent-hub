@@ -73,15 +73,15 @@ export function readCopilotHistoryTailSync(eventsPath, {
     reachedStart: true,
     scanBytes: 0,
     hitBudget: false,
+    failed: false,
   };
 
   let fd;
-  try { fd = fs.openSync(eventsPath, 'r'); } catch { return empty; }
+  try { fd = fs.openSync(eventsPath, 'r'); } catch { return { ...empty, failed: true }; }
   try {
     const fstat = fs.fstatSync(fd);
-    if (!fstat.isFile() || fstat.size <= 0) {
-      return { ...empty, ino: fstat.ino, mtimeMs: fstat.mtimeMs };
-    }
+    if (!fstat.isFile()) return { ...empty, ino: fstat.ino, mtimeMs: fstat.mtimeMs, failed: true };
+    if (fstat.size <= 0) return { ...empty, ino: fstat.ino, mtimeMs: fstat.mtimeMs };
     const fileSize = fstat.size;
     const minOffset = Math.max(0, fileSize - safeMaxScan);
     let cursor = fileSize;
@@ -215,9 +215,10 @@ export function readCopilotHistoryTailSync(eventsPath, {
       reachedStart,
       scanBytes,
       hitBudget,
+      failed: false,
     };
   } catch {
-    return empty;
+    return { ...empty, failed: true };
   } finally {
     try { fs.closeSync(fd); } catch {}
   }
@@ -235,15 +236,35 @@ export function readCopilotHistoryDeltaSync(eventsPath, fromOffset, toOffset, {
   const safeFrom = Math.max(0, Math.floor(Number(fromOffset) || 0));
   const safeChunk = Math.max(4096, Math.floor(Number(chunkBytes) || DEFAULT_HISTORY_CHUNK_BYTES));
   const safeMaxLine = Math.max(1024, Math.floor(Number(maxSingleLineBytes) || DEFAULT_HISTORY_MAX_SINGLE_LINE_BYTES));
-  const empty = { nextOffset: safeFrom, events: [], truncated: false, fileSize: 0, ino: 0, mtimeMs: 0, scanBytes: 0 };
+  const empty = {
+    nextOffset: safeFrom,
+    readEndOffset: safeFrom,
+    events: [],
+    truncated: false,
+    fileSize: 0,
+    ino: 0,
+    mtimeMs: 0,
+    scanBytes: 0,
+    failed: false,
+  };
 
   let fd;
-  try { fd = fs.openSync(eventsPath, 'r'); } catch { return empty; }
+  try { fd = fs.openSync(eventsPath, 'r'); } catch { return { ...empty, failed: true }; }
   try {
     const fstat = fs.fstatSync(fd);
-    if (!fstat.isFile()) return { ...empty, ino: fstat.ino, mtimeMs: fstat.mtimeMs };
+    if (!fstat.isFile()) return { ...empty, ino: fstat.ino, mtimeMs: fstat.mtimeMs, failed: true };
     if (fstat.size < safeFrom) {
-      return { nextOffset: fstat.size, events: [], truncated: true, fileSize: fstat.size, ino: fstat.ino, mtimeMs: fstat.mtimeMs, scanBytes: 0 };
+      return {
+        nextOffset: fstat.size,
+        readEndOffset: fstat.size,
+        events: [],
+        truncated: true,
+        fileSize: fstat.size,
+        ino: fstat.ino,
+        mtimeMs: fstat.mtimeMs,
+        scanBytes: 0,
+        failed: false,
+      };
     }
     const effectiveEnd = Number.isFinite(Number(toOffset))
       ? Math.min(fstat.size, Math.max(safeFrom, Math.floor(Number(toOffset))))
@@ -292,9 +313,19 @@ export function readCopilotHistoryDeltaSync(eventsPath, fromOffset, toOffset, {
       }
       pos += chunk.length;
     }
-    return { nextOffset, events, truncated: false, fileSize: fstat.size, ino: fstat.ino, mtimeMs: fstat.mtimeMs, scanBytes };
+    return {
+      nextOffset,
+      readEndOffset: effectiveEnd,
+      events,
+      truncated: false,
+      fileSize: fstat.size,
+      ino: fstat.ino,
+      mtimeMs: fstat.mtimeMs,
+      scanBytes,
+      failed: false,
+    };
   } catch {
-    return empty;
+    return { ...empty, failed: true };
   } finally {
     try { fs.closeSync(fd); } catch {}
   }
@@ -315,6 +346,7 @@ function executeWorkerRequest(req) {
       reachedStart: result.reachedStart,
       scanBytes: result.scanBytes,
       hitBudget: result.hitBudget,
+      failed: Boolean(result.failed),
     };
   }
   if (op === 'delta') {
@@ -403,6 +435,7 @@ export function createCopilotSessionHistoryStore({
     if (active) {
       stats.workerTerminations += 1;
       active.removeAllListeners();
+      active.on('error', () => {});
       return active.terminate().catch(() => {});
     }
     return Promise.resolve();
@@ -520,34 +553,8 @@ export function createCopilotSessionHistoryStore({
     const effectiveChunkBytes = opts.chunkBytes !== undefined ? opts.chunkBytes : chunkBytes;
     const effectiveMaxScanMs = opts.maxScanMs !== undefined ? opts.maxScanMs : maxScanMs;
 
-    let st;
-    try {
-      st = await fs.promises.stat(eventsPath);
-    } catch {
-      cache.delete(cacheKey);
-      return [];
-    }
-    if (!st.isFile() || st.size <= 0) {
-      cache.delete(cacheKey);
-      return [];
-    }
-
-    const existing = cache.get(cacheKey);
-    const hasEnoughCached = existing
-      && (existing.limit >= effectiveLimit
-        || (existing.reachedStart && existing.messages.length < existing.limit));
-    if (existing
-      && existing.ino === st.ino
-      && existing.size === st.size
-      && existing.mtimeMs === st.mtimeMs
-      && existing.maxMessageChars === effectiveMaxMessageChars
-      && hasEnoughCached) {
-      stats.cacheHits += 1;
-      touchCache(cacheKey, existing);
-      return boundHistoryMessages(existing.messages, effectiveLimit, effectiveMaxTotalChars);
-    }
-
-    // Single-flight dedup per cacheKey
+    // Single-flight dedup synchronously BEFORE awaiting fs.promises.stat so concurrent
+    // callers with different limits cannot reorder in the libuv threadpool.
     const activeFlight = inFlight.get(cacheKey);
     if (activeFlight) {
       if (activeFlight.maxMessageChars === effectiveMaxMessageChars && activeFlight.limit >= effectiveLimit) {
@@ -560,12 +567,38 @@ export function createCopilotSessionHistoryStore({
     }
 
     const run = async () => {
+      let st;
+      try {
+        st = await fs.promises.stat(eventsPath);
+      } catch {
+        cache.delete(cacheKey);
+        return [];
+      }
+      if (!st.isFile() || st.size <= 0) {
+        cache.delete(cacheKey);
+        return [];
+      }
+
       const cached = cache.get(cacheKey);
+      const hasEnoughCached = cached
+        && (cached.limit >= effectiveLimit
+          || (cached.reachedStart && cached.messages.length < cached.limit));
+      if (cached
+        && cached.ino === st.ino
+        && cached.size === st.size
+        && cached.mtimeMs === st.mtimeMs
+        && cached.maxMessageChars === effectiveMaxMessageChars
+        && hasEnoughCached) {
+        stats.cacheHits += 1;
+        touchCache(cacheKey, cached);
+        return cached.messages;
+      }
+
       const canDelta = Boolean(
         cached
         && cached.ino === st.ino
         && cached.maxMessageChars === effectiveMaxMessageChars
-        && (cached.limit >= effectiveLimit || (cached.reachedStart && cached.messages.length < cached.limit))
+        && hasEnoughCached
         && st.size > cached.size
         && st.size > cached.parsedOffset
         && (st.size - cached.parsedOffset) <= safeMaxDelta,
@@ -577,17 +610,19 @@ export function createCopilotSessionHistoryStore({
             op: 'delta',
             eventsPath,
             fromOffset: cached.parsedOffset,
-            toOffset: st.size,
+            toOffset: cached.parsedOffset + safeMaxDelta,
             options: { chunkBytes: effectiveChunkBytes, maxSingleLineBytes },
           });
-          if (!delta.truncated && delta.ino === cached.ino) {
+          if (!delta.failed && !delta.truncated && delta.ino === cached.ino) {
             stats.deltaHits += 1;
             for (const ev of delta.events) applyHistoryEvent(cached.parserState, ev);
             const cacheLimit = Math.max(cached.limit, effectiveLimit);
             pruneHistoryParserState(cached.parserState, Math.max(cacheLimit * 2, 160));
+            const readEnd = Number.isFinite(delta.readEndOffset) ? delta.readEndOffset : delta.nextOffset;
+            const caughtUp = readEnd >= delta.fileSize;
             cached.parsedOffset = delta.nextOffset;
-            cached.size = delta.fileSize;
-            cached.mtimeMs = delta.mtimeMs;
+            cached.size = caughtUp ? delta.fileSize : readEnd;
+            cached.mtimeMs = caughtUp ? delta.mtimeMs : 0;
             cached.limit = cacheLimit;
             cached.messages = finalizeHistoryMessages(cached.parserState, {
               limit: cacheLimit,
@@ -597,10 +632,13 @@ export function createCopilotSessionHistoryStore({
             return cached.messages;
           }
         } catch (err) {
-          logger?.warn?.('[copilot-worker] history delta read failed:', err?.message || String(err));
-          return [];
+          logger?.warn?.('[copilot-worker] history delta read failed, falling back to bounded scan:', err?.message || String(err));
         }
       }
+
+      const fileReset = Boolean(cached && (cached.ino !== st.ino || st.size < cached.size));
+      if (fileReset) cache.delete(cacheKey);
+      const preservedCached = fileReset ? null : cached;
 
       try {
         stats.fullScans += 1;
@@ -617,6 +655,7 @@ export function createCopilotSessionHistoryStore({
             maxSingleLineBytes,
           },
         });
+        if (res.failed) return preservedCached ? preservedCached.messages : [];
         const entry = {
           ino: res.ino,
           size: res.fileSize,
@@ -632,7 +671,7 @@ export function createCopilotSessionHistoryStore({
         return entry.messages;
       } catch (err) {
         logger?.warn?.('[copilot-worker] history scan failed:', err?.message || String(err));
-        return [];
+        return preservedCached ? preservedCached.messages : [];
       }
     };
 
@@ -654,23 +693,34 @@ export function createCopilotSessionHistoryStore({
     parserState: externalState = null,
   } = {}) => {
     const safeFrom = Math.max(0, Math.floor(Number(fromOffset) || 0));
-    const empty = { size: 0, ino: 0, mtimeMs: 0, nextOffset: safeFrom, messages: [], resetRequired: false };
-    if (disposed) return empty;
+    const failResult = (stObj = null) => ({
+      size: stObj ? stObj.size : 0,
+      readEndOffset: safeFrom,
+      ino: stObj ? stObj.ino : 0,
+      mtimeMs: stObj ? stObj.mtimeMs : 0,
+      nextOffset: safeFrom,
+      messages: [],
+      resetRequired: false,
+      truncated: false,
+      overflow: false,
+      failed: true,
+    });
+    if (disposed) return failResult();
     const resolved = resolveEventsPath(sessionId);
-    if (!resolved) return empty;
+    if (!resolved) return failResult();
     const { eventsPath } = resolved;
 
     let st;
-    try { st = await fs.promises.stat(eventsPath); } catch { return empty; }
-    if (!st.isFile()) return empty;
+    try { st = await fs.promises.stat(eventsPath); } catch { return failResult(); }
+    if (!st.isFile()) return failResult(st);
     if (st.size < safeFrom) {
-      return { size: st.size, ino: st.ino, mtimeMs: st.mtimeMs, nextOffset: st.size, messages: [], resetRequired: true };
+      return { size: st.size, readEndOffset: st.size, ino: st.ino, mtimeMs: st.mtimeMs, nextOffset: st.size, messages: [], resetRequired: true, truncated: true, overflow: false, failed: false };
     }
     if (st.size === safeFrom) {
-      return { size: st.size, ino: st.ino, mtimeMs: st.mtimeMs, nextOffset: safeFrom, messages: [], resetRequired: false };
+      return { size: st.size, readEndOffset: safeFrom, ino: st.ino, mtimeMs: st.mtimeMs, nextOffset: safeFrom, messages: [], resetRequired: false, truncated: false, overflow: false, failed: false };
     }
     if ((st.size - safeFrom) > safeMaxDelta) {
-      return { size: st.size, ino: st.ino, mtimeMs: st.mtimeMs, nextOffset: safeFrom, messages: [], resetRequired: true };
+      return { size: st.size, readEndOffset: safeFrom, ino: st.ino, mtimeMs: st.mtimeMs, nextOffset: safeFrom, messages: [], resetRequired: true, truncated: false, overflow: true, failed: false };
     }
 
     try {
@@ -679,20 +729,22 @@ export function createCopilotSessionHistoryStore({
         op: 'delta',
         eventsPath,
         fromOffset: safeFrom,
-        toOffset: st.size,
+        toOffset: safeFrom + safeMaxDelta,
         options: { chunkBytes, maxSingleLineBytes },
       });
-      if (res.truncated) {
-        return { size: res.fileSize, ino: res.ino, mtimeMs: res.mtimeMs, nextOffset: res.fileSize, messages: [], resetRequired: true };
+      if (res.failed) return failResult(st);
+      if (res.truncated || (st.ino && res.ino && res.ino !== st.ino)) {
+        return { size: res.fileSize, readEndOffset: res.fileSize, ino: res.ino, mtimeMs: res.mtimeMs, nextOffset: res.fileSize, messages: [], resetRequired: true, truncated: true, overflow: false, failed: false };
       }
       const state = externalState || createHistoryParserState({ maxMessageChars: deltaMaxMsgChars });
       for (const ev of res.events) applyHistoryEvent(state, ev);
       if (externalState) pruneHistoryParserState(state, Math.max(limit * 2, 160));
       const messages = finalizeHistoryMessages(state, { limit, maxTotalChars: deltaMaxTotalChars });
-      return { size: res.fileSize, ino: res.ino, mtimeMs: res.mtimeMs, nextOffset: res.nextOffset, messages, resetRequired: false };
+      const readEnd = Number.isFinite(res.readEndOffset) ? res.readEndOffset : res.nextOffset;
+      return { size: res.fileSize, readEndOffset: readEnd, ino: res.ino, mtimeMs: res.mtimeMs, nextOffset: res.nextOffset, messages, resetRequired: false, truncated: false, overflow: false, failed: false };
     } catch (err) {
       logger?.warn?.('[copilot-worker] history watch delta failed:', err?.message || String(err));
-      return { size: st.size, ino: st.ino, mtimeMs: st.mtimeMs, nextOffset: safeFrom, messages: [], resetRequired: false };
+      return failResult(st);
     }
   };
 

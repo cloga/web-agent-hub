@@ -7,6 +7,7 @@ import test from 'node:test';
 import {
   extractTopLevelEventType,
   parseFilteredLineBuffer,
+  serializeHistoryParserState,
 } from '../src/historyParser.mjs';
 import {
   createCopilotSessionHistoryStore,
@@ -716,3 +717,482 @@ test('worker lifecycle: idle auto-termination, request timeout worker recycle, d
     );
   }
 });
+
+test('P1#1 regression: concurrent append past readEndOffset does not poison cache or watcher fingerprint', async (t) => {
+  const root = makeTempStateRoot(t, 'wah-p1-desync-');
+  const wsDir = makeTempStateRoot(t, 'wah-p1-desync-ws-');
+  const sid = 'sess-p1-desync';
+  const eventsPath = makeSessionEventsPath(root, sid);
+
+  const line1 = jsonLine({ id: 'u1', type: 'user.message', timestamp: '2026-12-23T12:00:00Z', data: { content: 'msg1' } });
+  const line2 = jsonLine({ id: 'a1', type: 'assistant.message', timestamp: '2026-12-23T12:00:01Z', data: { messageId: 'm1', content: 'msg2' } });
+  const line3 = jsonLine({ id: 'u2', type: 'user.message', timestamp: '2026-12-23T12:00:02Z', data: { content: 'msg3-concurrent' } });
+  fs.writeFileSync(eventsPath, line1, 'utf8');
+
+  // Direct sync API returns readEndOffset < fileSize when clamped by toOffset
+  fs.appendFileSync(eventsPath, line2 + line3, 'utf8');
+  const midEnd = Buffer.byteLength(line1 + line2, 'utf8');
+  const fullSize = Buffer.byteLength(line1 + line2 + line3, 'utf8');
+  const clamped = readCopilotHistoryDeltaSync(eventsPath, Buffer.byteLength(line1, 'utf8'), midEnd);
+  assert.equal(clamped.failed, false);
+  assert.equal(clamped.readEndOffset, midEnd);
+  assert.equal(clamped.fileSize, fullSize);
+  assert.equal(clamped.nextOffset, midEnd);
+
+  // readHistory cache with a Worker whose delta read stops before a concurrent append must NOT falsely cache-hit
+  const sid2 = 'sess-p1-cache-desync';
+  const eventsPath2 = makeSessionEventsPath(root, sid2);
+  fs.writeFileSync(eventsPath2, line1, 'utf8');
+  let deltaCalls = 0;
+
+  class PartialDeltaWorker extends EventEmitter {
+    unref() {}
+    postMessage(msg) {
+      queueMicrotask(() => {
+        if (msg.op === 'scan') {
+          const r = readCopilotHistoryTailSync(msg.eventsPath, msg.options);
+          this.emit('message', {
+            id: msg.id,
+            ok: true,
+            result: {
+              serializedState: serializeHistoryParserState(r.parserState),
+              trailingEvent: r.trailingEvent,
+              messages: r.messages,
+              parsedOffset: r.parsedOffset,
+              fileSize: r.fileSize,
+              ino: r.ino,
+              mtimeMs: r.mtimeMs,
+              reachedStart: r.reachedStart,
+              scanBytes: r.scanBytes,
+              hitBudget: r.hitBudget,
+              failed: r.failed,
+            },
+          });
+          return;
+        }
+        deltaCalls += 1;
+        // On first delta call, simulate concurrent append (line3 added after main-thread stat) while clamping to line1+line2
+        const effectiveTo = deltaCalls === 1 ? Buffer.byteLength(line1 + line2, 'utf8') : msg.toOffset;
+        if (deltaCalls === 1) fs.appendFileSync(msg.eventsPath, line3, 'utf8');
+        const r = readCopilotHistoryDeltaSync(msg.eventsPath, msg.fromOffset, effectiveTo, msg.options);
+        this.emit('message', { id: msg.id, ok: true, result: r });
+      });
+    }
+    async terminate() { return 0; }
+  }
+
+  const store = createCopilotSessionHistoryStore({
+    sessionStateRoot: root,
+    useWorker: true,
+    WorkerImpl: PartialDeltaWorker,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  t.after(() => store.dispose());
+
+  const initial = await store.readHistory(sid2, { limit: 10 });
+  assert.deepEqual(initial.map((m) => m.messageId), ['u1']);
+
+  fs.appendFileSync(eventsPath2, line2, 'utf8');
+  const firstDelta = await store.readHistory(sid2, { limit: 10 });
+  assert.deepEqual(firstDelta.map((m) => m.messageId), ['u1', 'a1']);
+  const metaAfterPartial = store.getCacheEntryMeta(sid2);
+  assert.equal(metaAfterPartial.size, Buffer.byteLength(line1 + line2, 'utf8'));
+  assert.equal(metaAfterPartial.mtimeMs, 0);
+
+  // Subsequent readHistory MUST NOT short-circuit on cached fingerprint; it must pick up line3!
+  const secondDelta = await store.readHistory(sid2, { limit: 10 });
+  assert.deepEqual(secondDelta.map((m) => m.messageId), ['u1', 'a1', 'u2']);
+
+  // Watcher with partial readDelta (readEndOffset < size) must catch up on next poll without losing line3
+  const sid3 = 'sess-p1-watch-desync';
+  const eventsPath3 = makeSessionEventsPath(root, sid3);
+  fs.writeFileSync(eventsPath3, line1, 'utf8');
+  const realStore = createCopilotSessionHistoryStore({
+    sessionStateRoot: root,
+    useWorker: false,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  t.after(() => realStore.dispose());
+  let watchDeltaCount = 0;
+  const partialWatchStore = {
+    ...realStore,
+    readDelta: async (s, opts) => {
+      watchDeltaCount += 1;
+      if (watchDeltaCount === 1) {
+        fs.appendFileSync(eventsPath3, line3, 'utf8');
+        const stNow = fs.statSync(eventsPath3);
+        const mid = Buffer.byteLength(line1 + line2, 'utf8');
+        return {
+          size: stNow.size,
+          readEndOffset: mid,
+          ino: stNow.ino,
+          mtimeMs: stNow.mtimeMs,
+          nextOffset: mid,
+          messages: [{ messageId: 'a1', role: 'assistant', content: 'msg2', createdAt: '2026-12-23T12:00:01Z' }],
+          resetRequired: false,
+          truncated: false,
+          overflow: false,
+          failed: false,
+        };
+      }
+      return realStore.readDelta(s, opts);
+    },
+  };
+  const published = [];
+  const bridge = createCopilotHubBridge(
+    {
+      COPILOT_HUB_URL: 'https://hub.example',
+      COPILOT_HUB_HOST_ID: 'watch-p1',
+      COPILOT_HUB_HOST_TOKEN: 'tok',
+      COPILOT_HUB_WORKSPACES_ROOT: wsDir,
+      COPILOT_SESSION_STATE_ROOT: root,
+    },
+    {
+      historyStore: partialWatchStore,
+      watchPollIntervalMs: 25,
+      getWorkspaceTree: () => [],
+      getToolchains: () => null,
+      getMcpServers: () => [],
+      runner: { runTurn: async () => ({ text: 'ok' }) },
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+    },
+  );
+  bridge.publishToSession = (sessionId, type, turnId, payload) => published.push({ sessionId, type, turnId, payload });
+  t.after(() => bridge.stop());
+
+  bridge.onSessionBound(sid3, 'hub-p1-desync');
+  fs.appendFileSync(eventsPath3, line2, 'utf8');
+  assert.equal(await waitFor(() => published.filter((p) => p.type === 'session.message').length === 2), true);
+  assert.deepEqual(
+    published.filter((p) => p.type === 'session.message').map((p) => p.payload.message.messageId),
+    ['a1', 'u2'],
+  );
+});
+
+test('P1#2 regression: transient readDelta failure does not advance watcher stat and retries next poll', async (t) => {
+  const root = makeTempStateRoot(t, 'wah-p1-err-');
+  const wsDir = makeTempStateRoot(t, 'wah-p1-err-ws-');
+  const sid = 'sess-p1-err';
+  const eventsPath = makeSessionEventsPath(root, sid);
+
+  // Direct sync reader signals failed:true on missing path
+  const missingDelta = readCopilotHistoryDeltaSync(path.join(root, 'missing.jsonl'), 0, 100);
+  assert.equal(missingDelta.failed, true);
+
+  const line1 = jsonLine({ id: 'u1', type: 'user.message', timestamp: '2026-12-23T12:00:00Z', data: { content: 'init' } });
+  const line2 = jsonLine({ id: 'a-retry', type: 'assistant.message', timestamp: '2026-12-23T12:00:01Z', data: { messageId: 'm-retry', content: 'recovered-after-error' } });
+  fs.writeFileSync(eventsPath, line1, 'utf8');
+
+  // Worker throwing inside readDelta returns failed:true
+  class FailingWorker extends EventEmitter {
+    unref() {}
+    postMessage() {
+      queueMicrotask(() => this.emit('error', new Error('synthetic worker crash')));
+    }
+    async terminate() { return 0; }
+  }
+  const failStore = createCopilotSessionHistoryStore({
+    sessionStateRoot: root,
+    useWorker: true,
+    WorkerImpl: FailingWorker,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  t.after(() => failStore.dispose());
+  fs.appendFileSync(eventsPath, line2, 'utf8');
+  const failedRes = await failStore.readDelta(sid, { fromOffset: Buffer.byteLength(line1, 'utf8') });
+  assert.equal(failedRes.failed, true);
+
+  // Watcher: first readDelta fails transiently -> second poll retries and delivers a-retry
+  const sid2 = 'sess-p1-watch-err';
+  const eventsPath2 = makeSessionEventsPath(root, sid2);
+  fs.writeFileSync(eventsPath2, line1, 'utf8');
+  const realStore = createCopilotSessionHistoryStore({
+    sessionStateRoot: root,
+    useWorker: false,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  t.after(() => realStore.dispose());
+  let attempts = 0;
+  const flakyStore = {
+    ...realStore,
+    readDelta: async (s, opts) => {
+      attempts += 1;
+      if (attempts === 1) {
+        const stNow = fs.statSync(eventsPath2);
+        return {
+          size: stNow.size,
+          readEndOffset: opts.fromOffset,
+          ino: stNow.ino,
+          mtimeMs: stNow.mtimeMs,
+          nextOffset: opts.fromOffset,
+          messages: [],
+          resetRequired: false,
+          truncated: false,
+          overflow: false,
+          failed: true,
+        };
+      }
+      return realStore.readDelta(s, opts);
+    },
+  };
+  const published = [];
+  const bridge = createCopilotHubBridge(
+    {
+      COPILOT_HUB_URL: 'https://hub.example',
+      COPILOT_HUB_HOST_ID: 'watch-p1-err',
+      COPILOT_HUB_HOST_TOKEN: 'tok',
+      COPILOT_HUB_WORKSPACES_ROOT: wsDir,
+      COPILOT_SESSION_STATE_ROOT: root,
+    },
+    {
+      historyStore: flakyStore,
+      watchPollIntervalMs: 25,
+      getWorkspaceTree: () => [],
+      getToolchains: () => null,
+      getMcpServers: () => [],
+      runner: { runTurn: async () => ({ text: 'ok' }) },
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+    },
+  );
+  bridge.publishToSession = (sessionId, type, turnId, payload) => published.push({ sessionId, type, turnId, payload });
+  t.after(() => bridge.stop());
+
+  bridge.onSessionBound(sid2, 'hub-p1-err');
+  fs.appendFileSync(eventsPath2, line2, 'utf8');
+  assert.equal(await waitFor(() => published.filter((p) => p.type === 'session.message').length === 1), true);
+  assert.ok(attempts >= 2, `expected retry after failed delta, got attempts=${attempts}`);
+  assert.deepEqual(
+    published.filter((p) => p.type === 'session.message').map((p) => p.payload.message.messageId),
+    ['a-retry'],
+  );
+});
+
+test('P1#3 regression: watcher handles delta.overflow and 0-byte delta.truncated without retroactive session.message dump', async (t) => {
+  const root = makeTempStateRoot(t, 'wah-p1-reset-');
+  const wsDir = makeTempStateRoot(t, 'wah-p1-reset-ws-');
+  const sid = 'sess-p1-overflow';
+  const eventsPath = makeSessionEventsPath(root, sid);
+
+  // Pre-bind messages already on disk when onSessionBound runs (watchedSeenIds starts empty!)
+  const pre1 = jsonLine({ id: 'pre1', type: 'user.message', timestamp: '2026-12-23T12:00:00Z', data: { content: 'pre-bind-1' } });
+  const pre2 = jsonLine({ id: 'pre2', type: 'assistant.message', timestamp: '2026-12-23T12:00:01Z', data: { content: 'pre-bind-2' } });
+  fs.writeFileSync(eventsPath, pre1 + pre2, 'utf8');
+
+  const store = createCopilotSessionHistoryStore({
+    sessionStateRoot: root,
+    useWorker: false,
+    maxDeltaBytes: 4096, // minimum threshold to deterministically trigger delta.overflow
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  t.after(() => store.dispose());
+
+  const published = [];
+  const bridge = createCopilotHubBridge(
+    {
+      COPILOT_HUB_URL: 'https://hub.example',
+      COPILOT_HUB_HOST_ID: 'watch-p1-reset',
+      COPILOT_HUB_HOST_TOKEN: 'tok',
+      COPILOT_HUB_WORKSPACES_ROOT: wsDir,
+      COPILOT_SESSION_STATE_ROOT: root,
+    },
+    {
+      historyStore: store,
+      watchPollIntervalMs: 25,
+      getWorkspaceTree: () => [],
+      getToolchains: () => null,
+      getMcpServers: () => [],
+      runner: { runTurn: async () => ({ text: 'ok' }) },
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+    },
+  );
+  bridge.publishToSession = (sessionId, type, turnId, payload) => published.push({ sessionId, type, turnId, payload });
+  t.after(() => bridge.stop());
+
+  bridge.onSessionBound(sid, 'hub-p1-overflow');
+
+  // Append > 4096 bytes while idle -> triggers delta.overflow
+  const bigNoise = jsonLine({ id: 'n1', type: 'permission.requested', timestamp: '2026-12-23T12:00:02Z', data: { pad: 'x'.repeat(6000) } });
+  const postOverflow = jsonLine({ id: 'a-ovf', type: 'assistant.message', timestamp: '2026-12-23T12:00:03Z', data: { content: 'after-overflow' } });
+  fs.appendFileSync(eventsPath, bigNoise + postOverflow, 'utf8');
+  assert.equal(await waitFor(() => published.filter((p) => p.type === 'session.history').length === 1), true);
+
+  // Must NOT retroactively dump pre1 / pre2 as individual session.message frames!
+  assert.equal(published.filter((p) => p.type === 'session.message').length, 0);
+  const historyFrames = published.filter((p) => p.type === 'session.history');
+  assert.equal(historyFrames.length, 1);
+  assert.ok(historyFrames[0].payload.historyRevision);
+  assert.deepEqual(
+    historyFrames[0].payload.messages.map((m) => m.messageId),
+    ['pre1', 'pre2', 'a-ovf'],
+  );
+
+  // Mid-poll 0-byte truncation (delta.truncated: true, size: 0) must reset watchedOffset to 0 (not st.size!) and emit no retroactive dump
+  const sid2 = 'sess-p1-trunc0';
+  const eventsPath2 = makeSessionEventsPath(root, sid2);
+  fs.writeFileSync(eventsPath2, pre1 + pre2, 'utf8');
+  const realStore2 = createCopilotSessionHistoryStore({
+    sessionStateRoot: root,
+    useWorker: false,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  t.after(() => realStore2.dispose());
+  let injectedTrunc = false;
+  const truncStore = {
+    ...realStore2,
+    readDelta: async (s, opts) => {
+      if (!injectedTrunc) {
+        injectedTrunc = true;
+        fs.truncateSync(eventsPath2, 0);
+      }
+      return realStore2.readDelta(s, opts);
+    },
+  };
+  const pub2 = [];
+  const bridge2 = createCopilotHubBridge(
+    {
+      COPILOT_HUB_URL: 'https://hub.example',
+      COPILOT_HUB_HOST_ID: 'watch-p1-trunc0',
+      COPILOT_HUB_HOST_TOKEN: 'tok',
+      COPILOT_HUB_WORKSPACES_ROOT: wsDir,
+      COPILOT_SESSION_STATE_ROOT: root,
+    },
+    {
+      historyStore: truncStore,
+      watchPollIntervalMs: 25,
+      getWorkspaceTree: () => [],
+      getToolchains: () => null,
+      getMcpServers: () => [],
+      runner: { runTurn: async () => ({ text: 'ok' }) },
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+    },
+  );
+  bridge2.publishToSession = (sessionId, type, turnId, payload) => pub2.push({ sessionId, type, turnId, payload });
+  t.after(() => bridge2.stop());
+
+  bridge2.onSessionBound(sid2, 'hub-p1-trunc0');
+  // Grow slightly so poll triggers readDelta, which truncates to 0 bytes mid-poll
+  fs.appendFileSync(eventsPath2, '\n', 'utf8');
+  assert.equal(await waitFor(() => injectedTrunc), true);
+  await sleep(75);
+  assert.equal(pub2.length, 0);
+
+  // Subsequent small message written at offset 0 (smaller than pre-truncation size!) MUST be detected and mirrored
+  const freshLine = jsonLine({ id: 'fresh1', type: 'user.message', timestamp: '2026-12-23T12:00:05Z', data: { content: 'hi' } });
+  assert.ok(Buffer.byteLength(freshLine, 'utf8') < Buffer.byteLength(pre1 + pre2, 'utf8'));
+  fs.appendFileSync(eventsPath2, freshLine, 'utf8');
+  assert.equal(await waitFor(() => pub2.filter((p) => p.type === 'session.message').length === 1), true);
+  assert.deepEqual(
+    pub2.filter((p) => p.type === 'session.message').map((p) => p.payload.message.messageId),
+    ['fresh1'],
+  );
+});
+
+test('P2 regressions: delta failure falls back to scan/cache, terminate ignores async errors, bridge.stop awaits worker dispose', async (t) => {
+  const root = makeTempStateRoot(t, 'wah-p2-hardening-');
+  const wsDir = makeTempStateRoot(t, 'wah-p2-hardening-ws-');
+  const sid = 'sess-p2';
+  const eventsPath = makeSessionEventsPath(root, sid);
+
+  const line1 = jsonLine({ id: 'u1', type: 'user.message', timestamp: '2026-12-23T12:00:00Z', data: { content: 'cached-msg' } });
+  const line2 = jsonLine({ id: 'a1', type: 'assistant.message', timestamp: '2026-12-23T12:00:01Z', data: { content: 'after-fallback' } });
+  fs.writeFileSync(eventsPath, line1, 'utf8');
+
+  let failNextDelta = false;
+  let failAllOps = false;
+  let terminateResolved = false;
+
+  class FallbackTestWorker extends EventEmitter {
+    unref() {}
+    postMessage(msg) {
+      queueMicrotask(() => {
+        if (failAllOps || (failNextDelta && msg.op === 'delta')) {
+          failNextDelta = false;
+          this.emit('message', { id: msg.id, ok: false, error: 'synthetic op error' });
+          return;
+        }
+        if (msg.op === 'scan') {
+          const r = readCopilotHistoryTailSync(msg.eventsPath, msg.options);
+          this.emit('message', {
+            id: msg.id,
+            ok: true,
+            result: {
+              serializedState: serializeHistoryParserState(r.parserState),
+              trailingEvent: r.trailingEvent,
+              messages: r.messages,
+              parsedOffset: r.parsedOffset,
+              fileSize: r.fileSize,
+              ino: r.ino,
+              mtimeMs: r.mtimeMs,
+              reachedStart: r.reachedStart,
+              scanBytes: r.scanBytes,
+              hitBudget: r.hitBudget,
+              failed: r.failed,
+            },
+          });
+          return;
+        }
+        const r = readCopilotHistoryDeltaSync(msg.eventsPath, msg.fromOffset, msg.toOffset, msg.options);
+        this.emit('message', { id: msg.id, ok: true, result: r });
+      });
+    }
+    async terminate() {
+      // Emit async error during teardown to confirm listener prevents uncaught exception
+      this.emit('error', new Error('teardown race error'));
+      await new Promise((r) => setTimeout(r, 35));
+      terminateResolved = true;
+      return 0;
+    }
+  }
+
+  const store = createCopilotSessionHistoryStore({
+    sessionStateRoot: root,
+    useWorker: true,
+    WorkerImpl: FallbackTestWorker,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  const m1 = await store.readHistory(sid, { limit: 10 });
+  assert.deepEqual(m1.map((m) => m.messageId), ['u1']);
+
+  // Delta fails -> transparently falls back to bounded full scan and returns both u1 and a1
+  failNextDelta = true;
+  fs.appendFileSync(eventsPath, line2, 'utf8');
+  const m2 = await store.readHistory(sid, { limit: 10 });
+  assert.deepEqual(m2.map((m) => m.messageId), ['u1', 'a1']);
+
+  // Both delta and scan fail on growing file -> preserves cached messages instead of wiping to []
+  failAllOps = true;
+  fs.appendFileSync(eventsPath, jsonLine({ id: 'u3', type: 'user.message', timestamp: '2026-12-23T12:00:02Z', data: { content: 'unread' } }), 'utf8');
+  const preserved = await store.readHistory(sid, { limit: 10 });
+  assert.deepEqual(preserved.map((m) => m.messageId), ['u1', 'a1']);
+
+  // Dispose awaits terminate() without uncaught teardown error
+  await store.dispose();
+  assert.equal(terminateResolved, true);
+
+  // bridge.stop() awaits internal historyStore.dispose() when bridge owns it
+  let ownBridgeStopped = false;
+  const bridge = createCopilotHubBridge(
+    {
+      COPILOT_HUB_URL: 'https://hub.example',
+      COPILOT_HUB_HOST_ID: 'watch-p2-stop',
+      COPILOT_HUB_HOST_TOKEN: 'tok',
+      COPILOT_HUB_WORKSPACES_ROOT: wsDir,
+      COPILOT_SESSION_STATE_ROOT: root,
+    },
+    {
+      getWorkspaceTree: () => [],
+      getToolchains: () => null,
+      getMcpServers: () => [],
+      runner: {
+        runTurn: async () => ({ text: 'ok' }),
+        stop: async () => { ownBridgeStopped = true; },
+      },
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+    },
+  );
+  await bridge.readSessionHistory(sid, 'hub-p2-stop');
+  await bridge.stop();
+  assert.equal(ownBridgeStopped, true);
+});
+

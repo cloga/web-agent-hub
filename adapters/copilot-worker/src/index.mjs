@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -234,17 +235,28 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
         return;
       }
 
+      const syncWatchedStateFromScan = (history, fallbackStat) => {
+        watchedSeenIds = new Set(history.map((m) => m.messageId));
+        watchedLastMessageId = history.length > 0 ? history[history.length - 1].messageId : '';
+        watchedParserState = createHistoryParserState();
+        const meta = historyStore.getCacheEntryMeta(copSid);
+        const fallbackSize = Number.isFinite(fallbackStat?.size) ? fallbackStat.size : st.size;
+        const nextSize = Number.isFinite(meta?.size) ? meta.size : fallbackSize;
+        watchedOffset = Number.isFinite(meta?.parsedOffset) ? meta.parsedOffset : nextSize;
+        watchedLastStatSize = nextSize;
+        watchedIno = (Number.isFinite(meta?.ino) && meta.ino)
+          ? meta.ino
+          : ((Number.isFinite(fallbackStat?.ino) && fallbackStat.ino) ? fallbackStat.ino : st.ino);
+        watchedMtimeMs = Number.isFinite(meta?.mtimeMs)
+          ? meta.mtimeMs
+          : (Number.isFinite(fallbackStat?.mtimeMs) ? fallbackStat.mtimeMs : st.mtimeMs);
+      };
+
       const truncatedOrReplaced = (watchedIno && st.ino !== watchedIno) || st.size < watchedOffset;
       if (truncatedOrReplaced) {
         const history = await historyStore.readHistory(copSid, { limit: 60 });
         if (token !== watchedSessionToken || bridge.stopped) return;
-        watchedSeenIds = new Set(history.map((m) => m.messageId));
-        watchedLastMessageId = history.length > 0 ? history[history.length - 1].messageId : '';
-        watchedParserState = createHistoryParserState();
-        watchedOffset = st.size;
-        watchedLastStatSize = st.size;
-        watchedIno = st.ino;
-        watchedMtimeMs = st.mtimeMs;
+        syncWatchedStateFromScan(history, st);
         return;
       }
 
@@ -254,31 +266,29 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
           limit: 60,
           parserState: watchedParserState,
         });
-        if (token !== watchedSessionToken || bridge.stopped) return;
+        if (token !== watchedSessionToken || bridge.stopped || delta.failed) return;
+        const deltaSize = Number.isFinite(delta.size) ? delta.size : st.size;
+        const deltaIno = (Number.isFinite(delta.ino) && delta.ino) ? delta.ino : st.ino;
+        const deltaMtime = Number.isFinite(delta.mtimeMs) ? delta.mtimeMs : st.mtimeMs;
         if (isWatchedSessionBusy(hubSid)) {
-          watchedOffset = delta.size || st.size;
-          watchedLastStatSize = delta.size || st.size;
-          watchedIno = delta.ino || st.ino;
-          watchedMtimeMs = delta.mtimeMs || st.mtimeMs;
+          watchedOffset = deltaSize;
+          watchedLastStatSize = deltaSize;
+          watchedIno = deltaIno;
+          watchedMtimeMs = deltaMtime;
           watchedParserState = createHistoryParserState();
           return;
         }
         if (delta.resetRequired) {
           const history = await historyStore.readHistory(copSid, { limit: 60 });
           if (token !== watchedSessionToken || bridge.stopped) return;
-          watchedParserState = createHistoryParserState();
-          if (!isWatchedSessionBusy(hubSid)) {
-            for (const msg of history) {
-              if (watchedSeenIds.has(msg.messageId) || msg.messageId === watchedLastMessageId) continue;
-              watchedSeenIds.add(msg.messageId);
-              watchedLastMessageId = msg.messageId;
-              bridge.publishToSession(hubSid, 'session.message', '', { message: msg });
-            }
+          syncWatchedStateFromScan(history, { size: deltaSize, ino: deltaIno, mtimeMs: deltaMtime });
+          // On >maxDeltaBytes overflow while idle, reconcile via a single session.history frame
+          // instead of emitting individual session.message frames (which would retroactively dump
+          // pre-bind or externally-drained history). On truncation, silently reseed without dumping.
+          if (delta.overflow && !delta.truncated && !isWatchedSessionBusy(hubSid) && history.length > 0) {
+            const historyRevision = createHash('sha256').update(JSON.stringify([copSid, history])).digest('hex');
+            bridge.publishToSession(hubSid, 'session.history', '', { dshSessionId: copSid, messages: history, historyRevision });
           }
-          watchedOffset = delta.size || st.size;
-          watchedLastStatSize = delta.size || st.size;
-          watchedIno = delta.ino || st.ino;
-          watchedMtimeMs = delta.mtimeMs || st.mtimeMs;
           return;
         }
         for (const msg of delta.messages) {
@@ -290,10 +300,12 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
         if (watchedSeenIds.size > 400) {
           watchedSeenIds = new Set(Array.from(watchedSeenIds).slice(-200));
         }
+        const readEnd = Number.isFinite(delta.readEndOffset) ? delta.readEndOffset : delta.nextOffset;
+        const caughtUp = readEnd >= deltaSize;
         watchedOffset = delta.nextOffset;
-        watchedLastStatSize = delta.size || st.size;
-        watchedIno = delta.ino || st.ino;
-        watchedMtimeMs = delta.mtimeMs || st.mtimeMs;
+        watchedLastStatSize = caughtUp ? deltaSize : readEnd;
+        watchedIno = deltaIno;
+        watchedMtimeMs = caughtUp ? deltaMtime : 0;
       }
     } finally {
       if (token === watchedSessionToken) watchInFlight = false;
@@ -461,10 +473,13 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
   const origStop = bridge.stop.bind(bridge);
   bridge.stop = () => {
     stopWatcher();
-    if (ownsHistoryStore) historyStore.dispose();
+    const disposePromise = ownsHistoryStore
+      ? Promise.resolve(historyStore.dispose()).catch(() => {})
+      : Promise.resolve();
     origStop();
-    return Promise.resolve(runner.stop?.() ?? runner.disposeMcpSessions?.())
+    const runnerPromise = Promise.resolve(runner.stop?.() ?? runner.disposeMcpSessions?.())
       .catch(() => logger.warn('[copilot-worker] Failed to stop runner resources.'));
+    return Promise.all([disposePromise, runnerPromise]).then(() => undefined);
   };
 
   const origStartDraining = typeof bridge.startDraining === 'function' ? bridge.startDraining.bind(bridge) : null;
