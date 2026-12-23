@@ -1358,8 +1358,8 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
         const row = page.locator('[data-message-id="m_direct_a1"] .msg-actions');
         const labels = (actions, visible = '') => actions.locator(`button${visible} .msg-action-label`).allTextContents();
         const primary = ['复制', '引用'];
-        const secondary = ['转交 Chief', '跨会话引用', '转为派单', '复制本轮'];
-        const menuLabels = ['转交 Chief', '跨会话引用', '转为派单', '复制本轮对话'];
+        const secondary = ['转交 Chief', '跨会话引用', '复制本轮'];
+        const menuLabels = ['转交 Chief', '跨会话引用', '复制本轮对话'];
         assert.deepEqual(await labels(row), [...primary, ...secondary]);
         const userActions = page.locator('[data-message-id="m_direct_footer_prompt"] .msg-actions');
         assert.deepEqual((await labels(userActions)).slice(0, 2), primary);
