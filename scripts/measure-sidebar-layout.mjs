@@ -246,7 +246,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       await evaluate(cloudAgentUiJs);
       await evaluate(hostSwitcherJs);
       await evaluate(appJs.replaceAll(boot, `window.layoutFixture = {
-      state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner,
+      state, renderSessions, renderHosts, hostTooltip, hostActivityLabel, findActiveSessionLocation, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner, renderPendingAttachments,
       refreshSessionsStatus, deleteWebSession, currentFavorites, toggleSidebar,
       renderMessages, buildSuperMasterOrders, handleHubEvent, upsertSessionStream, stageCompletedReply,
       loadMessages, loadEarlierMessages, boundMessageWindow, refreshSessionsStatus, loadSessions,
@@ -472,7 +472,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
       await evaluate(`layoutFixture.toggleSidebar(false)`);
       for (const mode of ['idle', 'streaming', 'readonly', 'approval']) {
         const chatState = await evaluate(`(() => {
-          const { state, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner } = layoutFixture;
+          const { state, syncComposerActionButtons, renderApproval, renderReadonlyWatchBanner, renderPendingAttachments } = layoutFixture;
           const mode = ${JSON.stringify(mode)};
           state.activeSessionId = mode === 'readonly' ? 'host-1-linked' : 'host-0-web';
           state.streamingTurnId = mode === 'streaming' ? 'fixture-turn' : null;
@@ -491,16 +491,20 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
             a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1));
           const textarea = document.getElementById('prompt-input').getBoundingClientRect();
           const toolbar = document.querySelector('.composer-toolbar').getBoundingClientRect();
+          const messagesEl = document.getElementById('messages'), prevPending = state.pendingAttachments;
+          let pendingChipFits = true;
+          if (mode === 'idle') {
+            state.pendingAttachments = [{ filename: 'Screenshot_2026-12-23-09-06-01-333_com.ss.android.ugc.aweme.lite-edit.jpg', uploading: false }]; renderPendingAttachments();
+            const box = document.getElementById('pending-attachments').getBoundingClientRect(), chip = document.querySelector('#pending-attachments .pending-chip'), r = chip?.getBoundingClientRect(), rm = chip?.querySelector('.btn-ghost')?.getBoundingClientRect();
+            pendingChipFits = Boolean(r && rm && box.width > 0 && r.width <= box.width + 1 && r.height <= 36 && rm.right <= r.right + 1);
+            state.pendingAttachments = prevPending; renderPendingAttachments();
+          }
           return {
-            mode, overlap,
-            overflow: document.documentElement.scrollWidth > innerWidth
-              || [...document.querySelectorAll('.topbar, .composer-toolbar, .readonly-watch-banner, .approval-banner')].some((el) => el.scrollWidth > el.clientWidth + 1),
-            textareaAbove: !textarea.width || textarea.bottom <= toolbar.top + 1,
-            textareaFont: getComputedStyle(document.getElementById('prompt-input')).fontSize,
-            steerVisible: visible(document.getElementById('steer-btn')),
-            stopVisible: visible(document.getElementById('stop-btn')),
-            watchVisible: visible(document.getElementById('readonly-watch-banner')),
-            approvalVisible: visible(document.getElementById('approval-banner')),
+            mode, overlap, overflow: document.documentElement.scrollWidth > innerWidth || messagesEl.scrollWidth > messagesEl.clientWidth + 1 || [...document.querySelectorAll('.topbar, .composer-toolbar, .readonly-watch-banner, .approval-banner')].some((el) => el.scrollWidth > el.clientWidth + 1),
+            messagesOverflowX: getComputedStyle(messagesEl).overflowX, messagesTouchAction: getComputedStyle(messagesEl).touchAction, pendingChipFits,
+            textareaAbove: !textarea.width || textarea.bottom <= toolbar.top + 1, textareaFont: getComputedStyle(document.getElementById('prompt-input')).fontSize,
+            steerVisible: visible(document.getElementById('steer-btn')), stopVisible: visible(document.getElementById('stop-btn')),
+            watchVisible: visible(document.getElementById('readonly-watch-banner')), approvalVisible: visible(document.getElementById('approval-banner')),
           };
         })()`);
         metrics.chatStates.push(chatState);
