@@ -193,7 +193,7 @@ export class WebAgentHubBridge {
     relayOnly = false,
     capabilities = null,
     fetchFile = null,
-    version = '0.2.127',
+    version = '0.2.128',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -225,9 +225,9 @@ export class WebAgentHubBridge {
     WebSocketImpl = globalThis.WebSocket,
     logger = console,
     deltaIntervalMs = 120,
-    heartbeatIntervalMs = 30000,
+    heartbeatIntervalMs = 20000,
     heartbeatCollectTimeoutMs = 8000,
-    heartbeatRetryDelayMs = 5000,
+    heartbeatRetryDelayMs = 3000,
     workspaceTreeCacheTtlMs = 15000,
     workspaceTreeRefreshIntervalMs = undefined,
     workspaceTreeInitialWaitMs = 1500,
@@ -373,7 +373,7 @@ export class WebAgentHubBridge {
     this._pullPendingAgain = false;
     this._seenTurnIds = new Map(); // turnId -> seenAtMs (idempotent deduplication across WS + Outbox pull)
     this._prestartQueuePressure = new Map();
-    this._lastWorkspaceTree = null;
+    this._lastWorkspaceTree = null; this._lastHeartbeatModels = [];
     this._mcpServerCache = new Map(); // serverId -> { serverId, displayName, status, authenticated, checkedAt, error }
     this._lastHeartbeatOkAt = 0;
     this._lastHeartbeatError = '';

@@ -75,7 +75,7 @@ export const transportMethods = {
     if (this.stopped || this.draining || this._heartbeatRetryTimer || !(this.heartbeatRetryDelayMs > 0)) return;
     this._heartbeatRetryTimer = setTimeout(() => {
       this._heartbeatRetryTimer = null;
-      if (!this.stopped && !this.draining) this.sendHeartbeat().catch(() => {});
+      if (!this.stopped && !this.draining) this.sendHeartbeat({ keepalive: true }).catch(() => {});
     }, this.heartbeatRetryDelayMs);
     this._heartbeatRetryTimer.unref?.();
   },
@@ -86,47 +86,30 @@ export const transportMethods = {
     this._stopWorkspaceTreeRefreshTimer();
   },
 
-  async sendHeartbeat() {
+  async sendHeartbeat({ keepalive = false } = {}) {
     this._notifyActiveSessions();
     if (!this.hubUrl || !this.hostToken || this._heartbeatInFlight) return;
     this._heartbeatInFlight = true;
     const TIMEOUT = Symbol('heartbeat-collect-timeout');
     try {
       const { gitAuthEvidence } = this._readToolchainReadiness(this.githubAuth.getCached());
-      const [modelsResult, treeResult, mcpResult, scheduledResult, controlPlaneResult] = await Promise.all([
-        this.getModels
-          ? this._withTimeout(
-            Promise.resolve().then(() => this.getModels()).catch(() => []),
-            this.heartbeatCollectTimeoutMs,
-            [],
-          )
-          : [],
-        this._readWorkspaceTreeForHeartbeat(TIMEOUT),
-        this.getMcpServers
-          ? this._withTimeout(
-            Promise.resolve().then(() => this.getMcpServers()).catch(() => null),
-            Math.min(this.heartbeatCollectTimeoutMs, 4000),
-            null,
-          )
-          : null,
-        this.getScheduledTasks
-          ? this._withTimeout(
-            Promise.resolve().then(() => this.getScheduledTasks()).catch(() => null),
-            Math.min(this.heartbeatCollectTimeoutMs, 4000),
-            null,
-          )
-          : null,
-        this.getControlPlaneInfo
-          ? this._withTimeout(
-            Promise.resolve().then(() => this.getControlPlaneInfo()).catch((err) => {
-              this.logger.warn('[web-agent-hub] control-plane telemetry failed:', err && err.message ? err.message : err);
-              return null;
-            }),
-            Math.min(this.heartbeatCollectTimeoutMs, 4000),
-            TIMEOUT,
-          )
-          : null,
-      ]);
+      const collect = (fn, ms, fb) => (fn ? this._withTimeout(Promise.resolve().then(() => fn()).catch(() => fb), ms, fb) : fb);
+      const [modelsResult, treeResult, mcpResult, scheduledResult, controlPlaneResult] = keepalive
+        ? [this._lastHeartbeatModels || [], null, null, null, null]
+        : await Promise.all([
+          collect(this.getModels, this.heartbeatCollectTimeoutMs, []),
+          this._readWorkspaceTreeForHeartbeat(TIMEOUT),
+          collect(this.getMcpServers, Math.min(this.heartbeatCollectTimeoutMs, 4000), null),
+          collect(this.getScheduledTasks, Math.min(this.heartbeatCollectTimeoutMs, 4000), null),
+          this.getControlPlaneInfo
+            ? this._withTimeout(Promise.resolve().then(() => this.getControlPlaneInfo()).catch((err) => {
+              this.logger.warn('[web-agent-hub] control-plane telemetry failed:', err?.message || err); return null;
+            }), Math.min(this.heartbeatCollectTimeoutMs, 4000), TIMEOUT)
+            : null,
+        ]);
+      if (!keepalive && ((Array.isArray(modelsResult) && modelsResult.length > 0) || (Array.isArray(modelsResult?.models) && modelsResult.models.length > 0))) {
+        this._lastHeartbeatModels = modelsResult;
+      }
 
       let controlPlane;
       if (controlPlaneResult === TIMEOUT) {
@@ -167,7 +150,7 @@ export const transportMethods = {
       const githubAuth = this.githubAuth.getCached();
       const { readiness, gitAuthEvidence: currentGitAuthEvidence } = this._readToolchainReadiness(githubAuth);
       let ghActiveProfiles;
-      if (this.getToolchains) {
+      if (!keepalive && this.getToolchains) {
         if (readiness || githubAuth.cliAvailable) {
           const { ghPrOwners, ghActiveProfiles: profiles, githubCheckedAt, probes: cachedProbes, ...toolchains } = readiness || {};
           let probes = cachedProbes;
@@ -219,7 +202,7 @@ export const transportMethods = {
           });
         }
       }
-      const mcpServers = Array.from(this._mcpServerCache.values());
+      const mcpServers = keepalive ? [] : Array.from(this._mcpServerCache.values());
 
       const activeTurnsCount = this._occupiedTurnSlots;
       const drainingSessionIds = Array.from(this.externalDrainingSessions);
@@ -315,7 +298,9 @@ export const transportMethods = {
         ...(controlPlane ? { controlPlane } : {}),
       };
 
-      if (treeResult === TIMEOUT) {
+      if (keepalive) {
+        // Lightweight keepalive omits workspaceTree so the hub preserves its stored snapshot.
+      } else if (treeResult === TIMEOUT) {
         const waitMs = Math.min(this.heartbeatCollectTimeoutMs, this.workspaceTreeInitialWaitMs);
         this.logger.warn(
           `[web-agent-hub] getWorkspaceTree timed out after ${waitMs}ms; sending keepalive heartbeat`,
@@ -668,6 +653,9 @@ export const transportMethods = {
         });
         if (!this.draining) {
           this.pullPendingTurns().catch(() => {});
+          if (!this._lastHeartbeatOkAt || Date.now() - this._lastHeartbeatOkAt >= 5000) {
+            this.sendHeartbeat({ keepalive: true }).catch(() => {});
+          }
         }
         if (this._wsStableTimer) clearTimeout(this._wsStableTimer);
         this._wsStableTimer = setTimeout(() => {
