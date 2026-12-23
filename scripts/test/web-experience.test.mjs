@@ -996,6 +996,7 @@ test('Copilot Fleet composer toggle defaults OFF per session, disables in readon
   const mkEl = () => {
     const attrs = new Map();
     const classes = new Set();
+    const listeners = new Map();
     return {
       disabled: false,
       dataset: {},
@@ -1003,6 +1004,8 @@ test('Copilot Fleet composer toggle defaults OFF per session, disables in readon
         toggle: (c, f) => (f ? classes.add(c) : classes.delete(c)),
         contains: (c) => classes.has(c),
       },
+      addEventListener: (ev, fn) => listeners.set(ev, fn),
+      click: () => listeners.get('click')?.({ stopPropagation() {} }),
       setAttribute: (k, v) => attrs.set(k, String(v)),
       getAttribute: (k) => attrs.get(k),
       removeAttribute: (k) => attrs.delete(k),
@@ -1011,13 +1014,21 @@ test('Copilot Fleet composer toggle defaults OFF per session, disables in readon
   const group = mkEl();
   const toggle = mkEl();
   const button = mkEl();
-  const fleet = createCopilotFleetSection({ group, toggle, button });
+  const chip = mkEl();
   const s1 = { sessionId: 's1' };
   const s2 = { sessionId: 's2' };
+  let current = s1;
+  let changeCount = 0;
+  const fleet = createCopilotFleetSection({
+    group, toggle, button, chip,
+    getActiveSession: () => current,
+    onChange: () => { changeCount += 1; },
+  });
 
   assert.equal(fleet.isEnabled(s1), false);
   assert.equal(fleet.render(s1, { available: true, executionMode: 'autopilot' }), false);
   assert.equal(group.classList.contains('hidden'), false);
+  assert.equal(chip.classList.contains('hidden'), true);
   assert.equal(toggle.getAttribute('aria-checked'), 'false');
   assert.equal(toggle.getAttribute('aria-disabled'), 'false');
   assert.equal(button.dataset.fleet, undefined);
@@ -1028,20 +1039,40 @@ test('Copilot Fleet composer toggle defaults OFF per session, disables in readon
   assert.equal(fleet.render(s1, { available: true, executionMode: 'autopilot' }), true);
   assert.equal(toggle.getAttribute('aria-checked'), 'true');
   assert.equal(button.dataset.fleet, 'on');
+  assert.equal(chip.classList.contains('hidden'), false);
   assert.equal(fleet.shouldUseFleet(s1, { available: true, executionMode: 'autopilot', prompt: 'normal' }), true);
   assert.equal(fleet.isEnabled(s2), false);
 
   assert.equal(fleet.render(s1, { available: true, executionMode: 'readonly' }), false);
   assert.equal(toggle.getAttribute('aria-disabled'), 'true');
   assert.equal(button.dataset.fleet, undefined);
+  assert.equal(chip.classList.contains('hidden'), true);
   assert.equal(fleet.shouldUseFleet(s1, { available: true, executionMode: 'readonly', prompt: '/fleet do both' }), false);
 
   assert.equal(fleet.render(s1, { available: false, executionMode: 'autopilot' }), false);
   assert.equal(group.classList.contains('hidden'), true);
   assert.equal(button.dataset.fleet, undefined);
+  assert.equal(chip.classList.contains('hidden'), true);
   assert.equal(fleet.shouldUseFleet(s1, { available: false, executionMode: 'autopilot', prompt: '/fleet do both' }), false);
 
+  // Clicking the visible composer chip disables Fleet for the active session
+  assert.equal(fleet.render(s1, { available: true, executionMode: 'autopilot' }), true);
+  assert.equal(chip.classList.contains('hidden'), false);
+  chip.click();
+  assert.equal(fleet.isEnabled(s1), false);
+  assert.equal(changeCount, 1);
+  assert.equal(fleet.render(s1, { available: true, executionMode: 'autopilot' }), false);
+  assert.equal(chip.classList.contains('hidden'), true);
+
+  // HTML + CSS + app.js wiring
+  const indexHtml = fs.readFileSync(new URL('../../web/index.html', import.meta.url), 'utf8');
+  const cloudCss = fs.readFileSync(new URL('../../web/cloud-agent-ui.css', import.meta.url), 'utf8');
+  assert.match(indexHtml, /id="composer-fleet-chip"[^>]*class="composer-fleet-chip hidden"/);
+  assert.match(cloudCss, /\.composer-fleet-chip\s*\{/);
+  assert.match(app, /chip:\s*document\.getElementById\('composer-fleet-chip'\)/);
+
   // Draft toggle migrates to newly created session and clears __draft__
+  current = null;
   fleet.setEnabled(null, true);
   assert.equal(fleet.isEnabled(null), true);
   const sNew = { sessionId: 's-new' };
