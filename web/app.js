@@ -14040,7 +14040,7 @@
       retireTraceTurn(sessionId, turnId);
       if (preserveTrace) rememberCompletedTrace(sessionId, turnId, stream?.turnId === turnId ? stream : null, terminal);
     }
-    if (expectedTurnId && stream && stream.turnId !== expectedTurnId) return;
+    if (expectedTurnId && stream && stream.turnId !== expectedTurnId && !(stream.turnId === 'active' && stream.unsynced)) return;
     state.sessionStreams.delete(sessionId);
     persistExecutionTraceSnapshot(sessionId, null);
     if (sessionId === state.activeSessionId) {
@@ -14496,7 +14496,8 @@
         const room = isRoomSession(roomSession);
         const current = room ? state.roomStreams.get(incomingTurn) : state.sessionStreams.get(targetSid);
         const at = executionStepAt(env.ts);
-        if ((room && !incomingTurn) || (current && ((incomingTurn && current.turnId && incomingTurn !== current.turnId)
+        const isSyntheticPlaceholder = !room && current?.turnId === 'active' && Boolean(current.unsynced);
+        if ((room && !incomingTurn) || (current && !isSyntheticPlaceholder && ((incomingTurn && current.turnId && incomingTurn !== current.turnId)
           || (at !== null && at < (current.eventAt || current.startedAt || 0))))) return;
         const hadStream = Boolean(current);
         if (hadStream) {
@@ -15524,19 +15525,23 @@
     }
     if (data.session?.kind !== 'room' && !data.session?.isSuperMaster) {
       const curStream = state.sessionStreams?.get(sessionId);
+      const lastMsg = state.messages[state.messages.length - 1];
+      const awaitingReply = !lastMsg || !isTurnTerminalMessage(lastMsg);
       if (data.hostSessionActive) {
         if (curStream?.awaiting) {
           upsertSessionStream(sessionId, (s) => (s.awaiting ? { ...s, awaiting: false, unsynced: true } : s), curStream.turnId);
           updatedLiveSync = true;
-        } else if (!curStream && !clearedSingleStream) {
+        } else if (!curStream && !clearedSingleStream && awaitingReply) {
           upsertSessionStream(sessionId, () => ({
             turnId: 'active', hostId: data.session?.hostId || '', awaiting: false, unsynced: true,
             startedAt: Date.now(), text: '', tool: '', tools: [],
           }));
           updatedLiveSync = true;
         }
-        state.pendingReplyPollUntil = Math.max(state.pendingReplyPollUntil, Date.now() + 90 * 1000);
-        ensureActiveTurnReconcile();
+        if (updatedLiveSync || curStream) {
+          state.pendingReplyPollUntil = Math.max(state.pendingReplyPollUntil, Date.now() + 90 * 1000);
+          ensureActiveTurnReconcile();
+        }
         if (updatedLiveSync) renderStreamingControls();
       } else if (curStream?.turnId === 'active' && curStream.unsynced) {
         clearSessionStream(sessionId, { preserveTrace: true });

@@ -427,6 +427,7 @@ test('real loadMessages reconciles a Project Lead transition and ignores an olde
     renderStreamingControls() {},
     clearSessionStream() {},
     isRoomSessionBusyOnServer: () => false,
+    isTurnTerminalMessage: (m) => Boolean(m && (m.role === 'assistant' || m.role === 'system')),
     setSessionSyncing() {},
     renderMessages() { renderCount += 1; },
   });
@@ -879,6 +880,7 @@ test('real loadMessages reconciles hostSessionActive awaiting -> unsynced and ac
     upsertSessionStream(sid, updater) { streams.set(sid, updater(streams.get(sid) || {})); },
     clearSessionStream(sid) { cleared += 1; streams.delete(sid); },
     isRoomSessionBusyOnServer: () => false,
+    isTurnTerminalMessage: (m) => Boolean(m && (m.role === 'assistant' || m.role === 'system')),
     setSessionSyncing() {},
     renderMessages() {},
   });
@@ -889,7 +891,7 @@ test('real loadMessages reconciles hostSessionActive awaiting -> unsynced and ac
   assert.equal(streams.get('s1')?.unsynced, true);
   assert.equal(reconcileCalls, 1);
 
-  // 2. Creates 'active' unsynced placeholder when no local stream exists (e.g. Relay-Only reload)
+  // 2. Creates 'active' unsynced placeholder when no local stream exists and no terminal reply yet
   streams.delete('s1');
   await context.loadMessages('s1', { isPoll: true });
   assert.equal(streams.get('s1')?.turnId, 'active');
@@ -901,6 +903,38 @@ test('real loadMessages reconciles hostSessionActive awaiting -> unsynced and ac
   await context.loadMessages('s1', { isPoll: true });
   assert.equal(cleared, 1);
   assert.equal(streams.has('s1'), false);
+
+  // 4. Does NOT resurrect ghost 'active' placeholder after turn.done when hostSessionActive is still stale
+  payload = {
+    messages: [{ messageId: 'm_done', role: 'assistant', content: 'finished' }],
+    session: { sessionId: 's1', title: 'S1', hostId: 'h1', kind: 'single' },
+    hostSessionActive: true,
+  };
+  await context.loadMessages('s1', { isPoll: true });
+  assert.equal(streams.has('s1'), false, 'must not create ghost placeholder when last message is already terminal');
+  assert.equal(reconcileCalls, 2);
+});
+
+test('real clearSessionStream clears synthetic active unsynced placeholder despite expectedTurnId', () => {
+  const streams = new Map([
+    ['s_synth', { turnId: 'active', unsynced: true, text: '' }],
+    ['s_real', { turnId: 't_other', unsynced: false, text: 'hi' }],
+  ]);
+  const state = { activeSessionId: 's_synth', sessions: [], sessionStreams: streams };
+  const context = actualFunctions(['isDesktopMirrorTurn', 'clearSessionStream'], {
+    state,
+    retireTraceTurn() {},
+    rememberCompletedTrace() {},
+    persistExecutionTraceSnapshot() {},
+    applyActiveStreamSnapshot() {},
+    renderSessions() {},
+  });
+
+  context.clearSessionStream('s_synth', { expectedTurnId: 't_real_done' });
+  assert.equal(streams.has('s_synth'), false, 'synthetic active placeholder must clear on turn.done/turn.error');
+
+  context.clearSessionStream('s_real', { expectedTurnId: 't_real_done' });
+  assert.equal(streams.has('s_real'), true, 'real mismatched turnId must remain protected');
 });
 
 test('real connectRealtime re-syncs session via loadMessages when joinGroup ACK arrives after ready timeout', async () => {
