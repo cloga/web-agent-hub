@@ -4055,7 +4055,7 @@ body.is-resizing-sidebar {
   flex: 1;
   overflow-x: hidden;
   overflow-y: auto;
-  touch-action: pan-y;
+  touch-action: pan-y pinch-zoom;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
   padding: 24px 44px 28px 20px;
@@ -4409,7 +4409,7 @@ body.is-resizing-sidebar {
   margin: 0;
   padding: 4px 14px 12px;
   overflow-x: auto;
-  touch-action: pan-x pan-y;
+  touch-action: pan-x pan-y pinch-zoom;
   -webkit-overflow-scrolling: touch;
   color: var(--code-fg);
   font-family: var(--font-mono);
@@ -4471,7 +4471,7 @@ body.is-resizing-sidebar {
   margin: 12px 0;
   max-width: 100%;
   overflow-x: auto;
-  touch-action: pan-x pan-y;
+  touch-action: pan-x pan-y pinch-zoom;
   -webkit-overflow-scrolling: touch;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
