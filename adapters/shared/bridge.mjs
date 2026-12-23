@@ -194,7 +194,7 @@ export class WebAgentHubBridge {
     relayOnly = false,
     capabilities = null,
     fetchFile = null,
-    version = '0.2.132',
+    version = '0.2.133',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -374,7 +374,7 @@ export class WebAgentHubBridge {
     this._pullPendingAgain = false;
     this._seenTurnIds = new Map(); // turnId -> seenAtMs (idempotent deduplication across WS + Outbox pull)
     this._prestartQueuePressure = new Map();
-    this._lastWorkspaceTree = null; this._lastHeartbeatModels = [];
+    this._lastWorkspaceTree = null; this._lastHeartbeatModels = []; this._syncHistoryInFlight = new Map();
     this._mcpServerCache = new Map(); // serverId -> { serverId, displayName, status, authenticated, checkedAt, error }
     this._lastHeartbeatOkAt = 0;
     this._lastHeartbeatError = '';
@@ -1316,7 +1316,7 @@ export class WebAgentHubBridge {
   stop() {
     this.stopped = true;
     this.hostTelemetry.stop();
-    this._prestartQueuePressure.clear();
+    this._prestartQueuePressure.clear(); this._syncHistoryInFlight.clear();
     this.azureAuth.dispose();
     this.githubAuth.dispose();
     clearImmediate(this._githubHeartbeatImmediate);

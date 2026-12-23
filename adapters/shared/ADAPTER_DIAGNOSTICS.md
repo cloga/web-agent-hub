@@ -472,3 +472,33 @@ profile allowlist. A merged commit is not proof that a live host has upgraded.
   into the parent turn. Both adapters share the Web UI running-tool silence
   duration (`静默 <duration>` after 60s without progress events) and interleaved
   prompt context (`正在回应：…`) as the uniform fallback.
+
+## Bounded history sync & heartbeat event-loop isolation (#735)
+
+Copilot worker 0.2.145 and DSH plugin 0.2.133 decouple session history replay
+and workspace inspection from the heartbeat event loop:
+
+- **Copilot CLI / SDK (`adapters/copilot-worker/src/historyReader.mjs`, `historyParser.mjs`)**:
+  Removes the unbounded full-file `stat.size` fallback. Tail scans read backwards
+  in non-overlapping 512 KiB chunks up to a hard 32 MiB / 4 s budget, pre-filter
+  lines by top-level `"type"` at Buffer level before UTF-8 decoding/`JSON.parse`,
+  drop oversized single lines safely, and preserve partial results when the scan
+  budget is reached. Runtime reads execute inside a lazy `unref()`'d
+  `node:worker_threads` worker (spawned with `execArgv: []`, idle auto-termination,
+  per-request timeout/recycle, and explicit `dispose()` on shutdown) backed by an
+  `(ino, size, mtimeMs)` LRU cache with append-only byte-delta updates and
+  single-flight dedup. The 1.5 s watcher tracks forward byte offsets: zero disk
+  reads while busy/draining or unchanged, and incremental `[offset, size]` reads
+  up to the last complete `\n` when idle. Both `historyParser.mjs` and
+  `historyReader.mjs` are registered in `adapters/copilot-worker/src/releaseBundle.mjs`.
+- **Shared bridge & dual-adapter parity (`adapters/shared/bridge/transport.mjs`, `workspace.mjs`)**:
+  `WebAgentHubBridge._syncSession` honors `payload.liveOnly === true` for
+  non-relay sessions (replaying `turn.state` without invoking `readSessionHistory`)
+  and coalesces concurrent per-session history reads via single-flight promises
+  while evaluating each caller's `knownHistoryRevision` independently. Active
+  streaming Web polls send `syncMode=live` (cloud sessions only; `relayOnly`
+  sessions still run full relay sync). DSH inherits both mechanisms through the
+  shared bridge (`readDshSessionHistory` already bounds returned history and
+  closes Cordis readers in `finally`). Timed-out or rejected in-flight
+  `getWorkspaceTree` heartbeats defer without repeating 1500 ms stalls.
+

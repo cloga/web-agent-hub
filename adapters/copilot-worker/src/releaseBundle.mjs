@@ -3,7 +3,7 @@ import { encodeReleaseBundle, readBundleSource } from '../../shared/releaseBundl
 const PACKAGE = 'adapters/copilot-worker/package.json';
 const ENTRY = 'adapters/copilot-worker/src/index.mjs';
 const SUPERVISOR = 'adapters/copilot-worker/src/supervisor.mjs';
-const INCLUDE_FILES = [
+export const INCLUDE_FILES = [
   'api/src/lib/adoGit.cjs',
   'adapters/copilot-worker/package.json',
   'adapters/copilot-worker/src/index.mjs',
@@ -22,6 +22,8 @@ const INCLUDE_FILES = [
   'adapters/copilot-worker/src/sanitize.mjs',
   'adapters/copilot-worker/src/sdkLoader.mjs',
   'adapters/copilot-worker/src/copilotVersion.mjs',
+  'adapters/copilot-worker/src/historyParser.mjs',
+  'adapters/copilot-worker/src/historyReader.mjs',
   'adapters/copilot-worker/src/sessions.mjs',
   'adapters/copilot-worker/src/supervisor.mjs',
   'adapters/copilot-worker/src/releaseBundle.mjs',

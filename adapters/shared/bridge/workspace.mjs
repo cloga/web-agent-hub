@@ -101,7 +101,7 @@ export const workspaceMethods = {
       .then((list) => {
         const normalized = Array.isArray(list) ? list : [];
         if (this.getWorkspaceTree !== fn || (this._workspaceTreeInvalidationGen || 0) !== gen) {
-          return Array.isArray(this._lastWorkspaceTree) ? this._lastWorkspaceTree : [];
+          return null;
         }
         this._lastWorkspaceTree = normalized;
         this._lastWorkspaceTreeFn = fn;
@@ -112,10 +112,19 @@ export const workspaceMethods = {
         }
         return normalized;
       })
-      .catch(() => (Array.isArray(this._lastWorkspaceTree) ? this._lastWorkspaceTree : []));
+      .catch((err) => {
+        this.logger.warn('[web-agent-hub] getWorkspaceTree failed:', err?.message || err);
+        if (this.getWorkspaceTree === fn && (this._workspaceTreeInvalidationGen || 0) === gen
+          && Array.isArray(this._lastWorkspaceTree)) {
+          this._lastWorkspaceTreeFn = fn;
+          this._workspaceTreeDirty = false;
+          this._workspaceTreeSnapshotAt = 0;
+        }
+        return null;
+      });
   },
 
-  _readWorkspaceTreeForHeartbeat(timeoutSentinel) {
+  _readWorkspaceTreeForHeartbeat(timeoutSentinel, deferredSentinel = timeoutSentinel) {
     const fn = this.getWorkspaceTree;
     if (typeof fn !== 'function') return Promise.resolve([]);
     const hasSnapshot = Array.isArray(this._lastWorkspaceTree)
@@ -127,12 +136,20 @@ export const workspaceMethods = {
       }
       return Promise.resolve(this._lastWorkspaceTree);
     }
+    const gen = this._workspaceTreeInvalidationGen || 0;
+    const inFlight = this._workspaceTreeInFlight;
+    if (inFlight && inFlight.fn === fn && inFlight.gen === gen && inFlight.timedOut) {
+      return Promise.resolve(deferredSentinel);
+    }
     const waitMs = Math.min(this.heartbeatCollectTimeoutMs, this.workspaceTreeInitialWaitMs);
-    return this._withTimeout(
-      this._refreshWorkspaceTreeBackground({ forceFresh: true }),
-      waitMs,
-      timeoutSentinel,
-    );
+    const refresh = this._refreshWorkspaceTreeBackground({ forceFresh: true });
+    const activeEntry = this._workspaceTreeInFlight;
+    return this._withTimeout(refresh, waitMs, timeoutSentinel).then((result) => {
+      if (result === timeoutSentinel && activeEntry && activeEntry.fn === fn && activeEntry.gen === gen) {
+        activeEntry.timedOut = true;
+      }
+      return result;
+    });
   },
 
   _startWorkspaceTreeRefreshTimer() {

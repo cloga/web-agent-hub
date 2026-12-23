@@ -587,19 +587,23 @@ export const relayMethods = {
   },
 
   async _syncRelaySession(sessionId, payload) {
-    if (!sessionId) return false;
-    const isRelay = this._isRelaySession(sessionId, payload);
-    if (!isRelay) return false;
+    if (!sessionId || !this._isRelaySession(sessionId, payload)) return false;
     this._markRelaySession(sessionId);
-    const relayMessages = this._relayHistory?.get(sessionId) || [];
-    let messages = relayMessages;
-    const dshSessionId = this._relaySessionIds?.get(sessionId) || String(payload?.dshSessionId || '');
+    let dshSessionId = this._relaySessionIds?.get(sessionId) || String(payload?.dshSessionId || '');
+    let nativeHistory = null;
     if (this.workspaceMode === 'local' && typeof this.readSessionHistory === 'function') {
-      const nativeHistory = await Promise.resolve(this.readSessionHistory(dshSessionId, String(sessionId))).catch(() => null);
-      if (Array.isArray(nativeHistory) && nativeHistory.length > 0) {
-        messages = this._mergeRelayAndNativeHistory(nativeHistory, relayMessages);
-      }
+      const key = `${sessionId}\0${dshSessionId}`;
+      const req = this._syncHistoryInFlight?.get(key) || Promise.resolve()
+        .then(() => this.readSessionHistory(dshSessionId, String(sessionId)))
+        .finally(() => { if (this._syncHistoryInFlight?.get(key) === req) this._syncHistoryInFlight.delete(key); });
+      this._syncHistoryInFlight?.set(key, req);
+      nativeHistory = await req.catch(() => null);
+      if (this.stopped || (this.draining && !this._hasSessionWork(sessionId))) return true;
+      dshSessionId = this._relaySessionIds?.get(sessionId) || dshSessionId;
     }
+    const relayMessages = this._relayHistory?.get(sessionId) || [];
+    const messages = Array.isArray(nativeHistory) && nativeHistory.length > 0
+      ? this._mergeRelayAndNativeHistory(nativeHistory, relayMessages) : relayMessages;
     const historyRevision = createHash('sha256')
       .update(JSON.stringify([dshSessionId, messages, true]))
       .digest('hex');

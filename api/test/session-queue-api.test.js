@@ -338,6 +338,137 @@ test('message list forwards only a valid native history revision while leaving h
   }
 });
 
+test('message list syncMode=live dispatches liveOnly session.sync for cloud sessions but keeps full sync for relayOnly', async (t) => {
+  const { store, events } = await fixture(t);
+  await store.updateSession('s', { dshSessionId: 'local-session' });
+  const revision = 'b'.repeat(64);
+
+  const liveRes = await handleListMessages({
+    ...request(),
+    url: `http://localhost/messages?limit=60&syncMode=live&knownHistoryRevision=${revision}`,
+  });
+  assert.equal(liveRes.status, 200);
+  assert.equal(liveRes.jsonBody.syncRequested, false);
+  assert.equal(liveRes.jsonBody.liveSyncRequested, true);
+  assert.equal(events.at(-1)?.type, 'session.sync');
+  assert.deepEqual(events.at(-1)?.payload, {
+    dshSessionId: 'local-session',
+    liveOnly: true,
+  });
+
+  await store.updateSession('s', { relayOnly: true });
+  const relayRes = await handleListMessages({
+    ...request(),
+    url: `http://localhost/messages?limit=60&syncMode=live&knownHistoryRevision=${revision}`,
+  });
+  assert.equal(relayRes.status, 200);
+  assert.equal(relayRes.jsonBody.syncRequested, true);
+  assert.equal(relayRes.jsonBody.relayOnly, true);
+  assert.equal(events.at(-1)?.type, 'session.sync');
+  assert.deepEqual(events.at(-1)?.payload, {
+    dshSessionId: 'local-session',
+    relayOnly: true,
+    knownHistoryRevision: revision,
+  });
+});
+
+test('web/app.js active-turn timers send syncMode=live for streaming cloud sessions and preserve relayOnly/idle polls', async () => {
+  const vm = require('node:vm');
+  const appSource = fs.readFileSync(path.resolve(__dirname, '../../web/app.js'), 'utf8');
+  const extractFn = (name) => {
+    const start = appSource.search(new RegExp(`  (?:async )?function ${name}\\(`));
+    const rest = appSource.slice(start + 1);
+    const end = rest.search(/\n  }\r?\n/) + 4;
+    assert.ok(start >= 0 && end > 3, `expected ${name} in web/app.js`);
+    return appSource.slice(start, start + 1 + end);
+  };
+  const urls = [];
+  const revision = 'c'.repeat(64);
+  const intervals = [];
+  const state = {
+    member: { role: 'owner' },
+    activeSessionId: 's-cloud',
+    wsConnected: false,
+    streamingTurnId: 't-live',
+    pendingReplyPollUntil: 0,
+    loadMessagesSeq: 0,
+    activeTurnReconcileTimer: null,
+    fallbackPollTimer: null,
+    syncingSessionState: false,
+    loadingSession: false,
+    messages: [{ messageId: 'm1', role: 'user', content: 'hi' }],
+    messagePaging: { viewingOlder: false, hasMore: false, hasNewer: false, nativeHistoryRevision: revision },
+    sessions: [
+      { sessionId: 's-cloud', hostId: 'h1', relayOnly: false },
+      { sessionId: 's-relay', hostId: 'h1', relayOnly: true },
+    ],
+    sessionStreams: new Map(),
+    roomStreams: new Map(),
+    provisionalFinals: new Map(),
+    pendingStreamDeltas: new Map(),
+  };
+  const ctx = vm.createContext({
+    state,
+    document: { visibilityState: 'visible' },
+    Date,
+    encodeURIComponent,
+    setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+    getActiveSession: () => state.sessions.find((s) => s.sessionId === state.activeSessionId),
+    countLiveRoomStreams: () => 0,
+    isRoomSessionBusyOnServer: () => false,
+    refreshQueue: async () => {},
+    computeMessagesRenderSignature: () => 'sig',
+    getHostInfo: () => null,
+    getActiveCapabilities: (_host, session) => ({ relayOnly: Boolean(session?.relayOnly) }),
+    api: async (url) => {
+      urls.push(url);
+      // Throw sentinel after capturing the request URL to isolate URL-building behavior cleanly.
+      throw new Error('CAPTURED_URL');
+    },
+  });
+  vm.runInContext(
+    `${extractFn('loadMessages')}\n${extractFn('ensureActiveTurnReconcile')}\n${extractFn('startFallbackPolling')}\n`
+    + 'globalThis.testExports = { loadMessages, ensureActiveTurnReconcile, startFallbackPolling };',
+    ctx,
+  );
+  const { loadMessages, ensureActiveTurnReconcile, startFallbackPolling } = ctx.testExports;
+  const callLoad = async (sid, opts) => {
+    try { await loadMessages(sid, opts); } catch (err) { if (err.message !== 'CAPTURED_URL') throw err; }
+  };
+
+  // 1) Active-turn reconcile timer (12s) -> liveOnly=true -> syncMode=live on streaming cloud session.
+  ensureActiveTurnReconcile();
+  assert.equal(intervals[0].ms, 12000);
+  intervals[0].fn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(urls.at(-1), '/api/sessions/s-cloud/messages?limit=60&syncMode=live');
+
+  // 2) Fallback poll timer (2.5s) -> liveOnly=true -> syncMode=live when streaming, full knownHistoryRevision when idle.
+  startFallbackPolling();
+  assert.equal(intervals[1].ms, 2500);
+  intervals[1].fn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(urls.at(-1), '/api/sessions/s-cloud/messages?limit=60&syncMode=live');
+
+  state.streamingTurnId = null;
+  intervals[1].fn(); // pollTick=2 (even) while !wsConnected triggers idle refresh
+  await new Promise((r) => setImmediate(r));
+  assert.equal(urls.at(-1), `/api/sessions/s-cloud/messages?limit=60&knownHistoryRevision=${revision}`);
+
+  // 3) Streaming relayOnly session must never send syncMode=live.
+  state.activeSessionId = 's-relay';
+  state.streamingTurnId = 't-relay';
+  await callLoad('s-relay', { isPoll: true, liveOnly: true });
+  assert.equal(urls.at(-1), `/api/sessions/s-relay/messages?limit=60&knownHistoryRevision=${revision}`);
+
+  // 4) Direct non-liveOnly poll preserves legacy URL contract for existing browser fixtures.
+  state.activeSessionId = 's-cloud';
+  state.streamingTurnId = 't-live';
+  state.messagePaging.nativeHistoryRevision = '';
+  await callLoad('s-cloud', { isPoll: true });
+  assert.equal(urls.at(-1), '/api/sessions/s-cloud/messages?limit=60');
+});
+
 test('queue endpoints enforce authentication, session ACL, host rejection and malformed bodies', async (t) => {
   const { store } = await fixture(t);
   assert.equal((await handleSessionQueue(request({ member: '' }))).status, 401);

@@ -573,6 +573,140 @@ test('local workspace relayOnly bridge merges pre-restart native history with po
   assert.ok(msgs.every((m) => m.relayOnly === true));
 });
 
+test('local workspace relayOnly bridge re-reads live relay state after async readSessionHistory and honors stopped/draining guards', async (t) => {
+  let readCalls = 0;
+  let resolveRead;
+  let markReadStarted;
+  let readStarted = new Promise((resolve) => { markReadStarted = resolve; });
+  const nextReadGate = () => { readStarted = new Promise((resolve) => { markReadStarted = resolve; }); };
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test',
+    hostId: 'local-relay-async-host',
+    hostToken: 'fixture-token',
+    adapterType: 'copilot-cli',
+    relayOnly: true,
+    workspacesMap: { owner: process.cwd() },
+    getToolchains: null,
+    readSessionHistory: () => {
+      readCalls += 1;
+      const p = new Promise((resolve) => { resolveRead = resolve; });
+      markReadStarted();
+      return p;
+    },
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    runner: { async runTurn() { return { text: 'ok' }; } },
+  });
+  t.after(() => bridge.stop());
+  const events = capturePublished(bridge);
+
+  bridge._recordRelayMessage('sess-async-relay', {
+    messageId: 'm_t1_a',
+    turnId: 't1',
+    role: 'assistant',
+    content: 'First reply',
+    createdAt: '2026-12-23T08:00:00.000Z',
+  });
+
+  // Start two concurrent syncs to verify single-flight coalescing while worker read is in flight.
+  const sync1 = bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.sync',
+    sessionId: 'sess-async-relay',
+    hostId: 'local-relay-async-host',
+    payload: { dshSessionId: 'ext-1', relayOnly: true },
+  });
+  const sync2 = bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.sync',
+    sessionId: 'sess-async-relay',
+    hostId: 'local-relay-async-host',
+    payload: { dshSessionId: 'ext-1', relayOnly: true },
+  });
+  await readStarted;
+
+  // While async readSessionHistory is pending, turn t2 finishes and updates relay history + session id.
+  bridge._relaySessionIds.set('sess-async-relay', 'ext-2');
+  bridge._recordRelayMessage('sess-async-relay', {
+    messageId: 'm_t2_a',
+    turnId: 't2',
+    role: 'assistant',
+    content: 'Second reply from SDK',
+    effectiveModel: 'gpt-5',
+    createdAt: '2026-12-23T08:01:00.000Z',
+  });
+
+  resolveRead([
+    { messageId: 'ev-a1', role: 'assistant', content: 'First reply', createdAt: '2026-12-23T08:00:00.000Z' },
+    { messageId: 'ev-a2', role: 'assistant', content: 'Second reply from SDK', createdAt: '2026-12-23T08:01:00.000Z' },
+  ]);
+  await Promise.all([sync1, sync2]);
+
+  assert.equal(readCalls, 1, 'concurrent relay session.sync reads must coalesce via _syncHistoryInFlight');
+  const hist = events.find((e) => e.type === 'session.history' && e.sessionId === 'sess-async-relay');
+  assert.ok(hist);
+  assert.equal(hist.payload.dshSessionId, 'ext-2');
+  assert.equal(hist.payload.messages.length, 2);
+  assert.equal(hist.payload.messages[1].turnId, 't2');
+  assert.equal(hist.payload.messages[1].effectiveModel, 'gpt-5');
+
+  // Reverse timing: disk read returns empty while a new relay turn arrived mid-await -> never drop latest relay turn.
+  events.length = 0;
+  nextReadGate();
+  const syncEmpty = bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.sync',
+    sessionId: 'sess-async-relay',
+    hostId: 'local-relay-async-host',
+    payload: { dshSessionId: 'ext-2', relayOnly: true },
+  });
+  await readStarted;
+  bridge._recordRelayMessage('sess-async-relay', {
+    messageId: 'm_t3_a',
+    turnId: 't3',
+    role: 'assistant',
+    content: 'Not yet flushed reply',
+    createdAt: '2026-12-23T08:02:00.000Z',
+  });
+  resolveRead([]);
+  await syncEmpty;
+  const histEmpty = events.find((e) => e.type === 'session.history' && e.sessionId === 'sess-async-relay');
+  assert.ok(histEmpty);
+  assert.equal(histEmpty.payload.messages.at(-1).messageId, 'm_t3_a');
+
+  // Post-await draining and stopped guards suppress session.history and session.queue.updated.
+  bridge._getRelayQueueState('sess-async-relay', { create: true }).version = 1;
+  events.length = 0;
+  nextReadGate();
+  const syncDrain = bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.sync',
+    sessionId: 'sess-async-relay',
+    hostId: 'local-relay-async-host',
+    payload: { dshSessionId: 'ext-2', relayOnly: true },
+  });
+  await readStarted;
+  bridge.draining = true;
+  resolveRead([{ messageId: 'ev-a1', role: 'assistant', content: 'First reply' }]);
+  await syncDrain;
+  assert.equal(events.some((e) => e.type === 'session.history' || e.type === 'session.queue.updated'), false);
+
+  bridge.draining = false;
+  events.length = 0;
+  nextReadGate();
+  const syncStopped = bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.sync',
+    sessionId: 'sess-async-relay',
+    hostId: 'local-relay-async-host',
+    payload: { dshSessionId: 'ext-2', relayOnly: true },
+  });
+  await readStarted;
+  bridge.stopped = true;
+  resolveRead([{ messageId: 'ev-a1', role: 'assistant', content: 'First reply' }]);
+  await syncStopped;
+  assert.equal(events.some((e) => e.type === 'session.history' || e.type === 'session.queue.updated'), false);
+});
+
 test('relayOnly bridge supports host-side in-memory turn queue (enqueue, edit, lock, reorder, delete, auto-drain, sync) with zero cloud persistence', async (t) => {
   const httpCalls = [];
   const executedPrompts = [];
