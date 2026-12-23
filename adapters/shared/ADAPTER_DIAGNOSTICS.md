@@ -475,7 +475,7 @@ profile allowlist. A merged commit is not proof that a live host has upgraded.
 
 ## Bounded history sync & heartbeat event-loop isolation (#735)
 
-Copilot worker 0.2.143 and DSH plugin 0.2.131 decouple session history replay
+Copilot worker 0.2.144 and DSH plugin 0.2.132 decouple session history replay
 and workspace inspection from the heartbeat event loop:
 
 - **Copilot CLI / SDK (`adapters/copilot-worker/src/historyReader.mjs`, `historyParser.mjs`)**:
