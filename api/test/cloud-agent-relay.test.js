@@ -107,12 +107,12 @@ test('storeShared sanitizers validate custom adapterType, adapterLabel, grouped 
   assert.equal(sanitizeAdapterLabel('x'.repeat(80)).length, 48);
 
   const models = sanitizeHostModels([
-    { id: 'model-alpha', label: 'Model Alpha', group: 'Reasoning' },
+    { id: 'model-alpha', label: 'Model Alpha', group: 'Reasoning', subModes: ['research', 'research', ''] },
     { id: 'model-beta', label: 'Model Beta' },
     { id: '', label: 'Skip Me' },
   ]);
   assert.deepEqual(models, [
-    { id: 'model-alpha', label: 'Model Alpha', group: 'Reasoning' },
+    { id: 'model-alpha', label: 'Model Alpha', group: 'Reasoning', subModes: ['research'] },
     { id: 'model-beta', label: 'Model Beta' },
   ]);
 
@@ -121,8 +121,8 @@ test('storeShared sanitizers validate custom adapterType, adapterLabel, grouped 
     workspaceMode: 'cloud',
     relayOnly: true,
     subModes: [
-      { id: 'research', label: 'Deep Research', group: 'Analysis' },
-      { id: 'quick', label: 'Quick Answer' },
+      { id: 'research', label: 'Deep Research', group: 'Analysis', supportsModelSwitch: true },
+      { id: 'quick', label: 'Quick Answer', supportsModelSwitch: false },
       { id: '', label: 'Invalid' },
     ],
     supportsFileFetch: false,
@@ -140,8 +140,8 @@ test('storeShared sanitizers validate custom adapterType, adapterLabel, grouped 
   assert.equal(caps.workspaceMode, 'cloud');
   assert.equal(caps.relayOnly, true);
   assert.deepEqual(caps.subModes, [
-    { id: 'research', label: 'Deep Research', group: 'Analysis' },
-    { id: 'quick', label: 'Quick Answer' },
+    { id: 'research', label: 'Deep Research', group: 'Analysis', supportsModelSwitch: true },
+    { id: 'quick', label: 'Quick Answer', supportsModelSwitch: false },
   ]);
   assert.equal(caps.supportsFileFetch, false);
   assert.equal(caps.supportsCitations, true);

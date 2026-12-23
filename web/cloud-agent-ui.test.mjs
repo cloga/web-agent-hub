@@ -219,6 +219,76 @@ test('populateModelSelect renders grouped <optgroup> when model objects specify 
     doc,
   });
   assert.equal(flatRes.selectedModel, 'gpt-5');
+});
+
+test('populateSubModeSelect and populateModelSelect separate subModes from models and hide models when unsupported', () => {
+  const doc = createMockDocument();
+  const subModeSelect = doc.createElement('select');
+  const modelSelect = doc.createElement('select');
+  const host = {
+    hostId: 'multi-mode-1',
+    online: true,
+    capabilities: {
+      subModes: [
+        { id: 'chat', label: 'Chat', supportsModelSwitch: false },
+        { id: 'tasks', label: 'Tasks', supportsModelSwitch: true },
+        { id: 'code', label: 'Code', supportsModelSwitch: true },
+      ],
+    },
+    models: [
+      { id: 'model-a', label: 'Model A', subModes: ['tasks', 'code'] },
+      { id: 'model-b', label: 'Model B', subModes: ['code'] },
+    ],
+  };
+
+  // Mode without model switch hides model selector cleanly
+  const chatMode = ui.populateSubModeSelect(subModeSelect, { host, selected: 'chat', doc });
+  assert.equal(chatMode.selectedSubMode, 'chat');
+  assert.equal(subModeSelect.classList.contains('hidden'), false);
+  const chatModels = ui.populateModelSelect(modelSelect, {
+    host, selected: 'model-a', subMode: chatMode.selectedSubMode, subModes: chatMode.subModes, doc,
+  });
+  assert.equal(chatModels.selectedModel, '');
+  assert.equal(modelSelect.classList.contains('hidden'), true);
+
+  // Tasks mode shows only tasks-eligible models
+  const tasksMode = ui.populateSubModeSelect(subModeSelect, { host, selected: 'tasks', doc });
+  assert.equal(tasksMode.selectedSubMode, 'tasks');
+  const tasksModels = ui.populateModelSelect(modelSelect, {
+    host, selected: 'model-a', subMode: tasksMode.selectedSubMode, subModes: tasksMode.subModes, doc,
+  });
+  assert.equal(tasksModels.selectedModel, 'model-a');
+  assert.equal(modelSelect.classList.contains('hidden'), false);
+  assert.equal(tasksModels.validIds.has('model-a'), true);
+  assert.equal(tasksModels.validIds.has('model-b'), false);
+
+  // Code mode shows both models
+  const codeMode = ui.populateSubModeSelect(subModeSelect, { host, selected: 'code', doc });
+  const codeModels = ui.populateModelSelect(modelSelect, {
+    host, selected: 'model-b', subMode: codeMode.selectedSubMode, subModes: codeMode.subModes, doc,
+  });
+  assert.equal(codeModels.selectedModel, 'model-b');
+  assert.equal(codeModels.validIds.size, 2);
+
+  // Plain host without subModes hides subModeSelect
+  const plainSub = ui.populateSubModeSelect(subModeSelect, { host: { hostId: 'plain-1', online: true }, doc });
+  assert.equal(plainSub.selectedSubMode, '');
+  assert.equal(subModeSelect.classList.contains('hidden'), true);
+});
+
+test('populateModelSelect flat baseline check', () => {
+  const doc = createMockDocument();
+  const flatSelect = doc.createElement('select');
+  const flatRes = ui.populateModelSelect(flatSelect, {
+    host: { hostId: 'h-flat', online: true, models: ['gpt-5', 'claude-sonnet'] },
+    session: null,
+    editable: false,
+    pending: false,
+    pref: null,
+    selected: 'gpt-5',
+    doc,
+  });
+  assert.equal(flatRes.selectedModel, 'gpt-5');
   assert.equal(flatSelect.children.every((c) => c.tagName === 'OPTION'), true);
   assert.equal(flatSelect.children.length, 3);
 });

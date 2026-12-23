@@ -46,7 +46,13 @@
           const id = trimString(entry.id, 64);
           const label = trimString(entry.label || id, 64) || id;
           const group = trimString(entry.group, 48);
-          return group ? { id, label, group } : { id, label };
+          const hasModelSwitch = typeof entry.supportsModelSwitch === 'boolean';
+          return {
+            id,
+            label,
+            ...(group ? { group } : {}),
+            ...(hasModelSwitch ? { supportsModelSwitch: entry.supportsModelSwitch } : {}),
+          };
         })
       : [];
 
@@ -177,12 +183,17 @@
       let id = '';
       let label = '';
       let group = '';
+      let subModes = null;
       if (typeof entry === 'string') {
         id = trimString(entry, 160);
       } else if (entry && typeof entry === 'object') {
         id = trimString(entry.id || entry.name, 160);
         label = trimString(entry.label || entry.name, 160);
         group = trimString(entry.group, 80);
+        if (Array.isArray(entry.subModes)) {
+          const filtered = entry.subModes.map((m) => trimString(m, 64)).filter(Boolean);
+          if (filtered.length) subModes = Array.from(new Set(filtered));
+        }
       }
       if (!id || id === 'auto' || seen.has(id)) continue;
       seen.add(id);
@@ -193,9 +204,78 @@
           if (!label) label = id.slice(slash + 1);
         }
       }
-      out.push({ id, label: label || id, group });
+      out.push({
+        id,
+        label: label || id,
+        group,
+        ...(subModes ? { subModes } : {}),
+      });
     }
     return out;
+  }
+
+  function filterModelsForSubMode(rawModels, subModeId = '', subModes = []) {
+    const normalized = normalizeHostModels(rawModels);
+    const activeId = trimString(subModeId, 64);
+    if (!activeId) return normalized;
+    const modeList = Array.isArray(subModes) ? subModes : [];
+    const activeMode = modeList.find((m) => m && m.id === activeId);
+    if (activeMode && activeMode.supportsModelSwitch === false) return [];
+    return normalized.filter((item) => !Array.isArray(item.subModes) || item.subModes.includes(activeId));
+  }
+
+  function populateSubModeSelect(selectEl, {
+    host,
+    session,
+    selected = '',
+    doc = globalScope.document,
+  } = {}) {
+    if (!selectEl) return { selectedSubMode: '', activeSubMode: null, subModes: [] };
+    const caps = resolveHostCapabilities(host, session);
+    const subModes = caps.subModes;
+    selectEl.textContent = '';
+    if (!subModes.length) {
+      if (selectEl.classList) selectEl.classList.add('hidden');
+      return { selectedSubMode: '', activeSubMode: null, subModes: [] };
+    }
+
+    const hasGroups = subModes.some((m) => Boolean(m.group));
+    const flat = [];
+    const groups = [];
+    const groupMap = new Map();
+    for (const item of subModes) {
+      if (!hasGroups || !item.group) {
+        flat.push(item);
+        continue;
+      }
+      let bucket = groupMap.get(item.group);
+      if (!bucket) {
+        bucket = { label: item.group, items: [] };
+        groupMap.set(item.group, bucket);
+        groups.push(bucket);
+      }
+      bucket.items.push(item);
+    }
+
+    for (const item of flat) {
+      selectEl.appendChild(createOptionEl(doc, item.label, item.id));
+    }
+    for (const bucket of groups) {
+      const optgroup = doc.createElement('optgroup');
+      optgroup.label = bucket.label;
+      for (const item of bucket.items) {
+        optgroup.appendChild(createOptionEl(doc, item.label, item.id));
+      }
+      selectEl.appendChild(optgroup);
+    }
+
+    const requested = trimString(selected, 64);
+    const activeSubMode = subModes.find((m) => m.id === requested) || subModes[0];
+    const selectedSubMode = activeSubMode ? activeSubMode.id : '';
+    selectEl.value = selectedSubMode;
+    selectEl.disabled = Boolean(host && host.online === false);
+    if (selectEl.classList) selectEl.classList.remove('hidden');
+    return { selectedSubMode, activeSubMode, subModes };
   }
 
   function partitionHostModels(rawModels) {
@@ -236,15 +316,27 @@
     pending = false,
     pref = null,
     selected = '',
+    subMode = '',
+    subModes = null,
     doc = globalScope.document,
   } = {}) {
     if (!selectEl) return { selectedModel: '', validIds: new Set() };
     const online = Boolean(host && host.online !== false);
-    const partitioned = online ? partitionHostModels(host.models) : { normalized: [], flat: [], groups: [] };
+    const resolvedSubModes = Array.isArray(subModes)
+      ? subModes
+      : resolveHostCapabilities(host, session).subModes;
+    const activeSubMode = subMode ? resolvedSubModes.find((m) => m.id === subMode) : null;
+    const subModeBlocksModels = Boolean(activeSubMode && activeSubMode.supportsModelSwitch === false);
+    const scopedModels = subMode && resolvedSubModes.length
+      ? filterModelsForSubMode(host?.models, subMode, resolvedSubModes)
+      : host?.models;
+    const partitioned = (online && !subModeBlocksModels)
+      ? partitionHostModels(scopedModels)
+      : { normalized: [], flat: [], groups: [] };
     const validIds = new Set(partitioned.normalized.map((item) => item.id));
 
     selectEl.textContent = '';
-    const baseDisabled = Boolean(pending) || (!editable && !validIds.size);
+    const baseDisabled = Boolean(pending) || subModeBlocksModels || (!editable && !validIds.size);
     const capDisabled = Boolean(selectEl.dataset?.capabilityDisabled === '1');
     selectEl.disabled = capDisabled || baseDisabled;
     if (selectEl.dataset) selectEl.dataset.baseDisabled = baseDisabled ? '1' : '0';
@@ -264,20 +356,22 @@
 
     let status = pending ? '正在保存' : pref ? '已生效' : '';
     const offline = !host || host.online === false;
-    if (selected && !validIds.has(selected)) {
+    const effectiveSelected = subModeBlocksModels ? '' : selected;
+    if (effectiveSelected && !validIds.has(effectiveSelected)) {
       status = offline ? '宿主机离线' : '当前宿主未上报该模型';
-      selectEl.appendChild(createOptionEl(doc, `${offline ? '离线' : '不可用'} · ${selected}`, selected, {
+      selectEl.appendChild(createOptionEl(doc, `${offline ? '离线' : '不可用'} · ${effectiveSelected}`, effectiveSelected, {
         disabled: true,
         title: status,
       }));
     } else if (offline) {
       status = '宿主机离线';
-    } else if (!host.models?.length) {
+    } else if (!partitioned.normalized.length) {
       status = '模型列表不可用';
     }
-    const selectedModel = validIds.has(selected) ? selected : '';
-    selectEl.value = selected;
-    const baseHidden = !host && !session;
+    const selectedModel = validIds.has(effectiveSelected) ? effectiveSelected : '';
+    selectEl.value = effectiveSelected;
+    const hideForSubMode = Boolean(subMode && resolvedSubModes.length && (subModeBlocksModels || (!validIds.size && !effectiveSelected)));
+    const baseHidden = (!host && !session) || hideForSubMode;
     if (selectEl.dataset) {
       selectEl.dataset.preferenceStatus = status;
       selectEl.dataset.baseHidden = baseHidden ? '1' : '0';
@@ -784,7 +878,7 @@
   const exported = {
     ADAPTER_SLUG_RE, RELAY_ATTACH_TITLE, RELAY_BADGE_TITLE, sanitizeSafeHttpUrl,
     resolveHostCapabilities, formatAdapterLabel, createAdapterIconSvg,
-    normalizeHostModels, partitionHostModels, populateModelSelect,
+    normalizeHostModels, filterModelsForSubMode, partitionHostModels, populateSubModeSelect, populateModelSelect,
     renderCitationsList, renderExternalArtifacts, appendMessageRichMetadata,
     createRelaySessionStore, syncCapabilityControls,
     bindAdminAdapterControls, readAdminAdapterPayload, mountAdminEditAction,
