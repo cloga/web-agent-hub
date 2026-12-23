@@ -2374,6 +2374,80 @@ body.is-resizing-sidebar {
   display: none;
 }
 
+.sidebar-collapse-arrow-right {
+  display: none;
+}
+
+.sidebar-hover-rail {
+  display: none;
+}
+
+.sidebar-expand-btn {
+  display: none;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.sidebar-expand-btn:hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+@media (min-width: 769px) {
+  body:not(.embed-mode) .app-shell.sidebar-collapsed .sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: var(--sidebar-width);
+    transform: translateX(calc(-100% - 12px));
+    opacity: 0;
+    pointer-events: none;
+    transition: transform 0.18s ease, opacity 0.16s ease;
+    box-shadow: var(--shadow);
+    z-index: 30;
+  }
+
+  body:not(.embed-mode) .app-shell.sidebar-collapsed.sidebar-peeking .sidebar {
+    transform: translateX(0);
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  body:not(.embed-mode) .app-shell.sidebar-collapsed .sidebar-resizer {
+    display: none;
+  }
+
+  body:not(.embed-mode) .app-shell.sidebar-collapsed .sidebar-hover-rail {
+    display: block;
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: 14px;
+    z-index: 25;
+  }
+
+  body:not(.embed-mode) .app-shell.sidebar-collapsed .sidebar-expand-btn {
+    display: inline-flex;
+  }
+
+  body:not(.embed-mode) .app-shell.sidebar-collapsed .sidebar-collapse-arrow-left {
+    display: none;
+  }
+
+  body:not(.embed-mode) .app-shell.sidebar-collapsed .sidebar-collapse-arrow-right {
+    display: inline;
+  }
+}
+
 .sidebar-header-actions {
   display: flex;
   align-items: center;
@@ -7921,6 +7995,12 @@ button.queue-item-quote:hover {
     font-size: 20px;
   }
 
+  .sidebar-collapse-btn,
+  .sidebar-expand-btn,
+  .sidebar-hover-rail {
+    display: none;
+  }
+
   .session-list {
     padding: 8px 8px 12px 8px;
   }
@@ -12468,6 +12548,9 @@ body.embed-mode .sidebar-backdrop {
 }
 
 body.embed-mode .sidebar-resizer,
+body.embed-mode .sidebar-collapse-btn,
+body.embed-mode .sidebar-expand-btn,
+body.embed-mode .sidebar-hover-rail,
 body.embed-mode .super-master-section,
 body.embed-mode .game-room-nav-section,
 body.embed-mode .sidebar-footer-actions > :not(.sidebar-language-btn),

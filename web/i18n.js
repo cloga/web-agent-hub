@@ -13,6 +13,8 @@
     history: ['历史对话', 'Chat history'], settings: ['设置', 'Settings'], logout: ['退出登录', 'Sign out'],
     toolTelemetry: ['工具遥测', 'Tool telemetry'], installApp: ['安装应用', 'Install app'],
     switchLanguage: ['切换到英语', 'Switch to Chinese'], closeSidebar: ['关闭侧边栏', 'Close sidebar'],
+    collapseSidebar: ['收起侧边栏', 'Collapse sidebar'], expandSidebar: ['展开侧边栏', 'Expand sidebar'],
+    pinSidebar: ['固定展开侧边栏', 'Pin sidebar open'],
     toggleSidebar: ['切换侧边栏', 'Toggle sidebar'], resize: ['调整侧边栏宽度', 'Resize sidebar'],
     dragResize: ['拖动调整宽度（双击恢复默认）', 'Drag to resize; double-click to reset'],
     theme: ['主题', 'Theme'], business: ['商务', 'Business'], tech: ['极客', 'Tech'], playful: ['童趣', 'Playful'],
