@@ -229,9 +229,10 @@
     return FLEET_SLASH_RE.test(String(text || '').trim());
   }
 
-  function createCopilotFleetSection({ group, toggle, menu, button, getActiveSession, isAvailable, onChange } = {}) {
+  function createCopilotFleetSection({ group, toggle, menu, button, chip, getActiveSession, isAvailable, onChange } = {}) {
     const groupEl = group || menu?.querySelector?.('#composer-fleet-group') || null;
     const toggleEl = toggle || menu?.querySelector?.('#composer-fleet-toggle') || null;
+    const chipEl = chip || null;
     const enabledBySession = new Map();
 
     function keyFor(session) {
@@ -258,6 +259,14 @@
       });
     }
 
+    if (chipEl?.addEventListener && typeof getActiveSession === 'function') {
+      chipEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setEnabled(getActiveSession(), false);
+        onChange?.();
+      });
+    }
+
     function checkAvailable(session, explicit) {
       if (typeof explicit === 'boolean') return explicit;
       return typeof isAvailable === 'function' ? Boolean(isAvailable(session)) : false;
@@ -269,13 +278,15 @@
       groupEl.classList.toggle('hidden', !show);
       const on = show && isEnabled(session);
       const readonly = executionMode === 'readonly';
+      const active = on && !readonly;
       toggleEl.setAttribute('aria-checked', String(on));
       toggleEl.setAttribute('aria-disabled', String(readonly));
       if (button) {
-        if (on && !readonly) button.dataset.fleet = 'on';
+        if (active) button.dataset.fleet = 'on';
         else delete button.dataset.fleet;
       }
-      return on && !readonly;
+      chipEl?.classList?.toggle?.('hidden', !active);
+      return active;
     }
 
     function shouldUseFleet(session, { available, executionMode = 'autopilot', prompt = '' } = {}) {

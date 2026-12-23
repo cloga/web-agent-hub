@@ -11868,7 +11868,7 @@
 
   const { bindComposerMenu, closeComposerMenu, createCopilotQuotaSection, createCopilotFleetSection, createRelaySessionController } = window.HubComposerMenus;
   const fleetSection = createCopilotFleetSection({
-    menu: els.composerMoreMenu, button: els.composerMoreBtn, getActiveSession, onChange: () => renderCopilotQuota(),
+    menu: els.composerMoreMenu, button: els.composerMoreBtn, chip: document.getElementById('composer-fleet-chip'), getActiveSession, onChange: () => renderCopilotQuota(),
     isAvailable: (s) => !embedMode && !state.gameRoom?.active && (s ? !isRoomSession(s) && !s.archivedAt && !s.isSuperMaster && !isReadonlyWatchSession(s) && (getHostInfo(s.hostId)?.adapterType || s.agentType) === 'copilot-cli' : getHostInfo(state.selectedHostId)?.adapterType === 'copilot-cli'),
   });
   const relaySection = createRelaySessionController({
