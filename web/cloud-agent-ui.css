@@ -96,6 +96,35 @@
   background: transparent;
 }
 
+.composer-submode-select:not(.hidden) ~ .composer-model-select,
+.composer-submode-select:not(.hidden) ~ .composer-turn-actions {
+  margin-inline-start: 0;
+}
+
+.composer-submode-select {
+  flex: 0 1 auto;
+  margin-inline-start: auto;
+  font-family: var(--font-sans);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  max-width: min(10.5rem, 100%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.composer-submode-select:disabled {
+  opacity: 1;
+  cursor: default;
+}
+
+@media (max-width: 768px) {
+  .composer-submode-select {
+    flex: 0 1 6.5rem;
+    min-width: 44px;
+    max-width: min(10rem, 100%);
+  }
+}
+
 .msg-citations {
   margin-top: 8px;
   display: flex;

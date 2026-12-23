@@ -8,6 +8,7 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
   const favoritesJs = readFileSync(new URL('../web/favorites.js', import.meta.url), 'utf8');
   const lazyLoaderJs = readFileSync(new URL('../web/lazy-loader.js', import.meta.url), 'utf8');
   const codeHighlightJs = readFileSync(new URL('../web/code-highlight.js', import.meta.url), 'utf8');
+  const cloudAgentSelectorsJs = readFileSync(new URL('../web/cloud-agent-selectors.js', import.meta.url), 'utf8');
   const cloudAgentUiJs = readFileSync(new URL('../web/cloud-agent-ui.js', import.meta.url), 'utf8');
   const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
   const source = appJs.replaceAll(boot, `window.embedFixture = {
@@ -121,6 +122,7 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
       win.eval(${JSON.stringify(favoritesJs)});
       win.eval(${JSON.stringify(lazyLoaderJs)});
       win.eval(${JSON.stringify(codeHighlightJs)});
+      win.eval(${JSON.stringify(cloudAgentSelectorsJs)});
       win.eval(${JSON.stringify(cloudAgentUiJs)});
       win.eval(${JSON.stringify(source)});
       const f = win.embedFixture;

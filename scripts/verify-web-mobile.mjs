@@ -121,6 +121,7 @@ for (const [name, src] of [
   ['web/lazy-loader.js', fs.readFileSync(path.join(root, 'web', 'lazy-loader.js'), 'utf8')],
   ['web/code-highlight.js', fs.readFileSync(path.join(root, 'web', 'code-highlight.js'), 'utf8')],
   ['web/direct-history.js', fs.readFileSync(path.join(root, 'web', 'direct-history.js'), 'utf8')],
+  ['web/cloud-agent-selectors.js', fs.readFileSync(path.join(root, 'web', 'cloud-agent-selectors.js'), 'utf8')],
   ['web/cloud-agent-ui.js', fs.readFileSync(path.join(root, 'web', 'cloud-agent-ui.js'), 'utf8')],
   ['web/host-switcher.js', fs.readFileSync(path.join(root, 'web', 'host-switcher.js'), 'utf8')],
   ['web/pwa.js', fs.readFileSync(path.join(root, 'web', 'pwa.js'), 'utf8')],

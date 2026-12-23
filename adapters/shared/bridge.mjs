@@ -193,7 +193,7 @@ export class WebAgentHubBridge {
     relayOnly = false,
     capabilities = null,
     fetchFile = null,
-    version = '0.2.129',
+    version = '0.2.130',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -1022,18 +1022,11 @@ export class WebAgentHubBridge {
     const interactiveKeys = [];
     const backgroundKeys = [];
     for (const [queueKey, q] of this.sessionQueues.entries()) {
-      if (q?.[0]?.[TRUSTED_INTERACTIVE_START]) interactiveKeys.push(queueKey);
-      else backgroundKeys.push(queueKey);
+      (q?.[0]?.[TRUSTED_INTERACTIVE_START] ? interactiveKeys : backgroundKeys).push(queueKey);
     }
-    const maxWithOverflow = this.maxConcurrentTurns + this.maxInteractiveOverflowSlots;
-    for (const queueKey of interactiveKeys) {
-      if (this._occupiedTurnSlots >= maxWithOverflow) break;
-      this._drainSessionQueue(queueKey);
-    }
-    for (const queueKey of backgroundKeys) {
-      if (this._occupiedTurnSlots >= this.maxConcurrentTurns) break;
-      this._drainSessionQueue(queueKey);
-    }
+    const drain = (keys, limit) => { for (const k of keys) { if (this._occupiedTurnSlots >= limit) break; this._drainSessionQueue(k); } };
+    drain(interactiveKeys, this.maxConcurrentTurns + this.maxInteractiveOverflowSlots);
+    drain(backgroundKeys, this.maxConcurrentTurns);
     this._drainAllRelayQueues?.();
   }
 

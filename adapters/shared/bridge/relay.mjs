@@ -396,7 +396,11 @@ export const relayMethods = {
   },
 
   async _handleRelayQueueCommand(env, { fromHub = false } = {}) {
-    if (!fromHub || env.hostId !== this.hostId) return;
+    if (env.type === 'session.queue.command') {
+      if (!fromHub || env.hostId !== this.hostId) return;
+    } else {
+      return;
+    }
     const sid = String(env.sessionId || '').trim();
     const p = env.payload && typeof env.payload === 'object' ? env.payload : {};
     if (!sid || !this._isRelayOnlyTurn(p, sid)) return;

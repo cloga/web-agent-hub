@@ -456,12 +456,12 @@ test('Pure Relay Mode end-to-end server contract enforces zero cloud persistence
   assert.equal(queueSubmitRes.jsonBody.queued, true);
   assert.equal(queueSubmitRes.jsonBody.relayOnly, true);
   assert.equal(dispatchedFrames.length, 1);
-  assert.equal(dispatchedFrames[0].message.type, EVENT_TYPES.SESSION_QUEUE_COMMAND);
-  assert.equal(dispatchedFrames[0].message.payload.operation, 'POST');
-  assert.equal(dispatchedFrames[0].message.payload.prompt, 'Queue me');
-  assert.equal(dispatchedFrames[0].message.payload.subMode, 'tasks');
-  assert.equal(dispatchedFrames[0].message.payload.clientItemId, 'cid-q1');
-  assert.equal(dispatchedFrames[0].message.payload.relayOnly, true);
+  assert.equal(dispatchedFrames[0].body.type, 'session.queue.command');
+  assert.equal(dispatchedFrames[0].body.payload.operation, 'POST');
+  assert.equal(dispatchedFrames[0].body.payload.prompt, 'Queue me');
+  assert.equal(dispatchedFrames[0].body.payload.subMode, 'tasks');
+  assert.equal(dispatchedFrames[0].body.payload.clientItemId, 'cid-q1');
+  assert.equal(dispatchedFrames[0].body.payload.relayOnly, true);
 
   // Pure Relay queue route POST/PATCH/DELETE/STEER/GET all relay to host without persisting to cloud storage.
   dispatchedFrames.length = 0;
