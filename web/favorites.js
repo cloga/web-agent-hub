@@ -300,7 +300,7 @@
       }
     }
 
-    function renderSection(activeSession = null) {
+    function renderSection(activeSession = null, hasActive = false) {
       if (embedMode || !state.member) return null;
       const view = currentFavorites();
       const offline = navigator.onLine === false;
@@ -308,6 +308,7 @@
       const { section } = createSidebarSection({
         key: 'favorites', className: 'favorites-section', icon: createFavoriteIcon(), collapsed: view.collapsed,
         count: view.snapshot && !offline ? items.length : null, setCollapsed,
+        hasActive: Boolean(hasActive),
       });
       const notice = document.createElement('div');
       notice.className = 'favorite-notice';
@@ -418,13 +419,21 @@
       return section;
     }
 
-    function isFavoriteSelected(isMachineViewActive, activeSession) {
+    function matchesActiveFavorite(isMachineViewActive, activeSession, { ignoreCollapsed = false } = {}) {
       const view = currentFavorites();
-      const visible = !embedMode && !view.collapsed && navigator.onLine !== false ? view.snapshot?.items || [] : [];
+      const visible = !embedMode && (ignoreCollapsed || !view.collapsed) && navigator.onLine !== false ? view.snapshot?.items || [] : [];
       return Boolean(isMachineViewActive && activeSession && visible.some((item, index) =>
         (view.expanded || index < 8) && item.key === view.selectedKey && (item.sessionId
           ? item.sessionId === activeSession.sessionId
           : item.hostId === activeSession.hostId && item.dshSessionId && item.dshSessionId === activeSession.dshSessionId)));
+    }
+
+    function isFavoriteSelected(isMachineViewActive, activeSession) {
+      return matchesActiveFavorite(isMachineViewActive, activeSession, { ignoreCollapsed: false });
+    }
+
+    function hasActiveFavorite(isMachineViewActive, activeSession) {
+      return matchesActiveFavorite(isMachineViewActive, activeSession, { ignoreCollapsed: true });
     }
 
     function onSessionDeleted(sessionId) {
@@ -463,6 +472,7 @@
       renderSection,
       startNewSessionFromFavorite,
       isFavoriteSelected,
+      hasActiveFavorite,
       onSessionDeleted,
       onSelectSession,
       onOffline,
