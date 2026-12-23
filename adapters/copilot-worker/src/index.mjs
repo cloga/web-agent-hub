@@ -41,8 +41,12 @@ import {
   collectCopilotWorkspaceTree,
   defaultAppDbPath,
   defaultSessionStateRoot,
-  readCopilotSessionHistory,
 } from './sessions.mjs';
+import { createHistoryParserState } from './historyParser.mjs';
+import {
+  createCopilotSessionHistoryStore,
+  sanitizeCopilotSessionId,
+} from './historyReader.mjs';
 
 export function defaultWorkspacesBaseRoot(env = process.env, homeDir = os.homedir()) {
   const configured = env && (env.COPILOT_HUB_WORKSPACES_ROOT || env.WEB_AGENT_HUB_WORKSPACES_ROOT);
@@ -139,12 +143,26 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     logger,
   });
 
-  // Live tail watcher for bound Copilot Desktop App sessions (pushes new messages over Web PubSub)
+  const ownsHistoryStore = !overrides.historyStore;
+  const historyStore = overrides.historyStore || createCopilotSessionHistoryStore({
+    sessionStateRoot,
+    logger,
+    ...(overrides.historyStoreOptions || {}),
+  });
+  const watchPollIntervalMs = Math.max(20, Math.floor(Number(overrides.watchPollIntervalMs) || 1500));
+
+  // Non-blocking forward-offset live tail watcher for bound Copilot Desktop App sessions
   let watchedSid = '';
   let watchedHubSessionId = '';
+  let watchedOffset = -1;
+  let watchedLastStatSize = -1;
+  let watchedIno = 0;
   let watchedMtimeMs = 0;
-  let watchedSize = 0;
+  let watchedLastMessageId = '';
   let watchedSeenIds = new Set();
+  let watchedParserState = createHistoryParserState();
+  let watchInFlight = false;
+  let watchedSessionToken = 0;
   let watchTimer = null;
 
   const stopWatcher = () => {
@@ -152,74 +170,161 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
       clearInterval(watchTimer);
       watchTimer = null;
     }
+    watchedSessionToken += 1;
     watchedSid = '';
     watchedHubSessionId = '';
+    watchedOffset = -1;
+    watchedLastStatSize = -1;
+    watchedIno = 0;
+    watchedMtimeMs = 0;
+    watchedLastMessageId = '';
+    watchedSeenIds = new Set();
+    watchedParserState = createHistoryParserState();
+    watchInFlight = false;
   };
 
-  const pollWatchedSession = () => {
-    if (!bridge || !watchedSid || !watchedHubSessionId) return;
-    // Never mirror events.jsonl while this hub session has an active/preparing/draining web-driven turn
-    // (including turns owned by a draining previous worker): otherwise intermediate assistant messages
-    // split into standalone bubbles or prematurely clear the web streaming UI.
-    const isBusy = typeof bridge.isSessionBusy === 'function'
-      ? bridge.isSessionBusy(watchedHubSessionId)
+  const isWatchedSessionBusy = (hubSid) => (
+    typeof bridge.isSessionBusy === 'function'
+      ? bridge.isSessionBusy(hubSid)
       : Boolean(
-          bridge.activeSessionTurns
-          && Array.from(bridge.activeSessionTurns.values()).some((entry) => entry && entry.sessionId === watchedHubSessionId),
-        );
-    if (isBusy) {
-      const safeSidBusy = watchedSid.replace(/[^a-zA-Z0-9._-]/g, '');
-      const busyPath = path.join(sessionStateRoot, safeSidBusy, 'events.jsonl');
-      try {
-        const st = fs.statSync(busyPath);
-        watchedMtimeMs = st.mtimeMs;
-        watchedSize = st.size;
-      } catch {}
-      const latest = readCopilotSessionHistory(safeSidBusy, { sessionStateRoot, limit: 40 });
-      for (const m of latest) watchedSeenIds.add(m.messageId);
-      return;
-    }
-    const safeSid = watchedSid.replace(/[^a-zA-Z0-9._-]/g, '');
-    const eventsPath = path.join(sessionStateRoot, safeSid, 'events.jsonl');
-    let stat;
+          (typeof bridge.hasActiveTurn === 'function' && bridge.hasActiveTurn(hubSid))
+          || (typeof bridge.isExternallyDraining === 'function' && bridge.isExternallyDraining(hubSid))
+          || (bridge.activeSessionTurns
+            && Array.from(bridge.activeSessionTurns.values()).some((entry) => entry && entry.sessionId === hubSid)),
+        )
+  );
+
+  const pollWatchedSession = async () => {
+    if (!bridge || bridge.stopped || !watchedSid || !watchedHubSessionId || watchInFlight) return;
+    const token = watchedSessionToken;
+    const copSid = watchedSid;
+    const hubSid = watchedHubSessionId;
+    const eventsPath = path.join(sessionStateRoot, copSid, 'events.jsonl');
+    watchInFlight = true;
     try {
-      stat = fs.statSync(eventsPath);
-    } catch {
-      return;
-    }
-    if (stat.mtimeMs === watchedMtimeMs && stat.size === watchedSize) return;
-    watchedMtimeMs = stat.mtimeMs;
-    watchedSize = stat.size;
-    const history = readCopilotSessionHistory(safeSid, { sessionStateRoot, limit: 40 });
-    for (const msg of history) {
-      if (watchedSeenIds.has(msg.messageId)) continue;
-      watchedSeenIds.add(msg.messageId);
-      bridge.publishToSession(watchedHubSessionId, 'session.message', '', { message: msg });
-    }
-    if (watchedSeenIds.size > 400) {
-      watchedSeenIds = new Set(history.map((m) => m.messageId));
+      const st = await fs.promises.stat(eventsPath).catch(() => null);
+      if (!st || !st.isFile() || token !== watchedSessionToken || bridge.stopped) return;
+
+      // Never mirror events.jsonl while this hub session has an active/preparing/draining web-driven turn
+      // (including turns owned by a draining previous worker): advance offset with zero disk reads.
+      if (isWatchedSessionBusy(hubSid)) {
+        watchedOffset = st.size;
+        watchedLastStatSize = st.size;
+        watchedIno = st.ino;
+        watchedMtimeMs = st.mtimeMs;
+        watchedParserState = createHistoryParserState();
+        return;
+      }
+
+      if (watchedOffset < 0) {
+        watchedOffset = st.size;
+        watchedLastStatSize = st.size;
+        watchedIno = st.ino;
+        watchedMtimeMs = st.mtimeMs;
+        watchedParserState = createHistoryParserState();
+        return;
+      }
+
+      if (watchedIno && st.ino === watchedIno && st.size === watchedLastStatSize && st.mtimeMs === watchedMtimeMs) {
+        return;
+      }
+      if (watchedIno && st.ino === watchedIno && st.size === watchedOffset) {
+        watchedLastStatSize = st.size;
+        watchedMtimeMs = st.mtimeMs;
+        return;
+      }
+
+      const truncatedOrReplaced = (watchedIno && st.ino !== watchedIno) || st.size < watchedOffset;
+      if (truncatedOrReplaced) {
+        const history = await historyStore.readHistory(copSid, { limit: 60 });
+        if (token !== watchedSessionToken || bridge.stopped) return;
+        watchedSeenIds = new Set(history.map((m) => m.messageId));
+        watchedLastMessageId = history.length > 0 ? history[history.length - 1].messageId : '';
+        watchedParserState = createHistoryParserState();
+        watchedOffset = st.size;
+        watchedLastStatSize = st.size;
+        watchedIno = st.ino;
+        watchedMtimeMs = st.mtimeMs;
+        return;
+      }
+
+      if (st.size > watchedOffset) {
+        const delta = await historyStore.readDelta(copSid, {
+          fromOffset: watchedOffset,
+          limit: 60,
+          parserState: watchedParserState,
+        });
+        if (token !== watchedSessionToken || bridge.stopped) return;
+        if (isWatchedSessionBusy(hubSid)) {
+          watchedOffset = delta.size || st.size;
+          watchedLastStatSize = delta.size || st.size;
+          watchedIno = delta.ino || st.ino;
+          watchedMtimeMs = delta.mtimeMs || st.mtimeMs;
+          watchedParserState = createHistoryParserState();
+          return;
+        }
+        if (delta.resetRequired) {
+          const history = await historyStore.readHistory(copSid, { limit: 60 });
+          if (token !== watchedSessionToken || bridge.stopped) return;
+          watchedParserState = createHistoryParserState();
+          if (!isWatchedSessionBusy(hubSid)) {
+            for (const msg of history) {
+              if (watchedSeenIds.has(msg.messageId) || msg.messageId === watchedLastMessageId) continue;
+              watchedSeenIds.add(msg.messageId);
+              watchedLastMessageId = msg.messageId;
+              bridge.publishToSession(hubSid, 'session.message', '', { message: msg });
+            }
+          }
+          watchedOffset = delta.size || st.size;
+          watchedLastStatSize = delta.size || st.size;
+          watchedIno = delta.ino || st.ino;
+          watchedMtimeMs = delta.mtimeMs || st.mtimeMs;
+          return;
+        }
+        for (const msg of delta.messages) {
+          if (watchedSeenIds.has(msg.messageId) || msg.messageId === watchedLastMessageId) continue;
+          watchedSeenIds.add(msg.messageId);
+          watchedLastMessageId = msg.messageId;
+          bridge.publishToSession(hubSid, 'session.message', '', { message: msg });
+        }
+        if (watchedSeenIds.size > 400) {
+          watchedSeenIds = new Set(Array.from(watchedSeenIds).slice(-200));
+        }
+        watchedOffset = delta.nextOffset;
+        watchedLastStatSize = delta.size || st.size;
+        watchedIno = delta.ino || st.ino;
+        watchedMtimeMs = delta.mtimeMs || st.mtimeMs;
+      }
+    } finally {
+      if (token === watchedSessionToken) watchInFlight = false;
     }
   };
 
   const onSessionBound = (copilotSid, hubSessionId) => {
-    const safeSid = String(copilotSid || '').replace(/[^a-zA-Z0-9._-]/g, '');
+    const safeSid = sanitizeCopilotSessionId(String(copilotSid || '').replace(/[^a-zA-Z0-9._-]/g, ''));
     if (!safeSid || !hubSessionId) return;
-    if (watchedSid === safeSid && watchedHubSessionId === hubSessionId && watchTimer) return;
+    const nextHubId = String(hubSessionId);
+    if (watchedSid === safeSid && watchedHubSessionId === nextHubId && watchTimer) return;
     stopWatcher();
     watchedSid = safeSid;
-    watchedHubSessionId = String(hubSessionId);
+    watchedHubSessionId = nextHubId;
     const eventsPath = path.join(sessionStateRoot, safeSid, 'events.jsonl');
+    // O(1) metadata stat captures exact bind offset with zero file content read.
     try {
       const stat = fs.statSync(eventsPath);
-      watchedMtimeMs = stat.mtimeMs;
-      watchedSize = stat.size;
+      watchedOffset = stat.isFile() ? stat.size : 0;
+      watchedLastStatSize = watchedOffset;
+      watchedIno = stat.isFile() ? stat.ino : 0;
+      watchedMtimeMs = stat.isFile() ? stat.mtimeMs : 0;
     } catch {
+      watchedOffset = 0;
+      watchedLastStatSize = 0;
+      watchedIno = 0;
       watchedMtimeMs = 0;
-      watchedSize = 0;
     }
-    const initial = readCopilotSessionHistory(safeSid, { sessionStateRoot, limit: 40 });
-    watchedSeenIds = new Set(initial.map((m) => m.messageId));
-    watchTimer = setInterval(pollWatchedSession, 1500);
+    watchTimer = setInterval(() => {
+      void pollWatchedSession().catch(() => {});
+    }, watchPollIntervalMs);
     if (typeof watchTimer.unref === 'function') watchTimer.unref();
   };
 
@@ -302,10 +407,14 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
       }
       return null;
     },
-    readSessionHistory: (sid, hubSessionId) => {
+    readSessionHistory: async (sid, hubSessionIdOrOpts, maybeOpts) => {
+      const hubSessionId = typeof hubSessionIdOrOpts === 'string' ? hubSessionIdOrOpts : '';
+      const readOpts = hubSessionIdOrOpts && typeof hubSessionIdOrOpts === 'object'
+        ? hubSessionIdOrOpts
+        : (maybeOpts && typeof maybeOpts === 'object' ? maybeOpts : undefined);
       const effectiveSid = sid || resolveMappedCopilotSessionId(hubSessionId);
       if (!effectiveSid) return [];
-      return readCopilotSessionHistory(effectiveSid, { sessionStateRoot });
+      return historyStore.readHistory(effectiveSid, readOpts);
     },
     onSessionBound,
     runner,
@@ -352,6 +461,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
   const origStop = bridge.stop.bind(bridge);
   bridge.stop = () => {
     stopWatcher();
+    if (ownsHistoryStore) historyStore.dispose();
     origStop();
     return Promise.resolve(runner.stop?.() ?? runner.disposeMcpSessions?.())
       .catch(() => logger.warn('[copilot-worker] Failed to stop runner resources.'));

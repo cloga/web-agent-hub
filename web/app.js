@@ -12367,7 +12367,7 @@
             showTurnRailPreview('Super Master', '消息保留在原队列位置，将按顺序执行。', 4000);
           }
           await refreshQueue(item.sessionId);
-          if (state.activeSessionId === item.sessionId) await loadMessages(item.sessionId, { isPoll: true });
+          if (state.activeSessionId === item.sessionId) await loadMessages(item.sessionId, { isPoll: true, liveOnly: true });
         } catch (err) { alert(`插队发送失败：${err.message}`); }
       });
       btn.classList.add('queue-mini-btn-accent');
@@ -12912,7 +12912,7 @@
         || isRoomSessionBusyOnServer(activeSess)
         || Date.now() < state.pendingReplyPollUntil;
       if (awaitingReply) {
-        loadMessages(state.activeSessionId, { isPoll: true }).catch(() => {});
+        loadMessages(state.activeSessionId, { isPoll: true, liveOnly: true }).catch(() => {});
       }
     }, 12000);
   }
@@ -13603,7 +13603,7 @@
       // In polling mode (!wsConnected), still refresh the active session every 5s even when idle
       // so messages persisted slightly late or from other devices never stay blank.
       if (awaitingReply || (!state.wsConnected && pollTick % 2 === 0)) {
-        loadMessages(state.activeSessionId, { isPoll: true }).catch(() => {});
+        loadMessages(state.activeSessionId, { isPoll: true, liveOnly: true }).catch(() => {});
       }
     }, 2500);
   }
@@ -15362,7 +15362,7 @@
     }
   }
 
-  async function loadMessages(sessionId, { isPoll = false } = {}) {
+  async function loadMessages(sessionId, { isPoll = false, liveOnly = false } = {}) {
     const paging = state.messagePaging;
     const requestSeq = ++state.loadMessagesSeq;
     await refreshQueue(sessionId);
@@ -15380,9 +15380,15 @@
     const prevHasMore = paging.hasMore;
     const prevHasNewer = paging.hasNewer;
     const requestId = paging.requestId = (paging.requestId || 0) + 1;
-    const knownHistory = isPoll && !paging.viewingOlder && state.messages.length && paging.nativeHistoryRevision
+    const preSession = state.sessions.find((session) => session.sessionId === sessionId);
+    const preRelaySession = typeof getActiveCapabilities === 'function'
+      ? getActiveCapabilities(typeof getHostInfo === 'function' ? getHostInfo(preSession?.hostId) : null, preSession).relayOnly
+      : Boolean(preSession?.relayOnly);
+    const liveOnlySync = isPoll && liveOnly && !paging.viewingOlder && !preRelaySession && Boolean(state.streamingTurnId)
+      ? '&syncMode=live' : '';
+    const knownHistory = isPoll && !liveOnlySync && !paging.viewingOlder && state.messages.length && paging.nativeHistoryRevision
       ? `&knownHistoryRevision=${encodeURIComponent(paging.nativeHistoryRevision)}` : '';
-    const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=60${knownHistory}`);
+    const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=60${liveOnlySync}${knownHistory}`);
     if (isPoll && requestSeq === state.loadMessagesSeq && data.session?.automaticRolloverReason && data.session.nextSessionId
       && await followAutomaticCoordinatorPhase({ automatic: true, previousSessionId: sessionId, sessionId: data.session.nextSessionId })) {
       return;

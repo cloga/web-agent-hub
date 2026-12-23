@@ -283,21 +283,20 @@ async function handleListMessages(request) {
         const content = stripProjectContextFromHistory(message.content);
         return content === message.content ? message : { ...message, content };
       });
-  let syncRequested = false;
-  let liveSyncRequested = false;
-  let hostSessionActive = false;
+  let syncRequested = false, liveSyncRequested = false, hostSessionActive = false;
   if (member && !before && !after && session.kind !== 'room' && !session.isSuperMaster && session.hostId) {
     const hostRecord = hostMap?.get(session.hostId) || null;
     const hostOnline = Boolean(hostRecord && isHostOnline(hostRecord));
     hostSessionActive = Boolean(hostOnline && Array.isArray(hostRecord.activeSessionIds) && hostRecord.activeSessionIds.includes(sessionId));
+    const liveOnly = (params.get('syncMode') || '').trim() === 'live' && !isRelayOnly;
     const knownHistoryRevision = params.get('knownHistoryRevision') || '';
     const syncEnv = buildEnvelope('session.sync', {
-      dshSessionId: session.dshSessionId || '', ...(isRelayOnly ? { relayOnly: true } : {}),
-      ...(/^[a-f0-9]{64}$/.test(knownHistoryRevision) ? { knownHistoryRevision } : {}),
+      dshSessionId: session.dshSessionId || '', ...(isRelayOnly ? { relayOnly: true } : {}), ...(liveOnly ? { liveOnly: true } : {}),
+      ...(!liveOnly && /^[a-f0-9]{64}$/.test(knownHistoryRevision) ? { knownHistoryRevision } : {}),
     }, { sessionId, hostId: session.hostId, sessionGroup: sessionGroup(sessionId) });
     const dispatch = await sendToGroup({ group: hostGroup(session.hostId), message: syncEnv }).catch(() => ({ sent: false }));
     const sent = Boolean(dispatch && dispatch.sent);
-    syncRequested = Boolean((session.dshSessionId || isRelayOnly) && sent);
+    syncRequested = Boolean(!liveOnly && (session.dshSessionId || isRelayOnly) && sent);
     liveSyncRequested = Boolean(hostOnline && sent);
   }
   let responseSession = session;

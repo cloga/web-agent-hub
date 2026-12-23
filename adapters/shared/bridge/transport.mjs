@@ -90,7 +90,7 @@ export const transportMethods = {
     this._notifyActiveSessions();
     if (!this.hubUrl || !this.hostToken || this._heartbeatInFlight) return;
     this._heartbeatInFlight = true;
-    const TIMEOUT = Symbol('heartbeat-collect-timeout');
+    const TIMEOUT = Symbol('heartbeat-collect-timeout'), DEFERRED = Symbol('heartbeat-tree-deferred');
     try {
       const { gitAuthEvidence } = keepalive ? {} : this._readToolchainReadiness(this.githubAuth.getCached());
       const collect = (fn, ms, fb) => (fn ? this._withTimeout(Promise.resolve().then(() => fn()).catch(() => fb), ms, fb) : fb);
@@ -98,7 +98,7 @@ export const transportMethods = {
         ? [this._lastHeartbeatModels || [], null, null, null, null]
         : await Promise.all([
           collect(this.getModels, this.heartbeatCollectTimeoutMs, []),
-          this._readWorkspaceTreeForHeartbeat(TIMEOUT),
+          this._readWorkspaceTreeForHeartbeat(TIMEOUT, DEFERRED),
           collect(this.getMcpServers, Math.min(this.heartbeatCollectTimeoutMs, 4000), null),
           collect(this.getScheduledTasks, Math.min(this.heartbeatCollectTimeoutMs, 4000), null),
           this.getControlPlaneInfo
@@ -301,18 +301,17 @@ export const transportMethods = {
 
       if (keepalive) {
         // Lightweight keepalive omits workspaceTree so the hub preserves its stored snapshot.
-      } else if (treeResult === TIMEOUT) {
-        const waitMs = Math.min(this.heartbeatCollectTimeoutMs, this.workspaceTreeInitialWaitMs);
-        this.logger.warn(
-          `[web-agent-hub] getWorkspaceTree timed out after ${waitMs}ms; sending keepalive heartbeat`,
-        );
+      } else if (treeResult === TIMEOUT || treeResult === DEFERRED || treeResult === null) {
+        if (treeResult === TIMEOUT) {
+          const waitMs = Math.min(this.heartbeatCollectTimeoutMs, this.workspaceTreeInitialWaitMs);
+          this.logger.warn(`[web-agent-hub] getWorkspaceTree timed out after ${waitMs}ms; sending keepalive heartbeat`);
+        }
         if (Array.isArray(this._lastWorkspaceTree)) {
           payload.workspaceTree = this._lastWorkspaceTree;
         }
       } else {
         const tree = Array.isArray(treeResult) ? treeResult : [];
-        this._lastWorkspaceTree = tree;
-        if (gitAuthEvidence !== currentGitAuthEvidence) this._invalidateGitWorkspaceReadiness();
+        this._lastWorkspaceTree = gitAuthEvidence !== currentGitAuthEvidence ? tree.map(({ git, ...ws }) => ws) : tree;
         payload.workspaceTree = this._lastWorkspaceTree;
       }
       if (Array.isArray(payload.workspaceTree)) {
@@ -334,7 +333,7 @@ export const transportMethods = {
           applyGitHubHttpsReadiness(git, { profileId, probes: controlPlane?.probes,
             profileReady: git.githubProfileId ? git.githubProfileReady : undefined });
           if (git.pushTransport === 'ssh') {
-            if (git.sshIdentityVerified !== true || treeResult === TIMEOUT) {
+            if (git.sshIdentityVerified !== true || treeResult === TIMEOUT || treeResult === DEFERRED || treeResult === null) {
               git.sshIdentityVerified = false;
               git.canGitPush = false;
               if (git.pushHealth === 'ok') {
@@ -805,9 +804,17 @@ export const transportMethods = {
       && !this.externalDrainingSessions.has(sessionId) && !this._isExternallyLocked(sessionId)) {
       this.publishToSession(sessionId, 'turn.state', '', { active: false });
     }
+    if (payload?.liveOnly === true && !this._isRelaySession(sessionId, payload)) return;
     if (await this._syncRelaySession(sessionId, payload) || !this.readSessionHistory) return;
-    const messages = await this.readSessionHistory(dshSessionId, String(sessionId));
-    if (!Array.isArray(messages) || (!messages.length && !dshSessionId)
+    const cacheKey = `${sessionId}\0${dshSessionId}`;
+    let readPromise = this._syncHistoryInFlight?.get(cacheKey);
+    if (!readPromise) {
+      readPromise = Promise.resolve().then(() => this.readSessionHistory(dshSessionId, String(sessionId)))
+        .finally(() => { if (this._syncHistoryInFlight?.get(cacheKey) === readPromise) this._syncHistoryInFlight.delete(cacheKey); });
+      this._syncHistoryInFlight?.set(cacheKey, readPromise);
+    }
+    const messages = await readPromise;
+    if (this.stopped || !Array.isArray(messages) || (!messages.length && !dshSessionId)
       || (this.draining && !this._hasSessionWork(sessionId))) return;
     const history = messages.slice(-60);
     const historyRevision = createHash('sha256').update(JSON.stringify([dshSessionId, history])).digest('hex');

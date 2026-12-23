@@ -3222,6 +3222,119 @@ test('WebAgentHubBridge._invalidateGitWorkspaceReadiness: does not reuse or acce
   assert.deepEqual(bridge._lastWorkspaceTree.map((w) => w.workspaceId), ['ws-fresh'], 'stale scan must not overwrite fresh snapshot');
 });
 
+test('WebAgentHubBridge.sendHeartbeat: timed-out in-flight workspaceTree does not stall subsequent heartbeats or spam warnings, and rejecting scan preserves prior snapshot', async (t) => {
+  const sent = [];
+  const warnings = [];
+  let releaseSlowScan = null;
+  let calls = 0;
+  let mode = 'slow';
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.com',
+    hostId: 'home-pc',
+    hostToken: 'tok',
+    workspaceTreeInitialWaitMs: 80,
+    heartbeatCollectTimeoutMs: 200,
+    workspaceTreeRefreshIntervalMs: 60_000,
+    getWorkspaceTree: () => {
+      calls += 1;
+      if (mode === 'slow') {
+        return new Promise((resolve) => {
+          releaseSlowScan = () => resolve([{ workspaceId: 'ws-ready', sessions: [] }]);
+        });
+      }
+      if (mode === 'reject') {
+        return Promise.reject(new Error('disk busy'));
+      }
+      return [{ workspaceId: 'ws-recovered', sessions: [] }];
+    },
+    fetchImpl: async (_url, opts) => {
+      sent.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    logger: { warn(...args) { warnings.push(args.join(' ')); }, info() {}, error() {} },
+  });
+  t.after(() => bridge.stop());
+
+  // 1. First heartbeat waits workspaceTreeInitialWaitMs and logs timeout once.
+  await bridge.sendHeartbeat();
+  assert.equal(calls, 1);
+  assert.equal(Object.hasOwn(sent[0], 'workspaceTree'), false);
+  assert.equal(warnings.filter((w) => w.includes('timed out')).length, 1);
+
+  // 2. Subsequent heartbeat while the same in-flight scan is still running must return immediately without re-stalling or re-warning.
+  const secondStart = Date.now();
+  await bridge.sendHeartbeat();
+  assert.ok(Date.now() - secondStart < 50, 'already timed-out in-flight scan must not block subsequent heartbeat');
+  assert.equal(calls, 1, 'must not spawn duplicate scan while timed-out scan is in flight');
+  assert.equal(Object.hasOwn(sent[1], 'workspaceTree'), false);
+  assert.equal(warnings.filter((w) => w.includes('timed out')).length, 1, 'must not spam repeated timeout warnings');
+
+  // 3. Once the slow scan resolves, the next heartbeat picks up the fresh snapshot immediately.
+  releaseSlowScan();
+  await new Promise((r) => setTimeout(r, 20));
+  await bridge.sendHeartbeat();
+  assert.deepEqual(sent[2].workspaceTree.map((w) => w.workspaceId), ['ws-ready']);
+
+  // 4. After invalidation, if getWorkspaceTree rejects, keep prior snapshot and clear dirty flag so next heartbeat does not stall.
+  mode = 'reject';
+  bridge._invalidateWorkspaceTreeCache();
+  await bridge.sendHeartbeat();
+  assert.deepEqual(sent[3].workspaceTree.map((w) => w.workspaceId), ['ws-ready']);
+  assert.equal(bridge._workspaceTreeDirty, false, 'failed refresh with prior snapshot must not leave dirty flag stuck true');
+  assert.ok(warnings.some((w) => w.includes('getWorkspaceTree failed')));
+
+  // 5. Next heartbeat returns prior snapshot immediately and kicks off non-blocking recovery.
+  mode = 'recover';
+  await bridge.sendHeartbeat();
+  await new Promise((r) => setTimeout(r, 20));
+  await bridge.sendHeartbeat();
+  assert.deepEqual(sent[5].workspaceTree.map((w) => w.workspaceId), ['ws-recovered']);
+});
+
+test('WebAgentHubBridge.sendHeartbeat: cold-boot getWorkspaceTree rejection omits workspaceTree and mid-heartbeat gitAuth change does not double-invalidate', async (t) => {
+  const sent = [];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.com',
+    hostId: 'home-pc',
+    hostToken: 'tok',
+    getToolchains: null,
+    getWorkspaceTree: () => Promise.reject(new Error('transient io error')),
+    fetchImpl: async (_url, opts) => {
+      sent.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    logger: { warn() {}, info() {}, error() {} },
+  });
+  t.after(() => bridge.stop());
+
+  await bridge.sendHeartbeat();
+  assert.equal(Object.hasOwn(sent[0], 'workspaceTree'), false, 'cold-boot failure must not overwrite hub snapshot with []');
+
+  // Verify mid-heartbeat gitAuthEvidence change strips stale git readiness without double-calling _invalidateGitWorkspaceReadiness.
+  let readinessCalls = 0;
+  let invalidations = 0;
+  const origInvalidate = bridge._invalidateGitWorkspaceReadiness.bind(bridge);
+  bridge._invalidateGitWorkspaceReadiness = () => {
+    invalidations += 1;
+    return origInvalidate();
+  };
+  bridge.getToolchains = () => {
+    readinessCalls += 1;
+    return readinessCalls === 1
+      ? { gh: 'unauth', ghPrOwners: [], ghActiveProfiles: {} }
+      : { gh: 'auth:alice', ghPrOwners: ['alice'], ghActiveProfiles: { default: 'alice' } };
+  };
+  bridge.getWorkspaceTree = () => [{ workspaceId: 'repo', git: { repo: 'alice/demo', remoteHost: 'github.com', pushTransport: 'https', canGitPush: true } }];
+  // Seed initial gitAuthEvidence to match first getToolchains return so only the mid-heartbeat transition invalidates.
+  bridge._readToolchainReadiness(bridge.githubAuth.getCached());
+  readinessCalls = 0;
+  invalidations = 0;
+
+  await bridge.sendHeartbeat();
+  assert.equal(invalidations, 1, 'mid-heartbeat gitAuthEvidence change must invalidate once, not twice');
+  assert.deepEqual(sent[1].workspaceTree, [{ workspaceId: 'repo' }], 'stale git readiness must still be stripped from mid-heartbeat tree');
+});
+
 test('collectWorkspaceTree: pre-sorts ungrouped sessions by header time before reading cold logs', async () => {
   let openCalls = 0;
   const snapshots = Array.from({ length: 120 }, (_, i) => ({
@@ -5659,6 +5772,111 @@ test('WebAgentHubBridge: skips unchanged native history replay only when the bro
       assert.notEqual(published.at(-1).payload.historyRevision, payload.historyRevision);
       await sync(); // A second browser or old browser still needs the full local transcript.
       assert.deepEqual(published.at(-1).payload.messages, messages);
+    } finally {
+      bridge.stop();
+    }
+  }
+});
+
+test('WebAgentHubBridge._syncSession: liveOnly skips readSessionHistory on cloud sessions but preserves relayOnly history sync (both adapters)', async () => {
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    let historyCalls = 0;
+    const published = [];
+    const bridge = new WebAgentHubBridge({
+      adapterType,
+      hostId: 'worker',
+      runner: {},
+      readSessionHistory: async () => {
+        historyCalls += 1;
+        return [{ messageId: 'm1', role: 'assistant', content: 'Native transcript' }];
+      },
+    });
+    bridge.publishToSession = (_id, type, _turnId, payload) => published.push({ type, payload });
+    try {
+      await bridge.handleEnvelope({
+        type: 'session.sync',
+        sessionId: 'cloud-s',
+        payload: { dshSessionId: 'native-s', liveOnly: true },
+      });
+      assert.equal(historyCalls, 0, `${adapterType}: liveOnly must skip disk history read on cloud session`);
+      assert.deepEqual(published.map(({ type }) => type), ['turn.state']);
+      assert.equal(published[0].payload.active, false);
+
+      published.length = 0;
+      await bridge.handleEnvelope({
+        type: 'session.sync',
+        sessionId: 'relay-s',
+        payload: { dshSessionId: 'native-relay', relayOnly: true, liveOnly: true },
+      });
+      assert.equal(historyCalls, 1, `${adapterType}: relayOnly must still sync history even if liveOnly is set`);
+      assert.deepEqual(published.map(({ type }) => type), ['turn.state', 'session.history']);
+      assert.equal(published[1].payload.relayOnly, true);
+      assert.equal(published[1].payload.messages.length, 1);
+    } finally {
+      bridge.stop();
+    }
+  }
+});
+
+test('WebAgentHubBridge._syncSession: single-flight coalesces concurrent history reads and evaluates knownHistoryRevision per caller (both adapters)', async () => {
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    let historyCalls = 0;
+    let releaseRead = null;
+    const baseMessages = [{ messageId: 'm1', role: 'assistant', content: 'Coalesced transcript' }];
+    let currentMessages = baseMessages;
+    const published = [];
+    const bridge = new WebAgentHubBridge({
+      adapterType,
+      hostId: 'worker',
+      runner: {},
+      readSessionHistory: async (nativeSid, hubSid) => {
+        historyCalls += 1;
+        assert.equal(nativeSid, 'native-co');
+        assert.equal(hubSid, 'co-session');
+        if (historyCalls === 1) {
+          await new Promise((resolve) => { releaseRead = resolve; });
+        }
+        return currentMessages;
+      },
+    });
+    bridge.publishToSession = (_id, type, _turnId, payload) => published.push({ type, payload });
+    try {
+      // Pre-compute revision via crypto matching bridge revision hash:
+      const { createHash } = await import('node:crypto');
+      const expectedRev = createHash('sha256').update(JSON.stringify(['native-co', baseMessages])).digest('hex');
+
+      // Fire 2 concurrent syncs: poll WITH matching knownHistoryRevision + explicit refresh WITHOUT revision.
+      const pPoll = bridge.handleEnvelope({
+        type: 'session.sync',
+        sessionId: 'co-session',
+        payload: { dshSessionId: 'native-co', knownHistoryRevision: expectedRev },
+      });
+      const pRefresh = bridge.handleEnvelope({
+        type: 'session.sync',
+        sessionId: 'co-session',
+        payload: { dshSessionId: 'native-co' },
+      });
+      await new Promise((r) => setImmediate(r));
+      assert.equal(historyCalls, 1, `${adapterType}: concurrent syncs must share a single readSessionHistory call`);
+      releaseRead();
+      await Promise.all([pPoll, pRefresh]);
+
+      assert.equal(historyCalls, 1);
+      const historyEvents = published.filter((e) => e.type === 'session.history');
+      assert.equal(historyEvents.length, 1, `${adapterType}: poll with matching revision skips publish while explicit refresh still publishes`);
+      assert.equal(historyEvents[0].payload.historyRevision, expectedRev);
+      assert.equal(bridge._syncHistoryInFlight.size, 0, 'in-flight map must clean up after completion');
+
+      // Subsequent sync after completion triggers a fresh read.
+      currentMessages = [...baseMessages, { messageId: 'm2', role: 'user', content: 'Follow-up' }];
+      await bridge.handleEnvelope({
+        type: 'session.sync',
+        sessionId: 'co-session',
+        payload: { dshSessionId: 'native-co', knownHistoryRevision: expectedRev },
+      });
+      assert.equal(historyCalls, 2);
+      assert.equal(published.at(-1).type, 'session.history');
+      assert.equal(published.at(-1).payload.messages.length, 2);
     } finally {
       bridge.stop();
     }
