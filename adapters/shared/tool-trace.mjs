@@ -1,7 +1,18 @@
+import { createHash } from 'node:crypto';
 import { MAX_TOOL_EXECUTIONS, safeToolErrorKind, safeToolIdentifier, summarizeToolExecutions } from './tool-telemetry.mjs';
 
 const TRACE_LIMIT = 80;
+const RAW_TRACE_ID_MAX = 256;
+const MAX_TRACE_ID_INPUT = 65536;
 export const TOOL_TRACE_ID_LIMIT = MAX_TOOL_EXECUTIONS;
+
+function normalizeTraceId(id) {
+  if (typeof id !== 'string') return '';
+  const trimmed = id.trim();
+  if (!trimmed || trimmed.length > MAX_TRACE_ID_INPUT) return '';
+  if (trimmed.length <= RAW_TRACE_ID_MAX) return trimmed;
+  return `sha256:${createHash('sha256').update(trimmed).digest('hex')}`;
+}
 
 function eventTime(value) {
   const at = typeof value === 'string' && value ? Date.parse(value) : value;
@@ -17,10 +28,11 @@ export class ToolTrace {
 
   record(event) {
     if (event?.phase !== 'start' && event?.phase !== 'finish') return;
-    const { id, phase, success } = event;
+    const { phase, success } = event;
+    const id = normalizeTraceId(event.id);
     const name = safeToolIdentifier(event.name);
-    let row = this.#calls.get(id);
-    if (!row && (typeof id !== 'string' || !id.trim() || id.length > 256 || this.#calls.size >= TOOL_TRACE_ID_LIMIT)) {
+    let row = id ? this.#calls.get(id) : undefined;
+    if (!row && (!id || this.#calls.size >= TOOL_TRACE_ID_LIMIT)) {
       if ((name !== 'report_intent' || success === false) && !this.#incomplete) {
         this.#incomplete = true;
         this.#revision++;

@@ -977,6 +977,92 @@ test('DSH 0.3.0-rc.2 contract: tool/result settles ToolTrace via ToolResultMessa
   await runner.dispose();
 });
 
+test('DSH v3 tool/result contract: signed >256-char callId and content[0].isError settle ToolTrace accurately', async () => {
+  const ctx = createFakeCordisContext();
+  const signedId1 = `call_HPx1iTSBbY1UBngyqAQpgcGH|${'A'.repeat(430)}`;
+  const signedId2 = `call_o73bmFY6XSXmakEcL6QHZQHK|${'B'.repeat(430)}`;
+  ctx.agents = {
+    get() { return undefined; },
+    async create(opts) {
+      const agent = {
+        id: opts.sessionId,
+        session: { id: opts.sessionId },
+        status: 'idle',
+        followup() {
+          ctx.emit('session/event', agent.session, {
+            type: 'tool/call', time: 2000, data: { turn: 1, step: 1, callId: signedId1, name: 'read', arguments: '{}' },
+          });
+          ctx.emit('session/event', agent.session, {
+            type: 'tool/result',
+            time: 2060,
+            data: {
+              turn: 1,
+              step: 1,
+              message: {
+                id: 'm1',
+                role: 'user',
+                source: { kind: 'tool', callId: signedId1 },
+                content: [{ type: 'tool-result', toolCallId: signedId1, content: [{ type: 'text', text: 'ok' }], isError: false }],
+              },
+            },
+          });
+          ctx.emit('session/event', agent.session, {
+            type: 'tool/call', time: 2100, data: { turn: 1, step: 2, callId: signedId2, name: 'pwsh', arguments: '{}' },
+          });
+          ctx.emit('session/event', agent.session, {
+            type: 'tool/result',
+            time: 2250,
+            data: {
+              turn: 1,
+              step: 2,
+              message: {
+                id: 'm2',
+                role: 'user',
+                source: { kind: 'tool', callId: signedId2 },
+                content: [{ type: 'tool-result', toolCallId: signedId2, content: [{ type: 'text', text: 'exit 1' }], isError: true }],
+              },
+            },
+          });
+        },
+        cancel() {},
+        async whenIdle() {},
+      };
+      return { agent, async dispose() {} };
+    },
+  };
+
+  const runner = createCordisRunner(ctx);
+  const trace = new ToolTrace();
+  const labels = [];
+  const ac = new AbortController();
+  await runner.runTurn({
+    sessionId: 's_dsh_v3_signed_callid',
+    turnId: 't_dsh_v3_signed_callid',
+    prompt: 'check signed callId and content[0].isError',
+    member: { memberId: 'owner', role: 'owner' },
+    workspaceDir: '/tmp/ws-owner',
+    signal: ac.signal,
+    onDelta() {},
+    onTool(label, lifecycle) {
+      labels.push(label);
+      if (lifecycle) trace.record(lifecycle);
+    },
+  });
+
+  const snap = trace.snapshot();
+  assert.equal(snap.traceIncomplete, false);
+  assert.equal(snap.totalCount, 2);
+  assert.deepEqual(
+    snap.tools.map(({ ordinal, label, status, durationMs }) => ({ ordinal, label, status, durationMs })),
+    [
+      { ordinal: 1, label: 'read', status: 'success', durationMs: 60 },
+      { ordinal: 2, label: 'pwsh', status: 'failed', durationMs: 150 },
+    ],
+  );
+  assert.ok(labels.some((l) => l.includes('工具执行失败')), 'content[0].isError=true should emit failure hint');
+  await runner.dispose();
+});
+
 test('policy: readonly requests are deny-first, permit URL and read-only MCP, and preserve Hub orchestration', () => {
   for (const policy of ['readonly', 'orchestrate_only']) {
     for (const tool of ['view', 'read', 'read_file', 'glob', 'grep', 'rg', 'list', 'search', 'web_fetch', 'web_search',

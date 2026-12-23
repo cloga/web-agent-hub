@@ -14,7 +14,7 @@ import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBloc
 import { isAdoMcpTool, isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
 
-export const RUNTIME_VERSION = '0.2.134';
+export const RUNTIME_VERSION = '0.2.135';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');
@@ -1132,8 +1132,10 @@ export function createCordisRunner(ctx) {
             }
           } else if (event.type === 'tool/result') {
             const message = event.data?.message;
-            const failed = message?.isError === true || Boolean(event.data?.error);
-            const callId = [message?.toolCallId, message?.source?.callId, message?.callId, event.data?.callId]
+            const contentBlocks = Array.isArray(message?.content) ? message.content : [];
+            const toolResultBlock = contentBlocks.find((b) => b && (b.type === 'tool-result' || b.toolCallId || typeof b.isError === 'boolean')) || contentBlocks[0];
+            const failed = message?.isError === true || contentBlocks.some((b) => b?.isError === true) || Boolean(event.data?.error);
+            const callId = [message?.toolCallId, toolResultBlock?.toolCallId, message?.source?.callId, message?.callId, event.data?.callId]
               .find((v) => typeof v === 'string' && v.trim());
             const resultToolName = String(event.data?.name || event.data?.toolName || message?.toolName || message?.name || (callId && dshToolNames.get(callId)) || '').trim();
             if (callId) dshToolNames.delete(callId);

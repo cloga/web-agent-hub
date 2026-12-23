@@ -23,7 +23,7 @@ import {
 
 export const name = 'web-agent-hub';
 export const inject = ['agents', 'sessions'];
-export const SHELL_VERSION = '0.2.134';
+export const SHELL_VERSION = '0.2.135';
 
 let activeUpdater = null;
 
