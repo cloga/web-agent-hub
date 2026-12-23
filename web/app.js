@@ -5214,7 +5214,6 @@
         toggleSidebar(false);
       });
 
-      row.appendChild(mainBtn);
       if (matches.length) row.appendChild(chevBtn);
       else {
         const space = document.createElement('span');
@@ -5222,6 +5221,7 @@
         space.setAttribute('aria-hidden', 'true');
         row.appendChild(space);
       }
+      row.appendChild(mainBtn);
       row.appendChild(quickNewBtn);
       group.appendChild(row);
 
