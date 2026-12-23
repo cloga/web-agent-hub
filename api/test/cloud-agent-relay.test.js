@@ -444,24 +444,85 @@ test('Pure Relay Mode end-to-end server contract enforces zero cloud persistence
   assert.equal(attSubmitRes.status, 400);
   assert.equal(attSubmitRes.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_ATTACHMENTS');
 
-  // Reject deliveryMode === 'queue' on relay-only turn submit.
+  // Pure Relay deliveryMode === 'queue' relays session.queue.command directly to host with ZERO cloud storage writes.
+  dispatchedFrames.length = 0;
   const queueSubmitRes = await handleSubmitTurn(makeReq({
     headers,
     params: { sessionId: session.sessionId },
-    body: { prompt: 'Queue me', deliveryMode: 'queue' },
+    body: { prompt: 'Queue me', deliveryMode: 'queue', subMode: 'tasks', model: 'balanced', clientItemId: 'cid-q1' },
   }));
-  assert.equal(queueSubmitRes.status, 400);
-  assert.equal(queueSubmitRes.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_QUEUE');
+  assert.equal(queueSubmitRes.status, 202);
+  assert.equal(queueSubmitRes.headers['Cache-Control'], 'no-store');
+  assert.equal(queueSubmitRes.jsonBody.queued, true);
+  assert.equal(queueSubmitRes.jsonBody.relayOnly, true);
+  assert.equal(dispatchedFrames.length, 1);
+  assert.equal(dispatchedFrames[0].message.type, EVENT_TYPES.SESSION_QUEUE_COMMAND);
+  assert.equal(dispatchedFrames[0].message.payload.operation, 'POST');
+  assert.equal(dispatchedFrames[0].message.payload.prompt, 'Queue me');
+  assert.equal(dispatchedFrames[0].message.payload.subMode, 'tasks');
+  assert.equal(dispatchedFrames[0].message.payload.clientItemId, 'cid-q1');
+  assert.equal(dispatchedFrames[0].message.payload.relayOnly, true);
 
-  // Reject queue route mutations on relay-only session.
+  // Pure Relay queue route POST/PATCH/DELETE/STEER/GET all relay to host without persisting to cloud storage.
+  dispatchedFrames.length = 0;
   const queueRouteRes = await handleSessionQueue(makeReq({
     method: 'POST',
     headers,
     params: { sessionId: session.sessionId },
     body: { prompt: 'Queue item' },
   }));
-  assert.equal(queueRouteRes.status, 400);
-  assert.equal(queueRouteRes.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_QUEUE');
+  assert.equal(queueRouteRes.status, 202);
+  assert.equal(queueRouteRes.jsonBody.queued, true);
+  assert.equal(queueRouteRes.jsonBody.relayOnly, true);
+  const queuedItemId = queueRouteRes.jsonBody.itemId;
+  assert.ok(queuedItemId);
+
+  const queueAttachRes = await handleSessionQueue(makeReq({
+    method: 'POST',
+    headers,
+    params: { sessionId: session.sessionId },
+    body: { prompt: 'With attachment', attachments: [{ id: 'a1', name: 'doc.txt', url: 'https://example.test/doc.txt' }] },
+  }));
+  assert.equal(queueAttachRes.status, 400);
+  assert.equal(queueAttachRes.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_ATTACHMENTS');
+
+  const queuePatchRes = await handleSessionQueue(makeReq({
+    method: 'PATCH',
+    headers,
+    params: { sessionId: session.sessionId, itemId: queuedItemId },
+    body: { prompt: 'Edited prompt', editLock: 'release', lockToken: 'tok-1' },
+  }));
+  assert.equal(queuePatchRes.status, 202);
+  assert.equal(queuePatchRes.jsonBody.relayOnly, true);
+
+  const queueSteerRes = await handleSessionQueue(makeReq({
+    method: 'POST',
+    headers,
+    params: { sessionId: session.sessionId, itemId: queuedItemId },
+    body: {},
+  }), { operation: 'STEER' });
+  assert.equal(queueSteerRes.status, 202);
+  assert.equal(queueSteerRes.jsonBody.relayOnly, true);
+
+  const queueDeleteRes = await handleSessionQueue(makeReq({
+    method: 'DELETE',
+    headers,
+    params: { sessionId: session.sessionId, itemId: queuedItemId },
+  }));
+  assert.equal(queueDeleteRes.status, 202);
+  assert.equal(queueDeleteRes.jsonBody.relayOnly, true);
+
+  const queueGetRes = await handleSessionQueue(makeReq({
+    method: 'GET',
+    headers,
+    params: { sessionId: session.sessionId },
+  }));
+  assert.equal(queueGetRes.status, 200);
+  assert.equal(queueGetRes.jsonBody.relayOnly, true);
+  assert.equal(queueGetRes.jsonBody.queueVersion, -1);
+
+  const storedAfterQueue = await store.getSession(session.sessionId);
+  assert.deepEqual(storedAfterQueue.queuedTurns || [], []);
 
   // Successful relay-only turn submit dispatches over Web PubSub and persists ZERO messages / ZERO pending turns.
   dispatchedFrames.length = 0;

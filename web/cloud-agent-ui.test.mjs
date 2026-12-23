@@ -130,7 +130,7 @@ test('resolveHostCapabilities handles cloud/none workspaceMode and relayOnly on 
   assert.equal(caps.supportsSteer, false);
   assert.equal(caps.allowLocalFolderPicker, false);
   assert.equal(caps.allowCloudUpload, false);
-  assert.equal(caps.allowQueue, false);
+  assert.equal(caps.allowQueue, true);
   assert.equal(caps.allowShare, false);
 
   const statelessHost = {
@@ -144,7 +144,7 @@ test('resolveHostCapabilities handles cloud/none workspaceMode and relayOnly on 
   assert.equal(statelessCaps.supportsMcp, true);
   assert.equal(statelessCaps.relayOnly, true);
   assert.equal(statelessCaps.allowCloudUpload, false);
-  assert.equal(statelessCaps.allowQueue, false);
+  assert.equal(statelessCaps.allowQueue, true);
   assert.equal(statelessCaps.allowShare, false);
 });
 

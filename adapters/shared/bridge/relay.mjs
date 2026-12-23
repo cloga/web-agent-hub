@@ -4,6 +4,8 @@ import { nativeContextReceiptFields } from './transport.mjs';
 const VALID_WORKSPACE_MODES = new Set(['local', 'cloud', 'none']);
 const MAX_RELAY_SESSIONS = 50;
 const MAX_RELAY_MESSAGES_PER_SESSION = 200;
+const MAX_RELAY_QUEUE_PER_SESSION = 50;
+const RELAY_EDIT_LOCK_TTL_MS = 60_000;
 const TRUTHY_ENV_VALUES = new Set(['1', 'true', 'yes', 'on']);
 const FALSY_ENV_VALUES = new Set(['0', 'false', 'no', 'off']);
 
@@ -160,6 +162,8 @@ export const relayMethods = {
     this._relaySessions = new Map();
     this._relaySessionIds = new Map();
     this._relayHistory = new Map();
+    this._relayQueues = new Map();
+    this._relayQueueClientIds = new Map();
   },
 
   _markRelaySession(sessionId) {
@@ -237,6 +241,10 @@ export const relayMethods = {
 
   _recordRelayUserPrompt(sessionId, turnId, payload) {
     if (!this._isRelayOnlyTurn(payload, sessionId)) return;
+    const existing = this._relayHistory?.get(sessionId);
+    if (turnId && Array.isArray(existing) && existing.some((m) => m && m.role === 'user' && m.turnId === turnId)) {
+      return;
+    }
     const prompt = String(payload?.prompt || '');
     const model = String(payload?.model || '').trim().slice(0, 80);
     this._recordRelayMessage(sessionId, {
@@ -247,6 +255,326 @@ export const relayMethods = {
       createdAt: new Date().toISOString(),
       ...(model ? { model } : {}),
     });
+  },
+
+  _relayQueuedTurnCount() {
+    if (!this._relayQueues) return 0;
+    let total = 0;
+    for (const entry of this._relayQueues.values()) {
+      total += Array.isArray(entry?.items) ? entry.items.length : 0;
+    }
+    return total;
+  },
+
+  _getRelayQueueState(sessionId, { create = false } = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid || !this._relayQueues) return null;
+    let state = this._relayQueues.get(sid) || null;
+    if (!state && create) {
+      state = { version: 0, items: [], editLock: null };
+      lruSet(this._relayQueues, sid, state, MAX_RELAY_SESSIONS);
+    }
+    if (state && state.editLock) {
+      const expiresAt = Date.parse(state.editLock.expiresAt || '');
+      if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+        state.editLock = null;
+      }
+    }
+    return state;
+  },
+
+  _buildRelayQueueSnapshot(sessionId) {
+    const sid = String(sessionId || '').trim();
+    const state = this._getRelayQueueState(sid, { create: false });
+    const items = Array.isArray(state?.items) ? state.items : [];
+    return {
+      sessionId: sid,
+      queuedTurns: items.map((item) => ({
+        id: item.id,
+        sessionId: sid,
+        prompt: item.prompt,
+        createdAt: item.createdAt,
+        ...(item.model ? { model: item.model } : {}),
+        ...(item.subMode ? { subMode: item.subMode } : {}),
+        ...(item.executionMode ? { executionMode: item.executionMode } : {}),
+        ...(item.replyTo ? { replyTo: item.replyTo } : {}),
+        ...(item.clientItemId ? { clientItemId: item.clientItemId } : {}),
+      })),
+      queueVersion: state ? state.version : 0,
+      queueEditLock: state?.editLock ? { ...state.editLock } : null,
+      queuePaused: null,
+      relayOnly: true,
+    };
+  },
+
+  _publishRelayQueueSnapshot(sessionId, { bumpVersion = true } = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return null;
+    const state = this._getRelayQueueState(sid, { create: true });
+    if (bumpVersion) state.version = Number(state.version || 0) + 1;
+    lruSet(this._relayQueues, sid, state, MAX_RELAY_SESSIONS);
+    const snapshot = this._buildRelayQueueSnapshot(sid);
+    this.publishToSession(sid, 'session.queue.updated', '', snapshot);
+    return snapshot;
+  },
+
+  _buildRelayTurnEnvelopeFromQueueItem(sessionId, item, { deliveryMode = 'normal' } = {}) {
+    const turnId = item.turnId || `t_${item.id}`;
+    const externalSessionId = this._getRelayExternalSessionId(sessionId, item) || item.externalSessionId || '';
+    return {
+      v: '1.0',
+      type: 'turn.start',
+      ts: new Date().toISOString(),
+      sessionId,
+      turnId,
+      hostId: this.hostId,
+      ...(item.sessionGroup ? { sessionGroup: item.sessionGroup } : {}),
+      payload: {
+        prompt: item.prompt,
+        ...(item.model ? { model: item.model } : {}),
+        ...(item.subMode ? { subMode: item.subMode } : {}),
+        ...(item.namedAgentId ? { namedAgentId: item.namedAgentId } : {}),
+        ...(item.timeZone ? { timeZone: item.timeZone } : {}),
+        ...(Array.isArray(item.contextFileUrls) && item.contextFileUrls.length > 0 ? { contextFileUrls: item.contextFileUrls } : {}),
+        ...(item.reasoningEffort ? { reasoningEffort: item.reasoningEffort } : {}),
+        ...(externalSessionId ? { externalSessionId, dshSessionId: externalSessionId } : {}),
+        ...(item.replyTo ? { replyTo: item.replyTo } : {}),
+        workspacePath: item.workspacePath || '',
+        executionMode: item.executionMode || 'autopilot',
+        deliveryMode,
+        autoApprove: item.autoApprove === true,
+        reportFailureToHub: false,
+        ...(item.member ? { member: item.member } : {}),
+        ...(item.sessionGroup ? { sessionGroup: item.sessionGroup } : {}),
+        relayOnly: true,
+      },
+    };
+  },
+
+  _drainRelayQueue(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid || this.stopped || this.shuttingDown || this.draining) return false;
+    const state = this._getRelayQueueState(sid, { create: false });
+    if (!state || state.items.length === 0) return false;
+    if (this.activeSessionTurns?.has(sid) || this._reapingSessionLocks?.has(sid)) return false;
+    if (this.sessionQueues?.has(sid) && (this.sessionQueues.get(sid)?.length || 0) > 0) return false;
+    const head = state.items[0];
+    if (!head) return false;
+    // Pause auto-drain while the head item is actively locked for editing.
+    if (state.editLock && state.editLock.itemId === head.id) return false;
+    const turnEnv = this._buildRelayTurnEnvelopeFromQueueItem(sid, head, { deliveryMode: 'normal' });
+    if (typeof this._canAdmitTurn === 'function' && !this._canAdmitTurn(turnEnv)) return false;
+    state.items.shift();
+    if (state.editLock && state.editLock.itemId === head.id) state.editLock = null;
+    this._publishRelayQueueSnapshot(sid, { bumpVersion: true });
+    const userMsg = {
+      messageId: `m_${turnEnv.turnId}`,
+      turnId: turnEnv.turnId,
+      role: 'user',
+      content: head.prompt,
+      createdAt: new Date().toISOString(),
+      ...(head.model ? { model: head.model } : {}),
+      ...(head.replyTo ? { replyTo: head.replyTo } : {}),
+      relayOnly: true,
+    };
+    this._recordRelayUserPrompt(sid, turnEnv.turnId, turnEnv.payload);
+    this.publishToSession(sid, 'session.message', turnEnv.turnId, {
+      message: userMsg,
+      relayOnly: true,
+    });
+    this._runTurn(turnEnv).catch((err) => {
+      this.logger?.error?.('[web-agent-hub] relay queued turn error:', err);
+    });
+    return true;
+  },
+
+  _drainAllRelayQueues() {
+    if (!this._relayQueues || this.stopped || this.shuttingDown || this.draining) return;
+    for (const sid of [...this._relayQueues.keys()]) {
+      this._drainRelayQueue(sid);
+    }
+  },
+
+  async _handleRelayQueueCommand(env, { fromHub = false } = {}) {
+    if (!fromHub || env.hostId !== this.hostId) return;
+    const sid = String(env.sessionId || '').trim();
+    const p = env.payload && typeof env.payload === 'object' ? env.payload : {};
+    if (!sid || !this._isRelayOnlyTurn(p, sid)) return;
+    this._markRelaySession(sid);
+    const op = String(p.operation || '').trim().toUpperCase();
+
+    if (op === 'GET') {
+      const state = this._getRelayQueueState(sid, { create: true });
+      this.publishToSession(sid, 'session.queue.updated', '', this._buildRelayQueueSnapshot(sid));
+      if (state.items.length > 0) this._drainRelayQueue(sid);
+      return;
+    }
+
+    const state = this._getRelayQueueState(sid, { create: true });
+
+    if (op === 'POST') {
+      const prompt = String(p.prompt || '').trim();
+      if (!prompt) return;
+      const clientItemId = typeof p.clientItemId === 'string' ? p.clientItemId.trim().slice(0, 128) : '';
+      let clientMap = this._relayQueueClientIds.get(sid);
+      if (!clientMap) {
+        clientMap = new Map();
+        lruSet(this._relayQueueClientIds, sid, clientMap, MAX_RELAY_SESSIONS);
+      }
+      if (clientItemId && clientMap.has(clientItemId)) {
+        this._publishRelayQueueSnapshot(sid, { bumpVersion: false });
+        return;
+      }
+      if (state.items.length >= MAX_RELAY_QUEUE_PER_SESSION) {
+        this._publishRelayQueueSnapshot(sid, { bumpVersion: false });
+        return;
+      }
+      const itemId = String(p.itemId || `q_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`).trim().slice(0, 80);
+      const turnId = String(p.turnId || env.turnId || `t_${itemId}`).trim().slice(0, 96);
+      const item = {
+        id: itemId,
+        turnId,
+        clientItemId,
+        prompt,
+        createdAt: new Date().toISOString(),
+        model: typeof p.model === 'string' ? p.model.trim().slice(0, 120) : '',
+        subMode: typeof p.subMode === 'string' ? p.subMode.trim().slice(0, 64) : '',
+        namedAgentId: typeof p.namedAgentId === 'string' ? p.namedAgentId.trim().slice(0, 128) : '',
+        timeZone: typeof p.timeZone === 'string' ? p.timeZone.trim().slice(0, 64) : '',
+        contextFileUrls: Array.isArray(p.contextFileUrls) ? p.contextFileUrls.slice(0, 10) : [],
+        reasoningEffort: typeof p.reasoningEffort === 'string' ? p.reasoningEffort.trim().slice(0, 32) : '',
+        externalSessionId: typeof p.externalSessionId === 'string' ? p.externalSessionId.trim().slice(0, 128) : '',
+        replyTo: p.replyTo && typeof p.replyTo === 'object' ? p.replyTo : null,
+        workspacePath: typeof p.workspacePath === 'string' ? p.workspacePath : '',
+        executionMode: typeof p.executionMode === 'string' ? p.executionMode : 'autopilot',
+        autoApprove: p.autoApprove === true,
+        member: p.member && typeof p.member === 'object' ? p.member : null,
+        sessionGroup: typeof p.sessionGroup === 'string' ? p.sessionGroup : '',
+      };
+      state.items.push(item);
+      if (clientItemId) {
+        clientMap.set(clientItemId, itemId);
+        while (clientMap.size > 100) {
+          const oldest = clientMap.keys().next().value;
+          if (oldest === undefined) break;
+          clientMap.delete(oldest);
+        }
+      }
+      this._publishRelayQueueSnapshot(sid, { bumpVersion: true });
+      this._notifyActiveSessions?.();
+      this._drainRelayQueue(sid);
+      return;
+    }
+
+    if (op === 'PATCH') {
+      const itemId = String(p.itemId || '').trim();
+      const lockToken = typeof p.lockToken === 'string' ? p.lockToken.trim().slice(0, 128) : '';
+      let changed = false;
+
+      if (p.editLock === 'acquire' || p.editLock === 'refresh') {
+        if (itemId && lockToken && state.items.some((it) => it.id === itemId)) {
+          if (!state.editLock || state.editLock.lockToken === lockToken) {
+            state.editLock = {
+              itemId,
+              lockToken,
+              expiresAt: new Date(Date.now() + RELAY_EDIT_LOCK_TTL_MS).toISOString(),
+            };
+            changed = true;
+          }
+        }
+      }
+
+      if (itemId && typeof p.prompt === 'string') {
+        const idx = state.items.findIndex((it) => it.id === itemId);
+        const trimmed = p.prompt.trim();
+        if (idx >= 0 && trimmed && (!state.editLock || !lockToken || state.editLock.lockToken === lockToken)) {
+          state.items[idx] = { ...state.items[idx], prompt: trimmed };
+          changed = true;
+        }
+      }
+
+      if (itemId && Number.isInteger(p.targetIndex)) {
+        const idx = state.items.findIndex((it) => it.id === itemId);
+        if (idx >= 0 && p.targetIndex >= 0 && p.targetIndex < state.items.length && idx !== p.targetIndex) {
+          const [moved] = state.items.splice(idx, 1);
+          state.items.splice(p.targetIndex, 0, moved);
+          changed = true;
+        }
+      } else if (Array.isArray(p.order) && p.order.length > 0) {
+        const byId = new Map(state.items.map((it) => [it.id, it]));
+        const nextItems = [];
+        for (const id of p.order) {
+          const found = byId.get(id);
+          if (found) {
+            nextItems.push(found);
+            byId.delete(id);
+          }
+        }
+        for (const rest of byId.values()) nextItems.push(rest);
+        state.items = nextItems;
+        changed = true;
+      }
+
+      if (p.editLock === 'release') {
+        if (state.editLock && (!lockToken || state.editLock.lockToken === lockToken)) {
+          state.editLock = null;
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        this._publishRelayQueueSnapshot(sid, { bumpVersion: true });
+      }
+      this._drainRelayQueue(sid);
+      return;
+    }
+
+    if (op === 'DELETE') {
+      const itemId = String(p.itemId || '').trim();
+      if (itemId) {
+        const before = state.items.length;
+        state.items = state.items.filter((it) => it.id !== itemId);
+        if (state.editLock && state.editLock.itemId === itemId) state.editLock = null;
+        if (state.items.length !== before) {
+          this._publishRelayQueueSnapshot(sid, { bumpVersion: true });
+          this._notifyActiveSessions?.();
+        }
+      } else if (state.items.length > 0 || state.editLock) {
+        state.items = [];
+        state.editLock = null;
+        this._publishRelayQueueSnapshot(sid, { bumpVersion: true });
+        this._notifyActiveSessions?.();
+      }
+      return;
+    }
+
+    if (op === 'STEER') {
+      const itemId = String(p.itemId || '').trim();
+      if (!itemId) return;
+      const idx = state.items.findIndex((it) => it.id === itemId);
+      if (idx < 0) return;
+      const [item] = state.items.splice(idx, 1);
+      if (state.editLock && state.editLock.itemId === itemId) state.editLock = null;
+      this._publishRelayQueueSnapshot(sid, { bumpVersion: true });
+      this._notifyActiveSessions?.();
+      const turnEnv = this._buildRelayTurnEnvelopeFromQueueItem(sid, item, { deliveryMode: 'steer' });
+      const userMsg = {
+        messageId: `m_${turnEnv.turnId}`,
+        turnId: turnEnv.turnId,
+        role: 'user',
+        content: item.prompt,
+        createdAt: new Date().toISOString(),
+        ...(item.model ? { model: item.model } : {}),
+        ...(item.replyTo ? { replyTo: item.replyTo } : {}),
+        relayOnly: true,
+      };
+      this._recordRelayUserPrompt(sid, turnEnv.turnId, turnEnv.payload);
+      this.publishToSession(sid, 'session.message', turnEnv.turnId, {
+        message: userMsg,
+        relayOnly: true,
+      });
+      await this.handleEnvelope(turnEnv, { fromHub: true });
+    }
   },
 
   async _syncRelaySession(sessionId, payload) {
@@ -272,6 +600,10 @@ export const relayMethods = {
         historyRevision,
         relayOnly: true,
       });
+    }
+    const relayQueueState = this._getRelayQueueState(sessionId, { create: false });
+    if (relayQueueState && (relayQueueState.items.length > 0 || relayQueueState.version > 0)) {
+      this.publishToSession(sessionId, 'session.queue.updated', '', this._buildRelayQueueSnapshot(sessionId));
     }
     return true;
   },
