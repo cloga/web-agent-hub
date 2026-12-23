@@ -11,6 +11,9 @@ const { queueSnapshot } = require('../lib/sessionQueue');
 const { getStore } = require('../lib/store');
 const { mapWithConcurrency } = require('../lib/storeShared');
 const { handleProjectMemories } = require('./memory');
+const {
+  handleListProjectWorkflows, handleUpsertProjectWorkflow, handleResumeProjectWorkflow,
+} = require('../lib/workflowProjections');
 const { isInternalWorkOrder } = require('../lib/workOrderInbox');
 const { withSuperMasterLease } = require('../lib/superMasterSessions');
 const {
@@ -472,5 +475,17 @@ app.http('projectMemories', {
 app.http('projectMemoryItem', {
   methods: ['PATCH', 'DELETE'], route: 'projects/{projectId}/memories/{memoryId}', authLevel: 'anonymous', handler: handleProjectMemories,
 });
+app.http('projectWorkflows', {
+  methods: ['GET'], route: 'projects/{projectId}/workflows', authLevel: 'anonymous', handler: handleListProjectWorkflows,
+});
+app.http('projectWorkflowRun', {
+  methods: ['POST'], route: 'projects/{projectId}/workflows/{runId}', authLevel: 'anonymous', handler: handleUpsertProjectWorkflow,
+});
+app.http('projectWorkflowResume', {
+  methods: ['POST'], route: 'projects/{projectId}/workflows/{runId}/resume', authLevel: 'anonymous', handler: handleResumeProjectWorkflow,
+});
 
-module.exports = { handleProjects, handleProject, handleProjectCoordinator, handleProjectDirectory, handleProjectMemories, handleProjectPhases };
+module.exports = {
+  handleProjects, handleProject, handleProjectCoordinator, handleProjectDirectory, handleProjectMemories, handleProjectPhases,
+  handleListProjectWorkflows, handleUpsertProjectWorkflow, handleResumeProjectWorkflow,
+};

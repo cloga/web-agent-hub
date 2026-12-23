@@ -23,6 +23,7 @@ import { fingerprintRunawayArgs, fingerprintRunawayOutcome, hasRunawayOutcome } 
 import { guardCopilotToolResult, guardToolInputArgs, resolveToolGuardConfig } from '../../shared/toolGuards.mjs';
 import { TOOL_TRACE_ID_LIMIT } from '../../shared/tool-trace.mjs';
 import { classifyToolFailure, safeToolIdentifier } from '../../shared/tool-telemetry.mjs';
+import { createWorkflowRunTracker, executeWorkflowResume } from '../../shared/workflow.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -732,7 +733,7 @@ function hasCopilotProgress(type, data) {
   return /^assistant\.(?:message|reasoning)(?:_delta)?$/.test(type) && Boolean(data.deltaContent || data.content);
 }
 
-export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, onDeliveryLifecycle, onSubagentEvent } = {}) {
+export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, onDeliveryLifecycle, onSubagentEvent, onWorkflowEvent } = {}) {
   if (!ev || typeof ev !== 'object' || ev.checkpoint === true) return;
   const etype = String(ev.type || '');
   const data = ev.data && typeof ev.data === 'object' ? ev.data : ev;
@@ -947,6 +948,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     const argsHash = fingerprintRunawayArgs(data.arguments);
     onTool(label, { id: callId, phase: 'start', name: toolName, at: ev.timestamp,
       ...(argsHash !== undefined ? { runaway: { argsHash } } : {}) });
+    onWorkflowEvent?.({ toolName: rawName, phase: 'start', args: data.arguments, callId: id });
     if (lowerName === 'task_complete') {
       state.taskCompleteToolCalled = true;
       if (data.arguments && data.arguments.summary) {
@@ -991,6 +993,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
     }
     const resultContent = data.result?.content;
     const outcome = fingerprintCopilotOutcome(data, toolName);
+    onWorkflowEvent?.({ toolName, phase: 'finish', result: data.result, error: failed ? (data.error || data.result) : undefined, callId: id });
     const lifecycle = { id: callId, phase: 'finish', name: toolName, at: ev.timestamp, success: data.success,
       ...(hasRunawayOutcome(outcome) ? { runaway: outcome } : {}),
       ...(failed ? { errorKind: classifyToolFailure(data, data.result,
@@ -1402,6 +1405,7 @@ export function createCopilotRunner({
     signal,
     onDelta,
     onTool,
+    onWorkflowEvent,
     onApproval,
     interactiveWrap,
     leaseBudgets,
@@ -1567,6 +1571,7 @@ export function createCopilotRunner({
             if (status === 'completed') onTool(`${title} 完成，正在分析结果…`, lifecycle);
             else if (status === 'failed') onTool(`${title} 执行失败，正在调整…`, lifecycle);
             else onTool(`正在调用 ${title}…`, lifecycle);
+            onWorkflowEvent?.({ toolName: name, phase: terminal ? 'finish' : 'start', args: u.rawInput, result: u.rawOutput ?? u.content, error: status === 'failed' ? (u.error || u.rawOutput) : undefined, callId: id });
           }
         }
       }
@@ -1743,6 +1748,7 @@ export function createCopilotRunner({
     onReset,
     onTool,
     onSubagentEvent,
+    onWorkflowEvent,
     onDeliveryLifecycle,
     interactiveWrap,
     leaseBudgets,
@@ -1828,6 +1834,7 @@ export function createCopilotRunner({
           onReset,
           onTool,
           onSubagentEvent,
+          onWorkflowEvent,
           onDeliveryLifecycle,
         });
       } catch {
@@ -3422,6 +3429,7 @@ export function createCopilotRunner({
     const sid = opts?.externalSessionId || (opts?.sessionId ? sessionMap.get(opts.sessionId) : '');
     if (sid) await turnPool.detachSession(sid).catch(() => {});
   };
+  const activeWorkflowRuns = new Map();
 
   return {
     askAttemptEvidence: true,
@@ -3498,6 +3506,9 @@ export function createCopilotRunner({
     stop() {
       return Promise.all([quota.stop(), askPool.stop(), turnPool.stop(), mcpController.disposeAll()]);
     },
+    resumeWorkflow(opts = {}) {
+      return executeWorkflowResume(opts, { activeWorkflowRuns, runTurn: (ctx) => this.runTurn(ctx), defaultWorkspaceDir: process.cwd() });
+    },
     async runTurn(turnCtx) {
       if (ownerOnly && (!turnCtx.member || turnCtx.member.role !== 'owner')) {
         throw new Error('安全策略拦截：Copilot 节点默认仅允许管理员（owner）使用。');
@@ -3517,8 +3528,10 @@ export function createCopilotRunner({
         }
       }
       const epochNum = Number(turnCtx.sessionEpoch || 0);
+      const wfTracker = turnCtx.onWorkflowUpdate ? createWorkflowRunTracker({ activeRuns: activeWorkflowRuns, sessionId: turnCtx.hubSessionId || turnCtx.sessionId, projectId: turnCtx.projectId || '', hostId: turnCtx.hostId || '', onWorkflowUpdate: turnCtx.onWorkflowUpdate }) : null;
       const effectiveCtx = {
         ...turnCtx,
+        ...(wfTracker ? { onWorkflowEvent: (ev) => wfTracker.observe(ev) } : {}),
         leaseBudgets,
         ...(turnCtx.isSuperMasterAsk ? { executionMode: 'readonly', autoApprove: false } : {}),
         ...(isolatedReport ? { externalSessionId: '', nativeContextEligible: false } : {}),

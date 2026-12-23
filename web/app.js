@@ -14162,6 +14162,10 @@
       serverQueue.accept(env.payload, env.sessionId);
       return;
     }
+    if (env.type === 'workflow.run.update') {
+      window.HubWorkflowUI?.applyLiveUpdate(env.payload);
+      return;
+    }
     if (env.type === 'session.phase.changed' && env.sessionId === env.payload?.previousSessionId) {
       void followAutomaticCoordinatorPhase(env.payload).catch((error) =>
         console.warn('[coordinator-phase] Waiting for history to reconcile the new phase.', error.message));

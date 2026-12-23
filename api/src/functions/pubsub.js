@@ -13,9 +13,10 @@ const { getStore } = require('../lib/store');
 const { createClientAccessUrl, sendToGroup } = require('../lib/webPubSub');
 const { getRoomHostIds, resolveParticipantHostId } = require('../lib/groupChat');
 const { isRelayOnlySnapshot } = require('../lib/cloudAgentSanitizers');
+const { validateLimitsOverride } = require('../lib/workflowProjections');
 
 const COMMAND_TYPES = new Set([
-  'mcp.list', 'mcp.reconnect', 'turn.cancel', 'turn.approval_decision', 'turn.question_answer', 'file.fetch',
+  'mcp.list', 'mcp.reconnect', 'turn.cancel', 'turn.approval_decision', 'turn.question_answer', 'file.fetch', 'workflow.resume',
 ]);
 const response = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
 const object = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -50,6 +51,22 @@ function commandPayload(type, raw, context) {
     return {
       requestId: raw.requestId, path: raw.path, workspacePath,
       member: { memberId: member.memberId, role: member.role, workspaceKey: member.workspaceKey },
+    };
+  }
+  if (type === 'workflow.resume') {
+    if (!id(raw.runId)) return null;
+    if (raw.projectId !== undefined && !text(raw.projectId, 128)) return null;
+    let limits;
+    if (raw.limits !== undefined) {
+      const checked = validateLimitsOverride(raw.limits);
+      if (!checked.ok) return null;
+      limits = checked.limits;
+    }
+    return {
+      runId: raw.runId,
+      ...(raw.projectId ? { projectId: raw.projectId } : {}),
+      ...(limits ? { limits } : {}),
+      approvedBy: member.memberId,
     };
   }
   if (type === 'mcp.reconnect' && !text(raw.serverId, 120)) return null;
