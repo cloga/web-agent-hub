@@ -477,7 +477,8 @@ test('a queued Project Lead grant runs separately and the next Steer cannot inhe
 
 test('one-turn local edit authorizes the active successor of an automatically archived Project Lead', async (t) => {
   const store = await fixture(t, [...ownerMembers, { memberId: 'other', role: 'owner' }]);
-  const { rolloverCoordinatorAfterTurn } = require('../src/lib/coordinatorPhase');
+  const { rolloverProjectLead } = require('../src/lib/projectCoordinator');
+  const { withSuperMasterLease } = require('../src/lib/superMasterSessions');
   const submit = (sessionId, deliveryMode, memberId = 'owner') => routes.get('sessionTurnsSubmit').handler({
     ...req('POST', memberId, { prompt: 'Check the project', clientItemId: `grant-${deliveryMode}`,
       deliveryMode, allowLocalEditOnce: true, executionMode: 'hitl' }),
@@ -488,8 +489,10 @@ test('one-turn local edit authorizes the active successor of an automatically ar
   for (const deliveryMode of ['normal', 'queue', 'steer']) {
     const { projectId } = (await handleProjects(req('POST', 'owner', { ...input, slug: `grant-${deliveryMode}` }))).jsonBody.project;
     const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'copilot' }, projectId))).jsonBody;
-    await store.updateSession(sessionId, { nativeContextNeedsCheckpoint: true });
-    const { sessionId: successor } = await rolloverCoordinatorAfterTurn(store, await store.getSession(sessionId));
+    const { session: { sessionId: successor } } = await withSuperMasterLease(store, sessionId, async (leased) => rolloverProjectLead(
+      store, await store.getProject('owner', projectId), leased,
+      [await store.getHost('copilot')], { automaticReason: 'native_checkpoint_recovery' },
+    ));
     const archived = await store.createSession({ hostId: 'copilot', memberId: 'owner',
       sessionRole: PROJECT_COORDINATOR_ROLE, projectId, projectRepo: 'acme/platform' });
     await store.updateSession(archived.sessionId, { archivedAt: new Date().toISOString(),
@@ -1781,19 +1784,22 @@ test('Project Lead persists successful and failed Copilot native compaction', as
     assert.deepEqual(notice.compactMeta, { runnerEpoch: 1, reason: 'native_sdk_compaction', native: true,
       ...nativeCompaction, ...(!nativeContext ? { failed: true } : {}) });
     if (!nativeContext) {
-      const { phaseChange } = receipt.jsonBody;
-      assert.equal(phaseChange?.reason, 'native_checkpoint_recovery');
-      assert.equal((await store.getProject('owner', projectId)).coordinatorSessionId, phaseChange.sessionId);
-      assert.equal((await store.getSession(sessionId)).nextSessionId, phaseChange.sessionId);
-      const resumed = await handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'Continue on the new phase' }), params: { sessionId } });
+      assert.equal(receipt.jsonBody.phaseChange, undefined);
+      assert.equal((await store.getProject('owner', projectId)).coordinatorSessionId, sessionId);
+      assert.equal((await store.getSession(sessionId)).nativeContextNeedsCheckpoint, true);
+      const resumed = await handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'Continue on the same phase' }), params: { sessionId } });
       assert.equal(resumed.status, 202);
-      assert.equal(resumed.jsonBody.message.sessionId, phaseChange.sessionId);
-      assert.equal(resumed.jsonBody.session.projectId, projectId);
+      assert.equal(resumed.jsonBody.message.sessionId, sessionId);
+      const updatedLead = await store.getSession(sessionId);
+      assert.equal(updatedLead.runnerEpoch, 2);
+      assert.equal(updatedLead.projectId, projectId);
+      const checkpoint = (await store.listMessages(sessionId, 20)).filter((m) => m.compactMeta && !m.compactMeta.native).at(-1);
+      assert.match(checkpoint?.content || '', /已临时重建执行会话.*可开启新阶段/);
     }
   }
 });
 
-test('DSH Project Lead uses the Hub phase threshold without a native compaction event', async (t) => {
+test('DSH Project Lead uses in-place checkpoint on legacy pressure instead of auto-rolling phase', async (t) => {
   const store = await fixture(t, ownerMembers);
   const { projectId } = (await handleProjects(req('POST', 'owner', input))).jsonBody.project;
   const { sessionId } = (await handleProjectCoordinator(req('POST', 'owner', { hostId: 'dsh' }, projectId))).jsonBody;
@@ -1801,13 +1807,13 @@ test('DSH Project Lead uses the Hub phase threshold without a native compaction 
   await store.appendMessage(sessionId, { role: 'assistant', content: 'x'.repeat(80 * 1024) });
   const response = await handleSubmitTurn({ ...req('POST', 'owner', { prompt: 'Continue launch' }), params: { sessionId } });
   assert.equal(response.status, 202);
-  const nextId = response.jsonBody.message.sessionId;
-  assert.notEqual(nextId, sessionId);
-  assert.equal(response.jsonBody.phaseChange.reason, 'legacy_pressure');
+  assert.equal(response.jsonBody.message.sessionId, sessionId);
+  assert.equal(response.jsonBody.phaseChange, undefined);
+  assert.equal((await store.getSession(sessionId)).runnerEpoch, 2);
   const [delivery] = await store.listPendingTurns('dsh');
-  assert.equal(delivery.sessionId, nextId);
+  assert.equal(delivery.sessionId, sessionId);
   assert.match(delivery.envelope.payload.prompt, /Keep the launch goal/);
-  assert.ok(!(await store.listMessages(sessionId, 20)).some((message) => message.compactMeta));
+  assert.ok((await store.listMessages(sessionId, 20)).some((message) => message.compactMeta?.reason === 'legacy_pressure'));
 });
 
 test('Project Lead switches matching hosts, fails over, then hands off to a private phase', async (t) => {

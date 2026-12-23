@@ -3703,11 +3703,12 @@ test('cold SWA follow-up flush isolates a slow reread and queues its due sibling
   const readyHook = (await read(...ready)).followupHook;
   assert.equal(readyHook.status, 'enqueued');
   const pending = await cold.getPendingTurn('sm-host', readyHook.wakeTurnId);
-  const nextId = (await cold.getSession(smSession.sessionId)).nextSessionId;
-  assert.ok(nextId);
-  assert.equal(pending.sessionId, nextId);
+  const smAfter = await cold.getSession(smSession.sessionId);
+  assert.equal(smAfter.nextSessionId || '', '');
+  assert.equal(smAfter.runnerEpoch, 2);
+  assert.equal(pending.sessionId, smSession.sessionId);
   // Settle the first wake turn so single-flight permits the recovered slow hook on the next sweep.
-  await cold.updateSession(nextId, { queueActiveTurns: {}, superMasterActiveTurns: {} });
+  await cold.updateSession(smSession.sessionId, { queueActiveTurns: {}, superMasterActiveTurns: {} });
 
   const recovered = coldRoomSweepStore(cold);
   t.mock.timers.tick(FOLLOWUP_BATCH_WINDOW_MS);

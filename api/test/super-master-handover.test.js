@@ -794,31 +794,29 @@ test('native context exceeds 1,000 messages and 2 MiB without rotating until man
 
 const nativeContextLoss = { role: 'system', status: 'failed', failurePhase: 'native_context', zeroSideEffect: true };
 
-test('native context loss opens a new idle Chief phase and transparently routes the next input', async (t) => {
+test('native context loss stays on the current Chief phase and recovers in-place on the next input', async (t) => {
   const { store, submit, reply, sent } = await fixture(t);
   const first = await submit('Bind native context');
   await reply(first.jsonBody.turnId, 'a', 'Ready', 'sm', { nativeContext: true, externalSessionId: 'native-original' });
   const next = await submit('Lose native context proof on closeout');
   const completed = await reply(next.jsonBody.turnId, 'a', 'Finished without native proof');
-  const change = completed.jsonBody.phaseChange;
-  assert.deepEqual(change, { previousSessionId: 'sm', sessionId: change?.sessionId,
-    automatic: true, reason: 'native_checkpoint_recovery' });
-  assert.ok(change.sessionId && change.sessionId !== 'sm');
-  assert.ok((await store.getSession('sm')).archivedAt);
+  assert.equal(completed.jsonBody.phaseChange, undefined);
+  assert.ok(!(await store.getSession('sm')).archivedAt);
+  assert.equal((await store.getSession('sm')).nativeContextNeedsCheckpoint, true);
   assert.ok(await store.getMessage('sm', completed.jsonBody.message.messageId));
   assert.equal((await reply(next.jsonBody.turnId, 'a', 'Duplicate callback')).jsonBody.message.messageId,
     completed.jsonBody.message.messageId);
-  const [notice] = (await store.listMessages(change.sessionId)).filter((message) => message.resetMeta);
-  assert.match(notice.content, /Hub 已自动开启新阶段/);
-  assert.deepEqual(notice.resetMeta, { previousSessionId: 'sm', automatic: true, reason: 'native_checkpoint_recovery' });
-  const resumed = await submit('Send from a stale Chief tab');
-  assert.equal(resumed.jsonBody.message.sessionId, change.sessionId);
-  assert.deepEqual(resumed.jsonBody.phaseChange, change);
-  assert.deepEqual(sent.find((e) => e.type === 'session.phase.changed').payload, change);
-  assert.equal(sent.filter((e) => e.type === 'turn.start' && e.sessionId === change.sessionId).length, 1);
+  const resumed = await submit('Continue on the same Chief phase');
+  assert.equal(resumed.jsonBody.message.sessionId, 'sm');
+  assert.equal(resumed.jsonBody.phaseChange, undefined);
+  assert.equal(resumed.jsonBody.session.runnerEpoch, 2);
+  const [notice] = (await store.listMessages('sm')).filter((message) => message.compactMeta?.reason === 'native_checkpoint_recovery');
+  assert.match(notice?.content || '', /已临时重建执行会话.*可开启新阶段/);
+  assert.equal(sent.find((e) => e.type === 'session.phase.changed'), undefined);
+  assert.equal(sent.filter((e) => e.type === 'turn.start' && e.sessionId === 'sm').at(-1).payload.runnerEpoch, 2);
 });
 
-test('native context gives the replacement epoch a turn before applying legacy pressure', async (t) => {
+test('native context gives the replacement epoch a turn before applying legacy pressure in-place', async (t) => {
   const { store, submit, reply, compact, sent } = await fixture(t);
   const initial = await submit('Bind the original runner');
   await reply(initial.jsonBody.turnId, 'a', 'Ready', 'sm', { nativeContext: true, externalSessionId: 'native-original' });
@@ -834,12 +832,11 @@ test('native context gives the replacement epoch a turn before applying legacy p
   })).status, 409);
 
   const closed = await reply(fresh.jsonBody.turnId, 'a', 'Ready without SDK proof');
-  const { sessionId, reason } = closed.jsonBody.phaseChange;
-  assert.equal(reason, 'legacy_pressure');
-  await submit('Legacy path after the first unverified closeout', sessionId);
+  assert.equal(closed.jsonBody.phaseChange, undefined);
+  await submit('Legacy path after the first unverified closeout', 'sm');
   const legacy = sent.filter((event) => event.type === 'turn.start').at(-1);
-  assert.equal(legacy.sessionId, sessionId);
-  assert.equal(legacy.payload.runnerEpoch, 1);
+  assert.equal(legacy.sessionId, 'sm');
+  assert.equal(legacy.payload.runnerEpoch, 3);
 });
 
 test('a waiting Chief input keeps its session and gets a checkpoint notice when native proof is lost', async (t) => {
@@ -1220,16 +1217,16 @@ test('native context never replays without the execution-only page snapshot', as
 
 test('native context recovery does not replay a possibly side-effecting or mid-turn failure', async (t) => {
   const { store, submit, reply, sent } = await fixture(t);
-  let sessionId = 'sm';
   for (const extra of [{ ...nativeContextLoss, zeroSideEffect: false }, { ...nativeContextLoss, failurePhase: 'mid_turn' }]) {
-    const turn = await submit('Do not silently replay', sessionId);
+    const turn = await submit('Do not silently replay', 'sm');
+    const epochBeforeReply = (await store.getSession('sm')).runnerEpoch;
     const count = sent.filter((event) => event.type === 'turn.start').length;
-    const receipt = await reply(turn.jsonBody.turnId, 'a', 'A real error', sessionId, extra);
+    const receipt = await reply(turn.jsonBody.turnId, 'a', 'A real error', 'sm', extra);
     assert.equal(receipt.status, 201);
     assert.equal(receipt.jsonBody.nativeContextReplayed, undefined);
-    assert.equal((await store.getSession(sessionId)).runnerEpoch, 1);
+    assert.equal(receipt.jsonBody.phaseChange, undefined);
+    assert.equal((await store.getSession('sm')).runnerEpoch, epochBeforeReply);
     assert.equal(sent.filter((event) => event.type === 'turn.start').length, count);
-    sessionId = receipt.jsonBody.phaseChange?.sessionId || sessionId;
   }
 });
 
@@ -2219,11 +2216,8 @@ test('native context does not rotate a cold replacement again for an adjacent ba
   assert.equal(failed.nativeContextNeedsCheckpoint, true);
   assert.equal(sent.some((event) => event.turnId?.startsWith('t_native_wake_')), false);
 
-  const { phaseChange } = rejected.jsonBody;
-  assert.equal(phaseChange?.reason, 'native_checkpoint_recovery');
-  const successor = await store.getSession(phaseChange.sessionId);
-  assert.equal(successor.runnerEpoch, 1);
-  assert.notEqual(successor.nativeContextNeedsCheckpoint, true);
+  assert.equal(rejected.jsonBody.phaseChange, undefined);
+  assert.ok(!failed.archivedAt);
   assert.equal((await store.listMessages('sm')).filter((message) => message.compactMeta).length, 1);
 });
 
@@ -2812,7 +2806,7 @@ test('cloud memory survives actual host switching and rollover on the first new 
     /Keep this cloud decision across hosts and phases/);
 });
 
-test('legacy context pressure preserves a busy queue and starts a phase when safe', async (t) => {
+test('legacy context pressure preserves a busy queue and checkpoints in-place when safe', async (t) => {
   const { store, submit, compact, headers, reply, sent } = await fixture(t);
   for (let i = 0; i < 60; i++) await store.appendMessage('sm', msg(`m${i}`, i % 2 ? 'assistant' : 'user', `History ${i}`, `t${Math.floor(i / 2)}`));
   await store.updateSession('sm', { superMasterActiveTurns: { running: { hostId: 'a' } } });
@@ -2821,27 +2815,26 @@ test('legacy context pressure preserves a busy queue and starts a phase when saf
   assert.equal(blocked.jsonBody.session.sessionId, 'sm');
   assert.equal(blocked.jsonBody.session.runnerEpoch, 1);
   await handleStopSession(req({}, headers, { sessionId: 'sm' }));
-  const next = await submit('Trigger safe automatic handover');
+  const next = await submit('Trigger safe in-place checkpoint');
   assert.equal(next.status, 202);
-  const sessionId = next.jsonBody.session.sessionId;
-  assert.notEqual(sessionId, 'sm');
-  assert.equal(next.jsonBody.session.runnerEpoch, 1);
-  assert.equal(next.jsonBody.previousSession.sessionId, 'sm');
-  assert.ok((await store.getSession(sessionId)).queueActiveTurns[next.jsonBody.turnId]);
+  assert.equal(next.jsonBody.session.sessionId, 'sm');
+  assert.equal(next.jsonBody.phaseChange, undefined);
+  assert.equal(next.jsonBody.session.runnerEpoch, 2);
+  assert.ok((await store.getSession('sm')).queueActiveTurns[next.jsonBody.turnId]);
   assert.ok((await store.listMessages('sm', 500)).length >= 60);
-  assert.match(next.jsonBody.session.handoverSummary, /Queued, not rolled/);
-  assert.equal(store.sessions.size, 2);
+  assert.equal(store.sessions.size, 1);
   const { handleSessionQueue } = require('../src/functions/sessionQueue');
-  const queued = await handleSessionQueue(req({ prompt: 'Queued after handover', clientItemId: 'after-rollover' },
+  const queued = await handleSessionQueue(req({ prompt: 'Queued after checkpoint', clientItemId: 'after-checkpoint' },
     headers, { sessionId: 'sm' }), { operation: 'POST' });
   assert.equal(queued.status, 201);
-  assert.equal(queued.jsonBody.sessionId, sessionId);
-  await reply(next.jsonBody.turnId, 'a', 'Reply', sessionId);
-  const stale = await reply(blocked.jsonBody.turnId, 'a', 'Obsolete output must never enter history');
-  assert.equal(stale.status, 409);
-  assert.equal((await store.getSession(sessionId)).queuedTurns.length, 0);
-  assert.match(sent.filter((event) => event.type === 'turn.start').at(-1).payload.prompt, /Queued after handover/);
-  assert.ok(!(await store.listMessages('sm', 500)).some((message) => message.content.includes('Obsolete output must never enter history')));
+  assert.equal(queued.jsonBody.sessionId, 'sm');
+  await reply(next.jsonBody.turnId, 'a', 'Reply', 'sm');
+  await reply(blocked.jsonBody.turnId, 'a', 'Stopped', 'sm', { status: 'stopped' });
+  assert.equal((await store.getSession('sm')).queuedTurns.length, 0);
+  const lastStart = sent.filter((event) => event.type === 'turn.start').at(-1);
+  assert.equal(lastStart.payload.runnerEpoch, 2);
+  assert.match(lastStart.payload.prompt, /Queued after checkpoint/);
+  assert.ok((await store.listMessages('sm', 500)).some((message) => message.compactMeta?.reason === 'legacy_pressure'));
 });
 
 test('manual rollover resumes a durable intent and keeps the archive and two-stage handover reachable', async (t) => {
@@ -3202,24 +3195,26 @@ test('rollover endpoint rejects anonymous, non-Super-Master, verifier and non-ow
   assert.equal((await rollover()).status, 403);
 });
 
-test('40 new conversation messages and 80 KiB of text trigger distinct idle phases', async (t) => {
+test('40 new conversation messages and 80 KiB of text trigger distinct in-place checkpoints without auto-rolling phase', async (t) => {
   const { store, submit, reply, sent } = await fixture(t);
   for (let i = 0; i < 40; i++) await store.appendMessage('sm', msg(`pressure${i}`, i % 2 ? 'assistant' : 'user', 'x', `p${i >> 1}`));
   const turn = await submit('Boundary');
-  const phaseId = turn.jsonBody.session.sessionId;
-  assert.equal(turn.jsonBody.phaseChange.reason, 'legacy_pressure');
-  await reply(turn.jsonBody.turnId, 'a', 'Reply', phaseId);
-  const unchanged = await submit('Small delta', phaseId);
-  assert.equal(unchanged.jsonBody.session.sessionId, phaseId);
-  await reply(unchanged.jsonBody.turnId, 'a', 'Reply', phaseId);
-  await store.appendMessage(phaseId, msg('large', 'assistant', 'x'.repeat(80 * 1024)));
-  const large = await submit('Large text boundary', phaseId);
-  assert.equal(large.jsonBody.phaseChange.reason, 'legacy_pressure');
-  const lastId = large.jsonBody.session.sessionId;
-  assert.notEqual(lastId, phaseId);
+  assert.equal(turn.jsonBody.session.sessionId, 'sm');
+  assert.equal(turn.jsonBody.phaseChange, undefined);
+  assert.equal(turn.jsonBody.session.runnerEpoch, 2);
+  await reply(turn.jsonBody.turnId, 'a', 'Reply', 'sm');
+  const unchanged = await submit('Small delta', 'sm');
+  assert.equal(unchanged.jsonBody.session.sessionId, 'sm');
+  assert.equal(unchanged.jsonBody.session.runnerEpoch, 2);
+  await reply(unchanged.jsonBody.turnId, 'a', 'Reply', 'sm');
+  await store.appendMessage('sm', msg('large', 'assistant', 'x'.repeat(80 * 1024)));
+  const large = await submit('Large text boundary', 'sm');
+  assert.equal(large.jsonBody.session.sessionId, 'sm');
+  assert.equal(large.jsonBody.phaseChange, undefined);
+  assert.equal(large.jsonBody.session.runnerEpoch, 3);
   const starts = sent.filter((e) => e.type === 'turn.start');
   assert.deepEqual(starts.map((e) => [e.sessionId, e.sessionGroup, e.payload.runnerEpoch]),
-    [[phaseId, `session:${phaseId}`, 1], [phaseId, `session:${phaseId}`, 1], [lastId, `session:${lastId}`, 1]]);
+    [['sm', 'session:sm', 2], ['sm', 'session:sm', 2], ['sm', 'session:sm', 3]]);
 });
 
 test('long system work-order cards become pointers, while large/cross-epoch/missing deltas warm-start', () => {
@@ -3665,8 +3660,9 @@ test('issue-280: hidden follow-up completion cleans nativeWakeOutboxId, and patr
   const smAfter = await store.getSession('sm');
   assert.ok(smAfter.superMasterRetiredTurns?.some((entry) => entry.turnId === lostTurnId && entry.hostId === 'a'));
   assert.equal(smAfter.nativeContextSessionId || '', '');
-  assert.equal(sent.at(-1).sessionId, smAfter.nextSessionId);
-  assert.equal(sent.at(-1).payload.runnerEpoch, 1);
+  assert.equal(smAfter.nextSessionId || '', '');
+  assert.equal(sent.at(-1).sessionId, 'sm');
+  assert.equal(sent.at(-1).payload.runnerEpoch, 2);
 
   // Part D: exhausting maxWakeAttempts also retires the lost active turn slot so the session is never wedged.
   const finalTurnId = recovered.followupHook.wakeTurnId;
@@ -3680,7 +3676,7 @@ test('issue-280: hidden follow-up completion cleans nativeWakeOutboxId, and patr
     nowMs: now0 + 2 * (FOLLOWUP_MISSED_CHECK_MS + 1000),
   });
   assert.equal(exhausted.followupHook.status, 'blocked');
-  const smExhausted = await store.getSession(smAfter.nextSessionId);
+  const smExhausted = await store.getSession('sm');
   assert.equal(smExhausted.superMasterActiveTurns?.[finalTurnId], undefined);
   assert.equal(smExhausted.queueActiveTurns?.[finalTurnId], undefined);
 });
