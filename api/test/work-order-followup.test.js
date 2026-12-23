@@ -959,13 +959,12 @@ test('AC1-AC4 HTTP E2E: API register/query/cancel/stop + verified wake + followu
     assert.equal(verifyA.status, 200);
     const pendingOnSm = await store.listPendingTurns('host_sm');
     assert.equal(pendingOnSm.length, 1, 'Verified A must enqueue real Super Master wake turn');
-    const archived = await store.getSession(sm.sessionId);
-    const nextId = archived.nextSessionId;
-    assert.ok(archived.archivedAt && nextId);
-    assert.equal(archived.automaticRolloverReason, 'native_checkpoint_recovery');
-    assert.equal(pendingOnSm[0].sessionId, nextId, 'The wake must target the new phase');
-    assert.equal(pendingOnSm[0].envelope.payload.runnerEpoch, 1);
-    assert.notEqual((await store.getSession(nextId)).nativeContextNeedsCheckpoint, true);
+    const currentSm = await store.getSession(sm.sessionId);
+    const nextId = sm.sessionId;
+    assert.ok(!currentSm.archivedAt && !currentSm.nextSessionId, 'Phase rollover is manual-first; wake recovers in-place');
+    assert.equal(pendingOnSm[0].sessionId, nextId, 'The wake must target the same Chief phase');
+    assert.equal(pendingOnSm[0].envelope.payload.runnerEpoch, 2);
+    assert.notEqual(currentSm.nativeContextNeedsCheckpoint, true);
     assert.equal(verifyA.jsonBody.workOrder.followupHook.status, FOLLOWUP_STATUSES.ENQUEUED);
 
     // Reconciler tick during active enqueue produces zero duplicate wakes

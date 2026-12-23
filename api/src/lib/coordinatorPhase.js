@@ -4,7 +4,6 @@ const { canMemberAccessSession, loadMembers } = require('./auth');
 const { buildEnvelope, EVENT_TYPES, sessionGroup } = require('./protocol');
 const { activeProjectForLead, isProjectCoordinator, isInteractiveProjectLead, matchesCoordinator } = require('./projects');
 const { rolloverProjectLead } = require('./projectCoordinator');
-const { coordinatorContextSwitchReason } = require('./coordinatorContext');
 const { hasSuperMasterPhaseQueueWork, isOrdinarySuperMaster,
   isInteractiveSuperMasterSession } = require('./superMaster');
 const { rolloverSuperMaster, withSuperMasterLease } = require('./superMasterSessions');
@@ -16,20 +15,18 @@ function automaticPhaseInfo({ session, previousSession }) {
     automatic: true, reason: previousSession.automaticRolloverReason };
 }
 
-async function rolloverCoordinatorIfNeeded(store, session, member, nodeMap, hostMap, { messages } = {}) {
+async function rolloverCoordinatorIfNeeded(store, session, member, nodeMap, hostMap) {
   const recoveringIntent = session.rolloverTargetId && session.automaticRolloverReason;
+  // Phase rollover is manual-first; only finish an already-recorded automatic rollover intent.
+  if (!recoveringIntent) return null;
   const lead = isProjectCoordinator(session);
-  if (session.memberId !== member.memberId || (session.archivedAt && !recoveringIntent)
-    || (!recoveringIntent && !(isInteractiveSuperMasterSession(session) || isInteractiveProjectLead(session)))
+  if (session.memberId !== member.memberId
     || hasSuperMasterPhaseQueueWork(session)
     || !canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) return null;
 
-  const project = lead ? (recoveringIntent ? await store.getProject(session.memberId, session.projectId)
-    : await activeProjectForLead(store, session)) : null;
+  const project = lead ? await store.getProject(session.memberId, session.projectId) : null;
   if (lead && (!project || project.archived || project.coordinatorPending || !matchesCoordinator(project, session))) return null;
-  messages ??= (await store.listMessagePage(session.sessionId, { limit: 80 })).messages;
-  const reason = recoveringIntent || coordinatorContextSwitchReason(session, messages, hostMap.get(session.hostId));
-  if (!reason) return null;
+  const reason = recoveringIntent;
 
   let phase;
   if (lead) {
@@ -63,8 +60,8 @@ async function rolloverCoordinatorIfNeeded(store, session, member, nodeMap, host
 async function prepareCoordinatorIngress(store, session, member, nodeMap, hostMap, clientItemId) {
   if (session.memberId !== member.memberId || !(isOrdinarySuperMaster(session) || isProjectCoordinator(session))) return null;
   if (hasSuperMasterPhaseQueueWork(session)) return null;
-  const messages = (await store.listMessagePage(session.sessionId, { limit: 80 })).messages;
-  if (!session.automaticRolloverReason && !coordinatorContextSwitchReason(session, messages, hostMap.get(session.hostId))) return null;
+  // Phase rollover is manual-first; only follow or finish an already-recorded automatic rollover.
+  if (!session.automaticRolloverReason) return null;
   return withSuperMasterLease(store, session.sessionId, async (current) => {
     if (clientItemId && current.queueReceipts?.some((receipt) =>
       receipt.memberId === member.memberId && receipt.clientItemId === clientItemId)) return null;
