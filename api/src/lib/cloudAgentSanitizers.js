@@ -90,10 +90,12 @@ function sanitizeHostSubModes(raw) {
     if (!id || !label || seen.has(id)) continue;
     seen.add(id);
     const group = cleanSingleLineText(item.group, 64);
+    const hasSupportsModelSwitch = typeof item.supportsModelSwitch === 'boolean';
     out.push({
       id,
       label,
       ...(group ? { group } : {}),
+      ...(hasSupportsModelSwitch ? { supportsModelSwitch: item.supportsModelSwitch } : {}),
     });
     if (out.length >= 20) break;
   }
@@ -118,6 +120,22 @@ function sanitizeHostModels(raw) {
       const group = cleanSingleLineText(item.group, 64);
       if (group) next.group = group;
       else delete next.group;
+    }
+    if (Object.hasOwn(item, 'subModes')) {
+      if (Array.isArray(item.subModes)) {
+        const cleanedSubModes = [];
+        const seenModes = new Set();
+        for (const modeId of item.subModes.slice(0, 20)) {
+          const clean = cleanSingleLineText(modeId, 64);
+          if (!clean || seenModes.has(clean)) continue;
+          seenModes.add(clean);
+          cleanedSubModes.push(clean);
+        }
+        if (cleanedSubModes.length) next.subModes = cleanedSubModes;
+        else delete next.subModes;
+      } else {
+        delete next.subModes;
+      }
     }
     out.push(next);
   }

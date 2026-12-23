@@ -397,6 +397,7 @@
     qrCountdownTimer: null,
     hosts: [],
     selectedHostId: 'home-pc',
+    selectedSubMode: '',
     selectedModel: '',
     executionMode: (() => {
       try {
@@ -785,6 +786,7 @@
     workordersJumpSourceBtn: document.getElementById('workorders-jump-source-btn'),
     workordersDetailBody: document.getElementById('workorders-detail-body'),
     transportPill: document.getElementById('transport-pill'),
+    subModeSelect: document.getElementById('submode-select'),
     modelSelect: document.getElementById('model-select'),
     messages: document.getElementById('messages'),
     turnRail: document.getElementById('turn-rail'),
@@ -3907,13 +3909,36 @@
     const editable = canEditComposerPreferences(session);
     const pending = editable && savingComposerPreferences.get(`${session.sessionId}:model`);
     const pref = editable ? pending || session.chatPreferences?.model?.value : null;
+    let savedSubMode = state.selectedSubMode;
     let legacyModel = '';
-    if (host) { try { legacyModel = localStorage.getItem(`web_agent_hub_model:${host.hostId}`) || ''; } catch {} }
+    if (host) {
+      if (!savedSubMode) {
+        try { savedSubMode = localStorage.getItem(`web_agent_hub_submode:${host.hostId}`) || ''; } catch {}
+      }
+      try { legacyModel = localStorage.getItem(`web_agent_hub_model:${host.hostId}`) || ''; } catch {}
+    }
+    const subModeResult = window.CloudAgentUi.populateSubModeSelect(els.subModeSelect, {
+      host, session, selected: savedSubMode,
+    });
+    state.selectedSubMode = subModeResult.selectedSubMode;
+    updateSubModeSelectLabel();
+
     const saved = pref?.mode === 'automatic' ? '' : pref?.mode === 'pinned' ? pref.id : session?.preferredModel || legacyModel;
     state.selectedModel = window.CloudAgentUi.populateModelSelect(els.modelSelect, {
       host, session, editable, pending, pref, selected: saved === 'auto' ? '' : saved,
+      subMode: state.selectedSubMode,
+      subModes: subModeResult.subModes,
     }).selectedModel;
     updateModelSelectLabel();
+  }
+
+  function updateSubModeSelectLabel() {
+    if (!els.subModeSelect) return;
+    const option = els.subModeSelect.selectedOptions?.[0];
+    if (!option) return;
+    const label = `当前 Agent 模式：${option.textContent}`;
+    els.subModeSelect.setAttribute('aria-label', label);
+    els.subModeSelect.title = label;
   }
 
   function composerModelOverride(session) {
@@ -9777,6 +9802,7 @@
           if (record.sessionId === state.activeSessionId) applyActiveStreamSnapshot(record.sessionId);
         }
         if (isProjectLead(record) && record.sessionId === state.activeSessionId) {
+          state.selectedSubMode = '';
           state.selectedModel = '';
           activeLeadMoved = true;
         }
@@ -14969,6 +14995,7 @@
     if (known && known.hostId) {
       state.selectedHostId = known.hostId;
       if (known.hostId !== prevHostId) {
+        state.selectedSubMode = '';
         state.selectedModel = '';
       }
     }
@@ -15478,6 +15505,7 @@
       branding.renderActiveRole(data.session);
       if (data.session.hostId && data.session.hostId !== state.selectedHostId) {
         state.selectedHostId = data.session.hostId;
+        state.selectedSubMode = '';
         state.selectedModel = '';
         renderHosts();
       } else {
@@ -16446,6 +16474,20 @@
       localStorage.setItem(`web_agent_hub_model:${state.selectedHostId}`, state.selectedModel);
     } catch {}
   });
+
+  if (els.subModeSelect) {
+    els.subModeSelect.addEventListener('change', () => {
+      const host = state.hosts.find((item) => item.hostId === state.selectedHostId) || null;
+      state.selectedSubMode = els.subModeSelect.value;
+      updateSubModeSelectLabel();
+      try {
+        if (state.selectedHostId) {
+          localStorage.setItem(`web_agent_hub_submode:${state.selectedHostId}`, state.selectedSubMode);
+        }
+      } catch {}
+      renderModels(host);
+    });
+  }
 
   els.attachBtn.addEventListener('click', () => els.fileInput.click());
   els.fileInput.addEventListener('change', async () => {
@@ -18248,6 +18290,7 @@
         attachments,
         ...(replyToMessageId ? { replyToMessageId } : {}),
         ...(relayExtId ? { externalSessionId: relayExtId } : {}),
+        ...(state.selectedSubMode ? { subMode: state.selectedSubMode } : {}),
         model: composerModelOverride(activeForTurn) || undefined,
         executionMode: effectiveExecMode,
         deliveryMode,
@@ -18504,6 +18547,7 @@
           messageId: replyTo.messageId, role: replyTo.role, senderName: replyTo.senderName, excerpt: replyTo.snippet,
         } : null,
         pageContext: snapshotPageContext(),
+        ...(state.selectedSubMode ? { subMode: state.selectedSubMode } : {}),
         model: composerModelOverride(activeSession) || null,
         executionMode: queueExecMode,
         ...(typeof fleetSection !== 'undefined' ? fleetSection.payloadFor(activeSession, queueExecMode, raw.trim()) : {}),
