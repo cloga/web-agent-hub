@@ -69,7 +69,43 @@ function resolveEnvWithGit(baseEnv = process.env) {
   return { ...baseEnv, [pathKey]: `${gitDir}${path.delimiter}${currentPath}` };
 }
 
-const ciEnv = resolveEnvWithGit(process.env);
+let cachedMainWorktreeNodeModules;
+function resolveMainWorktreeNodeModules(env = process.env) {
+  if (cachedMainWorktreeNodeModules) return cachedMainWorktreeNodeModules;
+  cachedMainWorktreeNodeModules = { root: '', api: '' };
+  const probe = spawnSync('git', ['rev-parse', '--git-common-dir'], {
+    cwd: root,
+    env,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  if (probe.status !== 0 || !probe.stdout) return cachedMainWorktreeNodeModules;
+  const commonGitDir = path.resolve(root, probe.stdout.trim());
+  const mainRepoRoot = path.basename(commonGitDir).toLowerCase() === '.git'
+    ? path.dirname(commonGitDir)
+    : '';
+  if (!mainRepoRoot || path.resolve(mainRepoRoot) === path.resolve(root)) {
+    return cachedMainWorktreeNodeModules;
+  }
+  const mainRootModules = path.join(mainRepoRoot, 'node_modules');
+  const mainApiModules = path.join(mainRepoRoot, 'api', 'node_modules');
+  cachedMainWorktreeNodeModules = {
+    root: fs.existsSync(mainRootModules) ? mainRootModules : '',
+    api: fs.existsSync(mainApiModules) ? mainApiModules : '',
+  };
+  return cachedMainWorktreeNodeModules;
+}
+
+function resolveCiEnv(baseEnv = process.env) {
+  const withGit = resolveEnvWithGit(baseEnv);
+  if (fs.existsSync(path.join(root, 'node_modules'))) return withGit;
+  const mainModules = resolveMainWorktreeNodeModules(withGit);
+  if (!mainModules.root) return withGit;
+  const existing = withGit.NODE_PATH ? [withGit.NODE_PATH] : [];
+  return { ...withGit, NODE_PATH: [mainModules.root, ...existing].join(path.delimiter) };
+}
+
+const ciEnv = resolveCiEnv(process.env);
 const selection = process.argv.find((arg) => arg.startsWith('--fast-stages='));
 const selected = new Set(selection?.slice('--fast-stages='.length).split(','));
 if ([...selected].some((check) => ![
@@ -545,14 +581,27 @@ try {
       };
       const run = async () => {
         const apiEnv = { ...ciEnv };
-        const hasAzureFn = fs.existsSync(path.join(root, 'api', 'node_modules', '@azure', 'functions'));
+        const extraNodePaths = [];
+        const mainRepoNodeModules = resolveMainWorktreeNodeModules();
+        if (mainRepoNodeModules.root && !fs.existsSync(path.join(root, 'node_modules'))) {
+          extraNodePaths.push(mainRepoNodeModules.root);
+        }
+        if (mainRepoNodeModules.api && !fs.existsSync(path.join(root, 'api', 'node_modules'))) {
+          extraNodePaths.push(mainRepoNodeModules.api);
+        }
+        const hasAzureFn = fs.existsSync(path.join(root, 'api', 'node_modules', '@azure', 'functions'))
+          || (mainRepoNodeModules.api && fs.existsSync(path.join(mainRepoNodeModules.api, '@azure', 'functions')));
         if (!hasAzureFn) {
           stubRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-azure-stub-'));
           const azFnDir = path.join(stubRoot, '@azure', 'functions');
           fs.mkdirSync(azFnDir, { recursive: true });
           fs.writeFileSync(path.join(azFnDir, 'index.js'), 'module.exports = { app: { http() {} } };\n', 'utf8');
-          apiEnv.NODE_PATH = apiEnv.NODE_PATH ? `${stubRoot}${path.delimiter}${apiEnv.NODE_PATH}` : stubRoot;
+          extraNodePaths.unshift(stubRoot);
           report('[verify-ci-local] api/node_modules/@azure/functions not found; using temporary offline stub.');
+        }
+        if (extraNodePaths.length > 0) {
+          const existing = apiEnv.NODE_PATH ? [apiEnv.NODE_PATH] : [];
+          apiEnv.NODE_PATH = [...extraNodePaths, ...existing].join(path.delimiter);
         }
         await runNode(command, apiEnv, 1);
         assertStable();

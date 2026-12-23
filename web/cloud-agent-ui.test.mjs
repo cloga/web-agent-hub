@@ -490,6 +490,125 @@ test('createRelaySessionStore maintains user turns, finalizes turn.done, persist
   assert.equal(afterReplay[1].toolEvents.length, 1);
   assert.equal(afterReplay[1].replyTo.turnId, 't-dedup-1');
   assert.equal(afterReplay[2].content, 'Next follow-up');
+
+  // 6. State-machine replay invariant across repeated reconnects, empty cloud polls,
+  // multi-turn history replays, and host restart: count conservation, zero duplicates,
+  // and no metadata (toolEvents / durationMs / replyTo / citations) regression.
+  const replayAgain = dedupStore.reconcileHistory(dedupSid, {
+    dshSessionId: 'ext-dedup-1',
+    relayOnly: true,
+    messages: [
+      { messageId: 'copilot_hist_0', role: 'user', content: 'Fix the issue', createdAt: '2026-04-20T00:00:01Z' },
+      { messageId: 'copilot_hist_1', role: 'assistant', content: redactedNative, createdAt: '2026-04-20T00:03:25Z' },
+      { messageId: 'copilot_hist_2', role: 'user', content: 'Next follow-up', createdAt: '2026-04-20T00:04:00Z' },
+    ],
+  });
+  assert.equal(replayAgain.length, 3, 'repeated history replay must be strictly idempotent');
+  assert.equal(dedupStore.mergeCloudMessages(dedupSid, []).length, 3, 'empty cloud poll must not wipe replayed transcript');
+  dedupStore.finalizeAssistantTurn(dedupSid, {
+    turnId: 't-dedup-2',
+    hostId: 'local-1',
+    ts: '2026-04-20T00:04:10Z',
+    payload: {
+      messageId: 'relay_asst_2',
+      text: 'All green on turn 2.',
+      durationMs: 10000,
+      citations: [{ title: 'CI Run', url: 'https://example.com/ci' }],
+      relayOnly: true,
+    },
+  });
+  const afterSecondTurnReplay = dedupStore.reconcileHistory(dedupSid, {
+    dshSessionId: 'ext-dedup-1',
+    relayOnly: true,
+    messages: [
+      { messageId: 'copilot_hist_0', role: 'user', content: 'Fix the issue', createdAt: '2026-04-20T00:00:01Z' },
+      { messageId: 'copilot_hist_1', role: 'assistant', content: redactedNative, createdAt: '2026-04-20T00:03:25Z' },
+      { messageId: 'copilot_hist_2', role: 'user', content: 'Next follow-up', createdAt: '2026-04-20T00:04:00Z' },
+      { messageId: 'copilot_hist_3', role: 'assistant', content: 'All green on turn 2.', createdAt: '2026-04-20T00:04:10Z' },
+    ],
+  });
+  assert.equal(afterSecondTurnReplay.length, 4, 'multi-turn replay must conserve exact 4-message count with zero duplicates');
+  assert.equal(afterSecondTurnReplay[1].durationMs, 205000);
+  assert.equal(afterSecondTurnReplay[1].toolEvents.length, 1);
+  assert.equal(afterSecondTurnReplay[3].durationMs, 10000);
+  assert.equal(afterSecondTurnReplay[3].citations[0].title, 'CI Run');
+});
+
+test('cross-host and cross-submode model selection matrix never leaves stale unavailable models', () => {
+  const doc = createMockDocument();
+  const select = doc.createElement('select');
+  const multiModeHost = {
+    hostId: 'cloud-multi',
+    online: true,
+    models: ['Auto', 'Quick', 'Deep', 'Grok'],
+    capabilities: {
+      workspaceMode: 'cloud',
+      relayOnly: true,
+      supportsModelSwitch: true,
+      subModes: [
+        { id: 'chat', label: 'Chat', supportsModelSwitch: true, models: ['Auto', 'Quick', 'Deep', 'Grok'] },
+        { id: 'code', label: 'Code', supportsModelSwitch: true, models: ['gpt-6.2', 'gpt-6.2-sol'] },
+        { id: 'cowork', label: 'Cowork', supportsModelSwitch: false, models: [] },
+      ],
+    },
+  };
+  const otherHost = {
+    hostId: 'local-copilot',
+    online: true,
+    models: ['gpt-6.2-sol', 'claude-sonnet'],
+  };
+
+  // 1. Select 'Grok' under chat submode
+  const chatCaps = ui.resolveHostCapabilities(multiModeHost, { subMode: 'chat' });
+  ui.populateModelSelect(select, {
+    host: { ...multiModeHost, models: chatCaps.models || multiModeHost.models },
+    session: { subMode: 'chat' },
+    editable: false,
+    pending: false,
+    pref: null,
+    selected: 'Grok',
+    doc,
+  });
+  assert.equal(select.value, 'Grok');
+
+  // 2. Switch to code submode (does NOT include 'Grok'): must NOT show 'Grok (不可用)' when per-submode selection resets
+  const codeCaps = ui.resolveHostCapabilities(multiModeHost, { subMode: 'code' });
+  const codeModels = codeCaps.models || [];
+  const nextCodeSelected = codeModels.includes('Grok') ? 'Grok' : '';
+  ui.populateModelSelect(select, {
+    host: { ...multiModeHost, models: codeModels },
+    session: { subMode: 'code' },
+    editable: false,
+    pending: false,
+    pref: null,
+    selected: nextCodeSelected,
+    doc,
+  });
+  assert.equal(select.value, '');
+  assert.ok(!select.children.some((opt) => String(opt.textContent).includes('Grok')),
+    'code submode dropdown must not retain chat-only model Grok');
+
+  // 3. Switch to cowork submode (supportsModelSwitch=false): dropdown hidden & disabled
+  const coworkCaps = ui.resolveHostCapabilities(multiModeHost, { subMode: 'cowork' });
+  ui.syncCapabilityControls({ modelSelect: select }, coworkCaps, { sessionId: 's-cowork', hasActiveSession: true });
+  assert.equal(select.disabled, true);
+  assert.equal(select.classList.contains('hidden'), true);
+
+  // 4. Switch to another host: modelSelect re-enables cleanly with target host models only
+  const otherCaps = ui.resolveHostCapabilities(otherHost);
+  ui.syncCapabilityControls({ modelSelect: select }, otherCaps, { sessionId: 's-other', hasActiveSession: true });
+  ui.populateModelSelect(select, {
+    host: otherHost,
+    session: null,
+    editable: false,
+    pending: false,
+    pref: null,
+    selected: 'gpt-6.2-sol',
+    doc,
+  });
+  assert.equal(select.disabled, false);
+  assert.equal(select.classList.contains('hidden'), false);
+  assert.equal(select.value, 'gpt-6.2-sol');
 });
 
 test('syncCapabilityControls and readAdminAdapterPayload enforce capability visibility and slug validation', () => {

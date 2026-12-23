@@ -72,7 +72,9 @@ test('tool telemetry stays out of message footers, labels trace steps, and repor
           assert.doesNotMatch(await panel.textContent(), /需处理/);
           assert.ok(await panel.evaluate((node) => [node, ...node.querySelectorAll('li')].every((el) =>
             el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth + 1)));
-          assert.ok(await panel.evaluate((node) => [...node.querySelectorAll('button')].every((el) => el.offsetHeight >= 36)));
+          assert.ok(await panel.evaluate((node) => [...node.querySelectorAll('button')]
+            .filter((el) => !el.closest('[hidden]') && getComputedStyle(el).display !== 'none')
+            .every((el) => el.offsetHeight >= 36)));
           await panel.getByRole('button', { name: '7d' }).click();
           await status.getByText('该时间范围内暂无工具样本。').waitFor();
           assert.deepEqual(windows, [24, 168]);
@@ -166,7 +168,9 @@ test('Azure cost telemetry tab renders daily trend SVG, health badge, service br
         await panel.getByText('Azure Functions', { exact: true }).waitFor();
         assert.ok(await panel.evaluate((node) => [node, ...node.querySelectorAll('li, .cost-kpi-card')].every((el) =>
           el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth + 1)));
-        assert.ok(await panel.evaluate((node) => [...node.querySelectorAll('button')].every((el) => el.offsetHeight >= 36)));
+        assert.ok(await panel.evaluate((node) => [...node.querySelectorAll('button')]
+          .filter((el) => !el.closest('[hidden]') && getComputedStyle(el).display !== 'none')
+          .every((el) => el.offsetHeight >= 36)));
 
         mode = 'unconfigured';
         await panel.getByRole('button', { name: '30d', exact: true }).click();

@@ -66,7 +66,8 @@ test('sidebar section order restores Favorites and places Machines last', () => 
   assert.ok(mount, 'renderSessions must mount through orderSidebarSections');
   const nodes = { smSec: expected[0], projectSection: expected[1],
     roomSec: expected[3], gameNavSec: expected[4], machinesSec: expected[5],
-    isMachineViewActive: false, activeSession: null, hubFavorites: { renderSection: () => expected[2] } };
+    isMachineViewActive: false, activeSession: null, hasActiveFavorite: false,
+    hubFavorites: { renderSection: () => expected[2] } };
   const mounted = [];
   vm.runInNewContext(mount[0], { ...nodes, orderSidebarSections: context.orderSidebarSections,
     els: { sessionList: { appendChild: (node) => mounted.push(node) } } });

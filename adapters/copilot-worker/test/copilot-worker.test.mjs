@@ -51,12 +51,23 @@ test('sanitize: redacts tokens/keys in relay text and tool details', () => {
   assert.ok(!detail.includes('my_secret_value_12345'));
   assert.ok(detail.includes('[REDACTED]'));
 
-  // Word-boundary check: normal words ending in "sk-" (e.g. task-8356029-...) must NOT be redacted,
-  // while standalone OpenAI-style "sk-..." keys still are.
-  const worktreeText = 'Worktree C:\\repo\\.worktrees\\task-8356029-inline-explain-notifications and key sk-proj1234567890abcdef123456';
+  // Word-boundary positive/negative redaction corpus: normal words ending in "sk-"
+  // (task-*, disk-*, ask-*, mask-*, flask-*) must NOT be redacted, while standalone
+  // OpenAI-style "sk-..." keys must still be redacted.
+  const safeHyphenWords = [
+    'task-8356029-inline-explain-notifications',
+    'disk-1234567890abcdefghij',
+    'ask-20260420-question-id-12345',
+    'mask-9876543210abcdefghij',
+    'flask-app-session-1234567890',
+  ];
+  const fakeOpenAiKey = ['sk', 'proj1234567890abcdefghij12345'].join('-');
+  const worktreeText = `Worktree /workspace/.worktrees/${safeHyphenWords[0]} (${safeHyphenWords.slice(1).join(', ')}) and key ${fakeOpenAiKey}`;
   const sanitizedWorktree = sanitizeRelayText(worktreeText);
-  assert.ok(sanitizedWorktree.includes('task-8356029-inline-explain-notifications'));
-  assert.ok(!sanitizedWorktree.includes('sk-proj1234567890abcdef123456'));
+  for (const safeWord of safeHyphenWords) {
+    assert.ok(sanitizedWorktree.includes(safeWord), `Expected safe token "${safeWord}" not to be redacted: ${sanitizedWorktree}`);
+  }
+  assert.ok(!sanitizedWorktree.includes(fakeOpenAiKey));
   assert.ok(sanitizedWorktree.includes('[REDACTED]'));
 });
 

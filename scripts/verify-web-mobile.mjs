@@ -60,6 +60,9 @@ if (appJsLineCount > MAX_APP_JS_LINES) {
 }
 if (gameRoomJs === null) errors.push('web/game-room.js: required extracted module is missing.');
 if (mcpSettingsJs === null) errors.push('web/mcp-settings.js: required extracted module is missing.');
+if (!/\[hidden\][^{]*\{[^}]*display:\s*none\s*!important/i.test(css)) {
+  errors.push('web/styles.css must define a global `[hidden] { display: none !important; }` rule so component `display: flex/grid` rules cannot override HTML `hidden`.');
+}
 
 {
   const merge = vm.runInNewContext(`${timelineJs}\n${traceJs}\nwindow.HubExecutionTrace.mergeStreamTextWithProgress`,
@@ -117,6 +120,7 @@ for (const [name, src] of [
   ['web/live-stream-timeline.js', timelineJs],
   ['web/execution-trace.js', traceJs],
   ['web/projects.js', projectsJs],
+  ['web/sidebar-collapse.js', fs.readFileSync(path.join(root, 'web', 'sidebar-collapse.js'), 'utf8')],
   ['web/favorites.js', fs.readFileSync(path.join(root, 'web', 'favorites.js'), 'utf8')],
   ['web/lazy-loader.js', fs.readFileSync(path.join(root, 'web', 'lazy-loader.js'), 'utf8')],
   ['web/code-highlight.js', fs.readFileSync(path.join(root, 'web', 'code-highlight.js'), 'utf8')],

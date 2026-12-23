@@ -1305,23 +1305,27 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     }
     assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true');
     assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 1);
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseOthers'));
+
+    await foldAllBtn.click();
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'Stage 1 collapses non-active Projects');
+    assert.equal(await projectRows.count(), 0);
+    assert.equal(await projectsDisclosure.locator('.sidebar-section-count').textContent(), '1');
+    assert.equal(await roomsDisclosure.getAttribute('aria-expanded'), 'false', 'Stage 1 collapses non-active Rooms');
+    assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'false', 'Stage 1 collapses non-active Game Room');
+    assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 0);
+    assert.equal(await machinesDisclosure.getAttribute('aria-expanded'), 'true', 'Stage 1 keeps active Machines path expanded');
     assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'));
 
     await foldAllBtn.click();
-    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Projects');
-    assert.equal(await projectRows.count(), 0);
-    assert.equal(await projectsDisclosure.locator('.sidebar-section-count').textContent(), '1');
-    assert.equal(await machinesDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Machines');
-    assert.equal(await roomsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Rooms');
-    assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All collapses Game Room');
-    assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 0);
+    assert.equal(await machinesDisclosure.getAttribute('aria-expanded'), 'false', 'Stage 2 collapses active Machines too');
     assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
     assert.equal(await page.evaluate(() => localStorage.getItem('hub_projects_fold_v1')), 'true');
 
     await projectsDisclosure.click();
     assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'true');
     assert.equal(await projectRows.count(), 1);
-    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'),
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseOthers'),
       'button must not report all collapsed while Projects is expanded');
     await foldAllBtn.click();
     assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All folds Projects when only Projects is open');
