@@ -119,9 +119,23 @@
 
 @media (max-width: 768px) {
   .composer-submode-select {
-    flex: 0 1 6.5rem;
+    flex: 0 1 5.75rem;
     min-width: 44px;
-    max-width: min(10rem, 100%);
+    max-width: min(7.75rem, 100%);
+    font-size: 0.75rem;
+    padding: 0 4px;
+  }
+
+  .composer-submode-select:not(.hidden) ~ .composer-model-select {
+    flex: 1 1 4rem;
+    min-width: 44px;
+    max-width: min(7.5rem, 100%);
+    font-size: 0.75rem;
+    padding: 0 4px;
+  }
+
+  .composer-submode-select:not(.hidden) ~ .composer-turn-actions {
+    margin-inline-start: auto;
   }
 }
 

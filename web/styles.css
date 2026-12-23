@@ -8104,10 +8104,8 @@ button.queue-item-quote:hover {
 
   .composer-turn-actions {
     gap: 2px;
-  }
-
-  .composer-turn-actions:has(#steer-btn:not(.hidden)) {
     margin-inline-start: auto;
+    flex-shrink: 0;
   }
 
   .composer-ghost-select {
