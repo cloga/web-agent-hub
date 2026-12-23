@@ -14,7 +14,7 @@ import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBloc
 import { isAdoMcpTool, isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
 
-export const RUNTIME_VERSION = '0.2.133';
+export const RUNTIME_VERSION = '0.2.134';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');

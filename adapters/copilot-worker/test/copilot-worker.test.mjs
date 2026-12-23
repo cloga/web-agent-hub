@@ -50,6 +50,14 @@ test('sanitize: redacts tokens/keys in relay text and tool details', () => {
   });
   assert.ok(!detail.includes('my_secret_value_12345'));
   assert.ok(detail.includes('[REDACTED]'));
+
+  // Word-boundary check: normal words ending in "sk-" (e.g. task-8356029-...) must NOT be redacted,
+  // while standalone OpenAI-style "sk-..." keys still are.
+  const worktreeText = 'Worktree C:\\repo\\.worktrees\\task-8356029-inline-explain-notifications and key sk-proj1234567890abcdef123456';
+  const sanitizedWorktree = sanitizeRelayText(worktreeText);
+  assert.ok(sanitizedWorktree.includes('task-8356029-inline-explain-notifications'));
+  assert.ok(!sanitizedWorktree.includes('sk-proj1234567890abcdef123456'));
+  assert.ok(sanitizedWorktree.includes('[REDACTED]'));
 });
 
 test('models: validates model IDs and blocks CLI flag injection', () => {

@@ -17,6 +17,41 @@ function normalizeHistoryContent(text) {
   return String(text || '').replace(/\r\n?/g, '\n').trim();
 }
 
+function isMatchingHistoryContent(role, aText, bText) {
+  const a = normalizeHistoryContent(aText);
+  const b = normalizeHistoryContent(bText);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (role === 'assistant') {
+    const shorter = a.length <= b.length ? a : b;
+    const longer = a.length <= b.length ? b : a;
+    if (shorter.length >= 40 && longer.endsWith(shorter)) {
+      return true;
+    }
+    if (a.includes('[REDACTED]') !== b.includes('[REDACTED]')) {
+      const redacted = a.includes('[REDACTED]') ? a : b;
+      const plain = redacted === a ? b : a;
+      const parts = redacted.split('[REDACTED]').filter((p) => p.length > 0);
+      if (parts.length >= 1) {
+        let cursor = 0;
+        let allMatched = true;
+        for (const part of parts) {
+          const pos = plain.indexOf(part, cursor);
+          if (pos < 0) {
+            allMatched = false;
+            break;
+          }
+          cursor = pos + part.length;
+        }
+        if (allMatched && parts.reduce((sum, p) => sum + p.length, 0) >= 32) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 export function mergeRelayAndNativeHistory(nativeHistory, relayMessages, maxMessages = 200) {
   const native = Array.isArray(nativeHistory) ? nativeHistory : [];
   const relay = Array.isArray(relayMessages) ? relayMessages : [];
@@ -34,7 +69,6 @@ export function mergeRelayAndNativeHistory(nativeHistory, relayMessages, maxMess
     const nat = native[i];
     if (!nat || typeof nat !== 'object') continue;
     const natRole = nat.role || 'assistant';
-    const natNorm = normalizeHistoryContent(nat.content);
     let matchIdx = -1;
     for (let j = relay.length - 1; j >= 0; j -= 1) {
       if (usedRelay.has(j)) continue;
@@ -43,7 +77,7 @@ export function mergeRelayAndNativeHistory(nativeHistory, relayMessages, maxMess
       const relRole = rel.role || 'assistant';
       const sameId = Boolean(nat.messageId && rel.messageId && nat.messageId === rel.messageId);
       const sameTurn = Boolean(nat.turnId && rel.turnId && nat.turnId === rel.turnId && natRole === relRole);
-      const sameText = natRole === relRole && natNorm && natNorm === normalizeHistoryContent(rel.content);
+      const sameText = natRole === relRole && isMatchingHistoryContent(natRole, nat.content, rel.content);
       if (sameId || sameTurn || sameText) {
         matchIdx = j;
         break;
@@ -59,7 +93,9 @@ export function mergeRelayAndNativeHistory(nativeHistory, relayMessages, maxMess
           enriched[key] = val;
         }
       }
-      if (nat.contentTruncated && typeof rel.content === 'string' && rel.content.length > String(nat.content || '').length) {
+      const relLen = typeof rel.content === 'string' ? rel.content.length : 0;
+      const natLen = typeof nat.content === 'string' ? nat.content.length : 0;
+      if ((nat.contentTruncated || relLen > natLen) && relLen > 0) {
         enriched.content = rel.content;
         delete enriched.contentTruncated;
       }
