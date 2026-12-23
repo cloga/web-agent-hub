@@ -1103,6 +1103,36 @@ test('SDK warmup resolving while initial heartbeat is in-flight queues an immedi
   assert.equal(heartbeats[1].controlPlane.sdkAvailable, true);
 });
 
+test('createCopilotHubBridge keepalive heartbeat omits controlPlane and githubAuth without injecting partial sdkAvailable', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-keepalive-cp-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const heartbeats = [];
+  const bridge = createCopilotHubBridge({
+    COPILOT_HUB_URL: 'https://hub.example',
+    COPILOT_HUB_HOST_TOKEN: 'test-token',
+    COPILOT_HUB_HOST_ID: 'keepalive-host',
+    COPILOT_HUB_WORKSPACES_ROOT: root,
+    NODE_ENV: 'test',
+  }, {
+    getWorkspaceTree: () => [],
+    fetchImpl: async (url, options = {}) => {
+      if (url.endsWith('/api/hosts/heartbeat')) {
+        heartbeats.push(JSON.parse(options.body));
+        return { ok: true, status: 200, json: async () => ({ pendingTurnCount: 0 }) };
+      }
+      return { ok: false, status: 500, text: async () => 'offline', json: async () => ({}) };
+    },
+  });
+  t.after(() => bridge.stop());
+
+  await bridge.sendHeartbeat();
+  await bridge.sendHeartbeat({ keepalive: true });
+  assert.equal(heartbeats.length, 2);
+  assert.equal(Object.hasOwn(heartbeats[0], 'controlPlane'), true);
+  assert.equal(Object.hasOwn(heartbeats[1], 'controlPlane'), false, 'keepalive must not inject partial controlPlane');
+  assert.equal(Object.hasOwn(heartbeats[1], 'githubAuth'), false, 'keepalive must omit githubAuth');
+});
+
 test('first quota and auth-refresh quota are sent without waiting for the heartbeat interval', { timeout: 5000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-quota-heartbeat-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

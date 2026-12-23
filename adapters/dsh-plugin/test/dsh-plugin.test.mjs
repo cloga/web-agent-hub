@@ -3110,6 +3110,60 @@ test('WebAgentHubBridge.sendHeartbeat: schedules fast bounded retry on transient
   assert.equal(attempts, 3, 'permanent 401 rejection must not schedule fast retry');
 });
 
+test('WebAgentHubBridge.sendHeartbeat: fast retry uses lightweight keepalive without re-running slow collectors or clearing cached models', async (t) => {
+  const sent = [];
+  let modelCalls = 0;
+  let treeCalls = 0;
+  let mcpCalls = 0;
+  let scheduledCalls = 0;
+  let controlPlaneCalls = 0;
+  let toolchainCalls = 0;
+  let failNext = true;
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.com',
+    hostId: 'home-pc',
+    hostToken: 'tok',
+    heartbeatIntervalMs: 60000,
+    heartbeatRetryDelayMs: 50,
+    getModels: () => { modelCalls += 1; return [{ id: 'gpt-5', label: 'GPT-5' }]; },
+    getWorkspaceTree: () => { treeCalls += 1; return [{ workspaceId: 'ws-1', path: '/tmp/ws-1', sessions: [] }]; },
+    getMcpServers: () => { mcpCalls += 1; return [{ serverId: 'gh', status: 'connected' }]; },
+    getScheduledTasks: () => { scheduledCalls += 1; return [{ id: 'job-1', name: 'Job 1' }]; },
+    getControlPlaneInfo: () => { controlPlaneCalls += 1; return { runtimeMode: 'http-release', autoUpdateEnabled: true }; },
+    getToolchains: () => { toolchainCalls += 1; return { git: '2.45', gh: 'auth:alice', ghPrOwners: ['alice'], ghActiveProfiles: { default: 'alice' } }; },
+    fetchImpl: async (_url, opts) => {
+      sent.push(JSON.parse(opts.body));
+      if (failNext) {
+        failNext = false;
+        throw new Error('Request timed out after 10000ms');
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    logger: { warn() {}, info() {}, error() {} },
+  });
+  t.after(() => bridge.stop());
+
+  await bridge.sendHeartbeat();
+  assert.equal(sent.length, 1);
+  assert.equal(modelCalls, 1);
+  assert.equal(treeCalls, 1);
+  const fullToolchainCalls = toolchainCalls;
+  await new Promise((r) => setTimeout(r, 130));
+  assert.equal(sent.length, 2, 'fast retry must fire with lightweight keepalive');
+  assert.equal(modelCalls, 1, 'keepalive retry must not re-run getModels');
+  assert.equal(treeCalls, 1, 'keepalive retry must not re-run getWorkspaceTree');
+  assert.equal(mcpCalls, 1, 'keepalive retry must not re-run getMcpServers');
+  assert.equal(scheduledCalls, 1, 'keepalive retry must not re-run getScheduledTasks');
+  assert.equal(controlPlaneCalls, 1, 'keepalive retry must not re-run getControlPlaneInfo');
+  assert.equal(toolchainCalls, fullToolchainCalls, 'keepalive retry must not re-run getToolchains');
+  assert.deepEqual(sent[1].models, [{ id: 'gpt-5', label: 'GPT-5' }], 'keepalive must preserve cached models');
+  assert.equal(Object.hasOwn(sent[1], 'workspaceTree'), false, 'keepalive must omit workspaceTree');
+  assert.equal(Object.hasOwn(sent[1], 'controlPlane'), false, 'keepalive must omit partial controlPlane');
+  assert.equal(Object.hasOwn(sent[1], 'githubAuth'), false, 'keepalive must omit un-reconciled githubAuth');
+  assert.equal(Object.hasOwn(sent[1], 'mcpServers'), false, 'keepalive must omit mcpServers');
+  assert.equal(Object.hasOwn(sent[1], 'scheduledTasks'), false, 'keepalive must omit scheduledTasks');
+});
+
 test('WebAgentHubBridge._invalidateGitWorkspaceReadiness: does not reuse or accept stale pre-invalidation in-flight scan', async (t) => {
   const sent = [];
   let calls = 0;

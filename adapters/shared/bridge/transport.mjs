@@ -75,7 +75,7 @@ export const transportMethods = {
     if (this.stopped || this.draining || this._heartbeatRetryTimer || !(this.heartbeatRetryDelayMs > 0)) return;
     this._heartbeatRetryTimer = setTimeout(() => {
       this._heartbeatRetryTimer = null;
-      if (!this.stopped && !this.draining) this.sendHeartbeat().catch(() => {});
+      if (!this.stopped && !this.draining) this.sendHeartbeat({ keepalive: true }).catch(() => {});
     }, this.heartbeatRetryDelayMs);
     this._heartbeatRetryTimer.unref?.();
   },
@@ -86,47 +86,30 @@ export const transportMethods = {
     this._stopWorkspaceTreeRefreshTimer();
   },
 
-  async sendHeartbeat() {
+  async sendHeartbeat({ keepalive = false } = {}) {
     this._notifyActiveSessions();
     if (!this.hubUrl || !this.hostToken || this._heartbeatInFlight) return;
     this._heartbeatInFlight = true;
     const TIMEOUT = Symbol('heartbeat-collect-timeout');
     try {
-      const { gitAuthEvidence } = this._readToolchainReadiness(this.githubAuth.getCached());
-      const [modelsResult, treeResult, mcpResult, scheduledResult, controlPlaneResult] = await Promise.all([
-        this.getModels
-          ? this._withTimeout(
-            Promise.resolve().then(() => this.getModels()).catch(() => []),
-            this.heartbeatCollectTimeoutMs,
-            [],
-          )
-          : [],
-        this._readWorkspaceTreeForHeartbeat(TIMEOUT),
-        this.getMcpServers
-          ? this._withTimeout(
-            Promise.resolve().then(() => this.getMcpServers()).catch(() => null),
-            Math.min(this.heartbeatCollectTimeoutMs, 4000),
-            null,
-          )
-          : null,
-        this.getScheduledTasks
-          ? this._withTimeout(
-            Promise.resolve().then(() => this.getScheduledTasks()).catch(() => null),
-            Math.min(this.heartbeatCollectTimeoutMs, 4000),
-            null,
-          )
-          : null,
-        this.getControlPlaneInfo
-          ? this._withTimeout(
-            Promise.resolve().then(() => this.getControlPlaneInfo()).catch((err) => {
-              this.logger.warn('[web-agent-hub] control-plane telemetry failed:', err && err.message ? err.message : err);
-              return null;
-            }),
-            Math.min(this.heartbeatCollectTimeoutMs, 4000),
-            TIMEOUT,
-          )
-          : null,
-      ]);
+      const { gitAuthEvidence } = keepalive ? {} : this._readToolchainReadiness(this.githubAuth.getCached());
+      const collect = (fn, ms, fb) => (fn ? this._withTimeout(Promise.resolve().then(() => fn()).catch(() => fb), ms, fb) : fb);
+      const [modelsResult, treeResult, mcpResult, scheduledResult, controlPlaneResult] = keepalive
+        ? [this._lastHeartbeatModels || [], null, null, null, null]
+        : await Promise.all([
+          collect(this.getModels, this.heartbeatCollectTimeoutMs, []),
+          this._readWorkspaceTreeForHeartbeat(TIMEOUT),
+          collect(this.getMcpServers, Math.min(this.heartbeatCollectTimeoutMs, 4000), null),
+          collect(this.getScheduledTasks, Math.min(this.heartbeatCollectTimeoutMs, 4000), null),
+          this.getControlPlaneInfo
+            ? this._withTimeout(Promise.resolve().then(() => this.getControlPlaneInfo()).catch((err) => {
+              this.logger.warn('[web-agent-hub] control-plane telemetry failed:', err?.message || err); return null;
+            }), Math.min(this.heartbeatCollectTimeoutMs, 4000), TIMEOUT)
+            : null,
+        ]);
+      if (!keepalive && ((Array.isArray(modelsResult) && modelsResult.length > 0) || (Array.isArray(modelsResult?.models) && modelsResult.models.length > 0))) {
+        this._lastHeartbeatModels = modelsResult;
+      }
 
       let controlPlane;
       if (controlPlaneResult === TIMEOUT) {
@@ -164,10 +147,10 @@ export const transportMethods = {
       const updateStatus = this.getUpdateStatus
         ? await Promise.resolve().then(() => this.getUpdateStatus()).catch(() => null)
         : null;
-      const githubAuth = this.githubAuth.getCached();
-      const { readiness, gitAuthEvidence: currentGitAuthEvidence } = this._readToolchainReadiness(githubAuth);
+      const githubAuth = keepalive ? null : this.githubAuth.getCached();
+      const { readiness, gitAuthEvidence: currentGitAuthEvidence } = keepalive ? {} : this._readToolchainReadiness(githubAuth);
       let ghActiveProfiles;
-      if (this.getToolchains) {
+      if (!keepalive && this.getToolchains) {
         if (readiness || githubAuth.cliAvailable) {
           const { ghPrOwners, ghActiveProfiles: profiles, githubCheckedAt, probes: cachedProbes, ...toolchains } = readiness || {};
           let probes = cachedProbes;
@@ -219,7 +202,7 @@ export const transportMethods = {
           });
         }
       }
-      const mcpServers = Array.from(this._mcpServerCache.values());
+      const mcpServers = keepalive ? [] : Array.from(this._mcpServerCache.values());
 
       const activeTurnsCount = this._occupiedTurnSlots;
       const drainingSessionIds = Array.from(this.externalDrainingSessions);
@@ -237,39 +220,40 @@ export const transportMethods = {
         ...this.activeTurns.keys(),
         ...Array.from(this.sessionQueues.values()).flat().map((env) => env && env.turnId).filter(Boolean),
       ].filter(Boolean))].slice(0, 200);
-      const profileMetadata = new Map(githubAuth.profiles.map((profile) => [profile.profileId, profile]));
-      const probeProfiles = readiness?.probes?.githubApi?.profiles || {};
-      const inconclusiveProfiles = new Set(Object.entries(probeProfiles)
-        .filter(([id, probe]) => probe?.ok === false
-          && !['github_auth_required', 'github_unauthorized'].includes(probe.reason)
-          && !ghActiveProfiles?.[id])
-        .map(([id]) => id));
-      const timedOutProfiles = new Set(Object.entries(probeProfiles)
-        .filter(([id, probe]) => probe?.reason === 'github_etimedout' && !ghActiveProfiles?.[id])
-        .map(([id]) => id));
-      const readinessCheckedAt = Number(readiness?.githubCheckedAt || 0);
-      for (const [profileId, login] of Object.entries(ghActiveProfiles || {})) {
-        if (profileId === 'default') continue;
-        const previous = profileMetadata.get(profileId);
-        if ((typeof previous?.refreshable === 'boolean' || previous?.recentEvents?.length)
-          && Date.parse(previous.checkedAt) > readinessCheckedAt) continue;
-        const { recentEvents, lastTransitionAt, lastFailureReason, consecutiveFailures,
-          refreshSuccesses, refreshFailures, refreshReuses } = previous || {};
-        const diagnostics = recentEvents?.length ? { recentEvents, lastTransitionAt, lastFailureReason,
-          consecutiveFailures, refreshSuccesses, refreshFailures, refreshReuses } : {};
-        if (login && (previous?.status !== 'authenticated' || previous.login !== login)) {
-          profileMetadata.set(profileId, { profileId, login, host: 'github.com', status: 'authenticated', ...diagnostics });
-        } else if (!login && previous?.status === 'authenticated'
-          && !inconclusiveProfiles.has(profileId)
-          && !(readinessCheckedAt > 0 && Date.parse(previous.checkedAt) > readinessCheckedAt)) {
-          profileMetadata.set(profileId, { profileId, host: 'github.com', status: 'auth_required', ...diagnostics });
+      let githubAuthPayload;
+      if (!keepalive) {
+        const profileMetadata = new Map(githubAuth.profiles.map((profile) => [profile.profileId, profile]));
+        const probeProfiles = readiness?.probes?.githubApi?.profiles || {};
+        const inconclusiveProfiles = new Set(Object.entries(probeProfiles)
+          .filter(([id, probe]) => probe?.ok === false
+            && !['github_auth_required', 'github_unauthorized'].includes(probe.reason) && !ghActiveProfiles?.[id])
+          .map(([id]) => id));
+        const timedOutProfiles = new Set(Object.entries(probeProfiles)
+          .filter(([id, probe]) => probe?.reason === 'github_etimedout' && !ghActiveProfiles?.[id])
+          .map(([id]) => id));
+        const readinessCheckedAt = Number(readiness?.githubCheckedAt || 0);
+        for (const [profileId, login] of Object.entries(ghActiveProfiles || {})) {
+          if (profileId === 'default') continue;
+          const previous = profileMetadata.get(profileId);
+          if ((typeof previous?.refreshable === 'boolean' || previous?.recentEvents?.length)
+            && Date.parse(previous.checkedAt) > readinessCheckedAt) continue;
+          const { recentEvents, lastTransitionAt, lastFailureReason, consecutiveFailures,
+            refreshSuccesses, refreshFailures, refreshReuses } = previous || {};
+          const diagnostics = recentEvents?.length ? { recentEvents, lastTransitionAt, lastFailureReason,
+            consecutiveFailures, refreshSuccesses, refreshFailures, refreshReuses } : {};
+          if (login && (previous?.status !== 'authenticated' || previous.login !== login)) {
+            profileMetadata.set(profileId, { profileId, login, host: 'github.com', status: 'authenticated', ...diagnostics });
+          } else if (!login && previous?.status === 'authenticated' && !inconclusiveProfiles.has(profileId)
+            && !(readinessCheckedAt > 0 && Date.parse(previous.checkedAt) > readinessCheckedAt)) {
+            profileMetadata.set(profileId, { profileId, host: 'github.com', status: 'auth_required', ...diagnostics });
+          }
         }
+        githubAuthPayload = { ...githubAuth, cliAvailable: githubAuth.cliAvailable || Boolean(ghActiveProfiles),
+          ...(timedOutProfiles.size ? { probeTimedOut: true } : {}), profiles: [...profileMetadata.values()] };
       }
       const payload = {
         azureAuth: this.azureAuth.getCached(),
-        githubAuth: { ...githubAuth, cliAvailable: githubAuth.cliAvailable || Boolean(ghActiveProfiles),
-          ...(timedOutProfiles.size ? { probeTimedOut: true } : {}),
-          profiles: [...profileMetadata.values()] },
+        ...(githubAuthPayload ? { githubAuth: githubAuthPayload } : {}),
         displayName: this.displayName,
         adapterType: this.adapterType,
         ...(this.adapterType === 'copilot-cli' && typeof this.runner?.getCopilotQuota === 'function'
@@ -315,7 +299,9 @@ export const transportMethods = {
         ...(controlPlane ? { controlPlane } : {}),
       };
 
-      if (treeResult === TIMEOUT) {
+      if (keepalive) {
+        // Lightweight keepalive omits workspaceTree so the hub preserves its stored snapshot.
+      } else if (treeResult === TIMEOUT) {
         const waitMs = Math.min(this.heartbeatCollectTimeoutMs, this.workspaceTreeInitialWaitMs);
         this.logger.warn(
           `[web-agent-hub] getWorkspaceTree timed out after ${waitMs}ms; sending keepalive heartbeat`,
@@ -668,6 +654,9 @@ export const transportMethods = {
         });
         if (!this.draining) {
           this.pullPendingTurns().catch(() => {});
+          if (!this._lastHeartbeatOkAt || Date.now() - this._lastHeartbeatOkAt >= 5000) {
+            this.sendHeartbeat({ keepalive: true }).catch(() => {});
+          }
         }
         if (this._wsStableTimer) clearTimeout(this._wsStableTimer);
         this._wsStableTimer = setTimeout(() => {
