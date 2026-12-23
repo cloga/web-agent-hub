@@ -93,3 +93,39 @@ test('tool telemetry keeps exact classified failures despite a bounded per-tool 
   assert.equal(overBudget.toolBreakdownTruncated, true);
   assert.doesNotMatch(JSON.stringify(overBudget), /PRIVATE/);
 });
+
+test('long signed call IDs (>256 chars) settle accurately without marking trace incomplete', () => {
+  const trace = new ToolTrace();
+  const sharedPrefix = `call_signed_${'A'.repeat(300)}|`;
+  const idA = `${sharedPrefix}${'1'.repeat(150)}`;
+  const idB = `${sharedPrefix}${'2'.repeat(150)}`;
+  assert.ok(idA.length > 450 && idB.length > 450);
+
+  const stepAStart = trace.record({ id: idA, phase: 'start', name: 'create_goal', at: 1000 });
+  const stepAFinish = trace.record({ id: idA, phase: 'finish', at: 1050, success: true });
+  const stepBStart = trace.record({ id: idB, phase: 'start', name: 'pwsh', at: 1100 });
+  const stepBFinish = trace.record({ id: idB, phase: 'finish', at: 1220, success: false });
+
+  assert.equal(stepAStart?.ordinal, 1);
+  assert.equal(stepAFinish?.status, 'success');
+  assert.equal(stepBStart?.ordinal, 2);
+  assert.equal(stepBFinish?.status, 'failed');
+
+  const snap = trace.snapshot();
+  assert.equal(snap.traceIncomplete, false);
+  assert.equal(snap.totalCount, 2);
+  assert.deepEqual(
+    snap.tools.map(({ ordinal, label, status, durationMs }) => ({ ordinal, label, status, durationMs })),
+    [
+      { ordinal: 1, label: 'create_goal', status: 'success', durationMs: 50 },
+      { ordinal: 2, label: 'pwsh', status: 'failed', durationMs: 120 },
+    ],
+  );
+  assert.doesNotMatch(JSON.stringify(snap), /call_signed_/);
+
+  // Pathologically oversized IDs (>65536 chars) are still rejected safely.
+  trace.record({ id: 'x'.repeat(70000), phase: 'start', name: 'read', at: 1300 });
+  assert.equal(trace.snapshot().totalCount, 2);
+  assert.equal(trace.snapshot().traceIncomplete, true);
+});
+
