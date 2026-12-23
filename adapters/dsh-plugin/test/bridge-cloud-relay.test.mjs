@@ -484,6 +484,153 @@ test('local workspace relayOnly bridge preserves workspaceMode=local and replays
   assert.equal(httpCalls.filter((c) => c.url.includes('/messages')).length, 0);
 });
 
+test('relayOnly bridge supports host-side in-memory turn queue (enqueue, edit, lock, reorder, delete, auto-drain, sync) with zero cloud persistence', async (t) => {
+  const httpCalls = [];
+  const executedPrompts = [];
+  let releaseFirstTurn;
+  const firstTurnStarted = new Promise((resolve) => {
+    releaseFirstTurn = resolve;
+  });
+  let finishFirstTurn;
+  const firstTurnGate = new Promise((resolve) => {
+    finishFirstTurn = resolve;
+  });
+
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test',
+    hostId: 'relay-queue-host',
+    hostToken: 'fixture-token',
+    adapterType: 'cloud-assistant',
+    workspaceMode: 'cloud',
+    relayOnly: true,
+    getToolchains: null,
+    fetchImpl: async (url, opts = {}) => {
+      httpCalls.push({ url: String(url), method: opts.method || 'GET' });
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+    runner: {
+      async runTurn(opts) {
+        executedPrompts.push({ prompt: opts.prompt, subMode: opts.subMode, model: opts.model });
+        if (opts.prompt === 'First running turn') {
+          releaseFirstTurn();
+          await firstTurnGate;
+        }
+        return { text: `Reply: ${opts.prompt}` };
+      },
+    },
+  });
+  t.after(() => bridge.stop());
+  const events = capturePublished(bridge);
+
+  // Start first turn (stays running behind firstTurnGate).
+  const firstPromise = bridge.handleEnvelope({
+    v: '1.0',
+    type: 'turn.start',
+    sessionId: 'sess-rq-1',
+    turnId: 'turn-rq-1',
+    hostId: 'relay-queue-host',
+    payload: { prompt: 'First running turn', relayOnly: true },
+  }, { fromHub: true });
+  await firstTurnStarted;
+
+  // Enqueue two turns while first is running (+ duplicate clientItemId should be idempotent).
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.queue.command',
+    sessionId: 'sess-rq-1',
+    hostId: 'relay-queue-host',
+    payload: { operation: 'POST', itemId: 'q1', turnId: 't_q1', clientItemId: 'cid-1', prompt: 'Second task', subMode: 'tasks', model: 'balanced', relayOnly: true },
+  }, { fromHub: true });
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.queue.command',
+    sessionId: 'sess-rq-1',
+    hostId: 'relay-queue-host',
+    payload: { operation: 'POST', itemId: 'q1-dup', turnId: 't_q1_dup', clientItemId: 'cid-1', prompt: 'Second task', relayOnly: true },
+  }, { fromHub: true });
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.queue.command',
+    sessionId: 'sess-rq-1',
+    hostId: 'relay-queue-host',
+    payload: { operation: 'POST', itemId: 'q2', turnId: 't_q2', clientItemId: 'cid-2', prompt: 'Third task', subMode: 'code', relayOnly: true },
+  }, { fromHub: true });
+
+  assert.equal(bridge._queuedTurnCount(), 2);
+  let lastQueueEv = [...events].reverse().find((e) => e.type === 'session.queue.updated');
+  assert.ok(lastQueueEv);
+  assert.deepEqual(lastQueueEv.payload.queuedTurns.map((it) => it.id), ['q1', 'q2']);
+
+  // Acquire edit lock on q1, edit prompt, and reorder q2 ahead of q1.
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.queue.command',
+    sessionId: 'sess-rq-1',
+    hostId: 'relay-queue-host',
+    payload: { operation: 'PATCH', itemId: 'q1', editLock: 'acquire', lockToken: 'lock-a', relayOnly: true },
+  }, { fromHub: true });
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.queue.command',
+    sessionId: 'sess-rq-1',
+    hostId: 'relay-queue-host',
+    payload: { operation: 'PATCH', itemId: 'q1', prompt: 'Second task edited', editLock: 'release', lockToken: 'lock-a', relayOnly: true },
+  }, { fromHub: true });
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.queue.command',
+    sessionId: 'sess-rq-1',
+    hostId: 'relay-queue-host',
+    payload: { operation: 'PATCH', itemId: 'q2', targetIndex: 0, relayOnly: true },
+  }, { fromHub: true });
+
+  lastQueueEv = [...events].reverse().find((e) => e.type === 'session.queue.updated');
+  assert.deepEqual(lastQueueEv.payload.queuedTurns.map((it) => ({ id: it.id, prompt: it.prompt })), [
+    { id: 'q2', prompt: 'Third task' },
+    { id: 'q1', prompt: 'Second task edited' },
+  ]);
+
+  // session.sync must replay queue snapshot alongside history.
+  events.length = 0;
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.sync',
+    sessionId: 'sess-rq-1',
+    hostId: 'relay-queue-host',
+    payload: { relayOnly: true },
+  }, { fromHub: true });
+  assert.ok(events.some((e) => e.type === 'session.queue.updated' && e.payload.queuedTurns.length === 2));
+
+  // Delete q2, leaving only edited q1, then finish first turn -> q1 must auto-drain and run!
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.queue.command',
+    sessionId: 'sess-rq-1',
+    hostId: 'relay-queue-host',
+    payload: { operation: 'DELETE', itemId: 'q2', relayOnly: true },
+  }, { fromHub: true });
+  assert.equal(bridge._queuedTurnCount(), 1);
+
+  finishFirstTurn();
+  await firstPromise;
+  // Wait briefly for auto-drained turn to complete.
+  for (let i = 0; i < 40 && executedPrompts.length < 2; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(executedPrompts.length, 2);
+  assert.equal(executedPrompts[1].prompt, 'Second task edited');
+  assert.equal(executedPrompts[1].subMode, 'tasks');
+  assert.equal(executedPrompts[1].model, 'balanced');
+  assert.equal(bridge._queuedTurnCount(), 0);
+  // Queued turn must emit session.message for the user prompt so Web UI renders the bubble on dequeue.
+  assert.ok(events.some((e) => e.type === 'session.message' && e.payload.message?.role === 'user' && e.payload.message?.content === 'Second task edited'));
+  assert.ok(events.some((e) => e.type === 'turn.done' && e.payload.text === 'Reply: Second task edited'));
+  // Zero cloud storage persistence calls.
+  assert.equal(httpCalls.filter((c) => c.url.includes('/messages') || c.url.includes('/queue')).length, 0);
+});
+
 test('DSH startRuntime enables relayOnly from DSH_HUB_RELAY_ONLY, WEB_AGENT_HUB_RELAY_ONLY, or config.relayOnly', async (t) => {
   const makeCtx = () => ({
     logger: { info() {}, warn() {}, error() {}, debug() {} },

@@ -18596,7 +18596,7 @@
     if (!retrySteerBody && deliveryMode === 'normal' && state.activeSessionId && (state.streamingTurnId || state.sendingTurn
       || state.queuedTurns.some((item) => item.sessionId === state.activeSessionId))) {
       if (!getActiveCapabilities(null, session).allowQueue) {
-        showMsgActionToast('Pure Relay Mode: 当前回复完成后再发送。');
+        showMsgActionToast('当前节点不支持排队，请等待当前回复完成后再发送。');
         return;
       }
       await enqueueComposerDraft();

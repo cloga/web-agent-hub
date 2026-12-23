@@ -80,7 +80,7 @@
       hideFolderPicker: !isLocalWorkspace || relayOnly,
       allowLocalFolderPicker: isLocalWorkspace && !relayOnly,
       allowCloudUpload: !relayOnly && (typeof caps.supportsAttachments === 'boolean' ? caps.supportsAttachments : true),
-      allowQueue: !relayOnly && (typeof caps.allowQueue === 'boolean' ? caps.allowQueue : true),
+      allowQueue: typeof caps.allowQueue === 'boolean' ? caps.allowQueue : true,
       allowShare: !relayOnly,
     };
   }

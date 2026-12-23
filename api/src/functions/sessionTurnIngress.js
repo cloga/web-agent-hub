@@ -55,13 +55,18 @@ async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHos
     };
   }
   if (String(body.deliveryMode || '').trim().toLowerCase() === 'queue') {
-    return {
-      status: 400,
-      jsonBody: {
-        error: 'Cloud turn queuing is disabled in relay-only mode.',
-        code: 'RELAY_ONLY_NO_CLOUD_QUEUE',
-      },
-    };
+    const queue = require('./sessionQueue');
+    return queue.handleRelayOnlyQueueCommand({
+      store: getStore(),
+      session,
+      sessionId,
+      member,
+      method: 'POST',
+      itemId: '',
+      body,
+      targetHostRecord,
+      nodeMap,
+    });
   }
   if (!body.prompt) {
     return { status: 400, jsonBody: { error: 'Prompt is required.' } };

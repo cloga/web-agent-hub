@@ -502,7 +502,7 @@ export class WebAgentHubBridge {
     for (const q of this.sessionQueues.values()) {
       queuedTurns += Array.isArray(q) ? q.length : 0;
     }
-    return queuedTurns;
+    return queuedTurns + (typeof this._relayQueuedTurnCount === 'function' ? this._relayQueuedTurnCount() : 0);
   }
 
   getActiveTurnDiagnostics(now = Date.now()) {
@@ -1016,6 +1016,7 @@ export class WebAgentHubBridge {
   _fillTurnSlots() {
     if (this.maxConcurrentTurns === Infinity) {
       for (const queueKey of [...this.sessionQueues.keys()]) this._drainSessionQueue(queueKey);
+      this._drainAllRelayQueues?.();
       return;
     }
     const interactiveKeys = [];
@@ -1033,6 +1034,7 @@ export class WebAgentHubBridge {
       if (this._occupiedTurnSlots >= this.maxConcurrentTurns) break;
       this._drainSessionQueue(queueKey);
     }
+    this._drainAllRelayQueues?.();
   }
 
   _enqueueTurn(env, { interrupt = false } = {}) {
@@ -1948,6 +1950,7 @@ export class WebAgentHubBridge {
     }
 
     if (env.type === 'session.sync') return this._syncSession(env);
+    if (env.type === 'session.queue.command') return this._handleRelayQueueCommand(env, { fromHub });
 
     const nativeSuperMasterSteer = (running) => Boolean(running && env[TRUSTED_SUPER_MASTER_START]
       && this.adapterType === 'copilot-cli' && isInteractiveSuperMaster(env.payload)
