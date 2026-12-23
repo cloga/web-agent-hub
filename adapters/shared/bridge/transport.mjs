@@ -92,7 +92,7 @@ export const transportMethods = {
     this._heartbeatInFlight = true;
     const TIMEOUT = Symbol('heartbeat-collect-timeout');
     try {
-      const { gitAuthEvidence } = this._readToolchainReadiness(this.githubAuth.getCached());
+      const { gitAuthEvidence } = keepalive ? {} : this._readToolchainReadiness(this.githubAuth.getCached());
       const collect = (fn, ms, fb) => (fn ? this._withTimeout(Promise.resolve().then(() => fn()).catch(() => fb), ms, fb) : fb);
       const [modelsResult, treeResult, mcpResult, scheduledResult, controlPlaneResult] = keepalive
         ? [this._lastHeartbeatModels || [], null, null, null, null]
@@ -147,8 +147,8 @@ export const transportMethods = {
       const updateStatus = this.getUpdateStatus
         ? await Promise.resolve().then(() => this.getUpdateStatus()).catch(() => null)
         : null;
-      const githubAuth = this.githubAuth.getCached();
-      const { readiness, gitAuthEvidence: currentGitAuthEvidence } = this._readToolchainReadiness(githubAuth);
+      const githubAuth = keepalive ? null : this.githubAuth.getCached();
+      const { readiness, gitAuthEvidence: currentGitAuthEvidence } = keepalive ? {} : this._readToolchainReadiness(githubAuth);
       let ghActiveProfiles;
       if (!keepalive && this.getToolchains) {
         if (readiness || githubAuth.cliAvailable) {
@@ -220,39 +220,40 @@ export const transportMethods = {
         ...this.activeTurns.keys(),
         ...Array.from(this.sessionQueues.values()).flat().map((env) => env && env.turnId).filter(Boolean),
       ].filter(Boolean))].slice(0, 200);
-      const profileMetadata = new Map(githubAuth.profiles.map((profile) => [profile.profileId, profile]));
-      const probeProfiles = readiness?.probes?.githubApi?.profiles || {};
-      const inconclusiveProfiles = new Set(Object.entries(probeProfiles)
-        .filter(([id, probe]) => probe?.ok === false
-          && !['github_auth_required', 'github_unauthorized'].includes(probe.reason)
-          && !ghActiveProfiles?.[id])
-        .map(([id]) => id));
-      const timedOutProfiles = new Set(Object.entries(probeProfiles)
-        .filter(([id, probe]) => probe?.reason === 'github_etimedout' && !ghActiveProfiles?.[id])
-        .map(([id]) => id));
-      const readinessCheckedAt = Number(readiness?.githubCheckedAt || 0);
-      for (const [profileId, login] of Object.entries(ghActiveProfiles || {})) {
-        if (profileId === 'default') continue;
-        const previous = profileMetadata.get(profileId);
-        if ((typeof previous?.refreshable === 'boolean' || previous?.recentEvents?.length)
-          && Date.parse(previous.checkedAt) > readinessCheckedAt) continue;
-        const { recentEvents, lastTransitionAt, lastFailureReason, consecutiveFailures,
-          refreshSuccesses, refreshFailures, refreshReuses } = previous || {};
-        const diagnostics = recentEvents?.length ? { recentEvents, lastTransitionAt, lastFailureReason,
-          consecutiveFailures, refreshSuccesses, refreshFailures, refreshReuses } : {};
-        if (login && (previous?.status !== 'authenticated' || previous.login !== login)) {
-          profileMetadata.set(profileId, { profileId, login, host: 'github.com', status: 'authenticated', ...diagnostics });
-        } else if (!login && previous?.status === 'authenticated'
-          && !inconclusiveProfiles.has(profileId)
-          && !(readinessCheckedAt > 0 && Date.parse(previous.checkedAt) > readinessCheckedAt)) {
-          profileMetadata.set(profileId, { profileId, host: 'github.com', status: 'auth_required', ...diagnostics });
+      let githubAuthPayload;
+      if (!keepalive) {
+        const profileMetadata = new Map(githubAuth.profiles.map((profile) => [profile.profileId, profile]));
+        const probeProfiles = readiness?.probes?.githubApi?.profiles || {};
+        const inconclusiveProfiles = new Set(Object.entries(probeProfiles)
+          .filter(([id, probe]) => probe?.ok === false
+            && !['github_auth_required', 'github_unauthorized'].includes(probe.reason) && !ghActiveProfiles?.[id])
+          .map(([id]) => id));
+        const timedOutProfiles = new Set(Object.entries(probeProfiles)
+          .filter(([id, probe]) => probe?.reason === 'github_etimedout' && !ghActiveProfiles?.[id])
+          .map(([id]) => id));
+        const readinessCheckedAt = Number(readiness?.githubCheckedAt || 0);
+        for (const [profileId, login] of Object.entries(ghActiveProfiles || {})) {
+          if (profileId === 'default') continue;
+          const previous = profileMetadata.get(profileId);
+          if ((typeof previous?.refreshable === 'boolean' || previous?.recentEvents?.length)
+            && Date.parse(previous.checkedAt) > readinessCheckedAt) continue;
+          const { recentEvents, lastTransitionAt, lastFailureReason, consecutiveFailures,
+            refreshSuccesses, refreshFailures, refreshReuses } = previous || {};
+          const diagnostics = recentEvents?.length ? { recentEvents, lastTransitionAt, lastFailureReason,
+            consecutiveFailures, refreshSuccesses, refreshFailures, refreshReuses } : {};
+          if (login && (previous?.status !== 'authenticated' || previous.login !== login)) {
+            profileMetadata.set(profileId, { profileId, login, host: 'github.com', status: 'authenticated', ...diagnostics });
+          } else if (!login && previous?.status === 'authenticated' && !inconclusiveProfiles.has(profileId)
+            && !(readinessCheckedAt > 0 && Date.parse(previous.checkedAt) > readinessCheckedAt)) {
+            profileMetadata.set(profileId, { profileId, host: 'github.com', status: 'auth_required', ...diagnostics });
+          }
         }
+        githubAuthPayload = { ...githubAuth, cliAvailable: githubAuth.cliAvailable || Boolean(ghActiveProfiles),
+          ...(timedOutProfiles.size ? { probeTimedOut: true } : {}), profiles: [...profileMetadata.values()] };
       }
       const payload = {
         azureAuth: this.azureAuth.getCached(),
-        githubAuth: { ...githubAuth, cliAvailable: githubAuth.cliAvailable || Boolean(ghActiveProfiles),
-          ...(timedOutProfiles.size ? { probeTimedOut: true } : {}),
-          profiles: [...profileMetadata.values()] },
+        ...(githubAuthPayload ? { githubAuth: githubAuthPayload } : {}),
         displayName: this.displayName,
         adapterType: this.adapterType,
         ...(this.adapterType === 'copilot-cli' && typeof this.runner?.getCopilotQuota === 'function'

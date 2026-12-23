@@ -316,9 +316,11 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     fetchImpl: (url, options) => {
       if (url === `${hubUrl.replace(/\/+$/, '')}/api/hosts/heartbeat` && options?.method === 'POST') {
         const body = JSON.parse(options.body);
-        lastHeartbeatSdkAvailable = sdkAvailable;
-        body.controlPlane = { ...body.controlPlane, sdkAvailable, readonlyCapable: sdkAvailable };
-        return fetchImpl(url, { ...options, body: JSON.stringify(body) });
+        if (Object.hasOwn(body, 'controlPlane')) {
+          lastHeartbeatSdkAvailable = sdkAvailable;
+          body.controlPlane = { ...body.controlPlane, sdkAvailable, readonlyCapable: sdkAvailable };
+          return fetchImpl(url, { ...options, body: JSON.stringify(body) });
+        }
       }
       return fetchImpl(url, options);
     },
@@ -330,7 +332,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
       && (quotaHeartbeatPending || (sdkHeartbeatPending && sdkAvailable && lastHeartbeatSdkAvailable !== true))) {
       sdkHeartbeatPending = false;
       quotaHeartbeatPending = false;
-      await origSendHeartbeat(...args);
+      await origSendHeartbeat();
     }
   };
   bridge._notifyActiveSessions();

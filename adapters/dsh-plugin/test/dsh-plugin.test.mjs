@@ -3117,6 +3117,7 @@ test('WebAgentHubBridge.sendHeartbeat: fast retry uses lightweight keepalive wit
   let mcpCalls = 0;
   let scheduledCalls = 0;
   let controlPlaneCalls = 0;
+  let toolchainCalls = 0;
   let failNext = true;
   const bridge = new WebAgentHubBridge({
     hubUrl: 'https://hub.example.com',
@@ -3129,6 +3130,7 @@ test('WebAgentHubBridge.sendHeartbeat: fast retry uses lightweight keepalive wit
     getMcpServers: () => { mcpCalls += 1; return [{ serverId: 'gh', status: 'connected' }]; },
     getScheduledTasks: () => { scheduledCalls += 1; return [{ id: 'job-1', name: 'Job 1' }]; },
     getControlPlaneInfo: () => { controlPlaneCalls += 1; return { runtimeMode: 'http-release', autoUpdateEnabled: true }; },
+    getToolchains: () => { toolchainCalls += 1; return { git: '2.45', gh: 'auth:alice', ghPrOwners: ['alice'], ghActiveProfiles: { default: 'alice' } }; },
     fetchImpl: async (_url, opts) => {
       sent.push(JSON.parse(opts.body));
       if (failNext) {
@@ -3145,6 +3147,7 @@ test('WebAgentHubBridge.sendHeartbeat: fast retry uses lightweight keepalive wit
   assert.equal(sent.length, 1);
   assert.equal(modelCalls, 1);
   assert.equal(treeCalls, 1);
+  const fullToolchainCalls = toolchainCalls;
   await new Promise((r) => setTimeout(r, 130));
   assert.equal(sent.length, 2, 'fast retry must fire with lightweight keepalive');
   assert.equal(modelCalls, 1, 'keepalive retry must not re-run getModels');
@@ -3152,9 +3155,11 @@ test('WebAgentHubBridge.sendHeartbeat: fast retry uses lightweight keepalive wit
   assert.equal(mcpCalls, 1, 'keepalive retry must not re-run getMcpServers');
   assert.equal(scheduledCalls, 1, 'keepalive retry must not re-run getScheduledTasks');
   assert.equal(controlPlaneCalls, 1, 'keepalive retry must not re-run getControlPlaneInfo');
+  assert.equal(toolchainCalls, fullToolchainCalls, 'keepalive retry must not re-run getToolchains');
   assert.deepEqual(sent[1].models, [{ id: 'gpt-5', label: 'GPT-5' }], 'keepalive must preserve cached models');
   assert.equal(Object.hasOwn(sent[1], 'workspaceTree'), false, 'keepalive must omit workspaceTree');
   assert.equal(Object.hasOwn(sent[1], 'controlPlane'), false, 'keepalive must omit partial controlPlane');
+  assert.equal(Object.hasOwn(sent[1], 'githubAuth'), false, 'keepalive must omit un-reconciled githubAuth');
   assert.equal(Object.hasOwn(sent[1], 'mcpServers'), false, 'keepalive must omit mcpServers');
   assert.equal(Object.hasOwn(sent[1], 'scheduledTasks'), false, 'keepalive must omit scheduledTasks');
 });
