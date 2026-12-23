@@ -445,6 +445,51 @@ test('createRelaySessionStore maintains user turns, finalizes turn.done, persist
   assert.equal(errEntry.status, 'failed');
   assert.equal(errEntry.content, 'Network failed');
   assert.equal(errEntry['0'], undefined);
+
+  // 5. Reconciling cross-ID native history (copilot_hist_*) against live relay turns (relay_asst_*)
+  // deduplicates in place, preserves live trace/duration/longer commentary, and never appends duplicates at the tail.
+  const dedupStore = ui.createRelaySessionStore();
+  const dedupSid = 'sess-relay-dedup';
+  const finalSummary = 'Implemented the fix in worktree task-8356029-inline-explain-notifications and verified all unit tests pass cleanly.';
+  const redactedNative = 'Implemented the fix in worktree ta[REDACTED] and verified all unit tests pass cleanly.';
+  const liveMultiSegment = `Checking the repo first.\n\n${finalSummary}`;
+  dedupStore.recordUserMessage(dedupSid, {
+    messageId: 'relay_user_1',
+    turnId: 't-dedup-1',
+    role: 'user',
+    content: 'Fix the issue',
+    createdAt: '2026-04-20T00:00:01Z',
+    relayOnly: true,
+  });
+  dedupStore.finalizeAssistantTurn(dedupSid, {
+    turnId: 't-dedup-1',
+    hostId: 'local-1',
+    ts: '2026-04-20T00:03:25Z',
+    payload: {
+      messageId: 'relay_asst_1',
+      text: liveMultiSegment,
+      durationMs: 205000,
+      toolEvents: [{ toolName: 'powershell', phase: 'done' }],
+      replyTo: { turnId: 't-dedup-1', promptPreview: 'Fix the issue' },
+      relayOnly: true,
+    },
+  });
+  const afterReplay = dedupStore.reconcileHistory(dedupSid, {
+    dshSessionId: 'ext-dedup-1',
+    relayOnly: true,
+    messages: [
+      { messageId: 'copilot_hist_0', role: 'user', content: 'Fix the issue', createdAt: '2026-04-20T00:00:01Z' },
+      { messageId: 'copilot_hist_1', role: 'assistant', content: redactedNative, createdAt: '2026-04-20T00:03:25Z' },
+      { messageId: 'copilot_hist_2', role: 'user', content: 'Next follow-up', createdAt: '2026-04-20T00:04:00Z' },
+    ],
+  });
+  assert.equal(afterReplay.length, 3);
+  assert.equal(afterReplay[1].role, 'assistant');
+  assert.equal(afterReplay[1].content, liveMultiSegment);
+  assert.equal(afterReplay[1].durationMs, 205000);
+  assert.equal(afterReplay[1].toolEvents.length, 1);
+  assert.equal(afterReplay[1].replyTo.turnId, 't-dedup-1');
+  assert.equal(afterReplay[2].content, 'Next follow-up');
 });
 
 test('syncCapabilityControls and readAdminAdapterPayload enforce capability visibility and slug validation', () => {

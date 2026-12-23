@@ -4,7 +4,7 @@ import { stripVTControlCharacters } from 'node:util';
 export { stripSystemInjections } from '../../shared/hostTaskContext.mjs';
 
 const SECRET_REDACT_RE =
-  /(?:Bearer\s+[A-Za-z0-9._\-+/=]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|ak_[A-Za-z0-9_\-]{16,}|sk-[A-Za-z0-9_\-]{16,}|AccountKey=[^;\s]+|sig=[^&\s]+|(?:API_?KEY|SECRET|TOKEN|PASSWORD)\s*=+\s*[^\s,;"']{8,})/gi;
+  /(?:\bBearer\s+[A-Za-z0-9._\-+/=]{12,}|\bgh[pousr]_[A-Za-z0-9_]{16,}|\bak_[A-Za-z0-9_\-]{16,}|\bsk-[A-Za-z0-9_\-]{16,}|\bAccountKey=[^;\s]+|\bsig=[^&\s]+|\b(?:API_?KEY|SECRET|TOKEN|PASSWORD)\s*=+\s*[^\s,;"']{8,})/gi;
 
 export function sanitizeRelayText(text, maxLen = 4000) {
   const cleaned = stripVTControlCharacters(String(text || '')).replace(SECRET_REDACT_RE, '[REDACTED]');

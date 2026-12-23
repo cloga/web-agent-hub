@@ -377,16 +377,71 @@
     };
   }
 
-  function findRelayMatchIndex(list, candidate) {
+  function normalizeRelayContent(text) {
+    return String(text || '').replace(/\r\n?/g, '\n').trim();
+  }
+
+  function isMatchingRelayContent(role, aText, bText) {
+    const a = normalizeRelayContent(aText);
+    const b = normalizeRelayContent(bText);
+    if (!a || !b) return false;
+    if (a === b) return true;
+    if (role === 'assistant') {
+      const shorter = a.length <= b.length ? a : b;
+      const longer = a.length <= b.length ? b : a;
+      if (shorter.length >= 40 && longer.endsWith(shorter)) {
+        return true;
+      }
+      if (a.includes('[REDACTED]') !== b.includes('[REDACTED]')) {
+        const redacted = a.includes('[REDACTED]') ? a : b;
+        const plain = redacted === a ? b : a;
+        const parts = redacted.split('[REDACTED]').filter((p) => p.length > 0);
+        if (parts.length >= 1) {
+          let cursor = 0;
+          let allMatched = true;
+          for (const part of parts) {
+            const pos = plain.indexOf(part, cursor);
+            if (pos < 0) {
+              allMatched = false;
+              break;
+            }
+            cursor = pos + part.length;
+          }
+          if (allMatched && parts.reduce((sum, p) => sum + p.length, 0) >= 32) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  function findRelayMatchIndex(list, candidate, { usedIndices = null, reverse = false, allowCrossIdContent = false } = {}) {
+    const isAvailable = (idx) => !usedIndices || !usedIndices.has(idx);
+    const scan = (predicate) => {
+      if (reverse) {
+        for (let i = list.length - 1; i >= 0; i -= 1) {
+          if (isAvailable(i) && predicate(list[i])) return i;
+        }
+      } else {
+        for (let i = 0; i < list.length; i += 1) {
+          if (isAvailable(i) && predicate(list[i])) return i;
+        }
+      }
+      return -1;
+    };
     if (candidate.messageId) {
-      const byId = list.findIndex((item) => item.messageId && item.messageId === candidate.messageId);
+      const byId = scan((item) => item.messageId && item.messageId === candidate.messageId);
       if (byId >= 0) return byId;
     }
     if (candidate.turnId) {
-      const byTurn = list.findIndex((item) => item.turnId === candidate.turnId && item.role === candidate.role);
+      const byTurn = scan((item) => item.turnId && item.turnId === candidate.turnId && item.role === candidate.role);
       if (byTurn >= 0) return byTurn;
     }
-    return list.findIndex((item) => !item.messageId && !candidate.messageId
+    if (allowCrossIdContent) {
+      return scan((item) => item.role === candidate.role && isMatchingRelayContent(candidate.role, item.content, candidate.content));
+    }
+    return scan((item) => !item.messageId && !candidate.messageId
       && item.role === candidate.role && item.content === candidate.content);
   }
 
@@ -394,10 +449,15 @@
     const merged = { ...base, ...incoming, relayOnly: true };
     if (!incoming.citations?.length && base.citations?.length) merged.citations = base.citations;
     if (!incoming.externalArtifacts?.length && base.externalArtifacts?.length) merged.externalArtifacts = base.externalArtifacts;
+    if (!incoming.toolEvents?.length && base.toolEvents?.length) merged.toolEvents = base.toolEvents;
+    if (!incoming.replyTo && base.replyTo) merged.replyTo = base.replyTo;
     if (!incoming.durationMs && base.durationMs) merged.durationMs = base.durationMs;
     if (!incoming.effectiveModel && base.effectiveModel) merged.effectiveModel = base.effectiveModel;
     if (!incoming.messageId && base.messageId) merged.messageId = base.messageId;
     if (!incoming.turnId && base.turnId) merged.turnId = base.turnId;
+    if (typeof base.content === 'string' && typeof incoming.content === 'string' && base.content.length > incoming.content.length) {
+      merged.content = base.content;
+    }
     delete merged._optimistic;
     delete merged._provisionalFinal;
     return merged;
@@ -463,6 +523,12 @@
         const citations = sanitizeRichList(payload.citations);
         const externalArtifacts = sanitizeRichList(payload.externalArtifacts);
         const attachments = Array.isArray(payload.attachments) ? payload.attachments.slice() : [];
+        const toolEvents = Array.isArray(payload.toolEvents) && payload.toolEvents.length > 0
+          ? payload.toolEvents.slice()
+          : (Array.isArray(stream?.toolEvents) && stream.toolEvents.length > 0 ? stream.toolEvents.slice() : null);
+        const replyTo = (payload.replyTo && typeof payload.replyTo === 'object')
+          ? payload.replyTo
+          : (stream?.replyTo && typeof stream.replyTo === 'object' ? stream.replyTo : null);
         const messageId = trimString(payload.messageId, 160)
           || (env?.turnId ? `relay_asst_${env.turnId}` : `relay_asst_${Date.now()}`);
         const hostId = stream?.hostId || env?.hostId || host?.hostId || '';
@@ -475,6 +541,8 @@
           attachments,
           ...(citations ? { citations } : {}),
           ...(externalArtifacts ? { externalArtifacts } : {}),
+          ...(toolEvents ? { toolEvents } : {}),
+          ...(replyTo ? { replyTo } : {}),
           ...(typeof payload.durationMs === 'number' ? { durationMs: payload.durationMs } : {}),
           ...(payload.effectiveModel || stream?.effectiveModel ? { effectiveModel: payload.effectiveModel || stream.effectiveModel } : {}),
           ...(payload.requestedModel ? { requestedModel: payload.requestedModel } : {}),
@@ -517,15 +585,27 @@
           return this.getMessages(sessionId);
         }
 
-        const merged = [];
-        for (const msg of incoming) {
-          const prevIdx = findRelayMatchIndex(entry.messages, msg);
-          merged.push(prevIdx >= 0 ? mergeRichFields(entry.messages[prevIdx], msg) : msg);
+        const usedExisting = new Set();
+        const merged = new Array(incoming.length);
+        // Match right-to-left so newer live in-memory turns pair with the newest matching replay entry.
+        for (let i = incoming.length - 1; i >= 0; i -= 1) {
+          const msg = incoming[i];
+          const prevIdx = findRelayMatchIndex(entry.messages, msg, {
+            usedIndices: usedExisting,
+            reverse: true,
+            allowCrossIdContent: true,
+          });
+          if (prevIdx >= 0) {
+            usedExisting.add(prevIdx);
+            merged[i] = mergeRichFields(entry.messages[prevIdx], msg);
+          } else {
+            merged[i] = msg;
+          }
         }
         // Keep any newer in-memory messages not yet present in the host replay snapshot.
-        for (const existing of entry.messages) {
-          if (findRelayMatchIndex(merged, existing) < 0) {
-            merged.push(existing);
+        for (let i = 0; i < entry.messages.length; i += 1) {
+          if (!usedExisting.has(i)) {
+            merged.push(entry.messages[i]);
           }
         }
         entry.messages = merged;

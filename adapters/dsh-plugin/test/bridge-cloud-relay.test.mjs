@@ -573,6 +573,64 @@ test('local workspace relayOnly bridge merges pre-restart native history with po
   assert.ok(msgs.every((m) => m.relayOnly === true));
 });
 
+test('mergeRelayAndNativeHistory deduplicates multi-segment live assistant replies and redacted native copies', async (t) => {
+  const finalSummary = 'Implemented the fix in worktree task-8356029-inline-explain-notifications and verified all unit tests pass cleanly.';
+  const redactedNative = 'Implemented the fix in worktree ta[REDACTED] and verified all unit tests pass cleanly.';
+  const liveMultiSegment = `Let me inspect the repository first.\n\n${finalSummary}`;
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test',
+    hostId: 'local-dedup-host',
+    hostToken: 'fixture-token',
+    adapterType: 'copilot-cli',
+    relayOnly: true,
+    getToolchains: null,
+    readSessionHistory: async () => [
+      { messageId: 'copilot_hist_0', role: 'user', content: 'Fix the issue', createdAt: '2026-04-20T00:00:01Z' },
+      { messageId: 'copilot_hist_1', role: 'assistant', content: redactedNative, createdAt: '2026-04-20T00:00:30Z' },
+    ],
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    runner: {
+      async runTurn() {
+        return { text: liveMultiSegment, externalSessionId: 'ext-dedup-1' };
+      },
+    },
+  });
+  t.after(() => bridge.stop());
+  const events = capturePublished(bridge);
+
+  bridge._recordRelayMessage('sess-dedup-1', {
+    messageId: 'relay_user_1',
+    turnId: 't-1',
+    role: 'user',
+    content: 'Fix the issue',
+    createdAt: '2026-04-20T00:00:01Z',
+  });
+  bridge._recordRelayMessage('sess-dedup-1', {
+    messageId: 'relay_asst_1',
+    turnId: 't-1',
+    role: 'assistant',
+    content: liveMultiSegment,
+    createdAt: '2026-04-20T00:00:30Z',
+    durationMs: 205000,
+    toolEvents: [{ toolName: 'powershell', phase: 'done' }],
+  });
+
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.sync',
+    sessionId: 'sess-dedup-1',
+    hostId: 'local-dedup-host',
+    payload: { dshSessionId: 'ext-dedup-1', relayOnly: true },
+  });
+
+  const hist = events.find((e) => e.type === 'session.history' && e.sessionId === 'sess-dedup-1');
+  assert.ok(hist);
+  assert.equal(hist.payload.messages.length, 2);
+  assert.equal(hist.payload.messages[1].content, liveMultiSegment);
+  assert.equal(hist.payload.messages[1].durationMs, 205000);
+  assert.equal(hist.payload.messages[1].toolEvents.length, 1);
+});
+
 test('local workspace relayOnly bridge re-reads live relay state after async readSessionHistory and honors stopped/draining guards', async (t) => {
   let readCalls = 0;
   let resolveRead;
