@@ -678,6 +678,9 @@ if (!staticOnly) {
     for (const chatState of layout.chatStates) {
       assert.equal(chatState.overlap, false, `${label} ${chatState.mode}: controls must not overlap.`);
       assert.equal(chatState.overflow, false, `${label} ${chatState.mode}: no horizontal overflow.`);
+      assert.equal(chatState.messagesOverflowX, 'hidden', `${label} ${chatState.mode}: #messages must lock overflow-x: hidden.`);
+      assert.equal(chatState.messagesTouchAction, 'pan-y pinch-zoom', `${label} ${chatState.mode}: #messages must lock touch-action: pan-y pinch-zoom.`);
+      assert.equal(chatState.pendingChipFits, true, `${label} ${chatState.mode}: long .pending-chip filename must stay single-line inside container.`);
       assert.equal(chatState.textareaAbove, true, `${label} ${chatState.mode}: textarea stays above toolbar.`);
       if (layout.touch) assert.equal(chatState.textareaFont, '16px', `${label}: mobile textarea must prevent iOS zoom.`);
       assert.equal(chatState.steerVisible, chatState.mode === 'streaming', `${label}: exercise streaming Steer.`);

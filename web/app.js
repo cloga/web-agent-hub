@@ -11774,7 +11774,11 @@
       const chip = document.createElement('span');
       chip.className = 'pending-chip';
       const label = att.relativePath || att.filename;
-      chip.textContent = att.uploading ? `⏳ ${label}` : label;
+      const labelEl = document.createElement('span');
+      labelEl.className = 'pending-chip-label';
+      labelEl.textContent = att.uploading ? `⏳ ${label}` : label;
+      labelEl.title = label;
+      chip.appendChild(labelEl);
       if (!att.uploading) {
         const rm = document.createElement('button');
         rm.type = 'button';

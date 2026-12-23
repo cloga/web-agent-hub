@@ -427,6 +427,7 @@ html, body {
   margin: 0;
   padding: 0;
   height: 100%;
+  overflow-x: hidden;
   background: var(--bg);
   color: var(--text);
   font-family: var(--font-sans);
@@ -4052,7 +4053,9 @@ body.is-resizing-sidebar {
 
 .messages {
   flex: 1;
+  overflow-x: hidden;
   overflow-y: auto;
+  touch-action: pan-y pinch-zoom;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
   padding: 24px 44px 28px 20px;
@@ -4406,6 +4409,7 @@ body.is-resizing-sidebar {
   margin: 0;
   padding: 4px 14px 12px;
   overflow-x: auto;
+  touch-action: pan-x pan-y pinch-zoom;
   -webkit-overflow-scrolling: touch;
   color: var(--code-fg);
   font-family: var(--font-mono);
@@ -4467,6 +4471,7 @@ body.is-resizing-sidebar {
   margin: 12px 0;
   max-width: 100%;
   overflow-x: auto;
+  touch-action: pan-x pan-y pinch-zoom;
   -webkit-overflow-scrolling: touch;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
@@ -5823,15 +5828,9 @@ button.queue-item-quote:hover {
   }
 }
 
-.pending-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: var(--surface-muted);
-  font-size: 12px;
-}
+.pending-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; padding: 4px 10px; border-radius: 999px; background: var(--surface-muted); font-size: 12px; }
+.pending-chip-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pending-chip > .btn-ghost { flex-shrink: 0; }
 
 .composer-form {
   max-width: 780px;
