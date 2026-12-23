@@ -6483,14 +6483,11 @@ button.queue-item-quote:hover {
   transform: rotate(90deg);
 }
 
-.machine-chevron {
+.machine-chevron,
+.game-entity-chev > svg {
   width: 14px;
   height: 14px;
   flex: 0 0 14px;
-}
-
-.machine-chevron,
-.game-entity-chev > svg {
   transition: transform 0.14s ease;
 }
 
@@ -6531,7 +6528,6 @@ button.queue-item-quote:hover {
     min-height: 36px;
   }
 
-  .game-entity-chev,
   .room-create-btn {
     min-width: 36px;
   }
@@ -10900,8 +10896,8 @@ a.inbox-status-chip { min-height: 36px; color: var(--link); }
 .game-entity-row {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 4px 2px 0;
+  gap: 0;
+  padding: 2px 4px 2px 2px;
   border-radius: var(--radius-sm);
   min-width: 0;
 }
@@ -10911,29 +10907,30 @@ a.inbox-status-chip { min-height: 36px; color: var(--link); }
 }
 
 .game-entity-chev {
-  flex: 0 0 auto;
-  width: 22px;
+  position: relative;
+  flex: 0 0 20px;
+  width: 20px;
   height: 28px;
+  padding: 0;
   border: none;
   background: transparent;
   color: var(--text-muted);
   font-size: 11px;
   cursor: pointer;
-  display: grid;
-  place-items: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
   border-radius: var(--radius-sm);
 }
+
+.game-entity-chev::before { content: ''; position: absolute; inset: 0 -8px; }
 
 .game-entity-chev:hover {
   color: var(--text);
 }
 
 .game-entity-placeholder {
-  flex: 0 0 22px;
-}
-
-@media (max-width: 768px), (hover: none) {
-  .game-entity-placeholder { flex-basis: 36px; }
+  flex: 0 0 20px;
 }
 
 .game-entity-main {
@@ -10951,7 +10948,7 @@ a.inbox-status-chip { min-height: 36px; color: var(--link); }
   gap: 6px;
   cursor: pointer;
   text-align: left;
-  padding: 2px 4px 2px var(--sidebar-item-inset);
+  padding: 2px 4px 2px 0;
 }
 
 .game-entity-name {

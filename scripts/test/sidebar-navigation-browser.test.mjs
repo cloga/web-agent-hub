@@ -1087,6 +1087,10 @@ async function checkLayout(page) {
   const xs = await page.locator('.game-entity-name, .machine-group-name, .room-list .tree-session-title')
     .evaluateAll(nodes => nodes.map(n => ({ name: n.textContent, x: n.getBoundingClientRect().x })));
   assert.ok(xs.length === 6 && spread(xs.map(n => n.x)) <= 2, `first-level text alignment: ${JSON.stringify(xs)}`);
+  const chevs = await page.locator('.game-entity-chev > svg, .machine-chevron')
+    .evaluateAll(nodes => nodes.map(n => ({ cls: n.parentElement?.className || n.className, x: n.getBoundingClientRect().x, w: n.getBoundingClientRect().width })));
+  assert.ok(chevs.length >= 3 && chevs.every(c => c.w === 14 && c.x < xs[0].x) && spread(chevs.map(c => c.x)) <= 2,
+    `first-level leading chevron alignment: ${JSON.stringify(chevs)}`);
   const clips = await page.evaluate(() => {
     const drawer = document.querySelector('.sidebar').getBoundingClientRect();
     const problems = [];
