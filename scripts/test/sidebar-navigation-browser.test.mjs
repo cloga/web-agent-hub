@@ -1329,8 +1329,8 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseOthers'),
       'button must not report all collapsed while Projects is expanded');
     await foldAllBtn.click();
-    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse All folds Projects when only Projects is open');
-    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse Others folds Projects and focuses active Game Room');
+    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'));
     assert.equal(await page.evaluate(() => localStorage.getItem('hub_projects_fold_v1')), 'true');
 
     // Persistence across reload (collapsed state).
