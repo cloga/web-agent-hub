@@ -745,7 +745,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
           assert.deepEqual(fields.map((field) => field.split('：')[0]), ['模型', '推理', '耗时', '节点'], label);
         }
         assert.deepEqual(live.map((row) => row.fields[1]), [
-          '推理：未知', '推理：未知', '推理：高', '推理：中', '推理：未知',
+          '推理：未知', '推理：默认', '推理：高', '推理：中', '推理：未知',
           '推理：最高', '推理：最高', '推理：最高', '推理：未知',
         ], label);
         assert.match(live[3].tooltip, /^模型：response-model-m{60} · 推理：中 · /);

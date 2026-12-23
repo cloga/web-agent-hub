@@ -93,7 +93,12 @@ function resolveDirectChatReasoning({ session, hostAdapterType = '', bodyReasoni
   if (DIRECT_CHAT_REASONING_ADAPTERS.has(adapter) && pref && pref.mode === 'pinned' && CONCRETE_REASONING_EFFORTS.includes(pref.effort)) {
     return { ok: true, reasoningEffort: pref.effort, isOneTurnOverride: false, selectedMode: pref.effort };
   }
-  return { ok: true, reasoningEffort: '', isOneTurnOverride: false, selectedMode: '' };
+  return {
+    ok: true,
+    reasoningEffort: '',
+    isOneTurnOverride: false,
+    selectedMode: DIRECT_CHAT_REASONING_ADAPTERS.has(adapter) ? 'auto' : '',
+  };
 }
 
 function projectLeadReasoningMode(session, policyEffort) {

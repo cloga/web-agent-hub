@@ -8733,12 +8733,15 @@
     const tier = (value) => value !== 'auto' && Object.hasOwn(SM_EFFORT_TIER_TEXT, value) ? SM_EFFORT_TIER_TEXT[value] : '';
     const observedEffort = tier(evidence.effort);
     const configuredEffort = tier(meta.configuredEffort);
+    const modelDefaultEffort = !meta.effortFallback && (meta.selectedMode === 'auto' || meta.requestedEffort === 'auto')
+      ? '默认'
+      : '';
     const recordedMs = meta.durationMs ?? message.durationMs;
     const measured = Number.isFinite(recordedMs) && recordedMs >= 0 && recordedMs <= 86400000;
     const durationMs = measured ? recordedMs : resolveMessageDurationMs(message, prompt);
     const fields = [
       `模型：${evidence.model || meta.configuredModel || '未知'}`,
-      `推理：${observedEffort || (!meta.effortFallback && configuredEffort) || '未知'}`,
+      `推理：${observedEffort || (!meta.effortFallback && configuredEffort) || modelDefaultEffort || '未知'}`,
       `耗时：${durationMs === null ? '未知' : formatTurnDuration(durationMs, { live: false })}`,
       `节点：${meta.replyNodeAlias || '未知'}`,
       ...(state.member?.role === 'owner' && meta.copilotAccount ? [`账号：@${meta.copilotAccount}`] : []),
