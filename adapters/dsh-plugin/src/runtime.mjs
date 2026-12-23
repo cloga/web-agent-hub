@@ -1132,11 +1132,9 @@ export function createCordisRunner(ctx) {
             }
           } else if (event.type === 'tool/result') {
             const message = event.data?.message;
-            const contentBlocks = Array.isArray(message?.content) ? message.content : [];
-            const toolResultBlock = contentBlocks.find((b) => b && (b.type === 'tool-result' || b.toolCallId || typeof b.isError === 'boolean')) || contentBlocks[0];
-            const failed = message?.isError === true || contentBlocks.some((b) => b?.isError === true) || Boolean(event.data?.error);
-            const callId = [message?.toolCallId, toolResultBlock?.toolCallId, message?.source?.callId, message?.callId, event.data?.callId]
-              .find((v) => typeof v === 'string' && v.trim());
+            const blocks = Array.isArray(message?.content) ? message.content : [];
+            const failed = message?.isError === true || blocks.some((b) => b?.isError === true) || Boolean(event.data?.error);
+            const callId = [message?.toolCallId, blocks.find((b) => typeof b?.toolCallId === 'string' && b.toolCallId.trim())?.toolCallId, message?.source?.callId, message?.callId, event.data?.callId].find((v) => typeof v === 'string' && v.trim());
             const resultToolName = String(event.data?.name || event.data?.toolName || message?.toolName || message?.name || (callId && dshToolNames.get(callId)) || '').trim();
             if (callId) dshToolNames.delete(callId);
             const outcome = fingerprintRunawayOutcome(failed ? false : message ? true : undefined, message?.content ?? event.data?.result, event.data?.error ?? event.data?.result?.error, { toolName: resultToolName });
