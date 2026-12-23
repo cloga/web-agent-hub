@@ -285,8 +285,11 @@ async function handleListMessages(request) {
       });
   let syncRequested = false;
   let liveSyncRequested = false;
+  let hostSessionActive = false;
   if (member && !before && !after && session.kind !== 'room' && !session.isSuperMaster && session.hostId) {
-    const hostOnline = Boolean(hostMap && isHostOnline(hostMap.get(session.hostId)));
+    const hostRecord = hostMap?.get(session.hostId) || null;
+    const hostOnline = Boolean(hostRecord && isHostOnline(hostRecord));
+    hostSessionActive = Boolean(hostOnline && Array.isArray(hostRecord.activeSessionIds) && hostRecord.activeSessionIds.includes(sessionId));
     const knownHistoryRevision = params.get('knownHistoryRevision') || '';
     const syncEnv = buildEnvelope('session.sync', {
       dshSessionId: session.dshSessionId || '', ...(isRelayOnly ? { relayOnly: true } : {}),
@@ -357,6 +360,7 @@ async function handleListMessages(request) {
       ...(page || {}), messages: isRelayOnly ? [] : redacted.messages,
       ...(isRelayOnly ? { relayOnly: true } : {}),
       syncRequested, liveSyncRequested,
+      ...(hostSessionActive ? { hostSessionActive: true } : {}),
     },
   };
 }

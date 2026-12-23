@@ -819,3 +819,171 @@ test('real recoverSessionQueue helper prevents double-click and blocks readonly 
   assert.match(errors[0], /只读观战/);
 });
 
+test('real loadMessages reconciles hostSessionActive awaiting -> unsynced and active placeholder lifecycle', async () => {
+  const streams = new Map([['s1', { turnId: 't_1', awaiting: true, unsynced: false, text: '' }]]);
+  let reconcileCalls = 0;
+  let cleared = 0;
+  let payload = {
+    messages: [],
+    session: { sessionId: 's1', title: 'S1', hostId: 'h1', kind: 'single' },
+    hostSessionActive: true,
+  };
+  const state = {
+    activeSessionId: 's1',
+    loadMessagesSeq: 0,
+    messages: [],
+    messagePaging: { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false },
+    sessions: [{ sessionId: 's1', title: 'S1', hostId: 'h1', updatedAt: '2026-01-01T00:00:00Z' }],
+    sessionStreams: streams,
+    syncingSessionState: false,
+    loadingSession: false,
+    streamingTurnId: null,
+    pendingReplyPollUntil: 0,
+    wsConnected: true,
+    wsReconnectTimer: null,
+    wsQuotaDegraded: false,
+    member: { role: 'member' },
+    selectedHostId: 'h1',
+    selectedModel: '',
+  };
+  const context = actualFunctions(['loadMessages', 'isProjectLead'], {
+    state,
+    els: { chatTitle: { textContent: '' } },
+    branding: { renderActiveRole() {} },
+    async refreshQueue() {},
+    computeMessagesRenderSignature: (msgs) => JSON.stringify(msgs.map((m) => m.messageId)),
+    api: async () => payload,
+    serverQueue: { accept() {} },
+    mergeMessages: (_prev, incoming) => incoming,
+    mergeVisibleMessages: (incoming) => incoming,
+    mergePagedMessages: (_existing, incoming) => incoming,
+    forgetProvisionalFinals() {},
+    boundMessageWindow() {},
+    isRoomSession: () => false,
+    rememberSuperMasterTransition() {},
+    getGithubAuth: () => ({ restoreSession() {} }),
+    markSessionRead() {},
+    renderBackToSourceButton() {},
+    syncPeerControls() {},
+    renderSessions() {},
+    renderRoomBatchBanner() {},
+    renderHosts() {},
+    renderCopilotQuota() {},
+    syncComposerActionButtons() {},
+    setSessionLoading() {},
+    startFallbackPolling() {},
+    pruneCompletedRoomStreams: () => false,
+    refreshLegacyQueueQuotes() {},
+    renderStreamingControls() {},
+    ensureActiveTurnReconcile() { reconcileCalls += 1; },
+    upsertSessionStream(sid, updater) { streams.set(sid, updater(streams.get(sid) || {})); },
+    clearSessionStream(sid) { cleared += 1; streams.delete(sid); },
+    isRoomSessionBusyOnServer: () => false,
+    setSessionSyncing() {},
+    renderMessages() {},
+  });
+
+  // 1. awaiting -> unsynced when hostSessionActive is true
+  await context.loadMessages('s1', { isPoll: true });
+  assert.equal(streams.get('s1')?.awaiting, false);
+  assert.equal(streams.get('s1')?.unsynced, true);
+  assert.equal(reconcileCalls, 1);
+
+  // 2. Creates 'active' unsynced placeholder when no local stream exists (e.g. Relay-Only reload)
+  streams.delete('s1');
+  await context.loadMessages('s1', { isPoll: true });
+  assert.equal(streams.get('s1')?.turnId, 'active');
+  assert.equal(streams.get('s1')?.unsynced, true);
+  assert.equal(reconcileCalls, 2);
+
+  // 3. Clears stale 'active' unsynced placeholder when hostSessionActive becomes false
+  payload = { messages: [], session: { sessionId: 's1', title: 'S1', hostId: 'h1', kind: 'single' } };
+  await context.loadMessages('s1', { isPoll: true });
+  assert.equal(cleared, 1);
+  assert.equal(streams.has('s1'), false);
+});
+
+test('real connectRealtime re-syncs session via loadMessages when joinGroup ACK arrives after ready timeout', async () => {
+  const sockets = [];
+  const activeTimers = new Map();
+  let nextTimerId = 1;
+  const loadCalls = [];
+  class FakeWebSocket {
+    constructor() {
+      this.readyState = 1;
+      this.sent = [];
+      this.listeners = new Map();
+      sockets.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, evt = {}) {
+      for (const fn of this.listeners.get(type) || []) fn(evt);
+    }
+    send(payload) { this.sent.push(JSON.parse(payload)); }
+    close() { this.readyState = 3; this.emit('close'); }
+  }
+  FakeWebSocket.CONNECTING = 0;
+  FakeWebSocket.OPEN = 1;
+
+  const state = {
+    activeSessionId: 's_late',
+    ws: null,
+    wsConnected: false,
+    wsReconnectTimer: null,
+    wsStableTimer: null,
+    wsLivenessTimer: null,
+    wsLastActivityAt: 0,
+    wsProbeAckId: null,
+    wsProbeDeadline: 0,
+    wsQuotaDegraded: false,
+    wsFastCloseCount: 0,
+    wsBackoffStep: 0,
+    fallbackPollTimer: null,
+    activeTurnReconcileTimer: null,
+    ackSeq: 1,
+    member: { memberId: 'm1' },
+  };
+  const context = actualFunctions([
+    'stopFallbackPolling', 'stopWsLivenessWatchdog', 'stopActiveTurnReconcile',
+    'closeWebSocket', 'markRealtimeHealthy', 'sendWsCommand', 'connectRealtime',
+  ], {
+    state,
+    els: { transportPill: { textContent: '', title: '' } },
+    WebSocket: FakeWebSocket,
+    document: { visibilityState: 'visible' },
+    setTimeout(fn, ms) { const id = nextTimerId++; activeTimers.set(id, { fn, ms }); return id; },
+    clearTimeout(id) { activeTimers.delete(id); },
+    setInterval(fn, ms) { const id = nextTimerId++; activeTimers.set(id, { fn, ms }); return id; },
+    clearInterval(id) { activeTimers.delete(id); },
+    api: async () => ({ mode: 'webpubsub', url: 'wss://example.test/ws', memberGroup: 'member:m1' }),
+    startFallbackPolling() {},
+    ensureActiveTurnReconcile() {},
+    refreshQueue() {},
+    handleHubEvent() {},
+    async loadMessages(sid, opts) { loadCalls.push({ sid, opts }); },
+    async syncSuperMasterAndSessionState() {},
+  });
+
+  const p = context.connectRealtime();
+  await new Promise((r) => setImmediate(r));
+  const ws = sockets[0];
+  ws.emit('open');
+  const readyTimer = [...activeTimers.values()].find((t) => t.ms === 2500);
+  assert.ok(readyTimer, '2500ms ready timer must be scheduled');
+  // Ready timer fires BEFORE joinGroup ACK arrives
+  readyTimer.fn();
+  await p;
+  assert.equal(loadCalls.length, 0);
+
+  // Late joinGroup ACK for session:s_late arrives -> triggers loadMessages(..., { isPoll: true })
+  const sessionJoin = ws.sent.find((cmd) => cmd.group === 'session:s_late');
+  assert.ok(sessionJoin, 'session join command must have been sent');
+  ws.emit('message', { data: JSON.stringify({ type: 'ack', ackId: sessionJoin.ackId, success: true }) });
+  assert.equal(loadCalls.length, 1);
+  assert.equal(loadCalls[0].sid, 's_late');
+  assert.equal(loadCalls[0].opts?.isPoll, true);
+});
+

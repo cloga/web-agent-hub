@@ -565,9 +565,29 @@ test('Pure Relay Mode end-to-end server contract enforces zero cloud persistence
   assert.deepEqual(listMsgRes.jsonBody.messages, []);
   assert.equal(listMsgRes.jsonBody.relayOnly, true);
   assert.equal(listMsgRes.jsonBody.syncRequested, true);
+  assert.equal(Object.hasOwn(listMsgRes.jsonBody, 'hostSessionActive'), false);
   assert.equal(dispatchedFrames.length, 1);
   assert.equal(dispatchedFrames[0].body.type, 'session.sync');
   assert.equal(dispatchedFrames[0].body.payload.relayOnly, true);
+
+  // When host heartbeat reports this session in activeSessionIds, GET /messages exposes hostSessionActive: true (without leaking content).
+  const relayHost = await store.getHost('cloud-relay-1');
+  await store.upsertHost({
+    ...relayHost,
+    activeSessionIds: [session.sessionId],
+    activeTurnIds: ['t_relay_live_1'],
+    lastSeenAt: new Date().toISOString(),
+  });
+  const activeRelayMsgRes = await handleListMessages(makeReq({
+    method: 'GET',
+    url: `http://localhost/api/sessions/${session.sessionId}/messages`,
+    headers,
+    params: { sessionId: session.sessionId },
+  }));
+  assert.equal(activeRelayMsgRes.status, 200);
+  assert.deepEqual(activeRelayMsgRes.jsonBody.messages, []);
+  assert.equal(activeRelayMsgRes.jsonBody.hostSessionActive, true);
+  await store.upsertHost({ ...relayHost, activeSessionIds: [], activeTurnIds: [], lastSeenAt: new Date().toISOString() });
 
   // Relay-only host authenticating via hostAuth cannot upload/presign attachments even without sessionId.
   const hostNoSidPresign = await handlePresignAttachment(makeReq({

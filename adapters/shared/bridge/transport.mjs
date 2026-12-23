@@ -652,6 +652,8 @@ export const transportMethods = {
           group: `host:${this.hostId}`,
           ackId: joinAckId,
         });
+        const activeSessions = new Set([...this.activeSessionTurns.values()].map((t) => t.sessionId).filter(Boolean));
+        for (const sid of activeSessions) this._publishActiveTurnStates(sid);
         if (!this.draining) {
           this.pullPendingTurns().catch(() => {});
           if (!this._lastHeartbeatOkAt || Date.now() - this._lastHeartbeatOkAt >= 5000) {

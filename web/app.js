@@ -12985,10 +12985,11 @@
       let sawQuotaDisconnect = false;
       let sawJoinFailure = false;
       let resolveReady;
+      let readyTimedOut = false;
       const readyPromise = new Promise((resolve) => {
         resolveReady = resolve;
       });
-      const readyTimer = setTimeout(() => resolveReady(), 2500);
+      const readyTimer = setTimeout(() => { readyTimedOut = true; resolveReady(); }, 2500);
       const finishReady = () => {
         clearTimeout(readyTimer);
         resolveReady();
@@ -13121,6 +13122,9 @@
               joinAckId = null;
               refreshQueue(queueSessionId);
               finishReady();
+              if (readyTimedOut && queueSessionId && queueSessionId === state.activeSessionId) {
+                loadMessages(queueSessionId, { isPoll: true }).catch(() => {});
+              }
             }
             if (matchedMember) {
               memberJoinAckId = null;
@@ -15502,6 +15506,7 @@
       renderStreamingControls();
     }
     let clearedSingleStream = false;
+    let updatedLiveSync = false;
     let recentUserTurnWaiting = false;
     if (state.streamingTurnId) {
       const done = incoming.some(
@@ -15516,6 +15521,31 @@
           refreshQueue(sessionId);
         }
       }
+    }
+    if (data.session?.kind !== 'room' && !data.session?.isSuperMaster) {
+      const curStream = state.sessionStreams?.get(sessionId);
+      if (data.hostSessionActive) {
+        if (curStream?.awaiting) {
+          upsertSessionStream(sessionId, (s) => (s.awaiting ? { ...s, awaiting: false, unsynced: true } : s), curStream.turnId);
+          updatedLiveSync = true;
+        } else if (!curStream && !clearedSingleStream) {
+          upsertSessionStream(sessionId, () => ({
+            turnId: 'active', hostId: data.session?.hostId || '', awaiting: false, unsynced: true,
+            startedAt: Date.now(), text: '', tool: '', tools: [],
+          }));
+          updatedLiveSync = true;
+        }
+        state.pendingReplyPollUntil = Math.max(state.pendingReplyPollUntil, Date.now() + 90 * 1000);
+        ensureActiveTurnReconcile();
+        if (updatedLiveSync) renderStreamingControls();
+      } else if (curStream?.turnId === 'active' && curStream.unsynced) {
+        clearSessionStream(sessionId, { preserveTrace: true });
+        clearedSingleStream = true;
+        renderStreamingControls();
+      }
+    }
+    if (state.streamingTurnId) {
+      // Active single-session stream already tracked above.
     } else if (data.session && isRoomSessionBusyOnServer(data.session)) {
       // After a page refresh during a Group Chat batch or lead_summary, state.roomStreams is empty
       // and the last persisted message is a worker's assistant reply — keep polling until server reports idle!
@@ -15558,6 +15588,7 @@
       && paging.hasMore === prevHasMore && paging.hasNewer === prevHasNewer
       && !prunedRoom
       && !clearedSingleStream
+      && !updatedLiveSync
       && state.syncingSessionState === prevSyncing
       && state.loadingSession === prevLoading
     ) {
