@@ -685,8 +685,11 @@
     loginError: document.getElementById('login-error'),
     sidebar: document.getElementById('sidebar'),
     sidebarResizer: document.getElementById('sidebar-resizer'),
+    sidebarHoverRail: document.getElementById('sidebar-hover-rail'),
     sidebarBackdrop: document.getElementById('sidebar-backdrop'),
     sidebarCloseBtn: document.getElementById('sidebar-close-btn'),
+    sidebarCollapseBtn: document.getElementById('sidebar-collapse-btn'),
+    sidebarExpandBtn: document.getElementById('sidebar-expand-btn'),
     sidebarReorderBtn: document.getElementById('sidebar-reorder-btn'),
     sidebarFoldAllBtn: document.getElementById('sidebar-fold-all-btn'),
     sidebarFoldCollapseIcon: document.getElementById('sidebar-fold-collapse-icon'),
@@ -1957,9 +1960,87 @@
     els.appView.classList.remove('hidden');
   }
 
+  const SIDEBAR_COLLAPSED_STORAGE_KEY = 'web_agent_hub_sidebar_collapsed';
+  let desktopSidebarCollapsed = false;
+  let sidebarPeekHideTimer = null;
+
+  function isDesktopSidebarMode() {
+    return !embedMode && window.innerWidth > 768;
+  }
+
+  function clearSidebarPeekTimer() {
+    if (sidebarPeekHideTimer) {
+      clearTimeout(sidebarPeekHideTimer);
+      sidebarPeekHideTimer = null;
+    }
+  }
+
+  function updateDesktopSidebarButtons() {
+    if (els.sidebarCollapseBtn) {
+      const label = desktopSidebarCollapsed ? nav('pinSidebar') : nav('collapseSidebar');
+      els.sidebarCollapseBtn.title = label;
+      els.sidebarCollapseBtn.setAttribute('aria-label', label);
+      els.sidebarCollapseBtn.setAttribute('aria-pressed', desktopSidebarCollapsed ? 'true' : 'false');
+    }
+    if (els.sidebarExpandBtn) {
+      const label = nav('expandSidebar');
+      els.sidebarExpandBtn.title = label;
+      els.sidebarExpandBtn.setAttribute('aria-label', label);
+      els.sidebarExpandBtn.setAttribute('aria-expanded', els.appView?.classList.contains('sidebar-peeking') ? 'true' : 'false');
+    }
+  }
+
+  function setSidebarPeeking(peeking) {
+    clearSidebarPeekTimer();
+    const active = Boolean(peeking && desktopSidebarCollapsed && isDesktopSidebarMode());
+    if (els.appView) {
+      els.appView.classList.toggle('sidebar-peeking', active);
+    }
+    updateDesktopSidebarButtons();
+  }
+
+  function scheduleSidebarPeekHide(delayMs = 180) {
+    clearSidebarPeekTimer();
+    if (!desktopSidebarCollapsed || !isDesktopSidebarMode()) return;
+    sidebarPeekHideTimer = setTimeout(() => {
+      sidebarPeekHideTimer = null;
+      if (els.sidebar?.querySelector('.sidebar-action-menu')) return;
+      setSidebarPeeking(false);
+    }, delayMs);
+  }
+
+  function setDesktopSidebarCollapsed(collapsed, { persist = true } = {}) {
+    desktopSidebarCollapsed = Boolean(collapsed && !embedMode);
+    clearSidebarPeekTimer();
+    if (els.appView) {
+      els.appView.classList.toggle('sidebar-collapsed', desktopSidebarCollapsed);
+      if (!desktopSidebarCollapsed) {
+        els.appView.classList.remove('sidebar-peeking');
+      }
+    }
+    if (persist) {
+      try {
+        localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, desktopSidebarCollapsed ? '1' : '0');
+      } catch {}
+    }
+    updateDesktopSidebarButtons();
+  }
+
+  function restoreDesktopSidebarCollapsed() {
+    if (embedMode) return;
+    let saved = false;
+    try {
+      saved = localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === '1';
+    } catch {}
+    setDesktopSidebarCollapsed(saved, { persist: false });
+  }
+
   function toggleSidebar(open) {
     els.sidebar.classList.toggle('open', open);
     els.sidebarBackdrop.classList.toggle('hidden', !open);
+    if (desktopSidebarCollapsed && isDesktopSidebarMode()) {
+      setSidebarPeeking(Boolean(open));
+    }
   }
 
   function renderSidebarChrome() {
@@ -1974,6 +2055,7 @@
       control.title = nav(key);
       control.setAttribute('aria-label', control.title);
     }
+    updateDesktopSidebarButtons();
     els.sidebar.setAttribute('aria-label', nav('history'));
     els.sidebarResizer.title = nav('dragResize');
     els.sidebarResizer.setAttribute('aria-label', nav('resize'));
@@ -16439,6 +16521,54 @@
   if (els.sidebarCloseBtn) {
     els.sidebarCloseBtn.addEventListener('click', () => toggleSidebar(false));
   }
+  if (els.sidebarCollapseBtn) {
+    els.sidebarCollapseBtn.addEventListener('click', () => {
+      setDesktopSidebarCollapsed(!desktopSidebarCollapsed);
+    });
+  }
+  if (els.sidebarExpandBtn) {
+    els.sidebarExpandBtn.addEventListener('click', () => {
+      setDesktopSidebarCollapsed(false);
+    });
+    els.sidebarExpandBtn.addEventListener('mouseenter', () => {
+      if (desktopSidebarCollapsed && isDesktopSidebarMode()) setSidebarPeeking(true);
+    });
+    els.sidebarExpandBtn.addEventListener('mouseleave', () => {
+      scheduleSidebarPeekHide();
+    });
+  }
+  if (els.sidebarHoverRail) {
+    els.sidebarHoverRail.addEventListener('mouseenter', () => {
+      if (desktopSidebarCollapsed && isDesktopSidebarMode()) setSidebarPeeking(true);
+    });
+    els.sidebarHoverRail.addEventListener('mouseleave', () => {
+      scheduleSidebarPeekHide();
+    });
+  }
+  if (els.sidebar) {
+    els.sidebar.addEventListener('mouseenter', () => {
+      if (desktopSidebarCollapsed && isDesktopSidebarMode()) clearSidebarPeekTimer();
+    });
+    els.sidebar.addEventListener('mouseleave', () => {
+      if (desktopSidebarCollapsed && isDesktopSidebarMode()) scheduleSidebarPeekHide();
+    });
+  }
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && els.appView?.classList.contains('sidebar-peeking')) {
+      setSidebarPeeking(false);
+    }
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (!els.appView?.classList.contains('sidebar-peeking')) return;
+    if (els.sidebar?.contains(e.target) || els.sidebarExpandBtn?.contains(e.target)) return;
+    setSidebarPeeking(false);
+  });
+  window.addEventListener('resize', () => {
+    if (!isDesktopSidebarMode() && els.appView?.classList.contains('sidebar-peeking')) {
+      setSidebarPeeking(false);
+    }
+  });
+  restoreDesktopSidebarCollapsed();
   if (els.sidebarReorderBtn) {
     els.sidebarReorderBtn.addEventListener('click', () => toggleSidebarReorderMode());
   }
