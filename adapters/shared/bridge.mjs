@@ -43,6 +43,7 @@ import { buildHandoffToChiefTool } from './bridge/chief-handoff.mjs';
 import { buildReplyProvenanceTelemetry, DEFERRED_DRAINING_STEER_GRACE_MS, nativeContextReceiptFields, transportMethods } from './bridge/transport.mjs';
 import { workspaceMethods } from './bridge/workspace.mjs';
 import { relayMethods } from './bridge/relay.mjs';
+import { workflowBridgeMethods } from './workflow.mjs';
 
 function mainWorkOrderReceiptFields(binding, turnId) {
   return binding.workOrderId && !binding.workOrderAppendId
@@ -193,7 +194,7 @@ export class WebAgentHubBridge {
     relayOnly = false,
     capabilities = null,
     fetchFile = null,
-    version = '0.2.130',
+    version = '0.2.131',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -1629,6 +1630,7 @@ export class WebAgentHubBridge {
 
   async handleEnvelope(env, { fromHub = false, serverFrame = false, fromPendingRecovery = false, steerFallback = false } = {}) {
     if (this.stopped || !env || typeof env !== 'object') return;
+    if (env.type === 'workflow.resume') { await this._handleWorkflowResume(env); return; }
     if (env.type === 'turn.pending') {
       if (!fromHub || !serverFrame || this.draining || env.hostId !== this.hostId
         || typeof env.sessionId !== 'string' || !env.sessionId || typeof env.turnId !== 'string' || !env.turnId) return;
@@ -3497,6 +3499,7 @@ export class WebAgentHubBridge {
           }
         },
         onTool: emitTool,
+        ...(projectId ? { projectId } : {}), hostId: this.hostId, onWorkflowUpdate: (p) => this.reportWorkflowUpdate(p),
         runawayGuard,
         onSubagentEvent: (event) => runawayGuard.observeSubagentEvent(event),
         ...((copilotDirectChat || (this.capabilities?.supportsQuestions === true && !payload.isRoom && !payload.isSuperMaster)) && !activeState.suppressStreamPublish && executionMode !== 'no_tools' ? {
@@ -3988,7 +3991,7 @@ export class WebAgentHubBridge {
 
 // Domain methods share the bridge instance without importing it. Keep class-method
 // descriptors and the existing receiver (including adapter and test overrides).
-for (const methods of [transportMethods, superMasterMethods, workspaceMethods, relayMethods]) {
+for (const methods of [transportMethods, superMasterMethods, workspaceMethods, relayMethods, workflowBridgeMethods]) {
   for (const [name, value] of Object.entries(methods)) {
     Object.defineProperty(WebAgentHubBridge.prototype, name, { value, writable: true, configurable: true });
   }

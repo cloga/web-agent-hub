@@ -308,7 +308,7 @@
 
   function updateBadge(current) {
     if (!badge) return;
-    const count = window.DecisionInboxCounts(current.ledger?.orders || []).needsDecision;
+    const count = window.DecisionInboxCounts(current.ledger?.orders || []).needsDecision + (window.HubWorkflowUI?.countNeedsInput?.(current.ledger?.projectId) || 0);
     badge.textContent = String(count);
     badge.classList.toggle('hidden', count === 0);
   }
@@ -318,7 +318,7 @@
     if (!ledger || ledger.pending) return ledger?.pending;
     ledger.pending = (async () => {
       try {
-        const { orders } = await current.readLedger(ledger.projectId);
+        const [{ orders }] = await Promise.all([current.readLedger(ledger.projectId), window.HubWorkflowUI?.fetchRuns(ledger.projectId, current.api).catch(() => {})]);
         ledger.orders = orders;
         ledger.error = '';
       } catch (error) {
@@ -338,18 +338,17 @@
     const ledger = current.ledger;
     const panel = show(current, `${label('inbox')} · ${project.name}`, 'inbox');
     const line = status();
-    const tabs = node('div', '', 'sm-ledger-filters');
-    tabs.id = 'project-inbox-tabs';
+    const tabs = Object.assign(node('div', '', 'sm-ledger-filters'), { id: 'project-inbox-tabs' });
     tabs.setAttribute('role', 'tablist');
     tabs.setAttribute('aria-label', label('inbox'));
-    const list = node('div', '', 'sm-ledger-list');
-    list.id = 'project-inbox-list';
+    const list = Object.assign(node('div', '', 'sm-ledger-list'), { id: 'project-inbox-list' });
     list.setAttribute('role', 'list');
     const refresh = async () => {
       if (ledger.pending) await ledger.pending;
       if (current.ledger === ledger) await refreshLedger(current);
     };
     panel.append(button('refresh', () => { line.textContent = label('loading'); void refresh(); }), line, tabs, list);
+    window.HubWorkflowUI?.mountIntoLedgerModal(panel, { projectId: project.projectId, apiFetch: current.api, lang: window.SidebarI18n.getLanguage(), onBadgeChange: () => updateBadge(current) });
     const inbox = new window.DecisionInbox({
       ...current.inboxOptions(project, () => current.dialog.close(), refresh),
       tabs, list, api: current.api, allowBulk: false, tabIdPrefix: 'project-inbox', getMemberId: () => current.memberId, refresh,
@@ -831,7 +830,7 @@
   }
   window.HubProjects = {
     section, reset, refreshLedger, renderManaged, setCollapsed, isCollapsed: () => view?.collapsed ?? true,
-    takeLocalEditOverride: localEditOverride.take,
+    takeLocalEditOverride: localEditOverride.take, updateBadge: () => view && updateBadge(view),
     remember(project) { if (view && project) rememberProject(view, project); },
   };
 })();

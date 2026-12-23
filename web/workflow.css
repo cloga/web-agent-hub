@@ -1,0 +1,119 @@
+.wf-overview-section {
+  display: grid; gap: 10px; min-width: 0; max-width: 100%;
+  margin: 8px 0 12px; box-sizing: border-box; overflow-wrap: anywhere;
+}
+.wf-overview-section[hidden] { display: none; }
+.wf-section-header { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.wf-section-title { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-muted); letter-spacing: 0.01em; }
+.wf-section-count {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px;
+  background: var(--surface-muted); color: var(--text-muted); font-size: 11px; font-weight: 600;
+}
+.wf-approvals-group, .wf-runs-group { display: grid; gap: 8px; min-width: 0; }
+
+/* Limit-reached approval card */
+.wf-approval-card {
+  display: grid; gap: 8px; min-width: 0; max-width: 100%; padding: 12px;
+  border: 1px solid var(--attention); border-radius: var(--radius);
+  background: var(--warn-bg); color: var(--text); box-sizing: border-box;
+}
+.wf-approval-head, .wf-approval-meta, .wf-approval-controls, .wf-run-head, .wf-run-title-wrap {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0;
+}
+.wf-needs-input-pill {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  background: var(--attention); color: var(--surface); font-size: 11px; font-weight: 600; line-height: 1.4;
+}
+.wf-approval-title, .wf-run-name {
+  font-size: 14px; font-weight: 600; color: var(--text); min-width: 0; overflow-wrap: anywhere;
+}
+.wf-run-id {
+  font-family: var(--font-mono); font-size: 11px; color: var(--text-muted);
+  background: var(--surface-muted); padding: 1px 6px; border-radius: var(--radius-sm);
+  max-width: 100%; overflow-wrap: anywhere;
+}
+.wf-approval-meta { font-size: 12px; color: var(--text-muted); }
+.wf-limit-name { font-weight: 600; color: var(--text); }
+.wf-limit-stat { font-variant-numeric: tabular-nums; }
+.wf-approval-note { margin: 0; font-size: 12px; line-height: 1.45; color: var(--text-muted); }
+.wf-approval-controls { align-items: flex-end; gap: 8px; }
+.wf-limit-field { display: grid; gap: 4px; min-width: 0; flex: 0 1 132px; }
+.wf-limit-field-label { font-size: 11px; color: var(--text-muted); }
+.wf-limit-input {
+  width: 100%; min-width: 0; max-width: 100%; min-height: 36px; padding: 6px 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); color: var(--text); font: inherit; font-size: 14px;
+  font-variant-numeric: tabular-nums; box-sizing: border-box;
+}
+.wf-limit-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.wf-resume-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 36px; padding: 6px 14px; border: 1px solid var(--accent); border-radius: var(--radius-sm);
+  background: var(--accent); color: var(--surface); font: inherit; font-size: 13px; font-weight: 600;
+  cursor: pointer; white-space: normal; text-align: center; box-sizing: border-box;
+}
+.wf-resume-btn:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+.wf-resume-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.wf-resume-btn:disabled { opacity: 0.65; cursor: wait; }
+.wf-card-error { margin: 0; font-size: 12px; color: var(--danger); }
+
+/* Deterministic phase waterfall card */
+.wf-run-card {
+  display: grid; gap: 8px; min-width: 0; max-width: 100%; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); color: var(--text); box-sizing: border-box;
+}
+.wf-run-head { justify-content: space-between; }
+.wf-status-pill {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--surface-muted); color: var(--text-muted);
+  font-size: 11px; font-weight: 600; line-height: 1.4;
+}
+.wf-status-pill.is-running, .wf-status-pill.is-resuming {
+  border-color: var(--accent); color: var(--accent); background: var(--warn-bg);
+}
+.wf-status-pill.is-limit_reached, .wf-status-pill.is-paused {
+  border-color: var(--attention); color: var(--attention); background: var(--warn-bg);
+}
+.wf-status-pill.is-completed { border-color: var(--online); color: var(--online); }
+.wf-status-pill.is-failed { border-color: var(--danger); color: var(--danger); }
+.wf-run-summary, .wf-empty-phases { margin: 0; font-size: 12px; line-height: 1.45; color: var(--text-muted); }
+.wf-run-error { margin: 0; font-size: 12px; line-height: 1.45; color: var(--danger); }
+
+.wf-waterfall { list-style: none; margin: 2px 0 0; padding: 0; display: grid; gap: 6px; min-width: 0; }
+.wf-phase {
+  position: relative; display: grid; grid-template-columns: 18px minmax(0, 1fr);
+  gap: 8px; align-items: start; min-width: 0;
+}
+.wf-phase:not(:last-child)::before {
+  content: ""; position: absolute; left: 8px; top: 18px; bottom: -8px; width: 2px; background: var(--border);
+}
+.wf-phase-dot {
+  position: relative; z-index: 1; display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; border-radius: 999px; border: 2px solid var(--border);
+  background: var(--surface); color: var(--text-muted); font-size: 11px; font-weight: 700;
+  line-height: 1; box-sizing: border-box;
+}
+.wf-phase-dot.is-completed { border-color: var(--online); background: var(--online); color: var(--surface); }
+.wf-phase-dot.is-active {
+  border-color: var(--accent); background: var(--accent); animation: wf-pulse 1.5s ease-in-out infinite;
+}
+.wf-phase-dot.is-paused { border-color: var(--attention); background: var(--attention); color: var(--surface); }
+.wf-phase-dot.is-failed { border-color: var(--danger); background: var(--danger); color: var(--surface); }
+.wf-phase-body { display: grid; gap: 2px; min-width: 0; }
+.wf-phase-title { font-size: 13px; font-weight: 500; line-height: 1.35; color: var(--text); overflow-wrap: anywhere; }
+.wf-phase.is-pending .wf-phase-title { color: var(--text-muted); }
+.wf-phase-detail { font-size: 12px; line-height: 1.35; color: var(--text-muted); overflow-wrap: anywhere; }
+
+@keyframes wf-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+@media (max-width: 768px) {
+  .wf-limit-input { font-size: 16px; }
+  .wf-approval-controls { align-items: stretch; }
+  .wf-limit-field { flex: 1 1 120px; }
+  .wf-resume-btn { flex: 1 1 160px; }
+}

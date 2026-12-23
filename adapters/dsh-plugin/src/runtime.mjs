@@ -12,8 +12,9 @@ import { classifyToolFailure } from '../../shared/tool-telemetry.mjs';
 import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
 import { isAdoMcpTool, isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
+import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
 
-export const RUNTIME_VERSION = '0.2.130';
+export const RUNTIME_VERSION = '0.2.131';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');
@@ -1316,15 +1317,14 @@ export function createCordisRunner(ctx) {
           if (typeof unsubSessionEvent === 'function') unsubSessionEvent();
           if (typeof unsubError === 'function') unsubError();
           if (typeof unsubClaim === 'function') unsubClaim();
-          const releaseTools = () => {
-            for (const dispose of toolDisposers.reverse()) if (typeof dispose === 'function') dispose();
-          };
+          const releaseTools = () => { for (const dispose of toolDisposers.reverse()) if (typeof dispose === 'function') dispose(); };
           if (askHandle) void disposeAsk().then(releaseTools)
             .catch(() => console.warn('[dsh-web-agent-hub] Failed to dispose a restricted DSH ask agent.'));
           else releaseTools();
         }
       }
     },
+    async resumeWorkflow() { throw createUnsupportedWorkflowResumeError('DSH Desktop runtime does not natively expose Copilot dynamic workflows (run_dynamic_workflow). Use copilot-worker for native workflow resume.'); },
   };
 }
 

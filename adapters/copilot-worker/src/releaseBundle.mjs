@@ -65,6 +65,7 @@ const INCLUDE_FILES = [
   'adapters/shared/turnTrace.mjs',
   'adapters/shared/toolchains.mjs',
   'adapters/shared/winEnv.mjs',
+  'adapters/shared/workflow.mjs',
 ];
 
 export function buildCopilotWorkerBundle(repoRoot) {
