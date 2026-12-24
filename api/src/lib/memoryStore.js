@@ -12,7 +12,7 @@ const { sanitizeGithubConfig } = require('./githubAuth');
 const githubOperations = require('./githubOperations');
 const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
-const { normalizeHostCapacity, normalizeStoredHostTelemetry, fleetHeartbeatEvidence } = require('./hostCapacity');
+const { normalizeHostCapacity, mergeStoredHostTelemetry, fleetHeartbeatEvidence } = require('./hostCapacity');
 const { nextCopilotAuth } = require('./hostCopilotAuth');
 const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
@@ -229,7 +229,7 @@ class MemoryStore {
       ...auth,
       ...normalizeHostCapacity(host),
       ...fleetHeartbeatEvidence(host, existing),
-      ...normalizeStoredHostTelemetry(host),
+      ...mergeStoredHostTelemetry(existing, host, nowMs),
       activeSessionIds: host.activeSessionIds ?? null, activeTurnIds: host.activeTurnIds ?? null,
       turnInventory: nextTurnInventory(host, existing, nowMs),
       turnActivity: host.turnActivity ?? null,

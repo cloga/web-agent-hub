@@ -12,7 +12,7 @@ const { sanitizeGithubAuth, sanitizeGithubConfig, sanitizeStoredGithubConfig, gi
 const githubOperations = require('./githubOperations');
 const copilotAuthOperations = require('./copilotAuthOperations');
 const issueLinks = require('./workOrderIssueLinks');
-const { normalizeHostCapacity, normalizeStoredHostTelemetry, fleetHeartbeatEvidence } = require('./hostCapacity');
+const { normalizeHostCapacity, mergeStoredHostTelemetry, fleetHeartbeatEvidence } = require('./hostCapacity');
 const { nextCopilotAuth } = require('./hostCopilotAuth');
 const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
@@ -446,8 +446,7 @@ class AzureStorageStore {
         status: String(host.status || parsed.status || 'online'),
         ...capacity,
         ...fleetHeartbeatEvidence(host, parsed),
-        ...normalizeStoredHostTelemetry(parsed),
-        ...normalizeStoredHostTelemetry(host),
+        ...mergeStoredHostTelemetry(parsed, host, nowMs),
         activeSessionIds: host.activeSessionIds ?? null,
         activeTurnIds: host.activeTurnIds ?? null,
         turnInventory: nextTurnInventory(host, parsed, nowMs),

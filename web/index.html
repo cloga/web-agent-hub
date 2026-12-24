@@ -20,6 +20,7 @@
     <link rel="stylesheet" href="/workflow.css" />
     <link rel="stylesheet" href="/favorites.css" />
     <link rel="stylesheet" href="/host-switcher.css" />
+    <link rel="stylesheet" href="/host-load-ui.css" />
     <link rel="stylesheet" href="/sidebar-collapse.css" />
     <link rel="stylesheet" href="/cloud-agent-ui.css" />
   </head>
@@ -419,6 +420,7 @@
                   <div id="host-switcher-menu" class="host-switcher-menu hidden" role="menu" aria-label="快速切换宿主机"></div>
                 </div>
                 <span id="transport-pill" class="transport-pill">连接中</span>
+                <span id="host-load-pill" class="host-load-pill hidden" aria-live="polite"></span>
                 <span id="relay-mode-badge" class="relay-mode-badge hidden" title="Pure Relay Mode — messages stay on your host and are not stored in cloud storage">Relay</span>
               </div>
             </div>
@@ -630,6 +632,7 @@
           </label>
           <div id="mention-popover" class="mention-popover hidden" role="listbox" aria-label="选择要 @ 的 Agent"></div>
           <div id="queue-banner" class="queue-banner hidden" aria-label="待发送队列"></div>
+          <div id="host-load-notice-bar" class="host-load-notice-bar hidden" role="status" aria-live="polite"></div>
           <div id="reply-quote-banner" class="reply-quote-banner hidden" role="region" aria-label="引用回复预览"></div>
           <div id="pending-attachments" class="pending-attachments hidden"></div>
           <form id="composer-form" class="composer-form">
@@ -1586,6 +1589,7 @@
     <script src="/cloud-agent-selectors.js" defer></script>
     <script src="/relay-inline-images.js" defer></script>
     <script src="/cloud-agent-ui.js" defer></script>
+    <script src="/host-load-ui.js" defer></script>
     <script src="/host-switcher.js" defer></script>
     <script src="/pwa.js" defer></script>
     <script src="/chief-handoff.js" defer></script>

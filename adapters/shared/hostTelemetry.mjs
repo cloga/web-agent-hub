@@ -3,6 +3,7 @@ import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { link, lstat, mkdir, opendir, readFile, rm, stat, statfs, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import { Worker, parentPort, workerData } from 'node:worker_threads';
 import { resolveGitExecutable } from './gitExec.mjs';
@@ -11,6 +12,8 @@ const SAMPLE_INTERVAL_MS = 15_000;
 const SAMPLE_TTL_MS = 60_000;
 const WORKTREE_INTERVAL_MS = 45_000;
 const PROBE_TIMEOUT_MS = 2_000;
+const EVENT_LOOP_LAG_RESOLUTION_MS = 20;
+const EVENT_LOOP_LAG_MAX_MS = 60_000;
 const WORKER_KIND = 'web-agent-hub:host-load';
 const UNKNOWN = 'unknown';
 const NO_DISK = Object.freeze({ diskFreePct: null, diskFreeGb: null });
@@ -223,13 +226,48 @@ export function createHostLoadSampler({
   };
 }
 
-export function snapshotHostLoad(sample, now = monotonicMs()) {
+export function createEventLoopLagMonitor(createHistogram = monitorEventLoopDelay) {
+  let histogram;
+  try {
+    histogram = createHistogram({ resolution: EVENT_LOOP_LAG_RESOLUTION_MS });
+    histogram.enable();
+  } catch {
+    histogram = null;
+  }
+  return {
+    sample() {
+      if (!histogram || typeof histogram.percentile !== 'function') return null;
+      try {
+        if (!Number.isFinite(histogram.count) || histogram.count <= 0) return null;
+        const p95Ns = Number(histogram.percentile(95));
+        histogram.reset();
+        if (!Number.isFinite(p95Ns) || p95Ns < 0) return null;
+        return Math.min(EVENT_LOOP_LAG_MAX_MS, Math.max(0, Math.round(p95Ns / 1e6)));
+      } catch {
+        return null;
+      }
+    },
+    stop() {
+      try { histogram?.disable?.(); } catch {}
+      histogram = null;
+    },
+  };
+}
+
+export function snapshotHostLoad(sample, now = monotonicMs(), { eventLoopLagMs } = {}) {
   const ageMs = now - sample?.at;
+  const lag = Number.isInteger(eventLoopLagMs) && eventLoopLagMs >= 0 && eventLoopLagMs <= EVENT_LOOP_LAG_MAX_MS
+    ? eventLoopLagMs
+    : null;
   if (ageMs >= 0 && ageMs <= SAMPLE_TTL_MS) {
     const { cpuPct, memoryPct, diskFreePct = null, diskFreeGb = null, orphanWorktreesCount = null } = sample;
     if (cpuPct !== UNKNOWN || memoryPct !== UNKNOWN || diskFreePct !== null
       || diskFreeGb !== null || orphanWorktreesCount !== null) {
-      return { cpuPct, memoryPct, diskFreePct, diskFreeGb, orphanWorktreesCount, freshness: 'fresh', ageMs };
+      return {
+        cpuPct, memoryPct, diskFreePct, diskFreeGb, orphanWorktreesCount,
+        ...(lag !== null ? { eventLoopLagMs: lag } : {}),
+        freshness: 'fresh', ageMs,
+      };
     }
   }
   return { cpuPct: UNKNOWN, memoryPct: UNKNOWN, ...NO_DISK, orphanWorktreesCount: null, freshness: UNKNOWN };
@@ -273,7 +311,7 @@ export function createHostTelemetry({ hubUrl, logger, seedFile, workspaceBase, w
   return {
     start() {
       if (running) return;
-      const state = running = {};
+      const state = running = { eventLoopMonitor: createEventLoopLagMonitor() };
       loadMachineGroupId(hubUrl, seedFile).then((id) => { state.machineGroupId = id; }, () => {
         logger.warn('[web-agent-hub] Machine grouping unavailable; check the local seed file.');
       });
@@ -308,13 +346,16 @@ export function createHostTelemetry({ hubUrl, logger, seedFile, workspaceBase, w
     },
     stop() {
       const worker = running?.worker;
+      running?.eventLoopMonitor?.stop?.();
       running = undefined;
       return worker?.terminate().catch(() => logger.warn('[web-agent-hub] Host load sampler could not stop.'));
     },
     snapshot() {
       return {
         ...(running?.machineGroupId ? { machineGroupId: running.machineGroupId } : {}),
-        loadSummary: snapshotHostLoad(running?.sample),
+        loadSummary: snapshotHostLoad(running?.sample, undefined, {
+          eventLoopLagMs: running?.eventLoopMonitor?.sample?.(),
+        }),
       };
     },
   };

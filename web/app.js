@@ -739,6 +739,7 @@
     chatTitle: document.getElementById('chat-title'),
     hostStatusDot: document.getElementById('host-status-dot'),
     hostStatusText: document.getElementById('host-status-text'),
+    hostLoadPill: document.getElementById('host-load-pill'),
     hostUpdateBanner: document.getElementById('host-update-banner'),
     hostUpdateText: document.getElementById('host-update-text'),
     hostUpdateRemoteBtn: document.getElementById('host-update-remote-btn'),
@@ -823,6 +824,7 @@
     pendingAttachments: document.getElementById('pending-attachments'),
     replyQuoteBanner: document.getElementById('reply-quote-banner'),
     queueBanner: document.getElementById('queue-banner'),
+    hostLoadNoticeBar: document.getElementById('host-load-notice-bar'),
     composerForm: document.getElementById('composer-form'),
     composerMoreBtn: document.getElementById('composer-more-btn'),
     composerMoreMenu: document.getElementById('composer-more-menu'),
@@ -1579,6 +1581,10 @@
 
       info.appendChild(title);
       info.appendChild(sub);
+      if (window.HostLoadUi) {
+        const lang = window.SidebarI18n ? window.SidebarI18n.getLanguage() : 'zh-CN';
+        window.HostLoadUi.appendSettingsTelemetry(info, ag, { language: lang });
+      }
       row.appendChild(info);
 
       if (ag.managed) {
@@ -3530,6 +3536,8 @@
       if (els.smPolicyBtn) els.smPolicyBtn.classList.add('hidden');
       renderSuperMasterReasoningPicker();
       if (els.relayModeBadge) els.relayModeBadge.classList.add('hidden');
+      window.HostLoadUi?.renderTopbarLoadPill(els.hostLoadPill, null);
+      window.HostLoadUi?.renderComposerLoadNotice(els.hostLoadNoticeBar, { isRoom: true });
       renderHostUpdateBanner(null);
       renderDevicesUpdateBadge();
       if (els.modelSelect) { els.modelSelect.classList.add('hidden'); els.modelSelect.textContent = ''; if (els.modelSelect.dataset) { els.modelSelect.dataset.baseHidden = '1'; delete els.modelSelect.dataset.capabilityDisabled; } }
@@ -3585,6 +3593,20 @@
       els.hostStatusText.textContent = '等待家里电脑上线…';
     }
     renderHostUpdateBanner(current);
+    if (window.HostLoadUi) {
+      const lang = window.SidebarI18n ? window.SidebarI18n.getLanguage() : 'zh-CN';
+      window.HostLoadUi.renderTopbarLoadPill(els.hostLoadPill, current, { language: lang });
+      window.HostLoadUi.renderComposerLoadNotice(els.hostLoadNoticeBar, {
+        host: current,
+        hosts,
+        isRoom: false,
+        language: lang,
+        onSwitchHost: async (altHost) => {
+          if (!altHost || !altHost.online) return;
+          await createNewSession({ hostId: altHost.hostId });
+        },
+      });
+    }
     renderDevicesUpdateBadge();
     renderModels(current);
     window.CloudAgentUi.syncCapabilityControls(els, getActiveCapabilities(current, activeSession), { sessionId: activeSession?.sessionId || '', hasActiveSession: Boolean(activeSession), draftRelayArmed: Boolean(!activeSession && typeof relaySection !== 'undefined' && relaySection?.isDraftEnabled()) });
@@ -16518,7 +16540,7 @@
   document.getElementById('sidebar-language-btn').addEventListener('click', () => {
     const locale = window.SidebarI18n.getLanguage() === 'en' ? 'zh-CN' : 'en';
     window.SidebarI18n.setLanguage(locale);
-    renderSidebarChrome(); renderSessions(); syncPromptPlaceholder(); hostSwitcher?.refresh();
+    renderSidebarChrome(); renderHosts(); syncPromptPlaceholder();
   });
   els.menuBtn.addEventListener('click', () => toggleSidebar(!els.sidebar.classList.contains('open')));
   els.sidebarBackdrop.addEventListener('click', () => toggleSidebar(false));
