@@ -172,6 +172,7 @@
       buildInlineImageNode,
       requestHostFileDownload,
       copyRawText,
+      supportsFileFetch,
     } = deps;
 
     const formatCodeLangLabel = (rawLang) => window.HubCodeHighlight.formatCodeLangLabel(rawLang);
@@ -201,7 +202,7 @@
         return true;
       }
       if (options.plainText) return false;
-      if (options.readOnly) {
+      if (options.readOnly || (typeof supportsFileFetch === 'function' && !supportsFileFetch(options))) {
         appendInlineCodeLabel(parent, label || (image ? '图片' : ''));
         return true;
       }

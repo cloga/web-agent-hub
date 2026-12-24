@@ -344,3 +344,25 @@ Keep   the spacing.\nOpen ${task}.`);
   assertLinks(root.children[1], [task]);
   assert.equal(root.children[1].textContent, `Keep   the spacing.\nOpen ${task}.`);
 });
+
+test('degrades local Markdown images and file links to plain text when supportsFileFetch is false', () => {
+  let imageCalls = 0;
+  const renderer = scope.window.HubMarkdownRender.create({
+    buildInlineImageNode: () => {
+      imageCalls += 1;
+      return element('img');
+    },
+    requestHostFileDownload: () => {
+      throw new Error('should not be called');
+    },
+    copyRawText: async () => true,
+    supportsFileFetch: () => false,
+  });
+  const root = element('root');
+  renderer.renderMarkdownToElement(root, '![local shot](/tmp/shot.png) [report](/tmp/report.pdf) [web](https://example.test/ok)', [], { lightweightCode: true });
+  assert.equal(imageCalls, 0);
+  assert.equal(find(root, 'img'), undefined);
+  assert.equal(find(root, 'button'), undefined);
+  assertLinks(root, ['https://example.test/ok']);
+  assert.match(root.textContent, /local shot.*report.*web/);
+});

@@ -5890,6 +5890,10 @@
     buildInlineImageNode,
     requestHostFileDownload,
     copyRawText,
+    supportsFileFetch: (options = {}) =>
+      typeof getActiveCapabilities !== 'function' ||
+      typeof getHostInfo !== 'function' ||
+      Boolean(getActiveCapabilities(getHostInfo(options.hostId || state.selectedHostId), getActiveSession()).supportsFileFetch),
   });
   const {
     createNavigationLink,
