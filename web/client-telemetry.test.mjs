@@ -194,3 +194,38 @@ test('unload flush uses sendBeacon without calling fetch', async () => {
   assert.equal(parsed.events[0].type, 'reply.copied');
   t.destroy();
 });
+
+test('persistPending hands off queued events across pagehide via sessionStorage', async () => {
+  const { createClientTelemetry } = loadModule();
+  const store = new Map();
+  const storageImpl = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => { store.set(k, String(v)); },
+    removeItem: (k) => { store.delete(k); },
+  };
+  const t1 = createClientTelemetry({
+    storageImpl,
+    setIntervalImpl: () => 1,
+    clearIntervalImpl: () => {},
+  });
+  t1.record('turn.stop_clicked', { sessionId: 's-persist', elapsedMs: 500 });
+  assert.equal(t1.persistPending(), true);
+  assert.equal(t1.pendingCount(), 0);
+  t1.destroy();
+
+  const calls = [];
+  const t2 = createClientTelemetry({
+    storageImpl,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return { ok: true, status: 204 };
+    },
+    setIntervalImpl: () => 2,
+    clearIntervalImpl: () => {},
+  });
+  assert.equal(t2.pendingCount(), 1);
+  assert.equal(await t2.flush(), true);
+  assert.equal(calls.length, 1);
+  assert.equal(JSON.parse(calls[0].init.body).events[0].type, 'turn.stop_clicked');
+  t2.destroy();
+});

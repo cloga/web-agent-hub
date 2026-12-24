@@ -120,9 +120,46 @@
     const clearTimer = typeof options.clearIntervalImpl === 'function'
       ? options.clearIntervalImpl : (typeof root.clearInterval === 'function' ? root.clearInterval.bind(root) : null);
 
+    const storage = options.storageImpl !== undefined
+      ? options.storageImpl
+      : (typeof root.sessionStorage !== 'undefined' ? root.sessionStorage : null);
+    const storageKey = 'hub_telemetry_pending_v1';
+
     const queue = [];
     let timer = null;
     let disabled = false;
+
+    function loadPersisted() {
+      if (!storage || typeof storage.getItem !== 'function') return;
+      try {
+        const raw = storage.getItem(storageKey);
+        if (!raw) return;
+        if (typeof storage.removeItem === 'function') storage.removeItem(storageKey);
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return;
+        for (const item of parsed.slice(0, maxBatchSize)) {
+          if (item && typeof item === 'object' && ALLOWED_SET.has(item.type)) {
+            queue.push(item);
+          }
+        }
+        if (queue.length > 0) ensureTimer();
+      } catch {
+        // Ignore storage read errors in restricted contexts.
+      }
+    }
+
+    function persistPending() {
+      if (!storage || typeof storage.setItem !== 'function' || !queue.length) return false;
+      try {
+        const snapshot = queue.slice(-maxBatchSize);
+        storage.setItem(storageKey, JSON.stringify(snapshot));
+        queue.length = 0;
+        stopTimer();
+        return true;
+      } catch {
+        return false;
+      }
+    }
 
     function stopTimer() {
       if (timer !== null && clearTimer) {
@@ -138,6 +175,8 @@
         else stopTimer();
       }, flushIntervalMs);
     }
+
+    loadPersisted();
 
     async function flush(flushOptions = {}) {
       if (!queue.length) {
@@ -198,6 +237,7 @@
     return {
       record,
       flush,
+      persistPending,
       destroy,
       pendingCount: () => queue.length,
     };
@@ -213,11 +253,8 @@
   if (typeof root.document !== 'undefined' && typeof root.addEventListener === 'function') {
     const instance = createClientTelemetry();
     root.hubTelemetry = instance;
-    root.document.addEventListener('visibilitychange', () => {
-      if (root.document.visibilityState === 'hidden') void instance.flush({ useBeacon: true });
-    });
     root.addEventListener('pagehide', () => {
-      void instance.flush({ useBeacon: true });
+      instance.persistPending();
     });
   }
 })(typeof globalThis !== 'undefined' ? globalThis : window);
