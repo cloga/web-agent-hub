@@ -20,8 +20,10 @@ const {
   classifySuperMasterTurnEffort,
   resolveSuperMasterTurnReasoning,
   resolveDerivedRoleReasoningEffort,
+  sanitizeStepStats,
   sanitizeTurnTelemetry,
   buildMessageReasoningMeta,
+  attachReplyReasoningMeta,
   summarizeReasoningTelemetry,
   compactReasoningTelemetryForDreaming,
 } = require('../src/lib/superMasterReasoning');
@@ -933,4 +935,97 @@ test('direct-chat reply persistence records model-default selectedMode=auto for 
     assert.equal(fallbackRes.jsonBody.message.reasoningMeta.selectedMode, undefined);
     assert.equal(fallbackRes.jsonBody.message.reasoningMeta.effortFallback, true);
   }
+});
+
+test('sanitizeStepStats, buildMessageReasoningMeta, and attachReplyReasoningMeta persist bounded stepStats and subagentToolBreakdown (#762)', () => {
+  assert.equal(sanitizeStepStats(null), null);
+  assert.equal(sanitizeStepStats({ rootToolCalls: 0, subagentCount: 0, subagentStepsByRole: { critic: 0 } }), null);
+
+  const sanitized = sanitizeStepStats({
+    rootToolCalls: 12,
+    subagentCount: 3,
+    totalSubagentSteps: 45,
+    maxSubagentSteps: 22,
+    maxCriticSubagentSteps: 18,
+    criticRounds: 2,
+    leaseRenewals: 4,
+    budgetRenewals: 1,
+    containedSubagents: 1,
+    maxZeroProgressWindows: 2,
+    nonConvergingStreaks: 1,
+    checkpointsEmitted: 3,
+    unknownKey: 99,
+    subagentStepsByRole: { critic: 18, explore: 12, implementation: 15, general: 0, rogue: 99 },
+  });
+  assert.deepEqual(sanitized, {
+    rootToolCalls: 12,
+    subagentCount: 3,
+    totalSubagentSteps: 45,
+    maxSubagentSteps: 22,
+    maxCriticSubagentSteps: 18,
+    criticRounds: 2,
+    leaseRenewals: 4,
+    budgetRenewals: 1,
+    containedSubagents: 1,
+    maxZeroProgressWindows: 2,
+    nonConvergingStreaks: 1,
+    checkpointsEmitted: 3,
+    subagentStepsByRole: { critic: 18, explore: 12, implementation: 15 },
+  });
+  assert.equal(sanitizeStepStats({ rootToolCalls: -1, subagentCount: 100001, totalSubagentSteps: 1.5 }), null);
+
+  const meta = buildMessageReasoningMeta({
+    routing: {
+      policyMode: 'adaptive',
+      selectedMode: 'adaptive',
+      isOneTurnOverride: false,
+      classifiedTier: 'xhigh',
+      classifierReason: 'architecture_or_refactor',
+      requestedEffort: 'xhigh',
+    },
+    turnTelemetry: {
+      ttftMs: 1200,
+      durationMs: 42000,
+      prepareMs: 100,
+      clientStartMs: 200,
+      sessionOpenMs: 300,
+      persistMs: 50,
+      requestedAgentMode: 'autopilot',
+      effectiveAgentMode: 'autopilot',
+      agentModeFallback: true,
+      delegatedMaxEffort: 'xhigh',
+      stepStats: sanitized,
+      subagentToolBreakdown: [{ tool: 'grep', calls: 9, failures: { timeout: 1 } }],
+      subagentToolBreakdownTruncated: true,
+    },
+  });
+  assert.deepEqual(meta.stepStats, sanitized);
+  assert.deepEqual(meta.subagentToolBreakdown, [{ tool: 'grep', calls: 9, failures: { timeout: 1 } }]);
+  assert.equal(meta.subagentToolBreakdownTruncated, true);
+
+  const entryStepOnly = { role: 'assistant', content: 'done' };
+  attachReplyReasoningMeta(entryStepOnly, {
+    session: { isSuperMaster: false },
+    hostAuth: { hostId: 'h1' },
+    sessionId: 's1',
+    turnTelemetry: { stepStats: { rootToolCalls: 4, subagentCount: 1, totalSubagentSteps: 6 } },
+    fallbackDurationMs: 500,
+    allowResponseEvidence: false,
+    leasedSuperMaster: false,
+    routing: null,
+  });
+  assert.deepEqual(entryStepOnly.reasoningMeta.stepStats, { rootToolCalls: 4, subagentCount: 1, totalSubagentSteps: 6 });
+
+  const entrySubagentToolsOnly = { role: 'assistant', content: 'done' };
+  attachReplyReasoningMeta(entrySubagentToolsOnly, {
+    session: { isSuperMaster: false },
+    hostAuth: { hostId: 'h1' },
+    sessionId: 's1',
+    turnTelemetry: { subagentToolBreakdown: [{ tool: 'view', calls: 3 }] },
+    fallbackDurationMs: 500,
+    allowResponseEvidence: false,
+    leasedSuperMaster: false,
+    routing: null,
+  });
+  assert.deepEqual(entrySubagentToolsOnly.reasoningMeta.subagentToolBreakdown, [{ tool: 'view', calls: 3 }]);
 });

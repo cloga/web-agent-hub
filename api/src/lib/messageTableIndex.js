@@ -191,7 +191,14 @@ async function getIndexState(table, partitionKey) {
 
 function readToolTelemetry(table, partitionKey, limit, abortSignal) {
   return readRange(table, partitionKey, { ge: BACKWARD, lt: `${BACKWARD}g` }, limit, {
-    select: ['createdAt', 'toolTelemetryHost', 'toolTelemetryJson', 'toolTelemetryPartial'],
+    select: [
+      'createdAt',
+      'toolTelemetryHost',
+      'toolTelemetryJson',
+      'toolTelemetryPartial',
+      'subagentToolTelemetryJson',
+      'subagentToolTelemetryPartial',
+    ],
     abortSignal,
   });
 }

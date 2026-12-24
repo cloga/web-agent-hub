@@ -216,20 +216,37 @@ async function recordRunawayTurn(store, {
   if (!runaway || typeof runaway !== 'object') return;
   const breach = runaway.breach && typeof runaway.breach === 'object' ? runaway.breach : null;
   const alerts = Array.isArray(runaway.alerts) ? runaway.alerts.filter((a) => a && typeof a === 'object') : [];
-  const latestAlert = runaway.latestAlert && typeof runaway.latestAlert === 'object'
+  const latestAlert = (runaway.latestAlert && typeof runaway.latestAlert === 'object' && runaway.latestAlert.severity !== 'info')
     ? runaway.latestAlert
-    : alerts.at(-1) || null;
+    : [...alerts].reverse().find((a) => a.severity !== 'info') || null;
   const primary = breach || latestAlert;
   if (!primary) return;
   const code = String(primary.code || (breach ? 'runaway_breach' : 'runaway_warn')).slice(0, 64);
   const severity = breach ? 'error' : 'warning';
   const rawStats = runaway.stats && typeof runaway.stats === 'object' ? runaway.stats : {};
+  const statInt = (key) => (Number.isSafeInteger(rawStats[key]) ? Math.max(0, Math.min(rawStats[key], 100000)) : 0);
   const stats = {
-    rootToolCalls: Number.isSafeInteger(rawStats.rootToolCalls) ? Math.max(0, rawStats.rootToolCalls) : 0,
-    maxSubagentSteps: Number.isSafeInteger(rawStats.maxSubagentSteps) ? Math.max(0, rawStats.maxSubagentSteps) : 0,
-    maxCriticSubagentSteps: Number.isSafeInteger(rawStats.maxCriticSubagentSteps) ? Math.max(0, rawStats.maxCriticSubagentSteps) : 0,
-    criticRounds: Number.isSafeInteger(rawStats.criticRounds) ? Math.max(0, rawStats.criticRounds) : 0,
+    rootToolCalls: statInt('rootToolCalls'),
+    subagentCount: statInt('subagentCount'),
+    totalSubagentSteps: statInt('totalSubagentSteps'),
+    maxSubagentSteps: statInt('maxSubagentSteps'),
+    maxCriticSubagentSteps: statInt('maxCriticSubagentSteps'),
+    criticRounds: statInt('criticRounds'),
+    leaseRenewals: statInt('leaseRenewals'),
+    budgetRenewals: statInt('budgetRenewals'),
+    containedSubagents: statInt('containedSubagents'),
+    maxZeroProgressWindows: statInt('maxZeroProgressWindows'),
+    nonConvergingStreaks: statInt('nonConvergingStreaks'),
+    checkpointsEmitted: statInt('checkpointsEmitted'),
   };
+  if (rawStats.subagentStepsByRole && typeof rawStats.subagentStepsByRole === 'object' && !Array.isArray(rawStats.subagentStepsByRole)) {
+    const byRole = {};
+    for (const role of ['critic', 'explore', 'implementation', 'general']) {
+      const val = rawStats.subagentStepsByRole[role];
+      if (Number.isSafeInteger(val) && val > 0 && val <= 100000) byRole[role] = val;
+    }
+    if (Object.keys(byRole).length > 0) stats.subagentStepsByRole = byRole;
+  }
   await recordAnomaly(store, {
     category: 'runaway_turn',
     severity,

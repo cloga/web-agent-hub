@@ -171,3 +171,91 @@ test('high-cardinality endpoint output remains under 32 KiB and reports the boun
   assert.ok(result.jsonBody.omittedTools > 0);
   assert.ok(Buffer.byteLength(JSON.stringify(result.jsonBody)) <= MAX_REPORT_BYTES);
 });
+
+test('subagentToolBreakdown sanitizes without root tools, projects through Memory and Azure stores, and summarizes separately (#762)', async () => {
+  const { sanitizeToolExecutionTelemetry, summarizeToolTelemetry } = require('../src/lib/toolTelemetry');
+  const subagentOnly = sanitizeToolExecutionTelemetry({
+    subagentToolBreakdown: [
+      { tool: 'grep', calls: 4, failures: { timeout: 1 }, latency: { buckets: [0, 0, 0, 0, 1], totalMs: 900, maxMs: 900 } },
+      { tool: 'ghp_SECRET', calls: 1 },
+    ],
+  }, 0);
+  assert.equal(subagentOnly.toolBreakdown, undefined);
+  assert.equal(subagentOnly.subagentToolBreakdown.length, 1);
+  assert.equal(subagentOnly.subagentToolBreakdown[0].tool, 'grep');
+  assert.equal(subagentOnly.subagentToolBreakdownTruncated, true);
+
+  const mem = new MemoryStore();
+  await mem.createSession({ sessionId: 'sub', memberId: 'owner', hostId: 'a' });
+  await mem.appendMessage('sub', {
+    role: 'assistant',
+    senderHostId: 'a',
+    content: 'Delegated work',
+    reasoningMeta: buildMessageReasoningMeta({
+      turnTelemetry: {
+        subagentToolBreakdown: [
+          { tool: 'grep', calls: 4, failures: { timeout: 1 }, latency: { buckets: [0, 0, 0, 0, 1], totalMs: 900, maxMs: 900 } },
+        ],
+        subagentToolBreakdownTruncated: true,
+      },
+    }),
+  });
+  const memRows = await mem.listToolTelemetryMessages('sub', 10);
+  assert.equal(memRows[0].toolTelemetryJson, '[]');
+  assert.equal(memRows[0].toolTelemetryPartial, false);
+  assert.equal(memRows[0].subagentToolTelemetryPartial, true);
+  const memSummary = summarizeToolTelemetry(memRows);
+  assert.equal(memSummary.sampledTurns, 0);
+  assert.equal(memSummary.subagent.sampledTurns, 1);
+  assert.equal(memSummary.subagent.partialTurns, 1);
+  assert.equal(memSummary.subagent.totals.calls, 4);
+  assert.equal(memSummary.subagent.totals.actionableFailures, 1);
+  assert.equal(memSummary.subagent.topFailing[0].tool, 'grep');
+  assert.equal(memSummary.subagent.topSlow[0].p95Ms, 900);
+
+  const sessions = new MemoryStore();
+  await sessions.createSession({ sessionId: 'sub-az', memberId: 'owner', hostId: 'a' });
+  const { table } = indexedTable({ serverPageSize: 10 });
+  const azure = Object.assign(Object.create(AzureStorageStore.prototype), {
+    _ensureInit: async () => {},
+    getSession: sessions.getSession.bind(sessions),
+    mutateSession: sessions.mutateSession.bind(sessions),
+    messagesTable: table,
+    blobContainer: { getBlockBlobClient: () => ({ uploadData: async () => {} }) },
+  });
+  await azure.appendMessage('sub-az', {
+    role: 'assistant',
+    senderHostId: 'a',
+    content: 'Azure delegated work',
+    reasoningMeta: buildMessageReasoningMeta({
+      turnTelemetry: {
+        toolBreakdown: [{ tool: 'read', calls: 2 }],
+        subagentToolBreakdown: [{ tool: 'powershell', calls: 5, failures: { tool_error: 2 } }],
+      },
+    }),
+  });
+  const azRows = await azure.listToolTelemetryMessages('sub-az', 10);
+  const azSummary = summarizeToolTelemetry(azRows);
+  assert.equal(azSummary.totals.calls, 2);
+  assert.equal(azSummary.subagent.sampledTurns, 1);
+  assert.equal(azSummary.subagent.totals.calls, 5);
+  assert.equal(azSummary.subagent.totals.actionableFailures, 2);
+  assert.equal(azSummary.subagent.topFailing[0].tool, 'powershell');
+
+  // Worst-case 40 root + 40 subagent tools across multiple turns must stay within MAX_REPORT_BYTES (32 KiB).
+  const makeBatch = (prefix, offset, count) => Array.from({ length: count }, (_, i) => ({
+    tool: `${prefix}_very_long_mcp_tool_name_${String(offset + i).padStart(2, '0')}`,
+    calls: 100 - (offset + i),
+    failures: { tool_error: (offset + i) % 5, timeout: (offset + i) % 3 },
+    durations: { count: 10, totalMs: 5000, maxMs: 900, buckets: [2, 3, 2, 2, 1] },
+  }));
+  const heavy = summarizeToolTelemetry([
+    { toolTelemetryJson: JSON.stringify(makeBatch('root', 0, 15)), subagentToolTelemetryJson: JSON.stringify(makeBatch('sub', 0, 15)) },
+    { toolTelemetryJson: JSON.stringify(makeBatch('root', 15, 15)), subagentToolTelemetryJson: JSON.stringify(makeBatch('sub', 15, 15)) },
+    { toolTelemetryJson: JSON.stringify(makeBatch('root', 30, 10)), subagentToolTelemetryJson: JSON.stringify(makeBatch('sub', 30, 10)) },
+  ]);
+  const heavyBody = { windowHours: 24, since: '2026-12-23T00:00:00.000Z', until: '2026-12-24T00:00:00.000Z', scannedSessions: 50, scannedMessages: 500, truncated: false, ...heavy };
+  assert.ok(Buffer.byteLength(JSON.stringify(heavyBody)) <= MAX_REPORT_BYTES, '40+40 tool report must stay within MAX_REPORT_BYTES');
+  assert.equal(heavy.tools.length + heavy.omittedTools, 40);
+  assert.equal(heavy.subagent.tools.length + heavy.subagent.omittedTools, 40);
+});

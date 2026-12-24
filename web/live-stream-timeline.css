@@ -38,6 +38,12 @@
   border-color: var(--danger);
 }
 
+.live-runaway-alert.is-info {
+  border-color: var(--border);
+  background: var(--surface-muted);
+  color: var(--text-muted);
+}
+
 .live-process-card summary {
   min-height: 32px;
   padding: 3px 4px;

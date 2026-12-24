@@ -209,3 +209,47 @@ test('DSH bridge: auto-renews root tool budget when objective progress occurs', 
   }
 });
 
+test('DSH bridge: persists unconditional root stepStats on healthy turns with no runaway alerts', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-dsh-stepstats-'));
+  try {
+    const persisted = [];
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example.test',
+      hostId: 'host-dsh',
+      hostToken: 'secret-token',
+      adapterType: 'dsh',
+      workspacesBaseRoot: tmpDir,
+      fetchImpl: async (url, init) => {
+        if (String(url).includes('/messages')) persisted.push(JSON.parse(init.body));
+        return { ok: true, status: 201, text: async () => JSON.stringify({ message: { messageId: 'm-dsh-stats' } }) };
+      },
+      runner: {
+        async runTurn({ onTool }) {
+          onTool('View file', { id: 'd1', phase: 'start', name: 'view' });
+          onTool('View done', { id: 'd1', phase: 'finish', name: 'view', success: true });
+          onTool('Grep repo', { id: 'd2', phase: 'start', name: 'grep' });
+          onTool('Grep done', { id: 'd2', phase: 'finish', name: 'grep', success: true });
+          return { text: 'Inspected files.', externalSessionId: 'dsh-ext-101' };
+        },
+      },
+    });
+    bridge.publishToSession = () => {};
+
+    await bridge._runTurn({
+      sessionId: 's-dsh-stats',
+      turnId: 't-dsh-stats',
+      payload: { prompt: 'Inspect repo', reportFailureToHub: true, executionMode: 'readonly' },
+    });
+
+    assert.equal(persisted.length, 1);
+    const tel = persisted[0].turnTelemetry;
+    assert.equal(tel?.runaway, undefined);
+    assert.equal(tel?.stepStats?.rootToolCalls, 2);
+    assert.equal(tel?.stepStats?.subagentCount, 0);
+    assert.equal(tel?.stepStats?.totalSubagentSteps, 0);
+    assert.equal(tel?.subagentToolBreakdown, undefined);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

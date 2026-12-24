@@ -53,7 +53,7 @@
   }
 
   function isRunawayHint(stream, label) {
-    return /^运行预算(?:告警|熔断)：/.test(clean(label)) || isAlertEcho(label, stream.runawayAlert);
+    return /^运行(?:预算(?:告警|熔断)|进度提示)：/.test(clean(label)) || isAlertEcho(label, stream.runawayAlert);
   }
 
   function parseSubagentNote(text) {
@@ -415,13 +415,22 @@
     };
   }
 
+  const ALERT_SEVERITY_RANK = { info: 1, warning: 2, error: 3 };
+
+  function alertSeverityRank(alert) {
+    return ALERT_SEVERITY_RANK[alert?.severity] || ALERT_SEVERITY_RANK.warning;
+  }
+
   function normalizeAlert(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const label = clean(raw.label).slice(0, 240);
     if (!label) return null;
+    const severity = raw.severity === 'error' ? 'error'
+      : raw.severity === 'info' ? 'info'
+        : 'warning';
     return {
       code: clean(raw.code).slice(0, 64),
-      severity: raw.severity === 'error' ? 'error' : 'warning',
+      severity,
       label,
     };
   }
@@ -429,7 +438,8 @@
   function patchAlert(stream, payload) {
     const next = normalizeAlert(payload?.runawayAlert);
     if (!next) return {};
-    if (stream?.runawayAlert?.severity === 'error' && next.severity !== 'error') return {};
+    const current = normalizeAlert(stream?.runawayAlert);
+    if (current && alertSeverityRank(next) < alertSeverityRank(current)) return {};
     return { runawayAlert: next };
   }
 
@@ -439,7 +449,7 @@
     for (const part of parts) {
       const candidate = normalizeAlert(part?.runawayAlert);
       if (!candidate) continue;
-      if (!chosen || candidate.severity === 'error' || chosen.severity !== 'error') chosen = candidate;
+      if (!chosen || alertSeverityRank(candidate) >= alertSeverityRank(chosen)) chosen = candidate;
     }
     return chosen ? { runawayAlert: chosen } : {};
   }
@@ -588,7 +598,11 @@
       timeline.appendChild(banner);
     }
     banner.dataset.severity = alert.severity;
-    banner.classList.toggle('is-error', alert.severity === 'error');
+    banner.className = alert.severity === 'error'
+      ? 'live-runaway-alert is-error'
+      : alert.severity === 'info'
+        ? 'live-runaway-alert is-info'
+        : 'live-runaway-alert';
     if (banner.textContent !== alert.label) banner.textContent = alert.label;
   }
 
