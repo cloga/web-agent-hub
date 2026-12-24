@@ -691,29 +691,34 @@
                       </svg>
                     </button>
                     <div id="composer-more-menu" class="composer-menu hidden" role="menu" aria-labelledby="composer-more-btn">
-                      <button id="mcp-settings-btn" type="button" class="composer-menu-option" role="menuitem" tabindex="-1" aria-haspopup="dialog">
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                          <path d="M12 22v-5M9 8V3m6 5V3M7 8h10v4a5 5 0 0 1-10 0V8ZM5 8h14"/>
-                        </svg>
-                        <span>MCP Settings</span>
-                      </button>
-                      <button id="folder-btn" type="button" class="composer-menu-option" role="menuitem" tabindex="-1">
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>
-                          <path d="m9 14 3-3 3 3m-3-3v6"/>
-                        </svg>
-                        <span>上传文件夹</span>
-                      </button>
-                      <div id="composer-relay-group" class="composer-menu-group hidden" role="group" aria-labelledby="composer-relay-heading">
-                        <div id="composer-relay-heading" class="composer-menu-title">隐私模式</div>
-                        <button id="composer-relay-toggle" type="button" class="composer-menu-option" role="menuitemcheckbox" tabindex="-1" aria-checked="false">
+                      <div class="composer-menu-group" role="group" aria-labelledby="composer-mode-status">
+                        <div id="composer-mode-status" class="composer-menu-title">执行模式：Autopilot</div>
+                        <button type="button" class="composer-menu-option" role="menuitemradio" tabindex="-1" data-mode="autopilot" aria-checked="true">
                           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                            <path d="M12 3 5 6v6c0 5 3.5 8 7 9 3.5-1 7-4 7-9V6l-7-3Z"/>
-                            <path d="M9.5 12.2 11.2 14l3.5-3.8"/>
+                            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
                           </svg>
                           <span class="composer-mode-option-text">
-                            <strong>Pure Relay 纯中继</strong>
-                            <small id="composer-relay-desc">仅中继消息，云端零落盘</small>
+                            <strong>Autopilot</strong>
+                            <small>自动执行命令与修改</small>
+                          </span>
+                        </button>
+                        <button type="button" class="composer-menu-option" role="menuitemradio" tabindex="-1" data-mode="hitl" aria-checked="false">
+                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                            <path d="M9 12l2 2 4-4"/>
+                          </svg>
+                          <span class="composer-mode-option-text">
+                            <strong>改前确认</strong>
+                            <small>高风险操作先审批</small>
+                          </span>
+                        </button>
+                        <button type="button" class="composer-menu-option" role="menuitemradio" tabindex="-1" data-mode="readonly" aria-checked="false">
+                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+                          </svg>
+                          <span class="composer-mode-option-text">
+                            <strong>只读聊天</strong>
+                            <small>仅问答不修改文件</small>
                           </span>
                         </button>
                       </div>
@@ -730,36 +735,33 @@
                           </span>
                         </button>
                       </div>
-                      <div class="composer-menu-group" role="group" aria-labelledby="composer-mode-status">
-                      <div id="composer-mode-status" class="composer-menu-title">执行模式：Autopilot</div>
-                      <button type="button" class="composer-menu-option" role="menuitemradio" tabindex="-1" data-mode="autopilot" aria-checked="true">
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                          <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
-                        </svg>
-                        <span class="composer-mode-option-text">
-                          <strong>Autopilot</strong>
-                          <small>自动执行命令与修改</small>
-                        </span>
-                      </button>
-                      <button type="button" class="composer-menu-option" role="menuitemradio" tabindex="-1" data-mode="hitl" aria-checked="false">
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-                          <path d="M9 12l2 2 4-4"/>
-                        </svg>
-                        <span class="composer-mode-option-text">
-                          <strong>改前确认</strong>
-                          <small>高风险操作先审批</small>
-                        </span>
-                      </button>
-                      <button type="button" class="composer-menu-option" role="menuitemradio" tabindex="-1" data-mode="readonly" aria-checked="false">
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
-                        </svg>
-                        <span class="composer-mode-option-text">
-                          <strong>只读聊天</strong>
-                          <small>仅问答不修改文件</small>
-                        </span>
-                      </button>
+                      <div id="composer-tools-group" class="composer-menu-group" role="group" aria-label="上传与工具">
+                        <button id="folder-btn" type="button" class="composer-menu-option" role="menuitem" tabindex="-1">
+                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>
+                            <path d="m9 14 3-3 3 3m-3-3v6"/>
+                          </svg>
+                          <span>上传文件夹</span>
+                        </button>
+                        <button id="mcp-settings-btn" type="button" class="composer-menu-option" role="menuitem" tabindex="-1" aria-haspopup="dialog">
+                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M12 22v-5M9 8V3m6 5V3M7 8h10v4a5 5 0 0 1-10 0V8ZM5 8h14"/>
+                          </svg>
+                          <span>MCP Settings</span>
+                        </button>
+                      </div>
+                      <div id="composer-relay-group" class="composer-menu-group hidden" role="group" aria-labelledby="composer-relay-heading">
+                        <div id="composer-relay-heading" class="composer-menu-title">隐私模式</div>
+                        <button id="composer-relay-toggle" type="button" class="composer-menu-option" role="menuitemcheckbox" tabindex="-1" aria-checked="false">
+                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M12 3 5 6v6c0 5 3.5 8 7 9 3.5-1 7-4 7-9V6l-7-3Z"/>
+                            <path d="M9.5 12.2 11.2 14l3.5-3.8"/>
+                          </svg>
+                          <span class="composer-mode-option-text">
+                            <strong>Pure Relay 纯中继</strong>
+                            <small id="composer-relay-desc">仅中继消息，云端零落盘</small>
+                          </span>
+                        </button>
                       </div>
                       <div id="copilot-quota-group" class="composer-menu-group copilot-quota-group hidden" role="group" aria-labelledby="copilot-quota-heading">
                         <div class="copilot-quota-header">

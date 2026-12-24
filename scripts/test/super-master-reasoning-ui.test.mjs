@@ -421,17 +421,19 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
         await more.focus();
         await page.keyboard.press('Enter');
         await moreMenu.waitFor({ state: 'visible' });
-        assert.equal(await page.locator(':focus').getAttribute('id'), 'mcp-settings-btn');
-        const moreStyles = await assertMenuTypography(moreMenu, width, 6);
-        assert.ok(await moreMenu.getByRole('group').evaluateAll((groups) => groups.length >= 2 && groups.every((group) => parseFloat(getComputedStyle(group).borderTopWidth) > 0)),
-          'execution modes and privacy sections are separated from composer actions');
+        assert.equal(await page.locator(':focus').getAttribute('data-mode'), 'autopilot');
+        assert.equal(await moreMenu.locator('#composer-relay-group').isVisible(), false, 'locked session hides Pure Relay toggle');
+        const moreStyles = await assertMenuTypography(moreMenu, width, 5);
+        assert.ok(await moreMenu.getByRole('group').evaluateAll((groups) => groups.length >= 2
+          && parseFloat(getComputedStyle(groups[0]).borderTopWidth) === 0
+          && groups.slice(1).every((group) => parseFloat(getComputedStyle(group).borderTopWidth) > 0)),
+          'execution modes sit at the top without a leading divider and subsequent sections are separated');
         t.diagnostic(`${width}px More (no clipping/wrapping): ${JSON.stringify(moreStyles)}`);
         await page.keyboard.press('Escape');
         assert.equal(await more.getAttribute('aria-expanded'), 'false');
         assert.equal(await page.locator(':focus').getAttribute('id'), 'composer-more-btn');
         await page.keyboard.press('Space');
-        await page.keyboard.press('End');
-        await page.keyboard.press('ArrowUp');
+        await page.keyboard.press('ArrowDown');
         assert.equal(await page.locator(':focus').getAttribute('data-mode'), 'hitl');
         await page.keyboard.press('Enter');
         assert.match(await more.getAttribute('aria-label'), /改前确认/);
@@ -1277,19 +1279,19 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
         const ring = await quota.locator('svg').boundingBox();
         assert.deepEqual([ring.width, ring.height], [15, 15]);
         const focused = page.locator(':focus');
-        assert.equal(await focused.getAttribute('id'), 'mcp-settings-btn');
+        assert.equal(await focused.getAttribute('data-mode'), 'autopilot');
+        assert.equal(await moreMenu.locator('#composer-relay-group').isVisible(), false, 'active session with messages hides Pure Relay toggle');
         await page.keyboard.press('ArrowDown');
-        assert.equal(await focused.getAttribute('id'), 'folder-btn');
+        assert.equal(await focused.getAttribute('data-mode'), 'hitl');
         await page.keyboard.press('End');
-        assert.equal(await focused.getAttribute('data-mode'), 'readonly');
-        await page.keyboard.press('ArrowDown');
         assert.equal(await focused.getAttribute('id'), 'mcp-settings-btn');
+        await page.keyboard.press('ArrowDown');
+        assert.equal(await focused.getAttribute('data-mode'), 'autopilot');
         await page.keyboard.press('ArrowUp');
-        assert.equal(await focused.getAttribute('data-mode'), 'readonly');
+        assert.equal(await focused.getAttribute('id'), 'mcp-settings-btn');
         await page.keyboard.press('Home');
-        assert.equal(await focused.getAttribute('id'), 'mcp-settings-btn');
-        await page.keyboard.press('End');
-        await page.keyboard.press('ArrowUp');
+        assert.equal(await focused.getAttribute('data-mode'), 'autopilot');
+        await page.keyboard.press('ArrowDown');
         await page.keyboard.press('Enter');
         assert.equal(await more.getAttribute('data-mode'), 'hitl');
         assert.match(await more.getAttribute('aria-label'), /改前确认.*Copilot 配额：接近限额.*已用 80%/);
@@ -1322,7 +1324,7 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
           host.copilotQuota.fetchedAt = new Date(Date.now() - 660_000).toISOString();
         });
         await page.keyboard.press('ArrowUp');
-        assert.equal(await focused.getAttribute('data-mode'), 'readonly');
+        assert.equal(await focused.getAttribute('id'), 'mcp-settings-btn');
         assert.match(await details.textContent(), /配额数据已过期/, 'opening refreshes an aged quota snapshot without a host render');
         assert.equal(await more.getAttribute('data-quota-state'), null);
         await page.locator('#prompt-input').focus();
