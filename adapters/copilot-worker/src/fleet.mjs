@@ -222,7 +222,7 @@ export function createTaskCompleteSettleGuard({
       const { matched, evMessageId } = matchPendingSteer(evData);
       const seq = ++deliverySeq;
       latestDeliveredSeq = seq;
-      activeRequestId = evMessageId || null;
+      activeRequestId = evMessageId || matched?.messageId || null;
       if (!matched && evMessageId && earlyDeliveredMessages.has(evMessageId)) {
         earlyDeliveredMessages.get(evMessageId).seq = seq;
       }

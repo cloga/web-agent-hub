@@ -1839,6 +1839,24 @@ test('task_complete settle guard respects fleet needsDrain, cancels synchronousl
     assert.equal(gRev.isSettled(), true, `${mode}: newer steer B completion settles cleanly`);
   }
 
+  // RPC returns messageId BEFORE user.message delivery, and user.message omits messageId -> must retain matched.messageId as activeRequestId.
+  const gRpcBeforeDel = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gRpcBeforeDel.dispose());
+  gRpcBeforeDel.observe({ type: 'user.message', data: { messageId: 'msg-old', content: 'initial' } });
+  gRpcBeforeDel.observe({ type: 'assistant.turn_start', data: {} });
+  const rbd = gRpcBeforeDel.beginSteer({ prompt: 'rpc-first', clientTurnId: 'ct-rbd' });
+  gRpcBeforeDel.markSteerDispatched(rbd, 'msg-rbd-new');
+  // Delivered via clientTurnId without messageId on the event.
+  gRpcBeforeDel.observe({ type: 'user.message', data: { clientTurnId: 'ct-rbd', content: 'rpc-first' } });
+  gRpcBeforeDel.observe({ type: 'assistant.turn_start', data: {} });
+  // Stale autopilot_stopped for msg-old must still be rejected using matched.messageId ('msg-rbd-new').
+  gRpcBeforeDel.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'msg-old' } });
+  t.mock.timers.tick(500);
+  assert.equal(gRpcBeforeDel.isSettled(), false, 'must retain matched.messageId when user.message omits messageId');
+  gRpcBeforeDel.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'msg-rbd-new' } });
+  t.mock.timers.tick(100);
+  assert.equal(gRpcBeforeDel.isSettled(), true, 'matching msg-rbd-new autopilot_stopped settles cleanly');
+
   // Slow async background tasks.list() resolving inactive AFTER wake-up turn and session.idle must still re-arm and settle.
   let resolveLateBgCheck = null;
   const flLateBg = createFleetLifecycleTracker();
