@@ -13621,7 +13621,9 @@
 
   function startFallbackPolling() {
     if (state.fallbackPollTimer) return;
-    globalThis.hubTelemetry?.record('ws.fallback_polling', { sessionId: state.activeSessionId, hostId: state.selectedHostId, wasDegraded: Boolean(state.wsQuotaDegraded) });
+    if (state._wsEverConnected || state.wsQuotaDegraded) {
+      globalThis.hubTelemetry?.record('ws.fallback_polling', { sessionId: state.activeSessionId, hostId: state.selectedHostId, wasDegraded: Boolean(state.wsQuotaDegraded) });
+    }
     let pollTick = 0;
     state.fallbackPollTimer = setInterval(() => {
       pollTick += 1;

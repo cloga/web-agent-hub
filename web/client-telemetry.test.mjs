@@ -33,7 +33,7 @@ test('allowlist accepts all 10 UX/health event types and rejects unknown types',
     const ev = sanitizeTelemetryEvent(type, { sessionId: 'sess-1' }, 1700000000000);
     assert.equal(ev?.type, type);
     assert.equal(ev?.sessionId, 'sess-1');
-    assert.equal(ev?.ts, '2023-11-14T22:13:20.000Z');
+    assert.equal(ev?.recordedAt, '2023-11-14T22:13:20.000Z');
   }
   assert.equal(sanitizeTelemetryEvent('prompt.raw_text', { prompt: 'hello' }), null);
   assert.equal(sanitizeTelemetryEvent('', {}), null);
@@ -61,14 +61,14 @@ test('sanitization strips prompts, secrets, nested payloads, and redacts sensiti
 
   assert.deepEqual(JSON.parse(JSON.stringify(stopEv)), {
     type: 'turn.stop_clicked',
-    ts: '2023-11-14T22:13:20.000Z',
+    recordedAt: '2023-11-14T22:13:20.000Z',
     turnId: 'turn-1',
     sessionId: 'sess-1',
     hostId: 'host-1',
     model: 'gpt-5',
     adapterType: 'copilot-cli',
     storageMode: 'cloud',
-    data: {
+    meta: {
       elapsedMs: 1235,
       hadFirstToken: true,
     },
@@ -81,13 +81,13 @@ test('sanitization strips prompts, secrets, nested payloads, and redacts sensiti
     isStandalonePwa: true,
   }, 1700000000000);
 
-  assert.equal(errEv.data.viewportWidth, 390);
-  assert.equal(errEv.data.isStandalonePwa, true);
-  assert.ok(errEv.data.message.length <= 120);
-  assert.ok(!errEv.data.message.includes('secret123'));
-  assert.ok(!errEv.data.message.includes('abcdef123456'));
-  assert.ok(!errEv.data.message.includes('ghp_1234567890abcdef'));
-  assert.ok(errEv.data.message.includes('[redacted]'));
+  assert.equal(errEv.meta.viewportWidth, 390);
+  assert.equal(errEv.meta.isStandalonePwa, true);
+  assert.ok(errEv.meta.message.length <= 120);
+  assert.ok(!errEv.meta.message.includes('secret123'));
+  assert.ok(!errEv.meta.message.includes('abcdef123456'));
+  assert.ok(!errEv.meta.message.includes('ghp_1234567890abcdef'));
+  assert.ok(errEv.meta.message.includes('[redacted]'));
 });
 
 test('batching flushes on maxBatchSize and interval timer with keepalive POST', async () => {
@@ -166,4 +166,31 @@ test('flush silently handles 401, 404, and network errors without throwing', asy
     assert.equal(t.pendingCount(), 0);
     t.destroy();
   }
+});
+
+test('unload flush uses sendBeacon without calling fetch', async () => {
+  const { createClientTelemetry } = loadModule();
+  let fetchCalls = 0;
+  const beacons = [];
+  const t = createClientTelemetry({
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return { ok: true, status: 204 };
+    },
+    sendBeaconImpl: (url, payload) => {
+      beacons.push({ url, payload });
+      return true;
+    },
+    setIntervalImpl: () => 1,
+    clearIntervalImpl: () => {},
+  });
+  t.record('reply.copied', { sessionId: 's-beacon' });
+  const ok = await t.flush({ useBeacon: true });
+  assert.equal(ok, true);
+  assert.equal(fetchCalls, 0);
+  assert.equal(beacons.length, 1);
+  assert.equal(beacons[0].url, '/api/telemetry/events');
+  const parsed = JSON.parse(beacons[0].payload);
+  assert.equal(parsed.events[0].type, 'reply.copied');
+  t.destroy();
 });

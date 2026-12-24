@@ -74,7 +74,7 @@
     const src = rawData && typeof rawData === 'object' && !Array.isArray(rawData) ? rawData : {};
     const event = {
       type,
-      ts: new Date(Number.isFinite(now) ? now : Date.now()).toISOString(),
+      recordedAt: new Date(Number.isFinite(now) ? now : Date.now()).toISOString(),
     };
     for (const key of CONTEXT_KEYS) {
       if (typeof src[key] === 'string' && src[key].trim()) {
@@ -82,21 +82,21 @@
         if (clean) event[key] = clean;
       }
     }
-    const data = {};
+    const meta = {};
     for (const [key, val] of Object.entries(src)) {
       if (CONTEXT_KEYS.includes(key) || val === undefined || val === null) continue;
       if (NUMBER_KEYS.has(key) && typeof val === 'number' && Number.isFinite(val)) {
-        data[key] = Math.max(0, Math.min(86400000, Math.round(val)));
+        meta[key] = Math.max(0, Math.min(86400000, Math.round(val)));
       } else if (BOOLEAN_KEYS.has(key) && typeof val === 'boolean') {
-        data[key] = val;
+        meta[key] = val;
       } else if (STRING_KEYS.has(key) && typeof val === 'string') {
         if (key === 'message' && type !== 'client.error') continue;
         const limit = key === 'message' ? 120 : 64;
         const clean = redactSensitive(val, limit);
-        if (clean) data[key] = clean;
+        if (clean) meta[key] = clean;
       }
     }
-    if (Object.keys(data).length > 0) event.data = data;
+    if (Object.keys(meta).length > 0) event.meta = meta;
     return event;
   }
 
@@ -109,6 +109,11 @@
     const fetchFn = typeof options.fetchImpl === 'function'
       ? options.fetchImpl
       : (typeof root.fetch === 'function' ? root.fetch.bind(root) : null);
+    const sendBeaconFn = typeof options.sendBeaconImpl === 'function'
+      ? options.sendBeaconImpl
+      : (typeof root.navigator !== 'undefined' && typeof root.navigator.sendBeacon === 'function'
+        ? root.navigator.sendBeacon.bind(root.navigator)
+        : null);
     const nowFn = typeof options.now === 'function' ? options.now : () => Date.now();
     const setTimer = typeof options.setIntervalImpl === 'function'
       ? options.setIntervalImpl : (typeof root.setInterval === 'function' ? root.setInterval.bind(root) : null);
@@ -134,20 +139,33 @@
       }, flushIntervalMs);
     }
 
-    async function flush() {
+    async function flush(flushOptions = {}) {
       if (!queue.length) {
         stopTimer();
         return false;
       }
       const events = queue.splice(0, maxBatchSize);
       if (!queue.length) stopTimer();
-      if (disabled || !fetchFn) return false;
+      if (disabled) return false;
+      const body = JSON.stringify({ events });
+      if (flushOptions && flushOptions.useBeacon) {
+        if (!sendBeaconFn) return false;
+        try {
+          const payload = typeof root.Blob === 'function'
+            ? new root.Blob([body], { type: 'application/json' })
+            : body;
+          return Boolean(sendBeaconFn(endpoint, payload));
+        } catch {
+          return false;
+        }
+      }
+      if (!fetchFn) return false;
       try {
         const res = await fetchFn(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           credentials: 'same-origin',
-          body: JSON.stringify({ events }),
+          body,
           keepalive: true,
         });
         if (!res || !res.ok) return false;
@@ -196,10 +214,10 @@
     const instance = createClientTelemetry();
     root.hubTelemetry = instance;
     root.document.addEventListener('visibilitychange', () => {
-      if (root.document.visibilityState === 'hidden') void instance.flush();
+      if (root.document.visibilityState === 'hidden') void instance.flush({ useBeacon: true });
     });
     root.addEventListener('pagehide', () => {
-      void instance.flush();
+      void instance.flush({ useBeacon: true });
     });
   }
 })(typeof globalThis !== 'undefined' ? globalThis : window);
