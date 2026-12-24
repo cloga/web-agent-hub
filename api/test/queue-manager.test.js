@@ -1021,9 +1021,13 @@ test('real connectRealtime re-syncs session via loadMessages when joinGroup ACK 
   assert.equal(loadCalls[0].opts?.isPoll, true);
 });
 
-test('createServerQueue accepts queueEpoch restarts and resync equal-version snapshots while rejecting stale same-epoch versions', () => {
+test('createServerQueue accepts queueEpoch restarts and resync equal-version snapshots while rejecting stale same-epoch versions', async () => {
   const snapshots = [];
-  const queue = controller(async () => ({}), (snap) => snapshots.push(snap));
+  const resyncUrls = [];
+  const queue = controller(async (url) => {
+    resyncUrls.push(url);
+    return { sessionId: 's_ep', queuedTurns: [], queueVersion: 0, relayOnly: true };
+  }, (snap) => snapshots.push(snap));
 
   assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('one')], queueVersion: 500, queueEpoch: 'ep-1', relayOnly: true }, 's_ep'), true);
   // Same epoch, equal version without resync -> rejected
@@ -1032,12 +1036,24 @@ test('createServerQueue accepts queueEpoch restarts and resync equal-version sna
   assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [], queueVersion: 499, queueEpoch: 'ep-1', resync: true, relayOnly: true }, 's_ep'), false);
   // Same epoch, equal version WITH resync: true -> accepted (clears optimistic ghost after duplicate/full-queue rejection)
   assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('one')], queueVersion: 500, queueEpoch: 'ep-1', resync: true, relayOnly: true }, 's_ep'), true);
+  // Start a correlated resync bound to ep-1 before ep-2 is adopted
+  await queue.request('s_ep', 'GET', '', undefined, '', { resyncRequestId: 'hs-old-ep1' });
   // New host queueEpoch with lower queueVersion (restart / clock rollback) -> accepted
   assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('after-restart')], queueVersion: 1, queueEpoch: 'ep-2', relayOnly: true }, 's_ep'), true);
   assert.equal(snapshots.at(-1).queuedTurns[0].prompt, 'after-restart');
-  // Delayed snapshot from retired old epoch ep-1 -> rejected (must never roll back ep-2)
-  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('stale-old-host')], queueVersion: 9999, queueEpoch: 'ep-1', resync: true, relayOnly: true }, 's_ep'), false);
+  // Delayed correlated handshake response from old epoch ep-1 -> rejected and must NOT retire ep-2
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('stale-old-host')], queueVersion: 9999, queueEpoch: 'ep-1', resync: true, resyncRequestId: 'hs-old-ep1', relayOnly: true }, 's_ep'), false);
   assert.equal(snapshots.at(-1).queuedTurns[0].prompt, 'after-restart');
+  // Subsequent update from ep-2 is still accepted (ep-2 was not retired)
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('ep2-next')], queueVersion: 2, queueEpoch: 'ep-2', relayOnly: true }, 's_ep'), true);
+  assert.equal(snapshots.at(-1).queuedTurns[0].prompt, 'ep2-next');
+  // Delayed correlated handshake response from an unseen epoch while bound to a stale epoch -> rejected & triggers revalidation handshake
+  await queue.request('s_ep', 'GET', '', undefined, '', { resyncRequestId: 'hs-stale-ep2' });
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('ep3')], queueVersion: 1, queueEpoch: 'ep-3', relayOnly: true }, 's_ep'), true);
+  const beforeReval = resyncUrls.length;
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('unseen-other')], queueVersion: 1, queueEpoch: 'ep-other', resync: true, resyncRequestId: 'hs-stale-ep2', relayOnly: true }, 's_ep'), false);
+  assert.equal(snapshots.at(-1).queuedTurns[0].prompt, 'ep3');
+  assert.equal(resyncUrls.length, beforeReval + 1);
 });
 
 test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate/full-queue resyncs, and already-seen clientItemIds', async () => {

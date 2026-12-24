@@ -76,25 +76,30 @@
     }
     function trackResyncRequest(sessionId, resyncRequestId) {
       if (!sessionId || !resyncRequestId) return;
-      let set = pendingResyncs.get(sessionId);
-      if (!set) {
-        set = new Set();
-        pendingResyncs.set(sessionId, set);
+      let map = pendingResyncs.get(sessionId);
+      if (!map) {
+        map = new Map();
+        pendingResyncs.set(sessionId, map);
       }
-      set.add(resyncRequestId);
-      while (set.size > 16) {
-        set.delete(set.values().next().value);
+      map.set(resyncRequestId, epochs.get(sessionId) ?? null);
+      while (map.size > 16) {
+        map.delete(map.keys().next().value);
       }
     }
     function consumeCorrelatedResync(sessionId, snapshot) {
-      if (snapshot?.resync !== true) return false;
+      if (snapshot?.resync !== true) return { authoritative: false, staleEpoch: false };
       const reqId = typeof snapshot.resyncRequestId === 'string' ? snapshot.resyncRequestId.trim() : '';
-      if (!reqId) return false;
-      const set = pendingResyncs.get(sessionId);
-      if (!set || !set.has(reqId)) return false;
-      set.delete(reqId);
-      if (set.size === 0) pendingResyncs.delete(sessionId);
-      return true;
+      if (!reqId) return { authoritative: false, staleEpoch: false };
+      const map = pendingResyncs.get(sessionId);
+      if (!map || !map.has(reqId)) return { authoritative: false, staleEpoch: false };
+      const requestedEpoch = map.get(reqId);
+      map.delete(reqId);
+      if (map.size === 0) pendingResyncs.delete(sessionId);
+      const currentEpoch = epochs.get(sessionId) ?? null;
+      if (requestedEpoch !== currentEpoch) {
+        return { authoritative: false, staleEpoch: true };
+      }
+      return { authoritative: true, staleEpoch: false };
     }
     function triggerEpochHandshake(sessionId) {
       if (!sessionId || conflictHandshakes.has(sessionId) || typeof api !== 'function') return;
@@ -107,12 +112,18 @@
     function accept(snapshot, sessionId = snapshot?.sessionId, { allowEqual = false } = {}) {
       if (!isQueueSnapshot(snapshot, sessionId)) return false;
       const incomingEpoch = typeof snapshot.queueEpoch === 'string' && snapshot.queueEpoch ? snapshot.queueEpoch : null;
-      const isAuthoritativeHandshake = consumeCorrelatedResync(sessionId, snapshot);
+      const { authoritative: isAuthoritativeHandshake, staleEpoch: staleHandshakeEpoch } = consumeCorrelatedResync(sessionId, snapshot);
       const prevEpoch = epochs.get(sessionId) ?? null;
       const epochChanged = Boolean(incomingEpoch && prevEpoch !== incomingEpoch);
       if (!isAuthoritativeHandshake) {
         const retired = retiredEpochs.get(sessionId);
         if (incomingEpoch && retired && retired.has(incomingEpoch)) {
+          return false;
+        }
+        if (staleHandshakeEpoch && epochChanged) {
+          // A newer epoch was adopted while this handshake was in flight; never let a delayed
+          // correlated response retire the current epoch — revalidate against the current epoch.
+          triggerEpochHandshake(sessionId);
           return false;
         }
         if (epochChanged && prevEpoch) {
