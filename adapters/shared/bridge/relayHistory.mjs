@@ -74,6 +74,14 @@ export function buildRelayReasoningMeta({
   return Object.keys(meta).length > 0 ? meta : null;
 }
 
+export function sanitizeBroadcastTurnTelemetry(turnTelemetry) {
+  if (!turnTelemetry || typeof turnTelemetry !== 'object' || Array.isArray(turnTelemetry)) {
+    return turnTelemetry;
+  }
+  const { copilotAccount: _omitAccount, ...safe } = turnTelemetry;
+  return safe;
+}
+
 export function sanitizeRelayAdapterLabel(raw) {
   if (typeof raw !== 'string') return '';
   return raw.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 48);

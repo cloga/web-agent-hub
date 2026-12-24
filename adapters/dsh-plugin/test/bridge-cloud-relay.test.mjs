@@ -1323,6 +1323,9 @@ test('relayOnly bridge emits and replays reasoningMeta across turn.done and nati
     toolFailures: 0,
   });
   assert.equal(ownerDone.payload.reasoningMeta.copilotAccount, undefined);
+  assert.equal(ownerDone.payload.turnTelemetry.copilotAccount, undefined);
+  assert.ok(!JSON.stringify(ownerDone).includes('copilotAccount'), 'turn.done broadcast must not contain copilotAccount anywhere');
+  assert.ok(!JSON.stringify(ownerDone).includes('cloga'), 'turn.done broadcast must not leak owner account handle');
 
   // session.sync merging native history with relay messages must preserve reasoningMeta and omit copilotAccount.
   await bridge.handleEnvelope({
@@ -1338,6 +1341,8 @@ test('relayOnly bridge emits and replays reasoningMeta across turn.done and nati
   const mergedAsst = hist.payload.messages.find((m) => m.role === 'assistant');
   assert.deepEqual(mergedAsst?.reasoningMeta, ownerDone.payload.reasoningMeta);
   assert.equal(mergedAsst?.reasoningMeta?.copilotAccount, undefined);
+  assert.ok(!JSON.stringify(hist).includes('copilotAccount'), 'session.history broadcast must not contain copilotAccount anywhere');
+  assert.ok(!JSON.stringify(hist).includes('cloga'), 'session.history broadcast must not leak owner account handle');
 
   // ACP-style Copilot turn (configuredModel without responseEvidence) + explicit effort.
   const acpEvents = [];
@@ -1382,6 +1387,8 @@ test('relayOnly bridge emits and replays reasoningMeta across turn.done and nati
   assert.equal(acpDone.payload.reasoningMeta.requestedEffort, 'high');
   assert.equal(acpDone.payload.reasoningMeta.selectedMode, undefined);
   assert.equal(acpDone.payload.reasoningMeta.copilotAccount, undefined);
+  assert.equal(acpDone.payload.turnTelemetry.copilotAccount, undefined);
+  assert.ok(!JSON.stringify(acpDone).includes('secret-owner'), 'ACP turn.done broadcast must not leak copilotAccount');
   assert.equal(acpDone.payload.reasoningMeta.configuredModel, 'gemini-4-neon');
 
   // DSH adapter parity: configuredModel + configuredEffort populate reasoningMeta in Pure Relay.

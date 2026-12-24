@@ -8,6 +8,7 @@ import { nativeContextReceiptFields } from './transport.mjs';
 import {
   buildRelayReasoningMeta,
   mergeRelayAndNativeHistory,
+  sanitizeBroadcastTurnTelemetry,
   sanitizeBridgeCitations,
   sanitizeBridgeExternalArtifacts,
   sanitizeRelayAdapterLabel,
@@ -679,7 +680,7 @@ export const relayMethods = {
         length: completionText.length,
         durationMs,
         ...toolTrace,
-        turnTelemetry: doneTurnTelemetry,
+        turnTelemetry: sanitizeBroadcastTurnTelemetry(doneTurnTelemetry),
         ...enrichmentFields,
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
@@ -747,7 +748,7 @@ export const relayMethods = {
       ...enrichmentFields,
       durationMs,
       ...toolTrace,
-      turnTelemetry: doneTurnTelemetry,
+      turnTelemetry: sanitizeBroadcastTurnTelemetry(doneTurnTelemetry),
       ...(this.adapterType === 'copilot-cli' && (directChat || isSuperMasterMainTurn) && !watchBatchReport && result?.copilotUsage
         ? { copilotUsage: result.copilotUsage } : {}),
       ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
