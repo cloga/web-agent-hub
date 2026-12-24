@@ -5,6 +5,7 @@ const { isHostExecutionHealthy, isHostOnline } = require('./hostCapacity');
 const {
   parseChatPreferenceEdits,
   applyChatPreferenceEdits,
+  parseInitialChatPreferences,
   withSuperMasterEffectiveModel,
 } = require('./chatPreferences');
 const { isPlainObject } = require('./pageContext');
@@ -520,6 +521,12 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
       }
     }
 
+    const hasInitialPrefs = Object.hasOwn(body, 'chatPreferences');
+    const initialChatPreferences = hasInitialPrefs && !dshSessionId ? parseInitialChatPreferences(body.chatPreferences) : null;
+    if (hasInitialPrefs && !initialChatPreferences) {
+      return { status: 400, jsonBody: { error: dshSessionId ? 'Imported sessions cannot set chatPreferences.' : 'Invalid chatPreferences.' } };
+    }
+
     const session = await store.createSession({
       ...(dshSessionId && !isSuperMaster ? nativeSessionBinding(hostId, dshSessionId) : {}),
       memberId: member.memberId,
@@ -528,6 +535,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
       agentType: resolveSessionAgentType(resolvedAdapterType),
       ...(resolvedAdapterLabel ? { adapterLabel: resolvedAdapterLabel } : {}),
       ...(effectiveRelayOnly ? { relayOnly: true } : {}),
+      ...(initialChatPreferences ? { chatPreferences: initialChatPreferences } : {}),
       ...(isSuperMaster ? {
         isSuperMaster: true,
         sessionRole: 'super_master',

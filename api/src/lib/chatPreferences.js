@@ -45,6 +45,11 @@ function applyChatPreferenceEdits(current, edits) {
   return next;
 }
 
+function parseInitialChatPreferences(input) {
+  const edits = parseChatPreferenceEdits(input);
+  return edits ? applyChatPreferenceEdits(undefined, edits) : null;
+}
+
 function resolveSessionModelPreference({ session, host, bodyModel }) {
   const explicitModel = bodyModel ? String(bodyModel).trim().slice(0, 80) : '';
   if (explicitModel) return { explicitModel, effectiveModel: explicitModel };
@@ -113,6 +118,7 @@ module.exports = {
   DIRECT_CHAT_REASONING_EFFORTS,
   parseChatPreferenceEdits,
   applyChatPreferenceEdits,
+  parseInitialChatPreferences,
   resolveSessionModelPreference,
   withSuperMasterEffectiveModel,
   resolveDirectChatReasoning,
