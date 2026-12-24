@@ -35,8 +35,10 @@ export function createTaskCompleteSettleGuard({
   let armedMs = null;
   let terminalSeen = false;
   let pendingSettleDelayMs = null;
+  let stashedTerminal = null;
   let backgroundTaskActive = false;
   const pendingSteers = new Set();
+  const earlyDeliveredMessageIds = new Set();
   let settled = false;
   let disposed = false;
   let resolvePromise = null;
@@ -58,7 +60,7 @@ export function createTaskCompleteSettleGuard({
     if (terminalSeen && pendingSettleDelayMs !== null) arm(pendingSettleDelayMs);
   };
 
-  const cancel = ({ resetTerminal = true } = {}) => {
+  const cancelInternal = ({ resetTerminal = true, clearStash = resetTerminal } = {}) => {
     if (timer) {
       clearTimeout(timer);
       timer = null;
@@ -68,13 +70,16 @@ export function createTaskCompleteSettleGuard({
       terminalSeen = false;
       pendingSettleDelayMs = null;
     }
+    if (clearStash) stashedTerminal = null;
   };
+
+  const cancel = ({ resetTerminal = true } = {}) => cancelInternal({ resetTerminal, clearStash: resetTerminal });
 
   const arm = (delayMs) => {
     pendingSettleDelayMs = pendingSettleDelayMs === null ? delayMs : Math.min(pendingSettleDelayMs, delayMs);
     if (disposed || settled || safeGraceMs <= 0 || backgroundTaskActive || isSteerPending()) return;
     if (!canSettle()) {
-      cancel({ resetTerminal: false });
+      cancelInternal({ resetTerminal: false, clearStash: false });
       return;
     }
     const targetMs = Math.max(1, Math.min(safeGraceMs, pendingSettleDelayMs));
@@ -90,6 +95,40 @@ export function createTaskCompleteSettleGuard({
       resolvePromise?.({ settledByTaskCompleteGrace: true });
     }, targetMs);
     timer.unref?.();
+  };
+
+  const matchPendingSteer = (evData) => {
+    const evClientTurnId = typeof evData.clientTurnId === 'string' && evData.clientTurnId.trim() ? evData.clientTurnId.trim() : null;
+    const evMessageId = typeof evData.messageId === 'string' && evData.messageId.trim() ? evData.messageId.trim() : null;
+    const evContent = typeof evData.content === 'string' ? evData.content : null;
+    if (evClientTurnId !== null) {
+      for (const s of pendingSteers) {
+        if (!s.delivered && s.clientTurnId === evClientTurnId) return { matched: s, evMessageId };
+      }
+      return { matched: null, evMessageId };
+    }
+    if (evMessageId !== null) {
+      for (const s of pendingSteers) {
+        if (!s.delivered && s.messageId === evMessageId) return { matched: s, evMessageId };
+      }
+      if (evContent !== null) {
+        for (const s of pendingSteers) {
+          if (!s.delivered && !s.dispatched && s.prompt !== null && s.prompt === evContent) return { matched: s, evMessageId };
+        }
+      }
+      if (hasInFlightSteer()) earlyDeliveredMessageIds.add(evMessageId);
+      return { matched: null, evMessageId };
+    }
+    if (evContent !== null) {
+      for (const s of pendingSteers) {
+        if (!s.delivered && s.prompt !== null && s.prompt === evContent) return { matched: s, evMessageId: null };
+      }
+      return { matched: null, evMessageId: null };
+    }
+    for (const s of pendingSteers) {
+      if (!s.delivered && s.clientTurnId === null && s.messageId === null && s.prompt === null) return { matched: s, evMessageId: null };
+    }
+    return { matched: null, evMessageId: null };
   };
 
   const observe = (ev) => {
@@ -119,14 +158,15 @@ export function createTaskCompleteSettleGuard({
     const isRoot = !ev.agentId && !ev.agent_id;
     if (!isRoot) return;
     if (evType === 'user.message') {
-      for (const s of pendingSteers) {
-        if (!s.delivered) {
-          s.delivered = true;
-          if (s.dispatched) pendingSteers.delete(s);
-          break;
-        }
-      }
       cancel();
+      const hasInternalSource = typeof evData.source === 'string' && evData.source.trim().length > 0;
+      if (evData.isAutopilotContinuation === true || hasInternalSource) return;
+      const { matched, evMessageId } = matchPendingSteer(evData);
+      if (matched) {
+        matched.delivered = true;
+        if (evMessageId && !matched.messageId) matched.messageId = evMessageId;
+        if (matched.dispatched) pendingSteers.delete(matched);
+      }
       return;
     }
     if (SETTLE_CANCEL_EVENTS.has(evType)) {
@@ -138,9 +178,6 @@ export function createTaskCompleteSettleGuard({
       if (name === 'task_complete' && evData.success === false) cancel();
       else maybeReArm();
       return;
-    }
-    if (evType === 'session.idle' && evData.aborted !== true && evData.mode !== 'autopilot') {
-      backgroundTaskActive = false;
     }
     if (hasUndeliveredSteer()) return;
     if (evType === 'session.task_complete') {
@@ -166,30 +203,59 @@ export function createTaskCompleteSettleGuard({
     }
   };
 
-  const beginSteer = () => {
-    const token = { delivered: false, dispatched: false };
+  const beginSteer = (meta = {}) => {
+    const token = {
+      delivered: false,
+      dispatched: false,
+      clientTurnId: typeof meta?.clientTurnId === 'string' && meta.clientTurnId.trim() ? meta.clientTurnId.trim() : null,
+      prompt: typeof meta?.prompt === 'string' ? meta.prompt : null,
+      messageId: null,
+    };
+    if (stashedTerminal === null && terminalSeen) {
+      stashedTerminal = { terminalSeen: true, pendingSettleDelayMs };
+    }
     pendingSteers.add(token);
-    cancel();
+    cancelInternal({ resetTerminal: true, clearStash: false });
     return token;
   };
 
-  const markSteerDispatched = (token) => {
+  const markSteerDispatched = (token, messageId = null) => {
     const target = token && pendingSteers.has(token) ? token : [...pendingSteers].find((s) => !s.dispatched);
     if (target) {
       target.dispatched = true;
+      if (typeof messageId === 'string' && messageId.trim()) {
+        const cleanId = messageId.trim();
+        target.messageId = cleanId;
+        if (!target.delivered && earlyDeliveredMessageIds.has(cleanId)) {
+          earlyDeliveredMessageIds.delete(cleanId);
+          target.delivered = true;
+        }
+      }
       if (target.delivered) pendingSteers.delete(target);
     }
+    if (!hasInFlightSteer()) earlyDeliveredMessageIds.clear();
     maybeReArm();
   };
 
   const abortSteer = (token) => {
     const target = token && pendingSteers.has(token) ? token : [...pendingSteers].find((s) => !s.dispatched);
-    if (target) pendingSteers.delete(target);
+    if (target) {
+      const wasDelivered = target.delivered;
+      pendingSteers.delete(target);
+      if (wasDelivered) stashedTerminal = null;
+    }
+    if (!hasInFlightSteer()) earlyDeliveredMessageIds.clear();
+    if (pendingSteers.size === 0 && !terminalSeen && stashedTerminal !== null) {
+      terminalSeen = stashedTerminal.terminalSeen;
+      pendingSettleDelayMs = stashedTerminal.pendingSettleDelayMs;
+      stashedTerminal = null;
+    }
     maybeReArm();
   };
 
   const dispose = () => {
     disposed = true;
+    earlyDeliveredMessageIds.clear();
     cancel();
   };
 
@@ -244,7 +310,6 @@ export function createFleetLifecycleTracker() {
       const subKey = String(evData.toolCallId || evData.agentId || ev.agentId || ev.agent_id || '').trim();
       if (subKey && pendingSubagents.has(subKey)) pendingSubagents.delete(subKey);
       else if (anonPendingSubagents > 0) anonPendingSubagents -= 1;
-      if (sawAutopilotStopped && !sawBackgroundTasksChanged && pendingCount() === 0) markTerminal();
       return;
     }
     if (evType === 'session.background_tasks_changed') {
@@ -252,7 +317,6 @@ export function createFleetLifecycleTracker() {
         || (Array.isArray(evData.tasks) && evData.tasks.length === 0);
       if (hasZeroActive) {
         sawBackgroundTasksChanged = false;
-        if (sawAutopilotStopped && pendingCount() === 0) markTerminal();
       } else {
         sawBackgroundTasksChanged = true;
         sawTerminalIdle = false;
@@ -271,7 +335,7 @@ export function createFleetLifecycleTracker() {
     }
     if (evType === 'session.autopilot_stopped') {
       sawAutopilotStopped = true;
-      if (TERMINAL_AUTOPILOT_REASONS.has(evData.reason) || pendingCount() === 0) markTerminal();
+      if (TERMINAL_AUTOPILOT_REASONS.has(evData.reason) || (pendingCount() === 0 && !sawBackgroundTasksChanged)) markTerminal();
       return;
     }
     if (evType === 'session.idle') {

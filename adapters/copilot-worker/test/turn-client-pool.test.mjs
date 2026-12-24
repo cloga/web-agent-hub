@@ -1521,18 +1521,18 @@ test('task_complete settle guard respects fleet needsDrain, cancels synchronousl
   // Overlapping steers: steer 1 user.message + assistant.turn_start must NOT consume steer 2's delivery token.
   const gOverlap = createTaskCompleteSettleGuard({ graceMs: 100 });
   t.after(() => gOverlap.dispose());
-  gOverlap.beginSteer();
-  gOverlap.beginSteer();
-  gOverlap.markSteerDispatched();
-  gOverlap.observe({ type: 'user.message', data: { content: 'steer-1' } });
+  const ov1 = gOverlap.beginSteer({ prompt: 'steer-1' });
+  const ov2 = gOverlap.beginSteer({ prompt: 'steer-2' });
+  gOverlap.markSteerDispatched(ov1, 'msg-ov-1');
+  gOverlap.observe({ type: 'user.message', data: { messageId: 'msg-ov-1', content: 'steer-1' } });
   gOverlap.observe({ type: 'assistant.turn_start', data: {} });
   gOverlap.observe({ type: 'session.task_complete', data: { summary: 'steer-1 done' } });
   gOverlap.observe({ type: 'assistant.turn_end', data: {} });
   gOverlap.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
   t.mock.timers.tick(2_000);
   assert.equal(gOverlap.isSettled(), false, 'steer 1 completion must not settle while steer 2 is still awaiting delivery');
-  gOverlap.markSteerDispatched();
-  gOverlap.observe({ type: 'user.message', data: { content: 'steer-2' } });
+  gOverlap.markSteerDispatched(ov2, 'msg-ov-2');
+  gOverlap.observe({ type: 'user.message', data: { messageId: 'msg-ov-2', content: 'steer-2' } });
   gOverlap.observe({ type: 'session.task_complete', data: { summary: 'steer-2 done' } });
   gOverlap.observe({ type: 'assistant.turn_end', data: {} });
   t.mock.timers.tick(100);
@@ -1540,13 +1540,13 @@ test('task_complete settle guard respects fleet needsDrain, cancels synchronousl
   // Ordering: steer user.message + completion arrive BEFORE steer RPC resolves -> must settle once RPC resolves.
   const gFastSteer = createTaskCompleteSettleGuard({ graceMs: 100 });
   t.after(() => gFastSteer.dispose());
-  gFastSteer.beginSteer();
-  gFastSteer.observe({ type: 'user.message', data: { content: 'fast-steer' } });
+  const fastTok = gFastSteer.beginSteer({ prompt: 'fast-steer' });
+  gFastSteer.observe({ type: 'user.message', data: { messageId: 'msg-fast-1', content: 'fast-steer' } });
   gFastSteer.observe({ type: 'session.task_complete', data: { summary: 'done before rpc returns' } });
   gFastSteer.observe({ type: 'assistant.turn_end', data: {} });
   t.mock.timers.tick(500);
   assert.equal(gFastSteer.isSettled(), false, 'must wait for in-flight steer RPC to finish');
-  gFastSteer.markSteerDispatched();
+  gFastSteer.markSteerDispatched(fastTok, 'msg-fast-1');
   t.mock.timers.tick(100);
   assert.equal(gFastSteer.isSettled(), true, 'must re-arm and settle once steer RPC finishes');
 
@@ -1577,8 +1577,8 @@ test('task_complete settle guard respects fleet needsDrain, cancels synchronousl
   // Overlapping steers: steer 1 fails after its user.message arrived -> must NOT consume steer 2's delivery token.
   const gOverlapFail = createTaskCompleteSettleGuard({ graceMs: 100 });
   t.after(() => gOverlapFail.dispose());
-  const st1 = gOverlapFail.beginSteer();
-  const st2 = gOverlapFail.beginSteer();
+  const st1 = gOverlapFail.beginSteer({ prompt: 'steer-1-delivered-then-rpc-failed' });
+  const st2 = gOverlapFail.beginSteer({ prompt: 'steer-2' });
   gOverlapFail.observe({ type: 'user.message', data: { content: 'steer-1-delivered-then-rpc-failed' } });
   gOverlapFail.abortSteer(st1);
   gOverlapFail.observe({ type: 'session.task_complete', data: { summary: 'stale' } });
@@ -1592,6 +1592,90 @@ test('task_complete settle guard respects fleet needsDrain, cancels synchronousl
   gOverlapFail.observe({ type: 'assistant.turn_end', data: {} });
   t.mock.timers.tick(100);
   assert.equal(gOverlapFail.isSettled(), true);
+
+  // P1-1: internal autopilot continuation / sourced injection & out-of-order user.message must correlate precisely.
+  const gCorr = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gCorr.dispose());
+  const c1 = gCorr.beginSteer({ prompt: 'first steer' });
+  const c2 = gCorr.beginSteer({ prompt: 'second steer' });
+  gCorr.markSteerDispatched(c1, 'mid-1');
+  gCorr.markSteerDispatched(c2, 'mid-2');
+  // Internal autopilot continuation and hidden source message must NOT mark either steer delivered.
+  gCorr.observe({ type: 'user.message', data: { isAutopilotContinuation: true, content: 'first steer' } });
+  gCorr.observe({ type: 'user.message', data: { source: 'skill-pdf', content: 'second steer' } });
+  gCorr.observe({ type: 'user.message', data: { content: 'unrelated internal prompt' } });
+  // Out-of-order delivery: mid-2 arrives before mid-1 -> mid-1 must stay undelivered.
+  gCorr.observe({ type: 'user.message', data: { messageId: 'mid-2', content: 'second steer' } });
+  gCorr.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  t.mock.timers.tick(2_000);
+  assert.equal(gCorr.isSettled(), false, 'out-of-order mid-2 delivery and internal messages must not clear mid-1');
+  gCorr.observe({ type: 'user.message', data: { messageId: 'mid-1', content: 'first steer' } });
+  gCorr.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  t.mock.timers.tick(100);
+  assert.equal(gCorr.isSettled(), true, 'once mid-1 is delivered and completes, guard settles');
+
+  // P1-2: failed steer after autopilot_stopped restores stashed terminal evidence unless real activity occurred.
+  const gAbortRestore = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gAbortRestore.dispose());
+  gAbortRestore.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  const badSteer = gAbortRestore.beginSteer({ prompt: 'rejected steer' });
+  t.mock.timers.tick(500);
+  assert.equal(gAbortRestore.isSettled(), false);
+  gAbortRestore.abortSteer(badSteer);
+  t.mock.timers.tick(100);
+  assert.equal(gAbortRestore.isSettled(), true, 'aborted steer must restore stashed terminal evidence');
+
+  const gAbortActive = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gAbortActive.dispose());
+  gAbortActive.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  const badSteer2 = gAbortActive.beginSteer({ prompt: 'rejected during new turn' });
+  gAbortActive.observe({ type: 'assistant.turn_start', data: {} });
+  gAbortActive.abortSteer(badSteer2);
+  t.mock.timers.tick(500);
+  assert.equal(gAbortActive.isSettled(), false, 'aborted steer must NOT restore stashed terminal after new activity');
+
+  // P1-3: fleet waitIfBackgroundActive must NOT finish on final subagent completion before a delayed wake-up wave.
+  const flWake = createFleetLifecycleTracker();
+  flWake.observe({ type: 'subagent.started', data: { toolCallId: 'sub-w1' } });
+  flWake.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  let wakeDrainDone = false;
+  const wakeDrainPromise = flWake.waitIfBackgroundActive().then(() => { wakeDrainDone = true; });
+  flWake.observe({ type: 'subagent.completed', data: { toolCallId: 'sub-w1' } });
+  await Promise.resolve();
+  assert.equal(wakeDrainDone, false, 'final subagent completion must retain drain until authoritative idle');
+  // Delayed wake-up wave starts a new root turn and subagent.
+  flWake.observe({ type: 'assistant.turn_start', data: {} });
+  flWake.observe({ type: 'subagent.started', data: { toolCallId: 'sub-w2' } });
+  assert.equal(flWake.needsDrain(), true);
+  flWake.observe({ type: 'subagent.completed', data: { toolCallId: 'sub-w2' } });
+  flWake.observe({ type: 'session.idle', data: {} });
+  await wakeDrainPromise;
+  assert.equal(wakeDrainDone, true, 'authoritative session.idle completes fleet drain');
+
+  // P1-4: mode-less session.idle after autopilot_stopped must NOT clear active backgroundTaskActive without zero-active evidence.
+  const flBg = createFleetLifecycleTracker();
+  const gBg = createTaskCompleteSettleGuard({ graceMs: 100, canSettle: () => !flBg.needsDrain() });
+  t.after(() => gBg.dispose());
+  for (const ev of [
+    { type: 'session.background_tasks_changed', data: { activeCount: 1 } },
+    { type: 'session.task_complete', data: { summary: 'still has bg' } },
+    { type: 'assistant.turn_end', data: {} },
+    { type: 'session.autopilot_stopped', data: { reason: 'task_complete' } },
+  ]) {
+    flBg.observe(ev);
+    gBg.observe(ev);
+  }
+  assert.equal(flBg.needsDrain(), true, 'autopilot_stopped must not clear active background tasks in fleet tracker');
+  const modeLessIdle = { type: 'session.idle', data: {} };
+  flBg.observe(modeLessIdle);
+  gBg.observe(modeLessIdle);
+  t.mock.timers.tick(2_000);
+  assert.equal(gBg.isSettled(), false, 'mode-less session.idle must not clear backgroundTaskActive');
+  const zeroBg = { type: 'session.background_tasks_changed', data: { activeCount: 0 } };
+  flBg.observe(zeroBg);
+  gBg.observe(zeroBg);
+  t.mock.timers.tick(100);
+  assert.equal(gBg.isSettled(), true, 'explicit zero-active background_tasks_changed unblocks and settles');
 
   // Ordering: terminal evidence arrives while a tool is still active -> final tool.execution_complete re-arms settlement.
   let toolBusy = true;
