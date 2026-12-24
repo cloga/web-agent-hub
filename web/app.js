@@ -8574,14 +8574,8 @@
     for (const [key, final] of finals) {
       const progress = (replies.get(inRoom ? final.replyToTurnId : key) || [])
         .filter((msg) => msg._nativeHistory && (!inRoom || msg.turnId === key));
-      for (const msg of coveredAssistantProgress(progress, final.content)) {
-        covered.add(msg);
-      }
-      if (!inRoom) {
-        for (const msg of progress) {
-          if (!msg.turnId && /^\s*❓\s/.test(msg.content || '')) covered.add(msg);
-        }
-      }
+      for (const msg of coveredAssistantProgress(progress, final.content)) covered.add(msg);
+      if (!inRoom) for (const msg of progress) if (!msg.turnId && /^\s*❓\s/.test(msg.content || '')) covered.add(msg);
     }
     const oldestMessageAt = paging.hasMore && streams.length ? getMessageTimestampMs(messages.find(
       (msg) => msg.messageId && !msg._optimistic && !msg._localSent && getMessageTimestampMs(msg),
@@ -12854,18 +12848,17 @@
   }
 
   function isPendingQuestionComplete(pq) {
-    if (!pq || !Array.isArray(pq.questions) || pq.questions.length === 0) return false;
-    return pq.questions.every((q) => {
-      const draft = pq.drafts && pq.drafts[q.id];
-      const hasSelected = Array.isArray(draft?.selected) && draft.selected.length > 0;
-      const hasCustom = q.allowCustom !== false && String(draft?.custom || '').trim().length > 0;
-      return hasSelected || hasCustom;
-    });
+    return Boolean(pq && Array.isArray(pq.questions) && pq.questions.length > 0 && pq.questions.every((q) => {
+      const draft = pq.drafts?.[q.id];
+      return (Array.isArray(draft?.selected) && draft.selected.length > 0)
+        || (q.allowCustom !== false && String(draft?.custom || '').trim().length > 0);
+    }));
   }
 
   function updateQuestionSubmitState() {
-    if (!els.questionSubmitBtn) return;
-    els.questionSubmitBtn.disabled = state.questionSubmitting || !isPendingQuestionComplete(state.pendingQuestion);
+    if (els.questionSubmitBtn) {
+      els.questionSubmitBtn.disabled = state.questionSubmitting || !isPendingQuestionComplete(state.pendingQuestion);
+    }
   }
 
   function renderQuestion() {
@@ -12879,63 +12872,42 @@
     }
     els.questionItems.textContent = '';
     for (const q of pq.questions) {
-      const draft = pq.drafts[q.id] || { selected: [], custom: '' };
-      pq.drafts[q.id] = draft;
-
-      const wrap = document.createElement('div');
-      wrap.className = 'question-item';
-
-      const title = document.createElement('div');
-      title.className = 'question-item-title';
-      title.textContent = q.header ? `${q.header}：${q.question}` : q.question;
-      wrap.appendChild(title);
-
-      if (q.detail) {
-        const detail = document.createElement('p');
-        detail.className = 'question-item-detail';
-        detail.textContent = q.detail;
-        wrap.appendChild(detail);
-      }
-
+      const draft = pq.drafts[q.id] || (pq.drafts[q.id] = { selected: [], custom: '' });
+      const wrap = Object.assign(document.createElement('div'), { className: 'question-item' });
+      wrap.appendChild(Object.assign(document.createElement('div'), {
+        className: 'question-item-title', textContent: q.header ? `${q.header}：${q.question}` : q.question,
+      }));
+      if (q.detail) wrap.appendChild(Object.assign(document.createElement('p'), { className: 'question-item-detail', textContent: q.detail }));
       if (Array.isArray(q.options) && q.options.length > 0) {
-        const optRow = document.createElement('div');
-        optRow.className = 'question-options';
+        const optRow = Object.assign(document.createElement('div'), { className: 'question-options' });
         for (const opt of q.options) {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'question-opt-btn';
+          const btn = Object.assign(document.createElement('button'), {
+            type: 'button',
+            className: 'question-opt-btn',
+            textContent: opt.description ? `${opt.label} · ${opt.description}` : opt.label,
+          });
           if (draft.selected.includes(opt.label)) btn.classList.add('selected');
-          btn.textContent = opt.description ? `${opt.label} · ${opt.description}` : opt.label;
           btn.addEventListener('click', () => {
             if (q.multiSelect) {
               const idx = draft.selected.indexOf(opt.label);
-              if (idx >= 0) draft.selected.splice(idx, 1);
-              else draft.selected.push(opt.label);
-            } else {
-              draft.selected = [opt.label];
-            }
+              if (idx >= 0) draft.selected.splice(idx, 1); else draft.selected.push(opt.label);
+            } else { draft.selected = [opt.label]; }
             renderQuestion();
           });
           optRow.appendChild(btn);
         }
         wrap.appendChild(optRow);
       }
-
       if (q.allowCustom !== false) {
-        const input = document.createElement('input');
-        input.type = 'text';
-        input.className = 'question-custom-input';
-        input.value = draft.custom || '';
-        input.placeholder = Array.isArray(q.options) && q.options.length > 0
-          ? '补充说明或其他回答（可选）'
-          : '请输入你的回答…';
-        input.addEventListener('input', () => {
-          draft.custom = input.value;
-          updateQuestionSubmitState();
+        const input = Object.assign(document.createElement('input'), {
+          type: 'text',
+          className: 'question-custom-input',
+          value: draft.custom || '',
+          placeholder: Array.isArray(q.options) && q.options.length > 0 ? '补充说明或其他回答（可选）' : '请输入你的回答…',
         });
+        input.addEventListener('input', () => { draft.custom = input.value; updateQuestionSubmitState(); });
         wrap.appendChild(input);
       }
-
       els.questionItems.appendChild(wrap);
     }
     updateQuestionSubmitState();
