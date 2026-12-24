@@ -35,7 +35,12 @@ const embedJsPath = path.join(root, 'web', 'embed.js');
 const MAX_APP_JS_LINES = 19700;
 
 const html = fs.readFileSync(htmlPath, 'utf8');
-const css = fs.readFileSync(cssPath, 'utf8');
+const baseCss = fs.readFileSync(cssPath, 'utf8');
+const linkedStyleFiles = [...html.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']\/(styles(?:-[a-z0-9-]+)?\.css)["'][^>]*>/gi)]
+  .map((m) => m[1]);
+const styleEntries = (linkedStyleFiles.length > 0 ? linkedStyleFiles : ['styles.css'])
+  .map((file) => [`web/${file}`, file === 'styles.css' ? baseCss : fs.readFileSync(path.join(root, 'web', file), 'utf8')]);
+const css = styleEntries.map(([, src]) => src).join('\n');
 const appJs = fs.readFileSync(appJsPath, 'utf8');
 const timelineJs = fs.readFileSync(path.join(root, 'web', 'live-stream-timeline.js'), 'utf8');
 const traceJs = fs.readFileSync(path.join(root, 'web', 'execution-trace.js'), 'utf8');
@@ -248,7 +253,7 @@ if (/\bfavorite-more\b|\bfavorite-details\b/.test(favoritesJs) || /\bfavorite-mo
   for (const m of css.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
     definedVars.add(m[1]);
   }
-  for (const [cssName, cssSrc] of [['web/styles.css', css], ['web/favorites.css', favoritesCss], ['web/host-switcher.css', hostSwitcherCss], ['web/cloud-agent-ui.css', cloudAgentUiCss]]) {
+  for (const [cssName, cssSrc] of [...styleEntries, ['web/favorites.css', favoritesCss], ['web/host-switcher.css', hostSwitcherCss], ['web/cloud-agent-ui.css', cloudAgentUiCss]]) {
     for (const m of cssSrc.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
       if (!definedVars.has(m[1])) {
         errors.push(`${cssName}: undefined CSS custom property ${m[1]} referenced.`);
@@ -420,7 +425,7 @@ if (/\bfavorite-more\b|\bfavorite-details\b/.test(favoritesJs) || /\bfavorite-mo
 // Real five-level rendering is the gate: CSS arithmetic alone misses flex/grid
 // min-content sizing, transparent action slots, scrollbars, and touch overrides.
 if (!staticOnly) {
-  const layouts = await measureSidebarLayout({ html, css, appJs, i18nJs, brandingJs, queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs,
+  const layouts = await measureSidebarLayout({ html, css: baseCss, appJs, i18nJs, brandingJs, queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs,
     replyProvenanceViewports: [360, 390, 1280],
     artifactDir: process.env.WEB_QA_ARTIFACT_DIR, verifyAzurePage: verifyAzureUi,
     verifyInboxPage: verifyDecisionInboxUi,

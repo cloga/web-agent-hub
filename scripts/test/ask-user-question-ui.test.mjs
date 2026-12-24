@@ -7,7 +7,10 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const APP_SOURCE = fs.readFileSync(path.join(ROOT, 'web/app.js'), 'utf8');
-const CSS_SOURCE = fs.readFileSync(path.join(ROOT, 'web/styles.css'), 'utf8');
+const INDEX_HTML = fs.readFileSync(path.join(ROOT, 'web/index.html'), 'utf8');
+const CSS_SOURCE = [...INDEX_HTML.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']\/(styles(?:-[a-z0-9-]+)?\.css)["'][^>]*>/gi)]
+  .map((m) => fs.readFileSync(path.join(ROOT, 'web', m[1]), 'utf8'))
+  .join('\n');
 
 function extractFunction(source, signature) {
   const start = source.indexOf(signature);

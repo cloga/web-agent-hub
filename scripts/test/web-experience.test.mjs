@@ -1187,7 +1187,10 @@ test('Copilot Fleet composer toggle defaults OFF per session, disables in readon
 });
 
 test('PWA background transition pauses live turn timer/animations, virtualizes historical rows, and aligns dark manifest colors', () => {
-  const css = fs.readFileSync(new URL('../../web/styles.css', import.meta.url), 'utf8');
+  const indexHtml = fs.readFileSync(new URL('../../web/index.html', import.meta.url), 'utf8');
+  const css = [...indexHtml.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']\/(styles(?:-[a-z0-9-]+)?\.css)["'][^>]*>/gi)]
+    .map((m) => fs.readFileSync(new URL(`../../web/${m[1]}`, import.meta.url), 'utf8'))
+    .join('\n');
   const manifest = JSON.parse(fs.readFileSync(new URL('../../web/manifest.webmanifest', import.meta.url), 'utf8'));
 
   assert.equal(manifest.background_color, '#141517');

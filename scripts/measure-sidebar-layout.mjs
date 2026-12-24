@@ -108,8 +108,14 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     'favorites.js', 'lazy-loader.js', 'code-highlight.js', 'cloud-agent-selectors.js',
     'cloud-agent-ui.js', 'host-switcher.js', 'sidebar-collapse.js',
   ].map(readWeb);
+  const linkedCssNames = [...html.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']\/([a-z0-9._-]+\.css)["'][^>]*>/gi)]
+    .map((m) => m[1])
+    .filter((name) => name !== 'styles.css');
   const extraCss = Object.fromEntries([
-    'live-stream-timeline.css', 'favorites.css', 'host-switcher.css', 'sidebar-collapse.css', 'cloud-agent-ui.css',
+    ...new Set([
+      ...linkedCssNames,
+      'live-stream-timeline.css', 'favorites.css', 'host-switcher.css', 'sidebar-collapse.css', 'cloud-agent-ui.css',
+    ]),
   ].map((name) => [`/${name}`, readWeb(name)]));
   const browserPath = [
     process.env.BROWSER_PATH,
