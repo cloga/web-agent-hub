@@ -1574,6 +1574,37 @@ test('task_complete settle guard respects fleet needsDrain, cancels synchronousl
   assert.equal(flSub.needsDrain(), false, 'final subagent completion must clear needsDrain()');
   t.mock.timers.tick(100);
   assert.equal(gSub.isSettled(), true, 'final subagent completion must re-arm and settle guard');
+  // Overlapping steers: steer 1 fails after its user.message arrived -> must NOT consume steer 2's delivery token.
+  const gOverlapFail = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gOverlapFail.dispose());
+  const st1 = gOverlapFail.beginSteer();
+  const st2 = gOverlapFail.beginSteer();
+  gOverlapFail.observe({ type: 'user.message', data: { content: 'steer-1-delivered-then-rpc-failed' } });
+  gOverlapFail.abortSteer(st1);
+  gOverlapFail.observe({ type: 'session.task_complete', data: { summary: 'stale' } });
+  gOverlapFail.observe({ type: 'assistant.turn_end', data: {} });
+  gOverlapFail.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  t.mock.timers.tick(2_000);
+  assert.equal(gOverlapFail.isSettled(), false, 'failed steer 1 must not consume steer 2 delivery tracking');
+  gOverlapFail.markSteerDispatched(st2);
+  gOverlapFail.observe({ type: 'user.message', data: { content: 'steer-2' } });
+  gOverlapFail.observe({ type: 'session.task_complete', data: { summary: 'steer-2 done' } });
+  gOverlapFail.observe({ type: 'assistant.turn_end', data: {} });
+  t.mock.timers.tick(100);
+  assert.equal(gOverlapFail.isSettled(), true);
+
+  // Ordering: terminal evidence arrives while a tool is still active -> final tool.execution_complete re-arms settlement.
+  let toolBusy = true;
+  const gTool = createTaskCompleteSettleGuard({ graceMs: 100, canSettle: () => !toolBusy });
+  t.after(() => gTool.dispose());
+  gTool.observe({ type: 'session.task_complete', data: { summary: 'waiting tool' } });
+  gTool.observe({ type: 'assistant.turn_end', data: {} });
+  t.mock.timers.tick(500);
+  assert.equal(gTool.isSettled(), false);
+  toolBusy = false;
+  gTool.observe({ type: 'tool.execution_complete', data: { toolName: 'powershell', success: true } });
+  t.mock.timers.tick(100);
+  assert.equal(gTool.isSettled(), true, 'final tool completion must re-arm pending settlement');
   t.mock.timers.reset();
 
   // 2. Integration: background_tasks_changed + autopilot_stopped, delayed runner.steer() RPC with stale terminal event during RPC, and approval/question callbacks all prevent premature settle.

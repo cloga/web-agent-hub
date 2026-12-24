@@ -3456,8 +3456,8 @@ export function createCopilotRunner({
       const liveSession = activeSdkSessions.get(sessionId);
       if (!liveSession || typeof liveSession.send !== 'function'
         || (requireSuperMasterAutopilot && !activeSuperMasterAutopilot.has(liveSession))) return false;
-      const settleGuard = activeSettleGuards.get(liveSession); settleGuard?.beginSteer();
-      try { await liveSession.send({ prompt: String(prompt || ''), mode: 'immediate' }); settleGuard?.markSteerDispatched(); } catch (err) { settleGuard?.abortSteer(); throw err; }
+      const settleGuard = activeSettleGuards.get(liveSession); const steerToken = settleGuard?.beginSteer();
+      try { await liveSession.send({ prompt: String(prompt || ''), mode: 'immediate' }); settleGuard?.markSteerDispatched(steerToken); } catch (err) { settleGuard?.abortSteer(steerToken); throw err; }
       return true;
     },
     async listMcpServers(opts) {

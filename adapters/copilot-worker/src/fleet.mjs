@@ -36,8 +36,7 @@ export function createTaskCompleteSettleGuard({
   let terminalSeen = false;
   let pendingSettleDelayMs = null;
   let backgroundTaskActive = false;
-  let inFlightSteers = 0;
-  let awaitingSteerDelivery = 0;
+  const pendingSteers = new Set();
   let settled = false;
   let disposed = false;
   let resolvePromise = null;
@@ -45,7 +44,19 @@ export function createTaskCompleteSettleGuard({
     resolvePromise = resolve;
   });
 
-  const isSteerPending = () => inFlightSteers > 0 || awaitingSteerDelivery > 0;
+  const hasUndeliveredSteer = () => {
+    for (const s of pendingSteers) if (!s.delivered) return true;
+    return false;
+  };
+  const hasInFlightSteer = () => {
+    for (const s of pendingSteers) if (!s.dispatched) return true;
+    return false;
+  };
+  const isSteerPending = () => hasUndeliveredSteer() || hasInFlightSteer();
+
+  const maybeReArm = () => {
+    if (terminalSeen && pendingSettleDelayMs !== null) arm(pendingSettleDelayMs);
+  };
 
   const cancel = ({ resetTerminal = true } = {}) => {
     if (timer) {
@@ -89,8 +100,8 @@ export function createTaskCompleteSettleGuard({
       cancel();
       return;
     }
-    if (evType === 'subagent.completed' || evType === 'subagent.failed') {
-      if (terminalSeen && pendingSettleDelayMs !== null) arm(pendingSettleDelayMs);
+    if (evType === 'subagent.completed' || evType === 'subagent.failed' || evType === 'session.compaction_complete') {
+      maybeReArm();
       return;
     }
     if (evType === 'session.background_tasks_changed') {
@@ -98,7 +109,7 @@ export function createTaskCompleteSettleGuard({
         || (Array.isArray(evData.tasks) && evData.tasks.length === 0);
       if (hasZeroActive) {
         backgroundTaskActive = false;
-        if (terminalSeen && pendingSettleDelayMs !== null) arm(pendingSettleDelayMs);
+        maybeReArm();
       } else {
         backgroundTaskActive = true;
         cancel();
@@ -108,7 +119,13 @@ export function createTaskCompleteSettleGuard({
     const isRoot = !ev.agentId && !ev.agent_id;
     if (!isRoot) return;
     if (evType === 'user.message') {
-      if (awaitingSteerDelivery > 0) awaitingSteerDelivery = Math.max(0, awaitingSteerDelivery - 1);
+      for (const s of pendingSteers) {
+        if (!s.delivered) {
+          s.delivered = true;
+          if (s.dispatched) pendingSteers.delete(s);
+          break;
+        }
+      }
       cancel();
       return;
     }
@@ -119,12 +136,13 @@ export function createTaskCompleteSettleGuard({
     if (evType === 'tool.execution_complete') {
       const name = String(evData.toolName || evData.name || '').trim().toLowerCase();
       if (name === 'task_complete' && evData.success === false) cancel();
+      else maybeReArm();
       return;
     }
     if (evType === 'session.idle' && evData.aborted !== true && evData.mode !== 'autopilot') {
       backgroundTaskActive = false;
     }
-    if (awaitingSteerDelivery > 0) return;
+    if (hasUndeliveredSteer()) return;
     if (evType === 'session.task_complete') {
       const outcome = String(evData.outcome || '').trim().toLowerCase();
       if (outcome === 'continue' || (evData.success === false && outcome !== 'blocked')) {
@@ -149,20 +167,25 @@ export function createTaskCompleteSettleGuard({
   };
 
   const beginSteer = () => {
-    inFlightSteers += 1;
-    awaitingSteerDelivery += 1;
+    const token = { delivered: false, dispatched: false };
+    pendingSteers.add(token);
     cancel();
+    return token;
   };
 
-  const markSteerDispatched = () => {
-    inFlightSteers = Math.max(0, inFlightSteers - 1);
-    if (terminalSeen && pendingSettleDelayMs !== null) arm(pendingSettleDelayMs);
+  const markSteerDispatched = (token) => {
+    const target = token && pendingSteers.has(token) ? token : [...pendingSteers].find((s) => !s.dispatched);
+    if (target) {
+      target.dispatched = true;
+      if (target.delivered) pendingSteers.delete(target);
+    }
+    maybeReArm();
   };
 
-  const abortSteer = () => {
-    inFlightSteers = Math.max(0, inFlightSteers - 1);
-    awaitingSteerDelivery = Math.max(0, awaitingSteerDelivery - 1);
-    if (terminalSeen && pendingSettleDelayMs !== null) arm(pendingSettleDelayMs);
+  const abortSteer = (token) => {
+    const target = token && pendingSteers.has(token) ? token : [...pendingSteers].find((s) => !s.dispatched);
+    if (target) pendingSteers.delete(target);
+    maybeReArm();
   };
 
   const dispose = () => {
