@@ -5,6 +5,7 @@ import { applyGitHubHttpsReadiness } from '../gitRepo.mjs';
 import { ADO_PR_LIFECYCLE_CONTRACT_VERSION } from '../adoPr.mjs';
 import { UNIFIED_PREMERGE_CONTRACT_VERSION } from '../premerge.mjs';
 import { createWsLivenessController } from './wsLiveness.mjs';
+import { sanitizeBroadcastTurnTelemetry } from './relayHistory.mjs';
 
 export const DEFERRED_DRAINING_STEER_GRACE_MS = 8000;
 
@@ -881,7 +882,7 @@ export const transportMethods = {
       const { message } = await response.json();
       if (message?.turnId !== turnId || message.role !== 'assistant' || message.hidden === true) return {};
       return {
-        ...(message.reasoningMeta ? { reasoningMeta: message.reasoningMeta } : {}),
+        ...(message.reasoningMeta ? { reasoningMeta: sanitizeBroadcastTurnTelemetry(message.reasoningMeta) } : {}),
         ...(message.requestedModel ? { replyRequestedModel: message.requestedModel } : {}),
       };
     } catch (error) {

@@ -543,7 +543,19 @@ test('createRelaySessionStore maintains user turns, finalizes turn.done, persist
   });
   truncStore.finalizeAssistantTurn(truncSid, {
     turnId: 't_1', hostId: 'local-1', ts: '2026-04-20T00:03:00Z',
-    payload: { messageId: 'relay_a1', text: longReply, durationMs: 180000, toolEvents: [{ toolName: 'powershell', phase: 'done' }], relayOnly: true },
+    payload: {
+      messageId: 'relay_a1',
+      text: longReply,
+      durationMs: 180000,
+      toolEvents: [{ toolName: 'powershell', phase: 'done' }],
+      reasoningMeta: {
+        selectedMode: 'auto',
+        requestedEffort: 'auto',
+        replyNodeAlias: 'Desktop Node',
+        responseEvidence: { source: 'primary-assistant-response', model: 'gemini-4-neon' },
+      },
+      relayOnly: true,
+    },
   });
   truncStore.recordTurnError(truncSid, {
     messageId: 'relay_err_old', turnId: 't_old', content: 'Temporary reconnect notice', createdAt: '2026-04-20T00:04:00Z', relayOnly: true,
@@ -569,6 +581,12 @@ test('createRelaySessionStore maintains user turns, finalizes turn.done, persist
   assert.equal(truncReconciled[1].content, longReply);
   assert.equal(truncReconciled[1].contentTruncated, undefined);
   assert.equal(truncReconciled[1].durationMs, 180000);
+  assert.deepEqual(truncReconciled[1].reasoningMeta, {
+    selectedMode: 'auto',
+    requestedEffort: 'auto',
+    replyNodeAlias: 'Desktop Node',
+    responseEvidence: { source: 'primary-assistant-response', model: 'gemini-4-neon' },
+  });
   assert.equal(truncReconciled[2].messageId, 'relay_err_old');
   assert.equal(truncReconciled[3].content, 'Archive them all');
   assert.equal(truncReconciled[4].content, 'All 27 archived.');

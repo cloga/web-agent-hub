@@ -1510,9 +1510,9 @@ export function createCopilotRunner({
 
       // Server -> client notification: streaming updates
       if (msg.method === 'session/update' && msg.params && msg.params.update) {
+        if (!acceptingPromptOutput) return;
         const u = msg.params.update;
         recordModel(u);
-        if (!acceptingPromptOutput) return;
         const kind = String(u.sessionUpdate || '');
         if ((['agent_message_chunk', 'agent_thought_chunk'].includes(kind) && u.content?.text)
           || (kind === 'plan' && u.entries?.length)) activity.touch();
@@ -1704,7 +1704,7 @@ export function createCopilotRunner({
       return {
         text: fullText,
         ...(acpSessionId ? { externalSessionId: acpSessionId } : {}),
-        ...(effectiveModel ? { effectiveModel } : {}),
+        ...(effectiveModel ? { effectiveModel } : {}), ...(observedModel && observedModel !== 'auto' ? { configuredModel: observedModel } : {}),
       };
     } catch (err) {
       throw retainTurnContext(err, fullText, acpSessionId);

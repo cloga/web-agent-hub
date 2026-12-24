@@ -464,6 +464,7 @@
     if (!incoming.replyTo && base.replyTo) merged.replyTo = base.replyTo;
     if (!incoming.durationMs && base.durationMs) merged.durationMs = base.durationMs;
     if (!incoming.effectiveModel && base.effectiveModel) merged.effectiveModel = base.effectiveModel;
+    if (!incoming.reasoningMeta && base.reasoningMeta && typeof base.reasoningMeta === 'object' && !Array.isArray(base.reasoningMeta)) merged.reasoningMeta = base.reasoningMeta;
     if (!incoming.messageId && base.messageId) merged.messageId = base.messageId;
     if (!incoming.turnId && base.turnId) merged.turnId = base.turnId;
     if (typeof base.content === 'string' && typeof incoming.content === 'string' && base.content.length > incoming.content.length) {
@@ -529,20 +530,16 @@
         const payload = (env && env.payload && typeof env.payload === 'object') ? env.payload : {};
         const extId = trimString(payload.externalSessionId, 200);
         if (extId) this.setExternalSessionId(sessionId, extId);
-        const text = typeof payload.text === 'string' && payload.text.length > 0
-          ? payload.text
-          : (typeof stream?.text === 'string' ? stream.text : '');
+        const text = typeof payload.text === 'string' && payload.text.length > 0 ? payload.text : (typeof stream?.text === 'string' ? stream.text : '');
         const citations = sanitizeRichList(payload.citations);
         const externalArtifacts = sanitizeRichList(payload.externalArtifacts);
         const attachments = Array.isArray(payload.attachments) ? payload.attachments.slice() : [];
-        const toolEvents = Array.isArray(payload.toolEvents) && payload.toolEvents.length > 0
-          ? payload.toolEvents.slice()
+        const toolEvents = Array.isArray(payload.toolEvents) && payload.toolEvents.length > 0 ? payload.toolEvents.slice()
           : (Array.isArray(stream?.toolEvents) && stream.toolEvents.length > 0 ? stream.toolEvents.slice() : null);
-        const replyTo = (payload.replyTo && typeof payload.replyTo === 'object')
-          ? payload.replyTo
+        const replyTo = (payload.replyTo && typeof payload.replyTo === 'object') ? payload.replyTo
           : (stream?.replyTo && typeof stream.replyTo === 'object' ? stream.replyTo : null);
-        const messageId = trimString(payload.messageId, 160)
-          || (env?.turnId ? `relay_asst_${env.turnId}` : `relay_asst_${Date.now()}`);
+        const reasoningMeta = (payload.reasoningMeta && typeof payload.reasoningMeta === 'object' && !Array.isArray(payload.reasoningMeta)) ? payload.reasoningMeta : null;
+        const messageId = trimString(payload.messageId, 160) || (env?.turnId ? `relay_asst_${env.turnId}` : `relay_asst_${Date.now()}`);
         const hostId = stream?.hostId || env?.hostId || host?.hostId || '';
         const message = upsertMessage(sessionId, {
           sessionId,
@@ -559,6 +556,7 @@
           ...(payload.effectiveModel || stream?.effectiveModel ? { effectiveModel: payload.effectiveModel || stream.effectiveModel } : {}),
           ...(payload.requestedModel ? { requestedModel: payload.requestedModel } : {}),
           ...(typeof payload.modelConfirmed === 'boolean' ? { modelConfirmed: payload.modelConfirmed } : {}),
+          ...(reasoningMeta ? { reasoningMeta } : {}),
           ...(extId ? { externalSessionId: extId } : {}),
           ...(hostId ? { senderHostId: hostId, senderId: hostId } : {}),
           ...(host?.displayName || stream?.displayName ? { senderName: stream?.displayName || host.displayName } : {}),

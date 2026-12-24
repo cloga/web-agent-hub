@@ -5,8 +5,24 @@ import {
   withAttachmentSummary,
 } from '../relay-inline-images.mjs';
 import { nativeContextReceiptFields } from './transport.mjs';
-import { mergeRelayAndNativeHistory } from './relayHistory.mjs';
+import {
+  buildRelayReasoningMeta,
+  mergeRelayAndNativeHistory,
+  sanitizeBroadcastTurnTelemetry,
+  sanitizeBridgeCitations,
+  sanitizeBridgeExternalArtifacts,
+  sanitizeRelayAdapterLabel,
+  sanitizeRelayHttpUrl,
+} from './relayHistory.mjs';
 import { emitTurnTelemetryBeacon } from './telemetry.mjs';
+
+export {
+  buildRelayReasoningMeta,
+  sanitizeBridgeCitations,
+  sanitizeBridgeExternalArtifacts,
+  sanitizeRelayAdapterLabel,
+  sanitizeRelayHttpUrl,
+};
 
 const VALID_WORKSPACE_MODES = new Set(['local', 'cloud', 'none']);
 const MAX_RELAY_SESSIONS = 50;
@@ -50,70 +66,6 @@ export function resolveAdapterRelayOnly({ explicit, configValue, env, specificKe
 export function normalizeWorkspaceMode(raw) {
   const value = String(raw || '').trim().toLowerCase();
   return VALID_WORKSPACE_MODES.has(value) ? value : 'local';
-}
-
-export function sanitizeRelayAdapterLabel(raw) {
-  if (typeof raw !== 'string') return '';
-  return raw.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 48);
-}
-
-export function sanitizeRelayHttpUrl(raw, maxLen = 2048) {
-  if (typeof raw !== 'string') return '';
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > maxLen) return '';
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
-    return parsed.href.length <= maxLen ? parsed.href : '';
-  } catch {
-    return '';
-  }
-}
-
-export function sanitizeBridgeCitations(raw) {
-  if (!Array.isArray(raw)) return [];
-  const out = [];
-  for (const item of raw) {
-    if (out.length >= 50) break;
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const title = typeof item.title === 'string' ? item.title.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 200) : '';
-    const url = sanitizeRelayHttpUrl(item.url);
-    if (!title && !url) continue;
-    const source = typeof item.source === 'string' ? item.source.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 80) : '';
-    const snippet = typeof item.snippet === 'string' ? item.snippet.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ').trim().slice(0, 400) : '';
-    const label = typeof item.label === 'string' ? item.label.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 80) : '';
-    out.push({
-      ...(title ? { title } : {}),
-      ...(url ? { url } : {}),
-      ...(source ? { source } : {}),
-      ...(snippet ? { snippet } : {}),
-      ...(label ? { label } : {}),
-    });
-  }
-  return out;
-}
-
-export function sanitizeBridgeExternalArtifacts(raw) {
-  if (!Array.isArray(raw)) return [];
-  const out = [];
-  for (const item of raw) {
-    if (out.length >= 20) break;
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const title = typeof item.title === 'string' ? item.title.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 200) : '';
-    const url = sanitizeRelayHttpUrl(item.url);
-    if (!title || !url) continue;
-    const kind = typeof item.kind === 'string' ? item.kind.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 40) : '';
-    const subtitle = typeof item.subtitle === 'string' ? item.subtitle.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 160) : '';
-    const badge = typeof item.badge === 'string' ? item.badge.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 40) : '';
-    out.push({
-      title,
-      url,
-      ...(kind ? { kind } : {}),
-      ...(subtitle ? { subtitle } : {}),
-      ...(badge ? { badge } : {}),
-    });
-  }
-  return out;
 }
 
 export function extractBridgeTurnOptions(payload) {
@@ -683,6 +635,17 @@ export const relayMethods = {
       }
       const messageId = `m_${turnId}_a`;
       const toolEvents = activeState?.trace ? activeState.trace.snapshot().tools : [];
+      const doneTurnTelemetry = { ...turnTelemetry, persistMs: 0 };
+      const relayReasoningMeta = buildRelayReasoningMeta({
+        sessionId,
+        hostId: this.hostId,
+        displayName: this.displayName,
+        adapterType: this.adapterType,
+        turnTelemetry: doneTurnTelemetry,
+        durationMs,
+        isRoom: Boolean(payload?.isRoom),
+        isSuperMaster: Boolean(payload?.isSuperMaster),
+      });
       this._recordRelayMessage(sessionId, {
         messageId,
         turnId,
@@ -697,8 +660,8 @@ export const relayMethods = {
         ...(requestedModel ? { requestedModel } : {}),
         modelConfirmed,
         ...(confirmedModel || requestedModel ? { model: confirmedModel || requestedModel } : {}),
+        ...(relayReasoningMeta ? { reasoningMeta: relayReasoningMeta } : {}),
       });
-      const doneTurnTelemetry = { ...turnTelemetry, persistMs: 0 };
       turnTrace.finish({
         status: 'completed',
         durationMs,
@@ -717,7 +680,7 @@ export const relayMethods = {
         length: completionText.length,
         durationMs,
         ...toolTrace,
-        turnTelemetry: doneTurnTelemetry,
+        turnTelemetry: sanitizeBroadcastTurnTelemetry(doneTurnTelemetry),
         ...enrichmentFields,
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
@@ -725,6 +688,7 @@ export const relayMethods = {
         ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
         ...(requestedModel ? { requestedModel } : {}),
         modelConfirmed,
+        ...(relayReasoningMeta ? { reasoningMeta: relayReasoningMeta } : {}),
         relayOnly: true,
       });
       void emitTurnTelemetryBeacon(this, { sessionId, turnId, storageMode: 'relay', modelRequested: requestedModel, modelObserved: confirmedModel, finishReason: 'completed', durationMs, turnTelemetry: doneTurnTelemetry, toolTrace });
@@ -784,7 +748,7 @@ export const relayMethods = {
       ...enrichmentFields,
       durationMs,
       ...toolTrace,
-      turnTelemetry: doneTurnTelemetry,
+      turnTelemetry: sanitizeBroadcastTurnTelemetry(doneTurnTelemetry),
       ...(this.adapterType === 'copilot-cli' && (directChat || isSuperMasterMainTurn) && !watchBatchReport && result?.copilotUsage
         ? { copilotUsage: result.copilotUsage } : {}),
       ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
