@@ -1791,7 +1791,7 @@ test('runner (ACP): reports effectiveModel from ACP session response or events.j
   assert.equal(extractAcpModel({ configOptions: [{ id: 'model', currentValue: 'claude-opus-4.6' }] }), 'claude-opus-4.6');
 
   // Case 1: ACP session/new returns models.currentModelId directly
-  const makeAcpSpawn = ({ sessionId, newResult = {}, promptResult = { stopReason: 'end_turn' } }) => () => {
+  const makeAcpSpawn = ({ sessionId, newResult = {}, loadResult = {}, loadUpdates = [], promptResult = { stopReason: 'end_turn' } }) => () => {
     const child = new EventEmitter();
     child.stdin = new PassThrough();
     child.stdout = new PassThrough();
@@ -1809,6 +1809,11 @@ test('runner (ACP): reports effectiveModel from ACP session response or events.j
           child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })}\n`);
         } else if (msg.method === 'session/new') {
           child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId, ...newResult } })}\n`);
+        } else if (msg.method === 'session/load') {
+          for (const update of loadUpdates) {
+            child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { update } })}\n`);
+          }
+          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId, ...loadResult } })}\n`);
         } else if (msg.method === 'session/prompt') {
           child.stdout.write(`${JSON.stringify({
             jsonrpc: '2.0',
@@ -1841,6 +1846,32 @@ test('runner (ACP): reports effectiveModel from ACP session response or events.j
   assert.equal(res1.effectiveModel, 'gpt-5.5');
   assert.equal(res1.configuredModel, 'gpt-5.5');
   assert.equal(res1.modelConfirmed, true);
+
+  // Resumed auto-model ACP session: replayed session/update during session/load must NOT pollute configuredModel.
+  const resumedRunner = createCopilotRunner({
+    engine: 'acp',
+    copilotBin: 'copilot',
+    sessionMapPath: '',
+    sessionStateRoot: path.join(os.tmpdir(), 'nonexistent-acp-replay-check'),
+    spawnImpl: makeAcpSpawn({
+      sessionId: 'acp-resumed-1',
+      loadUpdates: [
+        { sessionUpdate: 'agent_message_chunk', model: 'stale-replayed-model', content: { type: 'text', text: 'old turn' } },
+      ],
+      promptResult: { stopReason: 'end_turn' },
+    }),
+  });
+  const resResumed = await resumedRunner.runTurn({
+    sessionId: 'hub-acp-replay',
+    externalSessionId: 'acp-resumed-1',
+    prompt: 'follow up',
+    member: { memberId: 'owner', role: 'owner' },
+    workspaceDir: os.tmpdir(),
+    onDelta: () => {},
+    onTool: () => {},
+  });
+  assert.equal(resResumed.configuredModel, undefined);
+  assert.notEqual(resResumed.effectiveModel, 'stale-replayed-model');
 
   for (const stopReason of ['cancelled', 'aborted', 'error']) {
     const abortedRunner = createCopilotRunner({
