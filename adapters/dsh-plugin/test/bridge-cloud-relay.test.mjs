@@ -903,9 +903,46 @@ test('relayOnly bridge supports host-side in-memory turn queue (enqueue, edit, l
   }, { fromHub: true });
 
   assert.equal(bridge._queuedTurnCount(), 2);
-  let lastQueueEv = [...events].reverse().find((e) => e.type === 'session.queue.updated');
+  const queueEvs = events.filter((e) => e.type === 'session.queue.updated');
+  assert.ok(queueEvs.length >= 3);
+  assert.equal(typeof queueEvs[0].payload.queueEpoch, 'string');
+  assert.ok(queueEvs[0].payload.queueEpoch.length > 0);
+  // First POST -> resync omitted; duplicate clientItemId POST -> resync: true
+  assert.ok(!queueEvs[0].payload.resync);
+  assert.equal(queueEvs[1].payload.resync, true);
+  assert.equal(queueEvs[1].payload.queueVersion, queueEvs[0].payload.queueVersion);
+  let lastQueueEv = queueEvs.at(-1);
   assert.ok(lastQueueEv);
   assert.deepEqual(lastQueueEv.payload.queuedTurns.map((it) => it.id), ['q1', 'q2']);
+
+  // Explicit GET emits resync: true with the same queueEpoch.
+  events.length = 0;
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.queue.command',
+    sessionId: 'sess-rq-1',
+    hostId: 'relay-queue-host',
+    payload: { operation: 'GET', relayOnly: true },
+  }, { fromHub: true });
+  const getEv = events.find((e) => e.type === 'session.queue.updated');
+  assert.ok(getEv);
+  assert.equal(getEv.payload.resync, true);
+  assert.equal(getEv.payload.queueEpoch, queueEvs[0].payload.queueEpoch);
+
+  // A restarted bridge instance emits a distinct queueEpoch so clients never reject post-restart snapshots.
+  const restartedBridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test',
+    hostId: 'relay-queue-host',
+    hostToken: 'fixture-token',
+    adapterType: 'cloud-assistant',
+    workspaceMode: 'cloud',
+    relayOnly: true,
+    getToolchains: null,
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    runner: { async runTurn() { return { text: 'ok' }; } },
+  });
+  t.after(() => restartedBridge.stop());
+  assert.notEqual(restartedBridge._getRelayQueueEpoch(), bridge._getRelayQueueEpoch());
 
   // Acquire edit lock on q1, edit prompt, and reorder q2 ahead of q1.
   await bridge.handleEnvelope({
@@ -1157,4 +1194,70 @@ test('relayOnly bridge materializes inline image attachments locally with zero H
   assert.equal(queueEv.payload.queuedTurns[0].attachments[0].dataBase64, undefined);
   assert.equal(storageOrAttachmentCalls().length, 0);
 });
+
+test('relayOnly bridge publishes monotonic timestamp-seeded queueVersion that survives host restart and includes editLock', async (t) => {
+  let releaseTurn;
+  const turnGate = new Promise((resolve) => { releaseTurn = resolve; });
+  let markStarted;
+  const turnStarted = new Promise((resolve) => { markStarted = resolve; });
+
+  const makeBridge = () => new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test',
+    hostId: 'relay-restart-queue-host',
+    hostToken: 'fixture-token',
+    adapterType: 'cloud-assistant',
+    workspaceMode: 'cloud',
+    relayOnly: true,
+    getToolchains: null,
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    runner: {
+      async runTurn() {
+        markStarted();
+        await turnGate;
+        return { text: 'done' };
+      },
+    },
+  });
+
+  // Simulate a restarted host where in-memory _relayQueues starts fresh while browser already saw legacy version 5.
+  const bridge = makeBridge();
+  t.after(() => { releaseTurn(); bridge.stop(); });
+  const events = capturePublished(bridge);
+
+  const runPromise = bridge.handleEnvelope({
+    v: '1.0',
+    type: 'turn.start',
+    sessionId: 'sess-restart-q',
+    turnId: 't-active-1',
+    hostId: 'relay-restart-queue-host',
+    payload: { prompt: 'Long running turn', relayOnly: true },
+  }, { fromHub: true });
+  await turnStarted;
+
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.queue.command',
+    sessionId: 'sess-restart-q',
+    hostId: 'relay-restart-queue-host',
+    payload: { operation: 'POST', itemId: 'q-after-restart', turnId: 't-q-after', prompt: 'Queued after restart', relayOnly: true },
+  }, { fromHub: true });
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.queue.command',
+    sessionId: 'sess-restart-q',
+    hostId: 'relay-restart-queue-host',
+    payload: { operation: 'PATCH', itemId: 'q-after-restart', editLock: 'acquire', lockToken: 'tok-1', relayOnly: true },
+  }, { fromHub: true });
+
+  const snapshots = events.filter((e) => e.type === 'session.queue.updated').map((e) => e.payload);
+  assert.ok(snapshots.length >= 2);
+  assert.ok(snapshots[0].queueVersion > 1_000_000_000_000, 'queueVersion must be timestamp-seeded to exceed pre-restart browser revisions');
+  assert.ok(snapshots[1].queueVersion > snapshots[0].queueVersion, 'subsequent mutations must remain strictly monotonic');
+  assert.equal(snapshots[1].editLock?.lockToken, 'tok-1');
+  assert.equal(snapshots[1].queueEditLock?.lockToken, 'tok-1');
+
+  releaseTurn();
+  await runPromise;
+});
+
 

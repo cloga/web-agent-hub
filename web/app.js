@@ -915,10 +915,10 @@
     }
     if (state.activeSessionId && !state.sessions.some((session) => session.sessionId === state.activeSessionId)) {
       saveDraft(state.activeSessionId, els.promptInput.value);
+      state.pendingAttachments = attachmentDrafts.switchSession(state.activeSessionId, null);
       state.activeSessionId = null;
       state.messages = [];
       state.pendingReplyTo = null;
-      state.pendingAttachments = [];
       state.pendingApproval = null;
       state.pendingQuestion = null;
       applyActiveStreamSnapshot(null);
@@ -3592,9 +3592,13 @@
       state.sessions = state.sessions.filter((s) => s.sessionId !== sessionId);
       hubFavorites.onSessionDeleted(sessionId);
       state.queuedTurns = state.queuedTurns.filter((q) => q.sessionId !== sessionId);
+      relayOptimisticQueue.clearResync(sessionId);
       saveDraft(sessionId, '');
+      attachmentDrafts.invalidate(sessionId);
       if (state.activeSessionId === sessionId) {
         state.activeSessionId = null;
+        state.pendingAttachments = attachmentDrafts.get(null);
+        renderPendingAttachments();
         renderCopilotQuota();
         state.messages = [];
         state.streamingTurnId = null;
@@ -10729,8 +10733,16 @@
   let queueEditAcquiring = false;
   const queueDrafts = new Map();
   const serverQueue = QueueManager.createServerQueue({ api, onSnapshot: applyQueueSnapshot });
+  const relayOptimisticQueue = QueueManager.createRelayOptimisticQueue({
+    getQueuedTurns: () => state.queuedTurns,
+    setQueuedTurns: (next) => { state.queuedTurns = next; },
+    onChange: (sessionId) => { if (state.activeSessionId === sessionId) renderQueueBanner(); },
+    requestResync: (sessionId, resyncRequestId) => serverQueue.request(sessionId, 'GET', '', undefined, '', resyncRequestId ? { resyncRequestId } : null),
+  });
+  const attachmentDrafts = QueueManager.createAttachmentDraftStore();
 
   function applyQueueSnapshot(snapshot) {
+    if (typeof relayOptimisticQueue !== 'undefined') relayOptimisticQueue.reconcileSnapshot(snapshot);
     const runner = snapshot.activeRunner;
     if (Number.isSafeInteger(runner?.runnerEpoch)) {
       const index = state.sessions.findIndex((item) => item?.sessionId === snapshot.sessionId && item.isSuperMaster);
@@ -10759,8 +10771,10 @@
     state.queueLocks.set(snapshot.sessionId, snapshot.editLock);
     state.queuePausedMap.set(snapshot.sessionId, nextPaused);
     state.queueRecoveredMap.set(snapshot.sessionId, nextRecovered);
-    state.queuedTurns = state.queuedTurns.filter((item) => item.sessionId !== snapshot.sessionId)
-      .concat(snapshot.queuedTurns.map((item) => ({ ...item, sessionId: snapshot.sessionId })));
+    const mappedTurns = snapshot.queuedTurns.map((item) => ({ ...item, sessionId: snapshot.sessionId }));
+    const mergedTurns = typeof relayOptimisticQueue !== 'undefined'
+      ? relayOptimisticQueue.mergeSnapshotTurns(snapshot.sessionId, mappedTurns) : mappedTurns;
+    state.queuedTurns = state.queuedTurns.filter((item) => item.sessionId !== snapshot.sessionId).concat(mergedTurns);
     if (snapshot.sessionId !== state.activeSessionId) return;
     const handoff = snapshot.recoveryHandoff;
     const recoveryStarted = handoff?.turnId && !state.sessionStreams.has(snapshot.sessionId)
@@ -10793,19 +10807,6 @@
       ? snapshot.queueError : snapshot.queueError.message || '宿主机暂不可用，请稍后重试。'}`);
   }
 
-  function queueRecoveryFeedback(result, turnId, active) {
-    const receipt = result.recoveryResult;
-    if (!receipt) return turnId ? '这条消息的恢复状态已变更，请查看当前队列。' : '队列状态已更新。';
-    if (receipt.alreadyResolved) {
-      return `这条消息${receipt.resolvedAction === 'skipped' ? '已跳过' : '已续跑'}，无需再次操作。`;
-    }
-    if (receipt.resolvedAction === 'skipped') return '已跳过这条消息，后续队列可继续。';
-    if (result.queuedTurns.some((item) => item.recoverOfTurnId === receipt.turnId)) {
-      return active ? '续跑已加入队列，等待当前回合结束。' : '续跑已加入队列，等待宿主机接手。';
-    }
-    return '续跑请求已提交，留意消息区的新进展。';
-  }
-
   async function recoverSessionQueue(sessionId, action, turnId = '') {
     if (!sessionId) return;
     const session = state.sessions.find((item) => item.sessionId === sessionId);
@@ -10825,7 +10826,7 @@
       const result = await serverQueue.recover(sessionId, action, { turnId });
       if (state.activeSessionId === sessionId) {
         const active = state.sessionStreams.has(sessionId) || countLiveRoomStreams(sessionId) > 0;
-        showMsgActionToast(queueRecoveryFeedback(result, turnId, active), 4500);
+        showMsgActionToast(QueueManager.queueRecoveryFeedback(result, turnId, active), 4500);
         await loadMessages(sessionId, { isPoll: true });
       }
     } catch (err) {
@@ -10845,20 +10846,6 @@
         renderMessages();
       }
     }
-  }
-
-  const QUEUE_SYNC_RETRY_DELAYS_MS = [1500, 3000, 6000];
-  const queueSyncRetry = { sessionId: '', attempt: 0, timer: null, failed: false };
-
-  function clearQueueSyncRetry(sessionId = '') {
-    if (sessionId && queueSyncRetry.sessionId && queueSyncRetry.sessionId !== sessionId) return;
-    if (queueSyncRetry.timer) {
-      clearTimeout(queueSyncRetry.timer);
-      queueSyncRetry.timer = null;
-    }
-    queueSyncRetry.attempt = 0;
-    queueSyncRetry.failed = false;
-    if (!sessionId || queueSyncRetry.sessionId === sessionId) queueSyncRetry.sessionId = '';
   }
 
   function clearQueueSyncError() {
@@ -10915,46 +10902,17 @@
         (workspace.sessions || []).some((item) => item.sessionId === session.dshSessionId));
   }
 
-  async function refreshQueue(sessionId, { resetRetry = false } = {}) {
-    if (!sessionId) return;
-    if (resetRetry || queueSyncRetry.sessionId !== sessionId) {
-      if (queueSyncRetry.timer) {
-        clearTimeout(queueSyncRetry.timer);
-        queueSyncRetry.timer = null;
-      }
-      queueSyncRetry.sessionId = sessionId;
-      queueSyncRetry.attempt = 0;
-    }
-    try {
-      await queueRequest(sessionId);
-      clearQueueSyncRetry(sessionId);
-      if (state.activeSessionId === sessionId) clearQueueSyncError();
-    } catch (err) {
-      if (state.activeSessionId !== sessionId) {
-        clearQueueSyncRetry(sessionId);
-        return;
-      }
-      queueSyncRetry.sessionId = sessionId;
-      queueSyncRetry.failed = true;
-      const friendly = formatSyncNetworkError(err, '请稍后重试');
-      queueEditError(`同步队列失败：${friendly}`, { retrySessionId: sessionId });
-      const canRetry = isTransientNetworkError(err)
-        && queueSyncRetry.attempt < QUEUE_SYNC_RETRY_DELAYS_MS.length
-        && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-        && (typeof navigator === 'undefined' || navigator.onLine !== false);
-      if (canRetry) {
-        const delayMs = QUEUE_SYNC_RETRY_DELAYS_MS[queueSyncRetry.attempt];
-        queueSyncRetry.attempt += 1;
-        if (queueSyncRetry.timer) clearTimeout(queueSyncRetry.timer);
-        queueSyncRetry.timer = setTimeout(() => {
-          queueSyncRetry.timer = null;
-          if (state.activeSessionId === sessionId && queueSyncRetry.failed) {
-            refreshQueue(sessionId);
-          }
-        }, delayMs);
-      }
-    }
-  }
+  const queueSync = QueueManager.createQueueSyncController({
+    getActiveSessionId: () => state.activeSessionId,
+    requestQueue: (sessionId) => (relayOptimisticQueue.hasPending(sessionId)
+      ? relayOptimisticQueue.requestCorrelatedResync(sessionId) : queueRequest(sessionId)),
+    clearError: clearQueueSyncError,
+    showError: queueEditError,
+    formatNetworkError: formatSyncNetworkError,
+    isTransientError: isTransientNetworkError,
+  });
+  const queueSyncRetry = queueSync.state;
+  const refreshQueue = queueSync.refresh;
 
   async function beginQueueEdit(item) {
     if (queueEdit || queueEditAcquiring) return;
@@ -11112,15 +11070,18 @@
     const heading = document.createElement('span');
     heading.className = 'queue-heading';
     heading.textContent = `待发送队列 · ${list.length} 条`;
+    const hasUnconfirmed = list.some((item) => item._relayUnconfirmed);
     const preview = document.createElement('span');
     preview.className = 'queue-preview';
     preview.textContent = editing ? '编辑中已暂停自动发送'
       : queuePaused ? QueueManager.formatQueuePausedReason(queuePaused)
+      : hasUnconfirmed ? '同步状态未确认，请点击刷新确认'
       : remotelyEditing ? '其他窗口正在编辑，已暂停自动发送'
       : `#1 ${[summaries[0].text, summaries[0].quote?.text].filter(Boolean).join(' · ')}`;
     preview.title = preview.textContent;
     preview.setAttribute('role', 'status');
     header.append(heading, preview);
+    if (hasUnconfirmed) header.appendChild(button('刷新', '刷新队列状态', () => refreshQueue(state.activeSessionId, { resetRetry: true })));
     if (collapsed) {
       header.appendChild(steerButton(list[0], 0, '插队'));
     } else if (list.length >= 2) {
@@ -13698,10 +13659,8 @@
       state.loadMessagesSeq += 1;
       hideMentionPopover();
       clearPendingReplyTo();
-      if (state.pendingAttachments.some((a) => a && a.inline)) {
-        state.pendingAttachments = [];
-        renderPendingAttachments();
-      }
+      state.pendingAttachments = attachmentDrafts.switchSession(prevSessionId, sessionId);
+      renderPendingAttachments();
       state.messages = relayStore.hasMessages(sessionId) ? relayStore.getMessages(sessionId) : getProvisionalFinals(sessionId);
       state.messagePaging = { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false };
       state.deferredRenderMessages = false;
@@ -14125,15 +14084,18 @@
       && await followAutomaticCoordinatorPhase({ automatic: true, previousSessionId: sessionId, sessionId: data.session.nextSessionId })) {
       return;
     }
-    if (data.queueSnapshot) serverQueue.accept(data.queueSnapshot, sessionId);
-    if (data.session?.queuedTurns) serverQueue.accept({
-      sessionId, queuedTurns: data.session.queuedTurns, editLock: data.session.queueEditLock,
-      queueVersion: data.session.queueVersion, queueCollapsed: data.session.queueCollapsed,
-      queueError: data.session.queueError, queuePaused: data.session.queuePaused || null,
-      recoveredTurnIds: data.session.recoveredTurnIds || data.session.queueRecoveredTurns || [],
-      recoveryResolutions: data.session.recoveryResolutions || data.session.queueRecoveryResolutions,
-      recoveryHandoff: data.session.recoveryHandoff,
-    }, sessionId);
+    const isRelayMessagesSession = Boolean(preRelaySession || data.session?.relayOnly);
+    if (!isRelayMessagesSession) {
+      if (data.queueSnapshot) serverQueue.accept(data.queueSnapshot, sessionId);
+      if (data.session?.queuedTurns) serverQueue.accept({
+        sessionId, queuedTurns: data.session.queuedTurns, editLock: data.session.queueEditLock,
+        queueVersion: data.session.queueVersion, queueCollapsed: data.session.queueCollapsed,
+        queueError: data.session.queueError, queuePaused: data.session.queuePaused || null,
+        recoveredTurnIds: data.session.recoveredTurnIds || data.session.queueRecoveredTurns || [],
+        recoveryResolutions: data.session.recoveryResolutions || data.session.queueRecoveryResolutions,
+        recoveryHandoff: data.session.recoveryHandoff,
+      }, sessionId);
+    }
     if (
       requestSeq !== state.loadMessagesSeq
       || (state.activeSessionId && state.activeSessionId !== sessionId)
@@ -14510,17 +14472,20 @@
     };
   }
 
-  async function uploadFile(file, relativePath = file.webkitRelativePath || '') {
+  async function uploadFile(file, relativePath = file.webkitRelativePath || '', sessionId = state.activeSessionId, isActive = null) {
+    const assertActive = () => { if (typeof isActive === 'function' && !isActive()) throw new Error('UPLOAD_CANCELLED'); };
+    assertActive();
     const presign = await api('/api/attachments/presign', {
       method: 'POST',
       body: JSON.stringify({
-        ...(state.activeSessionId ? { sessionId: state.activeSessionId } : {}),
+        ...(sessionId ? { sessionId } : {}),
         filename: file.name,
         mime: file.type || '',
         size: file.size,
         relativePath,
       }),
     });
+    assertActive();
 
     if (presign && presign.mode === 'sas' && presign.uploadUrl) {
       const putRes = await fetch(presign.uploadUrl, {
@@ -14546,6 +14511,7 @@
     }
 
     const buf = await file.arrayBuffer();
+    assertActive();
     const bytes = new Uint8Array(buf);
     let binary = '';
     for (let i = 0; i < bytes.length; i += 0x8000) {
@@ -14555,7 +14521,7 @@
     return api('/api/attachments', {
       method: 'POST',
       body: JSON.stringify({
-        ...(state.activeSessionId ? { sessionId: state.activeSessionId } : {}),
+        ...(sessionId ? { sessionId } : {}),
         filename: file.name,
         mime: file.type || 'application/octet-stream',
         relativePath,
@@ -14572,36 +14538,46 @@
     if (!relayImageMode && ((caps && !caps.allowCloudUpload) || draftRelay)) { showMsgActionToast(window.CloudAgentUi.RELAY_ATTACH_TITLE); return; }
     if (relayImageMode && isFolder) { showMsgActionToast('Pure Relay 模式不支持文件夹上传，仅支持纯中继图片。'); return; }
     const filtered = isFolder ? rawFiles.filter((f) => f && f.size > 0 && !shouldSkipFolderFile(f)) : rawFiles.filter((f) => f && f.size > 0);
+    const uploadSessionId = state.activeSessionId || null;
+    const draftStore = typeof attachmentDrafts !== 'undefined' ? attachmentDrafts : null;
+    if (draftStore) state.pendingAttachments = draftStore.get(uploadSessionId);
+    const targetList = state.pendingAttachments;
     const maxSlots = relayImageMode ? relayImages.MAX_RELAY_INLINE_ATTACHMENTS : MAX_TURN_ATTACHMENTS;
-    const availableSlots = Math.max(0, maxSlots - state.pendingAttachments.length);
+    const availableSlots = Math.max(0, maxSlots - targetList.length);
     const batch = filtered.slice(0, availableSlots);
     const skippedCount = filtered.length - batch.length;
     const errors = [];
-    const usedLowerSet = new Set(state.pendingAttachments.map((att) => (
+    const usedLowerSet = new Set(targetList.map((att) => (
       String(att.relativePath || att.filename).replace(/\\/g, '/').toLowerCase()
     )));
     // Reserve the entire batch before awaiting uploads, including concurrent paste events.
     const staged = batch.map((originalFile) => {
       const { file, relativePath } = allocateUniqueAttachmentFile(originalFile, usedLowerSet);
-      const placeholder = { filename: file.name, relativePath, uploading: true };
-      state.pendingAttachments.push(placeholder);
-      return { file, relativePath, placeholder };
+      const placeholder = { filename: file.name, relativePath, uploading: true, ...(relayImageMode ? { inline: true } : {}) };
+      const handle = draftStore ? draftStore.beginUpload(uploadSessionId, placeholder) : null;
+      if (!handle) targetList.push(placeholder);
+      return { file, relativePath, placeholder, handle };
     });
     renderPendingAttachments();
 
-    for (const { file, relativePath, placeholder } of staged) {
+    for (const { file, relativePath, placeholder, handle } of staged) {
+      if (handle && !handle.isActive()) continue;
       try {
         const prepared = relayImageMode
-          ? await relayImages.prepareNextRelayAttachment(file, state.pendingAttachments)
-          : await uploadFile(file, relativePath);
-        const idx = state.pendingAttachments.indexOf(placeholder);
-        if (idx >= 0) state.pendingAttachments[idx] = prepared;
+          ? await relayImages.prepareNextRelayAttachment(file, targetList)
+          : await uploadFile(file, relativePath, uploadSessionId, handle ? () => handle.isActive() : null);
+        if (handle) { handle.finish(prepared); } else {
+          const idx = targetList.indexOf(placeholder);
+          if (idx >= 0) targetList[idx] = prepared;
+        }
       } catch (err) {
-        const idx = state.pendingAttachments.indexOf(placeholder);
-        if (idx >= 0) state.pendingAttachments.splice(idx, 1);
-        errors.push(`${relativePath || file.name}: ${err.message}`);
+        if (handle) { handle.fail(); } else {
+          const idx = targetList.indexOf(placeholder);
+          if (idx >= 0) targetList.splice(idx, 1);
+        }
+        if (err?.message !== 'UPLOAD_CANCELLED') errors.push(`${relativePath || file.name}: ${err.message}`);
       }
-      renderPendingAttachments();
+      if ((state.activeSessionId || null) === uploadSessionId) renderPendingAttachments();
     }
 
     if (skippedCount > 0) {
@@ -15165,6 +15141,10 @@
     state.authMethod = null;
     state.sessions = [];
     composerReasoningOverrides.clear();
+    relayOptimisticQueue.clearAll();
+    attachmentDrafts.clearAll();
+    state.pendingAttachments = attachmentDrafts.get(null);
+    renderPendingAttachments();
     state.activeSessionId = null;
     closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
     renderCopilotQuota();
@@ -16031,7 +16011,7 @@
       }
       if (isTargetActive) {
         if (!els.promptInput.value.trim()) { els.promptInput.value = prompt; autoResizePrompt(); }
-        if (attachments.length > 0 && state.pendingAttachments.length === 0) { state.pendingAttachments = attachments; renderPendingAttachments(); }
+        if (attachments.length > 0 && state.pendingAttachments.length === 0) { state.pendingAttachments = typeof attachmentDrafts !== 'undefined' ? attachmentDrafts.restore(state.activeSessionId, attachments) : attachments; renderPendingAttachments(); }
         if (replyTo && replyTo.messageId && !state.pendingReplyTo) { state.pendingReplyTo = replyTo; renderReplyQuoteBanner(); }
         if (!wasRelayTurn) saveDraft(state.activeSessionId, els.promptInput.value);
         renderMessages();
@@ -16060,7 +16040,8 @@
     if (!prompt && state.pendingAttachments.length === 0) return null;
     const attachments = state.pendingAttachments.slice();
     const replyTo = state.pendingReplyTo ? { ...state.pendingReplyTo } : null;
-    state.pendingAttachments = [];
+    if (typeof attachmentDrafts !== 'undefined') { attachmentDrafts.removeSent(state.activeSessionId, attachments); state.pendingAttachments = attachmentDrafts.get(state.activeSessionId); }
+    else state.pendingAttachments = [];
     state.pendingReplyTo = null;
     els.promptInput.value = '';
     autoResizePrompt();
@@ -16099,25 +16080,45 @@
     queueingComposerDraft = true;
     try {
       const queueExecMode = state.executionMode || state.defaultExecutionMode || 'autopilot';
+      const queueModel = composerModelOverride(activeSession) || null;
+      const queueReplyTo = replyTo ? {
+        messageId: replyTo.messageId, role: replyTo.role, senderName: replyTo.senderName, excerpt: replyTo.snippet,
+      } : null;
+      let sentClientItemId = '';
       const data = await serverQueue.append(sessionId, {
         prompt: raw.trim(), attachments,
-        replyTo: replyTo ? {
-          messageId: replyTo.messageId, role: replyTo.role, senderName: replyTo.senderName, excerpt: replyTo.snippet,
-        } : null,
+        replyTo: queueReplyTo,
         pageContext: snapshotPageContext(),
         ...(state.selectedSubMode ? { subMode: state.selectedSubMode } : {}),
-        model: composerModelOverride(activeSession) || null,
+        model: queueModel,
         executionMode: queueExecMode,
         ...(typeof fleetSection !== 'undefined' ? fleetSection.payloadFor(activeSession, queueExecMode, raw.trim()) : {}),
         ...(allowLocalEditOnce ? { allowLocalEditOnce: true } : {}),
         ...(turnReasoningOverride?.effort ? { reasoningEffort: turnReasoningOverride.effort } : {}),
+      }, (payload) => {
+        sentClientItemId = payload.clientItemId || '';
+        return serverQueue.request(sessionId, 'POST', '', payload);
       });
+      if (data?.relayOnly && data?.queued && typeof relayOptimisticQueue !== 'undefined') {
+        relayOptimisticQueue.applyEnqueue(sessionId, data, {
+          clientItemId: sentClientItemId,
+          prompt: raw.trim(),
+          attachments,
+          subMode: state.selectedSubMode || '',
+          model: queueModel,
+          executionMode: queueExecMode,
+          replyTo: queueReplyTo,
+        });
+      }
       globalThis.hubTelemetry?.record('turn.queued', { sessionId, hostId: state.selectedHostId, model: state.selectedModel, queueLength: state.queuedTurns.length + 1 });
       if (turnReasoningOverride?.effort) clearComposerReasoningOverride(sessionId, turnReasoningOverride);
       if (state.activeSessionId === sessionId && els.promptInput.value === raw
         && state.pendingReplyTo === replyTo && state.pendingAttachments.length === attachments.length
         && attachments.every((item, index) => state.pendingAttachments[index] === item)) {
         consumeComposerDraft();
+      } else if (typeof attachmentDrafts !== 'undefined') {
+        attachmentDrafts.removeSent(sessionId, attachments);
+        if (state.activeSessionId === sessionId) renderPendingAttachments();
       }
       if (data.phaseChange) {
         serverQueue.accept(data, data.phaseChange.sessionId);

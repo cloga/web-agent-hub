@@ -1021,3 +1021,430 @@ test('real connectRealtime re-syncs session via loadMessages when joinGroup ACK 
   assert.equal(loadCalls[0].opts?.isPoll, true);
 });
 
+test('createServerQueue accepts queueEpoch restarts and resync equal-version snapshots while rejecting stale same-epoch versions', async () => {
+  const snapshots = [];
+  const resyncUrls = [];
+  const queue = controller(async (url) => {
+    resyncUrls.push(url);
+    return { sessionId: 's_ep', queuedTurns: [], queueVersion: 0, relayOnly: true };
+  }, (snap) => snapshots.push(snap));
+
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('one')], queueVersion: 500, queueEpoch: 'ep-1', relayOnly: true }, 's_ep'), true);
+  // Same epoch, equal version without resync -> rejected
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [], queueVersion: 500, queueEpoch: 'ep-1', relayOnly: true }, 's_ep'), false);
+  // Same epoch, lower version even with resync -> rejected
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [], queueVersion: 499, queueEpoch: 'ep-1', resync: true, relayOnly: true }, 's_ep'), false);
+  // Same epoch, equal version WITH resync: true -> accepted (clears optimistic ghost after duplicate/full-queue rejection)
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('one')], queueVersion: 500, queueEpoch: 'ep-1', resync: true, relayOnly: true }, 's_ep'), true);
+  // Start a correlated resync bound to ep-1 before ep-2 is adopted
+  await queue.request('s_ep', 'GET', '', undefined, '', { resyncRequestId: 'hs-old-ep1' });
+  // New host queueEpoch with lower queueVersion (restart / clock rollback) -> accepted
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('after-restart')], queueVersion: 1, queueEpoch: 'ep-2', relayOnly: true }, 's_ep'), true);
+  assert.equal(snapshots.at(-1).queuedTurns[0].prompt, 'after-restart');
+  // Delayed correlated handshake response from old epoch ep-1 -> rejected and must NOT retire ep-2
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('stale-old-host')], queueVersion: 9999, queueEpoch: 'ep-1', resync: true, resyncRequestId: 'hs-old-ep1', relayOnly: true }, 's_ep'), false);
+  assert.equal(snapshots.at(-1).queuedTurns[0].prompt, 'after-restart');
+  // Subsequent update from ep-2 is still accepted (ep-2 was not retired)
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('ep2-next')], queueVersion: 2, queueEpoch: 'ep-2', relayOnly: true }, 's_ep'), true);
+  assert.equal(snapshots.at(-1).queuedTurns[0].prompt, 'ep2-next');
+  // Delayed correlated handshake response from an unseen epoch while bound to a stale epoch -> rejected & triggers revalidation handshake
+  await queue.request('s_ep', 'GET', '', undefined, '', { resyncRequestId: 'hs-stale-ep2' });
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('ep3')], queueVersion: 1, queueEpoch: 'ep-3', relayOnly: true }, 's_ep'), true);
+  const beforeReval = resyncUrls.length;
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('unseen-other')], queueVersion: 1, queueEpoch: 'ep-other', resync: true, resyncRequestId: 'hs-stale-ep2', relayOnly: true }, 's_ep'), false);
+  assert.equal(snapshots.at(-1).queuedTurns[0].prompt, 'ep3');
+  assert.equal(resyncUrls.length, beforeReval + 1);
+});
+
+test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate/full-queue resyncs, and already-seen clientItemIds', async () => {
+  const timers = new Map();
+  let nextTimerId = 1;
+  let clock = 1000;
+  let reqSeq = 0;
+  let serverUuidSeq = 0;
+  let rendered = 0;
+  const uncertainCalls = [];
+  const requests = [];
+  const state = { activeSessionId: 's_relay', queuedTurns: [] };
+  const serverQueue = QueueManager.createServerQueue({
+    uuid: () => `srv-${++serverUuidSeq}`,
+    api: async (route, opts) => {
+      requests.push({ route, method: opts.method });
+      return { sessionId: 's_relay', queuedTurns: [], queueVersion: -1, relayOnly: true };
+    },
+    onSnapshot(snap) {
+      relayOpt.reconcileSnapshot(snap);
+      const mapped = snap.queuedTurns.map((item) => ({ ...item, sessionId: snap.sessionId }));
+      state.queuedTurns = state.queuedTurns
+        .filter((item) => item.sessionId !== snap.sessionId)
+        .concat(relayOpt.mergeSnapshotTurns(snap.sessionId, mapped));
+      rendered += 1;
+    },
+  });
+  const relayOpt = QueueManager.createRelayOptimisticQueue({
+    getQueuedTurns: () => state.queuedTurns,
+    setQueuedTurns: (next) => { state.queuedTurns = next; },
+    onChange() { rendered += 1; },
+    onSyncUncertain(sid, items) { uncertainCalls.push({ sid, ids: items.map((i) => i.id) }); },
+    requestResync: (sid, resyncRequestId) => serverQueue.request(sid, 'GET', '', undefined, '', resyncRequestId ? { resyncRequestId } : null),
+    now: () => clock,
+    uuid: () => `req-${++reqSeq}`,
+    delayMs: 2500,
+    maxPendingMs: 6000,
+    setTimer(fn, ms) {
+      const id = nextTimerId++;
+      timers.set(id, { id, fn: () => { timers.delete(id); fn(); }, ms });
+      return id;
+    },
+    clearTimer(id) { timers.delete(id); },
+  });
+
+  // 1. Unrelated snapshot arrives while POST is in flight (different item) -> optimistic enqueue still renders and arms fallback GET
+  serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_prev', clientItemId: 'cid-prev', prompt: 'Earlier' }],
+    queueVersion: 100,
+    queueEpoch: '1798107000000_new',
+    relayOnly: true,
+  }, 's_relay');
+  const inserted = relayOpt.applyEnqueue(
+    's_relay',
+    { queued: true, relayOnly: true, itemId: 'q_opt_1' },
+    { clientItemId: 'cid-1', prompt: 'Follow-up question', attachments: [{ filename: 'shot.png' }] },
+  );
+  assert.equal(inserted, true);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev', 'q_opt_1']);
+  assert.equal(state.queuedTurns[1]._relayOptimistic, true);
+  assert.equal(state.queuedTurns[1].attachmentCount, 1);
+  assert.equal(timers.size, 1);
+  const initialTimerId = [...timers.keys()][0];
+
+  // 2. Unrelated snapshot / resync must preserve pending optimistic item AND must NOT restart running timer
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_prev', clientItemId: 'cid-prev', prompt: 'Earlier' }],
+    queueVersion: 100,
+    queueEpoch: '1798107000000_new',
+    resync: true,
+    relayOnly: true,
+  }, 's_relay'), true);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev', 'q_opt_1'], 'unacknowledged optimistic item must survive unrelated snapshot');
+  assert.equal([...timers.keys()][0], initialTimerId, 'unrelated snapshot must not reset fallback timer');
+
+  // 3. Fallback GET fires with correlated resyncRequestId -> delayed unrelated resync MUST NOT cancel it; matching resyncRequestId DOES
+  clock += 2500;
+  [...timers.values()][0].fn();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].route, '/api/sessions/s_relay/queue?resyncRequestId=req-1');
+  assert.equal(requests[0].method, 'GET');
+
+  // Delayed earlier GET resync (different / missing resyncRequestId) arrives after fallback dispatch -> must NOT clear optimistic item
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_prev', clientItemId: 'cid-prev', prompt: 'Earlier' }],
+    queueVersion: 100,
+    queueEpoch: '1798107000000_new',
+    resync: true,
+    resyncRequestId: 'earlier-unrelated-req',
+    relayOnly: true,
+  }, 's_relay'), true);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev', 'q_opt_1']);
+  assert.equal(timers.size, 1);
+
+  // Matching resyncRequestId arrives -> clears optimistic item and cancels timer
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_prev', clientItemId: 'cid-prev', prompt: 'Earlier' }],
+    queueVersion: 100,
+    queueEpoch: '1798107000000_new',
+    resync: true,
+    resyncRequestId: 'req-1',
+    relayOnly: true,
+  }, 's_relay'), true);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev']);
+  assert.equal(timers.size, 0);
+
+  // 3b. Bounded deadline: if host never responds with matching resync, retain explicit unconfirmed state and stop timer;
+  // then a manual correlated resync with an empty queue clears it cleanly (no permanent ghost)
+  assert.equal(relayOpt.applyEnqueue(
+    's_relay',
+    { queued: true, relayOnly: true, itemId: 'q_expire' },
+    { clientItemId: 'cid-expire', prompt: 'Still maybe queued' },
+  ), true);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev', 'q_expire']);
+  clock += 6001;
+  [...timers.values()][0].fn();
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev', 'q_expire'], 'unconfirmed item must remain visible rather than silently disappearing');
+  assert.equal(state.queuedTurns[1]._relayUnconfirmed, true);
+  assert.equal(relayOpt.hasPending('s_relay'), true);
+  assert.deepEqual(uncertainCalls, [{ sid: 's_relay', ids: ['q_expire'] }]);
+  assert.equal(timers.size, 0);
+  // Manual correlated resync clears the unconfirmed item even when the host queue is empty
+  await relayOpt.requestCorrelatedResync('s_relay');
+  const manualResyncMatch = /resyncRequestId=([^&]+)/.exec(requests[requests.length - 1].route);
+  assert.ok(manualResyncMatch);
+  // A stale same-epoch correlated resync (older queueVersion 99 < 100) must be rejected and cannot roll back
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_stale_drained', prompt: 'Already drained' }],
+    queueVersion: 99,
+    queueEpoch: '1798107000000_new',
+    resync: true,
+    resyncRequestId: manualResyncMatch[1],
+    relayOnly: true,
+  }, 's_relay'), false);
+  // Re-issue manual resync and receive current-version empty snapshot -> clears unconfirmed item cleanly
+  await relayOpt.requestCorrelatedResync('s_relay');
+  const manualResyncMatch2 = /resyncRequestId=([^&]+)/.exec(requests[requests.length - 1].route);
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_prev', clientItemId: 'cid-prev', prompt: 'Earlier' }],
+    queueVersion: 100,
+    queueEpoch: '1798107000000_new',
+    resync: true,
+    resyncRequestId: manualResyncMatch2[1],
+    relayOnly: true,
+  }, 's_relay'), true);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev']);
+  assert.equal(relayOpt.hasPending('s_relay'), false);
+
+  // 3c. Unsolicited lower epoch is rejected without retiring current epoch, AND triggers a correlated handshake
+  // so a genuine host restart after clock rollback can still establish its epoch authoritatively
+  const reqCountBeforeConflict = requests.length;
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_old_host', prompt: 'Stale or rolled-back' }],
+    queueVersion: 999,
+    queueEpoch: '1798106000000_rollback',
+    relayOnly: true,
+  }, 's_relay'), false);
+  assert.equal(requests.length, reqCountBeforeConflict + 1);
+  const handshakeMatch = /resyncRequestId=([^&]+)/.exec(requests[requests.length - 1].route);
+  assert.ok(handshakeMatch, 'epoch conflict must dispatch correlated GET handshake');
+  // Current host still accepted before handshake completes
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_current', prompt: 'Current host alive' }],
+    queueVersion: 102,
+    queueEpoch: '1798107000000_new',
+    relayOnly: true,
+  }, 's_relay'), true);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_current']);
+  // If live host genuinely restarted after clock rollback, its correlated handshake reply switches epoch authoritatively
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_after_rollback', prompt: 'Restarted host' }],
+    queueVersion: 1,
+    queueEpoch: '1798106000000_rollback',
+    resync: true,
+    resyncRequestId: handshakeMatch[1],
+    relayOnly: true,
+  }, 's_relay'), true);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_after_rollback']);
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_after_rollback_2', prompt: 'Next update' }],
+    queueVersion: 2,
+    queueEpoch: '1798106000000_rollback',
+    relayOnly: true,
+  }, 's_relay'), true);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_after_rollback_2']);
+
+  // 4. If host already enqueued AND drained cid-2 before HTTP 202 returned -> skip optimistic insertion (no ghost)
+  serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_2', clientItemId: 'cid-2', prompt: 'Fast host' }],
+    queueVersion: 3,
+    queueEpoch: '1798106000000_rollback',
+    relayOnly: true,
+  }, 's_relay');
+  serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [],
+    queueVersion: 4,
+    queueEpoch: '1798106000000_rollback',
+    acknowledgedClientItemId: 'cid-2',
+    relayOnly: true,
+  }, 's_relay');
+  const dupInserted = relayOpt.applyEnqueue(
+    's_relay',
+    { queued: true, relayOnly: true, itemId: 'q_2' },
+    { clientItemId: 'cid-2', prompt: 'Fast host' },
+  );
+  assert.equal(dupInserted, false);
+  assert.equal(state.queuedTurns.length, 0);
+});
+
+test('createAttachmentDraftStore isolates sessions, preserves in-flight uploads across A->B->A, guards delete/logout, and removes sent items', () => {
+  const store = QueueManager.createAttachmentDraftStore();
+
+  // Session A: start normal upload + start in-flight inline relay image upload
+  const listA = store.get('s_a');
+  const ph1 = { filename: 'a.png', uploading: true };
+  const handle1 = store.beginUpload('s_a', ph1);
+  const phInline = { filename: 'inline.png', uploading: true, inline: true };
+  const handleInline = store.beginUpload('s_a', phInline);
+
+  // Switch A -> B: B gets empty list, inline placeholder stripped & handle invalidated
+  const listB = store.switchSession('s_a', 's_b');
+  assert.equal(listB.length, 0);
+  assert.equal(handleInline.isActive(), false);
+  listB.push({ attachmentId: 'att-b', filename: 'b.png' });
+
+  // Switch B -> A while uploads are in flight -> normal upload stays live, late inline finish is rejected
+  const listAAgain = store.switchSession('s_b', 's_a');
+  assert.equal(listAAgain, listA);
+  assert.equal(listAAgain.length, 1);
+  assert.equal(listAAgain[0], ph1);
+  assert.equal(handleInline.finish({ inline: true, filename: 'inline.png', dataBase64: 'AAAA' }), false);
+  assert.equal(listAAgain.length, 1);
+
+  // Upload finishes after returning to A -> updates live array in place
+  const uploadedA = { attachmentId: 'att-a', filename: 'a.png', url: '/api/attachments/a' };
+  assert.equal(handle1.isActive(), true);
+  assert.equal(handle1.finish(uploadedA), true);
+  assert.deepEqual(listAAgain.map((a) => a.attachmentId), ['att-a']);
+
+  // Off-session removeSent removes only sent item while preserving newly added attachment
+  const extraA = { attachmentId: 'att-a2', filename: 'a2.png' };
+  listAAgain.push(extraA);
+  store.removeSent('s_a', [uploadedA]);
+  assert.deepEqual(store.get('s_a').map((a) => a.attachmentId), ['att-a2']);
+
+  // Failed-send restore populates the canonical session array (never a detached array)
+  store.removeSent('s_a', [extraA]);
+  const restored = store.restore('s_a', [extraA]);
+  assert.equal(restored, store.get('s_a'));
+  assert.deepEqual(restored.map((a) => a.attachmentId), ['att-a2']);
+
+  // Deleting session invalidates in-flight upload so late completion cannot resurrect draft
+  const phDel = { filename: 'late.png', uploading: true };
+  const handleDel = store.beginUpload('s_a', phDel);
+  store.invalidate('s_a');
+  assert.equal(handleDel.isActive(), false);
+  assert.equal(handleDel.finish({ attachmentId: 'att-late' }), false);
+  assert.equal(store.get('s_a').length, 0);
+
+  // Logout (clearAll) invalidates all in-flight uploads and stops sequential batch via isActive()
+  const phLogout = { filename: 'logout.png', uploading: true };
+  const handleLogout = store.beginUpload('s_b', phLogout);
+  store.clearAll();
+  assert.equal(handleLogout.isActive(), false);
+  assert.equal(handleLogout.finish({ attachmentId: 'att-logout' }), false);
+  assert.equal(store.get('s_b').length, 0);
+});
+
+test('real uploadFile binds originating sessionId even when activeSessionId changes before fallback POST', async () => {
+  const apiCalls = [];
+  const state = { activeSessionId: 's_origin' };
+  let resolvePresign;
+  const context = actualFunctions(['uploadFile'], {
+    state,
+    btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
+    api: (route, opts) => {
+      const body = JSON.parse(opts.body);
+      apiCalls.push({ route, sessionId: body.sessionId });
+      if (route === '/api/attachments/presign') {
+        return new Promise((resolve) => { resolvePresign = resolve; });
+      }
+      return Promise.resolve({ attachmentId: 'att-fallback', filename: body.filename });
+    },
+  });
+
+  const fakeFile = {
+    name: 'pic.png',
+    type: 'image/png',
+    size: 4,
+    webkitRelativePath: '',
+    arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+  };
+  const uploadPromise = context.uploadFile(fakeFile, '', 's_origin');
+  // User switches to s_other while presign is in flight
+  state.activeSessionId = 's_other';
+  resolvePresign({ mode: 'inline' });
+  await uploadPromise;
+
+  assert.deepEqual(apiCalls, [
+    { route: '/api/attachments/presign', sessionId: 's_origin' },
+    { route: '/api/attachments', sessionId: 's_origin' },
+  ]);
+
+  // Logout/invalidation during presign must abort before issuing fallback POST /api/attachments
+  apiCalls.length = 0;
+  let active = true;
+  const cancelledPromise = context.uploadFile(fakeFile, '', 's_origin', () => active);
+  active = false;
+  resolvePresign({ mode: 'inline' });
+  await assert.rejects(cancelledPromise, /UPLOAD_CANCELLED/);
+  assert.deepEqual(apiCalls, [
+    { route: '/api/attachments/presign', sessionId: 's_origin' },
+  ]);
+});
+
+test('real loadMessages skips cloud queuedTurns overwrite for Pure Relay sessions', async () => {
+  const accepted = [];
+  const state = {
+    activeSessionId: 's_relay_poll',
+    loadMessagesSeq: 0,
+    messages: [],
+    messagePaging: { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false },
+    sessions: [{ sessionId: 's_relay_poll', title: 'Relay', hostId: 'h_relay', kind: 'single', relayOnly: true }],
+    sessionStreams: new Map(),
+    syncingSessionState: false,
+    loadingSession: false,
+    streamingTurnId: null,
+    pendingReplyPollUntil: 0,
+    wsConnected: true,
+    wsReconnectTimer: null,
+    wsQuotaDegraded: false,
+    member: { role: 'member' },
+    selectedHostId: 'h_relay',
+    selectedModel: '',
+  };
+  const context = actualFunctions(['loadMessages', 'isProjectLead'], {
+    state,
+    els: { chatTitle: { textContent: '' } },
+    branding: { renderActiveRole() {} },
+    async refreshQueue() {},
+    computeMessagesRenderSignature: (msgs) => JSON.stringify(msgs.map((m) => m.messageId)),
+    api: async () => ({
+      messages: [],
+      session: { sessionId: 's_relay_poll', title: 'Relay', hostId: 'h_relay', kind: 'single', relayOnly: true, queuedTurns: [], queueVersion: 0 },
+      queueSnapshot: { sessionId: 's_relay_poll', queuedTurns: [], queueVersion: 0 },
+    }),
+    serverQueue: { accept(snap) { accepted.push(snap); } },
+    mergeMessages: (_prev, incoming) => incoming,
+    mergeVisibleMessages: (incoming) => incoming,
+    mergePagedMessages: (_existing, incoming) => incoming,
+    forgetProvisionalFinals() {},
+    boundMessageWindow() {},
+    isRoomSession: () => false,
+    rememberSuperMasterTransition() {},
+    getGithubAuth: () => ({ restoreSession() {} }),
+    markSessionRead() {},
+    renderBackToSourceButton() {},
+    syncPeerControls() {},
+    renderSessions() {},
+    renderRoomBatchBanner() {},
+    renderHosts() {},
+    renderCopilotQuota() {},
+    syncComposerActionButtons() {},
+    setSessionLoading() {},
+    startFallbackPolling() {},
+    pruneCompletedRoomStreams: () => false,
+    refreshLegacyQueueQuotes() {},
+    renderStreamingControls() {},
+    ensureActiveTurnReconcile() {},
+    upsertSessionStream() {},
+    clearSessionStream() {},
+    isRoomSessionBusyOnServer: () => false,
+    isTurnTerminalMessage: () => false,
+    setSessionSyncing() {},
+    renderMessages() {},
+  });
+
+  await context.loadMessages('s_relay_poll', { isPoll: true });
+  assert.equal(accepted.length, 0, 'cloud empty queuedTurns must not clobber Pure Relay queue state');
+});
+
+

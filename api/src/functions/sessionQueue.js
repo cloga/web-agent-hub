@@ -1403,7 +1403,8 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
     if (method !== 'GET' && session.sessionRole === VERIFIER_ROLE) return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
     if (await require('../lib/cloudAgentSanitizers').isRelayOnlyTarget(store, session)) {
       const body = method === 'GET' ? null : (suppliedBody || await readBody(request, method === 'DELETE' || method === 'STEER'));
-      return handleRelayOnlyQueueCommand({ store, session, sessionId, member, method, itemId: sanitizeId(request.params?.itemId), body, nodeMap });
+      const resyncRequestId = typeof request.query?.get === 'function' ? String(request.query.get('resyncRequestId') || '').trim().slice(0, 128) : '';
+      return handleRelayOnlyQueueCommand({ store, session, sessionId, member, method, itemId: sanitizeId(request.params?.itemId), body, nodeMap, resyncRequestId });
     }
     let phase;
     const postBody = method === 'POST' ? suppliedBody || await readBody(request) : null;

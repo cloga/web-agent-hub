@@ -41,6 +41,7 @@ async function handleRelayOnlyQueueCommand({
   body = null,
   targetHostRecord = null,
   nodeMap = null,
+  resyncRequestId = '',
 }) {
   if (session.kind === 'room' || session.isSuperMaster) {
     return {
@@ -57,11 +58,12 @@ async function handleRelayOnlyQueueCommand({
   const sGroup = sessionGroup(sessionId);
 
   if (method === 'GET' || method === 'RECOVER') {
+    const cleanResyncId = typeof resyncRequestId === 'string' ? resyncRequestId.trim().slice(0, 128) : '';
     await sendToUser({
       userId: hostGroup(session.hostId),
       message: buildEnvelope(
         EVENT_TYPES.SESSION_QUEUE_COMMAND,
-        { operation: 'GET', relayOnly: true, sessionGroup: sGroup },
+        { operation: 'GET', relayOnly: true, sessionGroup: sGroup, ...(cleanResyncId ? { resyncRequestId: cleanResyncId } : {}) },
         { sessionId, hostId: session.hostId, sessionGroup: sGroup },
       ),
     }).catch(() => {});
