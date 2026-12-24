@@ -89,6 +89,10 @@ export function createTaskCompleteSettleGuard({
       cancel();
       return;
     }
+    if (evType === 'subagent.completed' || evType === 'subagent.failed') {
+      if (terminalSeen && pendingSettleDelayMs !== null) arm(pendingSettleDelayMs);
+      return;
+    }
     if (evType === 'session.background_tasks_changed') {
       const hasZeroActive = evData.activeCount === 0
         || (Array.isArray(evData.tasks) && evData.tasks.length === 0);
@@ -120,7 +124,7 @@ export function createTaskCompleteSettleGuard({
     if (evType === 'session.idle' && evData.aborted !== true && evData.mode !== 'autopilot') {
       backgroundTaskActive = false;
     }
-    if (isSteerPending()) return;
+    if (awaitingSteerDelivery > 0) return;
     if (evType === 'session.task_complete') {
       const outcome = String(evData.outcome || '').trim().toLowerCase();
       if (outcome === 'continue' || (evData.success === false && outcome !== 'blocked')) {
@@ -152,11 +156,13 @@ export function createTaskCompleteSettleGuard({
 
   const markSteerDispatched = () => {
     inFlightSteers = Math.max(0, inFlightSteers - 1);
+    if (terminalSeen && pendingSettleDelayMs !== null) arm(pendingSettleDelayMs);
   };
 
   const abortSteer = () => {
     inFlightSteers = Math.max(0, inFlightSteers - 1);
     awaitingSteerDelivery = Math.max(0, awaitingSteerDelivery - 1);
+    if (terminalSeen && pendingSettleDelayMs !== null) arm(pendingSettleDelayMs);
   };
 
   const dispose = () => {
@@ -215,6 +221,7 @@ export function createFleetLifecycleTracker() {
       const subKey = String(evData.toolCallId || evData.agentId || ev.agentId || ev.agent_id || '').trim();
       if (subKey && pendingSubagents.has(subKey)) pendingSubagents.delete(subKey);
       else if (anonPendingSubagents > 0) anonPendingSubagents -= 1;
+      if (sawAutopilotStopped && !sawBackgroundTasksChanged && pendingCount() === 0) markTerminal();
       return;
     }
     if (evType === 'session.background_tasks_changed') {

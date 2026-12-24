@@ -1537,6 +1537,43 @@ test('task_complete settle guard respects fleet needsDrain, cancels synchronousl
   gOverlap.observe({ type: 'assistant.turn_end', data: {} });
   t.mock.timers.tick(100);
   assert.equal(gOverlap.isSettled(), true, 'after steer 2 is delivered and completes, guard settles cleanly');
+  // Ordering: steer user.message + completion arrive BEFORE steer RPC resolves -> must settle once RPC resolves.
+  const gFastSteer = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gFastSteer.dispose());
+  gFastSteer.beginSteer();
+  gFastSteer.observe({ type: 'user.message', data: { content: 'fast-steer' } });
+  gFastSteer.observe({ type: 'session.task_complete', data: { summary: 'done before rpc returns' } });
+  gFastSteer.observe({ type: 'assistant.turn_end', data: {} });
+  t.mock.timers.tick(500);
+  assert.equal(gFastSteer.isSettled(), false, 'must wait for in-flight steer RPC to finish');
+  gFastSteer.markSteerDispatched();
+  t.mock.timers.tick(100);
+  assert.equal(gFastSteer.isSettled(), true, 'must re-arm and settle once steer RPC finishes');
+
+  // Ordering: zero-active background_tasks_changed arrives after autopilot_stopped, then final subagent completes -> both trackers reconcile.
+  const flSub = createFleetLifecycleTracker();
+  const gSub = createTaskCompleteSettleGuard({ graceMs: 100, canSettle: () => !flSub.needsDrain() });
+  t.after(() => gSub.dispose());
+  for (const ev of [
+    { type: 'subagent.started', data: { toolCallId: 'sub-1' } },
+    { type: 'session.background_tasks_changed', data: {} },
+    { type: 'session.task_complete', data: { summary: 'waiting subagent' } },
+    { type: 'assistant.turn_end', data: {} },
+    { type: 'session.autopilot_stopped', data: { reason: 'task_complete' } },
+    { type: 'session.background_tasks_changed', data: { activeCount: 0 } },
+  ]) {
+    flSub.observe(ev);
+    gSub.observe(ev);
+  }
+  assert.equal(flSub.needsDrain(), true, 'subagent still pending');
+  t.mock.timers.tick(500);
+  assert.equal(gSub.isSettled(), false);
+  const subDone = { type: 'subagent.completed', data: { toolCallId: 'sub-1' } };
+  flSub.observe(subDone);
+  gSub.observe(subDone);
+  assert.equal(flSub.needsDrain(), false, 'final subagent completion must clear needsDrain()');
+  t.mock.timers.tick(100);
+  assert.equal(gSub.isSettled(), true, 'final subagent completion must re-arm and settle guard');
   t.mock.timers.reset();
 
   // 2. Integration: background_tasks_changed + autopilot_stopped, delayed runner.steer() RPC with stale terminal event during RPC, and approval/question callbacks all prevent premature settle.
