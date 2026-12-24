@@ -4,14 +4,23 @@ import vm from 'node:vm';
 import { test } from 'node:test';
 
 const source = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
+const workOrdersUiSource = fs.readFileSync(new URL('../../web/work-orders-ui.js', import.meta.url), 'utf8');
 const inboxSource = fs.readFileSync(new URL('../../web/decision-inbox.js', import.meta.url), 'utf8');
 
 function load(context, ...names) {
   for (const name of names) {
-    const start = source.search(new RegExp(`^  (?:async )?function ${name}\\(`, 'm'));
-    assert.ok(start >= 0, name);
-    const end = source.indexOf('\n  }', start) + 4;
-    vm.runInContext(source.slice(start, end), context);
+    let snippet = '';
+    for (const src of [source, workOrdersUiSource]) {
+      const m = src.match(new RegExp(`^( {2,4})(?:async )?function ${name}\\(`, 'm'));
+      if (!m) continue;
+      const start = m.index;
+      const closeMarker = `\n${m[1]}}`;
+      const end = src.indexOf(closeMarker, start) + closeMarker.length;
+      snippet = src.slice(start, end);
+      break;
+    }
+    assert.ok(snippet, name);
+    vm.runInContext(snippet, context);
   }
 }
 

@@ -4,9 +4,11 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const codeHighlightSource = readFileSync(new URL('./code-highlight.js', import.meta.url), 'utf8');
+const attachmentsPreviewSource = readFileSync(new URL('./attachments-preview.js', import.meta.url), 'utf8');
+const markdownRenderSource = readFileSync(new URL('./markdown-render.js', import.meta.url), 'utf8');
 const source = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
-const start = source.indexOf('  function extractPathBasename(');
-const end = source.indexOf('  function isNearMessageBottom(', start);
+const userStart = source.indexOf('  const SYSTEM_INJECTION_BLOCK_RE =');
+const userEnd = source.indexOf('  function isNearMessageBottom(', userStart);
 
 function element(tagName) {
   return {
@@ -33,10 +35,33 @@ const scope = {
   },
 };
 runInNewContext(`${codeHighlightSource}
-${source.slice(start, end)}
+${attachmentsPreviewSource}
+${markdownRenderSource}
+const attachmentsPreview = window.HubAttachmentsPreview.create({
+  state: {},
+  els: {},
+  getActiveSession: () => null,
+  getActiveCapabilities: () => ({}),
+  getHostInfo: () => null,
+  sendHostCommand: async () => ({}),
+  showMsgActionToast: () => {},
+  createNavigationLink: window.HubMarkdownRender.createNavigationLink,
+});
+const markdownRender = window.HubMarkdownRender.create({
+  buildInlineImageNode: attachmentsPreview.buildInlineImageNode,
+  requestHostFileDownload: attachmentsPreview.requestHostFileDownload,
+  copyRawText: async () => true,
+});
+const {
+  appendInlineMarkdown,
+  appendLinkableLines,
+  renderMarkdownToElement,
+} = markdownRender;
+${source.slice(userStart, userEnd)}
 this.render = renderMarkdownToElement;
 this.renderProgress = (root, text) => appendInlineMarkdown(root, text, [], 0, { readOnly: true });
-this.renderUser = renderUserMessageContent;`, scope);
+this.renderUser = renderUserMessageContent;
+this.splitTableRow = window.HubMarkdownRender.splitTableRow;`, scope);
 
 function render(text, root = element('root')) {
   scope.render(root, text, [], { lightweightCode: true });
