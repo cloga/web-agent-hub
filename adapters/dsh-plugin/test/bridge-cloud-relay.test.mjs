@@ -631,6 +631,71 @@ test('mergeRelayAndNativeHistory deduplicates multi-segment live assistant repli
   assert.equal(hist.payload.messages[1].toolEvents.length, 1);
 });
 
+test('mergeRelayAndNativeHistory matches prefix-truncated (>3000 chars) native messages and keeps chronological order', async (t) => {
+  const longPrompt = `Analyze migration discrepancy: ${'P'.repeat(3200)}`;
+  const longReply = `1. Root cause analysis:\n${'A'.repeat(3100)}\n2. Full summary table:\n${'B'.repeat(800)}`;
+  const truncatedPrompt = longPrompt.slice(0, 3000);
+  const truncatedReply = longReply.slice(0, 3000);
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test',
+    hostId: 'local-trunc-host',
+    hostToken: 'fixture-token',
+    adapterType: 'copilot-cli',
+    relayOnly: true,
+    getToolchains: null,
+    readSessionHistory: async () => [
+      { messageId: 'copilot_hist_0', role: 'user', content: truncatedPrompt, contentTruncated: true, createdAt: '2026-04-20T00:00:01Z' },
+      { messageId: 'copilot_hist_1', role: 'assistant', content: truncatedReply, contentTruncated: true, createdAt: '2026-04-20T00:03:00Z' },
+      { messageId: 'copilot_hist_2', role: 'user', content: 'Archive them all', createdAt: '2026-04-20T00:05:00Z' },
+      { messageId: 'copilot_hist_3', role: 'assistant', content: 'All 27 items archived.', createdAt: '2026-04-20T00:11:00Z' },
+    ],
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    runner: { async runTurn() { return { text: 'ok', externalSessionId: 'ext-trunc-1' }; } },
+  });
+  t.after(() => bridge.stop());
+  const events = capturePublished(bridge);
+
+  bridge._recordRelayMessage('sess-trunc-1', {
+    messageId: 'relay_user_1', turnId: 't-1', role: 'user', content: longPrompt, createdAt: '2026-04-20T00:00:01Z',
+  });
+  bridge._recordRelayMessage('sess-trunc-1', {
+    messageId: 'relay_asst_1', turnId: 't-1', role: 'assistant', content: longReply, createdAt: '2026-04-20T00:03:00Z',
+    durationMs: 179000, toolEvents: [{ toolName: 'powershell', phase: 'done' }],
+  });
+  // Unmatched older relay note must still be placed chronologically before Turn 2, never appended at the tail.
+  bridge._recordRelayMessage('sess-trunc-1', {
+    messageId: 'relay_sys_old', turnId: 't-1-note', role: 'system', content: 'Transient warning between turns', createdAt: '2026-04-20T00:04:00Z',
+  });
+  bridge._recordRelayMessage('sess-trunc-1', {
+    messageId: 'relay_user_2', turnId: 't-2', role: 'user', content: 'Archive them all', createdAt: '2026-04-20T00:05:00Z',
+  });
+  bridge._recordRelayMessage('sess-trunc-1', {
+    messageId: 'relay_asst_2', turnId: 't-2', role: 'assistant', content: 'All 27 items archived.', createdAt: '2026-04-20T00:11:00Z',
+    durationMs: 383000,
+  });
+
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.sync',
+    sessionId: 'sess-trunc-1',
+    hostId: 'local-trunc-host',
+    payload: { dshSessionId: 'ext-trunc-1', relayOnly: true },
+  });
+
+  const hist = events.find((e) => e.type === 'session.history' && e.sessionId === 'sess-trunc-1');
+  assert.ok(hist);
+  const msgs = hist.payload.messages;
+  assert.equal(msgs.length, 5, 'must conserve exact count with zero duplicates');
+  assert.equal(msgs[0].content, longPrompt);
+  assert.equal(msgs[0].contentTruncated, undefined);
+  assert.equal(msgs[1].content, longReply);
+  assert.equal(msgs[1].contentTruncated, undefined);
+  assert.equal(msgs[1].durationMs, 179000);
+  assert.equal(msgs[2].messageId, 'relay_sys_old', 'unmatched older entry must stay before Turn 2');
+  assert.equal(msgs[3].content, 'Archive them all');
+  assert.equal(msgs[4].content, 'All 27 items archived.');
+});
+
 test('local workspace relayOnly bridge re-reads live relay state after async readSessionHistory and honors stopped/draining guards', async (t) => {
   let readCalls = 0;
   let resolveRead;

@@ -17,15 +17,21 @@ function normalizeHistoryContent(text) {
   return String(text || '').replace(/\r\n?/g, '\n').trim();
 }
 
-function isMatchingHistoryContent(role, aText, bText) {
+function isMatchingHistoryContent(role, aText, bText, { truncated = false } = {}) {
   const a = normalizeHistoryContent(aText);
   const b = normalizeHistoryContent(bText);
   if (!a || !b) return false;
   if (a === b) return true;
+  const shorter = a.length <= b.length ? a : b;
+  const longer = a.length <= b.length ? b : a;
+  if (role === 'user') {
+    return (truncated || shorter.length >= 200) && shorter.length >= 40 && longer.startsWith(shorter);
+  }
   if (role === 'assistant') {
-    const shorter = a.length <= b.length ? a : b;
-    const longer = a.length <= b.length ? b : a;
-    if (shorter.length >= 40 && longer.endsWith(shorter)) {
+    if (shorter.length >= 40 && (longer.endsWith(shorter) || longer.startsWith(shorter))) {
+      return true;
+    }
+    if (shorter.length >= 200 && longer.includes(shorter)) {
       return true;
     }
     if (a.includes('[REDACTED]') !== b.includes('[REDACTED]')) {
@@ -50,6 +56,25 @@ function isMatchingHistoryContent(role, aText, bText) {
     }
   }
   return false;
+}
+
+function insertByCreatedAt(list, entry) {
+  const entryTs = Date.parse(entry?.createdAt || '');
+  if (!Number.isFinite(entryTs)) {
+    list.push(entry);
+    return;
+  }
+  let insertAt = list.length;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const ts = Date.parse(list[i]?.createdAt || '');
+    if (!Number.isFinite(ts)) continue;
+    if (ts > entryTs) {
+      insertAt = i;
+    } else {
+      break;
+    }
+  }
+  list.splice(insertAt, 0, entry);
 }
 
 export function mergeRelayAndNativeHistory(nativeHistory, relayMessages, maxMessages = 200) {
@@ -77,7 +102,10 @@ export function mergeRelayAndNativeHistory(nativeHistory, relayMessages, maxMess
       const relRole = rel.role || 'assistant';
       const sameId = Boolean(nat.messageId && rel.messageId && nat.messageId === rel.messageId);
       const sameTurn = Boolean(nat.turnId && rel.turnId && nat.turnId === rel.turnId && natRole === relRole);
-      const sameText = natRole === relRole && isMatchingHistoryContent(natRole, nat.content, rel.content);
+      const sameText = natRole === relRole
+        && isMatchingHistoryContent(natRole, nat.content, rel.content, {
+          truncated: Boolean(nat.contentTruncated || rel.contentTruncated),
+        });
       if (sameId || sameTurn || sameText) {
         matchIdx = j;
         break;
@@ -108,7 +136,7 @@ export function mergeRelayAndNativeHistory(nativeHistory, relayMessages, maxMess
   const result = merged.filter(Boolean);
   for (let j = 0; j < relay.length; j += 1) {
     if (!usedRelay.has(j) && relay[j]) {
-      result.push({ ...relay[j], relayOnly: true });
+      insertByCreatedAt(result, { ...relay[j], relayOnly: true });
     }
   }
   return result.slice(-maxMessages);

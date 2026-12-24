@@ -532,6 +532,46 @@ test('createRelaySessionStore maintains user turns, finalizes turn.done, persist
   assert.equal(afterSecondTurnReplay[1].toolEvents.length, 1);
   assert.equal(afterSecondTurnReplay[3].durationMs, 10000);
   assert.equal(afterSecondTurnReplay[3].citations[0].title, 'CI Run');
+
+  // Prefix-truncated (>3000 chars) native replay must match full live reply in-place, and any
+  // unmatched older in-memory entry must stay in chronological order instead of jumping after Turn 2.
+  const truncStore = CloudAgentUi.createRelaySessionStore();
+  const truncSid = 'sess-relay-trunc-1';
+  const longReply = `1. Root cause:\n${'X'.repeat(3100)}\n2. Summary table:\n${'Y'.repeat(500)}`;
+  truncStore.recordUserMessage(truncSid, {
+    messageId: 'relay_u1', turnId: 't_1', role: 'user', content: 'Check migration', createdAt: '2026-04-20T00:00:01Z', relayOnly: true,
+  });
+  truncStore.finalizeAssistantTurn(truncSid, {
+    turnId: 't_1', hostId: 'local-1', ts: '2026-04-20T00:03:00Z',
+    payload: { messageId: 'relay_a1', text: longReply, durationMs: 180000, toolEvents: [{ toolName: 'powershell', phase: 'done' }], relayOnly: true },
+  });
+  truncStore.recordTurnError(truncSid, {
+    messageId: 'relay_err_old', turnId: 't_old', content: 'Temporary reconnect notice', createdAt: '2026-04-20T00:04:00Z', relayOnly: true,
+  });
+  truncStore.recordUserMessage(truncSid, {
+    messageId: 'relay_u2', turnId: 't_2', role: 'user', content: 'Archive them all', createdAt: '2026-04-20T00:05:00Z', relayOnly: true,
+  });
+  truncStore.finalizeAssistantTurn(truncSid, {
+    turnId: 't_2', hostId: 'local-1', ts: '2026-04-20T00:11:00Z',
+    payload: { messageId: 'relay_a2', text: 'All 27 archived.', durationMs: 383000, relayOnly: true },
+  });
+  const truncReconciled = truncStore.reconcileHistory(truncSid, {
+    dshSessionId: 'ext-trunc-1',
+    relayOnly: true,
+    messages: [
+      { messageId: 'copilot_hist_0', role: 'user', content: 'Check migration', createdAt: '2026-04-20T00:00:01Z' },
+      { messageId: 'copilot_hist_1', role: 'assistant', content: longReply.slice(0, 3000), contentTruncated: true, createdAt: '2026-04-20T00:03:00Z' },
+      { messageId: 'copilot_hist_2', role: 'user', content: 'Archive them all', createdAt: '2026-04-20T00:05:00Z' },
+      { messageId: 'copilot_hist_3', role: 'assistant', content: 'All 27 archived.', createdAt: '2026-04-20T00:11:00Z' },
+    ],
+  });
+  assert.equal(truncReconciled.length, 5);
+  assert.equal(truncReconciled[1].content, longReply);
+  assert.equal(truncReconciled[1].contentTruncated, undefined);
+  assert.equal(truncReconciled[1].durationMs, 180000);
+  assert.equal(truncReconciled[2].messageId, 'relay_err_old');
+  assert.equal(truncReconciled[3].content, 'Archive them all');
+  assert.equal(truncReconciled[4].content, 'All 27 archived.');
 });
 
 test('cross-host and cross-submode model selection matrix never leaves stale unavailable models', () => {
