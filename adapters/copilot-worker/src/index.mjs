@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+import { http1Fetch } from '../../shared/http1Fetch.mjs';
 import { resolveAdapterRelayOnly } from '../../shared/bridge/relay.mjs';
 import { loadCopilotSdk } from './sdkLoader.mjs';
 import { sanitizeRelayText } from './sanitize.mjs';
@@ -95,7 +96,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
   const resolvedCopilotBin = resolveLatestCopilotBin({ env });
   const engine = env.COPILOT_WORKER_ENGINE || 'sdk';
   const logger = overrides.logger || console;
-  const fetchImpl = overrides.fetchImpl || globalThis.fetch;
+  const fetchImpl = overrides.fetchImpl || http1Fetch;
   let sdkAvailable = false;
   let lastHeartbeatSdkAvailable = null;
   let sdkHeartbeatPending = false;

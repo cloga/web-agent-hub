@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { http1Fetch } from './http1Fetch.mjs';
 
 const MAX_ZIP_ENTRIES = 500;
 const MAX_ZIP_TOTAL_BYTES = 250 * 1024 * 1024; // 250 MB zip-bomb ceiling
@@ -277,7 +278,7 @@ export async function materializeAttachments({
   authHeaders,
   workspaceDir,
   turnId,
-  fetchImpl = globalThis.fetch,
+  fetchImpl = http1Fetch,
   logger = console,
 }) {
   if (!Array.isArray(attachments) || attachments.length === 0) {
@@ -682,7 +683,7 @@ export async function uploadDeliverables({
   memberId,
   hubUrl,
   authHeaders,
-  fetchImpl = globalThis.fetch,
+  fetchImpl = http1Fetch,
   logger = console,
 }) {
   if (!Array.isArray(files) || files.length === 0 || !memberId || !hubUrl) return [];

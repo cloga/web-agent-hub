@@ -5,7 +5,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { matchesBaselineBundle } from '../../shared/releaseBundle.mjs';
-
+import { http1Fetch } from '../../shared/http1Fetch.mjs';
 export const DEFAULT_RUNTIME_DIR = path.join(os.homedir(), '.dsh', 'web-agent-hub-runtime');
 export const DSH_PLUGIN_MANIFEST_FORMAT = 'web-agent-hub-dsh-plugin-manifest-v1';
 export const DSH_PLUGIN_BUNDLE_FORMAT = 'web-agent-hub-dsh-plugin-bundle-v1';
@@ -223,7 +223,7 @@ export class DshHotUpdater {
     drainTimeoutMs = 30 * 60 * 1000,
     fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
     rollbackWindowMs = 15000,
-    fetchImpl = globalThis.fetch,
+    fetchImpl = http1Fetch,
     importModule = (specifier) => import(specifier),
     logger = console,
     baselineBundle = readBaselineBundle(logger || console),

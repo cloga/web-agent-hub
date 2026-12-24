@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { matchesBaselineBundle } from '../../shared/releaseBundle.mjs';
+import { fetchWithRetry, http1Fetch } from '../../shared/http1Fetch.mjs';
+import { createSupervisorMemoryWatchdog } from './memoryWatchdog.mjs';
 import { buildCopilotWorkerBundle } from './releaseBundle.mjs';
 
 const execFileAsync = promisify(execFileCb);
@@ -155,32 +157,6 @@ function resolveBundleUrl(manifestUrl, manifest) {
   return new URL(raw, manifestUrl).toString();
 }
 
-async function fetchWithRetry(fetchImpl, url, { retries = 3, timeoutMs = 20000, headers = {} } = {}) {
-  let lastErr = null;
-  for (let attempt = 1; attempt <= retries; attempt += 1) {
-    const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
-    try {
-      const res = await fetchImpl(url, {
-        ...(controller ? { signal: controller.signal } : {}),
-        headers: { 'Cache-Control': 'no-cache', ...headers },
-      });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} fetching ${url}`);
-      }
-      return res;
-    } catch (err) {
-      lastErr = err;
-      if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, 1000 * attempt));
-      }
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  }
-  throw lastErr || new Error(`Failed to fetch ${url}`);
-}
-
 export class CopilotWorkerSupervisor {
   constructor({
     repoRoot = DEFAULT_REPO_ROOT,
@@ -214,6 +190,10 @@ export class CopilotWorkerSupervisor {
     spawnImpl = spawnCb,
     execGit = null,
     fetchImpl = null,
+    memoryWatchdogIntervalMs,
+    memoryWatchdogLimitMb,
+    memoryWatchdogStrikes,
+    readProcessMemoryBytesImpl,
     logger = console,
   } = {}) {
     this.repoRoot = (env && env.COPILOT_WORKER_REPO_ROOT) || repoRoot;
@@ -248,8 +228,16 @@ export class CopilotWorkerSupervisor {
     this.env = env;
     this.spawnImpl = spawnImpl;
     this.execGit = execGit || defaultExecGit;
-    this.fetchImpl = fetchImpl || globalThis.fetch;
+    this.fetchImpl = fetchImpl || http1Fetch;
     this.logger = logger;
+    this.memoryWatchdog = createSupervisorMemoryWatchdog(this, {
+      intervalMs: memoryWatchdogIntervalMs,
+      limitMb: memoryWatchdogLimitMb,
+      strikes: memoryWatchdogStrikes,
+      readMemoryBytes: readProcessMemoryBytesImpl,
+      env,
+      logger: this.logger,
+    });
 
     const derivedManifest = resolveManifestUrl({
       manifestUrl: manifestUrl || env?.COPILOT_WORKER_RELEASE_URL || env?.COPILOT_HUB_RELEASE_MANIFEST_URL || '',
@@ -376,6 +364,7 @@ export class CopilotWorkerSupervisor {
     this.stopped = false;
     this._spawnWorker();
     this._scheduleUpdateChecks();
+    this.memoryWatchdog.start();
   }
 
   _scheduleUpdateChecks() {
@@ -400,6 +389,7 @@ export class CopilotWorkerSupervisor {
 
   async stop({ drainCurrent = false } = {}) {
     this.stopped = true;
+    this.memoryWatchdog.stop();
     if (this.initialCheckTimer) {
       clearTimeout(this.initialCheckTimer);
       this.initialCheckTimer = null;
