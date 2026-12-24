@@ -1817,6 +1817,28 @@ test('task_complete settle guard respects fleet needsDrain, cancels synchronousl
   t.mock.timers.tick(100);
   assert.equal(gOverlapEarly.isSettled(), true, 'once steer B starts and completes, guard settles');
 
+  // Reversed RPC responses (both clientTurnId and early messageId): late RPC for older steer A must NOT overwrite activeRequestId of newer steer B.
+  for (const mode of ['clientTurnId', 'earlyMessageId']) {
+    const gRev = createTaskCompleteSettleGuard({ graceMs: 100 });
+    t.after(() => gRev.dispose());
+    const sa = gRev.beginSteer(mode === 'clientTurnId' ? { prompt: 'rev-A', clientTurnId: 'ct-rev-a' } : { prompt: 'rev-A' });
+    const sb = gRev.beginSteer(mode === 'clientTurnId' ? { prompt: 'rev-B', clientTurnId: 'ct-rev-b' } : { prompt: 'rev-B' });
+    gRev.observe({ type: 'user.message', data: mode === 'clientTurnId' ? { clientTurnId: 'ct-rev-a', content: 'rev-A' } : { messageId: 'msg-rev-a', content: 'rev-A' } });
+    gRev.observe({ type: 'assistant.turn_start', data: {} });
+    gRev.observe({ type: 'user.message', data: mode === 'clientTurnId' ? { clientTurnId: 'ct-rev-b', messageId: 'msg-rev-b', content: 'rev-B' } : { messageId: 'msg-rev-b', content: 'rev-B' } });
+    // Newer steer B RPC resolves first, older steer A RPC resolves second (reversed order).
+    gRev.markSteerDispatched(sb, 'msg-rev-b');
+    gRev.markSteerDispatched(sa, 'msg-rev-a');
+    // Stale autopilot_stopped for older steer A must NOT match activeRequestId (which must remain msg-rev-b).
+    gRev.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'msg-rev-a' } });
+    t.mock.timers.tick(500);
+    assert.equal(gRev.isSettled(), false, `${mode}: late RPC for older steer A must not overwrite activeRequestId`);
+    gRev.observe({ type: 'assistant.turn_start', data: {} });
+    gRev.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'msg-rev-b' } });
+    t.mock.timers.tick(100);
+    assert.equal(gRev.isSettled(), true, `${mode}: newer steer B completion settles cleanly`);
+  }
+
   // Slow async background tasks.list() resolving inactive AFTER wake-up turn and session.idle must still re-arm and settle.
   let resolveLateBgCheck = null;
   const flLateBg = createFleetLifecycleTracker();

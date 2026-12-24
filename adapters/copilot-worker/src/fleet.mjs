@@ -60,6 +60,8 @@ export function createTaskCompleteSettleGuard({
   let bgWakeOrIdleSeen = false;
   let bgCheckSeq = 0;
   let activeRequestId = null;
+  let deliverySeq = 0;
+  let latestDeliveredSeq = 0;
   let awaitingPostSteerTurn = false;
   const pendingSteers = new Set();
   const earlyDeliveredMessages = new Map();
@@ -138,7 +140,7 @@ export function createTaskCompleteSettleGuard({
       for (const s of pendingSteers) {
         if (!s.delivered && s.messageId === evMessageId) return { matched: s, evMessageId };
       }
-      if (hasInFlightSteer()) earlyDeliveredMessages.set(evMessageId, false);
+      if (hasInFlightSteer()) earlyDeliveredMessages.set(evMessageId, { turnStarted: false, seq: 0 });
       return { matched: null, evMessageId };
     }
     if (evContent !== null) {
@@ -218,9 +220,15 @@ export function createTaskCompleteSettleGuard({
       const hasInternalSource = typeof evData.source === 'string' && evData.source.trim().length > 0;
       if (evData.isAutopilotContinuation === true || hasInternalSource) return;
       const { matched, evMessageId } = matchPendingSteer(evData);
-      if (evMessageId) activeRequestId = evMessageId;
+      const seq = ++deliverySeq;
+      latestDeliveredSeq = seq;
+      activeRequestId = evMessageId || null;
+      if (!matched && evMessageId && earlyDeliveredMessages.has(evMessageId)) {
+        earlyDeliveredMessages.get(evMessageId).seq = seq;
+      }
       if (matched) {
         matched.delivered = true;
+        matched.deliveredSeq = seq;
         awaitingPostSteerTurn = true;
         if (evMessageId && !matched.messageId) matched.messageId = evMessageId;
         if (matched.dispatched) pendingSteers.delete(matched);
@@ -230,7 +238,7 @@ export function createTaskCompleteSettleGuard({
     if (SETTLE_CANCEL_EVENTS.has(evType)) {
       if (evType === 'assistant.turn_start') {
         awaitingPostSteerTurn = false;
-        for (const id of earlyDeliveredMessages.keys()) earlyDeliveredMessages.set(id, true);
+        for (const entry of earlyDeliveredMessages.values()) entry.turnStarted = true;
         bgWakeOrIdleSeen = true;
         if (!backgroundTaskActive) backgroundWakePending = false;
       }
@@ -289,6 +297,7 @@ export function createTaskCompleteSettleGuard({
   const beginSteer = (meta = {}) => {
     const token = {
       delivered: false,
+      deliveredSeq: 0,
       dispatched: false,
       clientTurnId: typeof meta?.clientTurnId === 'string' && meta.clientTurnId.trim() ? meta.clientTurnId.trim() : null,
       prompt: typeof meta?.prompt === 'string' ? meta.prompt : null,
@@ -310,13 +319,16 @@ export function createTaskCompleteSettleGuard({
       if (typeof messageId === 'string' && messageId.trim()) {
         const cleanId = messageId.trim();
         target.messageId = cleanId;
-        if (target.delivered) activeRequestId = cleanId;
+        if (target.delivered && target.deliveredSeq === latestDeliveredSeq) activeRequestId = cleanId;
         if (!target.delivered && earlyDeliveredMessages.has(cleanId)) {
-          const sawTurnStart = earlyDeliveredMessages.get(cleanId) === true;
+          const early = earlyDeliveredMessages.get(cleanId);
           earlyDeliveredMessages.delete(cleanId);
           target.delivered = true;
-          activeRequestId = cleanId;
-          if (!sawTurnStart) awaitingPostSteerTurn = true;
+          target.deliveredSeq = early.seq;
+          if (early.seq === latestDeliveredSeq) {
+            activeRequestId = cleanId;
+            if (!early.turnStarted) awaitingPostSteerTurn = true;
+          }
           resolvedEarly = true;
         }
       }
