@@ -1609,6 +1609,7 @@ class MemoryStore {
   }
 }
 
+Object.assign(MemoryStore.prototype, require('./turnTelemetryStore').memoryTelemetryMethods);
 observeCommittedOperations(MemoryStore, { skipMutateSuperMasterRun: true });
 
 module.exports = { MemoryStore };

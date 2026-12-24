@@ -3044,6 +3044,7 @@ class AzureStorageStore {
   }
 }
 
+Object.assign(AzureStorageStore.prototype, require('./turnTelemetryStore').azureTelemetryMethods);
 observeCommittedOperations(AzureStorageStore);
 
 module.exports = { AzureStorageStore };
