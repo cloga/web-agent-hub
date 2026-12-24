@@ -50,6 +50,12 @@ test('host load samples use CPU deltas and preserve unknown for missing counters
   assert.deepEqual(snapshotHostLoad(sample(), now), unknown);
   cpus = core(116, 210);
   assert.deepEqual(snapshotHostLoad(sample(), now), unknown, 'CPU needs a new baseline after a failed read');
+  // eventLoopLagMs is included only when a valid integer in [0, 60000] is supplied.
+  assert.equal(snapshotHostLoad(valid, valid.at + 60_001, { eventLoopLagMs: 42 }).eventLoopLagMs, undefined);
+  assert.equal(snapshotHostLoad(valid, valid.at, { eventLoopLagMs: 42 }).eventLoopLagMs, 42);
+  assert.equal(snapshotHostLoad(valid, valid.at, { eventLoopLagMs: 42.6 }).eventLoopLagMs, undefined);
+  assert.equal(snapshotHostLoad(valid, valid.at, { eventLoopLagMs: -5 }).eventLoopLagMs, undefined);
+  assert.equal(snapshotHostLoad(valid, valid.at, { eventLoopLagMs: 99_999 }).eventLoopLagMs, undefined);
 });
 
 test('workspace free space uses available blocks and preserves percent and GiB thresholds', async () => {

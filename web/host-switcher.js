@@ -213,8 +213,18 @@
         if (host.online) {
           const activity = typeof hostActivityLabel === 'function' ? hostActivityLabel(host) : '';
           metaParts.push(activity || (en ? 'Online' : '在线'));
+          const loadUi = typeof window !== 'undefined' ? window.HostLoadUi : null;
+          const compactLoad = loadUi && host.loadSummary?.freshness === 'fresh'
+            ? loadUi.formatCompactLoad(host.loadSummary, { language: en ? 'en' : 'zh-CN' })
+            : '';
+          if (compactLoad) metaParts.push(compactLoad);
         } else {
           metaParts.push(en ? 'Offline' : '离线');
+          const loadUi = typeof window !== 'undefined' ? window.HostLoadUi : null;
+          const lastLoad = loadUi && host.lastKnownLoad
+            ? loadUi.formatCompactLoad(host.lastKnownLoad, { language: en ? 'en' : 'zh-CN' })
+            : '';
+          if (lastLoad) metaParts.push(`${en ? 'Prior' : '失联前'} ${lastLoad}`);
         }
         metaEl.textContent = metaParts.join(' · ');
 

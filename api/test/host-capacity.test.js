@@ -3,7 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  normalizeHostCapacity, compareHostCapacity, normalizeHostHeartbeatTelemetry, projectHostTelemetry, createHostLoadComparator,
+  normalizeHostCapacity, compareHostCapacity, normalizeHostHeartbeatTelemetry, projectHostTelemetry,
+  projectHostLoadDiagnostics, mergeStoredHostTelemetry, classifyDisconnectReason, createHostLoadComparator,
 } = require('../src/lib/hostCapacity');
 const { MemoryStore, AzureStorageStore } = require('../src/lib/store');
 const noResources = { diskFreePct: null, diskFreeGb: null, orphanWorktreesCount: null };
@@ -284,3 +285,82 @@ test('synthetic heavy jobs reduce same-machine overlap and waiting without doubl
   assert.deepEqual(simulate(() => compareHostCapacity), { assigned: ['a-1', 'a-2'], overlaps: 1, wait: 10 });
   assert.deepEqual(simulate((pool) => createHostLoadComparator(pool, now)), { assigned: ['a-1', 'b-1'], overlaps: 0, wait: 0 });
 });
+
+test('host load diagnostics preserve bounded loadHistory, offline lastKnownLoad, eventLoopLagMs and recovery attribution', async () => {
+  const store = new MemoryStore();
+  const base = Date.parse('2026-04-01T00:00:00.000Z');
+  const startA = '2026-03-31T23:00:00.000Z';
+  const startB = '2026-04-01T00:10:00.000Z';
+
+  // Push 7 samples to verify bounded history (max 5) and eventLoopLagMs retention.
+  for (let i = 0; i < 7; i++) {
+    const ts = base + i * 10_000;
+    const raw = normalizeHostHeartbeatTelemetry({
+      loadSummary: {
+        cpuPct: 40 + i * 10, memoryPct: 80 + (i >= 5 ? 10 : 0),
+        diskFreePct: 25, diskFreeGb: 40, orphanWorktreesCount: 0,
+        eventLoopLagMs: 120 + i * 100, freshness: 'fresh', ageMs: 0,
+      },
+      queuedTurnsCount: 1,
+    }, ts);
+    await store.upsertHost({
+      hostId: 'h-home', ownerUserId: 'u1', startedAt: startA,
+      lastSeenAt: new Date(ts).toISOString(), ...raw,
+    });
+  }
+  const storedBeforeDrop = await store.getHost('h-home');
+  assert.equal(storedBeforeDrop.loadHistory.length, 5);
+  assert.equal(storedBeforeDrop.loadHistory[0].cpuPct, 60);
+  assert.equal(storedBeforeDrop.loadHistory[4].cpuPct, 100);
+  assert.equal(storedBeforeDrop.loadHistory[4].memoryPct, 90);
+  assert.equal(storedBeforeDrop.loadHistory[4].eventLoopLagMs, 720);
+
+  // While online, diagnostics omit lastKnownLoad and lastRecovery.
+  const storedLastSeenMs = Date.parse(storedBeforeDrop.lastSeenAt);
+  assert.deepEqual(projectHostLoadDiagnostics(storedBeforeDrop, storedLastSeenMs + 5_000), {});
+
+  // After going offline (> 90s), diagnostics surface lastKnownLoad with ageMs.
+  const offlineCheckTs = storedLastSeenMs + 120_000;
+  const offlineDiag = projectHostLoadDiagnostics(storedBeforeDrop, offlineCheckTs);
+  assert.equal(offlineDiag.lastKnownLoad.cpuPct, 100);
+  assert.equal(offlineDiag.lastKnownLoad.memoryPct, 90);
+  assert.equal(offlineDiag.lastKnownLoad.eventLoopLagMs, 720);
+  assert.equal(offlineDiag.lastKnownLoad.ageMs, Math.max(0, Math.round(offlineCheckTs - storedBeforeDrop.loadHistory[4].sampledAtMs)));
+  assert.equal(offlineDiag.lastRecovery, undefined);
+
+  // Reconnect with a new startedAt after high load -> suspected_overload_crash.
+  const reconnectTs = storedLastSeenMs + 300_000;
+  const mergedCrash = mergeStoredHostTelemetry(storedBeforeDrop, {
+    hostId: 'h-home', startedAt: startB, lastSeenAt: new Date(reconnectTs).toISOString(),
+    ...normalizeHostHeartbeatTelemetry({
+      loadSummary: { cpuPct: 20, memoryPct: 40, ...noResources, eventLoopLagMs: 15, freshness: 'fresh', ageMs: 0 },
+    }, reconnectTs),
+  }, reconnectTs);
+  assert.equal(mergedCrash.lastRecovery.reason, 'suspected_overload_crash');
+  assert.equal(mergedCrash.lastRecovery.offlineDurationMs, 300_000);
+  assert.equal(mergedCrash.lastRecovery.lastLoadBeforeOffline.cpuPct, 100);
+  assert.equal(mergedCrash.lastRecovery.lastLoadBeforeOffline.eventLoopLagMs, 720);
+
+  const recoveredHost = { ...mergedCrash, lastSeenAt: new Date(reconnectTs).toISOString() };
+  const diagAfterRecovery = projectHostLoadDiagnostics(recoveredHost, reconnectTs + 60_000);
+  assert.equal(diagAfterRecovery.lastKnownLoad, undefined);
+  assert.equal(diagAfterRecovery.lastRecovery.reason, 'suspected_overload_crash');
+
+  // Recovery expires after 24h TTL.
+  assert.deepEqual(projectHostLoadDiagnostics(recoveredHost, reconnectTs + 24 * 60 * 60 * 1000 + 1).lastRecovery, undefined);
+
+  // Classification edge cases: same startedAt -> network_or_sleep; low load + new startedAt -> process_restarted.
+  assert.equal(classifyDisconnectReason({
+    processRestarted: false,
+    lastLoadBeforeOffline: { cpuPct: 100, memoryPct: 90 },
+  }), 'network_or_sleep');
+  assert.equal(classifyDisconnectReason({
+    processRestarted: true,
+    lastLoadBeforeOffline: { cpuPct: 30, memoryPct: 50, eventLoopLagMs: 20 },
+  }), 'process_restarted');
+  assert.equal(classifyDisconnectReason({
+    processRestarted: true,
+    lastLoadBeforeOffline: { cpuPct: 20, memoryPct: 40, eventLoopLagMs: 1_200 },
+  }), 'suspected_overload_crash');
+});
+

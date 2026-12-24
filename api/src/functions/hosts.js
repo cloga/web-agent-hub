@@ -26,7 +26,7 @@ const { copilotAuthStatus, normalizeCopilotAuthStatus } = require('../lib/hostCo
 const { isValidProfileId, sanitizeGithubAuth, resolveGithubBindingForRepo } = require('../lib/githubAuth');
 const { authorizeStoredHostEnvelope } = require('../lib/authRouting');
 const { HOST_ONLINE_TTL_MS: ONLINE_TTL_MS, normalizeHostCapacity, normalizeHostHeartbeatTelemetry,
-  projectHostTelemetry } = require('../lib/hostCapacity');
+  projectHostTelemetry, projectHostLoadDiagnostics } = require('../lib/hostCapacity');
 const { isAskRuntimeId } = require('../lib/superMasterSourceAttempt');
 const { recordAnomaly, recordHostGhPushContradiction } = require('../lib/anomalyInbox');
 const { withRoomSweepDeadline } = require('../lib/roomSweepDeadline');
@@ -439,6 +439,7 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     ...(authStatus ? { copilotAuthStatus: authStatus, authDegraded: authStatus === 'signed_out' } : {}),
     ...capacity,
     ...projectHostTelemetry(hb, now),
+    ...projectHostLoadDiagnostics(hb, now),
     lastSeenAt,
     startedAt: (hb && hb.startedAt) || null,
     machine: (hb && hb.machine) || '',
