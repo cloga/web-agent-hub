@@ -71,7 +71,7 @@ async function handleToolTelemetry(request, context) {
       for (const { hosts, rows } of pages) {
         if (rows.length > limit) truncated = true;
         scannedMessages += Math.min(rows.length, limit);
-        projections.push(...rows.slice(0, limit).filter((row) => row.toolTelemetryJson
+        projections.push(...rows.slice(0, limit).filter((row) => (row.toolTelemetryJson || row.subagentToolTelemetryJson)
           && hosts.has(row.toolTelemetryHost) && (!hostId || row.toolTelemetryHost === hostId)
           && row.createdAt >= since && row.createdAt <= until));
       }

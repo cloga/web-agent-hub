@@ -216,12 +216,11 @@ async function recordRunawayTurn(store, {
   if (!runaway || typeof runaway !== 'object') return;
   const breach = runaway.breach && typeof runaway.breach === 'object' ? runaway.breach : null;
   const alerts = Array.isArray(runaway.alerts) ? runaway.alerts.filter((a) => a && typeof a === 'object') : [];
-  const latestAlert = runaway.latestAlert && typeof runaway.latestAlert === 'object'
+  const latestAlert = (runaway.latestAlert && typeof runaway.latestAlert === 'object' && runaway.latestAlert.severity !== 'info')
     ? runaway.latestAlert
-    : alerts.at(-1) || null;
+    : [...alerts].reverse().find((a) => a.severity !== 'info') || null;
   const primary = breach || latestAlert;
   if (!primary) return;
-  if (!breach && primary.severity === 'info') return;
   const code = String(primary.code || (breach ? 'runaway_breach' : 'runaway_warn')).slice(0, 64);
   const severity = breach ? 'error' : 'warning';
   const rawStats = runaway.stats && typeof runaway.stats === 'object' ? runaway.stats : {};

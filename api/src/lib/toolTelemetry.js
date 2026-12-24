@@ -198,7 +198,18 @@ function summarizeBreakdownRows(projections, jsonKey, partialKey) {
 function summarizeToolTelemetry(projections) {
   const root = summarizeBreakdownRows(projections, 'toolTelemetryJson', 'toolTelemetryPartial');
   const subagent = summarizeBreakdownRows(projections, 'subagentToolTelemetryJson', 'subagentToolTelemetryPartial');
-  return { ...root, subagent };
+  const result = { ...root, subagent };
+  const budget = MAX_REPORT_BYTES - 1024;
+  while (Buffer.byteLength(JSON.stringify(result)) > budget && (result.subagent.tools.length > 0 || result.tools.length > 0)) {
+    if (result.subagent.tools.length >= result.tools.length && result.subagent.tools.length > 0) {
+      result.subagent.tools.pop();
+      result.subagent.omittedTools++;
+    } else if (result.tools.length > 0) {
+      result.tools.pop();
+      result.omittedTools++;
+    }
+  }
+  return result;
 }
 
 module.exports = {

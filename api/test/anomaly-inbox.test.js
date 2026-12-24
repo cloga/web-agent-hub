@@ -593,6 +593,27 @@ test('recordRunawayTurn skips info-only alerts and retains full 12 step stats pl
   });
   assert.equal((await store.listAnomalies()).length, 0, 'info-only alert without breach must not record anomaly');
 
+  // Mixed warning + later info alert must still record the warning anomaly.
+  await recordRunawayTurn(store, {
+    memberId: 'owner',
+    sessionId: 's_mixed',
+    hostId: 'h1',
+    turnId: 't_mixed',
+    runaway: {
+      breach: null,
+      latestAlert: { code: 'subagent_step_progress_info', severity: 'info', count: 80, limit: 80, label: '进展正常' },
+      alerts: [
+        { code: 'repeat_tool_nudge', severity: 'warning', count: 3, limit: 3, label: '重复工具告警' },
+        { code: 'subagent_step_progress_info', severity: 'info', count: 80, limit: 80, label: '进展正常' },
+      ],
+      stats: { rootToolCalls: 12, totalSubagentSteps: 80 },
+    },
+  });
+  const mixedRecords = (await store.listAnomalies()).filter((r) => r.sessionId === 's_mixed');
+  assert.equal(mixedRecords.length, 1, 'later info alert must not hide earlier warning anomaly');
+  assert.equal(mixedRecords[0].severity, 'warning');
+  assert.equal(JSON.parse(mixedRecords[0].sample).code, 'repeat_tool_nudge');
+
   await recordRunawayTurn(store, {
     memberId: 'owner',
     sessionId: 's_full',

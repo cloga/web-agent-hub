@@ -2535,7 +2535,8 @@ export class WebAgentHubBridge {
     const runawayGuard = (!ordinaryDirectChat || Object.keys(this.runawayBudgets).length > 0) ? createTurnRunawayGuard({
       ...this.runawayBudgets,
       onWarn: (alert) => {
-        activeState.runawayAlert = alert;
+        const rank = (s) => (s === 'error' ? 2 : s === 'info' ? 0 : 1);
+        if (!activeState.runawayAlert || rank(alert.severity) >= rank(activeState.runawayAlert.severity)) activeState.runawayAlert = alert;
         this._publishToolProgress(sessionId, turnId, alert.label, {
           ...(participantId ? { participantId } : {}),
           runawayAlert: alert,

@@ -241,4 +241,21 @@ test('subagentToolBreakdown sanitizes without root tools, projects through Memor
   assert.equal(azSummary.subagent.totals.calls, 5);
   assert.equal(azSummary.subagent.totals.actionableFailures, 2);
   assert.equal(azSummary.subagent.topFailing[0].tool, 'powershell');
+
+  // Worst-case 40 root + 40 subagent tools across multiple turns must stay within MAX_REPORT_BYTES (32 KiB).
+  const makeBatch = (prefix, offset, count) => Array.from({ length: count }, (_, i) => ({
+    tool: `${prefix}_very_long_mcp_tool_name_${String(offset + i).padStart(2, '0')}`,
+    calls: 100 - (offset + i),
+    failures: { tool_error: (offset + i) % 5, timeout: (offset + i) % 3 },
+    durations: { count: 10, totalMs: 5000, maxMs: 900, buckets: [2, 3, 2, 2, 1] },
+  }));
+  const heavy = summarizeToolTelemetry([
+    { toolTelemetryJson: JSON.stringify(makeBatch('root', 0, 15)), subagentToolTelemetryJson: JSON.stringify(makeBatch('sub', 0, 15)) },
+    { toolTelemetryJson: JSON.stringify(makeBatch('root', 15, 15)), subagentToolTelemetryJson: JSON.stringify(makeBatch('sub', 15, 15)) },
+    { toolTelemetryJson: JSON.stringify(makeBatch('root', 30, 10)), subagentToolTelemetryJson: JSON.stringify(makeBatch('sub', 30, 10)) },
+  ]);
+  const heavyBody = { windowHours: 24, since: '2026-12-23T00:00:00.000Z', until: '2026-12-24T00:00:00.000Z', scannedSessions: 50, scannedMessages: 500, truncated: false, ...heavy };
+  assert.ok(Buffer.byteLength(JSON.stringify(heavyBody)) <= MAX_REPORT_BYTES, '40+40 tool report must stay within MAX_REPORT_BYTES');
+  assert.equal(heavy.tools.length + heavy.omittedTools, 40);
+  assert.equal(heavy.subagent.tools.length + heavy.subagent.omittedTools, 40);
 });
