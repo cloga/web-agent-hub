@@ -34,6 +34,7 @@ import {
 import { TOOL_TRACE_ID_LIMIT, ToolTrace } from './tool-trace.mjs';
 import { createTurnTraceTracker } from './turnTrace.mjs';
 import { createTurnRunawayGuard } from './runawayGuard.mjs';
+import { buildTurnStepTelemetry, createSubagentStepCounter, recordSubagentToolTrace } from './stepTelemetry.mjs';
 import { createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
 import { VERIFICATION_STRATEGIES, createPrReadyTool, executeHostPrMerge } from './premerge.mjs';
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
@@ -2556,10 +2557,8 @@ export class WebAgentHubBridge {
         }
       },
     }) : null;
-    const runawayTelemetry = () => {
-      const snap = runawayGuard?.snapshot();
-      return (snap?.breach || snap?.alerts.length > 0) ? snap : null;
-    };
+    const subagentToolTrace = new ToolTrace();
+    const passiveStepCounter = runawayGuard ? null : createSubagentStepCounter();
     const emitTool = (label, lifecycle) => {
       if (!mayProduceFiles && (lifecycle?.phase === 'start' || lifecycle?.phase === 'finish')) {
         const name = String(lifecycle.name || '').trim().toLowerCase();
@@ -2831,7 +2830,8 @@ export class WebAgentHubBridge {
         },
         onTool: emitTool,
         ...(projectId ? { projectId } : {}), hostId: this.hostId, onWorkflowUpdate: (p) => this.reportWorkflowUpdate(p),
-        ...(runawayGuard ? { runawayGuard, onSubagentEvent: (event) => runawayGuard.observeSubagentEvent(event) } : {}),
+        ...(runawayGuard ? { runawayGuard } : {}),
+        onSubagentEvent: (event) => { recordSubagentToolTrace(subagentToolTrace, event, passiveStepCounter); return runawayGuard?.observeSubagentEvent(event); },
         ...((copilotDirectChat || (this.capabilities?.supportsQuestions === true && !payload.isRoom && !payload.isSuperMaster)) && !activeState.suppressStreamPublish && executionMode !== 'no_tools' ? {
           onQuestion: (request) => this._requestCopilotQuestion(request, {
             sessionId, participantId, turnId, signal: abortController.signal,
@@ -2961,7 +2961,7 @@ export class WebAgentHubBridge {
           ...(rawTel && rawTel.agentModeFallback === true ? { agentModeFallback: true } : {}),
           ...(rawTel?.copilotAccount?.trim?.() ? { copilotAccount: rawTel.copilotAccount.trim() } : {}),
           ...(mergedDelegatedEffort ? { delegatedMaxEffort: mergedDelegatedEffort } : {}),
-          ...(runawayTelemetry() ? { runaway: runawayTelemetry() } : {}),
+          ...buildTurnStepTelemetry(runawayGuard, subagentToolTrace, { passiveCounter: passiveStepCounter, rootToolCalls: toolTrace.totalCount }),
           ...interactiveTelemetry(Math.max(0, runnerCompletedAt - startedAt)),
         },
         result, rawTel, adapterType: this.adapterType, adapterVersion: this.version,
@@ -3001,10 +3001,10 @@ export class WebAgentHubBridge {
       const finishReason = timedOut ? 'timed_out' : (abortController.signal.aborted && !runawayBreach ? 'stopped' : 'failed');
       const durationMs = Math.max(0, Date.now() - startedAt);
       const baseTurnTelemetry = interactiveTelemetry(durationMs);
-      const runaway = runawayTelemetry();
-      const hasFailBase = Boolean(baseTurnTelemetry || runaway || err?.telemetry);
+      const stepTelemetry = buildTurnStepTelemetry(runawayGuard, subagentToolTrace, { passiveCounter: passiveStepCounter, rootToolCalls: activeState.trace.summary().totalCount });
+      const hasFailBase = Boolean(baseTurnTelemetry || Object.keys(stepTelemetry).length || err?.telemetry);
       const turnTelemetry = hasFailBase
-        ? enrichTurnTelemetry({ baseTelemetry: { ...(baseTurnTelemetry || {}), ...(runaway ? { runaway } : {}) }, result: err, rawTel: err?.telemetry, adapterType: this.adapterType, adapterVersion: this.version, finishReason, runawaySnap: runawayGuard?.snapshot() })
+        ? enrichTurnTelemetry({ baseTelemetry: { ...(baseTurnTelemetry || {}), ...stepTelemetry }, result: err, rawTel: err?.telemetry, adapterType: this.adapterType, adapterVersion: this.version, finishReason, runawaySnap: runawayGuard?.snapshot() })
         : undefined;
       const telemetryToolCalls = err && err.telemetry && Number.isFinite(Number(err.telemetry.toolCalls))
         ? Number(err.telemetry.toolCalls)

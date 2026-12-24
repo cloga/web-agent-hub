@@ -30,6 +30,13 @@ function extractTurnTelemetrySummary(turnTelemetry) {
   if (turnTelemetry.agentModeFallback === true) out.agentModeFallback = true;
   const turnProfile = boundedStr(turnTelemetry.turnProfile, 60);
   if (turnProfile) out.turnProfile = turnProfile;
+  const stepStats = turnTelemetry.stepStats || turnTelemetry.runaway?.stats;
+  if (stepStats && typeof stepStats === 'object') {
+    for (const key of ['subagentCount', 'totalSubagentSteps', 'maxSubagentSteps', 'leaseRenewals', 'nonConvergingStreaks']) {
+      const val = finiteNonNeg(stepStats[key]);
+      if (val !== undefined) out[key] = val;
+    }
+  }
   return out;
 }
 

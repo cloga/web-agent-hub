@@ -226,3 +226,91 @@ test('ranking places cost friction before reliability without inventing performa
   assert.equal(regressed.bottlenecks[0].metric, 'codingP50Ms');
   assert.deepEqual(regressed.bottlenecks[0].deltaVsLastBaseline, { previous: 36000, current: 612000, delta: 576000 });
 });
+
+test('flywheel aggregates stepBaseline and subagent toolHealth when present and omits when absent (#762)', async () => {
+  const store = await fixture();
+  const baseReport = (await loadTelemetryFlywheel({ store, member, nowMs: NOW, repoFilter: REPO })).report;
+  assert.equal(baseReport.reviewFriction.stepBaseline, undefined);
+  assert.equal(baseReport.toolHealth.subagent, undefined);
+
+  await store.appendMessage('sm', {
+    role: 'assistant',
+    content: 'turn with subagents 1',
+    senderHostId: 'shared',
+    createdAt: iso(-0.8),
+    reasoningMeta: {
+      toolCalls: 4,
+      durationMs: 12000,
+      stepStats: {
+        rootToolCalls: 4,
+        subagentCount: 2,
+        totalSubagentSteps: 18,
+        maxSubagentSteps: 11,
+        leaseRenewals: 2,
+        nonConvergingStreaks: 1,
+        subagentStepsByRole: { explore: 7, implementation: 11 },
+      },
+      subagentToolBreakdown: [
+        { tool: 'grep', calls: 5, failures: { timeout: 1 }, latency: { buckets: [0, 0, 0, 0, 0, 1], totalMs: 2100, maxMs: 2100 } },
+      ],
+      subagentToolBreakdownTruncated: true,
+    },
+  });
+  await store.appendMessage('sm', {
+    role: 'assistant',
+    content: 'turn with subagents 2',
+    senderHostId: 'shared',
+    createdAt: iso(-0.5),
+    reasoningMeta: {
+      toolCalls: 3,
+      durationMs: 9000,
+      stepStats: {
+        rootToolCalls: 3,
+        subagentCount: 1,
+        totalSubagentSteps: 6,
+        maxSubagentSteps: 6,
+        leaseRenewals: 1,
+        nonConvergingStreaks: 0,
+        subagentStepsByRole: { critic: 6 },
+      },
+      subagentToolBreakdown: [
+        { tool: 'view', calls: 3 },
+      ],
+    },
+  });
+  await store.appendMessage('sm', {
+    role: 'assistant',
+    content: 'root-only stepStats turn',
+    senderHostId: 'shared',
+    createdAt: iso(-0.4),
+    reasoningMeta: {
+      toolCalls: 2,
+      durationMs: 3000,
+      stepStats: {
+        rootToolCalls: 2,
+        subagentCount: 0,
+        totalSubagentSteps: 0,
+        maxSubagentSteps: 0,
+        leaseRenewals: 0,
+        nonConvergingStreaks: 0,
+      },
+    },
+  });
+
+  const { report } = await loadTelemetryFlywheel({ store, member, nowMs: NOW, repoFilter: REPO });
+  assert.deepEqual(report.reviewFriction.stepBaseline, {
+    sampledTurns: 3,
+    turnsWithSubagents: 2,
+    avgSubagentSteps: 12,
+    maxSubagentSteps: 11,
+    totalLeaseRenewals: 3,
+    totalNonConvergingStreaks: 1,
+    subagentStepsByRole: { explore: 7, implementation: 11, critic: 6 },
+  });
+  assert.equal(report.toolHealth.subagent.totalCalls, 8);
+  assert.equal(report.toolHealth.subagent.actionableFailures, 1);
+  assert.equal(report.toolHealth.subagent.sampledTurns, 2);
+  assert.equal(report.toolHealth.subagent.partialTurns, 1);
+  assert.equal(report.toolHealth.subagent.topFailing[0].tool, 'grep');
+  assert.equal(report.toolHealth.subagent.topSlow[0].p95Ms, 2100);
+});

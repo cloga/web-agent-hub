@@ -22,12 +22,18 @@ export const DEFAULT_SUBAGENT_STEP_WARN = 80;
 export const DEFAULT_SUBAGENT_STEP_CAP = 0;
 export const DEFAULT_CRITIC_SUBAGENT_STEP_WARN = 60;
 export const DEFAULT_CRITIC_SUBAGENT_STEP_CAP = 0;
+export const DEFAULT_EXPLORE_SUBAGENT_STEP_WARN = 50;
+export const DEFAULT_EXPLORE_SUBAGENT_STEP_CAP = 0;
+export const DEFAULT_IMPLEMENTATION_SUBAGENT_STEP_WARN = 120;
+export const DEFAULT_IMPLEMENTATION_SUBAGENT_STEP_CAP = 0;
 export const DEFAULT_CRITIC_ROUND_WARN = 3;
 export const DEFAULT_CRITIC_ROUND_CAP = 0;
 export const DEFAULT_PROGRESS_LEASE_WINDOW = 50;
 export const DEFAULT_PROGRESS_LEASE_MAX_ZERO_WINDOWS = 3;
 export const DEFAULT_CONVERGENCE_WINDOW_LIMIT = 3;
 export const DEFAULT_MAX_BUDGET_RENEWALS = 3;
+
+export const SUBAGENT_ROLES = Object.freeze(['critic', 'explore', 'implementation', 'general']);
 
 const MAX_ALERTS = 8;
 const MAX_TRACKED_SUBAGENTS = 64;
@@ -38,7 +44,9 @@ const WRAPUP_GRACE_MS = 15_000;
 const WRAPUP_GRACE_ATTEMPTS = 2;
 const WRAPUP_INSTRUCTION = 'Stop calling exploratory or write tools. Return your final summary or structured verdict now as a concise Checkpoint handoff with: (1) completed work & verification status, (2) branch/worktree/PR links & key files, and (3) remaining items or concrete blocker & next step.';
 const CHECKPOINT_WRAPUP_INSTRUCTION = 'Soft-brake checkpoint reached. Stop exploratory or rework tool calls. Preserve or commit verified incremental work if safe, then return a concise Checkpoint handoff with: (1) completed work & verification status, (2) branch/worktree/PR links & key files, and (3) concrete blocker or non-converging failure & next step.';
-const CRITIC_SUBAGENT_RE = /(?:^|[^a-z])(?:critic|code[-_ ]?review(?:er)?|security[-_ ]?review(?:er)?)(?:[^a-z]|$)/i;
+const CRITIC_SUBAGENT_RE = /(?:^|[^a-z])(?:critic|code[-_ ]?review(?:er)?|security[-_ ]?review(?:er)?|rubber[-_ ]?duck)(?:[^a-z]|$)/i;
+const EXPLORE_SUBAGENT_RE = /(?:^|[^a-z])(?:explore|research|investigat(?:e|or|ion)?|audit)(?:[^a-z]|$)/i;
+const IMPLEMENTATION_SUBAGENT_RE = /(?:^|[^a-z])(?:general[-_ ]?purpose|impl(?:ement(?:ation)?)?|refactor|cleanup|pr\d+)(?:[^a-z]|$)/i;
 
 function remember(map, key, value, limit) {
   if (!map.has(key) && map.size >= limit) map.delete(map.keys().next().value);
@@ -54,6 +62,19 @@ function parseBudget(raw, fallback) {
 
 export function isCriticSubagentLabel(label) {
   return CRITIC_SUBAGENT_RE.test(String(label || '').trim());
+}
+
+function matchSubagentRole(text) {
+  const s = String(text || '').trim();
+  if (!s) return '';
+  if (CRITIC_SUBAGENT_RE.test(s)) return 'critic';
+  if (EXPLORE_SUBAGENT_RE.test(s)) return 'explore';
+  if (IMPLEMENTATION_SUBAGENT_RE.test(s)) return 'implementation';
+  return '';
+}
+
+export function classifySubagentRole(label, agentType = '') {
+  return matchSubagentRole(agentType) || matchSubagentRole(label) || 'general';
 }
 
 function sanitizeSubagentLabel(label) {
@@ -72,17 +93,25 @@ export function resolveRunawayBudgets({
   subagentStepCap,
   criticSubagentStepWarn,
   criticSubagentStepCap,
+  exploreSubagentStepWarn,
+  exploreSubagentStepCap,
+  implementationSubagentStepWarn,
+  implementationSubagentStepCap,
   criticRoundWarn,
   criticRoundCap,
   progressLeaseWindow,
   progressLeaseMaxZeroWindows,
   convergenceWindowLimit,
 } = {}) {
+  const resolvedSubagentStepWarn = parseBudget(subagentStepWarn ?? env?.HUB_SUBAGENT_STEP_WARN, DEFAULT_SUBAGENT_STEP_WARN);
+  const resolvedSubagentStepCap = parseBudget(subagentStepCap ?? env?.HUB_SUBAGENT_STEP_CAP, DEFAULT_SUBAGENT_STEP_CAP);
+  const fallbackRoleWarn = subagentStepWarn !== undefined ? resolvedSubagentStepWarn : null;
+  const fallbackRoleCap = subagentStepCap !== undefined ? resolvedSubagentStepCap : null;
   return {
     toolCallWarn: parseBudget(toolCallWarn ?? env?.HUB_TURN_TOOL_CALL_WARN, DEFAULT_TURN_TOOL_CALL_WARN),
     toolCallCap: parseBudget(toolCallCap ?? env?.HUB_TURN_TOOL_CALL_CAP, DEFAULT_TURN_TOOL_CALL_CAP),
-    subagentStepWarn: parseBudget(subagentStepWarn ?? env?.HUB_SUBAGENT_STEP_WARN, DEFAULT_SUBAGENT_STEP_WARN),
-    subagentStepCap: parseBudget(subagentStepCap ?? env?.HUB_SUBAGENT_STEP_CAP, DEFAULT_SUBAGENT_STEP_CAP),
+    subagentStepWarn: resolvedSubagentStepWarn,
+    subagentStepCap: resolvedSubagentStepCap,
     criticSubagentStepWarn: parseBudget(
       criticSubagentStepWarn ?? env?.HUB_CRITIC_SUBAGENT_STEP_WARN,
       DEFAULT_CRITIC_SUBAGENT_STEP_WARN,
@@ -90,6 +119,22 @@ export function resolveRunawayBudgets({
     criticSubagentStepCap: parseBudget(
       criticSubagentStepCap ?? env?.HUB_CRITIC_SUBAGENT_STEP_CAP,
       DEFAULT_CRITIC_SUBAGENT_STEP_CAP,
+    ),
+    exploreSubagentStepWarn: parseBudget(
+      exploreSubagentStepWarn ?? env?.HUB_EXPLORE_SUBAGENT_STEP_WARN,
+      fallbackRoleWarn ?? DEFAULT_EXPLORE_SUBAGENT_STEP_WARN,
+    ),
+    exploreSubagentStepCap: parseBudget(
+      exploreSubagentStepCap ?? env?.HUB_EXPLORE_SUBAGENT_STEP_CAP,
+      fallbackRoleCap ?? DEFAULT_EXPLORE_SUBAGENT_STEP_CAP,
+    ),
+    implementationSubagentStepWarn: parseBudget(
+      implementationSubagentStepWarn ?? env?.HUB_IMPLEMENTATION_SUBAGENT_STEP_WARN,
+      fallbackRoleWarn ?? DEFAULT_IMPLEMENTATION_SUBAGENT_STEP_WARN,
+    ),
+    implementationSubagentStepCap: parseBudget(
+      implementationSubagentStepCap ?? env?.HUB_IMPLEMENTATION_SUBAGENT_STEP_CAP,
+      fallbackRoleCap ?? DEFAULT_IMPLEMENTATION_SUBAGENT_STEP_CAP,
     ),
     criticRoundWarn: parseBudget(criticRoundWarn ?? env?.HUB_CRITIC_ROUND_WARN, DEFAULT_CRITIC_ROUND_WARN),
     criticRoundCap: parseBudget(criticRoundCap ?? env?.HUB_CRITIC_ROUND_CAP, DEFAULT_CRITIC_ROUND_CAP),
@@ -129,25 +174,47 @@ export function createTurnRunawayGuard({
   let maxZeroProgressWindows = 0;
   let nonConvergingStreaks = 0;
   let checkpointsEmitted = 0;
+  let subagentCount = 0;
+  let archivedSubagentSteps = 0;
+  const archivedStepsByRole = { critic: 0, explore: 0, implementation: 0, general: 0 };
+  const subagentCountByRoleMap = { critic: 0, explore: 0, implementation: 0, general: 0 };
   let criticRoundWarned = false;
   let breach = null;
   let latestAlert = null;
   const alerts = [];
-  const newScope = (label, isSubagent = false) => ({
-    label, isSubagent, steps: 0, sequence: 0, warned: false, started: false, ids: new Map(),
+  const newScope = (label, isSubagent = false, role = 'general') => ({
+    label, isSubagent, role, steps: 0, sequence: 0, warned: false, progressInfoEmitted: false, started: false, ids: new Map(),
     waiting: [], window: [], patterns: new Map(), notice: undefined,
-    leaseCalls: 0, zeroProgressWindows: 0, leaseNudged: false, lastProgressSignature: '',
+    leaseCalls: 0, leaseRenewals: 0, zeroProgressWindows: 0, leaseNudged: false, lastProgressSignature: '',
     convergence: { fingerprint: '', minFailureCount: Infinity, streak: 0, nudged: false },
     hasProgressSinceRenew: false, budgetRenewals: 0,
     wrapup: null, wrapupAttempts: 0, wrapupDeadline: 0, wrapupNotice: undefined, graceIds: new Map(),
     contained: false,
   });
-  const root = newScope('', false);
+  const root = newScope('', false, 'general');
   const subagents = new Map();
   const subKey = (id) => typeof id === 'string' && id.length <= 256 ? id : '';
-  const getScope = (key, label) => {
+  const subFields = (scope) => (scope.isSubagent
+    ? { ...(scope.label ? { subagentLabel: scope.label } : {}), subagentRole: scope.role }
+    : {});
+  const archiveSubagentScope = (scope) => {
+    if (!scope || !scope.isSubagent) return;
+    archivedSubagentSteps += scope.steps;
+    archivedStepsByRole[scope.role] = (archivedStepsByRole[scope.role] || 0) + scope.steps;
+  };
+  const getScope = (key, label, role = 'general') => {
     if (!key) return root;
-    if (!subagents.has(key)) remember(subagents, key, newScope(label, true), MAX_TRACKED_SUBAGENTS);
+    if (!subagents.has(key)) {
+      if (subagents.size >= MAX_TRACKED_SUBAGENTS) {
+        const oldestKey = subagents.keys().next().value;
+        archiveSubagentScope(subagents.get(oldestKey));
+        subagents.delete(oldestKey);
+      }
+      const created = newScope(label, true, role);
+      subagents.set(key, created);
+      subagentCount += 1;
+      subagentCountByRoleMap[role] = (subagentCountByRoleMap[role] || 0) + 1;
+    }
     return subagents.get(key);
   };
   const activeWrapup = (scope) => root.wrapup || scope.wrapup;
@@ -221,7 +288,7 @@ export function createTurnRunawayGuard({
       if (!target.contained) {
         target.contained = true;
         containedSubagents += 1;
-        const { abortCode, description, count, limit, subagentLabel } = target.wrapup;
+        const { abortCode, description, count, limit, subagentLabel, subagentRole } = target.wrapup;
         const containedAlert = {
           code: `${abortCode}_contained`,
           stage: 'contained',
@@ -229,6 +296,7 @@ export function createTurnRunawayGuard({
           count,
           limit,
           ...(subagentLabel ? { subagentLabel } : {}),
+          ...(subagentRole ? { subagentRole } : target.isSubagent ? { subagentRole: target.role } : {}),
           label: `子代理已隔离止损：${description}，已拦截其后续工具调用并等待检查点交接，主会话继续运行。`,
         };
         recordAlert(containedAlert);
@@ -236,7 +304,7 @@ export function createTurnRunawayGuard({
       }
       return null;
     }
-    const { abortCode, description, loop, checkpointReason, count, limit, subagentLabel } = target.wrapup;
+    const { abortCode, description, loop, checkpointReason, count, limit, subagentLabel, subagentRole } = target.wrapup;
     const prefix = checkpointReason === 'progress_lease'
       ? '进展租约熔断'
       : checkpointReason === 'non_converging_rework'
@@ -247,6 +315,7 @@ export function createTurnRunawayGuard({
     breach = {
       code: abortCode, stage: 'breach', severity: 'error', count, limit,
       ...(subagentLabel ? { subagentLabel } : {}),
+      ...(subagentRole ? { subagentRole } : target.isSubagent ? { subagentRole: target.role } : {}),
       label: `${prefix}：${description}，收尾后仍在调用工具，已中止本轮。`,
     };
     recordAlert(breach);
@@ -259,6 +328,7 @@ export function createTurnRunawayGuard({
     scope.zeroProgressWindows = 0;
     scope.leaseNudged = false;
     scope.hasProgressSinceRenew = true;
+    scope.leaseRenewals += 1;
     leaseRenewals += 1;
   };
 
@@ -268,7 +338,7 @@ export function createTurnRunawayGuard({
     scope.leaseCalls = 0;
     scope.zeroProgressWindows += 1;
     maxZeroProgressWindows = Math.max(maxZeroProgressWindows, scope.zeroProgressWindows);
-    const sub = scope.label ? { subagentLabel: scope.label } : {};
+    const sub = subFields(scope);
     const who = scope.label ? `子代理 ${scope.label}` : '本轮执行';
     if (scope.zeroProgressWindows >= progressLeaseMaxZeroWindows) {
       return enterWrapup(
@@ -331,7 +401,7 @@ export function createTurnRunawayGuard({
         nonConvergingStreaks = Math.max(nonConvergingStreaks, conv.streak);
         const { convergenceWindowLimit } = budgets;
         if (convergenceWindowLimit <= 0) return null;
-        const sub = scope.label ? { subagentLabel: scope.label } : {};
+        const sub = subFields(scope);
         const who = scope.label ? `子代理 ${scope.label}` : '本轮执行';
         if (conv.streak >= convergenceWindowLimit) {
           return enterWrapup(
@@ -363,7 +433,7 @@ export function createTurnRunawayGuard({
   };
 
   const budgetAlert = (scope, code, count, warnLimit, baseCap, what, capExceeded, warnExceeded, warnOnce = true, { allowRenewal = false } = {}) => {
-    const sub = scope.label ? { subagentLabel: scope.label } : {};
+    const sub = subFields(scope);
     const capLimit = allowRenewal ? effectiveStepCap(scope, baseCap) : baseCap;
     const isCapExceeded = allowRenewal ? (capLimit > 0 && count >= capLimit) : capExceeded;
     if (capLimit > 0 && isCapExceeded) {
@@ -387,6 +457,26 @@ export function createTurnRunawayGuard({
         `${what}达到安全上限（${count}/${capLimit}）`, `${code}_cap`);
     }
     if (warnOnce && warnLimit > 0 && warnExceeded) {
+      const hasFreshProgress = allowRenewal
+        && scope.hasProgressSinceRenew
+        && scope.zeroProgressWindows === 0
+        && scope.convergence.streak < 2;
+      if (hasFreshProgress) {
+        if (!scope.progressInfoEmitted) {
+          scope.progressInfoEmitted = true;
+          return emitWarning(scope, {
+            code: `${code}_progress_info`,
+            stage: 'progress_info',
+            severity: 'info',
+            count,
+            limit: warnLimit,
+            leaseRenewals: scope.leaseRenewals,
+            ...sub,
+            label: `运行进度提示：${what}已达 ${count}（进展正常，已续约 ${scope.leaseRenewals} 次），继续监控。`,
+          }, '');
+        }
+        return null;
+      }
       return emitWarning(scope, {
         code: `${code}_warn`, stage: 'nudge', severity: 'warning', count, limit: warnLimit, ...sub,
         label: `运行预算告警：${what}已达 ${count}（提醒阈值 ${warnLimit}），尚未判定为循环。`,
@@ -405,7 +495,7 @@ export function createTurnRunawayGuard({
       const loop = detectLoop(scope.window);
       if (loop) {
         const { code, count, limit, description, key } = loop;
-        const details = { count, limit, ...(scope.label ? { subagentLabel: scope.label } : {}) };
+        const details = { count, limit, ...subFields(scope) };
         const nudgedAt = scope.patterns.get(key);
         if (nudgedAt === undefined) {
           remember(scope.patterns, key, scope.sequence, MAX_PATTERNS);
@@ -520,6 +610,35 @@ export function createTurnRunawayGuard({
     });
   };
 
+  const roleBudgets = (role) => {
+    if (role === 'critic') {
+      return {
+        code: 'critic_subagent_step',
+        warn: budgets.criticSubagentStepWarn,
+        cap: budgets.criticSubagentStepCap,
+      };
+    }
+    if (role === 'explore') {
+      return {
+        code: 'subagent_step',
+        warn: budgets.exploreSubagentStepWarn,
+        cap: budgets.exploreSubagentStepCap,
+      };
+    }
+    if (role === 'implementation') {
+      return {
+        code: 'subagent_step',
+        warn: budgets.implementationSubagentStepWarn,
+        cap: budgets.implementationSubagentStepCap,
+      };
+    }
+    return {
+      code: 'subagent_step',
+      warn: budgets.subagentStepWarn,
+      cap: budgets.subagentStepCap,
+    };
+  };
+
   const observeSubagentEvent = (event) => {
     if (breach || !event || typeof event !== 'object') return null;
     const { type, toolName } = event;
@@ -527,12 +646,28 @@ export function createTurnRunawayGuard({
     const key = subKey(event.subId);
     if (type === 'tool_finish') return key ? observeToolFinish(event) : null;
     if (type === 'completed' || type === 'failed') {
-      if (key) subagents.delete(key);
+      if (key && subagents.has(key)) {
+        archiveSubagentScope(subagents.get(key));
+        subagents.delete(key);
+      }
       return null;
     }
     if (type !== 'started' && type !== 'step') return null;
-    const scope = getScope(key || label, label);
-    const isCritic = typeof event.isCritic === 'boolean' ? event.isCritic : isCriticSubagentLabel(label);
+    const classifiedRole = classifySubagentRole(label, event.agentType || '');
+    const resolvedRole = typeof event.isCritic === 'boolean'
+      ? (event.isCritic ? 'critic' : (classifiedRole === 'critic' ? 'general' : classifiedRole))
+      : classifiedRole;
+    const scopeKey = key || label;
+    const existed = subagents.has(scopeKey);
+    const scope = getScope(scopeKey, label, resolvedRole);
+    if (existed && scope.isSubagent && scope.role !== resolvedRole) {
+      if (typeof event.isCritic === 'boolean' || event.agentType || scope.role === 'general') {
+        subagentCountByRoleMap[scope.role] = Math.max(0, (subagentCountByRoleMap[scope.role] || 0) - 1);
+        scope.role = resolvedRole;
+        subagentCountByRoleMap[scope.role] = (subagentCountByRoleMap[scope.role] || 0) + 1;
+      }
+    }
+    const isCritic = scope.role === 'critic';
     if (type === 'started') {
       if (scope.started && key) return null;
       scope.started = true;
@@ -553,9 +688,8 @@ export function createTurnRunawayGuard({
     maxSubagentSteps = Math.max(steps, maxSubagentSteps);
     if (isCritic) maxCriticSubagentSteps = Math.max(steps, maxCriticSubagentSteps);
     if (activeWrapup(scope)) return startAlert;
-    const warn = isCritic ? budgets.criticSubagentStepWarn : budgets.subagentStepWarn;
-    const cap = isCritic ? budgets.criticSubagentStepCap : budgets.subagentStepCap;
-    const alert = budgetAlert(scope, isCritic ? 'critic_subagent_step' : 'subagent_step', steps, warn, cap,
+    const { code, warn, cap } = roleBudgets(scope.role);
+    const alert = budgetAlert(scope, code, steps, warn, cap,
       `子代理 ${scope.label} 的工具步数`, steps >= cap, steps >= warn, !scope.warned, { allowRenewal: true });
     if (alert && alert.stage === 'nudge') scope.warned = true;
     return alert || startAlert;
@@ -603,22 +737,40 @@ export function createTurnRunawayGuard({
     isBreached: () => Boolean(breach),
     getLatestAlert: () => latestAlert,
     getBreach: () => breach,
-    snapshot: () => ({
-      latestAlert,
-      alerts: [...alerts],
-      breach,
-      stats: {
-        rootToolCalls,
-        maxSubagentSteps,
-        maxCriticSubagentSteps,
-        criticRounds,
-        leaseRenewals,
-        budgetRenewals,
-        containedSubagents,
-        maxZeroProgressWindows,
-        nonConvergingStreaks,
-        checkpointsEmitted,
-      },
-    }),
+    snapshot: () => {
+      let totalSubagentSteps = archivedSubagentSteps;
+      const stepsByRoleAcc = { ...archivedStepsByRole };
+      for (const scope of subagents.values()) {
+        totalSubagentSteps += scope.steps;
+        stepsByRoleAcc[scope.role] = (stepsByRoleAcc[scope.role] || 0) + scope.steps;
+      }
+      const subagentStepsByRole = {};
+      const subagentCountByRole = {};
+      for (const role of SUBAGENT_ROLES) {
+        if (stepsByRoleAcc[role] > 0) subagentStepsByRole[role] = stepsByRoleAcc[role];
+        if (subagentCountByRoleMap[role] > 0) subagentCountByRole[role] = subagentCountByRoleMap[role];
+      }
+      return {
+        latestAlert,
+        alerts: [...alerts],
+        breach,
+        stats: {
+          rootToolCalls,
+          maxSubagentSteps,
+          maxCriticSubagentSteps,
+          criticRounds,
+          leaseRenewals,
+          budgetRenewals,
+          containedSubagents,
+          maxZeroProgressWindows,
+          nonConvergingStreaks,
+          checkpointsEmitted,
+          subagentCount,
+          totalSubagentSteps,
+          subagentStepsByRole,
+          subagentCountByRole,
+        },
+      };
+    },
   };
 }

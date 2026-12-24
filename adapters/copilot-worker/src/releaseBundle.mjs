@@ -65,6 +65,7 @@ export const INCLUDE_FILES = [
   'adapters/shared/runawayFingerprints.mjs',
   'adapters/shared/runawayGuard.mjs',
   'adapters/shared/sleepInhibitor.mjs',
+  'adapters/shared/stepTelemetry.mjs',
   'adapters/shared/toolGuards.mjs',
   'adapters/shared/tool-telemetry.mjs',
   'adapters/shared/tool-trace.mjs',

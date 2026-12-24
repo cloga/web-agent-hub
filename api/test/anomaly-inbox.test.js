@@ -575,3 +575,67 @@ test('handleAppendMessage records runaway_turn telemetry once and skips duplicat
     resetStoreForTest();
   }
 });
+
+test('recordRunawayTurn skips info-only alerts and retains full 12 step stats plus subagentStepsByRole (#762)', async () => {
+  const store = new MemoryStore();
+
+  await recordRunawayTurn(store, {
+    memberId: 'owner',
+    sessionId: 's_info',
+    hostId: 'h1',
+    turnId: 't_info',
+    runaway: {
+      breach: null,
+      latestAlert: { code: 'progress_checkpoint', severity: 'info', count: 25, limit: 50, label: '进展正常，续期预算' },
+      alerts: [{ code: 'progress_checkpoint', severity: 'info', count: 25, limit: 50 }],
+      stats: { rootToolCalls: 25, leaseRenewals: 1 },
+    },
+  });
+  assert.equal((await store.listAnomalies()).length, 0, 'info-only alert without breach must not record anomaly');
+
+  await recordRunawayTurn(store, {
+    memberId: 'owner',
+    sessionId: 's_full',
+    hostId: 'h1',
+    turnId: 't_full',
+    runaway: {
+      breach: null,
+      latestAlert: { code: 'non_converging_warn', severity: 'warning', count: 3, limit: 3, label: '连续无收敛告警' },
+      alerts: [{ code: 'non_converging_warn', severity: 'warning', count: 3, limit: 3 }],
+      stats: {
+        rootToolCalls: 44,
+        subagentCount: 3,
+        totalSubagentSteps: 61,
+        maxSubagentSteps: 28,
+        maxCriticSubagentSteps: 20,
+        criticRounds: 2,
+        leaseRenewals: 5,
+        budgetRenewals: 2,
+        containedSubagents: 1,
+        maxZeroProgressWindows: 3,
+        nonConvergingStreaks: 2,
+        checkpointsEmitted: 4,
+        subagentStepsByRole: { critic: 20, explore: 13, implementation: 28, general: 0, ignored: 99 },
+      },
+    },
+  });
+
+  const records = (await store.listAnomalies()).filter((r) => r.sessionId === 's_full');
+  assert.equal(records.length, 1);
+  const sample = JSON.parse(records[0].sample);
+  assert.deepEqual(sample.stats, {
+    rootToolCalls: 44,
+    subagentCount: 3,
+    totalSubagentSteps: 61,
+    maxSubagentSteps: 28,
+    maxCriticSubagentSteps: 20,
+    criticRounds: 2,
+    leaseRenewals: 5,
+    budgetRenewals: 2,
+    containedSubagents: 1,
+    maxZeroProgressWindows: 3,
+    nonConvergingStreaks: 2,
+    checkpointsEmitted: 4,
+    subagentStepsByRole: { critic: 20, explore: 13, implementation: 28 },
+  });
+});

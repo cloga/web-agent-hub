@@ -159,11 +159,37 @@ idle stall checks. Both adapters share `adapters/shared/runawayGuard.mjs` inside
   multi-phase turns rely on loop/progress-lease/convergence guards unless an
   operator opts in).
 - **Single subagent steps** (Copilot CLI/SDK JSONL/SDK stream, unthrottled per
-  non-lifecycle `tool.execution_start`):
-  - Critic/review subagents: warn at `60` (`HUB_CRITIC_SUBAGENT_STEP_WARN`);
-    hard cap defaults to `0` (`HUB_CRITIC_SUBAGENT_STEP_CAP`).
-  - General subagents: warn at `80` (`HUB_SUBAGENT_STEP_WARN`); hard cap
-    defaults to `0` (`HUB_SUBAGENT_STEP_CAP`).
+  non-lifecycle `tool.execution_start`, classified by role via `classifySubagentRole`
+  checking explicit `agentType` then `label`):
+  - Explore/research/audit subagents (`explore`): warn at `50`
+    (`HUB_EXPLORE_SUBAGENT_STEP_WARN`); hard cap defaults to `0`
+    (`HUB_EXPLORE_SUBAGENT_STEP_CAP`).
+  - Critic/review subagents (`critic`, including `rubber-duck`): warn at `60`
+    (`HUB_CRITIC_SUBAGENT_STEP_WARN`); hard cap defaults to `0`
+    (`HUB_CRITIC_SUBAGENT_STEP_CAP`).
+  - General subagents (`general`): warn at `80` (`HUB_SUBAGENT_STEP_WARN`); hard
+    cap defaults to `0` (`HUB_SUBAGENT_STEP_CAP`).
+  - Implementation subagents (`implementation`, e.g., `general-purpose`, `impl`,
+    `refactor`, `cleanup`, `prN`): warn at `120`
+    (`HUB_IMPLEMENTATION_SUBAGENT_STEP_WARN`); hard cap defaults to `0`
+    (`HUB_IMPLEMENTATION_SUBAGENT_STEP_CAP`).
+- **Progress-aware step budget alerts**: When a root turn or subagent hits its
+  step warn threshold while actively making objective progress (`leaseRenewals > 0`,
+  `zeroProgressWindows === 0`, convergence streak `< 2`), the guard downgrades the
+  notice to an informational `*_progress_info` event (`severity: 'info'`,
+  `stage: 'progress_info'`) with no model wrap-up nudge and does not pollute
+  `turnTelemetry.runaway` / Anomaly Inbox. If progress later stalls, the real
+  `*_warn` nudge still fires once.
+- **Unconditional `stepStats` & `subagentToolBreakdown`**: `WebAgentHubBridge`
+  unconditionally attaches `turnTelemetry.stepStats` (root tool calls, distinct
+  `subagentCount`, `totalSubagentSteps`, `maxSubagentSteps`, `subagentStepsByRole`,
+  lease/budget renewals, checkpoints) whenever any tool or subagent activity
+  occurred—even on healthy turns with zero warnings—and attaches
+  `turnTelemetry.subagentToolBreakdown` aggregated from subagent `step` /
+  `tool_finish` events. Because the upstream DSH Cordis SDK emits generic
+  `tool/call` events without structured `subagent.*` streams, DSH inherits
+  unconditional root `stepStats` while `copilot-worker` also populates subagent
+  step stats and `subagentToolBreakdown`.
 - **Repeated Critic subagent rounds in one turn**: warn above `3` (`2+1`,
   `HUB_CRITIC_ROUND_WARN=3`); hard cap defaults to `0` (`HUB_CRITIC_ROUND_CAP`)
   so legitimate multi-PR orchestration turns are not false-positively killed.

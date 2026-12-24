@@ -300,6 +300,48 @@ function sanitizeResponseEvidence(raw) {
   return model || effort ? { source: raw.source, ...(model ? { model } : {}), ...(effort ? { effort } : {}) } : null;
 }
 
+const STEP_STATS_INT_KEYS = Object.freeze([
+  'rootToolCalls',
+  'subagentCount',
+  'totalSubagentSteps',
+  'maxSubagentSteps',
+  'maxCriticSubagentSteps',
+  'criticRounds',
+  'leaseRenewals',
+  'budgetRenewals',
+  'containedSubagents',
+  'maxZeroProgressWindows',
+  'nonConvergingStreaks',
+  'checkpointsEmitted',
+]);
+const STEP_STATS_ROLES = Object.freeze(['critic', 'explore', 'implementation', 'general']);
+const MAX_STEP_STAT = 100000;
+
+function sanitizeStepStats(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  let anyNonZero = false;
+  for (const key of STEP_STATS_INT_KEYS) {
+    const val = raw[key];
+    if (Number.isSafeInteger(val) && val >= 0 && val <= MAX_STEP_STAT) {
+      out[key] = val;
+      if (val > 0) anyNonZero = true;
+    }
+  }
+  if (raw.subagentStepsByRole && typeof raw.subagentStepsByRole === 'object' && !Array.isArray(raw.subagentStepsByRole)) {
+    const byRole = {};
+    for (const role of STEP_STATS_ROLES) {
+      const val = raw.subagentStepsByRole[role];
+      if (Number.isSafeInteger(val) && val > 0 && val <= MAX_STEP_STAT) {
+        byRole[role] = val;
+        anyNonZero = true;
+      }
+    }
+    if (Object.keys(byRole).length > 0) out.subagentStepsByRole = byRole;
+  }
+  return anyNonZero ? out : null;
+}
+
 function sanitizeTurnTelemetry(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const out = {};
@@ -316,6 +358,8 @@ function sanitizeTurnTelemetry(raw) {
   const toolFailures = boundedInt(raw.toolFailures, 10000);
   if (toolFailures !== null) out.toolFailures = toolFailures;
   Object.assign(out, sanitizeToolExecutionTelemetry(raw, toolFailures ?? 0));
+  const stepStats = sanitizeStepStats(raw.stepStats);
+  if (stepStats) out.stepStats = stepStats;
 
   const reqEffort = normalizeSuperMasterEffort(raw.requestedEffort);
   if (reqEffort) out.requestedEffort = reqEffort;
@@ -402,7 +446,8 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
   }
   if (replyNodeAlias) meta.replyNodeAlias = replyNodeAlias;
   for (const key of ['configuredEffort', 'configuredModel', 'copilotAccount', 'responseEvidence',
-    'toolBreakdown', 'failureKinds', 'actionableToolFailures', 'toolBreakdownTruncated']) {
+    'toolBreakdown', 'failureKinds', 'actionableToolFailures', 'toolBreakdownTruncated',
+    'subagentToolBreakdown', 'subagentToolBreakdownTruncated', 'stepStats']) {
     if (safeTelemetry?.[key] !== undefined) meta[key] = safeTelemetry[key];
   }
   return Object.keys(meta).length > 0 ? meta : null;
@@ -432,7 +477,13 @@ function attachReplyReasoningMeta(entry, {
     fallbackDurationMs,
     replyNodeAlias,
   };
-  if (!leasedSuperMaster && isAssistant && (replyNodeAlias || effectiveRouting || Array.isArray(turnTelemetry?.toolBreakdown))) {
+  if (!leasedSuperMaster && isAssistant && (
+    replyNodeAlias
+    || effectiveRouting
+    || Array.isArray(turnTelemetry?.toolBreakdown)
+    || Array.isArray(turnTelemetry?.subagentToolBreakdown)
+    || Boolean(turnTelemetry?.stepStats)
+  )) {
     entry.reasoningMeta = buildMessageReasoningMeta(input);
   }
   return input;
@@ -610,6 +661,7 @@ module.exports = {
   classifySuperMasterTurnEffort,
   resolveSuperMasterTurnReasoning,
   resolveDerivedRoleReasoningEffort,
+  sanitizeStepStats,
   sanitizeTurnTelemetry,
   buildMessageReasoningMeta,
   attachReplyReasoningMeta,

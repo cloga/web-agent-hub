@@ -337,7 +337,7 @@ test('ordinary 1:1 direct chat skips runawayGuard by default on both adapters wh
 
     const byId = Object.fromEntries(seen.map((item) => [item.turnId, item]));
     assert.equal(byId['direct-default'].hasGuard, false);
-    assert.equal(byId['direct-default'].hasSubagentHook, false);
+    assert.equal(byId['direct-default'].hasSubagentHook, true, `${adapterType} direct-default keeps passive onSubagentEvent for telemetry`);
     for (const id of ['room-default', 'sm-default', 'order-default']) {
       assert.equal(byId[id].hasGuard, true, `${adapterType} ${id} keeps runawayGuard`);
       assert.equal(byId[id].hasSubagentHook, true, `${adapterType} ${id} keeps onSubagentEvent`);

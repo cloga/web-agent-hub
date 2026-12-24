@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import {
+  SUBAGENT_ROLES,
+  classifySubagentRole,
   createTurnRunawayGuard,
   fingerprintRunawayArgs,
   fingerprintRunawayOutcome,
@@ -22,6 +24,10 @@ test('runawayGuard: resolves default budgets, env overrides, and 0-disables', ()
     subagentStepCap: 0,
     criticSubagentStepWarn: 60,
     criticSubagentStepCap: 0,
+    exploreSubagentStepWarn: 50,
+    exploreSubagentStepCap: 0,
+    implementationSubagentStepWarn: 120,
+    implementationSubagentStepCap: 0,
     criticRoundWarn: 3,
     criticRoundCap: 0,
     progressLeaseWindow: 50,
@@ -35,6 +41,10 @@ test('runawayGuard: resolves default budgets, env overrides, and 0-disables', ()
       HUB_TURN_TOOL_CALL_CAP: '12',
       HUB_CRITIC_SUBAGENT_STEP_WARN: '5',
       HUB_CRITIC_SUBAGENT_STEP_CAP: '10',
+      HUB_EXPLORE_SUBAGENT_STEP_WARN: '35',
+      HUB_EXPLORE_SUBAGENT_STEP_CAP: '70',
+      HUB_IMPLEMENTATION_SUBAGENT_STEP_WARN: '140',
+      HUB_IMPLEMENTATION_SUBAGENT_STEP_CAP: '200',
       HUB_SUBAGENT_STEP_WARN: '-4',
       HUB_SUBAGENT_STEP_CAP: 'not-a-number',
       HUB_CRITIC_ROUND_WARN: '2',
@@ -48,6 +58,10 @@ test('runawayGuard: resolves default budgets, env overrides, and 0-disables', ()
   assert.equal(custom.toolCallCap, 12);
   assert.equal(custom.criticSubagentStepWarn, 5);
   assert.equal(custom.criticSubagentStepCap, 10);
+  assert.equal(custom.exploreSubagentStepWarn, 35);
+  assert.equal(custom.exploreSubagentStepCap, 70);
+  assert.equal(custom.implementationSubagentStepWarn, 140);
+  assert.equal(custom.implementationSubagentStepCap, 200);
   assert.equal(custom.subagentStepWarn, 80);
   assert.equal(custom.subagentStepCap, 0);
   assert.equal(custom.criticRoundWarn, 2);
@@ -99,8 +113,12 @@ test('runawayGuard: default budgets emit soft warnings without hard-capping prod
 
   assert.deepEqual(
     warns.map((w) => w.code),
-    ['tool_call_warn', 'subagent_step_warn', 'critic_subagent_step_warn'],
+    ['tool_call_progress_info', 'subagent_step_progress_info', 'critic_subagent_step_progress_info'],
   );
+  assert.ok(warns.every((w) => w.severity === 'info' && w.stage === 'progress_info' && w.leaseRenewals > 0));
+  assert.equal(guard.takePendingNudge(), undefined);
+  assert.equal(guard.takePendingNudge('sub-gen'), undefined);
+  assert.equal(guard.takePendingNudge('sub-crit'), undefined);
   assert.equal(breaches.length, 0);
   assert.equal(guard.isBreached(), false);
   assert.equal(guard.denyToolForWrapup('view', 'after-350'), undefined);
@@ -830,5 +848,208 @@ test('runawayGuard: auto-renews step cap on objective progress up to maxBudgetRe
   const noRenewWrap = disabledGuard.observeRootToolStart('view', 'v4');
   assert.equal(noRenewWrap?.code, 'tool_call_cap_wrapup');
   assert.equal(disabledGuard.snapshot().stats.budgetRenewals, 0);
+});
+
+test('runawayGuard: classifies subagent roles, enforces role-specific warn thresholds, and preserves completed role stats', () => {
+  assert.deepEqual(SUBAGENT_ROLES, ['critic', 'explore', 'implementation', 'general']);
+  assert.equal(classifySubagentRole('critic-final'), 'critic');
+  assert.equal(classifySubagentRole('rubber-duck'), 'critic');
+  assert.equal(classifySubagentRole('security-review'), 'critic');
+  assert.equal(classifySubagentRole('explore-repo'), 'explore');
+  assert.equal(classifySubagentRole('audit-logs'), 'explore');
+  assert.equal(classifySubagentRole('research-api'), 'explore');
+  assert.equal(classifySubagentRole('my-task', 'general-purpose'), 'implementation');
+  assert.equal(classifySubagentRole('impl-telemetry'), 'implementation');
+  assert.equal(classifySubagentRole('refactor-bridge'), 'implementation');
+  assert.equal(classifySubagentRole('pr762-fix'), 'implementation');
+  assert.equal(classifySubagentRole('critic-label', 'explore'), 'explore');
+  assert.equal(classifySubagentRole('worker-1'), 'general');
+  assert.equal(classifySubagentRole('subagent'), 'general');
+
+  const warns = [];
+  const guard = createTurnRunawayGuard({
+    env: {},
+    progressLeaseWindow: 0,
+    convergenceWindowLimit: 0,
+    onWarn: (a) => warns.push(a),
+  });
+
+  const runSteps = (subId, label, agentType, count) => {
+    guard.observeSubagentEvent({ type: 'started', subId, label, agentType });
+    let last = null;
+    for (let s = 1; s <= count; s += 1) {
+      const a = guard.observeSubagentEvent({
+        type: 'step', subId, label, agentType, steps: s, toolName: 'view',
+        callId: `${subId}-${s}`, argsHash: fingerprintRunawayArgs({ p: `${subId}-${s}` }),
+      });
+      if (a) last = a;
+    }
+    return last;
+  };
+
+  // explore warns at 50
+  assert.equal(runSteps('s-exp', 'explore-code', 'explore', 49), null);
+  const expWarn = guard.observeSubagentEvent({
+    type: 'step', subId: 's-exp', label: 'explore-code', agentType: 'explore', steps: 50,
+    toolName: 'view', callId: 's-exp-50', argsHash: fingerprintRunawayArgs({ p: 's-exp-50' }),
+  });
+  assert.equal(expWarn?.code, 'subagent_step_warn');
+  assert.equal(expWarn?.limit, 50);
+  assert.equal(expWarn?.subagentRole, 'explore');
+  guard.observeSubagentEvent({ type: 'completed', subId: 's-exp', label: 'explore-code' });
+
+  // critic warns at 60
+  const critWarn = runSteps('s-crit', 'rubber-duck', '', 60);
+  assert.equal(critWarn?.code, 'critic_subagent_step_warn');
+  assert.equal(critWarn?.limit, 60);
+  assert.equal(critWarn?.subagentRole, 'critic');
+  guard.observeSubagentEvent({ type: 'completed', subId: 's-crit', label: 'rubber-duck' });
+
+  // general warns at 80
+  const genWarn = runSteps('s-gen', 'worker-1', '', 80);
+  assert.equal(genWarn?.code, 'subagent_step_warn');
+  assert.equal(genWarn?.limit, 80);
+  assert.equal(genWarn?.subagentRole, 'general');
+
+  // implementation does not warn at 119, warns at 120
+  assert.equal(runSteps('s-impl', 'my-task', 'general-purpose', 119), null);
+  const implWarn = guard.observeSubagentEvent({
+    type: 'step', subId: 's-impl', label: 'my-task', agentType: 'general-purpose', steps: 120,
+    toolName: 'view', callId: 's-impl-120', argsHash: fingerprintRunawayArgs({ p: 's-impl-120' }),
+  });
+  assert.equal(implWarn?.code, 'subagent_step_warn');
+  assert.equal(implWarn?.limit, 120);
+  assert.equal(implWarn?.subagentRole, 'implementation');
+  guard.observeSubagentEvent({ type: 'completed', subId: 's-impl', label: 'my-task' });
+
+  const stats = guard.snapshot().stats;
+  assert.equal(stats.subagentCount, 4);
+  assert.equal(stats.totalSubagentSteps, 50 + 60 + 80 + 120);
+  assert.deepEqual(stats.subagentStepsByRole, {
+    critic: 60,
+    explore: 50,
+    implementation: 120,
+    general: 80,
+  });
+  assert.deepEqual(stats.subagentCountByRole, {
+    critic: 1,
+    explore: 1,
+    implementation: 1,
+    general: 1,
+  });
+});
+
+test('runawayGuard: downgrades step warn to progress_info during active progress and escalates to warn if later stalled', () => {
+  const alerts = [];
+  const nudges = [];
+  const guard = createTurnRunawayGuard({
+    env: {},
+    toolCallWarn: 4,
+    toolCallCap: 0,
+    progressLeaseWindow: 3,
+    progressLeaseMaxZeroWindows: 4,
+    onWarn: (a) => alerts.push(a),
+    onNudge: (a) => nudges.push(a),
+  });
+
+  // Produce objective progress before reaching warn threshold 4.
+  guard.observeRootToolStart('edit', 'e1', fingerprintRunawayArgs({ path: 'a.mjs' }));
+  guard.observeToolFinish({
+    callId: 'e1', toolName: 'edit',
+    ...fingerprintRunawayOutcome(true, 'updated', undefined, { toolName: 'edit' }),
+  });
+  for (let i = 2; i <= 4; i += 1) {
+    guard.observeRootToolStart('view', `v${i}`, fingerprintRunawayArgs({ path: `f-${i}.mjs` }));
+    guard.observeToolFinish({
+      callId: `v${i}`, toolName: 'view',
+      ...fingerprintRunawayOutcome(true, `out-${i}`, undefined, { toolName: 'view' }),
+    });
+  }
+
+  // At step 4, emits progress_info (no nudge injected).
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].code, 'tool_call_progress_info');
+  assert.equal(alerts[0].severity, 'info');
+  assert.equal(alerts[0].stage, 'progress_info');
+  assert.equal(alerts[0].leaseRenewals, 1);
+  assert.equal(nudges.length, 0);
+  assert.equal(guard.takePendingNudge(), undefined);
+
+  // Subsequent stalled calls close a zero-progress window, then real tool_call_warn fires once with nudge.
+  for (let i = 5; i <= 8; i += 1) {
+    guard.observeRootToolStart('view', `v${i}`, fingerprintRunawayArgs({ path: `f-${i}.mjs` }));
+    guard.observeToolFinish({
+      callId: `v${i}`, toolName: 'view',
+      ...fingerprintRunawayOutcome(true, `out-${i}`, undefined, { toolName: 'view' }),
+    });
+  }
+  const realWarn = alerts.find((a) => a.code === 'tool_call_warn');
+  assert.ok(realWarn, 'real tool_call_warn fires once progress stalls');
+  assert.equal(realWarn.severity, 'warning');
+  assert.equal(realWarn.stage, 'nudge');
+  assert.equal(nudges.filter((a) => a.code === 'tool_call_warn').length, 1);
+  assert.match(guard.takePendingNudge() || '', /Avoid unnecessary tool calls/);
+});
+
+test('WebAgentHubBridge + processCopilotJsonlEvent: persists unconditional stepStats and subagentToolBreakdown on healthy turns', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-step-telemetry-'));
+  try {
+    const persisted = [];
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example.test',
+      hostId: 'host-cop',
+      hostToken: 'secret-token',
+      adapterType: 'copilot-cli',
+      workspacesBaseRoot: tmpDir,
+      fetchImpl: async (url, init) => {
+        if (String(url).includes('/messages')) persisted.push(JSON.parse(init.body));
+        return { ok: true, status: 201, text: async () => JSON.stringify({ message: { messageId: 'm-stats' } }) };
+      },
+      runner: {
+        async runTurn({ onTool, onSubagentEvent }) {
+          onTool('Reading root file', { id: 'r1', phase: 'start', name: 'view' });
+          onTool('Read root file', { id: 'r1', phase: 'finish', name: 'view', success: true });
+          const state = { fullText: '', streamedMsgIds: new Set(), errors: [] };
+          const emit = (ev) => processCopilotJsonlEvent(ev, state, {
+            onDelta: () => {},
+            onTool: () => {},
+            onSubagentEvent,
+          });
+          emit({ type: 'subagent.started', data: { agentId: 'sub-impl', agentName: 'general-purpose', agentDisplayName: 'adapter-worker' } });
+          emit({ type: 'tool.execution_start', agentId: 'sub-impl', data: { toolCallId: 'sc1', toolName: 'view', arguments: { path: 'a.mjs' } } });
+          emit({ type: 'tool.execution_complete', agentId: 'sub-impl', data: { toolCallId: 'sc1', success: true, result: { content: 'ok' } } });
+          emit({ type: 'tool.execution_start', agentId: 'sub-impl', data: { toolCallId: 'sc2', toolName: 'powershell', arguments: { command: 'npm test' } } });
+          emit({ type: 'tool.execution_complete', agentId: 'sub-impl', data: { toolCallId: 'sc2', success: false, error: { message: 'command failed' } } });
+          emit({ type: 'subagent.completed', data: { agentId: 'sub-impl', agentName: 'general-purpose', agentDisplayName: 'adapter-worker' } });
+          return { text: 'All done.' };
+        },
+      },
+    });
+    bridge.publishToSession = () => {};
+
+    await bridge._runTurn({
+      sessionId: 's-step-stats',
+      turnId: 't-step-stats',
+      payload: { prompt: 'Check telemetry', reportFailureToHub: true, executionMode: 'readonly' },
+    });
+
+    assert.equal(persisted.length, 1);
+    const tel = persisted[0].turnTelemetry;
+    assert.equal(tel?.runaway, undefined, 'healthy turn does not emit runaway anomaly');
+    assert.equal(tel?.stepStats?.rootToolCalls, 1);
+    assert.equal(tel?.stepStats?.subagentCount, 1);
+    assert.equal(tel?.stepStats?.totalSubagentSteps, 2);
+    assert.equal(tel?.stepStats?.maxSubagentSteps, 2);
+    assert.deepEqual(tel?.stepStats?.subagentStepsByRole, { implementation: 2 });
+    assert.ok(Array.isArray(tel?.subagentToolBreakdown));
+    const viewRow = tel.subagentToolBreakdown.find((r) => r.tool === 'view');
+    const psRow = tel.subagentToolBreakdown.find((r) => r.tool === 'powershell');
+    assert.equal(viewRow?.calls, 1);
+    assert.equal(viewRow?.failures, undefined);
+    assert.equal(psRow?.calls, 1);
+    assert.ok(psRow?.failures && Object.values(psRow.failures).reduce((a, b) => a + b, 0) === 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 

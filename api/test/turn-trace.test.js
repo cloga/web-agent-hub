@@ -83,3 +83,45 @@ test('emitTurnTrace and emitPersistedTurnTrace format single-line JSON logs', ()
   assert.equal(failed.ttftMs, 500);
   assert.deepEqual(extractTurnTelemetrySummary(null), {});
 });
+
+test('extractTurnTelemetrySummary includes stepStats fields and falls back to runaway.stats (#762)', () => {
+  const fromStepStats = extractTurnTelemetrySummary({
+    toolCalls: 8,
+    stepStats: {
+      subagentCount: 2,
+      totalSubagentSteps: 29,
+      maxSubagentSteps: 17,
+      leaseRenewals: 3,
+      nonConvergingStreaks: 1,
+      checkpointsEmitted: 2,
+    },
+  });
+  assert.deepEqual(fromStepStats, {
+    toolCalls: 8,
+    subagentCount: 2,
+    totalSubagentSteps: 29,
+    maxSubagentSteps: 17,
+    leaseRenewals: 3,
+    nonConvergingStreaks: 1,
+  });
+
+  const fromRunaway = buildTurnTraceRecord('persisted', {
+    turnId: 't_runaway',
+    turnTelemetry: {
+      runaway: {
+        stats: {
+          subagentCount: 1,
+          totalSubagentSteps: 14,
+          maxSubagentSteps: 14,
+          leaseRenewals: 2,
+          nonConvergingStreaks: 0,
+        },
+      },
+    },
+  });
+  assert.equal(fromRunaway.subagentCount, 1);
+  assert.equal(fromRunaway.totalSubagentSteps, 14);
+  assert.equal(fromRunaway.maxSubagentSteps, 14);
+  assert.equal(fromRunaway.leaseRenewals, 2);
+  assert.equal(fromRunaway.nonConvergingStreaks, 0);
+});

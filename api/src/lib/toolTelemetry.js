@@ -80,27 +80,52 @@ function sanitizeToolEvents(raw) {
 
 function sanitizeToolExecutionTelemetry(raw, toolFailures) {
   const toolBreakdown = sanitizeToolBreakdown(raw.toolBreakdown);
-  if (!toolBreakdown.length) return {};
-  const failureKinds = sanitizeFailureKinds(raw.failureKinds, toolFailures);
-  const actionableToolFailures = integer(raw.actionableToolFailures, 0, toolFailures)
-    ? Math.max(raw.actionableToolFailures, toolFailures - (failureKinds.not_found || 0))
-    : undefined;
-  return {
-    toolBreakdown, failureKinds,
-    ...(actionableToolFailures !== undefined ? { actionableToolFailures } : {}),
-    ...(raw.toolBreakdownTruncated === true || raw.toolBreakdown.length !== toolBreakdown.length
-      ? { toolBreakdownTruncated: true } : {}),
-  };
+  const subagentToolBreakdown = sanitizeToolBreakdown(raw.subagentToolBreakdown);
+  if (!toolBreakdown.length && !subagentToolBreakdown.length) return {};
+  const out = {};
+  if (toolBreakdown.length) {
+    const failureKinds = sanitizeFailureKinds(raw.failureKinds, toolFailures);
+    const actionableToolFailures = integer(raw.actionableToolFailures, 0, toolFailures)
+      ? Math.max(raw.actionableToolFailures, toolFailures - (failureKinds.not_found || 0))
+      : undefined;
+    out.toolBreakdown = toolBreakdown;
+    out.failureKinds = failureKinds;
+    if (actionableToolFailures !== undefined) out.actionableToolFailures = actionableToolFailures;
+    if (raw.toolBreakdownTruncated === true || raw.toolBreakdown.length !== toolBreakdown.length) {
+      out.toolBreakdownTruncated = true;
+    }
+  }
+  if (subagentToolBreakdown.length) {
+    out.subagentToolBreakdown = subagentToolBreakdown;
+    if (raw.subagentToolBreakdownTruncated === true || raw.subagentToolBreakdown.length !== subagentToolBreakdown.length) {
+      out.subagentToolBreakdownTruncated = true;
+    }
+  }
+  return out;
 }
 
 function toolTelemetryProjection(message, hostId) {
   if (message.role !== 'assistant' || message.hidden || message.workOrderWait || !hostId) return null;
   const toolBreakdown = sanitizeToolBreakdown(message.reasoningMeta?.toolBreakdown);
-  if (!toolBreakdown.length) return null;
+  const subagentToolBreakdown = sanitizeToolBreakdown(message.reasoningMeta?.subagentToolBreakdown);
+  if (!toolBreakdown.length && !subagentToolBreakdown.length) return null;
   return {
     toolTelemetryHost: hostId,
-    toolTelemetryJson: JSON.stringify(toolBreakdown),
-    toolTelemetryPartial: message.reasoningMeta.toolBreakdownTruncated === true,
+    ...(toolBreakdown.length
+      ? {
+        toolTelemetryJson: JSON.stringify(toolBreakdown),
+        toolTelemetryPartial: message.reasoningMeta.toolBreakdownTruncated === true,
+      }
+      : {
+        toolTelemetryJson: '[]',
+        toolTelemetryPartial: false,
+      }),
+    ...(subagentToolBreakdown.length
+      ? {
+        subagentToolTelemetryJson: JSON.stringify(subagentToolBreakdown),
+        subagentToolTelemetryPartial: message.reasoningMeta.subagentToolBreakdownTruncated === true,
+      }
+      : {}),
   };
 }
 
@@ -138,16 +163,19 @@ function report(row) {
   };
 }
 
-function summarizeToolTelemetry(projections) {
+function summarizeBreakdownRows(projections, jsonKey, partialKey) {
   const byTool = new Map();
   const totals = rollup();
   let sampledTurns = 0;
   let partialTurns = 0;
   for (const row of projections) {
-    const tools = sanitizeToolBreakdown(JSON.parse(row.toolTelemetryJson));
+    if (typeof row?.[jsonKey] !== 'string' || !row[jsonKey]) continue;
+    let parsed;
+    try { parsed = JSON.parse(row[jsonKey]); } catch { continue; }
+    const tools = sanitizeToolBreakdown(parsed);
     if (!tools.length) continue;
     sampledTurns++;
-    if (row.toolTelemetryPartial) partialTurns++;
+    if (row[partialKey]) partialTurns++;
     for (const item of tools) {
       if (!byTool.has(item.tool)) byTool.set(item.tool, rollup());
       add(byTool.get(item.tool), item);
@@ -165,6 +193,12 @@ function summarizeToolTelemetry(projections) {
     .map(({ tool, calls, durationSamples, avgMs, p95Ms, maxMs }) => ({ tool, calls, durationSamples, avgMs, p95Ms, maxMs }));
   return { totals: report(totals), tools: ranked.slice(0, MAX_REPORT_TOOLS), topFailing, topSlow,
     sampledTurns, partialTurns, omittedTools: Math.max(0, ranked.length - MAX_REPORT_TOOLS) };
+}
+
+function summarizeToolTelemetry(projections) {
+  const root = summarizeBreakdownRows(projections, 'toolTelemetryJson', 'toolTelemetryPartial');
+  const subagent = summarizeBreakdownRows(projections, 'subagentToolTelemetryJson', 'subagentToolTelemetryPartial');
+  return { ...root, subagent };
 }
 
 module.exports = {

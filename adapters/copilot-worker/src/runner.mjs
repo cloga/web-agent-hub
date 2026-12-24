@@ -734,27 +734,26 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
   if (etype === 'subagent.started' || etype === 'subagent.completed' || etype === 'subagent.failed') {
     const label = String(data.agentDisplayName || data.agentName || 'subagent');
     const safeLabel = sanitizeRelayText(label, 60) || 'subagent';
+    const agentType = sanitizeRelayText(String(data.agentName || data.agentType || ''), 48);
     const subId = String(data.agentId || agentId || data.toolCallId || '').trim();
+    const now = Date.now();
     let finalSteps = 0;
+    let resolvedAgentType = agentType;
     if (subId) {
       const subs = state.activeSubagents ??= new Map();
       if (etype === 'subagent.started') {
         if (!subs.has(subId) && subs.size >= MAX_ACTIVE_SUBAGENTS) subs.delete(subs.keys().next().value);
-        subs.set(subId, { label: safeLabel, steps: 0 });
+        subs.set(subId, { label: safeLabel, agentType, steps: 0 });
       } else {
         const entry = subs.get(subId);
         finalSteps = entry && typeof entry === 'object' ? Number(entry.steps) || 0 : 0;
+        resolvedAgentType ||= (entry && typeof entry === 'object' && entry.agentType) || '';
         subs.delete(subId);
       }
     }
     const stage = etype === 'subagent.started' ? '子代理启动' : etype === 'subagent.failed' ? '子代理失败' : '子代理完成';
     onTool(finalSteps > 0 ? `${stage}：${safeLabel}（共 ${finalSteps} 步）` : `${stage}：${safeLabel}`);
-    onSubagentEvent?.({
-      type: etype.slice('subagent.'.length),
-      subId,
-      label: safeLabel,
-      steps: finalSteps,
-    });
+    onSubagentEvent?.({ type: etype.slice('subagent.'.length), subId, label: safeLabel, ...(resolvedAgentType ? { agentType: resolvedAgentType } : {}), steps: finalSteps, at: now });
     if (typeof onDeliveryLifecycle === 'function') {
       if (data.deliveryLifecycle && typeof data.deliveryLifecycle === 'object') {
         onDeliveryLifecycle(data.deliveryLifecycle);
@@ -807,15 +806,7 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
           ids.set(callId, rawName);
         }
         entry.steps += 1;
-        onSubagentEvent?.({
-          type: 'step',
-          subId: agentId,
-          label: entry.label,
-          steps: entry.steps,
-          toolName: rawName,
-          callId,
-          argsHash: fingerprintRunawayArgs(data.arguments),
-        });
+        onSubagentEvent?.({ type: 'step', subId: agentId, label: entry.label, ...(entry.agentType ? { agentType: entry.agentType } : {}), steps: entry.steps, toolName: rawName, callId, argsHash: fingerprintRunawayArgs(data.arguments), at: now });
         if (!state.lastSubagentHintAt || now - state.lastSubagentHintAt >= SUBAGENT_HINT_THROTTLE_MS) {
           state.lastSubagentHintAt = now;
           const toolName = sanitizeRelayText(rawName, 60) || 'tool';
@@ -826,7 +817,8 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
       }
     } else if (etype === 'tool.execution_complete' && callId) {
       const subToolName = sanitizeRelayText(String(data.toolName || data.name || (rawEntry && typeof rawEntry === 'object' ? rawEntry.toolIds?.get(callId) : '') || ''), 80);
-      onSubagentEvent?.({ type: 'tool_finish', subId: agentId, callId, ...(subToolName ? { toolName: subToolName } : {}), ...fingerprintCopilotOutcome(data, subToolName) });
+      const success = data.success !== false && !data.error;
+      onSubagentEvent?.({ type: 'tool_finish', subId: agentId, callId, ...(subToolName ? { toolName: subToolName } : {}), success, ...(!success ? { errorKind: classifyToolFailure(data.error, data.result) } : {}), at: now, ...fingerprintCopilotOutcome(data, subToolName) });
     } else if (etype === 'assistant.intent') {
       const intent = sanitizeRelayText(data.intent || data.text || '', 100);
       if (intent && (!state.lastSubagentHintAt || now - state.lastSubagentHintAt >= SUBAGENT_HINT_THROTTLE_MS)) {

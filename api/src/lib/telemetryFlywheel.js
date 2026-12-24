@@ -110,10 +110,36 @@ function summarizeReviewFriction(orders, messages, sinceMs, nowMs) {
   }
   const turns = messages.filter((row) => row.role === 'assistant' && row.reasoningMeta);
   const tokenUsage = {};
+  let stepSampledTurns = 0;
+  let turnsWithSubagents = 0;
+  const subagentStepsList = [];
+  let maxSubagentSteps = 0;
+  let totalLeaseRenewals = 0;
+  let totalNonConvergingStreaks = 0;
+  const subagentStepsByRole = {};
   for (const { reasoningMeta } of turns) {
     for (const key of TOKEN_FIELDS) {
       const value = count(reasoningMeta.tokenUsage?.[key]);
       if (value !== null) tokenUsage[key] = (tokenUsage[key] || 0) + value;
+    }
+    const stepStats = reasoningMeta.stepStats;
+    if (stepStats && typeof stepStats === 'object') {
+      stepSampledTurns++;
+      const subCount = count(stepStats.subagentCount) || 0;
+      const totalSubSteps = count(stepStats.totalSubagentSteps) || 0;
+      if (subCount > 0 || totalSubSteps > 0) {
+        turnsWithSubagents++;
+        subagentStepsList.push(totalSubSteps);
+      }
+      maxSubagentSteps = Math.max(maxSubagentSteps, count(stepStats.maxSubagentSteps) || 0);
+      totalLeaseRenewals += count(stepStats.leaseRenewals) || 0;
+      totalNonConvergingStreaks += count(stepStats.nonConvergingStreaks) || 0;
+      if (stepStats.subagentStepsByRole && typeof stepStats.subagentStepsByRole === 'object') {
+        for (const role of ['critic', 'explore', 'implementation', 'general']) {
+          const val = count(stepStats.subagentStepsByRole[role]);
+          if (val) subagentStepsByRole[role] = (subagentStepsByRole[role] || 0) + val;
+        }
+      }
     }
   }
   return {
@@ -128,6 +154,17 @@ function summarizeReviewFriction(orders, messages, sinceMs, nowMs) {
     avgToolCalls: mean(turns.map((row) => count(row.reasoningMeta.toolCalls)).filter((v) => v !== null)),
     avgTurnDurationMs: mean(turns.map((row) => finite(row.reasoningMeta.durationMs ?? row.durationMs)).filter((v) => v !== null)),
     ...(Object.keys(tokenUsage).length ? { tokenUsage } : {}),
+    ...(stepSampledTurns > 0 ? {
+      stepBaseline: {
+        sampledTurns: stepSampledTurns,
+        turnsWithSubagents,
+        avgSubagentSteps: mean(subagentStepsList),
+        maxSubagentSteps,
+        totalLeaseRenewals,
+        totalNonConvergingStreaks,
+        subagentStepsByRole,
+      },
+    } : {}),
   };
 }
 
@@ -147,12 +184,24 @@ async function readToolHealth(store, sessions, sinceMs, nowMs) {
         && hosts.has(row.toolTelemetryHost) && recent(row.createdAt, sinceMs, nowMs)));
     }
   }
-  const { totals, topFailing, topSlow, sampledTurns, partialTurns } = summarizeToolTelemetry(projections);
+  const { totals, topFailing, topSlow, sampledTurns, partialTurns, subagent } = summarizeToolTelemetry(projections);
   return {
     totalCalls: totals.calls, failureRate: totals.failureRate, actionableFailureRate: totals.actionableFailureRate,
     actionableFailures: totals.actionableFailures, failureKinds: totals.failureKinds,
     topFailing: topFailing.slice(0, 5), topSlow: topSlow.slice(0, 5),
     sampledTurns, partialTurns, truncated,
+    ...(subagent?.sampledTurns > 0 ? {
+      subagent: {
+        totalCalls: subagent.totals.calls,
+        failureRate: subagent.totals.failureRate,
+        actionableFailureRate: subagent.totals.actionableFailureRate,
+        actionableFailures: subagent.totals.actionableFailures,
+        topFailing: subagent.topFailing.slice(0, 5),
+        topSlow: subagent.topSlow.slice(0, 5),
+        sampledTurns: subagent.sampledTurns,
+        partialTurns: subagent.partialTurns,
+      },
+    } : {}),
   };
 }
 

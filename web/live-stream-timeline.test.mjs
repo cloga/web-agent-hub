@@ -183,6 +183,98 @@ test('runaway alert events update only the banner, even before the stream observ
   assert.equal(stream.runawayAlert.code, 'doom_loop_periodic_cycle_abort');
 });
 
+test('info-severity progress alert renders with .is-info class and deduplicates echo hints', () => {
+  const { patchAlert, update } = scope.window.LiveStreamTimeline;
+  const progress = 'Running integration tests';
+  const infoAlert = {
+    code: 'step_progress_info',
+    severity: 'info',
+    label: '运行进度提示：已执行 20 步，仍在持续推进中',
+  };
+  let stream = { tools: [], tool: progress };
+  const payload = { label: infoAlert.label, runawayAlert: infoAlert, traceRevision: 0 };
+  stream = {
+    ...stream,
+    ...patchAlert(stream, payload),
+    ...scope.appendExecutionStep(stream, payload.label, payload),
+  };
+  assert.equal(stream.runawayAlert.severity, 'info');
+  assert.equal(stream.runawayAlert.label, infoAlert.label);
+  assert.equal(parts(stream, { hint: stream.tool }).length, 0);
+  assert.equal(stream.tool, progress);
+  assert.equal(scope.snapshotToolHint(stream, { tool: infoAlert.label, runawayAlert: infoAlert }), progress);
+  // Standalone 运行进度提示： hint without runawayAlert is also filtered out as a runaway hint.
+  assert.equal(parts({ tools: [] }, { hint: '运行进度提示：已执行 15 步' }).length, 0);
+
+  // Verify updateAlert sets .is-info, warning base class, and .is-error via update().
+  let bannerNode = null;
+  const prevDocument = scope.document;
+  scope.document = {
+    createElement(tag) {
+      const attrs = {};
+      return {
+        tagName: tag.toUpperCase(),
+        className: '',
+        dataset: {},
+        textContent: '',
+        setAttribute(k, v) { attrs[k] = v; },
+        getAttribute(k) { return attrs[k]; },
+        remove() { if (bannerNode === this) bannerNode = null; },
+      };
+    },
+  };
+  try {
+    const timelineEl = {
+      firstElementChild: null,
+      querySelectorAll() { return []; },
+      querySelector(sel) { return sel === ':scope > [data-live-runaway-alert]' ? bannerNode : null; },
+      appendChild(node) { bannerNode = node; return node; },
+    };
+    update(timelineEl, stream, {});
+    assert.ok(bannerNode);
+    assert.equal(bannerNode.className, 'live-runaway-alert is-info');
+    assert.equal(bannerNode.dataset.severity, 'info');
+    assert.equal(bannerNode.textContent, infoAlert.label);
+
+    update(timelineEl, { ...stream, runawayAlert: { code: 'tool_call_cap_wrapup', severity: 'warning', label: '运行预算告警：请收尾' } }, {});
+    assert.equal(bannerNode.className, 'live-runaway-alert');
+    assert.equal(bannerNode.dataset.severity, 'warning');
+
+    update(timelineEl, { ...stream, runawayAlert: { code: 'tool_call_cap_abort', severity: 'error', label: '运行预算熔断：已中止' } }, {});
+    assert.equal(bannerNode.className, 'live-runaway-alert is-error');
+    assert.equal(bannerNode.dataset.severity, 'error');
+  } finally {
+    scope.document = prevDocument;
+  }
+});
+
+test('warning and error alerts are not downgraded by a subsequent info alert', () => {
+  const { patchAlert, mergeAlerts } = scope.window.LiveStreamTimeline;
+  const info = { code: 'step_progress_info', severity: 'info', label: '运行进度提示：已执行 25 步' };
+  const warning = { code: 'tool_call_cap_wrapup', severity: 'warning', label: '运行预算告警：请收尾' };
+  const error = { code: 'tool_call_cap_abort', severity: 'error', label: '运行预算熔断：已中止' };
+
+  // info -> warning upgrades, warning -> info does NOT downgrade
+  let stream = { ...patchAlert({}, { runawayAlert: info }) };
+  assert.equal(stream.runawayAlert.severity, 'info');
+  stream = { ...stream, ...patchAlert(stream, { runawayAlert: warning }) };
+  assert.equal(stream.runawayAlert.severity, 'warning');
+  assert.equal(patchAlert(stream, { runawayAlert: info }).runawayAlert, undefined);
+  assert.equal(stream.runawayAlert.severity, 'warning');
+
+  // warning -> error upgrades, error -> warning / info do NOT downgrade
+  stream = { ...stream, ...patchAlert(stream, { runawayAlert: error }) };
+  assert.equal(stream.runawayAlert.severity, 'error');
+  assert.equal(patchAlert(stream, { runawayAlert: warning }).runawayAlert, undefined);
+  assert.equal(patchAlert(stream, { runawayAlert: info }).runawayAlert, undefined);
+  assert.equal(stream.runawayAlert.severity, 'error');
+
+  // mergeAlerts enforces the same precedence (error > warning > info)
+  assert.equal(mergeAlerts([{ runawayAlert: warning }, { runawayAlert: info }]).runawayAlert.severity, 'warning');
+  assert.equal(mergeAlerts([{ runawayAlert: error }, { runawayAlert: info }]).runawayAlert.severity, 'error');
+  assert.equal(mergeAlerts([{ runawayAlert: info }, { runawayAlert: warning }]).runawayAlert.severity, 'warning');
+});
+
 test('a genuine progress hint or trace step is not dropped just because an alert is attached', () => {
   const runawayAlert = { code: 'tool_call_cap_wrapup', label: '运行预算上限：请收尾' };
   let stream = { tools: [] };
