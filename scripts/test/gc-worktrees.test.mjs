@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseWorktreeListPorcelain, classifyWorktree } from '../gc-worktrees.mjs';
+import { parseWorktreeListPorcelain, classifyWorktree, parseWorktreeGcArgs } from '../gc-worktrees.mjs';
 import { verifyScheduledPatrolGuards } from '../verify-repo-guardrails.mjs';
 
 test('parseWorktreeListPorcelain parses branches, detached HEAD, locked, and prunable entries', () => {
@@ -95,6 +95,13 @@ test('classifyWorktree keeps main, cwd, dirty, locked, unmerged, and default ups
   assert.equal(goneOptIn.action, 'remove');
   assert.equal(goneOptIn.reason, 'clean_upstream_gone');
   assert.equal(goneOptIn.branchName, 'feat/squashed');
+});
+
+test('parseWorktreeGcArgs accepts both --include-gone and --delete-gone plus --apply and --base', () => {
+  assert.deepEqual(parseWorktreeGcArgs([]), { apply: false, includeGone: false, baseRef: 'origin/main' });
+  assert.deepEqual(parseWorktreeGcArgs(['--apply', '--include-gone']), { apply: true, includeGone: true, baseRef: 'origin/main' });
+  assert.deepEqual(parseWorktreeGcArgs(['--delete-gone', '--base', 'upstream/main']), { apply: false, includeGone: true, baseRef: 'upstream/main' });
+  assert.deepEqual(parseWorktreeGcArgs(['--apply', '--base=origin/release']), { apply: true, includeGone: false, baseRef: 'origin/release' });
 });
 
 test('verifyScheduledPatrolGuards rejects unguarded app.timer even when followed by a guarded timer', () => {

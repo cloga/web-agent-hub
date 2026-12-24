@@ -186,9 +186,27 @@ export function runWorktreeGc({
   return { total: entries.length, removable, prunable, kept, removedCount, prunedCount, errors };
 }
 
+export function parseWorktreeGcArgs(argv = []) {
+  const args = Array.isArray(argv) ? argv : [];
+  let apply = false;
+  let includeGone = false;
+  let baseRef = 'origin/main';
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--apply') {
+      apply = true;
+    } else if (arg === '--delete-gone' || arg === '--include-gone') {
+      includeGone = true;
+    } else if (arg === '--base' && args[i + 1]) {
+      baseRef = args[i + 1];
+      i += 1;
+    } else if (typeof arg === 'string' && arg.startsWith('--base=') && arg.length > '--base='.length) {
+      baseRef = arg.slice('--base='.length);
+    }
+  }
+  return { apply, includeGone, baseRef };
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(scriptPath)) {
-  const args = new Set(process.argv.slice(2));
-  const baseIdx = process.argv.indexOf('--base');
-  const baseRef = baseIdx >= 0 && process.argv[baseIdx + 1] ? process.argv[baseIdx + 1] : 'origin/main';
-  runWorktreeGc({ apply: args.has('--apply'), includeGone: args.has('--delete-gone'), baseRef });
+  runWorktreeGc(parseWorktreeGcArgs(process.argv.slice(2)));
 }
