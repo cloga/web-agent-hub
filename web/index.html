@@ -884,13 +884,16 @@
 
         <div class="modal-tabs" role="tablist">
           <button id="tab-btn-appearance" type="button" class="tab-btn active" role="tab" aria-selected="true">
-            外观主题
+            外观与品牌
           </button>
           <button id="tab-btn-agents" type="button" class="tab-btn" role="tab" aria-selected="false">
             Agent 节点
           </button>
+          <button id="tab-btn-auth" type="button" class="tab-btn" role="tab" aria-selected="false">
+            账号与认证
+          </button>
           <button id="tab-btn-passkeys" type="button" class="tab-btn" role="tab" aria-selected="false">
-            成员与二维码
+            成员与设备
           </button>
         </div>
 
@@ -927,11 +930,6 @@
         </div>
 
         <div id="tab-panel-agents" class="tab-panel hidden">
-          <nav class="auth-settings-nav hidden" id="admin-agent-shortcuts" aria-label="Agent 节点快捷定位">
-            <a href="#admin-registered-agents">已注册节点</a>
-            <a href="#github-auth-panel">GitHub 多账号</a>
-            <a href="#azure-auth-panel">Azure CLI</a>
-          </nav>
           <section id="fleet-health-panel" class="modal-section auth-settings hidden" aria-labelledby="fleet-health-title">
             <div class="section-row">
               <h4 id="fleet-health-title">Fleet Health · 节点健康</h4>
@@ -943,87 +941,105 @@
             </details>
             <p class="settings-hint" data-fleet-status role="status"></p>
           </section>
-          <div class="modal-section">
-            <div class="section-row">
-              <h4>+ 添加 Agent 节点</h4>
-              <a
-                id="agent-onboarding-link"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="btn-ghost btn-link-sm hidden"
-              >
-                安装文档 ↗
-              </a>
-            </div>
-            <div class="invite-controls">
-              <input
-                id="agent-name-input"
-                type="text"
-                maxlength="60"
-                class="text-input"
-                placeholder="Agent 名称（如：家里 DSH 助手）"
-              />
-              <div class="form-row-2">
-                <input
-                  id="agent-id-input"
-                  type="text"
-                  maxlength="40"
-                  class="text-input"
-                  placeholder="节点 ID（可选，如 example-dsh）"
-                />
-                <select id="agent-type-select" class="host-select" aria-label="Agent 类型">
-                  <option value="dsh">DSH Desktop</option>
-                  <option value="copilot-cli">Copilot CLI</option>
-                  <option value="other">其他适配器</option>
-                  <option value="custom">自定义适配器…</option>
-                </select>
-              </div>
-              <div id="agent-custom-adapter-row" class="form-row-2 agent-custom-adapter-row hidden">
-                <input
-                  id="agent-custom-type-input"
-                  type="text"
-                  maxlength="32"
-                  class="text-input"
-                  placeholder="自定义标识（如 cloud-agent）"
-                  aria-label="自定义适配器标识"
-                />
-                <input
-                  id="agent-label-input"
-                  type="text"
-                  maxlength="48"
-                  class="text-input"
-                  placeholder="显示名称（可选，如 Cloud Assistant）"
-                  aria-label="适配器显示名称"
-                />
-              </div>
-              <div class="field-label">允许访问的家庭成员（管理员默认全部可访问）</div>
-              <div id="agent-members-checks" class="member-checks"></div>
-              <button id="agent-create-btn" type="button" class="btn-primary">创建并生成连接 Token</button>
-            </div>
-
-            <div id="agent-token-box" class="token-box hidden">
+          <details id="admin-add-agent-details" class="ws-acl-details admin-add-agent-details">
+            <summary>+ 添加 Agent 节点</summary>
+            <div class="modal-section">
               <div class="section-row">
-                <strong id="agent-token-title">发给新机器 Agent 的一键指令（Token 仅显示一次）</strong>
-                <button id="agent-copy-prompt-btn" type="button" class="btn-primary">复制给 Agent</button>
+                <span class="settings-hint">注册新宿主机并生成一次性连接 Token</span>
+                <a
+                  id="agent-onboarding-link"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="btn-ghost btn-link-sm hidden"
+                >
+                  安装文档 ↗
+                </a>
               </div>
-              <pre id="agent-prompt-cmd" class="code-block"></pre>
-              <details class="ws-acl-details">
-                <summary>手动 PowerShell 环境变量命令</summary>
-                <div class="section-row">
-                  <span class="qr-meta">仅需手动配置时使用</span>
-                  <button id="agent-copy-cmd-btn" type="button" class="btn-secondary">复制命令</button>
+              <div class="invite-controls">
+                <input
+                  id="agent-name-input"
+                  type="text"
+                  maxlength="60"
+                  class="text-input"
+                  placeholder="Agent 名称（如：家里 DSH 助手）"
+                />
+                <div class="form-row-2">
+                  <input
+                    id="agent-id-input"
+                    type="text"
+                    maxlength="40"
+                    class="text-input"
+                    placeholder="节点 ID（可选，如 example-dsh）"
+                  />
+                  <select id="agent-type-select" class="host-select" aria-label="Agent 类型">
+                    <option value="dsh">DSH Desktop</option>
+                    <option value="copilot-cli">Copilot CLI</option>
+                    <option value="other">其他适配器</option>
+                    <option value="custom">自定义适配器…</option>
+                  </select>
                 </div>
-                <pre id="agent-setup-cmd" class="code-block"></pre>
-              </details>
+                <div id="agent-custom-adapter-row" class="form-row-2 agent-custom-adapter-row hidden">
+                  <input
+                    id="agent-custom-type-input"
+                    type="text"
+                    maxlength="32"
+                    class="text-input"
+                    placeholder="自定义标识（如 cloud-agent）"
+                    aria-label="自定义适配器标识"
+                  />
+                  <input
+                    id="agent-label-input"
+                    type="text"
+                    maxlength="48"
+                    class="text-input"
+                    placeholder="显示名称（可选，如 Cloud Assistant）"
+                    aria-label="适配器显示名称"
+                  />
+                </div>
+                <div class="field-label">允许访问的家庭成员（管理员默认全部可访问）</div>
+                <div id="agent-members-checks" class="member-checks"></div>
+                <button id="agent-create-btn" type="button" class="btn-primary">创建并生成连接 Token</button>
+              </div>
             </div>
+          </details>
+
+          <div id="agent-token-box" class="token-box hidden">
+            <div class="section-row">
+              <strong id="agent-token-title">发给新机器 Agent 的一键指令（Token 仅显示一次）</strong>
+              <button id="agent-copy-prompt-btn" type="button" class="btn-primary">复制给 Agent</button>
+            </div>
+            <pre id="agent-prompt-cmd" class="code-block"></pre>
+            <details class="ws-acl-details">
+              <summary>手动 PowerShell 环境变量命令</summary>
+              <div class="section-row">
+                <span class="qr-meta">仅需手动配置时使用</span>
+                <button id="agent-copy-cmd-btn" type="button" class="btn-secondary">复制命令</button>
+              </div>
+              <pre id="agent-setup-cmd" class="code-block"></pre>
+            </details>
           </div>
 
           <div class="modal-section">
             <h4 id="admin-registered-agents" tabindex="-1">已注册 Agent 节点</h4>
             <div id="admin-agent-list" class="passkey-list"></div>
           </div>
-          <section id="github-auth-panel" class="modal-section auth-settings hidden" tabindex="-1" aria-label="GitHub 多账号治理"></section>
-          <section id="azure-auth-panel" class="modal-section auth-settings hidden" tabindex="-1" aria-label="Azure CLI 权限治理"></section>
+        </div>
+
+        <div id="tab-panel-auth" class="tab-panel hidden">
+          <div id="admin-auth-subtabs" class="auth-subtabs" role="tablist" aria-label="账号与认证分类">
+            <button id="auth-subtab-copilot" type="button" class="auth-subtab-btn active" role="tab" aria-selected="true" data-auth-subtab="copilot">Copilot</button>
+            <button id="auth-subtab-github" type="button" class="auth-subtab-btn" role="tab" aria-selected="false" data-auth-subtab="github">GitHub</button>
+            <button id="auth-subtab-azure" type="button" class="auth-subtab-btn" role="tab" aria-selected="false" data-auth-subtab="azure">Azure CLI</button>
+          </div>
+          <div id="auth-pane-copilot">
+            <section id="copilot-auth-panel" class="modal-section auth-settings" tabindex="-1" aria-label="Copilot 账号管理"></section>
+          </div>
+          <div id="auth-pane-github" class="hidden">
+            <section id="github-auth-panel" class="modal-section auth-settings hidden" tabindex="-1" aria-label="GitHub 多账号治理"></section>
+          </div>
+          <div id="auth-pane-azure" class="hidden">
+            <section id="azure-auth-panel" class="modal-section auth-settings hidden" tabindex="-1" aria-label="Azure CLI 权限治理"></section>
+          </div>
         </div>
 
         <div id="tab-panel-passkeys" class="tab-panel hidden">

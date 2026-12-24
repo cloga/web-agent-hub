@@ -702,10 +702,15 @@
     adminModalClose: document.getElementById('admin-modal-close'),
     tabBtnAppearance: document.getElementById('tab-btn-appearance'),
     tabBtnAgents: document.getElementById('tab-btn-agents'),
+    tabBtnAuth: document.getElementById('tab-btn-auth'),
     tabBtnPasskeys: document.getElementById('tab-btn-passkeys'),
     tabPanelAppearance: document.getElementById('tab-panel-appearance'),
     tabPanelAgents: document.getElementById('tab-panel-agents'),
-    adminAgentShortcuts: document.getElementById('admin-agent-shortcuts'),
+    tabPanelAuth: document.getElementById('tab-panel-auth'),
+    adminAuthSubtabs: document.getElementById('admin-auth-subtabs'),
+    authPaneCopilot: document.getElementById('auth-pane-copilot'),
+    authPaneGithub: document.getElementById('auth-pane-github'),
+    authPaneAzure: document.getElementById('auth-pane-azure'),
     tabPanelPasskeys: document.getElementById('tab-panel-passkeys'),
     agentNameInput: document.getElementById('agent-name-input'),
     agentIdInput: document.getElementById('agent-id-input'),
@@ -1431,6 +1436,7 @@
     stopQrCountdown,
     startQrCountdown,
     switchAdminTab,
+    switchAdminAuthSubtab,
     showAgentTokenBox,
     loadAdminAgents,
     openAdminModal,
@@ -10496,6 +10502,8 @@
   });
   const quotaSection = createCopilotQuotaSection({
     group: els.copilotQuotaGroup, menu: els.composerMoreMenu, button: els.composerMoreBtn,
+    isOwner: () => state.member?.role === 'owner',
+    onManageAccounts: (host) => openAdminModal({ tab: 'auth', authSubtab: 'copilot', focusHostId: host?.hostId || '' }),
     onSelectAccount: async (sessionId, copilotAccount) => {
       const res = await api(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'PATCH', body: JSON.stringify({ copilotAccount }) });
       if (res?.session) { const idx = state.sessions.findIndex((s) => s.sessionId === sessionId); if (idx >= 0) state.sessions[idx] = { ...state.sessions[idx], ...res.session }; }
@@ -14949,8 +14957,7 @@
       if (targetHost) {
         openHostUpdateModal(targetHost);
       } else {
-        switchAdminTab('agents');
-        openAdminModal();
+        openAdminModal({ tab: 'agents' });
       }
     });
   }
@@ -14995,16 +15002,11 @@
     els.tabBtnAppearance.addEventListener('click', () => switchAdminTab('appearance'));
   }
   els.tabBtnAgents.addEventListener('click', () => switchAdminTab('agents'));
+  els.tabBtnAuth?.addEventListener('click', () => switchAdminTab('auth'));
   els.tabBtnPasskeys.addEventListener('click', () => switchAdminTab('passkeys'));
-  els.adminAgentShortcuts.addEventListener('click', (event) => {
-    const link = event.target.closest('a');
-    if (!link) return;
-    event.preventDefault();
-    const target = document.getElementById(link.hash.slice(1));
-    if (state.member?.role !== 'owner' || !target || target.classList.contains('hidden')) return;
-    target.focus({ preventScroll: true });
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    target.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'start' });
+  els.adminAuthSubtabs?.addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-auth-subtab]');
+    if (btn) switchAdminAuthSubtab(btn.dataset.authSubtab);
   });
 
   els.agentCreateBtn.addEventListener('click', async () => {

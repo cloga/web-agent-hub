@@ -82,62 +82,24 @@
     && Date.parse(entry.expiresAt) > Date.now();
 
   class CopilotAuthController {
-    constructor({
-      api,
-      isOwner,
-      onChange,
-      getHost,
-      refreshHosts,
-      hostTooltip,
-      canResumeTurn,
-      onResumeTurn,
-      pollMs = 2000,
-    }) {
-      this.api = api;
-      this.isOwner = isOwner;
-      this.onChange = onChange;
-      this.getHost = getHost;
-      this.refreshHosts = refreshHosts;
-      this.hostTooltip = hostTooltip || ((host) => host?.displayName || host?.hostId || '');
-      this.canResumeTurn = canResumeTurn || (() => false);
-      this.onResumeTurn = onResumeTurn || (() => {});
-      this.pollMs = pollMs;
-      this.entries = new Map();
-      this.dismissedTurns = new Map();
-      this.destroyed = false;
+    constructor({ api, isOwner, onChange, getHost, refreshHosts, hostTooltip, canResumeTurn, onResumeTurn, pollMs = 2000 }) {
+      Object.assign(this, {
+        api, isOwner, onChange, getHost, refreshHosts, pollMs,
+        hostTooltip: hostTooltip || ((host) => host?.displayName || host?.hostId || ''),
+        canResumeTurn: canResumeTurn || (() => false),
+        onResumeTurn: onResumeTurn || (() => {}),
+        entries: new Map(), dismissedTurns: new Map(), destroyed: false,
+      });
     }
 
-    key(sessionId, hostId) {
-      return `${sessionId}\0${hostId}`;
-    }
-
-    changed() {
-      if (!this.destroyed) this.onChange();
-    }
-
-    stopTimer(entry) {
-      if (entry?.timer) {
-        clearTimeout(entry.timer);
-        entry.timer = null;
-      }
-    }
-
+    key(sessionId, hostId) { return `${sessionId}\0${hostId}`; }
+    changed() { if (!this.destroyed) this.onChange(); }
+    stopTimer(entry) { if (entry?.timer) { clearTimeout(entry.timer); entry.timer = null; } }
     endOperation(entry, status) {
       this.stopTimer(entry);
-      entry.active = false;
-      entry.cancelling = false;
-      entry.cancelPending = false;
-      entry.operationId = '';
-      entry.verificationUri = '';
-      entry.userCode = '';
-      entry.expiresAt = '';
-      entry.status = status;
+      Object.assign(entry, { active: false, cancelling: false, cancelPending: false, operationId: '', verificationUri: '', userCode: '', expiresAt: '', status });
     }
-
-    isDismissed(sessionId, hostId, turnId) {
-      if (!turnId) return false;
-      return this.dismissedTurns.get(this.key(sessionId, hostId)) === turnId;
-    }
+    isDismissed(sessionId, hostId, turnId) { return Boolean(turnId && this.dismissedTurns.get(this.key(sessionId, hostId)) === turnId); }
 
     ensureEntry(sessionId, hostId, turnId) {
       if (!ID.test(sessionId || '') || !ID.test(hostId || '')) return null;
@@ -152,33 +114,15 @@
           this.entries.delete(removable[0]);
         }
         entry = {
-          sessionId,
-          hostId,
-          turnId: turnId || '',
-          status: 'auth_required',
-          dismissed: false,
-          active: false,
-          submitting: false,
-          cancelling: false,
-          cancelPending: false,
-          operationId: '',
-          verificationUri: '',
-          userCode: '',
-          expiresAt: '',
-          error: '',
-          notice: '',
-          busy: null,
-          timer: null,
+          sessionId, hostId, turnId: turnId || '', status: 'auth_required', dismissed: false,
+          active: false, submitting: false, cancelling: false, cancelPending: false,
+          operationId: '', verificationUri: '', userCode: '', expiresAt: '', error: '', notice: '', busy: null, timer: null,
         };
         this.entries.set(k, entry);
       } else if (turnId && turnId !== entry.turnId) {
         entry.turnId = turnId;
         if (!entry.active && !entry.submitting) {
-          entry.status = 'auth_required';
-          entry.error = '';
-          entry.notice = '';
-          entry.busy = null;
-          entry.dismissed = this.isDismissed(sessionId, hostId, turnId);
+          Object.assign(entry, { status: 'auth_required', error: '', notice: '', busy: null, dismissed: this.isDismissed(sessionId, hostId, turnId) });
         }
       }
       return entry;
@@ -626,6 +570,196 @@
     }
   }
 
+  const trustedCopilotDeviceUri = canonicalizeVerificationUri;
+  const SETTINGS_TERMINAL = new Set(['succeeded', 'completed', 'failed', 'cancelled', 'timed_out', 'expired']);
+  const newOp = () => ({
+    active: false, submitting: false, cancelling: false, operationId: '', status: '',
+    userCode: '', verificationUri: '', expiresAt: '', notice: '', error: '', timer: null, refreshTimer: null,
+  });
+
+  class CopilotAuthSettingsPanel {
+    constructor({ root, api, isOwner, getHosts, refreshHosts, hostTooltip, pollMs = 2000 }) {
+      Object.assign(this, {
+        root, api, pollMs, focusHostId: '', ops: new Map(), destroyed: false,
+        isOwner: isOwner || (() => false), getHosts: getHosts || (() => []),
+        refreshHosts: refreshHosts || (async () => {}),
+        hostTooltip: hostTooltip || ((host) => host?.displayName || host?.hostId || ''),
+      });
+    }
+    stopTimers(op) {
+      if (op?.timer) { clearTimeout(op.timer); op.timer = null; }
+      if (op?.refreshTimer) { clearTimeout(op.refreshTimer); op.refreshTimer = null; }
+    }
+    getOp(hostId) {
+      if (!this.ops.has(hostId)) this.ops.set(hostId, newOp());
+      return this.ops.get(hostId);
+    }
+    async load({ focusHostId = '' } = {}) {
+      this.destroyed = false; this.focusHostId = focusHostId || '';
+      if (!this.root) return;
+      if (!this.isOwner()) { this.destroy(); return; }
+      this.render();
+    }
+    async beginLogin(hostId) {
+      const op = this.getOp(hostId);
+      if (!this.isOwner() || op.active || op.submitting) return;
+      this.stopTimers(op);
+      Object.assign(op, newOp(), { submitting: true, status: 'pending' });
+      this.render();
+      try {
+        const res = await this.api(`/api/copilot-auth/hosts/${encodeURIComponent(hostId)}/login`, { method: 'POST', body: JSON.stringify({}) });
+        if (this.destroyed) return;
+        Object.assign(op, { operationId: res.operationId || '', expiresAt: res.expiresAt || '', status: 'pending', active: true, submitting: false });
+        this.render();
+        this.poll(hostId);
+      } catch (err) {
+        if (this.destroyed) return;
+        Object.assign(op, { submitting: false, active: false, status: 'failed', error: errorText(err) });
+        this.render();
+      }
+    }
+    poll(hostId) {
+      const op = this.ops.get(hostId);
+      if (this.destroyed || !op?.active || !op.operationId) return;
+      if (op.timer) { clearTimeout(op.timer); op.timer = null; }
+      const opId = op.operationId;
+      op.timer = setTimeout(async () => {
+        op.timer = null;
+        if (this.destroyed || !op.active || op.operationId !== opId) return;
+        try {
+          const res = await this.api(`/api/copilot-auth/operations/${encodeURIComponent(opId)}`);
+          if (this.destroyed || op.operationId !== opId) return;
+          const rawUri = typeof res?.verificationUri === 'string' ? res.verificationUri.trim() : '';
+          const safeUri = rawUri ? trustedCopilotDeviceUri(rawUri) : '';
+          if (rawUri && !safeUri) {
+            this.stopTimers(op);
+            Object.assign(op, newOp(), { status: 'failed', error: '收到不受信任的授权链接，已拦截' });
+            this.render();
+            return;
+          }
+          const st = String(res?.status || 'pending');
+          if (st === 'code_ready' && CODE.test(res?.userCode || '') && safeUri) {
+            Object.assign(op, { status: 'code_ready', userCode: res.userCode, verificationUri: safeUri, expiresAt: res.expiresAt || op.expiresAt });
+          } else if (SETTINGS_TERMINAL.has(st)) {
+            this.stopTimers(op);
+            const ok = st === 'succeeded' || st === 'completed';
+            Object.assign(op, newOp(), {
+              status: ok ? 'succeeded' : (st === 'expired' ? 'timed_out' : st),
+              notice: ok ? 'Copilot 账号登录成功，正在刷新账号列表…' : (st === 'cancelled' ? '已取消登录' : ''),
+              error: ok || st === 'cancelled' ? '' : errorText(res?.error || (st === 'timed_out' || st === 'expired' ? 'timeout' : 'login_failed')),
+            });
+            if (ok) {
+              const sync = () => Promise.resolve(this.refreshHosts()).then(() => { if (!this.destroyed) this.render(); }).catch(() => {});
+              sync();
+              op.refreshTimer = setTimeout(() => { op.refreshTimer = null; sync(); }, 1500);
+            }
+          } else op.status = st;
+        } catch (err) {
+          if (this.destroyed || op.operationId !== opId) return;
+          if (err?.status === 404) Object.assign(op, newOp(), { status: 'timed_out', error: errorText('timeout') });
+          else op.error = errorText(err);
+        }
+        this.render();
+        if (!this.destroyed && op.active && op.operationId === opId) this.poll(hostId);
+      }, this.pollMs);
+    }
+    async cancelLogin(hostId) {
+      const op = this.ops.get(hostId);
+      if (!op?.active || !op.operationId || op.cancelling) return;
+      op.cancelling = true; this.render();
+      try { await this.api(`/api/copilot-auth/hosts/${encodeURIComponent(hostId)}/operations/${encodeURIComponent(op.operationId)}/cancel`, { method: 'POST', body: JSON.stringify({}) }); } catch {}
+      if (this.destroyed) return;
+      this.stopTimers(op);
+      Object.assign(op, newOp(), { status: 'cancelled', notice: '已取消登录' });
+      this.render();
+    }
+    render() {
+      if (!this.root || this.destroyed) return;
+      this.root.replaceChildren();
+      const headRow = node('div', '', 'section-row');
+      const refreshBtn = node('button', '刷新', 'auth-button');
+      refreshBtn.type = 'button';
+      refreshBtn.addEventListener('click', async () => {
+        refreshBtn.disabled = true;
+        try { await this.refreshHosts(); } finally { refreshBtn.disabled = false; if (!this.destroyed) this.render(); }
+      });
+      headRow.append(node('h4', 'Copilot 账号'), refreshBtn);
+      this.root.append(headRow, node('p', '按 Copilot CLI 宿主机管理已登录账号、设置新会话默认账号，或通过 GitHub 设备码新增账号。', 'settings-hint'));
+      const hosts = (this.getHosts() || []).filter((h) => String(h?.adapterType || '').toLowerCase() === 'copilot-cli');
+      if (!hosts.length) { this.root.append(node('p', '暂无 Copilot CLI 宿主机，请先在「Agent 节点」中添加并连接。', 'settings-hint')); return; }
+      for (const host of hosts) {
+        const op = this.getOp(host.hostId);
+        const card = node('div', '', `mcp-auth-card github-auth-card copilot-settings-card${host.hostId === this.focusHostId ? ' is-focused' : ''}`);
+        card.dataset.hostId = host.hostId;
+        const head = node('div', '', 'mcp-auth-card-head');
+        const title = node('div', host.displayName || host.hostId, 'mcp-auth-card-title');
+        title.title = this.hostTooltip(host);
+        head.append(title, node('span', host.online === false ? '离线' : '在线', 'auth-status'));
+        const known = Array.isArray(host.copilotAccounts?.accounts) ? host.copilotAccounts.accounts : [];
+        const cliActive = host.copilotAccounts?.activeAccount || '';
+        const curDefault = host.defaultCopilotAccount || '';
+        const accts = known.filter((a) => a?.login).map((a) => (cliActive && a.login.toLowerCase() === cliActive.toLowerCase() ? `@${a.login}（当前 CLI）` : `@${a.login}`));
+        const acctBar = node('div', '', 'ws-acl-bar copilot-host-account-bar');
+        const acctSel = node('select', '', 'host-select copilot-host-account-select');
+        acctSel.setAttribute('aria-label', `${host.displayName || host.hostId} 默认 Copilot 账号`);
+        const addOpt = (v, t) => { const o = node('option', t); o.value = v; acctSel.append(o); };
+        addOpt('', cliActive ? `跟随宿主 CLI 当前账号 (@${cliActive})` : '跟随宿主 CLI 当前账号');
+        const seen = new Set();
+        for (const item of known) if (item?.login && !seen.has(item.login.toLowerCase())) { seen.add(item.login.toLowerCase()); addOpt(item.login, `@${item.login}`); }
+        if (curDefault && !seen.has(curDefault.toLowerCase())) addOpt(curDefault, `@${curDefault}`);
+        acctSel.value = curDefault;
+        acctSel.addEventListener('change', async () => {
+          const prevVal = host.defaultCopilotAccount || '', nextVal = acctSel.value;
+          acctSel.disabled = true; op.error = ''; op.notice = '';
+          try {
+            await this.api(`/api/agents/manage/${encodeURIComponent(host.hostId)}`, { method: 'PATCH', body: JSON.stringify({ defaultCopilotAccount: nextVal }) });
+            host.defaultCopilotAccount = nextVal;
+            op.notice = nextVal ? `默认账号已切换为 @${nextVal}` : '已恢复跟随宿主 CLI 当前账号';
+            await this.refreshHosts();
+          } catch (err) { acctSel.value = prevVal; op.error = errorText(err); }
+          finally { acctSel.disabled = false; if (!this.destroyed) this.render(); }
+        });
+        acctBar.append(node('label', '默认 Copilot 账号（新会话继承）：', 'ws-acl-label'), acctSel);
+        card.append(head, node('p', accts.length ? `已登录账号：${accts.join(' · ')}` : '已登录账号：尚未检测到已登录账号', 'copilot-settings-accounts'), acctBar);
+        const actions = node('div', '', 'mcp-auth-card-actions github-auth-actions');
+        const addBtn = node('button', '添加 Copilot 账号', 'auth-button');
+        addBtn.type = 'button';
+        addBtn.disabled = !(host.online !== false && host.controlPlane?.copilotAuthDeviceLogin === true) || op.active || op.submitting;
+        addBtn.addEventListener('click', () => this.beginLogin(host.hostId));
+        actions.append(addBtn);
+        if (op.active && op.status === 'code_ready' && CODE.test(op.userCode) && trustedCopilotDeviceUri(op.verificationUri)) {
+          card.append(node('code', op.userCode, 'github-device-code'));
+          actions.append(button('复制设备码', async () => {
+            try { await navigator.clipboard.writeText(op.userCode); op.notice = '设备码已复制'; } catch { op.notice = '复制失败，请手动复制设备码'; }
+            if (!this.destroyed) this.render();
+          }));
+          const link = node('a', '打开 GitHub 授权 ↗', 'btn-primary');
+          link.href = op.verificationUri; link.target = '_blank'; link.rel = 'noopener noreferrer';
+          actions.append(link);
+        }
+        if (op.active) {
+          const cancelBtn = button('取消', () => this.cancelLogin(host.hostId));
+          cancelBtn.disabled = Boolean(op.cancelling);
+          actions.append(cancelBtn);
+          card.append(node('p', LABELS[op.status] || LABELS.pending, 'settings-hint'));
+        } else if (op.status === 'succeeded') actions.append(button('刷新账号列表', () => Promise.resolve(this.refreshHosts()).then(() => { if (!this.destroyed) this.render(); })));
+        else if (host.online === false) card.append(node('p', '宿主机离线，上线后可添加账号', 'settings-hint'));
+        else if (host.controlPlane?.copilotAuthDeviceLogin !== true) card.append(node('p', '请升级 Copilot Worker 以支持网页设备码登录', 'settings-hint'));
+        if (op.notice) card.append(node('p', op.notice, 'settings-hint'));
+        if (op.error) { const errEl = node('p', op.error, 'mcp-auth-card-error'); errEl.setAttribute('role', 'alert'); card.append(errEl); }
+        card.append(actions);
+        this.root.append(card);
+      }
+    }
+    destroy() {
+      this.destroyed = true;
+      for (const op of this.ops.values()) this.stopTimers(op);
+      this.ops.clear();
+      if (this.root) this.root.replaceChildren();
+    }
+  }
+
   global.CopilotAuthController = CopilotAuthController;
+  global.CopilotAuthSettingsPanel = CopilotAuthSettingsPanel;
   global.isCopilotAuthErrorMessage = isCopilotAuthErrorMessage;
 })(window);

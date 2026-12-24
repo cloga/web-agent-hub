@@ -57,7 +57,7 @@
     });
   }
 
-  function createCopilotQuotaSection({ group, menu, button, onSelectAccount }) {
+  function createCopilotQuotaSection({ group, menu, button, isOwner, onSelectAccount, onManageAccounts, closeMenus }) {
     const arc = group.querySelector('.copilot-quota-arc');
     const heading = group.querySelector('#copilot-quota-heading');
     const details = group.querySelector('.copilot-quota-details');
@@ -194,6 +194,23 @@
         addLine(`最近一次模型调用 · 输入 / 输出 ${pair(usage.inputTokens, usage.outputTokens)} tokens`);
       }
       if (Number.isFinite(updatedAt)) addLine(`更新于 ${new Date(updatedAt).toLocaleString()}`, 'copilot-quota-note');
+      const canManage = (typeof isOwner === 'function' ? Boolean(isOwner()) : true)
+        && String(host?.adapterType || '').toLowerCase() === 'copilot-cli'
+        && typeof onManageAccounts === 'function';
+      if (canManage) {
+        const manageBtn = document.createElement('button');
+        manageBtn.id = 'composer-copilot-manage-accounts-btn';
+        manageBtn.type = 'button';
+        manageBtn.className = 'composer-copilot-manage-btn';
+        manageBtn.textContent = '添加 / 管理 Copilot 账号 →';
+        manageBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          if (typeof closeMenus === 'function') closeMenus();
+          else if (button && menu) closeComposerMenu(button, menu);
+          onManageAccounts(host);
+        });
+        details.appendChild(manageBtn);
+      }
       return alert;
     }
 

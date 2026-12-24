@@ -185,7 +185,7 @@ test('one auth card per machine, legacy card fallback, and advisory OAuth warnin
         ],
       }] } });
       await page.evaluate(() => document.getElementById('devices-btn').click());
-      await page.locator('#tab-btn-agents').click();
+      await page.locator('#tab-btn-auth').click(); await page.locator('#auth-subtab-github').click();
       const panel = page.locator('#github-auth-panel'), cards = panel.locator('.azure-host');
       await panel.getByText('已授权 8 / 10 台物理机', { exact: false }).waitFor();
       assert.equal(await cards.count(), 2);
@@ -237,7 +237,7 @@ test('machine title survives representative rotation and agents share token pill
         representativeHostId: 'host-0', loginHostId: 'host-0', profiles: [{ profileId: PROFILE_ID, status: 'authorized' }] };
       f.setMachineConfig({ machineGroups: [group] });
       await page.evaluate(() => document.getElementById('devices-btn').click());
-      await page.locator('#tab-btn-agents').click();
+      await page.locator('#tab-btn-auth').click(); await page.locator('#auth-subtab-github').click();
       const panel = page.locator('#github-auth-panel');
       const card = panel.getByRole('region', { name: 'home-tower' });
       const title = card.getByRole('heading', { name: 'home-tower', exact: true });
@@ -302,7 +302,7 @@ test('grouped chat, settings and an open dialog explain unavailable login withou
     setConfig({ loginHostId: 'host-1', deviceLoginConfigured: true });
     await page.evaluate((event) => window.uxFixture.handleHubEvent(event), required);
     await page.evaluate(() => document.getElementById('devices-btn').click());
-    await page.locator('#tab-btn-agents').click();
+    await page.locator('#tab-btn-auth').click(); await page.locator('#auth-subtab-github').click();
     const panel = page.locator('#github-auth-panel'), chat = page.locator('#messages .github-auth-card');
     const login = chat.getByRole('button', { name: '登录 GitHub' });
     const add = panel.getByRole('button', { name: '+ 添加账号' });
@@ -339,7 +339,7 @@ test('group auth_required overrides offline login evidence while preserving its 
     f.setMachineConfig({ machineGroups: [{ machineGroupId, hosts: [{ hostId: 'host-1' }, { hostId: 'host-2' }],
       representativeHostId: 'host-1', loginHostId: 'host-1', profiles: [{ profileId: PROFILE_ID, status: 'auth_required' }] }] });
     await page.evaluate(() => document.getElementById('devices-btn').click());
-    await page.locator('#tab-btn-agents').click();
+    await page.locator('#tab-btn-auth').click(); await page.locator('#auth-subtab-github').click();
     const row = page.locator('#github-auth-panel .azure-host').first().locator('.azure-profile');
     const status = row.locator(':scope > .auth-profile-info .auth-status').first();
     await status.waitFor();
@@ -394,7 +394,7 @@ test('GitHub settings show per-profile lifecycle pills and an expandable 401 tim
             httpStatus: 401, tokenFingerprint: 'abc123ab', hostId: 'sibling-host-with-a-long-label' },
         ] });
       await page.evaluate(() => document.getElementById('devices-btn').click());
-      await page.locator('#tab-btn-agents').click();
+      await page.locator('#tab-btn-auth').click(); await page.locator('#auth-subtab-github').click();
       const card = page.locator('#github-auth-panel').getByRole('region', { name: 'dev-workstation' });
       await card.getByRole('heading', { name: 'dev-workstation' }).waitFor();
       const row = card.locator('.azure-profile');
@@ -424,7 +424,7 @@ test('global Client ID settings refresh both login surfaces and keep legacy/offl
         await chatLogin.waitFor();
         assert.equal(await chatLogin.isDisabled(), true);
         await page.evaluate(() => document.getElementById('devices-btn').click());
-        await page.locator('#tab-btn-agents').click();
+        await page.locator('#tab-btn-auth').click(); await page.locator('#auth-subtab-github').click();
         const panel = page.locator('#github-auth-panel');
         const hosts = panel.locator('.azure-host');
         const field = panel.getByLabel('全局 GitHub OAuth App Client ID（一次配置、全节点通用）');
@@ -472,7 +472,7 @@ test('settings show the saved Client ID when a chat card loaded it first', async
     await page.locator('.github-auth-card').getByRole('button', { name: '登录 GitHub', exact: true })
       .and(page.locator('button:enabled')).waitFor();
     await page.evaluate(() => document.getElementById('devices-btn').click());
-    await page.locator('#tab-btn-agents').click();
+    await page.locator('#tab-btn-auth').click(); await page.locator('#auth-subtab-github').click();
     const panel = page.locator('#github-auth-panel');
     await panel.getByText('已配置 · 网页设置', { exact: true }).waitFor();
     assert.equal(await panel.getByLabel('全局 GitHub OAuth App Client ID（一次配置、全节点通用）').inputValue(), 'Ov23liExample');
@@ -610,7 +610,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         f.setDeviceLoginConfigured(false);
         assert.equal(f.calls.filter((call) => call.path.endsWith('/login')).length, 0);
         await page.evaluate(() => document.getElementById('devices-btn').click());
-        await page.locator('#tab-btn-agents').click();
+        await page.locator('#tab-btn-auth').click(); await page.locator('#auth-subtab-github').click();
         const host = page.locator('#github-auth-panel .azure-host');
         await host.getByText(/配置已启用 Device Flow/).waitFor();
         assert.equal(await host.getByRole('button', { name: '+ 添加账号', exact: true }).isDisabled(), true);
@@ -626,7 +626,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
     const f = await fixture(360, PROFILE_ID, true), { page } = f;
     try {
       await page.evaluate(() => document.getElementById('devices-btn').click());
-      await page.locator('#tab-btn-agents').click();
+      await page.locator('#tab-btn-auth').click(); await page.locator('#auth-subtab-github').click();
       const panel = page.locator('#github-auth-panel');
       await panel.getByText('GitHub 多账号治理', { exact: true }).waitFor();
       assert.equal(await panel.locator('.azure-host form').count(), 0, 'no persistent login forms under hosts');
@@ -734,7 +734,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       const f = await fixture(width, 'personal-slot', false, true, false, login), { page } = f;
       try {
         await page.evaluate(() => document.getElementById('devices-btn').click());
-        await page.locator('#tab-btn-agents').click();
+        await page.locator('#tab-btn-auth').click(); await page.locator('#auth-subtab-github').click();
         const panel = page.locator('#github-auth-panel');
         const personal = panel.getByRole('button', { name: `一键绑定 ${repo}`, exact: true });
         await panel.getByText('暂无绑定', { exact: false }).waitFor();
@@ -794,24 +794,19 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           ],
         } }));
         await page.emulateMedia({ reducedMotion: 'reduce' });
-        const nav = page.getByRole('navigation', { name: 'Agent 节点快捷定位' });
+        const subtabs = page.getByRole('tablist', { name: '账号与认证分类' });
         await page.evaluate(() => document.getElementById('devices-btn').click());
-        await page.locator('#tab-btn-agents').click();
+        await page.locator('#tab-btn-auth').click();
+        await page.locator('#auth-subtab-github').click();
         await page.locator('#github-auth-panel .azure-host').waitFor();
-        await page.locator('#azure-auth-panel .azure-binding').waitFor();
         const url = page.url();
-        for (const [name, id] of [['GitHub 多账号', 'github-auth-panel'], ['Azure CLI', 'azure-auth-panel'], ['已注册节点', 'admin-registered-agents']]) {
-          const link = nav.getByRole('link', { name, exact: true });
-          assert.equal(await link.count(), 1, `${name} shortcut is exposed`);
-          await link.focus();
-          await link.press('Enter');
-          assert.equal(await page.evaluate(() => document.activeElement.id), id);
-          assert.ok(await page.locator(`#${id}`).evaluate((target) => {
-            const { top, bottom } = target.getBoundingClientRect();
-            const scroller = target.closest('.modal-card').getBoundingClientRect();
-            return top < scroller.bottom && bottom > scroller.top;
-          }), `${name} scrolls into the settings viewport`);
-          assert.equal(page.url(), url, 'in-modal navigation does not modify the URL');
+        for (const [name, paneId] of [['Copilot', 'auth-pane-copilot'], ['Azure CLI', 'auth-pane-azure'], ['GitHub', 'auth-pane-github']]) {
+          const tab = subtabs.getByRole('tab', { name, exact: true });
+          assert.equal(await tab.count(), 1, `${name} subtab is exposed`);
+          await tab.click();
+          assert.equal(await tab.getAttribute('aria-selected'), 'true');
+          assert.equal(await page.locator(`#${paneId}`).evaluate((el) => el.classList.contains('hidden')), false, `${name} pane is visible`);
+          assert.equal(page.url(), url, 'in-modal subtab navigation does not modify the URL');
         }
         const github = page.locator('#github-auth-panel');
         const dialog = page.getByRole('dialog', { name: 'GitHub 远程认证' });
@@ -828,14 +823,13 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         for (const theme of ['tech', 'business', 'playful']) {
           const metrics = await page.evaluate((theme) => {
             document.documentElement.dataset.theme = theme;
-            const panels = [...document.querySelectorAll('#github-auth-panel, #azure-auth-panel')];
-            const rows = panels.flatMap((panel) => [...panel.querySelectorAll('.azure-host, .azure-profile, .azure-binding')]);
+            const panel = document.querySelector('#github-auth-panel');
+            const rows = [...panel.querySelectorAll('.azure-host, .azure-profile, .azure-binding')];
             const dialog = document.querySelector('.github-settings-dialog');
-            const controls = [...panels, dialog].flatMap((panel) => [...panel.querySelectorAll('button:enabled, a[href]')])
+            const controls = [panel, dialog].flatMap((p) => [...p.querySelectorAll('button:enabled, a[href]')])
               .filter((el) => el.getClientRects().length > 0);
             const bordered = (el) => parseFloat(getComputedStyle(el).borderTopWidth) >= 1;
             const form = document.querySelector('#github-auth-panel .auth-binding-form');
-            const binding = document.querySelector('#azure-auth-panel form');
             const box = dialog.getBoundingClientRect();
             const luminance = (css) => css.match(/\d+/g).slice(0, 3).reduce((sum, value, index) => {
               const channel = Number(value) / 255;
@@ -848,22 +842,22 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
               return (Math.max(...levels) + 0.05) / (Math.min(...levels) + 0.05) >= 4.5;
             };
             return {
-              overflow: [document.querySelector('#admin-modal .modal-card'), ...panels, ...rows, form, binding, dialog]
+              overflow: [document.querySelector('#admin-modal .modal-card'), panel, ...rows, form, dialog]
                 .some((el) => el.scrollWidth > el.clientWidth + 1),
               centered: Math.abs(box.left + box.width / 2 - innerWidth / 2) <= 1 && box.top >= 0 && box.bottom <= innerHeight,
               cards: rows.every((el) => bordered(el) && parseFloat(getComputedStyle(el).borderRadius) > 0),
-              layered: panels.every((panel) => getComputedStyle(panel.querySelector('.azure-host')).backgroundColor
-                !== getComputedStyle(panel.querySelector('.azure-profile')).backgroundColor),
+              layered: getComputedStyle(panel.querySelector('.azure-host')).backgroundColor
+                !== getComputedStyle(panel.querySelector('.azure-profile')).backgroundColor,
               buttons: controls.every((el) => bordered(el) && el.offsetHeight >= 36
                 && getComputedStyle(el).backgroundColor !== 'rgba(0, 0, 0, 0)'),
-              lowContrast: [...controls, ...document.querySelectorAll('.auth-status')].filter((el) => !readable(el))
+              lowContrast: [...controls, ...panel.querySelectorAll('.auth-status')].filter((el) => !readable(el))
                 .map((el) => [el.textContent, getComputedStyle(el).color, getComputedStyle(el).backgroundColor]),
-              badges: panels.map((panel) => [...panel.querySelectorAll('.auth-status')].map((el) => el.textContent)),
-              columns: [form, binding].map((el) => getComputedStyle(el).gridTemplateColumns.split(' ').length),
+              badges: [...panel.querySelectorAll('.auth-status')].map((el) => el.textContent),
+              columns: getComputedStyle(form).gridTemplateColumns.split(' ').length,
             };
           }, theme);
           assert.deepEqual(metrics, { overflow: false, centered: true, cards: true, layered: true, buttons: true, lowContrast: [],
-            badges: [['未配置', '未登录', '未登录'], ['在线', '已登录', '未登录', '离线']], columns: [2, 2] }, `${theme}/${width}`);
+            badges: ['未配置', '未登录', '未登录'], columns: 2 }, `${theme}/${width}`);
           if (process.env.GITHUB_SCREENSHOT_DIR) {
             await fs.mkdir(process.env.GITHUB_SCREENSHOT_DIR, { recursive: true });
             await page.screenshot({ path: path.join(process.env.GITHUB_SCREENSHOT_DIR, `github-settings-${theme}-${width}.png`) });
@@ -886,7 +880,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           window.uxFixture.state.member.role = 'family';
           document.getElementById('devices-btn').click();
         });
-        assert.equal(await nav.count(), 0);
+        assert.equal(await page.locator('#tab-btn-auth').isVisible(), false);
         assert.equal(await page.locator('#github-auth-panel:not(.hidden), #azure-auth-panel:not(.hidden)').count(), 0);
         assert.deepEqual(f.errors, []);
       } finally { await f.close(); }
@@ -969,7 +963,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(f.calls.find((call) => call.path.endsWith('/login')).body.profileId, profileId);
         await card.getByRole('button', { name: '取消', exact: true }).click();
         await page.evaluate(() => document.getElementById('devices-btn').click());
-        await page.locator('#tab-btn-agents').click();
+        await page.locator('#tab-btn-auth').click(); await page.locator('#auth-subtab-github').click();
         const panel = page.locator('#github-auth-panel');
         await panel.getByLabel('仓库 owner/repo 或 owner/*').fill('example-org/*');
         await panel.getByLabel('绑定 profile').fill(profileId);
@@ -1239,7 +1233,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         };
       });
       await page.evaluate(() => document.getElementById('devices-btn').click());
-      await page.locator('#tab-btn-agents').click();
+      await page.locator('#tab-btn-auth').click(); await page.locator('#auth-subtab-github').click();
       const panel = page.locator('#github-auth-panel');
       const hostCard = panel.locator('.azure-host').first();
       await hostCard.getByRole('button', { name: '登录', exact: true }).click();
@@ -1456,7 +1450,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           });
         });
         await page.evaluate(() => document.getElementById('devices-btn').click());
-        await page.locator('#tab-btn-agents').click();
+        await page.locator('#tab-btn-auth').click(); await page.locator('#auth-subtab-github').click();
         const panel = page.locator('#github-auth-panel');
         const hostCard = panel.locator('.azure-host').first();
         await hostCard.getByText('在线 · 1 个 Agent · GitHub CLI 版本过旧 (2.71.2)，需升级', { exact: true }).waitFor();
@@ -1522,7 +1516,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         });
       });
       await page.evaluate(() => document.getElementById('devices-btn').click());
-      await page.locator('#tab-btn-agents').click();
+      await page.locator('#tab-btn-auth').click(); await page.locator('#auth-subtab-github').click();
       const panel = page.locator('#github-auth-panel');
       const hostCard = panel.locator('.azure-host').first();
       await hostCard.getByText('在线 · 1 个 Agent · GitHub CLI 可用 · 最近一次探测超时', { exact: true }).waitFor();
