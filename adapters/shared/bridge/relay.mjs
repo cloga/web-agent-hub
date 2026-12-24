@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { nativeContextReceiptFields } from './transport.mjs';
 import { mergeRelayAndNativeHistory } from './relayHistory.mjs';
+import { emitTurnTelemetryBeacon } from './telemetry.mjs';
 
 const VALID_WORKSPACE_MODES = new Set(['local', 'cloud', 'none']);
 const MAX_RELAY_SESSIONS = 50;
@@ -608,12 +609,7 @@ export const relayMethods = {
       .update(JSON.stringify([dshSessionId, messages, true]))
       .digest('hex');
     if (historyRevision !== payload?.knownHistoryRevision) {
-      this.publishToSession(sessionId, 'session.history', '', {
-        dshSessionId,
-        messages,
-        historyRevision,
-        relayOnly: true,
-      });
+      this.publishToSession(sessionId, 'session.history', '', { dshSessionId, messages, historyRevision, relayOnly: true });
     }
     const relayQueueState = this._getRelayQueueState(sessionId, { create: false });
     if (relayQueueState && (relayQueueState.items.length > 0 || relayQueueState.version > 0)) {
@@ -728,6 +724,7 @@ export const relayMethods = {
         modelConfirmed,
         relayOnly: true,
       });
+      void emitTurnTelemetryBeacon(this, { sessionId, turnId, storageMode: 'relay', modelRequested: requestedModel, modelObserved: confirmedModel, finishReason: 'completed', durationMs, turnTelemetry: doneTurnTelemetry, toolTrace });
       return;
     }
 

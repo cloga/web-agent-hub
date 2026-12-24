@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { WebAgentHubBridge, buildPeerMessagePrompt } from '../../shared/bridge.mjs';
 import { resolveAdapterRelayOnly } from '../../shared/bridge/relay.mjs';
+import { createTurnRuntimeMetrics, extractDshUsage } from '../../shared/bridge/telemetry.mjs';
 import { withAbortSignal } from '../../shared/abortable.mjs';
 import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, mergeManagedWorkspacesIntoTree } from '../../shared/gitRepo.mjs';
 import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.mjs';
@@ -968,6 +969,7 @@ export function createCordisRunner(ctx) {
 
       async function runAgentTurn(agent) {
         const effectiveSessionId = resolveAgentSessionId(agent, dshSessionId);
+        const rt = createTurnRuntimeMetrics();
         let askEndKind = '';
         let askIdle;
         const recordAskIdle = () => {
@@ -1080,6 +1082,9 @@ export function createCordisRunner(ctx) {
 
         const unsubSessionEvent = ctx.on('session/event', (session, event) => {
           if (!session || session.id !== effectiveSessionId || !event) return;
+          // Upstream DSH session/turn events may omit token usage when unavailable.
+          const evUsage = extractDshUsage(event);
+          if (evUsage) rt.recordUsage(evUsage);
           if (event.type === 'turn/start') askLifecycle?.started?.();
           if (trackPrompt) {
             if (session !== agent.session || !submittedPromptId || nativeEnded) return;
@@ -1110,6 +1115,7 @@ export function createCordisRunner(ctx) {
             }
             if (event.data.callId && dshToolNames.size < 256) dshToolNames.set(event.data.callId, event.data.name);
             const argsHash = fingerprintRunawayArgs(event.data.arguments);
+            rt.recordLoopCandidate(event.data.name, argsHash);
             onTool(`正在调用 ${event.data.name}…`, { id: event.data.callId, phase: 'start', name: event.data.name, at: event.time, ...(argsHash !== undefined ? { runaway: { argsHash } } : {}) });
             if (typeof onDeliveryLifecycle === 'function') {
               if (event.data.deliveryLifecycle && typeof event.data.deliveryLifecycle === 'object') {
@@ -1195,7 +1201,7 @@ export function createCordisRunner(ctx) {
           });
         };
         const activeTurn = {
-          sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, hubTools: effectiveHubTools,
+          sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, hubTools: effectiveHubTools, recordApproval: rt.recordApproval,
           ownsRegisteredHubTool: (name) => !signal.aborted && !nativeEnded
             && ownHubNames.has(name) && effectiveHubTools.some((spec) => spec.name === name),
           ownsTool: (spec) => !signal.aborted && !nativeEnded && ownNativeTurn !== undefined
@@ -1299,6 +1305,7 @@ export function createCordisRunner(ctx) {
             ...(textBoundary && !partialText.slice(textBoundary).trim() ? { text: partialText } : {}),
             ...(configuredModel ? { configuredModel } : {}),
             ...((configuredModel || model) ? { effectiveModel: configuredModel || String(model) } : {}),
+            telemetry: rt.snapshot(),
           };
         } catch (error) {
           if (askIdle && signal.aborted) {
@@ -1308,6 +1315,7 @@ export function createCordisRunner(ctx) {
           const err = error instanceof Error ? error : new Error(String(error));
           err.partialText = partialText;
           err.externalSessionId = effectiveSessionId;
+          err.telemetry = rt.snapshot();
           throw err;
         } finally {
           interactiveWrap?.stop();
@@ -1493,18 +1501,14 @@ export function startRuntime(ctx, opts = {}) {
       && !req.serverName && (req.kind == null || req.kind === 'custom-tool') && active.ownsRegisteredHubTool(toolName);
     const kind = registeredHubTool ? 'custom-tool'
       : req.kind ?? (isAdoMcpTool(String(toolName).trim().toLowerCase()) ? 'mcp' : undefined);
-    return bridge.requestWebApproval({
-      sessionId: active.sessionId,
-      participantId: active.participantId,
-      turnId: active.turnId || '',
-      member: active.member,
-      executionMode: active.executionMode || 'hitl',
-      localEditPolicy: active.localEditPolicy || '',
-      toolName,
-      permissionRequest: { ...req, kind, registeredHubTool },
-      summary: formatApprovalReason(req),
-      signal: req && req.signal,
+    const approvalStartedAt = Date.now();
+    const outcome = await bridge.requestWebApproval({
+      sessionId: active.sessionId, participantId: active.participantId, turnId: active.turnId || '',
+      member: active.member, executionMode: active.executionMode || 'hitl', localEditPolicy: active.localEditPolicy || '',
+      toolName, permissionRequest: { ...req, kind, registeredHubTool }, summary: formatApprovalReason(req), signal: req && req.signal,
     });
+    active.recordApproval?.(outcome, Date.now() - approvalStartedAt);
+    return outcome;
   }, { prepend: true });
 
   // Intercept user-questions (ask_user_question) waterfall BEFORE DSH Desktop UI for hub-owned turns.
@@ -1525,23 +1529,13 @@ export function startRuntime(ctx, opts = {}) {
     }
     const questions = rawQuestions.map((q) => {
       const display = q && q.intent && q.intent.display;
-      const pickLocale = (obj, fallback) => {
-        if (!obj || typeof obj !== 'object') return fallback;
-        return String(obj.zh || obj['zh-CN'] || obj.en || fallback || '');
-      };
+      const pickLocale = (obj, fallback) => (obj && typeof obj === 'object' ? String(obj.zh || obj['zh-CN'] || obj.en || fallback || '') : fallback);
       return {
-        id: String(q.id || ''),
-        header: q.header ? String(q.header) : '',
+        id: String(q.id || ''), header: q.header ? String(q.header) : '',
         question: pickLocale(display && display.question, q.question || ''),
         detail: pickLocale(display && display.detail, q.detail || ''),
-        multiSelect: Boolean(q.multiSelect),
-        allowCustom: !(q.intent && q.intent.kind === 'approval'),
-        options: Array.isArray(q.options)
-          ? q.options.map((opt) => ({
-            label: String(opt.label || ''),
-            description: opt.description ? String(opt.description) : '',
-          }))
-          : [],
+        multiSelect: Boolean(q.multiSelect), allowCustom: !(q.intent && q.intent.kind === 'approval'),
+        options: Array.isArray(q.options) ? q.options.map((opt) => ({ label: String(opt.label || ''), description: opt.description ? String(opt.description) : '' })) : [],
       };
     });
     return bridge.requestWebQuestions({
