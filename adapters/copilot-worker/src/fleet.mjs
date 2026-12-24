@@ -34,6 +34,7 @@ export function createTaskCompleteSettleGuard({
   let timer = null;
   let armedMs = null;
   let terminalSeen = false;
+  let pendingSettleDelayMs = null;
   let backgroundTaskActive = false;
   let inFlightSteers = 0;
   let awaitingSteerDelivery = 0;
@@ -52,16 +53,20 @@ export function createTaskCompleteSettleGuard({
       timer = null;
       armedMs = null;
     }
-    if (resetTerminal) terminalSeen = false;
+    if (resetTerminal) {
+      terminalSeen = false;
+      pendingSettleDelayMs = null;
+    }
   };
 
   const arm = (delayMs) => {
+    pendingSettleDelayMs = pendingSettleDelayMs === null ? delayMs : Math.min(pendingSettleDelayMs, delayMs);
     if (disposed || settled || safeGraceMs <= 0 || backgroundTaskActive || isSteerPending()) return;
     if (!canSettle()) {
       cancel({ resetTerminal: false });
       return;
     }
-    const targetMs = Math.max(1, Math.min(safeGraceMs, delayMs));
+    const targetMs = Math.max(1, Math.min(safeGraceMs, pendingSettleDelayMs));
     if (timer && armedMs !== null && armedMs <= targetMs) return;
     if (timer) clearTimeout(timer);
     armedMs = targetMs;
@@ -89,6 +94,7 @@ export function createTaskCompleteSettleGuard({
         || (Array.isArray(evData.tasks) && evData.tasks.length === 0);
       if (hasZeroActive) {
         backgroundTaskActive = false;
+        if (terminalSeen && pendingSettleDelayMs !== null) arm(pendingSettleDelayMs);
       } else {
         backgroundTaskActive = true;
         cancel();
@@ -97,7 +103,7 @@ export function createTaskCompleteSettleGuard({
     }
     const isRoot = !ev.agentId && !ev.agent_id;
     if (!isRoot) return;
-    if (evType === 'user.message' || evType === 'assistant.turn_start') {
+    if (evType === 'user.message') {
       if (awaitingSteerDelivery > 0) awaitingSteerDelivery = Math.max(0, awaitingSteerDelivery - 1);
       cancel();
       return;
@@ -212,8 +218,15 @@ export function createFleetLifecycleTracker() {
       return;
     }
     if (evType === 'session.background_tasks_changed') {
-      sawBackgroundTasksChanged = true;
-      sawTerminalIdle = false;
+      const hasZeroActive = evData.activeCount === 0
+        || (Array.isArray(evData.tasks) && evData.tasks.length === 0);
+      if (hasZeroActive) {
+        sawBackgroundTasksChanged = false;
+        if (sawAutopilotStopped && pendingCount() === 0) markTerminal();
+      } else {
+        sawBackgroundTasksChanged = true;
+        sawTerminalIdle = false;
+      }
       return;
     }
     if (!isRoot) return;

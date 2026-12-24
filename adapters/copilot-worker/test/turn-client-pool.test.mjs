@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createCopilotRunner } from '../src/runner.mjs';
-import { createTaskCompleteSettleGuard } from '../src/fleet.mjs';
+import { createFleetLifecycleTracker, createTaskCompleteSettleGuard } from '../src/fleet.mjs';
 import { createTurnClientPool } from '../src/turn-client-pool.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { createInteractiveWrap } from '../../shared/interactive-wrap.mjs';
@@ -1508,6 +1508,35 @@ test('task_complete settle guard respects fleet needsDrain, cancels synchronousl
   g.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
   t.mock.timers.tick(2_000);
   assert.equal(g.isSettled(), false, 'autopilot_stopped must not clear active background_tasks_changed');
+  // Zero-active background_tasks_changed after autopilot_stopped clears fleetLifecycle.needsDrain() and re-arms settlement.
+  const fl = createFleetLifecycleTracker();
+  fl.observe({ type: 'session.background_tasks_changed', data: {} });
+  fl.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  fl.observe({ type: 'session.background_tasks_changed', data: { activeCount: 0 } });
+  assert.equal(fl.needsDrain(), false, 'zero-active background_tasks_changed must clear fleetLifecycle.needsDrain()');
+  g.observe({ type: 'session.background_tasks_changed', data: { activeCount: 0 } });
+  t.mock.timers.tick(100);
+  assert.equal(g.isSettled(), true, 'zero-active background_tasks_changed after autopilot_stopped must re-arm settlement');
+
+  // Overlapping steers: steer 1 user.message + assistant.turn_start must NOT consume steer 2's delivery token.
+  const gOverlap = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gOverlap.dispose());
+  gOverlap.beginSteer();
+  gOverlap.beginSteer();
+  gOverlap.markSteerDispatched();
+  gOverlap.observe({ type: 'user.message', data: { content: 'steer-1' } });
+  gOverlap.observe({ type: 'assistant.turn_start', data: {} });
+  gOverlap.observe({ type: 'session.task_complete', data: { summary: 'steer-1 done' } });
+  gOverlap.observe({ type: 'assistant.turn_end', data: {} });
+  gOverlap.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  t.mock.timers.tick(2_000);
+  assert.equal(gOverlap.isSettled(), false, 'steer 1 completion must not settle while steer 2 is still awaiting delivery');
+  gOverlap.markSteerDispatched();
+  gOverlap.observe({ type: 'user.message', data: { content: 'steer-2' } });
+  gOverlap.observe({ type: 'session.task_complete', data: { summary: 'steer-2 done' } });
+  gOverlap.observe({ type: 'assistant.turn_end', data: {} });
+  t.mock.timers.tick(100);
+  assert.equal(gOverlap.isSettled(), true, 'after steer 2 is delivered and completes, guard settles cleanly');
   t.mock.timers.reset();
 
   // 2. Integration: background_tasks_changed + autopilot_stopped, delayed runner.steer() RPC with stale terminal event during RPC, and approval/question callbacks all prevent premature settle.
