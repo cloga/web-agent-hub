@@ -34,7 +34,7 @@ import {
 } from './turnLease.mjs';
 import { stripVTControlCharacters } from 'node:util';
 import { parseSkillFrontmatter } from '../../shared/skillMetadata.mjs';
-import { DEFAULT_TASK_COMPLETE_SETTLE_GRACE_MS, createFleetLifecycleTracker, createTaskCompleteSettleGuard, runSdkTurnWithFleetFallback, stripFleetSlashPrefix } from './fleet.mjs';
+import { DEFAULT_TASK_COMPLETE_SETTLE_GRACE_MS, createFleetLifecycleTracker, createTaskCompleteSettleGuard, hasActiveSdkBackgroundTasks, runSdkTurnWithFleetFallback, stripFleetSlashPrefix } from './fleet.mjs';
 import { copilotReplyEvidence, recordCopilotReplyModel, resetCopilotReplyEvidence } from './replyEvidence.mjs';
 export { stripFleetSlashPrefix };
 import {
@@ -1350,7 +1350,7 @@ export function createCopilotRunner({
     }
   };
   const activeSdkSessions = new Map(); // runner/queue key -> live CopilotSession (native steer & live MCP RPC)
-  const activeSuperMasterAutopilot = new Set(); const activeSettleGuards = new WeakMap();
+  const activeSuperMasterAutopilot = new Set(); const activeSettleGuards = new WeakMap(); let steerSeq = 0;
   let skillBudgetInfo = null;
   const mcpController = createMcpController({
     sdkLoader,
@@ -3112,7 +3112,7 @@ export function createCopilotRunner({
           && state.errors.length === 0 && !activity.isToolInFlight() && (state.activeTools?.size || 0) === 0
           && !fleetLifecycle.needsDrain() && awaitingApprovalCount === 0
           && awaitingQuestionCount === 0 && pendingCompactions.size === 0,
-        onSettle: () => { settledViaTaskCompleteGrace = true; logger.warn('[copilot-worker] Settling Copilot SDK turn after task_complete grace window (sendAndWait did not resolve; steered autopilot requestId drift).'); },
+        onSettle: () => { settledViaTaskCompleteGrace = true; logger.warn('[copilot-worker] Settling Copilot SDK turn after task_complete grace window (sendAndWait did not resolve; steered autopilot requestId drift).'); }, checkBackgroundTasksActive: typeof session?.rpc?.tasks?.list === 'function' ? async () => hasActiveSdkBackgroundTasks(await session.rpc.tasks.list()) : null, onBackgroundTasksReconciled: (active) => fleetLifecycle.reconcileBackgroundTasks(active),
       });
       const unsub = typeof session.on === 'function'
         ? session.on((ev) => {
@@ -3456,8 +3456,8 @@ export function createCopilotRunner({
       const liveSession = activeSdkSessions.get(sessionId);
       if (!liveSession || typeof liveSession.send !== 'function'
         || (requireSuperMasterAutopilot && !activeSuperMasterAutopilot.has(liveSession))) return false;
-      const steerPrompt = String(prompt || ''); const settleGuard = activeSettleGuards.get(liveSession); const steerToken = settleGuard?.beginSteer({ prompt: steerPrompt });
-      try { const msgId = await liveSession.send({ prompt: steerPrompt, mode: 'immediate' }); settleGuard?.markSteerDispatched(steerToken, msgId); } catch (err) { settleGuard?.abortSteer(steerToken); throw err; }
+      const steerPrompt = String(prompt || ''); const clientTurnId = `hub-steer-${++steerSeq}`; const settleGuard = activeSettleGuards.get(liveSession); const steerToken = settleGuard?.beginSteer({ prompt: steerPrompt, clientTurnId });
+      try { const msgId = await liveSession.send({ prompt: steerPrompt, mode: 'immediate', clientTurnId }); settleGuard?.markSteerDispatched(steerToken, msgId); } catch (err) { settleGuard?.abortSteer(steerToken); throw err; }
       return true;
     },
     async listMcpServers(opts) {

@@ -240,8 +240,14 @@ test('runner: parallel participant SDK steering stays isolated across epochs and
   assert.equal(await runner.steer('room', { prompt: 'ambiguous' }), false);
   assert.equal(await runner.steer('room#p:a', { prompt: 'only-a' }), true);
   assert.equal(await runner.steer('room#p:b', { prompt: 'only-b' }), true);
-  assert.deepEqual(sessions[0].sent, [{ prompt: 'only-a', mode: 'immediate' }]);
-  assert.deepEqual(sessions[1].sent, [{ prompt: 'only-b', mode: 'immediate' }]);
+  assert.equal(sessions[0].sent.length, 1);
+  assert.equal(sessions[0].sent[0].prompt, 'only-a');
+  assert.equal(sessions[0].sent[0].mode, 'immediate');
+  assert.match(String(sessions[0].sent[0].clientTurnId || ''), /^hub-steer-/);
+  assert.equal(sessions[1].sent.length, 1);
+  assert.equal(sessions[1].sent[0].prompt, 'only-b');
+  assert.equal(sessions[1].sent[0].mode, 'immediate');
+  assert.match(String(sessions[1].sent[0].clientTurnId || ''), /^hub-steer-/);
   sessions[0].release();
   await executions[0];
   assert.equal(await runner.steer('room#p:a', { prompt: 'finished' }), false);
@@ -326,7 +332,9 @@ test('runner (SDK primary): streams deltas, supports native steer, isolates suba
 
   assert.ok(capturedCliArgs.includes('--disable-builtin-mcps'));
   assert.ok(capturedCliArgs.includes('--secret-env-vars'));
-  assert.deepEqual(steeredPayload, { prompt: '请顺便检查测试', mode: 'immediate' });
+  assert.equal(steeredPayload?.prompt, '请顺便检查测试');
+  assert.equal(steeredPayload?.mode, 'immediate');
+  assert.match(String(steeredPayload?.clientTurnId || ''), /^hub-steer-/);
   assert.deepEqual(receivedApproval, { kind: 'approve-once', approvedInteractively: true });
   assert.ok(tools.some((t) => t.includes('子代理启动')));
   assert.ok(!res.text.includes('SUBAGENT_SECRET'));
