@@ -427,6 +427,53 @@ if (!staticOnly) {
     verifyExperiencePage: verifyExperienceUi,
     verifyHandoverPage: async (evaluate, viewport) => {
       if (viewport === 360 || viewport > 1000) await verifyLiveTurnProgress(evaluate, viewport);
+      if (viewport === 360 || viewport > 1000) {
+        await evaluate(`(() => {
+          const { state } = layoutFixture;
+          const check = (cond, msg) => { if (!cond) throw new Error(msg); };
+          const host = state.hosts[0];
+          const prev = {
+            adapterType: host.adapterType,
+            online: host.online,
+            controlPlane: host.controlPlane,
+            copilotAccounts: host.copilotAccounts,
+            activeSessionId: state.activeSessionId,
+            memberRole: state.member?.role,
+          };
+          const menu = document.getElementById('composer-more-menu');
+          const moreBtn = document.getElementById('composer-more-btn');
+          try {
+            if (!state.member) state.member = { memberId: 'owner-1', role: 'owner' };
+            else state.member.role = 'owner';
+            host.adapterType = 'copilot-cli';
+            host.online = true;
+            host.controlPlane = { ...(host.controlPlane || {}), copilotAuthDeviceLogin: true };
+            host.copilotAccounts = { activeAccount: 'cloga', accounts: [{ login: 'cloga', host: 'https://github.com' }] };
+            state.activeSessionId = 'host-0-web';
+            if (menu.classList.contains('hidden')) moreBtn.click();
+            const addBtn = document.getElementById('composer-copilot-add-account-btn');
+            check(Boolean(addBtn), 'copilot-add-account: button must render in composer menu for capable host');
+            const btnRect = addBtn.getBoundingClientRect();
+            const menuRect = menu.getBoundingClientRect();
+            check(btnRect.height >= 30, 'copilot-add-account: touch target height >= 30px, got ' + btnRect.height);
+            check(btnRect.right <= menuRect.right + 1 && menu.scrollWidth <= menu.clientWidth + 1,
+              'copilot-add-account: zero horizontal overflow in composer menu');
+            host.adapterType = 'dsh';
+            moreBtn.click();
+            moreBtn.click();
+            check(!document.getElementById('composer-copilot-add-account-btn'),
+              'copilot-add-account: DSH host must not render add-account button');
+          } finally {
+            host.adapterType = prev.adapterType;
+            host.online = prev.online;
+            host.controlPlane = prev.controlPlane;
+            host.copilotAccounts = prev.copilotAccounts;
+            state.activeSessionId = prev.activeSessionId;
+            if (state.member && prev.memberRole !== undefined) state.member.role = prev.memberRole;
+            if (!menu.classList.contains('hidden')) moreBtn.click();
+          }
+        })()`);
+      }
       await verifySuperMasterUi(evaluate, viewport);
       await verifySuperMasterWorkOrderLinks(evaluate, viewport);
     },

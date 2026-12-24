@@ -5987,6 +5987,38 @@ button.queue-item-quote:hover {
   color: var(--text);
   font-size: 12px;
 }
+.copilot-add-account-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  margin-block: 4px 2px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.copilot-add-account-btn:hover {
+  background: var(--surface-muted);
+}
+.copilot-add-account-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.copilot-add-account-btn svg {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+}
 .copilot-host-account-bar {
   display: flex;
   flex-wrap: wrap;

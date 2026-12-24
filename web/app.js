@@ -11816,6 +11816,15 @@
       if (res?.session) { const idx = state.sessions.findIndex((s) => s.sessionId === sessionId); if (idx >= 0) state.sessions[idx] = { ...state.sessions[idx], ...res.session }; }
       renderCopilotQuota();
     },
+    onAddAccount: (session, host) => {
+      if (!session?.sessionId || !host?.hostId) return;
+      const ctrl = getCopilotAuth();
+      if (!ctrl) return;
+      Promise.resolve(ctrl.openAddAccount({ sessionId: session.sessionId, hostId: host.hostId }))
+        .finally(() => {
+          if (els.messages) els.messages.scrollTop = els.messages.scrollHeight;
+        });
+    },
   });
 
   function copilotQuotaContext(session) {

@@ -155,6 +155,7 @@
           sessionId,
           hostId,
           turnId: turnId || '',
+          proactive: false,
           status: 'auth_required',
           dismissed: false,
           active: false,
@@ -174,6 +175,7 @@
       } else if (turnId && turnId !== entry.turnId) {
         entry.turnId = turnId;
         if (!entry.active && !entry.submitting) {
+          entry.proactive = false;
           entry.status = 'auth_required';
           entry.error = '';
           entry.notice = '';
@@ -182,6 +184,31 @@
         }
       }
       return entry;
+    }
+
+    async openAddAccount({ sessionId, hostId }) {
+      if (!this.isOwner() || !ID.test(sessionId || '') || !ID.test(hostId || '')) return false;
+      const entry = this.ensureEntry(sessionId, hostId, '');
+      if (!entry) return false;
+      entry.proactive = true;
+      entry.dismissed = false;
+      if (entry.active || entry.submitting) {
+        this.changed();
+        return true;
+      }
+      this.stopTimer(entry);
+      entry.turnId = '';
+      entry.status = 'auth_required';
+      entry.error = '';
+      entry.notice = '';
+      entry.busy = null;
+      const host = this.getHost?.(hostId) || null;
+      if (this.canDeviceLogin(host)) {
+        await this.begin(entry);
+      } else {
+        this.changed();
+      }
+      return true;
     }
 
     observeTurnError({ sessionId, hostId, turnId = '', message = '', authRequired = null }) {
@@ -193,6 +220,7 @@
       const entry = this.ensureEntry(sessionId, hostId, turnId);
       if (!entry) return false;
       if (!entry.active && !entry.submitting) {
+        entry.proactive = false;
         entry.status = 'auth_required';
         entry.dismissed = false;
         entry.error = '';
@@ -250,7 +278,7 @@
       }
       for (const [k, entry] of this.entries) {
         if (entry.sessionId !== sessionId) continue;
-        if (!latestFailures.has(entry.hostId) && !entry.active && !entry.submitting && entry.status !== 'succeeded') {
+        if (!latestFailures.has(entry.hostId) && !entry.proactive && !entry.active && !entry.submitting && entry.status !== 'succeeded') {
           this.stopTimer(entry);
           this.entries.delete(k);
         }
@@ -419,6 +447,14 @@
               entry.error = '';
               entry.notice = '';
               Promise.resolve(this.refreshHosts?.()).catch(() => {});
+              if (entry.proactive) {
+                const retryDelay = this.pollMs < 1000 ? this.pollMs * 2 : 4000;
+                entry.timer = setTimeout(() => {
+                  entry.timer = null;
+                  if (this.destroyed || this.entries.get(this.key(entry.sessionId, entry.hostId)) !== entry) return;
+                  Promise.resolve(this.refreshHosts?.()).catch(() => {});
+                }, retryDelay);
+              }
             } else if (state.status === 'cancelled') {
               entry.error = '';
               entry.notice = '已取消登录';
@@ -466,8 +502,11 @@
       this.stopTimer(entry);
       entry.active = false;
       entry.dismissed = true;
-      if (entry.turnId) {
-        this.dismissedTurns.set(this.key(entry.sessionId, entry.hostId), entry.turnId);
+      const k = this.key(entry.sessionId, entry.hostId);
+      if (entry.proactive && !entry.turnId) {
+        this.entries.delete(k);
+      } else if (entry.turnId) {
+        this.dismissedTurns.set(k, entry.turnId);
         if (this.dismissedTurns.size > 128) {
           this.dismissedTurns.delete(this.dismissedTurns.keys().next().value);
         }
@@ -510,6 +549,11 @@
         icon.append(svg);
 
         const meta = node('div', '', 'mcp-auth-card-text');
+        const proactiveTitle = entry.status === 'succeeded'
+          ? '已添加 Copilot 账号'
+          : entry.status === 'auth_required'
+            ? '添加 Copilot 账号'
+            : (LABELS[entry.status] || '添加 Copilot 账号');
         const titleText = !this.isOwner()
           ? '当前节点 Copilot 登录已失效'
           : entry.cancelPending
@@ -518,18 +562,26 @@
               ? '需要在 DSH Desktop 中重新登录'
               : isOffline && !entry.active && entry.status !== 'succeeded'
                 ? '宿主机离线，暂无法登录 Copilot'
-                : (LABELS[entry.status] || LABELS.auth_required);
+                : (entry.proactive ? proactiveTitle : (LABELS[entry.status] || LABELS.auth_required));
         const title = node('div', titleText, 'mcp-auth-card-title');
         title.setAttribute('role', 'status');
         title.setAttribute('aria-live', 'polite');
 
-        const subtitleText = entry.status === 'succeeded'
-          ? `${displayName} · 认证已生效，可直接继续对话`
-          : entry.status === 'code_ready'
-            ? `${displayName} · 在 GitHub 设备授权页输入下方代码并确认`
-            : isDsh
-              ? `${displayName} · DSH 节点由宿主机桌面端管理登录`
-              : `${displayName} · Copilot 引擎登录已失效`;
+        const subtitleText = entry.proactive
+          ? (entry.status === 'succeeded'
+            ? `${displayName} · 账号已添加。当前会话未自动切换；若「跟随宿主默认」随 CLI 变更，可在「⋯ → 本会话账号」中指定所需账号`
+            : entry.status === 'code_ready'
+              ? `${displayName} · 请在 GitHub 授权页确认已登录目标账号，输入下方代码并授权（原有账号会保留）`
+              : isDsh
+                ? `${displayName} · DSH 节点由宿主机桌面端管理登录`
+                : `${displayName} · 通过设备码为该宿主机新增 Copilot 账号（不会退出已有账号，也不会自动切换当前会话）`)
+          : (entry.status === 'succeeded'
+            ? `${displayName} · 认证已生效，可直接继续对话`
+            : entry.status === 'code_ready'
+              ? `${displayName} · 在 GitHub 设备授权页输入下方代码并确认`
+              : isDsh
+                ? `${displayName} · DSH 节点由宿主机桌面端管理登录`
+                : `${displayName} · Copilot 引擎登录已失效`);
         const subtitle = node('p', subtitleText, 'mcp-auth-card-subtitle');
         subtitle.title = this.hostTooltip(host || { hostId: entry.hostId, displayName });
         meta.append(title, subtitle);
@@ -570,6 +622,16 @@
               this.onResumeTurn(entry.sessionId, turnId);
             }, true));
           }
+          if (entry.proactive) {
+            actions.append(button('刷新账号列表', () => {
+              Promise.resolve(this.refreshHosts?.()).then(() => {
+                if (this.entries.get(this.key(entry.sessionId, entry.hostId)) === entry) {
+                  entry.notice = '账号列表已刷新';
+                  this.changed();
+                }
+              }).catch(() => {});
+            }));
+          }
           actions.append(button('关闭', () => this.dismiss(entry)));
         } else {
           if (isDsh) {
@@ -596,7 +658,10 @@
             Promise.resolve(this.refreshHosts?.()).then(() => this.changed()).catch(() => {});
           }));
           if (canLogin) {
-            const label = ['failed', 'timed_out', 'cancelled'].includes(entry.status) ? '重试登录 Copilot' : '登录 Copilot';
+            const retry = ['failed', 'timed_out', 'cancelled'].includes(entry.status);
+            const label = entry.proactive
+              ? (retry ? '重试添加账号' : '添加 Copilot 账号')
+              : (retry ? '重试登录 Copilot' : '登录 Copilot');
             const loginBtn = button(label, () => this.begin(entry), true);
             loginBtn.disabled = Boolean(entry.submitting);
             actions.append(loginBtn);

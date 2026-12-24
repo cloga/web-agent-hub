@@ -57,7 +57,7 @@
     });
   }
 
-  function createCopilotQuotaSection({ group, menu, button, onSelectAccount }) {
+  function createCopilotQuotaSection({ group, menu, button, onSelectAccount, onAddAccount }) {
     const arc = group.querySelector('.copilot-quota-arc');
     const heading = group.querySelector('#copilot-quota-heading');
     const details = group.querySelector('.copilot-quota-details');
@@ -169,6 +169,40 @@
         if (!quotaMatchesEffective && hostCliActive) {
           addLine(`暂未拉取到 @${effectiveAccount} 配额，当前显示 @${hostCliActive} 配额（请升级宿主机至最新版本或等待刷新）`, 'copilot-quota-note');
         }
+      }
+      const canAddAccount = Boolean(
+        session
+        && host
+        && host.online !== false
+        && String(host.adapterType || '').toLowerCase() === 'copilot-cli'
+        && host.controlPlane?.copilotAuthDeviceLogin === true
+        && typeof onAddAccount === 'function',
+      );
+      if (canAddAccount) {
+        const addBtn = document.createElement('button');
+        addBtn.id = 'composer-copilot-add-account-btn';
+        addBtn.type = 'button';
+        addBtn.className = 'copilot-add-account-btn';
+        addBtn.setAttribute('aria-label', '为当前宿主机添加 Copilot 账号');
+        const plusSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        plusSvg.setAttribute('viewBox', '0 0 16 16');
+        plusSvg.setAttribute('fill', 'none');
+        plusSvg.setAttribute('stroke', 'currentColor');
+        plusSvg.setAttribute('stroke-width', '1.6');
+        plusSvg.setAttribute('stroke-linecap', 'round');
+        plusSvg.setAttribute('aria-hidden', 'true');
+        const plusPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        plusPath.setAttribute('d', 'M8 3.25v9.5M3.25 8h9.5');
+        plusSvg.append(plusPath);
+        const addText = document.createElement('span');
+        addText.textContent = '添加 Copilot 账号';
+        addBtn.append(plusSvg, addText);
+        addBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          closeComposerMenu(button, menu, false);
+          onAddAccount(session, host);
+        });
+        details.appendChild(addBtn);
       }
       if (notices[status]) addLine(notices[status], 'copilot-quota-note');
       for (const [bucket, name] of Object.entries(labels)) {
