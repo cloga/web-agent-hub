@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createCopilotRunner } from '../src/runner.mjs';
+import { createTaskCompleteSettleGuard } from '../src/fleet.mjs';
 import { createTurnClientPool } from '../src/turn-client-pool.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { createInteractiveWrap } from '../../shared/interactive-wrap.mjs';
@@ -1371,4 +1372,116 @@ test('resumed Super Master autopilot approves built-in task_complete/report_inte
   assert.equal(reminders.length, 1);
   assert.match(advisoryAfterReportIntent?.additionalContext || '', /150 seconds/);
 });
+
+test('createTaskCompleteSettleGuard settles after terminal task_complete/autopilot_stopped and cancels on continuation or blocked state', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const tick = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  // 1. session.autopilot_stopped(reason=task_complete) shortens wait to 1500ms.
+  let settledCount = 0;
+  const g1 = createTaskCompleteSettleGuard({ graceMs: 12_000, onSettle: () => { settledCount += 1; } });
+  t.after(() => g1.dispose());
+  g1.observe({ type: 'session.task_complete', data: { summary: 'done' } });
+  g1.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'steered-id' } });
+  await tick(1_499);
+  assert.equal(g1.isSettled(), false);
+  await tick(1);
+  assert.equal(g1.isSettled(), true);
+  assert.equal(settledCount, 1);
+
+  // 2. Steer user.message / assistant.turn_start / subagent.started / non-terminal task_complete cancel settle.
+  let eligible = true;
+  const g2 = createTaskCompleteSettleGuard({ graceMs: 1_000, canSettle: () => eligible });
+  t.after(() => g2.dispose());
+  g2.observe({ type: 'session.task_complete', data: { summary: 'first' } });
+  await tick(500);
+  g2.observe({ type: 'user.message', data: { content: 'steered follow-up' } });
+  await tick(2_000);
+  assert.equal(g2.isSettled(), false);
+
+  g2.observe({ type: 'session.task_complete', data: { summary: 'second', outcome: 'continue' } });
+  await tick(2_000);
+  assert.equal(g2.isSettled(), false);
+
+  eligible = false;
+  g2.observe({ type: 'session.task_complete', data: { summary: 'third' } });
+  await tick(2_000);
+  assert.equal(g2.isSettled(), false);
+  eligible = true;
+  g2.observe({ type: 'assistant.turn_end', data: {} });
+  await tick(1_000);
+  assert.equal(g2.isSettled(), true);
+});
+
+test('steered autopilot turn settles cleanly after task_complete when sendAndWait hangs on drifted requestId, disconnects orphan session, and cancels on steer', async (t) => {
+  let turnIndex = 0;
+  const toolLabels = [];
+  const warnings = [];
+  const { root, clients, runner } = makeSdkFixture(t, {
+    runnerOptions: {
+      taskCompleteSettleGraceMs: 40,
+      logger: { warn: (...args) => warnings.push(args.join(' ')), info() {} },
+    },
+    onSend({ emit }) {
+      turnIndex += 1;
+      if (turnIndex === 1) {
+        // Simulate steered autopilot turn: task_complete + session.autopilot_stopped fire,
+        // but SDK sendAndWait never resolves because requestId drifted after steer.
+        emit({ type: 'tool.execution_start', data: { toolCallId: 'tc-1', toolName: 'task_complete' } });
+        emit({ type: 'tool.execution_complete', data: { toolCallId: 'tc-1', toolName: 'task_complete', success: true } });
+        emit({ type: 'assistant.message', data: { messageId: 'm-1', content: 'Final answer after steer' } });
+        emit({ type: 'session.task_complete', data: { summary: 'Final answer after steer' } });
+        emit({ type: 'assistant.turn_end', data: {} });
+        emit({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'steered-msg-id' } });
+        return new Promise(() => {});
+      }
+      if (turnIndex === 2) {
+        // Simulate a steer arriving during the grace window: must cancel early settle and finish with the steered reply.
+        return new Promise((resolve) => {
+          emit({ type: 'assistant.message', data: { messageId: 'm-2a', content: 'Part 1' } });
+          emit({ type: 'session.task_complete', data: { summary: 'Part 1' } });
+          setTimeout(() => {
+            emit({ type: 'user.message', data: { content: 'wait, also do X' } });
+            emit({ type: 'assistant.turn_start', data: {} });
+            setTimeout(() => {
+              emit({ type: 'assistant.message', data: { messageId: 'm-2b', content: 'Part 2 done' } });
+              emit({ type: 'session.idle', data: {} });
+              resolve();
+            }, 60);
+          }, 15);
+        });
+      }
+      emit({ type: 'assistant.message', data: { messageId: 'm-3', content: 'normal' } });
+      emit({ type: 'session.idle', data: {} });
+    },
+  });
+
+  const base = {
+    sessionId: 'hub-steered-autopilot',
+    executionMode: 'autopilot',
+    workspaceDir: root,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    prompt: 'start task',
+    onDelta() {},
+    onTool(label) { toolLabels.push(label); },
+  };
+
+  const r1 = await runner.runTurn(base);
+  assert.equal(r1.text, 'Final answer after steer');
+  assert.ok(toolLabels.includes('task_complete 完成，正在收尾…'));
+  assert.ok(warnings.some((line) => /task_complete grace window/.test(line)));
+  assert.ok(clients[0].disconnected.includes('sdk-1-1'), 'orphan session must disconnect instead of staying warm');
+  assert.equal(runner.getPoolStats().warmSessions, 0);
+
+  // Turn 2 resumes the same persisted SDK session on the reused pooled client and does not settle prematurely on steer.
+  const r2 = await runner.runTurn({ ...base, prompt: 'next turn' });
+  assert.equal(r2.telemetry.clientReused, true);
+  assert.equal(r2.telemetry.sessionReused, false);
+  assert.equal(clients[0].resumes.length, 1);
+  assert.match(r2.text, /Part 2 done/);
+});
+
 

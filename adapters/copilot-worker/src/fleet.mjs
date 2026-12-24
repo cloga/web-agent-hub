@@ -4,7 +4,123 @@ export function stripFleetSlashPrefix(text) {
   return match ? String(match[1] || '').trim() : raw;
 }
 
+export const DEFAULT_TASK_COMPLETE_SETTLE_GRACE_MS = 12_000;
+const AUTOPILOT_STOPPED_SETTLE_GRACE_MS = 1_500;
 const TERMINAL_AUTOPILOT_REASONS = new Set(['aborted', 'error', 'background_timeout']);
+const SETTLE_CANCEL_EVENTS = new Set([
+  'user.message',
+  'assistant.turn_start',
+  'assistant.message_delta',
+  'assistant.reasoning_delta',
+  'assistant.streaming_delta',
+  'tool.execution_start',
+  'session.compaction_start',
+  'session.error',
+  'abort',
+]);
+
+export function createTaskCompleteSettleGuard({
+  graceMs = DEFAULT_TASK_COMPLETE_SETTLE_GRACE_MS,
+  canSettle = () => true,
+  onSettle = null,
+} = {}) {
+  const safeGraceMs = Number.isFinite(Number(graceMs)) ? Math.max(0, Math.floor(Number(graceMs))) : DEFAULT_TASK_COMPLETE_SETTLE_GRACE_MS;
+  let timer = null;
+  let armedMs = null;
+  let terminalSeen = false;
+  let settled = false;
+  let disposed = false;
+  let resolvePromise = null;
+  const promise = new Promise((resolve) => {
+    resolvePromise = resolve;
+  });
+
+  const cancel = ({ resetTerminal = true } = {}) => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+      armedMs = null;
+    }
+    if (resetTerminal) terminalSeen = false;
+  };
+
+  const arm = (delayMs) => {
+    if (disposed || settled || safeGraceMs <= 0) return;
+    if (!canSettle()) {
+      cancel({ resetTerminal: false });
+      return;
+    }
+    const targetMs = Math.max(1, Math.min(safeGraceMs, delayMs));
+    if (timer && armedMs !== null && armedMs <= targetMs) return;
+    if (timer) clearTimeout(timer);
+    armedMs = targetMs;
+    timer = setTimeout(() => {
+      timer = null;
+      armedMs = null;
+      if (disposed || settled || !terminalSeen || !canSettle()) return;
+      settled = true;
+      onSettle?.();
+      resolvePromise?.({ settledByTaskCompleteGrace: true });
+    }, targetMs);
+    timer.unref?.();
+  };
+
+  const observe = (ev) => {
+    if (disposed || settled || safeGraceMs <= 0 || !ev || typeof ev !== 'object' || ev.checkpoint === true) return;
+    const evType = String(ev.type || '');
+    const evData = (ev.data && typeof ev.data === 'object') ? ev.data : {};
+    if (evType === 'subagent.started') {
+      cancel();
+      return;
+    }
+    const isRoot = !ev.agentId && !ev.agent_id;
+    if (!isRoot) return;
+    if (SETTLE_CANCEL_EVENTS.has(evType)) {
+      cancel();
+      return;
+    }
+    if (evType === 'tool.execution_complete') {
+      const name = String(evData.toolName || evData.name || '').trim().toLowerCase();
+      if (name === 'task_complete' && evData.success === false) cancel();
+      return;
+    }
+    if (evType === 'session.task_complete') {
+      const outcome = String(evData.outcome || '').trim().toLowerCase();
+      if (outcome === 'continue' || (evData.success === false && outcome !== 'blocked')) {
+        cancel();
+        return;
+      }
+      terminalSeen = true;
+      arm(safeGraceMs);
+      return;
+    }
+    if (evType === 'session.autopilot_stopped') {
+      if (evData.reason === 'task_complete') {
+        terminalSeen = true;
+        arm(AUTOPILOT_STOPPED_SETTLE_GRACE_MS);
+      } else {
+        cancel();
+      }
+      return;
+    }
+    if (terminalSeen && (evType === 'assistant.turn_end' || evType === 'session.usage_checkpoint' || (evType === 'session.idle' && evData.aborted !== true))) {
+      arm(safeGraceMs);
+    }
+  };
+
+  const dispose = () => {
+    disposed = true;
+    cancel();
+  };
+
+  return {
+    promise,
+    observe,
+    cancel,
+    dispose,
+    isSettled: () => settled,
+  };
+}
 
 export function createFleetLifecycleTracker() {
   const pendingSubagents = new Set();

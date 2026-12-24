@@ -34,7 +34,7 @@ import {
 } from './turnLease.mjs';
 import { stripVTControlCharacters } from 'node:util';
 import { parseSkillFrontmatter } from '../../shared/skillMetadata.mjs';
-import { createFleetLifecycleTracker, runSdkTurnWithFleetFallback, stripFleetSlashPrefix } from './fleet.mjs';
+import { DEFAULT_TASK_COMPLETE_SETTLE_GRACE_MS, createFleetLifecycleTracker, createTaskCompleteSettleGuard, runSdkTurnWithFleetFallback, stripFleetSlashPrefix } from './fleet.mjs';
 import { copilotReplyEvidence, recordCopilotReplyModel, resetCopilotReplyEvidence } from './replyEvidence.mjs';
 export { stripFleetSlashPrefix };
 import {
@@ -989,6 +989,8 @@ export function processCopilotJsonlEvent(ev, state, { onDelta, onReset, onTool, 
         const names = [...new Set(Array.from(active.values(), (tool) => tool.toolName || 'tool'))];
         const shown = names.slice(0, 3).join('、') + (names.length > 3 ? '…' : '');
         onTool(`${completion}（其余 ${active.size} 项仍在运行：${shown}）…`, lifecycle);
+      } else if (!failed && toolName.trim().toLowerCase() === 'task_complete') {
+        onTool('task_complete 完成，正在收尾…', lifecycle);
       } else {
         onTool(`${completion}，${failed ? '正在调整方案' : '正在分析结果'}…`, lifecycle);
       }
@@ -1246,6 +1248,7 @@ export function createCopilotRunner({
   turnSessionIdleMs = Number(process.env.COPILOT_WORKER_SESSION_IDLE_MS ?? DEFAULT_TURN_SESSION_IDLE_MS),
   skillBudgetCacheTtlMs = Number(process.env.COPILOT_WORKER_SKILL_BUDGET_CACHE_TTL_MS ?? 60_000),
   autopilotMaxContinues = process.env.COPILOT_WORKER_AUTOPILOT_MAX_CONTINUES,
+  taskCompleteSettleGraceMs = DEFAULT_TASK_COMPLETE_SETTLE_GRACE_MS,
   spawnImpl = spawn,
   sdkLoader = null,
   logger = console,
@@ -2175,6 +2178,7 @@ export function createCopilotRunner({
       ? (superMasterAutopilot || (execMode === 'autopilot' && !readonly && !isNoTools && !interactiveWrap) ? 'autopilot' : 'interactive')
       : '';
     const warmSessionEligible = !isAsk && !isolatedReport && !scoped && !ctx.externalSessionId;
+    let settledViaTaskCompleteGrace = false;
     const sessionKey = warmSessionEligible ? createHash('sha256').update(JSON.stringify({
       poolKey: turnPoolKey,
       execMode: isNoTools ? 'no_tools' : readonly ? 'readonly' : superMasterMain ? 'super_master' : policyExecMode,
@@ -3102,6 +3106,14 @@ export function createCopilotRunner({
         },
       };
       const fleetLifecycle = createFleetLifecycleTracker();
+      const taskCompleteSettle = createTaskCompleteSettleGuard({
+        graceMs: isAsk ? 0 : taskCompleteSettleGraceMs,
+        canSettle: () => enteredSendAndWait && !aborted && !ctx.signal?.aborted
+          && state.errors.length === 0 && !activity.isToolInFlight() && (state.activeTools?.size || 0) === 0
+          && fleetLifecycle.pendingCount() === 0 && awaitingApprovalCount === 0
+          && awaitingQuestionCount === 0 && pendingCompactions.size === 0,
+        onSettle: () => { settledViaTaskCompleteGrace = true; logger.warn('[copilot-worker] Settling Copilot SDK turn after task_complete grace window (sendAndWait did not resolve; steered autopilot requestId drift).'); },
+      });
       const unsub = typeof session.on === 'function'
         ? session.on((ev) => {
           const evType = ev && typeof ev === 'object' ? ev.type : '';
@@ -3186,6 +3198,7 @@ export function createCopilotRunner({
             hubSessionId: ctx.hubSessionId || ctx.sessionId,
           });
           processCopilotJsonlEvent(ev, state, trackedCtx);
+          if (enteredSendAndWait) taskCompleteSettle.observe(ev);
         })
         : null;
 
@@ -3196,7 +3209,7 @@ export function createCopilotRunner({
       guardPromise.catch(() => {});
       const triggerAbort = (error) => {
         if (aborted) return;
-        aborted = true; fleetLifecycle.dispose();
+        aborted = true; fleetLifecycle.dispose(); taskCompleteSettle.dispose();
         if (rejectWait) rejectWait(retainTurnContext(error, state.fullText, effectiveSdkSid));
         if (typeof session.abort === 'function') {
           Promise.resolve().then(() => session.abort()).catch(() => {});
@@ -3248,7 +3261,8 @@ export function createCopilotRunner({
         }));
         // Prevent unhandled rejection if guardPromise settles first and sendPromise rejects later
         sendPromise.catch(() => {});
-        await Promise.race([sendPromise, guardPromise]);
+        await Promise.race([sendPromise, guardPromise, taskCompleteSettle.promise]);
+        taskCompleteSettle.dispose();
         stopLease();
         interactiveWrap?.stop();
         askLifecycle?.terminal(state.errors.length ? 'failed' : 'completed');
@@ -3306,7 +3320,7 @@ export function createCopilotRunner({
           interactiveWrap?.stop();
           if (!turnAuthFailed) quota.afterTurn();
         }
-        fleetLifecycle.dispose(); stopLease();
+        fleetLifecycle.dispose(); taskCompleteSettle.dispose(); stopLease();
         if (askAborted && askTurnStarted && aborted) {
           // An abort RPC or wait timeout alone does not mean the isolated turn stopped.
           await withAbortSignal(() => askAborted, AbortSignal.timeout(1200)).catch((error) => {
@@ -3385,7 +3399,7 @@ export function createCopilotRunner({
       } else if (turnLease) {
         let canReuseClient = healthy && !ctx.signal?.aborted
           && (!session || typeof session.disconnect === 'function');
-        const canKeepWarmSession = canReuseClient && warmSessionEligible
+        const canKeepWarmSession = canReuseClient && warmSessionEligible && !settledViaTaskCompleteGrace
           && (!nativeContextEligible || nativeContextVerified)
           && Boolean(effectiveSdkSid && session && typeof session.disconnect === 'function');
         if (canReuseClient && !canKeepWarmSession && session && typeof session.disconnect === 'function') {
