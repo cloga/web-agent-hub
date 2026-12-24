@@ -56,9 +56,13 @@ export function createTaskCompleteSettleGuard({
   let stashedTerminal = null;
   const deferredTerminalEvents = [];
   let backgroundTaskActive = false;
+  let backgroundWakePending = false;
   let bgCheckSeq = 0;
+  let activeRequestId = null;
+  let awaitingPostSteerTurn = false;
   const pendingSteers = new Set();
   const earlyDeliveredMessageIds = new Set();
+  let earlyDeliveredTurnStarted = false;
   let settled = false;
   let disposed = false;
   let resolvePromise = null;
@@ -100,7 +104,7 @@ export function createTaskCompleteSettleGuard({
 
   const arm = (delayMs) => {
     pendingSettleDelayMs = pendingSettleDelayMs === null ? delayMs : Math.min(pendingSettleDelayMs, delayMs);
-    if (disposed || settled || safeGraceMs <= 0 || backgroundTaskActive || isSteerPending()) return;
+    if (disposed || settled || safeGraceMs <= 0 || backgroundTaskActive || backgroundWakePending || awaitingPostSteerTurn || isSteerPending()) return;
     if (!canSettle()) {
       cancelInternal({ resetTerminal: false, clearStash: false });
       return;
@@ -112,7 +116,7 @@ export function createTaskCompleteSettleGuard({
     timer = setTimeout(() => {
       timer = null;
       armedMs = null;
-      if (disposed || settled || !terminalSeen || backgroundTaskActive || isSteerPending() || !canSettle()) return;
+      if (disposed || settled || !terminalSeen || backgroundTaskActive || backgroundWakePending || awaitingPostSteerTurn || isSteerPending() || !canSettle()) return;
       settled = true;
       onSettle?.();
       resolvePromise?.({ settledByTaskCompleteGrace: true });
@@ -168,10 +172,12 @@ export function createTaskCompleteSettleGuard({
         bgCheckSeq += 1;
         backgroundTaskActive = false;
         onBackgroundTasksReconciled?.(false);
-        maybeReArm();
+        if (backgroundWakePending) cancelInternal({ resetTerminal: false, clearStash: false });
+        else maybeReArm();
       } else if (typeof checkBackgroundTasksActive === 'function') {
         const seq = ++bgCheckSeq;
         backgroundTaskActive = true;
+        backgroundWakePending = true;
         cancelInternal({ resetTerminal: false, clearStash: false });
         let checkPromise;
         try { checkPromise = Promise.resolve(checkBackgroundTasksActive()); } catch (err) { checkPromise = Promise.reject(err); }
@@ -180,7 +186,7 @@ export function createTaskCompleteSettleGuard({
           if (active === false) {
             backgroundTaskActive = false;
             onBackgroundTasksReconciled?.(false);
-            maybeReArm();
+            cancelInternal({ resetTerminal: false, clearStash: false });
           } else {
             backgroundTaskActive = true;
             cancelInternal({ resetTerminal: false, clearStash: false });
@@ -193,6 +199,7 @@ export function createTaskCompleteSettleGuard({
       } else {
         bgCheckSeq += 1;
         backgroundTaskActive = true;
+        backgroundWakePending = true;
         cancel();
       }
       return;
@@ -204,14 +211,21 @@ export function createTaskCompleteSettleGuard({
       const hasInternalSource = typeof evData.source === 'string' && evData.source.trim().length > 0;
       if (evData.isAutopilotContinuation === true || hasInternalSource) return;
       const { matched, evMessageId } = matchPendingSteer(evData);
+      if (evMessageId) activeRequestId = evMessageId;
       if (matched) {
         matched.delivered = true;
+        awaitingPostSteerTurn = true;
         if (evMessageId && !matched.messageId) matched.messageId = evMessageId;
         if (matched.dispatched) pendingSteers.delete(matched);
       }
       return;
     }
     if (SETTLE_CANCEL_EVENTS.has(evType)) {
+      if (evType === 'assistant.turn_start') {
+        awaitingPostSteerTurn = false;
+        if (earlyDeliveredMessageIds.size > 0) earlyDeliveredTurnStarted = true;
+        if (!backgroundTaskActive) backgroundWakePending = false;
+      }
       cancel();
       return;
     }
@@ -225,6 +239,25 @@ export function createTaskCompleteSettleGuard({
       if (DEFERRED_TERMINAL_EVENTS.has(evType)) deferredTerminalEvents.push(ev);
       return;
     }
+    if (evType === 'session.autopilot_stopped') {
+      const evRequestId = typeof evData.requestId === 'string' && evData.requestId.trim() ? evData.requestId.trim() : null;
+      if (evRequestId !== null && activeRequestId !== null && evRequestId !== activeRequestId) return;
+      if (awaitingPostSteerTurn) {
+        if (evRequestId !== null && activeRequestId !== null && evRequestId === activeRequestId) {
+          awaitingPostSteerTurn = false;
+        } else {
+          return;
+        }
+      }
+      if (evData.reason === 'task_complete') {
+        terminalSeen = true;
+        arm(AUTOPILOT_STOPPED_SETTLE_GRACE_MS);
+      } else {
+        cancel();
+      }
+      return;
+    }
+    if (awaitingPostSteerTurn) return;
     if (evType === 'session.task_complete') {
       const outcome = String(evData.outcome || '').trim().toLowerCase();
       if (outcome === 'continue' || (evData.success === false && outcome !== 'blocked')) {
@@ -234,16 +267,12 @@ export function createTaskCompleteSettleGuard({
       terminalSeen = true;
       return;
     }
-    if (evType === 'session.autopilot_stopped') {
-      if (evData.reason === 'task_complete') {
-        terminalSeen = true;
-        arm(AUTOPILOT_STOPPED_SETTLE_GRACE_MS);
-      } else {
-        cancel();
-      }
+    if (evType === 'session.idle' && evData.aborted !== true) {
+      if (!backgroundTaskActive) backgroundWakePending = false;
+      if (terminalSeen) arm(safeGraceMs);
       return;
     }
-    if (terminalSeen && (evType === 'assistant.turn_end' || evType === 'session.usage_checkpoint' || (evType === 'session.idle' && evData.aborted !== true))) {
+    if (terminalSeen && (evType === 'assistant.turn_end' || evType === 'session.usage_checkpoint')) {
       arm(safeGraceMs);
     }
   };
@@ -272,15 +301,21 @@ export function createTaskCompleteSettleGuard({
       if (typeof messageId === 'string' && messageId.trim()) {
         const cleanId = messageId.trim();
         target.messageId = cleanId;
+        if (target.delivered) activeRequestId = cleanId;
         if (!target.delivered && earlyDeliveredMessageIds.has(cleanId)) {
           earlyDeliveredMessageIds.delete(cleanId);
           target.delivered = true;
+          activeRequestId = cleanId;
+          if (!earlyDeliveredTurnStarted) awaitingPostSteerTurn = true;
           resolvedEarly = true;
         }
       }
       if (target.delivered) pendingSteers.delete(target);
     }
-    if (!hasInFlightSteer()) earlyDeliveredMessageIds.clear();
+    if (!hasInFlightSteer()) {
+      earlyDeliveredMessageIds.clear();
+      earlyDeliveredTurnStarted = false;
+    }
     if (resolvedEarly && pendingSteers.size === 0 && deferredTerminalEvents.length > 0) {
       const replay = deferredTerminalEvents.splice(0);
       for (const ev of replay) observe(ev);
@@ -335,6 +370,7 @@ export function createFleetLifecycleTracker() {
   let anonPendingSubagents = 0;
   let sawSubagentWakePending = false;
   let sawBackgroundTasksChanged = false;
+  let sawBackgroundWakePending = false;
   let sawAutopilotStopped = false;
   let sawTerminalIdle = false;
   let drainResolve = null;
@@ -349,6 +385,7 @@ export function createFleetLifecycleTracker() {
     pendingSubagents.clear();
     anonPendingSubagents = 0;
     sawSubagentWakePending = false;
+    sawBackgroundWakePending = false;
     sawTerminalIdle = true;
     sawBackgroundTasksChanged = false;
     finishDrain();
@@ -381,6 +418,7 @@ export function createFleetLifecycleTracker() {
         sawBackgroundTasksChanged = false;
       } else {
         sawBackgroundTasksChanged = true;
+        sawBackgroundWakePending = true;
         sawTerminalIdle = false;
       }
       return;
@@ -390,6 +428,7 @@ export function createFleetLifecycleTracker() {
       sawAutopilotStopped = false;
       sawTerminalIdle = false;
       if (pendingCount() === 0) sawSubagentWakePending = false;
+      if (!sawBackgroundTasksChanged) sawBackgroundWakePending = false;
       return;
     }
     if (evType === 'abort' || evType === 'session.error') {
@@ -398,7 +437,7 @@ export function createFleetLifecycleTracker() {
     }
     if (evType === 'session.autopilot_stopped') {
       sawAutopilotStopped = true;
-      if (TERMINAL_AUTOPILOT_REASONS.has(evData.reason) || (pendingCount() === 0 && !sawBackgroundTasksChanged && !sawSubagentWakePending)) markTerminal();
+      if (TERMINAL_AUTOPILOT_REASONS.has(evData.reason) || (pendingCount() === 0 && !sawBackgroundTasksChanged && !sawSubagentWakePending && !sawBackgroundWakePending)) markTerminal();
       return;
     }
     if (evType === 'session.idle') {
@@ -411,7 +450,7 @@ export function createFleetLifecycleTracker() {
     if (active === false) sawBackgroundTasksChanged = false;
   };
 
-  const needsDrain = () => !sawTerminalIdle && (pendingCount() > 0 || sawBackgroundTasksChanged || sawSubagentWakePending);
+  const needsDrain = () => !sawTerminalIdle && (pendingCount() > 0 || sawBackgroundTasksChanged || sawSubagentWakePending || sawBackgroundWakePending);
 
   const waitIfBackgroundActive = async ({ signal, isAborted = () => false, onTool } = {}) => {
     if (signal?.aborted || isAborted() || !needsDrain()) return false;
