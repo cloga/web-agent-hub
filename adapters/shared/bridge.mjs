@@ -40,7 +40,7 @@ import { VERIFICATION_STRATEGIES, createPrReadyTool, executeHostPrMerge } from '
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
 import { isBackgroundProjectLead, superMasterMethods } from './bridge/super-master.mjs';
 import { buildReadMemoryTool } from './bridge/hub-memory.mjs';
-import { buildHandoffToChiefTool } from './bridge/chief-handoff.mjs';
+import { buildHandoffToChiefTool, buildReadSessionReferenceTool } from './bridge/chief-handoff.mjs';
 import { buildReplyProvenanceTelemetry, DEFERRED_DRAINING_STEER_GRACE_MS, nativeContextReceiptFields, transportMethods } from './bridge/transport.mjs';
 import { workspaceMethods } from './bridge/workspace.mjs';
 import { relayMethods } from './bridge/relay.mjs';
@@ -2687,8 +2687,9 @@ export class WebAgentHubBridge {
       if (payload.hubMemoryRecall === true && executionMode !== 'no_tools') {
         hubTools.push(buildReadMemoryTool(this, sessionId, turnId));
       }
-      if (ordinaryDirectChat && !payload.sessionRole && env[TRUSTED_INTERACTIVE_START] === true && executionMode !== 'no_tools' && !isRelayOnly) {
-        hubTools.push(buildHandoffToChiefTool(this, { sessionId, turnId, participantId, member, executionMode, signal: abortController.signal, onTool: emitTool }));
+      if (ordinaryDirectChat && !payload.sessionRole && env[TRUSTED_INTERACTIVE_START] === true && executionMode !== 'no_tools') {
+        if (!isRelayOnly) hubTools.push(buildHandoffToChiefTool(this, { sessionId, turnId, participantId, member, executionMode, signal: abortController.signal, onTool: emitTool }));
+        hubTools.push(buildReadSessionReferenceTool(this, { sessionId, onTool: emitTool }));
       }
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext);
       activeState.githubProfileId = githubContext?.profileId || '';

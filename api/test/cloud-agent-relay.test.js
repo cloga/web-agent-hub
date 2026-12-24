@@ -33,6 +33,7 @@ const {
   handleCreateShare,
   handleCreateRoomArtifact,
   handleSendPeerMessage,
+  handleReadPeerReferences,
 } = require('../src/functions/sessions');
 const {
   handlePresignAttachment,
@@ -832,6 +833,77 @@ test('Pure Relay Mode end-to-end server contract enforces zero cloud persistence
   }));
   assert.equal(smAutoRes.status, 201);
   assert.equal(smAutoRes.jsonBody.session.hostId, 'copilot-z-normal');
+
+  // Ordinary direct session can read peer-references (directory + another session's messages),
+  // and Pure Relay target sessions expose relayOnly: true + explicit relayNotice.
+  await store.appendMessage(childFromRelayRes.jsonBody.session.sessionId, {
+    role: 'user',
+    content: 'Context from another session to take over',
+  });
+  const ordinaryHostHeaders = { 'x-hub-host-id': 'local-pc-1', 'x-hub-host-token': 'secret-local-token' };
+  const dirRefRes = await handleReadPeerReferences(makeReq({
+    method: 'GET',
+    url: `http://localhost/api/sessions/${localRawPathRes.jsonBody.session.sessionId}/peer-references`,
+    headers: ordinaryHostHeaders,
+    params: { sessionId: localRawPathRes.jsonBody.session.sessionId },
+  }));
+  assert.equal(dirRefRes.status, 200);
+  assert.equal(dirRefRes.jsonBody.mode, 'directory');
+  const relayDirEntry = dirRefRes.jsonBody.references.find((s) => s.sessionId === session.sessionId);
+  assert.equal(relayDirEntry?.relayOnly, true);
+  assert.equal(dirRefRes.jsonBody.references.some((s) => s.sessionId === smAutoRes.jsonBody.session.sessionId), false);
+
+  const normalRefRes = await handleReadPeerReferences(makeReq({
+    method: 'GET',
+    url: `http://localhost/api/sessions/${localRawPathRes.jsonBody.session.sessionId}/peer-references?refSessionId=${childFromRelayRes.jsonBody.session.sessionId}`,
+    headers: ordinaryHostHeaders,
+    params: { sessionId: localRawPathRes.jsonBody.session.sessionId },
+  }));
+  assert.equal(normalRefRes.status, 200);
+  assert.equal(normalRefRes.jsonBody.mode, 'messages_index');
+  assert.equal(normalRefRes.jsonBody.totalMessages, 1);
+  assert.equal(normalRefRes.jsonBody.relayOnly, undefined);
+  assert.ok(normalRefRes.jsonBody.messages[0].content.includes('Context from another session'));
+
+  const relayRefRes = await handleReadPeerReferences(makeReq({
+    method: 'GET',
+    url: `http://localhost/api/sessions/${localRawPathRes.jsonBody.session.sessionId}/peer-references?refSessionId=${session.sessionId}`,
+    headers: ordinaryHostHeaders,
+    params: { sessionId: localRawPathRes.jsonBody.session.sessionId },
+  }));
+  assert.equal(relayRefRes.status, 200);
+  assert.equal(relayRefRes.jsonBody.mode, 'messages_index');
+  assert.equal(relayRefRes.jsonBody.totalMessages, 0);
+  assert.equal(relayRefRes.jsonBody.relayOnly, true);
+  assert.ok(String(relayRefRes.jsonBody.relayNotice || '').includes('Pure Relay'));
+
+  // Host-level capabilities.relayOnly is also detected even when session.relayOnly is absent on the session record.
+  const hostOnlyRelaySession = await store.createSession({
+    hostId: 'copilot-a-relay',
+    ownerMemberId: 'owner-1',
+    workspaceKey: 'owner-1',
+    title: 'Legacy Session On Relay Host',
+    relayOnly: false,
+  });
+  const dirHostRelayRes = await handleReadPeerReferences(makeReq({
+    method: 'GET',
+    url: `http://localhost/api/sessions/${localRawPathRes.jsonBody.session.sessionId}/peer-references`,
+    headers: ordinaryHostHeaders,
+    params: { sessionId: localRawPathRes.jsonBody.session.sessionId },
+  }));
+  assert.equal(dirHostRelayRes.status, 200);
+  const hostRelayDirEntry = dirHostRelayRes.jsonBody.references.find((s) => s.sessionId === hostOnlyRelaySession.sessionId);
+  assert.equal(hostRelayDirEntry?.relayOnly, true);
+
+  const hostRelayRefRes = await handleReadPeerReferences(makeReq({
+    method: 'GET',
+    url: `http://localhost/api/sessions/${localRawPathRes.jsonBody.session.sessionId}/peer-references?refSessionId=${hostOnlyRelaySession.sessionId}`,
+    headers: ordinaryHostHeaders,
+    params: { sessionId: localRawPathRes.jsonBody.session.sessionId },
+  }));
+  assert.equal(hostRelayRefRes.status, 200);
+  assert.equal(hostRelayRefRes.jsonBody.relayOnly, true);
+  assert.ok(String(hostRelayRefRes.jsonBody.relayNotice || '').includes('Pure Relay'));
 });
 
 test('non-relay cloud host persists sanitized citations/externalArtifacts and forwards generic turn options', async (t) => {

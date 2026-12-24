@@ -324,7 +324,7 @@ function createRoomCollaborationHandlers({
       || getQueryParam(request, 'listPhases') === '1' || getQueryParam(request, 'query', null) !== null)) {
       return forbiddenSuperMasterReference;
     }
-    const { nodeMap } = await loadNodeAndHostMaps(store);
+    const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
     if (primaryPhase) {
       const auth = await authorizeChiefReference(request, store, session);
       return auth.member ? readPhaseReference(request, store, session, nodeMap, { ...auth, forbidden: forbiddenSuperMasterReference }) : auth;
@@ -366,13 +366,10 @@ function createRoomCollaborationHandlers({
         })
         .slice(0, 30)
         .map((s) => ({
-          sessionId: s.sessionId,
-          title: s.title || '未命名会话',
-          kind: s.kind || 'direct',
-          hostId: s.hostId || '',
-          workspaceTitle: s.workspaceTitle || '',
-          workOrderId: s.workOrderId || '',
+          sessionId: s.sessionId, title: s.title || '未命名会话', kind: s.kind || 'direct',
+          hostId: s.hostId || '', workspaceTitle: s.workspaceTitle || '', workOrderId: s.workOrderId || '',
           linkedToRoom: Boolean(s.workOrderRoomId === sessionId || s.sourceSessionId === sessionId),
+          ...(isAnyRelayOnly([s], hostMap, nodeMap) ? { relayOnly: true } : {}),
           updatedAt: s.updatedAt || s.createdAt || '',
           lastMessagePreview: String(s.lastMessagePreview || '').slice(0, 200),
         }));
@@ -442,6 +439,7 @@ function createRoomCollaborationHandlers({
         ...(inline ? { content: text } : { preview: text.slice(0, 400) }),
       };
     });
+    const refRelayOnly = isAnyRelayOnly([refSession], hostMap, nodeMap);
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
@@ -454,6 +452,7 @@ function createRoomCollaborationHandlers({
         totalMessages: allMsgs.length,
         nextOffset: offset + slice.length < allMsgs.length ? offset + slice.length : null,
         eof: offset + slice.length >= allMsgs.length,
+        ...(refRelayOnly ? { relayOnly: true, relayNotice: 'Pure Relay 会话消息不保存在云端；原宿主机离线时无法读取其历史消息。' } : {}),
         messages: items,
       },
     };
