@@ -65,6 +65,11 @@ function createFavoriteResolver(member, sessions, { hostMap, nodeMap }, now = Da
       && Array.isArray(host?.activeSessionIds)
       && host.activeSessionIds.includes(bound.sessionId),
     );
+    const modelPref = bound?.chatPreferences?.model?.value;
+    const preferredModel = typeof bound?.preferredModel === 'string' ? bound.preferredModel.trim() : '';
+    const modelPreference = modelPref?.mode === 'pinned' || modelPref?.mode === 'automatic'
+      ? modelPref
+      : (preferredModel ? { mode: 'pinned', id: preferredModel } : null);
     return {
       key, hostId, sessionId: bound?.sessionId || '', dshSessionId: externalId, workspaceId,
       bindingGeneration: bound?.nativeBindingGeneration,
@@ -73,6 +78,7 @@ function createFavoriteResolver(member, sessions, { hostMap, nodeMap }, now = Da
       machine, agent: node?.displayName || host?.displayName || hostId, title,
       updatedAt: [native?.updatedAt, bound?.updatedAt || bound?.createdAt].filter(Boolean).sort().at(-1) || '',
       busy: online && Boolean(native?.busy || bound?.busy || hostActive), online,
+      ...(modelPreference ? { modelPreference } : {}),
     };
   };
 }

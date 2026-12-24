@@ -280,3 +280,52 @@ test('online host activeSessionIds marks single-chat sessions and favorites busy
   assert.notEqual(offlineSession?.busy, true);
   assert.equal(offlineFavorite?.busy, false);
 });
+
+test('favorites project source modelPreference and session creation accepts initial chatPreferences', async (t) => {
+  const store = await fixture(t);
+  await store.updateSession('hub-chat', {
+    chatPreferences: { model: { revision: 2, value: { mode: 'pinned', id: 'claude-opus-4.6' } } },
+  });
+  assert.equal((await edit({ action: 'add', key: hubKey, revision: 0 })).status, 200);
+  let snapshot = await read();
+  assert.deepEqual(snapshot.items[0].modelPreference, { mode: 'pinned', id: 'claude-opus-4.6' });
+
+  const created = await handleCreateSession(request('alpha', {
+    hostId: 'fixture-dsh',
+    workspaceId: 'repo',
+    title: '新对话',
+    chatPreferences: { model: { expectedRevision: 0, value: snapshot.items[0].modelPreference } },
+  }));
+  assert.equal(created.status, 201);
+  assert.deepEqual(created.jsonBody.session.chatPreferences, {
+    model: { revision: 1, value: { mode: 'pinned', id: 'claude-opus-4.6' } },
+  });
+  const stored = await store.getSession(created.jsonBody.session.sessionId);
+  assert.deepEqual(stored.chatPreferences, {
+    model: { revision: 1, value: { mode: 'pinned', id: 'claude-opus-4.6' } },
+  });
+
+  // Explicit automatic preference is also preserved on projection and creation.
+  await store.updateSession('hub-chat', {
+    chatPreferences: { model: { revision: 3, value: { mode: 'automatic' } } },
+  });
+  snapshot = await read();
+  assert.deepEqual(snapshot.items[0].modelPreference, { mode: 'automatic' });
+
+  // Invalid initial chatPreferences (non-zero expectedRevision or imported native binding) are rejected.
+  const badRevision = await handleCreateSession(request('alpha', {
+    hostId: 'fixture-dsh',
+    workspaceId: 'repo',
+    chatPreferences: { model: { expectedRevision: 1, value: { mode: 'pinned', id: 'claude-opus-4.6' } } },
+  }));
+  assert.equal(badRevision.status, 400);
+
+  const importedWithPrefs = await handleCreateSession(request('alpha', {
+    hostId: 'fixture-dsh',
+    workspaceId: 'repo',
+    dshSessionId: 'native-extra',
+    chatPreferences: { model: { expectedRevision: 0, value: { mode: 'pinned', id: 'claude-opus-4.6' } } },
+  }));
+  assert.equal(importedWithPrefs.status, 400);
+});
+

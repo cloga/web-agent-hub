@@ -55,6 +55,7 @@
       formatRelativeTime,
       createDragHandleIcon,
       bindSidebarReorder,
+      getPendingModelPreference,
     } = deps;
 
     let favorites;
@@ -265,6 +266,33 @@
       }
     }
 
+    function normalizeModelPreference(pref) {
+      if (!pref || typeof pref !== 'object') return null;
+      if (pref.mode === 'automatic') return { mode: 'automatic' };
+      if (pref.mode === 'pinned' && typeof pref.id === 'string' && pref.id.trim()) {
+        return { mode: 'pinned', id: pref.id.trim() };
+      }
+      return null;
+    }
+
+    function resolveInheritedModelPreference(item) {
+      const sessions = Array.isArray(state.sessions) ? state.sessions : [];
+      const source = item.sessionId
+        ? sessions.find((s) => s.sessionId === item.sessionId)
+        : (item.dshSessionId
+          ? sessions.find((s) => s.hostId === item.hostId && s.dshSessionId === item.dshSessionId)
+          : null);
+      const pending = source && typeof getPendingModelPreference === 'function'
+        ? normalizeModelPreference(getPendingModelPreference(source.sessionId))
+        : null;
+      if (pending) return pending;
+      const livePref = normalizeModelPreference(source?.chatPreferences?.model?.value);
+      if (livePref) return livePref;
+      const livePreferredModel = typeof source?.preferredModel === 'string' ? source.preferredModel.trim() : '';
+      if (livePreferredModel) return { mode: 'pinned', id: livePreferredModel };
+      return normalizeModelPreference(item.modelPreference);
+    }
+
     async function startNewSessionFromFavorite(item) {
       const view = currentFavorites();
       if (!view.snapshot || view.startingNewChat || view.pending || navigator.onLine === false || !item.online || !item.hostId) return;
@@ -273,11 +301,13 @@
       renderSessions();
       try {
         const ungrouped = item.workspaceId === '__ungrouped__';
+        const modelPreference = resolveInheritedModelPreference(item);
         state.selectedHostId = item.hostId;
         const session = await createNewSession({
           hostId: item.hostId,
           workspaceId: ungrouped ? '' : (item.workspaceId || ''),
           workspaceTitle: ungrouped ? '' : (item.workspaceTitle || ''),
+          ...(modelPreference ? { modelPreference } : {}),
         });
         if (currentFavorites() !== view) return;
         if (session?.sessionId) {

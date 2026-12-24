@@ -4835,7 +4835,7 @@
     });
   }
 
-  const hubFavorites = window.HubFavorites.createFavoritesController({ state, els, embedMode, api: (...a) => api(...a), nav, renderSessions, refreshSessionsStatus, selectSession: (...a) => selectSession(...a), createNewSession: (...a) => createNewSession(...a), toggleSidebar, createSidebarSection, createSidebarSessionMeta, createSidebarLeadingIcon, createActionSvg, resolveUnifiedSessionStatus, formatRelativeTime, createDragHandleIcon, bindSidebarReorder });
+  const hubFavorites = window.HubFavorites.createFavoritesController({ state, els, embedMode, api: (...a) => api(...a), nav, renderSessions, refreshSessionsStatus, selectSession: (...a) => selectSession(...a), createNewSession: (...a) => createNewSession(...a), toggleSidebar, createSidebarSection, createSidebarSessionMeta, createSidebarLeadingIcon, createActionSvg, resolveUnifiedSessionStatus, formatRelativeTime, createDragHandleIcon, bindSidebarReorder, getPendingModelPreference: (sessionId) => savingComposerPreferences.get(`${sessionId}:model`) || null });
   const currentFavorites = () => hubFavorites.currentFavorites();
   const fetchSidebarSessions = () => hubFavorites.fetchSidebarSessions();
   function createMachineSessionItem(row, status, hostId, dshSessionId, sessionId, title, ...actions) {
@@ -15669,7 +15669,7 @@
     renderMessages();
   }
 
-  async function createNewSession({ hostId, workspaceId = '', workspaceTitle = '', title = '新对话', relayOnly } = {}) {
+  async function createNewSession({ hostId, workspaceId = '', workspaceTitle = '', title = '新对话', relayOnly, modelPreference = null } = {}) {
     const targetHostId = hostId || state.selectedHostId;
     if (embedMode) {
       const host = state.hosts.find((entry) => entry.hostId === targetHostId && entry.online);
@@ -15682,7 +15682,14 @@
     const effectiveRelayOnly = typeof relayOnly === 'boolean' ? relayOnly : (typeof relaySection !== 'undefined' && relaySection.isDraftEnabled());
     const data = await api('/api/sessions', {
       method: 'POST',
-      body: JSON.stringify({ hostId: targetHostId, title, workspaceId, workspaceTitle, ...(effectiveRelayOnly ? { relayOnly: true } : {}) }),
+      body: JSON.stringify({
+        hostId: targetHostId,
+        title,
+        workspaceId,
+        workspaceTitle,
+        ...(effectiveRelayOnly ? { relayOnly: true } : {}),
+        ...(modelPreference ? { chatPreferences: { model: { expectedRevision: 0, value: modelPreference } } } : {}),
+      }),
     });
     if (typeof relayOnly !== 'boolean' && typeof relaySection !== 'undefined') relaySection.setDraftEnabled(false);
     if (!state.sessions.some((s) => s.sessionId === data.session.sessionId)) {

@@ -209,6 +209,94 @@ test('startNewSessionFromFavorite launches a fresh session in the same host and 
   assert.ok(rendered >= 2);
 });
 
+test('startNewSessionFromFavorite inherits the source session model preference across live, pending, and projected states', async () => {
+  const favoritesSrc = fs.readFileSync(new URL('../../web/favorites.js', import.meta.url), 'utf8');
+  const pendingBySession = new Map();
+  const state = {
+    member: { memberId: 'owner' },
+    selectedHostId: '',
+    activeSessionId: '',
+    sessions: [
+      {
+        sessionId: 'src_pinned',
+        hostId: 'h1',
+        chatPreferences: { model: { revision: 2, value: { mode: 'pinned', id: 'claude-opus-4.6' } } },
+      },
+      {
+        sessionId: 'src_auto',
+        hostId: 'h1',
+        chatPreferences: { model: { revision: 1, value: { mode: 'automatic' } } },
+      },
+      {
+        sessionId: 'src_legacy',
+        hostId: 'h1',
+        preferredModel: 'gpt-5.4',
+      },
+    ],
+  };
+  const created = [];
+  let revision = 1;
+  let items = [];
+  let nextNum = 0;
+  const win = {};
+  const context = vm.createContext({ window: win, localStorage: { getItem: () => null, setItem: () => {} }, navigator: { onLine: true } });
+  vm.runInContext(favoritesSrc, context, { filename: 'web/favorites.js' });
+  const ctrl = win.HubFavorites.createFavoritesController({
+    state, els: {}, embedMode: false, nav: (k) => k,
+    api: async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      revision += 1;
+      const [sessionId] = JSON.parse(body.key);
+      items = [...items, { key: body.key, sessionId, hostId: 'h1', title: '新对话', online: true }];
+      return { favorites: { memberId: 'owner', revision, items } };
+    },
+    createNewSession: async (opts) => {
+      nextNum += 1;
+      created.push({ ...opts });
+      return { sessionId: `new_${nextNum}`, hostId: opts.hostId };
+    },
+    toggleSidebar: () => {},
+    renderSessions: () => {},
+    refreshSessionsStatus: async () => {},
+    getPendingModelPreference: (sessionId) => pendingBySession.get(sessionId) || null,
+  });
+  ctrl.currentFavorites().snapshot = { memberId: 'owner', revision, items };
+
+  // 1. Live state.sessions pinned model takes precedence over stale projected item.modelPreference
+  await ctrl.startNewSessionFromFavorite({
+    sessionId: 'src_pinned', hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'repo', online: true,
+    modelPreference: { mode: 'pinned', id: 'older-model' },
+  });
+  assert.deepEqual({ ...created[0].modelPreference }, { mode: 'pinned', id: 'claude-opus-4.6' });
+
+  // 2. Pending in-flight model preference overrides saved state.sessions preference
+  pendingBySession.set('src_pinned', { mode: 'pinned', id: 'gemini-4-neon' });
+  await ctrl.startNewSessionFromFavorite({
+    sessionId: 'src_pinned', hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'repo', online: true,
+  });
+  assert.deepEqual({ ...created[1].modelPreference }, { mode: 'pinned', id: 'gemini-4-neon' });
+  pendingBySession.clear();
+
+  // 3. Explicit automatic preference is carried over
+  await ctrl.startNewSessionFromFavorite({
+    sessionId: 'src_auto', hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'repo', online: true,
+  });
+  assert.deepEqual({ ...created[2].modelPreference }, { mode: 'automatic' });
+
+  // 4. Legacy preferredModel falls back to pinned preference
+  await ctrl.startNewSessionFromFavorite({
+    sessionId: 'src_legacy', hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'repo', online: true,
+  });
+  assert.deepEqual({ ...created[3].modelPreference }, { mode: 'pinned', id: 'gpt-5.4' });
+
+  // 5. Projected item.modelPreference is used when source session is not in state.sessions
+  await ctrl.startNewSessionFromFavorite({
+    sessionId: 'unloaded_session', hostId: 'h1', workspaceId: 'ws-1', workspaceTitle: 'repo', online: true,
+    modelPreference: { mode: 'pinned', id: 'gpt-6-astra' },
+  });
+  assert.deepEqual({ ...created[4].modelPreference }, { mode: 'pinned', id: 'gpt-6-astra' });
+});
+
 test('sidebar identifies execution children by their canonical work-order binding, not titles or source links', () => {
   const context = vm.createContext({});
   vm.runInContext(app.slice(app.indexOf('  function isWorkOrderExecutionSession('),
