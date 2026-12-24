@@ -19,7 +19,7 @@ const checks = {
   web: 'Stage 5 Web static checks + Stage 6 Web unit tests',
   browser: 'Stage 1 browser case, Stage 5 real viewport/Playwright probes, and Stage 6 browser suites',
   'browser-probes': 'Stage 5 real viewport/Playwright probes',
-  'browser-auth': 'Stage 6 GitHub auth browser suite',
+  'browser-auth': 'Stage 6 GitHub auth and UI browser suites',
   'browser-suites': 'Stage 1 browser case and Stage 6 remaining browser suites',
   guardrails: 'Stage 6 repository guardrails and harness unit tests',
   'repo-contract': 'Stage 6 adapter version and release integrity checks',
@@ -69,6 +69,9 @@ const browserAuthPaths = new Set([
   'web/copilot-auth.js',
   'web/mcp-settings.js',
   'scripts/test/github-auth-ui.test.mjs',
+  'scripts/test/sidebar-navigation-browser.test.mjs',
+  'scripts/test/super-master-memory-ui.test.mjs',
+  'scripts/test/super-master-reasoning-ui.test.mjs',
 ]);
 const browserProbePaths = new Set(['web/styles.css', 'web/index.html', ...webProbeScripts]);
 const browserSuitePaths = new Set([
@@ -82,10 +85,7 @@ const browserSuitePaths = new Set([
   'scripts/test/decision-inbox-cleanup-ui.test.mjs',
   'scripts/test/pr-metrics-browser.test.mjs',
   'scripts/test/tool-telemetry-browser.test.mjs',
-  'scripts/test/super-master-memory-ui.test.mjs',
-  'scripts/test/super-master-reasoning-ui.test.mjs',
   'scripts/test/sandbox-rpg-browser.test.mjs',
-  'scripts/test/sidebar-navigation-browser.test.mjs',
   'scripts/test/post-deploy-ux-probe.test.mjs',
   'api/test/chat-rendering.test.js',
 ]);

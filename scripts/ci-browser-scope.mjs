@@ -6,13 +6,41 @@ import { fileURLToPath } from 'node:url';
 
 const SHA_RE = /^[0-9a-f]{40}$/i;
 
+const NON_UI_PREFIXES = ['adapters/', 'docs/'];
+const NON_UI_EXACT_PATHS = new Set([
+  'README.md',
+  'AGENTS.md',
+  'LICENSE',
+  '.gitignore',
+  'api/src/lib/hostUpdates.js',
+  'api/test/hostUpdates.test.js',
+  'scripts/gc-worktrees.mjs',
+  'scripts/audit-entropy.mjs',
+]);
+
+function normalizeDiffPath(raw) {
+  const file = String(raw || '').replaceAll('\\', '/').trim();
+  if (!file || file.includes('..') || file.startsWith('/') || file.startsWith('./')) return '';
+  return file;
+}
+
+export function isBrowserSkipAllowedPath(raw) {
+  const file = normalizeDiffPath(raw);
+  if (!file) return false;
+  return NON_UI_EXACT_PATHS.has(file) || NON_UI_PREFIXES.some((prefix) => file.startsWith(prefix));
+}
+
 export function isPureAdaptersDiff(files) {
   if (!Array.isArray(files) || files.length === 0) return false;
   return files.every((raw) => {
-    const file = String(raw || '').replaceAll('\\', '/').trim();
-    if (!file || file.includes('..') || file.startsWith('/')) return false;
-    return file.startsWith('adapters/');
+    const file = normalizeDiffPath(raw);
+    return Boolean(file) && file.startsWith('adapters/');
   });
+}
+
+export function isNonUiDiff(files) {
+  if (!Array.isArray(files) || files.length === 0) return false;
+  return files.every(isBrowserSkipAllowedPath);
 }
 
 export function evaluateCiBrowserScope({
@@ -47,7 +75,10 @@ export function evaluateCiBrowserScope({
   if (isPureAdaptersDiff(files)) {
     return { runBrowser: false, reason: 'pure_adapters_pr', files };
   }
-  return { runBrowser: true, reason: 'non_adapter_paths_changed', files };
+  if (isNonUiDiff(files)) {
+    return { runBrowser: false, reason: 'non_ui_pr', files };
+  }
+  return { runBrowser: true, reason: 'non_allowlisted_paths_changed', files };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
