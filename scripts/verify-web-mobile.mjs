@@ -35,7 +35,12 @@ const embedJsPath = path.join(root, 'web', 'embed.js');
 const MAX_APP_JS_LINES = 19700;
 
 const html = fs.readFileSync(htmlPath, 'utf8');
-const css = fs.readFileSync(cssPath, 'utf8');
+const baseCss = fs.readFileSync(cssPath, 'utf8');
+const linkedStyleFiles = [...html.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']\/(styles(?:-[a-z0-9-]+)?\.css)["'][^>]*>/gi)]
+  .map((m) => m[1]);
+const styleEntries = (linkedStyleFiles.length > 0 ? linkedStyleFiles : ['styles.css'])
+  .map((file) => [`web/${file}`, file === 'styles.css' ? baseCss : fs.readFileSync(path.join(root, 'web', file), 'utf8')]);
+const css = styleEntries.map(([, src]) => src).join('\n');
 const appJs = fs.readFileSync(appJsPath, 'utf8');
 const timelineJs = fs.readFileSync(path.join(root, 'web', 'live-stream-timeline.js'), 'utf8');
 const traceJs = fs.readFileSync(path.join(root, 'web', 'execution-trace.js'), 'utf8');
@@ -121,6 +126,12 @@ for (const [name, src] of [
   ['web/execution-trace.js', traceJs],
   ['web/projects.js', projectsJs],
   ['web/sidebar-collapse.js', fs.readFileSync(path.join(root, 'web', 'sidebar-collapse.js'), 'utf8')],
+  ['web/attachments-preview.js', fs.readFileSync(path.join(root, 'web', 'attachments-preview.js'), 'utf8')],
+  ['web/markdown-render.js', fs.readFileSync(path.join(root, 'web', 'markdown-render.js'), 'utf8')],
+  ['web/admin-console.js', fs.readFileSync(path.join(root, 'web', 'admin-console.js'), 'utf8')],
+  ['web/work-orders-ui.js', fs.readFileSync(path.join(root, 'web', 'work-orders-ui.js'), 'utf8')],
+  ['web/work-order-detail.js', fs.readFileSync(path.join(root, 'web', 'work-order-detail.js'), 'utf8')],
+  ['web/work-order-dispatch.js', fs.readFileSync(path.join(root, 'web', 'work-order-dispatch.js'), 'utf8')],
   ['web/favorites.js', fs.readFileSync(path.join(root, 'web', 'favorites.js'), 'utf8')],
   ['web/lazy-loader.js', fs.readFileSync(path.join(root, 'web', 'lazy-loader.js'), 'utf8')],
   ['web/code-highlight.js', fs.readFileSync(path.join(root, 'web', 'code-highlight.js'), 'utf8')],
@@ -248,7 +259,7 @@ if (/\bfavorite-more\b|\bfavorite-details\b/.test(favoritesJs) || /\bfavorite-mo
   for (const m of css.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
     definedVars.add(m[1]);
   }
-  for (const [cssName, cssSrc] of [['web/styles.css', css], ['web/favorites.css', favoritesCss], ['web/host-switcher.css', hostSwitcherCss], ['web/cloud-agent-ui.css', cloudAgentUiCss]]) {
+  for (const [cssName, cssSrc] of [...styleEntries, ['web/favorites.css', favoritesCss], ['web/host-switcher.css', hostSwitcherCss], ['web/cloud-agent-ui.css', cloudAgentUiCss]]) {
     for (const m of cssSrc.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
       if (!definedVars.has(m[1])) {
         errors.push(`${cssName}: undefined CSS custom property ${m[1]} referenced.`);
@@ -311,8 +322,17 @@ if (/\bfavorite-more\b|\bfavorite-details\b/.test(favoritesJs) || /\bfavorite-mo
     'alert', 'confirm', 'prompt', 'open', 'close', 'print', 'focus', 'blur', 'scrollTo', 'scrollBy', 'getComputedStyle', 'matchMedia', 'structuredClone',
     'window', 'document', 'navigator', 'location', 'history', 'localStorage', 'sessionStorage', 'console', 'crypto', 'performance', 'screen', 'SpeechSynthesisUtterance',
   ];
+  const extractedWebModules = [
+    'attachments-preview.js',
+    'markdown-render.js',
+    'admin-console.js',
+    'work-orders-ui.js',
+    'work-order-detail.js',
+    'work-order-dispatch.js',
+  ].map((name) => [`web/${name}`, fs.readFileSync(path.join(root, 'web', name), 'utf8')]);
   for (const [fileName, fileSrc] of [
     ['web/app.js', appJs],
+    ...extractedWebModules,
     ...(gameRoomJs !== null ? [['web/game-room.js', gameRoomJs]] : []),
     ...(mcpSettingsJs !== null ? [['web/mcp-settings.js', mcpSettingsJs]] : []),
   ]) {
@@ -420,7 +440,7 @@ if (/\bfavorite-more\b|\bfavorite-details\b/.test(favoritesJs) || /\bfavorite-mo
 // Real five-level rendering is the gate: CSS arithmetic alone misses flex/grid
 // min-content sizing, transparent action slots, scrollbars, and touch overrides.
 if (!staticOnly) {
-  const layouts = await measureSidebarLayout({ html, css, appJs, i18nJs, brandingJs, queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs,
+  const layouts = await measureSidebarLayout({ html, css: baseCss, appJs, i18nJs, brandingJs, queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs,
     replyProvenanceViewports: [360, 390, 1280],
     artifactDir: process.env.WEB_QA_ARTIFACT_DIR, verifyAzurePage: verifyAzureUi,
     verifyInboxPage: verifyDecisionInboxUi,

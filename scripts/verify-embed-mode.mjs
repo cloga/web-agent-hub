@@ -11,6 +11,12 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
   const cloudAgentSelectorsJs = readFileSync(new URL('../web/cloud-agent-selectors.js', import.meta.url), 'utf8');
   const cloudAgentUiJs = readFileSync(new URL('../web/cloud-agent-ui.js', import.meta.url), 'utf8');
   const sidebarCollapseJs = readFileSync(new URL('../web/sidebar-collapse.js', import.meta.url), 'utf8');
+  const attachmentsPreviewJs = readFileSync(new URL('../web/attachments-preview.js', import.meta.url), 'utf8');
+  const markdownRenderJs = readFileSync(new URL('../web/markdown-render.js', import.meta.url), 'utf8');
+  const adminConsoleJs = readFileSync(new URL('../web/admin-console.js', import.meta.url), 'utf8');
+  const workOrdersUiJs = readFileSync(new URL('../web/work-orders-ui.js', import.meta.url), 'utf8');
+  const workOrderDetailJs = readFileSync(new URL('../web/work-order-detail.js', import.meta.url), 'utf8');
+  const workOrderDispatchJs = readFileSync(new URL('../web/work-order-dispatch.js', import.meta.url), 'utf8');
   const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
   const source = appJs.replaceAll(boot, `window.embedFixture = {
     state, embedState, bootstrapEmbed, loadHosts, selectSession, createNewSession,
@@ -126,6 +132,12 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
       win.eval(${JSON.stringify(cloudAgentSelectorsJs)});
       win.eval(${JSON.stringify(cloudAgentUiJs)});
       win.eval(${JSON.stringify(sidebarCollapseJs)});
+      win.eval(${JSON.stringify(attachmentsPreviewJs)});
+      win.eval(${JSON.stringify(markdownRenderJs)});
+      win.eval(${JSON.stringify(adminConsoleJs)});
+      win.eval(${JSON.stringify(workOrdersUiJs)});
+      win.eval(${JSON.stringify(workOrderDetailJs)});
+      win.eval(${JSON.stringify(workOrderDispatchJs)});
       win.eval(${JSON.stringify(source)});
       const f = win.embedFixture;
       authenticated = false;

@@ -7,6 +7,7 @@ import vm from 'node:vm';
 const root = path.resolve(import.meta.dirname, '..', '..');
 const html = fs.readFileSync(path.join(root, 'web', 'index.html'), 'utf8');
 const appJs = fs.readFileSync(path.join(root, 'web', 'app.js'), 'utf8');
+const adminConsoleJs = fs.readFileSync(path.join(root, 'web', 'admin-console.js'), 'utf8');
 const copilotAuthJs = fs.readFileSync(path.join(root, 'web', 'copilot-auth.js'), 'utf8');
 const composerMenusJs = fs.readFileSync(path.join(root, 'web', 'composer-menus.js'), 'utf8');
 
@@ -162,9 +163,10 @@ test('4-Tab settings modal HTML & Owner/non-Owner gating structure', () => {
   assert.match(authPanelMatch[0], /id="auth-pane-azure" class="hidden"[\s\S]*?id="azure-auth-panel"/);
 
   // Owner vs non-Owner tab gating & default Copilot account moved out of loadAdminAgents
-  assert.match(appJs, /els\.tabBtnAuth\?\.classList\.toggle\('hidden',\s*!isOwner\)/);
-  assert.match(appJs, /function switchAdminAuthSubtab\(subtab\)/);
-  assert.match(appJs, /成员与目录权限/);
+  assert.match(adminConsoleJs, /els\.tabBtnAuth\?\.classList\.toggle\('hidden',\s*!isOwner\)/);
+  assert.match(adminConsoleJs, /function switchAdminAuthSubtab\(subtab\)/);
+  assert.match(adminConsoleJs, /成员与目录权限/);
+  assert.doesNotMatch(adminConsoleJs, /默认 Copilot 账号（新会话继承）/);
   assert.doesNotMatch(appJs, /默认 Copilot 账号（新会话继承）/);
 });
 

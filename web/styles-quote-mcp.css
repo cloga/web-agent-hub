@@ -1,0 +1,698 @@
+/* ===== In-Session Reply Quote (Banner + Inline Bubble Card + Jump Highlight) ===== */
+.reply-quote-banner {
+  max-width: 780px;
+  margin: 0 auto 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  min-width: 0;
+}
+
+.reply-quote-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 2px 4px;
+  background: transparent;
+  border: none;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text);
+}
+
+.reply-quote-main:hover {
+  background: var(--surface-muted);
+  border-radius: var(--radius-sm);
+}
+
+.reply-quote-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.reply-quote-head-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.reply-quote-snippet {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  max-width: 100%;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.reply-quote-close {
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.reply-quote-close:hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.msg-inline-quote {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  color: inherit;
+  text-align: left;
+  white-space: normal;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.msg-inline-quote:hover {
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.msg-inline-quote-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--accent);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.msg-inline-quote-head-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.msg-inline-quote-snippet {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  max-width: 100%;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.msg-row.user .msg-inline-quote {
+  background: color-mix(in srgb, var(--surface) 55%, transparent);
+  border-color: color-mix(in srgb, var(--user-bubble-border) 85%, transparent);
+  border-left-color: var(--accent);
+}
+
+.msg-row.user .msg-inline-quote:hover {
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
+}
+
+.msg-row.user .msg-inline-quote-snippet {
+  color: color-mix(in srgb, var(--user-bubble-text) 76%, transparent);
+}
+
+.msg-row.is-jump-highlight .msg-bubble,
+.dispatch-notice-row.is-jump-highlight .dispatch-notice-card {
+  animation: reply-jump-highlight 1.6s ease-out;
+}
+
+@keyframes reply-jump-highlight {
+  0% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 80%, transparent);
+    background-color: color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .msg-row.is-jump-highlight .msg-bubble,
+  .dispatch-notice-row.is-jump-highlight .dispatch-notice-card {
+    animation: none;
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+@media (max-width: 768px) {
+  .reply-quote-banner {
+    margin: 0 0 6px;
+    padding: 5px 6px 5px 8px;
+    gap: 6px;
+  }
+
+  .reply-quote-snippet {
+    -webkit-line-clamp: 1;
+  }
+
+  .reply-quote-close {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+    border-radius: 8px;
+  }
+
+  .msg-inline-quote {
+    padding: 5px 8px;
+    margin-bottom: 6px;
+  }
+}
+
+.rename-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+/* ===== Inline MCP OAuth Notice Bar, Interactive Card & MCP Settings Modal ===== */
+
+.mcp-notice-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--warn-bg);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.mcp-notice-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.mcp-notice-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 180px;
+  color: var(--text);
+  line-height: 1.4;
+}
+
+.mcp-notice-lead svg {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+  color: var(--attention);
+}
+
+.mcp-notice-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mcp-notice-sep {
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.mcp-inline-link-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--link);
+  font: inherit;
+  font-weight: 500;
+  padding: 4px 6px;
+  min-height: 30px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+}
+
+.mcp-inline-link-btn:hover {
+  background: var(--surface-muted);
+  text-decoration: underline;
+}
+
+.mcp-inline-link-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.mcp-notice-dismiss {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 16px;
+  line-height: 1;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mcp-notice-dismiss:hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.mcp-auth-card {
+  width: 100%;
+  max-width: 560px;
+  margin: 6px 0;
+  padding: 14px 16px;
+  border-radius: var(--radius-bubble);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-sizing: border-box;
+}
+
+.mcp-auth-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mcp-auth-card-identity {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mcp-auth-card-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+.mcp-auth-card-icon svg {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+}
+
+.mcp-auth-card-text {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mcp-auth-card-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.mcp-auth-card-subtitle {
+  margin: 2px 0 0;
+  font-size: 13px;
+  color: var(--text-muted);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.mcp-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text-muted);
+}
+
+.mcp-status-pill[data-status="auth_required"] {
+  color: var(--attention);
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+
+.mcp-status-pill[data-status="connecting"] {
+  color: var(--link);
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+
+.mcp-status-pill[data-status="connected"] {
+  color: var(--online);
+  border-color: var(--border);
+  background: var(--surface-muted);
+}
+
+.mcp-status-pill[data-status="error"] {
+  color: var(--danger);
+  border-color: var(--border);
+  background: var(--surface-muted);
+}
+
+.mcp-status-pill[data-status="disabled"] {
+  color: var(--offline);
+}
+
+.mcp-auth-card-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.mcp-auth-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mcp-auth-card-actions .btn-primary,
+.mcp-auth-card-actions .btn-secondary {
+  min-height: 32px;
+  padding: 5px 12px;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
+.mcp-auth-browser-link {
+  font-size: 12px;
+  color: var(--link);
+  text-decoration: underline;
+  word-break: break-all;
+}
+
+.mcp-loopback-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+
+.mcp-loopback-steps {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.mcp-loopback-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.mcp-loopback-input {
+  flex: 1 1 200px;
+  min-width: 0;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  font-family: inherit;
+  box-sizing: border-box;
+}
+
+.mcp-loopback-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.mcp-loopback-submit {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 6px 14px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.modal-card-mcp {
+  max-width: 560px;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  max-height: 85vh;
+}
+
+.mcp-modal-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mcp-host-badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mcp-modal-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mcp-settings-body {
+  padding: 14px 18px 18px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mcp-settings-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.mcp-settings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mcp-server-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.mcp-server-info {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mcp-server-name-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.mcp-server-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.mcp-server-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.mcp-server-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.mcp-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 38px;
+  height: 22px;
+  cursor: pointer;
+}
+
+.mcp-switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+  position: absolute;
+}
+
+.mcp-switch-track {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.mcp-switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.16s ease;
+}
+
+.mcp-switch input:checked + .mcp-switch-track {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.mcp-switch input:checked + .mcp-switch-track::after {
+  transform: translateX(16px);
+}
+
+.mcp-settings-empty {
+  padding: 20px 12px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-muted);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+}
+
+@media (max-width: 768px) {
+  .mcp-notice-bar {
+    padding: 8px 10px;
+  }
+
+  .mcp-auth-card {
+    padding: 12px;
+  }
+
+  .mcp-loopback-input {
+    font-size: 16px;
+  }
+
+  .mcp-loopback-submit {
+    width: 100%;
+  }
+
+  .mcp-server-row {
+    flex-wrap: wrap;
+  }
+
+  .mcp-server-controls {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
