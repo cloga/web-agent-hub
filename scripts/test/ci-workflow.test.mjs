@@ -4,10 +4,16 @@ import { copyFileSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { evaluateCiBrowserScope, isPureAdaptersDiff } from '../ci-browser-scope.mjs';
+import {
+  evaluateCiBrowserScope,
+  isBrowserSkipAllowedPath,
+  isNonUiDiff,
+  isPureAdaptersDiff,
+} from '../ci-browser-scope.mjs';
 
 const read = (file) => readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const workflow = read('.github/workflows/ci.yml');
+const setupBrowserAction = read('.github/actions/setup-browser-ux/action.yml');
 const runner = read('scripts/verify-ci-local.mjs');
 const [header, jobBody] = workflow.split(/^jobs:\n/m);
 const jobs = new Map([...jobBody.matchAll(/^ {2}([\w-]+):\n([\s\S]*?)(?=^ {2}[\w-]+:|(?![\s\S]))/gm)]
@@ -32,72 +38,87 @@ test('CI retains its workflow identity and has five independent hosted jobs', ()
   for (const [name, config] of jobs) {
     assert.match(config, /^ {4}runs-on: ubuntu-24\.04$/m, name);
     assert.match(config, /uses: actions\/checkout@v7\n        with:\n          fetch-depth: [01]\n          persist-credentials: false\n/, name);
-    assert.match(config, /^      - uses: actions\/setup-node@v7\n        with:\n          node-version: '22'$/m, name);
     assert.match(config, /^          HUB_LOCAL_CI_NO_LOCK: '1'$/m, name);
+    if (name.startsWith('browser-ux-')) {
+      assert.match(config, /id: browser-setup\n        uses: \.\/\.github\/actions\/setup-browser-ux\n/, name);
+    } else {
+      assert.match(config, /^      - uses: actions\/setup-node@v7\n        with:\n          node-version: '22'$/m, name);
+    }
   }
   const guardrails = jobs.get('adapters-guardrails');
   assert.match(guardrails, /^          fetch-depth: 0$/m);
   assert.ok(guardrails.includes('      REPO_GUARDRAILS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}'));
 });
 
-test('npm and Chromium caches preserve pinned installs, skip redundant api ci, and fail-closed on shared libs', () => {
+test('shared setup-browser-ux composite action and npm/Chromium caches preserve pinned installs and fail-closed shared libs', () => {
   const api = jobs.get('api-unit');
   assert.match(api, /^          cache: 'npm'$/m);
   assert.match(api, /npm --prefix api ci --no-audit --no-fund/);
   assert.match(api, /^          cache-dependency-path: api\/package-lock\.json$/m);
 
-  const browserPath = '          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers';
+  // Verify the shared composite action consolidates Node, scope, cache, npm ci, and Chromium setup.
+  assert.match(setupBrowserAction, /^  using: composite$/m);
+  assert.match(setupBrowserAction, /uses: actions\/setup-node@v7\n      with:\n        node-version: '22'\n        cache: 'npm'\n        cache-dependency-path: scripts\/ux-probe\/package-lock\.json\n/);
+  assert.doesNotMatch(setupBrowserAction, /api\/package-lock\.json/);
+  assert.doesNotMatch(setupBrowserAction, /npm --prefix api ci/);
+  assert.match(setupBrowserAction, /npm --prefix scripts\/ux-probe ci --no-audit --no-fund/);
+  assert.ok(setupBrowserAction.includes([
+    '      id: scope',
+    '      shell: bash',
+    '      env:',
+    '        CI_EVENT_NAME: ${{ github.event_name }}',
+    '        CI_DIFF_BASE_SHA: ${{ github.event.pull_request.base.sha }}',
+    '      run: node scripts/ci-browser-scope.mjs',
+  ].join('\n')));
+  assert.ok(setupBrowserAction.includes('echo "PLAYWRIGHT_BROWSERS_PATH=${{ runner.temp }}/wah-ux-browsers" >> "$GITHUB_ENV"'));
+  assert.ok(setupBrowserAction.includes([
+    "      if: steps.scope.outputs.run_browser == 'true'",
+    '      id: playwright-cache',
+    '      uses: actions/cache@v4',
+    '      with:',
+    '        path: ${{ runner.temp }}/wah-ux-browsers',
+    "        key: playwright-${{ runner.os }}-ubuntu-24.04-${{ hashFiles('scripts/ux-probe/package-lock.json') }}",
+    '',
+  ].join('\n')));
+  assert.doesNotMatch(setupBrowserAction, /^\s+restore-keys:/m);
+
+  const browserPath = '        PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wah-ux-browsers';
   const cli = 'node scripts/ux-probe/node_modules/playwright/cli.js';
+  assert.ok(setupBrowserAction.includes([
+    "      if: steps.scope.outputs.run_browser == 'true' && steps.playwright-cache.outputs.cache-hit != 'true'",
+    '      shell: bash',
+    '      env:', browserPath, `      run: ${cli} install chromium --only-shell --with-deps`,
+  ].join('\n')));
+  assert.ok(setupBrowserAction.includes([
+    '    - name: Verify or install system dependencies for cached Chromium',
+    "      if: steps.scope.outputs.run_browser == 'true' && steps.playwright-cache.outputs.cache-hit == 'true'",
+    '      shell: bash',
+    '      env:',
+    browserPath,
+    '      run: |',
+    '        set -euo pipefail',
+  ].join('\n')));
+  assert.match(setupBrowserAction, /findExecutable\('chromium-headless-shell'\)\.executablePath\(\)/);
+  assert.match(setupBrowserAction, /\[ ! -f "\$CHROME_BIN" \] \|\| \[ ! -x "\$CHROME_BIN" \]; then[\s\S]*?mv -- "\$SHELL_DIR"[\s\S]*?install chromium --only-shell --with-deps\n {8}elif/);
+  assert.match(setupBrowserAction, /elif ! LDD_OUT="\$\(ldd "\$CHROME_BIN" 2>&1\)" \|\| \[ -z "\$LDD_OUT" \] \|\| \[\[ "\$LDD_OUT" == \*'not found'\* \]\]; then/);
+  assert.match(setupBrowserAction, /node scripts\/ux-probe\/node_modules\/playwright\/cli\.js install-deps chromium/);
+
+  // Each browser job must delegate setup to the composite action without duplicating Playwright steps.
   for (const [name, stage] of browserJobs) {
     const browser = jobs.get(name);
-    assert.match(browser, /^          cache: 'npm'$/m, name);
-    assert.match(browser, /^          cache-dependency-path: scripts\/ux-probe\/package-lock\.json$/m, name);
-    assert.doesNotMatch(browser, /api\/package-lock\.json/, name);
-    assert.doesNotMatch(browser, /npm --prefix api ci/, name);
-    assert.match(browser, /npm --prefix scripts\/ux-probe ci --no-audit --no-fund/, name);
+    assert.doesNotMatch(browser, /actions\/cache@/, name);
+    assert.doesNotMatch(browser, /npm --prefix scripts\/ux-probe ci/, name);
+    assert.doesNotMatch(browser, /playwright\/cli\.js/, name);
     assert.ok(browser.includes([
-      '        id: scope',
+      "        if: steps.browser-setup.outputs.run_browser == 'true'",
       '        env:',
-      '          CI_EVENT_NAME: ${{ github.event_name }}',
-      '          CI_DIFF_BASE_SHA: ${{ github.event.pull_request.base.sha }}',
-      '        run: node scripts/ci-browser-scope.mjs',
-    ].join('\n')), name);
-    assert.ok(browser.includes([
-      "        if: steps.scope.outputs.run_browser == 'true'",
-      '        id: playwright-cache',
-      '        uses: actions/cache@v4',
-      '        with:',
-      '          path: ${{ runner.temp }}/wah-ux-browsers',
-      "          key: playwright-${{ runner.os }}-ubuntu-24.04-${{ hashFiles('scripts/ux-probe/package-lock.json') }}",
-      '',
-    ].join('\n')), name);
-    assert.doesNotMatch(browser, /^\s+restore-keys:/m, name);
-    assert.ok(browser.includes([
-      "        if: steps.scope.outputs.run_browser == 'true' && steps.playwright-cache.outputs.cache-hit != 'true'",
-      '        env:', browserPath, `        run: ${cli} install chromium --only-shell --with-deps`,
-    ].join('\n')), name);
-    // Cache-hit step must verify shared libraries via ldd and fail-closed to install-deps chromium.
-    assert.ok(browser.includes([
-      '      - name: Verify or install system dependencies for cached Chromium',
-      "        if: steps.scope.outputs.run_browser == 'true' && steps.playwright-cache.outputs.cache-hit == 'true'",
-      '        env:',
-      browserPath,
-      '        run: |',
-      '          set -euo pipefail',
-    ].join('\n')), name);
-    assert.match(browser, /findExecutable\('chromium-headless-shell'\)\.executablePath\(\)/, name);
-    assert.match(browser, /\[ ! -f "\$CHROME_BIN" \] \|\| \[ ! -x "\$CHROME_BIN" \]; then[\s\S]*?mv -- "\$SHELL_DIR"[\s\S]*?install chromium --only-shell --with-deps\n {10}elif/, name);
-    assert.match(browser, /elif ! LDD_OUT="\$\(ldd "\$CHROME_BIN" 2>&1\)" \|\| \[ -z "\$LDD_OUT" \] \|\| \[\[ "\$LDD_OUT" == \*'not found'\* \]\]; then/, name);
-    assert.match(browser, /node scripts\/ux-probe\/node_modules\/playwright\/cli\.js install-deps chromium/, name);
-    assert.ok(browser.includes([
-      "        if: steps.scope.outputs.run_browser == 'true'",
-      '        env:', browserPath, "          HUB_LOCAL_CI_NO_LOCK: '1'",
+      "          HUB_LOCAL_CI_NO_LOCK: '1'",
       `        run: node scripts/verify-ci-local.mjs --fast-stages=${stage}`,
     ].join('\n')), name);
   }
 });
 
-test('ci-browser-scope skips Playwright only for pure adapters/** PRs and fails closed otherwise', () => {
+test('ci-browser-scope skips Playwright only for allowlisted non-UI PRs and runs browser shards otherwise', () => {
   const baseSha = 'a'.repeat(40);
   const seenArgs = [];
   const gitWith = (files, status = 0) => (_cmd, args) => {
@@ -109,6 +130,36 @@ test('ci-browser-scope skips Playwright only for pure adapters/** PRs and fails 
   assert.equal(isPureAdaptersDiff(['adapters/copilot-worker/src/runner.mjs', 'api/src/functions/hosts.js']), false);
   assert.equal(isPureAdaptersDiff([]), false);
   assert.equal(isPureAdaptersDiff(['adapters/../web/app.js']), false);
+
+  const allowlistedNonUi = [
+    'adapters/copilot-worker/src/runner.mjs',
+    'docs/architecture.md',
+    'README.md',
+    'AGENTS.md',
+    'LICENSE',
+    '.gitignore',
+    'api/src/lib/hostUpdates.js',
+    'api/test/hostUpdates.test.js',
+    'scripts/gc-worktrees.mjs',
+    'scripts/audit-entropy.mjs',
+  ];
+  for (const file of allowlistedNonUi) {
+    assert.equal(isBrowserSkipAllowedPath(file), true, `expected allowlisted: ${file}`);
+  }
+  assert.equal(isNonUiDiff(allowlistedNonUi), true);
+  assert.equal(isNonUiDiff([]), false);
+  for (const file of [
+    'web/app.js',
+    'api/src/functions/hosts.js',
+    '.github/workflows/ci.yml',
+    '.github/actions/setup-browser-ux/action.yml',
+    'scripts/verify-ci-local.mjs',
+    'docs/../web/app.js',
+    './README.md',
+    'unknown-root-file.txt',
+  ]) {
+    assert.equal(isBrowserSkipAllowedPath(file), false, `expected NOT allowlisted: ${file}`);
+  }
 
   const pure = evaluateCiBrowserScope({
     eventName: 'pull_request',
@@ -122,20 +173,37 @@ test('ci-browser-scope skips Playwright only for pure adapters/** PRs and fails 
   assert.ok(seenArgs[0].includes('--no-textconv'));
   assert.ok(seenArgs[0].includes('--ignore-submodules=none'));
 
+  for (const [label, files] of [
+    ['pure docs PR skips browser shards', ['docs/guide.md', 'README.md', 'AGENTS.md']],
+    ['repo meta + hostUpdates + maintenance scripts skip browser shards', [
+      'LICENSE', '.gitignore', 'api/src/lib/hostUpdates.js', 'api/test/hostUpdates.test.js',
+      'scripts/gc-worktrees.mjs', 'scripts/audit-entropy.mjs',
+    ]],
+    ['mixed adapters + docs PR skips browser shards', ['adapters/dsh-plugin/src/index.mjs', 'docs/notes.md']],
+  ]) {
+    const res = evaluateCiBrowserScope({ eventName: 'pull_request', baseSha, git: gitWith(files) });
+    assert.equal(res.runBrowser, false, label);
+    assert.equal(res.reason, 'non_ui_pr', label);
+  }
+
   for (const [label, opts] of [
     ['push to main always runs browser shards', { eventName: 'push', baseSha, git: gitWith(['adapters/dsh-plugin/src/index.mjs']) }],
+    ['push to main with docs always runs browser shards', { eventName: 'push', baseSha, git: gitWith(['README.md']) }],
     ['mixed adapters + api runs browser shards', { eventName: 'pull_request', baseSha, git: gitWith(['adapters/copilot-worker/package.json', 'api/src/functions/hosts.js']) }],
     ['web change runs browser shards', { eventName: 'pull_request', baseSha, git: gitWith(['web/app.js']) }],
-    ['missing base SHA fails closed', { eventName: 'pull_request', baseSha: '', git: gitWith(['adapters/a.mjs']) }],
-    ['all-zero base SHA fails closed', { eventName: 'pull_request', baseSha: '0'.repeat(40), git: gitWith(['adapters/a.mjs']) }],
-    ['git diff failure fails closed', { eventName: 'pull_request', baseSha, git: gitWith([], 128) }],
-    ['empty diff fails closed', { eventName: 'pull_request', baseSha, git: gitWith([]) }],
+    ['.github workflow change runs browser shards', { eventName: 'pull_request', baseSha, git: gitWith(['.github/workflows/ci.yml']) }],
+    ['.github composite action change runs browser shards', { eventName: 'pull_request', baseSha, git: gitWith(['.github/actions/setup-browser-ux/action.yml']) }],
+    ['unknown path runs browser shards', { eventName: 'pull_request', baseSha, git: gitWith(['docs/a.md', 'some-new-dir/file.js']) }],
+    ['missing base SHA fails open to running browser shards', { eventName: 'pull_request', baseSha: '', git: gitWith(['adapters/a.mjs']) }],
+    ['all-zero base SHA fails open to running browser shards', { eventName: 'pull_request', baseSha: '0'.repeat(40), git: gitWith(['adapters/a.mjs']) }],
+    ['git diff failure fails open to running browser shards', { eventName: 'pull_request', baseSha, git: gitWith([], 128) }],
+    ['empty diff fails open to running browser shards', { eventName: 'pull_request', baseSha, git: gitWith([]) }],
   ]) {
     const res = evaluateCiBrowserScope(opts);
     assert.equal(res.runBrowser, true, label);
   }
 
-  // Real git check: renaming a file from web/ into adapters/ must NOT be treated as pure adapters/**.
+  // Real git check: renaming a file from web/ into adapters/ must NOT be treated as non-UI.
   const repo = mkdtempSync(path.join(tmpdir(), 'wah-ci-scope-'));
   try {
     const runGit = (...args) => {
@@ -156,7 +224,7 @@ test('ci-browser-scope skips Playwright only for pure adapters/** PRs and fails 
     runGit('commit', '-qm', 'rename into adapters');
     const renamed = evaluateCiBrowserScope({ eventName: 'pull_request', baseSha: base, cwd: repo });
     assert.equal(renamed.runBrowser, true);
-    assert.equal(renamed.reason, 'non_adapter_paths_changed');
+    assert.equal(renamed.reason, 'non_allowlisted_paths_changed');
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }
@@ -176,7 +244,7 @@ test('the shards preserve all six stages, parallel local runner invariants, and 
 
   assert.deepEqual([...runner.matchAll(/await stage\((\d), /g)].map(([, n]) => n), ['1', '2', '3', '4', '5', '6']);
   assert.match(runner, /const apiBrowserTest = 'chat-rendering\.test\.js';/);
-  assert.match(runner, /const authBrowserTest = 'github-auth-ui\.test\.mjs';/);
+  assert.match(runner, /const browserAuthTests = new Set\(\[/);
   assert.match(runner, /const browserPrefix = 'real browser:';/);
   assert.match(runner, /const wantsBrowser = wants\('browser', 'browser-probes', 'browser-auth', 'browser-suites'\);/);
   assert.match(runner, /const isFastNonBrowser = Boolean\(selection && !wantsBrowser\);/);
@@ -202,7 +270,7 @@ test('the shards preserve all six stages, parallel local runner invariants, and 
   const stage6 = runner.match(/const runStage6 = async \(\) => \{[\s\S]*?^  \};$/m)?.[0];
   assert.ok(stage6, 'Stage 6 must exist');
   assert.match(stage6, /listTests\('scripts\/test', '\.test\.mjs'\)\.filter/);
-  assert.match(stage6, /if \(browserTests\.has\(name\)\) return name === authBrowserTest \? browserAuth : browserSuites/);
+  assert.match(stage6, /if \(browserTests\.has\(name\)\) return browserAuthTests\.has\(name\) \? browserAuth : browserSuites/);
   assert.match(stage6, /if \(harnessTests\.has\(name\)\) return wants\('guardrails'\)/);
   assert.match(stage6, /return wants\('web'\) \|\| \(wants\('web-api-contracts'\) && webApiContracts\.has\(name\)\)/);
   assert.match(stage6, /if \(wants\('web'\)\) tests\.push\(\.\.\.listTests\('web', '\.test\.mjs'\)\)/);
@@ -211,14 +279,26 @@ test('the shards preserve all six stages, parallel local runner invariants, and 
 });
 
 test('the three browser sub-shards form an exact disjoint union of --fast-stages=browser', (t) => {
+  const authSetMatch = runner.match(/const browserAuthTests = new Set\(\[([\s\S]*?)\]\);/);
+  assert.ok(authSetMatch, 'browserAuthTests set must exist');
+  const declaredAuthTests = [...authSetMatch[1].matchAll(/'([^']+\.test\.mjs)'/g)].map(([, file]) => file).sort();
+  assert.deepEqual(declaredAuthTests, [
+    'github-auth-ui.test.mjs',
+    'sidebar-navigation-browser.test.mjs',
+    'super-master-memory-ui.test.mjs',
+    'super-master-reasoning-ui.test.mjs',
+  ]);
+
   const browserSetMatch = runner.match(/const browserTests = new Set\(\[([\s\S]*?)\]\);/);
   assert.ok(browserSetMatch, 'browserTests set must exist');
   const scriptTests = new Set(readdirSync(new URL('./', import.meta.url)).filter((f) => f.endsWith('.test.mjs')));
   const declaredBrowserTests = [
     ...[...browserSetMatch[1].matchAll(/'([^']+\.test\.mjs)'/g)].map(([, file]) => file),
-    ...(browserSetMatch[1].includes('authBrowserTest') ? ['github-auth-ui.test.mjs'] : []),
+    ...(browserSetMatch[1].includes('...browserAuthTests') ? declaredAuthTests : []),
   ].sort();
-  assert.ok(declaredBrowserTests.includes('github-auth-ui.test.mjs'), 'authBrowserTest must be in browserTests');
+  for (const file of declaredAuthTests) {
+    assert.ok(declaredBrowserTests.includes(file), `browserAuthTests entry must be in browserTests: ${file}`);
+  }
   for (const file of declaredBrowserTests) {
     assert.ok(scriptTests.has(file), `browserTests entry missing on disk: ${file}`);
   }
@@ -260,11 +340,12 @@ test('the three browser sub-shards form an exact disjoint union of --fast-stages
   const fullBrowser = runStage('browser');
   const webOnly = runStage('web');
 
+  const authSet = new Set(declaredAuthTests);
   assert.deepEqual(probes, ['post-deploy-ux', 'web-mobile-browser']);
-  assert.deepEqual(auth, ['suite:github-auth-ui.test.mjs']);
+  assert.deepEqual(auth, declaredAuthTests.map((f) => `suite:${f}`).sort());
   assert.deepEqual(suites, [
     'api-browser',
-    ...declaredBrowserTests.filter((f) => f !== 'github-auth-ui.test.mjs').map((f) => `suite:${f}`),
+    ...declaredBrowserTests.filter((f) => !authSet.has(f)).map((f) => `suite:${f}`),
   ].sort());
   const combined = [...probes, ...auth, ...suites];
   assert.equal(new Set(combined).size, combined.length, 'browser sub-shards must be pairwise disjoint');

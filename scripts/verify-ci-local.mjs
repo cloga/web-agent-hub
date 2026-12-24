@@ -158,21 +158,23 @@ const runParallel = isFastNonBrowser && ciEnv.HUB_LOCAL_CI_SERIAL !== '1';
 const testConcurrency = isFastNonBrowser ? Math.min(4, Math.max(1, Math.floor(os.availableParallelism() / 2))) : 1;
 const testArgs = ['--test', `--test-concurrency=${testConcurrency}`];
 const apiBrowserTest = 'chat-rendering.test.js';
-const authBrowserTest = 'github-auth-ui.test.mjs';
+const browserAuthTests = new Set([
+  'github-auth-ui.test.mjs',
+  'sidebar-navigation-browser.test.mjs',
+  'super-master-memory-ui.test.mjs',
+  'super-master-reasoning-ui.test.mjs',
+]);
 const apiWebContracts = [apiBrowserTest, 'passkey.test.js', 'queue-manager.test.js'];
 const webApiContracts = new Set(['decision-inbox.test.mjs', 'werewolf-moderator.test.mjs']);
 const browserPrefix = 'real browser:';
 const timings = [];
 const browserTests = new Set([
+  ...browserAuthTests,
   'decision-inbox-cleanup-ui.test.mjs',
-  authBrowserTest,
   'post-deploy-ux-probe.test.mjs',
   'pr-metrics-browser.test.mjs',
   'tool-telemetry-browser.test.mjs',
   'sandbox-rpg-browser.test.mjs',
-  'sidebar-navigation-browser.test.mjs',
-  'super-master-memory-ui.test.mjs',
-  'super-master-reasoning-ui.test.mjs',
 ]);
 const harnessTests = new Set([
   'agent-risk-tier.test.mjs',
@@ -672,7 +674,7 @@ try {
     await stage(6, 'Repository and Web tests', async () => {
       const tests = listTests('scripts/test', '.test.mjs').filter((file) => {
         const name = path.basename(file);
-        if (browserTests.has(name)) return name === authBrowserTest ? browserAuth : browserSuites;
+        if (browserTests.has(name)) return browserAuthTests.has(name) ? browserAuth : browserSuites;
         if (harnessTests.has(name)) return wants('guardrails');
         return wants('web') || (wants('web-api-contracts') && webApiContracts.has(name));
       });
