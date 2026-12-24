@@ -5,12 +5,13 @@ import { test } from 'node:test';
 
 const source = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
 const workOrdersUiSource = fs.readFileSync(new URL('../../web/work-orders-ui.js', import.meta.url), 'utf8');
+const hostUpdateUiSource = fs.readFileSync(new URL('../../web/host-update-ui.js', import.meta.url), 'utf8');
 const inboxSource = fs.readFileSync(new URL('../../web/decision-inbox.js', import.meta.url), 'utf8');
 
 function load(context, ...names) {
   for (const name of names) {
     let snippet = '';
-    for (const src of [source, workOrdersUiSource]) {
+    for (const src of [source, workOrdersUiSource, hostUpdateUiSource]) {
       const m = src.match(new RegExp(`^( {2,4})(?:async )?function ${name}\\(`, 'm'));
       if (!m) continue;
       const start = m.index;
@@ -271,7 +272,7 @@ test('host update deferrals use Chinese text while unknown errors retain a bound
   assert.equal(c.formatHostUpdateStatus('TLS certificate rejected\nretry failed'), 'TLS certificate rejected retry failed');
   assert.ok(c.formatHostUpdateStatus('x'.repeat(1000)).length <= 180);
   assert.equal(c.formatHostUpdateStatus(''), '');
-  assert.match(source, /formatHostUpdateStatus\(updStatus\.lastError\)/);
+  assert.match(hostUpdateUiSource, /formatHostUpdateStatus\(updStatus\.lastError\)/);
 });
 
 test('background realtime work orders reconcile all ledger views and cards without rerendering another chat', () => {

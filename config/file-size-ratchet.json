@@ -43,7 +43,7 @@
     "api/src/lib/workOrderHandover.js": 2003,
     "api/src/lib/workOrders.js": 964,
     "scripts/run-factory-fault-drill.mjs": 1854,
-    "web/app.js": 16550,
+    "web/app.js": 13465,
     "web/decision-inbox.js": 1226,
     "web/game-room.js": 2923,
     "web/github-auth.js": 1346,
