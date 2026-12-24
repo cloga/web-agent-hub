@@ -21,9 +21,13 @@ export function buildSleepInhibitorSpec(platform = process.platform, parentPid =
       '$api = Add-Type -MemberDefinition $sig -Name "HubPower" -Namespace "WebAgentHub" -PassThru;',
       '$ES_CONTINUOUS = [uint32]2147483648;',
       '$ES_SYSTEM_REQUIRED = [uint32]1;',
-      '[void]$api::SetThreadExecutionState($ES_CONTINUOUS -bor $ES_SYSTEM_REQUIRED);',
+      '$flags = $ES_CONTINUOUS -bor $ES_SYSTEM_REQUIRED;',
+      '[void]$api::SetThreadExecutionState($flags);',
       'try {',
-      `  while (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 5 }`,
+      `  while (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) {`,
+      '    [void]$api::SetThreadExecutionState($flags);',
+      '    Start-Sleep -Seconds 5',
+      '  }',
       '} finally {',
       '  [void]$api::SetThreadExecutionState($ES_CONTINUOUS);',
       '}',
@@ -65,25 +69,83 @@ export class SleepInhibitor {
     parentPid = process.pid,
     spawnImpl = spawn,
     logger = console,
+    maxRestartAttempts = 5,
+    restartBaseDelayMs = 5000,
+    restartMaxDelayMs = 60_000,
+    stableResetMs = 60_000,
+    nowFn = () => Date.now(),
+    setTimeoutFn = setTimeout,
+    clearTimeoutFn = clearTimeout,
   } = {}) {
     this.enabled = Boolean(enabled);
     this.platform = platform;
     this.parentPid = parentPid;
     this.spawnImpl = spawnImpl;
     this.logger = logger;
+    this.maxRestartAttempts = Number.isInteger(maxRestartAttempts) && maxRestartAttempts >= 0 ? maxRestartAttempts : 5;
+    this.restartBaseDelayMs = Number.isFinite(restartBaseDelayMs) && restartBaseDelayMs >= 0 ? restartBaseDelayMs : 5000;
+    this.restartMaxDelayMs = Number.isFinite(restartMaxDelayMs) && restartMaxDelayMs >= this.restartBaseDelayMs
+      ? restartMaxDelayMs
+      : Math.max(this.restartBaseDelayMs, 60_000);
+    this.stableResetMs = Number.isFinite(stableResetMs) && stableResetMs >= 0 ? stableResetMs : 60_000;
+    this.nowFn = nowFn;
+    this.setTimeoutFn = setTimeoutFn;
+    this.clearTimeoutFn = clearTimeoutFn;
     this.child = null;
     this.stopped = false;
+    this.restartTimer = null;
+    this.restartAttempts = 0;
+    this.lastStartedAtMs = 0;
   }
 
   isActive() {
     return Boolean(this.child && !this.stopped);
   }
 
+  _clearRestartTimer() {
+    if (this.restartTimer) {
+      this.clearTimeoutFn(this.restartTimer);
+      this.restartTimer = null;
+    }
+  }
+
+  _scheduleRestart(reason) {
+    if (this.stopped || !this.enabled || this.child || this.restartTimer) return false;
+    const aliveMs = this.lastStartedAtMs > 0 ? Math.max(0, this.nowFn() - this.lastStartedAtMs) : 0;
+    if (aliveMs >= this.stableResetMs) {
+      this.restartAttempts = 0;
+    }
+    if (this.restartAttempts >= this.maxRestartAttempts) {
+      this.logger?.warn?.(
+        `[web-agent-hub] sleep inhibitor exited (${reason}); max restart attempts (${this.maxRestartAttempts}) reached`,
+      );
+      return false;
+    }
+    const attempt = this.restartAttempts;
+    this.restartAttempts += 1;
+    const delayMs = Math.min(this.restartMaxDelayMs, this.restartBaseDelayMs * (2 ** attempt));
+    this.logger?.warn?.(
+      `[web-agent-hub] sleep inhibitor exited unexpectedly (${reason}); scheduling restart #${this.restartAttempts} in ${delayMs}ms`,
+    );
+    const timer = this.setTimeoutFn(() => {
+      this.restartTimer = null;
+      if (this.stopped || !this.enabled || this.child) return;
+      this.start();
+    }, delayMs);
+    if (timer && typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    this.restartTimer = timer;
+    return true;
+  }
+
   start() {
     if (!this.enabled || this.child) return false;
     const spec = buildSleepInhibitorSpec(this.platform, this.parentPid);
     if (!spec) return false;
+    this._clearRestartTimer();
     this.stopped = false;
+    this.lastStartedAtMs = this.nowFn();
     try {
       const child = this.spawnImpl(spec.command, spec.args, {
         stdio: 'ignore',
@@ -92,14 +154,20 @@ export class SleepInhibitor {
       this.child = child;
       if (child && typeof child.on === 'function') {
         child.on('error', (err) => {
-          if (this.child === child) this.child = null;
+          if (this.child !== child) return;
+          this.child = null;
           this.logger?.warn?.(
             '[web-agent-hub] sleep inhibitor failed to start:',
             err && err.message ? err.message : err,
           );
+          this._scheduleRestart('error');
         });
-        child.on('exit', () => {
-          if (this.child === child) this.child = null;
+        child.on('exit', (code, signal) => {
+          if (this.child !== child) return;
+          this.child = null;
+          if (!this.stopped && this.enabled) {
+            this._scheduleRestart(`code=${code ?? 'null'},signal=${signal ?? 'null'}`);
+          }
         });
       }
       if (child && typeof child.unref === 'function') {
@@ -111,12 +179,15 @@ export class SleepInhibitor {
         '[web-agent-hub] sleep inhibitor spawn error:',
         err && err.message ? err.message : err,
       );
+      this._scheduleRestart('spawn-throw');
       return false;
     }
   }
 
   stop() {
     this.stopped = true;
+    this._clearRestartTimer();
+    this.restartAttempts = 0;
     const child = this.child;
     this.child = null;
     if (!child) return;

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { http1Fetch } from '../../shared/http1Fetch.mjs';
 import { resolveAdapterRelayOnly } from '../../shared/bridge/relay.mjs';
+import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.mjs';
 import { loadCopilotSdk } from './sdkLoader.mjs';
 import { sanitizeRelayText } from './sanitize.mjs';
 
@@ -476,10 +477,22 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
   };
   bridge._notifyActiveSessions();
 
+  const isTestEnv = (env.NODE_ENV || process.env.NODE_ENV) === 'test';
+  const sleepInhibitor = overrides.sleepInhibitor !== undefined
+    ? overrides.sleepInhibitor
+    : new SleepInhibitor({
+        enabled: overrides.preventSleep !== undefined
+          ? Boolean(overrides.preventSleep)
+          : (!isTestEnv && shouldPreventSleep({}, env)),
+        spawnImpl: overrides.sleepSpawnImpl,
+        logger,
+      });
+
   const origStart = bridge.start.bind(bridge);
   let sdkWarmupStarted = false;
   bridge.start = (...args) => {
-    if (engine === 'sdk' && (env.NODE_ENV || process.env.NODE_ENV) !== 'test' && !sdkAvailable && !sdkWarmupStarted) {
+    try { sleepInhibitor?.start?.(); } catch {}
+    if (engine === 'sdk' && !isTestEnv && !sdkAvailable && !sdkWarmupStarted) {
       sdkWarmupStarted = true;
       Promise.resolve().then(sdkLoader).catch((error) => {
         logger.warn('[copilot-worker] SDK warmup failed', sanitizeRelayText(error.message, 500));
@@ -490,6 +503,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
 
   const origStop = bridge.stop.bind(bridge);
   bridge.stop = () => {
+    try { sleepInhibitor?.stop?.(); } catch {}
     stopWatcher();
     const disposePromise = ownsHistoryStore
       ? Promise.resolve(historyStore.dispose()).catch(() => {})

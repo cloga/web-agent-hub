@@ -143,13 +143,13 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     }, { fromHub: true });
   };
 
-  // Normal interactive direct chat: gets both handoff_to_chief and read_session_reference
+  // Normal interactive direct chat: gets get_host_telemetry, handoff_to_chief, and read_session_reference
   await dispatchTurn('s_direct_1', 't_direct_1', { prompt: 'Take over s_old', executionMode: 'autopilot' });
-  assert.deepEqual(capturedTools[0].sort(), ['handoff_to_chief', 'read_session_reference']);
+  assert.deepEqual(capturedTools[0].sort(), ['get_host_telemetry', 'handoff_to_chief', 'read_session_reference']);
 
-  // Pure Relay interactive direct chat: gets read_session_reference only (no handoff_to_chief)
+  // Pure Relay interactive direct chat: gets get_host_telemetry and read_session_reference (no handoff_to_chief)
   await dispatchTurn('s_relay_1', 't_relay_1', { prompt: 'Take over s_old', executionMode: 'autopilot', relayOnly: true });
-  assert.deepEqual(capturedTools[1], ['read_session_reference']);
+  assert.deepEqual(capturedTools[1].sort(), ['get_host_telemetry', 'read_session_reference']);
 
   // no_tools mode: neither hub tool is exposed
   await dispatchTurn('s_notools_1', 't_notools_1', { prompt: 'Just answer', executionMode: 'no_tools' });
