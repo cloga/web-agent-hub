@@ -17,6 +17,12 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
   const workOrdersUiJs = readFileSync(new URL('../web/work-orders-ui.js', import.meta.url), 'utf8');
   const workOrderDetailJs = readFileSync(new URL('../web/work-order-detail.js', import.meta.url), 'utf8');
   const workOrderDispatchJs = readFileSync(new URL('../web/work-order-dispatch.js', import.meta.url), 'utf8');
+  const roomMembersUiJs = readFileSync(new URL('../web/room-members-ui.js', import.meta.url), 'utf8');
+  const hostUpdateUiJs = readFileSync(new URL('../web/host-update-ui.js', import.meta.url), 'utf8');
+  const sidebarReorderJs = readFileSync(new URL('../web/sidebar-reorder.js', import.meta.url), 'utf8');
+  const messageActionsUiJs = readFileSync(new URL('../web/message-actions-ui.js', import.meta.url), 'utf8');
+  const superMasterPolicyUiJs = readFileSync(new URL('../web/super-master-policy-ui.js', import.meta.url), 'utf8');
+  const peerControlsUiJs = readFileSync(new URL('../web/peer-controls-ui.js', import.meta.url), 'utf8');
   const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
   const source = appJs.replaceAll(boot, `window.embedFixture = {
     state, embedState, bootstrapEmbed, loadHosts, selectSession, createNewSession,
@@ -138,6 +144,12 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
       win.eval(${JSON.stringify(workOrdersUiJs)});
       win.eval(${JSON.stringify(workOrderDetailJs)});
       win.eval(${JSON.stringify(workOrderDispatchJs)});
+      win.eval(${JSON.stringify(roomMembersUiJs)});
+      win.eval(${JSON.stringify(hostUpdateUiJs)});
+      win.eval(${JSON.stringify(sidebarReorderJs)});
+      win.eval(${JSON.stringify(messageActionsUiJs)});
+      win.eval(${JSON.stringify(superMasterPolicyUiJs)});
+      win.eval(${JSON.stringify(peerControlsUiJs)});
       win.eval(${JSON.stringify(source)});
       const f = win.embedFixture;
       authenticated = false;

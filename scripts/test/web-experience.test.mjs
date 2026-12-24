@@ -4,6 +4,8 @@ import vm from 'node:vm';
 import { test } from 'node:test';
 
 const app = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
+const hostUpdateUi = fs.readFileSync(new URL('../../web/host-update-ui.js', import.meta.url), 'utf8');
+const sidebarReorder = fs.readFileSync(new URL('../../web/sidebar-reorder.js', import.meta.url), 'utf8');
 const timeline = fs.readFileSync(new URL('../../web/live-stream-timeline.js', import.meta.url), 'utf8');
 const executionTrace = fs.readFileSync(new URL('../../web/execution-trace.js', import.meta.url), 'utf8');
 
@@ -54,14 +56,16 @@ test('the Project Lead composer consumes a grant once and never into another ses
 
 test('sidebar section order restores Favorites and places Machines last', () => {
   const expected = ['super-master', 'projects', 'favorites', 'rooms', 'game-room', 'machines'];
-  const context = vm.createContext({});
-  const renderStart = app.indexOf('  function renderSessions(');
-  vm.runInContext(app.slice(app.indexOf('  const SIDEBAR_SECTION_ORDER'), renderStart), context);
-  assert.deepEqual(Array.from(vm.runInContext('SIDEBAR_SECTION_ORDER', context)), expected);
+  const context = vm.createContext({ window: {} });
+  vm.runInContext(sidebarReorder, context);
+  const ctrl = context.window.HubSidebarReorder.create({ els: {} });
+  assert.deepEqual(Array.from(ctrl.SIDEBAR_SECTION_ORDER), expected);
   const sections = Object.fromEntries([...expected].reverse().map((key) => [key, { key }]));
-  assert.deepEqual(Array.from(context.orderSidebarSections(sections)), expected.map((key) => sections[key]));
+  assert.deepEqual(Array.from(ctrl.orderSidebarSections(sections)), expected.map((key) => sections[key]));
 
-  const renderer = app.slice(renderStart, app.indexOf('  function renderSidebarDisclosure('));
+  const renderStart = app.indexOf('  function renderSessions(');
+  const renderEnd = app.indexOf('\n  function ', renderStart + 1);
+  const renderer = app.slice(renderStart, renderEnd > renderStart ? renderEnd : app.length);
   const mount = renderer.match(/for \(const section of orderSidebarSections\(\{[\s\S]+?\n    \}\)\) \{\s+els\.sessionList\.appendChild\(section\);\s+\}/);
   assert.ok(mount, 'renderSessions must mount through orderSidebarSections');
   const nodes = { smSec: expected[0], projectSection: expected[1],
@@ -69,7 +73,7 @@ test('sidebar section order restores Favorites and places Machines last', () => 
     isMachineViewActive: false, activeSession: null, hasActiveFavorite: false,
     hubFavorites: { renderSection: () => expected[2] } };
   const mounted = [];
-  vm.runInNewContext(mount[0], { ...nodes, orderSidebarSections: context.orderSidebarSections,
+  vm.runInNewContext(mount[0], { ...nodes, orderSidebarSections: ctrl.orderSidebarSections,
     els: { sessionList: { appendChild: (node) => mounted.push(node) } } });
   assert.deepEqual(mounted, expected);
   assert.deepEqual(Array.from(renderer.matchAll(/els\.sessionList\.appendChild\((\w+)\)/g), ([, node]) => node),
@@ -422,8 +426,10 @@ function hostUpdateFixture() {
     buildPeerUpgradePrompt: () => '',
     toggleSidebar: () => {},
   });
-  vm.runInContext(app.slice(app.indexOf('  function openHostUpdateModal('),
-    app.indexOf('  const savingComposerPreferences')), context);
+  const modalStart = hostUpdateUi.indexOf('    function openHostUpdateModal(');
+  const modalEnd = hostUpdateUi.search(/\r?\n    return \{/);
+  assert.ok(modalStart >= 0 && modalEnd > modalStart);
+  vm.runInContext(hostUpdateUi.slice(modalStart, modalEnd), context);
   const host = {
     hostId: 'host-0', online: true, updateAvailable: true, adapterType: 'copilot-cli',
     version: '0.2.123', recommendedVersion: '0.2.124', recommendedSha: 'abc123456789',
