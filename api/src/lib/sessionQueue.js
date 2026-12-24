@@ -433,11 +433,11 @@ function createQueueService({
         const receipts = latest.queueReceipts || [];
         if (receipts.some((r) => r.memberId === member.memberId && r.clientItemId === key)) return { abort: true };
         if (queue.length >= MAX_QUEUE_ITEMS) throw new QueueError(409, 'Session queue is full (20 messages).');
-        if (body.attachments !== undefined && (!Array.isArray(body.attachments) || body.attachments.length > 10
-          || body.attachments.some((a) => !a || typeof a !== 'object' || Array.isArray(a)))) {
+        if (body.attachments !== undefined && (!Array.isArray(body.attachments) || body.attachments.length > 10 || body.attachments.some((a) => !a || typeof a !== 'object' || Array.isArray(a)))) {
           throw new QueueError(400, 'Queue attachments must be an array of at most 10 attachment objects.');
         }
         const attachments = body.attachments || [];
+        if (attachments.some((a) => a.inline === true || a.dataBase64 !== undefined)) throw new QueueError(400, 'Inline attachments are only allowed in Pure Relay mode.', 'INLINE_ATTACHMENTS_RELAY_ONLY');
         checkPrompt(body.prompt, attachments);
         let pageContext;
         try {

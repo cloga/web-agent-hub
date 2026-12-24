@@ -1232,3 +1232,207 @@ test('AzureStorageStore: PATCH relayOnly succeeds on empty session with zero mes
   await assert.rejects(() => store.listMessages(emptyId, { limit: 1 }), TypeError);
 });
 
+test('Pure Relay accepts bounded inline image attachments on turns and queue with zero cloud storage persistence', async (t) => {
+  const previous = { ...process.env };
+  const originalFetch = globalThis.fetch;
+  const env = makeEnv();
+  Object.assign(process.env, env);
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+
+  const dispatchedFrames = [];
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes('unit-test.webpubsub.local')) {
+      dispatchedFrames.push({
+        url: String(url),
+        body: opts && opts.body ? JSON.parse(opts.body) : null,
+      });
+      return { ok: true, status: 202, text: async () => '' };
+    }
+    return originalFetch(url, opts);
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    resetStoreForTest(null);
+    for (const key of Object.keys(process.env)) {
+      if (!(key in previous)) delete process.env[key];
+    }
+    Object.assign(process.env, previous);
+  });
+
+  await store.upsertHost({
+    hostId: 'relay-img-host',
+    displayName: 'Relay Image Host',
+    adapterType: 'copilot-cli',
+    capabilities: { workspaceMode: 'local', relayOnly: true, supportsAttachments: true },
+  });
+  const headers = ownerHeaders(env);
+  const sessRes = await handleCreateSession(makeReq({
+    headers,
+    body: { hostId: 'relay-img-host', title: 'Relay Image Chat' },
+  }));
+  assert.equal(sessRes.status, 201);
+  const sessionId = sessRes.jsonBody.session.sessionId;
+  const tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+  // 1. Valid inline image turn (even with empty prompt) succeeds with zero cloud messages/attachments persisted.
+  dispatchedFrames.length = 0;
+  const imgTurnRes = await handleSubmitTurn(makeReq({
+    headers,
+    params: { sessionId },
+    body: {
+      prompt: '',
+      attachments: [{ inline: true, filename: 'shot.png', mime: 'image/png', dataBase64: tinyPngBase64 }],
+    },
+  }));
+  assert.equal(imgTurnRes.status, 202);
+  assert.equal(imgTurnRes.jsonBody.relayOnly, true);
+  assert.equal(imgTurnRes.jsonBody.message.attachments.length, 1);
+  assert.equal(imgTurnRes.jsonBody.message.attachments[0].inline, true);
+  assert.equal(imgTurnRes.jsonBody.message.attachments[0].filename, 'shot.png');
+  assert.equal(imgTurnRes.jsonBody.message.attachments[0].dataBase64, undefined, 'HTTP response omits raw base64');
+  assert.equal(dispatchedFrames.length, 1);
+  assert.equal(dispatchedFrames[0].body.type, 'turn.start');
+  assert.equal(dispatchedFrames[0].body.payload.attachments.length, 1);
+  assert.equal(dispatchedFrames[0].body.payload.attachments[0].dataBase64, tinyPngBase64);
+  assert.equal((await store.listMessages(sessionId)).length, 0);
+
+  // 2. Valid inline image queue POST forwards base64 to host without writing to cloud storage.
+  dispatchedFrames.length = 0;
+  const queueImgRes = await handleSessionQueue(makeReq({
+    method: 'POST',
+    headers,
+    params: { sessionId },
+    body: {
+      prompt: 'Inspect queued image',
+      attachments: [{ inline: true, filename: 'queued.png', mime: 'image/png', dataBase64: tinyPngBase64 }],
+    },
+  }));
+  assert.equal(queueImgRes.status, 202);
+  assert.equal(queueImgRes.jsonBody.queued, true);
+  assert.equal(dispatchedFrames.length, 1);
+  assert.equal(dispatchedFrames[0].body.type, 'session.queue.command');
+  assert.equal(dispatchedFrames[0].body.payload.attachments[0].dataBase64, tinyPngBase64);
+
+  // 3. Reject non-image inline MIME, oversized inline payload, and >4 inline images.
+  const badMimeRes = await handleSubmitTurn(makeReq({
+    headers,
+    params: { sessionId },
+    body: {
+      prompt: 'Bad mime',
+      attachments: [{ inline: true, filename: 'note.txt', mime: 'text/plain', dataBase64: Buffer.from('hi').toString('base64') }],
+    },
+  }));
+  assert.equal(badMimeRes.status, 400);
+  assert.equal(badMimeRes.jsonBody.code, 'RELAY_ONLY_IMAGE_ONLY');
+
+  const oversizedRes = await handleSubmitTurn(makeReq({
+    headers,
+    params: { sessionId },
+    body: {
+      prompt: 'Too big',
+      attachments: [{ inline: true, filename: 'huge.png', mime: 'image/png', dataBase64: 'A'.repeat(680_004) }],
+    },
+  }));
+  assert.equal(oversizedRes.status, 400);
+  assert.equal(oversizedRes.jsonBody.code, 'RELAY_INLINE_ATTACHMENT_TOO_LARGE');
+
+  const tooManyRes = await handleSubmitTurn(makeReq({
+    headers,
+    params: { sessionId },
+    body: {
+      prompt: 'Too many',
+      attachments: Array.from({ length: 5 }, (_, i) => ({
+        inline: true, filename: `p${i}.png`, mime: 'image/png', dataBase64: tinyPngBase64,
+      })),
+    },
+  }));
+  assert.equal(tooManyRes.status, 400);
+  assert.equal(tooManyRes.jsonBody.code, 'RELAY_INLINE_ATTACHMENT_LIMIT');
+
+  // 4. Web CloudAgentUi enables attachBtn in image-only relay mode when supportsAttachments !== false, and preserves local preview on history merge.
+  const CloudAgentUi = require('../../web/cloud-agent-ui.js');
+  const caps = CloudAgentUi.resolveHostCapabilities({ adapterType: 'copilot-cli', capabilities: { relayOnly: true, supportsAttachments: true } }, { relayOnly: true });
+  assert.equal(caps.allowCloudUpload, false);
+  assert.equal(caps.allowRelayInlineImages, true);
+
+  const attrs = new Map();
+  const fileAttrs = new Map([['accept', 'image/png,.txt']]);
+  const fakeEls = {
+    attachBtn: {
+      disabled: true,
+      title: '',
+      classList: { toggle() {} },
+      setAttribute(k, v) { attrs.set(k, v); },
+    },
+    fileInput: {
+      dataset: {},
+      getAttribute(k) { return fileAttrs.get(k) || ''; },
+      setAttribute(k, v) { fileAttrs.set(k, v); },
+    },
+  };
+  CloudAgentUi.syncCapabilityControls(fakeEls, caps, { sessionId, hasActiveSession: true });
+  assert.equal(fakeEls.attachBtn.disabled, false);
+  assert.equal(fakeEls.attachBtn.title, CloudAgentUi.RELAY_IMAGE_ATTACH_TITLE);
+  assert.equal(fileAttrs.get('accept'), CloudAgentUi.RELAY_IMAGE_ACCEPT);
+
+  const relayStore = CloudAgentUi.createRelaySessionStore();
+  relayStore.recordUserMessage(sessionId, {
+    messageId: 'm_1',
+    turnId: 't_1',
+    content: '',
+    attachments: [{ inline: true, filename: 'shot.png', mime: 'image/png', size: 68, dataBase64: tinyPngBase64 }],
+  });
+  relayStore.reconcileHistory(sessionId, {
+    messages: [{
+      messageId: 'm_1',
+      turnId: 't_1',
+      role: 'user',
+      content: '',
+      attachments: [{ inline: true, filename: 'shot.png', mime: 'image/png', size: 68 }],
+    }],
+  });
+  assert.equal(relayStore.getMessages(sessionId)[0].attachments[0].dataBase64, tinyPngBase64);
+
+  // 5. Defense-in-depth: non-relay sessions reject inline/dataBase64 attachments on both turn and queue ingress so bytes never leak to cloud storage.
+  await store.upsertHost({
+    hostId: 'normal-host-1',
+    displayName: 'Normal Host',
+    adapterType: 'copilot-cli',
+    capabilities: { workspaceMode: 'local', relayOnly: false, supportsAttachments: true },
+  });
+  const normalSessRes = await handleCreateSession(makeReq({
+    headers,
+    body: { hostId: 'normal-host-1', title: 'Normal Chat' },
+  }));
+  assert.equal(normalSessRes.status, 201);
+  const normalSessionId = normalSessRes.jsonBody.session.sessionId;
+  const nonRelayTurnRes = await handleSubmitTurn(makeReq({
+    headers,
+    params: { sessionId: normalSessionId },
+    body: {
+      prompt: 'Should reject inline image',
+      attachments: [{ inline: true, filename: 'shot.png', mime: 'image/png', dataBase64: tinyPngBase64 }],
+    },
+  }));
+  assert.equal(nonRelayTurnRes.status, 400);
+  assert.equal(nonRelayTurnRes.jsonBody.code, 'INLINE_ATTACHMENTS_RELAY_ONLY');
+  assert.equal((await store.listMessages(normalSessionId)).length, 0);
+
+  const nonRelayQueueRes = await handleSessionQueue(makeReq({
+    method: 'POST',
+    headers,
+    params: { sessionId: normalSessionId },
+    body: {
+      clientItemId: 'q-inline-reject-1',
+      prompt: 'Should reject queued inline image',
+      attachments: [{ inline: true, filename: 'shot.png', mime: 'image/png', dataBase64: tinyPngBase64 }],
+    },
+  }));
+  assert.equal(nonRelayQueueRes.status, 400);
+  assert.equal(nonRelayQueueRes.jsonBody.code, 'INLINE_ATTACHMENTS_RELAY_ONLY');
+  const normalSessionAfter = await store.getSession(normalSessionId);
+  assert.equal((normalSessionAfter.queuedTurns || []).length, 0);
+});
+
+

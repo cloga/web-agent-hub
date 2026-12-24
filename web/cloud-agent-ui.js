@@ -6,6 +6,9 @@
   const DEFAULT_ATTACH_TITLE = '上传图片、文档、代码/日志或 ZIP（支持拖拽或粘贴，最大 100 MB）';
   const DEFAULT_ATTACH_ARIA = '上传图片或文件';
   const RELAY_ATTACH_TITLE = 'Relay-only: cloud upload disabled';
+  const RELAY_IMAGE_ATTACH_TITLE = 'Pure Relay 模式：仅支持纯中继图片（不写入云端存储，自动压缩，支持拖拽或粘贴）';
+  const RELAY_IMAGE_ATTACH_ARIA = '添加纯中继图片';
+  const RELAY_IMAGE_ACCEPT = 'image/png,image/jpeg,image/webp,image/gif';
   const RELAY_BADGE_TITLE = 'Pure Relay Mode — messages stay on your host and are not stored in cloud storage';
 
   function trimString(value, maxLen = 0) {
@@ -80,6 +83,7 @@
       hideFolderPicker: !isLocalWorkspace || relayOnly,
       allowLocalFolderPicker: isLocalWorkspace && !relayOnly,
       allowCloudUpload: !relayOnly && (typeof caps.supportsAttachments === 'boolean' ? caps.supportsAttachments : true),
+      allowRelayInlineImages: relayOnly && (typeof caps.supportsAttachments === 'boolean' ? caps.supportsAttachments : true),
       allowQueue: typeof caps.allowQueue === 'boolean' ? caps.allowQueue : true,
       allowShare: !relayOnly,
     };
@@ -447,6 +451,13 @@
 
   function mergeRichFields(base, incoming) {
     const merged = { ...base, ...incoming, relayOnly: true };
+    if (Array.isArray(base.attachments) && base.attachments.length > 0) {
+      merged.attachments = !Array.isArray(incoming.attachments) || incoming.attachments.length === 0
+        ? base.attachments
+        : (globalScope.RelayInlineImages?.mergeInlineAttachmentPreviews
+          ? globalScope.RelayInlineImages.mergeInlineAttachmentPreviews(base.attachments, incoming.attachments)
+          : incoming.attachments.map((att, idx) => (att?.inline && !att.dataBase64 && base.attachments[idx]?.dataBase64 ? { ...att, dataBase64: base.attachments[idx].dataBase64 } : att)));
+    }
     if (!incoming.citations?.length && base.citations?.length) merged.citations = base.citations;
     if (!incoming.externalArtifacts?.length && base.externalArtifacts?.length) merged.externalArtifacts = base.externalArtifacts;
     if (!incoming.toolEvents?.length && base.toolEvents?.length) merged.toolEvents = base.toolEvents;
@@ -638,12 +649,23 @@
           : RELAY_BADGE_TITLE;
       }
     }
+    const relayImageMode = effectiveRelay && caps.supportsAttachments !== false;
     if (els.attachBtn) {
-      const blocked = !caps.allowCloudUpload || effectiveRelay;
+      const blocked = !caps.allowCloudUpload && !relayImageMode;
       els.attachBtn.disabled = blocked;
       els.attachBtn.classList.toggle('is-capability-disabled', blocked);
-      els.attachBtn.title = blocked ? RELAY_ATTACH_TITLE : DEFAULT_ATTACH_TITLE;
-      els.attachBtn.setAttribute('aria-label', blocked ? RELAY_ATTACH_TITLE : DEFAULT_ATTACH_ARIA);
+      els.attachBtn.title = blocked ? RELAY_ATTACH_TITLE : (relayImageMode ? RELAY_IMAGE_ATTACH_TITLE : DEFAULT_ATTACH_TITLE);
+      els.attachBtn.setAttribute('aria-label', blocked ? RELAY_ATTACH_TITLE : (relayImageMode ? RELAY_IMAGE_ATTACH_ARIA : DEFAULT_ATTACH_ARIA));
+    }
+    if (els.fileInput) {
+      if (els.fileInput.dataset && els.fileInput.dataset.defaultAccept === undefined) {
+        els.fileInput.dataset.defaultAccept = els.fileInput.getAttribute('accept') || '';
+      }
+      if (relayImageMode) {
+        els.fileInput.setAttribute('accept', RELAY_IMAGE_ACCEPT);
+      } else if (els.fileInput.dataset && els.fileInput.dataset.defaultAccept !== undefined) {
+        els.fileInput.setAttribute('accept', els.fileInput.dataset.defaultAccept);
+      }
     }
     if (els.folderBtn) {
       els.folderBtn.classList.toggle('hidden', Boolean(caps.hideFolderPicker || effectiveRelay));
@@ -763,7 +785,7 @@
   }
 
   const exported = {
-    ADAPTER_SLUG_RE, RELAY_ATTACH_TITLE, RELAY_BADGE_TITLE, sanitizeSafeHttpUrl,
+    ADAPTER_SLUG_RE, RELAY_ATTACH_TITLE, RELAY_IMAGE_ATTACH_TITLE, RELAY_IMAGE_ATTACH_ARIA, RELAY_IMAGE_ACCEPT, RELAY_BADGE_TITLE, sanitizeSafeHttpUrl,
     resolveHostCapabilities, formatAdapterLabel, createAdapterIconSvg,
     normalizeHostModels, filterModelsForSubMode, partitionHostModels, populateSubModeSelect, populateModelSelect,
     renderCitationsList, renderExternalArtifacts, appendMessageRichMetadata,
@@ -772,7 +794,5 @@
   };
 
   globalScope.CloudAgentUi = exported;
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = exported;
-  }
+  if (typeof module !== 'undefined' && module.exports) module.exports = exported;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

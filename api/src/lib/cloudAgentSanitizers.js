@@ -40,6 +40,127 @@ const RELAY_ONLY_NO_CLOUD_QUEUE_ERROR = Object.freeze({
   }),
 });
 
+const RELAY_INLINE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const MAX_RELAY_INLINE_ATTACHMENTS = 4;
+const MAX_RELAY_INLINE_IMAGE_BASE64_CHARS = 680_000;
+const MAX_RELAY_INLINE_TOTAL_BASE64_CHARS = 700_000;
+const RELAY_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function sanitizeRelayInlineAttachments(rawAttachments) {
+  if (rawAttachments === undefined || rawAttachments === null) return { attachments: [] };
+  if (!Array.isArray(rawAttachments)) {
+    return {
+      error: {
+        status: 400,
+        jsonBody: {
+          error: 'Attachments must be an array.',
+          code: 'RELAY_INLINE_ATTACHMENT_INVALID',
+        },
+      },
+    };
+  }
+  if (rawAttachments.length === 0) return { attachments: [] };
+  if (rawAttachments.length > MAX_RELAY_INLINE_ATTACHMENTS) {
+    return {
+      error: {
+        status: 400,
+        jsonBody: {
+          error: `Relay-only mode supports at most ${MAX_RELAY_INLINE_ATTACHMENTS} inline images per turn.`,
+          code: 'RELAY_INLINE_ATTACHMENT_LIMIT',
+        },
+      },
+    };
+  }
+
+  const sanitized = [];
+  let totalBase64Chars = 0;
+  for (const item of rawAttachments) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)
+      || item.inline !== true
+      || item.url
+      || item.blobKey
+      || item.attachmentId) {
+      return {
+        error: {
+          status: 400,
+          jsonBody: {
+            error: 'Cloud file attachments are disabled in relay-only mode. Use inline images or external URLs instead.',
+            code: 'RELAY_ONLY_NO_CLOUD_ATTACHMENTS',
+          },
+        },
+      };
+    }
+    const mime = typeof item.mime === 'string' ? item.mime.trim().toLowerCase() : '';
+    if (!RELAY_INLINE_IMAGE_MIMES.has(mime)) {
+      return {
+        error: {
+          status: 400,
+          jsonBody: {
+            error: 'Relay-only mode only supports inline image attachments (PNG, JPEG, WebP, GIF).',
+            code: 'RELAY_ONLY_IMAGE_ONLY',
+          },
+        },
+      };
+    }
+    const dataBase64 = typeof item.dataBase64 === 'string' ? item.dataBase64.replace(/\s+/g, '') : '';
+    if (!dataBase64 || dataBase64.length % 4 !== 0 || !RELAY_BASE64_RE.test(dataBase64)) {
+      return {
+        error: {
+          status: 400,
+          jsonBody: {
+            error: 'Invalid inline image attachment payload.',
+            code: 'RELAY_INLINE_ATTACHMENT_INVALID',
+          },
+        },
+      };
+    }
+    if (dataBase64.length > MAX_RELAY_INLINE_IMAGE_BASE64_CHARS
+      || totalBase64Chars + dataBase64.length > MAX_RELAY_INLINE_TOTAL_BASE64_CHARS) {
+      return {
+        error: {
+          status: 400,
+          jsonBody: {
+            error: 'Inline relay images exceed the realtime relay size limit.',
+            code: 'RELAY_INLINE_ATTACHMENT_TOO_LARGE',
+          },
+        },
+      };
+    }
+    const size = Buffer.byteLength(dataBase64, 'base64');
+    if (size <= 0) {
+      return {
+        error: {
+          status: 400,
+          jsonBody: {
+            error: 'Inline image attachment is empty.',
+            code: 'RELAY_INLINE_ATTACHMENT_INVALID',
+          },
+        },
+      };
+    }
+    totalBase64Chars += dataBase64.length;
+    const filename = cleanSingleLineText(item.filename || 'image', 120) || 'image';
+    sanitized.push({
+      inline: true,
+      filename,
+      mime,
+      size,
+      dataBase64,
+    });
+  }
+  return { attachments: sanitized };
+}
+
+function stripRelayInlineAttachmentData(attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return [];
+  return attachments.map((att) => ({
+    inline: true,
+    filename: att.filename || 'image',
+    mime: att.mime || 'image/png',
+    size: Number(att.size || 0),
+  }));
+}
+
 function cleanSingleLineText(raw, maxLen) {
   if (typeof raw !== 'string') return '';
   return raw.replace(CONTROL_CHARS_RE, ' ').trim().slice(0, maxLen);
@@ -426,6 +547,12 @@ async function applySessionPatchWithRelayGuard(store, sessionId, patch, requireE
 module.exports = {
   RELAY_ONLY_NO_CLOUD_STORAGE_ERROR,
   RELAY_ONLY_NO_CLOUD_QUEUE_ERROR,
+  RELAY_INLINE_IMAGE_MIMES,
+  MAX_RELAY_INLINE_ATTACHMENTS,
+  MAX_RELAY_INLINE_IMAGE_BASE64_CHARS,
+  MAX_RELAY_INLINE_TOTAL_BASE64_CHARS,
+  sanitizeRelayInlineAttachments,
+  stripRelayInlineAttachmentData,
   sanitizeHttpUrl,
   sanitizeAdapterType,
   resolveAdapterTypeInput,

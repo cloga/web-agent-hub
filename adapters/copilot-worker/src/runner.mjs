@@ -1669,7 +1669,9 @@ export function createCopilotRunner({
           promptBlocks.push({
             type: 'image',
             mimeType: att.mime,
-            data: Buffer.isBuffer(att.data) ? att.data.toString('base64') : String(att.data),
+            data: Buffer.isBuffer(att.data)
+              ? att.data.toString('base64')
+              : (att.data instanceof Uint8Array ? Buffer.from(att.data).toString('base64') : String(att.data)),
           });
         }
       }

@@ -13,6 +13,7 @@ const {
 const { sendToUser } = require('./webPubSub');
 const { canMemberDispatchHost } = require('./auth');
 const { resolveSessionModelPreference } = require('./chatPreferences');
+const { sanitizeRelayInlineAttachments } = require('./cloudAgentSanitizers');
 const { sanitizeExternalSessionId, sanitizeTurnOptions } = require('./storeShared');
 
 function sanitizeRelayReplyTo(raw) {
@@ -119,22 +120,20 @@ async function handleRelayOnlyQueueCommand({
   let generatedItemId = itemId;
 
   if (method === 'POST') {
-    if (Array.isArray(payload.attachments) && payload.attachments.length > 0) {
+    const validatedAttachments = sanitizeRelayInlineAttachments(payload.attachments);
+    if (validatedAttachments.error) {
       return {
-        status: 400,
+        ...validatedAttachments.error,
         headers: { 'Cache-Control': 'no-store' },
-        jsonBody: {
-          error: 'Cloud file attachments are disabled in relay-only mode. Use external URLs instead.',
-          code: 'RELAY_ONLY_NO_CLOUD_ATTACHMENTS',
-        },
       };
     }
+    const inlineAttachments = validatedAttachments.attachments;
     const prompt = String(payload.prompt || '').trim();
-    if (!prompt) {
+    if (!prompt && inlineAttachments.length === 0) {
       return {
         status: 400,
         headers: { 'Cache-Control': 'no-store' },
-        jsonBody: { error: 'Prompt is required.' },
+        jsonBody: { error: 'Prompt or image attachment is required.' },
       };
     }
     const clientItemId = typeof payload.clientItemId === 'string' ? payload.clientItemId.trim().slice(0, 128) : '';
@@ -156,6 +155,7 @@ async function handleRelayOnlyQueueCommand({
       turnId,
       ...(clientItemId ? { clientItemId } : {}),
       prompt,
+      ...(inlineAttachments.length > 0 ? { attachments: inlineAttachments } : {}),
       ...(model ? { model } : {}),
       ...turnOptions,
       ...(reasoningEffort ? { reasoningEffort } : {}),
