@@ -86,11 +86,12 @@
         throw err;
       }
     }
+    const getRevision = (sessionId) => revisions.get(sessionId) ?? -1;
     async function recover(sessionId, action, { turnId = '' } = {}) {
       const payload = { action, ...(turnId ? { turnId } : {}) };
       return request(sessionId, 'POST', '', payload, 'recover');
     }
-    return { accept, request, append, pendingAppendId, recover, lockToken };
+    return { accept, getRevision, request, append, pendingAppendId, recover, lockToken };
   }
 
   function formatQueuePausedReason(queuePaused) {

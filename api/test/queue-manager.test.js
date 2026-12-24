@@ -1021,3 +1021,183 @@ test('real connectRealtime re-syncs session via loadMessages when joinGroup ACK 
   assert.equal(loadCalls[0].opts?.isPoll, true);
 });
 
+test('real applyRelayOptimisticEnqueue renders HTTP 202 relay queue items, avoids ghost duplicates, and triggers fallback GET', async () => {
+  const timers = new Map();
+  let nextTimerId = 1;
+  let rendered = 0;
+  const requests = [];
+  const state = { activeSessionId: 's_relay', queuedTurns: [], sessions: [] };
+  const serverQueue = QueueManager.createServerQueue({
+    api: async (path, opts) => {
+      requests.push({ path, method: opts.method });
+      return { sessionId: 's_relay', queuedTurns: [], queueVersion: -1, relayOnly: true };
+    },
+    onSnapshot(snap) {
+      context.clearRelayQueueResync(snap.sessionId);
+      state.queuedTurns = state.queuedTurns
+        .filter((item) => item.sessionId !== snap.sessionId)
+        .concat(snap.queuedTurns.map((item) => ({ ...item, sessionId: snap.sessionId })));
+      rendered += 1;
+    },
+  });
+  const context = actualFunctions(['clearRelayQueueResync', 'scheduleRelayQueueResync', 'applyRelayOptimisticEnqueue'], {
+    state,
+    serverQueue,
+    relayQueueResyncTimers: new Map(),
+    renderQueueBanner() { rendered += 1; },
+    setTimeout(fn, ms) { const id = nextTimerId++; timers.set(id, { fn, ms }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+  });
+
+  // 1. HTTP 202 before host WebPubSub snapshot -> optimistic item renders immediately and schedules fallback GET
+  const inserted = context.applyRelayOptimisticEnqueue(
+    's_relay',
+    { queued: true, relayOnly: true, itemId: 'q_opt_1' },
+    { beforeRevision: serverQueue.getRevision('s_relay'), prompt: 'Follow-up question', attachments: [{ filename: 'shot.png' }] },
+  );
+  assert.equal(inserted, true);
+  assert.equal(state.queuedTurns.length, 1);
+  assert.equal(state.queuedTurns[0].id, 'q_opt_1');
+  assert.equal(state.queuedTurns[0].prompt, 'Follow-up question');
+  assert.equal(state.queuedTurns[0].attachmentCount, 1);
+  assert.equal(state.queuedTurns[0]._relayOptimistic, true);
+  assert.equal(rendered, 1);
+  assert.equal(timers.size, 1);
+
+  // 2. If host snapshot still hasn't arrived when fallback timer fires -> triggers GET /queue
+  const fallbackTimer = [...timers.values()][0];
+  fallbackTimer.fn();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, '/api/sessions/s_relay/queue');
+  assert.equal(requests[0].method, 'GET');
+
+  // 3. Authoritative host snapshot replaces optimistic item cleanly
+  serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_opt_1', prompt: 'Follow-up question' }],
+    queueVersion: 1798104200000,
+    relayOnly: true,
+  }, 's_relay');
+  assert.equal(state.queuedTurns.length, 1);
+  assert.equal(state.queuedTurns[0]._relayOptimistic, undefined);
+
+  // 4. If host already drained and bumped revision BEFORE HTTP 202 returned -> skip optimistic insertion (no ghost item)
+  const beforeRev = serverQueue.getRevision('s_relay');
+  serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [],
+    queueVersion: beforeRev + 10,
+    relayOnly: true,
+  }, 's_relay');
+  const ghostInserted = context.applyRelayOptimisticEnqueue(
+    's_relay',
+    { queued: true, relayOnly: true, itemId: 'q_already_drained' },
+    { beforeRevision: beforeRev, prompt: 'Already drained' },
+  );
+  assert.equal(ghostInserted, false);
+  assert.equal(state.queuedTurns.length, 0);
+});
+
+test('real saveAttachmentDraft and restoreAttachmentDraft isolate pending attachments per session and drop inline relay images', () => {
+  const state = { activeSessionId: 's_a', pendingAttachments: [] };
+  let renders = 0;
+  const context = actualFunctions(['attachmentDraftKey', 'saveAttachmentDraft', 'restoreAttachmentDraft'], {
+    state,
+    sessionDraftAttachments: new Map(),
+    renderPendingAttachments() { renders += 1; },
+  });
+
+  // Session A has an ordinary uploaded image + a Pure Relay inline image
+  state.pendingAttachments = [
+    { attachmentId: 'att-a', filename: 'a.png', url: '/api/attachments/a' },
+    { inline: true, filename: 'inline.png', dataBase64: 'AAAA' },
+  ];
+  // Switch A -> B: B must not inherit A's attachments
+  context.saveAttachmentDraft('s_a', state.pendingAttachments);
+  state.activeSessionId = 's_b';
+  context.restoreAttachmentDraft('s_b');
+  assert.equal(state.pendingAttachments.length, 0);
+
+  // Attach image in B, then switch B -> A: A restores only its non-inline draft; inline image was dropped
+  state.pendingAttachments = [{ attachmentId: 'att-b', filename: 'b.png', url: '/api/attachments/b' }];
+  context.saveAttachmentDraft('s_b', state.pendingAttachments);
+  state.activeSessionId = 's_a';
+  context.restoreAttachmentDraft('s_a');
+  assert.deepEqual([...state.pendingAttachments.map((a) => a.attachmentId)], ['att-a']);
+  assert.equal(state.pendingAttachments.some((a) => a.inline), false);
+
+  // Switch back A -> B: B restores only its own draft
+  context.saveAttachmentDraft('s_a', state.pendingAttachments);
+  state.activeSessionId = 's_b';
+  context.restoreAttachmentDraft('s_b');
+  assert.deepEqual([...state.pendingAttachments.map((a) => a.attachmentId)], ['att-b']);
+  assert.equal(renders, 3);
+});
+
+test('real loadMessages skips cloud queuedTurns overwrite for Pure Relay sessions', async () => {
+  const accepted = [];
+  const state = {
+    activeSessionId: 's_relay_poll',
+    loadMessagesSeq: 0,
+    messages: [],
+    messagePaging: { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false },
+    sessions: [{ sessionId: 's_relay_poll', title: 'Relay', hostId: 'h_relay', kind: 'single', relayOnly: true }],
+    sessionStreams: new Map(),
+    syncingSessionState: false,
+    loadingSession: false,
+    streamingTurnId: null,
+    pendingReplyPollUntil: 0,
+    wsConnected: true,
+    wsReconnectTimer: null,
+    wsQuotaDegraded: false,
+    member: { role: 'member' },
+    selectedHostId: 'h_relay',
+    selectedModel: '',
+  };
+  const context = actualFunctions(['loadMessages', 'isProjectLead'], {
+    state,
+    els: { chatTitle: { textContent: '' } },
+    branding: { renderActiveRole() {} },
+    async refreshQueue() {},
+    computeMessagesRenderSignature: (msgs) => JSON.stringify(msgs.map((m) => m.messageId)),
+    api: async () => ({
+      messages: [],
+      session: { sessionId: 's_relay_poll', title: 'Relay', hostId: 'h_relay', kind: 'single', relayOnly: true, queuedTurns: [], queueVersion: 0 },
+      queueSnapshot: { sessionId: 's_relay_poll', queuedTurns: [], queueVersion: 0 },
+    }),
+    serverQueue: { accept(snap) { accepted.push(snap); } },
+    mergeMessages: (_prev, incoming) => incoming,
+    mergeVisibleMessages: (incoming) => incoming,
+    mergePagedMessages: (_existing, incoming) => incoming,
+    forgetProvisionalFinals() {},
+    boundMessageWindow() {},
+    isRoomSession: () => false,
+    rememberSuperMasterTransition() {},
+    getGithubAuth: () => ({ restoreSession() {} }),
+    markSessionRead() {},
+    renderBackToSourceButton() {},
+    syncPeerControls() {},
+    renderSessions() {},
+    renderRoomBatchBanner() {},
+    renderHosts() {},
+    renderCopilotQuota() {},
+    syncComposerActionButtons() {},
+    setSessionLoading() {},
+    startFallbackPolling() {},
+    pruneCompletedRoomStreams: () => false,
+    refreshLegacyQueueQuotes() {},
+    renderStreamingControls() {},
+    ensureActiveTurnReconcile() {},
+    upsertSessionStream() {},
+    clearSessionStream() {},
+    isRoomSessionBusyOnServer: () => false,
+    isTurnTerminalMessage: () => false,
+    setSessionSyncing() {},
+    renderMessages() {},
+  });
+
+  await context.loadMessages('s_relay_poll', { isPoll: true });
+  assert.equal(accepted.length, 0, 'cloud empty queuedTurns must not clobber Pure Relay queue state');
+});
+
+

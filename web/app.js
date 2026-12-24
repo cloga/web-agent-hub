@@ -915,6 +915,7 @@
     }
     if (state.activeSessionId && !state.sessions.some((session) => session.sessionId === state.activeSessionId)) {
       saveDraft(state.activeSessionId, els.promptInput.value);
+      saveAttachmentDraft(state.activeSessionId, state.pendingAttachments);
       state.activeSessionId = null;
       state.messages = [];
       state.pendingReplyTo = null;
@@ -3592,9 +3593,12 @@
       state.sessions = state.sessions.filter((s) => s.sessionId !== sessionId);
       hubFavorites.onSessionDeleted(sessionId);
       state.queuedTurns = state.queuedTurns.filter((q) => q.sessionId !== sessionId);
+      clearRelayQueueResync(sessionId);
       saveDraft(sessionId, '');
+      saveAttachmentDraft(sessionId, []);
       if (state.activeSessionId === sessionId) {
         state.activeSessionId = null;
+        restoreAttachmentDraft(null);
         renderCopilotQuota();
         state.messages = [];
         state.streamingTurnId = null;
@@ -10415,6 +10419,7 @@
         rm.textContent = '×';
         rm.addEventListener('click', () => {
           state.pendingAttachments.splice(idx, 1);
+          if (typeof saveAttachmentDraft === 'function') saveAttachmentDraft(state.activeSessionId, state.pendingAttachments);
           renderPendingAttachments();
         });
         chip.appendChild(rm);
@@ -10729,8 +10734,72 @@
   let queueEditAcquiring = false;
   const queueDrafts = new Map();
   const serverQueue = QueueManager.createServerQueue({ api, onSnapshot: applyQueueSnapshot });
+  const relayQueueResyncTimers = new Map();
+
+  function clearRelayQueueResync(sessionId) {
+    const timer = relayQueueResyncTimers.get(sessionId);
+    if (timer) {
+      clearTimeout(timer);
+      relayQueueResyncTimers.delete(sessionId);
+    }
+  }
+
+  function scheduleRelayQueueResync(sessionId, expectedRevision, delayMs = 2500) {
+    if (!sessionId) return;
+    clearRelayQueueResync(sessionId);
+    const timer = setTimeout(() => {
+      relayQueueResyncTimers.delete(sessionId);
+      const currentRev = typeof serverQueue.getRevision === 'function' ? serverQueue.getRevision(sessionId) : -1;
+      const stillOptimistic = state.queuedTurns.some((item) => item.sessionId === sessionId && item._relayOptimistic);
+      if (stillOptimistic && currentRev === expectedRevision) {
+        serverQueue.request(sessionId, 'GET').catch(() => {});
+      }
+    }, delayMs);
+    relayQueueResyncTimers.set(sessionId, timer);
+  }
+
+  function applyRelayOptimisticEnqueue(sessionId, data, {
+    beforeRevision = -1,
+    prompt = '',
+    attachments = [],
+    subMode = '',
+    model = null,
+    executionMode = 'autopilot',
+    replyTo = null,
+  } = {}) {
+    if (!sessionId || !data?.relayOnly || !data?.queued) return false;
+    const afterRevision = typeof serverQueue.getRevision === 'function' ? serverQueue.getRevision(sessionId) : -1;
+    if (afterRevision > beforeRevision) return false;
+    const itemId = String(data.itemId || '').trim();
+    if (itemId && state.queuedTurns.some((item) => item.sessionId === sessionId && item.id === itemId)) {
+      return false;
+    }
+    const attachmentNames = Array.isArray(attachments)
+      ? attachments.map((att) => att?.relativePath || att?.filename).filter(Boolean).slice(0, 5)
+      : [];
+    const optimisticItem = {
+      id: itemId || `relay_pending_${Date.now()}`,
+      sessionId,
+      prompt: String(prompt || '').trim(),
+      createdAt: new Date().toISOString(),
+      ...(Array.isArray(attachments) && attachments.length > 0 ? {
+        attachmentCount: attachments.length,
+        attachmentNames,
+      } : {}),
+      ...(subMode ? { subMode } : {}),
+      ...(model ? { model } : {}),
+      executionMode,
+      ...(replyTo ? { replyTo } : {}),
+      _relayOptimistic: true,
+    };
+    state.queuedTurns = state.queuedTurns.concat(optimisticItem);
+    if (state.activeSessionId === sessionId) renderQueueBanner();
+    scheduleRelayQueueResync(sessionId, afterRevision);
+    return true;
+  }
 
   function applyQueueSnapshot(snapshot) {
+    if (typeof clearRelayQueueResync === 'function') clearRelayQueueResync(snapshot.sessionId);
     const runner = snapshot.activeRunner;
     if (Number.isSafeInteger(runner?.runnerEpoch)) {
       const index = state.sessions.findIndex((item) => item?.sessionId === snapshot.sessionId && item.isSuperMaster);
@@ -12007,6 +12076,26 @@
   function draftStorageKey(sessionId) {
     const mid = (state.member && state.member.memberId) || 'guest';
     return `web_agent_hub_draft:${mid}:${sessionId || 'new'}`;
+  }
+
+  const sessionDraftAttachments = new Map();
+
+  function attachmentDraftKey(sessionId) {
+    return sessionId || '__new__';
+  }
+
+  function saveAttachmentDraft(sessionId, list) {
+    const key = attachmentDraftKey(sessionId);
+    const retained = Array.isArray(list) ? list.filter((att) => att && !att.inline) : [];
+    if (retained.length > 0) sessionDraftAttachments.set(key, retained);
+    else sessionDraftAttachments.delete(key);
+  }
+
+  function restoreAttachmentDraft(sessionId) {
+    const key = attachmentDraftKey(sessionId);
+    const saved = sessionDraftAttachments.get(key);
+    state.pendingAttachments = Array.isArray(saved) ? saved.slice() : [];
+    renderPendingAttachments();
   }
 
   function readDraft(sessionId) {
@@ -13698,10 +13787,8 @@
       state.loadMessagesSeq += 1;
       hideMentionPopover();
       clearPendingReplyTo();
-      if (state.pendingAttachments.some((a) => a && a.inline)) {
-        state.pendingAttachments = [];
-        renderPendingAttachments();
-      }
+      saveAttachmentDraft(prevSessionId, state.pendingAttachments);
+      restoreAttachmentDraft(sessionId);
       state.messages = relayStore.hasMessages(sessionId) ? relayStore.getMessages(sessionId) : getProvisionalFinals(sessionId);
       state.messagePaging = { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false };
       state.deferredRenderMessages = false;
@@ -14125,15 +14212,18 @@
       && await followAutomaticCoordinatorPhase({ automatic: true, previousSessionId: sessionId, sessionId: data.session.nextSessionId })) {
       return;
     }
-    if (data.queueSnapshot) serverQueue.accept(data.queueSnapshot, sessionId);
-    if (data.session?.queuedTurns) serverQueue.accept({
-      sessionId, queuedTurns: data.session.queuedTurns, editLock: data.session.queueEditLock,
-      queueVersion: data.session.queueVersion, queueCollapsed: data.session.queueCollapsed,
-      queueError: data.session.queueError, queuePaused: data.session.queuePaused || null,
-      recoveredTurnIds: data.session.recoveredTurnIds || data.session.queueRecoveredTurns || [],
-      recoveryResolutions: data.session.recoveryResolutions || data.session.queueRecoveryResolutions,
-      recoveryHandoff: data.session.recoveryHandoff,
-    }, sessionId);
+    const isRelayMessagesSession = Boolean(preRelaySession || data.session?.relayOnly);
+    if (!isRelayMessagesSession) {
+      if (data.queueSnapshot) serverQueue.accept(data.queueSnapshot, sessionId);
+      if (data.session?.queuedTurns) serverQueue.accept({
+        sessionId, queuedTurns: data.session.queuedTurns, editLock: data.session.queueEditLock,
+        queueVersion: data.session.queueVersion, queueCollapsed: data.session.queueCollapsed,
+        queueError: data.session.queueError, queuePaused: data.session.queuePaused || null,
+        recoveredTurnIds: data.session.recoveredTurnIds || data.session.queueRecoveredTurns || [],
+        recoveryResolutions: data.session.recoveryResolutions || data.session.queueRecoveryResolutions,
+        recoveryHandoff: data.session.recoveryHandoff,
+      }, sessionId);
+    }
     if (
       requestSeq !== state.loadMessagesSeq
       || (state.activeSessionId && state.activeSessionId !== sessionId)
@@ -14580,11 +14670,13 @@
     const usedLowerSet = new Set(state.pendingAttachments.map((att) => (
       String(att.relativePath || att.filename).replace(/\\/g, '/').toLowerCase()
     )));
+    const uploadSessionId = state.activeSessionId || null;
+    const targetList = state.pendingAttachments;
     // Reserve the entire batch before awaiting uploads, including concurrent paste events.
     const staged = batch.map((originalFile) => {
       const { file, relativePath } = allocateUniqueAttachmentFile(originalFile, usedLowerSet);
       const placeholder = { filename: file.name, relativePath, uploading: true };
-      state.pendingAttachments.push(placeholder);
+      targetList.push(placeholder);
       return { file, relativePath, placeholder };
     });
     renderPendingAttachments();
@@ -14592,16 +14684,19 @@
     for (const { file, relativePath, placeholder } of staged) {
       try {
         const prepared = relayImageMode
-          ? await relayImages.prepareNextRelayAttachment(file, state.pendingAttachments)
+          ? await relayImages.prepareNextRelayAttachment(file, targetList)
           : await uploadFile(file, relativePath);
-        const idx = state.pendingAttachments.indexOf(placeholder);
-        if (idx >= 0) state.pendingAttachments[idx] = prepared;
+        const idx = targetList.indexOf(placeholder);
+        if (idx >= 0) targetList[idx] = prepared;
       } catch (err) {
-        const idx = state.pendingAttachments.indexOf(placeholder);
-        if (idx >= 0) state.pendingAttachments.splice(idx, 1);
+        const idx = targetList.indexOf(placeholder);
+        if (idx >= 0) targetList.splice(idx, 1);
         errors.push(`${relativePath || file.name}: ${err.message}`);
       }
-      renderPendingAttachments();
+      if (typeof saveAttachmentDraft === 'function') saveAttachmentDraft(uploadSessionId, targetList);
+      if ((state.activeSessionId || null) === uploadSessionId && state.pendingAttachments === targetList) {
+        renderPendingAttachments();
+      }
     }
 
     if (skippedCount > 0) {
@@ -15165,6 +15260,9 @@
     state.authMethod = null;
     state.sessions = [];
     composerReasoningOverrides.clear();
+    sessionDraftAttachments.clear();
+    state.pendingAttachments = [];
+    renderPendingAttachments();
     state.activeSessionId = null;
     closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
     renderCopilotQuota();
@@ -16062,6 +16160,7 @@
     const replyTo = state.pendingReplyTo ? { ...state.pendingReplyTo } : null;
     state.pendingAttachments = [];
     state.pendingReplyTo = null;
+    if (typeof saveAttachmentDraft === 'function') saveAttachmentDraft(state.activeSessionId, []);
     els.promptInput.value = '';
     autoResizePrompt();
     renderPendingAttachments();
@@ -16099,19 +16198,33 @@
     queueingComposerDraft = true;
     try {
       const queueExecMode = state.executionMode || state.defaultExecutionMode || 'autopilot';
+      const queueModel = composerModelOverride(activeSession) || null;
+      const queueReplyTo = replyTo ? {
+        messageId: replyTo.messageId, role: replyTo.role, senderName: replyTo.senderName, excerpt: replyTo.snippet,
+      } : null;
+      const beforeRevision = typeof serverQueue.getRevision === 'function' ? serverQueue.getRevision(sessionId) : -1;
       const data = await serverQueue.append(sessionId, {
         prompt: raw.trim(), attachments,
-        replyTo: replyTo ? {
-          messageId: replyTo.messageId, role: replyTo.role, senderName: replyTo.senderName, excerpt: replyTo.snippet,
-        } : null,
+        replyTo: queueReplyTo,
         pageContext: snapshotPageContext(),
         ...(state.selectedSubMode ? { subMode: state.selectedSubMode } : {}),
-        model: composerModelOverride(activeSession) || null,
+        model: queueModel,
         executionMode: queueExecMode,
         ...(typeof fleetSection !== 'undefined' ? fleetSection.payloadFor(activeSession, queueExecMode, raw.trim()) : {}),
         ...(allowLocalEditOnce ? { allowLocalEditOnce: true } : {}),
         ...(turnReasoningOverride?.effort ? { reasoningEffort: turnReasoningOverride.effort } : {}),
       });
+      if (data?.relayOnly && data?.queued && typeof applyRelayOptimisticEnqueue === 'function') {
+        applyRelayOptimisticEnqueue(sessionId, data, {
+          beforeRevision,
+          prompt: raw.trim(),
+          attachments,
+          subMode: state.selectedSubMode || '',
+          model: queueModel,
+          executionMode: queueExecMode,
+          replyTo: queueReplyTo,
+        });
+      }
       globalThis.hubTelemetry?.record('turn.queued', { sessionId, hostId: state.selectedHostId, model: state.selectedModel, queueLength: state.queuedTurns.length + 1 });
       if (turnReasoningOverride?.effort) clearComposerReasoningOverride(sessionId, turnReasoningOverride);
       if (state.activeSessionId === sessionId && els.promptInput.value === raw

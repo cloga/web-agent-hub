@@ -308,6 +308,7 @@ export const relayMethods = {
         ...(item.clientItemId ? { clientItemId: item.clientItemId } : {}),
       }, item.attachments)),
       queueVersion: state ? state.version : 0,
+      editLock: state?.editLock ? { ...state.editLock } : null,
       queueEditLock: state?.editLock ? { ...state.editLock } : null,
       queueCollapsed: Boolean(state?.collapsed),
       queuePaused: null,
@@ -319,7 +320,11 @@ export const relayMethods = {
     const sid = String(sessionId || '').trim();
     if (!sid) return null;
     const state = this._getRelayQueueState(sid, { create: true });
-    if (bumpVersion) state.version = Number(state.version || 0) + 1;
+    if (bumpVersion) {
+      state.version = Math.max(Number(state.version || 0) + 1, Date.now());
+    } else if (!state.version) {
+      state.version = Date.now();
+    }
     lruSet(this._relayQueues, sid, state, MAX_RELAY_SESSIONS);
     const snapshot = this._buildRelayQueueSnapshot(sid);
     this.publishToSession(sid, 'session.queue.updated', '', snapshot);
@@ -406,7 +411,7 @@ export const relayMethods = {
 
     if (op === 'GET') {
       const state = this._getRelayQueueState(sid, { create: true });
-      this.publishToSession(sid, 'session.queue.updated', '', this._buildRelayQueueSnapshot(sid));
+      this._publishRelayQueueSnapshot(sid, { bumpVersion: false });
       if (state.items.length > 0) this._drainRelayQueue(sid);
       return;
     }
@@ -597,7 +602,7 @@ export const relayMethods = {
     }
     const relayQueueState = this._getRelayQueueState(sessionId, { create: false });
     if (relayQueueState && (relayQueueState.items.length > 0 || relayQueueState.version > 0)) {
-      this.publishToSession(sessionId, 'session.queue.updated', '', this._buildRelayQueueSnapshot(sessionId));
+      this._publishRelayQueueSnapshot(sessionId, { bumpVersion: false });
     }
     return true;
   },
