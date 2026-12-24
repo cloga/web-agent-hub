@@ -43,6 +43,7 @@ import { buildHandoffToChiefTool } from './bridge/chief-handoff.mjs';
 import { buildReplyProvenanceTelemetry, DEFERRED_DRAINING_STEER_GRACE_MS, nativeContextReceiptFields, transportMethods } from './bridge/transport.mjs';
 import { workspaceMethods } from './bridge/workspace.mjs';
 import { relayMethods } from './bridge/relay.mjs';
+import { emitTurnTelemetryBeacon, enrichTurnTelemetry } from './bridge/telemetry.mjs';
 import { mcpBridgeMethods } from './bridge/mcp.mjs';
 import { buildPeerMessagePrompt, peerAndMasterMethods, resolveTurnQueueKey } from './bridge/peer-and-master.mjs';
 import { workflowBridgeMethods } from './workflow.mjs';
@@ -2937,31 +2938,35 @@ export class WebAgentHubBridge {
       const directToolOnly = !payload.isRoom && !isSuperMasterTurn && !interactiveWrap?.requested
         && !interactiveWrap?.handoffStatus && !String(runnerText || '').trim() && !outputAttachments.length && toolTrace.totalCount > 0;
       const completionText = directToolOnly ? '' : finalText;
-      const turnTelemetry = {
-        ttftMs: rawTel && Number.isFinite(rawTel.ttftMs) ? Math.max(0, Math.round(rawTel.ttftMs)) : fallbackTtftMs,
-        durationMs: rawTel && Number.isFinite(rawTel.durationMs) ? Math.max(0, Math.round(rawTel.durationMs)) : durationMs,
-        prepareMs,
-        ...(rawTel && Number.isFinite(rawTel.clientStartMs) ? { clientStartMs: Math.max(0, Math.round(rawTel.clientStartMs)) } : {}),
-        ...(rawTel && Number.isFinite(rawTel.sessionOpenMs) ? { sessionOpenMs: Math.max(0, Math.round(rawTel.sessionOpenMs)) } : {}),
-        ...(typeof rawTel?.clientReused === 'boolean' ? { clientReused: rawTel.clientReused } : {}),
-        ...(typeof rawTel?.sessionReused === 'boolean' ? { sessionReused: rawTel.sessionReused } : {}),
-        ...(toolTrace.traceIncomplete ? {} : { toolCalls: toolTrace.totalCount }),
-        toolFailures,
-        ...(executionTelemetry.toolBreakdown.length ? {
-          ...executionTelemetry,
-          actionableToolFailures: executionTelemetry.actionableToolFailures + toolFailures - tracedFailures,
-          toolBreakdownTruncated: executionTelemetry.toolBreakdownTruncated || toolTrace.traceIncomplete || toolFailures > tracedFailures,
-        } : {}),
-        ...buildReplyProvenanceTelemetry({ reasoningEffort, rawTel, result, isRoom: payload.isRoom, sameText: completionText === runnerText }),
-        effortFallback: Boolean(rawTel && rawTel.effortFallback),
-        ...(rawTel && rawTel.requestedAgentMode ? { requestedAgentMode: rawTel.requestedAgentMode } : {}),
-        ...(rawTel && rawTel.effectiveAgentMode ? { effectiveAgentMode: rawTel.effectiveAgentMode } : {}),
-        ...(rawTel && rawTel.agentModeFallback === true ? { agentModeFallback: true } : {}),
-        ...(rawTel?.copilotAccount?.trim?.() ? { copilotAccount: rawTel.copilotAccount.trim() } : {}),
-        ...(mergedDelegatedEffort ? { delegatedMaxEffort: mergedDelegatedEffort } : {}),
-        ...(runawayTelemetry() ? { runaway: runawayTelemetry() } : {}),
-        ...interactiveTelemetry(Math.max(0, runnerCompletedAt - startedAt)),
-      };
+      const turnTelemetry = enrichTurnTelemetry({
+        baseTelemetry: {
+          ttftMs: rawTel && Number.isFinite(rawTel.ttftMs) ? Math.max(0, Math.round(rawTel.ttftMs)) : fallbackTtftMs,
+          durationMs: rawTel && Number.isFinite(rawTel.durationMs) ? Math.max(0, Math.round(rawTel.durationMs)) : durationMs,
+          prepareMs,
+          ...(rawTel && Number.isFinite(rawTel.clientStartMs) ? { clientStartMs: Math.max(0, Math.round(rawTel.clientStartMs)) } : {}),
+          ...(rawTel && Number.isFinite(rawTel.sessionOpenMs) ? { sessionOpenMs: Math.max(0, Math.round(rawTel.sessionOpenMs)) } : {}),
+          ...(typeof rawTel?.clientReused === 'boolean' ? { clientReused: rawTel.clientReused } : {}),
+          ...(typeof rawTel?.sessionReused === 'boolean' ? { sessionReused: rawTel.sessionReused } : {}),
+          ...(toolTrace.traceIncomplete ? {} : { toolCalls: toolTrace.totalCount }),
+          toolFailures,
+          ...(executionTelemetry.toolBreakdown.length ? {
+            ...executionTelemetry,
+            actionableToolFailures: executionTelemetry.actionableToolFailures + toolFailures - tracedFailures,
+            toolBreakdownTruncated: executionTelemetry.toolBreakdownTruncated || toolTrace.traceIncomplete || toolFailures > tracedFailures,
+          } : {}),
+          ...buildReplyProvenanceTelemetry({ reasoningEffort, rawTel, result, isRoom: payload.isRoom, sameText: completionText === runnerText }),
+          effortFallback: Boolean(rawTel && rawTel.effortFallback),
+          ...(rawTel && rawTel.requestedAgentMode ? { requestedAgentMode: rawTel.requestedAgentMode } : {}),
+          ...(rawTel && rawTel.effectiveAgentMode ? { effectiveAgentMode: rawTel.effectiveAgentMode } : {}),
+          ...(rawTel && rawTel.agentModeFallback === true ? { agentModeFallback: true } : {}),
+          ...(rawTel?.copilotAccount?.trim?.() ? { copilotAccount: rawTel.copilotAccount.trim() } : {}),
+          ...(mergedDelegatedEffort ? { delegatedMaxEffort: mergedDelegatedEffort } : {}),
+          ...(runawayTelemetry() ? { runaway: runawayTelemetry() } : {}),
+          ...interactiveTelemetry(Math.max(0, runnerCompletedAt - startedAt)),
+        },
+        result, rawTel, adapterType: this.adapterType, adapterVersion: this.version,
+        finishReason: 'completed', runawaySnap: runawayGuard?.snapshot(),
+      });
       const confirmedReadMessageIds = Array.isArray(timelineHydration.confirmedReadMessageIds)
         ? timelineHydration.confirmedReadMessageIds
         : [];
@@ -2984,17 +2989,22 @@ export class WebAgentHubBridge {
       activeState.closing = true;
       interactiveWrap?.stop();
       batcher.dispose();
-      if (activeTurnEntry.reaped || activeState.interrupted) return;
+      if (activeTurnEntry.reaped || activeState.interrupted) {
+        if (isRelayOnly) void emitTurnTelemetryBeacon(this, { sessionId, turnId, storageMode: 'relay', modelRequested: payload.model, finishReason: 'stopped', durationMs: Math.max(0, Date.now() - startedAt), toolTrace: activeState.trace.summary() });
+        return;
+      }
       const runawayBreach = activeState.runawayBreach || err?.runawayBreach || null;
       const msg = runawayBreach?.label || (err && err.message ? err.message : '执行失败');
       const partialText = String((err && err.partialText) || fullText || (activeState && activeState.text) || '').trim();
       const effectiveExternalSessionId = String((err && err.externalSessionId) || dshSessionId || '').trim();
       const timedOut = runawayBreach ? false : Boolean(err && err.timedOut);
+      const finishReason = timedOut ? 'timed_out' : (abortController.signal.aborted && !runawayBreach ? 'stopped' : 'failed');
       const durationMs = Math.max(0, Date.now() - startedAt);
       const baseTurnTelemetry = interactiveTelemetry(durationMs);
       const runaway = runawayTelemetry();
-      const turnTelemetry = baseTurnTelemetry || runaway
-        ? { ...(baseTurnTelemetry || {}), ...(runaway ? { runaway } : {}) }
+      const hasFailBase = Boolean(baseTurnTelemetry || runaway || err?.telemetry);
+      const turnTelemetry = hasFailBase
+        ? enrichTurnTelemetry({ baseTelemetry: { ...(baseTurnTelemetry || {}), ...(runaway ? { runaway } : {}) }, result: err, rawTel: err?.telemetry, adapterType: this.adapterType, adapterVersion: this.version, finishReason, runawaySnap: runawayGuard?.snapshot() })
         : undefined;
       const telemetryToolCalls = err && err.telemetry && Number.isFinite(Number(err.telemetry.toolCalls))
         ? Number(err.telemetry.toolCalls)
@@ -3039,6 +3049,13 @@ export class WebAgentHubBridge {
           turnTelemetry,
           deliveryBinding,
           ...nativeContextReceiptFields(nativeContextEligible, { nativeCompaction: err?.nativeCompaction }),
+        });
+      } else {
+        void emitTurnTelemetryBeacon(this, {
+          sessionId, turnId, storageMode: isRelayOnly ? 'relay' : 'cloud', modelRequested: payload.model,
+          finishReason, errorKind: runawayBreach?.code || err?.code || failurePhase, durationMs,
+          turnTelemetry: turnTelemetry || enrichTurnTelemetry({ baseTelemetry: {}, result: err, rawTel: err?.telemetry, adapterType: this.adapterType, adapterVersion: this.version, finishReason, runawaySnap: runawayGuard?.snapshot() }),
+          toolTrace: activeState.trace.summary(),
         });
       }
     } finally {

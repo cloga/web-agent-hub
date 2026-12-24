@@ -40,6 +40,7 @@ export const INCLUDE_FILES = [
   'adapters/shared/bridge/relay.mjs',
   'adapters/shared/bridge/relayHistory.mjs',
   'adapters/shared/bridge/super-master.mjs',
+  'adapters/shared/bridge/telemetry.mjs',
   'adapters/shared/bridge/transport.mjs',
   'adapters/shared/bridge/wsLiveness.mjs',
   'adapters/shared/bridge/workspace.mjs',

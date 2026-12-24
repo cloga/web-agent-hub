@@ -49,11 +49,16 @@ export function readCopilotUsageEvent(event) {
   const keys = event?.type === 'session.usage_info' ? ['currentTokens', 'tokenLimit']
     : event?.type === 'assistant.usage' ? ['inputTokens', 'outputTokens'] : null;
   if (!keys) return null;
+  const data = event.data;
   const usage = {};
   for (const key of keys) {
-    const value = event.data?.[key];
+    const value = data?.[key];
     if (Number.isSafeInteger(value) && value >= 0 && value <= 1e9) usage[key] = value;
   }
+  const cached = data?.cachedInputTokens ?? data?.cacheReadTokens ?? data?.cache_read_input_tokens;
+  if (Number.isSafeInteger(cached) && cached >= 0 && cached <= 1e9) usage.cachedInputTokens = cached;
+  const reasoning = data?.reasoningTokens ?? data?.reasoning_tokens;
+  if (Number.isSafeInteger(reasoning) && reasoning >= 0 && reasoning <= 1e9) usage.reasoningTokens = reasoning;
   return Object.keys(usage).length ? usage : null;
 }
 

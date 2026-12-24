@@ -56,6 +56,7 @@ import {
 import { normalizeModelId } from './models.mjs';
 import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
 import { createCopilotQuotaCollector, readCopilotUsageEvent } from './copilotQuota.mjs';
+import { createTurnRuntimeMetrics } from '../../shared/bridge/telemetry.mjs';
 import { readCopilotAccountsSnapshot, resolveCopilotAccountContext } from './copilotAccounts.mjs';
 import { createAskClientPool } from './ask-client-pool.mjs';
 import {
@@ -225,19 +226,11 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
   let sessionOpenMs = null;
   let clientReused;
   let sessionReused;
-  const counts = {
-    toolCalls: 0,
-    toolSuccesses: 0,
-    toolFailures: 0,
-    permissionDenials: 0,
-    preToolUseDenials: 0,
-  };
+  const counts = { toolCalls: 0, toolSuccesses: 0, toolFailures: 0, permissionDenials: 0, preToolUseDenials: 0 };
+  const rt = createTurnRuntimeMetrics();
   return {
-    recordDelta(chunk) {
-      if (firstDeltaAt === null && String(chunk || '').length > 0) {
-        firstDeltaAt = Date.now();
-      }
-    },
+    rt,
+    recordDelta(chunk) { if (firstDeltaAt === null && String(chunk || '').length > 0) firstDeltaAt = Date.now(); },
     setPhaseTiming(timing = {}) {
       if (Number.isFinite(timing.clientStartMs)) clientStartMs = Math.max(0, Math.round(timing.clientStartMs));
       if (Number.isFinite(timing.sessionOpenMs)) sessionOpenMs = Math.max(0, Math.round(timing.sessionOpenMs));
@@ -255,13 +248,9 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
       const norm = normalizeNativeAgentMode(mode);
       if (!norm) return;
       effAgentMode = norm;
-      if (reqAgentMode === 'autopilot' && norm !== 'autopilot') {
-        agentModeFallback = true;
-      }
+      if (reqAgentMode === 'autopilot' && norm !== 'autopilot') agentModeFallback = true;
     },
-    recordEffortFallback() {
-      effortFallback = true;
-    },
+    recordEffortFallback() { effortFallback = true; },
     recordDelegatedEffort(effort) {
       const norm = normalizeReasoningEffort(effort);
       if (!norm) return;
@@ -314,6 +303,7 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
         ...(typeof clientReused === 'boolean' ? { clientReused } : {}),
         ...(typeof sessionReused === 'boolean' ? { sessionReused } : {}),
         ...(delegatedMaxEffort ? { delegatedMaxEffort } : {}),
+        ...rt.snapshot(),
       };
     },
   };
@@ -2535,14 +2525,12 @@ export function createCopilotRunner({
           }
           const summary = extractToolDetail(toolName, req, toolName);
           awaitingApprovalCount += 1;
+          const approvalStartedAt = Date.now();
           try {
             const outcome = ctx.onApproval ? await ctx.onApproval({ toolName, summary }) : 'rejected';
-            if (outcome === 'allowed-once') {
-              return { kind: 'approve-once', approvedInteractively: true };
-            }
-            if (outcome === 'cancelled') {
-              return { kind: 'cancelled', reason: 'Approval request cancelled.' };
-            }
+            telemetry.rt.recordApproval(outcome, Date.now() - approvalStartedAt);
+            if (outcome === 'allowed-once') return { kind: 'approve-once', approvedInteractively: true };
+            if (outcome === 'cancelled') return { kind: 'cancelled', reason: 'Approval request cancelled.' };
             logAndRecordDenial({
               phase: 'permission_request',
               kind: reqKind || 'unknown',
@@ -3133,8 +3121,11 @@ export function createCopilotRunner({
           }
           if (enteredSendAndWait && !isAsk) {
             const usage = readCopilotUsageEvent(ev);
-            if (usage && evType === 'session.usage_info') contextUsage = usage;
-            else if (usage) assistantUsage = usage;
+            if (usage) {
+              telemetry.rt.recordUsage(usage);
+              if (evType === 'session.usage_info') contextUsage = usage;
+              else assistantUsage = usage;
+            }
           }
           if (!ev?.checkpoint && hasCopilotProgress(evType, evData)) activity.touch();
           if (!ev?.agentId && !ev?.checkpoint) {
@@ -3158,6 +3149,7 @@ export function createCopilotRunner({
             } else if (evType === 'session.compaction_complete') {
               pendingCompactions.delete(evData.compactionAttemptId || '');
               const success = evData.success === true;
+              if (enteredSendAndWait) telemetry.rt.recordCompaction({ success, tokensRemoved: evData.tokensRemoved });
               if (!success) nativeCompactionFailed = true;
               if (nativeContextEligible && enteredSendAndWait) {
                 if (success) {
@@ -3177,9 +3169,11 @@ export function createCopilotRunner({
           if (evType === 'subagent.started' && !ev?.checkpoint) {
             const subKey = String(evData.toolCallId || evData.agentId || ev?.agentId || '').trim();
             if (subKey) activity.tool(`subagent:${subKey}`, 'start');
+            if (enteredSendAndWait) telemetry.rt.recordSubagent('started');
           } else if ((evType === 'subagent.completed' || evType === 'subagent.failed') && !ev?.checkpoint) {
             const subKey = String(evData.toolCallId || evData.agentId || ev?.agentId || '').trim();
             if (subKey) activity.tool(`subagent:${subKey}`, 'finish');
+            if (enteredSendAndWait && evType === 'subagent.failed') telemetry.rt.recordSubagent('failed');
           } else if (evType === 'tool.execution_start' && !ev?.checkpoint) {
             ctx.onToolInvocation?.();
             activity.tool(getToolCallId(evData), 'start');
