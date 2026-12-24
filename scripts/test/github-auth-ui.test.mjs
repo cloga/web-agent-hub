@@ -1203,7 +1203,11 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await window.uxFixture.sendMcpReconnect('github');
         state.pendingApproval = { approvalId: 'approval', turnId: 'turn', hostId: 'host-0' };
         await window.uxFixture.sendApprovalDecision('allowed-once');
-        state.pendingQuestion = { questionId: 'question', turnId: 'turn', hostId: 'host-0', questions: [], drafts: {} };
+        state.pendingQuestion = {
+          questionId: 'question', turnId: 'turn', hostId: 'host-0',
+          questions: [{ id: 'ask_user', question: 'Continue?', options: [{ label: 'Yes' }] }],
+          drafts: { ask_user: { selected: ['Yes'], custom: '' } },
+        };
         await window.uxFixture.sendQuestionAnswer();
       });
       assert.deepEqual(f.calls.filter((call) => call.path === '/api/pubsub/command').map((call) => call.body.type),

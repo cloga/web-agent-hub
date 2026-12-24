@@ -5387,6 +5387,7 @@ button.live-turn-prompt-ref:focus-visible {
 
 .question-opt-btn {
   padding: 6px 12px;
+  min-height: 32px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--surface-muted);
@@ -8062,6 +8063,10 @@ button.queue-item-quote:hover {
   .question-actions {
     flex-wrap: wrap;
     justify-content: flex-end;
+  }
+
+  .question-custom-input {
+    font-size: 16px;
   }
 
   .readonly-watch-banner {

@@ -8577,6 +8577,11 @@
       for (const msg of coveredAssistantProgress(progress, final.content)) {
         covered.add(msg);
       }
+      if (!inRoom) {
+        for (const msg of progress) {
+          if (!msg.turnId && /^\s*❓\s/.test(msg.content || '')) covered.add(msg);
+        }
+      }
     }
     const oldestMessageAt = paging.hasMore && streams.length ? getMessageTimestampMs(messages.find(
       (msg) => msg.messageId && !msg._optimistic && !msg._localSent && getMessageTimestampMs(msg),
@@ -12848,12 +12853,28 @@
     els.approvalBanner.classList.remove('hidden');
   }
 
+  function isPendingQuestionComplete(pq) {
+    if (!pq || !Array.isArray(pq.questions) || pq.questions.length === 0) return false;
+    return pq.questions.every((q) => {
+      const draft = pq.drafts && pq.drafts[q.id];
+      const hasSelected = Array.isArray(draft?.selected) && draft.selected.length > 0;
+      const hasCustom = q.allowCustom !== false && String(draft?.custom || '').trim().length > 0;
+      return hasSelected || hasCustom;
+    });
+  }
+
+  function updateQuestionSubmitState() {
+    if (!els.questionSubmitBtn) return;
+    els.questionSubmitBtn.disabled = state.questionSubmitting || !isPendingQuestionComplete(state.pendingQuestion);
+  }
+
   function renderQuestion() {
     if (!els.questionBanner || !els.questionItems) return;
     const pq = state.pendingQuestion;
     if (!pq || !Array.isArray(pq.questions) || pq.questions.length === 0) {
       els.questionBanner.classList.add('hidden');
       els.questionItems.textContent = '';
+      updateQuestionSubmitState();
       return;
     }
     els.questionItems.textContent = '';
@@ -12910,12 +12931,14 @@
           : '请输入你的回答…';
         input.addEventListener('input', () => {
           draft.custom = input.value;
+          updateQuestionSubmitState();
         });
         wrap.appendChild(input);
       }
 
       els.questionItems.appendChild(wrap);
     }
+    updateQuestionSubmitState();
     els.questionBanner.classList.remove('hidden');
   }
 
@@ -18825,6 +18848,10 @@
   async function sendQuestionAnswer({ cancelled = false } = {}) {
     const pq = state.pendingQuestion;
     if (!pq || state.questionSubmitting) return;
+    if (!cancelled && !isPendingQuestionComplete(pq)) {
+      updateQuestionSubmitState();
+      return;
+    }
     const answers = cancelled
       ? []
       : pq.questions.map((q) => {
@@ -18850,7 +18877,8 @@
     } catch (error) { alert(`回答发送失败：${error.message}`); }
     finally {
       state.questionSubmitting = false;
-      els.questionSubmitBtn.disabled = els.questionCancelBtn.disabled = false;
+      els.questionCancelBtn.disabled = false;
+      updateQuestionSubmitState();
     }
   }
 

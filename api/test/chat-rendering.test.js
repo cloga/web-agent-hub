@@ -983,7 +983,7 @@ test('message signatures detect equal-length edits and attachment/metadata chang
   }
 });
 
-function loadTimelineOrder() {
+function loadTimelineOrder({ isTurnTerminalMessage = () => false } = {}) {
   const start = source.indexOf('  function backgroundTurnSource(');
   const end = source.indexOf('  function renderLiveTurnContent(', start);
   const orderStart = source.indexOf('  function coveredAssistantProgress(');
@@ -994,7 +994,7 @@ function loadTimelineOrder() {
     const { orderDirectHistoryBySequence } = window.HubDirectHistory({ getMessageTimestampMs });
     orderChatMessages`, {
     window: {},
-    isTurnTerminalMessage: () => false,
+    isTurnTerminalMessage,
     normalizeAssistantTextForMatch: (t) => String(t || '').trim(),
   });
 }
@@ -2074,6 +2074,48 @@ test('orderChatMessages emits promptContext only when visible messages separate 
   const hiddenGap = { messageId: 's-hidden', role: 'system', hidden: true, content: 'internal marker', createdAt: '2026-12-16T04:47:00.000Z' };
   const hiddenOnly = order([prompt, hiddenGap], [{ turnId: 't_q_111', text: '' }], false, {}).entries;
   assert.equal(hiddenOnly.at(-1)._liveTurnAnchor.promptContext, '', 'hidden messages do not visibly separate prompt');
+});
+
+test('orderChatMessages suppresses out-of-order native ask_user synthetic bubble once turn has a Hub final reply', () => {
+  const order = loadTimelineOrder({
+    isTurnTerminalMessage: (msg) => Boolean(msg?.turnId && !msg._nativeHistory && !msg._optimistic && msg.role === 'assistant'),
+  });
+  const prompt = {
+    messageId: 'u-spec', role: 'user', turnId: 't_spec', seq: 1,
+    content: '这个体验要做在 agent hub 里面啊', createdAt: '2026-12-24T04:22:49.000Z',
+  };
+  const syntheticAsk = {
+    messageId: 'ask-native-1', role: 'assistant', _nativeHistory: true,
+    content: '❓ 是否批准按上述方案实现？', createdAt: '2026-12-24T04:23:40.000Z',
+  };
+  const finalReply = {
+    messageId: 'a-spec', role: 'assistant', turnId: 't_spec', seq: 2,
+    content: '应该在 Agent Hub 里添加账号。\n\n请回复「批准实施」即可解除暂停。',
+    createdAt: '2026-12-24T04:24:10.000Z',
+  };
+  const completed = order([prompt, syntheticAsk, finalReply], [], false, {});
+  assert.deepEqual(
+    Array.from(completed.entries, (m) => m.messageId),
+    ['u-spec', 'a-spec'],
+    'completed Hub turn must not render synthetic native ❓ ask_user bubble above its final reply',
+  );
+  assert.equal(completed.replyContexts.has(finalReply), false, 'final reply should not get a bogus 回应: banner');
+
+  // Pure native-history turn without a Hub final reply still retains the synthetic ❓ bubble.
+  const nativePrompt = {
+    messageId: 'u-cli', role: 'user', _nativeHistory: true,
+    content: '先问我再改', createdAt: '2026-12-24T04:10:00.000Z',
+  };
+  const nativeAsk = {
+    messageId: 'ask-cli', role: 'assistant', _nativeHistory: true,
+    content: '❓ Which branch?', createdAt: '2026-12-24T04:10:05.000Z',
+  };
+  const nativeOnly = order([nativePrompt, nativeAsk], [], false, {});
+  assert.deepEqual(
+    Array.from(nativeOnly.entries, (m) => m.messageId),
+    ['u-cli', 'ask-cli'],
+    'pure native history without Hub final reply preserves synthetic ❓ bubble',
+  );
 });
 
 test('real browser: running-tool silence badge and interleaved prompt context render cleanly at 1280px and 360px', async () => {
