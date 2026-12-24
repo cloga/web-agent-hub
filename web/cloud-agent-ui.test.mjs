@@ -750,19 +750,20 @@ test('createRelayModeSection enforces host-forced, draft, empty-session, and pos
   assert.equal(group.classList.contains('hidden'), true);
   assert.equal(button.dataset.relay, undefined);
 
-  // 2. Host-enforced relayOnly: checked & disabled, click is a no-op
+  // 2. Host-enforced relayOnly: hidden from menu (topbar badge indicates Relay), checked & disabled, click is a no-op
   currentCtx = { available: true, hostRelayOnly: true, session: null, hasMessages: false, sessionBusy: false };
   section.render();
-  assert.equal(group.classList.contains('hidden'), false);
+  assert.equal(group.classList.contains('hidden'), true);
   assert.equal(toggle.getAttribute('aria-checked'), 'true');
   assert.equal(toggle.getAttribute('aria-disabled'), 'true');
-  assert.equal(button.dataset.relay, 'on');
+  assert.equal(button.dataset.relay, undefined);
   await section.handleClick();
   assert.equal(toggles.length, 0);
 
   // 3. Welcome screen draft toggle arms & disarms cleanly
   currentCtx = { available: true, hostRelayOnly: false, session: null, hasMessages: false, sessionBusy: false };
   section.render();
+  assert.equal(group.classList.contains('hidden'), false);
   assert.equal(toggle.getAttribute('aria-checked'), 'false');
   assert.equal(toggle.getAttribute('aria-disabled'), 'false');
   assert.equal(button.dataset.relay, undefined);
@@ -786,6 +787,7 @@ test('createRelayModeSection enforces host-forced, draft, empty-session, and pos
     sessionBusy: false,
   };
   section.render();
+  assert.equal(group.classList.contains('hidden'), false);
   assert.equal(toggle.getAttribute('aria-disabled'), 'false');
   await section.handleClick();
   assert.equal(toggles.at(-1).mode, 'session');
@@ -799,13 +801,15 @@ test('createRelayModeSection enforces host-forced, draft, empty-session, and pos
     sessionBusy: false,
   };
   section.render();
+  assert.equal(group.classList.contains('hidden'), false);
   assert.equal(toggle.getAttribute('aria-checked'), 'true');
   assert.equal(toggle.getAttribute('aria-disabled'), 'false');
+  assert.equal(button.dataset.relay, 'on');
   await section.handleClick();
   assert.equal(toggles.at(-1).mode, 'session');
   assert.equal(toggles.at(-1).nextEnabled, false);
 
-  // 5. Once messages exist or external session is bound, toggle is locked
+  // 5. Once messages exist or external session is bound, toggle is hidden & locked
   const beforeLocked = toggles.length;
   currentCtx = {
     available: true,
@@ -815,7 +819,23 @@ test('createRelayModeSection enforces host-forced, draft, empty-session, and pos
     sessionBusy: false,
   };
   section.render();
+  assert.equal(group.classList.contains('hidden'), true);
   assert.equal(toggle.getAttribute('aria-checked'), 'true');
+  assert.equal(toggle.getAttribute('aria-disabled'), 'true');
+  assert.equal(button.dataset.relay, undefined);
+  await section.handleClick();
+  assert.equal(toggles.length, beforeLocked);
+
+  currentCtx = {
+    available: true,
+    hostRelayOnly: false,
+    session: { sessionId: 's-used-plain', relayOnly: false, dshSessionId: 'ext-2' },
+    hasMessages: true,
+    sessionBusy: false,
+  };
+  section.render();
+  assert.equal(group.classList.contains('hidden'), true);
+  assert.equal(toggle.getAttribute('aria-checked'), 'false');
   assert.equal(toggle.getAttribute('aria-disabled'), 'true');
   await section.handleClick();
   assert.equal(toggles.length, beforeLocked);

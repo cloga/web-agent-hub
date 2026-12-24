@@ -323,7 +323,7 @@
       }
       if (ctx.hostRelayOnly) {
         return {
-          visible: true,
+          visible: false,
           checked: true,
           disabled: true,
           reason: 'host',
@@ -355,7 +355,7 @@
         };
       }
       return {
-        visible: true,
+        visible: false,
         checked: isRelay,
         disabled: true,
         reason: 'locked',

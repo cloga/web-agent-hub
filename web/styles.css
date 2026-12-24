@@ -6006,6 +6006,16 @@ button.queue-item-quote:hover {
   border-block-start: 1px solid var(--border);
 }
 
+.composer-menu-group:first-child {
+  margin-block-start: 0;
+  padding-block-start: 0;
+  border-block-start: none;
+}
+
+.composer-menu-group:not(:has(> :not(.hidden))) {
+  display: none;
+}
+
 .composer-menu-title {
   padding: 6px 10px;
   font-size: 0.75rem;
