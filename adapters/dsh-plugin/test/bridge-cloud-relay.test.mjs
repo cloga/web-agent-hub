@@ -870,6 +870,18 @@ test('relayOnly bridge supports host-side in-memory turn queue (enqueue, edit, l
     { id: 'q2', prompt: 'Third task' },
     { id: 'q1', prompt: 'Second task edited' },
   ]);
+  assert.equal(lastQueueEv.payload.queueCollapsed, false);
+
+  // Toggling queueCollapsed via PATCH updates and broadcasts queueCollapsed, and session.sync replays it.
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.queue.command',
+    sessionId: 'sess-rq-1',
+    hostId: 'relay-queue-host',
+    payload: { operation: 'PATCH', queueCollapsed: true, relayOnly: true },
+  }, { fromHub: true });
+  lastQueueEv = [...events].reverse().find((e) => e.type === 'session.queue.updated');
+  assert.equal(lastQueueEv.payload.queueCollapsed, true);
 
   // session.sync must replay queue snapshot alongside history.
   events.length = 0;
@@ -880,7 +892,17 @@ test('relayOnly bridge supports host-side in-memory turn queue (enqueue, edit, l
     hostId: 'relay-queue-host',
     payload: { relayOnly: true },
   }, { fromHub: true });
-  assert.ok(events.some((e) => e.type === 'session.queue.updated' && e.payload.queuedTurns.length === 2));
+  assert.ok(events.some((e) => e.type === 'session.queue.updated' && e.payload.queuedTurns.length === 2 && e.payload.queueCollapsed === true));
+
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.queue.command',
+    sessionId: 'sess-rq-1',
+    hostId: 'relay-queue-host',
+    payload: { operation: 'PATCH', queueCollapsed: false, relayOnly: true },
+  }, { fromHub: true });
+  lastQueueEv = [...events].reverse().find((e) => e.type === 'session.queue.updated');
+  assert.equal(lastQueueEv.payload.queueCollapsed, false);
 
   // Delete q2, leaving only edited q1, then finish first turn -> q1 must auto-drain and run!
   await bridge.handleEnvelope({
