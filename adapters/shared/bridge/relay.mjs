@@ -297,10 +297,11 @@ export const relayMethods = {
     return this._relayQueueEpoch;
   },
 
-  _buildRelayQueueSnapshot(sessionId, { resync = false } = {}) {
+  _buildRelayQueueSnapshot(sessionId, { resync = false, acknowledgedClientItemId = '' } = {}) {
     const sid = String(sessionId || '').trim();
     const state = this._getRelayQueueState(sid, { create: false });
     const items = Array.isArray(state?.items) ? state.items : [];
+    const ackId = String(acknowledgedClientItemId || '').trim();
     return {
       sessionId: sid,
       queuedTurns: items.map((item) => withAttachmentSummary({
@@ -317,6 +318,7 @@ export const relayMethods = {
       queueVersion: state ? state.version : 0,
       queueEpoch: this._getRelayQueueEpoch(),
       ...(resync ? { resync: true } : {}),
+      ...(ackId ? { acknowledgedClientItemId: ackId } : {}),
       editLock: state?.editLock ? { ...state.editLock } : null,
       queueEditLock: state?.editLock ? { ...state.editLock } : null,
       queueCollapsed: Boolean(state?.collapsed),
@@ -325,7 +327,7 @@ export const relayMethods = {
     };
   },
 
-  _publishRelayQueueSnapshot(sessionId, { bumpVersion = true, resync = false } = {}) {
+  _publishRelayQueueSnapshot(sessionId, { bumpVersion = true, resync = false, acknowledgedClientItemId = '' } = {}) {
     const sid = String(sessionId || '').trim();
     if (!sid) return null;
     const state = this._getRelayQueueState(sid, { create: true });
@@ -335,7 +337,7 @@ export const relayMethods = {
       state.version = Date.now();
     }
     lruSet(this._relayQueues, sid, state, MAX_RELAY_SESSIONS);
-    const snapshot = this._buildRelayQueueSnapshot(sid, { resync });
+    const snapshot = this._buildRelayQueueSnapshot(sid, { resync, acknowledgedClientItemId });
     this.publishToSession(sid, 'session.queue.updated', '', snapshot);
     return snapshot;
   },
@@ -389,7 +391,7 @@ export const relayMethods = {
     if (typeof this._canAdmitTurn === 'function' && !this._canAdmitTurn(turnEnv)) return false;
     state.items.shift();
     if (state.editLock && state.editLock.itemId === head.id) state.editLock = null;
-    this._publishRelayQueueSnapshot(sid, { bumpVersion: true });
+    this._publishRelayQueueSnapshot(sid, { bumpVersion: true, acknowledgedClientItemId: head.clientItemId || '' });
     const userMsg = buildRelayQueuedUserMessage(turnEnv.turnId, head);
     this._recordRelayUserPrompt(sid, turnEnv.turnId, turnEnv.payload);
     this.publishToSession(sid, 'session.message', turnEnv.turnId, { message: userMsg, relayOnly: true });
@@ -438,11 +440,11 @@ export const relayMethods = {
         lruSet(this._relayQueueClientIds, sid, clientMap, MAX_RELAY_SESSIONS);
       }
       if (clientItemId && clientMap.has(clientItemId)) {
-        this._publishRelayQueueSnapshot(sid, { bumpVersion: false, resync: true });
+        this._publishRelayQueueSnapshot(sid, { bumpVersion: false, resync: true, acknowledgedClientItemId: clientItemId });
         return;
       }
       if (state.items.length >= MAX_RELAY_QUEUE_PER_SESSION) {
-        this._publishRelayQueueSnapshot(sid, { bumpVersion: false, resync: true });
+        this._publishRelayQueueSnapshot(sid, { bumpVersion: false, resync: true, acknowledgedClientItemId: clientItemId });
         return;
       }
       const itemId = String(p.itemId || `q_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`).trim().slice(0, 80);

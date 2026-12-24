@@ -10736,9 +10736,7 @@
   const relayOptimisticQueue = QueueManager.createRelayOptimisticQueue({
     getQueuedTurns: () => state.queuedTurns,
     setQueuedTurns: (next) => { state.queuedTurns = next; },
-    onChange: (sessionId) => {
-      if (state.activeSessionId === sessionId) renderQueueBanner();
-    },
+    onChange: (sessionId) => { if (state.activeSessionId === sessionId) renderQueueBanner(); },
     requestResync: (sessionId) => serverQueue.request(sessionId, 'GET'),
   });
   const attachmentDrafts = QueueManager.createAttachmentDraftStore();
@@ -14545,7 +14543,7 @@
     // Reserve the entire batch before awaiting uploads, including concurrent paste events.
     const staged = batch.map((originalFile) => {
       const { file, relativePath } = allocateUniqueAttachmentFile(originalFile, usedLowerSet);
-      const placeholder = { filename: file.name, relativePath, uploading: true };
+      const placeholder = { filename: file.name, relativePath, uploading: true, ...(relayImageMode ? { inline: true } : {}) };
       const handle = draftStore ? draftStore.beginUpload(uploadSessionId, placeholder) : null;
       if (!handle) targetList.push(placeholder);
       return { file, relativePath, placeholder, handle };
@@ -14553,6 +14551,7 @@
     renderPendingAttachments();
 
     for (const { file, relativePath, placeholder, handle } of staged) {
+      if (handle && !handle.isActive()) continue;
       try {
         const prepared = relayImageMode
           ? await relayImages.prepareNextRelayAttachment(file, targetList)
@@ -16006,7 +16005,7 @@
       }
       if (isTargetActive) {
         if (!els.promptInput.value.trim()) { els.promptInput.value = prompt; autoResizePrompt(); }
-        if (attachments.length > 0 && state.pendingAttachments.length === 0) { state.pendingAttachments = attachments; renderPendingAttachments(); }
+        if (attachments.length > 0 && state.pendingAttachments.length === 0) { state.pendingAttachments = typeof attachmentDrafts !== 'undefined' ? attachmentDrafts.restore(state.activeSessionId, attachments) : attachments; renderPendingAttachments(); }
         if (replyTo && replyTo.messageId && !state.pendingReplyTo) { state.pendingReplyTo = replyTo; renderReplyQuoteBanner(); }
         if (!wasRelayTurn) saveDraft(state.activeSessionId, els.promptInput.value);
         renderMessages();
@@ -16035,12 +16034,8 @@
     if (!prompt && state.pendingAttachments.length === 0) return null;
     const attachments = state.pendingAttachments.slice();
     const replyTo = state.pendingReplyTo ? { ...state.pendingReplyTo } : null;
-    if (typeof attachmentDrafts !== 'undefined') {
-      attachmentDrafts.removeSent(state.activeSessionId, attachments);
-      state.pendingAttachments = attachmentDrafts.get(state.activeSessionId);
-    } else {
-      state.pendingAttachments = [];
-    }
+    if (typeof attachmentDrafts !== 'undefined') { attachmentDrafts.removeSent(state.activeSessionId, attachments); state.pendingAttachments = attachmentDrafts.get(state.activeSessionId); }
+    else state.pendingAttachments = [];
     state.pendingReplyTo = null;
     els.promptInput.value = '';
     autoResizePrompt();

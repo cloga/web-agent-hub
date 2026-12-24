@@ -49,11 +49,16 @@
   function createServerQueue({ api, onSnapshot, uuid = () => globalThis.crypto.randomUUID() }) {
     const revisions = new Map();
     const epochs = new Map();
+    const retiredEpochs = new Map();
     const pending = new Map();
     const lockToken = uuid();
     function accept(snapshot, sessionId = snapshot?.sessionId, { allowEqual = false } = {}) {
       if (!isQueueSnapshot(snapshot, sessionId)) return false;
       const incomingEpoch = typeof snapshot.queueEpoch === 'string' && snapshot.queueEpoch ? snapshot.queueEpoch : null;
+      const retired = retiredEpochs.get(sessionId);
+      if (incomingEpoch && retired && retired.has(incomingEpoch)) {
+        return false;
+      }
       const prevEpoch = epochs.get(sessionId) ?? null;
       const epochChanged = Boolean(incomingEpoch && prevEpoch !== incomingEpoch);
       const prevRev = revisions.get(sessionId) ?? -1;
@@ -62,7 +67,20 @@
         return false;
       }
       revisions.set(sessionId, snapshot.queueVersion);
-      if (incomingEpoch) epochs.set(sessionId, incomingEpoch);
+      if (incomingEpoch) {
+        if (prevEpoch && prevEpoch !== incomingEpoch) {
+          let set = retiredEpochs.get(sessionId);
+          if (!set) {
+            set = new Set();
+            retiredEpochs.set(sessionId, set);
+          }
+          set.add(prevEpoch);
+          while (set.size > 32) {
+            set.delete(set.values().next().value);
+          }
+        }
+        epochs.set(sessionId, incomingEpoch);
+      }
       onSnapshot(snapshot);
       return true;
     }
@@ -210,6 +228,23 @@
   }) {
     const timers = new Map();
     const pendingClientIds = new Map();
+    const seenIds = new Map();
+    const fallbackSeqs = new Map();
+    let enqueueSeq = 0;
+
+    function rememberSeen(sessionId, id) {
+      if (!sessionId || !id) return;
+      let set = seenIds.get(sessionId);
+      if (!set) {
+        set = new Set();
+        seenIds.set(sessionId, set);
+      }
+      set.delete(id);
+      set.add(id);
+      while (set.size > 64) {
+        set.delete(set.values().next().value);
+      }
+    }
 
     function clearResync(sessionId) {
       const timer = timers.get(sessionId);
@@ -217,17 +252,20 @@
         clearTimer(timer);
         timers.delete(sessionId);
       }
+      fallbackSeqs.delete(sessionId);
     }
 
     function scheduleResync(sessionId) {
       if (!sessionId) return;
-      clearResync(sessionId);
+      const existing = timers.get(sessionId);
+      if (existing) clearTimer(existing);
       const timer = setTimer(() => {
         timers.delete(sessionId);
         const queued = getQueuedTurns() || [];
         const hasPending = Boolean(pendingClientIds.get(sessionId)?.size)
           || queued.some((item) => item.sessionId === sessionId && item._relayOptimistic);
         if (hasPending) {
+          fallbackSeqs.set(sessionId, enqueueSeq);
           Promise.resolve(requestResync(sessionId)).catch(() => {});
         }
       }, delayMs);
@@ -237,20 +275,29 @@
     function reconcileSnapshot(snapshot) {
       const sessionId = snapshot?.sessionId;
       if (!sessionId) return;
-      if (snapshot.resync === true) {
-        pendingClientIds.delete(sessionId);
-        clearResync(sessionId);
-        return;
+      const turns = Array.isArray(snapshot.queuedTurns) ? snapshot.queuedTurns : [];
+      const ackId = typeof snapshot.acknowledgedClientItemId === 'string' ? snapshot.acknowledgedClientItemId.trim() : '';
+      if (ackId) rememberSeen(sessionId, ackId);
+      for (const item of turns) {
+        if (item?.clientItemId) rememberSeen(sessionId, item.clientItemId);
+        if (item?.id) rememberSeen(sessionId, item.id);
       }
       const pending = pendingClientIds.get(sessionId);
       if (!pending || pending.size === 0) {
         clearResync(sessionId);
         return;
       }
-      const turns = Array.isArray(snapshot.queuedTurns) ? snapshot.queuedTurns : [];
+      if (ackId) pending.delete(ackId);
       for (const item of turns) {
         if (item?.clientItemId) pending.delete(item.clientItemId);
         if (item?.id) pending.delete(item.id);
+      }
+      if (snapshot.resync === true && fallbackSeqs.has(sessionId)) {
+        const fbSeq = fallbackSeqs.get(sessionId);
+        fallbackSeqs.delete(sessionId);
+        for (const [key, seq] of pending.entries()) {
+          if (seq <= fbSeq) pending.delete(key);
+        }
       }
       if (pending.size === 0) {
         pendingClientIds.delete(sessionId);
@@ -272,6 +319,10 @@
       if (!sessionId || !data?.relayOnly || !data?.queued) return false;
       const itemId = String(data.itemId || '').trim();
       const correlationId = String(clientItemId || '').trim();
+      const seen = seenIds.get(sessionId);
+      if (seen && ((itemId && seen.has(itemId)) || (correlationId && seen.has(correlationId)))) {
+        return false;
+      }
       const current = getQueuedTurns() || [];
       const alreadyPresent = current.some((item) => item.sessionId === sessionId && (
         (itemId && item.id === itemId)
@@ -279,14 +330,15 @@
       ));
       if (alreadyPresent) return false;
 
+      enqueueSeq += 1;
       const trackKey = correlationId || itemId;
       if (trackKey) {
         let pending = pendingClientIds.get(sessionId);
         if (!pending) {
-          pending = new Set();
+          pending = new Map();
           pendingClientIds.set(sessionId, pending);
         }
-        pending.add(trackKey);
+        pending.set(trackKey, enqueueSeq);
       }
       const attachmentNames = Array.isArray(attachments)
         ? attachments.map((att) => att?.relativePath || att?.filename).filter(Boolean).slice(0, 5)
@@ -317,6 +369,8 @@
       for (const timer of timers.values()) clearTimer(timer);
       timers.clear();
       pendingClientIds.clear();
+      seenIds.clear();
+      fallbackSeqs.clear();
     }
 
     return { applyEnqueue, reconcileSnapshot, clearResync, clearAll };
@@ -384,6 +438,11 @@
         return true;
       };
       return {
+        isActive() {
+          if (settled || capturedGlobal !== globalGen || capturedGen !== genOf(key)) return false;
+          const current = drafts.get(key);
+          return Boolean(current && current.includes(placeholder));
+        },
         finish(uploaded) {
           if (!release()) return false;
           const current = drafts.get(key);
@@ -403,6 +462,14 @@
           return idx >= 0;
         },
       };
+    }
+
+    function restore(sessionId, items) {
+      const list = get(sessionId);
+      if (list.length === 0 && Array.isArray(items) && items.length > 0) {
+        list.push(...items);
+      }
+      return list;
     }
 
     function removeSent(sessionId, sentItems) {
@@ -436,7 +503,7 @@
       activeUploads.clear();
     }
 
-    return { get, switchSession, beginUpload, removeSent, invalidate, clearAll };
+    return { get, switchSession, beginUpload, restore, removeSent, invalidate, clearAll };
   }
 
   function queueRecoveryFeedback(result, turnId, active) {

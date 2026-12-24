@@ -1035,6 +1035,9 @@ test('createServerQueue accepts queueEpoch restarts and resync equal-version sna
   // New host queueEpoch with lower queueVersion (restart / clock rollback) -> accepted
   assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('after-restart')], queueVersion: 1, queueEpoch: 'ep-2', relayOnly: true }, 's_ep'), true);
   assert.equal(snapshots.at(-1).queuedTurns[0].prompt, 'after-restart');
+  // Delayed snapshot from retired old epoch ep-1 -> rejected (must never roll back ep-2)
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('stale-old-host')], queueVersion: 9999, queueEpoch: 'ep-1', resync: true, relayOnly: true }, 's_ep'), false);
+  assert.equal(snapshots.at(-1).queuedTurns[0].prompt, 'after-restart');
 });
 
 test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate/full-queue resyncs, and already-seen clientItemIds', async () => {
@@ -1088,13 +1091,23 @@ test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate
   assert.equal(state.queuedTurns[1].attachmentCount, 1);
   assert.equal(timers.size, 1);
 
-  // 2. Fallback GET fires if host snapshot hasn't arrived
+  // 2. Unrelated resync (e.g. delayed response from an earlier GET) must NOT cancel fallback timer
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_prev', clientItemId: 'cid-prev', prompt: 'Earlier' }],
+    queueVersion: 100,
+    queueEpoch: 'ep-1',
+    resync: true,
+    relayOnly: true,
+  }, 's_relay'), true);
+  assert.equal(timers.size, 1, 'earlier unrelated resync must keep fallback timer armed');
+
+  // 3. Fallback GET fires -> subsequent resync snapshot clears optimistic ghost cleanly
   [...timers.values()][0].fn();
   assert.equal(requests.length, 1);
   assert.equal(requests[0].route, '/api/sessions/s_relay/queue');
   assert.equal(requests[0].method, 'GET');
 
-  // 3. Equal-version resync snapshot (e.g. full-queue rejection) clears optimistic ghost cleanly
   assert.equal(serverQueue.accept({
     sessionId: 's_relay',
     queuedTurns: [{ id: 'q_prev', clientItemId: 'cid-prev', prompt: 'Earlier' }],
@@ -1106,12 +1119,20 @@ test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate
   assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev']);
   assert.equal(timers.size, 0);
 
-  // 4. If host already broadcast snapshot containing cid-2 before HTTP 202 returned -> skip optimistic insertion (no duplicate)
+  // 4. If host already enqueued AND drained cid-2 before HTTP 202 returned -> skip optimistic insertion (no ghost)
   serverQueue.accept({
     sessionId: 's_relay',
     queuedTurns: [{ id: 'q_2', clientItemId: 'cid-2', prompt: 'Fast host' }],
     queueVersion: 101,
     queueEpoch: 'ep-1',
+    relayOnly: true,
+  }, 's_relay');
+  serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [],
+    queueVersion: 102,
+    queueEpoch: 'ep-1',
+    acknowledgedClientItemId: 'cid-2',
     relayOnly: true,
   }, 's_relay');
   const dupInserted = relayOpt.applyEnqueue(
@@ -1120,31 +1141,36 @@ test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate
     { clientItemId: 'cid-2', prompt: 'Fast host' },
   );
   assert.equal(dupInserted, false);
-  assert.equal(state.queuedTurns.length, 1);
+  assert.equal(state.queuedTurns.length, 0);
 });
 
 test('createAttachmentDraftStore isolates sessions, preserves in-flight uploads across A->B->A, guards delete/logout, and removes sent items', () => {
   const store = QueueManager.createAttachmentDraftStore();
 
-  // Session A: start upload + add inline relay image
+  // Session A: start normal upload + start in-flight inline relay image upload
   const listA = store.get('s_a');
   const ph1 = { filename: 'a.png', uploading: true };
   const handle1 = store.beginUpload('s_a', ph1);
-  listA.push({ inline: true, filename: 'inline.png', dataBase64: 'AAAA' });
+  const phInline = { filename: 'inline.png', uploading: true, inline: true };
+  const handleInline = store.beginUpload('s_a', phInline);
 
-  // Switch A -> B: B gets empty list, inline image stripped from A
+  // Switch A -> B: B gets empty list, inline placeholder stripped & handle invalidated
   const listB = store.switchSession('s_a', 's_b');
   assert.equal(listB.length, 0);
+  assert.equal(handleInline.isActive(), false);
   listB.push({ attachmentId: 'att-b', filename: 'b.png' });
 
-  // Switch B -> A while upload is still in flight -> same canonical array reference, placeholder still present
+  // Switch B -> A while uploads are in flight -> normal upload stays live, late inline finish is rejected
   const listAAgain = store.switchSession('s_b', 's_a');
   assert.equal(listAAgain, listA);
   assert.equal(listAAgain.length, 1);
   assert.equal(listAAgain[0], ph1);
+  assert.equal(handleInline.finish({ inline: true, filename: 'inline.png', dataBase64: 'AAAA' }), false);
+  assert.equal(listAAgain.length, 1);
 
   // Upload finishes after returning to A -> updates live array in place
   const uploadedA = { attachmentId: 'att-a', filename: 'a.png', url: '/api/attachments/a' };
+  assert.equal(handle1.isActive(), true);
   assert.equal(handle1.finish(uploadedA), true);
   assert.deepEqual(listAAgain.map((a) => a.attachmentId), ['att-a']);
 
@@ -1154,17 +1180,25 @@ test('createAttachmentDraftStore isolates sessions, preserves in-flight uploads 
   store.removeSent('s_a', [uploadedA]);
   assert.deepEqual(store.get('s_a').map((a) => a.attachmentId), ['att-a2']);
 
+  // Failed-send restore populates the canonical session array (never a detached array)
+  store.removeSent('s_a', [extraA]);
+  const restored = store.restore('s_a', [extraA]);
+  assert.equal(restored, store.get('s_a'));
+  assert.deepEqual(restored.map((a) => a.attachmentId), ['att-a2']);
+
   // Deleting session invalidates in-flight upload so late completion cannot resurrect draft
   const phDel = { filename: 'late.png', uploading: true };
   const handleDel = store.beginUpload('s_a', phDel);
   store.invalidate('s_a');
+  assert.equal(handleDel.isActive(), false);
   assert.equal(handleDel.finish({ attachmentId: 'att-late' }), false);
   assert.equal(store.get('s_a').length, 0);
 
-  // Logout (clearAll) invalidates all in-flight uploads
+  // Logout (clearAll) invalidates all in-flight uploads and stops sequential batch via isActive()
   const phLogout = { filename: 'logout.png', uploading: true };
   const handleLogout = store.beginUpload('s_b', phLogout);
   store.clearAll();
+  assert.equal(handleLogout.isActive(), false);
   assert.equal(handleLogout.finish({ attachmentId: 'att-logout' }), false);
   assert.equal(store.get('s_b').length, 0);
 });
