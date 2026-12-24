@@ -154,9 +154,15 @@ export function createSupervisorMemoryWatchdog(supervisor, {
   env = process.env,
   logger = console,
 } = {}) {
+  const envLimit = typeof env?.COPILOT_WORKER_MEMORY_LIMIT_MB === 'string'
+    ? env.COPILOT_WORKER_MEMORY_LIMIT_MB.trim()
+    : env?.COPILOT_WORKER_MEMORY_LIMIT_MB;
+  const envInterval = typeof env?.COPILOT_WORKER_MEMORY_WATCHDOG_INTERVAL_MS === 'string'
+    ? env.COPILOT_WORKER_MEMORY_WATCHDOG_INTERVAL_MS.trim()
+    : env?.COPILOT_WORKER_MEMORY_WATCHDOG_INTERVAL_MS;
   return createWorkerMemoryWatchdog({
-    intervalMs: env?.COPILOT_WORKER_MEMORY_WATCHDOG_INTERVAL_MS ?? intervalMs,
-    limitMb: limitMb ?? env?.COPILOT_WORKER_MEMORY_LIMIT_MB ?? DEFAULT_MEMORY_WATCHDOG_LIMIT_MB,
+    intervalMs: (envInterval !== undefined && envInterval !== '') ? envInterval : intervalMs,
+    limitMb: limitMb ?? ((envLimit !== undefined && envLimit !== '') ? envLimit : DEFAULT_MEMORY_WATCHDOG_LIMIT_MB),
     strikes,
     ...(readMemoryBytes ? { readMemoryBytes } : {}),
     getTargets: () => {

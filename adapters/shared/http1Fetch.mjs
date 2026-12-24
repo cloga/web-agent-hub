@@ -77,7 +77,19 @@ function buildResponseHeaders(rawHeaders) {
   return headers;
 }
 
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
 function makeResponse({ status, statusText, url, redirected, headers, buffer }) {
+  const body = NULL_BODY_STATUSES.has(status)
+    ? null
+    : new ReadableStream({
+        start(controller) {
+          if (buffer.length > 0) {
+            controller.enqueue(new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength));
+          }
+          controller.close();
+        },
+      });
   return {
     ok: status >= 200 && status < 300,
     status,
@@ -85,6 +97,7 @@ function makeResponse({ status, statusText, url, redirected, headers, buffer }) 
     url,
     redirected: Boolean(redirected),
     headers,
+    body,
     async arrayBuffer() {
       return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
     },
@@ -156,7 +169,7 @@ export function createHttp1Fetch({
       req = transport.request(
         {
           protocol: parsedUrl.protocol,
-          hostname: parsedUrl.hostname,
+          hostname: parsedUrl.hostname.replace(/^\[|\]$/g, ''),
           port: parsedUrl.port || (isHttps ? 443 : 80),
           path: `${parsedUrl.pathname}${parsedUrl.search}`,
           method,
@@ -179,6 +192,11 @@ export function createHttp1Fetch({
             });
           });
           res.on('error', (err) => finish(err));
+          res.on('close', () => {
+            if (!res.complete) {
+              finish(new Error('Response stream closed prematurely'));
+            }
+          });
         },
       );
 

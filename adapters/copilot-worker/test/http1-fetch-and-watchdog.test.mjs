@@ -68,6 +68,16 @@ test('http1Fetch: performs HTTP/1.1 POST JSON, gzip decode, and AbortSignal canc
     const gzipRes = await fetch1(`${baseUrl}/gzip`);
     assert.deepEqual(await gzipRes.json(), { ok: true, compressed: true });
 
+    // ReadableStream body supports async iteration and cancel() (required by adoPr.mjs readJson)
+    const streamRes = await fetch1(`${baseUrl}/gzip`);
+    assert.ok(streamRes.body && typeof streamRes.body.cancel === 'function');
+    const bodyChunks = [];
+    for await (const chunk of streamRes.body) bodyChunks.push(Buffer.from(chunk));
+    assert.deepEqual(JSON.parse(Buffer.concat(bodyChunks).toString('utf8')), { ok: true, compressed: true });
+
+    const cancelRes = await fetch1(`${baseUrl}/gzip`);
+    await cancelRes.body.cancel();
+
     const preAborted = new AbortController();
     preAborted.abort();
     await assert.rejects(() => fetch1(`${baseUrl}/gzip`, { signal: preAborted.signal }), { name: 'AbortError' });
