@@ -6473,6 +6473,8 @@
   }
 
   function triggerAttachmentDownload(url, filename, size = 0) {
+    const ext = String(filename || '').split('.').pop()?.slice(0, 16) || '';
+    globalThis.hubTelemetry?.record('deliverable.opened', { sessionId: state.activeSessionId, hostId: state.selectedHostId, extension: ext, size: Number(size) || 0 });
     const useDirectRedirect = Number(size) > 15 * 1024 * 1024;
     const href = useDirectRedirect
       ? (url.includes('?') ? `${url}&redirect=1` : `${url}?redirect=1`)
@@ -7730,6 +7732,7 @@
   }
 
   function flashMsgActionBtnCopied(btn, defaultLabel = '复制', copiedLabel = '已复制') {
+    globalThis.hubTelemetry?.record('reply.copied', { sessionId: state.activeSessionId, hostId: state.selectedHostId });
     if (!btn) return;
     if (btn._copyFeedbackTimer) clearTimeout(btn._copyFeedbackTimer);
     const icoWrap = btn.querySelector('.msg-action-ico');
@@ -12965,6 +12968,8 @@
   }
 
   function markRealtimeHealthy() {
+    if (state._wsEverConnected) globalThis.hubTelemetry?.record('ws.reconnected', { sessionId: state.activeSessionId, hostId: state.selectedHostId, wasDegraded: Boolean(state.wsQuotaDegraded || state.wsFastCloseCount >= 2) });
+    state._wsEverConnected = true;
     state.wsQuotaDegraded = false;
     state.wsFastCloseCount = 0;
     state.wsBackoffStep = 0;
@@ -13616,6 +13621,9 @@
 
   function startFallbackPolling() {
     if (state.fallbackPollTimer) return;
+    if (state._wsEverConnected || state.wsQuotaDegraded) {
+      globalThis.hubTelemetry?.record('ws.fallback_polling', { sessionId: state.activeSessionId, hostId: state.selectedHostId, wasDegraded: Boolean(state.wsQuotaDegraded) });
+    }
     let pollTick = 0;
     state.fallbackPollTimer = setInterval(() => {
       pollTick += 1;
@@ -14752,6 +14760,8 @@
         hostId: reqHostId,
         title: `${prefix}${(env.payload && env.payload.title) || '请求确认操作'}`,
         summary: env.payload && env.payload.summary,
+        toolName: (env.payload && (env.payload.toolName || env.payload.tool)) || '',
+        receivedAt: Date.now(),
       };
       if (targetSid) state.sessionAttention.set(targetSid, { kind: 'approval', label: '待确认审批' });
       renderApproval();
@@ -16501,14 +16511,17 @@
 
   els.modelSelect.addEventListener('change', () => {
     const active = getActiveSession();
+    const prevModel = state.selectedModel || '';
     if (canEditComposerPreferences(active)) {
       const option = els.modelSelect.selectedOptions[0];
       if (!option || option.disabled) return;
+      globalThis.hubTelemetry?.record('model.switched', { sessionId: state.activeSessionId, hostId: state.selectedHostId, fromModel: prevModel, toModel: option.value || '' });
       const value = option.value ? { mode: 'pinned', id: option.value } : { mode: 'automatic' };
       void saveComposerPreference(active, 'model', value);
       return;
     }
     state.selectedModel = els.modelSelect.value;
+    globalThis.hubTelemetry?.record('model.switched', { sessionId: state.activeSessionId, hostId: state.selectedHostId, fromModel: prevModel, toModel: state.selectedModel || '' });
     updateModelSelectLabel();
     try {
       localStorage.setItem(modelStorageKey(state.selectedHostId, state.selectedSubMode), state.selectedModel);
@@ -18599,6 +18612,7 @@
         ...(allowLocalEditOnce ? { allowLocalEditOnce: true } : {}),
         ...(turnReasoningOverride?.effort ? { reasoningEffort: turnReasoningOverride.effort } : {}),
       });
+      globalThis.hubTelemetry?.record('turn.queued', { sessionId, hostId: state.selectedHostId, model: state.selectedModel, queueLength: state.queuedTurns.length + 1 });
       if (turnReasoningOverride?.effort) clearComposerReasoningOverride(sessionId, turnReasoningOverride);
       if (state.activeSessionId === sessionId && els.promptInput.value === raw
         && state.pendingReplyTo === replyTo && state.pendingAttachments.length === attachments.length
@@ -18651,7 +18665,9 @@
     if (!draft) return;
 
     const allowLocalEditOnce = window.HubProjects?.takeLocalEditOverride(session?.sessionId);
-    await dispatchTurn({ ...draft, deliveryMode: retrySteerBody ? 'steer' : deliveryMode, retrySteerBody, allowLocalEditOnce });
+    const effectiveMode = retrySteerBody ? 'steer' : deliveryMode;
+    if (effectiveMode === 'steer') globalThis.hubTelemetry?.record('turn.steered', { turnId: state.streamingTurnId, sessionId: state.activeSessionId, hostId: state.selectedHostId, model: state.selectedModel });
+    await dispatchTurn({ ...draft, deliveryMode: effectiveMode, retrySteerBody, allowLocalEditOnce });
   }
 
   els.composerForm.addEventListener('submit', async (e) => {
@@ -18670,6 +18686,7 @@
     try {
       if (isRoomSession(activeSess)) {
         const turns = getActiveRoomStreams().filter((rs) => !rs.unsynced).map((rs) => ({ hostId: rs.hostId, turnId: rs.turnId }));
+        globalThis.hubTelemetry?.record('turn.stop_clicked', { sessionId: activeSess.sessionId, hostId: state.selectedHostId, isRoom: true, count: turns.length });
         await api(`/api/sessions/${encodeURIComponent(activeSess.sessionId)}/stop`, {
           method: 'POST', body: JSON.stringify({ turns }),
         });
@@ -18682,6 +18699,8 @@
         return;
       }
       if (!state.streamingTurnId) return;
+      const stopSnap = state.sessionStreams.get(state.activeSessionId);
+      globalThis.hubTelemetry?.record('turn.stop_clicked', { turnId: state.streamingTurnId, sessionId: state.activeSessionId, hostId: state.selectedHostId, elapsedMs: stopSnap?.startedAt ? Math.max(0, Date.now() - stopSnap.startedAt) : 0, hadFirstToken: Boolean(state.streamingText || stopSnap?.text) });
       await sendHostCommand({
         hostId: state.selectedHostId, sessionId: state.activeSessionId,
         type: 'turn.cancel', turnId: state.streamingTurnId, payload: {},
@@ -18701,6 +18720,7 @@
         type: 'turn.approval_decision', turnId: pending.turnId,
         payload: { approvalId: pending.approvalId, decision },
       });
+      globalThis.hubTelemetry?.record('approval.decided', { turnId: pending.turnId, sessionId: state.activeSessionId, hostId: pending.hostId || state.selectedHostId, decision, waitMs: pending.receivedAt ? Math.max(0, Date.now() - pending.receivedAt) : 0, toolName: pending.toolName || '' });
       if (state.pendingApproval === pending) state.pendingApproval = null;
       renderApproval();
       scheduleLiveStreamRender({ isRoom: isRoomSession(getActiveSession()), turnId: pending.turnId });
@@ -18900,13 +18920,15 @@
   }
 
   window.addEventListener('error', (event) => {
+    globalThis.hubTelemetry?.record('client.error', { kind: 'error', message: String((event && event.message) || '').slice(0, 120), viewportWidth: window.innerWidth || 0, isStandalonePwa: Boolean(window.matchMedia?.('(display-mode: standalone)')?.matches || navigator.standalone) });
     if (els.bootView && !els.bootView.classList.contains('hidden')) {
       showBootError((event && event.message) || '页面初始化发生异常，请刷新重试。');
     }
   });
   window.addEventListener('unhandledrejection', (event) => {
+    const reason = event && event.reason;
+    globalThis.hubTelemetry?.record('client.error', { kind: 'unhandledrejection', message: String((reason && reason.message) || reason || '').slice(0, 120), viewportWidth: window.innerWidth || 0, isStandalonePwa: Boolean(window.matchMedia?.('(display-mode: standalone)')?.matches || navigator.standalone) });
     if (els.bootView && !els.bootView.classList.contains('hidden')) {
-      const reason = event && event.reason;
       showBootError((reason && reason.message) || '页面初始化请求异常，请点击重试。');
     }
   });
