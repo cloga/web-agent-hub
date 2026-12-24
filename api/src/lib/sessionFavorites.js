@@ -78,6 +78,7 @@ function createFavoriteResolver(member, sessions, { hostMap, nodeMap }, now = Da
       machine, agent: node?.displayName || host?.displayName || hostId, title,
       updatedAt: [native?.updatedAt, bound?.updatedAt || bound?.createdAt].filter(Boolean).sort().at(-1) || '',
       busy: online && Boolean(native?.busy || bound?.busy || hostActive), online,
+      ...(bound?.relayOnly ? { relayOnly: true } : {}),
       ...(modelPreference ? { modelPreference } : {}),
     };
   };

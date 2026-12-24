@@ -329,3 +329,23 @@ test('favorites project source modelPreference and session creation accepts init
   assert.equal(importedWithPrefs.status, 400);
 });
 
+test('favorites project relayOnly flag for Pure Relay sessions only', async (t) => {
+  const store = await fixture(t);
+  await store.createSession({
+    sessionId: 'relay-chat',
+    hostId: 'fixture-dsh',
+    memberId: 'alpha',
+    workspaceId: 'repo',
+    title: 'Relay session',
+    relayOnly: true,
+  });
+  const relayKey = JSON.stringify(['relay-chat']);
+  assert.equal((await edit({ action: 'add', key: hubKey, revision: 0 })).status, 200);
+  assert.equal((await edit({ action: 'add', key: relayKey, revision: 1 })).status, 200);
+  const snapshot = await read();
+  const regularItem = snapshot.items.find((item) => item.key === hubKey);
+  const relayItem = snapshot.items.find((item) => item.key === relayKey);
+  assert.equal(regularItem?.relayOnly, undefined);
+  assert.equal(relayItem?.relayOnly, true);
+});
+
