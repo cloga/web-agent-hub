@@ -385,52 +385,50 @@
     return String(text || '').replace(/\r\n?/g, '\n').trim();
   }
 
-  function isMatchingRelayContent(role, aText, bText) {
+  function isMatchingRelayContent(role, aText, bText, { truncated = false } = {}) {
     const a = normalizeRelayContent(aText);
     const b = normalizeRelayContent(bText);
     if (!a || !b) return false;
     if (a === b) return true;
-    if (role === 'assistant') {
-      const shorter = a.length <= b.length ? a : b;
-      const longer = a.length <= b.length ? b : a;
-      if (shorter.length >= 40 && longer.endsWith(shorter)) {
-        return true;
-      }
-      if (a.includes('[REDACTED]') !== b.includes('[REDACTED]')) {
-        const redacted = a.includes('[REDACTED]') ? a : b;
-        const plain = redacted === a ? b : a;
-        const parts = redacted.split('[REDACTED]').filter((p) => p.length > 0);
-        if (parts.length >= 1) {
-          let cursor = 0;
-          let allMatched = true;
-          for (const part of parts) {
-            const pos = plain.indexOf(part, cursor);
-            if (pos < 0) {
-              allMatched = false;
-              break;
-            }
-            cursor = pos + part.length;
-          }
-          if (allMatched && parts.reduce((sum, p) => sum + p.length, 0) >= 32) {
-            return true;
-          }
-        }
-      }
+    const shorter = a.length <= b.length ? a : b;
+    const longer = a.length <= b.length ? b : a;
+    if (role === 'user') return (truncated || shorter.length >= 200) && shorter.length >= 40 && longer.startsWith(shorter);
+    if (role !== 'assistant') return false;
+    if (shorter.length >= 40 && (longer.endsWith(shorter) || longer.startsWith(shorter))) return true;
+    if (shorter.length >= 200 && longer.includes(shorter)) return true;
+    if (a.includes('[REDACTED]') === b.includes('[REDACTED]')) return false;
+    const redacted = a.includes('[REDACTED]') ? a : b;
+    const plain = redacted === a ? b : a;
+    const parts = redacted.split('[REDACTED]').filter(Boolean);
+    let cursor = 0;
+    for (const part of parts) {
+      const pos = plain.indexOf(part, cursor);
+      if (pos < 0) return false;
+      cursor = pos + part.length;
     }
-    return false;
+    return parts.reduce((sum, p) => sum + p.length, 0) >= 32;
+  }
+
+  function insertRelayMessageChronologically(list, entry) {
+    const entryTs = Date.parse(entry?.createdAt || '');
+    if (!Number.isFinite(entryTs)) { list.push(entry); return; }
+    let insertAt = list.length;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const ts = Date.parse(list[i]?.createdAt || '');
+      if (!Number.isFinite(ts)) continue;
+      if (ts > entryTs) insertAt = i;
+      else break;
+    }
+    list.splice(insertAt, 0, entry);
   }
 
   function findRelayMatchIndex(list, candidate, { usedIndices = null, reverse = false, allowCrossIdContent = false } = {}) {
     const isAvailable = (idx) => !usedIndices || !usedIndices.has(idx);
     const scan = (predicate) => {
       if (reverse) {
-        for (let i = list.length - 1; i >= 0; i -= 1) {
-          if (isAvailable(i) && predicate(list[i])) return i;
-        }
+        for (let i = list.length - 1; i >= 0; i -= 1) if (isAvailable(i) && predicate(list[i])) return i;
       } else {
-        for (let i = 0; i < list.length; i += 1) {
-          if (isAvailable(i) && predicate(list[i])) return i;
-        }
+        for (let i = 0; i < list.length; i += 1) if (isAvailable(i) && predicate(list[i])) return i;
       }
       return -1;
     };
@@ -443,7 +441,9 @@
       if (byTurn >= 0) return byTurn;
     }
     if (allowCrossIdContent) {
-      return scan((item) => item.role === candidate.role && isMatchingRelayContent(candidate.role, item.content, candidate.content));
+      return scan((item) => item.role === candidate.role && isMatchingRelayContent(candidate.role, item.content, candidate.content, {
+        truncated: Boolean(item.contentTruncated || candidate.contentTruncated),
+      }));
     }
     return scan((item) => !item.messageId && !candidate.messageId
       && item.role === candidate.role && item.content === candidate.content);
@@ -468,6 +468,7 @@
     if (!incoming.turnId && base.turnId) merged.turnId = base.turnId;
     if (typeof base.content === 'string' && typeof incoming.content === 'string' && base.content.length > incoming.content.length) {
       merged.content = base.content;
+      delete merged.contentTruncated;
     }
     delete merged._optimistic;
     delete merged._provisionalFinal;
@@ -613,10 +614,10 @@
             merged[i] = msg;
           }
         }
-        // Keep any newer in-memory messages not yet present in the host replay snapshot.
+        // Keep any unmatched in-memory messages in chronological order so older turns never jump after newer ones.
         for (let i = 0; i < entry.messages.length; i += 1) {
           if (!usedExisting.has(i)) {
-            merged.push(entry.messages[i]);
+            insertRelayMessageChronologically(merged, entry.messages[i]);
           }
         }
         entry.messages = merged;
