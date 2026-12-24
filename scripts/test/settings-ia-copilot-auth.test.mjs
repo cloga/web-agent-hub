@@ -326,6 +326,8 @@ test('Composer quota section gates 添加 / 管理 Copilot 账号 → button to 
   const btn1 = f1.details.querySelector('#composer-copilot-manage-accounts-btn');
   assert.ok(btn1, 'button visible for Owner + copilot-cli');
   assert.equal(btn1.textContent, '添加 / 管理 Copilot 账号 →');
+  assert.equal(btn1.classList.contains('composer-menu-option'), false, 'must stay out of .composer-menu-option typography/count');
+  assert.equal(btn1.getAttribute('role'), null, 'must not carry role=menuitem inside quota group');
   await btn1.click();
   assert.deepEqual(f1.getResult(), { managedHost: copilotHost, closed: true });
 

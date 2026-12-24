@@ -201,9 +201,7 @@
         const manageBtn = document.createElement('button');
         manageBtn.id = 'composer-copilot-manage-accounts-btn';
         manageBtn.type = 'button';
-        manageBtn.className = 'composer-menu-option composer-copilot-manage-btn';
-        manageBtn.setAttribute('role', 'menuitem');
-        manageBtn.tabIndex = -1;
+        manageBtn.className = 'composer-copilot-manage-btn';
         manageBtn.textContent = '添加 / 管理 Copilot 账号 →';
         manageBtn.addEventListener('click', (ev) => {
           ev.stopPropagation();
