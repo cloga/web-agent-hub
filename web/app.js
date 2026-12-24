@@ -10737,7 +10737,7 @@
     getQueuedTurns: () => state.queuedTurns,
     setQueuedTurns: (next) => { state.queuedTurns = next; },
     onChange: (sessionId) => { if (state.activeSessionId === sessionId) renderQueueBanner(); },
-    requestResync: (sessionId) => serverQueue.request(sessionId, 'GET'),
+    requestResync: (sessionId, resyncRequestId) => serverQueue.request(sessionId, 'GET', '', undefined, '', resyncRequestId ? { resyncRequestId } : null),
   });
   const attachmentDrafts = QueueManager.createAttachmentDraftStore();
 
@@ -10771,8 +10771,10 @@
     state.queueLocks.set(snapshot.sessionId, snapshot.editLock);
     state.queuePausedMap.set(snapshot.sessionId, nextPaused);
     state.queueRecoveredMap.set(snapshot.sessionId, nextRecovered);
-    state.queuedTurns = state.queuedTurns.filter((item) => item.sessionId !== snapshot.sessionId)
-      .concat(snapshot.queuedTurns.map((item) => ({ ...item, sessionId: snapshot.sessionId })));
+    const mappedTurns = snapshot.queuedTurns.map((item) => ({ ...item, sessionId: snapshot.sessionId }));
+    const mergedTurns = typeof relayOptimisticQueue !== 'undefined'
+      ? relayOptimisticQueue.mergeSnapshotTurns(snapshot.sessionId, mappedTurns) : mappedTurns;
+    state.queuedTurns = state.queuedTurns.filter((item) => item.sessionId !== snapshot.sessionId).concat(mergedTurns);
     if (snapshot.sessionId !== state.activeSessionId) return;
     const handoff = snapshot.recoveryHandoff;
     const recoveryStarted = handoff?.turnId && !state.sessionStreams.has(snapshot.sessionId)
@@ -14466,7 +14468,9 @@
     };
   }
 
-  async function uploadFile(file, relativePath = file.webkitRelativePath || '', sessionId = state.activeSessionId) {
+  async function uploadFile(file, relativePath = file.webkitRelativePath || '', sessionId = state.activeSessionId, isActive = null) {
+    const assertActive = () => { if (typeof isActive === 'function' && !isActive()) throw new Error('UPLOAD_CANCELLED'); };
+    assertActive();
     const presign = await api('/api/attachments/presign', {
       method: 'POST',
       body: JSON.stringify({
@@ -14477,6 +14481,7 @@
         relativePath,
       }),
     });
+    assertActive();
 
     if (presign && presign.mode === 'sas' && presign.uploadUrl) {
       const putRes = await fetch(presign.uploadUrl, {
@@ -14502,6 +14507,7 @@
     }
 
     const buf = await file.arrayBuffer();
+    assertActive();
     const bytes = new Uint8Array(buf);
     let binary = '';
     for (let i = 0; i < bytes.length; i += 0x8000) {
@@ -14555,21 +14561,17 @@
       try {
         const prepared = relayImageMode
           ? await relayImages.prepareNextRelayAttachment(file, targetList)
-          : await uploadFile(file, relativePath, uploadSessionId);
-        if (handle) {
-          handle.finish(prepared);
-        } else {
+          : await uploadFile(file, relativePath, uploadSessionId, handle ? () => handle.isActive() : null);
+        if (handle) { handle.finish(prepared); } else {
           const idx = targetList.indexOf(placeholder);
           if (idx >= 0) targetList[idx] = prepared;
         }
       } catch (err) {
-        if (handle) {
-          handle.fail();
-        } else {
+        if (handle) { handle.fail(); } else {
           const idx = targetList.indexOf(placeholder);
           if (idx >= 0) targetList.splice(idx, 1);
         }
-        errors.push(`${relativePath || file.name}: ${err.message}`);
+        if (err?.message !== 'UPLOAD_CANCELLED') errors.push(`${relativePath || file.name}: ${err.message}`);
       }
       if ((state.activeSessionId || null) === uploadSessionId) renderPendingAttachments();
     }

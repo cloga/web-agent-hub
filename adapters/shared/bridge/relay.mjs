@@ -297,11 +297,12 @@ export const relayMethods = {
     return this._relayQueueEpoch;
   },
 
-  _buildRelayQueueSnapshot(sessionId, { resync = false, acknowledgedClientItemId = '' } = {}) {
+  _buildRelayQueueSnapshot(sessionId, { resync = false, acknowledgedClientItemId = '', resyncRequestId = '' } = {}) {
     const sid = String(sessionId || '').trim();
     const state = this._getRelayQueueState(sid, { create: false });
     const items = Array.isArray(state?.items) ? state.items : [];
     const ackId = String(acknowledgedClientItemId || '').trim();
+    const reqId = String(resyncRequestId || '').trim().slice(0, 128);
     return {
       sessionId: sid,
       queuedTurns: items.map((item) => withAttachmentSummary({
@@ -319,6 +320,7 @@ export const relayMethods = {
       queueEpoch: this._getRelayQueueEpoch(),
       ...(resync ? { resync: true } : {}),
       ...(ackId ? { acknowledgedClientItemId: ackId } : {}),
+      ...(reqId ? { resyncRequestId: reqId } : {}),
       editLock: state?.editLock ? { ...state.editLock } : null,
       queueEditLock: state?.editLock ? { ...state.editLock } : null,
       queueCollapsed: Boolean(state?.collapsed),
@@ -327,7 +329,7 @@ export const relayMethods = {
     };
   },
 
-  _publishRelayQueueSnapshot(sessionId, { bumpVersion = true, resync = false, acknowledgedClientItemId = '' } = {}) {
+  _publishRelayQueueSnapshot(sessionId, { bumpVersion = true, resync = false, acknowledgedClientItemId = '', resyncRequestId = '' } = {}) {
     const sid = String(sessionId || '').trim();
     if (!sid) return null;
     const state = this._getRelayQueueState(sid, { create: true });
@@ -337,7 +339,7 @@ export const relayMethods = {
       state.version = Date.now();
     }
     lruSet(this._relayQueues, sid, state, MAX_RELAY_SESSIONS);
-    const snapshot = this._buildRelayQueueSnapshot(sid, { resync, acknowledgedClientItemId });
+    const snapshot = this._buildRelayQueueSnapshot(sid, { resync, acknowledgedClientItemId, resyncRequestId });
     this.publishToSession(sid, 'session.queue.updated', '', snapshot);
     return snapshot;
   },
@@ -422,7 +424,8 @@ export const relayMethods = {
 
     if (op === 'GET') {
       const state = this._getRelayQueueState(sid, { create: true });
-      this._publishRelayQueueSnapshot(sid, { bumpVersion: false, resync: true });
+      const resyncRequestId = typeof p.resyncRequestId === 'string' ? p.resyncRequestId.trim().slice(0, 128) : '';
+      this._publishRelayQueueSnapshot(sid, { bumpVersion: false, resync: true, resyncRequestId });
       if (state.items.length > 0) this._drainRelayQueue(sid);
       return;
     }

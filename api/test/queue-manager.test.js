@@ -1043,6 +1043,8 @@ test('createServerQueue accepts queueEpoch restarts and resync equal-version sna
 test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate/full-queue resyncs, and already-seen clientItemIds', async () => {
   const timers = new Map();
   let nextTimerId = 1;
+  let clock = 1000;
+  let reqSeq = 0;
   let rendered = 0;
   const requests = [];
   const state = { activeSessionId: 's_relay', queuedTurns: [] };
@@ -1053,9 +1055,10 @@ test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate
     },
     onSnapshot(snap) {
       relayOpt.reconcileSnapshot(snap);
+      const mapped = snap.queuedTurns.map((item) => ({ ...item, sessionId: snap.sessionId }));
       state.queuedTurns = state.queuedTurns
         .filter((item) => item.sessionId !== snap.sessionId)
-        .concat(snap.queuedTurns.map((item) => ({ ...item, sessionId: snap.sessionId })));
+        .concat(relayOpt.mergeSnapshotTurns(snap.sessionId, mapped));
       rendered += 1;
     },
   });
@@ -1063,10 +1066,14 @@ test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate
     getQueuedTurns: () => state.queuedTurns,
     setQueuedTurns: (next) => { state.queuedTurns = next; },
     onChange() { rendered += 1; },
-    requestResync: (sid) => serverQueue.request(sid, 'GET'),
+    requestResync: (sid, resyncRequestId) => serverQueue.request(sid, 'GET', '', undefined, '', resyncRequestId ? { resyncRequestId } : null),
+    now: () => clock,
+    uuid: () => `req-${++reqSeq}`,
+    delayMs: 2500,
+    maxPendingMs: 6000,
     setTimer(fn, ms) {
       const id = nextTimerId++;
-      timers.set(id, { fn: () => { timers.delete(id); fn(); }, ms });
+      timers.set(id, { id, fn: () => { timers.delete(id); fn(); }, ms });
       return id;
     },
     clearTimer(id) { timers.delete(id); },
@@ -1077,7 +1084,7 @@ test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate
     sessionId: 's_relay',
     queuedTurns: [{ id: 'q_prev', clientItemId: 'cid-prev', prompt: 'Earlier' }],
     queueVersion: 100,
-    queueEpoch: 'ep-1',
+    queueEpoch: '1798107000000_new',
     relayOnly: true,
   }, 's_relay');
   const inserted = relayOpt.applyEnqueue(
@@ -1090,48 +1097,95 @@ test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate
   assert.equal(state.queuedTurns[1]._relayOptimistic, true);
   assert.equal(state.queuedTurns[1].attachmentCount, 1);
   assert.equal(timers.size, 1);
+  const initialTimerId = [...timers.keys()][0];
 
-  // 2. Unrelated resync (e.g. delayed response from an earlier GET) must NOT cancel fallback timer
+  // 2. Unrelated snapshot / resync must preserve pending optimistic item AND must NOT restart running timer
   assert.equal(serverQueue.accept({
     sessionId: 's_relay',
     queuedTurns: [{ id: 'q_prev', clientItemId: 'cid-prev', prompt: 'Earlier' }],
     queueVersion: 100,
-    queueEpoch: 'ep-1',
+    queueEpoch: '1798107000000_new',
     resync: true,
     relayOnly: true,
   }, 's_relay'), true);
-  assert.equal(timers.size, 1, 'earlier unrelated resync must keep fallback timer armed');
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev', 'q_opt_1'], 'unacknowledged optimistic item must survive unrelated snapshot');
+  assert.equal([...timers.keys()][0], initialTimerId, 'unrelated snapshot must not reset fallback timer');
 
-  // 3. Fallback GET fires -> subsequent resync snapshot clears optimistic ghost cleanly
+  // 3. Fallback GET fires with correlated resyncRequestId -> delayed unrelated resync MUST NOT cancel it; matching resyncRequestId DOES
+  clock += 2500;
   [...timers.values()][0].fn();
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].route, '/api/sessions/s_relay/queue');
+  assert.equal(requests[0].route, '/api/sessions/s_relay/queue?resyncRequestId=req-1');
   assert.equal(requests[0].method, 'GET');
 
+  // Delayed earlier GET resync (different / missing resyncRequestId) arrives after fallback dispatch -> must NOT clear optimistic item
   assert.equal(serverQueue.accept({
     sessionId: 's_relay',
     queuedTurns: [{ id: 'q_prev', clientItemId: 'cid-prev', prompt: 'Earlier' }],
     queueVersion: 100,
-    queueEpoch: 'ep-1',
+    queueEpoch: '1798107000000_new',
     resync: true,
+    resyncRequestId: 'earlier-unrelated-req',
+    relayOnly: true,
+  }, 's_relay'), true);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev', 'q_opt_1']);
+  assert.equal(timers.size, 1);
+
+  // Matching resyncRequestId arrives -> clears optimistic item and cancels timer
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_prev', clientItemId: 'cid-prev', prompt: 'Earlier' }],
+    queueVersion: 100,
+    queueEpoch: '1798107000000_new',
+    resync: true,
+    resyncRequestId: 'req-1',
     relayOnly: true,
   }, 's_relay'), true);
   assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev']);
   assert.equal(timers.size, 0);
 
+  // 3b. Bounded deadline: if host never responds with matching resync, optimistic item expires cleanly at maxPendingMs
+  assert.equal(relayOpt.applyEnqueue(
+    's_relay',
+    { queued: true, relayOnly: true, itemId: 'q_expire' },
+    { clientItemId: 'cid-expire', prompt: 'Will expire' },
+  ), true);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev', 'q_expire']);
+  clock += 6001;
+  [...timers.values()][0].fn();
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev'], 'expired optimistic item must be pruned cleanly');
+  assert.equal(timers.size, 0);
+
+  // 3c. Unseen older timestamp-prefixed epoch arriving AFTER newer epoch must be rejected without retiring the newer epoch
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_old_host', prompt: 'Stale' }],
+    queueVersion: 999,
+    queueEpoch: '1798106000000_old',
+    relayOnly: true,
+  }, 's_relay'), false);
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_current', prompt: 'Current host alive' }],
+    queueVersion: 101,
+    queueEpoch: '1798107000000_new',
+    relayOnly: true,
+  }, 's_relay'), true);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_current']);
+
   // 4. If host already enqueued AND drained cid-2 before HTTP 202 returned -> skip optimistic insertion (no ghost)
   serverQueue.accept({
     sessionId: 's_relay',
     queuedTurns: [{ id: 'q_2', clientItemId: 'cid-2', prompt: 'Fast host' }],
-    queueVersion: 101,
-    queueEpoch: 'ep-1',
+    queueVersion: 102,
+    queueEpoch: '1798107000000_new',
     relayOnly: true,
   }, 's_relay');
   serverQueue.accept({
     sessionId: 's_relay',
     queuedTurns: [],
-    queueVersion: 102,
-    queueEpoch: 'ep-1',
+    queueVersion: 103,
+    queueEpoch: '1798107000000_new',
     acknowledgedClientItemId: 'cid-2',
     relayOnly: true,
   }, 's_relay');
@@ -1236,6 +1290,17 @@ test('real uploadFile binds originating sessionId even when activeSessionId chan
   assert.deepEqual(apiCalls, [
     { route: '/api/attachments/presign', sessionId: 's_origin' },
     { route: '/api/attachments', sessionId: 's_origin' },
+  ]);
+
+  // Logout/invalidation during presign must abort before issuing fallback POST /api/attachments
+  apiCalls.length = 0;
+  let active = true;
+  const cancelledPromise = context.uploadFile(fakeFile, '', 's_origin', () => active);
+  active = false;
+  resolvePresign({ mode: 'inline' });
+  await assert.rejects(cancelledPromise, /UPLOAD_CANCELLED/);
+  assert.deepEqual(apiCalls, [
+    { route: '/api/attachments/presign', sessionId: 's_origin' },
   ]);
 });
 
