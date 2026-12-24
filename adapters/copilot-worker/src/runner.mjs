@@ -3112,7 +3112,7 @@ export function createCopilotRunner({
           && state.errors.length === 0 && !activity.isToolInFlight() && (state.activeTools?.size || 0) === 0
           && !fleetLifecycle.needsDrain() && awaitingApprovalCount === 0
           && awaitingQuestionCount === 0 && pendingCompactions.size === 0,
-        onSettle: () => { settledViaTaskCompleteGrace = true; logger.warn('[copilot-worker] Settling Copilot SDK turn after task_complete grace window (sendAndWait did not resolve; steered autopilot requestId drift).'); }, checkBackgroundTasksActive: typeof session?.rpc?.tasks?.list === 'function' ? async () => hasActiveSdkBackgroundTasks(await session.rpc.tasks.list()) : null, onBackgroundTasksReconciled: (active) => fleetLifecycle.reconcileBackgroundTasks(active),
+        onSettle: () => { settledViaTaskCompleteGrace = true; logger.warn('[copilot-worker] Settling Copilot SDK turn after task_complete grace window (sendAndWait did not resolve; steered autopilot requestId drift).'); }, checkBackgroundTasksActive: typeof session?.rpc?.tasks?.list === 'function' ? async () => hasActiveSdkBackgroundTasks(await session.rpc.tasks.list()) : null, onBackgroundTasksReconciled: (active, opts) => fleetLifecycle.reconcileBackgroundTasks(active, opts),
       });
       const unsub = typeof session.on === 'function'
         ? session.on((ev) => {

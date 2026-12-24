@@ -1799,6 +1799,54 @@ test('task_complete settle guard respects fleet needsDrain, cancels synchronousl
   t.mock.timers.tick(100);
   assert.equal(gStaleAfterSteer.isSettled(), true, 'matching post-steer completion settles cleanly');
 
+  // Overlapping early-delivered steers: steer A's assistant.turn_start must NOT mark steer B started.
+  const gOverlapEarly = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gOverlapEarly.dispose());
+  const ea = gOverlapEarly.beginSteer({ prompt: 'early-A' });
+  const eb = gOverlapEarly.beginSteer({ prompt: 'early-B' });
+  gOverlapEarly.observe({ type: 'user.message', data: { messageId: 'msg-ea', content: 'early-A' } });
+  gOverlapEarly.observe({ type: 'assistant.turn_start', data: {} });
+  gOverlapEarly.observe({ type: 'user.message', data: { messageId: 'msg-eb', content: 'early-B' } });
+  gOverlapEarly.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  gOverlapEarly.markSteerDispatched(ea, 'msg-ea');
+  gOverlapEarly.markSteerDispatched(eb, 'msg-eb');
+  t.mock.timers.tick(500);
+  assert.equal(gOverlapEarly.isSettled(), false, 'steer A turn_start must not allow stale terminal to settle steer B');
+  gOverlapEarly.observe({ type: 'assistant.turn_start', data: {} });
+  gOverlapEarly.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'msg-eb' } });
+  t.mock.timers.tick(100);
+  assert.equal(gOverlapEarly.isSettled(), true, 'once steer B starts and completes, guard settles');
+
+  // Slow async background tasks.list() resolving inactive AFTER wake-up turn and session.idle must still re-arm and settle.
+  let resolveLateBgCheck = null;
+  const flLateBg = createFleetLifecycleTracker();
+  const gLateBg = createTaskCompleteSettleGuard({
+    graceMs: 100,
+    canSettle: () => !flLateBg.needsDrain(),
+    checkBackgroundTasksActive: () => new Promise((r) => { resolveLateBgCheck = r; }),
+    onBackgroundTasksReconciled: (active, opts) => flLateBg.reconcileBackgroundTasks(active, opts),
+  });
+  t.after(() => gLateBg.dispose());
+  for (const ev of [
+    { type: 'session.background_tasks_changed', data: {} },
+    { type: 'assistant.turn_start', data: {} },
+    { type: 'session.task_complete', data: { summary: 'wake-up completed before tasks.list resolved' } },
+    { type: 'assistant.turn_end', data: {} },
+    { type: 'session.autopilot_stopped', data: { reason: 'task_complete' } },
+    { type: 'session.idle', data: {} },
+  ]) {
+    flLateBg.observe(ev);
+    gLateBg.observe(ev);
+  }
+  t.mock.timers.tick(500);
+  assert.equal(gLateBg.isSettled(), false, 'still awaiting in-flight tasks.list()');
+  resolveLateBgCheck(false);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(flLateBg.needsDrain(), false, 'late inactive reconciliation with observed wake/idle clears drain');
+  t.mock.timers.tick(100);
+  assert.equal(gLateBg.isSettled(), true, 'late inactive tasks.list() after wake-up and idle must re-arm and settle');
+
   // Rejected steer replays terminal events that arrived while the steer was undelivered.
   const gReplay = createTaskCompleteSettleGuard({ graceMs: 100 });
   t.after(() => gReplay.dispose());
