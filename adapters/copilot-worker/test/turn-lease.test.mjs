@@ -801,6 +801,45 @@ test('SDK reclaims a silent turn at the idle deadline, not at the base lease or 
   assert.equal(run.logs.length, 0);
 });
 
+test('SDK keeps background shell tasks on toolStallTimeoutMs instead of idleTimeoutMs', async (t) => {
+  const run = await sdkTurn(t, {
+    turnTimeoutMs: 200, maxTurnTimeoutMs: 500, leaseExtendMs: 200,
+    idleTimeoutMs: 80, toolStallTimeoutMs: 250, softWrapUpMs: 0,
+  });
+  run.session.emit({ type: 'tool.execution_start', data: { toolCallId: 'bg-ps', toolName: 'powershell' } });
+  run.session.emit({ type: 'session.background_tasks_changed', data: {} });
+  run.session.emit({ type: 'tool.execution_complete', data: { toolCallId: 'bg-ps', toolName: 'powershell', success: true } });
+  run.activity('Waiting for background verification...');
+
+  // Past idleTimeoutMs (80ms) with no foreground tool in flight, but background task is active.
+  await run.tick(150);
+  assert.equal(run.aborts, 0);
+
+  // Completing before toolStallTimeoutMs (250ms) succeeds cleanly.
+  run.activity(' done.');
+  run.complete();
+  const { value, error } = await run.result;
+  assert.equal(error, undefined);
+  assert.equal(value.text, 'Waiting for background verification... done.');
+});
+
+test('SDK still enforces toolStallTimeoutMs when a background task genuinely stalls', async (t) => {
+  const run = await sdkTurn(t, {
+    turnTimeoutMs: 400, maxTurnTimeoutMs: 800, leaseExtendMs: 200,
+    idleTimeoutMs: 80, toolStallTimeoutMs: 200, softWrapUpMs: 0,
+  });
+  run.session.emit({ type: 'session.background_tasks_changed', data: {} });
+  run.activity('Background task started');
+
+  await run.tick(120);
+  assert.equal(run.aborts, 0);
+
+  await run.tick(100);
+  const { error } = await run.result;
+  assert.equal(error.code, 'TURN_TOOL_STALL_TIMEOUT');
+  assert.equal(error.partialText, 'Background task started');
+});
+
 test('SDK rejected asynchronous soft steer is ignored', async (t) => {
   const run = await sdkTurn(t);
   run.session.send = () => Promise.reject(new Error('send failed'));
