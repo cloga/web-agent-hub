@@ -129,6 +129,15 @@
     return '';
   }
 
+  function createAttachmentThumbNode(att, imageSrc, onPreview) {
+    const label = att.filename || '图片';
+    const btn = Object.assign(document.createElement('button'), { type: 'button', className: 'attachment-thumb-btn', title: `点击预览图片：${label}` });
+    btn.setAttribute('aria-label', `预览图片 ${label}`);
+    btn.appendChild(Object.assign(document.createElement('img'), { className: 'attachment-thumb', loading: 'lazy', src: imageSrc, alt: label }));
+    btn.addEventListener('click', () => onPreview({ url: imageSrc, filename: label, size: att.size || 0 }));
+    return btn;
+  }
+
   function prepareNextRelayAttachment(file, pendingAttachments) {
     const used = Array.isArray(pendingAttachments)
       ? pendingAttachments.reduce((sum, att) => sum + (att?.inline && typeof att.dataBase64 === 'string' ? att.dataBase64.length : 0), 0)
@@ -144,6 +153,7 @@
     prepareRelayInlineImage,
     prepareNextRelayAttachment,
     resolveAttachmentImageSrc,
+    createAttachmentThumbNode,
     mergeInlineAttachmentPreviews,
   };
 

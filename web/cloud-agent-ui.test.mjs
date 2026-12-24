@@ -711,12 +711,12 @@ test('syncCapabilityControls and readAdminAdapterPayload enforce capability visi
   assert.equal(localPerSessionRelay.supportsFileFetch, false);
   assert.equal(localPerSessionRelay.supportsFiles, false);
 
-  // Armed draft Pure Relay shows the topbar badge AND blocks cloud attachment/folder uploads before first session creation
+  // Armed draft Pure Relay shows the topbar badge, enables zero-cloud inline image input on attachment-capable hosts, and hides folder upload before first session creation
   ui.syncCapabilityControls(els, localCaps, { sessionId: '', hasActiveSession: false, draftRelayArmed: true });
   assert.equal(els.relayModeBadge.classList.contains('hidden'), false);
   assert.equal(els.relayModeBadge.textContent, 'Relay');
-  assert.equal(els.attachBtn.disabled, true);
-  assert.equal(els.attachBtn.title, ui.RELAY_ATTACH_TITLE);
+  assert.equal(els.attachBtn.disabled, false);
+  assert.equal(els.attachBtn.title, ui.RELAY_IMAGE_ATTACH_TITLE);
   assert.equal(els.folderBtn.classList.contains('hidden'), true);
   ui.syncCapabilityControls(els, localCaps, { sessionId: '', hasActiveSession: false, draftRelayArmed: false });
   assert.equal(els.relayModeBadge.classList.contains('hidden'), true);

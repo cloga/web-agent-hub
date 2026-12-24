@@ -6421,25 +6421,10 @@
     wrap.className = 'msg-attachments';
     for (const att of attachments) {
       const imageSrc = window.RelayInlineImages ? window.RelayInlineImages.resolveAttachmentImageSrc(att) : (att?.mime?.startsWith('image/') && att.url ? att.url : '');
-      if (imageSrc) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'attachment-thumb-btn';
-        btn.title = `点击预览图片：${att.filename || '图片'}`;
-        btn.setAttribute('aria-label', `预览图片 ${att.filename || '图片'}`);
-        const img = document.createElement('img');
-        img.className = 'attachment-thumb';
-        img.loading = 'lazy';
-        img.src = imageSrc;
-        img.alt = att.filename || '图片';
-        btn.appendChild(img);
-        btn.addEventListener('click', () => {
-          openImagePreview({ url: imageSrc, filename: att.filename || '图片', size: att.size || 0 });
-        });
-        wrap.appendChild(btn);
+      if (imageSrc && window.RelayInlineImages) {
+        wrap.appendChild(window.RelayInlineImages.createAttachmentThumbNode(att, imageSrc, openImagePreview));
       } else if (att && att.inline) {
-        const tag = Object.assign(document.createElement('span'), { className: 'attachment-link', textContent: `🖼️ ${att.filename || '图片'}（纯中继图片）` });
-        wrap.appendChild(tag);
+        wrap.appendChild(Object.assign(document.createElement('span'), { className: 'attachment-link', textContent: `🖼️ ${att.filename || '图片'}（纯中继图片）` }));
       } else if (att && att.url) {
         const useDirectRedirect = Number(att.size) > 15 * 1024 * 1024;
         const href = useDirectRedirect
@@ -15033,6 +15018,10 @@
       state.loadMessagesSeq += 1;
       hideMentionPopover();
       clearPendingReplyTo();
+      if (state.pendingAttachments.some((a) => a && a.inline)) {
+        state.pendingAttachments = [];
+        renderPendingAttachments();
+      }
       state.messages = relayStore.hasMessages(sessionId) ? relayStore.getMessages(sessionId) : getProvisionalFinals(sessionId);
       state.messagePaging = { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false };
       state.deferredRenderMessages = false;

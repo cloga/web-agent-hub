@@ -188,6 +188,9 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   if (isRelayOnly) {
     return handleRelayOnlyTurn({ session, sessionId, member, body, targetHostRecord, nodeMap });
   }
+  if (Array.isArray(body.attachments) && body.attachments.some((a) => a && typeof a === 'object' && (a.inline === true || a.dataBase64 !== undefined))) {
+    return { status: 400, jsonBody: { error: 'Inline attachments are only allowed in Pure Relay mode.', code: 'INLINE_ATTACHMENTS_RELAY_ONLY' } };
+  }
 
   const queue = require('./sessionQueue');
   if (body.deliveryMode === 'queue') return queue.enqueueSessionTurn(request, body);

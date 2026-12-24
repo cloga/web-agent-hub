@@ -1393,6 +1393,46 @@ test('Pure Relay accepts bounded inline image attachments on turns and queue wit
     }],
   });
   assert.equal(relayStore.getMessages(sessionId)[0].attachments[0].dataBase64, tinyPngBase64);
+
+  // 5. Defense-in-depth: non-relay sessions reject inline/dataBase64 attachments on both turn and queue ingress so bytes never leak to cloud storage.
+  await store.upsertHost({
+    hostId: 'normal-host-1',
+    displayName: 'Normal Host',
+    adapterType: 'copilot-cli',
+    capabilities: { workspaceMode: 'local', relayOnly: false, supportsAttachments: true },
+  });
+  const normalSessRes = await handleCreateSession(makeReq({
+    headers,
+    body: { hostId: 'normal-host-1', title: 'Normal Chat' },
+  }));
+  assert.equal(normalSessRes.status, 201);
+  const normalSessionId = normalSessRes.jsonBody.session.sessionId;
+  const nonRelayTurnRes = await handleSubmitTurn(makeReq({
+    headers,
+    params: { sessionId: normalSessionId },
+    body: {
+      prompt: 'Should reject inline image',
+      attachments: [{ inline: true, filename: 'shot.png', mime: 'image/png', dataBase64: tinyPngBase64 }],
+    },
+  }));
+  assert.equal(nonRelayTurnRes.status, 400);
+  assert.equal(nonRelayTurnRes.jsonBody.code, 'INLINE_ATTACHMENTS_RELAY_ONLY');
+  assert.equal((await store.listMessages(normalSessionId)).length, 0);
+
+  const nonRelayQueueRes = await handleSessionQueue(makeReq({
+    method: 'POST',
+    headers,
+    params: { sessionId: normalSessionId },
+    body: {
+      clientItemId: 'q-inline-reject-1',
+      prompt: 'Should reject queued inline image',
+      attachments: [{ inline: true, filename: 'shot.png', mime: 'image/png', dataBase64: tinyPngBase64 }],
+    },
+  }));
+  assert.equal(nonRelayQueueRes.status, 400);
+  assert.equal(nonRelayQueueRes.jsonBody.code, 'INLINE_ATTACHMENTS_RELAY_ONLY');
+  const normalSessionAfter = await store.getSession(normalSessionId);
+  assert.equal((normalSessionAfter.queuedTurns || []).length, 0);
 });
 
 

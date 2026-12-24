@@ -476,16 +476,13 @@
       },
       onToggle: async ({ mode, nextEnabled, session }) => {
         if (mode === 'draft') {
-          let cleared = false;
-          if (nextEnabled) {
-            saveDraft('', '');
-            cleared = clearStagedAttachments();
-          }
+          if (nextEnabled) saveDraft('', '');
+          const cleared = clearStagedAttachments();
           renderHosts();
           syncComposerActionButtons();
           showToast(nextEnabled
             ? (cleared ? '已开启新会话 Pure Relay 模式并清空待上传附件' : '已为下一条新会话开启 Pure Relay 模式')
-            : '已取消新会话 Pure Relay 模式');
+            : (cleared ? '已取消新会话 Pure Relay 模式并清空暂存附件' : '已取消新会话 Pure Relay 模式'));
           return;
         }
         if (!session?.sessionId) return;
@@ -509,6 +506,7 @@
           } else {
             const oldId = session.sessionId;
             const unsentText = els.promptInput?.value || '';
+            clearStagedAttachments();
             await createNewSession({
               hostId: session.hostId,
               workspaceId: session.workspaceId || '',
