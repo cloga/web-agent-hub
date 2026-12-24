@@ -126,6 +126,12 @@ for (const [name, src] of [
   ['web/execution-trace.js', traceJs],
   ['web/projects.js', projectsJs],
   ['web/sidebar-collapse.js', fs.readFileSync(path.join(root, 'web', 'sidebar-collapse.js'), 'utf8')],
+  ['web/attachments-preview.js', fs.readFileSync(path.join(root, 'web', 'attachments-preview.js'), 'utf8')],
+  ['web/markdown-render.js', fs.readFileSync(path.join(root, 'web', 'markdown-render.js'), 'utf8')],
+  ['web/admin-console.js', fs.readFileSync(path.join(root, 'web', 'admin-console.js'), 'utf8')],
+  ['web/work-orders-ui.js', fs.readFileSync(path.join(root, 'web', 'work-orders-ui.js'), 'utf8')],
+  ['web/work-order-detail.js', fs.readFileSync(path.join(root, 'web', 'work-order-detail.js'), 'utf8')],
+  ['web/work-order-dispatch.js', fs.readFileSync(path.join(root, 'web', 'work-order-dispatch.js'), 'utf8')],
   ['web/favorites.js', fs.readFileSync(path.join(root, 'web', 'favorites.js'), 'utf8')],
   ['web/lazy-loader.js', fs.readFileSync(path.join(root, 'web', 'lazy-loader.js'), 'utf8')],
   ['web/code-highlight.js', fs.readFileSync(path.join(root, 'web', 'code-highlight.js'), 'utf8')],
@@ -316,8 +322,17 @@ if (/\bfavorite-more\b|\bfavorite-details\b/.test(favoritesJs) || /\bfavorite-mo
     'alert', 'confirm', 'prompt', 'open', 'close', 'print', 'focus', 'blur', 'scrollTo', 'scrollBy', 'getComputedStyle', 'matchMedia', 'structuredClone',
     'window', 'document', 'navigator', 'location', 'history', 'localStorage', 'sessionStorage', 'console', 'crypto', 'performance', 'screen', 'SpeechSynthesisUtterance',
   ];
+  const extractedWebModules = [
+    'attachments-preview.js',
+    'markdown-render.js',
+    'admin-console.js',
+    'work-orders-ui.js',
+    'work-order-detail.js',
+    'work-order-dispatch.js',
+  ].map((name) => [`web/${name}`, fs.readFileSync(path.join(root, 'web', name), 'utf8')]);
   for (const [fileName, fileSrc] of [
     ['web/app.js', appJs],
+    ...extractedWebModules,
     ...(gameRoomJs !== null ? [['web/game-room.js', gameRoomJs]] : []),
     ...(mcpSettingsJs !== null ? [['web/mcp-settings.js', mcpSettingsJs]] : []),
   ]) {

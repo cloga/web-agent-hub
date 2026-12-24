@@ -107,6 +107,8 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     'composer-menus.js', 'live-stream-timeline.js', 'execution-trace.js', 'direct-history.js',
     'favorites.js', 'lazy-loader.js', 'code-highlight.js', 'cloud-agent-selectors.js',
     'cloud-agent-ui.js', 'host-switcher.js', 'sidebar-collapse.js',
+    'attachments-preview.js', 'markdown-render.js', 'admin-console.js',
+    'work-orders-ui.js', 'work-order-detail.js', 'work-order-dispatch.js',
   ].map(readWeb);
   const linkedCssNames = [...html.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']\/([a-z0-9._-]+\.css)["'][^>]*>/gi)]
     .map((m) => m[1])
