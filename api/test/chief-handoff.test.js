@@ -226,6 +226,39 @@ test('handleChiefHandoffReadback enforces auth, source ownership, receipt bindin
   assert.equal(actionReadback.status, 403);
   assert.equal(actionReadback.jsonBody.code, 'HANDOFF_READBACK_FORBIDDEN');
 
+  // Replaying the same sourceTurnId with scope='readonly' must NEVER downgrade the action receipt or leak its reply
+  await store.updateSession('s_chief', {
+    superMasterActiveTurns: { t_followup_bg_replay: { hostId: 'host-b', createdAt: new Date().toISOString() } },
+  });
+  const queuedAction = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_same_turn_replay',
+    summary: 'Queued action handoff',
+    prompt: 'Execute queued action',
+    scope: 'action',
+    userApproved: true,
+  }));
+  assert.equal(queuedAction.status, 202);
+  assert.ok(queuedAction.jsonBody.turnId);
+  await store.appendMessage('s_chief', {
+    messageId: 'm_action_secret',
+    turnId: queuedAction.jsonBody.turnId,
+    role: 'assistant',
+    content: 'SECRET_ACTION_OUTPUT',
+  });
+  const readonlyReplay = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_same_turn_replay',
+    summary: 'Readonly replay attempt',
+    prompt: 'Attempt downgrade',
+    scope: 'readonly',
+  }));
+  assert.equal(readonlyReplay.status, 202);
+  assert.notEqual(readonlyReplay.jsonBody.turnId, queuedAction.jsonBody.turnId);
+  const stillForbidden = await handleChiefHandoffReadback(makeReadbackRequest(queuedAction.jsonBody.turnId, 's_ordinary'));
+  assert.equal(stillForbidden.status, 403);
+  assert.equal(stillForbidden.jsonBody.code, 'HANDOFF_READBACK_FORBIDDEN');
+
   // Unrelated Chief messages must never be returned
   await store.appendMessage('s_chief', {
     messageId: 'm_secret_chief',

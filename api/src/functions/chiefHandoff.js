@@ -32,12 +32,19 @@ function resolveQueuedHandoffTurn(chiefSession, memberId, clientItemId) {
 
 function appendHandoffReceipt(existing, entry) {
   const list = Array.isArray(existing) ? existing.filter((r) => r && typeof r === 'object') : [];
+  let preservedScope = null;
   const filtered = list.filter((r) => {
-    if (entry.handoffTurnId && r.handoffTurnId === entry.handoffTurnId) return false;
-    if (entry.clientItemId && r.clientItemId === entry.clientItemId) return false;
+    const matchesTurn = entry.handoffTurnId && r.handoffTurnId === entry.handoffTurnId;
+    const matchesClient = entry.clientItemId && r.clientItemId === entry.clientItemId;
+    if (matchesTurn || matchesClient) {
+      if (r.scope === 'action' || (!preservedScope && r.scope)) {
+        preservedScope = r.scope;
+      }
+      return false;
+    }
     return true;
   });
-  filtered.push(entry);
+  filtered.push(preservedScope ? { ...entry, scope: preservedScope } : entry);
   return filtered.slice(-MAX_STORED_HANDOFF_RECEIPTS);
 }
 
@@ -146,8 +153,8 @@ async function handleChiefHandoff(request) {
     scope,
   });
 
-  // One handoff per source turn (idempotent clientItemId prevents agent loops/spam).
-  const clientItemId = `handoff_${sourceSessionId}_${sourceTurnId}`.slice(0, 96);
+  // One handoff per (source turn, scope) — isolating scope prevents a readonly replay from colliding with an action receipt.
+  const clientItemId = `handoff_${sourceSessionId}_${sourceTurnId}_${scope}`.slice(0, 96);
   const turnBody = {
     prompt: formattedPrompt,
     clientItemId,
@@ -181,9 +188,15 @@ async function handleChiefHandoff(request) {
       sourceTurnId,
       createdAt: new Date().toISOString(),
     };
-    await store.updateSession(sourceSessionId, {
-      chiefHandoffs: appendHandoffReceipt(sourceSession.chiefHandoffs, receipt),
-    });
+    if (typeof store.mutateSession === 'function') {
+      await store.mutateSession(sourceSessionId, (latest) => ({
+        patch: { chiefHandoffs: appendHandoffReceipt(latest.chiefHandoffs, receipt) },
+      }));
+    } else {
+      await store.updateSession(sourceSessionId, {
+        chiefHandoffs: appendHandoffReceipt(sourceSession.chiefHandoffs, receipt),
+      });
+    }
   }
 
   return {

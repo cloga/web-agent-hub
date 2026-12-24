@@ -22,7 +22,6 @@ function sleepAbortable(ms, signal) {
       finish();
     };
     const timer = setTimeout(finish, ms);
-    timer.unref?.();
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -48,6 +47,9 @@ export async function pollChiefHandoffResult(bridge, {
       return { ok: false, aborted: true, status: lastRes?.data?.status || 'running', error: 'Aborted while waiting for Chief reply.' };
     }
     const res = await fetchChiefHandoffResult(bridge, { sourceSessionId, turnId, signal });
+    if (signal?.aborted) {
+      return { ok: false, aborted: true, status: lastRes?.data?.status || 'running', error: 'Aborted while waiting for Chief reply.' };
+    }
     lastRes = res;
     if (!res?.ok) {
       return {

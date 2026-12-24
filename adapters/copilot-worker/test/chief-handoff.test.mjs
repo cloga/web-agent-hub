@@ -100,6 +100,20 @@ test('handoff_to_chief returns timedOut=true on slow readonly turn and read_chie
   assert.equal(followUp.ok, true);
   assert.equal(followUp.status, 'completed');
   assert.equal(followUp.reply, 'Finished later.');
+
+  // In-flight abort during GET readback must report aborted: true, not HTTP 500 HANDOFF_READBACK_FAILED
+  const ac = new AbortController();
+  const abortBridge = {
+    async _hubApiRequest(_method, _url, _body, opts) {
+      ac.abort();
+      return { ok: false, httpStatus: 0, error: opts?.signal?.aborted ? 'Aborted' : 'Network error' };
+    },
+  };
+  const abortedReadTool = buildReadChiefHandoffResultTool(abortBridge, { sessionId: 's_1', signal: ac.signal, pollIntervalMs: 10 });
+  const abortedRes = await abortedReadTool.execute({ turnId: 't_slow' });
+  assert.equal(abortedRes.ok, false);
+  assert.equal(abortedRes.aborted, true);
+  assert.equal(abortedRes.code, undefined);
 });
 
 test('handoff_to_chief forces explicit user approval for action scope even in autopilot mode and blocks action in readonly sessions', async () => {
