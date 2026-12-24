@@ -6060,28 +6060,34 @@
               svg.setAttribute('stroke-linecap', 'round');
               svg.setAttribute('stroke-linejoin', 'round');
               svg.setAttribute('aria-hidden', 'true');
-              if (host.adapterType === 'copilot-cli' && item.kind === 'dsh') {
-                if (item.busy) {
-                  const c = document.createElementNS(svgNs, 'circle');
-                  c.setAttribute('cx', '12');
-                  c.setAttribute('cy', '12');
-                  c.setAttribute('r', '5');
-                  c.setAttribute('fill', 'currentColor');
-                  svg.appendChild(c);
-                } else {
-                  const r = document.createElementNS(svgNs, 'rect');
-                  r.setAttribute('x', '2');
-                  r.setAttribute('y', '3');
-                  r.setAttribute('width', '20');
-                  r.setAttribute('height', '14');
-                  r.setAttribute('rx', '2');
-                  const l1 = document.createElementNS(svgNs, 'line');
-                  l1.setAttribute('x1', '8'); l1.setAttribute('y1', '21'); l1.setAttribute('x2', '16'); l1.setAttribute('y2', '21');
-                  const l2 = document.createElementNS(svgNs, 'line');
-                  l2.setAttribute('x1', '12'); l2.setAttribute('y1', '17'); l2.setAttribute('x2', '12'); l2.setAttribute('y2', '21');
-                  svg.appendChild(r); svg.appendChild(l1); svg.appendChild(l2);
-                }
+              if (host.adapterType === 'copilot-cli' && item.kind === 'dsh' && item.busy) {
+                const c = document.createElementNS(svgNs, 'circle');
+                c.setAttribute('cx', '12');
+                c.setAttribute('cy', '12');
+                c.setAttribute('r', '5');
+                c.setAttribute('fill', 'currentColor');
+                svg.appendChild(c);
+              } else if (item.relayOnly) {
+                svg.dataset.sessionIcon = 'relay';
+                const shield = document.createElementNS(svgNs, 'path');
+                shield.setAttribute('d', 'M12 3 5 6v6c0 5 3.5 8 7 9 3.5-1 7-4 7-9V6l-7-3Z');
+                const check = document.createElementNS(svgNs, 'path');
+                check.setAttribute('d', 'M9.5 12.2 11.2 14l3.5-3.8');
+                svg.append(shield, check);
+              } else if (host.adapterType === 'copilot-cli' && item.kind === 'dsh') {
+                const r = document.createElementNS(svgNs, 'rect');
+                r.setAttribute('x', '2');
+                r.setAttribute('y', '3');
+                r.setAttribute('width', '20');
+                r.setAttribute('height', '14');
+                r.setAttribute('rx', '2');
+                const l1 = document.createElementNS(svgNs, 'line');
+                l1.setAttribute('x1', '8'); l1.setAttribute('y1', '21'); l1.setAttribute('x2', '16'); l1.setAttribute('y2', '21');
+                const l2 = document.createElementNS(svgNs, 'line');
+                l2.setAttribute('x1', '12'); l2.setAttribute('y1', '17'); l2.setAttribute('x2', '12'); l2.setAttribute('y2', '21');
+                svg.appendChild(r); svg.appendChild(l1); svg.appendChild(l2);
               } else {
+                svg.dataset.sessionIcon = 'chat';
                 const p = document.createElementNS(svgNs, 'path');
                 p.setAttribute('d', 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z');
                 svg.appendChild(p);
@@ -6217,9 +6223,19 @@
                 svg.setAttribute('stroke-linecap', 'round');
                 svg.setAttribute('stroke-linejoin', 'round');
                 svg.setAttribute('aria-hidden', 'true');
-                const p = document.createElementNS(svgNs, 'path');
-                p.setAttribute('d', 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z');
-                svg.appendChild(p);
+                if (s.relayOnly) {
+                  svg.dataset.sessionIcon = 'relay';
+                  const shield = document.createElementNS(svgNs, 'path');
+                  shield.setAttribute('d', 'M12 3 5 6v6c0 5 3.5 8 7 9 3.5-1 7-4 7-9V6l-7-3Z');
+                  const check = document.createElementNS(svgNs, 'path');
+                  check.setAttribute('d', 'M9.5 12.2 11.2 14l3.5-3.8');
+                  svg.append(shield, check);
+                } else {
+                  svg.dataset.sessionIcon = 'chat';
+                  const p = document.createElementNS(svgNs, 'path');
+                  p.setAttribute('d', 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z');
+                  svg.appendChild(p);
+                }
                 iconSpan.appendChild(svg);
                 row.appendChild(iconSpan);
                 const t = document.createElement('span');
@@ -7671,7 +7687,12 @@
       add('line', { x1: 18, y1: 10, x2: 18.01, y2: 10 });
       add('path', { d: 'M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z' });
     } else if (name === 'chat') {
+      svg.dataset.sessionIcon = 'chat';
       add('path', { d: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z' });
+    } else if (name === 'chat-relay') {
+      svg.dataset.sessionIcon = 'relay';
+      add('path', { d: 'M12 3 5 6v6c0 5 3.5 8 7 9 3.5-1 7-4 7-9V6l-7-3Z' });
+      add('path', { d: 'M9.5 12.2 11.2 14l3.5-3.8' });
     } else if (name === 'users') {
       add('path', { d: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2' });
       add('circle', { cx: 9, cy: 7, r: 4 });

@@ -275,6 +275,17 @@
       return null;
     }
 
+    function isRelayFavorite(item) {
+      if (item?.relayOnly) return true;
+      const sessions = Array.isArray(state.sessions) ? state.sessions : [];
+      const source = item?.sessionId
+        ? sessions.find((s) => s.sessionId === item.sessionId)
+        : (item?.dshSessionId
+          ? sessions.find((s) => s.hostId === item.hostId && s.dshSessionId === item.dshSessionId)
+          : null);
+      return Boolean(source?.relayOnly);
+    }
+
     function resolveInheritedModelPreference(item) {
       const sessions = Array.isArray(state.sessions) ? state.sessions : [];
       const source = item.sessionId
@@ -397,7 +408,7 @@
         const copy = document.createElement('span');
         copy.className = 'favorite-copy';
         copy.append(primary, secondary);
-        button.append(createSidebarLeadingIcon('chat'), copy);
+        button.append(createSidebarLeadingIcon(isRelayFavorite(item) ? 'chat-relay' : 'chat'), copy);
         button.addEventListener('click', () => openFavorite(item));
 
         const newChatBtn = document.createElement('button');
