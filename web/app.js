@@ -1581,10 +1581,7 @@
 
       info.appendChild(title);
       info.appendChild(sub);
-      if (window.HostLoadUi) {
-        const lang = window.SidebarI18n ? window.SidebarI18n.getLanguage() : 'zh-CN';
-        window.HostLoadUi.appendSettingsTelemetry(info, ag, { language: lang });
-      }
+      window.HostLoadUi?.appendSettingsTelemetry(info, ag, { language: window.SidebarI18n?.getLanguage() || 'zh-CN' });
       row.appendChild(info);
 
       if (ag.managed) {
@@ -3536,8 +3533,7 @@
       if (els.smPolicyBtn) els.smPolicyBtn.classList.add('hidden');
       renderSuperMasterReasoningPicker();
       if (els.relayModeBadge) els.relayModeBadge.classList.add('hidden');
-      window.HostLoadUi?.renderTopbarLoadPill(els.hostLoadPill, null);
-      window.HostLoadUi?.renderComposerLoadNotice(els.hostLoadNoticeBar, { isRoom: true });
+      window.HostLoadUi?.syncHostLoadViews({ pillEl: els.hostLoadPill, noticeEl: els.hostLoadNoticeBar, isRoom: true });
       renderHostUpdateBanner(null);
       renderDevicesUpdateBadge();
       if (els.modelSelect) { els.modelSelect.classList.add('hidden'); els.modelSelect.textContent = ''; if (els.modelSelect.dataset) { els.modelSelect.dataset.baseHidden = '1'; delete els.modelSelect.dataset.capabilityDisabled; } }
@@ -3593,20 +3589,7 @@
       els.hostStatusText.textContent = '等待家里电脑上线…';
     }
     renderHostUpdateBanner(current);
-    if (window.HostLoadUi) {
-      const lang = window.SidebarI18n ? window.SidebarI18n.getLanguage() : 'zh-CN';
-      window.HostLoadUi.renderTopbarLoadPill(els.hostLoadPill, current, { language: lang });
-      window.HostLoadUi.renderComposerLoadNotice(els.hostLoadNoticeBar, {
-        host: current,
-        hosts,
-        isRoom: false,
-        language: lang,
-        onSwitchHost: async (altHost) => {
-          if (!altHost || !altHost.online) return;
-          await createNewSession({ hostId: altHost.hostId });
-        },
-      });
-    }
+    window.HostLoadUi?.syncHostLoadViews({ pillEl: els.hostLoadPill, noticeEl: els.hostLoadNoticeBar, host: current, hosts, isRoom: false, language: window.SidebarI18n?.getLanguage() || 'zh-CN', onSwitchHost: (alt) => alt?.online && createNewSession({ hostId: alt.hostId }) });
     renderDevicesUpdateBadge();
     renderModels(current);
     window.CloudAgentUi.syncCapabilityControls(els, getActiveCapabilities(current, activeSession), { sessionId: activeSession?.sessionId || '', hasActiveSession: Boolean(activeSession), draftRelayArmed: Boolean(!activeSession && typeof relaySection !== 'undefined' && relaySection?.isDraftEnabled()) });

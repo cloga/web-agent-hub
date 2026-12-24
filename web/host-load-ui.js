@@ -282,6 +282,11 @@
     }
   }
 
+  function syncHostLoadViews({ pillEl, noticeEl, host, hosts, isRoom, language, onSwitchHost } = {}) {
+    renderTopbarLoadPill(pillEl, isRoom ? null : host, { language });
+    renderComposerLoadNotice(noticeEl, { host, hosts, isRoom, language, onSwitchHost });
+  }
+
   const api = {
     classifyHostLoad,
     formatCompactLoad,
@@ -290,6 +295,7 @@
     pickAlternativeOnlineHost,
     renderTopbarLoadPill,
     renderComposerLoadNotice,
+    syncHostLoadViews,
     appendSettingsTelemetry,
   };
 
