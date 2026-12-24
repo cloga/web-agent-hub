@@ -915,11 +915,10 @@
     }
     if (state.activeSessionId && !state.sessions.some((session) => session.sessionId === state.activeSessionId)) {
       saveDraft(state.activeSessionId, els.promptInput.value);
-      saveAttachmentDraft(state.activeSessionId, state.pendingAttachments);
+      state.pendingAttachments = attachmentDrafts.switchSession(state.activeSessionId, null);
       state.activeSessionId = null;
       state.messages = [];
       state.pendingReplyTo = null;
-      state.pendingAttachments = [];
       state.pendingApproval = null;
       state.pendingQuestion = null;
       applyActiveStreamSnapshot(null);
@@ -3593,12 +3592,13 @@
       state.sessions = state.sessions.filter((s) => s.sessionId !== sessionId);
       hubFavorites.onSessionDeleted(sessionId);
       state.queuedTurns = state.queuedTurns.filter((q) => q.sessionId !== sessionId);
-      clearRelayQueueResync(sessionId);
+      relayOptimisticQueue.clearResync(sessionId);
       saveDraft(sessionId, '');
-      saveAttachmentDraft(sessionId, []);
+      attachmentDrafts.invalidate(sessionId);
       if (state.activeSessionId === sessionId) {
         state.activeSessionId = null;
-        restoreAttachmentDraft(null);
+        state.pendingAttachments = attachmentDrafts.get(null);
+        renderPendingAttachments();
         renderCopilotQuota();
         state.messages = [];
         state.streamingTurnId = null;
@@ -10419,7 +10419,6 @@
         rm.textContent = '×';
         rm.addEventListener('click', () => {
           state.pendingAttachments.splice(idx, 1);
-          if (typeof saveAttachmentDraft === 'function') saveAttachmentDraft(state.activeSessionId, state.pendingAttachments);
           renderPendingAttachments();
         });
         chip.appendChild(rm);
@@ -10734,72 +10733,18 @@
   let queueEditAcquiring = false;
   const queueDrafts = new Map();
   const serverQueue = QueueManager.createServerQueue({ api, onSnapshot: applyQueueSnapshot });
-  const relayQueueResyncTimers = new Map();
-
-  function clearRelayQueueResync(sessionId) {
-    const timer = relayQueueResyncTimers.get(sessionId);
-    if (timer) {
-      clearTimeout(timer);
-      relayQueueResyncTimers.delete(sessionId);
-    }
-  }
-
-  function scheduleRelayQueueResync(sessionId, expectedRevision, delayMs = 2500) {
-    if (!sessionId) return;
-    clearRelayQueueResync(sessionId);
-    const timer = setTimeout(() => {
-      relayQueueResyncTimers.delete(sessionId);
-      const currentRev = typeof serverQueue.getRevision === 'function' ? serverQueue.getRevision(sessionId) : -1;
-      const stillOptimistic = state.queuedTurns.some((item) => item.sessionId === sessionId && item._relayOptimistic);
-      if (stillOptimistic && currentRev === expectedRevision) {
-        serverQueue.request(sessionId, 'GET').catch(() => {});
-      }
-    }, delayMs);
-    relayQueueResyncTimers.set(sessionId, timer);
-  }
-
-  function applyRelayOptimisticEnqueue(sessionId, data, {
-    beforeRevision = -1,
-    prompt = '',
-    attachments = [],
-    subMode = '',
-    model = null,
-    executionMode = 'autopilot',
-    replyTo = null,
-  } = {}) {
-    if (!sessionId || !data?.relayOnly || !data?.queued) return false;
-    const afterRevision = typeof serverQueue.getRevision === 'function' ? serverQueue.getRevision(sessionId) : -1;
-    if (afterRevision > beforeRevision) return false;
-    const itemId = String(data.itemId || '').trim();
-    if (itemId && state.queuedTurns.some((item) => item.sessionId === sessionId && item.id === itemId)) {
-      return false;
-    }
-    const attachmentNames = Array.isArray(attachments)
-      ? attachments.map((att) => att?.relativePath || att?.filename).filter(Boolean).slice(0, 5)
-      : [];
-    const optimisticItem = {
-      id: itemId || `relay_pending_${Date.now()}`,
-      sessionId,
-      prompt: String(prompt || '').trim(),
-      createdAt: new Date().toISOString(),
-      ...(Array.isArray(attachments) && attachments.length > 0 ? {
-        attachmentCount: attachments.length,
-        attachmentNames,
-      } : {}),
-      ...(subMode ? { subMode } : {}),
-      ...(model ? { model } : {}),
-      executionMode,
-      ...(replyTo ? { replyTo } : {}),
-      _relayOptimistic: true,
-    };
-    state.queuedTurns = state.queuedTurns.concat(optimisticItem);
-    if (state.activeSessionId === sessionId) renderQueueBanner();
-    scheduleRelayQueueResync(sessionId, afterRevision);
-    return true;
-  }
+  const relayOptimisticQueue = QueueManager.createRelayOptimisticQueue({
+    getQueuedTurns: () => state.queuedTurns,
+    setQueuedTurns: (next) => { state.queuedTurns = next; },
+    onChange: (sessionId) => {
+      if (state.activeSessionId === sessionId) renderQueueBanner();
+    },
+    requestResync: (sessionId) => serverQueue.request(sessionId, 'GET'),
+  });
+  const attachmentDrafts = QueueManager.createAttachmentDraftStore();
 
   function applyQueueSnapshot(snapshot) {
-    if (typeof clearRelayQueueResync === 'function') clearRelayQueueResync(snapshot.sessionId);
+    if (typeof relayOptimisticQueue !== 'undefined') relayOptimisticQueue.reconcileSnapshot(snapshot);
     const runner = snapshot.activeRunner;
     if (Number.isSafeInteger(runner?.runnerEpoch)) {
       const index = state.sessions.findIndex((item) => item?.sessionId === snapshot.sessionId && item.isSuperMaster);
@@ -10862,19 +10807,6 @@
       ? snapshot.queueError : snapshot.queueError.message || '宿主机暂不可用，请稍后重试。'}`);
   }
 
-  function queueRecoveryFeedback(result, turnId, active) {
-    const receipt = result.recoveryResult;
-    if (!receipt) return turnId ? '这条消息的恢复状态已变更，请查看当前队列。' : '队列状态已更新。';
-    if (receipt.alreadyResolved) {
-      return `这条消息${receipt.resolvedAction === 'skipped' ? '已跳过' : '已续跑'}，无需再次操作。`;
-    }
-    if (receipt.resolvedAction === 'skipped') return '已跳过这条消息，后续队列可继续。';
-    if (result.queuedTurns.some((item) => item.recoverOfTurnId === receipt.turnId)) {
-      return active ? '续跑已加入队列，等待当前回合结束。' : '续跑已加入队列，等待宿主机接手。';
-    }
-    return '续跑请求已提交，留意消息区的新进展。';
-  }
-
   async function recoverSessionQueue(sessionId, action, turnId = '') {
     if (!sessionId) return;
     const session = state.sessions.find((item) => item.sessionId === sessionId);
@@ -10894,7 +10826,7 @@
       const result = await serverQueue.recover(sessionId, action, { turnId });
       if (state.activeSessionId === sessionId) {
         const active = state.sessionStreams.has(sessionId) || countLiveRoomStreams(sessionId) > 0;
-        showMsgActionToast(queueRecoveryFeedback(result, turnId, active), 4500);
+        showMsgActionToast(QueueManager.queueRecoveryFeedback(result, turnId, active), 4500);
         await loadMessages(sessionId, { isPoll: true });
       }
     } catch (err) {
@@ -10914,20 +10846,6 @@
         renderMessages();
       }
     }
-  }
-
-  const QUEUE_SYNC_RETRY_DELAYS_MS = [1500, 3000, 6000];
-  const queueSyncRetry = { sessionId: '', attempt: 0, timer: null, failed: false };
-
-  function clearQueueSyncRetry(sessionId = '') {
-    if (sessionId && queueSyncRetry.sessionId && queueSyncRetry.sessionId !== sessionId) return;
-    if (queueSyncRetry.timer) {
-      clearTimeout(queueSyncRetry.timer);
-      queueSyncRetry.timer = null;
-    }
-    queueSyncRetry.attempt = 0;
-    queueSyncRetry.failed = false;
-    if (!sessionId || queueSyncRetry.sessionId === sessionId) queueSyncRetry.sessionId = '';
   }
 
   function clearQueueSyncError() {
@@ -10984,46 +10902,16 @@
         (workspace.sessions || []).some((item) => item.sessionId === session.dshSessionId));
   }
 
-  async function refreshQueue(sessionId, { resetRetry = false } = {}) {
-    if (!sessionId) return;
-    if (resetRetry || queueSyncRetry.sessionId !== sessionId) {
-      if (queueSyncRetry.timer) {
-        clearTimeout(queueSyncRetry.timer);
-        queueSyncRetry.timer = null;
-      }
-      queueSyncRetry.sessionId = sessionId;
-      queueSyncRetry.attempt = 0;
-    }
-    try {
-      await queueRequest(sessionId);
-      clearQueueSyncRetry(sessionId);
-      if (state.activeSessionId === sessionId) clearQueueSyncError();
-    } catch (err) {
-      if (state.activeSessionId !== sessionId) {
-        clearQueueSyncRetry(sessionId);
-        return;
-      }
-      queueSyncRetry.sessionId = sessionId;
-      queueSyncRetry.failed = true;
-      const friendly = formatSyncNetworkError(err, '请稍后重试');
-      queueEditError(`同步队列失败：${friendly}`, { retrySessionId: sessionId });
-      const canRetry = isTransientNetworkError(err)
-        && queueSyncRetry.attempt < QUEUE_SYNC_RETRY_DELAYS_MS.length
-        && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-        && (typeof navigator === 'undefined' || navigator.onLine !== false);
-      if (canRetry) {
-        const delayMs = QUEUE_SYNC_RETRY_DELAYS_MS[queueSyncRetry.attempt];
-        queueSyncRetry.attempt += 1;
-        if (queueSyncRetry.timer) clearTimeout(queueSyncRetry.timer);
-        queueSyncRetry.timer = setTimeout(() => {
-          queueSyncRetry.timer = null;
-          if (state.activeSessionId === sessionId && queueSyncRetry.failed) {
-            refreshQueue(sessionId);
-          }
-        }, delayMs);
-      }
-    }
-  }
+  const queueSync = QueueManager.createQueueSyncController({
+    getActiveSessionId: () => state.activeSessionId,
+    requestQueue: (sessionId) => queueRequest(sessionId),
+    clearError: clearQueueSyncError,
+    showError: queueEditError,
+    formatNetworkError: formatSyncNetworkError,
+    isTransientError: isTransientNetworkError,
+  });
+  const queueSyncRetry = queueSync.state;
+  const refreshQueue = queueSync.refresh;
 
   async function beginQueueEdit(item) {
     if (queueEdit || queueEditAcquiring) return;
@@ -12076,26 +11964,6 @@
   function draftStorageKey(sessionId) {
     const mid = (state.member && state.member.memberId) || 'guest';
     return `web_agent_hub_draft:${mid}:${sessionId || 'new'}`;
-  }
-
-  const sessionDraftAttachments = new Map();
-
-  function attachmentDraftKey(sessionId) {
-    return sessionId || '__new__';
-  }
-
-  function saveAttachmentDraft(sessionId, list) {
-    const key = attachmentDraftKey(sessionId);
-    const retained = Array.isArray(list) ? list.filter((att) => att && !att.inline) : [];
-    if (retained.length > 0) sessionDraftAttachments.set(key, retained);
-    else sessionDraftAttachments.delete(key);
-  }
-
-  function restoreAttachmentDraft(sessionId) {
-    const key = attachmentDraftKey(sessionId);
-    const saved = sessionDraftAttachments.get(key);
-    state.pendingAttachments = Array.isArray(saved) ? saved.slice() : [];
-    renderPendingAttachments();
   }
 
   function readDraft(sessionId) {
@@ -13787,8 +13655,8 @@
       state.loadMessagesSeq += 1;
       hideMentionPopover();
       clearPendingReplyTo();
-      saveAttachmentDraft(prevSessionId, state.pendingAttachments);
-      restoreAttachmentDraft(sessionId);
+      state.pendingAttachments = attachmentDrafts.switchSession(prevSessionId, sessionId);
+      renderPendingAttachments();
       state.messages = relayStore.hasMessages(sessionId) ? relayStore.getMessages(sessionId) : getProvisionalFinals(sessionId);
       state.messagePaging = { hasMore: false, nextBeforeCursor: null, loading: false, hasNewer: false, viewingOlder: false };
       state.deferredRenderMessages = false;
@@ -14600,11 +14468,11 @@
     };
   }
 
-  async function uploadFile(file, relativePath = file.webkitRelativePath || '') {
+  async function uploadFile(file, relativePath = file.webkitRelativePath || '', sessionId = state.activeSessionId) {
     const presign = await api('/api/attachments/presign', {
       method: 'POST',
       body: JSON.stringify({
-        ...(state.activeSessionId ? { sessionId: state.activeSessionId } : {}),
+        ...(sessionId ? { sessionId } : {}),
         filename: file.name,
         mime: file.type || '',
         size: file.size,
@@ -14645,7 +14513,7 @@
     return api('/api/attachments', {
       method: 'POST',
       body: JSON.stringify({
-        ...(state.activeSessionId ? { sessionId: state.activeSessionId } : {}),
+        ...(sessionId ? { sessionId } : {}),
         filename: file.name,
         mime: file.type || 'application/octet-stream',
         relativePath,
@@ -14662,41 +14530,49 @@
     if (!relayImageMode && ((caps && !caps.allowCloudUpload) || draftRelay)) { showMsgActionToast(window.CloudAgentUi.RELAY_ATTACH_TITLE); return; }
     if (relayImageMode && isFolder) { showMsgActionToast('Pure Relay 模式不支持文件夹上传，仅支持纯中继图片。'); return; }
     const filtered = isFolder ? rawFiles.filter((f) => f && f.size > 0 && !shouldSkipFolderFile(f)) : rawFiles.filter((f) => f && f.size > 0);
+    const uploadSessionId = state.activeSessionId || null;
+    const draftStore = typeof attachmentDrafts !== 'undefined' ? attachmentDrafts : null;
+    if (draftStore) state.pendingAttachments = draftStore.get(uploadSessionId);
+    const targetList = state.pendingAttachments;
     const maxSlots = relayImageMode ? relayImages.MAX_RELAY_INLINE_ATTACHMENTS : MAX_TURN_ATTACHMENTS;
-    const availableSlots = Math.max(0, maxSlots - state.pendingAttachments.length);
+    const availableSlots = Math.max(0, maxSlots - targetList.length);
     const batch = filtered.slice(0, availableSlots);
     const skippedCount = filtered.length - batch.length;
     const errors = [];
-    const usedLowerSet = new Set(state.pendingAttachments.map((att) => (
+    const usedLowerSet = new Set(targetList.map((att) => (
       String(att.relativePath || att.filename).replace(/\\/g, '/').toLowerCase()
     )));
-    const uploadSessionId = state.activeSessionId || null;
-    const targetList = state.pendingAttachments;
     // Reserve the entire batch before awaiting uploads, including concurrent paste events.
     const staged = batch.map((originalFile) => {
       const { file, relativePath } = allocateUniqueAttachmentFile(originalFile, usedLowerSet);
       const placeholder = { filename: file.name, relativePath, uploading: true };
-      targetList.push(placeholder);
-      return { file, relativePath, placeholder };
+      const handle = draftStore ? draftStore.beginUpload(uploadSessionId, placeholder) : null;
+      if (!handle) targetList.push(placeholder);
+      return { file, relativePath, placeholder, handle };
     });
     renderPendingAttachments();
 
-    for (const { file, relativePath, placeholder } of staged) {
+    for (const { file, relativePath, placeholder, handle } of staged) {
       try {
         const prepared = relayImageMode
           ? await relayImages.prepareNextRelayAttachment(file, targetList)
-          : await uploadFile(file, relativePath);
-        const idx = targetList.indexOf(placeholder);
-        if (idx >= 0) targetList[idx] = prepared;
+          : await uploadFile(file, relativePath, uploadSessionId);
+        if (handle) {
+          handle.finish(prepared);
+        } else {
+          const idx = targetList.indexOf(placeholder);
+          if (idx >= 0) targetList[idx] = prepared;
+        }
       } catch (err) {
-        const idx = targetList.indexOf(placeholder);
-        if (idx >= 0) targetList.splice(idx, 1);
+        if (handle) {
+          handle.fail();
+        } else {
+          const idx = targetList.indexOf(placeholder);
+          if (idx >= 0) targetList.splice(idx, 1);
+        }
         errors.push(`${relativePath || file.name}: ${err.message}`);
       }
-      if (typeof saveAttachmentDraft === 'function') saveAttachmentDraft(uploadSessionId, targetList);
-      if ((state.activeSessionId || null) === uploadSessionId && state.pendingAttachments === targetList) {
-        renderPendingAttachments();
-      }
+      if ((state.activeSessionId || null) === uploadSessionId) renderPendingAttachments();
     }
 
     if (skippedCount > 0) {
@@ -15260,8 +15136,9 @@
     state.authMethod = null;
     state.sessions = [];
     composerReasoningOverrides.clear();
-    sessionDraftAttachments.clear();
-    state.pendingAttachments = [];
+    relayOptimisticQueue.clearAll();
+    attachmentDrafts.clearAll();
+    state.pendingAttachments = attachmentDrafts.get(null);
     renderPendingAttachments();
     state.activeSessionId = null;
     closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
@@ -16158,9 +16035,13 @@
     if (!prompt && state.pendingAttachments.length === 0) return null;
     const attachments = state.pendingAttachments.slice();
     const replyTo = state.pendingReplyTo ? { ...state.pendingReplyTo } : null;
-    state.pendingAttachments = [];
+    if (typeof attachmentDrafts !== 'undefined') {
+      attachmentDrafts.removeSent(state.activeSessionId, attachments);
+      state.pendingAttachments = attachmentDrafts.get(state.activeSessionId);
+    } else {
+      state.pendingAttachments = [];
+    }
     state.pendingReplyTo = null;
-    if (typeof saveAttachmentDraft === 'function') saveAttachmentDraft(state.activeSessionId, []);
     els.promptInput.value = '';
     autoResizePrompt();
     renderPendingAttachments();
@@ -16202,7 +16083,7 @@
       const queueReplyTo = replyTo ? {
         messageId: replyTo.messageId, role: replyTo.role, senderName: replyTo.senderName, excerpt: replyTo.snippet,
       } : null;
-      const beforeRevision = typeof serverQueue.getRevision === 'function' ? serverQueue.getRevision(sessionId) : -1;
+      let sentClientItemId = '';
       const data = await serverQueue.append(sessionId, {
         prompt: raw.trim(), attachments,
         replyTo: queueReplyTo,
@@ -16213,10 +16094,13 @@
         ...(typeof fleetSection !== 'undefined' ? fleetSection.payloadFor(activeSession, queueExecMode, raw.trim()) : {}),
         ...(allowLocalEditOnce ? { allowLocalEditOnce: true } : {}),
         ...(turnReasoningOverride?.effort ? { reasoningEffort: turnReasoningOverride.effort } : {}),
+      }, (payload) => {
+        sentClientItemId = payload.clientItemId || '';
+        return serverQueue.request(sessionId, 'POST', '', payload);
       });
-      if (data?.relayOnly && data?.queued && typeof applyRelayOptimisticEnqueue === 'function') {
-        applyRelayOptimisticEnqueue(sessionId, data, {
-          beforeRevision,
+      if (data?.relayOnly && data?.queued && typeof relayOptimisticQueue !== 'undefined') {
+        relayOptimisticQueue.applyEnqueue(sessionId, data, {
+          clientItemId: sentClientItemId,
           prompt: raw.trim(),
           attachments,
           subMode: state.selectedSubMode || '',
@@ -16231,6 +16115,9 @@
         && state.pendingReplyTo === replyTo && state.pendingAttachments.length === attachments.length
         && attachments.every((item, index) => state.pendingAttachments[index] === item)) {
         consumeComposerDraft();
+      } else if (typeof attachmentDrafts !== 'undefined') {
+        attachmentDrafts.removeSent(sessionId, attachments);
+        if (state.activeSessionId === sessionId) renderPendingAttachments();
       }
       if (data.phaseChange) {
         serverQueue.accept(data, data.phaseChange.sessionId);

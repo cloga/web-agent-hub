@@ -48,11 +48,21 @@
 
   function createServerQueue({ api, onSnapshot, uuid = () => globalThis.crypto.randomUUID() }) {
     const revisions = new Map();
+    const epochs = new Map();
     const pending = new Map();
     const lockToken = uuid();
-    function accept(snapshot, sessionId = snapshot?.sessionId) {
-      if (!isQueueSnapshot(snapshot, sessionId) || snapshot.queueVersion <= (revisions.get(sessionId) ?? -1)) return false;
+    function accept(snapshot, sessionId = snapshot?.sessionId, { allowEqual = false } = {}) {
+      if (!isQueueSnapshot(snapshot, sessionId)) return false;
+      const incomingEpoch = typeof snapshot.queueEpoch === 'string' && snapshot.queueEpoch ? snapshot.queueEpoch : null;
+      const prevEpoch = epochs.get(sessionId) ?? null;
+      const epochChanged = Boolean(incomingEpoch && prevEpoch !== incomingEpoch);
+      const prevRev = revisions.get(sessionId) ?? -1;
+      const acceptEqual = Boolean(allowEqual || snapshot.resync === true);
+      if (!epochChanged && (acceptEqual ? snapshot.queueVersion < prevRev : snapshot.queueVersion <= prevRev)) {
+        return false;
+      }
       revisions.set(sessionId, snapshot.queueVersion);
+      if (incomingEpoch) epochs.set(sessionId, incomingEpoch);
       onSnapshot(snapshot);
       return true;
     }
@@ -189,12 +199,337 @@
     else content.prepend(chip);
   }
 
+  function createRelayOptimisticQueue({
+    getQueuedTurns,
+    setQueuedTurns,
+    onChange,
+    requestResync,
+    delayMs = 2500,
+    setTimer = (fn, ms) => setTimeout(fn, ms),
+    clearTimer = (id) => clearTimeout(id),
+  }) {
+    const timers = new Map();
+    const pendingClientIds = new Map();
+
+    function clearResync(sessionId) {
+      const timer = timers.get(sessionId);
+      if (timer) {
+        clearTimer(timer);
+        timers.delete(sessionId);
+      }
+    }
+
+    function scheduleResync(sessionId) {
+      if (!sessionId) return;
+      clearResync(sessionId);
+      const timer = setTimer(() => {
+        timers.delete(sessionId);
+        const queued = getQueuedTurns() || [];
+        const hasPending = Boolean(pendingClientIds.get(sessionId)?.size)
+          || queued.some((item) => item.sessionId === sessionId && item._relayOptimistic);
+        if (hasPending) {
+          Promise.resolve(requestResync(sessionId)).catch(() => {});
+        }
+      }, delayMs);
+      timers.set(sessionId, timer);
+    }
+
+    function reconcileSnapshot(snapshot) {
+      const sessionId = snapshot?.sessionId;
+      if (!sessionId) return;
+      if (snapshot.resync === true) {
+        pendingClientIds.delete(sessionId);
+        clearResync(sessionId);
+        return;
+      }
+      const pending = pendingClientIds.get(sessionId);
+      if (!pending || pending.size === 0) {
+        clearResync(sessionId);
+        return;
+      }
+      const turns = Array.isArray(snapshot.queuedTurns) ? snapshot.queuedTurns : [];
+      for (const item of turns) {
+        if (item?.clientItemId) pending.delete(item.clientItemId);
+        if (item?.id) pending.delete(item.id);
+      }
+      if (pending.size === 0) {
+        pendingClientIds.delete(sessionId);
+        clearResync(sessionId);
+      } else {
+        scheduleResync(sessionId);
+      }
+    }
+
+    function applyEnqueue(sessionId, data, {
+      clientItemId = '',
+      prompt = '',
+      attachments = [],
+      subMode = '',
+      model = null,
+      executionMode = 'autopilot',
+      replyTo = null,
+    } = {}) {
+      if (!sessionId || !data?.relayOnly || !data?.queued) return false;
+      const itemId = String(data.itemId || '').trim();
+      const correlationId = String(clientItemId || '').trim();
+      const current = getQueuedTurns() || [];
+      const alreadyPresent = current.some((item) => item.sessionId === sessionId && (
+        (itemId && item.id === itemId)
+        || (correlationId && (item.clientItemId === correlationId || item.id === correlationId))
+      ));
+      if (alreadyPresent) return false;
+
+      const trackKey = correlationId || itemId;
+      if (trackKey) {
+        let pending = pendingClientIds.get(sessionId);
+        if (!pending) {
+          pending = new Set();
+          pendingClientIds.set(sessionId, pending);
+        }
+        pending.add(trackKey);
+      }
+      const attachmentNames = Array.isArray(attachments)
+        ? attachments.map((att) => att?.relativePath || att?.filename).filter(Boolean).slice(0, 5)
+        : [];
+      const optimisticItem = {
+        id: itemId || correlationId || `relay_pending_${Date.now()}`,
+        ...(correlationId ? { clientItemId: correlationId } : {}),
+        sessionId,
+        prompt: String(prompt || '').trim(),
+        createdAt: new Date().toISOString(),
+        ...(Array.isArray(attachments) && attachments.length > 0 ? {
+          attachmentCount: attachments.length,
+          attachmentNames,
+        } : {}),
+        ...(subMode ? { subMode } : {}),
+        ...(model ? { model } : {}),
+        executionMode,
+        ...(replyTo ? { replyTo } : {}),
+        _relayOptimistic: true,
+      };
+      setQueuedTurns(current.concat(optimisticItem));
+      if (typeof onChange === 'function') onChange(sessionId);
+      scheduleResync(sessionId);
+      return true;
+    }
+
+    function clearAll() {
+      for (const timer of timers.values()) clearTimer(timer);
+      timers.clear();
+      pendingClientIds.clear();
+    }
+
+    return { applyEnqueue, reconcileSnapshot, clearResync, clearAll };
+  }
+
+  function createAttachmentDraftStore() {
+    const drafts = new Map();
+    const generations = new Map();
+    const activeUploads = new Map();
+    let globalGen = 0;
+
+    const keyOf = (sessionId) => sessionId || '__new__';
+    const genOf = (key) => generations.get(key) || 0;
+
+    function pruneIfIdleEmpty(key) {
+      const list = drafts.get(key);
+      if (list && list.length === 0 && !(activeUploads.get(key) > 0)) {
+        drafts.delete(key);
+      }
+    }
+
+    function get(sessionId) {
+      const key = keyOf(sessionId);
+      let list = drafts.get(key);
+      if (!list) {
+        list = [];
+        drafts.set(key, list);
+      }
+      return list;
+    }
+
+    function stripInlineInPlace(list) {
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        if (!list[i] || list[i].inline) list.splice(i, 1);
+      }
+    }
+
+    function switchSession(prevSessionId, nextSessionId) {
+      const prevKey = keyOf(prevSessionId);
+      const prevList = drafts.get(prevKey);
+      if (prevList) {
+        stripInlineInPlace(prevList);
+        pruneIfIdleEmpty(prevKey);
+      }
+      const nextList = get(nextSessionId);
+      stripInlineInPlace(nextList);
+      return nextList;
+    }
+
+    function beginUpload(sessionId, placeholder) {
+      const key = keyOf(sessionId);
+      const capturedGlobal = globalGen;
+      const capturedGen = genOf(key);
+      const list = get(sessionId);
+      list.push(placeholder);
+      activeUploads.set(key, (activeUploads.get(key) || 0) + 1);
+      let settled = false;
+      const release = () => {
+        if (settled) return false;
+        settled = true;
+        if (capturedGlobal !== globalGen || capturedGen !== genOf(key)) return false;
+        const count = Math.max(0, (activeUploads.get(key) || 1) - 1);
+        if (count > 0) activeUploads.set(key, count);
+        else activeUploads.delete(key);
+        return true;
+      };
+      return {
+        finish(uploaded) {
+          if (!release()) return false;
+          const current = drafts.get(key);
+          if (!current) return false;
+          const idx = current.indexOf(placeholder);
+          if (idx >= 0) current[idx] = uploaded;
+          pruneIfIdleEmpty(key);
+          return idx >= 0;
+        },
+        fail() {
+          if (!release()) return false;
+          const current = drafts.get(key);
+          if (!current) return false;
+          const idx = current.indexOf(placeholder);
+          if (idx >= 0) current.splice(idx, 1);
+          pruneIfIdleEmpty(key);
+          return idx >= 0;
+        },
+      };
+    }
+
+    function removeSent(sessionId, sentItems) {
+      if (!Array.isArray(sentItems) || sentItems.length === 0) return;
+      const key = keyOf(sessionId);
+      const list = drafts.get(key);
+      if (!list || list.length === 0) return;
+      const sentRefs = new Set(sentItems);
+      const sentIds = new Set(sentItems.map((a) => a && (a.attachmentId || a.blobKey)).filter(Boolean));
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const item = list[i];
+        const id = item && (item.attachmentId || item.blobKey);
+        if (sentRefs.has(item) || (id && sentIds.has(id))) {
+          list.splice(i, 1);
+        }
+      }
+      pruneIfIdleEmpty(key);
+    }
+
+    function invalidate(sessionId) {
+      const key = keyOf(sessionId);
+      generations.set(key, genOf(key) + 1);
+      activeUploads.delete(key);
+      drafts.delete(key);
+    }
+
+    function clearAll() {
+      globalGen += 1;
+      drafts.clear();
+      generations.clear();
+      activeUploads.clear();
+    }
+
+    return { get, switchSession, beginUpload, removeSent, invalidate, clearAll };
+  }
+
+  function queueRecoveryFeedback(result, turnId, active) {
+    const receipt = result.recoveryResult;
+    if (!receipt) return turnId ? '这条消息的恢复状态已变更，请查看当前队列。' : '队列状态已更新。';
+    if (receipt.alreadyResolved) {
+      return `这条消息${receipt.resolvedAction === 'skipped' ? '已跳过' : '已续跑'}，无需再次操作。`;
+    }
+    if (receipt.resolvedAction === 'skipped') return '已跳过这条消息，后续队列可继续。';
+    if (result.queuedTurns.some((item) => item.recoverOfTurnId === receipt.turnId)) {
+      return active ? '续跑已加入队列，等待当前回合结束。' : '续跑已加入队列，等待宿主机接手。';
+    }
+    return '续跑请求已提交，留意消息区的新进展。';
+  }
+
+  function createQueueSyncController({
+    getActiveSessionId,
+    requestQueue,
+    clearError,
+    showError,
+    formatNetworkError,
+    isTransientError,
+    delaysMs = [1500, 3000, 6000],
+    setTimeoutImpl = setTimeout,
+    clearTimeoutImpl = clearTimeout,
+  }) {
+    const state = { sessionId: '', attempt: 0, timer: null, failed: false };
+
+    function clear(sessionId = '') {
+      if (sessionId && state.sessionId && state.sessionId !== sessionId) return;
+      if (state.timer) {
+        clearTimeoutImpl(state.timer);
+        state.timer = null;
+      }
+      state.attempt = 0;
+      state.failed = false;
+      if (!sessionId || state.sessionId === sessionId) state.sessionId = '';
+    }
+
+    async function refresh(sessionId, { resetRetry = false } = {}) {
+      if (!sessionId) return;
+      if (resetRetry || state.sessionId !== sessionId) {
+        if (state.timer) {
+          clearTimeoutImpl(state.timer);
+          state.timer = null;
+        }
+        state.sessionId = sessionId;
+        state.attempt = 0;
+      }
+      try {
+        await requestQueue(sessionId);
+        clear(sessionId);
+        if (getActiveSessionId() === sessionId) clearError();
+      } catch (err) {
+        if (getActiveSessionId() !== sessionId) {
+          clear(sessionId);
+          return;
+        }
+        state.sessionId = sessionId;
+        state.failed = true;
+        const friendly = formatNetworkError(err, '请稍后重试');
+        showError(`同步队列失败：${friendly}`, { retrySessionId: sessionId });
+        const canRetry = isTransientError(err)
+          && state.attempt < delaysMs.length
+          && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
+          && (typeof navigator === 'undefined' || navigator.onLine !== false);
+        if (canRetry) {
+          const delayMs = delaysMs[state.attempt];
+          state.attempt += 1;
+          if (state.timer) clearTimeoutImpl(state.timer);
+          state.timer = setTimeoutImpl(() => {
+            state.timer = null;
+            if (getActiveSessionId() === sessionId && state.failed) {
+              refresh(sessionId);
+            }
+          }, delayMs);
+        }
+      }
+    }
+
+    return { state, clear, refresh };
+  }
+
   return {
     moveQueuedTurn,
     editQueuedTurn,
     isQueueEditing,
     isQueueSnapshot,
     createServerQueue,
+    createRelayOptimisticQueue,
+    createAttachmentDraftStore,
+    queueRecoveryFeedback,
+    createQueueSyncController,
     compactQuoteExcerpt,
     summarizeQueuedTurn,
     renderQuote,

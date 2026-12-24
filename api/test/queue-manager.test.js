@@ -1021,117 +1021,188 @@ test('real connectRealtime re-syncs session via loadMessages when joinGroup ACK 
   assert.equal(loadCalls[0].opts?.isPoll, true);
 });
 
-test('real applyRelayOptimisticEnqueue renders HTTP 202 relay queue items, avoids ghost duplicates, and triggers fallback GET', async () => {
+test('createServerQueue accepts queueEpoch restarts and resync equal-version snapshots while rejecting stale same-epoch versions', () => {
+  const snapshots = [];
+  const queue = controller(async () => ({}), (snap) => snapshots.push(snap));
+
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('one')], queueVersion: 500, queueEpoch: 'ep-1', relayOnly: true }, 's_ep'), true);
+  // Same epoch, equal version without resync -> rejected
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [], queueVersion: 500, queueEpoch: 'ep-1', relayOnly: true }, 's_ep'), false);
+  // Same epoch, lower version even with resync -> rejected
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [], queueVersion: 499, queueEpoch: 'ep-1', resync: true, relayOnly: true }, 's_ep'), false);
+  // Same epoch, equal version WITH resync: true -> accepted (clears optimistic ghost after duplicate/full-queue rejection)
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('one')], queueVersion: 500, queueEpoch: 'ep-1', resync: true, relayOnly: true }, 's_ep'), true);
+  // New host queueEpoch with lower queueVersion (restart / clock rollback) -> accepted
+  assert.equal(queue.accept({ sessionId: 's_ep', queuedTurns: [turn('after-restart')], queueVersion: 1, queueEpoch: 'ep-2', relayOnly: true }, 's_ep'), true);
+  assert.equal(snapshots.at(-1).queuedTurns[0].prompt, 'after-restart');
+});
+
+test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate/full-queue resyncs, and already-seen clientItemIds', async () => {
   const timers = new Map();
   let nextTimerId = 1;
   let rendered = 0;
   const requests = [];
-  const state = { activeSessionId: 's_relay', queuedTurns: [], sessions: [] };
+  const state = { activeSessionId: 's_relay', queuedTurns: [] };
   const serverQueue = QueueManager.createServerQueue({
-    api: async (path, opts) => {
-      requests.push({ path, method: opts.method });
+    api: async (route, opts) => {
+      requests.push({ route, method: opts.method });
       return { sessionId: 's_relay', queuedTurns: [], queueVersion: -1, relayOnly: true };
     },
     onSnapshot(snap) {
-      context.clearRelayQueueResync(snap.sessionId);
+      relayOpt.reconcileSnapshot(snap);
       state.queuedTurns = state.queuedTurns
         .filter((item) => item.sessionId !== snap.sessionId)
         .concat(snap.queuedTurns.map((item) => ({ ...item, sessionId: snap.sessionId })));
       rendered += 1;
     },
   });
-  const context = actualFunctions(['clearRelayQueueResync', 'scheduleRelayQueueResync', 'applyRelayOptimisticEnqueue'], {
-    state,
-    serverQueue,
-    relayQueueResyncTimers: new Map(),
-    renderQueueBanner() { rendered += 1; },
-    setTimeout(fn, ms) { const id = nextTimerId++; timers.set(id, { fn, ms }); return id; },
-    clearTimeout(id) { timers.delete(id); },
+  const relayOpt = QueueManager.createRelayOptimisticQueue({
+    getQueuedTurns: () => state.queuedTurns,
+    setQueuedTurns: (next) => { state.queuedTurns = next; },
+    onChange() { rendered += 1; },
+    requestResync: (sid) => serverQueue.request(sid, 'GET'),
+    setTimer(fn, ms) {
+      const id = nextTimerId++;
+      timers.set(id, { fn: () => { timers.delete(id); fn(); }, ms });
+      return id;
+    },
+    clearTimer(id) { timers.delete(id); },
   });
 
-  // 1. HTTP 202 before host WebPubSub snapshot -> optimistic item renders immediately and schedules fallback GET
-  const inserted = context.applyRelayOptimisticEnqueue(
+  // 1. Unrelated snapshot arrives while POST is in flight (different item) -> optimistic enqueue still renders and arms fallback GET
+  serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_prev', clientItemId: 'cid-prev', prompt: 'Earlier' }],
+    queueVersion: 100,
+    queueEpoch: 'ep-1',
+    relayOnly: true,
+  }, 's_relay');
+  const inserted = relayOpt.applyEnqueue(
     's_relay',
     { queued: true, relayOnly: true, itemId: 'q_opt_1' },
-    { beforeRevision: serverQueue.getRevision('s_relay'), prompt: 'Follow-up question', attachments: [{ filename: 'shot.png' }] },
+    { clientItemId: 'cid-1', prompt: 'Follow-up question', attachments: [{ filename: 'shot.png' }] },
   );
   assert.equal(inserted, true);
-  assert.equal(state.queuedTurns.length, 1);
-  assert.equal(state.queuedTurns[0].id, 'q_opt_1');
-  assert.equal(state.queuedTurns[0].prompt, 'Follow-up question');
-  assert.equal(state.queuedTurns[0].attachmentCount, 1);
-  assert.equal(state.queuedTurns[0]._relayOptimistic, true);
-  assert.equal(rendered, 1);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev', 'q_opt_1']);
+  assert.equal(state.queuedTurns[1]._relayOptimistic, true);
+  assert.equal(state.queuedTurns[1].attachmentCount, 1);
   assert.equal(timers.size, 1);
 
-  // 2. If host snapshot still hasn't arrived when fallback timer fires -> triggers GET /queue
-  const fallbackTimer = [...timers.values()][0];
-  fallbackTimer.fn();
+  // 2. Fallback GET fires if host snapshot hasn't arrived
+  [...timers.values()][0].fn();
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].path, '/api/sessions/s_relay/queue');
+  assert.equal(requests[0].route, '/api/sessions/s_relay/queue');
   assert.equal(requests[0].method, 'GET');
 
-  // 3. Authoritative host snapshot replaces optimistic item cleanly
-  serverQueue.accept({
+  // 3. Equal-version resync snapshot (e.g. full-queue rejection) clears optimistic ghost cleanly
+  assert.equal(serverQueue.accept({
     sessionId: 's_relay',
-    queuedTurns: [{ id: 'q_opt_1', prompt: 'Follow-up question' }],
-    queueVersion: 1798104200000,
+    queuedTurns: [{ id: 'q_prev', clientItemId: 'cid-prev', prompt: 'Earlier' }],
+    queueVersion: 100,
+    queueEpoch: 'ep-1',
+    resync: true,
     relayOnly: true,
-  }, 's_relay');
-  assert.equal(state.queuedTurns.length, 1);
-  assert.equal(state.queuedTurns[0]._relayOptimistic, undefined);
+  }, 's_relay'), true);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev']);
+  assert.equal(timers.size, 0);
 
-  // 4. If host already drained and bumped revision BEFORE HTTP 202 returned -> skip optimistic insertion (no ghost item)
-  const beforeRev = serverQueue.getRevision('s_relay');
+  // 4. If host already broadcast snapshot containing cid-2 before HTTP 202 returned -> skip optimistic insertion (no duplicate)
   serverQueue.accept({
     sessionId: 's_relay',
-    queuedTurns: [],
-    queueVersion: beforeRev + 10,
+    queuedTurns: [{ id: 'q_2', clientItemId: 'cid-2', prompt: 'Fast host' }],
+    queueVersion: 101,
+    queueEpoch: 'ep-1',
     relayOnly: true,
   }, 's_relay');
-  const ghostInserted = context.applyRelayOptimisticEnqueue(
+  const dupInserted = relayOpt.applyEnqueue(
     's_relay',
-    { queued: true, relayOnly: true, itemId: 'q_already_drained' },
-    { beforeRevision: beforeRev, prompt: 'Already drained' },
+    { queued: true, relayOnly: true, itemId: 'q_2' },
+    { clientItemId: 'cid-2', prompt: 'Fast host' },
   );
-  assert.equal(ghostInserted, false);
-  assert.equal(state.queuedTurns.length, 0);
+  assert.equal(dupInserted, false);
+  assert.equal(state.queuedTurns.length, 1);
 });
 
-test('real saveAttachmentDraft and restoreAttachmentDraft isolate pending attachments per session and drop inline relay images', () => {
-  const state = { activeSessionId: 's_a', pendingAttachments: [] };
-  let renders = 0;
-  const context = actualFunctions(['attachmentDraftKey', 'saveAttachmentDraft', 'restoreAttachmentDraft'], {
+test('createAttachmentDraftStore isolates sessions, preserves in-flight uploads across A->B->A, guards delete/logout, and removes sent items', () => {
+  const store = QueueManager.createAttachmentDraftStore();
+
+  // Session A: start upload + add inline relay image
+  const listA = store.get('s_a');
+  const ph1 = { filename: 'a.png', uploading: true };
+  const handle1 = store.beginUpload('s_a', ph1);
+  listA.push({ inline: true, filename: 'inline.png', dataBase64: 'AAAA' });
+
+  // Switch A -> B: B gets empty list, inline image stripped from A
+  const listB = store.switchSession('s_a', 's_b');
+  assert.equal(listB.length, 0);
+  listB.push({ attachmentId: 'att-b', filename: 'b.png' });
+
+  // Switch B -> A while upload is still in flight -> same canonical array reference, placeholder still present
+  const listAAgain = store.switchSession('s_b', 's_a');
+  assert.equal(listAAgain, listA);
+  assert.equal(listAAgain.length, 1);
+  assert.equal(listAAgain[0], ph1);
+
+  // Upload finishes after returning to A -> updates live array in place
+  const uploadedA = { attachmentId: 'att-a', filename: 'a.png', url: '/api/attachments/a' };
+  assert.equal(handle1.finish(uploadedA), true);
+  assert.deepEqual(listAAgain.map((a) => a.attachmentId), ['att-a']);
+
+  // Off-session removeSent removes only sent item while preserving newly added attachment
+  const extraA = { attachmentId: 'att-a2', filename: 'a2.png' };
+  listAAgain.push(extraA);
+  store.removeSent('s_a', [uploadedA]);
+  assert.deepEqual(store.get('s_a').map((a) => a.attachmentId), ['att-a2']);
+
+  // Deleting session invalidates in-flight upload so late completion cannot resurrect draft
+  const phDel = { filename: 'late.png', uploading: true };
+  const handleDel = store.beginUpload('s_a', phDel);
+  store.invalidate('s_a');
+  assert.equal(handleDel.finish({ attachmentId: 'att-late' }), false);
+  assert.equal(store.get('s_a').length, 0);
+
+  // Logout (clearAll) invalidates all in-flight uploads
+  const phLogout = { filename: 'logout.png', uploading: true };
+  const handleLogout = store.beginUpload('s_b', phLogout);
+  store.clearAll();
+  assert.equal(handleLogout.finish({ attachmentId: 'att-logout' }), false);
+  assert.equal(store.get('s_b').length, 0);
+});
+
+test('real uploadFile binds originating sessionId even when activeSessionId changes before fallback POST', async () => {
+  const apiCalls = [];
+  const state = { activeSessionId: 's_origin' };
+  let resolvePresign;
+  const context = actualFunctions(['uploadFile'], {
     state,
-    sessionDraftAttachments: new Map(),
-    renderPendingAttachments() { renders += 1; },
+    btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
+    api: (route, opts) => {
+      const body = JSON.parse(opts.body);
+      apiCalls.push({ route, sessionId: body.sessionId });
+      if (route === '/api/attachments/presign') {
+        return new Promise((resolve) => { resolvePresign = resolve; });
+      }
+      return Promise.resolve({ attachmentId: 'att-fallback', filename: body.filename });
+    },
   });
 
-  // Session A has an ordinary uploaded image + a Pure Relay inline image
-  state.pendingAttachments = [
-    { attachmentId: 'att-a', filename: 'a.png', url: '/api/attachments/a' },
-    { inline: true, filename: 'inline.png', dataBase64: 'AAAA' },
-  ];
-  // Switch A -> B: B must not inherit A's attachments
-  context.saveAttachmentDraft('s_a', state.pendingAttachments);
-  state.activeSessionId = 's_b';
-  context.restoreAttachmentDraft('s_b');
-  assert.equal(state.pendingAttachments.length, 0);
+  const fakeFile = {
+    name: 'pic.png',
+    type: 'image/png',
+    size: 4,
+    webkitRelativePath: '',
+    arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+  };
+  const uploadPromise = context.uploadFile(fakeFile, '', 's_origin');
+  // User switches to s_other while presign is in flight
+  state.activeSessionId = 's_other';
+  resolvePresign({ mode: 'inline' });
+  await uploadPromise;
 
-  // Attach image in B, then switch B -> A: A restores only its non-inline draft; inline image was dropped
-  state.pendingAttachments = [{ attachmentId: 'att-b', filename: 'b.png', url: '/api/attachments/b' }];
-  context.saveAttachmentDraft('s_b', state.pendingAttachments);
-  state.activeSessionId = 's_a';
-  context.restoreAttachmentDraft('s_a');
-  assert.deepEqual([...state.pendingAttachments.map((a) => a.attachmentId)], ['att-a']);
-  assert.equal(state.pendingAttachments.some((a) => a.inline), false);
-
-  // Switch back A -> B: B restores only its own draft
-  context.saveAttachmentDraft('s_a', state.pendingAttachments);
-  state.activeSessionId = 's_b';
-  context.restoreAttachmentDraft('s_b');
-  assert.deepEqual([...state.pendingAttachments.map((a) => a.attachmentId)], ['att-b']);
-  assert.equal(renders, 3);
+  assert.deepEqual(apiCalls, [
+    { route: '/api/attachments/presign', sessionId: 's_origin' },
+    { route: '/api/attachments', sessionId: 's_origin' },
+  ]);
 });
 
 test('real loadMessages skips cloud queuedTurns overwrite for Pure Relay sessions', async () => {
