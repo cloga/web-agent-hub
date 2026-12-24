@@ -2,21 +2,11 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const vm = require('node:vm');
-const { sanitizeId } = require('../src/lib/protocol');
-const { redact } = require('../src/lib/anomalyInbox');
-const source = fs.readFileSync(require.resolve('../src/functions/sessions'), 'utf8');
+const { resolveReplyToContext, buildPromptWithReplyQuote } = require('../src/lib/sessionMessageHelpers');
 const quoteFixtures = require('./fixtures/work-order-quotes.json');
 
 function fixture() {
-  const context = vm.createContext({ sanitizeId, redact, isPlainObject: (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v)) });
-  for (const name of ['resolveReplyToContext', 'buildPromptWithReplyQuote']) {
-    const start = source.search(new RegExp(`^(?:async )?function ${name}\\(`, 'm'));
-    const end = source.indexOf('\n}', start) + 2;
-    vm.runInContext(source.slice(start, end), context);
-  }
-  return context;
+  return { resolveReplyToContext, buildPromptWithReplyQuote };
 }
 
 test('dispatch quotes use latest scoped snapshot and redact errors in both excerpt and persisted snippet', async () => {

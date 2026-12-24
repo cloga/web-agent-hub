@@ -30,7 +30,7 @@ export const auditedTestDigests = new Map([
   ['unified-premerge', 'ff95b61b71dabc2864c8f06f0add618bdef13aba7090ce1d2027de54102573e0'],
   ['work-order-followup-pr-merge-gap', 'a5b2d348f621a024a9966c2ac518e32c1fd832790bc0ab387af82bfbbfe11f6b'],
   ['work-order-followup', '12fe5a3f3b9e6fc7c08b311e19d25fbcc61e323c5d98eb8a5bb05076d3885ca3'],
-  ['work-order-quotes', '8ae998c1690f0771c74210531832d46e8941053879d4f9b6a03a98490750139f'],
+  ['work-order-quotes', 'dc885040e3865bafaf0797117ac8871eea0cd02526f2d2ca5876538ba3e477ba'],
   ['work-orders', '66c7d6303d327e314469b7a53c039135fe646c8a3e673a20eca2aac8fabe49cd'],
   ['zpf-autonomy-chain', 'ce43dfa8ad05490b42f34a3144937352c66df64bd46eefd480a410cca7ce65c7'],
 ].map(([name, sha]) => [`api/test/${name}.test.js`, sha]));
