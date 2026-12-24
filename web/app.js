@@ -702,10 +702,15 @@
     adminModalClose: document.getElementById('admin-modal-close'),
     tabBtnAppearance: document.getElementById('tab-btn-appearance'),
     tabBtnAgents: document.getElementById('tab-btn-agents'),
+    tabBtnAuth: document.getElementById('tab-btn-auth'),
     tabBtnPasskeys: document.getElementById('tab-btn-passkeys'),
     tabPanelAppearance: document.getElementById('tab-panel-appearance'),
     tabPanelAgents: document.getElementById('tab-panel-agents'),
-    adminAgentShortcuts: document.getElementById('admin-agent-shortcuts'),
+    tabPanelAuth: document.getElementById('tab-panel-auth'),
+    adminAuthSubtabs: document.getElementById('admin-auth-subtabs'),
+    authPaneCopilot: document.getElementById('auth-pane-copilot'),
+    authPaneGithub: document.getElementById('auth-pane-github'),
+    authPaneAzure: document.getElementById('auth-pane-azure'),
     tabPanelPasskeys: document.getElementById('tab-panel-passkeys'),
     agentNameInput: document.getElementById('agent-name-input'),
     agentIdInput: document.getElementById('agent-id-input'),
@@ -1171,6 +1176,8 @@
     githubAuth = null;
     copilotAuth?.destroy();
     copilotAuth = null;
+    copilotAuthSettings?.destroy();
+    copilotAuthSettings = null;
     hideBootView();
     stopQrLoginPolling();
     const resolvedMode = mode === true ? 'invite' : (mode === false ? 'standard' : mode);
@@ -1463,22 +1470,30 @@
 
   function switchAdminTab(tab) {
     const isOwner = Boolean(state.member && state.member.role === 'owner');
-    const resolved = !isOwner ? 'appearance' : (['appearance', 'agents', 'passkeys'].includes(tab) ? tab : 'appearance');
+    const resolved = !isOwner ? 'appearance' : (['appearance', 'agents', 'auth', 'passkeys'].includes(tab) ? tab : 'appearance');
     const tabs = [
       ['appearance', els.tabBtnAppearance, els.tabPanelAppearance],
       ['agents', els.tabBtnAgents, els.tabPanelAgents],
+      ['auth', els.tabBtnAuth, els.tabPanelAuth],
       ['passkeys', els.tabBtnPasskeys, els.tabPanelPasskeys],
     ];
     for (const [key, btn, panel] of tabs) {
       const active = key === resolved;
-      if (btn) {
-        btn.classList.toggle('active', active);
-        btn.setAttribute('aria-selected', String(active));
-      }
-      if (panel) {
-        panel.classList.toggle('hidden', !active);
-      }
+      if (btn) { btn.classList.toggle('active', active); btn.setAttribute('aria-selected', String(active)); }
+      if (panel) panel.classList.toggle('hidden', !active);
     }
+  }
+
+  function switchAdminAuthSubtab(subtab) {
+    const resolved = ['copilot', 'github', 'azure'].includes(subtab) ? subtab : 'copilot';
+    for (const btn of els.adminAuthSubtabs?.querySelectorAll('[data-auth-subtab]') || []) {
+      const active = btn.dataset.authSubtab === resolved;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    }
+    els.authPaneCopilot?.classList.toggle('hidden', resolved !== 'copilot');
+    els.authPaneGithub?.classList.toggle('hidden', resolved !== 'github');
+    els.authPaneAzure?.classList.toggle('hidden', resolved !== 'azure');
   }
 
   function showAgentTokenBox(title, setupCommand, agentPrompt = '') {
@@ -1632,66 +1647,6 @@
 
       els.adminAgentList.appendChild(row);
 
-      if (ag.adapterType === 'copilot-cli' && ag.managed) {
-        const acctSnap = ag.copilotAccounts || {};
-        const known = Array.isArray(acctSnap.accounts) ? acctSnap.accounts : [];
-        const cliActive = acctSnap.activeAccount || '';
-        const curDefault = ag.defaultCopilotAccount || '';
-        if (known.length > 0 || curDefault) {
-          const acctBar = document.createElement('div');
-          acctBar.className = 'ws-acl-bar copilot-host-account-bar';
-          const acctLbl = document.createElement('label');
-          acctLbl.className = 'ws-acl-label';
-          acctLbl.textContent = '默认 Copilot 账号（新会话继承）：';
-          const acctSel = document.createElement('select');
-          acctSel.className = 'host-select copilot-host-account-select';
-          acctSel.setAttribute('aria-label', `${ag.displayName} 默认 Copilot 账号`);
-          const cliOpt = document.createElement('option');
-          cliOpt.value = '';
-          cliOpt.textContent = cliActive ? `跟随宿主 CLI 当前账号 (@${cliActive})` : '跟随宿主 CLI 当前账号';
-          acctSel.appendChild(cliOpt);
-          const seenLogins = new Set();
-          for (const item of known) {
-            if (!item?.login || seenLogins.has(item.login.toLowerCase())) continue;
-            seenLogins.add(item.login.toLowerCase());
-            const opt = document.createElement('option');
-            opt.value = item.login;
-            opt.textContent = `@${item.login}`;
-            acctSel.appendChild(opt);
-          }
-          if (curDefault && !seenLogins.has(curDefault.toLowerCase())) {
-            const curOpt = document.createElement('option');
-            curOpt.value = curDefault;
-            curOpt.textContent = `@${curDefault}`;
-            acctSel.appendChild(curOpt);
-          }
-          acctSel.value = curDefault;
-          acctSel.addEventListener('change', async () => {
-            const prevVal = ag.defaultCopilotAccount || '';
-            const nextVal = acctSel.value;
-            acctSel.disabled = true;
-            els.adminError.classList.add('hidden');
-            try {
-              await api(`/api/agents/manage/${encodeURIComponent(ag.agentId)}`, {
-                method: 'PATCH',
-                body: JSON.stringify({ defaultCopilotAccount: nextVal }),
-              });
-              ag.defaultCopilotAccount = nextVal;
-              await loadHosts();
-              renderCopilotQuota();
-            } catch (err) {
-              acctSel.value = prevVal;
-              els.adminError.textContent = err.message;
-              els.adminError.classList.remove('hidden');
-            } finally {
-              acctSel.disabled = false;
-            }
-          });
-          acctBar.append(acctLbl, acctSel);
-          els.adminAgentList.appendChild(acctBar);
-        }
-      }
-
       if (ag.updateAvailable) {
         const updDetails = document.createElement('details');
         updDetails.className = 'ws-acl-details update-guide-details';
@@ -1747,9 +1702,17 @@
         els.adminAgentList.appendChild(updDetails);
       }
 
-      // Per-member agent visibility controls (inline checkboxes for existing managed nodes)
+      // Per-member agent visibility & folder opt-out controls (grouped in a single collapsible details)
       const nonOwnerMembers = members.filter((x) => x.role !== 'owner');
+      const wsList = Array.isArray(ag.workspaceTree) ? ag.workspaceTree : [];
       if (ag.managed && nonOwnerMembers.length > 0) {
+        const permDetails = document.createElement('details');
+        permDetails.className = 'ws-acl-details';
+        const permSummary = document.createElement('summary');
+        const hiddenCount = Object.values(ag.hiddenWorkspaces || {}).reduce((acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0), 0);
+        permSummary.textContent = hiddenCount > 0 ? `成员与目录权限（已屏蔽 ${hiddenCount} 项目录）` : '成员与目录权限';
+        permDetails.appendChild(permSummary);
+
         const aclBar = document.createElement('div');
         aclBar.className = 'agent-acl-bar';
 
@@ -1819,68 +1782,55 @@
         }
 
         aclBar.appendChild(aclChecks);
-        els.adminAgentList.appendChild(aclBar);
-      }
+        permDetails.appendChild(aclBar);
 
-      // Per-member folder opt-out controls (default all folders open; check to hide)
-      const wsList = Array.isArray(ag.workspaceTree) ? ag.workspaceTree : [];
-      if (ag.managed && nonOwnerMembers.length > 0 && wsList.length > 0) {
-        const details = document.createElement('details');
-        details.className = 'ws-acl-details';
-        const summary = document.createElement('summary');
-        const hiddenCount = Object.values(ag.hiddenWorkspaces || {}).reduce((acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0), 0);
-        summary.textContent = hiddenCount > 0
-          ? `目录屏蔽设置（已屏蔽 ${hiddenCount} 项，默认全开）`
-          : '目录屏蔽设置（当前默认全开，可按成员屏蔽）';
-        details.appendChild(summary);
+        if (wsList.length > 0) {
+          const currentHidden = JSON.parse(JSON.stringify(ag.hiddenWorkspaces || {}));
+          for (const m of nonOwnerMembers) {
+            const mWrap = document.createElement('div');
+            mWrap.className = 'ws-acl-member';
+            const mLabel = document.createElement('div');
+            mLabel.className = 'field-label';
+            mLabel.textContent = `对「${m.displayName}」隐藏以下目录：`;
+            mWrap.appendChild(mLabel);
 
-        const currentHidden = JSON.parse(JSON.stringify(ag.hiddenWorkspaces || {}));
-        for (const m of nonOwnerMembers) {
-          const mWrap = document.createElement('div');
-          mWrap.className = 'ws-acl-member';
-          const mLabel = document.createElement('div');
-          mLabel.className = 'field-label';
-          mLabel.textContent = `对「${m.displayName}」隐藏以下目录：`;
-          mWrap.appendChild(mLabel);
-
-          const checks = document.createElement('div');
-          checks.className = 'member-checks';
-          const hiddenSet = new Set(Array.isArray(currentHidden[m.memberId]) ? currentHidden[m.memberId] : []);
-          for (const ws of wsList) {
-            const chip = document.createElement('label');
-            chip.className = 'member-check-chip';
-            const cb = document.createElement('input');
-            cb.type = 'checkbox';
-            cb.checked = hiddenSet.has(ws.workspaceId);
-            cb.addEventListener('change', async () => {
-              if (cb.checked) hiddenSet.add(ws.workspaceId);
-              else hiddenSet.delete(ws.workspaceId);
-              currentHidden[m.memberId] = Array.from(hiddenSet);
-              els.adminError.classList.add('hidden');
-              try {
-                await api(`/api/agents/manage/${encodeURIComponent(ag.agentId)}`, {
-                  method: 'PATCH',
-                  body: JSON.stringify({ hiddenWorkspaces: currentHidden }),
-                });
-                const total = Object.values(currentHidden).reduce((acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0), 0);
-                summary.textContent = total > 0
-                  ? `目录屏蔽设置（已屏蔽 ${total} 项，默认全开）`
-                  : '目录屏蔽设置（当前默认全开，可按成员屏蔽）';
-              } catch (err) {
-                els.adminError.textContent = err.message;
-                els.adminError.classList.remove('hidden');
-              }
-            });
-            const sp = document.createElement('span');
-            sp.textContent = ws.title || ws.workspaceId;
-            chip.appendChild(cb);
-            chip.appendChild(sp);
-            checks.appendChild(chip);
+            const checks = document.createElement('div');
+            checks.className = 'member-checks';
+            const hiddenSet = new Set(Array.isArray(currentHidden[m.memberId]) ? currentHidden[m.memberId] : []);
+            for (const ws of wsList) {
+              const chip = document.createElement('label');
+              chip.className = 'member-check-chip';
+              const cb = document.createElement('input');
+              cb.type = 'checkbox';
+              cb.checked = hiddenSet.has(ws.workspaceId);
+              cb.addEventListener('change', async () => {
+                if (cb.checked) hiddenSet.add(ws.workspaceId);
+                else hiddenSet.delete(ws.workspaceId);
+                currentHidden[m.memberId] = Array.from(hiddenSet);
+                els.adminError.classList.add('hidden');
+                try {
+                  await api(`/api/agents/manage/${encodeURIComponent(ag.agentId)}`, {
+                    method: 'PATCH',
+                    body: JSON.stringify({ hiddenWorkspaces: currentHidden }),
+                  });
+                  const total = Object.values(currentHidden).reduce((acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0), 0);
+                  permSummary.textContent = total > 0 ? `成员与目录权限（已屏蔽 ${total} 项目录）` : '成员与目录权限';
+                } catch (err) {
+                  els.adminError.textContent = err.message;
+                  els.adminError.classList.remove('hidden');
+                }
+              });
+              const sp = document.createElement('span');
+              sp.textContent = ws.title || ws.workspaceId;
+              chip.appendChild(cb);
+              chip.appendChild(sp);
+              checks.appendChild(chip);
+            }
+            mWrap.appendChild(checks);
+            permDetails.appendChild(mWrap);
           }
-          mWrap.appendChild(checks);
-          details.appendChild(mWrap);
         }
-        els.adminAgentList.appendChild(details);
+        els.adminAgentList.appendChild(permDetails);
       }
     }
   }
@@ -1888,6 +1838,7 @@
   let azureAuthPanel = null;
   let githubAuth = null;
   let copilotAuth = null;
+  let copilotAuthSettings = null;
   function getGithubAuth() {
     if (!githubAuth) githubAuth = new window.GitHubAuthController({
       root: document.getElementById('github-auth-panel'), api,
@@ -1925,27 +1876,39 @@
     }
     return copilotAuth;
   }
-  async function openAdminModal() {
+  async function openAdminModal(options = {}) {
+    const { tab = 'appearance', authSubtab = 'copilot', focusHostId = '' } = options || {};
     const isOwner = Boolean(state.member && state.member.role === 'owner');
     branding.openEditor(isOwner);
     els.tabBtnAgents.classList.toggle('hidden', !isOwner);
-    els.adminAgentShortcuts.classList.toggle('hidden', !isOwner);
+    els.tabBtnAuth?.classList.toggle('hidden', !isOwner);
     els.tabBtnPasskeys.classList.toggle('hidden', !isOwner);
     els.adminError.classList.add('hidden');
-    if (els.themeSelect) {
-      els.themeSelect.value = state.theme;
-    }
-    switchAdminTab('appearance');
+    if (els.themeSelect) els.themeSelect.value = state.theme;
+    switchAdminTab(tab);
+    switchAdminAuthSubtab(authSubtab);
     els.adminModal.classList.remove('hidden');
     toggleSidebar(false);
-    if (!isOwner) { azureAuthPanel?.destroy(); githubAuth?.destroy(); return; }
+    if (!isOwner) { azureAuthPanel?.destroy(); githubAuth?.destroy(); copilotAuthSettings?.destroy(); return; }
     if (!azureAuthPanel) azureAuthPanel = new window.AzureAuthPanel({
       root: document.getElementById('azure-auth-panel'), api,
       isOwner: () => state.member?.role === 'owner',
       hostTooltip,
     });
+    if (!copilotAuthSettings && typeof window.CopilotAuthSettingsPanel === 'function') {
+      copilotAuthSettings = new window.CopilotAuthSettingsPanel({
+        root: document.getElementById('copilot-auth-panel'), api,
+        isOwner: () => state.member?.role === 'owner',
+        getHosts: () => state.hosts,
+        refreshHosts: async () => { await loadHosts(); renderCopilotQuota(); },
+        hostTooltip,
+      });
+    }
     try {
-      await Promise.all([loadAdminAgents(), loadAdminOverview(), azureAuthPanel.load(), getGithubAuth().openPanel()]);
+      await Promise.all([
+        loadAdminAgents(), loadAdminOverview(), azureAuthPanel.load(), getGithubAuth().openPanel(),
+        copilotAuthSettings?.load({ focusHostId }),
+      ]);
     } catch (err) {
       els.adminError.textContent = err.message;
       els.adminError.classList.remove('hidden');
@@ -11815,6 +11778,8 @@
   });
   const quotaSection = createCopilotQuotaSection({
     group: els.copilotQuotaGroup, menu: els.composerMoreMenu, button: els.composerMoreBtn,
+    isOwner: () => state.member?.role === 'owner',
+    onManageAccounts: (host) => openAdminModal({ tab: 'auth', authSubtab: 'copilot', focusHostId: host?.hostId || '' }),
     onSelectAccount: async (sessionId, copilotAccount) => {
       const res = await api(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'PATCH', body: JSON.stringify({ copilotAccount }) });
       if (res?.session) { const idx = state.sessions.findIndex((s) => s.sessionId === sessionId); if (idx >= 0) state.sessions[idx] = { ...state.sessions[idx], ...res.session }; }
@@ -16280,8 +16245,7 @@
       if (targetHost) {
         openHostUpdateModal(targetHost);
       } else {
-        switchAdminTab('agents');
-        openAdminModal();
+        openAdminModal({ tab: 'agents' });
       }
     });
   }
@@ -16326,16 +16290,11 @@
     els.tabBtnAppearance.addEventListener('click', () => switchAdminTab('appearance'));
   }
   els.tabBtnAgents.addEventListener('click', () => switchAdminTab('agents'));
+  els.tabBtnAuth?.addEventListener('click', () => switchAdminTab('auth'));
   els.tabBtnPasskeys.addEventListener('click', () => switchAdminTab('passkeys'));
-  els.adminAgentShortcuts.addEventListener('click', (event) => {
-    const link = event.target.closest('a');
-    if (!link) return;
-    event.preventDefault();
-    const target = document.getElementById(link.hash.slice(1));
-    if (state.member?.role !== 'owner' || !target || target.classList.contains('hidden')) return;
-    target.focus({ preventScroll: true });
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    target.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'start' });
+  els.adminAuthSubtabs?.addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-auth-subtab]');
+    if (btn) switchAdminAuthSubtab(btn.dataset.authSubtab);
   });
 
   els.agentCreateBtn.addEventListener('click', async () => {

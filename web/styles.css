@@ -176,24 +176,13 @@ body:not(.embed-mode) .embed-only {
 }
 .azure-auth-dialog .btn-primary:hover:not(:disabled) { background: var(--text-muted); }
 .auth-settings > .section-row { flex-wrap: wrap; }
-.auth-settings-nav {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 14px;
-  padding-bottom: 4px;
-  border-bottom: 1px solid var(--border);
-}
-.auth-settings-nav a {
-  display: inline-flex;
-  align-items: center;
-  min-height: 36px;
-  color: var(--link);
-  font-size: 13px;
-}
-#tab-panel-agents:not(:has(.auth-settings:not(.hidden))) .auth-settings-nav,
-#tab-panel-agents:not(:has(#github-auth-panel:not(.hidden))) .auth-settings-nav a[href="#github-auth-panel"],
-#tab-panel-agents:not(:has(#azure-auth-panel:not(.hidden))) .auth-settings-nav a[href="#azure-auth-panel"] { display: none; }
+.auth-subtabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px; border-radius: 10px; background: var(--surface-muted); border: 1px solid var(--border); }
+.auth-subtab-btn { flex: 1 1 88px; min-width: 0; min-height: 34px; padding: 6px 10px; border-radius: 8px; border: 1px solid transparent; background: transparent; color: var(--text-muted); font-size: 13px; font-weight: 600; cursor: pointer; }
+.auth-subtab-btn.active { background: var(--surface); color: var(--text); border-color: var(--border); }
+.copilot-settings-card.is-focused { border-color: var(--accent); }
+.copilot-settings-accounts { font-size: 12.5px; color: var(--text-muted); margin: 4px 0 0; overflow-wrap: anywhere; }
+.admin-add-agent-details > .modal-section { margin-top: 10px; }
+.composer-copilot-manage-btn { width: 100%; justify-content: space-between; margin-top: 4px; font-size: 12.5px; color: var(--text-muted); }
 .auth-settings, #admin-registered-agents { scroll-margin-block-start: 12px; }
 .azure-auth-dialog {
   width: min(460px, calc(100vw - 32px));
@@ -1570,17 +1559,20 @@ html.page-hidden *, html.page-hidden *::before, html.page-hidden *::after { anim
 
 .modal-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
 .tab-btn {
-  flex: 1;
-  padding: 9px 12px;
+  flex: 1 1 100px;
+  min-width: 0;
+  min-height: 36px;
+  padding: 8px 10px;
   border-radius: 10px;
   background: var(--surface-muted);
   color: var(--text-muted);
   font-weight: 600;
-  font-size: 14px;
+  font-size: 13.5px;
 }
 
 .tab-btn.active {

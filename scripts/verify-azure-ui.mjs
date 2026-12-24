@@ -33,8 +33,11 @@ export async function verifyAzureUi(evaluate, viewport, snapshot) {
       return operation;
     } });
     document.getElementById('admin-modal').classList.remove('hidden');
-    document.getElementById('tab-panel-agents').classList.remove('hidden');
-    document.querySelectorAll('.tab-panel').forEach((el) => { if (el.id !== 'tab-panel-agents') el.classList.add('hidden'); });
+    document.getElementById('tab-panel-auth').classList.remove('hidden');
+    document.querySelectorAll('.tab-panel').forEach((el) => { if (el.id !== 'tab-panel-auth') el.classList.add('hidden'); });
+    document.getElementById('auth-pane-copilot')?.classList.add('hidden');
+    document.getElementById('auth-pane-github')?.classList.add('hidden');
+    document.getElementById('auth-pane-azure')?.classList.remove('hidden');
     await panel.load();
     check(root.querySelectorAll('.azure-host').length === 3, 'both adapters and offline host render');
     const sameName = root.querySelector('.auth-host-head h5');
