@@ -1,6 +1,7 @@
 import { resolveAzureProfile } from './azureAuth.mjs';
 import { azureChildEnvironment, launchAzureProcess } from './azureProcess.mjs';
 import { parseAdoGitRepo, validateGitRef } from './gitRepo.mjs';
+import { http1Fetch } from './http1Fetch.mjs';
 
 export const ADO_PR_LIFECYCLE_CONTRACT_VERSION = 1;
 const RESOURCE = '499b84ac-1321-427f-aa17-267ca6975798';
@@ -96,7 +97,7 @@ async function withAdo({ repo, profileId, signal }, options, execute) {
   const deadline = AbortSignal.timeout(30000);
   const operationSignal = AbortSignal.any(signal ? [controller.signal, deadline, signal] : [controller.signal, deadline]);
   const token = await getToken(profileId, operationSignal, options);
-  const fetchImpl = options.fetch ?? globalThis.fetch;
+  const fetchImpl = options.fetch ?? http1Fetch;
   const request = async (path, { method = 'GET', body, query, version = API_VERSION, organization = false } = {}) => {
     checkSignal(operationSignal);
     const base = organization ? `https://dev.azure.com/${parts.org}/_apis` : parts.apiBaseUrl;

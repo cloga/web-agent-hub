@@ -1,4 +1,5 @@
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
+import { http1Fetch } from '../../shared/http1Fetch.mjs';
 import {
   RUNTIME_VERSION,
   SleepInhibitor,
@@ -85,7 +86,7 @@ export function apply(ctx, config = {}) {
     idlePollIntervalMs: config.idlePollIntervalMs,
     fetchTimeoutMs: config.updateFetchTimeoutMs,
     rollbackWindowMs: config.rollbackWindowMs,
-    fetchImpl: config.updateFetchImpl || config.fetchImpl || globalThis.fetch,
+    fetchImpl: config.updateFetchImpl || config.fetchImpl || http1Fetch,
     importModule: config.importModule,
     logger: ctx.logger || console,
     env,

@@ -47,6 +47,7 @@ import { emitTurnTelemetryBeacon, enrichTurnTelemetry } from './bridge/telemetry
 import { mcpBridgeMethods } from './bridge/mcp.mjs';
 import { buildPeerMessagePrompt, peerAndMasterMethods, resolveTurnQueueKey } from './bridge/peer-and-master.mjs';
 import { workflowBridgeMethods } from './workflow.mjs';
+import { http1Fetch } from './http1Fetch.mjs';
 
 export { buildPeerMessagePrompt, resolveTurnQueueKey };
 
@@ -206,7 +207,7 @@ export class WebAgentHubBridge {
     sessionLockStaleMs = 5 * 60 * 1000,
     sessionLockPollIntervalMs = 1500,
     runner,
-    fetchImpl = globalThis.fetch,
+    fetchImpl = http1Fetch,
     WebSocketImpl = globalThis.WebSocket,
     logger = console,
     deltaIntervalMs = 120,

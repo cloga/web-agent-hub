@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
+import { http1Fetch } from './http1Fetch.mjs';
 
 const VERIFY_URI = 'https://github.com/login/device';
 const TOKEN_URL = 'https://github.com/login/oauth/access_token';
@@ -29,7 +30,7 @@ export function isGitHubDeviceLoginConfigured(value) {
 }
 
 export async function authorizeGitHubDevice({
-  clientId, signal, expiresAt, onCode, fetchImpl = globalThis.fetch, wait = sleep,
+  clientId, signal, expiresAt, onCode, fetchImpl = http1Fetch, wait = sleep,
 }) {
   if (!isGitHubDeviceLoginConfigured(clientId)) throw failure('device_login_unconfigured');
   const request = async (url, init, oauthErrors = []) => {
@@ -103,7 +104,7 @@ export async function authorizeGitHubDevice({
   }
 }
 
-export async function refreshGitHubAccessToken({ clientId, refreshToken, signal, fetchImpl = globalThis.fetch }) {
+export async function refreshGitHubAccessToken({ clientId, refreshToken, signal, fetchImpl = http1Fetch }) {
   const failure = (code, permanent = false, httpStatus) => Object.assign(new Error('GitHub OAuth refresh failed.'), {
     code, permanent, httpStatus,
   });
