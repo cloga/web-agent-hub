@@ -19,7 +19,14 @@
   const safeKind = (value) => typeof value === 'string' && Object.hasOwn(kinds, value) ? value : '';
   const count = (value) => Number.isSafeInteger(value) && value > 0 ? value : 0;
   const percent = (value) => `${Number.isFinite(value) ? (value * 100).toFixed(1) : '0.0'}%`;
-  const duration = (value) => !Number.isFinite(value) ? '—' : value < 1000 ? `${value} ms` : `${(value / 1000).toFixed(2)} s`;
+  const duration = (value) => !Number.isFinite(value) ? '—' : value < 1000 ? `${Math.round(value)} ms` : `${(value / 1000).toFixed(2)} s`;
+  const compactNum = (value) => {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0) return '—';
+    if (n >= 1000000) return `${(n / 1000000).toFixed(2)}M`;
+    if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+    return String(Math.round(n));
+  };
   const money = (value, currency = 'USD') => {
     const n = Number(value);
     if (!Number.isFinite(n)) return '—';
@@ -73,14 +80,21 @@
   const tabTools = make('button', '工具遥测', 'btn-ghost-sm');
   tabTools.type = 'button';
   tabTools.setAttribute('role', 'tab');
+  const tabHealth = make('button', '轮次健康', 'btn-ghost-sm');
+  tabHealth.type = 'button';
+  tabHealth.setAttribute('role', 'tab');
   const tabCost = make('button', 'Azure 费用', 'btn-ghost-sm');
   tabCost.type = 'button';
   tabCost.setAttribute('role', 'tab');
-  tabs.append(tabTools, tabCost);
+  tabs.append(tabTools, tabHealth, tabCost);
 
   const controls = make('div', '', 'tool-telemetry-controls');
   controls.setAttribute('role', 'group');
   controls.setAttribute('aria-label', '统计时间范围');
+  const healthControls = make('div', '', 'tool-telemetry-controls');
+  healthControls.setAttribute('role', 'group');
+  healthControls.setAttribute('aria-label', '轮次健康时间范围');
+  healthControls.hidden = true;
   const costControls = make('div', '', 'tool-telemetry-controls');
   costControls.setAttribute('role', 'group');
   costControls.setAttribute('aria-label', '费用时间范围');
@@ -88,11 +102,12 @@
   const status = make('p', '', 'tool-telemetry-status');
   status.setAttribute('role', 'status');
   const results = make('div', '', 'tool-telemetry-results');
-  panel.append(heading, tabs, controls, costControls, status, results);
+  panel.append(heading, tabs, controls, healthControls, costControls, status, results);
   document.body.appendChild(panel);
 
   let active;
   let activeTab = 'tools';
+  let currentHealthHours = 24;
   let currentCostDays = 14;
   const buttons = new Map([[24, make('button', '24h', 'btn-ghost-sm')], [168, make('button', '7d', 'btn-ghost-sm')]]);
   for (const [hours, button] of buttons) {
@@ -100,6 +115,21 @@
     button.addEventListener('click', () => { void load(hours); });
     controls.appendChild(button);
   }
+  const healthButtons = new Map([
+    [24, make('button', '24h', 'btn-ghost-sm')],
+    [72, make('button', '72h', 'btn-ghost-sm')],
+    [168, make('button', '7d', 'btn-ghost-sm')],
+  ]);
+  for (const [hours, button] of healthButtons) {
+    button.type = 'button';
+    button.addEventListener('click', () => { void loadTurnHealth(hours); });
+    healthControls.appendChild(button);
+  }
+  const healthRefreshBtn = make('button', '刷新', 'btn-ghost-sm');
+  healthRefreshBtn.type = 'button';
+  healthRefreshBtn.addEventListener('click', () => { void loadTurnHealth(currentHealthHours); });
+  healthControls.appendChild(healthRefreshBtn);
+
   const costDayButtons = new Map([[14, make('button', '14d', 'btn-ghost-sm')], [30, make('button', '30d', 'btn-ghost-sm')]]);
   for (const [days, button] of costDayButtons) {
     button.type = 'button';
@@ -114,17 +144,27 @@
   function setTab(nextTab) {
     activeTab = nextTab;
     const isTools = nextTab === 'tools';
+    const isHealth = nextTab === 'turn-health';
+    const isCost = nextTab === 'cost';
     tabTools.setAttribute('aria-selected', String(isTools));
     tabTools.setAttribute('aria-pressed', String(isTools));
-    tabCost.setAttribute('aria-selected', String(!isTools));
-    tabCost.setAttribute('aria-pressed', String(!isTools));
+    tabHealth.setAttribute('aria-selected', String(isHealth));
+    tabHealth.setAttribute('aria-pressed', String(isHealth));
+    tabCost.setAttribute('aria-selected', String(isCost));
+    tabCost.setAttribute('aria-pressed', String(isCost));
     controls.hidden = !isTools;
-    costControls.hidden = isTools;
+    healthControls.hidden = !isHealth;
+    costControls.hidden = !isCost;
   }
   tabTools.addEventListener('click', () => {
     if (activeTab === 'tools') return;
     setTab('tools');
     void load(24);
+  });
+  tabHealth.addEventListener('click', () => {
+    if (activeTab === 'turn-health') return;
+    setTab('turn-health');
+    void loadTurnHealth(currentHealthHours);
   });
   tabCost.addEventListener('click', () => {
     if (activeTab === 'cost') return;
@@ -396,6 +436,139 @@
       status.textContent = '暂时无法读取 Azure 费用遥测。';
     } finally {
       if (active === controller) costRefreshBtn.disabled = false;
+    }
+  }
+
+  function addMetricGrid(sectionTitle, items) {
+    const section = make('section');
+    section.appendChild(make('h3', sectionTitle));
+    const grid = make('div', '', 'th-metric-grid');
+    for (const [label, value] of items) {
+      const row = make('div', '', 'th-metric-row');
+      row.append(make('span', label, 'th-metric-label'), make('strong', value, 'th-metric-val'));
+      grid.appendChild(row);
+    }
+    section.appendChild(grid);
+    return section;
+  }
+
+  async function loadTurnHealth(hours) {
+    currentHealthHours = hours;
+    clear();
+    const controller = new AbortController();
+    active = controller;
+    for (const [value, button] of healthButtons) button.setAttribute('aria-pressed', String(hours === value));
+    healthRefreshBtn.disabled = true;
+    status.textContent = '正在读取轮次健康遥测…';
+    try {
+      const res = await fetch(`/api/telemetry/summary?windowHours=${hours}`, {
+        method: 'GET',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        signal: controller.signal,
+      });
+      if (active !== controller || !panel.open) return;
+      if (!res.ok) {
+        status.textContent = res.status === 401 ? '登录已失效，请重新登录。'
+          : res.status === 403 ? '当前身份无权查看轮次健康遥测。'
+          : res.status === 404 ? '轮次健康遥测接口尚未启用，暂无数据。'
+          : '暂时无法读取轮次健康遥测。';
+        return;
+      }
+      const data = await res.json();
+      if (active !== controller || !panel.open) return;
+      const totals = data.totals || data.turns || {};
+      const totalTurns = count(totals.totalTurns ?? totals.turns ?? totals.total);
+      if (!totalTurns) {
+        status.textContent = '该时间范围内暂无轮次样本。';
+        return;
+      }
+      const cloudTurns = count(totals.cloudTurns ?? totals.cloud);
+      const relayTurns = count(totals.relayTurns ?? totals.relay);
+      const completionRate = Number.isFinite(totals.completionRate)
+        ? totals.completionRate : count(totals.completedTurns ?? totals.completed) / totalTurns;
+      const stopRate = Number.isFinite(totals.stopRate)
+        ? totals.stopRate : count(totals.stoppedTurns ?? totals.stopped ?? totals.cancelledTurns) / totalTurns;
+      const lat = data.latency || {};
+      const tok = data.tokens || {};
+      const ctx = data.context || {};
+      const ux = data.ux || data.friction || data.clientEvents || {};
+      const windowLabel = hours === 168 ? '7d' : `${hours}h`;
+      status.textContent = `近 ${windowLabel} · 共 ${totalTurns} 轮 · 完成率 ${percent(completionRate)} · 中途停止 ${percent(stopRate)}`;
+
+      const kpis = make('div', '', 'cost-kpi-grid');
+      const addKpi = (label, value, sub) => {
+        const card = make('div', '', 'cost-kpi-card');
+        card.append(make('span', label, 'cost-kpi-label'), make('strong', value, 'cost-kpi-value'));
+        if (sub) card.appendChild(make('span', sub, 'th-kpi-sub'));
+        kpis.appendChild(card);
+      };
+      addKpi('总轮次', String(totalTurns), `Cloud ${cloudTurns} · Relay ${relayTurns}`);
+      addKpi('完成率', percent(completionRate));
+      addKpi('中途停止率', percent(stopRate));
+      addKpi('TTFT P95', duration(lat.ttftP95Ms ?? lat.p95TtftMs ?? totals.ttftP95Ms));
+
+      const cacheRate = Number.isFinite(tok.cacheHitRate) ? percent(tok.cacheHitRate) : '—';
+      const ctxUtil = Number.isFinite(ctx.avgUtilization ?? tok.avgContextUtilization)
+        ? percent(ctx.avgUtilization ?? tok.avgContextUtilization) : '—';
+      const compactions = count(ctx.compactionCount ?? ctx.compactions ?? tok.compactionCount);
+
+      const perfSection = addMetricGrid('耗时与 Token 概览', [
+        ['平均 TTFT', duration(lat.avgTtftMs)],
+        ['工具等待', duration(lat.avgToolWaitMs)],
+        ['审批等待', duration(lat.avgApprovalWaitMs)],
+        ['生成耗时', duration(lat.avgGenerationMs ?? lat.avgDurationMs)],
+        ['输入 / 输出 Token', `${compactNum(tok.inputTokens)} / ${compactNum(tok.outputTokens)}`],
+        ['缓存命中率', cacheRate],
+        ['平均上下文占用', ctxUtil],
+        ['上下文压缩次数', String(compactions)],
+      ]);
+
+      const frictionSection = make('section');
+      frictionSection.appendChild(make('h3', '用户摩擦与前端健康'));
+      const frictionList = make('div', '', 'th-friction-list');
+      const frictionItems = [
+        ['Stop', String(count(ux.stopClicks ?? ux['turn.stop_clicked']))],
+        ['Steer', String(count(ux.steers ?? ux['turn.steered']))],
+        ['审批拒绝率', Number.isFinite(ux.approvalRejectRate) ? percent(ux.approvalRejectRate) : '—'],
+        ['切模型', String(count(ux.modelSwitches ?? ux['model.switched']))],
+        ['复制回复', String(count(ux.replyCopies ?? ux['reply.copied']))],
+        ['WS 重连', String(count(ux.wsReconnects ?? ux['ws.reconnected']))],
+        ['前端报错', String(count(ux.clientErrors ?? ux['client.error']))],
+      ];
+      for (const [label, val] of frictionItems) {
+        const pill = make('span', '', 'th-friction-pill');
+        pill.append(make('span', label), make('strong', val));
+        frictionList.appendChild(pill);
+      }
+      frictionSection.appendChild(frictionList);
+
+      const failSection = make('section');
+      failSection.appendChild(make('h3', 'Top 失败聚类'));
+      const clusters = Array.isArray(data.topFailures) ? data.topFailures
+        : (Array.isArray(data.failureClusters) ? data.failureClusters : []);
+      if (!clusters.length) {
+        failSection.appendChild(make('p', '该时间范围内暂无失败聚类'));
+      } else {
+        const list = make('ol', '', 'tool-telemetry-leaders');
+        for (const row of clusters.slice(0, 8)) {
+          const item = make('li');
+          const sig = typeof row.signature === 'string' && row.signature ? row.signature : 'unknown';
+          const adapter = row.adapterType || '—';
+          const model = row.model || '—';
+          item.append(make('strong', sig), make('span', `${adapter} · ${model} · ${count(row.count)} 次`));
+          list.appendChild(item);
+        }
+        failSection.appendChild(list);
+      }
+
+      results.append(kpis, perfSection, frictionSection, failSection);
+    } catch (error) {
+      if (active !== controller || controller.signal.aborted) return;
+      console.warn('Turn health telemetry request failed.', error.name);
+      status.textContent = '暂时无法读取轮次健康遥测。';
+    } finally {
+      if (active === controller) healthRefreshBtn.disabled = false;
     }
   }
 })();
