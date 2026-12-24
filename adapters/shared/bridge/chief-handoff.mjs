@@ -1,6 +1,73 @@
 const MAX_SUMMARY_CHARS = 200;
 const MAX_PROMPT_CHARS = 8000;
 const APPROVAL_PREVIEW_CHARS = 360;
+const DEFAULT_WAIT_TIMEOUT_SECONDS = 60;
+const MAX_WAIT_TIMEOUT_SECONDS = 90;
+const DEFAULT_POLL_INTERVAL_MS = 2000;
+const TERMINAL_HANDOFF_STATUSES = new Set(['completed', 'failed', 'cancelled']);
+
+function sleepAbortable(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    };
+    const onAbort = () => {
+      clearTimeout(timer);
+      finish();
+    };
+    const timer = setTimeout(finish, ms);
+    timer.unref?.();
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function fetchChiefHandoffResult(bridge, { sourceSessionId, turnId, signal = null }) {
+  const path = `/api/super-master/handoff/${encodeURIComponent(turnId)}?sourceSessionId=${encodeURIComponent(sourceSessionId)}`;
+  return bridge._hubApiRequest('GET', path, null, { signal });
+}
+
+export async function pollChiefHandoffResult(bridge, {
+  sourceSessionId,
+  turnId,
+  timeoutMs = DEFAULT_WAIT_TIMEOUT_SECONDS * 1000,
+  pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
+  signal = null,
+} = {}) {
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+  const interval = Math.max(10, Number(pollIntervalMs) || DEFAULT_POLL_INTERVAL_MS);
+  let lastRes = null;
+
+  while (true) {
+    if (signal?.aborted) {
+      return { ok: false, aborted: true, status: lastRes?.data?.status || 'running', error: 'Aborted while waiting for Chief reply.' };
+    }
+    const res = await fetchChiefHandoffResult(bridge, { sourceSessionId, turnId, signal });
+    lastRes = res;
+    if (!res?.ok) {
+      return {
+        ok: false,
+        httpStatus: res?.httpStatus || 500,
+        code: res?.code || res?.data?.code || 'HANDOFF_READBACK_FAILED',
+        error: res?.error || res?.data?.error || 'Failed to read Chief handoff result.',
+      };
+    }
+    const status = String(res.data?.status || 'pending');
+    if (TERMINAL_HANDOFF_STATUSES.has(status)) {
+      return { ok: true, timedOut: false, ...res.data };
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return { ok: true, timedOut: true, ...res.data };
+    }
+    await sleepAbortable(Math.min(interval, remaining), signal);
+  }
+}
 
 export function buildHandoffToChiefTool(bridge, {
   sessionId,
@@ -10,10 +77,11 @@ export function buildHandoffToChiefTool(bridge, {
   executionMode = 'hitl',
   signal = null,
   onTool = null,
+  pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
 } = {}) {
   return {
     name: 'handoff_to_chief',
-    description: 'Hand off a structured request or question from this ordinary workspace session to Chief (Super Master) for cross-host operations, fleet sync, multi-repo orchestration, or global status checks. Use scope="readonly" for read-only status/info queries (forwarded directly) and scope="action" for any write/sync/dispatch request (always prompts the user for inline approval before sending to Chief). Call at most once per turn.',
+    description: 'Hand off a structured request or question from this ordinary workspace session to Chief (Super Master) for cross-host operations, fleet sync, multi-repo orchestration, or global status checks. Use scope="readonly" for read-only status/info queries (forwarded directly; waits for Chief reply by default so the user does not need to relay messages) and scope="action" for any write/sync/dispatch request (always prompts the user for inline approval before sending to Chief). Call at most once per turn.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -36,12 +104,23 @@ export function buildHandoffToChiefTool(bridge, {
           enum: ['readonly', 'action'],
           description: 'Use "readonly" for read-only queries; use "action" (default) for any state-changing or cross-host execution request.',
         },
+        waitForReply: {
+          type: 'boolean',
+          description: 'For scope="readonly" only: wait synchronously (bounded) for Chief reply and return it inline. Defaults to true for readonly, ignored for action.',
+        },
+        timeoutSeconds: {
+          type: 'number',
+          minimum: 1,
+          maximum: MAX_WAIT_TIMEOUT_SECONDS,
+          description: 'Optional max seconds to wait for Chief reply when waitForReply is true (default 60, max 90).',
+        },
       },
     },
-    async execute({ summary, prompt, scope = 'action' } = {}) {
+    async execute({ summary, prompt, scope = 'action', waitForReply, timeoutSeconds } = {}) {
       const cleanSummary = String(summary || '').trim().slice(0, MAX_SUMMARY_CHARS);
       const cleanPrompt = String(prompt || '').trim().slice(0, MAX_PROMPT_CHARS);
       const normalizedScope = String(scope || 'action').trim().toLowerCase() === 'readonly' ? 'readonly' : 'action';
+      const shouldWait = normalizedScope === 'readonly' && waitForReply !== false;
 
       if (!cleanSummary || !cleanPrompt) {
         return { ok: false, error: 'summary and prompt are required.' };
@@ -106,20 +185,149 @@ export function buildHandoffToChiefTool(bridge, {
         };
       }
 
+      const chiefSessionId = res.data?.chiefSessionId || '';
+      const handoffTurnId = res.data?.turnId || null;
+      const queued = Boolean(res.data?.queued);
+
+      if (shouldWait && handoffTurnId) {
+        const rawSec = Number(timeoutSeconds);
+        const clampedSec = Number.isFinite(rawSec) && rawSec > 0
+          ? Math.min(MAX_WAIT_TIMEOUT_SECONDS, rawSec)
+          : DEFAULT_WAIT_TIMEOUT_SECONDS;
+        if (typeof onTool === 'function') {
+          onTool(`等待 Chief 返回只读查询结果（${handoffTurnId}）…`);
+        }
+        const polled = await pollChiefHandoffResult(bridge, {
+          sourceSessionId: sessionId,
+          turnId: handoffTurnId,
+          timeoutMs: clampedSec * 1000,
+          pollIntervalMs,
+          signal,
+        });
+        if (polled?.ok && TERMINAL_HANDOFF_STATUSES.has(polled.status)) {
+          return {
+            ok: true,
+            approved: true,
+            chiefSessionId,
+            turnId: handoffTurnId,
+            queued: false,
+            scope: normalizedScope,
+            summary: cleanSummary,
+            status: polled.status,
+            reply: polled.reply ?? null,
+            replyTruncated: Boolean(polled.replyTruncated),
+            messageId: polled.messageId || null,
+            timedOut: false,
+            message: polled.status === 'completed'
+              ? `已收到 Chief 回复：${cleanSummary}`
+              : `Chief 执行结束（status=${polled.status}）：${cleanSummary}`,
+          };
+        }
+        return {
+          ok: true,
+          approved: true,
+          chiefSessionId,
+          turnId: handoffTurnId,
+          queued: polled?.status === 'queued' || queued,
+          scope: normalizedScope,
+          summary: cleanSummary,
+          status: polled?.status || (queued ? 'queued' : 'running'),
+          reply: null,
+          timedOut: Boolean(polled?.timedOut),
+          ...(polled?.aborted ? { aborted: true } : {}),
+          ...(polled?.ok === false && !polled?.aborted ? { readbackError: polled.error } : {}),
+          message: `Chief 仍在处理该只读查询（turnId=${handoffTurnId}），可稍后调用 read_chief_handoff_result 继续获取结果。`,
+        };
+      }
+
       return {
         ok: true,
         approved: true,
-        chiefSessionId: res.data?.chiefSessionId || '',
-        turnId: res.data?.turnId || null,
-        queued: Boolean(res.data?.queued),
+        chiefSessionId,
+        turnId: handoffTurnId,
+        queued,
         scope: normalizedScope,
         summary: cleanSummary,
-        message: res.data?.queued
+        message: queued
           ? `已转交 Chief（已加入 Chief 队列等待执行）：${cleanSummary}`
           : `已转交 Chief 并触发执行：${cleanSummary}`,
       };
     },
   };
+}
+
+export function buildReadChiefHandoffResultTool(bridge, {
+  sessionId,
+  signal = null,
+  onTool = null,
+  pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
+} = {}) {
+  const sid = String(sessionId || '').trim();
+  return {
+    name: 'read_chief_handoff_result',
+    description: 'Read the status and reply of a previously submitted scope="readonly" Chief handoff turn from this session. Use this to retrieve a Chief reply if handoff_to_chief timed out or ran with waitForReply=false.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['turnId'],
+      properties: {
+        turnId: {
+          type: 'string',
+          minLength: 1,
+          description: 'The Chief handoff turnId returned by handoff_to_chief.',
+        },
+        waitSeconds: {
+          type: 'number',
+          minimum: 0,
+          maximum: MAX_WAIT_TIMEOUT_SECONDS,
+          description: 'Optional seconds to wait if Chief is still running (default 0 for immediate check, max 90).',
+        },
+      },
+    },
+    async execute({ turnId, waitSeconds = 0 } = {}) {
+      const cleanTurnId = String(turnId || '').trim();
+      if (!cleanTurnId) {
+        return { ok: false, error: 'turnId is required.' };
+      }
+      if (typeof onTool === 'function') {
+        onTool(`读取 Chief 只读转交结果（${cleanTurnId}）…`);
+      }
+      const rawSec = Number(waitSeconds);
+      const waitMs = Number.isFinite(rawSec) && rawSec > 0
+        ? Math.min(MAX_WAIT_TIMEOUT_SECONDS, rawSec) * 1000
+        : 0;
+      return pollChiefHandoffResult(bridge, {
+        sourceSessionId: sid,
+        turnId: cleanTurnId,
+        timeoutMs: waitMs,
+        pollIntervalMs,
+        signal,
+      });
+    },
+  };
+}
+
+export function buildOrdinaryDirectChatTools(bridge, {
+  sessionId,
+  turnId,
+  participantId = '',
+  member = null,
+  executionMode = 'hitl',
+  isRelayOnly = false,
+  signal = null,
+  onTool = null,
+  buildGetHostTelemetryTool = null,
+} = {}) {
+  const tools = [];
+  if (!isRelayOnly) {
+    tools.push(buildHandoffToChiefTool(bridge, { sessionId, turnId, participantId, member, executionMode, signal, onTool }));
+    tools.push(buildReadChiefHandoffResultTool(bridge, { sessionId, signal, onTool }));
+  }
+  tools.push(buildReadSessionReferenceTool(bridge, { sessionId, onTool }));
+  if (typeof buildGetHostTelemetryTool === 'function') {
+    tools.push(buildGetHostTelemetryTool(bridge, { sessionId, onTool }));
+  }
+  return tools;
 }
 
 export function buildReadSessionReferenceTool(bridge, {
