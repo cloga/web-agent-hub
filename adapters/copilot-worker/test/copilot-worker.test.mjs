@@ -1839,6 +1839,7 @@ test('runner (ACP): reports effectiveModel from ACP session response or events.j
     onTool: () => {},
   });
   assert.equal(res1.effectiveModel, 'gpt-5.5');
+  assert.equal(res1.configuredModel, 'gpt-5.5');
   assert.equal(res1.modelConfirmed, true);
 
   for (const stopReason of ['cancelled', 'aborted', 'error']) {
@@ -1885,6 +1886,7 @@ test('runner (ACP): reports effectiveModel from ACP session response or events.j
       onTool: () => {},
     });
     assert.equal(res2.effectiveModel, 'claude-sonnet-4.5');
+    assert.equal(res2.configuredModel, undefined);
     assert.equal(res2.modelConfirmed, true);
   } finally {
     fs.rmSync(tmpStateRoot, { recursive: true, force: true });

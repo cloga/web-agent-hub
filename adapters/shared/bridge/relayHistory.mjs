@@ -12,7 +12,6 @@ export function buildRelayReasoningMeta({
   durationMs = null,
   isRoom = false,
   isSuperMaster = false,
-  memberRole = '',
 } = {}) {
   if (isRoom) return null;
   const tel = (turnTelemetry && typeof turnTelemetry === 'object' && !Array.isArray(turnTelemetry))
@@ -65,11 +64,8 @@ export function buildRelayReasoningMeta({
     }
   }
 
-  if (memberRole === 'owner' && typeof tel.copilotAccount === 'string') {
-    const account = tel.copilotAccount.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80);
-    if (account) meta.copilotAccount = account;
-  }
-
+  // Pure Relay broadcasts turn.done and session.history to the whole session group without
+  // per-recipient filtering, so never attach owner-only copilotAccount here.
   for (const key of ['toolCalls', 'toolFailures', 'toolBreakdown', 'failureKinds', 'actionableToolFailures',
     'toolBreakdownTruncated', 'subagentToolBreakdown', 'subagentToolBreakdownTruncated', 'stepStats']) {
     if (tel[key] !== undefined) meta[key] = tel[key];

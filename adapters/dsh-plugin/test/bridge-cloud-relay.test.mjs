@@ -1299,7 +1299,8 @@ test('relayOnly bridge emits and replays reasoningMeta across turn.done and nati
     events.push({ sessionId, type, turnId, payload });
   };
 
-  // Owner turn with default auto model: reasoningMeta must include model evidence, auto effort, node alias, and owner copilotAccount.
+  // Owner turn with default auto model: reasoningMeta must include model evidence, auto effort, and node alias,
+  // while omitting owner-only copilotAccount because Pure Relay broadcasts to the whole session group.
   await bridge._runTurn({
     sessionId: 'sess-prov',
     turnId: 'turn-prov-1',
@@ -1318,12 +1319,12 @@ test('relayOnly bridge emits and replays reasoningMeta across turn.done and nati
     durationMs: 8120,
     replyNodeAlias: '公司台式机 · DESKTOP',
     responseEvidence: { source: 'primary-assistant-response', model: 'gemini-4-neon' },
-    copilotAccount: 'cloga',
     toolCalls: 0,
     toolFailures: 0,
   });
+  assert.equal(ownerDone.payload.reasoningMeta.copilotAccount, undefined);
 
-  // session.sync merging native history with relay messages must preserve reasoningMeta.
+  // session.sync merging native history with relay messages must preserve reasoningMeta and omit copilotAccount.
   await bridge.handleEnvelope({
     v: '1.0',
     type: 'session.sync',
@@ -1336,10 +1337,39 @@ test('relayOnly bridge emits and replays reasoningMeta across turn.done and nati
   assert.ok(hist, 'session.history should be published');
   const mergedAsst = hist.payload.messages.find((m) => m.role === 'assistant');
   assert.deepEqual(mergedAsst?.reasoningMeta, ownerDone.payload.reasoningMeta);
+  assert.equal(mergedAsst?.reasoningMeta?.copilotAccount, undefined);
 
-  // Non-owner turn must omit copilotAccount while keeping model/effort/node provenance.
-  await bridge._runTurn({
-    sessionId: 'sess-prov-guest',
+  // ACP-style Copilot turn (configuredModel without responseEvidence) + explicit effort.
+  const acpEvents = [];
+  const acpBridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example',
+    hostId: 'relay-acp-host',
+    hostToken: 'tok-acp',
+    displayName: 'ACP Node',
+    adapterType: 'copilot-cli',
+    relayOnly: true,
+    workspacesMap: { member: process.cwd() },
+    getToolchains: null,
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    runner: {
+      async runTurn(ctx) {
+        ctx.onDelta('ACP reply');
+        return {
+          text: 'ACP reply',
+          effectiveModel: 'gemini-4-neon',
+          configuredModel: 'gemini-4-neon',
+          telemetry: { durationMs: 4100, copilotAccount: 'secret-owner' },
+        };
+      },
+    },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  t.after(() => acpBridge.stop());
+  acpBridge.publishToSession = (sessionId, type, turnId, payload) => {
+    acpEvents.push({ sessionId, type, turnId, payload });
+  };
+  await acpBridge._runTurn({
+    sessionId: 'sess-prov-acp',
     turnId: 'turn-prov-2',
     payload: {
       prompt: 'hello',
@@ -1348,11 +1378,11 @@ test('relayOnly bridge emits and replays reasoningMeta across turn.done and nati
       member: { memberId: 'm2', role: 'member', workspaceKey: 'member' },
     },
   });
-  const guestDone = events.find((e) => e.type === 'turn.done' && e.turnId === 'turn-prov-2');
-  assert.equal(guestDone.payload.reasoningMeta.requestedEffort, 'high');
-  assert.equal(guestDone.payload.reasoningMeta.selectedMode, undefined);
-  assert.equal(guestDone.payload.reasoningMeta.copilotAccount, undefined);
-  assert.equal(guestDone.payload.reasoningMeta.responseEvidence.model, 'gemini-4-neon');
+  const acpDone = acpEvents.find((e) => e.type === 'turn.done' && e.turnId === 'turn-prov-2');
+  assert.equal(acpDone.payload.reasoningMeta.requestedEffort, 'high');
+  assert.equal(acpDone.payload.reasoningMeta.selectedMode, undefined);
+  assert.equal(acpDone.payload.reasoningMeta.copilotAccount, undefined);
+  assert.equal(acpDone.payload.reasoningMeta.configuredModel, 'gemini-4-neon');
 
   // DSH adapter parity: configuredModel + configuredEffort populate reasoningMeta in Pure Relay.
   const dshEvents = [];

@@ -1704,7 +1704,7 @@ export function createCopilotRunner({
       return {
         text: fullText,
         ...(acpSessionId ? { externalSessionId: acpSessionId } : {}),
-        ...(effectiveModel ? { effectiveModel } : {}),
+        ...(effectiveModel ? { effectiveModel } : {}), ...(observedModel && observedModel !== 'auto' ? { configuredModel: observedModel } : {}),
       };
     } catch (err) {
       throw retainTurnContext(err, fullText, acpSessionId);

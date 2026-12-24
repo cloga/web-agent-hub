@@ -644,7 +644,6 @@ export const relayMethods = {
         durationMs,
         isRoom: Boolean(payload?.isRoom),
         isSuperMaster: Boolean(payload?.isSuperMaster),
-        memberRole: String(payload?.member?.role || ''),
       });
       this._recordRelayMessage(sessionId, {
         messageId,
