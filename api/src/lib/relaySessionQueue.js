@@ -176,6 +176,7 @@ async function handleRelayOnlyQueueCommand({
       ? payload.editLock
       : undefined;
     const lockToken = typeof payload.lockToken === 'string' ? payload.lockToken.trim().slice(0, 128) : undefined;
+    const queueCollapsed = typeof payload.queueCollapsed === 'boolean' ? payload.queueCollapsed : undefined;
     commandPayload = {
       operation: 'PATCH',
       ...(itemId ? { itemId } : {}),
@@ -184,6 +185,7 @@ async function handleRelayOnlyQueueCommand({
       ...(order !== undefined ? { order } : {}),
       ...(editLock ? { editLock } : {}),
       ...(lockToken ? { lockToken } : {}),
+      ...(queueCollapsed !== undefined ? { queueCollapsed } : {}),
       sessionGroup: sGroup,
       relayOnly: true,
     };

@@ -278,7 +278,7 @@ export const relayMethods = {
     if (!sid || !this._relayQueues) return null;
     let state = this._relayQueues.get(sid) || null;
     if (!state && create) {
-      state = { version: 0, items: [], editLock: null };
+      state = { version: 0, items: [], editLock: null, collapsed: false };
       lruSet(this._relayQueues, sid, state, MAX_RELAY_SESSIONS);
     }
     if (state && state.editLock) {
@@ -309,6 +309,7 @@ export const relayMethods = {
       }, item.attachments)),
       queueVersion: state ? state.version : 0,
       queueEditLock: state?.editLock ? { ...state.editLock } : null,
+      queueCollapsed: Boolean(state?.collapsed),
       queuePaused: null,
       relayOnly: true,
     };
@@ -517,16 +518,15 @@ export const relayMethods = {
         changed = true;
       }
 
-      if (p.editLock === 'release') {
-        if (state.editLock && (!lockToken || state.editLock.lockToken === lockToken)) {
-          state.editLock = null;
-          changed = true;
-        }
+      if (p.editLock === 'release' && state.editLock && (!lockToken || state.editLock.lockToken === lockToken)) {
+        state.editLock = null;
+        changed = true;
       }
-
-      if (changed) {
-        this._publishRelayQueueSnapshot(sid, { bumpVersion: true });
+      if (typeof p.queueCollapsed === 'boolean' && Boolean(state.collapsed) !== p.queueCollapsed) {
+        state.collapsed = p.queueCollapsed;
+        changed = true;
       }
+      if (changed) this._publishRelayQueueSnapshot(sid, { bumpVersion: true });
       this._drainRelayQueue(sid);
       return;
     }

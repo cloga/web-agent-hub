@@ -12447,8 +12447,11 @@
     }
     const toggle = button(collapsed ? '展开' : '收起', collapsed ? '展开队列' : '收起队列', async () => {
       const sessionId = state.activeSessionId;
-      try { await queueRequest(sessionId, 'PATCH', '', { queueCollapsed: !state.queueCollapsed }); }
-      catch (err) { alert(`更新队列折叠状态失败：${err.message}`); }
+      const nextCollapsed = !state.queueCollapsed;
+      try {
+        const res = await queueRequest(sessionId, 'PATCH', '', { queueCollapsed: nextCollapsed });
+        if (res?.relayOnly && res?.accepted && state.activeSessionId === sessionId) { state.queueCollapsed = nextCollapsed; renderQueueBanner(); }
+      } catch (err) { alert(`更新队列折叠状态失败：${err.message}`); }
     });
     toggle.classList.add('queue-toggle-btn');
     toggle.prepend(createActionSvg(collapsed ? 'chevron-down' : 'chevron-up', 14));

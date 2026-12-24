@@ -495,6 +495,20 @@ test('Pure Relay Mode end-to-end server contract enforces zero cloud persistence
   assert.equal(queuePatchRes.status, 202);
   assert.equal(queuePatchRes.jsonBody.relayOnly, true);
 
+  dispatchedFrames.length = 0;
+  const queueCollapseRes = await handleSessionQueue(makeReq({
+    method: 'PATCH',
+    headers,
+    params: { sessionId: session.sessionId },
+    body: { queueCollapsed: true },
+  }));
+  assert.equal(queueCollapseRes.status, 202);
+  assert.equal(queueCollapseRes.jsonBody.relayOnly, true);
+  assert.equal(dispatchedFrames.length, 1);
+  assert.equal(dispatchedFrames[0].body.type, 'session.queue.command');
+  assert.equal(dispatchedFrames[0].body.payload.operation, 'PATCH');
+  assert.equal(dispatchedFrames[0].body.payload.queueCollapsed, true);
+
   const queueSteerRes = await handleSessionQueue(makeReq({
     method: 'POST',
     headers,
