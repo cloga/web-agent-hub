@@ -1430,6 +1430,73 @@ test('relayOnly bridge emits and replays reasoningMeta across turn.done and nati
   assert.equal(dshDone.payload.reasoningMeta.configuredEffort, 'medium');
   assert.equal(dshDone.payload.reasoningMeta.selectedMode, 'auto');
   assert.equal(dshDone.payload.reasoningMeta.replyNodeAlias, 'DSH Desktop Node');
+
+  // Cloud-persisted (non-relayOnly) turn.done broadcast must also strip copilotAccount from both
+  // turnTelemetry and persisted reasoningMeta, while still forwarding copilotAccount in POST /messages.
+  const persistedBodies = [];
+  const cloudEvents = [];
+  const cloudBridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example',
+    hostId: 'cloud-prov-host',
+    hostToken: 'tok-cloud',
+    displayName: 'Cloud Persisted Node',
+    adapterType: 'copilot-cli',
+    relayOnly: false,
+    workspacesMap: { owner: process.cwd() },
+    getToolchains: null,
+    fetchImpl: async (url, opts = {}) => {
+      if (String(url).includes('/messages') && opts.method === 'POST') {
+        persistedBodies.push(JSON.parse(opts.body));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            message: {
+              turnId: 'turn-cloud-1',
+              role: 'assistant',
+              requestedModel: 'auto',
+              reasoningMeta: {
+                selectedMode: 'auto',
+                requestedEffort: 'auto',
+                copilotAccount: 'persisted-owner',
+                responseEvidence: { source: 'primary-assistant-response', model: 'gemini-4-neon' },
+              },
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+    runner: {
+      async runTurn(ctx) {
+        ctx.onDelta('Cloud reply');
+        return {
+          text: 'Cloud reply',
+          effectiveModel: 'gemini-4-neon',
+          responseEvidence: { source: 'primary-assistant-response', model: 'gemini-4-neon' },
+          telemetry: { durationMs: 2500, copilotAccount: 'persisted-owner' },
+        };
+      },
+    },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  t.after(() => cloudBridge.stop());
+  cloudBridge.publishToSession = (sessionId, type, turnId, payload) => {
+    cloudEvents.push({ sessionId, type, turnId, payload });
+  };
+  await cloudBridge._runTurn({
+    sessionId: 'sess-cloud-prov',
+    turnId: 'turn-cloud-1',
+    payload: { prompt: 'hi', member: { memberId: 'm1', role: 'owner', workspaceKey: 'owner' } },
+  });
+  const cloudDone = cloudEvents.find((e) => e.type === 'turn.done' && e.turnId === 'turn-cloud-1');
+  assert.ok(cloudDone, 'cloud-persisted turn.done should be published');
+  assert.equal(persistedBodies[0]?.turnTelemetry?.copilotAccount, 'persisted-owner');
+  assert.equal(cloudDone.payload.reasoningMeta?.responseEvidence?.model, 'gemini-4-neon');
+  assert.equal(cloudDone.payload.reasoningMeta?.copilotAccount, undefined);
+  assert.equal(cloudDone.payload.turnTelemetry?.copilotAccount, undefined);
+  assert.ok(!JSON.stringify(cloudDone).includes('copilotAccount'), 'cloud-persisted turn.done broadcast must not contain copilotAccount');
+  assert.ok(!JSON.stringify(cloudDone).includes('persisted-owner'), 'cloud-persisted turn.done broadcast must not leak owner handle');
 });
 
 
