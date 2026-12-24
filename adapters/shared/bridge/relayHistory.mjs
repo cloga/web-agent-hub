@@ -1,3 +1,147 @@
+import { createHash } from 'node:crypto';
+
+const DIRECT_REASONING_ADAPTERS = new Set(['copilot-cli', 'dsh']);
+const CONCRETE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+
+export function buildRelayReasoningMeta({
+  sessionId = '',
+  hostId = '',
+  displayName = '',
+  adapterType = '',
+  turnTelemetry = null,
+  durationMs = null,
+  isRoom = false,
+  isSuperMaster = false,
+  memberRole = '',
+} = {}) {
+  if (isRoom) return null;
+  const tel = (turnTelemetry && typeof turnTelemetry === 'object' && !Array.isArray(turnTelemetry))
+    ? turnTelemetry
+    : {};
+  const meta = {};
+  const normEffort = (val) => {
+    const s = typeof val === 'string' ? val.trim().toLowerCase() : '';
+    return CONCRETE_REASONING_EFFORTS.has(s) ? s : '';
+  };
+  const normModel = (val) => {
+    const s = typeof val === 'string' ? val.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 120) : '';
+    return s && s.toLowerCase() !== 'auto' ? s : '';
+  };
+
+  const requestedEffort = normEffort(tel.requestedEffort);
+  const directAdapter = String(adapterType || '').trim().toLowerCase();
+  if (requestedEffort) {
+    meta.requestedEffort = requestedEffort;
+  } else if (!isSuperMaster && tel.effortFallback !== true && DIRECT_REASONING_ADAPTERS.has(directAdapter)) {
+    meta.selectedMode = 'auto';
+    meta.requestedEffort = 'auto';
+  }
+  if (tel.effortFallback === true) meta.effortFallback = true;
+
+  const rawDuration = tel.durationMs ?? durationMs;
+  if (Number.isFinite(rawDuration) && rawDuration >= 0 && rawDuration <= 86400000) {
+    meta.durationMs = Math.round(rawDuration);
+  }
+
+  const alias = String(displayName || '').replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 80)
+    || (hostId ? `Node ${createHash('sha256').update(JSON.stringify([String(sessionId || ''), String(hostId)])).digest('hex').slice(0, 8)}` : '');
+  if (alias) meta.replyNodeAlias = alias;
+
+  const configuredEffort = normEffort(tel.configuredEffort);
+  if (configuredEffort) meta.configuredEffort = configuredEffort;
+  const configuredModel = normModel(tel.configuredModel);
+  if (configuredModel) meta.configuredModel = configuredModel;
+
+  if (tel.responseEvidence && typeof tel.responseEvidence === 'object' && !Array.isArray(tel.responseEvidence)
+    && tel.responseEvidence.source === 'primary-assistant-response') {
+    const evModel = normModel(tel.responseEvidence.model);
+    const evEffort = normEffort(tel.responseEvidence.effort);
+    if (evModel || evEffort) {
+      meta.responseEvidence = {
+        source: 'primary-assistant-response',
+        ...(evModel ? { model: evModel } : {}),
+        ...(evEffort ? { effort: evEffort } : {}),
+      };
+    }
+  }
+
+  if (memberRole === 'owner' && typeof tel.copilotAccount === 'string') {
+    const account = tel.copilotAccount.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80);
+    if (account) meta.copilotAccount = account;
+  }
+
+  for (const key of ['toolCalls', 'toolFailures', 'toolBreakdown', 'failureKinds', 'actionableToolFailures',
+    'toolBreakdownTruncated', 'subagentToolBreakdown', 'subagentToolBreakdownTruncated', 'stepStats']) {
+    if (tel[key] !== undefined) meta[key] = tel[key];
+  }
+
+  return Object.keys(meta).length > 0 ? meta : null;
+}
+
+export function sanitizeRelayAdapterLabel(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 48);
+}
+
+export function sanitizeRelayHttpUrl(raw, maxLen = 2048) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > maxLen) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.href.length <= maxLen ? parsed.href : '';
+  } catch {
+    return '';
+  }
+}
+
+export function sanitizeBridgeCitations(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (out.length >= 50) break;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const title = typeof item.title === 'string' ? item.title.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 200) : '';
+    const url = sanitizeRelayHttpUrl(item.url);
+    if (!title && !url) continue;
+    const source = typeof item.source === 'string' ? item.source.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 80) : '';
+    const snippet = typeof item.snippet === 'string' ? item.snippet.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ').trim().slice(0, 400) : '';
+    const label = typeof item.label === 'string' ? item.label.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 80) : '';
+    out.push({
+      ...(title ? { title } : {}),
+      ...(url ? { url } : {}),
+      ...(source ? { source } : {}),
+      ...(snippet ? { snippet } : {}),
+      ...(label ? { label } : {}),
+    });
+  }
+  return out;
+}
+
+export function sanitizeBridgeExternalArtifacts(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (out.length >= 20) break;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const title = typeof item.title === 'string' ? item.title.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 200) : '';
+    const url = sanitizeRelayHttpUrl(item.url);
+    if (!title || !url) continue;
+    const kind = typeof item.kind === 'string' ? item.kind.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 40) : '';
+    const subtitle = typeof item.subtitle === 'string' ? item.subtitle.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 160) : '';
+    const badge = typeof item.badge === 'string' ? item.badge.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 40) : '';
+    out.push({
+      title,
+      url,
+      ...(kind ? { kind } : {}),
+      ...(subtitle ? { subtitle } : {}),
+      ...(badge ? { badge } : {}),
+    });
+  }
+  return out;
+}
+
 const RELAY_ENRICH_KEYS = [
   'turnId',
   'durationMs',
@@ -8,6 +152,7 @@ const RELAY_ENRICH_KEYS = [
   'requestedModel',
   'modelConfirmed',
   'model',
+  'reasoningMeta',
   'externalSessionId',
   'attachments',
   'replyTo',

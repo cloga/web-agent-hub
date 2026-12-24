@@ -1260,4 +1260,140 @@ test('relayOnly bridge publishes monotonic timestamp-seeded queueVersion that su
   await runPromise;
 });
 
+test('relayOnly bridge emits and replays reasoningMeta across turn.done and native history merge (Copilot auto model + DSH configured model)', async (t) => {
+  const events = [];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example',
+    hostId: 'relay-prov-host',
+    hostToken: 'tok-prov',
+    displayName: '公司台式机 · DESKTOP',
+    adapterType: 'copilot-cli',
+    relayOnly: true,
+    workspaceMode: 'local',
+    workspacesMap: { owner: process.cwd(), member: process.cwd() },
+    getToolchains: null,
+    readSessionHistory: async () => ([
+      { messageId: 'native_u1', role: 'user', content: '你是什么模型?', createdAt: '2026-12-25T05:45:50Z' },
+      { messageId: 'native_a1', role: 'assistant', content: '我由 Gemini 4 Neon 模型驱动。', createdAt: '2026-12-25T05:46:00Z' },
+    ]),
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    runner: {
+      async runTurn(ctx) {
+        ctx.onDelta('我由 Gemini 4 Neon 模型驱动。');
+        return {
+          text: '我由 Gemini 4 Neon 模型驱动。',
+          externalSessionId: 'ext-prov-1',
+          effectiveModel: 'gemini-4-neon',
+          responseEvidence: { source: 'primary-assistant-response', model: 'gemini-4-neon' },
+          telemetry: {
+            durationMs: 8120,
+            copilotAccount: 'cloga',
+          },
+        };
+      },
+    },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  t.after(() => bridge.stop());
+  bridge.publishToSession = (sessionId, type, turnId, payload) => {
+    events.push({ sessionId, type, turnId, payload });
+  };
+
+  // Owner turn with default auto model: reasoningMeta must include model evidence, auto effort, node alias, and owner copilotAccount.
+  await bridge._runTurn({
+    sessionId: 'sess-prov',
+    turnId: 'turn-prov-1',
+    payload: {
+      prompt: '你是什么模型?',
+      relayOnly: true,
+      member: { memberId: 'm1', role: 'owner', workspaceKey: 'owner' },
+    },
+  });
+
+  const ownerDone = events.find((e) => e.type === 'turn.done' && e.turnId === 'turn-prov-1');
+  assert.ok(ownerDone, 'turn.done should be published');
+  assert.deepEqual(ownerDone.payload.reasoningMeta, {
+    selectedMode: 'auto',
+    requestedEffort: 'auto',
+    durationMs: 8120,
+    replyNodeAlias: '公司台式机 · DESKTOP',
+    responseEvidence: { source: 'primary-assistant-response', model: 'gemini-4-neon' },
+    copilotAccount: 'cloga',
+    toolCalls: 0,
+    toolFailures: 0,
+  });
+
+  // session.sync merging native history with relay messages must preserve reasoningMeta.
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.sync',
+    sessionId: 'sess-prov',
+    hostId: 'relay-prov-host',
+    payload: { dshSessionId: 'ext-prov-1', relayOnly: true },
+  }, { fromHub: true });
+
+  const hist = events.find((e) => e.type === 'session.history' && e.sessionId === 'sess-prov');
+  assert.ok(hist, 'session.history should be published');
+  const mergedAsst = hist.payload.messages.find((m) => m.role === 'assistant');
+  assert.deepEqual(mergedAsst?.reasoningMeta, ownerDone.payload.reasoningMeta);
+
+  // Non-owner turn must omit copilotAccount while keeping model/effort/node provenance.
+  await bridge._runTurn({
+    sessionId: 'sess-prov-guest',
+    turnId: 'turn-prov-2',
+    payload: {
+      prompt: 'hello',
+      reasoningEffort: 'high',
+      relayOnly: true,
+      member: { memberId: 'm2', role: 'member', workspaceKey: 'member' },
+    },
+  });
+  const guestDone = events.find((e) => e.type === 'turn.done' && e.turnId === 'turn-prov-2');
+  assert.equal(guestDone.payload.reasoningMeta.requestedEffort, 'high');
+  assert.equal(guestDone.payload.reasoningMeta.selectedMode, undefined);
+  assert.equal(guestDone.payload.reasoningMeta.copilotAccount, undefined);
+  assert.equal(guestDone.payload.reasoningMeta.responseEvidence.model, 'gemini-4-neon');
+
+  // DSH adapter parity: configuredModel + configuredEffort populate reasoningMeta in Pure Relay.
+  const dshEvents = [];
+  const dshBridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example',
+    hostId: 'relay-dsh-host',
+    hostToken: 'tok-dsh',
+    displayName: 'DSH Desktop Node',
+    adapterType: 'dsh',
+    relayOnly: true,
+    workspacesMap: { owner: process.cwd() },
+    getToolchains: null,
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    runner: {
+      async runTurn(ctx) {
+        ctx.onDelta('DSH reply');
+        return {
+          text: 'DSH reply',
+          configuredModel: 'anthropic/claude-opus-4-6',
+          effectiveModel: 'anthropic/claude-opus-4-6',
+          telemetry: { durationMs: 3200, configuredEffort: 'medium' },
+        };
+      },
+    },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  t.after(() => dshBridge.stop());
+  dshBridge.publishToSession = (sessionId, type, turnId, payload) => {
+    dshEvents.push({ sessionId, type, turnId, payload });
+  };
+  await dshBridge._runTurn({
+    sessionId: 'sess-dsh-prov',
+    turnId: 'turn-dsh-1',
+    payload: { prompt: 'hi', relayOnly: true, member: { memberId: 'm1', role: 'owner', workspaceKey: 'owner' } },
+  });
+  const dshDone = dshEvents.find((e) => e.type === 'turn.done');
+  assert.equal(dshDone.payload.reasoningMeta.configuredModel, 'anthropic/claude-opus-4-6');
+  assert.equal(dshDone.payload.reasoningMeta.configuredEffort, 'medium');
+  assert.equal(dshDone.payload.reasoningMeta.selectedMode, 'auto');
+  assert.equal(dshDone.payload.reasoningMeta.replyNodeAlias, 'DSH Desktop Node');
+});
+
+
 
