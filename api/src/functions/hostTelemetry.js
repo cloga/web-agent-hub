@@ -7,6 +7,7 @@ const {
   canMemberAccessAgentNode,
   findMemberById,
 } = require('../lib/auth');
+const { canMemberAccessSessionRecord } = require('../lib/workOrderVisibility');
 const { sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { sanitizeAdapterType } = require('../lib/cloudAgentSanitizers');
@@ -77,12 +78,14 @@ function selectHostAnomalies(anomalies, hostId, { cutoffMs }) {
       .localeCompare(String(a.lastSeenAt || a.occurredAt || a.createdAt || '')))
     .slice(0, MAX_ANOMALIES_PER_HOST)
     .map((rec) => ({
-      id: rec.id || rec.fingerprint || '',
+      id: rec.anomalyId || rec.id || rec.fingerprint || '',
       category: rec.category || 'unknown',
       severity: rec.severity || 'warn',
-      summary: rec.summary || rec.message || '',
+      summary: rec.message || rec.summary || '',
       occurredAt: rec.lastSeenAt || rec.occurredAt || rec.createdAt || null,
-      count: Number.isSafeInteger(rec.count) && rec.count > 0 ? rec.count : 1,
+      count: Number.isSafeInteger(rec.occurrences) && rec.occurrences > 0
+        ? rec.occurrences
+        : (Number.isSafeInteger(rec.count) && rec.count > 0 ? rec.count : 1),
     }));
 }
 
@@ -195,7 +198,7 @@ async function handleGetHostTelemetry(request) {
   const now = Date.now();
   const cutoffMs = now - hours * HOUR_MS;
 
-  const [heartbeats, agentNodes, anomalies] = await Promise.all([
+  const [heartbeats, agentNodes, rawAnomalies] = await Promise.all([
     store.listHosts(),
     typeof store.listAgentNodes === 'function' ? store.listAgentNodes() : [],
     includeAnomalies && typeof store.listAnomalies === 'function'
@@ -205,6 +208,18 @@ async function handleGetHostTelemetry(request) {
 
   const hbMap = new Map(heartbeats.map((h) => [h.hostId, h]));
   const nodeMap = new Map(agentNodes.map((n) => [n.agentId, n]));
+  let anomalies = rawAnomalies;
+  if (includeAnomalies && rawAnomalies.length > 0 && auth.member.role !== 'owner') {
+    const memberSessions = typeof store.listSessionsForMember === 'function'
+      ? new Map((await store.listSessionsForMember(auth.member.memberId, false)).map((s) => [s.sessionId, s]))
+      : new Map();
+    anomalies = rawAnomalies.filter((r) => {
+      if (r.memberId && r.memberId !== auth.member.memberId) return false;
+      if (r.hostId && !canMemberAccessAgentNode(auth.member, r.hostId, nodeMap.get(r.hostId) || null)) return false;
+      if (r.sessionId && !canMemberAccessSessionRecord(auth.member, memberSessions.get(r.sessionId), nodeMap)) return false;
+      return Boolean(r.memberId || r.hostId || r.sessionId);
+    });
+  }
   const allIds = Array.from(new Set([...nodeMap.keys(), ...hbMap.keys()]));
 
   const accessibleIds = allIds.filter((id) => canMemberAccessAgentNode(auth.member, id, nodeMap.get(id) || null));

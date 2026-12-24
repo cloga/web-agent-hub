@@ -3,7 +3,14 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 
 import { buildGetHostTelemetryTool } from '../../shared/bridge/host-telemetry.mjs';
+import { isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
 import { SleepInhibitor, buildSleepInhibitorSpec } from '../../shared/sleepInhibitor.mjs';
+
+test('get_host_telemetry is allowed under readonly/orchestrate_only local edit policy for trusted custom-tool only', () => {
+  assert.equal(isToolAllowedUnderLocalEditPolicy('get_host_telemetry', 'readonly', { kind: 'custom-tool' }), true);
+  assert.equal(isToolAllowedUnderLocalEditPolicy('get_host_telemetry', 'orchestrate_only', { kind: 'custom-tool' }), true);
+  assert.equal(isToolAllowedUnderLocalEditPolicy('get_host_telemetry', 'readonly', { serverName: 'untrusted' }), false);
+});
 
 test('buildGetHostTelemetryTool sends sessionId and filters to /api/hosts/telemetry', async () => {
   const calls = [];

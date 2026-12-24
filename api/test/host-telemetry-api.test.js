@@ -136,32 +136,55 @@ async function setupFixture(t) {
     title: 'Member session',
   });
 
-  store.listAnomalies = async () => [
-    {
-      id: 'anom-1',
-      hostId: 'host-a',
-      category: 'host_offline',
-      severity: 'warn',
-      summary: 'host-a heartbeat stalled',
-      lastSeenAt: new Date(nowMs - 9 * 60_000).toISOString(),
-      count: 2,
-    },
-    {
-      id: 'anom-old',
-      hostId: 'host-a',
-      category: 'host_offline',
-      severity: 'warn',
-      summary: 'old anomaly outside 24h',
-      lastSeenAt: new Date(nowMs - 48 * 3_600_000).toISOString(),
-      count: 1,
-    },
-  ];
+  const ownerAnom1 = await store.recordAnomaly({
+    category: 'work_order_failure',
+    severity: 'warn',
+    source: 'test',
+    memberId: 'owner-1',
+    hostId: 'host-a',
+    sessionId: 's_owner_a',
+    message: 'owner-only failure on shared host-a',
+    occurredAt: new Date(nowMs - 9 * 60_000).toISOString(),
+  });
+  await store.recordAnomaly({
+    category: 'work_order_failure',
+    severity: 'warn',
+    source: 'test',
+    memberId: 'owner-1',
+    hostId: 'host-a',
+    sessionId: 's_owner_a',
+    message: 'owner-only failure on shared host-a',
+    occurredAt: new Date(nowMs - 8 * 60_000).toISOString(),
+  });
+  const memberAnom = await store.recordAnomaly({
+    category: 'runaway_turn',
+    severity: 'warn',
+    source: 'test',
+    memberId: 'member-2',
+    hostId: 'host-a',
+    sessionId: 's_member_a',
+    message: 'member-2 runaway turn',
+    occurredAt: new Date(nowMs - 5 * 60_000).toISOString(),
+  });
+  const oldAnom = await store.recordAnomaly({
+    category: 'work_order_failure',
+    severity: 'warn',
+    source: 'test',
+    memberId: 'owner-1',
+    hostId: 'host-a',
+    sessionId: 's_owner_a',
+    message: 'old anomaly outside 24h',
+    now: nowMs - 48 * 3_600_000,
+  });
+  if (store.anomalies && store.anomalies.has(oldAnom.anomalyId)) {
+    store.anomalies.get(oldAnom.anomalyId).lastSeenAt = new Date(nowMs - 48 * 3_600_000).toISOString();
+  }
 
-  return { store, mgHome };
+  return { store, mgHome, ownerAnomId: ownerAnom1.anomalyId, memberAnomId: memberAnom.anomalyId };
 }
 
 test('GET /api/hosts/telemetry returns full offline snapshot, loadHistory, lastRecovery, and recent anomalies', async (t) => {
-  const { mgHome } = await setupFixture(t);
+  const { mgHome, ownerAnomId } = await setupFixture(t);
   const res = await handleGetHostTelemetry(makeRequest({ sessionId: 's_owner_a', hostId: 'host-a' }, HOST_A_TOKEN));
   assert.equal(res.status, 200);
   assert.equal(res.jsonBody.ok, true);
@@ -178,12 +201,15 @@ test('GET /api/hosts/telemetry returns full offline snapshot, loadHistory, lastR
   assert.equal(host.loadHistory.length, 2);
   assert.equal(host.lastRecovery?.reason, 'network_or_sleep');
   assert.equal(host.lastRecovery?.offlineDurationMs, 1_800_000);
-  assert.equal(host.recentAnomalies.length, 1);
-  assert.equal(host.recentAnomalies[0].id, 'anom-1');
+  assert.equal(host.recentAnomalies.length, 2);
+  const ownerAnom = host.recentAnomalies.find((a) => a.id === ownerAnomId);
+  assert.ok(ownerAnom);
+  assert.equal(ownerAnom.count, 2);
+  assert.equal(ownerAnom.summary, 'owner-only failure on shared host-a');
 });
 
-test('GET /api/hosts/telemetry enforces host session ownership and member host ACL', async (t) => {
-  const { mgHome } = await setupFixture(t);
+test('GET /api/hosts/telemetry enforces host session ownership, member host ACL, and anomaly member isolation', async (t) => {
+  const { mgHome, memberAnomId } = await setupFixture(t);
 
   // Wrong host token for session -> 403
   const forbidden = await handleGetHostTelemetry(makeRequest({ sessionId: 's_owner_a' }, HOST_B_TOKEN));
@@ -195,7 +221,11 @@ test('GET /api/hosts/telemetry enforces host session ownership and member host A
   assert.equal(missingSid.status, 400);
   assert.equal(missingSid.jsonBody.code, 'SESSION_ID_REQUIRED');
 
-  // Member-2 only has access to host-a, not host-b
+  // Member-2 only sees host-a and only its own anomalies (never owner-1's anomaly on shared host-a)
+  const memberWithAnom = await handleGetHostTelemetry(makeRequest({ sessionId: 's_member_a', hostId: 'host-a' }, HOST_A_TOKEN));
+  assert.equal(memberWithAnom.status, 200);
+  assert.deepEqual(memberWithAnom.jsonBody.hosts[0].recentAnomalies.map((a) => a.id), [memberAnomId]);
+
   const memberRes = await handleGetHostTelemetry(makeRequest({ sessionId: 's_member_a', machineGroupId: mgHome, includeAnomalies: 'false' }, HOST_A_TOKEN));
   assert.equal(memberRes.status, 200);
   assert.deepEqual(memberRes.jsonBody.hosts.map((h) => h.hostId), ['host-a']);
