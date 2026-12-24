@@ -121,3 +121,48 @@ export function buildHandoffToChiefTool(bridge, {
     },
   };
 }
+
+export function buildReadSessionReferenceTool(bridge, {
+  sessionId,
+  onTool = null,
+} = {}) {
+  const sid = String(sessionId || '').trim();
+  return {
+    name: 'read_session_reference',
+    description: 'Read-only lookup of other Hub sessions accessible to the current user (excluding Chief). Omit refSessionId to list recent accessible sessions; pass refSessionId to read paginated message history (e.g. when taking over work from an offline host/session); pass refSessionId + messageId + offset/limit to page through a large message.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        refSessionId: {
+          type: 'string',
+          description: 'Optional target Hub session ID (e.g. s_82d4a60b71c28d9b). Omit to list accessible sessions.',
+        },
+        messageId: {
+          type: 'string',
+          description: 'Optional message ID within refSessionId to read full content in UTF-8 byte pages.',
+        },
+        offset: {
+          type: 'number',
+          description: 'Optional 0-based message offset (or byte offset when messageId is provided).',
+        },
+        limit: {
+          type: 'number',
+          description: 'Optional page size (messages per page up to 50, or bytes per page up to 32768 with messageId).',
+        },
+      },
+    },
+    async execute(args = {}) {
+      if (typeof onTool === 'function') {
+        onTool(args?.refSessionId ? `读取参考会话 ${args.refSessionId}…` : '查询可访问的参考会话目录…');
+      }
+      return bridge.readSessionReference({
+        sessionId: sid,
+        refSessionId: args?.refSessionId || '',
+        messageId: args?.messageId || '',
+        offset: args?.offset !== undefined ? args.offset : 0,
+        limit: args?.limit !== undefined ? args.limit : '',
+      });
+    },
+  };
+}
