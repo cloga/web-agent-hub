@@ -1879,8 +1879,7 @@ export function createCopilotRunner({
 
       interactiveWrap?.start({ supportsQueuePressure: false });
       stopLease = startTurnLease({
-        ...leaseBudgets, ...activity,
-        isToolInFlight: () => activity.isToolInFlight() || cliLifecycle.needsDrain(),
+        ...leaseBudgets, ...activity, isToolInFlight: () => activity.isToolInFlight() || cliLifecycle.needsDrain(),
         logger, label: 'Copilot CLI',
         onTimeout: (err) => {
           finish(err);
@@ -2682,12 +2681,7 @@ export function createCopilotRunner({
           } : {}),
           ...(desiredNativeMode === 'autopilot' && !superMasterAutopilot
             && ((!ctx.directChat && supportsAutopilotExecutionConfig) || autopilotMaxContinuesExplicit) ? {
-            execution: {
-              autopilot: {
-                continuationEnabled: safeAutopilotMaxContinues > 0,
-                maxContinues: safeAutopilotMaxContinues,
-              },
-            },
+            execution: { autopilot: { continuationEnabled: safeAutopilotMaxContinues > 0, maxContinues: safeAutopilotMaxContinues } },
           } : {}),
           ...(safeModel ? { model: safeModel } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
@@ -3224,8 +3218,7 @@ export function createCopilotRunner({
       const turnStartedAt = Date.now();
       const { leaseBudgets } = ctx;
       const stopLease = startTurnLease({
-        ...leaseBudgets, ...activity,
-        isToolInFlight: () => activity.isToolInFlight() || fleetLifecycle.needsDrain(),
+        ...leaseBudgets, ...activity, isToolInFlight: () => activity.isToolInFlight() || fleetLifecycle.needsDrain(),
         logger, label: 'Copilot SDK', softWrapUpMs,
         isAwaitingApproval: () => awaitingApprovalCount > 0 || awaitingQuestionCount > 0,
         onTimeout: triggerAbort,
