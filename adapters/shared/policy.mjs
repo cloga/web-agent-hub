@@ -99,6 +99,7 @@ export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'read_memory_entries',
   'get_host_telemetry',
   'handoff_to_chief',
+  'read_chief_handoff_result',
   'manage_task_followup',
   'manage_watch_batch',
   'triage_reassign',

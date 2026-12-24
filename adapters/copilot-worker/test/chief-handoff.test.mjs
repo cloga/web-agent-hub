@@ -1,26 +1,40 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
-import { buildHandoffToChiefTool, buildReadSessionReferenceTool } from '../../shared/bridge/chief-handoff.mjs';
+import { buildHandoffToChiefTool, buildReadChiefHandoffResultTool, buildReadSessionReferenceTool } from '../../shared/bridge/chief-handoff.mjs';
 import { isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
 
-test('handoff_to_chief is allowed as a registered hub tool under readonly policy without external MCP spoofing', () => {
+test('handoff_to_chief and read_chief_handoff_result are allowed as registered hub tools under readonly policy without external MCP spoofing', () => {
   assert.equal(isToolAllowedUnderLocalEditPolicy('handoff_to_chief', 'readonly', { kind: 'custom-tool' }), true);
   assert.equal(isToolAllowedUnderLocalEditPolicy('handoff_to_chief', 'readonly', { serverName: 'untrusted' }), false);
+  assert.equal(isToolAllowedUnderLocalEditPolicy('read_chief_handoff_result', 'readonly', { kind: 'custom-tool' }), true);
+  assert.equal(isToolAllowedUnderLocalEditPolicy('read_chief_handoff_result', 'readonly', { serverName: 'untrusted' }), false);
 });
 
-test('handoff_to_chief forwards readonly queries directly without approval prompt', async () => {
+test('handoff_to_chief forwards readonly queries directly without approval prompt and polls for Chief reply by default', async () => {
   const apiCalls = [];
   let approvalCalls = 0;
+  let pollCount = 0;
   const bridge = {
     async requestWebApproval() { approvalCalls += 1; return 'allowed-once'; },
     async _hubApiRequest(method, url, body) {
       apiCalls.push({ method, url, body });
-      return { ok: true, httpStatus: 202, data: { chiefSessionId: 's_chief', turnId: 't_c1', queued: false } };
+      if (method === 'POST') {
+        return { ok: true, httpStatus: 202, data: { chiefSessionId: 's_chief', turnId: 't_c1', queued: false } };
+      }
+      pollCount += 1;
+      if (pollCount === 1) {
+        return { ok: true, httpStatus: 200, data: { status: 'running', turnId: 't_c1', chiefSessionId: 's_chief', reply: null } };
+      }
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: { status: 'completed', turnId: 't_c1', chiefSessionId: 's_chief', reply: 'All hosts healthy.', messageId: 'm_c1' },
+      };
     },
   };
   const tool = buildHandoffToChiefTool(bridge, {
-    sessionId: 's_1', turnId: 't_1', executionMode: 'readonly',
+    sessionId: 's_1', turnId: 't_1', executionMode: 'readonly', pollIntervalMs: 10,
   });
   const res = await tool.execute({
     summary: 'Check fleet status',
@@ -28,11 +42,78 @@ test('handoff_to_chief forwards readonly queries directly without approval promp
     scope: 'readonly',
   });
   assert.equal(res.ok, true);
+  assert.equal(res.status, 'completed');
+  assert.equal(res.reply, 'All hosts healthy.');
+  assert.equal(res.timedOut, false);
   assert.equal(approvalCalls, 0);
-  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].method, 'POST');
   assert.equal(apiCalls[0].url, '/api/super-master/handoff');
   assert.equal(apiCalls[0].body.scope, 'readonly');
   assert.equal(apiCalls[0].body.userApproved, false);
+  assert.equal(pollCount, 2);
+  assert.equal(apiCalls[1].method, 'GET');
+  assert.equal(apiCalls[1].url, '/api/super-master/handoff/t_c1?sourceSessionId=s_1');
+
+  // waitForReply: false skips polling and returns immediately
+  const beforeLen = apiCalls.length;
+  const noWait = await tool.execute({
+    summary: 'Fire and forget readonly',
+    prompt: 'Check later',
+    scope: 'readonly',
+    waitForReply: false,
+  });
+  assert.equal(noWait.ok, true);
+  assert.equal(noWait.turnId, 't_c1');
+  assert.equal(apiCalls.length, beforeLen + 1);
+});
+
+test('handoff_to_chief returns timedOut=true on slow readonly turn and read_chief_handoff_result retrieves it later', async () => {
+  let replyReady = false;
+  const bridge = {
+    async _hubApiRequest(method) {
+      if (method === 'POST') {
+        return { ok: true, httpStatus: 202, data: { chiefSessionId: 's_chief', turnId: 't_slow', queued: true } };
+      }
+      if (!replyReady) {
+        return { ok: true, httpStatus: 200, data: { status: 'queued', turnId: 't_slow', chiefSessionId: 's_chief', reply: null } };
+      }
+      return { ok: true, httpStatus: 200, data: { status: 'completed', turnId: 't_slow', chiefSessionId: 's_chief', reply: 'Finished later.' } };
+    },
+  };
+  const handoffTool = buildHandoffToChiefTool(bridge, {
+    sessionId: 's_1', turnId: 't_1', executionMode: 'autopilot', pollIntervalMs: 10,
+  });
+  const timedOutRes = await handoffTool.execute({
+    summary: 'Slow check',
+    prompt: 'Deep fleet scan',
+    scope: 'readonly',
+    timeoutSeconds: 0.02,
+  });
+  assert.equal(timedOutRes.ok, true);
+  assert.equal(timedOutRes.timedOut, true);
+  assert.equal(timedOutRes.status, 'queued');
+  assert.equal(timedOutRes.turnId, 't_slow');
+
+  replyReady = true;
+  const readTool = buildReadChiefHandoffResultTool(bridge, { sessionId: 's_1', pollIntervalMs: 10 });
+  const followUp = await readTool.execute({ turnId: 't_slow' });
+  assert.equal(followUp.ok, true);
+  assert.equal(followUp.status, 'completed');
+  assert.equal(followUp.reply, 'Finished later.');
+
+  // In-flight abort during GET readback must report aborted: true, not HTTP 500 HANDOFF_READBACK_FAILED
+  const ac = new AbortController();
+  const abortBridge = {
+    async _hubApiRequest(_method, _url, _body, opts) {
+      ac.abort();
+      return { ok: false, httpStatus: 0, error: opts?.signal?.aborted ? 'Aborted' : 'Network error' };
+    },
+  };
+  const abortedReadTool = buildReadChiefHandoffResultTool(abortBridge, { sessionId: 's_1', signal: ac.signal, pollIntervalMs: 10 });
+  const abortedRes = await abortedReadTool.execute({ turnId: 't_slow' });
+  assert.equal(abortedRes.ok, false);
+  assert.equal(abortedRes.aborted, true);
+  assert.equal(abortedRes.code, undefined);
 });
 
 test('handoff_to_chief forces explicit user approval for action scope even in autopilot mode and blocks action in readonly sessions', async () => {
@@ -143,9 +224,9 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     }, { fromHub: true });
   };
 
-  // Normal interactive direct chat: gets get_host_telemetry, handoff_to_chief, and read_session_reference
+  // Normal interactive direct chat: gets get_host_telemetry, handoff_to_chief, read_chief_handoff_result, and read_session_reference
   await dispatchTurn('s_direct_1', 't_direct_1', { prompt: 'Take over s_old', executionMode: 'autopilot' });
-  assert.deepEqual(capturedTools[0].sort(), ['get_host_telemetry', 'handoff_to_chief', 'read_session_reference']);
+  assert.deepEqual(capturedTools[0].sort(), ['get_host_telemetry', 'handoff_to_chief', 'read_chief_handoff_result', 'read_session_reference']);
 
   // Pure Relay interactive direct chat: gets get_host_telemetry and read_session_reference (no handoff_to_chief)
   await dispatchTurn('s_relay_1', 't_relay_1', { prompt: 'Take over s_old', executionMode: 'autopilot', relayOnly: true });
