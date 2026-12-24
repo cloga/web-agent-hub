@@ -319,5 +319,5 @@ module.exports = {
   isHostOnline, normalizeHostCapacity, compareHostCapacity, isHostExecutionHealthy,
   normalizeHostHeartbeatTelemetry, normalizeStoredHostTelemetry, mergeStoredHostTelemetry,
   classifyDisconnectReason, fleetHeartbeatEvidence, projectHostTelemetry, projectHostLoadDiagnostics,
-  createHostLoadComparator, hasRepoWriteToolchains, opaqueMachineGroupId,
+  normalizeLoadHistory, createHostLoadComparator, hasRepoWriteToolchains, opaqueMachineGroupId,
 };

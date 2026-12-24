@@ -4658,6 +4658,7 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
         'dispatch_task',
         'get_github_auth_status',
         'get_global_directory',
+        'get_host_telemetry',
         'get_task_status',
         'list_projects',
         'list_repo_pull_requests',
