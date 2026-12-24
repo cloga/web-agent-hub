@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+import { createCopilotRunner } from '../src/runner.mjs';
 import { resolveAzureProfile } from '../../shared/azureAuth.mjs';
 import { resolveGitHubProfile } from '../../shared/githubAuth.mjs';
 
@@ -320,3 +321,101 @@ test('1:1 direct chat strips default GitHub task context on both adapters and sk
     f.bridge.activeSessionTurns.delete('session');
   }
 });
+
+test('ordinary 1:1 direct chat skips runawayGuard by default on both adapters while orchestrated turns and explicit budgets keep it', async (t) => {
+  for (const adapterType of ['copilot-cli', 'dsh']) {
+    const seen = [];
+    const f = fixture(t, adapterType, async (ctx) => {
+      seen.push({ turnId: ctx.turnId, hasGuard: Boolean(ctx.runawayGuard), hasSubagentHook: Boolean(ctx.onSubagentEvent) });
+      return { text: 'ok' };
+    });
+
+    await f.turn('direct-default');
+    await f.turn('room-default', { isRoom: true });
+    await f.turn('sm-default', { isSuperMaster: true });
+    await f.turn('order-default', { workOrderId: 'wo_1' });
+
+    const byId = Object.fromEntries(seen.map((item) => [item.turnId, item]));
+    assert.equal(byId['direct-default'].hasGuard, false);
+    assert.equal(byId['direct-default'].hasSubagentHook, false);
+    for (const id of ['room-default', 'sm-default', 'order-default']) {
+      assert.equal(byId[id].hasGuard, true, `${adapterType} ${id} keeps runawayGuard`);
+      assert.equal(byId[id].hasSubagentHook, true, `${adapterType} ${id} keeps onSubagentEvent`);
+    }
+
+    // Explicit runawayBudgets still enables runawayGuard on direct chat.
+    f.bridge.runawayBudgets = { toolCallWarn: 50 };
+    await f.turn('direct-explicit-budget');
+    assert.equal(seen.at(-1).hasGuard, true);
+  }
+});
+
+test('Copilot SDK direct-chat autopilot omits default maxContinues cap unless explicitly configured', async (t) => {
+  const makeRunner = (extra = {}) => {
+    const createdOpts = [];
+    const runner = createCopilotRunner({
+      engine: 'sdk',
+      copilotBin: 'copilot',
+      sessionMapPath: '',
+      skillDirectories: [],
+      ...extra,
+      sdkLoader: async () => ({
+        RuntimeConnection: { forSpawnedStdio() {} },
+        CopilotClient: class {
+          async start() {}
+          async stop() {}
+          async createSession(opts) {
+            createdOpts.push(opts);
+            let emit = () => {};
+            return {
+              sessionId: `sid-${createdOpts.length}`,
+              on(cb) { emit = cb; return () => {}; },
+              rpc: {
+                mode: {
+                  async get() { return { mode: 'interactive' }; },
+                  async set() { return { status: 'ok', mode: 'autopilot' }; },
+                },
+              },
+              async sendAndWait() {
+                emit({ type: 'assistant.message', data: { content: 'done' } });
+                emit({ type: 'session.idle', data: {} });
+              },
+              async abort() {},
+            };
+          }
+        },
+      }),
+      logger: { warn() {}, info() {}, error() {} },
+    });
+    t.after(() => runner.stop());
+    return { runner, createdOpts };
+  };
+
+  const baseCtx = {
+    prompt: 'run autopilot',
+    executionMode: 'autopilot',
+    workspaceDir: os.tmpdir(),
+    member: { memberId: 'owner', role: 'owner' },
+    onDelta() {},
+    onTool() {},
+  };
+
+  // Direct chat without explicit autopilotMaxContinues keeps native autopilot defaults.
+  const implicit = makeRunner();
+  await implicit.runner.runTurn({ ...baseCtx, sessionId: 'direct-ap-1', directChat: true });
+  assert.equal(implicit.createdOpts[0].execution, undefined);
+
+  // Non-direct chat without explicit autopilotMaxContinues still applies the default cap.
+  await implicit.runner.runTurn({ ...baseCtx, sessionId: 'order-ap-1', directChat: false });
+  assert.deepEqual(implicit.createdOpts[1].execution, {
+    autopilot: { continuationEnabled: true, maxContinues: 5 },
+  });
+
+  // Explicit autopilotMaxContinues is honored even on direct chat.
+  const explicit = makeRunner({ autopilotMaxContinues: 12 });
+  await explicit.runner.runTurn({ ...baseCtx, sessionId: 'direct-ap-2', directChat: true });
+  assert.deepEqual(explicit.createdOpts[0].execution, {
+    autopilot: { continuationEnabled: true, maxContinues: 12 },
+  });
+});
+

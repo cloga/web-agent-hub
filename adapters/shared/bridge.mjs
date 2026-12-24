@@ -2530,7 +2530,7 @@ export class WebAgentHubBridge {
     activeState.runawayAlert = null;
     activeState.runawayBreach = null;
     activeState.runawayBreachError = null;
-    const runawayGuard = createTurnRunawayGuard({
+    const runawayGuard = (!ordinaryDirectChat || Object.keys(this.runawayBudgets).length > 0) ? createTurnRunawayGuard({
       ...this.runawayBudgets,
       onWarn: (alert) => {
         activeState.runawayAlert = alert;
@@ -2554,10 +2554,10 @@ export class WebAgentHubBridge {
           abortController.abort(breachErr);
         }
       },
-    });
+    }) : null;
     const runawayTelemetry = () => {
-      const snap = runawayGuard.snapshot();
-      return (snap.breach || snap.alerts.length > 0) ? snap : null;
+      const snap = runawayGuard?.snapshot();
+      return (snap?.breach || snap?.alerts.length > 0) ? snap : null;
     };
     const emitTool = (label, lifecycle) => {
       if (!mayProduceFiles && (lifecycle?.phase === 'start' || lifecycle?.phase === 'finish')) {
@@ -2577,9 +2577,9 @@ export class WebAgentHubBridge {
         ...(participantId ? { participantId } : {}),
       }, lifecycle);
       if (lifecycle?.phase === 'start') {
-        runawayGuard.observeRootToolStart(lifecycle.name, lifecycle.id, lifecycle.runaway?.argsHash);
+        runawayGuard?.observeRootToolStart(lifecycle.name, lifecycle.id, lifecycle.runaway?.argsHash);
       } else if (lifecycle?.phase === 'finish') {
-        runawayGuard.observeToolFinish({ callId: lifecycle.id, toolName: lifecycle.name, ...lifecycle.runaway });
+        runawayGuard?.observeToolFinish({ callId: lifecycle.id, toolName: lifecycle.name, ...lifecycle.runaway });
       }
     };
     try {
@@ -2830,8 +2830,7 @@ export class WebAgentHubBridge {
         },
         onTool: emitTool,
         ...(projectId ? { projectId } : {}), hostId: this.hostId, onWorkflowUpdate: (p) => this.reportWorkflowUpdate(p),
-        runawayGuard,
-        onSubagentEvent: (event) => runawayGuard.observeSubagentEvent(event),
+        ...(runawayGuard ? { runawayGuard, onSubagentEvent: (event) => runawayGuard.observeSubagentEvent(event) } : {}),
         ...((copilotDirectChat || (this.capabilities?.supportsQuestions === true && !payload.isRoom && !payload.isSuperMaster)) && !activeState.suppressStreamPublish && executionMode !== 'no_tools' ? {
           onQuestion: (request) => this._requestCopilotQuestion(request, {
             sessionId, participantId, turnId, signal: abortController.signal,
