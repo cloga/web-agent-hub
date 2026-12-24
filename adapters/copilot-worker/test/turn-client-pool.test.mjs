@@ -1392,22 +1392,28 @@ test('createTaskCompleteSettleGuard settles after terminal task_complete/autopil
   assert.equal(g1.isSettled(), true);
   assert.equal(settledCount, 1);
 
-  // 2. Steer user.message / assistant.turn_start / subagent.started / non-terminal task_complete cancel settle.
+  // 2. session.task_complete alone does NOT settle without assistant.turn_end; steer/non-terminal/blocked cancel settle.
   let eligible = true;
   const g2 = createTaskCompleteSettleGuard({ graceMs: 1_000, canSettle: () => eligible });
   t.after(() => g2.dispose());
-  g2.observe({ type: 'session.task_complete', data: { summary: 'first' } });
+  g2.observe({ type: 'session.task_complete', data: { summary: 'without-turn-end' } });
+  await tick(5_000);
+  assert.equal(g2.isSettled(), false, 'session.task_complete alone must not settle without assistant.turn_end');
+
+  g2.observe({ type: 'assistant.turn_end', data: {} });
   await tick(500);
   g2.observe({ type: 'user.message', data: { content: 'steered follow-up' } });
   await tick(2_000);
   assert.equal(g2.isSettled(), false);
 
   g2.observe({ type: 'session.task_complete', data: { summary: 'second', outcome: 'continue' } });
+  g2.observe({ type: 'assistant.turn_end', data: {} });
   await tick(2_000);
   assert.equal(g2.isSettled(), false);
 
   eligible = false;
   g2.observe({ type: 'session.task_complete', data: { summary: 'third' } });
+  g2.observe({ type: 'assistant.turn_end', data: {} });
   await tick(2_000);
   assert.equal(g2.isSettled(), false);
   eligible = true;
@@ -1443,6 +1449,7 @@ test('steered autopilot turn settles cleanly after task_complete when sendAndWai
         return new Promise((resolve) => {
           emit({ type: 'assistant.message', data: { messageId: 'm-2a', content: 'Part 1' } });
           emit({ type: 'session.task_complete', data: { summary: 'Part 1' } });
+          emit({ type: 'assistant.turn_end', data: {} });
           setTimeout(() => {
             emit({ type: 'user.message', data: { content: 'wait, also do X' } });
             emit({ type: 'assistant.turn_start', data: {} });
@@ -1485,23 +1492,25 @@ test('steered autopilot turn settles cleanly after task_complete when sendAndWai
 });
 
 test('task_complete settle guard respects fleet needsDrain, cancels synchronously on runner.steer before delayed RPC, and cancels on non-streaming messages and approval/question callbacks', async (t) => {
-  // 1. Unit: non-streaming assistant.message & session.background_tasks_changed cancel armed timer.
+  // 1. Unit: non-streaming assistant.message & session.background_tasks_changed (even followed by autopilot_stopped) block settle.
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const g = createTaskCompleteSettleGuard({ graceMs: 100 });
   t.after(() => g.dispose());
   g.observe({ type: 'session.task_complete', data: { summary: 'draft' } });
+  g.observe({ type: 'assistant.turn_end', data: {} });
   t.mock.timers.tick(50);
   g.observe({ type: 'assistant.message', data: { messageId: 'm-nonstream', content: 'still working' } });
   t.mock.timers.tick(200);
   assert.equal(g.isSettled(), false);
-  g.observe({ type: 'session.task_complete', data: { summary: 'draft2' } });
-  t.mock.timers.tick(50);
   g.observe({ type: 'session.background_tasks_changed', data: {} });
-  t.mock.timers.tick(200);
-  assert.equal(g.isSettled(), false);
+  g.observe({ type: 'session.task_complete', data: { summary: 'draft2' } });
+  g.observe({ type: 'assistant.turn_end', data: {} });
+  g.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  t.mock.timers.tick(2_000);
+  assert.equal(g.isSettled(), false, 'autopilot_stopped must not clear active background_tasks_changed');
   t.mock.timers.reset();
 
-  // 2. Integration: background_tasks_changed (needsDrain=true, pendingCount=0), delayed runner.steer() RPC, and approval/question callbacks all prevent premature settle.
+  // 2. Integration: background_tasks_changed + autopilot_stopped, delayed runner.steer() RPC with stale terminal event during RPC, and approval/question callbacks all prevent premature settle.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-settle-p1-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   let turnIndex = 0;
@@ -1520,8 +1529,13 @@ test('task_complete settle guard respects fleet needsDrain, cancels synchronousl
         async disconnect() {},
         async abort() {},
         async send(input) {
-          // Delay RPC delivery past the 40ms grace window!
-          await new Promise((r) => setTimeout(r, 80));
+          // Stale terminal event from previous work arrives during delayed RPC -> must NOT re-arm!
+          setTimeout(() => {
+            emit?.({ type: 'session.task_complete', data: { summary: 'stale previous work' } });
+            emit?.({ type: 'assistant.turn_end', data: {} });
+            emit?.({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+          }, 10);
+          await new Promise((r) => setTimeout(r, 90));
           emit?.({ type: 'user.message', data: { content: input.prompt } });
           emit?.({ type: 'assistant.message', data: { messageId: 'm-steered', content: 'steered reply' } });
           emit?.({ type: 'session.idle', data: {} });
@@ -1530,21 +1544,24 @@ test('task_complete settle guard respects fleet needsDrain, cancels synchronousl
         async sendAndWait() {
           turnIndex += 1;
           if (turnIndex === 1) {
-            // Fleet background_tasks_changed keeps needsDrain()=true with pendingCount()=0.
+            // Fleet background_tasks_changed followed by autopilot_stopped with pendingCount()=0 must NOT settle early.
             emit?.({ type: 'session.background_tasks_changed', data: {} });
             emit?.({ type: 'assistant.message', data: { messageId: 'm-bg1', content: 'waiting bg' } });
             emit?.({ type: 'session.task_complete', data: { summary: 'waiting bg' } });
+            emit?.({ type: 'assistant.turn_end', data: {} });
+            emit?.({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
             await new Promise((r) => setTimeout(r, 90));
             emit?.({ type: 'assistant.message', data: { messageId: 'm-bg2', content: 'bg finished' } });
             emit?.({ type: 'session.idle', data: {} });
             return;
           }
           if (turnIndex === 2) {
-            // runner.steer() called during grace window with delayed send() RPC (>40ms).
+            // runner.steer() called during grace window with delayed send() RPC (>40ms) and stale terminal event in-flight.
             await new Promise((resolve) => {
               steerResolve = resolve;
               emit?.({ type: 'assistant.message', data: { messageId: 'm-st1', content: 'before steer' } });
               emit?.({ type: 'session.task_complete', data: { summary: 'before steer' } });
+              emit?.({ type: 'assistant.turn_end', data: {} });
               steerReady?.();
             });
             return;
@@ -1552,6 +1569,7 @@ test('task_complete settle guard respects fleet needsDrain, cancels synchronousl
           // Turn 3: interactive approval & question callbacks fire during grace window and complete quickly -> must cancel old timer!
           emit?.({ type: 'assistant.message', data: { messageId: 'm-cb1', content: 'before cb' } });
           emit?.({ type: 'session.task_complete', data: { summary: 'before cb' } });
+          emit?.({ type: 'assistant.turn_end', data: {} });
           await new Promise((r) => setTimeout(r, 15));
           await options.onPermissionRequest({ kind: 'shell', toolName: 'powershell' });
           await options.onUserInputRequest({ question: 'Continue?' });

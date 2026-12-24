@@ -34,12 +34,17 @@ export function createTaskCompleteSettleGuard({
   let timer = null;
   let armedMs = null;
   let terminalSeen = false;
+  let backgroundTaskActive = false;
+  let inFlightSteers = 0;
+  let awaitingSteerDelivery = 0;
   let settled = false;
   let disposed = false;
   let resolvePromise = null;
   const promise = new Promise((resolve) => {
     resolvePromise = resolve;
   });
+
+  const isSteerPending = () => inFlightSteers > 0 || awaitingSteerDelivery > 0;
 
   const cancel = ({ resetTerminal = true } = {}) => {
     if (timer) {
@@ -51,7 +56,7 @@ export function createTaskCompleteSettleGuard({
   };
 
   const arm = (delayMs) => {
-    if (disposed || settled || safeGraceMs <= 0) return;
+    if (disposed || settled || safeGraceMs <= 0 || backgroundTaskActive || isSteerPending()) return;
     if (!canSettle()) {
       cancel({ resetTerminal: false });
       return;
@@ -63,7 +68,7 @@ export function createTaskCompleteSettleGuard({
     timer = setTimeout(() => {
       timer = null;
       armedMs = null;
-      if (disposed || settled || !terminalSeen || !canSettle()) return;
+      if (disposed || settled || !terminalSeen || backgroundTaskActive || isSteerPending() || !canSettle()) return;
       settled = true;
       onSettle?.();
       resolvePromise?.({ settledByTaskCompleteGrace: true });
@@ -79,8 +84,24 @@ export function createTaskCompleteSettleGuard({
       cancel();
       return;
     }
+    if (evType === 'session.background_tasks_changed') {
+      const hasZeroActive = evData.activeCount === 0
+        || (Array.isArray(evData.tasks) && evData.tasks.length === 0);
+      if (hasZeroActive) {
+        backgroundTaskActive = false;
+      } else {
+        backgroundTaskActive = true;
+        cancel();
+      }
+      return;
+    }
     const isRoot = !ev.agentId && !ev.agent_id;
     if (!isRoot) return;
+    if (evType === 'user.message' || evType === 'assistant.turn_start') {
+      if (awaitingSteerDelivery > 0) awaitingSteerDelivery = Math.max(0, awaitingSteerDelivery - 1);
+      cancel();
+      return;
+    }
     if (SETTLE_CANCEL_EVENTS.has(evType)) {
       cancel();
       return;
@@ -90,6 +111,10 @@ export function createTaskCompleteSettleGuard({
       if (name === 'task_complete' && evData.success === false) cancel();
       return;
     }
+    if (evType === 'session.idle' && evData.aborted !== true && evData.mode !== 'autopilot') {
+      backgroundTaskActive = false;
+    }
+    if (isSteerPending()) return;
     if (evType === 'session.task_complete') {
       const outcome = String(evData.outcome || '').trim().toLowerCase();
       if (outcome === 'continue' || (evData.success === false && outcome !== 'blocked')) {
@@ -97,7 +122,6 @@ export function createTaskCompleteSettleGuard({
         return;
       }
       terminalSeen = true;
-      arm(safeGraceMs);
       return;
     }
     if (evType === 'session.autopilot_stopped') {
@@ -114,6 +138,21 @@ export function createTaskCompleteSettleGuard({
     }
   };
 
+  const beginSteer = () => {
+    inFlightSteers += 1;
+    awaitingSteerDelivery += 1;
+    cancel();
+  };
+
+  const markSteerDispatched = () => {
+    inFlightSteers = Math.max(0, inFlightSteers - 1);
+  };
+
+  const abortSteer = () => {
+    inFlightSteers = Math.max(0, inFlightSteers - 1);
+    awaitingSteerDelivery = Math.max(0, awaitingSteerDelivery - 1);
+  };
+
   const dispose = () => {
     disposed = true;
     cancel();
@@ -123,6 +162,9 @@ export function createTaskCompleteSettleGuard({
     promise,
     observe,
     cancel,
+    beginSteer,
+    markSteerDispatched,
+    abortSteer,
     dispose,
     isSettled: () => settled,
   };
