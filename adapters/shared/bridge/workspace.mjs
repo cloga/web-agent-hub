@@ -1,4 +1,5 @@
-import { materializeAttachments, resolveAuthorizedLocalFile, uploadDeliverables } from '../attachments.mjs';
+import { decodeInlineImageAttachments, materializeAttachments, resolveAuthorizedLocalFile, uploadDeliverables } from '../attachments.mjs';
+import { filterInlineImageAttachments } from '../relay-inline-images.mjs';
 import { annotateAzurePrompt } from '../azureAuth.mjs';
 import { annotateGitHubPrompt, hasPossibleGitHubRepoBinding, resolveGitHubProfile, resolveGitHubProfileForRepo } from '../githubAuth.mjs';
 import { clearGitInspectCache, inspectGitWorkspace, mapWithConcurrency, normalizeGitRepoInput } from '../gitRepo.mjs';
@@ -191,7 +192,20 @@ export const workspaceMethods = {
     return { readiness, gitAuthEvidence };
   },
 
-  async _materializeAttachments(attachments, workspaceDir, turnId) {
+  async _prepareTurnAttachments(rawAttachments, workspaceDir, turnId, { isRelayOnly = false, emitTool, ordinaryDirectChat = false } = {}) {
+    const effective = isRelayOnly ? filterInlineImageAttachments(rawAttachments) : rawAttachments;
+    if (effective.length > 0 && this.workspaceMode === 'local') {
+      emitTool?.(isRelayOnly ? `宿主机已收到，正在写入 ${effective.length} 张中继图片…` : `宿主机已收到，正在下载 ${effective.length} 个附件…`);
+    } else if (!ordinaryDirectChat) {
+      emitTool?.('宿主机已收到，正在准备执行…');
+    }
+    if (this.workspaceMode === 'local') {
+      return this._materializeAttachments(effective, workspaceDir, turnId, { inlineOnly: isRelayOnly });
+    }
+    return isRelayOnly ? decodeInlineImageAttachments(effective, { logger: this.logger }) : [];
+  },
+
+  async _materializeAttachments(attachments, workspaceDir, turnId, { inlineOnly = false } = {}) {
     if (!Array.isArray(attachments) || attachments.length === 0) return [];
     return materializeAttachments({
       attachments: attachments.slice(0, 50),
@@ -204,6 +218,7 @@ export const workspaceMethods = {
       turnId,
       fetchImpl: this.fetchImpl,
       logger: this.logger,
+      inlineOnly,
     });
   },
 

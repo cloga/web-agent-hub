@@ -959,3 +959,115 @@ test('DSH startRuntime enables relayOnly from DSH_HUB_RELAY_ONLY, WEB_AGENT_HUB_
   assert.equal(rtOverrideOff.bridge.relayOnly, false);
   assert.equal(rtConfig.bridge.relayOnly, true);
 });
+
+test('relayOnly bridge materializes inline image attachments locally with zero Hub HTTP fetches and preserves them across relay queue', async (t) => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const tmpWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-relay-img-'));
+  t.after(() => fs.rmSync(tmpWorkspace, { recursive: true, force: true }));
+
+  const tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const httpCalls = [];
+  const runCalls = [];
+
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test',
+    hostId: 'relay-inline-img-host',
+    hostToken: 'fixture-token',
+    adapterType: 'copilot-cli',
+    workspaceMode: 'local',
+    relayOnly: true,
+    workspacesMap: { owner: tmpWorkspace },
+    getToolchains: null,
+    fetchImpl: async (url, opts = {}) => {
+      httpCalls.push({ url: String(url), method: opts.method || 'GET' });
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+    runner: {
+      async runTurn(opts) {
+        runCalls.push(opts);
+        return { text: 'Analyzed image', externalSessionId: 'ext-img-1' };
+      },
+    },
+  });
+  t.after(() => bridge.stop());
+  const events = capturePublished(bridge);
+
+  // 1. Direct relay turn with 1 valid inline image + 1 cloud URL attachment (cloud URL must be ignored, zero fetches).
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'turn.start',
+    sessionId: 'sess-img-1',
+    turnId: 'turn-img-1',
+    hostId: 'relay-inline-img-host',
+    payload: {
+      prompt: 'Describe this screenshot',
+      relayOnly: true,
+      workspacePath: tmpWorkspace,
+      member: { memberId: 'owner', role: 'owner' },
+      attachments: [
+        { inline: true, filename: 'shot.png', mime: 'image/png', size: 68, dataBase64: tinyPngBase64 },
+        { filename: 'leak.txt', mime: 'text/plain', url: 'https://hub.example.test/api/attachments/owner/leak' },
+      ],
+    },
+  }, { fromHub: true });
+
+  const storageOrAttachmentCalls = () => httpCalls.filter(
+    (c) => c.url.includes('/attachments') || c.url.includes('/messages') || c.url.includes('/queue'),
+  );
+  assert.equal(storageOrAttachmentCalls().length, 0, 'relay inline image materialization must perform ZERO attachment/storage HTTP fetches');
+  assert.equal(runCalls.length, 1);
+  assert.equal(runCalls[0].attachments.length, 1);
+  assert.equal(runCalls[0].attachments[0].mime, 'image/png');
+  assert.ok(runCalls[0].attachments[0].data instanceof Uint8Array);
+  assert.ok(runCalls[0].attachments[0].localPath && fs.existsSync(runCalls[0].attachments[0].localPath));
+  assert.ok(runCalls[0].prompt.includes(runCalls[0].attachments[0].localPath));
+
+  // 2. session.sync history carries metadata-only attachment summary (no dataBase64 bloat).
+  events.length = 0;
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.sync',
+    sessionId: 'sess-img-1',
+    hostId: 'relay-inline-img-host',
+    payload: { relayOnly: true },
+  }, { fromHub: true });
+  const hist = events.find((e) => e.type === 'session.history');
+  assert.ok(hist);
+  assert.equal(hist.payload.messages[0].attachments.length, 1);
+  assert.equal(hist.payload.messages[0].attachments[0].filename, 'shot.png');
+  assert.equal(hist.payload.messages[0].attachments[0].dataBase64, undefined);
+
+  // 3. Relay queue POST with image-only item (empty prompt) preserves inline bytes on drain while keeping queue snapshot compact.
+  events.length = 0;
+  await bridge.handleEnvelope({
+    v: '1.0',
+    type: 'session.queue.command',
+    sessionId: 'sess-img-1',
+    hostId: 'relay-inline-img-host',
+    payload: {
+      operation: 'POST',
+      itemId: 'q-img-1',
+      turnId: 't-q-img-1',
+      prompt: '',
+      relayOnly: true,
+      workspacePath: tmpWorkspace,
+      member: { memberId: 'owner', role: 'owner' },
+      attachments: [{ inline: true, filename: 'queued.png', mime: 'image/png', size: 68, dataBase64: tinyPngBase64 }],
+    },
+  }, { fromHub: true });
+  for (let i = 0; i < 40 && runCalls.length < 2; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(runCalls.length, 2);
+  assert.equal(runCalls[1].attachments.length, 1);
+  assert.equal(runCalls[1].attachments[0].filename, 'queued.png');
+  assert.ok(fs.existsSync(runCalls[1].attachments[0].localPath));
+  const queueEv = events.find((e) => e.type === 'session.queue.updated' && e.payload.queuedTurns.length === 1);
+  assert.ok(queueEv);
+  assert.equal(queueEv.payload.queuedTurns[0].attachments[0].filename, 'queued.png');
+  assert.equal(queueEv.payload.queuedTurns[0].attachments[0].dataBase64, undefined);
+  assert.equal(storageOrAttachmentCalls().length, 0);
+});
+

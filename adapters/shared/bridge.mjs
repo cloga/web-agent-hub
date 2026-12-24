@@ -2586,14 +2586,9 @@ export class WebAgentHubBridge {
     };
     try {
       const rawAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
-      if (rawAttachments.length > 0 && this.workspaceMode === 'local' && !isRelayOnly) {
-        emitTool(`宿主机已收到，正在下载 ${rawAttachments.length} 个附件…`);
-      } else if (!ordinaryDirectChat) {
-        emitTool('宿主机已收到，正在准备执行…');
-      }
-      const downloaded = (this.workspaceMode !== 'local' || isRelayOnly)
-        ? []
-        : await this._materializeAttachments(rawAttachments, workspaceDir, turnId);
+      const downloaded = await this._prepareTurnAttachments(rawAttachments, workspaceDir, turnId, {
+        isRelayOnly, emitTool, ordinaryDirectChat,
+      });
       touchActivity();
       const timelineHydration = await this._hydrateGroupTimeline({
         sessionId,

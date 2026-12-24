@@ -1,4 +1,9 @@
 import { createHash } from 'node:crypto';
+import {
+  buildRelayQueuedUserMessage,
+  filterInlineImageAttachments,
+  withAttachmentSummary,
+} from '../relay-inline-images.mjs';
 import { nativeContextReceiptFields } from './transport.mjs';
 import { mergeRelayAndNativeHistory } from './relayHistory.mjs';
 import { emitTurnTelemetryBeacon } from './telemetry.mjs';
@@ -249,14 +254,14 @@ export const relayMethods = {
     }
     const prompt = String(payload?.prompt || '');
     const model = String(payload?.model || '').trim().slice(0, 80);
-    this._recordRelayMessage(sessionId, {
+    this._recordRelayMessage(sessionId, withAttachmentSummary({
       messageId: `m_${turnId}`,
       turnId,
       role: 'user',
       content: prompt,
       createdAt: new Date().toISOString(),
       ...(model ? { model } : {}),
-    });
+    }, payload?.attachments));
   },
 
   _relayQueuedTurnCount() {
@@ -291,7 +296,7 @@ export const relayMethods = {
     const items = Array.isArray(state?.items) ? state.items : [];
     return {
       sessionId: sid,
-      queuedTurns: items.map((item) => ({
+      queuedTurns: items.map((item) => withAttachmentSummary({
         id: item.id,
         sessionId: sid,
         prompt: item.prompt,
@@ -301,7 +306,7 @@ export const relayMethods = {
         ...(item.executionMode ? { executionMode: item.executionMode } : {}),
         ...(item.replyTo ? { replyTo: item.replyTo } : {}),
         ...(item.clientItemId ? { clientItemId: item.clientItemId } : {}),
-      })),
+      }, item.attachments)),
       queueVersion: state ? state.version : 0,
       queueEditLock: state?.editLock ? { ...state.editLock } : null,
       queuePaused: null,
@@ -333,6 +338,7 @@ export const relayMethods = {
       ...(item.sessionGroup ? { sessionGroup: item.sessionGroup } : {}),
       payload: {
         prompt: item.prompt,
+        ...(Array.isArray(item.attachments) && item.attachments.length > 0 ? { attachments: item.attachments } : {}),
         ...(item.model ? { model: item.model } : {}),
         ...(item.subMode ? { subMode: item.subMode } : {}),
         ...(item.namedAgentId ? { namedAgentId: item.namedAgentId } : {}),
@@ -369,21 +375,9 @@ export const relayMethods = {
     state.items.shift();
     if (state.editLock && state.editLock.itemId === head.id) state.editLock = null;
     this._publishRelayQueueSnapshot(sid, { bumpVersion: true });
-    const userMsg = {
-      messageId: `m_${turnEnv.turnId}`,
-      turnId: turnEnv.turnId,
-      role: 'user',
-      content: head.prompt,
-      createdAt: new Date().toISOString(),
-      ...(head.model ? { model: head.model } : {}),
-      ...(head.replyTo ? { replyTo: head.replyTo } : {}),
-      relayOnly: true,
-    };
+    const userMsg = buildRelayQueuedUserMessage(turnEnv.turnId, head);
     this._recordRelayUserPrompt(sid, turnEnv.turnId, turnEnv.payload);
-    this.publishToSession(sid, 'session.message', turnEnv.turnId, {
-      message: userMsg,
-      relayOnly: true,
-    });
+    this.publishToSession(sid, 'session.message', turnEnv.turnId, { message: userMsg, relayOnly: true });
     this._runTurn(turnEnv).catch((err) => {
       this.logger?.error?.('[web-agent-hub] relay queued turn error:', err);
     });
@@ -420,7 +414,8 @@ export const relayMethods = {
 
     if (op === 'POST') {
       const prompt = String(p.prompt || '').trim();
-      if (!prompt) return;
+      const inlineAttachments = filterInlineImageAttachments(p.attachments);
+      if (!prompt && inlineAttachments.length === 0) return;
       const clientItemId = typeof p.clientItemId === 'string' ? p.clientItemId.trim().slice(0, 128) : '';
       let clientMap = this._relayQueueClientIds.get(sid);
       if (!clientMap) {
@@ -442,6 +437,7 @@ export const relayMethods = {
         turnId,
         clientItemId,
         prompt,
+        attachments: inlineAttachments,
         createdAt: new Date().toISOString(),
         model: typeof p.model === 'string' ? p.model.trim().slice(0, 120) : '',
         subMode: typeof p.subMode === 'string' ? p.subMode.trim().slice(0, 64) : '',
@@ -564,21 +560,9 @@ export const relayMethods = {
       this._publishRelayQueueSnapshot(sid, { bumpVersion: true });
       this._notifyActiveSessions?.();
       const turnEnv = this._buildRelayTurnEnvelopeFromQueueItem(sid, item, { deliveryMode: 'steer' });
-      const userMsg = {
-        messageId: `m_${turnEnv.turnId}`,
-        turnId: turnEnv.turnId,
-        role: 'user',
-        content: item.prompt,
-        createdAt: new Date().toISOString(),
-        ...(item.model ? { model: item.model } : {}),
-        ...(item.replyTo ? { replyTo: item.replyTo } : {}),
-        relayOnly: true,
-      };
+      const userMsg = buildRelayQueuedUserMessage(turnEnv.turnId, item);
       this._recordRelayUserPrompt(sid, turnEnv.turnId, turnEnv.payload);
-      this.publishToSession(sid, 'session.message', turnEnv.turnId, {
-        message: userMsg,
-        relayOnly: true,
-      });
+      this.publishToSession(sid, 'session.message', turnEnv.turnId, { message: userMsg, relayOnly: true });
       await this.handleEnvelope(turnEnv, { fromHub: true });
     }
   },

@@ -3,6 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const { authenticateMemberRequest, canMemberAccessSession, canMemberDispatchHost } = require('../lib/auth');
 const { resolveSessionModelPreference } = require('../lib/chatPreferences');
+const { sanitizeRelayInlineAttachments, stripRelayInlineAttachmentData } = require('../lib/cloudAgentSanitizers');
 const { prepareCoordinatorIngress, withAutomaticPhase } = require('../lib/coordinatorPhase');
 const { LEAD_TRIAGE_ROLE } = require('../lib/leadTriage');
 const { isPlainObject } = require('../lib/pageContext');
@@ -45,15 +46,11 @@ async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHos
   if (!dispatchPerm || !dispatchPerm.allowed) {
     return { status: 403, jsonBody: { error: dispatchPerm?.reason || 'Host not permitted.' } };
   }
-  if (Array.isArray(body.attachments) && body.attachments.length > 0) {
-    return {
-      status: 400,
-      jsonBody: {
-        error: 'Cloud file attachments are disabled in relay-only mode. Use external URLs instead.',
-        code: 'RELAY_ONLY_NO_CLOUD_ATTACHMENTS',
-      },
-    };
+  const validatedAttachments = sanitizeRelayInlineAttachments(body.attachments);
+  if (validatedAttachments.error) {
+    return validatedAttachments.error;
   }
+  const inlineAttachments = validatedAttachments.attachments;
   if (String(body.deliveryMode || '').trim().toLowerCase() === 'queue') {
     const queue = require('./sessionQueue');
     return queue.handleRelayOnlyQueueCommand({
@@ -68,8 +65,8 @@ async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHos
       nodeMap,
     });
   }
-  if (!body.prompt) {
-    return { status: 400, jsonBody: { error: 'Prompt is required.' } };
+  if (!body.prompt && inlineAttachments.length === 0) {
+    return { status: 400, jsonBody: { error: 'Prompt or image attachment is required.' } };
   }
 
   const turnId = `t_${Date.now()}_${randomUUID().slice(0, 8)}`;
@@ -96,6 +93,7 @@ async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHos
     EVENT_TYPES.TURN_START,
     {
       prompt: body.prompt,
+      ...(inlineAttachments.length > 0 ? { attachments: inlineAttachments } : {}),
       ...(model ? { model } : {}),
       ...turnOptions,
       ...(externalSessionId ? { externalSessionId, dshSessionId: externalSessionId } : {}),
@@ -144,6 +142,7 @@ async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHos
         turnId,
         role: 'user',
         content: body.prompt,
+        ...(inlineAttachments.length > 0 ? { attachments: stripRelayInlineAttachmentData(inlineAttachments) } : {}),
         createdAt: nowIso,
         relayOnly: true,
       },

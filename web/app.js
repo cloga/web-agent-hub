@@ -6420,7 +6420,8 @@
     const wrap = document.createElement('div');
     wrap.className = 'msg-attachments';
     for (const att of attachments) {
-      if (att.mime && att.mime.startsWith('image/') && att.url) {
+      const imageSrc = window.RelayInlineImages ? window.RelayInlineImages.resolveAttachmentImageSrc(att) : (att?.mime?.startsWith('image/') && att.url ? att.url : '');
+      if (imageSrc) {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'attachment-thumb-btn';
@@ -6429,14 +6430,17 @@
         const img = document.createElement('img');
         img.className = 'attachment-thumb';
         img.loading = 'lazy';
-        img.src = att.url;
+        img.src = imageSrc;
         img.alt = att.filename || '图片';
         btn.appendChild(img);
         btn.addEventListener('click', () => {
-          openImagePreview({ url: att.url, filename: att.filename || '图片', size: att.size || 0 });
+          openImagePreview({ url: imageSrc, filename: att.filename || '图片', size: att.size || 0 });
         });
         wrap.appendChild(btn);
-      } else if (att.url) {
+      } else if (att && att.inline) {
+        const tag = Object.assign(document.createElement('span'), { className: 'attachment-link', textContent: `🖼️ ${att.filename || '图片'}（纯中继图片）` });
+        wrap.appendChild(tag);
+      } else if (att && att.url) {
         const useDirectRedirect = Number(att.size) > 15 * 1024 * 1024;
         const href = useDirectRedirect
           ? (att.url.includes('?') ? `${att.url}&redirect=1` : `${att.url}?redirect=1`)
@@ -13515,6 +13519,9 @@
     const sAtt = Array.isArray(source.attachments) ? source.attachments : [];
     if (tAtt.length === 0 && sAtt.length > 0) {
       ensureNext().attachments = sAtt;
+    } else if (tAtt.length > 0 && sAtt.length > 0 && window.RelayInlineImages) {
+      const mergedAtts = window.RelayInlineImages.mergeInlineAttachmentPreviews(sAtt, tAtt);
+      if (mergedAtts.some((a, i) => a !== tAtt[i])) ensureNext().attachments = mergedAtts;
     }
     for (const key of ['superMasterVerificationMeta', 'dispatchMeta', 'superMasterRun']) {
       if (!target[key] && source[key] && typeof source[key] === 'object') {
@@ -15889,14 +15896,15 @@
   }
 
   async function handleSelectedFiles(rawFiles, { isFolder = false } = {}) {
-    if ((typeof getActiveCapabilities === 'function' && !getActiveCapabilities().allowCloudUpload) || (!state.activeSessionId && typeof relaySection !== 'undefined' && relaySection?.isDraftEnabled())) {
-      showMsgActionToast(window.CloudAgentUi.RELAY_ATTACH_TITLE);
-      return;
-    }
-    const filtered = isFolder
-      ? rawFiles.filter((f) => f && f.size > 0 && !shouldSkipFolderFile(f))
-      : rawFiles.filter((f) => f && f.size > 0);
-    const availableSlots = Math.max(0, MAX_TURN_ATTACHMENTS - state.pendingAttachments.length);
+    const relayImages = typeof window !== 'undefined' ? window.RelayInlineImages : null;
+    const caps = typeof getActiveCapabilities === 'function' ? getActiveCapabilities() : null;
+    const draftRelay = Boolean(!state.activeSessionId && typeof relaySection !== 'undefined' && relaySection?.isDraftEnabled());
+    const relayImageMode = Boolean(relayImages && (caps?.relayOnly || draftRelay) && caps?.supportsAttachments !== false);
+    if (!relayImageMode && ((caps && !caps.allowCloudUpload) || draftRelay)) { showMsgActionToast(window.CloudAgentUi.RELAY_ATTACH_TITLE); return; }
+    if (relayImageMode && isFolder) { showMsgActionToast('Pure Relay 模式不支持文件夹上传，仅支持纯中继图片。'); return; }
+    const filtered = isFolder ? rawFiles.filter((f) => f && f.size > 0 && !shouldSkipFolderFile(f)) : rawFiles.filter((f) => f && f.size > 0);
+    const maxSlots = relayImageMode ? relayImages.MAX_RELAY_INLINE_ATTACHMENTS : MAX_TURN_ATTACHMENTS;
+    const availableSlots = Math.max(0, maxSlots - state.pendingAttachments.length);
     const batch = filtered.slice(0, availableSlots);
     const skippedCount = filtered.length - batch.length;
     const errors = [];
@@ -15906,11 +15914,7 @@
     // Reserve the entire batch before awaiting uploads, including concurrent paste events.
     const staged = batch.map((originalFile) => {
       const { file, relativePath } = allocateUniqueAttachmentFile(originalFile, usedLowerSet);
-      const placeholder = {
-        filename: file.name,
-        relativePath,
-        uploading: true,
-      };
+      const placeholder = { filename: file.name, relativePath, uploading: true };
       state.pendingAttachments.push(placeholder);
       return { file, relativePath, placeholder };
     });
@@ -15918,9 +15922,11 @@
 
     for (const { file, relativePath, placeholder } of staged) {
       try {
-        const uploaded = await uploadFile(file, relativePath);
+        const prepared = relayImageMode
+          ? await relayImages.prepareNextRelayAttachment(file, state.pendingAttachments)
+          : await uploadFile(file, relativePath);
         const idx = state.pendingAttachments.indexOf(placeholder);
-        if (idx >= 0) state.pendingAttachments[idx] = uploaded;
+        if (idx >= 0) state.pendingAttachments[idx] = prepared;
       } catch (err) {
         const idx = state.pendingAttachments.indexOf(placeholder);
         if (idx >= 0) state.pendingAttachments.splice(idx, 1);
@@ -15930,10 +15936,12 @@
     }
 
     if (skippedCount > 0) {
-      errors.push(`单次最多附加 ${MAX_TURN_ATTACHMENTS} 个文件，已跳过其余 ${skippedCount} 个（建议打包为 .zip 上传）。`);
+      errors.push(relayImageMode
+        ? `Pure Relay 模式单次最多附加 ${relayImages.MAX_RELAY_INLINE_ATTACHMENTS} 张纯中继图片，已跳过其余 ${skippedCount} 个。`
+        : `单次最多附加 ${MAX_TURN_ATTACHMENTS} 个文件，已跳过其余 ${skippedCount} 个（建议打包为 .zip 上传）。`);
     }
     if (errors.length > 0) {
-      alert(`部分文件未上传：\n${errors.slice(0, 5).join('\n')}${errors.length > 5 ? `\n…等共 ${errors.length} 条` : ''}`);
+      alert(`部分文件未${relayImageMode ? '附加' : '上传'}：\n${errors.slice(0, 5).join('\n')}${errors.length > 5 ? `\n…等共 ${errors.length} 条` : ''}`);
     }
   }
 

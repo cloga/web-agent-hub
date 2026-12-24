@@ -31,6 +31,7 @@ export const INCLUDE_FILES = [
   'adapters/shared/abortable.mjs',
   'adapters/shared/adoPr.mjs',
   'adapters/shared/attachments.mjs',
+  'adapters/shared/relay-inline-images.mjs',
   'adapters/shared/azureAuth.mjs',
   'adapters/shared/azureProcess.mjs',
   'adapters/shared/bridge.mjs',

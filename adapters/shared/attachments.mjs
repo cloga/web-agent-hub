@@ -3,6 +3,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { http1Fetch } from './http1Fetch.mjs';
+import {
+  isInlineImageAttachment,
+  summarizeInlineAttachments,
+  decodeInlineImageAttachments as decodeInlineImageAttachmentsRaw,
+  materializeInlineImageAttachment,
+} from './relay-inline-images.mjs';
+
+export { isInlineImageAttachment, summarizeInlineAttachments };
+
+export function decodeInlineImageAttachments(attachments, { logger = console } = {}) {
+  return decodeInlineImageAttachmentsRaw(attachments, { sanitizeRelativePath, logger });
+}
 
 const MAX_ZIP_ENTRIES = 500;
 const MAX_ZIP_TOTAL_BYTES = 250 * 1024 * 1024; // 250 MB zip-bomb ceiling
@@ -280,6 +292,7 @@ export async function materializeAttachments({
   turnId,
   fetchImpl = http1Fetch,
   logger = console,
+  inlineOnly = false,
 }) {
   if (!Array.isArray(attachments) || attachments.length === 0) {
     return [];
@@ -292,7 +305,14 @@ export async function materializeAttachments({
   const results = [];
   const usedLowerSet = new Set();
   for (const att of attachments) {
-    if (!att || typeof att !== 'object' || !att.url) continue;
+    if (!att || typeof att !== 'object') continue;
+    if (isInlineImageAttachment(att)) {
+      results.push(materializeInlineImageAttachment(att, {
+        uploadRoot, usedLowerSet, sanitizeRelativePath, allocateUniqueRelativePath, assertInside, logger,
+      }));
+      continue;
+    }
+    if (inlineOnly || !att.url) continue;
     const filename = String(att.filename || att.attachmentId || 'attachment');
     const safeRel = sanitizeRelativePath(att.relativePath || filename, filename);
     const fullUrl = /^https?:\/\//i.test(att.url)
@@ -348,8 +368,10 @@ export async function materializeAttachments({
 
 export function formatAttachmentPromptPrefix(materialized) {
   if (!Array.isArray(materialized) || materialized.length === 0) return '';
+  const visible = materialized.filter((item) => item && (item.error || item.localPath));
+  if (visible.length === 0) return '';
   const lines = ['[用户通过网页上传的附件已下载到本地工作目录，请直接用文件工具读取处理]'];
-  for (const item of materialized) {
+  for (const item of visible) {
     if (item.error) {
       lines.push(`- ${item.relativePath || item.filename}（下载失败：${item.error}）`);
     } else if (item.extractedDir) {
