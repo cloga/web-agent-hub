@@ -694,7 +694,9 @@
         const head = node('div', '', 'mcp-auth-card-head');
         const title = node('div', host.displayName || host.hostId, 'mcp-auth-card-title');
         title.title = this.hostTooltip(host);
-        head.append(title, node('span', host.online === false ? '离线' : '在线', 'auth-status'));
+        const statusEl = node('span', host.online === false ? '离线' : '在线', 'auth-status');
+        if (host.online !== false) statusEl.dataset.state = 'positive';
+        head.append(title, statusEl);
         const known = Array.isArray(host.copilotAccounts?.accounts) ? host.copilotAccounts.accounts : [];
         const cliActive = host.copilotAccounts?.activeAccount || '';
         const curDefault = host.defaultCopilotAccount || '';

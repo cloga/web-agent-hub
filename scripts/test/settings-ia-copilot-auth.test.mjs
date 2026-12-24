@@ -219,6 +219,8 @@ test('CopilotAuthSettingsPanel: sessionless device-code login, polling to comple
   const cards = rootEl.querySelectorAll('.copilot-settings-card');
   assert.equal(cards.length, 3, 'renders only copilot-cli hosts, excluding DSH');
   assert.equal(cards[0].classList.contains('is-focused'), true, 'highlights focusHostId');
+  assert.equal(cards[0].querySelector('.auth-status')?.dataset.state, 'positive', 'online badge uses positive green dot state');
+  assert.equal(cards[1].querySelector('.auth-status')?.dataset.state, undefined, 'offline badge omits positive state');
   assert.match(cards[1].textContent, /宿主机离线，上线后可添加账号/);
   assert.match(cards[2].textContent, /请升级 Copilot Worker 以支持网页设备码登录/);
 
