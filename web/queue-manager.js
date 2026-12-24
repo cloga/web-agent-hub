@@ -58,6 +58,8 @@
     const revisions = new Map();
     const epochs = new Map();
     const retiredEpochs = new Map();
+    const pendingResyncs = new Map();
+    const conflictHandshakes = new Set();
     const pending = new Map();
     const lockToken = uuid();
     function retireEpoch(sessionId, epoch) {
@@ -72,38 +74,78 @@
         set.delete(set.values().next().value);
       }
     }
+    function trackResyncRequest(sessionId, resyncRequestId) {
+      if (!sessionId || !resyncRequestId) return;
+      let set = pendingResyncs.get(sessionId);
+      if (!set) {
+        set = new Set();
+        pendingResyncs.set(sessionId, set);
+      }
+      set.add(resyncRequestId);
+      while (set.size > 16) {
+        set.delete(set.values().next().value);
+      }
+    }
+    function consumeCorrelatedResync(sessionId, snapshot) {
+      if (snapshot?.resync !== true) return false;
+      const reqId = typeof snapshot.resyncRequestId === 'string' ? snapshot.resyncRequestId.trim() : '';
+      if (!reqId) return false;
+      const set = pendingResyncs.get(sessionId);
+      if (!set || !set.has(reqId)) return false;
+      set.delete(reqId);
+      if (set.size === 0) pendingResyncs.delete(sessionId);
+      return true;
+    }
+    function triggerEpochHandshake(sessionId) {
+      if (!sessionId || conflictHandshakes.has(sessionId) || typeof api !== 'function') return;
+      conflictHandshakes.add(sessionId);
+      const resyncRequestId = uuid();
+      Promise.resolve(request(sessionId, 'GET', '', undefined, '', { resyncRequestId }))
+        .catch(() => {})
+        .finally(() => { conflictHandshakes.delete(sessionId); });
+    }
     function accept(snapshot, sessionId = snapshot?.sessionId, { allowEqual = false } = {}) {
       if (!isQueueSnapshot(snapshot, sessionId)) return false;
       const incomingEpoch = typeof snapshot.queueEpoch === 'string' && snapshot.queueEpoch ? snapshot.queueEpoch : null;
-      const retired = retiredEpochs.get(sessionId);
-      if (incomingEpoch && retired && retired.has(incomingEpoch)) {
-        return false;
-      }
+      const isAuthoritativeHandshake = consumeCorrelatedResync(sessionId, snapshot);
       const prevEpoch = epochs.get(sessionId) ?? null;
       const epochChanged = Boolean(incomingEpoch && prevEpoch !== incomingEpoch);
-      if (epochChanged && prevEpoch) {
-        const incomingOrder = parseEpochOrder(incomingEpoch);
-        const prevOrder = parseEpochOrder(prevEpoch);
-        if (incomingOrder !== null && prevOrder !== null
-          && (incomingOrder < prevOrder || (incomingOrder === prevOrder && incomingEpoch < prevEpoch))) {
-          retireEpoch(sessionId, incomingEpoch);
+      if (!isAuthoritativeHandshake) {
+        const retired = retiredEpochs.get(sessionId);
+        if (incomingEpoch && retired && retired.has(incomingEpoch)) {
           return false;
+        }
+        if (epochChanged && prevEpoch) {
+          const incomingOrder = parseEpochOrder(incomingEpoch);
+          const prevOrder = parseEpochOrder(prevEpoch);
+          if (incomingOrder !== null && prevOrder !== null
+            && (incomingOrder < prevOrder || (incomingOrder === prevOrder && incomingEpoch < prevEpoch))) {
+            // Do not permanently retire an unseen lower epoch (could be a host restart after clock rollback);
+            // reject the unsolicited snapshot and run a correlated GET handshake to identify the live host.
+            triggerEpochHandshake(sessionId);
+            return false;
+          }
         }
       }
       const prevRev = revisions.get(sessionId) ?? -1;
-      const acceptEqual = Boolean(allowEqual || snapshot.resync === true);
-      if (!epochChanged && (acceptEqual ? snapshot.queueVersion < prevRev : snapshot.queueVersion <= prevRev)) {
+      const acceptEqual = Boolean(allowEqual || snapshot.resync === true || isAuthoritativeHandshake);
+      if (!epochChanged && !isAuthoritativeHandshake && (acceptEqual ? snapshot.queueVersion < prevRev : snapshot.queueVersion <= prevRev)) {
         return false;
       }
       revisions.set(sessionId, snapshot.queueVersion);
       if (incomingEpoch) {
         if (prevEpoch && prevEpoch !== incomingEpoch) retireEpoch(sessionId, prevEpoch);
+        const retired = retiredEpochs.get(sessionId);
+        if (retired) retired.delete(incomingEpoch);
         epochs.set(sessionId, incomingEpoch);
       }
       onSnapshot(snapshot);
       return true;
     }
     async function request(sessionId, method = 'GET', itemId = '', body, action = '', query = null) {
+      if (method === 'GET' && query && typeof query.resyncRequestId === 'string' && query.resyncRequestId.trim()) {
+        trackResyncRequest(sessionId, query.resyncRequestId.trim());
+      }
       const qs = query && typeof query === 'object' ? new URLSearchParams(query).toString() : '';
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/queue`
         + (itemId ? `/${encodeURIComponent(itemId)}` : '') + (action ? `/${action}` : '')
@@ -242,6 +284,7 @@
     getQueuedTurns,
     setQueuedTurns,
     onChange,
+    onSyncUncertain,
     requestResync,
     delayMs = 2500,
     maxPendingMs = 15000,
@@ -281,54 +324,68 @@
       pendingFallbacks.delete(sessionId);
     }
 
-    function pruneExpired(sessionId, { emitChange = false } = {}) {
+    function markExpiredUncertain(sessionId, { emitChange = false } = {}) {
       const pending = pendingClientIds.get(sessionId);
       if (!pending || pending.size === 0) return false;
       const t = now();
-      const expiredKeys = new Set();
-      for (const [key, entry] of pending.entries()) {
-        if (entry.deadline <= t) {
-          pending.delete(key);
-          expiredKeys.add(key);
+      const newlyUncertain = [];
+      for (const entry of pending.values()) {
+        if (!entry.unconfirmed && entry.deadline <= t) {
+          entry.unconfirmed = true;
+          entry.item = { ...entry.item, _relayUnconfirmed: true };
+          newlyUncertain.push(entry.item);
         }
       }
-      if (pending.size === 0) {
-        pendingClientIds.delete(sessionId);
-        clearResync(sessionId);
+      if (newlyUncertain.length === 0) return false;
+      const uncertainById = new Map();
+      for (const item of newlyUncertain) {
+        if (item.clientItemId) uncertainById.set(item.clientItemId, item);
+        if (item.id) uncertainById.set(item.id, item);
       }
-      if (expiredKeys.size === 0) return false;
       const current = getQueuedTurns() || [];
-      const next = current.filter((item) => {
-        if (item.sessionId !== sessionId || !item._relayOptimistic) return true;
-        return !expiredKeys.has(item.clientItemId) && !expiredKeys.has(item.id);
+      let changed = false;
+      const next = current.map((item) => {
+        if (item.sessionId !== sessionId || !item._relayOptimistic) return item;
+        const updated = uncertainById.get(item.clientItemId) || uncertainById.get(item.id);
+        if (!updated) return item;
+        changed = true;
+        return updated;
       });
-      if (next.length !== current.length) {
+      if (changed) {
         setQueuedTurns(next);
         if (emitChange && typeof onChange === 'function') onChange(sessionId);
       }
+      if (typeof onSyncUncertain === 'function') onSyncUncertain(sessionId, newlyUncertain);
       return true;
     }
 
-    function earliestDeadline(pending) {
+    function earliestActiveDeadline(pending) {
       let min = Infinity;
       for (const entry of pending.values()) {
-        if (entry.deadline < min) min = entry.deadline;
+        if (!entry.unconfirmed && entry.deadline < min) min = entry.deadline;
       }
       return min;
     }
 
     function scheduleResync(sessionId) {
       if (!sessionId || timers.has(sessionId)) return;
-      pruneExpired(sessionId, { emitChange: true });
+      markExpiredUncertain(sessionId, { emitChange: true });
       const pending = pendingClientIds.get(sessionId);
       if (!pending || pending.size === 0) return;
-      const remaining = Math.max(0, earliestDeadline(pending) - now());
-      const waitMs = Math.min(delayMs, remaining);
+      const nextDeadline = earliestActiveDeadline(pending);
+      if (!Number.isFinite(nextDeadline)) {
+        clearResync(sessionId);
+        return;
+      }
+      const waitMs = Math.min(delayMs, Math.max(0, nextDeadline - now()));
       const timer = setTimer(() => {
         timers.delete(sessionId);
-        pruneExpired(sessionId, { emitChange: true });
+        markExpiredUncertain(sessionId, { emitChange: true });
         const active = pendingClientIds.get(sessionId);
-        if (!active || active.size === 0) return;
+        if (!active || !Number.isFinite(earliestActiveDeadline(active))) {
+          clearResync(sessionId);
+          return;
+        }
         const resyncRequestId = uuid();
         pendingFallbacks.set(sessionId, { requestId: resyncRequestId, seq: enqueueSeq });
         Promise.resolve(requestResync(sessionId, resyncRequestId)).catch(() => {});
@@ -365,13 +422,15 @@
           if (entry.seq <= fb.seq) pending.delete(key);
         }
       }
-      pruneExpired(sessionId, { emitChange: false });
+      markExpiredUncertain(sessionId, { emitChange: false });
       const remaining = pendingClientIds.get(sessionId);
       if (!remaining || remaining.size === 0) {
         pendingClientIds.delete(sessionId);
         clearResync(sessionId);
-      } else {
+      } else if (Number.isFinite(earliestActiveDeadline(remaining))) {
         scheduleResync(sessionId);
+      } else {
+        clearResync(sessionId);
       }
     }
 

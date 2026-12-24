@@ -10737,6 +10737,7 @@
     getQueuedTurns: () => state.queuedTurns,
     setQueuedTurns: (next) => { state.queuedTurns = next; },
     onChange: (sessionId) => { if (state.activeSessionId === sessionId) renderQueueBanner(); },
+    onSyncUncertain: (sessionId) => { if (state.activeSessionId === sessionId) queueEditError('队列同步状态未确认，请刷新确认排队结果。'); },
     requestResync: (sessionId, resyncRequestId) => serverQueue.request(sessionId, 'GET', '', undefined, '', resyncRequestId ? { resyncRequestId } : null),
   });
   const attachmentDrafts = QueueManager.createAttachmentDraftStore();

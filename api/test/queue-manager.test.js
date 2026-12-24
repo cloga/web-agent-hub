@@ -1045,10 +1045,13 @@ test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate
   let nextTimerId = 1;
   let clock = 1000;
   let reqSeq = 0;
+  let serverUuidSeq = 0;
   let rendered = 0;
+  const uncertainCalls = [];
   const requests = [];
   const state = { activeSessionId: 's_relay', queuedTurns: [] };
   const serverQueue = QueueManager.createServerQueue({
+    uuid: () => `srv-${++serverUuidSeq}`,
     api: async (route, opts) => {
       requests.push({ route, method: opts.method });
       return { sessionId: 's_relay', queuedTurns: [], queueVersion: -1, relayOnly: true };
@@ -1066,6 +1069,7 @@ test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate
     getQueuedTurns: () => state.queuedTurns,
     setQueuedTurns: (next) => { state.queuedTurns = next; },
     onChange() { rendered += 1; },
+    onSyncUncertain(sid, items) { uncertainCalls.push({ sid, ids: items.map((i) => i.id) }); },
     requestResync: (sid, resyncRequestId) => serverQueue.request(sid, 'GET', '', undefined, '', resyncRequestId ? { resyncRequestId } : null),
     now: () => clock,
     uuid: () => `req-${++reqSeq}`,
@@ -1144,48 +1148,85 @@ test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate
   assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev']);
   assert.equal(timers.size, 0);
 
-  // 3b. Bounded deadline: if host never responds with matching resync, optimistic item expires cleanly at maxPendingMs
+  // 3b. Bounded deadline: if host never responds with matching resync, retain explicit unconfirmed state + surface sync error and stop timer
   assert.equal(relayOpt.applyEnqueue(
     's_relay',
     { queued: true, relayOnly: true, itemId: 'q_expire' },
-    { clientItemId: 'cid-expire', prompt: 'Will expire' },
+    { clientItemId: 'cid-expire', prompt: 'Still maybe queued' },
   ), true);
   assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev', 'q_expire']);
   clock += 6001;
   [...timers.values()][0].fn();
-  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev'], 'expired optimistic item must be pruned cleanly');
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev', 'q_expire'], 'unconfirmed item must remain visible rather than silently disappearing');
+  assert.equal(state.queuedTurns[1]._relayUnconfirmed, true);
+  assert.deepEqual(uncertainCalls, [{ sid: 's_relay', ids: ['q_expire'] }]);
   assert.equal(timers.size, 0);
-
-  // 3c. Unseen older timestamp-prefixed epoch arriving AFTER newer epoch must be rejected without retiring the newer epoch
+  // Later acknowledgment clears the unconfirmed item cleanly
   assert.equal(serverQueue.accept({
     sessionId: 's_relay',
-    queuedTurns: [{ id: 'q_old_host', prompt: 'Stale' }],
+    queuedTurns: [{ id: 'q_prev', clientItemId: 'cid-prev', prompt: 'Earlier' }],
+    queueVersion: 101,
+    queueEpoch: '1798107000000_new',
+    acknowledgedClientItemId: 'cid-expire',
+    relayOnly: true,
+  }, 's_relay'), true);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev']);
+
+  // 3c. Unsolicited lower epoch is rejected without retiring current epoch, AND triggers a correlated handshake
+  // so a genuine host restart after clock rollback can still establish its epoch authoritatively
+  const reqCountBeforeConflict = requests.length;
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_old_host', prompt: 'Stale or rolled-back' }],
     queueVersion: 999,
-    queueEpoch: '1798106000000_old',
+    queueEpoch: '1798106000000_rollback',
     relayOnly: true,
   }, 's_relay'), false);
+  assert.equal(requests.length, reqCountBeforeConflict + 1);
+  const handshakeMatch = /resyncRequestId=([^&]+)/.exec(requests[requests.length - 1].route);
+  assert.ok(handshakeMatch, 'epoch conflict must dispatch correlated GET handshake');
+  // Current host still accepted before handshake completes
   assert.equal(serverQueue.accept({
     sessionId: 's_relay',
     queuedTurns: [{ id: 'q_current', prompt: 'Current host alive' }],
-    queueVersion: 101,
+    queueVersion: 102,
     queueEpoch: '1798107000000_new',
     relayOnly: true,
   }, 's_relay'), true);
   assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_current']);
+  // If live host genuinely restarted after clock rollback, its correlated handshake reply switches epoch authoritatively
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_after_rollback', prompt: 'Restarted host' }],
+    queueVersion: 1,
+    queueEpoch: '1798106000000_rollback',
+    resync: true,
+    resyncRequestId: handshakeMatch[1],
+    relayOnly: true,
+  }, 's_relay'), true);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_after_rollback']);
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_after_rollback_2', prompt: 'Next update' }],
+    queueVersion: 2,
+    queueEpoch: '1798106000000_rollback',
+    relayOnly: true,
+  }, 's_relay'), true);
+  assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_after_rollback_2']);
 
   // 4. If host already enqueued AND drained cid-2 before HTTP 202 returned -> skip optimistic insertion (no ghost)
   serverQueue.accept({
     sessionId: 's_relay',
     queuedTurns: [{ id: 'q_2', clientItemId: 'cid-2', prompt: 'Fast host' }],
-    queueVersion: 102,
-    queueEpoch: '1798107000000_new',
+    queueVersion: 3,
+    queueEpoch: '1798106000000_rollback',
     relayOnly: true,
   }, 's_relay');
   serverQueue.accept({
     sessionId: 's_relay',
     queuedTurns: [],
-    queueVersion: 103,
-    queueEpoch: '1798107000000_new',
+    queueVersion: 4,
+    queueEpoch: '1798106000000_rollback',
     acknowledgedClientItemId: 'cid-2',
     relayOnly: true,
   }, 's_relay');
