@@ -10737,7 +10737,6 @@
     getQueuedTurns: () => state.queuedTurns,
     setQueuedTurns: (next) => { state.queuedTurns = next; },
     onChange: (sessionId) => { if (state.activeSessionId === sessionId) renderQueueBanner(); },
-    onSyncUncertain: (sessionId) => { if (state.activeSessionId === sessionId) queueEditError('队列同步状态未确认，请刷新确认排队结果。'); },
     requestResync: (sessionId, resyncRequestId) => serverQueue.request(sessionId, 'GET', '', undefined, '', resyncRequestId ? { resyncRequestId } : null),
   });
   const attachmentDrafts = QueueManager.createAttachmentDraftStore();
@@ -10905,7 +10904,8 @@
 
   const queueSync = QueueManager.createQueueSyncController({
     getActiveSessionId: () => state.activeSessionId,
-    requestQueue: (sessionId) => queueRequest(sessionId),
+    requestQueue: (sessionId) => (relayOptimisticQueue.hasPending(sessionId)
+      ? relayOptimisticQueue.requestCorrelatedResync(sessionId) : queueRequest(sessionId)),
     clearError: clearQueueSyncError,
     showError: queueEditError,
     formatNetworkError: formatSyncNetworkError,
@@ -11070,15 +11070,18 @@
     const heading = document.createElement('span');
     heading.className = 'queue-heading';
     heading.textContent = `待发送队列 · ${list.length} 条`;
+    const hasUnconfirmed = list.some((item) => item._relayUnconfirmed);
     const preview = document.createElement('span');
     preview.className = 'queue-preview';
     preview.textContent = editing ? '编辑中已暂停自动发送'
       : queuePaused ? QueueManager.formatQueuePausedReason(queuePaused)
+      : hasUnconfirmed ? '同步状态未确认，请点击刷新确认'
       : remotelyEditing ? '其他窗口正在编辑，已暂停自动发送'
       : `#1 ${[summaries[0].text, summaries[0].quote?.text].filter(Boolean).join(' · ')}`;
     preview.title = preview.textContent;
     preview.setAttribute('role', 'status');
     header.append(heading, preview);
+    if (hasUnconfirmed) header.appendChild(button('刷新', '刷新队列状态', () => refreshQueue(state.activeSessionId, { resetRetry: true })));
     if (collapsed) {
       header.appendChild(steerButton(list[0], 0, '插队'));
     } else if (list.length >= 2) {

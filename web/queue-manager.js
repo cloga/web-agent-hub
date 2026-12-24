@@ -129,7 +129,7 @@
       }
       const prevRev = revisions.get(sessionId) ?? -1;
       const acceptEqual = Boolean(allowEqual || snapshot.resync === true || isAuthoritativeHandshake);
-      if (!epochChanged && !isAuthoritativeHandshake && (acceptEqual ? snapshot.queueVersion < prevRev : snapshot.queueVersion <= prevRev)) {
+      if (!epochChanged && (acceptEqual ? snapshot.queueVersion < prevRev : snapshot.queueVersion <= prevRev)) {
         return false;
       }
       revisions.set(sessionId, snapshot.queueVersion);
@@ -315,13 +315,28 @@
       }
     }
 
-    function clearResync(sessionId) {
+    function stopTimer(sessionId) {
       const timer = timers.get(sessionId);
       if (timer) {
         clearTimer(timer);
         timers.delete(sessionId);
       }
+    }
+
+    function clearResync(sessionId) {
+      stopTimer(sessionId);
       pendingFallbacks.delete(sessionId);
+    }
+
+    function requestCorrelatedResync(sessionId) {
+      if (!sessionId) return Promise.resolve(null);
+      const resyncRequestId = uuid();
+      pendingFallbacks.set(sessionId, { requestId: resyncRequestId, seq: enqueueSeq });
+      return Promise.resolve(requestResync(sessionId, resyncRequestId));
+    }
+
+    function hasPending(sessionId) {
+      return Boolean(pendingClientIds.get(sessionId)?.size);
     }
 
     function markExpiredUncertain(sessionId, { emitChange = false } = {}) {
@@ -374,7 +389,7 @@
       if (!pending || pending.size === 0) return;
       const nextDeadline = earliestActiveDeadline(pending);
       if (!Number.isFinite(nextDeadline)) {
-        clearResync(sessionId);
+        stopTimer(sessionId);
         return;
       }
       const waitMs = Math.min(delayMs, Math.max(0, nextDeadline - now()));
@@ -383,12 +398,10 @@
         markExpiredUncertain(sessionId, { emitChange: true });
         const active = pendingClientIds.get(sessionId);
         if (!active || !Number.isFinite(earliestActiveDeadline(active))) {
-          clearResync(sessionId);
+          stopTimer(sessionId);
           return;
         }
-        const resyncRequestId = uuid();
-        pendingFallbacks.set(sessionId, { requestId: resyncRequestId, seq: enqueueSeq });
-        Promise.resolve(requestResync(sessionId, resyncRequestId)).catch(() => {});
+        requestCorrelatedResync(sessionId).catch(() => {});
         scheduleResync(sessionId);
       }, waitMs);
       timers.set(sessionId, timer);
@@ -430,7 +443,7 @@
       } else if (Number.isFinite(earliestActiveDeadline(remaining))) {
         scheduleResync(sessionId);
       } else {
-        clearResync(sessionId);
+        stopTimer(sessionId);
       }
     }
 
@@ -516,7 +529,7 @@
       pendingFallbacks.clear();
     }
 
-    return { applyEnqueue, reconcileSnapshot, mergeSnapshotTurns, clearResync, clearAll };
+    return { applyEnqueue, reconcileSnapshot, mergeSnapshotTurns, requestCorrelatedResync, hasPending, clearResync, clearAll };
   }
 
   function createAttachmentDraftStore() {

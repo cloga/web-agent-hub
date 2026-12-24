@@ -1148,7 +1148,8 @@ test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate
   assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev']);
   assert.equal(timers.size, 0);
 
-  // 3b. Bounded deadline: if host never responds with matching resync, retain explicit unconfirmed state + surface sync error and stop timer
+  // 3b. Bounded deadline: if host never responds with matching resync, retain explicit unconfirmed state and stop timer;
+  // then a manual correlated resync with an empty queue clears it cleanly (no permanent ghost)
   assert.equal(relayOpt.applyEnqueue(
     's_relay',
     { queued: true, relayOnly: true, itemId: 'q_expire' },
@@ -1159,18 +1160,37 @@ test('createRelayOptimisticQueue handles unrelated mid-POST snapshots, duplicate
   [...timers.values()][0].fn();
   assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev', 'q_expire'], 'unconfirmed item must remain visible rather than silently disappearing');
   assert.equal(state.queuedTurns[1]._relayUnconfirmed, true);
+  assert.equal(relayOpt.hasPending('s_relay'), true);
   assert.deepEqual(uncertainCalls, [{ sid: 's_relay', ids: ['q_expire'] }]);
   assert.equal(timers.size, 0);
-  // Later acknowledgment clears the unconfirmed item cleanly
+  // Manual correlated resync clears the unconfirmed item even when the host queue is empty
+  await relayOpt.requestCorrelatedResync('s_relay');
+  const manualResyncMatch = /resyncRequestId=([^&]+)/.exec(requests[requests.length - 1].route);
+  assert.ok(manualResyncMatch);
+  // A stale same-epoch correlated resync (older queueVersion 99 < 100) must be rejected and cannot roll back
+  assert.equal(serverQueue.accept({
+    sessionId: 's_relay',
+    queuedTurns: [{ id: 'q_stale_drained', prompt: 'Already drained' }],
+    queueVersion: 99,
+    queueEpoch: '1798107000000_new',
+    resync: true,
+    resyncRequestId: manualResyncMatch[1],
+    relayOnly: true,
+  }, 's_relay'), false);
+  // Re-issue manual resync and receive current-version empty snapshot -> clears unconfirmed item cleanly
+  await relayOpt.requestCorrelatedResync('s_relay');
+  const manualResyncMatch2 = /resyncRequestId=([^&]+)/.exec(requests[requests.length - 1].route);
   assert.equal(serverQueue.accept({
     sessionId: 's_relay',
     queuedTurns: [{ id: 'q_prev', clientItemId: 'cid-prev', prompt: 'Earlier' }],
-    queueVersion: 101,
+    queueVersion: 100,
     queueEpoch: '1798107000000_new',
-    acknowledgedClientItemId: 'cid-expire',
+    resync: true,
+    resyncRequestId: manualResyncMatch2[1],
     relayOnly: true,
   }, 's_relay'), true);
   assert.deepEqual(state.queuedTurns.map((q) => q.id), ['q_prev']);
+  assert.equal(relayOpt.hasPending('s_relay'), false);
 
   // 3c. Unsolicited lower epoch is rejected without retiring current epoch, AND triggers a correlated handshake
   // so a genuine host restart after clock rollback can still establish its epoch authoritatively
