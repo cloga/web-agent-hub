@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createCopilotRunner } from '../src/runner.mjs';
+import { createFleetLifecycleTracker, createTaskCompleteSettleGuard } from '../src/fleet.mjs';
 import { createTurnClientPool } from '../src/turn-client-pool.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { createInteractiveWrap } from '../../shared/interactive-wrap.mjs';
@@ -1305,7 +1306,10 @@ test('Super Master explicit Steer reaches the active SDK immediately, and Abort 
     await Promise.resolve();
   };
   await assert.rejects(turn({ signal: controller.signal }), /取消|cancelled/i);
-  assert.deepEqual(state.immediate, [{ prompt: 'Redirect', mode: 'immediate' }]);
+  assert.equal(state.immediate.length, 1);
+  assert.equal(state.immediate[0].prompt, 'Redirect');
+  assert.equal(state.immediate[0].mode, 'immediate');
+  assert.match(String(state.immediate[0].clientTurnId || ''), /^hub-steer-/);
   assert.equal(state.aborts, 1);
   assert.equal(state.rounds, 1);
   state.beforeStop = async () => {
@@ -1371,4 +1375,653 @@ test('resumed Super Master autopilot approves built-in task_complete/report_inte
   assert.equal(reminders.length, 1);
   assert.match(advisoryAfterReportIntent?.additionalContext || '', /150 seconds/);
 });
+
+test('createTaskCompleteSettleGuard settles after terminal task_complete/autopilot_stopped and cancels on continuation or blocked state', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const tick = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  // 1. session.autopilot_stopped(reason=task_complete) shortens wait to 1500ms.
+  let settledCount = 0;
+  const g1 = createTaskCompleteSettleGuard({ graceMs: 12_000, onSettle: () => { settledCount += 1; } });
+  t.after(() => g1.dispose());
+  g1.observe({ type: 'session.task_complete', data: { summary: 'done' } });
+  g1.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'steered-id' } });
+  await tick(1_499);
+  assert.equal(g1.isSettled(), false);
+  await tick(1);
+  assert.equal(g1.isSettled(), true);
+  assert.equal(settledCount, 1);
+
+  // 2. session.task_complete alone does NOT settle without assistant.turn_end; steer/non-terminal/blocked cancel settle.
+  let eligible = true;
+  const g2 = createTaskCompleteSettleGuard({ graceMs: 1_000, canSettle: () => eligible });
+  t.after(() => g2.dispose());
+  g2.observe({ type: 'session.task_complete', data: { summary: 'without-turn-end' } });
+  await tick(5_000);
+  assert.equal(g2.isSettled(), false, 'session.task_complete alone must not settle without assistant.turn_end');
+
+  g2.observe({ type: 'assistant.turn_end', data: {} });
+  await tick(500);
+  g2.observe({ type: 'user.message', data: { content: 'steered follow-up' } });
+  await tick(2_000);
+  assert.equal(g2.isSettled(), false);
+
+  g2.observe({ type: 'session.task_complete', data: { summary: 'second', outcome: 'continue' } });
+  g2.observe({ type: 'assistant.turn_end', data: {} });
+  await tick(2_000);
+  assert.equal(g2.isSettled(), false);
+
+  eligible = false;
+  g2.observe({ type: 'session.task_complete', data: { summary: 'third' } });
+  g2.observe({ type: 'assistant.turn_end', data: {} });
+  await tick(2_000);
+  assert.equal(g2.isSettled(), false);
+  eligible = true;
+  g2.observe({ type: 'assistant.turn_end', data: {} });
+  await tick(1_000);
+  assert.equal(g2.isSettled(), true);
+});
+
+test('steered autopilot turn settles cleanly after task_complete when sendAndWait hangs on drifted requestId, disconnects orphan session, and cancels on steer', async (t) => {
+  let turnIndex = 0;
+  const toolLabels = [];
+  const warnings = [];
+  const { root, clients, runner } = makeSdkFixture(t, {
+    runnerOptions: {
+      taskCompleteSettleGraceMs: 40,
+      logger: { warn: (...args) => warnings.push(args.join(' ')), info() {} },
+    },
+    onSend({ emit }) {
+      turnIndex += 1;
+      if (turnIndex === 1) {
+        // Simulate steered autopilot turn: task_complete + session.autopilot_stopped fire,
+        // but SDK sendAndWait never resolves because requestId drifted after steer.
+        emit({ type: 'tool.execution_start', data: { toolCallId: 'tc-1', toolName: 'task_complete' } });
+        emit({ type: 'tool.execution_complete', data: { toolCallId: 'tc-1', toolName: 'task_complete', success: true } });
+        emit({ type: 'assistant.message', data: { messageId: 'm-1', content: 'Final answer after steer' } });
+        emit({ type: 'session.task_complete', data: { summary: 'Final answer after steer' } });
+        emit({ type: 'assistant.turn_end', data: {} });
+        emit({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'steered-msg-id' } });
+        return new Promise(() => {});
+      }
+      if (turnIndex === 2) {
+        // Simulate a steer arriving during the grace window: must cancel early settle and finish with the steered reply.
+        return new Promise((resolve) => {
+          emit({ type: 'assistant.message', data: { messageId: 'm-2a', content: 'Part 1' } });
+          emit({ type: 'session.task_complete', data: { summary: 'Part 1' } });
+          emit({ type: 'assistant.turn_end', data: {} });
+          setTimeout(() => {
+            emit({ type: 'user.message', data: { content: 'wait, also do X' } });
+            emit({ type: 'assistant.turn_start', data: {} });
+            setTimeout(() => {
+              emit({ type: 'assistant.message', data: { messageId: 'm-2b', content: 'Part 2 done' } });
+              emit({ type: 'session.idle', data: {} });
+              resolve();
+            }, 60);
+          }, 15);
+        });
+      }
+      emit({ type: 'assistant.message', data: { messageId: 'm-3', content: 'normal' } });
+      emit({ type: 'session.idle', data: {} });
+    },
+  });
+
+  const base = {
+    sessionId: 'hub-steered-autopilot',
+    executionMode: 'autopilot',
+    workspaceDir: root,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    prompt: 'start task',
+    onDelta() {},
+    onTool(label) { toolLabels.push(label); },
+  };
+
+  const r1 = await runner.runTurn(base);
+  assert.equal(r1.text, 'Final answer after steer');
+  assert.ok(toolLabels.includes('task_complete 完成，正在收尾…'));
+  assert.ok(warnings.some((line) => /task_complete grace window/.test(line)));
+  assert.ok(clients[0].disconnected.includes('sdk-1-1'), 'orphan session must disconnect instead of staying warm');
+  assert.equal(runner.getPoolStats().warmSessions, 0);
+
+  // Turn 2 resumes the same persisted SDK session on the reused pooled client and does not settle prematurely on steer.
+  const r2 = await runner.runTurn({ ...base, prompt: 'next turn' });
+  assert.equal(r2.telemetry.clientReused, true);
+  assert.equal(r2.telemetry.sessionReused, false);
+  assert.equal(clients[0].resumes.length, 1);
+  assert.match(r2.text, /Part 2 done/);
+});
+
+test('task_complete settle guard respects fleet needsDrain, cancels synchronously on runner.steer before delayed RPC, and cancels on non-streaming messages and approval/question callbacks', async (t) => {
+  // 1. Unit: non-streaming assistant.message & session.background_tasks_changed (even followed by autopilot_stopped) block settle.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const g = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => g.dispose());
+  g.observe({ type: 'session.task_complete', data: { summary: 'draft' } });
+  g.observe({ type: 'assistant.turn_end', data: {} });
+  t.mock.timers.tick(50);
+  g.observe({ type: 'assistant.message', data: { messageId: 'm-nonstream', content: 'still working' } });
+  t.mock.timers.tick(200);
+  assert.equal(g.isSettled(), false);
+  g.observe({ type: 'session.background_tasks_changed', data: {} });
+  g.observe({ type: 'session.task_complete', data: { summary: 'draft2' } });
+  g.observe({ type: 'assistant.turn_end', data: {} });
+  g.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  t.mock.timers.tick(2_000);
+  assert.equal(g.isSettled(), false, 'autopilot_stopped must not clear active background_tasks_changed');
+  // Zero-active background_tasks_changed after autopilot_stopped retains wake-pending drain until authoritative session.idle.
+  const fl = createFleetLifecycleTracker();
+  fl.observe({ type: 'session.background_tasks_changed', data: {} });
+  fl.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  fl.observe({ type: 'session.background_tasks_changed', data: { activeCount: 0 } });
+  assert.equal(fl.needsDrain(), true, 'zero-active background_tasks_changed must retain wake-pending drain until authoritative idle or wake-up');
+  g.observe({ type: 'session.background_tasks_changed', data: { activeCount: 0 } });
+  t.mock.timers.tick(500);
+  assert.equal(g.isSettled(), false, 'zero-active background_tasks_changed alone must not settle before authoritative idle or wake-up');
+  fl.observe({ type: 'session.idle', data: {} });
+  g.observe({ type: 'session.idle', data: {} });
+  assert.equal(fl.needsDrain(), false, 'authoritative session.idle after zero-active background_tasks_changed clears drain');
+  t.mock.timers.tick(100);
+  assert.equal(g.isSettled(), true, 'authoritative session.idle after zero-active background_tasks_changed settles cleanly');
+
+  // Overlapping steers: steer 1 user.message + assistant.turn_start must NOT consume steer 2's delivery token.
+  const gOverlap = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gOverlap.dispose());
+  const ov1 = gOverlap.beginSteer({ prompt: 'steer-1' });
+  const ov2 = gOverlap.beginSteer({ prompt: 'steer-2' });
+  gOverlap.markSteerDispatched(ov1, 'msg-ov-1');
+  gOverlap.observe({ type: 'user.message', data: { messageId: 'msg-ov-1', content: 'steer-1' } });
+  gOverlap.observe({ type: 'assistant.turn_start', data: {} });
+  gOverlap.observe({ type: 'session.task_complete', data: { summary: 'steer-1 done' } });
+  gOverlap.observe({ type: 'assistant.turn_end', data: {} });
+  gOverlap.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  t.mock.timers.tick(2_000);
+  assert.equal(gOverlap.isSettled(), false, 'steer 1 completion must not settle while steer 2 is still awaiting delivery');
+  gOverlap.markSteerDispatched(ov2, 'msg-ov-2');
+  gOverlap.observe({ type: 'user.message', data: { messageId: 'msg-ov-2', content: 'steer-2' } });
+  gOverlap.observe({ type: 'assistant.turn_start', data: {} });
+  gOverlap.observe({ type: 'session.task_complete', data: { summary: 'steer-2 done' } });
+  gOverlap.observe({ type: 'assistant.turn_end', data: {} });
+  t.mock.timers.tick(100);
+  assert.equal(gOverlap.isSettled(), true, 'after steer 2 is delivered and completes, guard settles cleanly');
+  // Ordering: steer user.message + completion arrive BEFORE steer RPC resolves -> must settle once RPC resolves.
+  const gFastSteer = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gFastSteer.dispose());
+  const fastTok = gFastSteer.beginSteer({ prompt: 'fast-steer' });
+  gFastSteer.observe({ type: 'user.message', data: { messageId: 'msg-fast-1', content: 'fast-steer' } });
+  gFastSteer.observe({ type: 'assistant.turn_start', data: {} });
+  gFastSteer.observe({ type: 'session.task_complete', data: { summary: 'done before rpc returns' } });
+  gFastSteer.observe({ type: 'assistant.turn_end', data: {} });
+  t.mock.timers.tick(500);
+  assert.equal(gFastSteer.isSettled(), false, 'must wait for in-flight steer RPC to finish');
+  gFastSteer.markSteerDispatched(fastTok, 'msg-fast-1');
+  t.mock.timers.tick(100);
+  assert.equal(gFastSteer.isSettled(), true, 'must re-arm and settle once steer RPC finishes');
+
+  // Ordering: zero-active background_tasks_changed arrives after autopilot_stopped, then final subagent completes -> both trackers reconcile.
+  const flSub = createFleetLifecycleTracker();
+  const gSub = createTaskCompleteSettleGuard({ graceMs: 100, canSettle: () => !flSub.needsDrain() });
+  t.after(() => gSub.dispose());
+  for (const ev of [
+    { type: 'subagent.started', data: { toolCallId: 'sub-1' } },
+    { type: 'session.background_tasks_changed', data: {} },
+    { type: 'session.task_complete', data: { summary: 'waiting subagent' } },
+    { type: 'assistant.turn_end', data: {} },
+    { type: 'session.autopilot_stopped', data: { reason: 'task_complete' } },
+    { type: 'session.background_tasks_changed', data: { activeCount: 0 } },
+  ]) {
+    flSub.observe(ev);
+    gSub.observe(ev);
+  }
+  assert.equal(flSub.needsDrain(), true, 'subagent still pending');
+  t.mock.timers.tick(500);
+  assert.equal(gSub.isSettled(), false);
+  const subDone = { type: 'subagent.completed', data: { toolCallId: 'sub-1' } };
+  flSub.observe(subDone);
+  gSub.observe(subDone);
+  assert.equal(flSub.needsDrain(), true, 'final subagent completion must keep needsDrain() active until authoritative idle or root wake-up');
+  t.mock.timers.tick(500);
+  assert.equal(gSub.isSettled(), false, 'must not settle before authoritative idle or wake-up wave');
+  const authIdle = { type: 'session.idle', data: {} };
+  flSub.observe(authIdle);
+  gSub.observe(authIdle);
+  assert.equal(flSub.needsDrain(), false, 'authoritative session.idle clears needsDrain()');
+  t.mock.timers.tick(100);
+  assert.equal(gSub.isSettled(), true, 'authoritative session.idle unblocks and settles guard');
+  // Overlapping steers: steer 1 fails after its user.message arrived -> must NOT consume steer 2's delivery token.
+  const gOverlapFail = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gOverlapFail.dispose());
+  const st1 = gOverlapFail.beginSteer({ prompt: 'steer-1-delivered-then-rpc-failed' });
+  const st2 = gOverlapFail.beginSteer({ prompt: 'steer-2' });
+  gOverlapFail.observe({ type: 'user.message', data: { content: 'steer-1-delivered-then-rpc-failed' } });
+  gOverlapFail.abortSteer(st1);
+  gOverlapFail.observe({ type: 'session.task_complete', data: { summary: 'stale' } });
+  gOverlapFail.observe({ type: 'assistant.turn_end', data: {} });
+  gOverlapFail.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  t.mock.timers.tick(2_000);
+  assert.equal(gOverlapFail.isSettled(), false, 'failed steer 1 must not consume steer 2 delivery tracking');
+  gOverlapFail.markSteerDispatched(st2);
+  gOverlapFail.observe({ type: 'user.message', data: { content: 'steer-2' } });
+  gOverlapFail.observe({ type: 'assistant.turn_start', data: {} });
+  gOverlapFail.observe({ type: 'session.task_complete', data: { summary: 'steer-2 done' } });
+  gOverlapFail.observe({ type: 'assistant.turn_end', data: {} });
+  t.mock.timers.tick(100);
+  assert.equal(gOverlapFail.isSettled(), true);
+
+  // P1-1: internal autopilot continuation / sourced injection & out-of-order user.message must correlate precisely.
+  const gCorr = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gCorr.dispose());
+  const c1 = gCorr.beginSteer({ prompt: 'first steer' });
+  const c2 = gCorr.beginSteer({ prompt: 'second steer' });
+  gCorr.markSteerDispatched(c1, 'mid-1');
+  gCorr.markSteerDispatched(c2, 'mid-2');
+  // Internal autopilot continuation and hidden source message must NOT mark either steer delivered.
+  gCorr.observe({ type: 'user.message', data: { isAutopilotContinuation: true, content: 'first steer' } });
+  gCorr.observe({ type: 'user.message', data: { source: 'skill-pdf', content: 'second steer' } });
+  gCorr.observe({ type: 'user.message', data: { content: 'unrelated internal prompt' } });
+  // Out-of-order delivery: mid-2 arrives before mid-1 -> mid-1 must stay undelivered.
+  gCorr.observe({ type: 'user.message', data: { messageId: 'mid-2', content: 'second steer' } });
+  gCorr.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  t.mock.timers.tick(2_000);
+  assert.equal(gCorr.isSettled(), false, 'out-of-order mid-2 delivery and internal messages must not clear mid-1');
+  gCorr.observe({ type: 'user.message', data: { messageId: 'mid-1', content: 'first steer' } });
+  gCorr.observe({ type: 'assistant.turn_start', data: {} });
+  gCorr.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'mid-1' } });
+  t.mock.timers.tick(100);
+  assert.equal(gCorr.isSettled(), true, 'once mid-1 is delivered and completes, guard settles');
+
+  // P1-2: failed steer after autopilot_stopped restores stashed terminal evidence unless real activity occurred.
+  const gAbortRestore = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gAbortRestore.dispose());
+  gAbortRestore.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  const badSteer = gAbortRestore.beginSteer({ prompt: 'rejected steer' });
+  t.mock.timers.tick(500);
+  assert.equal(gAbortRestore.isSettled(), false);
+  gAbortRestore.abortSteer(badSteer);
+  t.mock.timers.tick(100);
+  assert.equal(gAbortRestore.isSettled(), true, 'aborted steer must restore stashed terminal evidence');
+
+  const gAbortActive = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gAbortActive.dispose());
+  gAbortActive.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  const badSteer2 = gAbortActive.beginSteer({ prompt: 'rejected during new turn' });
+  gAbortActive.observe({ type: 'assistant.turn_start', data: {} });
+  gAbortActive.abortSteer(badSteer2);
+  t.mock.timers.tick(500);
+  assert.equal(gAbortActive.isSettled(), false, 'aborted steer must NOT restore stashed terminal after new activity');
+
+  // P1-3: fleet waitIfBackgroundActive must NOT finish on final subagent completion before a delayed wake-up wave.
+  const flWake = createFleetLifecycleTracker();
+  flWake.observe({ type: 'subagent.started', data: { toolCallId: 'sub-w1' } });
+  flWake.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  let wakeDrainDone = false;
+  const wakeDrainPromise = flWake.waitIfBackgroundActive().then(() => { wakeDrainDone = true; });
+  flWake.observe({ type: 'subagent.completed', data: { toolCallId: 'sub-w1' } });
+  await Promise.resolve();
+  assert.equal(wakeDrainDone, false, 'final subagent completion must retain drain until authoritative idle');
+  // Delayed wake-up wave starts a new root turn and subagent.
+  flWake.observe({ type: 'assistant.turn_start', data: {} });
+  flWake.observe({ type: 'subagent.started', data: { toolCallId: 'sub-w2' } });
+  assert.equal(flWake.needsDrain(), true);
+  flWake.observe({ type: 'subagent.completed', data: { toolCallId: 'sub-w2' } });
+  flWake.observe({ type: 'session.idle', data: {} });
+  await wakeDrainPromise;
+  assert.equal(wakeDrainDone, true, 'authoritative session.idle completes fleet drain');
+
+  // P1-4: mode-less session.idle after autopilot_stopped must NOT clear active backgroundTaskActive without zero-active evidence.
+  const flBg = createFleetLifecycleTracker();
+  const gBg = createTaskCompleteSettleGuard({ graceMs: 100, canSettle: () => !flBg.needsDrain() });
+  t.after(() => gBg.dispose());
+  for (const ev of [
+    { type: 'session.background_tasks_changed', data: { activeCount: 1 } },
+    { type: 'session.task_complete', data: { summary: 'still has bg' } },
+    { type: 'assistant.turn_end', data: {} },
+    { type: 'session.autopilot_stopped', data: { reason: 'task_complete' } },
+  ]) {
+    flBg.observe(ev);
+    gBg.observe(ev);
+  }
+  assert.equal(flBg.needsDrain(), true, 'autopilot_stopped must not clear active background tasks in fleet tracker');
+  const modeLessIdle = { type: 'session.idle', data: {} };
+  flBg.observe(modeLessIdle);
+  gBg.observe(modeLessIdle);
+  t.mock.timers.tick(2_000);
+  assert.equal(gBg.isSettled(), false, 'mode-less session.idle must not clear backgroundTaskActive');
+  const zeroBg = { type: 'session.background_tasks_changed', data: { activeCount: 0 } };
+  flBg.observe(zeroBg);
+  gBg.observe(zeroBg);
+  t.mock.timers.tick(500);
+  assert.equal(gBg.isSettled(), false, 'zero-active background_tasks_changed must retain wake-pending drain until authoritative idle or wake-up');
+  const postZeroIdle = { type: 'session.idle', data: {} };
+  flBg.observe(postZeroIdle);
+  gBg.observe(postZeroIdle);
+  t.mock.timers.tick(100);
+  assert.equal(gBg.isSettled(), true, 'authoritative session.idle after zero-active background_tasks_changed unblocks and settles');
+
+  // SDK 1.0.34 empty background_tasks_changed payload: authoritative checkBackgroundTasksActive reconciles zero-active
+  // while retaining wake-pending drain until delayed root wake-up or authoritative session.idle.
+  let sdkTasks = [{ id: 'sh-1', type: 'shell', status: 'running', attachmentMode: 'attached' }];
+  let lastBgCheck = Promise.resolve();
+  const flSdkBg = createFleetLifecycleTracker();
+  const gSdkBg = createTaskCompleteSettleGuard({
+    graceMs: 100,
+    canSettle: () => !flSdkBg.needsDrain(),
+    checkBackgroundTasksActive: () => {
+      lastBgCheck = Promise.resolve(
+        sdkTasks.some((x) => (x.status === 'running' || x.status === 'idle') && x.attachmentMode !== 'detached'),
+      );
+      return lastBgCheck;
+    },
+    onBackgroundTasksReconciled: (active) => flSdkBg.reconcileBackgroundTasks(active),
+  });
+  t.after(() => gSdkBg.dispose());
+  for (const ev of [
+    { type: 'session.background_tasks_changed', data: {} },
+    { type: 'session.task_complete', data: { summary: 'waiting shell' } },
+    { type: 'assistant.turn_end', data: {} },
+    { type: 'session.autopilot_stopped', data: { reason: 'task_complete' } },
+  ]) {
+    flSdkBg.observe(ev);
+    gSdkBg.observe(ev);
+  }
+  await lastBgCheck;
+  await Promise.resolve();
+  await Promise.resolve();
+  t.mock.timers.tick(500);
+  assert.equal(gSdkBg.isSettled(), false, 'running attached shell must block settlement');
+  sdkTasks = [{ id: 'sh-1', type: 'shell', status: 'completed', attachmentMode: 'attached' }];
+  const emptyBgDone = { type: 'session.background_tasks_changed', data: {} };
+  flSdkBg.observe(emptyBgDone);
+  gSdkBg.observe(emptyBgDone);
+  await lastBgCheck;
+  await Promise.resolve();
+  await Promise.resolve();
+  t.mock.timers.tick(500);
+  assert.equal(flSdkBg.needsDrain(), true, 'zero-active tasks.list must keep wake-pending drain before delayed root wake-up');
+  assert.equal(gSdkBg.isSettled(), false, 'must not settle before delayed background wake-up turn starts');
+  // Delayed root continuation wakes up to report background task result, then finishes cleanly.
+  for (const ev of [
+    { type: 'assistant.turn_start', data: {} },
+    { type: 'assistant.message', data: { content: 'background shell finished' } },
+    { type: 'session.task_complete', data: { summary: 'reported shell result' } },
+    { type: 'assistant.turn_end', data: {} },
+    { type: 'session.autopilot_stopped', data: { reason: 'task_complete' } },
+  ]) {
+    flSdkBg.observe(ev);
+    gSdkBg.observe(ev);
+  }
+  assert.equal(flSdkBg.needsDrain(), false, 'root wake-up turn completion clears drain');
+  t.mock.timers.tick(100);
+  assert.equal(gSdkBg.isSettled(), true, 'settles cleanly after delayed background wake-up turn completes');
+
+  // Out-of-order duplicate identical prompts correlated strictly by unique clientTurnId.
+  const gDup = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gDup.dispose());
+  const dup1 = gDup.beginSteer({ prompt: 'same prompt', clientTurnId: 'ct-1' });
+  const dup2 = gDup.beginSteer({ prompt: 'same prompt', clientTurnId: 'ct-2' });
+  gDup.markSteerDispatched(dup1, 'm-d1');
+  gDup.markSteerDispatched(dup2, 'm-d2');
+  gDup.observe({ type: 'user.message', data: { clientTurnId: 'ct-2', messageId: 'm-d2', content: 'same prompt' } });
+  gDup.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  t.mock.timers.tick(500);
+  assert.equal(gDup.isSettled(), false, 'duplicate-prompt ct-2 delivery must not clear ct-1');
+  gDup.observe({ type: 'user.message', data: { clientTurnId: 'ct-1', messageId: 'm-d1', content: 'same prompt' } });
+  gDup.observe({ type: 'assistant.turn_start', data: {} });
+  gDup.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'm-d1' } });
+  t.mock.timers.tick(100);
+  assert.equal(gDup.isSettled(), true, 'once ct-1 is delivered and completes, guard settles');
+
+  // Stale terminal event from prior request arriving AFTER steer user.message delivery but BEFORE steer assistant.turn_start must NOT settle.
+  const gStaleAfterSteer = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gStaleAfterSteer.dispose());
+  gStaleAfterSteer.observe({ type: 'user.message', data: { messageId: 'msg-prev', content: 'initial' } });
+  gStaleAfterSteer.observe({ type: 'assistant.turn_start', data: {} });
+  const stLate = gStaleAfterSteer.beginSteer({ prompt: 'follow-up steer', clientTurnId: 'ct-late' });
+  gStaleAfterSteer.markSteerDispatched(stLate, 'msg-steer-new');
+  gStaleAfterSteer.observe({ type: 'user.message', data: { clientTurnId: 'ct-late', messageId: 'msg-steer-new', content: 'follow-up steer' } });
+  // Stale autopilot_stopped from prior request (both with old requestId and without requestId) + stale task_complete/idle.
+  gStaleAfterSteer.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'msg-prev' } });
+  gStaleAfterSteer.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  gStaleAfterSteer.observe({ type: 'session.task_complete', data: { summary: 'stale prior turn' } });
+  gStaleAfterSteer.observe({ type: 'assistant.turn_end', data: {} });
+  gStaleAfterSteer.observe({ type: 'session.idle', data: {} });
+  t.mock.timers.tick(1_000);
+  assert.equal(gStaleAfterSteer.isSettled(), false, 'stale terminal events after steer delivery before post-steer turn_start must not settle');
+  // Delayed post-steer turn starts; a late stale autopilot_stopped with old requestId still must be ignored.
+  gStaleAfterSteer.observe({ type: 'assistant.turn_start', data: {} });
+  gStaleAfterSteer.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'msg-prev' } });
+  t.mock.timers.tick(500);
+  assert.equal(gStaleAfterSteer.isSettled(), false, 'mismatched prior requestId autopilot_stopped must remain ignored after turn_start');
+  gStaleAfterSteer.observe({ type: 'session.task_complete', data: { summary: 'steer completed' } });
+  gStaleAfterSteer.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'msg-steer-new' } });
+  t.mock.timers.tick(100);
+  assert.equal(gStaleAfterSteer.isSettled(), true, 'matching post-steer completion settles cleanly');
+
+  // Overlapping early-delivered steers: steer A's assistant.turn_start must NOT mark steer B started.
+  const gOverlapEarly = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gOverlapEarly.dispose());
+  const ea = gOverlapEarly.beginSteer({ prompt: 'early-A' });
+  const eb = gOverlapEarly.beginSteer({ prompt: 'early-B' });
+  gOverlapEarly.observe({ type: 'user.message', data: { messageId: 'msg-ea', content: 'early-A' } });
+  gOverlapEarly.observe({ type: 'assistant.turn_start', data: {} });
+  gOverlapEarly.observe({ type: 'user.message', data: { messageId: 'msg-eb', content: 'early-B' } });
+  gOverlapEarly.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  gOverlapEarly.markSteerDispatched(ea, 'msg-ea');
+  gOverlapEarly.markSteerDispatched(eb, 'msg-eb');
+  t.mock.timers.tick(500);
+  assert.equal(gOverlapEarly.isSettled(), false, 'steer A turn_start must not allow stale terminal to settle steer B');
+  gOverlapEarly.observe({ type: 'assistant.turn_start', data: {} });
+  gOverlapEarly.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'msg-eb' } });
+  t.mock.timers.tick(100);
+  assert.equal(gOverlapEarly.isSettled(), true, 'once steer B starts and completes, guard settles');
+
+  // Reversed RPC responses (both clientTurnId and early messageId): late RPC for older steer A must NOT overwrite activeRequestId of newer steer B.
+  for (const mode of ['clientTurnId', 'earlyMessageId']) {
+    const gRev = createTaskCompleteSettleGuard({ graceMs: 100 });
+    t.after(() => gRev.dispose());
+    const sa = gRev.beginSteer(mode === 'clientTurnId' ? { prompt: 'rev-A', clientTurnId: 'ct-rev-a' } : { prompt: 'rev-A' });
+    const sb = gRev.beginSteer(mode === 'clientTurnId' ? { prompt: 'rev-B', clientTurnId: 'ct-rev-b' } : { prompt: 'rev-B' });
+    gRev.observe({ type: 'user.message', data: mode === 'clientTurnId' ? { clientTurnId: 'ct-rev-a', content: 'rev-A' } : { messageId: 'msg-rev-a', content: 'rev-A' } });
+    gRev.observe({ type: 'assistant.turn_start', data: {} });
+    gRev.observe({ type: 'user.message', data: mode === 'clientTurnId' ? { clientTurnId: 'ct-rev-b', messageId: 'msg-rev-b', content: 'rev-B' } : { messageId: 'msg-rev-b', content: 'rev-B' } });
+    // Newer steer B RPC resolves first, older steer A RPC resolves second (reversed order).
+    gRev.markSteerDispatched(sb, 'msg-rev-b');
+    gRev.markSteerDispatched(sa, 'msg-rev-a');
+    // Stale autopilot_stopped for older steer A must NOT match activeRequestId (which must remain msg-rev-b).
+    gRev.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'msg-rev-a' } });
+    t.mock.timers.tick(500);
+    assert.equal(gRev.isSettled(), false, `${mode}: late RPC for older steer A must not overwrite activeRequestId`);
+    gRev.observe({ type: 'assistant.turn_start', data: {} });
+    gRev.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'msg-rev-b' } });
+    t.mock.timers.tick(100);
+    assert.equal(gRev.isSettled(), true, `${mode}: newer steer B completion settles cleanly`);
+  }
+
+  // RPC returns messageId BEFORE user.message delivery, and user.message omits messageId -> must retain matched.messageId as activeRequestId.
+  const gRpcBeforeDel = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gRpcBeforeDel.dispose());
+  gRpcBeforeDel.observe({ type: 'user.message', data: { messageId: 'msg-old', content: 'initial' } });
+  gRpcBeforeDel.observe({ type: 'assistant.turn_start', data: {} });
+  const rbd = gRpcBeforeDel.beginSteer({ prompt: 'rpc-first', clientTurnId: 'ct-rbd' });
+  gRpcBeforeDel.markSteerDispatched(rbd, 'msg-rbd-new');
+  // Delivered via clientTurnId without messageId on the event.
+  gRpcBeforeDel.observe({ type: 'user.message', data: { clientTurnId: 'ct-rbd', content: 'rpc-first' } });
+  gRpcBeforeDel.observe({ type: 'assistant.turn_start', data: {} });
+  // Stale autopilot_stopped for msg-old must still be rejected using matched.messageId ('msg-rbd-new').
+  gRpcBeforeDel.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'msg-old' } });
+  t.mock.timers.tick(500);
+  assert.equal(gRpcBeforeDel.isSettled(), false, 'must retain matched.messageId when user.message omits messageId');
+  gRpcBeforeDel.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete', requestId: 'msg-rbd-new' } });
+  t.mock.timers.tick(100);
+  assert.equal(gRpcBeforeDel.isSettled(), true, 'matching msg-rbd-new autopilot_stopped settles cleanly');
+
+  // Slow async background tasks.list() resolving inactive AFTER wake-up turn and session.idle must still re-arm and settle.
+  let resolveLateBgCheck = null;
+  const flLateBg = createFleetLifecycleTracker();
+  const gLateBg = createTaskCompleteSettleGuard({
+    graceMs: 100,
+    canSettle: () => !flLateBg.needsDrain(),
+    checkBackgroundTasksActive: () => new Promise((r) => { resolveLateBgCheck = r; }),
+    onBackgroundTasksReconciled: (active, opts) => flLateBg.reconcileBackgroundTasks(active, opts),
+  });
+  t.after(() => gLateBg.dispose());
+  for (const ev of [
+    { type: 'session.background_tasks_changed', data: {} },
+    { type: 'assistant.turn_start', data: {} },
+    { type: 'session.task_complete', data: { summary: 'wake-up completed before tasks.list resolved' } },
+    { type: 'assistant.turn_end', data: {} },
+    { type: 'session.autopilot_stopped', data: { reason: 'task_complete' } },
+    { type: 'session.idle', data: {} },
+  ]) {
+    flLateBg.observe(ev);
+    gLateBg.observe(ev);
+  }
+  t.mock.timers.tick(500);
+  assert.equal(gLateBg.isSettled(), false, 'still awaiting in-flight tasks.list()');
+  resolveLateBgCheck(false);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(flLateBg.needsDrain(), false, 'late inactive reconciliation with observed wake/idle clears drain');
+  t.mock.timers.tick(100);
+  assert.equal(gLateBg.isSettled(), true, 'late inactive tasks.list() after wake-up and idle must re-arm and settle');
+
+  // Rejected steer replays terminal events that arrived while the steer was undelivered.
+  const gReplay = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => gReplay.dispose());
+  const failTok = gReplay.beginSteer({ prompt: 'will fail', clientTurnId: 'ct-fail' });
+  gReplay.observe({ type: 'session.task_complete', data: { summary: 'finished during failed steer' } });
+  gReplay.observe({ type: 'assistant.turn_end', data: {} });
+  gReplay.observe({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+  t.mock.timers.tick(500);
+  assert.equal(gReplay.isSettled(), false, 'must not settle while steer is in flight');
+  gReplay.abortSteer(failTok);
+  t.mock.timers.tick(100);
+  assert.equal(gReplay.isSettled(), true, 'aborted steer must replay deferred terminal events and settle');
+
+  // Ordering: terminal evidence arrives while a tool is still active -> final tool.execution_complete re-arms settlement.
+  let toolBusy = true;
+  const gTool = createTaskCompleteSettleGuard({ graceMs: 100, canSettle: () => !toolBusy });
+  t.after(() => gTool.dispose());
+  gTool.observe({ type: 'session.task_complete', data: { summary: 'waiting tool' } });
+  gTool.observe({ type: 'assistant.turn_end', data: {} });
+  t.mock.timers.tick(500);
+  assert.equal(gTool.isSettled(), false);
+  toolBusy = false;
+  gTool.observe({ type: 'tool.execution_complete', data: { toolName: 'powershell', success: true } });
+  t.mock.timers.tick(100);
+  assert.equal(gTool.isSettled(), true, 'final tool completion must re-arm pending settlement');
+  t.mock.timers.reset();
+
+  // 2. Integration: background_tasks_changed + autopilot_stopped, delayed runner.steer() RPC with stale terminal event during RPC, and approval/question callbacks all prevent premature settle.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-settle-p1-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let turnIndex = 0;
+  let steerReady = null;
+  class EdgeCaseClient {
+    async start() {}
+    async stop() {}
+    async forceStop() {}
+    async ping() { return { ok: true }; }
+    _make(sessionId, options) {
+      let emit = null;
+      let steerResolve = null;
+      return {
+        sessionId,
+        on(fn) { emit = fn; return () => { if (emit === fn) emit = null; }; },
+        async disconnect() {},
+        async abort() {},
+        async send(input) {
+          // Stale terminal event from previous work arrives during delayed RPC -> must NOT re-arm!
+          setTimeout(() => {
+            emit?.({ type: 'session.task_complete', data: { summary: 'stale previous work' } });
+            emit?.({ type: 'assistant.turn_end', data: {} });
+            emit?.({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+          }, 10);
+          await new Promise((r) => setTimeout(r, 90));
+          emit?.({ type: 'user.message', data: { content: input.prompt, clientTurnId: input.clientTurnId } });
+          emit?.({ type: 'assistant.message', data: { messageId: 'm-steered', content: 'steered reply' } });
+          emit?.({ type: 'session.idle', data: {} });
+          steerResolve?.();
+        },
+        async sendAndWait() {
+          turnIndex += 1;
+          if (turnIndex === 1) {
+            // Fleet background_tasks_changed followed by autopilot_stopped with pendingCount()=0 must NOT settle early.
+            emit?.({ type: 'session.background_tasks_changed', data: {} });
+            emit?.({ type: 'assistant.message', data: { messageId: 'm-bg1', content: 'waiting bg' } });
+            emit?.({ type: 'session.task_complete', data: { summary: 'waiting bg' } });
+            emit?.({ type: 'assistant.turn_end', data: {} });
+            emit?.({ type: 'session.autopilot_stopped', data: { reason: 'task_complete' } });
+            await new Promise((r) => setTimeout(r, 90));
+            emit?.({ type: 'assistant.message', data: { messageId: 'm-bg2', content: 'bg finished' } });
+            emit?.({ type: 'session.idle', data: {} });
+            return;
+          }
+          if (turnIndex === 2) {
+            // runner.steer() called during grace window with delayed send() RPC (>40ms) and stale terminal event in-flight.
+            await new Promise((resolve) => {
+              steerResolve = resolve;
+              emit?.({ type: 'assistant.message', data: { messageId: 'm-st1', content: 'before steer' } });
+              emit?.({ type: 'session.task_complete', data: { summary: 'before steer' } });
+              emit?.({ type: 'assistant.turn_end', data: {} });
+              steerReady?.();
+            });
+            return;
+          }
+          // Turn 3: interactive approval & question callbacks fire during grace window and complete quickly -> must cancel old timer!
+          emit?.({ type: 'assistant.message', data: { messageId: 'm-cb1', content: 'before cb' } });
+          emit?.({ type: 'session.task_complete', data: { summary: 'before cb' } });
+          emit?.({ type: 'assistant.turn_end', data: {} });
+          await new Promise((r) => setTimeout(r, 15));
+          await options.onPermissionRequest({ kind: 'shell', toolName: 'powershell' });
+          await options.onUserInputRequest({ question: 'Continue?' });
+          await new Promise((r) => setTimeout(r, 60));
+          emit?.({ type: 'assistant.message', data: { messageId: 'm-cb2', content: 'after cb' } });
+          emit?.({ type: 'session.idle', data: {} });
+        },
+      };
+    }
+    async createSession(opts) { return this._make('sdk-p1-1', opts); }
+    async resumeSession(id, opts) { return this._make(id, opts); }
+  }
+
+  const runner = createCopilotRunner({
+    copilotBin: 'copilot',
+    engine: 'sdk',
+    disableBuiltinMcps: true,
+    sessionMapPath: path.join(root, 'map.json'),
+    sdkLoader: async () => ({ CopilotClient: EdgeCaseClient }),
+    idleTimeoutMs: 0,
+    taskCompleteSettleGraceMs: 40,
+    logger: { warn() {}, info() {} },
+  });
+  t.after(() => runner.stop());
+
+  const base = {
+    sessionId: 'hub-p1-edge',
+    executionMode: 'hitl',
+    workspaceDir: root,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    prompt: 'go',
+    onDelta() {},
+    onApproval: async () => 'allowed-once',
+    onQuestion: async () => ({ answer: 'yes' }),
+  };
+
+  const r1 = await runner.runTurn(base);
+  assert.match(r1.text, /bg finished/, 'needsDrain() must prevent premature settle before background wake-up');
+
+  const readyP = new Promise((r) => { steerReady = r; });
+  const r2Promise = runner.runTurn({ ...base, prompt: 't2' });
+  await readyP;
+  assert.equal(await runner.steer('hub-p1-edge', { prompt: 'delayed steer' }), true);
+  const r2 = await r2Promise;
+  assert.match(r2.text, /steered reply/, 'runner.steer() must synchronously cancel settle guard before delayed RPC');
+
+  const r3 = await runner.runTurn({ ...base, prompt: 't3' });
+  assert.match(r3.text, /after cb/, 'approval/question callbacks during grace must cancel armed settle timer');
+});
+
 
