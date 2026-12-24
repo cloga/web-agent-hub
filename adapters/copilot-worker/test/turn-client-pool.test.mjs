@@ -1484,4 +1484,122 @@ test('steered autopilot turn settles cleanly after task_complete when sendAndWai
   assert.match(r2.text, /Part 2 done/);
 });
 
+test('task_complete settle guard respects fleet needsDrain, cancels synchronously on runner.steer before delayed RPC, and cancels on non-streaming messages and approval/question callbacks', async (t) => {
+  // 1. Unit: non-streaming assistant.message & session.background_tasks_changed cancel armed timer.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const g = createTaskCompleteSettleGuard({ graceMs: 100 });
+  t.after(() => g.dispose());
+  g.observe({ type: 'session.task_complete', data: { summary: 'draft' } });
+  t.mock.timers.tick(50);
+  g.observe({ type: 'assistant.message', data: { messageId: 'm-nonstream', content: 'still working' } });
+  t.mock.timers.tick(200);
+  assert.equal(g.isSettled(), false);
+  g.observe({ type: 'session.task_complete', data: { summary: 'draft2' } });
+  t.mock.timers.tick(50);
+  g.observe({ type: 'session.background_tasks_changed', data: {} });
+  t.mock.timers.tick(200);
+  assert.equal(g.isSettled(), false);
+  t.mock.timers.reset();
+
+  // 2. Integration: background_tasks_changed (needsDrain=true, pendingCount=0), delayed runner.steer() RPC, and approval/question callbacks all prevent premature settle.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-settle-p1-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let turnIndex = 0;
+  let steerReady = null;
+  class EdgeCaseClient {
+    async start() {}
+    async stop() {}
+    async forceStop() {}
+    async ping() { return { ok: true }; }
+    _make(sessionId, options) {
+      let emit = null;
+      let steerResolve = null;
+      return {
+        sessionId,
+        on(fn) { emit = fn; return () => { if (emit === fn) emit = null; }; },
+        async disconnect() {},
+        async abort() {},
+        async send(input) {
+          // Delay RPC delivery past the 40ms grace window!
+          await new Promise((r) => setTimeout(r, 80));
+          emit?.({ type: 'user.message', data: { content: input.prompt } });
+          emit?.({ type: 'assistant.message', data: { messageId: 'm-steered', content: 'steered reply' } });
+          emit?.({ type: 'session.idle', data: {} });
+          steerResolve?.();
+        },
+        async sendAndWait() {
+          turnIndex += 1;
+          if (turnIndex === 1) {
+            // Fleet background_tasks_changed keeps needsDrain()=true with pendingCount()=0.
+            emit?.({ type: 'session.background_tasks_changed', data: {} });
+            emit?.({ type: 'assistant.message', data: { messageId: 'm-bg1', content: 'waiting bg' } });
+            emit?.({ type: 'session.task_complete', data: { summary: 'waiting bg' } });
+            await new Promise((r) => setTimeout(r, 90));
+            emit?.({ type: 'assistant.message', data: { messageId: 'm-bg2', content: 'bg finished' } });
+            emit?.({ type: 'session.idle', data: {} });
+            return;
+          }
+          if (turnIndex === 2) {
+            // runner.steer() called during grace window with delayed send() RPC (>40ms).
+            await new Promise((resolve) => {
+              steerResolve = resolve;
+              emit?.({ type: 'assistant.message', data: { messageId: 'm-st1', content: 'before steer' } });
+              emit?.({ type: 'session.task_complete', data: { summary: 'before steer' } });
+              steerReady?.();
+            });
+            return;
+          }
+          // Turn 3: interactive approval & question callbacks fire during grace window and complete quickly -> must cancel old timer!
+          emit?.({ type: 'assistant.message', data: { messageId: 'm-cb1', content: 'before cb' } });
+          emit?.({ type: 'session.task_complete', data: { summary: 'before cb' } });
+          await new Promise((r) => setTimeout(r, 15));
+          await options.onPermissionRequest({ kind: 'shell', toolName: 'powershell' });
+          await options.onUserInputRequest({ question: 'Continue?' });
+          await new Promise((r) => setTimeout(r, 60));
+          emit?.({ type: 'assistant.message', data: { messageId: 'm-cb2', content: 'after cb' } });
+          emit?.({ type: 'session.idle', data: {} });
+        },
+      };
+    }
+    async createSession(opts) { return this._make('sdk-p1-1', opts); }
+    async resumeSession(id, opts) { return this._make(id, opts); }
+  }
+
+  const runner = createCopilotRunner({
+    copilotBin: 'copilot',
+    engine: 'sdk',
+    disableBuiltinMcps: true,
+    sessionMapPath: path.join(root, 'map.json'),
+    sdkLoader: async () => ({ CopilotClient: EdgeCaseClient }),
+    idleTimeoutMs: 0,
+    taskCompleteSettleGraceMs: 40,
+    logger: { warn() {}, info() {} },
+  });
+  t.after(() => runner.stop());
+
+  const base = {
+    sessionId: 'hub-p1-edge',
+    executionMode: 'hitl',
+    workspaceDir: root,
+    member: { memberId: 'owner', workspaceKey: 'owner', role: 'owner' },
+    prompt: 'go',
+    onDelta() {},
+    onApproval: async () => 'allowed-once',
+    onQuestion: async () => ({ answer: 'yes' }),
+  };
+
+  const r1 = await runner.runTurn(base);
+  assert.match(r1.text, /bg finished/, 'needsDrain() must prevent premature settle before background wake-up');
+
+  const readyP = new Promise((r) => { steerReady = r; });
+  const r2Promise = runner.runTurn({ ...base, prompt: 't2' });
+  await readyP;
+  assert.equal(await runner.steer('hub-p1-edge', { prompt: 'delayed steer' }), true);
+  const r2 = await r2Promise;
+  assert.match(r2.text, /steered reply/, 'runner.steer() must synchronously cancel settle guard before delayed RPC');
+
+  const r3 = await runner.runTurn({ ...base, prompt: 't3' });
+  assert.match(r3.text, /after cb/, 'approval/question callbacks during grace must cancel armed settle timer');
+});
+
 

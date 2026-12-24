@@ -1350,7 +1350,7 @@ export function createCopilotRunner({
     }
   };
   const activeSdkSessions = new Map(); // runner/queue key -> live CopilotSession (native steer & live MCP RPC)
-  const activeSuperMasterAutopilot = new Set();
+  const activeSuperMasterAutopilot = new Set(); const activeSettleGuards = new WeakMap();
   let skillBudgetInfo = null;
   const mcpController = createMcpController({
     sdkLoader,
@@ -2362,7 +2362,7 @@ export function createCopilotRunner({
           return spec.execute(args);
         }])),
         onUserInputRequest: hasUserInputHandler ? async (request) => {
-          awaitingQuestionCount += 1;
+          awaitingQuestionCount += 1; if (session) activeSettleGuards.get(session)?.cancel();
           ctx.onToolInvocation?.();
           activity.touch();
           try {
@@ -2522,7 +2522,7 @@ export function createCopilotRunner({
             return { kind: 'approve-once' };
           }
           const summary = extractToolDetail(toolName, req, toolName);
-          awaitingApprovalCount += 1;
+          awaitingApprovalCount += 1; if (session) activeSettleGuards.get(session)?.cancel();
           const approvalStartedAt = Date.now();
           try {
             const outcome = ctx.onApproval ? await ctx.onApproval({ toolName, summary }) : 'rejected';
@@ -3110,7 +3110,7 @@ export function createCopilotRunner({
         graceMs: isAsk ? 0 : taskCompleteSettleGraceMs,
         canSettle: () => enteredSendAndWait && !aborted && !ctx.signal?.aborted
           && state.errors.length === 0 && !activity.isToolInFlight() && (state.activeTools?.size || 0) === 0
-          && fleetLifecycle.pendingCount() === 0 && awaitingApprovalCount === 0
+          && !fleetLifecycle.needsDrain() && awaitingApprovalCount === 0
           && awaitingQuestionCount === 0 && pendingCompactions.size === 0,
         onSettle: () => { settledViaTaskCompleteGrace = true; logger.warn('[copilot-worker] Settling Copilot SDK turn after task_complete grace window (sendAndWait did not resolve; steered autopilot requestId drift).'); },
       });
@@ -3233,7 +3233,7 @@ export function createCopilotRunner({
       try {
         if (ctx.signal?.aborted) throw resolveAbortError(ctx.signal, { preferReason: isAsk });
         if (ctx.signal) ctx.signal.addEventListener('abort', onAbort, { once: true });
-        if (!isAsk) for (const key of activeSessionKeys) activeSdkSessions.set(key, session);
+        if (!isAsk) { for (const key of activeSessionKeys) activeSdkSessions.set(key, session); activeSettleGuards.set(session, taskCompleteSettle); }
         const sdkAttachments = (ctx.attachments || [])
           .filter((a) => a && a.localPath)
           .map((a) => ({ type: 'file', path: a.localPath, displayName: a.filename || '' }));
@@ -3327,7 +3327,7 @@ export function createCopilotRunner({
             if (error.name !== 'TimeoutError') throw error;
           });
         }
-        activeSuperMasterAutopilot.delete(session);
+        activeSuperMasterAutopilot.delete(session); activeSettleGuards.delete(session);
         for (const key of activeSessionKeys) {
           if (activeSdkSessions.get(key) === session) activeSdkSessions.delete(key);
         }
@@ -3456,7 +3456,7 @@ export function createCopilotRunner({
       const liveSession = activeSdkSessions.get(sessionId);
       if (!liveSession || typeof liveSession.send !== 'function'
         || (requireSuperMasterAutopilot && !activeSuperMasterAutopilot.has(liveSession))) return false;
-      await liveSession.send({ prompt: String(prompt || ''), mode: 'immediate' });
+      activeSettleGuards.get(liveSession)?.cancel(); await liveSession.send({ prompt: String(prompt || ''), mode: 'immediate' });
       return true;
     },
     async listMcpServers(opts) {
