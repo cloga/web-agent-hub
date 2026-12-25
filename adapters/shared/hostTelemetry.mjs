@@ -89,9 +89,26 @@ export async function countOrphanWorktrees({
   workspaces = [], roots = [], git, signal = AbortSignal.timeout(PROBE_TIMEOUT_MS), gitEnv = {},
 }) {
   const repos = new Set();
+  let inspectedDirectory = false;
+  const openWorkspace = async (dir) => {
+    try {
+      return await opendir(dir);
+    } catch (error) {
+      if (isMissing(error)) return null; // Stale workspace paths and uncreated optional roots are normal.
+      throw error;
+    }
+  };
   for (const dir of workspaces) {
     signal.throwIfAborted();
-    if (await hasGitMarker(dir)) repos.add(dir);
+    if (await hasGitMarker(dir)) {
+      repos.add(dir);
+    } else {
+      const handle = await openWorkspace(dir);
+      if (handle) {
+        await handle.close();
+        inspectedDirectory = true;
+      }
+    }
   }
   const pendingDirs = roots.map((dir) => ({ dir, depth: 0 }));
   let entriesLeft = 160;
@@ -100,13 +117,9 @@ export async function countOrphanWorktrees({
     const { dir, depth } = pendingDirs.shift();
     if (await hasGitMarker(dir)) { repos.add(dir); continue; }
     if (depth >= 3 || entriesLeft <= 0) continue;
-    let handle;
-    try {
-      handle = await opendir(dir);
-    } catch (error) {
-      if (isMissing(error)) continue;
-      throw error;
-    }
+    const handle = await openWorkspace(dir);
+    if (!handle) continue;
+    inspectedDirectory = true;
     for await (const entry of handle) {
       signal.throwIfAborted();
       if (entriesLeft-- <= 0) break;
@@ -131,6 +144,7 @@ export async function countOrphanWorktrees({
     }
   };
   const checkouts = [...repos];
+  if (!checkouts.length) return inspectedDirectory ? 0 : null;
   for (let i = 0; i < checkouts.length; i += 4) {
     const batch = checkouts.slice(i, i + 4);
     const results = await Promise.all(batch.map(listWorktrees));
