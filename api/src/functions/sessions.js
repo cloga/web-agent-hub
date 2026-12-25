@@ -1,6 +1,7 @@
 'use strict';
 
 const { persistExecutionReceipt } = require('../lib/workOrderAppendLifecycle');
+const { handleDirectSessionRollover, normalizeJournalBytes } = require('../lib/directPhase');
 const { isHostOnline } = require('../lib/hostCapacity');
 const { observeCopilotTurn, readTurnAuthRequired } = require('../lib/hostCopilotAuth');
 const { classifyTrustedDeliveryState } = require('../lib/criticAcceptance');
@@ -653,6 +654,10 @@ async function handleAppendMessage(request, {
       : await require('../lib/sessionQueue').bindDirectAssistantSteers(store, session, entry, steeredTurnIds), { insertOnly: entry.status === 'interrupted' && Boolean(entry.messageId) });
   }
   if (!orphanRecovery) await observeCopilotTurn(store, hostAuth.hostId, message);
+  const reportedJournalBytes = normalizeJournalBytes(body.journalBytes);
+  if (reportedJournalBytes !== null && reportedJournalBytes !== session.journalBytes) {
+    await store.updateSession(sessionId, { journalBytes: reportedJournalBytes }).catch(() => {});
+  }
   void require('../lib/turnTelemetryLedger').recordCloudTurnTelemetry(store, { body, entry, message, session, hostId: hostAuth.hostId, durationMs, failurePhase });
   await flushRunaway(message);
   if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
@@ -1941,6 +1946,13 @@ app.http('sessionStop', {
   handler: handleStopSession,
 });
 
+app.http('sessionRollover', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'sessions/{sessionId}/rollover',
+  handler: handleDirectSessionRollover,
+});
+
 app.http('sessionDelete', {
   methods: ['DELETE'],
   authLevel: 'anonymous',
@@ -2012,6 +2024,7 @@ module.exports = {
   handleCreateSession,
   handleUpdateSession,
   handleStopSession,
+  handleDirectSessionRollover,
   handleDeleteSession,
   handleCreateShare,
   handleListMessages,

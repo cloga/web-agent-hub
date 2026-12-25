@@ -43,6 +43,16 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
     store, session, member, hostMap, nodeMap, body, prompt, attachments, pageContext,
     executionMode, deliveryMode, memberPayload, options, messageIdentity, dispatchPreparedTurn,
   }) {
+    if (!session.isSuperMaster && !isProjectCoordinator(session) && (session.archivedAt || session.rolloverTargetId)) {
+      return {
+        status: 409,
+        jsonBody: {
+          error: '该单聊阶段已归档，请在新阶段继续对话。',
+          code: 'DIRECT_PHASE_ARCHIVED',
+          nextSessionId: session.nextSessionId || session.rolloverTargetId || '',
+        },
+      };
+    }
     const sessionId = session.sessionId;
     const isProjectLeadTurn = isInteractiveProjectLead(session);
     const usesRunnerLedger = session.isSuperMaster || isProjectLeadTurn;

@@ -1417,6 +1417,8 @@ export function startRuntime(ctx, opts = {}) {
       return null;
     },
     readSessionHistory: (dshSessionId) => readDshSessionHistory(ctx, dshSessionId),
+    // Intentional upstream gap: DSH sessionPersistence only exposes an event reader, not journal file size.
+    getSessionJournalBytes: null,
     onSessionBound: (dshSessionId, hubSessionId) => {
       if (dshSessionId && hubSessionId) {
         dshToHubSession.set(String(dshSessionId), String(hubSessionId));

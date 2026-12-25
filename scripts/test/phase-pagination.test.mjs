@@ -149,9 +149,23 @@ test('skips empty intermediate phases and guards against cycles, archived views,
     activeSessionId: 'p2', activeSession: p2Empty, sessions: [p1, p2Empty, p3], isProjectLead, isArchivedChatPhase,
   }).canLoad, false);
 
-  // Ordinary direct chat does NOT cross-paginate
+  // Active direct chat WITH previousSessionId DOES support cross-phase pagination
+  assert.deepEqual(
+    PhasePagination.getEarlierPagePlan({ hasMore: false, nextBeforeCursor: null }, {
+      activeSessionId: 'd1', activeSession: { sessionId: 'd1', kind: 'direct', previousSessionId: 'd0' }, sessions: [], isProjectLead, isArchivedChatPhase,
+    }),
+    { canLoad: true, isCrossPhase: true, targetSessionId: 'd0', beforeCursor: null, label: '加载上一阶段消息' },
+  );
+
+  // Ordinary direct chat WITHOUT previousSessionId does NOT cross-paginate
   assert.equal(PhasePagination.getEarlierPagePlan({ hasMore: false, nextBeforeCursor: null }, {
-    activeSessionId: 'd1', activeSession: { sessionId: 'd1', kind: 'direct', previousSessionId: 'd0' }, sessions: [], isProjectLead, isArchivedChatPhase,
+    activeSessionId: 'd1', activeSession: { sessionId: 'd1', kind: 'direct' }, sessions: [], isProjectLead, isArchivedChatPhase,
+  }).canLoad, false);
+
+  // Archived direct chat does NOT cross-paginate
+  assert.equal(PhasePagination.getEarlierPagePlan({ hasMore: false, nextBeforeCursor: null }, {
+    activeSessionId: 'd1', activeSession: { sessionId: 'd1', kind: 'direct', previousSessionId: 'd0', archivedAt: '2026-12-25T00:00:00Z' }, sessions: [], isProjectLead,
+    isArchivedChatPhase: (s) => Boolean(s && s.kind !== 'room' && (s.archivedAt || s.rolloverTargetId)),
   }).canLoad, false);
 
   // Project Lead enforces projectPhaseInView scope check
@@ -214,4 +228,22 @@ test('web/app.js scopes renderKey by _phaseSessionId and guards all earlier-phas
   assert.match(appSrc, /row\.dataset\.renderKey \|\|= `\$\{m\?\._phaseSessionId \|\| state\.activeSessionId\}:\$\{identity\}`/);
   assert.match(appSrc, /const isEarlierPhase = pageResult\.phaseOrder < 0;/);
 });
+
+test('100MB journal warning threshold, formatting, and dismissal rules', () => {
+  assert.equal(PhasePagination.JOURNAL_WARNING_BYTES, 100 * 1024 * 1024);
+  assert.equal(PhasePagination.formatJournalSizeMb(220 * 1024 * 1024), '220');
+  assert.equal(PhasePagination.formatJournalSizeMb(100 * 1024 * 1024), '100');
+
+  const below = { sessionId: 's1', journalBytes: 99 * 1024 * 1024 };
+  const above = { sessionId: 's2', journalBytes: 120 * 1024 * 1024 };
+  assert.equal(PhasePagination.shouldShowJournalWarning(below), false);
+  assert.equal(PhasePagination.shouldShowJournalWarning(above), true);
+  assert.equal(PhasePagination.shouldShowJournalWarning(above, { isRoom: true }), false);
+  assert.equal(PhasePagination.shouldShowJournalWarning(above, { isArchived: true }), false);
+  assert.equal(PhasePagination.shouldShowJournalWarning(above, { isReadonly: true }), false);
+
+  const dismissed = new Map([['s2', true]]);
+  assert.equal(PhasePagination.shouldShowJournalWarning(above, { dismissedBySession: dismissed }), false);
+});
+
 
