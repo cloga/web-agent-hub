@@ -314,19 +314,16 @@ test('sidebar identifies execution children by their canonical work-order bindin
   assert.equal(matches({ isSuperMaster: true, ...binding }), false);
 });
 
-test('favorites section binds unified sidebar drag-and-drop reorder when 2+ items exist and commits move edits', async () => {
+test('favorites section sorts items by most recently updated first using live session timestamps with stable tie-breaking', () => {
   const favoritesSrc = fs.readFileSync(new URL('../../web/favorites.js', import.meta.url), 'utf8');
-  const makeEl = (tag) => {
-    const el = {
-      tag, className: '', dataset: {}, children: [], attrs: {}, textContent: '', title: '',
-      appendChild(c) { this.children.push(c); return c; },
-      append(...cs) { this.children.push(...cs); },
-      setAttribute(k, v) { this.attrs[k] = String(v); },
-      addEventListener() {},
-      classList: { add() {}, toggle() {} },
-    };
-    return el;
-  };
+  const makeEl = (tag) => ({
+    tag, className: '', dataset: {}, children: [], attrs: {}, textContent: '', title: '',
+    appendChild(c) { this.children.push(c); return c; },
+    append(...cs) { this.children.push(...cs); },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    addEventListener() {},
+    classList: { add() {}, toggle() {} },
+  });
   const win = {};
   const context = vm.createContext({
     window: win,
@@ -336,15 +333,17 @@ test('favorites section binds unified sidebar drag-and-drop reorder when 2+ item
   });
   vm.runInContext(favoritesSrc, context, { filename: 'web/favorites.js' });
   const bindings = [];
-  const apiCalls = [];
+  const state = {
+    member: { memberId: 'owner' },
+    sessions: [
+      { sessionId: 's-live-newer', updatedAt: '2026-12-25T15:10:00Z' },
+    ],
+  };
   const ctrl = win.HubFavorites.createFavoritesController({
-    state: { member: { memberId: 'owner' } },
+    state,
     els: {},
     embedMode: false,
-    api: async (url, opts) => {
-      apiCalls.push({ url, body: JSON.parse(opts.body) });
-      return { favorites: { memberId: 'owner', revision: 2, items: [] } };
-    },
+    api: async () => ({ favorites: { memberId: 'owner', revision: 2, items: [] } }),
     nav: (k) => k,
     renderSessions: () => {},
     refreshSessionsStatus: async () => {},
@@ -353,7 +352,7 @@ test('favorites section binds unified sidebar drag-and-drop reorder when 2+ item
     createSidebarLeadingIcon: () => makeEl('span'),
     createActionSvg: () => makeEl('svg'),
     resolveUnifiedSessionStatus: () => ({ state: 'idle', label: 'idle' }),
-    formatRelativeTime: () => '1m',
+    formatRelativeTime: (ts) => ts || '',
     createDragHandleIcon: (label) => ({ ...makeEl('span'), label }),
     bindSidebarReorder: (cfg) => bindings.push(cfg),
   });
@@ -361,30 +360,19 @@ test('favorites section binds unified sidebar drag-and-drop reorder when 2+ item
     memberId: 'owner',
     revision: 1,
     items: [
-      { key: 'fav-1', sessionId: 's1', hostId: 'h1', title: 'First', online: true },
-      { key: 'fav-2', sessionId: 's2', hostId: 'h1', title: 'Second', online: true },
+      { key: 'fav-old', sessionId: 's-old', hostId: 'h1', title: 'Old', updatedAt: '2026-12-24T10:00:00Z', online: true },
+      { key: 'fav-none-1', sessionId: 's-none-1', hostId: 'h1', title: 'NoTimeA', online: true },
+      { key: 'fav-live', sessionId: 's-live-newer', hostId: 'h1', title: 'LiveNewer', updatedAt: '2026-12-24T12:00:00Z', online: true },
+      { key: 'fav-mid', sessionId: 's-mid', hostId: 'h1', title: 'Mid', updatedAt: '2026-12-25T14:00:00Z', online: true },
+      { key: 'fav-none-2', sessionId: 's-none-2', hostId: 'h1', title: 'NoTimeB', online: true },
     ],
   };
-  ctrl.renderSection(null);
-  assert.equal(bindings.length, 2);
-  assert.equal(bindings[0].kind, 'favorite');
-  assert.equal(bindings[0].scope, '__favorites__');
-  assert.equal(bindings[0].handleEl.label, 'dragFavorite');
-  await bindings[0].onCommit('fav-1', 'fav-2', 'after');
-  assert.equal(apiCalls.length, 1);
-  assert.equal(apiCalls[0].url, '/api/session-favorites');
-  assert.deepEqual(apiCalls[0].body, {
-    action: 'move', key: 'fav-1', anchor: 'fav-2', position: 'after', memberId: 'owner', revision: 1,
-  });
-
-  bindings.length = 0;
-  ctrl.currentFavorites().snapshot = {
-    memberId: 'owner',
-    revision: 2,
-    items: [{ key: 'fav-1', sessionId: 's1', hostId: 'h1', title: 'Only', online: true }],
-  };
-  ctrl.renderSection(null);
-  assert.equal(bindings.length, 0);
+  const section = ctrl.renderSection(null);
+  const renderedTitles = section.children
+    .filter((el) => el.className === 'favorite-item')
+    .map((group) => group.children[0].children[0].children[1].children[0].children[0].textContent);
+  assert.deepEqual(renderedTitles, ['LiveNewer', 'Mid', 'Old', 'NoTimeA', 'NoTimeB']);
+  assert.equal(bindings.length, 0, 'auto-sorted favorites should not bind manual drag-and-drop handles');
 });
 
 test('host status shows only connectivity and the active turn count', () => {
