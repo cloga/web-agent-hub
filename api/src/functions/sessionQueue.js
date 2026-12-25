@@ -986,7 +986,7 @@ async function recoverHostQueues(store, hostId, {
   const legacyPerSessionSweep = Boolean(forceStaleSweep && typeof store.listAllQueueOutboxes !== 'function');
   const sessions = await store.listSessionsForMember('', true);
   for (const session of sessions) {
-    if (session.kind !== 'room' && (session.archivedAt || session.rolloverTargetId)) continue;
+    if ((isOrdinarySuperMaster(session) || isProjectCoordinator(session) || require('../lib/directPhase').isDirectChatPhaseSession(session)) && (session.archivedAt || session.rolloverTargetId)) continue;
     const assigned = session.hostId === hostId || (session.kind === 'room'
       && (session.participants || []).some((pid) => (session.participantConfigs?.[pid]?.hostId || pid) === hostId));
     if (!assigned) continue;

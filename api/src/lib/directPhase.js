@@ -40,8 +40,7 @@ function isDirectChatPhaseSession(session) {
 }
 
 function isArchivedDirectPhase(session) {
-  return Boolean(session && session.kind !== 'room' && !session.isSuperMaster && !isProjectCoordinator(session)
-    && (session.archivedAt || session.rolloverTargetId));
+  return isDirectChatPhaseSession(session) && Boolean(session.archivedAt || session.rolloverTargetId);
 }
 
 function archivedDirectPhaseResponse(session) {
