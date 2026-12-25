@@ -328,8 +328,8 @@
         const key = `fin:${game.gameId}`;
         if (!gr.ttsSpokenKeys.has(key)) {
           gr.ttsSpokenKeys.add(key);
-          const winLine = game.gameType === 'werewolf'
-            ? (game.winner === 'wolf' ? '游戏结束，狼人获胜！' : '游戏结束，好人获胜！')
+          const winLine = game.gameType === 'cabin_auction' ? (game.events?.findLast?.((e) => e.kind === 'winner')?.text || '山顶木屋对局结束！')
+            : game.gameType === 'werewolf' ? (game.winner === 'wolf' ? '游戏结束，狼人获胜！' : '游戏结束，好人获胜！')
             : (game.winner === 'undercover' ? '游戏结束，卧底获胜！' : '游戏结束，平民获胜！');
           gr.ttsQueue.push({
             key,

@@ -1103,7 +1103,7 @@ async function handleStepGame(request, { sendToGroupImpl = sendToGroup } = {}) {
 
   if (game.gameType === 'werewolf') return handleWerewolfStep(store, gameId, member, body, { sendToGroupImpl });
   if (game.gameType === 'sandbox_rpg') return handleSandboxStep(store, gameId, member, body, { sendToGroupImpl });
-  if (game.gameType === 'cabin_auction') return handleCabinAuctionStep({ store, gameId, member, body, timeoutMs: Math.max(MIN_AGENT_TURN_TIMEOUT_MS, Math.min(MAX_AGENT_TURN_TIMEOUT_MS, Number(body.timeoutMs) || DEFAULT_AGENT_TURN_TIMEOUT_MS)), loadAgents: loadAccessibleAgentsForMember, dispatchSeatTurn: dispatchSingleSeatTurn, syncSeatAssignment, syncSeatEffectiveModel, saveGameWithNotify: saveWerewolf, pruneFinished: pruneFinishedGamesForMember, gameResponse, sendToGroupImpl });
+  if (game.gameType === 'cabin_auction') return handleCabinAuctionStep({ store, gameId, member, body, timeoutMs: Math.max(MIN_AGENT_TURN_TIMEOUT_MS, Math.min(MAX_AGENT_TURN_TIMEOUT_MS, Number(body.timeoutMs) || DEFAULT_AGENT_TURN_TIMEOUT_MS)), loadAgents: loadAccessibleAgentsForMember, dispatchSeatTurn: dispatchSingleSeatTurn, syncSeatAssignment, syncSeatEffectiveModel, saveGameWithNotify: saveWerewolf, pruneFinished: pruneFinishedGamesForMember, gameResponse, sendToGroupImpl, withLock: werewolfWrite });
   const viewMode = String(body.viewMode || 'auto').trim().toLowerCase();
   const requestedTimeout = Number(body.timeoutMs);
   const timeoutMs = Number.isFinite(requestedTimeout)

@@ -180,6 +180,7 @@
         () => {
           if (gr.autoPlay) {
             ctx.pause();
+            ctx.render();
           } else {
             gr.autoPlay = true;
             ctx.render();

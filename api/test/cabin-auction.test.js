@@ -186,4 +186,19 @@ test('prompt builder, strict JSON parser, and full REST API play-through to surv
   assert.equal(typeof sandbox.window.render_game_to_text, 'function');
   const projected = projectGameView(await store.getGame(gameId), { viewMode: 'god' });
   assert.equal(projected.canToggleGodView, true);
+
+  // Overlapping /step while pendingTurn is live must return 409 TURN_PENDING.
+  const createRes2 = await handleCreateGame(makeReq({ gameType: 'cabin_auction', seatCount: 4, seed: 99 }));
+  const g2Id = createRes2.jsonBody.game.gameId;
+  const g2 = await store.getGame(g2Id);
+  g2.pendingTurn = {
+    claimId: 'claim-1',
+    phase: g2.phase,
+    revision: g2.revision,
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  await store.saveGame(g2);
+  const overlapRes = await handleStepGame(makeReq({ forceRuleBot: true }, { params: { gameId: g2Id } }));
+  assert.equal(overlapRes.status, 409);
+  assert.equal(overlapRes.jsonBody.code, 'TURN_PENDING');
 });
