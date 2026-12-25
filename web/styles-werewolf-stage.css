@@ -55,23 +55,23 @@
 }
 
 .game-avatar-wrap.is-stage-avatar {
-  width: 46px;
-  height: 46px;
+  width: 62px;
+  height: 74px;
 }
 
 .game-avatar-wrap.is-compact-avatar {
-  width: 34px;
-  height: 34px;
+  width: 44px;
+  height: 52px;
 }
 
 .game-avatar-wrap.is-spotlight {
-  width: 48px;
-  height: 48px;
+  width: 56px;
+  height: 66px;
 }
 
 .game-avatar-wrap.is-mini-avatar {
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 30px;
 }
 
 .game-persona-svg {
@@ -316,6 +316,71 @@
 .game-table-grid.is-compact .game-seat-card {
   padding: 8px 9px;
   gap: 4px;
+}
+
+/* Transparent cutout character sprites standing on game seats */
+.game-char-stage {
+  position: relative;
+  display: inline-flex;
+  align-items: flex-end;
+  justify-content: center;
+  flex-shrink: 0;
+  pointer-events: none;
+  user-select: none;
+}
+
+.game-char-stage.is-stage {
+  width: 72px;
+  height: 86px;
+  margin: 0 auto 2px;
+}
+
+.game-char-stage.is-avatar {
+  width: 100%;
+  height: 100%;
+}
+
+.game-char-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  filter: drop-shadow(0 4px 6px rgba(15, 23, 42, 0.28));
+  transition: transform 0.22s ease, filter 0.22s ease, opacity 0.22s ease;
+}
+
+.ww-seat {
+  align-items: center;
+  text-align: center;
+}
+
+.ww-seat.is-current .game-char-img,
+.game-seat-card.is-speaking .game-char-img,
+.game-seat-card.is-active .game-char-img {
+  animation: gameCharBounce 1.15s ease-in-out infinite;
+}
+
+.ww-seat.is-out .game-char-img,
+.game-seat-card.is-eliminated .game-char-img,
+.cabin-seat-card.is-dead .game-char-img {
+  filter: grayscale(0.85) drop-shadow(0 2px 3px rgba(15, 23, 42, 0.18));
+  opacity: 0.55;
+}
+
+.cabin-seat-card.is-invisible .game-char-img {
+  opacity: 0.42;
+}
+
+@keyframes gameCharBounce {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-4px) scale(1.03); }
+}
+
+@media (max-width: 430px) {
+  .game-char-stage.is-stage {
+    width: 60px;
+    height: 72px;
+  }
 }
 
 .game-seat-card {

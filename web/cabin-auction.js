@@ -236,6 +236,15 @@
         `cabin-seat-card ${seat.alive ? 'is-alive' : 'is-dead'} ${isWinner ? 'is-winner' : ''} ${seat.statusEffects?.invisible ? 'is-invisible' : ''}`,
       );
       const head = el('div', 'cabin-seat-head');
+      if (window.GameCharacters?.createSprite) {
+        card.appendChild(window.GameCharacters.createSprite({
+          gameType: 'cabin_auction',
+          personaKey: seat.personaName,
+          seatNumber: seat.seatNumber,
+          alt: seat.label || '',
+          size: 'stage',
+        }));
+      }
       head.appendChild(el('div', 'cabin-seat-name', isWinner ? `🏆 ${seat.label}` : seat.label));
       head.appendChild(el('span', 'cabin-seat-persona', seat.personaName || 'AI'));
       card.appendChild(head);

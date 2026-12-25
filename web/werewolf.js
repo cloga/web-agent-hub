@@ -351,6 +351,16 @@
       const current = seat.seatId === game.currentSpeakerSeatId
         || seat.seatId === game.nextActionableSeatId;
       const el = node('article', `ww-seat${seat.alive ? '' : ' is-out'}${seat.isMe ? ' is-me' : ''}${current ? ' is-current' : ''}`);
+      if (window.GameCharacters?.createSprite) {
+        el.appendChild(window.GameCharacters.createSprite({
+          gameType: 'werewolf',
+          role: seat.role,
+          personaKey: seat.isMe ? 'human' : '',
+          seatNumber: seat.seatNumber,
+          alt: `${seat.label || seat.seatNumber}号角色`,
+          size: 'stage',
+        }));
+      }
       el.appendChild(node('strong', 'ww-seat-title', `#${seat.seatNumber} ${seat.isMe ? '你' : seat.label || ''}`));
       el.appendChild(node('span', 'ww-seat-agent', ctx.seatName(seat)));
       if (seat.hostDisplayName) el.appendChild(node('span', 'ww-seat-host', seat.hostDisplayName));
