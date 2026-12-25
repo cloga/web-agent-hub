@@ -229,9 +229,9 @@ for (const [width, locale] of [[360, 'zh-CN'], [1280, 'en']]) {
 }
 
 const copy = {
-  'zh-CN': { heads: ['项目', '收藏', '群聊', '游戏房', '机器'], games: ['谁是卧底', '狼人杀', '角色扮演沙盒'],
+  'zh-CN': { heads: ['项目', '收藏', '群聊', '游戏房', '机器'], games: ['谁是卧底', '狼人杀', '角色扮演沙盒', '山顶木屋拍卖'],
     times: ['刚刚', '7分钟', '3小时', '1天'], count: '5局' },
-  en: { heads: ['Projects', 'Favorites', 'Group Chat', 'Game Room', 'Machines'], games: ["Who's the Spy", 'Werewolf', 'RPG Sandbox'],
+  en: { heads: ['Projects', 'Favorites', 'Group Chat', 'Game Room', 'Machines'], games: ["Who's the Spy", 'Werewolf', 'RPG Sandbox', 'Cabin Auction'],
     times: ['just now', '7m', '3h', '1d'], count: '5 live' },
 };
 const header = '.sidebar-section-header .sidebar-section-title-wrap';
@@ -1086,7 +1086,7 @@ async function checkLayout(page) {
   `five headings must share leading chevron/icon/title columns: ${JSON.stringify(heads)}`);
   const xs = await page.locator('.game-entity-name, .machine-group-name, .room-list .tree-session-title')
     .evaluateAll(nodes => nodes.map(n => ({ name: n.textContent, x: n.getBoundingClientRect().x })));
-  assert.ok(xs.length === 6 && spread(xs.map(n => n.x)) <= 2, `first-level text alignment: ${JSON.stringify(xs)}`);
+  assert.ok(xs.length === 7 && spread(xs.map(n => n.x)) <= 2, `first-level text alignment: ${JSON.stringify(xs)}`);
   const chevs = await page.locator('.game-entity-chev > svg, .machine-chevron')
     .evaluateAll(nodes => nodes.map(n => ({ cls: n.parentElement?.className || n.className, x: n.getBoundingClientRect().x, w: n.getBoundingClientRect().width })));
   assert.ok(chevs.length >= 3 && chevs.every(c => c.w === 14 && c.x < xs[0].x) && spread(chevs.map(c => c.x)) <= 2,
@@ -1111,7 +1111,7 @@ async function checkLayout(page) {
 }
 
 async function checkDisclosures(page, language) {
-  for (const [section, count] of [['machines', 2], ['rooms', 1], ['games', 3]]) {
+  for (const [section, count] of [['machines', 2], ['rooms', 1], ['games', 4]]) {
     const button = page.locator(`[data-sidebar-disclosure="${section}"]`);
     const badge = button.locator('.sidebar-section-count:visible');
     assert.equal(await badge.count(), 0, `expanded ${section} needs no summary count`);

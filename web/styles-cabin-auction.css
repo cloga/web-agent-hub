@@ -1,0 +1,425 @@
+/* Mountain Cabin Auction & Daily One-Bullet Survival stage styles */
+
+.cabin-lobby,
+.cabin-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 960px;
+  margin: 0 auto;
+  width: 100%;
+  min-width: 0;
+}
+
+.cabin-hero {
+  background: linear-gradient(145deg, #1f2430 0%, #2a211b 100%);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 14px;
+  padding: 18px;
+  color: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cabin-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgba(245, 158, 11, 0.2);
+  color: #fde68a;
+  margin-bottom: 6px;
+}
+
+.cabin-hero-title {
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: 700;
+  color: #fffbeb;
+}
+
+.cabin-hero-sub {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: #e2e8f0;
+}
+
+.cabin-setup-row,
+.cabin-start-row,
+.cabin-count-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.cabin-setup-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #fde68a;
+}
+
+.cabin-count-btn,
+.cabin-start-btn,
+.cabin-btn {
+  min-height: 40px;
+  padding: 0 14px;
+}
+
+.cabin-sm-btn {
+  min-height: 34px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+
+.cabin-hint {
+  font-size: 12.5px;
+  color: #cbd5e1;
+}
+
+.cabin-item-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+}
+
+.cabin-item-chip {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-soft, rgba(148, 163, 184, 0.08));
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cabin-item-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.cabin-item-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.cabin-recent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cabin-recent-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft, transparent);
+}
+
+.cabin-recent-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cabin-recent-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.cabin-recent-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.cabin-hud {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, #1b2230 0%, #2b211a 100%);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #f8fafc;
+}
+
+.cabin-hud-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cabin-hud-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: #fffbeb;
+}
+
+.cabin-hud-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cabin-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.12);
+  color: #f8fafc;
+}
+
+.cabin-pill-phase.is-auction {
+  background: #b45309;
+  color: #fffbeb;
+}
+
+.cabin-pill-phase.is-duel {
+  background: #991b1b;
+  color: #fef2f2;
+}
+
+.cabin-pill-phase.is-finished {
+  background: #047857;
+  color: #ecfdf5;
+}
+
+.cabin-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.cabin-auction-box {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: var(--bg-elevated, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cabin-auction-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.cabin-lots-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.cabin-lot-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cabin-lot-name {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.cabin-lot-desc {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.cabin-lot-price {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #d97706;
+  font-variant-numeric: tabular-nums;
+}
+
+.cabin-seats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.cabin-seat-card {
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cabin-seat-card.is-dead {
+  opacity: 0.62;
+  filter: grayscale(0.4);
+}
+
+.cabin-seat-card.is-winner {
+  border-color: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.28);
+}
+
+.cabin-seat-card.is-invisible {
+  border-style: dashed;
+}
+
+.cabin-seat-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.cabin-seat-name {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.cabin-seat-persona {
+  font-size: 11.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-soft, rgba(148, 163, 184, 0.14));
+  color: var(--text-muted);
+}
+
+.cabin-seat-model {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cabin-seat-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.cabin-stat-loaded {
+  color: #dc2626;
+}
+
+.cabin-stat-empty {
+  color: var(--text-muted);
+}
+
+.cabin-seat-bag {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-height: 22px;
+}
+
+.cabin-bag-item,
+.cabin-effect-tag {
+  font-size: 11.5px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.14);
+  color: var(--text);
+}
+
+.cabin-effect-tag {
+  background: rgba(59, 130, 246, 0.16);
+}
+
+.cabin-bag-empty {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.cabin-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.cabin-log-item {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cabin-log-item.is-duel_result,
+.cabin-log-item.is-winner {
+  border-color: rgba(245, 158, 11, 0.5);
+}
+
+.cabin-log-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.cabin-log-day {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.cabin-log-speaker {
+  color: var(--text);
+}
+
+.cabin-log-text {
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.cabin-log-thought {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  .cabin-seats-grid,
+  .cabin-lots-row,
+  .cabin-item-grid {
+    grid-template-columns: 1fr;
+  }
+}

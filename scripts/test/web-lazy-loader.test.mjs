@@ -18,6 +18,7 @@ test('web/index.html declares game-room scripts as lazy-loaded in dependency ord
     '/werewolf-stage.js',
     '/werewolf.js',
     '/sandbox-rpg.js',
+    '/cabin-auction.js',
     '/game-room.js',
   ]);
 });

@@ -11,6 +11,7 @@
         { gameType: 'undercover', name: '谁是卧底', available: true },
         { gameType: 'werewolf', name: '九人狼人杀', available: true },
         { gameType: 'sandbox_rpg', name: '角色扮演沙盒', available: true },
+        { gameType: 'cabin_auction', name: '山顶木屋拍卖', available: true },
       ],
       games: [],
       gamesLoaded: false,
@@ -327,8 +328,8 @@
         const key = `fin:${game.gameId}`;
         if (!gr.ttsSpokenKeys.has(key)) {
           gr.ttsSpokenKeys.add(key);
-          const winLine = game.gameType === 'werewolf'
-            ? (game.winner === 'wolf' ? '游戏结束，狼人获胜！' : '游戏结束，好人获胜！')
+          const winLine = game.gameType === 'cabin_auction' ? (game.events?.findLast?.((e) => e.kind === 'winner')?.text || '山顶木屋对局结束！')
+            : game.gameType === 'werewolf' ? (game.winner === 'wolf' ? '游戏结束，狼人获胜！' : '游戏结束，好人获胜！')
             : (game.winner === 'undercover' ? '游戏结束，卧底获胜！' : '游戏结束，平民获胜！');
           gr.ttsQueue.push({
             key,
@@ -608,7 +609,7 @@
 
     function formatGameTopTitle(game) {
       if (!game) return '谁是卧底';
-      const name = game.gameType === 'sandbox_rpg' ? '角色扮演沙盒' : game.gameType === 'werewolf' ? '九人狼人杀' : '谁是卧底';
+      const name = game.gameType === 'cabin_auction' ? '山顶木屋拍卖' : game.gameType === 'sandbox_rpg' ? '角色扮演沙盒' : game.gameType === 'werewolf' ? '九人狼人杀' : '谁是卧底';
       const raw = String(game.title || '').trim();
       if (raw) {
         if (game.gameType === 'werewolf' && raw.startsWith('狼人杀')) return `九人${raw}`;
@@ -751,11 +752,12 @@
         if (Array.isArray(data.catalog) && data.catalog.length > 0) {
           state.gameRoom.catalog = data.catalog;
         }
-        if (!state.gameRoom.catalog.some((item) => item.gameType === 'werewolf')) {
-          state.gameRoom.catalog.push({ gameType: 'werewolf', name: '九人狼人杀', available: true });
-        }
-        if (!state.gameRoom.catalog.some((item) => item.gameType === 'sandbox_rpg')) {
-          state.gameRoom.catalog.push({ gameType: 'sandbox_rpg', name: '角色扮演沙盒', available: true });
+        for (const fallback of [
+          { gameType: 'werewolf', name: '九人狼人杀', available: true },
+          { gameType: 'sandbox_rpg', name: '角色扮演沙盒', available: true },
+          { gameType: 'cabin_auction', name: '山顶木屋拍卖', available: true },
+        ]) {
+          if (!state.gameRoom.catalog.some((item) => item.gameType === fallback.gameType)) state.gameRoom.catalog.push(fallback);
         }
         state.gameRoom.gamesLoaded = true;
         syncGameCustomSeats();
@@ -904,13 +906,14 @@
       const gr = state.gameRoom;
       const isWerewolf = !rematchFromGameId && gr.activeGameType === 'werewolf';
       const isSandbox = !rematchFromGameId && gr.activeGameType === 'sandbox_rpg';
+      const isCabin = !rematchFromGameId && gr.activeGameType === 'cabin_auction';
       const onlineAgents = (gr.agents || []).filter((a) => a && a.online && a.hostId && a.hostId !== 'rule-bot');
       if (!rematchFromGameId && onlineAgents.length === 0) {
         gr.error = '暂无在线 Agent，无法开全 Agent 局，请先连接至少 1 台宿主机。';
         renderGameRoom();
         return;
       }
-      const useCustomWords = !isWerewolf && !isSandbox && !rematchFromGameId
+      const useCustomWords = !isWerewolf && !isSandbox && !isCabin && !rematchFromGameId
         && gr.setupPlayMode === 'spectate'
         && gr.setupWordMode === 'custom';
       let customCivWord = '';
@@ -937,11 +940,11 @@
       gr.error = '';
       renderGameRoom();
       try {
-        if (!isWerewolf && !isSandbox) syncGameCustomSeats();
-        const body = rematchFromGameId
-          ? { rematchFromGameId }
+        if (!isWerewolf && !isSandbox && !isCabin) syncGameCustomSeats();
+        const body = rematchFromGameId ? { rematchFromGameId }
+          : isCabin ? window.CabinAuction.creationBody(gr)
           : isSandbox ? window.SandboxRpg.creationBody(gr)
-            : isWerewolf ? window.WerewolfGame.creationBody(gr) : {
+          : isWerewolf ? window.WerewolfGame.creationBody(gr) : {
             gameType: 'undercover',
             playMode: gr.setupPlayMode,
             seatCount: gr.setupSeatCount,
@@ -1255,22 +1258,18 @@
         shell.appendChild(errBox);
       }
       if (state.gameRoom.view === 'match' && state.gameRoom.activeGame) {
-        if (state.gameRoom.activeGame.gameType === 'sandbox_rpg') {
-          window.SandboxRpg.renderMatch(shell, state.gameRoom.activeGame, werewolfGameContext());
-        } else if (state.gameRoom.activeGame.gameType === 'werewolf') {
-          window.WerewolfGame.renderMatch(shell, state.gameRoom.activeGame, werewolfGameContext());
-        } else {
-          renderGameMatchInto(shell, state.gameRoom.activeGame);
-        }
+        const gt = state.gameRoom.activeGame.gameType;
+        if (gt === 'cabin_auction') window.CabinAuction.renderMatch(shell, state.gameRoom.activeGame, werewolfGameContext());
+        else if (gt === 'sandbox_rpg') window.SandboxRpg.renderMatch(shell, state.gameRoom.activeGame, werewolfGameContext());
+        else if (gt === 'werewolf') window.WerewolfGame.renderMatch(shell, state.gameRoom.activeGame, werewolfGameContext());
+        else renderGameMatchInto(shell, state.gameRoom.activeGame);
       } else {
         window.SandboxRpg.renderSwitcher(shell, werewolfGameContext());
-        if (state.gameRoom.activeGameType === 'sandbox_rpg') {
-          window.SandboxRpg.renderLobby(shell, werewolfGameContext());
-        } else if (state.gameRoom.activeGameType === 'werewolf') {
-          window.WerewolfGame.renderLobby(shell, werewolfGameContext());
-        } else {
-          renderGameLobbyInto(shell);
-        }
+        const gt = state.gameRoom.activeGameType;
+        if (gt === 'cabin_auction') window.CabinAuction.renderLobby(shell, werewolfGameContext());
+        else if (gt === 'sandbox_rpg') window.SandboxRpg.renderLobby(shell, werewolfGameContext());
+        else if (gt === 'werewolf') window.WerewolfGame.renderLobby(shell, werewolfGameContext());
+        else renderGameLobbyInto(shell);
       }
       els.gameRoomView.appendChild(shell);
       window.SandboxRpg.restoreFocus(shell, sandboxFocus);

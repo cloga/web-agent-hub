@@ -169,7 +169,7 @@ test('GameRoomController instantiates cleanly as a standalone global controller 
   const initialState = sandbox.GameRoomController.createInitialState();
   assert.equal(initialState.active, false);
   assert.equal(initialState.activeGameType, 'undercover');
-  assert.equal(initialState.catalog.length, 3);
+  assert.equal(initialState.catalog.length, 4);
   const ctl = new sandbox.GameRoomController({
     state: { gameRoom: gr },
     els: { gameRoomView: { textContent: '', appendChild() {} } },
