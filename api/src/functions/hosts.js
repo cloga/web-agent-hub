@@ -33,6 +33,7 @@ const { withRoomSweepDeadline } = require('../lib/roomSweepDeadline');
 const { normalizeBundleSha } = require('../lib/adapterReleaseDigest');
 const { RECOMMENDED_ADAPTER_VERSIONS, recommendedAdapterRelease, isHostUpdateAvailable,
   dispatchHostUpdate } = require('../lib/hostUpdates');
+const { buildOneLineInstallCommands, createNodePairingBundle } = require('../lib/installerCommands');
 const { validAgentOperations } = require('../lib/agentOperations');
 const prGovernance = require('../lib/prGovernancePatrol');
 const factoryMetamonitor = require('../lib/factoryMetamonitorTick');
@@ -889,13 +890,11 @@ async function handleAdminCreateAgent(request) {
   const agentPrompt = buildAgentPrompt({ origin, agentId, hostToken, displayName, adapterType });
   const onboardingDocUrl = getOnboardingDocUrl();
   const saved = await store.saveAgentNode({
-    agentId,
-    displayName,
-    adapterType, ...agentNodeInputCloudFields(body),
-    tokenHash,
-    allowedMembers,
-    roles: body.roles,
-    mutedDefects: body.mutedDefects,
+    agentId, displayName, adapterType, ...agentNodeInputCloudFields(body),
+    tokenHash, allowedMembers, roles: body.roles, mutedDefects: body.mutedDefects,
+  });
+  const pairing = await createNodePairingBundle(store, {
+    origin, agentId, displayName, adapterType, allowedMembers, createdBy: member.memberId,
   });
 
   return {
@@ -903,10 +902,8 @@ async function handleAdminCreateAgent(request) {
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
       agent: mergeAgentWithHeartbeat(saved, null, Date.now(), member),
-      hostToken,
-      setupCommand,
-      agentPrompt,
-      onboardingDocUrl,
+      hostToken, setupCommand, agentPrompt, onboardingDocUrl,
+      ...(pairing || {}),
     },
   };
 }
@@ -972,9 +969,10 @@ async function handleAdminRotateAgentToken(request) {
   const setupCommand = buildSetupCommand(setup);
   const agentPrompt = buildAgentPrompt(setup);
   const onboardingDocUrl = getOnboardingDocUrl();
-  const saved = await store.saveAgentNode({
-    ...existing,
-    tokenHash,
+  const saved = await store.saveAgentNode({ ...existing, tokenHash });
+  const pairing = await createNodePairingBundle(store, {
+    origin, agentId, displayName: existing.displayName, adapterType: existing.adapterType,
+    allowedMembers: existing.allowedMembers, createdBy: member.memberId,
   });
 
   return {
@@ -982,10 +980,8 @@ async function handleAdminRotateAgentToken(request) {
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
       agent: mergeAgentWithHeartbeat(saved, null, Date.now(), member),
-      hostToken,
-      setupCommand,
-      agentPrompt,
-      onboardingDocUrl,
+      hostToken, setupCommand, agentPrompt, onboardingDocUrl,
+      ...(pairing || {}),
     },
   };
 }
@@ -1121,19 +1117,15 @@ async function handleAdminCreateHostPairingCode(request) {
 
   const { origin } = deriveWebAuthnContext(request);
   const pairCommand = `node scripts/pair-copilot-worker.mjs --hub "${origin}" --code "${pairingCode}" --write-env --smoke-test`;
+  const installCommands = buildOneLineInstallCommands({ origin, pairingCode, adapterType: record.adapterType });
 
   return {
     status: 201,
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
-      pairingId: record.pairingId,
-      pairingCode,
-      expiresAt: record.expiresAt,
-      ttlSec,
-      agentId: record.agentId || null,
-      displayName: record.displayName || null,
-      adapterType: record.adapterType,
-      pairCommand,
+      pairingId: record.pairingId, pairingCode, expiresAt: record.expiresAt, ttlSec,
+      agentId: record.agentId || null, displayName: record.displayName || null,
+      adapterType: record.adapterType, pairCommand, installCommands,
     },
   };
 }
@@ -1169,12 +1161,11 @@ async function handleHostPair(request) {
 
   const hostToken = crypto.randomBytes(32).toString('base64url');
   const tokenHash = `sha256:${sha256Hex(hostToken)}`;
+  const existing = await store.getAgentNode(agentId);
   const saved = await store.saveAgentNode({
-    agentId,
-    displayName,
-    adapterType,
-    tokenHash,
-    allowedMembers: record.allowedMembers || ['owner'],
+    ...(existing || {}),
+    agentId, displayName, adapterType, tokenHash,
+    allowedMembers: record.allowedMembers || (existing && existing.allowedMembers) || ['owner'],
   });
 
   const { origin } = deriveWebAuthnContext(request);

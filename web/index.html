@@ -1011,6 +1011,17 @@
           </details>
 
           <div id="agent-token-box" class="token-box hidden">
+            <div id="agent-oneline-section" class="oneline-install-section hidden">
+              <div class="section-row">
+                <strong>一行命令安装（一次性配对码，15 分钟有效）</strong>
+                <button id="agent-copy-oneline-btn" type="button" class="btn-primary">复制命令</button>
+              </div>
+              <div class="oneline-os-tabs" role="tablist" aria-label="选择操作系统">
+                <button id="agent-oneline-tab-linux" type="button" class="oneline-os-tab active" data-oneline-os="linux" role="tab" aria-selected="true">Linux / macOS</button>
+                <button id="agent-oneline-tab-windows" type="button" class="oneline-os-tab" data-oneline-os="windows" role="tab" aria-selected="false">Windows (PowerShell)</button>
+              </div>
+              <pre id="agent-oneline-cmd" class="code-block"></pre>
+            </div>
             <div class="section-row">
               <strong id="agent-token-title">发给新机器 Agent 的一键指令（Token 仅显示一次）</strong>
               <button id="agent-copy-prompt-btn" type="button" class="btn-primary">复制给 Agent</button>

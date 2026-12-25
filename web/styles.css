@@ -1641,6 +1641,11 @@ html.page-hidden *, html.page-hidden *::before, html.page-hidden *::after { anim
   flex-direction: column;
   gap: 8px;
 }
+.oneline-install-section { display: flex; flex-direction: column; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid var(--border); min-width: 0; }
+.oneline-install-section > .section-row { flex-wrap: wrap; gap: 8px; }
+.oneline-os-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 3px; border-radius: var(--radius-sm); background: var(--surface-muted); border: 1px solid var(--border); min-width: 0; }
+.oneline-os-tab { flex: 1 1 110px; min-width: 0; min-height: 32px; padding: 6px 10px; border-radius: var(--radius-sm); border: 1px solid transparent; background: transparent; color: var(--text-muted); font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.oneline-os-tab.active { background: var(--surface); color: var(--text); border-color: var(--border); }
 
 .code-block {
   margin: 0;

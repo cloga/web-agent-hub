@@ -20,6 +20,8 @@
 
     let azureAuthPanel = null;
     let copilotAuthSettings = null;
+    let currentInstallCommands = null;
+    let onelineWired = false;
 
     async function loadAdminOverview() {
       els.adminError.classList.add('hidden');
@@ -143,7 +145,78 @@
       els.authPaneAzure?.classList.toggle('hidden', resolved !== 'azure');
     }
 
-    function showAgentTokenBox(title, setupCommand, agentPrompt = '') {
+    function getOnelineEls() {
+      const box = els.agentTokenBox;
+      return {
+        section: els.agentOnelineSection || box?.querySelector?.('#agent-oneline-section') || null,
+        tabLinux: els.agentOnelineTabLinux || box?.querySelector?.('#agent-oneline-tab-linux') || null,
+        tabWindows: els.agentOnelineTabWindows || box?.querySelector?.('#agent-oneline-tab-windows') || null,
+        cmd: els.agentOnelineCmd || box?.querySelector?.('#agent-oneline-cmd') || null,
+        copyBtn: els.agentCopyOnelineBtn || box?.querySelector?.('#agent-copy-oneline-btn') || null,
+      };
+    }
+
+    function selectOnelineOs(os) {
+      const { tabLinux, tabWindows, cmd } = getOnelineEls();
+      const hasLinux = Boolean(currentInstallCommands?.linux);
+      const hasWindows = Boolean(currentInstallCommands?.windows);
+      let resolved = os === 'windows' ? 'windows' : 'linux';
+      if (resolved === 'windows' && !hasWindows && hasLinux) resolved = 'linux';
+      if (resolved === 'linux' && !hasLinux && hasWindows) resolved = 'windows';
+      if (tabLinux) {
+        const active = resolved === 'linux';
+        tabLinux.classList.toggle('active', active);
+        tabLinux.setAttribute('aria-selected', String(active));
+      }
+      if (tabWindows) {
+        const active = resolved === 'windows';
+        tabWindows.classList.toggle('active', active);
+        tabWindows.setAttribute('aria-selected', String(active));
+      }
+      if (cmd) {
+        cmd.textContent = (currentInstallCommands && currentInstallCommands[resolved]) || '';
+      }
+    }
+
+    function ensureOnelineHandlers() {
+      if (onelineWired) return;
+      const { tabLinux, tabWindows, cmd, copyBtn } = getOnelineEls();
+      if (!tabLinux && !tabWindows && !copyBtn) return;
+      onelineWired = true;
+      if (tabLinux) tabLinux.addEventListener('click', () => selectOnelineOs('linux'));
+      if (tabWindows) tabWindows.addEventListener('click', () => selectOnelineOs('windows'));
+      if (copyBtn) {
+        copyBtn.addEventListener('click', async () => {
+          const text = (cmd && cmd.textContent) || '';
+          if (!text) return;
+          try {
+            await navigator.clipboard.writeText(text);
+            copyBtn.textContent = '已复制 ✓';
+            setTimeout(() => {
+              copyBtn.textContent = '复制命令';
+            }, 2000);
+          } catch {
+            if (els.adminError) {
+              els.adminError.textContent = '复制失败，请手动选中上方命令复制。';
+              els.adminError.classList.remove('hidden');
+            }
+          }
+        });
+      }
+    }
+
+    function showAgentTokenBox(title, setupCommand, agentPrompt = '', installCommands = null) {
+      ensureOnelineHandlers();
+      const { section } = getOnelineEls();
+      const hasInstall = Boolean(installCommands && (installCommands.linux || installCommands.windows));
+      currentInstallCommands = hasInstall ? installCommands : null;
+      if (section) {
+        section.classList.toggle('hidden', !hasInstall);
+        if (hasInstall) {
+          const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+          selectOnelineOs(/Windows/i.test(ua) ? 'windows' : 'linux');
+        }
+      }
       els.agentTokenTitle.textContent = title;
       if (els.agentPromptCmd) {
         els.agentPromptCmd.textContent = agentPrompt || setupCommand;
@@ -151,6 +224,8 @@
       els.agentSetupCmd.textContent = setupCommand;
       els.agentTokenBox.classList.remove('hidden');
     }
+
+    ensureOnelineHandlers();
 
     async function loadAdminAgents() {
       els.adminError.classList.add('hidden');
@@ -260,7 +335,7 @@
               const res = await api(`/api/agents/manage/${encodeURIComponent(ag.agentId)}/rotate-token`, {
                 method: 'POST',
               });
-              showAgentTokenBox(`已轮换「${ag.displayName}」的 Token（直接复制给 Agent）`, res.setupCommand, res.agentPrompt);
+              showAgentTokenBox(`已轮换「${ag.displayName}」的 Token（直接复制给 Agent）`, res.setupCommand, res.agentPrompt, res.installCommands || null);
             } catch (err) {
               els.adminError.textContent = err.message;
               els.adminError.classList.remove('hidden');
