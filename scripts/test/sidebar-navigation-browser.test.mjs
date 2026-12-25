@@ -1111,7 +1111,7 @@ async function checkLayout(page) {
 }
 
 async function checkDisclosures(page, language) {
-  for (const [section, count] of [['machines', 2], ['rooms', 1], ['games', 3]]) {
+  for (const [section, count] of [['machines', 2], ['rooms', 1], ['games', 4]]) {
     const button = page.locator(`[data-sidebar-disclosure="${section}"]`);
     const badge = button.locator('.sidebar-section-count:visible');
     assert.equal(await badge.count(), 0, `expanded ${section} needs no summary count`);
