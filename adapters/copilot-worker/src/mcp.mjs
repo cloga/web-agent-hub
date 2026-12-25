@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
+import { buildCopilotClientOptions, loadCopilotSdk, resolveEffectiveCopilotBin } from './sdkLoader.mjs';
 import { http1Fetch } from '../../shared/http1Fetch.mjs';
 const IDLE_SESSION_TTL_MS = 10 * 60 * 1000;
 const LOOPBACK_RELAY_TIMEOUT_MS = 15_000;
@@ -442,7 +442,7 @@ export function createMcpController({
     await client.start();
 
     const { disabledMcpServers } = readDisabledMcpServers(settingsPath);
-    const isRuntimeBin = /(?:^|[\\/])copilot-runtime(?:\.exe)?$/i.test(String(copilotBin || '').trim());
+    const isRuntimeBin = /(?:^|[\\/])copilot-runtime(?:\.exe)?$/i.test(resolveEffectiveCopilotBin(mod, { copilotBin, env }));
     const sessionOpts = {
       workingDirectory: cwd,
       ...(isRuntimeBin && configDir ? { configDirectory: configDir } : {}),

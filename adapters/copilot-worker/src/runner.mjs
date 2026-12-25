@@ -58,7 +58,7 @@ import {
   toolPolicyPrompt,
 } from '../../shared/policy.mjs';
 import { normalizeModelId } from './models.mjs';
-import { buildCopilotClientOptions, loadCopilotSdk } from './sdkLoader.mjs';
+import { buildCopilotClientOptions, loadCopilotSdk, resolveEffectiveCopilotBin } from './sdkLoader.mjs';
 import { createCopilotQuotaCollector, readCopilotUsageEvent } from './copilotQuota.mjs';
 import { createTurnRuntimeMetrics } from '../../shared/bridge/telemetry.mjs';
 import { readCopilotAccountsSnapshot, resolveCopilotAccountContext } from './copilotAccounts.mjs';
@@ -2084,6 +2084,7 @@ export function createCopilotRunner({
         return nextEnv;
       })()
       : baseEnv;
+    const effectiveSdkBin = resolveEffectiveCopilotBin(mod, { copilotBin, env });
     const createClient = () => {
       const client = new CopilotClient(buildCopilotClientOptions(mod, {
         copilotBin, cliArgs, cwd: ctx.workspaceDir, env,
@@ -2206,7 +2207,7 @@ export function createCopilotRunner({
       sessionDisabledMcps,
       builtinGitHubRead,
       resolvedSkillDirs,
-      configDirectory: !scoped && isCopilotRuntimeBin(copilotBin) && configDir ? configDir : '',
+      configDirectory: !scoped && isCopilotRuntimeBin(effectiveSdkBin) && configDir ? configDir : '',
       systemPromptText,
       tools: allowedHubToolSpecs.map((spec) => ({
         name: spec.name,
@@ -2711,7 +2712,7 @@ export function createCopilotRunner({
             ? { systemMessage: { mode: isNoTools ? 'replace' : 'append', content: systemPromptText } }
             : {}),
           workingDirectory: ctx.workspaceDir,
-          ...(!scoped && isCopilotRuntimeBin(copilotBin) && configDir ? { configDirectory: configDir } : {}),
+          ...(!scoped && isCopilotRuntimeBin(effectiveSdkBin) && configDir ? { configDirectory: configDir } : {}),
           ...(resolvedSkillDirs.length > 0 ? { skillDirectories: resolvedSkillDirs } : {}),
           ...(hasUserInputHandler ? {
             onUserInputRequest: async (request) => {
