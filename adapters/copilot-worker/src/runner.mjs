@@ -3436,12 +3436,13 @@ export function createCopilotRunner({
     getPoolStats() {
       return turnPool.stats();
     },
-    async steer(sessionId, { prompt, requireSuperMasterAutopilot = false }) {
+    async steer(sessionId, { prompt, attachments = [], requireSuperMasterAutopilot = false }) {
       const liveSession = activeSdkSessions.get(sessionId);
       if (!liveSession || typeof liveSession.send !== 'function'
         || (requireSuperMasterAutopilot && !activeSuperMasterAutopilot.has(liveSession))) return false;
+      const sdkAttachments = (attachments || []).filter((a) => a && a.localPath).map((a) => ({ type: 'file', path: a.localPath, displayName: a.filename || '' }));
       const steerPrompt = String(prompt || ''); const clientTurnId = `hub-steer-${++steerSeq}`; const settleGuard = activeSettleGuards.get(liveSession); const steerToken = settleGuard?.beginSteer({ prompt: steerPrompt, clientTurnId });
-      try { const msgId = await liveSession.send({ prompt: steerPrompt, mode: 'immediate', clientTurnId }); settleGuard?.markSteerDispatched(steerToken, msgId); } catch (err) { settleGuard?.abortSteer(steerToken); throw err; }
+      try { const msgId = await liveSession.send({ prompt: steerPrompt, ...(sdkAttachments.length > 0 ? { attachments: sdkAttachments } : {}), mode: 'immediate', clientTurnId }); settleGuard?.markSteerDispatched(steerToken, msgId); } catch (err) { settleGuard?.abortSteer(steerToken); throw err; }
       return true;
     },
     async listMcpServers(opts) {

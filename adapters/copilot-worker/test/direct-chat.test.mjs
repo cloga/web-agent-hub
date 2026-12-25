@@ -322,6 +322,66 @@ test('1:1 direct chat strips default GitHub task context on both adapters and sk
   }
 });
 
+test('in-flight Steer stages image-only and text+attachment messages without cancelling the running turn (#823)', async (t) => {
+  const steered = [];
+  const f = fixture(t, 'copilot-cli', async () => ({ text: 'ok' }));
+  f.bridge.runner.steer = async (_sid, opts) => { steered.push(opts); return true; };
+  f.bridge.fetchImpl = async (url) => {
+    if (String(url).includes('/api/files/att-1')) {
+      return { ok: true, arrayBuffer: async () => Buffer.from('fake-png-bytes') };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+
+  let cancelled = false;
+  f.bridge.activeSessionTurns.set('session', {
+    sessionId: 'session',
+    turnId: 'active-1',
+    workspaceDir: f.root,
+    githubProfileId: '',
+    azureProfileId: '',
+    cancel() { cancelled = true; },
+  });
+
+  // 1) Image-only steer (empty prompt + 1 attachment) must steer in-flight and NOT cancel active turn.
+  await f.bridge.handleEnvelope({
+    type: 'turn.start',
+    sessionId: 'session',
+    turnId: 'steer-img-only',
+    payload: {
+      prompt: '',
+      deliveryMode: 'steer',
+      attachments: [{ attachmentId: 'att-1', filename: 'qr.png', mime: 'image/png', size: 14, url: '/api/files/att-1' }],
+      member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+    },
+  });
+  assert.equal(cancelled, false, 'image-only steer must not cancel the running turn');
+  assert.equal(steered.length, 1);
+  assert.match(steered[0].prompt, /qr\.png/);
+  assert.match(steered[0].prompt, /请查看并处理以上上传的文件/);
+  assert.equal(steered[0].attachments?.length, 1);
+  assert.ok(fs.existsSync(steered[0].attachments[0].localPath), 'staged attachment file should exist on disk');
+
+  // 2) Text + attachment steer preserves user text alongside staged attachment.
+  await f.bridge.handleEnvelope({
+    type: 'turn.start',
+    sessionId: 'session',
+    turnId: 'steer-text-img',
+    payload: {
+      prompt: '看看这张图',
+      deliveryMode: 'steer',
+      attachments: [{ attachmentId: 'att-1', filename: 'chart.png', mime: 'image/png', size: 14, url: '/api/files/att-1' }],
+      member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+    },
+  });
+  assert.equal(cancelled, false);
+  assert.equal(steered.length, 2);
+  assert.match(steered[1].prompt, /chart\.png/);
+  assert.match(steered[1].prompt, /看看这张图/);
+  assert.equal(steered[1].attachments?.length, 1);
+  f.bridge.activeSessionTurns.delete('session');
+});
+
 test('ordinary 1:1 direct chat skips runawayGuard by default on both adapters while orchestrated turns and explicit budgets keep it', async (t) => {
   for (const adapterType of ['copilot-cli', 'dsh']) {
     const seen = [];

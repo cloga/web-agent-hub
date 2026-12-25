@@ -1,4 +1,4 @@
-import { decodeInlineImageAttachments, materializeAttachments, resolveAuthorizedLocalFile, uploadDeliverables } from '../attachments.mjs';
+import { decodeInlineImageAttachments, formatAttachmentPromptPrefix, materializeAttachments, resolveAuthorizedLocalFile, uploadDeliverables } from '../attachments.mjs';
 import { filterInlineImageAttachments } from '../relay-inline-images.mjs';
 import { annotateAzurePrompt } from '../azureAuth.mjs';
 import { annotateGitHubPrompt, hasPossibleGitHubRepoBinding, resolveGitHubProfile, resolveGitHubProfileForRepo } from '../githubAuth.mjs';
@@ -190,6 +190,29 @@ export const workspaceMethods = {
       this._invalidateGitWorkspaceReadiness();
     }
     return { readiness, gitAuthEvidence };
+  },
+
+  async _prepareSteerInput(payload, running, turnId, { steerDirect, steerCopilot, githubContext }) {
+    const rawAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
+    const isRelayOnly = Boolean(this.relayOnly || running?.relayOnly || payload.relayOnly);
+    let attachments = [];
+    if (rawAttachments.length > 0) {
+      if (this.workspaceMode === 'local' && !running?.workspaceDir) return null;
+      attachments = await this._prepareTurnAttachments(rawAttachments, running.workspaceDir, turnId, {
+        isRelayOnly, ordinaryDirectChat: steerDirect,
+      });
+      if (attachments.length === 0) return null;
+    }
+    const attachmentPrefix = formatAttachmentPromptPrefix(attachments);
+    const userPrompt = String(payload.prompt || '').trim();
+    const basePrompt = attachmentPrefix
+      ? `${attachmentPrefix}${userPrompt || '请查看并处理以上上传的文件。'}`
+      : userPrompt;
+    const prompt = this._annotateTurnPrompt(basePrompt, payload, githubContext, {
+      directChat: steerDirect, azureScoped: steerCopilot && Boolean(payload.azureContext),
+      githubScoped: steerCopilot && Boolean(githubContext?.profileId !== 'default' && githubContext?.configDir),
+    });
+    return prompt ? { prompt, attachments } : null;
   },
 
   async _prepareTurnAttachments(rawAttachments, workspaceDir, turnId, { isRelayOnly = false, emitTool, ordinaryDirectChat = false } = {}) {
