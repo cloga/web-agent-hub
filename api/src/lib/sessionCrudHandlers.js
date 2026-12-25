@@ -28,6 +28,7 @@ const {
 } = require('./groupChat');
 const { getStore } = require('./store');
 const { createFavoriteResolver, projectFavorites, applyFavoriteEdit } = require('./sessionFavorites');
+const { tryReuseEmptyDirectSession, enforceWorkspaceSessionRetention } = require('./sessionRetention');
 const { recordDirectChatPreferenceDefaults, resolveInheritedChatPreferences } = require('./workspaceChatDefaults');
 const { sendToGroup } = require('./webPubSub');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
@@ -180,9 +181,11 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
         return null;
       }),
     ]);
+    const retention = await enforceWorkspaceSessionRetention({ store, memberId: member.memberId, allSessions, hostMap, favoriteRecord });
+    const effectiveSessions = retention.updatedById.size > 0 ? allSessions.map((s) => retention.updatedById.get(s.sessionId) || s) : allSessions;
     const nowMs = Date.now();
     const includeVerifiers = new URL(request.url || 'http://localhost/').searchParams.get('includeVerifierSessions') === '1';
-    const accessible = allSessions.filter((s) =>
+    const accessible = effectiveSessions.filter((s) =>
       s.sessionRole !== LEAD_TRIAGE_ROLE && s.sessionRole !== ROUTED_FOLLOWUP_ROLE && (includeVerifiers || s.sessionRole !== VERIFIER_ROLE)
       && canMemberAccessSession(member, s, nodeMap.get(s.hostId) || null, nodeMap),
     );
@@ -221,7 +224,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
       headers: { 'Cache-Control': 'no-store' },
       jsonBody: { sessions: require('./copilotQuota').redactCopilotAccountForMember(member, { sessions }).sessions, memberId: member.memberId, favorites: favoriteRecord
         ? projectFavorites(member, favoriteRecord, favoriteRecord.refs.length
-          ? createFavoriteResolver(member, allSessions, { hostMap, nodeMap }, nowMs) : () => null)
+          ? createFavoriteResolver(member, effectiveSessions, { hostMap, nodeMap }, nowMs) : () => null)
         : null },
     };
   }
@@ -515,6 +518,11 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
       memberId: member.memberId, hostId, workspaceId, hostRecord, resolvedAdapterType,
       explicitChatPreferences, isSuperMaster, dshSessionId, sessionRole: body.sessionRole,
     });
+    const reused = await tryReuseEmptyDirectSession({
+      store, memberId: member.memberId, hostId, workspaceId, relayOnly: effectiveRelayOnly, host: hostRecord, hostMap,
+      initialChatPreferences, body, isRoom: false, isSuperMaster, dshSessionId, hasInitialPrefs, rawSourceSessionId,
+    });
+    if (reused) return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: { session: reused, reused: true } };
 
     const session = await store.createSession({
       ...(dshSessionId && !isSuperMaster ? nativeSessionBinding(hostId, dshSessionId) : {}),
@@ -596,6 +604,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
       }
     }
 
+    if (!isSuperMaster && !body.sessionRole) await enforceWorkspaceSessionRetention({ store, memberId: member.memberId, hostMap, hostId, workspaceId, protectSessionIds: [session.sessionId] });
     return {
       status: 201,
       headers: { 'Cache-Control': 'no-store' },

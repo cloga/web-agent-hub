@@ -151,4 +151,4 @@ function applyFavoriteEdit(record, edit, resolve) {
   return { status: 200, refs };
 }
 
-module.exports = { createFavoriteResolver, projectFavorites, applyFavoriteEdit };
+module.exports = { parseFavoriteKey, createFavoriteResolver, projectFavorites, applyFavoriteEdit };

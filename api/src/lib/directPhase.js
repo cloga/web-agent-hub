@@ -250,6 +250,7 @@ module.exports = {
   normalizeJournalBytes,
   isDirectChatPhaseSession,
   isArchivedDirectPhase,
+  isDirectSessionBusy,
   archivedDirectPhaseResponse,
   rolloverDirectSession,
   handleDirectSessionRollover,

@@ -288,7 +288,28 @@
     };
   }
 
+  const MAX_RECENT_WORKSPACE_SESSIONS = 10;
+
+  function retainRecentWorkspaceSessions(items, { limit = MAX_RECENT_WORKSPACE_SESSIONS, isExempt = null } = {}) {
+    if (!Array.isArray(items) || items.length <= limit) return Array.isArray(items) ? items : [];
+    const retained = [];
+    let kept = 0;
+    for (const item of items) {
+      if (isExempt && isExempt(item)) {
+        retained.push(item);
+        continue;
+      }
+      if (kept < limit) {
+        kept += 1;
+        retained.push(item);
+      }
+    }
+    return retained;
+  }
+
   globalScope.HubSidebarCollapse = {
+    MAX_RECENT_WORKSPACE_SESSIONS,
+    retainRecentWorkspaceSessions,
     createController: createSidebarCollapseController,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

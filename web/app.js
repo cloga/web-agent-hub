@@ -3738,8 +3738,9 @@
       const executionNativeIds = new Set();
       for (const session of state.sessions) {
         if (session.kind === 'room' || session.hostId !== host.hostId) continue;
-        if (!isWorkOrderExecutionSession(session)) hostSessions.push(session);
-        else if (session.dshSessionId) executionNativeIds.add(session.dshSessionId);
+        if (isWorkOrderExecutionSession(session) || session.archivedAt || session.rolloverTargetId || session.hidden) {
+          if (session.dshSessionId) executionNativeIds.add(session.dshSessionId);
+        } else hostSessions.push(session);
       }
       const webByDshId = new Map();
       const allWebByDshId = new Map();
@@ -3965,30 +3966,25 @@
           }
         }
         wsSessions.sort((a, b) => toEpochMs(b.updatedAt) - toEpochMs(a.updatedAt));
+        const retainedWsSessions = window.HubSidebarCollapse.retainRecentWorkspaceSessions(wsSessions, {
+          isExempt: (item) => isItemActive(item) || item.busy || hubFavorites.isFavorited(host.hostId, item.dshSessionId, item.hubSessionId),
+        });
         const hasActive = isMachineViewActive && activeSession?.hostId === host.hostId
-          && (wsSessions.some(isItemActive) || activeSession.workspaceId === ws.workspaceId);
-        let latestUpdatedAt = 0;
-        for (const item of wsSessions) {
-          const ts = toEpochMs(item.updatedAt);
-          if (ts > latestUpdatedAt) latestUpdatedAt = ts;
-        }
-        preparedWorkspaces.push({ ws, wsKey, wsSessions, hasActive, latestUpdatedAt });
-        if (wsSessions.length > 0) foldableWorkspaceKeys.push(wsKey);
+          && (retainedWsSessions.some(isItemActive) || activeSession.workspaceId === ws.workspaceId);
+        const latestUpdatedAt = retainedWsSessions.reduce((max, item) => Math.max(max, toEpochMs(item.updatedAt)), 0);
+        preparedWorkspaces.push({ ws, wsKey, wsSessions: retainedWsSessions, hasActive, latestUpdatedAt });
+        if (retainedWsSessions.length > 0) foldableWorkspaceKeys.push(wsKey);
       }
 
-      const looseSessions = hostSessions
-        .filter((s) => !matchedWebIds.has(s.sessionId) && !s.isSuperMaster)
-        .sort((a, b) => toEpochMs(b.updatedAt || b.createdAt) - toEpochMs(a.updatedAt || a.createdAt));
+      const looseSessions = window.HubSidebarCollapse.retainRecentWorkspaceSessions(
+        hostSessions.filter((s) => !matchedWebIds.has(s.sessionId) && !s.isSuperMaster)
+          .sort((a, b) => toEpochMs(b.updatedAt || b.createdAt) - toEpochMs(a.updatedAt || a.createdAt)),
+        { isExempt: (s) => s.sessionId === state.activeSessionId || Boolean(s.busy) || hubFavorites.isFavorited(host.hostId, s.dshSessionId, s.sessionId) },
+      );
       const looseWsKey = `${host.hostId}:__web_loose__`;
       const looseHasActive = isMachineViewActive && looseSessions.some((s) => s.sessionId === state.activeSessionId);
-      let looseLatestUpdatedAt = 0;
-      for (const s of looseSessions) {
-        const ts = toEpochMs(s.updatedAt || s.createdAt);
-        if (ts > looseLatestUpdatedAt) looseLatestUpdatedAt = ts;
-      }
-      if (syncedTree.length > 0 && looseSessions.length > 0) {
-        foldableWorkspaceKeys.push(looseWsKey);
-      }
+      const looseLatestUpdatedAt = looseSessions.reduce((max, s) => Math.max(max, toEpochMs(s.updatedAt || s.createdAt)), 0);
+      if (syncedTree.length > 0 && looseSessions.length > 0) foldableWorkspaceKeys.push(looseWsKey);
 
       const hasActiveInHost = preparedWorkspaces.some((pw) => pw.hasActive) || looseHasActive;
       let defaultRecentWsKey = '';
@@ -11742,9 +11738,9 @@
       }),
     });
     if (typeof relayOnly !== 'boolean' && typeof relaySection !== 'undefined') relaySection.setDraftEnabled(false);
-    if (!state.sessions.some((s) => s.sessionId === data.session.sessionId)) {
-      state.sessions.unshift(data.session);
-    }
+    const existingIdx = state.sessions.findIndex((s) => s.sessionId === data.session.sessionId);
+    if (existingIdx >= 0) state.sessions[existingIdx] = data.session;
+    else state.sessions.unshift(data.session);
     if (workspaceId) {
       setWorkspaceExpanded(`${targetHostId}:${workspaceId}`, true);
     } else {
