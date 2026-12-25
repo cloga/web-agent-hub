@@ -6844,9 +6844,9 @@
     }
     if (!archived) return '';
     const projectPhase = isProjectLead(session);
-    const currentId = projectPhase
-      ? state.sessions.find((candidate) => !isArchivedChatPhase(candidate) && sameProjectPhaseScope(session, candidate))?.sessionId
-      : getCurrentSuperMasterSession()?.sessionId;
+    const currentId = window.HubPhasePagination?.resolveCurrentPhaseId?.(session, state.sessions, {
+      isProjectLead, isArchivedChatPhase, sameProjectPhaseScope, getCurrentSuperMasterSession,
+    }) || '';
     const nextId = session.nextSessionId !== currentId ? session.nextSessionId : '';
     [session.previousSessionId, nextId, currentId].forEach((targetId, index) => {
       const button = smPhaseNavButtons[index];

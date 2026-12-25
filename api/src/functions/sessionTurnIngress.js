@@ -195,6 +195,9 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   const prompt = allowContentAlias && !Object.hasOwn(body, 'prompt') ? body.content : body.prompt;
   body = { ...body, prompt: String(prompt || '').trim() };
 
+  const { isArchivedDirectPhase, archivedDirectPhaseResponse } = require('../lib/directPhase');
+  if (isArchivedDirectPhase(session)) return archivedDirectPhaseResponse(session);
+
   const isRelayOnly = session.relayOnly === true
     || targetHostRecord?.capabilities?.relayOnly === true
     || targetAgentNode?.capabilities?.relayOnly === true;

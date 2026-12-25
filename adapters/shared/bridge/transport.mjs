@@ -817,7 +817,7 @@ export const transportMethods = {
     const [messages, journalBytes] = await Promise.all([readPromise, this._readJournalBytes(dshSessionId, sessionId)]);
     if (this.stopped || !Array.isArray(messages) || (!messages.length && !dshSessionId && journalBytes === null) || (this.draining && !this._hasSessionWork(sessionId))) return;
     const history = messages.slice(-60);
-    const historyRevision = createHash('sha256').update(JSON.stringify([dshSessionId, history, journalBytes])).digest('hex');
+    const historyRevision = createHash('sha256').update(JSON.stringify(journalBytes !== null ? [dshSessionId, history, journalBytes] : [dshSessionId, history])).digest('hex');
     if (historyRevision !== payload?.knownHistoryRevision) this.publishToSession(sessionId, 'session.history', '', { dshSessionId, messages: history, historyRevision, ...(journalBytes !== null ? { journalBytes } : {}) });
   },
 

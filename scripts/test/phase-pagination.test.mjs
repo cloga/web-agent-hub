@@ -244,6 +244,21 @@ test('100MB journal warning threshold, formatting, and dismissal rules', () => {
 
   const dismissed = new Map([['s2', true]]);
   assert.equal(PhasePagination.shouldShowJournalWarning(above, { dismissedBySession: dismissed }), false);
+
+  // resolveCurrentPhaseId resolves direct-chat active successor instead of Super Master
+  const d1 = { sessionId: 'd1', kind: 'direct', archivedAt: '2026-12-24T00:00:00Z', nextSessionId: 'd2' };
+  const d2 = { sessionId: 'd2', kind: 'direct', archivedAt: '2026-12-25T00:00:00Z', previousSessionId: 'd1', nextSessionId: 'd3', phaseRootSessionId: 'd1' };
+  const d3 = { sessionId: 'd3', kind: 'direct', previousSessionId: 'd2', phaseRootSessionId: 'd1' };
+  const isArchived = (s) => Boolean(s && s.kind !== 'room' && (s.archivedAt || s.rolloverTargetId));
+  assert.equal(
+    PhasePagination.resolveCurrentPhaseId(d1, [d1, d2, d3], {
+      isProjectLead: () => false,
+      isArchivedChatPhase: isArchived,
+      sameProjectPhaseScope: () => false,
+      getCurrentSuperMasterSession: () => ({ sessionId: 'sm-live' }),
+    }),
+    'd3',
+  );
 });
 
 

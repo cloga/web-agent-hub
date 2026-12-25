@@ -39,8 +39,25 @@ function isDirectChatPhaseSession(session) {
   return true;
 }
 
+function isArchivedDirectPhase(session) {
+  return Boolean(session && session.kind !== 'room' && !session.isSuperMaster && !isProjectCoordinator(session)
+    && (session.archivedAt || session.rolloverTargetId));
+}
+
+function archivedDirectPhaseResponse(session) {
+  return {
+    status: 409,
+    jsonBody: {
+      error: '该单聊阶段已归档，请在新阶段继续对话。',
+      code: 'DIRECT_PHASE_ARCHIVED',
+      nextSessionId: session?.nextSessionId || session?.rolloverTargetId || '',
+    },
+  };
+}
+
 function isDirectSessionBusy(session, host) {
   if (Object.keys(session.queueActiveTurns || {}).length > 0) return true;
+  if ((session.queuedTurns || []).length > 0 || (session.queueOutbox || []).length > 0) return true;
   if (session.queueDispatch && Date.parse(session.queueDispatch.leaseExpiresAt || 0) > Date.now()) return true;
   if (Array.isArray(host?.activeSessionIds) && host.activeSessionIds.includes(session.sessionId)) return true;
   return false;
@@ -233,6 +250,8 @@ module.exports = {
   directPhaseCreateFields,
   normalizeJournalBytes,
   isDirectChatPhaseSession,
+  isArchivedDirectPhase,
+  archivedDirectPhaseResponse,
   rolloverDirectSession,
   handleDirectSessionRollover,
 };

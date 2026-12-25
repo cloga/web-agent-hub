@@ -287,16 +287,55 @@
     return Number(a?._phaseOrder || 0) - Number(b?._phaseOrder || 0);
   }
 
+  function resolveCurrentPhaseId(session, sessions, {
+    isProjectLead,
+    isArchivedChatPhase,
+    sameProjectPhaseScope,
+    getCurrentSuperMasterSession,
+  } = {}) {
+    if (!session) return '';
+    if (typeof isProjectLead === 'function' && isProjectLead(session)) {
+      return (Array.isArray(sessions) ? sessions : []).find(
+        (candidate) => !isArchivedChatPhase(candidate) && sameProjectPhaseScope(session, candidate),
+      )?.sessionId || '';
+    }
+    if (session.isSuperMaster) {
+      return (typeof getCurrentSuperMasterSession === 'function' ? getCurrentSuperMasterSession()?.sessionId : '') || '';
+    }
+    const list = Array.isArray(sessions) ? sessions : [];
+    const byId = new Map(list.filter((s) => s && s.sessionId).map((s) => [s.sessionId, s]));
+    const visited = new Set([session.sessionId]);
+    let cursor = session;
+    while (cursor) {
+      const nextId = cleanId(cursor.nextSessionId || cursor.rolloverTargetId);
+      if (!nextId || visited.has(nextId)) break;
+      visited.add(nextId);
+      const next = byId.get(nextId);
+      if (!next) return nextId;
+      if (typeof isArchivedChatPhase === 'function' ? !isArchivedChatPhase(next) : !next.archivedAt) return next.sessionId;
+      cursor = next;
+    }
+    const rootId = cleanId(session.phaseRootSessionId || session.sessionId);
+    if (rootId) {
+      const active = list.find((s) => s && s.sessionId !== session.sessionId
+        && (s.phaseRootSessionId === rootId || s.previousSessionId === session.sessionId)
+        && (typeof isArchivedChatPhase === 'function' ? !isArchivedChatPhase(s) : !s.archivedAt));
+      if (active) return active.sessionId;
+    }
+    return '';
+  }
+
   function createJournalBannerController(deps) {
     let directPending = false;
     const dismissed = new Map();
     const sync = () => {
       const active = deps.getActiveSession();
-      const isDirect = Boolean(active && !deps.isRoomSession(active) && !active.isSuperMaster && !deps.isProjectLead(active) && !deps.isWorkOrderExecutionSession(active));
+      const isWorkOrderExec = Boolean(active && deps.isWorkOrderExecutionSession(active));
+      const isDirect = Boolean(active && !deps.isRoomSession(active) && !active.isSuperMaster && !deps.isProjectLead(active) && !isWorkOrderExec);
       renderJournalSizeBanner(deps.getContainer(), active, {
         isRoom: deps.isRoomSession(active),
         isArchived: deps.isArchivedChatPhase(active),
-        isReadonly: deps.isReadonlyWatchSession(active),
+        isReadonly: deps.isReadonlyWatchSession(active) || isWorkOrderExec,
         canStartNewSession: isDirect,
         pending: directPending || deps.isRolloverBusy(),
         dismissedBySession: dismissed,
@@ -310,7 +349,7 @@
       });
     };
     const rolloverDirect = async (active = deps.getActiveSession()) => {
-      if (!active || directPending || deps.isRoomSession(active) || active.isSuperMaster || deps.isProjectLead(active) || deps.isArchivedChatPhase(active)) return;
+      if (!active || directPending || deps.isRoomSession(active) || active.isSuperMaster || deps.isProjectLead(active) || deps.isArchivedChatPhase(active) || deps.isWorkOrderExecutionSession(active)) return;
       directPending = true;
       sync();
       try {
@@ -365,6 +404,7 @@
     formatJournalSizeMb,
     shouldShowJournalWarning,
     renderJournalSizeBanner,
+    resolveCurrentPhaseId,
     createJournalBannerController,
     supportsCrossPhasePagination,
     resolvePreviousPhaseId,

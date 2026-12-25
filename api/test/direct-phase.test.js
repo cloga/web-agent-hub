@@ -78,7 +78,7 @@ test('rolloverDirectSession creates a clean successor phase, archives predecesso
   assert.equal(rejected.jsonBody.nextSessionId, result.session.sessionId);
 });
 
-test('rolloverDirectSession rejects when host reports session active', async () => {
+test('rolloverDirectSession rejects when host reports session active or queued turns exist', async () => {
   const store = new MemoryStore();
   const member = { memberId: 'owner-1', role: 'owner' };
   const active = await store.createSession({
@@ -90,6 +90,13 @@ test('rolloverDirectSession rejects when host reports session active', async () 
   });
   await assert.rejects(
     () => rolloverDirectSession(store, active, member, { host: { activeSessionIds: ['s_direct_busy'] } }),
+    (err) => err && err.status === 409 && err.code === 'DIRECT_SESSION_BUSY',
+  );
+
+  await store.updateSession(active.sessionId, { queuedTurns: [{ id: 'q1', prompt: 'queued' }] });
+  const withQueue = await store.getSession(active.sessionId);
+  await assert.rejects(
+    () => rolloverDirectSession(store, withQueue, member),
     (err) => err && err.status === 409 && err.code === 'DIRECT_SESSION_BUSY',
   );
 });

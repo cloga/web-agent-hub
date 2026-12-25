@@ -66,8 +66,7 @@ function usesRunnerLedger(session) {
 }
 
 function isClosedQueuePhase(session) {
-  return (isOrdinarySuperMaster(session) || isProjectCoordinator(session))
-    && (session.archivedAt || session.rolloverTargetId);
+  return session.kind !== 'room' && (session.archivedAt || session.rolloverTargetId);
 }
 
 async function assertActiveProjectQueue(store, session) {
@@ -410,6 +409,8 @@ function createQueueService({
         if (latest.archivedAt || latest.rolloverTargetId) {
           throw new QueueError(409, '此阶段已归档或正在交接，请打开当前 Super Master 后重试。', 'SUPER_MASTER_ARCHIVED');
         }
+      } else if (!isProjectCoordinator(latest) && latest.kind !== 'room' && (latest.archivedAt || latest.rolloverTargetId)) {
+        throw new QueueError(409, '该单聊阶段已归档，请在新阶段继续对话。', 'DIRECT_PHASE_ARCHIVED');
       }
       const queue = [...(latest.queuedTurns || [])];
       const lock = liveEditLock(latest);

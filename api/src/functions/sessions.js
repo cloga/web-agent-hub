@@ -2024,7 +2024,6 @@ module.exports = {
   handleCreateSession,
   handleUpdateSession,
   handleStopSession,
-  handleDirectSessionRollover,
   handleDeleteSession,
   handleCreateShare,
   handleListMessages,
