@@ -61,6 +61,7 @@
       let bestDistance = Infinity;
       let bestSteer = '';
       for (const [index, previous] of existing.entries()) {
+        if ((previous._phaseSessionId || '') !== (candidate._phaseSessionId || '')) continue;
         if (previous.role !== 'assistant' || previous.superMasterRun
           || Boolean(previous._nativeHistory) === Boolean(candidate._nativeHistory)) continue;
         const hub = candidate._nativeHistory ? previous : candidate;
@@ -124,24 +125,36 @@
 
     function orderDirectHistoryBySequence(messages, stream) {
       if (!messages.some((row) => row._nativeHistory && !(row.seq > 0))) return messages;
+      const phaseOf = (row) => Number(row?._phaseOrder) || 0;
       const position = (message) => Date.parse(message._provisionalCollab) || getMessageTimestampMs(message);
-      const sequenced = messages.filter((row) => row.seq > 0).sort((a, b) => a.seq - b.seq);
+      const sequenced = messages.filter((row) => row.seq > 0)
+        .sort((a, b) => (phaseOf(a) - phaseOf(b)) || (a.seq - b.seq));
       const positions = new Map();
+      let activePhase = null;
       let latest = 0;
       let inverted = false;
       for (const row of sequenced) {
+        const phase = phaseOf(row);
+        if (phase !== activePhase) {
+          activePhase = phase;
+          latest = 0;
+        }
         const at = position(row);
         if (at && at < latest) {
           inverted = true;
           // A queued prompt retains its enqueue time. Its live start, when known, is a better replay boundary.
-          if (row.role === 'user' && row.turnId === stream?.turnId) latest = Math.max(latest, stream.traceStartedAt || 0);
+          if (stream && row.role === 'user' && row.turnId && row.turnId === stream.turnId) {
+            latest = Math.max(latest, stream.traceStartedAt || 0);
+          }
         }
         latest = Math.max(latest, at);
         positions.set(row, latest);
       }
-      if (!inverted) return messages;
-      // Use one monotonic time scale instead of mixing incompatible sequence and time comparisons.
-      return messages.slice().sort((a, b) => (positions.get(a) ?? position(a)) - (positions.get(b) ?? position(b))
+      const hasMultiPhase = messages.some((row) => phaseOf(row) !== 0);
+      if (!inverted && !hasMultiPhase) return messages;
+      // Use one monotonic time scale within each phase instead of mixing incompatible sequence and time comparisons.
+      return messages.slice().sort((a, b) => (phaseOf(a) - phaseOf(b))
+        || ((positions.get(a) ?? position(a)) - (positions.get(b) ?? position(b)))
         || (a.seq > 0 && b.seq > 0 ? a.seq - b.seq : Number(b.seq > 0) - Number(a.seq > 0)));
     }
 

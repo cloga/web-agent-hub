@@ -6924,7 +6924,7 @@
           : m
             ? `message:${m._finalHandoffKey || m.messageId || m.id || JSON.stringify([m.turnId, m.role, m.senderId, m.createdAt, renderingMessageIndex])}`
             : `status:${output.children.length}`;
-      row.dataset.renderKey ||= `${state.activeSessionId}:${identity}`;
+      row.dataset.renderKey ||= `${m?._phaseSessionId || state.activeSessionId}:${identity}`;
       row._renderSignature ??= m ? computeMessagesRenderSignature([m]) : '';
       if (row.classList.contains('dispatch-notice-row')) {
         row._activityTurn = m?.turnId;
@@ -11264,15 +11264,18 @@
       let index = message.role === 'assistant' && !message._nativeHistory
         ? merged.findIndex((previous) => previous._provisionalFinal && matchesProvisionalFinal(previous, message)) : -1;
       let legacySteer;
+      const samePhase = (previous) => (previous?._phaseSessionId || '') === (message?._phaseSessionId || '');
       if (index < 0 && directUser) {
-        index = userMatches.get(i) ?? merged.findIndex((previous) => previous.role === 'user' && sameDirectUserId(previous, message));
+        const matched = userMatches.get(i);
+        index = matched >= 0 && samePhase(merged[matched]) ? matched
+          : merged.findIndex((previous) => samePhase(previous) && previous.role === 'user' && sameDirectUserId(previous, message));
       } else if (index < 0 && directAssistant) {
-        index = merged.findIndex((previous) => previous.role === 'assistant' && !previous.superMasterRun
+        index = merged.findIndex((previous) => samePhase(previous) && previous.role === 'assistant' && !previous.superMasterRun
           && (previous.messageId && message.messageId ? previous.messageId === message.messageId
             : !previous._nativeHistory && !message._nativeHistory && previous.turnId && previous.turnId === message.turnId));
         if (index < 0) ({ index, legacySteer } = matchDirectAssistantMessage(merged, message, historyRows, userTimes));
       } else if (index < 0) {
-        index = merged.findIndex((previous) => (previous._phaseSessionId || '') !== (message._phaseSessionId || '') ? false
+        index = merged.findIndex((previous) => !samePhase(previous) ? false
           : (previous.superMasterRun || message.superMasterRun
             ? isSameMessage(previous, message)
             : previous.messageId && message.messageId && !previous._optimistic && !previous._localSent
@@ -11408,8 +11411,9 @@
       const previousHeight = els.messages.scrollHeight;
       const incoming = pageResult.messages || [];
       const active = getActiveSession();
-      if (!pageResult.isCrossPhase) forgetProvisionalFinals(sessionId, incoming);
-      const mergedIncoming = pageResult.isCrossPhase ? incoming : mergePendingSuperMasterRuns(paging, incoming, incoming[0], state.messages[0] || incoming.at(-1), !pageResult.hasMore);
+      const isEarlierPhase = pageResult.phaseOrder < 0;
+      if (!isEarlierPhase) forgetProvisionalFinals(sessionId, incoming);
+      const mergedIncoming = isEarlierPhase ? incoming : mergePendingSuperMasterRuns(paging, incoming, incoming[0], state.messages[0] || incoming.at(-1), !pageResult.hasMore);
       state.messages = mergePagedMessages(state.messages, mergedIncoming, { directHistory: !isRoomSession(active) && !active?.isSuperMaster });
       if (window.HubPhasePagination?.applyEarlierPageResult) window.HubPhasePagination.applyEarlierPageResult(paging, pageResult);
       else { paging.hasMore = Boolean(pageResult.hasMore); paging.nextBeforeCursor = pageResult.nextBeforeCursor; paging.viewingOlder = true; }

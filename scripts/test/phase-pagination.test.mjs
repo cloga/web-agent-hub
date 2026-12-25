@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
+import vm from 'node:vm';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -172,3 +173,45 @@ test('web/index.html loads /phase-pagination.js cleanly before /app.js without m
   assert.ok(ppIdx > 0, 'phase-pagination.js script tag missing');
   assert.ok(ppIdx < appIdx, 'phase-pagination.js must load before app.js');
 });
+
+test('orderDirectHistoryBySequence preserves cross-phase order and avoids stream TypeError', () => {
+  const dhSrc = fs.readFileSync(new URL('../../web/direct-history.js', import.meta.url), 'utf8');
+  const ctx = { window: {} };
+  vm.createContext(ctx);
+  vm.runInContext(dhSrc, ctx);
+  const helpers = ctx.window.HubDirectHistory({
+    confirmedNativeMessageIds: new WeakMap(),
+    nativeAssistantPrompts: new WeakMap(),
+    getMessageTimestampMs: (m) => Date.parse(m?.createdAt || '') || 0,
+    isTurnTerminalMessage: () => true,
+    normalizeAssistantTextForMatch: (t) => String(t || '').trim(),
+    normalizeUserTextForMatch: (t) => String(t || '').trim(),
+    sameDirectUserId: (a, b) => Boolean(a?.messageId && a.messageId === b?.messageId),
+  });
+  const rows = [
+    { messageId: 'p2-1', role: 'user', seq: 1, createdAt: '2026-12-25T10:00:00Z', content: 'P2 Q1' },
+    { messageId: 'p2-native', role: 'assistant', _nativeHistory: true, createdAt: '2026-12-25T10:00:05Z', content: 'P2 native' },
+    { messageId: 'p2-2', role: 'assistant', seq: 2, createdAt: '2026-12-25T10:00:10Z', content: 'P2 A1' },
+    // Earlier phase rows (no turnId on user row + seq restarting at 1 + older timestamps)
+    { messageId: 'p1-1', role: 'user', seq: 1, _phaseOrder: -1, _phaseSessionId: 'pl1', createdAt: '2026-12-24T10:00:00Z', content: 'P1 Q1' },
+    { messageId: 'p1-2', role: 'assistant', seq: 2, _phaseOrder: -1, _phaseSessionId: 'pl1', createdAt: '2026-12-24T10:00:05Z', content: 'P1 A1' },
+    { messageId: 'p1-3', role: 'user', seq: 3, _phaseOrder: -1, _phaseSessionId: 'pl1', createdAt: '2026-12-24T09:59:00Z', content: 'P1 Q2 inverted' },
+  ];
+  const ordered = helpers.orderDirectHistoryBySequence(rows, undefined);
+  assert.deepEqual(
+    ordered.map((r) => r.messageId),
+    ['p1-1', 'p1-2', 'p1-3', 'p2-1', 'p2-native', 'p2-2'],
+  );
+
+  // matchDirectAssistantMessage must not match across different phases
+  const existing = [{ messageId: 'hub-a', role: 'assistant', content: 'Same reply', createdAt: '2026-12-25T10:00:00Z', _phaseSessionId: '' }];
+  const candidate = { messageId: 'nat-a', role: 'assistant', _nativeHistory: true, content: 'Same reply', createdAt: '2026-12-25T10:00:01Z', _phaseSessionId: 'pl1' };
+  assert.equal(helpers.matchDirectAssistantMessage(existing, candidate, existing, []).index, -1);
+});
+
+test('web/app.js scopes renderKey by _phaseSessionId and guards all earlier-phase pages', () => {
+  const appSrc = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
+  assert.match(appSrc, /row\.dataset\.renderKey \|\|= `\$\{m\?\._phaseSessionId \|\| state\.activeSessionId\}:\$\{identity\}`/);
+  assert.match(appSrc, /const isEarlierPhase = pageResult\.phaseOrder < 0;/);
+});
+
