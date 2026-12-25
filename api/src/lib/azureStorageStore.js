@@ -253,33 +253,31 @@ class AzureStorageStore {
     }
   }
 
-  async _getSessionFavoritesEntity(memberId) {
+  async _getMemberDocEntity(partitionKey, memberId) {
     await this._ensureInit();
-    try { return await this.sessionsTable.getEntity('session-favorites', memberId); }
-    catch (error) {
-      if (error.statusCode === 404) return null;
-      throw error;
-    }
+    try { return await this.sessionsTable.getEntity(partitionKey, memberId); }
+    catch (error) { if (error.statusCode === 404) return null; throw error; }
   }
-
-  async getSessionFavorites(memberId) {
-    const entity = await this._getSessionFavoritesEntity(memberId);
-    return entity ? { revision: entity.revision, refs: JSON.parse(entity.payloadJson) } : { revision: 0, refs: [] };
-  }
-
-  async saveSessionFavorites(memberId, revision, refs) {
-    const previous = await this._getSessionFavoritesEntity(memberId);
+  async _saveMemberDoc(partitionKey, memberId, revision, payload) {
+    const previous = await this._getMemberDocEntity(partitionKey, memberId);
     if ((previous?.revision ?? 0) !== revision) return false;
-    const entity = { partitionKey: 'session-favorites', rowKey: memberId, revision: revision + 1, payloadJson: JSON.stringify(refs) };
+    const entity = { partitionKey, rowKey: memberId, revision: revision + 1, payloadJson: JSON.stringify(payload) };
     try {
       if (previous) await this.sessionsTable.updateEntity(entity, 'Replace', { etag: previous.etag });
       else await this.sessionsTable.createEntity(entity);
       return true;
-    } catch (error) {
-      if (error.statusCode === (previous ? 412 : 409)) return false;
-      throw error;
-    }
+    } catch (error) { if (error.statusCode === (previous ? 412 : 409)) return false; throw error; }
   }
+  async getSessionFavorites(memberId) {
+    const entity = await this._getMemberDocEntity('session-favorites', memberId);
+    return entity ? { revision: entity.revision, refs: JSON.parse(entity.payloadJson) } : { revision: 0, refs: [] };
+  }
+  async saveSessionFavorites(memberId, revision, refs) { return this._saveMemberDoc('session-favorites', memberId, revision, refs); }
+  async getChatPreferenceDefaults(memberId) {
+    const entity = await this._getMemberDocEntity('chat-preference-defaults', memberId);
+    return entity ? { revision: entity.revision, entries: JSON.parse(entity.payloadJson) } : { revision: 0, entries: {} };
+  }
+  async saveChatPreferenceDefaults(memberId, revision, entries) { return this._saveMemberDoc('chat-preference-defaults', memberId, revision, entries); }
 
   async recordAnomaly(input, now = Date.now()) {
     await this._ensureInit();
