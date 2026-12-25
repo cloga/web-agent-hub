@@ -48,6 +48,8 @@ const {
 const { getGameEngine, projectGameSummary, projectGameView } = require('../lib/gameRegistry');
 const werewolf = require('../lib/gameWerewolf');
 const sandbox = require('../lib/gameSandboxRpg');
+const cabinAuction = require('../lib/gameCabinAuction');
+const { handleCabinAuctionAction, handleCabinAuctionStep } = require('../lib/gameCabinAuctionStep');
 
 const DEFAULT_AGENT_TURN_TIMEOUT_MS = 40000;
 const MIN_AGENT_TURN_TIMEOUT_MS = 3000;
@@ -288,11 +290,8 @@ async function handleListGames(request) {
           maxSeats: 9,
           available: true,
         },
-        {
-          gameType: 'sandbox_rpg', name: '角色扮演沙盒',
-          tagline: '2–6 位 AI 角色 · 导演上帝视角 · 世界事件与私密耳语',
-          minSeats: 2, maxSeats: 6, available: true,
-        },
+        { gameType: 'sandbox_rpg', name: '角色扮演沙盒', tagline: '2–6 位 AI 角色 · 导演上帝视角 · 世界事件与私密耳语', minSeats: 2, maxSeats: 6, available: true },
+        { gameType: 'cabin_auction', name: '山顶木屋拍卖', tagline: '4–6 位 AI 全自动 · 每周拍卖稀缺道具 · 每日一枪不叠加 · 幸存者胜', minSeats: 4, maxSeats: 6, available: true },
       ],
     },
   };
@@ -326,18 +325,16 @@ async function handleCreateGame(request) {
   ]);
 
   const maxNumber = existingGames.reduce((acc, g) => Math.max(acc, Number(g.gameNumber || 0)), 0);
+  if (gameType === 'cabin_auction') {
+    const game = cabinAuction.createCabinAuctionGame({ ...body, gameId: undefined, gameNumber: maxNumber + 1, memberId: member.memberId, availableAgents: agents });
+    await store.saveGame(game); await pruneFinishedGamesForMember(store, member, gameType);
+    return gameResponse(game, member, body.viewMode, 201);
+  }
   if (gameType === 'sandbox_rpg') {
     let game;
-    try {
-      game = sandbox.createSandboxGame({
-        ...body, gameId: undefined, gameNumber: maxNumber + 1,
-        memberId: member.memberId, availableAgents: agents,
-      });
-    } catch (error) {
-      return { status: 400, jsonBody: { error: error.message } };
-    }
-    await store.saveGame(game);
-    return gameResponse(game, member, body.viewMode, 201);
+    try { game = sandbox.createSandboxGame({ ...body, gameId: undefined, gameNumber: maxNumber + 1, memberId: member.memberId, availableAgents: agents }); }
+    catch (error) { return { status: 400, jsonBody: { error: error.message } }; }
+    await store.saveGame(game); return gameResponse(game, member, body.viewMode, 201);
   }
   if (gameType === 'werewolf') {
     if (body.humanSeatId && !/^seat_[1-9]$/.test(body.humanSeatId)) {
@@ -532,9 +529,8 @@ async function handleGameAction(request) {
   if (!game) return { status: 404, jsonBody: { error: 'Game not found' } };
   if (!canMemberAccessGame(member, game)) return { status: 403, jsonBody: { error: 'Forbidden' } };
 
-  if (game.gameType === 'werewolf') {
-    return handleWerewolfAction(store, gameId, member, body);
-  }
+  if (game.gameType === 'werewolf') return handleWerewolfAction(store, gameId, member, body);
+  if (game.gameType === 'cabin_auction') return handleCabinAuctionAction({ store, gameId, member, body, saveGameWithNotify: saveWerewolf, gameResponse, withLock: werewolfWrite });
   if (game.gameType === 'sandbox_rpg') {
     return werewolfWrite(gameId, async () => {
       const latest = await store.getGame(gameId);
@@ -1105,12 +1101,9 @@ async function handleStepGame(request, { sendToGroupImpl = sendToGroup } = {}) {
   if (!game) return { status: 404, jsonBody: { error: 'Game not found' } };
   if (!canMemberAccessGame(member, game)) return { status: 403, jsonBody: { error: 'Forbidden' } };
 
-  if (game.gameType === 'werewolf') {
-    return handleWerewolfStep(store, gameId, member, body, { sendToGroupImpl });
-  }
-  if (game.gameType === 'sandbox_rpg') {
-    return handleSandboxStep(store, gameId, member, body, { sendToGroupImpl });
-  }
+  if (game.gameType === 'werewolf') return handleWerewolfStep(store, gameId, member, body, { sendToGroupImpl });
+  if (game.gameType === 'sandbox_rpg') return handleSandboxStep(store, gameId, member, body, { sendToGroupImpl });
+  if (game.gameType === 'cabin_auction') return handleCabinAuctionStep({ store, gameId, member, body, timeoutMs: Math.max(MIN_AGENT_TURN_TIMEOUT_MS, Math.min(MAX_AGENT_TURN_TIMEOUT_MS, Number(body.timeoutMs) || DEFAULT_AGENT_TURN_TIMEOUT_MS)), loadAgents: loadAccessibleAgentsForMember, dispatchSeatTurn: dispatchSingleSeatTurn, syncSeatAssignment, syncSeatEffectiveModel, saveGameWithNotify: saveWerewolf, pruneFinished: pruneFinishedGamesForMember, gameResponse, sendToGroupImpl });
   const viewMode = String(body.viewMode || 'auto').trim().toLowerCase();
   const requestedTimeout = Number(body.timeoutMs);
   const timeoutMs = Number.isFinite(requestedTimeout)

@@ -423,6 +423,7 @@
           { gameType: 'undercover', name: '谁是卧底', available: true },
           { gameType: 'werewolf', name: '九人狼人杀', available: true },
           { gameType: 'sandbox_rpg', name: '角色扮演沙盒', available: true },
+          { gameType: 'cabin_auction', name: '山顶木屋拍卖', available: true },
         ],
         games: [],
         gamesLoaded: false,
@@ -3113,7 +3114,7 @@
     gameEntityList.className = 'game-entity-list';
     for (const item of gameCatalog) {
       const gType = item.gameType || 'undercover';
-      const gameName = ['undercover', 'werewolf', 'sandbox_rpg'].includes(gType) ? nav(gType) : item.name || gType;
+      const gameName = ['undercover', 'werewolf', 'sandbox_rpg', 'cabin_auction'].includes(gType) ? nav(gType) : item.name || gType;
       const matches = (grState && Array.isArray(grState.games) ? grState.games : [])
         .filter((g) => (g.gameType || 'undercover') === gType);
       const isExpanded = Boolean(grState && grState.expandedGameTypes && grState.expandedGameTypes.has(gType));
@@ -3212,7 +3213,7 @@
           mMeta.className = 'game-match-subitem-meta';
           mMeta.textContent = m.phase === 'finished'
             ? nav(m.gameType === 'werewolf' ? (m.winner === 'wolf' ? 'wolvesWin' : 'villagersWin')
-              : m.gameType === 'sandbox_rpg' ? 'finished' : m.winner === 'undercover' ? 'spyWin' : 'civiliansWin')
+              : (m.gameType === 'sandbox_rpg' || m.gameType === 'cabin_auction') ? 'finished' : m.winner === 'undercover' ? 'spyWin' : 'civiliansWin')
             : nav('round', m.round);
           mBtn.appendChild(mTitle);
           mBtn.appendChild(mMeta);

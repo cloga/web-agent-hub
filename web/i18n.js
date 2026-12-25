@@ -8,7 +8,7 @@
     emptyProjects: ['点 + 新建项目', 'Use + to create a project'],
     machines: ['机器', 'Machines'],
     rooms: ['群聊', 'Group Chat'], games: ['游戏房', 'Game Room'],
-    undercover: ['谁是卧底', "Who's the Spy"], werewolf: ['狼人杀', 'Werewolf'], sandbox_rpg: ['角色扮演沙盒', 'RPG Sandbox'],
+    undercover: ['谁是卧底', "Who's the Spy"], werewolf: ['狼人杀', 'Werewolf'], sandbox_rpg: ['角色扮演沙盒', 'RPG Sandbox'], cabin_auction: ['山顶木屋拍卖', 'Cabin Auction'],
     now: ['刚刚', 'just now'], minutes: ['{0}分钟', '{0}m'], hours: ['{0}小时', '{0}h'], days: ['{0}天', '{0}d'], months: ['{0}个月', '{0}mo'],
     history: ['历史对话', 'Chat history'], settings: ['设置', 'Settings'], logout: ['退出登录', 'Sign out'],
     toolTelemetry: ['工具遥测', 'Tool telemetry'], installApp: ['安装应用', 'Install app'],

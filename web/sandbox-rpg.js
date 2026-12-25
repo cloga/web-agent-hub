@@ -5,7 +5,7 @@
   const WORLD = [['title', '标题'], ['worldSetting', '世界设定'], ['toneRules', '基调规则'], ['sceneState', '当前场景']];
   const ACTOR = [['name', '姓名'], ['roleTitle', '身份'], ['personality', '性格'],
     ['publicBio', '公开背景'], ['secretGoal', '秘密目标'], ['voice', '声音']];
-  const GAMES = [['undercover', '谁是卧底'], ['werewolf', '九人狼人杀'], ['sandbox_rpg', '角色扮演沙盒']];
+  const GAMES = [['undercover', '谁是卧底'], ['werewolf', '九人狼人杀'], ['sandbox_rpg', '角色扮演沙盒'], ['cabin_auction', '山顶木屋拍卖']];
 
   function node(tag, className = '', text = '') {
     const el = document.createElement(tag);

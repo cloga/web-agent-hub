@@ -3,11 +3,13 @@
 const undercover = require('./gameEngine');
 const werewolf = require('./gameWerewolf');
 const sandbox = require('./gameSandboxRpg');
+const cabinAuction = require('./gameCabinAuction');
 
 const games = Object.freeze({
   undercover: Object.freeze({ ...undercover, createGame: undercover.createUndercoverGame }),
   werewolf: Object.freeze({ ...werewolf, createGame: werewolf.createWerewolfGame }),
   sandbox_rpg: Object.freeze({ ...sandbox, createGame: sandbox.createSandboxGame }),
+  cabin_auction: Object.freeze({ ...cabinAuction, createGame: cabinAuction.createCabinAuctionGame }),
 });
 
 function getGameEngine(gameOrType = 'undercover') {
