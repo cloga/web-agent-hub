@@ -4537,7 +4537,7 @@
   const ATTACHMENT_BRIDGE_PREFIX_RE =
     /^\s*\[用户通过网页上传的附件已下载到本地工作目录，请直接用文件工具读取处理\]\r?\n(?:- [^\r\n]*(?:\r?\n|$))*(?:\r?\n)?/;
   const MEMBER_HINT_PREFIX_RE = /^\s*\[家庭成员指引:[^\]]*\]\s*/;
-  const SUPER_MASTER_PROMPT_WRAPPER_RE = /^\s*\[Super Master 总助手行为约束\][\s\S]*?\[人类当前提问\]\s*/;
+  const SUPER_MASTER_PROMPT_WRAPPER_RE = /^\s*\[(?:Super Master 总助手行为约束|Agent Teams? 模式已开启|Agent Team \/ 并行编排模式已开启)\][\s\S]*?\[人类当前提问\]\s*/;
   const REPLY_QUOTE_PREFIX_RE = /^\s*\[用户引用了本会话更早的一条消息（[^）]*）\]\r?\n(?:>[^\r\n]*(?:\r?\n|$))*\r?\n?\[用户当前回复\]\r?\n?/;
 
   function stripNativeHostTaskContexts(text) {
@@ -4673,7 +4673,7 @@
   }
 
   function normalizeUserTextForMatch(text) {
-    return stripSystemInjections(String(text || '').replace(/^Fleet deployed:\s+(?=\S)/i, '')).replace(/\r\n?/g, '\n').replace(/^⚡\s*/, '').replace(/^\/fleet\s+(?=\S)/i, '').trim();
+    return stripSystemInjections(String(text || '').replace(/^Fleet deployed:\s+(?=\S)/i, '')).replace(/\r\n?/g, '\n').replace(/^⚡\s*/, '').replace(/^\/(?:fleet|team)\s+(?=\S)/i, '').trim();
   }
 
   function renderUserMessageContent(container, rawText) {
@@ -7868,9 +7868,10 @@
   };
 
   const { bindComposerMenu, closeComposerMenu, createCopilotQuotaSection, createCopilotFleetSection, createRelaySessionController } = window.HubComposerMenus;
+  const fleetAdapterFor = (s) => (s ? (getHostInfo(s.hostId)?.adapterType || s.agentType) : getHostInfo(state.selectedHostId)?.adapterType) || '';
   const fleetSection = createCopilotFleetSection({
-    menu: els.composerMoreMenu, button: els.composerMoreBtn, chip: document.getElementById('composer-fleet-chip'), getActiveSession, onChange: () => renderCopilotQuota(),
-    isAvailable: (s) => !embedMode && !state.gameRoom?.active && (s ? !isRoomSession(s) && !s.archivedAt && !s.isSuperMaster && !isReadonlyWatchSession(s) && (getHostInfo(s.hostId)?.adapterType || s.agentType) === 'copilot-cli' : getHostInfo(state.selectedHostId)?.adapterType === 'copilot-cli'),
+    menu: els.composerMoreMenu, button: els.composerMoreBtn, chip: document.getElementById('composer-fleet-chip'), getActiveSession, getAdapterType: fleetAdapterFor, onChange: () => renderCopilotQuota(),
+    isAvailable: (s) => !embedMode && !state.gameRoom?.active && (!s || (!isRoomSession(s) && !s.archivedAt && !s.isSuperMaster && !isReadonlyWatchSession(s))) && ['copilot-cli', 'dsh'].includes(fleetAdapterFor(s)),
   });
   const relaySection = createRelaySessionController({
     menu: els.composerMoreMenu, button: els.composerMoreBtn, state, els, relayStore, embedMode,

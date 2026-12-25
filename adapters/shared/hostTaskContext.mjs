@@ -9,7 +9,7 @@ const LEADING_SYSTEM_INJECTION_RE =
 const ATTACHMENT_BRIDGE_PREFIX_RE =
   /^\s*\[用户通过网页上传的附件已下载到本地工作目录，请直接用文件工具读取处理\]\r?\n(?:- [^\r\n]*(?:\r?\n|$))*/;
 const SUPER_MASTER_PROMPT_WRAPPER_RE =
-  /^\s*\[Super Master 总助手行为约束\][\s\S]*?\[人类当前提问\]\s*/;
+  /^\s*\[(?:Super Master 总助手行为约束|Agent Teams? 模式已开启|Agent Team \/ 并行编排模式已开启)\][\s\S]*?\[人类当前提问\]\s*/;
 
 export function stripSystemInjections(text) {
   const cleaned = stripVTControlCharacters(String(text || '')).replace(SYSTEM_INJECTION_BLOCK_RE, '')

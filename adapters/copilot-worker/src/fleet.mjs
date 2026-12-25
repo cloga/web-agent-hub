@@ -1,6 +1,6 @@
 export function stripFleetSlashPrefix(text) {
   const raw = String(text || '');
-  const match = raw.match(/^\s*\/fleet(?:\s+([\s\S]*))?$/i);
+  const match = raw.match(/^\s*\/(?:fleet|team)(?:\s+([\s\S]*))?$/i);
   return match ? String(match[1] || '').trim() : raw;
 }
 

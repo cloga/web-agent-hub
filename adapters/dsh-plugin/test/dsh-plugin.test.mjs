@@ -6936,3 +6936,41 @@ test('WebAgentHubBridge (dsh): ordinary 1:1 direct chat suppresses synthetic pre
   }
 });
 
+test('DSH Agent Team directive strips /team and /fleet prefixes, detects ctx.agentTeams, and degrades cleanly', async () => {
+  const { resolveDshAgentTeamDirective, stripTeamSlashPrefix } = await import('../src/agentTeam.mjs');
+  assert.equal(stripTeamSlashPrefix('/team split api and web'), 'split api and web');
+  assert.equal(stripTeamSlashPrefix('  /FLEET\ncheck both'), 'check both');
+  assert.equal(stripTeamSlashPrefix('/team'), '');
+  assert.equal(stripTeamSlashPrefix('plain prompt'), 'plain prompt');
+
+  const fakeAgent = { id: 'lead-1' };
+  const teamCtx = { get: (k) => (k === 'agentTeams' ? { tryMembership: (a) => (a === fakeAgent ? { role: 'lead' } : undefined) } : undefined) };
+  const native = resolveDshAgentTeamDirective({ ctx: teamCtx, agent: fakeAgent, fleetMode: true });
+  assert.equal(native.active, true);
+  assert.equal(native.mode, 'agent_team');
+  assert.match(native.directive, /spawn_teammate/);
+  assert.match(native.directive, /team_task_create/);
+
+  // Fallback when optional experimental agentTeams service is not loaded
+  const fallback = resolveDshAgentTeamDirective({ ctx: { get: () => undefined }, agent: fakeAgent, fleetMode: true });
+  assert.equal(fallback.active, true);
+  assert.equal(fallback.mode, 'subagent_fallback');
+  assert.match(fallback.directive, /subagent/);
+
+  // Disabled in readonly/restricted, ask, isolated report, or when fleetMode is false
+  assert.equal(resolveDshAgentTeamDirective({ ctx: teamCtx, agent: fakeAgent, fleetMode: false }).active, false);
+  assert.equal(resolveDshAgentTeamDirective({ ctx: teamCtx, agent: fakeAgent, fleetMode: true, restricted: true }).active, false);
+  assert.equal(resolveDshAgentTeamDirective({ ctx: teamCtx, agent: fakeAgent, fleetMode: true, isSuperMasterAsk: true }).active, false);
+  assert.equal(resolveDshAgentTeamDirective({ ctx: teamCtx, agent: fakeAgent, fleetMode: true, isolatedReport: true }).active, false);
+
+  // Native history readback strips both Agent Teams and subagent fallback directive wrappers.
+  const { stripSystemInjections } = await import('../../shared/hostTaskContext.mjs');
+  assert.equal(stripSystemInjections(`${native.directive}\n\n[人类当前提问]\nbuild api and web`), 'build api and web');
+  assert.equal(stripSystemInjections(`${fallback.directive}\n\n[人类当前提问]\ncheck both`), 'check both');
+
+  // Copilot worker stripFleetSlashPrefix also strips /team for cross-adapter parity.
+  const { stripFleetSlashPrefix } = await import('../../copilot-worker/src/fleet.mjs');
+  assert.equal(stripFleetSlashPrefix('/team parallelize tests'), 'parallelize tests');
+  assert.equal(stripFleetSlashPrefix('/fleet parallelize tests'), 'parallelize tests');
+});
+

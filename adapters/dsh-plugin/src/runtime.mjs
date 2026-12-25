@@ -12,6 +12,7 @@ import { guardDshToolResult, resolveToolGuardConfig } from '../../shared/toolGua
 import { classifyToolFailure } from '../../shared/tool-telemetry.mjs';
 import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
 import { resolveWorkspaceMainDirectory } from './workspaceEnv.mjs';
+import { resolveDshAgentTeamDirective, stripTeamSlashPrefix } from './agentTeam.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
 import { isAdoMcpTool, isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
@@ -859,7 +860,7 @@ export function createCordisRunner(ctx) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', contextTier = '', isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', contextTier = '', fleetMode = false, isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
       if (contextTier === 'long_context') {
         // Upstream DSH Desktop agent.model.select() only supports { provider, model, reasoningEffort };
         // no contextTier seam exists in DSH Cordis runtime yet, so fall back to the host's default window.
@@ -1220,14 +1221,10 @@ export function createCordisRunner(ctx) {
           }
           signal.addEventListener('abort', onAbort, { once: true });
           activeByDshSession.set(effectiveSessionId, activeTurn);
-          const cleanSysPrompt = [
-            typeof systemPrompt === 'string' ? systemPrompt.trim() : '',
-            toolPolicyPrompt({ executionMode, localEditPolicy }),
-            interactiveWrap?.instructions,
-          ].filter(Boolean).join('\n\n');
-          const withSystemPrompt = cleanSysPrompt
-            ? `${cleanSysPrompt}\n\n[人类当前提问]\n${prompt}`
-            : prompt;
+          const teamPlan = resolveDshAgentTeamDirective({ ctx, agent, fleetMode, restricted, isSuperMasterAsk, isolatedReport });
+          const effectivePrompt = (teamPlan.active ? stripTeamSlashPrefix(prompt) : '') || prompt;
+          const cleanSysPrompt = [typeof systemPrompt === 'string' ? systemPrompt.trim() : '', toolPolicyPrompt({ executionMode, localEditPolicy }), teamPlan.directive, interactiveWrap?.instructions].filter(Boolean).join('\n\n');
+          const withSystemPrompt = cleanSysPrompt ? `${cleanSysPrompt}\n\n[人类当前提问]\n${effectivePrompt}` : effectivePrompt;
           const finalPrompt = member && member.systemPromptHint
             ? `[家庭成员指引: ${member.systemPromptHint}]\n\n${withSystemPrompt}`
             : withSystemPrompt;
