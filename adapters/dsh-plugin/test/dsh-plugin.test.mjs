@@ -6962,5 +6962,15 @@ test('DSH Agent Team directive strips /team and /fleet prefixes, detects ctx.age
   assert.equal(resolveDshAgentTeamDirective({ ctx: teamCtx, agent: fakeAgent, fleetMode: true, restricted: true }).active, false);
   assert.equal(resolveDshAgentTeamDirective({ ctx: teamCtx, agent: fakeAgent, fleetMode: true, isSuperMasterAsk: true }).active, false);
   assert.equal(resolveDshAgentTeamDirective({ ctx: teamCtx, agent: fakeAgent, fleetMode: true, isolatedReport: true }).active, false);
+
+  // Native history readback strips both Agent Teams and subagent fallback directive wrappers.
+  const { stripSystemInjections } = await import('../../shared/hostTaskContext.mjs');
+  assert.equal(stripSystemInjections(`${native.directive}\n\n[人类当前提问]\nbuild api and web`), 'build api and web');
+  assert.equal(stripSystemInjections(`${fallback.directive}\n\n[人类当前提问]\ncheck both`), 'check both');
+
+  // Copilot worker stripFleetSlashPrefix also strips /team for cross-adapter parity.
+  const { stripFleetSlashPrefix } = await import('../../copilot-worker/src/fleet.mjs');
+  assert.equal(stripFleetSlashPrefix('/team parallelize tests'), 'parallelize tests');
+  assert.equal(stripFleetSlashPrefix('/fleet parallelize tests'), 'parallelize tests');
 });
 

@@ -423,7 +423,7 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
         await moreMenu.waitFor({ state: 'visible' });
         assert.equal(await page.locator(':focus').getAttribute('data-mode'), 'autopilot');
         assert.equal(await moreMenu.locator('#composer-relay-group').isVisible(), false, 'locked session hides Pure Relay toggle');
-        const moreStyles = await assertMenuTypography(moreMenu, width, 5);
+        const moreStyles = await assertMenuTypography(moreMenu, width, 6);
         assert.ok(await moreMenu.getByRole('group').evaluateAll((groups) => groups.length >= 2
           && parseFloat(getComputedStyle(groups[0]).borderTopWidth) === 0
           && groups.slice(1).every((group) => parseFloat(getComputedStyle(group).borderTopWidth) > 0)),
@@ -594,7 +594,7 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
           }
           if (width <= 390) await more.tap();
           else await more.click();
-          await assertMenuTypography(moreMenu, width, 5);
+          await assertMenuTypography(moreMenu, width, 6);
           if (process.env.COMPOSER_SCREENSHOT_DIR) {
             await page.screenshot({ path: path.join(process.env.COMPOSER_SCREENSHOT_DIR, `${theme}-${width}-more.png`) });
           }
