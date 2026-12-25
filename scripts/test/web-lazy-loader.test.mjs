@@ -13,6 +13,7 @@ test('web/index.html declares game-room scripts as lazy-loaded in dependency ord
   const lazyMatches = [...indexHtml.matchAll(/<script\s+type="text\/x-lazy-script"\s+data-lazy-group="game-room"\s+src="([^"]+)"><\/script>/g)]
     .map((m) => m[1]);
   assert.deepEqual(lazyMatches, [
+    '/game-characters.js',
     '/game-audio-controls.js',
     '/werewolf-audio.js',
     '/werewolf-stage.js',
@@ -21,6 +22,27 @@ test('web/index.html declares game-room scripts as lazy-loaded in dependency ord
     '/cabin-auction.js',
     '/game-room.js',
   ]);
+});
+
+test('GameCharacters resolves existing transparent PNG character sprites for Werewolf and personas', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'web', 'game-characters.js'), 'utf8');
+  const sandbox = { window: {} };
+  vm.runInNewContext(src, sandbox);
+  const { resolveSpriteUrl, PERSONA_SPRITES, WEREWOLF_ROLE_SPRITES } = sandbox.window.GameCharacters;
+  const allUrls = new Set([
+    ...Object.values(PERSONA_SPRITES),
+    ...Object.values(WEREWOLF_ROLE_SPRITES),
+    resolveSpriteUrl({ gameType: 'werewolf' }),
+  ]);
+  assert.equal(allUrls.size, 12);
+  for (const url of allUrls) {
+    const filePath = path.join(ROOT, 'web', url.replace(/^\//, ''));
+    const bytes = fs.readFileSync(filePath);
+    assert.equal(bytes.subarray(0, 4).toString('hex'), '89504e47', `${url} must be a valid PNG`);
+  }
+  assert.equal(resolveSpriteUrl({ gameType: 'werewolf', role: 'wolf' }), '/assets/characters/ww-wolf.png');
+  assert.equal(resolveSpriteUrl({ gameType: 'werewolf', role: '' }), '/assets/characters/ww-mystery.png');
+  assert.equal(resolveSpriteUrl({ personaKey: '逻辑派' }), '/assets/characters/persona-logic.png');
 });
 
 test('HubLazyLoader loads scripts sequentially, caches success, and clears cache on failure', async () => {

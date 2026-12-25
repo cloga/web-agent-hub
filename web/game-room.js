@@ -1940,73 +1940,13 @@
     }
 
     function createGamePersonaAvatarSvg(personaKey) {
-      const svg = svgEl('svg', {
-        viewBox: '0 0 48 48',
-        fill: 'none',
-        class: 'game-persona-svg',
-        'aria-hidden': 'true',
-      });
-      // Soft geometric backdrop badge
-      svg.appendChild(svgEl('circle', { cx: 24, cy: 24, r: 22, class: 'gp-bg' }));
-
-      if (personaKey === 'logic') {
-        // 逻辑派: crisp head + geometric glasses + analytical brow
-        svg.appendChild(svgEl('path', { d: 'M12 40c1.5-6.5 6.2-10 12-10s10.5 3.5 12 10', class: 'gp-body' }));
-        svg.appendChild(svgEl('circle', { cx: 24, cy: 20, r: 9.5, class: 'gp-head' }));
-        svg.appendChild(svgEl('rect', { x: 15.5, y: 17.5, width: 7, height: 5, rx: 1.8, class: 'gp-stroke', 'stroke-width': 1.8 }));
-        svg.appendChild(svgEl('rect', { x: 25.5, y: 17.5, width: 7, height: 5, rx: 1.8, class: 'gp-stroke', 'stroke-width': 1.8 }));
-        svg.appendChild(svgEl('line', { x1: 22.5, y1: 20, x2: 25.5, y2: 20, class: 'gp-stroke', 'stroke-width': 1.6 }));
-        svg.appendChild(svgEl('circle', { cx: 19, cy: 20, r: 1.2, class: 'gp-eye' }));
-        svg.appendChild(svgEl('circle', { cx: 29, cy: 20, r: 1.2, class: 'gp-eye' }));
-        svg.appendChild(svgEl('line', { x1: 20.5, y1: 25.3, x2: 27.5, y2: 25.3, class: 'gp-stroke', 'stroke-width': 1.6, 'stroke-linecap': 'round' }));
-      } else if (personaKey === 'direct') {
-        // 直球派: dynamic spiky crest + bright eyes + confident open smile
-        svg.appendChild(svgEl('path', { d: 'M12 40c1.5-6.5 6.2-10 12-10s10.5 3.5 12 10', class: 'gp-body' }));
-        svg.appendChild(svgEl('path', { d: 'M15 16l4-6 5 4 5-4 4 6', class: 'gp-accent-fill' }));
-        svg.appendChild(svgEl('circle', { cx: 24, cy: 21, r: 9, class: 'gp-head' }));
-        svg.appendChild(svgEl('circle', { cx: 20.5, cy: 20, r: 1.7, class: 'gp-eye' }));
-        svg.appendChild(svgEl('circle', { cx: 27.5, cy: 20, r: 1.7, class: 'gp-eye' }));
-        svg.appendChild(svgEl('path', { d: 'M19.5 24.5c1.3 2.2 7.7 2.2 9 0', class: 'gp-stroke', 'stroke-width': 1.9, 'stroke-linecap': 'round' }));
-      } else if (personaKey === 'actor') {
-        // 爱演戏: theatrical half-mask + playful wink + star glint
-        svg.appendChild(svgEl('path', { d: 'M12 40c1.5-6.5 6.2-10 12-10s10.5 3.5 12 10', class: 'gp-body' }));
-        svg.appendChild(svgEl('circle', { cx: 24, cy: 21, r: 9.2, class: 'gp-head' }));
-        svg.appendChild(svgEl('path', { d: 'M14.5 18.5c2.5-2.8 6.5-2.6 9.5-.8 3-1.8 7-2 9.5.8-.7 3.4-3.4 4.6-6.2 4.2-1.4-.2-2.4-.9-3.3-1.8-.9.9-1.9 1.6-3.3 1.8-2.8.4-5.5-.8-6.2-4.2z', class: 'gp-accent-fill' }));
-        svg.appendChild(svgEl('circle', { cx: 20, cy: 19.6, r: 1.3, class: 'gp-head' }));
-        svg.appendChild(svgEl('path', { d: 'M26.5 19.8c1-.9 2.2-.9 3.2 0', class: 'gp-head-stroke', 'stroke-width': 1.6, 'stroke-linecap': 'round' }));
-        svg.appendChild(svgEl('path', { d: 'M20.5 25.5c1.8 1.5 5.2 1.5 7 0', class: 'gp-stroke', 'stroke-width': 1.7, 'stroke-linecap': 'round' }));
-        svg.appendChild(svgEl('path', { d: 'M36 10l1 2.2 2.2 1-2.2 1-1 2.2-1-2.2-2.2-1 2.2-1z', class: 'gp-accent-fill' }));
-      } else if (personaKey === 'cautious') {
-        // 谨慎派: hooded silhouette + observant eyes + steady expression
-        svg.appendChild(svgEl('path', { d: 'M11 40c1-8.5 5.5-25 13-25s12 16.5 13 25', class: 'gp-body' }));
-        svg.appendChild(svgEl('circle', { cx: 24, cy: 21.5, r: 8.2, class: 'gp-head' }));
-        svg.appendChild(svgEl('path', { d: 'M16.5 18.5h15', class: 'gp-stroke', 'stroke-width': 1.5, 'stroke-linecap': 'round' }));
-        svg.appendChild(svgEl('circle', { cx: 20.8, cy: 21.5, r: 1.4, class: 'gp-eye' }));
-        svg.appendChild(svgEl('circle', { cx: 27.2, cy: 21.5, r: 1.4, class: 'gp-eye' }));
-        svg.appendChild(svgEl('path', { d: 'M21.5 25.8h5', class: 'gp-stroke', 'stroke-width': 1.6, 'stroke-linecap': 'round' }));
-      } else if (personaKey === 'counter') {
-        // 反咬派: sharp fox-like geometric ears + keen angled eyes + sly grin
-        svg.appendChild(svgEl('path', { d: 'M12 40c1.5-6.5 6.2-10 12-10s10.5 3.5 12 10', class: 'gp-body' }));
-        svg.appendChild(svgEl('polygon', { points: '15,18 14,9 21,14', class: 'gp-accent-fill' }));
-        svg.appendChild(svgEl('polygon', { points: '33,18 34,9 27,14', class: 'gp-accent-fill' }));
-        svg.appendChild(svgEl('circle', { cx: 24, cy: 21, r: 9, class: 'gp-head' }));
-        svg.appendChild(svgEl('path', { d: 'M18 18.2l4 1.3M30 18.2l-4 1.3', class: 'gp-stroke', 'stroke-width': 1.7, 'stroke-linecap': 'round' }));
-        svg.appendChild(svgEl('circle', { cx: 20.5, cy: 20.6, r: 1.4, class: 'gp-eye' }));
-        svg.appendChild(svgEl('circle', { cx: 27.5, cy: 20.6, r: 1.4, class: 'gp-eye' }));
-        svg.appendChild(svgEl('path', { d: 'M20 25.5c2.2 1.2 5.4.8 7.5-1', class: 'gp-stroke', 'stroke-width': 1.8, 'stroke-linecap': 'round' }));
-      } else if (personaKey === 'human') {
-        // 人类玩家: warm crown crest + friendly eyes + bright smile
-        svg.appendChild(svgEl('path', { d: 'M12 40c1.5-6.5 6.2-10 12-10s10.5 3.5 12 10', class: 'gp-body' }));
-        svg.appendChild(svgEl('path', { d: 'M17 13.5l2.5-4 4.5 3 4.5-3 2.5 4z', class: 'gp-accent-fill' }));
-        svg.appendChild(svgEl('circle', { cx: 24, cy: 21, r: 9, class: 'gp-head' }));
-        svg.appendChild(svgEl('circle', { cx: 20.5, cy: 20.2, r: 1.5, class: 'gp-eye' }));
-        svg.appendChild(svgEl('circle', { cx: 27.5, cy: 20.2, r: 1.5, class: 'gp-eye' }));
-        svg.appendChild(svgEl('path', { d: 'M19.8 24.4c1.4 2 7 2 8.4 0', class: 'gp-stroke', 'stroke-width': 1.8, 'stroke-linecap': 'round' }));
-      } else {
-        // moderator / host mic icon
-        svg.appendChild(svgEl('rect', { x: 19, y: 11, width: 10, height: 15, rx: 5, class: 'gp-accent-fill' }));
-        svg.appendChild(svgEl('path', { d: 'M15 22a9 9 0 0 0 18 0M24 31v5M19 36h10', class: 'gp-stroke', 'stroke-width': 2.2, 'stroke-linecap': 'round' }));
+      if (personaKey && personaKey !== 'moderator' && window.GameCharacters?.createSprite) {
+        return window.GameCharacters.createSprite({ personaKey, size: 'avatar' });
       }
+      const svg = svgEl('svg', { viewBox: '0 0 48 48', fill: 'none', class: 'game-persona-svg', 'aria-hidden': 'true' });
+      svg.appendChild(svgEl('circle', { cx: 24, cy: 24, r: 22, class: 'gp-bg' }));
+      svg.appendChild(svgEl('rect', { x: 19, y: 11, width: 10, height: 15, rx: 5, class: 'gp-accent-fill' }));
+      svg.appendChild(svgEl('path', { d: 'M15 22a9 9 0 0 0 18 0M24 31v5M19 36h10', class: 'gp-stroke', 'stroke-width': 2.2, 'stroke-linecap': 'round' }));
       return svg;
     }
 
