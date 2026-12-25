@@ -15,6 +15,10 @@ const bash = process.platform === 'win32' ? path.join(process.env.ProgramFiles |
 const run = promisify(execFile);
 const hasBash = spawnSync(bash, ['--version'], { stdio: 'ignore' }).status === 0;
 
+test('Linux installer uses LF line endings even in a Windows checkout', async () => {
+  assert.doesNotMatch(await readFile(script, 'utf8'), /\r/);
+});
+
 test('Linux installer has valid Bash syntax and renders distinct units without changing the home directory', {
   skip: !hasBash && 'Bash is unavailable',
 }, async (t) => {
