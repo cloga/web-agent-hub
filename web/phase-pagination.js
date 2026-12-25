@@ -1,0 +1,215 @@
+(() => {
+  'use strict';
+
+  const MAX_EMPTY_PHASE_HOPS = 4;
+
+  function cleanId(value) {
+    return typeof value === 'string' ? value.trim() : '';
+  }
+
+  function supportsCrossPhasePagination(activeSession, { isProjectLead, isArchivedChatPhase } = {}) {
+    if (!activeSession || typeof activeSession !== 'object') return false;
+    if (typeof isArchivedChatPhase === 'function' && isArchivedChatPhase(activeSession)) return false;
+    return Boolean(activeSession.isSuperMaster || (typeof isProjectLead === 'function' && isProjectLead(activeSession)));
+  }
+
+  function findPhaseSession(sessionId, { activeSession, sessions = [], phaseSessions } = {}) {
+    const id = cleanId(sessionId);
+    if (!id) return null;
+    if (phaseSessions && phaseSessions instanceof Map && phaseSessions.has(id)) {
+      return phaseSessions.get(id);
+    }
+    if (activeSession?.sessionId === id) return activeSession;
+    return (Array.isArray(sessions) ? sessions : []).find((s) => s && s.sessionId === id) || null;
+  }
+
+  function resolvePreviousPhaseId(currentPhaseId, {
+    activeSession,
+    sessions = [],
+    messages = [],
+    paging = null,
+    isProjectLead,
+    isArchivedChatPhase,
+    projectPhaseInView,
+  } = {}) {
+    if (!supportsCrossPhasePagination(activeSession, { isProjectLead, isArchivedChatPhase })) return '';
+    const curId = cleanId(currentPhaseId) || cleanId(activeSession.sessionId);
+    if (!curId) return '';
+    const visited = paging?.loadedPhaseIds instanceof Set ? paging.loadedPhaseIds : new Set();
+    const curSession = findPhaseSession(curId, {
+      activeSession,
+      sessions,
+      phaseSessions: paging?.phaseSessions,
+    });
+    let candidate = cleanId(curSession?.previousSessionId);
+    if (!candidate && Array.isArray(messages)) {
+      for (const m of messages) {
+        if (!m || m.role !== 'system' || !m.resetMeta) continue;
+        const owner = cleanId(m._phaseSessionId) || cleanId(activeSession.sessionId);
+        if (owner !== curId) continue;
+        const prev = cleanId(m.resetMeta.previousSessionId);
+        if (prev) {
+          candidate = prev;
+          break;
+        }
+      }
+    }
+    if (!candidate || candidate === curId || candidate === activeSession.sessionId || visited.has(candidate)) {
+      return '';
+    }
+    if (typeof isProjectLead === 'function' && isProjectLead(activeSession)
+      && typeof projectPhaseInView === 'function' && !projectPhaseInView(activeSession, candidate)) {
+      return '';
+    }
+    return candidate;
+  }
+
+  function tagPhaseMessages(messages, sessionId, phaseOrder = 0) {
+    const list = Array.isArray(messages) ? messages : [];
+    if (!phaseOrder) return list;
+    return list.map((msg) => (msg && typeof msg === 'object'
+      ? {
+        ...msg,
+        _phaseOrder: phaseOrder,
+        _phaseSessionId: sessionId,
+        sessionId: msg.sessionId || sessionId,
+      }
+      : msg));
+  }
+
+  function getEarlierPagePlan(paging, ctx) {
+    if (!paging || typeof paging !== 'object') {
+      return { canLoad: false, isCrossPhase: false, targetSessionId: '', beforeCursor: null, label: '' };
+    }
+    const activeId = cleanId(ctx?.activeSessionId || ctx?.activeSession?.sessionId);
+    if (!activeId) {
+      return { canLoad: false, isCrossPhase: false, targetSessionId: '', beforeCursor: null, label: '' };
+    }
+    const cursorSessionId = cleanId(paging.cursorSessionId) || activeId;
+    if (paging.hasMore && paging.nextBeforeCursor) {
+      return {
+        canLoad: true,
+        isCrossPhase: false,
+        targetSessionId: cursorSessionId,
+        beforeCursor: paging.nextBeforeCursor,
+        label: '加载更早消息',
+      };
+    }
+    const prevPhaseId = resolvePreviousPhaseId(cursorSessionId, { ...ctx, paging });
+    if (prevPhaseId) {
+      return {
+        canLoad: true,
+        isCrossPhase: true,
+        targetSessionId: prevPhaseId,
+        beforeCursor: null,
+        label: '加载上一阶段消息',
+      };
+    }
+    return { canLoad: false, isCrossPhase: false, targetSessionId: '', beforeCursor: null, label: '' };
+  }
+
+  async function fetchEarlierPage(paging, ctx, api) {
+    const plan = getEarlierPagePlan(paging, ctx);
+    if (!plan.canLoad) return null;
+
+    if (!plan.isCrossPhase) {
+      const data = await api(
+        `/api/sessions/${encodeURIComponent(plan.targetSessionId)}/messages?limit=60&before=${encodeURIComponent(plan.beforeCursor)}`,
+      );
+      const order = Number(paging.phaseOrder || 0);
+      return {
+        sessionId: plan.targetSessionId,
+        phaseOrder: order,
+        isCrossPhase: false,
+        session: data?.session || null,
+        messages: tagPhaseMessages(data?.messages, plan.targetSessionId, order),
+        hasMore: Boolean(data?.hasMore),
+        nextBeforeCursor: data?.nextBeforeCursor || null,
+        visitedIds: [],
+      };
+    }
+
+    const visitedIds = [];
+    const fetchedSessions = new Map(paging.phaseSessions instanceof Map ? paging.phaseSessions : []);
+    const localVisited = new Set(paging.loadedPhaseIds instanceof Set ? paging.loadedPhaseIds : []);
+    let targetId = plan.targetSessionId;
+    let nextOrder = Number(paging.phaseOrder || 0);
+
+    for (let hop = 0; hop < MAX_EMPTY_PHASE_HOPS && targetId; hop += 1) {
+      nextOrder -= 1;
+      localVisited.add(targetId);
+      visitedIds.push(targetId);
+      const data = await api(`/api/sessions/${encodeURIComponent(targetId)}/messages?limit=60`);
+      if (data?.session?.sessionId) fetchedSessions.set(data.session.sessionId, data.session);
+      const tagged = tagPhaseMessages(data?.messages, targetId, nextOrder);
+      if (tagged.length > 0 || data?.hasMore) {
+        return {
+          sessionId: targetId,
+          phaseOrder: nextOrder,
+          isCrossPhase: true,
+          session: data?.session || null,
+          messages: tagged,
+          hasMore: Boolean(data?.hasMore),
+          nextBeforeCursor: data?.nextBeforeCursor || null,
+          visitedIds,
+          fetchedSessions,
+        };
+      }
+      targetId = resolvePreviousPhaseId(targetId, {
+        ...ctx,
+        paging: { ...paging, loadedPhaseIds: localVisited, phaseSessions: fetchedSessions },
+      });
+    }
+
+    return {
+      sessionId: visitedIds.at(-1) || plan.targetSessionId,
+      phaseOrder: nextOrder,
+      isCrossPhase: true,
+      session: null,
+      messages: [],
+      hasMore: false,
+      nextBeforeCursor: null,
+      visitedIds,
+      fetchedSessions,
+    };
+  }
+
+  function applyEarlierPageResult(paging, result) {
+    if (!paging || !result) return;
+    if (result.isCrossPhase) {
+      paging.cursorSessionId = result.sessionId;
+      paging.phaseOrder = result.phaseOrder;
+      if (!(paging.loadedPhaseIds instanceof Set)) paging.loadedPhaseIds = new Set();
+      for (const id of result.visitedIds || []) paging.loadedPhaseIds.add(id);
+      if (!(paging.phaseSessions instanceof Map)) paging.phaseSessions = new Map();
+      if (result.fetchedSessions instanceof Map) {
+        for (const [k, v] of result.fetchedSessions.entries()) paging.phaseSessions.set(k, v);
+      }
+    }
+    paging.hasMore = Boolean(result.hasMore);
+    paging.nextBeforeCursor = result.nextBeforeCursor || null;
+    paging.viewingOlder = true;
+  }
+
+  function samePhaseScope(a, b) {
+    return (a?._phaseSessionId || '') === (b?._phaseSessionId || '');
+  }
+
+  function comparePhaseOrder(a, b) {
+    return Number(a?._phaseOrder || 0) - Number(b?._phaseOrder || 0);
+  }
+
+  const api = Object.freeze({
+    supportsCrossPhasePagination,
+    resolvePreviousPhaseId,
+    tagPhaseMessages,
+    getEarlierPagePlan,
+    fetchEarlierPage,
+    applyEarlierPageResult,
+    samePhaseScope,
+    comparePhaseOrder,
+  });
+
+  if (typeof window !== 'undefined') window.HubPhasePagination = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+})();
