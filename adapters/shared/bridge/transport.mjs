@@ -6,6 +6,7 @@ import { ADO_PR_LIFECYCLE_CONTRACT_VERSION } from '../adoPr.mjs';
 import { UNIFIED_PREMERGE_CONTRACT_VERSION } from '../premerge.mjs';
 import { createWsLivenessController } from './wsLiveness.mjs';
 import { sanitizeBroadcastTurnTelemetry } from './relayHistory.mjs';
+import { detectHostOsInfo } from './host-telemetry.mjs';
 
 export const DEFERRED_DRAINING_STEER_GRACE_MS = 8000;
 
@@ -278,6 +279,7 @@ export const transportMethods = {
         })),
         version: this.version,
         machine: this.machine,
+        ...detectHostOsInfo(),
         startedAt: this.startedAt,
         ...(this.runner?.askAttemptEvidence === true ? { askRuntimeId: this.askRuntimeId } : {}),
         models: Array.isArray(modelsResult)

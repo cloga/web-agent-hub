@@ -1,3 +1,29 @@
+import fs from 'node:fs';
+
+let cachedHostOsInfo = null;
+
+export function parseLinuxOsDistro(osReleaseText) {
+  if (typeof osReleaseText !== 'string' || !osReleaseText) return '';
+  const match = osReleaseText.match(/^\s*ID\s*=\s*"?([a-zA-Z0-9._-]+)"?\s*$/m);
+  return match ? match[1].toLowerCase().slice(0, 24) : '';
+}
+
+export function detectHostOsInfo({ platform = process.platform, readFileSync = fs.readFileSync, useCache = true } = {}) {
+  const canCache = useCache && platform === process.platform && readFileSync === fs.readFileSync;
+  if (canCache && cachedHostOsInfo) return cachedHostOsInfo;
+  const osPlatform = String(platform || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '').slice(0, 24);
+  let osDistro = '';
+  if (osPlatform === 'linux') {
+    try { osDistro = parseLinuxOsDistro(readFileSync('/etc/os-release', 'utf8')); } catch {}
+  }
+  const info = {
+    ...(osPlatform ? { osPlatform } : {}),
+    ...(osDistro ? { osDistro } : {}),
+  };
+  if (canCache) cachedHostOsInfo = info;
+  return info;
+}
+
 export function buildGetHostTelemetryTool(bridge, {
   sessionId,
   onTool = null,
