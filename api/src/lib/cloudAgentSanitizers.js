@@ -8,6 +8,7 @@ const HOST_CAPABILITY_BOOLEAN_FLAGS = [
   'unifiedPremerge',
   'sdkAvailable',
   'relayOnly',
+  'sessionPrune',
   'supportsFileFetch',
   'supportsFiles',
   'supportsAttachments',

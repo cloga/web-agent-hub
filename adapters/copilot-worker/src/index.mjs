@@ -9,6 +9,7 @@ import { resolveAdapterRelayOnly } from '../../shared/bridge/relay.mjs';
 import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.mjs';
 import { loadCopilotSdk } from './sdkLoader.mjs';
 import { sanitizeRelayText } from './sanitize.mjs';
+import { countLocalSessionDirs, pruneLocalSessions } from './sessionPruner.mjs';
 
 function readWorkerPackageVersion() {
   try {
@@ -453,6 +454,23 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
       return historyStore.getJournalBytes(effectiveSid);
     },
     onSessionBound,
+    getLocalSessionCount: () => countLocalSessionDirs(sessionStateRoot),
+    onPruneLocalSessions: (opts = {}) => {
+      const mappedActive = [];
+      for (const sid of opts.activeSessionIds || []) {
+        const mapped = resolveMappedCopilotSessionId(sid);
+        if (mapped) mappedActive.push(mapped);
+      }
+      return pruneLocalSessions({
+        root: sessionStateRoot,
+        dryRun: opts.dryRun !== false,
+        activeSessionIds: [...(opts.activeSessionIds || []), ...mappedActive],
+        exemptSessionIds: opts.exemptSessionIds || [],
+        emptyMaxAgeDays: opts.emptyMaxAgeDays,
+        maxAgeDays: opts.maxAgeDays,
+        maxDelete: opts.maxDelete,
+      });
+    },
     runner,
     copilotAuthController,
     ...overrides,
