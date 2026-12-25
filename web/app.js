@@ -3967,7 +3967,7 @@
         }
         wsSessions.sort((a, b) => toEpochMs(b.updatedAt) - toEpochMs(a.updatedAt));
         const retainedWsSessions = window.HubSidebarCollapse.retainRecentWorkspaceSessions(wsSessions, {
-          isExempt: (item) => isItemActive(item) || item.busy || currentFavorites().keys.has(hubFavorites.favoriteKey(host.hostId, item.dshSessionId, item.hubSessionId)),
+          isExempt: (item) => isItemActive(item) || item.busy || hubFavorites.isFavorited(host.hostId, item.dshSessionId, item.hubSessionId),
         });
         const hasActive = isMachineViewActive && activeSession?.hostId === host.hostId
           && (retainedWsSessions.some(isItemActive) || activeSession.workspaceId === ws.workspaceId);
@@ -3979,18 +3979,12 @@
       const looseSessions = window.HubSidebarCollapse.retainRecentWorkspaceSessions(
         hostSessions.filter((s) => !matchedWebIds.has(s.sessionId) && !s.isSuperMaster)
           .sort((a, b) => toEpochMs(b.updatedAt || b.createdAt) - toEpochMs(a.updatedAt || a.createdAt)),
-        { isExempt: (s) => s.sessionId === state.activeSessionId || Boolean(s.busy) || currentFavorites().keys.has(hubFavorites.favoriteKey(host.hostId, s.dshSessionId, s.sessionId)) },
+        { isExempt: (s) => s.sessionId === state.activeSessionId || Boolean(s.busy) || hubFavorites.isFavorited(host.hostId, s.dshSessionId, s.sessionId) },
       );
       const looseWsKey = `${host.hostId}:__web_loose__`;
       const looseHasActive = isMachineViewActive && looseSessions.some((s) => s.sessionId === state.activeSessionId);
-      let looseLatestUpdatedAt = 0;
-      for (const s of looseSessions) {
-        const ts = toEpochMs(s.updatedAt || s.createdAt);
-        if (ts > looseLatestUpdatedAt) looseLatestUpdatedAt = ts;
-      }
-      if (syncedTree.length > 0 && looseSessions.length > 0) {
-        foldableWorkspaceKeys.push(looseWsKey);
-      }
+      const looseLatestUpdatedAt = looseSessions.reduce((max, s) => Math.max(max, toEpochMs(s.updatedAt || s.createdAt)), 0);
+      if (syncedTree.length > 0 && looseSessions.length > 0) foldableWorkspaceKeys.push(looseWsKey);
 
       const hasActiveInHost = preparedWorkspaces.some((pw) => pw.hasActive) || looseHasActive;
       let defaultRecentWsKey = '';

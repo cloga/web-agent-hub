@@ -123,7 +123,7 @@ test('per-workspace retention keeps 10 most recent direct sessions and auto-arch
 
   // Seed 13 non-empty direct sessions in ws-a with deterministic timestamps.
   const seededIds = [];
-  const baseMs = Date.parse('2026-12-20T00:00:00.000Z');
+  const baseMs = Date.now() - 60 * 60 * 1000;
   for (let i = 0; i < 13; i += 1) {
     const s = await store.createSession({
       memberId: 'alpha',
@@ -132,9 +132,9 @@ test('per-workspace retention keeps 10 most recent direct sessions and auto-arch
       title: `Chat ${i + 1}`,
       agentType: 'copilot-cli',
     });
-    const ts = new Date(baseMs + i * 60_000).toISOString();
-    await store.mutateSession(s.sessionId, () => ({ patch: { updatedAt: ts } }), { preserveUpdatedAt: true });
     await store.appendMessage(s.sessionId, { role: 'user', content: `msg ${i + 1}` });
+    const ts = new Date(baseMs + i * 60_000).toISOString();
+    store.sessions.get(s.sessionId).updatedAt = ts;
     seededIds.push(s.sessionId);
   }
 
@@ -231,4 +231,128 @@ test('sidebar retainRecentWorkspaceSessions caps at 10 while preserving exempt a
     Array.from(retained, (x) => x.id),
     ['s-1', 's-2', 's-3', 's-4', 's-5', 's-6', 's-7', 's-8', 's-9', 's-10', 's-13', 's-14', 's-15'],
   );
+
+  // Verify real HubFavorites.createFavoritesController().isFavorited integrates with >10 workspace items.
+  const favCode = fs.readFileSync(path.join(__dirname, '../../web/favorites.js'), 'utf8');
+  const favSandbox = { window: {}, document: {}, navigator: { onLine: true } };
+  vm.runInNewContext(favCode, favSandbox);
+  const favController = favSandbox.window.HubFavorites.createFavoritesController({
+    state: { member: { memberId: 'alpha' }, sessions: [], hosts: [], activeSessionId: null },
+    els: {},
+    embedMode: false,
+    loadFavoritesCollapsed: () => false,
+    saveFavoritesCollapsed: () => {},
+    renderSessions: () => {},
+    selectSession: () => {},
+    toggleSidebar: () => {},
+    refreshSessionsStatus: async () => {},
+    api: async () => ({}),
+    t: (k) => k,
+    formatRelativeTime: () => '',
+    createDragHandleIcon: () => ({}),
+    bindSidebarReorder: () => {},
+    getPendingModelPreference: () => null,
+  });
+  favController.currentFavorites().snapshot = {
+    memberId: 'alpha',
+    revision: 1,
+    items: [
+      { key: JSON.stringify(['s-14']), sessionId: 's-14' },
+      { key: JSON.stringify(['host-1', 'dsh-15']), hostId: 'host-1', dshSessionId: 'dsh-15' },
+    ],
+  };
+  const wsItems = Array.from({ length: 15 }, (_, idx) => ({
+    hubSessionId: idx === 14 ? '' : `s-${idx + 1}`,
+    dshSessionId: idx === 14 ? 'dsh-15' : '',
+    busy: idx === 12,
+  }));
+  const kept = retainRecentWorkspaceSessions(wsItems, {
+    isExempt: (item) => item.busy || favController.isFavorited('host-1', item.dshSessionId, item.hubSessionId),
+  });
+  assert.deepEqual(
+    Array.from(kept, (x) => x.hubSessionId || x.dshSessionId),
+    ['s-1', 's-2', 's-3', 's-4', 's-5', 's-6', 's-7', 's-8', 's-9', 's-10', 's-13', 's-14', 'dsh-15'],
+  );
+});
+
+test('retention and empty-chat reuse fail closed when favorites fail to load and honor mutateSession aborts', async (t) => {
+  const store = await setupFixture(t);
+  const {
+    tryReuseEmptyDirectSession,
+    enforceWorkspaceSessionRetention,
+  } = require('../src/lib/sessionRetention');
+
+  const seededIds = [];
+  const baseMs = Date.now() - 60 * 60 * 1000;
+  for (let i = 0; i < 12; i += 1) {
+    const s = await store.createSession({
+      memberId: 'alpha',
+      hostId: 'host-1',
+      workspaceId: 'ws-fail-closed',
+      title: i === 11 ? '新对话' : `Chat ${i + 1}`,
+      agentType: 'copilot-cli',
+    });
+    if (i < 11) {
+      await store.appendMessage(s.sessionId, { role: 'user', content: `msg ${i + 1}` });
+    }
+    const ts = new Date(baseMs + i * 60_000).toISOString();
+    store.sessions.get(s.sessionId).updatedAt = ts;
+    seededIds.push(s.sessionId);
+  }
+
+  // 1) Transient favorites error must fail closed: skip archiving and skip reuse.
+  const failingFavStore = Object.create(store);
+  failingFavStore.getSessionFavorites = async () => { throw new Error('transient table timeout'); };
+  const archiveWhenFavFails = await enforceWorkspaceSessionRetention({
+    store: failingFavStore,
+    memberId: 'alpha',
+    hostId: 'host-1',
+    workspaceId: 'ws-fail-closed',
+  });
+  assert.deepEqual(archiveWhenFavFails.archivedIds, []);
+  const archiveWhenNullRecord = await enforceWorkspaceSessionRetention({
+    store,
+    memberId: 'alpha',
+    hostId: 'host-1',
+    workspaceId: 'ws-fail-closed',
+    favoriteRecord: null,
+  });
+  assert.deepEqual(archiveWhenNullRecord.archivedIds, []);
+  const reuseWhenFavFails = await tryReuseEmptyDirectSession({
+    store: failingFavStore,
+    memberId: 'alpha',
+    hostId: 'host-1',
+    workspaceId: 'ws-fail-closed',
+    body: {},
+  });
+  assert.equal(reuseWhenFavFails, null);
+
+  // 2) Aborted mutateSession (e.g. candidate concurrently became busy) must not report reused or archived.
+  const abortingStore = Object.create(store);
+  abortingStore.mutateSession = async (sessionId, mutator) => {
+    const existing = await store.getSession(sessionId);
+    const busyCopy = { ...existing, queueActiveTurns: { 'turn-concurrent': {} } };
+    const outcome = mutator(busyCopy);
+    if (!outcome || outcome.abort) {
+      return { session: busyCopy, result: outcome ? outcome.result : null };
+    }
+    return store.mutateSession(sessionId, mutator);
+  };
+  const abortedReuse = await tryReuseEmptyDirectSession({
+    store: abortingStore,
+    memberId: 'alpha',
+    hostId: 'host-1',
+    workspaceId: 'ws-fail-closed',
+    body: {},
+  });
+  assert.equal(abortedReuse, null, 'aborted mutateSession must not return busy candidate as reused');
+
+  const abortedArchive = await enforceWorkspaceSessionRetention({
+    store: abortingStore,
+    memberId: 'alpha',
+    hostId: 'host-1',
+    workspaceId: 'ws-fail-closed',
+  });
+  assert.deepEqual(abortedArchive.archivedIds, [], 'aborted archive must not populate archivedIds');
+  assert.equal(abortedArchive.updatedById.size, 0, 'aborted archive must not populate updatedById');
 });

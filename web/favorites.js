@@ -205,6 +205,13 @@
       return linked?.key || JSON.stringify(sessionId ? [sessionId] : [hostId, dshSessionId]);
     }
 
+    function isFavorited(hostId, dshSessionId, sessionId) {
+      const items = currentFavorites().snapshot?.items;
+      if (!Array.isArray(items) || items.length === 0) return false;
+      const key = favoriteKey(hostId, dshSessionId, sessionId);
+      return items.some((item) => item.key === key);
+    }
+
     function createFavoriteStar(key, title, scope) {
       const view = currentFavorites();
       const saved = Boolean(view.snapshot?.items.some((item) => item.key === key));
@@ -517,6 +524,7 @@
       decorateMachineSessionItem,
       renderSection,
       startNewSessionFromFavorite,
+      isFavorited,
       isFavoriteSelected,
       hasActiveFavorite,
       onSessionDeleted,

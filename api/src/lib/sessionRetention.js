@@ -74,12 +74,19 @@ function isSessionFavorited(session, favoriteLookup) {
 
 async function resolveFavoriteLookup(store, memberId, favoriteRecord) {
   if (favoriteRecord !== undefined) {
+    if (favoriteRecord === null) return null;
     return buildFavoriteLookup(favoriteRecord);
   }
   if (!store || typeof store.getSessionFavorites !== 'function' || !memberId) {
-    return buildFavoriteLookup(null);
+    return buildFavoriteLookup({ refs: [] });
   }
-  const loaded = await store.getSessionFavorites(memberId).catch(() => null);
+  let loaded;
+  try {
+    loaded = await store.getSessionFavorites(memberId);
+  } catch {
+    return null;
+  }
+  if (!loaded || typeof loaded !== 'object') return null;
   return buildFavoriteLookup(loaded);
 }
 
@@ -108,6 +115,7 @@ async function findReusableEmptyDirectSession({
   const targetRelayOnly = Boolean(relayOnly);
   const targetPrefsJson = JSON.stringify(initialChatPreferences || null);
   const favLookup = await resolveFavoriteLookup(store, memberId, favoriteRecord);
+  if (!favLookup) return null;
 
   const candidates = sessions
     .filter((s) => (
@@ -197,9 +205,10 @@ async function tryReuseEmptyDirectSession({
           updatedAt: nowIso,
           ...(prefsChanged ? { chatPreferences: initialChatPreferences } : {}),
         },
+        result: { reused: true },
       };
     });
-    if (updated?.aborted || !updated?.session) return null;
+    if (!updated?.result?.reused || !updated?.session) return null;
     reusedSession = updated.session;
   }
   await enforceWorkspaceSessionRetention({
@@ -256,6 +265,7 @@ async function enforceWorkspaceSessionRetention({
   if (!hasOverflow) return result;
 
   const favLookup = await resolveFavoriteLookup(store, memberId, favoriteRecord);
+  if (!favLookup) return result;
   const protectedSet = new Set(Array.isArray(protectSessionIds) ? protectSessionIds.filter(Boolean) : []);
   const candidatesToArchive = [];
 
@@ -290,11 +300,12 @@ async function enforceWorkspaceSessionRetention({
             archivedAt: nowIso,
             archiveReason: WORKSPACE_RETENTION_ARCHIVE_REASON,
           },
+          result: { archived: true },
         };
       },
       { preserveUpdatedAt: true },
     ).catch(() => null);
-    if (outcome && !outcome.aborted && outcome.session) {
+    if (outcome?.result?.archived && outcome.session) {
       result.archivedIds.push(session.sessionId);
       result.updatedById.set(session.sessionId, outcome.session);
     }
