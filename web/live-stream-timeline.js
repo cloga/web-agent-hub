@@ -745,8 +745,46 @@
     return `执行轨迹（${mainLabel}${subagentSuffix}）`;
   }
 
+  function isTaskCompleteFinishPayload(payload) {
+    if (!payload || typeof payload !== 'object') return false;
+    const step = payload.step && typeof payload.step === 'object' ? payload.step : null;
+    const name = clean(step?.name || payload.name || payload.toolName).toLowerCase();
+    const status = clean(step?.status || payload.status).toLowerCase();
+    const phase = clean(payload.phase).toLowerCase();
+    if (name === 'task_complete' && payload.success !== false && status !== 'failed') {
+      return phase === 'finish' || status === 'success' || status === 'finished';
+    }
+    return /^task_complete\s*完成/.test(clean(payload.label));
+  }
+
+  function shouldClearStreamOnReconcile({
+    stream, streamingTurnId = '', incoming = [], isTurnTerminalMessage,
+    hostSessionActive, hostOnline = true, isRelaySession = false, session = null, now = Date.now(),
+  } = {}) {
+    const turnIds = new Set([streamingTurnId, stream?.turnId, ...(Array.isArray(stream?.steeredTurnIds) ? stream.steeredTurnIds : [])].filter(Boolean));
+    if (turnIds.size > 0 && typeof isTurnTerminalMessage === 'function'
+      && Array.isArray(incoming) && incoming.some((m) => turnIds.has(m?.turnId) && isTurnTerminalMessage(m))) {
+      return { clear: true, reason: 'terminal_message' };
+    }
+    if (!stream || stream.awaiting || stream.queued || isRelaySession || hostOnline === false || hostSessionActive !== false) {
+      return { clear: false, reason: '' };
+    }
+    if (!session || session.kind === 'room' || session.isSuperMaster) return { clear: false, reason: '' };
+    const tools = Array.isArray(stream.tools) ? stream.tools : [];
+    if (tools.some((step) => step && step.status === 'running')) return { clear: false, reason: '' };
+    const lastActivity = Number(stream.lastProgressAt || stream.startedAt || 0);
+    if (!(lastActivity > 0)) return { clear: false, reason: '' };
+    const idleMs = now - lastActivity;
+    const hasTaskCompleteDone = tools.some((step) => clean(step?.name).toLowerCase() === 'task_complete' && step.status === 'success')
+      || /^task_complete\s*完成/.test(clean(stream.tool));
+    if (hasTaskCompleteDone && idleMs >= 5000) return { clear: true, reason: 'idle_after_task_complete' };
+    if (idleMs >= 30000) return { clear: true, reason: 'idle_stale_stream' };
+    return { clear: false, reason: '' };
+  }
+
   window.LiveStreamTimeline = Object.freeze({
     recordText, noteFromHint, recordSteerPoint, parts, segments, combineTraces, splitCompletedTimelines, placeLiveSteerSegments,
     textRecords, textKey, update, steerSplitKey, isAlertEcho, normalizeAlert, patchAlert, mergeAlerts, formatTraceTitle,
+    isTaskCompleteFinishPayload, shouldClearStreamOnReconcile,
   });
 })();

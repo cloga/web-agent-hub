@@ -10130,6 +10130,14 @@
     return /^app_hub-[a-f0-9]{32}$/.test(turnId || '');
   }
 
+  const taskCompleteReconcileTimers = new Map();
+  const cancelTaskCompleteReconcile = (sid) => { const t = sid && taskCompleteReconcileTimers.get(sid); if (t) { clearTimeout(t); taskCompleteReconcileTimers.delete(sid); } };
+  const scheduleTaskCompleteReconcile = (sid, tid = '') => {
+    if (!sid || typeof setTimeout !== 'function') return;
+    cancelTaskCompleteReconcile(sid);
+    taskCompleteReconcileTimers.set(sid, setTimeout(() => { taskCompleteReconcileTimers.delete(sid); if (state.activeSessionId === sid && state.streamingTurnId && (!tid || state.streamingTurnId === tid)) loadMessages(sid, { isPoll: true, liveOnly: true }).catch(() => {}); }, 3500));
+  };
+
   function clearSessionStream(sessionId, { preserveTrace = false, expectedTurnId = '', terminal = null } = {}) {
     if (!sessionId) return;
     const stream = state.sessionStreams.get(sessionId);
@@ -10139,6 +10147,7 @@
       if (preserveTrace) rememberCompletedTrace(sessionId, turnId, stream?.turnId === turnId ? stream : null, terminal);
     }
     if (expectedTurnId && stream && stream.turnId !== expectedTurnId && !(stream.turnId === 'active' && stream.unsynced)) return;
+    cancelTaskCompleteReconcile(sessionId);
     state.sessionStreams.delete(sessionId);
     persistExecutionTraceSnapshot(sessionId, null);
     if (sessionId === state.activeSessionId) {
@@ -10772,6 +10781,7 @@
         ...s, turnId: env.turnId || s.turnId || 'active',
         ...observeLiveTurn(s, env), ...appendExecutionStep(s, label, p),
       }), env.turnId);
+      if (!activeIsRoom && !isRelayTarget && window.LiveStreamTimeline?.isTaskCompleteFinishPayload?.(p)) scheduleTaskCompleteReconcile(targetSid, env.turnId || state.streamingTurnId);
       if (!hadStream) renderStreamingControls();
       scheduleLiveStreamRender({ isRoom: false });
     } else if (env.type === 'turn.approval_request') {
@@ -11615,17 +11625,13 @@
     let updatedLiveSync = false;
     let recentUserTurnWaiting = false;
     if (state.streamingTurnId) {
-      const done = incoming.some(
-        (m) => m.turnId === state.streamingTurnId && isTurnTerminalMessage(m),
-      );
+      const curStream = state.sessionStreams?.get(sessionId) || null;
+      const streamHost = typeof getHostInfo === 'function' ? getHostInfo(curStream?.hostId || active?.hostId) : null;
+      const done = window.LiveStreamTimeline?.shouldClearStreamOnReconcile?.({ stream: curStream, streamingTurnId: state.streamingTurnId, incoming, isTurnTerminalMessage, hostSessionActive: data.hostSessionActive, hostOnline: streamHost ? streamHost.online !== false : true, isRelaySession, session: data.session || active || null })?.clear ?? incoming.some((m) => m.turnId === state.streamingTurnId && isTurnTerminalMessage(m));
       if (done) {
         clearSessionStream(sessionId, { preserveTrace: true });
-        state.pendingReplyPollUntil = 0;
-        clearedSingleStream = true;
-        renderStreamingControls();
-        if (sessionId === state.activeSessionId) {
-          refreshQueue(sessionId);
-        }
+        state.pendingReplyPollUntil = 0; clearedSingleStream = true; renderStreamingControls();
+        if (sessionId === state.activeSessionId) refreshQueue(sessionId);
       }
     }
     if (data.session?.kind !== 'room' && !data.session?.isSuperMaster) {

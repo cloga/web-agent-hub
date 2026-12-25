@@ -513,4 +513,87 @@ test('subagent progress notes coalesce in place and trace title clarifies segmen
   );
 });
 
+test('isTaskCompleteFinishPayload detects successful task_complete finish events and ignores failures/other tools', () => {
+  const { isTaskCompleteFinishPayload } = scope.window.LiveStreamTimeline;
+  assert.equal(isTaskCompleteFinishPayload({ phase: 'finish', name: 'task_complete', success: true }), true);
+  assert.equal(isTaskCompleteFinishPayload({ step: { name: 'task_complete', status: 'success' } }), true);
+  assert.equal(isTaskCompleteFinishPayload({ label: 'task_complete 完成，正在收尾…' }), true);
+  assert.equal(isTaskCompleteFinishPayload({ phase: 'start', name: 'task_complete' }), false);
+  assert.equal(isTaskCompleteFinishPayload({ phase: 'finish', name: 'task_complete', success: false }), false);
+  assert.equal(isTaskCompleteFinishPayload({ step: { name: 'task_complete', status: 'failed' } }), false);
+  assert.equal(isTaskCompleteFinishPayload({ phase: 'finish', name: 'powershell', success: true }), false);
+});
+
+test('shouldClearStreamOnReconcile matches steeredTurnIds and clears idle stale/post-task_complete direct streams safely', () => {
+  const { shouldClearStreamOnReconcile } = scope.window.LiveStreamTimeline;
+  const isTerminal = (m) => Boolean(m?.turnId && m.role === 'assistant');
+  const directSession = { sessionId: 's1', kind: 'direct', isSuperMaster: false };
+  const now = 1_700_000_100_000;
+
+  // 1) Terminal message matching a steeredTurnId clears the stream.
+  assert.deepEqual({ ...shouldClearStreamOnReconcile({
+    stream: { turnId: 't_root', steeredTurnIds: ['t_steer_1'] },
+    streamingTurnId: 't_root',
+    incoming: [{ turnId: 't_steer_1', role: 'assistant' }],
+    isTurnTerminalMessage: isTerminal,
+    hostSessionActive: true,
+    session: directSession,
+    now,
+  }) }, { clear: true, reason: 'terminal_message' });
+
+  // 2) Online idle host after task_complete finish (>= 5s) clears stale bubble even if turn.done was missed.
+  assert.deepEqual({ ...shouldClearStreamOnReconcile({
+    stream: {
+      turnId: 't_1',
+      tool: 'task_complete 完成，正在收尾…',
+      tools: [{ name: 'task_complete', status: 'success' }],
+      lastProgressAt: now - 5500,
+    },
+    streamingTurnId: 't_1',
+    incoming: [],
+    isTurnTerminalMessage: isTerminal,
+    hostSessionActive: false,
+    hostOnline: true,
+    isRelaySession: false,
+    session: directSession,
+    now,
+  }) }, { clear: true, reason: 'idle_after_task_complete' });
+
+  // 3) Online idle host after >= 30s silence without running tools clears stale bubble.
+  assert.deepEqual({ ...shouldClearStreamOnReconcile({
+    stream: { turnId: 't_2', tools: [{ name: 'grep', status: 'success' }], lastProgressAt: now - 31_000 },
+    streamingTurnId: 't_2',
+    incoming: [],
+    isTurnTerminalMessage: isTerminal,
+    hostSessionActive: false,
+    hostOnline: true,
+    session: directSession,
+    now,
+  }) }, { clear: true, reason: 'idle_stale_stream' });
+
+  // 4) Safety guards: never clear awaiting, queued, offline, active-host, running-tool, relay, or Super Master streams.
+  const baseStale = {
+    stream: { turnId: 't_3', tools: [{ name: 'task_complete', status: 'success' }], lastProgressAt: now - 40_000 },
+    streamingTurnId: 't_3',
+    incoming: [],
+    isTurnTerminalMessage: isTerminal,
+    hostSessionActive: false,
+    hostOnline: true,
+    isRelaySession: false,
+    session: directSession,
+    now,
+  };
+  assert.equal(shouldClearStreamOnReconcile({ ...baseStale, stream: { ...baseStale.stream, awaiting: true } }).clear, false);
+  assert.equal(shouldClearStreamOnReconcile({ ...baseStale, stream: { ...baseStale.stream, queued: true } }).clear, false);
+  assert.equal(shouldClearStreamOnReconcile({ ...baseStale, hostOnline: false }).clear, false);
+  assert.equal(shouldClearStreamOnReconcile({ ...baseStale, hostSessionActive: true }).clear, false);
+  assert.equal(shouldClearStreamOnReconcile({ ...baseStale, isRelaySession: true }).clear, false);
+  assert.equal(shouldClearStreamOnReconcile({ ...baseStale, session: { ...directSession, isSuperMaster: true } }).clear, false);
+  assert.equal(shouldClearStreamOnReconcile({
+    ...baseStale,
+    stream: { ...baseStale.stream, tools: [{ name: 'powershell', status: 'running' }] },
+  }).clear, false);
+});
+
+
 
