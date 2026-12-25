@@ -2,7 +2,7 @@
 
 const { randomUUID } = require('node:crypto');
 const { authenticateMemberRequest, canMemberAccessSession, canMemberDispatchHost } = require('../lib/auth');
-const { resolveSessionModelPreference } = require('../lib/chatPreferences');
+const { resolveSessionContextTier, resolveSessionModelPreference } = require('../lib/chatPreferences');
 const { sanitizeRelayInlineAttachments, stripRelayInlineAttachmentData } = require('../lib/cloudAgentSanitizers');
 const { prepareCoordinatorIngress, withAutomaticPhase } = require('../lib/coordinatorPhase');
 const { LEAD_TRIAGE_ROLE } = require('../lib/leadTriage');
@@ -74,6 +74,18 @@ async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHos
   const nowIso = new Date().toISOString();
   const resolvedModel = resolveSessionModelPreference({ session, host: targetHostRecord, bodyModel: body.model });
   const model = typeof resolvedModel.effectiveModel === 'string' ? resolvedModel.effectiveModel.trim().slice(0, 120) : '';
+  const resolvedContextTier = resolveSessionContextTier({
+    session,
+    hostAdapterType: targetHostRecord?.adapterType || nodeMap.get(session.hostId)?.adapterType || session.agentType || '',
+    bodyContextTier: body.contextTier,
+  });
+  if (!resolvedContextTier.ok) {
+    return {
+      status: resolvedContextTier.status,
+      jsonBody: { error: resolvedContextTier.error, code: resolvedContextTier.code },
+    };
+  }
+  const contextTier = resolvedContextTier.contextTier;
   const turnOptions = sanitizeTurnOptions(body);
   const externalSessionId = sanitizeExternalSessionId(body.externalSessionId || session.dshSessionId || '');
   const deliveryMode = String(body.deliveryMode || '').trim().toLowerCase() === 'steer' ? 'steer' : 'normal';
@@ -95,6 +107,7 @@ async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHos
       prompt: body.prompt,
       ...(inlineAttachments.length > 0 ? { attachments: inlineAttachments } : {}),
       ...(model ? { model } : {}),
+      ...(contextTier ? { contextTier } : {}),
       ...turnOptions,
       ...(externalSessionId ? { externalSessionId, dshSessionId: externalSessionId } : {}),
       relayOnly: true,

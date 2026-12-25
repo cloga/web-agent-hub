@@ -859,7 +859,12 @@ export function createCordisRunner(ctx) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', contextTier = '', isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
+      if (contextTier === 'long_context') {
+        // Upstream DSH Desktop agent.model.select() only supports { provider, model, reasoningEffort };
+        // no contextTier seam exists in DSH Cordis runtime yet, so fall back to the host's default window.
+        ctx.logger?.warn?.('[web-agent-hub] DSH Desktop runtime does not expose contextTier; continuing with default context window.');
+      }
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
       }

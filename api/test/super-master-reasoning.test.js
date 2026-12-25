@@ -1029,3 +1029,129 @@ test('sanitizeStepStats, buildMessageReasoningMeta, and attachReplyReasoningMeta
   });
   assert.deepEqual(entrySubagentToolsOnly.reasoningMeta.subagentToolBreakdown, [{ tool: 'view', calls: 3 }]);
 });
+
+test('chatPreferences contextTier parses, persists, and resolves for copilot-cli vs non-copilot hosts (#804)', () => {
+  const {
+    parseChatPreferenceEdits,
+    applyChatPreferenceEdits,
+    resolveSessionContextTier,
+  } = require('../src/lib/chatPreferences');
+
+  const edits = parseChatPreferenceEdits({
+    contextTier: { expectedRevision: 0, value: { mode: 'long_context' } },
+  });
+  assert.ok(edits);
+  const saved = applyChatPreferenceEdits(undefined, edits);
+  assert.deepEqual(saved.contextTier, { revision: 1, value: { mode: 'long_context' } });
+
+  const resetEdits = parseChatPreferenceEdits({
+    contextTier: { expectedRevision: 1, value: null },
+  });
+  assert.ok(resetEdits);
+  assert.deepEqual(applyChatPreferenceEdits(saved, resetEdits).contextTier, { revision: 2, value: null });
+
+  assert.equal(parseChatPreferenceEdits({
+    contextTier: { expectedRevision: 0, value: { mode: '2M' } },
+  }), null);
+  assert.equal(parseChatPreferenceEdits({
+    contextTier: { expectedRevision: 0, value: { mode: 'long_context', extra: true } },
+  }), null);
+
+  const session = { agentType: 'copilot-cli', chatPreferences: saved };
+  assert.deepEqual(resolveSessionContextTier({ session, hostAdapterType: 'copilot-cli' }), {
+    ok: true,
+    contextTier: 'long_context',
+  });
+  assert.deepEqual(resolveSessionContextTier({ session, hostAdapterType: 'dsh' }), {
+    ok: true,
+    contextTier: '',
+  });
+  const unsupported = resolveSessionContextTier({
+    session,
+    hostAdapterType: 'dsh',
+    bodyContextTier: 'long_context',
+  });
+  assert.equal(unsupported.ok, false);
+  assert.equal(unsupported.code, 'CONTEXT_TIER_UNSUPPORTED');
+  const invalid = resolveSessionContextTier({
+    session,
+    hostAdapterType: 'copilot-cli',
+    bodyContextTier: 'ultra',
+  });
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.code, 'INVALID_CONTEXT_TIER');
+});
+
+test('Pure Relay turns and sessionQueue validate and persist contextTier (#804)', async (t) => {
+  const { resolveQueuedContextTier } = require('../src/lib/chatPreferences');
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const dispatched = [];
+  const prevFetch = globalThis.fetch;
+  const prevConn = process.env.WEB_PUBSUB_CONNECTION_STRING;
+  const prevSecret = process.env.HUB_SESSION_SECRET;
+  const prevMembers = process.env.HUB_MEMBERS_JSON;
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://test.webpubsub.azure.com;AccessKey=test-key;Version=1.0;';
+  globalThis.fetch = async (url, init = {}) => {
+    if (String(url).includes('webpubsub.azure.com')) {
+      dispatched.push({ url: String(url), message: init.body ? JSON.parse(init.body) : null });
+      return { ok: true, status: 202, text: async () => '' };
+    }
+    return prevFetch(url, init);
+  };
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+    if (prevConn === undefined) delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+    else process.env.WEB_PUBSUB_CONNECTION_STRING = prevConn;
+    if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET;
+    else process.env.HUB_SESSION_SECRET = prevSecret;
+    if (prevMembers === undefined) delete process.env.HUB_MEMBERS_JSON;
+    else process.env.HUB_MEMBERS_JSON = prevMembers;
+    resetStoreForTest(null);
+  });
+
+  const { cookie, member } = makeMemberHeader();
+  await store.upsertHost({ hostId: 'h-relay-ctx', displayName: 'Relay Copilot', adapterType: 'copilot-cli', online: true });
+  await store.upsertHost({ hostId: 'h-dsh-ctx', displayName: 'Relay DSH', adapterType: 'dsh', online: true });
+  const relaySession = await store.createSession({
+    hostId: 'h-relay-ctx',
+    ownerMemberId: member.memberId,
+    title: 'Relay Long Context',
+    agentType: 'copilot-cli',
+    relayOnly: true,
+    chatPreferences: { contextTier: { revision: 1, value: { mode: 'long_context' } } },
+  });
+  const dshSession = await store.createSession({
+    hostId: 'h-dsh-ctx',
+    ownerMemberId: member.memberId,
+    title: 'DSH Session',
+    agentType: 'dsh',
+    relayOnly: true,
+  });
+  const makeReq = (sessionId, body) => ({
+    params: { sessionId },
+    headers: { get: (k) => (k.toLowerCase() === 'cookie' ? cookie : null) },
+    json: async () => body,
+  });
+
+  const resOk = await handleSubmitTurn(makeReq(relaySession.sessionId, { prompt: 'hello relay' }));
+  assert.equal(resOk.status, 202);
+  const startEnv1 = dispatched.find((d) => d.message?.type === 'turn.start')?.message;
+  assert.equal(startEnv1?.payload?.contextTier, 'long_context');
+
+  dispatched.length = 0;
+  const resSteer = await handleSubmitTurn(makeReq(relaySession.sessionId, { prompt: 'steer relay', deliveryMode: 'steer', contextTier: 'default' }));
+  assert.equal(resSteer.status, 202);
+  const startEnv2 = dispatched.find((d) => d.message?.type === 'turn.start')?.message;
+  assert.equal(startEnv2?.payload?.contextTier, 'default');
+
+  const resBad = await handleSubmitTurn(makeReq(dshSession.sessionId, { prompt: 'bad', contextTier: 'long_context' }));
+  assert.equal(resBad.status, 400);
+
+  assert.deepEqual(await resolveQueuedContextTier(store, relaySession, undefined), { ok: true, contextTier: '' });
+  assert.deepEqual(await resolveQueuedContextTier(store, relaySession, 'long_context'), { ok: true, contextTier: 'long_context' });
+  assert.deepEqual(await resolveQueuedContextTier(store, relaySession, 'default'), { ok: true, contextTier: 'default' });
+  assert.equal((await resolveQueuedContextTier(store, dshSession, 'long_context')).ok, false);
+  assert.equal((await resolveQueuedContextTier(store, relaySession, 'invalid')).ok, false);
+});
+

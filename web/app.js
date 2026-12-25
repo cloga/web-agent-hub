@@ -549,6 +549,7 @@
     smReasoningOptions: document.getElementById('sm-reasoning-options'),
     smReasoningUnavailable: document.getElementById('sm-reasoning-unavailable'),
     smReasoningOnceToggle: document.getElementById('sm-reasoning-once-toggle'),
+    composerContextTierGroup: document.getElementById('composer-context-tier-group'),
     smBehaviorLocalEditSelect: document.getElementById('sm-behavior-local-edit-select'),
     smBehaviorDelegationSelect: document.getElementById('sm-behavior-delegation-select'),
     smBehaviorVerificationSelect: document.getElementById('sm-behavior-verification-select'),
@@ -2358,6 +2359,10 @@
     if (session.isSuperMaster) return true;
     const adapter = String(getHostInfo(session.hostId)?.adapterType || session.agentType || '').trim().toLowerCase();
     return (!session.sessionRole || session.sessionRole === 'direct' || session.sessionRole === 'project_coordinator') && DIRECT_REASONING_ADAPTERS.has(adapter);
+  }
+
+  function canEditComposerContextTier(session) {
+    return Boolean(window.HubComposerMenus?.canEditComposerContextTier?.(session, getHostInfo(session?.hostId), canEditComposerPreferences(session)));
   }
 
   function getComposerReasoningOverride(session) {
@@ -5497,39 +5502,17 @@
     const active = getActiveSession();
     const isCloudSession = Boolean(active && window.CloudAgentUi?.resolveHostCapabilities(getHostInfo(active.hostId), active)?.isCloudOrStateless);
     const inChat = Boolean(active && !isRoomSession(active) && !state.gameRoom?.active && !isCloudSession);
-    els.smReasoningPicker.classList.toggle('hidden', !inChat);
-    if (!inChat) closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
     const editable = inChat && canEditComposerReasoning(active);
-    const isSm = editable && active.isSuperMaster;
-    const once = editable ? getComposerReasoningOverride(active) : null;
-    const pref = editable ? active.chatPreferences?.reasoning?.value : null;
-    const allowsAdaptive = editable && (isSm || isProjectLead(active));
-    const current = pref?.mode === 'model-default' ? 'auto' : pref?.mode === 'adaptive' && allowsAdaptive ? 'adaptive' : pref?.effort;
-    let label = '推理深度：当前会话不可调整';
-    if (once?.effort) {
-      label = `推理深度：${SM_REASONING_LABELS[once.effort]} · 仅本轮${isSm ? '（旧版；故障切换时不复验档位）' : ''}`;
-    } else if (isSm) {
-      const inherited = `Super Master 策略：${SM_REASONING_LABELS[smPanelState.policy?.reasoningEffort] || '未读取'}`;
-      label = `推理深度：${current ? `${SM_REASONING_LABELS[current]} · 已保存，执行仍用` : ''}${inherited}`;
-    } else if (editable) {
-      label = `推理深度：${SM_REASONING_LABELS[current] || SM_REASONING_LABELS.auto} · 当前会话`;
-    }
-    els.smReasoningOptions.classList.toggle('hidden', !editable);
-    els.smReasoningUnavailable.classList.toggle('hidden', editable);
-    els.smReasoningScopeNote.classList.toggle('hidden', !isSm);
-    els.smReasoningOnceToggle.querySelector('strong').textContent = isSm ? '仅本轮覆写（旧版即时发送）' : '仅本轮覆写';
-    els.smReasoningOnceToggle.querySelector('small').classList.toggle('hidden', !isSm);
-    els.smReasoningOnceToggle.setAttribute('aria-checked', String(Boolean(once)));
-    els.smReasoningStatus.textContent = label;
-    els.smReasoningBtn.setAttribute('aria-label', label);
-    els.smReasoningBtn.classList.toggle('is-override', Boolean(once?.effort));
-    els.smReasoningBtn.setAttribute('aria-disabled', String(editable && savingComposerPreferences.has(`${active.sessionId}:reasoning`)));
-    for (const opt of els.smReasoningOptions.querySelectorAll('[data-effort]')) {
-      const effort = opt.dataset.effort;
-      opt.classList.toggle('hidden', (!allowsAdaptive && effort === 'adaptive')
-        || Boolean(once && (effort === 'inherit' || (isSm && effort === 'auto'))));
-      opt.setAttribute('aria-checked', String(editable && effort === (once ? once.effort : current || 'inherit')));
-    }
+    window.HubComposerMenus?.renderReasoningAndContextPicker?.({
+      els, active, inChat, editable,
+      contextEditable: inChat && canEditComposerContextTier(active),
+      isProjectLead: Boolean(editable && isProjectLead(active)),
+      once: editable ? getComposerReasoningOverride(active) : null,
+      policyEffort: smPanelState.policy?.reasoningEffort,
+      labels: SM_REASONING_LABELS,
+      savingMap: savingComposerPreferences,
+      closeMenu: closeComposerMenu,
+    });
   }
 
   async function loadSuperMasterPolicy() {
@@ -10950,7 +10933,7 @@
     const active = getActiveSession();
     if (active?.preferredModel !== previous?.preferredModel || active?.hostId !== previous?.hostId
       || active?.archivedAt !== previous?.archivedAt || active?.runnerEpoch !== previous?.runnerEpoch
-      || ['model', 'reasoning'].some((field) => active?.chatPreferences?.[field]?.revision !== previous?.chatPreferences?.[field]?.revision)) {
+      || ['model', 'reasoning', 'contextTier'].some((field) => active?.chatPreferences?.[field]?.revision !== previous?.chatPreferences?.[field]?.revision)) {
       refreshComposerPreferences();
     }
     renderSessions();
@@ -13434,8 +13417,13 @@
     closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
   });
   els.smReasoningMenu.addEventListener('click', (e) => {
-    const nextEffort = e.target.closest('[data-effort]')?.dataset.effort;
+    const nextContextTier = e.target.closest('[data-context-tier]')?.dataset.contextTier;
     const session = getActiveSession();
+    if (nextContextTier && canEditComposerContextTier(session) && (nextContextTier === 'default' || nextContextTier === 'long_context')) {
+      closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu, true);
+      return void saveComposerPreference(session, 'contextTier', nextContextTier === 'long_context' ? { mode: 'long_context' } : null);
+    }
+    const nextEffort = e.target.closest('[data-effort]')?.dataset.effort;
     if (!canEditComposerReasoning(session) || (nextEffort !== 'inherit' && !Object.hasOwn(SM_REASONING_LABELS, nextEffort))
       || (!session.isSuperMaster && !isProjectLead(session) && nextEffort === 'adaptive')) return;
     const once = getComposerReasoningOverride(session);

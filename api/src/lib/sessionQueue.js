@@ -13,7 +13,7 @@ const {
 const { withSuperMasterLease, retireCheckpointWakes } = require('./superMasterSessions');
 const { deliveryPatch } = require('./superMasterHandover');
 const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
-const { resolveDirectChatReasoning } = require('./chatPreferences');
+const { resolveDirectChatReasoning, resolveQueuedContextTier } = require('./chatPreferences');
 const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
 const { hasActiveBackgroundWake, pendingWakeYieldPatch, reconcileDeferredBackgroundWake } = require('./backgroundWakePriority');
 const {
@@ -456,32 +456,26 @@ function createQueueService({
             throw new QueueError(400, 'Invalid Super Master reasoning effort.');
           }
         } else if (latest.kind !== 'room' && !latest.dshSessionId && isInteractiveHumanSession(latest)) {
-          const hostRecord = typeof store.getHost === 'function'
-            ? await store.getHost(latest.hostId).catch(() => null)
-            : null;
-          const nodeRecord = !hostRecord?.adapterType && typeof store.getAgentNode === 'function'
-            ? await store.getAgentNode(latest.hostId).catch(() => null)
-            : null;
+          const hostRecord = typeof store.getHost === 'function' ? await store.getHost(latest.hostId).catch(() => null) : null;
+          const nodeRecord = !hostRecord?.adapterType && typeof store.getAgentNode === 'function' ? await store.getAgentNode(latest.hostId).catch(() => null) : null;
           const directResolved = resolveDirectChatReasoning({
-            session: latest,
-            hostAdapterType: hostRecord?.adapterType || nodeRecord?.adapterType || latest.agentType || '',
-            bodyReasoningEffort: body.reasoningEffort,
+            session: latest, hostAdapterType: hostRecord?.adapterType || nodeRecord?.adapterType || latest.agentType || '', bodyReasoningEffort: body.reasoningEffort,
           });
-          if (!directResolved.ok) {
-            throw new QueueError(directResolved.status, directResolved.error);
-          }
+          if (!directResolved.ok) throw new QueueError(directResolved.status, directResolved.error);
           if (body.reasoningEffort !== undefined && body.reasoningEffort !== null && String(body.reasoningEffort).trim()) {
             reasoningEffort = directResolved.reasoningEffort || 'auto';
           } else if (directResolved.reasoningEffort) {
             reasoningEffort = directResolved.reasoningEffort;
           }
         }
+        const ctxResolved = await resolveQueuedContextTier(store, latest, body.contextTier);
+        if (!ctxResolved.ok) throw new QueueError(ctxResolved.status, ctxResolved.error);
         queue.push({
-          id: newId, sessionId, prompt: body.prompt, attachments,
-          replyTo: sanitizeQueuedReplyTo(body.replyTo), model: String(body.model || '').slice(0, 100), ...require('./cloudAgentSanitizers').sanitizeTurnOptions(body),
-          ...(pageContext ? { pageContext } : {}),
-          ...(body.executionMode ? { executionMode: body.executionMode } : {}), ...(body.fleetMode === true ? { fleetMode: true } : {}),
-          ...(reasoningEffort ? { reasoningEffort } : {}),
+          id: newId, sessionId, prompt: body.prompt, attachments, replyTo: sanitizeQueuedReplyTo(body.replyTo),
+          model: String(body.model || '').slice(0, 100), ...require('./cloudAgentSanitizers').sanitizeTurnOptions(body),
+          ...(pageContext ? { pageContext } : {}), ...(body.executionMode ? { executionMode: body.executionMode } : {}),
+          ...(body.fleetMode === true ? { fleetMode: true } : {}), ...(reasoningEffort ? { reasoningEffort } : {}),
+          ...(ctxResolved.contextTier ? { contextTier: ctxResolved.contextTier } : {}),
           ...(body.allowLocalEditOnce === true ? { allowLocalEditOnce: true } : {}),
           clientItemId: key, createdBy: member.memberId, createdAt: now, updatedAt: now,
         });

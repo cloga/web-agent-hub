@@ -17,7 +17,7 @@ const {
 const { coordinatorContextSwitchReason } = require('./coordinatorContext');
 const { sanitizeTurnOptions } = require('./cloudAgentSanitizers');
 const { resolveInteractiveTurnPolicy } = require('./interactiveTurnPolicy');
-const { resolveSessionModelPreference, resolveDirectChatReasoning } = require('./chatPreferences');
+const { resolveSessionModelPreference, resolveDirectChatReasoning, resolveSessionContextTier } = require('./chatPreferences');
 const { buildPromptWithPageContext } = require('./pageContext');
 const { canMemberAccessSession } = require('./auth');
 const { EVENT_TYPES, buildEnvelope, sanitizeId, sessionGroup } = require('./protocol');
@@ -125,14 +125,29 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
         },
       };
     }
+    const turnHostAdapter = hostMap.get(session.hostId)?.adapterType
+      || nodeMap.get(session.hostId)?.adapterType
+      || session.agentType
+      || '';
+    const resolvedContextTier = resolveSessionContextTier({
+      session,
+      hostAdapterType: turnHostAdapter,
+      bodyContextTier: body.contextTier,
+    });
+    if (!resolvedContextTier.ok) {
+      return {
+        status: resolvedContextTier.status,
+        jsonBody: {
+          error: resolvedContextTier.error,
+          code: resolvedContextTier.code,
+        },
+      };
+    }
+    const turnContextTier = resolvedContextTier.contextTier;
     if (isDirectChatTurn) {
-      const directHostAdapter = hostMap.get(session.hostId)?.adapterType
-        || nodeMap.get(session.hostId)?.adapterType
-        || session.agentType
-        || '';
       const directResolved = resolveDirectChatReasoning({
         session,
-        hostAdapterType: directHostAdapter,
+        hostAdapterType: turnHostAdapter,
         bodyReasoningEffort: body.reasoningEffort,
       });
       if (!directResolved.ok) {
@@ -214,6 +229,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
           && !session.hidden && (!session.sessionRole || isProjectCoordinator(session)) && isInteractiveHumanSession(session)
           ? { foregroundInteractive: true } : {}),
         ...(!isSuperMasterTurn && directChatReasoningEffort ? { reasoningEffort: directChatReasoningEffort } : {}),
+        ...(turnContextTier ? { contextTier: turnContextTier } : {}),
         ...(isProjectLeadTurn ? projectLeadRunnerPayload(session, userMessage.messageId) : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
         ...(reasoningEffortSource ? { reasoningEffortSource } : {}),

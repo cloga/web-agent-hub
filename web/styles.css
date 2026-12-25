@@ -5918,8 +5918,17 @@ button.queue-item-quote:hover {
   inset-inline-end: 0;
 }
 
-#sm-reasoning-menu {
-  max-height: min(27rem, 55dvh);
+#sm-reasoning-menu { max-height: min(30.5rem, 55dvh); }
+.composer-context-tier-group { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 4px; }
+.composer-context-tier-seg { display: flex; gap: 4px; padding: 2px 6px 4px; }
+.composer-context-tier-btn {
+  flex: 1 1 0; min-width: 0; min-height: 32px; padding: 4px 8px; border-radius: 7px;
+  border: 1px solid var(--border); background: transparent; color: var(--text);
+  font: 600 0.75rem/1.2 var(--font-sans); text-align: center; white-space: nowrap; cursor: pointer;
+}
+.composer-context-tier-btn:is(:hover, :focus-visible) { background: var(--surface-muted); }
+.composer-context-tier-btn[aria-checked="true"] {
+  border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent);
 }
 
 .copilot-quota-group {

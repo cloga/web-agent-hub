@@ -6,6 +6,8 @@ const { CONCRETE_REASONING_EFFORTS } = require('./superMasterReasoning');
 
 const DIRECT_CHAT_REASONING_EFFORTS = Object.freeze([...CONCRETE_REASONING_EFFORTS, 'auto', 'model-default']);
 const DIRECT_CHAT_REASONING_ADAPTERS = new Set(['copilot-cli', 'dsh']);
+const CONTEXT_TIERS = Object.freeze(['default', 'long_context']);
+const CONTEXT_TIER_ADAPTERS = new Set(['copilot-cli']);
 
 function hasKeys(value, ...keys) {
   return isPlainObject(value) && Object.keys(value).length === keys.length
@@ -21,6 +23,9 @@ function isPreferenceValue(field, value) {
       && typeof value.id === 'string' && value.id.length > 0 && value.id.length <= 256
       && value.id.trim() === value.id && !/[\u0000-\u001f\u007f]/.test(value.id);
   }
+  if (field === 'contextTier') {
+    return CONTEXT_TIERS.includes(value.mode) && hasKeys(value, 'mode');
+  }
   if (value.mode === 'adaptive' || value.mode === 'model-default') return hasKeys(value, 'mode');
   return value.mode === 'pinned' && hasKeys(value, 'mode', 'effort')
     && CONCRETE_REASONING_EFFORTS.includes(value.effort);
@@ -30,7 +35,7 @@ function parseChatPreferenceEdits(input) {
   if (!isPlainObject(input)) return null;
   const edits = Object.entries(input);
   return edits.length > 0 && edits.every(([field, edit]) =>
-    (field === 'model' || field === 'reasoning') && hasKeys(edit, 'expectedRevision', 'value')
+    (field === 'model' || field === 'reasoning' || field === 'contextTier') && hasKeys(edit, 'expectedRevision', 'value')
     && Number.isSafeInteger(edit.expectedRevision) && edit.expectedRevision >= 0
     && isPreferenceValue(field, edit.value)) ? edits : null;
 }
@@ -106,6 +111,57 @@ function resolveDirectChatReasoning({ session, hostAdapterType = '', bodyReasoni
   };
 }
 
+function resolveSessionContextTier({ session, hostAdapterType = '', bodyContextTier } = {}) {
+  const adapter = String(hostAdapterType || session?.agentType || '').trim().toLowerCase();
+  const rawOverride = bodyContextTier !== undefined && bodyContextTier !== null
+    ? String(bodyContextTier).trim().toLowerCase()
+    : '';
+  if (rawOverride) {
+    if (!CONTEXT_TIERS.includes(rawOverride)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_CONTEXT_TIER',
+        error: `上下文窗口（contextTier）无效（仅支持 ${CONTEXT_TIERS.join(' / ')}）。`,
+      };
+    }
+    if (rawOverride === 'long_context' && !CONTEXT_TIER_ADAPTERS.has(adapter)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'CONTEXT_TIER_UNSUPPORTED',
+        error: '当前宿主机运行时暂不支持长上下文（1M）。',
+      };
+    }
+    return { ok: true, contextTier: CONTEXT_TIER_ADAPTERS.has(adapter) ? rawOverride : '' };
+  }
+  const pref = session?.chatPreferences?.contextTier?.value;
+  if (CONTEXT_TIER_ADAPTERS.has(adapter) && pref && CONTEXT_TIERS.includes(pref.mode)) {
+    return { ok: true, contextTier: pref.mode };
+  }
+  return { ok: true, contextTier: '' };
+}
+
+function contextTierPayloadForSession(session, hostMap, nodeMap) {
+  const adapter = hostMap?.get?.(session?.hostId)?.adapterType || nodeMap?.get?.(session?.hostId)?.adapterType || session?.agentType || '';
+  const { contextTier } = resolveSessionContextTier({ session, hostAdapterType: adapter });
+  return contextTier ? { contextTier } : {};
+}
+
+async function resolveQueuedContextTier(store, session, bodyContextTier) {
+  if (bodyContextTier === undefined || bodyContextTier === null || String(bodyContextTier).trim() === '') {
+    return { ok: true, contextTier: '' };
+  }
+  const host = typeof store?.getHost === 'function' ? await store.getHost(session.hostId).catch(() => null) : null;
+  const node = !host?.adapterType && typeof store?.getAgentNode === 'function'
+    ? await store.getAgentNode(session.hostId).catch(() => null) : null;
+  return resolveSessionContextTier({
+    session,
+    hostAdapterType: host?.adapterType || node?.adapterType || session.agentType || '',
+    bodyContextTier,
+  });
+}
+
 function projectLeadReasoningMode(session, policyEffort) {
   const preference = session.chatPreferences?.reasoning?.value;
   if (preference?.mode === 'adaptive') return 'adaptive';
@@ -116,11 +172,15 @@ function projectLeadReasoningMode(session, policyEffort) {
 
 module.exports = {
   DIRECT_CHAT_REASONING_EFFORTS,
+  CONTEXT_TIERS,
   parseChatPreferenceEdits,
   applyChatPreferenceEdits,
   parseInitialChatPreferences,
   resolveSessionModelPreference,
   withSuperMasterEffectiveModel,
   resolveDirectChatReasoning,
+  resolveSessionContextTier,
+  contextTierPayloadForSession,
+  resolveQueuedContextTier,
   projectLeadReasoningMode,
 };

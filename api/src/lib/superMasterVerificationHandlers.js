@@ -908,13 +908,13 @@ function createSuperMasterVerificationHandlers({
     const smReasoningEffort = smReasoning.requestedEffort || legacyEffort;
     const { hostMap: smHostMap, nodeMap: smNodeMap } = await loadNodeAndHostMaps(store);
     const smModelRes = resolveSuperMasterEffectiveModel(smSession.preferredModel || '', smHostMap.get(smSession.hostId) || null);
-
     const envelope = buildEnvelope(
       EVENT_TYPES.TURN_START,
       {
         prompt: triggerPrompt,
         attachments: [],
         ...(smModelRes.effectiveModel ? { model: smModelRes.effectiveModel } : {}),
+        ...require('./chatPreferences').contextTierPayloadForSession(smSession, smHostMap, smNodeMap),
         executionMode: smRestrictedEdit ? 'readonly' : 'autopilot',
         deliveryMode: 'queue',
         autoApprove: !smRestrictedEdit,
