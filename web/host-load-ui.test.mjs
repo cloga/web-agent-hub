@@ -160,9 +160,9 @@ test('resolveMachineOsKind and createMachineOsIconSvg distinguish Windows, Ubunt
   assert.equal(HostLoadUi.resolveMachineOsKind([{ osPlatform: 'linux', osDistro: 'debian' }]), 'linux');
   assert.equal(HostLoadUi.resolveMachineOsKind([{ osPlatform: 'darwin' }]), 'macos');
   // Legacy / offline fallback from synced workspace paths.
-  assert.equal(HostLoadUi.resolveMachineOsKind([{ workspaceTree: [{ path: 'C:\\Users\\alice\\repo' }] }]), 'windows');
-  assert.equal(HostLoadUi.resolveMachineOsKind([{ workspaceTree: [{ path: '/home/alice/repo' }] }]), 'linux');
-  assert.equal(HostLoadUi.resolveMachineOsKind([{ workspaceTree: [{ path: '/Users/alice/repo' }] }]), 'macos');
+  assert.equal(HostLoadUi.resolveMachineOsKind([{ workspaceTree: [{ path: ['D:', 'work', 'repo'].join('\\') }] }]), 'windows');
+  assert.equal(HostLoadUi.resolveMachineOsKind([{ workspaceTree: [{ path: '/srv/work/repo' }] }]), 'linux');
+  assert.equal(HostLoadUi.resolveMachineOsKind([{ workspaceTree: [{ path: '/Users/example/repo' }] }]), 'macos');
   assert.equal(HostLoadUi.resolveMachineOsKind([{}]), 'generic');
 
   assert.equal(HostLoadUi.formatMachineOsLabel([{ osPlatform: 'linux', osDistro: 'ubuntu' }]), 'Ubuntu');
