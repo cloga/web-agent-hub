@@ -456,16 +456,27 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     onSessionBound,
     getLocalSessionCount: () => countLocalSessionDirs(sessionStateRoot),
     onPruneLocalSessions: (opts = {}) => {
-      const mappedActive = [];
-      for (const sid of opts.activeSessionIds || []) {
-        const mapped = resolveMappedCopilotSessionId(sid);
-        if (mapped) mappedActive.push(mapped);
-      }
+      let map = {};
+      try {
+        if (fs.existsSync(sessionMapPath)) {
+          const parsed = JSON.parse(fs.readFileSync(sessionMapPath, 'utf8'));
+          if (parsed && typeof parsed === 'object') map = parsed;
+        }
+      } catch {}
+      const expandIds = (ids) => {
+        const out = [];
+        for (const sid of ids || []) {
+          if (!sid) continue;
+          out.push(sid);
+          if (typeof map[sid] === 'string' && map[sid]) out.push(map[sid]);
+        }
+        return out;
+      };
       return pruneLocalSessions({
         root: sessionStateRoot,
         dryRun: opts.dryRun !== false,
-        activeSessionIds: [...(opts.activeSessionIds || []), ...mappedActive],
-        exemptSessionIds: opts.exemptSessionIds || [],
+        activeSessionIds: expandIds(opts.activeSessionIds),
+        exemptSessionIds: expandIds(opts.exemptSessionIds),
         emptyMaxAgeDays: opts.emptyMaxAgeDays,
         maxAgeDays: opts.maxAgeDays,
         maxDelete: opts.maxDelete,

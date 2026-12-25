@@ -199,3 +199,85 @@ test('HubHostPruneUI formats dry-run preview and cleanup results cleanly', () =>
   assert.match(execText, /500/);
   assert.match(execText, /512\.0 MB/);
 });
+
+test('AzureStorageStore.upsertHost preserves localSessionCount across full and keepalive heartbeats, and createPruneOperation uses atomic ETag transaction', async () => {
+  const { AzureStorageStore } = require('../src/lib/azureStorageStore');
+  const { createPruneOperation, getPruneOperation, completePruneOperation } = require('../src/lib/hostSessionPrune');
+
+  const hosts = new Map();
+  const sessions = new Map();
+  let etagSeq = 1;
+  const fakeTable = (map) => ({
+    async getEntity(pk, rk) {
+      const e = map.get(`${pk}:${rk}`);
+      if (!e) { const err = new Error('not found'); err.statusCode = 404; throw err; }
+      return structuredClone(e);
+    },
+    async createEntity(ent) {
+      const k = `${ent.partitionKey}:${ent.rowKey}`;
+      if (map.has(k)) { const err = new Error('conflict'); err.statusCode = 409; throw err; }
+      map.set(k, { ...structuredClone(ent), etag: `W/"${etagSeq++}"` });
+    },
+    async updateEntity(ent, _mode, opts = {}) {
+      const k = `${ent.partitionKey}:${ent.rowKey}`;
+      const cur = map.get(k);
+      if (!cur || (opts.etag && opts.etag !== cur.etag)) {
+        const err = new Error('precondition failed'); err.statusCode = 412; throw err;
+      }
+      map.set(k, { ...structuredClone(ent), etag: `W/"${etagSeq++}"` });
+    },
+    async submitTransaction(actions) {
+      // Simulate atomic check then write.
+      for (const [op, ent, _mode, opts] of actions) {
+        const k = `${ent.partitionKey}:${ent.rowKey}`;
+        if (op === 'create' && map.has(k)) { const err = new Error('conflict'); err.statusCode = 409; throw err; }
+        if (op === 'update') {
+          const cur = map.get(k);
+          if (!cur || (opts?.etag && opts.etag !== cur.etag)) {
+            const err = new Error('precondition failed'); err.statusCode = 412; throw err;
+          }
+        }
+      }
+      for (const [op, ent] of actions) {
+        const k = `${ent.partitionKey}:${ent.rowKey}`;
+        map.set(k, { ...structuredClone(ent), etag: `W/"${etagSeq++}"` });
+      }
+    },
+  });
+
+  const store = Object.create(AzureStorageStore.prototype);
+  store._ensureInit = async () => {};
+  store.hostsTable = fakeTable(hosts);
+  store.sessionsTable = fakeTable(sessions);
+
+  const first = await store.upsertHost({
+    hostId: 'prod-host',
+    displayName: 'Prod',
+    adapterType: 'copilot-cli',
+    localSessionCount: 14491,
+    capabilities: { sessionPrune: true },
+  });
+  assert.equal(first.localSessionCount, 14491);
+
+  // Keepalive heartbeat omits localSessionCount -> must preserve prior count.
+  const keepalive = await store.upsertHost({
+    hostId: 'prod-host',
+    displayName: 'Prod',
+    adapterType: 'copilot-cli',
+  });
+  assert.equal(keepalive.localSessionCount, 14491);
+
+  // Atomic Table Storage operation lifecycle.
+  const op1 = await createPruneOperation(store, { hostId: 'prod-host', requestedBy: 'owner-1', dryRun: true });
+  assert.ok(op1?.operationId);
+  const op2 = await createPruneOperation(store, { hostId: 'prod-host', requestedBy: 'owner-1', dryRun: true });
+  assert.equal(op2, null, 'concurrent operation must be rejected while live');
+  const loaded = await getPruneOperation(store, op1.operationId);
+  assert.equal(loaded.operationId, op1.operationId);
+  const done = await completePruneOperation(store, op1.operationId, 'prod-host', {
+    status: 'succeeded',
+    result: { supported: true, dryRun: true, totalCount: 100, candidateCount: 10 },
+  });
+  assert.equal(done.status, 'succeeded');
+  assert.equal(done.result.candidateCount, 10);
+});

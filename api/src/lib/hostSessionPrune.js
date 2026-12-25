@@ -116,22 +116,24 @@ async function createPruneOperation(store, { hostId, requestedBy, dryRun, emptyM
     return structuredClone(record);
   }
 
+  await store._ensureInit?.();
   const existingSlot = await readTableEntity(store, slotKey);
-  if (existingSlot?.operationId) {
-    const prior = await getPruneOperation(store, existingSlot.operationId);
-    if (isLiveOperation(prior, nowMs)) return null;
+  if (existingSlot?.payloadJson) {
+    try {
+      if (isLiveOperation(JSON.parse(existingSlot.payloadJson), nowMs)) return null;
+    } catch {}
   }
-  await store.sessionsTable.upsertEntity({
-    partitionKey: PARTITION_KEY,
-    rowKey: record.operationId,
-    payloadJson: JSON.stringify(record),
-  }, 'Replace');
-  await store.sessionsTable.upsertEntity({
-    partitionKey: PARTITION_KEY,
-    rowKey: slotKey,
-    operationId: record.operationId,
-  }, 'Replace');
-  return record;
+  const slotEntity = { partitionKey: PARTITION_KEY, rowKey: slotKey, payloadJson: JSON.stringify(record) };
+  try {
+    await store.sessionsTable.submitTransaction([
+      ['create', { partitionKey: PARTITION_KEY, rowKey: record.operationId, slotKey }],
+      existingSlot ? ['update', slotEntity, 'Replace', { etag: existingSlot.etag }] : ['create', slotEntity],
+    ]);
+  } catch (err) {
+    if ([409, 412].includes(err?.statusCode)) return null;
+    throw err;
+  }
+  return structuredClone(record);
 }
 
 async function getPruneOperation(store, operationId) {
@@ -140,41 +142,74 @@ async function getPruneOperation(store, operationId) {
     const found = store.hostPruneOperations?.get(operationId);
     return found ? structuredClone(found) : null;
   }
-  const ent = await readTableEntity(store, operationId);
-  if (!ent?.payloadJson) return null;
+  await store._ensureInit?.();
+  const index = await readTableEntity(store, operationId);
+  if (!index?.slotKey) return null;
+  const slot = await readTableEntity(store, index.slotKey);
+  if (!slot?.payloadJson) return null;
   try {
-    return JSON.parse(ent.payloadJson);
+    const parsed = JSON.parse(slot.payloadJson);
+    return parsed?.operationId === operationId ? parsed : null;
   } catch {
     return null;
   }
 }
 
 async function completePruneOperation(store, operationId, hostId, update) {
-  const existing = await getPruneOperation(store, operationId);
-  if (!existing || existing.hostId !== hostId) return null;
-  if (TERMINAL.has(existing.status)) return existing;
-  const status = update?.status === 'succeeded' ? 'succeeded' : 'failed';
-  const next = {
-    ...existing,
-    status,
-    updatedAt: new Date().toISOString(),
-    result: sanitizePruneResult(update?.result),
-    error: status === 'failed'
-      ? (ERROR_CODES.has(update?.error) ? update.error : 'operation_failed')
-      : '',
-    message: typeof update?.message === 'string' ? update.message.slice(0, 200) : '',
-  };
+  if (!isValidOperationId(operationId)) return null;
   if (!store.sessionsTable) {
+    const existing = await getPruneOperation(store, operationId);
+    if (!existing || existing.hostId !== hostId) return null;
+    if (TERMINAL.has(existing.status)) return existing;
+    const status = update?.status === 'succeeded' ? 'succeeded' : 'failed';
+    const next = {
+      ...existing,
+      status,
+      updatedAt: new Date().toISOString(),
+      result: sanitizePruneResult(update?.result),
+      error: status === 'failed'
+        ? (ERROR_CODES.has(update?.error) ? update.error : 'operation_failed')
+        : '',
+      message: typeof update?.message === 'string' ? update.message.slice(0, 200) : '',
+    };
     store.hostPruneOperations ||= new Map();
     store.hostPruneOperations.set(operationId, structuredClone(next));
     return structuredClone(next);
   }
-  await store.sessionsTable.upsertEntity({
-    partitionKey: PARTITION_KEY,
-    rowKey: operationId,
-    payloadJson: JSON.stringify(next),
-  }, 'Replace');
-  return next;
+  await store._ensureInit?.();
+  const index = await readTableEntity(store, operationId);
+  if (!index?.slotKey) return null;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const slot = await readTableEntity(store, index.slotKey);
+    if (!slot?.payloadJson) return null;
+    let existing;
+    try { existing = JSON.parse(slot.payloadJson); } catch { return null; }
+    if (!existing || existing.operationId !== operationId || existing.hostId !== hostId) return null;
+    if (TERMINAL.has(existing.status)) return existing;
+    const status = update?.status === 'succeeded' ? 'succeeded' : 'failed';
+    const next = {
+      ...existing,
+      status,
+      updatedAt: new Date().toISOString(),
+      result: sanitizePruneResult(update?.result),
+      error: status === 'failed'
+        ? (ERROR_CODES.has(update?.error) ? update.error : 'operation_failed')
+        : '',
+      message: typeof update?.message === 'string' ? update.message.slice(0, 200) : '',
+    };
+    try {
+      await store.sessionsTable.updateEntity(
+        { partitionKey: PARTITION_KEY, rowKey: index.slotKey, payloadJson: JSON.stringify(next) },
+        'Replace',
+        { etag: slot.etag },
+      );
+      return next;
+    } catch (err) {
+      if ([409, 412].includes(err?.statusCode)) continue;
+      throw err;
+    }
+  }
+  return null;
 }
 
 async function collectHostPruneExemptions(store, hostId, hostRecord = null) {

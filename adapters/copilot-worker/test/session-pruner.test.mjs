@@ -118,3 +118,45 @@ test('pruneLocalSessions applies 7d empty + 30d stale rules with strict exemptio
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('copilot-worker onPruneLocalSessions maps Hub-created Favorite IDs via session-map so local dirs survive', async () => {
+  const { createCopilotHubBridge } = await import('../src/index.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-worker-prune-map-'));
+  const sessionRoot = path.join(tmp, 'session-state');
+  const mapPath = path.join(tmp, 'session-map.json');
+  fs.mkdirSync(sessionRoot, { recursive: true });
+  const nowMs = Date.now();
+  try {
+    makeSessionDir(sessionRoot, 'copilot-uuid-fav', { ageDays: 60, files: { 'events.jsonl': '{"type":"user.message"}\n' } }, nowMs);
+    makeSessionDir(sessionRoot, 'copilot-uuid-old', { ageDays: 60, files: { 'events.jsonl': '{"type":"user.message"}\n' } }, nowMs);
+    fs.writeFileSync(mapPath, JSON.stringify({ s_hub_fav_1: 'copilot-uuid-fav' }), 'utf8');
+
+    const bridge = createCopilotHubBridge({
+      NODE_ENV: 'test',
+      WEB_AGENT_HUB_URL: 'https://example.invalid',
+      WEB_AGENT_HUB_HOST_ID: 'test-host',
+      WEB_AGENT_HUB_HOST_TOKEN: 'tok',
+      COPILOT_SESSION_STATE_ROOT: sessionRoot,
+      COPILOT_WORKER_SESSION_MAP_PATH: mapPath,
+    }, {
+      runner: {
+        runTurn: async () => ({}),
+        getModels: async () => [],
+        getCopilotQuota: () => null,
+        getCopilotAccounts: () => null,
+      },
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    });
+
+    const res = await bridge.onPruneLocalSessions({
+      dryRun: false,
+      activeSessionIds: [],
+      exemptSessionIds: ['s_hub_fav_1'],
+    });
+    assert.equal(res.deletedCount, 1);
+    assert.equal(fs.existsSync(path.join(sessionRoot, 'copilot-uuid-fav')), true, 'Hub-mapped Favorite must survive');
+    assert.equal(fs.existsSync(path.join(sessionRoot, 'copilot-uuid-old')), false, 'unmapped stale session should be deleted');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
