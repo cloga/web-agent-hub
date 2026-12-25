@@ -851,6 +851,21 @@
                       </button>
                       <button type="button" class="composer-menu-option" role="menuitemradio" tabindex="-1" data-effort="inherit" aria-checked="false">恢复原设置</button>
                       </div>
+                      <div id="composer-context-tier-group" class="composer-menu-group hidden" role="group" aria-labelledby="composer-context-tier-title">
+                        <div id="composer-context-tier-title" class="composer-menu-title">上下文窗口</div>
+                        <button type="button" class="composer-menu-option" role="menuitemradio" tabindex="-1" data-context-tier="default" aria-checked="true">
+                          <span class="composer-mode-option-text">
+                            <strong>标准 (200k)</strong>
+                            <small>默认上下文窗口</small>
+                          </span>
+                        </button>
+                        <button type="button" class="composer-menu-option" role="menuitemradio" tabindex="-1" data-context-tier="long_context" aria-checked="false">
+                          <span class="composer-mode-option-text">
+                            <strong>长上下文 (1M)</strong>
+                            <small>减少长对话压缩（需模型支持）</small>
+                          </span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                   <div class="composer-turn-actions">

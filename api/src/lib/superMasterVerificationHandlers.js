@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
+const { resolveSessionContextTier } = require('./chatPreferences');
 const {
   authenticateHostRequestAsync,
   canMemberAccessAgentNode,
@@ -908,6 +909,10 @@ function createSuperMasterVerificationHandlers({
     const smReasoningEffort = smReasoning.requestedEffort || legacyEffort;
     const { hostMap: smHostMap, nodeMap: smNodeMap } = await loadNodeAndHostMaps(store);
     const smModelRes = resolveSuperMasterEffectiveModel(smSession.preferredModel || '', smHostMap.get(smSession.hostId) || null);
+    const smContextTier = resolveSessionContextTier({
+      session: smSession,
+      hostAdapterType: smHostMap.get(smSession.hostId)?.adapterType || smNodeMap.get(smSession.hostId)?.adapterType || smSession.agentType || '',
+    }).contextTier;
 
     const envelope = buildEnvelope(
       EVENT_TYPES.TURN_START,
@@ -915,6 +920,7 @@ function createSuperMasterVerificationHandlers({
         prompt: triggerPrompt,
         attachments: [],
         ...(smModelRes.effectiveModel ? { model: smModelRes.effectiveModel } : {}),
+        ...(smContextTier ? { contextTier: smContextTier } : {}),
         executionMode: smRestrictedEdit ? 'readonly' : 'autopilot',
         deliveryMode: 'queue',
         autoApprove: !smRestrictedEdit,

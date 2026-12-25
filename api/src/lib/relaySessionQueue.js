@@ -12,7 +12,7 @@ const {
 } = require('./protocol');
 const { sendToUser } = require('./webPubSub');
 const { canMemberDispatchHost } = require('./auth');
-const { resolveSessionModelPreference } = require('./chatPreferences');
+const { resolveSessionModelPreference, resolveSessionContextTier } = require('./chatPreferences');
 const { sanitizeRelayInlineAttachments } = require('./cloudAgentSanitizers');
 const { sanitizeExternalSessionId, sanitizeTurnOptions } = require('./storeShared');
 
@@ -151,6 +151,22 @@ async function handleRelayOnlyQueueCommand({
       : resolveDefaultExecutionMode(member.role);
     const replyTo = sanitizeRelayReplyTo(payload.replyTo);
     const reasoningEffort = typeof payload.reasoningEffort === 'string' ? payload.reasoningEffort.trim().slice(0, 32) : '';
+    const resolvedContextTier = resolveSessionContextTier({
+      session,
+      hostAdapterType: hostRecord?.adapterType || resolvedNodeMap.get(session.hostId)?.adapterType || session.agentType || '',
+      bodyContextTier: payload.contextTier,
+    });
+    if (!resolvedContextTier.ok) {
+      return {
+        status: resolvedContextTier.status,
+        headers: { 'Cache-Control': 'no-store' },
+        jsonBody: {
+          error: resolvedContextTier.error,
+          code: resolvedContextTier.code,
+        },
+      };
+    }
+    const contextTier = resolvedContextTier.contextTier;
     commandPayload = {
       operation: 'POST',
       itemId: generatedItemId,
@@ -161,6 +177,7 @@ async function handleRelayOnlyQueueCommand({
       ...(model ? { model } : {}),
       ...turnOptions,
       ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(contextTier ? { contextTier } : {}),
       ...(externalSessionId ? { externalSessionId, dshSessionId: externalSessionId } : {}),
       ...(replyTo ? { replyTo } : {}),
       workspacePath: session.workspacePath || '',

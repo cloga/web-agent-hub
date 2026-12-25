@@ -549,6 +549,7 @@
     smReasoningOptions: document.getElementById('sm-reasoning-options'),
     smReasoningUnavailable: document.getElementById('sm-reasoning-unavailable'),
     smReasoningOnceToggle: document.getElementById('sm-reasoning-once-toggle'),
+    composerContextTierGroup: document.getElementById('composer-context-tier-group'),
     smBehaviorLocalEditSelect: document.getElementById('sm-behavior-local-edit-select'),
     smBehaviorDelegationSelect: document.getElementById('sm-behavior-delegation-select'),
     smBehaviorVerificationSelect: document.getElementById('sm-behavior-verification-select'),
@@ -2358,6 +2359,13 @@
     if (session.isSuperMaster) return true;
     const adapter = String(getHostInfo(session.hostId)?.adapterType || session.agentType || '').trim().toLowerCase();
     return (!session.sessionRole || session.sessionRole === 'direct' || session.sessionRole === 'project_coordinator') && DIRECT_REASONING_ADAPTERS.has(adapter);
+  }
+
+  function canEditComposerContextTier(session) {
+    if (!canEditComposerPreferences(session)) return false;
+    const adapter = String(getHostInfo(session.hostId)?.adapterType || session.agentType || '').trim().toLowerCase();
+    return adapter === 'copilot-cli'
+      && (session.isSuperMaster || !session.sessionRole || session.sessionRole === 'direct' || session.sessionRole === 'project_coordinator');
   }
 
   function getComposerReasoningOverride(session) {
@@ -5514,6 +5522,15 @@
     } else if (editable) {
       label = `推理深度：${SM_REASONING_LABELS[current] || SM_REASONING_LABELS.auto} · 当前会话`;
     }
+    const contextEditable = inChat && canEditComposerContextTier(active);
+    const contextPending = contextEditable && savingComposerPreferences.has(`${active.sessionId}:contextTier`)
+      ? savingComposerPreferences.get(`${active.sessionId}:contextTier`)
+      : undefined;
+    const contextPref = contextEditable
+      ? (contextPending !== undefined ? contextPending : active.chatPreferences?.contextTier?.value)
+      : null;
+    const contextMode = contextPref?.mode === 'long_context' ? 'long_context' : 'default';
+    if (contextMode === 'long_context') label = `${label} · 1M 上下文`;
     els.smReasoningOptions.classList.toggle('hidden', !editable);
     els.smReasoningUnavailable.classList.toggle('hidden', editable);
     els.smReasoningScopeNote.classList.toggle('hidden', !isSm);
@@ -5522,13 +5539,22 @@
     els.smReasoningOnceToggle.setAttribute('aria-checked', String(Boolean(once)));
     els.smReasoningStatus.textContent = label;
     els.smReasoningBtn.setAttribute('aria-label', label);
-    els.smReasoningBtn.classList.toggle('is-override', Boolean(once?.effort));
-    els.smReasoningBtn.setAttribute('aria-disabled', String(editable && savingComposerPreferences.has(`${active.sessionId}:reasoning`)));
+    els.smReasoningBtn.classList.toggle('is-override', Boolean(once?.effort || contextMode === 'long_context'));
+    els.smReasoningBtn.setAttribute('aria-disabled', String(
+      (editable && savingComposerPreferences.has(`${active.sessionId}:reasoning`))
+      || (contextEditable && savingComposerPreferences.has(`${active.sessionId}:contextTier`)),
+    ));
     for (const opt of els.smReasoningOptions.querySelectorAll('[data-effort]')) {
       const effort = opt.dataset.effort;
       opt.classList.toggle('hidden', (!allowsAdaptive && effort === 'adaptive')
         || Boolean(once && (effort === 'inherit' || (isSm && effort === 'auto'))));
       opt.setAttribute('aria-checked', String(editable && effort === (once ? once.effort : current || 'inherit')));
+    }
+    if (els.composerContextTierGroup) {
+      els.composerContextTierGroup.classList.toggle('hidden', !contextEditable);
+      for (const opt of els.composerContextTierGroup.querySelectorAll('[data-context-tier]')) {
+        opt.setAttribute('aria-checked', String(contextEditable && opt.dataset.contextTier === contextMode));
+      }
     }
   }
 
@@ -10950,7 +10976,7 @@
     const active = getActiveSession();
     if (active?.preferredModel !== previous?.preferredModel || active?.hostId !== previous?.hostId
       || active?.archivedAt !== previous?.archivedAt || active?.runnerEpoch !== previous?.runnerEpoch
-      || ['model', 'reasoning'].some((field) => active?.chatPreferences?.[field]?.revision !== previous?.chatPreferences?.[field]?.revision)) {
+      || ['model', 'reasoning', 'contextTier'].some((field) => active?.chatPreferences?.[field]?.revision !== previous?.chatPreferences?.[field]?.revision)) {
       refreshComposerPreferences();
     }
     renderSessions();
@@ -13434,8 +13460,16 @@
     closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
   });
   els.smReasoningMenu.addEventListener('click', (e) => {
-    const nextEffort = e.target.closest('[data-effort]')?.dataset.effort;
+    const nextContextTier = e.target.closest('[data-context-tier]')?.dataset.contextTier;
     const session = getActiveSession();
+    if (nextContextTier) {
+      if (!canEditComposerContextTier(session) || (nextContextTier !== 'default' && nextContextTier !== 'long_context')) return;
+      closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu, true);
+      const value = nextContextTier === 'long_context' ? { mode: 'long_context' } : null;
+      void saveComposerPreference(session, 'contextTier', value);
+      return;
+    }
+    const nextEffort = e.target.closest('[data-effort]')?.dataset.effort;
     if (!canEditComposerReasoning(session) || (nextEffort !== 'inherit' && !Object.hasOwn(SM_REASONING_LABELS, nextEffort))
       || (!session.isSuperMaster && !isProjectLead(session) && nextEffort === 'adaptive')) return;
     const once = getComposerReasoningOverride(session);

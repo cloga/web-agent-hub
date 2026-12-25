@@ -1029,3 +1029,56 @@ test('sanitizeStepStats, buildMessageReasoningMeta, and attachReplyReasoningMeta
   });
   assert.deepEqual(entrySubagentToolsOnly.reasoningMeta.subagentToolBreakdown, [{ tool: 'view', calls: 3 }]);
 });
+
+test('chatPreferences contextTier parses, persists, and resolves for copilot-cli vs non-copilot hosts (#804)', () => {
+  const {
+    parseChatPreferenceEdits,
+    applyChatPreferenceEdits,
+    resolveSessionContextTier,
+  } = require('../src/lib/chatPreferences');
+
+  const edits = parseChatPreferenceEdits({
+    contextTier: { expectedRevision: 0, value: { mode: 'long_context' } },
+  });
+  assert.ok(edits);
+  const saved = applyChatPreferenceEdits(undefined, edits);
+  assert.deepEqual(saved.contextTier, { revision: 1, value: { mode: 'long_context' } });
+
+  const resetEdits = parseChatPreferenceEdits({
+    contextTier: { expectedRevision: 1, value: null },
+  });
+  assert.ok(resetEdits);
+  assert.deepEqual(applyChatPreferenceEdits(saved, resetEdits).contextTier, { revision: 2, value: null });
+
+  assert.equal(parseChatPreferenceEdits({
+    contextTier: { expectedRevision: 0, value: { mode: '2M' } },
+  }), null);
+  assert.equal(parseChatPreferenceEdits({
+    contextTier: { expectedRevision: 0, value: { mode: 'long_context', extra: true } },
+  }), null);
+
+  const session = { agentType: 'copilot-cli', chatPreferences: saved };
+  assert.deepEqual(resolveSessionContextTier({ session, hostAdapterType: 'copilot-cli' }), {
+    ok: true,
+    contextTier: 'long_context',
+  });
+  assert.deepEqual(resolveSessionContextTier({ session, hostAdapterType: 'dsh' }), {
+    ok: true,
+    contextTier: '',
+  });
+  const unsupported = resolveSessionContextTier({
+    session,
+    hostAdapterType: 'dsh',
+    bodyContextTier: 'long_context',
+  });
+  assert.equal(unsupported.ok, false);
+  assert.equal(unsupported.code, 'CONTEXT_TIER_UNSUPPORTED');
+  const invalid = resolveSessionContextTier({
+    session,
+    hostAdapterType: 'copilot-cli',
+    bodyContextTier: 'ultra',
+  });
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.code, 'INVALID_CONTEXT_TIER');
+});
+

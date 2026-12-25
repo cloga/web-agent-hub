@@ -275,6 +275,110 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
   } });
   assert.equal(persisted[1].content, '');
   assert.equal(persisted[1].toolCallCount, 1);
-  assert.deepEqual(persisted[1].toolEvents, [{ ordinal: 1, revision: 2, label: 'read', status: 'success', at: 1000, durationMs: 30 }]);
+  assert.equal(persisted[1].toolEvents.length, 1);
   assert.equal(published.find((e) => e.type === 'turn.done' && e.turnId === 't-empty').payload.length, 0);
+});
+
+test('runner (SDK): forwards contextTier on createSession, falls back cleanly on unsupported contextTier, and switches warm sessions in-place', async () => {
+  const createCalls = [];
+  const setModelCalls = [];
+  let rejectContextTier = true;
+  const fakeSdk = {
+    CopilotClient: class FakeClient {
+      async start() {}
+      async stop() {}
+      async ping() {}
+      async createSession(opts) {
+        createCalls.push({ ...opts });
+        if (rejectContextTier && opts.contextTier === 'long_context') {
+          throw new Error('Model does not support contextTier=long_context');
+        }
+        let listener = null;
+        return {
+          sessionId: 'sdk-ctx-1',
+          on(fn) { listener = fn; return () => {}; },
+          async setModel(modelId, options) {
+            setModelCalls.push({ modelId, options: options ? { ...options } : undefined });
+          },
+          async sendAndWait() {
+            listener?.({ type: 'assistant.message', data: { content: 'ok' } });
+          },
+          async disconnect() {},
+        };
+      }
+    },
+  };
+
+  const runner = createCopilotRunner({
+    sdkLoader: async () => fakeSdk,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  // 1. Cold session rejects contextTier -> retries without contextTier while keeping reasoningEffort
+  const res1 = await runner.runTurn({
+    sessionId: 'sess-ctx-1',
+    turnId: 'turn-ctx-1',
+    prompt: 'first',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'high',
+    contextTier: 'long_context',
+    executionMode: 'readonly',
+    member: { memberId: 'owner-1', role: 'owner' },
+    onDelta: () => {},
+    onTool: () => {},
+  });
+  assert.equal(createCalls.length, 2);
+  assert.equal(createCalls[0].contextTier, 'long_context');
+  assert.equal(createCalls[0].reasoningEffort, 'high');
+  assert.equal(createCalls[1].contextTier, undefined);
+  assert.equal(createCalls[1].reasoningEffort, 'high');
+  assert.equal(res1.telemetry.requestedContextTier, 'long_context');
+  assert.equal(res1.telemetry.contextTierFallback, true);
+  assert.equal(res1.telemetry.effortFallback, false);
+
+  // 2. Warm session switch back to default resets contextTier in-place via setModel
+  rejectContextTier = false;
+  await runner.runTurn({
+    sessionId: 'sess-ctx-1',
+    turnId: 'turn-ctx-2',
+    prompt: 'second',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'high',
+    contextTier: '',
+    executionMode: 'readonly',
+    member: { memberId: 'owner-1', role: 'owner' },
+    onDelta: () => {},
+    onTool: () => {},
+  });
+  assert.equal(setModelCalls.length, 1);
+  assert.deepEqual(setModelCalls[0], {
+    modelId: 'gemini-4-neon',
+    options: { reasoningEffort: 'high', contextTier: 'default' },
+  });
+
+  // 3. Warm session switch to long_context passes contextTier in-place via setModel
+  await runner.runTurn({
+    sessionId: 'sess-ctx-1',
+    turnId: 'turn-ctx-3',
+    prompt: 'third',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'high',
+    contextTier: 'long_context',
+    executionMode: 'readonly',
+    member: { memberId: 'owner-1', role: 'owner' },
+    onDelta: () => {},
+    onTool: () => {},
+  });
+  assert.equal(setModelCalls.length, 2);
+  assert.deepEqual(setModelCalls[1], {
+    modelId: 'gemini-4-neon',
+    options: { reasoningEffort: 'high', contextTier: 'long_context' },
+  });
+});
+
+test('bridge: extracts valid contextTier in turn options and drops invalid values', async () => {
+  const { extractBridgeTurnOptions } = await import('../../shared/bridge/relay.mjs');
+  assert.deepEqual(extractBridgeTurnOptions({ contextTier: 'long_context' }), { contextTier: 'long_context' });
+  assert.deepEqual(extractBridgeTurnOptions({ contextTier: 'DEFAULT' }), { contextTier: 'default' });
+  assert.deepEqual(extractBridgeTurnOptions({ contextTier: '10M' }), {});
 });

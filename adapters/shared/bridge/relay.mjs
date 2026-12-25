@@ -96,6 +96,10 @@ export function extractBridgeTurnOptions(payload) {
     }
     if (urls.length > 0) out.contextFileUrls = urls;
   }
+  if (typeof payload.contextTier === 'string') {
+    const contextTier = payload.contextTier.trim().toLowerCase();
+    if (contextTier === 'default' || contextTier === 'long_context') out.contextTier = contextTier;
+  }
   return out;
 }
 
@@ -316,6 +320,7 @@ export const relayMethods = {
         ...(item.timeZone ? { timeZone: item.timeZone } : {}),
         ...(Array.isArray(item.contextFileUrls) && item.contextFileUrls.length > 0 ? { contextFileUrls: item.contextFileUrls } : {}),
         ...(item.reasoningEffort ? { reasoningEffort: item.reasoningEffort } : {}),
+        ...(item.contextTier ? { contextTier: item.contextTier } : {}),
         ...(externalSessionId ? { externalSessionId, dshSessionId: externalSessionId } : {}),
         ...(item.replyTo ? { replyTo: item.replyTo } : {}),
         workspacePath: item.workspacePath || '',
@@ -417,6 +422,7 @@ export const relayMethods = {
         timeZone: typeof p.timeZone === 'string' ? p.timeZone.trim().slice(0, 64) : '',
         contextFileUrls: Array.isArray(p.contextFileUrls) ? p.contextFileUrls.slice(0, 10) : [],
         reasoningEffort: typeof p.reasoningEffort === 'string' ? p.reasoningEffort.trim().slice(0, 32) : '',
+        contextTier: p.contextTier === 'default' || p.contextTier === 'long_context' ? p.contextTier : '',
         externalSessionId: typeof p.externalSessionId === 'string' ? p.externalSessionId.trim().slice(0, 128) : '',
         replyTo: p.replyTo && typeof p.replyTo === 'object' ? p.replyTo : null,
         workspacePath: typeof p.workspacePath === 'string' ? p.workspacePath : '',
