@@ -3013,7 +3013,7 @@
       state.anyWorkspaceExpanded = false;
       state.expandedWorkspaceKeys = [];
       state.activeSidebarPath = null;
-      state.canReorderSidebar = !embedMode && navigator.onLine !== false && (currentFavorites().snapshot?.items?.length || 0) > 1;
+      state.canReorderSidebar = false;
       updateSidebarFoldAllButton();
       updateSidebarReorderButton();
       const empty = document.createElement('div');
@@ -4430,8 +4430,7 @@
     state.hasFoldableRooms = hasFoldableRooms;
     state.hasFoldableGameRooms = hasFoldableGameRooms;
     state.anyWorkspaceExpanded = anyWorkspaceExpanded || (state.hasFoldableProjects && !window.HubProjects.isCollapsed());
-    const hasReorderableFavorites = !embedMode && navigator.onLine !== false && (currentFavorites().snapshot?.items?.length || 0) > 1;
-    state.canReorderSidebar = orderedMachineGroups.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1) || hasReorderableFavorites;
+    state.canReorderSidebar = orderedMachineGroups.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1);
     updateSidebarFoldAllButton();
     updateSidebarReorderButton();
     hubFavorites.restoreFocus(favoriteFocus);

@@ -275,24 +275,45 @@
       return null;
     }
 
+    function findLiveFavoriteSession(item) {
+      const sessions = Array.isArray(state.sessions) ? state.sessions : [];
+      if (item?.sessionId) return sessions.find((s) => s.sessionId === item.sessionId) || null;
+      if (item?.dshSessionId) {
+        return sessions.find((s) => s.hostId === item.hostId && s.dshSessionId === item.dshSessionId) || null;
+      }
+      return null;
+    }
+
+    function parseFavoriteTimestampMs(value) {
+      if (typeof value === 'number' && Number.isFinite(value)) return value;
+      if (typeof value === 'string' && value.trim()) {
+        const ms = Date.parse(value);
+        if (Number.isFinite(ms)) return ms;
+      }
+      return Number.NEGATIVE_INFINITY;
+    }
+
+    function resolveFavoriteUpdatedAt(item) {
+      const live = findLiveFavoriteSession(item);
+      const itemMs = parseFavoriteTimestampMs(item?.updatedAt);
+      const liveMs = parseFavoriteTimestampMs(live?.updatedAt);
+      if (liveMs > itemMs) return { updatedAt: live.updatedAt, updatedMs: liveMs };
+      return { updatedAt: item?.updatedAt || live?.updatedAt || '', updatedMs: itemMs };
+    }
+
+    function sortFavoritesByUpdatedAt(items) {
+      return items
+        .map((item, idx) => ({ item, idx, ...resolveFavoriteUpdatedAt(item) }))
+        .sort((a, b) => (b.updatedMs !== a.updatedMs ? b.updatedMs - a.updatedMs : a.idx - b.idx));
+    }
+
     function isRelayFavorite(item) {
       if (item?.relayOnly) return true;
-      const sessions = Array.isArray(state.sessions) ? state.sessions : [];
-      const source = item?.sessionId
-        ? sessions.find((s) => s.sessionId === item.sessionId)
-        : (item?.dshSessionId
-          ? sessions.find((s) => s.hostId === item.hostId && s.dshSessionId === item.dshSessionId)
-          : null);
-      return Boolean(source?.relayOnly);
+      return Boolean(findLiveFavoriteSession(item)?.relayOnly);
     }
 
     function resolveInheritedModelPreference(item) {
-      const sessions = Array.isArray(state.sessions) ? state.sessions : [];
-      const source = item.sessionId
-        ? sessions.find((s) => s.sessionId === item.sessionId)
-        : (item.dshSessionId
-          ? sessions.find((s) => s.hostId === item.hostId && s.dshSessionId === item.dshSessionId)
-          : null);
+      const source = findLiveFavoriteSession(item);
       const pending = source && typeof getPendingModelPreference === 'function'
         ? normalizeModelPreference(getPendingModelPreference(source.sessionId))
         : null;
@@ -325,7 +346,8 @@
           const key = JSON.stringify([session.sessionId]);
           await editFavorite({ key, action: 'add' });
           if (currentFavorites() !== view) return;
-          const addedIndex = view.snapshot?.items?.findIndex((entry) => entry.key === key) ?? -1;
+          const sorted = sortFavoritesByUpdatedAt(view.snapshot?.items || []);
+          const addedIndex = sorted.findIndex(({ item: entry }) => entry.key === key);
           if (addedIndex >= 0) {
             if (addedIndex >= 8) view.expanded = true;
             if (state.activeSessionId === session.sessionId) view.selectedKey = key;
@@ -372,9 +394,9 @@
       }
       if (view.collapsed) return section;
 
-      const visibleItems = view.expanded ? items : items.slice(0, 8);
-      const canDragReorder = visibleItems.length > 1 && typeof createDragHandleIcon === 'function' && typeof bindSidebarReorder === 'function';
-      for (const [index, item] of visibleItems.entries()) {
+      const sortedEntries = sortFavoritesByUpdatedAt(items);
+      const visibleEntries = view.expanded ? sortedEntries : sortedEntries.slice(0, 8);
+      for (const { item, updatedAt } of visibleEntries) {
         const group = document.createElement('div');
         group.className = 'favorite-item';
         const row = document.createElement('div');
@@ -387,7 +409,7 @@
           : item.dshSessionId && item.hostId === activeSession.hostId && item.dshSessionId === activeSession.dshSessionId));
         const sessionId = item.sessionId || (isActive ? activeSession.sessionId : '');
         const status = resolveUnifiedSessionStatus({
-          sessionId, dshSessionId: item.dshSessionId, updatedAt: item.updatedAt, isBusy: item.busy, isActive,
+          sessionId, dshSessionId: item.dshSessionId, updatedAt, isBusy: item.busy, isActive,
         });
         button.setAttribute('aria-disabled', String(!item.sessionId && !item.online));
         if (isActive && view.selectedKey === item.key) button.setAttribute('aria-current', 'true');
@@ -396,7 +418,7 @@
         const title = document.createElement('span');
         title.className = 'tree-session-title';
         title.textContent = item.title;
-        primary.append(title, createSidebarSessionMeta(status, formatRelativeTime(item.updatedAt)));
+        primary.append(title, createSidebarSessionMeta(status, formatRelativeTime(updatedAt)));
         const secondary = document.createElement('span');
         secondary.className = 'favorite-source';
         const machine = item.machine || nav('unknownMachine');
@@ -404,7 +426,7 @@
         const path = [machine, agent, item.workspaceTitle || nav('ungrouped'), item.title].join(' → ');
         const fullPath = item.workspacePath ? `${path} (${item.workspacePath})` : path;
         secondary.textContent = `${machine} · ${agent}`;
-        button.title = `${fullPath} · ${status.label}${item.updatedAt ? ` · ${item.updatedAt}` : ''}`;
+        button.title = `${fullPath} · ${status.label}${updatedAt ? ` · ${updatedAt}` : ''}`;
         const copy = document.createElement('span');
         copy.className = 'favorite-copy';
         copy.append(primary, secondary);
@@ -422,25 +444,7 @@
         newChatBtn.appendChild(createActionSvg('plus'));
         newChatBtn.addEventListener('click', () => startNewSessionFromFavorite(item));
 
-        let dragHandle = null;
-        if (canDragReorder) {
-          dragHandle = createDragHandleIcon(nav('dragFavorite'));
-          row.appendChild(dragHandle);
-        }
         row.append(button, newChatBtn, createFavoriteStar(item.key, item.title, 'favorites'));
-        if (canDragReorder) {
-          bindSidebarReorder({
-            itemEl: group,
-            dragEl: row,
-            handleEl: dragHandle,
-            kind: 'favorite',
-            key: item.key,
-            scope: '__favorites__',
-            onCommit: (draggedKey, targetKey, pos) => editFavorite({
-              action: 'move', key: draggedKey, anchor: targetKey, position: pos,
-            }),
-          });
-        }
         group.appendChild(row);
         section.appendChild(group);
       }
@@ -462,8 +466,9 @@
 
     function matchesActiveFavorite(isMachineViewActive, activeSession, { ignoreCollapsed = false } = {}) {
       const view = currentFavorites();
-      const visible = !embedMode && (ignoreCollapsed || !view.collapsed) && navigator.onLine !== false ? view.snapshot?.items || [] : [];
-      return Boolean(isMachineViewActive && activeSession && visible.some((item, index) =>
+      const raw = !embedMode && (ignoreCollapsed || !view.collapsed) && navigator.onLine !== false ? view.snapshot?.items || [] : [];
+      const sorted = sortFavoritesByUpdatedAt(raw);
+      return Boolean(isMachineViewActive && activeSession && sorted.some(({ item }, index) =>
         (view.expanded || index < 8) && item.key === view.selectedKey && (item.sessionId
           ? item.sessionId === activeSession.sessionId
           : item.hostId === activeSession.hostId && item.dshSessionId && item.dshSessionId === activeSession.dshSessionId)));
