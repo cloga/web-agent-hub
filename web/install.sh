@@ -268,8 +268,8 @@ RestartSec=3
 WantedBy=default.target
 EOF
     if command -v systemctl >/dev/null 2>&1; then
-      systemctl --user daemon-reload && systemctl --user enable --now web-agent-hub-copilot.service
-      log "systemd user service enabled and started: web-agent-hub-copilot.service"
+      systemctl --user daemon-reload && systemctl --user enable web-agent-hub-copilot.service && systemctl --user restart web-agent-hub-copilot.service
+      log "systemd user service enabled and restarted: web-agent-hub-copilot.service"
     fi
     if command -v loginctl >/dev/null 2>&1; then
       local linger; linger="$(loginctl show-user "${USER:-$(id -un)}" -p Linger --value 2>/dev/null || true)"
@@ -282,7 +282,12 @@ EOF
     cat > "$wrapper" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-set -a; source "${COPILOT_ENV_FILE}"; set +a
+while IFS= read -r line || [[ -n "\$line" ]]; do
+  line="\${line%\$'\\r'}"
+  [[ -z "\$line" || "\$line" == \#* ]] && continue
+  [[ "\$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
+  export "\${line%%=*}=\${line#*=}"
+done < "${COPILOT_ENV_FILE}"
 exec "${NODE_BIN}" "${RUNTIME_DIR}/current/adapters/copilot-worker/src/supervisor.mjs"
 EOF
     chmod 700 "$wrapper"
@@ -353,8 +358,8 @@ RestartSec=3
 [Install]
 WantedBy=default.target
 EOF
-      systemctl --user daemon-reload && systemctl --user enable --now web-agent-hub-dsh.service
-      log "systemd user service enabled and started: web-agent-hub-dsh.service"
+      systemctl --user daemon-reload && systemctl --user enable web-agent-hub-dsh.service && systemctl --user restart web-agent-hub-dsh.service
+      log "systemd user service enabled and restarted: web-agent-hub-dsh.service"
     fi
   else
     log "DSH CLI not found on PATH. Install DSH, then run: dsh plugin add \"${tgz_out}\""

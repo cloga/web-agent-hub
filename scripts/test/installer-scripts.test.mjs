@@ -157,3 +157,22 @@ test('web/install.sh passes bash -n syntax check, --help, and --dry-run without 
   assert.match(dryRun.stdout, /https:\/\/example\.test/);
   assert.equal(fs.existsSync(path.join(fakeHome, '.web-agent-hub')), false, '--dry-run must not create .web-agent-hub');
 });
+
+test('installer scripts handle reinstall restarts and safe non-sourcing env loading', () => {
+  const sh = fs.readFileSync(INSTALL_SH, 'utf8');
+  const ps1 = fs.readFileSync(INSTALL_PS1, 'utf8');
+
+  // macOS wrapper must parse worker.env line-by-line instead of sourcing it.
+  assert.doesNotMatch(sh, /\bsource\s+"?\$\{?COPILOT_ENV_FILE/);
+  assert.match(sh, /export "\\\$\{line%%=\*\}=\\\$\{line#\*=\}"/);
+
+  // Linux systemd reinstall/token rotation must explicitly restart active units.
+  assert.doesNotMatch(sh, /systemctl --user enable --now\b/);
+  assert.match(sh, /systemctl --user enable web-agent-hub-copilot\.service && systemctl --user restart web-agent-hub-copilot\.service/);
+  assert.match(sh, /systemctl --user enable web-agent-hub-dsh\.service && systemctl --user restart web-agent-hub-dsh\.service/);
+
+  // Windows reinstall/token rotation must stop existing worker processes before swapping runtime\current.
+  const stopIdx = ps1.indexOf('Stop-ExistingWorkerProcesses\n    Start-Sleep');
+  const extractIdx = ps1.indexOf('fs.renameSync(current, backup)');
+  assert.ok(stopIdx > 0 && extractIdx > stopIdx, 'install.ps1 must stop existing worker processes before renaming runtime\\current');
+});

@@ -103,16 +103,14 @@ Usage:
         return
     }
 
-    if ($Uninstall) {
-        if ($DryRun) {
-            Write-HubLog "[dry-run] Would stop/unregister '$taskName', stop processes under '$runtimeDir', and remove runtime/launchers"
-            Write-HubLog ($(if ($Purge) { "[dry-run] Would purge '$envFile' and '$dshEnvFile'" } else { "[dry-run] Would keep '$envFile' (pass -Purge to delete)" }))
-            return
-        }
+    function Stop-ExistingWorkerProcesses {
+        param([switch]$UnregisterTask)
         if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
             Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-            Write-HubLog "Unregistered Scheduled Task '$taskName'."
+            if ($UnregisterTask) {
+                Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+                Write-HubLog "Unregistered Scheduled Task '$taskName'."
+            }
         }
         try {
             $escaped = [regex]::Escape($runtimeDir)
@@ -120,6 +118,15 @@ Usage:
                 Where-Object { $_.CommandLine -and ($_.CommandLine -match $escaped) } |
                 ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         } catch {}
+    }
+
+    if ($Uninstall) {
+        if ($DryRun) {
+            Write-HubLog "[dry-run] Would stop/unregister '$taskName', stop processes under '$runtimeDir', and remove runtime/launchers"
+            Write-HubLog ($(if ($Purge) { "[dry-run] Would purge '$envFile' and '$dshEnvFile'" } else { "[dry-run] Would keep '$envFile' (pass -Purge to delete)" }))
+            return
+        }
+        Stop-ExistingWorkerProcesses -UnregisterTask
         foreach ($target in @($runtimeDir, $runnerScript, $vbsLauncher)) {
             if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue }
         }
@@ -217,6 +224,10 @@ Usage:
     Invoke-WebRequest -Uri (Resolve-AbsoluteUrl -BaseHub $cleanHub -Candidate $rawBundle) -OutFile $bundlePath -UseBasicParsing
     $actualSha = (Get-FileHash -LiteralPath $bundlePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actualSha -ne $expectedSha) { Remove-Item -LiteralPath $bundlePath -Force -ErrorAction SilentlyContinue; throw "Bundle SHA-256 mismatch: expected $expectedSha, got $actualSha" }
+
+    # Stop any running supervisor/worker holding handles on runtime\current before swapping directories.
+    Stop-ExistingWorkerProcesses
+    Start-Sleep -Milliseconds 300
 
     $env:WAH_BUNDLE_PATH = $bundlePath; $env:WAH_RUNTIME_DIR = $runtimeDir; $env:WAH_EXPECTED_SHA = $actualSha; $env:WAH_MANIFEST_VERSION = [string]$manifest.version
     try {
