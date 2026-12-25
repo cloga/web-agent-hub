@@ -373,6 +373,24 @@ test('favorites section sorts items by most recently updated first using live se
     .map((group) => group.children[0].children[0].children[1].children[0].children[0].textContent);
   assert.deepEqual(renderedTitles, ['LiveNewer', 'Mid', 'Old', 'NoTimeA', 'NoTimeB']);
   assert.equal(bindings.length, 0, 'auto-sorted favorites should not bind manual drag-and-drop handles');
+
+  // With >8 favorites collapsed, active-favorite matching follows sorted visibility (top 8), not raw index.
+  const tenItems = Array.from({ length: 10 }, (_, i) => ({
+    key: `fav-${i}`,
+    sessionId: `s-${i}`,
+    hostId: 'h1',
+    title: `Item ${i}`,
+    updatedAt: `2026-12-25T10:${String(i).padStart(2, '0')}:00Z`,
+    online: true,
+  }));
+  ctrl.currentFavorites().snapshot = { memberId: 'owner', revision: 2, items: tenItems };
+  ctrl.currentFavorites().expanded = false;
+  // Raw index 9 has the newest timestamp -> sorted index 0 (visible in top 8).
+  ctrl.currentFavorites().selectedKey = 'fav-9';
+  assert.equal(ctrl.isFavoriteSelected(true, { sessionId: 's-9' }), true);
+  // Raw index 0 has the oldest timestamp -> sorted index 9 (hidden behind "show more").
+  ctrl.currentFavorites().selectedKey = 'fav-0';
+  assert.equal(ctrl.isFavoriteSelected(true, { sessionId: 's-0' }), false);
 });
 
 test('host status shows only connectivity and the active turn count', () => {

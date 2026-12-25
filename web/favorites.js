@@ -466,8 +466,9 @@
 
     function matchesActiveFavorite(isMachineViewActive, activeSession, { ignoreCollapsed = false } = {}) {
       const view = currentFavorites();
-      const visible = !embedMode && (ignoreCollapsed || !view.collapsed) && navigator.onLine !== false ? view.snapshot?.items || [] : [];
-      return Boolean(isMachineViewActive && activeSession && visible.some((item, index) =>
+      const raw = !embedMode && (ignoreCollapsed || !view.collapsed) && navigator.onLine !== false ? view.snapshot?.items || [] : [];
+      const sorted = sortFavoritesByUpdatedAt(raw);
+      return Boolean(isMachineViewActive && activeSession && sorted.some(({ item }, index) =>
         (view.expanded || index < 8) && item.key === view.selectedKey && (item.sessionId
           ? item.sessionId === activeSession.sessionId
           : item.hostId === activeSession.hostId && item.dshSessionId && item.dshSessionId === activeSession.dshSessionId)));
