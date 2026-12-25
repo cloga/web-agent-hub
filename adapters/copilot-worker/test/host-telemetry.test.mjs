@@ -222,5 +222,21 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       assert.equal(quotaRead, 0);
       assert.equal(Object.hasOwn(heartbeats[1], 'copilotQuota'), false);
     }
+    assert.equal(heartbeats[0].osPlatform, process.platform);
   });
 }
+
+test('detectHostOsInfo parses Ubuntu /etc/os-release and skips /etc/os-release on non-Linux platforms', async () => {
+  const { detectHostOsInfo, parseLinuxOsDistro } = await import('../../shared/bridge/host-telemetry.mjs');
+  assert.equal(parseLinuxOsDistro('NAME="Ubuntu"\nID=ubuntu\nVERSION_ID="24.04"\n'), 'ubuntu');
+  assert.equal(parseLinuxOsDistro('ID="debian"\n'), 'debian');
+  assert.equal(parseLinuxOsDistro(''), '');
+  assert.deepEqual(
+    detectHostOsInfo({ platform: 'linux', readFileSync: () => 'NAME="Ubuntu"\nID=ubuntu\n', useCache: false }),
+    { osPlatform: 'linux', osDistro: 'ubuntu' },
+  );
+  assert.deepEqual(
+    detectHostOsInfo({ platform: 'win32', readFileSync: () => { throw new Error('should not read'); }, useCache: false }),
+    { osPlatform: 'win32' },
+  );
+});

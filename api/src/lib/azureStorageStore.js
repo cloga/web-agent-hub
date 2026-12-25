@@ -463,6 +463,8 @@ class AzureStorageStore {
         ...(capabilities !== undefined ? { capabilities } : {}),
         version: String(Object.hasOwn(host, 'version') ? (host.version || '') : (parsed.version || '')),
         machine: String(Object.hasOwn(host, 'machine') ? (host.machine || '') : (parsed.machine || '')).trim().slice(0, 64),
+        ...(host.osPlatform || parsed.osPlatform ? { osPlatform: String(host.osPlatform || parsed.osPlatform).trim().toLowerCase().slice(0, 24) } : {}),
+        ...(host.osDistro || parsed.osDistro ? { osDistro: String(host.osDistro || parsed.osDistro).trim().toLowerCase().slice(0, 24) } : {}),
         startedAt: startedAtSource ? String(startedAtSource).slice(0, 40) : null,
         ...(askRuntimeId ? { askRuntimeId } : {}),
         ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),

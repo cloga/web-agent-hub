@@ -2490,7 +2490,9 @@
     els.modelSelect.title = label;
   }
 
-  function createMachineIconSvg() {
+  function createMachineIconSvg(hosts) {
+    const osSvg = window.HostLoadUi?.createMachineOsIconSvg?.(hosts, document);
+    if (osSvg) return osSvg;
     const ns = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(ns, 'svg');
     svg.setAttribute('viewBox', '0 0 16 16');
@@ -3575,8 +3577,9 @@
         mToggle.type = 'button';
         mToggle.className = 'machine-toggle';
         const statusSummary = nav('hostOnline', onlineInGroup, mGroup.hosts.length);
+        const osLabel = window.HostLoadUi?.formatMachineOsLabel?.(mGroup.hosts) || '';
         const updSummary = updatableHosts.length > 0 ? nav('updates', updatableHosts.length) : '';
-        mToggle.title = [nav(isMachineCollapsed ? 'expand' : 'collapse', mGroup.label), statusSummary, updSummary].filter(Boolean).join(' · ');
+        mToggle.title = [nav(isMachineCollapsed ? 'expand' : 'collapse', mGroup.label), osLabel, statusSummary, updSummary].filter(Boolean).join(' · ');
         mToggle.setAttribute('aria-expanded', String(!isMachineCollapsed));
 
         const mChev = createActionSvg('chevron-right');
@@ -3585,7 +3588,7 @@
 
         const mIcon = document.createElement('span');
         mIcon.className = 'machine-icon-wrap';
-        mIcon.appendChild(createMachineIconSvg());
+        mIcon.appendChild(createMachineIconSvg(mGroup.hosts));
         const mStatus = document.createElement('span');
         mStatus.className = `machine-status-dot ${onlineInGroup > 0 ? 'online' : 'offline'}`;
         mStatus.setAttribute('aria-hidden', 'true');

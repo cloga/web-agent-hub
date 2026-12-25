@@ -287,6 +287,94 @@
     renderComposerLoadNotice(noticeEl, { host, hosts, isRoom, language, onSwitchHost });
   }
 
+  const MACHINE_OS_LABELS = Object.freeze({
+    windows: 'Windows',
+    ubuntu: 'Ubuntu',
+    linux: 'Linux',
+    macos: 'macOS',
+    generic: '',
+  });
+
+  function resolveMachineOsKind(hosts) {
+    const list = Array.isArray(hosts) ? hosts.filter(Boolean) : (hosts ? [hosts] : []);
+    for (const h of list) {
+      const distro = String(h.osDistro || '').trim().toLowerCase();
+      const platform = String(h.osPlatform || '').trim().toLowerCase();
+      if (distro === 'ubuntu') return 'ubuntu';
+      if (platform === 'win32' || platform === 'windows') return 'windows';
+      if (platform === 'darwin' || platform === 'macos') return 'macos';
+      if (platform === 'linux') return 'linux';
+    }
+    for (const h of list) {
+      const tree = Array.isArray(h.workspaceTree) ? h.workspaceTree : [];
+      for (const ws of tree) {
+        const p = String(ws?.path || '').trim();
+        if (!p) continue;
+        if (/^[a-zA-Z]:[\\/]/.test(p) || p.startsWith('\\\\')) return 'windows';
+        if (/^\/Users\//.test(p)) return 'macos';
+        if (/^\/(?:home|root|srv|opt|var)\//.test(p)) return 'linux';
+      }
+    }
+    return 'generic';
+  }
+
+  function createMachineOsIconSvg(hosts, doc = typeof document !== 'undefined' ? document : null) {
+    if (!doc) return null;
+    const kind = resolveMachineOsKind(hosts);
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = doc.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', '14');
+    svg.setAttribute('height', '14');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.classList.add('machine-icon-svg');
+    svg.dataset.osKind = kind;
+
+    const addEl = (tag, attrs) => {
+      const el = doc.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+      svg.appendChild(el);
+    };
+
+    if (kind === 'windows') {
+      // Crisp 4-pane Windows logo (monochrome currentColor)
+      addEl('rect', { x: 2, y: 2, width: 5.2, height: 5.2, rx: 0.9, fill: 'currentColor' });
+      addEl('rect', { x: 8.8, y: 2, width: 5.2, height: 5.2, rx: 0.9, fill: 'currentColor' });
+      addEl('rect', { x: 2, y: 8.8, width: 5.2, height: 5.2, rx: 0.9, fill: 'currentColor' });
+      addEl('rect', { x: 8.8, y: 8.8, width: 5.2, height: 5.2, rx: 0.9, fill: 'currentColor' });
+    } else if (kind === 'ubuntu') {
+      // Iconic Ubuntu Circle of Friends (ring + 3 nodes at 120 deg)
+      addEl('circle', { cx: 8, cy: 8, r: 4.3, stroke: 'currentColor', 'stroke-width': '1.45' });
+      addEl('circle', { cx: 12.6, cy: 8, r: 1.55, fill: 'currentColor' });
+      addEl('circle', { cx: 5.7, cy: 4.02, r: 1.55, fill: 'currentColor' });
+      addEl('circle', { cx: 5.7, cy: 11.98, r: 1.55, fill: 'currentColor' });
+    } else if (kind === 'linux') {
+      // Minimalist Linux terminal prompt icon (>_)
+      addEl('rect', { x: 2, y: 2.5, width: 12, height: 11, rx: 2, stroke: 'currentColor', 'stroke-width': '1.35' });
+      addEl('path', {
+        d: 'M4.75 6.25 7 8l-2.25 1.75M8.25 10h3',
+        stroke: 'currentColor', 'stroke-width': '1.35', 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+      });
+    } else if (kind === 'macos') {
+      // Crisp macOS Command symbol
+      addEl('path', {
+        d: 'M5.5 5.5v5a1.5 1.5 0 1 1-1.5-1.5h8a1.5 1.5 0 1 1-1.5 1.5v-5a1.5 1.5 0 1 1 1.5 1.5H4a1.5 1.5 0 1 1 1.5-1.5Z',
+        stroke: 'currentColor', 'stroke-width': '1.3', 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+      });
+    } else {
+      addEl('path', {
+        d: 'M2 3.75A1.25 1.25 0 0 1 3.25 2.5h9.5A1.25 1.25 0 0 1 14 3.75v6.5a1.25 1.25 0 0 1-1.25 1.25h-9.5A1.25 1.25 0 0 1 2 10.25v-6.5ZM5.5 13.5h5M8 11.5v2',
+        stroke: 'currentColor', 'stroke-width': '1.35', 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+      });
+    }
+    return svg;
+  }
+
+  function formatMachineOsLabel(hosts) {
+    return MACHINE_OS_LABELS[resolveMachineOsKind(hosts)] || '';
+  }
+
   const api = {
     classifyHostLoad,
     formatCompactLoad,
@@ -297,6 +385,9 @@
     renderComposerLoadNotice,
     syncHostLoadViews,
     appendSettingsTelemetry,
+    resolveMachineOsKind,
+    createMachineOsIconSvg,
+    formatMachineOsLabel,
   };
 
   if (typeof window !== 'undefined') {

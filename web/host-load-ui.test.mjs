@@ -153,3 +153,56 @@ test('renderComposerLoadNotice renders soft warning with one-click switch and hi
     delete globalThis.document;
   }
 });
+
+test('resolveMachineOsKind and createMachineOsIconSvg distinguish Windows, Ubuntu, Linux, macOS, and fallback', () => {
+  assert.equal(HostLoadUi.resolveMachineOsKind([{ osPlatform: 'win32' }]), 'windows');
+  assert.equal(HostLoadUi.resolveMachineOsKind([{ osPlatform: 'linux', osDistro: 'ubuntu' }]), 'ubuntu');
+  assert.equal(HostLoadUi.resolveMachineOsKind([{ osPlatform: 'linux', osDistro: 'debian' }]), 'linux');
+  assert.equal(HostLoadUi.resolveMachineOsKind([{ osPlatform: 'darwin' }]), 'macos');
+  // Legacy / offline fallback from synced workspace paths.
+  assert.equal(HostLoadUi.resolveMachineOsKind([{ workspaceTree: [{ path: 'C:\\Users\\alice\\repo' }] }]), 'windows');
+  assert.equal(HostLoadUi.resolveMachineOsKind([{ workspaceTree: [{ path: '/home/alice/repo' }] }]), 'linux');
+  assert.equal(HostLoadUi.resolveMachineOsKind([{ workspaceTree: [{ path: '/Users/alice/repo' }] }]), 'macos');
+  assert.equal(HostLoadUi.resolveMachineOsKind([{}]), 'generic');
+
+  assert.equal(HostLoadUi.formatMachineOsLabel([{ osPlatform: 'linux', osDistro: 'ubuntu' }]), 'Ubuntu');
+  assert.equal(HostLoadUi.formatMachineOsLabel([{ osPlatform: 'win32' }]), 'Windows');
+  assert.equal(HostLoadUi.formatMachineOsLabel([{}]), '');
+
+  const makeSvgDoc = () => ({
+    createElementNS(_ns, tag) {
+      const attrs = {};
+      const classes = new Set();
+      return {
+        tagName: tag,
+        attrs,
+        dataset: {},
+        children: [],
+        classList: { add(c) { classes.add(c); }, contains(c) { return classes.has(c); } },
+        setAttribute(k, v) { attrs[k] = String(v); },
+        appendChild(child) { this.children.push(child); return child; },
+      };
+    },
+  });
+
+  const winSvg = HostLoadUi.createMachineOsIconSvg([{ osPlatform: 'win32' }], makeSvgDoc());
+  assert.equal(winSvg.dataset.osKind, 'windows');
+  assert.equal(winSvg.children.length, 4);
+  assert.ok(winSvg.classList.contains('machine-icon-svg'));
+
+  const ubuntuSvg = HostLoadUi.createMachineOsIconSvg([{ osPlatform: 'linux', osDistro: 'ubuntu' }], makeSvgDoc());
+  assert.equal(ubuntuSvg.dataset.osKind, 'ubuntu');
+  assert.equal(ubuntuSvg.children.length, 4);
+
+  const linuxSvg = HostLoadUi.createMachineOsIconSvg([{ osPlatform: 'linux' }], makeSvgDoc());
+  assert.equal(linuxSvg.dataset.osKind, 'linux');
+  assert.equal(linuxSvg.children.length, 2);
+
+  const macSvg = HostLoadUi.createMachineOsIconSvg([{ osPlatform: 'darwin' }], makeSvgDoc());
+  assert.equal(macSvg.dataset.osKind, 'macos');
+  assert.equal(macSvg.children.length, 1);
+
+  const genericSvg = HostLoadUi.createMachineOsIconSvg([{}], makeSvgDoc());
+  assert.equal(genericSvg.dataset.osKind, 'generic');
+  assert.equal(genericSvg.children.length, 1);
+});
