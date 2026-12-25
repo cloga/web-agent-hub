@@ -2207,7 +2207,7 @@ export function createCopilotRunner({
       sessionDisabledMcps,
       builtinGitHubRead,
       resolvedSkillDirs,
-      configDirectory: !scoped && isCopilotRuntimeBin(effectiveSdkBin) && configDir ? configDir : '',
+      configDirectory: !scoped && isCopilotRuntimeBin(effectiveSdkBin) && effectiveConfigDir ? effectiveConfigDir : '',
       systemPromptText,
       tools: allowedHubToolSpecs.map((spec) => ({
         name: spec.name,
@@ -2712,7 +2712,7 @@ export function createCopilotRunner({
             ? { systemMessage: { mode: isNoTools ? 'replace' : 'append', content: systemPromptText } }
             : {}),
           workingDirectory: ctx.workspaceDir,
-          ...(!scoped && isCopilotRuntimeBin(effectiveSdkBin) && configDir ? { configDirectory: configDir } : {}),
+          ...(!scoped && isCopilotRuntimeBin(effectiveSdkBin) && effectiveConfigDir ? { configDirectory: effectiveConfigDir } : {}),
           ...(resolvedSkillDirs.length > 0 ? { skillDirectories: resolvedSkillDirs } : {}),
           ...(hasUserInputHandler ? {
             onUserInputRequest: async (request) => {

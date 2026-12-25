@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
 import { sanitizeRelayText } from './sanitize.mjs';
@@ -215,6 +215,30 @@ function resolveBareCommandOnPath(command, env = process.env, platform = process
   return raw;
 }
 
+export function findPackageRootFromEntry(entryPath, expectedName = SDK_PACKAGE, fsImpl = fs) {
+  const raw = String(entryPath || '').trim();
+  if (!raw) return '';
+  let dir = path.dirname(path.resolve(raw));
+  while (true) {
+    const manifest = path.join(dir, 'package.json');
+    try {
+      const pkg = JSON.parse(fsImpl.readFileSync(manifest, 'utf8'));
+      if (!expectedName || pkg?.name === expectedName) return dir;
+    } catch {}
+    const parent = path.dirname(dir);
+    if (parent === dir) return '';
+    dir = parent;
+  }
+}
+
+function defaultResolveNativeSdkEntry() {
+  try {
+    return fileURLToPath(import.meta.resolve(SDK_PACKAGE));
+  } catch {
+    return moduleRequire.resolve(SDK_PACKAGE);
+  }
+}
+
 export function resolveBundledRuntimeForSdk({
   sdkPackageDir = '',
   bundledPkgDir = '',
@@ -384,6 +408,7 @@ export async function loadCopilotSdk({
   cwd = process.cwd(),
   installImpl = installSdkDependencies,
   importImpl = (specifier) => import(specifier),
+  resolveNativeEntry = defaultResolveNativeSdkEntry,
   logger = console,
   timeoutMs = INSTALL_TIMEOUT_MS,
   now = Date.now,
@@ -410,7 +435,7 @@ export async function loadCopilotSdk({
   }
   try {
     let nativeSdkDir = '';
-    try { nativeSdkDir = path.dirname(moduleRequire.resolve(`${SDK_PACKAGE}/package.json`)); } catch {}
+    try { nativeSdkDir = findPackageRootFromEntry(resolveNativeEntry()); } catch {}
     return await importSdk(SDK_PACKAGE, nativeSdkDir ? { sdkPackageDir: nativeSdkDir } : null);
   } catch (error) {
     if (error?.code !== 'ERR_MODULE_NOT_FOUND' && error?.code !== 'MODULE_NOT_FOUND') {

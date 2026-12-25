@@ -434,11 +434,7 @@ export function createMcpController({
 
     const cwd = workspaceDir && fs.existsSync(workspaceDir) ? workspaceDir : os.homedir();
     const cliArgs = buildCliArgs({ disableBuiltinMcps, configDir });
-    const client = new CopilotClient(buildCopilotClientOptions(mod, {
-      copilotBin,
-      cliArgs,
-      cwd,
-    }));
+    const client = new CopilotClient(buildCopilotClientOptions(mod, { copilotBin, cliArgs, cwd, env }));
     await client.start();
 
     const { disabledMcpServers } = readDisabledMcpServers(settingsPath);
