@@ -2,6 +2,7 @@
   'use strict';
 
   const MAX_EMPTY_PHASE_HOPS = 4;
+  const JOURNAL_WARNING_BYTES = 100 * 1024 * 1024;
 
   function cleanId(value) {
     return typeof value === 'string' ? value.trim() : '';
@@ -10,7 +11,94 @@
   function supportsCrossPhasePagination(activeSession, { isProjectLead, isArchivedChatPhase } = {}) {
     if (!activeSession || typeof activeSession !== 'object') return false;
     if (typeof isArchivedChatPhase === 'function' && isArchivedChatPhase(activeSession)) return false;
-    return Boolean(activeSession.isSuperMaster || (typeof isProjectLead === 'function' && isProjectLead(activeSession)));
+    if (activeSession.isSuperMaster || (typeof isProjectLead === 'function' && isProjectLead(activeSession))) return true;
+    return activeSession.kind !== 'room' && Boolean(cleanId(activeSession.previousSessionId));
+  }
+
+  function formatJournalSizeMb(bytes) {
+    const num = Number(bytes);
+    if (!Number.isFinite(num) || num <= 0) return '0';
+    const mb = num / (1024 * 1024);
+    return mb >= 100 ? String(Math.round(mb)) : mb.toFixed(1).replace(/\.0$/, '');
+  }
+
+  function shouldShowJournalWarning(session, { isRoom = false, isArchived = false, isReadonly = false, dismissedBySession = null } = {}) {
+    if (!session || typeof session !== 'object' || !session.sessionId) return false;
+    if (isRoom || isArchived || isReadonly) return false;
+    const bytes = Number(session.journalBytes);
+    if (!Number.isFinite(bytes) || bytes < JOURNAL_WARNING_BYTES) return false;
+    if (dismissedBySession && dismissedBySession.get(session.sessionId) === true) return false;
+    return true;
+  }
+
+  function renderJournalSizeBanner(container, session, {
+    isRoom = false,
+    isArchived = false,
+    isReadonly = false,
+    canStartNewSession = false,
+    pending = false,
+    dismissedBySession = null,
+    onStartNewPhase = null,
+    onStartNewSession = null,
+    onDismiss = null,
+  } = {}) {
+    if (!container) return false;
+    if (!shouldShowJournalWarning(session, { isRoom, isArchived, isReadonly, dismissedBySession })) {
+      container.classList.add('hidden');
+      container.replaceChildren();
+      return false;
+    }
+    const mb = formatJournalSizeMb(session.journalBytes);
+    const key = `${session.sessionId}:${mb}:${canStartNewSession ? 1 : 0}:${pending ? 1 : 0}`;
+    if (container.dataset.journalBannerKey === key && !container.classList.contains('hidden')) return true;
+    container.dataset.journalBannerKey = key;
+    container.replaceChildren();
+
+    const text = document.createElement('span');
+    text.className = 'journal-size-banner-text';
+    text.textContent = canStartNewSession
+      ? `会话日志已达 ${mb} MB（超过 100 MB），建议开启新阶段或新建会话以保持流畅。`
+      : `会话日志已达 ${mb} MB（超过 100 MB），建议开启新阶段以保持流畅。`;
+    container.appendChild(text);
+
+    const actions = document.createElement('div');
+    actions.className = 'journal-size-banner-actions';
+
+    if (typeof onStartNewPhase === 'function') {
+      const phaseBtn = document.createElement('button');
+      phaseBtn.type = 'button';
+      phaseBtn.className = 'btn-primary journal-size-action-btn';
+      phaseBtn.dataset.journalAction = 'new-phase';
+      phaseBtn.textContent = pending ? '正在开启…' : '开启新阶段';
+      phaseBtn.disabled = Boolean(pending);
+      phaseBtn.addEventListener('click', () => onStartNewPhase(session));
+      actions.appendChild(phaseBtn);
+    }
+
+    if (canStartNewSession && typeof onStartNewSession === 'function') {
+      const newBtn = document.createElement('button');
+      newBtn.type = 'button';
+      newBtn.className = 'btn-secondary journal-size-action-btn';
+      newBtn.dataset.journalAction = 'new-session';
+      newBtn.textContent = '新建会话';
+      newBtn.disabled = Boolean(pending);
+      newBtn.addEventListener('click', () => onStartNewSession(session));
+      actions.appendChild(newBtn);
+    }
+
+    if (typeof onDismiss === 'function') {
+      const dismissBtn = document.createElement('button');
+      dismissBtn.type = 'button';
+      dismissBtn.className = 'btn-ghost journal-size-dismiss-btn';
+      dismissBtn.dataset.journalAction = 'dismiss';
+      dismissBtn.textContent = '暂不提示';
+      dismissBtn.addEventListener('click', () => onDismiss(session));
+      actions.appendChild(dismissBtn);
+    }
+
+    container.appendChild(actions);
+    container.classList.remove('hidden');
+    return true;
   }
 
   function findPhaseSession(sessionId, { activeSession, sessions = [], phaseSessions } = {}) {
@@ -199,7 +287,125 @@
     return Number(a?._phaseOrder || 0) - Number(b?._phaseOrder || 0);
   }
 
+  function resolveCurrentPhaseId(session, sessions, {
+    isProjectLead,
+    isArchivedChatPhase,
+    sameProjectPhaseScope,
+    getCurrentSuperMasterSession,
+  } = {}) {
+    if (!session) return '';
+    if (typeof isProjectLead === 'function' && isProjectLead(session)) {
+      return (Array.isArray(sessions) ? sessions : []).find(
+        (candidate) => !isArchivedChatPhase(candidate) && sameProjectPhaseScope(session, candidate),
+      )?.sessionId || '';
+    }
+    if (session.isSuperMaster) {
+      return (typeof getCurrentSuperMasterSession === 'function' ? getCurrentSuperMasterSession()?.sessionId : '') || '';
+    }
+    const list = Array.isArray(sessions) ? sessions : [];
+    const byId = new Map(list.filter((s) => s && s.sessionId).map((s) => [s.sessionId, s]));
+    const visited = new Set([session.sessionId]);
+    let cursor = session;
+    while (cursor) {
+      const nextId = cleanId(cursor.nextSessionId || cursor.rolloverTargetId);
+      if (!nextId || visited.has(nextId)) break;
+      visited.add(nextId);
+      const next = byId.get(nextId);
+      if (!next) return nextId;
+      if (typeof isArchivedChatPhase === 'function' ? !isArchivedChatPhase(next) : !next.archivedAt) return next.sessionId;
+      cursor = next;
+    }
+    const rootId = cleanId(session.phaseRootSessionId || session.sessionId);
+    if (rootId) {
+      const active = list.find((s) => s && s.sessionId !== session.sessionId
+        && (s.phaseRootSessionId === rootId || s.previousSessionId === session.sessionId)
+        && (typeof isArchivedChatPhase === 'function' ? !isArchivedChatPhase(s) : !s.archivedAt));
+      if (active) return active.sessionId;
+    }
+    return '';
+  }
+
+  function createJournalBannerController(deps) {
+    let directPending = false;
+    const dismissed = new Map();
+    const sync = () => {
+      const active = deps.getActiveSession();
+      const isWorkOrderExec = Boolean(active && deps.isWorkOrderExecutionSession(active));
+      const isDirect = Boolean(active && !deps.isRoomSession(active) && !active.isSuperMaster && !deps.isProjectLead(active) && !isWorkOrderExec);
+      renderJournalSizeBanner(deps.getContainer(), active, {
+        isRoom: deps.isRoomSession(active),
+        isArchived: deps.isArchivedChatPhase(active),
+        isReadonly: deps.isReadonlyWatchSession(active) || isWorkOrderExec,
+        canStartNewSession: isDirect,
+        pending: directPending || deps.isRolloverBusy(),
+        dismissedBySession: dismissed,
+        onStartNewPhase: (session) => {
+          if (session.isSuperMaster) return deps.rolloverSuperMaster();
+          if (deps.isProjectLead(session)) return deps.rolloverProjectLead(session);
+          return rolloverDirect(session);
+        },
+        onStartNewSession: (session) => startFreshDirect(session),
+        onDismiss: (session) => { dismissed.set(session.sessionId, true); sync(); },
+      });
+    };
+    const rolloverDirect = async (active = deps.getActiveSession()) => {
+      if (!active || directPending || deps.isRoomSession(active) || active.isSuperMaster || deps.isProjectLead(active) || deps.isArchivedChatPhase(active) || deps.isWorkOrderExecutionSession(active)) return;
+      directPending = true;
+      sync();
+      try {
+        const data = await deps.api(`/api/sessions/${encodeURIComponent(active.sessionId)}/rollover`, {
+          method: 'POST', body: JSON.stringify({ reason: 'journal_size' }),
+        });
+        deps.rememberTransition(data.session, data.previousSession);
+        deps.carryDraft(data.session.sessionId);
+        await deps.loadSessions();
+        await deps.selectSession(data.session.sessionId);
+        deps.notify('新阶段', data.notice || '已开启新阶段，向上翻页可回看上一阶段消息。', 4000);
+      } catch (error) {
+        deps.notifyError('开启新阶段失败', error);
+      } finally {
+        directPending = false;
+        sync();
+      }
+    };
+    const startFreshDirect = async (active = deps.getActiveSession()) => {
+      if (!active || deps.isRoomSession(active) || active.isSuperMaster || deps.isProjectLead(active)) return;
+      try {
+        const data = await deps.api('/api/sessions', {
+          method: 'POST',
+          body: JSON.stringify({
+            hostId: active.hostId,
+            workspaceId: active.workspaceId || '',
+            workspaceTitle: active.workspaceTitle || '',
+            workspacePath: active.workspacePath || '',
+            ...(active.preferredModel ? { preferredModel: active.preferredModel } : {}),
+          }),
+        });
+        if (data?.session?.sessionId) {
+          await deps.loadSessions();
+          await deps.selectSession(data.session.sessionId);
+        }
+      } catch (error) {
+        deps.notifyError('新建会话失败', error);
+      }
+    };
+    const acceptHistoryBytes = (session, bytes) => {
+      const n = Number(bytes);
+      if (Number.isFinite(n) && n >= 0 && session) {
+        session.journalBytes = Math.floor(n);
+        sync();
+      }
+    };
+    return { sync, rolloverDirect, startFreshDirect, acceptHistoryBytes };
+  }
+
   const api = Object.freeze({
+    JOURNAL_WARNING_BYTES,
+    formatJournalSizeMb,
+    shouldShowJournalWarning,
+    renderJournalSizeBanner,
+    resolveCurrentPhaseId,
+    createJournalBannerController,
     supportsCrossPhasePagination,
     resolvePreviousPhaseId,
     tagPhaseMessages,

@@ -197,7 +197,7 @@ export class WebAgentHubBridge {
     getWorkspaceTree = null,
     getMcpServers = null,
     getScheduledTasks = null,
-    readSessionHistory = null,
+    readSessionHistory = null, getSessionJournalBytes = null,
     onSessionBound = null,
     getUpdateStatus = null,
     getControlPlaneInfo = null,
@@ -274,7 +274,7 @@ export class WebAgentHubBridge {
     this._workspaceTreeInFlight = null; // { fn, promise }
     this.getMcpServers = typeof getMcpServers === 'function' ? getMcpServers : null;
     this.getScheduledTasks = typeof getScheduledTasks === 'function' ? getScheduledTasks : null;
-    this.readSessionHistory = typeof readSessionHistory === 'function' ? readSessionHistory : null;
+    this.readSessionHistory = typeof readSessionHistory === 'function' ? readSessionHistory : null; this.getSessionJournalBytes = typeof getSessionJournalBytes === 'function' ? getSessionJournalBytes : null;
     this.onSessionBound = typeof onSessionBound === 'function' ? onSessionBound : null;
     this.getUpdateStatus = typeof getUpdateStatus === 'function' ? getUpdateStatus : null;
     this.getControlPlaneInfo = typeof getControlPlaneInfo === 'function' ? getControlPlaneInfo : null;

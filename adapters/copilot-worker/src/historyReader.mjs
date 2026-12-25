@@ -759,6 +759,11 @@ export function createCopilotSessionHistoryStore({
     }
   };
 
+  const getJournalBytes = async (sessionId) => {
+    const resolved = !disposed && resolveEventsPath(sessionId);
+    if (!resolved) return null;
+    try { const st = await fs.promises.stat(resolved.eventsPath); return st.isFile() && st.size >= 0 ? Math.floor(st.size) : null; } catch { return null; }
+  };
   const getCacheEntryMeta = (sessionId) => {
     const resolved = resolveEventsPath(sessionId);
     const entry = resolved ? cache.get(resolved.cacheKey) : null;
@@ -781,12 +786,5 @@ export function createCopilotSessionHistoryStore({
     return terminateWorker('disposed');
   };
 
-  return {
-    readHistory,
-    readHistoryWithStatus,
-    readDelta,
-    getCacheEntryMeta,
-    getStats: () => ({ ...stats, cacheSize: cache.size, workerActive: Boolean(worker) }),
-    dispose,
-  };
+  return { readHistory, readHistoryWithStatus, readDelta, getJournalBytes, getCacheEntryMeta, getStats: () => ({ ...stats, cacheSize: cache.size, workerActive: Boolean(worker) }), dispose };
 }

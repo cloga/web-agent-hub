@@ -986,7 +986,7 @@ async function recoverHostQueues(store, hostId, {
   const legacyPerSessionSweep = Boolean(forceStaleSweep && typeof store.listAllQueueOutboxes !== 'function');
   const sessions = await store.listSessionsForMember('', true);
   for (const session of sessions) {
-    if ((isOrdinarySuperMaster(session) || isProjectCoordinator(session)) && (session.archivedAt || session.rolloverTargetId)) continue;
+    if ((isOrdinarySuperMaster(session) || isProjectCoordinator(session) || require('../lib/directPhase').isDirectChatPhaseSession(session)) && (session.archivedAt || session.rolloverTargetId)) continue;
     const assigned = session.hostId === hostId || (session.kind === 'room'
       && (session.participants || []).some((pid) => (session.participantConfigs?.[pid]?.hostId || pid) === hostId));
     if (!assigned) continue;
@@ -1401,6 +1401,7 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
     const method = operation || request.method;
     if (method !== 'GET' && await isReadonlyWatchSession(store, session)) throw new QueueError(403, 'Imported Copilot Desktop sessions are readonly watch sessions; create a new web session.');
     if (method !== 'GET' && session.sessionRole === VERIFIER_ROLE) return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
+    if (method !== 'GET' && require('../lib/directPhase').isArchivedDirectPhase(session)) return require('../lib/directPhase').archivedDirectPhaseResponse(session);
     if (await require('../lib/cloudAgentSanitizers').isRelayOnlyTarget(store, session)) {
       const body = method === 'GET' ? null : (suppliedBody || await readBody(request, method === 'DELETE' || method === 'STEER'));
       const resyncRequestId = typeof request.query?.get === 'function' ? String(request.query.get('resyncRequestId') || '').trim().slice(0, 128) : '';

@@ -796,17 +796,15 @@ export const transportMethods = {
     });
   },
 
+  async _readJournalBytes(nativeSid, hubSid) {
+    try { const n = typeof this.getSessionJournalBytes === 'function' ? await Promise.resolve(this.getSessionJournalBytes(String(nativeSid || ''), String(hubSid || ''))) : null; return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null; } catch { return null; }
+  },
   async _syncSession({ sessionId, payload }) {
     const dshSessionId = String(payload?.dshSessionId || '');
     if (!sessionId || (this.draining && !this._hasSessionWork(sessionId))) return;
-    if (!this.draining && dshSessionId && this.onSessionBound) {
-      this.onSessionBound(dshSessionId, String(sessionId));
-    }
+    if (!this.draining && dshSessionId && this.onSessionBound) this.onSessionBound(dshSessionId, String(sessionId));
     // Replay live state before disk IO. A draining bridge must not announce idle or rebind a watcher.
-    if (!this._publishActiveTurnStates(sessionId) && !this.draining
-      && !this.externalDrainingSessions.has(sessionId) && !this._isExternallyLocked(sessionId)) {
-      this.publishToSession(sessionId, 'turn.state', '', { active: false });
-    }
+    if (!this._publishActiveTurnStates(sessionId) && !this.draining && !this.externalDrainingSessions.has(sessionId) && !this._isExternallyLocked(sessionId)) this.publishToSession(sessionId, 'turn.state', '', { active: false });
     if (payload?.liveOnly === true && !this._isRelaySession(sessionId, payload)) return;
     if (await this._syncRelaySession(sessionId, payload) || !this.readSessionHistory) return;
     const cacheKey = `${sessionId}\0${dshSessionId}`;
@@ -816,14 +814,11 @@ export const transportMethods = {
         .finally(() => { if (this._syncHistoryInFlight?.get(cacheKey) === readPromise) this._syncHistoryInFlight.delete(cacheKey); });
       this._syncHistoryInFlight?.set(cacheKey, readPromise);
     }
-    const messages = await readPromise;
-    if (this.stopped || !Array.isArray(messages) || (!messages.length && !dshSessionId)
-      || (this.draining && !this._hasSessionWork(sessionId))) return;
+    const [messages, journalBytes] = await Promise.all([readPromise, this._readJournalBytes(dshSessionId, sessionId)]);
+    if (this.stopped || !Array.isArray(messages) || (!messages.length && !dshSessionId && journalBytes === null) || (this.draining && !this._hasSessionWork(sessionId))) return;
     const history = messages.slice(-60);
-    const historyRevision = createHash('sha256').update(JSON.stringify([dshSessionId, history])).digest('hex');
-    if (historyRevision !== payload?.knownHistoryRevision) {
-      this.publishToSession(sessionId, 'session.history', '', { dshSessionId, messages: history, historyRevision });
-    }
+    const historyRevision = createHash('sha256').update(JSON.stringify(journalBytes !== null ? [dshSessionId, history, journalBytes] : [dshSessionId, history])).digest('hex');
+    if (historyRevision !== payload?.knownHistoryRevision) this.publishToSession(sessionId, 'session.history', '', { dshSessionId, messages: history, historyRevision, ...(journalBytes !== null ? { journalBytes } : {}) });
   },
 
   async _handlePubSubMessage(frame) {
@@ -896,7 +891,8 @@ export const transportMethods = {
   async _persistMessageWithRetry(sessionId, bodyObj, { maxAttempts = 3, baseDelayMs = 400, timeoutMs = this.httpTimeoutMs, maxRetryDelayMs = Infinity } = {}) {
     if (this._isRelaySession(sessionId, bodyObj)) return null;
     const url = `${this.hubUrl}/api/sessions/${encodeURIComponent(sessionId)}/messages`;
-    const serialized = JSON.stringify(bodyObj);
+    const jb = bodyObj && typeof bodyObj === 'object' && bodyObj.journalBytes === undefined ? await this._readJournalBytes(bodyObj.externalSessionId || '', sessionId) : null;
+    const serialized = JSON.stringify(jb !== null ? { ...bodyObj, journalBytes: jb } : bodyObj);
     let delayMs = 0;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));

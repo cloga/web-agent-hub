@@ -459,8 +459,7 @@ class MemoryStore {
     targetWorkOrderId = '',
     targetWorkOrderRoomId = '',
     verificationRunId = '',
-    preferredModel = '',
-    previousSessionId = '',
+    preferredModel = '', previousSessionId = '', phaseNumber = 0, phaseRootSessionId = '', titleCustom = false,
     handoverSummary = '',
     handoverRecentOffset = null,
     allowPeerMessages = false,
@@ -522,7 +521,8 @@ class MemoryStore {
         ...(Array.isArray(toolkits) && toolkits.length > 0 ? { toolkits } : {}),
       } : {}),
       ...(!isRoom && !superMaster && sessionRole === PROJECT_COORDINATOR_ROLE
-        ? { sessionRole, projectId, projectRepo, ...(previousSessionId ? { previousSessionId: sanitizeId(previousSessionId) } : {}) } : {}),
+        ? { sessionRole, projectId, projectRepo, ...(previousSessionId ? { previousSessionId: sanitizeId(previousSessionId) } : {}) }
+        : require('./directPhase').directPhaseCreateFields({ isRoom, superMaster, sessionRole, previousSessionId, phaseNumber, phaseRootSessionId, titleCustom, preferredModel })),
       workspaceKey: workspaceKey || memberId,
       workspaceId: String(workspaceId || '').slice(0, 80),
       workspaceTitle: String(workspaceTitle || '').slice(0, 60),

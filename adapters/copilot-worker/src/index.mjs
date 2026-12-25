@@ -447,6 +447,11 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
       if (!effectiveSid) return [];
       return historyStore.readHistory(effectiveSid, readOpts);
     },
+    getSessionJournalBytes: async (sid, hubSessionId = '') => {
+      const effectiveSid = sid || resolveMappedCopilotSessionId(hubSessionId);
+      if (!effectiveSid || typeof historyStore.getJournalBytes !== 'function') return null;
+      return historyStore.getJournalBytes(effectiveSid);
+    },
     onSessionBound,
     runner,
     copilotAuthController,
