@@ -46,5 +46,35 @@ assert.match(
   /\btoolCallId\b/,
   'dsh-baseline.json session/event contract must document ToolResultMessage.toolCallId',
 );
+assert.match(
+  String(baseline.contract?.workspace?.mainDirectory || ''),
+  /\bdefaultEnvironmentId\b/,
+  'dsh-baseline.json workspace contract must document defaultEnvironmentId',
+);
+assert.match(
+  String(baseline.contract?.workspace?.mainDirectory || ''),
+  /\bmainDirectory\b/,
+  'dsh-baseline.json workspace contract must document environments.mainDirectory',
+);
+
+const contractTree = await mod.collectWorkspaceTree(
+  {
+    workspaceRegistry: {
+      archivedSessionIds: new Set(),
+      environments: {
+        mainDirectory(id) {
+          return id === 'env-contract' ? '/tmp/dsh-contract-ws' : '';
+        },
+      },
+      list() {
+        return [{ id: 'ws-contract', defaultEnvironmentId: 'env-contract', title: 'Contract WS', sessionIds: [] }];
+      },
+    },
+    sessionPersistence: { async list() { return []; } },
+  },
+  { inspectGit: null },
+);
+assert.equal(contractTree.length, 1);
+assert.equal(contractTree[0].path, '/tmp/dsh-contract-ws');
 
 console.log(`[dsh-web-agent-hub] verified DSH contract against baseline ${baseline.releaseTag}.`);

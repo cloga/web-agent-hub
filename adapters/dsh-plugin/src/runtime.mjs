@@ -11,6 +11,7 @@ import { fingerprintRunawayArgs, fingerprintRunawayOutcome, hasRunawayOutcome } 
 import { guardDshToolResult, resolveToolGuardConfig } from '../../shared/toolGuards.mjs';
 import { classifyToolFailure } from '../../shared/tool-telemetry.mjs';
 import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
+import { resolveWorkspaceMainDirectory } from './workspaceEnv.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
 import { isAdoMcpTool, isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
@@ -285,10 +286,10 @@ export function collectWorkspaceTree(ctx, {
         wsSessions.push(await readSessionMeta(sid, header, snap && snap.revision, ws.updatedAt || ''));
         if (wsSessions.length >= maxSessionsPerWorkspace) break;
       }
-      const wsPath = String(ws.path || '').slice(0, 260);
+      const wsPath = resolveWorkspaceMainDirectory(wsRegistry, ws).slice(0, 260);
       workspaces.push({
         workspaceId: String(ws.id),
-        title: String(ws.title || ws.path || '工作区').slice(0, 60),
+        title: String(ws.title || wsPath || '工作区').slice(0, 60),
         path: wsPath,
         sessions: wsSessions,
       });
