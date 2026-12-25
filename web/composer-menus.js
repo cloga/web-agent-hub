@@ -250,7 +250,7 @@
     dsh: {
       heading: '并行编排（DSH）',
       optionTitle: 'Agent Team 模式',
-      optionDesc: '拆分子任务由队友并行协作（也可输入 /team 或 /fleet 单轮触发）',
+      optionDesc: '多队友并行协作（也可用 /team 触发）',
       chipLabel: 'Agent Team',
       chipAria: '关闭 Agent Team 模式',
       chipTitle: 'Agent Team 模式已开启，点击关闭',
