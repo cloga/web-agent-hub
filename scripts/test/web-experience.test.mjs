@@ -1101,7 +1101,10 @@ test('Copilot Fleet composer toggle defaults OFF per session, disables in readon
   assert.equal(isFleetSlashPrompt('/fleet build A and B'), true);
   assert.equal(isFleetSlashPrompt('  /FLEET\nparallelize'), true);
   assert.equal(isFleetSlashPrompt('/fleet'), true);
+  assert.equal(isFleetSlashPrompt('/team split backend and frontend'), true);
+  assert.equal(isFleetSlashPrompt('/TEAM'), true);
   assert.equal(isFleetSlashPrompt('/fleetx not fleet'), false);
+  assert.equal(isFleetSlashPrompt('/teams not team'), false);
   assert.equal(isFleetSlashPrompt('normal prompt'), false);
 
   const mkEl = () => {
@@ -1173,6 +1176,34 @@ test('Copilot Fleet composer toggle defaults OFF per session, disables in readon
   assert.equal(fleet.isEnabled(s1), false);
   assert.equal(changeCount, 1);
   assert.equal(fleet.render(s1, { available: true, executionMode: 'autopilot' }), false);
+
+  // DSH adapter renders Agent Team copy while Copilot CLI keeps Fleet copy.
+  const headingEl = { textContent: '' };
+  const titleEl = { textContent: '' };
+  const descEl = { textContent: '' };
+  const chipLabelEl = { textContent: '' };
+  const dshGroup = { ...mkEl(), querySelector: (sel) => (sel === '#composer-fleet-heading' ? headingEl : null) };
+  const dshToggle = { ...mkEl(), querySelector: (sel) => (sel === 'strong' ? titleEl : sel === 'small' ? descEl : null) };
+  const dshChip = { ...mkEl(), querySelector: (sel) => (sel === 'span' ? chipLabelEl : null) };
+  let activeAdapter = 'dsh';
+  const dualFleet = createCopilotFleetSection({
+    group: dshGroup, toggle: dshToggle, button: mkEl(), chip: dshChip,
+    getActiveSession: () => s1,
+    getAdapterType: () => activeAdapter,
+    isAvailable: () => true,
+  });
+  dualFleet.render(s1, { available: true, executionMode: 'autopilot' });
+  assert.equal(headingEl.textContent, '并行编排（DSH）');
+  assert.equal(titleEl.textContent, 'Agent Team 模式');
+  assert.equal(chipLabelEl.textContent, 'Agent Team');
+  assert.equal(dshChip.getAttribute('aria-label'), '关闭 Agent Team 模式');
+  assert.deepEqual({ ...dualFleet.payloadFor(s1, 'autopilot', '/team do parallel work') }, { fleetMode: true });
+
+  activeAdapter = 'copilot-cli';
+  dualFleet.render(s1, { available: true, executionMode: 'autopilot' });
+  assert.equal(headingEl.textContent, '并行编排（Copilot）');
+  assert.equal(titleEl.textContent, 'Fleet 并行模式');
+  assert.equal(chipLabelEl.textContent, 'Fleet 并行');
   assert.equal(chip.classList.contains('hidden'), true);
 
   // HTML + CSS + app.js wiring

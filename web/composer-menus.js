@@ -240,16 +240,39 @@
     return { render, remember };
   }
 
-  const FLEET_SLASH_RE = /^\/fleet(?:\s+[\s\S]*)?$/i;
+  const FLEET_SLASH_RE = /^\/(?:fleet|team)(?:\s+[\s\S]*)?$/i;
 
   function isFleetSlashPrompt(text) {
     return FLEET_SLASH_RE.test(String(text || '').trim());
   }
 
-  function createCopilotFleetSection({ group, toggle, menu, button, chip, getActiveSession, isAvailable, onChange } = {}) {
+  const FLEET_COPY = Object.freeze({
+    dsh: {
+      heading: '并行编排（DSH）',
+      optionTitle: 'Agent Team 模式',
+      optionDesc: '拆分子任务由队友并行协作（也可输入 /team 或 /fleet 单轮触发）',
+      chipLabel: 'Agent Team',
+      chipAria: '关闭 Agent Team 模式',
+      chipTitle: 'Agent Team 模式已开启，点击关闭',
+    },
+    'copilot-cli': {
+      heading: '并行编排（Copilot）',
+      optionTitle: 'Fleet 并行模式',
+      optionDesc: '拆分子任务并行执行（也可输入 /fleet 单轮触发）',
+      chipLabel: 'Fleet 并行',
+      chipAria: '关闭 Fleet 并行模式',
+      chipTitle: 'Fleet 并行模式已开启，点击关闭',
+    },
+  });
+
+  function createCopilotFleetSection({ group, toggle, menu, button, chip, getActiveSession, getAdapterType, isAvailable, onChange } = {}) {
     const groupEl = group || menu?.querySelector?.('#composer-fleet-group') || null;
     const toggleEl = toggle || menu?.querySelector?.('#composer-fleet-toggle') || null;
+    const headingEl = groupEl?.querySelector?.('#composer-fleet-heading') || null;
+    const titleEl = toggleEl?.querySelector?.('strong') || null;
+    const descEl = toggleEl?.querySelector?.('small') || null;
     const chipEl = chip || null;
+    const chipLabelEl = chipEl?.querySelector?.('span') || null;
     const enabledBySession = new Map();
 
     function keyFor(session) {
@@ -289,10 +312,20 @@
       return typeof isAvailable === 'function' ? Boolean(isAvailable(session)) : false;
     }
 
-    function render(session, { available, executionMode = 'autopilot' } = {}) {
+    function render(session, { available, executionMode = 'autopilot', adapterType } = {}) {
       if (!groupEl || !toggleEl) return false;
       const show = checkAvailable(session, available);
       groupEl.classList.toggle('hidden', !show);
+      const adapter = adapterType || (typeof getAdapterType === 'function' ? getAdapterType(session) : '') || 'copilot-cli';
+      const copy = FLEET_COPY[adapter === 'dsh' ? 'dsh' : 'copilot-cli'];
+      if (headingEl) headingEl.textContent = copy.heading;
+      if (titleEl) titleEl.textContent = copy.optionTitle;
+      if (descEl) descEl.textContent = copy.optionDesc;
+      if (chipLabelEl) chipLabelEl.textContent = copy.chipLabel;
+      if (chipEl?.setAttribute) {
+        chipEl.setAttribute('aria-label', copy.chipAria);
+        chipEl.setAttribute('title', copy.chipTitle);
+      }
       const on = show && isEnabled(session);
       const readonly = executionMode === 'readonly';
       const active = on && !readonly;

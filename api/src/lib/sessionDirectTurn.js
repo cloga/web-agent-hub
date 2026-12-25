@@ -215,7 +215,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
         ...(effectiveCopilotAccount ? { copilotAccount: effectiveCopilotAccount } : {}), ...sanitizeTurnOptions(body),
         executionMode: effectiveExecutionMode,
         deliveryMode,
-        ...((body.fleetMode === true || /^\/fleet(?:\s+[\s\S]*)?$/i.test(String(body.prompt || '').trim())) && effectiveExecutionMode !== 'readonly' && !isSuperMasterTurn && session.kind !== 'room' ? { fleetMode: true } : {}),
+        ...((body.fleetMode === true || /^\/(?:fleet|team)(?:\s+[\s\S]*)?$/i.test(String(body.prompt || '').trim())) && effectiveExecutionMode !== 'readonly' && !isSuperMasterTurn && session.kind !== 'room' ? { fleetMode: true } : {}),
         ...(!isSuperMasterTurn && !session.workOrderId && !session.hidden && (!session.sessionRole || isProjectLeadTurn)
           && deliveryMode === 'normal' && !pageContext && !attachments.length && !replyToMessageId
           ? { restartReplayEligible: true } : {}),

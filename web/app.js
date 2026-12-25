@@ -7868,9 +7868,10 @@
   };
 
   const { bindComposerMenu, closeComposerMenu, createCopilotQuotaSection, createCopilotFleetSection, createRelaySessionController } = window.HubComposerMenus;
+  const fleetAdapterFor = (s) => (s ? (getHostInfo(s.hostId)?.adapterType || s.agentType) : getHostInfo(state.selectedHostId)?.adapterType) || '';
   const fleetSection = createCopilotFleetSection({
-    menu: els.composerMoreMenu, button: els.composerMoreBtn, chip: document.getElementById('composer-fleet-chip'), getActiveSession, onChange: () => renderCopilotQuota(),
-    isAvailable: (s) => !embedMode && !state.gameRoom?.active && (s ? !isRoomSession(s) && !s.archivedAt && !s.isSuperMaster && !isReadonlyWatchSession(s) && (getHostInfo(s.hostId)?.adapterType || s.agentType) === 'copilot-cli' : getHostInfo(state.selectedHostId)?.adapterType === 'copilot-cli'),
+    menu: els.composerMoreMenu, button: els.composerMoreBtn, chip: document.getElementById('composer-fleet-chip'), getActiveSession, getAdapterType: fleetAdapterFor, onChange: () => renderCopilotQuota(),
+    isAvailable: (s) => !embedMode && !state.gameRoom?.active && (!s || (!isRoomSession(s) && !s.archivedAt && !s.isSuperMaster && !isReadonlyWatchSession(s))) && ['copilot-cli', 'dsh'].includes(fleetAdapterFor(s)),
   });
   const relaySection = createRelaySessionController({
     menu: els.composerMoreMenu, button: els.composerMoreBtn, state, els, relayStore, embedMode,
