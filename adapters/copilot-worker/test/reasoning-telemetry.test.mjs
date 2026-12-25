@@ -433,6 +433,55 @@ test('runner (SDK): forwards contextTier on createSession, falls back cleanly on
   });
   assert.equal(resumeCalls.length, 1);
   assert.equal(resumeCalls[0].opts.contextTier, 'default');
+
+  // 6. resumeSession rejects contextTier then fails with expired session -> falls back to createSession without contextTier (no ReferenceError)
+  const expiredSid = `sess-ctx-exp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const expCreateCalls = [];
+  let expResumeCount = 0;
+  const expSdk = {
+    CopilotClient: class ExpClient {
+      async start() {}
+      async stop() {}
+      async ping() {}
+      _makeSession(id) {
+        let listener = null;
+        return {
+          sessionId: id,
+          on(fn) { listener = fn; return () => {}; },
+          async setModel() { throw new Error('force resume'); },
+          async sendAndWait() { listener?.({ type: 'assistant.message', data: { content: 'ok' } }); },
+          async disconnect() {},
+        };
+      }
+      async createSession(opts) {
+        expCreateCalls.push({ ...opts });
+        return this._makeSession(`sdk-exp-${expCreateCalls.length}`);
+      }
+      async resumeSession(_sid, opts) {
+        expResumeCount += 1;
+        if (opts.contextTier === 'long_context') throw new Error('Model does not support contextTier=long_context');
+        throw new Error('session expired on server');
+      }
+    },
+  };
+  const expRunner = createCopilotRunner({
+    sdkLoader: async () => expSdk,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  await expRunner.runTurn({
+    sessionId: expiredSid, turnId: 't-exp-1', prompt: 'seed', model: 'gemini-4-neon',
+    executionMode: 'readonly', member: { memberId: 'owner-1', role: 'owner' },
+    onDelta: () => {}, onTool: () => {},
+  });
+  const expRes = await expRunner.runTurn({
+    sessionId: expiredSid, turnId: 't-exp-2', prompt: 'recover', model: 'gemini-4-neon',
+    contextTier: 'long_context', executionMode: 'readonly', member: { memberId: 'owner-1', role: 'owner' },
+    onDelta: () => {}, onTool: () => {},
+  });
+  assert.equal(expResumeCount, 2);
+  assert.equal(expCreateCalls.length, 2);
+  assert.equal(expCreateCalls[1].contextTier, undefined);
+  assert.equal(expRes.telemetry.contextTierFallback, true);
 });
 
 test('bridge: extracts valid contextTier in turn options and drops invalid values', async () => {

@@ -2776,9 +2776,9 @@ export function createCopilotRunner({
             logger.warn(`[copilot-worker] SDK resumeSession(${existingSid}) failed, creating new session:`, resumeMsg);
             if (typeof ctx.onTool === 'function') ctx.onTool('原会话已失效，正在创建新 Copilot 会话…');
             isResumedSession = false;
-            let fallbackCreateOpts = sessionOpts;
-            if (usedEffortFallback) ({ reasoningEffort: _, ...fallbackCreateOpts } = fallbackCreateOpts);
-            if (usedContextTierFallback) ({ contextTier: _, ...fallbackCreateOpts } = fallbackCreateOpts);
+            const fallbackCreateOpts = { ...sessionOpts };
+            if (usedEffortFallback) delete fallbackCreateOpts.reasoningEffort;
+            if (usedContextTierFallback) delete fallbackCreateOpts.contextTier;
             session = await createSdkSessionWithReasoningFallback(fallbackCreateOpts);
           }
         } else {
