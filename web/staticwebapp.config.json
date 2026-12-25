@@ -66,7 +66,7 @@
   ],
   "navigationFallback": {
     "rewrite": "/index.html",
-    "exclude": ["/api/*", "/.auth/*", "/releases/*", "/embed", "/embed.html", "/sw.js", "/icons/*", "/*.css", "/*.js", "/manifest.webmanifest"]
+    "exclude": ["/api/*", "/.auth/*", "/releases/*", "/embed", "/embed.html", "/sw.js", "/icons/*", "/*.css", "/*.js", "/manifest.webmanifest", "/install.sh", "/install.ps1"]
   },
   "globalHeaders": {
     "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' wss://*.webpubsub.azure.com https://*.blob.core.windows.net; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
@@ -84,6 +84,8 @@
     ".js": "application/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".png": "image/png",
-    ".svg": "image/svg+xml"
+    ".svg": "image/svg+xml",
+    ".sh": "text/x-shellscript; charset=utf-8",
+    ".ps1": "text/plain; charset=utf-8"
   }
 }

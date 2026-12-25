@@ -279,7 +279,7 @@
           els.agentIdInput.value = '';
           if (els.agentCustomTypeInput) els.agentCustomTypeInput.value = '';
           if (els.agentLabelInput) els.agentLabelInput.value = '';
-          showAgentTokenBox(`已创建「${res.agent.displayName}」（直接复制发给新机器 Agent）`, res.setupCommand, res.agentPrompt);
+          showAgentTokenBox(`已创建「${res.agent.displayName}」（直接复制发给新机器 Agent）`, res.setupCommand, res.agentPrompt, res.installCommands || null);
           await Promise.all([loadAdminAgents(), loadHosts()]);
         } catch (err) {
           els.adminError.textContent = err.message;
