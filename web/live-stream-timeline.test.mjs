@@ -593,6 +593,14 @@ test('shouldClearStreamOnReconcile matches steeredTurnIds and clears idle stale/
     ...baseStale,
     stream: { ...baseStale.stream, tools: [{ name: 'powershell', status: 'running' }] },
   }).clear, false);
+
+  // 5) Real API idle response omits hostSessionActive; loadMessages normalizes via data.session ? Boolean(data.hostSessionActive) : undefined.
+  const idleApiData = { session: directSession, messages: [] };
+  assert.deepEqual({ ...shouldClearStreamOnReconcile({
+    ...baseStale,
+    hostSessionActive: idleApiData.session ? Boolean(idleApiData.hostSessionActive) : undefined,
+  }) }, { clear: true, reason: 'idle_after_task_complete' });
+  assert.equal(shouldClearStreamOnReconcile({ ...baseStale, hostSessionActive: undefined }).clear, false);
 });
 
 

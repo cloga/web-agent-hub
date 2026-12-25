@@ -10147,7 +10147,7 @@
       if (preserveTrace) rememberCompletedTrace(sessionId, turnId, stream?.turnId === turnId ? stream : null, terminal);
     }
     if (expectedTurnId && stream && stream.turnId !== expectedTurnId && !(stream.turnId === 'active' && stream.unsynced)) return;
-    cancelTaskCompleteReconcile(sessionId);
+    if (typeof cancelTaskCompleteReconcile === 'function') cancelTaskCompleteReconcile(sessionId);
     state.sessionStreams.delete(sessionId);
     persistExecutionTraceSnapshot(sessionId, null);
     if (sessionId === state.activeSessionId) {
@@ -11627,7 +11627,7 @@
     if (state.streamingTurnId) {
       const curStream = state.sessionStreams?.get(sessionId) || null;
       const streamHost = typeof getHostInfo === 'function' ? getHostInfo(curStream?.hostId || active?.hostId) : null;
-      const done = window.LiveStreamTimeline?.shouldClearStreamOnReconcile?.({ stream: curStream, streamingTurnId: state.streamingTurnId, incoming, isTurnTerminalMessage, hostSessionActive: data.hostSessionActive, hostOnline: streamHost ? streamHost.online !== false : true, isRelaySession, session: data.session || active || null })?.clear ?? incoming.some((m) => m.turnId === state.streamingTurnId && isTurnTerminalMessage(m));
+      const done = window.LiveStreamTimeline?.shouldClearStreamOnReconcile?.({ stream: curStream, streamingTurnId: state.streamingTurnId, incoming, isTurnTerminalMessage, hostSessionActive: data.session ? Boolean(data.hostSessionActive) : undefined, hostOnline: streamHost ? streamHost.online !== false : true, isRelaySession, session: data.session || active || null })?.clear ?? incoming.some((m) => m.turnId === state.streamingTurnId && isTurnTerminalMessage(m));
       if (done) {
         clearSessionStream(sessionId, { preserveTrace: true });
         state.pendingReplyPollUntil = 0; clearedSingleStream = true; renderStreamingControls();
