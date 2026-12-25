@@ -172,7 +172,10 @@ function projectLeadReasoningMode(session, policyEffort) {
 
 module.exports = {
   DIRECT_CHAT_REASONING_EFFORTS,
+  DIRECT_CHAT_REASONING_ADAPTERS,
   CONTEXT_TIERS,
+  CONTEXT_TIER_ADAPTERS,
+  isPreferenceValue,
   parseChatPreferenceEdits,
   applyChatPreferenceEdits,
   parseInitialChatPreferences,

@@ -3,30 +3,13 @@
 const crypto = require('node:crypto');
 const { isHostExecutionHealthy, isHostOnline } = require('./hostCapacity');
 const {
-  parseChatPreferenceEdits,
-  applyChatPreferenceEdits,
-  parseInitialChatPreferences,
-  withSuperMasterEffectiveModel,
+  parseChatPreferenceEdits, applyChatPreferenceEdits, parseInitialChatPreferences, withSuperMasterEffectiveModel,
 } = require('./chatPreferences');
 const { isPlainObject } = require('./pageContext');
-const {
-  authenticateMemberRequest,
-  canMemberAccessAgentNode,
-  canMemberAccessSession,
-} = require('./auth');
-const {
-  ROUTED_FOLLOWUP_ROLE,
-  ROLES,
-  buildEnvelope,
-  sanitizeId,
-  sessionGroup,
-} = require('./protocol');
+const { authenticateMemberRequest, canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
+const { ROUTED_FOLLOWUP_ROLE, ROLES, buildEnvelope, sanitizeId, sessionGroup } = require('./protocol');
 const { selectSuperMasterHost } = require('./superMaster');
-const {
-  withSuperMasterLease,
-  switchSuperMasterHost,
-  eligibleSuperMasterHosts,
-} = require('./superMasterSessions');
+const { withSuperMasterLease, switchSuperMasterHost, eligibleSuperMasterHosts } = require('./superMasterSessions');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const cloud = require('./cloudAgentSanitizers');
 const { isRelayOnlySnapshot, mergeCapabilitiesMonotonic, sanitizeAdapterType, sanitizeAdapterLabel } = cloud;
@@ -45,6 +28,7 @@ const {
 } = require('./groupChat');
 const { getStore } = require('./store');
 const { createFavoriteResolver, projectFavorites, applyFavoriteEdit } = require('./sessionFavorites');
+const { recordDirectChatPreferenceDefaults, resolveInheritedChatPreferences } = require('./workspaceChatDefaults');
 const { sendToGroup } = require('./webPubSub');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { loadNodeAndHostMaps, buildParticipantInfos } = require('./roomParticipants');
@@ -177,6 +161,7 @@ async function updateSessionChatPreferences(store, sessionId, member, body, host
       error: 'Chat preferences changed. Reload the session before retrying.', code: 'CHAT_PREFERENCES_CONFLICT',
     } };
   }
+  await recordDirectChatPreferenceDefaults(store, session, edits);
   return { status: 200, headers, jsonBody: { session: withSuperMasterEffectiveModel(session, hostMap.get(session.hostId)) } };
 }
 
@@ -522,10 +507,14 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
     }
 
     const hasInitialPrefs = Object.hasOwn(body, 'chatPreferences');
-    const initialChatPreferences = hasInitialPrefs && !dshSessionId ? parseInitialChatPreferences(body.chatPreferences) : null;
-    if (hasInitialPrefs && !initialChatPreferences) {
+    const explicitChatPreferences = hasInitialPrefs && !dshSessionId ? parseInitialChatPreferences(body.chatPreferences) : null;
+    if (hasInitialPrefs && !explicitChatPreferences) {
       return { status: 400, jsonBody: { error: dshSessionId ? 'Imported sessions cannot set chatPreferences.' : 'Invalid chatPreferences.' } };
     }
+    const initialChatPreferences = await resolveInheritedChatPreferences(store, {
+      memberId: member.memberId, hostId, workspaceId, hostRecord, resolvedAdapterType,
+      explicitChatPreferences, isSuperMaster, dshSessionId, sessionRole: body.sessionRole,
+    });
 
     const session = await store.createSession({
       ...(dshSessionId && !isSuperMaster ? nativeSessionBinding(hostId, dshSessionId) : {}),

@@ -118,15 +118,15 @@ class MemoryStore {
     return true;
   }
 
-  async getSessionFavorites(memberId) {
-    return structuredClone(this.sessionFavorites.get(memberId) ?? { revision: 0, refs: [] });
-  }
-
-  async saveSessionFavorites(memberId, revision, refs) {
-    if ((this.sessionFavorites.get(memberId)?.revision ?? 0) !== revision) return false;
-    this.sessionFavorites.set(memberId, structuredClone({ revision: revision + 1, refs }));
+  _saveMemberDoc(map, memberId, revision, doc) {
+    if ((map.get(memberId)?.revision ?? 0) !== revision) return false;
+    map.set(memberId, structuredClone({ revision: revision + 1, ...doc }));
     return true;
   }
+  async getSessionFavorites(memberId) { return structuredClone(this.sessionFavorites.get(memberId) ?? { revision: 0, refs: [] }); }
+  async saveSessionFavorites(memberId, revision, refs) { return this._saveMemberDoc(this.sessionFavorites, memberId, revision, { refs }); }
+  async getChatPreferenceDefaults(memberId) { return structuredClone(this.chatPreferenceDefaults?.get(memberId) ?? { revision: 0, entries: {} }); }
+  async saveChatPreferenceDefaults(memberId, revision, entries) { return this._saveMemberDoc(this.chatPreferenceDefaults ||= new Map(), memberId, revision, { entries }); }
 
   async recordAnomaly(input, now = Date.now()) {
     this.anomalies ||= new Map();
