@@ -6933,12 +6933,16 @@
       restoreMessageDetails(row, row.dataset.renderKey);
       output.appendChild(row);
     };
-    if (state.messagePaging.hasMore) {
+    const earlierPlan = window.HubPhasePagination?.getEarlierPagePlan?.(state.messagePaging, {
+      activeSessionId: state.activeSessionId, activeSession, sessions: state.sessions, messages: state.messages,
+      isProjectLead, isArchivedChatPhase, projectPhaseInView,
+    }) || { canLoad: Boolean(state.messagePaging.hasMore), label: '加载更早消息' };
+    if (earlierPlan.canLoad) {
       const earlier = document.createElement('button');
       earlier.type = 'button';
       earlier.className = 'message-page-control';
       earlier.dataset.messagePage = 'earlier';
-      earlier.textContent = state.messagePaging.loading ? '正在加载…' : '加载更早消息';
+      earlier.textContent = state.messagePaging.loading ? '正在加载…' : (earlierPlan.label || '加载更早消息');
       earlier.disabled = state.messagePaging.loading;
       earlier.addEventListener('click', loadEarlierMessages);
       appendRow(earlier);
@@ -11268,11 +11272,12 @@
             : !previous._nativeHistory && !message._nativeHistory && previous.turnId && previous.turnId === message.turnId));
         if (index < 0) ({ index, legacySteer } = matchDirectAssistantMessage(merged, message, historyRows, userTimes));
       } else if (index < 0) {
-        index = merged.findIndex((previous) => previous.superMasterRun || message.superMasterRun
-          ? isSameMessage(previous, message)
-          : previous.messageId && message.messageId && !previous._optimistic && !previous._localSent
-            && (!previous._nativeHistory || previous.role === 'assistant')
-            ? previous.messageId === message.messageId : isSameMessage(previous, message));
+        index = merged.findIndex((previous) => (previous._phaseSessionId || '') !== (message._phaseSessionId || '') ? false
+          : (previous.superMasterRun || message.superMasterRun
+            ? isSameMessage(previous, message)
+            : previous.messageId && message.messageId && !previous._optimistic && !previous._localSent
+              && (!previous._nativeHistory || previous.role === 'assistant')
+              ? previous.messageId === message.messageId : isSameMessage(previous, message)));
       }
       const previous = merged[index];
       if (index < 0) merged.push(message);
@@ -11306,7 +11311,8 @@
     const ordered = directHistory ? orderDirectHistoryBySequence(merged) : merged;
     if (ordered !== merged) return ordered;
     const position = (message) => Date.parse(message._provisionalCollab) || getMessageTimestampMs(message);
-    return merged.sort((a, b) => a.seq > 0 && b.seq > 0 ? a.seq - b.seq : position(a) - position(b));
+    return merged.sort((a, b) => ((a._phaseOrder || 0) !== (b._phaseOrder || 0) ? (a._phaseOrder || 0) - (b._phaseOrder || 0)
+      : (a.seq > 0 && b.seq > 0 ? a.seq - b.seq : position(a) - position(b))));
   }
 
   function reconcileNativeHistory(incoming, directHistory) {
@@ -11380,59 +11386,47 @@
   async function loadEarlierMessages() {
     const sessionId = state.activeSessionId;
     const paging = state.messagePaging;
-    if (!sessionId || !paging.hasMore || !paging.nextBeforeCursor || paging.loading) return;
+    const activeBefore = getActiveSession();
+    const phaseCtx = { activeSessionId: sessionId, activeSession: activeBefore, sessions: state.sessions, messages: state.messages, isProjectLead, isArchivedChatPhase, projectPhaseInView };
+    const canLoad = window.HubPhasePagination?.getEarlierPagePlan?.(paging, phaseCtx)?.canLoad ?? Boolean(paging.hasMore && paging.nextBeforeCursor);
+    if (!sessionId || !canLoad || paging.loading) return;
     paging.loading = true;
     state.autoScrollPinned = false;
     renderMessages();
     try {
-      const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=60&before=${encodeURIComponent(paging.nextBeforeCursor)}`);
-      if (state.activeSessionId !== sessionId || state.messagePaging !== paging) return;
-      // Capture after the fetch: the reader may have scrolled while it was in flight.
+      const pageResult = window.HubPhasePagination?.fetchEarlierPage
+        ? await window.HubPhasePagination.fetchEarlierPage(paging, phaseCtx, api)
+        : await api(`/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=60&before=${encodeURIComponent(paging.nextBeforeCursor)}`).then((d) => ({ sessionId, phaseOrder: 0, isCrossPhase: false, messages: d.messages || [], hasMore: Boolean(d.hasMore), nextBeforeCursor: d.nextBeforeCursor || null }));
+      if (!pageResult || state.activeSessionId !== sessionId || state.messagePaging !== paging) return;
       const top = els.messages.getBoundingClientRect().top;
-      const anchor = Array.from(els.messages.children).find((row) => row.dataset.renderKey?.includes(':message:')
-        && row.getBoundingClientRect().bottom > top);
+      const anchor = Array.from(els.messages.children).find((row) => row.dataset.renderKey?.includes(':message:') && row.getBoundingClientRect().bottom > top);
       const anchorEntry = anchor?._dispatchGroup && anchor.firstElementChild.open
-        && Array.from(anchor.firstElementChild.lastElementChild.children)
-        .find((entry) => {
-          const bounds = entry.getBoundingClientRect();
-          return bounds.top <= top && bounds.bottom > top;
-        });
+        && Array.from(anchor.firstElementChild.lastElementChild.children).find((entry) => { const b = entry.getBoundingClientRect(); return b.top <= top && b.bottom > top; });
       const dispatchKey = (anchorEntry || (anchor?.matches('.dispatch-notice-row') && anchor))?.dataset?.renderKey;
       const offset = (anchorEntry || anchor)?.getBoundingClientRect().top;
       const previousTop = els.messages.scrollTop;
       const previousHeight = els.messages.scrollHeight;
-      const incoming = data.messages || [];
+      const incoming = pageResult.messages || [];
       const active = getActiveSession();
-      forgetProvisionalFinals(sessionId, incoming);
-      state.messages = mergePagedMessages(state.messages,
-        mergePendingSuperMasterRuns(paging, incoming, incoming[0], state.messages[0] || incoming.at(-1), !data.hasMore),
-        { directHistory: !isRoomSession(active) && !active?.isSuperMaster });
-      paging.hasMore = Boolean(data.hasMore);
-      paging.nextBeforeCursor = data.nextBeforeCursor;
-      paging.viewingOlder = true;
+      if (!pageResult.isCrossPhase) forgetProvisionalFinals(sessionId, incoming);
+      const mergedIncoming = pageResult.isCrossPhase ? incoming : mergePendingSuperMasterRuns(paging, incoming, incoming[0], state.messages[0] || incoming.at(-1), !pageResult.hasMore);
+      state.messages = mergePagedMessages(state.messages, mergedIncoming, { directHistory: !isRoomSession(active) && !active?.isSuperMaster });
+      if (window.HubPhasePagination?.applyEarlierPageResult) window.HubPhasePagination.applyEarlierPageResult(paging, pageResult);
+      else { paging.hasMore = Boolean(pageResult.hasMore); paging.nextBeforeCursor = pageResult.nextBeforeCursor; paging.viewingOlder = true; }
       paging.loading = false;
       state.autoScrollPinned = false;
       refreshLegacyQueueQuotes();
       renderMessages();
-      const restored = anchor?.isConnected ? anchor : anchor && Array.from(els.messages.children)
-        .find((row) => row.dataset.renderKey === anchor.dataset.renderKey);
-      const restoredEntry = dispatchKey && Array.from(els.messages.querySelectorAll('.dispatch-notice-row'))
-        .find((entry) => entry.dataset.renderKey === dispatchKey);
+      const restored = anchor?.isConnected ? anchor : anchor && Array.from(els.messages.children).find((row) => row.dataset.renderKey === anchor.dataset.renderKey);
+      const restoredEntry = dispatchKey && Array.from(els.messages.querySelectorAll('.dispatch-notice-row')).find((entry) => entry.dataset.renderKey === dispatchKey);
       const group = restoredEntry && restoredEntry.closest('.dispatch-activity');
       const target = (group && !group.open ? group : restoredEntry) || (anchorEntry ? null : restored);
-      els.messages.scrollTop = target
-        ? els.messages.scrollTop + target.getBoundingClientRect().top - offset
-        : previousTop + els.messages.scrollHeight - previousHeight;
+      els.messages.scrollTop = target ? els.messages.scrollTop + target.getBoundingClientRect().top - offset : previousTop + els.messages.scrollHeight - previousHeight;
     } catch (error) {
-      if (state.activeSessionId === sessionId && state.messagePaging === paging) {
-        showTurnRailPreview('加载失败', formatSyncNetworkError(error, '无法加载更早消息，请重试。'), 5000, { tone: 'error' });
-      }
+      if (state.activeSessionId === sessionId && state.messagePaging === paging) showTurnRailPreview('加载失败', formatSyncNetworkError(error, '无法加载更早消息，请重试。'), 5000, { tone: 'error' });
     } finally {
       paging.loading = false;
-      if (state.activeSessionId === sessionId && state.messagePaging === paging) {
-        const button = els.messages.querySelector('[data-message-page="earlier"]');
-        if (button) { button.disabled = false; button.textContent = '加载更早消息'; }
-      }
+      if (state.activeSessionId === sessionId && state.messagePaging === paging) renderMessages();
     }
   }
 
@@ -11489,7 +11483,7 @@
     }
     let incoming = Array.isArray(data.messages) ? data.messages : [];
     const persisted = state.messages.filter((message) =>
-      message.messageId && !message._nativeHistory && !message._optimistic && !message._localSent && !message._provisionalFinal);
+      !message._phaseOrder && message.messageId && !message._nativeHistory && !message._optimistic && !message._localSent && !message._provisionalFinal);
     const known = new Set(persisted.map((message) => message.messageId));
     const oldestIncoming = incoming[0];
     const olderKnown = oldestIncoming && persisted.filter((message) => message.seq > 0 && oldestIncoming.seq > 0
@@ -11518,7 +11512,7 @@
         paging.nextBeforeCursor = page.nextBeforeCursor;
       }
     }
-    if (!paging.nextBeforeCursor) {
+    if (!paging.nextBeforeCursor && !paging.cursorSessionId) {
       paging.hasMore = Boolean(data.hasMore);
       paging.nextBeforeCursor = data.nextBeforeCursor;
     }
