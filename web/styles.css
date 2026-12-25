@@ -6315,3 +6315,5 @@ button.queue-item-quote:hover {
   font-size: 13.5px;
   flex-shrink: 0;
 }
+.host-prune-body { display: flex; flex-direction: column; gap: 8px; padding-top: 6px; }
+.host-prune-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }

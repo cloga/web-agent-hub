@@ -372,6 +372,9 @@
 
         els.adminAgentList.appendChild(row);
 
+        const pruneDetails = window.HubHostPruneUI?.createHostPruneDetails?.(ag, { api });
+        if (pruneDetails) els.adminAgentList.appendChild(pruneDetails);
+
         if (ag.updateAvailable) {
           const updDetails = document.createElement('details');
           updDetails.className = 'ws-acl-details update-guide-details';

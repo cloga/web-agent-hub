@@ -51,6 +51,7 @@ const EVENT_TYPES = Object.freeze({
   MCP_TOGGLE: 'mcp.toggle',
   HOST_HEARTBEAT: 'host.heartbeat',
   HOST_PROTOCOL_PROBE: 'host.protocol_probe',
+  HOST_PRUNE_SESSIONS: 'host.prune_sessions',
   HOST_SESSIONS: 'host.sessions',
   AZURE_AUTH_START: 'azure.auth_start',
   AZURE_AUTH_CANCEL: 'azure.auth_cancel',

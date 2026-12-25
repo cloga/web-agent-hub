@@ -474,6 +474,8 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     updateLagHours: updateLagMs === null ? null : updateLagMs / HOUR_MS,
     updateStale: updateLagMs !== null && updateLagMs > 24 * HOUR_MS,
     updateStatus: (hb && hb.updateStatus) ? hb.updateStatus : null,
+    localSessionCount: Number.isInteger(hb?.localSessionCount) && hb.localSessionCount >= 0 ? hb.localSessionCount : null,
+    supportsSessionPrune: Boolean(hb?.capabilities?.sessionPrune),
     createdAt: (node && node.createdAt) || null,
     tokenRotatedAt: (node && node.tokenRotatedAt) || null,
   };
@@ -667,6 +669,8 @@ async function handleHostHeartbeat(request) {
     startedAt,
     askRuntimeId: startedAt && isAskRuntimeId(body.askRuntimeId) ? body.askRuntimeId : '',
     ...(body.updateStatus ? { updateStatus: sanitizeUpdateStatus(body.updateStatus) } : {}),
+    ...(Number.isSafeInteger(body.localSessionCount) && body.localSessionCount >= 0 && body.localSessionCount <= 10_000_000
+      ? { localSessionCount: body.localSessionCount } : {}),
     ...(capabilities !== undefined ? { capabilities } : {}),
     ...(Object.hasOwn(body, 'controlPlane') ? {
       controlPlane: normalizeControlPlaneTelemetry(body.controlPlane),

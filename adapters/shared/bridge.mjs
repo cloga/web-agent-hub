@@ -5,6 +5,7 @@ import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { boundArchivedText, DeltaBatcher } from './deltaBatcher.mjs';
 import { annotateAzurePrompt, createAzureAuthController, resolveAzureProfile, validateAzureProfileId } from './azureAuth.mjs';
+import { handleHostPruneSessionsEnvelope } from './bridge/session-prune.mjs';
 import { createGitHubAuthController } from './githubAuth.mjs';
 import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syncCapabilityPacks } from './capabilityPacks.mjs';
 import { cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
@@ -12,25 +13,8 @@ import { needsTurnPreflight, runTurnPreflight, workspacePreflightReason } from '
 import { createHostTelemetry } from './hostTelemetry.mjs';
 import { getCachedHostToolchains } from './toolchains.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
-import {
-  ensureWorkspaceDir,
-  evaluateApprovalPolicy,
-  isToolAllowedUnderLocalEditPolicy,
-  isSuperMasterRestrictedLocalEditPolicy,
-  isPermissionAllowedUnderLocalEditPolicy,
-  needsSeparateProjectLeadTurn,
-  resolveMemberWorkspace,
-  resolveTurnExecutionMode,
-  resolveTurnLocalEditPolicy,
-  validateRequestedWorkspacePath,
-} from './policy.mjs';
-import {
-  collectNewDeliverables,
-  extractReferencedDeliverables,
-  formatAttachmentPromptPrefix,
-  uploadDeliverables,
-} from './attachments.mjs';
-
+import { ensureWorkspaceDir, evaluateApprovalPolicy, isToolAllowedUnderLocalEditPolicy, isSuperMasterRestrictedLocalEditPolicy, isPermissionAllowedUnderLocalEditPolicy, needsSeparateProjectLeadTurn, resolveMemberWorkspace, resolveTurnExecutionMode, resolveTurnLocalEditPolicy, validateRequestedWorkspacePath } from './policy.mjs';
+import { collectNewDeliverables, extractReferencedDeliverables, formatAttachmentPromptPrefix, uploadDeliverables } from './attachments.mjs';
 import { TOOL_TRACE_ID_LIMIT, ToolTrace } from './tool-trace.mjs';
 import { createTurnTraceTracker } from './turnTrace.mjs';
 import { createTurnRunawayGuard } from './runawayGuard.mjs';
@@ -204,6 +188,8 @@ export class WebAgentHubBridge {
     getToolchains = getCachedHostToolchains,
     onUpdateRequested = null,
     onActiveSessions = null,
+    onPruneLocalSessions = null,
+    getLocalSessionCount = null,
     externalDrainingSessions = null,
     sessionLockDir = '',
     sessionLockStaleMs = 5 * 60 * 1000,
@@ -263,6 +249,9 @@ export class WebAgentHubBridge {
     this.executeHostPrMergeImpl = typeof executeHostPrMergeImpl === 'function' ? executeHostPrMergeImpl : executeHostPrMerge;
     this.getModels = typeof getModels === 'function' ? getModels : null;
     this.getWorkspaceTree = typeof getWorkspaceTree === 'function' ? getWorkspaceTree : null;
+    this.onPruneLocalSessions = typeof onPruneLocalSessions === 'function' ? onPruneLocalSessions : null;
+    this.getLocalSessionCount = typeof getLocalSessionCount === 'function' ? getLocalSessionCount : null;
+    this._pruneSessionsInFlight = false;
     this.workspaceTreeCacheTtlMs = Number.isFinite(Number(workspaceTreeCacheTtlMs))
       ? Math.max(0, Math.floor(Number(workspaceTreeCacheTtlMs))) : 15000;
     this.workspaceTreeRefreshIntervalMs = workspaceTreeRefreshIntervalMs === 0 ? 0
@@ -1642,6 +1631,11 @@ export class WebAgentHubBridge {
           adapterType: this.adapterType, adapterVersion: this.version }),
       }, this.httpTimeoutMs);
       if (!response.ok) this.logger.warn('[web-agent-hub] Protocol probe receipt not accepted:', response.status);
+      return;
+    }
+    if (env.type === 'host.prune_sessions') {
+      if (!fromHub || !serverFrame || env.hostId !== this.hostId) return;
+      await handleHostPruneSessionsEnvelope(this, env);
       return;
     }
     if (env.type === 'turn.start') {

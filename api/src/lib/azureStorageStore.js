@@ -469,6 +469,10 @@ class AzureStorageStore {
         ...(askRuntimeId ? { askRuntimeId } : {}),
         ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),
         ...(updateStatus ? { updateStatus } : {}),
+        ...(Number.isSafeInteger(host.localSessionCount) && host.localSessionCount >= 0
+          ? { localSessionCount: host.localSessionCount }
+          : (Number.isSafeInteger(parsed.localSessionCount) && parsed.localSessionCount >= 0
+            ? { localSessionCount: parsed.localSessionCount } : {})),
         ...(Object.hasOwn(parsed, 'updateAvailableSince') ? { updateAvailableSince: parsed.updateAvailableSince } : {}),
         lastSeenAt: now,
         updatedAt: now,

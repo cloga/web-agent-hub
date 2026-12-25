@@ -96,8 +96,8 @@ export const transportMethods = {
     try {
       const { gitAuthEvidence } = keepalive ? {} : this._readToolchainReadiness(this.githubAuth.getCached());
       const collect = (fn, ms, fb) => (fn ? this._withTimeout(Promise.resolve().then(() => fn()).catch(() => fb), ms, fb) : fb);
-      const [modelsResult, treeResult, mcpResult, scheduledResult, controlPlaneResult] = keepalive
-        ? [this._lastHeartbeatModels || [], null, null, null, null]
+      const [modelsResult, treeResult, mcpResult, scheduledResult, controlPlaneResult, localSessionCountResult] = keepalive
+        ? [this._lastHeartbeatModels || [], null, null, null, null, null]
         : await Promise.all([
           collect(this.getModels, this.heartbeatCollectTimeoutMs, []),
           this._readWorkspaceTreeForHeartbeat(TIMEOUT, DEFERRED),
@@ -108,6 +108,7 @@ export const transportMethods = {
               this.logger.warn('[web-agent-hub] control-plane telemetry failed:', err?.message || err); return null;
             }), Math.min(this.heartbeatCollectTimeoutMs, 4000), TIMEOUT)
             : null,
+          collect(this.getLocalSessionCount, 1500, null),
         ]);
       if (!keepalive && ((Array.isArray(modelsResult) && modelsResult.length > 0) || (Array.isArray(modelsResult?.models) && modelsResult.models.length > 0))) {
         this._lastHeartbeatModels = modelsResult;
@@ -291,6 +292,8 @@ export const transportMethods = {
         ...(mcpServers.length > 0 ? { mcpServers } : {}),
         ...(Array.isArray(scheduledResult) && scheduledResult.length > 0 ? { scheduledTasks: scheduledResult } : {}),
         ...(updateStatus && typeof updateStatus === 'object' ? { updateStatus } : {}),
+        ...(Number.isInteger(localSessionCountResult) && localSessionCountResult >= 0
+          ? { localSessionCount: localSessionCountResult } : {}),
         ...this._buildHeartbeatFields({
           unifiedPremerge: true,
           unifiedPremergeContractVersion: UNIFIED_PREMERGE_CONTRACT_VERSION,
@@ -298,6 +301,7 @@ export const transportMethods = {
           adoPrLifecycleContractVersion: ADO_PR_LIFECYCLE_CONTRACT_VERSION,
           pendingTurnWakeup: true,
           hubMemoryRecall: true,
+          ...(this.onPruneLocalSessions ? { sessionPrune: true } : {}),
         }),
         ...(controlPlane ? { controlPlane } : {}),
       };
