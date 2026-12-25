@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
 import { sanitizeRelayText } from './sanitize.mjs';
@@ -17,6 +18,8 @@ const WORKER_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', imp
 const FAILURE_COOLDOWN_MS = 10 * 60 * 1000;
 const installations = new Map();
 const failures = new Map();
+const sdkBundledRuntimes = new WeakMap();
+const moduleRequire = createRequire(import.meta.url);
 
 function failureTimestamp(file, workerVersion) {
   try {
@@ -212,18 +215,101 @@ function resolveBareCommandOnPath(command, env = process.env, platform = process
   return raw;
 }
 
+export function findPackageRootFromEntry(entryPath, expectedName = SDK_PACKAGE, fsImpl = fs) {
+  const raw = String(entryPath || '').trim();
+  if (!raw) return '';
+  let dir = path.dirname(path.resolve(raw));
+  while (true) {
+    const manifest = path.join(dir, 'package.json');
+    try {
+      const pkg = JSON.parse(fsImpl.readFileSync(manifest, 'utf8'));
+      if (!expectedName || pkg?.name === expectedName) return dir;
+    } catch {}
+    const parent = path.dirname(dir);
+    if (parent === dir) return '';
+    dir = parent;
+  }
+}
+
+function defaultResolveNativeSdkEntry() {
+  try {
+    return fileURLToPath(import.meta.resolve(SDK_PACKAGE));
+  } catch {
+    return moduleRequire.resolve(SDK_PACKAGE);
+  }
+}
+
+export function resolveBundledRuntimeForSdk({
+  sdkPackageDir = '',
+  bundledPkgDir = '',
+  platform = process.platform,
+  arch = process.arch,
+  fsImpl = fs,
+} = {}) {
+  const triplet = `${platform}-${arch}`;
+  const runtimeFile = platform === 'win32' ? 'copilot-runtime.exe' : 'copilot-runtime';
+  const candidates = [];
+  if (bundledPkgDir) {
+    candidates.push(path.join(bundledPkgDir, 'prebuilds', triplet, runtimeFile));
+  }
+  if (sdkPackageDir) {
+    candidates.push(
+      path.join(sdkPackageDir, 'node_modules', '@github', `copilot-sdk-${triplet}`, 'prebuilds', triplet, runtimeFile),
+      path.resolve(sdkPackageDir, '..', `copilot-sdk-${triplet}`, 'prebuilds', triplet, runtimeFile),
+    );
+  }
+  for (const candidate of candidates) {
+    try {
+      if (fsImpl.statSync(candidate).isFile()) return candidate;
+    } catch {}
+  }
+  return '';
+}
+
+function recordSdkBundledRuntime(mod, runtimePath) {
+  if (runtimePath && mod && (typeof mod === 'object' || typeof mod === 'function')) {
+    sdkBundledRuntimes.set(mod, runtimePath);
+  }
+  return mod;
+}
+
+export function resolveEffectiveCopilotBin(mod, {
+  copilotBin = '',
+  env = undefined,
+  platform = process.platform,
+  fsImpl = fs,
+} = {}) {
+  const rc = mod?.RuntimeConnection || mod?.default?.RuntimeConnection || null;
+  const rawBin = String(copilotBin || '').trim();
+  if (typeof rc?.forSpawnedStdio !== 'function' && typeof rc?.forStdio !== 'function') {
+    return rawBin;
+  }
+  const effectiveEnv = env || process.env;
+  const isDefaultBareBin = !rawBin || rawBin === 'copilot';
+  const hasExplicitEnvBin = Boolean(effectiveEnv && String(effectiveEnv.COPILOT_CLI_BIN || '').trim());
+  if (isDefaultBareBin && !hasExplicitEnvBin) {
+    const paired = mod && (typeof mod === 'object' || typeof mod === 'function')
+      ? sdkBundledRuntimes.get(mod)
+      : '';
+    if (paired) {
+      try {
+        if (fsImpl.statSync(paired).isFile()) return paired;
+      } catch {}
+    }
+  }
+  return resolveBareCommandOnPath(rawBin, effectiveEnv, platform, fsImpl);
+}
+
 export function buildCopilotClientOptions(mod, {
   copilotBin = '',
   cliArgs = [],
   cwd = '',
   env = undefined,
+  platform = process.platform,
+  fsImpl = fs,
 } = {}) {
   const rc = mod?.RuntimeConnection || mod?.default?.RuntimeConnection || null;
-  const rawBin = String(copilotBin || '').trim();
-  const resolvedBin = (typeof rc?.forSpawnedStdio === 'function' || typeof rc?.forStdio === 'function')
-    ? resolveBareCommandOnPath(rawBin, env || process.env)
-    : rawBin;
-  const bin = resolvedBin;
+  const bin = resolveEffectiveCopilotBin(mod, { copilotBin, env, platform, fsImpl });
   const isRuntimeBin = /(?:^|[\\/])copilot-runtime(?:\.exe)?$/i.test(bin);
   // `copilot-runtime` rejects CLI-only flags (such as --secret-env-vars or --disable-builtin-mcps);
   // strip Hub secret env vars directly from the spawned process environment instead.
@@ -317,10 +403,12 @@ export async function loadCopilotSdk({
   env = process.env,
   copilotBin,
   platform = process.platform,
+  arch = process.arch,
   runtimeDir = env.COPILOT_WORKER_RUNTIME_DIR || path.join(os.homedir(), '.web-agent-hub', 'runtime'),
   cwd = process.cwd(),
   installImpl = installSdkDependencies,
   importImpl = (specifier) => import(specifier),
+  resolveNativeEntry = defaultResolveNativeSdkEntry,
   logger = console,
   timeoutMs = INSTALL_TIMEOUT_MS,
   now = Date.now,
@@ -329,21 +417,26 @@ export async function loadCopilotSdk({
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > INSTALL_TIMEOUT_MS) {
     throw unavailable(new RangeError('SDK install timeout must be between 1 and 180000ms'), logger, 'configuration');
   }
-  const importSdk = async (target) => {
+  const importSdk = async (target, runtimeHints = null) => {
     const mod = await importImpl(target);
     if (typeof mod?.CopilotClient !== 'function') throw new Error('Copilot SDK does not export a callable CopilotClient');
+    if (runtimeHints) {
+      recordSdkBundledRuntime(mod, resolveBundledRuntimeForSdk({ ...runtimeHints, platform, arch }));
+    }
     return mod;
   };
   for (const candidate of bundledSdkEntries({ copilotBin, env, platform, logger })) {
     if (!fs.existsSync(candidate)) continue;
     try {
-      return await importSdk(pathToFileURL(candidate).href);
+      return await importSdk(pathToFileURL(candidate).href, { bundledPkgDir: path.dirname(path.dirname(candidate)) });
     } catch (error) {
       logger.warn('[copilot-worker] sdk-loader: bundled candidate skipped', sanitizeNpmText(error.message));
     }
   }
   try {
-    return await importSdk(SDK_PACKAGE);
+    let nativeSdkDir = '';
+    try { nativeSdkDir = findPackageRootFromEntry(resolveNativeEntry()); } catch {}
+    return await importSdk(SDK_PACKAGE, nativeSdkDir ? { sdkPackageDir: nativeSdkDir } : null);
   } catch (error) {
     if (error?.code !== 'ERR_MODULE_NOT_FOUND' && error?.code !== 'MODULE_NOT_FOUND') {
       throw unavailable(error, logger, 'native-import');
@@ -369,7 +462,7 @@ export async function loadCopilotSdk({
   if (installation) {
     try {
       await installation;
-      return await importSdk(pathToFileURL(resolveSdkEntry(installedPackage)).href);
+      return await importSdk(pathToFileURL(resolveSdkEntry(installedPackage)).href, { sdkPackageDir: installedPackage });
     } catch (error) {
       throw unavailable(error, logger, 'install');
     }
@@ -378,7 +471,7 @@ export async function loadCopilotSdk({
   for (const candidate of candidates) {
     if (!fs.existsSync(candidate)) continue;
     try {
-      return await importSdk(pathToFileURL(resolveSdkEntry(candidate)).href);
+      return await importSdk(pathToFileURL(resolveSdkEntry(candidate)).href, { sdkPackageDir: candidate });
     } catch (error) {
       if (candidate !== installedPackage) candidateError = error;
     }
@@ -457,7 +550,7 @@ export async function loadCopilotSdk({
   }
   try {
     await installation;
-    return await importSdk(pathToFileURL(resolveSdkEntry(installedPackage)).href);
+    return await importSdk(pathToFileURL(resolveSdkEntry(installedPackage)).href, { sdkPackageDir: installedPackage });
   } catch (error) {
     throw unavailable(error, logger, 'install');
   } finally {

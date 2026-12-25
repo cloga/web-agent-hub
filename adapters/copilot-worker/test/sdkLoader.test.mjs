@@ -8,7 +8,8 @@ import { execFile } from 'node:child_process';
 import net from 'node:net';
 import {
   loadCopilotSdk, resolveSdkEntry, resolveNpmCli, installSdkDependencies,
-  sdkInstallLockAddress, buildCopilotClientOptions,
+  sdkInstallLockAddress, buildCopilotClientOptions, resolveEffectiveCopilotBin,
+  resolveBundledRuntimeForSdk, findPackageRootFromEntry,
 } from '../src/sdkLoader.mjs';
 import { buildCopilotWorkerRelease } from '../scripts/build-release.mjs';
 import zlib from 'node:zlib';
@@ -809,4 +810,128 @@ test('a crashed worker releases its OS-owned install lock without stale-lock cle
   });
   assert.equal(installs, 1);
   assert.equal(typeof mod.CopilotClient, 'function');
+});
+
+test('buildCopilotClientOptions prefers SDK-paired copilot-runtime on Linux/macOS when COPILOT_CLI_BIN is unset', async (t) => {
+  const opts = fixture(t);
+  const modulesDir = path.join(opts.cwd, 'node_modules');
+  const sdkDir = path.join(modulesDir, '@github', 'copilot-sdk');
+  fs.mkdirSync(sdkDir, { recursive: true });
+  fs.writeFileSync(path.join(sdkDir, 'package.json'), JSON.stringify({ main: './entry.mjs' }));
+  fs.writeFileSync(path.join(sdkDir, 'entry.mjs'), [
+    'export class CopilotClient {}',
+    'export const RuntimeConnection = { forStdio: (cfg) => ({ kind: "stdio", ...cfg }) };',
+  ].join('\n'));
+  const pairedRuntime = path.join(modulesDir, '@github', 'copilot-sdk-linux-x64', 'prebuilds', 'linux-x64', 'copilot-runtime');
+  fs.mkdirSync(path.dirname(pairedRuntime), { recursive: true });
+  fs.writeFileSync(pairedRuntime, '#!/bin/sh\n');
+
+  const globalBinDir = path.join(opts.root, 'global-bin');
+  fs.mkdirSync(globalBinDir, { recursive: true });
+  const globalCli = path.join(globalBinDir, 'copilot');
+  fs.writeFileSync(globalCli, '#!/bin/sh\n');
+
+  const mod = await loadCopilotSdk({
+    ...opts,
+    platform: 'linux',
+    arch: 'x64',
+    installImpl: () => assert.fail('must not install'),
+  });
+
+  // 1) Default bare 'copilot' without COPILOT_CLI_BIN picks the SDK-paired runtime over global PATH CLI,
+  // strips CLI-only args, and scrubs Hub secret env vars.
+  const clientOpts = buildCopilotClientOptions(mod, {
+    copilotBin: 'copilot',
+    cliArgs: ['--disable-builtin-mcps', '--config-dir', '/tmp/cfg'],
+    cwd: opts.root,
+    env: { PATH: globalBinDir, COPILOT_HUB_HOST_TOKEN: 'secret-token', NORMAL_VAR: 'ok' },
+    platform: 'linux',
+  });
+  assert.equal(clientOpts.connection.path, pairedRuntime);
+  assert.equal(clientOpts.connection.args, undefined);
+  assert.equal(clientOpts.connection.env.COPILOT_HUB_HOST_TOKEN, undefined);
+  assert.equal(clientOpts.connection.env.NORMAL_VAR, 'ok');
+
+  // 2) Explicit COPILOT_CLI_BIN (even bare 'copilot') takes precedence over the paired runtime.
+  const explicitEnvOpts = buildCopilotClientOptions(mod, {
+    copilotBin: 'copilot',
+    cliArgs: ['--disable-builtin-mcps'],
+    cwd: opts.root,
+    env: { PATH: globalBinDir, COPILOT_CLI_BIN: 'copilot' },
+    platform: 'linux',
+  });
+  assert.equal(explicitEnvOpts.connection.path, globalCli);
+  assert.deepEqual(explicitEnvOpts.connection.args, ['--disable-builtin-mcps']);
+
+  // 3) Explicit custom binary path takes precedence over the paired runtime.
+  const customBin = path.join(opts.root, 'custom-copilot');
+  assert.equal(
+    resolveEffectiveCopilotBin(mod, { copilotBin: customBin, env: { PATH: globalBinDir }, platform: 'linux' }),
+    customBin,
+  );
+
+  // 4) When the paired runtime is absent, falls back cleanly to PATH resolution.
+  fs.rmSync(pairedRuntime);
+  assert.equal(
+    resolveEffectiveCopilotBin(mod, { copilotBin: 'copilot', env: { PATH: globalBinDir }, platform: 'linux' }),
+    globalCli,
+  );
+});
+
+test('resolveBundledRuntimeForSdk finds nested node_modules and bundled prebuilds across platforms', (t) => {
+  const opts = fixture(t);
+  const nestedSdk = path.join(opts.root, 'nested', '@github', 'copilot-sdk');
+  const nestedRuntime = path.join(nestedSdk, 'node_modules', '@github', 'copilot-sdk-darwin-arm64', 'prebuilds', 'darwin-arm64', 'copilot-runtime');
+  fs.mkdirSync(path.dirname(nestedRuntime), { recursive: true });
+  fs.writeFileSync(nestedRuntime, '');
+  assert.equal(resolveBundledRuntimeForSdk({ sdkPackageDir: nestedSdk, platform: 'darwin', arch: 'arm64' }), nestedRuntime);
+
+  const bundledPkg = path.join(opts.root, 'pkg', 'linux-x64', '1.0.124');
+  const bundledRuntime = path.join(bundledPkg, 'prebuilds', 'linux-x64', 'copilot-runtime');
+  fs.mkdirSync(path.dirname(bundledRuntime), { recursive: true });
+  fs.writeFileSync(bundledRuntime, '');
+  assert.equal(resolveBundledRuntimeForSdk({ bundledPkgDir: bundledPkg, platform: 'linux', arch: 'x64' }), bundledRuntime);
+});
+
+test('native-import path discovers paired copilot-runtime even when package exports omit ./package.json', async (t) => {
+  const opts = fixture(t);
+  const modulesDir = path.join(opts.root, 'native-nm');
+  const sdkDir = path.join(modulesDir, '@github', 'copilot-sdk');
+  const entry = path.join(sdkDir, 'dist', 'index.js');
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  // Matches real @github/copilot-sdk@1.0.34 exports map (no ./package.json export).
+  fs.writeFileSync(path.join(sdkDir, 'package.json'), JSON.stringify({
+    name: '@github/copilot-sdk',
+    type: 'module',
+    exports: { '.': { import: './dist/index.js' }, './extension': './dist/ext.js' },
+  }));
+  fs.writeFileSync(entry, [
+    'export class CopilotClient {}',
+    'export const RuntimeConnection = { forStdio: (cfg) => ({ kind: "stdio", ...cfg }) };',
+  ].join('\n'));
+  const pairedRuntime = path.join(modulesDir, '@github', 'copilot-sdk-linux-x64', 'prebuilds', 'linux-x64', 'copilot-runtime');
+  fs.mkdirSync(path.dirname(pairedRuntime), { recursive: true });
+  fs.writeFileSync(pairedRuntime, '#!/bin/sh\n');
+
+  assert.equal(findPackageRootFromEntry(entry), sdkDir);
+
+  const mod = await loadCopilotSdk({
+    ...opts,
+    platform: 'linux',
+    arch: 'x64',
+    resolveNativeEntry: () => entry,
+    importImpl: async (specifier) => specifier === '@github/copilot-sdk'
+      ? import(pathToFileURL(entry).href)
+      : assert.fail(`unexpected specifier: ${specifier}`),
+    installImpl: () => assert.fail('must not install'),
+  });
+  const clientOpts = buildCopilotClientOptions(mod, {
+    copilotBin: 'copilot',
+    cliArgs: ['--disable-builtin-mcps'],
+    cwd: opts.root,
+    env: {},
+    platform: 'linux',
+  });
+  assert.equal(clientOpts.connection.path, pairedRuntime);
+  assert.equal(clientOpts.connection.args, undefined);
 });
