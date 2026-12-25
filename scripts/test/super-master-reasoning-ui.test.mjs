@@ -594,7 +594,7 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
           }
           if (width <= 390) await more.tap();
           else await more.click();
-          await assertMenuTypography(moreMenu, width, 6);
+          await assertMenuTypography(moreMenu, width, 5);
           if (process.env.COMPOSER_SCREENSHOT_DIR) {
             await page.screenshot({ path: path.join(process.env.COMPOSER_SCREENSHOT_DIR, `${theme}-${width}-more.png`) });
           }
