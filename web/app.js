@@ -2362,10 +2362,7 @@
   }
 
   function canEditComposerContextTier(session) {
-    if (!canEditComposerPreferences(session)) return false;
-    const adapter = String(getHostInfo(session.hostId)?.adapterType || session.agentType || '').trim().toLowerCase();
-    return adapter === 'copilot-cli'
-      && (session.isSuperMaster || !session.sessionRole || session.sessionRole === 'direct' || session.sessionRole === 'project_coordinator');
+    return Boolean(window.HubComposerMenus?.canEditComposerContextTier?.(session, getHostInfo(session?.hostId), canEditComposerPreferences(session)));
   }
 
   function getComposerReasoningOverride(session) {
@@ -5505,57 +5502,17 @@
     const active = getActiveSession();
     const isCloudSession = Boolean(active && window.CloudAgentUi?.resolveHostCapabilities(getHostInfo(active.hostId), active)?.isCloudOrStateless);
     const inChat = Boolean(active && !isRoomSession(active) && !state.gameRoom?.active && !isCloudSession);
-    els.smReasoningPicker.classList.toggle('hidden', !inChat);
-    if (!inChat) closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
     const editable = inChat && canEditComposerReasoning(active);
-    const isSm = editable && active.isSuperMaster;
-    const once = editable ? getComposerReasoningOverride(active) : null;
-    const pref = editable ? active.chatPreferences?.reasoning?.value : null;
-    const allowsAdaptive = editable && (isSm || isProjectLead(active));
-    const current = pref?.mode === 'model-default' ? 'auto' : pref?.mode === 'adaptive' && allowsAdaptive ? 'adaptive' : pref?.effort;
-    let label = '推理深度：当前会话不可调整';
-    if (once?.effort) {
-      label = `推理深度：${SM_REASONING_LABELS[once.effort]} · 仅本轮${isSm ? '（旧版；故障切换时不复验档位）' : ''}`;
-    } else if (isSm) {
-      const inherited = `Super Master 策略：${SM_REASONING_LABELS[smPanelState.policy?.reasoningEffort] || '未读取'}`;
-      label = `推理深度：${current ? `${SM_REASONING_LABELS[current]} · 已保存，执行仍用` : ''}${inherited}`;
-    } else if (editable) {
-      label = `推理深度：${SM_REASONING_LABELS[current] || SM_REASONING_LABELS.auto} · 当前会话`;
-    }
-    const contextEditable = inChat && canEditComposerContextTier(active);
-    const contextPending = contextEditable && savingComposerPreferences.has(`${active.sessionId}:contextTier`)
-      ? savingComposerPreferences.get(`${active.sessionId}:contextTier`)
-      : undefined;
-    const contextPref = contextEditable
-      ? (contextPending !== undefined ? contextPending : active.chatPreferences?.contextTier?.value)
-      : null;
-    const contextMode = contextPref?.mode === 'long_context' ? 'long_context' : 'default';
-    if (contextMode === 'long_context') label = `${label} · 1M 上下文`;
-    els.smReasoningOptions.classList.toggle('hidden', !editable);
-    els.smReasoningUnavailable.classList.toggle('hidden', editable);
-    els.smReasoningScopeNote.classList.toggle('hidden', !isSm);
-    els.smReasoningOnceToggle.querySelector('strong').textContent = isSm ? '仅本轮覆写（旧版即时发送）' : '仅本轮覆写';
-    els.smReasoningOnceToggle.querySelector('small').classList.toggle('hidden', !isSm);
-    els.smReasoningOnceToggle.setAttribute('aria-checked', String(Boolean(once)));
-    els.smReasoningStatus.textContent = label;
-    els.smReasoningBtn.setAttribute('aria-label', label);
-    els.smReasoningBtn.classList.toggle('is-override', Boolean(once?.effort || contextMode === 'long_context'));
-    els.smReasoningBtn.setAttribute('aria-disabled', String(
-      (editable && savingComposerPreferences.has(`${active.sessionId}:reasoning`))
-      || (contextEditable && savingComposerPreferences.has(`${active.sessionId}:contextTier`)),
-    ));
-    for (const opt of els.smReasoningOptions.querySelectorAll('[data-effort]')) {
-      const effort = opt.dataset.effort;
-      opt.classList.toggle('hidden', (!allowsAdaptive && effort === 'adaptive')
-        || Boolean(once && (effort === 'inherit' || (isSm && effort === 'auto'))));
-      opt.setAttribute('aria-checked', String(editable && effort === (once ? once.effort : current || 'inherit')));
-    }
-    if (els.composerContextTierGroup) {
-      els.composerContextTierGroup.classList.toggle('hidden', !contextEditable);
-      for (const opt of els.composerContextTierGroup.querySelectorAll('[data-context-tier]')) {
-        opt.setAttribute('aria-checked', String(contextEditable && opt.dataset.contextTier === contextMode));
-      }
-    }
+    window.HubComposerMenus?.renderReasoningAndContextPicker?.({
+      els, active, inChat, editable,
+      contextEditable: inChat && canEditComposerContextTier(active),
+      isProjectLead: Boolean(editable && isProjectLead(active)),
+      once: editable ? getComposerReasoningOverride(active) : null,
+      policyEffort: smPanelState.policy?.reasoningEffort,
+      labels: SM_REASONING_LABELS,
+      savingMap: savingComposerPreferences,
+      closeMenu: closeComposerMenu,
+    });
   }
 
   async function loadSuperMasterPolicy() {
@@ -13462,12 +13419,9 @@
   els.smReasoningMenu.addEventListener('click', (e) => {
     const nextContextTier = e.target.closest('[data-context-tier]')?.dataset.contextTier;
     const session = getActiveSession();
-    if (nextContextTier) {
-      if (!canEditComposerContextTier(session) || (nextContextTier !== 'default' && nextContextTier !== 'long_context')) return;
+    if (nextContextTier && canEditComposerContextTier(session) && (nextContextTier === 'default' || nextContextTier === 'long_context')) {
       closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu, true);
-      const value = nextContextTier === 'long_context' ? { mode: 'long_context' } : null;
-      void saveComposerPreference(session, 'contextTier', value);
-      return;
+      return void saveComposerPreference(session, 'contextTier', nextContextTier === 'long_context' ? { mode: 'long_context' } : null);
     }
     const nextEffort = e.target.closest('[data-effort]')?.dataset.effort;
     if (!canEditComposerReasoning(session) || (nextEffort !== 'inherit' && !Object.hasOwn(SM_REASONING_LABELS, nextEffort))

@@ -32,6 +32,10 @@ import {
   DEFAULT_SOFT_WRAP_UP_MS, MAX_BOUNDED_ASK_TIMEOUT_MS, DEFAULT_TOOL_STALL_TIMEOUT_MS, DEFAULT_LEASE_EXTEND_MS,
   DEFAULT_ACTIVE_GRACE_MS, validateTurnBudgets, retainTurnContext, startTurnLease, trackTurnActivity,
 } from './turnLease.mjs';
+import {
+  normalizeContextTier, isReasoningEffortUnsupportedError,
+  planWarmContextTierTransition, switchWarmModelWithFallbacks, openSdkSessionWithOptionFallbacks,
+} from './contextTier.mjs';
 import { stripVTControlCharacters } from 'node:util';
 import { parseSkillFrontmatter } from '../../shared/skillMetadata.mjs';
 import { DEFAULT_TASK_COMPLETE_SETTLE_GRACE_MS, createFleetLifecycleTracker, createTaskCompleteSettleGuard, hasActiveSdkBackgroundTasks, runSdkTurnWithFleetFallback, stripFleetSlashPrefix } from './fleet.mjs';
@@ -208,11 +212,6 @@ const REASONING_EFFORT_RANK = Object.freeze({ low: 1, medium: 2, high: 3, xhigh:
 function normalizeReasoningEffort(effort) {
   const normalized = String(effort || '').trim().toLowerCase();
   return Object.hasOwn(REASONING_EFFORT_RANK, normalized) ? normalized : '';
-}
-
-function normalizeContextTier(raw) {
-  const normalized = String(raw || '').trim().toLowerCase();
-  return normalized === 'default' || normalized === 'long_context' ? normalized : '';
 }
 
 function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = '', requestedContextTier = '', requestedAgentMode = '' } = {}) {
@@ -2555,70 +2554,43 @@ export function createCopilotRunner({
         },
       };
 
-      const isReasoningEffortUnsupportedError = (err) => {
-        const msg = String((err && err.message) || err || '');
-        if (!msg || isCopilotAuthError(msg)) return false;
-        if (/context[\s_-]*tier|long[\s_-]*context/i.test(msg) && !/reasoning|effort/i.test(msg)) return false;
-        return /reasoning|effort|unsupported|invalid\s+param|unknown\s+option|not\s+supported/i.test(msg);
-      };
-      const isContextTierUnsupportedError = (err) => {
-        const msg = String((err && err.message) || err || '');
-        if (!msg || isCopilotAuthError(msg)) return false;
-        if (/reasoning|effort/i.test(msg) && !/context[\s_-]*tier|long[\s_-]*context/i.test(msg)) return false;
-        return /context[\s_-]*tier|long[\s_-]*context|unsupported|invalid\s+param|unknown\s+option|not\s+supported/i.test(msg);
-      };
+      let resetContextTierToDefault = false;
 
       if (sessionReused) {
         const ws = turnLease.warmSession;
         const prevModel = ws.model || '';
         const prevEffort = ws.reasoningEffort || '';
-        const prevContextTier = ws.contextTier || '';
         const modelChanged = safeModel !== prevModel;
         const effortChanged = reasoningEffort !== prevEffort;
-        const contextTierChanged = contextTier !== prevContextTier;
-        let canKeepInPlace = !modelChanged && !effortChanged && !contextTierChanged;
+        const tierPlan = planWarmContextTierTransition({
+          prevContextTier: ws.contextTier || '',
+          prevContextTierFallback: Boolean(ws.contextTierFallback),
+          requestedContextTier: contextTier,
+        });
+        const { contextTierChanged, setModelContextTier, inheritFallback } = tierPlan;
+        const effectiveContextTierChanged = contextTierChanged && Boolean(setModelContextTier);
+        resetContextTierToDefault = tierPlan.resetContextTierToDefault;
+        let canKeepInPlace = !modelChanged && !effortChanged && !effectiveContextTierChanged;
         const switchStart = Date.now();
         if (!canKeepInPlace) {
           try {
-            if (modelChanged || contextTierChanged) {
+            if (modelChanged || effectiveContextTierChanged) {
               const targetModel = safeModel || prevModel;
               if (targetModel && typeof ws.session?.setModel === 'function') {
-                let switchOpts = {
-                  ...(reasoningEffort ? { reasoningEffort } : {}),
-                  ...(contextTier ? { contextTier } : (contextTierChanged && prevContextTier ? { contextTier: 'default' } : {})),
-                };
-                while (true) {
-                  try {
-                    const hasOpts = Object.keys(switchOpts).length > 0;
-                    await withBoundedTimeout(
-                      ws.session.setModel(targetModel, hasOpts ? switchOpts : undefined),
-                      lifecycleTimeoutMs,
-                      `Copilot SDK 切换模型超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
-                    );
-                    canKeepInPlace = true;
-                    break;
-                  } catch (switchErr) {
-                    const switchMsg = switchErr?.message || String(switchErr || '');
-                    if (isCopilotAuthError(switchMsg) || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(switchMsg))) throw switchErr;
-                    if (switchOpts.contextTier && isContextTierUnsupportedError(switchErr)) {
-                      usedContextTierFallback = true;
-                      telemetry.recordContextTierFallback();
-                      logger.warn(`[copilot-worker] Warm session setModel(${targetModel}) rejected contextTier=${switchOpts.contextTier}, retrying without contextTier:`, switchMsg);
-                      const { contextTier: _droppedTier, ...nextOpts } = switchOpts;
-                      switchOpts = nextOpts;
-                      continue;
-                    }
-                    if (switchOpts.reasoningEffort && isReasoningEffortUnsupportedError(switchErr)) {
-                      usedEffortFallback = true;
-                      telemetry.recordEffortFallback();
-                      logger.warn(`[copilot-worker] Warm session setModel(${targetModel}) rejected reasoningEffort=${switchOpts.reasoningEffort}, retrying without reasoningEffort:`, switchMsg);
-                      const { reasoningEffort: _droppedEffort, ...nextOpts } = switchOpts;
-                      switchOpts = nextOpts;
-                      continue;
-                    }
-                    throw switchErr;
-                  }
-                }
+                canKeepInPlace = await switchWarmModelWithFallbacks({
+                  wsSession: ws.session,
+                  targetModel,
+                  reasoningEffort,
+                  setModelContextTier,
+                  requestedContextTier: contextTier,
+                  lifecycleTimeoutMs,
+                  withBoundedTimeout,
+                  isAuthError: isCopilotAuthError,
+                  isClientDisconnect: (msg) => Boolean(turnLease?.clientReused && SDK_DISCONNECT_RE.test(msg)),
+                  logger,
+                  onEffortFallback: () => { usedEffortFallback = true; telemetry.recordEffortFallback(); },
+                  onContextTierFallback: () => { usedContextTierFallback = true; telemetry.recordContextTierFallback(); },
+                });
               }
             } else if (effortChanged && reasoningEffort) {
               const applyEffort = typeof ws.session?.rpc?.model?.setReasoningEffort === 'function'
@@ -2637,7 +2609,7 @@ export function createCopilotRunner({
                 } catch (effortErr) {
                   const effortMsg = effortErr?.message || String(effortErr || '');
                   if (isCopilotAuthError(effortMsg) || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(effortMsg))) throw effortErr;
-                  if (isReasoningEffortUnsupportedError(effortErr)) {
+                  if (isReasoningEffortUnsupportedError(effortErr, isCopilotAuthError)) {
                     usedEffortFallback = true;
                     telemetry.recordEffortFallback();
                     logger.warn(`[copilot-worker] Warm session effort switch (${reasoningEffort}) rejected; continuing with current effort:`, effortMsg);
@@ -2664,7 +2636,7 @@ export function createCopilotRunner({
             usedEffortFallback = true;
             telemetry.recordEffortFallback();
           }
-          if (!modelChanged && !contextTierChanged && ws.contextTierFallback) {
+          if (!modelChanged && inheritFallback) {
             usedContextTierFallback = true;
             telemetry.recordContextTierFallback();
           }
@@ -2709,7 +2681,7 @@ export function createCopilotRunner({
           } : {}),
           ...(safeModel ? { model: safeModel } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
-          ...(contextTier ? { contextTier } : {}),
+          ...(contextTier ? { contextTier } : (resetContextTierToDefault ? { contextTier: 'default' } : {})),
           ...(scoped ? {
             configDirectory,
             enableConfigDiscovery: false,
@@ -2767,53 +2739,16 @@ export function createCopilotRunner({
           return /\bstreaming\b/i.test(msg)
             && /(?:unsupported|invalid\s+param|unknown\s+option|not\s+supported|unrecognized)/i.test(msg);
         };
-        const openSessionWithOptionFallbacks = async (openFn, initialOpts, timeoutLabel, { label, abortSignal } = {}) => {
-          let currentOpts = initialOpts;
-          while (true) {
-            try {
-              return await withBoundedTimeout(
-                withAbortSignal(() => openFn(currentOpts), abortSignal),
-                lifecycleTimeoutMs,
-                timeoutLabel,
-              );
-            } catch (err) {
-              const errMsg = err && err.message ? err.message : String(err || '');
-              if (abortSignal?.aborted || isCopilotAuthError(errMsg)
-                || (turnLease?.clientReused && SDK_DISCONNECT_RE.test(errMsg))) {
-                throw err;
-              }
-              if (currentOpts.streaming && isStreamingUnsupportedError(err)) {
-                logger.warn(`[copilot-worker] SDK ${label} rejected streaming option, retrying without streaming:`, errMsg);
-                const { streaming: _droppedStreaming, ...nextOpts } = currentOpts;
-                currentOpts = nextOpts;
-                continue;
-              }
-              if (currentOpts.execution && isAutopilotExecutionUnsupportedError(err)) {
-                logger.warn(`[copilot-worker] SDK ${label} rejected execution.autopilot, retrying without execution:`, errMsg);
-                const { execution: _droppedExec, ...nextOpts } = currentOpts;
-                currentOpts = nextOpts;
-                continue;
-              }
-              if (currentOpts.contextTier && isContextTierUnsupportedError(err)) {
-                usedContextTierFallback = true;
-                telemetry.recordContextTierFallback();
-                logger.warn(`[copilot-worker] SDK ${label} rejected contextTier=${currentOpts.contextTier}, retrying without contextTier:`, errMsg);
-                const { contextTier: _droppedTier, ...nextOpts } = currentOpts;
-                currentOpts = nextOpts;
-                continue;
-              }
-              if (currentOpts.reasoningEffort && isReasoningEffortUnsupportedError(err)) {
-                usedEffortFallback = true;
-                telemetry.recordEffortFallback();
-                logger.warn(`[copilot-worker] SDK ${label} rejected reasoningEffort=${currentOpts.reasoningEffort}, retrying without reasoningEffort:`, errMsg);
-                const { reasoningEffort: _droppedEffort, ...nextOpts } = currentOpts;
-                currentOpts = nextOpts;
-                continue;
-              }
-              throw err;
-            }
-          }
-        };
+        const openSessionWithOptionFallbacks = (openFn, initialOpts, timeoutLabel, { label, abortSignal } = {}) => openSdkSessionWithOptionFallbacks({
+          openFn, initialOpts, timeoutLabel, label, abortSignal, lifecycleTimeoutMs, withBoundedTimeout, withAbortSignal,
+          isAuthError: isCopilotAuthError,
+          isClientDisconnect: (msg) => Boolean(turnLease?.clientReused && SDK_DISCONNECT_RE.test(msg)),
+          isStreamingUnsupported: isStreamingUnsupportedError,
+          isAutopilotExecutionUnsupported: isAutopilotExecutionUnsupportedError,
+          requestedContextTier: contextTier, logger,
+          onEffortFallback: () => { usedEffortFallback = true; telemetry.recordEffortFallback(); },
+          onContextTierFallback: () => { usedContextTierFallback = true; telemetry.recordContextTierFallback(); },
+        });
         const createSdkSessionWithReasoningFallback = (opts) => openSessionWithOptionFallbacks(
           (candidate) => client.createSession(candidate),
           opts,

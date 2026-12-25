@@ -587,6 +587,94 @@
     return svg;
   }
 
+  function canEditComposerContextTier(session, hostInfo, canEditPreferences) {
+    if (!canEditPreferences) return false;
+    const adapter = String(hostInfo?.adapterType || session?.agentType || '').trim().toLowerCase();
+    return adapter === 'copilot-cli'
+      && (session.isSuperMaster || !session.sessionRole || session.sessionRole === 'direct' || session.sessionRole === 'project_coordinator');
+  }
+
+  function syncComposerContextTierUi({
+    groupEl,
+    session,
+    inChat,
+    editable,
+    savingMap,
+  }) {
+    const pending = editable && inChat && savingMap?.has(`${session.sessionId}:contextTier`)
+      ? savingMap.get(`${session.sessionId}:contextTier`)
+      : undefined;
+    const pref = editable && inChat
+      ? (pending !== undefined ? pending : session?.chatPreferences?.contextTier?.value)
+      : null;
+    const mode = pref?.mode === 'long_context' ? 'long_context' : 'default';
+    if (groupEl) {
+      groupEl.classList.toggle('hidden', !(inChat && editable));
+      for (const opt of groupEl.querySelectorAll('[data-context-tier]')) {
+        opt.setAttribute('aria-checked', String(Boolean(inChat && editable && opt.dataset.contextTier === mode)));
+      }
+    }
+    return {
+      mode,
+      isLongContext: mode === 'long_context',
+      isSaving: Boolean(inChat && editable && savingMap?.has(`${session.sessionId}:contextTier`)),
+    };
+  }
+
+  function renderReasoningAndContextPicker({
+    els,
+    active,
+    inChat,
+    editable,
+    contextEditable,
+    isProjectLead,
+    once,
+    policyEffort,
+    labels,
+    savingMap,
+    closeMenu,
+  }) {
+    els.smReasoningPicker.classList.toggle('hidden', !inChat);
+    if (!inChat) closeMenu(els.smReasoningBtn, els.smReasoningMenu);
+    const isSm = editable && active.isSuperMaster;
+    const pref = editable ? active.chatPreferences?.reasoning?.value : null;
+    const allowsAdaptive = editable && (isSm || isProjectLead);
+    const current = pref?.mode === 'model-default' ? 'auto' : pref?.mode === 'adaptive' && allowsAdaptive ? 'adaptive' : pref?.effort;
+    let label = '推理深度：当前会话不可调整';
+    if (once?.effort) {
+      label = `推理深度：${labels[once.effort]} · 仅本轮${isSm ? '（旧版；故障切换时不复验档位）' : ''}`;
+    } else if (isSm) {
+      const inherited = `Super Master 策略：${labels[policyEffort] || '未读取'}`;
+      label = `推理深度：${current ? `${labels[current]} · 已保存，执行仍用` : ''}${inherited}`;
+    } else if (editable) {
+      label = `推理深度：${labels[current] || labels.auto} · 当前会话`;
+    }
+    const ctxUi = syncComposerContextTierUi({
+      groupEl: els.composerContextTierGroup,
+      session: active,
+      inChat,
+      editable: contextEditable,
+      savingMap,
+    });
+    if (ctxUi.isLongContext) label = `${label} · 1M 上下文`;
+    els.smReasoningOptions.classList.toggle('hidden', !editable);
+    els.smReasoningUnavailable.classList.toggle('hidden', editable);
+    els.smReasoningScopeNote.classList.toggle('hidden', !isSm);
+    els.smReasoningOnceToggle.querySelector('strong').textContent = isSm ? '仅本轮覆写（旧版即时发送）' : '仅本轮覆写';
+    els.smReasoningOnceToggle.querySelector('small').classList.toggle('hidden', !isSm);
+    els.smReasoningOnceToggle.setAttribute('aria-checked', String(Boolean(once)));
+    els.smReasoningStatus.textContent = label;
+    els.smReasoningBtn.setAttribute('aria-label', label);
+    els.smReasoningBtn.classList.toggle('is-override', Boolean(once?.effort || ctxUi.isLongContext));
+    els.smReasoningBtn.setAttribute('aria-disabled', String((editable && savingMap.has(`${active.sessionId}:reasoning`)) || ctxUi.isSaving));
+    for (const opt of els.smReasoningOptions.querySelectorAll('[data-effort]')) {
+      const effort = opt.dataset.effort;
+      opt.classList.toggle('hidden', (!allowsAdaptive && effort === 'adaptive')
+        || Boolean(once && (effort === 'inherit' || (isSm && effort === 'auto'))));
+      opt.setAttribute('aria-checked', String(editable && effort === (once ? once.effort : current || 'inherit')));
+    }
+  }
+
   const api = {
     bindComposerMenu,
     closeComposerMenu,
@@ -598,6 +686,9 @@
     mergeRelayVisibleMessages,
     createWorkspaceIconSvg,
     isFleetSlashPrompt,
+    canEditComposerContextTier,
+    syncComposerContextTierUi,
+    renderReasoningAndContextPicker,
   };
   globalScope.HubComposerMenus = api;
   if (typeof module !== 'undefined' && module.exports) {

@@ -142,6 +142,26 @@ function resolveSessionContextTier({ session, hostAdapterType = '', bodyContextT
   return { ok: true, contextTier: '' };
 }
 
+function contextTierPayloadForSession(session, hostMap, nodeMap) {
+  const adapter = hostMap?.get?.(session?.hostId)?.adapterType || nodeMap?.get?.(session?.hostId)?.adapterType || session?.agentType || '';
+  const { contextTier } = resolveSessionContextTier({ session, hostAdapterType: adapter });
+  return contextTier ? { contextTier } : {};
+}
+
+async function resolveQueuedContextTier(store, session, bodyContextTier) {
+  if (bodyContextTier === undefined || bodyContextTier === null || String(bodyContextTier).trim() === '') {
+    return { ok: true, contextTier: '' };
+  }
+  const host = typeof store?.getHost === 'function' ? await store.getHost(session.hostId).catch(() => null) : null;
+  const node = !host?.adapterType && typeof store?.getAgentNode === 'function'
+    ? await store.getAgentNode(session.hostId).catch(() => null) : null;
+  return resolveSessionContextTier({
+    session,
+    hostAdapterType: host?.adapterType || node?.adapterType || session.agentType || '',
+    bodyContextTier,
+  });
+}
+
 function projectLeadReasoningMode(session, policyEffort) {
   const preference = session.chatPreferences?.reasoning?.value;
   if (preference?.mode === 'adaptive') return 'adaptive';
@@ -160,5 +180,7 @@ module.exports = {
   withSuperMasterEffectiveModel,
   resolveDirectChatReasoning,
   resolveSessionContextTier,
+  contextTierPayloadForSession,
+  resolveQueuedContextTier,
   projectLeadReasoningMode,
 };

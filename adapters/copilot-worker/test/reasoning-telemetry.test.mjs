@@ -281,30 +281,40 @@ test('bridge: forwards dispatch_task reasoningEffort, tracks delegatedMaxEffort,
 
 test('runner (SDK): forwards contextTier on createSession, falls back cleanly on unsupported contextTier, and switches warm sessions in-place', async () => {
   const createCalls = [];
+  const resumeCalls = [];
   const setModelCalls = [];
   let rejectContextTier = true;
+  let failSetModel = false;
   const fakeSdk = {
     CopilotClient: class FakeClient {
       async start() {}
       async stop() {}
       async ping() {}
-      async createSession(opts) {
-        createCalls.push({ ...opts });
-        if (rejectContextTier && opts.contextTier === 'long_context') {
-          throw new Error('Model does not support contextTier=long_context');
-        }
+      _makeSession(sessionId) {
         let listener = null;
         return {
-          sessionId: 'sdk-ctx-1',
+          sessionId,
           on(fn) { listener = fn; return () => {}; },
           async setModel(modelId, options) {
             setModelCalls.push({ modelId, options: options ? { ...options } : undefined });
+            if (failSetModel) throw new Error('setModel temporarily unavailable');
           },
           async sendAndWait() {
             listener?.({ type: 'assistant.message', data: { content: 'ok' } });
           },
           async disconnect() {},
         };
+      }
+      async createSession(opts) {
+        createCalls.push({ ...opts });
+        if (rejectContextTier && opts.contextTier === 'long_context') {
+          throw new Error('Model does not support contextTier=long_context');
+        }
+        return this._makeSession('sdk-ctx-1');
+      }
+      async resumeSession(sid, opts) {
+        resumeCalls.push({ sid, opts: { ...opts } });
+        return this._makeSession(sid);
       }
     },
   };
@@ -314,9 +324,11 @@ test('runner (SDK): forwards contextTier on createSession, falls back cleanly on
     logger: { log() {}, warn() {}, error() {} },
   });
 
+  const sid = `sess-ctx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
   // 1. Cold session rejects contextTier -> retries without contextTier while keeping reasoningEffort
   const res1 = await runner.runTurn({
-    sessionId: 'sess-ctx-1',
+    sessionId: sid,
     turnId: 'turn-ctx-1',
     prompt: 'first',
     model: 'gemini-4-neon',
@@ -336,10 +348,10 @@ test('runner (SDK): forwards contextTier on createSession, falls back cleanly on
   assert.equal(res1.telemetry.contextTierFallback, true);
   assert.equal(res1.telemetry.effortFallback, false);
 
-  // 2. Warm session switch back to default resets contextTier in-place via setModel
+  // 2. Subsequent standard-200k turn after fallen-back long_context skips redundant setModel and never leaks contextTierFallback
   rejectContextTier = false;
-  await runner.runTurn({
-    sessionId: 'sess-ctx-1',
+  const res2 = await runner.runTurn({
+    sessionId: sid,
     turnId: 'turn-ctx-2',
     prompt: 'second',
     model: 'gemini-4-neon',
@@ -350,15 +362,13 @@ test('runner (SDK): forwards contextTier on createSession, falls back cleanly on
     onDelta: () => {},
     onTool: () => {},
   });
-  assert.equal(setModelCalls.length, 1);
-  assert.deepEqual(setModelCalls[0], {
-    modelId: 'gemini-4-neon',
-    options: { reasoningEffort: 'high', contextTier: 'default' },
-  });
+  assert.equal(setModelCalls.length, 0);
+  assert.equal(res2.telemetry.contextTierFallback, undefined);
+  assert.equal(res2.telemetry.requestedContextTier, undefined);
 
   // 3. Warm session switch to long_context passes contextTier in-place via setModel
   await runner.runTurn({
-    sessionId: 'sess-ctx-1',
+    sessionId: sid,
     turnId: 'turn-ctx-3',
     prompt: 'third',
     model: 'gemini-4-neon',
@@ -369,11 +379,60 @@ test('runner (SDK): forwards contextTier on createSession, falls back cleanly on
     onDelta: () => {},
     onTool: () => {},
   });
-  assert.equal(setModelCalls.length, 2);
-  assert.deepEqual(setModelCalls[1], {
+  assert.equal(setModelCalls.length, 1);
+  assert.deepEqual(setModelCalls[0], {
     modelId: 'gemini-4-neon',
     options: { reasoningEffort: 'high', contextTier: 'long_context' },
   });
+
+  // 4. Warm downgrade from active long_context back to default passes contextTier='default' via setModel
+  const res4 = await runner.runTurn({
+    sessionId: sid,
+    turnId: 'turn-ctx-4',
+    prompt: 'fourth',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'high',
+    contextTier: '',
+    executionMode: 'readonly',
+    member: { memberId: 'owner-1', role: 'owner' },
+    onDelta: () => {},
+    onTool: () => {},
+  });
+  assert.equal(setModelCalls.length, 2);
+  assert.deepEqual(setModelCalls[1], {
+    modelId: 'gemini-4-neon',
+    options: { reasoningEffort: 'high', contextTier: 'default' },
+  });
+  assert.equal(res4.telemetry.contextTierFallback, undefined);
+
+  // 5. Warm downgrade from long_context back to default when setModel fails falls back to resumeSession WITH contextTier='default'
+  await runner.runTurn({
+    sessionId: sid,
+    turnId: 'turn-ctx-5',
+    prompt: 'fifth',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'high',
+    contextTier: 'long_context',
+    executionMode: 'readonly',
+    member: { memberId: 'owner-1', role: 'owner' },
+    onDelta: () => {},
+    onTool: () => {},
+  });
+  failSetModel = true;
+  await runner.runTurn({
+    sessionId: sid,
+    turnId: 'turn-ctx-6',
+    prompt: 'sixth',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'high',
+    contextTier: '',
+    executionMode: 'readonly',
+    member: { memberId: 'owner-1', role: 'owner' },
+    onDelta: () => {},
+    onTool: () => {},
+  });
+  assert.equal(resumeCalls.length, 1);
+  assert.equal(resumeCalls[0].opts.contextTier, 'default');
 });
 
 test('bridge: extracts valid contextTier in turn options and drops invalid values', async () => {
