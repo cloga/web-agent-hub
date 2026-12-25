@@ -1114,15 +1114,16 @@ export class WebAgentHubBridge {
       const steerDirect = !payload.isSuperMaster && payload.sessionRole !== 'project_coordinator'
         && !payload.isRoom && !payload.isPeerMessage && !turnDeliveryBinding(env).workOrderId;
       const steerCopilot = steerDirect && this.adapterType === 'copilot-cli';
-      const prompt = this._annotateTurnPrompt(String(payload.prompt || '').trim(), payload, githubContext, {
-        directChat: steerDirect, azureScoped: steerCopilot && Boolean(payload.azureContext),
-        githubScoped: steerCopilot && Boolean(githubContext?.profileId !== 'default' && githubContext?.configDir),
-      });
-      if (!prompt || typeof this.runner?.steer !== 'function'
+      if (typeof this.runner?.steer !== 'function'
         || (running.azureProfileId || '') !== (payload.azureContext?.profileId || '')
         || (running.githubProfileId || '') !== (githubContext?.profileId || '')) return false;
+      const prepared = await this._prepareSteerInput(payload, running, turnId, { steerDirect, steerCopilot, githubContext });
+      if (controller?.signal.aborted) return true;
+      if (!prepared || this.activeSessionTurns.get(queueKey) !== running || (nativeSteer && running.closing) || this.stopped) return false;
       accepted = await this.runner.steer(queueKey, {
-        prompt, turnId, ...(nativeSteer ? { requireSuperMasterAutopilot: true } : {}),
+        prompt: prepared.prompt, turnId,
+        ...(prepared.attachments.length > 0 ? { attachments: prepared.attachments } : {}),
+        ...(nativeSteer ? { requireSuperMasterAutopilot: true } : {}),
       });
       if (accepted) this._publishSteeredTurn(running, turnId);
       return Boolean(accepted || controller?.signal.aborted);
