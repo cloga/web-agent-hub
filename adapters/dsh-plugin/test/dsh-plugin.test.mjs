@@ -2319,6 +2319,98 @@ test('collectWorkspaceTree gathers DSH workspaces, ungrouped sessions, and skips
   assert.equal(tree[1].sessions[0].updatedAt, new Date(1700000350000).toISOString());
 });
 
+test('DSH 0.4.0-alpha.1 contract: collectWorkspaceTree resolves defaultEnvironmentId via workspaceRegistry.environments with legacy ws.path fallback', async () => {
+  const inspected = [];
+  const ctx = {
+    workspaceRegistry: {
+      archivedSessionIds: new Set(),
+      environments: {
+        mainDirectory(id) {
+          if (id === 'env-1') return '/tmp/dsh-env-main';
+          if (id === 'env-untitled') return '/tmp/dsh-env-untitled';
+          throw new Error(`no environment has the id '${id}'`);
+        },
+        get(id) {
+          if (id === 'env-fallback-get') {
+            return {
+              id,
+              resources: [
+                { kind: 'other', path: '/tmp/ignored' },
+                { kind: 'dir', path: '/tmp/dsh-env-from-get' },
+              ],
+            };
+          }
+          return undefined;
+        },
+      },
+      list() {
+        return [
+          {
+            id: 'ws-v4-main',
+            defaultEnvironmentId: 'env-1',
+            title: 'Multi-Folder Workspace',
+            updatedAt: '2026-12-23T13:50:08Z',
+            sessionIds: [],
+          },
+          {
+            id: 'ws-v4-untitled',
+            defaultEnvironmentId: 'env-untitled',
+            title: '',
+            updatedAt: '2026-12-23T13:50:08Z',
+            sessionIds: [],
+          },
+          {
+            id: 'ws-v4-get',
+            defaultEnvironmentId: 'env-fallback-get',
+            title: 'Get Fallback',
+            updatedAt: '2026-12-23T13:50:08Z',
+            sessionIds: [],
+          },
+          {
+            id: 'ws-v4-missing-env',
+            defaultEnvironmentId: 'env-unknown',
+            title: 'Missing Env',
+            updatedAt: '2026-12-23T13:50:08Z',
+            sessionIds: [],
+          },
+          {
+            id: 'ws-v3-legacy',
+            title: 'Legacy Workspace',
+            path: '/tmp/dsh-legacy-ws',
+            updatedAt: '2026-12-16T08:22:41Z',
+            sessionIds: [],
+          },
+        ];
+      },
+    },
+    sessionPersistence: { async list() { return []; } },
+  };
+
+  const tree = await collectWorkspaceTree(ctx, {
+    inspectGit: async (dir) => {
+      inspected.push(dir);
+      return { branch: 'main', dirty: false };
+    },
+  });
+
+  assert.deepEqual(
+    tree.map(({ workspaceId, title, path: wsPath, git }) => ({ workspaceId, title, path: wsPath, hasGit: Boolean(git) })),
+    [
+      { workspaceId: 'ws-v4-main', title: 'Multi-Folder Workspace', path: '/tmp/dsh-env-main', hasGit: true },
+      { workspaceId: 'ws-v4-untitled', title: '/tmp/dsh-env-untitled', path: '/tmp/dsh-env-untitled', hasGit: true },
+      { workspaceId: 'ws-v4-get', title: 'Get Fallback', path: '/tmp/dsh-env-from-get', hasGit: true },
+      { workspaceId: 'ws-v4-missing-env', title: 'Missing Env', path: '', hasGit: false },
+      { workspaceId: 'ws-v3-legacy', title: 'Legacy Workspace', path: '/tmp/dsh-legacy-ws', hasGit: true },
+    ],
+  );
+  assert.deepEqual(inspected.sort(), [
+    '/tmp/dsh-env-from-get',
+    '/tmp/dsh-env-main',
+    '/tmp/dsh-env-untitled',
+    '/tmp/dsh-legacy-ws',
+  ]);
+});
+
 test('readDshSessionHistory extracts user and assistant messages from sessionPersistence', async () => {
   let closed = false;
   const prompt = annotateAzurePrompt('帮我写个周报', { profileId: 'example' }, { homeDir: process.cwd() });

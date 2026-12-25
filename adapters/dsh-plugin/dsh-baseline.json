@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "deepseek-ai/deepseek-harness",
-  "releaseTag": "dsh-v0.3.0-rc.3",
-  "version": "0.3.0-rc.3",
-  "publishedAt": "2026-12-16T08:22:41Z",
-  "verifiedAt": "2026-12-17",
+  "releaseTag": "dsh-v0.4.0-alpha.1",
+  "version": "0.4.0-alpha.1",
+  "publishedAt": "2026-12-23T13:50:08Z",
+  "verifiedAt": "2026-12-25",
   "cordisRange": "~4.2.0",
   "contract": {
     "bundle": {
@@ -34,6 +34,11 @@
       "agent/disposed": "({ agent })",
       "approval/request": "waterfall (req, next) with { prepend: true } => Promise<'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'>",
       "user-questions/request": "waterfall (request, next) with { prepend: true } => Promise<{ answers: { id, selected, custom? }[] }>"
+    },
+    "workspace": {
+      "list": "workspaceRegistry.list() => Workspace { id, defaultEnvironmentId, title, sessionIds }",
+      "mainDirectory": "workspaceRegistry.environments.mainDirectory(ws.defaultEnvironmentId) => string (with environments.get().resources and legacy ws.path fallbacks)",
+      "attach": "workspaceRegistry.resolveByPath(dir) / workspaceRegistry.create(dir) => Workspace; ws.attachSession(sessionId) => Promise<void>"
     }
   }
 }
