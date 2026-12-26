@@ -14,19 +14,9 @@
     failure: '部署失败', error: '部署失败', not_observed: '未记录部署' };
   const label = (labels, value) => Object.hasOwn(labels, value) ? labels[value] : '未知';
 
-  function element(tag, text, className) {
-    const node = document.createElement(tag);
-    if (text) node.textContent = text;
-    if (className) node.className = className;
-    return node;
-  }
-
-  function button(text, action) {
-    const node = element('button', text, 'btn-ghost-sm');
-    node.type = 'button';
-    node.addEventListener('click', action);
-    return node;
-  }
+  const D = window.HubDom;
+  const element = (tag, text, className) => D.node(tag, text, className);
+  const button = (text, action) => D.button(text, action, { className: 'btn-ghost-sm' });
 
   function evidenceLink(text, url) {
     if (typeof url !== 'string' || !/^https:\/\/(?:api\.)?github\.com\//.test(url)) return element('span', text);
@@ -44,11 +34,7 @@
     return row;
   }
 
-  function field(text, input) {
-    const node = element('label', text);
-    node.append(input);
-    return node;
-  }
+  const field = (text, input) => D.field(null, text, { input });
 
   class LedgerIssue {
     constructor({ api, search, panel, setOpen }) {

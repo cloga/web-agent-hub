@@ -103,6 +103,7 @@ async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
 // Contract: https://learn.microsoft.com/microsoft-edge/devtools/protocol/
 export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8'), brandingJs = fs.readFileSync(new URL('../web/branding.js', import.meta.url), 'utf8'), queueJs, gameRoomJs, mcpSettingsJs, azureJs, inboxJs, artifactDir, verifyPage, verifyQueuePage, verifyAzurePage, verifyInboxPage, verifyExperiencePage, verifyHandoverPage, verifyDispatchOwnershipPage, replyProvenanceViewports = [] }) {
   const readWeb = (name) => fs.readFileSync(new URL(`../web/${name}`, import.meta.url), 'utf8');
+  const domHelpersJs = readWeb('dom-helpers.js');
   const fixtureScripts = [
     'composer-menus.js', 'live-stream-timeline.js', 'execution-trace.js', 'direct-history.js',
     'favorites.js', 'lazy-loader.js', 'code-highlight.js', 'cloud-agent-selectors.js',
@@ -227,6 +228,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     const boot = 'bootstrap().catch((err) => showBootError(err && err.message));';
     assert.ok(appJs.includes(boot), 'Fixture must replace the real bootstrap, never authenticate or call remote APIs.');
     const installFixture = async () => {
+      await evaluate(domHelpersJs);
       await evaluate(i18nJs);
       await evaluate(`window.SidebarI18n.setLanguage('zh-CN')`);
       await evaluate(brandingJs);

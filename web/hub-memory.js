@@ -29,12 +29,8 @@
   };
   const label = (key) => copy[key]?.[window.SidebarI18n?.getLanguage() === 'en' ? 0 : 1] || key;
 
-  function node(tag, text = '', className = '') {
-    const element = document.createElement(tag);
-    element.textContent = text;
-    element.className = className;
-    return element;
-  }
+  const D = window.HubDom;
+  const { node } = D;
 
   function mount(panel, { api, project, prefix = 'sm-memory', canReview = () => false }) {
     let editing = null;
@@ -117,20 +113,11 @@
     return { load };
 
     function field(parent, tag, key) {
-      const control = node(tag);
-      control.id = `${prefix}-${key}`;
-      control.name = key;
-      const caption = node('label', label(key));
-      caption.htmlFor = control.id;
-      parent.append(caption, control);
-      return control;
+      return D.field(parent, label(key), { tag, id: `${prefix}-${key}`, name: key, wrap: false });
     }
 
     function button(key, handler, className = 'btn-ghost-sm') {
-      const control = node('button', label(key), className);
-      control.type = 'button';
-      if (handler) control.addEventListener('click', handler);
-      return control;
+      return D.button(label(key), handler, { className });
     }
 
     function section(key) {

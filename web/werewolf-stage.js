@@ -12,12 +12,7 @@
     day_announce: '☀️', last_words: '☀️', day_speech: '☀️', pk_speech: '☀️',
     day_vote: '🗳️', pk_vote: '🗳️', hunter_shoot: '🔫', finished: '🏆',
   };
-  function node(tag, name, text = '') {
-    const el = document.createElement(tag);
-    el.className = name;
-    el.textContent = text;
-    return el;
-  }
+  const node = (tag, name, text = '') => window.HubDom.node(tag, text, name);
   function cleanup(gr, { reset = false } = {}) {
     if (gr.wwStageTimer != null) clearInterval(gr.wwStageTimer);
     gr.wwStageTimer = null;

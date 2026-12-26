@@ -26,6 +26,7 @@ function fixture() {
     createElement: (tag) => new Element(tag),
     createElementNS: (_, tag) => new Element(tag),
   } };
+  vm.runInNewContext(fs.readFileSync(new URL('../../web/dom-helpers.js', import.meta.url), 'utf8'), sandbox);
   vm.runInNewContext(fs.readFileSync(new URL('../../web/game-audio-controls.js', import.meta.url), 'utf8'), sandbox);
   vm.runInNewContext(fs.readFileSync(new URL('../../web/werewolf.js', import.meta.url), 'utf8'), sandbox);
   const calls = [];

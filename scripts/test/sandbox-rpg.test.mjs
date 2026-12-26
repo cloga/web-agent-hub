@@ -28,7 +28,7 @@ function fixture() {
   const sandbox = { window: {}, document: { createElement: (tag) => new Element(tag) },
     Date: { now: () => now, parse: Date.parse }, clearInterval: (id) => timers.delete(id),
     setInterval: (fn) => { timers.set(++timer, fn); return timer; } };
-  for (const file of ['game-audio-controls.js', 'werewolf-stage.js', 'sandbox-rpg.js']) {
+  for (const file of ['dom-helpers.js', 'game-audio-controls.js', 'werewolf-stage.js', 'sandbox-rpg.js']) {
     vm.runInNewContext(read(file), sandbox);
   }
   const calls = [];

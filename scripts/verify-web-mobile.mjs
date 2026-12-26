@@ -120,6 +120,7 @@ if (!/\[hidden\][^{]*\{[^}]*display:\s*none\s*!important/i.test(css)) {
 
 // 1–2. Parse the classic scripts without executing them, and reject HTML sinks.
 for (const [name, src] of [
+  ['web/dom-helpers.js', fs.readFileSync(path.join(root, 'web', 'dom-helpers.js'), 'utf8')],
   ['web/app.js', appJs],
   ['web/composer-menus.js', fs.readFileSync(path.join(root, 'web', 'composer-menus.js'), 'utf8')],
   ['web/live-stream-timeline.js', timelineJs],

@@ -27,19 +27,9 @@
   let pending = null;
   let mutating = false;
 
-  function node(tag, text = '', className = '') {
-    const el = document.createElement(tag);
-    el.textContent = text;
-    if (className) el.className = className;
-    return el;
-  }
-
-  function button(label, handler) {
-    const el = node('button', label, 'auth-button');
-    el.type = 'button';
-    el.addEventListener('click', handler);
-    return el;
-  }
+  const D = window.HubDom;
+  const { node } = D;
+  const button = (label, handler) => D.button(label, handler, { className: 'auth-button' });
 
   async function request(path, { method = 'GET', body, signal } = {}) {
     const response = await fetch(`/api/fleet/${path}`, {

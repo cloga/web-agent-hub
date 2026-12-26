@@ -17,7 +17,7 @@ const find = (root, name) => all(root).find((el) => el.className === name);
 test('stage offers the shared compact emergency stop only during audio playback', () => {
   const window = {};
   const sandbox = { window, document: { createElement: () => new Element() }, clearInterval() {} };
-  for (const file of ['game-audio-controls.js', 'werewolf-stage.js']) {
+  for (const file of ['dom-helpers.js', 'game-audio-controls.js', 'werewolf-stage.js']) {
     vm.runInNewContext(fs.readFileSync(new URL(file, web), 'utf8'), sandbox);
   }
   let stopped = 0;
@@ -50,6 +50,7 @@ test('stage clock updates in place, survives rerenders, reports paused in-flight
     },
     clearInterval(id) { timers.delete(id); },
   };
+  vm.runInNewContext(fs.readFileSync(new URL('dom-helpers.js', web), 'utf8'), sandbox);
   vm.runInNewContext(fs.readFileSync(new URL('werewolf-stage.js', web), 'utf8'), sandbox);
   const gr = { active: true, view: 'match', stepping: true, autoPlay: true };
   const game = {
@@ -84,10 +85,12 @@ test('stage clock updates in place, survives rerenders, reports paused in-flight
 test('stage uses actual phase labels, highlights only moderator audio, and idle/human/finished work needs no interval', () => {
   let intervals = 0;
   const window = {};
-  vm.runInNewContext(fs.readFileSync(new URL('werewolf-stage.js', web), 'utf8'), {
+  const sandbox = {
     window, document: { createElement: () => new Element() },
     clearInterval() {}, setInterval() { intervals++; },
-  });
+  };
+  vm.runInNewContext(fs.readFileSync(new URL('dom-helpers.js', web), 'utf8'), sandbox);
+  vm.runInNewContext(fs.readFileSync(new URL('werewolf-stage.js', web), 'utf8'), sandbox);
   for (const [phase, icon] of Object.entries({
     night_wolf_chat: '🌙', night_wolf_kill: '🌙', night_seer: '🌙', night_witch: '🌙',
     day_announce: '☀️', last_words: '☀️', hunter_shoot: '🔫', day_speech: '☀️',
