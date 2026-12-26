@@ -536,8 +536,9 @@ test('runner (SDK): auto-downgrades unsupported reasoningEffort emitted via sess
     sdkLoader: async () => fakeSdk,
     logger: { log() {}, warn() {}, error() {} },
   });
+  const sid = `sess-send-fb-${Date.now()}`;
   const res = await runner.runTurn({
-    sessionId: `sess-send-fb-${Date.now()}`,
+    sessionId: sid,
     turnId: 'turn-send-fb-1',
     prompt: 'check',
     model: 'gemini-4-neon',
@@ -554,6 +555,24 @@ test('runner (SDK): auto-downgrades unsupported reasoningEffort emitted via sess
   assert.equal(res.telemetry.requestedEffort, 'xhigh');
   assert.equal(res.telemetry.configuredEffort, 'high');
   assert.equal(res.telemetry.effortFallback, true);
+
+  // Turn 2 on the same warm session with the same requested xhigh must reuse 'high' without re-trying xhigh.
+  const res2 = await runner.runTurn({
+    sessionId: sid,
+    turnId: 'turn-send-fb-2',
+    prompt: 'follow-up',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'xhigh',
+    executionMode: 'readonly',
+    member: { memberId: 'owner-1', role: 'owner' },
+    onDelta: () => {},
+    onTool: () => {},
+  });
+  assert.equal(res2.text, '降级后完成');
+  assert.equal(sendCount, 3, 'warm session reuse must not re-trigger xhigh error on turn 2');
+  assert.deepEqual(effortSwitches, ['high']);
+  assert.equal(res2.telemetry.configuredEffort, 'high');
+  assert.equal(res2.telemetry.effortFallback, true);
 });
 
 test('runner (SDK): never retries reasoningEffort downgrade after partial output or tool side effects', async () => {

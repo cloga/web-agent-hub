@@ -1,6 +1,8 @@
 // Pure helpers for zero-side-effect reasoningEffort downgrade when Copilot SDK
 // accepts an effort at session open/resume time but rejects it during sendAndWait.
 
+import { withAbortSignal } from '../../shared/abortable.mjs';
+
 const REASONING_KEY_RE = /\breasoning(?:\s+effort|Effort|_effort)?\b|\beffort\b/i;
 const UNSUPPORTED_RE = /\bnot\s+supported\b|\bunsupported\b|\binvalid\s+(?:param|value|option|effort|reasoning)\b|\bunknown\s+option\b|\bdoes\s+not\s+support\b/i;
 
@@ -28,15 +30,17 @@ export async function applySessionReasoningEffortDowngrade({
   session,
   model = '',
   currentEffort = '',
+  signal = null,
   lifecycleTimeoutMs = 15000,
   withBoundedTimeout = (promise) => promise,
   isAuthError = null,
   logger = console,
 } = {}) {
-  if (!session || !currentEffort) return { ok: false, nextEffort: '' };
+  if (!session || !currentEffort || signal?.aborted) return { ok: false, nextEffort: '' };
 
   let candidate = nextFallbackReasoningEffort(currentEffort);
   for (let step = 0; step < 4; step += 1) {
+    if (signal?.aborted) return { ok: false, nextEffort: '' };
     const applyFn = candidate
       ? (typeof session?.rpc?.model?.setReasoningEffort === 'function'
         ? () => session.rpc.model.setReasoningEffort({ reasoningEffort: candidate })
@@ -57,15 +61,17 @@ export async function applySessionReasoningEffortDowngrade({
 
     try {
       await withBoundedTimeout(
-        Promise.resolve().then(applyFn),
+        withAbortSignal(() => Promise.resolve().then(applyFn), signal),
         lifecycleTimeoutMs,
         `Copilot SDK 降级推理档位超时（>${Math.round(lifecycleTimeoutMs / 1000)}s）`,
       );
+      if (signal?.aborted) return { ok: false, nextEffort: '' };
       logger?.warn?.(
         `[copilot-worker] sendAndWait rejected reasoningEffort=${currentEffort} for model=${model || 'default'}; downgraded to ${candidate || 'default'} and retrying cleanly.`,
       );
       return { ok: true, nextEffort: candidate };
     } catch (err) {
+      if (signal?.aborted) return { ok: false, nextEffort: '' };
       const msg = String((err && err.message) || err || '');
       if (typeof isAuthError === 'function' && isAuthError(msg)) throw err;
       if (candidate && isSendReasoningEffortUnsupportedError(err, isAuthError)) {
@@ -112,10 +118,10 @@ export async function runSdkSendWithEffortFallback({
     if (turnErr && !signal?.aborted && !isAborted() && effectiveEffort && zeroSideEffect
       && isSendReasoningEffortUnsupportedError(turnErr, isAuthError)) {
       const downgraded = await applySessionReasoningEffortDowngrade({
-        session, model, currentEffort: effectiveEffort,
+        session, model, currentEffort: effectiveEffort, signal,
         lifecycleTimeoutMs, withBoundedTimeout, isAuthError, logger,
       });
-      if (downgraded.ok) {
+      if (downgraded.ok && !signal?.aborted && !isAborted()) {
         fellBack = true;
         telemetry.recordEffortFallback();
         effectiveEffort = downgraded.nextEffort;

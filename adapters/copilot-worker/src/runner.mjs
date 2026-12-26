@@ -2637,6 +2637,7 @@ export function createCopilotRunner({
           isResumedSession = true;
           if (!modelChanged && !effortChanged && ws.effortFallback) {
             usedEffortFallback = true;
+            effectiveReasoningEffort = ws.effectiveReasoningEffort || '';
             telemetry.recordEffortFallback();
           }
           if (!modelChanged && inheritFallback) {
@@ -3246,7 +3247,9 @@ export function createCopilotRunner({
             signal: ctx.signal, isAborted: () => aborted, hasActivity: () => state.fullText.length > 0 || state.sawToolRound === true || Boolean(state.activeSubagents?.size), lifecycle: fleetLifecycle, onTool: ctx.onTool, logger,
           }),
           guardPromise, settlePromise: taskCompleteSettle.promise, session, model: safeModel,
-          initialEffort: usedEffortFallback ? '' : reasoningEffort, state, telemetry,
+          initialEffort: usedEffortFallback
+            ? (effectiveReasoningEffort === reasoningEffort ? '' : effectiveReasoningEffort)
+            : reasoningEffort, state, telemetry,
           signal: ctx.signal, isAborted: () => aborted, lifecycleTimeoutMs, withBoundedTimeout,
           isAuthError: isCopilotAuthError, logger,
         });
@@ -3404,7 +3407,7 @@ export function createCopilotRunner({
         await turnLease.release({
           healthy: canReuseClient, replaceHandle: handle,
           warmSession: canKeepWarmSession ? {
-            session, sessionId: effectiveSdkSid, sessionKey, model: safeModel, reasoningEffort: effectiveReasoningEffort, contextTier, turnRef,
+            session, sessionId: effectiveSdkSid, sessionKey, model: safeModel, reasoningEffort, effectiveReasoningEffort, contextTier, turnRef,
             effortFallback: usedEffortFallback, contextTierFallback: usedContextTierFallback,
             effectiveAgentMode: warmModeSnapshot?.effectiveAgentMode || '',
             agentModeFallback: Boolean(warmModeSnapshot?.agentModeFallback),
