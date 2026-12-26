@@ -2,7 +2,7 @@
   'use strict';
 
   const MAX_EMPTY_PHASE_HOPS = 4;
-  const JOURNAL_WARNING_BYTES = 100 * 1024 * 1024;
+  const JOURNAL_WARNING_BYTES = 250 * 1024 * 1024;
 
   function cleanId(value) {
     return typeof value === 'string' ? value.trim() : '';
@@ -57,8 +57,8 @@
     const text = document.createElement('span');
     text.className = 'journal-size-banner-text';
     text.textContent = canStartNewSession
-      ? `会话日志已达 ${mb} MB（超过 100 MB），建议开启新阶段或新建会话以保持流畅。`
-      : `会话日志已达 ${mb} MB（超过 100 MB），建议开启新阶段以保持流畅。`;
+      ? `会话日志已达 ${mb} MB（超过 250 MB），建议开启新阶段或新建会话以保持流畅。`
+      : `会话日志已达 ${mb} MB（超过 250 MB），建议开启新阶段以保持流畅。`;
     container.appendChild(text);
 
     const actions = document.createElement('div');
