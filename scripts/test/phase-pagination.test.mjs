@@ -261,4 +261,41 @@ test('250MB journal warning threshold, formatting, and dismissal rules', () => {
   );
 });
 
+test('consecutive slow TTFT (>= 45s for 2 turns) triggers rollover warning and ignores prior phases or broken streaks', () => {
+  assert.equal(PhasePagination.TTFT_WARNING_MS, 45 * 1000);
+  assert.equal(PhasePagination.TTFT_WARNING_STREAK, 2);
+
+  const session = { sessionId: 's-cur', journalBytes: 40 * 1024 * 1024 };
+  const singleSlow = [
+    { role: 'assistant', reasoningMeta: { ttftMs: 12_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 60_000 } },
+  ];
+  assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: singleSlow }), false);
+
+  const twoSlow = [
+    { role: 'assistant', reasoningMeta: { ttftMs: 10_000 } },
+    { role: 'user', content: 'next' },
+    { role: 'assistant', reasoningMeta: { ttftMs: 45_000 } },
+    { role: 'assistant', status: 'failed', reasoningMeta: { ttftMs: 5_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 122_400 } },
+  ];
+  const reason = PhasePagination.getRolloverWarningReason(session, { messages: twoSlow });
+  assert.ok(reason);
+  assert.equal(reason.overJournal, false);
+  assert.equal(reason.overTtft, true);
+  assert.equal(reason.ttftStreak, 2);
+  assert.equal(reason.latestTtftSec, 122);
+
+  // Fast reply breaks the streak
+  const recovered = [...twoSlow, { role: 'assistant', reasoningMeta: { ttftMs: 8_000 } }];
+  assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: recovered }), false);
+
+  // Earlier phase slow messages do not count toward the current phase streak
+  const crossPhase = [
+    { role: 'assistant', _phaseSessionId: 's-prev', reasoningMeta: { ttftMs: 90_000 } },
+    { role: 'assistant', _phaseSessionId: 's-cur', reasoningMeta: { ttftMs: 55_000 } },
+  ];
+  assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: crossPhase }), false);
+});
+
 

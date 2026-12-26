@@ -3,6 +3,8 @@
 
   const MAX_EMPTY_PHASE_HOPS = 4;
   const JOURNAL_WARNING_BYTES = 250 * 1024 * 1024;
+  const TTFT_WARNING_MS = 45 * 1000;
+  const TTFT_WARNING_STREAK = 2;
 
   function cleanId(value) {
     return typeof value === 'string' ? value.trim() : '';
@@ -22,16 +24,64 @@
     return mb >= 100 ? String(Math.round(mb)) : mb.toFixed(1).replace(/\.0$/, '');
   }
 
-  function shouldShowJournalWarning(session, { isRoom = false, isArchived = false, isReadonly = false, dismissedBySession = null } = {}) {
-    if (!session || typeof session !== 'object' || !session.sessionId) return false;
-    if (isRoom || isArchived || isReadonly) return false;
+  function extractMessageTtftMs(msg) {
+    if (!msg || typeof msg !== 'object') return null;
+    const raw = msg.reasoningMeta?.ttftMs ?? msg.turnTelemetry?.ttftMs;
+    const num = Number(raw);
+    return Number.isFinite(num) && num >= 0 ? num : null;
+  }
+
+  function getSlowTtftStreak(messages, activeSessionId = '') {
+    if (!Array.isArray(messages) || messages.length === 0) return { streak: 0, latestTtftMs: 0 };
+    const sid = cleanId(activeSessionId);
+    let streak = 0;
+    let latestTtftMs = 0;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (!m || m.role !== 'assistant' || m.status === 'failed') continue;
+      if (sid && m._phaseSessionId && cleanId(m._phaseSessionId) !== sid) break;
+      const ttftMs = extractMessageTtftMs(m);
+      if (ttftMs === null) continue;
+      if (ttftMs >= TTFT_WARNING_MS) {
+        if (streak === 0) latestTtftMs = ttftMs;
+        streak += 1;
+      } else {
+        break;
+      }
+    }
+    return { streak, latestTtftMs };
+  }
+
+  function getRolloverWarningReason(session, {
+    messages = null,
+    isRoom = false,
+    isArchived = false,
+    isReadonly = false,
+    dismissedBySession = null,
+  } = {}) {
+    if (!session || typeof session !== 'object' || !session.sessionId) return null;
+    if (isRoom || isArchived || isReadonly) return null;
+    if (dismissedBySession && dismissedBySession.get(session.sessionId) === true) return null;
     const bytes = Number(session.journalBytes);
-    if (!Number.isFinite(bytes) || bytes < JOURNAL_WARNING_BYTES) return false;
-    if (dismissedBySession && dismissedBySession.get(session.sessionId) === true) return false;
-    return true;
+    const overJournal = Number.isFinite(bytes) && bytes >= JOURNAL_WARNING_BYTES;
+    const { streak, latestTtftMs } = getSlowTtftStreak(messages, session.sessionId);
+    const overTtft = streak >= TTFT_WARNING_STREAK;
+    if (!overJournal && !overTtft) return null;
+    return {
+      overJournal,
+      overTtft,
+      mb: overJournal ? formatJournalSizeMb(bytes) : '',
+      ttftStreak: streak,
+      latestTtftSec: overTtft ? Math.round(latestTtftMs / 1000) : 0,
+    };
+  }
+
+  function shouldShowJournalWarning(session, opts = {}) {
+    return Boolean(getRolloverWarningReason(session, opts));
   }
 
   function renderJournalSizeBanner(container, session, {
+    messages = null,
     isRoom = false,
     isArchived = false,
     isReadonly = false,
@@ -43,22 +93,27 @@
     onDismiss = null,
   } = {}) {
     if (!container) return false;
-    if (!shouldShowJournalWarning(session, { isRoom, isArchived, isReadonly, dismissedBySession })) {
+    const reason = getRolloverWarningReason(session, { messages, isRoom, isArchived, isReadonly, dismissedBySession });
+    if (!reason) {
       container.classList.add('hidden');
       container.replaceChildren();
       return false;
     }
-    const mb = formatJournalSizeMb(session.journalBytes);
-    const key = `${session.sessionId}:${mb}:${canStartNewSession ? 1 : 0}:${pending ? 1 : 0}`;
+    const key = `${session.sessionId}:${reason.mb}:${reason.ttftStreak}:${reason.latestTtftSec}:${canStartNewSession ? 1 : 0}:${pending ? 1 : 0}`;
     if (container.dataset.journalBannerKey === key && !container.classList.contains('hidden')) return true;
     container.dataset.journalBannerKey = key;
     container.replaceChildren();
 
     const text = document.createElement('span');
     text.className = 'journal-size-banner-text';
-    text.textContent = canStartNewSession
-      ? `会话日志已达 ${mb} MB（超过 250 MB），建议开启新阶段或新建会话以保持流畅。`
-      : `会话日志已达 ${mb} MB（超过 250 MB），建议开启新阶段以保持流畅。`;
+    const actionHint = canStartNewSession ? '建议开启新阶段或新建会话' : '建议开启新阶段';
+    if (reason.overJournal && reason.overTtft) {
+      text.textContent = `会话日志已达 ${reason.mb} MB 且最近连续 ${reason.ttftStreak} 轮首字耗时超 45s（最新 ${reason.latestTtftSec}s），${actionHint}以恢复流畅。`;
+    } else if (reason.overJournal) {
+      text.textContent = `会话日志已达 ${reason.mb} MB（超过 250 MB），${actionHint}以保持流畅。`;
+    } else {
+      text.textContent = `最近连续 ${reason.ttftStreak} 轮首字耗时均超 45s（最新 ${reason.latestTtftSec}s），${actionHint}以恢复流畅。`;
+    }
     container.appendChild(text);
 
     const actions = document.createElement('div');
@@ -333,6 +388,7 @@
       const isWorkOrderExec = Boolean(active && deps.isWorkOrderExecutionSession(active));
       const isDirect = Boolean(active && !deps.isRoomSession(active) && !active.isSuperMaster && !deps.isProjectLead(active) && !isWorkOrderExec);
       renderJournalSizeBanner(deps.getContainer(), active, {
+        messages: typeof deps.getMessages === 'function' ? deps.getMessages() : null,
         isRoom: deps.isRoomSession(active),
         isArchived: deps.isArchivedChatPhase(active),
         isReadonly: deps.isReadonlyWatchSession(active) || isWorkOrderExec,
@@ -401,7 +457,11 @@
 
   const api = Object.freeze({
     JOURNAL_WARNING_BYTES,
+    TTFT_WARNING_MS,
+    TTFT_WARNING_STREAK,
     formatJournalSizeMb,
+    getSlowTtftStreak,
+    getRolloverWarningReason,
     shouldShowJournalWarning,
     renderJournalSizeBanner,
     resolveCurrentPhaseId,
