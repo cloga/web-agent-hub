@@ -3,7 +3,8 @@ import { http1Fetch } from './http1Fetch.mjs';
 
 const VERIFY_URI = 'https://github.com/login/device';
 const TOKEN_URL = 'https://github.com/login/oauth/access_token';
-const REQUEST_TIMEOUT_MS = 8000;
+const USER_AGENT = 'web-agent-hub';
+const REQUEST_TIMEOUT_MS = 15000;
 const SETUP_ERRORS = ['device_flow_disabled', 'incorrect_client_credentials'];
 const PERMANENT_REFRESH_ERRORS = new Set([
   'bad_refresh_token', 'incorrect_client_credentials', 'invalid_grant', 'access_denied', 'expired_token',
@@ -38,7 +39,10 @@ export async function authorizeGitHubDevice({
     let response;
     try {
       response = await fetchImpl(url, {
-        ...init, redirect: 'error', signal: AbortSignal.any([signal, reqTimeout]),
+        ...init,
+        headers: { 'User-Agent': USER_AGENT, ...(init?.headers || {}) },
+        redirect: 'error',
+        signal: AbortSignal.any([signal, reqTimeout]),
       });
     } catch (error) {
       if (signal?.aborted) throw failure('cancelled');
@@ -115,7 +119,7 @@ export async function refreshGitHubAccessToken({ clientId, refreshToken, signal,
   try {
     requestSignal.throwIfAborted();
     response = await fetchImpl(TOKEN_URL, {
-      method: 'POST', headers: { Accept: 'application/json' }, redirect: 'error', signal: requestSignal,
+      method: 'POST', headers: { Accept: 'application/json', 'User-Agent': USER_AGENT }, redirect: 'error', signal: requestSignal,
       body: new URLSearchParams({ grant_type: 'refresh_token', client_id: clientId.trim(), refresh_token: refreshToken }),
     });
     if (response.status !== 429 && !(response.status >= 500)) body = await response.json();

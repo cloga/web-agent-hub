@@ -1,5 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
+import tls from 'node:tls';
 import zlib from 'node:zlib';
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -113,6 +115,122 @@ function makeResponse({ status, statusText, url, redirected, headers, buffer }) 
   };
 }
 
+function isNoProxyHost(parsedUrl, noProxyRaw) {
+  const raw = String(noProxyRaw || '').trim();
+  if (!raw) return false;
+  const targetHost = parsedUrl.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const targetPort = parsedUrl.port || (parsedUrl.protocol === 'https:' ? '443' : '80');
+  for (const part of raw.split(',')) {
+    const entry = part.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === '*') return true;
+    let patternHost = entry;
+    let patternPort = '';
+    if (entry.startsWith('[')) {
+      const closeIdx = entry.indexOf(']');
+      if (closeIdx > 0) {
+        patternHost = entry.slice(1, closeIdx);
+        if (entry[closeIdx + 1] === ':') patternPort = entry.slice(closeIdx + 2);
+      }
+    } else {
+      const colonIdx = entry.lastIndexOf(':');
+      if (colonIdx > 0 && entry.indexOf(':') === colonIdx) {
+        patternHost = entry.slice(0, colonIdx);
+        patternPort = entry.slice(colonIdx + 1);
+      }
+    }
+    if (patternPort && patternPort !== targetPort) continue;
+    const suffix = patternHost.startsWith('.') ? patternHost.slice(1) : patternHost;
+    if (!suffix) continue;
+    if (targetHost === suffix || targetHost.endsWith(`.${suffix}`)) return true;
+  }
+  return false;
+}
+
+export function resolveProxyUrl(parsedUrl, env = process.env) {
+  if (!env || typeof env !== 'object') return null;
+  if (isNoProxyHost(parsedUrl, env.NO_PROXY || env.no_proxy)) return null;
+  const raw = parsedUrl.protocol === 'https:'
+    ? (env.HTTPS_PROXY || env.https_proxy || env.ALL_PROXY || env.all_proxy || '')
+    : (env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy || '');
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function buildProxyAuthHeader(proxyUrl) {
+  if (!proxyUrl || (!proxyUrl.username && !proxyUrl.password)) return '';
+  const user = decodeURIComponent(proxyUrl.username || '');
+  const pass = decodeURIComponent(proxyUrl.password || '');
+  return `Basic ${Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')}`;
+}
+
+function openConnectTunnel(proxyUrl, targetHost, targetPort, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(makeAbortError(signal.reason));
+      return;
+    }
+    let settled = false;
+    let connectReq = null;
+    const finish = (err, socket) => {
+      if (settled) return;
+      settled = true;
+      if (signal && onAbort) {
+        try { signal.removeEventListener('abort', onAbort); } catch {}
+      }
+      if (err) reject(err);
+      else resolve(socket);
+    };
+    const onAbort = () => {
+      const abortErr = makeAbortError(signal?.reason);
+      try { connectReq?.destroy(abortErr); } catch {}
+      finish(abortErr);
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+    const proxyIsHttps = proxyUrl.protocol === 'https:';
+    const transport = proxyIsHttps ? https : http;
+    const authority = targetHost.includes(':') ? `[${targetHost}]:${targetPort}` : `${targetHost}:${targetPort}`;
+    const headers = { host: authority };
+    const proxyAuth = buildProxyAuthHeader(proxyUrl);
+    if (proxyAuth) headers['proxy-authorization'] = proxyAuth;
+
+    connectReq = transport.request({
+      protocol: proxyUrl.protocol,
+      hostname: proxyUrl.hostname.replace(/^\[|\]$/g, ''),
+      port: proxyUrl.port || (proxyIsHttps ? 443 : 80),
+      method: 'CONNECT',
+      path: authority,
+      headers,
+      agent: false,
+      autoSelectFamily: true,
+      autoSelectFamilyAttemptTimeout: 500,
+    });
+    connectReq.on('connect', (res, socket, head) => {
+      if (settled) {
+        try { socket.destroy(); } catch {}
+        return;
+      }
+      if (res.statusCode !== 200) {
+        try { socket.destroy(); } catch {}
+        finish(new Error(`Proxy CONNECT failed with HTTP ${res.statusCode}`));
+        return;
+      }
+      if (head && head.length > 0) socket.unshift(head);
+      finish(null, socket);
+    });
+    connectReq.on('error', (err) => finish(err));
+    connectReq.end();
+  });
+}
+
 /**
  * Create a Fetch-compatible HTTP/1.1 client backed by Node's native `node:http` and `node:https`.
  *
@@ -120,9 +238,10 @@ function makeResponse({ status, statusText, url, redirected, headers, buffer }) 
  * nodejs/undici#6187 (unbounded native 9-byte empty DATA frame loop on aborted POST bodies).
  */
 export function createHttp1Fetch({
-  httpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 }),
-  httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16 }),
+  httpAgent = new http.Agent({ keepAlive: true, maxSockets: 16, autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 500 }),
+  httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16, autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 500 }),
   maxRedirects = 5,
+  env = process.env,
 } = {}) {
   async function requestOnce(parsedUrl, { method, headers, bodyBuffer, signal }) {
     if (signal?.aborted) {
@@ -139,8 +258,79 @@ export function createHttp1Fetch({
       reqHeaders['content-length'] = String(bodyBuffer.length);
     }
 
-    const transport = isHttps ? https : http;
-    const agent = isHttps ? httpsAgent : httpAgent;
+    const targetHost = parsedUrl.hostname.replace(/^\[|\]$/g, '');
+    const targetPort = Number(parsedUrl.port) || (isHttps ? 443 : 80);
+    const proxyUrl = resolveProxyUrl(parsedUrl, env);
+
+    let tunnelSocket = null;
+    let transport = isHttps ? https : http;
+    let reqOptions;
+
+    if (proxyUrl && isHttps) {
+      const rawSocket = await openConnectTunnel(proxyUrl, targetHost, targetPort, signal);
+      if (signal?.aborted) {
+        try { rawSocket.destroy(); } catch {}
+        throw makeAbortError(signal.reason);
+      }
+      try {
+        tunnelSocket = tls.connect({
+          socket: rawSocket,
+          host: targetHost,
+          ...(!net.isIP(targetHost) ? { servername: targetHost } : {}),
+          ...(httpsAgent?.options?.ca ? { ca: httpsAgent.options.ca } : {}),
+          ...(httpsAgent?.options?.rejectUnauthorized !== undefined
+            ? { rejectUnauthorized: httpsAgent.options.rejectUnauthorized } : {}),
+          ALPNProtocols: ['http/1.1'],
+        });
+      } catch (err) {
+        try { rawSocket.destroy(err); } catch {}
+        throw err;
+      }
+      const tunnelAgent = new https.Agent({ keepAlive: false });
+      tunnelAgent.createConnection = () => tunnelSocket;
+      reqOptions = {
+        protocol: 'https:',
+        hostname: targetHost,
+        port: targetPort,
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        method,
+        headers: reqHeaders,
+        agent: tunnelAgent,
+      };
+    } else if (proxyUrl && !isHttps) {
+      const proxyIsHttps = proxyUrl.protocol === 'https:';
+      transport = proxyIsHttps ? https : http;
+      const proxyAuth = buildProxyAuthHeader(proxyUrl);
+      if (proxyAuth && !reqHeaders['proxy-authorization']) {
+        reqHeaders['proxy-authorization'] = proxyAuth;
+      }
+      if (!reqHeaders.host) {
+        reqHeaders.host = parsedUrl.host;
+      }
+      reqOptions = {
+        protocol: proxyUrl.protocol,
+        hostname: proxyUrl.hostname.replace(/^\[|\]$/g, ''),
+        port: Number(proxyUrl.port) || (proxyIsHttps ? 443 : 80),
+        path: parsedUrl.href,
+        method,
+        headers: reqHeaders,
+        agent: false,
+        autoSelectFamily: true,
+        autoSelectFamilyAttemptTimeout: 500,
+      };
+    } else {
+      reqOptions = {
+        protocol: parsedUrl.protocol,
+        hostname: targetHost,
+        port: targetPort,
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        method,
+        headers: reqHeaders,
+        agent: isHttps ? httpsAgent : httpAgent,
+        autoSelectFamily: true,
+        autoSelectFamilyAttemptTimeout: 500,
+      };
+    }
 
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -152,6 +342,9 @@ export function createHttp1Fetch({
         if (signal && onAbort) {
           try { signal.removeEventListener('abort', onAbort); } catch {}
         }
+        if (err && tunnelSocket && !tunnelSocket.destroyed) {
+          try { tunnelSocket.destroy(err); } catch {}
+        }
         if (err) reject(err);
         else resolve(value);
       };
@@ -159,6 +352,7 @@ export function createHttp1Fetch({
       const onAbort = () => {
         const abortErr = makeAbortError(signal?.reason);
         try { req?.destroy(abortErr); } catch {}
+        try { tunnelSocket?.destroy(abortErr); } catch {}
         finish(abortErr);
       };
 
@@ -167,15 +361,7 @@ export function createHttp1Fetch({
       }
 
       req = transport.request(
-        {
-          protocol: parsedUrl.protocol,
-          hostname: parsedUrl.hostname.replace(/^\[|\]$/g, ''),
-          port: parsedUrl.port || (isHttps ? 443 : 80),
-          path: `${parsedUrl.pathname}${parsedUrl.search}`,
-          method,
-          headers: reqHeaders,
-          agent,
-        },
+        reqOptions,
         (res) => {
           const chunks = [];
           res.on('data', (chunk) => {
