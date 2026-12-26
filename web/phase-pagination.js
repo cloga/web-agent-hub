@@ -4,7 +4,8 @@
   const MAX_EMPTY_PHASE_HOPS = 4;
   const JOURNAL_WARNING_BYTES = 250 * 1024 * 1024;
   const TTFT_WARNING_MS = 45 * 1000;
-  const TTFT_WARNING_STREAK = 2;
+  const TTFT_WARNING_WINDOW = 5;
+  const TTFT_WARNING_MIN_SLOW = 2;
 
   function cleanId(value) {
     return typeof value === 'string' ? value.trim() : '';
@@ -31,25 +32,29 @@
     return Number.isFinite(num) && num >= 0 ? num : null;
   }
 
-  function getSlowTtftStreak(messages, activeSessionId = '') {
-    if (!Array.isArray(messages) || messages.length === 0) return { streak: 0, latestTtftMs: 0 };
+  function getSlowTtftWindow(messages, activeSessionId = '') {
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return { slowCount: 0, checkedCount: 0, maxSlowTtftMs: 0, latestSlowTtftMs: 0 };
+    }
     const sid = cleanId(activeSessionId);
-    let streak = 0;
-    let latestTtftMs = 0;
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
+    let checkedCount = 0;
+    let slowCount = 0;
+    let maxSlowTtftMs = 0;
+    let latestSlowTtftMs = 0;
+    for (let i = messages.length - 1; i >= 0 && checkedCount < TTFT_WARNING_WINDOW; i -= 1) {
       const m = messages[i];
       if (!m || m.role !== 'assistant' || m.status === 'failed') continue;
       if (sid && m._phaseSessionId && cleanId(m._phaseSessionId) !== sid) break;
       const ttftMs = extractMessageTtftMs(m);
       if (ttftMs === null) continue;
+      checkedCount += 1;
       if (ttftMs >= TTFT_WARNING_MS) {
-        if (streak === 0) latestTtftMs = ttftMs;
-        streak += 1;
-      } else {
-        break;
+        if (slowCount === 0) latestSlowTtftMs = ttftMs;
+        if (ttftMs > maxSlowTtftMs) maxSlowTtftMs = ttftMs;
+        slowCount += 1;
       }
     }
-    return { streak, latestTtftMs };
+    return { slowCount, checkedCount, maxSlowTtftMs, latestSlowTtftMs };
   }
 
   function getRolloverWarningReason(session, {
@@ -64,15 +69,16 @@
     if (dismissedBySession && dismissedBySession.get(session.sessionId) === true) return null;
     const bytes = Number(session.journalBytes);
     const overJournal = Number.isFinite(bytes) && bytes >= JOURNAL_WARNING_BYTES;
-    const { streak, latestTtftMs } = getSlowTtftStreak(messages, session.sessionId);
-    const overTtft = streak >= TTFT_WARNING_STREAK;
+    const { slowCount, checkedCount, maxSlowTtftMs } = getSlowTtftWindow(messages, session.sessionId);
+    const overTtft = slowCount >= TTFT_WARNING_MIN_SLOW;
     if (!overJournal && !overTtft) return null;
     return {
       overJournal,
       overTtft,
       mb: overJournal ? formatJournalSizeMb(bytes) : '',
-      ttftStreak: streak,
-      latestTtftSec: overTtft ? Math.round(latestTtftMs / 1000) : 0,
+      ttftSlowCount: slowCount,
+      ttftWindow: checkedCount,
+      maxTtftSec: overTtft ? Math.round(maxSlowTtftMs / 1000) : 0,
     };
   }
 
@@ -99,7 +105,7 @@
       container.replaceChildren();
       return false;
     }
-    const key = `${session.sessionId}:${reason.mb}:${reason.ttftStreak}:${reason.latestTtftSec}:${canStartNewSession ? 1 : 0}:${pending ? 1 : 0}`;
+    const key = `${session.sessionId}:${reason.mb}:${reason.ttftSlowCount}/${reason.ttftWindow}:${reason.maxTtftSec}:${canStartNewSession ? 1 : 0}:${pending ? 1 : 0}`;
     if (container.dataset.journalBannerKey === key && !container.classList.contains('hidden')) return true;
     container.dataset.journalBannerKey = key;
     container.replaceChildren();
@@ -108,11 +114,11 @@
     text.className = 'journal-size-banner-text';
     const actionHint = canStartNewSession ? '建议开启新阶段或新建会话' : '建议开启新阶段';
     if (reason.overJournal && reason.overTtft) {
-      text.textContent = `会话日志已达 ${reason.mb} MB 且最近连续 ${reason.ttftStreak} 轮首字耗时超 45s（最新 ${reason.latestTtftSec}s），${actionHint}以恢复流畅。`;
+      text.textContent = `会话日志已达 ${reason.mb} MB 且最近 ${reason.ttftWindow} 轮中有 ${reason.ttftSlowCount} 轮首字耗时超 45s（最高 ${reason.maxTtftSec}s），${actionHint}以恢复流畅。`;
     } else if (reason.overJournal) {
       text.textContent = `会话日志已达 ${reason.mb} MB（超过 250 MB），${actionHint}以保持流畅。`;
     } else {
-      text.textContent = `最近连续 ${reason.ttftStreak} 轮首字耗时均超 45s（最新 ${reason.latestTtftSec}s），${actionHint}以恢复流畅。`;
+      text.textContent = `最近 ${reason.ttftWindow} 轮中有 ${reason.ttftSlowCount} 轮首字耗时超 45s（最高 ${reason.maxTtftSec}s），${actionHint}以恢复流畅。`;
     }
     container.appendChild(text);
 
@@ -458,9 +464,10 @@
   const api = Object.freeze({
     JOURNAL_WARNING_BYTES,
     TTFT_WARNING_MS,
-    TTFT_WARNING_STREAK,
+    TTFT_WARNING_WINDOW,
+    TTFT_WARNING_MIN_SLOW,
     formatJournalSizeMb,
-    getSlowTtftStreak,
+    getSlowTtftWindow,
     getRolloverWarningReason,
     shouldShowJournalWarning,
     renderJournalSizeBanner,

@@ -261,9 +261,10 @@ test('250MB journal warning threshold, formatting, and dismissal rules', () => {
   );
 });
 
-test('consecutive slow TTFT (>= 45s for 2 turns) triggers rollover warning and ignores prior phases or broken streaks', () => {
+test('sliding-window slow TTFT (>= 45s in at least 2 of last 5 turns) survives warm-cache hits and ignores prior phases', () => {
   assert.equal(PhasePagination.TTFT_WARNING_MS, 45 * 1000);
-  assert.equal(PhasePagination.TTFT_WARNING_STREAK, 2);
+  assert.equal(PhasePagination.TTFT_WARNING_WINDOW, 5);
+  assert.equal(PhasePagination.TTFT_WARNING_MIN_SLOW, 2);
 
   const session = { sessionId: 's-cur', journalBytes: 40 * 1024 * 1024 };
   const singleSlow = [
@@ -272,25 +273,35 @@ test('consecutive slow TTFT (>= 45s for 2 turns) triggers rollover warning and i
   ];
   assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: singleSlow }), false);
 
-  const twoSlow = [
+  // Two slow turns followed by a 9s warm-cache hit still trigger within the 5-turn window.
+  const withWarmHit = [
     { role: 'assistant', reasoningMeta: { ttftMs: 10_000 } },
     { role: 'user', content: 'next' },
     { role: 'assistant', reasoningMeta: { ttftMs: 45_000 } },
     { role: 'assistant', status: 'failed', reasoningMeta: { ttftMs: 5_000 } },
-    { role: 'assistant', reasoningMeta: { ttftMs: 122_400 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 126_800 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 9_200 } },
   ];
-  const reason = PhasePagination.getRolloverWarningReason(session, { messages: twoSlow });
+  const reason = PhasePagination.getRolloverWarningReason(session, { messages: withWarmHit });
   assert.ok(reason);
   assert.equal(reason.overJournal, false);
   assert.equal(reason.overTtft, true);
-  assert.equal(reason.ttftStreak, 2);
-  assert.equal(reason.latestTtftSec, 122);
+  assert.equal(reason.ttftSlowCount, 2);
+  assert.equal(reason.ttftWindow, 4);
+  assert.equal(reason.maxTtftSec, 127);
 
-  // Fast reply breaks the streak
-  const recovered = [...twoSlow, { role: 'assistant', reasoningMeta: { ttftMs: 8_000 } }];
-  assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: recovered }), false);
+  // Once 4 fast turns push the earlier slow turns out of the 5-turn window, warning clears.
+  const agedOut = [
+    { role: 'assistant', reasoningMeta: { ttftMs: 120_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 118_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 8_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 7_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 6_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 9_000 } },
+  ];
+  assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: agedOut }), false);
 
-  // Earlier phase slow messages do not count toward the current phase streak
+  // Earlier phase slow messages do not count toward the current phase window.
   const crossPhase = [
     { role: 'assistant', _phaseSessionId: 's-prev', reasoningMeta: { ttftMs: 90_000 } },
     { role: 'assistant', _phaseSessionId: 's-cur', reasoningMeta: { ttftMs: 55_000 } },
