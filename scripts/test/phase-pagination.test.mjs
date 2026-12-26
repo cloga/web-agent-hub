@@ -229,13 +229,13 @@ test('web/app.js scopes renderKey by _phaseSessionId and guards all earlier-phas
   assert.match(appSrc, /const isEarlierPhase = pageResult\.phaseOrder < 0;/);
 });
 
-test('100MB journal warning threshold, formatting, and dismissal rules', () => {
-  assert.equal(PhasePagination.JOURNAL_WARNING_BYTES, 100 * 1024 * 1024);
+test('250MB journal warning threshold, formatting, and dismissal rules', () => {
+  assert.equal(PhasePagination.JOURNAL_WARNING_BYTES, 250 * 1024 * 1024);
   assert.equal(PhasePagination.formatJournalSizeMb(220 * 1024 * 1024), '220');
-  assert.equal(PhasePagination.formatJournalSizeMb(100 * 1024 * 1024), '100');
+  assert.equal(PhasePagination.formatJournalSizeMb(250 * 1024 * 1024), '250');
 
-  const below = { sessionId: 's1', journalBytes: 99 * 1024 * 1024 };
-  const above = { sessionId: 's2', journalBytes: 120 * 1024 * 1024 };
+  const below = { sessionId: 's1', journalBytes: 249 * 1024 * 1024 };
+  const above = { sessionId: 's2', journalBytes: 260 * 1024 * 1024 };
   assert.equal(PhasePagination.shouldShowJournalWarning(below), false);
   assert.equal(PhasePagination.shouldShowJournalWarning(above), true);
   assert.equal(PhasePagination.shouldShowJournalWarning(above, { isRoom: true }), false);

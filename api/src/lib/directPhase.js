@@ -10,7 +10,7 @@ const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { sendToGroup } = require('./webPubSub');
 
-const JOURNAL_WARNING_BYTES = 100 * 1024 * 1024;
+const JOURNAL_WARNING_BYTES = 250 * 1024 * 1024;
 
 function directPhaseCreateFields({ isRoom, superMaster, sessionRole, previousSessionId, phaseNumber, phaseRootSessionId, titleCustom, preferredModel } = {}) {
   if (isRoom || superMaster || sessionRole === 'project_coordinator') return {};

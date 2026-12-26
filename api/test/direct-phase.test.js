@@ -12,7 +12,7 @@ const { createDirectTurnSubmitter } = require('../src/lib/sessionDirectTurn');
 
 test('normalizeJournalBytes accepts non-negative integers and rejects invalid values', () => {
   assert.equal(normalizeJournalBytes(0), 0);
-  assert.equal(normalizeJournalBytes(JOURNAL_WARNING_BYTES), 104857600);
+  assert.equal(normalizeJournalBytes(JOURNAL_WARNING_BYTES), 262144000);
   assert.equal(normalizeJournalBytes(123.9), 123);
   assert.equal(normalizeJournalBytes(-1), null);
   assert.equal(normalizeJournalBytes(''), null);
