@@ -172,11 +172,51 @@ test('sessions: discovers local sessions, detects busy locks with fail-closed id
     const tree = await collectCopilotWorkspaceTree({
       sessionStateRoot: root,
       appDbPath: path.join(root, 'nonexistent.db'),
+      sessionMapPath: '',
       checkPid: () => false,
     });
     assert.equal(tree.length, 1);
     assert.equal(tree[0].title, 'example-owner/web-agent-hub');
     assert.equal(tree[0].sessions[0].sessionId, sid);
+
+    // Headless fallback excludes Hub-managed sessions (session-map & native-context)
+    // while keeping genuine external CLI sessions and non-Hub native_ entries.
+    const mapPath = path.join(root, 'web-agent-hub-session-map.json');
+    const nativeCtxDir = `${mapPath}.native-context`;
+    const webManagedSid = 'web-managed-sid-1111';
+    const nativeCtxSid = 'native-ctx-sid-2222';
+    const nativeKeySid = 'native-key-sid-3333';
+    for (const [id, summary] of [
+      [webManagedSid, 'Hub web session'],
+      [nativeCtxSid, 'Hub native-context session'],
+      [nativeKeySid, 'Bound native session'],
+    ]) {
+      const sDir = path.join(root, id);
+      fs.mkdirSync(sDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(sDir, 'workspace.yaml'),
+        `cwd: /tmp/example-repo\nrepository: example-owner/web-agent-hub\nsummary: ${summary}\n`,
+        'utf8',
+      );
+    }
+    fs.writeFileSync(mapPath, JSON.stringify({
+      s_web_1: webManagedSid,
+      native_bound_1: nativeKeySid,
+    }), 'utf8');
+    fs.mkdirSync(nativeCtxDir, { recursive: true });
+    fs.writeFileSync(path.join(nativeCtxDir, 'binding-a'), nativeCtxSid, 'utf8');
+    fs.writeFileSync(path.join(nativeCtxDir, 'binding-checkpoint'), '!checkpoint', 'utf8');
+    fs.writeFileSync(path.join(nativeCtxDir, 'binding-temp.tmp'), sid, 'utf8');
+
+    const filteredTree = await collectCopilotWorkspaceTree({
+      sessionStateRoot: root,
+      appDbPath: path.join(root, 'nonexistent.db'),
+      sessionMapPath: mapPath,
+      checkPid: () => false,
+    });
+    assert.equal(filteredTree.length, 1);
+    const discoveredIds = filteredTree[0].sessions.map((s) => s.sessionId).sort();
+    assert.deepEqual(discoveredIds, [nativeKeySid, sid].sort());
 
     // YAML multiline block scalar (`|-`) should never become literal "|-"
     const parsed = parseSimpleYaml('summary: |-\n  第一行标题\n  第二行说明\nrepository: example-owner/web-agent-hub\n');

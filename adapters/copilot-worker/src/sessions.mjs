@@ -100,6 +100,58 @@ export function defaultAppDbPath(env = process.env) {
   return path.join(os.homedir(), '.copilot', 'data.db');
 }
 
+export function defaultSessionMapPath(env = process.env) {
+  if (env.COPILOT_WORKER_SESSION_MAP_PATH) {
+    return path.resolve(env.COPILOT_WORKER_SESSION_MAP_PATH);
+  }
+  return path.join(os.homedir(), '.copilot', 'web-agent-hub-session-map.json');
+}
+
+/**
+ * Loads Copilot session IDs created/managed by Web Agent Hub itself
+ * (`web-agent-hub-session-map.json` + `<sessionMapPath>.native-context/`),
+ * so headless `~/.copilot/session-state/` fallback discovery does not re-import
+ * Hub web sessions as external read-only Desktop App sessions.
+ */
+export function loadHubManagedSessionIds({ sessionMapPath = defaultSessionMapPath() } = {}) {
+  const managed = new Set();
+  if (!sessionMapPath) return managed;
+  try {
+    if (fs.existsSync(sessionMapPath)) {
+      const raw = JSON.parse(fs.readFileSync(sessionMapPath, 'utf8'));
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        for (const [hubSid, copilotSid] of Object.entries(raw)) {
+          if (!hubSid || hubSid.startsWith('native_')) continue;
+          const sid = typeof copilotSid === 'string' ? copilotSid.trim() : '';
+          if (sid) managed.add(sid);
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable or partially written session map files.
+  }
+
+  const nativeContextDir = `${sessionMapPath}.native-context`;
+  try {
+    if (fs.existsSync(nativeContextDir)) {
+      const entries = fs.readdirSync(nativeContextDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile() || entry.name.endsWith('.tmp')) continue;
+        try {
+          const val = fs.readFileSync(path.join(nativeContextDir, entry.name), 'utf8').trim();
+          if (val && !val.startsWith('!')) managed.add(val);
+        } catch {
+          // Ignore transient read errors on individual binding files.
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable native-context directory.
+  }
+
+  return managed;
+}
+
 /**
  * Strictly read-only query of Copilot Desktop App's `~/.copilot/data.db`
  * (migrated from Example-portal `copilot_relay_desktop_history.py`):
@@ -400,6 +452,7 @@ export function readCopilotSessionModel(sessionId, {
 export async function collectCopilotWorkspaceTree({
   sessionStateRoot = defaultSessionStateRoot(),
   appDbPath = defaultAppDbPath(),
+  sessionMapPath = defaultSessionMapPath(),
   repoFilter = '',
   maxWorkspaces = 15,
   maxSessionsPerWorkspace = 15,
@@ -421,6 +474,7 @@ export async function collectCopilotWorkspaceTree({
       }
     }
   } else {
+    const hubManagedSids = loadHubManagedSessionIds({ sessionMapPath });
     let dirs = [];
     try {
       dirs = fs.readdirSync(sessionStateRoot, { withFileTypes: true });
@@ -430,7 +484,7 @@ export async function collectCopilotWorkspaceTree({
     for (const dirent of dirs) {
       if (!dirent.isDirectory()) continue;
       const sid = dirent.name;
-      if (catalog.archivedSids.has(sid) || catalog.childSids.has(sid)) continue;
+      if (catalog.archivedSids.has(sid) || catalog.childSids.has(sid) || hubManagedSids.has(sid)) continue;
       candidateSids.push(sid);
     }
   }
