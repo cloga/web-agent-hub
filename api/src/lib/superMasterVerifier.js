@@ -38,6 +38,7 @@ const {
   isWorkOrderDeliveryInFlight,
 } = require('./criticAcceptance');
 const { WORK_ORDER_BLOCKED_RE, boundOperationCandidate, sameOperationBinding, isAdoPrEvidence, normalizeAdoPr } = require('./workOrderDeliveryEvidence');
+const { resolveWorkOrderDeliveryText, buildPacketDeliveryArtifact, selectFallbackPreview } = require('./workOrderResultArtifact');
 const { adoRepoRequiresApproval, workOrderGitProvider } = require('./workOrderGitProvider');
 const { hasAuthenticatedAdoMcp, validateAdoReview } = require('./adoPremerge');
 const { roomSweepRemainingMs, roomSweepSignal, withRoomSweepCleanup } = require('./roomSweepDeadline');
@@ -263,12 +264,9 @@ function buildVerifierSystemPrompt(policy = null, memoryBlock = '', { verificati
   return lines.join('\n');
 }
 
-function deliveryText(workOrder) {
-  const latest = latestDeliveryAppend(workOrder.appends);
-  const nodes = Object.values(workOrder.nodes || {});
-  return String((latest && (latest.resultPreview || latest.error))
-    || nodes.map((n) => n.latestAppendPreview || n.resultPreview || n.error || '').join('\n')
-    || workOrder.resultPreview || workOrder.summary || '').slice(0, 12000);
+function deliveryText(workOrder, resolvedDeliveryText = '') {
+  return (typeof resolvedDeliveryText === 'string' && resolvedDeliveryText.trim()
+    ? resolvedDeliveryText.trim() : selectFallbackPreview(workOrder)).slice(0, 12000);
 }
 
 const PREMATURE_CRITIC_WAIT_RE = /(?:正在等待(?:后台)?(?:独立\s*)?Critic|已(?:启动|派发)后台(?:独立\s*)?Critic[^\n]{0,40}(?:等待|运行中|进行中|返回)|后台(?:独立\s*)?Critic\s*(?:运行中|进行中|审[查核]中|尚未返回)|waiting\s+for\s+(?:the\s+)?background\s+(?:independent\s+)?critic|background\s+(?:independent\s+)?critic\s+(?:is\s+)?(?:still\s+)?(?:running|in\s+progress|pending))/i;
@@ -356,10 +354,8 @@ function operationalDeliveryAnchors(order, text) {
   return deliveryProse(text).match(/\b(?:PID\s*[:=#]?\s*[1-9]\d*\b|(?:CPU|RAM|memory)\s*[:=]?\s*\d+(?:\.\d+)?\s*%|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b)/gi) || [];
 }
 
-function runStage1DeterministicPrecheck(workOrder, {
-  hostSnapshot = workOrder.verificationHostSnapshot || [], githubVerification = null, githubOperationVerification = null,
-} = {}) {
-  const text = deliveryText(workOrder);
+function runStage1DeterministicPrecheck(workOrder, { hostSnapshot = workOrder.verificationHostSnapshot || [], githubVerification = null, githubOperationVerification = null, resolvedDeliveryText = '' } = {}) {
+  const text = deliveryText(workOrder, resolvedDeliveryText);
   const structured = structuredDeliveryEvidence(workOrder);
   const matches = (regex) => Array.from(new Set(text.match(regex) || [])).slice(0, 10).map((value) => value.slice(0, 240));
   const uniq = (items) => Array.from(new Set(items.filter(Boolean).map((v) => String(v).slice(0, 240)))).slice(0, 10);
@@ -821,8 +817,9 @@ function updateReviewMetrics(existing, {
   };
 }
 
-function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAncestor }) {
-  const precheck = stage1Precheck || runStage1DeterministicPrecheck(workOrder, { hostSnapshot });
+function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAncestor, resolvedDeliveryText = '', deliveryArtifact = null }) {
+  const precheck = stage1Precheck || runStage1DeterministicPrecheck(workOrder, { hostSnapshot, resolvedDeliveryText });
+  const packetArtifact = buildPacketDeliveryArtifact(workOrder, deliveryArtifact);
   const ado = precheck.prReady?.provider === 'ado';
   const config = workOrder.configSnapshot || {};
   const appendEvidence = pendingAppendEvidence(workOrder);
@@ -849,7 +846,7 @@ function buildVerificationPacket({ workOrder, stage1Precheck, hostSnapshot, isAn
     acceptanceCriteria: (workOrder.acceptanceCriteria || []).slice(0, 20).map((criterion) => String(criterion).slice(0, 1000)),
     projectRepo: (config.projectRepo && config.projectRepo.repo) || '',
     baselineCommit: config.baselineCommit || '', baselineRef: config.baselineRef || '',
-    deliverySummary: deliveryText(workOrder), detectedAnchors: precheck.detectedAnchors,
+    deliverySummary: deliveryText(workOrder, resolvedDeliveryText), ...(packetArtifact ? { deliveryArtifact: packetArtifact } : {}), detectedAnchors: precheck.detectedAnchors,
     headSha: precheck.headSha, stage1Precheck: precheck,
     ...(precheck.prReady ? { prReady: precheck.prReady } : {}),
     reviewScope: {
@@ -1198,10 +1195,11 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   const githubOperationVerification = operationCandidate
     ? await issueReader(operationCandidate.repo).verifyOperation(operationCandidate) : null;
   const deterministicOrder = isDeterministicDeliveryOrder(workOrder);
+  const resolvedDelivery = await resolveWorkOrderDeliveryText(store, workOrder, { maxChars: 12000 });
   const ancestryRepo = boundReviewRepo(workOrder);
   let observedPrNumber, observedHeadSha, observedReviewBase, observedDelegation, observedAncestry;
   if (!offlineExecution && !deterministicOrder && !ado) {
-    const precheck = runStage1DeterministicPrecheck(workOrder, { hostSnapshot, githubVerification });
+    const precheck = runStage1DeterministicPrecheck(workOrder, { hostSnapshot, githubVerification, resolvedDeliveryText: resolvedDelivery.text });
     observedPrNumber = reviewPrNumber(workOrder, precheck, ancestryRepo);
     observedHeadSha = normalizeFullSha(precheck.headSha);
     observedReviewBase = observedPrNumber === undefined ? false : null;
@@ -1265,7 +1263,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
       if (latest.verificationStatus !== 'preparing' || Date.parse(latest.verificationLeaseUntil || '') > Date.now()) return { abort: true };
     } else if (['preparing', 'verifying'].includes(latest.verificationStatus)) return { abort: true };
     const recovering = latest.verificationDeliveryKey === deliveryKey && latest.verificationStatus === 'preparing';
-    const precheck = runStage1DeterministicPrecheck(latest, { hostSnapshot, githubVerification, githubOperationVerification });
+    const precheck = runStage1DeterministicPrecheck(latest, { hostSnapshot, githubVerification, githubOperationVerification, resolvedDeliveryText: resolvedDelivery.text });
     if (precheck.inFlight) return { abort: true, result: { inFlight: true } };
     const latestRepo = boundReviewRepo(latest);
     const latestPrNumber = reviewPrNumber(latest, precheck, latestRepo);
@@ -1539,7 +1537,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     });
     return { workOrder: finalOrder, stage1ShortCircuited: true };
   }
-  const packet = buildVerificationPacket({ workOrder: marked, stage1Precheck: marked.verificationPrecheck, hostSnapshot, isAncestor });
+  const packet = buildVerificationPacket({ workOrder: marked, stage1Precheck: marked.verificationPrecheck, hostSnapshot, isAncestor, resolvedDeliveryText: resolvedDelivery.text, deliveryArtifact: resolvedDelivery.artifact });
   if (!marked.verifierSessionId || [LEAD_TRIAGE, 'escalated'].includes(marked.verificationStatus)) {
     if (marked.verifierSessionId) {
       await store.updateSession(marked.verifierSessionId, { hidden: true, archivedAt: now });

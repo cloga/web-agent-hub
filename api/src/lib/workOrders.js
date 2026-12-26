@@ -10,6 +10,7 @@ const { isWithinSuperMasterToolBudget } = require('./superMasterToolBudget');
 const { buildHandoverInjectionBlock, escapeHandoverTags } = require('./workOrderHandover');
 const { sameOrder } = require('./workOrderContinuation');
 const { gitProvider, workOrderGitProvider } = require('./workOrderGitProvider');
+const { normalizeResultArtifactRef, selectLatestResultArtifact } = require('./workOrderResultArtifact');
 
 const DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS = 5 * 60 * 1000;
 const MIN_WORK_ORDER_OFFLINE_GRACE_MS = 30 * 1000;
@@ -280,6 +281,7 @@ function compactWorkOrderForStatus(wo, originalResultTimes = new Map()) {
   const executionMode = wo.executionMode || summary.executionMode;
   const status = wo.status || summary.status;
   const title = clip(summary.title);
+  const latestResultArtifact = selectLatestResultArtifact(wo);
   return {
     workOrderId: wo.workOrderId,
     roomId: wo.roomId,
@@ -310,14 +312,12 @@ function compactWorkOrderForStatus(wo, originalResultTimes = new Map()) {
     activeAppendCount: summary.activeAppendCount,
     latestAppendStatus: summary.latestAppendStatus,
     latestResultPreview: clip(latest('resultPreview', ({ resultAt }) => resultAt)),
+    ...(latestResultArtifact ? { latestResultArtifact } : {}),
     latestError: clip(latest('error', ({ entry }) => time(entry))),
     nodes: Object.fromEntries(nodeEntries.map(([id, node]) => [id, {
-      hostId: node.hostId || id,
-      displayName: clip(node.displayName),
-      status: node.status,
-      execSessionId: node.execSessionId,
-      startedAt: node.startedAt,
-      completedAt: node.completedAt,
+      hostId: node.hostId || id, displayName: clip(node.displayName), status: node.status,
+      execSessionId: node.execSessionId, startedAt: node.startedAt, completedAt: node.completedAt,
+      ...(normalizeResultArtifactRef(node.resultArtifact) ? { resultArtifact: normalizeResultArtifactRef(node.resultArtifact) } : {}),
       error: clip(node.error),
     }])),
   };

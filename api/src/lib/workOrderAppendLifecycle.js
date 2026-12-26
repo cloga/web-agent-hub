@@ -6,6 +6,7 @@ const { deliveryAppends, deriveWorkOrderStatus, detectBlockedWorkOrderReply, isU
 const { deliveryKey } = require('./workOrderMergeState');
 const { classifyTrustedDeliveryState, isTrustedInFlightWaitPayload } = require('./criticAcceptance');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, isTerminalExecutionReceipt } = require('./workOrderDeliveryEvidence');
+const { buildResultArtifactRef } = require('./workOrderResultArtifact');
 
 const isActiveAppend = (append) => ['queued', 'running'].includes(append?.status);
 const isStoppedWorkOrder = (order) => order.stoppedAt || order.status === 'stopped'
@@ -197,10 +198,18 @@ function readAppendOutcome(message, rawReceipt, order, binding) {
     deliveryEvidence = message.deliveryEvidenceResolved === true
       ? message.deliveryEvidence ?? null : extractWorkOrderDeliveryEvidence(rawReceipt, order, binding);
   }
+  const resultArtifact = failed ? null : buildResultArtifactRef({
+    sessionId: binding?.sessionId || '',
+    messageId: message.messageId,
+    createdAt: message.createdAt,
+    content,
+    previewLength: 2400,
+  });
   return {
     status,
     completedAt: message.createdAt,
     resultPreview: failed ? '' : content.trim().slice(0, 2400),
+    ...(resultArtifact ? { resultArtifact } : {}),
     error: failed ? (message.executionError || content || 'Execution failed.').slice(0, 400)
       : blocked?.blocked ? (blocked.reason || content || 'Execution blocked.').slice(0, 400) : '',
     receiptMessageId: message.messageId,
@@ -279,6 +288,7 @@ function settleAppend(order, targetAppend, message, hostId, sessionId, rawReceip
       completedAt: legacyRunner ? node.completedAt : outcome.completedAt,
       effectiveModel: message.effectiveModel || node.effectiveModel || '',
       latestAppendPreview: outcome.resultPreview,
+      latestAppendArtifact: outcome.resultArtifact || null,
       error: legacyRunner ? '' : outcome.error,
     };
   }
