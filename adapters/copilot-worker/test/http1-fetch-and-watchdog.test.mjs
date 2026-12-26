@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import zlib from 'node:zlib';
 import { EventEmitter } from 'node:events';
 import { createHttp1Fetch, http1Fetch, resolveProxyUrl } from '../../shared/http1Fetch.mjs';
@@ -246,6 +247,51 @@ test('http1Fetch: resolves HTTP_PROXY/HTTPS_PROXY/NO_PROXY and tunnels HTTP prox
     );
   } finally {
     await proxy.close();
+  }
+
+  // End-to-end 200 Connection Established CONNECT tunnel to an IP-literal HTTPS target:
+  // proves https.request uses tunnelSocket (does not bypass proxy), allows IP literals without
+  // ERR_INVALID_ARG_VALUE, and handles TLS handshake errors without crashing the process.
+  let receivedClientHello = false;
+  let connectAuthority = '';
+  const sinkServer = net.createServer((sock) => {
+    sock.once('data', (chunk) => {
+      // TLS ClientHello record starts with 0x16 (handshake)
+      receivedClientHello = chunk.length > 0 && chunk[0] === 0x16;
+      sock.end('NOT_TLS\r\n');
+    });
+  });
+  await new Promise((resolve) => sinkServer.listen(0, '127.0.0.1', resolve));
+  const sinkPort = sinkServer.address().port;
+
+  const tunnelProxy = await startServer((_req, res) => {
+    res.writeHead(405);
+    res.end();
+  });
+  tunnelProxy.server.on('connect', (req, clientSocket, head) => {
+    connectAuthority = req.url;
+    const upstream = net.connect(sinkPort, '127.0.0.1', () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head && head.length > 0) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on('error', () => clientSocket.destroy());
+    clientSocket.on('error', () => upstream.destroy());
+  });
+
+  try {
+    const tunnelFetch = createHttp1Fetch({ env: { HTTPS_PROXY: tunnelProxy.baseUrl } });
+    // Target port 1 is unreachable directly; only the CONNECT tunnel can accept the TLS handshake.
+    await assert.rejects(
+      () => tunnelFetch('https://127.0.0.1:1/test'),
+      (err) => err && err.code !== 'ERR_INVALID_ARG_VALUE' && err.code !== 'ECONNREFUSED',
+    );
+    assert.equal(connectAuthority, '127.0.0.1:1');
+    assert.equal(receivedClientHello, true, 'TLS ClientHello must travel through the CONNECT tunnel socket');
+  } finally {
+    await tunnelProxy.close();
+    await new Promise((resolve) => sinkServer.close(() => resolve()));
   }
 });
 

@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import tls from 'node:tls';
 import zlib from 'node:zlib';
 
@@ -213,6 +214,10 @@ function openConnectTunnel(proxyUrl, targetHost, targetPort, signal) {
       autoSelectFamilyAttemptTimeout: 500,
     });
     connectReq.on('connect', (res, socket, head) => {
+      if (settled) {
+        try { socket.destroy(); } catch {}
+        return;
+      }
       if (res.statusCode !== 200) {
         try { socket.destroy(); } catch {}
         finish(new Error(`Proxy CONNECT failed with HTTP ${res.statusCode}`));
@@ -263,11 +268,25 @@ export function createHttp1Fetch({
 
     if (proxyUrl && isHttps) {
       const rawSocket = await openConnectTunnel(proxyUrl, targetHost, targetPort, signal);
-      tunnelSocket = tls.connect({
-        socket: rawSocket,
-        servername: targetHost,
-        ALPNProtocols: ['http/1.1'],
-      });
+      if (signal?.aborted) {
+        try { rawSocket.destroy(); } catch {}
+        throw makeAbortError(signal.reason);
+      }
+      try {
+        tunnelSocket = tls.connect({
+          socket: rawSocket,
+          ...(!net.isIP(targetHost) ? { servername: targetHost } : {}),
+          ...(httpsAgent?.options?.ca ? { ca: httpsAgent.options.ca } : {}),
+          ...(httpsAgent?.options?.rejectUnauthorized !== undefined
+            ? { rejectUnauthorized: httpsAgent.options.rejectUnauthorized } : {}),
+          ALPNProtocols: ['http/1.1'],
+        });
+      } catch (err) {
+        try { rawSocket.destroy(err); } catch {}
+        throw err;
+      }
+      const tunnelAgent = new https.Agent({ keepAlive: false });
+      tunnelAgent.createConnection = () => tunnelSocket;
       reqOptions = {
         protocol: 'https:',
         hostname: targetHost,
@@ -275,8 +294,7 @@ export function createHttp1Fetch({
         path: `${parsedUrl.pathname}${parsedUrl.search}`,
         method,
         headers: reqHeaders,
-        agent: false,
-        createConnection: () => tunnelSocket,
+        agent: tunnelAgent,
       };
     } else if (proxyUrl && !isHttps) {
       const proxyIsHttps = proxyUrl.protocol === 'https:';
