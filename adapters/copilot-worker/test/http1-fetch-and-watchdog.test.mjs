@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import zlib from 'node:zlib';
 import { EventEmitter } from 'node:events';
-import { createHttp1Fetch, http1Fetch } from '../../shared/http1Fetch.mjs';
+import { createHttp1Fetch, http1Fetch, resolveProxyUrl } from '../../shared/http1Fetch.mjs';
+import { authorizeGitHubDevice, refreshGitHubAccessToken } from '../../shared/githubDeviceFlow.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { createWorkerMemoryWatchdog } from '../src/memoryWatchdog.mjs';
 import { CopilotWorkerSupervisor } from '../src/supervisor.mjs';
@@ -187,4 +188,131 @@ test('createWorkerMemoryWatchdog: requires consecutive strikes, resets on drop, 
   assert.equal(triggered[0].pid, 424242);
   assert.deepEqual(killed, ['SIGKILL']);
   assert.ok(logs.some((line) => line.includes('exceeded memory watchdog limit')));
+});
+
+test('http1Fetch: resolves HTTP_PROXY/HTTPS_PROXY/NO_PROXY and tunnels HTTP proxy requests', async () => {
+  assert.equal(
+    resolveProxyUrl(new URL('https://api.github.com/user'), { HTTPS_PROXY: 'http://127.0.0.1:7890' })?.href,
+    'http://127.0.0.1:7890/',
+  );
+  assert.equal(
+    resolveProxyUrl(new URL('https://api.github.com/user'), { HTTPS_PROXY: 'http://127.0.0.1:7890', NO_PROXY: '.github.com' }),
+    null,
+  );
+  assert.equal(
+    resolveProxyUrl(new URL('http://example.com/a'), { HTTP_PROXY: 'http://127.0.0.1:7890', NO_PROXY: 'example.com:8080' })?.href,
+    'http://127.0.0.1:7890/',
+  );
+  assert.equal(
+    resolveProxyUrl(new URL('http://example.com:8080/a'), { HTTP_PROXY: 'http://127.0.0.1:7890', NO_PROXY: 'example.com:8080' }),
+    null,
+  );
+
+  let proxySeen = null;
+  const proxy = await startServer((req, res) => {
+    proxySeen = {
+      method: req.method,
+      url: req.url,
+      host: req.headers.host,
+      proxyAuth: req.headers['proxy-authorization'],
+    };
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ viaProxy: true }));
+  });
+  proxy.server.on('connect', (req, clientSocket) => {
+    clientSocket.write('HTTP/1.1 407 Proxy Auth Required\r\n\r\n');
+    clientSocket.destroy();
+  });
+
+  try {
+    const proxyUrl = new URL(proxy.baseUrl);
+    proxyUrl.username = 'alice';
+    proxyUrl.password = 'secret';
+    const proxiedFetch = createHttp1Fetch({
+      env: { HTTP_PROXY: proxyUrl.href, HTTPS_PROXY: proxyUrl.href },
+    });
+
+    const res = await proxiedFetch('http://example.test/ping');
+    assert.equal(res.ok, true);
+    assert.deepEqual(await res.json(), { viaProxy: true });
+    assert.equal(proxySeen.url, 'http://example.test/ping');
+    assert.equal(proxySeen.host, 'example.test');
+    assert.equal(proxySeen.proxyAuth, `Basic ${Buffer.from('alice:secret').toString('base64')}`);
+
+    // HTTPS target through proxy uses CONNECT and surfaces non-200 failure cleanly.
+    await assert.rejects(
+      () => proxiedFetch('https://api.github.com/user'),
+      /Proxy CONNECT failed with HTTP 407/,
+    );
+  } finally {
+    await proxy.close();
+  }
+});
+
+test('githubDeviceFlow: sends User-Agent on device code, token poll, /user lookup, and token refresh', async () => {
+  const seen = [];
+  const fakeFetch = async (url, init = {}) => {
+    seen.push({ url: String(url), ua: init.headers?.['User-Agent'] || init.headers?.['user-agent'] || '' });
+    if (String(url).includes('/login/device/code')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            verification_uri: 'https://github.com/login/device',
+            user_code: 'ABCD-1234',
+            device_code: 'a'.repeat(40),
+            interval: 1,
+            expires_in: 300,
+          };
+        },
+      };
+    }
+    if (String(url).includes('/login/oauth/access_token')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            token_type: 'bearer',
+            access_token: 'gho_123456789012345678901234567890',
+            refresh_token: 'ghr_123456789012345678901234567890',
+            expires_in: 28800,
+          };
+        },
+      };
+    }
+    if (String(url) === 'https://api.github.com/user') {
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { login: 'cloga' }; },
+      };
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const controller = new AbortController();
+  const auth = await authorizeGitHubDevice({
+    clientId: 'Ov23liTestClientId',
+    signal: controller.signal,
+    expiresAt: Date.now() + 60_000,
+    onCode: () => {},
+    fetchImpl: fakeFetch,
+    wait: async () => {},
+  });
+  assert.equal(auth.login, 'cloga');
+
+  const refreshed = await refreshGitHubAccessToken({
+    clientId: 'Ov23liTestClientId',
+    refreshToken: 'ghr_123456789012345678901234567890',
+    signal: controller.signal,
+    fetchImpl: fakeFetch,
+  });
+  assert.equal(refreshed.token, 'gho_123456789012345678901234567890');
+
+  assert.equal(seen.length, 4);
+  for (const call of seen) {
+    assert.equal(call.ua, 'web-agent-hub', `${call.url} must include User-Agent`);
+  }
 });
