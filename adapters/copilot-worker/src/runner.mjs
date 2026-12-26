@@ -36,6 +36,7 @@ import {
   normalizeContextTier, isReasoningEffortUnsupportedError,
   planWarmContextTierTransition, switchWarmModelWithFallbacks, openSdkSessionWithOptionFallbacks,
 } from './contextTier.mjs';
+import { runSdkSendWithEffortFallback } from './reasoningFallback.mjs';
 import { stripVTControlCharacters } from 'node:util';
 import { parseSkillFrontmatter } from '../../shared/skillMetadata.mjs';
 import { DEFAULT_TASK_COMPLETE_SETTLE_GRACE_MS, createFleetLifecycleTracker, createTaskCompleteSettleGuard, hasActiveSdkBackgroundTasks, runSdkTurnWithFleetFallback, stripFleetSlashPrefix } from './fleet.mjs';
@@ -2239,6 +2240,7 @@ export function createCopilotRunner({
     let turnRef = null;
     let effectiveSdkSid = existingSid || '';
     let usedEffortFallback = false, usedContextTierFallback = false, sessionModeDirty = false;
+    let effectiveReasoningEffort = reasoningEffort;
     let nativeContextVerified = false;
     let healthy = false;
     let reconnect = false;
@@ -2635,6 +2637,7 @@ export function createCopilotRunner({
           isResumedSession = true;
           if (!modelChanged && !effortChanged && ws.effortFallback) {
             usedEffortFallback = true;
+            effectiveReasoningEffort = ws.effectiveReasoningEffort || '';
             telemetry.recordEffortFallback();
           }
           if (!modelChanged && inheritFallback) {
@@ -3237,14 +3240,21 @@ export function createCopilotRunner({
         askLifecycle?.submitted();
         interactiveWrap?.start({ advisories: !nativeAutopilotActive });
         if (nativeAutopilotActive) activeSuperMasterAutopilot.add(session);
-        const sendPromise = Promise.resolve(runSdkTurnWithFleetFallback({
-          session, prompt: ctx.prompt, attachments: sdkAttachments, timeoutMs: leaseBudgets.maxTurnTimeoutMs || Infinity,
-          fleetMode: ctx.fleetMode === true && !isAsk && !isolatedReport && !readonly && !isNoTools,
-          signal: ctx.signal, isAborted: () => aborted, hasActivity: () => state.fullText.length > 0 || state.sawToolRound === true || Boolean(state.activeSubagents?.size), lifecycle: fleetLifecycle, onTool: ctx.onTool, logger,
-        }));
-        // Prevent unhandled rejection if guardPromise settles first and sendPromise rejects later
-        sendPromise.catch(() => {});
-        await Promise.race([sendPromise, guardPromise, taskCompleteSettle.promise]);
+        const sendOutcome = await runSdkSendWithEffortFallback({
+          runOnce: () => runSdkTurnWithFleetFallback({
+            session, prompt: ctx.prompt, attachments: sdkAttachments, timeoutMs: leaseBudgets.maxTurnTimeoutMs || Infinity,
+            fleetMode: ctx.fleetMode === true && !isAsk && !isolatedReport && !readonly && !isNoTools,
+            signal: ctx.signal, isAborted: () => aborted, hasActivity: () => state.fullText.length > 0 || state.sawToolRound === true || Boolean(state.activeSubagents?.size), lifecycle: fleetLifecycle, onTool: ctx.onTool, logger,
+          }),
+          guardPromise, settlePromise: taskCompleteSettle.promise, session, model: safeModel,
+          initialEffort: usedEffortFallback
+            ? (effectiveReasoningEffort === reasoningEffort ? '' : effectiveReasoningEffort)
+            : reasoningEffort, state, telemetry,
+          signal: ctx.signal, isAborted: () => aborted, lifecycleTimeoutMs, withBoundedTimeout,
+          isAuthError: isCopilotAuthError, logger,
+        });
+        effectiveReasoningEffort = sendOutcome.effectiveEffort;
+        if (sendOutcome.fellBack) usedEffortFallback = true;
         taskCompleteSettle.dispose();
         stopLease();
         interactiveWrap?.stop();
@@ -3277,7 +3287,7 @@ export function createCopilotRunner({
           telemetry: {
             ...telemetry.snapshot(),
             // Acceptance by the SDK describes the session configuration, not the response.
-            ...(!usedEffortFallback && reasoningEffort ? { configuredEffort: reasoningEffort } : {}),
+            ...(effectiveReasoningEffort ? { configuredEffort: effectiveReasoningEffort } : {}),
             ...(accountCtx.account ? { copilotAccount: accountCtx.account } : {}),
           },
         };
@@ -3397,7 +3407,7 @@ export function createCopilotRunner({
         await turnLease.release({
           healthy: canReuseClient, replaceHandle: handle,
           warmSession: canKeepWarmSession ? {
-            session, sessionId: effectiveSdkSid, sessionKey, model: safeModel, reasoningEffort, contextTier, turnRef,
+            session, sessionId: effectiveSdkSid, sessionKey, model: safeModel, reasoningEffort, effectiveReasoningEffort, contextTier, turnRef,
             effortFallback: usedEffortFallback, contextTierFallback: usedContextTierFallback,
             effectiveAgentMode: warmModeSnapshot?.effectiveAgentMode || '',
             agentModeFallback: Boolean(warmModeSnapshot?.agentModeFallback),

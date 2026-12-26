@@ -490,3 +490,135 @@ test('bridge: extracts valid contextTier in turn options and drops invalid value
   assert.deepEqual(extractBridgeTurnOptions({ contextTier: 'DEFAULT' }), { contextTier: 'default' });
   assert.deepEqual(extractBridgeTurnOptions({ contextTier: '10M' }), {});
 });
+
+test('runner (SDK): auto-downgrades unsupported reasoningEffort emitted via session.error during sendAndWait without failing the turn', async () => {
+  const effortSwitches = [];
+  let sendCount = 0;
+  let currentEffort = '';
+  const fakeSdk = {
+    CopilotClient: class FakeClient {
+      async start() {}
+      async stop() {}
+      async ping() {}
+      async createSession(opts) {
+        currentEffort = opts.reasoningEffort || '';
+        let listener = null;
+        return {
+          sessionId: 'sdk-send-fallback-1',
+          on(fn) { listener = fn; return () => {}; },
+          rpc: {
+            model: {
+              async setReasoningEffort({ reasoningEffort }) {
+                effortSwitches.push(reasoningEffort);
+                currentEffort = reasoningEffort;
+              },
+            },
+          },
+          async sendAndWait() {
+            sendCount += 1;
+            if (currentEffort === 'xhigh') {
+              listener?.({
+                type: 'session.error',
+                data: { message: "Execution failed: Reasoning effort 'xhigh' is not supported for model 'gemini-4-neon'." },
+              });
+              return;
+            }
+            listener?.({ type: 'assistant.message_delta', data: { deltaContent: '降级后完成' } });
+            listener?.({ type: 'assistant.message', data: { content: '降级后完成' } });
+          },
+          async disconnect() {},
+        };
+      }
+    },
+  };
+
+  const runner = createCopilotRunner({
+    sdkLoader: async () => fakeSdk,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  const sid = `sess-send-fb-${Date.now()}`;
+  const res = await runner.runTurn({
+    sessionId: sid,
+    turnId: 'turn-send-fb-1',
+    prompt: 'check',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'xhigh',
+    executionMode: 'readonly',
+    member: { memberId: 'owner-1', role: 'owner' },
+    onDelta: () => {},
+    onTool: () => {},
+  });
+
+  assert.equal(res.text, '降级后完成');
+  assert.equal(sendCount, 2);
+  assert.deepEqual(effortSwitches, ['high']);
+  assert.equal(res.telemetry.requestedEffort, 'xhigh');
+  assert.equal(res.telemetry.configuredEffort, 'high');
+  assert.equal(res.telemetry.effortFallback, true);
+
+  // Turn 2 on the same warm session with the same requested xhigh must reuse 'high' without re-trying xhigh.
+  const res2 = await runner.runTurn({
+    sessionId: sid,
+    turnId: 'turn-send-fb-2',
+    prompt: 'follow-up',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'xhigh',
+    executionMode: 'readonly',
+    member: { memberId: 'owner-1', role: 'owner' },
+    onDelta: () => {},
+    onTool: () => {},
+  });
+  assert.equal(res2.text, '降级后完成');
+  assert.equal(sendCount, 3, 'warm session reuse must not re-trigger xhigh error on turn 2');
+  assert.deepEqual(effortSwitches, ['high']);
+  assert.equal(res2.telemetry.configuredEffort, 'high');
+  assert.equal(res2.telemetry.effortFallback, true);
+});
+
+test('runner (SDK): never retries reasoningEffort downgrade after partial output or tool side effects', async () => {
+  let sendCount = 0;
+  const fakeSdk = {
+    CopilotClient: class FakeClient {
+      async start() {}
+      async stop() {}
+      async ping() {}
+      async createSession() {
+        let listener = null;
+        return {
+          sessionId: 'sdk-send-nofb-1',
+          on(fn) { listener = fn; return () => {}; },
+          rpc: { model: { async setReasoningEffort() {} } },
+          async sendAndWait() {
+            sendCount += 1;
+            listener?.({ type: 'assistant.message_delta', data: { deltaContent: 'partial output' } });
+            listener?.({
+              type: 'session.error',
+              data: { message: "Execution failed: Reasoning effort 'xhigh' is not supported for model 'gemini-4-neon'." },
+            });
+          },
+          async disconnect() {},
+        };
+      }
+    },
+  };
+
+  const runner = createCopilotRunner({
+    sdkLoader: async () => fakeSdk,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  await assert.rejects(
+    () => runner.runTurn({
+      sessionId: `sess-send-nofb-${Date.now()}`,
+      turnId: 'turn-send-nofb-1',
+      prompt: 'check',
+      model: 'gemini-4-neon',
+      reasoningEffort: 'xhigh',
+      executionMode: 'readonly',
+      member: { memberId: 'owner-1', role: 'owner' },
+      onDelta: () => {},
+      onTool: () => {},
+    }),
+    /Reasoning effort 'xhigh' is not supported/,
+  );
+  assert.equal(sendCount, 1, 'must not retry after partial text was already emitted');
+});
