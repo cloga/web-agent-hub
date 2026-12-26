@@ -8,34 +8,12 @@
   const ACTION = { login: '登录', refresh: '刷新探测', logout: '登出', 'set-subscription': '切换订阅' };
   const CANCEL_RETRY_MS = 5000;
   const localTime = (value) => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : '等待探测';
-  function node(tag, text = '', className = '') {
-    const el = document.createElement(tag);
-    el.textContent = text;
-    if (className) el.className = className;
-    return el;
-  }
-  function button(text, handler) {
-    const el = node('button', text, 'auth-button');
-    el.type = 'button';
-    el.addEventListener('click', handler);
-    return el;
-  }
-  function badge(text, positive) {
-    const el = node('span', text, 'auth-status');
-    if (positive) el.dataset.state = 'positive';
-    return el;
-  }
-  function field(form, title, { maxLength = 36, required = false, pattern = '' } = {}) {
-    const label = node('label', title), input = node('input', '', 'text-input');
-    input.maxLength = maxLength;
-    input.required = required;
-    input.autocomplete = 'off';
-    input.spellcheck = false;
-    if (pattern) input.pattern = pattern;
-    label.append(input);
-    form.append(label);
-    return input;
-  }
+  const D = window.HubDom;
+  const { node } = D;
+  const button = (text, handler) => D.button(text, handler, { className: 'auth-button' });
+  const badge = (text, positive) => D.badge(text, { positive });
+  const field = (form, title, { maxLength = 36, required = false, pattern = '' } = {}) =>
+    D.field(form, title, { className: 'text-input', maxLength, required, pattern, autocomplete: 'off', spellcheck: false });
   function deviceUri(raw) {
     try {
       const url = new URL(raw);

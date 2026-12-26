@@ -7,37 +7,26 @@
     ['publicBio', '公开背景'], ['secretGoal', '秘密目标'], ['voice', '声音']];
   const GAMES = [['undercover', '谁是卧底'], ['werewolf', '九人狼人杀'], ['sandbox_rpg', '角色扮演沙盒'], ['cabin_auction', '山顶木屋拍卖']];
 
-  function node(tag, className = '', text = '') {
-    const el = document.createElement(tag);
-    el.className = className;
-    el.textContent = text;
-    return el;
-  }
-  function button(text, run, disabled = false, type = 'button') {
-    const el = node('button', 'btn-secondary', text);
-    el.type = type;
-    el.disabled = disabled;
-    if (run) el.addEventListener('click', run);
-    return el;
-  }
+  const D = window.HubDom;
+  const node = (tag, className = '', text = '') => D.node(tag, text, className);
+  const button = (text, run, disabled = false, type = 'button') =>
+    D.button(text, run, { className: 'btn-secondary', disabled, type });
   function card(title, description = '') {
     const el = node('section', 'game-card rpg-card');
     el.appendChild(node('h3', 'game-card-title', title));
     if (description) el.appendChild(node('p', 'game-card-sub', description));
     return el;
   }
-  function field(parent, label, value, change, multiline = false) {
-    const wrap = node('label', 'rpg-field', label);
-    const input = node(multiline ? 'textarea' : 'input');
-    input.setAttribute('aria-label', label);
-    input.value = value ?? '';
-    if (multiline) input.rows = 3;
-    else input.type = 'text';
-    input.addEventListener('input', () => change(input.value));
-    wrap.appendChild(input);
-    parent.appendChild(wrap);
-    return input;
-  }
+  const field = (parent, label, value, change, multiline = false) =>
+    D.field(parent, label, {
+      tag: multiline ? 'textarea' : 'input',
+      labelClassName: 'rpg-field',
+      ariaLabel: label,
+      value,
+      rows: multiline ? 3 : undefined,
+      type: multiline ? '' : 'text',
+      onInput: change,
+    });
   function select(parent, label, options, value, change) {
     const wrap = node('label', 'rpg-field', label);
     const el = node('select');

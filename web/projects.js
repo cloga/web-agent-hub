@@ -75,18 +75,13 @@
   }
 
   function node(tag, text, className) {
-    const element = document.createElement(tag);
-    if (text) element.textContent = text;
-    if (className) element.className = className;
-    return element;
+    return window.HubDom.node(tag, text, className);
   }
 
   function button(key, action, variant) {
-    const control = node('button', label(key), 'project-button');
-    if (variant) control.classList.add(`project-button-${variant}`);
-    control.type = 'button';
-    if (action) control.addEventListener('click', action);
-    return control;
+    return window.HubDom.button(label(key), action, {
+      className: variant ? `project-button project-button-${variant}` : 'project-button',
+    });
   }
 
   function status() {

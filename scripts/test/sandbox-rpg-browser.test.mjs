@@ -42,7 +42,7 @@ test('real browser: sandbox lobby/stage, drafts, controls and private audio at 3
   const indexHtml = fs.readFileSync(path.join(root, 'web', 'index.html'), 'utf8');
   const styleAssets = [...indexHtml.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']\/(styles(?:-[a-z0-9-]+)?\.css)["'][^>]*>/gi)]
     .map((m) => m[1]);
-  const assets = ['game-audio-controls.js', 'werewolf-stage.js', 'werewolf-audio.js', 'sandbox-rpg.js'];
+  const assets = ['dom-helpers.js', 'game-audio-controls.js', 'werewolf-stage.js', 'werewolf-audio.js', 'sandbox-rpg.js'];
   const html = `<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     ${styleAssets.map((name) => `<link rel="stylesheet" href="/${name}">`).join('')}${assets.map((name) => `<script src="/${name}" defer></script>`).join('')}
     </head><body><main id="mount" class="game-shell"></main></body></html>`;

@@ -108,23 +108,11 @@
     if (text.includes('profile_busy')) return PROFILE_BUSY_FALLBACK;
     return error;
   };
-  function node(tag, text = '', className = '') {
-    const element = document.createElement(tag);
-    element.textContent = text;
-    if (className) element.className = className;
-    return element;
-  }
-  function button(text, handler, primary = false) {
-    const element = node('button', text, primary ? 'btn-primary' : 'btn-ghost auth-button');
-    element.type = 'button';
-    element.addEventListener('click', handler);
-    return element;
-  }
-  function badge(text, positive) {
-    const el = node('span', text, 'auth-status');
-    if (positive) el.dataset.state = 'positive';
-    return el;
-  }
+  const D = window.HubDom;
+  const { node } = D;
+  const button = (text, handler, primary = false) =>
+    D.button(text, handler, { className: primary ? 'btn-primary' : 'btn-ghost auth-button' });
+  const badge = (text, positive) => D.badge(text, { positive });
   function sharedToken(observed) {
     const profiles = observed.map(({ item }) => item);
     const login = profiles[0]?.login?.toLowerCase();

@@ -18,20 +18,10 @@
   const drafts = new Map();
   const expandedLogs = new Map();
 
-  function node(tag, className = '', text = '') {
-    const el = document.createElement(tag);
-    if (className) el.className = className;
-    if (text) el.textContent = text;
-    return el;
-  }
-
-  function button(text, run, disabled = false, className = 'btn-secondary') {
-    const el = node('button', className, text);
-    el.type = 'button';
-    el.disabled = disabled;
-    el.addEventListener('click', run);
-    return el;
-  }
+  const D = window.HubDom;
+  const node = (tag, className = '', text = '') => D.node(tag, text, className);
+  const button = (text, run, disabled = false, className = 'btn-secondary') =>
+    D.button(text, run, { className, disabled });
 
   function segment(options, value, change, label, disabled = false) {
     const el = node('div', 'game-seg game-seg-wrap');
