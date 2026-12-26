@@ -3,46 +3,25 @@
 const { app } = require('@azure/functions');
 const crypto = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
-const { authenticateMemberRequest, authenticateHostRequestAsync, canMemberAccessAgentNode, findMemberById } = require('../lib/auth');
+const { authenticateHostRequestAsync, canMemberAccessAgentNode, findMemberById } = require('../lib/auth');
+const { response, validId, online, owner, bodyOf, hostForOwner } = require('../lib/authRouteHelpers');
 const { getStore } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, hostGroup, sessionGroup } = require('../lib/protocol');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { opaqueMachineGroupId } = require('../lib/hostCapacity');
 const {
-  isObject, display, isValidProfileId, isValidOauthClientId, normalizeRepo, sanitizeGithubAuth, sanitizeGithubConfig,
+  display, isValidProfileId, isValidOauthClientId, normalizeRepo, sanitizeGithubAuth, sanitizeGithubConfig,
   MAX_GITHUB_BINDINGS, personalGithubBindings,
   PROFILE_STATUSES, OPERATION_STATUSES, OPERATION_TTL_MS, TERMINAL, safeOperationStatus, safeLogin,
   deviceClientId, canDeviceLogin, selectGithubRepresentative, githubMachineProfiles, githubOauthSlotSummary,
 } = require('../lib/githubAuth');
 
-const response = (status, jsonBody, headers = {}) => ({ status, headers: { 'Cache-Control': 'no-store', ...headers }, jsonBody });
-const validId = (id) => typeof id === 'string' && /^[a-zA-Z0-9._-]{1,64}$/.test(id) && !['.', '..'].includes(id);
 const expired = (r) => {
   const deadline = Date.parse(r.expiresAt);
   return !Number.isFinite(deadline) || deadline <= Date.now();
 };
 const finished = (r) => expired(r) || TERMINAL.has(r.state.status);
-const online = (hb) => Boolean(hb && Date.now() - Date.parse(hb.lastSeenAt) <= 90000);
 
-function owner(request) {
-  const member = authenticateMemberRequest(request);
-  if (!member) return { error: response(401, { error: 'Unauthorized' }) };
-  if (member.role !== 'owner') return { error: response(403, { error: 'Forbidden' }) };
-  return { member };
-}
-async function bodyOf(request) {
-  try {
-    const body = await request.json();
-    return isObject(body) && Buffer.byteLength(JSON.stringify(body)) <= 30000 ? body : null;
-  } catch { return null; }
-}
-async function hostForOwner(store, member, hostId) {
-  if (!validId(hostId)) return null;
-  const [node, hosts] = await Promise.all([store.getAgentNode(hostId), store.listHosts()]);
-  const hb = hosts.find((h) => h.hostId === hostId);
-  return (node || hb) && !(node && (node.enabled === false || node.disabled === true))
-    && canMemberAccessAgentNode(member, hostId, node) ? { node, hb } : null;
-}
 async function sessionForOwner(store, member, sessionId, hostId) {
   if (!validId(sessionId)) return null;
   const session = await store.getSession(sessionId);

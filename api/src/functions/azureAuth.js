@@ -2,28 +2,15 @@
 
 const { app } = require('@azure/functions');
 const crypto = require('node:crypto');
-const { authenticateMemberRequest, authenticateHostRequestAsync, canMemberAccessAgentNode, findMemberById } = require('../lib/auth');
+const { authenticateHostRequestAsync, canMemberAccessAgentNode, findMemberById } = require('../lib/auth');
+const { response, validId, online, owner, bodyOf, hostForOwner } = require('../lib/authRouteHelpers');
 const { getStore } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, hostGroup } = require('../lib/protocol');
 const { sendToGroup } = require('../lib/webPubSub');
 const { authorizeStoredAzureEnvelope } = require('../lib/azureRouting');
-const { isObject, display, sanitizeAzureAuth, sanitizeAzureConfig,
+const { display, sanitizeAzureAuth, sanitizeAzureConfig,
   isValidProfileId, uuid, OPERATION_STATUSES, TERMINAL, safeOperationStatus } = require('../lib/azureAuth');
 
-const response = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
-function owner(request) {
-  const member = authenticateMemberRequest(request);
-  if (!member) return { error: response(401, { error: 'Unauthorized' }) };
-  if (member.role !== 'owner') return { error: response(403, { error: 'Forbidden' }) };
-  return { member };
-}
-async function hostForOwner(store, member, hostId) {
-  if (typeof hostId !== 'string' || !/^[a-zA-Z0-9._-]{1,64}$/.test(hostId)) return null;
-  const node = await store.getAgentNode(hostId);
-  const hb = (await store.listHosts()).find((host) => host.hostId === hostId);
-  return (node || hb) && !(node && (node.enabled === false || node.disabled === true))
-    && canMemberAccessAgentNode(member, hostId, node) ? { node, hb } : null;
-}
 async function handleGetAzureConfig(request) {
   const caller = owner(request);
   if (caller.error) return caller.error;
@@ -41,7 +28,7 @@ async function handleGetAzureConfig(request) {
     const hb = hbMap.get(hostId);
     hosts.push({
       hostId, displayName: display((node && node.displayName) || (hb && hb.displayName) || hostId, 80),
-      online: Boolean(hb && Date.now() - Date.parse(hb.lastSeenAt) <= 90000),
+      online: online(hb),
       azureAuth: sanitizeAzureAuth(hb && hb.azureAuth),
     });
   }
@@ -50,10 +37,10 @@ async function handleGetAzureConfig(request) {
 async function handlePutAzureBindings(request) {
   const caller = owner(request);
   if (caller.error) return caller.error;
+  const body = await bodyOf(request);
+  if (!body) return response(400, { error: 'invalid_azure_config' });
   let config;
   try {
-    const body = await request.json();
-    if (!isObject(body) || Buffer.byteLength(JSON.stringify(body)) > 30000) throw new Error();
     config = sanitizeAzureConfig(body);
   } catch { return response(400, { error: 'invalid_azure_config' }); }
   const saved = await getStore().saveAzureConfig(caller.member.memberId, config);
@@ -68,7 +55,7 @@ async function handleAzureTaskContext(request) {
   catch { return response(400, { error: 'invalid_request' }); }
   const sessionId = query.get('sessionId');
   const turnId = query.get('turnId');
-  if (![sessionId, turnId].every((id) => typeof id === 'string' && /^[a-zA-Z0-9._-]{1,64}$/.test(id))) {
+  if (![sessionId, turnId].every(validId)) {
     return response(400, { error: 'invalid_request' });
   }
   const pending = await store.getPendingTurn(hostAuth.hostId, turnId);
@@ -89,12 +76,6 @@ async function handleAzureTaskContext(request) {
   return response(200, { azureContext: envelope.payload.azureContext || null, envelope });
 }
 
-async function bodyOf(request) {
-  try {
-    const body = await request.json();
-    return isObject(body) && Buffer.byteLength(JSON.stringify(body)) <= 30000 ? body : null;
-  } catch { return null; }
-}
 const expired = (record) => Date.parse(record.expiresAt) <= Date.now();
 const finished = (record) => expired(record) || TERMINAL.has(record.state.status);
 async function dispatch(record, type, payload) {
@@ -110,7 +91,7 @@ async function startOperation(request, login) {
   const store = getStore(), hostId = request.params?.hostId;
   const host = await hostForOwner(store, caller.member, hostId);
   if (!host) return response(404, { error: 'host_unavailable' });
-  if (!host.hb || !(Date.now() - Date.parse(host.hb.lastSeenAt) <= 90000)) return response(409, { error: 'host_offline' });
+  if (!online(host.hb)) return response(409, { error: 'host_offline' });
   const body = await bodyOf(request);
   if (!body || !isValidProfileId(body.profileId)) return response(400, { error: 'invalid_profile' });
   const action = login ? 'login' : body.action;
