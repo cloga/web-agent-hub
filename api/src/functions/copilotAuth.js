@@ -2,7 +2,8 @@
 
 const { app } = require('@azure/functions');
 const crypto = require('node:crypto');
-const { authenticateMemberRequest, authenticateHostRequestAsync, canMemberAccessAgentNode } = require('../lib/auth');
+const { authenticateHostRequestAsync } = require('../lib/auth');
+const { response, validId, online, owner, bodyOf, hostForOwner } = require('../lib/authRouteHelpers');
 const { getRoomHostIds } = require('../lib/groupChat');
 const { getStore } = require('../lib/store');
 const { EVENT_TYPES, buildEnvelope, hostGroup } = require('../lib/protocol');
@@ -14,13 +15,7 @@ const {
   safeCopilotOperationState,
 } = require('../lib/copilotAuthOperations');
 
-const response = (status, jsonBody, headers = {}) => ({
-  status,
-  headers: { 'Cache-Control': 'no-store', ...headers },
-  jsonBody,
-});
-const isObject = (value) => Boolean(value && typeof value === 'object' && !Array.isArray(value));
-const validId = (id) => typeof id === 'string' && /^[a-zA-Z0-9._-]{1,64}$/.test(id) && !['.', '..'].includes(id);
+const MAX_BODY_BYTES = 16000;
 const expired = (record) => {
   const deadline = Date.parse(record?.expiresAt);
   if (!Number.isFinite(deadline) || deadline <= Date.now()) return true;
@@ -31,33 +26,6 @@ const expired = (record) => {
   return false;
 };
 const finished = (record) => expired(record) || TERMINAL.has(record?.state?.status);
-const online = (hb) => Boolean(hb && Date.now() - Date.parse(hb.lastSeenAt) <= 90000);
-
-function owner(request) {
-  const member = authenticateMemberRequest(request);
-  if (!member) return { error: response(401, { error: 'Unauthorized' }) };
-  if (member.role !== 'owner') return { error: response(403, { error: 'Forbidden' }) };
-  return { member };
-}
-
-async function bodyOf(request) {
-  try {
-    const body = await request.json();
-    return isObject(body) && Buffer.byteLength(JSON.stringify(body)) <= 16000 ? body : null;
-  } catch {
-    return null;
-  }
-}
-
-async function hostForOwner(store, member, hostId) {
-  if (!validId(hostId)) return null;
-  const [node, hosts] = await Promise.all([store.getAgentNode(hostId), store.listHosts()]);
-  const hb = hosts.find((h) => h.hostId === hostId);
-  return (node || hb) && !(node && (node.enabled === false || node.disabled === true))
-    && canMemberAccessAgentNode(member, hostId, node)
-    ? { node, hb }
-    : null;
-}
 
 async function sessionMatchesHost(store, member, sessionId, hostId) {
   if (!validId(sessionId)) return false;
@@ -119,7 +87,7 @@ async function handleCopilotLogin(request) {
   if (host.hb?.controlPlane?.copilotAuthDeviceLogin !== true) {
     return response(409, { error: 'adapter_upgrade_required' });
   }
-  const body = (await bodyOf(request)) || {};
+  const body = (await bodyOf(request, MAX_BODY_BYTES)) || {};
   const sessionId = body.sessionId === undefined ? '' : String(body.sessionId || '').trim();
   if (sessionId && !await sessionMatchesHost(store, caller.member, sessionId, hostId)) {
     return response(404, { error: 'session_not_found' });
@@ -253,7 +221,7 @@ async function handleUpdateCopilotOperation(request) {
   if (!validId(hostId) || hostId !== auth.hostId) {
     return response(404, { error: 'host_unavailable' });
   }
-  const body = await bodyOf(request);
+  const body = await bodyOf(request, MAX_BODY_BYTES);
   if (!body || !OPERATION_STATUSES.includes(body.status) || body.status === 'pending') {
     return response(400, { error: 'invalid_operation_update' });
   }
