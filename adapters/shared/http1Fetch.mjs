@@ -275,6 +275,7 @@ export function createHttp1Fetch({
       try {
         tunnelSocket = tls.connect({
           socket: rawSocket,
+          host: targetHost,
           ...(!net.isIP(targetHost) ? { servername: targetHost } : {}),
           ...(httpsAgent?.options?.ca ? { ca: httpsAgent.options.ca } : {}),
           ...(httpsAgent?.options?.rejectUnauthorized !== undefined
