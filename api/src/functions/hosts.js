@@ -534,7 +534,7 @@ function buildAgentPrompt({ origin, agentId, hostToken, displayName, adapterType
   if (adapterType === 'copilot-cli') {
     return [
       reading,
-      '按文档完成本机 adapters/copilot-worker 的环境预检、COPILOT_HUB_* 环境变量写入、直连冒烟验证、使用 supervisor.mjs 后台启动常驻，并注册 WebAgentHub-CopilotWorker 登录自启计划任务。',
+      '使用 Node 24 LTS。按文档选择启动方式：Windows 使用计划任务；Linux/Ubuntu 使用 install-linux-systemd.sh、systemd --user 和私有 EnvironmentFile。验证心跳与连接。',
       '以下是管理中心生成的节点配置：',
       `- COPILOT_HUB_URL: ${origin}`,
       `- COPILOT_HUB_HOST_ID: ${agentId}`,
@@ -546,7 +546,7 @@ function buildAgentPrompt({ origin, agentId, hostToken, displayName, adapterType
   const prefix = adapterType === 'dsh' ? 'DSH_HUB' : 'WEB_AGENT_HUB';
   return [
     reading,
-    '按文档完成本机 DSH 插件 dsh-web-agent-hub 的安装、环境变量写入与心跳/WebPubSub 冒烟验证。',
+    '使用 Node 24 LTS。按文档安装 dsh-web-agent-hub：Windows 使用 DSH Desktop；Linux/Ubuntu 使用 headless DSH web profile、systemd --user 和私有 EnvironmentFile。验证心跳与连接。',
     '以下是管理中心生成的节点配置：',
     `- ${prefix}_URL: ${origin}`,
     `- ${prefix}_HOST_ID: ${agentId}`,

@@ -5,6 +5,7 @@ const POLL_MS = 5 * 60_000;
 const POST_TURN_MS = 60_000;
 const FETCH_TIMEOUT_MS = 25_000;
 const SHUTDOWN_TIMEOUT_MS = 5_000;
+const UNCLASSIFIED_SDK_ERROR = 'unclassified SDK error';
 
 function sdkFailureReason(error) {
   // SDK messages can include credentials or raw response bodies. Log only known diagnostic fragments.
@@ -14,7 +15,7 @@ function sdkFailureReason(error) {
   const code = error?.code;
   const knownCode = (Number.isInteger(code) && code >= -32768 && code <= -32000)
     || (typeof code === 'string' && /^(?:EACCES|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ENETUNREACH|ENOTFOUND|ENOENT|EPIPE|ETIMEDOUT)$/.test(code));
-  return [reason, status && `HTTP ${status}`, knownCode && `code ${code}`].filter(Boolean).join(', ') || 'unclassified SDK error';
+  return [reason, status && `HTTP ${status}`, knownCode && `code ${code}`].filter(Boolean).join(', ') || UNCLASSIFIED_SDK_ERROR;
 }
 
 function snapshotFromSdk(raw) {
@@ -73,8 +74,9 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
   let controller;
   let retryAfterAuth = false;
   let lastAttemptAt = -Infinity;
+  const opaqueStartupFailures = new Set();
 
-  async function fetchAccountSnapshot(account, signal, warnUnavailable) {
+  async function fetchAccountSnapshot(account, startupKey, signal, warnUnavailable) {
     let client;
     let phase = 'create client';
     try {
@@ -83,6 +85,7 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
         phase = 'start';
         await client.start();
         signal.throwIfAborted();
+        opaqueStartupFailures.delete(startupKey);
         phase = 'account.getQuota';
         const rpcAccount = client.rpc?.account;
         if (typeof rpcAccount?.getQuota !== 'function') {
@@ -100,8 +103,17 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
         return snapshot;
       }, signal);
     } catch (error) {
-      if (!signal.aborted) warnUnavailable(phase, sdkFailureReason(error));
-      else if (signal.reason === 'timeout') warnUnavailable(phase, `timed out after ${FETCH_TIMEOUT_MS}ms`);
+      if (!signal.aborted) {
+        const reason = sdkFailureReason(error);
+        if (phase === 'start' && reason === UNCLASSIFIED_SDK_ERROR) {
+          if (!opaqueStartupFailures.has(startupKey)) {
+            opaqueStartupFailures.add(startupKey);
+            warnUnavailable(phase, 'optional SDK probe could not start; this does not indicate sign-out');
+          }
+        } else {
+          warnUnavailable(phase, reason);
+        }
+      } else if (signal.reason === 'timeout') warnUnavailable(phase, `timed out after ${FETCH_TIMEOUT_MS}ms`);
       return null;
     } finally {
       // This disposable client owns no turn sessions. Close its connection even if the RPC never replied.
@@ -130,6 +142,9 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
       ? [...deduped.filter((a) => a.toLowerCase() === activeAcct.toLowerCase()),
         ...deduped.filter((a) => a.toLowerCase() !== activeAcct.toLowerCase())]
       : deduped;
+    const startupKey = (account) => (account || activeAcct).toLowerCase();
+    const currentKeys = new Set(['', ...accounts].map(startupKey));
+    for (const key of opaqueStartupFailures) if (!currentKeys.has(key)) opaqueStartupFailures.delete(key);
     const timeoutMs = FETCH_TIMEOUT_MS * Math.max(1, accounts.length);
     const timeout = setTimeout(() => controller.abort('timeout'), timeoutMs);
     timeout.unref?.();
@@ -141,7 +156,7 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
         for (const acct of accounts) {
           if (signal.aborted) break;
           const isPrimary = !primary && (!activeAcct || acct.toLowerCase() === activeAcct.toLowerCase());
-          const snap = await fetchAccountSnapshot(acct, signal, isPrimary
+          const snap = await fetchAccountSnapshot(acct, startupKey(acct), signal, isPrimary
             ? warnUnavailable
             : (phase, reason) => logger.warn(`[copilot-worker] Copilot quota for @${acct} unavailable (${phase}): ${reason}.`));
           if (snap) {
@@ -151,7 +166,7 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
         }
       }
       if (!primary && !signal.aborted) {
-        primary = await fetchAccountSnapshot('', signal, warnUnavailable);
+        primary = await fetchAccountSnapshot('', startupKey(''), signal, warnUnavailable);
         if (primary && activeAcct && !Object.keys(byAccount).some((k) => k.toLowerCase() === activeAcct.toLowerCase())) {
           byAccount[activeAcct] = primary;
         }

@@ -414,6 +414,7 @@ test('agent node management: create, heartbeat auth, member ACL, token rotation,
     assert.ok(createRes.jsonBody.setupCommand.includes('example-dsh'));
     assert.ok(createRes.jsonBody.agentPrompt.includes('docs/agent-onboarding.md'));
     assert.ok(createRes.jsonBody.agentPrompt.includes('example-dsh'));
+    assert.match(createRes.jsonBody.agentPrompt, /Node 24 LTS.*DSH Desktop.*headless DSH web profile.*systemd --user.*EnvironmentFile/);
     assert.ok(createRes.jsonBody.setupCommand.includes('DSH_HUB_HOST_ID'));
     assert.ok(createRes.jsonBody.setupCommand.includes('DSH_HUB_HOST_TOKEN'));
 
@@ -505,6 +506,14 @@ test('agent node management: create, heartbeat auth, member ACL, token rotation,
       makeReq({ headers: { authorization: `Bearer ${token2}`, 'x-hub-host-id': 'example-dsh' }, body: {} }),
     );
     assert.equal(afterDelHb.status, 401);
+
+    const copilot = await handleAdminCreateAgent(makeReq({
+      headers: ownerHeaders,
+      body: { agentId: 'example-copilot', displayName: 'Copilot fixture', adapterType: 'copilot-cli' },
+    }));
+    assert.equal(copilot.status, 201);
+    assert.match(copilot.jsonBody.agentPrompt, /Node 24 LTS.*Windows.*install-linux-systemd\.sh.*systemd --user.*EnvironmentFile/);
+    assert.match(copilot.jsonBody.agentPrompt, /COPILOT_HUB_HOST_ID: example-copilot/);
 
     // Shared family sessions on allowed hosts: kid and wife share home-pc sessions (read, share, delete)
     const wifeSess = await handleCreateSession(

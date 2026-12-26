@@ -252,6 +252,50 @@ test('missing quota RPC, invalid response, and startup auth errors are diagnosed
   await collector.stop();
 });
 
+test('opaque quota startup failures are bounded across fallback and polling without hiding auth errors or recovery', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
+  const warnings = [];
+  let launches = 0;
+  let failure = new Error('Runtime startup failed with fixture-sensitive detail');
+  const collector = createCopilotQuotaCollector({
+    listAccounts: () => ['example'],
+    getActiveAccount: () => 'example',
+    logger: { warn: (line) => warnings.push(line) },
+    createClient: () => ({
+      async start() { launches++; if (failure) throw failure; },
+      async forceStop() {},
+      rpc: { account: { getQuota: async () => rpcResult(80) } },
+    }),
+  });
+  t.after(() => collector.stop());
+  collector.start();
+  await setImmediate();
+  t.mock.timers.tick(300_000);
+  await setImmediate();
+  assert.equal(launches, 4, 'fallback and polling still run');
+  assert.equal(collector.getSnapshot(), null);
+  assert.deepEqual(warnings, [
+    '[copilot-worker] Copilot account quota unavailable (start): optional SDK probe could not start; this does not indicate sign-out.',
+  ]);
+
+  failure = new Error('401 Unauthorized');
+  t.mock.timers.tick(300_000);
+  await setImmediate();
+  assert.ok(warnings.slice(1).some((warning) => /Unauthorized, HTTP 401/.test(warning)));
+  failure = null;
+  collector.invalidateAuth();
+  await setImmediate();
+  assert.equal(remaining(collector), 80);
+
+  const before = warnings.length;
+  failure = new Error('Opaque startup failure again');
+  t.mock.timers.tick(300_000);
+  await setImmediate();
+  assert.equal(remaining(collector), 80);
+  assert.equal(warnings.length, before + 1, 'a new failure after recovery is diagnosable');
+  assert.match(warnings.at(-1), /optional SDK probe could not start/);
+});
+
 test('a stalled quota cleanup cannot block worker shutdown or start another quota client', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
   let created = 0;

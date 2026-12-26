@@ -3,6 +3,11 @@
 > **面向 AI Coding Agent 的可执行安装与注册说明书。**
 > 在新机器上，只需把本文件（或仓库链接 `<owner>/<repo>/docs/agent-onboarding.md`）连同你在 `<hub-url>` 管理中心生成的 **节点连接信息** 一起发给该机器上的 Agent，Agent 即可按步骤自动完成安装、注册与上线验证。
 
+Use the latest patched **Node.js 24 LTS** for onboarding. `@deepseek-ai/dsh@0.3.0-rc.4` declares `engines: ^24.22.3 || >=26.13.1`; Node 22 triggers `EBADENGINE`. Check both `node --version` and the executable used by the service.
+
+- **Windows:** DSH Desktop (sections 1–7) or the Copilot Worker supervisor and Task Scheduler (section 8).
+- **Linux / Ubuntu Server:** [systemd user services](#linux--ubuntu-server-onboarding), with optional headless DSH. Do not run the Windows PowerShell setup commands on Linux.
+
 ---
 
 ## 0. 输入参数（由管理员在 `<hub-url>` 管理中心生成）
@@ -23,7 +28,7 @@
 
 > **安全红线（执行 Agent 必须遵守）**
 > 1. 永远不要把 `DSH_HUB_HOST_TOKEN` / `WEB_AGENT_HUB_HOST_TOKEN` 提交到任何仓库、日志或对话回显中。
-> 2. 必须使用 DSH Desktop **内置 `dsh.cmd`** 安装插件，不要用 GUI 按钮，也不要用全局 npm shim。
+> 2. On Windows, install using the `dsh.cmd` bundled with DSH Desktop, not a GUI button or a global shim. On headless Linux, use the installed `dsh` CLI and the `web` profile.
 > 3. 重启 DSH Desktop 前必须先确认没有正在执行的活跃对话 turn；如有运行中的任务，**不要强行终止**，等待空闲或请用户确认后重启。
 
 ### Super Master 只读能力诊断
@@ -34,7 +39,51 @@
 
 ---
 
-## 1. 环境预检（定位内置 `dsh.cmd`）
+## Linux / Ubuntu Server onboarding
+
+1. Use the same non-root OS account for setup, Copilot/DSH login, and the services. Install Git, the latest Node 24 LTS, and the [Copilot CLI](https://docs.github.com/en/copilot/get-started/cli-quickstart) if using Copilot. Check `copilot --version` and sign in interactively with `copilot login --device-code`. If that machine has no keychain and the CLI offers to save credentials in plaintext, only opt in if you accept the storage tradeoff; restrict access to `~/.copilot` and its `config.json`. Do not read credentials into a shell script, copy them into the Hub env file, or print them.
+2. Create one Admin Center node per adapter, with distinct IDs/tokens. Create the required files locally before installation, then fill them using an editor rather than shell history. Use `KEY=value` lines understood by systemd `EnvironmentFile`, with quotes around values containing spaces. Do not use `export`, `~`, or `$HOME` in values; use absolute paths.
+
+   ```bash
+   umask 077
+   install -d -m 700 "$HOME/.web-agent-hub"
+   # Create only the file(s) for the selected adapters; touch preserves existing content.
+   touch "$HOME/.web-agent-hub/copilot-worker.env" "$HOME/.web-agent-hub/dsh.env"
+   chmod 600 "$HOME/.web-agent-hub/"*.env
+   ```
+
+   | File | Required keys | Optional workspace root |
+   | --- | --- | --- |
+   | `~/.web-agent-hub/copilot-worker.env` | `COPILOT_HUB_URL`, `COPILOT_HUB_HOST_ID`, `COPILOT_HUB_HOST_TOKEN`, `COPILOT_HUB_DISPLAY_NAME` | `COPILOT_HUB_WORKSPACES_ROOT` |
+   | `~/.web-agent-hub/dsh.env` | `DSH_HUB_URL`, `DSH_HUB_HOST_ID`, `DSH_HUB_HOST_TOKEN`, `DSH_HUB_DISPLAY_NAME` | `DSH_HUB_WORKSPACES_ROOT` |
+
+3. For **headless DSH** only, install `@deepseek-ai/dsh@0.3.0-rc.4` or a compatible newer DSH CLI, and configure its model provider for this OS account. Get the DSH shell `.tgz` from `<hub-url>/releases/dsh-plugin/manifest.json` (`shellTarballPath`) into a persistent local directory. Match its `sha256sum` to `shellTarballSha256` before installing into the `web` profile:
+
+   ```bash
+   dsh plugin --profile web add /absolute/path/to/dsh-web-agent-hub-VERSION.tgz
+   dsh plugin --profile web list
+   ```
+
+   The headless service runs `dsh --profile web --no-open --host 127.0.0.1 --port 0`. The local Web UI only binds to loopback on an ephemeral port; the plugin connects out to the Hub. Do not open inbound ports for it.
+4. From a checkout or a trusted copy of the installer, run:
+
+   ```bash
+   bash adapters/copilot-worker/scripts/install-linux-systemd.sh --hub-url 'https://hub.example' --start-now
+   # Add --with-dsh to register both, or use --dsh-only --start-now for just DSH.
+   ```
+
+   The Copilot installer downloads `manifest.json` and `bundle.bin` from the Hub and verifies size and SHA-256 before atomically installing the supervisor bootstrap. Subsequent releases are handled by the supervisor, not by rerunning the installer. The installer writes user units, not system units; `--dry-run` only renders them. Omit `--start-now` to register without starting immediately. If linger is off, run `sudo loginctl enable-linger "$USER"` once and confirm `loginctl show-user "$USER" -p Linger` shows `Linger=yes`. This keeps services running after logout and starts enabled units at boot.
+5. Check `systemctl --user is-active web-agent-hub-copilot-worker.service` (and/or `web-agent-hub-dsh.service`). Use `journalctl --user -u <unit> -n 50 --no-pager` locally without sharing raw logs. In Admin Center, verify a fresh heartbeat for each node and send a small test message. If only the optional quota probe is unavailable, check actual Copilot sign-in and a real turn separately; the quota message alone does not indicate sign-out. To rotate a token, edit the private env file and restart its service only after all turns are idle.
+
+### Headless old-laptop / Ubuntu Server checklist
+
+- **Lid:** For a ventilated, always-on laptop, add a drop-in under `/etc/systemd/logind.conf.d/` with `[Login]` and `HandleLidSwitch=ignore`. On AC or a dock, check any configured `HandleLidSwitchExternalPower=` or `HandleLidSwitchDocked=` overrides. Use logind as the lid-policy owner: don't also enable the BIOS `Block Sleep` override unless firmware specifically requires it. Reboot at an approved maintenance window and test lid close and SSH reachability.
+- **Intel Wi-Fi:** If the host uses `iwlwifi` and drops connections at idle, set `options iwlwifi power_save=0` in a drop-in under `/etc/modprobe.d/`; reboot at a maintenance window and confirm `/sys/module/iwlwifi/parameters/power_save` shows `N`. Check wireless power saving separately if the network manager overrides it.
+- **Root storage:** The Ubuntu Server installer may leave free extents in the root LVM volume group. Back up first; use `findmnt /`, `sudo lvs` and `sudo vgs` to confirm the actual root LV and available space. If the root LV should use all remaining space in that VG, run `sudo lvextend --resizefs -l +100%FREE /dev/<vg>/<root-lv>` with the verified LV path. Check `df -h /` afterward. Skip this if root is not on LVM or the free space is reserved.
+
+---
+
+## 1. 环境预检（Windows：定位内置 `dsh.cmd`）
 
 ### Windows (PowerShell)
 
@@ -56,20 +105,26 @@ Write-Host "Using dsh.cmd: $dshCmd"
 
 ---
 
-## 2. 获取 `dsh-web-agent-hub` 插件包（优先 GitHub Release，免构建打包）
+## 2. Download the DSH shell from the Hub (Windows)
 
-每次 `adapters/dsh-plugin/**` 合并到 `main` 后，GitHub Actions（`Release DSH Plugin`）会自动构建、校验并把 `.tgz` 上传到 **GitHub Releases**。**无需克隆或本地打包**，直接下载最新 Release 产物到持久化目录即可：
+Download the DSH shell from the Hub on first install or when the deployed manifest raises `minShellVersion`. Normal same-shell updates use the Hub's release bundle automatically.
 
 ```powershell
 $artifactDir = "$env:USERPROFILE\.dsh\profiles\desktop\.desktop-plugin-artifacts"
 New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
 
-# 优先从最新 GitHub Release 下载已构建校验好的 .tgz（离线/无 pnpm 机器也能一键装）
-gh release download --repo '<owner>/<repo>' --pattern "dsh-web-agent-hub-*.tgz" --dir $artifactDir --clobber
-
-$tgz = Get-ChildItem $artifactDir -Filter "dsh-web-agent-hub-*.tgz" |
-  Sort-Object LastWriteTime -Descending |
-  Select-Object -First 1 -ExpandProperty FullName
+$hubUrl = 'https://hub.example'
+$release = Invoke-RestMethod "$hubUrl/releases/dsh-plugin/manifest.json"
+if ($release.shellTarballPath -notmatch '^/releases/dsh-plugin/dsh-web-agent-hub-[\w.+-]+\.tgz$') {
+  throw 'The Hub release does not contain a DSH shell tarball.'
+}
+$tgz = Join-Path $artifactDir (Split-Path -Leaf $release.shellTarballPath)
+Invoke-WebRequest "$hubUrl$($release.shellTarballPath)" -OutFile "$tgz.pending"
+if ((Get-FileHash "$tgz.pending").Hash -ine $release.shellTarballSha256) {
+  Remove-Item "$tgz.pending"
+  throw 'DSH shell SHA-256 mismatch.'
+}
+Move-Item -Force "$tgz.pending" $tgz
 
 # 核验包内必须包含 lib/index.js 与全部 lib/*.mjs
 tar -tzf $tgz
@@ -188,37 +243,37 @@ Write-Host "Negotiate OK: mode=$($neg.mode), group=$($neg.hostGroup)"
 
 ---
 
-## 8. 接入 GitHub Copilot CLI / SDK 节点（`adapters/copilot-worker/`，Agent 可全自动执行）
+## 8. GitHub Copilot CLI / SDK onboarding (Windows)
 
 > **安全边界与防冲突原则**
 > 1. 仅建议在**纯个人家用机**启用，并在 `<hub-url>` 管理中心将该节点权限设为 **仅管理员（`owner`）**；请勿把含 `workiq` 或公司账号的工作机桥接到个人云端。
 > 2. **使用专用 `COPILOT_HUB_*` 环境变量**（兼容回退 `WEB_AGENT_HUB_*`）：这样当同一台电脑同时装有 DSH Desktop 插件（使用 `WEB_AGENT_HUB_*`）时，两个节点完全隔离、不会互抢 `HOST_ID`。
 > 3. **严禁**打印、日志记录或提交 `COPILOT_HUB_HOST_TOKEN`。
 
-### 8.1 环境预检（Node >= 22 + Copilot CLI 定位 + 独立登录态核验）
+### 8.1 Prerequisites: Node 24 LTS and independent Copilot CLI login
 
 > **注意**：GitHub Copilot Desktop App 仅在 App 会话内临时注入 `GH_TOKEN`，**不会**持久化给外部独立进程。因此计划任务后台运行的 `copilot.exe` 必须满足：
-> 1. 使用 **Node >= v22**（多版本机器可能默认 `PATH` 指向旧版 `node.exe`）；
+> 1. Use the latest **Node.js 24 LTS**; on machines with multiple installs, make sure the task uses that executable.
 > 2. 已找到 `copilot.exe`（若不在 `PATH` 中，可自动定位 Copilot SDK 内置二进制并写入 `COPILOT_CLI_BIN`）；
 > 3. 已完成**独立 Copilot CLI 登录**（`~/.copilot/config.json` 中 `logged_in_users` 非空，或用户级环境变量存在 `COPILOT_GITHUB_TOKEN`/`GH_TOKEN`）。
 
 ```powershell
-# 1. 查找 Node >= v22（优先遍历 PATH 全部 node.exe 与 pnpm 内置 node）
+# 1. Find Node 24 LTS (check PATH and the Node executable bundled with pnpm).
 $nodeCandidates = @(
   (where.exe node 2>$null),
   "$env:LOCALAPPDATA\pnpm\bin\node.EXE"
 ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
 
-$node22 = $null
+$node24 = $null
 foreach ($cand in $nodeCandidates) {
   $ver = (& $cand -v 2>$null).Trim()
-  if ($ver -match '^v(\d+)\.' -and [int]$Matches[1] -ge 22) {
-    $node22 = $cand
-    Write-Host "Using Node $ver : $node22"
+  if ($ver -match '^v24\.') {
+    $node24 = $cand
+    Write-Host "Using Node $ver : $node24"
     break
   }
 }
-if (-not $node22) { throw "未找到 Node >= v22，请先安装 Node.js 22+。" }
+if (-not $node24) { throw 'Install the latest Node.js 24 LTS first.' }
 
 # 2. 查找 Copilot CLI（PATH 优先，否则回退到 Copilot App / SDK 内置最新 copilot.exe）
 $copilotCmd = Get-Command copilot -ErrorAction SilentlyContinue
@@ -266,7 +321,7 @@ Write-Host "Copilot CLI auth check OK."
 Set-Location "$env:USERPROFILE\web-agent-hub"
 git pull --ff-only
 
-# 运行 Copilot worker 单元测试（7/7 必须全绿）
+# Run the Copilot Worker unit tests.
 node --test adapters/copilot-worker/test/*.test.mjs
 
 # 可选（推荐，联网机执行）：安装官方 @github/copilot-sdk；离线机可跳过，运行时自动降级到零依赖 `copilot --acp`
@@ -345,54 +400,21 @@ Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
 
 # 后台独立启动（推荐：含自动更新与空闲重启）
 $script = Join-Path $env:USERPROFILE 'web-agent-hub\adapters\copilot-worker\src\supervisor.mjs'
-Start-Process -FilePath 'node' -ArgumentList $script -WindowStyle Hidden
+Start-Process -FilePath $node24 -ArgumentList "`"$script`"" -WindowStyle Hidden
 ```
 
-如需开机登录后自动拉起（一次性注册 Windows 计划任务，无需管理员提权，关闭默认 72 小时超时限制并防止重复多开；**务必使用 8.1 节检出的 Node >= v22 路径 `$node22`**）：
+To start at Windows sign-in, run the installer from the checkout with `$node24` from step 8.1. Confirm the host is idle before using `-StartNow` on an existing worker.
 
 ```powershell
-# 若新开终端未保留 $node22，重新自动选取 >= v22 的 node.exe
-$nodeExe = if ($node22 -and (Test-Path $node22)) { $node22 } else {
-  @((where.exe node 2>$null), "$env:LOCALAPPDATA\pnpm\bin\node.EXE") |
-    Where-Object { $_ -and (Test-Path $_) -and ((& $_ -v 2>$null) -match '^v(\d+)\.' -and [int]$Matches[1] -ge 22) } |
-    Select-Object -First 1
-}
-if (-not $nodeExe) { throw "未找到 Node >= v22，无法注册计划任务。" }
-$workDir = Join-Path $env:USERPROFILE 'web-agent-hub'
-$script  = Join-Path $workDir 'adapters\copilot-worker\src\supervisor.mjs'
-$userId  = "$env:USERDOMAIN\$env:USERNAME"
-
-$action    = New-ScheduledTaskAction -Execute $nodeExe -Argument "`"$script`"" -WorkingDirectory $workDir
-$trigger   = New-ScheduledTaskTrigger -AtLogOn -User $userId
-$settings  = New-ScheduledTaskSettingsSet `
-  -AllowStartIfOnBatteries `
-  -DontStopIfGoingOnBatteries `
-  -StartWhenAvailable `
-  -MultipleInstances IgnoreNew `
-  -ExecutionTimeLimit ([TimeSpan]::Zero) `
-  -RestartCount 3 `
-  -RestartInterval (New-TimeSpan -Minutes 1)
-$principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
-
-Register-ScheduledTask `
-  -TaskName 'WebAgentHub-CopilotWorker' `
-  -Action $action `
-  -Trigger $trigger `
-  -Settings $settings `
-  -Principal $principal `
-  -Description 'Web Agent Hub Copilot CLI auto-update supervisor' `
-  -Force
-
-# 核验任务已就绪（State=Ready, ExecutionTimeLimit=PT0S）
-Get-ScheduledTask -TaskName 'WebAgentHub-CopilotWorker' |
-  Select-Object TaskName, State, @{N='Limit';E={$_.Settings.ExecutionTimeLimit}}
+.\adapters\copilot-worker\scripts\install-windows-autostart.ps1 -NodePath $node24 -StartNow
+Get-ScheduledTask -TaskName 'WebAgentHub-CopilotWorker'
 ```
 
 启动后打开 `<hub-url>` 刷新，确认该节点显示 **绿点「在线」** 即可直接对话。
 
 ---
 
-## 9. 宿主机防休眠与合盖不睡眠配置（推荐，DSH 与 Copilot 通用）
+## 9. 宿主机防休眠与合盖不睡眠配置（Windows）
 
 为保证手机随时远程连回家里电脑，建议采用 **「插件级防休眠 + Windows 接通电源（AC）不睡眠」** 双重保障：
 
@@ -425,8 +447,8 @@ powercfg /query SCHEME_CURRENT SUB_BUTTONS LIDACTION | Select-String -Pattern "A
 ### 模板 A：安装并注册 DSH Desktop 插件节点
 
 ```text
-请阅读 <onboarding-doc-url>（或本地克隆 <owner>/<repo>），
-按文档第 1–6 节与第 9 节完成本机 DSH 插件 dsh-web-agent-hub 的安装、环境变量写入、心跳/WebPubSub 冒烟验证，以及宿主机接通电源（AC）防休眠与合盖不睡配置（保留电池睡眠）。
+Read <onboarding-doc-url> (or clone <owner>/<repo>) and use Node 24 LTS.
+Follow the Windows DSH Desktop steps or the Linux headless DSH web profile and systemd user service steps. Verify a heartbeat and a test turn.
 以下是管理中心生成的节点配置：
 - DSH_HUB_URL: <hub-url>
 - DSH_HUB_HOST_ID: <填节点ID>
@@ -438,8 +460,8 @@ powercfg /query SCHEME_CURRENT SUB_BUTTONS LIDACTION | Select-String -Pattern "A
 ### 模板 B：安装并启动 GitHub Copilot CLI / SDK 节点
 
 ```text
-请阅读 <onboarding-doc-url> 第 8 节与第 9 节（或本地克隆 <owner>/<repo>），
-按文档完成本机 adapters/copilot-worker 的环境预检、COPILOT_HUB_* 环境变量写入、直连冒烟验证、使用 supervisor.mjs 后台启动常驻、注册 WebAgentHub-CopilotWorker 登录自启计划任务，并配置宿主机接通电源（AC）防休眠与合盖不睡（保留电池睡眠）。
+Read <onboarding-doc-url> (or clone <owner>/<repo>) and use Node 24 LTS.
+Use the Windows Task Scheduler or the Linux installer with systemd --user and a private EnvironmentFile. Verify a heartbeat and a test turn.
 以下是管理中心生成的节点配置：
 - COPILOT_HUB_URL: <hub-url>
 - COPILOT_HUB_HOST_ID: <填节点ID>
