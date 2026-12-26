@@ -16,6 +16,7 @@ const {
 } = require('../lib/workOrderAppendLifecycle');
 const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
 const { extractWorkOrderDeliveryEvidence, matchesExecutionReceipt, dispatchDeliveryContract } = require('../lib/workOrderDeliveryEvidence');
+const { buildResultArtifactRef, readWorkOrderResultArtifactPage } = require('../lib/workOrderResultArtifact');
 const { matchesSerialSource, serialSource } = require('../lib/workOrderSerialVerification');
 const { isHostExecutionHealthy, isHostOnline } = require('../lib/hostCapacity');
 const { copilotAuthStatus } = require('../lib/hostCopilotAuth');
@@ -788,6 +789,13 @@ async function settleWorkOrderExecutionReceipt({ store, session, sessionId, host
         ? (message.deliveryEvidenceResolved === true ? message.deliveryEvidence ?? null
           : extractWorkOrderDeliveryEvidence(receipt, latest, { sessionId, turnId: node.turnId }))
         : null;
+      const resultArtifact = executionFailed ? null : buildResultArtifactRef({
+        sessionId,
+        messageId: message.messageId,
+        createdAt: message.createdAt || nowIso,
+        content: resultText,
+        previewLength: 2400,
+      });
       const nextNode = {
         ...node,
         status: legacyPromotion
@@ -801,6 +809,8 @@ async function settleWorkOrderExecutionReceipt({ store, session, sessionId, host
         completedAt: nowIso,
         effectiveModel: receipt.effectiveModel ? String(receipt.effectiveModel).slice(0, 80) : (node.effectiveModel || ''),
         resultPreview: executionFailed ? '' : resultText.trim().slice(0, 2400),
+        ...(message.messageId ? { receiptMessageId: message.messageId } : {}),
+        ...(resultArtifact ? { resultArtifact } : {}),
         error: resolvedNodeError,
         ...(orphanRecovery && receipt.failurePhase === 'orphan' && resolvedNodeError.startsWith(`${ORPHAN_RUNNING_REASON}:`)
           ? { failureReason: ORPHAN_RUNNING_REASON } : {}),
@@ -3910,6 +3920,43 @@ async function handleGetWorkOrder(request) {
   };
 }
 
+async function handleGetWorkOrderResult(request) {
+  const sessionId = sanitizeId(request.params && request.params.sessionId);
+  const workOrderId = sanitizeId(request.params && request.params.workOrderId);
+  if (!sessionId || !workOrderId) {
+    return { status: 400, jsonBody: { error: 'Missing sessionId or workOrderId' } };
+  }
+  const store = getStore();
+  const session = await store.getSession(sessionId);
+  if (!session) return { status: 404, jsonBody: { error: 'Session not found' } };
+  if (!isWorkOrderOwnerSession(session)) {
+    return { status: 400, jsonBody: { error: '仅群聊讨论室或 Super Master 会话支持查询工单。' } };
+  }
+  const { nodeMap } = await loadNodeAndHostMaps(store);
+  const actor = await authenticateWorkOrderActor(request, store, session, {
+    requireSourceMessage: false, allowProjectHistory: true, nodeMap, verifierAction: 'read',
+  });
+  if (!actor.ok) return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };
+  const existing = typeof store.getWorkOrder === 'function' ? await store.getWorkOrder(sessionId, workOrderId) : null;
+  if (!existing || existing.roomId !== sessionId || (actor.project && !(actor.actorType === 'member'
+    ? projectLedgerContainsOrder(actor.project, session, existing) : projectOwnsOrder(actor.project, existing, session)))) {
+    return { status: 404, jsonBody: { error: '派单记录不存在或不属于本群。', code: 'NOT_FOUND' } };
+  }
+  const query = request.query?.get ? request.query : new URL(request.url || 'http://localhost/').searchParams;
+  const page = await readWorkOrderResultArtifactPage(store, existing, {
+    hostId: sanitizeId(query.get('hostId') || ''),
+    appendId: sanitizeId(query.get('appendId') || ''),
+    offset: query.get('offset'),
+    limit: query.get('limit'),
+  });
+  if (!page.ok) return { status: page.status || 404, jsonBody: { error: page.error, code: page.code } };
+  return {
+    status: 200,
+    headers: { 'Cache-Control': 'no-store' },
+    jsonBody: { workOrderId, roomId: sessionId, ...page },
+  };
+}
+
 async function handleAppendWorkOrder(request) {
   return appendWorkOrder(request);
 }
@@ -5477,6 +5524,7 @@ app.http('sessionWorkOrdersList', { methods: ['GET'], authLevel: 'anonymous', ro
 app.http('sessionWorkOrdersCreate', { methods: ['POST'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders', handler: handleCreateWorkOrder });
 app.http('sessionWorkOrdersRetry', { methods: ['POST'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders/{workOrderId}/retry', handler: handleRetryWorkOrder });
 app.http('sessionWorkOrdersGet', { methods: ['GET'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders/{workOrderId}', handler: handleGetWorkOrder });
+app.http('sessionWorkOrdersResultGet', { methods: ['GET'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders/{workOrderId}/result', handler: handleGetWorkOrderResult });
 app.http('sessionWorkOrdersAppend', { methods: ['POST'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders/{workOrderId}/append', handler: handleAppendWorkOrder });
 app.http('sessionWorkOrdersStop', { methods: ['POST'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders/{workOrderId}/stop', handler: handleStopWorkOrder });
 app.http('sessionWorkOrdersDependencies', { methods: ['PATCH'], authLevel: 'anonymous', route: 'sessions/{sessionId}/work-orders/{workOrderId}/dependencies', handler: handleUpdateWorkOrderDependencies });
@@ -5492,6 +5540,7 @@ module.exports = {
   handleListRoomAgents,
   handleListWorkOrders,
   handleGetWorkOrder,
+  handleGetWorkOrderResult,
   handleCreateWorkOrder,
   handleWorkOrderFallbackLegacy,
   dispatchAutomaticWorkOrder,
