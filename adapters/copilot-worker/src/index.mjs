@@ -431,7 +431,7 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
         ...supervisor,
       };
     },
-    getWorkspaceTree: () => collectCopilotWorkspaceTree({ sessionStateRoot, appDbPath, repoFilter, managedReposRoot }),
+    getWorkspaceTree: () => collectCopilotWorkspaceTree({ sessionStateRoot, appDbPath, sessionMapPath, repoFilter, managedReposRoot }),
     getMcpServers: async () => {
       if (runner && typeof runner.listMcpServers === 'function') {
         const res = await runner.listMcpServers({ workspaceDir: workspacesBaseRoot, passiveOnly: true }).catch(() => null);
