@@ -485,4 +485,62 @@ test('multi-node work orders combine all nodes outputs and reject unbound artifa
   assert.equal(page.ok, true);
   assert.equal(page.source, 'preview_fallback');
   assert.equal(page.content, 'safe preview');
+
+  // Empty bound execSessionIds must fail closed (never read arbitrary session)
+  const unboundOrder = {
+    workOrderId: 'wo_unbound',
+    roomId: 's_sm',
+    nodes: {},
+    resultPreview: 'unbound fallback',
+    resultArtifact: {
+      kind: 'session_message',
+      sessionId: 's_unrelated_secret',
+      messageId: 'm_secret',
+      chars: 25,
+      truncated: true,
+    },
+  };
+  const unboundPage = await readWorkOrderResultArtifactPage(store, unboundOrder, { offset: 0, limit: 100 });
+  assert.equal(unboundPage.ok, true);
+  assert.equal(unboundPage.source, 'preview_fallback');
+  assert.equal(unboundPage.content, 'unbound fallback');
+
+  // Failed modern append (with execSessionId set) must NOT fall back to prior completed turn's node artifact
+  const failedReworkOrder = {
+    workOrderId: 'wo_rework_fail',
+    roomId: 's_sm',
+    targetHostIds: ['h1'],
+    nodes: {
+      h1: {
+        hostId: 'h1',
+        status: 'completed',
+        execSessionId: 's_node_1',
+        resultPreview: 'turn 1 completed preview',
+        resultArtifact: buildResultArtifactRef({
+          sessionId: 's_node_1',
+          messageId: 'm_n1',
+          content: `${'Node 1 log.\n'.repeat(100)}NODE_1_TAIL_OK`,
+        }),
+      },
+    },
+    appends: [{
+      appendId: 'ap_rework_1',
+      hostId: 'h1',
+      status: 'failed',
+      execSessionId: 's_node_1',
+      resultPreview: '',
+      error: 'Rework build failed explicitly',
+    }],
+  };
+  assert.equal(selectLatestResultArtifact(failedReworkOrder), null);
+  const failedReworkResolved = await resolveWorkOrderDeliveryText(store, failedReworkOrder, {
+    maxChars: 12000,
+    fallbackText: 'Rework build failed explicitly',
+  });
+  assert.equal(failedReworkResolved.loadedFromArtifact, false);
+  assert.equal(failedReworkResolved.text, 'Rework build failed explicitly');
+  const failedReworkPage = await readWorkOrderResultArtifactPage(store, failedReworkOrder, { offset: 0, limit: 200 });
+  assert.equal(failedReworkPage.ok, true);
+  assert.equal(failedReworkPage.source, 'preview_fallback');
+  assert.equal(failedReworkPage.content, 'Rework build failed explicitly');
 });

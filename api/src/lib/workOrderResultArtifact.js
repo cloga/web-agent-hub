@@ -135,8 +135,7 @@ function selectLatestResultArtifact(workOrder, { hostId = '', appendId = '' } = 
 
   const latestAppend = latestDeliveryAppendOf(appends);
   if (latestAppend) {
-    const ref = artifactFromAppend(latestAppend, nodes);
-    if (ref) return ref;
+    return artifactFromAppend(latestAppend, nodes);
   }
 
   const targetIds = Array.isArray(workOrder.targetHostIds) && workOrder.targetHostIds.length
@@ -177,7 +176,7 @@ function formatBoundedDeliveryText(fullText, maxChars = DEFAULT_DELIVERY_MAX_CHA
 async function loadArtifactMessageContent(store, workOrder, artifact) {
   if (!store || typeof store.getMessage !== 'function' || !artifact) return null;
   const allowedSessions = boundExecutionSessionIds(workOrder);
-  if (allowedSessions.size > 0 && !allowedSessions.has(artifact.sessionId)) return null;
+  if (!allowedSessions.has(artifact.sessionId)) return null;
   try {
     let message = await store.getMessage(
       artifact.sessionId,
