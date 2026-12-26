@@ -380,3 +380,109 @@ test('readWorkOrderResultArtifactPage falls back to resultPreview when artifact 
   assert.equal(res.content, 'fallback preview content');
   assert.equal(selectLatestResultArtifact(order).messageId, 'm_missing');
 });
+
+test('failed nodes and appends do not resurrect receiptMessageId content or retain stale artifacts', async () => {
+  const store = new MemoryStore();
+  await store.createSession({ sessionId: 's_fail_exec', hostId: 'h1', memberId: 'owner', title: 'Exec' });
+  await store.appendMessage('s_fail_exec', {
+    messageId: 'm_partial',
+    createdAt: '2026-12-27T03:00:00.000Z',
+    role: 'assistant',
+    content: 'PARTIAL_UNTRUSTED_OUTPUT_SHOULD_NOT_LOAD',
+  });
+  const failedOrder = {
+    workOrderId: 'wo_failed',
+    roomId: 's_sm',
+    targetHostIds: ['h1'],
+    nodes: {
+      h1: {
+        hostId: 'h1',
+        status: 'failed',
+        execSessionId: 's_fail_exec',
+        receiptMessageId: 'm_partial',
+        resultPreview: '',
+        error: 'Execution timed out cleanly',
+      },
+    },
+    appends: [{
+      appendId: 'ap_fail',
+      hostId: 'h1',
+      status: 'failed',
+      execSessionId: 's_fail_exec',
+      receiptMessageId: 'm_partial',
+      resultPreview: '',
+      error: 'Append failed explicitly',
+    }],
+  };
+  assert.equal(selectLatestResultArtifact(failedOrder), null);
+  const resolved = await resolveWorkOrderDeliveryText(store, failedOrder, {
+    maxChars: 12000,
+    fallbackText: 'Append failed explicitly',
+  });
+  assert.equal(resolved.loadedFromArtifact, false);
+  assert.equal(resolved.text, 'Append failed explicitly');
+  assert.equal(compactWorkOrderForStatus(failedOrder).latestResultArtifact, undefined);
+});
+
+test('multi-node work orders combine all nodes outputs and reject unbound artifact sessionId', async () => {
+  const store = new MemoryStore();
+  await store.createSession({ sessionId: 's_node_1', hostId: 'h1', memberId: 'owner', title: 'N1' });
+  await store.createSession({ sessionId: 's_node_2', hostId: 'h2', memberId: 'owner', title: 'N2' });
+  await store.createSession({ sessionId: 's_unrelated_secret', hostId: 'h3', memberId: 'owner', title: 'Secret' });
+  await store.appendMessage('s_node_1', {
+    messageId: 'm_n1', createdAt: '2026-12-27T04:00:00.000Z', role: 'assistant',
+    content: `${'Node 1 log.\n'.repeat(100)}NODE_1_TAIL_OK`,
+  });
+  await store.appendMessage('s_node_2', {
+    messageId: 'm_n2', createdAt: '2026-12-27T04:00:01.000Z', role: 'assistant',
+    content: `${'Node 2 log.\n'.repeat(100)}NODE_2_TAIL_COMMIT_fedcba9876543210`,
+  });
+  await store.appendMessage('s_unrelated_secret', {
+    messageId: 'm_secret', createdAt: '2026-12-27T04:00:02.000Z', role: 'assistant',
+    content: 'SECRET_CROSS_SESSION_DATA',
+  });
+
+  const multiOrder = {
+    workOrderId: 'wo_multi',
+    roomId: 's_sm',
+    targetHostIds: ['h1', 'h2'],
+    nodes: {
+      h1: {
+        hostId: 'h1', status: 'completed', execSessionId: 's_node_1', resultPreview: 'n1 preview',
+        resultArtifact: buildResultArtifactRef({ sessionId: 's_node_1', messageId: 'm_n1', content: `${'Node 1 log.\n'.repeat(100)}NODE_1_TAIL_OK` }),
+      },
+      h2: {
+        hostId: 'h2', status: 'completed', execSessionId: 's_node_2', resultPreview: 'n2 preview',
+        resultArtifact: buildResultArtifactRef({ sessionId: 's_node_2', messageId: 'm_n2', content: `${'Node 2 log.\n'.repeat(100)}NODE_2_TAIL_COMMIT_fedcba9876543210` }),
+      },
+    },
+  };
+
+  const resolved = await resolveWorkOrderDeliveryText(store, multiOrder, { maxChars: 12000 });
+  assert.equal(resolved.loadedFromArtifact, true);
+  assert.ok(resolved.text.includes('NODE_1_TAIL_OK'));
+  assert.ok(resolved.text.includes('NODE_2_TAIL_COMMIT_fedcba9876543210'));
+
+  // Forged/corrupted artifact pointing outside bound execSessionIds must never be read
+  const tamperedOrder = {
+    workOrderId: 'wo_tampered',
+    roomId: 's_sm',
+    targetHostIds: ['h1'],
+    nodes: {
+      h1: {
+        hostId: 'h1', status: 'completed', execSessionId: 's_node_1', resultPreview: 'safe preview',
+        resultArtifact: {
+          kind: 'session_message',
+          sessionId: 's_unrelated_secret',
+          messageId: 'm_secret',
+          chars: 25,
+          truncated: true,
+        },
+      },
+    },
+  };
+  const page = await readWorkOrderResultArtifactPage(store, tamperedOrder, { offset: 0, limit: 100 });
+  assert.equal(page.ok, true);
+  assert.equal(page.source, 'preview_fallback');
+  assert.equal(page.content, 'safe preview');
+});

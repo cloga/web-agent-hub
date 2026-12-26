@@ -288,7 +288,7 @@ function settleAppend(order, targetAppend, message, hostId, sessionId, rawReceip
       completedAt: legacyRunner ? node.completedAt : outcome.completedAt,
       effectiveModel: message.effectiveModel || node.effectiveModel || '',
       latestAppendPreview: outcome.resultPreview,
-      ...(outcome.resultArtifact ? { latestAppendArtifact: outcome.resultArtifact } : {}),
+      latestAppendArtifact: outcome.resultArtifact || null,
       error: legacyRunner ? '' : outcome.error,
     };
   }

@@ -55,8 +55,24 @@ function normalizeResultArtifactRef(raw) {
   };
 }
 
+const FAILED_RECEIPT_STATUSES = new Set(['failed', 'timed_out', 'cancelled', 'stopped']);
+
+function boundExecutionSessionIds(workOrder) {
+  const ids = new Set();
+  if (!workOrder || typeof workOrder !== 'object') return ids;
+  for (const node of Object.values(workOrder.nodes || {})) {
+    const sid = sanitizeId(node?.execSessionId);
+    if (sid) ids.add(sid);
+  }
+  for (const append of Array.isArray(workOrder.appends) ? workOrder.appends : []) {
+    const sid = sanitizeId(append?.execSessionId);
+    if (sid) ids.add(sid);
+  }
+  return ids;
+}
+
 function artifactFromAppend(append, nodes) {
-  if (!append || typeof append !== 'object') return null;
+  if (!append || typeof append !== 'object' || FAILED_RECEIPT_STATUSES.has(append.status)) return null;
   const explicit = normalizeResultArtifactRef(append.resultArtifact);
   if (explicit) return explicit;
   const hostId = append.hostId || '';
@@ -73,7 +89,7 @@ function artifactFromAppend(append, nodes) {
 }
 
 function artifactFromNode(node, { preferLatestAppend = true } = {}) {
-  if (!node || typeof node !== 'object') return null;
+  if (!node || typeof node !== 'object' || FAILED_RECEIPT_STATUSES.has(node.status)) return null;
   if (preferLatestAppend) {
     const appendRef = normalizeResultArtifactRef(node.latestAppendArtifact);
     if (appendRef) return appendRef;
@@ -158,8 +174,10 @@ function formatBoundedDeliveryText(fullText, maxChars = DEFAULT_DELIVERY_MAX_CHA
   };
 }
 
-async function loadArtifactMessageContent(store, artifact) {
+async function loadArtifactMessageContent(store, workOrder, artifact) {
   if (!store || typeof store.getMessage !== 'function' || !artifact) return null;
+  const allowedSessions = boundExecutionSessionIds(workOrder);
+  if (allowedSessions.size > 0 && !allowedSessions.has(artifact.sessionId)) return null;
   try {
     let message = await store.getMessage(
       artifact.sessionId,
@@ -181,8 +199,57 @@ async function resolveWorkOrderDeliveryText(store, workOrder, {
   maxChars = DEFAULT_DELIVERY_MAX_CHARS,
   fallbackText = '',
 } = {}) {
+  const nodes = workOrder?.nodes && typeof workOrder.nodes === 'object' ? workOrder.nodes : {};
+  const appends = Array.isArray(workOrder?.appends) ? workOrder.appends.filter(Boolean) : [];
+  const latestAppend = latestDeliveryAppendOf(appends);
+  const targetIds = Array.isArray(workOrder?.targetHostIds) && workOrder.targetHostIds.length
+    ? workOrder.targetHostIds
+    : Object.keys(nodes);
+
+  // Multi-node work order without a single overriding delivery append: preserve all nodes' outputs.
+  if (!latestAppend && targetIds.length > 1) {
+    const parts = [];
+    let anyLoaded = false;
+    let anyTruncated = false;
+    let primaryArtifact = null;
+    const perNodeBudget = Math.max(400, Math.floor(maxChars / targetIds.length));
+    for (const id of targetIds) {
+      const node = nodes[id];
+      if (!node) continue;
+      const ref = artifactFromNode(node, { preferLatestAppend: true });
+      const loaded = ref ? await loadArtifactMessageContent(store, workOrder, ref) : null;
+      if (loaded) {
+        anyLoaded = true;
+        const formatted = formatBoundedDeliveryText(loaded.content, perNodeBudget, ref);
+        if (formatted.truncated) anyTruncated = true;
+        parts.push(formatted.text);
+        if (!primaryArtifact) {
+          primaryArtifact = {
+            ...ref,
+            chars: loaded.content.length,
+            bytes: Buffer.byteLength(loaded.content, 'utf8'),
+            sha256: ref.sha256 || sha256Short(loaded.content),
+            loadedFromArtifact: true,
+            summaryTruncated: formatted.truncated,
+          };
+        }
+      } else {
+        const preview = String(node.latestAppendPreview || node.resultPreview || node.error || '').trim();
+        if (preview) parts.push(preview.slice(0, perNodeBudget));
+      }
+    }
+    const combined = parts.join('\n');
+    const finalFormatted = formatBoundedDeliveryText(combined || fallbackText, maxChars, primaryArtifact);
+    return {
+      text: finalFormatted.text,
+      loadedFromArtifact: anyLoaded,
+      summaryTruncated: Boolean(anyTruncated || finalFormatted.truncated),
+      artifact: primaryArtifact,
+    };
+  }
+
   const artifact = selectLatestResultArtifact(workOrder);
-  const loaded = artifact ? await loadArtifactMessageContent(store, artifact) : null;
+  const loaded = artifact ? await loadArtifactMessageContent(store, workOrder, artifact) : null;
   if (loaded) {
     const formatted = formatBoundedDeliveryText(loaded.content, maxChars, artifact);
     return {
@@ -227,11 +294,13 @@ function selectFallbackPreview(workOrder, { hostId = '', appendId = '' } = {}) {
   const targetIds = Array.isArray(workOrder?.targetHostIds) && workOrder.targetHostIds.length
     ? workOrder.targetHostIds
     : Object.keys(nodes);
+  const nodeTexts = [];
   for (const id of targetIds) {
     const node = nodes[id];
     const candidate = String(node?.latestAppendPreview || node?.resultPreview || node?.error || '').trim();
-    if (candidate) return candidate;
+    if (candidate) nodeTexts.push(candidate);
   }
+  if (nodeTexts.length > 0) return nodeTexts.join('\n');
   return String(workOrder?.resultPreview || workOrder?.summary || '').trim();
 }
 
@@ -246,7 +315,7 @@ async function readWorkOrderResultArtifactPage(store, workOrder, {
   const safeLimit = Math.min(parsedLimit, MAX_PAGE_LIMIT);
 
   const artifact = selectLatestResultArtifact(workOrder, { hostId, appendId });
-  const loaded = artifact ? await loadArtifactMessageContent(store, artifact) : null;
+  const loaded = artifact ? await loadArtifactMessageContent(store, workOrder, artifact) : null;
   if (loaded) {
     const full = loaded.content;
     const slice = full.slice(safeOffset, safeOffset + safeLimit);

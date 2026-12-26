@@ -809,8 +809,8 @@ async function settleWorkOrderExecutionReceipt({ store, session, sessionId, host
         completedAt: nowIso,
         effectiveModel: receipt.effectiveModel ? String(receipt.effectiveModel).slice(0, 80) : (node.effectiveModel || ''),
         resultPreview: executionFailed ? '' : resultText.trim().slice(0, 2400),
-        ...(message.messageId ? { receiptMessageId: message.messageId } : {}),
-        ...(resultArtifact ? { resultArtifact } : {}),
+        receiptMessageId: executionFailed ? '' : (message.messageId || ''),
+        resultArtifact: resultArtifact || null,
         error: resolvedNodeError,
         ...(orphanRecovery && receipt.failurePhase === 'orphan' && resolvedNodeError.startsWith(`${ORPHAN_RUNNING_REASON}:`)
           ? { failureReason: ORPHAN_RUNNING_REASON } : {}),
