@@ -373,6 +373,9 @@ async function handleAppendMessage(request, {
   const steeredTurnIds = Array.isArray(body.steeredTurnIds)
     ? body.steeredTurnIds.map((id) => sanitizeId(id)).filter(Boolean).slice(0, 10)
     : [];
+  if (body.steeredOut === true && body.turnId && !isWorkOrderExecution) {
+    return require('../lib/steeredTurnSettlement').settleSteeredOutTurn(store, { sessionId, hostId: hostAuth.hostId, turnId: body.turnId, steeredTurnIds, settleSessionQueue: require('./sessionQueue').settleSessionQueue });
+  }
   const rawDurationMs = Number(body.durationMs);
   const durationMs = body.durationMs != null && Number.isFinite(rawDurationMs) && rawDurationMs >= 0 && rawDurationMs <= 86400000
     ? Math.round(rawDurationMs)

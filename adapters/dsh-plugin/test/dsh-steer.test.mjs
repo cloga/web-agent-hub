@@ -73,10 +73,51 @@ test('DSH runner.steer delivers next-step UserMessage into active agent.steer wi
   assert.equal(await runner.steer('hub-steer-1', { prompt: 'after done' }), false);
 });
 
-test('WebAgentHubBridge fallback steer marks turn.error with steeredOut=true and skips failure persistence', async () => {
+test('DSH runner.steer declines once turn/end fires even before whenIdle resolves', async () => {
+  const listeners = new Map();
+  const emit = (name, ...args) => { for (const fn of listeners.get(name) || []) fn(...args); };
+  const steeredMessages = [];
+  let releaseIdle;
+  const idlePromise = new Promise((resolve) => { releaseIdle = resolve; });
+  const session = { id: 'dsh-steer-race-1' };
+  const agent = {
+    session,
+    model: { current: () => ({ provider: 'github-copilot', model: 'gemini-4-neon' }) },
+    followup() {},
+    steer(msg) { steeredMessages.push(msg); },
+    whenIdle() { return idlePromise; },
+  };
+  const ctx = {
+    on(name, fn) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name).add(fn);
+      return () => listeners.get(name)?.delete(fn);
+    },
+    agents: { get: () => agent, open: async () => agent },
+  };
+  const runner = createCordisRunner(ctx);
+  const turnPromise = runner.runTurn({
+    sessionId: 'hub-steer-race',
+    turnId: 't-race-1',
+    externalSessionId: session.id,
+    prompt: 'first',
+    onDelta: () => {},
+    onTool: () => {},
+    signal: new AbortController().signal,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+  // Still awaiting whenIdle(), but turn/end already fired -> steer MUST decline!
+  assert.equal(await runner.steer('hub-steer-race', { prompt: 'late steer' }), false);
+  assert.equal(steeredMessages.length, 0);
+  releaseIdle();
+  await turnPromise;
+});
+
+test('WebAgentHubBridge fallback steer marks turn.error with steeredOut=true, settles superseded turn, and skips failure card', async () => {
   const events = [];
   const reportedFailures = [];
-  let releaseFirst;
+  const persisted = [];
   let callIndex = 0;
 
   const runner = {
@@ -84,8 +125,7 @@ test('WebAgentHubBridge fallback steer marks turn.error with steeredOut=true and
     async runTurn({ turnId, signal }) {
       callIndex += 1;
       if (callIndex === 1) {
-        await new Promise((resolve, reject) => {
-          releaseFirst = resolve;
+        await new Promise((_resolve, reject) => {
           signal.addEventListener('abort', () => reject(new Error('DSH turn cancelled.')), { once: true });
         });
       }
@@ -107,7 +147,7 @@ test('WebAgentHubBridge fallback steer marks turn.error with steeredOut=true and
     return true;
   };
   bridge._reportTurnFailure = async (...args) => { reportedFailures.push(args); };
-  bridge._persistMessageWithRetry = async () => ({ ok: true });
+  bridge._persistMessageWithRetry = async (sid, body) => { persisted.push({ sid, body }); return { ok: true }; };
 
   const first = bridge.handleEnvelope({
     v: '1.0',
@@ -135,7 +175,9 @@ test('WebAgentHubBridge fallback steer marks turn.error with steeredOut=true and
   const errEv = events.find((e) => e.type === 'turn.error' && e.turnId === 't-first');
   assert.ok(errEv, 'fallback steer should emit turn.error to clear old stream');
   assert.equal(errEv.payload.steeredOut, true);
-  assert.equal(reportedFailures.length, 0, 'fallback steer must not persist a fake failed system message');
+  assert.equal(reportedFailures.length, 0, 'fallback steer must not call _reportTurnFailure');
+  const supersededSettlement = persisted.find((p) => p.body.turnId === 't-first' && p.body.steeredOut === true && p.body.status === 'superseded');
+  assert.ok(supersededSettlement, 'fallback steer must settle the superseded turn on Hub to avoid orphan queue recovery');
   const steerDone = events.find((e) => e.type === 'turn.done' && e.turnId === 't-steer');
   assert.ok(steerDone, 'steered turn should complete cleanly');
 });

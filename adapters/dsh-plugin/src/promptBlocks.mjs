@@ -31,14 +31,14 @@ export async function buildDshAttachmentBlocks(ctx, attachments) {
 export async function deliverDshSteer(ctx, activeByQueueKey, queueKey, input, createUserPromptMessage) {
   if (!queueKey || input?.requireSuperMasterAutopilot) return false;
   const active = activeByQueueKey.get(queueKey);
-  if (!active || active.signal?.aborted || active.isSuperMasterAsk || typeof active.agent?.steer !== 'function') {
+  if (!active || active.signal?.aborted || active.isEnded?.() || active.isSuperMasterAsk || typeof active.agent?.steer !== 'function') {
     return false;
   }
   const text = String(input?.prompt || '').trim();
   const attachments = Array.isArray(input?.attachments) ? input.attachments : [];
   if (!text && attachments.length === 0) return false;
   const extraBlocks = await buildDshAttachmentBlocks(ctx, attachments);
-  if (activeByQueueKey.get(queueKey) !== active || active.signal?.aborted) return false;
+  if (activeByQueueKey.get(queueKey) !== active || active.signal?.aborted || active.isEnded?.()) return false;
   const message = createUserPromptMessage(text || '请查看并处理以上上传的文件。', extraBlocks);
   active.agent.steer(message);
   return true;

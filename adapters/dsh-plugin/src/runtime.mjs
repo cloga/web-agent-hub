@@ -1178,6 +1178,7 @@ export function createCordisRunner(ctx) {
           } else if (event.type === 'turn/end' && event.data?.reason) {
             const reason = event.data.reason;
             nativeEnded = true;
+            if (activeByQueueKey.get(sessionId)?.signal === signal) activeByQueueKey.delete(sessionId);
             if (askLifecycle) askEndKind = reason.kind;
             if (['aborted', 'blocked', 'error'].includes(reason.kind)) {
               turnError = new Error(`DSH turn ${reason.kind}: ${(reason.error && reason.error.message) || (reason.reason && reason.reason.kind) || reason.kind}`);
@@ -1252,7 +1253,7 @@ export function createCordisRunner(ctx) {
           } else {
             throw new Error('DSH Agent does not expose followup() or send().');
           }
-          activeByQueueKey.set(sessionId, { agent, signal, isSuperMasterAsk });
+          activeByQueueKey.set(sessionId, { agent, signal, isSuperMasterAsk, isEnded: () => nativeEnded });
 
           if (typeof agent.whenIdle === 'function') {
             if (askLifecycle) {
