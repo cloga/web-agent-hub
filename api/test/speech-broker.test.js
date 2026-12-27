@@ -123,10 +123,13 @@ test('capabilities: reflects provider config without leaking secrets', async () 
 
   assert.equal(res.status, 200);
   assert.equal(res.jsonBody.defaultProvider, 'volcengine');
-  assert.deepEqual(res.jsonBody.providers, {
-    azure: { configured: true, region: 'eastus', operations: ['tts', 'stt', 'token'] },
-    volcengine: { configured: true, operations: ['tts', 'stt'] },
-  });
+  assert.equal(res.jsonBody.providers.azure.configured, true);
+  assert.equal(res.jsonBody.providers.azure.region, 'eastus');
+  assert.deepEqual(res.jsonBody.providers.azure.operations, ['tts', 'stt', 'token']);
+  assert.ok(Array.isArray(res.jsonBody.providers.azure.voices) && res.jsonBody.providers.azure.voices.length >= 6);
+  assert.equal(res.jsonBody.providers.volcengine.configured, true);
+  assert.deepEqual(res.jsonBody.providers.volcengine.operations, ['tts', 'stt']);
+  assert.ok(Array.isArray(res.jsonBody.providers.volcengine.voices) && res.jsonBody.providers.volcengine.voices.length >= 4);
   const serialized = JSON.stringify(res.jsonBody);
   assert.equal(serialized.includes('azure-fixture-key'), false);
   assert.equal(serialized.includes('volc-fixture-tok'), false);

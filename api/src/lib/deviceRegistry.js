@@ -128,6 +128,10 @@ function sanitizeSpeechProvider(raw) {
   return ALLOWED_SPEECH_PROVIDERS.includes(val) ? val : '';
 }
 
+function sanitizeSpeechVoice(raw) {
+  return sanitizeSafeId(raw);
+}
+
 const normalizeRegistry = (raw) => ({ devices: isPlainObject(raw?.devices) ? { ...raw.devices } : {} });
 
 function isCommandFresh(cmd, now) {
@@ -154,6 +158,7 @@ function projectDevice(record, now) {
     stage: record.stage || null,
     lanUrl: sanitizeLanUrl(record.lanUrl),
     speechProvider: sanitizeSpeechProvider(record.speechProvider),
+    speechVoice: sanitizeSpeechVoice(record.speechVoice),
     updateStatus: record.updateStatus ?? null,
     lastSeenAt: record.lastSeenAt || '',
     online,
@@ -231,6 +236,13 @@ function sanitizeCommandPayload(action, rawPayload) {
       return { ok: false, error: 'provider must be one of: auto, azure, volcengine.' };
     }
     out.provider = provider;
+    if (out.voice !== undefined) {
+      const voice = String(out.voice || '').trim();
+      if (voice && !sanitizeSpeechVoice(voice)) {
+        return { ok: false, error: 'Invalid voice.' };
+      }
+      out.voice = voice ? sanitizeSpeechVoice(voice) : '';
+    }
   }
   return { ok: true, payload: out };
 }
@@ -267,6 +279,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       stage: sanitizeStage(body?.stage),
       lanUrl: sanitizeLanUrl(body?.lanUrl),
       speechProvider: sanitizeSpeechProvider(body?.speechProvider),
+      speechVoice: sanitizeSpeechVoice(body?.speechVoice),
       updateStatus: sanitizeUpdateStatus(body?.updateStatus),
       lastSeenAt: new Date(now).toISOString(),
       pendingCommands: [],

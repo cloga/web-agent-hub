@@ -61,7 +61,7 @@ export function createHubDeviceSync({
           return gateway.stageControl(payload);
         case 'set_speech_provider':
           return typeof gateway.setSpeechProvider === 'function'
-            ? gateway.setSpeechProvider(payload.provider)
+            ? gateway.setSpeechProvider(payload.provider, payload.voice !== undefined ? { voice: payload.voice } : {})
             : { ok: false, error: 'Gateway does not support setSpeechProvider.' };
         case 'set_pipeline_mode':
           return typeof gateway.setPipelineMode === 'function'
@@ -120,6 +120,7 @@ export function createHubDeviceSync({
         stage: status?.stage || null,
         lanUrl: String(lanUrl || ''),
         speechProvider: status?.speechProvider || '',
+        speechVoice: status?.speechVoice || '',
         updateStatus: status?.updateStatus ?? null,
       };
 

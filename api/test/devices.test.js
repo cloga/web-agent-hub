@@ -358,18 +358,20 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
     const okRes = await handlePostDeviceCommand({
       headers: memberHeaders,
       params: { deviceId: 'pi-host' },
-      json: async () => ({ action: 'set_speech_provider', payload: { provider } }),
+      json: async () => ({ action: 'set_speech_provider', payload: { provider, voice: 'zh-CN-YunxiNeural' } }),
     });
     assert.equal(okRes.status, 202);
     assert.equal(okRes.jsonBody.command.action, 'set_speech_provider');
     assert.equal(okRes.jsonBody.command.payload.provider, provider.toLowerCase());
+    assert.equal(okRes.jsonBody.command.payload.voice, 'zh-CN-YunxiNeural');
   }
   const hbInvalidProvider = await handlePostDeviceHeartbeat({
     headers: hostHeaders,
-    json: async () => ({ speechProvider: 'invalid_provider' }),
+    json: async () => ({ speechProvider: 'invalid_provider', speechVoice: 'zh-CN-YunxiNeural' }),
   });
   assert.equal(hbInvalidProvider.status, 200);
   assert.equal(hbInvalidProvider.jsonBody.device.speechProvider, '');
+  assert.equal(hbInvalidProvider.jsonBody.device.speechVoice, 'zh-CN-YunxiNeural');
   assert.equal(hbInvalidProvider.jsonBody.commands.length, 3);
 
   // DELETE /api/devices/{deviceId}: enforces Owner auth, validates ID, removes device cleanly

@@ -94,13 +94,10 @@ export function createStackChanGateway(options = {}) {
   }
 
   const getSpeechProvider = () => (typeof speechProvider?.getProvider === 'function' ? speechProvider.getProvider() : '');
-
-  function setSpeechProvider(provider) {
-    if (typeof speechProvider?.setProvider !== 'function') {
-      return { ok: false, error: 'Current speech provider does not support runtime switching.' };
-    }
-    return speechProvider.setProvider(provider);
-  }
+  const getSpeechVoice = () => (typeof speechProvider?.getVoice === 'function' ? speechProvider.getVoice() : '');
+  const setSpeechProvider = (provider, opts = {}) => (typeof speechProvider?.setProvider === 'function'
+    ? speechProvider.setProvider(provider, opts)
+    : { ok: false, error: 'Current speech provider does not support runtime switching.' });
 
   const getPipelineMode = () => activePipelineMode;
 
@@ -136,6 +133,7 @@ export function createStackChanGateway(options = {}) {
       visionStats: visionBuffer.stats(),
       speechConfigured: Boolean(speechProvider?.configured),
       speechProvider: getSpeechProvider(),
+      speechVoice: getSpeechVoice(),
       lastDiagnostics: { ...lastDiagnostics },
       werewolf: werewolf.getState(),
       stage: stage.getState(),
