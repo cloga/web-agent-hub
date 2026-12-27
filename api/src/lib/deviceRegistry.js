@@ -209,6 +209,18 @@ function sanitizeAuthorizedGrant(raw) {
   };
 }
 
+function sanitizeAuthorizedGame(raw) {
+  if (!isPlainObject(raw)) return null;
+  const memberId = sanitizeSafeId(raw.memberId);
+  const gameId = sanitizeSafeId(raw.gameId);
+  if (!memberId || !gameId) return null;
+  return {
+    memberId,
+    gameId,
+    updatedAt: sanitizeIso(raw.updatedAt) || new Date().toISOString(),
+  };
+}
+
 function sanitizeDesiredConfig(raw) {
   if (!isPlainObject(raw)) return null;
   const computeBinding = sanitizeComputeBinding(raw.computeBinding);
@@ -484,6 +496,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),
       updateStatus: sanitizeUpdateStatus(body?.updateStatus),
       authorizedGrant: existingGrant,
+      authorizedGame: sanitizeAuthorizedGame(existing?.authorizedGame),
       desiredConfig: inheritedDesired,
       lastSeenAt: new Date(now).toISOString(),
       pendingCommands: [],
@@ -515,6 +528,7 @@ async function dispatchDeviceCommand(store, {
   payload = {},
   requestedBy = '',
   authorizedGrant,
+  authorizedGame,
   accessibleRelayIds = null,
   now = Date.now(),
 }) {
@@ -562,6 +576,7 @@ async function dispatchDeviceCommand(store, {
     };
 
     let anyTargetOnline = false;
+    const targetSet = new Set(targetIds);
     for (const tid of targetIds) {
       const rec = registry.devices[tid];
       if (!rec) continue;
@@ -569,15 +584,25 @@ async function dispatchDeviceCommand(store, {
       const nextGrant = authorizedGrant !== undefined
         ? sanitizeAuthorizedGrant(authorizedGrant)
         : sanitizeAuthorizedGrant(rec.authorizedGrant);
+      const nextGame = authorizedGame !== undefined
+        ? sanitizeAuthorizedGame(authorizedGame)
+        : sanitizeAuthorizedGame(rec.authorizedGame);
       const seedDesired = rec.desiredConfig || resolveRestoreConfig(rec);
       const nextDesiredConfig = mergeDesiredConfigFromCommand(seedDesired, action, checked.payload);
       registry.devices[tid] = {
         ...rec,
         authorizedGrant: nextGrant,
+        authorizedGame: nextGame,
         desiredConfig: nextDesiredConfig,
         pendingCommands: [...fresh, command].slice(-MAX_PENDING_COMMANDS_PER_DEVICE),
       };
       if (isOnline(rec)) anyTargetOnline = true;
+    }
+    if (authorizedGame !== undefined) {
+      for (const peer of [existing, ...siblingRelays]) {
+        if (!peer || targetSet.has(peer.deviceId) || !registry.devices[peer.deviceId]?.authorizedGame) continue;
+        registry.devices[peer.deviceId] = { ...registry.devices[peer.deviceId], authorizedGame: null };
+      }
     }
 
     if (await store.saveDeviceRegistry(current?.etag, registry)) {

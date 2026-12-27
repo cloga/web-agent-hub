@@ -9,7 +9,9 @@ const { validateAndBuildDeviceGrant } = require('../lib/deviceGatewayAuth');
 const { safeTokenEqual, normalizeMac, parseAllowedMacSet, selectStackChanRelayTarget, buildHubOtaResponse } = require('../lib/deviceOtaRouter');
 
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
-const HOST_SENSORY_DEVICE_ACTIONS = new Set(['capture_photo', 'move_head', 'set_led', 'set_volume', 'speak']);
+const HOST_SENSORY_DEVICE_ACTIONS = new Set([
+  'capture_photo', 'move_head', 'set_led', 'set_volume', 'speak', 'bind_werewolf', 'unbind_werewolf',
+]);
 
 function readQuerySessionId(request) {
   if (request?.query && typeof request.query.get === 'function') return sanitizeId(request.query.get('sessionId') || '');
@@ -149,6 +151,28 @@ async function handlePostDeviceCommand(request) {
     authorizedGrant = grantResult.grant;
   }
 
+  let authorizedGame;
+  if (body.action === 'bind_werewolf') {
+    const checkedPayload = sanitizeCommandPayload(body.action, effectivePayload);
+    if (!checkedPayload.ok) {
+      return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: checkedPayload.error } };
+    }
+    const game = typeof store.getGame === 'function' ? await store.getGame(checkedPayload.payload.gameId).catch(() => null) : null;
+    if (game) {
+      if (member.role !== ROLES.OWNER && game.memberId !== member.memberId) {
+        return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Forbidden' } };
+      }
+      if (game.gameType && game.gameType !== 'werewolf') {
+        return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Target game is not a Werewolf game.' } };
+      }
+      authorizedGame = { memberId: member.memberId, gameId: game.gameId, updatedAt: new Date().toISOString() };
+    } else if (viaHost) {
+      return { status: 404, headers: NO_STORE_HEADERS, jsonBody: { error: 'Game not found.' } };
+    }
+  } else if (body.action === 'unbind_werewolf') {
+    authorizedGame = null;
+  }
+
   const [allDevices, agentNodes] = await Promise.all([
     listDevices(store),
     typeof store.listAgentNodes === 'function' ? store.listAgentNodes().catch(() => []) : [],
@@ -168,6 +192,7 @@ async function handlePostDeviceCommand(request) {
     requestedBy,
     accessibleRelayIds,
     ...(authorizedGrant !== undefined ? { authorizedGrant } : {}),
+    ...(authorizedGame !== undefined ? { authorizedGame } : {}),
   });
   if (!result.ok) {
     return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error } };

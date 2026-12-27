@@ -251,11 +251,12 @@ export async function executeLayer1VoiceCommand(cmd, {
         }
         return true;
       }
-      const msg = werewolf?.isActive?.()
-        ? '已经在狼人杀对局中了，轮到你时直接发言就行。'
-        : '请在网页端 Game Room 开一局狼人杀并点绑定外设，我马上加入播报。';
-      await speakToDevice(device, msg, { emotion: 'happy', signal });
-      return true;
+      if (werewolf?.isActive?.()) {
+        await speakToDevice(device, '已经在狼人杀对局中了，轮到你时直接发言就行。', { emotion: 'happy', signal });
+        return true;
+      }
+      // When not in a Werewolf game, pass through to the Agent so it can call werewolf_start_game.
+      return false;
     }
     default:
       return false;

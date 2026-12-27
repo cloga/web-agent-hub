@@ -660,3 +660,110 @@ test('LAN relays collapse into canonical physical StackChan, fan out config, and
   assert.equal(newRelaySnap.authorizedGrant, null);
 });
 
+test('host-session Werewolf tool flow creates game, binds StackChan with scoped authorizedGame, and revokes on unbind', async (t) => {
+  const { handleCreateGame, handleGetGame } = require('../src/functions/games');
+  const prevSecret = process.env.HUB_SESSION_SECRET;
+  const prevMembers = process.env.HUB_MEMBERS_JSON;
+  const prevHostTokens = process.env.HUB_HOST_TOKENS_JSON;
+  process.env.HUB_SESSION_SECRET = 'werewolf-tool-secret-0123456789';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    { memberId: 'owner', displayName: 'Owner', role: 'owner', passcode: 'pass' },
+    { memberId: 'kid', displayName: 'Kid', role: 'member', passcode: 'pass2' },
+  ]);
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({
+    'agent-host': 'tok-agent',
+    'dell-relay': 'tok-relay',
+  });
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => {
+    resetStoreForTest(null);
+    if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET; else process.env.HUB_SESSION_SECRET = prevSecret;
+    if (prevMembers === undefined) delete process.env.HUB_MEMBERS_JSON; else process.env.HUB_MEMBERS_JSON = prevMembers;
+    if (prevHostTokens === undefined) delete process.env.HUB_HOST_TOKENS_JSON; else process.env.HUB_HOST_TOKENS_JSON = prevHostTokens;
+  });
+
+  const agentHeaders = { 'x-hub-host-token': 'tok-agent' };
+  const relayHeaders = { 'x-hub-host-token': 'tok-relay' };
+  const ownerSession = await store.createSession({ memberId: 'owner', hostId: 'agent-host', title: 'Voice Chat' });
+  const kidSession = await store.createSession({ memberId: 'kid', hostId: 'agent-host', title: 'Kid Chat' });
+
+  await recordDeviceHeartbeat(store, {
+    hostId: 'dell-relay',
+    body: { deviceId: 'stackchan-dell', displayName: 'StackChan (dell LAN)', kind: 'stackchan', role: 'relay', lanUrl: 'http://192.168.1.50:18790' },
+  });
+
+  // 1. Agent host creates a Werewolf game on behalf of owner's session
+  const created = await handleCreateGame({
+    headers: agentHeaders,
+    json: async () => ({ sessionId: ownerSession.sessionId, gameType: 'werewolf', playMode: 'play' }),
+  });
+  assert.equal(created.status, 201);
+  const gameId = created.jsonBody.game.gameId;
+  assert.ok(gameId);
+
+  // 2. Relay host cannot read the game before bind_werewolf
+  const beforeBind = await handleGetGame({
+    headers: relayHeaders,
+    params: { gameId },
+    url: `http://localhost/api/games/${gameId}`,
+  });
+  assert.equal(beforeBind.status, 401);
+
+  // 3. Kid's session cannot bind Owner's game to StackChan (ACL enforced)
+  await store.saveAgentNode({ agentId: 'dell-relay', displayName: 'Dell Relay', allowedMembers: ['kid'] });
+  const kidBindDenied = await handlePostDeviceCommand({
+    headers: agentHeaders,
+    params: { deviceId: 'stackchan-dell' },
+    json: async () => ({ sessionId: kidSession.sessionId, action: 'bind_werewolf', payload: { gameId } }),
+  });
+  assert.equal(kidBindDenied.status, 403);
+
+  // 4. Owner's session binds StackChan to the Werewolf game -> grants scoped authorizedGame
+  const bindRes = await handlePostDeviceCommand({
+    headers: agentHeaders,
+    params: { deviceId: 'stackchan-dell' },
+    json: async () => ({ sessionId: ownerSession.sessionId, action: 'bind_werewolf', payload: { gameId, autoStep: true } }),
+  });
+  assert.equal(bindRes.status, 202);
+
+  // 5. Relay host can now poll GET /api/games/{gameId}, but NOT another game
+  const afterBind = await handleGetGame({
+    headers: relayHeaders,
+    params: { gameId },
+    url: `http://localhost/api/games/${gameId}`,
+  });
+  assert.equal(afterBind.status, 200);
+  assert.equal(afterBind.jsonBody.game.gameId, gameId);
+
+  const otherCreated = await handleCreateGame({
+    headers: agentHeaders,
+    json: async () => ({ sessionId: ownerSession.sessionId, gameType: 'werewolf', playMode: 'spectate' }),
+  });
+  const otherDenied = await handleGetGame({
+    headers: relayHeaders,
+    params: { gameId: otherCreated.jsonBody.game.gameId },
+    url: `http://localhost/api/games/${otherCreated.jsonBody.game.gameId}`,
+  });
+  assert.equal(otherDenied.status, 401);
+
+  // 6. unbind_werewolf revokes scoped game access across canonical device and sibling relays even if target switches
+  await recordDeviceHeartbeat(store, {
+    hostId: 'agent-host',
+    body: { deviceId: 'stackchan', displayName: 'StackChan', kind: 'stackchan', role: 'device' },
+  });
+  const unbindViaCanonical = await handlePostDeviceCommand({
+    headers: agentHeaders,
+    params: { deviceId: 'stackchan' },
+    json: async () => ({ sessionId: ownerSession.sessionId, action: 'unbind_werewolf', payload: {} }),
+  });
+  assert.equal(unbindViaCanonical.status, 202);
+  const afterUnbind = await handleGetGame({
+    headers: relayHeaders,
+    params: { gameId },
+    url: `http://localhost/api/games/${gameId}`,
+  });
+  assert.equal(afterUnbind.status, 401);
+});
+
+

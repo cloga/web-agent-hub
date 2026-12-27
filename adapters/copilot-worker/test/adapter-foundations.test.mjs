@@ -49,7 +49,50 @@ test('shared memory tool is readonly and binds its request to the executing turn
   const devTools = buildDeviceSensoryTools({
     _hubApiRequest: async (method, url, body) => {
       apiCalls.push({ method, url, body });
-      if (method === 'GET') return { ok: true, httpStatus: 200, data: { ok: true, devices: [{ deviceId: 'stackchan-1', displayName: 'StackChan', kind: 'stackchan', online: true, activeSession: { sessionId: 's_1' } }] } };
+      if (method === 'GET' && url.startsWith('/api/devices')) {
+        return {
+          ok: true,
+          httpStatus: 200,
+          data: {
+            ok: true,
+            devices: [{ deviceId: 'stackchan-1', displayName: 'StackChan', kind: 'stackchan', online: true, activeSession: { sessionId: 's_1' }, werewolf: { active: true, gameId: 'game_ww_1' } }],
+          },
+        };
+      }
+      if (method === 'POST' && url === '/api/games') {
+        return {
+          ok: true,
+          httpStatus: 201,
+          data: {
+            game: {
+              gameId: 'game_ww_1',
+              gameNumber: 1,
+              phase: 'night',
+              round: 1,
+              playMode: body.playMode,
+              seats: [{ seatNumber: 1, name: '你', kind: 'human', alive: true, role: 'seer' }],
+              channels: { public: [{ kind: 'moderator', text: '天黑请闭眼。' }] },
+            },
+          },
+        };
+      }
+      if (method === 'GET' && url.startsWith('/api/games/game_ww_1')) {
+        return {
+          ok: true,
+          httpStatus: 200,
+          data: {
+            game: {
+              gameId: 'game_ww_1',
+              phase: 'day_speech',
+              round: 1,
+              isHumanTurn: true,
+              allowedActions: { action: 'speak' },
+              seats: [{ seatNumber: 1, name: '你', kind: 'human', alive: true, role: 'seer' }],
+              channels: { public: [{ kind: 'moderator', text: '天亮了，请1号发言。' }] },
+            },
+          },
+        };
+      }
       return { ok: true, httpStatus: 202, data: { ok: true, deviceOnline: true, command: { commandId: 'cmd_1', payload: body.payload } } };
     },
   }, { sessionId: 's_1' });
@@ -58,6 +101,27 @@ test('shared memory tool is readonly and binds its request to the executing turn
   assert.equal(moveRes.ok, true);
   assert.equal(moveRes.deviceId, 'stackchan-1');
   assert.equal(apiCalls.some((c) => c.method === 'POST' && c.url.includes('/api/devices/stackchan-1/command') && c.body.action === 'move_head'), true);
+
+  const startWw = devTools.find((t) => t.name === 'werewolf_start_game');
+  const wwRes = await startWw.execute({ playMode: 'play', humanSeatNumber: 1 });
+  assert.equal(wwRes.ok, true);
+  assert.equal(wwRes.game.gameId, 'game_ww_1');
+  assert.equal(wwRes.game.humanRole, 'seer');
+  assert.equal(wwRes.deviceBound, true);
+  assert.equal(apiCalls.some((c) => c.method === 'POST' && c.url === '/api/games' && c.body.gameType === 'werewolf' && c.body.humanSeatId === 'seat_1'), true);
+  assert.equal(apiCalls.some((c) => c.method === 'POST' && c.url.includes('/api/devices/stackchan-1/command') && c.body.action === 'bind_werewolf' && c.body.payload.gameId === 'game_ww_1'), true);
+
+  const statusWw = devTools.find((t) => t.name === 'werewolf_get_status');
+  const statusRes = await statusWw.execute({});
+  assert.equal(statusRes.ok, true);
+  assert.equal(statusRes.game.phase, 'day_speech');
+  assert.equal(statusRes.game.isHumanTurn, true);
+
+  const stopWw = devTools.find((t) => t.name === 'werewolf_stop_game');
+  const stopRes = await stopWw.execute({});
+  assert.equal(stopRes.ok, true);
+  assert.equal(apiCalls.some((c) => c.method === 'POST' && c.url.includes('/api/devices/stackchan-1/command') && c.body.action === 'unbind_werewolf'), true);
+
   assert.deepEqual(calls, [['POST', '/api/sessions/session/turns/turn/memory', { ids: ['h000000000042'] }]]);
 });
 

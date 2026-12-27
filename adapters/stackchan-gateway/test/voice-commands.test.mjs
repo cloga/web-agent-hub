@@ -93,6 +93,20 @@ test('pickNextVoice rotates voices by gender/next and executeLayer1VoiceCommand 
   });
 
   assert.equal(voiceUpdates.length, 1);
+
+  // werewolf_control start passes through to Agent (returns false) when no game is active, and speaks when active
+  const wwSpoken = [];
+  const passThrough = await executeLayer1VoiceCommand(
+    { command: 'werewolf_control', action: 'start' },
+    { device, werewolf: { isActive: () => false }, speakToDevice: async (_d, text) => { wwSpoken.push(text); } },
+  );
+  assert.equal(passThrough, false);
+  const alreadyActive = await executeLayer1VoiceCommand(
+    { command: 'werewolf_control', action: 'start' },
+    { device, werewolf: { isActive: () => true }, speakToDevice: async (_d, text) => { wwSpoken.push(text); } },
+  );
+  assert.equal(alreadyActive, true);
+  assert.match(wwSpoken[0], /已经在狼人杀对局中/);
   assert.equal(voiceUpdates[0].provider, 'volcengine');
   assert.match(voiceUpdates[0].voice, /male/);
   assert.match(spoken[1], /已切换音色为/);
