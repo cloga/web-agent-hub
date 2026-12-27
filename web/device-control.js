@@ -198,9 +198,9 @@
       const hostId = String(h?.hostId || h?.id || '').trim();
       if (!hostId || seen.has(hostId)) continue;
       seen.add(hostId);
-      const rawAdapter = String(h?.adapter || h?.cliType || h?.runtime || '').trim().toLowerCase();
+      const rawAdapter = String(h?.adapterType || h?.adapter || h?.cliType || h?.runtime || '').trim().toLowerCase();
       const runtimeTag = rawAdapter.includes('dsh') ? 'DSH' : (rawAdapter.includes('copilot') ? 'Copilot' : '');
-      const rawOs = String(h?.platform || h?.os || '').trim().toLowerCase();
+      const rawOs = String(h?.osPlatform || h?.osDistro || h?.platform || h?.os || '').trim().toLowerCase();
       const osTag = rawOs.includes('win') ? 'Windows' : (rawOs.includes('linux') || rawOs.includes('ubuntu') ? 'Linux' : (rawOs.includes('darwin') || rawOs.includes('mac') ? 'macOS' : ''));
       const displayName = String(h?.displayName || h?.alias || '').trim() || hostId;
       const models = Array.isArray(h?.models)

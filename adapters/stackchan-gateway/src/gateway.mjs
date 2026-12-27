@@ -164,6 +164,24 @@ export function createStackChanGateway(options = {}) {
     ? sessionRouter.bindCompute(binding)
     : { ok: false, error: 'bindCompute unsupported.' });
 
+  async function resolveTargetSession(overrideSessionId = '') {
+    const resolved = sessionRouter.resolveSession(overrideSessionId);
+    if (resolved.ok) return resolved;
+    const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
+    if (cb?.hostId && typeof hubClient?.createSession === 'function') {
+      try {
+        const created = await hubClient.createSession({ hostId: cb.hostId, title: 'StackChan' });
+        if (created?.sessionId) {
+          sessionRouter.bindSession(created.sessionId, { alias: 'stackchan', reason: 'compute_auto' });
+          return { ok: true, sessionId: created.sessionId, source: 'compute_auto' };
+        }
+      } catch (err) {
+        logger.warn?.(`[stackchan-gateway] auto-create session for host ${cb.hostId} failed: ${err?.message || err}`);
+      }
+    }
+    return resolved;
+  }
+
   async function speakToDevice(device, text, { emotion = 'neutral', style = '', voice = '', audio = null, pan = null, signal = null } = {}) {
     const cleanText = String(text || '').trim();
     const preAudio = Buffer.isBuffer(audio) ? audio : (audio instanceof Uint8Array ? Buffer.from(audio) : null);
@@ -350,7 +368,7 @@ export function createStackChanGateway(options = {}) {
       frames: frames.map((f, index) => ({ index, ts: f.ts, size: f.size, changeScore: f.changeScore })),
     };
     if (uploadToHub || prompt) {
-      const resolved = sessionRouter.resolveSession(sessionId);
+      const resolved = await resolveTargetSession(sessionId);
       if (!resolved.ok) return { ok: false, error: resolved.error, frameCount: frames.length };
       result.sessionId = resolved.sessionId;
       result.attachments = [];
@@ -456,9 +474,9 @@ export function createStackChanGateway(options = {}) {
         return;
       }
 
-      const resolved = sessionRouter.resolveSession();
+      const resolved = await resolveTargetSession();
       if (!resolved.ok) {
-        await speakToDevice(device, '请先绑定目标会话', { emotion: 'neutral', signal: abortController.signal });
+        await speakToDevice(device, '请先绑定目标会话或算力节点', { emotion: 'neutral', signal: abortController.signal });
         return;
       }
 

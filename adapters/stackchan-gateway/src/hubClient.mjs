@@ -230,7 +230,20 @@ export function createHubClient({
     }
   }
 
+  async function createSession({ hostId, title = 'StackChan' } = {}) {
+    const cleanHost = String(hostId || '').trim();
+    if (!cleanHost) throw new Error('createSession requires hostId.');
+    const raw = await requestJson('/api/sessions', {
+      method: 'POST',
+      body: { hostId: cleanHost, title: String(title || 'StackChan').trim() || 'StackChan' },
+    });
+    const sessionId = String(raw?.sessionId || raw?.session?.sessionId || '').trim();
+    if (!sessionId) throw new Error('Hub /api/sessions did not return a sessionId.');
+    return { sessionId, raw };
+  }
+
   return {
+    createSession,
     uploadAttachment,
     sendTurn,
     stopTurn,

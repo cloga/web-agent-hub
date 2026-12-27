@@ -2264,16 +2264,16 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
               {
                 hostId: 'home-dsh',
                 displayName: 'Home DSH',
-                adapter: 'dsh',
-                platform: 'linux',
+                adapterType: 'dsh',
+                osPlatform: 'linux',
                 online: true,
                 models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }, { id: 'deepseek-v4', name: 'DeepSeek V4' }],
               },
               {
                 hostId: 'work-copilot',
                 displayName: 'Work Copilot',
-                adapter: 'copilot-cli',
-                platform: 'win32',
+                adapterType: 'copilot-cli',
+                osPlatform: 'win32',
                 online: true,
                 models: [{ id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex' }],
               },
@@ -2341,6 +2341,10 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
 
         await speechSelect.selectOption('volcengine');
         await popover.getByText('已下发语音提供方切换指令', { exact: true }).waitFor();
+
+        const computeOptionLabels = await popover.locator('[data-device-compute-select]').evaluate((el) => [...el.options].map((opt) => opt.textContent));
+        assert.ok(computeOptionLabels.some((t) => t.includes('Home DSH (DSH · Linux · 在线)')));
+        assert.ok(computeOptionLabels.some((t) => t.includes('Work Copilot (Copilot · Windows · 在线)')));
 
         await popover.locator('[data-device-compute-select]').selectOption('home-dsh');
         await popover.locator('[data-device-model-select]').selectOption('gemini-4-neon');
