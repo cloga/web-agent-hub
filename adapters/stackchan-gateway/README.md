@@ -137,8 +137,25 @@ Open `http://<host>:18790/stage` on a tablet, phone, or monitor to pair StackCha
 Point `xiaozhi-esp32` / `m5stack/StackChan` firmware OTA config URL at `http://<lan-ip>:18790/xiaozhi/ota/`:
 
 - Returns `{ websocket: { url: "ws://<host>/ws", token }, server_time: { timestamp, timezone_offset }, firmware: { version, url: "" } }`.
-- Uses `wss://` automatically when `X-Forwarded-Proto: https` is present.
-- Restricted to loopback and RFC1918 private LAN clients (`127.*`, `::1`, `10.*`, `192.168.*`, `172.16-31.*`); non-LAN callers receive `403` so `STACKCHAN_DEVICE_TOKEN` is never leaked if a port is accidentally exposed publicly.
+- Uses `wss://` automatically when `STACKCHAN_PUBLIC_URL` (`https://...`) or `X-Forwarded-Proto: https` is present.
+- By default restricted to loopback and RFC1918 private LAN clients (`127.*`, `::1`, `10.*`, `192.168.*`, `172.16-31.*`); non-LAN callers receive `403`.
+- For **cloud-hosted public HTTPS deployments**, set `STACKCHAN_OTA_TOKEN` (validated via `Authorization: Bearer`, `X-Ota-Token`, or `?token=`) and optionally `STACKCHAN_ALLOWED_MACS` (comma-separated device MACs checked against the `Device-Id` header) plus `STACKCHAN_PUBLIC_URL`.
+
+## Cloud Container Deployment (Azure Container Apps — Zero Local Host Needed)
+
+Run `adapters/stackchan-gateway/` directly in the cloud (e.g., Azure Container Apps Consumption plan with `min-replicas 0`, `0.25 vCPU`, `0.5 GiB` RAM) so StackChan connects over public `wss://` from any Wi-Fi or mobile hotspot without requiring a local PC:
+
+```bash
+docker build -t stackchan-gateway:latest adapters/stackchan-gateway
+```
+
+Key container environment variables:
+- `STACKCHAN_HOST=0.0.0.0`, `STACKCHAN_PORT=18790` (also honors standard cloud `PORT`)
+- `STACKCHAN_PUBLIC_URL=https://<your-gateway-host>`
+- `STACKCHAN_OTA_TOKEN=<strong-random-secret>` (and optional `STACKCHAN_ALLOWED_MACS=aa:bb:cc:dd:ee:ff`)
+- `STACKCHAN_DEVICE_TOKEN=<strong-random-secret>`, `STACKCHAN_CONTROL_TOKEN=<strong-random-secret>`
+- `HUB_URL=https://<your-hub-host>`, `HUB_HOST_TOKEN=<registered-host-token>`, `STACKCHAN_SPEECH_PROVIDER=hub`
+- Liveness/readiness probe: `GET /healthz` (alias for `GET /health`).
 
 ## Hub Device Control Plane Sync & Online Auto-Update
 

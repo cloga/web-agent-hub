@@ -35,12 +35,16 @@ export function loadConfigFromEnv(env = process.env) {
   const hubUrl = env.HUB_URL || '';
   const explicitSpeechProvider = String(env.STACKCHAN_SPEECH_PROVIDER || '').trim();
   const speechProvider = explicitSpeechProvider || (hubUrl && !azureSpeechKey ? 'hub' : 'azure');
+  const port = Number(env.STACKCHAN_PORT || env.PORT || 18790);
   return {
     host: env.STACKCHAN_HOST || '127.0.0.1',
-    port: Number(env.STACKCHAN_PORT || 18790),
+    port,
     deviceToken: env.STACKCHAN_DEVICE_TOKEN || '',
     controlToken: env.STACKCHAN_CONTROL_TOKEN || '',
-    controlUrl: env.STACKCHAN_CONTROL_URL || `http://127.0.0.1:${env.STACKCHAN_PORT || 18790}`,
+    otaToken: env.STACKCHAN_OTA_TOKEN || '',
+    allowedDeviceMacs: env.STACKCHAN_ALLOWED_MACS || '',
+    publicBaseUrl: env.STACKCHAN_PUBLIC_URL || '',
+    controlUrl: env.STACKCHAN_CONTROL_URL || `http://127.0.0.1:${port}`,
     deviceId: env.STACKCHAN_DEVICE_ID || '',
     displayName: env.STACKCHAN_DISPLAY_NAME || '',
     lanUrl: env.STACKCHAN_LAN_URL || '',
@@ -107,6 +111,9 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     port: config.port,
     deviceToken: config.deviceToken,
     controlToken: config.controlToken,
+    otaToken: config.otaToken,
+    allowedDeviceMacs: config.allowedDeviceMacs,
+    publicBaseUrl: config.publicBaseUrl,
     defaultSessionId: config.defaultSessionId,
     sessionAliases: config.sessionAliases,
     sessionStateFile: config.sessionStateFile,

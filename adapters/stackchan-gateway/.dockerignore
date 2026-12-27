@@ -1,0 +1,8 @@
+test/
+scripts/
+*.md
+.git
+.env
+*.env
+*.log
+node_modules/
