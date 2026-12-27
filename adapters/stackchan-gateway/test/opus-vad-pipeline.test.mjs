@@ -261,12 +261,16 @@ test('createAutoListenVad detects speech->silence via PCM RMS, skips ffmpeg on D
 
   // Case 2: No speech timeout triggers 'no_speech'
   const silentDevice = { audioFormat: 'opus', audioFrameDurationMs: 60, audioChunks: [] };
-  const noSpeechReason = await new Promise((resolve) => {
+  const noSpeechReason = await new Promise((resolve, reject) => {
+    const guard = setTimeout(() => reject(new Error('Timed out waiting for no_speech')), 3000);
     const vad = createAutoListenVad({
       device: silentDevice,
       noSpeechTimeoutMs: 500,
       inactivityTimeoutMs: 2000,
-      onSpeechEnd: resolve,
+      onSpeechEnd: (reason) => {
+        clearTimeout(guard);
+        resolve(reason);
+      },
     });
     vad.start();
   });

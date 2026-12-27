@@ -198,13 +198,22 @@ function connectXiaozhiSimulator({ port, path = '/ws', token = '', deviceId = 'x
   });
 }
 
+async function waitForCondition(predicate, { timeoutMs = 5000, intervalMs = 25, label = 'condition' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms`);
+}
+
 test('real-ffmpeg xiaozhi simulator: ambient noise, speech+silence round-trip, long silence recovery, empty-STT, barge-in abort, and /health secret hygiene', async (t) => {
   if (!ensureFfmpegOrSkip(t)) return;
 
   // Synthesize deterministic real 60ms Opus fixtures via real ffmpeg
   const ambientFrames = await encodePcm16ToOpusFrames(makeAmbientNoisePcm16(18));
   const speechFrames = await encodePcm16ToOpusFrames(makeSpeechPcm16(10));
-  const silenceFrames = await encodePcm16ToOpusFrames(makeSilencePcm16(10));
+  const silenceFrames = await encodePcm16ToOpusFrames(makeSilencePcm16(18));
   const ttsReplyWav = wrapPcm16AsWav(makeSpeechPcm16(8, 4500), {
     sampleRate: SAMPLE_RATE,
     channels: 1,
@@ -312,7 +321,10 @@ test('real-ffmpeg xiaozhi simulator: ambient noise, speech+silence round-trip, l
   await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'listening');
 
   await dev.sendOpusFrames(ambientFrames.slice(0, 12), 15);
-  await new Promise((r) => setTimeout(r, 650)); // past noSpeechTimeoutMs (500ms)
+  await waitForCondition(
+    () => gateway.getStatus().connectedDevices[0]?.lastVadReason === 'no_speech',
+    { timeoutMs: 3000, label: 'no_speech after ambient noise' },
+  );
 
   assert.equal(sttCalls.length, 0, 'ambient low-level noise must NOT false-trigger STT');
   const healthAfterAmbient = await (await fetch(`${baseUrl}/health`)).json();
@@ -327,8 +339,9 @@ test('real-ffmpeg xiaozhi simulator: ambient noise, speech+silence round-trip, l
   // --- Golden Case 2: Normal speech + trailing silence (real ffmpeg Opus->WAV + raw 60ms Opus downlink) ---
   dev.textMessages.length = 0;
   dev.binaryMessages.length = 0;
-  await dev.sendOpusFrames(speechFrames, 15);
-  await dev.sendOpusFrames(silenceFrames, 15);
+  await dev.sendOpusFrames(speechFrames, 20);
+  await new Promise((r) => setTimeout(r, 80));
+  await dev.sendOpusFrames(silenceFrames, 20);
 
   await dev.waitForJson((m) => m.type === 'stt' && m.text === '你好小智');
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('收到：你好小智'));
@@ -363,15 +376,19 @@ test('real-ffmpeg xiaozhi simulator: ambient noise, speech+silence round-trip, l
 
   // Send 18 ambient frames (> preRollFrames=4) and wait past noSpeechTimeoutMs
   await dev.sendOpusFrames(ambientFrames, 10);
-  await new Promise((r) => setTimeout(r, 650));
+  await waitForCondition(
+    () => gateway.getStatus().connectedDevices[0]?.lastVadReason === 'no_speech',
+    { timeoutMs: 3000, label: 'no_speech after long silence' },
+  );
 
   const healthAfterLongSilence = await (await fetch(`${baseUrl}/health`)).json();
   assert.equal(healthAfterLongSilence.connectedDevices[0].listening, true, 'must NOT lock listening:false after long silence');
   assert.equal(healthAfterLongSilence.connectedDevices[0].lastVadReason, 'no_speech');
 
   // Now speak after long silence
-  await dev.sendOpusFrames(speechFrames, 15);
-  await dev.sendOpusFrames(silenceFrames, 15);
+  await dev.sendOpusFrames(speechFrames, 20);
+  await new Promise((r) => setTimeout(r, 80));
+  await dev.sendOpusFrames(silenceFrames, 20);
   await dev.waitForJson((m) => m.type === 'stt' && m.text === '长静音后的语音');
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
 
@@ -389,17 +406,22 @@ test('real-ffmpeg xiaozhi simulator: ambient noise, speech+silence round-trip, l
   dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
   await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'listening');
 
-  await dev.sendOpusFrames(speechFrames, 15);
-  await dev.sendOpusFrames(silenceFrames, 15);
-  // Wait for empty STT to complete and auto-listen to resume
-  await new Promise((r) => setTimeout(r, 350));
+  await dev.sendOpusFrames(speechFrames, 20);
+  await new Promise((r) => setTimeout(r, 80));
+  await dev.sendOpusFrames(silenceFrames, 20);
+  // Wait deterministically for empty STT to complete and auto-listen to resume
+  await waitForCondition(
+    () => sttCalls.length >= 3 && gateway.getStatus().connectedDevices[0]?.listening === true,
+    { timeoutMs: 5000, label: 'empty-STT recovery to resume auto listening' },
+  );
   assert.equal(sttCalls.length, 3, 'empty STT should have been invoked');
   assert.equal(hubTurns.length, hubTurnsBeforeEmpty, 'empty STT must NOT dispatch a Hub turn');
   assert.equal(gateway.getStatus().connectedDevices[0].listening, true, 'empty STT must resume listening in auto mode');
 
   // Follow-up utterance succeeds without re-sending listen:start
-  await dev.sendOpusFrames(speechFrames, 15);
-  await dev.sendOpusFrames(silenceFrames, 15);
+  await dev.sendOpusFrames(speechFrames, 20);
+  await new Promise((r) => setTimeout(r, 80));
+  await dev.sendOpusFrames(silenceFrames, 20);
   await dev.waitForJson((m) => m.type === 'stt' && m.text === '空转写后恢复成功');
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
 
@@ -409,8 +431,9 @@ test('real-ffmpeg xiaozhi simulator: ambient noise, speech+silence round-trip, l
   dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
   await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'listening');
 
-  await dev.sendOpusFrames(speechFrames, 15);
-  await dev.sendOpusFrames(silenceFrames, 15);
+  await dev.sendOpusFrames(speechFrames, 20);
+  await new Promise((r) => setTimeout(r, 80));
+  await dev.sendOpusFrames(silenceFrames, 20);
   await dev.waitForJson((m) => m.type === 'stt' && m.text === '触发打断测试');
 
   // Trigger barge-in abort while Hub turn is in-flight

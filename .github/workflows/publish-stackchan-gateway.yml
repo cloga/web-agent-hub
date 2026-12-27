@@ -77,7 +77,8 @@ jobs:
           PRIMARY_TAG: ${{ steps.meta.outputs.primary_tag }}
         run: |
           set -euo pipefail
-          docker run --rm --entrypoint ffmpeg "$PRIMARY_TAG" -version | head -n 1
+          FFMPEG_VERSION_OUT="$(docker run --rm --entrypoint ffmpeg "$PRIMARY_TAG" -version)"
+          printf '%s\n' "${FFMPEG_VERSION_OUT%%$'\n'*}"
 
           CID=""
           cleanup() {

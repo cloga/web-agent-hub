@@ -549,7 +549,7 @@ test('audioCodec: Ogg Opus pack/extract round-trip, uplink/downlink transcoding,
   // 3. Downlink sendDownlinkAudio encodes MP3 -> Opus frames and respects raw xiaozhi vs StackChan framing
   const sentRaw = [];
   const xiaozhiDevice = { audioFormat: 'opus', usesStackChanFrames: false, conn: { readyState: 'open', sendBinary: (b) => sentRaw.push(b) } };
-  const sentCount = await sendDownlinkAudio(xiaozhiDevice, Buffer.from('ID3\x03fake-mp3-data'), { codec });
+  const sentCount = await sendDownlinkAudio(xiaozhiDevice, Buffer.from('ID3\x03fake-mp3-data'), { codec, pacing: false });
   assert.equal(sentCount, 2);
   assert.deepEqual(sentRaw, [Buffer.from([0xf8, 0xaa]), Buffer.from([0xf8, 0xbb])]);
 
