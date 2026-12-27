@@ -129,7 +129,7 @@ jobs:
           cd /tmp/stackchan/firmware
           idf.py set-target esp32s3
           idf.py build
-          idf.py merge-bin -o build/stackchan-merged.bin
+          idf.py merge-bin -o stackchan-merged.bin
           mkdir -p "$GITHUB_WORKSPACE/dist-firmware"
           cp build/stackchan-merged.bin "$GITHUB_WORKSPACE/dist-firmware/stackchan-merged.bin"
           APP_REL="$(python3 -c 'import json; d = json.load(open("build/flasher_args.json")); print(d["app"]["file"])')"
