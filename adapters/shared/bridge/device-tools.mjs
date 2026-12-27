@@ -87,6 +87,8 @@ export function buildDeviceSensoryTools(bridge, { sessionId, onTool = null } = {
             hardwareCount: Array.isArray(d.connectedHardware) ? d.connectedHardware.length : 0,
             volume: d.volume,
             activeSessionId: d.activeSession?.sessionId || '',
+            ...(d.activeRelay?.displayName ? { activeRelay: d.activeRelay.displayName } : {}),
+            ...(Array.isArray(d.relays) && d.relays.length > 0 ? { relayCount: d.relays.length } : {}),
           })),
         };
       },

@@ -64,6 +64,22 @@ export function detectLanUrl({ port = 18790, networkInterfaces = os.networkInter
   return candidates.length > 0 ? `http://${candidates[0].ip}:${port}` : '';
 }
 
+function isPrivateLanUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  try {
+    const u = new URL(rawUrl.trim());
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!h || h === 'localhost' || h.startsWith('127.') || h === '::1' || h === '0.0.0.0') return false;
+    if (h.endsWith('.local') || h.endsWith('.lan') || h.endsWith('.home.arpa')) return true;
+    const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (!m) return false;
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+  } catch {
+    return false;
+  }
+}
+
 export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.networkInterfaces } = {}) {
   const defaultStateFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-session.json');
   const azureSpeechKey = env.AZURE_SPEECH_KEY || '';
@@ -80,6 +96,10 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
       : `http://${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${port}`)
     : '';
   const lanUrl = explicitLanUrl || autoLanUrl;
+  const rawRole = String(env.STACKCHAN_GATEWAY_ROLE || '').trim().toLowerCase();
+  const gatewayRole = rawRole === 'relay' || rawRole === 'device'
+    ? rawRole
+    : (!publicBaseUrl && isPrivateLanUrl(lanUrl) ? 'relay' : 'device');
   return {
     host,
     port,
@@ -94,6 +114,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     controlUrl: env.STACKCHAN_CONTROL_URL || `http://127.0.0.1:${port}`,
     deviceId: env.STACKCHAN_DEVICE_ID || '',
     displayName: env.STACKCHAN_DISPLAY_NAME || '',
+    gatewayRole,
     lanUrl,
     bundleSha: env.STACKCHAN_BUNDLE_SHA || '',
     updateStatus: parseJsonEnv(env.STACKCHAN_UPDATE_STATUS, null),
@@ -200,6 +221,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     hostToken: config.hubHostToken,
     deviceId: config.deviceId,
     displayName: config.displayName,
+    role: config.gatewayRole,
     version,
     bundleSha: config.bundleSha,
     lanUrl: resolvedLanUrl,

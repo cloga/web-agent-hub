@@ -10,6 +10,7 @@ export function createHubDeviceSync({
   hostToken = '',
   deviceId = '',
   displayName = '',
+  role = '',
   version = '0.1.0',
   bundleSha = '',
   lanUrl = '',
@@ -25,6 +26,9 @@ export function createHubDeviceSync({
   const configured = Boolean(baseUrl && cleanHostToken);
   const resolvedDeviceId = String(deviceId || '').trim() || defaultDeviceId();
   const resolvedDisplayName = String(displayName || '').trim() || resolvedDeviceId;
+  const resolvedRole = String(role || '').trim().toLowerCase() === 'relay'
+    ? 'relay'
+    : (String(role || '').trim().toLowerCase() === 'device' ? 'device' : '');
 
   let timer = null;
   let inFlight = false;
@@ -149,6 +153,7 @@ export function createHubDeviceSync({
         deviceId: resolvedDeviceId,
         displayName: resolvedDisplayName,
         kind: 'stackchan',
+        ...(resolvedRole ? { role: resolvedRole } : {}),
         version: String(version || '0.1.0'),
         bundleSha: String(bundleSha || ''),
         connectedHardware: Array.isArray(status?.connectedDevices) ? status.connectedDevices : [],

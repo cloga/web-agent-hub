@@ -711,3 +711,41 @@ test('flash-prebuilt helper and build-stackchan-firmware workflow contract', asy
   const p2 = patchIdleMotionHeaderSource(p1.source);
   assert.equal(p2.changed, false);
 });
+
+test('loadConfigFromEnv resolves gatewayRole (relay for private LAN, device for public URL) and hubDeviceSync sends role', async () => {
+  const { loadConfigFromEnv } = await import('../src/index.mjs');
+  const lanCfg = loadConfigFromEnv({ STACKCHAN_HOST: '192.168.1.50', STACKCHAN_PORT: '18790' });
+  assert.equal(lanCfg.gatewayRole, 'relay');
+
+  const cloudCfg = loadConfigFromEnv({
+    STACKCHAN_HOST: '0.0.0.0',
+    STACKCHAN_PUBLIC_URL: 'https://stackchan.example.test',
+  });
+  assert.equal(cloudCfg.gatewayRole, 'device');
+
+  const forcedCfg = loadConfigFromEnv({
+    STACKCHAN_HOST: '192.168.1.50',
+    STACKCHAN_GATEWAY_ROLE: 'device',
+  });
+  assert.equal(forcedCfg.gatewayRole, 'device');
+
+  let capturedBody = null;
+  const sync = createHubDeviceSync({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'tok-1',
+    deviceId: 'stackchan-dell-7400',
+    displayName: 'StackChan (dell-7400 LAN)',
+    role: 'relay',
+    lanUrl: 'http://192.168.1.50:18790',
+    gateway: { getStatus: () => ({ connectedDevices: [], volume: 70 }) },
+    fetchImpl: async (_url, init) => {
+      capturedBody = JSON.parse(init.body);
+      return { ok: true, status: 200, json: async () => ({ ok: true, commands: [] }) };
+    },
+    logger: { warn() {} },
+  });
+  const res = await sync.beat();
+  assert.equal(res.ok, true);
+  assert.equal(capturedBody.role, 'relay');
+});
+

@@ -397,26 +397,52 @@
 
   function buildRelayModeRow(device, { isBusy = false, onChange = null } = {}) {
     const mode = String(device?.relayMode || '').trim().toLowerCase() === 'cloud' ? 'cloud' : 'lan';
+    const preferredHost = mode === 'lan' ? String(device?.preferredRelayHostId || '').trim() : '';
+    const relays = Array.isArray(device?.relays) ? device.relays : [];
+    const onlineCount = relays.filter((r) => r?.online).length;
+    const selectedValue = mode === 'cloud' ? 'cloud' : (preferredHost ? `lan:${preferredHost}` : 'lan');
+
     const row = el('div', 'device-config-row');
     const select = document.createElement('select');
     select.className = 'device-select';
     select.setAttribute('data-device-relay-mode-select', '');
     select.setAttribute('aria-label', '中继模式');
     select.disabled = Boolean(isBusy);
+
     const options = [
-      ['lan', '局域网优先（默认，同网直连）'],
-      ['cloud', '云端中继（备选，跨网兜底）'],
+      ['lan', onlineCount > 0 ? `局域网优先（默认，${onlineCount} 台在线）` : '局域网优先（默认，同网直连）'],
     ];
+    const seenHosts = new Set();
+    for (const relay of relays) {
+      const hostKey = String(relay?.hostId || relay?.relayId || '').trim();
+      if (!hostKey || seenHosts.has(hostKey)) continue;
+      seenHosts.add(hostKey);
+      const labelName = String(relay?.displayName || hostKey).trim();
+      const statusTag = relay?.online
+        ? (Number(relay?.hardwareCount) > 0 ? '在线 · 已连硬件' : '在线')
+        : '离线';
+      options.push([`lan:${hostKey}`, `LAN · ${labelName}（${statusTag}）`]);
+    }
+    if (preferredHost && !seenHosts.has(preferredHost)) {
+      options.push([`lan:${preferredHost}`, `LAN · ${preferredHost}（离线）`]);
+    }
+    options.push(['cloud', '云端中继（备选，跨网兜底）']);
+
     for (const [val, label] of options) {
       const opt = document.createElement('option');
       opt.value = val;
       opt.textContent = label;
-      if (val === mode) opt.selected = true;
+      if (val === selectedValue) opt.selected = true;
       select.appendChild(opt);
     }
     select.addEventListener('change', () => {
-      const next = select.value === 'cloud' ? 'cloud' : 'lan';
-      onChange?.(next);
+      if (select.value === 'cloud') {
+        onChange?.('cloud', '');
+      } else if (select.value.startsWith('lan:')) {
+        onChange?.('lan', select.value.slice(4));
+      } else {
+        onChange?.('lan', '');
+      }
     });
     row.append(el('span', 'device-config-label', '中继'), select);
     return row;

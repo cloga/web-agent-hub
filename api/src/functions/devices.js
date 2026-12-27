@@ -4,7 +4,7 @@ const { app } = require('@azure/functions');
 const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessAgentNode, findMemberById } = require('../lib/auth');
 const { ROLES, sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
-const { sanitizeDeviceId, sanitizeCommandPayload, recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, listDevices, enqueueDeviceCommand, deleteDevice } = require('../lib/deviceRegistry');
+const { sanitizeDeviceId, sanitizeCommandPayload, recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, listDevices, projectLogicalDevices, dispatchDeviceCommand, deleteDevice } = require('../lib/deviceRegistry');
 const { validateAndBuildDeviceGrant } = require('../lib/deviceGatewayAuth');
 const { safeTokenEqual, normalizeMac, parseAllowedMacSet, selectStackChanRelayTarget, buildHubOtaResponse } = require('../lib/deviceOtaRouter');
 
@@ -77,11 +77,12 @@ async function handleGetDevices(request) {
     typeof store.listAgentNodes === 'function' ? store.listAgentNodes().catch(() => []) : [],
   ]);
   const nodeMap = new Map((Array.isArray(agentNodes) ? agentNodes : []).map((n) => [n.agentId, n]));
-  const devices = allDevices.filter((d) => canMemberAccessAgentNode(member, d.hostId, nodeMap.get(d.hostId) || null));
+  const accessibleRaw = allDevices.filter((d) => canMemberAccessAgentNode(member, d.hostId, nodeMap.get(d.hostId) || null));
+  const { devices, relays } = projectLogicalDevices(accessibleRaw);
   return {
     status: 200,
     headers: NO_STORE_HEADERS,
-    jsonBody: { ok: true, devices },
+    jsonBody: { ok: true, devices, relays },
   };
 }
 
@@ -148,12 +149,24 @@ async function handlePostDeviceCommand(request) {
     authorizedGrant = grantResult.grant;
   }
 
+  const [allDevices, agentNodes] = await Promise.all([
+    listDevices(store),
+    typeof store.listAgentNodes === 'function' ? store.listAgentNodes().catch(() => []) : [],
+  ]);
+  const nodeMap = new Map((Array.isArray(agentNodes) ? agentNodes : []).map((n) => [n.agentId, n]));
+  const accessibleRelayIds = new Set(
+    allDevices
+      .filter((d) => canMemberAccessAgentNode(member, d.hostId, nodeMap.get(d.hostId) || null))
+      .map((d) => d.deviceId),
+  );
+
   const requestedBy = member.memberId || member.displayName || member.role || '';
-  const result = await enqueueDeviceCommand(store, {
+  const result = await dispatchDeviceCommand(store, {
     deviceId,
     action: body.action,
     payload: effectivePayload,
     requestedBy,
+    accessibleRelayIds,
     ...(authorizedGrant !== undefined ? { authorizedGrant } : {}),
   });
   if (!result.ok) {
@@ -162,7 +175,12 @@ async function handlePostDeviceCommand(request) {
   return {
     status: 202,
     headers: NO_STORE_HEADERS,
-    jsonBody: { ok: true, command: result.command, deviceOnline: result.deviceOnline },
+    jsonBody: {
+      ok: true,
+      command: result.command,
+      deviceOnline: result.deviceOnline,
+      ...(Array.isArray(result.targetDeviceIds) ? { targetDeviceIds: result.targetDeviceIds } : {}),
+    },
   };
 }
 

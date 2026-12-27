@@ -14,6 +14,9 @@ const ALLOWED_DEVICE_COMMANDS = Object.freeze([
 ]);
 const ALLOWED_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
 const ALLOWED_RELAY_MODES = Object.freeze(['lan', 'cloud']);
+const ALLOWED_DEVICE_ROLES = Object.freeze(['device', 'relay']);
+const CONFIG_FANOUT_ACTIONS = new Set(['bind_compute', 'bind_session', 'set_speech_provider', 'set_volume', 'set_relay_mode']);
+const LIVE_HARDWARE_ACTIONS = new Set(['speak', 'capture_photo', 'move_head', 'set_led', 'stage_show', 'stage_control', 'bind_werewolf', 'unbind_werewolf']);
 const ALLOWED_REASONING_EFFORTS = Object.freeze(['', 'low', 'medium', 'high', 'xhigh', 'max']);
 const ALLOWED_CONTEXT_TIERS = Object.freeze(['', 'default', 'long_context']);
 const ALLOWED_TOOL_POLICIES = Object.freeze(['', 'safe_readonly', 'full_with_approval']);
@@ -55,6 +58,41 @@ function sanitizeLanUrl(raw) {
     const pathname = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
     return `${parsed.protocol}//${parsed.host}${pathname}`;
   } catch { return ''; }
+}
+
+function isLoopbackOrUnspecifiedHostname(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'localhost' || h.endsWith('.localhost')) return true;
+  if (h === '::1' || h === '::' || h === '0:0:0:0:0:0:0:0' || h === '0:0:0:0:0:0:0:1') return true;
+  if (h.startsWith('127.') || h === '0.0.0.0') return true;
+  if (h.startsWith('::ffff:127.') || h.startsWith('::ffff:7f') || h === '::ffff:0.0.0.0' || h === '::ffff:0:0') return true;
+  return false;
+}
+
+function isPrivateLanHostname(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (isLoopbackOrUnspecifiedHostname(h)) return false;
+  if (h.endsWith('.local') || h.endsWith('.lan') || h.endsWith('.home.arpa')) return true;
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if ([a, b, c, d].some((n) => n < 0 || n > 255)) return false;
+  if (a === 10) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  return false;
+}
+
+function isPrivateLanUrl(rawUrl) {
+  const clean = sanitizeLanUrl(rawUrl);
+  if (!clean) return false;
+  try {
+    const u = new URL(clean);
+    return isPrivateLanHostname(u.hostname);
+  } catch {
+    return false;
+  }
 }
 
 function sanitizeIso(raw) {
@@ -148,6 +186,38 @@ function sanitizeRelayMode(raw) {
   return ALLOWED_RELAY_MODES.includes(val) ? val : '';
 }
 
+function sanitizeDeviceRole(raw) {
+  const val = cleanText(raw, 20).toLowerCase();
+  return ALLOWED_DEVICE_ROLES.includes(val) ? val : '';
+}
+
+function isStackChanKind(kind) {
+  const norm = String(kind || 'stackchan').trim().toLowerCase();
+  return !norm || norm === 'stackchan';
+}
+
+function isStackChanRelayDevice(record) {
+  if (!record || typeof record !== 'object') return false;
+  if (!isStackChanKind(record.kind)) return false;
+  const explicit = sanitizeDeviceRole(record.role);
+  if (explicit === 'relay') return true;
+  if (explicit === 'device') return false;
+  if (!isPrivateLanUrl(record.lanUrl)) return false;
+  const id = String(record.deviceId || '').trim().toLowerCase();
+  const name = String(record.displayName || '').trim();
+  return id.startsWith('stackchan-') || /\bLAN\)\s*$/i.test(name);
+}
+
+function cleanRelayDisplayName(record) {
+  const hostId = String(record?.hostId || '').trim();
+  const rawName = String(record?.displayName || '').trim();
+  const lanMatch = rawName.match(/\(([^()]+?)\s+LAN\)\s*$/i);
+  if (lanMatch?.[1]) return lanMatch[1].trim();
+  if (hostId && !hostId.toLowerCase().startsWith('stackchan-')) return hostId;
+  const strippedId = String(record?.deviceId || '').trim().replace(/^stackchan-/i, '');
+  return strippedId || hostId || rawName || 'LAN';
+}
+
 function sanitizeSpeechVoice(raw) {
   return sanitizeSafeId(raw);
 }
@@ -205,7 +275,8 @@ function sanitizeDesiredConfig(raw) {
   const speechVoice = sanitizeSpeechVoice(raw.speechVoice);
   const volume = sanitizeVolume(raw.volume);
   const relayMode = sanitizeRelayMode(raw.relayMode);
-  if (!computeBinding && !activeSession && !speechProvider && !speechVoice && volume === null && !relayMode) return null;
+  const preferredRelayHostId = sanitizeSafeId(raw.preferredRelayHostId);
+  if (!computeBinding && !activeSession && !speechProvider && !speechVoice && volume === null && !relayMode && !preferredRelayHostId) return null;
   return {
     ...(computeBinding ? { computeBinding } : {}),
     ...(activeSession ? { activeSession } : {}),
@@ -213,6 +284,7 @@ function sanitizeDesiredConfig(raw) {
     ...(speechVoice ? { speechVoice } : {}),
     ...(volume !== null ? { volume } : {}),
     ...(relayMode ? { relayMode } : {}),
+    ...(preferredRelayHostId ? { preferredRelayHostId } : {}),
   };
 }
 
@@ -250,9 +322,14 @@ function mergeDesiredConfigFromCommand(existingRaw, action, payload) {
     });
   }
   if (action === 'set_relay_mode') {
+    const mode = payload?.mode === 'cloud' ? 'cloud' : 'lan';
+    const nextPreferred = mode === 'cloud'
+      ? ''
+      : (payload?.relayHostId !== undefined ? sanitizeSafeId(payload.relayHostId) : (cur.preferredRelayHostId || ''));
     return sanitizeDesiredConfig({
       ...cur,
-      relayMode: payload?.mode || '',
+      relayMode: mode,
+      preferredRelayHostId: nextPreferred,
     });
   }
   return sanitizeDesiredConfig(cur);
@@ -331,6 +408,7 @@ function projectDevice(record, now) {
     hostId: record.hostId || record.deviceId,
     displayName: record.displayName || record.deviceId,
     kind: record.kind || 'stackchan',
+    role: sanitizeDeviceRole(record.role) || (isStackChanRelayDevice(record) ? 'relay' : 'device'),
     version: record.version || '',
     bundleSha: record.bundleSha || '',
     connectedHardware: Array.isArray(record.connectedHardware) ? record.connectedHardware : [],
@@ -342,6 +420,7 @@ function projectDevice(record, now) {
     stage: record.stage || null,
     lanUrl: sanitizeLanUrl(record.lanUrl),
     relayMode: sanitizeRelayMode(record.desiredConfig?.relayMode) || 'lan',
+    preferredRelayHostId: sanitizeSafeId(record.desiredConfig?.preferredRelayHostId),
     speechProvider: sanitizeSpeechProvider(record.speechProvider),
     speechVoice: sanitizeSpeechVoice(record.speechVoice),
     volume: sanitizeVolume(record.volume),
@@ -453,6 +532,16 @@ function sanitizeCommandPayload(action, rawPayload) {
       return { ok: false, error: 'mode must be one of: lan, cloud.' };
     }
     out.mode = mode;
+    if (out.relayHostId !== undefined) {
+      const rawRelayHost = String(out.relayHostId || '').trim();
+      if (rawRelayHost) {
+        const cleanRelayHost = sanitizeSafeId(rawRelayHost);
+        if (!cleanRelayHost) return { ok: false, error: 'Invalid relayHostId.' };
+        out.relayHostId = cleanRelayHost;
+      } else {
+        out.relayHostId = '';
+      }
+    }
   }
   if (action === 'move_head') {
     const parseOptNum = (v) => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '') ? Number(v) : NaN);
@@ -508,13 +597,42 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
     const lastHardwareSeenAt = connectedHardware.length > 0
       ? new Date(now).toISOString()
       : (bodyLastHw && (!prevLastHw || Date.parse(bodyLastHw) >= Date.parse(prevLastHw)) ? bodyLastHw : prevLastHw);
+    const role = sanitizeDeviceRole(body?.role) || sanitizeDeviceRole(existing?.role) || '';
+    const candidateForRole = {
+      deviceId,
+      displayName: cleanText(body?.displayName, 80) || existing?.displayName || deviceId,
+      kind: cleanText(body?.kind, 40) || existing?.kind || 'stackchan',
+      role,
+      lanUrl: sanitizeLanUrl(body?.lanUrl),
+    };
+    const isRelay = isStackChanRelayDevice(candidateForRole);
+    let inheritedGrant = sanitizeAuthorizedGrant(existing?.authorizedGrant);
+    let inheritedDesired = sanitizeDesiredConfig(existing?.desiredConfig);
     const wantsRestore = body?.needsConfigRestore === true;
-    const restoreConfig = wantsRestore ? resolveRestoreConfig(existing) : null;
+    let restoreConfig = wantsRestore ? resolveRestoreConfig(existing) : null;
+    if (isRelay && (!inheritedDesired || !inheritedGrant)) {
+      const canonical = Object.values(registry.devices).find(
+        (r) => r && r.deviceId !== deviceId && isStackChanKind(r.kind) && !isStackChanRelayDevice(r),
+      );
+      if (canonical) {
+        if (!inheritedGrant && canonical.authorizedGrant) {
+          inheritedGrant = sanitizeAuthorizedGrant(canonical.authorizedGrant);
+        }
+        if (!inheritedDesired) {
+          const canonicalRestore = resolveRestoreConfig(canonical);
+          if (canonicalRestore) {
+            inheritedDesired = canonicalRestore;
+            if (wantsRestore && !restoreConfig) restoreConfig = canonicalRestore;
+          }
+        }
+      }
+    }
     const record = {
       deviceId,
       hostId: safeHostId || deviceId,
-      displayName: cleanText(body?.displayName, 80) || existing?.displayName || deviceId,
-      kind: cleanText(body?.kind, 40) || existing?.kind || 'stackchan',
+      displayName: candidateForRole.displayName,
+      kind: candidateForRole.kind,
+      ...(role ? { role } : {}),
       version: cleanText(body?.version, 40),
       bundleSha: cleanText(body?.bundleSha, 64),
       connectedHardware,
@@ -523,14 +641,14 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       computeBinding: restoreConfig?.computeBinding ?? sanitizeComputeBinding(body?.computeBinding),
       werewolf: sanitizeWerewolf(body?.werewolf),
       stage: sanitizeStage(body?.stage),
-      lanUrl: sanitizeLanUrl(body?.lanUrl),
+      lanUrl: candidateForRole.lanUrl,
       speechProvider: restoreConfig?.speechProvider || sanitizeSpeechProvider(body?.speechProvider),
       speechVoice: restoreConfig?.speechVoice ?? sanitizeSpeechVoice(body?.speechVoice),
       volume: restoreConfig?.volume !== undefined ? restoreConfig.volume : sanitizeVolume(body?.volume),
       voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),
       updateStatus: sanitizeUpdateStatus(body?.updateStatus),
-      authorizedGrant: sanitizeAuthorizedGrant(existing?.authorizedGrant),
-      desiredConfig: sanitizeDesiredConfig(existing?.desiredConfig),
+      authorizedGrant: inheritedGrant,
+      desiredConfig: inheritedDesired,
       lastSeenAt: new Date(now).toISOString(),
       pendingCommands: [],
     };
@@ -553,6 +671,272 @@ async function getDevice(store, deviceId, { now = Date.now() } = {}) {
   const registry = normalizeRegistry((await store.getDeviceRegistry())?.value);
   const existing = registry.devices[safeDeviceId];
   return existing ? projectDevice(existing, now) : null;
+}
+
+function toRelaySummary(record) {
+  return {
+    relayId: record.deviceId,
+    hostId: record.hostId || record.deviceId,
+    displayName: cleanRelayDisplayName(record),
+    lanUrl: sanitizeLanUrl(record.lanUrl),
+    online: Boolean(record.online),
+    hardwareCount: Array.isArray(record.connectedHardware) ? record.connectedHardware.length : 0,
+    version: record.version || '',
+    lastSeenAt: record.lastSeenAt || '',
+  };
+}
+
+function mergeConnectedHardware(records) {
+  const byId = new Map();
+  for (const rec of records) {
+    if (!rec?.online || !Array.isArray(rec.connectedHardware)) continue;
+    for (const hw of rec.connectedHardware) {
+      if (!hw?.id) continue;
+      const prev = byId.get(hw.id);
+      const prevMs = Date.parse(prev?.lastSeenAt || '') || 0;
+      const curMs = Date.parse(hw.lastSeenAt || '') || 0;
+      if (!prev || curMs >= prevMs) byId.set(hw.id, hw);
+    }
+  }
+  return [...byId.values()].slice(0, 8);
+}
+
+function pickLatestIso(values) {
+  let bestIso = '';
+  let bestMs = -Infinity;
+  for (const raw of values) {
+    const iso = sanitizeIso(raw);
+    if (!iso) continue;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms) && ms > bestMs) {
+      bestMs = ms;
+      bestIso = iso;
+    }
+  }
+  return bestIso;
+}
+
+function pickActiveRelay(relays, { relayMode = 'lan', preferredRelayHostId = '', boundHostId = '' } = {}) {
+  const online = relays.filter((r) => r.online);
+  if (online.length === 0) return null;
+  const withHw = online
+    .filter((r) => r.hardwareCount > 0)
+    .sort((a, b) => (Date.parse(b.lastSeenAt || '') || 0) - (Date.parse(a.lastSeenAt || '') || 0));
+  if (withHw.length > 0) return withHw[0];
+  if (relayMode === 'cloud') return null;
+  if (preferredRelayHostId) {
+    const pref = online.find((r) => r.hostId === preferredRelayHostId || r.relayId === preferredRelayHostId);
+    if (pref) return pref;
+  }
+  if (boundHostId) {
+    const bound = online.find((r) => r.hostId === boundHostId || r.relayId === boundHostId);
+    if (bound) return bound;
+  }
+  return online[0];
+}
+
+function projectLogicalDevices(rawDevices) {
+  const list = Array.isArray(rawDevices) ? rawDevices : [];
+  const otherDevices = [];
+  const physicalStackchans = [];
+  const relayRecords = [];
+
+  for (const d of list) {
+    if (!isStackChanKind(d?.kind)) {
+      otherDevices.push(d);
+    } else if (isStackChanRelayDevice(d)) {
+      relayRecords.push(d);
+    } else {
+      physicalStackchans.push(d);
+    }
+  }
+
+  const relays = relayRecords
+    .map(toRelaySummary)
+    .sort((a, b) => (Number(b.online) - Number(a.online))
+      || (b.hardwareCount - a.hardwareCount)
+      || String(a.displayName || '').localeCompare(String(b.displayName || ''))
+      || String(a.relayId || '').localeCompare(String(b.relayId || '')));
+
+  if (relayRecords.length === 0) {
+    return { devices: list, relays: [] };
+  }
+
+  const attachRelays = (primary, { forceCanonicalName = false } = {}) => {
+    const allSources = [primary, ...relayRecords];
+    const relayMode = sanitizeRelayMode(primary.relayMode) || 'lan';
+    const preferredRelayHostId = sanitizeSafeId(primary.preferredRelayHostId);
+    const activeRelay = pickActiveRelay(relays, {
+      relayMode,
+      preferredRelayHostId,
+      boundHostId: primary.computeBinding?.hostId || '',
+    });
+    const hwRelayRecord = relayRecords.find((r) => r.online && Array.isArray(r.connectedHardware) && r.connectedHardware.length > 0) || null;
+    const activeRelayRecord = activeRelay ? relayRecords.find((r) => r.deviceId === activeRelay.relayId) || null : null;
+    const firstOnlineRelay = relays.find((r) => r.online) || null;
+    const mergedHardware = mergeConnectedHardware(allSources);
+    const lastHardwareSeenAt = pickLatestIso(allSources.map((r) => r.lastHardwareSeenAt));
+    const anyOnline = Boolean(primary.online || relays.some((r) => r.online));
+    const bestOfflineAge = anyOnline
+      ? 0
+      : Math.min(...allSources.map((r) => (typeof r.offlineAgeMs === 'number' ? r.offlineAgeMs : Infinity)));
+
+    return {
+      ...primary,
+      role: 'device',
+      displayName: forceCanonicalName ? 'StackChan' : (primary.displayName || 'StackChan'),
+      online: anyOnline,
+      offlineAgeMs: Number.isFinite(bestOfflineAge) ? bestOfflineAge : primary.offlineAgeMs,
+      connectedHardware: mergedHardware,
+      lastHardwareSeenAt,
+      lanUrl: activeRelay?.lanUrl || firstOnlineRelay?.lanUrl || primary.lanUrl || '',
+      version: primary.version || activeRelay?.version || firstOnlineRelay?.version || '',
+      computeBinding: primary.computeBinding || activeRelayRecord?.computeBinding || null,
+      activeSession: primary.activeSession || activeRelayRecord?.activeSession || null,
+      speechProvider: primary.speechProvider || activeRelayRecord?.speechProvider || '',
+      speechVoice: primary.speechVoice || activeRelayRecord?.speechVoice || '',
+      volume: primary.volume !== null && primary.volume !== undefined ? primary.volume : (activeRelayRecord?.volume ?? null),
+      stage: hwRelayRecord?.stage || primary.stage || activeRelayRecord?.stage || null,
+      werewolf: hwRelayRecord?.werewolf || primary.werewolf || activeRelayRecord?.werewolf || null,
+      voiceCommands: hwRelayRecord?.voiceCommands || primary.voiceCommands || activeRelayRecord?.voiceCommands || null,
+      relayMode,
+      preferredRelayHostId,
+      activeRelay,
+      relays,
+    };
+  };
+
+  let projectedStackchans;
+  if (physicalStackchans.length > 0) {
+    const primaryIdx = Math.max(0, physicalStackchans.findIndex((d) => d.deviceId === 'stackchan'));
+    projectedStackchans = physicalStackchans.map((d, idx) => (idx === primaryIdx ? attachRelays(d) : { ...d, relays: [], activeRelay: null }));
+  } else {
+    const sortedRelays = [...relayRecords].sort((a, b) => {
+      const aHw = a.online && Array.isArray(a.connectedHardware) && a.connectedHardware.length > 0 ? 1 : 0;
+      const bHw = b.online && Array.isArray(b.connectedHardware) && b.connectedHardware.length > 0 ? 1 : 0;
+      if (bHw !== aHw) return bHw - aHw;
+      const aBound = a.computeBinding?.hostId || a.activeSession?.sessionId ? 1 : 0;
+      const bBound = b.computeBinding?.hostId || b.activeSession?.sessionId ? 1 : 0;
+      if (bBound !== aBound) return bBound - aBound;
+      if (Number(b.online) !== Number(a.online)) return Number(b.online) - Number(a.online);
+      return (Date.parse(b.lastSeenAt || '') || 0) - (Date.parse(a.lastSeenAt || '') || 0);
+    });
+    projectedStackchans = [attachRelays(sortedRelays[0], { forceCanonicalName: true })];
+  }
+
+  const devices = [...otherDevices, ...projectedStackchans].sort((a, b) => (Number(b.online) - Number(a.online))
+    || String(a.displayName || '').localeCompare(String(b.displayName || ''))
+    || String(a.deviceId || '').localeCompare(String(b.deviceId || '')));
+
+  return { devices, relays };
+}
+
+async function dispatchDeviceCommand(store, {
+  deviceId,
+  action,
+  payload = {},
+  requestedBy = '',
+  authorizedGrant,
+  accessibleRelayIds = null,
+  now = Date.now(),
+}) {
+  const safeDeviceId = sanitizeDeviceId(deviceId);
+  if (!safeDeviceId) return { ok: false, status: 400, error: 'Invalid deviceId.' };
+  if (typeof action !== 'string' || !ALLOWED_DEVICE_COMMANDS.includes(action)) {
+    return { ok: false, status: 400, error: 'Unsupported device command action.' };
+  }
+  const checked = sanitizeCommandPayload(action, payload);
+  if (!checked.ok) return { ok: false, status: 400, error: checked.error };
+  const allowSet = accessibleRelayIds instanceof Set ? accessibleRelayIds : null;
+
+  for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
+    const current = await store.getDeviceRegistry();
+    const registry = normalizeRegistry(current?.value);
+    const existing = registry.devices[safeDeviceId];
+    if (!existing) return { ok: false, status: 404, error: 'Device not found.' };
+
+    const isStackChan = isStackChanKind(existing.kind);
+    const siblingRelays = isStackChan
+      ? Object.values(registry.devices).filter((r) => r
+        && r.deviceId !== safeDeviceId
+        && isStackChanRelayDevice(r)
+        && (!allowSet || allowSet.has(r.deviceId)))
+      : [];
+
+    const isOnline = (rec) => {
+      const ms = Date.parse(rec?.lastSeenAt || '');
+      return Boolean(Number.isFinite(ms) && now - ms <= DEVICE_ONLINE_WINDOW_MS);
+    };
+
+    let targetIds = [safeDeviceId];
+    if (siblingRelays.length > 0) {
+      if (CONFIG_FANOUT_ACTIONS.has(action)) {
+        targetIds = [safeDeviceId, ...siblingRelays.map((r) => r.deviceId)];
+      } else if (action === 'trigger_update') {
+        const reqRelay = sanitizeDeviceId(checked.payload?.relayId || '');
+        if (reqRelay && siblingRelays.some((r) => r.deviceId === reqRelay)) {
+          targetIds = [reqRelay];
+        } else {
+          targetIds = [safeDeviceId, ...siblingRelays.filter(isOnline).map((r) => r.deviceId)];
+        }
+      } else if (LIVE_HARDWARE_ACTIONS.has(action)) {
+        const candidates = [existing, ...siblingRelays];
+        const onlineCandidates = candidates.filter(isOnline);
+        const withHw = onlineCandidates
+          .filter((r) => Array.isArray(r.connectedHardware) && r.connectedHardware.length > 0)
+          .sort((a, b) => (Date.parse(b.lastSeenAt || '') || 0) - (Date.parse(a.lastSeenAt || '') || 0));
+        if (withHw.length > 0) {
+          targetIds = [withHw[0].deviceId];
+        } else {
+          const relayMode = sanitizeRelayMode(existing.desiredConfig?.relayMode) || 'lan';
+          const prefHost = sanitizeSafeId(existing.desiredConfig?.preferredRelayHostId);
+          const onlineRelays = siblingRelays
+            .filter(isOnline)
+            .sort((a, b) => (Date.parse(b.lastSeenAt || '') || 0) - (Date.parse(a.lastSeenAt || '') || 0));
+          const prefRelay = prefHost
+            ? onlineRelays.find((r) => r.hostId === prefHost || r.deviceId === prefHost)
+            : null;
+          if (!isOnline(existing) && onlineRelays.length > 0) {
+            targetIds = [(prefRelay || onlineRelays[0]).deviceId];
+          } else if (relayMode === 'lan' && onlineRelays.length > 0) {
+            targetIds = [(prefRelay || onlineRelays[0]).deviceId];
+          }
+        }
+      }
+    }
+
+    const command = {
+      commandId: `cmd_${crypto.randomBytes(8).toString('hex')}`,
+      action,
+      payload: checked.payload,
+      requestedBy: cleanText(requestedBy, 80),
+      createdAt: new Date(now).toISOString(),
+    };
+
+    let anyTargetOnline = false;
+    for (const tid of targetIds) {
+      const rec = registry.devices[tid];
+      if (!rec) continue;
+      const fresh = (Array.isArray(rec.pendingCommands) ? rec.pendingCommands : []).filter((c) => isCommandFresh(c, now));
+      const nextGrant = authorizedGrant !== undefined
+        ? sanitizeAuthorizedGrant(authorizedGrant)
+        : sanitizeAuthorizedGrant(rec.authorizedGrant);
+      const seedDesired = rec.desiredConfig || resolveRestoreConfig(rec);
+      const nextDesiredConfig = mergeDesiredConfigFromCommand(seedDesired, action, checked.payload);
+      registry.devices[tid] = {
+        ...rec,
+        authorizedGrant: nextGrant,
+        desiredConfig: nextDesiredConfig,
+        pendingCommands: [...fresh, command].slice(-MAX_PENDING_COMMANDS_PER_DEVICE),
+      };
+      if (isOnline(rec)) anyTargetOnline = true;
+    }
+
+    if (await store.saveDeviceRegistry(current?.etag, registry)) {
+      return { ok: true, command, deviceOnline: anyTargetOnline, targetDeviceIds: targetIds };
+    }
+  }
+  return { ok: false, status: 409, error: 'Device registry updated concurrently. Please retry.' };
 }
 
 async function listDevices(store, { now = Date.now() } = {}) {
@@ -732,7 +1116,10 @@ async function getDeviceAuthorizedGrant(store, deviceId) {
 
 module.exports = {
   DEVICE_ONLINE_WINDOW_MS, MAX_DEVICES, MAX_PENDING_COMMANDS_PER_DEVICE,
-  ALLOWED_DEVICE_COMMANDS, ALLOWED_SPEECH_PROVIDERS,
-  sanitizeDeviceId, sanitizeLanUrl, sanitizeCommandPayload,
-  recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, listDevices, enqueueDeviceCommand, recordDeviceCreatedSession, recordDeviceRolloverSession, migrateMemberDeviceRolloverGrants, deleteDevice,
+  ALLOWED_DEVICE_COMMANDS, ALLOWED_SPEECH_PROVIDERS, ALLOWED_RELAY_MODES, ALLOWED_DEVICE_ROLES,
+  sanitizeDeviceId, sanitizeLanUrl, isLoopbackOrUnspecifiedHostname, isPrivateLanHostname, isPrivateLanUrl,
+  sanitizeDeviceRole, isStackChanRelayDevice, cleanRelayDisplayName, projectLogicalDevices,
+  sanitizeCommandPayload,
+  recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, listDevices, enqueueDeviceCommand, dispatchDeviceCommand,
+  recordDeviceCreatedSession, recordDeviceRolloverSession, migrateMemberDeviceRolloverGrants, deleteDevice,
 };

@@ -299,6 +299,7 @@
         if (payload.voice !== undefined) device.speechVoice = String(payload.voice || '');
       } else if (res.ok && action === 'set_relay_mode' && payload?.mode) {
         device.relayMode = payload.mode === 'cloud' ? 'cloud' : 'lan';
+        device.preferredRelayHostId = device.relayMode === 'cloud' ? '' : String(payload.relayHostId || '');
       } else if (res.ok && action === 'bind_session' && payload?.sessionId) {
         const matched = sessions.find((s) => s.sessionId === payload.sessionId);
         device.activeSession = { sessionId: payload.sessionId, alias: matched?.title || payload.sessionId };
@@ -512,7 +513,12 @@
 
     const relayRow = window.DeviceWorkspaceUi?.buildRelayModeRow?.(device, {
       isBusy,
-      onChange: (mode) => sendCommand(device, 'set_relay_mode', { mode }, mode === 'cloud' ? '已切换为云端中继（备选）' : '已切换为局域网优先（默认）'),
+      onChange: (mode, relayHostId = '') => {
+        const msg = mode === 'cloud'
+          ? '已切换为云端中继（备选）'
+          : (relayHostId ? `已指定 LAN 中继：${relayHostId}` : '已切换为局域网优先（默认）');
+        sendCommand(device, 'set_relay_mode', { mode, relayHostId }, msg);
+      },
     });
     if (relayRow) grid.appendChild(relayRow);
 
@@ -531,6 +537,10 @@
     const { presence, badge: statusText, hardware: hwLabel } = window.DeviceWorkspaceUi.getPresenceLabels(device, false);
     badges.appendChild(createEl('span', `device-pill is-${presence}`, statusText));
     badges.appendChild(createEl('span', 'device-pill', hwLabel));
+    if (!isCamera && device.activeRelay?.online) {
+      const relayLabel = String(device.activeRelay.displayName || device.activeRelay.hostId || 'LAN').trim();
+      badges.appendChild(createEl('span', 'device-pill', `LAN · ${relayLabel}`));
+    }
     if (device.version) {
       badges.appendChild(createEl('span', 'device-pill is-version', `v${String(device.version).replace(/^v/i, '')}`));
     }
