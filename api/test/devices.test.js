@@ -374,7 +374,6 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
 
   // DELETE /api/devices/{deviceId}: enforces Owner auth, validates ID, removes device cleanly
   assert.equal((await handleDeleteDevice({ headers: {}, params: { deviceId: 'pi-host' } })).status, 401);
-  const kidHeaders = { cookie: `hub_session=${signSessionToken('kid')}` };
   assert.equal((await handleDeleteDevice({ headers: kidHeaders, params: { deviceId: 'pi-host' } })).status, 403);
   assert.equal((await handleDeleteDevice({ headers: memberHeaders, params: { deviceId: '..' } })).status, 400);
   assert.equal((await handleDeleteDevice({ headers: memberHeaders, params: { deviceId: 'missing-dev' } })).status, 404);
