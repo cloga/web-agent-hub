@@ -597,6 +597,10 @@
 
         <section id="game-room-view" class="game-room-view hidden" aria-label="Agent 游戏房"></section>
 
+        <section id="device-workspace-view" class="device-workspace-view hidden" aria-label="外设工作台">
+          <div id="device-control-popover" class="device-workspace-shell"></div>
+        </section>
+
         <div id="mcp-notice-bar" class="mcp-notice-bar hidden" role="status" aria-live="polite"></div>
 
         <div id="approval-banner" class="approval-banner hidden" role="dialog" aria-label="操作确认">
@@ -886,10 +890,6 @@
           </form>
         </footer>
       </main>
-    </div>
-
-    <div id="device-control-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="外设控制">
-      <div id="device-control-popover" class="modal-card device-modal-card"></div>
     </div>
 
     <div id="admin-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="设置">
@@ -1670,6 +1670,7 @@
     <script src="/super-master-policy-ui.js" defer></script>
     <script src="/peer-controls-ui.js" defer></script>
     <script src="/phase-pagination.js" defer></script>
+    <script src="/device-workspace.js" defer></script>
     <script src="/device-control.js" defer></script>
     <script src="/capability-vault.js" defer></script>
     <script src="/app.js" defer></script>
