@@ -589,3 +589,77 @@ test('contracts & error recovery: generation object, followup callbacks, host on
   assert.equal(noMergeStateRes.jsonBody.merged, true);
   assert.equal(noMergeStateRes.jsonBody.mergeCommitSha, 'b'.repeat(40));
 });
+
+test('EmitFollowupWake wakes an already wake_pending hook (marked inline by routeVerifiedFollowup) and respects active lease', async () => {
+  const env = { HUB_DURABLE_BRIDGE_SECRET: SECRET, HUB_PUBLIC_URL: 'https://ai.cloga.cc' };
+  const store = createMemoryStore({
+    roomId: 'room-wake',
+    workOrderId: 'wo-wake',
+    status: 'completed',
+    verificationStatus: 'verified',
+    followupHook: {
+      followupId: 'fu-wake-pending',
+      status: 'wake_pending',
+      wakeOnTerminal: true,
+      preconditionSatisfied: true,
+      wakeLeaseUntil: 0,
+      fallbackBackoffUntil: 0,
+      wakeAttempts: 0,
+    },
+  });
+  let markCalls = 0;
+  let wakeCalls = 0;
+  const res = await handleDurableWorkflowAction(
+    makeRequest(makeSignedBody({
+      roomId: 'room-wake',
+      workOrderId: 'wo-wake',
+      action: DURABLE_LIVE_ACTIONS.EMIT_FOLLOWUP_WAKE,
+      idempotencyKey: 'k-wake-pending-1',
+    })),
+    {
+      store,
+      env,
+      nowMs: NOW_MS,
+      markFollowupWakePending: async () => { markCalls += 1; return { triggered: true }; },
+      wakeWorkOrderFollowup: async ({ order }) => {
+        wakeCalls += 1;
+        assert.equal(order.followupHook.status, 'wake_pending');
+      },
+    },
+  );
+  assert.equal(res.status, 200);
+  assert.equal(res.jsonBody.wakeupTriggered, true);
+  assert.equal(markCalls, 0);
+  assert.equal(wakeCalls, 1);
+
+  // Active lease prevents duplicate wake
+  const leasedStore = createMemoryStore({
+    roomId: 'room-wake-2',
+    workOrderId: 'wo-wake-2',
+    status: 'completed',
+    verificationStatus: 'verified',
+    followupHook: {
+      followupId: 'fu-wake-leased',
+      status: 'wake_pending',
+      wakeLeaseUntil: NOW_MS + 30_000,
+    },
+  });
+  let leasedWakeCalls = 0;
+  const leasedRes = await handleDurableWorkflowAction(
+    makeRequest(makeSignedBody({
+      roomId: 'room-wake-2',
+      workOrderId: 'wo-wake-2',
+      action: DURABLE_LIVE_ACTIONS.EMIT_FOLLOWUP_WAKE,
+      idempotencyKey: 'k-wake-leased-1',
+    })),
+    {
+      store: leasedStore,
+      env,
+      nowMs: NOW_MS,
+      wakeWorkOrderFollowup: async () => { leasedWakeCalls += 1; },
+    },
+  );
+  assert.equal(leasedRes.status, 200);
+  assert.equal(leasedRes.jsonBody.wakeupTriggered, false);
+  assert.equal(leasedWakeCalls, 0);
+});

@@ -1687,7 +1687,15 @@ function createRoomBatchReconciler({
       const processRegularBatch = async (orders) => {
         for (let order of orders) {
           checkDeadline();
-          if (order.orchestrationEngine === 'durable_v1' && order.durableShadowMode !== true) { regularCursor = checkpoint.afterOrderId = order.workOrderId; continue; }
+          if (order.orchestrationEngine === 'durable_v1' && order.durableShadowMode !== true) {
+            regularCursor = checkpoint.afterOrderId = order.workOrderId;
+            if (!order.stoppedAt && order.verificationStatus !== 'stopped'
+              && order.followupHook && ['wake_pending', 'enqueued', 'received'].includes(order.followupHook.status)) {
+              await runFollowupReconcile(order);
+              if (checkpoint.followups.length >= ROOM_SWEEP_MAX_FOLLOWUPS) await flushCheckpointedFollowups();
+            }
+            continue;
+          }
           try {
             const repaired = await reconcileClosedHumanBoundary(store, order);
             if (repaired) {
