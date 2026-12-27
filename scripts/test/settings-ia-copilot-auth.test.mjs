@@ -340,16 +340,21 @@ test('Composer quota section gates 添加 / 管理 Copilot 账号 → button to 
   f2.section.render({ host: copilotHost, session: { sessionId: 's1' }, key: 'k1' }, 'Autopilot');
   assert.equal(f2.details.querySelector('#composer-copilot-manage-accounts-btn'), null, 'hidden for non-owner');
 
-  // Owner + DSH -> hidden when no usage observed
+  // Owner + DSH without shared peer -> hidden (never shows manage button)
   const f3 = makeFixture(true);
   f3.section.render({ host: { hostId: 'dsh-1', adapterType: 'dsh', online: true }, session: { sessionId: 's1' }, key: 'k1' }, 'Autopilot');
-  assert.equal(f3.group.classList.contains('hidden'), true, 'DSH section stays hidden before usage is observed');
+  assert.equal(f3.group.classList.contains('hidden'), true, 'DSH section stays hidden without shared Copilot quota peer');
   assert.equal(f3.details.querySelector('#composer-copilot-manage-accounts-btn'), null, 'hidden for DSH');
 });
 
-test('Composer quota section renders Session Token Usage for DSH only after usage is observed and omits Copilot quota/account UI', () => {
+test('DSH sessions reuse same-machine Copilot subscription quota for github-copilot models and omit noisy token-only panels', () => {
   const { document } = createFakeDom();
-  const { createCopilotQuotaSection } = loadComposerMenus(document);
+  const {
+    createCopilotQuotaSection,
+    isDshUsingCopilotModel,
+    findSameMachineCopilotQuotaPeer,
+    resolveCopilotQuotaContext,
+  } = loadComposerMenus(document);
 
   const group = document.createElement('div');
   const arc = document.createElement('circle'); arc.className = 'copilot-quota-arc';
@@ -365,37 +370,121 @@ test('Composer quota section renders Session Token Usage for DSH only after usag
     onManageAccounts: () => {},
   });
 
-  const dshContext = {
-    host: {
-      hostId: 'dsh-1',
-      adapterType: 'dsh',
-      online: true,
-      copilotAccounts: { accounts: [{ login: 'octocat' }] },
-      copilotQuota: { fetchedAt: new Date().toISOString(), quotaSnapshots: { premium_interactions: { remainingPercentage: 2 } } },
-    },
-    session: { sessionId: 'dsh-s1' },
-    key: 'dsh-key-1',
+  const nowIso = new Date().toISOString();
+  const resetIso = '2027-01-01T00:00:00.000Z';
+  const dshHost = {
+    hostId: 'dsh-1',
+    displayName: 'Home DSH',
     adapterType: 'dsh',
+    online: true,
+    machineGroupId: 'mg_home_1',
+    models: ['github-copilot/claude-sonnet-4', 'volcengine/doubao-1.5-pro'],
+  };
+  const offlinePeer = {
+    hostId: 'cp-offline',
+    displayName: 'Offline Copilot',
+    adapterType: 'copilot-cli',
+    online: false,
+    machineGroupId: 'mg_home_1',
+    copilotQuota: {
+      fetchedAt: nowIso,
+      quotaSnapshots: {
+        premium_interactions: { remainingPercentage: 80, usedRequests: 60, entitlementRequests: 300, resetDate: resetIso },
+      },
+    },
+  };
+  const onlinePeer = {
+    hostId: 'cp-online',
+    displayName: 'Home Copilot CLI',
+    adapterType: 'copilot-cli',
+    online: true,
+    machineGroupId: 'mg_home_1',
+    copilotAccounts: { activeAccount: 'octocat', accounts: [{ login: 'octocat' }] },
+    copilotQuota: {
+      fetchedAt: nowIso,
+      account: 'octocat',
+      quotaSnapshots: {
+        premium_interactions: { remainingPercentage: 4, usedRequests: 288, entitlementRequests: 300, resetDate: resetIso },
+      },
+    },
+  };
+  const otherMachinePeer = {
+    hostId: 'cp-other',
+    displayName: 'Other Machine Copilot',
+    adapterType: 'copilot-cli',
+    online: true,
+    machineGroupId: 'mg_other_2',
+    copilotQuota: onlinePeer.copilotQuota,
   };
 
-  // Before usage is observed: hidden, no More button badge
-  section.render(dshContext, '执行模式：Autopilot');
-  assert.equal(group.classList.contains('hidden'), true);
-  assert.equal(details.children.length, 0);
-  assert.equal(button.dataset.quotaState, undefined);
+  // 1. Model detection: github-copilot/* -> true, auto with github-copilot default -> true, volcengine/* / deepseek/* -> false
+  assert.equal(isDshUsingCopilotModel(dshHost, { preferredModel: 'github-copilot/gpt-5' }), true);
+  assert.equal(isDshUsingCopilotModel(dshHost, { chatPreferences: { model: { value: { mode: 'automatic' } } } }), true);
+  assert.equal(isDshUsingCopilotModel(dshHost, { preferredModel: 'volcengine/doubao-1.5-pro' }), false);
+  assert.equal(isDshUsingCopilotModel(dshHost, { chatPreferences: { model: { value: { mode: 'pinned', id: 'deepseek/deepseek-chat' } } } }), false);
+  assert.equal(isDshUsingCopilotModel({ ...dshHost, models: ['volcengine/doubao-1.5-pro', 'github-copilot/gpt-5'] }, {}), false);
 
-  // After usage is observed (even at >= 95% context fill): visible with Session Token Usage, no Copilot quota/account UI, no More alert badge
+  // 2. Same-machine peer selection prefers online peer and ignores other machines / missing quota
+  assert.equal(findSameMachineCopilotQuotaPeer(dshHost, [dshHost, offlinePeer, onlinePeer, otherMachinePeer]), onlinePeer);
+  assert.equal(findSameMachineCopilotQuotaPeer(dshHost, [dshHost, otherMachinePeer]), null);
+  assert.equal(findSameMachineCopilotQuotaPeer(dshHost, [dshHost, { ...onlinePeer, copilotQuota: null }]), null);
+  assert.equal(resolveCopilotQuotaContext({
+    session: { sessionId: 'dsh-s1', hostId: 'dsh-1', preferredModel: 'github-copilot/gpt-5' },
+    host: dshHost, hosts: [dshHost, offlinePeer, onlinePeer], memberId: 'm1', selectedModel: '',
+  })?.sharedQuotaPeer, onlinePeer);
+  assert.equal(resolveCopilotQuotaContext({
+    session: { sessionId: 'dsh-s1', hostId: 'dsh-1', preferredModel: 'volcengine/doubao-1.5-pro' },
+    host: dshHost, hosts: [dshHost, onlinePeer], memberId: 'm1', selectedModel: '',
+  }), null);
+
+  // 3. DSH + github-copilot/* + online same-machine peer -> renders shared Copilot subscription quota + More alert, no account switcher/manage button
   section.remember('dsh-key-1', { currentTokens: 96000, contextLimit: 100000, inputTokens: 96000, outputTokens: 1200 }, 1000);
-  section.render(dshContext, '执行模式：Autopilot');
+  section.render({
+    host: dshHost,
+    session: { sessionId: 'dsh-s1', preferredModel: 'github-copilot/claude-sonnet-4' },
+    key: 'dsh-key-1',
+    adapterType: 'dsh',
+    sharedQuotaPeer: onlinePeer,
+  }, '执行模式：Autopilot');
   assert.equal(group.classList.contains('hidden'), false);
-  assert.equal(heading.textContent, '会话 Token 用量');
+  assert.equal(heading.textContent, 'Copilot 配额 · 同机共享（Home Copilot CLI）');
+  assert.equal(group.dataset.quotaState, 'critical');
   assert.equal(arc.getAttribute('stroke-dasharray'), '96 100');
-  const texts = details.children.map((el) => el.textContent);
-  assert.ok(texts.some((t) => t.includes('当前会话上下文') && t.includes('96,000 / 100,000 tokens')), `expected context line, got ${JSON.stringify(texts)}`);
-  assert.ok(texts.some((t) => t.includes('最近一次模型调用') && t.includes('96,000 / 1,200 tokens')), `expected turn line, got ${JSON.stringify(texts)}`);
+  assert.equal(button.dataset.quotaState, 'critical', 'More button shows low/exhausted alert for shared Copilot quota');
+  assert.ok(button.getAttribute('aria-label').includes('即将用尽'), `expected alert in aria-label, got ${button.getAttribute('aria-label')}`);
+  const sharedTexts = details.children.map((el) => el.textContent);
+  assert.ok(sharedTexts.some((t) => t.includes('Premium requests') && t.includes('剩余 4%') && t.includes('288 / 300 次') && t.includes('重置 ')),
+    `expected real subscription quota line, got ${JSON.stringify(sharedTexts)}`);
+  assert.ok(!sharedTexts.some((t) => t.includes('当前会话上下文') || t.includes('最近一次模型调用')),
+    `DSH shared quota should not show noisy token-only lines: ${JSON.stringify(sharedTexts)}`);
   assert.equal(details.querySelector('#composer-copilot-account-select'), null, 'no Copilot account select for DSH');
   assert.equal(details.querySelector('#composer-copilot-manage-accounts-btn'), null, 'no Copilot manage button for DSH');
-  assert.ok(!texts.some((t) => /Premium requests|暂无配额数据|宿主离线|配额/.test(t)), `unexpected Copilot quota copy in ${JSON.stringify(texts)}`);
-  assert.equal(button.dataset.quotaState, undefined, 'no false Copilot quota alert badge on More button for DSH');
+
+  // 4. DSH without shared peer (or non-Copilot model -> null context): stays hidden even when session token usage was remembered
+  section.render({
+    host: dshHost,
+    session: { sessionId: 'dsh-s1', preferredModel: 'volcengine/doubao-1.5-pro' },
+    key: 'dsh-key-1',
+    adapterType: 'dsh',
+  }, '执行模式：Autopilot');
+  assert.equal(group.classList.contains('hidden'), true, 'no noisy token-only panel when DSH has no shared Copilot quota');
+  assert.equal(details.children.length, 0);
+  assert.equal(button.dataset.quotaState, undefined);
   assert.equal(button.getAttribute('aria-label'), '更多 · 执行模式：Autopilot');
+
+  // 5. copilot-cli session remains 100% intact (subscription quota + account switcher + manage button + token usage lines)
+  section.remember('cp-key-1', { currentTokens: 12000, tokenLimit: 128000, inputTokens: 8000, outputTokens: 500 }, 2000);
+  section.render({
+    host: onlinePeer,
+    session: { sessionId: 'cp-s1' },
+    key: 'cp-key-1',
+    adapterType: 'copilot-cli',
+  }, '执行模式：Autopilot');
+  assert.equal(group.classList.contains('hidden'), false);
+  assert.equal(heading.textContent, 'Copilot 配额 · @octocat');
+  assert.ok(details.querySelector('#composer-copilot-account-select'), 'copilot-cli keeps account switcher');
+  assert.ok(details.querySelector('#composer-copilot-manage-accounts-btn'), 'copilot-cli keeps manage accounts button');
+  const cpTexts = details.children.map((el) => el.textContent);
+  assert.ok(cpTexts.some((t) => t.includes('Premium requests') && t.includes('288 / 300 次')), `expected quota line for copilot-cli: ${JSON.stringify(cpTexts)}`);
+  assert.ok(cpTexts.some((t) => t.includes('当前会话上下文') && t.includes('12,000 / 128,000 tokens')), `copilot-cli keeps session usage lines: ${JSON.stringify(cpTexts)}`);
 });

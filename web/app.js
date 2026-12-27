@@ -7870,7 +7870,7 @@
     readonly: { label: '只读聊天', desc: '仅问答不修改文件' },
   };
 
-  const { bindComposerMenu, closeComposerMenu, createCopilotQuotaSection, createCopilotFleetSection, createRelaySessionController } = window.HubComposerMenus;
+  const { bindComposerMenu, closeComposerMenu, createCopilotQuotaSection, resolveCopilotQuotaContext, createCopilotFleetSection, createRelaySessionController } = window.HubComposerMenus;
   const fleetAdapterFor = (s) => (s ? (getHostInfo(s.hostId)?.adapterType || s.agentType) : getHostInfo(state.selectedHostId)?.adapterType) || '';
   const fleetSection = createCopilotFleetSection({
     menu: els.composerMoreMenu, button: els.composerMoreBtn, chip: document.getElementById('composer-fleet-chip'), getActiveSession, getAdapterType: fleetAdapterFor, onChange: () => renderCopilotQuota(),
@@ -7894,11 +7894,11 @@
 
   function copilotQuotaContext(session) {
     if (embedMode || !session || isRoomSession(session) || session.archivedAt || state.member?.role !== 'owner') return null;
-    const host = getHostInfo(session.hostId);
-    const adapterType = host?.adapterType || session.agentType;
-    return adapterType === 'copilot-cli' || adapterType === 'dsh'
-      ? { key: JSON.stringify([state.member.memberId, session.sessionId, session.hostId, session.runnerEpoch || 1]), host, session, adapterType }
-      : null;
+    return resolveCopilotQuotaContext({
+      session, host: getHostInfo(session.hostId), hosts: state.hosts, memberId: state.member.memberId,
+      pendingModel: savingComposerPreferences.get(`${session.sessionId}:model`),
+      selectedModel: session.sessionId === state.activeSessionId ? state.selectedModel : '',
+    });
   }
 
   function renderCopilotQuota() {

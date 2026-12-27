@@ -57,6 +57,53 @@
     });
   }
 
+  function hasValidCopilotQuota(quota) {
+    const ok = (q) => Boolean(q && typeof q === 'object' && Number.isFinite(Date.parse(q.fetchedAt))
+      && q.quotaSnapshots && typeof q.quotaSnapshots === 'object'
+      && Object.values(q.quotaSnapshots).some((e) => e && typeof e === 'object'
+        && (e.isUnlimitedEntitlement || Number.isFinite(e.remainingPercentage))));
+    return ok(quota) || Boolean(quota?.byAccount && typeof quota.byAccount === 'object'
+      && Object.values(quota.byAccount).some(ok));
+  }
+
+  function isDshUsingCopilotModel(host, session, selectedModel = '') {
+    const pref = session?.chatPreferences?.model?.value;
+    const raw = pref?.mode === 'pinned' ? pref.id : pref?.mode === 'automatic' ? '' : (session?.preferredModel || selectedModel || '');
+    const model = String(raw || '').trim().toLowerCase();
+    if (model && model !== 'auto') return model.startsWith('github-copilot/');
+    const ids = (Array.isArray(host?.models) ? host.models : [])
+      .map((m) => (typeof m === 'string' ? m : String(m?.id || m?.name || '')).trim().toLowerCase())
+      .filter((id) => id && id !== 'auto');
+    if (!ids.some((id) => id.startsWith('github-copilot/'))) return false;
+    const defProvider = String(host?.defaultProvider || '').trim().toLowerCase();
+    return defProvider ? defProvider === 'github-copilot' : String(host?.defaultModel || ids[0] || '').trim().toLowerCase().startsWith('github-copilot/');
+  }
+
+  function findSameMachineCopilotQuotaPeer(host, hosts) {
+    const groupId = String(host?.machineGroupId || '').trim();
+    if (!groupId || !Array.isArray(hosts)) return null;
+    const peers = hosts.filter((p) => p && p.hostId !== host.hostId
+      && String(p.adapterType || '').toLowerCase() === 'copilot-cli'
+      && String(p.machineGroupId || '').trim() === groupId
+      && hasValidCopilotQuota(p.copilotQuota));
+    if (!peers.length) return null;
+    peers.sort((a, b) => (Number(Boolean(b.online)) - Number(Boolean(a.online)))
+      || ((Date.parse(b.copilotQuota?.fetchedAt) || 0) - (Date.parse(a.copilotQuota?.fetchedAt) || 0)));
+    return peers[0];
+  }
+
+  function resolveCopilotQuotaContext({ session, host, hosts, memberId, pendingModel, selectedModel }) {
+    const adapterType = String(host?.adapterType || session?.agentType || '').toLowerCase();
+    const key = JSON.stringify([memberId, session.sessionId, session.hostId, session.runnerEpoch || 1]);
+    if (adapterType === 'copilot-cli') return { key, host, session, adapterType };
+    if (adapterType !== 'dsh') return null;
+    const effSession = pendingModel ? { ...session, chatPreferences: { ...session.chatPreferences, model: { value: pendingModel } } } : session;
+    const activeModel = pendingModel?.mode === 'pinned' ? pendingModel.id : pendingModel?.mode === 'automatic' ? '' : selectedModel;
+    if (!isDshUsingCopilotModel(host, effSession, activeModel)) return null;
+    const sharedQuotaPeer = findSameMachineCopilotQuotaPeer(host, hosts);
+    return sharedQuotaPeer ? { key, host, session, adapterType, sharedQuotaPeer } : null;
+  }
+
   function createCopilotQuotaSection({ group, menu, button, isOwner, onSelectAccount, onManageAccounts, closeMenus }) {
     const arc = group.querySelector('.copilot-quota-arc');
     const heading = group.querySelector('#copilot-quota-heading');
@@ -65,15 +112,17 @@
 
     function renderGroup(context, menuOpen) {
       details.replaceChildren();
-      if (!context) {
+      const adapterType = String(context?.adapterType || context?.host?.adapterType || context?.session?.agentType || 'copilot-cli').toLowerCase();
+      const isSharedDsh = adapterType === 'dsh' && Boolean(context?.sharedQuotaPeer && hasValidCopilotQuota(context.sharedQuotaPeer.copilotQuota));
+      if (!context || (adapterType === 'dsh' && !isSharedDsh)) {
         group.classList.add('hidden');
         delete group.dataset.quotaState;
         arc.setAttribute('stroke-dasharray', '0 100');
         if (heading) heading.textContent = 'Copilot 配额 · 宿主默认账号';
         return null;
       }
-      const { host, session, key } = context;
-      const adapterType = String(context.adapterType || host?.adapterType || session?.agentType || 'copilot-cli').toLowerCase();
+      const { host, session, key, sharedQuotaPeer } = context;
+      const quotaHost = isSharedDsh ? sharedQuotaPeer : host;
       const usage = usageBySession.get(key)?.usage;
       const addLine = (text, className = '') => {
         const line = document.createElement('div');
@@ -83,56 +132,29 @@
       };
       const pair = (first, second) => [first, second].map((n) => n === undefined ? '—' : number.format(n)).join(' / ');
       const appendUsageLines = () => {
-        if (usage?.currentTokens !== undefined || usage?.tokenLimit !== undefined) {
-          addLine(`当前会话上下文 · ${pair(usage.currentTokens, usage.tokenLimit)} tokens`);
-        }
-        if (usage?.inputTokens !== undefined || usage?.outputTokens !== undefined) {
-          addLine(`最近一次模型调用 · 输入 / 输出 ${pair(usage.inputTokens, usage.outputTokens)} tokens`);
-        }
+        if (usage?.currentTokens !== undefined || usage?.tokenLimit !== undefined) addLine(`当前会话上下文 · ${pair(usage.currentTokens, usage.tokenLimit)} tokens`);
+        if (usage?.inputTokens !== undefined || usage?.outputTokens !== undefined) addLine(`最近一次模型调用 · 输入 / 输出 ${pair(usage.inputTokens, usage.outputTokens)} tokens`);
       };
 
-      if (adapterType === 'dsh') {
-        if (!usage) {
-          group.classList.add('hidden');
-          delete group.dataset.quotaState;
-          arc.setAttribute('stroke-dasharray', '0 100');
-          if (heading) heading.textContent = '会话 Token 用量';
-          return null;
-        }
-        group.classList.remove('hidden');
-        if (heading) heading.textContent = '会话 Token 用量';
-        if (usage.currentTokens !== undefined && usage.tokenLimit !== undefined && usage.tokenLimit > 0) {
-          const pct = Math.min(100, Math.max(0, Math.round((usage.currentTokens / usage.tokenLimit) * 1000) / 10));
-          group.dataset.quotaState = pct >= 95 ? 'critical' : pct >= 80 ? 'warning' : 'normal';
-          arc.setAttribute('stroke-dasharray', `${pct} 100`);
-        } else {
-          delete group.dataset.quotaState;
-          arc.setAttribute('stroke-dasharray', '0 100');
-        }
-        if (menuOpen) appendUsageLines();
-        return null;
-      }
-
       group.classList.remove('hidden');
-      const quota = host?.copilotQuota;
-      const accountsSnap = host?.copilotAccounts;
-      const knownAccounts = Array.isArray(accountsSnap?.accounts) ? accountsSnap.accounts : [];
+      const quota = quotaHost?.copilotQuota;
+      const accountsSnap = quotaHost?.copilotAccounts;
+      const knownAccounts = !isSharedDsh && Array.isArray(accountsSnap?.accounts) ? accountsSnap.accounts : [];
       const hostCliActive = accountsSnap?.activeAccount || quota?.account || '';
-      const hostDefaultAccount = host?.defaultCopilotAccount || hostCliActive || '';
-      const sessionAccount = session?.copilotAccount || '';
+      const hostDefaultAccount = quotaHost?.defaultCopilotAccount || hostCliActive || '';
+      const sessionAccount = isSharedDsh ? '' : (session?.copilotAccount || '');
       const effectiveAccount = sessionAccount || hostDefaultAccount;
       const byAccount = quota?.byAccount && typeof quota.byAccount === 'object' ? quota.byAccount : null;
       const matchedAccountKey = effectiveAccount && byAccount
         ? Object.keys(byAccount).find((k) => k.toLowerCase() === effectiveAccount.toLowerCase()) || ''
         : '';
       const activeQuota = matchedAccountKey ? byAccount[matchedAccountKey] : quota;
-      const quotaMatchesEffective = !effectiveAccount
-        || Boolean(matchedAccountKey)
+      const quotaMatchesEffective = !effectiveAccount || Boolean(matchedAccountKey)
         || (hostCliActive && effectiveAccount.toLowerCase() === hostCliActive.toLowerCase());
       if (heading) {
-        heading.textContent = effectiveAccount
-          ? `Copilot 配额 · @${effectiveAccount}`
-          : 'Copilot 配额 · 宿主默认账号';
+        heading.textContent = isSharedDsh
+          ? `Copilot 配额 · 同机共享（${quotaHost.displayName || quotaHost.hostId || '同机节点'}）`
+          : effectiveAccount ? `Copilot 配额 · @${effectiveAccount}` : 'Copilot 配额 · 宿主默认账号';
       }
       const snapshots = activeQuota?.quotaSnapshots || {};
       const buckets = Object.keys(labels);
@@ -143,7 +165,7 @@
       const updatedAt = Date.parse(activeQuota?.fetchedAt);
       const remaining = primary?.remainingPercentage;
       const used = Number.isFinite(remaining) ? 100 - remaining : null;
-      const status = !host?.online ? 'offline' : !Number.isFinite(updatedAt) ? 'unknown'
+      const status = !quotaHost?.online ? 'offline' : !Number.isFinite(updatedAt) ? 'unknown'
         : Date.now() - updatedAt > 10 * 60_000 ? 'stale' : primary?.isUnlimitedEntitlement ? 'unlimited'
           : used === null ? 'unknown' : used >= 95 ? 'critical' : used >= 80 ? 'warning' : 'normal';
       const alert = status === 'warning' || status === 'critical' ? {
@@ -155,7 +177,7 @@
       arc.setAttribute('stroke-dasharray', `${progress} 100`);
       if (!menuOpen) return alert;
 
-      if (session && knownAccounts.length > 0 && typeof onSelectAccount === 'function') {
+      if (!isSharedDsh && session && knownAccounts.length > 0 && typeof onSelectAccount === 'function') {
         const row = document.createElement('div');
         row.className = 'copilot-account-row';
         const lbl = document.createElement('label');
@@ -220,9 +242,10 @@
         if (Number.isFinite(Date.parse(entry.resetDate))) parts.push(`重置 ${new Date(entry.resetDate).toLocaleString()}`);
         if (parts.length) addLine(`${name} · ${parts.join(' · ')}`);
       }
-      appendUsageLines();
+      if (!isSharedDsh) appendUsageLines();
       if (Number.isFinite(updatedAt)) addLine(`更新于 ${new Date(updatedAt).toLocaleString()}`, 'copilot-quota-note');
-      const canManage = (typeof isOwner === 'function' ? Boolean(isOwner()) : true)
+      const canManage = !isSharedDsh
+        && (typeof isOwner === 'function' ? Boolean(isOwner()) : true)
         && String(host?.adapterType || '').toLowerCase() === 'copilot-cli'
         && typeof onManageAccounts === 'function';
       if (canManage) {
@@ -742,6 +765,9 @@
     bindComposerMenu,
     closeComposerMenu,
     createCopilotQuotaSection,
+    isDshUsingCopilotModel,
+    findSameMachineCopilotQuotaPeer,
+    resolveCopilotQuotaContext,
     createCopilotFleetSection,
     createRelayModeSection,
     createRelaySessionController,

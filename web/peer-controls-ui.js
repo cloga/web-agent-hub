@@ -455,6 +455,7 @@
         state.selectedModel = els.modelSelect.value;
         globalThis.hubTelemetry?.record('model.switched', { sessionId: state.activeSessionId, hostId: state.selectedHostId, fromModel: prevModel, toModel: state.selectedModel || '' });
         updateModelSelectLabel();
+        renderCopilotQuota();
         try {
           localStorage.setItem(modelStorageKey(state.selectedHostId, state.selectedSubMode), state.selectedModel);
         } catch {}
