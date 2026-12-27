@@ -6,7 +6,7 @@
   const BUILTIN_DEVICE_TYPES = ['stackchan', 'camera'];
   let devices = [], sessions = [], hosts = [], speechCapabilities = null;
   let isOpen = false, isBusy = false, sectionCollapsed = false, focusSetupOnOpen = false;
-  let activeFilterKind = '', activeFilterDeviceId = '';
+  let activeFilterKind = '', activeFilterDeviceId = '', pendingDeleteDeviceId = '';
   const collapsedTypes = new Set();
   const draftBindings = new Map();
   let feedbackText = '', feedbackKind = '', feedbackTimer = null;
@@ -360,6 +360,32 @@
     }
   }
 
+  async function deleteDeviceById(device) {
+    if (isBusy || !device?.deviceId) return;
+    isBusy = true;
+    renderPopover();
+    try {
+      const res = await fetch(`/api/devices/${encodeURIComponent(device.deviceId)}`, { method: 'DELETE', credentials: 'same-origin' });
+      const data = await res.json().catch(() => null);
+      pendingDeleteDeviceId = '';
+      if (res.ok) {
+        devices = devices.filter((d) => d.deviceId !== device.deviceId);
+        draftBindings.delete(device.deviceId);
+        if (activeFilterDeviceId === device.deviceId) activeFilterDeviceId = '';
+        updateTriggerButton();
+        setFeedback(`已删除外设「${device.displayName || device.deviceId}」`, 'ok');
+      } else {
+        setFeedback(data?.error || `删除失败 (${res.status})`, 'error');
+      }
+    } catch {
+      pendingDeleteDeviceId = '';
+      setFeedback('网络错误，未能删除外设', 'error');
+    } finally {
+      isBusy = false;
+      renderPopover();
+    }
+  }
+
   function makeOption(value, label, disabled = false) {
     const opt = createEl('option', '', label);
     opt.value = value;
@@ -536,6 +562,18 @@
     actions.appendChild(makeActionBtn('在线升级', false, () => {
       sendCommand(device, 'trigger_update', {}, '已发送升级指令');
     }));
+    const isConfirmingDel = pendingDeleteDeviceId === device.deviceId;
+    const delBtn = makeActionBtn(isConfirmingDel ? '确认删除' : '删除', false, () => {
+      if (pendingDeleteDeviceId !== device.deviceId) {
+        pendingDeleteDeviceId = device.deviceId;
+        renderPopover();
+        return;
+      }
+      deleteDeviceById(device);
+    });
+    delBtn.classList.add('is-danger');
+    delBtn.dataset.deviceDelete = device.deviceId;
+    actions.appendChild(delBtn);
 
     card.appendChild(actions);
     if (!isCamera) {
@@ -582,27 +620,18 @@
 
   async function copyPromptText(text, successMsg) {
     try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(text);
-        setFeedback(successMsg, 'ok');
-        return true;
-      }
+      if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); setFeedback(successMsg, 'ok'); return true; }
     } catch { /* fallback below */ }
     try {
-      const ta = document.createElement('textarea');
-      ta.value = text;
+      const ta = Object.assign(document.createElement('textarea'), { value: text, className: 'sr-only' });
       ta.setAttribute('readonly', '');
-      ta.className = 'sr-only';
       document.body.appendChild(ta);
       ta.select();
       document.execCommand('copy');
       ta.remove();
       setFeedback(successMsg, 'ok');
       return true;
-    } catch {
-      setFeedback('复制失败，请检查浏览器剪贴板权限', 'error');
-      return false;
-    }
+    } catch { setFeedback('复制失败，请检查浏览器剪贴板权限', 'error'); return false; }
   }
 
   function buildOnboardingSection(scopeKind = '') {
@@ -611,42 +640,38 @@
     const showCamera = !scope || scope === 'camera';
     const box = createEl('details', 'device-setup-box');
     if (devices.length === 0 || focusSetupOnOpen) box.open = true;
-    const summaryText = scope === 'camera'
-      ? '接入新摄像头（USB / 山狗 / 笔记本 / RTSP）'
+    const summaryText = scope === 'camera' ? '接入新摄像头（USB / 山狗 / 笔记本 / RTSP）'
       : (scope === 'stackchan' ? '接入新 StackChan（USB-C Agent 自助刷机）' : '接入新外设（Agent 自助刷机 / 安装 Prompt）');
     box.appendChild(createEl('summary', 'device-setup-summary', summaryText));
-
     const body = createEl('div', 'device-setup-body');
     let urlInput = null;
     if (showStackChan) {
-      urlInput = document.createElement('input');
-      urlInput.type = 'url';
-      urlInput.className = 'device-setup-input';
+      urlInput = Object.assign(document.createElement('input'), {
+        type: 'url', className: 'device-setup-input', value: loadSavedGatewayUrl(),
+        placeholder: '云端网关地址（如 https://stackchan-gateway.xxx.azurecontainerapps.io）',
+      });
       urlInput.dataset.deviceGatewayUrl = '1';
-      urlInput.placeholder = '云端网关地址（如 https://stackchan-gateway.xxx.azurecontainerapps.io）';
-      urlInput.value = loadSavedGatewayUrl();
       urlInput.addEventListener('change', () => saveGatewayUrl(urlInput.value));
       body.appendChild(urlInput);
     }
-
     const row = createEl('div', 'device-setup-actions');
     if (showStackChan) {
-      const copyStackChanBtn = makeActionBtn('复制 StackChan 自助刷机 Prompt', true, () => {
+      const btn = makeActionBtn('复制 StackChan 自助刷机 Prompt', true, () => {
         const val = urlInput ? urlInput.value : loadSavedGatewayUrl();
         saveGatewayUrl(val);
         copyPromptText(buildStackChanSetupPrompt(val), '已复制 StackChan 自助刷机 Prompt，粘贴给连了 USB-C 的 Agent 即可');
       });
-      copyStackChanBtn.className = 'device-setup-btn is-primary';
-      copyStackChanBtn.dataset.copyStackchanPrompt = '1';
-      row.appendChild(copyStackChanBtn);
+      btn.className = 'device-setup-btn is-primary';
+      btn.dataset.copyStackchanPrompt = '1';
+      row.appendChild(btn);
     }
     if (showCamera) {
-      const copyCameraBtn = makeActionBtn('复制摄像头接入 Prompt', !showStackChan, () => {
+      const btn = makeActionBtn('复制摄像头接入 Prompt', !showStackChan, () => {
         copyPromptText(buildCameraSetupPrompt(), '已复制摄像头自助接入 Prompt，粘贴给接了摄像头的电脑 Agent 即可');
       });
-      copyCameraBtn.className = `device-setup-btn${showStackChan ? '' : ' is-primary'}`;
-      copyCameraBtn.dataset.copyCameraPrompt = '1';
-      row.appendChild(copyCameraBtn);
+      btn.className = `device-setup-btn${showStackChan ? '' : ' is-primary'}`;
+      btn.dataset.copyCameraPrompt = '1';
+      row.appendChild(btn);
     }
     body.appendChild(row);
     box.appendChild(body);
@@ -713,41 +738,25 @@
   }
 
   async function fetchJsonSilent(url) {
-    try {
-      const res = await fetch(url, { credentials: 'same-origin' });
-      return res.ok ? await res.json() : null;
-    } catch { return null; }
+    try { const res = await fetch(url, { credentials: 'same-origin' }); return res.ok ? await res.json() : null; } catch { return null; }
   }
 
   async function refresh() {
     const [devData, capData, sessData, hostData] = await Promise.all([
-      fetchJsonSilent('/api/devices'),
-      fetchJsonSilent('/api/speech/capabilities'),
-      fetchJsonSilent('/api/sessions'),
-      fetchJsonSilent('/api/hosts'),
+      fetchJsonSilent('/api/devices'), fetchJsonSilent('/api/speech/capabilities'),
+      fetchJsonSilent('/api/sessions'), fetchJsonSilent('/api/hosts'),
     ]);
     if (devData) devices = Array.isArray(devData.devices) ? devData.devices : [];
     if (capData?.providers && typeof capData.providers === 'object') {
       speechCapabilities = {
         defaultProvider: typeof capData.defaultProvider === 'string' ? capData.defaultProvider : 'auto',
-        providers: {
-          azure: { configured: Boolean(capData.providers.azure?.configured) },
-          volcengine: { configured: Boolean(capData.providers.volcengine?.configured) },
-        },
+        providers: { azure: { configured: Boolean(capData.providers.azure?.configured) }, volcengine: { configured: Boolean(capData.providers.volcengine?.configured) } },
       };
     }
     const remote = normalizeSessions(Array.isArray(sessData) ? sessData : sessData?.sessions);
-    if (remote.length > 0) sessions = remote;
-    else {
-      const fixtureList = getFixtureSessions();
-      if (fixtureList.length > 0) sessions = fixtureList;
-    }
+    sessions = remote.length > 0 ? remote : (getFixtureSessions().length > 0 ? getFixtureSessions() : sessions);
     const remoteHosts = normalizeHosts(Array.isArray(hostData) ? hostData : hostData?.hosts);
-    if (remoteHosts.length > 0) hosts = remoteHosts;
-    else {
-      const fixtureHosts = getFixtureHosts();
-      if (fixtureHosts.length > 0) hosts = fixtureHosts;
-    }
+    hosts = remoteHosts.length > 0 ? remoteHosts : (getFixtureHosts().length > 0 ? getFixtureHosts() : hosts);
     updateTriggerButton();
     if (isOpen) renderPopover();
     return devices;
@@ -764,18 +773,13 @@
 
   function close() {
     if (!isOpen) return;
-    isOpen = false;
-    focusSetupOnOpen = false;
-    activeFilterKind = '';
-    activeFilterDeviceId = '';
+    isOpen = false; focusSetupOnOpen = false; activeFilterKind = ''; activeFilterDeviceId = ''; pendingDeleteDeviceId = '';
     renderPopover();
   }
 
   function init() {
     const { modal } = getEls();
-    modal?.addEventListener('click', (e) => {
-      if (e.target === modal) close();
-    });
+    modal?.addEventListener('click', (e) => { if (e.target === modal) close(); });
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && isOpen) close(); });
     if (isLoggedIn()) refresh();
     setInterval(() => { if (isLoggedIn() && !document.hidden) refresh(); }, POLL_INTERVAL_MS);

@@ -7,6 +7,7 @@
     projects: ['项目', 'Projects'], newProject: ['新建项目', 'New project'],
     emptyProjects: ['点 + 新建项目', 'Use + to create a project'],
     machines: ['算力', 'Compute'],
+    manageCompute: ['管理算力节点（添加 / 删除）', 'Manage compute nodes'],
     devices: ['外设', 'Devices'],
     addDevice: ['接入新外设', 'Add device'],
     noDevices: ['暂无在线外设', 'No online devices'],

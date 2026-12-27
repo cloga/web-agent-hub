@@ -3533,12 +3533,12 @@
     const foldableMachineKeys = [];
     const visibleMachineKeys = orderedMachineGroups.map((g) => g.key);
 
-    const { section: machinesSec } = createSidebarSection({
+    const { section: machinesSec, header: machinesHead } = createSidebarSection({
       key: 'machines', className: 'machines-section', icon: createSidebarSectionIcon('server'),
       collapsed: state.machinesSectionCollapsed, count: showMachineHeaders ? orderedMachineGroups.length : groupedHosts.length,
-      setCollapsed: (value) => { state.machinesSectionCollapsed = value; },
-      hasActive: Boolean(isMachineViewActive && !hasActiveFavorite && activeLoc && activeLoc.hostId),
+      setCollapsed: (value) => { state.machinesSectionCollapsed = value; }, hasActive: Boolean(isMachineViewActive && !hasActiveFavorite && activeLoc && activeLoc.hostId),
     });
+    if (!embedMode && state.member?.role === 'owner') machinesHead.appendChild(createSidebarAddButton(nav('manageCompute'), () => openAdminModal({ tab: 'agents' })));
 
     const machinesList = document.createElement('div');
     machinesList.className = 'machine-list';

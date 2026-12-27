@@ -252,6 +252,8 @@
 .device-action-btn.is-primary:hover:not(:disabled) {
   background: var(--accent-hover); border-color: var(--accent-hover);
 }
+.device-action-btn.is-danger { color: var(--danger); border-color: var(--danger); }
+.device-action-btn.is-danger:hover:not(:disabled) { background: var(--danger); color: var(--surface); }
 .device-action-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
 .device-voice-hint {

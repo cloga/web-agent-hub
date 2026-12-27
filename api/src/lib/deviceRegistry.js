@@ -327,8 +327,24 @@ async function enqueueDeviceCommand(store, { deviceId, action, payload = {}, req
   return { ok: false, status: 409, error: 'Device registry updated concurrently. Please retry.' };
 }
 
+async function deleteDevice(store, deviceId) {
+  const safeDeviceId = sanitizeDeviceId(deviceId);
+  if (!safeDeviceId) return { ok: false, status: 400, error: 'Invalid deviceId.' };
+
+  for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
+    const current = await store.getDeviceRegistry();
+    const registry = normalizeRegistry(current?.value);
+    if (!registry.devices[safeDeviceId]) return { ok: false, status: 404, error: 'Device not found.' };
+    delete registry.devices[safeDeviceId];
+    if (await store.saveDeviceRegistry(current?.etag, registry)) {
+      return { ok: true, deleted: true, deviceId: safeDeviceId };
+    }
+  }
+  return { ok: false, status: 409, error: 'Device registry updated concurrently. Please retry.' };
+}
+
 module.exports = {
   DEVICE_ONLINE_WINDOW_MS, MAX_DEVICES, MAX_PENDING_COMMANDS_PER_DEVICE,
   ALLOWED_DEVICE_COMMANDS, ALLOWED_SPEECH_PROVIDERS,
-  sanitizeDeviceId, sanitizeLanUrl, recordDeviceHeartbeat, getDevice, listDevices, enqueueDeviceCommand,
+  sanitizeDeviceId, sanitizeLanUrl, recordDeviceHeartbeat, getDevice, listDevices, enqueueDeviceCommand, deleteDevice,
 };

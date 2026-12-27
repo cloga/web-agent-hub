@@ -4,7 +4,7 @@ const { app } = require('@azure/functions');
 const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessAgentNode } = require('../lib/auth');
 const { ROLES } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
-const { sanitizeDeviceId, recordDeviceHeartbeat, getDevice, listDevices, enqueueDeviceCommand } = require('../lib/deviceRegistry');
+const { sanitizeDeviceId, recordDeviceHeartbeat, getDevice, listDevices, enqueueDeviceCommand, deleteDevice } = require('../lib/deviceRegistry');
 
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 
@@ -105,6 +105,27 @@ async function handlePostDeviceCommand(request) {
   };
 }
 
+async function handleDeleteDevice(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
+  if (member.role !== ROLES.OWNER) return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Owner role required.' } };
+
+  const deviceId = request.params?.deviceId || '';
+  if (!sanitizeDeviceId(deviceId)) {
+    return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid deviceId.' } };
+  }
+  const store = getStore();
+  const result = await deleteDevice(store, deviceId);
+  if (!result.ok) {
+    return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error } };
+  }
+  return {
+    status: 200,
+    headers: NO_STORE_HEADERS,
+    jsonBody: { ok: true, deleted: true, deviceId: result.deviceId },
+  };
+}
+
 app.http('postDeviceHeartbeat', {
   methods: ['POST'],
   authLevel: 'anonymous',
@@ -126,8 +147,16 @@ app.http('postDeviceCommand', {
   handler: handlePostDeviceCommand,
 });
 
+app.http('deleteDevice', {
+  methods: ['DELETE'],
+  authLevel: 'anonymous',
+  route: 'devices/{deviceId}',
+  handler: handleDeleteDevice,
+});
+
 module.exports = {
   handlePostDeviceHeartbeat,
   handleGetDevices,
   handlePostDeviceCommand,
+  handleDeleteDevice,
 };

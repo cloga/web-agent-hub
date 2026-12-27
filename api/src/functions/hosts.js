@@ -999,8 +999,9 @@ async function handleAdminDeleteAgent(request) {
   if (!agentId) return { status: 400, jsonBody: { error: 'Invalid agentId.' } };
 
   const store = getStore();
+  const hadHost = typeof store.getHost === 'function' ? Boolean(await store.getHost(agentId)) : false;
   const deleted = await store.deleteAgentNode(agentId);
-  if (!deleted) return { status: 404, jsonBody: { error: '未找到该 Agent 节点。' } };
+  if (!deleted && !hadHost) return { status: 404, jsonBody: { error: '未找到该 Agent 节点。' } };
 
   return {
     status: 200,
