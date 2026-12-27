@@ -1,6 +1,33 @@
-import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage } from './protocol.mjs';
+import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage, buildMcpRequest } from './protocol.mjs';
 import { extractSpokenSentences } from './spokenFilter.mjs';
 import { sendDownlinkAudio } from './audioCodec.mjs';
+
+export function createVolumeController({ initialVolume = 70, devices } = {}) {
+  const parsed = Number(initialVolume);
+  let volume = Number.isFinite(parsed) ? Math.max(0, Math.min(100, Math.round(parsed))) : 70;
+  let seq = 1;
+  const syncDevice = (device, vol = volume) => {
+    if (device?.mcpSupported && device?.conn?.readyState === 'open') {
+      device.conn.sendJson(buildMcpRequest(seq++, 'tools/call', { name: 'self.audio_speaker.set_volume', arguments: { volume: vol } }));
+      return true;
+    }
+    return false;
+  };
+  return {
+    getVolume: () => volume,
+    syncDevice,
+    setVolume(rawVolume) {
+      const num = Number(rawVolume);
+      if (rawVolume === '' || rawVolume === null || rawVolume === undefined || !Number.isFinite(num)) {
+        return { ok: false, error: 'volume must be a number between 0 and 100.' };
+      }
+      volume = Math.max(0, Math.min(100, Math.round(num)));
+      let syncedDevices = 0;
+      if (devices) { for (const dev of devices.values()) { if (syncDevice(dev, volume)) syncedDevices += 1; } }
+      return { ok: true, volume, syncedDevices };
+    },
+  };
+}
 
 export async function speakToDevice(
   device,
@@ -9,6 +36,7 @@ export async function speakToDevice(
     emotion = 'neutral',
     style = '',
     voice = '',
+    volume = null,
     audio = null,
     pan = null,
     signal = null,
@@ -39,6 +67,7 @@ export async function speakToDevice(
     encodeFrame: encodeStackChanFrame,
     opusMsgType: STACKCHAN_MSG.OPUS,
     codec: audioCodec,
+    volume,
     signal,
     logger,
     pacing: downlinkPacing,

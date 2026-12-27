@@ -360,6 +360,7 @@
       { id: 'stop_speaking', title: '立即打断', examples: ['闭嘴', '停一下', '别说了'] },
       { id: 'switch_speech_provider', title: '切换语音引擎', examples: ['切换语音到火山', '切换语音到Azure', '切换语音到自动'] },
       { id: 'switch_voice', title: '切换音色', examples: ['换个音色', '换男声', '换女声'] },
+      { id: 'set_volume', title: '调节音量', examples: ['大声点', '小声点', '音量调到50', '静音'] },
       { id: 'werewolf_control', title: '狼人杀模式', examples: ['玩狼人杀', '退出狼人杀'] },
     ],
     layer2: [
@@ -394,12 +395,37 @@
     return box;
   }
 
+  function buildVolumeRow(device, { isBusy = false, onChange = null } = {}) {
+    const curVol = Number.isFinite(Number(device?.volume)) ? Math.max(0, Math.min(100, Math.round(Number(device.volume)))) : 70;
+    const row = el('div', 'device-config-row');
+    const val = el('span', 'device-volume-value', `${curVol}%`);
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.min = '0';
+    slider.max = '100';
+    slider.step = '5';
+    slider.value = String(curVol);
+    slider.className = 'device-volume-slider';
+    slider.setAttribute('data-device-volume-slider', '');
+    slider.setAttribute('aria-label', '扬声器音量');
+    slider.disabled = Boolean(isBusy);
+    slider.addEventListener('input', () => { val.textContent = `${slider.value}%`; });
+    slider.addEventListener('change', () => {
+      const nextVol = Math.max(0, Math.min(100, Math.round(Number(slider.value) || 0)));
+      device.volume = nextVol;
+      onChange?.(nextVol);
+    });
+    row.append(el('span', 'device-config-label', '音量'), slider, val);
+    return row;
+  }
+
   window.DeviceWorkspaceUi = {
     renderLivePane,
     loadSessionFeed,
     clearCache,
     buildOnboardingSection,
     buildVoiceCommandCheatSheet,
+    buildVolumeRow,
     buildStackChanSetupPrompt,
     buildCameraSetupPrompt,
   };

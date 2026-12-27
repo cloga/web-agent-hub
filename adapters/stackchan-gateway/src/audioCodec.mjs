@@ -262,6 +262,7 @@ export async function transcodeAudioToOpusPackets(audioBuffer, {
   channels = 1,
   frameDurationMs = 60,
   bitrate = '24k',
+  volume = null,
   ffmpegBin = process.env.FFMPEG_BIN || 'ffmpeg',
   timeoutMs = DEFAULT_TIMEOUT_MS,
   spawnImpl = spawn,
@@ -271,8 +272,12 @@ export async function transcodeAudioToOpusPackets(audioBuffer, {
   const safeRate = Math.max(8000, Math.min(48000, Math.floor(Number(sampleRate) || 16000)));
   const safeChannels = Math.max(1, Math.min(2, Math.floor(Number(channels) || 1)));
   const safeFrameMs = [2.5, 5, 10, 20, 40, 60].includes(Number(frameDurationMs)) ? Number(frameDurationMs) : 60;
+  const volNum = volume !== null && volume !== undefined && volume !== '' ? Number(volume) : NaN;
+  const volFilter = Number.isFinite(volNum) && Math.round(volNum) < 100
+    ? ['-af', `volume=${(Math.max(0, Math.min(100, volNum)) / 100).toFixed(2)}`]
+    : [];
   const ogg = await runFfmpegPipe(
-    ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-c:a', 'libopus', '-ar', String(safeRate), '-ac', String(safeChannels), '-frame_duration', String(safeFrameMs), '-b:a', String(bitrate || '24k'), '-application', 'voip', '-f', 'ogg', 'pipe:1'],
+    ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', ...volFilter, '-c:a', 'libopus', '-ar', String(safeRate), '-ac', String(safeChannels), '-frame_duration', String(safeFrameMs), '-b:a', String(bitrate || '24k'), '-application', 'voip', '-f', 'ogg', 'pipe:1'],
     buf,
     { ffmpegBin, timeoutMs, spawnImpl },
   );
@@ -355,6 +360,7 @@ export async function sendDownlinkAudio(device, audioBuffer, {
   encodeFrame,
   opusMsgType,
   codec = null,
+  volume = null,
   signal = null,
   logger = console,
   pacing = true,
@@ -385,6 +391,7 @@ export async function sendDownlinkAudio(device, audioBuffer, {
         sampleRate: device.audioSampleRate || 16000,
         channels: device.audioChannels || 1,
         frameDurationMs,
+        ...(device?.mcpSupported !== true && volume !== null && volume !== undefined ? { volume } : {}),
       });
       if (Array.isArray(packets) && packets.length > 0) {
         let sent = 0;

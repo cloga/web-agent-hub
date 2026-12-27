@@ -508,6 +508,9 @@
       }),
     );
     grid.appendChild(voiceRow);
+
+    const volRow = window.DeviceWorkspaceUi?.buildVolumeRow?.(device, { isBusy, onChange: (v) => sendCommand(device, 'set_volume', { volume: v }, `已下发音量调整 (${v}%)`) });
+    if (volRow) grid.appendChild(volRow);
     return grid;
   }
 

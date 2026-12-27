@@ -350,6 +350,14 @@
 }
 .device-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .device-select:disabled { opacity: 0.55; cursor: not-allowed; }
+.device-volume-slider {
+  flex: 1 1 120px; min-width: 0; max-width: 100%; height: 30px;
+  accent-color: var(--accent); cursor: pointer;
+}
+.device-volume-value {
+  flex: 0 0 38px; text-align: right; font-size: 12px;
+  font-variant-numeric: tabular-nums; color: var(--text-muted);
+}
 .device-config-btn { flex-shrink: 0; }
 
 .device-actions { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }

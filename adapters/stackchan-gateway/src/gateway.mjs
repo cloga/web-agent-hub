@@ -9,7 +9,7 @@ import { createWerewolfClient } from './werewolfClient.mjs';
 import { createWerewolfController } from './werewolfBridge.mjs';
 import { createStageHub, parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
-import { speakToDevice as deliverSpeechToDevice } from './deviceSpeaker.mjs';
+import { speakToDevice as deliverSpeechToDevice, createVolumeController } from './deviceSpeaker.mjs';
 import { createAutoListenVad } from './vad.mjs';
 import { getVoiceCommandCatalog, parseLayer1VoiceCommand, executeLayer1VoiceCommand, dispatchTurnWithPhaseFollow } from './voiceCommands.mjs';
 import {
@@ -177,6 +177,7 @@ export function createStackChanGateway(options = {}) {
       speechConfigured: Boolean(speechProvider?.configured),
       speechProvider: getSpeechProvider(),
       speechVoice: getSpeechVoice(),
+      volume: getVolume(),
       voiceCommands: getVoiceCommandCatalog(),
       lastDiagnostics: { ...lastDiagnostics },
       werewolf: werewolf.getState(),
@@ -208,15 +209,12 @@ export function createStackChanGateway(options = {}) {
     return resolved;
   }
 
+  const volumeCtrl = createVolumeController({ initialVolume: options.initialVolume ?? process.env.STACKCHAN_SPEAKER_VOLUME, devices });
+  const { getVolume, setVolume } = volumeCtrl;
+
   function speakToDevice(device, text, opts = {}) {
     return deliverSpeechToDevice(device, text, {
-      ...opts,
-      speechProvider,
-      audioCodec,
-      downlinkPacing,
-      downlinkPrebufferFrames,
-      lastDiagnostics,
-      logger,
+      ...opts, volume: getVolume(), speechProvider, audioCodec, downlinkPacing, downlinkPrebufferFrames, lastDiagnostics, logger,
     });
   }
 
@@ -505,7 +503,7 @@ export function createStackChanGateway(options = {}) {
       if (layer1Cmd.matched) {
         await executeLayer1VoiceCommand(layer1Cmd, {
           device, signal: abortController.signal, stage, werewolf, unbindWerewolf, sessionRouter, hubClient,
-          getSpeechProvider, getSpeechVoice, setSpeechProvider, speakToDevice, buildEmotionMessage,
+          getSpeechProvider, getSpeechVoice, setSpeechProvider, getVolume, setVolume, speakToDevice, buildEmotionMessage,
         });
         return;
       }
@@ -570,6 +568,7 @@ export function createStackChanGateway(options = {}) {
     if (msg.type === 'hello') {
       const ap = msg.audioParams;
       device.protocolVersion = msg.version;
+      device.mcpSupported = Boolean(msg.features?.mcp);
       if (msg.version === 1 && device.conn.url?.pathname !== '/stackChan/ws') {
         device.usesStackChanFrames = false;
       }
@@ -591,6 +590,7 @@ export function createStackChanGateway(options = {}) {
           frame_duration: device.audioFrameDurationMs || 60,
         },
       }));
+      if (device.mcpSupported) volumeCtrl.syncDevice(device);
     } else if (msg.type === 'session' && msg.action === 'bind') {
       const bound = sessionRouter.bindSession(msg.sessionId || msg.alias || '', {
         alias: msg.sessionId && msg.alias ? msg.alias : '',
@@ -772,7 +772,7 @@ export function createStackChanGateway(options = {}) {
   });
 
   return {
-    start, stop, getStatus, getSpeechProvider, setSpeechProvider, getPipelineMode, setPipelineMode, setDevicePipelineMode, bindSession, bindCompute,
+    start, stop, getStatus, getSpeechProvider, setSpeechProvider, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, bindSession, bindCompute,
     speak, capturePhoto, emoteMove, bindWerewolf: werewolf.bindGame, unbindWerewolf,
     stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
     stageShow: stage.show, stageControl: stage.control, getStageState: stage.getState,

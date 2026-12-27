@@ -26,6 +26,7 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'stop_speaking', title: '立即打断', examples: Object.freeze(['闭嘴', '停一下', '别说了']) }),
     Object.freeze({ id: 'switch_speech_provider', title: '切换语音引擎', examples: Object.freeze(['切换语音到火山', '切换语音到Azure', '切换语音到自动']) }),
     Object.freeze({ id: 'switch_voice', title: '切换音色', examples: Object.freeze(['换个音色', '换男声', '换女声']) }),
+    Object.freeze({ id: 'set_volume', title: '调节音量', examples: Object.freeze(['大声点', '小声点', '音量调到50', '静音']) }),
     Object.freeze({ id: 'werewolf_control', title: '狼人杀模式', examples: Object.freeze(['玩狼人杀', '退出狼人杀']) }),
   ]),
   layer2: Object.freeze([
@@ -52,6 +53,27 @@ export function pickNextVoice(provider, currentVoice = '', preference = 'next') 
   return { provider: normProvider, voice: next.id, label: next.label };
 }
 
+const ZH_DIGITS = Object.freeze({ 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 });
+
+function parseVolumeNumber(raw) {
+  const s = String(raw || '').trim().replace(/[%％分格]$/u, '');
+  if (!s) return null;
+  if (/^\d{1,3}$/.test(s)) {
+    const n = Number(s);
+    return n >= 0 && n <= 100 ? n : null;
+  }
+  if (s === '一百' || s === '满' || s === '最大') return 100;
+  if (s === '零' || s === '最小') return 0;
+  if (s === '一半') return 50;
+  const m = s.match(/^([一二两三四五六七八九])?十([一二两三四五六七八九])?$/u);
+  if (m) {
+    const tens = m[1] ? ZH_DIGITS[m[1]] : 1;
+    const ones = m[2] ? ZH_DIGITS[m[2]] : 0;
+    return tens * 10 + ones;
+  }
+  return Object.prototype.hasOwnProperty.call(ZH_DIGITS, s) ? ZH_DIGITS[s] : null;
+}
+
 export function parseLayer1VoiceCommand(transcript, {
   sessionRouter = null,
   parseSpeechVoiceCommand = null,
@@ -63,8 +85,22 @@ export function parseLayer1VoiceCommand(transcript, {
 
   // Short-sentence local fast-intercept commands (<=16 chars) to prevent false positives in normal chat
   if (cleaned.length <= LAYER1_MAX_CHARS) {
-    if (/^(?:闭嘴|停一下|停下来|别说了|不要说了|停止播报|停止|静音|安静|stop|shut\s*up)$/iu.test(cleaned)) {
+    if (/^(?:闭嘴|停一下|停下来|别说了|不要说了|停止播报|停止|安静|stop|shut\s*up)$/iu.test(cleaned)) {
       return { matched: true, command: 'stop_speaking' };
+    }
+    if (/^(?:静音|音量归零|关掉声音|mute)$/iu.test(cleaned)) {
+      return { matched: true, command: 'set_volume', volume: 0 };
+    }
+    if (/^(?:请|帮我)?(?:音量|声音)(?:调大|放大|加大|升高|大一点|大点|加)|^(?:大声(?:一点|点)|声音大(?:一点|点)|volume\s*up)$/iu.test(cleaned)) {
+      return { matched: true, command: 'set_volume', delta: 15 };
+    }
+    if (/^(?:请|帮我)?(?:音量|声音)(?:调小|放小|减小|降低|小一点|小点|减)|^(?:小声(?:一点|点)|轻一点|声音小(?:一点|点)|volume\s*down)$/iu.test(cleaned)) {
+      return { matched: true, command: 'set_volume', delta: -15 };
+    }
+    const volMatch = cleaned.match(/^(?:请|帮我)?(?:把)?(?:音量|声音)(?:调到|设为|调成|调至|设置为|开到)?\s*([0-9一二两三四五六七八九十百零〇最大小满半]+[%％]?)$|^(?:set\s+)?volume\s+(?:to\s+)?(\d{1,3})%?$/iu);
+    if (volMatch) {
+      const parsedVol = parseVolumeNumber(volMatch[1] || volMatch[2]);
+      if (parsedVol !== null) return { matched: true, command: 'set_volume', volume: parsedVol };
     }
     if (/^(?:请|帮我)?(?:新开(?:一个)?(?:对话|会话)|开启?新阶段|换个话题|重新开始|start\s+(?:new\s+)?(?:chat|phase))$/iu.test(cleaned)) {
       return { matched: true, command: 'new_phase' };
@@ -118,6 +154,8 @@ export async function executeLayer1VoiceCommand(cmd, {
   getSpeechProvider,
   getSpeechVoice,
   setSpeechProvider,
+  getVolume,
+  setVolume,
   speakToDevice,
   buildEmotionMessage,
 } = {}) {
@@ -125,6 +163,21 @@ export async function executeLayer1VoiceCommand(cmd, {
     case 'stop_speaking':
       device.conn.sendJson(buildEmotionMessage('neutral'));
       return true;
+    case 'set_volume': {
+      const current = typeof getVolume === 'function' ? getVolume() : 70;
+      const target = cmd.volume !== undefined ? cmd.volume : Math.max(0, Math.min(100, current + (cmd.delta || 0)));
+      const res = typeof setVolume === 'function' ? setVolume(target) : { ok: false, error: 'Volume control unsupported.' };
+      if (!res.ok) {
+        await speakToDevice(device, `调节音量失败：${res.error}`, { emotion: 'sad', signal });
+        return true;
+      }
+      if (res.volume === 0) {
+        device.conn.sendJson(buildEmotionMessage('neutral'));
+      } else {
+        await speakToDevice(device, `音量已调到 ${res.volume}%`, { emotion: 'happy', signal });
+      }
+      return true;
+    }
     case 'stage_control':
       stage.control({ action: cmd.action });
       await speakToDevice(device, '好的，已执行副屏操作。', { emotion: 'happy', signal });
