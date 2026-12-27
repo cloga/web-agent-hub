@@ -304,6 +304,18 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     const isHead = String(req?.method || 'GET').toUpperCase() === 'HEAD';
     const rangeHeader = req?.headers?.range;
 
+    const streamFile = (opts) => {
+      const readStream = fs.createReadStream(realFile, opts);
+      readStream.on('error', () => {
+        if (!res.headersSent) sendError(res, 500, 'Failed to read media file');
+        else if (!res.destroyed) res.destroy();
+      });
+      res.on('close', () => {
+        if (!readStream.destroyed) readStream.destroy();
+      });
+      return readStream.pipe(res);
+    };
+
     if (rangeHeader) {
       const parsed = parseByteRange(rangeHeader, stat.size);
       if (parsed.invalid) {
@@ -315,11 +327,11 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
         'Content-Range': `bytes ${parsed.start}-${parsed.end}/${stat.size}`,
         'Content-Length': parsed.end - parsed.start + 1,
       });
-      return isHead ? res.end() : fs.createReadStream(realFile, { start: parsed.start, end: parsed.end }).pipe(res);
+      return isHead ? res.end() : streamFile({ start: parsed.start, end: parsed.end });
     }
 
     res.writeHead(200, { ...baseHeaders, 'Content-Length': stat.size });
-    return isHead ? res.end() : fs.createReadStream(realFile).pipe(res);
+    return isHead ? res.end() : streamFile();
   }
 
   function close() {

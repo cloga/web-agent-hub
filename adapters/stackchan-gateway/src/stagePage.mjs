@@ -269,11 +269,21 @@ export function renderStageJs() {
     stageMain.appendChild(box);
   }
 
+  const stageToken = new URLSearchParams(window.location.search).get('token') || '';
+
+  function resolveMediaSrc(rawUrl) {
+    const url = String(rawUrl || '');
+    if (stageToken && url.startsWith('/stage/media/') && !url.includes('?')) {
+      return url + '?token=' + encodeURIComponent(stageToken);
+    }
+    return url;
+  }
+
   function renderVideo() {
     const wrap = el('div', 'media-stage');
     if (currentState.title) wrap.appendChild(el('div', 'media-title', currentState.title));
     const video = el('video', 'media-element');
-    video.src = currentState.url || '';
+    video.src = resolveMediaSrc(currentState.url);
     video.controls = true;
     video.playsInline = true;
     video.autoplay = Boolean(currentState.autoplay);
@@ -288,7 +298,7 @@ export function renderStageJs() {
     const wrap = el('div', 'media-stage');
     if (currentState.title) wrap.appendChild(el('div', 'media-title', currentState.title));
     const img = el('img', 'media-element');
-    img.src = currentState.url || '';
+    img.src = resolveMediaSrc(currentState.url);
     img.alt = currentState.title || 'Stage image';
     wrap.appendChild(img);
     stageMain.appendChild(wrap);
@@ -412,9 +422,8 @@ export function renderStageJs() {
   }
 
   function connect() {
-    const token = new URLSearchParams(window.location.search).get('token') || '';
     const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = wsProto + '//' + window.location.host + '/stage/ws' + (token ? '?token=' + encodeURIComponent(token) : '');
+    const wsUrl = wsProto + '//' + window.location.host + '/stage/ws' + (stageToken ? '?token=' + encodeURIComponent(stageToken) : '');
     setConnState('', '连接中...');
     ws = new WebSocket(wsUrl);
     ws.addEventListener('open', () => { reconnectDelay = 1000; setConnState('connected', '已连接'); });

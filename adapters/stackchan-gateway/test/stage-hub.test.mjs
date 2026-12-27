@@ -305,6 +305,8 @@ describe('stagePage CSP and static guarantees', () => {
     const js = renderStageJs();
     assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(js), false);
     assert.equal(js.includes('/stage/ws'), true);
+    assert.equal(js.includes('/stage/media/'), true);
+    assert.equal(js.includes('resolveMediaSrc'), true);
     assert.equal(js.includes('stage.human_action'), true);
     assert.doesNotThrow(() => new Function(js));
   });
