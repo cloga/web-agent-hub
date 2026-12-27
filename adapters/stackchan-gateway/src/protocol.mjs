@@ -199,6 +199,7 @@ export function parseXiaozhiJson(rawText) {
 
 export function buildHelloReply({
   sessionId,
+  version = 2,
   audioParams = {
     format: 'opus',
     sample_rate: 16000,
@@ -206,10 +207,11 @@ export function buildHelloReply({
     frame_duration: 60,
   },
 } = {}) {
+  const safeVersion = Number.isInteger(Number(version)) && Number(version) > 0 ? Number(version) : 2;
   return {
     type: 'hello',
     transport: 'websocket',
-    version: 2,
+    version: safeVersion,
     ...(sessionId ? { session_id: sessionId } : {}),
     audio_params: audioParams,
   };

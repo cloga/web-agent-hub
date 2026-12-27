@@ -1,8 +1,15 @@
 import { spawn } from 'node:child_process';
+import { wrapPcm16AsWav } from './speech.mjs';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const OGG_CAPTURE_PATTERN = Buffer.from('OggS', 'ascii');
+const DEFAULT_PREBUFFER_FRAMES = 3;
+
+const defaultSleep = (ms) => new Promise((resolve) => {
+  const timer = setTimeout(resolve, Math.max(0, ms));
+  timer.unref?.();
+});
 
 // Precomputed Ogg CRC-32 lookup table (polynomial 0x04C11DB7, MSB-first, no reflection).
 const OGG_CRC_TABLE = new Uint32Array(256);
@@ -272,6 +279,34 @@ export async function transcodeAudioToOpusPackets(audioBuffer, {
   return extractOpusPacketsFromOgg(ogg);
 }
 
+export function isWavBuffer(buf) {
+  if (!buf || buf.length < 12) return false;
+  return (
+    buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 &&
+    buf[8] === 0x57 && buf[9] === 0x41 && buf[10] === 0x56 && buf[11] === 0x45
+  );
+}
+
+function abortableSleep(ms, signal, sleepImpl = defaultSleep) {
+  const waitMs = Math.max(0, Number(ms) || 0);
+  if (waitMs <= 0 || signal?.aborted) return Promise.resolve();
+  if (sleepImpl !== defaultSleep || !signal || typeof signal.addEventListener !== 'function') {
+    return sleepImpl(waitMs, signal);
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, waitMs);
+    timer.unref?.();
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
  * Decode uplink device audio chunks to PCM16 when the device negotiated Opus.
  * Falls back cleanly to raw concatenation when non-Opus or when ffmpeg is unavailable.
@@ -295,7 +330,25 @@ export async function prepareUplinkPcm16(chunks, device = {}, { codec = null, lo
 }
 
 /**
- * Encode and stream downlink TTS audio (MP3/WAV/OGG) as 60ms Opus packets when the device expects Opus.
+ * Decode uplink device audio chunks (Opus -> 16kHz mono PCM16) and wrap as RIFF/WAVE for STT.
+ */
+export async function prepareUplinkWav(chunks, device = {}, { codec = null, logger = console } = {}) {
+  const sampleRate = Math.max(8000, Math.min(48000, Math.floor(Number(device?.audioSampleRate) || 16000)));
+  const channels = Math.max(1, Math.min(2, Math.floor(Number(device?.audioChannels) || 1)));
+  const contentType = `audio/wav; codecs=audio/pcm; samplerate=${sampleRate}`;
+  const raw = await prepareUplinkPcm16(chunks, device, { codec, logger });
+  if (raw.length === 0) {
+    return { wav: Buffer.alloc(0), pcmBytes: 0, sampleRate, channels, contentType };
+  }
+  if (isWavBuffer(raw)) {
+    return { wav: raw, pcmBytes: Math.max(0, raw.length - 44), sampleRate, channels, contentType };
+  }
+  const wav = wrapPcm16AsWav(raw, { sampleRate, channels, bitsPerSample: 16 });
+  return { wav, pcmBytes: raw.length, sampleRate, channels, contentType };
+}
+
+/**
+ * Encode and stream downlink TTS audio (MP3/WAV/OGG) as paced 60ms Opus packets when the device expects Opus.
  * Uses raw binary frames for xiaozhi-esp32 clients or StackChan binary envelopes when `device.usesStackChanFrames` is true.
  */
 export async function sendDownlinkAudio(device, audioBuffer, {
@@ -304,12 +357,19 @@ export async function sendDownlinkAudio(device, audioBuffer, {
   codec = null,
   signal = null,
   logger = console,
+  pacing = true,
+  prebufferFrames = DEFAULT_PREBUFFER_FRAMES,
+  sleepImpl = defaultSleep,
+  nowImpl = Date.now,
 } = {}) {
   const buf = Buffer.isBuffer(audioBuffer) ? audioBuffer : Buffer.from(audioBuffer || []);
   if (buf.length === 0 || signal?.aborted || device?.conn?.readyState !== 'open') return 0;
 
+  const useStackChanEnvelope = device?.usesStackChanFrames === true
+    || (device?.usesStackChanFrames !== false && device?.protocolVersion !== 1);
+
   const sendPacket = (pkt) => {
-    if (device.usesStackChanFrames !== false && typeof encodeFrame === 'function') {
+    if (useStackChanEnvelope && typeof encodeFrame === 'function') {
       device.conn.sendBinary(encodeFrame(opusMsgType, pkt));
     } else {
       device.conn.sendBinary(pkt);
@@ -318,18 +378,33 @@ export async function sendDownlinkAudio(device, audioBuffer, {
 
   if (device?.audioFormat === 'opus' && isEncodedAudioContainer(buf)) {
     const encode = codec?.encodeAudioToOpus || transcodeAudioToOpusPackets;
+    const frameDurationMs = Math.max(10, Math.min(120, Math.floor(Number(device.audioFrameDurationMs) || 60)));
+    const burstCount = Math.max(1, Math.floor(Number(prebufferFrames) || DEFAULT_PREBUFFER_FRAMES));
     try {
       const packets = await encode(buf, {
         sampleRate: device.audioSampleRate || 16000,
         channels: device.audioChannels || 1,
-        frameDurationMs: device.audioFrameDurationMs || 60,
+        frameDurationMs,
       });
       if (Array.isArray(packets) && packets.length > 0) {
         let sent = 0;
-        for (const pkt of packets) {
+        const startTime = nowImpl();
+        for (let i = 0; i < packets.length; i += 1) {
           if (signal?.aborted || device.conn.readyState !== 'open') break;
-          sendPacket(pkt);
+          if (pacing && i >= burstCount) {
+            const targetTime = startTime + (i - burstCount + 1) * frameDurationMs;
+            const delayMs = targetTime - nowImpl();
+            if (delayMs > 0) {
+              await abortableSleep(delayMs, signal, sleepImpl);
+            }
+            if (signal?.aborted || device.conn.readyState !== 'open') break;
+          }
+          sendPacket(packets[i]);
           sent += 1;
+        }
+        if (pacing && sent > 0 && !signal?.aborted && device.conn.readyState === 'open') {
+          const drainMs = Math.min(sent, burstCount) * frameDurationMs;
+          await abortableSleep(drainMs, signal, sleepImpl);
         }
         return sent;
       }
@@ -338,6 +413,7 @@ export async function sendDownlinkAudio(device, audioBuffer, {
     }
   }
 
+  if (signal?.aborted || device.conn.readyState !== 'open') return 0;
   sendPacket(buf);
   return 1;
 }

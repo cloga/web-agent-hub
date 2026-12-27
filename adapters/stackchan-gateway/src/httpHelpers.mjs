@@ -1,0 +1,247 @@
+import crypto from 'node:crypto';
+import { STAGE_CSP, renderStageHtml, renderStageCss, renderStageJs } from './stagePage.mjs';
+import { buildOtaFirmwarePayload } from './audioCodec.mjs';
+
+export const MAX_HTTP_BODY_BYTES = 1024 * 1024;
+export const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+export function isPrivateOrLoopbackAddress(remoteAddress) {
+  let addr = String(remoteAddress || '').trim().toLowerCase();
+  if (addr.startsWith('::ffff:')) addr = addr.slice(7);
+  if (addr === '::1' || addr.startsWith('127.') || addr.startsWith('10.') || addr.startsWith('192.168.')) return true;
+  const m = addr.match(/^172\.(\d{1,3})\./);
+  return Boolean(m && Number(m[1]) >= 16 && Number(m[1]) <= 31);
+}
+
+export function safeTokenEqual(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string' || !expected) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+export function extractBearerToken(authHeader) {
+  const match = typeof authHeader === 'string' ? authHeader.match(/^\s*Bearer\s+(.+?)\s*$/i) : null;
+  return match ? match[1] : '';
+}
+
+export function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
+  res.end(body);
+}
+
+export function sendStatic(res, contentType, body) {
+  const text = String(body || '');
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    'Content-Length': Buffer.byteLength(text),
+    'Content-Security-Policy': STAGE_CSP,
+    'Cache-Control': 'no-store',
+  });
+  res.end(text);
+}
+
+export function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > MAX_HTTP_BODY_BYTES) {
+        reject(Object.assign(new Error('Request body too large'), { statusCode: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (chunks.length === 0) return resolve({});
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return reject(Object.assign(new Error('JSON body must be an object'), { statusCode: 400 }));
+        }
+        resolve(parsed);
+      } catch {
+        reject(Object.assign(new Error('Invalid JSON body'), { statusCode: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+export function parseAllowedMacSet(allowedDeviceMacs) {
+  return new Set(
+    (Array.isArray(allowedDeviceMacs) ? allowedDeviceMacs : String(allowedDeviceMacs || '').split(','))
+      .map((m) => String(m || '').trim().toLowerCase().replace(/[^0-9a-f]/g, ''))
+      .filter((m) => m.length === 12),
+  );
+}
+
+export function checkStageRequestAuth(req, url, { controlToken = '', deviceToken = '' } = {}) {
+  if (controlToken || deviceToken) {
+    const candidate = extractBearerToken(req.headers.authorization) || String(url.searchParams.get('token') || '').trim();
+    if (controlToken && safeTokenEqual(candidate, controlToken)) return true;
+    if (deviceToken && safeTokenEqual(candidate, deviceToken)) return true;
+    return false;
+  }
+  return LOOPBACK_ADDRS.has(String(req.socket?.remoteAddress || '').trim());
+}
+
+export function checkControlRequestAuth(req, res, { controlToken = '' } = {}) {
+  if (controlToken) {
+    const provided = extractBearerToken(req.headers.authorization) || String(req.headers['x-control-token'] || '').trim();
+    if (!safeTokenEqual(provided, controlToken)) {
+      sendJson(res, 401, { ok: false, error: 'Unauthorized control request' });
+      return false;
+    }
+    return true;
+  }
+  if (!LOOPBACK_ADDRS.has(String(req.socket?.remoteAddress || '').trim())) {
+    sendJson(res, 403, { ok: false, error: 'Control API requires loopback or STACKCHAN_CONTROL_TOKEN' });
+    return false;
+  }
+  return true;
+}
+
+export function handleXiaozhiOtaRequest(req, res, reqUrl, {
+  otaToken = '',
+  allowedMacSet = new Set(),
+  publicBaseUrl = '',
+  lanUrl = '',
+  host = '127.0.0.1',
+  port = 18790,
+  deviceToken = '',
+  version = '0.1.0',
+  firmwareVersion = '',
+  firmwareUrl = '',
+  firmwareForce = false,
+} = {}) {
+  if (otaToken) {
+    const candidate = extractBearerToken(req.headers.authorization)
+      || String(req.headers['x-ota-token'] || '').trim()
+      || String(reqUrl.searchParams.get('token') || '').trim();
+    if (!safeTokenEqual(candidate, otaToken)) {
+      return sendJson(res, 401, { ok: false, error: 'Unauthorized OTA request' });
+    }
+  } else if (!isPrivateOrLoopbackAddress(req.socket?.remoteAddress)) {
+    return sendJson(res, 403, { ok: false, error: 'OTA endpoint is restricted to loopback or private LAN clients' });
+  }
+  if (allowedMacSet.size > 0) {
+    const deviceMac = String(req.headers['device-id'] || '').trim().toLowerCase().replace(/[^0-9a-f]/g, '');
+    if (!allowedMacSet.has(deviceMac)) {
+      return sendJson(res, 403, { ok: false, error: 'Device MAC is not in STACKCHAN_ALLOWED_MACS allowlist' });
+    }
+  }
+  let wsUrl = '';
+  if (publicBaseUrl) {
+    try {
+      const parsedPublic = new URL(publicBaseUrl);
+      if (parsedPublic.host && ['https:', 'http:', 'wss:', 'ws:'].includes(parsedPublic.protocol)) {
+        const wsProto = (parsedPublic.protocol === 'https:' || parsedPublic.protocol === 'wss:') ? 'wss' : 'ws';
+        wsUrl = `${wsProto}://${parsedPublic.host}${parsedPublic.pathname.replace(/\/+$/, '')}/ws`;
+      }
+    } catch { /* fall back to request host */ }
+  }
+  if (!wsUrl) {
+    const https = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
+    const reqHost = String(req.headers.host || '').trim();
+    const parsedLan = !reqHost && lanUrl ? new URL(lanUrl) : null;
+    const wsProto = https || parsedLan?.protocol === 'https:' ? 'wss' : 'ws';
+    wsUrl = `${wsProto}://${reqHost || parsedLan?.host || `${host}:${port}`}/ws`;
+  }
+  return sendJson(res, 200, {
+    websocket: { url: wsUrl, token: deviceToken },
+    server_time: { timestamp: Date.now(), timezone_offset: -new Date().getTimezoneOffset() },
+    firmware: buildOtaFirmwarePayload({ version, firmwareVersion, firmwareUrl, firmwareForce }),
+  });
+}
+
+export function createGatewayHttpHandler({
+  getStatus,
+  getPipelineMode,
+  setPipelineMode,
+  pipelineModes,
+  sessionRouter,
+  werewolf,
+  unbindWerewolf,
+  stage,
+  speak,
+  setSpeechProvider,
+  capturePhoto,
+  emoteMove,
+  checkStageAuth,
+  checkControlAuth,
+  otaConfig,
+}) {
+  return async function handleHttpRequest(req, res) {
+    let reqUrl;
+    try {
+      reqUrl = new URL(req.url || '/', 'http://localhost');
+    } catch {
+      return sendJson(res, 400, { ok: false, error: 'Bad Request' });
+    }
+    const { pathname } = reqUrl;
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method === 'GET' && (pathname === '/health' || pathname === '/healthz')) return sendJson(res, 200, getStatus());
+
+    if ((method === 'GET' || method === 'POST') && (pathname === '/xiaozhi/ota' || pathname === '/xiaozhi/ota/')) {
+      return handleXiaozhiOtaRequest(req, res, reqUrl, otaConfig);
+    }
+
+    if (method === 'GET' && pathname === '/stage') return sendStatic(res, 'text/html; charset=utf-8', renderStageHtml());
+    if (method === 'GET' && pathname === '/stage/styles.css') return sendStatic(res, 'text/css; charset=utf-8', renderStageCss());
+    if (method === 'GET' && pathname === '/stage/app.js') return sendStatic(res, 'application/javascript; charset=utf-8', renderStageJs());
+    if ((method === 'GET' || method === 'HEAD') && pathname.startsWith('/stage/media/')) {
+      if (!checkStageAuth(req, reqUrl)) {
+        return sendJson(res, 401, { ok: false, error: 'Unauthorized stage media request' });
+      }
+      let filename;
+      try {
+        filename = decodeURIComponent(pathname.slice('/stage/media/'.length));
+      } catch {
+        return sendJson(res, 400, { ok: false, error: 'Invalid media filename' });
+      }
+      return stage.serveMediaFile(filename, req, res);
+    }
+
+    if (pathname.startsWith('/control/')) {
+      if (!checkControlAuth(req, res)) return;
+      try {
+        if (method === 'GET' && pathname === '/control/session') return sendJson(res, 200, sessionRouter.getActiveSession());
+        if (method === 'GET' && pathname === '/control/mode') return sendJson(res, 200, { ok: true, mode: getPipelineMode(), modes: pipelineModes });
+        if (method === 'GET' && pathname === '/control/werewolf') return sendJson(res, 200, werewolf.getState());
+        if (method === 'GET' && pathname === '/control/stage') return sendJson(res, 200, stage.getState());
+        if (method === 'POST') {
+          const body = await readJsonBody(req);
+          const handlers = {
+            '/control/session': () => sessionRouter.bindSession(body.sessionId, { alias: body.alias || '', reason: body.reason || 'control_api' }),
+            '/control/aliases': () => sessionRouter.setAlias(body.alias, body.sessionId),
+            '/control/mode': () => setPipelineMode(body.mode),
+            '/control/speak': () => speak(body),
+            '/control/speech': () => setSpeechProvider(body.provider),
+            '/control/photo': () => capturePhoto(body),
+            '/control/emote': () => emoteMove(body),
+            '/control/werewolf/bind': () => werewolf.bindGame(body.gameId, {
+              autoStep: body.autoStep,
+              seedExisting: body.seedExisting,
+              preferHubTts: body.preferHubTts,
+            }),
+            '/control/werewolf/unbind': () => unbindWerewolf(),
+            '/control/werewolf/step': () => werewolf.stepNow(),
+            '/control/stage/show': () => stage.show(body),
+            '/control/stage/control': () => stage.control(body),
+          };
+          if (Object.prototype.hasOwnProperty.call(handlers, pathname)) {
+            const result = await handlers[pathname]();
+            return sendJson(res, result.ok ? 200 : 400, result);
+          }
+        }
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 500, { ok: false, error: err?.message || 'Internal Error' });
+      }
+    }
+    sendJson(res, 404, { ok: false, error: 'Not Found' });
+  };
+}

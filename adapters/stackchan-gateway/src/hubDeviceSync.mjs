@@ -63,6 +63,10 @@ export function createHubDeviceSync({
           return typeof gateway.setSpeechProvider === 'function'
             ? gateway.setSpeechProvider(payload.provider)
             : { ok: false, error: 'Gateway does not support setSpeechProvider.' };
+        case 'set_pipeline_mode':
+          return typeof gateway.setPipelineMode === 'function'
+            ? gateway.setPipelineMode(payload.mode)
+            : { ok: false, error: 'Gateway does not support setPipelineMode.' };
         case 'trigger_update': {
           if (typeof process.send === 'function') {
             try {
