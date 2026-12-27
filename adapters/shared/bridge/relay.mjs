@@ -14,7 +14,7 @@ import {
   sanitizeRelayAdapterLabel,
   sanitizeRelayHttpUrl,
 } from './relayHistory.mjs';
-import { emitTurnTelemetryBeacon } from './telemetry.mjs';
+import { emitTurnTelemetryBeacon, extractSessionUsage } from './telemetry.mjs';
 
 export {
   buildRelayReasoningMeta,
@@ -634,6 +634,17 @@ export const relayMethods = {
       ...(citations.length > 0 ? { citations } : {}),
       ...(externalArtifacts.length > 0 ? { externalArtifacts } : {}),
     };
+    const usageEligible = (this.adapterType === 'copilot-cli' || this.adapterType === 'dsh')
+      && (directChat || isSuperMasterMainTurn)
+      && !watchBatchReport;
+    const sessionUsage = usageEligible
+      ? extractSessionUsage(result?.copilotUsage || result?.telemetry?.tokenUsage || result?.tokenUsage)
+      : null;
+    const usageBroadcastFields = {
+      ...(sessionUsage ? { sessionUsage } : {}),
+      ...(usageEligible && this.adapterType === 'copilot-cli' && result?.copilotUsage
+        ? { copilotUsage: result.copilotUsage } : {}),
+    };
 
     if (this._isRelayOnlyTurn(payload, sessionId)) {
       if (effectiveExternalSessionId) {
@@ -688,6 +699,7 @@ export const relayMethods = {
         ...toolTrace,
         turnTelemetry: sanitizeBroadcastTurnTelemetry(doneTurnTelemetry),
         ...enrichmentFields,
+        ...usageBroadcastFields,
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
@@ -755,8 +767,7 @@ export const relayMethods = {
       durationMs,
       ...toolTrace,
       turnTelemetry: sanitizeBroadcastTurnTelemetry(doneTurnTelemetry),
-      ...(this.adapterType === 'copilot-cli' && (directChat || isSuperMasterMainTurn) && !watchBatchReport && result?.copilotUsage
-        ? { copilotUsage: result.copilotUsage } : {}),
+      ...usageBroadcastFields,
       ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
       ...(participantId ? { participantId } : {}),
       ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
