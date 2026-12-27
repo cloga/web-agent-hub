@@ -444,7 +444,7 @@
     const presence = getDevicePresence(d);
     const hwCount = getHardwareCount(d);
     const sidebar = presence === 'offline' ? (en ? 'Offline' : '离线')
-      : (presence === 'ready' ? (en ? 'Ready' : '待命')
+      : (presence === 'ready' ? (en ? 'Standby' : '待命')
         : (presence === 'standby' ? (en ? 'Waiting' : '待连接')
           : (isCamera ? (en ? 'Online' : '在线') : (hwCount > 1 ? (en ? `${hwCount} active` : `${hwCount} 台对话中`) : (en ? 'Active' : '对话中')))));
     const badge = presence === 'online' ? (isCamera ? '在线' : '对话中') : (presence === 'ready' ? '待命' : (presence === 'standby' ? '待连接' : '离线'));
