@@ -5,7 +5,7 @@ import { STACKCHAN_MSG, encodeStackChanFrame, decodeStackChanFrame, parseXiaozhi
 import { createVisionRingBuffer } from './visionBuffer.mjs';
 import { createSessionRouter } from './sessionRouter.mjs';
 import { extractSpokenSentences } from './spokenFilter.mjs';
-import { createSpeechProvider } from './speech.mjs';
+import { createSpeechProvider, parseSpeechVoiceCommand } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
 import { createWerewolfClient } from './werewolfClient.mjs';
 import { createWerewolfController } from './werewolfBridge.mjs';
@@ -125,6 +125,15 @@ export function createStackChanGateway(options = {}) {
     return dev ? [dev] : [];
   }
 
+  const getSpeechProvider = () => (typeof speechProvider?.getProvider === 'function' ? speechProvider.getProvider() : '');
+
+  function setSpeechProvider(provider) {
+    if (typeof speechProvider?.setProvider !== 'function') {
+      return { ok: false, error: 'Current speech provider does not support runtime switching.' };
+    }
+    return speechProvider.setProvider(provider);
+  }
+
   function getStatus() {
     return {
       ok: true,
@@ -132,6 +141,7 @@ export function createStackChanGateway(options = {}) {
       activeSession: sessionRouter.getActiveSession(),
       visionStats: visionBuffer.stats(),
       speechConfigured: Boolean(speechProvider?.configured),
+      speechProvider: getSpeechProvider(),
       werewolf: werewolf.getState(),
       stage: stage.getState(),
       updateStatus: typeof getUpdateStatus === 'function' ? getUpdateStatus() : updateStatus,
@@ -409,6 +419,14 @@ export function createStackChanGateway(options = {}) {
         return;
       }
 
+      const speechCmd = parseSpeechVoiceCommand(transcript);
+      if (speechCmd.matched) {
+        const switched = setSpeechProvider(speechCmd.provider);
+        const confirm = switched.ok ? `已切换语音提供方为 ${speechCmd.label}` : `切换语音失败：${switched.error}`;
+        await speakToDevice(device, confirm, { emotion: switched.ok ? 'happy' : 'sad', signal: abortController.signal });
+        return;
+      }
+
       const voiceCmd = sessionRouter.parseVoiceCommand(transcript);
       if (voiceCmd.matched) {
         const bound = sessionRouter.bindSession(voiceCmd.target, { reason: 'voice' });
@@ -602,6 +620,7 @@ export function createStackChanGateway(options = {}) {
             '/control/session': () => sessionRouter.bindSession(body.sessionId, { alias: body.alias || '', reason: body.reason || 'control_api' }),
             '/control/aliases': () => sessionRouter.setAlias(body.alias, body.sessionId),
             '/control/speak': () => speak(body),
+            '/control/speech': () => setSpeechProvider(body.provider),
             '/control/photo': () => capturePhoto(body),
             '/control/emote': () => emoteMove(body),
             '/control/werewolf/bind': () => werewolf.bindGame(body.gameId, {
@@ -687,6 +706,8 @@ export function createStackChanGateway(options = {}) {
     start,
     stop,
     getStatus,
+    getSpeechProvider,
+    setSpeechProvider,
     bindSession,
     speak,
     capturePhoto,

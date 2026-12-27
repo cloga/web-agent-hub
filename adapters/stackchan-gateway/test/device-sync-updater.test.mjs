@@ -108,10 +108,15 @@ test('createHubDeviceSync posts heartbeat payload and executes remote commands s
     getStatus: () => ({
       connectedDevices: [{ deviceId: 'esp32-a', mode: 'manual', listening: false }],
       activeSession: { sessionId: 's_init', alias: 'home' },
+      speechProvider: 'azure',
       werewolf: { active: false },
       stage: { view: 'idle' },
       updateStatus: { state: 'idle' },
     }),
+    setSpeechProvider: (provider) => {
+      calls.push({ op: 'set_speech_provider', provider });
+      return { ok: true, provider };
+    },
     bindSession: (sessionId, opts) => {
       calls.push({ op: 'bind_session', sessionId, opts });
       return { ok: true, sessionId };
@@ -154,7 +159,8 @@ test('createHubDeviceSync posts heartbeat payload and executes remote commands s
             { id: 'c1', type: 'bind_session', payload: { sessionId: 's_new', alias: 'work' } },
             { id: 'c2', type: 'speak', payload: { text: 'hello world', emotion: 'happy' } },
             { id: 'c3', type: 'stage_show', payload: { kind: 'subtitle', text: 'ready' } },
-            { id: 'c4', type: 'trigger_update', payload: {} },
+            { id: 'c4', action: 'set_speech_provider', payload: { provider: 'volcengine' } },
+            { id: 'c5', type: 'trigger_update', payload: {} },
           ],
         };
       },
@@ -180,7 +186,7 @@ test('createHubDeviceSync posts heartbeat payload and executes remote commands s
   assert.equal(sync.configured, true);
   const beatRes = await sync.beat();
   assert.equal(beatRes.ok, true);
-  assert.equal(beatRes.executedCount, 4);
+  assert.equal(beatRes.executedCount, 5);
 
   assert.equal(capturedRequest.url, 'https://hub.example.test/api/devices/heartbeat');
   assert.equal(capturedRequest.init.headers['X-Hub-Host-Token'], 'host-sync-pass');
@@ -188,12 +194,14 @@ test('createHubDeviceSync posts heartbeat payload and executes remote commands s
   assert.equal(capturedRequest.body.displayName, 'Desk StackChan');
   assert.equal(capturedRequest.body.kind, 'stackchan');
   assert.equal(capturedRequest.body.lanUrl, 'http://192.168.1.50:18790');
+  assert.equal(capturedRequest.body.speechProvider, 'azure');
   assert.equal(capturedRequest.body.connectedHardware.length, 1);
   assert.deepEqual(capturedRequest.body.updateStatus, { state: 'idle' });
 
-  assert.deepEqual(calls.map((c) => c.op), ['bind_session', 'speak', 'stage_show']);
+  assert.deepEqual(calls.map((c) => c.op), ['bind_session', 'speak', 'stage_show', 'set_speech_provider']);
   assert.equal(calls[0].sessionId, 's_new');
   assert.equal(calls[0].opts.reason, 'hub_remote');
+  assert.equal(calls[3].provider, 'volcengine');
   assert.equal(triggerCount, 1);
 
   // Network outage must never throw

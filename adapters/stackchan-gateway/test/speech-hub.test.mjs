@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { createSessionRouter } from '../src/sessionRouter.mjs';
 import { extractSpokenSentences } from '../src/spokenFilter.mjs';
 import {
+  HUB_SPEECH_PROVIDERS,
+  parseSpeechVoiceCommand,
   wrapPcm16AsWav,
   escapeSsml,
   buildAzureSsml,
@@ -477,6 +479,76 @@ describe('speech.mjs', () => {
     });
     assert.equal(explicitCfg.speechProvider, 'mock');
     assert.equal(explicitCfg.hubSpeechProvider, 'volcengine');
+  });
+
+  it('supports runtime getProvider/setProvider switching on createHubSpeechProvider', async () => {
+    assert.deepEqual(HUB_SPEECH_PROVIDERS, ['auto', 'azure', 'volcengine']);
+    const seenProviders = [];
+    const hubSpeech = createHubSpeechProvider({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'host-demo-val',
+      speechProvider: 'invalid-initial',
+      fetchImpl: async (url, init) => {
+        const body = JSON.parse(init.body);
+        seenProviders.push({ url, provider: body.provider });
+        if (url.endsWith('/api/speech/stt')) return makeJsonResponse(200, { text: 'ok', provider: body.provider });
+        return makeBinaryResponse(200, Buffer.from('MP3'), 'audio/mpeg', { 'x-speech-provider': body.provider });
+      },
+    });
+
+    assert.equal(hubSpeech.getProvider(), 'auto');
+    assert.equal(hubSpeech.setProvider('unknown').ok, false);
+    assert.equal(hubSpeech.getProvider(), 'auto');
+
+    assert.deepEqual(hubSpeech.setProvider('VolcEngine'), { ok: true, provider: 'volcengine' });
+    assert.equal(hubSpeech.getProvider(), 'volcengine');
+
+    await hubSpeech.transcribe(Buffer.from('PCM'));
+    await hubSpeech.synthesize('你好');
+    assert.deepEqual(seenProviders.map((entry) => entry.provider), ['volcengine', 'volcengine']);
+
+    assert.deepEqual(hubSpeech.setProvider('azure'), { ok: true, provider: 'azure' });
+    await hubSpeech.synthesize('测试');
+    assert.equal(seenProviders[2].provider, 'azure');
+  });
+
+  it('parses explicit speech provider voice commands without false-triggering ordinary sentences', () => {
+    for (const phrase of ['切换语音到火山引擎', '换成豆包语音', '用豆包语音', '改用火山', 'switch to volcengine', '语音设为豆包']) {
+      assert.deepEqual(parseSpeechVoiceCommand(phrase), {
+        matched: true,
+        provider: 'volcengine',
+        label: '火山豆包语音',
+      }, phrase);
+    }
+    for (const phrase of ['切换到微软语音', '换成Azure', '用微软语音', 'switch to Azure Speech', '语音改用微软', '切换到Azure']) {
+      assert.deepEqual(parseSpeechVoiceCommand(phrase), {
+        matched: true,
+        provider: 'azure',
+        label: 'Azure Speech',
+      }, phrase);
+    }
+    for (const phrase of ['切换语音到自动', '恢复语音为默认', 'switch speech to auto']) {
+      assert.deepEqual(parseSpeechVoiceCommand(phrase), {
+        matched: true,
+        provider: 'auto',
+        label: '自动模式',
+      }, phrase);
+    }
+    for (const phrase of [
+      '',
+      '今天微软财报怎么样',
+      '火山爆发的纪录片',
+      '火山爆发',
+      '今天天气怎么样',
+      '今天的语音会议自动开始了',
+      '帮我用 Azure 部署一下',
+      '我们如何使用微软的接口',
+      '用豆包帮我查一下天气',
+      '我在用火山引擎的服务器',
+      '用微软账号登录',
+    ]) {
+      assert.deepEqual(parseSpeechVoiceCommand(phrase), { matched: false }, phrase);
+    }
   });
 });
 

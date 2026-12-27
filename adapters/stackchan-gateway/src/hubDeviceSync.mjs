@@ -55,6 +55,10 @@ export function createHubDeviceSync({
           return gateway.stageShow(payload);
         case 'stage_control':
           return gateway.stageControl(payload);
+        case 'set_speech_provider':
+          return typeof gateway.setSpeechProvider === 'function'
+            ? gateway.setSpeechProvider(payload.provider)
+            : { ok: false, error: 'Gateway does not support setSpeechProvider.' };
         case 'trigger_update': {
           if (typeof process.send === 'function') {
             try {
@@ -106,6 +110,7 @@ export function createHubDeviceSync({
         werewolf: status?.werewolf || null,
         stage: status?.stage || null,
         lanUrl: String(lanUrl || ''),
+        speechProvider: status?.speechProvider || '',
         updateStatus: status?.updateStatus ?? null,
       };
 
