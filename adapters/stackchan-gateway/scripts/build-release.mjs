@@ -11,6 +11,7 @@ const DEFAULT_REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 
 export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'package.json',
+  'src/audioCodec.mjs',
   'src/gateway.mjs',
   'src/hubClient.mjs',
   'src/hubDeviceSync.mjs',
