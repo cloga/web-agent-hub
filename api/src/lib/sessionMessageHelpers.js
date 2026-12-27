@@ -275,6 +275,9 @@ function createListMessagesHandler({ reconcileRoomBatchTimeout, computeRoomBusyM
       },
       messages,
     });
+    const rolloverRecommendation = !before && !after && !isRelayOnly
+      ? require('./directPhase').evaluateDirectPhaseRolloverRecommendation(responseSession, messages)
+      : null;
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
@@ -282,6 +285,7 @@ function createListMessagesHandler({ reconcileRoomBatchTimeout, computeRoomBusyM
         session: redacted.session,
         ...(page || {}), messages: isRelayOnly ? [] : redacted.messages,
         ...(isRelayOnly ? { relayOnly: true } : {}),
+        ...(rolloverRecommendation ? { rolloverRecommendation } : {}),
         syncRequested, liveSyncRequested,
         ...(hostSessionActive ? { hostSessionActive: true } : {}),
       },

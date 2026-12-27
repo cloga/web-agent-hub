@@ -519,6 +519,17 @@ test('device gateway turns clamp executionMode server-side from authorizedGrant.
   assert.equal(phase3Turn.status, 202);
   assert.equal(phase3Turn.jsonBody.message.executionMode, 'readonly');
 
+  // Messages snapshot exposes canonical rolloverRecommendation to authorized device gateway when journalBytes >= 250 MB
+  await store.updateSession(phase3Id, { journalBytes: 260 * 1024 * 1024 });
+  const phase3Msgs = await handleListMessages({
+    headers: gwHeaders,
+    params: { sessionId: phase3Id },
+    url: `http://localhost/api/sessions/${phase3Id}/messages?limit=20`,
+  });
+  assert.equal(phase3Msgs.status, 200);
+  assert.equal(phase3Msgs.jsonBody.rolloverRecommendation?.recommended, true);
+  assert.equal(phase3Msgs.jsonBody.rolloverRecommendation?.reason, 'journal_size');
+
   // Unauthorized gateway still receives 403 (never leaks nextSessionId) on archived Phase 2
   const unauthStale = await handleSubmitTurn({
     headers: { 'x-hub-host-token': 'other-token-1' },
