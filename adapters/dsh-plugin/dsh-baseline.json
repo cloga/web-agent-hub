@@ -23,6 +23,7 @@
       "agent": {
         "sessionIdPath": "agent.session.id",
         "followup": "agent.followup(UserMessage) => void",
+        "steer": "agent.steer(UserMessage) => void",
         "cancel": "agent.cancel({ kind: 'user' }) => void",
         "whenIdle": "agent.whenIdle() => Promise<void>"
       }

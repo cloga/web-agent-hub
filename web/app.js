@@ -10874,6 +10874,7 @@
         loadMessages(targetSid, { isPoll: true }).catch(() => {}).finally(() => refreshQueue(targetSid));
         return;
       }
+      if (env.payload?.steeredOut) { renderStreamingControls(); renderMessages(); return; }
       const errHostId = env.hostId || (errStream && errStream.hostId) || state.selectedHostId || '';
       const errHost = state.hosts.find((h) => h && h.hostId === errHostId) || null;
       const baseName = (errHost && errHost.displayName) || (errStream && errStream.displayName) || errHostId || 'Agent';

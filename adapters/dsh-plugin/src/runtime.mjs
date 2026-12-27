@@ -17,6 +17,7 @@ import { resolveDshAgentTeamDirective, stripTeamSlashPrefix } from './agentTeam.
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
 import { isAdoMcpTool, isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
 import { applyDshAgentModelSelection, openDshAgentWithEffortFallback, runDshTurnWithEffortFallback } from './dshReasoningFallback.mjs';
+import { buildDshAttachmentBlocks, deliverDshSteer } from './promptBlocks.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
 
 export const RUNTIME_VERSION = '0.2.135';
@@ -480,6 +481,7 @@ function parseModelSelection(requestedModel, fallbackSelection, requestedReasoni
 export function createCordisRunner(ctx) {
   const handles = new Map(); // dshSessionId -> AgentHandle
   const activeByDshSession = new Map(); // dshSessionId -> { sessionId, turnId, member }
+  const activeByQueueKey = new Map(); // queueKey -> { agent, signal, isSuperMasterAsk }
   const registeredHubTools = new Map();
   const appliedPermissions = new Map();
   const asksLifetime = new AbortController();
@@ -772,6 +774,7 @@ export function createCordisRunner(ctx) {
       const pending = Array.from(handles.values());
       handles.clear();
       activeByDshSession.clear();
+      activeByQueueKey.clear();
       appliedPermissions.clear();
       for (const tools of registeredHubTools.values()) {
         for (const { dispose } of tools.values()) if (typeof dispose === 'function') dispose();
@@ -1229,33 +1232,7 @@ export function createCordisRunner(ctx) {
             ? `[家庭成员指引: ${member.systemPromptHint}]\n\n${withSystemPrompt}`
             : withSystemPrompt;
 
-          const extraBlocks = [];
-          const getService = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];
-          const attStore = getService('attachments');
-          if (attStore && Array.isArray(attachments) && attachments.length > 0) {
-            for (const att of attachments) {
-              if (!att || !att.data) continue;
-              const mime = String(att.mime || '').toLowerCase();
-              if (['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mime) && typeof attStore.saveImages === 'function') {
-                try {
-                  const [saved] = await attStore.saveImages([{
-                    data: att.data,
-                    mediaType: mime,
-                    ...(att.filename ? { name: att.filename } : {}),
-                  }]);
-                  if (saved) extraBlocks.push({ type: 'image', attachment: saved });
-                } catch {}
-              } else if (typeof attStore.saveFile === 'function') {
-                try {
-                  const saved = await attStore.saveFile({
-                    data: att.data,
-                    ...(att.filename ? { name: att.filename } : {}),
-                  });
-                  if (saved) extraBlocks.push({ type: 'file', attachment: saved });
-                } catch {}
-              }
-            }
-          }
+          const extraBlocks = await buildDshAttachmentBlocks(ctx, attachments);
 
           const message = createUserPromptMessage(finalPrompt, extraBlocks);
           if (trackPrompt) {
@@ -1275,6 +1252,7 @@ export function createCordisRunner(ctx) {
           } else {
             throw new Error('DSH Agent does not expose followup() or send().');
           }
+          activeByQueueKey.set(sessionId, { agent, signal, isSuperMasterAsk });
 
           if (typeof agent.whenIdle === 'function') {
             if (askLifecycle) {
@@ -1321,6 +1299,7 @@ export function createCordisRunner(ctx) {
           throw err;
         } finally {
           if (activeByDshSession.get(effectiveSessionId) === activeTurn) activeByDshSession.delete(effectiveSessionId);
+          if (activeByQueueKey.get(sessionId)?.agent === agent && activeByQueueKey.get(sessionId)?.signal === signal) activeByQueueKey.delete(sessionId);
           signal.removeEventListener('abort', onAbort);
           if (typeof unsubStream === 'function') unsubStream();
           if (typeof unsubSessionEvent === 'function') unsubSessionEvent();
@@ -1330,6 +1309,9 @@ export function createCordisRunner(ctx) {
           else for (const dispose of toolDisposers.reverse()) if (typeof dispose === 'function') dispose();
         }
       }
+    },
+    async steer(queueKey, input = {}) {
+      return deliverDshSteer(ctx, activeByQueueKey, queueKey, input, createUserPromptMessage);
     },
     async resumeWorkflow() { throw createUnsupportedWorkflowResumeError('DSH Desktop runtime does not natively expose Copilot dynamic workflows (run_dynamic_workflow). Use copilot-worker for native workflow resume.'); },
   };
