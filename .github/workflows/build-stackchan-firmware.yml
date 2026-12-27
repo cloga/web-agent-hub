@@ -18,6 +18,11 @@ on:
         required: false
         default: true
         type: boolean
+      disable_idle_sway:
+        description: "Disable random idle servo head swaying (keeps blinking, expressions, and explicit motion)"
+        required: false
+        default: true
+        type: boolean
       artifact_name:
         description: "Output artifact name"
         required: false
@@ -56,6 +61,31 @@ jobs:
           set -euo pipefail
           cd /tmp/stackchan/firmware
           python3 ./fetch_repos.py
+
+      - name: Apply optional disable-idle-sway patch
+        env:
+          DISABLE_IDLE_SWAY: ${{ github.event.inputs.disable_idle_sway }}
+        run: |
+          set -euo pipefail
+          if [ "$DISABLE_IDLE_SWAY" = "true" ]; then
+            python3 - <<'PY'
+          import re
+          from pathlib import Path
+          p = Path("/tmp/stackchan/firmware/main/stackchan/modifiers/idle_motion.h")
+          text = p.read_text(encoding="utf-8")
+          if "STACKCHAN_DISABLE_IDLE_SWAY_PATCHED" not in text:
+              patched, n = re.subn(
+                  r"(void\s+_update\s*\(\s*Modifiable\s*&\s*stackchan\s*\)\s*override\s*\{)",
+                  r"\1\n        /* STACKCHAN_DISABLE_IDLE_SWAY_PATCHED */\n        (void)stackchan;\n        return;",
+                  text,
+                  count=1,
+              )
+              if n != 1:
+                  raise SystemExit("Failed to patch IdleMotionModifier::_update in idle_motion.h")
+              p.write_text(patched, encoding="utf-8")
+              print("Patched idle_motion.h to disable random idle swaying.")
+          PY
+          fi
 
       - name: Write sdkconfig.defaults.local
         env:
