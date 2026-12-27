@@ -423,9 +423,17 @@ async function deleteDevice(store, deviceId) {
   return { ok: false, status: 409, error: 'Device registry updated concurrently. Please retry.' };
 }
 
+async function getDeviceAuthorizedGrant(store, deviceId) {
+  const safeId = sanitizeDeviceId(deviceId);
+  if (!safeId) return null;
+  const current = await store.getDeviceRegistry();
+  const record = normalizeRegistry(current?.value).devices[safeId];
+  return sanitizeAuthorizedGrant(record?.authorizedGrant);
+}
+
 module.exports = {
   DEVICE_ONLINE_WINDOW_MS, MAX_DEVICES, MAX_PENDING_COMMANDS_PER_DEVICE,
   ALLOWED_DEVICE_COMMANDS, ALLOWED_SPEECH_PROVIDERS,
   sanitizeDeviceId, sanitizeLanUrl, sanitizeCommandPayload,
-  recordDeviceHeartbeat, getDevice, listDevices, enqueueDeviceCommand, recordDeviceCreatedSession, deleteDevice,
+  recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, listDevices, enqueueDeviceCommand, recordDeviceCreatedSession, deleteDevice,
 };

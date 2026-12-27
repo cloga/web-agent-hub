@@ -4,7 +4,7 @@ const { app } = require('@azure/functions');
 const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessAgentNode } = require('../lib/auth');
 const { ROLES } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
-const { sanitizeDeviceId, sanitizeCommandPayload, recordDeviceHeartbeat, getDevice, listDevices, enqueueDeviceCommand, deleteDevice } = require('../lib/deviceRegistry');
+const { sanitizeDeviceId, sanitizeCommandPayload, recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, listDevices, enqueueDeviceCommand, deleteDevice } = require('../lib/deviceRegistry');
 const { validateAndBuildDeviceGrant } = require('../lib/deviceGatewayAuth');
 
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
@@ -95,8 +95,9 @@ async function handlePostDeviceCommand(request) {
     if (!checkedPayload.ok) {
       return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: checkedPayload.error } };
     }
+    const existingGrant = body.action === 'bind_session' ? await getDeviceAuthorizedGrant(store, deviceId) : null;
     const grantResult = await validateAndBuildDeviceGrant(store, member, body.action, checkedPayload.payload, {
-      existingToolPolicy: device.computeBinding?.toolPolicy || '',
+      existingToolPolicy: existingGrant?.toolPolicy || '',
     });
     if (!grantResult.ok) {
       return { status: grantResult.status, headers: NO_STORE_HEADERS, jsonBody: { error: grantResult.error } };

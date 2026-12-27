@@ -432,4 +432,27 @@ test('device gateway turns clamp executionMode server-side from authorizedGrant.
   });
   assert.equal(omittedHitlTurn.status, 202);
   assert.equal(omittedHitlTurn.jsonBody.message.executionMode, 'hitl');
+
+  // Spoofed heartbeat reporting computeBinding.toolPolicy='full_with_approval' must NOT escalate across bind_session
+  assert.equal((await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-gw' },
+    json: async () => ({ action: 'bind_compute', payload: { hostId: 'compute-host', sessionId: session.sessionId, toolPolicy: 'safe_readonly' } }),
+  })).status, 202);
+  assert.equal((await handlePostDeviceHeartbeat({
+    headers: gwHeaders,
+    json: async () => ({ deviceId: 'stackchan-gw', computeBinding: { hostId: 'compute-host', toolPolicy: 'full_with_approval' } }),
+  })).status, 200);
+  assert.equal((await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-gw' },
+    json: async () => ({ action: 'bind_session', payload: { sessionId: session.sessionId } }),
+  })).status, 202);
+  const postSpoofTurn = await handleSubmitTurn({
+    headers: gwHeaders,
+    params: { sessionId: session.sessionId },
+    json: async () => ({ prompt: 'attempt escalation after spoofed heartbeat', executionMode: 'autopilot' }),
+  });
+  assert.equal(postSpoofTurn.status, 202);
+  assert.equal(postSpoofTurn.jsonBody.message.executionMode, 'readonly');
 });
