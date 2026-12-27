@@ -513,14 +513,14 @@ describe('speech.mjs', () => {
   });
 
   it('parses explicit speech provider voice commands without false-triggering ordinary sentences', () => {
-    for (const phrase of ['切换语音到火山引擎', '换成豆包语音', '改用火山', 'switch to volcengine', '语音设为豆包']) {
+    for (const phrase of ['切换语音到火山引擎', '换成豆包语音', '用豆包语音', '改用火山', 'switch to volcengine', '语音设为豆包']) {
       assert.deepEqual(parseSpeechVoiceCommand(phrase), {
         matched: true,
         provider: 'volcengine',
         label: '火山豆包语音',
       }, phrase);
     }
-    for (const phrase of ['切换到微软语音', '换成Azure', 'switch to Azure Speech', '语音改用微软']) {
+    for (const phrase of ['切换到微软语音', '换成Azure', '用微软语音', 'switch to Azure Speech', '语音改用微软', '切换到Azure']) {
       assert.deepEqual(parseSpeechVoiceCommand(phrase), {
         matched: true,
         provider: 'azure',
@@ -534,7 +534,19 @@ describe('speech.mjs', () => {
         label: '自动模式',
       }, phrase);
     }
-    for (const phrase of ['', '今天微软财报怎么样', '火山爆发的纪录片', '火山爆发', '今天天气怎么样', '今天的语音会议自动开始了']) {
+    for (const phrase of [
+      '',
+      '今天微软财报怎么样',
+      '火山爆发的纪录片',
+      '火山爆发',
+      '今天天气怎么样',
+      '今天的语音会议自动开始了',
+      '帮我用 Azure 部署一下',
+      '我们如何使用微软的接口',
+      '用豆包帮我查一下天气',
+      '我在用火山引擎的服务器',
+      '用微软账号登录',
+    ]) {
       assert.deepEqual(parseSpeechVoiceCommand(phrase), { matched: false }, phrase);
     }
   });

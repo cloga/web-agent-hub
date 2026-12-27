@@ -419,19 +419,19 @@ export function createStackChanGateway(options = {}) {
         return;
       }
 
-      const voiceCmd = sessionRouter.parseVoiceCommand(transcript);
-      if (voiceCmd.matched) {
-        const bound = sessionRouter.bindSession(voiceCmd.target, { reason: 'voice' });
-        const confirm = bound.ok ? `已切换到会话 ${bound.alias || bound.sessionId}` : `切换会话失败：${bound.error}`;
-        await speakToDevice(device, confirm, { emotion: bound.ok ? 'happy' : 'sad', signal: abortController.signal });
-        return;
-      }
-
       const speechCmd = parseSpeechVoiceCommand(transcript);
       if (speechCmd.matched) {
         const switched = setSpeechProvider(speechCmd.provider);
         const confirm = switched.ok ? `已切换语音提供方为 ${speechCmd.label}` : `切换语音失败：${switched.error}`;
         await speakToDevice(device, confirm, { emotion: switched.ok ? 'happy' : 'sad', signal: abortController.signal });
+        return;
+      }
+
+      const voiceCmd = sessionRouter.parseVoiceCommand(transcript);
+      if (voiceCmd.matched) {
+        const bound = sessionRouter.bindSession(voiceCmd.target, { reason: 'voice' });
+        const confirm = bound.ok ? `已切换到会话 ${bound.alias || bound.sessionId}` : `切换会话失败：${bound.error}`;
+        await speakToDevice(device, confirm, { emotion: bound.ok ? 'happy' : 'sad', signal: abortController.signal });
         return;
       }
 

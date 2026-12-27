@@ -192,24 +192,51 @@ export function createAzureSpeechProvider({
 export const HUB_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
 
 export function parseSpeechVoiceCommand(transcript) {
-  const text = String(transcript || '').trim();
-  if (!text) return { matched: false };
+  const text = String(transcript || '').trim().replace(/[。！？!?.\s]+$/g, '');
+  if (!text || text.length > 64) return { matched: false };
 
-  if (
-    /(?:(?:切换|换成|改用|使用|用|switch)[^。！？\n]{0,16}(?:火山引擎|火山|豆包语音|豆包|volcengine)|(?:语音|音色|speech)[^。！？\n]{0,16}(?:火山引擎|火山|豆包语音|豆包|volcengine))/i.test(text)
-  ) {
-    return { matched: true, provider: 'volcengine', label: '火山豆包语音' };
+  const matchTarget = (body, hasSpeechCue) => {
+    const clean = body.trim();
+    if (/^(?:火山引擎|火山|豆包|volcengine)(?:\s*(?:语音|音色|speech|tts|stt))?$/i.test(clean)) {
+      if (hasSpeechCue || /(?:语音|音色|speech|tts|stt|volcengine)$/i.test(clean)) {
+        return { matched: true, provider: 'volcengine', label: '火山豆包语音' };
+      }
+      return { matched: true, provider: 'volcengine', label: '火山豆包语音' };
+    }
+    if (/^(?:azure|微软)(?:\s*(?:语音|音色|speech|tts|stt))?$/i.test(clean)) {
+      return { matched: true, provider: 'azure', label: 'Azure Speech' };
+    }
+    if (hasSpeechCue && /^(?:自动|默认|自动模式|auto|default)$/i.test(clean)) {
+      return { matched: true, provider: 'auto', label: '自动模式' };
+    }
+    return { matched: false };
+  };
+
+  // Explicit Chinese switch verbs: 切换语音到火山 / 换成豆包语音 / 改用火山 / 语音设为豆包 / 恢复语音为默认
+  const zhSwitch = text.match(
+    /^(?:请|帮我)?(?:(?:把)?(语音提供方|语音服务|语音|音色)\s*(?:切换|切|换成|改用|设为|设置为|恢复)(?:一下)?(?:到|为)?|(?:切换|切|换成|改用|设为|设置为|恢复)(?:一下)?\s*(语音提供方|语音服务|语音|音色)?\s*(?:到|为)?)\s*(.+)$/i,
+  );
+  if (zhSwitch) {
+    return matchTarget(zhSwitch[3], Boolean(zhSwitch[1] || zhSwitch[2]));
   }
-  if (
-    /(?:(?:切换|换成|改用|使用|用|switch)[^。！？\n]{0,16}(?:azure|微软)(?:\s*语音|\s*speech)?|(?:语音|音色|speech)[^。！？\n]{0,16}(?:azure|微软))/i.test(text)
-  ) {
-    return { matched: true, provider: 'azure', label: 'Azure Speech' };
+
+  // Generic Chinese "用/使用" requires an explicit speech/voice suffix so engineering prompts never false-trigger
+  const zhUse = text.match(/^(?:请|帮我)?(?:使用|用)\s*(.+?(?:语音|音色|speech|tts|stt))$/i);
+  if (zhUse) {
+    return matchTarget(zhUse[1], true);
   }
-  if (
-    /(?:(?:切换|换成|改用|恢复|switch).*(?:语音|speech).*(?:自动|默认|auto)|(?:语音|speech).*(?:切换|换成|改用|恢复).*(?:自动|默认|auto))/i.test(text)
-  ) {
-    return { matched: true, provider: 'auto', label: '自动模式' };
+
+  // Explicit English commands: "switch [speech|voice] to volcengine|azure|auto"
+  const enSwitch = text.match(/^(?:please\s+)?switch\s+(?:(speech|voice|tts)\s+)?to\s+(.+)$/i);
+  if (enSwitch) {
+    return matchTarget(enSwitch[2], Boolean(enSwitch[1]));
   }
+
+  const enUse = text.match(/^(?:please\s+)?use\s+(.+\s+(?:speech|voice|tts))$/i);
+  if (enUse) {
+    return matchTarget(enUse[1], true);
+  }
+
   return { matched: false };
 }
 
