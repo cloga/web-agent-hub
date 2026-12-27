@@ -1,0 +1,41 @@
+name: Publish StackChan Gateway Image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'adapters/stackchan-gateway/**'
+      - '.github/workflows/publish-stackchan-gateway.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: publish-stackchan-gateway-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push StackChan Gateway image
+        uses: docker/build-push-action@v6
+        with:
+          context: adapters/stackchan-gateway
+          file: adapters/stackchan-gateway/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/stackchan-gateway:latest
+            ghcr.io/${{ github.repository_owner }}/stackchan-gateway:sha-${{ github.sha }}
