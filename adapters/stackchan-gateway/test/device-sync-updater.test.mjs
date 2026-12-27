@@ -584,4 +584,33 @@ test('audioCodec: Ogg Opus pack/extract round-trip, uplink/downlink transcoding,
     url: 'https://releases.example.test/stackchan-v2.4.0.bin',
     force: 1,
   });
+
+  // 5. computePcm16Rms & createAutoVadTracker trigger onSpeechEnd after trailing silence in auto mode
+  const { computePcm16Rms, createAutoVadTracker } = await import('../src/audioCodec.mjs');
+  const quietPcm = Buffer.alloc(64, 0);
+  const loudPcm = Buffer.alloc(64);
+  for (let i = 0; i < 64; i += 2) loudPcm.writeInt16LE(2000, i);
+  assert.equal(computePcm16Rms(quietPcm), 0);
+  assert.ok(computePcm16Rms(loudPcm) >= 1999);
+
+  const vadDevice = { mode: 'auto', listening: true, audioFormat: 'opus', audioFrameDurationMs: 60, audioChunks: [] };
+  const rmsSeq = [1500, 50, 50, 50];
+  let seqIdx = 0;
+  let endedReason = '';
+  const vad = createAutoVadTracker({
+    device: vadDevice,
+    checkEveryFrames: 4,
+    vadSpeechRms: 300,
+    vadSilenceMs: 480,
+    codec: { measureOpusRms: async () => rmsSeq[Math.min(seqIdx++, rmsSeq.length - 1)] },
+    onSpeechEnd: (info) => { endedReason = info.reason; vadDevice.listening = false; },
+  });
+  for (let batch = 0; batch < 4; batch += 1) {
+    for (let f = 0; f < 4; f += 1) {
+      vadDevice.audioChunks.push(Buffer.from([0xf8, batch, f]));
+      vad.observeFrame();
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(endedReason, 'vad_silence');
 });

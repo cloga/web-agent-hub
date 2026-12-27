@@ -294,14 +294,116 @@ export async function prepareUplinkPcm16(chunks, device = {}, { codec = null, lo
   return Buffer.concat(list);
 }
 
+function sleepAbortable(ms, signal) {
+  if (!(ms > 0) || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export function computePcm16Rms(pcmBuffer) {
+  const buf = Buffer.isBuffer(pcmBuffer) ? pcmBuffer : Buffer.from(pcmBuffer || []);
+  const samples = Math.floor(buf.length / 2);
+  if (samples === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < samples * 2; i += 2) {
+    const s = buf.readInt16LE(i);
+    sumSq += s * s;
+  }
+  return Math.sqrt(sumSq / samples);
+}
+
+/**
+ * Server-side VAD tracker for `xiaozhi-esp32` `mode: "auto"` continuous listening.
+ * Periodically decodes the trailing Opus frames to PCM16 and triggers `onSpeechEnd`
+ * once trailing silence exceeds `vadSilenceMs` after speech was detected (or after `maxSpeechMs`).
+ */
+export function createAutoVadTracker({
+  device,
+  codec = null,
+  onSpeechEnd,
+  vadSpeechRms = 300,
+  vadSilenceMs = 1200,
+  maxSpeechMs = 15_000,
+  checkEveryFrames = 8,
+  logger = console,
+} = {}) {
+  let speechDetected = false;
+  let silenceMs = 0;
+  let speechStartAt = 0;
+  let framesSinceCheck = 0;
+  let checking = false;
+  let epoch = 0;
+
+  function reset() {
+    epoch += 1;
+    speechDetected = false;
+    silenceMs = 0;
+    speechStartAt = 0;
+    framesSinceCheck = 0;
+    checking = false;
+  }
+
+  function observeFrame() {
+    if (!device?.listening || device.mode !== 'auto') return;
+    framesSinceCheck += 1;
+    if (checking || framesSinceCheck < checkEveryFrames || device.audioChunks.length < 4) return;
+    const framesChecked = framesSinceCheck;
+    framesSinceCheck = 0;
+    checking = true;
+    const myEpoch = epoch;
+    const tail = device.audioChunks.slice(-Math.min(10, device.audioChunks.length));
+    const windowMs = framesChecked * (device.audioFrameDurationMs || 60);
+
+    void (async () => {
+      try {
+        const rms = typeof codec?.measureOpusRms === 'function'
+          ? await codec.measureOpusRms(tail, device)
+          : computePcm16Rms(await prepareUplinkPcm16(tail, device, { codec, logger }));
+        if (myEpoch !== epoch || !device.listening) return;
+        if (rms >= vadSpeechRms) {
+          if (!speechDetected) {
+            speechDetected = true;
+            speechStartAt = Date.now();
+          }
+          silenceMs = 0;
+        } else if (speechDetected) {
+          silenceMs += windowMs;
+          if (silenceMs >= vadSilenceMs) {
+            reset();
+            onSpeechEnd?.({ reason: 'vad_silence' });
+            return;
+          }
+        }
+        if (speechDetected && speechStartAt > 0 && Date.now() - speechStartAt >= maxSpeechMs) {
+          reset();
+          onSpeechEnd?.({ reason: 'vad_max_duration' });
+        }
+      } catch (err) {
+        logger?.warn?.(`[stackchan-gateway] auto VAD check failed: ${err?.message || err}`);
+      } finally {
+        if (myEpoch === epoch) checking = false;
+      }
+    })();
+  }
+
+  return { observeFrame, reset };
+}
+
 /**
  * Encode and stream downlink TTS audio (MP3/WAV/OGG) as 60ms Opus packets when the device expects Opus.
  * Uses raw binary frames for xiaozhi-esp32 clients or StackChan binary envelopes when `device.usesStackChanFrames` is true.
+ * Pre-buffers the first 3 frames and paces subsequent frames to avoid overflowing ESP32's Opus jitter buffer.
  */
 export async function sendDownlinkAudio(device, audioBuffer, {
   encodeFrame,
   opusMsgType,
   codec = null,
+  paceMs = null,
+  prebufferFrames = 3,
   signal = null,
   logger = console,
 } = {}) {
@@ -319,17 +421,24 @@ export async function sendDownlinkAudio(device, audioBuffer, {
   if (device?.audioFormat === 'opus' && isEncodedAudioContainer(buf)) {
     const encode = codec?.encodeAudioToOpus || transcodeAudioToOpusPackets;
     try {
+      const frameDurationMs = device.audioFrameDurationMs || 60;
+      const effectivePaceMs = paceMs !== null && paceMs !== undefined
+        ? Math.max(0, Number(paceMs) || 0)
+        : Math.max(10, Math.round(frameDurationMs * 0.9));
       const packets = await encode(buf, {
         sampleRate: device.audioSampleRate || 16000,
         channels: device.audioChannels || 1,
-        frameDurationMs: device.audioFrameDurationMs || 60,
+        frameDurationMs,
       });
       if (Array.isArray(packets) && packets.length > 0) {
         let sent = 0;
-        for (const pkt of packets) {
+        for (let i = 0; i < packets.length; i += 1) {
           if (signal?.aborted || device.conn.readyState !== 'open') break;
-          sendPacket(pkt);
+          sendPacket(packets[i]);
           sent += 1;
+          if (effectivePaceMs > 0 && i + 1 >= prebufferFrames && i + 1 < packets.length) {
+            await sleepAbortable(effectivePaceMs, signal);
+          }
         }
         return sent;
       }

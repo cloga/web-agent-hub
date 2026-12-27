@@ -11,7 +11,7 @@ import { createWerewolfClient } from './werewolfClient.mjs';
 import { createWerewolfController } from './werewolfBridge.mjs';
 import { createStageHub, parseStageVoiceControl } from './stageHub.mjs';
 import { STAGE_CSP, renderStageHtml, renderStageCss, renderStageJs } from './stagePage.mjs';
-import { prepareUplinkPcm16, sendDownlinkAudio, buildOtaFirmwarePayload } from './audioCodec.mjs';
+import { prepareUplinkPcm16, sendDownlinkAudio, buildOtaFirmwarePayload, createAutoVadTracker } from './audioCodec.mjs';
 
 const MAX_HTTP_BODY_BYTES = 1024 * 1024;
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
@@ -189,7 +189,7 @@ export function createStackChanGateway(options = {}) {
     const items = hasPreAudio ? [cleanText] : (sentences.length > 0 ? sentences : [cleanText].filter(Boolean));
     if (items.length === 0 && !hasPreAudio) return { spokenSentences: 0 };
 
-    if (pan !== undefined && pan !== null && Number.isFinite(Number(pan))) {
+    if (pan !== undefined && pan !== null && Number.isFinite(Number(pan)) && device.usesStackChanFrames !== false) {
       device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_MOTION, { pan: Number(pan) }));
     }
     if (emotion) device.conn.sendJson(buildEmotionMessage(emotion));
@@ -413,7 +413,8 @@ export function createStackChanGateway(options = {}) {
 
   async function handleListenStop(device, msg) {
     device.listening = false;
-    if (captureCameraOnListen) device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OFF_CAMERA));
+    device.autoVad?.reset();
+    if (captureCameraOnListen && device.usesStackChanFrames !== false) device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OFF_CAMERA));
 
     const rawChunks = device.audioChunks;
     device.audioChunks = [];
@@ -540,30 +541,24 @@ export function createStackChanGateway(options = {}) {
       if (Number.isFinite(Number(ap?.sample_rate))) device.audioSampleRate = Number(ap.sample_rate);
       if (Number.isFinite(Number(ap?.channels))) device.audioChannels = Number(ap.channels);
       if (Number.isFinite(Number(ap?.frame_duration))) device.audioFrameDurationMs = Number(ap.frame_duration);
-      device.conn.sendJson(buildHelloReply({ sessionId: sessionRouter.getActiveSession().sessionId || 'unbound' }));
+      if (ap || msg.transport === 'websocket') device.usesStackChanFrames = false;
+      device.conn.sendJson(buildHelloReply({ sessionId: sessionRouter.getActiveSession().sessionId || 'unbound', sampleRate: device.audioSampleRate || 16000, frameDuration: device.audioFrameDurationMs || 60 }));
     } else if (msg.type === 'session' && msg.action === 'bind') {
-      const bound = sessionRouter.bindSession(msg.sessionId || msg.alias || '', {
-        alias: msg.sessionId && msg.alias ? msg.alias : '',
-        reason: 'device',
-      });
-      device.conn.sendJson({
-        type: 'session',
-        ok: bound.ok,
-        sessionId: bound.sessionId || '',
-        alias: bound.alias || '',
-        ...(bound.error ? { error: bound.error } : {}),
-      });
+      const bound = sessionRouter.bindSession(msg.sessionId || msg.alias || '', { alias: msg.sessionId && msg.alias ? msg.alias : '', reason: 'device' });
+      device.conn.sendJson({ type: 'session', ok: bound.ok, sessionId: bound.sessionId || '', alias: bound.alias || '', ...(bound.error ? { error: bound.error } : {}) });
     } else if (msg.type === 'listen' && msg.state === 'start') {
       if (device.activeTurnAbort) void abortDeviceTurn(device);
       device.mode = msg.mode || device.mode;
       device.audioChunks = [];
       device.audioBytes = 0;
       device.listening = true;
+      device.autoVad?.reset();
       device.conn.sendJson(buildEmotionMessage('listening'));
-      if (captureCameraOnListen) device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
+      if (captureCameraOnListen && device.usesStackChanFrames !== false) device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
     } else if (msg.type === 'listen' && msg.state === 'stop') {
       void handleListenStop(device, msg);
     } else if (msg.type === 'abort') {
+      device.autoVad?.reset();
       void abortDeviceTurn(device);
     }
   }
@@ -576,6 +571,7 @@ export function createStackChanGateway(options = {}) {
       if (device.listening && device.audioBytes + buf.length <= maxAudioBytesPerUtterance) {
         device.audioChunks.push(Buffer.from(buf));
         device.audioBytes += buf.length;
+        device.autoVad?.observeFrame();
       }
       return;
     }
@@ -584,6 +580,7 @@ export function createStackChanGateway(options = {}) {
       if (device.listening && device.audioBytes + decoded.payload.length <= maxAudioBytesPerUtterance) {
         device.audioChunks.push(Buffer.from(decoded.payload));
         device.audioBytes += decoded.payload.length;
+        device.autoVad?.observeFrame();
       }
     } else if (decoded.msgType === STACKCHAN_MSG.JPEG) {
       visionBuffer.push(decoded.payload, { deviceId: device.id });
@@ -758,10 +755,12 @@ export function createStackChanGateway(options = {}) {
     }
     const id = String(conn.url.searchParams.get('deviceId') || conn.req.headers['x-device-id'] || '').trim() || conn.id;
     const device = { id, conn, mode: 'manual', listening: false, audioChunks: [], audioBytes: 0, activeTurnAbort: null, activeTurnSessionId: '', lastSeenAt: new Date().toISOString() };
+    device.autoVad = createAutoVadTracker({ device, codec: audioCodec, logger, onSpeechEnd: (info) => { void handleListenStop(device, info); } });
     devices.set(id, device);
     conn.on('text', (text) => handleDeviceText(device, text));
     conn.on('binary', (buf) => handleDeviceBinary(device, buf));
     conn.on('close', () => {
+      device.autoVad?.reset();
       device.activeTurnAbort?.abort(new Error('Device disconnected'));
       if (devices.get(id) === device) devices.delete(id);
     });
