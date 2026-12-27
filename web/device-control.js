@@ -606,13 +606,14 @@
   }
 
   function buildOnboardingSection(scopeKind = '') {
-    const showStackChan = !scopeKind || scopeKind === 'stackchan';
-    const showCamera = !scopeKind || scopeKind === 'camera';
+    const scope = (scopeKind === 'stackchan' || scopeKind === 'camera') ? scopeKind : '';
+    const showStackChan = !scope || scope === 'stackchan';
+    const showCamera = !scope || scope === 'camera';
     const box = createEl('details', 'device-setup-box');
     if (devices.length === 0 || focusSetupOnOpen) box.open = true;
-    const summaryText = scopeKind === 'camera'
+    const summaryText = scope === 'camera'
       ? '接入新摄像头（USB / 山狗 / 笔记本 / RTSP）'
-      : (scopeKind === 'stackchan' ? '接入新 StackChan（USB-C Agent 自助刷机）' : '接入新外设（Agent 自助刷机 / 安装 Prompt）');
+      : (scope === 'stackchan' ? '接入新 StackChan（USB-C Agent 自助刷机）' : '接入新外设（Agent 自助刷机 / 安装 Prompt）');
     box.appendChild(createEl('summary', 'device-setup-summary', summaryText));
 
     const body = createEl('div', 'device-setup-body');
