@@ -2449,7 +2449,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
             kind: 'stackchan',
             displayName: '客厅 StackChan',
             online: true,
-            hardwareConnected: true,
+            connectedHardware: [],
             version: '0.1.0',
           },
           {
@@ -2465,6 +2465,10 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await page.evaluate(() => window.DeviceControlUi.refresh());
         const stackchanGroup = devicesSec.locator('.sidebar-device-type-group[data-device-type="stackchan"]');
         assert.equal(await stackchanGroup.locator('.sidebar-device-row').count(), 2);
+        // Only stackchan-study has hardware connected -> count pill reflects 1 online, not 2; standby row is is-standby
+        assert.match(await stackchanGroup.locator('.sidebar-device-type-count').textContent(), /^1\s/);
+        assert.equal(await stackchanGroup.locator('.sidebar-device-row[data-device-id="stackchan-study"]').evaluate((el) => el.classList.contains('is-online')), true);
+        assert.equal(await stackchanGroup.locator('.sidebar-device-row[data-device-id="stackchan-living"]').evaluate((el) => el.classList.contains('is-standby')), true);
         const camGroup = devicesSec.locator('.sidebar-device-type-group[data-device-type="camera"]');
         const camRow = camGroup.locator('.sidebar-device-row[data-device-id="cam-usb-01"]');
         assert.equal(await camRow.evaluate((el) => el.classList.contains('is-online')), true);

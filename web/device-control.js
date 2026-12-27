@@ -20,6 +20,7 @@
 
   const normalizeKind = (device) => String(device?.kind || 'stackchan').trim().toLowerCase() || 'stackchan';
   const isCameraDevice = (device) => normalizeKind(device) === 'camera';
+  const getDevicePresence = (device) => (!device?.online ? 'offline' : (getHardwareCount(device) > 0 ? 'online' : 'standby'));
 
   function createSvgEl(tag, attrs = {}) {
     const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -105,7 +106,7 @@
       const list = createEl('div', 'sidebar-device-list');
       const en = isEnglish();
       for (const { kind, items } of groupDevicesByType(devices)) {
-        const onlineCount = items.filter((d) => Boolean(d?.online)).length;
+        const onlineCount = items.filter((d) => getDevicePresence(d) === 'online').length;
         const expanded = items.length > 0 && !collapsedTypes.has(kind);
         const typeLabel = getDeviceTypeLabel(kind);
 
@@ -154,19 +155,19 @@
           const instances = createEl('div', 'sidebar-device-instances');
           for (const device of items) {
             const isCamera = isCameraDevice(device);
-            const online = Boolean(device?.online);
+            const presence = getDevicePresence(device);
             const hwCount = getHardwareCount(device);
-            const itemRow = createEl('button', `sidebar-device-row${online ? ' is-online' : ''}`);
+            const itemRow = createEl('button', `sidebar-device-row is-${presence}`);
             itemRow.type = 'button';
             itemRow.dataset.deviceId = String(device.deviceId || '');
             const dot = createEl('span', 'sidebar-device-dot');
             dot.setAttribute('aria-hidden', 'true');
             const name = createEl('span', 'sidebar-device-name', device.displayName || device.name || device.deviceId);
-            const metaLabel = !online
+            const metaLabel = presence === 'offline'
               ? (en ? 'Offline' : '离线')
-              : (isCamera
-                ? (hwCount > 0 ? (en ? 'Camera' : '已连摄像头') : (en ? 'HD Camera' : '高清摄像头'))
-                : (hwCount > 0 ? (en ? `${hwCount} linked` : `已连 ${hwCount} 台`) : (en ? 'No hardware' : '未连硬件')));
+              : (presence === 'standby'
+                ? (en ? 'Waiting' : '待连接')
+                : (isCamera ? (en ? 'Online' : '在线') : (hwCount > 1 ? (en ? `${hwCount} online` : `${hwCount} 台在线`) : (en ? 'Online' : '在线'))));
             const meta = createEl('span', 'sidebar-device-meta', metaLabel);
             itemRow.append(dot, name, meta);
             itemRow.addEventListener('click', (e) => {
@@ -513,11 +514,12 @@
     head.appendChild(createEl('span', 'device-name', device.displayName || device.name || device.deviceId));
 
     const badges = createEl('div', 'device-badges');
-    const online = Boolean(device.online);
-    badges.appendChild(createEl('span', `device-pill ${online ? 'is-online' : 'is-offline'}`, online ? '在线' : '离线'));
+    const presence = getDevicePresence(device);
+    const statusText = presence === 'online' ? '在线' : (presence === 'standby' ? '待连接' : '离线');
+    badges.appendChild(createEl('span', `device-pill is-${presence}`, statusText));
     const hwCount = getHardwareCount(device);
     const hwLabel = isCamera
-      ? (hwCount > 0 ? '已连摄像头' : '高清摄像头')
+      ? (hwCount > 0 ? '已连摄像头' : '未连摄像头')
       : (hwCount > 0 ? `已连 ${hwCount} 台 StackChan` : '未连硬件');
     badges.appendChild(createEl('span', 'device-pill', hwLabel));
     if (device.version) {
