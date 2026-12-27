@@ -580,6 +580,10 @@ test('detectLanUrl and loadConfigFromEnv auto-detect non-loopback private LAN IP
   const autoCfg = loadConfigFromEnv({ STACKCHAN_HOST: '0.0.0.0', STACKCHAN_PORT: '18791' }, { networkInterfaces: mockIfaces });
   assert.equal(autoCfg.lanUrl, 'http://192.168.50.23:18791');
 
+  // Uses explicit non-loopback bind IP directly instead of picking another interface
+  const explicitHostCfg = loadConfigFromEnv({ STACKCHAN_HOST: '192.168.50.99', STACKCHAN_PORT: '18792' }, { networkInterfaces: mockIfaces });
+  assert.equal(explicitHostCfg.lanUrl, 'http://192.168.50.99:18792');
+
   // Does not advertise LAN IP for loopback-only local dev or cloud public URL deployments
   const loopbackCfg = loadConfigFromEnv({ STACKCHAN_HOST: '127.0.0.1' }, { networkInterfaces: mockIfaces });
   assert.equal(loopbackCfg.lanUrl, '');

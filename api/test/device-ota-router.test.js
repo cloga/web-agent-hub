@@ -22,11 +22,15 @@ test('isPrivateLanUrl accepts RFC1918 and .local but rejects loopback and public
   assert.equal(isPrivateLanUrl('https://stackchan-gateway.eastasia.azurecontainerapps.io'), false);
 });
 
-test('toWebSocketUrl converts http/https to ws/wss and appends /ws once', () => {
+test('toWebSocketUrl converts http/https to ws/wss, appends /ws once, and rejects loopback/unspecified hosts', () => {
   assert.equal(toWebSocketUrl('http://192.168.1.50:18790'), 'ws://192.168.1.50:18790/ws');
   assert.equal(toWebSocketUrl('http://192.168.1.50:18790/ws'), 'ws://192.168.1.50:18790/ws');
   assert.equal(toWebSocketUrl('https://gw.example.com/base/'), 'wss://gw.example.com/base/ws');
   assert.equal(toWebSocketUrl('wss://gw.example.com/ws?secret=1'), 'wss://gw.example.com/ws');
+  assert.equal(toWebSocketUrl('https://127.0.0.1:18790'), '');
+  assert.equal(toWebSocketUrl('https://localhost:18790'), '');
+  assert.equal(toWebSocketUrl('https://[::1]:18790'), '');
+  assert.equal(toWebSocketUrl('ws://0.0.0.0:18790/ws'), '');
 });
 
 test('selectStackChanRelayTarget implements 3-tier routing: bound_host_lan -> sibling_lan -> cloud_fallback', () => {
@@ -86,6 +90,13 @@ test('selectStackChanRelayTarget implements 3-tier routing: bound_host_lan -> si
   assert.equal(t3PublicRelay.ok, true);
   assert.equal(t3PublicRelay.tier, 'cloud_fallback');
   assert.equal(t3PublicRelay.wsUrl, 'wss://stackchan.eastasia.azurecontainerapps.io/ws');
+
+  // Loopback https relay or loopback cloudWsUrl must never be returned to hardware
+  const loopbackOnly = selectStackChanRelayTarget({
+    devices: [{ deviceId: 'dev-loop', hostId: 'local', kind: 'stackchan', online: true, lanUrl: 'https://127.0.0.1:18790' }],
+    cloudWsUrl: 'ws://localhost:18790/ws',
+  });
+  assert.equal(loopbackOnly.ok, false);
 });
 
 test('handleDeviceOtaBootstrap enforces token, MAC allowlist, and returns xiaozhi-esp32 OTA payload', async () => {
@@ -132,6 +143,19 @@ test('handleDeviceOtaBootstrap enforces token, MAC allowlist, and returns xiaozh
   assert.equal(ok.jsonBody.routing.tier, 'bound_host_lan');
   assert.equal(ok.jsonBody.firmware.version, '0.2.0');
   assert.equal(ok.jsonBody.server_time.timestamp, now);
+
+  // Bare 12-hex MAC in allowlist is accepted; malformed non-empty allowlist fails closed (403)
+  const bareMacOk = await handleDeviceOtaBootstrap({
+    url: 'https://hub.test/api/devices/ota?token=ota-secret-123',
+    headers: { 'device-id': 'aa:bb:cc:dd:ee:ff' },
+  }, { store, env: { ...env, HUB_STACKCHAN_ALLOWED_MACS: 'AABBCCDDEEFF' }, now });
+  assert.equal(bareMacOk.status, 200);
+
+  const malformedMacDeny = await handleDeviceOtaBootstrap({
+    url: 'https://hub.test/api/devices/ota?token=ota-secret-123',
+    headers: { 'device-id': 'aa:bb:cc:dd:ee:ff' },
+  }, { store, env: { ...env, HUB_STACKCHAN_ALLOWED_MACS: 'not-a-valid-mac' }, now });
+  assert.equal(malformedMacDeny.status, 403);
 
   // buildHubOtaResponse uses cloud token for cloud_fallback
   const cloudPayload = buildHubOtaResponse({

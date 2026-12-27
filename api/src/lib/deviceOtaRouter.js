@@ -17,7 +17,12 @@ function safeTokenEqual(a, b) {
 
 function normalizeMac(raw) {
   const clean = String(raw || '').trim().toLowerCase().replace(/-/g, ':');
-  return MAC_RE.test(clean) ? clean : '';
+  if (MAC_RE.test(clean)) return clean;
+  const bare = clean.replace(/:/g, '');
+  if (/^[0-9a-f]{12}$/.test(bare)) {
+    return bare.match(/.{2}/g).join(':');
+  }
+  return '';
 }
 
 function parseAllowedMacSet(raw) {
@@ -29,9 +34,19 @@ function parseAllowedMacSet(raw) {
   return out;
 }
 
+function isLoopbackOrUnspecifiedHostname(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'localhost' || h.endsWith('.localhost')) return true;
+  if (h === '::1' || h === '::' || h === '0:0:0:0:0:0:0:0' || h === '0:0:0:0:0:0:0:1') return true;
+  if (h.startsWith('127.') || h === '0.0.0.0') return true;
+  if (h.startsWith('::ffff:127.') || h.startsWith('::ffff:7f') || h === '::ffff:0.0.0.0' || h === '::ffff:0:0') return true;
+  return false;
+}
+
 function isPrivateLanHostname(hostname) {
   const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (!h || h === 'localhost' || h === '::1' || h.startsWith('127.')) return false;
+  if (isLoopbackOrUnspecifiedHostname(h)) return false;
   if (h.endsWith('.local') || h.endsWith('.lan') || h.endsWith('.home.arpa')) return true;
   const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (!m) return false;
@@ -59,6 +74,7 @@ function toWebSocketUrl(rawUrl) {
   try {
     const parsed = new URL(rawUrl.trim());
     if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol) || !parsed.host) return '';
+    if (isLoopbackOrUnspecifiedHostname(parsed.hostname)) return '';
     parsed.username = '';
     parsed.password = '';
     parsed.search = '';
@@ -151,7 +167,7 @@ function selectStackChanRelayTarget({
   }
   const publicRelay = onlineStackchans.find((d) => {
     const clean = sanitizeLanUrl(d.lanUrl);
-    return clean && clean.startsWith('https://') && !isPrivateLanUrl(clean);
+    return clean && clean.startsWith('https://') && !isPrivateLanUrl(clean) && Boolean(toWebSocketUrl(clean));
   });
   if (publicRelay) {
     const wsUrl = toWebSocketUrl(publicRelay.lanUrl);

@@ -30,8 +30,13 @@ function parseJsonEnv(raw, fallback = {}) {
 }
 
 function isLoopbackHost(host) {
-  const h = String(host || '').trim().toLowerCase();
+  const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   return !h || h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+function isWildcardBindHost(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '0.0.0.0' || h === '::';
 }
 
 export function detectLanUrl({ port = 18790, networkInterfaces = os.networkInterfaces } = {}) {
@@ -69,7 +74,12 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
   const host = env.STACKCHAN_HOST || '127.0.0.1';
   const publicBaseUrl = env.STACKCHAN_PUBLIC_URL || '';
   const explicitLanUrl = String(env.STACKCHAN_LAN_URL || '').trim();
-  const lanUrl = explicitLanUrl || (!publicBaseUrl && !isLoopbackHost(host) ? detectLanUrl({ port, networkInterfaces }) : '');
+  const autoLanUrl = (!publicBaseUrl && !isLoopbackHost(host))
+    ? (isWildcardBindHost(host)
+      ? detectLanUrl({ port, networkInterfaces })
+      : `http://${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${port}`)
+    : '';
+  const lanUrl = explicitLanUrl || autoLanUrl;
   return {
     host,
     port,

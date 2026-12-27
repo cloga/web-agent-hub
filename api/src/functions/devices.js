@@ -218,10 +218,11 @@ async function handleDeviceOtaBootstrap(request, { store = null, env = process.e
     return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
   }
 
-  const allowedMacs = parseAllowedMacSet(env?.HUB_STACKCHAN_ALLOWED_MACS || '');
-  if (allowedMacs.size > 0) {
+  const rawAllowedMacs = String(env?.HUB_STACKCHAN_ALLOWED_MACS || '').trim();
+  if (rawAllowedMacs) {
+    const allowedMacs = parseAllowedMacSet(rawAllowedMacs);
     const reqMac = normalizeMac(readHeader(request, 'device-id') || readQueryParam(request, 'mac'));
-    if (!reqMac || !allowedMacs.has(reqMac)) {
+    if (allowedMacs.size === 0 || !reqMac || !allowedMacs.has(reqMac)) {
       return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Device MAC is not allowed.' } };
     }
   }
