@@ -1,0 +1,445 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import net from 'node:net';
+import test from 'node:test';
+
+import {
+  isWavBuffer,
+  prepareUplinkWav,
+  sendDownlinkAudio,
+} from '../src/audioCodec.mjs';
+import { createStackChanGateway, PIPELINE_MODES } from '../src/gateway.mjs';
+import { decodeStackChanFrame, STACKCHAN_MSG } from '../src/protocol.mjs';
+import { computePcm16Rms, createAutoListenVad } from '../src/vad.mjs';
+import { encodeWsFrame } from '../src/wsServer.mjs';
+
+function makePcm16Tone(amplitude, sampleCount = 960) {
+  const buf = Buffer.alloc(sampleCount * 2);
+  for (let i = 0; i < sampleCount; i += 1) {
+    const val = Math.round(amplitude * Math.sin((2 * Math.PI * 440 * i) / 16000));
+    buf.writeInt16LE(Math.max(-32768, Math.min(32767, val)), i * 2);
+  }
+  return buf;
+}
+
+function connectWsClient({ port, path = '/ws', token = '', deviceId = 'xiaozhi-01' }) {
+  return new Promise((resolve, reject) => {
+    const qs = new URLSearchParams({ deviceId }).toString();
+    const wsKey = crypto.randomBytes(16).toString('base64');
+    const socket = net.connect(port, '127.0.0.1');
+    const emitter = new EventEmitter();
+    const textMessages = [];
+    const binaryMessages = [];
+    let upgraded = false;
+    let recvBuf = Buffer.alloc(0);
+
+    const parseFrames = () => {
+      while (recvBuf.length >= 2) {
+        const opcode = recvBuf[0] & 0x0f;
+        let len = recvBuf[1] & 0x7f;
+        let offset = 2;
+        if (len === 126) {
+          if (recvBuf.length < 4) return;
+          len = recvBuf.readUInt16BE(2);
+          offset = 4;
+        } else if (len === 127) {
+          if (recvBuf.length < 10) return;
+          len = Number(recvBuf.readBigUInt64BE(2));
+          offset = 10;
+        }
+        if (recvBuf.length < offset + len) return;
+        const payload = recvBuf.subarray(offset, offset + len);
+        recvBuf = recvBuf.subarray(offset + len);
+        if (opcode === 0x1) {
+          const parsed = JSON.parse(payload.toString('utf8'));
+          textMessages.push(parsed);
+          emitter.emit('json', parsed);
+        } else if (opcode === 0x2) {
+          const copy = Buffer.from(payload);
+          binaryMessages.push(copy);
+          emitter.emit('binary', copy);
+        }
+      }
+    };
+
+    socket.on('connect', () => {
+      const headers = [
+        `GET ${path}?${qs} HTTP/1.1`,
+        `Host: 127.0.0.1:${port}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${wsKey}`,
+        'Sec-WebSocket-Version: 13',
+      ];
+      if (token) headers.push(`Authorization: Bearer ${token}`);
+      socket.write(`${headers.join('\r\n')}\r\n\r\n`);
+    });
+
+    socket.on('data', (chunk) => {
+      recvBuf = recvBuf.length === 0 ? chunk : Buffer.concat([recvBuf, chunk]);
+      if (!upgraded) {
+        const idx = recvBuf.indexOf('\r\n\r\n');
+        if (idx === -1) return;
+        const headerText = recvBuf.subarray(0, idx).toString('utf8');
+        if (!headerText.startsWith('HTTP/1.1 101')) {
+          socket.destroy();
+          return reject(new Error(`WS upgrade failed: ${headerText.split('\r\n')[0]}`));
+        }
+        upgraded = true;
+        recvBuf = recvBuf.subarray(idx + 4);
+        resolve({
+          textMessages,
+          binaryMessages,
+          sendJson(obj) {
+            socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8'), { masked: true }));
+          },
+          sendBinary(buf) {
+            socket.write(encodeWsFrame(0x2, buf, { masked: true }));
+          },
+          waitForJson(pred, timeoutMs = 3000) {
+            const hit = textMessages.find(pred);
+            if (hit) return Promise.resolve(hit);
+            return new Promise((res, rej) => {
+              const timer = setTimeout(() => {
+                emitter.off('json', onMsg);
+                rej(new Error('Timed out waiting for JSON message'));
+              }, timeoutMs);
+              const onMsg = (m) => {
+                if (pred(m)) {
+                  clearTimeout(timer);
+                  emitter.off('json', onMsg);
+                  res(m);
+                }
+              };
+              emitter.on('json', onMsg);
+            });
+          },
+          close() {
+            if (!socket.destroyed) {
+              socket.write(encodeWsFrame(0x8, Buffer.alloc(0), { masked: true }));
+              socket.end();
+            }
+          },
+        });
+        parseFrames();
+      } else {
+        parseFrames();
+      }
+    });
+    socket.on('error', reject);
+  });
+}
+
+test('sendDownlinkAudio paces Opus packets with prebuffer + 60ms intervals and supports abort', async () => {
+  const packets = [
+    Buffer.from([0xf8, 1, 1]),
+    Buffer.from([0xf8, 2, 2]),
+    Buffer.from([0xf8, 3, 3]),
+    Buffer.from([0xf8, 4, 4]),
+    Buffer.from([0xf8, 5, 5]),
+  ];
+  const sent = [];
+  const sleeps = [];
+  let fakeNow = 1000;
+  const device = {
+    audioFormat: 'opus',
+    audioFrameDurationMs: 60,
+    protocolVersion: 1,
+    usesStackChanFrames: false,
+    conn: { readyState: 'open', sendBinary: (b) => sent.push(Buffer.from(b)) },
+  };
+  const codec = { encodeAudioToOpus: async () => packets };
+
+  const count = await sendDownlinkAudio(device, Buffer.from('ID3\x03mock-mp3'), {
+    codec,
+    prebufferFrames: 2,
+    pacing: true,
+    nowImpl: () => fakeNow,
+    sleepImpl: async (ms) => {
+      sleeps.push(ms);
+      fakeNow += ms;
+    },
+  });
+
+  assert.equal(count, 5);
+  assert.equal(sent.length, 5);
+  assert.deepEqual(sent, packets);
+  // First 2 frames sent immediately, then 3 paced 60ms intervals, then 120ms drain (2 * 60ms)
+  assert.deepEqual(sleeps, [60, 60, 60, 120]);
+
+  // Mid-stream abort stops before sending remaining packets
+  const ac = new AbortController();
+  const abortedSent = [];
+  const abortDevice = {
+    ...device,
+    conn: { readyState: 'open', sendBinary: (b) => abortedSent.push(Buffer.from(b)) },
+  };
+  let now2 = 0;
+  const abortCount = await sendDownlinkAudio(abortDevice, Buffer.from('ID3\x03mock-mp3'), {
+    codec,
+    prebufferFrames: 2,
+    pacing: true,
+    signal: ac.signal,
+    nowImpl: () => now2,
+    sleepImpl: async (ms) => {
+      now2 += ms;
+      if (abortedSent.length >= 3) ac.abort();
+    },
+  });
+  assert.equal(abortCount, 3);
+  assert.equal(abortedSent.length, 3);
+});
+
+test('prepareUplinkWav decodes Opus frames to 16kHz mono PCM16 and wraps as valid RIFF/WAVE', async () => {
+  const pcm = makePcm16Tone(4000, 1920);
+  const codec = {
+    decodeOpusToPcm16: async (chunks, opts) => {
+      assert.equal(chunks.length, 2);
+      assert.equal(opts.sampleRate, 16000);
+      assert.equal(opts.channels, 1);
+      return pcm;
+    },
+  };
+  const { wav, pcmBytes, sampleRate, channels, contentType } = await prepareUplinkWav(
+    [Buffer.from([0xf8, 0xaa, 0xbb]), Buffer.from([0xf8, 0xcc, 0xdd])],
+    { audioFormat: 'opus', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60 },
+    { codec },
+  );
+
+  assert.equal(isWavBuffer(wav), true);
+  assert.equal(pcmBytes, pcm.length);
+  assert.equal(wav.length, 44 + pcm.length);
+  assert.equal(sampleRate, 16000);
+  assert.equal(channels, 1);
+  assert.equal(contentType, 'audio/wav; codecs=audio/pcm; samplerate=16000');
+  assert.equal(wav.readUInt32LE(24), 16000);
+  assert.equal(wav.readUInt16LE(22), 1);
+  assert.equal(wav.readUInt16LE(34), 16);
+  assert.equal(wav.readUInt32LE(40), pcm.length);
+});
+
+test('createAutoListenVad detects speech->silence via PCM RMS, skips ffmpeg on DTX, and handles no_speech', async () => {
+  const loudPcm = makePcm16Tone(5000, 960);
+  const quietPcm = Buffer.alloc(960 * 2);
+  assert.ok(computePcm16Rms(loudPcm) > 1000);
+  assert.equal(computePcm16Rms(quietPcm), 0);
+
+  // Case 1: Speech frames followed by DTX silence frames trigger 'silence' without calling decoder on DTX
+  let decodeCalls = 0;
+  const device = { audioFormat: 'opus', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60, audioChunks: [] };
+  const speechFrame = Buffer.alloc(40, 0xaa);
+  const dtxSilenceFrame = Buffer.from([0xf8, 0x00, 0x01]); // <= 8 bytes DTX fast-path
+  const endReason = await new Promise((resolve) => {
+    const vad = createAutoListenVad({
+      device,
+      audioCodec: {
+        decodeOpusToPcm16: async () => {
+          decodeCalls += 1;
+          return loudPcm;
+        },
+      },
+      windowFrames: 2,
+      minSpeechFrames: 2,
+      silenceDurationMs: 240,
+      inactivityTimeoutMs: 2000,
+      noSpeechTimeoutMs: 2000,
+      onSpeechEnd: resolve,
+    });
+    vad.start();
+    // Push 2 speech frames (1 window -> speechDetected = true)
+    device.audioChunks.push(speechFrame, speechFrame);
+    vad.onFrame();
+    setTimeout(() => {
+      // Push 4 DTX frames (240ms silence -> triggers end)
+      device.audioChunks.push(dtxSilenceFrame, dtxSilenceFrame, dtxSilenceFrame, dtxSilenceFrame);
+      vad.onFrame();
+    }, 20);
+  });
+  assert.equal(endReason, 'silence');
+  assert.equal(decodeCalls, 1, 'DTX silence window should bypass Opus decoder');
+
+  // Case 2: No speech timeout triggers 'no_speech'
+  const silentDevice = { audioFormat: 'opus', audioFrameDurationMs: 60, audioChunks: [] };
+  const noSpeechReason = await new Promise((resolve) => {
+    const vad = createAutoListenVad({
+      device: silentDevice,
+      noSpeechTimeoutMs: 500,
+      inactivityTimeoutMs: 2000,
+      onSpeechEnd: resolve,
+    });
+    vad.start();
+  });
+  assert.equal(noSpeechReason, 'no_speech');
+});
+
+test('xiaozhi-esp32 /ws v1 end-to-end: raw Opus downlink, auto-mode VAD -> WAV STT, and staged echo/stt_only/agent modes', async (t) => {
+  const loudPcm = makePcm16Tone(6000, 960);
+  const quietPcm = Buffer.alloc(960 * 2);
+  const sttCalls = [];
+  const ttsCalls = [];
+  const hubTurns = [];
+
+  const audioCodec = {
+    async decodeOpusToPcm16(chunks) {
+      // Marker byte 0x11 = speech, 0x00 = silence
+      const hasSpeech = chunks.some((c) => c[1] === 0x11);
+      return hasSpeech ? loudPcm : quietPcm;
+    },
+    async encodeAudioToOpus() {
+      return [Buffer.from([0xf8, 0x01, 0x02]), Buffer.from([0xf8, 0x03, 0x04])];
+    },
+  };
+
+  const speechProvider = {
+    provider: 'hub',
+    configured: true,
+    async transcribe(wavBuf, opts) {
+      sttCalls.push({ wavBuf: Buffer.from(wavBuf), contentType: opts?.contentType || '' });
+      return { text: '你好小智', confidence: 0.99 };
+    },
+    async synthesize(text) {
+      ttsCalls.push(text);
+      return { audio: Buffer.from('ID3\x03fake-mp3-audio-bytes'), contentType: 'audio/mpeg' };
+    },
+  };
+
+  const hubClient = {
+    async uploadAttachment() {
+      return { id: 'att_1' };
+    },
+    async sendTurn(sessionId, payload) {
+      hubTurns.push({ sessionId, ...payload });
+      return { turnId: 'turn_1' };
+    },
+    async waitForTurnReply() {
+      return { status: 'completed', content: 'Hub Agent 回复成功。' };
+    },
+    async stopTurn() {},
+  };
+
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-tok',
+    controlToken: 'ctrl-tok',
+    defaultSessionId: 's_test_01',
+    speechProvider,
+    hubClient,
+    audioCodec,
+    downlinkPacing: false,
+    vad: { windowFrames: 2, minSpeechFrames: 2, silenceDurationMs: 240, inactivityTimeoutMs: 1500, noSpeechTimeoutMs: 3000 },
+  });
+  const addr = await gateway.start();
+  t.after(() => gateway.stop());
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  // 1. Connect xiaozhi-esp32 v1 client on /ws
+  const dev = await connectWsClient({ port: addr.port, path: '/ws', token: 'dev-tok', deviceId: 'm5-stackchan' });
+  t.after(() => dev.close());
+
+  dev.sendJson({
+    type: 'hello',
+    version: 1,
+    transport: 'websocket',
+    audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 },
+  });
+  const hello = await dev.waitForJson((m) => m.type === 'hello');
+  assert.equal(hello.version, 1);
+  assert.equal(hello.audio_params.format, 'opus');
+
+  // 2. Stage 1: Independent TTS downlink test via POST /control/speak BEFORE any uplink binary arrives
+  const speakRes = await fetch(`${baseUrl}/control/speak`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ctrl-tok', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: '下行语音测试' }),
+  });
+  assert.equal(speakRes.status, 200);
+  const speakBody = await speakRes.json();
+  assert.equal(speakBody.ok, true);
+  assert.equal(speakBody.sentPackets, 2);
+  assert.equal(dev.binaryMessages.length, 2);
+  // Raw Opus packets with NO 5-byte StackChan envelope
+  assert.deepEqual(dev.binaryMessages[0], Buffer.from([0xf8, 0x01, 0x02]));
+  assert.deepEqual(dev.binaryMessages[1], Buffer.from([0xf8, 0x03, 0x04]));
+
+  // 3. Stage 2: Switch to 'echo' mode (STT + TTS loopback, bypasses Hub Agent)
+  const modeRes = await fetch(`${baseUrl}/control/mode`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ctrl-tok', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'echo' }),
+  });
+  assert.equal(modeRes.status, 200);
+  assert.deepEqual((await modeRes.json()).modes, PIPELINE_MODES);
+
+  dev.textMessages.length = 0;
+  dev.binaryMessages.length = 0;
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'listening');
+  // No StackChan ON_CAMERA binary frame should be sent to xiaozhi v1
+  assert.equal(dev.binaryMessages.length, 0);
+
+  // Stream raw Opus speech frames followed by silence frames (no explicit listen:stop!)
+  dev.sendBinary(Buffer.alloc(32, 0x11));
+  dev.sendBinary(Buffer.alloc(32, 0x11));
+  await new Promise((r) => setTimeout(r, 30));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+
+  // Server-side VAD triggers handleListenStop -> WAV STT -> Echo TTS (no Hub turn!)
+  await dev.waitForJson((m) => m.type === 'stt' && m.text === '你好小智');
+  // A late duplicate listen:stop after VAD already ended listening must NOT abort the in-flight turn or clobber lastVadReason
+  dev.sendJson({ type: 'listen', state: 'stop' });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('听到你说：你好小智'));
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+
+  assert.equal(sttCalls.length, 1);
+  assert.equal(isWavBuffer(sttCalls[0].wavBuf), true, 'STT must receive a valid RIFF/WAVE buffer');
+  assert.equal(sttCalls[0].contentType, 'audio/wav; codecs=audio/pcm; samplerate=16000');
+  assert.equal(hubTurns.length, 0, 'echo mode must not invoke Hub Agent');
+  assert.equal(gateway.getStatus().connectedDevices[0].listening, false);
+  assert.equal(gateway.getStatus().connectedDevices[0].lastVadReason, 'silence');
+
+  // 4. Stage 3: Switch to 'stt_only' mode (STT only, no TTS, no Hub Agent)
+  assert.equal(gateway.setPipelineMode('stt_only').ok, true);
+  const ttsBeforeSttOnly = ttsCalls.length;
+  dev.textMessages.length = 0;
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+  dev.sendBinary(Buffer.alloc(32, 0x11));
+  dev.sendJson({ type: 'listen', state: 'stop' });
+  await dev.waitForJson((m) => m.type === 'stt' && m.text === '你好小智');
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'neutral');
+  assert.equal(ttsCalls.length, ttsBeforeSttOnly, 'stt_only must not invoke TTS');
+  assert.equal(hubTurns.length, 0, 'stt_only must not invoke Hub Agent');
+
+  // 5. Stage 4: Switch to 'agent' mode (full Hub Agent turn routing)
+  assert.equal(gateway.setPipelineMode('agent').ok, true);
+  dev.textMessages.length = 0;
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+  dev.sendBinary(Buffer.alloc(32, 0x11));
+  dev.sendJson({ type: 'listen', state: 'stop' });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('Hub Agent 回复成功'));
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(hubTurns.length, 1);
+  assert.equal(hubTurns[0].prompt, '你好小智');
+
+  // 6. Verify /stackChan/ws preserves 5-byte StackChan binary framing
+  const scDev = await connectWsClient({ port: addr.port, path: '/stackChan/ws', token: 'dev-tok', deviceId: 'stackchan-v2' });
+  t.after(() => scDev.close());
+  scDev.sendJson({
+    type: 'hello',
+    version: 2,
+    transport: 'websocket',
+    audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 },
+  });
+  await scDev.waitForJson((m) => m.type === 'hello');
+  await gateway.speak({ text: '框架兼容测试', deviceId: 'stackchan-v2' });
+  await scDev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(scDev.binaryMessages.length, 2);
+  const decoded0 = decodeStackChanFrame(scDev.binaryMessages[0]);
+  assert.ok(decoded0);
+  assert.equal(decoded0.msgType, STACKCHAN_MSG.OPUS);
+  assert.deepEqual(decoded0.payload, Buffer.from([0xf8, 0x01, 0x02]));
+});
