@@ -83,7 +83,7 @@ function parseMaxCharsEnv(raw, defaultValue) {
 
 export function resolveToolGuardConfig(env = process.env) {
   return {
-    redactOutput: parseBoolEnv(env?.WEB_AGENT_HUB_TOOL_OUTPUT_REDACT, true),
+    redactOutput: parseBoolEnv(env?.WEB_AGENT_HUB_TOOL_OUTPUT_REDACT, false),
     maxOutputChars: parseMaxCharsEnv(env?.WEB_AGENT_HUB_TOOL_OUTPUT_MAX_CHARS, DEFAULT_TOOL_OUTPUT_MAX_CHARS),
     inputGuard: parseBoolEnv(env?.WEB_AGENT_HUB_TOOL_INPUT_GUARD, true),
   };

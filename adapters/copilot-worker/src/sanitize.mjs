@@ -1,13 +1,9 @@
-// Migrated from Example-portal `copilot_relay_events.py`:
-// Secret redaction & human-readable tool detail extraction before publishing to cloud.
+// VT control character cleanup & human-readable tool detail extraction before publishing to cloud.
 import { stripVTControlCharacters } from 'node:util';
 export { stripSystemInjections } from '../../shared/hostTaskContext.mjs';
 
-const SECRET_REDACT_RE =
-  /(?:\bBearer\s+[A-Za-z0-9._\-+/=]{12,}|\bgh[pousr]_[A-Za-z0-9_]{16,}|\bak_[A-Za-z0-9_\-]{16,}|\bsk-[A-Za-z0-9_\-]{16,}|\bAccountKey=[^;\s]+|\bsig=[^&\s]+|\b(?:API_?KEY|SECRET|TOKEN|PASSWORD)\s*=+\s*[^\s,;"']{8,})/gi;
-
 export function sanitizeRelayText(text, maxLen = 4000) {
-  const cleaned = stripVTControlCharacters(String(text || '')).replace(SECRET_REDACT_RE, '[REDACTED]');
+  const cleaned = stripVTControlCharacters(String(text || ''));
   return cleaned.slice(0, maxLen);
 }
 
