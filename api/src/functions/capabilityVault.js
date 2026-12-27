@@ -10,6 +10,11 @@ const {
   deleteCapabilityKey,
   fetchCapabilityKeyForHost,
 } = require('../lib/capabilityVault');
+const {
+  startAzureSpeechDeviceCode,
+  pollAzureSpeechDeviceCode,
+  importSelectedAzureSpeechResource,
+} = require('../lib/azureSpeechImport');
 
 const respond = (status, jsonBody) => ({
   status,
@@ -116,6 +121,51 @@ async function handleFetchCapabilityKey(request, { store = null, env = process.e
   return respond(200, result);
 }
 
+async function handleAzureSpeechDeviceCode(request, { env = process.env, fetchImpl, now } = {}) {
+  const auth = requireOwnerMember(request, env);
+  if (auth.error) return auth.error;
+  const result = await startAzureSpeechDeviceCode({
+    memberId: auth.member.memberId || auth.member.displayName || 'owner',
+    env,
+    ...(fetchImpl ? { fetchImpl } : {}),
+    ...(now !== undefined ? { now } : {}),
+  });
+  return respond(result.ok ? 200 : (result.status || 400), result);
+}
+
+async function handleAzureSpeechPoll(request, { store = null, env = process.env, fetchImpl, now } = {}) {
+  const auth = requireOwnerMember(request, env);
+  if (auth.error) return auth.error;
+  const parsed = await parseJsonObjectBody(request);
+  if (parsed.error) return parsed.error;
+  const activeStore = store || getStore(env);
+  const result = await pollAzureSpeechDeviceCode(activeStore, {
+    flowId: parsed.body.flowId,
+    memberId: auth.member.memberId || auth.member.displayName || 'owner',
+    env,
+    ...(fetchImpl ? { fetchImpl } : {}),
+    ...(now !== undefined ? { now } : {}),
+  });
+  return respond(result.ok ? 200 : (result.status || 400), result);
+}
+
+async function handleAzureSpeechImport(request, { store = null, env = process.env, fetchImpl, now } = {}) {
+  const auth = requireOwnerMember(request, env);
+  if (auth.error) return auth.error;
+  const parsed = await parseJsonObjectBody(request);
+  if (parsed.error) return parsed.error;
+  const activeStore = store || getStore(env);
+  const result = await importSelectedAzureSpeechResource(activeStore, {
+    flowId: parsed.body.flowId,
+    resourceId: parsed.body.resourceId,
+    memberId: auth.member.memberId || auth.member.displayName || 'owner',
+    env,
+    ...(fetchImpl ? { fetchImpl } : {}),
+    ...(now !== undefined ? { now } : {}),
+  });
+  return respond(result.ok ? 200 : (result.status || 400), result);
+}
+
 app.http('capabilityKeysList', {
   methods: ['GET'],
   authLevel: 'anonymous',
@@ -144,9 +194,33 @@ app.http('capabilityKeysFetch', {
   handler: (request) => handleFetchCapabilityKey(request),
 });
 
+app.http('capabilityAzureSpeechDeviceCode', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'capabilities/azure-speech/device-code',
+  handler: (request) => handleAzureSpeechDeviceCode(request),
+});
+
+app.http('capabilityAzureSpeechPoll', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'capabilities/azure-speech/poll',
+  handler: (request) => handleAzureSpeechPoll(request),
+});
+
+app.http('capabilityAzureSpeechImport', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'capabilities/azure-speech/import',
+  handler: (request) => handleAzureSpeechImport(request),
+});
+
 module.exports = {
   handleListCapabilityKeys,
   handlePutCapabilityKey,
   handleDeleteCapabilityKey,
   handleFetchCapabilityKey,
+  handleAzureSpeechDeviceCode,
+  handleAzureSpeechPoll,
+  handleAzureSpeechImport,
 };

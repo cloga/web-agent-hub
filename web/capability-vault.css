@@ -149,6 +149,34 @@
 
 .cv-auth-bar { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 8px; }
 .cv-btn-secondary { background: var(--surface-muted); color: var(--text); }
+.cv-link-btn { text-decoration: none; display: inline-flex; align-items: center; }
+.cv-device-flow {
+  margin: 0 0 10px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.cv-device-flow.hidden { display: none; }
+.cv-device-hint { margin: 0; font-size: 12px; line-height: 1.45; color: var(--text-muted); overflow-wrap: anywhere; }
+.cv-device-code-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.cv-device-code {
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+.cv-device-resources { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .cv-manual-fold {
   margin-top: 6px;
   padding: 8px 10px;

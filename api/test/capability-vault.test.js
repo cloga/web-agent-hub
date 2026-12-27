@@ -33,7 +33,11 @@ const {
   handlePutCapabilityKey,
   handleDeleteCapabilityKey,
   handleFetchCapabilityKey,
+  handleAzureSpeechDeviceCode,
+  handleAzureSpeechPoll,
+  handleAzureSpeechImport,
 } = require('../src/functions/capabilityVault');
+const { resetAzureSpeechFlowsForTest } = require('../src/lib/azureSpeechImport');
 const {
   handleGetSpeechCapabilities,
   handlePostSpeechTts,
@@ -95,6 +99,9 @@ test('registers all four capability vault HTTP routes', () => {
   assert.deepEqual(vaultRoutes, [
     'DELETE capabilities/keys/{keyId}',
     'GET capabilities/keys',
+    'POST capabilities/azure-speech/device-code',
+    'POST capabilities/azure-speech/import',
+    'POST capabilities/azure-speech/poll',
     'POST capabilities/keys/{keyId}/fetch',
     'PUT capabilities/keys/{keyId}',
   ]);
@@ -389,6 +396,132 @@ test('speech hot-read: vault azure_speech & volcengine_speech immediately activa
   assert.ok(capturedUrl.startsWith('https://japaneast.tts.speech.microsoft.com/'));
   assert.equal(capturedKey, 'vault-azure-speech-secret-key');
   assert.deepEqual(Buffer.from(ttsRes.body), fakeAudio);
+});
+
+test('Azure Speech Device Code Flow: owner-only, single-resource auto-import, multi-resource select, and token discard', async () => {
+  resetAzureSpeechFlowsForTest();
+  const env = makeEnv();
+  const store = new MemoryStore();
+
+  // Non-owner blocked with 403
+  const kidRes = await handleAzureSpeechDeviceCode(makeReq({ memberId: 'kid', env }), { env });
+  assert.equal(kidRes.status, 403);
+
+  // 1) Single-resource auto-import flow
+  const subId = '11111111-2222-3333-4444-555555555555';
+  const resId1 = `/subscriptions/${subId}/resourceGroups/rg-speech/providers/Microsoft.CognitiveServices/accounts/my-speech-1`;
+  let pollAttempt = 0;
+  const singleFetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/oauth2/v2.0/devicecode')) {
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({ device_code: 'dc_1', user_code: 'ABCD-EFGH', verification_uri: 'https://microsoft.com/devicelogin', expires_in: 900, interval: 5 }),
+      };
+    }
+    if (u.includes('/oauth2/v2.0/token')) {
+      pollAttempt += 1;
+      if (pollAttempt === 1) return { ok: false, status: 400, text: async () => JSON.stringify({ error: 'authorization_pending' }) };
+      return { ok: true, status: 200, text: async () => JSON.stringify({ access_token: 'arm-temp-token-1' }) };
+    }
+    if (u.includes('/subscriptions?')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ value: [{ subscriptionId: subId, displayName: 'Dev Sub', state: 'Enabled' }] }) };
+    }
+    if (u.includes('/providers/Microsoft.CognitiveServices/accounts?')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ value: [{ id: resId1, name: 'my-speech-1', kind: 'SpeechServices', location: 'eastasia' }] }) };
+    }
+    if (u.includes('/listKeys?')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ key1: 'imported-azure-speech-key-9999' }) };
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+
+  const dcRes = await handleAzureSpeechDeviceCode(makeReq({ memberId: 'owner', env }), { env, fetchImpl: singleFetch });
+  assert.equal(dcRes.status, 200);
+  assert.equal(dcRes.jsonBody.userCode, 'ABCD-EFGH');
+  assert.equal(dcRes.jsonBody.verificationUri, 'https://microsoft.com/devicelogin');
+  assert.equal('device_code' in dcRes.jsonBody, false);
+
+  const p1 = await handleAzureSpeechPoll(makeReq({ memberId: 'owner', body: { flowId: dcRes.jsonBody.flowId }, env }), { store, env, fetchImpl: singleFetch });
+  assert.equal(p1.status, 200);
+  assert.equal(p1.jsonBody.status, 'pending');
+
+  const p2 = await handleAzureSpeechPoll(makeReq({ memberId: 'owner', body: { flowId: dcRes.jsonBody.flowId }, env }), { store, env, fetchImpl: singleFetch });
+  assert.equal(p2.status, 200);
+  assert.equal(p2.jsonBody.status, 'imported');
+  assert.equal(p2.jsonBody.resource.name, 'my-speech-1');
+  assert.equal(p2.jsonBody.resource.location, 'eastasia');
+  assert.ok(!JSON.stringify(p2.jsonBody).includes('imported-azure-speech-key-9999'));
+  assert.ok(!JSON.stringify(p2.jsonBody).includes('arm-temp-token-1'));
+
+  // Key is encrypted in Vault and masked on list; expired/tampered flow tokens are rejected
+  const listAfter = await handleListCapabilityKeys(makeReq({ memberId: 'owner', env }), { store, env });
+  const azEntry = listAfter.jsonBody.keys.find((k) => k.keyId === 'azure_speech');
+  assert.equal(azEntry.configured, true);
+  assert.equal(azEntry.fields.region, 'eastasia');
+  assert.equal(azEntry.fields.key, 'imp****9999');
+  const pExpired = await handleAzureSpeechPoll(
+    makeReq({ memberId: 'owner', body: { flowId: dcRes.jsonBody.flowId }, env }),
+    { store, env, fetchImpl: singleFetch, now: Date.now() + 20 * 60 * 1000 },
+  );
+  assert.equal(pExpired.status, 410);
+  const pTampered = await handleAzureSpeechPoll(
+    makeReq({ memberId: 'owner', body: { flowId: `${dcRes.jsonBody.flowId}x` }, env }),
+    { store, env, fetchImpl: singleFetch },
+  );
+  assert.equal(pTampered.status, 400);
+
+  // Upstream network failure returns structured 502 (never throws uncaught 500)
+  const netErr = await handleAzureSpeechDeviceCode(
+    makeReq({ memberId: 'owner', env }),
+    { env, fetchImpl: async () => { throw new Error('ETIMEDOUT'); } },
+  );
+  assert.equal(netErr.status, 502);
+  assert.equal(netErr.jsonBody.ok, false);
+
+  // 2) Multi-resource select & import flow
+  const resId2 = `/subscriptions/${subId}/resourceGroups/rg-speech/providers/Microsoft.CognitiveServices/accounts/my-speech-2`;
+  const multiFetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/oauth2/v2.0/devicecode')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ device_code: 'dc_2', user_code: 'WXYZ-1234', verification_uri: 'https://microsoft.com/devicelogin', expires_in: 900, interval: 5 }) };
+    }
+    if (u.includes('/oauth2/v2.0/token')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ access_token: 'arm-temp-token-2' }) };
+    }
+    if (u.includes('/subscriptions?')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ value: [{ subscriptionId: subId, displayName: 'Dev Sub', state: 'Enabled' }] }) };
+    }
+    if (u.includes('/providers/Microsoft.CognitiveServices/accounts?')) {
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({
+          value: [
+            { id: resId1, name: 'my-speech-1', kind: 'SpeechServices', location: 'eastasia' },
+            { id: resId2, name: 'my-speech-2', kind: 'SpeechServices', location: 'westus2' },
+          ],
+        }),
+      };
+    }
+    if (u.includes(`${resId2}/listKeys?`)) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ key1: 'second-speech-secret-7777' }) };
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+  const dc2 = await handleAzureSpeechDeviceCode(makeReq({ memberId: 'owner', env }), { env, fetchImpl: multiFetch });
+  const pm = await handleAzureSpeechPoll(makeReq({ memberId: 'owner', body: { flowId: dc2.jsonBody.flowId }, env }), { store, env, fetchImpl: multiFetch });
+  assert.equal(pm.status, 200);
+  assert.equal(pm.jsonBody.status, 'select_resource');
+  assert.equal(pm.jsonBody.resources.length, 2);
+
+  // Reject arbitrary ARM resourceId not in discovered list
+  const badImport = await handleAzureSpeechImport(makeReq({ memberId: 'owner', body: { flowId: pm.jsonBody.flowId, resourceId: '/subscriptions/evil' }, env }), { store, env, fetchImpl: multiFetch });
+  assert.equal(badImport.status, 400);
+
+  const okImport = await handleAzureSpeechImport(makeReq({ memberId: 'owner', body: { flowId: pm.jsonBody.flowId, resourceId: resId2 }, env }), { store, env, fetchImpl: multiFetch });
+  assert.equal(okImport.status, 200);
+  assert.equal(okImport.jsonBody.status, 'imported');
+  assert.equal(okImport.jsonBody.resource.location, 'westus2');
 });
 
 test('listCapabilityKeys reports env-configured speech providers with masked secrets and source=env', async () => {
