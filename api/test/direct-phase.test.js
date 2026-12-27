@@ -6,6 +6,7 @@ const { MemoryStore } = require('../src/lib/memoryStore');
 const {
   JOURNAL_WARNING_BYTES,
   normalizeJournalBytes,
+  evaluateDirectPhaseRolloverRecommendation,
   rolloverDirectSession,
 } = require('../src/lib/directPhase');
 const { createDirectTurnSubmitter } = require('../src/lib/sessionDirectTurn');
@@ -99,4 +100,34 @@ test('rolloverDirectSession rejects when host reports session active or queued t
     () => rolloverDirectSession(store, withQueue, member),
     (err) => err && err.status === 409 && err.code === 'DIRECT_SESSION_BUSY',
   );
+});
+
+test('evaluateDirectPhaseRolloverRecommendation mirrors canonical journalBytes and TTFT criteria', () => {
+  const baseSession = { sessionId: 's_1', kind: 'direct', journalBytes: 1000 };
+  assert.equal(evaluateDirectPhaseRolloverRecommendation(baseSession, []), null);
+  assert.equal(evaluateDirectPhaseRolloverRecommendation({ ...baseSession, kind: 'room', journalBytes: JOURNAL_WARNING_BYTES }, []), null);
+  assert.equal(evaluateDirectPhaseRolloverRecommendation({ ...baseSession, archivedAt: '2026-01-01T00:00:00Z', journalBytes: JOURNAL_WARNING_BYTES }, []), null);
+
+  const byJournal = evaluateDirectPhaseRolloverRecommendation({ ...baseSession, journalBytes: JOURNAL_WARNING_BYTES }, []);
+  assert.equal(byJournal?.recommended, true);
+  assert.equal(byJournal?.reason, 'journal_size');
+  assert.equal(byJournal?.overJournal, true);
+
+  // 2 slow turns (>= 45s) in last 5 assistant turns triggers slow_ttft; tool wait subtraction avoids false positive
+  const toolWaitOnly = [
+    { role: 'assistant', reasoningMeta: { ttftMs: 50_000, durationMs: 60_000 }, turnTelemetry: { latencyBreakdown: { toolWaitMs: 40_000 } } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 50_000, durationMs: 60_000 }, turnTelemetry: { latencyBreakdown: { toolWaitMs: 40_000 } } },
+  ];
+  assert.equal(evaluateDirectPhaseRolloverRecommendation(baseSession, toolWaitOnly), null);
+
+  const slowMsgs = [
+    { role: 'assistant', reasoningMeta: { ttftMs: 48_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 12_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 52_000 } },
+  ];
+  const byTtft = evaluateDirectPhaseRolloverRecommendation(baseSession, slowMsgs);
+  assert.equal(byTtft?.recommended, true);
+  assert.equal(byTtft?.reason, 'slow_ttft');
+  assert.equal(byTtft?.ttftSlowCount, 2);
+  assert.equal(byTtft?.maxTtftSec, 52);
 });

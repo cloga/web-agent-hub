@@ -292,3 +292,35 @@ export async function dispatchTurnWithPhaseFollow({
     throw err;
   }
 }
+
+export async function maybeAutoRolloverAfterTurn({
+  sessionId,
+  rolloverRecommendation,
+  sessionRouter,
+  hubClient,
+  logger = console,
+} = {}) {
+  if (!rolloverRecommendation?.recommended || !sessionId || typeof hubClient?.rolloverSession !== 'function') {
+    return { rolled: false };
+  }
+  const active = typeof sessionRouter?.getActiveSession === 'function' ? sessionRouter.getActiveSession() : null;
+  if (!active || active.sessionId !== sessionId || active.alias !== 'stackchan') {
+    return { rolled: false, reason: 'not_auto_session' };
+  }
+  const reason = `auto_${String(rolloverRecommendation.reason || 'direct_phase').slice(0, 40)}`;
+  try {
+    const res = await hubClient.rolloverSession(sessionId, { reason });
+    if (res?.sessionId) {
+      sessionRouter.bindSession(res.sessionId, { alias: 'stackchan', reason: 'auto_direct_phase' });
+      return { rolled: true, sessionId: res.sessionId, reason };
+    }
+  } catch (err) {
+    if (err?.code === 'DIRECT_PHASE_ARCHIVED' && err?.data?.nextSessionId) {
+      const nextId = String(err.data.nextSessionId).trim();
+      sessionRouter.bindSession(nextId, { alias: 'stackchan', reason: 'auto_direct_phase' });
+      return { rolled: true, sessionId: nextId, reason: 'phase_follow' };
+    }
+    logger?.warn?.(`[stackchan-gateway] auto directPhase rollover skipped: ${err?.message || err}`);
+  }
+  return { rolled: false };
+}

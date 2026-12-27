@@ -146,3 +146,59 @@ test('createVolumeController syncs MCP self.audio_speaker.set_volume and sendDow
   assert.equal(encodeCalls[0].volume, undefined);
   assert.equal(encodeCalls[1].volume, 40);
 });
+
+test('maybeAutoRolloverAfterTurn auto-rolls only StackChan-managed sessions using Hub canonical recommendation', async () => {
+  const { maybeAutoRolloverAfterTurn } = await import('../src/voiceCommands.mjs');
+  const { createHubClient } = await import('../src/hubClient.mjs');
+
+  // hubClient.waitForTurnReply surfaces rolloverRecommendation from GET /messages
+  const hubClient = createHubClient({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'tok',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        messages: [{ role: 'assistant', turnId: 't_1', status: 'completed', content: 'done' }],
+        rolloverRecommendation: { recommended: true, reason: 'slow_ttft' },
+      }),
+    }),
+  });
+  const reply = await hubClient.waitForTurnReply('s_auto_1', 't_1', { pollIntervalMs: 10, timeoutMs: 1000 });
+  assert.equal(reply.status, 'completed');
+  assert.equal(reply.rolloverRecommendation?.recommended, true);
+  assert.equal(reply.rolloverRecommendation?.reason, 'slow_ttft');
+
+  // StackChan-owned session (alias='stackchan') rolls over automatically
+  const router = createSessionRouter();
+  router.bindSession('s_auto_1', { alias: 'stackchan', reason: 'compute_auto' });
+  const rolloverCalls = [];
+  const fakeHub = {
+    async rolloverSession(sid, opts) {
+      rolloverCalls.push({ sid, opts });
+      return { sessionId: 's_auto_2' };
+    },
+  };
+  const r1 = await maybeAutoRolloverAfterTurn({
+    sessionId: 's_auto_1',
+    rolloverRecommendation: reply.rolloverRecommendation,
+    sessionRouter: router,
+    hubClient: fakeHub,
+  });
+  assert.equal(r1.rolled, true);
+  assert.equal(r1.sessionId, 's_auto_2');
+  assert.equal(router.getActiveSession().sessionId, 's_auto_2');
+  assert.deepEqual(rolloverCalls, [{ sid: 's_auto_1', opts: { reason: 'auto_slow_ttft' } }]);
+
+  // Manually pinned project session (alias !== 'stackchan') is NOT auto-rolled
+  router.bindSession('s_project_pinned', { reason: 'manual' });
+  const r2 = await maybeAutoRolloverAfterTurn({
+    sessionId: 's_project_pinned',
+    rolloverRecommendation: { recommended: true, reason: 'journal_size' },
+    sessionRouter: router,
+    hubClient: fakeHub,
+  });
+  assert.equal(r2.rolled, false);
+  assert.equal(r2.reason, 'not_auto_session');
+  assert.equal(rolloverCalls.length, 1);
+});

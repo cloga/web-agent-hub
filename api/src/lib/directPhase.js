@@ -13,6 +13,96 @@ const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { sendToGroup } = require('./webPubSub');
 
 const JOURNAL_WARNING_BYTES = 250 * 1024 * 1024;
+const TTFT_WARNING_MS = 45 * 1000;
+const TTFT_WARNING_WINDOW = 5;
+const TTFT_WARNING_MIN_SLOW = 2;
+
+function finiteNonNeg(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+  const num = Number(value);
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+function sumToolWaitMs(msg) {
+  const breakdown = msg.turnTelemetry && typeof msg.turnTelemetry.latencyBreakdown === 'object'
+    ? msg.turnTelemetry.latencyBreakdown : null;
+  const fromLedger = finiteNonNeg(breakdown?.toolWaitMs);
+  if (fromLedger !== null && fromLedger > 0) return fromLedger;
+  const toolBreakdown = Array.isArray(msg.reasoningMeta?.toolBreakdown) ? msg.reasoningMeta.toolBreakdown : null;
+  if (toolBreakdown && toolBreakdown.length > 0) {
+    let sum = 0;
+    for (const row of toolBreakdown) {
+      const ms = finiteNonNeg(row?.latency?.totalMs);
+      if (ms !== null) sum += ms;
+    }
+    if (sum > 0) return sum;
+  }
+  const toolEvents = Array.isArray(msg.toolEvents) ? msg.toolEvents : null;
+  if (toolEvents && toolEvents.length > 0) {
+    let sum = 0;
+    for (const ev of toolEvents) {
+      const ms = finiteNonNeg(ev?.durationMs);
+      if (ms !== null) sum += ms;
+    }
+    if (sum > 0) return sum;
+  }
+  return 0;
+}
+
+function extractMessageTtftMs(msg) {
+  if (!msg || typeof msg !== 'object') return null;
+  const num = finiteNonNeg(msg.reasoningMeta?.ttftMs ?? msg.turnTelemetry?.ttftMs);
+  if (num === null) return null;
+  const tel = msg.turnTelemetry;
+  const breakdown = tel && typeof tel.latencyBreakdown === 'object' ? tel.latencyBreakdown : null;
+  const durationMs = finiteNonNeg(msg.reasoningMeta?.durationMs)
+    ?? finiteNonNeg(msg.durationMs)
+    ?? finiteNonNeg(tel?.durationMs)
+    ?? finiteNonNeg(breakdown?.totalMs);
+  const toolWaitMs = sumToolWaitMs(msg);
+  const approvalWaitMs = finiteNonNeg(breakdown?.approvalWaitMs)
+    ?? finiteNonNeg(msg.reasoningMeta?.approvalWaitMs)
+    ?? 0;
+  const waitMs = toolWaitMs + approvalWaitMs;
+  if (durationMs !== null && waitMs > 0) {
+    return Math.min(num, Math.max(0, durationMs - waitMs));
+  }
+  return num;
+}
+
+function evaluateDirectPhaseRolloverRecommendation(session, messages = []) {
+  if (!isDirectChatPhaseSession(session) || isArchivedDirectPhase(session)) return null;
+  const bytes = finiteNonNeg(session.journalBytes);
+  const overJournal = bytes !== null && bytes >= JOURNAL_WARNING_BYTES;
+  let checkedCount = 0;
+  let slowCount = 0;
+  let maxSlowTtftMs = 0;
+  if (Array.isArray(messages)) {
+    for (let i = messages.length - 1; i >= 0 && checkedCount < TTFT_WARNING_WINDOW; i -= 1) {
+      const m = messages[i];
+      if (!m || m.role !== 'assistant' || m.status === 'failed') continue;
+      const ttftMs = extractMessageTtftMs(m);
+      if (ttftMs === null) continue;
+      checkedCount += 1;
+      if (ttftMs >= TTFT_WARNING_MS) {
+        if (ttftMs > maxSlowTtftMs) maxSlowTtftMs = ttftMs;
+        slowCount += 1;
+      }
+    }
+  }
+  const overTtft = slowCount >= TTFT_WARNING_MIN_SLOW;
+  if (!overJournal && !overTtft) return null;
+  const reason = overJournal && overTtft ? 'journal_and_ttft' : (overJournal ? 'journal_size' : 'slow_ttft');
+  return {
+    recommended: true,
+    reason,
+    overJournal,
+    overTtft,
+    ttftSlowCount: slowCount,
+    ttftWindow: checkedCount,
+    maxTtftSec: overTtft ? Math.round(maxSlowTtftMs / 1000) : 0,
+  };
+}
 
 function directPhaseCreateFields({ isRoom, superMaster, sessionRole, previousSessionId, phaseNumber, phaseRootSessionId, titleCustom, preferredModel } = {}) {
   if (isRoom || superMaster || sessionRole === 'project_coordinator') return {};
@@ -265,12 +355,16 @@ async function handleDirectSessionRollover(request) {
 
 module.exports = {
   JOURNAL_WARNING_BYTES,
+  TTFT_WARNING_MS,
+  TTFT_WARNING_WINDOW,
+  TTFT_WARNING_MIN_SLOW,
   directPhaseCreateFields,
   normalizeJournalBytes,
   isDirectChatPhaseSession,
   isArchivedDirectPhase,
   isDirectSessionBusy,
   archivedDirectPhaseResponse,
+  evaluateDirectPhaseRolloverRecommendation,
   rolloverDirectSession,
   handleDirectSessionRollover,
 };

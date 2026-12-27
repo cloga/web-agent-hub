@@ -185,14 +185,21 @@ export function createHubClient({
     });
   }
 
-  async function listMessages(sessionId, { limit = 20, signal } = {}) {
+  async function fetchMessagesSnapshot(sessionId, { limit = 20, signal } = {}) {
     const raw = await requestJson(
       `/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=${encodeURIComponent(String(limit))}`,
       { method: 'GET', signal },
     );
-    if (Array.isArray(raw)) return raw;
-    if (Array.isArray(raw?.messages)) return raw.messages;
-    return [];
+    const messages = Array.isArray(raw) ? raw : (Array.isArray(raw?.messages) ? raw.messages : []);
+    const rolloverRecommendation = raw && typeof raw === 'object' && !Array.isArray(raw) && raw.rolloverRecommendation?.recommended
+      ? raw.rolloverRecommendation
+      : null;
+    return { messages, rolloverRecommendation };
+  }
+
+  async function listMessages(sessionId, { limit = 20, signal } = {}) {
+    const { messages } = await fetchMessagesSnapshot(sessionId, { limit, signal });
+    return messages;
   }
 
   async function waitForTurnReply(
@@ -207,9 +214,9 @@ export function createHubClient({
         return { status: 'aborted', content: '', message: null };
       }
 
-      let messages;
+      let snapshot;
       try {
-        messages = await listMessages(sessionId, { limit: 20, signal });
+        snapshot = await fetchMessagesSnapshot(sessionId, { limit: 20, signal });
       } catch (err) {
         if (signal?.aborted) {
           return { status: 'aborted', content: '', message: null };
@@ -218,12 +225,12 @@ export function createHubClient({
       }
 
       if (typeof onPoll === 'function') {
-        onPoll(messages);
+        onPoll(snapshot.messages);
       }
 
-      const terminal = findTerminalTurnMessage(messages, turnId);
+      const terminal = findTerminalTurnMessage(snapshot.messages, turnId);
       if (terminal) {
-        return terminal;
+        return { ...terminal, rolloverRecommendation: snapshot.rolloverRecommendation };
       }
 
       const remaining = deadline - Date.now();

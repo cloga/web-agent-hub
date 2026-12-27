@@ -11,7 +11,7 @@ import { createStageHub, parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
 import { speakToDevice as deliverSpeechToDevice, createVolumeController } from './deviceSpeaker.mjs';
 import { createAutoListenVad } from './vad.mjs';
-import { getVoiceCommandCatalog, parseLayer1VoiceCommand, executeLayer1VoiceCommand, dispatchTurnWithPhaseFollow } from './voiceCommands.mjs';
+import { getVoiceCommandCatalog, parseLayer1VoiceCommand, executeLayer1VoiceCommand, dispatchTurnWithPhaseFollow, maybeAutoRolloverAfterTurn } from './voiceCommands.mjs';
 import {
   parseAllowedMacSet,
   checkStageRequestAuth,
@@ -547,6 +547,9 @@ export function createStackChanGateway(options = {}) {
         session: sessionRouter.getActiveSession(),
       });
       await speakToDevice(device, reply.content, { emotion: 'happy', signal: abortController.signal });
+      if (!abortController.signal.aborted && reply.rolloverRecommendation?.recommended) {
+        await maybeAutoRolloverAfterTurn({ sessionId: dispatched.sessionId, rolloverRecommendation: reply.rolloverRecommendation, sessionRouter, hubClient, logger });
+      }
     } catch (err) {
       if (!abortController.signal.aborted) {
         logger.warn?.(`[stackchan-gateway] turn error: ${err?.message || err}`);
