@@ -297,6 +297,8 @@
       if (res.ok && action === 'set_speech_provider' && payload?.provider) {
         device.speechProvider = payload.provider;
         if (payload.voice !== undefined) device.speechVoice = String(payload.voice || '');
+      } else if (res.ok && action === 'set_relay_mode' && payload?.mode) {
+        device.relayMode = payload.mode === 'cloud' ? 'cloud' : 'lan';
       } else if (res.ok && action === 'bind_session' && payload?.sessionId) {
         const matched = sessions.find((s) => s.sessionId === payload.sessionId);
         device.activeSession = { sessionId: payload.sessionId, alias: matched?.title || payload.sessionId };
@@ -507,6 +509,12 @@
       }),
     );
     grid.appendChild(voiceRow);
+
+    const relayRow = window.DeviceWorkspaceUi?.buildRelayModeRow?.(device, {
+      isBusy,
+      onChange: (mode) => sendCommand(device, 'set_relay_mode', { mode }, mode === 'cloud' ? '已切换为云端中继（备选）' : '已切换为局域网优先（默认）'),
+    });
+    if (relayRow) grid.appendChild(relayRow);
 
     const volRow = window.DeviceWorkspaceUi?.buildVolumeRow?.(device, { isBusy, onChange: (v) => sendCommand(device, 'set_volume', { volume: v }, `已下发音量调整 (${v}%)`) });
     if (volRow) grid.appendChild(volRow);

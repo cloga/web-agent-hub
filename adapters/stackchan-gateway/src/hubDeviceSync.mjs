@@ -89,6 +89,8 @@ export function createHubDeviceSync({
           return typeof gateway.setVolume === 'function'
             ? gateway.setVolume(payload.volume)
             : { ok: false, error: 'Gateway does not support setVolume.' };
+        case 'set_relay_mode':
+          return { ok: true, mode: payload.mode === 'cloud' ? 'cloud' : 'lan' };
         case 'move_head':
           return typeof gateway.moveHead === 'function'
             ? gateway.moveHead(payload)

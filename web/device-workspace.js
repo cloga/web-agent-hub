@@ -395,6 +395,33 @@
     return box;
   }
 
+  function buildRelayModeRow(device, { isBusy = false, onChange = null } = {}) {
+    const mode = String(device?.relayMode || '').trim().toLowerCase() === 'cloud' ? 'cloud' : 'lan';
+    const row = el('div', 'device-config-row');
+    const select = document.createElement('select');
+    select.className = 'device-select';
+    select.setAttribute('data-device-relay-mode-select', '');
+    select.setAttribute('aria-label', '中继模式');
+    select.disabled = Boolean(isBusy);
+    const options = [
+      ['lan', '局域网优先（默认，同网直连）'],
+      ['cloud', '云端中继（备选，跨网兜底）'],
+    ];
+    for (const [val, label] of options) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = label;
+      if (val === mode) opt.selected = true;
+      select.appendChild(opt);
+    }
+    select.addEventListener('change', () => {
+      const next = select.value === 'cloud' ? 'cloud' : 'lan';
+      onChange?.(next);
+    });
+    row.append(el('span', 'device-config-label', '中继'), select);
+    return row;
+  }
+
   function buildVolumeRow(device, { isBusy = false, onChange = null } = {}) {
     const rawVol = device?.volume;
     const curVol = (typeof rawVol === 'number' && Number.isFinite(rawVol))
@@ -460,6 +487,7 @@
     clearCache,
     buildOnboardingSection,
     buildVoiceCommandCheatSheet,
+    buildRelayModeRow,
     buildVolumeRow,
     getHardwareCount,
     getDevicePresence,
