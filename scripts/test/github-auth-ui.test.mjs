@@ -2661,6 +2661,24 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           });
         });
 
+        await page.route('**/api/capabilities/azure-speech/device-code', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            flowId: 'azsp_0123456789abcdef01234567',
+            userCode: 'AZSP-9012',
+            verificationUri: 'https://microsoft.com/devicelogin',
+            expiresIn: 900,
+            interval: 3,
+          }),
+        }));
+        await page.route('**/api/capabilities/azure-speech/poll', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, status: 'pending', interval: 3 }),
+        }));
+
         await page.evaluate(() => document.getElementById('devices-btn').click());
         await page.locator('#tab-btn-auth').click();
         await page.evaluate(() => window.CapabilityVaultUi.refresh());
@@ -2671,6 +2689,10 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         const azureCard = panel.locator('.cv-card[data-key-id="azure_speech"]');
         await azureCard.getByText('已生效（环境变量）', { exact: true }).waitFor();
         await azureCard.locator('[data-cv-azure-import]').waitFor({ state: 'visible' });
+        await azureCard.locator('[data-cv-azure-import]').click();
+        await azureCard.locator('.cv-device-code').getByText('AZSP-9012', { exact: true }).waitFor();
+        await azureCard.getByRole('link', { name: '前往 Azure 登录 ↗', exact: true }).waitFor();
+        await azureCard.getByRole('button', { name: '取消', exact: true }).click();
         assert.equal(await azureCard.locator('details.cv-manual-fold').evaluate((el) => el.open), false);
         await azureCard.locator('details.cv-manual-fold > summary').click();
         await azureCard.getByRole('button', { name: '保存', exact: true }).click();

@@ -112,14 +112,142 @@
     }
   }
 
-  function buildAzureSpeechImportPrompt() {
-    const origin = window.location?.origin || 'https://<your-hub-host>';
-    return [
-      '请使用我已授权登录的 Azure CLI 账号，帮我自动发现订阅里的 Azure Speech 资源并安全导入到 Web Agent Hub（严禁在日志或回复中打印任何明文密钥）：',
-      '1. 执行 `az cognitiveservices account list --query "[?kind==\'SpeechServices\' || kind==\'CognitiveServices\'].{name:name,rg:resourceGroup,location:location}" -o table` 找到可用的 Speech 资源。',
-      '2. 用 `az cognitiveservices account keys list` 在内存中读取 `key1` 与对应 `location`，直接写入 Hub SWA 应用配置（`HUB_AZURE_SPEECH_KEY` / `HUB_AZURE_SPEECH_REGION`）或通过受权 API 加密存入 Capability Vault。',
-      `3. 调用 \`GET ${origin}/api/speech/capabilities\` 验证 \`providers.azure.configured === true\` 后回报脱敏结果。`,
-    ].join('\n');
+  let activeAzureFlow = null;
+  let azurePollTimer = null;
+
+  function stopAzureFlow() {
+    if (azurePollTimer) { clearTimeout(azurePollTimer); azurePollTimer = null; }
+    activeAzureFlow = null;
+  }
+
+  function isSafeAzureLoginUrl(url) {
+    try {
+      const u = new URL(String(url || '').trim());
+      return u.protocol === 'https:' && (u.hostname === 'microsoft.com' || u.hostname === 'www.microsoft.com' || u.hostname === 'login.microsoftonline.com');
+    } catch { return false; }
+  }
+
+  function renderAzureDeviceFlowBox(box, feedbackEl) {
+    box.replaceChildren();
+    if (!activeAzureFlow) { box.classList.add('hidden'); return; }
+    box.classList.remove('hidden');
+
+    if (activeAzureFlow.stage === 'select_resource' && Array.isArray(activeAzureFlow.resources)) {
+      box.append(el('p', 'cv-device-hint', '检测到多个 Azure Speech 资源，请选择要导入到 Hub Vault 的资源：'));
+      const list = el('div', 'cv-device-resources');
+      for (const res of activeAzureFlow.resources) {
+        const pickBtn = el('button', 'cv-btn cv-btn-secondary', `${res.name} (${res.location} · ${res.subscriptionName})`);
+        pickBtn.type = 'button';
+        pickBtn.dataset.cvAzureResource = res.id;
+        pickBtn.addEventListener('click', async () => {
+          pickBtn.disabled = true;
+          feedbackEl.className = 'cv-feedback';
+          feedbackEl.textContent = `正在导入 ${res.name} 密钥…`;
+          try {
+            const resp = await fetch('/api/capabilities/azure-speech/import', {
+              method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ flowId: activeAzureFlow.flowId, resourceId: res.id }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || !data.ok) {
+              feedbackEl.className = 'cv-feedback is-error';
+              feedbackEl.textContent = data.error || `导入失败（HTTP ${resp.status}）`;
+              stopAzureFlow();
+              renderAzureDeviceFlowBox(box, feedbackEl);
+              return;
+            }
+            stopAzureFlow();
+            feedbackByKey.set('azure_speech', { text: `已自动导入 Azure Speech Key（${res.name} · ${res.location}）`, kind: 'ok' });
+            await refresh();
+          } catch {
+            feedbackEl.className = 'cv-feedback is-error';
+            feedbackEl.textContent = '网络错误，导入失败';
+            pickBtn.disabled = false;
+          }
+        });
+        list.append(pickBtn);
+      }
+      const cancelBtn = el('button', 'cv-btn', '取消');
+      cancelBtn.type = 'button';
+      cancelBtn.addEventListener('click', () => { stopAzureFlow(); renderAzureDeviceFlowBox(box, feedbackEl); });
+      box.append(list, cancelBtn);
+      return;
+    }
+
+    const codeRow = el('div', 'cv-device-code-row');
+    codeRow.append(el('span', 'cv-device-code', activeAzureFlow.userCode || ''));
+    const copyBtn = el('button', 'cv-btn', '复制代码');
+    copyBtn.type = 'button';
+    copyBtn.addEventListener('click', async () => {
+      const ok = await copyTextSafe(activeAzureFlow.userCode || '');
+      feedbackEl.className = `cv-feedback ${ok ? 'is-ok' : 'is-error'}`;
+      feedbackEl.textContent = ok ? '已复制设备码，请在 Azure 页面粘贴完成登录' : '复制失败';
+    });
+    codeRow.append(copyBtn);
+    if (isSafeAzureLoginUrl(activeAzureFlow.verificationUri)) {
+      const link = el('a', 'cv-btn cv-btn-primary cv-link-btn', '前往 Azure 登录 ↗');
+      link.href = activeAzureFlow.verificationUri;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      codeRow.append(link);
+    }
+    const cancelBtn = el('button', 'cv-btn', '取消');
+    cancelBtn.type = 'button';
+    cancelBtn.addEventListener('click', () => {
+      stopAzureFlow();
+      renderAzureDeviceFlowBox(box, feedbackEl);
+      feedbackEl.className = 'cv-feedback';
+      feedbackEl.textContent = '已取消 Azure 登录';
+    });
+    codeRow.append(cancelBtn);
+    box.append(
+      el('p', 'cv-device-hint', 'Hub 云端一次登录自动拉取 Speech Key（加密入库后立即丢弃登录令牌，不依赖任何宿主机）：'),
+      codeRow,
+    );
+  }
+
+  function scheduleAzurePoll(flowId, intervalSec, box, feedbackEl) {
+    if (azurePollTimer) clearTimeout(azurePollTimer);
+    azurePollTimer = setTimeout(async () => {
+      if (!activeAzureFlow || activeAzureFlow.flowId !== flowId) return;
+      try {
+        const resp = await fetch('/api/capabilities/azure-speech/poll', {
+          method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ flowId }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!activeAzureFlow || activeAzureFlow.flowId !== flowId) return;
+        if (!resp.ok || !data.ok) {
+          stopAzureFlow();
+          renderAzureDeviceFlowBox(box, feedbackEl);
+          feedbackEl.className = 'cv-feedback is-error';
+          feedbackEl.textContent = data.error || `Azure 登录失败（HTTP ${resp.status}）`;
+          return;
+        }
+        if (data.status === 'pending') {
+          scheduleAzurePoll(flowId, Math.max(3, Number(data.interval) || intervalSec), box, feedbackEl);
+          return;
+        }
+        if (data.status === 'imported') {
+          stopAzureFlow();
+          const info = data.resource ? `${data.resource.name} · ${data.resource.location}` : 'Azure Speech';
+          feedbackByKey.set('azure_speech', { text: `已自动导入 Azure Speech Key（${info}）`, kind: 'ok' });
+          await refresh();
+          return;
+        }
+        if (data.status === 'select_resource') {
+          activeAzureFlow = { ...activeAzureFlow, stage: 'select_resource', resources: data.resources || [] };
+          renderAzureDeviceFlowBox(box, feedbackEl);
+          return;
+        }
+        stopAzureFlow();
+        renderAzureDeviceFlowBox(box, feedbackEl);
+        feedbackEl.className = 'cv-feedback is-error';
+        feedbackEl.textContent = data.error || '未找到可用的 Azure Speech 资源';
+      } catch {
+        scheduleAzurePoll(flowId, Math.min(15, intervalSec + 2), box, feedbackEl);
+      }
+    }, Math.max(3, Number(intervalSec) || 5) * 1000);
   }
 
   async function copyTextSafe(text) {
@@ -174,17 +302,53 @@
 
     if (keyId === 'azure_speech') {
       const authBar = el('div', 'cv-auth-bar');
-      const importBtn = el('button', 'cv-btn cv-btn-secondary', '从已授权 Azure 账号自动导入（复制 Agent Prompt）');
+      const importBtn = el('button', 'cv-btn cv-btn-secondary', '登录 Azure 自动获取 Key');
       importBtn.type = 'button';
       importBtn.dataset.cvAzureImport = 'true';
+      const flowBox = el('div', 'cv-device-flow hidden');
+      flowBox.dataset.cvAzureFlow = 'true';
       importBtn.addEventListener('click', async () => {
-        const ok = await copyTextSafe(buildAzureSpeechImportPrompt());
-        feedbackEl.className = `cv-feedback ${ok ? 'is-ok' : 'is-error'}`;
-        feedbackEl.textContent = ok
-          ? '已复制 Azure Speech 自动导入 Prompt，粘贴给已登录 Azure CLI 的 Agent 即可免抄密钥完成配置'
-          : '复制失败，请检查浏览器剪贴板权限';
+        stopAzureFlow();
+        importBtn.disabled = true;
+        feedbackEl.className = 'cv-feedback';
+        feedbackEl.textContent = '正在向 Microsoft Entra ID 申请设备码…';
+        try {
+          const resp = await fetch('/api/capabilities/azure-speech/device-code', {
+            method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}',
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok || !data.flowId) {
+            feedbackEl.className = 'cv-feedback is-error';
+            feedbackEl.textContent = data.error || `申请设备码失败（HTTP ${resp.status}）`;
+            return;
+          }
+          activeAzureFlow = {
+            stage: 'code_ready',
+            flowId: data.flowId,
+            userCode: data.userCode,
+            verificationUri: data.verificationUri,
+          };
+          renderAzureDeviceFlowBox(flowBox, feedbackEl);
+          feedbackEl.className = 'cv-feedback';
+          feedbackEl.textContent = '请在浏览器输入上方设备码完成 Azure 登录，Hub 将自动拉取并加密保存 Speech Key…';
+          scheduleAzurePoll(data.flowId, data.interval || 5, flowBox, feedbackEl);
+        } catch {
+          feedbackEl.className = 'cv-feedback is-error';
+          feedbackEl.textContent = '网络错误，未能发起 Azure 登录';
+        } finally {
+          importBtn.disabled = false;
+        }
       });
       authBar.append(importBtn);
+      card.append(authBar, flowBox);
+      if (activeAzureFlow) renderAzureDeviceFlowBox(flowBox, feedbackEl);
+    } else if (keyId === 'volcengine_speech') {
+      const authBar = el('div', 'cv-auth-bar');
+      const consoleLink = el('a', 'cv-btn cv-btn-secondary cv-link-btn', '前往火山豆包语音控制台获取 App ID / Token ↗');
+      consoleLink.href = 'https://console.volcengine.com/speech/app';
+      consoleLink.target = '_blank';
+      consoleLink.rel = 'noopener noreferrer';
+      authBar.append(consoleLink);
       card.append(authBar);
     }
 
