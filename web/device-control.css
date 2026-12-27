@@ -1,3 +1,6 @@
+.chat-main.is-device-workspace > :not(.topbar):not(#device-workspace-view) {
+  display: none !important;
+}
 .device-workspace-view {
   flex: 1 1 auto;
   min-height: 0;
@@ -434,6 +437,7 @@
 
 @media (max-width: 768px) {
   .device-workspace-view { padding: 8px 10px 20px; }
+  .dw-chat-feed { min-height: 140px; max-height: 36vh; }
   .device-setup-input,
   .dw-composer-input { font-size: 16px; }
 }

@@ -601,6 +601,7 @@
     const { workspace, messagesStage, composerWrap, composer, gameRoomView } = getEls();
     if (!workspace) return;
     workspace.classList.toggle('hidden', !isOpen);
+    workspace.closest('.chat-main')?.classList.toggle('is-device-workspace', isOpen);
     if (isOpen) {
       messagesStage?.classList.add('hidden');
       composerWrap?.classList.add('hidden');
