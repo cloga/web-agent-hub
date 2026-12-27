@@ -260,9 +260,11 @@ export async function speakToDevice(
       }
     }
     if (device.conn.readyState === 'open') {
-      device.conn.sendJson(buildTtsState('stop'));
-      if (hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, 'idle');
-      else device.conn.sendJson(buildEmotionMessage('neutral'));
+      if (!signal?.aborted) {
+        device.conn.sendJson(buildTtsState('stop'));
+        if (hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, 'idle');
+        else device.conn.sendJson(buildEmotionMessage('neutral'));
+      }
     } else {
       hardwareCtrl?.stopPulse?.(device);
     }

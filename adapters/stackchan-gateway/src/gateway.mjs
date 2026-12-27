@@ -389,7 +389,7 @@ export function createStackChanGateway(options = {}) {
     return result;
   }
 
-  async function abortDeviceTurn(device) {
+  async function abortDeviceTurn(device, { setIdle = true } = {}) {
     stopDeviceVad(device);
     device.listening = false;
     if (device.activeTurnAbort) {
@@ -403,8 +403,10 @@ export function createStackChanGateway(options = {}) {
         logger.warn?.(`[stackchan-gateway] stopTurn failed: ${err?.message || err}`);
       });
     }
-    if (device.conn.readyState === 'open') { device.conn.sendJson(buildTtsState('stop')); hardwareCtrl.setFeedbackState(device, 'idle'); }
-    else hardwareCtrl.stopPulse(device);
+    if (device.conn.readyState === 'open') {
+      device.conn.sendJson(buildTtsState('stop'));
+      if (setIdle && !device.listening && !device.activeTurnAbort) hardwareCtrl.setFeedbackState(device, 'idle');
+    } else if (!device.activeTurnAbort) hardwareCtrl.stopPulse(device);
   }
 
   async function handleListenStop(device, msg) {
@@ -507,6 +509,7 @@ export function createStackChanGateway(options = {}) {
         await executeLayer1VoiceCommand(layer1Cmd, {
           device, signal: abortController.signal, stage, werewolf, unbindWerewolf, sessionRouter, hubClient,
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getVolume, setVolume, speakToDevice, buildEmotionMessage,
+          setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'),
         });
         return;
       }
@@ -560,8 +563,8 @@ export function createStackChanGateway(options = {}) {
         await speakToDevice(device, '处理请求时发生错误。', { emotion: 'sad' });
       }
     } finally {
-      hardwareCtrl.stopPulse(device);
       if (device.activeTurnAbort === abortController) {
+        hardwareCtrl.stopPulse(device);
         device.activeTurnAbort = null;
         device.activeTurnSessionId = '';
       }
@@ -613,7 +616,7 @@ export function createStackChanGateway(options = {}) {
         ...(bound.error ? { error: bound.error } : {}),
       });
     } else if (msg.type === 'listen' && msg.state === 'start') {
-      if (device.activeTurnAbort) void abortDeviceTurn(device);
+      if (device.activeTurnAbort) void abortDeviceTurn(device, { setIdle: false });
       stopDeviceVad(device);
       device.mode = msg.mode || device.mode;
       device.audioChunks = [];

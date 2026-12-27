@@ -114,9 +114,10 @@ test('pickNextVoice rotates voices by gender/next and executeLayer1VoiceCommand 
     setVolume: (v) => { vol = v; return { ok: true, volume: vol }; },
     speakToDevice: async (_d, text) => { spoken.push(text); },
     buildEmotionMessage: (e) => ({ type: 'emotion', emotion: e }),
+    setIdle: () => { spoken.push('__idle__'); },
   });
   assert.equal(vol, 0);
-  assert.equal(spoken.length, 3);
+  assert.equal(spoken[3], '__idle__');
 });
 
 test('createVolumeController syncs MCP self.audio_speaker.set_volume and sendDownlinkAudio avoids double attenuation', async () => {

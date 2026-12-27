@@ -158,10 +158,15 @@ export async function executeLayer1VoiceCommand(cmd, {
   setVolume,
   speakToDevice,
   buildEmotionMessage,
+  setIdle,
 } = {}) {
+  const toIdle = () => {
+    if (typeof setIdle === 'function') setIdle();
+    else device.conn.sendJson(buildEmotionMessage('neutral'));
+  };
   switch (cmd.command) {
     case 'stop_speaking':
-      device.conn.sendJson(buildEmotionMessage('neutral'));
+      toIdle();
       return true;
     case 'set_volume': {
       const current = typeof getVolume === 'function' ? getVolume() : 70;
@@ -172,7 +177,7 @@ export async function executeLayer1VoiceCommand(cmd, {
         return true;
       }
       if (res.volume === 0) {
-        device.conn.sendJson(buildEmotionMessage('neutral'));
+        toIdle();
       } else {
         await speakToDevice(device, `音量已调到 ${res.volume}%`, { emotion: 'happy', signal });
       }
