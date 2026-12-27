@@ -11,7 +11,7 @@ import { createStageHub, parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
 import { speakToDevice as deliverSpeechToDevice } from './deviceSpeaker.mjs';
 import { createAutoListenVad } from './vad.mjs';
-import { getVoiceCommandCatalog, parseLayer1VoiceCommand, executeLayer1VoiceCommand } from './voiceCommands.mjs';
+import { getVoiceCommandCatalog, parseLayer1VoiceCommand, executeLayer1VoiceCommand, dispatchTurnWithPhaseFollow } from './voiceCommands.mjs';
 import {
   LOOPBACK_ADDRS,
   safeTokenEqual,
@@ -513,44 +513,26 @@ export function createStackChanGateway(options = {}) {
         return;
       }
 
-      let targetSessionId = resolved.sessionId;
-      device.activeTurnSessionId = targetSessionId;
       device.conn.sendJson(buildEmotionMessage('thinking'));
       const keyframes = visionBuffer.sampleFrames({ maxFrames: maxKeyframesPerTurn });
-      const attachments = [];
-      for (let i = 0; i < keyframes.length; i += 1) {
-        if (abortController.signal.aborted) return;
-        attachments.push(await hubClient.uploadAttachment(targetSessionId, {
-          buffer: keyframes[i].data,
-          filename: `stackchan-keyframe-${keyframes[i].ts}-${i + 1}.jpg`,
-          mime: 'image/jpeg',
-        }));
-      }
-      if (abortController.signal.aborted) return;
-
       const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
-      const turnOpts = {
-        prompt: transcript,
-        attachments,
-        executionMode: cb?.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly',
-        ...(cb?.model ? { model: cb.model } : {}),
-        ...(cb?.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}),
-        ...(cb?.contextTier ? { contextTier: cb.contextTier } : {}),
-      };
-      let turnId = '';
-      try {
-        ({ turnId } = await hubClient.sendTurn(targetSessionId, turnOpts));
-      } catch (err) {
-        if (err?.code === 'DIRECT_PHASE_ARCHIVED' && err?.data?.nextSessionId) {
-          targetSessionId = String(err.data.nextSessionId).trim();
-          sessionRouter.bindSession(targetSessionId, { alias: 'stackchan', reason: 'phase_follow' });
-          device.activeTurnSessionId = targetSessionId;
-          ({ turnId } = await hubClient.sendTurn(targetSessionId, turnOpts));
-        } else {
-          throw err;
-        }
-      }
-      const reply = await hubClient.waitForTurnReply(targetSessionId, turnId, { signal: abortController.signal });
+      const dispatched = await dispatchTurnWithPhaseFollow({
+        sessionId: resolved.sessionId,
+        keyframes,
+        turnOpts: {
+          prompt: transcript,
+          executionMode: cb?.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly',
+          ...(cb?.model ? { model: cb.model } : {}),
+          ...(cb?.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}),
+          ...(cb?.contextTier ? { contextTier: cb.contextTier } : {}),
+        },
+        hubClient,
+        sessionRouter,
+        device,
+        signal: abortController.signal,
+      });
+      if (!dispatched || abortController.signal.aborted) return;
+      const reply = await hubClient.waitForTurnReply(dispatched.sessionId, dispatched.turnId, { signal: abortController.signal });
       if (abortController.signal.aborted || reply.status === 'aborted') return;
 
       if (reply.status !== 'completed' || !reply.content) {

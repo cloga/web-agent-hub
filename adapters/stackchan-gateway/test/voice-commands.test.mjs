@@ -25,11 +25,13 @@ test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids fa
   assert.equal(parseLayer1VoiceCommand('退出狼人杀', deps).action, 'stop');
   assert.equal(parseLayer1VoiceCommand('切换语音到火山', deps).provider, 'volcengine');
   assert.equal(parseLayer1VoiceCommand('切到总管', deps).target, 'chief');
+  assert.equal(parseLayer1VoiceCommand('暂停播放', deps).command, 'stage_control');
 
-  // Long natural Layer-2 sentences must NOT be swallowed by Layer-1 regexes
+  // Long natural Layer-2 sentences must NOT be swallowed by Layer-1 regexes (including stage keywords)
   assert.equal(parseLayer1VoiceCommand('帮我换个更聪明的模型然后总结今天的工作日志', deps).matched, false);
   assert.equal(parseLayer1VoiceCommand('我觉得这个话题聊得差不多了我们一会儿再换个话题讨论一下项目进度', deps).matched, false);
   assert.equal(parseLayer1VoiceCommand('你能不能帮我看看我桌子上放着的是什么东西', deps).matched, false);
+  assert.equal(parseLayer1VoiceCommand('帮我写一个前端播放器组件，支持暂停播放和继续播放', deps).matched, false);
 
   const catalog = getVoiceCommandCatalog();
   assert.equal(catalog.layer1.length, 6);

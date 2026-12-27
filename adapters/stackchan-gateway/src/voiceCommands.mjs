@@ -84,11 +84,10 @@ export function parseLayer1VoiceCommand(transcript, {
     if (/^(?:我们来)?(?:玩|开始|进入|打开)\s*狼人杀$/iu.test(cleaned)) {
       return { matched: true, command: 'werewolf_control', action: 'start' };
     }
-  }
-
-  if (typeof parseStageVoiceControl === 'function') {
-    const stageCmd = parseStageVoiceControl(cleaned);
-    if (stageCmd?.matched) return { matched: true, command: 'stage_control', action: stageCmd.action };
+    if (typeof parseStageVoiceControl === 'function') {
+      const stageCmd = parseStageVoiceControl(cleaned);
+      if (stageCmd?.matched) return { matched: true, command: 'stage_control', action: stageCmd.action };
+    }
   }
 
   if (typeof parseSpeechVoiceCommand === 'function') {
@@ -202,5 +201,41 @@ export async function executeLayer1VoiceCommand(cmd, {
     }
     default:
       return false;
+  }
+}
+
+export async function dispatchTurnWithPhaseFollow({
+  sessionId,
+  keyframes = [],
+  turnOpts,
+  hubClient,
+  sessionRouter,
+  device,
+  signal,
+}) {
+  const runOnce = async (sid) => {
+    device.activeTurnSessionId = sid;
+    const attachments = [];
+    for (let i = 0; i < keyframes.length; i += 1) {
+      if (signal?.aborted) return null;
+      attachments.push(await hubClient.uploadAttachment(sid, {
+        buffer: keyframes[i].data,
+        filename: `stackchan-keyframe-${keyframes[i].ts}-${i + 1}.jpg`,
+        mime: 'image/jpeg',
+      }));
+    }
+    if (signal?.aborted) return null;
+    const { turnId } = await hubClient.sendTurn(sid, { ...turnOpts, attachments });
+    return { sessionId: sid, turnId };
+  };
+  try {
+    return await runOnce(sessionId);
+  } catch (err) {
+    if (err?.code === 'DIRECT_PHASE_ARCHIVED' && err?.data?.nextSessionId) {
+      const nextId = String(err.data.nextSessionId).trim();
+      sessionRouter.bindSession(nextId, { alias: 'stackchan', reason: 'phase_follow' });
+      return runOnce(nextId);
+    }
+    throw err;
   }
 }

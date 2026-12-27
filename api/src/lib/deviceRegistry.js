@@ -459,6 +459,41 @@ async function recordDeviceRolloverSession(store, { hostId, deviceId, previousSe
   return { ok: false };
 }
 
+async function migrateMemberDeviceRolloverGrants(store, { memberId, previousSessionId, nextSessionId, now = Date.now() }) {
+  const safeMemberId = sanitizeSafeId(memberId);
+  const safePrev = sanitizeSafeId(previousSessionId);
+  const safeNext = sanitizeSafeId(nextSessionId);
+  if (!safeMemberId || !safePrev || !safeNext) return { ok: false, migrated: 0 };
+
+  for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
+    const current = await store.getDeviceRegistry();
+    const registry = normalizeRegistry(current?.value);
+    let migrated = 0;
+    for (const [id, existing] of Object.entries(registry.devices)) {
+      const grant = sanitizeAuthorizedGrant(existing?.authorizedGrant);
+      if (!grant || grant.memberId !== safeMemberId) continue;
+      const matchesAllowed = grant.allowedSessionId === safePrev;
+      const matchesCreated = grant.createdSessionId === safePrev;
+      if (!matchesAllowed && !matchesCreated) continue;
+      registry.devices[id] = {
+        ...existing,
+        authorizedGrant: {
+          ...grant,
+          ...(matchesAllowed ? { allowedSessionId: safeNext } : {}),
+          ...(matchesCreated ? { createdSessionId: safeNext } : {}),
+          updatedAt: new Date(now).toISOString(),
+        },
+      };
+      migrated += 1;
+    }
+    if (migrated === 0) return { ok: true, migrated: 0 };
+    if (await store.saveDeviceRegistry(current?.etag, registry)) {
+      return { ok: true, migrated, sessionId: safeNext };
+    }
+  }
+  return { ok: false, migrated: 0 };
+}
+
 async function deleteDevice(store, deviceId) {
   const safeDeviceId = sanitizeDeviceId(deviceId);
   if (!safeDeviceId) return { ok: false, status: 400, error: 'Invalid deviceId.' };
@@ -487,5 +522,5 @@ module.exports = {
   DEVICE_ONLINE_WINDOW_MS, MAX_DEVICES, MAX_PENDING_COMMANDS_PER_DEVICE,
   ALLOWED_DEVICE_COMMANDS, ALLOWED_SPEECH_PROVIDERS,
   sanitizeDeviceId, sanitizeLanUrl, sanitizeCommandPayload,
-  recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, listDevices, enqueueDeviceCommand, recordDeviceCreatedSession, recordDeviceRolloverSession, deleteDevice,
+  recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, listDevices, enqueueDeviceCommand, recordDeviceCreatedSession, recordDeviceRolloverSession, migrateMemberDeviceRolloverGrants, deleteDevice,
 };

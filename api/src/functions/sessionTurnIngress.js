@@ -7,7 +7,7 @@ const {
   canMemberAccessSession,
   canMemberDispatchHost,
 } = require('../lib/auth');
-const { authorizeDeviceGatewaySessionAccess, clampDeviceGatewayExecutionMode } = require('../lib/deviceGatewayAuth');
+const { authorizeDeviceGatewaySessionAccess, clampDeviceGatewayExecutionMode, resolveDeviceGatewayArchivedPhase } = require('../lib/deviceGatewayAuth');
 const { resolveSessionContextTier, resolveSessionModelPreference } = require('../lib/chatPreferences');
 const { sanitizeRelayInlineAttachments, stripRelayInlineAttachmentData } = require('../lib/cloudAgentSanitizers');
 const { prepareCoordinatorIngress, withAutomaticPhase } = require('../lib/coordinatorPhase');
@@ -189,6 +189,8 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   if (hostAuth) {
     deviceAuth = await authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { nodeMap });
     if (!deviceAuth) {
+      const archivedFollow = await resolveDeviceGatewayArchivedPhase(store, hostAuth, session, { nodeMap });
+      if (archivedFollow) return archivedFollow;
       return { status: 403, jsonBody: { error: 'Host not permitted.' } };
     }
     member = deviceAuth.member;

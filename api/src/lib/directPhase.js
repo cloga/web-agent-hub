@@ -2,8 +2,8 @@
 
 const crypto = require('node:crypto');
 const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessSession } = require('./auth');
-const { authorizeDeviceGatewaySessionAccess } = require('./deviceGatewayAuth');
-const { recordDeviceRolloverSession } = require('./deviceRegistry');
+const { authorizeDeviceGatewaySessionAccess, resolveDeviceGatewayArchivedPhase } = require('./deviceGatewayAuth');
+const { migrateMemberDeviceRolloverGrants } = require('./deviceRegistry');
 const { isProjectCoordinator } = require('./projects');
 const { EVENT_TYPES, ROUTED_FOLLOWUP_ROLE, buildEnvelope, sanitizeId, sessionGroup } = require('./protocol');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
@@ -217,7 +217,11 @@ async function handleDirectSessionRollover(request) {
   let deviceAuth = null;
   if (hostAuth) {
     deviceAuth = await authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { nodeMap });
-    if (!deviceAuth) return { status: 403, jsonBody: { error: 'Forbidden' } };
+    if (!deviceAuth) {
+      const archivedFollow = await resolveDeviceGatewayArchivedPhase(store, hostAuth, session, { nodeMap });
+      if (archivedFollow) return archivedFollow;
+      return { status: 403, jsonBody: { error: 'Forbidden' } };
+    }
     member = deviceAuth.member;
   } else if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
     return { status: 403, jsonBody: { error: 'Forbidden' } };
@@ -243,10 +247,9 @@ async function handleDirectSessionRollover(request) {
       host: hostMap.get(session.hostId) || null,
       reason: body && typeof body.reason === 'string' ? body.reason : '',
     });
-    if (deviceAuth && result?.sessionId) {
-      await recordDeviceRolloverSession(store, {
-        hostId: hostAuth.hostId,
-        deviceId: deviceAuth.deviceId,
+    if (result?.sessionId) {
+      await migrateMemberDeviceRolloverGrants(store, {
+        memberId: member.memberId,
         previousSessionId: sessionId,
         nextSessionId: result.sessionId,
       });
