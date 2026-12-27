@@ -176,6 +176,50 @@ export function handleXiaozhiOtaRequest(req, res, reqUrl, {
   });
 }
 
+function readRawBody(req, maxBytes = 4 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    req.on('data', (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        reject(new Error('Body too large'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => { if (!settled) { settled = true; resolve(Buffer.concat(chunks)); } });
+    req.on('error', (err) => { if (!settled) { settled = true; reject(err); } });
+  });
+}
+
+function extractJpegFromUpload(rawBuf, contentType = '') {
+  if (!rawBuf || rawBuf.length < 4) return null;
+  if (rawBuf[0] === 0xff && rawBuf[1] === 0xd8) return rawBuf;
+  const boundaryMatch = String(contentType || '').match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+  if (!boundaryMatch) return null;
+  const boundary = Buffer.from(`--${boundaryMatch[1] || boundaryMatch[2]}`, 'utf8');
+  let pos = rawBuf.indexOf(boundary);
+  while (pos >= 0) {
+    const nextPos = rawBuf.indexOf(boundary, pos + boundary.length);
+    if (nextPos < 0) break;
+    const part = rawBuf.subarray(pos + boundary.length, nextPos);
+    const sepIdx = part.indexOf(Buffer.from('\r\n\r\n'));
+    if (sepIdx >= 0) {
+      let body = part.subarray(sepIdx + 4);
+      if (body.length >= 2 && body[body.length - 2] === 0x0d && body[body.length - 1] === 0x0a) {
+        body = body.subarray(0, body.length - 2);
+      }
+      if (body.length >= 4 && body[0] === 0xff && body[1] === 0xd8) return Buffer.from(body);
+    }
+    pos = nextPos;
+  }
+  return null;
+}
+
 export function createGatewayHttpHandler({
   getStatus,
   getPipelineMode,
@@ -190,6 +234,9 @@ export function createGatewayHttpHandler({
   setSpeechProvider,
   capturePhoto,
   emoteMove,
+  moveHead,
+  setLed,
+  onVisionUpload,
   checkStageAuth,
   checkControlAuth,
   otaConfig,
@@ -207,6 +254,23 @@ export function createGatewayHttpHandler({
 
     if ((method === 'GET' || method === 'POST') && (pathname === '/xiaozhi/ota' || pathname === '/xiaozhi/ota/')) {
       return handleXiaozhiOtaRequest(req, res, reqUrl, otaConfig);
+    }
+
+    if (method === 'POST' && (pathname === '/vision/explain' || pathname === '/vision/explain/')) {
+      const { deviceToken = '' } = otaConfig || {};
+      const authed = deviceToken
+        ? safeTokenEqual(extractBearerToken(req.headers.authorization) || String(reqUrl.searchParams.get('token') || '').trim(), deviceToken)
+        : LOOPBACK_ADDRS.has(String(req.socket?.remoteAddress || '').trim());
+      if (!authed) return sendJson(res, 401, { success: false, message: 'Unauthorized vision upload' });
+      try {
+        const rawBuf = await readRawBody(req);
+        const jpeg = extractJpegFromUpload(rawBuf, req.headers['content-type'] || '');
+        if (!jpeg) return sendJson(res, 400, { success: false, message: 'Valid JPEG image is required.' });
+        if (typeof onVisionUpload === 'function') onVisionUpload(jpeg);
+        return sendJson(res, 200, { success: true, text: '已捕获实时画面并同步。', bytes: jpeg.length });
+      } catch (err) {
+        return sendJson(res, 400, { success: false, message: err?.message || 'Upload failed' });
+      }
     }
 
     if (method === 'GET' && pathname === '/stage') return sendStatic(res, 'text/html; charset=utf-8', renderStageHtml());
@@ -243,6 +307,8 @@ export function createGatewayHttpHandler({
                 : setPipelineMode(body.mode)
             ),
             '/control/speak': () => speak(body),
+            '/control/move-head': () => (typeof moveHead === 'function' ? moveHead(body) : { ok: false, error: 'Unsupported' }),
+            '/control/led': () => (typeof setLed === 'function' ? setLed(body) : { ok: false, error: 'Unsupported' }),
             '/control/speech': () => setSpeechProvider(body.provider),
             '/control/photo': () => capturePhoto(body),
             '/control/emote': () => emoteMove(body),

@@ -89,6 +89,14 @@ export function createHubDeviceSync({
           return typeof gateway.setVolume === 'function'
             ? gateway.setVolume(payload.volume)
             : { ok: false, error: 'Gateway does not support setVolume.' };
+        case 'move_head':
+          return typeof gateway.moveHead === 'function'
+            ? gateway.moveHead(payload)
+            : { ok: false, error: 'Gateway does not support moveHead.' };
+        case 'set_led':
+          return typeof gateway.setLed === 'function'
+            ? gateway.setLed(payload)
+            : { ok: false, error: 'Gateway does not support setLed.' };
         case 'set_pipeline_mode':
           return typeof gateway.setPipelineMode === 'function'
             ? gateway.setPipelineMode(payload.mode)

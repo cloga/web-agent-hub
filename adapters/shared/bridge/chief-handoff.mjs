@@ -1,6 +1,8 @@
 const MAX_SUMMARY_CHARS = 200;
 const MAX_PROMPT_CHARS = 8000;
 const APPROVAL_PREVIEW_CHARS = 360;
+import { buildDeviceSensoryTools } from './device-tools.mjs';
+
 const DEFAULT_WAIT_TIMEOUT_SECONDS = 60;
 const MAX_WAIT_TIMEOUT_SECONDS = 90;
 const DEFAULT_POLL_INTERVAL_MS = 2000;
@@ -324,6 +326,7 @@ export function buildOrdinaryDirectChatTools(bridge, {
   if (!isRelayOnly) {
     tools.push(buildHandoffToChiefTool(bridge, { sessionId, turnId, participantId, member, executionMode, signal, onTool }));
     tools.push(buildReadChiefHandoffResultTool(bridge, { sessionId, signal, onTool }));
+    tools.push(...buildDeviceSensoryTools(bridge, { sessionId, onTool }));
   }
   tools.push(buildReadSessionReferenceTool(bridge, { sessionId, onTool }));
   if (typeof buildGetHostTelemetryTool === 'function') {

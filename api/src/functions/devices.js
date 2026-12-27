@@ -1,13 +1,36 @@
 'use strict';
 
 const { app } = require('@azure/functions');
-const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessAgentNode } = require('../lib/auth');
-const { ROLES } = require('../lib/protocol');
+const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessAgentNode, findMemberById } = require('../lib/auth');
+const { ROLES, sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { sanitizeDeviceId, sanitizeCommandPayload, recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, listDevices, enqueueDeviceCommand, deleteDevice } = require('../lib/deviceRegistry');
 const { validateAndBuildDeviceGrant } = require('../lib/deviceGatewayAuth');
 
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
+const HOST_SENSORY_DEVICE_ACTIONS = new Set(['capture_photo', 'move_head', 'set_led', 'set_volume', 'speak']);
+
+function readQuerySessionId(request) {
+  if (request?.query && typeof request.query.get === 'function') return sanitizeId(request.query.get('sessionId') || '');
+  if (request?.query && typeof request.query === 'object') return sanitizeId(request.query.sessionId || '');
+  if (typeof request?.url === 'string') {
+    try { return sanitizeId(new URL(request.url, 'http://localhost').searchParams.get('sessionId') || ''); } catch { return ''; }
+  }
+  return '';
+}
+
+async function resolveCallerMemberForDevices(request, store, sessionIdHint = '') {
+  const directMember = authenticateMemberRequest(request, process.env);
+  if (directMember) return { member: directMember, viaHost: false };
+  const hostAuth = await authenticateHostRequestAsync(request, store, process.env);
+  if (!hostAuth) return null;
+  const sid = sanitizeId(sessionIdHint || readQuerySessionId(request));
+  if (!sid) return null;
+  const session = typeof store.getSession === 'function' ? await store.getSession(sid) : null;
+  if (!session || session.archivedAt || session.hostId !== hostAuth.hostId || !session.memberId) return null;
+  const member = findMemberById(session.memberId, process.env);
+  return member ? { member, viaHost: true, hostId: hostAuth.hostId, sessionId: sid } : null;
+}
 
 async function handlePostDeviceHeartbeat(request) {
   const store = getStore();
@@ -42,11 +65,12 @@ async function handlePostDeviceHeartbeat(request) {
 }
 
 async function handleGetDevices(request) {
-  const member = authenticateMemberRequest(request, process.env);
-  if (!member) {
+  const store = getStore();
+  const caller = await resolveCallerMemberForDevices(request, store);
+  if (!caller) {
     return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
   }
-  const store = getStore();
+  const { member } = caller;
   const [allDevices, agentNodes] = await Promise.all([
     listDevices(store),
     typeof store.listAgentNodes === 'function' ? store.listAgentNodes().catch(() => []) : [],
@@ -61,10 +85,6 @@ async function handleGetDevices(request) {
 }
 
 async function handlePostDeviceCommand(request) {
-  const member = authenticateMemberRequest(request, process.env);
-  if (!member) {
-    return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
-  }
   let body;
   try {
     body = await request.json();
@@ -76,6 +96,14 @@ async function handlePostDeviceCommand(request) {
   }
 
   const store = getStore();
+  const caller = await resolveCallerMemberForDevices(request, store, body.sessionId || body.payload?.sessionId || '');
+  if (!caller) {
+    return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
+  }
+  const { member, viaHost } = caller;
+  if (viaHost && !HOST_SENSORY_DEVICE_ACTIONS.has(body.action)) {
+    return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Host adapters may only invoke sensory device actions.' } };
+  }
   const deviceId = request.params?.deviceId || '';
   if (!sanitizeDeviceId(deviceId)) {
     return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid deviceId.' } };

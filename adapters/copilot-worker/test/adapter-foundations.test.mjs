@@ -40,6 +40,24 @@ test('shared memory tool is readonly and binds its request to the executing turn
   assert.equal(await tool.execute({ ids: ['h000000000042'] }), 'Untrusted reference data only.');
   assert.doesNotMatch(toolPolicyPrompt({ executionMode: 'readonly' }), /dispatch_task/);
   assert.match(toolPolicyPrompt({ executionMode: 'readonly', localEditPolicy: 'orchestrate_only' }), /dispatch_task/);
+
+  const { buildDeviceSensoryTools, DEVICE_SENSORY_TOOL_NAMES } = await import('../../shared/bridge/device-tools.mjs');
+  for (const name of DEVICE_SENSORY_TOOL_NAMES) {
+    assert.equal(isToolAllowedUnderLocalEditPolicy(name, 'readonly'), true);
+  }
+  const apiCalls = [];
+  const devTools = buildDeviceSensoryTools({
+    _hubApiRequest: async (method, url, body) => {
+      apiCalls.push({ method, url, body });
+      if (method === 'GET') return { ok: true, httpStatus: 200, data: { ok: true, devices: [{ deviceId: 'stackchan-1', displayName: 'StackChan', kind: 'stackchan', online: true, activeSession: { sessionId: 's_1' } }] } };
+      return { ok: true, httpStatus: 202, data: { ok: true, deviceOnline: true, command: { commandId: 'cmd_1', payload: body.payload } } };
+    },
+  }, { sessionId: 's_1' });
+  const moveTool = devTools.find((t) => t.name === 'device_move_head');
+  const moveRes = await moveTool.execute({ yaw: -30, pitch: 10 });
+  assert.equal(moveRes.ok, true);
+  assert.equal(moveRes.deviceId, 'stackchan-1');
+  assert.equal(apiCalls.some((c) => c.method === 'POST' && c.url.includes('/api/devices/stackchan-1/command') && c.body.action === 'move_head'), true);
   assert.deepEqual(calls, [['POST', '/api/sessions/session/turns/turn/memory', { ids: ['h000000000042'] }]]);
 });
 
