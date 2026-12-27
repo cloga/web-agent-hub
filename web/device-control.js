@@ -461,10 +461,11 @@
       createEl('span', 'device-config-label', '权限'),
       makeSelect('data-device-tool-policy-select', '工具权限', [['safe_readonly', '安全只读（默认，防语音误触）'], ['full_with_approval', '完整能力（高风险需审批）']], binding.toolPolicy, (val) => {
         const hadDraft = draftBindings.has(device.deviceId);
-        updateDraft({ toolPolicy: val });
-        const cur = getComputeBinding(device);
+        const cur = { ...getComputeBinding(device), toolPolicy: val };
         if (!hadDraft && (cur.hostId || cur.sessionId)) {
           sendCommand(device, 'bind_compute', { hostId: cur.hostId, sessionId: cur.sessionId, model: cur.model, reasoningEffort: cur.reasoningEffort, contextTier: cur.contextTier, toolPolicy: cur.toolPolicy }, '已切换工具权限');
+        } else {
+          updateDraft({ toolPolicy: val });
         }
       }),
     );
