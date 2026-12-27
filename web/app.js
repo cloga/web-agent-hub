@@ -11163,7 +11163,7 @@
   // without changing render signatures or mutating the received message objects.
   const confirmedNativeMessageIds = new WeakMap();
   const nativeAssistantPrompts = new WeakMap();
-  const { directUserTiming, matchDirectAssistantMessage, orderDirectHistoryBySequence, recordNativeAssistantPrompts } =
+  const { directUserTiming, matchDirectAssistantMessage, matchesRedactedNativeText, orderDirectHistoryBySequence, recordNativeAssistantPrompts } =
     window.HubDirectHistory({ getMessageTimestampMs, normalizeUserTextForMatch, normalizeAssistantTextForMatch,
       isTurnTerminalMessage, sameDirectUserId, confirmedNativeMessageIds, nativeAssistantPrompts });
 
@@ -11213,10 +11213,10 @@
         const hub = previous._nativeHistory ? current : previous;
         const native = previous._nativeHistory ? previous : current;
         const previousContent = normalizeUserTextForMatch(previous.content);
-        const sameText = content === previousContent;
         const nativeContent = previous._nativeHistory ? previousContent : content;
         const hubContent = previous._nativeHistory ? content : previousContent;
-        if (!sameText && (exact || !native.contentTruncated || !nativeContent || !hubContent.startsWith(nativeContent))) continue;
+        const sameText = matchesRedactedNativeText(hubContent, nativeContent);
+        if (!sameText && (exact || !native.contentTruncated || !nativeContent || !matchesRedactedNativeText(hubContent, nativeContent, { allowPrefix: true }))) continue;
         // Text and proximity can pair an unbound row once, never replace its
         // known native identity with an unrelated same-text event from the next WS frame.
         if (native._nativeHistory && confirmedNativeMessageIds.has(hub)) continue;
@@ -11228,7 +11228,7 @@
           const other = incoming[index];
           return index !== i && !matches.has(index) && !other._nativeHistory
             && (!native.turnId || !other.turnId || native.turnId === other.turnId)
-            && directUserTiming(other, native, hubRows).eligible && normalizeUserTextForMatch(other.content).startsWith(nativeContent);
+            && directUserTiming(other, native, hubRows).eligible && matchesRedactedNativeText(normalizeUserTextForMatch(other.content), nativeContent, { allowPrefix: true });
         })) continue;
         // Do not let an ambiguous prompt alias hide a separate assistant reply.
         if (nativeAt && hubAt && nativeRows.some((other, index) => {
