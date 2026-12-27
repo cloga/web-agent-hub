@@ -176,7 +176,7 @@ export function createHubDeviceSync({
       try {
         data = await res.json();
       } catch {
-        data = {};
+        return { ok: false, error: 'invalid_json' };
       }
 
       configRestored = true;

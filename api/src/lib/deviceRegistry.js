@@ -540,7 +540,8 @@ async function enqueueDeviceCommand(store, { deviceId, action, payload = {}, req
     const nextGrant = authorizedGrant !== undefined
       ? sanitizeAuthorizedGrant(authorizedGrant)
       : sanitizeAuthorizedGrant(existing.authorizedGrant);
-    const nextDesiredConfig = mergeDesiredConfigFromCommand(existing.desiredConfig, action, checked.payload);
+    const seedDesired = existing.desiredConfig || resolveRestoreConfig(existing);
+    const nextDesiredConfig = mergeDesiredConfigFromCommand(seedDesired, action, checked.payload);
     registry.devices[safeDeviceId] = {
       ...existing,
       authorizedGrant: nextGrant,
