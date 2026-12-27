@@ -130,23 +130,14 @@ export function createProcessTreeLivenessProbe({
   sleep = defaultSleep,
 } = {}) {
   const sampler = typeof sampleCpuMs === 'function' ? sampleCpuMs : sampleProcessTreeCpuMs;
-  let prevCpuMs = null;
   return async function isActive() {
     try {
-      if (prevCpuMs === null) {
-        const first = await sampler(rootPid);
-        if (!Number.isFinite(first) || first < 0) return false;
-        if (probeWindowMs > 0) await sleep(probeWindowMs);
-        const second = await sampler(rootPid);
-        if (!Number.isFinite(second) || second < 0) return false;
-        prevCpuMs = second;
-        return (second - first) >= minDeltaMs;
-      }
-      const current = await sampler(rootPid);
-      if (!Number.isFinite(current) || current < 0) return false;
-      const delta = current - prevCpuMs;
-      prevCpuMs = current;
-      return delta >= minDeltaMs;
+      const first = await sampler(rootPid);
+      if (!Number.isFinite(first) || first < 0) return false;
+      if (probeWindowMs > 0) await sleep(probeWindowMs);
+      const second = await sampler(rootPid);
+      if (!Number.isFinite(second) || second < 0) return false;
+      return (second - first) >= minDeltaMs;
     } catch {
       return false;
     }

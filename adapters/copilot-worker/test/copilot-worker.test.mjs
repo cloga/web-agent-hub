@@ -2687,6 +2687,7 @@ test('runner (SDK): automated tool output renews liveness past two hours, but si
   let aborted = 0;
   const runner = createCopilotRunner({
     copilotBin: 'copilot', engine: 'sdk', sessionMapPath: '',
+    isToolProcessActive: () => false,
     logger: { warn() {}, info() {}, error() {} },
     sdkLoader: async () => ({ CopilotClient: class {
       async start() {}

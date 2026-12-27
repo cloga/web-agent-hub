@@ -981,8 +981,9 @@ for (const engine of ['acp', 'cli']) {
   });
 }
 
-test('createProcessTreeLivenessProbe detects CPU delta, stagnation, and fails closed on errors', async () => {
-  const samples = [100, 125, 125, 140];
+test('createProcessTreeLivenessProbe detects CPU delta, child turnover, stagnation, and fails closed on errors', async () => {
+  // Pair 1: active (+25); Pair 2: stagnant (0); Pair 3: child exited & new child running (lower absolute sum 10 -> 22)
+  const samples = [100, 125, 125, 125, 10, 22];
   let idx = 0;
   let sleeps = 0;
   const probe = createProcessTreeLivenessProbe({
@@ -992,10 +993,9 @@ test('createProcessTreeLivenessProbe detects CPU delta, stagnation, and fails cl
     sampleCpuMs: async () => samples[idx++],
   });
   assert.equal(await probe(), true);
-  assert.equal(sleeps, 1);
   assert.equal(await probe(), false);
-  assert.equal(await probe(), true);
-  assert.equal(sleeps, 1);
+  assert.equal(await probe(), true, 'fresh window must detect active child even after prior child exited');
+  assert.equal(sleeps, 3);
 
   const throwingProbe = createProcessTreeLivenessProbe({
     rootPid: 12345,
@@ -1083,6 +1083,56 @@ test('startTurnLease trips TURN_TOOL_STALL_TIMEOUT when liveness probe returns f
     t.mock.timers.tick(200);
     await nextTurn();
     assert.equal(timedOutErr?.code, 'TURN_TOOL_STALL_TIMEOUT');
+    stop();
+    t.mock.timers.reset();
+  }
+});
+
+test('startTurnLease does not kill turn if tool finishes, emits output, or enters approval mid-probe', async (t) => {
+  for (const scenario of ['finished', 'resumed', 'approval']) {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 10000 });
+    let timedOutErr = null;
+    let lastActivity = Date.now();
+    let tooling = true;
+    let awaitingApproval = false;
+    const deferred = Promise.withResolvers();
+    const stop = startTurnLease({
+      turnTimeoutMs: 200,
+      maxTurnTimeoutMs: 1000,
+      leaseExtendMs: 200,
+      activeGraceMs: 50,
+      idleTimeoutMs: 150,
+      toolStallTimeoutMs: 200,
+      toolStallHardCapMs: 600,
+      toolStallWarnMs: 0,
+      getLastActivity: () => lastActivity,
+      isToolInFlight: () => tooling,
+      isAwaitingApproval: () => awaitingApproval,
+      isToolProcessActive: () => deferred.promise,
+      onTimeout: (err) => { timedOutErr = err; },
+      logger: { info() {} },
+      label: 'Test',
+    });
+    // Expire initial lease at 200ms -> starts async probe with pendingLeaseReschedule = true
+    t.mock.timers.tick(200);
+    if (scenario === 'finished') {
+      tooling = false;
+      lastActivity = Date.now();
+    } else if (scenario === 'resumed') {
+      lastActivity = Date.now();
+    } else if (scenario === 'approval') {
+      awaitingApproval = true;
+    }
+    // Probe resolves false (e.g. child process exited cleanly or error)
+    deferred.resolve(false);
+    await nextTurn();
+    assert.equal(timedOutErr, null, `${scenario}: healthy turn must not be killed when probe resolves false`);
+    // Verify lease timer was rescheduled (maxDeadline at 1000ms still fires if turn runs past it)
+    if (scenario === 'approval') {
+      t.mock.timers.tick(800);
+      await nextTurn();
+      assert.equal(timedOutErr?.code, 'TURN_MAX_TIMEOUT', 'rescheduled leaseTimer must still enforce maxDeadline');
+    }
     stop();
     t.mock.timers.reset();
   }

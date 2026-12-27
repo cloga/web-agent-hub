@@ -109,39 +109,44 @@ export function startTurnLease({
     if (fromLease) pendingLeaseReschedule = true;
     if (probing) return;
     probing = true;
+    const settleProbe = (active) => {
+      probing = false;
+      if (stopped) return;
+      const currentNow = Date.now();
+      const currentLastActivity = getLastActivity();
+      const currentIdleMs = currentNow - currentLastActivity;
+      const currentTooling = isToolInFlight();
+      const rescheduleLeaseIfNeeded = () => {
+        if (!pendingLeaseReschedule) return;
+        pendingLeaseReschedule = false;
+        const rem = maxDeadline - currentNow;
+        if (rem <= 0) {
+          timeout('TURN_MAX_TIMEOUT', `${label} 执行超时（达到 ${Math.round(maxTurnTimeoutMs / 1000)}s 硬顶）`);
+        } else {
+          leaseTimer = setTimeout(expireLease, Math.min(leaseExtendMs, rem));
+        }
+      };
+      if (isAwaitingApproval() || !currentTooling || currentIdleMs < toolStallTimeoutMs) {
+        rescheduleLeaseIfNeeded();
+        return;
+      }
+      if (effectiveHardCapMs > 0 && currentIdleMs >= effectiveHardCapMs) {
+        toolStallError();
+        return;
+      }
+      if (active === true) {
+        const graceStep = Math.min(leaseExtendMs || toolStallTimeoutMs, toolStallTimeoutMs);
+        graceActivityAt = currentLastActivity;
+        toolGraceUntil = currentNow + graceStep;
+        logger.info(`[copilot-worker] ${label} silent tool process still active; extending stall lease`);
+        rescheduleLeaseIfNeeded();
+        return;
+      }
+      toolStallError();
+    };
     Promise.resolve()
       .then(() => isToolProcessActive())
-      .then((active) => {
-        probing = false;
-        if (stopped) return;
-        const currentNow = Date.now();
-        const currentLastActivity = getLastActivity();
-        const currentIdleMs = currentNow - currentLastActivity;
-        if (effectiveHardCapMs > 0 && currentIdleMs >= effectiveHardCapMs) {
-          toolStallError();
-          return;
-        }
-        if (active === true) {
-          const graceStep = Math.min(leaseExtendMs || toolStallTimeoutMs, toolStallTimeoutMs);
-          graceActivityAt = currentLastActivity;
-          toolGraceUntil = currentNow + graceStep;
-          logger.info(`[copilot-worker] ${label} silent tool process still active; extending stall lease`);
-          if (pendingLeaseReschedule) {
-            pendingLeaseReschedule = false;
-            const rem = maxDeadline - currentNow;
-            if (rem <= 0) {
-              timeout('TURN_MAX_TIMEOUT', `${label} 执行超时（达到 ${Math.round(maxTurnTimeoutMs / 1000)}s 硬顶）`);
-            } else {
-              leaseTimer = setTimeout(expireLease, Math.min(leaseExtendMs, rem));
-            }
-          }
-          return;
-        }
-        toolStallError();
-      }, () => {
-        probing = false;
-        if (!stopped) toolStallError();
-      });
+      .then((active) => settleProbe(active === true), () => settleProbe(false));
   };
   const expireLease = () => {
     if (stopped) return;
