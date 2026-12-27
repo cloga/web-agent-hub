@@ -229,9 +229,9 @@ for (const [width, locale] of [[360, 'zh-CN'], [1280, 'en']]) {
 }
 
 const copy = {
-  'zh-CN': { heads: ['项目', '收藏', '群聊', '游戏房', '算力'], games: ['谁是卧底', '狼人杀', '角色扮演沙盒', '山顶木屋拍卖'],
+  'zh-CN': { heads: ['项目', '收藏', '群聊', '游戏房', '算力', '外设'], games: ['谁是卧底', '狼人杀', '角色扮演沙盒', '山顶木屋拍卖'],
     times: ['刚刚', '7分钟', '3小时', '1天'], count: '5局' },
-  en: { heads: ['Projects', 'Favorites', 'Group Chat', 'Game Room', 'Compute'], games: ["Who's the Spy", 'Werewolf', 'RPG Sandbox', 'Cabin Auction'],
+  en: { heads: ['Projects', 'Favorites', 'Group Chat', 'Game Room', 'Compute', 'Devices'], games: ["Who's the Spy", 'Werewolf', 'RPG Sandbox', 'Cabin Auction'],
     times: ['just now', '7m', '3h', '1d'], count: '5 live' },
 };
 const header = '.sidebar-section-header .sidebar-section-title-wrap';
@@ -1080,10 +1080,10 @@ async function checkLayout(page) {
       font: getComputedStyle(node.querySelector('.sidebar-section-title')).fontSize,
       weight: getComputedStyle(node.querySelector('.sidebar-section-title')).fontWeight };
   }));
-  assert.equal(heads.length, 5);
+  assert.equal(heads.length, 6);
   assert.ok(heads.every(h => h.chevron < h.icon && h.icon < h.title && h.chevronSize === 14 && h.iconSize === 15 && h.font === '13px' && h.weight === '600')
     && ['chevron', 'icon', 'title'].every(key => spread(heads.map(h => h[key])) <= 2),
-  `five headings must share leading chevron/icon/title columns: ${JSON.stringify(heads)}`);
+  `six headings must share leading chevron/icon/title columns: ${JSON.stringify(heads)}`);
   const xs = await page.locator('.game-entity-name, .machine-group-name, .room-list .tree-session-title')
     .evaluateAll(nodes => nodes.map(n => ({ name: n.textContent, x: n.getBoundingClientRect().x })));
   assert.ok(xs.length === 7 && spread(xs.map(n => n.x)) <= 2, `first-level text alignment: ${JSON.stringify(xs)}`);

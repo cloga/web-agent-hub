@@ -1,30 +1,68 @@
-.device-control-btn { position: relative; }
-.device-control-dot {
-  width: 7px; height: 7px; border-radius: 999px;
-  background: var(--offline); flex-shrink: 0;
-}
-.device-control-btn.is-online .device-control-dot { background: var(--online); }
-
-.device-popover {
-  position: fixed;
-  top: calc(50px + env(safe-area-inset-top));
-  right: 8px;
-  z-index: 60;
-  width: min(344px, calc(100vw - 16px));
+.device-modal-card {
+  width: min(460px, calc(100vw - 16px));
   max-width: calc(100vw - 16px);
-  max-height: min(75vh, 520px);
+  max-height: min(82vh, 620px);
+  padding: 0;
   display: flex;
   flex-direction: column;
-  background: var(--surface);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
-  font-family: var(--font-sans);
-  box-sizing: border-box;
   overflow: hidden;
+  box-sizing: border-box;
 }
-.device-popover.hidden, .device-feedback.hidden { display: none; }
+.device-feedback.hidden { display: none; }
+
+.sidebar-device-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 0 4px 12px;
+  min-width: 0;
+}
+.sidebar-device-row {
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  box-sizing: border-box;
+  text-align: left;
+}
+.sidebar-device-row:hover {
+  background: var(--surface-muted);
+}
+.sidebar-device-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.sidebar-device-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--offline);
+  flex-shrink: 0;
+}
+.sidebar-device-row.is-online .sidebar-device-dot { background: var(--online); }
+.sidebar-device-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-device-meta {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
 
 .device-popover-header {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -61,75 +99,6 @@
   text-align: left; line-height: 1.5; padding: 12px;
   border: 1px solid var(--border); border-radius: var(--radius-sm);
   background: var(--surface-muted); overflow-wrap: anywhere;
-}
-
-.sidebar-devices-slot {
-  flex-shrink: 0;
-  padding: 6px 10px;
-  border-top: 1px solid var(--border);
-  box-sizing: border-box;
-  min-width: 0;
-}
-.sidebar-devices-trigger {
-  width: 100%;
-  min-width: 0;
-  min-height: 34px;
-  padding: 6px 10px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-muted);
-  font-family: var(--font-sans);
-  font-size: 13px;
-  font-weight: 500;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  box-sizing: border-box;
-}
-.sidebar-devices-trigger:hover {
-  background: var(--surface-muted);
-  color: var(--text);
-}
-.sidebar-devices-trigger:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-.sidebar-devices-icon { flex-shrink: 0; }
-.sidebar-devices-label {
-  flex: 1 1 auto;
-  min-width: 0;
-  text-align: left;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.sidebar-devices-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
-}
-.sidebar-devices-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--offline);
-  flex-shrink: 0;
-}
-.sidebar-devices-trigger.is-online .sidebar-devices-dot { background: var(--online); }
-.sidebar-devices-count {
-  min-width: 18px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--surface-muted);
-  border: 1px solid var(--border);
-  color: var(--text-muted);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.3;
-  text-align: center;
 }
 
 .device-card {
@@ -229,6 +198,5 @@
 }
 
 @media (max-width: 768px) {
-  .device-control-btn .device-control-dot { position: absolute; top: 5px; right: 5px; }
   .device-setup-input { font-size: 16px; }
 }

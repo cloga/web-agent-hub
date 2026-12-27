@@ -2265,12 +2265,18 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         });
 
         await page.evaluate(() => window.DeviceControlUi.refresh());
-        const trigger = page.locator('#device-control-btn');
-        await trigger.waitFor({ state: 'visible' });
-        assert.equal(await trigger.evaluate((el) => el.classList.contains('is-online')), true);
+        if (width <= 768) {
+          await page.locator('#menu-btn').click();
+          await page.waitForFunction(() => document.querySelector('#sidebar')?.classList.contains('open'));
+        }
+        const deviceRow = page.locator('.devices-section .sidebar-device-row[data-device-id="dell-7400"]');
+        await deviceRow.waitFor({ state: 'visible' });
+        assert.equal(await deviceRow.evaluate((el) => el.classList.contains('is-online')), true);
 
-        await trigger.click();
+        await deviceRow.click();
+        const modal = page.locator('#device-control-modal');
         const popover = page.locator('#device-control-popover');
+        await modal.waitFor({ state: 'visible' });
         await popover.waitFor({ state: 'visible' });
         await popover.getByText('Dell 7400 StackChan', { exact: true }).waitFor();
         await popover.getByText('在线', { exact: true }).waitFor();
@@ -2324,14 +2330,14 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         ]);
 
         await page.keyboard.press('Escape');
-        await popover.waitFor({ state: 'hidden' });
+        await modal.waitFor({ state: 'hidden' });
         assert.deepEqual(f.errors, []);
         assert.deepEqual(f.browserErrors.console, []);
       } finally { await f.close(); }
     }
   });
 
-  test('Device Control UI sidebar Devices entry opens onboarding and camera device card at 360px without overflow', async () => {
+  test('Device Control UI sidebar Devices section opens onboarding and camera device card at 360px without overflow', async () => {
     for (const width of [360, 1280]) {
       const f = await fixture(width), { page } = f;
       try {
@@ -2362,14 +2368,16 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           await page.locator('#menu-btn').click();
           await page.waitForFunction(() => document.querySelector('#sidebar')?.classList.contains('open'));
         }
-        const sidebarBtn = page.locator('#sidebar-devices-btn');
-        await sidebarBtn.waitFor({ state: 'visible' });
+        const devicesSec = page.locator('.devices-section');
+        await devicesSec.waitFor({ state: 'visible' });
         const expectedLabel = await page.evaluate(() => (document.documentElement.lang === 'en' ? 'Devices' : '外设'));
-        assert.equal(await sidebarBtn.locator('.sidebar-devices-label').textContent(), expectedLabel);
-        assert.equal(await sidebarBtn.locator('.sidebar-devices-count').textContent(), '0');
+        assert.equal(await devicesSec.locator('.sidebar-section-title').textContent(), expectedLabel);
+        await devicesSec.locator('.tree-empty').waitFor({ state: 'visible' });
 
-        await sidebarBtn.click();
+        await devicesSec.locator('.sidebar-section-header .room-create-btn').click();
+        const modal = page.locator('#device-control-modal');
         const popover = page.locator('#device-control-popover');
+        await modal.waitFor({ state: 'visible' });
         await popover.waitFor({ state: 'visible' });
         if (width <= 768) {
           assert.equal(await page.evaluate(() => document.querySelector('#sidebar')?.classList.contains('open')), false);
@@ -2393,8 +2401,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           activeSession: { sessionId: 'chat', alias: '主会话' },
         }];
         await page.evaluate(() => window.DeviceControlUi.refresh());
-        assert.equal(await sidebarBtn.evaluate((el) => el.classList.contains('is-online')), true);
-        assert.equal(await sidebarBtn.locator('.sidebar-devices-count').textContent(), '1');
+        const camRow = devicesSec.locator('.sidebar-device-row[data-device-id="cam-usb-01"]');
+        assert.equal(await camRow.evaluate((el) => el.classList.contains('is-online')), true);
 
         await popover.getByText('书房 USB 摄像头', { exact: true }).waitFor();
         await popover.getByText('已连摄像头', { exact: true }).waitFor();
@@ -2414,14 +2422,14 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
             && el.scrollWidth <= el.clientWidth + 1
             && controlsOk;
         });
-        assert.equal(layoutOk, true, `Camera device popover must fit without overflow at ${width}px`);
+        assert.equal(layoutOk, true, `Camera device modal must fit without overflow at ${width}px`);
 
         await popover.getByRole('button', { name: '拍照', exact: true }).click();
         await popover.getByText('已发送拍照指令', { exact: true }).waitFor();
         assert.deepEqual(postedCommands, [{ action: 'capture_photo', payload: { sessionId: 'chat', uploadToHub: true } }]);
 
         await page.keyboard.press('Escape');
-        await popover.waitFor({ state: 'hidden' });
+        await modal.waitFor({ state: 'hidden' });
         assert.deepEqual(f.errors, []);
         assert.deepEqual(f.browserErrors.console, []);
       } finally { await f.close(); }

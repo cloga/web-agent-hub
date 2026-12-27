@@ -350,7 +350,6 @@
           </div>
         </div>
         <div id="session-list" class="session-list" role="list"></div>
-        <div id="sidebar-devices-slot" class="sidebar-devices-slot"></div>
         <div class="embed-sidebar-tools embed-only">
           <button id="embed-new-session" type="button" class="btn-secondary">新建当前仓库对话</button>
           <label for="embed-theme">主题</label>
@@ -510,14 +509,6 @@
               </svg>
               <span id="share-btn-label" class="topbar-btn-label">分享</span>
             </button>
-            <button id="device-control-btn" type="button" class="topbar-icon-btn device-control-btn hidden" title="外设控制" aria-label="外设控制" aria-expanded="false" aria-controls="device-control-popover">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9.5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="14.5" cy="12" r="1.5" fill="currentColor" stroke="none"/><path d="M9 19v2m6-2v2"/>
-              </svg>
-              <span class="topbar-btn-label">设备</span>
-              <span class="device-control-dot" aria-hidden="true"></span>
-            </button>
-            <div id="device-control-popover" class="device-popover hidden" role="dialog" aria-label="外设控制"></div>
           </div>
         </header>
 
@@ -895,6 +886,10 @@
           </form>
         </footer>
       </main>
+    </div>
+
+    <div id="device-control-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="外设控制">
+      <div id="device-control-popover" class="modal-card device-modal-card"></div>
     </div>
 
     <div id="admin-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="设置">

@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const SIDEBAR_SECTION_ORDER = Object.freeze(['super-master', 'projects', 'favorites', 'rooms', 'game-room', 'machines']);
+  const SIDEBAR_SECTION_ORDER = Object.freeze(['super-master', 'projects', 'favorites', 'rooms', 'game-room', 'machines', 'devices']);
 
   function computeReorderedList(currentVisibleIds, savedOrder, draggedId, targetId, position) {
     if (!draggedId || !targetId || draggedId === targetId) return savedOrder.slice();

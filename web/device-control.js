@@ -4,18 +4,16 @@
   const POLL_INTERVAL_MS = 30000;
   const MAX_SESSIONS = 30;
   let devices = [], sessions = [], speechCapabilities = null;
-  let isOpen = false, isBusy = false, feedbackText = '', feedbackKind = '', feedbackTimer = null;
+  let isOpen = false, isBusy = false, sectionCollapsed = false, focusSetupOnOpen = false;
+  let feedbackText = '', feedbackKind = '', feedbackTimer = null;
+  let sidebarRenderFn = null;
 
   const getEls = () => ({
     appView: document.getElementById('app-view'),
-    btn: document.getElementById('device-control-btn'),
-    sidebarSlot: document.getElementById('sidebar-devices-slot'),
-    sidebarBtn: document.getElementById('sidebar-devices-btn'),
+    modal: document.getElementById('device-control-modal'),
     popover: document.getElementById('device-control-popover'),
   });
 
-  const getDevicesLabel = () => (window.SidebarI18n?.has?.('devices')
-    ? window.SidebarI18n.t('devices') : (document.documentElement.lang === 'en' ? 'Devices' : '外设'));
   const isCameraDevice = (device) => String(device?.kind || '').trim().toLowerCase() === 'camera';
 
   function createSvgEl(tag, attrs = {}) {
@@ -25,7 +23,7 @@
   }
 
   function createDeviceIcon() {
-    const svg = createSvgEl('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.9, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', class: 'sidebar-devices-icon' });
+    const svg = createSvgEl('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.9, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
     svg.append(
       createSvgEl('rect', { x: 4, y: 5, width: 16, height: 14, rx: 2 }),
       createSvgEl('circle', { cx: 9.5, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none' }),
@@ -43,43 +41,66 @@
     else { sidebar.classList.remove('open'); document.getElementById('sidebar-backdrop')?.classList.add('hidden'); }
   }
 
-  function ensureSidebarTrigger() {
-    const { sidebarSlot, sidebarBtn } = getEls();
-    if (!sidebarSlot) return null;
-    if (sidebarBtn) return sidebarBtn;
-    const btn = createEl('button', 'sidebar-devices-trigger');
-    btn.id = 'sidebar-devices-btn';
-    btn.type = 'button';
-    btn.setAttribute('aria-controls', 'device-control-popover');
-    btn.setAttribute('aria-expanded', 'false');
-    const dotEl = createEl('span', 'sidebar-devices-dot');
-    dotEl.setAttribute('aria-hidden', 'true');
-    const statusWrap = createEl('span', 'sidebar-devices-status');
-    statusWrap.append(dotEl, createEl('span', 'sidebar-devices-count', '0'));
-    btn.append(createDeviceIcon(), createEl('span', 'sidebar-devices-label'), statusWrap);
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (isOpen) { close(); return; }
-      closeMobileSidebarIfOpen();
-      open();
+  const isEnglish = () => document.documentElement.lang === 'en';
+  const tNav = (key, zhFallback, enFallback) => (window.SidebarI18n?.has?.(key)
+    ? window.SidebarI18n.t(key) : (isEnglish() ? enFallback : zhFallback));
+
+  function renderSection({ createSidebarSection, createSidebarAddButton, renderSessions } = {}) {
+    if (typeof createSidebarSection !== 'function') return null;
+    if (typeof renderSessions === 'function') sidebarRenderFn = renderSessions;
+    const { section, header } = createSidebarSection({
+      key: 'devices',
+      className: 'devices-section',
+      icon: createDeviceIcon(),
+      collapsed: sectionCollapsed,
+      count: devices.length,
+      setCollapsed: (value) => { sectionCollapsed = Boolean(value); },
     });
-    sidebarSlot.replaceChildren(btn);
-    return btn;
+    if (typeof createSidebarAddButton === 'function') {
+      header.appendChild(createSidebarAddButton(tNav('addDevice', '接入新外设', 'Add device'), (e) => {
+        e.stopPropagation();
+        closeMobileSidebarIfOpen();
+        open({ focusSetup: true });
+      }));
+    }
+    if (!sectionCollapsed) {
+      const list = createEl('div', 'sidebar-device-list');
+      if (devices.length === 0) {
+        list.appendChild(createEl('div', 'tree-empty', tNav('noDevices', '暂无在线外设', 'No online devices')));
+      } else {
+        const en = isEnglish();
+        for (const device of devices) {
+          const isCamera = isCameraDevice(device);
+          const online = Boolean(device?.online);
+          const hwCount = getHardwareCount(device);
+          const row = createEl('button', `sidebar-device-row${online ? ' is-online' : ''}`);
+          row.type = 'button';
+          row.dataset.deviceId = String(device.deviceId || '');
+          const dot = createEl('span', 'sidebar-device-dot');
+          dot.setAttribute('aria-hidden', 'true');
+          const name = createEl('span', 'sidebar-device-name', device.displayName || device.name || device.deviceId);
+          const metaLabel = !online
+            ? (en ? 'Offline' : '离线')
+            : (isCamera
+              ? (hwCount > 0 ? (en ? 'Camera' : '已连摄像头') : (en ? 'HD Camera' : '高清摄像头'))
+              : (hwCount > 0 ? (en ? `${hwCount} linked` : `已连 ${hwCount} 台`) : (en ? 'No hardware' : '未连硬件')));
+          const meta = createEl('span', 'sidebar-device-meta', metaLabel);
+          row.append(dot, name, meta);
+          row.addEventListener('click', (e) => {
+            e.stopPropagation();
+            closeMobileSidebarIfOpen();
+            open({ deviceId: device.deviceId });
+          });
+          list.appendChild(row);
+        }
+      }
+      section.appendChild(list);
+    }
+    return section;
   }
 
   function updateSidebarTrigger() {
-    const btn = ensureSidebarTrigger();
-    if (!btn) return;
-    const label = getDevicesLabel();
-    const onlineCount = devices.filter((d) => Boolean(d?.online)).length;
-    btn.classList.toggle('is-online', onlineCount > 0);
-    btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-    btn.setAttribute('aria-label', label);
-    btn.title = label;
-    const labelEl = btn.querySelector('.sidebar-devices-label');
-    if (labelEl) labelEl.textContent = label;
-    const countEl = btn.querySelector('.sidebar-devices-count');
-    if (countEl) countEl.textContent = String(onlineCount);
+    if (typeof sidebarRenderFn === 'function') sidebarRenderFn();
   }
 
   const isLoggedIn = () => Boolean(getEls().appView && !getEls().appView.classList.contains('hidden'));
@@ -151,13 +172,6 @@
   }
 
   function updateTriggerButton() {
-    const { btn } = getEls();
-    if (btn) {
-      const hasDevices = devices.length > 0;
-      btn.classList.toggle('hidden', !hasDevices);
-      btn.classList.toggle('is-online', devices.some((d) => Boolean(d?.online)));
-      btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-    }
     updateSidebarTrigger();
   }
 
@@ -394,7 +408,7 @@
 
   function buildOnboardingSection() {
     const box = createEl('details', 'device-setup-box');
-    if (devices.length === 0) box.open = true;
+    if (devices.length === 0 || focusSetupOnOpen) box.open = true;
     box.appendChild(createEl('summary', 'device-setup-summary', '接入新外设（Agent 自助刷机 / 安装 Prompt）'));
 
     const body = createEl('div', 'device-setup-body');
@@ -426,9 +440,9 @@
   }
 
   function renderPopover() {
-    const { popover } = getEls();
-    if (!popover) return;
-    popover.classList.toggle('hidden', !isOpen);
+    const { modal, popover } = getEls();
+    if (!modal || !popover) return;
+    modal.classList.toggle('hidden', !isOpen);
     if (!isOpen) return;
 
     const frag = document.createDocumentFragment();
@@ -498,9 +512,9 @@
     return devices;
   }
 
-  function open() {
+  function open(opts = {}) {
     isOpen = true;
-    updateTriggerButton();
+    focusSetupOnOpen = Boolean(opts?.focusSetup);
     renderPopover();
     refresh();
   }
@@ -508,34 +522,22 @@
   function close() {
     if (!isOpen) return;
     isOpen = false;
-    updateTriggerButton();
+    focusSetupOnOpen = false;
     renderPopover();
   }
 
   function init() {
-    const { btn } = getEls();
-    updateSidebarTrigger();
-    btn?.addEventListener('click', (e) => { e.stopPropagation(); if (isOpen) close(); else open(); });
-    document.addEventListener('click', (e) => {
-      if (!isOpen) return;
-      const { popover, btn: trigger, sidebarBtn } = getEls();
-      const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
-      if (path.includes(popover) || path.includes(trigger) || path.includes(sidebarBtn)
-        || popover?.contains(e.target) || trigger?.contains(e.target) || sidebarBtn?.contains(e.target)) return;
-      close();
+    const { modal } = getEls();
+    modal?.addEventListener('click', (e) => {
+      if (e.target === modal) close();
     });
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && isOpen) close(); });
-    if (typeof MutationObserver === 'function') {
-      new MutationObserver(() => { updateSidebarTrigger(); }).observe(document.documentElement, {
-        attributes: true, attributeFilter: ['lang'],
-      });
-    }
     if (isLoggedIn()) refresh();
     setInterval(() => { if (isLoggedIn() && !document.hidden) refresh(); }, POLL_INTERVAL_MS);
   }
 
   window.DeviceControlUi = {
-    refresh, open, close, getDevices: () => devices.slice(),
+    refresh, open, close, renderSection, getDevices: () => devices.slice(),
     buildStackChanSetupPrompt, buildCameraSetupPrompt,
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, { once: true });

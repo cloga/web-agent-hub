@@ -54,8 +54,8 @@ test('the Project Lead composer consumes a grant once and never into another ses
   }
 });
 
-test('sidebar section order restores Favorites and places Machines last', () => {
-  const expected = ['super-master', 'projects', 'favorites', 'rooms', 'game-room', 'machines'];
+test('sidebar section order restores Favorites and places Machines and Devices last', () => {
+  const expected = ['super-master', 'projects', 'favorites', 'rooms', 'game-room', 'machines', 'devices'];
   const context = vm.createContext({ window: {} });
   vm.runInContext(sidebarReorder, context);
   const ctrl = context.window.HubSidebarReorder.create({ els: {} });
@@ -71,7 +71,9 @@ test('sidebar section order restores Favorites and places Machines last', () => 
   const nodes = { smSec: expected[0], projectSection: expected[1],
     roomSec: expected[3], gameNavSec: expected[4], machinesSec: expected[5],
     isMachineViewActive: false, activeSession: null, hasActiveFavorite: false,
-    hubFavorites: { renderSection: () => expected[2] } };
+    hubFavorites: { renderSection: () => expected[2] },
+    window: { DeviceControlUi: { renderSection: () => expected[6] } },
+    createSidebarSection: () => ({}), createSidebarAddButton: () => ({}), renderSessions: () => {} };
   const mounted = [];
   vm.runInNewContext(mount[0], { ...nodes, orderSidebarSections: ctrl.orderSidebarSections,
     els: { sessionList: { appendChild: (node) => mounted.push(node) } } });
