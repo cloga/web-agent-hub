@@ -2226,10 +2226,33 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
               online: true,
               connectedHardware: [{ id: 'sc_01', mode: 'manual', listening: false, lastSeenAt: '2026-12-27T00:00:00.000Z' }],
               version: '0.1.0',
+              speechProvider: 'azure',
               activeSession: { sessionId: 'old-session', alias: '客厅助手' },
               werewolf: { active: true, round: 3 },
               lanUrl: 'http://192.168.1.50:8765',
             }],
+          }),
+        }));
+        await page.route('**/api/speech/capabilities', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            defaultProvider: 'auto',
+            providers: {
+              azure: { configured: true, region: 'eastasia', operations: ['tts', 'stt', 'token'] },
+              volcengine: { configured: true, operations: ['tts', 'stt'] },
+            },
+          }),
+        }));
+        await page.route('**/api/sessions', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            sessions: [
+              { sessionId: 's_chief_1', title: '总管 Chief' },
+              { sessionId: 'chat', title: '主会话' },
+            ],
           }),
         }));
         await page.route('**/api/devices/dell-7400/command', (route) => {
@@ -2255,6 +2278,17 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByText('v0.1.0', { exact: true }).waitFor();
         await popover.getByText('会话：客厅助手', { exact: true }).waitFor();
         await popover.getByText('狼人杀第 3 轮', { exact: true }).waitFor();
+        await popover.getByText('语音口令：「切到总管」「切换到会话…」「切换语音到火山 / Azure / 自动」', { exact: true }).waitFor();
+
+        const speechSelect = popover.locator('[data-device-speech-select]');
+        await speechSelect.waitFor({ state: 'visible' });
+        assert.equal(await speechSelect.inputValue(), 'azure');
+
+        const sessionSelect = popover.locator('[data-device-session-select]');
+        await sessionSelect.waitFor({ state: 'visible' });
+        const sessionValues = await sessionSelect.evaluate((el) => [...el.options].map((opt) => opt.value));
+        assert.ok(sessionValues.includes('old-session'));
+        assert.ok(sessionValues.includes('s_chief_1'));
 
         const stageLink = popover.getByRole('link', { name: '副屏', exact: true });
         assert.equal(await stageLink.getAttribute('href'), 'http://192.168.1.50:8765/stage');
@@ -2262,20 +2296,32 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
 
         const layoutOk = await popover.evaluate((el) => {
           const rect = el.getBoundingClientRect();
-          const buttonsOk = [...el.querySelectorAll('.device-action-btn')].every((btn) => {
-            const r = btn.getBoundingClientRect();
+          const controlsOk = [...el.querySelectorAll('.device-action-btn, .device-select')].every((ctrl) => {
+            const r = ctrl.getBoundingClientRect();
             return r.height >= 32 && r.left >= rect.left - 0.5 && r.right <= rect.right + 0.5;
           });
           return document.documentElement.scrollWidth <= window.innerWidth
             && rect.left >= 0 && rect.right <= window.innerWidth + 0.5
             && el.scrollWidth <= el.clientWidth + 1
-            && buttonsOk;
+            && controlsOk;
         });
         assert.equal(layoutOk, true, `Device Control popover must fit without overflow at ${width}px`);
 
+        await speechSelect.selectOption('volcengine');
+        await popover.getByText('已下发语音提供方切换指令', { exact: true }).waitFor();
+
+        await sessionSelect.selectOption('s_chief_1');
+        await popover.getByRole('button', { name: '绑定', exact: true }).click();
+        await popover.getByText('已发送绑定指令', { exact: true }).waitFor();
+
         await popover.getByRole('button', { name: '绑定当前会话', exact: true }).click();
         await popover.getByText('已发送绑定指令', { exact: true }).waitFor();
-        assert.deepEqual(postedCommands, [{ action: 'bind_session', payload: { sessionId: 'chat' } }]);
+
+        assert.deepEqual(postedCommands, [
+          { action: 'set_speech_provider', payload: { provider: 'volcengine' } },
+          { action: 'bind_session', payload: { sessionId: 's_chief_1' } },
+          { action: 'bind_session', payload: { sessionId: 'chat' } },
+        ]);
 
         await page.keyboard.press('Escape');
         await popover.waitFor({ state: 'hidden' });

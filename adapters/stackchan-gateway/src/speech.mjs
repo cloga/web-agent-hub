@@ -189,6 +189,30 @@ export function createAzureSpeechProvider({
   };
 }
 
+export const HUB_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
+
+export function parseSpeechVoiceCommand(transcript) {
+  const text = String(transcript || '').trim();
+  if (!text) return { matched: false };
+
+  if (
+    /(?:(?:切换|换成|改用|使用|用|switch)[^。！？\n]{0,16}(?:火山引擎|火山|豆包语音|豆包|volcengine)|(?:语音|音色|speech)[^。！？\n]{0,16}(?:火山引擎|火山|豆包语音|豆包|volcengine))/i.test(text)
+  ) {
+    return { matched: true, provider: 'volcengine', label: '火山豆包语音' };
+  }
+  if (
+    /(?:(?:切换|换成|改用|使用|用|switch)[^。！？\n]{0,16}(?:azure|微软)(?:\s*语音|\s*speech)?|(?:语音|音色|speech)[^。！？\n]{0,16}(?:azure|微软))/i.test(text)
+  ) {
+    return { matched: true, provider: 'azure', label: 'Azure Speech' };
+  }
+  if (
+    /(?:(?:切换|换成|改用|恢复|switch).*(?:语音|speech).*(?:自动|默认|auto)|(?:语音|speech).*(?:切换|换成|改用|恢复).*(?:自动|默认|auto))/i.test(text)
+  ) {
+    return { matched: true, provider: 'auto', label: '自动模式' };
+  }
+  return { matched: false };
+}
+
 export function createHubSpeechProvider({
   hubUrl = '',
   authHeader = '',
@@ -206,6 +230,21 @@ export function createHubSpeechProvider({
   const cleanCookie = String(cookie || '').trim();
   const cleanHostToken = String(hostToken || '').trim();
   const configured = Boolean(baseUrl && (cleanAuth || cleanCookie || cleanHostToken));
+  const initialProvider = String(speechProvider || 'auto').trim().toLowerCase();
+  let activeProvider = HUB_SPEECH_PROVIDERS.includes(initialProvider) ? initialProvider : 'auto';
+
+  function getProvider() {
+    return activeProvider;
+  }
+
+  function setProvider(next) {
+    const normalized = String(next || '').trim().toLowerCase();
+    if (!HUB_SPEECH_PROVIDERS.includes(normalized)) {
+      return { ok: false, error: `provider must be one of: ${HUB_SPEECH_PROVIDERS.join(', ')}.` };
+    }
+    activeProvider = normalized;
+    return { ok: true, provider: activeProvider };
+  }
 
   function buildHeaders(extra = {}) {
     const headers = { ...extra };
@@ -220,7 +259,7 @@ export function createHubSpeechProvider({
     {
       contentType = 'audio/wav; codecs=audio/pcm; samplerate=16000',
       language = sttLanguage,
-      provider = speechProvider,
+      provider = activeProvider,
     } = {},
   ) {
     if (!configured) {
@@ -272,7 +311,7 @@ export function createHubSpeechProvider({
       style = '',
       rate = '',
       outputFormat = ttsOutputFormat,
-      provider = speechProvider,
+      provider = activeProvider,
     } = {},
   ) {
     if (!configured) {
@@ -357,6 +396,8 @@ export function createHubSpeechProvider({
 
   return {
     configured,
+    getProvider,
+    setProvider,
     transcribe,
     synthesize,
     issueToken,

@@ -7,6 +7,7 @@ const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/li
 const {
   DEVICE_ONLINE_WINDOW_MS,
   MAX_PENDING_COMMANDS_PER_DEVICE,
+  ALLOWED_SPEECH_PROVIDERS,
   sanitizeDeviceId,
   sanitizeLanUrl,
   recordDeviceHeartbeat,
@@ -200,6 +201,7 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
     json: async () => ({
       displayName: 'Living Room Stack-chan',
       lanUrl: 'http://tok:sec@10.0.0.8:8080/?token=abc',
+      speechProvider: 'VolcEngine',
       connectedHardware: [{ deviceId: 'stackchan_1', mode: 'manual', listening: false }],
     }),
   });
@@ -208,6 +210,7 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   assert.equal(hbRes.jsonBody.ok, true);
   assert.equal(hbRes.jsonBody.device.deviceId, 'pi-host');
   assert.equal(hbRes.jsonBody.device.lanUrl, 'http://10.0.0.8:8080');
+  assert.equal(hbRes.jsonBody.device.speechProvider, 'volcengine');
   assert.equal(hbRes.jsonBody.device.connectedHardware.length, 1);
   assert.equal(hbRes.jsonBody.device.connectedHardware[0].id, 'stackchan_1');
   assert.deepEqual(hbRes.jsonBody.commands, []);
@@ -299,4 +302,33 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   const hbEmpty = await handlePostDeviceHeartbeat({ headers: hostHeaders, json: async () => ({}) });
   assert.equal(hbEmpty.status, 200);
   assert.deepEqual(hbEmpty.jsonBody.commands, []);
+
+  // set_speech_provider validates auto/azure/volcengine and rejects invalid values with 400
+  assert.deepEqual(ALLOWED_SPEECH_PROVIDERS, ['auto', 'azure', 'volcengine']);
+  for (const badProvider of ['', 'openai', 'elevenlabs', null, 123]) {
+    const badRes = await handlePostDeviceCommand({
+      headers: memberHeaders,
+      params: { deviceId: 'pi-host' },
+      json: async () => ({ action: 'set_speech_provider', payload: { provider: badProvider } }),
+    });
+    assert.equal(badRes.status, 400);
+    assert.match(badRes.jsonBody.error, /auto, azure, volcengine/);
+  }
+  for (const provider of ['auto', 'Azure', 'VOLCENGINE']) {
+    const okRes = await handlePostDeviceCommand({
+      headers: memberHeaders,
+      params: { deviceId: 'pi-host' },
+      json: async () => ({ action: 'set_speech_provider', payload: { provider } }),
+    });
+    assert.equal(okRes.status, 202);
+    assert.equal(okRes.jsonBody.command.action, 'set_speech_provider');
+    assert.equal(okRes.jsonBody.command.payload.provider, provider.toLowerCase());
+  }
+  const hbInvalidProvider = await handlePostDeviceHeartbeat({
+    headers: hostHeaders,
+    json: async () => ({ speechProvider: 'invalid_provider' }),
+  });
+  assert.equal(hbInvalidProvider.status, 200);
+  assert.equal(hbInvalidProvider.jsonBody.device.speechProvider, '');
+  assert.equal(hbInvalidProvider.jsonBody.commands.length, 3);
 });

@@ -9,8 +9,9 @@ const COMMAND_TTL_MS = 5 * 60 * 1000;
 const CAS_MAX_RETRIES = 4;
 const ALLOWED_DEVICE_COMMANDS = Object.freeze([
   'bind_session', 'bind_werewolf', 'unbind_werewolf', 'speak',
-  'capture_photo', 'stage_show', 'stage_control', 'trigger_update',
+  'capture_photo', 'stage_show', 'stage_control', 'trigger_update', 'set_speech_provider',
 ]);
+const ALLOWED_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
 
 const DEVICE_ID_RE = /^[a-zA-Z0-9_.:-]{1,80}$/;
 const SAFE_ID_RE = /^[a-zA-Z0-9_.:-]{1,120}$/;
@@ -107,6 +108,11 @@ function sanitizeUpdateStatus(raw) {
   return Object.keys(out).length ? out : null;
 }
 
+function sanitizeSpeechProvider(raw) {
+  const val = cleanText(raw, 40).toLowerCase();
+  return ALLOWED_SPEECH_PROVIDERS.includes(val) ? val : '';
+}
+
 const normalizeRegistry = (raw) => ({ devices: isPlainObject(raw?.devices) ? { ...raw.devices } : {} });
 
 function isCommandFresh(cmd, now) {
@@ -131,6 +137,7 @@ function projectDevice(record, now) {
     werewolf: record.werewolf || null,
     stage: record.stage || null,
     lanUrl: sanitizeLanUrl(record.lanUrl),
+    speechProvider: sanitizeSpeechProvider(record.speechProvider),
     updateStatus: record.updateStatus ?? null,
     lastSeenAt: record.lastSeenAt || '',
     online,
@@ -181,6 +188,13 @@ function sanitizeCommandPayload(action, rawPayload) {
   if (action === 'bind_session' && !out.sessionId) return { ok: false, error: 'bind_session requires sessionId.' };
   if (action === 'bind_werewolf' && !out.gameId) return { ok: false, error: 'bind_werewolf requires gameId.' };
   if (action === 'speak' && !out.text) return { ok: false, error: 'speak requires text.' };
+  if (action === 'set_speech_provider') {
+    const provider = typeof out.provider === 'string' ? out.provider.toLowerCase() : '';
+    if (!ALLOWED_SPEECH_PROVIDERS.includes(provider)) {
+      return { ok: false, error: 'provider must be one of: auto, azure, volcengine.' };
+    }
+    out.provider = provider;
+  }
   return { ok: true, payload: out };
 }
 
@@ -214,6 +228,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       werewolf: sanitizeWerewolf(body?.werewolf),
       stage: sanitizeStage(body?.stage),
       lanUrl: sanitizeLanUrl(body?.lanUrl),
+      speechProvider: sanitizeSpeechProvider(body?.speechProvider),
       updateStatus: sanitizeUpdateStatus(body?.updateStatus),
       lastSeenAt: new Date(now).toISOString(),
       pendingCommands: [],
@@ -275,6 +290,7 @@ async function enqueueDeviceCommand(store, { deviceId, action, payload = {}, req
 }
 
 module.exports = {
-  DEVICE_ONLINE_WINDOW_MS, MAX_DEVICES, MAX_PENDING_COMMANDS_PER_DEVICE, ALLOWED_DEVICE_COMMANDS,
+  DEVICE_ONLINE_WINDOW_MS, MAX_DEVICES, MAX_PENDING_COMMANDS_PER_DEVICE,
+  ALLOWED_DEVICE_COMMANDS, ALLOWED_SPEECH_PROVIDERS,
   sanitizeDeviceId, sanitizeLanUrl, recordDeviceHeartbeat, getDevice, listDevices, enqueueDeviceCommand,
 };
