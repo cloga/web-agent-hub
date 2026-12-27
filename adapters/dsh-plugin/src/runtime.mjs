@@ -882,11 +882,9 @@ export function createCordisRunner(ctx) {
       let askEndKind = '';
       let lastAskToolDisposers = [];
       const recordAskIdle = () => {
-        if (askLifecycle && askEndKind) {
-          askLifecycle.terminal(askEndKind === 'aborted' ? 'cancelled'
-            : ['blocked', 'error'].includes(askEndKind) ? 'failed' : 'completed');
-          askEndKind = '';
-        }
+        if (!askLifecycle || !askEndKind) return;
+        askLifecycle.terminal(askEndKind === 'aborted' ? 'cancelled' : ['blocked', 'error'].includes(askEndKind) ? 'failed' : 'completed');
+        askEndKind = '';
       };
       const releaseAskTools = () => {
         for (const dispose of lastAskToolDisposers.reverse()) if (typeof dispose === 'function') dispose();
@@ -942,13 +940,8 @@ export function createCordisRunner(ctx) {
         const sessionOpenMs = Math.max(0, Date.now() - openStartedAt);
         try {
           const { result: res, effectiveReasoningEffort, effortFallback } = await runDshTurnWithEffortFallback({
-            agent,
-            initialEffort: appliedSettings.effectiveReasoningEffort,
-            initialFallback: appliedSettings.effortFallback,
-            fallbackSelection: appliedSettings.fallbackSelection,
-            signal,
-            logger: ctx.logger,
-            runOnce: () => runAgentTurn(agent),
+            agent, initialEffort: appliedSettings.effectiveReasoningEffort, initialFallback: appliedSettings.effortFallback,
+            fallbackSelection: appliedSettings.fallbackSelection, signal, logger: ctx.logger, runOnce: () => runAgentTurn(agent),
           });
           recordAskIdle();
           const perm = appliedSettings.permissionResult;
