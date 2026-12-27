@@ -133,7 +133,7 @@ export function createStackChanGateway(options = {}) {
     device.audioChunks = [];
     device.audioBytes = 0;
     device.listening = true;
-    device.conn.sendJson(buildEmotionMessage('listening'));
+    hardwareCtrl.setFeedbackState(device, 'listening');
     if (captureCameraOnListen && supportsStackChanFrames(device)) {
       device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
     }
@@ -218,7 +218,7 @@ export function createStackChanGateway(options = {}) {
 
   function speakToDevice(device, text, opts = {}) {
     return deliverSpeechToDevice(device, text, {
-      ...opts, volume: getVolume(), speechProvider, audioCodec, downlinkPacing, downlinkPrebufferFrames, lastDiagnostics, logger,
+      ...opts, volume: getVolume(), speechProvider, audioCodec, downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, logger,
     });
   }
 
@@ -389,7 +389,7 @@ export function createStackChanGateway(options = {}) {
     return result;
   }
 
-  async function abortDeviceTurn(device) {
+  async function abortDeviceTurn(device, { setIdle = true } = {}) {
     stopDeviceVad(device);
     device.listening = false;
     if (device.activeTurnAbort) {
@@ -405,8 +405,8 @@ export function createStackChanGateway(options = {}) {
     }
     if (device.conn.readyState === 'open') {
       device.conn.sendJson(buildTtsState('stop'));
-      device.conn.sendJson(buildEmotionMessage('neutral'));
-    }
+      if (setIdle && !device.listening && !device.activeTurnAbort) hardwareCtrl.setFeedbackState(device, 'idle');
+    } else if (!device.activeTurnAbort) hardwareCtrl.stopPulse(device);
   }
 
   async function handleListenStop(device, msg) {
@@ -444,6 +444,7 @@ export function createStackChanGateway(options = {}) {
     const abortController = new AbortController();
     device.activeTurnAbort = abortController;
     device.activeTurnSessionId = '';
+    hardwareCtrl.setFeedbackState(device, 'thinking');
 
     try {
       let transcript = inlineText;
@@ -472,14 +473,14 @@ export function createStackChanGateway(options = {}) {
           resumeAutoListening(device);
           return;
         }
-        device.conn.sendJson(buildEmotionMessage('neutral'));
+        hardwareCtrl.setFeedbackState(device, 'idle');
         return;
       }
 
       const effectivePipelineMode = getDevicePipelineMode(device);
 
       if (effectivePipelineMode === 'stt_only') {
-        device.conn.sendJson(buildEmotionMessage('neutral'));
+        hardwareCtrl.setFeedbackState(device, 'idle');
         return;
       }
 
@@ -508,6 +509,7 @@ export function createStackChanGateway(options = {}) {
         await executeLayer1VoiceCommand(layer1Cmd, {
           device, signal: abortController.signal, stage, werewolf, unbindWerewolf, sessionRouter, hubClient,
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getVolume, setVolume, speakToDevice, buildEmotionMessage,
+          setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'),
         });
         return;
       }
@@ -518,7 +520,8 @@ export function createStackChanGateway(options = {}) {
         return;
       }
 
-      device.conn.sendJson(buildEmotionMessage('thinking'));
+      hardwareCtrl.setFeedbackState(device, 'thinking');
+      stage.updateSubtitle({ author: 'StackChan', text: '正在思考…', emotion: 'thinking', session: sessionRouter.getActiveSession() });
       const keyframes = visionBuffer.sampleFrames({ maxFrames: maxKeyframesPerTurn });
       const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
       const dispatched = await dispatchTurnWithPhaseFollow({
@@ -561,6 +564,7 @@ export function createStackChanGateway(options = {}) {
       }
     } finally {
       if (device.activeTurnAbort === abortController) {
+        hardwareCtrl.stopPulse(device);
         device.activeTurnAbort = null;
         device.activeTurnSessionId = '';
       }
@@ -612,14 +616,14 @@ export function createStackChanGateway(options = {}) {
         ...(bound.error ? { error: bound.error } : {}),
       });
     } else if (msg.type === 'listen' && msg.state === 'start') {
-      if (device.activeTurnAbort) void abortDeviceTurn(device);
+      if (device.activeTurnAbort) void abortDeviceTurn(device, { setIdle: false });
       stopDeviceVad(device);
       device.mode = msg.mode || device.mode;
       device.audioChunks = [];
       device.audioBytes = 0;
       device.listening = true;
       lastDiagnostics.peakVadRms = null;
-      device.conn.sendJson(buildEmotionMessage('listening'));
+      hardwareCtrl.setFeedbackState(device, 'listening');
       if (captureCameraOnListen && supportsStackChanFrames(device)) {
         device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
       }
@@ -762,6 +766,7 @@ export function createStackChanGateway(options = {}) {
     conn.on('binary', (buf) => handleDeviceBinary(device, buf));
     conn.on('close', () => {
       stopDeviceVad(device);
+      hardwareCtrl.stopPulse(device);
       device.listening = false;
       device.pipelineModeOverride = null;
       device.activeTurnAbort?.abort(new Error('Device disconnected'));
@@ -776,6 +781,7 @@ export function createStackChanGateway(options = {}) {
 
   const stop = () => new Promise((resolve) => {
     for (const dev of devices.values()) stopDeviceVad(dev);
+    hardwareCtrl.stopAllPulses();
     unbindWerewolf();
     stage.close();
     wss.close();
