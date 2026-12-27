@@ -1,0 +1,56 @@
+name: Publish StackChan Gateway Image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'adapters/stackchan-gateway/**'
+      - '.github/workflows/publish-stackchan-gateway.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: publish-stackchan-gateway-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: meta
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          GIT_REF: ${{ github.ref }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          OWNER="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/${OWNER}/stackchan-gateway:sha-${GIT_SHA}"
+            if [ "$GIT_REF" = "refs/heads/main" ]; then
+              echo "ghcr.io/${OWNER}/stackchan-gateway:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push StackChan Gateway image
+        uses: docker/build-push-action@v6
+        with:
+          context: adapters/stackchan-gateway
+          file: adapters/stackchan-gateway/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
