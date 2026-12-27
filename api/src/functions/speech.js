@@ -3,6 +3,7 @@
 const { app } = require('@azure/functions');
 const { authenticateHostRequestAsync, authenticateMemberRequest } = require('../lib/auth');
 const { getStore } = require('../lib/store');
+const { resolveSpeechEnvWithVault } = require('../lib/capabilityVault');
 const {
   MAX_STT_AUDIO_BYTES,
   getSpeechCapabilities,
@@ -65,23 +66,27 @@ async function parseJsonObjectBody(request, { optional = false } = {}) {
 }
 
 async function handleGetSpeechCapabilities(request, { store = null, env = process.env } = {}) {
-  if (!(await authenticateSpeechCaller(request, { store, env }))) {
+  const activeStore = store || getStore(env);
+  if (!(await authenticateSpeechCaller(request, { store: activeStore, env }))) {
     return respond(401, { ok: false, error: 'Unauthorized' });
   }
-  return respond(200, getSpeechCapabilities(env));
+  const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
+  return respond(200, getSpeechCapabilities(effectiveEnv));
 }
 
 async function handlePostSpeechTts(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs } = {}) {
-  if (!(await authenticateSpeechCaller(request, { store, env }))) {
+  const activeStore = store || getStore(env);
+  if (!(await authenticateSpeechCaller(request, { store: activeStore, env }))) {
     return respond(401, { ok: false, error: 'Unauthorized' });
   }
   const parsed = await parseJsonObjectBody(request);
   if (parsed.error) return parsed.error;
 
+  const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
   const { text, provider, voice, lang, style, rate, outputFormat } = parsed.body;
   const result = await synthesizeSpeech(
     { text, provider, voice, lang, style, rate, outputFormat },
-    { env, fetchImpl, timeoutMs },
+    { env: effectiveEnv, fetchImpl, timeoutMs },
   );
   if (!result.ok) return respondBrokerError(result, 'Speech synthesis failed.');
   return {
@@ -96,7 +101,8 @@ async function handlePostSpeechTts(request, { store = null, env = process.env, f
 }
 
 async function handlePostSpeechStt(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs } = {}) {
-  if (!(await authenticateSpeechCaller(request, { store, env }))) {
+  const activeStore = store || getStore(env);
+  if (!(await authenticateSpeechCaller(request, { store: activeStore, env }))) {
     return respond(401, { ok: false, error: 'Unauthorized' });
   }
   const parsed = await parseJsonObjectBody(request);
@@ -122,22 +128,25 @@ async function handlePostSpeechStt(request, { store = null, env = process.env, f
     return respond(413, { ok: false, code: 'AUDIO_TOO_LARGE', error: `Audio payload exceeds maximum size of ${MAX_STT_AUDIO_BYTES} bytes.` });
   }
 
+  const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
   const result = await transcribeSpeech(
     { audioBuffer, contentType: body.contentType, provider: body.provider, language: body.language },
-    { env, fetchImpl, timeoutMs },
+    { env: effectiveEnv, fetchImpl, timeoutMs },
   );
   if (!result.ok) return respondBrokerError(result, 'Speech transcription failed.');
   return respond(200, { ok: true, provider: result.provider, text: result.text, confidence: result.confidence });
 }
 
 async function handlePostSpeechToken(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs } = {}) {
-  if (!(await authenticateSpeechCaller(request, { store, env }))) {
+  const activeStore = store || getStore(env);
+  if (!(await authenticateSpeechCaller(request, { store: activeStore, env }))) {
     return respond(401, { ok: false, error: 'Unauthorized' });
   }
   const parsed = await parseJsonObjectBody(request, { optional: true });
   if (parsed.error) return parsed.error;
 
-  const result = await issueSpeechToken({ provider: parsed.body.provider || 'azure' }, { env, fetchImpl, timeoutMs });
+  const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
+  const result = await issueSpeechToken({ provider: parsed.body.provider || 'azure' }, { env: effectiveEnv, fetchImpl, timeoutMs });
   if (!result.ok) return respondBrokerError(result, 'Speech token issuance failed.');
   return respond(200, {
     ok: true,

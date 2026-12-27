@@ -39,6 +39,7 @@
     <link rel="stylesheet" href="/model-picker.css" />
     <link rel="stylesheet" href="/phase-pagination.css" />
     <link rel="stylesheet" href="/device-control.css" />
+    <link rel="stylesheet" href="/capability-vault.css" />
   </head>
   <body>
     <div id="boot-view" class="boot-view" role="status" aria-live="polite">
@@ -1061,6 +1062,7 @@
             <button id="auth-subtab-copilot" type="button" class="auth-subtab-btn active" role="tab" aria-selected="true" data-auth-subtab="copilot">Copilot</button>
             <button id="auth-subtab-github" type="button" class="auth-subtab-btn" role="tab" aria-selected="false" data-auth-subtab="github">GitHub</button>
             <button id="auth-subtab-azure" type="button" class="auth-subtab-btn" role="tab" aria-selected="false" data-auth-subtab="azure">Azure CLI</button>
+            <a href="#capability-vault-panel" class="auth-subtab-btn capability-vault-nav-link hidden">云能力密钥</a>
           </div>
           <div id="auth-pane-copilot">
             <section id="copilot-auth-panel" class="modal-section auth-settings" tabindex="-1" aria-label="Copilot 账号管理"></section>
@@ -1071,6 +1073,7 @@
           <div id="auth-pane-azure" class="hidden">
             <section id="azure-auth-panel" class="modal-section auth-settings hidden" tabindex="-1" aria-label="Azure CLI 权限治理"></section>
           </div>
+          <section id="capability-vault-panel" class="modal-section auth-settings hidden" tabindex="-1" aria-label="云能力密钥保险箱"></section>
         </div>
 
         <div id="tab-panel-passkeys" class="tab-panel hidden">
@@ -1672,6 +1675,7 @@
     <script src="/peer-controls-ui.js" defer></script>
     <script src="/phase-pagination.js" defer></script>
     <script src="/device-control.js" defer></script>
+    <script src="/capability-vault.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>
