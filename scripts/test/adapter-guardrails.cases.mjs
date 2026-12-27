@@ -71,7 +71,23 @@ test('Rule A: auto-discovers adapter packages (excluding shared) and enforces te
   }, null, 2));
   assert.throws(() => verifyAdapterTestCoverage(root), /adapters\/beta-cam: missing coverage in root package\.json "test" script/);
 
-  // Wire into root "test" + direct references in verify-fast.mjs and ci.yml -> Green.
+  // Non-test scripts (build:beta), prefix collisions (alpha vs alpha-bot), and commented references must fail Red.
+  write(root, 'adapters/alpha/package.json', '{"name":"alpha","version":"1.0.0"}');
+  write(root, 'adapters/alpha/test/alpha.test.mjs', 'export {};\n');
+  write(root, 'package.json', JSON.stringify({
+    scripts: {
+      'test:alpha': 'node --test adapters/alpha-bot/test/*.test.mjs',
+      'build:beta': 'node adapters/beta-cam/scripts/build.mjs',
+      'test:beta': 'node --test adapters/beta-cam/test/*.test.mjs',
+      test: 'npm run test:alpha && npm run build:beta',
+    },
+  }, null, 2));
+  write(root, 'scripts/verify-fast.mjs', "if (name.startsWith('adapters/')) selected.add('adapters');\n// npm run test:beta\n");
+  write(root, '.github/workflows/ci.yml', 'run: node scripts/verify-ci-local.mjs --fast-stages=adapters,guardrails\n# run: npm run test:beta\n');
+  assert.throws(() => verifyAdapterTestCoverage(root), /adapters\/alpha: missing coverage in root package\.json[\s\S]*adapters\/beta-cam: missing coverage in root package\.json/);
+
+  // Remove prefix fixture and wire beta-cam cleanly into root "test", verify-fast.mjs, and ci.yml -> Green.
+  fs.rmSync(path.join(root, 'adapters', 'alpha'), { recursive: true, force: true });
   write(root, 'package.json', JSON.stringify({
     scripts: {
       'test:alpha': 'node --test adapters/alpha-bot/test/*.test.mjs',
@@ -79,7 +95,7 @@ test('Rule A: auto-discovers adapter packages (excluding shared) and enforces te
       test: 'npm run test:alpha && npm run test:beta',
     },
   }, null, 2));
-  write(root, 'scripts/verify-fast.mjs', "if (name.startsWith('adapters/')) selected.add('adapters');\n// runs test:beta via npm run test:beta\n");
+  write(root, 'scripts/verify-fast.mjs', "if (name.startsWith('adapters/')) selected.add('adapters');\nconst extra = ['test:beta'];\n");
   write(root, '.github/workflows/ci.yml', 'run: node scripts/verify-ci-local.mjs --fast-stages=adapters,guardrails\nrun: npm run test:beta\n');
   assert.deepEqual(verifyAdapterTestCoverage(root), { adapters: ['alpha-bot', 'beta-cam'], pending: [] });
 });
@@ -147,6 +163,48 @@ jobs:
     gated: ['publish-svc.yml'],
     pending: [],
   });
+
+  // Unordered YAML step (with: push: true before uses: docker/build-push-action) without gate -> Red.
+  write(root, '.github/workflows/publish-svc.yml', `
+jobs:
+  publish:
+    steps:
+      - uses: actions/checkout@v4
+      - name: Push first
+        with:
+          push: true
+        uses: docker/build-push-action@v6
+`);
+  assert.throws(() => verifyPublishWorkflowGates(root), /publish-svc\.yml/);
+
+  // Separate parallel test job without needs: on publish job -> Red.
+  write(root, '.github/workflows/publish-svc.yml', `
+jobs:
+  test:
+    steps:
+      - run: npm run test:svc
+  publish:
+    steps:
+      - uses: docker/build-push-action@v6
+        with:
+          push: true
+`);
+  assert.throws(() => verifyPublishWorkflowGates(root), /publish-svc\.yml/);
+
+  // Separate test job wired via needs: on publish job -> Green.
+  write(root, '.github/workflows/publish-svc.yml', `
+jobs:
+  test:
+    steps:
+      - run: npm run test:svc
+  publish:
+    needs: test
+    steps:
+      - uses: docker/build-push-action@v6
+        with:
+          push: true
+`);
+  assert.deepEqual(verifyPublishWorkflowGates(root).gated, ['publish-svc.yml']);
 
   // Pre-push container /health smoke check -> Green.
   write(root, '.github/workflows/publish-svc.yml', `
@@ -224,13 +282,25 @@ export const GW_BUNDLE_FILES = Object.freeze([
     /declared release file does not exist: src\/ghost\.mjs/,
   );
 
-  // Exact parity -> Green.
+  // Semicolon-less array missing src/helper.mjs -> Red.
+  write(root, 'adapters/gw/scripts/build-release.mjs', `
+export const GW_BUNDLE_FILES = Object.freeze([
+  'package.json',
+  'src/index.mjs',
+])
+`);
+  assert.throws(
+    () => verifyAdapterReleaseIncludes(root),
+    /adapters\/gw\/scripts\/build-release\.mjs: runtime \.mjs module\(s\) missing from release bundle list: src\/helper\.mjs/,
+  );
+
+  // Exact parity without trailing semicolon -> Green.
   write(root, 'adapters/gw/scripts/build-release.mjs', `
 export const GW_BUNDLE_FILES = Object.freeze([
   'package.json',
   'src/index.mjs',
   'src/helper.mjs',
-]);
+])
 `);
   assert.deepEqual(verifyAdapterReleaseIncludes(root), {
     checkedAdapters: [{ adapter: 'gw', script: 'adapters/gw/scripts/build-release.mjs', fileCount: 3 }],

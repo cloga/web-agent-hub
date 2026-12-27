@@ -5,7 +5,16 @@ const TEST_FILE_RE = /(?:\.test|\.spec)\.(?:m?js|cjs|ts)$/i;
 const SOURCE_FILE_RE = /\.(?:m?js|cjs|js|ts)$/i;
 const SKIP_DIRS = new Set(['node_modules', 'dist', '.release-build', 'vendor']);
 const FORBIDDEN_HOST_TOKEN_RE = /\bx-host-token\b/i;
-const STATIC_RELEASE_LIST_RE = /\bconst\s+([A-Z0-9_]*(?:INCLUDE_FILES|BUNDLE_FILES|RELEASE_FILES))\s*=\s*(?:Object\.freeze\s*\(\s*)?\[([\s\S]*?)\]\s*\)?\s*;/g;
+const STATIC_RELEASE_LIST_RE = /\bconst\s+([A-Z0-9_]*(?:INCLUDE_FILES|BUNDLE_FILES|RELEASE_FILES))\s*=\s*(?:Object\.freeze\s*\(\s*)?\[([\s\S]*?)\]\s*\)?\s*;?/g;
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function containsAdapterPath(text, adapterRelDir) {
+  const re = new RegExp(`(?:^|[\\s'"=\`(])${escapeRegex(adapterRelDir)}(?:/|[\\s'"\`)]|$)`);
+  return re.test(text);
+}
 
 function readIfExists(filePath) {
   return fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
@@ -51,7 +60,8 @@ function findMatchingRootTestScripts(scripts, adapterRelDir) {
   const matches = [];
   for (const [key, cmd] of Object.entries(scripts || {})) {
     if (typeof cmd !== 'string') continue;
-    if (cmd.includes(adapterRelDir)) {
+    if (key !== 'test' && !key.startsWith('test:')) continue;
+    if (containsAdapterPath(cmd, adapterRelDir)) {
       matches.push(key);
     }
   }
@@ -62,7 +72,7 @@ function isAdapterWiredInRootTest(scripts, adapterRelDir) {
   const testCmd = typeof scripts?.test === 'string' ? scripts.test : '';
   if (!testCmd) return { wired: false, scriptNames: [] };
   const matchingScripts = findMatchingRootTestScripts(scripts, adapterRelDir);
-  if (testCmd.includes(adapterRelDir)) {
+  if (containsAdapterPath(testCmd, adapterRelDir)) {
     return { wired: true, scriptNames: matchingScripts };
   }
   const calledScripts = [...testCmd.matchAll(/\bnpm\s+run\s+([a-zA-Z0-9:_-]+)/g)].map((m) => m[1]);
@@ -71,12 +81,17 @@ function isAdapterWiredInRootTest(scripts, adapterRelDir) {
   return { wired, scriptNames: matchingScripts };
 }
 
-function referencesAdapter(text, adapterRelDir, scriptNames) {
+function referencesAdapter(text, adapterRelDir, scriptNames, stripKind = 'js') {
   if (!text) return false;
-  if (text.includes(`${adapterRelDir}/test`) || text.includes(adapterRelDir)) return true;
+  const clean = stripKind === 'yaml' ? stripYamlComments(text) : stripJsCommentsPreserveLines(text);
+  if (containsAdapterPath(clean, `${adapterRelDir}/test`) || containsAdapterPath(clean, adapterRelDir)) {
+    return true;
+  }
   for (const name of scriptNames) {
     if (name === 'test') continue;
-    if (text.includes(`npm run ${name}`) || text.includes(`'${name}'`) || text.includes(`"${name}"`)) {
+    const escaped = escapeRegex(name);
+    const re = new RegExp(`(?:\\bnpm\\s+run\\s+${escaped}(?![a-zA-Z0-9:_-])|['"]${escaped}['"])`);
+    if (re.test(clean)) {
       return true;
     }
   }
@@ -88,12 +103,14 @@ function isAdapterCoveredInFastAndCi(repoRoot, adapterRelDir, scriptNames) {
   const verifyCiLocal = readIfExists(path.join(repoRoot, 'scripts', 'verify-ci-local.mjs'));
   const ciWorkflow = readIfExists(path.join(repoRoot, '.github', 'workflows', 'ci.yml'));
 
-  const fastRoutesAdaptersStage = /['"]adapters\/['"]/.test(verifyFast) && /selected\.add\(\s*['"]adapters['"]\s*\)/.test(verifyFast);
-  const ciRunsAdaptersStage = /--fast-stages=[^\r\n]*\badapters\b/.test(ciWorkflow);
-  const ciLocalCoversAdapter = referencesAdapter(verifyCiLocal, adapterRelDir, scriptNames);
+  const cleanFast = stripJsCommentsPreserveLines(verifyFast);
+  const cleanCi = stripYamlComments(ciWorkflow);
+  const fastRoutesAdaptersStage = /['"]adapters\/['"]/.test(cleanFast) && /selected\.add\(\s*['"]adapters['"]\s*\)/.test(cleanFast);
+  const ciRunsAdaptersStage = /--fast-stages=[^\r\n]*\badapters\b/.test(cleanCi);
+  const ciLocalCoversAdapter = referencesAdapter(verifyCiLocal, adapterRelDir, scriptNames, 'js');
 
-  const fastDirect = referencesAdapter(verifyFast, adapterRelDir, scriptNames);
-  const ciDirect = referencesAdapter(ciWorkflow, adapterRelDir, scriptNames);
+  const fastDirect = referencesAdapter(verifyFast, adapterRelDir, scriptNames, 'js');
+  const ciDirect = referencesAdapter(ciWorkflow, adapterRelDir, scriptNames, 'yaml');
 
   const coveredByFast = fastDirect || (fastRoutesAdaptersStage && ciLocalCoversAdapter);
   const coveredByCi = ciDirect || (ciRunsAdaptersStage && ciLocalCoversAdapter);
@@ -170,44 +187,123 @@ function stripYamlComments(yaml) {
     .join('\n');
 }
 
-function findDockerPushStepIndices(cleanYaml) {
-  const lines = cleanYaml.split('\n');
-  const pushIndices = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    const usesMatch = /^(\s*)-\s+(?:name:.*\n\s*)?uses:\s*docker\/build-push-action\b/.exec(lines[i])
-      || /^(\s+)uses:\s*docker\/build-push-action\b/.exec(lines[i]);
-    if (!usesMatch) continue;
-    // Scan forward within this step until the next step ("- ") or dedent to job/section level.
-    const stepIndent = lines[i].search(/\S/);
-    let hasPushTrue = false;
-    for (let j = i + 1; j < lines.length; j += 1) {
-      const next = lines[j];
-      if (!next.trim()) continue;
-      const nextIndent = next.search(/\S/);
-      if (nextIndent < stepIndent) break;
-      if (nextIndent === stepIndent && /^\s*-\s/.test(next)) break;
-      if (/^\s*push:\s*(?:true|'true'|"true")\s*$/i.test(next)) {
-        hasPushTrue = true;
-        break;
-      }
-    }
-    if (hasPushTrue) pushIndices.push(i);
-  }
-  return pushIndices;
+function hasPrePushGate(yamlBlock) {
+  const hasTestStep = /\b(?:npm\s+(?:run\s+test(?::[a-zA-Z0-9_-]+)?|test)|pnpm\s+(?:--dir\s+\S+\s+)?test|node\s+--test|pytest)\b/.test(yamlBlock);
+  const hasHealthSmoke = /\/health\b/.test(yamlBlock)
+    && /\b(?:curl|wget|fetch|http:\/\/|https:\/\/|docker\s+run)\b/i.test(yamlBlock);
+  return hasTestStep || hasHealthSmoke;
 }
 
-function hasPrePushGate(beforePushYaml) {
-  const hasTestStep = /\b(?:npm\s+(?:run\s+test(?::[a-zA-Z0-9_-]+)?|test)|pnpm\s+(?:--dir\s+\S+\s+)?test|node\s+--test|pytest)\b/.test(beforePushYaml);
-  const hasHealthSmoke = /\/health\b/.test(beforePushYaml)
-    && /\b(?:curl|wget|fetch|http:\/\/|https:\/\/|docker\s+run)\b/i.test(beforePushYaml);
-  return hasTestStep || hasHealthSmoke;
+function parseWorkflowJobs(cleanYaml) {
+  const lines = cleanYaml.split('\n');
+  const jobsHeaderIdx = lines.findIndex((line) => /^jobs:\s*$/.test(line));
+  if (jobsHeaderIdx < 0) return new Map();
+
+  const jobs = new Map();
+  let jobIndent = -1;
+  let currentJob = null;
+
+  for (let i = jobsHeaderIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    const indent = line.search(/\S/);
+    if (indent === 0) break;
+    if (jobIndent < 0) jobIndent = indent;
+    if (indent === jobIndent) {
+      const m = /^\s*([a-zA-Z0-9_-]+):\s*$/.exec(line);
+      if (m) {
+        currentJob = { name: m[1], lines: [] };
+        jobs.set(m[1], currentJob);
+      } else {
+        currentJob = null;
+      }
+      continue;
+    }
+    if (currentJob) currentJob.lines.push(line);
+  }
+
+  for (const job of jobs.values()) {
+    const needs = [];
+    for (let i = 0; i < job.lines.length; i += 1) {
+      const line = job.lines[i];
+      const inlineSingle = /^\s+needs:\s*([a-zA-Z0-9_-]+)\s*$/.exec(line);
+      if (inlineSingle) {
+        needs.push(inlineSingle[1]);
+        continue;
+      }
+      const inlineList = /^\s+needs:\s*\[([^\]]*)\]\s*$/.exec(line);
+      if (inlineList) {
+        for (const item of inlineList[1].split(',')) {
+          const cleaned = item.trim().replace(/^['"]|['"]$/g, '');
+          if (cleaned) needs.push(cleaned);
+        }
+        continue;
+      }
+      if (/^\s+needs:\s*$/.test(line)) {
+        const baseIndent = line.search(/\S/);
+        for (let j = i + 1; j < job.lines.length; j += 1) {
+          const next = job.lines[j];
+          if (!next.trim()) continue;
+          if (next.search(/\S/) <= baseIndent) break;
+          const listItem = /^\s+-\s+['"]?([a-zA-Z0-9_-]+)['"]?\s*$/.exec(next);
+          if (listItem) needs.push(listItem[1]);
+        }
+      }
+    }
+
+    const steps = [];
+    const stepsIdx = job.lines.findIndex((line) => /^\s+steps:\s*$/.test(line));
+    if (stepsIdx >= 0) {
+      const stepsHeaderIndent = job.lines[stepsIdx].search(/\S/);
+      let stepIndent = -1;
+      let currentStep = null;
+      for (let i = stepsIdx + 1; i < job.lines.length; i += 1) {
+        const line = job.lines[i];
+        if (!line.trim()) continue;
+        const indent = line.search(/\S/);
+        if (indent <= stepsHeaderIndent) break;
+        if (stepIndent < 0 && /^\s*-\s/.test(line)) stepIndent = indent;
+        if (indent === stepIndent && /^\s*-\s/.test(line)) {
+          currentStep = [line];
+          steps.push(currentStep);
+        } else if (currentStep) {
+          currentStep.push(line);
+        }
+      }
+    }
+
+    job.needs = needs;
+    job.steps = steps.map((stepLines) => {
+      const text = stepLines.join('\n');
+      const hasDockerPush = /\buses:\s*docker\/build-push-action\b/.test(text)
+        && /^\s*push:\s*(?:true|'true'|"true")\s*$/im.test(text);
+      const hasGate = !hasDockerPush && hasPrePushGate(text);
+      return { text, hasDockerPush, hasGate };
+    });
+  }
+
+  return jobs;
+}
+
+function hasNeededGateJob(jobs, jobName, visited = new Set()) {
+  const job = jobs.get(jobName);
+  if (!job) return false;
+  for (const depName of job.needs) {
+    if (visited.has(depName)) continue;
+    visited.add(depName);
+    const dep = jobs.get(depName);
+    if (!dep) continue;
+    if (dep.steps.some((step) => step.hasGate)) return true;
+    if (hasNeededGateJob(jobs, depName, visited)) return true;
+  }
+  return false;
 }
 
 /**
  * Rule B — Container Publish Workflow Pre-Push Gate.
- * Auto-discovers `.github/workflows/publish-*.yml` files and enforces that any workflow
+ * Auto-discovers `.github/workflows/publish-*.yml` files and enforces that any job
  * using `docker/build-push-action` with `push: true` runs a test step or `/health`
- * container smoke check before pushing images.
+ * container smoke check before pushing images (earlier in the same job or via `needs:`).
  */
 export function verifyPublishWorkflowGates(repoRoot, { pendingWorkflows = [] } = {}) {
   const pendingSet = new Set(pendingWorkflows);
@@ -227,14 +323,23 @@ export function verifyPublishWorkflowGates(repoRoot, { pendingWorkflows = [] } =
     const rel = `.github/workflows/${name}`;
     const raw = fs.readFileSync(path.join(workflowsDir, name), 'utf8');
     const clean = stripYamlComments(raw);
-    const pushIndices = findDockerPushStepIndices(clean);
-    if (pushIndices.length === 0) continue;
+    const jobs = parseWorkflowJobs(clean);
+    const pushJobs = [...jobs.values()].filter((job) => job.steps.some((step) => step.hasDockerPush));
+    if (pushJobs.length === 0) continue;
 
     gated.push(name);
-    const lines = clean.split('\n');
-    const firstPushLine = pushIndices[0];
-    const beforePush = lines.slice(0, firstPushLine).join('\n');
-    if (!hasPrePushGate(beforePush)) {
+    let missingGate = false;
+    for (const job of pushJobs) {
+      const firstPushIdx = job.steps.findIndex((step) => step.hasDockerPush);
+      const hasSameJobGate = job.steps.slice(0, firstPushIdx).some((step) => step.hasGate);
+      const hasUpstreamGate = hasNeededGateJob(jobs, job.name);
+      if (!hasSameJobGate && !hasUpstreamGate) {
+        missingGate = true;
+        break;
+      }
+    }
+
+    if (missingGate) {
       if (pendingSet.has(name)) {
         pending.push(name);
       } else {
