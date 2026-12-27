@@ -542,7 +542,7 @@ export function createStackChanGateway(options = {}) {
       if (Number.isFinite(Number(ap?.channels))) device.audioChannels = Number(ap.channels);
       if (Number.isFinite(Number(ap?.frame_duration))) device.audioFrameDurationMs = Number(ap.frame_duration);
       if (ap || msg.transport === 'websocket') device.usesStackChanFrames = false;
-      device.conn.sendJson(buildHelloReply({ sessionId: sessionRouter.getActiveSession().sessionId || 'unbound', sampleRate: device.audioSampleRate || 16000, frameDuration: device.audioFrameDurationMs || 60 }));
+      device.conn.sendJson(buildHelloReply({ sessionId: sessionRouter.getActiveSession().sessionId || 'unbound', audioParams: { format: device.audioFormat || 'opus', sample_rate: device.audioSampleRate || 16000, channels: device.audioChannels || 1, frame_duration: device.audioFrameDurationMs || 60 } }));
     } else if (msg.type === 'session' && msg.action === 'bind') {
       const bound = sessionRouter.bindSession(msg.sessionId || msg.alias || '', { alias: msg.sessionId && msg.alias ? msg.alias : '', reason: 'device' });
       device.conn.sendJson({ type: 'session', ok: bound.ok, sessionId: bound.sessionId || '', alias: bound.alias || '', ...(bound.error ? { error: bound.error } : {}) });
