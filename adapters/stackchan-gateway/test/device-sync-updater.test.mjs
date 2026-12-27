@@ -585,3 +585,35 @@ test('audioCodec: Ogg Opus pack/extract round-trip, uplink/downlink transcoding,
     force: 1,
   });
 });
+
+test('flash-prebuilt helper and build-stackchan-firmware workflow contract', async () => {
+  const { buildEsptoolFlashArgs, runFlashCli } = await import('../scripts/flash-prebuilt.mjs');
+  const args = buildEsptoolFlashArgs({ binPath: '/tmp/stackchan-merged.bin', port: '/dev/ttyACM0', baud: 921600 });
+  assert.deepEqual(args, ['--chip', 'esp32s3', '--port', '/dev/ttyACM0', '--baud', '921600', 'write_flash', '0x0', '/tmp/stackchan-merged.bin']);
+  assert.throws(() => buildEsptoolFlashArgs({ binPath: '', port: 'COM4' }));
+  assert.throws(() => buildEsptoolFlashArgs({ binPath: 'a.bin', port: '' }));
+
+  const logs = [];
+  const rc = runFlashCli(['--bin', 'stackchan-merged.bin', '--port', 'COM4', '--dry-run'], {
+    logger: { log: (m) => logs.push(m), error: (m) => logs.push(m) },
+  });
+  assert.equal(rc, 0);
+  assert.match(logs[0], /esptool --chip esp32s3 --port COM4 --baud 460800 write_flash 0x0/);
+
+  const wfPath = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../../../.github/workflows/build-stackchan-firmware.yml');
+  const wfText = fs.readFileSync(wfPath, 'utf8');
+  assert.match(wfText, /workflow_dispatch:/);
+  assert.match(wfText, /espressif\/idf:release-v6\.1/);
+  assert.match(wfText, /idf\.py merge-bin -o build\/stackchan-merged\.bin/);
+  assert.match(wfText, /disable_idle_sway:/);
+  assert.equal(wfText.includes('secrets.'), false);
+
+  const { patchIdleMotionHeaderSource } = await import('../scripts/patch-firmware-idle-motion.mjs');
+  const sampleHeader = 'namespace stackchan { class IdleMotionModifier : public Modifier { public: void _update(Modifiable& stackchan) override { perform_idle_motion(stackchan); } }; }';
+  const p1 = patchIdleMotionHeaderSource(sampleHeader);
+  assert.equal(p1.changed, true);
+  assert.match(p1.source, /STACKCHAN_DISABLE_IDLE_SWAY_PATCHED/);
+  assert.match(p1.source, /return;/);
+  const p2 = patchIdleMotionHeaderSource(p1.source);
+  assert.equal(p2.changed, false);
+});
