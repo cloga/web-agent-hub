@@ -2372,7 +2372,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await devicesSec.waitFor({ state: 'visible' });
         const expectedLabel = await page.evaluate(() => (document.documentElement.lang === 'en' ? 'Devices' : '外设'));
         assert.equal(await devicesSec.locator('.sidebar-section-title').textContent(), expectedLabel);
-        await devicesSec.locator('.tree-empty').waitFor({ state: 'visible' });
+        await devicesSec.locator('.sidebar-device-type-group[data-device-type="stackchan"]').waitFor({ state: 'visible' });
+        await devicesSec.locator('.sidebar-device-type-group[data-device-type="camera"]').waitFor({ state: 'visible' });
 
         await devicesSec.locator('.sidebar-section-header .room-create-btn').click();
         const modal = page.locator('#device-control-modal');
@@ -2382,7 +2383,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         if (width <= 768) {
           assert.equal(await page.evaluate(() => document.querySelector('#sidebar')?.classList.contains('open')), false);
         }
-        await popover.getByText('暂无在线外设 — 支持接入 StackChan 机器人、USB/山狗/笔记本摄像头与联动副屏', { exact: true }).waitFor();
+        await popover.getByText('暂无在线外设 — 支持接入多台 StackChan 机器人、USB/山狗/笔记本摄像头与联动副屏', { exact: true }).waitFor();
         const gwInput = popover.locator('[data-device-gateway-url]');
         await gwInput.fill('https://robot.example.test');
         const generatedPrompt = await page.evaluate(() => window.DeviceControlUi.buildStackChanSetupPrompt('https://robot.example.test'));
@@ -2391,21 +2392,52 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.locator('[data-copy-stackchan-prompt]').waitFor({ state: 'visible' });
         await popover.locator('[data-copy-camera-prompt]').waitFor({ state: 'visible' });
 
-        deviceList = [{
-          deviceId: 'cam-usb-01',
-          kind: 'camera',
-          displayName: '书房 USB 摄像头',
-          online: true,
-          hardwareConnected: true,
-          version: '0.1.0',
-          activeSession: { sessionId: 'chat', alias: '主会话' },
-        }];
+        deviceList = [
+          {
+            deviceId: 'stackchan-study',
+            kind: 'stackchan',
+            displayName: '书房 StackChan',
+            online: true,
+            hardwareConnected: true,
+            version: '0.1.0',
+          },
+          {
+            deviceId: 'stackchan-living',
+            kind: 'stackchan',
+            displayName: '客厅 StackChan',
+            online: true,
+            hardwareConnected: true,
+            version: '0.1.0',
+          },
+          {
+            deviceId: 'cam-usb-01',
+            kind: 'camera',
+            displayName: '书房 USB 摄像头',
+            online: true,
+            hardwareConnected: true,
+            version: '0.1.0',
+            activeSession: { sessionId: 'chat', alias: '主会话' },
+          },
+        ];
         await page.evaluate(() => window.DeviceControlUi.refresh());
-        const camRow = devicesSec.locator('.sidebar-device-row[data-device-id="cam-usb-01"]');
+        const stackchanGroup = devicesSec.locator('.sidebar-device-type-group[data-device-type="stackchan"]');
+        assert.equal(await stackchanGroup.locator('.sidebar-device-row').count(), 2);
+        const camGroup = devicesSec.locator('.sidebar-device-type-group[data-device-type="camera"]');
+        const camRow = camGroup.locator('.sidebar-device-row[data-device-id="cam-usb-01"]');
         assert.equal(await camRow.evaluate((el) => el.classList.contains('is-online')), true);
+
+        await page.keyboard.press('Escape');
+        await modal.waitFor({ state: 'hidden' });
+        if (width <= 768) {
+          await page.locator('#menu-btn').click();
+          await page.waitForFunction(() => document.querySelector('#sidebar')?.classList.contains('open'));
+        }
+        await camGroup.locator('[data-device-type-trigger="camera"]').click();
+        await modal.waitFor({ state: 'visible' });
 
         await popover.getByText('书房 USB 摄像头', { exact: true }).waitFor();
         await popover.getByText('已连摄像头', { exact: true }).waitFor();
+        assert.equal(await popover.locator('.device-card').count(), 1);
         assert.equal(await popover.locator('[data-device-speech-select]').count(), 0);
         assert.equal(await popover.getByRole('button', { name: '测试播报', exact: true }).count(), 0);
         await popover.locator('[data-device-session-select]').waitFor({ state: 'visible' });
