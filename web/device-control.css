@@ -246,6 +246,7 @@
   flex-shrink: 0;
 }
 .sidebar-device-row.is-online .sidebar-device-dot { background: var(--online); }
+.sidebar-device-row.is-ready .sidebar-device-dot { background: transparent; border: 1.5px solid var(--online); box-sizing: border-box; }
 .sidebar-device-row.is-standby .sidebar-device-dot { background: var(--attention); }
 .sidebar-device-name {
   flex: 1 1 auto;
@@ -315,6 +316,7 @@
   white-space: nowrap;
 }
 .device-pill.is-online { color: var(--online); border-color: var(--online); }
+.device-pill.is-ready { color: var(--online); border-color: var(--border); }
 .device-pill.is-standby { color: var(--attention); border-color: var(--attention); }
 .device-pill.is-offline { color: var(--offline); }
 .device-pill.is-version { font-family: var(--font-mono); }

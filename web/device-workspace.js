@@ -422,6 +422,36 @@
     return row;
   }
 
+  const READY_HARDWARE_WINDOW_MS = 24 * 60 * 60 * 1000;
+  const normalizeKind = (d) => String(d?.kind || 'stackchan').trim().toLowerCase() || 'stackchan';
+  const isCameraDevice = (d) => normalizeKind(d) === 'camera';
+  function getHardwareCount(d) {
+    if (Array.isArray(d?.connectedHardware)) return d.connectedHardware.length;
+    if (typeof d?.hardwareCount === 'number' && d.hardwareCount >= 0) return d.hardwareCount;
+    if (typeof d?.stackChanCount === 'number' && d.stackChanCount >= 0) return d.stackChanCount;
+    return Array.isArray(d?.hardware) ? d.hardware.length : (d?.hardwareConnected ? 1 : 0);
+  }
+  function getDevicePresence(d) {
+    if (!d?.online) return 'offline';
+    if (getHardwareCount(d) > 0) return 'online';
+    const ms = Date.parse(d?.lastHardwareSeenAt || '');
+    return (!isCameraDevice(d) && Number.isFinite(ms) && (Date.now() - ms) <= READY_HARDWARE_WINDOW_MS) ? 'ready' : 'standby';
+  }
+  function getPresenceLabels(d, en = false) {
+    const isCamera = isCameraDevice(d);
+    const presence = getDevicePresence(d);
+    const hwCount = getHardwareCount(d);
+    const sidebar = presence === 'offline' ? (en ? 'Offline' : '离线')
+      : (presence === 'ready' ? (en ? 'Ready' : '待命')
+        : (presence === 'standby' ? (en ? 'Waiting' : '待连接')
+          : (isCamera ? (en ? 'Online' : '在线') : (hwCount > 1 ? (en ? `${hwCount} active` : `${hwCount} 台对话中`) : (en ? 'Active' : '对话中')))));
+    const badge = presence === 'online' ? (isCamera ? '在线' : '对话中') : (presence === 'ready' ? '待命' : (presence === 'standby' ? '待连接' : '离线'));
+    const hardware = isCamera
+      ? (hwCount > 0 ? '已连摄像头' : '未连摄像头')
+      : (hwCount > 0 ? `已连 ${hwCount} 台 StackChan` : (presence === 'ready' ? '待机省电（唤醒秒连）' : '未连硬件'));
+    return { presence, hwCount, sidebar, badge, hardware };
+  }
+
   window.DeviceWorkspaceUi = {
     renderLivePane,
     loadSessionFeed,
@@ -429,6 +459,9 @@
     buildOnboardingSection,
     buildVoiceCommandCheatSheet,
     buildVolumeRow,
+    getHardwareCount,
+    getDevicePresence,
+    getPresenceLabels,
     buildStackChanSetupPrompt,
     buildCameraSetupPrompt,
   };

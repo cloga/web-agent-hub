@@ -204,6 +204,7 @@ function projectDevice(record, now) {
     version: record.version || '',
     bundleSha: record.bundleSha || '',
     connectedHardware: Array.isArray(record.connectedHardware) ? record.connectedHardware : [],
+    lastHardwareSeenAt: sanitizeIso(record.lastHardwareSeenAt),
     activeSession: record.activeSession || null,
     computeBinding,
     toolPolicy: grantPolicy || record.computeBinding?.toolPolicy || '',
@@ -336,6 +337,12 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       return { ok: false, status: 409, error: 'Device registry capacity reached.' };
     }
     const commands = (Array.isArray(existing?.pendingCommands) ? existing.pendingCommands : []).filter((c) => isCommandFresh(c, now));
+    const connectedHardware = sanitizeConnectedHardware(body?.connectedHardware);
+    const bodyLastHw = sanitizeIso(body?.lastHardwareSeenAt);
+    const prevLastHw = sanitizeIso(existing?.lastHardwareSeenAt);
+    const lastHardwareSeenAt = connectedHardware.length > 0
+      ? new Date(now).toISOString()
+      : (bodyLastHw && (!prevLastHw || Date.parse(bodyLastHw) >= Date.parse(prevLastHw)) ? bodyLastHw : prevLastHw);
     const record = {
       deviceId,
       hostId: safeHostId || deviceId,
@@ -343,7 +350,8 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       kind: cleanText(body?.kind, 40) || existing?.kind || 'stackchan',
       version: cleanText(body?.version, 40),
       bundleSha: cleanText(body?.bundleSha, 64),
-      connectedHardware: sanitizeConnectedHardware(body?.connectedHardware),
+      connectedHardware,
+      lastHardwareSeenAt,
       activeSession: sanitizeActiveSession(body?.activeSession),
       computeBinding: sanitizeComputeBinding(body?.computeBinding),
       werewolf: sanitizeWerewolf(body?.werewolf),
