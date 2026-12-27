@@ -1,0 +1,108 @@
+name: Build StackChan Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "m5stack/StackChan branch, tag, or commit SHA"
+        required: false
+        default: "main"
+        type: string
+      ota_url:
+        description: "Optional public CONFIG_OTA_URL (never put secret tokens in public workflow inputs)"
+        required: false
+        default: ""
+        type: string
+      enable_ai_audio_trial:
+        description: "Enable CONFIG_STACKCHAN_AI_AUDIO_TRIAL + 128B PSRAM profile for smoother WS TTS"
+        required: false
+        default: true
+        type: boolean
+      artifact_name:
+        description: "Output artifact name"
+        required: false
+        default: "stackchan-firmware"
+        type: string
+
+concurrency:
+  group: stackchan-firmware-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-firmware:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Checkout upstream m5stack/StackChan
+        env:
+          UPSTREAM_REF: ${{ github.event.inputs.upstream_ref }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/m5stack/StackChan.git /tmp/stackchan
+          cd /tmp/stackchan
+          if [ -n "$UPSTREAM_REF" ] && [ "$UPSTREAM_REF" != "main" ]; then
+            git fetch --depth 1 origin "$UPSTREAM_REF"
+            git checkout FETCH_HEAD
+          fi
+          git rev-parse HEAD > /tmp/stackchan-upstream-sha.txt
+          echo "Upstream commit: $(cat /tmp/stackchan-upstream-sha.txt)"
+
+      - name: Fetch firmware dependencies
+        run: |
+          set -euo pipefail
+          cd /tmp/stackchan/firmware
+          python3 ./fetch_repos.py
+
+      - name: Write sdkconfig.defaults.local
+        env:
+          OTA_URL: ${{ github.event.inputs.ota_url }}
+          ENABLE_AI_AUDIO_TRIAL: ${{ github.event.inputs.enable_ai_audio_trial }}
+        run: |
+          set -euo pipefail
+          cd /tmp/stackchan/firmware
+          : > sdkconfig.defaults.local
+          if [ "$ENABLE_AI_AUDIO_TRIAL" = "true" ]; then
+            printf '%s\n' \
+              'CONFIG_STACKCHAN_AI_AUDIO_TRIAL=y' \
+              'CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=128' \
+              >> sdkconfig.defaults.local
+          fi
+          if [ -n "$OTA_URL" ]; then
+            python3 - <<'PY'
+          import os, re
+          url = os.environ.get("OTA_URL", "").strip()
+          if not re.match(r"^https?://[A-Za-z0-9._:/?&=%-]+$", url):
+              raise SystemExit("Invalid ota_url format; only http(s) URLs with safe characters are allowed.")
+          with open("sdkconfig.defaults.local", "a", encoding="utf-8") as f:
+              f.write(f'CONFIG_OTA_URL="{url}"\n')
+          PY
+          fi
+          cat sdkconfig.defaults.local
+
+      - name: Build & merge ESP32-S3 firmware binaries
+        run: |
+          set -euo pipefail
+          cd /tmp/stackchan/firmware
+          idf.py set-target esp32s3
+          idf.py build
+          idf.py merge-bin -o build/stackchan-merged.bin
+          mkdir -p "$GITHUB_WORKSPACE/dist-firmware"
+          cp build/stackchan-merged.bin "$GITHUB_WORKSPACE/dist-firmware/stackchan-merged.bin"
+          APP_BIN="$(find build -maxdepth 1 -name '*.bin' ! -name 'stackchan-merged.bin' | head -n 1)"
+          if [ -n "$APP_BIN" ]; then
+            cp "$APP_BIN" "$GITHUB_WORKSPACE/dist-firmware/stackchan-app.bin"
+          fi
+          if [ -f build/flash_args ]; then
+            cp build/flash_args "$GITHUB_WORKSPACE/dist-firmware/flash_args"
+          fi
+          cp /tmp/stackchan-upstream-sha.txt "$GITHUB_WORKSPACE/dist-firmware/upstream-sha.txt"
+          (cd "$GITHUB_WORKSPACE/dist-firmware" && sha256sum *.bin > SHA256SUMS.txt)
+          ls -lh "$GITHUB_WORKSPACE/dist-firmware"
+
+      - name: Upload prebuilt firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event.inputs.artifact_name || 'stackchan-firmware' }}
+          path: dist-firmware/
+          retention-days: 30
