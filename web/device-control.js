@@ -605,34 +605,49 @@
     }
   }
 
-  function buildOnboardingSection() {
+  function buildOnboardingSection(scopeKind = '') {
+    const scope = (scopeKind === 'stackchan' || scopeKind === 'camera') ? scopeKind : '';
+    const showStackChan = !scope || scope === 'stackchan';
+    const showCamera = !scope || scope === 'camera';
     const box = createEl('details', 'device-setup-box');
     if (devices.length === 0 || focusSetupOnOpen) box.open = true;
-    box.appendChild(createEl('summary', 'device-setup-summary', '接入新外设（Agent 自助刷机 / 安装 Prompt）'));
+    const summaryText = scope === 'camera'
+      ? '接入新摄像头（USB / 山狗 / 笔记本 / RTSP）'
+      : (scope === 'stackchan' ? '接入新 StackChan（USB-C Agent 自助刷机）' : '接入新外设（Agent 自助刷机 / 安装 Prompt）');
+    box.appendChild(createEl('summary', 'device-setup-summary', summaryText));
 
     const body = createEl('div', 'device-setup-body');
-    const urlInput = document.createElement('input');
-    urlInput.type = 'url';
-    urlInput.className = 'device-setup-input';
-    urlInput.dataset.deviceGatewayUrl = '1';
-    urlInput.placeholder = '云端网关地址（如 https://stackchan-gateway.xxx.azurecontainerapps.io）';
-    urlInput.value = loadSavedGatewayUrl();
-    urlInput.addEventListener('change', () => saveGatewayUrl(urlInput.value));
-    body.appendChild(urlInput);
+    let urlInput = null;
+    if (showStackChan) {
+      urlInput = document.createElement('input');
+      urlInput.type = 'url';
+      urlInput.className = 'device-setup-input';
+      urlInput.dataset.deviceGatewayUrl = '1';
+      urlInput.placeholder = '云端网关地址（如 https://stackchan-gateway.xxx.azurecontainerapps.io）';
+      urlInput.value = loadSavedGatewayUrl();
+      urlInput.addEventListener('change', () => saveGatewayUrl(urlInput.value));
+      body.appendChild(urlInput);
+    }
 
     const row = createEl('div', 'device-setup-actions');
-    const copyStackChanBtn = makeActionBtn('复制 StackChan 自助刷机 Prompt', true, () => {
-      saveGatewayUrl(urlInput.value);
-      copyPromptText(buildStackChanSetupPrompt(urlInput.value), '已复制 StackChan 自助刷机 Prompt，粘贴给连了 USB-C 的 Agent 即可');
-    });
-    copyStackChanBtn.className = 'device-setup-btn is-primary';
-    copyStackChanBtn.dataset.copyStackchanPrompt = '1';
-    const copyCameraBtn = makeActionBtn('复制摄像头接入 Prompt', false, () => {
-      copyPromptText(buildCameraSetupPrompt(), '已复制摄像头自助接入 Prompt');
-    });
-    copyCameraBtn.className = 'device-setup-btn';
-    copyCameraBtn.dataset.copyCameraPrompt = '1';
-    row.append(copyStackChanBtn, copyCameraBtn);
+    if (showStackChan) {
+      const copyStackChanBtn = makeActionBtn('复制 StackChan 自助刷机 Prompt', true, () => {
+        const val = urlInput ? urlInput.value : loadSavedGatewayUrl();
+        saveGatewayUrl(val);
+        copyPromptText(buildStackChanSetupPrompt(val), '已复制 StackChan 自助刷机 Prompt，粘贴给连了 USB-C 的 Agent 即可');
+      });
+      copyStackChanBtn.className = 'device-setup-btn is-primary';
+      copyStackChanBtn.dataset.copyStackchanPrompt = '1';
+      row.appendChild(copyStackChanBtn);
+    }
+    if (showCamera) {
+      const copyCameraBtn = makeActionBtn('复制摄像头接入 Prompt', !showStackChan, () => {
+        copyPromptText(buildCameraSetupPrompt(), '已复制摄像头自助接入 Prompt，粘贴给接了摄像头的电脑 Agent 即可');
+      });
+      copyCameraBtn.className = `device-setup-btn${showStackChan ? '' : ' is-primary'}`;
+      copyCameraBtn.dataset.copyCameraPrompt = '1';
+      row.appendChild(copyCameraBtn);
+    }
     body.appendChild(row);
     box.appendChild(body);
     return box;
@@ -691,7 +706,8 @@
     } else {
       for (const device of visibleDevices) list.appendChild(renderDeviceCard(device));
     }
-    list.appendChild(buildOnboardingSection());
+    const onboardingKind = activeFilterKind || (activeFilterDeviceId && visibleDevices[0] ? normalizeKind(visibleDevices[0]) : '');
+    list.appendChild(buildOnboardingSection(onboardingKind));
     frag.appendChild(list);
     popover.replaceChildren(frag);
   }

@@ -2482,6 +2482,9 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByText('已连摄像头', { exact: true }).waitFor();
         assert.equal(await popover.locator('.device-card').count(), 1);
         assert.equal(await popover.locator('[data-device-speech-select]').count(), 0);
+        assert.equal(await popover.locator('[data-device-gateway-url]').count(), 0);
+        assert.equal(await popover.locator('[data-copy-stackchan-prompt]').count(), 0);
+        assert.equal(await popover.locator('[data-copy-camera-prompt]').count(), 1);
         assert.equal(await popover.getByRole('button', { name: '测试播报', exact: true }).count(), 0);
         await popover.locator('[data-device-session-select]').waitFor({ state: 'visible' });
         await popover.getByRole('button', { name: '绑定当前会话', exact: true }).waitFor({ state: 'visible' });
