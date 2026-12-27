@@ -236,6 +236,97 @@ test('hubClient.subscribeTurnDeltas negotiates Web PubSub, joins session group, 
   });
 
   assert.deepEqual(received, [{ delta: '你好。', textEpoch: 0, textEnd: 3 }]);
+  assert.equal(sub.isConnected(), true);
   sub.close();
   assert.equal(closed, true);
+  assert.equal(sub.isConnected(), false);
+});
+
+test('waitForTurnReply wakes immediately on Web PubSub terminal event while keeping low-frequency safety poll', async () => {
+  const listeners = new Map();
+  class MockWebSocket {
+    constructor() {
+      this.readyState = 1;
+      queueMicrotask(() => {
+        for (const fn of listeners.get('open') || []) fn();
+      });
+    }
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }
+    send() {}
+    close() { this.readyState = 3; }
+  }
+
+  let messagePolls = 0;
+  let ready = false;
+  const client = createHubClient({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'host-tok',
+    WebSocketImpl: MockWebSocket,
+    fetchImpl: async (url) => {
+      if (url.endsWith('/api/pubsub/negotiate')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ mode: 'webpubsub', url: 'wss://wps.example.test/hub' }),
+        };
+      }
+      messagePolls += 1;
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          messages: ready ? [{ role: 'assistant', turnId: 't_wake', status: 'completed', content: '秒回结果。' }] : [],
+        }),
+      };
+    },
+  });
+
+  const hints = [];
+  const sub = await client.subscribeTurnDeltas('s_wake', 't_wake', {
+    onDelta: () => {},
+    onTerminalHint: (h) => hints.push(h),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(sub.isConnected(), true);
+
+  const startedAt = Date.now();
+  const waitPromise = client.waitForTurnReply('s_wake', 't_wake', {
+    wakeSource: sub,
+    connectedPollIntervalMs: 5000,
+    pollIntervalMs: 250,
+    timeoutMs: 6000,
+  });
+
+  // Wait 60ms — should only have done 1 initial poll (NOT 250ms polling)
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(messagePolls, 1);
+
+  // Emit message.created for this turn -> should wake immediately (<150ms total, far below 5000ms connectedPollIntervalMs)
+  ready = true;
+  for (const fn of listeners.get('message') || []) {
+    fn({
+      data: JSON.stringify({
+        type: 'message',
+        data: {
+          type: 'message.created',
+          sessionId: 's_wake',
+          turnId: 't_wake',
+          payload: { message: { role: 'assistant', turnId: 't_wake', content: '秒回结果。' } },
+        },
+      }),
+    });
+  }
+
+  const reply = await waitPromise;
+  const elapsed = Date.now() - startedAt;
+  assert.equal(reply.status, 'completed');
+  assert.equal(reply.content, '秒回结果。');
+  assert.equal(messagePolls, 2);
+  assert.equal(hints.length, 1);
+  assert.equal(hints[0].type, 'message.created');
+  assert.ok(elapsed < 1000, `expected event-driven wake < 1000ms, got ${elapsed}ms`);
+  sub.close();
 });

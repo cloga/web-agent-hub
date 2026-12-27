@@ -365,7 +365,7 @@ export async function runStreamingTurnReply({
     : null;
   let reply;
   try {
-    reply = await hubClient.waitForTurnReply(sessionId, turnId, { signal });
+    reply = await hubClient.waitForTurnReply(sessionId, turnId, { signal, wakeSource: deltaSub });
   } catch (err) {
     await streamingSpeaker.abort();
     throw err;

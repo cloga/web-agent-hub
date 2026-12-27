@@ -1,19 +1,28 @@
-function sleepWithSignal(ms, signal) {
+function sleepWithSignal(ms, signal, wakeSource = null) {
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve) => {
     if (signal?.aborted) {
       resolve();
       return;
     }
-    const onAbort = () => {
+    let settled = false;
+    let unsubscribeWake = null;
+    const done = () => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      if (typeof unsubscribeWake === 'function') {
+        unsubscribeWake();
+        unsubscribeWake = null;
+      }
       resolve();
     };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
+    if (typeof wakeSource?.onWake === 'function') {
+      unsubscribeWake = wakeSource.onWake(done);
+    }
   });
 }
 
@@ -206,7 +215,14 @@ export function createHubClient({
   async function waitForTurnReply(
     sessionId,
     turnId,
-    { onPoll, timeoutMs: waitTimeout = turnTimeoutMs, pollIntervalMs: interval = pollIntervalMs, signal } = {},
+    {
+      onPoll,
+      timeoutMs: waitTimeout = turnTimeoutMs,
+      pollIntervalMs: interval = pollIntervalMs,
+      connectedPollIntervalMs = 2500,
+      wakeSource = null,
+      signal,
+    } = {},
   ) {
     const deadline = Date.now() + Math.max(0, Number(waitTimeout) || 0);
 
@@ -215,6 +231,7 @@ export function createHubClient({
         return { status: 'aborted', content: '', message: null };
       }
 
+      const seqBefore = typeof wakeSource?.getWakeSeq === 'function' ? wakeSource.getWakeSeq() : 0;
       let snapshot;
       try {
         snapshot = await fetchMessagesSnapshot(sessionId, { limit: 20, signal });
@@ -239,13 +256,22 @@ export function createHubClient({
         return { status: 'timeout', content: '', message: null };
       }
 
-      await sleepWithSignal(Math.min(Math.max(10, Number(interval) || 250), remaining), signal);
+      const seqAfter = typeof wakeSource?.getWakeSeq === 'function' ? wakeSource.getWakeSeq() : 0;
+      if (seqAfter !== seqBefore) {
+        continue;
+      }
+
+      const isLivePush = Boolean(wakeSource?.isConnected?.());
+      const waitMs = isLivePush
+        ? Math.max(100, Number(connectedPollIntervalMs) || 2500)
+        : Math.max(10, Number(interval) || 250);
+      await sleepWithSignal(Math.min(waitMs, remaining), signal, wakeSource);
     }
   }
 
-  async function subscribeTurnDeltas(sessionId, turnId, { onDelta, signal } = {}) {
-    const noop = { close() {} };
-    if (!base || typeof WebSocketImpl !== 'function' || typeof onDelta !== 'function' || signal?.aborted) {
+  async function subscribeTurnDeltas(sessionId, turnId, { onDelta, onTerminalHint, signal } = {}) {
+    const noop = { close() {}, isConnected: () => false, getWakeSeq: () => 0, onWake: () => () => {} };
+    if (!base || typeof WebSocketImpl !== 'function' || (typeof onDelta !== 'function' && typeof onTerminalHint !== 'function') || signal?.aborted) {
       return noop;
     }
     let safeId;
@@ -276,9 +302,23 @@ export function createHubClient({
     }
 
     let closed = false;
+    let connected = false;
+    let wakeSeq = 0;
+    const wakeListeners = new Set();
+    const triggerWake = (reason) => {
+      wakeSeq += 1;
+      for (const fn of Array.from(wakeListeners)) {
+        try { fn(reason); } catch { /* ignore listener errors */ }
+      }
+    };
+
     const close = () => {
       if (closed) return;
+      const wasConnected = connected;
       closed = true;
+      connected = false;
+      if (wasConnected) triggerWake('disconnected');
+      wakeListeners.clear();
       try {
         if (ws.readyState === 0 || ws.readyState === 1) ws.close();
       } catch {
@@ -299,6 +339,7 @@ export function createHubClient({
       if (closed) return;
       try {
         ws.send(JSON.stringify({ type: 'joinGroup', group: `session:${safeId}`, ackId: 1 }));
+        connected = true;
       } catch {
         close();
       }
@@ -315,18 +356,52 @@ export function createHubClient({
       }
       if (!frame || frame.type !== 'message') return;
       const env = typeof frame.data === 'string' ? (() => { try { return JSON.parse(frame.data); } catch { return null; } })() : frame.data;
-      if (!env || env.type !== 'turn.delta') return;
-      if (turnId && env.turnId && env.turnId !== turnId) return;
+      if (!env || typeof env !== 'object') return;
       if (env.sessionId && env.sessionId !== safeId) return;
       const payload = env.payload && typeof env.payload === 'object' ? env.payload : {};
-      try {
-        onDelta({
-          delta: typeof payload.delta === 'string' ? payload.delta : '',
-          textEpoch: payload.textEpoch,
-          textEnd: payload.textEnd,
-        });
-      } catch {
-        // Keep subscription resilient if caller callback throws
+
+      if (env.type === 'turn.delta') {
+        if (turnId && env.turnId && env.turnId !== turnId) return;
+        if (typeof onDelta === 'function') {
+          try {
+            onDelta({
+              delta: typeof payload.delta === 'string' ? payload.delta : '',
+              textEpoch: payload.textEpoch,
+              textEnd: payload.textEnd,
+            });
+          } catch {
+            // Keep subscription resilient if caller callback throws
+          }
+        }
+        return;
+      }
+
+      if (env.type === 'message.created') {
+        const msg = payload.message && typeof payload.message === 'object' ? payload.message : null;
+        const msgTurnId = env.turnId || msg?.turnId || msg?.meta?.turnId || '';
+        if (turnId && msgTurnId && msgTurnId !== turnId) return;
+        const role = String(msg?.role || '').toLowerCase();
+        if (!msg || role === 'assistant' || role === 'system') {
+          try { onTerminalHint?.({ type: 'message.created', turnId: msgTurnId }); } catch { /* ignore */ }
+          triggerWake('message.created');
+        }
+        return;
+      }
+
+      if (env.type === 'turn.state') {
+        if (turnId && env.turnId && env.turnId !== turnId) return;
+        const stateStr = String(payload.state || '').toLowerCase();
+        if (payload.active === false || ['completed', 'done', 'failed', 'error', 'aborted'].includes(stateStr)) {
+          try { onTerminalHint?.({ type: 'turn.state', turnId: env.turnId || '' }); } catch { /* ignore */ }
+          triggerWake('turn.state');
+        }
+        return;
+      }
+
+      if (env.type === 'turn.error') {
+        if (turnId && env.turnId && env.turnId !== turnId) return;
+        try { onTerminalHint?.({ type: 'turn.error', turnId: env.turnId || '' }); } catch { /* ignore */ }
+        triggerWake('turn.error');
       }
     };
 
@@ -351,6 +426,13 @@ export function createHubClient({
       close() {
         if (signal) signal.removeEventListener('abort', onAbort);
         close();
+      },
+      isConnected: () => connected && !closed,
+      getWakeSeq: () => wakeSeq,
+      onWake(fn) {
+        if (typeof fn !== 'function' || closed) return () => {};
+        wakeListeners.add(fn);
+        return () => wakeListeners.delete(fn);
       },
     };
   }
