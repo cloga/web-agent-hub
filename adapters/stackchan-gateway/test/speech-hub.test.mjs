@@ -182,15 +182,27 @@ describe('SessionRouter', () => {
       matched: false,
     });
   });
+
+  it('rejects dot-segment path traversal session IDs and prototype alias keys', () => {
+    const router = createSessionRouter();
+    assert.equal(router.bindSession('.').ok, false);
+    assert.equal(router.bindSession('..').ok, false);
+    assert.equal(router.resolveSession('..').ok, false);
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      assert.equal(router.setAlias(key, 's_safe_1').ok, false);
+    }
+    assert.deepEqual(router.getActiveSession().aliases, {});
+  });
 });
 
 describe('spokenFilter.extractSpokenSentences', () => {
   it('strips fenced code blocks, URLs, file paths, and markdown syntax', () => {
+    const winPath = ['C:', 'work', 'repo', 'src', 'index.mjs'].join('\\');
     const md = [
       '## 构建完成',
       '',
       '已更新 `sessionRouter` 并推送到 [GitHub PR](https://github.com/cloga/web-agent-hub/pull/878)。',
-      '查看 https://example.com/logs/123 或路径 C:\\Users\\lochen\\web-agent-hub\\src\\index.mjs。',
+      `查看 https://example.com/logs/123 或路径 ${winPath}。`,
       '',
       '```js',
       'const secret = "do not read aloud";',
@@ -207,7 +219,7 @@ describe('spokenFilter.extractSpokenSentences', () => {
     assert.doesNotMatch(res.text, /```/);
     assert.doesNotMatch(res.text, /do not read aloud/);
     assert.doesNotMatch(res.text, /https?:\/\//);
-    assert.doesNotMatch(res.text, /C:\\Users/);
+    assert.equal(res.text.includes(winPath), false);
     assert.match(res.text, /构建完成/);
     assert.match(res.text, /sessionRouter/);
     assert.match(res.text, /GitHub PR/);

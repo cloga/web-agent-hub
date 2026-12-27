@@ -124,12 +124,21 @@ export function createHubClient({
     }
   }
 
+  function assertSafeSessionId(sessionId) {
+    const trimmed = String(sessionId || '').trim();
+    if (!trimmed || trimmed === '.' || trimmed === '..' || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(trimmed)) {
+      throw new Error(`Invalid sessionId: ${sessionId}`);
+    }
+    return trimmed;
+  }
+
   async function uploadAttachment(sessionId, { buffer, filename = 'frame.jpg', mime = 'image/jpeg' } = {}) {
+    const safeId = assertSafeSessionId(sessionId);
     const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
     if (buf.length === 0) {
       throw new Error('Attachment buffer must not be empty.');
     }
-    const data = await requestJson(`/api/sessions/${encodeURIComponent(sessionId)}/attachments`, {
+    const data = await requestJson(`/api/sessions/${encodeURIComponent(safeId)}/attachments`, {
       method: 'POST',
       body: {
         filename,
@@ -146,6 +155,7 @@ export function createHubClient({
   }
 
   async function sendTurn(sessionId, { prompt, attachments = [], model = '', reasoningEffort = '' } = {}) {
+    const safeId = assertSafeSessionId(sessionId);
     const payload = { prompt: String(prompt || '') };
     if (Array.isArray(attachments) && attachments.length > 0) {
       payload.attachments = attachments;
@@ -153,7 +163,7 @@ export function createHubClient({
     if (model) payload.model = model;
     if (reasoningEffort) payload.reasoningEffort = reasoningEffort;
 
-    const raw = await requestJson(`/api/sessions/${encodeURIComponent(sessionId)}/turns`, {
+    const raw = await requestJson(`/api/sessions/${encodeURIComponent(safeId)}/turns`, {
       method: 'POST',
       body: payload,
     });
@@ -162,7 +172,8 @@ export function createHubClient({
   }
 
   async function stopTurn(sessionId) {
-    return requestJson(`/api/sessions/${encodeURIComponent(sessionId)}/stop`, {
+    const safeId = assertSafeSessionId(sessionId);
+    return requestJson(`/api/sessions/${encodeURIComponent(safeId)}/stop`, {
       method: 'POST',
       body: {},
     });

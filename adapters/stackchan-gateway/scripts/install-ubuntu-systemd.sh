@@ -22,11 +22,11 @@ mkdir -p "${CONFIG_DIR}" "${UNIT_DIR}"
 if [[ ! -f "${ENV_FILE}" ]]; then
   cat > "${ENV_FILE}" <<'EOF'
 # StackChan Gateway environment configuration
-# Bind address (use 0.0.0.0 on LAN so StackChan can connect over Wi-Fi)
-STACKCHAN_HOST=0.0.0.0
+# Bind loopback by default; switch to 0.0.0.0 AFTER setting strong tokens below.
+STACKCHAN_HOST=127.0.0.1
 STACKCHAN_PORT=18790
 
-# Shared secrets (generate strong random tokens before exposing on LAN)
+# Shared secrets (REQUIRED before exposing on LAN with STACKCHAN_HOST=0.0.0.0)
 STACKCHAN_DEVICE_TOKEN=
 STACKCHAN_CONTROL_TOKEN=
 
@@ -77,8 +77,13 @@ EOF
 echo "Wrote systemd user unit: ${UNIT_FILE}"
 
 systemctl --user daemon-reload
-systemctl --user enable --now stackchan-gateway.service
-systemctl --user status --no-pager stackchan-gateway.service || true
+if grep -Eq '^STACKCHAN_DEVICE_TOKEN=.+$' "${ENV_FILE}" && grep -Eq '^HUB_URL=.+$' "${ENV_FILE}"; then
+  systemctl --user enable --now stackchan-gateway.service
+  systemctl --user status --no-pager stackchan-gateway.service || true
+else
+  echo "Service installed but not auto-started yet. Fill in STACKCHAN_DEVICE_TOKEN and HUB_URL in ${ENV_FILE}, then run:"
+  echo "  systemctl --user enable --now stackchan-gateway.service"
+fi
 
 echo ""
 echo "Tip: For 24/7 operation after logout on Ubuntu (e.g. dell-7400), run:"

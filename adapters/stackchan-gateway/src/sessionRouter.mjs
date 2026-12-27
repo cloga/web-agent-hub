@@ -3,15 +3,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const SESSION_ID_PATTERN = /^[a-zA-Z0-9_.:-]{1,128}$/;
+const RESERVED_ALIAS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export function isValidSessionId(value) {
-  return typeof value === 'string' && SESSION_ID_PATTERN.test(value.trim());
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === '.' || trimmed === '..') return false;
+  return SESSION_ID_PATTERN.test(trimmed);
 }
 
 function normalizeAliasKey(alias) {
   if (typeof alias !== 'string') return '';
   const trimmed = alias.trim().toLowerCase();
-  if (!trimmed || trimmed.length > 64 || /[\r\n\t\0]/.test(trimmed)) return '';
+  if (!trimmed || trimmed.length > 64 || /[\r\n\t\0]/.test(trimmed) || RESERVED_ALIAS_KEYS.has(trimmed)) return '';
   return trimmed;
 }
 
@@ -37,7 +41,7 @@ function loadStateFile(filePath) {
 
 export function createSessionRouter({ defaultSessionId = '', aliases = {}, stateFile = '' } = {}) {
   const normalizedDefault = isValidSessionId(defaultSessionId) ? defaultSessionId.trim() : '';
-  const aliasMap = {};
+  const aliasMap = Object.create(null);
 
   if (aliases && typeof aliases === 'object') {
     for (const [k, v] of Object.entries(aliases)) {

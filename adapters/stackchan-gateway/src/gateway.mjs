@@ -215,9 +215,10 @@ export function createStackChanGateway(options = {}) {
       device.activeTurnAbort.abort(new Error('Device barge-in abort'));
       device.activeTurnAbort = null;
     }
-    const resolved = sessionRouter.resolveSession();
-    if (resolved.ok && typeof hubClient?.stopTurn === 'function') {
-      await hubClient.stopTurn(resolved.sessionId).catch((err) => {
+    const targetSessionId = device.activeTurnSessionId || '';
+    device.activeTurnSessionId = '';
+    if (targetSessionId && typeof hubClient?.stopTurn === 'function') {
+      await hubClient.stopTurn(targetSessionId).catch((err) => {
         logger.warn?.(`[stackchan-gateway] stopTurn failed: ${err?.message || err}`);
       });
     }
@@ -235,42 +236,46 @@ export function createStackChanGateway(options = {}) {
     device.audioChunks = [];
     device.audioBytes = 0;
 
-    let transcript = String(msg.text || '').trim();
-    if (!transcript && audioBuf.length > 0 && speechProvider?.configured) {
-      try {
-        transcript = String((await speechProvider.transcribe(audioBuf))?.text || '').trim();
-      } catch (err) {
-        logger.warn?.(`[stackchan-gateway] STT failed: ${err?.message || err}`);
-        await speakToDevice(device, '语音识别失败，请再试一次。', { emotion: 'sad' });
-        return;
-      }
-    }
-
-    device.conn.sendJson(buildSttMessage(transcript));
-    if (!transcript) {
-      device.conn.sendJson(buildEmotionMessage('neutral'));
-      return;
-    }
-
-    const voiceCmd = sessionRouter.parseVoiceCommand(transcript);
-    if (voiceCmd.matched) {
-      const bound = sessionRouter.bindSession(voiceCmd.target, { reason: 'voice' });
-      const confirm = bound.ok ? `已切换到会话 ${bound.alias || bound.sessionId}` : `切换会话失败：${bound.error}`;
-      await speakToDevice(device, confirm, { emotion: bound.ok ? 'happy' : 'sad' });
-      return;
-    }
-
-    const resolved = sessionRouter.resolveSession();
-    if (!resolved.ok) {
-      await speakToDevice(device, '请先绑定目标会话', { emotion: 'neutral' });
-      return;
-    }
-
     device.activeTurnAbort?.abort(new Error('Superseded by new turn'));
     const abortController = new AbortController();
     device.activeTurnAbort = abortController;
+    device.activeTurnSessionId = '';
 
     try {
+      let transcript = String(msg.text || '').trim();
+      if (!transcript && audioBuf.length > 0 && speechProvider?.configured) {
+        try {
+          transcript = String((await speechProvider.transcribe(audioBuf))?.text || '').trim();
+        } catch (err) {
+          if (abortController.signal.aborted) return;
+          logger.warn?.(`[stackchan-gateway] STT failed: ${err?.message || err}`);
+          await speakToDevice(device, '语音识别失败，请再试一次。', { emotion: 'sad', signal: abortController.signal });
+          return;
+        }
+      }
+      if (abortController.signal.aborted) return;
+
+      device.conn.sendJson(buildSttMessage(transcript));
+      if (!transcript) {
+        device.conn.sendJson(buildEmotionMessage('neutral'));
+        return;
+      }
+
+      const voiceCmd = sessionRouter.parseVoiceCommand(transcript);
+      if (voiceCmd.matched) {
+        const bound = sessionRouter.bindSession(voiceCmd.target, { reason: 'voice' });
+        const confirm = bound.ok ? `已切换到会话 ${bound.alias || bound.sessionId}` : `切换会话失败：${bound.error}`;
+        await speakToDevice(device, confirm, { emotion: bound.ok ? 'happy' : 'sad', signal: abortController.signal });
+        return;
+      }
+
+      const resolved = sessionRouter.resolveSession();
+      if (!resolved.ok) {
+        await speakToDevice(device, '请先绑定目标会话', { emotion: 'neutral', signal: abortController.signal });
+        return;
+      }
+
+      device.activeTurnSessionId = resolved.sessionId;
       device.conn.sendJson(buildEmotionMessage('thinking'));
       const keyframes = visionBuffer.sampleFrames({ maxFrames: maxKeyframesPerTurn });
       const attachments = [];
@@ -299,7 +304,10 @@ export function createStackChanGateway(options = {}) {
         await speakToDevice(device, '处理请求时发生错误。', { emotion: 'sad' });
       }
     } finally {
-      if (device.activeTurnAbort === abortController) device.activeTurnAbort = null;
+      if (device.activeTurnAbort === abortController) {
+        device.activeTurnAbort = null;
+        device.activeTurnSessionId = '';
+      }
     }
   }
 
@@ -323,6 +331,7 @@ export function createStackChanGateway(options = {}) {
         ...(bound.error ? { error: bound.error } : {}),
       });
     } else if (msg.type === 'listen' && msg.state === 'start') {
+      if (device.activeTurnAbort) void abortDeviceTurn(device);
       device.mode = msg.mode || device.mode;
       device.audioChunks = [];
       device.audioBytes = 0;
@@ -414,17 +423,21 @@ export function createStackChanGateway(options = {}) {
   const wss = createWebSocketServer({
     httpServer,
     pathMatcher: (p) => p === '/ws' || p === '/stackChan/ws',
-    authenticate: cleanDeviceToken
-      ? (req, url) => {
-          const candidate = extractBearerToken(req.headers.authorization) || String(url.searchParams.get('token') || '').trim();
-          return safeTokenEqual(candidate, cleanDeviceToken) ? { authenticated: true } : false;
-        }
-      : null,
+    authenticate: (req, url) => {
+      if (cleanDeviceToken) {
+        const candidate = extractBearerToken(req.headers.authorization) || String(url.searchParams.get('token') || '').trim();
+        return safeTokenEqual(candidate, cleanDeviceToken) ? { authenticated: true } : false;
+      }
+      if (LOOPBACK_ADDRS.has(String(req.socket?.remoteAddress || '').trim())) {
+        return { authenticated: true, loopback: true };
+      }
+      return false;
+    },
   });
 
   wss.on('connection', (conn) => {
     const id = String(conn.url.searchParams.get('deviceId') || conn.req.headers['x-device-id'] || '').trim() || conn.id;
-    const device = { id, conn, mode: 'manual', listening: false, audioChunks: [], audioBytes: 0, activeTurnAbort: null, lastSeenAt: new Date().toISOString() };
+    const device = { id, conn, mode: 'manual', listening: false, audioChunks: [], audioBytes: 0, activeTurnAbort: null, activeTurnSessionId: '', lastSeenAt: new Date().toISOString() };
     devices.set(id, device);
     conn.on('text', (text) => handleDeviceText(device, text));
     conn.on('binary', (buf) => handleDeviceBinary(device, buf));

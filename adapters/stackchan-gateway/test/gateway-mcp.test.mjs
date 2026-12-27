@@ -351,7 +351,7 @@ test('StackChan gateway + MCP end-to-end: WS auth, dynamic session switching, vo
   assert.equal(gateway.getStatus().activeSession.sessionId, 's_new_99');
   assert.equal(mockHub.turns.length, 1); // still 1 — voice command was not forwarded to Hub
 
-  // 6. Barge-in abort cancels in-flight turn and sends tts:stop
+  // 6. Barge-in abort cancels in-flight turn on its original session even after dynamic switch
   mockHub.setReplyDelay(1500);
   mockAsrText = '帮我分析一个很长的任务';
   dev.textMessages.length = 0;
@@ -360,9 +360,12 @@ test('StackChan gateway + MCP end-to-end: WS auth, dynamic session switching, vo
   dev.sendJson({ type: 'listen', state: 'stop' });
 
   await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'thinking');
+  // Switch active session while turn on s_new_99 is still in flight
+  gateway.bindSession('s_other_88', { reason: 'test_mid_turn_switch' });
   dev.sendJson({ type: 'abort', reason: 'wake_word_detected' });
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
-  assert.ok(mockHub.stops.some((s) => s.sessionId === 's_new_99'));
+  assert.ok(mockHub.stops.some((s) => s.sessionId === 's_new_99'), 'abort must stop original turn session');
+  assert.ok(!mockHub.stops.some((s) => s.sessionId === 's_other_88'), 'abort must not stop newly switched session');
   mockHub.setReplyDelay(0);
 
   // 7. MCP stdio JSON-RPC round-trip backed by HTTP control client
