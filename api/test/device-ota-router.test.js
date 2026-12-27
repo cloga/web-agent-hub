@@ -9,7 +9,7 @@ const {
   buildHubOtaResponse,
 } = require('../src/lib/deviceOtaRouter');
 const { handleDeviceOtaBootstrap } = require('../src/functions/devices');
-const { recordDeviceHeartbeat } = require('../src/lib/deviceRegistry');
+const { recordDeviceHeartbeat, enqueueDeviceCommand, listDevices, sanitizeCommandPayload } = require('../src/lib/deviceRegistry');
 const { MemoryStore } = require('../src/lib/store');
 
 test('isPrivateLanUrl accepts RFC1918 and .local but rejects loopback and public URLs', () => {
@@ -174,9 +174,78 @@ test('handleDeviceOtaBootstrap enforces token, MAC allowlist, and returns xiaozh
 
   // buildHubOtaResponse uses cloud token for cloud_fallback
   const cloudPayload = buildHubOtaResponse({
-    target: { tier: 'cloud_fallback', wsUrl: 'wss://cloud.test/ws', relayDeviceId: '', relayHostId: '', targetHostId: '' },
+    target: { tier: 'cloud_fallback', relayMode: 'lan', wsUrl: 'wss://cloud.test/ws', relayDeviceId: '', relayHostId: '', targetHostId: '' },
     env,
     now,
   });
   assert.equal(cloudPayload.websocket.token, 'cloud-dev-tok');
+  assert.equal(cloudPayload.routing.relayMode, 'lan');
+});
+
+test('set_relay_mode defaults to lan and lets user switch to cloud relay as alternative', async () => {
+  const store = new MemoryStore();
+  const now = Date.parse('2026-12-27T12:00:00.000Z');
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400',
+    body: {
+      deviceId: 'stackchan-dell',
+      kind: 'stackchan',
+      lanUrl: 'http://192.168.1.88:18790',
+      computeBinding: { hostId: 'home-dell-7400', sessionId: 's_abc' },
+    },
+    now,
+  });
+
+  // Invalid relay mode is rejected
+  const invalid = sanitizeCommandPayload('set_relay_mode', { mode: 'invalid' });
+  assert.equal(invalid.ok, false);
+
+  // Defaults to lan
+  const initialDevices = await listDevices(store, { now });
+  assert.equal(initialDevices[0].relayMode, 'lan');
+
+  const env = {
+    HUB_STACKCHAN_OTA_TOKEN: 'ota-secret-123',
+    HUB_STACKCHAN_CLOUD_WS_URL: 'wss://cloud.example.test/ws',
+    HUB_STACKCHAN_LAN_DEVICE_TOKEN: 'lan-tok',
+    HUB_STACKCHAN_CLOUD_DEVICE_TOKEN: 'cloud-tok',
+  };
+
+  // Switch to cloud via set_relay_mode
+  const enq = await enqueueDeviceCommand(store, {
+    deviceId: 'stackchan-dell',
+    action: 'set_relay_mode',
+    payload: { mode: 'cloud' },
+    requestedBy: 'owner',
+    now,
+  });
+  assert.equal(enq.ok, true);
+
+  const cloudBoot = await handleDeviceOtaBootstrap({
+    url: 'https://hub.test/api/devices/ota?token=ota-secret-123',
+    headers: {},
+  }, { store, env, now });
+  assert.equal(cloudBoot.status, 200);
+  assert.equal(cloudBoot.jsonBody.routing.relayMode, 'cloud');
+  assert.equal(cloudBoot.jsonBody.routing.tier, 'cloud_selected');
+  assert.equal(cloudBoot.jsonBody.websocket.url, 'wss://cloud.example.test/ws');
+  assert.equal(cloudBoot.jsonBody.websocket.token, 'cloud-tok');
+
+  // Switch back to lan
+  await enqueueDeviceCommand(store, {
+    deviceId: 'stackchan-dell',
+    action: 'set_relay_mode',
+    payload: { mode: 'lan' },
+    requestedBy: 'owner',
+    now,
+  });
+  const lanBoot = await handleDeviceOtaBootstrap({
+    url: 'https://hub.test/api/devices/ota?token=ota-secret-123',
+    headers: {},
+  }, { store, env, now });
+  assert.equal(lanBoot.status, 200);
+  assert.equal(lanBoot.jsonBody.routing.relayMode, 'lan');
+  assert.equal(lanBoot.jsonBody.routing.tier, 'bound_host_lan');
+  assert.equal(lanBoot.jsonBody.websocket.url, 'ws://192.168.1.88:18790/ws');
+  assert.equal(lanBoot.jsonBody.websocket.token, 'lan-tok');
 });

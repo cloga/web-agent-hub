@@ -235,6 +235,7 @@ async function handleDeviceOtaBootstrap(request, { store = null, env = process.e
     devices,
     requestedHostId: readQueryParam(request, 'hostId'),
     requestedDeviceId: readQueryParam(request, 'deviceId'),
+    requestedRelayMode: readQueryParam(request, 'relayMode'),
     cloudWsUrl: env?.HUB_STACKCHAN_CLOUD_WS_URL || '',
   });
   if (!target.ok) {

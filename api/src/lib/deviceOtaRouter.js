@@ -102,10 +102,16 @@ function sortByRecentSeen(list) {
   });
 }
 
+function normalizeRelayMode(raw) {
+  const clean = String(raw || '').trim().toLowerCase();
+  return clean === 'cloud' || clean === 'lan' ? clean : '';
+}
+
 function selectStackChanRelayTarget({
   devices = [],
   requestedHostId = '',
   requestedDeviceId = '',
+  requestedRelayMode = '',
   cloudWsUrl = '',
 } = {}) {
   const stackchans = (Array.isArray(devices) ? devices : []).filter(isStackChanDevice);
@@ -119,68 +125,93 @@ function selectStackChanRelayTarget({
     ? matchedDevice
     : sortByRecentSeen(stackchans).find((d) => d?.computeBinding?.hostId);
   const targetHostId = cleanReqHost || String(boundDevice?.computeBinding?.hostId || '').trim();
+  const relayMode = normalizeRelayMode(requestedRelayMode)
+    || normalizeRelayMode(matchedDevice?.relayMode)
+    || normalizeRelayMode(boundDevice?.relayMode)
+    || 'lan';
 
-  // Tier 1: Direct LAN relay on the bound compute host
-  if (targetHostId) {
-    const direct = onlineLanRelays.find((d) => d.hostId === targetHostId || d.deviceId === targetHostId);
-    if (direct) {
-      const wsUrl = toWebSocketUrl(direct.lanUrl);
+  const pickCloud = (tier) => {
+    const cleanCloudWs = toWebSocketUrl(cloudWsUrl);
+    if (cleanCloudWs) {
+      return {
+        ok: true,
+        tier,
+        relayMode,
+        wsUrl: cleanCloudWs,
+        relayDeviceId: '',
+        relayHostId: '',
+        targetHostId,
+      };
+    }
+    const publicRelay = onlineStackchans.find((d) => {
+      const clean = sanitizeLanUrl(d.lanUrl);
+      return clean && clean.startsWith('https://') && !isPrivateLanUrl(clean) && Boolean(toWebSocketUrl(clean));
+    });
+    if (publicRelay) {
+      const wsUrl = toWebSocketUrl(publicRelay.lanUrl);
       if (wsUrl) {
         return {
           ok: true,
-          tier: 'bound_host_lan',
+          tier,
+          relayMode,
           wsUrl,
-          relayDeviceId: direct.deviceId,
-          relayHostId: direct.hostId,
+          relayDeviceId: publicRelay.deviceId,
+          relayHostId: publicRelay.hostId,
           targetHostId,
         };
       }
     }
-  }
+    return null;
+  };
 
-  // Tier 2: Any online sibling LAN host relay (e.g. home host relaying for a cloud/corporate compute host)
-  for (const relay of onlineLanRelays) {
-    const wsUrl = toWebSocketUrl(relay.lanUrl);
-    if (wsUrl) {
-      return {
-        ok: true,
-        tier: 'sibling_lan',
-        wsUrl,
-        relayDeviceId: relay.deviceId,
-        relayHostId: relay.hostId,
-        targetHostId,
-      };
+  const pickLan = () => {
+    // Tier 1: Direct LAN relay on the bound compute host
+    if (targetHostId) {
+      const direct = onlineLanRelays.find((d) => d.hostId === targetHostId || d.deviceId === targetHostId);
+      if (direct) {
+        const wsUrl = toWebSocketUrl(direct.lanUrl);
+        if (wsUrl) {
+          return {
+            ok: true,
+            tier: 'bound_host_lan',
+            relayMode,
+            wsUrl,
+            relayDeviceId: direct.deviceId,
+            relayHostId: direct.hostId,
+            targetHostId,
+          };
+        }
+      }
     }
-  }
 
-  // Tier 3: Cloud fallback (explicit HUB_STACKCHAN_CLOUD_WS_URL or an online public https relay)
-  const cleanCloudWs = toWebSocketUrl(cloudWsUrl);
-  if (cleanCloudWs) {
-    return {
-      ok: true,
-      tier: 'cloud_fallback',
-      wsUrl: cleanCloudWs,
-      relayDeviceId: '',
-      relayHostId: '',
-      targetHostId,
-    };
-  }
-  const publicRelay = onlineStackchans.find((d) => {
-    const clean = sanitizeLanUrl(d.lanUrl);
-    return clean && clean.startsWith('https://') && !isPrivateLanUrl(clean) && Boolean(toWebSocketUrl(clean));
-  });
-  if (publicRelay) {
-    const wsUrl = toWebSocketUrl(publicRelay.lanUrl);
-    if (wsUrl) {
-      return {
-        ok: true,
-        tier: 'cloud_fallback',
-        wsUrl,
-        relayDeviceId: publicRelay.deviceId,
-        relayHostId: publicRelay.hostId,
-        targetHostId,
-      };
+    // Tier 2: Any online sibling LAN host relay (e.g. home host relaying for a cloud/corporate compute host)
+    for (const relay of onlineLanRelays) {
+      const wsUrl = toWebSocketUrl(relay.lanUrl);
+      if (wsUrl) {
+        return {
+          ok: true,
+          tier: 'sibling_lan',
+          relayMode,
+          wsUrl,
+          relayDeviceId: relay.deviceId,
+          relayHostId: relay.hostId,
+          targetHostId,
+        };
+      }
     }
+    return null;
+  };
+
+  if (relayMode === 'cloud') {
+    const cloudFirst = pickCloud('cloud_selected');
+    if (cloudFirst) return cloudFirst;
+    const lanFallback = pickLan();
+    if (lanFallback) return lanFallback;
+  } else {
+    const lanFirst = pickLan();
+    if (lanFirst) return lanFirst;
+    const cloudFallback = pickCloud('cloud_fallback');
+    if (cloudFallback) return cloudFallback;
   }
 
   return { ok: false, error: 'No online StackChan LAN relay or cloud fallback is available.' };
@@ -208,6 +239,7 @@ function buildHubOtaResponse({ target, env = process.env, now = Date.now() }) {
     },
     routing: {
       tier: target.tier,
+      relayMode: target.relayMode || 'lan',
       relayDeviceId: target.relayDeviceId,
       relayHostId: target.relayHostId,
       targetHostId: target.targetHostId,

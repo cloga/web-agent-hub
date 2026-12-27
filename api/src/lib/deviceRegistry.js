@@ -10,9 +10,10 @@ const CAS_MAX_RETRIES = 4;
 const ALLOWED_DEVICE_COMMANDS = Object.freeze([
   'bind_session', 'bind_compute', 'bind_werewolf', 'unbind_werewolf', 'speak',
   'capture_photo', 'stage_show', 'stage_control', 'trigger_update', 'set_speech_provider', 'set_volume',
-  'move_head', 'set_led',
+  'set_relay_mode', 'move_head', 'set_led',
 ]);
 const ALLOWED_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
+const ALLOWED_RELAY_MODES = Object.freeze(['lan', 'cloud']);
 const ALLOWED_REASONING_EFFORTS = Object.freeze(['', 'low', 'medium', 'high', 'xhigh', 'max']);
 const ALLOWED_CONTEXT_TIERS = Object.freeze(['', 'default', 'long_context']);
 const ALLOWED_TOOL_POLICIES = Object.freeze(['', 'safe_readonly', 'full_with_approval']);
@@ -142,6 +143,11 @@ function sanitizeSpeechProvider(raw) {
   return ALLOWED_SPEECH_PROVIDERS.includes(val) ? val : '';
 }
 
+function sanitizeRelayMode(raw) {
+  const val = cleanText(raw, 20).toLowerCase();
+  return ALLOWED_RELAY_MODES.includes(val) ? val : '';
+}
+
 function sanitizeSpeechVoice(raw) {
   return sanitizeSafeId(raw);
 }
@@ -198,13 +204,15 @@ function sanitizeDesiredConfig(raw) {
   const speechProvider = sanitizeSpeechProvider(raw.speechProvider);
   const speechVoice = sanitizeSpeechVoice(raw.speechVoice);
   const volume = sanitizeVolume(raw.volume);
-  if (!computeBinding && !activeSession && !speechProvider && !speechVoice && volume === null) return null;
+  const relayMode = sanitizeRelayMode(raw.relayMode);
+  if (!computeBinding && !activeSession && !speechProvider && !speechVoice && volume === null && !relayMode) return null;
   return {
     ...(computeBinding ? { computeBinding } : {}),
     ...(activeSession ? { activeSession } : {}),
     ...(speechProvider ? { speechProvider } : {}),
     ...(speechVoice ? { speechVoice } : {}),
     ...(volume !== null ? { volume } : {}),
+    ...(relayMode ? { relayMode } : {}),
   };
 }
 
@@ -239,6 +247,12 @@ function mergeDesiredConfigFromCommand(existingRaw, action, payload) {
     return sanitizeDesiredConfig({
       ...cur,
       volume: payload?.volume,
+    });
+  }
+  if (action === 'set_relay_mode') {
+    return sanitizeDesiredConfig({
+      ...cur,
+      relayMode: payload?.mode || '',
     });
   }
   return sanitizeDesiredConfig(cur);
@@ -327,6 +341,7 @@ function projectDevice(record, now) {
     werewolf: record.werewolf || null,
     stage: record.stage || null,
     lanUrl: sanitizeLanUrl(record.lanUrl),
+    relayMode: sanitizeRelayMode(record.desiredConfig?.relayMode) || 'lan',
     speechProvider: sanitizeSpeechProvider(record.speechProvider),
     speechVoice: sanitizeSpeechVoice(record.speechVoice),
     volume: sanitizeVolume(record.volume),
@@ -431,6 +446,13 @@ function sanitizeCommandPayload(action, rawPayload) {
       return { ok: false, error: 'volume must be a number between 0 and 100.' };
     }
     out.volume = Math.round(vol);
+  }
+  if (action === 'set_relay_mode') {
+    const mode = typeof out.mode === 'string' ? out.mode.toLowerCase() : '';
+    if (!ALLOWED_RELAY_MODES.includes(mode)) {
+      return { ok: false, error: 'mode must be one of: lan, cloud.' };
+    }
+    out.mode = mode;
   }
   if (action === 'move_head') {
     const parseOptNum = (v) => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '') ? Number(v) : NaN);
