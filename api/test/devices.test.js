@@ -18,6 +18,7 @@ const {
   handlePostDeviceHeartbeat,
   handleGetDevices,
   handlePostDeviceCommand,
+  handleDeleteDevice,
 } = require('../src/functions/devices');
 const { indexedTable } = require('./helpers/indexed-table');
 
@@ -370,4 +371,20 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   assert.equal(hbInvalidProvider.status, 200);
   assert.equal(hbInvalidProvider.jsonBody.device.speechProvider, '');
   assert.equal(hbInvalidProvider.jsonBody.commands.length, 3);
+
+  // DELETE /api/devices/{deviceId}: enforces Owner auth, validates ID, removes device cleanly
+  assert.equal((await handleDeleteDevice({ headers: new Headers(), params: { deviceId: 'pi-host' } })).status, 401);
+  const nonOwnerToken = signSessionToken({ memberId: 'guest-member', role: 'member' }, process.env);
+  const nonOwnerHeaders = new Headers({ cookie: `hub_session=${nonOwnerToken}` });
+  assert.equal((await handleDeleteDevice({ headers: nonOwnerHeaders, params: { deviceId: 'pi-host' } })).status, 403);
+  const ownerToken = signSessionToken({ memberId: 'owner', role: 'owner' }, process.env);
+  const ownerHeaders = new Headers({ cookie: `hub_session=${ownerToken}` });
+  assert.equal((await handleDeleteDevice({ headers: ownerHeaders, params: { deviceId: '..' } })).status, 400);
+  assert.equal((await handleDeleteDevice({ headers: ownerHeaders, params: { deviceId: 'missing-dev' } })).status, 404);
+  const delRes = await handleDeleteDevice({ headers: ownerHeaders, params: { deviceId: 'pi-host' } });
+  assert.equal(delRes.status, 200);
+  assert.equal(delRes.jsonBody.deleted, true);
+  assert.equal(delRes.jsonBody.deviceId, 'pi-host');
+  const afterDelList = await handleGetDevices({ headers: ownerHeaders });
+  assert.equal(afterDelList.jsonBody.devices.length, 0);
 });

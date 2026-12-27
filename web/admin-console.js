@@ -347,11 +347,18 @@
           delBtn.className = 'btn-ghost';
           delBtn.textContent = '删除';
           delBtn.addEventListener('click', async () => {
+            if (delBtn.dataset.confirmDelete !== '1') {
+              delBtn.dataset.confirmDelete = '1';
+              delBtn.textContent = '确认删除';
+              return;
+            }
             els.adminError.classList.add('hidden');
             try {
               await api(`/api/agents/manage/${encodeURIComponent(ag.agentId)}`, { method: 'DELETE' });
               await Promise.all([loadAdminAgents(), loadHosts()]);
             } catch (err) {
+              delBtn.dataset.confirmDelete = '';
+              delBtn.textContent = '删除';
               els.adminError.textContent = err.message;
               els.adminError.classList.remove('hidden');
             }

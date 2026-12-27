@@ -2506,6 +2506,24 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByText('已发送拍照指令', { exact: true }).waitFor();
         assert.deepEqual(postedCommands, [{ action: 'capture_photo', payload: { sessionId: 'chat', uploadToHub: true } }]);
 
+        let deletedDeviceUrl = '';
+        await page.route('**/api/devices/cam-usb-01', (route) => {
+          if (route.request().method() === 'DELETE') {
+            deletedDeviceUrl = route.request().url();
+            deviceList = deviceList.filter((d) => d.deviceId !== 'cam-usb-01');
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, deleted: true, deviceId: 'cam-usb-01' }) });
+          }
+          return route.continue();
+        });
+        const delBtn = popover.locator('[data-device-delete="cam-usb-01"]');
+        assert.equal(await delBtn.textContent(), '删除');
+        await delBtn.click();
+        assert.equal(await delBtn.textContent(), '确认删除');
+        await delBtn.click();
+        await popover.getByText('已删除外设「书房 USB 摄像头」', { exact: true }).waitFor();
+        assert.match(deletedDeviceUrl, /\/api\/devices\/cam-usb-01$/);
+        assert.equal(await popover.locator('.device-card').count(), 0);
+
         await page.keyboard.press('Escape');
         await modal.waitFor({ state: 'hidden' });
         assert.deepEqual(f.errors, []);
