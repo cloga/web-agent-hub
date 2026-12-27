@@ -975,8 +975,9 @@ export function createCordisRunner(ctx) {
         } finally {
           interactiveWrap?.stop();
           if (askHandle) {
-            try { await withAbortSignal(disposeAsk, AbortSignal.timeout(3000)); }
-            finally { releaseAskTools(); }
+            const disposed = disposeAsk().then(releaseAskTools);
+            disposed.catch(() => console.warn('[dsh-web-agent-hub] Failed to dispose a restricted DSH ask agent.'));
+            await withAbortSignal(() => disposed, AbortSignal.timeout(3000)).catch(() => {});
           } else releaseAskTools();
         }
       }

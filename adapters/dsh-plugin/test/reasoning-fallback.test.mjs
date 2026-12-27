@@ -530,3 +530,59 @@ test('DSH runner does not dispose askHandle or lock askLifecycle to failed befor
   assert.equal(res.telemetry.effortFallback, true);
   assert.ok(warnings.some((w) => w.includes('cleared reasoningEffort and retrying turn once cleanly')));
 });
+
+test('DSH runner keeps restricted ask tool guards active when disposeAsk rejects', async () => {
+  const listeners = new Map();
+  let guardReleased = false;
+  let restrictReleased = false;
+  let presentAsReleased = false;
+  const session = { id: 'dsh-ask-dispose-fail-1' };
+  let turnDone = Promise.resolve();
+  const emit = (eventName, ...args) => {
+    for (const fn of listeners.get(eventName) || []) fn(...args);
+  };
+  const agent = {
+    session,
+    model: { current: () => ({ provider: 'volcengine', model: 'doubao-pro' }) },
+    tools: {
+      presentAs: () => () => { presentAsReleased = true; },
+      schemas: () => [{ name: 'view' }],
+      restrict: () => () => { restrictReleased = true; },
+      guard: () => () => { guardReleased = true; },
+    },
+    followup() {
+      turnDone = Promise.resolve().then(() => {
+        emit('session/event', session, { type: 'turn/start', data: { turn: 1 } });
+        emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+      });
+    },
+    whenIdle: () => turnDone,
+  };
+  const runner = createCordisRunner({
+    on(name, fn) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name).add(fn);
+      return () => listeners.get(name)?.delete(fn);
+    },
+    agents: {
+      create: async () => ({
+        agent,
+        async dispose() { throw new Error('dispose failed'); },
+      }),
+    },
+  });
+  await runner.runTurn({
+    sessionId: 'hub-ask-dispose-fail-1',
+    turnId: 'turn-ask-dispose-fail-1',
+    isSuperMasterAsk: true,
+    prompt: 'check',
+    member: { role: 'owner' },
+    workspaceDir: process.cwd(),
+    signal: new AbortController().signal,
+    onDelta() {},
+    onTool() {},
+  });
+  assert.equal(guardReleased, false);
+  assert.equal(restrictReleased, false);
+  assert.equal(presentAsReleased, false);
+});
