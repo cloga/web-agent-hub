@@ -68,15 +68,34 @@ Switch the robot's target Hub session at any time without restarting the service
 - Up to 4 uniformly sampled keyframes are uploaded to the bound Hub session alongside each voice turn.
 - `POST /control/photo` and `robot.capture_photo` sample recent frames (or trigger `0x1A AIMED_TAKE_PHOTO` if empty) and accept an optional per-call `sessionId` override.
 
+## Werewolf Game Mode
+
+Bind StackChan to an active Web Agent Hub Werewolf game so the robot acts as a physical tabletop narrator and voice interface:
+
+- **Multi-voice TTS**: Narrates moderator announcements and per-seat speeches by reusing Hub `POST /api/games/{gameId}/tts` audio (with automatic fallback to local Azure Speech TTS when unavailable).
+- **Seat pan-angle turning**: Sends `CONTROL_MOTION` `{ pan }` before each seat speaks so StackChan physically turns toward the speaking seat.
+- **Anti-spoiler public-only narration**: Only public-channel timeline entries are spoken; private channels (e.g., `wolf_private`, `seer_private`) are never narrated aloud.
+- **Voice-driven human player turns**: When `isHumanTurn` is true, voice transcripts are intercepted and routed directly to `POST /api/games/{gameId}/human-action` (`vote`, `speak`, `witch_action`, `hunter_shoot`) instead of the normal chat session. Say `退出狼人杀` at any time to unbind and return to normal chat mode.
+
+**HTTP Control API**:
+- `GET /control/werewolf` — Inspect current Werewolf binding state (`active`, `gameId`, `phase`, `round`, `isHumanTurn`, `mySeatId`, `spokenCount`).
+- `POST /control/werewolf/bind` — Bind a game (`{"gameId":"game_xxx","autoStep":true,"seedExisting":true,"preferHubTts":true}`).
+- `POST /control/werewolf/unbind` — Unbind and stop polling.
+- `POST /control/werewolf/step` — Manually advance one AI turn.
+
+**MCP Tools**: `robot.bind_werewolf`, `robot.unbind_werewolf`.
+
 ## MCP Tools (`npm run mcp` / `node src/index.mjs --mcp`)
 
 | Tool | Description |
 | --- | --- |
-| `robot.get_status` | Connected devices, active session, aliases, vision buffer stats, speech status |
+| `robot.get_status` | Connected devices, active session, aliases, vision buffer stats, speech status, werewolf state |
 | `robot.bind_session` | Bind/switch target Hub session (`sessionId`, optional `alias`) |
 | `robot.speak` | Proactively speak text on connected device(s) (`text`, `emotion`, `style`, `deviceId`) |
 | `robot.capture_photo` | Sample/trigger camera frames and optionally upload/send turn (`seconds`, `maxFrames`, `sessionId`, `uploadToHub`, `prompt`) |
 | `robot.emote_move` | Update avatar emotion and pan/tilt servos (`emotion`, `pan`, `tilt`, `deviceId`) |
+| `robot.bind_werewolf` | Bind to a Hub Werewolf game (`gameId`, optional `autoStep`, `seedExisting`, `preferHubTts`) |
+| `robot.unbind_werewolf` | Unbind from the active Werewolf game and stop polling |
 
 ## Ubuntu `systemd --user` Deployment (e.g. `dell-7400`)
 

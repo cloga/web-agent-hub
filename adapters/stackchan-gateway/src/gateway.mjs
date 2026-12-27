@@ -7,6 +7,8 @@ import { createSessionRouter } from './sessionRouter.mjs';
 import { extractSpokenSentences } from './spokenFilter.mjs';
 import { createSpeechProvider } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
+import { createWerewolfClient } from './werewolfClient.mjs';
+import { createWerewolfController } from './werewolfBridge.mjs';
 
 const MAX_HTTP_BODY_BYTES = 1024 * 1024;
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
@@ -71,7 +73,13 @@ export function createStackChanGateway(options = {}) {
     sessionStateFile = '',
     sessionRouter = createSessionRouter({ defaultSessionId, aliases: sessionAliases, stateFile: sessionStateFile }),
     speechProvider = createSpeechProvider(),
-    hubClient = createHubClient(),
+    hubUrl = '',
+    authHeader = '',
+    cookie = '',
+    hostToken = '',
+    hubClient = createHubClient({ hubUrl, authHeader, cookie, hostToken }),
+    werewolfClient = null,
+    werewolfPollIntervalMs = 2000,
     visionBuffer = createVisionRingBuffer(),
     captureCameraOnListen = true,
     maxKeyframesPerTurn = 4,
@@ -96,38 +104,55 @@ export function createStackChanGateway(options = {}) {
       activeSession: sessionRouter.getActiveSession(),
       visionStats: visionBuffer.stats(),
       speechConfigured: Boolean(speechProvider?.configured),
+      werewolf: werewolf.getState(),
     };
   }
 
   const bindSession = (sessionId, opts = {}) => sessionRouter.bindSession(sessionId, opts);
 
-  async function speakToDevice(device, text, { emotion = 'neutral', style = '', signal = null } = {}) {
-    const { sentences } = extractSpokenSentences(text);
-    const items = sentences.length > 0 ? sentences : [String(text || '').trim()].filter(Boolean);
-    if (items.length === 0) return { spokenSentences: 0 };
+  async function speakToDevice(device, text, { emotion = 'neutral', style = '', voice = '', audio = null, pan = null, signal = null } = {}) {
+    const cleanText = String(text || '').trim();
+    const preAudio = Buffer.isBuffer(audio) ? audio : (audio instanceof Uint8Array ? Buffer.from(audio) : null);
+    const hasPreAudio = Boolean(preAudio && preAudio.length > 0);
+    const { sentences } = hasPreAudio ? { sentences: [] } : extractSpokenSentences(cleanText);
+    const items = hasPreAudio ? [cleanText] : (sentences.length > 0 ? sentences : [cleanText].filter(Boolean));
+    if (items.length === 0 && !hasPreAudio) return { spokenSentences: 0 };
 
+    if (pan !== undefined && pan !== null && Number.isFinite(Number(pan))) {
+      device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_MOTION, { pan: Number(pan) }));
+    }
     if (emotion) device.conn.sendJson(buildEmotionMessage(emotion));
     device.conn.sendJson(buildTtsState('start'));
 
     let spokenSentences = 0;
     try {
-      for (const sentence of items) {
-        if (signal?.aborted || device.conn.readyState !== 'open') break;
-        device.conn.sendJson(buildTtsState('sentence_start', sentence));
-        if (speechProvider?.configured && typeof speechProvider.synthesize === 'function') {
-          try {
-            const synth = await speechProvider.synthesize(sentence, { style });
-            if (signal?.aborted || device.conn.readyState !== 'open') break;
-            if (synth?.audio?.length > 0) {
-              device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OPUS, synth.audio));
-            }
-          } catch (err) {
-            logger.warn?.(`[stackchan-gateway] TTS synthesis failed: ${err?.message || err}`);
-          }
+      if (hasPreAudio) {
+        if (!signal?.aborted && device.conn.readyState === 'open') {
+          device.conn.sendJson(buildTtsState('sentence_start', cleanText));
+          device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OPUS, preAudio));
+          device.conn.sendJson(buildTtsState('sentence_end', cleanText));
+          spokenSentences = 1;
         }
-        if (signal?.aborted || device.conn.readyState !== 'open') break;
-        device.conn.sendJson(buildTtsState('sentence_end', sentence));
-        spokenSentences += 1;
+      } else {
+        const synthOpts = voice ? { style, voice } : { style };
+        for (const sentence of items) {
+          if (signal?.aborted || device.conn.readyState !== 'open') break;
+          device.conn.sendJson(buildTtsState('sentence_start', sentence));
+          if (speechProvider?.configured && typeof speechProvider.synthesize === 'function') {
+            try {
+              const synth = await speechProvider.synthesize(sentence, synthOpts);
+              if (signal?.aborted || device.conn.readyState !== 'open') break;
+              if (synth?.audio?.length > 0) {
+                device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OPUS, synth.audio));
+              }
+            } catch (err) {
+              logger.warn?.(`[stackchan-gateway] TTS synthesis failed: ${err?.message || err}`);
+            }
+          }
+          if (signal?.aborted || device.conn.readyState !== 'open') break;
+          device.conn.sendJson(buildTtsState('sentence_end', sentence));
+          spokenSentences += 1;
+        }
       }
     } finally {
       if (device.conn.readyState === 'open') {
@@ -138,14 +163,15 @@ export function createStackChanGateway(options = {}) {
     return { spokenSentences };
   }
 
-  async function speak({ text = '', emotion = 'neutral', style = '', deviceId = '' } = {}) {
+  async function speak({ text = '', emotion = 'neutral', style = '', voice = '', audio = null, pan = null, deviceId = '' } = {}) {
     const cleanText = String(text || '').trim();
-    if (!cleanText) return { ok: false, error: 'text is required' };
+    const hasPreAudio = Boolean((Buffer.isBuffer(audio) || audio instanceof Uint8Array) && audio.length > 0);
+    if (!cleanText && !hasPreAudio) return { ok: false, error: 'text is required' };
     const targets = selectTargetDevices(deviceId);
     if (targets.length === 0) {
       return { ok: false, error: deviceId ? `Device not connected: ${deviceId}` : 'No connected StackChan devices' };
     }
-    const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style })));
+    const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, audio, pan })));
     return { ok: true, deviceCount: targets.length, spokenSentences: results.reduce((a, r) => a + r.spokenSentences, 0) };
   }
 
@@ -169,6 +195,21 @@ export function createStackChanGateway(options = {}) {
     }
     return { ok: true, deviceCount: targets.length, emotion: emotion || null, pan: pan ?? null, tilt: tilt ?? null };
   }
+
+  const resolvedWerewolfClient = werewolfClient || createWerewolfClient({
+    hubUrl,
+    authHeader: authHeader || options.hubAuthHeader || '',
+    cookie: cookie || options.hubCookie || '',
+    hostToken: hostToken || options.hubHostToken || '',
+  });
+
+  const werewolf = createWerewolfController({
+    werewolfClient: resolvedWerewolfClient,
+    speakItem: ({ text, voice, emotion, pan, audio }) => speak({ text, voice, emotion, pan, audio }),
+    emoteMove,
+    pollIntervalMs: werewolfPollIntervalMs,
+    logger,
+  });
 
   async function capturePhoto({ seconds = 15, maxFrames = maxKeyframesPerTurn, prompt = '', sessionId = '', uploadToHub = false, deviceId = '' } = {}) {
     let frames = visionBuffer.sampleFrames({ seconds, maxFrames });
@@ -258,6 +299,11 @@ export function createStackChanGateway(options = {}) {
       device.conn.sendJson(buildSttMessage(transcript));
       if (!transcript) {
         device.conn.sendJson(buildEmotionMessage('neutral'));
+        return;
+      }
+
+      if (werewolf.isActive() && (werewolf.getState().isHumanTurn || /^(?:退出|结束|停止|关闭)\s*(?:狼人杀|游戏|播报)/i.test(transcript))) {
+        await werewolf.handleVoiceInput(transcript);
         return;
       }
 
@@ -397,6 +443,7 @@ export function createStackChanGateway(options = {}) {
       if (!checkControlAuth(req, res)) return;
       try {
         if (method === 'GET' && pathname === '/control/session') return sendJson(res, 200, sessionRouter.getActiveSession());
+        if (method === 'GET' && pathname === '/control/werewolf') return sendJson(res, 200, werewolf.getState());
         if (method === 'POST') {
           const body = await readJsonBody(req);
           const handlers = {
@@ -405,6 +452,13 @@ export function createStackChanGateway(options = {}) {
             '/control/speak': () => speak(body),
             '/control/photo': () => capturePhoto(body),
             '/control/emote': () => emoteMove(body),
+            '/control/werewolf/bind': () => werewolf.bindGame(body.gameId, {
+              autoStep: body.autoStep,
+              seedExisting: body.seedExisting,
+              preferHubTts: body.preferHubTts,
+            }),
+            '/control/werewolf/unbind': () => werewolf.unbindGame(),
+            '/control/werewolf/step': () => werewolf.stepNow(),
           };
           if (Object.prototype.hasOwnProperty.call(handlers, pathname)) {
             const result = await handlers[pathname]();
@@ -453,10 +507,26 @@ export function createStackChanGateway(options = {}) {
   });
 
   const stop = () => new Promise((resolve) => {
+    werewolf.unbindGame();
     wss.close();
     if (!httpServer.listening) return resolve();
     httpServer.close(() => resolve());
   });
 
-  return { start, stop, getStatus, bindSession, speak, capturePhoto, emoteMove, address: () => httpServer.address(), handleHttpRequest, httpServer };
+  return {
+    start,
+    stop,
+    getStatus,
+    bindSession,
+    speak,
+    capturePhoto,
+    emoteMove,
+    bindWerewolf: werewolf.bindGame,
+    unbindWerewolf: werewolf.unbindGame,
+    stepWerewolf: werewolf.stepNow,
+    getWerewolfState: werewolf.getState,
+    address: () => httpServer.address(),
+    handleHttpRequest,
+    httpServer,
+  };
 }

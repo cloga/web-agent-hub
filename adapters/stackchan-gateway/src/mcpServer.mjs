@@ -61,6 +61,26 @@ export const MCP_TOOLS = Object.freeze([
       additionalProperties: false,
     },
   },
+  {
+    name: 'robot.bind_werewolf',
+    description: 'Bind StackChan to an active Web Agent Hub Werewolf game for multi-voice public narration, seat pan-angle turning, and voice-driven human player turns.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        gameId: { type: 'string', description: 'Target Werewolf game ID (e.g. game_xxx).' },
+        autoStep: { type: 'boolean', description: 'Automatically advance AI turns while polling.' },
+        seedExisting: { type: 'boolean', description: 'Skip speaking timeline entries that already existed before binding.' },
+        preferHubTts: { type: 'boolean', description: 'Prefer Hub /api/games/{gameId}/tts audio before falling back to local Azure Speech.' },
+      },
+      required: ['gameId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'robot.unbind_werewolf',
+    description: 'Unbind StackChan from the current Werewolf game and stop game polling.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
 ]);
 
 export function createHttpControlClient({
@@ -109,6 +129,10 @@ export function createHttpControlClient({
       request('POST', '/control/photo', { seconds, maxFrames, sessionId, uploadToHub, prompt }),
     emoteMove: ({ emotion, pan, tilt, deviceId } = {}) =>
       request('POST', '/control/emote', { emotion, pan, tilt, deviceId }),
+    bindWerewolf: ({ gameId, autoStep, seedExisting, preferHubTts } = {}) =>
+      request('POST', '/control/werewolf/bind', { gameId, autoStep, seedExisting, preferHubTts }),
+    unbindWerewolf: () =>
+      request('POST', '/control/werewolf/unbind', {}),
   };
 }
 
@@ -141,6 +165,10 @@ export function createStackChanMcpServer({
         return client.capturePhoto(args);
       case 'robot.emote_move':
         return client.emoteMove(args);
+      case 'robot.bind_werewolf':
+        return client.bindWerewolf(args);
+      case 'robot.unbind_werewolf':
+        return client.unbindWerewolf();
       default:
         return null;
     }

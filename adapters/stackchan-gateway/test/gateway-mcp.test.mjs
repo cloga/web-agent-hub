@@ -8,6 +8,7 @@ import test from 'node:test';
 
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { createHubClient } from '../src/hubClient.mjs';
+import { createWerewolfClient } from '../src/werewolfClient.mjs';
 import { createHttpControlClient, createStackChanMcpServer, MCP_TOOLS } from '../src/mcpServer.mjs';
 import { decodeStackChanFrame, encodeStackChanFrame, STACKCHAN_MSG } from '../src/protocol.mjs';
 import { createSpeechProvider } from '../src/speech.mjs';
@@ -512,4 +513,219 @@ test('Control API security: 401 when controlToken is missing/wrong, 403 when non
   await gwLoopback.handleHttpRequest(fakeReq, fakeRes);
   assert.equal(capturedStatus, 403);
   assert.match(capturedBody, /loopback/i);
+});
+
+test('Werewolf mode: binds via MCP, narrates public timeline with pan & Hub TTS, and submits human voice vote', async (t) => {
+  const ttsRequests = [];
+  const humanActions = [];
+  const hubAudioBytes = Buffer.from('fake-hub-werewolf-tts-mp3-audio');
+
+  let gameState = {
+    gameId: 'game_ww_01',
+    type: 'werewolf',
+    phase: 'day_vote',
+    round: 1,
+    revision: 3,
+    paused: false,
+    seatCount: 3,
+    mySeatId: 'seat_1',
+    isHumanTurn: true,
+    allowedActions: {
+      active: true,
+      action: 'vote',
+      validTargets: [
+        { seatId: 'seat_2', seatNumber: 2, label: '2号' },
+        { seatId: 'seat_3', seatNumber: 3, label: '3号' },
+      ],
+    },
+    seats: [
+      { seatId: 'seat_1', seatNumber: 1, name: '一号人类', kind: 'human', alive: true },
+      { seatId: 'seat_2', seatNumber: 2, name: '二号AI', kind: 'agent', alive: true, voice: 'zh-CN-YunxiNeural' },
+      { seatId: 'seat_3', seatNumber: 3, name: '三号AI', kind: 'agent', alive: true, voice: 'zh-CN-XiaoyiNeural' },
+    ],
+    speeches: [
+      { id: 'ev_3', seatId: 'seat_2', seatNumber: 2, seatLabel: '2号', voice: 'zh-CN-YunxiNeural', text: '我觉得三号很可疑。' },
+    ],
+    channels: {
+      public: [
+        { id: 'ev_1', kind: 'moderator', text: '天亮了，请开始投票。' },
+        { id: 'ev_3', kind: 'speech', seatId: 'seat_2', seatNumber: 2, text: '我觉得三号很可疑。' },
+      ],
+      wolf_private: [
+        { id: 'ev_2', kind: 'wolf_chat', seatId: 'seat_2', text: '绝密狼人频道：今晚刀一号。' },
+      ],
+    },
+  };
+
+  const mockWerewolfServer = http.createServer((req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      const sendJson = (status, data) => {
+        const raw = JSON.stringify(data);
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(raw) });
+        res.end(raw);
+      };
+
+      if (req.method === 'GET' && url.pathname === '/api/games/game_ww_01') {
+        return sendJson(200, { game: gameState });
+      }
+      if (req.method === 'POST' && url.pathname === '/api/games/game_ww_01/tts') {
+        ttsRequests.push(body);
+        res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': hubAudioBytes.length });
+        res.end(hubAudioBytes);
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/games/game_ww_01/human-action') {
+        humanActions.push(body);
+        gameState = { ...gameState, revision: gameState.revision + 1, isHumanTurn: false, allowedActions: { active: false } };
+        return sendJson(200, { ok: true, game: gameState });
+      }
+      if (req.method === 'POST' && url.pathname === '/api/games/game_ww_01/step') {
+        return sendJson(200, { ok: true, stepped: false, waitingForHuman: Boolean(gameState.isHumanTurn), game: gameState });
+      }
+      sendJson(404, { error: 'Not Found' });
+    });
+  });
+
+  const wwAddr = await new Promise((resolve) => {
+    mockWerewolfServer.listen(0, '127.0.0.1', () => resolve(mockWerewolfServer.address()));
+  });
+  t.after(() => new Promise((resolve) => mockWerewolfServer.close(() => resolve())));
+
+  const mockHub = createMockHubServer();
+  const hubAddr = await mockHub.start();
+  t.after(() => mockHub.stop());
+
+  let mockAsrText = '投三号';
+  const speechProvider = {
+    ...createSpeechProvider({ provider: 'mock' }),
+    async transcribe() {
+      return { text: mockAsrText, confidence: 1, raw: {} };
+    },
+  };
+
+  const werewolfClient = createWerewolfClient({
+    hubUrl: `http://127.0.0.1:${wwAddr.port}`,
+  });
+
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'ww-dev-token',
+    controlToken: 'ww-ctrl-token',
+    defaultSessionId: 's_normal_chat',
+    speechProvider,
+    hubClient: createHubClient({ hubUrl: `http://127.0.0.1:${hubAddr.port}`, pollIntervalMs: 20 }),
+    werewolfClient,
+    werewolfPollIntervalMs: 60_000,
+  });
+  const gwAddr = await gateway.start();
+  t.after(() => gateway.stop());
+
+  const dev = await connectMockStackChan({ port: gwAddr.port, token: 'ww-dev-token', deviceId: 'ww-bot' });
+  t.after(() => dev.close());
+
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const mcpResponses = [];
+  let outBuf = '';
+  stdout.on('data', (chunk) => {
+    outBuf += chunk.toString('utf8');
+    let idx;
+    while ((idx = outBuf.indexOf('\n')) !== -1) {
+      mcpResponses.push(JSON.parse(outBuf.slice(0, idx)));
+      outBuf = outBuf.slice(idx + 1);
+    }
+  });
+
+  const controlClient = createHttpControlClient({
+    baseUrl: `http://127.0.0.1:${gwAddr.port}`,
+    controlToken: 'ww-ctrl-token',
+  });
+  const mcp = createStackChanMcpServer({ client: controlClient, input: stdin, output: stdout });
+  mcp.start();
+  t.after(() => mcp.stop());
+
+  const rpc = async (req) => {
+    const before = mcpResponses.length;
+    stdin.write(`${JSON.stringify(req)}\n`);
+    const deadline = Date.now() + 3000;
+    while (mcpResponses.length === before && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(mcpResponses.length > before, `No MCP response for ${req.method}`);
+    return mcpResponses[mcpResponses.length - 1];
+  };
+
+  // 1. Bind Werewolf game via MCP robot.bind_werewolf
+  const bindRes = await rpc({
+    jsonrpc: '2.0',
+    id: 101,
+    method: 'tools/call',
+    params: {
+      name: 'robot.bind_werewolf',
+      arguments: { gameId: 'game_ww_01', seedExisting: false, autoStep: false, preferHubTts: true },
+    },
+  });
+  const bindData = JSON.parse(bindRes.result.content[0].text);
+  assert.equal(bindData.ok, true);
+  assert.equal(bindData.state.active, true);
+  assert.equal(bindData.state.gameId, 'game_ww_01');
+
+  // 2. Verify public entries spoken with CONTROL_MOTION pan & Hub TTS, while wolf_private is NEVER spoken
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('三号很可疑'));
+  const spokenTexts = dev.textMessages
+    .filter((m) => m.type === 'tts' && m.state === 'sentence_start')
+    .map((m) => m.text);
+  assert.ok(spokenTexts.some((txt) => txt.includes('天亮了')), 'moderator public entry must be spoken');
+  assert.ok(spokenTexts.some((txt) => txt.includes('三号很可疑')), 'AI seat public speech must be spoken');
+  assert.ok(!spokenTexts.some((txt) => txt.includes('绝密狼人频道')), 'wolf_private entry must NEVER be spoken');
+
+  const motionFrames = dev.binaryMessages
+    .map((b) => decodeStackChanFrame(b))
+    .filter((f) => f && f.msgType === STACKCHAN_MSG.CONTROL_MOTION);
+  assert.ok(motionFrames.length >= 1, 'should send CONTROL_MOTION pan frame toward speaking seat');
+
+  const opusFrames = dev.binaryMessages
+    .map((b) => decodeStackChanFrame(b))
+    .filter((f) => f && f.msgType === STACKCHAN_MSG.OPUS);
+  assert.ok(ttsRequests.length >= 2, 'should request Hub /api/games/{id}/tts for public entries');
+  assert.ok(
+    opusFrames.some((f) => f.payload.equals(hubAudioBytes)),
+    'should stream pre-synthesized Hub TTS audio buffer to device',
+  );
+
+  // 3. Human-turn voice input ("投三号") routes to human-action instead of normal chat session
+  dev.textMessages.length = 0;
+  dev.sendJson({ type: 'listen', state: 'start' });
+  dev.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OPUS, Buffer.from('vote-audio')));
+  dev.sendJson({ type: 'listen', state: 'stop' });
+
+  await dev.waitForJson((m) => m.type === 'stt' && m.text === '投三号');
+  const deadlineVote = Date.now() + 3000;
+  while (humanActions.length === 0 && Date.now() < deadlineVote) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(humanActions.length, 1);
+  assert.equal(humanActions[0].action, 'vote');
+  assert.equal(humanActions[0].targetSeatId, 'seat_3');
+  assert.equal(mockHub.turns.length, 0, 'human Werewolf turn must NOT forward to normal Hub chat session');
+
+  // 4. Voice command "退出狼人杀" unbinds cleanly
+  mockAsrText = '退出狼人杀';
+  dev.textMessages.length = 0;
+  dev.sendJson({ type: 'listen', state: 'start' });
+  dev.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OPUS, Buffer.from('exit-audio')));
+  dev.sendJson({ type: 'listen', state: 'stop' });
+
+  await dev.waitForJson((m) => m.type === 'stt' && m.text === '退出狼人杀');
+  const deadlineUnbind = Date.now() + 3000;
+  while (gateway.getWerewolfState().active && Date.now() < deadlineUnbind) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(gateway.getWerewolfState().active, false);
+  assert.equal(mockHub.turns.length, 0, 'voice exit command must NOT forward to normal Hub chat session');
 });

@@ -1,0 +1,410 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+import { isValidGameId, createWerewolfClient } from '../src/werewolfClient.mjs';
+import {
+  MODERATOR_VOICE,
+  computeSeatPanAngle,
+  extractPublicNarrationItems,
+  parseWerewolfVoiceAction,
+  buildHumanTurnPrompt,
+  createWerewolfController,
+} from '../src/werewolfBridge.mjs';
+
+function makeJsonResponse(status, body) {
+  const text = typeof body === 'string' ? body : JSON.stringify(body);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers({ 'content-type': 'application/json' }),
+    async text() {
+      return text;
+    },
+    async arrayBuffer() {
+      const buf = Buffer.from(text, 'utf8');
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
+  };
+}
+
+function makeBinaryResponse(status, bytes, contentType = 'audio/mpeg') {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers({ 'content-type': contentType }),
+    async text() {
+      return buf.toString('utf8');
+    },
+    async arrayBuffer() {
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
+  };
+}
+
+function makeSampleGame(overrides = {}) {
+  return {
+    gameId: 'ww_game_01',
+    phase: 'day_discuss',
+    round: 1,
+    revision: 3,
+    paused: false,
+    isHumanTurn: false,
+    mySeatId: 'seat_1',
+    seatCount: 9,
+    seats: [
+      { seatId: 'seat_1', seatNumber: 1, name: '1号玩家', voice: 'zh-CN-YunxiNeural' },
+      { seatId: 'seat_5', seatNumber: 5, name: '5号玩家', voice: 'zh-CN-XiaoxiaoNeural' },
+      { seatId: 'seat_9', seatNumber: 9, name: '9号玩家', voice: 'zh-CN-YunjianNeural' },
+    ],
+    speeches: [
+      { id: 'sp_1', seatId: 'seat_1', seatNumber: 1, voice: 'zh-CN-YunxiNeural' },
+      { id: 'sp_9', seatId: 'seat_9', seatNumber: 9, voice: 'zh-CN-YunjianNeural' },
+    ],
+    channels: {
+      public: [
+        { id: 'mod_night', kind: 'moderator', text: '天黑请闭眼。' },
+        { id: 'mod_dead', kind: 'moderator', text: '昨晚 2 号倒牌。' },
+        { id: 'sp_1', kind: 'speech', seatId: 'seat_1', text: '我是好人，先过。' },
+        { id: 'ignored_evt', kind: 'system', text: 'internal non-speech event' },
+        { id: 'sp_9', kind: 'speech', seatId: 'seat_9', text: '我认为 3 号像狼。' },
+        { id: 'mod_win', kind: 'moderator', text: '好人阵营获胜，游戏结束！' },
+      ],
+      wolf_private: [
+        { id: 'wolf_1', kind: 'speech', seatId: 'seat_3', text: 'SECRET: 今晚刀 2 号。' },
+      ],
+      role_private: [
+        { id: 'seer_1', kind: 'moderator', text: 'SECRET: 3 号是狼人。' },
+      ],
+      god_log: [
+        { id: 'god_1', kind: 'moderator', text: 'SECRET: 全部身份列表。' },
+      ],
+    },
+    ...overrides,
+  };
+}
+
+describe('werewolfClient', () => {
+  it('validates gameId strictly and rejects unsafe paths', () => {
+    assert.equal(isValidGameId('ww_game-01:live.2'), true);
+    assert.equal(isValidGameId(''), false);
+    assert.equal(isValidGameId('.'), false);
+    assert.equal(isValidGameId('..'), false);
+    assert.equal(isValidGameId('../secret'), false);
+    assert.equal(isValidGameId('a/b'), false);
+    assert.equal(isValidGameId('game with space'), false);
+    assert.equal(isValidGameId(null), false);
+    assert.equal(isValidGameId('a'.repeat(129)), false);
+  });
+
+  it('calls Hub Werewolf APIs with auth headers and handles TTS 200 vs 503', async () => {
+    const calls = [];
+    const client = createWerewolfClient({
+      hubUrl: 'https://hub.example.test/',
+      authHeader: 'Bearer tok_1',
+      cookie: 'sid=abc',
+      hostToken: 'ht_9',
+      fetchImpl: async (url, init) => {
+        calls.push({ url, method: init.method, headers: init.headers, body: init.body });
+        if (url.endsWith('/api/games/ww_1') && init.method === 'GET') {
+          return makeJsonResponse(200, { game: { gameId: 'ww_1', revision: 2 } });
+        }
+        if (url.endsWith('/api/games/ww_1/step')) {
+          return makeJsonResponse(200, {
+            game: { gameId: 'ww_1', revision: 3 },
+            stepped: true,
+            waitingForHuman: false,
+          });
+        }
+        if (url.endsWith('/api/games/ww_1/human-action')) {
+          return makeJsonResponse(200, { game: { gameId: 'ww_1', revision: 4 } });
+        }
+        if (url.endsWith('/api/games/ww_1/tts')) {
+          const parsed = JSON.parse(init.body);
+          if (parsed.text === 'trigger-503') {
+            return makeJsonResponse(503, { error: 'TTS disabled' });
+          }
+          return makeBinaryResponse(200, Buffer.from([1, 2, 3, 4]), 'audio/mpeg');
+        }
+        return makeJsonResponse(404, { error: 'Not found' });
+      },
+    });
+
+    const game = await client.getGame('ww_1');
+    assert.equal(game.revision, 2);
+    assert.equal(calls[0].headers.Authorization, 'Bearer tok_1');
+    assert.equal(calls[0].headers.Cookie, 'sid=abc');
+    assert.equal(calls[0].headers['X-Host-Token'], 'ht_9');
+
+    const step = await client.stepGame('ww_1');
+    assert.equal(step.stepped, true);
+    assert.equal(step.waitingForHuman, false);
+    assert.equal(step.game.revision, 3);
+
+    const action = await client.submitHumanAction('ww_1', { action: 'vote', targetSeatId: 'seat_3' });
+    assert.equal(action.ok, true);
+    assert.equal(action.game.revision, 4);
+
+    const ttsOk = await client.synthesizeGameTts('ww_1', {
+      text: '天黑请闭眼',
+      seatId: '',
+      voice: MODERATOR_VOICE,
+    });
+    assert.equal(Buffer.isBuffer(ttsOk.audio), true);
+    assert.equal(ttsOk.audio.length, 4);
+    assert.equal(ttsOk.contentType, 'audio/mpeg');
+
+    const ttsFallback = await client.synthesizeGameTts('ww_1', { text: 'trigger-503' });
+    assert.equal(ttsFallback, null);
+
+    await assert.rejects(() => client.getGame('../bad'), /Invalid gameId/);
+  });
+});
+
+describe('extractPublicNarrationItems & computeSeatPanAngle', () => {
+  it('enforces anti-spoiler invariant and assigns voice, emotion, and -60..+60 pan angles', () => {
+    assert.equal(computeSeatPanAngle(0, 9), 0);
+    assert.equal(computeSeatPanAngle(1, 9), -60);
+    assert.equal(computeSeatPanAngle(5, 9), 0);
+    assert.equal(computeSeatPanAngle(9, 9), 60);
+
+    const items = extractPublicNarrationItems(makeSampleGame());
+    assert.equal(items.length, 5);
+    assert.equal(
+      items.some((i) => i.text.includes('SECRET')),
+      false,
+      'private channels must never leak into narration items',
+    );
+
+    assert.equal(items[0].kind, 'moderator');
+    assert.equal(items[0].voice, MODERATOR_VOICE);
+    assert.equal(items[0].pan, 0);
+    assert.equal(items[0].emotion, 'thinking');
+
+    assert.equal(items[1].emotion, 'sad');
+
+    assert.equal(items[2].kind, 'player');
+    assert.equal(items[2].seatNumber, 1);
+    assert.equal(items[2].voice, 'zh-CN-YunxiNeural');
+    assert.equal(items[2].pan, -60);
+    assert.equal(items[2].emotion, 'neutral');
+
+    assert.equal(items[3].seatNumber, 9);
+    assert.equal(items[3].voice, 'zh-CN-YunjianNeural');
+    assert.equal(items[3].pan, 60);
+
+    assert.equal(items[4].emotion, 'happy');
+  });
+});
+
+describe('parseWerewolfVoiceAction & buildHumanTurnPrompt', () => {
+  const validTargets = [
+    { seatId: 'seat_2', seatNumber: 2, label: '2号' },
+    { seatId: 'seat_3', seatNumber: 3, label: '3号' },
+    { seatId: 'seat_7', seatNumber: 7, label: '7号' },
+  ];
+
+  it('rejects input when it is not the human turn', () => {
+    const res = parseWerewolfVoiceAction('投3号', { isHumanTurn: false, allowedActions: { active: false } });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'NOT_HUMAN_TURN');
+  });
+
+  it('parses speak and last_words with skip support', () => {
+    const speakGame = {
+      isHumanTurn: true,
+      allowedActions: { active: true, action: 'speak', canSkip: true },
+    };
+    assert.equal(buildHumanTurnPrompt(speakGame), '轮到你发言了，请说话。');
+    assert.deepEqual(parseWerewolfVoiceAction('跳过', speakGame), {
+      ok: true,
+      payload: { action: 'speak', text: '' },
+      summary: '已跳过。',
+    });
+    assert.deepEqual(parseWerewolfVoiceAction('我觉得3号发言很可疑', speakGame), {
+      ok: true,
+      payload: { action: 'speak', text: '我觉得3号发言很可疑' },
+      summary: '已提交发言。',
+    });
+
+    const lastWordsGame = {
+      isHumanTurn: true,
+      allowedActions: { active: true, action: 'last_words', canSkip: true },
+    };
+    assert.equal(parseWerewolfVoiceAction('我是真预言家', lastWordsGame).payload.action, 'last_words');
+  });
+
+  it('parses vote with Chinese and Arabic numerals and hints on invalid targets', () => {
+    const voteGame = {
+      isHumanTurn: true,
+      allowedActions: { active: true, action: 'vote', validTargets },
+    };
+    assert.match(buildHumanTurnPrompt(voteGame), /2号、3号、7号/);
+
+    assert.deepEqual(parseWerewolfVoiceAction('投三号', voteGame), {
+      ok: true,
+      payload: { action: 'vote', targetSeatId: 'seat_3' },
+      summary: '已选择 3 号。',
+    });
+    assert.deepEqual(parseWerewolfVoiceAction('7号', voteGame), {
+      ok: true,
+      payload: { action: 'vote', targetSeatId: 'seat_7' },
+      summary: '已选择 7 号。',
+    });
+
+    const invalid = parseWerewolfVoiceAction('投5号', voteGame);
+    assert.equal(invalid.ok, false);
+    assert.equal(invalid.code, 'INVALID_TARGET');
+    assert.match(invalid.error, /2号、3号、7号/);
+  });
+
+  it('parses witch_action save, poison, and skip', () => {
+    const witchGame = {
+      isHumanTurn: true,
+      allowedActions: {
+        active: true,
+        action: 'witch_action',
+        canSave: true,
+        canPoison: true,
+        validTargets,
+      },
+    };
+    assert.deepEqual(parseWerewolfVoiceAction('用解药救人', witchGame).payload, {
+      action: 'witch_action',
+      save: true,
+    });
+    assert.deepEqual(parseWerewolfVoiceAction('毒2号', witchGame).payload, {
+      action: 'witch_action',
+      poisonTargetSeatId: 'seat_2',
+    });
+    assert.deepEqual(parseWerewolfVoiceAction('不用药水', witchGame).payload, {
+      action: 'witch_action',
+    });
+
+    const noSaveGame = {
+      isHumanTurn: true,
+      allowedActions: { active: true, action: 'witch_action', canSave: false, canPoison: false, validTargets },
+    };
+    assert.equal(parseWerewolfVoiceAction('救人', noSaveGame).ok, false);
+  });
+
+  it('parses hunter_shoot target and skip', () => {
+    const hunterGame = {
+      isHumanTurn: true,
+      allowedActions: { active: true, action: 'hunter_shoot', validTargets },
+    };
+    assert.deepEqual(parseWerewolfVoiceAction('带走七号', hunterGame).payload, {
+      action: 'hunter_shoot',
+      targetSeatId: 'seat_7',
+    });
+    assert.deepEqual(parseWerewolfVoiceAction('不开枪', hunterGame).payload, {
+      action: 'hunter_shoot',
+      targetSeatId: null,
+    });
+  });
+});
+
+describe('createWerewolfController', () => {
+  it('seeds existing history, narrates new items with Hub TTS -> local fallback, auto-steps, handles voice actions & exit', async () => {
+    let currentGame = makeSampleGame({
+      revision: 1,
+      channels: {
+        public: [{ id: 'old_1', kind: 'moderator', text: '旧的历史记录。' }],
+      },
+      speeches: [],
+    });
+
+    const spoken = [];
+    const submitted = [];
+    let ttsCalls = 0;
+    let stepCalls = 0;
+
+    const werewolfClient = {
+      async getGame() {
+        return currentGame;
+      },
+      async stepGame() {
+        stepCalls += 1;
+        currentGame = makeSampleGame({
+          revision: 2,
+          isHumanTurn: true,
+          allowedActions: {
+            active: true,
+            action: 'vote',
+            validTargets: [{ seatId: 'seat_3', seatNumber: 3, label: '3号' }],
+          },
+          speeches: [{ id: 'sp_1', seatId: 'seat_1', seatNumber: 1, voice: 'zh-CN-YunxiNeural' }],
+          channels: {
+            public: [
+              { id: 'old_1', kind: 'moderator', text: '旧的历史记录。' },
+              { id: 'new_mod', kind: 'moderator', text: '天黑请闭眼。' },
+              { id: 'sp_1', kind: 'speech', seatId: 'seat_1', text: '我是好人。' },
+            ],
+          },
+        });
+        return { game: currentGame, stepped: true, waitingForHuman: true };
+      },
+      async submitHumanAction(_gameId, payload) {
+        submitted.push(payload);
+        currentGame = {
+          ...currentGame,
+          revision: 3,
+          isHumanTurn: false,
+          allowedActions: { active: false },
+        };
+        return { ok: true, game: currentGame };
+      },
+      async synthesizeGameTts() {
+        ttsCalls += 1;
+        if (ttsCalls === 1) {
+          return { audio: Buffer.from([9, 8, 7]), contentType: 'audio/mpeg' };
+        }
+        return null; // Simulate 503 fallback on second item
+      },
+    };
+
+    const controller = createWerewolfController({
+      werewolfClient,
+      speakItem: async (entry) => {
+        spoken.push(entry);
+      },
+      pollIntervalMs: 60_000,
+    });
+
+    const bound = await controller.bindGame('ww_game_01', { autoStep: true, seedExisting: true });
+    assert.equal(bound.ok, true);
+    assert.equal(controller.isActive(), true);
+    assert.equal(bound.state.spokenCount, 1);
+    assert.equal(spoken.length, 0, 'seedExisting=true should not replay old history');
+
+    // First tick: auto-steps, plays new_mod via Hub TTS, plays sp_1 via local fallback, announces human turn once
+    await controller.tick();
+    assert.equal(stepCalls, 1);
+    assert.equal(ttsCalls, 2);
+    assert.equal(spoken.length, 3);
+    assert.equal(spoken[0].text, '天黑请闭眼。');
+    assert.equal(Buffer.isBuffer(spoken[0].audio), true);
+    assert.equal(spoken[1].text, '我是好人。');
+    assert.equal(spoken[1].audio, null);
+    assert.match(spoken[2].text, /轮到你投票了/);
+
+    // Second tick on same human turn should NOT re-prompt or auto-step
+    await controller.tick();
+    assert.equal(stepCalls, 1);
+    assert.equal(spoken.length, 3);
+
+    // Voice action submits vote
+    const voiceRes = await controller.handleVoiceInput('投三号');
+    assert.equal(voiceRes.ok, true);
+    assert.equal(voiceRes.handled, true);
+    assert.equal(voiceRes.action, 'vote');
+    assert.deepEqual(submitted, [{ action: 'vote', targetSeatId: 'seat_3' }]);
+
+    // Voice exit unbinds cleanly
+    const exitRes = await controller.handleVoiceInput('退出狼人杀');
+    assert.equal(exitRes.ok, true);
+    assert.equal(exitRes.unbound, true);
+    assert.equal(controller.isActive(), false);
+    assert.equal(controller.getState().active, false);
+  });
+});

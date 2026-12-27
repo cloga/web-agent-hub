@@ -1,0 +1,352 @@
+import { isValidGameId } from './werewolfClient.mjs';
+
+export const MODERATOR_VOICE = 'zh-CN-XiaochenNeural';
+
+const CN_DIGITS = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+const NUM_TOKEN = '(\\d+|十[一二三四五六七八九]|[一二两三四五六七八九十])';
+const SEAT_PATTERNS = [
+  new RegExp(`${NUM_TOKEN}\\s*号`),
+  new RegExp(`(?:投|选|查验?|验|刀|杀|毒|带走|开枪|击杀|票)\\s*${NUM_TOKEN}`),
+  new RegExp(`^${NUM_TOKEN}$`),
+];
+
+export function computeSeatPanAngle(seatNumber, seatCount = 9) {
+  const num = Number(seatNumber);
+  const count = Math.max(1, Number(seatCount) || 9);
+  if (!Number.isFinite(num) || num <= 0 || count === 1) return 0;
+  const clamped = Math.min(Math.max(num, 1), count);
+  return Math.round(-60 + ((clamped - 1) / (count - 1)) * 120);
+}
+
+function inferNarrationEmotion(isModerator, text) {
+  if (!isModerator) return 'neutral';
+  const content = String(text || '');
+  if (/(?:获胜|胜利|游戏结束|好人胜|狼人胜|阵营胜|结束)/.test(content)) return 'happy';
+  if (/(?:倒牌|出局|放逐|死亡|淘汰|身亡|被投出|带走)/.test(content)) return 'sad';
+  if (/(?:天黑|请闭眼|夜幕|入夜|黑夜)/.test(content)) return 'thinking';
+  return 'neutral';
+}
+
+export function extractPublicNarrationItems(game) {
+  if (!game || typeof game !== 'object') return [];
+  // ANTI-SPOILER INVARIANT: Only project game.channels.public.
+  const publicEntries = Array.isArray(game?.channels?.public) ? game.channels.public : [];
+  const speechesMap = new Map(
+    (Array.isArray(game.speeches) ? game.speeches : []).filter((s) => s?.id).map((s) => [s.id, s]),
+  );
+  const seatsMap = new Map(
+    (Array.isArray(game.seats) ? game.seats : []).filter((s) => s?.seatId).map((s) => [s.seatId, s]),
+  );
+  const seatCount = Number(game.seatCount) || seatsMap.size || 9;
+  const gameId = String(game.gameId || '');
+
+  return publicEntries
+    .filter((e) => e && e.id && e.text && (e.kind === 'moderator' || speechesMap.has(e.id)))
+    .map((e) => {
+      const isMod = e.kind === 'moderator';
+      const speech = speechesMap.get(e.id);
+      const seatId = isMod ? '' : String(e.seatId || speech?.seatId || '');
+      const seat = seatId ? seatsMap.get(seatId) : null;
+      const seatNumber = isMod ? 0 : Number(seat?.seatNumber || speech?.seatNumber || e.seatNumber || 0) || 0;
+      const author = isMod
+        ? '裁判'
+        : String(seat?.name || seat?.label || speech?.seatLabel || e.author || (seatNumber ? `${seatNumber}号` : '玩家'));
+      const voice = isMod ? MODERATOR_VOICE : String(speech?.voice || seat?.voice || e.voice || '');
+      return {
+        key: `ww:${gameId}:${e.id}`,
+        id: e.id,
+        gameId,
+        kind: isMod ? 'moderator' : 'player',
+        seatId,
+        seatNumber,
+        author,
+        voice,
+        pan: computeSeatPanAngle(isMod ? 0 : seatNumber, seatCount),
+        emotion: inferNarrationEmotion(isMod, e.text),
+        text: String(e.text),
+      };
+    });
+}
+
+function parseSeatNum(token) {
+  if (!token) return NaN;
+  if (/^\d+$/.test(token)) return Number(token);
+  if (token === '十') return 10;
+  if (token.startsWith('十') && token.length === 2 && CN_DIGITS[token[1]]) return 10 + CN_DIGITS[token[1]];
+  return CN_DIGITS[token] || NaN;
+}
+
+function findValidTarget(transcript, validTargets) {
+  for (const re of SEAT_PATTERNS) {
+    const match = transcript.match(re);
+    if (!match) continue;
+    const num = parseSeatNum(match[1]);
+    if (Number.isFinite(num) && num > 0) {
+      return validTargets.find((t) => Number(t?.seatNumber) === num) || null;
+    }
+  }
+  return null;
+}
+
+function formatInvalidTargetError(validTargets) {
+  const nums = validTargets.map((t) => Number(t?.seatNumber)).filter((n) => Number.isFinite(n) && n > 0);
+  return nums.length > 0 ? `请说明合法座位号，可选：${nums.join('号、')}号。` : '当前没有可选的合法座位。';
+}
+
+export function parseWerewolfVoiceAction(transcript, game) {
+  const allowed = game?.allowedActions;
+  if (!game?.isHumanTurn || !allowed?.active) {
+    return { ok: false, code: 'NOT_HUMAN_TURN', error: '当前还没有轮到你行动。' };
+  }
+  const clean = String(transcript || '').trim();
+  const action = String(allowed.action || '');
+  const validTargets = Array.isArray(allowed.validTargets) ? allowed.validTargets : [];
+
+  if (action === 'speak' || action === 'last_words' || action === 'wolf_chat') {
+    if ((!clean || /^(?:跳过|过|不发言|skip)$/i.test(clean)) && allowed.canSkip) {
+      return { ok: true, payload: { action, text: '' }, summary: '已跳过。' };
+    }
+    if (!clean) return { ok: false, code: 'EMPTY_SPEECH', error: '请说出你的发言内容。' };
+    return { ok: true, payload: { action, text: clean }, summary: '已提交发言。' };
+  }
+
+  if (action === 'vote' || action === 'wolf_kill' || action === 'seer_check') {
+    const target = findValidTarget(clean, validTargets);
+    if (!target) return { ok: false, code: 'INVALID_TARGET', error: formatInvalidTargetError(validTargets) };
+    return { ok: true, payload: { action, targetSeatId: target.seatId }, summary: `已选择 ${target.seatNumber} 号。` };
+  }
+
+  if (action === 'witch_action') {
+    if (/(?:毒|poison)/i.test(clean) && !/(?:不毒|不用毒)/i.test(clean)) {
+      if (!allowed.canPoison) return { ok: false, code: 'CANNOT_POISON', error: '今晚无法使用毒药。' };
+      const target = findValidTarget(clean, validTargets);
+      if (!target) return { ok: false, code: 'INVALID_TARGET', error: formatInvalidTargetError(validTargets) };
+      return {
+        ok: true,
+        payload: { action: 'witch_action', poisonTargetSeatId: target.seatId },
+        summary: `已对 ${target.seatNumber} 号使用毒药。`,
+      };
+    }
+    if (/(?:救|解药|save)/i.test(clean) && !/(?:不救|不用解药|别救)/i.test(clean)) {
+      if (!allowed.canSave) return { ok: false, code: 'CANNOT_SAVE', error: '今晚无法使用解药。' };
+      return { ok: true, payload: { action: 'witch_action', save: true }, summary: '已使用解药。' };
+    }
+    if (/(?:不用|不救|不毒|跳过|^过$|放弃|skip)/i.test(clean)) {
+      return { ok: true, payload: { action: 'witch_action' }, summary: '本晚不使用药水。' };
+    }
+    return { ok: false, code: 'UNCLEAR_WITCH_ACTION', error: '请说明是否使用解药、毒药（加座位号）或跳过。' };
+  }
+
+  if (action === 'hunter_shoot') {
+    if (/(?:不开枪|不带|放弃|跳过|^过$|skip)/i.test(clean)) {
+      return { ok: true, payload: { action: 'hunter_shoot', targetSeatId: null }, summary: '已放弃开枪。' };
+    }
+    const target = findValidTarget(clean, validTargets);
+    if (!target) return { ok: false, code: 'INVALID_TARGET', error: formatInvalidTargetError(validTargets) };
+    return { ok: true, payload: { action: 'hunter_shoot', targetSeatId: target.seatId }, summary: `已开枪带走 ${target.seatNumber} 号。` };
+  }
+
+  return { ok: false, code: 'UNSUPPORTED_ACTION', error: `暂不支持当前行动：${action || '未知'}。` };
+}
+
+export function buildHumanTurnPrompt(game) {
+  const allowed = game?.allowedActions;
+  if (!game?.isHumanTurn || !allowed?.active) return '';
+  const targets = (Array.isArray(allowed.validTargets) ? allowed.validTargets : []).map((t) => `${t.seatNumber}号`).join('、');
+  switch (allowed.action) {
+    case 'speak': return '轮到你发言了，请说话。';
+    case 'last_words': return '轮到你发表遗言了，请说话。';
+    case 'wolf_chat': return '轮到你在狼人频道发言了，请说话。';
+    case 'vote': return targets ? `轮到你投票了，可选：${targets}。` : '轮到你投票了，请说出座位号。';
+    case 'wolf_kill': return targets ? `狼人请刀人，可选：${targets}。` : '狼人请说明目标座位号。';
+    case 'seer_check': return targets ? `预言家请查验，可选：${targets}。` : '预言家请说明查验座位号。';
+    case 'witch_action': {
+      const opts = [
+        ...(allowed.canSave ? ['救人'] : []),
+        ...(allowed.canPoison ? [targets ? `毒人（可选：${targets}）` : '毒人'] : []),
+        '跳过',
+      ];
+      return `女巫请行动，可以${opts.join('、')}。`;
+    }
+    case 'hunter_shoot':
+      return targets ? `猎人请决定是否开枪，可选：${targets}，或说不开枪。` : '猎人请决定是否开枪。';
+    default: return '轮到你行动了，请说明操作。';
+  }
+}
+
+export function createWerewolfController({
+  werewolfClient,
+  speakItem,
+  emoteMove = null,
+  pollIntervalMs = 2000,
+  logger = console,
+} = {}) {
+  let boundGameId = '';
+  let latestGame = null;
+  let autoStepEnabled = true;
+  let preferHubTtsEnabled = true;
+  let hubTtsDisabled = false;
+  let spokenKeys = new Set();
+  let promptedTurnKey = '';
+  let timer = null;
+  let ticking = false;
+  let tickAbort = null;
+  let bindEpoch = 0;
+
+  const isActive = () => Boolean(boundGameId);
+  const getState = () => ({
+    active: Boolean(boundGameId),
+    gameId: boundGameId,
+    phase: String(latestGame?.phase || ''),
+    round: Number(latestGame?.round || 0),
+    revision: Number(latestGame?.revision || 0),
+    paused: Boolean(latestGame?.paused),
+    isHumanTurn: Boolean(latestGame?.isHumanTurn),
+    mySeatId: String(latestGame?.mySeatId || ''),
+    autoStep: autoStepEnabled,
+    spokenCount: spokenKeys.size,
+  });
+
+  async function emitCue(text, emotion = 'neutral', pan = 0) {
+    if (!text) return;
+    if (typeof emoteMove === 'function') await Promise.resolve(emoteMove({ emotion, pan, item: null })).catch(() => {});
+    if (typeof speakItem === 'function') {
+      await speakItem({ text, voice: MODERATOR_VOICE, emotion, pan, audio: null, contentType: '', item: null });
+    }
+  }
+
+  async function fetchItemTts(item, epoch, signal) {
+    if (!preferHubTtsEnabled || hubTtsDisabled || typeof werewolfClient?.synthesizeGameTts !== 'function') {
+      return { audio: null, contentType: '' };
+    }
+    try {
+      const tts = await werewolfClient.synthesizeGameTts(boundGameId, { text: item.text, seatId: item.seatId, voice: item.voice, signal });
+      if (epoch !== bindEpoch || signal?.aborted) return null;
+      if (tts?.audio) return { audio: tts.audio, contentType: tts.contentType || 'audio/mpeg' };
+      hubTtsDisabled = true;
+    } catch (err) {
+      if (epoch !== bindEpoch || signal?.aborted) return null;
+      logger?.warn?.('[werewolfBridge] Hub TTS failed; falling back to local TTS:', err?.message || err);
+      hubTtsDisabled = true;
+    }
+    return { audio: null, contentType: '' };
+  }
+
+  async function drainPublicItems(game, { epoch, signal } = {}) {
+    if (!game || epoch !== bindEpoch || signal?.aborted) return;
+    for (const item of extractPublicNarrationItems(game)) {
+      if (spokenKeys.has(item.key)) continue;
+      if (epoch !== bindEpoch || signal?.aborted) break;
+      spokenKeys.add(item.key);
+      const tts = await fetchItemTts(item, epoch, signal);
+      if (!tts) break;
+      if (typeof emoteMove === 'function') await Promise.resolve(emoteMove({ emotion: item.emotion, pan: item.pan, item })).catch(() => {});
+      if (typeof speakItem === 'function') {
+        await speakItem({ text: item.text, voice: item.voice, emotion: item.emotion, pan: item.pan, audio: tts.audio, contentType: tts.contentType, item });
+      }
+    }
+  }
+
+  async function maybeAnnounceHumanTurn(game, epoch) {
+    if (epoch !== bindEpoch || !game?.isHumanTurn || !game?.allowedActions?.active) return;
+    const turnKey = `${game.revision ?? ''}:${game.phase ?? ''}:${game.allowedActions.action ?? ''}`;
+    if (promptedTurnKey === turnKey) return;
+    promptedTurnKey = turnKey;
+    await emitCue(buildHumanTurnPrompt(game), 'thinking', 0);
+  }
+
+  async function applyGameUpdate(game, epoch, signal) {
+    if (!game || epoch !== bindEpoch || signal?.aborted) return;
+    latestGame = game;
+    await drainPublicItems(game, { epoch, signal });
+    if (epoch !== bindEpoch || signal?.aborted) return;
+    await maybeAnnounceHumanTurn(game, epoch);
+  }
+
+  function unbindGame() {
+    const previousGameId = boundGameId;
+    bindEpoch += 1;
+    if (timer) { clearInterval(timer); timer = null; }
+    if (tickAbort) { tickAbort.abort(); tickAbort = null; }
+    boundGameId = ''; latestGame = null; spokenKeys = new Set(); promptedTurnKey = ''; hubTtsDisabled = false; ticking = false;
+    return { ok: true, previousGameId };
+  }
+
+  async function tick() {
+    if (!boundGameId || ticking) return;
+    ticking = true;
+    const epoch = bindEpoch;
+    const controller = new AbortController();
+    tickAbort = controller;
+    try {
+      const game = await werewolfClient.getGame(boundGameId, { signal: controller.signal });
+      await applyGameUpdate(game, epoch, controller.signal);
+      if (epoch !== bindEpoch || controller.signal.aborted) return;
+      if (autoStepEnabled && !game?.paused && !game?.isHumanTurn && game?.phase !== 'finished') {
+        const stepRes = await werewolfClient.stepGame(boundGameId, { signal: controller.signal });
+        await applyGameUpdate(stepRes?.game, epoch, controller.signal);
+      }
+    } catch (err) {
+      if (epoch === bindEpoch && !controller.signal.aborted) logger?.warn?.('[werewolfBridge] tick failed:', err?.message || err);
+    } finally {
+      if (tickAbort === controller) tickAbort = null;
+      if (epoch === bindEpoch) ticking = false;
+    }
+  }
+
+  async function bindGame(gameId, { autoStep = true, seedExisting = true, preferHubTts = true } = {}) {
+    const trimmed = typeof gameId === 'string' ? gameId.trim() : '';
+    if (!isValidGameId(trimmed)) return { ok: false, error: `Invalid gameId: ${String(gameId ?? '')}` };
+    unbindGame();
+    let game;
+    try { game = await werewolfClient.getGame(trimmed); } catch (err) { return { ok: false, error: err?.message || String(err) }; }
+    boundGameId = trimmed; latestGame = game; autoStepEnabled = Boolean(autoStep);
+    preferHubTtsEnabled = Boolean(preferHubTts); hubTtsDisabled = false; promptedTurnKey = '';
+    spokenKeys = new Set(seedExisting ? extractPublicNarrationItems(game).map((i) => i.key) : []);
+    timer = setInterval(() => { void tick(); }, Math.max(50, Number(pollIntervalMs) || 2000));
+    if (typeof timer.unref === 'function') timer.unref();
+    if (!seedExisting || game?.isHumanTurn) void tick();
+    return { ok: true, state: getState() };
+  }
+
+  async function stepNow() {
+    if (!boundGameId) return { ok: false, error: 'No werewolf game is bound.' };
+    const epoch = bindEpoch;
+    const res = await werewolfClient.stepGame(boundGameId);
+    if (epoch !== bindEpoch) return { ok: false, error: 'Werewolf game was unbound during step.' };
+    await applyGameUpdate(res?.game, epoch);
+    return { ok: true, stepped: Boolean(res?.stepped), waitingForHuman: Boolean(res?.waitingForHuman), state: getState() };
+  }
+
+  async function handleVoiceInput(transcript) {
+    if (!boundGameId) return { ok: false, handled: false, error: 'No werewolf game is bound.' };
+    const clean = String(transcript || '').trim();
+    if (/^(?:退出|结束|停止|关闭)\s*(?:狼人杀|游戏|播报)/i.test(clean)) {
+      unbindGame();
+      await emitCue('已退出狼人杀模式。', 'neutral', 0);
+      return { ok: true, handled: true, unbound: true };
+    }
+    const epoch = bindEpoch;
+    let game = latestGame;
+    if (typeof werewolfClient?.getGame === 'function') {
+      try {
+        game = await werewolfClient.getGame(boundGameId);
+        if (epoch !== bindEpoch) return { ok: false, handled: true, error: 'Werewolf game was unbound.' };
+        latestGame = game;
+      } catch { /* fall back to cached snapshot */ }
+    }
+    const parsed = parseWerewolfVoiceAction(clean, game);
+    if (!parsed.ok) {
+      await emitCue(parsed.error, 'neutral', 0);
+      return { ok: false, handled: true, error: parsed.error };
+    }
+    const res = await werewolfClient.submitHumanAction(boundGameId, parsed.payload);
+    if (epoch !== bindEpoch) return { ok: false, handled: true, error: 'Werewolf game was unbound.' };
+    if (res?.game) latestGame = res.game;
+    await emitCue(parsed.summary, 'happy', 0);
+    await applyGameUpdate(latestGame, epoch);
+    return { ok: true, handled: true, action: parsed.payload.action, state: getState() };
+  }
+
+  return { bindGame, unbindGame, stepNow, handleVoiceInput, tick, getState, isActive };
+}
