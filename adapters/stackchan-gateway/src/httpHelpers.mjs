@@ -89,6 +89,24 @@ export function checkStageRequestAuth(req, url, { controlToken = '', deviceToken
   return LOOPBACK_ADDRS.has(String(req.socket?.remoteAddress || '').trim());
 }
 
+export function checkDeviceWsAuth(req, url, { deviceToken = '', controlToken = '' } = {}) {
+  const candidate = extractBearerToken(req.headers.authorization)
+    || String(req.headers['x-control-token'] || '').trim()
+    || String(url.searchParams.get('token') || '').trim();
+  if (deviceToken) {
+    if (safeTokenEqual(candidate, deviceToken)) return { authenticated: true, via: 'deviceToken' };
+    if (controlToken && safeTokenEqual(candidate, controlToken)) return { authenticated: true, via: 'controlToken' };
+    return false;
+  }
+  if (controlToken && safeTokenEqual(candidate, controlToken)) {
+    return { authenticated: true, via: 'controlToken' };
+  }
+  if (LOOPBACK_ADDRS.has(String(req.socket?.remoteAddress || '').trim())) {
+    return { authenticated: true, loopback: true };
+  }
+  return false;
+}
+
 export function checkControlRequestAuth(req, res, { controlToken = '' } = {}) {
   if (controlToken) {
     const provided = extractBearerToken(req.headers.authorization) || String(req.headers['x-control-token'] || '').trim();
@@ -162,6 +180,7 @@ export function createGatewayHttpHandler({
   getStatus,
   getPipelineMode,
   setPipelineMode,
+  setDevicePipelineMode,
   pipelineModes,
   sessionRouter,
   werewolf,
@@ -218,7 +237,11 @@ export function createGatewayHttpHandler({
           const handlers = {
             '/control/session': () => sessionRouter.bindSession(body.sessionId, { alias: body.alias || '', reason: body.reason || 'control_api' }),
             '/control/aliases': () => sessionRouter.setAlias(body.alias, body.sessionId),
-            '/control/mode': () => setPipelineMode(body.mode),
+            '/control/mode': () => (
+              body.deviceId !== undefined && body.deviceId !== null && String(body.deviceId).trim() !== '' && typeof setDevicePipelineMode === 'function'
+                ? setDevicePipelineMode(String(body.deviceId).trim(), body.mode)
+                : setPipelineMode(body.mode)
+            ),
             '/control/speak': () => speak(body),
             '/control/speech': () => setSpeechProvider(body.provider),
             '/control/photo': () => capturePhoto(body),

@@ -159,6 +159,22 @@ Key container environment variables:
 - `HUB_URL=https://<your-hub-host>`, `HUB_HOST_TOKEN=<registered-host-token>`, `STACKCHAN_SPEECH_PROVIDER=hub`
 - Liveness/readiness probe: `GET /healthz` (alias for `GET /health`).
 
+### Post-Deploy Cloud Smoke Test (Zero Impact on Live Devices)
+
+Individual WebSocket connections can run in an isolated per-device `echo` or `stt_only` mode via `/ws?deviceId=<id>&pipelineMode=echo` (authenticated with `STACKCHAN_DEVICE_TOKEN` or `STACKCHAN_CONTROL_TOKEN`) or `POST /control/mode` with `{"deviceId":"<id>","mode":"echo"}`. The override is scoped strictly to that connection and automatically removed on disconnect, leaving live StackChan devices in global `agent` mode.
+
+Run the post-deploy smoke test against a deployed gateway (tokens are read strictly from environment variables and never printed):
+
+```bash
+STACKCHAN_DEVICE_TOKEN="..." STACKCHAN_OTA_TOKEN="..." \
+  node adapters/stackchan-gateway/scripts/smoke-cloud.mjs \
+    --url https://<your-gateway-host> \
+    --mode echo \
+    --audio /path/to/short-speech.wav
+```
+
+Use `--mode stt_only --allow-empty-stt` to run without a speech fixture (verifies `/health`, per-device mode isolation, VAD RMS diagnostics, STT round-trip, and disconnect cleanup).
+
 ## Hub Device Control Plane Sync & Online Auto-Update
 
 When both `HUB_URL` and `HUB_HOST_TOKEN` are configured, `src/hubDeviceSync.mjs` sends periodic heartbeats to `POST <HUB_URL>/api/devices/heartbeat` (authenticated with `X-Hub-Host-Token`) and executes queued remote commands (`bind_session`, `bind_werewolf`, `unbind_werewolf`, `speak`, `capture_photo`, `stage_show`, `stage_control`, `trigger_update`).

@@ -13,16 +13,20 @@ import { speakToDevice as deliverSpeechToDevice } from './deviceSpeaker.mjs';
 import { createAutoListenVad } from './vad.mjs';
 import { getVoiceCommandCatalog, parseLayer1VoiceCommand, executeLayer1VoiceCommand, dispatchTurnWithPhaseFollow } from './voiceCommands.mjs';
 import {
-  LOOPBACK_ADDRS,
-  safeTokenEqual,
-  extractBearerToken,
   parseAllowedMacSet,
   checkStageRequestAuth,
+  checkDeviceWsAuth,
   checkControlRequestAuth,
   createGatewayHttpHandler,
 } from './httpHelpers.mjs';
+import {
+  PIPELINE_MODES,
+  normalizePipelineMode,
+  extractRequestedPipelineMode,
+  createPipelineModeController,
+} from './pipelineMode.mjs';
 
-export const PIPELINE_MODES = Object.freeze(['agent', 'echo', 'stt_only']);
+export { PIPELINE_MODES };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function createStackChanGateway(options = {}) {
@@ -65,8 +69,12 @@ export function createStackChanGateway(options = {}) {
   const allowedMacSet = parseAllowedMacSet(allowedDeviceMacs);
   const stage = stageHub || createStageHub({ mediaDir: stageMediaDir });
   const devices = new Map();
-  const initialMode = String(pipelineMode || 'agent').trim().toLowerCase();
-  let activePipelineMode = PIPELINE_MODES.includes(initialMode) ? initialMode : 'agent';
+  const {
+    getPipelineMode,
+    setPipelineMode,
+    getDevicePipelineMode,
+    setDevicePipelineMode,
+  } = createPipelineModeController({ initialMode: pipelineMode, devices });
   const lastDiagnostics = {
     lastSttText: '',
     lastSttAt: null,
@@ -143,24 +151,15 @@ export function createStackChanGateway(options = {}) {
     ? speechProvider.setProvider(provider, opts)
     : { ok: false, error: 'Current speech provider does not support runtime switching.' });
 
-  const getPipelineMode = () => activePipelineMode;
-
-  function setPipelineMode(nextMode) {
-    const normalized = String(nextMode || '').trim().toLowerCase();
-    if (!PIPELINE_MODES.includes(normalized)) {
-      return { ok: false, error: `mode must be one of: ${PIPELINE_MODES.join(', ')}.` };
-    }
-    activePipelineMode = normalized;
-    return { ok: true, mode: activePipelineMode, modes: PIPELINE_MODES };
-  }
-
   function getStatus() {
     return {
       ok: true,
-      pipelineMode: activePipelineMode,
+      pipelineMode: getPipelineMode(),
       connectedDevices: Array.from(devices.values()).map((d) => ({
         deviceId: d.id,
         mode: d.mode,
+        pipelineMode: getDevicePipelineMode(d),
+        pipelineModeOverride: d.pipelineModeOverride || null,
         listening: d.listening,
         protocolVersion: d.protocolVersion ?? null,
         usesStackChanFrames: d.usesStackChanFrames ?? null,
@@ -475,19 +474,23 @@ export function createStackChanGateway(options = {}) {
         return;
       }
 
-      if (activePipelineMode === 'stt_only') {
+      const effectivePipelineMode = getDevicePipelineMode(device);
+
+      if (effectivePipelineMode === 'stt_only') {
         device.conn.sendJson(buildEmotionMessage('neutral'));
         return;
       }
 
-      if (activePipelineMode === 'echo') {
+      if (effectivePipelineMode === 'echo') {
         const echoText = `听到你说：${transcript}`;
-        stage.updateSubtitle({
-          author: 'StackChan (Echo)',
-          text: echoText,
-          emotion: 'happy',
-          session: sessionRouter.getActiveSession(),
-        });
+        if (!device.pipelineModeOverride) {
+          stage.updateSubtitle({
+            author: 'StackChan (Echo)',
+            text: echoText,
+            emotion: 'happy',
+            session: sessionRouter.getActiveSession(),
+          });
+        }
         await speakToDevice(device, echoText, { emotion: 'happy', signal: abortController.signal });
         return;
       }
@@ -574,6 +577,10 @@ export function createStackChanGateway(options = {}) {
       if (Number.isFinite(Number(ap?.sample_rate))) device.audioSampleRate = Number(ap.sample_rate);
       if (Number.isFinite(Number(ap?.channels))) device.audioChannels = Number(ap.channels);
       if (Number.isFinite(Number(ap?.frame_duration))) device.audioFrameDurationMs = Number(ap.frame_duration);
+      if (msg.pipelineMode) {
+        const requestedMode = normalizePipelineMode(msg.pipelineMode);
+        if (requestedMode) device.pipelineModeOverride = requestedMode;
+      }
       device.conn.sendJson(buildHelloReply({
         sessionId: sessionRouter.getActiveSession().sessionId || 'unbound',
         version: msg.version,
@@ -653,6 +660,7 @@ export function createStackChanGateway(options = {}) {
     getStatus,
     getPipelineMode,
     setPipelineMode,
+    setDevicePipelineMode,
     pipelineModes: PIPELINE_MODES,
     sessionRouter,
     werewolf,
@@ -684,19 +692,11 @@ export function createStackChanGateway(options = {}) {
   const wss = createWebSocketServer({
     httpServer,
     pathMatcher: (p) => p === '/ws' || p === '/stackChan/ws' || p === '/stage/ws',
-    authenticate: (req, url) => {
-      if (url.pathname === '/stage/ws') {
-        return checkStageAuth(req, url) ? { authenticated: true, stage: true } : false;
-      }
-      if (cleanDeviceToken) {
-        const candidate = extractBearerToken(req.headers.authorization) || String(url.searchParams.get('token') || '').trim();
-        return safeTokenEqual(candidate, cleanDeviceToken) ? { authenticated: true } : false;
-      }
-      if (LOOPBACK_ADDRS.has(String(req.socket?.remoteAddress || '').trim())) {
-        return { authenticated: true, loopback: true };
-      }
-      return false;
-    },
+    authenticate: (req, url) => (
+      url.pathname === '/stage/ws'
+        ? (checkStageAuth(req, url) ? { authenticated: true, stage: true } : false)
+        : checkDeviceWsAuth(req, url, { deviceToken: cleanDeviceToken, controlToken: cleanControlToken })
+    ),
   });
 
   wss.on('connection', (conn) => {
@@ -712,11 +712,22 @@ export function createStackChanGateway(options = {}) {
       });
       return;
     }
+    const rawPipelineMode = extractRequestedPipelineMode(conn.url, conn.req);
+    let pipelineModeOverride = null;
+    if (rawPipelineMode) {
+      const normalizedMode = normalizePipelineMode(rawPipelineMode);
+      if (!normalizedMode) {
+        conn.close(1008, `Invalid pipelineMode; expected one of: ${PIPELINE_MODES.join(', ')}`);
+        return;
+      }
+      pipelineModeOverride = normalizedMode;
+    }
     const id = String(conn.url.searchParams.get('deviceId') || conn.req.headers['x-device-id'] || '').trim() || conn.id;
     const device = {
       id,
       conn,
       mode: 'manual',
+      pipelineModeOverride,
       protocolVersion: null,
       usesStackChanFrames: conn.url.pathname === '/stackChan/ws' ? true : null,
       audioFormat: '',
@@ -740,6 +751,7 @@ export function createStackChanGateway(options = {}) {
     conn.on('close', () => {
       stopDeviceVad(device);
       device.listening = false;
+      device.pipelineModeOverride = null;
       device.activeTurnAbort?.abort(new Error('Device disconnected'));
       if (devices.get(id) === device) devices.delete(id);
     });
@@ -760,7 +772,7 @@ export function createStackChanGateway(options = {}) {
   });
 
   return {
-    start, stop, getStatus, getSpeechProvider, setSpeechProvider, getPipelineMode, setPipelineMode, bindSession, bindCompute,
+    start, stop, getStatus, getSpeechProvider, setSpeechProvider, getPipelineMode, setPipelineMode, setDevicePipelineMode, bindSession, bindCompute,
     speak, capturePhoto, emoteMove, bindWerewolf: werewolf.bindGame, unbindWerewolf,
     stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
     stageShow: stage.show, stageControl: stage.control, getStageState: stage.getState,
