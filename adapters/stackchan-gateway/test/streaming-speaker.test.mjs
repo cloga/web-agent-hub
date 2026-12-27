@@ -1,0 +1,200 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildVoiceTurnPrompt,
+  splitCompletedStreamingSentences,
+  createStreamingSpeaker,
+} from '../src/streamingSpeaker.mjs';
+import { createHubClient } from '../src/hubClient.mjs';
+
+test('buildVoiceTurnPrompt prepends concise spoken-style hint and supports opt-out', () => {
+  const hinted = buildVoiceTurnPrompt('今天天气怎么样');
+  assert.match(hinted, /\[StackChan 语音对话\]/);
+  assert.match(hinted, /今天天气怎么样$/);
+  assert.equal(buildVoiceTurnPrompt('今天天气怎么样', { enabled: false }), '今天天气怎么样');
+  assert.equal(buildVoiceTurnPrompt('   '), '');
+});
+
+test('splitCompletedStreamingSentences splits only on confirmed boundaries and holds unclosed code blocks', () => {
+  assert.deepEqual(splitCompletedStreamingSentences('正在查'), { readyRaw: '', remainder: '正在查' });
+  assert.deepEqual(splitCompletedStreamingSentences('今天晴天。明天有'), {
+    readyRaw: '今天晴天。',
+    remainder: '明天有',
+  });
+  assert.deepEqual(splitCompletedStreamingSentences('Hello world. Next'), {
+    readyRaw: 'Hello world.',
+    remainder: ' Next',
+  });
+  assert.deepEqual(splitCompletedStreamingSentences('先看代码：\n```js\nconst a = 1;'), {
+    readyRaw: '',
+    remainder: '先看代码：\n```js\nconst a = 1;',
+  });
+  assert.deepEqual(splitCompletedStreamingSentences('先看代码：\n```js\nconst a = 1;\n```\n搞定了。'), {
+    readyRaw: '先看代码：\n```js\nconst a = 1;\n```\n搞定了。',
+    remainder: '',
+  });
+});
+
+test('createStreamingSpeaker jump-starts TTS on first sentence before finish() and appends missing final tail', async () => {
+  const sentJson = [];
+  const synthCalls = [];
+  const feedbackStates = [];
+  const device = {
+    id: 'dev-1',
+    usesStackChanFrames: true,
+    conn: {
+      readyState: 'open',
+      sendJson: (msg) => sentJson.push(msg),
+      sendBinary: () => {},
+    },
+  };
+  const speechProvider = {
+    configured: true,
+    async synthesize(sentence) {
+      synthCalls.push(sentence);
+      return { audio: Buffer.from('mock-audio') };
+    },
+  };
+  const audioCodec = {
+    async encodeToOpusPackets() {
+      return [Buffer.from([0xf8, 0x01, 0x02])];
+    },
+  };
+  const hardwareCtrl = {
+    setFeedbackState: (_dev, state) => feedbackStates.push(state),
+  };
+
+  const speaker = createStreamingSpeaker({
+    device,
+    emotion: 'happy',
+    speechProvider,
+    audioCodec,
+    downlinkPacing: false,
+    hardwareCtrl,
+  });
+
+  speaker.pushDelta({ delta: '第一句已经好了。第二句正', textEpoch: 0, textEnd: 12 });
+  // Wait briefly for the streaming worker to synthesize and emit sentence 1 before finish()
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.deepEqual(synthCalls, ['第一句已经好了。']);
+  assert.ok(sentJson.some((m) => m.type === 'tts' && m.state === 'start'));
+  assert.ok(sentJson.some((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text === '第一句已经好了。'));
+  assert.ok(!sentJson.some((m) => m.type === 'tts' && m.state === 'stop'));
+  assert.deepEqual(feedbackStates, ['speaking']);
+
+  let fallbackCalled = false;
+  // Simulate finalContent containing the tail whose last WS delta was dropped
+  const res = await speaker.finish('第一句已经好了。第二句正在收尾。', {
+    fallbackSpeak: async () => { fallbackCalled = true; },
+  });
+  assert.equal(fallbackCalled, false);
+  assert.equal(res.streamed, true);
+  assert.equal(res.spokenSentences, 2);
+  assert.deepEqual(synthCalls, ['第一句已经好了。', '第二句正在收尾。']);
+  assert.equal(sentJson.filter((m) => m.type === 'tts' && m.state === 'start').length, 1);
+  assert.equal(sentJson.filter((m) => m.type === 'tts' && m.state === 'stop').length, 1);
+});
+
+test('createStreamingSpeaker falls back cleanly to finalContent when opening prefix was missed', async () => {
+  const synthCalls = [];
+  const device = {
+    id: 'dev-2',
+    conn: { readyState: 'open', sendJson: () => {}, sendBinary: () => {} },
+  };
+  const speaker = createStreamingSpeaker({
+    device,
+    speechProvider: {
+      configured: true,
+      async synthesize(sentence) { synthCalls.push(sentence); return { audio: Buffer.from('a') }; },
+    },
+    downlinkPacing: false,
+  });
+
+  // textEnd (20) > delta.length (4) means we joined mid-stream and missed the prefix
+  speaker.pushDelta({ delta: '半截句。', textEpoch: 0, textEnd: 20 });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(synthCalls.length, 0);
+
+  let fallbackText = '';
+  const res = await speaker.finish('完整的一句话。', {
+    fallbackSpeak: async (txt) => {
+      fallbackText = txt;
+      return { spokenSentences: 1, sentPackets: 2 };
+    },
+  });
+  assert.equal(res.streamed, false);
+  assert.equal(fallbackText, '完整的一句话。');
+});
+
+test('hubClient.subscribeTurnDeltas negotiates Web PubSub, joins session group, and filters turn.delta by turnId', async () => {
+  const sentFrames = [];
+  const listeners = new Map();
+  let closed = false;
+
+  class MockWebSocket {
+    constructor(url, protocol) {
+      this.url = url;
+      this.protocol = protocol;
+      this.readyState = 1;
+      queueMicrotask(() => {
+        for (const fn of listeners.get('open') || []) fn();
+      });
+    }
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }
+    send(data) {
+      sentFrames.push(JSON.parse(data));
+    }
+    close() {
+      closed = true;
+      this.readyState = 3;
+    }
+  }
+
+  const client = createHubClient({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'host-tok',
+    WebSocketImpl: MockWebSocket,
+    fetchImpl: async (url) => {
+      assert.equal(url, 'https://hub.example.test/api/pubsub/negotiate');
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          mode: 'webpubsub',
+          protocol: 'json.webpubsub.azure.v1',
+          url: 'wss://wps.example.test/client/hubs/hub',
+        }),
+      };
+    },
+  });
+
+  const received = [];
+  const sub = await client.subscribeTurnDeltas('s_123', 't_abc', {
+    onDelta: (ev) => received.push(ev),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.deepEqual(sentFrames, [{ type: 'joinGroup', group: 'session:s_123', ackId: 1 }]);
+
+  const emitMessage = (obj) => {
+    for (const fn of listeners.get('message') || []) {
+      fn({ data: JSON.stringify(obj) });
+    }
+  };
+  emitMessage({
+    type: 'message',
+    data: { type: 'turn.delta', sessionId: 's_123', turnId: 't_other', payload: { delta: 'ignore', textEpoch: 0, textEnd: 6 } },
+  });
+  emitMessage({
+    type: 'message',
+    data: { type: 'turn.delta', sessionId: 's_123', turnId: 't_abc', payload: { delta: '你好。', textEpoch: 0, textEnd: 3 } },
+  });
+
+  assert.deepEqual(received, [{ delta: '你好。', textEpoch: 0, textEnd: 3 }]);
+  sub.close();
+  assert.equal(closed, true);
+});

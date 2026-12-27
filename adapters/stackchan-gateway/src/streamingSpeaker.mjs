@@ -1,0 +1,351 @@
+import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage } from './protocol.mjs';
+import { extractSpokenSentences } from './spokenFilter.mjs';
+import { prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
+
+export const VOICE_TURN_PROMPT_PREFIX =
+  '[StackChan 语音对话] 请保持正常思考深度，但回复请用自然口语、直接给结论（优先 1~3 句，避免长列表、表格和 Markdown 格式）；如需展示长内容请简述要点并提示在网页端查看。';
+
+export function buildVoiceTurnPrompt(transcript, { enabled = true } = {}) {
+  const clean = String(transcript || '').trim();
+  if (!clean) return '';
+  if (!enabled) return clean;
+  return `${VOICE_TURN_PROMPT_PREFIX}\n\n用户语音：${clean}`;
+}
+
+export function splitCompletedStreamingSentences(buffer) {
+  const text = String(buffer || '');
+  if (!text) return { readyRaw: '', remainder: '' };
+
+  // Never split inside an unclosed fenced code block
+  const fenceMatches = text.match(/```/g);
+  if (fenceMatches && fenceMatches.length % 2 === 1) {
+    return { readyRaw: '', remainder: text };
+  }
+
+  let cutIndex = -1;
+  let lineStart = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '。' || ch === '！' || ch === '？' || ch === '!' || ch === '?') {
+      cutIndex = i + 1;
+    } else if (ch === '.' && i + 1 < text.length && /\s/.test(text[i + 1])) {
+      cutIndex = i + 1;
+    } else if (ch === '\n') {
+      const line = text.slice(lineStart, i).trim();
+      if (line.length >= 12 && /[\p{L}\p{N}]/u.test(line)) {
+        cutIndex = i + 1;
+      }
+      lineStart = i + 1;
+    }
+  }
+
+  if (cutIndex <= 0) return { readyRaw: '', remainder: text };
+  return {
+    readyRaw: text.slice(0, cutIndex),
+    remainder: text.slice(cutIndex),
+  };
+}
+
+export function createStreamingSpeaker({
+  device,
+  emotion = 'happy',
+  style = '',
+  voice = '',
+  volume = null,
+  signal = null,
+  speechProvider = null,
+  audioCodec = null,
+  downlinkPacing = true,
+  downlinkPrebufferFrames = 5,
+  hardwareCtrl = null,
+  lastDiagnostics = null,
+  logger = console,
+  maxSentences = 8,
+  maxChars = 600,
+} = {}) {
+  let activeEpoch = 0;
+  let epochRawReceived = 0;
+  let epochFullText = '';
+  let missedPrefix = false;
+  let pendingRaw = '';
+  let startedTts = false;
+  let stoppedTts = false;
+  let spokenSentences = 0;
+  let spokenChars = 0;
+  let sentPackets = 0;
+  let finishing = false;
+
+  const queue = []; // Array<{ sentence: string, prep: Promise<{ audio, preparedPackets, error? }> }>
+  let wakeWorker = null;
+  let workerPromise = null;
+
+  const canSynth = Boolean(speechProvider?.configured && typeof speechProvider.synthesize === 'function');
+  const synthOpts = voice ? { style, voice } : { style };
+  const downlinkOpts = {
+    encodeFrame: encodeStackChanFrame,
+    opusMsgType: STACKCHAN_MSG.OPUS,
+    codec: audioCodec,
+    volume,
+    signal,
+    logger,
+    pacing: downlinkPacing,
+    prebufferFrames: downlinkPrebufferFrames,
+  };
+
+  function prepareSentence(sentence) {
+    if (!canSynth || signal?.aborted || device?.conn?.readyState !== 'open') {
+      return Promise.resolve({ audio: null, preparedPackets: null });
+    }
+    return (async () => {
+      try {
+        const synth = await speechProvider.synthesize(sentence, synthOpts);
+        if (signal?.aborted || device?.conn?.readyState !== 'open' || !synth?.audio?.length) {
+          return { audio: null, preparedPackets: null };
+        }
+        const preparedPackets = await prepareDownlinkPackets(device, synth.audio, { codec: audioCodec, volume, logger });
+        return { audio: synth.audio, preparedPackets };
+      } catch (err) {
+        return { audio: null, preparedPackets: null, error: err };
+      }
+    })();
+  }
+
+  function ensureTtsStarted() {
+    if (startedTts || signal?.aborted || device?.conn?.readyState !== 'open') return;
+    startedTts = true;
+    hardwareCtrl?.setFeedbackState?.(device, emotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false });
+    if (emotion) device.conn.sendJson(buildEmotionMessage(emotion));
+    device.conn.sendJson(buildTtsState('start'));
+  }
+
+  function ensureTtsStopped() {
+    if (!startedTts || stoppedTts) return;
+    stoppedTts = true;
+    if (device?.conn?.readyState === 'open') {
+      device.conn.sendJson(buildTtsState('stop'));
+    }
+  }
+
+  function notifyWorker() {
+    if (wakeWorker) {
+      const resolve = wakeWorker;
+      wakeWorker = null;
+      resolve();
+    }
+  }
+
+  function startWorkerIfNeeded() {
+    if (workerPromise) return;
+    workerPromise = (async () => {
+      try {
+        while (true) {
+          if (signal?.aborted || device?.conn?.readyState !== 'open') break;
+          if (queue.length === 0) {
+            if (finishing) break;
+            await new Promise((resolve) => {
+              wakeWorker = resolve;
+              if (signal) {
+                if (signal.aborted) {
+                  wakeWorker = null;
+                  resolve();
+                } else {
+                  signal.addEventListener('abort', () => {
+                    if (wakeWorker === resolve) {
+                      wakeWorker = null;
+                      resolve();
+                    }
+                  }, { once: true });
+                }
+              }
+            });
+            continue;
+          }
+
+          const item = queue.shift();
+          const prepared = await item.prep;
+          if (signal?.aborted || device?.conn?.readyState !== 'open') break;
+          ensureTtsStarted();
+          device.conn.sendJson(buildTtsState('sentence_start', item.sentence));
+          if (prepared.error) {
+            if (lastDiagnostics) lastDiagnostics.lastError = String(prepared.error?.message || prepared.error).slice(0, 200);
+            logger.warn?.(`[stackchan-gateway] Streaming TTS synthesis failed: ${prepared.error?.message || prepared.error}`);
+          } else if (prepared.audio?.length > 0) {
+            sentPackets += await sendDownlinkAudio(device, prepared.audio, {
+              ...downlinkOpts,
+              preparedPackets: prepared.preparedPackets,
+            });
+          }
+          if (signal?.aborted || device?.conn?.readyState !== 'open') break;
+          device.conn.sendJson(buildTtsState('sentence_end', item.sentence));
+          spokenSentences += 1;
+        }
+      } finally {
+        if (startedTts && (finishing || signal?.aborted || device?.conn?.readyState !== 'open')) {
+          ensureTtsStopped();
+        }
+      }
+    })();
+  }
+
+  function enqueueRawChunk(rawChunk) {
+    if (!rawChunk || signal?.aborted || spokenSentences + queue.length >= maxSentences) return 0;
+    const remainingSentences = Math.max(0, maxSentences - (spokenSentences + queue.length));
+    const remainingChars = Math.max(0, maxChars - spokenChars);
+    if (remainingSentences === 0 || remainingChars <= 0) return 0;
+    const { sentences } = extractSpokenSentences(rawChunk, {
+      maxSentences: remainingSentences,
+      maxChars: remainingChars,
+    });
+    let added = 0;
+    for (const sentence of sentences) {
+      if (!sentence) continue;
+      if (spokenSentences + queue.length >= maxSentences) break;
+      spokenChars += sentence.length + 1;
+      queue.push({ sentence, prep: prepareSentence(sentence) });
+      added += 1;
+    }
+    if (added > 0) {
+      startWorkerIfNeeded();
+      notifyWorker();
+    }
+    return added;
+  }
+
+  function pushDelta({ delta = '', textEpoch = activeEpoch, textEnd = null } = {}) {
+    if (finishing || missedPrefix || signal?.aborted) return;
+    const nextEpoch = Number.isFinite(Number(textEpoch)) ? Number(textEpoch) : activeEpoch;
+    if (nextEpoch !== activeEpoch) {
+      // Flush any finished text from the prior epoch before switching
+      if (pendingRaw.trim()) {
+        enqueueRawChunk(pendingRaw);
+      }
+      pendingRaw = '';
+      epochRawReceived = 0;
+      epochFullText = '';
+      activeEpoch = nextEpoch;
+    }
+    if (typeof delta !== 'string' || !delta) return;
+    if (epochRawReceived === 0 && Number.isFinite(Number(textEnd)) && Number(textEnd) > delta.length) {
+      // Joined mid-stream and missed the opening characters: fall back to finalContent cleanly
+      if (!startedTts && queue.length === 0 && spokenSentences === 0) {
+        missedPrefix = true;
+        return;
+      }
+    }
+    epochRawReceived += delta.length;
+    epochFullText += delta;
+    pendingRaw += delta;
+    const { readyRaw, remainder } = splitCompletedStreamingSentences(pendingRaw);
+    if (readyRaw) {
+      pendingRaw = remainder;
+      enqueueRawChunk(readyRaw);
+    }
+  }
+
+  async function finish(finalContent, { fallbackSpeak } = {}) {
+    const hasStreamedAny = startedTts || queue.length > 0 || spokenSentences > 0;
+    if (!hasStreamedAny) {
+      finishing = true;
+      notifyWorker();
+      if (workerPromise) await workerPromise;
+      if (!signal?.aborted && typeof fallbackSpeak === 'function') {
+        const res = await fallbackSpeak(finalContent);
+        return { streamed: false, ...(res || {}) };
+      }
+      return { streamed: false, spokenSentences: 0, sentPackets: 0 };
+    }
+
+    const cleanFinal = String(finalContent || '');
+    if (epochFullText && cleanFinal.startsWith(epochFullText) && cleanFinal.length > epochFullText.length) {
+      pendingRaw += cleanFinal.slice(epochFullText.length);
+    }
+    if (pendingRaw.trim() && !signal?.aborted) {
+      enqueueRawChunk(pendingRaw);
+      pendingRaw = '';
+    }
+    finishing = true;
+    notifyWorker();
+    if (workerPromise) await workerPromise;
+    ensureTtsStopped();
+    return { streamed: true, spokenSentences, sentPackets };
+  }
+
+  function abort() {
+    finishing = true;
+    notifyWorker();
+    ensureTtsStopped();
+  }
+
+  return {
+    pushDelta,
+    finish,
+    abort,
+    hasStreamed: () => startedTts || queue.length > 0 || spokenSentences > 0,
+  };
+}
+
+export async function runStreamingTurnReply({
+  hubClient,
+  sessionId,
+  turnId,
+  device,
+  signal,
+  stage,
+  sessionRouter,
+  speakToDevice,
+  speechProvider,
+  audioCodec,
+  volume,
+  downlinkPacing,
+  downlinkPrebufferFrames,
+  hardwareCtrl,
+  lastDiagnostics,
+  logger,
+}) {
+  const streamingSpeaker = createStreamingSpeaker({
+    device,
+    emotion: 'happy',
+    volume,
+    signal,
+    speechProvider,
+    audioCodec,
+    downlinkPacing,
+    downlinkPrebufferFrames,
+    hardwareCtrl,
+    lastDiagnostics,
+    logger,
+  });
+  const deltaSub = typeof hubClient.subscribeTurnDeltas === 'function'
+    ? await hubClient.subscribeTurnDeltas(sessionId, turnId, {
+      onDelta: (ev) => streamingSpeaker.pushDelta(ev),
+      signal,
+    })
+    : null;
+  let reply;
+  try {
+    reply = await hubClient.waitForTurnReply(sessionId, turnId, { signal });
+  } finally {
+    deltaSub?.close?.();
+  }
+  if (signal?.aborted || reply.status === 'aborted') {
+    streamingSpeaker.abort();
+    return { reply, completed: false };
+  }
+  if (reply.status !== 'completed' || !reply.content) {
+    streamingSpeaker.abort();
+    if (!streamingSpeaker.hasStreamed()) {
+      await speakToDevice(device, '抱歉，助手暂时没有返回结果。', { emotion: 'sad', signal });
+    }
+    return { reply, completed: false };
+  }
+  stage.updateSubtitle({
+    author: 'StackChan',
+    text: reply.content,
+    emotion: 'happy',
+    session: sessionRouter.getActiveSession(),
+  });
+  await streamingSpeaker.finish(reply.content, {
+    fallbackSpeak: (text) => speakToDevice(device, text, { emotion: 'happy', signal }),
+  });
+  return { reply, completed: true };
+}

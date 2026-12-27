@@ -26,6 +26,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/spokenFilter.mjs',
   'src/stageHub.mjs',
   'src/stagePage.mjs',
+  'src/streamingSpeaker.mjs',
   'src/supervisor.mjs',
   'src/vad.mjs',
   'src/visionBuffer.mjs',

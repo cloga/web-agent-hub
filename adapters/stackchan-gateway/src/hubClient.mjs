@@ -60,8 +60,9 @@ export function createHubClient({
   cookie = '',
   hostToken = '',
   fetchImpl = globalThis.fetch,
+  WebSocketImpl = globalThis.WebSocket,
   timeoutMs = 15_000,
-  pollIntervalMs = 1000,
+  pollIntervalMs = 250,
   turnTimeoutMs = 120_000,
 } = {}) {
   const base = String(hubUrl || '').trim().replace(/\/+$/, '');
@@ -238,8 +239,120 @@ export function createHubClient({
         return { status: 'timeout', content: '', message: null };
       }
 
-      await sleepWithSignal(Math.min(Math.max(10, Number(interval) || 1000), remaining), signal);
+      await sleepWithSignal(Math.min(Math.max(10, Number(interval) || 250), remaining), signal);
     }
+  }
+
+  async function subscribeTurnDeltas(sessionId, turnId, { onDelta, signal } = {}) {
+    const noop = { close() {} };
+    if (!base || typeof WebSocketImpl !== 'function' || typeof onDelta !== 'function' || signal?.aborted) {
+      return noop;
+    }
+    let safeId;
+    try {
+      safeId = assertSafeSessionId(sessionId);
+    } catch {
+      return noop;
+    }
+    let neg;
+    try {
+      neg = await requestJson('/api/pubsub/negotiate', {
+        method: 'POST',
+        body: { sessionId: safeId },
+        signal,
+      });
+    } catch {
+      return noop;
+    }
+    if (!neg || neg.mode !== 'webpubsub' || !neg.url || signal?.aborted) {
+      return noop;
+    }
+
+    let ws;
+    try {
+      ws = new WebSocketImpl(neg.url, neg.protocol || 'json.webpubsub.azure.v1');
+    } catch {
+      return noop;
+    }
+
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      try {
+        if (ws.readyState === 0 || ws.readyState === 1) ws.close();
+      } catch {
+        // Ignore close errors during teardown
+      }
+    };
+
+    const onAbort = () => close();
+    if (signal) {
+      if (signal.aborted) {
+        close();
+        return noop;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const handleOpen = () => {
+      if (closed) return;
+      try {
+        ws.send(JSON.stringify({ type: 'joinGroup', group: `session:${safeId}`, ackId: 1 }));
+      } catch {
+        close();
+      }
+    };
+
+    const handleMessage = (event) => {
+      if (closed) return;
+      const rawData = typeof event === 'string' ? event : (event?.data ?? event);
+      let frame;
+      try {
+        frame = typeof rawData === 'string' ? JSON.parse(rawData) : rawData;
+      } catch {
+        return;
+      }
+      if (!frame || frame.type !== 'message') return;
+      const env = typeof frame.data === 'string' ? (() => { try { return JSON.parse(frame.data); } catch { return null; } })() : frame.data;
+      if (!env || env.type !== 'turn.delta') return;
+      if (turnId && env.turnId && env.turnId !== turnId) return;
+      if (env.sessionId && env.sessionId !== safeId) return;
+      const payload = env.payload && typeof env.payload === 'object' ? env.payload : {};
+      try {
+        onDelta({
+          delta: typeof payload.delta === 'string' ? payload.delta : '',
+          textEpoch: payload.textEpoch,
+          textEnd: payload.textEnd,
+        });
+      } catch {
+        // Keep subscription resilient if caller callback throws
+      }
+    };
+
+    const handleCloseOrError = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      closed = true;
+    };
+
+    if (typeof ws.addEventListener === 'function') {
+      ws.addEventListener('open', handleOpen);
+      ws.addEventListener('message', handleMessage);
+      ws.addEventListener('close', handleCloseOrError);
+      ws.addEventListener('error', handleCloseOrError);
+    } else if (typeof ws.on === 'function') {
+      ws.on('open', handleOpen);
+      ws.on('message', handleMessage);
+      ws.on('close', handleCloseOrError);
+      ws.on('error', handleCloseOrError);
+    }
+
+    return {
+      close() {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        close();
+      },
+    };
   }
 
   async function createSession({ hostId, title = 'StackChan' } = {}) {
@@ -273,5 +386,6 @@ export function createHubClient({
     stopTurn,
     listMessages,
     waitForTurnReply,
+    subscribeTurnDeltas,
   };
 }
