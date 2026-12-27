@@ -1,0 +1,454 @@
+export const STAGE_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https: http: data:; media-src 'self' https: http:; connect-src 'self' ws: wss:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
+
+export function renderStageHtml() {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="mobile-web-app-capable" content="yes">
+  <title>StackChan Stage</title>
+  <link rel="stylesheet" href="/stage/styles.css">
+  <script src="/stage/app.js" defer></script>
+</head>
+<body>
+  <div id="stage-root" class="stage-shell">
+    <header class="stage-topbar">
+      <div class="topbar-left"><span id="conn-dot" class="conn-dot"></span><span id="conn-label" class="conn-label">连接中...</span></div>
+      <div class="topbar-right"><span id="session-badge" class="pill-badge hidden"></span><span id="mode-badge" class="pill-badge">待机</span></div>
+    </header>
+    <main id="stage-main" class="stage-main"></main>
+    <footer id="subtitle-bar" class="stage-subtitle-bar hidden">
+      <span id="subtitle-author" class="subtitle-author"></span>
+      <p id="subtitle-text" class="subtitle-text"></p>
+    </footer>
+  </div>
+  <div id="unlock-overlay" class="stage-unlock-overlay">
+    <div class="unlock-card">
+      <h1 class="unlock-title">StackChan 副屏舞台</h1>
+      <p class="unlock-desc">点击一次即可解锁平板/浏览器自动播放视频与声音</p>
+      <button id="unlock-btn" class="unlock-btn" type="button">进入舞台 / 解锁音画</button>
+    </div>
+  </div>
+</body>
+</html>
+`;
+}
+
+export function renderStageCss() {
+  return `:root {
+  --bg: #090d16; --bg-glow: #142038; --surface: rgba(18, 25, 40, 0.86);
+  --surface-strong: rgba(24, 34, 54, 0.94); --border: rgba(148, 163, 184, 0.22);
+  --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8;
+  --accent-glow: rgba(56, 189, 248, 0.45); --ok: #22c55e; --warn: #f59e0b;
+  --danger: #ef4444; --radius: 16px;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  width: 100%; height: 100%; overflow: hidden; color: var(--text);
+  background: radial-gradient(circle at 50% 15%, var(--bg-glow), var(--bg) 70%);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+.hidden { display: none !important; }
+.stage-shell {
+  display: flex; flex-direction: column; width: 100%; height: 100%; gap: 12px;
+  padding: env(safe-area-inset-top, 12px) env(safe-area-inset-right, 16px) env(safe-area-inset-bottom, 12px) env(safe-area-inset-left, 16px);
+}
+.stage-topbar {
+  display: flex; align-items: center; justify-content: space-between; min-height: 40px;
+  padding: 8px 14px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); gap: 12px;
+}
+.topbar-left, .topbar-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.conn-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--warn); flex-shrink: 0; }
+.conn-dot.connected { background: var(--ok); box-shadow: 0 0 10px var(--ok); }
+.conn-dot.disconnected { background: var(--danger); }
+.conn-label { font-size: 13px; color: var(--muted); white-space: nowrap; }
+.pill-badge {
+  font-size: 12px; color: var(--text); background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 999px; padding: 3px 10px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px;
+}
+.stage-main {
+  flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center;
+  position: relative; overflow: hidden; border-radius: var(--radius);
+  background: var(--surface); border: 1px solid var(--border);
+}
+.idle-panel {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  text-align: center; gap: 12px; padding: 24px;
+}
+.idle-clock { font-size: clamp(52px, 11vw, 116px); font-weight: 700; letter-spacing: 0.04em; font-variant-numeric: tabular-nums; }
+.idle-date { font-size: clamp(16px, 2.2vw, 24px); color: var(--muted); }
+.idle-hint { font-size: 14px; color: var(--muted); margin-top: 8px; }
+.subtitle-focus {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 16px; max-width: 920px; padding: 32px; text-align: center;
+}
+.subtitle-focus-author { font-size: 16px; color: var(--accent); font-weight: 600; }
+.subtitle-focus-text { font-size: clamp(26px, 4.2vw, 48px); line-height: 1.4; font-weight: 600; }
+.media-stage {
+  width: 100%; height: 100%; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; background: #000; position: relative;
+}
+.media-title {
+  position: absolute; top: 12px; left: 14px; z-index: 2; background: rgba(9, 13, 22, 0.72);
+  padding: 6px 12px; border-radius: 10px; font-size: 14px; max-width: calc(100% - 28px);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.media-element { width: 100%; height: 100%; object-fit: contain; background: #000; }
+.markdown-stage {
+  width: 100%; height: 100%; overflow-y: auto; padding: 28px 36px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.markdown-title { font-size: clamp(22px, 3vw, 32px); font-weight: 700; color: var(--accent); }
+.markdown-body { font-size: clamp(17px, 2vw, 22px); line-height: 1.65; white-space: pre-wrap; word-break: break-word; }
+.werewolf-stage {
+  width: 100%; height: 100%; display: flex; flex-direction: column;
+  padding: 16px; gap: 12px; overflow-y: auto;
+}
+.werewolf-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.werewolf-title { font-size: 18px; font-weight: 700; }
+.werewolf-meta { font-size: 13px; color: var(--muted); }
+.seat-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; flex: 1 1 auto; }
+.seat-card {
+  display: flex; flex-direction: column; justify-content: space-between; gap: 6px; padding: 12px;
+  border-radius: 14px; background: var(--surface-strong); border: 1px solid var(--border);
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+.seat-card.speaking {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-glow), 0 0 22px var(--accent-glow);
+  transform: translateY(-2px);
+}
+.seat-card.dead { opacity: 0.42; filter: grayscale(0.65); }
+.seat-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.seat-num { font-size: 16px; font-weight: 700; }
+.seat-status {
+  font-size: 12px; padding: 2px 8px; border-radius: 999px;
+  background: rgba(34, 197, 94, 0.16); color: var(--ok);
+}
+.seat-card.dead .seat-status { background: rgba(239, 68, 68, 0.18); color: var(--danger); }
+.seat-label { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.seat-role { font-size: 12px; color: var(--accent); font-weight: 600; }
+.human-action-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px;
+  border-radius: 12px; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.4);
+}
+.action-label { font-size: 14px; font-weight: 600; color: var(--accent); margin-right: 4px; }
+.action-btn {
+  min-height: 36px; padding: 6px 14px; border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.55); background: rgba(15, 23, 42, 0.9);
+  color: var(--text); font-size: 14px; font-weight: 600; cursor: pointer;
+}
+.action-btn:active { transform: scale(0.97); }
+.public-feed {
+  display: flex; flex-direction: column; gap: 4px; max-height: 96px; overflow-y: auto;
+  padding: 8px 10px; border-radius: 10px; background: rgba(9, 13, 22, 0.55);
+  font-size: 13px; color: var(--muted);
+}
+.stage-subtitle-bar {
+  display: flex; align-items: baseline; gap: 12px; padding: 14px 18px;
+  border-radius: var(--radius); background: rgba(9, 13, 22, 0.92);
+  border: 1px solid var(--border); min-height: 58px;
+}
+.subtitle-author { font-size: 15px; font-weight: 700; color: var(--accent); white-space: nowrap; }
+.subtitle-text { font-size: clamp(18px, 2.6vw, 28px); line-height: 1.35; font-weight: 600; color: var(--text); }
+.stage-unlock-overlay {
+  position: fixed; inset: 0; z-index: 50; display: flex; align-items: center;
+  justify-content: center; background: rgba(5, 8, 15, 0.84); backdrop-filter: blur(8px); padding: 20px;
+}
+.unlock-card {
+  display: flex; flex-direction: column; align-items: center; gap: 14px; max-width: 420px;
+  width: 100%; padding: 28px 24px; border-radius: 20px; background: var(--surface-strong);
+  border: 1px solid var(--border); text-align: center;
+}
+.unlock-title { font-size: 22px; font-weight: 700; }
+.unlock-desc { font-size: 14px; color: var(--muted); line-height: 1.5; }
+.unlock-btn {
+  min-height: 46px; padding: 10px 24px; border-radius: 999px; border: none;
+  background: var(--accent); color: #04111f; font-size: 16px; font-weight: 700; cursor: pointer;
+}
+@media (max-width: 640px) {
+  .seat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .markdown-stage { padding: 18px; }
+}
+`;
+}
+
+export function renderStageJs() {
+  return `(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const connDot = $('conn-dot'), connLabel = $('conn-label'), sessionBadge = $('session-badge');
+  const modeBadge = $('mode-badge'), stageMain = $('stage-main'), subtitleBar = $('subtitle-bar');
+  const subtitleAuthor = $('subtitle-author'), subtitleText = $('subtitle-text');
+  const unlockOverlay = $('unlock-overlay'), unlockBtn = $('unlock-btn');
+  const KIND_LABELS = {
+    idle: '待机', subtitle: '实时字幕', video: '视频播放',
+    image: '图片展示', markdown: '图文看板', werewolf: '狼人杀圆桌',
+  };
+  let ws = null, reconnectDelay = 1000, mediaUnlocked = false, activeVideo = null, clockEl = null, dateEl = null;
+  let currentState = {
+    kind: 'idle', title: '', text: '', url: '', autoplay: true, muted: true, paused: false,
+    subtitle: { author: '', text: '', emotion: 'neutral', seatNumber: 0 }, werewolf: null, session: null,
+  };
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function clearChildren(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function setConnState(status, label) {
+    connDot.className = 'conn-dot' + (status ? ' ' + status : '');
+    connLabel.textContent = label;
+  }
+
+  function formatSessionLabel(session) {
+    if (!session) return '';
+    return typeof session === 'string' ? session : String(session.label || session.alias || session.sessionId || '');
+  }
+
+  function updateClock() {
+    if (!clockEl || !dateEl) return;
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    clockEl.textContent = pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds());
+    dateEl.textContent = now.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' });
+  }
+
+  function sendHumanAction(text) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'stage.human_action', text: String(text || '') }));
+    }
+  }
+
+  function renderSubtitleBar() {
+    const sub = currentState.subtitle || {};
+    const text = String(sub.text || '').trim();
+    if (!text || currentState.kind === 'subtitle') {
+      subtitleBar.classList.add('hidden');
+      return;
+    }
+    subtitleAuthor.textContent = sub.author ? String(sub.author) + '：' : '';
+    subtitleText.textContent = text;
+    subtitleBar.classList.remove('hidden');
+  }
+
+  function renderTopbar() {
+    modeBadge.textContent = KIND_LABELS[currentState.kind] || currentState.kind || '待机';
+    const sessionText = formatSessionLabel(currentState.session);
+    sessionBadge.textContent = sessionText;
+    sessionBadge.classList.toggle('hidden', !sessionText);
+  }
+
+  function renderIdle() {
+    const panel = el('div', 'idle-panel');
+    clockEl = el('div', 'idle-clock', '');
+    dateEl = el('div', 'idle-date', '');
+    panel.append(clockEl, dateEl, el('div', 'idle-hint', '等待 StackChan 推送字幕、视频或狼人杀圆桌...'));
+    stageMain.appendChild(panel);
+    updateClock();
+  }
+
+  function renderSubtitleFocus() {
+    const sub = currentState.subtitle || {};
+    const box = el('div', 'subtitle-focus');
+    if (sub.author) box.appendChild(el('div', 'subtitle-focus-author', sub.author));
+    box.appendChild(el('div', 'subtitle-focus-text', sub.text || '...'));
+    stageMain.appendChild(box);
+  }
+
+  const stageToken = new URLSearchParams(window.location.search).get('token') || '';
+
+  function resolveMediaSrc(rawUrl) {
+    const url = String(rawUrl || '');
+    if (stageToken && url.startsWith('/stage/media/') && !url.includes('?')) {
+      return url + '?token=' + encodeURIComponent(stageToken);
+    }
+    return url;
+  }
+
+  function renderVideo() {
+    const wrap = el('div', 'media-stage');
+    if (currentState.title) wrap.appendChild(el('div', 'media-title', currentState.title));
+    const video = el('video', 'media-element');
+    video.src = resolveMediaSrc(currentState.url);
+    video.controls = true;
+    video.playsInline = true;
+    video.autoplay = Boolean(currentState.autoplay);
+    video.muted = !mediaUnlocked || Boolean(currentState.muted);
+    activeVideo = video;
+    wrap.appendChild(video);
+    stageMain.appendChild(wrap);
+    if (currentState.autoplay && !currentState.paused) video.play()?.catch?.(() => {});
+  }
+
+  function renderImage() {
+    const wrap = el('div', 'media-stage');
+    if (currentState.title) wrap.appendChild(el('div', 'media-title', currentState.title));
+    const img = el('img', 'media-element');
+    img.src = resolveMediaSrc(currentState.url);
+    img.alt = currentState.title || 'Stage image';
+    wrap.appendChild(img);
+    stageMain.appendChild(wrap);
+  }
+
+  function renderMarkdown() {
+    const wrap = el('div', 'markdown-stage');
+    if (currentState.title) wrap.appendChild(el('h2', 'markdown-title', currentState.title));
+    wrap.appendChild(el('div', 'markdown-body', currentState.text || ''));
+    stageMain.appendChild(wrap);
+  }
+
+  function buildHumanActionBar(ww) {
+    const allowed = ww.allowedActions;
+    if (!ww.isHumanTurn || !allowed || !allowed.action) return null;
+    const bar = el('div', 'human-action-bar');
+    bar.appendChild(el('span', 'action-label', '轮到你行动 (' + allowed.action + ')：'));
+    const targets = Array.isArray(allowed.validTargets) ? allowed.validTargets : [];
+    const addBtn = (label, text) => {
+      const btn = el('button', 'action-btn', label);
+      btn.type = 'button';
+      btn.addEventListener('click', () => sendHumanAction(text));
+      bar.appendChild(btn);
+    };
+    if (allowed.action === 'witch_action') {
+      if (allowed.canSave) addBtn('使用解药', '救人');
+      if (allowed.canPoison) targets.forEach((t) => addBtn('毒 ' + t.seatNumber + '号', '毒' + t.seatNumber + '号'));
+      addBtn('跳过', '跳过');
+    } else if (['vote', 'wolf_kill', 'seer_check', 'hunter_shoot'].includes(allowed.action)) {
+      targets.forEach((t) => addBtn(t.seatNumber + '号', t.seatNumber + '号'));
+      if (allowed.action === 'hunter_shoot') addBtn('不开枪', '不开枪');
+    } else if (allowed.canSkip) {
+      addBtn('跳过发言', '跳过');
+    }
+    return bar;
+  }
+
+  function renderWerewolf() {
+    const ww = currentState.werewolf;
+    if (!ww) return renderIdle();
+    const wrap = el('div', 'werewolf-stage');
+    const header = el('div', 'werewolf-header');
+    header.append(
+      el('div', 'werewolf-title', '狼人杀 · 第 ' + (ww.round || 1) + ' 轮'),
+      el('div', 'werewolf-meta', '阶段：' + (ww.phase || '-') + (ww.paused ? '（已暂停）' : '')),
+    );
+    wrap.appendChild(header);
+
+    const grid = el('div', 'seat-grid');
+    (Array.isArray(ww.seats) ? ww.seats : []).forEach((seat) => {
+      const cls = ['seat-card'];
+      if (!seat.alive) cls.push('dead');
+      if (ww.speakingSeatNumber && Number(seat.seatNumber) === Number(ww.speakingSeatNumber)) cls.push('speaking');
+      const card = el('div', cls.join(' '));
+      const top = el('div', 'seat-top');
+      top.append(
+        el('span', 'seat-num', seat.seatNumber + '号' + (seat.isMe ? ' (我)' : '')),
+        el('span', 'seat-status', seat.alive ? '存活' : '出局'),
+      );
+      card.append(top, el('div', 'seat-label', seat.label || (seat.seatNumber + '号玩家')));
+      if (seat.role) card.appendChild(el('div', 'seat-role', '身份：' + seat.role));
+      grid.appendChild(card);
+    });
+    wrap.appendChild(grid);
+
+    const actionBar = buildHumanActionBar(ww);
+    if (actionBar) wrap.appendChild(actionBar);
+    const entries = Array.isArray(ww.publicEntries) ? ww.publicEntries : [];
+    if (entries.length > 0) {
+      const feed = el('div', 'public-feed');
+      entries.forEach((entry) => feed.appendChild(el('div', '', entry.text || '')));
+      wrap.appendChild(feed);
+    }
+    stageMain.appendChild(wrap);
+  }
+
+  function renderMain() {
+    activeVideo = null;
+    clockEl = null;
+    dateEl = null;
+    clearChildren(stageMain);
+    renderTopbar();
+    const views = {
+      subtitle: renderSubtitleFocus, video: renderVideo, image: renderImage,
+      markdown: renderMarkdown, werewolf: renderWerewolf,
+    };
+    (views[currentState.kind] || renderIdle)();
+    renderSubtitleBar();
+  }
+
+  function applyControl(action) {
+    if (!activeVideo) return;
+    if (action === 'pause') activeVideo.pause();
+    else if (action === 'resume') activeVideo.play()?.catch?.(() => {});
+    else if (action === 'mute') activeVideo.muted = true;
+    else if (action === 'unmute') activeVideo.muted = false;
+  }
+
+  function handleMessage(raw) {
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return; }
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'stage.state' && msg.state) {
+      currentState = msg.state;
+      renderMain();
+    } else if (msg.type === 'stage.subtitle') {
+      const prevKind = currentState.kind;
+      if (msg.state) currentState = msg.state;
+      else if (msg.subtitle) currentState.subtitle = msg.subtitle;
+      if (currentState.kind === 'subtitle' || prevKind !== currentState.kind) renderMain();
+      else { renderTopbar(); renderSubtitleBar(); }
+    } else if (msg.type === 'stage.werewolf') {
+      if (msg.state) currentState = msg.state;
+      else if (msg.werewolf) currentState.werewolf = msg.werewolf;
+      renderMain();
+    } else if (msg.type === 'stage.control') {
+      if (msg.state) currentState = msg.state;
+      applyControl(msg.action);
+      renderTopbar();
+    }
+  }
+
+  function connect() {
+    const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = wsProto + '//' + window.location.host + '/stage/ws' + (stageToken ? '?token=' + encodeURIComponent(stageToken) : '');
+    setConnState('', '连接中...');
+    ws = new WebSocket(wsUrl);
+    ws.addEventListener('open', () => { reconnectDelay = 1000; setConnState('connected', '已连接'); });
+    ws.addEventListener('message', (ev) => { if (typeof ev.data === 'string') handleMessage(ev.data); });
+    ws.addEventListener('close', () => {
+      setConnState('disconnected', '重连中...');
+      const delay = reconnectDelay;
+      reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+      window.setTimeout(connect, delay);
+    });
+    ws.addEventListener('error', () => { if (ws && ws.readyState === WebSocket.OPEN) ws.close(); });
+  }
+
+  unlockBtn.addEventListener('click', () => {
+    mediaUnlocked = true;
+    unlockOverlay.classList.add('hidden');
+    if (activeVideo) {
+      activeVideo.muted = Boolean(currentState.muted);
+      if (!currentState.paused) activeVideo.play()?.catch?.(() => {});
+    }
+  });
+
+  window.setInterval(updateClock, 1000);
+  renderMain();
+  connect();
+})();
+`;
+}

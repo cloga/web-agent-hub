@@ -9,6 +9,8 @@ import { createSpeechProvider } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
 import { createWerewolfClient } from './werewolfClient.mjs';
 import { createWerewolfController } from './werewolfBridge.mjs';
+import { createStageHub, parseStageVoiceControl } from './stageHub.mjs';
+import { STAGE_CSP, renderStageHtml, renderStageCss, renderStageJs } from './stagePage.mjs';
 
 const MAX_HTTP_BODY_BYTES = 1024 * 1024;
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
@@ -29,6 +31,17 @@ function sendJson(res, statusCode, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
   res.end(body);
+}
+
+function sendStatic(res, contentType, body) {
+  const text = String(body || '');
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    'Content-Length': Buffer.byteLength(text),
+    'Content-Security-Policy': STAGE_CSP,
+    'Cache-Control': 'no-store',
+  });
+  res.end(text);
 }
 
 function readJsonBody(req) {
@@ -80,6 +93,8 @@ export function createStackChanGateway(options = {}) {
     hubClient = createHubClient({ hubUrl, authHeader, cookie, hostToken }),
     werewolfClient = null,
     werewolfPollIntervalMs = 2000,
+    stageMediaDir = '',
+    stageHub = null,
     visionBuffer = createVisionRingBuffer(),
     captureCameraOnListen = true,
     maxKeyframesPerTurn = 4,
@@ -89,6 +104,7 @@ export function createStackChanGateway(options = {}) {
 
   const cleanDeviceToken = String(deviceToken || '').trim();
   const cleanControlToken = String(controlToken || '').trim();
+  const stage = stageHub || createStageHub({ mediaDir: stageMediaDir });
   const devices = new Map();
 
   function selectTargetDevices(deviceId = '') {
@@ -105,6 +121,7 @@ export function createStackChanGateway(options = {}) {
       visionStats: visionBuffer.stats(),
       speechConfigured: Boolean(speechProvider?.configured),
       werewolf: werewolf.getState(),
+      stage: stage.getState(),
     };
   }
 
@@ -163,13 +180,21 @@ export function createStackChanGateway(options = {}) {
     return { spokenSentences };
   }
 
-  async function speak({ text = '', emotion = 'neutral', style = '', voice = '', audio = null, pan = null, deviceId = '' } = {}) {
+  async function speak({ text = '', emotion = 'neutral', style = '', voice = '', audio = null, pan = null, deviceId = '', skipStageSubtitle = false } = {}) {
     const cleanText = String(text || '').trim();
     const hasPreAudio = Boolean((Buffer.isBuffer(audio) || audio instanceof Uint8Array) && audio.length > 0);
     if (!cleanText && !hasPreAudio) return { ok: false, error: 'text is required' };
     const targets = selectTargetDevices(deviceId);
     if (targets.length === 0) {
       return { ok: false, error: deviceId ? `Device not connected: ${deviceId}` : 'No connected StackChan devices' };
+    }
+    if (!skipStageSubtitle && cleanText) {
+      stage.updateSubtitle({
+        author: 'StackChan',
+        text: cleanText,
+        emotion: emotion || 'neutral',
+        session: sessionRouter.getActiveSession(),
+      });
     }
     const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, audio, pan })));
     return { ok: true, deviceCount: targets.length, spokenSentences: results.reduce((a, r) => a + r.spokenSentences, 0) };
@@ -203,13 +228,69 @@ export function createStackChanGateway(options = {}) {
     hostToken: hostToken || options.hubHostToken || '',
   });
 
+  let latestStageWerewolfGame = null;
+
+  const stageAwareWerewolfClient = {
+    ...resolvedWerewolfClient,
+    async getGame(gameId, opts) {
+      const game = await resolvedWerewolfClient.getGame(gameId, opts);
+      if (game?.gameId) {
+        latestStageWerewolfGame = game;
+        stage.updateWerewolf(game);
+      }
+      return game;
+    },
+    async stepGame(gameId, opts) {
+      const res = await resolvedWerewolfClient.stepGame(gameId, opts);
+      if (res?.game?.gameId) {
+        latestStageWerewolfGame = res.game;
+        stage.updateWerewolf(res.game);
+      }
+      return res;
+    },
+    async submitHumanAction(gameId, payload, opts) {
+      const res = await resolvedWerewolfClient.submitHumanAction(gameId, payload, opts);
+      if (res?.game?.gameId) {
+        latestStageWerewolfGame = res.game;
+        stage.updateWerewolf(res.game);
+      }
+      return res;
+    },
+  };
+
   const werewolf = createWerewolfController({
-    werewolfClient: resolvedWerewolfClient,
-    speakItem: ({ text, voice, emotion, pan, audio }) => speak({ text, voice, emotion, pan, audio }),
+    werewolfClient: stageAwareWerewolfClient,
+    speakItem: ({ text, voice, emotion, pan, audio, item }) => {
+      if (text) {
+        if (latestStageWerewolfGame) {
+          stage.updateWerewolf(latestStageWerewolfGame, {
+            speakingSeatNumber: item?.seatNumber || 0,
+            speakingAuthor: item?.author || '裁判',
+            subtitle: text,
+            emotion: emotion || 'neutral',
+          });
+        } else {
+          stage.updateSubtitle({
+            author: item?.author || '裁判',
+            text,
+            emotion: emotion || 'neutral',
+            seatNumber: item?.seatNumber || 0,
+          });
+        }
+      }
+      return speak({ text, voice, emotion, pan, audio, skipStageSubtitle: true });
+    },
     emoteMove,
     pollIntervalMs: werewolfPollIntervalMs,
     logger,
   });
+
+  function unbindWerewolf() {
+    const res = werewolf.unbindGame();
+    latestStageWerewolfGame = null;
+    stage.updateWerewolf(null);
+    return res;
+  }
 
   async function capturePhoto({ seconds = 15, maxFrames = maxKeyframesPerTurn, prompt = '', sessionId = '', uploadToHub = false, deviceId = '' } = {}) {
     let frames = visionBuffer.sampleFrames({ seconds, maxFrames });
@@ -303,7 +384,15 @@ export function createStackChanGateway(options = {}) {
       }
 
       if (werewolf.isActive() && (werewolf.getState().isHumanTurn || /^(?:退出|结束|停止|关闭)\s*(?:狼人杀|游戏|播报)/i.test(transcript))) {
-        await werewolf.handleVoiceInput(transcript);
+        const wwRes = await werewolf.handleVoiceInput(transcript);
+        if (wwRes?.unbound) stage.updateWerewolf(null);
+        return;
+      }
+
+      const stageCmd = parseStageVoiceControl(transcript);
+      if (stageCmd.matched) {
+        stage.control({ action: stageCmd.action });
+        await speakToDevice(device, '好的，已执行副屏操作。', { emotion: 'happy', signal: abortController.signal });
         return;
       }
 
@@ -343,6 +432,12 @@ export function createStackChanGateway(options = {}) {
         await speakToDevice(device, '抱歉，助手暂时没有返回结果。', { emotion: 'sad', signal: abortController.signal });
         return;
       }
+      stage.updateSubtitle({
+        author: 'StackChan',
+        text: reply.content,
+        emotion: 'happy',
+        session: sessionRouter.getActiveSession(),
+      });
       await speakToDevice(device, reply.content, { emotion: 'happy', signal: abortController.signal });
     } catch (err) {
       if (!abortController.signal.aborted) {
@@ -413,6 +508,16 @@ export function createStackChanGateway(options = {}) {
     }
   }
 
+  function checkStageAuth(req, url) {
+    if (cleanControlToken || cleanDeviceToken) {
+      const candidate = extractBearerToken(req.headers.authorization) || String(url.searchParams.get('token') || '').trim();
+      if (cleanControlToken && safeTokenEqual(candidate, cleanControlToken)) return true;
+      if (cleanDeviceToken && safeTokenEqual(candidate, cleanDeviceToken)) return true;
+      return false;
+    }
+    return LOOPBACK_ADDRS.has(String(req.socket?.remoteAddress || '').trim());
+  }
+
   function checkControlAuth(req, res) {
     if (cleanControlToken) {
       const provided = extractBearerToken(req.headers.authorization) || String(req.headers['x-control-token'] || '').trim();
@@ -430,20 +535,38 @@ export function createStackChanGateway(options = {}) {
   }
 
   async function handleHttpRequest(req, res) {
-    let pathname;
+    let reqUrl;
     try {
-      pathname = new URL(req.url || '/', 'http://localhost').pathname;
+      reqUrl = new URL(req.url || '/', 'http://localhost');
     } catch {
       return sendJson(res, 400, { ok: false, error: 'Bad Request' });
     }
+    const { pathname } = reqUrl;
     const method = String(req.method || 'GET').toUpperCase();
     if (method === 'GET' && pathname === '/health') return sendJson(res, 200, getStatus());
+
+    if (method === 'GET' && pathname === '/stage') return sendStatic(res, 'text/html; charset=utf-8', renderStageHtml());
+    if (method === 'GET' && pathname === '/stage/styles.css') return sendStatic(res, 'text/css; charset=utf-8', renderStageCss());
+    if (method === 'GET' && pathname === '/stage/app.js') return sendStatic(res, 'application/javascript; charset=utf-8', renderStageJs());
+    if ((method === 'GET' || method === 'HEAD') && pathname.startsWith('/stage/media/')) {
+      if (!checkStageAuth(req, reqUrl)) {
+        return sendJson(res, 401, { ok: false, error: 'Unauthorized stage media request' });
+      }
+      let filename;
+      try {
+        filename = decodeURIComponent(pathname.slice('/stage/media/'.length));
+      } catch {
+        return sendJson(res, 400, { ok: false, error: 'Invalid media filename' });
+      }
+      return stage.serveMediaFile(filename, req, res);
+    }
 
     if (pathname.startsWith('/control/')) {
       if (!checkControlAuth(req, res)) return;
       try {
         if (method === 'GET' && pathname === '/control/session') return sendJson(res, 200, sessionRouter.getActiveSession());
         if (method === 'GET' && pathname === '/control/werewolf') return sendJson(res, 200, werewolf.getState());
+        if (method === 'GET' && pathname === '/control/stage') return sendJson(res, 200, stage.getState());
         if (method === 'POST') {
           const body = await readJsonBody(req);
           const handlers = {
@@ -457,8 +580,10 @@ export function createStackChanGateway(options = {}) {
               seedExisting: body.seedExisting,
               preferHubTts: body.preferHubTts,
             }),
-            '/control/werewolf/unbind': () => werewolf.unbindGame(),
+            '/control/werewolf/unbind': () => unbindWerewolf(),
             '/control/werewolf/step': () => werewolf.stepNow(),
+            '/control/stage/show': () => stage.show(body),
+            '/control/stage/control': () => stage.control(body),
           };
           if (Object.prototype.hasOwnProperty.call(handlers, pathname)) {
             const result = await handlers[pathname]();
@@ -476,8 +601,11 @@ export function createStackChanGateway(options = {}) {
 
   const wss = createWebSocketServer({
     httpServer,
-    pathMatcher: (p) => p === '/ws' || p === '/stackChan/ws',
+    pathMatcher: (p) => p === '/ws' || p === '/stackChan/ws' || p === '/stage/ws',
     authenticate: (req, url) => {
+      if (url.pathname === '/stage/ws') {
+        return checkStageAuth(req, url) ? { authenticated: true, stage: true } : false;
+      }
       if (cleanDeviceToken) {
         const candidate = extractBearerToken(req.headers.authorization) || String(url.searchParams.get('token') || '').trim();
         return safeTokenEqual(candidate, cleanDeviceToken) ? { authenticated: true } : false;
@@ -490,6 +618,18 @@ export function createStackChanGateway(options = {}) {
   });
 
   wss.on('connection', (conn) => {
+    if (conn.url.pathname === '/stage/ws') {
+      stage.attachClient(conn);
+      conn.on('text', (raw) => {
+        const msg = parseXiaozhiJson(raw);
+        if (msg?.type === 'stage.human_action' && msg.text && werewolf.isActive()) {
+          void werewolf.handleVoiceInput(String(msg.text)).then((res) => {
+            if (res?.unbound) stage.updateWerewolf(null);
+          });
+        }
+      });
+      return;
+    }
     const id = String(conn.url.searchParams.get('deviceId') || conn.req.headers['x-device-id'] || '').trim() || conn.id;
     const device = { id, conn, mode: 'manual', listening: false, audioChunks: [], audioBytes: 0, activeTurnAbort: null, activeTurnSessionId: '', lastSeenAt: new Date().toISOString() };
     devices.set(id, device);
@@ -507,7 +647,8 @@ export function createStackChanGateway(options = {}) {
   });
 
   const stop = () => new Promise((resolve) => {
-    werewolf.unbindGame();
+    unbindWerewolf();
+    stage.close();
     wss.close();
     if (!httpServer.listening) return resolve();
     httpServer.close(() => resolve());
@@ -522,9 +663,12 @@ export function createStackChanGateway(options = {}) {
     capturePhoto,
     emoteMove,
     bindWerewolf: werewolf.bindGame,
-    unbindWerewolf: werewolf.unbindGame,
+    unbindWerewolf,
     stepWerewolf: werewolf.stepNow,
     getWerewolfState: werewolf.getState,
+    stageShow: stage.show,
+    stageControl: stage.control,
+    getStageState: stage.getState,
     address: () => httpServer.address(),
     handleHttpRequest,
     httpServer,
