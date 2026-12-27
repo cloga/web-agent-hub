@@ -2221,12 +2221,12 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           body: JSON.stringify({
             devices: [{
               deviceId: 'dell-7400',
+              hostId: 'home-dell-7400-copilot',
               displayName: 'Dell 7400 StackChan',
               online: true,
-              hardwareCount: 1,
+              connectedHardware: [{ id: 'sc_01', mode: 'manual', listening: false, lastSeenAt: '2026-12-27T00:00:00.000Z' }],
               version: '0.1.0',
-              boundSessionId: 'old-session',
-              boundSessionAlias: '客厅助手',
+              activeSession: { sessionId: 'old-session', alias: '客厅助手' },
               werewolf: { active: true, round: 3 },
               lanUrl: 'http://192.168.1.50:8765',
             }],

@@ -63,7 +63,7 @@ function sanitizeConnectedHardware(raw) {
   for (const entry of raw) {
     if (items.length >= 8) break;
     if (!isPlainObject(entry)) continue;
-    const id = cleanText(entry.id, 80);
+    const id = cleanText(entry.id ?? entry.deviceId, 80);
     if (id) items.push({ id, mode: cleanText(entry.mode, 40), listening: Boolean(entry.listening), lastSeenAt: sanitizeIso(entry.lastSeenAt) });
   }
   return items;
@@ -195,6 +195,9 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
     const current = await store.getDeviceRegistry();
     const registry = normalizeRegistry(current?.value);
     const existing = registry.devices[deviceId] || null;
+    if (existing && existing.hostId && safeHostId && existing.hostId !== safeHostId) {
+      return { ok: false, status: 403, error: 'Device is owned by another host.' };
+    }
     if (!existing && !evictOldestOfflineIfNeeded(registry.devices, now)) {
       return { ok: false, status: 409, error: 'Device registry capacity reached.' };
     }
@@ -219,6 +222,14 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
     if (await store.saveDeviceRegistry(current?.etag, registry)) return { ok: true, device: projectDevice(record, now), commands };
   }
   return { ok: false, status: 409, error: 'Device registry updated concurrently. Please retry.' };
+}
+
+async function getDevice(store, deviceId, { now = Date.now() } = {}) {
+  const safeDeviceId = sanitizeDeviceId(deviceId);
+  if (!safeDeviceId) return null;
+  const registry = normalizeRegistry((await store.getDeviceRegistry())?.value);
+  const existing = registry.devices[safeDeviceId];
+  return existing ? projectDevice(existing, now) : null;
 }
 
 async function listDevices(store, { now = Date.now() } = {}) {
@@ -265,5 +276,5 @@ async function enqueueDeviceCommand(store, { deviceId, action, payload = {}, req
 
 module.exports = {
   DEVICE_ONLINE_WINDOW_MS, MAX_DEVICES, MAX_PENDING_COMMANDS_PER_DEVICE, ALLOWED_DEVICE_COMMANDS,
-  sanitizeDeviceId, sanitizeLanUrl, recordDeviceHeartbeat, listDevices, enqueueDeviceCommand,
+  sanitizeDeviceId, sanitizeLanUrl, recordDeviceHeartbeat, getDevice, listDevices, enqueueDeviceCommand,
 };

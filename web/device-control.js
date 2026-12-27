@@ -36,6 +36,7 @@
   }
 
   function getHardwareCount(device) {
+    if (Array.isArray(device?.connectedHardware)) return device.connectedHardware.length;
     if (typeof device?.hardwareCount === 'number' && device.hardwareCount >= 0) return device.hardwareCount;
     if (typeof device?.stackChanCount === 'number' && device.stackChanCount >= 0) return device.stackChanCount;
     if (Array.isArray(device?.hardware)) return device.hardware.length;
@@ -128,7 +129,8 @@
     card.appendChild(head);
 
     const meta = createEl('div', 'device-meta');
-    const bound = device.boundSessionAlias || device.sessionAlias || device.boundSessionId || device.sessionId;
+    const bound = device.activeSession?.alias || device.activeSession?.sessionId
+      || device.boundSessionAlias || device.sessionAlias || device.boundSessionId || device.sessionId;
     meta.appendChild(createEl('div', '', bound ? `会话：${bound}` : '未绑定会话'));
     const wwRound = getWerewolfRound(device);
     if (wwRound > 0) meta.appendChild(createEl('div', 'device-werewolf', `狼人杀第 ${wwRound} 轮`));
@@ -141,7 +143,8 @@
       sendCommand(device, 'bind_session', { sessionId }, '已发送绑定指令');
     }));
     actions.appendChild(makeActionBtn('拍照', false, () => {
-      sendCommand(device, 'capture_photo', { sessionId: getActiveSessionId(), uploadToHub: true }, '已发送拍照指令');
+      const sid = getActiveSessionId();
+      sendCommand(device, 'capture_photo', sid ? { sessionId: sid, uploadToHub: true } : { uploadToHub: true }, '已发送拍照指令');
     }));
     actions.appendChild(makeActionBtn('测试播报', false, () => {
       sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令');

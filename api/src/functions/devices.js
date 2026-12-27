@@ -1,9 +1,10 @@
 'use strict';
 
 const { app } = require('@azure/functions');
-const { authenticateHostRequestAsync, authenticateMemberRequest } = require('../lib/auth');
+const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessAgentNode } = require('../lib/auth');
+const { ROLES } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
-const { recordDeviceHeartbeat, listDevices, enqueueDeviceCommand } = require('../lib/deviceRegistry');
+const { sanitizeDeviceId, recordDeviceHeartbeat, getDevice, listDevices, enqueueDeviceCommand } = require('../lib/deviceRegistry');
 
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 
@@ -39,7 +40,13 @@ async function handleGetDevices(request) {
   if (!member) {
     return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
   }
-  const devices = await listDevices(getStore());
+  const store = getStore();
+  const [allDevices, agentNodes] = await Promise.all([
+    listDevices(store),
+    typeof store.listAgentNodes === 'function' ? store.listAgentNodes().catch(() => []) : [],
+  ]);
+  const nodeMap = new Map((Array.isArray(agentNodes) ? agentNodes : []).map((n) => [n.agentId, n]));
+  const devices = allDevices.filter((d) => canMemberAccessAgentNode(member, d.hostId, nodeMap.get(d.hostId) || null));
   return {
     status: 200,
     headers: NO_STORE_HEADERS,
@@ -62,9 +69,27 @@ async function handlePostDeviceCommand(request) {
     return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Body must be a JSON object.' } };
   }
 
+  const store = getStore();
   const deviceId = request.params?.deviceId || '';
+  if (!sanitizeDeviceId(deviceId)) {
+    return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid deviceId.' } };
+  }
+  const device = await getDevice(store, deviceId);
+  if (!device) {
+    return { status: 404, headers: NO_STORE_HEADERS, jsonBody: { error: 'Device not found.' } };
+  }
+  const agentNode = typeof store.getAgentNode === 'function'
+    ? await store.getAgentNode(device.hostId).catch(() => null)
+    : null;
+  if (!canMemberAccessAgentNode(member, device.hostId, agentNode)) {
+    return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Forbidden' } };
+  }
+  if (body.action === 'trigger_update' && member.role !== ROLES.OWNER) {
+    return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Only an owner may trigger device updates.' } };
+  }
+
   const requestedBy = member.memberId || member.displayName || member.role || '';
-  const result = await enqueueDeviceCommand(getStore(), {
+  const result = await enqueueDeviceCommand(store, {
     deviceId,
     action: body.action,
     payload: body.payload,

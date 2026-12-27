@@ -169,7 +169,7 @@ for (const [name, fixture] of [
 test('HTTP routes enforce host/member auth, validate inputs, and drain commands end-to-end', async (t) => {
   const env = {
     HUB_SESSION_SECRET: 'test-only-devices-session-secret',
-    HUB_MEMBERS_JSON: JSON.stringify([{ role: 'owner', memberId: 'owner' }]),
+    HUB_MEMBERS_JSON: JSON.stringify([{ role: 'owner', memberId: 'owner' }, { role: 'kid', memberId: 'kid' }]),
     HUB_HOST_TOKENS_JSON: JSON.stringify({ 'pi-host': 'host-secret-token' }),
   };
   for (const [key, value] of Object.entries(env)) {
@@ -194,12 +194,13 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   assert.equal((await handleGetDevices({ headers: hostHeaders })).status, 401);
   assert.equal((await handlePostDeviceCommand({ headers: hostHeaders, params: { deviceId: 'pi-host' }, json: async () => ({}) })).status, 401);
 
-  // Heartbeat with host token succeeds (defaults deviceId to hostId)
+  // Heartbeat with host token succeeds (defaults deviceId to hostId) and accepts gateway `deviceId` hardware shape
   const hbRes = await handlePostDeviceHeartbeat({
     headers: hostHeaders,
     json: async () => ({
       displayName: 'Living Room Stack-chan',
       lanUrl: 'http://tok:sec@10.0.0.8:8080/?token=abc',
+      connectedHardware: [{ deviceId: 'stackchan_1', mode: 'manual', listening: false }],
     }),
   });
   assert.equal(hbRes.status, 200);
@@ -207,7 +208,40 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   assert.equal(hbRes.jsonBody.ok, true);
   assert.equal(hbRes.jsonBody.device.deviceId, 'pi-host');
   assert.equal(hbRes.jsonBody.device.lanUrl, 'http://10.0.0.8:8080');
+  assert.equal(hbRes.jsonBody.device.connectedHardware.length, 1);
+  assert.equal(hbRes.jsonBody.device.connectedHardware[0].id, 'stackchan_1');
   assert.deepEqual(hbRes.jsonBody.commands, []);
+
+  // Cross-host takeover of another host's deviceId is rejected with 403
+  const otherHostRes = await recordDeviceHeartbeat(store, {
+    hostId: 'rogue-host',
+    body: { deviceId: 'pi-host', displayName: 'Hijacked' },
+  });
+  assert.equal(otherHostRes.ok, false);
+  assert.equal(otherHostRes.status, 403);
+
+  // Non-owner member without host access cannot list or command device; with host access cannot trigger_update
+  const kidHeaders = { cookie: `hub_session=${signSessionToken('kid')}` };
+  await store.saveAgentNode({ agentId: 'pi-host', displayName: 'Pi Host', allowedMembers: [] });
+  const kidListDenied = await handleGetDevices({ headers: kidHeaders });
+  assert.equal(kidListDenied.status, 200);
+  assert.equal(kidListDenied.jsonBody.devices.length, 0);
+  const kidCmdDenied = await handlePostDeviceCommand({
+    headers: kidHeaders,
+    params: { deviceId: 'pi-host' },
+    json: async () => ({ action: 'speak', payload: { text: 'Hi' } }),
+  });
+  assert.equal(kidCmdDenied.status, 403);
+
+  await store.saveAgentNode({ agentId: 'pi-host', displayName: 'Pi Host', allowedMembers: ['kid'] });
+  const kidListAllowed = await handleGetDevices({ headers: kidHeaders });
+  assert.equal(kidListAllowed.jsonBody.devices.length, 1);
+  const kidUpdateDenied = await handlePostDeviceCommand({
+    headers: kidHeaders,
+    params: { deviceId: 'pi-host' },
+    json: async () => ({ action: 'trigger_update', payload: {} }),
+  });
+  assert.equal(kidUpdateDenied.status, 403);
 
   // GET devices returns registered device
   const listRes = await handleGetDevices({ headers: memberHeaders });
