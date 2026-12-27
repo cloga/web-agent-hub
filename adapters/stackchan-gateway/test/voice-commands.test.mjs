@@ -37,6 +37,9 @@ test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids fa
   assert.equal(parseLayer1VoiceCommand('我觉得这个话题聊得差不多了我们一会儿再换个话题讨论一下项目进度', deps).matched, false);
   assert.equal(parseLayer1VoiceCommand('你能不能帮我看看我桌子上放着的是什么东西', deps).matched, false);
   assert.equal(parseLayer1VoiceCommand('帮我写一个前端播放器组件，支持暂停播放和继续播放', deps).matched, false);
+  assert.equal(parseLayer1VoiceCommand('声音放大器是什么', deps).matched, false);
+  assert.equal(parseLayer1VoiceCommand('声音降低怎么办', deps).matched, false);
+  assert.equal(parseLayer1VoiceCommand('音量加减键在哪', deps).matched, false);
 
   const catalog = getVoiceCommandCatalog();
   assert.equal(catalog.layer1.length, 7);
@@ -127,6 +130,8 @@ test('createVolumeController syncs MCP self.audio_speaker.set_volume and sendDow
 
   const ctrl = createVolumeController({ initialVolume: 65, devices });
   assert.equal(ctrl.getVolume(), 65);
+  assert.equal(createVolumeController({ initialVolume: '' }).getVolume(), 70);
+  assert.equal(createVolumeController({ initialVolume: null }).getVolume(), 70);
   const res = ctrl.setVolume(40);
   assert.deepEqual(res, { ok: true, volume: 40, syncedDevices: 1 });
   assert.equal(mcpSent.length, 1);

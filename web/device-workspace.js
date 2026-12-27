@@ -396,7 +396,10 @@
   }
 
   function buildVolumeRow(device, { isBusy = false, onChange = null } = {}) {
-    const curVol = Number.isFinite(Number(device?.volume)) ? Math.max(0, Math.min(100, Math.round(Number(device.volume)))) : 70;
+    const rawVol = device?.volume;
+    const curVol = (typeof rawVol === 'number' && Number.isFinite(rawVol))
+      ? Math.max(0, Math.min(100, Math.round(rawVol)))
+      : 70;
     const row = el('div', 'device-config-row');
     const val = el('span', 'device-volume-value', `${curVol}%`);
     const slider = document.createElement('input');

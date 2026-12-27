@@ -328,6 +328,13 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
     params: { deviceId: 'pi-host' },
     json: async () => ({ action: 'set_volume', payload: { volume: 150 } }),
   })).status, 400);
+  for (const badVol of ['', '   ', false, true]) {
+    assert.equal((await handlePostDeviceCommand({
+      headers: memberHeaders,
+      params: { deviceId: 'pi-host' },
+      json: async () => ({ action: 'set_volume', payload: { volume: badVol } }),
+    })).status, 400);
+  }
   const volCmdRes = await handlePostDeviceCommand({
     headers: memberHeaders,
     params: { deviceId: 'pi-host' },

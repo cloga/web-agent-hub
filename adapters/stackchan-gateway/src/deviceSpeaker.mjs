@@ -3,7 +3,8 @@ import { extractSpokenSentences } from './spokenFilter.mjs';
 import { sendDownlinkAudio } from './audioCodec.mjs';
 
 export function createVolumeController({ initialVolume = 70, devices } = {}) {
-  const parsed = Number(initialVolume);
+  const hasExplicit = initialVolume !== '' && initialVolume !== null && initialVolume !== undefined && typeof initialVolume !== 'boolean';
+  const parsed = hasExplicit ? Number(initialVolume) : NaN;
   let volume = Number.isFinite(parsed) ? Math.max(0, Math.min(100, Math.round(parsed))) : 70;
   let seq = 1;
   const syncDevice = (device, vol = volume) => {

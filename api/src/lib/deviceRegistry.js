@@ -136,7 +136,7 @@ function sanitizeSpeechVoice(raw) {
 }
 
 function sanitizeVolume(raw) {
-  if (raw === null || raw === undefined || raw === '') return null;
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
   const num = Number(raw);
   if (!Number.isFinite(num)) return null;
   return Math.max(0, Math.min(100, Math.round(num)));
@@ -302,8 +302,10 @@ function sanitizeCommandPayload(action, rawPayload) {
     }
   }
   if (action === 'set_volume') {
-    const vol = Number(out.volume);
-    if (out.volume === undefined || !Number.isFinite(vol) || vol < 0 || vol > 100) {
+    const rawVol = out.volume;
+    const isNumLike = typeof rawVol === 'number' || (typeof rawVol === 'string' && rawVol.trim() !== '');
+    const vol = isNumLike ? Number(rawVol) : NaN;
+    if (!Number.isFinite(vol) || vol < 0 || vol > 100) {
       return { ok: false, error: 'volume must be a number between 0 and 100.' };
     }
     out.volume = Math.round(vol);
