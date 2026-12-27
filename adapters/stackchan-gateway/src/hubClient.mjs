@@ -1,0 +1,239 @@
+function sleepWithSignal(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function findTerminalTurnMessage(messages, turnId) {
+  if (!Array.isArray(messages)) return null;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (!msg || typeof msg !== 'object') continue;
+    const msgTurnId = msg.turnId || msg.meta?.turnId || '';
+    if (turnId && msgTurnId !== turnId) continue;
+
+    const role = String(msg.role || '').toLowerCase();
+    if (role !== 'assistant' && role !== 'system') continue;
+
+    const status = String(msg.status || '').toLowerCase();
+    const type = String(msg.type || '').toLowerCase();
+
+    if (
+      status === 'failed' ||
+      status === 'error' ||
+      status === 'aborted' ||
+      type === 'error' ||
+      type === 'turn.error' ||
+      msg.error === true
+    ) {
+      const content = String(msg.content || (typeof msg.error === 'string' ? msg.error : '') || '');
+      return { status: 'failed', content, message: msg };
+    }
+
+    if (status === 'streaming' || status === 'pending' || status === 'running' || msg.streaming === true) {
+      continue;
+    }
+
+    if (status === 'completed' || status === 'done' || role === 'assistant') {
+      return { status: 'completed', content: String(msg.content || ''), message: msg };
+    }
+  }
+  return null;
+}
+
+export function createHubClient({
+  hubUrl = '',
+  authHeader = '',
+  cookie = '',
+  hostToken = '',
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 15_000,
+  pollIntervalMs = 1000,
+  turnTimeoutMs = 120_000,
+} = {}) {
+  const base = String(hubUrl || '').trim().replace(/\/+$/, '');
+
+  function buildHeaders(extra = {}) {
+    const headers = { Accept: 'application/json', ...extra };
+    if (authHeader) headers.Authorization = authHeader;
+    if (cookie) headers.Cookie = cookie;
+    if (hostToken) headers['X-Host-Token'] = hostToken;
+    return headers;
+  }
+
+  async function requestJson(urlPath, { method = 'GET', body, signal } = {}) {
+    if (!base) {
+      throw new Error('Hub client hubUrl is not configured.');
+    }
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort(signal.reason || new Error('Aborted'));
+    if (signal) {
+      if (signal.aborted) {
+        onExternalAbort();
+      } else {
+        signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    const timer = setTimeout(
+      () => controller.abort(new Error(`Hub request timed out after ${timeoutMs}ms`)),
+      timeoutMs,
+    );
+
+    try {
+      const init = {
+        method,
+        headers: buildHeaders(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        signal: controller.signal,
+      };
+      if (body !== undefined) {
+        init.body = JSON.stringify(body);
+      }
+
+      const res = await fetchImpl(`${base}${urlPath}`, init);
+      const rawText = await res.text().catch(() => '');
+      let data = null;
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = { rawText };
+        }
+      }
+
+      if (!res.ok) {
+        const msg = data?.error || data?.message || rawText.slice(0, 300) || `HTTP ${res.status}`;
+        throw new Error(`Hub API ${method} ${urlPath} failed (${res.status}): ${msg}`);
+      }
+      return data ?? {};
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  function assertSafeSessionId(sessionId) {
+    const trimmed = String(sessionId || '').trim();
+    if (!trimmed || trimmed === '.' || trimmed === '..' || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(trimmed)) {
+      throw new Error(`Invalid sessionId: ${sessionId}`);
+    }
+    return trimmed;
+  }
+
+  async function uploadAttachment(sessionId, { buffer, filename = 'frame.jpg', mime = 'image/jpeg' } = {}) {
+    const safeId = assertSafeSessionId(sessionId);
+    const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
+    if (buf.length === 0) {
+      throw new Error('Attachment buffer must not be empty.');
+    }
+    const data = await requestJson(`/api/sessions/${encodeURIComponent(safeId)}/attachments`, {
+      method: 'POST',
+      body: {
+        filename,
+        mime,
+        dataBase64: buf.toString('base64'),
+      },
+    });
+    return {
+      filename,
+      mime,
+      size: buf.length,
+      ...data,
+    };
+  }
+
+  async function sendTurn(sessionId, { prompt, attachments = [], model = '', reasoningEffort = '' } = {}) {
+    const safeId = assertSafeSessionId(sessionId);
+    const payload = { prompt: String(prompt || '') };
+    if (Array.isArray(attachments) && attachments.length > 0) {
+      payload.attachments = attachments;
+    }
+    if (model) payload.model = model;
+    if (reasoningEffort) payload.reasoningEffort = reasoningEffort;
+
+    const raw = await requestJson(`/api/sessions/${encodeURIComponent(safeId)}/turns`, {
+      method: 'POST',
+      body: payload,
+    });
+    const turnId = String(raw?.turnId || raw?.turn?.turnId || raw?.message?.turnId || '');
+    return { turnId, raw };
+  }
+
+  async function stopTurn(sessionId) {
+    const safeId = assertSafeSessionId(sessionId);
+    return requestJson(`/api/sessions/${encodeURIComponent(safeId)}/stop`, {
+      method: 'POST',
+      body: {},
+    });
+  }
+
+  async function listMessages(sessionId, { limit = 20, signal } = {}) {
+    const raw = await requestJson(
+      `/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=${encodeURIComponent(String(limit))}`,
+      { method: 'GET', signal },
+    );
+    if (Array.isArray(raw)) return raw;
+    if (Array.isArray(raw?.messages)) return raw.messages;
+    return [];
+  }
+
+  async function waitForTurnReply(
+    sessionId,
+    turnId,
+    { onPoll, timeoutMs: waitTimeout = turnTimeoutMs, pollIntervalMs: interval = pollIntervalMs, signal } = {},
+  ) {
+    const deadline = Date.now() + Math.max(0, Number(waitTimeout) || 0);
+
+    while (true) {
+      if (signal?.aborted) {
+        return { status: 'aborted', content: '', message: null };
+      }
+
+      let messages;
+      try {
+        messages = await listMessages(sessionId, { limit: 20, signal });
+      } catch (err) {
+        if (signal?.aborted) {
+          return { status: 'aborted', content: '', message: null };
+        }
+        throw err;
+      }
+
+      if (typeof onPoll === 'function') {
+        onPoll(messages);
+      }
+
+      const terminal = findTerminalTurnMessage(messages, turnId);
+      if (terminal) {
+        return terminal;
+      }
+
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return { status: 'timeout', content: '', message: null };
+      }
+
+      await sleepWithSignal(Math.min(Math.max(10, Number(interval) || 1000), remaining), signal);
+    }
+  }
+
+  return {
+    uploadAttachment,
+    sendTurn,
+    stopTurn,
+    listMessages,
+    waitForTurnReply,
+  };
+}

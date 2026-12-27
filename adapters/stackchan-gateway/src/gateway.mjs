@@ -1,0 +1,462 @@
+import crypto from 'node:crypto';
+import http from 'node:http';
+import { createWebSocketServer } from './wsServer.mjs';
+import { STACKCHAN_MSG, encodeStackChanFrame, decodeStackChanFrame, parseXiaozhiJson, buildHelloReply, buildTtsState, buildSttMessage, buildEmotionMessage } from './protocol.mjs';
+import { createVisionRingBuffer } from './visionBuffer.mjs';
+import { createSessionRouter } from './sessionRouter.mjs';
+import { extractSpokenSentences } from './spokenFilter.mjs';
+import { createSpeechProvider } from './speech.mjs';
+import { createHubClient } from './hubClient.mjs';
+
+const MAX_HTTP_BODY_BYTES = 1024 * 1024;
+const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+function safeTokenEqual(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string' || !expected) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function extractBearerToken(authHeader) {
+  const match = typeof authHeader === 'string' ? authHeader.match(/^\s*Bearer\s+(.+?)\s*$/i) : null;
+  return match ? match[1] : '';
+}
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
+  res.end(body);
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > MAX_HTTP_BODY_BYTES) {
+        reject(Object.assign(new Error('Request body too large'), { statusCode: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (chunks.length === 0) return resolve({});
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return reject(Object.assign(new Error('JSON body must be an object'), { statusCode: 400 }));
+        }
+        resolve(parsed);
+      } catch {
+        reject(Object.assign(new Error('Invalid JSON body'), { statusCode: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export function createStackChanGateway(options = {}) {
+  const {
+    host = '127.0.0.1',
+    port = 18790,
+    deviceToken = '',
+    controlToken = '',
+    defaultSessionId = '',
+    sessionAliases = {},
+    sessionStateFile = '',
+    sessionRouter = createSessionRouter({ defaultSessionId, aliases: sessionAliases, stateFile: sessionStateFile }),
+    speechProvider = createSpeechProvider(),
+    hubClient = createHubClient(),
+    visionBuffer = createVisionRingBuffer(),
+    captureCameraOnListen = true,
+    maxKeyframesPerTurn = 4,
+    maxAudioBytesPerUtterance = 4 * 1024 * 1024,
+    logger = console,
+  } = options;
+
+  const cleanDeviceToken = String(deviceToken || '').trim();
+  const cleanControlToken = String(controlToken || '').trim();
+  const devices = new Map();
+
+  function selectTargetDevices(deviceId = '') {
+    if (!deviceId) return Array.from(devices.values());
+    const dev = devices.get(String(deviceId));
+    return dev ? [dev] : [];
+  }
+
+  function getStatus() {
+    return {
+      ok: true,
+      connectedDevices: Array.from(devices.values()).map(({ id, mode, listening, lastSeenAt }) => ({ deviceId: id, mode, listening, lastSeenAt })),
+      activeSession: sessionRouter.getActiveSession(),
+      visionStats: visionBuffer.stats(),
+      speechConfigured: Boolean(speechProvider?.configured),
+    };
+  }
+
+  const bindSession = (sessionId, opts = {}) => sessionRouter.bindSession(sessionId, opts);
+
+  async function speakToDevice(device, text, { emotion = 'neutral', style = '', signal = null } = {}) {
+    const { sentences } = extractSpokenSentences(text);
+    const items = sentences.length > 0 ? sentences : [String(text || '').trim()].filter(Boolean);
+    if (items.length === 0) return { spokenSentences: 0 };
+
+    if (emotion) device.conn.sendJson(buildEmotionMessage(emotion));
+    device.conn.sendJson(buildTtsState('start'));
+
+    let spokenSentences = 0;
+    try {
+      for (const sentence of items) {
+        if (signal?.aborted || device.conn.readyState !== 'open') break;
+        device.conn.sendJson(buildTtsState('sentence_start', sentence));
+        if (speechProvider?.configured && typeof speechProvider.synthesize === 'function') {
+          try {
+            const synth = await speechProvider.synthesize(sentence, { style });
+            if (signal?.aborted || device.conn.readyState !== 'open') break;
+            if (synth?.audio?.length > 0) {
+              device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OPUS, synth.audio));
+            }
+          } catch (err) {
+            logger.warn?.(`[stackchan-gateway] TTS synthesis failed: ${err?.message || err}`);
+          }
+        }
+        if (signal?.aborted || device.conn.readyState !== 'open') break;
+        device.conn.sendJson(buildTtsState('sentence_end', sentence));
+        spokenSentences += 1;
+      }
+    } finally {
+      if (device.conn.readyState === 'open') {
+        device.conn.sendJson(buildTtsState('stop'));
+        device.conn.sendJson(buildEmotionMessage('neutral'));
+      }
+    }
+    return { spokenSentences };
+  }
+
+  async function speak({ text = '', emotion = 'neutral', style = '', deviceId = '' } = {}) {
+    const cleanText = String(text || '').trim();
+    if (!cleanText) return { ok: false, error: 'text is required' };
+    const targets = selectTargetDevices(deviceId);
+    if (targets.length === 0) {
+      return { ok: false, error: deviceId ? `Device not connected: ${deviceId}` : 'No connected StackChan devices' };
+    }
+    const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style })));
+    return { ok: true, deviceCount: targets.length, spokenSentences: results.reduce((a, r) => a + r.spokenSentences, 0) };
+  }
+
+  function emoteMove({ emotion = '', pan = null, tilt = null, deviceId = '' } = {}) {
+    const targets = selectTargetDevices(deviceId);
+    if (targets.length === 0) {
+      return { ok: false, error: deviceId ? `Device not connected: ${deviceId}` : 'No connected StackChan devices' };
+    }
+    const hasMotion = (pan !== null && pan !== undefined) || (tilt !== null && tilt !== undefined);
+    for (const dev of targets) {
+      if (emotion) {
+        dev.conn.sendJson(buildEmotionMessage(String(emotion)));
+        dev.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_AVATAR, { emotion: String(emotion) }));
+      }
+      if (hasMotion) {
+        const motion = {};
+        if (pan !== null && pan !== undefined) motion.pan = Number(pan);
+        if (tilt !== null && tilt !== undefined) motion.tilt = Number(tilt);
+        dev.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_MOTION, motion));
+      }
+    }
+    return { ok: true, deviceCount: targets.length, emotion: emotion || null, pan: pan ?? null, tilt: tilt ?? null };
+  }
+
+  async function capturePhoto({ seconds = 15, maxFrames = maxKeyframesPerTurn, prompt = '', sessionId = '', uploadToHub = false, deviceId = '' } = {}) {
+    let frames = visionBuffer.sampleFrames({ seconds, maxFrames });
+    let triggeredDeviceCapture = false;
+    if (frames.length === 0) {
+      const targets = selectTargetDevices(deviceId);
+      if (targets.length > 0) {
+        triggeredDeviceCapture = true;
+        targets[0].conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.AIMED_TAKE_PHOTO));
+        for (let i = 0; i < 10 && frames.length === 0; i += 1) {
+          await sleep(50);
+          frames = visionBuffer.sampleFrames({ seconds, maxFrames });
+        }
+      }
+    }
+    const result = {
+      ok: true,
+      frameCount: frames.length,
+      triggeredDeviceCapture,
+      frames: frames.map((f, index) => ({ index, ts: f.ts, size: f.size, changeScore: f.changeScore })),
+    };
+    if (uploadToHub || prompt) {
+      const resolved = sessionRouter.resolveSession(sessionId);
+      if (!resolved.ok) return { ok: false, error: resolved.error, frameCount: frames.length };
+      result.sessionId = resolved.sessionId;
+      result.attachments = [];
+      for (let i = 0; i < frames.length; i += 1) {
+        result.attachments.push(await hubClient.uploadAttachment(resolved.sessionId, {
+          buffer: frames[i].data,
+          filename: `stackchan-frame-${frames[i].ts}-${i + 1}.jpg`,
+          mime: 'image/jpeg',
+        }));
+      }
+      if (prompt) {
+        const turn = await hubClient.sendTurn(resolved.sessionId, { prompt: String(prompt), attachments: result.attachments });
+        result.turnId = turn.turnId;
+      }
+    }
+    return result;
+  }
+
+  async function abortDeviceTurn(device) {
+    if (device.activeTurnAbort) {
+      device.activeTurnAbort.abort(new Error('Device barge-in abort'));
+      device.activeTurnAbort = null;
+    }
+    const targetSessionId = device.activeTurnSessionId || '';
+    device.activeTurnSessionId = '';
+    if (targetSessionId && typeof hubClient?.stopTurn === 'function') {
+      await hubClient.stopTurn(targetSessionId).catch((err) => {
+        logger.warn?.(`[stackchan-gateway] stopTurn failed: ${err?.message || err}`);
+      });
+    }
+    if (device.conn.readyState === 'open') {
+      device.conn.sendJson(buildTtsState('stop'));
+      device.conn.sendJson(buildEmotionMessage('neutral'));
+    }
+  }
+
+  async function handleListenStop(device, msg) {
+    device.listening = false;
+    if (captureCameraOnListen) device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OFF_CAMERA));
+
+    const audioBuf = device.audioChunks.length > 0 ? Buffer.concat(device.audioChunks) : Buffer.alloc(0);
+    device.audioChunks = [];
+    device.audioBytes = 0;
+
+    device.activeTurnAbort?.abort(new Error('Superseded by new turn'));
+    const abortController = new AbortController();
+    device.activeTurnAbort = abortController;
+    device.activeTurnSessionId = '';
+
+    try {
+      let transcript = String(msg.text || '').trim();
+      if (!transcript && audioBuf.length > 0 && speechProvider?.configured) {
+        try {
+          transcript = String((await speechProvider.transcribe(audioBuf))?.text || '').trim();
+        } catch (err) {
+          if (abortController.signal.aborted) return;
+          logger.warn?.(`[stackchan-gateway] STT failed: ${err?.message || err}`);
+          await speakToDevice(device, '语音识别失败，请再试一次。', { emotion: 'sad', signal: abortController.signal });
+          return;
+        }
+      }
+      if (abortController.signal.aborted) return;
+
+      device.conn.sendJson(buildSttMessage(transcript));
+      if (!transcript) {
+        device.conn.sendJson(buildEmotionMessage('neutral'));
+        return;
+      }
+
+      const voiceCmd = sessionRouter.parseVoiceCommand(transcript);
+      if (voiceCmd.matched) {
+        const bound = sessionRouter.bindSession(voiceCmd.target, { reason: 'voice' });
+        const confirm = bound.ok ? `已切换到会话 ${bound.alias || bound.sessionId}` : `切换会话失败：${bound.error}`;
+        await speakToDevice(device, confirm, { emotion: bound.ok ? 'happy' : 'sad', signal: abortController.signal });
+        return;
+      }
+
+      const resolved = sessionRouter.resolveSession();
+      if (!resolved.ok) {
+        await speakToDevice(device, '请先绑定目标会话', { emotion: 'neutral', signal: abortController.signal });
+        return;
+      }
+
+      device.activeTurnSessionId = resolved.sessionId;
+      device.conn.sendJson(buildEmotionMessage('thinking'));
+      const keyframes = visionBuffer.sampleFrames({ maxFrames: maxKeyframesPerTurn });
+      const attachments = [];
+      for (let i = 0; i < keyframes.length; i += 1) {
+        if (abortController.signal.aborted) return;
+        attachments.push(await hubClient.uploadAttachment(resolved.sessionId, {
+          buffer: keyframes[i].data,
+          filename: `stackchan-keyframe-${keyframes[i].ts}-${i + 1}.jpg`,
+          mime: 'image/jpeg',
+        }));
+      }
+      if (abortController.signal.aborted) return;
+
+      const { turnId } = await hubClient.sendTurn(resolved.sessionId, { prompt: transcript, attachments });
+      const reply = await hubClient.waitForTurnReply(resolved.sessionId, turnId, { signal: abortController.signal });
+      if (abortController.signal.aborted || reply.status === 'aborted') return;
+
+      if (reply.status !== 'completed' || !reply.content) {
+        await speakToDevice(device, '抱歉，助手暂时没有返回结果。', { emotion: 'sad', signal: abortController.signal });
+        return;
+      }
+      await speakToDevice(device, reply.content, { emotion: 'happy', signal: abortController.signal });
+    } catch (err) {
+      if (!abortController.signal.aborted) {
+        logger.warn?.(`[stackchan-gateway] turn error: ${err?.message || err}`);
+        await speakToDevice(device, '处理请求时发生错误。', { emotion: 'sad' });
+      }
+    } finally {
+      if (device.activeTurnAbort === abortController) {
+        device.activeTurnAbort = null;
+        device.activeTurnSessionId = '';
+      }
+    }
+  }
+
+  function handleDeviceText(device, rawText) {
+    device.lastSeenAt = new Date().toISOString();
+    const msg = parseXiaozhiJson(rawText);
+    if (!msg) return;
+
+    if (msg.type === 'hello') {
+      device.conn.sendJson(buildHelloReply({ sessionId: sessionRouter.getActiveSession().sessionId || 'unbound' }));
+    } else if (msg.type === 'session' && msg.action === 'bind') {
+      const bound = sessionRouter.bindSession(msg.sessionId || msg.alias || '', {
+        alias: msg.sessionId && msg.alias ? msg.alias : '',
+        reason: 'device',
+      });
+      device.conn.sendJson({
+        type: 'session',
+        ok: bound.ok,
+        sessionId: bound.sessionId || '',
+        alias: bound.alias || '',
+        ...(bound.error ? { error: bound.error } : {}),
+      });
+    } else if (msg.type === 'listen' && msg.state === 'start') {
+      if (device.activeTurnAbort) void abortDeviceTurn(device);
+      device.mode = msg.mode || device.mode;
+      device.audioChunks = [];
+      device.audioBytes = 0;
+      device.listening = true;
+      device.conn.sendJson(buildEmotionMessage('listening'));
+      if (captureCameraOnListen) device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
+    } else if (msg.type === 'listen' && msg.state === 'stop') {
+      void handleListenStop(device, msg);
+    } else if (msg.type === 'abort') {
+      void abortDeviceTurn(device);
+    }
+  }
+
+  function handleDeviceBinary(device, buf) {
+    device.lastSeenAt = new Date().toISOString();
+    const decoded = decodeStackChanFrame(buf);
+    if (!decoded) {
+      if (device.listening && device.audioBytes + buf.length <= maxAudioBytesPerUtterance) {
+        device.audioChunks.push(Buffer.from(buf));
+        device.audioBytes += buf.length;
+      }
+      return;
+    }
+    if (decoded.msgType === STACKCHAN_MSG.OPUS) {
+      if (device.listening && device.audioBytes + decoded.payload.length <= maxAudioBytesPerUtterance) {
+        device.audioChunks.push(Buffer.from(decoded.payload));
+        device.audioBytes += decoded.payload.length;
+      }
+    } else if (decoded.msgType === STACKCHAN_MSG.JPEG) {
+      visionBuffer.push(decoded.payload, { deviceId: device.id });
+    } else if (decoded.msgType === STACKCHAN_MSG.PING) {
+      device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.PONG));
+    }
+  }
+
+  function checkControlAuth(req, res) {
+    if (cleanControlToken) {
+      const provided = extractBearerToken(req.headers.authorization) || String(req.headers['x-control-token'] || '').trim();
+      if (!safeTokenEqual(provided, cleanControlToken)) {
+        sendJson(res, 401, { ok: false, error: 'Unauthorized control request' });
+        return false;
+      }
+      return true;
+    }
+    if (!LOOPBACK_ADDRS.has(String(req.socket?.remoteAddress || '').trim())) {
+      sendJson(res, 403, { ok: false, error: 'Control API requires loopback or STACKCHAN_CONTROL_TOKEN' });
+      return false;
+    }
+    return true;
+  }
+
+  async function handleHttpRequest(req, res) {
+    let pathname;
+    try {
+      pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    } catch {
+      return sendJson(res, 400, { ok: false, error: 'Bad Request' });
+    }
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method === 'GET' && pathname === '/health') return sendJson(res, 200, getStatus());
+
+    if (pathname.startsWith('/control/')) {
+      if (!checkControlAuth(req, res)) return;
+      try {
+        if (method === 'GET' && pathname === '/control/session') return sendJson(res, 200, sessionRouter.getActiveSession());
+        if (method === 'POST') {
+          const body = await readJsonBody(req);
+          const handlers = {
+            '/control/session': () => sessionRouter.bindSession(body.sessionId, { alias: body.alias || '', reason: body.reason || 'control_api' }),
+            '/control/aliases': () => sessionRouter.setAlias(body.alias, body.sessionId),
+            '/control/speak': () => speak(body),
+            '/control/photo': () => capturePhoto(body),
+            '/control/emote': () => emoteMove(body),
+          };
+          if (Object.prototype.hasOwnProperty.call(handlers, pathname)) {
+            const result = await handlers[pathname]();
+            return sendJson(res, result.ok ? 200 : 400, result);
+          }
+        }
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 500, { ok: false, error: err?.message || 'Internal Error' });
+      }
+    }
+    sendJson(res, 404, { ok: false, error: 'Not Found' });
+  }
+
+  const httpServer = http.createServer((req, res) => { void handleHttpRequest(req, res); });
+
+  const wss = createWebSocketServer({
+    httpServer,
+    pathMatcher: (p) => p === '/ws' || p === '/stackChan/ws',
+    authenticate: (req, url) => {
+      if (cleanDeviceToken) {
+        const candidate = extractBearerToken(req.headers.authorization) || String(url.searchParams.get('token') || '').trim();
+        return safeTokenEqual(candidate, cleanDeviceToken) ? { authenticated: true } : false;
+      }
+      if (LOOPBACK_ADDRS.has(String(req.socket?.remoteAddress || '').trim())) {
+        return { authenticated: true, loopback: true };
+      }
+      return false;
+    },
+  });
+
+  wss.on('connection', (conn) => {
+    const id = String(conn.url.searchParams.get('deviceId') || conn.req.headers['x-device-id'] || '').trim() || conn.id;
+    const device = { id, conn, mode: 'manual', listening: false, audioChunks: [], audioBytes: 0, activeTurnAbort: null, activeTurnSessionId: '', lastSeenAt: new Date().toISOString() };
+    devices.set(id, device);
+    conn.on('text', (text) => handleDeviceText(device, text));
+    conn.on('binary', (buf) => handleDeviceBinary(device, buf));
+    conn.on('close', () => {
+      device.activeTurnAbort?.abort(new Error('Device disconnected'));
+      if (devices.get(id) === device) devices.delete(id);
+    });
+  });
+
+  const start = () => new Promise((resolve, reject) => {
+    httpServer.once('error', reject);
+    httpServer.listen(port, host, () => { httpServer.off('error', reject); resolve(httpServer.address()); });
+  });
+
+  const stop = () => new Promise((resolve) => {
+    wss.close();
+    if (!httpServer.listening) return resolve();
+    httpServer.close(() => resolve());
+  });
+
+  return { start, stop, getStatus, bindSession, speak, capturePhoto, emoteMove, address: () => httpServer.address(), handleHttpRequest, httpServer };
+}
