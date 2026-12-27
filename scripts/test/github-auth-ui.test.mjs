@@ -2330,7 +2330,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByText('v0.1.0', { exact: true }).waitFor();
         await popover.getByText('会话：客厅助手', { exact: true }).waitFor();
         await popover.getByText('狼人杀第 3 轮', { exact: true }).waitFor();
-        await popover.getByText('语音口令清单（6 项本地快指令 + 自然语言）', { exact: true }).waitFor();
+        await popover.getByText('语音口令清单（7 项本地快指令 + 自然语言）', { exact: true }).waitFor();
 
         const speechSelect = popover.locator('[data-device-speech-select]');
         await speechSelect.waitFor({ state: 'visible' });
@@ -2366,6 +2366,13 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.locator('[data-device-voice-select]').selectOption('zh_male_shaonianzixin_moon_bigtts');
         await popover.getByText('已下发音色切换指令', { exact: true }).waitFor();
 
+        await popover.locator('[data-device-volume-slider]').evaluate((el) => {
+          el.value = '45';
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await popover.getByText('已下发音量调整 (45%)', { exact: true }).waitFor();
+
         const computeOptionLabels = await popover.locator('[data-device-compute-select]').evaluate((el) => [...el.options].map((opt) => opt.textContent));
         assert.ok(computeOptionLabels.some((t) => t.includes('Home DSH (DSH · Linux · 在线)')));
         assert.ok(computeOptionLabels.some((t) => t.includes('Work Copilot (Copilot · Windows · 在线)')));
@@ -2400,6 +2407,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.deepEqual(postedCommands, [
           { action: 'set_speech_provider', payload: { provider: 'volcengine', voice: '' } },
           { action: 'set_speech_provider', payload: { provider: 'volcengine', voice: 'zh_male_shaonianzixin_moon_bigtts' } },
+          { action: 'set_volume', payload: { volume: 45 } },
           {
             action: 'bind_compute',
             payload: {

@@ -9,7 +9,7 @@ const COMMAND_TTL_MS = 5 * 60 * 1000;
 const CAS_MAX_RETRIES = 4;
 const ALLOWED_DEVICE_COMMANDS = Object.freeze([
   'bind_session', 'bind_compute', 'bind_werewolf', 'unbind_werewolf', 'speak',
-  'capture_photo', 'stage_show', 'stage_control', 'trigger_update', 'set_speech_provider',
+  'capture_photo', 'stage_show', 'stage_control', 'trigger_update', 'set_speech_provider', 'set_volume',
 ]);
 const ALLOWED_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
 const ALLOWED_REASONING_EFFORTS = Object.freeze(['', 'low', 'medium', 'high', 'xhigh', 'max']);
@@ -135,6 +135,13 @@ function sanitizeSpeechVoice(raw) {
   return sanitizeSafeId(raw);
 }
 
+function sanitizeVolume(raw) {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return null;
+  return Math.max(0, Math.min(100, Math.round(num)));
+}
+
 function sanitizeVoiceCommands(raw) {
   if (!isPlainObject(raw)) return null;
   const cleanGroup = (arr) => (Array.isArray(arr) ? arr.slice(0, 12) : [])
@@ -200,6 +207,7 @@ function projectDevice(record, now) {
     lanUrl: sanitizeLanUrl(record.lanUrl),
     speechProvider: sanitizeSpeechProvider(record.speechProvider),
     speechVoice: sanitizeSpeechVoice(record.speechVoice),
+    volume: sanitizeVolume(record.volume),
     voiceCommands: sanitizeVoiceCommands(record.voiceCommands),
     updateStatus: record.updateStatus ?? null,
     lastSeenAt: record.lastSeenAt || '',
@@ -293,6 +301,15 @@ function sanitizeCommandPayload(action, rawPayload) {
       out.voice = voice ? sanitizeSpeechVoice(voice) : '';
     }
   }
+  if (action === 'set_volume') {
+    const rawVol = out.volume;
+    const isNumLike = typeof rawVol === 'number' || (typeof rawVol === 'string' && rawVol.trim() !== '');
+    const vol = isNumLike ? Number(rawVol) : NaN;
+    if (!Number.isFinite(vol) || vol < 0 || vol > 100) {
+      return { ok: false, error: 'volume must be a number between 0 and 100.' };
+    }
+    out.volume = Math.round(vol);
+  }
   return { ok: true, payload: out };
 }
 
@@ -329,6 +346,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       lanUrl: sanitizeLanUrl(body?.lanUrl),
       speechProvider: sanitizeSpeechProvider(body?.speechProvider),
       speechVoice: sanitizeSpeechVoice(body?.speechVoice),
+      volume: sanitizeVolume(body?.volume),
       voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),
       updateStatus: sanitizeUpdateStatus(body?.updateStatus),
       authorizedGrant: sanitizeAuthorizedGrant(existing?.authorizedGrant),
