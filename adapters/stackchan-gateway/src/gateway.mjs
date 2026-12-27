@@ -389,6 +389,7 @@ export function createStackChanGateway(options = {}) {
         const turn = await hubClient.sendTurn(resolved.sessionId, {
           prompt: String(prompt),
           attachments: result.attachments,
+          executionMode: cb?.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly',
           ...(cb?.model ? { model: cb.model } : {}),
           ...(cb?.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}),
           ...(cb?.contextTier ? { contextTier: cb.contextTier } : {}),
@@ -547,6 +548,7 @@ export function createStackChanGateway(options = {}) {
       const { turnId } = await hubClient.sendTurn(resolved.sessionId, {
         prompt: transcript,
         attachments,
+        executionMode: cb?.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly',
         ...(cb?.model ? { model: cb.model } : {}),
         ...(cb?.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}),
         ...(cb?.contextTier ? { contextTier: cb.contextTier } : {}),

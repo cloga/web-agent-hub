@@ -54,7 +54,7 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
 
   let activeSessionId = normalizedDefault;
   let updatedAt = activeSessionId ? new Date().toISOString() : '';
-  let computeBinding = { hostId: '', sessionId: normalizedDefault, model: '', reasoningEffort: '', contextTier: '' };
+  let computeBinding = { hostId: '', sessionId: normalizedDefault, model: '', reasoningEffort: '', contextTier: '', toolPolicy: 'safe_readonly' };
 
   function normalizeComputeBinding(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -65,7 +65,9 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
     const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(effort) ? effort : '';
     const tier = typeof raw.contextTier === 'string' ? raw.contextTier.trim().toLowerCase() : '';
     const contextTier = ['default', 'long_context'].includes(tier) ? tier : '';
-    return { hostId, sessionId, model, reasoningEffort, contextTier };
+    const rawPolicy = typeof raw.toolPolicy === 'string' ? raw.toolPolicy.trim().toLowerCase() : '';
+    const toolPolicy = rawPolicy === 'full_with_approval' ? 'full_with_approval' : 'safe_readonly';
+    return { hostId, sessionId, model, reasoningEffort, contextTier, toolPolicy };
   }
 
   const persisted = loadStateFile(stateFile);

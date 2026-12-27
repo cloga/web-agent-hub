@@ -453,6 +453,7 @@ test('bind_compute persists computeBinding, reports in heartbeat, auto-creates s
     model: 'gemini-4-neon',
     reasoningEffort: 'high',
     contextTier: 'long_context',
+    toolPolicy: 'safe_readonly',
   });
 
   // Push one synthetic JPEG frame so capturePhoto({ uploadToHub: true, prompt }) exercises auto-session creation + turn forwarding
@@ -466,6 +467,7 @@ test('bind_compute persists computeBinding, reports in heartbeat, auto-creates s
     model: 'gemini-4-neon',
     reasoningEffort: 'high',
     contextTier: 'long_context',
+    executionMode: 'readonly',
   });
   assert.equal(turn.turnId, 't_compute_1');
   const turnCall = hubCalls.find((c) => c.url.includes('/turns'));
@@ -474,6 +476,7 @@ test('bind_compute persists computeBinding, reports in heartbeat, auto-creates s
     model: 'gemini-4-neon',
     reasoningEffort: 'high',
     contextTier: 'long_context',
+    executionMode: 'readonly',
   });
 
   // Verify createHubDeviceSync executes bind_compute command and reports computeBinding in heartbeat
@@ -490,7 +493,7 @@ test('bind_compute persists computeBinding, reports in heartbeat, auto-creates s
         status: 200,
         json: async () => ({
           commands: hbPayloads.length === 1
-            ? [{ id: 'c1', action: 'bind_compute', payload: { hostId: 'work-copilot', sessionId: '', model: 'gpt-5.3-codex', reasoningEffort: 'medium', contextTier: 'default' } }]
+            ? [{ id: 'c1', action: 'bind_compute', payload: { hostId: 'work-copilot', sessionId: '', model: 'gpt-5.3-codex', reasoningEffort: 'medium', contextTier: 'default', toolPolicy: 'full_with_approval' } }]
             : [],
         }),
       };
@@ -499,9 +502,11 @@ test('bind_compute persists computeBinding, reports in heartbeat, auto-creates s
   await sync.beat();
   await sync.beat();
   assert.equal(hbPayloads[0].computeBinding.hostId, 'home-dsh');
+  assert.equal(hbPayloads[0].computeBinding.toolPolicy, 'safe_readonly');
   assert.equal(hbPayloads[1].computeBinding.hostId, 'work-copilot');
   assert.equal(hbPayloads[1].computeBinding.model, 'gpt-5.3-codex');
   assert.equal(hbPayloads[1].computeBinding.contextTier, 'default');
+  assert.equal(hbPayloads[1].computeBinding.toolPolicy, 'full_with_approval');
 });
 
 test('audioCodec: Ogg Opus pack/extract round-trip, uplink/downlink transcoding, and /xiaozhi/ota/ wireless firmware OTA', async () => {

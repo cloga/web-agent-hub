@@ -244,7 +244,9 @@
   const getBoundSessionId = (d) => { const id = d?.computeBinding?.sessionId || d?.activeSession?.sessionId || d?.boundSessionId || d?.sessionId; return typeof id === 'string' ? id.trim() : ''; };
   const getComputeBinding = (d) => {
     const dr = draftBindings.get(d?.deviceId), sv = d?.computeBinding || {};
-    return { hostId: dr ? dr.hostId : String(sv.hostId || ''), sessionId: dr ? dr.sessionId : getBoundSessionId(d), model: dr ? dr.model : String(sv.model || ''), reasoningEffort: dr ? dr.reasoningEffort : String(sv.reasoningEffort || ''), contextTier: dr ? dr.contextTier : String(sv.contextTier || '') };
+    const rawPolicy = String(dr ? dr.toolPolicy : (sv.toolPolicy || '')).trim().toLowerCase();
+    const toolPolicy = rawPolicy === 'full_with_approval' ? 'full_with_approval' : 'safe_readonly';
+    return { hostId: dr ? dr.hostId : String(sv.hostId || ''), sessionId: dr ? dr.sessionId : getBoundSessionId(d), model: dr ? dr.model : String(sv.model || ''), reasoningEffort: dr ? dr.reasoningEffort : String(sv.reasoningEffort || ''), contextTier: dr ? dr.contextTier : String(sv.contextTier || ''), toolPolicy };
   };
   function getActiveSessionId() {
     const f = window.uxFixture?.state?.activeSessionId;
@@ -451,6 +453,13 @@
     tuningRow.append(reasonWrap, ctxWrap);
     grid.appendChild(tuningRow);
 
+    const policyRow = createEl('div', 'device-config-row');
+    policyRow.append(
+      createEl('span', 'device-config-label', '权限'),
+      makeSelect('data-device-tool-policy-select', '工具权限', [['safe_readonly', '安全只读（默认，防语音误触）'], ['full_with_approval', '完整能力（高风险需审批）']], binding.toolPolicy, (val) => updateDraft({ toolPolicy: val })),
+    );
+    grid.appendChild(policyRow);
+
     const filteredSessions = binding.hostId ? allSessions.filter((s) => !s.hostId || s.hostId === binding.hostId) : allSessions.slice();
     const boundId = binding.sessionId;
     if (boundId && !filteredSessions.some((s) => s.sessionId === boundId)) {
@@ -459,7 +468,7 @@
     const applyBtn = makeActionBtn('应用配置', true, () => {
       const cur = getComputeBinding(device);
       if (!cur.hostId && !cur.sessionId) { setFeedback('请先选择算力节点或会话', 'error'); return; }
-      sendCommand(device, 'bind_compute', { hostId: cur.hostId, sessionId: cur.sessionId, model: cur.model, reasoningEffort: cur.reasoningEffort, contextTier: cur.contextTier }, '已下发算力大脑配置');
+      sendCommand(device, 'bind_compute', { hostId: cur.hostId, sessionId: cur.sessionId, model: cur.model, reasoningEffort: cur.reasoningEffort, contextTier: cur.contextTier, toolPolicy: cur.toolPolicy }, '已下发算力大脑配置');
     });
     applyBtn.classList.add('device-config-btn');
     const sessionRow = createEl('div', 'device-config-row');
@@ -628,7 +637,7 @@
       if (!targetSid) { setFeedback('请先在右侧选择算力节点或绑定会话', 'error'); return; }
       const res = await fetch(`/api/sessions/${encodeURIComponent(targetSid)}/turns`, {
         method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: text, ...(cb.model ? { model: cb.model } : {}), ...(cb.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}), ...(cb.contextTier ? { contextTier: cb.contextTier } : {}) }),
+        body: JSON.stringify({ prompt: text, executionMode: cb.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly', ...(cb.model ? { model: cb.model } : {}), ...(cb.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}), ...(cb.contextTier ? { contextTier: cb.contextTier } : {}) }),
       });
       if (!res.ok) { setFeedback(`发送失败 (${res.status})`, 'error'); return; }
       setFeedback('已发送到对话，Agent 正在处理…', 'ok');

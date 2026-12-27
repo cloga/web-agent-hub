@@ -159,10 +159,12 @@ export function toolPolicyPrompt({ executionMode, localEditPolicy } = {}) {
     return 'No-tools game isolation: no tools, skills, agents, shell commands, or file access are available. Answer directly.';
   }
   if (!isRestrictedToolMode({ executionMode, localEditPolicy })) return '';
-  return 'Read-only local tool boundary: use view/read/grep/glob/list/search/web_fetch/web_search or read-only MCP tools. '
+  const base = 'Read-only local tool boundary: use view/read/grep/glob/list/search/web_fetch/web_search or read-only MCP tools. '
     + 'Do not execute shell commands, edit files, run code, or delegate to unrestricted local agents. '
-    + 'A denied tool call is not a cancelled task: continue this turn using read-only tools. '
-    + 'Registered Hub orchestration tools remain available; use dispatch_task for authorized project-node changes.';
+    + 'A denied tool call is not a cancelled task: continue this turn using read-only tools.';
+  return isSuperMasterRestrictedLocalEditPolicy(localEditPolicy)
+    ? `${base} Registered Hub orchestration tools remain available; use dispatch_task for authorized project-node changes.`
+    : base;
 }
 
 export function isPermissionAllowedUnderLocalEditPolicy(req = {}, localEditPolicy = 'readonly') {

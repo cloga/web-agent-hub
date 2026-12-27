@@ -14,6 +14,7 @@ const ALLOWED_DEVICE_COMMANDS = Object.freeze([
 const ALLOWED_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
 const ALLOWED_REASONING_EFFORTS = Object.freeze(['', 'low', 'medium', 'high', 'xhigh', 'max']);
 const ALLOWED_CONTEXT_TIERS = Object.freeze(['', 'default', 'long_context']);
+const ALLOWED_TOOL_POLICIES = Object.freeze(['', 'safe_readonly', 'full_with_approval']);
 
 const DEVICE_ID_RE = /^[a-zA-Z0-9_.:-]{1,80}$/;
 const SAFE_ID_RE = /^[a-zA-Z0-9_.:-]{1,120}$/;
@@ -88,8 +89,10 @@ function sanitizeComputeBinding(raw) {
   const reasoningEffort = ALLOWED_REASONING_EFFORTS.includes(rawEffort) ? rawEffort : '';
   const rawTier = cleanText(raw.contextTier, 32).toLowerCase();
   const contextTier = ALLOWED_CONTEXT_TIERS.includes(rawTier) ? rawTier : '';
-  if (!hostId && !sessionId && !model && !reasoningEffort && !contextTier) return null;
-  return { hostId, sessionId, model, reasoningEffort, contextTier };
+  const rawPolicy = cleanText(raw.toolPolicy, 32).toLowerCase();
+  const toolPolicy = ALLOWED_TOOL_POLICIES.includes(rawPolicy) ? rawPolicy : '';
+  if (!hostId && !sessionId && !model && !reasoningEffort && !contextTier && !toolPolicy) return null;
+  return { hostId, sessionId, model, reasoningEffort, contextTier, ...(toolPolicy ? { toolPolicy } : {}) };
 }
 
 function sanitizeWerewolf(raw) {
@@ -243,6 +246,13 @@ function sanitizeCommandPayload(action, rawPayload) {
         return { ok: false, error: 'contextTier must be one of: default, long_context.' };
       }
       out.contextTier = tier;
+    }
+    if (out.toolPolicy !== undefined) {
+      const policy = String(out.toolPolicy).toLowerCase();
+      if (!ALLOWED_TOOL_POLICIES.includes(policy)) {
+        return { ok: false, error: 'toolPolicy must be one of: safe_readonly, full_with_approval.' };
+      }
+      out.toolPolicy = policy;
     }
   }
   if (action === 'bind_werewolf' && !out.gameId) return { ok: false, error: 'bind_werewolf requires gameId.' };

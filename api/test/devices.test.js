@@ -317,18 +317,25 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
     json: async () => ({ action: 'bind_compute', payload: { hostId: 'home-dsh', reasoningEffort: 'ultra' } }),
   });
   assert.equal(badEffortRes.status, 400);
+  const badPolicyRes = await handlePostDeviceCommand({
+    headers: memberHeaders,
+    params: { deviceId: 'pi-host' },
+    json: async () => ({ action: 'bind_compute', payload: { hostId: 'home-dsh', toolPolicy: 'autopilot' } }),
+  });
+  assert.equal(badPolicyRes.status, 400);
   const computeCmdRes = await handlePostDeviceCommand({
     headers: memberHeaders,
     params: { deviceId: 'pi-host' },
     json: async () => ({
       action: 'bind_compute',
-      payload: { hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon', reasoningEffort: 'high', contextTier: 'long_context' },
+      payload: { hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon', reasoningEffort: 'high', contextTier: 'long_context', toolPolicy: 'full_with_approval' },
     }),
   });
   assert.equal(computeCmdRes.status, 202);
   assert.equal(computeCmdRes.jsonBody.command.payload.hostId, 'home-dsh');
   assert.equal(computeCmdRes.jsonBody.command.payload.sessionId, '');
   assert.equal(computeCmdRes.jsonBody.command.payload.contextTier, 'long_context');
+  assert.equal(computeCmdRes.jsonBody.command.payload.toolPolicy, 'full_with_approval');
 
   const hbWithCompute = await handlePostDeviceHeartbeat({
     headers: hostHeaders,
