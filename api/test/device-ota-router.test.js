@@ -1,0 +1,143 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  isPrivateLanUrl,
+  toWebSocketUrl,
+  selectStackChanRelayTarget,
+  buildHubOtaResponse,
+} = require('../src/lib/deviceOtaRouter');
+const { handleDeviceOtaBootstrap } = require('../src/functions/devices');
+const { recordDeviceHeartbeat } = require('../src/lib/deviceRegistry');
+const { MemoryStore } = require('../src/lib/store');
+
+test('isPrivateLanUrl accepts RFC1918 and .local but rejects loopback and public URLs', () => {
+  assert.equal(isPrivateLanUrl('http://192.168.1.50:18790'), true);
+  assert.equal(isPrivateLanUrl('http://10.0.0.12:18790'), true);
+  assert.equal(isPrivateLanUrl('http://172.16.4.9:18790'), true);
+  assert.equal(isPrivateLanUrl('http://dell-7400.local:18790'), true);
+  assert.equal(isPrivateLanUrl('http://127.0.0.1:18790'), false);
+  assert.equal(isPrivateLanUrl('http://localhost:18790'), false);
+  assert.equal(isPrivateLanUrl('https://stackchan-gateway.eastasia.azurecontainerapps.io'), false);
+});
+
+test('toWebSocketUrl converts http/https to ws/wss and appends /ws once', () => {
+  assert.equal(toWebSocketUrl('http://192.168.1.50:18790'), 'ws://192.168.1.50:18790/ws');
+  assert.equal(toWebSocketUrl('http://192.168.1.50:18790/ws'), 'ws://192.168.1.50:18790/ws');
+  assert.equal(toWebSocketUrl('https://gw.example.com/base/'), 'wss://gw.example.com/base/ws');
+  assert.equal(toWebSocketUrl('wss://gw.example.com/ws?secret=1'), 'wss://gw.example.com/ws');
+});
+
+test('selectStackChanRelayTarget implements 3-tier routing: bound_host_lan -> sibling_lan -> cloud_fallback', () => {
+  const devices = [
+    {
+      deviceId: 'stackchan-cloud',
+      hostId: 'cloud-host',
+      kind: 'stackchan',
+      online: true,
+      lanUrl: 'https://stackchan.eastasia.azurecontainerapps.io',
+      lastSeenAt: '2026-12-27T10:00:00.000Z',
+      computeBinding: { hostId: 'home-desktop', sessionId: 's_1' },
+    },
+    {
+      deviceId: 'stackchan-dell',
+      hostId: 'home-dell-7400',
+      kind: 'stackchan',
+      online: true,
+      lanUrl: 'http://192.168.1.50:18790',
+      lastSeenAt: '2026-12-27T10:01:00.000Z',
+    },
+    {
+      deviceId: 'stackchan-desktop',
+      hostId: 'home-desktop',
+      kind: 'stackchan',
+      online: true,
+      lanUrl: 'http://192.168.1.60:18790',
+      lastSeenAt: '2026-12-27T10:00:30.000Z',
+    },
+  ];
+
+  // Tier 1: prefers bound host's own LAN relay even when another LAN relay was seen more recently
+  const t1 = selectStackChanRelayTarget({ devices });
+  assert.equal(t1.ok, true);
+  assert.equal(t1.tier, 'bound_host_lan');
+  assert.equal(t1.wsUrl, 'ws://192.168.1.60:18790/ws');
+  assert.equal(t1.relayHostId, 'home-desktop');
+
+  // Tier 2: when bound host is a remote corporate PC without LAN relay, uses online sibling LAN relay
+  const t2 = selectStackChanRelayTarget({ devices, requestedHostId: 'corp-cpc-lochen' });
+  assert.equal(t2.ok, true);
+  assert.equal(t2.tier, 'sibling_lan');
+  assert.equal(t2.wsUrl, 'ws://192.168.1.50:18790/ws');
+  assert.equal(t2.relayHostId, 'home-dell-7400');
+
+  // Tier 3: when all LAN relays are offline, falls back to cloudWsUrl or online public https relay
+  const offlineLan = devices.map((d) => (d.hostId.startsWith('home-') ? { ...d, online: false } : d));
+  const t3Explicit = selectStackChanRelayTarget({
+    devices: offlineLan,
+    cloudWsUrl: 'wss://fallback.example.com/ws',
+  });
+  assert.equal(t3Explicit.ok, true);
+  assert.equal(t3Explicit.tier, 'cloud_fallback');
+  assert.equal(t3Explicit.wsUrl, 'wss://fallback.example.com/ws');
+
+  const t3PublicRelay = selectStackChanRelayTarget({ devices: offlineLan });
+  assert.equal(t3PublicRelay.ok, true);
+  assert.equal(t3PublicRelay.tier, 'cloud_fallback');
+  assert.equal(t3PublicRelay.wsUrl, 'wss://stackchan.eastasia.azurecontainerapps.io/ws');
+});
+
+test('handleDeviceOtaBootstrap enforces token, MAC allowlist, and returns xiaozhi-esp32 OTA payload', async () => {
+  const store = new MemoryStore();
+  const now = Date.parse('2026-12-27T12:00:00.000Z');
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400',
+    body: {
+      deviceId: 'stackchan-dell',
+      kind: 'stackchan',
+      lanUrl: 'http://192.168.1.88:18790',
+      computeBinding: { hostId: 'home-dell-7400', sessionId: 's_abc' },
+    },
+    now,
+  });
+
+  const env = {
+    HUB_STACKCHAN_OTA_TOKEN: 'ota-secret-123',
+    HUB_STACKCHAN_ALLOWED_MACS: 'AA:BB:CC:DD:EE:FF',
+    HUB_STACKCHAN_LAN_DEVICE_TOKEN: 'lan-dev-tok',
+    HUB_STACKCHAN_CLOUD_DEVICE_TOKEN: 'cloud-dev-tok',
+    HUB_STACKCHAN_FIRMWARE_VERSION: '0.2.0',
+  };
+
+  // Missing token -> 401
+  const unauth = await handleDeviceOtaBootstrap({ url: 'https://hub.test/api/devices/ota', headers: {} }, { store, env, now });
+  assert.equal(unauth.status, 401);
+
+  // Disallowed MAC -> 403
+  const badMac = await handleDeviceOtaBootstrap({
+    url: 'https://hub.test/api/devices/ota?token=ota-secret-123',
+    headers: { 'device-id': '11:22:33:44:55:66' },
+  }, { store, env, now });
+  assert.equal(badMac.status, 403);
+
+  // Authorized -> 200 with LAN relay ws URL and LAN device token
+  const ok = await handleDeviceOtaBootstrap({
+    url: 'https://hub.test/api/devices/ota',
+    headers: { authorization: 'Bearer ota-secret-123', 'device-id': 'aa:bb:cc:dd:ee:ff' },
+  }, { store, env, now });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.jsonBody.websocket.url, 'ws://192.168.1.88:18790/ws');
+  assert.equal(ok.jsonBody.websocket.token, 'lan-dev-tok');
+  assert.equal(ok.jsonBody.routing.tier, 'bound_host_lan');
+  assert.equal(ok.jsonBody.firmware.version, '0.2.0');
+  assert.equal(ok.jsonBody.server_time.timestamp, now);
+
+  // buildHubOtaResponse uses cloud token for cloud_fallback
+  const cloudPayload = buildHubOtaResponse({
+    target: { tier: 'cloud_fallback', wsUrl: 'wss://cloud.test/ws', relayDeviceId: '', relayHostId: '', targetHostId: '' },
+    env,
+    now,
+  });
+  assert.equal(cloudPayload.websocket.token, 'cloud-dev-tok');
+});

@@ -563,6 +563,33 @@ test('bind_compute persists computeBinding, reports in heartbeat, auto-creates s
   assert.equal(restoreHbs[1].volume, 35);
 });
 
+test('detectLanUrl and loadConfigFromEnv auto-detect non-loopback private LAN IP when bound on 0.0.0.0', async () => {
+  const { detectLanUrl, loadConfigFromEnv } = await import('../src/index.mjs');
+  const mockIfaces = () => ({
+    lo: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+    docker0: [{ address: '172.17.0.1', family: 'IPv4', internal: false }],
+    eth0: [
+      { address: '169.254.10.1', family: 'IPv4', internal: false },
+      { address: '192.168.50.23', family: 'IPv4', internal: false },
+    ],
+  });
+
+  assert.equal(detectLanUrl({ port: 18790, networkInterfaces: mockIfaces }), 'http://192.168.50.23:18790');
+
+  // Auto-detects when STACKCHAN_HOST=0.0.0.0 and neither STACKCHAN_LAN_URL nor STACKCHAN_PUBLIC_URL is set
+  const autoCfg = loadConfigFromEnv({ STACKCHAN_HOST: '0.0.0.0', STACKCHAN_PORT: '18791' }, { networkInterfaces: mockIfaces });
+  assert.equal(autoCfg.lanUrl, 'http://192.168.50.23:18791');
+
+  // Does not advertise LAN IP for loopback-only local dev or cloud public URL deployments
+  const loopbackCfg = loadConfigFromEnv({ STACKCHAN_HOST: '127.0.0.1' }, { networkInterfaces: mockIfaces });
+  assert.equal(loopbackCfg.lanUrl, '');
+  const cloudCfg = loadConfigFromEnv(
+    { STACKCHAN_HOST: '0.0.0.0', STACKCHAN_PUBLIC_URL: 'https://gw.example.com' },
+    { networkInterfaces: mockIfaces },
+  );
+  assert.equal(cloudCfg.lanUrl, '');
+});
+
 test('audioCodec: Ogg Opus pack/extract round-trip, uplink/downlink transcoding, and /xiaozhi/ota/ wireless firmware OTA', async () => {
   const {
     packOpusPacketsToOgg,

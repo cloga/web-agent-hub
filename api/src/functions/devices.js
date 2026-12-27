@@ -6,6 +6,7 @@ const { ROLES, sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { sanitizeDeviceId, sanitizeCommandPayload, recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, listDevices, enqueueDeviceCommand, deleteDevice } = require('../lib/deviceRegistry');
 const { validateAndBuildDeviceGrant } = require('../lib/deviceGatewayAuth');
+const { safeTokenEqual, normalizeMac, parseAllowedMacSet, selectStackChanRelayTarget, buildHubOtaResponse } = require('../lib/deviceOtaRouter');
 
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 const HOST_SENSORY_DEVICE_ACTIONS = new Set(['capture_photo', 'move_head', 'set_led', 'set_volume', 'speak']);
@@ -186,6 +187,63 @@ async function handleDeleteDevice(request) {
   };
 }
 
+function readHeader(request, name) {
+  if (!request?.headers) return '';
+  if (typeof request.headers.get === 'function') return String(request.headers.get(name) || '').trim();
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(request.headers)) {
+    if (k.toLowerCase() === lower) return String(v || '').trim();
+  }
+  return '';
+}
+
+function readQueryParam(request, key) {
+  if (request?.query && typeof request.query.get === 'function') return String(request.query.get(key) || '').trim();
+  if (request?.query && typeof request.query === 'object' && request.query[key] !== undefined) return String(request.query[key] || '').trim();
+  if (typeof request?.url === 'string') {
+    try { return String(new URL(request.url, 'http://localhost').searchParams.get(key) || '').trim(); } catch { return ''; }
+  }
+  return '';
+}
+
+async function handleDeviceOtaBootstrap(request, { store = null, env = process.env, now = Date.now() } = {}) {
+  const expectedToken = String(env?.HUB_STACKCHAN_OTA_TOKEN || '').trim();
+  if (!expectedToken) {
+    return { status: 503, headers: NO_STORE_HEADERS, jsonBody: { error: 'Hub StackChan OTA bootstrap is not configured.' } };
+  }
+  const authHeader = readHeader(request, 'authorization');
+  const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+  const candidateToken = bearer || readQueryParam(request, 'token');
+  if (!safeTokenEqual(candidateToken, expectedToken)) {
+    return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
+  }
+
+  const allowedMacs = parseAllowedMacSet(env?.HUB_STACKCHAN_ALLOWED_MACS || '');
+  if (allowedMacs.size > 0) {
+    const reqMac = normalizeMac(readHeader(request, 'device-id') || readQueryParam(request, 'mac'));
+    if (!reqMac || !allowedMacs.has(reqMac)) {
+      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Device MAC is not allowed.' } };
+    }
+  }
+
+  const activeStore = store || getStore();
+  const devices = await listDevices(activeStore, { now });
+  const target = selectStackChanRelayTarget({
+    devices,
+    requestedHostId: readQueryParam(request, 'hostId'),
+    requestedDeviceId: readQueryParam(request, 'deviceId'),
+    cloudWsUrl: env?.HUB_STACKCHAN_CLOUD_WS_URL || '',
+  });
+  if (!target.ok) {
+    return { status: 503, headers: NO_STORE_HEADERS, jsonBody: { error: target.error } };
+  }
+  return {
+    status: 200,
+    headers: NO_STORE_HEADERS,
+    jsonBody: buildHubOtaResponse({ target, env, now }),
+  };
+}
+
 app.http('postDeviceHeartbeat', {
   methods: ['POST'],
   authLevel: 'anonymous',
@@ -214,9 +272,17 @@ app.http('deleteDevice', {
   handler: handleDeleteDevice,
 });
 
+app.http('deviceOtaBootstrap', {
+  methods: ['GET', 'POST'],
+  authLevel: 'anonymous',
+  route: 'devices/ota',
+  handler: (request) => handleDeviceOtaBootstrap(request),
+});
+
 module.exports = {
   handlePostDeviceHeartbeat,
   handleGetDevices,
   handlePostDeviceCommand,
   handleDeleteDevice,
+  handleDeviceOtaBootstrap,
 };
