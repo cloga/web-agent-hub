@@ -16,6 +16,7 @@ import { resolveWorkspaceMainDirectory } from './workspaceEnv.mjs';
 import { resolveDshAgentTeamDirective, stripTeamSlashPrefix } from './agentTeam.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
 import { isAdoMcpTool, isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
+import { applyDshAgentModelSelection, openDshAgentWithEffortFallback, runDshTurnWithEffortFallback } from './dshReasoningFallback.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
 
 export const RUNTIME_VERSION = '0.2.135';
@@ -666,38 +667,10 @@ export function createCordisRunner(ctx) {
       throw new Error(`无法解析指定模型 "${requestedModel}"，请选择节点上报的完整 provider/model。`);
     }
 
-    const applyModelSelection = (agent) => {
-      if (!agent || !agent.model || typeof agent.model.select !== 'function') return '';
-      const currentSelection = typeof agent.model.current === 'function'
-        ? agent.model.current()
-        : (agent.model.selection || defaultSelection);
-      if (!requestedModel && !requestedReasoningEffort && !resetToDefault) {
-        if (options.isExternalSession || !currentSelection || !currentSelection.reasoningEffort) return '';
-        if (!currentSelection.provider || !currentSelection.model) return '';
-        const { reasoningEffort: _cleared, ...clearedSelection } = currentSelection;
-        try {
-          agent.model.select(clearedSelection);
-        } catch (err) {
-          ctx.logger?.warn?.('[web-agent-hub] Failed to clear reasoningEffort on DSH agent:', err && err.message ? err.message : err);
-        }
-        return '';
-      }
-      const targetSelection = requestedModel || resetToDefault
-        ? effectiveSelection
-        : parseModelSelection(requestedModel, currentSelection, requestedReasoningEffort);
-      if (!targetSelection || !targetSelection.provider || !targetSelection.model) return '';
-      try {
-        agent.model.select(targetSelection);
-        return targetSelection.reasoningEffort || '';
-      } catch (err) {
-        if (requestedModel) {
-          throw new Error(`切换模型 ${requestedModel} 失败：${err && err.message ? err.message : err}`);
-        }
-        if (resetToDefault) throw new Error('切换至 DSH 默认模型失败。', { cause: err });
-        ctx.logger?.warn?.('[web-agent-hub] Failed to apply reasoningEffort on DSH agent:', err && err.message ? err.message : err);
-        return '';
-      }
-    };
+    const applyModelSelection = (agent) => applyDshAgentModelSelection({
+      agent, requestedModel, requestedReasoningEffort, resetToDefault, isExternalSession: options.isExternalSession,
+      defaultSelection, effectiveSelection, parseModelSelection, logger: ctx.logger,
+    });
 
     const live = !ephemeral && typeof ctx.agents.get === 'function' ? ctx.agents.get(dshSessionId) : undefined;
     const turnBound = Boolean(interactiveSignal);
@@ -707,10 +680,10 @@ export function createCordisRunner(ctx) {
       }
       const liveTools = (live.ctx && live.ctx.tools) || live.tools || null;
       registerHubToolsOnRegistry(liveTools, dshSessionId, hubTools, turnBound);
-      const effectiveReasoningEffort = applyModelSelection(live);
+      const { effectiveReasoningEffort, effortFallback } = applyModelSelection(live);
       const permissionResult = await applyDshPermissionPolicy(live, dshSessionId, permissionPolicy);
       if (options.onSettingsApplied) {
-        options.onSettingsApplied({ effectiveReasoningEffort, permissionResult });
+        options.onSettingsApplied({ effectiveReasoningEffort, effortFallback, permissionResult, fallbackSelection: effectiveSelection || defaultSelection || null });
       }
       return live;
     }
@@ -756,25 +729,27 @@ export function createCordisRunner(ctx) {
 
     // Upstream Cordis ctx.agents does not expose a Copilot-style session agentMode ("autopilot" vs "interactive") toggle;
     // Hub executionMode on DSH continues to govern permission approvals and tool-policy hooks directly.
-    const openOp = () => (persisted && typeof ctx.agents.resume === 'function'
-      ? ctx.agents.resume({ ...commonOptions, resumeSessionId: dshSessionId })
-      : ctx.agents.create(createOptions));
-
-    const handle = typeof ctx.agents.withoutInitiator === 'function'
-      ? await ctx.agents.withoutInitiator(openOp)
-      : await openOp();
+    const runOpen = (optsOverride) => {
+      const op = () => (persisted && typeof ctx.agents.resume === 'function'
+        ? ctx.agents.resume({ ...optsOverride, resumeSessionId: dshSessionId })
+        : ctx.agents.create({ ...createOptions, ...optsOverride }));
+      return typeof ctx.agents.withoutInitiator === 'function' ? ctx.agents.withoutInitiator(op) : op();
+    };
+    let { handle, effectiveReasoningEffort, effortFallback } = await openDshAgentWithEffortFallback({
+      runOpen, commonOptions, effectiveSelection, logger: ctx.logger,
+    });
 
     if (!handle || !handle.agent) {
       throw new Error('DSH ctx.agents.create/resume did not return a valid AgentHandle.');
     }
-    let effectiveReasoningEffort = effectiveSelection?.reasoningEffort || '';
     if (persisted) {
       const applied = applyModelSelection(handle.agent);
-      if (applied) effectiveReasoningEffort = applied;
+      effectiveReasoningEffort = applied.effectiveReasoningEffort;
+      effortFallback = effortFallback || applied.effortFallback;
     }
     const permissionResult = await applyDshPermissionPolicy(handle.agent, dshSessionId, permissionPolicy);
     if (options.onSettingsApplied) {
-      options.onSettingsApplied({ effectiveReasoningEffort, permissionResult });
+      options.onSettingsApplied({ effectiveReasoningEffort, effortFallback, permissionResult, fallbackSelection: effectiveSelection || defaultSelection || null });
     }
     if (ephemeral) return handle;
     handles.set(dshSessionId, handle);
@@ -953,10 +928,19 @@ export function createCordisRunner(ctx) {
         });
         const sessionOpenMs = Math.max(0, Date.now() - openStartedAt);
         try {
-          const res = await runAgentTurn(agent);
+          const { result: res, effectiveReasoningEffort, effortFallback } = await runDshTurnWithEffortFallback({
+            agent,
+            initialEffort: appliedSettings.effectiveReasoningEffort,
+            initialFallback: appliedSettings.effortFallback,
+            fallbackSelection: appliedSettings.fallbackSelection,
+            signal,
+            logger: ctx.logger,
+            runOnce: () => runAgentTurn(agent),
+          });
           const perm = appliedSettings.permissionResult;
           return {
             ...res,
+            effectiveReasoningEffort,
             telemetry: {
               ...(res?.telemetry || {}),
               clientStartMs: 0,
@@ -964,7 +948,8 @@ export function createCordisRunner(ctx) {
               clientReused: true,
               sessionReused: hadLiveAgent,
               ...(normalizedReasoningEffort ? { requestedEffort: normalizedReasoningEffort } : {}),
-              ...(appliedSettings.effectiveReasoningEffort ? { configuredEffort: appliedSettings.effectiveReasoningEffort } : {}),
+              ...(effectiveReasoningEffort ? { configuredEffort: effectiveReasoningEffort } : {}),
+              ...(effortFallback ? { effortFallback: true } : {}),
               ...(perm?.sandboxMode ? { effectiveSandboxMode: perm.sandboxMode } : {}),
               ...(perm?.approvalPolicy ? { effectiveApprovalPolicy: perm.approvalPolicy } : {}),
               ...(perm?.fallback ? { permissionPolicyFallback: true } : {}),
@@ -1023,6 +1008,7 @@ export function createCordisRunner(ctx) {
 
         let turnError = null;
         let partialText = '';
+        let sawToolCall = false;
         let lastReasoningHintAt = 0;
         let submittedPromptId;
         let openNativeTurn;
@@ -1116,6 +1102,7 @@ export function createCordisRunner(ctx) {
             if (ownNativeTurn === undefined || event.data?.turn !== ownNativeTurn) return;
           }
           if (event.type === 'tool/call' && event.data && event.data.name) {
+            sawToolCall = true;
             if (onReset && partialText.length > textBoundary) {
               const archivedText = partialText.slice(textBoundary);
               textBoundary = partialText.length;
@@ -1318,6 +1305,7 @@ export function createCordisRunner(ctx) {
           }
           const err = error instanceof Error ? error : new Error(String(error));
           err.partialText = partialText;
+          err.sawToolCall = sawToolCall;
           err.externalSessionId = effectiveSessionId;
           err.telemetry = rt.snapshot();
           throw err;
