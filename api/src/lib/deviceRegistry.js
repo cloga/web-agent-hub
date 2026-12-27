@@ -135,6 +135,24 @@ function sanitizeSpeechVoice(raw) {
   return sanitizeSafeId(raw);
 }
 
+function sanitizeVoiceCommands(raw) {
+  if (!isPlainObject(raw)) return null;
+  const cleanGroup = (arr) => (Array.isArray(arr) ? arr.slice(0, 12) : [])
+    .filter((item) => isPlainObject(item))
+    .map((item) => ({
+      id: sanitizeSafeId(item.id) || cleanText(item.id, 40),
+      title: cleanText(item.title, 40),
+      examples: (Array.isArray(item.examples) ? item.examples.slice(0, 6) : [])
+        .map((ex) => cleanText(ex, 40))
+        .filter(Boolean),
+    }))
+    .filter((item) => item.title && item.examples.length > 0);
+  const layer1 = cleanGroup(raw.layer1);
+  const layer2 = cleanGroup(raw.layer2);
+  if (layer1.length === 0 && layer2.length === 0) return null;
+  return { layer1, layer2 };
+}
+
 function sanitizeAuthorizedGrant(raw) {
   if (!isPlainObject(raw)) return null;
   const memberId = sanitizeSafeId(raw.memberId);
@@ -182,6 +200,7 @@ function projectDevice(record, now) {
     lanUrl: sanitizeLanUrl(record.lanUrl),
     speechProvider: sanitizeSpeechProvider(record.speechProvider),
     speechVoice: sanitizeSpeechVoice(record.speechVoice),
+    voiceCommands: sanitizeVoiceCommands(record.voiceCommands),
     updateStatus: record.updateStatus ?? null,
     lastSeenAt: record.lastSeenAt || '',
     online,
@@ -310,6 +329,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       lanUrl: sanitizeLanUrl(body?.lanUrl),
       speechProvider: sanitizeSpeechProvider(body?.speechProvider),
       speechVoice: sanitizeSpeechVoice(body?.speechVoice),
+      voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),
       updateStatus: sanitizeUpdateStatus(body?.updateStatus),
       authorizedGrant: sanitizeAuthorizedGrant(existing?.authorizedGrant),
       lastSeenAt: new Date(now).toISOString(),
@@ -407,6 +427,38 @@ async function recordDeviceCreatedSession(store, { hostId, deviceId, sessionId, 
   return { ok: false };
 }
 
+async function recordDeviceRolloverSession(store, { hostId, deviceId, previousSessionId, nextSessionId, now = Date.now() }) {
+  const safeHostId = sanitizeDeviceId(hostId);
+  const safeDeviceId = sanitizeDeviceId(deviceId);
+  const safePrev = sanitizeSafeId(previousSessionId);
+  const safeNext = sanitizeSafeId(nextSessionId);
+  if (!safeHostId || !safeDeviceId || !safePrev || !safeNext) return { ok: false };
+
+  for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
+    const current = await store.getDeviceRegistry();
+    const registry = normalizeRegistry(current?.value);
+    const existing = registry.devices[safeDeviceId];
+    const grant = sanitizeAuthorizedGrant(existing?.authorizedGrant);
+    if (!existing || existing.hostId !== safeHostId || !grant) return { ok: false };
+    const matchesAllowed = grant.allowedSessionId === safePrev;
+    const matchesCreated = grant.createdSessionId === safePrev;
+    if (!matchesAllowed && !matchesCreated) return { ok: false };
+    registry.devices[safeDeviceId] = {
+      ...existing,
+      authorizedGrant: {
+        ...grant,
+        ...(matchesAllowed ? { allowedSessionId: safeNext } : {}),
+        ...(matchesCreated ? { createdSessionId: safeNext } : {}),
+        updatedAt: new Date(now).toISOString(),
+      },
+    };
+    if (await store.saveDeviceRegistry(current?.etag, registry)) {
+      return { ok: true, sessionId: safeNext };
+    }
+  }
+  return { ok: false };
+}
+
 async function deleteDevice(store, deviceId) {
   const safeDeviceId = sanitizeDeviceId(deviceId);
   if (!safeDeviceId) return { ok: false, status: 400, error: 'Invalid deviceId.' };
@@ -435,5 +487,5 @@ module.exports = {
   DEVICE_ONLINE_WINDOW_MS, MAX_DEVICES, MAX_PENDING_COMMANDS_PER_DEVICE,
   ALLOWED_DEVICE_COMMANDS, ALLOWED_SPEECH_PROVIDERS,
   sanitizeDeviceId, sanitizeLanUrl, sanitizeCommandPayload,
-  recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, listDevices, enqueueDeviceCommand, recordDeviceCreatedSession, deleteDevice,
+  recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, listDevices, enqueueDeviceCommand, recordDeviceCreatedSession, recordDeviceRolloverSession, deleteDevice,
 };

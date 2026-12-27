@@ -11,6 +11,7 @@ import { createStageHub, parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
 import { speakToDevice as deliverSpeechToDevice } from './deviceSpeaker.mjs';
 import { createAutoListenVad } from './vad.mjs';
+import { getVoiceCommandCatalog, parseLayer1VoiceCommand, executeLayer1VoiceCommand } from './voiceCommands.mjs';
 import {
   LOOPBACK_ADDRS,
   safeTokenEqual,
@@ -177,6 +178,7 @@ export function createStackChanGateway(options = {}) {
       speechConfigured: Boolean(speechProvider?.configured),
       speechProvider: getSpeechProvider(),
       speechVoice: getSpeechVoice(),
+      voiceCommands: getVoiceCommandCatalog(),
       lastDiagnostics: { ...lastDiagnostics },
       werewolf: werewolf.getState(),
       stage: stage.getState(),
@@ -496,26 +498,12 @@ export function createStackChanGateway(options = {}) {
         return;
       }
 
-      const stageCmd = parseStageVoiceControl(transcript);
-      if (stageCmd.matched) {
-        stage.control({ action: stageCmd.action });
-        await speakToDevice(device, '好的，已执行副屏操作。', { emotion: 'happy', signal: abortController.signal });
-        return;
-      }
-
-      const speechCmd = parseSpeechVoiceCommand(transcript);
-      if (speechCmd.matched) {
-        const switched = setSpeechProvider(speechCmd.provider);
-        const confirm = switched.ok ? `已切换语音提供方为 ${speechCmd.label}` : `切换语音失败：${switched.error}`;
-        await speakToDevice(device, confirm, { emotion: switched.ok ? 'happy' : 'sad', signal: abortController.signal });
-        return;
-      }
-
-      const voiceCmd = sessionRouter.parseVoiceCommand(transcript);
-      if (voiceCmd.matched) {
-        const bound = sessionRouter.bindSession(voiceCmd.target, { reason: 'voice' });
-        const confirm = bound.ok ? `已切换到会话 ${bound.alias || bound.sessionId}` : `切换会话失败：${bound.error}`;
-        await speakToDevice(device, confirm, { emotion: bound.ok ? 'happy' : 'sad', signal: abortController.signal });
+      const layer1Cmd = parseLayer1VoiceCommand(transcript, { sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl });
+      if (layer1Cmd.matched) {
+        await executeLayer1VoiceCommand(layer1Cmd, {
+          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, sessionRouter, hubClient,
+          getSpeechProvider, getSpeechVoice, setSpeechProvider, speakToDevice, buildEmotionMessage,
+        });
         return;
       }
 
@@ -525,13 +513,14 @@ export function createStackChanGateway(options = {}) {
         return;
       }
 
-      device.activeTurnSessionId = resolved.sessionId;
+      let targetSessionId = resolved.sessionId;
+      device.activeTurnSessionId = targetSessionId;
       device.conn.sendJson(buildEmotionMessage('thinking'));
       const keyframes = visionBuffer.sampleFrames({ maxFrames: maxKeyframesPerTurn });
       const attachments = [];
       for (let i = 0; i < keyframes.length; i += 1) {
         if (abortController.signal.aborted) return;
-        attachments.push(await hubClient.uploadAttachment(resolved.sessionId, {
+        attachments.push(await hubClient.uploadAttachment(targetSessionId, {
           buffer: keyframes[i].data,
           filename: `stackchan-keyframe-${keyframes[i].ts}-${i + 1}.jpg`,
           mime: 'image/jpeg',
@@ -540,15 +529,28 @@ export function createStackChanGateway(options = {}) {
       if (abortController.signal.aborted) return;
 
       const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
-      const { turnId } = await hubClient.sendTurn(resolved.sessionId, {
+      const turnOpts = {
         prompt: transcript,
         attachments,
         executionMode: cb?.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly',
         ...(cb?.model ? { model: cb.model } : {}),
         ...(cb?.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}),
         ...(cb?.contextTier ? { contextTier: cb.contextTier } : {}),
-      });
-      const reply = await hubClient.waitForTurnReply(resolved.sessionId, turnId, { signal: abortController.signal });
+      };
+      let turnId = '';
+      try {
+        ({ turnId } = await hubClient.sendTurn(targetSessionId, turnOpts));
+      } catch (err) {
+        if (err?.code === 'DIRECT_PHASE_ARCHIVED' && err?.data?.nextSessionId) {
+          targetSessionId = String(err.data.nextSessionId).trim();
+          sessionRouter.bindSession(targetSessionId, { alias: 'stackchan', reason: 'phase_follow' });
+          device.activeTurnSessionId = targetSessionId;
+          ({ turnId } = await hubClient.sendTurn(targetSessionId, turnOpts));
+        } else {
+          throw err;
+        }
+      }
+      const reply = await hubClient.waitForTurnReply(targetSessionId, turnId, { signal: abortController.signal });
       if (abortController.signal.aborted || reply.status === 'aborted') return;
 
       if (reply.status !== 'completed' || !reply.content) {

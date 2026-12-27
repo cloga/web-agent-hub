@@ -353,11 +353,53 @@
     return box;
   }
 
+  const FALLBACK_VOICE_COMMANDS = {
+    layer1: [
+      { id: 'new_phase', title: '开启新阶段', examples: ['新开对话', '换个话题', '开启新阶段'] },
+      { id: 'switch_session', title: '切换会话', examples: ['切到总管', '切回默认', '切换到会话…'] },
+      { id: 'stop_speaking', title: '立即打断', examples: ['闭嘴', '停一下', '别说了'] },
+      { id: 'switch_speech_provider', title: '切换语音引擎', examples: ['切换语音到火山', '切换语音到Azure', '切换语音到自动'] },
+      { id: 'switch_voice', title: '切换音色', examples: ['换个音色', '换男声', '换女声'] },
+      { id: 'werewolf_control', title: '狼人杀模式', examples: ['玩狼人杀', '退出狼人杀'] },
+    ],
+    layer2: [
+      { id: 'agent_natural', title: '自然语言交给 Agent', examples: ['换个更聪明的模型', '看看我桌上是什么', '查天气 / 日程 / 副屏'] },
+    ],
+  };
+
+  function buildVoiceCommandCheatSheet(device) {
+    const raw = device?.voiceCommands;
+    const layer1 = Array.isArray(raw?.layer1) && raw.layer1.length > 0 ? raw.layer1 : FALLBACK_VOICE_COMMANDS.layer1;
+    const layer2 = Array.isArray(raw?.layer2) && raw.layer2.length > 0 ? raw.layer2 : FALLBACK_VOICE_COMMANDS.layer2;
+    const box = el('details', 'dw-voice-cheat');
+    box.dataset.voiceCommandCheatSheet = '1';
+    box.appendChild(el('summary', 'dw-voice-cheat-summary', `语音口令清单（${layer1.length} 项本地快指令 + 自然语言）`));
+    const body = el('div', 'dw-voice-cheat-body');
+    const appendGroup = (heading, items) => {
+      body.appendChild(el('div', 'dw-voice-cheat-group', heading));
+      for (const item of items) {
+        const row = el('div', 'dw-voice-cheat-row');
+        row.appendChild(el('span', 'dw-voice-cheat-title', item.title || item.id));
+        const chips = el('div', 'dw-voice-cheat-chips');
+        for (const ex of (Array.isArray(item.examples) ? item.examples : [])) {
+          chips.appendChild(el('span', 'dw-voice-cheat-chip', ex));
+        }
+        row.appendChild(chips);
+        body.appendChild(row);
+      }
+    };
+    appendGroup('第一层 · 本地快指令（短句 ≤16 字，毫秒响应）', layer1);
+    appendGroup('第二层 · 自然语言（交给 Agent + 受限工具）', layer2);
+    box.appendChild(body);
+    return box;
+  }
+
   window.DeviceWorkspaceUi = {
     renderLivePane,
     loadSessionFeed,
     clearCache,
     buildOnboardingSection,
+    buildVoiceCommandCheatSheet,
     buildStackChanSetupPrompt,
     buildCameraSetupPrompt,
   };

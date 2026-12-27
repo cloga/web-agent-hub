@@ -121,6 +121,7 @@ export function createHubDeviceSync({
         lanUrl: String(lanUrl || ''),
         speechProvider: status?.speechProvider || '',
         speechVoice: status?.speechVoice || '',
+        voiceCommands: status?.voiceCommands || null,
         updateStatus: status?.updateStatus ?? null,
       };
 

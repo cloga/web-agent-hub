@@ -1,7 +1,9 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { authenticateMemberRequest, canMemberAccessSession } = require('./auth');
+const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessSession } = require('./auth');
+const { authorizeDeviceGatewaySessionAccess } = require('./deviceGatewayAuth');
+const { recordDeviceRolloverSession } = require('./deviceRegistry');
 const { isProjectCoordinator } = require('./projects');
 const { EVENT_TYPES, ROUTED_FOLLOWUP_ROLE, buildEnvelope, sanitizeId, sessionGroup } = require('./protocol');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
@@ -201,17 +203,23 @@ async function handleDirectSessionRollover(request) {
   const sessionId = sanitizeId(request.params && request.params.sessionId);
   if (!sessionId) return { status: 400, jsonBody: { error: 'Missing sessionId' } };
 
-  const member = authenticateMemberRequest(request);
-  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
-
   const store = getStore();
+  let member = authenticateMemberRequest(request);
+  const hostAuth = member ? null : await authenticateHostRequestAsync(request, store);
+  if (!member && !hostAuth) return { status: 401, jsonBody: { error: 'Unauthorized' } };
+
   const session = await store.getSession(sessionId);
   if (!session || session.sessionRole === ROUTED_FOLLOWUP_ROLE) {
     return { status: 404, jsonBody: { error: 'Session not found' } };
   }
 
   const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
-  if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
+  let deviceAuth = null;
+  if (hostAuth) {
+    deviceAuth = await authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { nodeMap });
+    if (!deviceAuth) return { status: 403, jsonBody: { error: 'Forbidden' } };
+    member = deviceAuth.member;
+  } else if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
     return { status: 403, jsonBody: { error: 'Forbidden' } };
   }
   if (!isDirectChatPhaseSession(session)) {
@@ -235,6 +243,14 @@ async function handleDirectSessionRollover(request) {
       host: hostMap.get(session.hostId) || null,
       reason: body && typeof body.reason === 'string' ? body.reason : '',
     });
+    if (deviceAuth && result?.sessionId) {
+      await recordDeviceRolloverSession(store, {
+        hostId: hostAuth.hostId,
+        deviceId: deviceAuth.deviceId,
+        previousSessionId: sessionId,
+        nextSessionId: result.sessionId,
+      });
+    }
     return { status: 201, headers: { 'Cache-Control': 'no-store' }, jsonBody: result };
   } catch (error) {
     if (error.status && error.code) {
