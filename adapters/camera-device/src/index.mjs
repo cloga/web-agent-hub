@@ -30,6 +30,8 @@ export function loadCameraConfig(env = process.env) {
   return {
     hubUrl: String(env.HUB_URL || '').trim().replace(/\/+$/, ''),
     hostToken: String(env.HUB_HOST_TOKEN || '').trim(),
+    authHeader: String(env.HUB_AUTH_HEADER || '').trim(),
+    defaultMemberId: sanitizeSessionId(env.CAMERA_DEFAULT_MEMBER_ID || ''),
     deviceId: String(env.CAMERA_DEVICE_ID || '').trim() || defaultDeviceId(),
     displayName: String(env.CAMERA_DISPLAY_NAME || '').trim() || 'USB Camera',
     source: String(env.CAMERA_SOURCE || '').trim(),
@@ -42,6 +44,8 @@ export function loadCameraConfig(env = process.env) {
 export function createCameraDeviceClient({
   hubUrl = '',
   hostToken = '',
+  authHeader = '',
+  defaultMemberId = '',
   deviceId = '',
   displayName = 'USB Camera',
   source = '',
@@ -55,6 +59,8 @@ export function createCameraDeviceClient({
 } = {}) {
   const baseUrl = String(hubUrl || '').trim().replace(/\/+$/, '');
   const cleanHostToken = String(hostToken || '').trim();
+  const cleanAuthHeader = String(authHeader || '').trim();
+  const cleanDefaultMemberId = sanitizeSessionId(defaultMemberId);
   const resolvedDeviceId = String(deviceId || '').trim() || defaultDeviceId();
   const resolvedDisplayName = String(displayName || '').trim() || 'USB Camera';
   const resolvedSource = String(source || '').trim();
@@ -68,14 +74,20 @@ export function createCameraDeviceClient({
   let inFlight = false;
   let stopped = false;
 
-  async function postJson(urlPath, body) {
+  async function postJson(urlPath, body, { useMemberAuth = false } = {}) {
     const controller = new AbortController();
     const abortTimer = setTimeout(() => controller.abort(new Error(`Request to ${urlPath} timed out after ${resolvedTimeoutMs}ms`)), resolvedTimeoutMs);
     abortTimer.unref?.();
     try {
+      const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
+      if (useMemberAuth) {
+        if (cleanAuthHeader) headers.Authorization = cleanAuthHeader;
+      } else {
+        headers['X-Hub-Host-Token'] = cleanHostToken;
+      }
       const res = await fetchImpl(`${baseUrl}${urlPath}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Hub-Host-Token': cleanHostToken },
+        headers,
         body: JSON.stringify(body),
         signal: controller.signal,
       });
@@ -86,10 +98,13 @@ export function createCameraDeviceClient({
     }
   }
 
-  async function handleCapturePhoto(payload) {
+  async function handleCapturePhoto(payload, cmd = null) {
     const requestedSession = payload.sessionId !== undefined ? sanitizeSessionId(payload.sessionId) : '';
     const targetSessionId = requestedSession || activeSessionId;
     if (!targetSessionId) return { ok: false, error: 'No session bound for capture_photo.' };
+
+    const targetMemberId = sanitizeSessionId(payload.memberId || cmd?.requestedBy || cleanDefaultMemberId);
+    if (!targetMemberId) return { ok: false, error: 'memberId is required for host attachment upload.' };
 
     const frame = await captureFrame({
       source: resolvedSource,
@@ -101,7 +116,7 @@ export function createCameraDeviceClient({
       filename,
       mime: 'image/jpeg',
       dataBase64: frame.buffer.toString('base64'),
-      ...(typeof payload.memberId === 'string' && payload.memberId.trim() ? { memberId: payload.memberId.trim() } : {}),
+      memberId: targetMemberId,
     };
 
     const uploadRes = await postJson(`/api/sessions/${encodeURIComponent(targetSessionId)}/attachments`, attachmentBody);
@@ -111,25 +126,31 @@ export function createCameraDeviceClient({
 
     const prompt = typeof payload.prompt === 'string' ? payload.prompt.trim() : '';
     let turnResult = null;
-    if (prompt) {
+    if (prompt && cleanAuthHeader) {
       const attachmentRef = {
         filename,
         mime: 'image/jpeg',
         size: frame.size,
         ...(uploadRes.data && typeof uploadRes.data === 'object' ? uploadRes.data : {}),
       };
-      const turnRes = await postJson(`/api/sessions/${encodeURIComponent(targetSessionId)}/turns`, { prompt, attachments: [attachmentRef] });
+      const turnRes = await postJson(
+        `/api/sessions/${encodeURIComponent(targetSessionId)}/turns`,
+        { prompt, attachments: [attachmentRef] },
+        { useMemberAuth: true },
+      );
       turnResult = { ok: turnRes.ok, status: turnRes.status, data: turnRes.data };
     }
 
     return {
       ok: true,
       sessionId: targetSessionId,
+      memberId: targetMemberId,
       filename,
       size: frame.size,
       capturedAt: frame.capturedAt,
       attachment: uploadRes.data,
       ...(turnResult ? { turn: turnResult } : {}),
+      ...(prompt && !cleanAuthHeader ? { turnSkipped: 'member_auth_required' } : {}),
     };
   }
 
@@ -143,7 +164,7 @@ export function createCameraDeviceClient({
         activeSessionId = nextSessionId;
         return { ok: true, sessionId: activeSessionId };
       }
-      if (type === 'capture_photo') return await handleCapturePhoto(payload);
+      if (type === 'capture_photo') return await handleCapturePhoto(payload, cmd);
       logger.warn?.(`[camera-device] ignoring unknown command: ${type || '(empty)'}`);
       return { ok: false, error: `Unknown command: ${type}` };
     } catch (err) {

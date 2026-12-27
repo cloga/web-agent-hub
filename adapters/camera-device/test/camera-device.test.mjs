@@ -162,6 +162,7 @@ describe('createCameraDeviceClient', () => {
     const client = createCameraDeviceClient({
       hubUrl: 'https://hub.example.test',
       hostToken: 'host-cred-placeholder',
+      authHeader: 'Bearer member-demo-val',
       deviceId: 'camera-lab-2',
       source: '/dev/video0',
       captureFrame: async () => {
@@ -182,7 +183,7 @@ describe('createCameraDeviceClient', () => {
                 commands: [
                   { id: 'c0', type: 'bind_session', payload: { sessionId: '..' } },
                   { id: 'c1', type: 'bind_session', payload: { sessionId: 'sess_abc123' } },
-                  { id: 'c2', type: 'capture_photo', payload: { prompt: 'Describe the desk.' } },
+                  { id: 'c2', action: 'capture_photo', requestedBy: 'm_owner', payload: { prompt: 'Describe the desk.', uploadToHub: true } },
                 ],
               }),
             };
@@ -190,7 +191,7 @@ describe('createCameraDeviceClient', () => {
           return { ok: true, status: 200, json: async () => ({ ok: true, commands: [] }) };
         }
         if (url.includes('/attachments')) {
-          return { ok: true, status: 200, json: async () => ({ attachmentId: 'att_1', url: '/api/attachments/m1/att_1' }) };
+          return { ok: true, status: 200, json: async () => ({ attachmentId: 'att_1', url: '/api/attachments/m_owner/att_1' }) };
         }
         if (url.includes('/turns')) {
           return { ok: true, status: 200, json: async () => ({ turnId: 'turn_1' }) };
@@ -209,12 +210,14 @@ describe('createCameraDeviceClient', () => {
     const uploadCall = calls.find((c) => c.url.includes('/attachments'));
     assert.ok(uploadCall);
     assert.equal(uploadCall.url, 'https://hub.example.test/api/sessions/sess_abc123/attachments');
+    assert.equal(uploadCall.body.memberId, 'm_owner');
     assert.equal(uploadCall.body.mime, 'image/jpeg');
     assert.equal(uploadCall.body.dataBase64, VALID_JPEG.toString('base64'));
 
     const turnCall = calls.find((c) => c.url.includes('/turns'));
     assert.ok(turnCall);
     assert.equal(turnCall.url, 'https://hub.example.test/api/sessions/sess_abc123/turns');
+    assert.equal(turnCall.headers.Authorization, 'Bearer member-demo-val');
     assert.equal(turnCall.body.prompt, 'Describe the desk.');
     assert.equal(turnCall.body.attachments[0].attachmentId, 'att_1');
 
@@ -224,26 +227,43 @@ describe('createCameraDeviceClient', () => {
     assert.equal(captureCount, 1);
   });
 
-  it('skips capture when capture_photo has no bound session', async () => {
+  it('skips /turns without member authHeader and skips capture when memberId or session is missing', async () => {
+    const calls = [];
     let captureCount = 0;
     const client = createCameraDeviceClient({
       hubUrl: 'https://hub.example.test',
       hostToken: 'host-cred-placeholder',
       deviceId: 'camera-lab-3',
+      defaultSessionId: 'sess_only_host',
       captureFrame: async () => {
         captureCount += 1;
         return { buffer: VALID_JPEG, mime: 'image/jpeg', size: VALID_JPEG.length, capturedAt: new Date().toISOString() };
       },
-      fetchImpl: async () => ({
-        ok: true,
-        status: 200,
-        json: async () => ({ ok: true, commands: [{ id: 'c1', type: 'capture_photo', payload: {} }] }),
-      }),
+      fetchImpl: async (url, init) => {
+        calls.push({ url, body: JSON.parse(init.body) });
+        if (url.endsWith('/api/devices/heartbeat')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              commands: [
+                { id: 'c1', action: 'capture_photo', payload: { sessionId: 'sess_only_host' } },
+                { id: 'c2', action: 'capture_photo', requestedBy: 'm_owner', payload: { sessionId: 'sess_only_host', prompt: 'Hello' } },
+              ],
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ attachmentId: 'att_2' }) };
+      },
     });
 
     const res = await client.beat();
     assert.equal(res.ok, true);
-    assert.equal(res.results[0].result.ok, false);
-    assert.equal(captureCount, 0);
+    assert.equal(res.results[0].result.ok, false, 'missing memberId must fail before capture');
+    assert.equal(res.results[1].result.ok, true);
+    assert.equal(res.results[1].result.turnSkipped, 'member_auth_required');
+    assert.equal(captureCount, 1);
+    assert.equal(calls.some((c) => c.url.includes('/turns')), false, 'must not call /turns without member auth');
   });
 });
