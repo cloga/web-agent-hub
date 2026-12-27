@@ -10381,7 +10381,7 @@
       } else stageCompletedReply(env, targetSid, isRoomSession(roomSession), isActive, hasSilentEmptyReply);
     } else if (env.type === 'turn.error') {
       discardProvisionalFinal(targetSid, { turnId: env.turnId, participantId: env.payload?.participantId, role: 'system', status: 'failed' }, isActive);
-      if (isRelayTarget && typeof relayStore !== 'undefined') relayStore.recordTurnError(targetSid, { turnId: env.turnId || '', senderHostId: env.hostId || roomSession?.hostId || '', content: `⚠️ ${env.payload?.message || '执行出错，请稍后重试。'}`, createdAt: env.ts || new Date().toISOString(), relayOnly: true });
+      if (isRelayTarget && typeof relayStore !== 'undefined' && !env.payload?.steeredOut) relayStore.recordTurnError(targetSid, { turnId: env.turnId || '', senderHostId: env.hostId || roomSession?.hostId || '', content: `⚠️ ${env.payload?.message || '执行出错，请稍后重试。'}`, createdAt: env.ts || new Date().toISOString(), relayOnly: true });
     }
     if (!isActive) {
       // Keep background session streaming, unread, and attention states alive so the sidebar reflects them immediately.
@@ -10462,7 +10462,7 @@
           rememberCompletedTrace(targetSid, env.turnId, state.roomStreams.get(env.turnId), null);
         } else clearSessionStream(targetSid, { preserveTrace: true, expectedTurnId: env.turnId });
         if (isRoomSession(roomSession)) removeRoomStream(targetSid, env.turnId, env.hostId, env.payload?.participantId);
-        if (targetSid && !checkpointRecovery) {
+        if (targetSid && !checkpointRecovery && !env.payload?.steeredOut) {
           state.sessionAttention.set(targetSid, { kind: 'error', label: '执行出错，需关注' });
           markSessionUnread(targetSid);
         }
@@ -10874,6 +10874,7 @@
         loadMessages(targetSid, { isPoll: true }).catch(() => {}).finally(() => refreshQueue(targetSid));
         return;
       }
+      if (env.payload?.steeredOut) { renderStreamingControls(); renderMessages(); return; }
       const errHostId = env.hostId || (errStream && errStream.hostId) || state.selectedHostId || '';
       const errHost = state.hosts.find((h) => h && h.hostId === errHostId) || null;
       const baseName = (errHost && errHost.displayName) || (errStream && errStream.displayName) || errHostId || 'Agent';

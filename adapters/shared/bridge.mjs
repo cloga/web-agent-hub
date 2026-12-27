@@ -1079,7 +1079,7 @@ export class WebAgentHubBridge {
     });
     const running = this.activeSessionTurns.get(queueKey);
     if (running) {
-      if (interrupt) running.cancel?.();
+      if (interrupt) { running.steeredOut = true; running.cancel?.(); }
     } else if (!this._reapingSessionLocks.has(queueKey)) {
       this._drainSessionQueue(queueKey);
     }
@@ -3027,9 +3027,11 @@ export class WebAgentHubBridge {
           force: true,
         });
       }
+      const steeredOut = Boolean(activeState.steeredOut && abortController.signal.aborted && !runawayBreach && !payload.workOrderId);
       this.publishToSession(sessionId, 'turn.error', turnId, {
-        message: msg,
+        message: steeredOut ? '已由新消息插队接管' : msg,
         ...failure,
+        ...(steeredOut ? { steeredOut: true } : {}),
         ...(isRelayOnly ? { relayOnly: true } : {}),
         ...(runawayBreach ? { runawayAlert: runawayBreach } : {}),
         ...(authRequired ? { authRequired } : {}),
@@ -3038,16 +3040,12 @@ export class WebAgentHubBridge {
         ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
         ...(participantId ? { participantId } : {}),
       });
-      if (payload.reportFailureToHub && !isRelayOnly) {
+      if (payload.reportFailureToHub && !isRelayOnly && steeredOut) {
+        await this._persistMessageWithRetry(sessionId, { turnId, role: 'system', status: 'superseded', steeredOut: true, ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}), ...(participantId ? { participantId: String(participantId).slice(0, 80) } : {}) }, { maxAttempts: 2, baseDelayMs: 300 }).catch(() => {});
+      } else if (payload.reportFailureToHub && !isRelayOnly) {
         await this._reportTurnFailure(sessionId, turnId, msg, payload.model || '', participantId, {
-          partialText,
-          externalSessionId: effectiveExternalSessionId,
-          ...failure,
-          steeredTurnIds,
-          authRequired,
-          handoffStatus: interactiveWrap?.handoffStatus,
-          turnTelemetry,
-          deliveryBinding,
+          partialText, externalSessionId: effectiveExternalSessionId, ...failure, steeredTurnIds, authRequired,
+          handoffStatus: interactiveWrap?.handoffStatus, turnTelemetry, deliveryBinding,
           ...nativeContextReceiptFields(nativeContextEligible, { nativeCompaction: err?.nativeCompaction }),
         });
       } else {
