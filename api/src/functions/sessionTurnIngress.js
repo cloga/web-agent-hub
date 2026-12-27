@@ -7,7 +7,7 @@ const {
   canMemberAccessSession,
   canMemberDispatchHost,
 } = require('../lib/auth');
-const { authorizeDeviceGatewaySessionAccess } = require('../lib/deviceGatewayAuth');
+const { authorizeDeviceGatewaySessionAccess, clampDeviceGatewayExecutionMode } = require('../lib/deviceGatewayAuth');
 const { resolveSessionContextTier, resolveSessionModelPreference } = require('../lib/chatPreferences');
 const { sanitizeRelayInlineAttachments, stripRelayInlineAttachmentData } = require('../lib/cloudAgentSanitizers');
 const { prepareCoordinatorIngress, withAutomaticPhase } = require('../lib/coordinatorPhase');
@@ -185,8 +185,9 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   const { hostMap, nodeMap } = await loadNodeAndHostMapsForSession(store, session);
   const targetAgentNode = nodeMap.get(session.hostId) || null;
   const targetHostRecord = hostMap.get(session.hostId) || null;
+  let deviceAuth = null;
   if (hostAuth) {
-    const deviceAuth = await authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { nodeMap });
+    deviceAuth = await authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { nodeMap });
     if (!deviceAuth) {
       return { status: 403, jsonBody: { error: 'Host not permitted.' } };
     }
@@ -207,6 +208,9 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   }
   const prompt = allowContentAlias && !Object.hasOwn(body, 'prompt') ? body.content : body.prompt;
   body = { ...body, prompt: String(prompt || '').trim() };
+  if (deviceAuth) {
+    body = { ...body, executionMode: clampDeviceGatewayExecutionMode(body.executionMode, deviceAuth.grant) };
+  }
 
   const { isArchivedDirectPhase, archivedDirectPhaseResponse } = require('../lib/directPhase');
   if (isArchivedDirectPhase(session)) return archivedDirectPhaseResponse(session);

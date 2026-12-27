@@ -95,7 +95,9 @@ async function handlePostDeviceCommand(request) {
     if (!checkedPayload.ok) {
       return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: checkedPayload.error } };
     }
-    const grantResult = await validateAndBuildDeviceGrant(store, member, body.action, checkedPayload.payload);
+    const grantResult = await validateAndBuildDeviceGrant(store, member, body.action, checkedPayload.payload, {
+      existingToolPolicy: device.computeBinding?.toolPolicy || '',
+    });
     if (!grantResult.ok) {
       return { status: grantResult.status, headers: NO_STORE_HEADERS, jsonBody: { error: grantResult.error } };
     }

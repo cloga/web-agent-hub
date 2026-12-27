@@ -143,11 +143,14 @@ function sanitizeAuthorizedGrant(raw) {
   const allowedSessionId = sanitizeSafeId(raw.allowedSessionId);
   const createdSessionId = sanitizeSafeId(raw.createdSessionId);
   if (!allowedHostId && !allowedSessionId && !createdSessionId) return null;
+  const rawPolicy = cleanText(raw.toolPolicy, 32).toLowerCase();
+  const toolPolicy = rawPolicy === 'full_with_approval' ? 'full_with_approval' : 'safe_readonly';
   return {
     memberId,
     allowedHostId,
     allowedSessionId,
     createdSessionId,
+    toolPolicy,
     updatedAt: sanitizeIso(raw.updatedAt) || new Date().toISOString(),
   };
 }
