@@ -2090,4 +2090,49 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       assert.deepEqual(f.errors, []);
     } finally { await f.close(); }
   });
+
+  test('Failed system event row stacks recovery actions below multiline strip without overflow at 360px', async () => {
+    const f = await fixture(360), { page } = f;
+    try {
+      await page.evaluate(() => {
+        const { state } = window.uxFixture;
+        state.messages = [{
+          messageId: 'm_sys_timeout_1',
+          turnId: 't_stall_1',
+          role: 'system',
+          status: 'failed',
+          content: '10 年 PIT 面板打分与 4Q/8Q/12Q 滚动队列回测（4 个对照臂）正在后台计算中，完成后第一时间汇报完整实证结果。 --- ⚠️ Copilot SDK 工具停滞超时（无输出或进展）（已保留失败前最后进展，可断点续跑）',
+          recoveryMeta: { canResume: true, paused: false, reason: 'timeout' },
+          seq: 1,
+        }];
+        window.uxFixture.renderMessages();
+      });
+      const row = page.locator('#messages .system-event-row');
+      const strip = row.locator('.system-event-strip');
+      const actions = row.locator('.system-event-actions');
+      const resumeBtn = actions.locator('[data-queue-recover="resume_interrupted"]');
+      await resumeBtn.waitFor();
+      const layout = await page.evaluate(() => {
+        const stripRect = document.querySelector('#messages .system-event-strip').getBoundingClientRect();
+        const actionsRect = document.querySelector('#messages .system-event-actions').getBoundingClientRect();
+        const btnRect = document.querySelector('#messages [data-queue-recover="resume_interrupted"]').getBoundingClientRect();
+        return {
+          stripBottom: stripRect.bottom,
+          stripRight: stripRect.right,
+          actionsTop: actionsRect.top,
+          btnLeft: btnRect.left,
+          btnRight: btnRect.right,
+          btnHeight: btnRect.height,
+          innerWidth: window.innerWidth,
+          overflow: document.documentElement.scrollWidth > window.innerWidth,
+        };
+      });
+      assert.equal(layout.overflow, false, '360px viewport must have zero horizontal overflow');
+      assert.ok(layout.actionsTop >= layout.stripBottom - 0.5, 'recovery actions must stack below the system strip');
+      assert.ok(layout.stripRight <= layout.innerWidth + 0.5, 'system strip must stay within viewport');
+      assert.ok(layout.btnLeft >= 0 && layout.btnRight <= layout.innerWidth + 0.5, 'recovery button must stay within viewport');
+      assert.ok(layout.btnHeight <= 44, `recovery button must stay compact, got ${layout.btnHeight}px`);
+      assert.deepEqual(f.errors, []);
+    } finally { await f.close(); }
+  });
 });
