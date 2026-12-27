@@ -423,6 +423,7 @@
   }
 
   const READY_HARDWARE_WINDOW_MS = 24 * 60 * 60 * 1000;
+  const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
   const normalizeKind = (d) => String(d?.kind || 'stackchan').trim().toLowerCase() || 'stackchan';
   const isCameraDevice = (d) => normalizeKind(d) === 'camera';
   function getHardwareCount(d) {
@@ -435,7 +436,8 @@
     if (!d?.online) return 'offline';
     if (getHardwareCount(d) > 0) return 'online';
     const ms = Date.parse(d?.lastHardwareSeenAt || '');
-    return (!isCameraDevice(d) && Number.isFinite(ms) && (Date.now() - ms) <= READY_HARDWARE_WINDOW_MS) ? 'ready' : 'standby';
+    const ageMs = Number.isFinite(ms) ? Date.now() - ms : NaN;
+    return (!isCameraDevice(d) && Number.isFinite(ageMs) && ageMs >= -MAX_CLOCK_SKEW_MS && ageMs <= READY_HARDWARE_WINDOW_MS) ? 'ready' : 'standby';
   }
   function getPresenceLabels(d, en = false) {
     const isCamera = isCameraDevice(d);

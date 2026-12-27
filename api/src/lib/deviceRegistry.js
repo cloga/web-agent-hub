@@ -61,6 +61,16 @@ function sanitizeIso(raw) {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
 }
 
+const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
+
+function sanitizeHardwareSeenAt(raw, now) {
+  const iso = sanitizeIso(raw);
+  if (!iso) return '';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms) || ms > now + MAX_CLOCK_SKEW_MS) return '';
+  return ms > now ? new Date(now).toISOString() : iso;
+}
+
 function sanitizeConnectedHardware(raw) {
   if (!Array.isArray(raw)) return [];
   const items = [];
@@ -338,8 +348,8 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
     }
     const commands = (Array.isArray(existing?.pendingCommands) ? existing.pendingCommands : []).filter((c) => isCommandFresh(c, now));
     const connectedHardware = sanitizeConnectedHardware(body?.connectedHardware);
-    const bodyLastHw = sanitizeIso(body?.lastHardwareSeenAt);
-    const prevLastHw = sanitizeIso(existing?.lastHardwareSeenAt);
+    const bodyLastHw = sanitizeHardwareSeenAt(body?.lastHardwareSeenAt, now);
+    const prevLastHw = sanitizeHardwareSeenAt(existing?.lastHardwareSeenAt, now);
     const lastHardwareSeenAt = connectedHardware.length > 0
       ? new Date(now).toISOString()
       : (bodyLastHw && (!prevLastHw || Date.parse(bodyLastHw) >= Date.parse(prevLastHw)) ? bodyLastHw : prevLastHw);
