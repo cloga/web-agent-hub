@@ -399,7 +399,7 @@
     const mode = String(device?.relayMode || '').trim().toLowerCase() === 'cloud' ? 'cloud' : 'lan';
     const row = el('div', 'device-config-row');
     const select = document.createElement('select');
-    select.className = 'device-config-select';
+    select.className = 'device-select';
     select.setAttribute('data-device-relay-mode-select', '');
     select.setAttribute('aria-label', '中继模式');
     select.disabled = Boolean(isBusy);

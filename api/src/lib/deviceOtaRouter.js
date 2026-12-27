@@ -120,14 +120,23 @@ function selectStackChanRelayTarget({
 
   const cleanReqHost = sanitizeDeviceId(requestedHostId);
   const cleanReqDev = sanitizeDeviceId(requestedDeviceId);
+  const sortedStackchans = sortByRecentSeen(stackchans);
   const matchedDevice = cleanReqDev ? stackchans.find((d) => d.deviceId === cleanReqDev) : null;
+  const hostMatchedDevice = cleanReqHost
+    ? (onlineStackchans.find((d) => d.hostId === cleanReqHost || d.deviceId === cleanReqHost)
+      || sortedStackchans.find((d) => d.hostId === cleanReqHost || d.deviceId === cleanReqHost)
+      || null)
+    : null;
   const boundDevice = matchedDevice?.computeBinding?.hostId
     ? matchedDevice
-    : sortByRecentSeen(stackchans).find((d) => d?.computeBinding?.hostId);
+    : sortedStackchans.find((d) => d?.computeBinding?.hostId);
   const targetHostId = cleanReqHost || String(boundDevice?.computeBinding?.hostId || '').trim();
   const relayMode = normalizeRelayMode(requestedRelayMode)
     || normalizeRelayMode(matchedDevice?.relayMode)
+    || normalizeRelayMode(hostMatchedDevice?.relayMode)
     || normalizeRelayMode(boundDevice?.relayMode)
+    || normalizeRelayMode(onlineStackchans[0]?.relayMode)
+    || normalizeRelayMode(sortedStackchans[0]?.relayMode)
     || 'lan';
 
   const pickCloud = (tier) => {

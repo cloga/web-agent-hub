@@ -248,4 +248,36 @@ test('set_relay_mode defaults to lan and lets user switch to cloud relay as alte
   assert.equal(lanBoot.jsonBody.routing.tier, 'bound_host_lan');
   assert.equal(lanBoot.jsonBody.websocket.url, 'ws://192.168.1.88:18790/ws');
   assert.equal(lanBoot.jsonBody.websocket.token, 'lan-tok');
+
+  // Unbound device (no computeBinding.hostId) still honors persisted relayMode: 'cloud'
+  const unboundStore = new MemoryStore();
+  await recordDeviceHeartbeat(unboundStore, {
+    hostId: 'home-dell-7400',
+    body: { deviceId: 'stackchan-unbound', kind: 'stackchan', lanUrl: 'http://192.168.1.88:18790' },
+    now,
+  });
+  await enqueueDeviceCommand(unboundStore, {
+    deviceId: 'stackchan-unbound',
+    action: 'set_relay_mode',
+    payload: { mode: 'cloud' },
+    requestedBy: 'owner',
+    now,
+  });
+  const unboundCloud = await handleDeviceOtaBootstrap({
+    url: 'https://hub.test/api/devices/ota?token=ota-secret-123',
+    headers: {},
+  }, { store: unboundStore, env, now });
+  assert.equal(unboundCloud.status, 200);
+  assert.equal(unboundCloud.jsonBody.routing.relayMode, 'cloud');
+  assert.equal(unboundCloud.jsonBody.routing.tier, 'cloud_selected');
+
+  // When relayMode is 'cloud' but no cloud URL/relay is configured, gracefully falls back to LAN
+  const cloudNoUrl = await handleDeviceOtaBootstrap({
+    url: 'https://hub.test/api/devices/ota?token=ota-secret-123',
+    headers: {},
+  }, { store: unboundStore, env: { ...env, HUB_STACKCHAN_CLOUD_WS_URL: '' }, now });
+  assert.equal(cloudNoUrl.status, 200);
+  assert.equal(cloudNoUrl.jsonBody.routing.relayMode, 'cloud');
+  assert.equal(cloudNoUrl.jsonBody.routing.tier, 'sibling_lan');
+  assert.equal(cloudNoUrl.jsonBody.websocket.url, 'ws://192.168.1.88:18790/ws');
 });

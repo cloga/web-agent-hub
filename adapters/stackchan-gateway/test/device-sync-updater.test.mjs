@@ -224,6 +224,7 @@ test('createHubDeviceSync posts heartbeat payload and executes remote commands s
             { id: 'c2', type: 'speak', payload: { text: 'hello world', emotion: 'happy' } },
             { id: 'c3', type: 'stage_show', payload: { kind: 'subtitle', text: 'ready' } },
             { id: 'c4', action: 'set_speech_provider', payload: { provider: 'volcengine' } },
+            { id: 'c4b', action: 'set_relay_mode', payload: { mode: 'cloud' } },
             { id: 'c5', type: 'trigger_update', payload: {} },
           ],
         };
@@ -250,7 +251,7 @@ test('createHubDeviceSync posts heartbeat payload and executes remote commands s
   assert.equal(sync.configured, true);
   const beatRes = await sync.beat();
   assert.equal(beatRes.ok, true);
-  assert.equal(beatRes.executedCount, 5);
+  assert.equal(beatRes.executedCount, 6);
 
   assert.equal(capturedRequest.url, 'https://hub.example.test/api/devices/heartbeat');
   assert.equal(capturedRequest.init.headers['X-Hub-Host-Token'], 'host-sync-pass');
