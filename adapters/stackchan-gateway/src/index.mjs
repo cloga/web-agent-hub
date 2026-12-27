@@ -29,28 +29,72 @@ function parseJsonEnv(raw, fallback = {}) {
   }
 }
 
-export function loadConfigFromEnv(env = process.env) {
+function isLoopbackHost(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return !h || h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+function isWildcardBindHost(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '0.0.0.0' || h === '::';
+}
+
+export function detectLanUrl({ port = 18790, networkInterfaces = os.networkInterfaces } = {}) {
+  let ifaces;
+  try { ifaces = networkInterfaces(); } catch { return ''; }
+  if (!ifaces || typeof ifaces !== 'object') return '';
+  const candidates = [];
+  for (const [name, addrs] of Object.entries(ifaces)) {
+    if (!Array.isArray(addrs)) continue;
+    const isVirtual = /^(?:docker|br-|veth|lo|tun|tap|utun|tailscale|wg|wsl|vEthernet)/i.test(name);
+    for (const info of addrs) {
+      if (!info || info.internal || (info.family !== 'IPv4' && info.family !== 4)) continue;
+      const ip = String(info.address || '').trim();
+      if (!ip || ip.startsWith('127.') || ip.startsWith('169.254.')) continue;
+      let rank = 50;
+      if (ip.startsWith('192.168.')) rank = 10;
+      else if (ip.startsWith('10.')) rank = 20;
+      else if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(ip)) rank = ip.startsWith('172.17.') ? 40 : 30;
+      else continue;
+      if (isVirtual) rank += 30;
+      candidates.push({ ip, rank });
+    }
+  }
+  candidates.sort((a, b) => a.rank - b.rank || a.ip.localeCompare(b.ip));
+  return candidates.length > 0 ? `http://${candidates[0].ip}:${port}` : '';
+}
+
+export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.networkInterfaces } = {}) {
   const defaultStateFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-session.json');
   const azureSpeechKey = env.AZURE_SPEECH_KEY || '';
   const hubUrl = env.HUB_URL || '';
   const explicitSpeechProvider = String(env.STACKCHAN_SPEECH_PROVIDER || '').trim();
   const speechProvider = explicitSpeechProvider || (hubUrl && !azureSpeechKey ? 'hub' : 'azure');
   const port = Number(env.STACKCHAN_PORT || env.PORT || 18790);
+  const host = env.STACKCHAN_HOST || '127.0.0.1';
+  const publicBaseUrl = env.STACKCHAN_PUBLIC_URL || '';
+  const explicitLanUrl = String(env.STACKCHAN_LAN_URL || '').trim();
+  const autoLanUrl = (!publicBaseUrl && !isLoopbackHost(host))
+    ? (isWildcardBindHost(host)
+      ? detectLanUrl({ port, networkInterfaces })
+      : `http://${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${port}`)
+    : '';
+  const lanUrl = explicitLanUrl || autoLanUrl;
   return {
-    host: env.STACKCHAN_HOST || '127.0.0.1',
+    host,
     port,
     deviceToken: env.STACKCHAN_DEVICE_TOKEN || '',
     controlToken: env.STACKCHAN_CONTROL_TOKEN || '',
     otaToken: env.STACKCHAN_OTA_TOKEN || '',
     allowedDeviceMacs: env.STACKCHAN_ALLOWED_MACS || '',
-    publicBaseUrl: env.STACKCHAN_PUBLIC_URL || '',
+    publicBaseUrl,
     firmwareVersion: env.STACKCHAN_FIRMWARE_VERSION || '',
     firmwareUrl: env.STACKCHAN_FIRMWARE_URL || '',
     firmwareForce: String(env.STACKCHAN_FIRMWARE_FORCE || '').trim().toLowerCase() === 'true' || String(env.STACKCHAN_FIRMWARE_FORCE || '').trim() === '1',
     controlUrl: env.STACKCHAN_CONTROL_URL || `http://127.0.0.1:${port}`,
     deviceId: env.STACKCHAN_DEVICE_ID || '',
     displayName: env.STACKCHAN_DISPLAY_NAME || '',
-    lanUrl: env.STACKCHAN_LAN_URL || '',
+    lanUrl,
     bundleSha: env.STACKCHAN_BUNDLE_SHA || '',
     updateStatus: parseJsonEnv(env.STACKCHAN_UPDATE_STATUS, null),
     hubSyncIntervalMs: Number(env.STACKCHAN_HUB_SYNC_INTERVAL_MS || 5000),
