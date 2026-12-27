@@ -222,6 +222,10 @@
   }
 
   async function refresh() {
+    if (window.uxFixture?.state?.member && window.uxFixture.state.member.role !== 'owner') {
+      setVisible(false);
+      return null;
+    }
     if (inFlight) return inFlight;
     inFlight = (async () => {
       try {

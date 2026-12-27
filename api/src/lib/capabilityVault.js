@@ -76,7 +76,7 @@ function decryptFields(envelope, secretMaterial) {
 function maskSecret(value) {
   const v = String(value || '').trim();
   if (!v) return '';
-  return v.length <= 6 ? '****' : `${v.slice(0, 3)}****${v.slice(-4)}`;
+  return v.length <= 10 ? '****' : `${v.slice(0, 3)}****${v.slice(-4)}`;
 }
 
 function sanitizeKeyId(raw) {
