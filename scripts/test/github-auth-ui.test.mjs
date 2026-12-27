@@ -2416,6 +2416,13 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
 
         await page.keyboard.press('Escape');
         await modal.waitFor({ state: 'hidden' });
+        assert.equal(await page.evaluate(() => document.querySelector('.chat-main')?.classList.contains('is-device-workspace') === false), true, `${width}px Escape clears is-device-workspace`);
+        await page.evaluate(() => { window.DeviceControlUi?.open?.({ deviceId: 'pi-living-room' }); });
+        await modal.waitFor({ state: 'visible' });
+        assert.equal(await page.evaluate(() => document.querySelector('.chat-main')?.classList.contains('is-device-workspace') === true), true);
+        await page.evaluate(() => window.uxFixture.selectSession('chat'));
+        await modal.waitFor({ state: 'hidden' });
+        assert.equal(await page.evaluate(() => document.querySelector('.chat-main')?.classList.contains('is-device-workspace') === false), true, `${width}px selectSession clears is-device-workspace`);
         assert.deepEqual(f.errors, []);
         assert.deepEqual(f.browserErrors.console, []);
       } finally { await f.close(); }
