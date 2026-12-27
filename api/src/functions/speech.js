@@ -1,0 +1,184 @@
+'use strict';
+
+const { app } = require('@azure/functions');
+const { authenticateHostRequestAsync, authenticateMemberRequest } = require('../lib/auth');
+const { getStore } = require('../lib/store');
+const {
+  MAX_STT_AUDIO_BYTES,
+  getSpeechCapabilities,
+  synthesizeSpeech,
+  transcribeSpeech,
+  issueSpeechToken,
+} = require('../lib/speechBroker');
+
+const MAX_STT_BASE64_CHARS = Math.ceil((MAX_STT_AUDIO_BYTES * 4) / 3) + 8;
+const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+
+const respond = (status, jsonBody, extraHeaders = {}) => ({
+  status,
+  headers: { 'Cache-Control': 'no-store', ...extraHeaders },
+  jsonBody,
+});
+
+const respondBrokerError = (result, fallback) => respond(result.status || 502, {
+  ok: false,
+  code: result.code || 'SPEECH_ERROR',
+  error: result.error || fallback,
+});
+
+async function authenticateSpeechCaller(request, { store = null, env = process.env } = {}) {
+  const activeStore = store || getStore(env);
+  const hostAuth = await authenticateHostRequestAsync(request, activeStore, env);
+  const member = hostAuth ? null : authenticateMemberRequest(request, env);
+  return hostAuth || member ? { hostAuth, member } : null;
+}
+
+async function parseJsonObjectBody(request, { optional = false } = {}) {
+  let body;
+  if (optional && typeof request.text === 'function') {
+    let raw = '';
+    try {
+      raw = await request.text();
+    } catch {
+      return { error: respond(400, { ok: false, code: 'INVALID_JSON', error: 'Invalid JSON body.' }) };
+    }
+    if (!raw || !raw.trim()) return { body: {} };
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      return { error: respond(400, { ok: false, code: 'INVALID_JSON', error: 'Invalid JSON body.' }) };
+    }
+  } else {
+    try {
+      body = await request.json();
+    } catch {
+      return optional
+        ? { body: {} }
+        : { error: respond(400, { ok: false, code: 'INVALID_JSON', error: 'Invalid JSON body.' }) };
+    }
+  }
+  if (body === undefined && optional) return { body: {} };
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: respond(400, { ok: false, code: 'INVALID_JSON', error: 'JSON body must be an object.' }) };
+  }
+  return { body };
+}
+
+async function handleGetSpeechCapabilities(request, { store = null, env = process.env } = {}) {
+  if (!(await authenticateSpeechCaller(request, { store, env }))) {
+    return respond(401, { ok: false, error: 'Unauthorized' });
+  }
+  return respond(200, getSpeechCapabilities(env));
+}
+
+async function handlePostSpeechTts(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs } = {}) {
+  if (!(await authenticateSpeechCaller(request, { store, env }))) {
+    return respond(401, { ok: false, error: 'Unauthorized' });
+  }
+  const parsed = await parseJsonObjectBody(request);
+  if (parsed.error) return parsed.error;
+
+  const { text, provider, voice, lang, style, rate, outputFormat } = parsed.body;
+  const result = await synthesizeSpeech(
+    { text, provider, voice, lang, style, rate, outputFormat },
+    { env, fetchImpl, timeoutMs },
+  );
+  if (!result.ok) return respondBrokerError(result, 'Speech synthesis failed.');
+  return {
+    status: 200,
+    headers: {
+      'Cache-Control': 'no-store',
+      'Content-Type': result.contentType,
+      'X-Speech-Provider': result.provider,
+    },
+    body: result.audio,
+  };
+}
+
+async function handlePostSpeechStt(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs } = {}) {
+  if (!(await authenticateSpeechCaller(request, { store, env }))) {
+    return respond(401, { ok: false, error: 'Unauthorized' });
+  }
+  const parsed = await parseJsonObjectBody(request);
+  if (parsed.error) return parsed.error;
+  const { body } = parsed;
+
+  if (typeof body.audioBase64 !== 'string' || !body.audioBase64.trim()) {
+    return respond(400, { ok: false, code: 'INVALID_AUDIO', error: 'Field audioBase64 must be a non-empty string.' });
+  }
+  const cleaned = body.audioBase64.replace(/\s+/g, '');
+  if (cleaned.length > MAX_STT_BASE64_CHARS) {
+    return respond(413, { ok: false, code: 'AUDIO_TOO_LARGE', error: `Audio payload exceeds maximum size of ${MAX_STT_AUDIO_BYTES} bytes.` });
+  }
+  if (cleaned.length % 4 !== 0 || !BASE64_RE.test(cleaned)) {
+    return respond(400, { ok: false, code: 'INVALID_AUDIO', error: 'Field audioBase64 is not valid base64.' });
+  }
+
+  const audioBuffer = Buffer.from(cleaned, 'base64');
+  if (audioBuffer.length === 0) {
+    return respond(400, { ok: false, code: 'INVALID_AUDIO', error: 'Decoded audio payload is empty.' });
+  }
+  if (audioBuffer.length > MAX_STT_AUDIO_BYTES) {
+    return respond(413, { ok: false, code: 'AUDIO_TOO_LARGE', error: `Audio payload exceeds maximum size of ${MAX_STT_AUDIO_BYTES} bytes.` });
+  }
+
+  const result = await transcribeSpeech(
+    { audioBuffer, contentType: body.contentType, provider: body.provider, language: body.language },
+    { env, fetchImpl, timeoutMs },
+  );
+  if (!result.ok) return respondBrokerError(result, 'Speech transcription failed.');
+  return respond(200, { ok: true, provider: result.provider, text: result.text, confidence: result.confidence });
+}
+
+async function handlePostSpeechToken(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs } = {}) {
+  if (!(await authenticateSpeechCaller(request, { store, env }))) {
+    return respond(401, { ok: false, error: 'Unauthorized' });
+  }
+  const parsed = await parseJsonObjectBody(request, { optional: true });
+  if (parsed.error) return parsed.error;
+
+  const result = await issueSpeechToken({ provider: parsed.body.provider || 'azure' }, { env, fetchImpl, timeoutMs });
+  if (!result.ok) return respondBrokerError(result, 'Speech token issuance failed.');
+  return respond(200, {
+    ok: true,
+    provider: result.provider,
+    token: result.token,
+    region: result.region,
+    expiresInSeconds: result.expiresInSeconds,
+  });
+}
+
+app.http('speechCapabilitiesGet', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'speech/capabilities',
+  handler: (request) => handleGetSpeechCapabilities(request),
+});
+
+app.http('speechTtsPost', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'speech/tts',
+  handler: (request) => handlePostSpeechTts(request),
+});
+
+app.http('speechSttPost', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'speech/stt',
+  handler: (request) => handlePostSpeechStt(request),
+});
+
+app.http('speechTokenPost', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'speech/token',
+  handler: (request) => handlePostSpeechToken(request),
+});
+
+module.exports = {
+  handleGetSpeechCapabilities,
+  handlePostSpeechTts,
+  handlePostSpeechStt,
+  handlePostSpeechToken,
+};

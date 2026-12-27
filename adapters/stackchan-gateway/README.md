@@ -1,6 +1,6 @@
 # StackChan Gateway
 
-Zero-dependency Node.js gateway bridging **StackChan** (xiaozhi-esp32 v2 JSON + StackChan binary frame protocol) to **Web Agent Hub**, with continuous camera ring-buffer sampling, Azure Speech STT/TTS, dynamic session switching, and a stdio MCP server.
+Zero-dependency Node.js gateway bridging **StackChan** (xiaozhi-esp32 v2 JSON + StackChan binary frame protocol) to **Web Agent Hub**, with continuous camera ring-buffer sampling, zero-secret Hub Speech Broker (or local Azure Speech) STT/TTS, dynamic session switching, and a stdio MCP server.
 
 ## Architecture
 
@@ -13,11 +13,23 @@ StackChan Robot (Wi-Fi)
 stackchan-gateway (single http.Server)
   ├── Vision Ring Buffer (JPEG retention, L1 change detection, uniform keyframe sampling)
   ├── Session Router (dynamic active session, aliases, voice commands, atomic state file)
-  ├── Speech Provider (Azure Speech REST STT/TTS or mock)
+  ├── Speech Provider (Hub Speech Broker /api/speech/*, local Azure Speech REST, or mock)
   ├── Spoken Filter (strips Markdown/code/URLs into concise spoken sentences)
   ├── Hub Client (uploads keyframes, sends turns, polls replies, barge-in stop)
   └── HTTP Control API (/health, /control/*) ◄── CLI --mcp (stdio JSON-RPC 2.0 MCP server)
 ```
+
+## Zero-Secret Edge Speech (`provider=hub`)
+
+Instead of provisioning Azure or Volcengine API keys on edge hosts, set `STACKCHAN_SPEECH_PROVIDER=hub` (or omit `STACKCHAN_SPEECH_PROVIDER` and `AZURE_SPEECH_KEY` when `HUB_URL` is configured — the gateway automatically selects `hub`).
+
+- Authenticates using existing Hub credentials (`HUB_HOST_TOKEN` via `X-Host-Token`, `HUB_AUTH_HEADER` via `Authorization`, or session cookie).
+- Routes STT, TTS, and short-lived token issuance through Hub's centralized broker endpoints:
+  - `POST /api/speech/stt` — Speech-to-text across Hub-configured providers (Azure + Volcengine).
+  - `POST /api/speech/tts` — Text-to-speech returning audio bytes and `X-Speech-Provider`.
+  - `POST /api/speech/token` — Short-lived provider token issuance.
+- Select the upstream broker backend with `STACKCHAN_HUB_SPEECH_PROVIDER` (`auto`, `azure`, or `volcengine`).
+- Direct local Azure Speech (`STACKCHAN_SPEECH_PROVIDER=azure` with `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION`) remains supported as an optional fallback.
 
 ## Dynamic Session Switching
 
@@ -57,8 +69,9 @@ Switch the robot's target Hub session at any time without restarting the service
 | `STACKCHAN_SESSION_ALIASES` | `{}` | JSON map of alias -> sessionId |
 | `STACKCHAN_SESSION_STATE_FILE` | `~/.web-agent-hub/stackchan-session.json` | Persisted active session & aliases |
 | `STACKCHAN_MEDIA_DIR` | `""` | Optional local directory served via authenticated `/stage/media/<filename>` |
-| `STACKCHAN_SPEECH_PROVIDER` | `azure` | `azure` or `mock` |
-| `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION` | `""` | Azure Speech subscription key & region |
+| `STACKCHAN_SPEECH_PROVIDER` | `hub` (when `HUB_URL` set & no `AZURE_SPEECH_KEY`), else `azure` | `hub` (zero-secret edge), `azure` (local fallback), or `mock` |
+| `STACKCHAN_HUB_SPEECH_PROVIDER` | `auto` | Upstream Hub Speech Broker provider (`auto`, `azure`, `volcengine`) |
+| `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION` | `""` | Optional local Azure Speech key & region (only for `provider=azure`) |
 | `AZURE_SPEECH_VOICE` / `AZURE_SPEECH_LANGUAGE` | `zh-CN-XiaoxiaoNeural` / `zh-CN` | TTS voice & STT language |
 | `HUB_URL` / `HUB_AUTH_HEADER` / `HUB_HOST_TOKEN` | `""` | Web Agent Hub API endpoint & credentials |
 

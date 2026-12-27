@@ -11,9 +11,11 @@ import {
   escapeSsml,
   buildAzureSsml,
   createAzureSpeechProvider,
+  createHubSpeechProvider,
   createSpeechProvider,
 } from '../src/speech.mjs';
 import { createHubClient } from '../src/hubClient.mjs';
+import { loadConfigFromEnv } from '../src/index.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const tmpRoot = path.join(__dirname, `.tmp-speech-hub-${process.pid}`);
@@ -41,12 +43,12 @@ function makeJsonResponse(status, body, headers = {}) {
   };
 }
 
-function makeBinaryResponse(status, buffer, contentType = 'audio/mpeg') {
+function makeBinaryResponse(status, buffer, contentType = 'audio/mpeg', extraHeaders = {}) {
   const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: new Headers({ 'content-type': contentType }),
+    headers: new Headers({ 'content-type': contentType, ...extraHeaders }),
     async text() {
       return buf.toString('utf8');
     },
@@ -351,6 +353,129 @@ describe('speech.mjs', () => {
     const tts = await mock.synthesize('测试音频');
     assert.equal(tts.contentType, 'audio/wav');
     assert.equal(tts.audio.toString('ascii', 0, 4), 'RIFF');
+  });
+
+  it('brokers STT, TTS, and token issuance via createHubSpeechProvider and createSpeechProvider(hub)', async () => {
+    const calls = [];
+    const mockFetch = async (url, init) => {
+      calls.push({
+        url,
+        method: init.method,
+        headers: init.headers,
+        body: init.body ? JSON.parse(init.body) : null,
+      });
+      if (url.endsWith('/api/speech/stt')) {
+        return makeJsonResponse(200, {
+          text: '打开客厅灯',
+          confidence: 0.94,
+          provider: 'volcengine',
+        });
+      }
+      if (url.endsWith('/api/speech/tts')) {
+        return makeBinaryResponse(200, Buffer.from('HUB_MP3_PAYLOAD'), 'audio/mpeg', {
+          'x-speech-provider': 'azure',
+        });
+      }
+      if (url.endsWith('/api/speech/token')) {
+        return makeJsonResponse(200, {
+          token: 'short-lived-demo-val',
+          region: 'eastasia',
+          provider: 'azure',
+          expiresInSeconds: 540,
+        });
+      }
+      return makeJsonResponse(404, { error: 'Not found' });
+    };
+
+    const viaFactory = createSpeechProvider({
+      provider: 'hub',
+      hubUrl: 'https://hub.example.test/',
+      hostToken: 'host-demo-val',
+      authHeader: 'Bearer session-demo-val',
+      speechProvider: 'auto',
+      sttLanguage: 'zh-CN',
+      ttsVoice: 'zh-CN-XiaoxiaoNeural',
+      fetchImpl: mockFetch,
+    });
+    assert.equal(viaFactory.provider, 'hub');
+    assert.equal(viaFactory.configured, true);
+
+    const audioIn = Buffer.from('PCM_WAV_SAMPLE');
+    const stt = await viaFactory.transcribe(audioIn, { language: 'en-US', provider: 'volcengine' });
+    assert.equal(stt.text, '打开客厅灯');
+    assert.equal(stt.confidence, 0.94);
+    assert.equal(stt.provider, 'volcengine');
+    assert.equal(stt.raw.text, '打开客厅灯');
+    assert.equal(calls[0].url, 'https://hub.example.test/api/speech/stt');
+    assert.equal(calls[0].method, 'POST');
+    assert.equal(calls[0].headers['X-Host-Token'], 'host-demo-val');
+    assert.equal(calls[0].headers.Authorization, 'Bearer session-demo-val');
+    assert.equal(calls[0].body.audioBase64, audioIn.toString('base64'));
+    assert.equal(calls[0].body.language, 'en-US');
+    assert.equal(calls[0].body.provider, 'volcengine');
+
+    const tts = await viaFactory.synthesize('你好世界', { style: 'cheerful', rate: '+5%' });
+    assert.equal(tts.audio.toString('utf8'), 'HUB_MP3_PAYLOAD');
+    assert.equal(tts.contentType, 'audio/mpeg');
+    assert.equal(tts.provider, 'azure');
+    assert.equal(calls[1].url, 'https://hub.example.test/api/speech/tts');
+    assert.equal(calls[1].body.text, '你好世界');
+    assert.equal(calls[1].body.voice, 'zh-CN-XiaoxiaoNeural');
+    assert.equal(calls[1].body.style, 'cheerful');
+    assert.equal(calls[1].body.rate, '+5%');
+    assert.equal(calls[1].body.provider, 'auto');
+
+    const tok = await viaFactory.issueToken({ provider: 'azure' });
+    assert.deepEqual(tok, {
+      token: 'short-lived-demo-val',
+      region: 'eastasia',
+      provider: 'azure',
+      expiresInSeconds: 540,
+    });
+    assert.equal(calls[2].url, 'https://hub.example.test/api/speech/token');
+    assert.deepEqual(calls[2].body, { provider: 'azure' });
+    assert.equal(calls[2].headers['X-Host-Token'], 'host-demo-val');
+  });
+
+  it('rejects cleanly when Hub speech provider is unconfigured or receives non-2xx', async () => {
+    const missingAuth = createHubSpeechProvider({ hubUrl: 'https://hub.example.test' });
+    assert.equal(missingAuth.configured, false);
+    await assert.rejects(() => missingAuth.transcribe(Buffer.from('abc')), /not configured/);
+    await assert.rejects(() => missingAuth.synthesize('hello'), /not configured/);
+    await assert.rejects(() => missingAuth.issueToken(), /not configured/);
+
+    const missingUrl = createHubSpeechProvider({ hostToken: 'host-demo-val' });
+    assert.equal(missingUrl.configured, false);
+
+    const failing = createHubSpeechProvider({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'host-demo-val',
+      fetchImpl: async () => makeJsonResponse(503, { error: 'Speech broker unavailable' }),
+    });
+    assert.equal(failing.configured, true);
+    await assert.rejects(() => failing.transcribe(Buffer.from('abc')), /Hub Speech STT failed \(503\)/);
+    await assert.rejects(() => failing.synthesize('hello'), /Hub Speech TTS failed \(503\)/);
+    await assert.rejects(() => failing.issueToken(), /Hub Speech token failed \(503\)/);
+  });
+
+  it('defaults STACKCHAN_SPEECH_PROVIDER to hub when HUB_URL is set without AZURE_SPEECH_KEY', () => {
+    const edgeCfg = loadConfigFromEnv({ HUB_URL: 'https://hub.example.test' });
+    assert.equal(edgeCfg.speechProvider, 'hub');
+    assert.equal(edgeCfg.hubSpeechProvider, 'auto');
+
+    const azureCfg = loadConfigFromEnv({
+      HUB_URL: 'https://hub.example.test',
+      AZURE_SPEECH_KEY: 'local-demo-val',
+    });
+    assert.equal(azureCfg.speechProvider, 'azure');
+
+    const explicitCfg = loadConfigFromEnv({
+      HUB_URL: 'https://hub.example.test',
+      STACKCHAN_SPEECH_PROVIDER: 'mock',
+      STACKCHAN_HUB_SPEECH_PROVIDER: 'volcengine',
+    });
+    assert.equal(explicitCfg.speechProvider, 'mock');
+    assert.equal(explicitCfg.hubSpeechProvider, 'volcengine');
   });
 });
 
