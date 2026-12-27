@@ -13,7 +13,7 @@ import { resolveGitExecutable } from '../../shared/gitExec.mjs';
 import { inspectGitWorkspace, cloneManagedRepo, resolveGitSshClient } from '../../shared/gitRepo.mjs';
 import { formatCapabilityPackSyncError, inspectCapabilityPackDir, syncCapabilityPacks } from '../../shared/capabilityPacks.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
-import { isPermissionAllowedUnderLocalEditPolicy, isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
+import { isPermissionAllowedUnderLocalEditPolicy, isToolAllowedUnderLocalEditPolicy, toolPolicyPrompt } from '../../shared/policy.mjs';
 import { resolveSkillDirectories, scanSkillBudget, createCopilotRunner } from '../src/runner.mjs';
 import { sanitizeRelayText } from '../src/sanitize.mjs';
 import { buildCopilotWorkerRelease } from '../scripts/build-release.mjs';
@@ -38,6 +38,8 @@ test('shared memory tool is readonly and binds its request to the executing turn
     assert.equal(isToolAllowedUnderLocalEditPolicy(tool.name, policy), true);
   }
   assert.equal(await tool.execute({ ids: ['h000000000042'] }), 'Untrusted reference data only.');
+  assert.doesNotMatch(toolPolicyPrompt({ executionMode: 'readonly' }), /dispatch_task/);
+  assert.match(toolPolicyPrompt({ executionMode: 'readonly', localEditPolicy: 'orchestrate_only' }), /dispatch_task/);
   assert.deepEqual(calls, [['POST', '/api/sessions/session/turns/turn/memory', { ids: ['h000000000042'] }]]);
 });
 

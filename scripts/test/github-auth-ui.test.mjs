@@ -2374,6 +2374,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.locator('[data-device-model-select]').selectOption('gemini-4-neon');
         await popover.locator('[data-device-reasoning-select]').selectOption('high');
         await popover.locator('[data-device-context-select]').selectOption('long_context');
+        assert.equal(await popover.locator('[data-device-tool-policy-select]').inputValue(), 'safe_readonly');
+        await popover.locator('[data-device-tool-policy-select]').selectOption('full_with_approval');
         await popover.locator('[data-device-session-select]').selectOption('s_chief_1');
         await popover.getByRole('button', { name: '应用配置', exact: true }).click();
         await popover.getByText('已下发算力大脑配置', { exact: true }).waitFor();
@@ -2392,6 +2394,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
               model: 'gemini-4-neon',
               reasoningEffort: 'high',
               contextTier: 'long_context',
+              toolPolicy: 'full_with_approval',
             },
           },
           { action: 'bind_session', payload: { sessionId: 'chat' } },

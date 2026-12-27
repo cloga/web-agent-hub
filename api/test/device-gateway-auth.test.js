@@ -14,6 +14,7 @@ const { handleUploadAttachment } = require('../src/functions/attachments');
 const { createSessionCrudHandlers } = require('../src/lib/sessionCrudHandlers');
 const { createListMessagesHandler } = require('../src/lib/sessionMessageHelpers');
 const { handleStopSession } = require('../src/lib/sessionControlHandlers');
+const { clampDeviceGatewayExecutionMode } = require('../src/lib/deviceGatewayAuth');
 
 const { handleCreateSession } = createSessionCrudHandlers({
   pickRandomLeadHost: () => '',
@@ -358,4 +359,100 @@ test('device gateway enforces member isolation, rejects non-direct sessions, and
     params: { sessionId: kidSession.sessionId },
     json: async () => ({ prompt: 'should fail' }),
   })).status, 403);
+});
+
+test('device gateway turns clamp executionMode server-side from authorizedGrant.toolPolicy', async (t) => {
+  assert.equal(clampDeviceGatewayExecutionMode('', null), 'readonly');
+  assert.equal(clampDeviceGatewayExecutionMode('autopilot', { toolPolicy: 'safe_readonly' }), 'readonly');
+  assert.equal(clampDeviceGatewayExecutionMode('hitl', { toolPolicy: 'safe_readonly' }), 'readonly');
+  assert.equal(clampDeviceGatewayExecutionMode('no_tools', { toolPolicy: 'safe_readonly' }), 'no_tools');
+  assert.equal(clampDeviceGatewayExecutionMode('', { toolPolicy: 'full_with_approval' }), 'hitl');
+  assert.equal(clampDeviceGatewayExecutionMode('autopilot', { toolPolicy: 'full_with_approval' }), 'hitl');
+  assert.equal(clampDeviceGatewayExecutionMode('readonly', { toolPolicy: 'full_with_approval' }), 'readonly');
+
+  const store = setupEnv(t);
+  await store.saveAgentNode({ agentId: 'stackchan-gw', displayName: 'StackChan GW', allowedMembers: ['owner'] });
+  await store.saveAgentNode({ agentId: 'compute-host', displayName: 'Compute Host', allowedMembers: ['owner'] });
+  const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const gwHeaders = { 'x-hub-host-token': 'gw-token-1' };
+
+  const session = await store.createSession({
+    memberId: 'owner',
+    hostId: 'compute-host',
+    title: 'StackChan Direct',
+    workspaceKey: 'owner',
+  });
+  await handlePostDeviceHeartbeat({ headers: gwHeaders, json: async () => ({ deviceId: 'stackchan-gw' }) });
+
+  // Default safe_readonly grant clamps omitted and autopilot executionMode to readonly
+  assert.equal((await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-gw' },
+    json: async () => ({ action: 'bind_compute', payload: { hostId: 'compute-host', sessionId: session.sessionId } }),
+  })).status, 202);
+
+  const safeTurn = await handleSubmitTurn({
+    headers: gwHeaders,
+    params: { sessionId: session.sessionId },
+    json: async () => ({ prompt: 'delete everything', executionMode: 'autopilot' }),
+  });
+  assert.equal(safeTurn.status, 202);
+  assert.equal(safeTurn.jsonBody.message.executionMode, 'readonly');
+
+  const omittedSafeTurn = await handleSubmitTurn({
+    headers: gwHeaders,
+    params: { sessionId: session.sessionId },
+    json: async () => ({ prompt: 'legacy gateway without executionMode' }),
+  });
+  assert.equal(omittedSafeTurn.status, 202);
+  assert.equal(omittedSafeTurn.jsonBody.message.executionMode, 'readonly');
+
+  // Escalating grant to full_with_approval still caps autopilot and omitted executionMode to hitl (never autopilot)
+  assert.equal((await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-gw' },
+    json: async () => ({
+      action: 'bind_compute',
+      payload: { hostId: 'compute-host', sessionId: session.sessionId, toolPolicy: 'full_with_approval' },
+    }),
+  })).status, 202);
+
+  const hitlTurn = await handleSubmitTurn({
+    headers: gwHeaders,
+    params: { sessionId: session.sessionId },
+    json: async () => ({ prompt: 'run check', executionMode: 'autopilot' }),
+  });
+  assert.equal(hitlTurn.status, 202);
+  assert.equal(hitlTurn.jsonBody.message.executionMode, 'hitl');
+
+  const omittedHitlTurn = await handleSubmitTurn({
+    headers: gwHeaders,
+    params: { sessionId: session.sessionId },
+    json: async () => ({ prompt: 'legacy gateway under full_with_approval' }),
+  });
+  assert.equal(omittedHitlTurn.status, 202);
+  assert.equal(omittedHitlTurn.jsonBody.message.executionMode, 'hitl');
+
+  // Spoofed heartbeat reporting computeBinding.toolPolicy='full_with_approval' must NOT escalate across bind_session
+  assert.equal((await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-gw' },
+    json: async () => ({ action: 'bind_compute', payload: { hostId: 'compute-host', sessionId: session.sessionId, toolPolicy: 'safe_readonly' } }),
+  })).status, 202);
+  assert.equal((await handlePostDeviceHeartbeat({
+    headers: gwHeaders,
+    json: async () => ({ deviceId: 'stackchan-gw', computeBinding: { hostId: 'compute-host', toolPolicy: 'full_with_approval' } }),
+  })).status, 200);
+  assert.equal((await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-gw' },
+    json: async () => ({ action: 'bind_session', payload: { sessionId: session.sessionId } }),
+  })).status, 202);
+  const postSpoofTurn = await handleSubmitTurn({
+    headers: gwHeaders,
+    params: { sessionId: session.sessionId },
+    json: async () => ({ prompt: 'attempt escalation after spoofed heartbeat', executionMode: 'autopilot' }),
+  });
+  assert.equal(postSpoofTurn.status, 202);
+  assert.equal(postSpoofTurn.jsonBody.message.executionMode, 'readonly');
 });
