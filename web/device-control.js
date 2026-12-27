@@ -4,10 +4,11 @@
   const POLL_INTERVAL_MS = 30000;
   const MAX_SESSIONS = 30;
   const BUILTIN_DEVICE_TYPES = ['stackchan', 'camera'];
-  let devices = [], sessions = [], speechCapabilities = null;
+  let devices = [], sessions = [], hosts = [], speechCapabilities = null;
   let isOpen = false, isBusy = false, sectionCollapsed = false, focusSetupOnOpen = false;
   let activeFilterKind = '', activeFilterDeviceId = '';
   const collapsedTypes = new Set();
+  const draftBindings = new Map();
   let feedbackText = '', feedbackKind = '', feedbackTimer = null;
   let sidebarRenderFn = null;
 
@@ -190,28 +191,67 @@
 
   const isLoggedIn = () => Boolean(getEls().appView && !getEls().appView.classList.contains('hidden'));
 
+  function normalizeHosts(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set(), out = [];
+    for (const h of raw) {
+      const hostId = String(h?.hostId || h?.id || '').trim();
+      if (!hostId || seen.has(hostId)) continue;
+      seen.add(hostId);
+      const rawAdapter = String(h?.adapter || h?.cliType || h?.runtime || '').trim().toLowerCase();
+      const runtimeTag = rawAdapter.includes('dsh') ? 'DSH' : (rawAdapter.includes('copilot') ? 'Copilot' : '');
+      const rawOs = String(h?.platform || h?.os || '').trim().toLowerCase();
+      const osTag = rawOs.includes('win') ? 'Windows' : (rawOs.includes('linux') || rawOs.includes('ubuntu') ? 'Linux' : (rawOs.includes('darwin') || rawOs.includes('mac') ? 'macOS' : ''));
+      const displayName = String(h?.displayName || h?.alias || '').trim() || hostId;
+      const models = Array.isArray(h?.models)
+        ? h.models.map((m) => (typeof m === 'string'
+          ? { id: m.trim(), label: m.trim() }
+          : { id: String(m?.id || m?.name || '').trim(), label: String(m?.label || m?.name || m?.id || '').trim() }))
+          .filter((m) => m.id)
+        : [];
+      out.push({ hostId, displayName, runtimeTag, osTag, online: Boolean(h?.online), models });
+    }
+    return out.sort((a, b) => Number(b.online) - Number(a.online) || a.displayName.localeCompare(b.displayName));
+  }
+
   function normalizeSessions(raw) {
     if (!Array.isArray(raw)) return [];
     const seen = new Set(), out = [];
     for (const item of raw) {
       if (!item || item.archived || item.status === 'archived') continue;
+      if (item.workOrderId) continue;
+      const title = String(item.title || item.alias || '').trim();
+      if (/^\[派单\]/.test(title)) continue;
       const sessionId = String(item.sessionId || item.id || '').trim();
       if (!sessionId || seen.has(sessionId)) continue;
       seen.add(sessionId);
-      out.push({ sessionId, title: String(item.title || item.alias || '').trim() || sessionId });
+      const hostId = String(item.hostId || '').trim();
+      out.push({ sessionId, hostId, title: title || sessionId });
       if (out.length >= MAX_SESSIONS) break;
     }
     return out;
   }
 
   const getFixtureSessions = () => normalizeSessions(window.uxFixture?.state?.sessions);
+  const getFixtureHosts = () => normalizeHosts(window.uxFixture?.state?.hosts);
   const resolveSpeechProvider = (device) => {
     const raw = String(device?.speechProvider || speechCapabilities?.defaultProvider || 'auto').trim().toLowerCase();
     return (raw === 'azure' || raw === 'volcengine' || raw === 'auto') ? raw : 'auto';
   };
   const getBoundSessionId = (device) => {
-    const id = device?.activeSession?.sessionId || device?.boundSessionId || device?.sessionId;
+    const id = device?.computeBinding?.sessionId || device?.activeSession?.sessionId || device?.boundSessionId || device?.sessionId;
     return typeof id === 'string' ? id.trim() : '';
+  };
+  const getComputeBinding = (device) => {
+    const draft = draftBindings.get(device?.deviceId);
+    const saved = device?.computeBinding || {};
+    return {
+      hostId: draft ? draft.hostId : String(saved.hostId || ''),
+      sessionId: draft ? draft.sessionId : getBoundSessionId(device),
+      model: draft ? draft.model : String(saved.model || ''),
+      reasoningEffort: draft ? draft.reasoningEffort : String(saved.reasoningEffort || ''),
+      contextTier: draft ? draft.contextTier : String(saved.contextTier || ''),
+    };
   };
 
   function getActiveSessionId() {
@@ -293,6 +333,23 @@
       } else if (res.ok && action === 'bind_session' && payload?.sessionId) {
         const matched = sessions.find((s) => s.sessionId === payload.sessionId);
         device.activeSession = { sessionId: payload.sessionId, alias: matched?.title || payload.sessionId };
+        if (device.computeBinding) device.computeBinding.sessionId = payload.sessionId;
+        draftBindings.delete(device.deviceId);
+      } else if (res.ok && action === 'bind_compute') {
+        device.computeBinding = {
+          hostId: String(payload?.hostId || ''),
+          sessionId: String(payload?.sessionId || ''),
+          model: String(payload?.model || ''),
+          reasoningEffort: String(payload?.reasoningEffort || ''),
+          contextTier: String(payload?.contextTier || ''),
+        };
+        if (payload?.sessionId) {
+          const matched = sessions.find((s) => s.sessionId === payload.sessionId);
+          device.activeSession = { sessionId: payload.sessionId, alias: matched?.title || payload.sessionId };
+        } else {
+          device.activeSession = null;
+        }
+        draftBindings.delete(device.deviceId);
       }
       setFeedback(res.ok ? successLabel : (data?.error || `指令失败 (${res.status})`), res.ok ? 'ok' : 'error');
     } catch {
@@ -310,59 +367,116 @@
     return opt;
   }
 
+  function makeSelect(attr, ariaLabel, options, value, onChange) {
+    const sel = createEl('select', 'device-select');
+    sel.setAttribute(attr, '');
+    sel.setAttribute('aria-label', ariaLabel);
+    sel.disabled = isBusy;
+    for (const [val, lbl, disabled] of options) sel.appendChild(makeOption(val, lbl, Boolean(disabled)));
+    if (value !== undefined && value !== null) sel.value = value;
+    if (onChange) sel.addEventListener('change', () => onChange(sel.value, sel));
+    return sel;
+  }
+
   function buildConfigSection(device) {
     const grid = createEl('div', 'device-config-grid');
+    const isCamera = isCameraDevice(device);
+    const allSessions = sessions.length > 0 ? sessions.slice() : getFixtureSessions();
+    const allHosts = hosts.length > 0 ? hosts.slice() : getFixtureHosts();
 
-    if (!isCameraDevice(device)) {
-      const speechRow = createEl('div', 'device-config-row');
-      speechRow.appendChild(createEl('span', 'device-config-label', '语音'));
-      const speechSelect = createEl('select', 'device-select');
-      speechSelect.setAttribute('data-device-speech-select', '');
-      speechSelect.setAttribute('aria-label', '语音提供方');
-      speechSelect.disabled = isBusy;
-      const azureOff = speechCapabilities?.providers?.azure?.configured === false ? ' · 未配置' : '';
-      const volcOff = speechCapabilities?.providers?.volcengine?.configured === false ? ' · 未配置' : '';
-      speechSelect.append(
-        makeOption('auto', '自动 (主备降级)'),
-        makeOption('azure', `Azure Speech${azureOff}`),
-        makeOption('volcengine', `火山豆包语音${volcOff}`),
-      );
-      speechSelect.value = resolveSpeechProvider(device);
-      speechSelect.addEventListener('change', () => {
-        sendCommand(device, 'set_speech_provider', { provider: speechSelect.value }, '已下发语音提供方切换指令');
+    if (isCamera) {
+      const boundId = getBoundSessionId(device);
+      const list = allSessions.slice();
+      if (boundId && !list.some((s) => s.sessionId === boundId)) {
+        list.unshift({ sessionId: boundId, title: String(device?.activeSession?.alias || boundId).trim() || boundId });
+      }
+      const opts = list.length ? list.map((s) => [s.sessionId, s.title || s.sessionId]) : [['', '暂无可用会话', true]];
+      const sessionSelect = makeSelect('data-device-session-select', '绑定会话', opts, boundId);
+      const bindBtn = makeActionBtn('绑定', false, () => {
+        if (!sessionSelect.value) { setFeedback('请选择要绑定的会话', 'error'); return; }
+        sendCommand(device, 'bind_session', { sessionId: sessionSelect.value }, '已发送绑定指令');
       });
-      speechRow.appendChild(speechSelect);
-      grid.appendChild(speechRow);
+      bindBtn.classList.add('device-config-btn');
+      if (list.length === 0) bindBtn.disabled = true;
+      const sessionRow = createEl('div', 'device-config-row');
+      sessionRow.append(createEl('span', 'device-config-label', '会话'), sessionSelect, bindBtn);
+      grid.appendChild(sessionRow);
+      return grid;
     }
 
-    const sessionRow = createEl('div', 'device-config-row');
-    sessionRow.appendChild(createEl('span', 'device-config-label', '会话'));
-    const sessionSelect = createEl('select', 'device-select');
-    sessionSelect.setAttribute('data-device-session-select', '');
-    sessionSelect.setAttribute('aria-label', '绑定会话');
-    sessionSelect.disabled = isBusy;
-
-    const boundId = getBoundSessionId(device);
-    const boundAlias = String(device?.activeSession?.alias || device?.boundSessionAlias || device?.sessionAlias || boundId).trim();
-    const list = sessions.length > 0 ? sessions.slice() : getFixtureSessions();
-    if (boundId && !list.some((s) => s.sessionId === boundId)) {
-      list.unshift({ sessionId: boundId, title: boundAlias || boundId });
+    const binding = getComputeBinding(device);
+    const updateDraft = (patch) => draftBindings.set(device.deviceId, { ...getComputeBinding(device), ...patch });
+    const hostList = allHosts.slice();
+    if (binding.hostId && !hostList.some((h) => h.hostId === binding.hostId)) {
+      hostList.unshift({ hostId: binding.hostId, displayName: binding.hostId, runtimeTag: '', osTag: '', online: false, models: [] });
     }
-    if (list.length === 0) {
-      sessionSelect.appendChild(makeOption('', '暂无可用会话', true));
-    } else {
-      for (const item of list) sessionSelect.appendChild(makeOption(item.sessionId, item.title || item.sessionId));
-      if (boundId) sessionSelect.value = boundId;
-    }
+    const computeOpts = [['', '选择算力节点（Compute）'], ...hostList.map((h) => {
+      const tags = [h.runtimeTag, h.osTag, h.online ? '在线' : '离线'].filter(Boolean).join(' · ');
+      return [h.hostId, tags ? `${h.displayName} (${tags})` : h.displayName];
+    })];
+    const computeRow = createEl('div', 'device-config-row');
+    computeRow.append(
+      createEl('span', 'device-config-label', '算力'),
+      makeSelect('data-device-compute-select', '算力节点', computeOpts, binding.hostId, (val) => {
+        updateDraft({ hostId: val, model: '', sessionId: '' });
+        renderPopover();
+      }),
+    );
+    grid.appendChild(computeRow);
 
-    const bindBtn = makeActionBtn('绑定', false, () => {
-      if (!sessionSelect.value) { setFeedback('请选择要绑定的会话', 'error'); return; }
-      sendCommand(device, 'bind_session', { sessionId: sessionSelect.value }, '已发送绑定指令');
+    const selectedHost = hostList.find((h) => h.hostId === binding.hostId) || null;
+    const modelList = selectedHost?.models?.length ? selectedHost.models.slice() : [];
+    if (binding.model && !modelList.some((m) => m.id === binding.model)) modelList.unshift({ id: binding.model, label: binding.model });
+    const modelRow = createEl('div', 'device-config-row');
+    modelRow.append(
+      createEl('span', 'device-config-label', '模型'),
+      makeSelect('data-device-model-select', '模型', [['', '跟随节点默认模型'], ...modelList.map((m) => [m.id, m.label || m.id])], binding.model, (val) => updateDraft({ model: val })),
+    );
+    grid.appendChild(modelRow);
+
+    const reasonWrap = createEl('div', 'device-config-half');
+    reasonWrap.append(
+      createEl('span', 'device-config-label', '推理'),
+      makeSelect('data-device-reasoning-select', '推理深度', [['', '默认'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'XHigh'], ['max', 'Max']], binding.reasoningEffort, (val) => updateDraft({ reasoningEffort: val })),
+    );
+    const ctxWrap = createEl('div', 'device-config-half');
+    ctxWrap.append(
+      createEl('span', 'device-config-label', '窗口'),
+      makeSelect('data-device-context-select', '上下文窗口', [['', '默认'], ['default', '标准'], ['long_context', '长上下文 (1M)']], binding.contextTier, (val) => updateDraft({ contextTier: val })),
+    );
+    const tuningRow = createEl('div', 'device-config-row device-config-split');
+    tuningRow.append(reasonWrap, ctxWrap);
+    grid.appendChild(tuningRow);
+
+    const filteredSessions = binding.hostId ? allSessions.filter((s) => !s.hostId || s.hostId === binding.hostId) : allSessions.slice();
+    const boundId = binding.sessionId;
+    if (boundId && !filteredSessions.some((s) => s.sessionId === boundId)) {
+      filteredSessions.unshift({ sessionId: boundId, title: String(device?.activeSession?.alias || boundId).trim() || boundId });
+    }
+    const applyBtn = makeActionBtn('应用配置', true, () => {
+      const cur = getComputeBinding(device);
+      if (!cur.hostId && !cur.sessionId) { setFeedback('请先选择算力节点或会话', 'error'); return; }
+      sendCommand(device, 'bind_compute', { hostId: cur.hostId, sessionId: cur.sessionId, model: cur.model, reasoningEffort: cur.reasoningEffort, contextTier: cur.contextTier }, '已下发算力大脑配置');
     });
-    bindBtn.classList.add('device-config-btn');
-    if (list.length === 0) bindBtn.disabled = true;
-    sessionRow.append(sessionSelect, bindBtn);
+    applyBtn.classList.add('device-config-btn');
+    const sessionRow = createEl('div', 'device-config-row');
+    sessionRow.append(
+      createEl('span', 'device-config-label', '会话'),
+      makeSelect('data-device-session-select', '绑定会话（可选）', [['', '自动（跟随该算力，可选）'], ...filteredSessions.map((s) => [s.sessionId, s.title || s.sessionId])], boundId, (val) => updateDraft({ sessionId: val })),
+      applyBtn,
+    );
     grid.appendChild(sessionRow);
+
+    const azureOff = speechCapabilities?.providers?.azure?.configured === false ? ' · 未配置' : '';
+    const volcOff = speechCapabilities?.providers?.volcengine?.configured === false ? ' · 未配置' : '';
+    const speechRow = createEl('div', 'device-config-row');
+    speechRow.append(
+      createEl('span', 'device-config-label', '语音'),
+      makeSelect('data-device-speech-select', '语音提供方', [['auto', '自动 (主备降级)'], ['azure', `Azure Speech${azureOff}`], ['volcengine', `火山豆包语音${volcOff}`]], resolveSpeechProvider(device), (val) => {
+        sendCommand(device, 'set_speech_provider', { provider: val }, '已下发语音提供方切换指令');
+      }),
+    );
+    grid.appendChild(speechRow);
     return grid;
   }
 
@@ -590,10 +704,11 @@
   }
 
   async function refresh() {
-    const [devData, capData, sessData] = await Promise.all([
+    const [devData, capData, sessData, hostData] = await Promise.all([
       fetchJsonSilent('/api/devices'),
       fetchJsonSilent('/api/speech/capabilities'),
       fetchJsonSilent('/api/sessions'),
+      fetchJsonSilent('/api/hosts'),
     ]);
     if (devData) devices = Array.isArray(devData.devices) ? devData.devices : [];
     if (capData?.providers && typeof capData.providers === 'object') {
@@ -610,6 +725,12 @@
     else {
       const fixtureList = getFixtureSessions();
       if (fixtureList.length > 0) sessions = fixtureList;
+    }
+    const remoteHosts = normalizeHosts(Array.isArray(hostData) ? hostData : hostData?.hosts);
+    if (remoteHosts.length > 0) hosts = remoteHosts;
+    else {
+      const fixtureHosts = getFixtureHosts();
+      if (fixtureHosts.length > 0) hosts = fixtureHosts;
     }
     updateTriggerButton();
     if (isOpen) renderPopover();

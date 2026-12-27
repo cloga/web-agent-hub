@@ -2250,8 +2250,33 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           contentType: 'application/json',
           body: JSON.stringify({
             sessions: [
-              { sessionId: 's_chief_1', title: '总管 Chief' },
-              { sessionId: 'chat', title: '主会话' },
+              { sessionId: 's_chief_1', hostId: 'home-dsh', title: '总管 Chief' },
+              { sessionId: 'chat', hostId: 'home-dsh', title: '主会话' },
+              { sessionId: 'wo_noise', hostId: 'home-dsh', workOrderId: 'wo_1', title: '[派单] 噪音会话' },
+            ],
+          }),
+        }));
+        await page.route('**/api/hosts', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            hosts: [
+              {
+                hostId: 'home-dsh',
+                displayName: 'Home DSH',
+                adapter: 'dsh',
+                platform: 'linux',
+                online: true,
+                models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }, { id: 'deepseek-v4', name: 'DeepSeek V4' }],
+              },
+              {
+                hostId: 'work-copilot',
+                displayName: 'Work Copilot',
+                adapter: 'copilot-cli',
+                platform: 'win32',
+                online: true,
+                models: [{ id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex' }],
+              },
             ],
           }),
         }));
@@ -2295,6 +2320,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         const sessionValues = await sessionSelect.evaluate((el) => [...el.options].map((opt) => opt.value));
         assert.ok(sessionValues.includes('old-session'));
         assert.ok(sessionValues.includes('s_chief_1'));
+        assert.equal(sessionValues.includes('wo_noise'), false);
 
         const stageLink = popover.getByRole('link', { name: '副屏', exact: true });
         assert.equal(await stageLink.getAttribute('href'), 'http://192.168.1.50:8765/stage');
@@ -2316,16 +2342,29 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await speechSelect.selectOption('volcengine');
         await popover.getByText('已下发语音提供方切换指令', { exact: true }).waitFor();
 
-        await sessionSelect.selectOption('s_chief_1');
-        await popover.getByRole('button', { name: '绑定', exact: true }).click();
-        await popover.getByText('已发送绑定指令', { exact: true }).waitFor();
+        await popover.locator('[data-device-compute-select]').selectOption('home-dsh');
+        await popover.locator('[data-device-model-select]').selectOption('gemini-4-neon');
+        await popover.locator('[data-device-reasoning-select]').selectOption('high');
+        await popover.locator('[data-device-context-select]').selectOption('long_context');
+        await popover.locator('[data-device-session-select]').selectOption('s_chief_1');
+        await popover.getByRole('button', { name: '应用配置', exact: true }).click();
+        await popover.getByText('已下发算力大脑配置', { exact: true }).waitFor();
 
         await popover.getByRole('button', { name: '绑定当前会话', exact: true }).click();
         await popover.getByText('已发送绑定指令', { exact: true }).waitFor();
 
         assert.deepEqual(postedCommands, [
           { action: 'set_speech_provider', payload: { provider: 'volcengine' } },
-          { action: 'bind_session', payload: { sessionId: 's_chief_1' } },
+          {
+            action: 'bind_compute',
+            payload: {
+              hostId: 'home-dsh',
+              sessionId: 's_chief_1',
+              model: 'gemini-4-neon',
+              reasoningEffort: 'high',
+              contextTier: 'long_context',
+            },
+          },
           { action: 'bind_session', payload: { sessionId: 'chat' } },
         ]);
 

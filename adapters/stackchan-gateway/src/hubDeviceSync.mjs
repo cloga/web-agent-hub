@@ -43,6 +43,10 @@ export function createHubDeviceSync({
             alias: payload.alias || '',
             reason: 'hub_remote',
           });
+        case 'bind_compute':
+          return typeof gateway.bindCompute === 'function'
+            ? gateway.bindCompute(payload)
+            : { ok: false, error: 'Gateway does not support bindCompute.' };
         case 'bind_werewolf':
           return await gateway.bindWerewolf(payload.gameId, payload);
         case 'unbind_werewolf':
@@ -107,6 +111,7 @@ export function createHubDeviceSync({
         bundleSha: String(bundleSha || ''),
         connectedHardware: Array.isArray(status?.connectedDevices) ? status.connectedDevices : [],
         activeSession: status?.activeSession || null,
+        computeBinding: status?.computeBinding || null,
         werewolf: status?.werewolf || null,
         stage: status?.stage || null,
         lanUrl: String(lanUrl || ''),

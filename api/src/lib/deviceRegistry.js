@@ -8,10 +8,12 @@ const MAX_PENDING_COMMANDS_PER_DEVICE = 20;
 const COMMAND_TTL_MS = 5 * 60 * 1000;
 const CAS_MAX_RETRIES = 4;
 const ALLOWED_DEVICE_COMMANDS = Object.freeze([
-  'bind_session', 'bind_werewolf', 'unbind_werewolf', 'speak',
+  'bind_session', 'bind_compute', 'bind_werewolf', 'unbind_werewolf', 'speak',
   'capture_photo', 'stage_show', 'stage_control', 'trigger_update', 'set_speech_provider',
 ]);
 const ALLOWED_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
+const ALLOWED_REASONING_EFFORTS = Object.freeze(['', 'low', 'medium', 'high', 'xhigh', 'max']);
+const ALLOWED_CONTEXT_TIERS = Object.freeze(['', 'default', 'long_context']);
 
 const DEVICE_ID_RE = /^[a-zA-Z0-9_.:-]{1,80}$/;
 const SAFE_ID_RE = /^[a-zA-Z0-9_.:-]{1,120}$/;
@@ -77,6 +79,19 @@ function sanitizeActiveSession(raw) {
   return sessionId || alias ? { sessionId, alias } : null;
 }
 
+function sanitizeComputeBinding(raw) {
+  if (!isPlainObject(raw)) return null;
+  const hostId = sanitizeSafeId(raw.hostId);
+  const sessionId = sanitizeSafeId(raw.sessionId);
+  const model = cleanText(raw.model, 120);
+  const rawEffort = cleanText(raw.reasoningEffort, 32).toLowerCase();
+  const reasoningEffort = ALLOWED_REASONING_EFFORTS.includes(rawEffort) ? rawEffort : '';
+  const rawTier = cleanText(raw.contextTier, 32).toLowerCase();
+  const contextTier = ALLOWED_CONTEXT_TIERS.includes(rawTier) ? rawTier : '';
+  if (!hostId && !sessionId && !model && !reasoningEffort && !contextTier) return null;
+  return { hostId, sessionId, model, reasoningEffort, contextTier };
+}
+
 function sanitizeWerewolf(raw) {
   if (!isPlainObject(raw)) return null;
   const round = Number(raw.round);
@@ -134,6 +149,7 @@ function projectDevice(record, now) {
     bundleSha: record.bundleSha || '',
     connectedHardware: Array.isArray(record.connectedHardware) ? record.connectedHardware : [],
     activeSession: record.activeSession || null,
+    computeBinding: record.computeBinding || null,
     werewolf: record.werewolf || null,
     stage: record.stage || null,
     lanUrl: sanitizeLanUrl(record.lanUrl),
@@ -170,10 +186,14 @@ function sanitizeCommandPayload(action, rawPayload) {
   for (const [key, val] of Object.entries(rawPayload)) {
     if (Object.keys(out).length >= 16) break;
     if (BLOCKED_PAYLOAD_KEYS.has(key.toLowerCase())) continue;
-    if (key === 'sessionId' || key === 'gameId') {
-      const id = sanitizeSafeId(val);
-      if (!id) return { ok: false, error: `Invalid ${key}.` };
-      out[key] = id;
+    if (key === 'sessionId' || key === 'gameId' || key === 'hostId') {
+      if (action === 'bind_compute' && (val === '' || val === null)) {
+        out[key] = '';
+      } else {
+        const id = sanitizeSafeId(val);
+        if (!id) return { ok: false, error: `Invalid ${key}.` };
+        out[key] = id;
+      }
     } else if (key === 'text') {
       const text = typeof val === 'string' ? val.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim() : '';
       if (!text || text.length > 600) return { ok: false, error: 'text must be 1-600 characters.' };
@@ -186,6 +206,23 @@ function sanitizeCommandPayload(action, rawPayload) {
     else if (typeof val === 'boolean' || (typeof val === 'number' && Number.isFinite(val))) out[key] = val;
   }
   if (action === 'bind_session' && !out.sessionId) return { ok: false, error: 'bind_session requires sessionId.' };
+  if (action === 'bind_compute') {
+    if (!out.hostId && !out.sessionId) return { ok: false, error: 'bind_compute requires hostId or sessionId.' };
+    if (out.reasoningEffort !== undefined) {
+      const effort = String(out.reasoningEffort).toLowerCase();
+      if (!ALLOWED_REASONING_EFFORTS.includes(effort)) {
+        return { ok: false, error: 'reasoningEffort must be one of: low, medium, high, xhigh, max.' };
+      }
+      out.reasoningEffort = effort;
+    }
+    if (out.contextTier !== undefined) {
+      const tier = String(out.contextTier).toLowerCase();
+      if (!ALLOWED_CONTEXT_TIERS.includes(tier)) {
+        return { ok: false, error: 'contextTier must be one of: default, long_context.' };
+      }
+      out.contextTier = tier;
+    }
+  }
   if (action === 'bind_werewolf' && !out.gameId) return { ok: false, error: 'bind_werewolf requires gameId.' };
   if (action === 'speak' && !out.text) return { ok: false, error: 'speak requires text.' };
   if (action === 'set_speech_provider') {
@@ -225,6 +262,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       bundleSha: cleanText(body?.bundleSha, 64),
       connectedHardware: sanitizeConnectedHardware(body?.connectedHardware),
       activeSession: sanitizeActiveSession(body?.activeSession),
+      computeBinding: sanitizeComputeBinding(body?.computeBinding),
       werewolf: sanitizeWerewolf(body?.werewolf),
       stage: sanitizeStage(body?.stage),
       lanUrl: sanitizeLanUrl(body?.lanUrl),

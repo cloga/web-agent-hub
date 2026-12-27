@@ -54,6 +54,19 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
 
   let activeSessionId = normalizedDefault;
   let updatedAt = activeSessionId ? new Date().toISOString() : '';
+  let computeBinding = { hostId: '', sessionId: normalizedDefault, model: '', reasoningEffort: '', contextTier: '' };
+
+  function normalizeComputeBinding(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const hostId = isValidSessionId(raw.hostId) ? raw.hostId.trim() : '';
+    const sessionId = isValidSessionId(raw.sessionId) ? raw.sessionId.trim() : '';
+    const model = typeof raw.model === 'string' ? raw.model.trim().slice(0, 120) : '';
+    const effort = typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort.trim().toLowerCase() : '';
+    const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(effort) ? effort : '';
+    const tier = typeof raw.contextTier === 'string' ? raw.contextTier.trim().toLowerCase() : '';
+    const contextTier = ['default', 'long_context'].includes(tier) ? tier : '';
+    return { hostId, sessionId, model, reasoningEffort, contextTier };
+  }
 
   const persisted = loadStateFile(stateFile);
   if (persisted) {
@@ -71,6 +84,8 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
         ? persisted.updatedAt
         : new Date().toISOString();
     }
+    const persistedBinding = normalizeComputeBinding(persisted.computeBinding);
+    if (persistedBinding) computeBinding = persistedBinding;
   }
 
   function findAliasForSession(sessionId) {
@@ -98,9 +113,30 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
     if (!stateFile) return;
     writeJsonAtomic(stateFile, {
       activeSessionId,
+      computeBinding,
       aliases: { ...aliasMap },
       updatedAt,
     });
+  }
+
+  function getComputeBinding() {
+    return { ...computeBinding, sessionId: activeSessionId || computeBinding.sessionId || '' };
+  }
+
+  function bindCompute(raw = {}) {
+    const normalized = normalizeComputeBinding(raw);
+    if (!normalized || (!normalized.hostId && !normalized.sessionId)) {
+      return { ok: false, error: 'bindCompute requires hostId or sessionId.' };
+    }
+    computeBinding = { ...normalized };
+    if (normalized.sessionId) {
+      activeSessionId = normalized.sessionId;
+    } else if (raw && Object.prototype.hasOwnProperty.call(raw, 'sessionId') && !raw.sessionId) {
+      activeSessionId = '';
+    }
+    updatedAt = new Date().toISOString();
+    persist();
+    return { ok: true, computeBinding: getComputeBinding(), sessionId: activeSessionId, updatedAt };
   }
 
   function getActiveSession() {
@@ -254,7 +290,9 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
 
   return {
     getActiveSession,
+    getComputeBinding,
     bindSession,
+    bindCompute,
     setAlias,
     resolveSession,
     parseVoiceCommand,
