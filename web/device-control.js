@@ -9,43 +9,104 @@
   const getEls = () => ({
     appView: document.getElementById('app-view'),
     btn: document.getElementById('device-control-btn'),
+    sidebarSlot: document.getElementById('sidebar-devices-slot'),
+    sidebarBtn: document.getElementById('sidebar-devices-btn'),
     popover: document.getElementById('device-control-popover'),
   });
 
-  const isLoggedIn = () => {
-    const { appView } = getEls();
-    return Boolean(appView && !appView.classList.contains('hidden'));
-  };
+  const getDevicesLabel = () => (window.SidebarI18n?.has?.('devices')
+    ? window.SidebarI18n.t('devices') : (document.documentElement.lang === 'en' ? 'Devices' : '外设'));
+  const isCameraDevice = (device) => String(device?.kind || '').trim().toLowerCase() === 'camera';
+
+  function createSvgEl(tag, attrs = {}) {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    return el;
+  }
+
+  function createDeviceIcon() {
+    const svg = createSvgEl('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.9, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', class: 'sidebar-devices-icon' });
+    svg.append(
+      createSvgEl('rect', { x: 4, y: 5, width: 16, height: 14, rx: 2 }),
+      createSvgEl('circle', { cx: 9.5, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none' }),
+      createSvgEl('circle', { cx: 14.5, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none' }),
+      createSvgEl('path', { d: 'M9 19v2m6-2v2' }),
+    );
+    return svg;
+  }
+
+  function closeMobileSidebarIfOpen() {
+    const sidebar = document.getElementById('sidebar');
+    if (!sidebar?.classList.contains('open')) return;
+    const closeBtn = document.getElementById('sidebar-close-btn');
+    if (closeBtn) closeBtn.click();
+    else { sidebar.classList.remove('open'); document.getElementById('sidebar-backdrop')?.classList.add('hidden'); }
+  }
+
+  function ensureSidebarTrigger() {
+    const { sidebarSlot, sidebarBtn } = getEls();
+    if (!sidebarSlot) return null;
+    if (sidebarBtn) return sidebarBtn;
+    const btn = createEl('button', 'sidebar-devices-trigger');
+    btn.id = 'sidebar-devices-btn';
+    btn.type = 'button';
+    btn.setAttribute('aria-controls', 'device-control-popover');
+    btn.setAttribute('aria-expanded', 'false');
+    const dotEl = createEl('span', 'sidebar-devices-dot');
+    dotEl.setAttribute('aria-hidden', 'true');
+    const statusWrap = createEl('span', 'sidebar-devices-status');
+    statusWrap.append(dotEl, createEl('span', 'sidebar-devices-count', '0'));
+    btn.append(createDeviceIcon(), createEl('span', 'sidebar-devices-label'), statusWrap);
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (isOpen) { close(); return; }
+      closeMobileSidebarIfOpen();
+      open();
+    });
+    sidebarSlot.replaceChildren(btn);
+    return btn;
+  }
+
+  function updateSidebarTrigger() {
+    const btn = ensureSidebarTrigger();
+    if (!btn) return;
+    const label = getDevicesLabel();
+    const onlineCount = devices.filter((d) => Boolean(d?.online)).length;
+    btn.classList.toggle('is-online', onlineCount > 0);
+    btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    btn.setAttribute('aria-label', label);
+    btn.title = label;
+    const labelEl = btn.querySelector('.sidebar-devices-label');
+    if (labelEl) labelEl.textContent = label;
+    const countEl = btn.querySelector('.sidebar-devices-count');
+    if (countEl) countEl.textContent = String(onlineCount);
+  }
+
+  const isLoggedIn = () => Boolean(getEls().appView && !getEls().appView.classList.contains('hidden'));
 
   function normalizeSessions(raw) {
     if (!Array.isArray(raw)) return [];
-    const seen = new Set();
-    const out = [];
+    const seen = new Set(), out = [];
     for (const item of raw) {
       if (!item || item.archived || item.status === 'archived') continue;
       const sessionId = String(item.sessionId || item.id || '').trim();
       if (!sessionId || seen.has(sessionId)) continue;
       seen.add(sessionId);
-      const title = String(item.title || item.alias || '').trim();
-      out.push({ sessionId, title: title || sessionId });
+      out.push({ sessionId, title: String(item.title || item.alias || '').trim() || sessionId });
       if (out.length >= MAX_SESSIONS) break;
     }
     return out;
   }
 
-  function getFixtureSessions() {
-    return normalizeSessions(window.uxFixture?.state?.sessions);
-  }
-
-  function resolveSpeechProvider(device) {
+  const getFixtureSessions = () => normalizeSessions(window.uxFixture?.state?.sessions);
+  const resolveSpeechProvider = (device) => {
     const raw = String(device?.speechProvider || speechCapabilities?.defaultProvider || 'auto').trim().toLowerCase();
     return (raw === 'azure' || raw === 'volcengine' || raw === 'auto') ? raw : 'auto';
-  }
-
-  function getBoundSessionId(device) {
+  };
+  const getBoundSessionId = (device) => {
     const id = device?.activeSession?.sessionId || device?.boundSessionId || device?.sessionId;
     return typeof id === 'string' ? id.trim() : '';
-  }
+  };
 
   function getActiveSessionId() {
     const fromFixture = window.uxFixture?.state?.activeSessionId;
@@ -54,16 +115,15 @@
       const fromUrl = new URLSearchParams(window.location.search).get('session');
       if (fromUrl && fromUrl.trim()) return fromUrl.trim();
     } catch { /* ignore */ }
-    const fromDom = document.querySelector('.session-item.active[data-session-id]')?.getAttribute('data-session-id');
-    return fromDom ? fromDom.trim() : '';
+    return document.querySelector('.session-item.active[data-session-id]')?.getAttribute('data-session-id')?.trim() || '';
   }
 
   function buildSafeStageUrl(lanUrl) {
     if (typeof lanUrl !== 'string' || !lanUrl.trim()) return '';
     try {
       const parsed = new URL(lanUrl.trim());
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
-      return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}/stage`;
+      return (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+        ? `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}/stage` : '';
     } catch { return ''; }
   }
 
@@ -76,12 +136,8 @@
   }
 
   function getWerewolfRound(device) {
-    if (device?.werewolf?.active) {
-      const round = Number(device.werewolf.round);
-      return Number.isFinite(round) && round > 0 ? round : 1;
-    }
-    const direct = Number(device?.werewolfRound);
-    return Number.isFinite(direct) && direct > 0 ? direct : 0;
+    const round = Number(device?.werewolf?.active ? (device.werewolf.round || 1) : device?.werewolfRound);
+    return Number.isFinite(round) && round > 0 ? round : 0;
   }
 
   function setFeedback(text, kind) {
@@ -90,21 +146,19 @@
     if (feedbackTimer) { clearTimeout(feedbackTimer); feedbackTimer = null; }
     renderPopover();
     if (feedbackText) {
-      feedbackTimer = setTimeout(() => {
-        feedbackText = ''; feedbackKind = ''; feedbackTimer = null;
-        renderPopover();
-      }, 4000);
+      feedbackTimer = setTimeout(() => { feedbackText = ''; feedbackKind = ''; feedbackTimer = null; renderPopover(); }, 4000);
     }
   }
 
   function updateTriggerButton() {
     const { btn } = getEls();
-    if (!btn) return;
-    const hasDevices = devices.length > 0;
-    btn.classList.toggle('hidden', !hasDevices);
-    btn.classList.toggle('is-online', devices.some((d) => Boolean(d?.online)));
-    btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-    if (!hasDevices && isOpen) close();
+    if (btn) {
+      const hasDevices = devices.length > 0;
+      btn.classList.toggle('hidden', !hasDevices);
+      btn.classList.toggle('is-online', devices.some((d) => Boolean(d?.online)));
+      btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    }
+    updateSidebarTrigger();
   }
 
   function createEl(tag, className, text) {
@@ -160,25 +214,27 @@
   function buildConfigSection(device) {
     const grid = createEl('div', 'device-config-grid');
 
-    const speechRow = createEl('div', 'device-config-row');
-    speechRow.appendChild(createEl('span', 'device-config-label', '语音'));
-    const speechSelect = createEl('select', 'device-select');
-    speechSelect.setAttribute('data-device-speech-select', '');
-    speechSelect.setAttribute('aria-label', '语音提供方');
-    speechSelect.disabled = isBusy;
-    const azureOff = speechCapabilities?.providers?.azure?.configured === false ? ' · 未配置' : '';
-    const volcOff = speechCapabilities?.providers?.volcengine?.configured === false ? ' · 未配置' : '';
-    speechSelect.append(
-      makeOption('auto', '自动 (主备降级)'),
-      makeOption('azure', `Azure Speech${azureOff}`),
-      makeOption('volcengine', `火山豆包语音${volcOff}`),
-    );
-    speechSelect.value = resolveSpeechProvider(device);
-    speechSelect.addEventListener('change', () => {
-      sendCommand(device, 'set_speech_provider', { provider: speechSelect.value }, '已下发语音提供方切换指令');
-    });
-    speechRow.appendChild(speechSelect);
-    grid.appendChild(speechRow);
+    if (!isCameraDevice(device)) {
+      const speechRow = createEl('div', 'device-config-row');
+      speechRow.appendChild(createEl('span', 'device-config-label', '语音'));
+      const speechSelect = createEl('select', 'device-select');
+      speechSelect.setAttribute('data-device-speech-select', '');
+      speechSelect.setAttribute('aria-label', '语音提供方');
+      speechSelect.disabled = isBusy;
+      const azureOff = speechCapabilities?.providers?.azure?.configured === false ? ' · 未配置' : '';
+      const volcOff = speechCapabilities?.providers?.volcengine?.configured === false ? ' · 未配置' : '';
+      speechSelect.append(
+        makeOption('auto', '自动 (主备降级)'),
+        makeOption('azure', `Azure Speech${azureOff}`),
+        makeOption('volcengine', `火山豆包语音${volcOff}`),
+      );
+      speechSelect.value = resolveSpeechProvider(device);
+      speechSelect.addEventListener('change', () => {
+        sendCommand(device, 'set_speech_provider', { provider: speechSelect.value }, '已下发语音提供方切换指令');
+      });
+      speechRow.appendChild(speechSelect);
+      grid.appendChild(speechRow);
+    }
 
     const sessionRow = createEl('div', 'device-config-row');
     sessionRow.appendChild(createEl('span', 'device-config-label', '会话'));
@@ -212,6 +268,7 @@
   }
 
   function renderDeviceCard(device) {
+    const isCamera = isCameraDevice(device);
     const card = createEl('div', 'device-card');
     const head = createEl('div', 'device-card-head');
     head.appendChild(createEl('span', 'device-name', device.displayName || device.name || device.deviceId));
@@ -220,7 +277,10 @@
     const online = Boolean(device.online);
     badges.appendChild(createEl('span', `device-pill ${online ? 'is-online' : 'is-offline'}`, online ? '在线' : '离线'));
     const hwCount = getHardwareCount(device);
-    badges.appendChild(createEl('span', 'device-pill', hwCount > 0 ? `已连 ${hwCount} 台 StackChan` : '未连硬件'));
+    const hwLabel = isCamera
+      ? (hwCount > 0 ? '已连摄像头' : '高清摄像头')
+      : (hwCount > 0 ? `已连 ${hwCount} 台 StackChan` : '未连硬件');
+    badges.appendChild(createEl('span', 'device-pill', hwLabel));
     if (device.version) {
       badges.appendChild(createEl('span', 'device-pill is-version', `v${String(device.version).replace(/^v/i, '')}`));
     }
@@ -247,9 +307,11 @@
       const sid = getActiveSessionId();
       sendCommand(device, 'capture_photo', sid ? { sessionId: sid, uploadToHub: true } : { uploadToHub: true }, '已发送拍照指令');
     }));
-    actions.appendChild(makeActionBtn('测试播报', false, () => {
-      sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令');
-    }));
+    if (!isCamera) {
+      actions.appendChild(makeActionBtn('测试播报', false, () => {
+        sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令');
+      }));
+    }
     const stageUrl = buildSafeStageUrl(device.lanUrl);
     if (stageUrl) {
       const stageLink = createEl('a', 'device-action-btn', '副屏');
@@ -263,7 +325,9 @@
     }));
 
     card.appendChild(actions);
-    card.appendChild(createEl('div', 'device-voice-hint', '语音口令：「切到总管」「切换到会话…」「切换语音到火山 / Azure / 自动」'));
+    if (!isCamera) {
+      card.appendChild(createEl('div', 'device-voice-hint', '语音口令：「切到总管」「切换到会话…」「切换语音到火山 / Azure / 自动」'));
+    }
     return card;
   }
 
@@ -294,8 +358,13 @@
     frag.appendChild(fb);
 
     const list = createEl('div', 'device-list');
-    if (devices.length === 0) list.appendChild(createEl('div', 'device-empty', '暂无已连接的设备'));
-    else for (const device of devices) list.appendChild(renderDeviceCard(device));
+    if (devices.length === 0) {
+      const emptyCard = createEl('div', 'device-empty device-onboarding-card',
+        '暂无在线外设 — 支持接入 StackChan 机器人、USB/山狗/笔记本摄像头（adapters/camera-device）与联动副屏');
+      list.appendChild(emptyCard);
+    } else {
+      for (const device of devices) list.appendChild(renderDeviceCard(device));
+    }
     frag.appendChild(list);
     popover.replaceChildren(frag);
   }
@@ -350,15 +419,22 @@
 
   function init() {
     const { btn } = getEls();
+    updateSidebarTrigger();
     btn?.addEventListener('click', (e) => { e.stopPropagation(); if (isOpen) close(); else open(); });
     document.addEventListener('click', (e) => {
       if (!isOpen) return;
-      const { popover, btn: trigger } = getEls();
+      const { popover, btn: trigger, sidebarBtn } = getEls();
       const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
-      if (path.includes(popover) || path.includes(trigger) || popover?.contains(e.target) || trigger?.contains(e.target)) return;
+      if (path.includes(popover) || path.includes(trigger) || path.includes(sidebarBtn)
+        || popover?.contains(e.target) || trigger?.contains(e.target) || sidebarBtn?.contains(e.target)) return;
       close();
     });
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && isOpen) close(); });
+    if (typeof MutationObserver === 'function') {
+      new MutationObserver(() => { updateSidebarTrigger(); }).observe(document.documentElement, {
+        attributes: true, attributeFilter: ['lang'],
+      });
+    }
     if (isLoggedIn()) refresh();
     setInterval(() => { if (isLoggedIn() && !document.hidden) refresh(); }, POLL_INTERVAL_MS);
   }

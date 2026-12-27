@@ -1,0 +1,249 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { buildFfmpegCaptureArgs, captureSingleFrame } from '../src/capture.mjs';
+import { createCameraDeviceClient, loadCameraConfig } from '../src/index.mjs';
+
+const VALID_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+
+describe('buildFfmpegCaptureArgs', () => {
+  it('builds Linux V4L2 args for /dev/video0 and defaults when source is empty', () => {
+    const args = buildFfmpegCaptureArgs({ source: '/dev/video0', platform: 'linux', resolution: '1280x720' });
+    assert.deepEqual(args, [
+      '-hide_banner', '-loglevel', 'error',
+      '-f', 'v4l2', '-video_size', '1280x720', '-i', '/dev/video0',
+      '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1',
+    ]);
+
+    const defaultArgs = buildFfmpegCaptureArgs({ platform: 'linux' });
+    assert.equal(defaultArgs[defaultArgs.indexOf('-i') + 1], '/dev/video0');
+  });
+
+  it('builds Windows DirectShow args for camera names', () => {
+    const args = buildFfmpegCaptureArgs({ source: 'Integrated Camera', platform: 'win32', resolution: '1920x1080' });
+    assert.deepEqual(args, [
+      '-hide_banner', '-loglevel', 'error',
+      '-f', 'dshow', '-video_size', '1920x1080', '-i', 'video=Integrated Camera',
+      '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1',
+    ]);
+  });
+
+  it('builds macOS AVFoundation args with default index 0', () => {
+    const args = buildFfmpegCaptureArgs({ platform: 'darwin', resolution: '1280x720' });
+    assert.deepEqual(args, [
+      '-hide_banner', '-loglevel', 'error',
+      '-f', 'avfoundation', '-framerate', '30', '-video_size', '1280x720', '-i', '0',
+      '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1',
+    ]);
+  });
+
+  it('builds RTSP args for rtsp:// and rtsps:// URLs', () => {
+    const args = buildFfmpegCaptureArgs({ source: 'rtsp://camera.local:554/stream1', platform: 'linux' });
+    assert.deepEqual(args, [
+      '-hide_banner', '-loglevel', 'error',
+      '-rtsp_transport', 'tcp', '-i', 'rtsp://camera.local:554/stream1',
+      '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1',
+    ]);
+
+    const tlsArgs = buildFfmpegCaptureArgs({ source: 'rtsps://camera.local:322/live', rtspTransport: 'udp' });
+    assert.equal(tlsArgs[tlsArgs.indexOf('-rtsp_transport') + 1], 'udp');
+  });
+
+  it('rejects unsafe, non-RTSP, and invalid device sources', () => {
+    assert.throws(() => buildFfmpegCaptureArgs({ source: '; rm -rf /', platform: 'linux' }), /metacharacters/i);
+    assert.throws(() => buildFfmpegCaptureArgs({ source: 'file:///etc/passwd', platform: 'linux' }), /Unsupported URL protocol/i);
+    assert.throws(() => buildFfmpegCaptureArgs({ source: '/dev/sda', platform: 'linux' }), /Invalid Linux V4L2 device/i);
+    assert.throws(() => buildFfmpegCaptureArgs({ source: '-i /etc/passwd', platform: 'linux' }), /must not start with "-"/i);
+    assert.throws(() => buildFfmpegCaptureArgs({ source: 'cam\nname', platform: 'win32' }), /control characters/i);
+    assert.throws(() => buildFfmpegCaptureArgs({ source: '/dev/video0', platform: 'linux', resolution: 'bad' }), /Invalid resolution/i);
+  });
+});
+
+describe('captureSingleFrame', () => {
+  it('validates JPEG magic bytes and returns frame metadata', async () => {
+    let seenCall = null;
+    const mockExecFile = (bin, args, opts, cb) => {
+      seenCall = { bin, args, opts };
+      cb(null, VALID_JPEG, Buffer.alloc(0));
+    };
+
+    const result = await captureSingleFrame({
+      source: '/dev/video0',
+      platform: 'linux',
+      resolution: '1280x720',
+      execFileImpl: mockExecFile,
+    });
+
+    assert.equal(seenCall.bin, 'ffmpeg');
+    assert.equal(seenCall.opts.encoding, 'buffer');
+    assert.equal(seenCall.opts.maxBuffer, 8 * 1024 * 1024);
+    assert.equal(result.mime, 'image/jpeg');
+    assert.equal(result.size, VALID_JPEG.length);
+    assert.deepEqual(result.buffer, VALID_JPEG);
+    assert.ok(Number.isFinite(Date.parse(result.capturedAt)));
+  });
+
+  it('rejects non-JPEG and empty buffers', async () => {
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    await assert.rejects(
+      () => captureSingleFrame({
+        source: '/dev/video0',
+        platform: 'linux',
+        execFileImpl: (_bin, _args, _opts, cb) => cb(null, pngBytes, Buffer.alloc(0)),
+      }),
+      /not a valid JPEG/i,
+    );
+
+    await assert.rejects(
+      () => captureSingleFrame({
+        source: '/dev/video0',
+        platform: 'linux',
+        execFileImpl: async () => ({ stdout: Buffer.alloc(0) }),
+      }),
+      /empty or not a valid JPEG/i,
+    );
+  });
+});
+
+describe('createCameraDeviceClient', () => {
+  it('loads defaults cleanly from environment variables', () => {
+    const cfg = loadCameraConfig({
+      HUB_URL: 'https://hub.example.test/',
+      HUB_HOST_TOKEN: 'host-cred-placeholder',
+      CAMERA_SOURCE: '/dev/video2',
+    });
+    assert.equal(cfg.hubUrl, 'https://hub.example.test');
+    assert.equal(cfg.displayName, 'USB Camera');
+    assert.equal(cfg.source, '/dev/video2');
+    assert.equal(cfg.resolution, '1280x720');
+    assert.equal(cfg.intervalMs, 5000);
+    assert.ok(cfg.deviceId.startsWith('camera-'));
+  });
+
+  it('sends camera heartbeat with X-Hub-Host-Token and never captures without capture_photo', async () => {
+    const calls = [];
+    let captureCount = 0;
+
+    const client = createCameraDeviceClient({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'host-cred-placeholder',
+      deviceId: 'camera-lab-1',
+      displayName: 'SJCAM Desk',
+      source: '/dev/video0',
+      captureFrame: async () => {
+        captureCount += 1;
+        return { buffer: VALID_JPEG, mime: 'image/jpeg', size: VALID_JPEG.length, capturedAt: new Date().toISOString() };
+      },
+      fetchImpl: async (url, init) => {
+        calls.push({ url, init, body: JSON.parse(init.body) });
+        return { ok: true, status: 200, json: async () => ({ ok: true, commands: [] }) };
+      },
+    });
+
+    const res = await client.beat();
+    assert.equal(res.ok, true);
+    assert.equal(captureCount, 0);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://hub.example.test/api/devices/heartbeat');
+    assert.equal(calls[0].init.headers['X-Hub-Host-Token'], 'host-cred-placeholder');
+    assert.equal(calls[0].body.kind, 'camera');
+    assert.equal(calls[0].body.deviceId, 'camera-lab-1');
+    assert.equal(calls[0].body.displayName, 'SJCAM Desk');
+    assert.equal(calls[0].body.activeSession, null);
+    assert.equal(calls[0].body.connectedHardware[0].id, '/dev/video0');
+    assert.equal(calls[0].body.connectedHardware[0].mode, 'uvc');
+    assert.equal(calls[0].body.connectedHardware[0].listening, false);
+  });
+
+  it('handles bind_session and capture_photo uploading JPEG and optional turn prompt', async () => {
+    const calls = [];
+    let captureCount = 0;
+    let heartbeatIndex = 0;
+
+    const client = createCameraDeviceClient({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'host-cred-placeholder',
+      deviceId: 'camera-lab-2',
+      source: '/dev/video0',
+      captureFrame: async () => {
+        captureCount += 1;
+        return { buffer: VALID_JPEG, mime: 'image/jpeg', size: VALID_JPEG.length, capturedAt: '2026-12-27T10:00:00.000Z' };
+      },
+      fetchImpl: async (url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push({ url, headers: init.headers, body });
+        if (url.endsWith('/api/devices/heartbeat')) {
+          heartbeatIndex += 1;
+          if (heartbeatIndex === 1) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ok: true,
+                commands: [
+                  { id: 'c0', type: 'bind_session', payload: { sessionId: '..' } },
+                  { id: 'c1', type: 'bind_session', payload: { sessionId: 'sess_abc123' } },
+                  { id: 'c2', type: 'capture_photo', payload: { prompt: 'Describe the desk.' } },
+                ],
+              }),
+            };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, commands: [] }) };
+        }
+        if (url.includes('/attachments')) {
+          return { ok: true, status: 200, json: async () => ({ attachmentId: 'att_1', url: '/api/attachments/m1/att_1' }) };
+        }
+        if (url.includes('/turns')) {
+          return { ok: true, status: 200, json: async () => ({ turnId: 'turn_1' }) };
+        }
+        return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+      },
+    });
+
+    const res1 = await client.beat();
+    assert.equal(res1.ok, true);
+    assert.equal(res1.results[0].result.ok, false);
+    assert.equal(res1.results[1].result.ok, true);
+    assert.equal(res1.results[2].result.ok, true);
+    assert.equal(captureCount, 1);
+
+    const uploadCall = calls.find((c) => c.url.includes('/attachments'));
+    assert.ok(uploadCall);
+    assert.equal(uploadCall.url, 'https://hub.example.test/api/sessions/sess_abc123/attachments');
+    assert.equal(uploadCall.body.mime, 'image/jpeg');
+    assert.equal(uploadCall.body.dataBase64, VALID_JPEG.toString('base64'));
+
+    const turnCall = calls.find((c) => c.url.includes('/turns'));
+    assert.ok(turnCall);
+    assert.equal(turnCall.url, 'https://hub.example.test/api/sessions/sess_abc123/turns');
+    assert.equal(turnCall.body.prompt, 'Describe the desk.');
+    assert.equal(turnCall.body.attachments[0].attachmentId, 'att_1');
+
+    await client.beat();
+    const secondHeartbeat = calls.filter((c) => c.url.endsWith('/api/devices/heartbeat'))[1];
+    assert.deepEqual(secondHeartbeat.body.activeSession, { sessionId: 'sess_abc123', alias: '' });
+    assert.equal(captureCount, 1);
+  });
+
+  it('skips capture when capture_photo has no bound session', async () => {
+    let captureCount = 0;
+    const client = createCameraDeviceClient({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'host-cred-placeholder',
+      deviceId: 'camera-lab-3',
+      captureFrame: async () => {
+        captureCount += 1;
+        return { buffer: VALID_JPEG, mime: 'image/jpeg', size: VALID_JPEG.length, capturedAt: new Date().toISOString() };
+      },
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, commands: [{ id: 'c1', type: 'capture_photo', payload: {} }] }),
+      }),
+    });
+
+    const res = await client.beat();
+    assert.equal(res.ok, true);
+    assert.equal(res.results[0].result.ok, false);
+    assert.equal(captureCount, 0);
+  });
+});
