@@ -7,6 +7,7 @@ const {
 } = require('./chatPreferences');
 const { isPlainObject } = require('./pageContext');
 const { authenticateMemberRequest, canMemberAccessAgentNode, canMemberAccessSession } = require('./auth');
+const { resolveDeviceGatewaySessionCreate } = require('./deviceGatewayAuth');
 const { ROUTED_FOLLOWUP_ROLE, ROLES, buildEnvelope, sanitizeId, sessionGroup } = require('./protocol');
 const { selectSuperMasterHost } = require('./superMaster');
 const { withSuperMasterLease, switchSuperMasterHost, eligibleSuperMasterHosts } = require('./superMasterSessions');
@@ -250,18 +251,14 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
   }
 
   async function handleCreateSession(request) {
-    const member = authenticateMemberRequest(request);
-    if (!member) {
-      return { status: 401, jsonBody: { error: 'Unauthorized' } };
-    }
-    let body = {};
-    try {
-      body = await request.json();
-    } catch {
-      body = {};
-    }
-
     const store = getStore();
+    let member = authenticateMemberRequest(request), body = {}, recordDeviceSession = null;
+    try { body = await request.json(); } catch { body = {}; }
+    if (!member) {
+      const gw = await resolveDeviceGatewaySessionCreate(store, request, body);
+      if (gw.error) return gw.error;
+      ({ member, recordCreated: recordDeviceSession } = gw);
+    }
     if (Object.hasOwn(body || {}, 'favoriteKey')) return openFavoriteSession(store, member, body);
     const isRoom = body.kind === 'room';
 
@@ -522,7 +519,10 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
       store, memberId: member.memberId, hostId, workspaceId, relayOnly: effectiveRelayOnly, host: hostRecord, hostMap,
       initialChatPreferences, body, isRoom: false, isSuperMaster, dshSessionId, hasInitialPrefs, rawSourceSessionId,
     });
-    if (reused) return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: { session: reused, reused: true } };
+    if (reused) {
+      if (recordDeviceSession) await recordDeviceSession(reused.sessionId);
+      return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: { session: reused, reused: true } };
+    }
 
     const session = await store.createSession({
       ...(dshSessionId && !isSuperMaster ? nativeSessionBinding(hostId, dshSessionId) : {}),
@@ -605,6 +605,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
     }
 
     if (!isSuperMaster && !body.sessionRole) await enforceWorkspaceSessionRetention({ store, memberId: member.memberId, hostMap, hostId, workspaceId, protectSessionIds: [session.sessionId] });
+    if (recordDeviceSession) await recordDeviceSession(session.sessionId);
     return {
       status: 201,
       headers: { 'Cache-Control': 'no-store' },

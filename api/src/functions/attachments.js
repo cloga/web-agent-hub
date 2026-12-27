@@ -2,6 +2,7 @@
 
 const { app } = require('@azure/functions');
 const { authenticateHostRequestAsync, authenticateMemberRequest } = require('../lib/auth');
+const { authorizeDeviceGatewaySessionAccess } = require('../lib/deviceGatewayAuth');
 const { ROLES, sanitizeId } = require('../lib/protocol');
 const { buildContentDisposition, getStore } = require('../lib/store');
 
@@ -97,9 +98,20 @@ async function handleUploadAttachment(request) {
   const relayBlocked = await rejectRelayOnlyAttachment(store, request.params?.sessionId || body.sessionId, hostAuth);
   if (relayBlocked) return relayBlocked;
 
-  const targetMemberId = hostAuth
+  let targetMemberId = hostAuth
     ? sanitizeId(body.memberId)
     : member.memberId;
+  if (hostAuth && !targetMemberId) {
+    const paramSessionId = sanitizeId(request.params?.sessionId);
+    if (paramSessionId) {
+      const session = await store.getSession(paramSessionId);
+      const deviceAuth = session ? await authorizeDeviceGatewaySessionAccess(store, hostAuth, session) : null;
+      if (!deviceAuth) {
+        return { status: 403, jsonBody: { error: 'Forbidden' } };
+      }
+      targetMemberId = deviceAuth.member.memberId;
+    }
+  }
   if (!targetMemberId) {
     return { status: 400, jsonBody: { error: 'memberId is required for host upload.' } };
   }

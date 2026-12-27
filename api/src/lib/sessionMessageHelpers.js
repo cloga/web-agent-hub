@@ -12,6 +12,7 @@ const {
   authenticateMemberRequest,
   canMemberAccessSession,
 } = require('./auth');
+const { authorizeDeviceGatewaySessionAccess } = require('./deviceGatewayAuth');
 const {
   ROUTED_FOLLOWUP_ROLE,
   buildEnvelope,
@@ -153,12 +154,17 @@ function createListMessagesHandler({ reconcileRoomBatchTimeout, computeRoomBusyM
     if (!hostAuth && !member) {
       return { status: 401, jsonBody: { error: 'Unauthorized' } };
     }
+    let deviceMember = null;
     if (hostAuth) {
       const allowedHost = session.kind === 'room'
         ? getRoomHostIds(session).includes(hostAuth.hostId)
         : session.hostId === hostAuth.hostId;
       if (!allowedHost) {
-        return { status: 403, jsonBody: { error: 'Forbidden' } };
+        const deviceAuth = await authorizeDeviceGatewaySessionAccess(store, hostAuth, session);
+        if (!deviceAuth) {
+          return { status: 403, jsonBody: { error: 'Forbidden' } };
+        }
+        deviceMember = deviceAuth.member;
       }
     }
     let hostMap = null;
@@ -183,7 +189,7 @@ function createListMessagesHandler({ reconcileRoomBatchTimeout, computeRoomBusyM
     const page = isRelayOnly ? { messages: [], hasMore: false, nextCursor: null }
       : await store.listMessagePage(sessionId, { limit: limitValue === null ? 150 : Number(limitValue), before, after });
     if (!page) return { status: 404, jsonBody: { error: 'Message cursor not found.' } };
-    const rawMessages = isRelayOnly ? [] : page.messages.filter((message) => !isLeadTriageHandbackMessage(message) && !(member && message?.hidden === true));
+    const rawMessages = isRelayOnly ? [] : page.messages.filter((message) => !isLeadTriageHandbackMessage(message) && !((member || deviceMember) && message?.hidden === true));
     const dshFallbackSid = session.kind === 'room'
       ? `hub-${crypto.createHash('sha256').update(String(sessionId)).digest('hex').slice(0, 32)}`
       : '';
@@ -262,7 +268,7 @@ function createListMessagesHandler({ reconcileRoomBatchTimeout, computeRoomBusyM
       }
       responseSession = { ...responseSession, ...computeRoomBusyMeta(responseSession, completedTurnIds, hostMap) };
     }
-    const redacted = require('./copilotQuota').redactCopilotAccountForMember(member, {
+    const redacted = require('./copilotQuota').redactCopilotAccountForMember(member || deviceMember, {
       session: {
         ...(member ? withSuperMasterEffectiveModel(responseSession, hostMap?.get(responseSession.hostId)) : responseSession),
         ...require('./sessionQueue').queueSnapshot(responseSession),
