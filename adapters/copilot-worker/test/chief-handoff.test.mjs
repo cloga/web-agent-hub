@@ -236,6 +236,9 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     'list_devices',
     'read_chief_handoff_result',
     'read_session_reference',
+    'werewolf_get_status',
+    'werewolf_start_game',
+    'werewolf_stop_game',
   ]);
 
   // Pure Relay interactive direct chat: gets get_host_telemetry and read_session_reference (no handoff_to_chief)

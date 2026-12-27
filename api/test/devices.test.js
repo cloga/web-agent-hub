@@ -747,13 +747,17 @@ test('host-session Werewolf tool flow creates game, binds StackChan with scoped 
   });
   assert.equal(otherDenied.status, 401);
 
-  // 6. unbind_werewolf revokes scoped game access immediately
-  const unbindRes = await handlePostDeviceCommand({
+  // 6. unbind_werewolf revokes scoped game access across canonical device and sibling relays even if target switches
+  await recordDeviceHeartbeat(store, {
+    hostId: 'agent-host',
+    body: { deviceId: 'stackchan', displayName: 'StackChan', kind: 'stackchan', role: 'device' },
+  });
+  const unbindViaCanonical = await handlePostDeviceCommand({
     headers: agentHeaders,
-    params: { deviceId: 'stackchan-dell' },
+    params: { deviceId: 'stackchan' },
     json: async () => ({ sessionId: ownerSession.sessionId, action: 'unbind_werewolf', payload: {} }),
   });
-  assert.equal(unbindRes.status, 202);
+  assert.equal(unbindViaCanonical.status, 202);
   const afterUnbind = await handleGetGame({
     headers: relayHeaders,
     params: { gameId },

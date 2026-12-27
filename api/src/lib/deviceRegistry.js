@@ -576,6 +576,7 @@ async function dispatchDeviceCommand(store, {
     };
 
     let anyTargetOnline = false;
+    const targetSet = new Set(targetIds);
     for (const tid of targetIds) {
       const rec = registry.devices[tid];
       if (!rec) continue;
@@ -596,6 +597,12 @@ async function dispatchDeviceCommand(store, {
         pendingCommands: [...fresh, command].slice(-MAX_PENDING_COMMANDS_PER_DEVICE),
       };
       if (isOnline(rec)) anyTargetOnline = true;
+    }
+    if (authorizedGame !== undefined) {
+      for (const peer of [existing, ...siblingRelays]) {
+        if (!peer || targetSet.has(peer.deviceId) || !registry.devices[peer.deviceId]?.authorizedGame) continue;
+        registry.devices[peer.deviceId] = { ...registry.devices[peer.deviceId], authorizedGame: null };
+      }
     }
 
     if (await store.saveDeviceRegistry(current?.etag, registry)) {

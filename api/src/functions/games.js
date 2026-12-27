@@ -1431,7 +1431,7 @@ async function handleGameTts(request, { fetchImpl = global.fetch, env = process.
   const gameId = sanitizeId(request.params && request.params.gameId);
   if (!gameId) return { status: 400, jsonBody: { error: 'Missing gameId' } };
   const store = getStore();
-  const member = (await resolveGameCallerMember(request, store, { gameId, allowDeviceGameGrant: true, env }))?.member;
+  const member = (await resolveGameCallerMember(request, store, { gameId, allowDeviceGameGrant: true }))?.member;
   if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
 
   const speechKey = String(env.HUB_AZURE_SPEECH_KEY || '').trim();
