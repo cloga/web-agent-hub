@@ -134,7 +134,7 @@ describe('werewolfClient', () => {
     assert.equal(game.revision, 2);
     assert.equal(calls[0].headers.Authorization, 'Bearer tok_1');
     assert.equal(calls[0].headers.Cookie, 'sid=abc');
-    assert.equal(calls[0].headers['X-Host-Token'], 'ht_9');
+    assert.equal(calls[0].headers['X-Hub-Host-Token'], 'ht_9');
 
     const step = await client.stepGame('ww_1');
     assert.equal(step.stepped, true);

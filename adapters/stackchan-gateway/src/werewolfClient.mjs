@@ -26,7 +26,7 @@ export function createWerewolfClient({
     const headers = { ...extra };
     if (authHeader) headers.Authorization = authHeader;
     if (cookie) headers.Cookie = cookie;
-    if (hostToken) headers['X-Host-Token'] = hostToken;
+    if (hostToken) headers['X-Hub-Host-Token'] = hostToken;
     return headers;
   }
 

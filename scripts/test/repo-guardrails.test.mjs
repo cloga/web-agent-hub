@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { before, test as nodeTest } from 'node:test';
 import { stampWebAssetHashes } from '../configure-swa-deployment.mjs';
 import './server-frame-delivery.cases.mjs';
+import './adapter-guardrails.cases.mjs';
 import {
   PUBLIC_ROOT_COMMIT,
   collectRuntimeModules,
@@ -549,11 +550,15 @@ nodeTest('normal repository passes dependency, version, actual release build, ca
   assert.equal(result.release.version, result.versions['copilot-cli']);
   const root = verifyPublicRootCommit();
   assert.deepEqual(result.publicRoot, root);
-  assert.equal(output.length, 11);
+  assert.equal(output.length, 15);
   assert.ok(output.some((line) => line.includes('scheduled patrol opt-in guard')));
   assert.ok(output.some((line) => line.includes('source file line ratchet')));
   assert.ok(output.some((line) => line.includes('doc path references')));
   assert.ok(output.some((line) => line.includes('server-frame routing')));
+  assert.ok(output.some((line) => line.includes('adapter CI & test coverage')));
+  assert.ok(output.some((line) => line.includes('container publish workflow pre-push gates')));
+  assert.ok(output.some((line) => line.includes('canonical Hub auth header check')));
+  assert.ok(output.some((line) => line.includes('adapter release bundle parity')));
   assert.ok(output.some((line) => line.startsWith('[verify-repo-guardrails] OK: public root commit ')
     && line.includes(root.mode === 'verified' ? PUBLIC_ROOT_COMMIT : root.reason)));
   assert.ok(output.some((line) => line.startsWith('[verify-repo-guardrails] OK: adapter version floor verified against ')));

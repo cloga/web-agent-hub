@@ -31,6 +31,12 @@ Preserve the mobile-first PWA (360–430px phones and desktop) and equivalent be
 2. **Audit runner-specific seams on both sides**: Whenever a feature touches runner execution, session history/tree sync, model discovery, approvals, interactive questions, or attachments, explicitly check and update both `adapters/dsh-plugin/src/index.mjs` and `adapters/copilot-worker/src/runner.mjs` / `index.mjs` (and run both `npm run test:dsh` and `npm run test:copilot`).
 3. **Document intentional gaps explicitly**: If an upstream runtime genuinely lacks a seam on one side (e.g., an event not exposed by one SDK), record the exact limitation and fallback rather than silently omitting that adapter.
 
+## New adapters, hardware gateways & cross-service DoD (Critic `BLOCK` criteria)
+
+- Every adapter package under `adapters/*` must pass all `scripts/verify-repo-guardrails.mjs` auto-discovery checks (`test/` coverage, root `package.json`, `scripts/verify-fast.mjs`, `.github/workflows/ci.yml`, release bundle parity, and `.github/workflows/publish-*.yml` pre-push test or `/health` smoke gate).
+- Cross-service Adapter <-> Hub API additions must include at least one real in-process contract test (no mocked `hubClient` auth) using the canonical `X-Hub-Host-Token` header (never `X-Host-Token`).
+- Hardware/container gateways must expose secret-free `/health` diagnostics, a per-device isolated test/loopback mode (never mutating global production mode), and a post-deploy `adapters/<gateway>/scripts/smoke-cloud.mjs` verification script.
+
 ## Host changes — version and build gates
 
 Cloud `web/**` and `api/**` changes auto-deploy via `.github/workflows/deploy-swa.yml` when merged to `main`, but local host adapters (`adapters/dsh-plugin/**` and `adapters/copilot-worker/**`) run on user machines and require explicit rollout hygiene:

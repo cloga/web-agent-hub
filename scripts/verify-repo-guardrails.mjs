@@ -9,9 +9,28 @@ import vm from 'node:vm';
 import { loadHumanApprovalPolicy } from './agent-risk-tier.mjs';
 import { verifyServerFrameDelivery } from './lib/server-frame-delivery.mjs';
 import { verifyDocPathReferences } from './lib/doc-path-guardrails.mjs';
+import {
+  discoverAdapterPackages,
+  verifyAdapterReleaseIncludes,
+  verifyAdapterTestCoverage,
+  verifyForbiddenHostTokenHeader,
+  verifyPublishWorkflowGates,
+} from './lib/adapter-guardrails.mjs';
 import { readWebAssetReferences, stampWebAssetHashes } from './configure-swa-deployment.mjs';
 
-export { verifyDocPathReferences };
+export {
+  discoverAdapterPackages,
+  verifyAdapterReleaseIncludes,
+  verifyAdapterTestCoverage,
+  verifyDocPathReferences,
+  verifyForbiddenHostTokenHeader,
+  verifyPublishWorkflowGates,
+};
+
+// Transitional Phase 1 allowlist: sibling Phase 1 PR wires test:stackchan, test:camera,
+// and publish-stackchan-gateway.yml pre-push gate. Remove once Phase 1 lands on main.
+const PHASE1_PENDING_ADAPTERS = Object.freeze(['camera-device', 'stackchan-gateway']);
+const PHASE1_PENDING_PUBLISH_WORKFLOWS = Object.freeze(['publish-stackchan-gateway.yml']);
 
 const scriptPath = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(scriptPath), '..');
@@ -621,6 +640,14 @@ export async function verifyRepoGuardrails({ repoRoot = ROOT, baseRef, expectedR
   log(`[verify-repo-guardrails] OK: doc path references (${docs.checkedPaths} paths across ${docs.checkedDocs} docs).`);
   const frames = verifyServerFrameDelivery(repoRoot);
   log(`[verify-repo-guardrails] OK: server-frame routing (${frames.files} API files; ${frames.types.join(', ')}).`);
+  const adapterCoverage = verifyAdapterTestCoverage(repoRoot, { pendingAdapters: PHASE1_PENDING_ADAPTERS });
+  log(`[verify-repo-guardrails] OK: adapter CI & test coverage (${adapterCoverage.adapters.length} adapters discovered${adapterCoverage.pending.length ? `; ${adapterCoverage.pending.length} pending Phase 1 wiring` : ''}).`);
+  const publishGates = verifyPublishWorkflowGates(repoRoot, { pendingWorkflows: PHASE1_PENDING_PUBLISH_WORKFLOWS });
+  log(`[verify-repo-guardrails] OK: container publish workflow pre-push gates (${publishGates.gated.length}/${publishGates.checked.length} push workflows checked${publishGates.pending.length ? `; ${publishGates.pending.length} pending Phase 1 gate` : ''}).`);
+  const hostTokenHeader = verifyForbiddenHostTokenHeader(repoRoot);
+  log(`[verify-repo-guardrails] OK: canonical Hub auth header check (${hostTokenHeader.checkedFiles} adapter source files clean of X-Host-Token).`);
+  const adapterReleaseIncludes = verifyAdapterReleaseIncludes(repoRoot);
+  log(`[verify-repo-guardrails] OK: adapter release bundle parity (${adapterReleaseIncludes.checkedAdapters.length} explicit release builder(s) verified).`);
   const runtimeFiles = verifyReleaseIncludes(repoRoot);
   log(`[verify-repo-guardrails] OK: ${runtimeFiles.length} runtime .mjs files registered in INCLUDE_FILES.`);
   const versions = verifyAdapterVersions(repoRoot);
