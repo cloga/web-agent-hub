@@ -1,13 +1,123 @@
-.device-modal-card {
-  width: min(460px, calc(100vw - 16px));
-  max-width: calc(100vw - 16px);
-  max-height: min(82vh, 620px);
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
+.device-workspace-view {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  background: var(--bg);
+  padding: 12px 14px 24px;
   box-sizing: border-box;
 }
+.device-workspace-view.hidden { display: none; }
+.device-workspace-shell {
+  max-width: 1120px;
+  width: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.dw-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(300px, 400px);
+  gap: 12px;
+  align-items: start;
+  min-width: 0;
+}
+.dw-pane {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+.dw-pane-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.dw-pane-title { font-size: 13.5px; font-weight: 600; color: var(--text); min-width: 0; overflow-wrap: anywhere; }
+.dw-pane-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex-shrink: 0; }
+.dw-chat-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  min-height: 220px;
+  max-height: min(56vh, 520px);
+  overflow-y: auto;
+  min-width: 0;
+}
+.dw-empty-state {
+  padding: 20px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+.dw-msg-row { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.dw-msg-row.is-user { align-items: flex-end; }
+.dw-msg-row.is-assistant { align-items: flex-start; }
+.dw-msg-meta { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-muted); }
+.dw-msg-bubble {
+  max-width: 92%;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+}
+.dw-msg-row.is-user .dw-msg-bubble { background: var(--surface); border-color: var(--accent); }
+.dw-msg-thumbs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.dw-msg-thumb { width: 96px; height: 72px; object-fit: cover; border-radius: var(--radius-sm); border: 1px solid var(--border); }
+.dw-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-muted);
+  min-width: 0;
+}
+.dw-composer-input {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.45;
+  resize: vertical;
+  box-sizing: border-box;
+}
+.dw-composer-toolbar { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.dw-config-pane { padding: 0; overflow: visible; }
+.dw-gallery-body { padding: 12px; min-width: 0; }
+.dw-photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+.dw-photo-card {
+  display: flex; flex-direction: column; gap: 4px; padding: 6px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface-muted); text-decoration: none; color: var(--text);
+}
+.dw-photo-img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: var(--radius-sm); }
+.dw-photo-caption { font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .device-feedback.hidden { display: none; }
 
 .sidebar-device-list {
@@ -290,6 +400,12 @@
   background: var(--accent); border-color: var(--accent); color: var(--surface);
 }
 
+@media (max-width: 960px) {
+  .dw-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
 @media (max-width: 768px) {
-  .device-setup-input { font-size: 16px; }
+  .device-workspace-view { padding: 8px 10px 20px; }
+  .device-setup-input,
+  .dw-composer-input { font-size: 16px; }
 }

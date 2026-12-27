@@ -2307,11 +2307,23 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await deviceRow.waitFor({ state: 'visible' });
         assert.equal(await deviceRow.evaluate((el) => el.classList.contains('is-online')), true);
 
+        await page.route('**/api/sessions/old-session/messages*', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            messages: [
+              { role: 'user', content: '你好小机器人', createdAt: '2026-12-27T12:00:00.000Z' },
+              { role: 'assistant', content: '你好！我已经连上你的 Agent 了。', createdAt: '2026-12-27T12:00:02.000Z' },
+            ],
+          }),
+        }));
         await deviceRow.click();
-        const modal = page.locator('#device-control-modal');
+        const modal = page.locator('#device-workspace-view');
         const popover = page.locator('#device-control-popover');
         await modal.waitFor({ state: 'visible' });
         await popover.waitFor({ state: 'visible' });
+        assert.equal(await page.locator('#messages-stage').evaluate((el) => el.classList.contains('hidden')), true);
+        await popover.getByText('你好！我已经连上你的 Agent 了。', { exact: true }).waitFor();
         await popover.getByText('Dell 7400 StackChan', { exact: true }).waitFor();
         await popover.getByText('在线', { exact: true }).waitFor();
         await popover.getByText('已连 1 台 StackChan', { exact: true }).waitFor();
@@ -2432,7 +2444,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await devicesSec.locator('.sidebar-device-type-group[data-device-type="camera"]').waitFor({ state: 'visible' });
 
         await devicesSec.locator('.sidebar-section-header .room-create-btn').click();
-        const modal = page.locator('#device-control-modal');
+        const modal = page.locator('#device-workspace-view');
         const popover = page.locator('#device-control-popover');
         await modal.waitFor({ state: 'visible' });
         await popover.waitFor({ state: 'visible' });
