@@ -11,6 +11,7 @@ import { fingerprintRunawayArgs, fingerprintRunawayOutcome, hasRunawayOutcome } 
 import { guardDshToolResult, resolveToolGuardConfig } from '../../shared/toolGuards.mjs';
 import { classifyToolFailure } from '../../shared/tool-telemetry.mjs';
 import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
+import { createDshControlPlaneInfo } from './controlPlane.mjs';
 import { resolveWorkspaceMainDirectory } from './workspaceEnv.mjs';
 import { resolveDshAgentTeamDirective, stripTeamSlashPrefix } from './agentTeam.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
@@ -1425,6 +1426,7 @@ export function startRuntime(ctx, opts = {}) {
       }
     },
     getUpdateStatus: typeof opts.getUpdateStatus === 'function' ? opts.getUpdateStatus : null,
+    getControlPlaneInfo: typeof opts.getControlPlaneInfo === 'function' ? opts.getControlPlaneInfo : createDshControlPlaneInfo(ctx, { opts, config, env }),
     onUpdateRequested: typeof opts.onUpdateRequested === 'function' ? opts.onUpdateRequested : null,
     onActiveSessions: typeof opts.onActiveSessions === 'function' ? opts.onActiveSessions : null,
     externalDrainingSessions: opts.externalDrainingSessions || config.externalDrainingSessions || null,
