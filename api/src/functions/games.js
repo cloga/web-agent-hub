@@ -16,6 +16,7 @@ const {
   sanitizeId,
 } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
+const { resolveGameCallerMember } = require('../lib/gameCallerAuth');
 const { sendToGroup } = require('../lib/webPubSub');
 const { mergeAgentWithHeartbeat } = require('./hosts');
 const {
@@ -249,10 +250,10 @@ async function pruneFinishedGamesForMember(store, member, gameType, maxKeep = MA
 }
 
 async function handleListGames(request) {
-  const member = authenticateMemberRequest(request);
-  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
-
   const store = getStore();
+  const caller = await resolveGameCallerMember(request, store);
+  const member = caller?.member;
+  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
   const url = new URL(request.url || 'http://localhost/', 'http://localhost');
   const gameType = String(url.searchParams.get('gameType') || '').trim().toLowerCase();
   const [games, agents] = await Promise.all([
@@ -298,18 +299,12 @@ async function handleListGames(request) {
 }
 
 async function handleCreateGame(request) {
-  const member = authenticateMemberRequest(request);
-  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
-
   let body = {};
-  try {
-    body = await request.json();
-  } catch {
-    body = {};
-  }
+  try { body = await request.json(); } catch { body = {}; }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { status: 400, jsonBody: { error: 'JSON body must be an object.' } };
-
   const store = getStore();
+  const member = (await resolveGameCallerMember(request, store, { sessionIdHint: body.sessionId || '' }))?.member;
+  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
   const gameType = String(body.gameType || GAME_TYPES.UNDERCOVER).trim().toLowerCase();
   if (!getGameEngine(gameType)) {
     return { status: 400, jsonBody: { error: 'Unsupported gameType.' } };
@@ -484,13 +479,11 @@ async function handleCreateGame(request) {
 }
 
 async function handleGetGame(request) {
-  const member = authenticateMemberRequest(request);
-  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
-
   const gameId = sanitizeId(request.params && request.params.gameId);
   if (!gameId) return { status: 400, jsonBody: { error: 'Missing gameId' } };
-
   const store = getStore();
+  const member = (await resolveGameCallerMember(request, store, { gameId, allowDeviceGameGrant: true }))?.member;
+  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
   const game = await store.getGame(gameId);
   if (!game) return { status: 404, jsonBody: { error: 'Game not found' } };
   if (!canMemberAccessGame(member, game)) return { status: 403, jsonBody: { error: 'Forbidden' } };
@@ -510,21 +503,14 @@ async function handleGetGame(request) {
 }
 
 async function handleGameAction(request) {
-  const member = authenticateMemberRequest(request);
-  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
-
   const gameId = sanitizeId(request.params && request.params.gameId);
   if (!gameId) return { status: 400, jsonBody: { error: 'Missing gameId' } };
-
   let body = {};
-  try {
-    body = await request.json();
-  } catch {
-    return { status: 400, jsonBody: { error: 'Invalid JSON body.' } };
-  }
+  try { body = await request.json(); } catch { return { status: 400, jsonBody: { error: 'Invalid JSON body.' } }; }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { status: 400, jsonBody: { error: 'JSON body must be an object.' } };
-
   const store = getStore();
+  const member = (await resolveGameCallerMember(request, store, { gameId, sessionIdHint: body.sessionId || '', allowDeviceGameGrant: true }))?.member;
+  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
   const game = await store.getGame(gameId);
   if (!game) return { status: 404, jsonBody: { error: 'Game not found' } };
   if (!canMemberAccessGame(member, game)) return { status: 403, jsonBody: { error: 'Forbidden' } };
@@ -1082,21 +1068,14 @@ async function dispatchSingleSeatTurn({
 }
 
 async function handleStepGame(request, { sendToGroupImpl = sendToGroup } = {}) {
-  const member = authenticateMemberRequest(request);
-  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
-
   const gameId = sanitizeId(request.params && request.params.gameId);
   if (!gameId) return { status: 400, jsonBody: { error: 'Missing gameId' } };
-
   let body = {};
-  try {
-    body = await request.json();
-  } catch {
-    body = {};
-  }
+  try { body = await request.json(); } catch { body = {}; }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { status: 400, jsonBody: { error: 'JSON body must be an object.' } };
-
   const store = getStore();
+  const member = (await resolveGameCallerMember(request, store, { gameId, sessionIdHint: body.sessionId || '', allowDeviceGameGrant: true }))?.member;
+  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
   let game = await store.getGame(gameId);
   if (!game) return { status: 404, jsonBody: { error: 'Game not found' } };
   if (!canMemberAccessGame(member, game)) return { status: 403, jsonBody: { error: 'Forbidden' } };
@@ -1449,11 +1428,11 @@ async function handleAgentReply(request) {
 }
 
 async function handleGameTts(request, { fetchImpl = global.fetch, env = process.env } = {}) {
-  const member = authenticateMemberRequest(request);
-  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
-
   const gameId = sanitizeId(request.params && request.params.gameId);
   if (!gameId) return { status: 400, jsonBody: { error: 'Missing gameId' } };
+  const store = getStore();
+  const member = (await resolveGameCallerMember(request, store, { gameId, allowDeviceGameGrant: true, env }))?.member;
+  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
 
   const speechKey = String(env.HUB_AZURE_SPEECH_KEY || '').trim();
   const speechRegion = String(env.HUB_AZURE_SPEECH_REGION || 'eastus').trim().toLowerCase();
@@ -1474,7 +1453,6 @@ async function handleGameTts(request, { fetchImpl = global.fetch, env = process.
   const text = String(body.text || '').trim().slice(0, 300);
   if (!text) return { status: 400, jsonBody: { error: 'Missing text' } };
 
-  const store = getStore();
   const game = await store.getGame(gameId);
   if (!game) return { status: 404, jsonBody: { error: 'Game not found' } };
   if (!canMemberAccessGame(member, game)) return { status: 403, jsonBody: { error: 'Forbidden' } };

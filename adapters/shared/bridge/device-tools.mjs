@@ -4,6 +4,9 @@ export const DEVICE_SENSORY_TOOL_NAMES = Object.freeze([
   'device_move_head',
   'device_set_led',
   'device_set_volume',
+  'werewolf_start_game',
+  'werewolf_get_status',
+  'werewolf_stop_game',
 ]);
 
 async function fetchAccessibleDevices(bridge, sessionId) {
@@ -60,6 +63,35 @@ async function dispatchDeviceCommand(bridge, { sessionId, deviceId = '', action,
     commandId: res.data.command?.commandId || '',
     action,
     payload: res.data.command?.payload || payload,
+  };
+}
+
+function summarizeWerewolfGame(game) {
+  if (!game || typeof game !== 'object') return null;
+  const seats = Array.isArray(game.seats) ? game.seats : [];
+  const aliveSeats = seats
+    .filter((s) => s && s.alive !== false)
+    .map((s) => ({ seatNumber: s.seatNumber, name: s.name || `${s.seatNumber}号`, isHuman: s.kind === 'human' }));
+  const humanSeat = seats.find((s) => s?.kind === 'human') || null;
+  const pub = Array.isArray(game?.channels?.public) ? game.channels.public : [];
+  const recentPublicNarration = pub.slice(-6).map((e) => ({
+    kind: e.kind || 'public',
+    author: e.author || (e.kind === 'moderator' ? '裁判' : ''),
+    text: String(e.text || '').slice(0, 240),
+  }));
+  return {
+    gameId: game.gameId || '',
+    gameNumber: game.gameNumber ?? null,
+    phase: game.phase || '',
+    round: game.round ?? 0,
+    playMode: game.playMode || 'play',
+    winner: game.winner || '',
+    isHumanTurn: Boolean(game.isHumanTurn),
+    allowedAction: game.allowedActions?.action || '',
+    ...(humanSeat ? { humanSeatNumber: humanSeat.seatNumber, humanRole: humanSeat.role || '' } : {}),
+    aliveCount: aliveSeats.length,
+    aliveSeats,
+    recentPublicNarration,
   };
 }
 
@@ -170,6 +202,118 @@ export function buildDeviceSensoryTools(bridge, { sessionId, onTool = null } = {
       async execute({ volume, deviceId = '' } = {}) {
         notify(`调节 StackChan 音量为 ${volume}%…`);
         return dispatchDeviceCommand(bridge, { sessionId: sid, deviceId, action: 'set_volume', payload: { volume } });
+      },
+    },
+    {
+      name: 'werewolf_start_game',
+      description: 'Create a new 9-player Werewolf game on Web Agent Hub and automatically bind StackChan to narrate game progress and accept voice turns. Use when the user asks to start or play Werewolf.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          playMode: { type: 'string', enum: ['play', 'spectate'], description: 'play (default: human joins and speaks/votes by voice) or spectate (all-AI match).' },
+          humanSeatNumber: { type: 'integer', minimum: 1, maximum: 9, description: 'Optional seat number 1-9 for the human player when playMode is play.' },
+          autoStep: { type: 'boolean', description: 'Automatically advance AI turns while StackChan narrates (default true).' },
+          deviceId: { type: 'string', description: 'Optional target StackChan deviceId.' },
+        },
+      },
+      async execute({ playMode = 'play', humanSeatNumber, autoStep = true, deviceId = '' } = {}) {
+        notify('正在开启狼人杀对局并绑定 StackChan 语音播报…');
+        const mode = playMode === 'spectate' ? 'spectate' : 'play';
+        const createBody = {
+          sessionId: sid,
+          gameType: 'werewolf',
+          playMode: mode,
+          ...(mode === 'play' && Number.isInteger(humanSeatNumber) && humanSeatNumber >= 1 && humanSeatNumber <= 9
+            ? { humanSeatId: `seat_${humanSeatNumber}` }
+            : {}),
+        };
+        const created = await bridge._hubApiRequest('POST', '/api/games', createBody, { timeoutMs: 15_000 });
+        const game = created?.data?.game;
+        if (!created?.ok || !game?.gameId) {
+          return {
+            ok: false,
+            httpStatus: created?.httpStatus || 500,
+            error: created?.error || created?.data?.error || 'Failed to create Werewolf game.',
+          };
+        }
+        const bound = await dispatchDeviceCommand(bridge, {
+          sessionId: sid,
+          deviceId,
+          action: 'bind_werewolf',
+          payload: {
+            gameId: game.gameId,
+            autoStep: autoStep !== false,
+            seedExisting: false,
+            preferHubTts: true,
+          },
+        });
+        return {
+          ok: true,
+          game: summarizeWerewolfGame(game),
+          deviceBound: Boolean(bound.ok),
+          deviceId: bound.deviceId || '',
+          deviceOnline: Boolean(bound.deviceOnline),
+          ...(bound.ok ? {} : { bindWarning: bound.error || 'Failed to bind StackChan.' }),
+        };
+      },
+    },
+    {
+      name: 'werewolf_get_status',
+      description: 'Read public progress of a Werewolf game (phase, round, alive seats, whether it is the human turn, and recent public moderator/player narration without spoiling hidden roles).',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          gameId: { type: 'string', description: 'Optional gameId. Omit to read the Werewolf game currently bound to StackChan.' },
+          deviceId: { type: 'string', description: 'Optional target StackChan deviceId used when gameId is omitted.' },
+        },
+      },
+      async execute({ gameId = '', deviceId = '' } = {}) {
+        notify('查询狼人杀对局进展…');
+        let targetGameId = String(gameId || '').trim();
+        if (!targetGameId) {
+          const listed = await fetchAccessibleDevices(bridge, sid);
+          if (listed.ok) {
+            const dev = (deviceId ? listed.devices.find((d) => d.deviceId === deviceId) : null)
+              || listed.devices.find((d) => d?.werewolf?.active && d?.werewolf?.gameId)
+              || null;
+            targetGameId = String(dev?.werewolf?.gameId || '').trim();
+          }
+        }
+        if (!targetGameId) {
+          const listRes = await bridge._hubApiRequest('GET', `/api/games?gameType=werewolf&sessionId=${encodeURIComponent(sid)}`, null, { timeoutMs: 10_000 });
+          const active = Array.isArray(listRes?.data?.games)
+            ? listRes.data.games.find((g) => g && g.phase !== 'finished')
+            : null;
+          targetGameId = String(active?.gameId || '').trim();
+        }
+        if (!targetGameId) return { ok: false, error: 'No active Werewolf game found.' };
+        const res = await bridge._hubApiRequest(
+          'GET',
+          `/api/games/${encodeURIComponent(targetGameId)}?sessionId=${encodeURIComponent(sid)}`,
+          null,
+          { timeoutMs: 10_000 },
+        );
+        if (!res?.ok || !res.data?.game) {
+          return { ok: false, httpStatus: res?.httpStatus || 500, error: res?.error || res?.data?.error || 'Failed to read Werewolf game.' };
+        }
+        return { ok: true, game: summarizeWerewolfGame(res.data.game) };
+      },
+    },
+    {
+      name: 'werewolf_stop_game',
+      description: 'Stop StackChan Werewolf mode and unbind it from the active Werewolf game narration.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          deviceId: { type: 'string', description: 'Optional target StackChan deviceId.' },
+        },
+      },
+      async execute({ deviceId = '' } = {}) {
+        notify('退出 StackChan 狼人杀模式…');
+        return dispatchDeviceCommand(bridge, { sessionId: sid, deviceId, action: 'unbind_werewolf', payload: {} });
       },
     },
   ];
