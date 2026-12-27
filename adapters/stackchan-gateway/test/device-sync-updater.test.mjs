@@ -96,9 +96,73 @@ test('GET/POST /xiaozhi/ota/ returns valid config on loopback/LAN and 403 on pub
   assert.equal(res3.json.ok, false);
   assert.equal(JSON.stringify(res3.json).includes('local-device-pass'), false);
 
-  // 4. getStatus() exposes updateStatus
+  // 4. getStatus() exposes updateStatus & /healthz probe returns 200
   const status = gateway.getStatus();
   assert.deepEqual(status.updateStatus, { state: 'up_to_date', currentVersion: '0.1.0' });
+  const healthzCall = createMockReqRes({ method: 'GET', url: '/healthz' });
+  await gateway.handleHttpRequest(healthzCall.req, healthzCall.res);
+  assert.equal(healthzCall.result().statusCode, 200);
+  assert.equal(healthzCall.result().json.ok, true);
+});
+
+test('Cloud /xiaozhi/ota/ enforces otaToken and allowedDeviceMacs over public IP and derives wss:// from publicBaseUrl', async () => {
+  const gateway = createStackChanGateway({
+    deviceToken: 'cloud-device-pass',
+    otaToken: 'cloud-ota-pass',
+    allowedDeviceMacs: 'AA:BB:CC:DD:EE:FF',
+    publicBaseUrl: 'https://robot.example.test',
+    version: '0.1.0',
+  });
+
+  // Missing token -> 401
+  const noTok = createMockReqRes({
+    method: 'POST',
+    url: '/xiaozhi/ota/',
+    headers: { host: 'internal:18790', 'device-id': 'aa:bb:cc:dd:ee:ff' },
+    remoteAddress: '203.0.113.42',
+  });
+  await gateway.handleHttpRequest(noTok.req, noTok.res);
+  assert.equal(noTok.result().statusCode, 401);
+
+  // Valid token but disallowed MAC -> 403
+  const badMac = createMockReqRes({
+    method: 'POST',
+    url: '/xiaozhi/ota/?token=cloud-ota-pass',
+    headers: { host: 'internal:18790', 'device-id': '11:22:33:44:55:66' },
+    remoteAddress: '203.0.113.42',
+  });
+  await gateway.handleHttpRequest(badMac.req, badMac.res);
+  assert.equal(badMac.result().statusCode, 403);
+
+  // Valid token + allowed MAC -> 200 with wss:// from publicBaseUrl
+  const okCall = createMockReqRes({
+    method: 'POST',
+    url: '/xiaozhi/ota/',
+    headers: {
+      host: 'internal:18790',
+      'x-ota-token': 'cloud-ota-pass',
+      'device-id': 'aa:bb:cc:dd:ee:ff',
+    },
+    remoteAddress: '203.0.113.42',
+  });
+  await gateway.handleHttpRequest(okCall.req, okCall.res);
+  const res = okCall.result();
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.json.websocket.url, 'wss://robot.example.test/ws');
+  assert.equal(res.json.websocket.token, 'cloud-device-pass');
+
+  // wss:// publicBaseUrl stays wss://; unsafe schemes fall back to request host
+  const wssGw = createStackChanGateway({ deviceToken: 't', otaToken: 'o', publicBaseUrl: 'wss://robot.example.test' });
+  const wssCall = createMockReqRes({ method: 'POST', url: '/xiaozhi/ota/', headers: { host: 'fallback.test', 'x-ota-token': 'o' }, remoteAddress: '203.0.113.42' });
+  await wssGw.handleHttpRequest(wssCall.req, wssCall.res);
+  assert.equal(wssCall.result().json.websocket.url, 'wss://robot.example.test/ws');
+
+  for (const unsafe of ['javascript:alert(1)', 'file:///etc/passwd']) {
+    const unsafeGw = createStackChanGateway({ deviceToken: 't', otaToken: 'o', publicBaseUrl: unsafe });
+    const unsafeCall = createMockReqRes({ method: 'POST', url: '/xiaozhi/ota/', headers: { host: 'fallback.test', 'x-forwarded-proto': 'https', 'x-ota-token': 'o' }, remoteAddress: '203.0.113.42' });
+    await unsafeGw.handleHttpRequest(unsafeCall.req, unsafeCall.res);
+    assert.equal(unsafeCall.result().json.websocket.url, 'wss://fallback.test/ws');
+  }
 });
 
 test('createHubDeviceSync posts heartbeat payload and executes remote commands sequentially', async () => {

@@ -89,6 +89,9 @@ export function createStackChanGateway(options = {}) {
     port = 18790,
     deviceToken = '',
     controlToken = '',
+    otaToken = '',
+    allowedDeviceMacs = [],
+    publicBaseUrl = '',
     defaultSessionId = '',
     sessionAliases = {},
     sessionStateFile = '',
@@ -116,6 +119,13 @@ export function createStackChanGateway(options = {}) {
 
   const cleanDeviceToken = String(deviceToken || '').trim();
   const cleanControlToken = String(controlToken || '').trim();
+  const cleanOtaToken = String(otaToken || '').trim();
+  const cleanPublicBaseUrl = String(publicBaseUrl || '').trim().replace(/\/+$/, '');
+  const allowedMacSet = new Set(
+    (Array.isArray(allowedDeviceMacs) ? allowedDeviceMacs : String(allowedDeviceMacs || '').split(','))
+      .map((m) => String(m || '').trim().toLowerCase().replace(/[^0-9a-f]/g, ''))
+      .filter((m) => m.length === 12),
+  );
   const stage = stageHub || createStageHub({ mediaDir: stageMediaDir });
   const devices = new Map();
 
@@ -574,17 +584,42 @@ export function createStackChanGateway(options = {}) {
     }
     const { pathname } = reqUrl;
     const method = String(req.method || 'GET').toUpperCase();
-    if (method === 'GET' && pathname === '/health') return sendJson(res, 200, getStatus());
+    if (method === 'GET' && (pathname === '/health' || pathname === '/healthz')) return sendJson(res, 200, getStatus());
 
     if ((method === 'GET' || method === 'POST') && (pathname === '/xiaozhi/ota' || pathname === '/xiaozhi/ota/')) {
-      if (!isPrivateOrLoopbackAddress(req.socket?.remoteAddress)) {
+      if (cleanOtaToken) {
+        const candidate = extractBearerToken(req.headers.authorization)
+          || String(req.headers['x-ota-token'] || '').trim()
+          || String(reqUrl.searchParams.get('token') || '').trim();
+        if (!safeTokenEqual(candidate, cleanOtaToken)) {
+          return sendJson(res, 401, { ok: false, error: 'Unauthorized OTA request' });
+        }
+      } else if (!isPrivateOrLoopbackAddress(req.socket?.remoteAddress)) {
         return sendJson(res, 403, { ok: false, error: 'OTA endpoint is restricted to loopback or private LAN clients' });
       }
-      const https = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
-      const reqHost = String(req.headers.host || '').trim();
-      const parsedLan = !reqHost && lanUrl ? new URL(lanUrl) : null;
-      const wsProto = https || parsedLan?.protocol === 'https:' ? 'wss' : 'ws';
-      const wsUrl = `${wsProto}://${reqHost || parsedLan?.host || `${host}:${port}`}/ws`;
+      if (allowedMacSet.size > 0) {
+        const deviceMac = String(req.headers['device-id'] || '').trim().toLowerCase().replace(/[^0-9a-f]/g, '');
+        if (!allowedMacSet.has(deviceMac)) {
+          return sendJson(res, 403, { ok: false, error: 'Device MAC is not in STACKCHAN_ALLOWED_MACS allowlist' });
+        }
+      }
+      let wsUrl = '';
+      if (cleanPublicBaseUrl) {
+        try {
+          const parsedPublic = new URL(cleanPublicBaseUrl);
+          if (parsedPublic.host && ['https:', 'http:', 'wss:', 'ws:'].includes(parsedPublic.protocol)) {
+            const wsProto = (parsedPublic.protocol === 'https:' || parsedPublic.protocol === 'wss:') ? 'wss' : 'ws';
+            wsUrl = `${wsProto}://${parsedPublic.host}${parsedPublic.pathname.replace(/\/+$/, '')}/ws`;
+          }
+        } catch { /* fall back to request host */ }
+      }
+      if (!wsUrl) {
+        const https = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
+        const reqHost = String(req.headers.host || '').trim();
+        const parsedLan = !reqHost && lanUrl ? new URL(lanUrl) : null;
+        const wsProto = https || parsedLan?.protocol === 'https:' ? 'wss' : 'ws';
+        wsUrl = `${wsProto}://${reqHost || parsedLan?.host || `${host}:${port}`}/ws`;
+      }
       return sendJson(res, 200, {
         websocket: { url: wsUrl, token: cleanDeviceToken },
         server_time: { timestamp: Date.now(), timezone_offset: -new Date().getTimezoneOffset() },
