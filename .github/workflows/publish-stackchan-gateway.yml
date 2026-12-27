@@ -30,12 +30,27 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Compute image tags
+        id: meta
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          GIT_REF: ${{ github.ref }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          OWNER="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/${OWNER}/stackchan-gateway:sha-${GIT_SHA}"
+            if [ "$GIT_REF" = "refs/heads/main" ]; then
+              echo "ghcr.io/${OWNER}/stackchan-gateway:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build and push StackChan Gateway image
         uses: docker/build-push-action@v6
         with:
           context: adapters/stackchan-gateway
           file: adapters/stackchan-gateway/Dockerfile
           push: true
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/stackchan-gateway:latest
-            ghcr.io/${{ github.repository_owner }}/stackchan-gateway:sha-${{ github.sha }}
+          tags: ${{ steps.meta.outputs.tags }}
