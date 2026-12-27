@@ -503,3 +503,85 @@ test('bind_compute persists computeBinding, reports in heartbeat, auto-creates s
   assert.equal(hbPayloads[1].computeBinding.model, 'gpt-5.3-codex');
   assert.equal(hbPayloads[1].computeBinding.contextTier, 'default');
 });
+
+test('audioCodec: Ogg Opus pack/extract round-trip, uplink/downlink transcoding, and /xiaozhi/ota/ wireless firmware OTA', async () => {
+  const {
+    packOpusPacketsToOgg,
+    extractOpusPacketsFromOgg,
+    isEncodedAudioContainer,
+    prepareUplinkPcm16,
+    sendDownlinkAudio,
+    buildOtaFirmwarePayload,
+  } = await import('../src/audioCodec.mjs');
+
+  // 1. Ogg Opus container pack & extract round-trip (including >255B multi-segment packet)
+  const rawPackets = [
+    Buffer.from([0xf8, 0x11, 0x22, 0x33, 0x44]),
+    Buffer.alloc(300, 0xab),
+    Buffer.from([0xf8, 0x55, 0x66]),
+  ];
+  const ogg = packOpusPacketsToOgg(rawPackets, { sampleRate: 16000, channels: 1, frameDurationMs: 60 });
+  assert.equal(ogg.subarray(0, 4).toString('ascii'), 'OggS');
+  assert.equal(isEncodedAudioContainer(ogg), true);
+  assert.equal(isEncodedAudioContainer(Buffer.from('ID3\x03\x00')), true);
+  assert.equal(isEncodedAudioContainer(Buffer.from('RIFF\x24\x00\x00\x00WAVE')), true);
+  assert.equal(isEncodedAudioContainer(Buffer.from([0x01, 0x02, 0x03, 0x04])), false);
+  const extracted = extractOpusPacketsFromOgg(ogg);
+  assert.equal(extracted.length, 3);
+  assert.deepEqual(extracted[0], rawPackets[0]);
+  assert.deepEqual(extracted[1], rawPackets[1]);
+  assert.deepEqual(extracted[2], rawPackets[2]);
+
+  // 2. Uplink prepareUplinkPcm16 decodes Opus when audioFormat === 'opus' and passes through PCM otherwise
+  const decodedPcm = Buffer.from([0x00, 0x01, 0x02, 0x03]);
+  const uplinkCalls = [];
+  const codec = {
+    decodeOpusToPcm16: async (pkts, opts) => { uplinkCalls.push({ pkts, opts }); return decodedPcm; },
+    encodeAudioToOpus: async () => [Buffer.from([0xf8, 0xaa]), Buffer.from([0xf8, 0xbb])],
+  };
+  const pcmOut = await prepareUplinkPcm16(rawPackets, { audioFormat: 'opus', audioSampleRate: 16000, audioFrameDurationMs: 60 }, { codec });
+  assert.deepEqual(pcmOut, decodedPcm);
+  assert.equal(uplinkCalls.length, 1);
+  assert.equal(uplinkCalls[0].pkts.length, 3);
+  const rawPass = await prepareUplinkPcm16([Buffer.from('ab'), Buffer.from('cd')], { audioFormat: 'pcm' }, { codec });
+  assert.equal(rawPass.toString('utf8'), 'abcd');
+
+  // 3. Downlink sendDownlinkAudio encodes MP3 -> Opus frames and respects raw xiaozhi vs StackChan framing
+  const sentRaw = [];
+  const xiaozhiDevice = { audioFormat: 'opus', usesStackChanFrames: false, conn: { readyState: 'open', sendBinary: (b) => sentRaw.push(b) } };
+  const sentCount = await sendDownlinkAudio(xiaozhiDevice, Buffer.from('ID3\x03fake-mp3-data'), { codec });
+  assert.equal(sentCount, 2);
+  assert.deepEqual(sentRaw, [Buffer.from([0xf8, 0xaa]), Buffer.from([0xf8, 0xbb])]);
+
+  // 4. Wireless firmware OTA payload in /xiaozhi/ota/
+  assert.deepEqual(
+    buildOtaFirmwarePayload({ version: '0.1.0', firmwareVersion: '2.3.0', firmwareUrl: 'https://user:pass@releases.example.test/stackchan-v2.3.0.bin', firmwareForce: true }),
+    { version: '2.3.0', url: 'https://releases.example.test/stackchan-v2.3.0.bin', force: 1 },
+  );
+  assert.deepEqual(
+    buildOtaFirmwarePayload({ version: '0.1.0', firmwareVersion: '2.3.0', firmwareUrl: 'javascript:alert(1)', firmwareForce: true }),
+    { version: '2.3.0', url: '' },
+  );
+
+  const otaGw = createStackChanGateway({
+    deviceToken: 'dev-tok',
+    otaToken: 'ota-tok',
+    publicBaseUrl: 'https://robot.example.test',
+    firmwareVersion: '2.4.0',
+    firmwareUrl: 'https://releases.example.test/stackchan-v2.4.0.bin',
+    firmwareForce: true,
+  });
+  const otaReq = createMockReqRes({
+    method: 'POST',
+    url: '/xiaozhi/ota/?token=ota-tok',
+    headers: { host: 'internal:18790' },
+    remoteAddress: '203.0.113.99',
+  });
+  await otaGw.handleHttpRequest(otaReq.req, otaReq.res);
+  assert.equal(otaReq.result().statusCode, 200);
+  assert.deepEqual(otaReq.result().json.firmware, {
+    version: '2.4.0',
+    url: 'https://releases.example.test/stackchan-v2.4.0.bin',
+    force: 1,
+  });
+});
