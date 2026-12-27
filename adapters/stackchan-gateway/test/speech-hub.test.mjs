@@ -1,0 +1,455 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, it, after } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { createSessionRouter } from '../src/sessionRouter.mjs';
+import { extractSpokenSentences } from '../src/spokenFilter.mjs';
+import {
+  wrapPcm16AsWav,
+  escapeSsml,
+  buildAzureSsml,
+  createAzureSpeechProvider,
+  createSpeechProvider,
+} from '../src/speech.mjs';
+import { createHubClient } from '../src/hubClient.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const tmpRoot = path.join(__dirname, `.tmp-speech-hub-${process.pid}`);
+
+after(() => {
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+function makeJsonResponse(status, body, headers = {}) {
+  const text = typeof body === 'string' ? body : JSON.stringify(body);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers({ 'content-type': 'application/json', ...headers }),
+    async text() {
+      return text;
+    },
+    async json() {
+      return typeof body === 'string' ? JSON.parse(body) : body;
+    },
+    async arrayBuffer() {
+      const buf = Buffer.from(text, 'utf8');
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
+  };
+}
+
+function makeBinaryResponse(status, buffer, contentType = 'audio/mpeg') {
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers({ 'content-type': contentType }),
+    async text() {
+      return buf.toString('utf8');
+    },
+    async arrayBuffer() {
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
+  };
+}
+
+describe('SessionRouter', () => {
+  it('handles unbound state and default session initialization', () => {
+    const unbound = createSessionRouter();
+    assert.equal(unbound.getActiveSession().sessionId, '');
+    const res = unbound.resolveSession();
+    assert.equal(res.ok, false);
+    assert.match(res.error, /No active session bound/);
+
+    const withDefault = createSessionRouter({ defaultSessionId: 's_default_1' });
+    assert.equal(withDefault.getActiveSession().sessionId, 's_default_1');
+    assert.equal(withDefault.getActiveSession().alias, 'default');
+    assert.deepEqual(withDefault.resolveSession(), {
+      ok: true,
+      sessionId: 's_default_1',
+      source: 'active',
+    });
+  });
+
+  it('supports dynamic bindSession, alias resolution, and non-mutating override resolution', () => {
+    const router = createSessionRouter({
+      defaultSessionId: 's_home',
+      aliases: { Chief: 's_chief_01' },
+    });
+
+    const bound = router.bindSession('s_work_42', { alias: 'work', reason: 'mcp' });
+    assert.equal(bound.ok, true);
+    assert.equal(bound.sessionId, 's_work_42');
+    assert.equal(bound.alias, 'work');
+    assert.equal(bound.previousSessionId, 's_home');
+    assert.equal(bound.reason, 'mcp');
+
+    // Per-call override resolves alias without mutating active session
+    const overrideAlias = router.resolveSession('CHIEF');
+    assert.deepEqual(overrideAlias, { ok: true, sessionId: 's_chief_01', source: 'override' });
+    assert.equal(router.getActiveSession().sessionId, 's_work_42');
+
+    // Per-call override with explicit sessionId
+    const overrideId = router.resolveSession('s_temp_99');
+    assert.deepEqual(overrideId, { ok: true, sessionId: 's_temp_99', source: 'override' });
+    assert.equal(router.getActiveSession().sessionId, 's_work_42');
+
+    // Bind by alias (case-insensitive)
+    const boundChief = router.bindSession('chief', { reason: 'voice' });
+    assert.equal(boundChief.ok, true);
+    assert.equal(boundChief.sessionId, 's_chief_01');
+    assert.equal(boundChief.alias, 'chief');
+    assert.equal(boundChief.previousSessionId, 's_work_42');
+  });
+
+  it('persists and reloads stateFile round-trip and ignores corrupt state files', () => {
+    const stateFile = path.join(tmpRoot, 'router-state.json');
+    const r1 = createSessionRouter({ defaultSessionId: 's_init', stateFile });
+    assert.equal(r1.setAlias('chief', 's_chief_88').ok, true);
+    assert.equal(r1.bindSession('s_active_77', { alias: 'lab' }).ok, true);
+
+    const r2 = createSessionRouter({ defaultSessionId: 's_init', stateFile });
+    const active = r2.getActiveSession();
+    assert.equal(active.sessionId, 's_active_77');
+    assert.equal(active.alias, 'lab');
+    assert.equal(active.aliases.chief, 's_chief_88');
+    assert.equal(active.aliases.lab, 's_active_77');
+
+    // Corrupt state file is ignored gracefully
+    const corruptFile = path.join(tmpRoot, 'corrupt-state.json');
+    fs.mkdirSync(tmpRoot, { recursive: true });
+    fs.writeFileSync(corruptFile, '{not-valid-json', 'utf8');
+    const r3 = createSessionRouter({ defaultSessionId: 's_fallback', stateFile: corruptFile });
+    assert.equal(r3.getActiveSession().sessionId, 's_fallback');
+  });
+
+  it('rejects invalid sessionIds cleanly without throwing', () => {
+    const router = createSessionRouter();
+    assert.equal(router.bindSession('').ok, false);
+    assert.equal(router.bindSession('bad session with spaces').ok, false);
+    assert.equal(router.bindSession('../etc/passwd').ok, false);
+    assert.equal(router.bindSession('a'.repeat(129)).ok, false);
+    assert.equal(router.setAlias('work', 'invalid/id').ok, false);
+    assert.equal(router.resolveSession('bad/id').ok, false);
+  });
+
+  it('parses Chinese and English voice switch commands accurately', () => {
+    const router = createSessionRouter({ aliases: { chief: 's_chief', dev: 's_dev' } });
+
+    assert.deepEqual(router.parseVoiceCommand('切换到会话 s_abc123。'), {
+      matched: true,
+      target: 's_abc123',
+    });
+    assert.deepEqual(router.parseVoiceCommand('切到会话 s_abc123'), {
+      matched: true,
+      target: 's_abc123',
+    });
+    assert.deepEqual(router.parseVoiceCommand('绑定会话 s_abc123'), {
+      matched: true,
+      target: 's_abc123',
+    });
+    assert.deepEqual(router.parseVoiceCommand('switch session to s_abc123!'), {
+      matched: true,
+      target: 's_abc123',
+    });
+    assert.deepEqual(router.parseVoiceCommand('切换到总管'), {
+      matched: true,
+      target: 'chief',
+    });
+    assert.deepEqual(router.parseVoiceCommand('切到 chief'), {
+      matched: true,
+      target: 'chief',
+    });
+    assert.deepEqual(router.parseVoiceCommand('switch to chief'), {
+      matched: true,
+      target: 'chief',
+    });
+    assert.deepEqual(router.parseVoiceCommand('切换到默认会话'), {
+      matched: true,
+      target: 'default',
+    });
+    assert.deepEqual(router.parseVoiceCommand('switch to default'), {
+      matched: true,
+      target: 'default',
+    });
+    assert.deepEqual(router.parseVoiceCommand('今天天气怎么样？'), {
+      matched: false,
+    });
+    assert.deepEqual(router.parseVoiceCommand('切换到深色模式'), {
+      matched: false,
+    });
+  });
+});
+
+describe('spokenFilter.extractSpokenSentences', () => {
+  it('strips fenced code blocks, URLs, file paths, and markdown syntax', () => {
+    const md = [
+      '## 构建完成',
+      '',
+      '已更新 `sessionRouter` 并推送到 [GitHub PR](https://github.com/cloga/web-agent-hub/pull/878)。',
+      '查看 https://example.com/logs/123 或路径 C:\\Users\\lochen\\web-agent-hub\\src\\index.mjs。',
+      '',
+      '```js',
+      'const secret = "do not read aloud";',
+      'console.log(secret);',
+      '```',
+      '',
+      '| Item | Status |',
+      '| --- | --- |',
+      '| Tests | **Passed** |',
+    ].join('\n');
+
+    const res = extractSpokenSentences(md);
+    assert.equal(res.hadCodeBlocks, true);
+    assert.doesNotMatch(res.text, /```/);
+    assert.doesNotMatch(res.text, /do not read aloud/);
+    assert.doesNotMatch(res.text, /https?:\/\//);
+    assert.doesNotMatch(res.text, /C:\\Users/);
+    assert.match(res.text, /构建完成/);
+    assert.match(res.text, /sessionRouter/);
+    assert.match(res.text, /GitHub PR/);
+    assert.match(res.text, /详细内容请在网页端查看。/);
+  });
+
+  it('splits Chinese and English sentences and enforces maxSentences and maxChars with hint', () => {
+    const md = 'First sentence. Second sentence! 第三句在这里。第四句也在这里？Fifth sentence.';
+    const byCount = extractSpokenSentences(md, { maxSentences: 2, maxChars: 400 });
+    assert.equal(byCount.truncated, true);
+    assert.equal(byCount.sentences.length, 3); // 2 sentences + detail hint
+    assert.equal(byCount.sentences[0], 'First sentence.');
+    assert.equal(byCount.sentences[1], 'Second sentence!');
+    assert.equal(byCount.sentences[2], '详细内容请在网页端查看。');
+
+    const byChars = extractSpokenSentences('这是一段非常长的回复内容用来测试字符截断逻辑是否正常工作。下一句不应该出现。', {
+      maxChars: 30,
+      maxSentences: 5,
+    });
+    assert.equal(byChars.truncated, true);
+    assert.ok(byChars.text.length <= 30);
+    assert.match(byChars.text, /详细内容请在网页端查看。/);
+  });
+
+  it('returns detail hint when reply consists solely of a code block', () => {
+    const res = extractSpokenSentences('```bash\nnpm test\n```');
+    assert.equal(res.hadCodeBlocks, true);
+    assert.equal(res.text, '详细内容请在网页端查看。');
+  });
+});
+
+describe('speech.mjs', () => {
+  it('wraps PCM16 buffer with a valid 44-byte RIFF/WAVE header', () => {
+    const pcm = Buffer.alloc(640, 0x11);
+    const wav = wrapPcm16AsWav(pcm, { sampleRate: 16000, channels: 1, bitsPerSample: 16 });
+    assert.equal(wav.length, 44 + 640);
+    assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
+    assert.equal(wav.readUInt32LE(4), 36 + 640);
+    assert.equal(wav.toString('ascii', 8, 12), 'WAVE');
+    assert.equal(wav.toString('ascii', 12, 16), 'fmt ');
+    assert.equal(wav.readUInt32LE(16), 16);
+    assert.equal(wav.readUInt16LE(20), 1);
+    assert.equal(wav.readUInt16LE(22), 1);
+    assert.equal(wav.readUInt32LE(24), 16000);
+    assert.equal(wav.readUInt32LE(28), 32000);
+    assert.equal(wav.readUInt16LE(32), 2);
+    assert.equal(wav.readUInt16LE(34), 16);
+    assert.equal(wav.toString('ascii', 36, 40), 'data');
+    assert.equal(wav.readUInt32LE(40), 640);
+  });
+
+  it('escapes XML entities and builds valid Azure SSML with optional style and rate', () => {
+    assert.equal(escapeSsml(`a & b < c > "d" 'e'`), 'a &amp; b &lt; c &gt; &quot;d&quot; &apos;e&apos;');
+
+    const ssml = buildAzureSsml('Hi <world> & friends', {
+      voice: 'zh-CN-XiaoxiaoNeural',
+      lang: 'zh-CN',
+      style: 'cheerful',
+      rate: '+10%',
+    });
+    assert.match(ssml, /^<speak version="1\.0"[^>]+xml:lang="zh-CN">/);
+    assert.match(ssml, /<voice name="zh-CN-XiaoxiaoNeural">/);
+    assert.match(ssml, /<mstts:express-as style="cheerful">/);
+    assert.match(ssml, /<prosody rate="\+10%">Hi &lt;world&gt; &amp; friends<\/prosody>/);
+  });
+
+  it('sends correct Azure STT and TTS requests and handles unconfigured/non-2xx errors', async () => {
+    const calls = [];
+    const mockFetch = async (url, init) => {
+      calls.push({ url, init });
+      if (url.includes('.stt.speech.microsoft.com')) {
+        return makeJsonResponse(200, {
+          RecognitionStatus: 'Success',
+          DisplayText: '切换到总管',
+          NBest: [{ Display: '切换到总管', Confidence: 0.96 }],
+        });
+      }
+      return makeBinaryResponse(200, Buffer.from('FAKE_MP3_BYTES'), 'audio/mpeg');
+    };
+
+    const provider = createAzureSpeechProvider({
+      key: 'test-key-123',
+      region: 'eastasia',
+      fetchImpl: mockFetch,
+    });
+    assert.equal(provider.configured, true);
+
+    const stt = await provider.transcribe(Buffer.from('RIFFdata'));
+    assert.equal(stt.text, '切换到总管');
+    assert.equal(stt.confidence, 0.96);
+    assert.equal(
+      calls[0].url,
+      'https://eastasia.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=zh-CN&format=detailed',
+    );
+    assert.equal(calls[0].init.headers['Ocp-Apim-Subscription-Key'], 'test-key-123');
+
+    const tts = await provider.synthesize('你好世界', { style: 'friendly' });
+    assert.equal(tts.contentType, 'audio/mpeg');
+    assert.equal(tts.audio.toString('utf8'), 'FAKE_MP3_BYTES');
+    assert.equal(calls[1].url, 'https://eastasia.tts.speech.microsoft.com/cognitiveservices/v1');
+    assert.equal(calls[1].init.headers['Content-Type'], 'application/ssml+xml');
+    assert.equal(calls[1].init.headers['X-Microsoft-OutputFormat'], 'audio-16khz-32kbitrate-mono-mp3');
+    assert.equal(calls[1].init.headers['User-Agent'], 'web-agent-hub-stackchan-gateway');
+    assert.match(calls[1].init.body, /<mstts:express-as style="friendly">你好世界<\/mstts:express-as>/);
+
+    // Unconfigured provider rejects cleanly
+    const unconfigured = createAzureSpeechProvider({ key: '', region: '' });
+    assert.equal(unconfigured.configured, false);
+    await assert.rejects(() => unconfigured.transcribe(Buffer.from('abc')), /not configured/);
+    await assert.rejects(() => unconfigured.synthesize('hello'), /not configured/);
+
+    // Non-2xx error handling
+    const failing = createAzureSpeechProvider({
+      key: 'k',
+      region: 'westus',
+      fetchImpl: async () => makeJsonResponse(401, { error: 'Unauthorized' }),
+    });
+    await assert.rejects(() => failing.transcribe(Buffer.from('abc')), /STT failed \(401\)/);
+    await assert.rejects(() => failing.synthesize('hello'), /TTS failed \(401\)/);
+  });
+
+  it('supports mock speech provider for local testing without Azure keys', async () => {
+    const mock = createSpeechProvider({ provider: 'mock', mockTranscript: '你好' });
+    assert.equal(mock.configured, true);
+    const stt = await mock.transcribe(Buffer.alloc(16));
+    assert.equal(stt.text, '你好');
+    assert.equal(stt.confidence, 1);
+
+    const tts = await mock.synthesize('测试音频');
+    assert.equal(tts.contentType, 'audio/wav');
+    assert.equal(tts.audio.toString('ascii', 0, 4), 'RIFF');
+  });
+});
+
+describe('hubClient.mjs', () => {
+  it('uploads attachments with base64 payload, sends turns, and stops turns with auth headers', async () => {
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+      calls.push({ url, method: init.method, headers: init.headers, body: init.body ? JSON.parse(init.body) : null });
+      if (url.endsWith('/attachments')) {
+        return makeJsonResponse(201, { attachmentId: 'att_1', filename: 'cam.jpg', mime: 'image/jpeg', size: 4 });
+      }
+      if (url.endsWith('/turns')) {
+        return makeJsonResponse(202, { turnId: 't_100', accepted: true });
+      }
+      if (url.endsWith('/stop')) {
+        return makeJsonResponse(200, { ok: true });
+      }
+      return makeJsonResponse(404, { error: 'Not found' });
+    };
+
+    const client = createHubClient({
+      hubUrl: 'https://hub.example.test/',
+      authHeader: 'Bearer tok_1',
+      cookie: 'wah=abc',
+      hostToken: 'ht_9',
+      fetchImpl,
+    });
+
+    const att = await client.uploadAttachment('s_1', {
+      buffer: Buffer.from([1, 2, 3, 4]),
+      filename: 'cam.jpg',
+      mime: 'image/jpeg',
+    });
+    assert.equal(att.attachmentId, 'att_1');
+    assert.equal(calls[0].url, 'https://hub.example.test/api/sessions/s_1/attachments');
+    assert.equal(calls[0].headers.Authorization, 'Bearer tok_1');
+    assert.equal(calls[0].headers.Cookie, 'wah=abc');
+    assert.equal(calls[0].headers['X-Host-Token'], 'ht_9');
+    assert.equal(calls[0].body.dataBase64, Buffer.from([1, 2, 3, 4]).toString('base64'));
+
+    const turn = await client.sendTurn('s_1', {
+      prompt: '描述画面',
+      attachments: [att],
+      model: 'gpt-5',
+      reasoningEffort: 'medium',
+    });
+    assert.equal(turn.turnId, 't_100');
+    assert.equal(calls[1].url, 'https://hub.example.test/api/sessions/s_1/turns');
+    assert.equal(calls[1].body.prompt, '描述画面');
+    assert.equal(calls[1].body.model, 'gpt-5');
+
+    const stopped = await client.stopTurn('s_1');
+    assert.equal(stopped.ok, true);
+    assert.equal(calls[2].url, 'https://hub.example.test/api/sessions/s_1/stop');
+  });
+
+  it('polls waitForTurnReply until completion, failure, timeout, or abort', async () => {
+    // 1. Completion after streaming poll
+    let pollCount = 0;
+    const clientComplete = createHubClient({
+      hubUrl: 'https://hub.example.test',
+      pollIntervalMs: 10,
+      fetchImpl: async () => {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return makeJsonResponse(200, {
+            messages: [
+              { role: 'user', turnId: 't_1', content: 'hi' },
+              { role: 'assistant', turnId: 't_1', status: 'streaming', content: 'partial' },
+            ],
+          });
+        }
+        return makeJsonResponse(200, {
+          messages: [
+            { role: 'user', turnId: 't_1', content: 'hi' },
+            { role: 'assistant', turnId: 't_1', status: 'completed', content: '完成啦！' },
+          ],
+        });
+      },
+    });
+    const completed = await clientComplete.waitForTurnReply('s_1', 't_1', { timeoutMs: 2000 });
+    assert.equal(completed.status, 'completed');
+    assert.equal(completed.content, '完成啦！');
+    assert.equal(pollCount, 2);
+
+    // 2. Failure terminal message
+    const clientFail = createHubClient({
+      hubUrl: 'https://hub.example.test',
+      pollIntervalMs: 10,
+      fetchImpl: async () =>
+        makeJsonResponse(200, {
+          messages: [{ role: 'system', turnId: 't_2', status: 'failed', content: 'Runner crashed' }],
+        }),
+    });
+    const failed = await clientFail.waitForTurnReply('s_1', 't_2', { timeoutMs: 500 });
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.content, 'Runner crashed');
+
+    // 3. Abort via AbortSignal
+    const ac = new AbortController();
+    ac.abort();
+    const aborted = await clientFail.waitForTurnReply('s_1', 't_3', { signal: ac.signal, timeoutMs: 500 });
+    assert.equal(aborted.status, 'aborted');
+
+    // 4. Timeout when no terminal message arrives
+    const clientTimeout = createHubClient({
+      hubUrl: 'https://hub.example.test',
+      pollIntervalMs: 10,
+      fetchImpl: async () => makeJsonResponse(200, { messages: [] }),
+    });
+    const timedOut = await clientTimeout.waitForTurnReply('s_1', 't_4', { timeoutMs: 25, pollIntervalMs: 10 });
+    assert.equal(timedOut.status, 'timeout');
+  });
+});

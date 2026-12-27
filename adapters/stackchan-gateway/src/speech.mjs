@@ -1,0 +1,226 @@
+export function wrapPcm16AsWav(pcmBuffer, { sampleRate = 16000, channels = 1, bitsPerSample = 16 } = {}) {
+  const pcm = Buffer.isBuffer(pcmBuffer) ? pcmBuffer : Buffer.from(pcmBuffer || []);
+  const sr = Math.floor(Number(sampleRate));
+  const ch = Math.floor(Number(channels));
+  const bps = Math.floor(Number(bitsPerSample));
+  if (!Number.isFinite(sr) || sr <= 0) throw new Error('Invalid sampleRate.');
+  if (!Number.isFinite(ch) || ch <= 0) throw new Error('Invalid channels.');
+  if (!Number.isFinite(bps) || bps <= 0 || bps % 8 !== 0) throw new Error('Invalid bitsPerSample.');
+
+  const blockAlign = ch * (bps / 8);
+  const byteRate = sr * blockAlign;
+  const dataSize = pcm.length;
+  const header = Buffer.alloc(44);
+
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(ch, 22);
+  header.writeUInt32LE(sr, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bps, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(dataSize, 40);
+
+  return Buffer.concat([header, pcm]);
+}
+
+export function escapeSsml(text) {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export function buildAzureSsml(
+  text,
+  { voice = 'zh-CN-XiaoxiaoNeural', lang = 'zh-CN', style = '', rate = '' } = {},
+) {
+  let inner = escapeSsml(text);
+  const cleanRate = String(rate || '').trim();
+  const cleanStyle = String(style || '').trim();
+
+  if (cleanRate) {
+    inner = `<prosody rate="${escapeSsml(cleanRate)}">${inner}</prosody>`;
+  }
+  if (cleanStyle) {
+    inner = `<mstts:express-as style="${escapeSsml(cleanStyle)}">${inner}</mstts:express-as>`;
+  }
+
+  return (
+    `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" ` +
+    `xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="${escapeSsml(lang)}">` +
+    `<voice name="${escapeSsml(voice)}">${inner}</voice>` +
+    `</speak>`
+  );
+}
+
+function inferAudioContentType(outputFormat, headerValue) {
+  if (headerValue) return headerValue;
+  const lower = String(outputFormat || '').toLowerCase();
+  if (lower.includes('mp3')) return 'audio/mpeg';
+  if (lower.includes('riff') || lower.includes('wav')) return 'audio/wav';
+  if (lower.includes('ogg')) return 'audio/ogg';
+  if (lower.includes('pcm')) return 'audio/pcm';
+  return 'application/octet-stream';
+}
+
+async function fetchWithTimeout(fetchImpl, url, init, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs);
+  try {
+    return await fetchImpl(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function createAzureSpeechProvider({
+  key = '',
+  region = '',
+  sttLanguage = 'zh-CN',
+  ttsVoice = 'zh-CN-XiaoxiaoNeural',
+  ttsOutputFormat = 'audio-16khz-32kbitrate-mono-mp3',
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 15_000,
+} = {}) {
+  const cleanKey = String(key || '').trim();
+  const cleanRegion = String(region || '').trim();
+  const configured = Boolean(cleanKey && cleanRegion);
+
+  async function transcribe(
+    audioBuffer,
+    { contentType = 'audio/wav; codecs=audio/pcm; samplerate=16000', language = sttLanguage } = {},
+  ) {
+    if (!configured) {
+      throw new Error('Azure Speech STT is not configured (missing key or region).');
+    }
+    const body = Buffer.isBuffer(audioBuffer) ? audioBuffer : Buffer.from(audioBuffer || []);
+    if (body.length === 0) {
+      throw new Error('Audio buffer for transcription must not be empty.');
+    }
+
+    const url =
+      `https://${cleanRegion}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1` +
+      `?language=${encodeURIComponent(language)}&format=detailed`;
+
+    const res = await fetchWithTimeout(
+      fetchImpl,
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'Ocp-Apim-Subscription-Key': cleanKey,
+          'Content-Type': contentType,
+          Accept: 'application/json',
+        },
+        body,
+      },
+      timeoutMs,
+    );
+
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new Error(`Azure Speech STT failed (${res.status}): ${detail.slice(0, 300)}`);
+    }
+
+    const raw = await res.json();
+    const nbest0 = Array.isArray(raw?.NBest) && raw.NBest.length > 0 ? raw.NBest[0] : null;
+    const text = String(raw?.DisplayText || nbest0?.Display || nbest0?.Lexical || '').trim();
+    const confidence = typeof nbest0?.Confidence === 'number' ? nbest0.Confidence : null;
+    return { text, confidence, raw };
+  }
+
+  async function synthesize(
+    text,
+    { voice = ttsVoice, lang = sttLanguage, style = '', rate = '', outputFormat = ttsOutputFormat } = {},
+  ) {
+    if (!configured) {
+      throw new Error('Azure Speech TTS is not configured (missing key or region).');
+    }
+    const input = String(text || '').trim();
+    if (!input) {
+      throw new Error('Text for synthesis must not be empty.');
+    }
+
+    const url = `https://${cleanRegion}.tts.speech.microsoft.com/cognitiveservices/v1`;
+    const ssml = buildAzureSsml(input, { voice, lang, style, rate });
+
+    const res = await fetchWithTimeout(
+      fetchImpl,
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'Ocp-Apim-Subscription-Key': cleanKey,
+          'Content-Type': 'application/ssml+xml',
+          'X-Microsoft-OutputFormat': outputFormat,
+          'User-Agent': 'web-agent-hub-stackchan-gateway',
+        },
+        body: ssml,
+      },
+      timeoutMs,
+    );
+
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new Error(`Azure Speech TTS failed (${res.status}): ${detail.slice(0, 300)}`);
+    }
+
+    const arrayBuf = await res.arrayBuffer();
+    const audio = Buffer.from(arrayBuf);
+    const headerType = typeof res.headers?.get === 'function' ? res.headers.get('content-type') : '';
+    return {
+      audio,
+      contentType: inferAudioContentType(outputFormat, headerType),
+    };
+  }
+
+  return {
+    configured,
+    transcribe,
+    synthesize,
+  };
+}
+
+export function createSpeechProvider({ provider = 'azure', mockTranscript = '', ...opts } = {}) {
+  const mode = String(provider || 'azure').trim().toLowerCase();
+  if (mode === 'azure') {
+    return {
+      provider: 'azure',
+      ...createAzureSpeechProvider(opts),
+    };
+  }
+  if (mode === 'mock') {
+    return {
+      provider: 'mock',
+      configured: true,
+      async transcribe(audioBuffer, callOpts = {}) {
+        const buf = Buffer.isBuffer(audioBuffer) ? audioBuffer : Buffer.from(audioBuffer || []);
+        const text = String(callOpts.mockText || mockTranscript || '[mock transcript]').trim();
+        return {
+          text,
+          confidence: 1,
+          raw: { RecognitionStatus: 'Success', mock: true, bytes: buf.length },
+        };
+      },
+      async synthesize(text) {
+        const input = String(text || '').trim();
+        if (!input) {
+          throw new Error('Text for synthesis must not be empty.');
+        }
+        return {
+          audio: wrapPcm16AsWav(Buffer.alloc(320)),
+          contentType: 'audio/wav',
+        };
+      },
+    };
+  }
+  throw new Error(`Unsupported speech provider: "${provider}". Expected "azure" or "mock".`);
+}

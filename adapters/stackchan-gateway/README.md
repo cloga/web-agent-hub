@@ -1,0 +1,98 @@
+# StackChan Gateway
+
+Zero-dependency Node.js gateway bridging **StackChan** (xiaozhi-esp32 v2 JSON + StackChan binary frame protocol) to **Web Agent Hub**, with continuous camera ring-buffer sampling, Azure Speech STT/TTS, dynamic session switching, and a stdio MCP server.
+
+## Architecture
+
+```
+StackChan Robot (Wi-Fi)
+  ├── WS /ws or /stackChan/ws (RFC 6455, Bearer/?token auth)
+  │     ├── JSON: hello, listen(start/stop), abort, session(bind), stt, tts, llm(emotion)
+  │     └── Binary: 0x01 OPUS, 0x02 JPEG, 0x03 AVATAR, 0x04 MOTION, 0x05/0x06 CAMERA, 0x10/0x11 PING/PONG, 0x1A PHOTO
+  ▼
+stackchan-gateway (single http.Server)
+  ├── Vision Ring Buffer (JPEG retention, L1 change detection, uniform keyframe sampling)
+  ├── Session Router (dynamic active session, aliases, voice commands, atomic state file)
+  ├── Speech Provider (Azure Speech REST STT/TTS or mock)
+  ├── Spoken Filter (strips Markdown/code/URLs into concise spoken sentences)
+  ├── Hub Client (uploads keyframes, sends turns, polls replies, barge-in stop)
+  └── HTTP Control API (/health, /control/*) ◄── CLI --mcp (stdio JSON-RPC 2.0 MCP server)
+```
+
+## Dynamic Session Switching
+
+Switch the robot's target Hub session at any time without restarting the service:
+
+1. **HTTP Control API**:
+   ```bash
+   curl -X POST http://127.0.0.1:18790/control/session \
+     -H "Authorization: Bearer $STACKCHAN_CONTROL_TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"sessionId":"s_abc123","alias":"work"}'
+   ```
+   Register aliases via `POST /control/aliases` with `{"alias":"chief","sessionId":"s_chief"}`.
+
+2. **MCP Tool (`robot.bind_session`)**:
+   ```json
+   {"name":"robot.bind_session","arguments":{"sessionId":"s_abc123","alias":"work"}}
+   ```
+
+3. **Voice Commands** (intercepted locally, never forwarded to Hub):
+   - Chinese: `切换到会话 s_abc123`, `切换到 chief`, `回到默认会话`
+   - English: `switch session to s_abc123`, `switch to chief`, `switch to default`
+
+4. **Device JSON Frame**:
+   `{"type":"session","action":"bind","session_id":"s_abc123","alias":"work"}`
+
+## Configuration (Environment Variables)
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `STACKCHAN_HOST` | `127.0.0.1` | Bind address (`0.0.0.0` for LAN devices) |
+| `STACKCHAN_PORT` | `18790` | HTTP + WebSocket port |
+| `STACKCHAN_DEVICE_TOKEN` | `""` | Shared secret for WS `/ws` (`Bearer` or `?token=`) |
+| `STACKCHAN_CONTROL_TOKEN` | `""` | Secret for `/control/*`; if unset, loopback-only (non-loopback returns `403`) |
+| `STACKCHAN_CONTROL_URL` | `http://127.0.0.1:18790` | Control base URL used by `--mcp` mode |
+| `STACKCHAN_DEFAULT_SESSION_ID` | `""` | Optional initial Hub session ID |
+| `STACKCHAN_SESSION_ALIASES` | `{}` | JSON map of alias -> sessionId |
+| `STACKCHAN_SESSION_STATE_FILE` | `~/.web-agent-hub/stackchan-session.json` | Persisted active session & aliases |
+| `STACKCHAN_SPEECH_PROVIDER` | `azure` | `azure` or `mock` |
+| `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION` | `""` | Azure Speech subscription key & region |
+| `AZURE_SPEECH_VOICE` / `AZURE_SPEECH_LANGUAGE` | `zh-CN-XiaoxiaoNeural` / `zh-CN` | TTS voice & STT language |
+| `HUB_URL` / `HUB_AUTH_HEADER` / `HUB_HOST_TOKEN` | `""` | Web Agent Hub API endpoint & credentials |
+
+## Video Ring Buffer
+
+- Incoming `0x02 JPEG` frames are stored in an in-memory ring buffer (default: 30s retention, max 60 frames, max 4 MB).
+- On `listen:start`, the gateway sends `0x05 ON_CAMERA` to collect companion frames while the user speaks, and `0x06 OFF_CAMERA` on `listen:stop`.
+- Up to 4 uniformly sampled keyframes are uploaded to the bound Hub session alongside each voice turn.
+- `POST /control/photo` and `robot.capture_photo` sample recent frames (or trigger `0x1A AIMED_TAKE_PHOTO` if empty) and accept an optional per-call `sessionId` override.
+
+## MCP Tools (`npm run mcp` / `node src/index.mjs --mcp`)
+
+| Tool | Description |
+| --- | --- |
+| `robot.get_status` | Connected devices, active session, aliases, vision buffer stats, speech status |
+| `robot.bind_session` | Bind/switch target Hub session (`sessionId`, optional `alias`) |
+| `robot.speak` | Proactively speak text on connected device(s) (`text`, `emotion`, `style`, `deviceId`) |
+| `robot.capture_photo` | Sample/trigger camera frames and optionally upload/send turn (`seconds`, `maxFrames`, `sessionId`, `uploadToHub`, `prompt`) |
+| `robot.emote_move` | Update avatar emotion and pan/tilt servos (`emotion`, `pan`, `tilt`, `deviceId`) |
+
+## Ubuntu `systemd --user` Deployment (e.g. `dell-7400`)
+
+```bash
+bash adapters/stackchan-gateway/scripts/install-ubuntu-systemd.sh
+```
+
+Edit `~/.web-agent-hub/stackchan-gateway.env` (`chmod 600`), then restart:
+
+```bash
+systemctl --user restart stackchan-gateway.service
+sudo loginctl enable-linger "$USER"
+```
+
+## Testing
+
+```bash
+npm run test:stackchan
+```

@@ -1,0 +1,364 @@
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const OP = { CONT: 0x0, TEXT: 0x1, BINARY: 0x2, CLOSE: 0x8, PING: 0x9, PONG: 0xa };
+
+function writeHttpError(socket, statusCode, statusText) {
+  if (!socket.destroyed) {
+    socket.write(`HTTP/1.1 ${statusCode} ${statusText}\r\nConnection: close\r\n\r\n`);
+    socket.destroy();
+  }
+}
+
+/**
+ * Encode a single RFC 6455 WebSocket frame.
+ */
+export function encodeWsFrame(opcode, payload = Buffer.alloc(0), { masked = false, fin = true } = {}) {
+  const data = Buffer.isBuffer(payload)
+    ? payload
+    : typeof payload === 'string'
+      ? Buffer.from(payload, 'utf8')
+      : Buffer.from(payload);
+
+  const len = data.length;
+  const b0 = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
+  const maskBit = masked ? 0x80 : 0x00;
+
+  let header;
+  if (len < 126) {
+    header = Buffer.from([b0, maskBit | len]);
+  } else if (len <= 0xffff) {
+    header = Buffer.allocUnsafe(4);
+    header[0] = b0;
+    header[1] = maskBit | 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.allocUnsafe(10);
+    header[0] = b0;
+    header[1] = maskBit | 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+
+  if (!masked) {
+    return len === 0 ? header : Buffer.concat([header, data]);
+  }
+
+  const maskKey = crypto.randomBytes(4);
+  const maskedPayload = Buffer.allocUnsafe(len);
+  for (let i = 0; i < len; i += 1) {
+    maskedPayload[i] = data[i] ^ maskKey[i & 3];
+  }
+  return Buffer.concat([header, maskKey, maskedPayload]);
+}
+
+function buildClosePayload(code, reason) {
+  const reasonBuf = reason ? Buffer.from(String(reason), 'utf8').subarray(0, 123) : Buffer.alloc(0);
+  const buf = Buffer.allocUnsafe(2 + reasonBuf.length);
+  buf.writeUInt16BE(code & 0xffff, 0);
+  if (reasonBuf.length > 0) reasonBuf.copy(buf, 2);
+  return buf;
+}
+
+/**
+ * Create a lightweight RFC 6455 WebSocket server attached to an existing Node HTTP server.
+ */
+export function createWebSocketServer({
+  httpServer,
+  pathMatcher = (pathname) => pathname === '/ws' || pathname === '/stackChan/ws',
+  authenticate = null,
+  maxPayloadBytes = 4 * 1024 * 1024,
+  pingIntervalMs = 15_000,
+} = {}) {
+  if (!httpServer || typeof httpServer.on !== 'function') {
+    throw new TypeError('createWebSocketServer requires an httpServer');
+  }
+
+  const wss = new EventEmitter();
+  wss.clients = new Set();
+
+  let pingTimer = null;
+  if (pingIntervalMs > 0) {
+    pingTimer = setInterval(() => {
+      for (const conn of wss.clients) {
+        if (!conn.isAlive) {
+          conn.close(1001, 'Ping timeout');
+          continue;
+        }
+        conn.isAlive = false;
+        conn.ping();
+      }
+    }, pingIntervalMs);
+    pingTimer.unref?.();
+  }
+
+  const onUpgrade = async (req, socket, head) => {
+    try {
+      let url;
+      try {
+        url = new URL(req.url || '/', 'http://localhost');
+      } catch {
+        writeHttpError(socket, 400, 'Bad Request');
+        return;
+      }
+
+      if (!pathMatcher(url.pathname, req)) {
+        writeHttpError(socket, 404, 'Not Found');
+        return;
+      }
+
+      const wsKey = req.headers['sec-websocket-key'];
+      const upgradeHeader = String(req.headers.upgrade || '').toLowerCase();
+      if (!wsKey || typeof wsKey !== 'string' || upgradeHeader !== 'websocket') {
+        writeHttpError(socket, 400, 'Bad Request');
+        return;
+      }
+
+      let auth = null;
+      if (typeof authenticate === 'function') {
+        auth = await authenticate(req, url);
+        if (!auth) {
+          writeHttpError(socket, 401, 'Unauthorized');
+          return;
+        }
+        if (socket.destroyed) {
+          return;
+        }
+      }
+
+      const accept = crypto
+        .createHash('sha1')
+        .update(`${wsKey.trim()}${WS_GUID}`)
+        .digest('base64');
+
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\n' +
+          'Upgrade: websocket\r\n' +
+          'Connection: Upgrade\r\n' +
+          `Sec-WebSocket-Accept: ${accept}\r\n` +
+          '\r\n'
+      );
+
+      const conn = attachConnection({
+        wss,
+        req,
+        url,
+        auth,
+        socket,
+        maxPayloadBytes,
+      });
+
+      wss.clients.add(conn);
+      wss.emit('connection', conn);
+
+      if (head && head.length > 0 && conn.readyState === 'open') {
+        conn._ingest(head);
+      }
+    } catch {
+      writeHttpError(socket, 500, 'Internal Server Error');
+    }
+  };
+
+  httpServer.on('upgrade', onUpgrade);
+
+  wss.close = () => {
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
+    httpServer.off('upgrade', onUpgrade);
+    for (const conn of Array.from(wss.clients)) {
+      conn.close(1001, 'Server shutting down');
+    }
+    wss.clients.clear();
+  };
+
+  return wss;
+}
+
+function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
+  const conn = new EventEmitter();
+  conn.id = crypto.randomBytes(8).toString('hex');
+  conn.req = req;
+  conn.url = url;
+  conn.auth = auth;
+  conn.readyState = 'open';
+  conn.isAlive = true;
+
+  let buffer = Buffer.alloc(0);
+  let fragOpcode = null;
+  let fragChunks = [];
+  let fragBytes = 0;
+  let closed = false;
+
+  const finalizeClose = (code, reason) => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    conn.readyState = 'closed';
+    wss.clients.delete(conn);
+    conn.emit('close', { code, reason });
+  };
+
+  const safeWrite = (frame) => {
+    if (conn.readyState !== 'open' || socket.destroyed || !socket.writable) {
+      return false;
+    }
+    socket.write(frame);
+    return true;
+  };
+
+  conn.sendText = (str) => safeWrite(encodeWsFrame(OP.TEXT, Buffer.from(String(str), 'utf8')));
+  conn.sendJson = (obj) => conn.sendText(JSON.stringify(obj));
+  conn.sendBinary = (buf) => safeWrite(encodeWsFrame(OP.BINARY, Buffer.isBuffer(buf) ? buf : Buffer.from(buf)));
+  conn.ping = (payload = Buffer.alloc(0)) => safeWrite(encodeWsFrame(OP.PING, payload));
+
+  conn.close = (code = 1000, reason = '') => {
+    if (closed) return;
+    if (!socket.destroyed && socket.writable) {
+      socket.write(encodeWsFrame(OP.CLOSE, buildClosePayload(code, reason)));
+      socket.end();
+    }
+    finalizeClose(code, reason);
+  };
+
+  const processBuffer = () => {
+    while (conn.readyState === 'open' && buffer.length >= 2) {
+      const b0 = buffer[0];
+      const b1 = buffer[1];
+      const fin = (b0 & 0x80) !== 0;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let payloadLen = b1 & 0x7f;
+      let offset = 2;
+
+      if (!masked) {
+        conn.close(1002, 'Client frames must be masked');
+        return;
+      }
+
+      if (payloadLen === 126) {
+        if (buffer.length < 4) return;
+        payloadLen = buffer.readUInt16BE(2);
+        offset = 4;
+      } else if (payloadLen === 127) {
+        if (buffer.length < 10) return;
+        const bigLen = buffer.readBigUInt64BE(2);
+        if (bigLen > BigInt(maxPayloadBytes)) {
+          conn.close(1009, 'Message too big');
+          return;
+        }
+        payloadLen = Number(bigLen);
+        offset = 10;
+      }
+
+      if (opcode >= 0x8 && (!fin || payloadLen > 125)) {
+        conn.close(1002, 'Invalid control frame');
+        return;
+      }
+      if (payloadLen > maxPayloadBytes) {
+        conn.close(1009, 'Message too big');
+        return;
+      }
+
+      const frameLen = offset + 4 + payloadLen;
+      if (buffer.length < frameLen) return;
+
+      const maskKey = buffer.subarray(offset, offset + 4);
+      const rawPayload = buffer.subarray(offset + 4, frameLen);
+      buffer = buffer.subarray(frameLen);
+
+      const payload = Buffer.allocUnsafe(payloadLen);
+      for (let i = 0; i < payloadLen; i += 1) {
+        payload[i] = rawPayload[i] ^ maskKey[i & 3];
+      }
+
+      if (opcode === OP.PING) {
+        conn.isAlive = true;
+        safeWrite(encodeWsFrame(OP.PONG, payload));
+        continue;
+      }
+      if (opcode === OP.PONG) {
+        conn.isAlive = true;
+        continue;
+      }
+      if (opcode === OP.CLOSE) {
+        const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005;
+        const reason = payload.length > 2 ? payload.subarray(2).toString('utf8') : '';
+        if (!socket.destroyed && socket.writable) {
+          socket.write(encodeWsFrame(OP.CLOSE, payload.subarray(0, 125)));
+          socket.end();
+        }
+        finalizeClose(code, reason);
+        return;
+      }
+
+      if (opcode === OP.TEXT || opcode === OP.BINARY) {
+        if (fragOpcode !== null) {
+          conn.close(1002, 'Unexpected new data frame during fragmentation');
+          return;
+        }
+        if (fin) {
+          conn.emit(opcode === OP.TEXT ? 'text' : 'binary', opcode === OP.TEXT ? payload.toString('utf8') : payload);
+        } else {
+          fragOpcode = opcode;
+          fragChunks = [payload];
+          fragBytes = payload.length;
+        }
+        continue;
+      }
+
+      if (opcode === OP.CONT) {
+        if (fragOpcode === null) {
+          conn.close(1002, 'Unexpected continuation frame');
+          return;
+        }
+        fragBytes += payload.length;
+        if (fragBytes > maxPayloadBytes) {
+          conn.close(1009, 'Message too big');
+          return;
+        }
+        fragChunks.push(payload);
+        if (fin) {
+          const assembled = Buffer.concat(fragChunks, fragBytes);
+          const assembledOpcode = fragOpcode;
+          fragOpcode = null;
+          fragChunks = [];
+          fragBytes = 0;
+          conn.emit(
+            assembledOpcode === OP.TEXT ? 'text' : 'binary',
+            assembledOpcode === OP.TEXT ? assembled.toString('utf8') : assembled
+          );
+        }
+        continue;
+      }
+
+      conn.close(1002, 'Unsupported opcode');
+      return;
+    }
+  };
+
+  conn._ingest = (chunk) => {
+    if (conn.readyState !== 'open' || !chunk || chunk.length === 0) {
+      return;
+    }
+    buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
+    processBuffer();
+  };
+
+  socket.on('data', conn._ingest);
+
+  socket.on('error', (err) => {
+    if (conn.listenerCount('error') > 0) {
+      conn.emit('error', err);
+    }
+    finalizeClose(1006, '');
+  });
+
+  socket.on('close', () => {
+    finalizeClose(1006, '');
+  });
+
+  return conn;
+}

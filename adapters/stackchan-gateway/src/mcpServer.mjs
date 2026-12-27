@@ -1,0 +1,229 @@
+export const MCP_TOOLS = Object.freeze([
+  {
+    name: 'robot.get_status',
+    description: 'Get connected StackChan devices, active bound Hub sessionId, aliases, vision buffer stats, and speech status.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'robot.bind_session',
+    description: 'Dynamically bind or switch the StackChan gateway target Web Agent Hub session at any time.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Target Hub session ID or registered alias (e.g. s_xxx, chief, default).' },
+        alias: { type: 'string', description: 'Optional alias name to register for this sessionId.' },
+      },
+      required: ['sessionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'robot.speak',
+    description: 'Proactively speak text on connected StackChan device(s) using TTS.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Spoken text to synthesize and play.' },
+        emotion: { type: 'string', description: 'Optional avatar emotion (e.g. neutral, happy, thinking).' },
+        style: { type: 'string', description: 'Optional Azure Speech SSML style.' },
+        deviceId: { type: 'string', description: 'Optional specific deviceId to target.' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'robot.capture_photo',
+    description: 'Sample recent keyframes from StackChan camera ring buffer (or trigger capture) and optionally upload/send to Hub.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        seconds: { type: 'number', description: 'Lookback window in seconds (default 15).' },
+        maxFrames: { type: 'number', description: 'Maximum frames to sample (default 4).' },
+        sessionId: { type: 'string', description: 'Optional per-call Hub sessionId/alias override.' },
+        uploadToHub: { type: 'boolean', description: 'Upload sampled frames to Hub session.' },
+        prompt: { type: 'string', description: 'Optional prompt to send as a Hub turn with the frames.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'robot.emote_move',
+    description: 'Update StackChan avatar expression and pan/tilt servo angles.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        emotion: { type: 'string', description: 'Avatar expression name.' },
+        pan: { type: 'number', description: 'Horizontal pan angle in degrees.' },
+        tilt: { type: 'number', description: 'Vertical tilt angle in degrees.' },
+        deviceId: { type: 'string', description: 'Optional specific deviceId to target.' },
+      },
+      additionalProperties: false,
+    },
+  },
+]);
+
+export function createHttpControlClient({
+  baseUrl = 'http://127.0.0.1:18790',
+  controlToken = '',
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const base = String(baseUrl || 'http://127.0.0.1:18790').replace(/\/+$/, '');
+  const token = String(controlToken || '').trim();
+
+  async function request(method, pathname, body) {
+    const headers = { Accept: 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const init = { method, headers };
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+    const res = await fetchImpl(`${base}${pathname}`, init);
+    const text = await res.text().catch(() => '');
+    let data = {};
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { rawText: text };
+      }
+    }
+    if (!res.ok) {
+      const msg = data?.error || `HTTP ${res.status}`;
+      return { ok: false, status: res.status, error: msg, ...data };
+    }
+    return data;
+  }
+
+  return {
+    getStatus: () => request('GET', '/health'),
+    getSession: () => request('GET', '/control/session'),
+    bindSession: ({ sessionId, alias = '', reason = 'mcp' } = {}) =>
+      request('POST', '/control/session', { sessionId, alias, reason }),
+    setAlias: ({ alias, sessionId } = {}) =>
+      request('POST', '/control/aliases', { alias, sessionId }),
+    speak: ({ text, emotion, style, deviceId } = {}) =>
+      request('POST', '/control/speak', { text, emotion, style, deviceId }),
+    capturePhoto: ({ seconds, maxFrames, sessionId, uploadToHub, prompt } = {}) =>
+      request('POST', '/control/photo', { seconds, maxFrames, sessionId, uploadToHub, prompt }),
+    emoteMove: ({ emotion, pan, tilt, deviceId } = {}) =>
+      request('POST', '/control/emote', { emotion, pan, tilt, deviceId }),
+  };
+}
+
+export function createStackChanMcpServer({
+  client,
+  input = process.stdin,
+  output = process.stdout,
+  logger = console,
+} = {}) {
+  if (!client || typeof client !== 'object') {
+    throw new TypeError('createStackChanMcpServer requires a client');
+  }
+
+  let buffer = '';
+  let running = false;
+
+  const writeMessage = (msg) => output.write(`${JSON.stringify(msg)}\n`);
+  const writeResult = (id, result) => writeMessage({ jsonrpc: '2.0', id, result });
+  const writeError = (id, code, message) => writeMessage({ jsonrpc: '2.0', id, error: { code, message } });
+
+  async function dispatchTool(name, args = {}) {
+    switch (name) {
+      case 'robot.get_status':
+        return client.getStatus();
+      case 'robot.bind_session':
+        return client.bindSession({ sessionId: args.sessionId, alias: args.alias || '', reason: 'mcp' });
+      case 'robot.speak':
+        return client.speak(args);
+      case 'robot.capture_photo':
+        return client.capturePhoto(args);
+      case 'robot.emote_move':
+        return client.emoteMove(args);
+      default:
+        return null;
+    }
+  }
+
+  async function handleRequest(req) {
+    if (!req || typeof req !== 'object' || req.jsonrpc !== '2.0' || typeof req.method !== 'string') {
+      if (req && req.id !== undefined) writeError(req.id, -32600, 'Invalid Request');
+      return;
+    }
+    const { id, method, params } = req;
+    if (method === 'notifications/initialized') return;
+    if (method === 'initialize') {
+      return writeResult(id, {
+        protocolVersion: '2024-11-05',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'stackchan-gateway', version: '0.1.0' },
+      });
+    }
+    if (method === 'ping') return writeResult(id, {});
+    if (method === 'tools/list') return writeResult(id, { tools: MCP_TOOLS });
+    if (method === 'tools/call') {
+      const toolName = params?.name;
+      const toolArgs = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+      try {
+        const result = await dispatchTool(toolName, toolArgs);
+        if (result === null) return writeError(id, -32602, `Unknown tool: ${String(toolName || '')}`);
+        writeResult(id, {
+          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+          isError: result?.ok === false,
+        });
+      } catch (err) {
+        writeResult(id, {
+          content: [{ type: 'text', text: JSON.stringify({ ok: false, error: err?.message || String(err) }) }],
+          isError: true,
+        });
+      }
+      return;
+    }
+    if (id !== undefined) writeError(id, -32601, `Method not found: ${method}`);
+  }
+
+  async function handleLine(line) {
+    const trimmed = String(line || '').trim();
+    if (!trimmed) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      writeError(null, -32700, 'Parse error');
+      return;
+    }
+    await handleRequest(parsed);
+  }
+
+  const onData = (chunk) => {
+    buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    let idx;
+    while ((idx = buffer.indexOf('\n')) !== -1) {
+      const line = buffer.slice(0, idx);
+      buffer = buffer.slice(idx + 1);
+      handleLine(line).catch((err) => {
+        logger.error?.(`[stackchan-mcp] error: ${err?.message || err}`);
+      });
+    }
+  };
+
+  function start() {
+    if (running) return;
+    running = true;
+    input.on('data', onData);
+    input.resume?.();
+  }
+
+  function stop() {
+    if (!running) return;
+    running = false;
+    input.off('data', onData);
+  }
+
+  return {
+    start,
+    stop,
+    handleLine,
+  };
+}

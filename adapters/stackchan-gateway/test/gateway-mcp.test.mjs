@@ -1,0 +1,512 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import http from 'node:http';
+import net from 'node:net';
+import { PassThrough } from 'node:stream';
+import test from 'node:test';
+
+import { createStackChanGateway } from '../src/gateway.mjs';
+import { createHubClient } from '../src/hubClient.mjs';
+import { createHttpControlClient, createStackChanMcpServer, MCP_TOOLS } from '../src/mcpServer.mjs';
+import { decodeStackChanFrame, encodeStackChanFrame, STACKCHAN_MSG } from '../src/protocol.mjs';
+import { createSpeechProvider } from '../src/speech.mjs';
+import { encodeWsFrame } from '../src/wsServer.mjs';
+
+/**
+ * Minimal masked RFC 6455 WebSocket client for integration tests.
+ */
+function connectMockStackChan({ port, path = '/ws', token = '', deviceId = 'stackchan-01' }) {
+  return new Promise((resolve, reject) => {
+    const query = new URLSearchParams();
+    if (deviceId) query.set('deviceId', deviceId);
+    const fullPath = `${path}?${query.toString()}`;
+    const wsKey = crypto.randomBytes(16).toString('base64');
+
+    const socket = net.connect(port, '127.0.0.1');
+    const emitter = new EventEmitter();
+    const textMessages = [];
+    const binaryMessages = [];
+    let upgraded = false;
+    let recvBuf = Buffer.alloc(0);
+
+    const parseServerFrames = () => {
+      while (recvBuf.length >= 2) {
+        const b0 = recvBuf[0];
+        const b1 = recvBuf[1];
+        const opcode = b0 & 0x0f;
+        let len = b1 & 0x7f;
+        let offset = 2;
+        if (len === 126) {
+          if (recvBuf.length < 4) return;
+          len = recvBuf.readUInt16BE(2);
+          offset = 4;
+        } else if (len === 127) {
+          if (recvBuf.length < 10) return;
+          len = Number(recvBuf.readBigUInt64BE(2));
+          offset = 10;
+        }
+        if (recvBuf.length < offset + len) return;
+        const payload = recvBuf.subarray(offset, offset + len);
+        recvBuf = recvBuf.subarray(offset + len);
+
+        if (opcode === 0x1) {
+          const parsed = JSON.parse(payload.toString('utf8'));
+          textMessages.push(parsed);
+          emitter.emit('json', parsed);
+        } else if (opcode === 0x2) {
+          const copy = Buffer.from(payload);
+          binaryMessages.push(copy);
+          emitter.emit('binary', copy);
+        } else if (opcode === 0x9) {
+          socket.write(encodeWsFrame(0xa, payload, { masked: true }));
+        }
+      }
+    };
+
+    socket.on('connect', () => {
+      const headers = [
+        `GET ${fullPath} HTTP/1.1`,
+        `Host: 127.0.0.1:${port}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${wsKey}`,
+        'Sec-WebSocket-Version: 13',
+      ];
+      if (token) headers.push(`Authorization: Bearer ${token}`);
+      socket.write(`${headers.join('\r\n')}\r\n\r\n`);
+    });
+
+    socket.on('data', (chunk) => {
+      recvBuf = recvBuf.length === 0 ? chunk : Buffer.concat([recvBuf, chunk]);
+      if (!upgraded) {
+        const headerEnd = recvBuf.indexOf('\r\n\r\n');
+        if (headerEnd === -1) return;
+        const headerText = recvBuf.subarray(0, headerEnd).toString('utf8');
+        if (!headerText.startsWith('HTTP/1.1 101')) {
+          socket.destroy();
+          reject(new Error(`WebSocket upgrade failed: ${headerText.split('\r\n')[0]}`));
+          return;
+        }
+        upgraded = true;
+        recvBuf = recvBuf.subarray(headerEnd + 4);
+        resolve({
+          socket,
+          textMessages,
+          binaryMessages,
+          sendJson(obj) {
+            socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8'), { masked: true }));
+          },
+          sendBinary(buf) {
+            socket.write(encodeWsFrame(0x2, buf, { masked: true }));
+          },
+          waitForJson(predicate, timeoutMs = 3000) {
+            const existing = textMessages.find(predicate);
+            if (existing) return Promise.resolve(existing);
+            return new Promise((res, rej) => {
+              const timer = setTimeout(() => {
+                emitter.off('json', onMsg);
+                rej(new Error('Timed out waiting for JSON message'));
+              }, timeoutMs);
+              const onMsg = (msg) => {
+                if (predicate(msg)) {
+                  clearTimeout(timer);
+                  emitter.off('json', onMsg);
+                  res(msg);
+                }
+              };
+              emitter.on('json', onMsg);
+            });
+          },
+          waitForBinary(predicate, timeoutMs = 3000) {
+            const existing = binaryMessages.find(predicate);
+            if (existing) return Promise.resolve(existing);
+            return new Promise((res, rej) => {
+              const timer = setTimeout(() => {
+                emitter.off('binary', onBin);
+                rej(new Error('Timed out waiting for binary frame'));
+              }, timeoutMs);
+              const onBin = (buf) => {
+                if (predicate(buf)) {
+                  clearTimeout(timer);
+                  emitter.off('binary', onBin);
+                  res(buf);
+                }
+              };
+              emitter.on('binary', onBin);
+            });
+          },
+          close() {
+            if (!socket.destroyed) {
+              socket.write(encodeWsFrame(0x8, Buffer.alloc(0), { masked: true }));
+              socket.end();
+            }
+          },
+        });
+        parseServerFrames();
+      } else {
+        parseServerFrames();
+      }
+    });
+
+    socket.on('error', reject);
+  });
+}
+
+function createMockHubServer() {
+  const uploads = [];
+  const turns = [];
+  const stops = [];
+  const messagesBySession = new Map();
+  let turnCounter = 0;
+  let turnReplyDelayMs = 0;
+  let nextReplyContent = '**结果**：已完成检查。\n```js\nconsole.log("hidden");\n```\n桌面上有一台笔记本电脑。';
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      const send = (status, data) => {
+        const raw = JSON.stringify(data);
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(raw) });
+        res.end(raw);
+      };
+
+      const attMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/attachments$/);
+      if (req.method === 'POST' && attMatch) {
+        const sessionId = decodeURIComponent(attMatch[1]);
+        uploads.push({ sessionId, ...body });
+        send(200, { id: `att_${uploads.length}`, filename: body.filename, mime: body.mime });
+        return;
+      }
+
+      const turnMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/turns$/);
+      if (req.method === 'POST' && turnMatch) {
+        const sessionId = decodeURIComponent(turnMatch[1]);
+        turnCounter += 1;
+        const turnId = `turn_${turnCounter}`;
+        turns.push({ sessionId, turnId, ...body });
+        const list = messagesBySession.get(sessionId) || [];
+        messagesBySession.set(sessionId, list);
+        const publish = () => {
+          list.push({
+            id: `msg_${turnCounter}`,
+            turnId,
+            role: 'assistant',
+            status: 'completed',
+            content: nextReplyContent,
+          });
+        };
+        if (turnReplyDelayMs > 0) {
+          setTimeout(publish, turnReplyDelayMs);
+        } else {
+          publish();
+        }
+        send(200, { turnId });
+        return;
+      }
+
+      const stopMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/stop$/);
+      if (req.method === 'POST' && stopMatch) {
+        const sessionId = decodeURIComponent(stopMatch[1]);
+        stops.push({ sessionId });
+        send(200, { ok: true });
+        return;
+      }
+
+      const msgMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/messages$/);
+      if (req.method === 'GET' && msgMatch) {
+        const sessionId = decodeURIComponent(msgMatch[1]);
+        send(200, { messages: messagesBySession.get(sessionId) || [] });
+        return;
+      }
+
+      send(404, { error: 'Not Found' });
+    });
+  });
+
+  return {
+    server,
+    uploads,
+    turns,
+    stops,
+    setReplyDelay(ms) {
+      turnReplyDelayMs = ms;
+    },
+    setNextReply(content) {
+      nextReplyContent = content;
+    },
+    start() {
+      return new Promise((resolve) => {
+        server.listen(0, '127.0.0.1', () => resolve(server.address()));
+      });
+    },
+    stop() {
+      return new Promise((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+test('StackChan gateway + MCP end-to-end: WS auth, dynamic session switching, voice+video turn, barge-in, MCP stdio', async (t) => {
+  const mockHub = createMockHubServer();
+  const hubAddr = await mockHub.start();
+  t.after(() => mockHub.stop());
+
+  let mockAsrText = '看看桌子上有什么';
+  const speechProvider = {
+    ...createSpeechProvider({ provider: 'mock' }),
+    async transcribe(audioBuf) {
+      return { text: mockAsrText, confidence: 1, raw: { bytes: audioBuf.length } };
+    },
+  };
+
+  const hubClient = createHubClient({
+    hubUrl: `http://127.0.0.1:${hubAddr.port}`,
+    pollIntervalMs: 20,
+    turnTimeoutMs: 5000,
+  });
+
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-secret-123',
+    controlToken: 'ctrl-secret-456',
+    defaultSessionId: 's_initial_01',
+    sessionAliases: { chief: 's_chief_00' },
+    speechProvider,
+    hubClient,
+  });
+  const gwAddr = await gateway.start();
+  t.after(() => gateway.stop());
+
+  const baseUrl = `http://127.0.0.1:${gwAddr.port}`;
+
+  // 1. WS rejects bad token
+  await assert.rejects(
+    () => connectMockStackChan({ port: gwAddr.port, token: 'wrong-token' }),
+    /401/,
+  );
+
+  // 2. Device connects with valid token, sends hello, receives hello reply
+  const dev = await connectMockStackChan({ port: gwAddr.port, token: 'dev-secret-123', deviceId: 'desk-bot' });
+  t.after(() => dev.close());
+
+  dev.sendJson({ type: 'hello', version: 2, transport: 'websocket' });
+  const helloReply = await dev.waitForJson((m) => m.type === 'hello');
+  assert.equal(helloReply.session_id, 's_initial_01');
+
+  // 3. Dynamic session binding via HTTP POST /control/session
+  const bindRes = await fetch(`${baseUrl}/control/session`, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer ctrl-secret-456',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ sessionId: 's_http_02', alias: 'work' }),
+  });
+  assert.equal(bindRes.status, 200);
+  const bindBody = await bindRes.json();
+  assert.equal(bindBody.ok, true);
+  assert.equal(bindBody.sessionId, 's_http_02');
+  assert.equal(bindBody.alias, 'work');
+
+  // 4. Full voice + video turn: push JPEG frames, listen:start -> OPUS -> listen:stop
+  dev.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.JPEG, Buffer.from([0xff, 0xd8, 0x01, 0x02, 0xff, 0xd9])));
+  dev.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.JPEG, Buffer.from([0xff, 0xd8, 0x03, 0x04, 0xff, 0xd9])));
+
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+  await dev.waitForBinary((b) => decodeStackChanFrame(b)?.msgType === STACKCHAN_MSG.ON_CAMERA);
+
+  dev.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OPUS, Buffer.from('fake-opus-audio-bytes')));
+  dev.sendJson({ type: 'listen', state: 'stop' });
+
+  const sttEcho = await dev.waitForJson((m) => m.type === 'stt' && m.text === '看看桌子上有什么');
+  assert.equal(sttEcho.text, '看看桌子上有什么');
+
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'start');
+  const firstSentence = await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start');
+  assert.match(firstSentence.text, /结果/);
+  assert.doesNotMatch(firstSentence.text, /console\.log/);
+  await dev.waitForBinary((b) => decodeStackChanFrame(b)?.msgType === STACKCHAN_MSG.OPUS);
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+
+  assert.equal(mockHub.uploads.length, 2);
+  assert.equal(mockHub.uploads[0].sessionId, 's_http_02');
+  assert.equal(mockHub.turns.length, 1);
+  assert.equal(mockHub.turns[0].sessionId, 's_http_02');
+  assert.equal(mockHub.turns[0].prompt, '看看桌子上有什么');
+  assert.equal(mockHub.turns[0].attachments.length, 2);
+
+  // 5. Voice command dynamic session switch (intercepted locally, NOT sent to Hub)
+  mockAsrText = '切换到会话 s_new_99';
+  dev.textMessages.length = 0;
+  dev.sendJson({ type: 'listen', state: 'start' });
+  dev.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OPUS, Buffer.from('voice-cmd-audio')));
+  dev.sendJson({ type: 'listen', state: 'stop' });
+
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('s_new_99'));
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(gateway.getStatus().activeSession.sessionId, 's_new_99');
+  assert.equal(mockHub.turns.length, 1); // still 1 — voice command was not forwarded to Hub
+
+  // 6. Barge-in abort cancels in-flight turn and sends tts:stop
+  mockHub.setReplyDelay(1500);
+  mockAsrText = '帮我分析一个很长的任务';
+  dev.textMessages.length = 0;
+  dev.sendJson({ type: 'listen', state: 'start' });
+  dev.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OPUS, Buffer.from('long-task-audio')));
+  dev.sendJson({ type: 'listen', state: 'stop' });
+
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'thinking');
+  dev.sendJson({ type: 'abort', reason: 'wake_word_detected' });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.ok(mockHub.stops.some((s) => s.sessionId === 's_new_99'));
+  mockHub.setReplyDelay(0);
+
+  // 7. MCP stdio JSON-RPC round-trip backed by HTTP control client
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const mcpResponses = [];
+  let outBuf = '';
+  stdout.on('data', (chunk) => {
+    outBuf += chunk.toString('utf8');
+    let idx;
+    while ((idx = outBuf.indexOf('\n')) !== -1) {
+      mcpResponses.push(JSON.parse(outBuf.slice(0, idx)));
+      outBuf = outBuf.slice(idx + 1);
+    }
+  });
+
+  const controlClient = createHttpControlClient({ baseUrl, controlToken: 'ctrl-secret-456' });
+  const mcp = createStackChanMcpServer({ client: controlClient, input: stdin, output: stdout });
+  mcp.start();
+  t.after(() => mcp.stop());
+
+  const rpc = async (req) => {
+    const before = mcpResponses.length;
+    stdin.write(`${JSON.stringify(req)}\n`);
+    const deadline = Date.now() + 3000;
+    while (mcpResponses.length === before && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(mcpResponses.length > before, `No MCP response for ${req.method}`);
+    return mcpResponses[mcpResponses.length - 1];
+  };
+
+  const initRes = await rpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+  assert.equal(initRes.result.serverInfo.name, 'stackchan-gateway');
+
+  const listRes = await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+  assert.equal(listRes.result.tools.length, MCP_TOOLS.length);
+
+  // MCP robot.bind_session
+  const mcpBind = await rpc({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'robot.bind_session', arguments: { sessionId: 's_mcp_77', alias: 'demo' } },
+  });
+  const mcpBindData = JSON.parse(mcpBind.result.content[0].text);
+  assert.equal(mcpBindData.ok, true);
+  assert.equal(mcpBindData.sessionId, 's_mcp_77');
+
+  // MCP robot.get_status
+  const mcpStatus = await rpc({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'tools/call',
+    params: { name: 'robot.get_status', arguments: {} },
+  });
+  const mcpStatusData = JSON.parse(mcpStatus.result.content[0].text);
+  assert.equal(mcpStatusData.activeSession.sessionId, 's_mcp_77');
+  assert.equal(mcpStatusData.connectedDevices.length, 1);
+
+  // MCP robot.speak
+  dev.textMessages.length = 0;
+  const mcpSpeak = await rpc({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'tools/call',
+    params: { name: 'robot.speak', arguments: { text: '主动播报测试完成。', emotion: 'happy' } },
+  });
+  assert.equal(JSON.parse(mcpSpeak.result.content[0].text).ok, true);
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('主动播报'));
+
+  // MCP robot.capture_photo with per-call sessionId override
+  const mcpPhoto = await rpc({
+    jsonrpc: '2.0',
+    id: 6,
+    method: 'tools/call',
+    params: {
+      name: 'robot.capture_photo',
+      arguments: { seconds: 30, maxFrames: 2, sessionId: 's_override_88', uploadToHub: true, prompt: '识别画面' },
+    },
+  });
+  const mcpPhotoData = JSON.parse(mcpPhoto.result.content[0].text);
+  assert.equal(mcpPhotoData.ok, true);
+  assert.equal(mcpPhotoData.sessionId, 's_override_88');
+  assert.equal(mcpPhotoData.frameCount, 2);
+  assert.ok(mockHub.turns.some((turn) => turn.sessionId === 's_override_88' && turn.prompt === '识别画面'));
+
+  // MCP robot.emote_move
+  dev.binaryMessages.length = 0;
+  const mcpEmote = await rpc({
+    jsonrpc: '2.0',
+    id: 7,
+    method: 'tools/call',
+    params: { name: 'robot.emote_move', arguments: { emotion: 'curious', pan: 15, tilt: -5 } },
+  });
+  assert.equal(JSON.parse(mcpEmote.result.content[0].text).ok, true);
+  await dev.waitForBinary((b) => decodeStackChanFrame(b)?.msgType === STACKCHAN_MSG.CONTROL_MOTION);
+});
+
+test('Control API security: 401 when controlToken is missing/wrong, 403 when non-loopback without controlToken', async (t) => {
+  // Case A: controlToken configured -> missing/wrong token returns 401
+  const gwToken = createStackChanGateway({ host: '127.0.0.1', port: 0, controlToken: 'top-secret' });
+  const addrA = await gwToken.start();
+  t.after(() => gwToken.stop());
+
+  const unauthRes = await fetch(`http://127.0.0.1:${addrA.port}/control/session`);
+  assert.equal(unauthRes.status, 401);
+
+  const wrongRes = await fetch(`http://127.0.0.1:${addrA.port}/control/session`, {
+    headers: { 'X-Control-Token': 'wrong' },
+  });
+  assert.equal(wrongRes.status, 401);
+
+  const okRes = await fetch(`http://127.0.0.1:${addrA.port}/control/session`, {
+    headers: { 'X-Control-Token': 'top-secret' },
+  });
+  assert.equal(okRes.status, 200);
+
+  // Case B: controlToken unset -> loopback allowed, non-loopback rejected with 403
+  const gwLoopback = createStackChanGateway({ host: '127.0.0.1', port: 0, controlToken: '' });
+  const addrB = await gwLoopback.start();
+  t.after(() => gwLoopback.stop());
+
+  const loopbackRes = await fetch(`http://127.0.0.1:${addrB.port}/control/session`);
+  assert.equal(loopbackRes.status, 200);
+
+  // Simulate a non-loopback socket hitting /control/session directly
+  let capturedStatus = 0;
+  let capturedBody = '';
+  const fakeReq = {
+    method: 'GET',
+    url: '/control/session',
+    headers: {},
+    socket: { remoteAddress: '192.168.1.55' },
+  };
+  const fakeRes = {
+    writeHead(status) {
+      capturedStatus = status;
+    },
+    end(body) {
+      capturedBody = String(body || '');
+    },
+  };
+  await gwLoopback.handleHttpRequest(fakeReq, fakeRes);
+  assert.equal(capturedStatus, 403);
+  assert.match(capturedBody, /loopback/i);
+});
