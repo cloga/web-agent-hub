@@ -123,19 +123,52 @@ function getKeySpec(keyId) {
   };
 }
 
-function projectMaskedItem(keyId, entry, decryptedFields) {
+function getEnvFallbackFields(keyId, env = process.env) {
+  if (!env || typeof env !== 'object') return null;
+  if (keyId === 'azure_speech') {
+    const key = String(env.HUB_AZURE_SPEECH_KEY || '').trim();
+    const region = String(env.HUB_AZURE_SPEECH_REGION || '').trim();
+    if (!key || !region) return null;
+    return {
+      key,
+      region,
+      defaultVoice: String(env.HUB_AZURE_SPEECH_VOICE || '').trim(),
+      defaultLanguage: String(env.HUB_AZURE_SPEECH_LANGUAGE || '').trim(),
+    };
+  }
+  if (keyId === 'volcengine_speech') {
+    const appId = String(env.HUB_VOLCENGINE_SPEECH_APP_ID || '').trim();
+    const token = String(env.HUB_VOLCENGINE_SPEECH_TOKEN || '').trim();
+    if (!appId || !token) return null;
+    return {
+      appId,
+      token,
+      cluster: String(env.HUB_VOLCENGINE_SPEECH_CLUSTER || '').trim(),
+      defaultVoice: String(env.HUB_VOLCENGINE_TTS_VOICE || '').trim(),
+      asrResourceId: String(env.HUB_VOLCENGINE_ASR_RESOURCE_ID || '').trim(),
+    };
+  }
+  return null;
+}
+
+function projectMaskedItem(keyId, entry, decryptedFields, envFallbackFields = null) {
   const spec = getKeySpec(keyId);
   const secretSet = new Set(spec.secretFields);
+  const hasVaultOverride = Boolean(entry);
+  const effectiveFields = hasVaultOverride ? decryptedFields : envFallbackFields;
+  const source = hasVaultOverride ? 'vault' : (envFallbackFields ? 'env' : 'none');
   const maskedFields = {};
   for (const field of spec.fields) {
-    const val = decryptedFields && typeof decryptedFields[field] === 'string' ? decryptedFields[field] : '';
+    const val = effectiveFields && typeof effectiveFields[field] === 'string' ? effectiveFields[field] : '';
     maskedFields[field] = secretSet.has(field) ? maskSecret(val) : val;
   }
   return {
     keyId,
     label: spec.template ? spec.template.label : (cleanText(entry?.label, 80) || keyId),
     builtIn: spec.builtIn,
-    configured: Boolean(entry),
+    configured: source !== 'none',
+    source,
+    hasVaultOverride,
     fields: maskedFields,
     secretFields: [...spec.secretFields],
     allowWorkerFetch: Boolean(entry?.allowWorkerFetch),
@@ -154,7 +187,8 @@ async function listCapabilityKeys(store, { env = process.env } = {}) {
   const keys = orderedIds.map((keyId) => {
     const entry = vault.keys[keyId] || null;
     const decrypted = entry && vaultReady ? decryptFields(entry.encrypted, secretMaterial) : null;
-    return projectMaskedItem(keyId, entry, decrypted);
+    const envFallback = entry ? null : getEnvFallbackFields(keyId, env);
+    return projectMaskedItem(keyId, entry, decrypted, envFallback);
   });
   return { ok: true, vaultReady, keys };
 }

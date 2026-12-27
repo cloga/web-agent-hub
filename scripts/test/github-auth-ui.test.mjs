@@ -2528,6 +2528,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
                 label: 'Azure Speech (TTS / STT)',
                 builtIn: true,
                 configured: true,
+                source: 'env',
+                hasVaultOverride: false,
                 fields: { key: 'sk-****9f2a', region: 'eastasia', defaultVoice: 'zh-CN-XiaoxiaoNeural', defaultLanguage: 'zh-CN' },
                 secretFields: ['key'],
                 allowWorkerFetch: false,
@@ -2582,6 +2584,10 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         const panel = page.locator('#capability-vault-panel');
         await panel.waitFor({ state: 'visible' });
         await panel.getByText('sk-****9f2a', { exact: false }).waitFor();
+        const azureCard = panel.locator('.cv-card[data-key-id="azure_speech"]');
+        await azureCard.getByText('已生效（环境变量）', { exact: true }).waitFor();
+        await azureCard.locator('[data-cv-azure-import]').waitFor({ state: 'visible' });
+        assert.equal(await azureCard.locator('details.cv-manual-fold').evaluate((el) => el.open), false);
 
         const deepseekCard = panel.locator('.cv-card[data-key-id="deepseek"]');
         await deepseekCard.locator('input[data-field-name="apiKey"]').fill('sk-deepseek-test-1234');

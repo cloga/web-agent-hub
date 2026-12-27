@@ -112,26 +112,80 @@
     }
   }
 
+  function buildAzureSpeechImportPrompt() {
+    const origin = window.location?.origin || 'https://<your-hub-host>';
+    return [
+      '请使用我已授权登录的 Azure CLI 账号，帮我自动发现订阅里的 Azure Speech 资源并安全导入到 Web Agent Hub（严禁在日志或回复中打印任何明文密钥）：',
+      '1. 执行 `az cognitiveservices account list --query "[?kind==\'SpeechServices\' || kind==\'CognitiveServices\'].{name:name,rg:resourceGroup,location:location}" -o table` 找到可用的 Speech 资源。',
+      '2. 用 `az cognitiveservices account keys list` 在内存中读取 `key1` 与对应 `location`，直接写入 Hub SWA 应用配置（`HUB_AZURE_SPEECH_KEY` / `HUB_AZURE_SPEECH_REGION`）或通过受权 API 加密存入 Capability Vault。',
+      `3. 调用 \`GET ${origin}/api/speech/capabilities\` 验证 \`providers.azure.configured === true\` 后回报脱敏结果。`,
+    ].join('\n');
+  }
+
+  async function copyTextSafe(text) {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch { /* fallback below */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.className = 'sr-only';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      return true;
+    } catch { return false; }
+  }
+
   function buildCard(item) {
     const keyId = String(item.keyId || '').trim();
     const configured = Boolean(item.configured);
+    const source = item.source || (configured ? 'vault' : 'none');
+    const hasVaultOverride = item.hasVaultOverride !== undefined ? Boolean(item.hasVaultOverride) : (source === 'vault');
     const specs = resolveFieldSpecs(item);
     const card = el('article', 'cv-card');
     card.dataset.keyId = keyId;
+    card.dataset.cvSource = source;
 
+    const badgeText = source === 'env' ? '已生效（环境变量）' : (configured ? '已配置' : '未配置');
     const head = el('div', 'cv-card-head');
     head.append(
       el('h5', 'cv-card-title', item.label || BUILT_IN[keyId]?.label || keyId),
-      el('span', `cv-badge${configured ? ' is-configured' : ''}`, configured ? '已配置' : '未配置'),
+      el('span', `cv-badge${configured ? ' is-configured' : ''}`, badgeText),
     );
     card.append(head);
 
     if (configured) {
       const hints = specs
-        .filter((s) => s.secret)
-        .map((s) => { const v = getFieldVal(item, s.name, true); return v ? `${s.label}: ${v}` : ''; })
+        .filter((s) => s.secret || s.name === 'region')
+        .map((s) => { const v = getFieldVal(item, s.name, s.secret); return v ? `${s.label}: ${v}` : ''; })
         .filter(Boolean);
       if (hints.length > 0) card.append(el('p', 'cv-masked-hint', hints.join(' · ')));
+    }
+
+    const prev = feedbackByKey.get(keyId);
+    const feedbackEl = el('p', `cv-feedback${prev ? ` is-${prev.kind}` : ''}`, prev ? prev.text : '');
+    feedbackEl.setAttribute('role', 'status');
+
+    if (keyId === 'azure_speech') {
+      const authBar = el('div', 'cv-auth-bar');
+      const importBtn = el('button', 'cv-btn cv-btn-secondary', '从已授权 Azure 账号自动导入（复制 Agent Prompt）');
+      importBtn.type = 'button';
+      importBtn.dataset.cvAzureImport = 'true';
+      importBtn.addEventListener('click', async () => {
+        const ok = await copyTextSafe(buildAzureSpeechImportPrompt());
+        feedbackEl.className = `cv-feedback ${ok ? 'is-ok' : 'is-error'}`;
+        feedbackEl.textContent = ok
+          ? '已复制 Azure Speech 自动导入 Prompt，粘贴给已登录 Azure CLI 的 Agent 即可免抄密钥完成配置'
+          : '复制失败，请检查浏览器剪贴板权限';
+      });
+      authBar.append(importBtn);
+      card.append(authBar);
     }
 
     const form = el('form', 'cv-form');
@@ -205,7 +259,7 @@
     saveBtn.type = 'submit';
     const buttons = [saveBtn];
     actions.append(saveBtn);
-    if (configured) {
+    if (hasVaultOverride) {
       const clearBtn = el('button', 'cv-btn cv-btn-danger', '清除');
       clearBtn.type = 'button';
       buttons.push(clearBtn);
@@ -213,11 +267,6 @@
       clearBtn.addEventListener('click', () => mutateKey(keyId, 'DELETE', undefined, feedbackEl, buttons, '已清除密钥配置'));
     }
     form.append(actions);
-
-    const prev = feedbackByKey.get(keyId);
-    const feedbackEl = el('p', `cv-feedback${prev ? ` is-${prev.kind}` : ''}`, prev ? prev.text : '');
-    feedbackEl.setAttribute('role', 'status');
-    form.append(feedbackEl);
 
     form.addEventListener('submit', (event) => {
       event.preventDefault();
@@ -237,7 +286,14 @@
       );
     });
 
-    card.append(form);
+    if (source === 'env') {
+      const fold = el('details', 'cv-manual-fold');
+      fold.append(el('summary', 'cv-manual-summary', '高级：手动覆盖密钥或授权宿主机拉取'), form);
+      card.append(fold, feedbackEl);
+    } else {
+      form.append(feedbackEl);
+      card.append(form);
+    }
     return card;
   }
 
