@@ -192,6 +192,10 @@ function projectDevice(record, now) {
   const lastSeenMs = Date.parse(record?.lastSeenAt || '');
   const offlineAgeMs = Number.isFinite(lastSeenMs) ? Math.max(0, now - lastSeenMs) : null;
   const online = Boolean(Number.isFinite(lastSeenMs) && offlineAgeMs <= DEVICE_ONLINE_WINDOW_MS);
+  const grantPolicy = record.authorizedGrant?.toolPolicy || '';
+  const computeBinding = record.computeBinding
+    ? { ...record.computeBinding, ...(grantPolicy ? { toolPolicy: grantPolicy } : {}) }
+    : null;
   return {
     deviceId: record.deviceId,
     hostId: record.hostId || record.deviceId,
@@ -201,7 +205,8 @@ function projectDevice(record, now) {
     bundleSha: record.bundleSha || '',
     connectedHardware: Array.isArray(record.connectedHardware) ? record.connectedHardware : [],
     activeSession: record.activeSession || null,
-    computeBinding: record.computeBinding || null,
+    computeBinding,
+    toolPolicy: grantPolicy || record.computeBinding?.toolPolicy || '',
     werewolf: record.werewolf || null,
     stage: record.stage || null,
     lanUrl: sanitizeLanUrl(record.lanUrl),
