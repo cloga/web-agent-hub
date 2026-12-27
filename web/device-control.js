@@ -583,7 +583,8 @@
 
     card.appendChild(actions);
     if (!isCamera) {
-      card.appendChild(createEl('div', 'device-voice-hint', '语音口令：「切到总管」「切换到会话…」「切换语音到火山 / Azure / 自动」'));
+      const cheat = window.DeviceWorkspaceUi?.buildVoiceCommandCheatSheet?.(device);
+      card.appendChild(cheat || createEl('div', 'device-voice-hint', '语音口令：「新开对话」「切到总管」「换个音色」「切换语音到火山 / Azure / 自动」'));
     }
     return card;
   }

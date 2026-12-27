@@ -215,11 +215,38 @@ async function resolveDeviceGatewaySessionCreate(store, request, body, { nodeMap
   };
 }
 
+async function resolveDeviceGatewayArchivedPhase(store, hostAuth, session, { nodeMap = null, env = process.env } = {}) {
+  if (!hostAuth?.hostId || !session || (!session.archivedAt && !session.rolloverTargetId)) return null;
+  let cursor = session;
+  const visited = new Set([session.sessionId]);
+  for (let hop = 0; hop < 5; hop += 1) {
+    const nextId = sanitizeId(cursor?.nextSessionId || cursor?.rolloverTargetId || '');
+    if (!nextId || visited.has(nextId)) return null;
+    visited.add(nextId);
+    const nextSession = typeof store.getSession === 'function' ? await store.getSession(nextId) : null;
+    if (!nextSession) return null;
+    const auth = await authorizeDeviceGatewaySessionAccess(store, hostAuth, nextSession, { nodeMap, env });
+    if (auth) {
+      return {
+        status: 409,
+        jsonBody: {
+          error: '该单聊阶段已归档，请在新阶段继续对话。',
+          code: 'DIRECT_PHASE_ARCHIVED',
+          nextSessionId: nextSession.sessionId,
+        },
+      };
+    }
+    cursor = nextSession;
+  }
+  return null;
+}
+
 module.exports = {
   isDirectDeviceBindableSession,
   validateAndBuildDeviceGrant,
   clampDeviceGatewayExecutionMode,
   authorizeDeviceGatewaySessionCreate,
   authorizeDeviceGatewaySessionAccess,
+  resolveDeviceGatewayArchivedPhase,
   resolveDeviceGatewaySessionCreate,
 };

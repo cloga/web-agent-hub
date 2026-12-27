@@ -1,0 +1,241 @@
+const LAYER1_MAX_CHARS = 16;
+
+const VOICE_PRESETS = Object.freeze({
+  azure: Object.freeze([
+    { id: 'zh-CN-XiaoxiaoNeural', label: '晓晓', gender: 'female' },
+    { id: 'zh-CN-YunxiNeural', label: '云希', gender: 'male' },
+    { id: 'zh-CN-XiaoyiNeural', label: '晓伊', gender: 'female' },
+    { id: 'zh-CN-YunjianNeural', label: '云健', gender: 'male' },
+    { id: 'zh-CN-XiaochenNeural', label: '晓辰', gender: 'female' },
+    { id: 'zh-CN-YunyangNeural', label: '云扬', gender: 'male' },
+  ]),
+  volcengine: Object.freeze([
+    { id: 'zh_female_tianmeixiaoyuan_moon_bigtts', label: '甜美小源', gender: 'female' },
+    { id: 'zh_male_shaonianzixin_moon_bigtts', label: '少年梓辛', gender: 'male' },
+    { id: 'zh_female_shuangkuaisisi_moon_bigtts', label: '爽快思思', gender: 'female' },
+    { id: 'zh_male_wennuanahu_moon_bigtts', label: '温暖阿虎', gender: 'male' },
+    { id: 'zh_female_wanwanxiaohe_moon_bigtts', label: '湾湾小何', gender: 'female' },
+    { id: 'zh_male_yuanboxiaoshu_moon_bigtts', label: '渊博小叔', gender: 'male' },
+  ]),
+});
+
+export const VOICE_COMMAND_CATALOG = Object.freeze({
+  layer1: Object.freeze([
+    Object.freeze({ id: 'new_phase', title: '开启新阶段', examples: Object.freeze(['新开对话', '换个话题', '开启新阶段']) }),
+    Object.freeze({ id: 'switch_session', title: '切换会话', examples: Object.freeze(['切到总管', '切回默认', '切换到会话…']) }),
+    Object.freeze({ id: 'stop_speaking', title: '立即打断', examples: Object.freeze(['闭嘴', '停一下', '别说了']) }),
+    Object.freeze({ id: 'switch_speech_provider', title: '切换语音引擎', examples: Object.freeze(['切换语音到火山', '切换语音到Azure', '切换语音到自动']) }),
+    Object.freeze({ id: 'switch_voice', title: '切换音色', examples: Object.freeze(['换个音色', '换男声', '换女声']) }),
+    Object.freeze({ id: 'werewolf_control', title: '狼人杀模式', examples: Object.freeze(['玩狼人杀', '退出狼人杀']) }),
+  ]),
+  layer2: Object.freeze([
+    Object.freeze({ id: 'agent_natural', title: '自然语言交给 Agent', examples: Object.freeze(['换个更聪明的模型', '看看我桌上是什么', '查天气 / 日程 / 副屏']) }),
+  ]),
+});
+
+export function getVoiceCommandCatalog() {
+  return {
+    layer1: VOICE_COMMAND_CATALOG.layer1.map((c) => ({ id: c.id, title: c.title, examples: [...c.examples] })),
+    layer2: VOICE_COMMAND_CATALOG.layer2.map((c) => ({ id: c.id, title: c.title, examples: [...c.examples] })),
+  };
+}
+
+export function pickNextVoice(provider, currentVoice = '', preference = 'next') {
+  const normProvider = provider === 'volcengine' ? 'volcengine' : 'azure';
+  const pool = VOICE_PRESETS[normProvider] || VOICE_PRESETS.azure;
+  const filtered = preference === 'male' || preference === 'female'
+    ? pool.filter((v) => v.gender === preference)
+    : pool;
+  const list = filtered.length > 0 ? filtered : pool;
+  const curIdx = list.findIndex((v) => v.id === currentVoice);
+  const next = list[(curIdx + 1) % list.length];
+  return { provider: normProvider, voice: next.id, label: next.label };
+}
+
+export function parseLayer1VoiceCommand(transcript, {
+  sessionRouter = null,
+  parseSpeechVoiceCommand = null,
+  parseStageVoiceControl = null,
+} = {}) {
+  if (typeof transcript !== 'string') return { matched: false };
+  const cleaned = transcript.trim().replace(/[。！？!?.，,；;\s]+$/u, '');
+  if (!cleaned) return { matched: false };
+
+  // Short-sentence local fast-intercept commands (<=16 chars) to prevent false positives in normal chat
+  if (cleaned.length <= LAYER1_MAX_CHARS) {
+    if (/^(?:闭嘴|停一下|停下来|别说了|不要说了|停止播报|停止|静音|安静|stop|shut\s*up)$/iu.test(cleaned)) {
+      return { matched: true, command: 'stop_speaking' };
+    }
+    if (/^(?:请|帮我)?(?:新开(?:一个)?(?:对话|会话)|开启?新阶段|换个话题|重新开始|start\s+(?:new\s+)?(?:chat|phase))$/iu.test(cleaned)) {
+      return { matched: true, command: 'new_phase' };
+    }
+    if (/^(?:请|帮我)?(?:换(?:一个|个)?男声|用男声|切(?:换)?(?:成|到)?男声|male\s+voice)$/iu.test(cleaned)) {
+      return { matched: true, command: 'switch_voice', preference: 'male' };
+    }
+    if (/^(?:请|帮我)?(?:换(?:一个|个)?女声|用女声|切(?:换)?(?:成|到)?女声|female\s+voice)$/iu.test(cleaned)) {
+      return { matched: true, command: 'switch_voice', preference: 'female' };
+    }
+    if (/^(?:请|帮我)?(?:换(?:一个|个)?(?:音色|声音)|下一个音色|切(?:换)?音色|next\s+voice)$/iu.test(cleaned)) {
+      return { matched: true, command: 'switch_voice', preference: 'next' };
+    }
+    if (/^(?:退出|结束|停止|关闭)\s*(?:狼人杀|游戏|播报)$/iu.test(cleaned)) {
+      return { matched: true, command: 'werewolf_control', action: 'stop' };
+    }
+    if (/^(?:我们来)?(?:玩|开始|进入|打开)\s*狼人杀$/iu.test(cleaned)) {
+      return { matched: true, command: 'werewolf_control', action: 'start' };
+    }
+    if (typeof parseStageVoiceControl === 'function') {
+      const stageCmd = parseStageVoiceControl(cleaned);
+      if (stageCmd?.matched) return { matched: true, command: 'stage_control', action: stageCmd.action };
+    }
+  }
+
+  if (typeof parseSpeechVoiceCommand === 'function') {
+    const speechCmd = parseSpeechVoiceCommand(cleaned);
+    if (speechCmd?.matched) {
+      return { matched: true, command: 'switch_speech_provider', provider: speechCmd.provider, label: speechCmd.label };
+    }
+  }
+
+  if (typeof sessionRouter?.parseVoiceCommand === 'function') {
+    const voiceCmd = sessionRouter.parseVoiceCommand(cleaned);
+    if (voiceCmd?.matched) {
+      return { matched: true, command: 'switch_session', target: voiceCmd.target };
+    }
+  }
+
+  return { matched: false };
+}
+
+export async function executeLayer1VoiceCommand(cmd, {
+  device,
+  signal,
+  stage,
+  werewolf,
+  unbindWerewolf,
+  sessionRouter,
+  hubClient,
+  getSpeechProvider,
+  getSpeechVoice,
+  setSpeechProvider,
+  speakToDevice,
+  buildEmotionMessage,
+} = {}) {
+  switch (cmd.command) {
+    case 'stop_speaking':
+      device.conn.sendJson(buildEmotionMessage('neutral'));
+      return true;
+    case 'stage_control':
+      stage.control({ action: cmd.action });
+      await speakToDevice(device, '好的，已执行副屏操作。', { emotion: 'happy', signal });
+      return true;
+    case 'switch_speech_provider': {
+      const switched = setSpeechProvider(cmd.provider);
+      const confirm = switched.ok ? `已切换语音提供方为 ${cmd.label}` : `切换语音失败：${switched.error}`;
+      await speakToDevice(device, confirm, { emotion: switched.ok ? 'happy' : 'sad', signal });
+      return true;
+    }
+    case 'switch_voice': {
+      const currentProvider = typeof getSpeechProvider === 'function' ? getSpeechProvider() : 'auto';
+      const currentVoice = typeof getSpeechVoice === 'function' ? getSpeechVoice() : '';
+      const picked = pickNextVoice(currentProvider, currentVoice, cmd.preference);
+      const targetProvider = currentProvider === 'auto' ? 'auto' : picked.provider;
+      const switched = setSpeechProvider(targetProvider, { voice: picked.voice });
+      const confirm = switched.ok ? `已切换音色为${picked.label}` : `切换音色失败：${switched.error}`;
+      await speakToDevice(device, confirm, { emotion: switched.ok ? 'happy' : 'sad', signal });
+      return true;
+    }
+    case 'switch_session': {
+      const bound = sessionRouter.bindSession(cmd.target, { reason: 'voice' });
+      const confirm = bound.ok ? `已切换到会话 ${bound.alias || bound.sessionId}` : `切换会话失败：${bound.error}`;
+      await speakToDevice(device, confirm, { emotion: bound.ok ? 'happy' : 'sad', signal });
+      return true;
+    }
+    case 'new_phase': {
+      const activeId = sessionRouter.getActiveSession()?.sessionId || '';
+      const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
+      if (activeId && typeof hubClient?.rolloverSession === 'function') {
+        try {
+          const rolled = await hubClient.rolloverSession(activeId, { reason: 'voice_new_phase' });
+          if (rolled?.sessionId) {
+            sessionRouter.bindSession(rolled.sessionId, { alias: 'stackchan', reason: 'voice_rollover' });
+            await speakToDevice(device, `已开启新阶段，现在可以聊新话题了。`, { emotion: 'happy', signal });
+            return true;
+          }
+        } catch (err) {
+          if (err?.code === 'DIRECT_PHASE_ARCHIVED' && err?.data?.nextSessionId) {
+            sessionRouter.bindSession(err.data.nextSessionId, { alias: 'stackchan', reason: 'voice_rollover' });
+            await speakToDevice(device, '已切换到最新阶段。', { emotion: 'happy', signal });
+            return true;
+          }
+        }
+      }
+      if (cb?.hostId && typeof hubClient?.createSession === 'function') {
+        try {
+          const created = await hubClient.createSession({ hostId: cb.hostId, title: 'StackChan' });
+          if (created?.sessionId) {
+            sessionRouter.bindSession(created.sessionId, { alias: 'stackchan', reason: 'voice_new_session' });
+            await speakToDevice(device, '已开启新对话，请说吧。', { emotion: 'happy', signal });
+            return true;
+          }
+        } catch { /* fall through */ }
+      }
+      await speakToDevice(device, '请先在网页端绑定算力节点后再开启新阶段。', { emotion: 'neutral', signal });
+      return true;
+    }
+    case 'werewolf_control': {
+      if (cmd.action === 'stop') {
+        if (werewolf?.isActive?.()) {
+          unbindWerewolf?.();
+          await speakToDevice(device, '已退出狼人杀模式。', { emotion: 'neutral', signal });
+        } else {
+          await speakToDevice(device, '当前没有进行中的狼人杀对局。', { emotion: 'neutral', signal });
+        }
+        return true;
+      }
+      const msg = werewolf?.isActive?.()
+        ? '已经在狼人杀对局中了，轮到你时直接发言就行。'
+        : '请在网页端 Game Room 开一局狼人杀并点绑定外设，我马上加入播报。';
+      await speakToDevice(device, msg, { emotion: 'happy', signal });
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+export async function dispatchTurnWithPhaseFollow({
+  sessionId,
+  keyframes = [],
+  turnOpts,
+  hubClient,
+  sessionRouter,
+  device,
+  signal,
+}) {
+  const runOnce = async (sid) => {
+    device.activeTurnSessionId = sid;
+    const attachments = [];
+    for (let i = 0; i < keyframes.length; i += 1) {
+      if (signal?.aborted) return null;
+      attachments.push(await hubClient.uploadAttachment(sid, {
+        buffer: keyframes[i].data,
+        filename: `stackchan-keyframe-${keyframes[i].ts}-${i + 1}.jpg`,
+        mime: 'image/jpeg',
+      }));
+    }
+    if (signal?.aborted) return null;
+    const { turnId } = await hubClient.sendTurn(sid, { ...turnOpts, attachments });
+    return { sessionId: sid, turnId };
+  };
+  try {
+    return await runOnce(sessionId);
+  } catch (err) {
+    if (err?.code === 'DIRECT_PHASE_ARCHIVED' && err?.data?.nextSessionId) {
+      const nextId = String(err.data.nextSessionId).trim();
+      sessionRouter.bindSession(nextId, { alias: 'stackchan', reason: 'phase_follow' });
+      return runOnce(nextId);
+    }
+    throw err;
+  }
+}

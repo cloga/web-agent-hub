@@ -15,6 +15,7 @@ const { createSessionCrudHandlers } = require('../src/lib/sessionCrudHandlers');
 const { createListMessagesHandler } = require('../src/lib/sessionMessageHelpers');
 const { handleStopSession } = require('../src/lib/sessionControlHandlers');
 const { clampDeviceGatewayExecutionMode } = require('../src/lib/deviceGatewayAuth');
+const { handleDirectSessionRollover } = require('../src/lib/directPhase');
 
 const { handleCreateSession } = createSessionCrudHandlers({
   pickRandomLeadHost: () => '',
@@ -455,4 +456,74 @@ test('device gateway turns clamp executionMode server-side from authorizedGrant.
   });
   assert.equal(postSpoofTurn.status, 202);
   assert.equal(postSpoofTurn.jsonBody.message.executionMode, 'readonly');
+
+  // Authorized device gateway can invoke canonical /rollover on its granted direct session and stays authorized on Phase 2 with preserved toolPolicy
+  const rolloverRes = await handleDirectSessionRollover({
+    headers: gwHeaders,
+    params: { sessionId: session.sessionId },
+    json: async () => ({ reason: 'voice_new_phase' }),
+  });
+  assert.equal(rolloverRes.status, 201);
+  const phase2Id = rolloverRes.jsonBody.sessionId;
+  assert.ok(phase2Id && phase2Id !== session.sessionId);
+
+  const phase2Turn = await handleSubmitTurn({
+    headers: gwHeaders,
+    params: { sessionId: phase2Id },
+    json: async () => ({ prompt: 'new phase question', executionMode: 'autopilot' }),
+  });
+  assert.equal(phase2Turn.status, 202);
+  assert.equal(phase2Turn.jsonBody.message.executionMode, 'readonly');
+
+  // Unauthorized gateway cannot rollover the session
+  const unauthRollover = await handleDirectSessionRollover({
+    headers: { 'x-hub-host-token': 'other-token-1' },
+    params: { sessionId: phase2Id },
+    json: async () => ({ reason: 'hijack' }),
+  });
+  assert.equal(unauthRollover.status, 403);
+
+  // Member-initiated Web UI rollover migrates the member's device grant; gateway targeting archived Phase 2 receives 409 DIRECT_PHASE_ARCHIVED with nextSessionId and seamlessly follows to Phase 3
+  const webRolloverRes = await handleDirectSessionRollover({
+    headers: ownerHeaders,
+    params: { sessionId: phase2Id },
+    json: async () => ({ reason: 'journal_size' }),
+  });
+  assert.equal(webRolloverRes.status, 201);
+  const phase3Id = webRolloverRes.jsonBody.sessionId;
+  assert.ok(phase3Id && phase3Id !== phase2Id);
+
+  const staleAttach = await handleUploadAttachment({
+    headers: gwHeaders,
+    params: { sessionId: phase2Id },
+    json: async () => ({ filename: 'cam.jpg', mime: 'image/jpeg', dataBase64: Buffer.from('img').toString('base64') }),
+  });
+  assert.equal(staleAttach.status, 409);
+  assert.equal(staleAttach.jsonBody.code, 'DIRECT_PHASE_ARCHIVED');
+  assert.equal(staleAttach.jsonBody.nextSessionId, phase3Id);
+
+  const staleTurn = await handleSubmitTurn({
+    headers: gwHeaders,
+    params: { sessionId: phase2Id },
+    json: async () => ({ prompt: 'follow phase 3' }),
+  });
+  assert.equal(staleTurn.status, 409);
+  assert.equal(staleTurn.jsonBody.code, 'DIRECT_PHASE_ARCHIVED');
+  assert.equal(staleTurn.jsonBody.nextSessionId, phase3Id);
+
+  const phase3Turn = await handleSubmitTurn({
+    headers: gwHeaders,
+    params: { sessionId: phase3Id },
+    json: async () => ({ prompt: 'follow phase 3', executionMode: 'autopilot' }),
+  });
+  assert.equal(phase3Turn.status, 202);
+  assert.equal(phase3Turn.jsonBody.message.executionMode, 'readonly');
+
+  // Unauthorized gateway still receives 403 (never leaks nextSessionId) on archived Phase 2
+  const unauthStale = await handleSubmitTurn({
+    headers: { 'x-hub-host-token': 'other-token-1' },
+    params: { sessionId: phase2Id },
+    json: async () => ({ prompt: 'probe archived' }),
+  });
+  assert.equal(unauthStale.status, 403);
 });

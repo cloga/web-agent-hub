@@ -2330,7 +2330,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByText('v0.1.0', { exact: true }).waitFor();
         await popover.getByText('会话：客厅助手', { exact: true }).waitFor();
         await popover.getByText('狼人杀第 3 轮', { exact: true }).waitFor();
-        await popover.getByText('语音口令：「切到总管」「切换到会话…」「切换语音到火山 / Azure / 自动」', { exact: true }).waitFor();
+        await popover.getByText('语音口令清单（6 项本地快指令 + 自然语言）', { exact: true }).waitFor();
 
         const speechSelect = popover.locator('[data-device-speech-select]');
         await speechSelect.waitFor({ state: 'visible' });
@@ -2382,6 +2382,13 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
 
         await popover.getByRole('button', { name: '绑定当前会话', exact: true }).click();
         await popover.getByText('已发送绑定指令', { exact: true }).waitFor();
+
+        const cheat = popover.locator('[data-voice-command-cheat-sheet]');
+        assert.equal(await cheat.count(), 1);
+        await cheat.locator('summary').click();
+        await cheat.getByText('第一层 · 本地快指令（短句 ≤16 字，毫秒响应）', { exact: true }).waitFor();
+        await cheat.getByText('新开对话', { exact: true }).waitFor();
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `${width}px cheat sheet overflow`);
 
         assert.deepEqual(postedCommands, [
           { action: 'set_speech_provider', payload: { provider: 'volcengine', voice: '' } },

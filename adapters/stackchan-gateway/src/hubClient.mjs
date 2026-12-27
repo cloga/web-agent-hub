@@ -115,7 +115,11 @@ export function createHubClient({
 
       if (!res.ok) {
         const msg = data?.error || data?.message || rawText.slice(0, 300) || `HTTP ${res.status}`;
-        throw new Error(`Hub API ${method} ${urlPath} failed (${res.status}): ${msg}`);
+        const err = new Error(`Hub API ${method} ${urlPath} failed (${res.status}): ${msg}`);
+        err.status = res.status;
+        if (data?.code) err.code = data.code;
+        if (data && typeof data === 'object') err.data = data;
+        throw err;
       }
       return data ?? {};
     } finally {
@@ -243,8 +247,20 @@ export function createHubClient({
     return { sessionId, raw };
   }
 
+  async function rolloverSession(sessionId, { reason = 'voice_new_phase' } = {}) {
+    const safeId = assertSafeSessionId(sessionId);
+    const raw = await requestJson(`/api/sessions/${encodeURIComponent(safeId)}/rollover`, {
+      method: 'POST',
+      body: { reason: String(reason || '').trim().slice(0, 120) },
+    });
+    const nextId = String(raw?.sessionId || raw?.session?.sessionId || '').trim();
+    if (!nextId) throw new Error('Hub /rollover did not return a sessionId.');
+    return { sessionId: nextId, raw };
+  }
+
   return {
     createSession,
+    rolloverSession,
     uploadAttachment,
     sendTurn,
     stopTurn,
