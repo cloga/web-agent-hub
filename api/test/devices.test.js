@@ -370,7 +370,7 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   assert.equal(hbWithCompute.jsonBody.commands.length, 1);
   assert.equal(hbWithCompute.jsonBody.commands[0].action, 'bind_compute');
   assert.deepEqual(hbWithCompute.jsonBody.device.computeBinding, {
-    hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon', reasoningEffort: 'high', contextTier: 'long_context',
+    hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon', reasoningEffort: 'high', contextTier: 'long_context', toolPolicy: 'full_with_approval',
   });
 
   // set_speech_provider validates auto/azure/volcengine and rejects invalid values with 400

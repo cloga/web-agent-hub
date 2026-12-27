@@ -434,6 +434,11 @@ test('device gateway turns clamp executionMode server-side from authorizedGrant.
   assert.equal(omittedHitlTurn.status, 202);
   assert.equal(omittedHitlTurn.jsonBody.message.executionMode, 'hitl');
 
+  // Projected device exposes authoritative server-side toolPolicy even before the gateway heartbeats it back
+  const { getDevice } = require('../src/lib/deviceRegistry');
+  const projectedFull = await getDevice(store, 'stackchan-gw');
+  assert.equal(projectedFull?.toolPolicy, 'full_with_approval');
+
   // Spoofed heartbeat reporting computeBinding.toolPolicy='full_with_approval' must NOT escalate across bind_session
   assert.equal((await handlePostDeviceCommand({
     headers: ownerHeaders,

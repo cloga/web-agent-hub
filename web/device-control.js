@@ -244,7 +244,7 @@
   const getBoundSessionId = (d) => { const id = d?.computeBinding?.sessionId || d?.activeSession?.sessionId || d?.boundSessionId || d?.sessionId; return typeof id === 'string' ? id.trim() : ''; };
   const getComputeBinding = (d) => {
     const dr = draftBindings.get(d?.deviceId), sv = d?.computeBinding || {};
-    const rawPolicy = String(dr ? dr.toolPolicy : (sv.toolPolicy || '')).trim().toLowerCase();
+    const rawPolicy = String(dr ? dr.toolPolicy : (d?.toolPolicy || sv.toolPolicy || '')).trim().toLowerCase();
     const toolPolicy = rawPolicy === 'full_with_approval' ? 'full_with_approval' : 'safe_readonly';
     return { hostId: dr ? dr.hostId : String(sv.hostId || ''), sessionId: dr ? dr.sessionId : getBoundSessionId(d), model: dr ? dr.model : String(sv.model || ''), reasoningEffort: dr ? dr.reasoningEffort : String(sv.reasoningEffort || ''), contextTier: dr ? dr.contextTier : String(sv.contextTier || ''), toolPolicy };
   };
@@ -315,13 +315,16 @@
         if (device.computeBinding) device.computeBinding.sessionId = payload.sessionId;
         draftBindings.delete(device.deviceId);
       } else if (res.ok && action === 'bind_compute') {
+        const appliedPolicy = payload?.toolPolicy === 'full_with_approval' ? 'full_with_approval' : 'safe_readonly';
         device.computeBinding = {
           hostId: String(payload?.hostId || ''),
           sessionId: String(payload?.sessionId || ''),
           model: String(payload?.model || ''),
           reasoningEffort: String(payload?.reasoningEffort || ''),
           contextTier: String(payload?.contextTier || ''),
+          toolPolicy: appliedPolicy,
         };
+        device.toolPolicy = appliedPolicy;
         if (payload?.sessionId) {
           const matched = sessions.find((s) => s.sessionId === payload.sessionId);
           device.activeSession = { sessionId: payload.sessionId, alias: matched?.title || payload.sessionId };
@@ -456,7 +459,14 @@
     const policyRow = createEl('div', 'device-config-row');
     policyRow.append(
       createEl('span', 'device-config-label', '权限'),
-      makeSelect('data-device-tool-policy-select', '工具权限', [['safe_readonly', '安全只读（默认，防语音误触）'], ['full_with_approval', '完整能力（高风险需审批）']], binding.toolPolicy, (val) => updateDraft({ toolPolicy: val })),
+      makeSelect('data-device-tool-policy-select', '工具权限', [['safe_readonly', '安全只读（默认，防语音误触）'], ['full_with_approval', '完整能力（高风险需审批）']], binding.toolPolicy, (val) => {
+        const hadDraft = draftBindings.has(device.deviceId);
+        updateDraft({ toolPolicy: val });
+        const cur = getComputeBinding(device);
+        if (!hadDraft && (cur.hostId || cur.sessionId)) {
+          sendCommand(device, 'bind_compute', { hostId: cur.hostId, sessionId: cur.sessionId, model: cur.model, reasoningEffort: cur.reasoningEffort, contextTier: cur.contextTier, toolPolicy: cur.toolPolicy }, '已切换工具权限');
+        }
+      }),
     );
     grid.appendChild(policyRow);
 

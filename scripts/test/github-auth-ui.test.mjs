@@ -2386,6 +2386,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.locator('[data-device-session-select]').selectOption('s_chief_1');
         await popover.getByRole('button', { name: '应用配置', exact: true }).click();
         await popover.getByText('已下发算力大脑配置', { exact: true }).waitFor();
+        assert.equal(await popover.locator('[data-device-tool-policy-select]').inputValue(), 'full_with_approval');
 
         await popover.getByRole('button', { name: '绑定当前会话', exact: true }).click();
         await popover.getByText('已发送绑定指令', { exact: true }).waitFor();
