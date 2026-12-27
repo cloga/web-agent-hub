@@ -25,11 +25,57 @@
     return mb >= 100 ? String(Math.round(mb)) : mb.toFixed(1).replace(/\.0$/, '');
   }
 
+  function finiteNonNeg(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const num = Number(value);
+    return Number.isFinite(num) && num >= 0 ? num : null;
+  }
+
+  function sumToolWaitMs(msg) {
+    const breakdown = msg.turnTelemetry && typeof msg.turnTelemetry.latencyBreakdown === 'object'
+      ? msg.turnTelemetry.latencyBreakdown : null;
+    const fromLedger = finiteNonNeg(breakdown?.toolWaitMs);
+    if (fromLedger !== null && fromLedger > 0) return fromLedger;
+    const toolBreakdown = Array.isArray(msg.reasoningMeta?.toolBreakdown) ? msg.reasoningMeta.toolBreakdown : null;
+    if (toolBreakdown && toolBreakdown.length > 0) {
+      let sum = 0;
+      for (const row of toolBreakdown) {
+        const ms = finiteNonNeg(row?.latency?.totalMs);
+        if (ms !== null) sum += ms;
+      }
+      if (sum > 0) return sum;
+    }
+    const toolEvents = Array.isArray(msg.toolEvents) ? msg.toolEvents : null;
+    if (toolEvents && toolEvents.length > 0) {
+      let sum = 0;
+      for (const ev of toolEvents) {
+        const ms = finiteNonNeg(ev?.durationMs);
+        if (ms !== null) sum += ms;
+      }
+      if (sum > 0) return sum;
+    }
+    return 0;
+  }
+
   function extractMessageTtftMs(msg) {
     if (!msg || typeof msg !== 'object') return null;
-    const raw = msg.reasoningMeta?.ttftMs ?? msg.turnTelemetry?.ttftMs;
-    const num = Number(raw);
-    return Number.isFinite(num) && num >= 0 ? num : null;
+    const num = finiteNonNeg(msg.reasoningMeta?.ttftMs ?? msg.turnTelemetry?.ttftMs);
+    if (num === null) return null;
+    const tel = msg.turnTelemetry;
+    const breakdown = tel && typeof tel.latencyBreakdown === 'object' ? tel.latencyBreakdown : null;
+    const durationMs = finiteNonNeg(msg.reasoningMeta?.durationMs)
+      ?? finiteNonNeg(msg.durationMs)
+      ?? finiteNonNeg(tel?.durationMs)
+      ?? finiteNonNeg(breakdown?.totalMs);
+    const toolWaitMs = sumToolWaitMs(msg);
+    const approvalWaitMs = finiteNonNeg(breakdown?.approvalWaitMs)
+      ?? finiteNonNeg(msg.reasoningMeta?.approvalWaitMs)
+      ?? 0;
+    const waitMs = toolWaitMs + approvalWaitMs;
+    if (durationMs !== null && waitMs > 0) {
+      return Math.min(num, Math.max(0, durationMs - waitMs));
+    }
+    return num;
   }
 
   function getSlowTtftWindow(messages, activeSessionId = '') {

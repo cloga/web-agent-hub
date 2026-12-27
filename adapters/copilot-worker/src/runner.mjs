@@ -234,10 +234,12 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
   let clientReused;
   let sessionReused;
   const counts = { toolCalls: 0, toolSuccesses: 0, toolFailures: 0, permissionDenials: 0, preToolUseDenials: 0 };
-  const rt = createTurnRuntimeMetrics();
+  const rt = createTurnRuntimeMetrics({ startedAt });
+  const markFirstOutput = () => { if (firstDeltaAt === null) firstDeltaAt = Date.now(); };
   return {
     rt,
-    recordDelta(chunk) { if (firstDeltaAt === null && String(chunk || '').length > 0) firstDeltaAt = Date.now(); },
+    recordFirstOutput: markFirstOutput,
+    recordDelta(chunk) { if (String(chunk || '').length > 0) markFirstOutput(); },
     setPhaseTiming(timing = {}) {
       if (Number.isFinite(timing.clientStartMs)) clientStartMs = Math.max(0, Math.round(timing.clientStartMs));
       if (Number.isFinite(timing.sessionOpenMs)) sessionOpenMs = Math.max(0, Math.round(timing.sessionOpenMs));
@@ -267,6 +269,7 @@ function createTurnTelemetryTracker(startedAt = Date.now(), { requestedEffort = 
       }
     },
     recordToolStart(toolName) {
+      markFirstOutput();
       if (String(toolName || '').trim().toLowerCase() === 'report_intent') return;
       counts.toolCalls += 1;
     },
@@ -1705,6 +1708,10 @@ export function createCopilotRunner({
           const observedMode = normalizeNativeAgentMode(ev.data?.agentMode);
           if (observedMode) cliTelemetry.observeAgentMode(observedMode);
         }
+        if (ev && typeof ev === 'object' && !ev.checkpoint
+          && (ev.type === 'assistant.reasoning_delta' || ev.type === 'assistant.reasoning' || ev.type === 'tool.execution_start')) {
+          cliTelemetry.recordFirstOutput();
+        }
         processCopilotJsonlEvent(ev, state, {
           onDelta: (chunk) => { cliTelemetry.recordDelta(chunk); onDelta(chunk); },
           onReset,
@@ -3043,6 +3050,8 @@ export function createCopilotRunner({
             const subKey = String(evData.toolCallId || evData.agentId || ev?.agentId || '').trim();
             if (subKey) activity.tool(`subagent:${subKey}`, 'finish');
             if (enteredSendAndWait && evType === 'subagent.failed') telemetry.rt.recordSubagent('failed');
+          } else if ((evType === 'assistant.reasoning_delta' || evType === 'assistant.reasoning') && !ev?.checkpoint) {
+            telemetry.recordFirstOutput();
           } else if (evType === 'tool.execution_start' && !ev?.checkpoint) {
             ctx.onToolInvocation?.();
             activity.tool(getToolCallId(evData), 'start');

@@ -198,3 +198,47 @@ test('WebAgentHubBridge forwards sessionUsage on turn.done for DSH (without copi
   assert.deepEqual(copilotDone.sessionUsage, { currentTokens: 25, tokenLimit: 100, inputTokens: 12, outputTokens: 0 });
   assert.deepEqual(copilotDone.copilotUsage, { currentTokens: 25, tokenLimit: 100, inputTokens: 12, outputTokens: 0 });
 });
+
+test('DSH runner & bridge lock ttftMs on first tool call or reasoning delta instead of waiting for post-tool text', async () => {
+  const listeners = new Map();
+  const emit = (eventName, ...args) => {
+    for (const fn of listeners.get(eventName) || []) fn(...args);
+  };
+  const session = { id: 'dsh-ttft-sess' };
+  let turnDone = Promise.resolve();
+  const agent = {
+    session,
+    model: { current: () => ({ provider: 'github-copilot', model: 'gemini-4-neon' }) },
+    followup() {
+      turnDone = (async () => {
+        emit('session/event', session, { type: 'turn/start', data: { turn: 1 } });
+        emit('agent/assistant-stream', { agent, frame: { type: 'chunk', chunk: { type: 'reasoning-delta', text: 'thinking' } } });
+        emit('session/event', session, { type: 'tool/call', time: 10, data: { turn: 1, callId: 'c-slow', name: 'slow_poll', arguments: {} } });
+        await new Promise((r) => setTimeout(r, 120));
+        emit('agent/assistant-stream', { agent, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'done after tool' } } });
+        emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+      })();
+    },
+    whenIdle() { return turnDone; },
+  };
+  const ctx = {
+    on(name, fn) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name).add(fn);
+      return () => listeners.get(name)?.delete(fn);
+    },
+    agents: { get: () => agent, open: async () => agent },
+  };
+  const runner = createCordisRunner(ctx);
+  const res = await runner.runTurn({
+    sessionId: 'hub-ttft-1',
+    turnId: 'turn-ttft-1',
+    externalSessionId: session.id,
+    prompt: 'check slow tool',
+    onDelta: () => {},
+    onTool: () => {},
+    signal: new AbortController().signal,
+  });
+  assert.equal(typeof res.telemetry.ttftMs, 'number');
+  assert.ok(res.telemetry.ttftMs < 90, `expected ttftMs locked before 120ms tool wait, got ${res.telemetry.ttftMs}ms`);
+});

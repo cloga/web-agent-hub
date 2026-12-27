@@ -2825,7 +2825,10 @@ export class WebAgentHubBridge {
             });
           }
         },
-        onTool: emitTool,
+        onTool: (label, lifecycle) => {
+          if (firstDeltaAt === null && (lifecycle?.phase === 'start' || label === '正在深度思考…')) firstDeltaAt = Date.now();
+          emitTool(label, lifecycle);
+        },
         ...(projectId ? { projectId } : {}), hostId: this.hostId, onWorkflowUpdate: (p) => this.reportWorkflowUpdate(p),
         ...(runawayGuard ? { runawayGuard } : {}),
         onSubagentEvent: (event) => { recordSubagentToolTrace(subagentToolTrace, event, passiveStepCounter); return runawayGuard?.observeSubagentEvent(event); },

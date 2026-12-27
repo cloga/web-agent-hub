@@ -1077,11 +1077,12 @@ export function createCordisRunner(ctx) {
           }
           if (frame && frame.type === 'chunk' && frame.chunk) {
             if (frame.chunk.type === 'text-delta' && frame.chunk.text) {
+              rt.recordFirstOutput();
               partialText += frame.chunk.text;
               onDelta(frame.chunk.text);
-            } else if (frame.chunk.type === 'reasoning-delta' && Date.now() - lastReasoningHintAt > 2500) {
-              lastReasoningHintAt = Date.now();
-              onTool('正在深度思考…');
+            } else if (frame.chunk.type === 'reasoning-delta') {
+              rt.recordFirstOutput();
+              if (Date.now() - lastReasoningHintAt > 2500) { lastReasoningHintAt = Date.now(); onTool('正在深度思考…'); }
             }
           }
         });
@@ -1114,7 +1115,7 @@ export function createCordisRunner(ctx) {
             if (ownNativeTurn === undefined || event.data?.turn !== ownNativeTurn) return;
           }
           if (event.type === 'tool/call' && event.data && event.data.name) {
-            sawToolCall = true;
+            sawToolCall = true; rt.recordFirstOutput();
             if (onReset && partialText.length > textBoundary) {
               const archivedText = partialText.slice(textBoundary);
               textBoundary = partialText.length;

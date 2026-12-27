@@ -622,3 +622,43 @@ test('runner (SDK): never retries reasoningEffort downgrade after partial output
   );
   assert.equal(sendCount, 1, 'must not retry after partial text was already emitted');
 });
+
+test('runner (SDK): locks ttftMs on first tool call or reasoning delta before slow tool execution', async () => {
+  const fakeSdk = {
+    CopilotClient: class FakeClient {
+      async start() {}
+      async stop() {}
+      async createSession() {
+        const listeners = [];
+        return {
+          sessionId: 'sdk-ttft-tool-1',
+          on(fn) { listeners.push(fn); return () => {}; },
+          async sendAndWait() {
+            for (const fn of listeners) fn({ type: 'tool.execution_start', data: { toolCallId: 'tc-1', toolName: 'slow_check' } });
+            await new Promise((r) => setTimeout(r, 120));
+            for (const fn of listeners) fn({ type: 'tool.execution_complete', data: { toolCallId: 'tc-1', toolName: 'slow_check', success: true } });
+            for (const fn of listeners) fn({ type: 'assistant.message_delta', data: { deltaContent: 'finished' } });
+            return { data: { content: 'finished' } };
+          },
+          async disconnect() {},
+        };
+      }
+    },
+  };
+  const runner = createCopilotRunner({
+    sdkLoader: async () => fakeSdk,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  const res = await runner.runTurn({
+    sessionId: `sess-ttft-tool-${Date.now()}`,
+    turnId: 'turn-ttft-tool-1',
+    prompt: 'run slow tool',
+    model: 'gemini-4-neon',
+    executionMode: 'readonly',
+    member: { memberId: 'owner-1', role: 'owner' },
+    onDelta: () => {},
+    onTool: () => {},
+  });
+  assert.equal(typeof res.telemetry.ttftMs, 'number');
+  assert.ok(res.telemetry.ttftMs < 90, `expected ttftMs locked at tool start before 120ms wait, got ${res.telemetry.ttftMs}ms`);
+});
