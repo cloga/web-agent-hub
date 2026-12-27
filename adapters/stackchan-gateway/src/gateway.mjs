@@ -11,6 +11,7 @@ import { createWerewolfClient } from './werewolfClient.mjs';
 import { createWerewolfController } from './werewolfBridge.mjs';
 import { createStageHub, parseStageVoiceControl } from './stageHub.mjs';
 import { STAGE_CSP, renderStageHtml, renderStageCss, renderStageJs } from './stagePage.mjs';
+import { prepareUplinkPcm16, sendDownlinkAudio, buildOtaFirmwarePayload } from './audioCodec.mjs';
 
 const MAX_HTTP_BODY_BYTES = 1024 * 1024;
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
@@ -111,10 +112,8 @@ export function createStackChanGateway(options = {}) {
     maxKeyframesPerTurn = 4,
     maxAudioBytesPerUtterance = 4 * 1024 * 1024,
     lanUrl = '',
-    version = '0.1.0',
-    updateStatus = null,
-    getUpdateStatus = null,
-    logger = console,
+    version = '0.1.0', firmwareVersion = '', firmwareUrl = '', firmwareForce = false, audioCodec = null,
+    updateStatus = null, getUpdateStatus = null, logger = console,
   } = options;
 
   const cleanDeviceToken = String(deviceToken || '').trim();
@@ -201,7 +200,7 @@ export function createStackChanGateway(options = {}) {
       if (hasPreAudio) {
         if (!signal?.aborted && device.conn.readyState === 'open') {
           device.conn.sendJson(buildTtsState('sentence_start', cleanText));
-          device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OPUS, preAudio));
+          await sendDownlinkAudio(device, preAudio, { encodeFrame: encodeStackChanFrame, opusMsgType: STACKCHAN_MSG.OPUS, codec: audioCodec, signal, logger });
           device.conn.sendJson(buildTtsState('sentence_end', cleanText));
           spokenSentences = 1;
         }
@@ -215,7 +214,7 @@ export function createStackChanGateway(options = {}) {
               const synth = await speechProvider.synthesize(sentence, synthOpts);
               if (signal?.aborted || device.conn.readyState !== 'open') break;
               if (synth?.audio?.length > 0) {
-                device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OPUS, synth.audio));
+                await sendDownlinkAudio(device, synth.audio, { encodeFrame: encodeStackChanFrame, opusMsgType: STACKCHAN_MSG.OPUS, codec: audioCodec, signal, logger });
               }
             } catch (err) {
               logger.warn?.(`[stackchan-gateway] TTS synthesis failed: ${err?.message || err}`);
@@ -416,7 +415,7 @@ export function createStackChanGateway(options = {}) {
     device.listening = false;
     if (captureCameraOnListen) device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OFF_CAMERA));
 
-    const audioBuf = device.audioChunks.length > 0 ? Buffer.concat(device.audioChunks) : Buffer.alloc(0);
+    const rawChunks = device.audioChunks;
     device.audioChunks = [];
     device.audioBytes = 0;
 
@@ -427,8 +426,9 @@ export function createStackChanGateway(options = {}) {
 
     try {
       let transcript = String(msg.text || '').trim();
-      if (!transcript && audioBuf.length > 0 && speechProvider?.configured) {
+      if (!transcript && rawChunks.length > 0 && speechProvider?.configured) {
         try {
+          const audioBuf = await prepareUplinkPcm16(rawChunks, device, { codec: audioCodec, logger });
           transcript = String((await speechProvider.transcribe(audioBuf))?.text || '').trim();
         } catch (err) {
           if (abortController.signal.aborted) return;
@@ -535,6 +535,11 @@ export function createStackChanGateway(options = {}) {
     if (!msg) return;
 
     if (msg.type === 'hello') {
+      const ap = msg.audioParams;
+      if (ap?.format) device.audioFormat = String(ap.format).trim().toLowerCase();
+      if (Number.isFinite(Number(ap?.sample_rate))) device.audioSampleRate = Number(ap.sample_rate);
+      if (Number.isFinite(Number(ap?.channels))) device.audioChannels = Number(ap.channels);
+      if (Number.isFinite(Number(ap?.frame_duration))) device.audioFrameDurationMs = Number(ap.frame_duration);
       device.conn.sendJson(buildHelloReply({ sessionId: sessionRouter.getActiveSession().sessionId || 'unbound' }));
     } else if (msg.type === 'session' && msg.action === 'bind') {
       const bound = sessionRouter.bindSession(msg.sessionId || msg.alias || '', {
@@ -567,12 +572,14 @@ export function createStackChanGateway(options = {}) {
     device.lastSeenAt = new Date().toISOString();
     const decoded = decodeStackChanFrame(buf);
     if (!decoded) {
+      device.usesStackChanFrames = false;
       if (device.listening && device.audioBytes + buf.length <= maxAudioBytesPerUtterance) {
         device.audioChunks.push(Buffer.from(buf));
         device.audioBytes += buf.length;
       }
       return;
     }
+    device.usesStackChanFrames = true;
     if (decoded.msgType === STACKCHAN_MSG.OPUS) {
       if (device.listening && device.audioBytes + decoded.payload.length <= maxAudioBytesPerUtterance) {
         device.audioChunks.push(Buffer.from(decoded.payload));
@@ -659,7 +666,7 @@ export function createStackChanGateway(options = {}) {
       return sendJson(res, 200, {
         websocket: { url: wsUrl, token: cleanDeviceToken },
         server_time: { timestamp: Date.now(), timezone_offset: -new Date().getTimezoneOffset() },
-        firmware: { version: String(version || '0.1.0'), url: '' },
+        firmware: buildOtaFirmwarePayload({ version, firmwareVersion, firmwareUrl, firmwareForce }),
       });
     }
 
@@ -774,25 +781,10 @@ export function createStackChanGateway(options = {}) {
   });
 
   return {
-    start,
-    stop,
-    getStatus,
-    getSpeechProvider,
-    setSpeechProvider,
-    bindSession,
-    bindCompute,
-    speak,
-    capturePhoto,
-    emoteMove,
-    bindWerewolf: werewolf.bindGame,
-    unbindWerewolf,
-    stepWerewolf: werewolf.stepNow,
-    getWerewolfState: werewolf.getState,
-    stageShow: stage.show,
-    stageControl: stage.control,
-    getStageState: stage.getState,
-    address: () => httpServer.address(),
-    handleHttpRequest,
-    httpServer,
+    start, stop, getStatus, getSpeechProvider, setSpeechProvider, bindSession, bindCompute,
+    speak, capturePhoto, emoteMove, bindWerewolf: werewolf.bindGame, unbindWerewolf,
+    stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
+    stageShow: stage.show, stageControl: stage.control, getStageState: stage.getState,
+    address: () => httpServer.address(), handleHttpRequest, httpServer,
   };
 }

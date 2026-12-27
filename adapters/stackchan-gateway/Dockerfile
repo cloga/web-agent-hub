@@ -6,6 +6,8 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 
+RUN apk add --no-cache ffmpeg
+
 COPY package.json ./
 COPY src ./src
 
