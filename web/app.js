@@ -4380,7 +4380,7 @@
       favorites: hubFavorites.renderSection(isMachineViewActive ? activeSession : null, hasActiveFavorite),
       'game-room': gameNavSec,
       rooms: roomSec,
-      machines: machinesSec,
+      machines: machinesSec, devices: window.DeviceControlUi?.renderSection?.({ createSidebarSection, createSidebarAddButton, renderSessions }),
     })) {
       els.sessionList.appendChild(section);
     }
