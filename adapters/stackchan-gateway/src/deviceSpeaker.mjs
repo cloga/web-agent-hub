@@ -2,16 +2,70 @@ import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage
 import { extractSpokenSentences, coalesceSpokenSentences } from './spokenFilter.mjs';
 import { prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 
-export function createHardwareController({ initialVolume = 70, devices, visionUrl = '', visionToken = '' } = {}) {
+const LED_STATES = Object.freeze({
+  idle: Object.freeze({ red: 0, green: 0, blue: 0, emotion: 'neutral' }),
+  listening: Object.freeze({ red: 0, green: 96, blue: 80, emotion: 'listening' }),
+  speaking: Object.freeze({ red: 24, green: 130, blue: 72, emotion: '' }),
+  error: Object.freeze({ red: 140, green: 24, blue: 24, emotion: 'sad' }),
+});
+const THINKING_PULSE_COLORS = Object.freeze([
+  Object.freeze({ red: 18, green: 48, blue: 150 }),
+  Object.freeze({ red: 0, green: 128, blue: 168 }),
+]);
+
+export function createHardwareController({ initialVolume = 70, devices, visionUrl = '', visionToken = '', thinkingPulseMs = 650 } = {}) {
   const hasExplicit = initialVolume !== '' && initialVolume !== null && initialVolume !== undefined && typeof initialVolume !== 'boolean';
   const parsed = hasExplicit ? Number(initialVolume) : NaN;
   let volume = Number.isFinite(parsed) ? Math.max(0, Math.min(100, Math.round(parsed))) : 70;
   let seq = 1;
   const nextId = () => seq++;
+  const pulseTimers = new Map();
 
   const sendMcpToolCall = (device, name, args = {}) => {
     if (!device?.mcpSupported || device?.conn?.readyState !== 'open') return false;
     device.conn.sendJson(buildMcpRequest(nextId(), 'tools/call', { name, arguments: args }));
+    return true;
+  };
+
+  const stopPulse = (device) => {
+    const key = device?.id || device;
+    const timer = pulseTimers.get(key);
+    if (timer) {
+      clearInterval(timer);
+      pulseTimers.delete(key);
+    }
+  };
+
+  const stopAllPulses = () => {
+    for (const timer of pulseTimers.values()) clearInterval(timer);
+    pulseTimers.clear();
+  };
+
+  const setFeedbackState = (device, state, { emitEmotion = true } = {}) => {
+    if (!device || device?.conn?.readyState !== 'open') {
+      stopPulse(device);
+      return false;
+    }
+    stopPulse(device);
+    if (state === 'thinking') {
+      if (emitEmotion) device.conn.sendJson(buildEmotionMessage('thinking'));
+      let step = 0;
+      sendMcpToolCall(device, 'self.robot.set_led_color', THINKING_PULSE_COLORS[0]);
+      if (device.mcpSupported) {
+        const period = Math.max(150, Number(thinkingPulseMs) || 650);
+        const timer = setInterval(() => {
+          if (device?.conn?.readyState !== 'open') { stopPulse(device); return; }
+          step = (step + 1) % THINKING_PULSE_COLORS.length;
+          sendMcpToolCall(device, 'self.robot.set_led_color', THINKING_PULSE_COLORS[step]);
+        }, period);
+        timer.unref?.();
+        pulseTimers.set(device.id || device, timer);
+      }
+      return true;
+    }
+    const spec = LED_STATES[state] || LED_STATES.idle;
+    if (emitEmotion && spec.emotion) device.conn.sendJson(buildEmotionMessage(spec.emotion));
+    sendMcpToolCall(device, 'self.robot.set_led_color', { red: spec.red, green: spec.green, blue: spec.blue });
     return true;
   };
 
@@ -40,6 +94,9 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
     getVolume: () => volume,
     initMcp,
     syncDevice,
+    setFeedbackState,
+    stopPulse,
+    stopAllPulses,
     requestMcpPhoto(device, question = '') {
       return sendMcpToolCall(device, 'self.camera.take_photo', {
         question: String(question || 'Capture current camera frame.').trim().slice(0, 200),
@@ -86,6 +143,7 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
       if (targets.length === 0) return { ok: false, error: 'No connected StackChan devices.' };
       let syncedDevices = 0;
       for (const dev of targets) {
+        stopPulse(dev);
         if (sendMcpToolCall(dev, 'self.robot.set_led_color', { red: r, green: g, blue: b })) syncedDevices += 1;
       }
       return { ok: true, deviceCount: syncedDevices, red: r, green: g, blue: b };
@@ -110,6 +168,7 @@ export async function speakToDevice(
     audioCodec = null,
     downlinkPacing = true,
     downlinkPrebufferFrames = 5,
+    hardwareCtrl = null,
     lastDiagnostics = null,
     logger = console,
   } = {},
@@ -125,6 +184,7 @@ export async function speakToDevice(
   if (pan !== undefined && pan !== null && Number.isFinite(Number(pan)) && device?.usesStackChanFrames !== false) {
     device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_MOTION, { pan: Number(pan) }));
   }
+  hardwareCtrl?.setFeedbackState?.(device, emotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false });
   if (emotion) device.conn.sendJson(buildEmotionMessage(emotion));
   device.conn.sendJson(buildTtsState('start'));
 
@@ -201,7 +261,10 @@ export async function speakToDevice(
     }
     if (device.conn.readyState === 'open') {
       device.conn.sendJson(buildTtsState('stop'));
-      device.conn.sendJson(buildEmotionMessage('neutral'));
+      if (hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, 'idle');
+      else device.conn.sendJson(buildEmotionMessage('neutral'));
+    } else {
+      hardwareCtrl?.stopPulse?.(device);
     }
   }
   return { spokenSentences, sentPackets };
