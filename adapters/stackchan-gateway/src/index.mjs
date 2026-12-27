@@ -80,6 +80,9 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     defaultSessionId: config.defaultSessionId,
     sessionAliases: config.sessionAliases,
     sessionStateFile: config.sessionStateFile,
+    hubUrl: config.hubUrl,
+    authHeader: config.hubAuthHeader,
+    hostToken: config.hubHostToken,
     speechProvider,
     hubClient,
   });

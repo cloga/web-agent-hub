@@ -234,10 +234,10 @@ describe('parseWerewolfVoiceAction & buildHumanTurnPrompt', () => {
     assert.equal(parseWerewolfVoiceAction('我是真预言家', lastWordsGame).payload.action, 'last_words');
   });
 
-  it('parses vote with Chinese and Arabic numerals and hints on invalid targets', () => {
+  it('parses vote with Chinese and Arabic numerals and hints on invalid targets (real Hub shape without active)', () => {
     const voteGame = {
       isHumanTurn: true,
-      allowedActions: { active: true, action: 'vote', validTargets },
+      allowedActions: { action: 'vote', validTargets },
     };
     assert.match(buildHumanTurnPrompt(voteGame), /2号、3号、7号/);
 
@@ -258,11 +258,10 @@ describe('parseWerewolfVoiceAction & buildHumanTurnPrompt', () => {
     assert.match(invalid.error, /2号、3号、7号/);
   });
 
-  it('parses witch_action save, poison, and skip', () => {
+  it('parses witch_action save, poison, negation, double-use rejection, and skip', () => {
     const witchGame = {
       isHumanTurn: true,
       allowedActions: {
-        active: true,
         action: 'witch_action',
         canSave: true,
         canPoison: true,
@@ -273,6 +272,10 @@ describe('parseWerewolfVoiceAction & buildHumanTurnPrompt', () => {
       action: 'witch_action',
       save: true,
     });
+    assert.deepEqual(parseWerewolfVoiceAction('别毒3号，救人', witchGame).payload, {
+      action: 'witch_action',
+      save: true,
+    });
     assert.deepEqual(parseWerewolfVoiceAction('毒2号', witchGame).payload, {
       action: 'witch_action',
       poisonTargetSeatId: 'seat_2',
@@ -280,10 +283,13 @@ describe('parseWerewolfVoiceAction & buildHumanTurnPrompt', () => {
     assert.deepEqual(parseWerewolfVoiceAction('不用药水', witchGame).payload, {
       action: 'witch_action',
     });
+    const doubleUse = parseWerewolfVoiceAction('救人并且毒3号', witchGame);
+    assert.equal(doubleUse.ok, false);
+    assert.equal(doubleUse.code, 'WITCH_DOUBLE_USE');
 
     const noSaveGame = {
       isHumanTurn: true,
-      allowedActions: { active: true, action: 'witch_action', canSave: false, canPoison: false, validTargets },
+      allowedActions: { action: 'witch_action', canSave: false, canPoison: false, validTargets },
     };
     assert.equal(parseWerewolfVoiceAction('救人', noSaveGame).ok, false);
   });
@@ -393,12 +399,12 @@ describe('createWerewolfController', () => {
     assert.equal(stepCalls, 1);
     assert.equal(spoken.length, 3);
 
-    // Voice action submits vote
+    // Voice action submits vote with required integer revision
     const voiceRes = await controller.handleVoiceInput('投三号');
     assert.equal(voiceRes.ok, true);
     assert.equal(voiceRes.handled, true);
     assert.equal(voiceRes.action, 'vote');
-    assert.deepEqual(submitted, [{ action: 'vote', targetSeatId: 'seat_3' }]);
+    assert.deepEqual(submitted, [{ action: 'vote', targetSeatId: 'seat_3', revision: 2 }]);
 
     // Voice exit unbinds cleanly
     const exitRes = await controller.handleVoiceInput('退出狼人杀');
@@ -406,5 +412,30 @@ describe('createWerewolfController', () => {
     assert.equal(exitRes.unbound, true);
     assert.equal(controller.isActive(), false);
     assert.equal(controller.getState().active, false);
+  });
+
+  it('aborts in-flight bindGame when unbindGame runs concurrently without leaking timers', async () => {
+    const deferred = Promise.withResolvers();
+    let aborted = false;
+    const mockClient = {
+      async getGame(_id, { signal } = {}) {
+        signal?.addEventListener('abort', () => { aborted = true; });
+        return deferred.promise;
+      },
+      async stepGame() { throw new Error('should not step'); },
+      async submitHumanAction() { throw new Error('should not submit'); },
+    };
+    const controller = createWerewolfController({
+      werewolfClient: mockClient,
+      speakItem: async () => {},
+      pollIntervalMs: 50,
+    });
+    const bindPromise = controller.bindGame('game_race_1');
+    controller.unbindGame();
+    assert.equal(aborted, true);
+    deferred.resolve(makeSampleGame({ gameId: 'game_race_1' }));
+    const res = await bindPromise;
+    assert.equal(res.ok, false);
+    assert.equal(controller.isActive(), false);
   });
 });
