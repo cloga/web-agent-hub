@@ -614,7 +614,34 @@ test('LAN relays collapse into canonical physical StackChan, fan out config, and
   assert.deepEqual(hbDell.commands.map((c) => c.action), ['set_volume', 'speak']);
   assert.deepEqual(hbHome.commands.map((c) => c.action), ['set_volume']);
 
-  // Newly booted LAN relay with needsConfigRestore inherits canonical StackChan's desiredConfig
+  // Offline canonical primary must NOT shadow fresh live fields reported by the active online relay
+  await recordDeviceHeartbeat(store, {
+    hostId: 'dell-7400',
+    now: now + 800,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      displayName: 'StackChan (dell-7400 LAN)',
+      lanUrl: 'http://192.168.1.50:18790',
+      volume: 55,
+      speechProvider: 'volcengine',
+      activeSession: { sessionId: 's_live', alias: 'Live Session' },
+      connectedHardware: [{ id: 'aa:bb:cc:dd:ee:ff', mode: 'idle', listening: false, lastSeenAt: new Date(now + 800).toISOString() }],
+    },
+  });
+  const afterLiveUpdate = await handleGetDevices({ headers: ownerHeaders });
+  assert.equal(afterLiveUpdate.status, 200);
+  assert.equal(afterLiveUpdate.jsonBody.devices[0].volume, 55);
+  assert.equal(afterLiveUpdate.jsonBody.devices[0].speechProvider, 'volcengine');
+  assert.equal(afterLiveUpdate.jsonBody.devices[0].activeSession?.sessionId, 's_live');
+
+  // Security: newly booted LAN relay with needsConfigRestore inherits ONLY non-privileged prefs (volume/speech/relayMode),
+  // NEVER authorizedGrant or grant-backed computeBinding/activeSession from canonical StackChan
+  const ownerSess = await store.createSession({ memberId: 'owner', hostId: 'dell-7400', title: 'Owner Secret Session' });
+  await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan' },
+    json: async () => ({ action: 'bind_session', payload: { sessionId: ownerSess.sessionId } }),
+  });
   const hbNewRelay = await recordDeviceHeartbeat(store, {
     hostId: 'new-nuc',
     now: now + 1000,
@@ -627,5 +654,9 @@ test('LAN relays collapse into canonical physical StackChan, fan out config, and
   });
   assert.equal(hbNewRelay.ok, true);
   assert.equal(hbNewRelay.restoreConfig?.volume, 55);
+  assert.equal(hbNewRelay.restoreConfig?.activeSession, undefined);
+  assert.equal(hbNewRelay.restoreConfig?.computeBinding, undefined);
+  const newRelaySnap = (await store.getDeviceRegistry()).value.devices['stackchan-new-nuc'];
+  assert.equal(newRelaySnap.authorizedGrant, null);
 });
 
