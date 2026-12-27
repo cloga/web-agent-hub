@@ -206,10 +206,25 @@
     );
   }
 
-  function scheduleAzurePoll(flowId, intervalSec, box, feedbackEl) {
+  function getLiveAzureDom() {
+    const card = getPanel()?.querySelector('.cv-card[data-key-id="azure_speech"]');
+    return {
+      box: card?.querySelector('[data-cv-azure-flow]') || null,
+      feedbackEl: card?.querySelector('.cv-feedback') || null,
+    };
+  }
+
+  function scheduleAzurePoll(flowId, intervalSec) {
     if (azurePollTimer) clearTimeout(azurePollTimer);
     azurePollTimer = setTimeout(async () => {
       if (!activeAzureFlow || activeAzureFlow.flowId !== flowId) return;
+      const { box, feedbackEl } = getLiveAzureDom();
+      if (activeAzureFlow.expiresAt && Date.now() >= activeAzureFlow.expiresAt) {
+        stopAzureFlow();
+        if (box && feedbackEl) renderAzureDeviceFlowBox(box, feedbackEl);
+        if (feedbackEl) { feedbackEl.className = 'cv-feedback is-error'; feedbackEl.textContent = '设备码已过期，请重新发起登录。'; }
+        return;
+      }
       try {
         const resp = await fetch('/api/capabilities/azure-speech/poll', {
           method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
@@ -217,15 +232,17 @@
         });
         const data = await resp.json().catch(() => ({}));
         if (!activeAzureFlow || activeAzureFlow.flowId !== flowId) return;
+        const live = getLiveAzureDom();
         if (!resp.ok || !data.ok) {
           stopAzureFlow();
-          renderAzureDeviceFlowBox(box, feedbackEl);
-          feedbackEl.className = 'cv-feedback is-error';
-          feedbackEl.textContent = data.error || `Azure 登录失败（HTTP ${resp.status}）`;
+          if (live.box && live.feedbackEl) renderAzureDeviceFlowBox(live.box, live.feedbackEl);
+          if (live.feedbackEl) { live.feedbackEl.className = 'cv-feedback is-error'; live.feedbackEl.textContent = data.error || `Azure 登录失败（HTTP ${resp.status}）`; }
           return;
         }
+        activeAzureFlow.errorCount = 0;
         if (data.status === 'pending') {
-          scheduleAzurePoll(flowId, Math.max(3, Number(data.interval) || intervalSec), box, feedbackEl);
+          if (data.flowId) activeAzureFlow.flowId = data.flowId;
+          scheduleAzurePoll(activeAzureFlow.flowId, Math.max(3, Number(data.interval) || intervalSec));
           return;
         }
         if (data.status === 'imported') {
@@ -236,16 +253,24 @@
           return;
         }
         if (data.status === 'select_resource') {
-          activeAzureFlow = { ...activeAzureFlow, stage: 'select_resource', resources: data.resources || [] };
-          renderAzureDeviceFlowBox(box, feedbackEl);
+          activeAzureFlow = { ...activeAzureFlow, flowId: data.flowId || activeAzureFlow.flowId, stage: 'select_resource', resources: data.resources || [] };
+          if (live.box && live.feedbackEl) renderAzureDeviceFlowBox(live.box, live.feedbackEl);
           return;
         }
         stopAzureFlow();
-        renderAzureDeviceFlowBox(box, feedbackEl);
-        feedbackEl.className = 'cv-feedback is-error';
-        feedbackEl.textContent = data.error || '未找到可用的 Azure Speech 资源';
+        if (live.box && live.feedbackEl) renderAzureDeviceFlowBox(live.box, live.feedbackEl);
+        if (live.feedbackEl) { live.feedbackEl.className = 'cv-feedback is-error'; live.feedbackEl.textContent = data.error || '未找到可用的 Azure Speech 资源'; }
       } catch {
-        scheduleAzurePoll(flowId, Math.min(15, intervalSec + 2), box, feedbackEl);
+        if (!activeAzureFlow || activeAzureFlow.flowId !== flowId) return;
+        activeAzureFlow.errorCount = (activeAzureFlow.errorCount || 0) + 1;
+        if (activeAzureFlow.errorCount >= 5) {
+          stopAzureFlow();
+          const live = getLiveAzureDom();
+          if (live.box && live.feedbackEl) renderAzureDeviceFlowBox(live.box, live.feedbackEl);
+          if (live.feedbackEl) { live.feedbackEl.className = 'cv-feedback is-error'; live.feedbackEl.textContent = '网络持续中断，已停止轮询，请重试。'; }
+          return;
+        }
+        scheduleAzurePoll(flowId, Math.min(15, intervalSec + 2));
       }
     }, Math.max(3, Number(intervalSec) || 5) * 1000);
   }
@@ -309,6 +334,7 @@
       flowBox.dataset.cvAzureFlow = 'true';
       importBtn.addEventListener('click', async () => {
         stopAzureFlow();
+        renderAzureDeviceFlowBox(flowBox, feedbackEl);
         importBtn.disabled = true;
         feedbackEl.className = 'cv-feedback';
         feedbackEl.textContent = '正在向 Microsoft Entra ID 申请设备码…';
@@ -327,11 +353,13 @@
             flowId: data.flowId,
             userCode: data.userCode,
             verificationUri: data.verificationUri,
+            expiresAt: Date.now() + Math.max(60, Number(data.expiresIn) || 900) * 1000,
+            errorCount: 0,
           };
           renderAzureDeviceFlowBox(flowBox, feedbackEl);
           feedbackEl.className = 'cv-feedback';
           feedbackEl.textContent = '请在浏览器输入上方设备码完成 Azure 登录，Hub 将自动拉取并加密保存 Speech Key…';
-          scheduleAzurePoll(data.flowId, data.interval || 5, flowBox, feedbackEl);
+          scheduleAzurePoll(data.flowId, data.interval || 5);
         } catch {
           feedbackEl.className = 'cv-feedback is-error';
           feedbackEl.textContent = '网络错误，未能发起 Azure 登录';
@@ -534,8 +562,10 @@
     for (const id of ['admin-modal', 'settings-modal']) {
       const modal = document.getElementById(id);
       if (!modal) continue;
-      new MutationObserver(() => { if (!modal.classList.contains('hidden')) refresh(); })
-        .observe(modal, { attributes: true, attributeFilter: ['class'] });
+      new MutationObserver(() => {
+        if (modal.classList.contains('hidden')) stopAzureFlow();
+        else refresh();
+      }).observe(modal, { attributes: true, attributeFilter: ['class'] });
     }
     for (const id of ['devices-btn', 'settings-btn', 'tab-btn-auth']) {
       document.getElementById(id)?.addEventListener('click', () => setTimeout(() => refresh(), 0));

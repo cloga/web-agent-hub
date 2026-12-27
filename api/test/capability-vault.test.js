@@ -454,14 +454,30 @@ test('Azure Speech Device Code Flow: owner-only, single-resource auto-import, mu
   assert.ok(!JSON.stringify(p2.jsonBody).includes('imported-azure-speech-key-9999'));
   assert.ok(!JSON.stringify(p2.jsonBody).includes('arm-temp-token-1'));
 
-  // Key is encrypted in Vault and masked on list; flow is discarded
+  // Key is encrypted in Vault and masked on list; expired/tampered flow tokens are rejected
   const listAfter = await handleListCapabilityKeys(makeReq({ memberId: 'owner', env }), { store, env });
   const azEntry = listAfter.jsonBody.keys.find((k) => k.keyId === 'azure_speech');
   assert.equal(azEntry.configured, true);
   assert.equal(azEntry.fields.region, 'eastasia');
   assert.equal(azEntry.fields.key, 'imp****9999');
-  const p3 = await handleAzureSpeechPoll(makeReq({ memberId: 'owner', body: { flowId: dcRes.jsonBody.flowId }, env }), { store, env, fetchImpl: singleFetch });
-  assert.equal(p3.status, 404);
+  const pExpired = await handleAzureSpeechPoll(
+    makeReq({ memberId: 'owner', body: { flowId: dcRes.jsonBody.flowId }, env }),
+    { store, env, fetchImpl: singleFetch, now: Date.now() + 20 * 60 * 1000 },
+  );
+  assert.equal(pExpired.status, 410);
+  const pTampered = await handleAzureSpeechPoll(
+    makeReq({ memberId: 'owner', body: { flowId: `${dcRes.jsonBody.flowId}x` }, env }),
+    { store, env, fetchImpl: singleFetch },
+  );
+  assert.equal(pTampered.status, 400);
+
+  // Upstream network failure returns structured 502 (never throws uncaught 500)
+  const netErr = await handleAzureSpeechDeviceCode(
+    makeReq({ memberId: 'owner', env }),
+    { env, fetchImpl: async () => { throw new Error('ETIMEDOUT'); } },
+  );
+  assert.equal(netErr.status, 502);
+  assert.equal(netErr.jsonBody.ok, false);
 
   // 2) Multi-resource select & import flow
   const resId2 = `/subscriptions/${subId}/resourceGroups/rg-speech/providers/Microsoft.CognitiveServices/accounts/my-speech-2`;
@@ -499,10 +515,10 @@ test('Azure Speech Device Code Flow: owner-only, single-resource auto-import, mu
   assert.equal(pm.jsonBody.resources.length, 2);
 
   // Reject arbitrary ARM resourceId not in discovered list
-  const badImport = await handleAzureSpeechImport(makeReq({ memberId: 'owner', body: { flowId: dc2.jsonBody.flowId, resourceId: '/subscriptions/evil' }, env }), { store, env, fetchImpl: multiFetch });
+  const badImport = await handleAzureSpeechImport(makeReq({ memberId: 'owner', body: { flowId: pm.jsonBody.flowId, resourceId: '/subscriptions/evil' }, env }), { store, env, fetchImpl: multiFetch });
   assert.equal(badImport.status, 400);
 
-  const okImport = await handleAzureSpeechImport(makeReq({ memberId: 'owner', body: { flowId: dc2.jsonBody.flowId, resourceId: resId2 }, env }), { store, env, fetchImpl: multiFetch });
+  const okImport = await handleAzureSpeechImport(makeReq({ memberId: 'owner', body: { flowId: pm.jsonBody.flowId, resourceId: resId2 }, env }), { store, env, fetchImpl: multiFetch });
   assert.equal(okImport.status, 200);
   assert.equal(okImport.jsonBody.status, 'imported');
   assert.equal(okImport.jsonBody.resource.location, 'westus2');
