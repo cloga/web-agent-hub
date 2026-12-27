@@ -507,6 +507,60 @@ test('bind_compute persists computeBinding, reports in heartbeat, auto-creates s
   assert.equal(hbPayloads[1].computeBinding.model, 'gpt-5.3-codex');
   assert.equal(hbPayloads[1].computeBinding.contextTier, 'default');
   assert.equal(hbPayloads[1].computeBinding.toolPolicy, 'full_with_approval');
+
+  // Verify cold-start empty gateway requests needsConfigRestore=true and applies Hub restoreConfig before commands
+  let restoredProvider = 'auto';
+  let restoredVoice = '';
+  const freshGateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    hubClient,
+    speechProvider: {
+      configured: true,
+      getProvider: () => restoredProvider,
+      getVoice: () => restoredVoice,
+      setProvider: (p, opts = {}) => {
+        restoredProvider = p;
+        if (opts.voice !== undefined) restoredVoice = opts.voice;
+        return { ok: true, provider: restoredProvider, voice: restoredVoice };
+      },
+    },
+  });
+  const restoreHbs = [];
+  const restoreSync = createHubDeviceSync({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'tok',
+    deviceId: 'stackchan-cloud',
+    gateway: freshGateway,
+    fetchImpl: async (_url, init = {}) => {
+      restoreHbs.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ...(restoreHbs.length === 1 ? {
+            restoreConfig: {
+              computeBinding: { hostId: 'home-dsh', sessionId: 's_restored_1', model: 'gemini-4-neon', reasoningEffort: 'low', contextTier: 'default', toolPolicy: 'full_with_approval' },
+              speechProvider: 'azure',
+              speechVoice: 'zh-CN-XiaoshuangNeural',
+              volume: 55,
+            },
+            commands: [{ id: 'c_override', action: 'set_volume', payload: { volume: 35 } }],
+          } : { commands: [] }),
+        }),
+      };
+    },
+  });
+  await restoreSync.beat();
+  await restoreSync.beat();
+  assert.equal(restoreHbs[0].needsConfigRestore, true);
+  assert.equal(restoreHbs[1].needsConfigRestore, undefined);
+  assert.equal(restoreHbs[1].computeBinding.hostId, 'home-dsh');
+  assert.equal(restoreHbs[1].computeBinding.sessionId, 's_restored_1');
+  assert.equal(restoreHbs[1].computeBinding.toolPolicy, 'full_with_approval');
+  assert.equal(restoreHbs[1].speechProvider, 'azure');
+  assert.equal(restoreHbs[1].speechVoice, 'zh-CN-XiaoshuangNeural');
+  assert.equal(restoreHbs[1].volume, 35);
 });
 
 test('audioCodec: Ogg Opus pack/extract round-trip, uplink/downlink transcoding, and /xiaozhi/ota/ wireless firmware OTA', async () => {

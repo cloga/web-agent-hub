@@ -414,6 +414,27 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   assert.equal(hbInvalidProvider.jsonBody.device.speechVoice, 'zh-CN-YunxiNeural');
   assert.equal(hbInvalidProvider.jsonBody.commands.length, 3);
 
+  // Cold-start stateless container heartbeat with needsConfigRestore=true receives desiredConfig and does not wipe saved state
+  const hbColdStart = await handlePostDeviceHeartbeat({
+    headers: hostHeaders,
+    json: async () => ({
+      needsConfigRestore: true,
+      activeSession: null,
+      computeBinding: null,
+      speechProvider: 'auto',
+      speechVoice: '',
+      volume: 70,
+    }),
+  });
+  assert.equal(hbColdStart.status, 200);
+  assert.equal(hbColdStart.jsonBody.restoreConfig?.computeBinding?.hostId, 'home-dsh');
+  assert.equal(hbColdStart.jsonBody.restoreConfig?.computeBinding?.toolPolicy, 'full_with_approval');
+  assert.equal(hbColdStart.jsonBody.restoreConfig?.speechProvider, 'volcengine');
+  assert.equal(hbColdStart.jsonBody.restoreConfig?.speechVoice, 'zh-CN-YunxiNeural');
+  assert.equal(hbColdStart.jsonBody.restoreConfig?.volume, 45);
+  assert.equal(hbColdStart.jsonBody.device.computeBinding?.hostId, 'home-dsh');
+  assert.equal(hbColdStart.jsonBody.device.volume, 45);
+
   // DELETE /api/devices/{deviceId}: enforces Owner auth, validates ID, removes device cleanly
   assert.equal((await handleDeleteDevice({ headers: {}, params: { deviceId: 'pi-host' } })).status, 401);
   assert.equal((await handleDeleteDevice({ headers: kidHeaders, params: { deviceId: 'pi-host' } })).status, 403);

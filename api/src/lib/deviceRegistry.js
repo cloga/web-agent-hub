@@ -190,6 +190,111 @@ function sanitizeAuthorizedGrant(raw) {
   };
 }
 
+function sanitizeDesiredConfig(raw) {
+  if (!isPlainObject(raw)) return null;
+  const computeBinding = sanitizeComputeBinding(raw.computeBinding);
+  const activeSession = sanitizeActiveSession(raw.activeSession);
+  const speechProvider = sanitizeSpeechProvider(raw.speechProvider);
+  const speechVoice = sanitizeSpeechVoice(raw.speechVoice);
+  const volume = sanitizeVolume(raw.volume);
+  if (!computeBinding && !activeSession && !speechProvider && !speechVoice && volume === null) return null;
+  return {
+    ...(computeBinding ? { computeBinding } : {}),
+    ...(activeSession ? { activeSession } : {}),
+    ...(speechProvider ? { speechProvider } : {}),
+    ...(speechVoice ? { speechVoice } : {}),
+    ...(volume !== null ? { volume } : {}),
+  };
+}
+
+function mergeDesiredConfigFromCommand(existingRaw, action, payload) {
+  const cur = sanitizeDesiredConfig(existingRaw) || {};
+  if (action === 'bind_compute') {
+    const nextBinding = sanitizeComputeBinding(payload);
+    const nextSession = payload?.sessionId ? sanitizeActiveSession({ sessionId: payload.sessionId }) : null;
+    return sanitizeDesiredConfig({
+      ...cur,
+      computeBinding: nextBinding,
+      activeSession: nextSession,
+    });
+  }
+  if (action === 'bind_session' && payload?.sessionId) {
+    const nextSession = sanitizeActiveSession({ sessionId: payload.sessionId, alias: payload.alias || '' });
+    const nextBinding = cur.computeBinding ? { ...cur.computeBinding, sessionId: payload.sessionId } : null;
+    return sanitizeDesiredConfig({
+      ...cur,
+      ...(nextBinding ? { computeBinding: nextBinding } : {}),
+      activeSession: nextSession,
+    });
+  }
+  if (action === 'set_speech_provider') {
+    return sanitizeDesiredConfig({
+      ...cur,
+      speechProvider: payload?.provider || '',
+      ...(payload?.voice !== undefined ? { speechVoice: payload.voice || '' } : {}),
+    });
+  }
+  if (action === 'set_volume') {
+    return sanitizeDesiredConfig({
+      ...cur,
+      volume: payload?.volume,
+    });
+  }
+  return sanitizeDesiredConfig(cur);
+}
+
+function updateDesiredConfigSession(existingRaw, { previousSessionId = '', nextSessionId = '' } = {}) {
+  const cur = sanitizeDesiredConfig(existingRaw);
+  const safeNext = sanitizeSafeId(nextSessionId);
+  if (!cur || !safeNext) return cur;
+  const safePrev = sanitizeSafeId(previousSessionId);
+  const next = { ...cur };
+  if (!safePrev || cur.activeSession?.sessionId === safePrev || !cur.activeSession?.sessionId) {
+    next.activeSession = { sessionId: safeNext, alias: cur.activeSession?.alias || 'stackchan' };
+  }
+  if (cur.computeBinding && (!safePrev || cur.computeBinding.sessionId === safePrev || !cur.computeBinding.sessionId)) {
+    next.computeBinding = { ...cur.computeBinding, sessionId: safeNext };
+  }
+  return sanitizeDesiredConfig(next);
+}
+
+function resolveRestoreConfig(existing) {
+  if (!existing || typeof existing !== 'object') return null;
+  const stored = sanitizeDesiredConfig(existing.desiredConfig);
+  if (stored) {
+    const grantPolicy = existing.authorizedGrant?.toolPolicy || '';
+    if (stored.computeBinding && grantPolicy) {
+      return { ...stored, computeBinding: { ...stored.computeBinding, toolPolicy: grantPolicy } };
+    }
+    return stored;
+  }
+  // Fallback for pre-existing records without desiredConfig: only restore bindings backed by server authorizedGrant
+  const grant = sanitizeAuthorizedGrant(existing.authorizedGrant);
+  const fallback = {};
+  if (grant) {
+    const sid = grant.allowedSessionId || grant.createdSessionId || '';
+    if (grant.allowedHostId || sid) {
+      const prevCb = sanitizeComputeBinding(existing.computeBinding) || {};
+      fallback.computeBinding = {
+        hostId: grant.allowedHostId || prevCb.hostId || '',
+        sessionId: sid,
+        model: prevCb.model || '',
+        reasoningEffort: prevCb.reasoningEffort || '',
+        contextTier: prevCb.contextTier || '',
+        toolPolicy: grant.toolPolicy || 'safe_readonly',
+      };
+    }
+    if (sid) fallback.activeSession = { sessionId: sid, alias: existing.activeSession?.alias || '' };
+  }
+  const sp = sanitizeSpeechProvider(existing.speechProvider);
+  const sv = sanitizeSpeechVoice(existing.speechVoice);
+  const vol = sanitizeVolume(existing.volume);
+  if (sp) fallback.speechProvider = sp;
+  if (sv) fallback.speechVoice = sv;
+  if (vol !== null) fallback.volume = vol;
+  return sanitizeDesiredConfig(fallback);
+}
+
 const normalizeRegistry = (raw) => ({ devices: isPlainObject(raw?.devices) ? { ...raw.devices } : {} });
 
 function isCommandFresh(cmd, now) {
@@ -353,6 +458,8 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
     const lastHardwareSeenAt = connectedHardware.length > 0
       ? new Date(now).toISOString()
       : (bodyLastHw && (!prevLastHw || Date.parse(bodyLastHw) >= Date.parse(prevLastHw)) ? bodyLastHw : prevLastHw);
+    const wantsRestore = body?.needsConfigRestore === true;
+    const restoreConfig = wantsRestore ? resolveRestoreConfig(existing) : null;
     const record = {
       deviceId,
       hostId: safeHostId || deviceId,
@@ -362,22 +469,30 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       bundleSha: cleanText(body?.bundleSha, 64),
       connectedHardware,
       lastHardwareSeenAt,
-      activeSession: sanitizeActiveSession(body?.activeSession),
-      computeBinding: sanitizeComputeBinding(body?.computeBinding),
+      activeSession: restoreConfig?.activeSession ?? sanitizeActiveSession(body?.activeSession),
+      computeBinding: restoreConfig?.computeBinding ?? sanitizeComputeBinding(body?.computeBinding),
       werewolf: sanitizeWerewolf(body?.werewolf),
       stage: sanitizeStage(body?.stage),
       lanUrl: sanitizeLanUrl(body?.lanUrl),
-      speechProvider: sanitizeSpeechProvider(body?.speechProvider),
-      speechVoice: sanitizeSpeechVoice(body?.speechVoice),
-      volume: sanitizeVolume(body?.volume),
+      speechProvider: restoreConfig?.speechProvider || sanitizeSpeechProvider(body?.speechProvider),
+      speechVoice: restoreConfig?.speechVoice ?? sanitizeSpeechVoice(body?.speechVoice),
+      volume: restoreConfig?.volume !== undefined ? restoreConfig.volume : sanitizeVolume(body?.volume),
       voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),
       updateStatus: sanitizeUpdateStatus(body?.updateStatus),
       authorizedGrant: sanitizeAuthorizedGrant(existing?.authorizedGrant),
+      desiredConfig: sanitizeDesiredConfig(existing?.desiredConfig),
       lastSeenAt: new Date(now).toISOString(),
       pendingCommands: [],
     };
     registry.devices[deviceId] = record;
-    if (await store.saveDeviceRegistry(current?.etag, registry)) return { ok: true, device: projectDevice(record, now), commands };
+    if (await store.saveDeviceRegistry(current?.etag, registry)) {
+      return {
+        ok: true,
+        device: projectDevice(record, now),
+        commands,
+        ...(restoreConfig ? { restoreConfig } : {}),
+      };
+    }
   }
   return { ok: false, status: 409, error: 'Device registry updated concurrently. Please retry.' };
 }
@@ -425,9 +540,11 @@ async function enqueueDeviceCommand(store, { deviceId, action, payload = {}, req
     const nextGrant = authorizedGrant !== undefined
       ? sanitizeAuthorizedGrant(authorizedGrant)
       : sanitizeAuthorizedGrant(existing.authorizedGrant);
+    const nextDesiredConfig = mergeDesiredConfigFromCommand(existing.desiredConfig, action, checked.payload);
     registry.devices[safeDeviceId] = {
       ...existing,
       authorizedGrant: nextGrant,
+      desiredConfig: nextDesiredConfig,
       pendingCommands: [...fresh, command].slice(-MAX_PENDING_COMMANDS_PER_DEVICE),
     };
     if (await store.saveDeviceRegistry(current?.etag, registry)) {
@@ -460,6 +577,7 @@ async function recordDeviceCreatedSession(store, { hostId, deviceId, sessionId, 
         createdSessionId: safeSessionId,
         updatedAt: new Date(now).toISOString(),
       },
+      desiredConfig: updateDesiredConfigSession(existing.desiredConfig, { nextSessionId: safeSessionId }),
     };
     if (await store.saveDeviceRegistry(current?.etag, registry)) {
       return { ok: true, sessionId: safeSessionId };
@@ -492,6 +610,7 @@ async function recordDeviceRolloverSession(store, { hostId, deviceId, previousSe
         ...(matchesCreated ? { createdSessionId: safeNext } : {}),
         updatedAt: new Date(now).toISOString(),
       },
+      desiredConfig: updateDesiredConfigSession(existing.desiredConfig, { previousSessionId: safePrev, nextSessionId: safeNext }),
     };
     if (await store.saveDeviceRegistry(current?.etag, registry)) {
       return { ok: true, sessionId: safeNext };
@@ -524,6 +643,7 @@ async function migrateMemberDeviceRolloverGrants(store, { memberId, previousSess
           ...(matchesCreated ? { createdSessionId: safeNext } : {}),
           updatedAt: new Date(now).toISOString(),
         },
+        desiredConfig: updateDesiredConfigSession(existing.desiredConfig, { previousSessionId: safePrev, nextSessionId: safeNext }),
       };
       migrated += 1;
     }

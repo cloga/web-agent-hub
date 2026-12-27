@@ -29,6 +29,28 @@ export function createHubDeviceSync({
   let timer = null;
   let inFlight = false;
   let stopped = false;
+  let configRestored = false;
+
+  async function applyRestoreConfig(cfg) {
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return false;
+    let applied = false;
+    if (cfg.computeBinding && (cfg.computeBinding.hostId || cfg.computeBinding.sessionId) && typeof gateway.bindCompute === 'function') {
+      const r = gateway.bindCompute(cfg.computeBinding);
+      if (r?.ok) applied = true;
+    } else if (cfg.activeSession?.sessionId && typeof gateway.bindSession === 'function') {
+      const r = gateway.bindSession(cfg.activeSession.sessionId, { alias: cfg.activeSession.alias || 'stackchan', reason: 'hub_restore' });
+      if (r?.ok) applied = true;
+    }
+    if ((cfg.speechProvider || cfg.speechVoice !== undefined) && typeof gateway.setSpeechProvider === 'function') {
+      const r = gateway.setSpeechProvider(cfg.speechProvider || 'auto', cfg.speechVoice !== undefined ? { voice: cfg.speechVoice } : {});
+      if (r?.ok) applied = true;
+    }
+    if (cfg.volume !== undefined && cfg.volume !== null && typeof gateway.setVolume === 'function') {
+      const r = gateway.setVolume(cfg.volume);
+      if (r?.ok) applied = true;
+    }
+    return applied;
+  }
 
   async function executeCommand(cmd) {
     const type = String(cmd?.type || cmd?.action || '').trim();
@@ -111,6 +133,8 @@ export function createHubDeviceSync({
 
     try {
       const status = gateway.getStatus();
+      const hasLocalBinding = Boolean(status?.computeBinding?.hostId || status?.activeSession?.sessionId);
+      const needsConfigRestore = !configRestored && !hasLocalBinding;
       const body = {
         deviceId: resolvedDeviceId,
         displayName: resolvedDisplayName,
@@ -129,6 +153,7 @@ export function createHubDeviceSync({
         volume: status?.volume ?? null,
         voiceCommands: status?.voiceCommands || null,
         updateStatus: status?.updateStatus ?? null,
+        ...(needsConfigRestore ? { needsConfigRestore: true } : {}),
       };
 
       const res = await fetchImpl(`${baseUrl}/api/devices/heartbeat`, {
@@ -152,6 +177,11 @@ export function createHubDeviceSync({
         data = await res.json();
       } catch {
         data = {};
+      }
+
+      configRestored = true;
+      if (needsConfigRestore && data?.restoreConfig) {
+        await applyRestoreConfig(data.restoreConfig);
       }
 
       const commands = Array.isArray(data?.commands) ? data.commands : [];
