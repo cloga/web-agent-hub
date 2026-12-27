@@ -135,13 +135,14 @@
         typeBtn.dataset.deviceTypeTrigger = kind;
         const iconEl = kind === 'camera' ? createCameraIcon() : createDeviceIcon();
         iconEl.classList.add('sidebar-device-type-icon');
-        const countText = items.length === 0
-          ? tNav('deviceCountZero', '0 台', '0')
-          : (onlineCount > 0
-            ? tNav('deviceCountOnline', '{0} 在线', '{0} online', onlineCount)
-            : tNav('deviceCountTotal', '{0} 台', '{0} total', items.length));
-        const countPill = createEl('span', `sidebar-device-type-count${onlineCount > 0 ? ' is-online' : ''}`, countText);
-        typeBtn.append(iconEl, createEl('span', 'sidebar-device-type-name', typeLabel), countPill);
+        const countEl = createEl('span', `sidebar-device-type-count${onlineCount > 0 ? ' is-online' : ''}`, String(items.length));
+        if (onlineCount > 0) {
+          const onlineDot = createEl('span', 'sidebar-device-type-dot');
+          onlineDot.setAttribute('aria-hidden', 'true');
+          typeBtn.append(iconEl, createEl('span', 'sidebar-device-type-name', typeLabel), onlineDot, countEl);
+        } else {
+          typeBtn.append(iconEl, createEl('span', 'sidebar-device-type-name', typeLabel), countEl);
+        }
         typeBtn.addEventListener('click', (e) => {
           e.stopPropagation();
           closeMobileSidebarIfOpen();
