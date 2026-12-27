@@ -214,7 +214,17 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   assert.equal(hbRes.jsonBody.device.speechProvider, 'volcengine');
   assert.equal(hbRes.jsonBody.device.connectedHardware.length, 1);
   assert.equal(hbRes.jsonBody.device.connectedHardware[0].id, 'stackchan_1');
+  assert.ok(hbRes.jsonBody.device.lastHardwareSeenAt, 'records lastHardwareSeenAt when hardware is connected');
   assert.deepEqual(hbRes.jsonBody.commands, []);
+
+  // Subsequent idle heartbeat with empty connectedHardware preserves lastHardwareSeenAt and rejects far-future timestamps
+  const hbIdle = await handlePostDeviceHeartbeat({
+    headers: hostHeaders,
+    json: async () => ({ displayName: 'Living Room Stack-chan', connectedHardware: [], lastHardwareSeenAt: '2099-01-01T00:00:00.000Z' }),
+  });
+  assert.equal(hbIdle.status, 200);
+  assert.equal(hbIdle.jsonBody.device.connectedHardware.length, 0);
+  assert.equal(hbIdle.jsonBody.device.lastHardwareSeenAt, hbRes.jsonBody.device.lastHardwareSeenAt);
 
   // Cross-host takeover of another host's deviceId is rejected with 403
   const otherHostRes = await recordDeviceHeartbeat(store, {

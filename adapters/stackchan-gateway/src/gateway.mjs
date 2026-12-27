@@ -69,6 +69,7 @@ export function createStackChanGateway(options = {}) {
   const allowedMacSet = parseAllowedMacSet(allowedDeviceMacs);
   const stage = stageHub || createStageHub({ mediaDir: stageMediaDir });
   const devices = new Map();
+  let lastHardwareSeenAt = '';
   const {
     getPipelineMode,
     setPipelineMode,
@@ -171,6 +172,7 @@ export function createStackChanGateway(options = {}) {
         lastVadReason: d.lastVadReason || '',
         lastSeenAt: d.lastSeenAt,
       })),
+      lastHardwareSeenAt: lastHardwareSeenAt || '',
       activeSession: sessionRouter.getActiveSession(),
       computeBinding: typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null,
       visionStats: visionBuffer.stats(),
@@ -565,6 +567,7 @@ export function createStackChanGateway(options = {}) {
 
   function handleDeviceText(device, rawText) {
     device.lastSeenAt = new Date().toISOString();
+    lastHardwareSeenAt = device.lastSeenAt;
     const msg = parseXiaozhiJson(rawText);
     if (!msg) return;
 
@@ -749,6 +752,7 @@ export function createStackChanGateway(options = {}) {
       lastSeenAt: new Date().toISOString(),
     };
     devices.set(id, device);
+    lastHardwareSeenAt = device.lastSeenAt;
     conn.on('text', (text) => handleDeviceText(device, text));
     conn.on('binary', (buf) => handleDeviceBinary(device, buf));
     conn.on('close', () => {

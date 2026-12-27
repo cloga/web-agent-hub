@@ -118,6 +118,7 @@ export function createHubDeviceSync({
         version: String(version || '0.1.0'),
         bundleSha: String(bundleSha || ''),
         connectedHardware: Array.isArray(status?.connectedDevices) ? status.connectedDevices : [],
+        lastHardwareSeenAt: status?.lastHardwareSeenAt || '',
         activeSession: status?.activeSession || null,
         computeBinding: status?.computeBinding || null,
         werewolf: status?.werewolf || null,

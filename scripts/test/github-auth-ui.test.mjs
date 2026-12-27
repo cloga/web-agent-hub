@@ -2325,7 +2325,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await page.locator('#messages-stage').evaluate((el) => el.classList.contains('hidden')), true);
         await popover.getByText('你好！我已经连上你的 Agent 了。', { exact: true }).waitFor();
         await popover.getByText('Dell 7400 StackChan', { exact: true }).waitFor();
-        await popover.getByText('在线', { exact: true }).waitFor();
+        await popover.getByText('对话中', { exact: true }).waitFor();
         await popover.getByText('已连 1 台 StackChan', { exact: true }).waitFor();
         await popover.getByText('v0.1.0', { exact: true }).waitFor();
         await popover.getByText('会话：客厅助手', { exact: true }).waitFor();
@@ -2528,6 +2528,10 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await stackchanGroup.locator('.sidebar-device-type-dot').count(), 1);
         assert.equal(await stackchanGroup.locator('.sidebar-device-row[data-device-id="stackchan-study"]').evaluate((el) => el.classList.contains('is-online')), true);
         assert.equal(await stackchanGroup.locator('.sidebar-device-row[data-device-id="stackchan-living"]').evaluate((el) => el.classList.contains('is-standby')), true);
+        // When an idle StackChan has a recent lastHardwareSeenAt, it shows calm Ready (is-ready) instead of amber Waiting (is-standby)
+        deviceList[1].lastHardwareSeenAt = new Date().toISOString();
+        await page.evaluate(() => window.DeviceControlUi.refresh());
+        assert.equal(await stackchanGroup.locator('.sidebar-device-row[data-device-id="stackchan-living"]').evaluate((el) => el.classList.contains('is-ready')), true);
         const camGroup = devicesSec.locator('.sidebar-device-type-group[data-device-type="camera"]');
         const camRow = camGroup.locator('.sidebar-device-row[data-device-id="cam-usb-01"]');
         assert.equal(await camRow.evaluate((el) => el.classList.contains('is-online')), true);
