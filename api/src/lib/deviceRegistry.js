@@ -10,6 +10,7 @@ const CAS_MAX_RETRIES = 4;
 const ALLOWED_DEVICE_COMMANDS = Object.freeze([
   'bind_session', 'bind_compute', 'bind_werewolf', 'unbind_werewolf', 'speak',
   'capture_photo', 'stage_show', 'stage_control', 'trigger_update', 'set_speech_provider', 'set_volume',
+  'move_head', 'set_led',
 ]);
 const ALLOWED_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
 const ALLOWED_REASONING_EFFORTS = Object.freeze(['', 'low', 'medium', 'high', 'xhigh', 'max']);
@@ -430,6 +431,33 @@ function sanitizeCommandPayload(action, rawPayload) {
       return { ok: false, error: 'volume must be a number between 0 and 100.' };
     }
     out.volume = Math.round(vol);
+  }
+  if (action === 'move_head') {
+    const parseOptNum = (v) => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '') ? Number(v) : NaN);
+    const yaw = out.yaw !== undefined ? parseOptNum(out.yaw) : NaN;
+    const pitch = out.pitch !== undefined ? parseOptNum(out.pitch) : NaN;
+    const hasYaw = out.yaw !== undefined;
+    const hasPitch = out.pitch !== undefined;
+    if (!hasYaw && !hasPitch) return { ok: false, error: 'move_head requires yaw or pitch.' };
+    if (hasYaw && (!Number.isFinite(yaw) || yaw < -128 || yaw > 128)) return { ok: false, error: 'yaw must be between -128 and 128.' };
+    if (hasPitch && (!Number.isFinite(pitch) || pitch < 0 || pitch > 90)) return { ok: false, error: 'pitch must be between 0 and 90.' };
+    if (hasYaw) out.yaw = Math.round(yaw);
+    if (hasPitch) out.pitch = Math.round(pitch);
+    if (out.speed !== undefined) {
+      const speed = parseOptNum(out.speed);
+      if (!Number.isFinite(speed) || speed < 100 || speed > 1000) return { ok: false, error: 'speed must be between 100 and 1000.' };
+      out.speed = Math.round(speed);
+    }
+  }
+  if (action === 'set_led') {
+    for (const ch of ['red', 'green', 'blue']) {
+      const raw = out[ch];
+      const val = typeof raw === 'number' || (typeof raw === 'string' && raw.trim() !== '') ? Number(raw) : NaN;
+      if (!Number.isFinite(val) || val < 0 || val > 168) {
+        return { ok: false, error: `${ch} must be a number between 0 and 168.` };
+      }
+      out[ch] = Math.round(val);
+    }
   }
   return { ok: true, payload: out };
 }

@@ -2,24 +2,52 @@ import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage
 import { extractSpokenSentences } from './spokenFilter.mjs';
 import { sendDownlinkAudio } from './audioCodec.mjs';
 
-export function createVolumeController({ initialVolume = 70, devices } = {}) {
+export function createHardwareController({ initialVolume = 70, devices, visionUrl = '', visionToken = '' } = {}) {
   const hasExplicit = initialVolume !== '' && initialVolume !== null && initialVolume !== undefined && typeof initialVolume !== 'boolean';
   const parsed = hasExplicit ? Number(initialVolume) : NaN;
   let volume = Number.isFinite(parsed) ? Math.max(0, Math.min(100, Math.round(parsed))) : 70;
   let seq = 1;
-  const syncDevice = (device, vol = volume) => {
-    if (device?.mcpSupported && device?.conn?.readyState === 'open') {
-      device.conn.sendJson(buildMcpRequest(seq++, 'tools/call', { name: 'self.audio_speaker.set_volume', arguments: { volume: vol } }));
-      return true;
-    }
-    return false;
+  const nextId = () => seq++;
+
+  const sendMcpToolCall = (device, name, args = {}) => {
+    if (!device?.mcpSupported || device?.conn?.readyState !== 'open') return false;
+    device.conn.sendJson(buildMcpRequest(nextId(), 'tools/call', { name, arguments: args }));
+    return true;
   };
+
+  const initMcp = (device) => {
+    if (!device?.mcpSupported || device?.conn?.readyState !== 'open') return false;
+    const capabilities = visionUrl
+      ? { vision: { url: visionUrl, ...(visionToken ? { token: visionToken } : {}) } }
+      : {};
+    device.conn.sendJson(buildMcpRequest(nextId(), 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities,
+      clientInfo: { name: 'web-agent-hub-stackchan-gateway', version: '0.1.0' },
+    }));
+    return true;
+  };
+
+  const syncDevice = (device, vol = volume) => sendMcpToolCall(device, 'self.audio_speaker.set_volume', { volume: vol });
+
+  const pickTargets = (deviceId = '') => {
+    if (!devices) return [];
+    const list = Array.from(devices.values()).filter((d) => d?.conn?.readyState === 'open');
+    return deviceId ? list.filter((d) => d.id === deviceId) : list;
+  };
+
   return {
     getVolume: () => volume,
+    initMcp,
     syncDevice,
+    requestMcpPhoto(device, question = '') {
+      return sendMcpToolCall(device, 'self.camera.take_photo', {
+        question: String(question || 'Capture current camera frame.').trim().slice(0, 200),
+      });
+    },
     setVolume(rawVolume) {
       const num = Number(rawVolume);
-      if (rawVolume === '' || rawVolume === null || rawVolume === undefined || !Number.isFinite(num)) {
+      if (rawVolume === '' || rawVolume === null || rawVolume === undefined || typeof rawVolume === 'boolean' || !Number.isFinite(num)) {
         return { ok: false, error: 'volume must be a number between 0 and 100.' };
       }
       volume = Math.max(0, Math.min(100, Math.round(num)));
@@ -27,8 +55,45 @@ export function createVolumeController({ initialVolume = 70, devices } = {}) {
       if (devices) { for (const dev of devices.values()) { if (syncDevice(dev, volume)) syncedDevices += 1; } }
       return { ok: true, volume, syncedDevices };
     },
+    moveHead({ yaw, pitch, speed = 150, deviceId = '' } = {}) {
+      const hasYaw = yaw !== undefined && yaw !== null && yaw !== '' && typeof yaw !== 'boolean' && Number.isFinite(Number(yaw));
+      const hasPitch = pitch !== undefined && pitch !== null && pitch !== '' && typeof pitch !== 'boolean' && Number.isFinite(Number(pitch));
+      if (!hasYaw && !hasPitch) return { ok: false, error: 'yaw or pitch is required.' };
+      const safeYaw = hasYaw ? Math.max(-128, Math.min(128, Math.round(Number(yaw)))) : -9999;
+      const safePitch = hasPitch ? Math.max(0, Math.min(90, Math.round(Number(pitch)))) : -9999;
+      const safeSpeed = Number.isFinite(Number(speed)) ? Math.max(100, Math.min(1000, Math.round(Number(speed)))) : 150;
+      const targets = pickTargets(deviceId);
+      if (targets.length === 0) return { ok: false, error: 'No connected StackChan devices.' };
+      let syncedDevices = 0;
+      for (const dev of targets) {
+        if (sendMcpToolCall(dev, 'self.robot.set_head_angles', { yaw: safeYaw, pitch: safePitch, speed: safeSpeed })) {
+          syncedDevices += 1;
+        } else if (dev?.usesStackChanFrames !== false) {
+          dev.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_MOTION, {
+            ...(hasYaw ? { pan: safeYaw } : {}),
+            ...(hasPitch ? { tilt: safePitch } : {}),
+          }));
+          syncedDevices += 1;
+        }
+      }
+      return { ok: true, deviceCount: syncedDevices, ...(hasYaw ? { yaw: safeYaw } : {}), ...(hasPitch ? { pitch: safePitch } : {}), speed: safeSpeed };
+    },
+    setLed({ red, green, blue, deviceId = '' } = {}) {
+      const nums = [red, green, blue].map((v) => (v !== '' && v !== null && v !== undefined && typeof v !== 'boolean' ? Number(v) : NaN));
+      if (nums.some((n) => !Number.isFinite(n))) return { ok: false, error: 'red, green, and blue (0-168) are required.' };
+      const [r, g, b] = nums.map((n) => Math.max(0, Math.min(168, Math.round(n))));
+      const targets = pickTargets(deviceId);
+      if (targets.length === 0) return { ok: false, error: 'No connected StackChan devices.' };
+      let syncedDevices = 0;
+      for (const dev of targets) {
+        if (sendMcpToolCall(dev, 'self.robot.set_led_color', { red: r, green: g, blue: b })) syncedDevices += 1;
+      }
+      return { ok: true, deviceCount: syncedDevices, red: r, green: g, blue: b };
+    },
   };
 }
+
+export const createVolumeController = createHardwareController;
 
 export async function speakToDevice(
   device,

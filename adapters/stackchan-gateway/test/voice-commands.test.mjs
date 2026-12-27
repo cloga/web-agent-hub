@@ -202,3 +202,35 @@ test('maybeAutoRolloverAfterTurn auto-rolls only StackChan-managed sessions usin
   assert.equal(r2.reason, 'not_auto_session');
   assert.equal(rolloverCalls.length, 1);
 });
+
+test('createHardwareController sends MCP initialize vision capability, head angles, LED, and take_photo', async () => {
+  const { createHardwareController } = await import('../src/deviceSpeaker.mjs');
+  const sent = [];
+  const dev = { id: 'sc-1', mcpSupported: true, conn: { readyState: 'open', sendJson: (m) => sent.push(m), sendBinary() {} } };
+  const ctrl = createHardwareController({
+    devices: new Map([['sc-1', dev]]),
+    visionUrl: 'https://gw.example.test/vision/explain',
+    visionToken: 'vis-tok',
+  });
+
+  assert.equal(ctrl.initMcp(dev), true);
+  assert.equal(sent[0].payload.method, 'initialize');
+  assert.deepEqual(sent[0].payload.params.capabilities.vision, {
+    url: 'https://gw.example.test/vision/explain',
+    token: 'vis-tok',
+  });
+
+  const headRes = ctrl.moveHead({ yaw: -30, pitch: 20, speed: 200 });
+  assert.equal(headRes.ok, true);
+  assert.equal(sent[1].payload.params.name, 'self.robot.set_head_angles');
+  assert.deepEqual(sent[1].payload.params.arguments, { yaw: -30, pitch: 20, speed: 200 });
+
+  const ledRes = ctrl.setLed({ red: 0, green: 120, blue: 168 });
+  assert.equal(ledRes.ok, true);
+  assert.equal(sent[2].payload.params.name, 'self.robot.set_led_color');
+  assert.deepEqual(sent[2].payload.params.arguments, { red: 0, green: 120, blue: 168 });
+
+  assert.equal(ctrl.requestMcpPhoto(dev, 'What is on the desk?'), true);
+  assert.equal(sent[3].payload.params.name, 'self.camera.take_photo');
+  assert.deepEqual(sent[3].payload.params.arguments, { question: 'What is on the desk?' });
+});

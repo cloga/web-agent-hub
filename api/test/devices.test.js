@@ -452,6 +452,54 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   assert.equal(hbLegacyRestore.jsonBody.restoreConfig?.computeBinding?.hostId, 'home-dsh');
   assert.equal(hbLegacyRestore.jsonBody.restoreConfig?.volume, 60);
 
+  // move_head and set_led validation + host adapter sensory-only device command access
+  assert.equal((await handlePostDeviceCommand({
+    headers: memberHeaders, params: { deviceId: 'pi-host' },
+    json: async () => ({ action: 'move_head', payload: { yaw: 200 } }),
+  })).status, 400);
+  assert.equal((await handlePostDeviceCommand({
+    headers: memberHeaders, params: { deviceId: 'pi-host' },
+    json: async () => ({ action: 'set_led', payload: { red: 200, green: 0, blue: 0 } }),
+  })).status, 400);
+  const directSession = await store.createSession({ memberId: 'owner', hostId: 'pi-host', title: 'Host Tool Test' });
+  const hostListRes = await handleGetDevices({
+    headers: hostHeaders,
+    url: `http://localhost/api/devices?sessionId=${directSession.sessionId}`,
+  });
+  assert.equal(hostListRes.status, 200);
+  assert.equal(hostListRes.jsonBody.devices.length, 1);
+  const hostMoveRes = await handlePostDeviceCommand({
+    headers: hostHeaders, params: { deviceId: 'pi-host' },
+    json: async () => ({ sessionId: directSession.sessionId, action: 'move_head', payload: { yaw: -35, pitch: 15, speed: 180 } }),
+  });
+  assert.equal(hostMoveRes.status, 202);
+  assert.deepEqual(hostMoveRes.jsonBody.command.payload, { yaw: -35, pitch: 15, speed: 180 });
+  const hostLedRes = await handlePostDeviceCommand({
+    headers: hostHeaders, params: { deviceId: 'pi-host' },
+    json: async () => ({ sessionId: directSession.sessionId, action: 'set_led', payload: { red: 0, green: 100, blue: 168 } }),
+  });
+  assert.equal(hostLedRes.status, 202);
+  assert.deepEqual(hostLedRes.jsonBody.command.payload, { red: 0, green: 100, blue: 168 });
+  // Host adapter must NOT invoke administrative commands like bind_compute or trigger_update, nor cross-session/prompt capture_photo
+  const hostAdminBlocked = await handlePostDeviceCommand({
+    headers: hostHeaders, params: { deviceId: 'pi-host' },
+    json: async () => ({ sessionId: directSession.sessionId, action: 'trigger_update', payload: {} }),
+  });
+  assert.equal(hostAdminBlocked.status, 403);
+  const hostCrossSessionCapture = await handlePostDeviceCommand({
+    headers: hostHeaders, params: { deviceId: 'pi-host' },
+    json: async () => ({ sessionId: directSession.sessionId, action: 'capture_photo', payload: { sessionId: 's_other_victim', prompt: 'inject' } }),
+  });
+  assert.equal(hostCrossSessionCapture.status, 403);
+  const hostSafeCapture = await handlePostDeviceCommand({
+    headers: hostHeaders, params: { deviceId: 'pi-host' },
+    json: async () => ({ sessionId: directSession.sessionId, action: 'capture_photo', payload: { prompt: 'must-be-stripped', question: 'desk' } }),
+  });
+  assert.equal(hostSafeCapture.status, 202);
+  assert.equal(hostSafeCapture.jsonBody.command.payload.sessionId, directSession.sessionId);
+  assert.equal('prompt' in hostSafeCapture.jsonBody.command.payload, false);
+  assert.equal(hostSafeCapture.jsonBody.command.payload.question, 'desk');
+
   // DELETE /api/devices/{deviceId}: enforces Owner auth, validates ID, removes device cleanly
   assert.equal((await handleDeleteDevice({ headers: {}, params: { deviceId: 'pi-host' } })).status, 401);
   assert.equal((await handleDeleteDevice({ headers: kidHeaders, params: { deviceId: 'pi-host' } })).status, 403);

@@ -9,7 +9,7 @@ import { createWerewolfClient } from './werewolfClient.mjs';
 import { createWerewolfController } from './werewolfBridge.mjs';
 import { createStageHub, parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
-import { speakToDevice as deliverSpeechToDevice, createVolumeController } from './deviceSpeaker.mjs';
+import { speakToDevice as deliverSpeechToDevice, createHardwareController } from './deviceSpeaker.mjs';
 import { createAutoListenVad } from './vad.mjs';
 import { getVoiceCommandCatalog, parseLayer1VoiceCommand, executeLayer1VoiceCommand, dispatchTurnWithPhaseFollow, maybeAutoRolloverAfterTurn } from './voiceCommands.mjs';
 import {
@@ -211,8 +211,10 @@ export function createStackChanGateway(options = {}) {
     return resolved;
   }
 
-  const volumeCtrl = createVolumeController({ initialVolume: options.initialVolume ?? process.env.STACKCHAN_SPEAKER_VOLUME, devices });
-  const { getVolume, setVolume } = volumeCtrl;
+  const visionBase = cleanPublicBaseUrl || lanUrl;
+  const visionUrl = visionBase ? `${visionBase.replace(/\/+$/, '')}/vision/explain` : '';
+  const hardwareCtrl = createHardwareController({ initialVolume: options.initialVolume ?? process.env.STACKCHAN_SPEAKER_VOLUME, devices, visionUrl, visionToken: cleanDeviceToken });
+  const { getVolume, setVolume, moveHead, setLed } = hardwareCtrl;
 
   function speakToDevice(device, text, opts = {}) {
     return deliverSpeechToDevice(device, text, {
@@ -339,19 +341,19 @@ export function createStackChanGateway(options = {}) {
     return res;
   }
 
-  async function capturePhoto({ seconds = 15, maxFrames = maxKeyframesPerTurn, prompt = '', sessionId = '', uploadToHub = false, deviceId = '' } = {}) {
-    let frames = visionBuffer.sampleFrames({ seconds, maxFrames });
-    let triggeredDeviceCapture = false;
-    if (frames.length === 0) {
-      const targets = selectTargetDevices(deviceId);
-      if (targets.length > 0 && supportsStackChanFrames(targets[0])) {
-        triggeredDeviceCapture = true;
-        targets[0].conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.AIMED_TAKE_PHOTO));
-        for (let i = 0; i < 10 && frames.length === 0; i += 1) {
-          await sleep(50);
-          frames = visionBuffer.sampleFrames({ seconds, maxFrames });
-        }
-      }
+  async function capturePhoto({ seconds = 15, maxFrames = maxKeyframesPerTurn, question = '', prompt = '', sessionId = '', uploadToHub = false, deviceId = '' } = {}) {
+    let frames = [], triggeredDeviceCapture = false;
+    const targets = selectTargetDevices(deviceId);
+    if (targets.length > 0 && targets[0].mcpSupported) {
+      const startedAt = Date.now();
+      triggeredDeviceCapture = hardwareCtrl.requestMcpPhoto(targets[0], question || prompt);
+      for (let i = 0; i < 40 && frames.length === 0; i += 1) { await sleep(60); frames = visionBuffer.sampleFrames({ seconds, maxFrames }).filter((f) => f.ts >= startedAt); }
+    }
+    if (frames.length === 0) frames = visionBuffer.sampleFrames({ seconds, maxFrames });
+    if (frames.length === 0 && targets.length > 0 && !targets[0].mcpSupported && supportsStackChanFrames(targets[0])) {
+      triggeredDeviceCapture = true;
+      targets[0].conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.AIMED_TAKE_PHOTO));
+      for (let i = 0; i < 10 && frames.length === 0; i += 1) { await sleep(50); frames = visionBuffer.sampleFrames({ seconds, maxFrames }); }
     }
     const result = {
       ok: true,
@@ -596,7 +598,7 @@ export function createStackChanGateway(options = {}) {
           frame_duration: device.audioFrameDurationMs || 60,
         },
       }));
-      if (device.mcpSupported) volumeCtrl.syncDevice(device);
+      if (device.mcpSupported) { hardwareCtrl.initMcp(device); hardwareCtrl.syncDevice(device); }
     } else if (msg.type === 'session' && msg.action === 'bind') {
       const bound = sessionRouter.bindSession(msg.sessionId || msg.alias || '', {
         alias: msg.sessionId && msg.alias ? msg.alias : '',
@@ -676,6 +678,9 @@ export function createStackChanGateway(options = {}) {
     setSpeechProvider,
     capturePhoto,
     emoteMove,
+    moveHead,
+    setLed,
+    onVisionUpload: (jpeg) => visionBuffer.push(jpeg, { deviceId: 'mcp-camera' }),
     checkStageAuth,
     checkControlAuth,
     otaConfig: {
@@ -780,7 +785,7 @@ export function createStackChanGateway(options = {}) {
 
   return {
     start, stop, getStatus, getSpeechProvider, setSpeechProvider, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, bindSession, bindCompute,
-    speak, capturePhoto, emoteMove, bindWerewolf: werewolf.bindGame, unbindWerewolf,
+    speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf: werewolf.bindGame, unbindWerewolf,
     stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
     stageShow: stage.show, stageControl: stage.control, getStageState: stage.getState,
     address: () => httpServer.address(), handleHttpRequest, httpServer,
