@@ -32,7 +32,12 @@ async function handlePostDeviceHeartbeat(request) {
   return {
     status: 200,
     headers: NO_STORE_HEADERS,
-    jsonBody: { ok: true, device: result.device, commands: result.commands },
+    jsonBody: {
+      ok: true,
+      device: result.device,
+      commands: result.commands,
+      ...(result.restoreConfig ? { restoreConfig: result.restoreConfig } : {}),
+    },
   };
 }
 
