@@ -76,6 +76,21 @@ export function extractDshUsage(event) {
   return normalizeTokenUsage(raw);
 }
 
+export function extractSessionUsage(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rawCurrent = pickInt(raw, ['currentTokens', 'current_tokens']);
+  const tokenLimit = pickInt(raw, ['tokenLimit', 'contextLimit', 'context_limit', 'maxContextTokens', 'promptTokenLimit']);
+  const inputTokens = pickInt(raw, ['inputTokens', 'input_tokens', 'promptTokens', 'prompt_tokens']);
+  const outputTokens = pickInt(raw, ['outputTokens', 'output_tokens', 'completionTokens', 'completion_tokens']);
+  const currentTokens = rawCurrent ?? (tokenLimit !== undefined ? inputTokens : undefined);
+  const out = {};
+  if (currentTokens !== undefined) out.currentTokens = currentTokens;
+  if (tokenLimit !== undefined) out.tokenLimit = tokenLimit;
+  if (inputTokens !== undefined) out.inputTokens = inputTokens;
+  if (outputTokens !== undefined) out.outputTokens = outputTokens;
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 export function createTurnRuntimeMetrics() {
   let compactionCount = 0;
   let compactionTokensRemoved = 0;

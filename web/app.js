@@ -7895,8 +7895,9 @@
   function copilotQuotaContext(session) {
     if (embedMode || !session || isRoomSession(session) || session.archivedAt || state.member?.role !== 'owner') return null;
     const host = getHostInfo(session.hostId);
-    return (host?.adapterType || session.agentType) === 'copilot-cli'
-      ? { key: JSON.stringify([state.member.memberId, session.sessionId, session.hostId, session.runnerEpoch || 1]), host, session }
+    const adapterType = host?.adapterType || session.agentType;
+    return adapterType === 'copilot-cli' || adapterType === 'dsh'
+      ? { key: JSON.stringify([state.member.memberId, session.sessionId, session.hostId, session.runnerEpoch || 1]), host, session, adapterType }
       : null;
   }
 
@@ -10370,9 +10371,9 @@
     const isRelayTarget = !isRoomSession(roomSession) && Boolean(env.payload?.relayOnly || (typeof getActiveCapabilities === 'function' ? getActiveCapabilities(targetHost, roomSession).relayOnly : roomSession?.relayOnly));
     let relayDoneResult = null;
     if (env.type === 'turn.done') {
-      const copilotUsage = env.payload?.copilotUsage;
-      const quotaContext = copilotUsage && copilotQuotaContext(roomSession);
-      if (quotaContext && env.hostId === roomSession.hostId) quotaSection.remember(quotaContext.key, copilotUsage, executionStepAt(env.ts));
+      const sessionUsage = env.payload?.sessionUsage || env.payload?.copilotUsage;
+      const quotaContext = sessionUsage && copilotQuotaContext(roomSession);
+      if (quotaContext && env.hostId === roomSession.hostId) quotaSection.remember(quotaContext.key, sessionUsage, executionStepAt(env.ts));
       if (isActive) renderCopilotQuota();
       if (isRelayTarget && typeof relayStore !== 'undefined') {
         relayDoneResult = relayStore.finalizeAssistantTurn(targetSid, env, { stream: state.sessionStreams.get(targetSid), host: targetHost });

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createCordisRunner } from '../src/runtime.mjs';
-import { extractDshUsage } from '../../shared/bridge/telemetry.mjs';
+import { WebAgentHubBridge } from '../../shared/bridge.mjs';
+import { extractDshUsage, extractSessionUsage } from '../../shared/bridge/telemetry.mjs';
 
 test('extractDshUsage normalizes optional DSH usage and returns null when omitted', () => {
   assert.equal(extractDshUsage({ type: 'turn/end', data: { reason: { kind: 'completed' } } }), null);
@@ -111,4 +112,89 @@ test('DSH runner tracks loopDetections, approvalCount/approvalRejects/approvalWa
     contextLimit: 50000,
     contextPct: 4,
   });
+});
+
+test('extractSessionUsage normalizes DSH telemetry.tokenUsage and Copilot copilotUsage shapes', () => {
+  assert.equal(extractSessionUsage(null), null);
+  assert.equal(extractSessionUsage({}), null);
+  assert.deepEqual(
+    extractSessionUsage({ inputTokens: 2000, outputTokens: 250, contextLimit: 50000, cachedInputTokens: 500 }),
+    { currentTokens: 2000, tokenLimit: 50000, inputTokens: 2000, outputTokens: 250 },
+  );
+  assert.deepEqual(
+    extractSessionUsage({ inputTokens: 2000, outputTokens: 250 }),
+    { inputTokens: 2000, outputTokens: 250 },
+  );
+  assert.deepEqual(
+    extractSessionUsage({ currentTokens: 25, tokenLimit: 100, inputTokens: 12, outputTokens: 0 }),
+    { currentTokens: 25, tokenLimit: 100, inputTokens: 12, outputTokens: 0 },
+  );
+});
+
+test('WebAgentHubBridge forwards sessionUsage on turn.done for DSH (without copilotUsage) and preserves both for copilot-cli', async (t) => {
+  const runCase = async ({ adapterType, runnerResult, relayOnly = false }) => {
+    const events = [];
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example.test',
+      hostId: `${adapterType}-usage-host`,
+      hostToken: 'fixture-token',
+      displayName: `${adapterType} Host`,
+      adapterType,
+      relayOnly,
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, messageId: 'm-1' }) }),
+      runner: {
+        async runTurn(ctx) {
+          ctx.onDelta?.('hello');
+          return { text: 'hello', ...runnerResult };
+        },
+      },
+    });
+    t.after(() => bridge.stop());
+    bridge.publishToSession = (sessionId, type, turnId, payload) => {
+      events.push({ sessionId, type, turnId, payload });
+      return true;
+    };
+    await bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.start',
+      sessionId: `sess-${adapterType}`,
+      turnId: `turn-${adapterType}`,
+      hostId: `${adapterType}-usage-host`,
+      payload: {
+        prompt: 'test usage forwarding',
+        workspacePath: process.cwd(),
+        relayOnly,
+        member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      },
+    });
+    return events.find((e) => e.type === 'turn.done')?.payload;
+  };
+
+  const dshDone = await runCase({
+    adapterType: 'dsh',
+    runnerResult: { telemetry: { tokenUsage: { inputTokens: 4000, outputTokens: 600, contextLimit: 100000 } } },
+  });
+  assert.deepEqual(dshDone.sessionUsage, { currentTokens: 4000, tokenLimit: 100000, inputTokens: 4000, outputTokens: 600 });
+  assert.equal('copilotUsage' in dshDone, false, 'DSH turn.done must not emit copilotUsage');
+
+  const dshRelayDone = await runCase({
+    adapterType: 'dsh',
+    relayOnly: true,
+    runnerResult: { telemetry: { tokenUsage: { inputTokens: 1200, outputTokens: 300, contextLimit: 64000 } } },
+  });
+  assert.deepEqual(dshRelayDone.sessionUsage, { currentTokens: 1200, tokenLimit: 64000, inputTokens: 1200, outputTokens: 300 });
+  assert.equal('copilotUsage' in dshRelayDone, false);
+
+  const dshNoUsageDone = await runCase({
+    adapterType: 'dsh',
+    runnerResult: { telemetry: {} },
+  });
+  assert.equal('sessionUsage' in dshNoUsageDone, false);
+
+  const copilotDone = await runCase({
+    adapterType: 'copilot-cli',
+    runnerResult: { copilotUsage: { currentTokens: 25, tokenLimit: 100, inputTokens: 12, outputTokens: 0 } },
+  });
+  assert.deepEqual(copilotDone.sessionUsage, { currentTokens: 25, tokenLimit: 100, inputTokens: 12, outputTokens: 0 });
+  assert.deepEqual(copilotDone.copilotUsage, { currentTokens: 25, tokenLimit: 100, inputTokens: 12, outputTokens: 0 });
 });

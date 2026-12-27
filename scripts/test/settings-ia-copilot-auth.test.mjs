@@ -340,8 +340,62 @@ test('Composer quota section gates 添加 / 管理 Copilot 账号 → button to 
   f2.section.render({ host: copilotHost, session: { sessionId: 's1' }, key: 'k1' }, 'Autopilot');
   assert.equal(f2.details.querySelector('#composer-copilot-manage-accounts-btn'), null, 'hidden for non-owner');
 
-  // Owner + DSH -> hidden
+  // Owner + DSH -> hidden when no usage observed
   const f3 = makeFixture(true);
   f3.section.render({ host: { hostId: 'dsh-1', adapterType: 'dsh', online: true }, session: { sessionId: 's1' }, key: 'k1' }, 'Autopilot');
+  assert.equal(f3.group.classList.contains('hidden'), true, 'DSH section stays hidden before usage is observed');
   assert.equal(f3.details.querySelector('#composer-copilot-manage-accounts-btn'), null, 'hidden for DSH');
+});
+
+test('Composer quota section renders Session Token Usage for DSH only after usage is observed and omits Copilot quota/account UI', () => {
+  const { document } = createFakeDom();
+  const { createCopilotQuotaSection } = loadComposerMenus(document);
+
+  const group = document.createElement('div');
+  const arc = document.createElement('circle'); arc.className = 'copilot-quota-arc';
+  const heading = document.createElement('span'); heading.id = 'copilot-quota-heading';
+  const details = document.createElement('div'); details.className = 'copilot-quota-details';
+  group.append(arc, heading, details);
+  const menu = document.createElement('div'); // open
+  const button = document.createElement('button');
+  const section = createCopilotQuotaSection({
+    group, menu, button,
+    isOwner: () => true,
+    onSelectAccount: async () => {},
+    onManageAccounts: () => {},
+  });
+
+  const dshContext = {
+    host: {
+      hostId: 'dsh-1',
+      adapterType: 'dsh',
+      online: true,
+      copilotAccounts: { accounts: [{ login: 'octocat' }] },
+      copilotQuota: { fetchedAt: new Date().toISOString(), quotaSnapshots: { premium_interactions: { remainingPercentage: 2 } } },
+    },
+    session: { sessionId: 'dsh-s1' },
+    key: 'dsh-key-1',
+    adapterType: 'dsh',
+  };
+
+  // Before usage is observed: hidden, no More button badge
+  section.render(dshContext, '执行模式：Autopilot');
+  assert.equal(group.classList.contains('hidden'), true);
+  assert.equal(details.children.length, 0);
+  assert.equal(button.dataset.quotaState, undefined);
+
+  // After usage is observed (even at >= 95% context fill): visible with Session Token Usage, no Copilot quota/account UI, no More alert badge
+  section.remember('dsh-key-1', { currentTokens: 96000, contextLimit: 100000, inputTokens: 96000, outputTokens: 1200 }, 1000);
+  section.render(dshContext, '执行模式：Autopilot');
+  assert.equal(group.classList.contains('hidden'), false);
+  assert.equal(heading.textContent, '会话 Token 用量');
+  assert.equal(arc.getAttribute('stroke-dasharray'), '96 100');
+  const texts = details.children.map((el) => el.textContent);
+  assert.ok(texts.some((t) => t.includes('当前会话上下文') && t.includes('96,000 / 100,000 tokens')), `expected context line, got ${JSON.stringify(texts)}`);
+  assert.ok(texts.some((t) => t.includes('最近一次模型调用') && t.includes('96,000 / 1,200 tokens')), `expected turn line, got ${JSON.stringify(texts)}`);
+  assert.equal(details.querySelector('#composer-copilot-account-select'), null, 'no Copilot account select for DSH');
+  assert.equal(details.querySelector('#composer-copilot-manage-accounts-btn'), null, 'no Copilot manage button for DSH');
+  assert.ok(!texts.some((t) => /Premium requests|暂无配额数据|宿主离线|配额/.test(t)), `unexpected Copilot quota copy in ${JSON.stringify(texts)}`);
+  assert.equal(button.dataset.quotaState, undefined, 'no false Copilot quota alert badge on More button for DSH');
+  assert.equal(button.getAttribute('aria-label'), '更多 · 执行模式：Autopilot');
 });

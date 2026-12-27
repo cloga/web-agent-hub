@@ -64,15 +64,56 @@
     const usageBySession = new Map();
 
     function renderGroup(context, menuOpen) {
-      group.classList.toggle('hidden', !context);
       details.replaceChildren();
       if (!context) {
+        group.classList.add('hidden');
         delete group.dataset.quotaState;
         arc.setAttribute('stroke-dasharray', '0 100');
         if (heading) heading.textContent = 'Copilot 配额 · 宿主默认账号';
         return null;
       }
       const { host, session, key } = context;
+      const adapterType = String(context.adapterType || host?.adapterType || session?.agentType || 'copilot-cli').toLowerCase();
+      const usage = usageBySession.get(key)?.usage;
+      const addLine = (text, className = '') => {
+        const line = document.createElement('div');
+        if (className) line.className = className;
+        line.textContent = text;
+        details.appendChild(line);
+      };
+      const pair = (first, second) => [first, second].map((n) => n === undefined ? '—' : number.format(n)).join(' / ');
+      const appendUsageLines = () => {
+        if (usage?.currentTokens !== undefined || usage?.tokenLimit !== undefined) {
+          addLine(`当前会话上下文 · ${pair(usage.currentTokens, usage.tokenLimit)} tokens`);
+        }
+        if (usage?.inputTokens !== undefined || usage?.outputTokens !== undefined) {
+          addLine(`最近一次模型调用 · 输入 / 输出 ${pair(usage.inputTokens, usage.outputTokens)} tokens`);
+        }
+      };
+
+      if (adapterType === 'dsh') {
+        if (!usage) {
+          group.classList.add('hidden');
+          delete group.dataset.quotaState;
+          arc.setAttribute('stroke-dasharray', '0 100');
+          if (heading) heading.textContent = '会话 Token 用量';
+          return null;
+        }
+        group.classList.remove('hidden');
+        if (heading) heading.textContent = '会话 Token 用量';
+        if (usage.currentTokens !== undefined && usage.tokenLimit !== undefined && usage.tokenLimit > 0) {
+          const pct = Math.min(100, Math.max(0, Math.round((usage.currentTokens / usage.tokenLimit) * 1000) / 10));
+          group.dataset.quotaState = pct >= 95 ? 'critical' : pct >= 80 ? 'warning' : 'normal';
+          arc.setAttribute('stroke-dasharray', `${pct} 100`);
+        } else {
+          delete group.dataset.quotaState;
+          arc.setAttribute('stroke-dasharray', '0 100');
+        }
+        if (menuOpen) appendUsageLines();
+        return null;
+      }
+
+      group.classList.remove('hidden');
       const quota = host?.copilotQuota;
       const accountsSnap = host?.copilotAccounts;
       const knownAccounts = Array.isArray(accountsSnap?.accounts) ? accountsSnap.accounts : [];
@@ -114,12 +155,6 @@
       arc.setAttribute('stroke-dasharray', `${progress} 100`);
       if (!menuOpen) return alert;
 
-      const addLine = (text, className = '') => {
-        const line = document.createElement('div');
-        if (className) line.className = className;
-        line.textContent = text;
-        details.appendChild(line);
-      };
       if (session && knownAccounts.length > 0 && typeof onSelectAccount === 'function') {
         const row = document.createElement('div');
         row.className = 'copilot-account-row';
@@ -185,14 +220,7 @@
         if (Number.isFinite(Date.parse(entry.resetDate))) parts.push(`重置 ${new Date(entry.resetDate).toLocaleString()}`);
         if (parts.length) addLine(`${name} · ${parts.join(' · ')}`);
       }
-      const usage = usageBySession.get(key)?.usage;
-      const pair = (first, second) => [first, second].map((n) => n === undefined ? '—' : number.format(n)).join(' / ');
-      if (usage?.currentTokens !== undefined || usage?.tokenLimit !== undefined) {
-        addLine(`当前会话上下文 · ${pair(usage.currentTokens, usage.tokenLimit)} tokens`);
-      }
-      if (usage?.inputTokens !== undefined || usage?.outputTokens !== undefined) {
-        addLine(`最近一次模型调用 · 输入 / 输出 ${pair(usage.inputTokens, usage.outputTokens)} tokens`);
-      }
+      appendUsageLines();
       if (Number.isFinite(updatedAt)) addLine(`更新于 ${new Date(updatedAt).toLocaleString()}`, 'copilot-quota-note');
       const canManage = (typeof isOwner === 'function' ? Boolean(isOwner()) : true)
         && String(host?.adapterType || '').toLowerCase() === 'copilot-cli'
@@ -226,9 +254,11 @@
     function remember(key, raw, at) {
       if (!Number.isFinite(at) || at < (usageBySession.get(key)?.at ?? -Infinity)
           || !raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+      const normalized = raw.tokenLimit === undefined && raw.contextLimit !== undefined
+        ? { ...raw, tokenLimit: raw.contextLimit } : raw;
       const usage = {};
       for (const field of ['currentTokens', 'tokenLimit', 'inputTokens', 'outputTokens']) {
-        const count = raw[field];
+        const count = normalized[field];
         if (Number.isSafeInteger(count) && count >= 0 && count <= 1e9) usage[field] = count;
       }
       if (!Object.keys(usage).length) return;
