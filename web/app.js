@@ -5018,6 +5018,7 @@
     queueReason.hidden = !reason;
     const since = stream.lastProgressAt || (stream.awaiting ? stream.startedAt : 0);
     const waiting = !stream.queued && (host?.online === false || stream.awaiting || stream.unsynced || phase === '等待模型继续输出…');
+    const waitingVisual = waiting || phase === '等待审批' || phase === '等待回答';
     const elapsed = waiting && since > 0 && now - since >= 1000 ? `至少 ${formatTurnDuration(now - since)}` : '';
     const duration = status.querySelector('[data-live-wait-duration]');
     if (duration.textContent !== elapsed) duration.textContent = elapsed;
@@ -5032,7 +5033,8 @@
       if (freshness.textContent !== silentText) freshness.textContent = silentText;
       freshness.hidden = !silentText;
     }
-    status.classList.toggle('is-queued', waiting || Boolean(stream.queued));
+    status.classList.toggle('is-queued', Boolean(stream.queued));
+    status.classList.toggle('is-waiting', waitingVisual);
   }
 
   function backgroundTurnSource(turnId) {

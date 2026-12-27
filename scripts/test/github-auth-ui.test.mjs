@@ -2017,8 +2017,76 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       const status = page.locator('#messages [data-live-stream-status]');
       await status.getByText('排队中', { exact: true }).waitFor();
       await status.locator('[data-live-queue-reason]').getByText('排队中（等待宿主机空余执行名额）…', { exact: true }).waitFor();
+      assert.equal(await status.evaluate((el) => el.classList.contains('is-queued') && !el.classList.contains('is-waiting')), true);
       assert.equal(await page.locator('#messages .live-process-card').count(), 0, 'a queue status is not a tool group');
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+      assert.deepEqual(f.errors, []);
+    } finally { await f.close(); }
+  });
+
+  test('Waiting turn status uses amber indicator and gentle pulse distinct from queued and active at 360px', async () => {
+    const f = await fixture(360), { page } = f;
+    try {
+      await page.evaluate(() => {
+        const { state } = window.uxFixture;
+        const now = Date.now();
+        state.messages = [{ messageId: 'm_w_1', turnId: 't_wait_1', role: 'user', content: '跑回测', seq: 1 }];
+        state.sessionStreams.set('chat', {
+          turnId: 't_wait_1',
+          hostId: 'host-0',
+          awaiting: false,
+          queued: false,
+          startedAt: now - 120000,
+          lastProgressAt: now - 95000,
+          text: '正在后台计算中…',
+          tools: [],
+          tool: '',
+        });
+        state.streamingTurnId = 't_wait_1';
+        window.uxFixture.renderMessages();
+      });
+      const status = page.locator('#messages [data-live-stream-status]');
+      await status.getByText('等待模型继续输出…', { exact: true }).waitFor();
+      const waitingInfo = await status.evaluate((el) => {
+        const pulse = el.querySelector('.activity-pulse');
+        const duration = el.querySelector('[data-live-wait-duration]');
+        const rootStyle = getComputedStyle(document.documentElement);
+        const probe = document.createElement('span');
+        probe.style.color = rootStyle.getPropertyValue('--attention').trim();
+        document.body.appendChild(probe);
+        const attentionRgb = getComputedStyle(probe).color;
+        probe.remove();
+        const pulseStyle = getComputedStyle(pulse);
+        const durationStyle = getComputedStyle(duration);
+        return {
+          isWaiting: el.classList.contains('is-waiting'),
+          isQueued: el.classList.contains('is-queued'),
+          pulseBg: pulseStyle.backgroundColor,
+          attentionRgb,
+          pulseAnim: pulseStyle.animationName,
+          durationHidden: duration.hidden,
+          durationText: duration.textContent,
+          durationBg: durationStyle.backgroundColor,
+        };
+      });
+      assert.equal(waitingInfo.isWaiting, true);
+      assert.equal(waitingInfo.isQueued, false);
+      assert.equal(waitingInfo.pulseBg, waitingInfo.attentionRgb, 'waiting dot must use --attention color');
+      assert.equal(waitingInfo.pulseAnim, 'activity-pulse', 'waiting dot must keep gentle pulse animation');
+      assert.equal(waitingInfo.durationHidden, false);
+      assert.match(waitingInfo.durationText, /^至少 /);
+      assert.notEqual(waitingInfo.durationBg, 'rgba(0, 0, 0, 0)', 'waiting duration must render a tinted pill');
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+
+      // Transition back to active clears waiting state
+      await page.evaluate(() => {
+        const { state } = window.uxFixture;
+        const stream = state.sessionStreams.get('chat');
+        stream.lastProgressAt = Date.now();
+        window.uxFixture.renderMessages();
+      });
+      await status.getByText('进行中', { exact: true }).waitFor();
+      assert.equal(await status.evaluate((el) => !el.classList.contains('is-waiting') && !el.classList.contains('is-queued')), true);
       assert.deepEqual(f.errors, []);
     } finally { await f.close(); }
   });
