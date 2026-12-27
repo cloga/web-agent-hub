@@ -158,3 +158,35 @@ export function extractSpokenSentences(markdown, { maxChars = 600, maxSentences 
     hadCodeBlocks,
   };
 }
+
+/**
+ * Merge adjacent short spoken fragments into smoother TTS chunks to reduce
+ * cloud TTS round-trips and ffmpeg startups while keeping first-chunk latency low.
+ */
+export function coalesceSpokenSentences(sentences, {
+  firstChunkMaxChars = 40,
+  minChunkChars = 22,
+  maxChunkChars = 75,
+} = {}) {
+  const list = Array.isArray(sentences) ? sentences.map((s) => String(s || '').trim()).filter(Boolean) : [];
+  if (list.length <= 1) return list;
+
+  const merged = [];
+  for (const raw of list) {
+    if (merged.length === 0) {
+      merged.push(raw);
+      continue;
+    }
+    const prev = merged[merged.length - 1];
+    const isFirst = merged.length === 1;
+    const cap = isFirst ? firstChunkMaxChars : maxChunkChars;
+    const needsJoin = prev.length < minChunkChars || raw.length < Math.floor(minChunkChars * 0.75);
+    const sep = /[\p{Script=Han}。！？；，、]$/u.test(prev) && /^[\p{Script=Han}]/u.test(raw) ? '' : ' ';
+    if (needsJoin && prev.length + sep.length + raw.length <= cap) {
+      merged[merged.length - 1] = `${prev}${sep}${raw}`;
+    } else {
+      merged.push(raw);
+    }
+  }
+  return merged;
+}

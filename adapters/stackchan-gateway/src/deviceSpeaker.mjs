@@ -1,6 +1,6 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage, buildMcpRequest } from './protocol.mjs';
-import { extractSpokenSentences } from './spokenFilter.mjs';
-import { sendDownlinkAudio } from './audioCodec.mjs';
+import { extractSpokenSentences, coalesceSpokenSentences } from './spokenFilter.mjs';
+import { prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 
 export function createHardwareController({ initialVolume = 70, devices, visionUrl = '', visionToken = '' } = {}) {
   const hasExplicit = initialVolume !== '' && initialVolume !== null && initialVolume !== undefined && typeof initialVolume !== 'boolean';
@@ -109,7 +109,7 @@ export async function speakToDevice(
     speechProvider = null,
     audioCodec = null,
     downlinkPacing = true,
-    downlinkPrebufferFrames = 3,
+    downlinkPrebufferFrames = 5,
     lastDiagnostics = null,
     logger = console,
   } = {},
@@ -118,7 +118,8 @@ export async function speakToDevice(
   const preAudio = Buffer.isBuffer(audio) ? audio : (audio instanceof Uint8Array ? Buffer.from(audio) : null);
   const hasPreAudio = Boolean(preAudio && preAudio.length > 0);
   const { sentences } = hasPreAudio ? { sentences: [] } : extractSpokenSentences(cleanText);
-  const items = hasPreAudio ? [cleanText] : (sentences.length > 0 ? sentences : [cleanText].filter(Boolean));
+  const coalesced = hasPreAudio ? [] : coalesceSpokenSentences(sentences);
+  const items = hasPreAudio ? [cleanText] : (coalesced.length > 0 ? coalesced : [cleanText].filter(Boolean));
   if (items.length === 0 && !hasPreAudio) return { spokenSentences: 0, sentPackets: 0 };
 
   if (pan !== undefined && pan !== null && Number.isFinite(Number(pan)) && device?.usesStackChanFrames !== false) {
@@ -148,25 +149,46 @@ export async function speakToDevice(
         spokenSentences = 1;
       }
     } else {
+      const canSynth = Boolean(speechProvider?.configured && typeof speechProvider.synthesize === 'function');
       const synthOpts = voice ? { style, voice } : { style };
-      for (const sentence of items) {
-        if (signal?.aborted || device.conn.readyState !== 'open') break;
-        device.conn.sendJson(buildTtsState('sentence_start', sentence));
-        if (speechProvider?.configured && typeof speechProvider.synthesize === 'function') {
-          try {
-            const synth = await speechProvider.synthesize(sentence, synthOpts);
-            if (signal?.aborted || device.conn.readyState !== 'open') break;
-            if (synth?.audio?.length > 0) {
-              sentPackets += await sendDownlinkAudio(device, synth.audio, downlinkOpts);
-            }
-          } catch (err) {
-            if (lastDiagnostics) lastDiagnostics.lastError = String(err?.message || err).slice(0, 200);
-            logger.warn?.(`[stackchan-gateway] TTS synthesis failed: ${err?.message || err}`);
+      const prepareItem = async (sentence) => {
+        if (!canSynth || signal?.aborted || device.conn.readyState !== 'open') return { audio: null, preparedPackets: null };
+        try {
+          const synth = await speechProvider.synthesize(sentence, synthOpts);
+          if (signal?.aborted || device.conn.readyState !== 'open' || !synth?.audio?.length) {
+            return { audio: null, preparedPackets: null };
           }
+          const preparedPackets = await prepareDownlinkPackets(device, synth.audio, { codec: audioCodec, volume, logger });
+          return { audio: synth.audio, preparedPackets };
+        } catch (err) {
+          return { audio: null, preparedPackets: null, error: err };
+        }
+      };
+
+      let currentPrep = prepareItem(items[0]);
+      for (let i = 0; i < items.length; i += 1) {
+        if (signal?.aborted || device.conn.readyState !== 'open') break;
+        const sentence = items[i];
+        const prepared = await currentPrep;
+        if (signal?.aborted || device.conn.readyState !== 'open') break;
+        // Prefetch + pre-encode next sentence concurrently while streaming the current sentence
+        const nextPrep = (i + 1 < items.length && !signal?.aborted && device.conn.readyState === 'open')
+          ? prepareItem(items[i + 1])
+          : null;
+        device.conn.sendJson(buildTtsState('sentence_start', sentence));
+        if (prepared.error) {
+          if (lastDiagnostics) lastDiagnostics.lastError = String(prepared.error?.message || prepared.error).slice(0, 200);
+          logger.warn?.(`[stackchan-gateway] TTS synthesis failed: ${prepared.error?.message || prepared.error}`);
+        } else if (prepared.audio?.length > 0) {
+          sentPackets += await sendDownlinkAudio(device, prepared.audio, {
+            ...downlinkOpts,
+            preparedPackets: prepared.preparedPackets,
+          });
         }
         if (signal?.aborted || device.conn.readyState !== 'open') break;
         device.conn.sendJson(buildTtsState('sentence_end', sentence));
         spokenSentences += 1;
+        currentPrep = nextPrep;
       }
     }
   } finally {
