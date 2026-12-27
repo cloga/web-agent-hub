@@ -332,7 +332,7 @@ export function createHubClient({
 
     const handleCloseOrError = () => {
       if (signal) signal.removeEventListener('abort', onAbort);
-      closed = true;
+      close();
     };
 
     if (typeof ws.addEventListener === 'function') {

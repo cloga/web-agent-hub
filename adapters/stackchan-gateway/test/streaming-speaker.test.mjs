@@ -94,6 +94,47 @@ test('createStreamingSpeaker jump-starts TTS on first sentence before finish() a
   assert.deepEqual(synthCalls, ['第一句已经好了。', '第二句正在收尾。']);
   assert.equal(sentJson.filter((m) => m.type === 'tts' && m.state === 'start').length, 1);
   assert.equal(sentJson.filter((m) => m.type === 'tts' && m.state === 'stop').length, 1);
+  assert.deepEqual(feedbackStates, ['speaking', 'idle']);
+});
+
+test('runStreamingTurnReply cleanly aborts in-flight streaming worker on waitForTurnReply error', async () => {
+  const sentJson = [];
+  const device = {
+    id: 'dev-err',
+    conn: { readyState: 'open', sendJson: (m) => sentJson.push(m), sendBinary: () => {} },
+  };
+  let deltaCb = null;
+  let subClosed = false;
+  const hubClient = {
+    async subscribeTurnDeltas(_sid, _tid, { onDelta }) {
+      deltaCb = onDelta;
+      return { close() { subClosed = true; } };
+    },
+    async waitForTurnReply() {
+      deltaCb({ delta: '已开始播报第一句。', textEpoch: 0, textEnd: 9 });
+      await new Promise((r) => setTimeout(r, 20));
+      throw new Error('HTTP 502');
+    },
+  };
+  const { runStreamingTurnReply } = await import('../src/streamingSpeaker.mjs');
+  await assert.rejects(
+    () => runStreamingTurnReply({
+      hubClient,
+      sessionId: 's_1',
+      turnId: 't_1',
+      device,
+      stage: { updateSubtitle() {} },
+      sessionRouter: { getActiveSession: () => null },
+      speakToDevice: async () => {},
+      speechProvider: { configured: true, async synthesize() { return { audio: Buffer.from('a') }; } },
+      audioCodec: { async encodeToOpusPackets() { return [Buffer.from([0xf8, 0x01])]; } },
+      downlinkPacing: false,
+    }),
+    /HTTP 502/,
+  );
+  assert.equal(subClosed, true);
+  assert.equal(sentJson.filter((m) => m.type === 'tts' && m.state === 'start').length, 1);
+  assert.equal(sentJson.filter((m) => m.type === 'tts' && m.state === 'stop').length, 1);
 });
 
 test('createStreamingSpeaker falls back cleanly to finalContent when opening prefix was missed', async () => {
