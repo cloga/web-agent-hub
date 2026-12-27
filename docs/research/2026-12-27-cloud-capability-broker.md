@@ -28,6 +28,21 @@ Every capability must be placed using four non-negotiable boundary rules:
 | **Hub (Cloud Broker)** | Personal cloud API keys, provider abstraction, failover, STS token issuance, usage/quota telemetry | Local source trees, corporate/EMU identities, LAN hardware I/O, high-blast-radius write CLIs |
 | **Edge Host / Gateway** | Local code/build execution, Copilot CLI / DSH / Git, enterprise auth isolation, LAN hardware (`stackchan-gateway`) | Long-lived personal cloud master keys for brokered capabilities |
 
+### 1.1 Why Copilot CLI, GitHub CLI (`gh`), and Azure CLI (`az`) Stay on Edge Hosts
+
+Centralizing speech, image generation, or web search in the Hub does **not** mean developer CLIs should move to the Hub. Four concrete constraints keep `copilot`, `git`/`gh`, and `az` on edge hosts:
+
+1. **Tight local workspace, toolchain, and compute loop (`copilot`, `git`).**
+   Coding agents derive their value from a tight local loop (`read files -> edit -> run compilers/tests/Playwright/long compute -> git push`) backed by local disks, toolchains, and host CPU/RAM. The Hub runs on stateless Azure Functions / Static Web Apps with neither persistent dev workspaces nor support for 30-minute test/backtest runs.
+2. **Enterprise compliance and trust-domain isolation (EMU `gh`, corporate `az`).**
+   Users frequently operate both personal and enterprise-managed (EMU) or corporate cloud accounts across different machines. Corporate tenants enforce managed-device trust (Conditional Access), private networks/VPN, and interactive MFA—controls a shared personal Hub cannot satisfy and credentials it must never hold.
+3. **Permission blast radius (`az`, `gh` write scopes vs. stateless metered APIs).**
+   `az` and `gh` carry destructive write capabilities (deleting cloud resources, pushing code, altering repository settings). Scoping them to individual edge hosts—paired with per-host bindings and human approval gates—ensures a Hub-side compromise cannot pivot directly into cloud subscriptions or repositories. By contrast, speech/image/search APIs are low-privilege, stateless, and spend-bounded.
+4. **Interactive subscription licensing (`copilot` CLI).**
+   Copilot CLI is bound to an interactive user or enterprise subscription login rather than a shareable static API key suitable for multi-client proxying.
+
+> **Scoped future exception:** Lightweight, low-privilege operations on personal public repositories (for example read-only issue/PR lookup or status comments) may optionally be brokered in the Hub via a narrowly scoped GitHub App. Any operation requiring a local checkout, corporate/EMU identity, or high-privilege write access remains strictly on edge hosts.
+
 ---
 
 ## 2. Dual Access Modes
