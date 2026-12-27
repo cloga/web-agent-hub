@@ -68,7 +68,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     provider: config.speechProvider,
     key: config.azureSpeechKey,
     region: config.azureSpeechRegion,
-    ttsVoice: config.azureSpeechVoice,
+    ttsVoice: config.speechProvider === 'hub' ? String(env.AZURE_SPEECH_VOICE || '').trim() : config.azureSpeechVoice,
     sttLanguage: config.azureSpeechLanguage,
     hubUrl: config.hubUrl,
     authHeader: config.hubAuthHeader,

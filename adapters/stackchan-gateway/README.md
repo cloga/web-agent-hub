@@ -23,7 +23,7 @@ stackchan-gateway (single http.Server)
 
 Instead of provisioning Azure or Volcengine API keys on edge hosts, set `STACKCHAN_SPEECH_PROVIDER=hub` (or omit `STACKCHAN_SPEECH_PROVIDER` and `AZURE_SPEECH_KEY` when `HUB_URL` is configured — the gateway automatically selects `hub`).
 
-- Authenticates using existing Hub credentials (`HUB_HOST_TOKEN` via `X-Host-Token`, `HUB_AUTH_HEADER` via `Authorization`, or session cookie).
+- Authenticates using existing Hub credentials (`HUB_HOST_TOKEN` via `X-Hub-Host-Token`, `HUB_AUTH_HEADER` via `Authorization`, or session cookie).
 - Routes STT, TTS, and short-lived token issuance through Hub's centralized broker endpoints:
   - `POST /api/speech/stt` — Speech-to-text across Hub-configured providers (Azure + Volcengine).
   - `POST /api/speech/tts` — Text-to-speech returning audio bytes and `X-Speech-Provider`.

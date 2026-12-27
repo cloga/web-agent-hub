@@ -190,10 +190,13 @@ async function synthesizeWithVolcengine({ text, voice, rate, outputFormat }, con
   const encoding = outputFormat && ALLOWED_OUTPUT_FORMATS.volcengine.includes(outputFormat)
     ? outputFormat
     : DEFAULT_VOLCENGINE_TTS_FORMAT;
+  const resolvedVoice = voice && !/^[a-z]{2,3}-[A-Z]{2}-.*Neural$/i.test(voice)
+    ? voice
+    : config.volcengine.defaultVoice;
   const payload = {
     app: { appid: config.volcengine.appId, token: config.volcengine.token, cluster: config.volcengine.ttsCluster },
     user: { uid: 'web-agent-hub' },
-    audio: { voice_type: voice || config.volcengine.defaultVoice, encoding, speed_ratio: parseVolcengineSpeedRatio(rate) },
+    audio: { voice_type: resolvedVoice, encoding, speed_ratio: parseVolcengineSpeedRatio(rate) },
     request: { reqid: crypto.randomUUID(), text, operation: 'query' },
   };
   const res = await fetchWithTimeout(fetchImpl, config.volcengine.ttsEndpoint, {

@@ -408,7 +408,7 @@ describe('speech.mjs', () => {
     assert.equal(stt.raw.text, '打开客厅灯');
     assert.equal(calls[0].url, 'https://hub.example.test/api/speech/stt');
     assert.equal(calls[0].method, 'POST');
-    assert.equal(calls[0].headers['X-Host-Token'], 'host-demo-val');
+    assert.equal(calls[0].headers['X-Hub-Host-Token'], 'host-demo-val');
     assert.equal(calls[0].headers.Authorization, 'Bearer session-demo-val');
     assert.equal(calls[0].body.audioBase64, audioIn.toString('base64'));
     assert.equal(calls[0].body.language, 'en-US');
@@ -421,6 +421,7 @@ describe('speech.mjs', () => {
     assert.equal(calls[1].url, 'https://hub.example.test/api/speech/tts');
     assert.equal(calls[1].body.text, '你好世界');
     assert.equal(calls[1].body.voice, 'zh-CN-XiaoxiaoNeural');
+    assert.equal(calls[1].body.outputFormat, undefined, 'default Hub TTS should omit Azure-specific outputFormat');
     assert.equal(calls[1].body.style, 'cheerful');
     assert.equal(calls[1].body.rate, '+5%');
     assert.equal(calls[1].body.provider, 'auto');
@@ -434,7 +435,7 @@ describe('speech.mjs', () => {
     });
     assert.equal(calls[2].url, 'https://hub.example.test/api/speech/token');
     assert.deepEqual(calls[2].body, { provider: 'azure' });
-    assert.equal(calls[2].headers['X-Host-Token'], 'host-demo-val');
+    assert.equal(calls[2].headers['X-Hub-Host-Token'], 'host-demo-val');
   });
 
   it('rejects cleanly when Hub speech provider is unconfigured or receives non-2xx', async () => {

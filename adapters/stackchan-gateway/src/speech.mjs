@@ -197,7 +197,7 @@ export function createHubSpeechProvider({
   speechProvider = 'auto',
   sttLanguage = 'zh-CN',
   ttsVoice = '',
-  ttsOutputFormat = 'audio-16khz-32kbitrate-mono-mp3',
+  ttsOutputFormat = '',
   fetchImpl = globalThis.fetch,
   timeoutMs = 15_000,
 } = {}) {
@@ -211,7 +211,7 @@ export function createHubSpeechProvider({
     const headers = { ...extra };
     if (cleanAuth) headers.Authorization = cleanAuth;
     if (cleanCookie) headers.Cookie = cleanCookie;
-    if (cleanHostToken) headers['X-Host-Token'] = cleanHostToken;
+    if (cleanHostToken) headers['X-Hub-Host-Token'] = cleanHostToken;
     return headers;
   }
 
@@ -293,11 +293,11 @@ export function createHubSpeechProvider({
         }),
         body: JSON.stringify({
           text: input,
-          voice,
-          lang,
-          style,
-          rate,
-          outputFormat,
+          ...(voice ? { voice } : {}),
+          ...(lang ? { lang } : {}),
+          ...(style ? { style } : {}),
+          ...(rate ? { rate } : {}),
+          ...(outputFormat ? { outputFormat } : {}),
           provider,
         }),
       },
