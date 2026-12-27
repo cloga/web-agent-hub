@@ -58,7 +58,7 @@ export function createStackChanGateway(options = {}) {
     maxAudioBytesPerUtterance = 4 * 1024 * 1024,
     lanUrl = '',
     version = '0.1.0', firmwareVersion = '', firmwareUrl = '', firmwareForce = false, audioCodec = null,
-    pipelineMode = 'agent', vad = null, downlinkPacing = true, downlinkPrebufferFrames = 3,
+    pipelineMode = 'agent', vad = null, downlinkPacing = true, downlinkPrebufferFrames = 5,
     updateStatus = null, getUpdateStatus = null, logger = console,
   } = options;
 

@@ -4,7 +4,7 @@ import { wrapPcm16AsWav } from './speech.mjs';
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const OGG_CAPTURE_PATTERN = Buffer.from('OggS', 'ascii');
-const DEFAULT_PREBUFFER_FRAMES = 3;
+const DEFAULT_PREBUFFER_FRAMES = 5;
 
 const defaultSleep = (ms) => new Promise((resolve) => {
   const timer = setTimeout(resolve, Math.max(0, ms));
@@ -352,6 +352,29 @@ export async function prepareUplinkWav(chunks, device = {}, { codec = null, logg
   return { wav, pcmBytes: raw.length, sampleRate, channels, contentType };
 }
 
+export async function prepareDownlinkPackets(device, audioBuffer, {
+  codec = null,
+  volume = null,
+  logger = console,
+} = {}) {
+  const buf = Buffer.isBuffer(audioBuffer) ? audioBuffer : Buffer.from(audioBuffer || []);
+  if (buf.length === 0 || device?.audioFormat !== 'opus' || !isEncodedAudioContainer(buf)) return null;
+  const encode = codec?.encodeAudioToOpus || transcodeAudioToOpusPackets;
+  const frameDurationMs = Math.max(10, Math.min(120, Math.floor(Number(device.audioFrameDurationMs) || 60)));
+  try {
+    const packets = await encode(buf, {
+      sampleRate: device.audioSampleRate || 16000,
+      channels: device.audioChannels || 1,
+      frameDurationMs,
+      ...(device?.mcpSupported !== true && volume !== null && volume !== undefined ? { volume } : {}),
+    });
+    return Array.isArray(packets) && packets.length > 0 ? packets : null;
+  } catch (err) {
+    logger?.warn?.(`[stackchan-gateway] Opus downlink encode failed, falling back to raw audio: ${err?.message || err}`);
+    return null;
+  }
+}
+
 /**
  * Encode and stream downlink TTS audio (MP3/WAV/OGG) as paced 60ms Opus packets when the device expects Opus.
  * Uses raw binary frames for xiaozhi-esp32 clients or StackChan binary envelopes when `device.usesStackChanFrames` is true.
@@ -361,6 +384,7 @@ export async function sendDownlinkAudio(device, audioBuffer, {
   opusMsgType,
   codec = null,
   volume = null,
+  preparedPackets = null,
   signal = null,
   logger = console,
   pacing = true,
@@ -369,7 +393,8 @@ export async function sendDownlinkAudio(device, audioBuffer, {
   nowImpl = Date.now,
 } = {}) {
   const buf = Buffer.isBuffer(audioBuffer) ? audioBuffer : Buffer.from(audioBuffer || []);
-  if (buf.length === 0 || signal?.aborted || device?.conn?.readyState !== 'open') return 0;
+  const hasPrepared = Array.isArray(preparedPackets) && preparedPackets.length > 0;
+  if ((!hasPrepared && buf.length === 0) || signal?.aborted || device?.conn?.readyState !== 'open') return 0;
 
   const useStackChanEnvelope = device?.usesStackChanFrames === true
     || (device?.usesStackChanFrames !== false && device?.protocolVersion !== 1);
@@ -382,41 +407,31 @@ export async function sendDownlinkAudio(device, audioBuffer, {
     }
   };
 
-  if (device?.audioFormat === 'opus' && isEncodedAudioContainer(buf)) {
-    const encode = codec?.encodeAudioToOpus || transcodeAudioToOpusPackets;
+  if (hasPrepared || (device?.audioFormat === 'opus' && isEncodedAudioContainer(buf))) {
     const frameDurationMs = Math.max(10, Math.min(120, Math.floor(Number(device.audioFrameDurationMs) || 60)));
     const burstCount = Math.max(1, Math.floor(Number(prebufferFrames) || DEFAULT_PREBUFFER_FRAMES));
-    try {
-      const packets = await encode(buf, {
-        sampleRate: device.audioSampleRate || 16000,
-        channels: device.audioChannels || 1,
-        frameDurationMs,
-        ...(device?.mcpSupported !== true && volume !== null && volume !== undefined ? { volume } : {}),
-      });
-      if (Array.isArray(packets) && packets.length > 0) {
-        let sent = 0;
-        const startTime = nowImpl();
-        for (let i = 0; i < packets.length; i += 1) {
-          if (signal?.aborted || device.conn.readyState !== 'open') break;
-          if (pacing && i >= burstCount) {
-            const targetTime = startTime + (i - burstCount + 1) * frameDurationMs;
-            const delayMs = targetTime - nowImpl();
-            if (delayMs > 0) {
-              await abortableSleep(delayMs, signal, sleepImpl);
-            }
-            if (signal?.aborted || device.conn.readyState !== 'open') break;
+    const packets = hasPrepared ? preparedPackets : await prepareDownlinkPackets(device, buf, { codec, volume, logger });
+    if (Array.isArray(packets) && packets.length > 0) {
+      let sent = 0;
+      const startTime = nowImpl();
+      for (let i = 0; i < packets.length; i += 1) {
+        if (signal?.aborted || device.conn.readyState !== 'open') break;
+        if (pacing && i >= burstCount) {
+          const targetTime = startTime + (i - burstCount + 1) * frameDurationMs;
+          const delayMs = targetTime - nowImpl();
+          if (delayMs > 0) {
+            await abortableSleep(delayMs, signal, sleepImpl);
           }
-          sendPacket(packets[i]);
-          sent += 1;
+          if (signal?.aborted || device.conn.readyState !== 'open') break;
         }
-        if (pacing && sent > 0 && !signal?.aborted && device.conn.readyState === 'open') {
-          const drainMs = Math.min(sent, burstCount) * frameDurationMs;
-          await abortableSleep(drainMs, signal, sleepImpl);
-        }
-        return sent;
+        sendPacket(packets[i]);
+        sent += 1;
       }
-    } catch (err) {
-      logger?.warn?.(`[stackchan-gateway] Opus downlink encode failed, falling back to raw audio: ${err?.message || err}`);
+      if (pacing && sent > 0 && !signal?.aborted && device.conn.readyState === 'open') {
+        const drainMs = Math.min(sent, burstCount) * frameDurationMs;
+        await abortableSleep(drainMs, signal, sleepImpl);
+      }
+      return sent;
     }
   }
 

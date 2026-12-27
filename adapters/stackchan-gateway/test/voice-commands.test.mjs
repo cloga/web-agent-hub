@@ -234,3 +234,51 @@ test('createHardwareController sends MCP initialize vision capability, head angl
   assert.equal(sent[3].payload.params.name, 'self.camera.take_photo');
   assert.deepEqual(sent[3].payload.params.arguments, { question: 'What is on the desk?' });
 });
+
+test('coalesceSpokenSentences merges short fragments and speakToDevice pipelines next-sentence TTS + Opus prefetch', async () => {
+  const { coalesceSpokenSentences } = await import('../src/spokenFilter.mjs');
+  const { speakToDevice } = await import('../src/deviceSpeaker.mjs');
+
+  const merged = coalesceSpokenSentences(['你好！', '今天天气不错。', '下午适合出去散步。', '记得带件薄外套，晚上风有点大，温度会降到十五度左右。']);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0], '你好！今天天气不错。下午适合出去散步。');
+
+  const events = [];
+  let synthCount = 0;
+  const device = {
+    audioFormat: 'opus',
+    audioFrameDurationMs: 10,
+    usesStackChanFrames: false,
+    conn: {
+      readyState: 'open',
+      sendJson: (m) => events.push(`${m.type}:${m.state || m.emotion}`),
+      sendBinary: () => events.push('pkt'),
+    },
+  };
+  const speechProvider = {
+    configured: true,
+    async synthesize(sentence) {
+      const idx = ++synthCount;
+      events.push(`synth:${idx}:${sentence.slice(0, 4)}`);
+      return { audio: Buffer.from(`ID3\x03fake-${idx}`) };
+    },
+  };
+  const audioCodec = {
+    async encodeAudioToOpus() {
+      events.push('encode');
+      return Array.from({ length: 7 }, (_, i) => Buffer.from([0xf8, i]));
+    },
+  };
+
+  const res = await speakToDevice(
+    device,
+    '这是第一段足够长的话，用来测试第一句正在流式发送的过程中是否提前预合成下一句。这是第二段同样足够长的话，用来确认流水线已经把它的语音提前准备好了。',
+    { speechProvider, audioCodec, downlinkPacing: true, downlinkPrebufferFrames: 5 },
+  );
+  assert.equal(res.spokenSentences, 2);
+  assert.equal(res.sentPackets, 14);
+  // Sentence 2 synthesis must start BEFORE sentence 1 finishes (pipelined overlap)
+  const synth2Idx = events.findIndex((e) => e.startsWith('synth:2:'));
+  const firstEndIdx = events.indexOf('tts:sentence_end');
+  assert.ok(synth2Idx > 0 && synth2Idx < firstEndIdx, `expected synth:2 (${synth2Idx}) before first sentence_end (${firstEndIdx})`);
+});
