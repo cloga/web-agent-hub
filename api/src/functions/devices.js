@@ -211,10 +211,12 @@ async function handleDeviceOtaBootstrap(request, { store = null, env = process.e
   if (!expectedToken) {
     return { status: 503, headers: NO_STORE_HEADERS, jsonBody: { error: 'Hub StackChan OTA bootstrap is not configured.' } };
   }
+  const queryToken = readQueryParam(request, 'token');
+  const headerToken = readHeader(request, 'x-hub-ota-token');
   const authHeader = readHeader(request, 'authorization');
   const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
-  const candidateToken = bearer || readQueryParam(request, 'token');
-  if (!safeTokenEqual(candidateToken, expectedToken)) {
+  const authorized = [queryToken, headerToken, bearer].some((candidate) => candidate && safeTokenEqual(candidate, expectedToken));
+  if (!authorized) {
     return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
   }
 

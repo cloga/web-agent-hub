@@ -132,6 +132,21 @@ test('handleDeviceOtaBootstrap enforces token, MAC allowlist, and returns xiaozh
   }, { store, env, now });
   assert.equal(badMac.status, 403);
 
+  // Authorized via ?token= even when Azure SWA proxy injects an internal Authorization Bearer header
+  const swaInjectedAuthOk = await handleDeviceOtaBootstrap({
+    url: 'https://hub.test/api/devices/ota?token=ota-secret-123',
+    headers: { authorization: 'Bearer swa-internal-jwt', 'device-id': 'aa:bb:cc:dd:ee:ff' },
+  }, { store, env, now });
+  assert.equal(swaInjectedAuthOk.status, 200);
+  assert.equal(swaInjectedAuthOk.jsonBody.websocket.url, 'ws://192.168.1.88:18790/ws');
+
+  // Authorized via X-Hub-Ota-Token header
+  const headerTokOk = await handleDeviceOtaBootstrap({
+    url: 'https://hub.test/api/devices/ota',
+    headers: { 'x-hub-ota-token': 'ota-secret-123', 'device-id': 'aa:bb:cc:dd:ee:ff' },
+  }, { store, env, now });
+  assert.equal(headerTokOk.status, 200);
+
   // Authorized -> 200 with LAN relay ws URL and LAN device token
   const ok = await handleDeviceOtaBootstrap({
     url: 'https://hub.test/api/devices/ota',
