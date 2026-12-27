@@ -189,8 +189,188 @@ export function createAzureSpeechProvider({
   };
 }
 
+export function createHubSpeechProvider({
+  hubUrl = '',
+  authHeader = '',
+  cookie = '',
+  hostToken = '',
+  speechProvider = 'auto',
+  sttLanguage = 'zh-CN',
+  ttsVoice = '',
+  ttsOutputFormat = '',
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 15_000,
+} = {}) {
+  const baseUrl = String(hubUrl || '').trim().replace(/\/+$/, '');
+  const cleanAuth = String(authHeader || '').trim();
+  const cleanCookie = String(cookie || '').trim();
+  const cleanHostToken = String(hostToken || '').trim();
+  const configured = Boolean(baseUrl && (cleanAuth || cleanCookie || cleanHostToken));
+
+  function buildHeaders(extra = {}) {
+    const headers = { ...extra };
+    if (cleanAuth) headers.Authorization = cleanAuth;
+    if (cleanCookie) headers.Cookie = cleanCookie;
+    if (cleanHostToken) headers['X-Hub-Host-Token'] = cleanHostToken;
+    return headers;
+  }
+
+  async function transcribe(
+    audioBuffer,
+    {
+      contentType = 'audio/wav; codecs=audio/pcm; samplerate=16000',
+      language = sttLanguage,
+      provider = speechProvider,
+    } = {},
+  ) {
+    if (!configured) {
+      throw new Error('Hub Speech STT is not configured (missing hubUrl or authentication credentials).');
+    }
+    const buf = Buffer.isBuffer(audioBuffer) ? audioBuffer : Buffer.from(audioBuffer || []);
+    if (buf.length === 0) {
+      throw new Error('Audio buffer for transcription must not be empty.');
+    }
+
+    const res = await fetchWithTimeout(
+      fetchImpl,
+      `${baseUrl}/api/speech/stt`,
+      {
+        method: 'POST',
+        headers: buildHeaders({
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        }),
+        body: JSON.stringify({
+          audioBase64: buf.toString('base64'),
+          contentType,
+          language,
+          provider,
+        }),
+      },
+      timeoutMs,
+    );
+
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new Error(`Hub Speech STT failed (${res.status}): ${detail.slice(0, 300)}`);
+    }
+
+    const data = await res.json();
+    return {
+      text: String(data?.text || ''),
+      confidence: data?.confidence ?? null,
+      provider: data?.provider || provider,
+      raw: data,
+    };
+  }
+
+  async function synthesize(
+    text,
+    {
+      voice = ttsVoice,
+      lang = sttLanguage,
+      style = '',
+      rate = '',
+      outputFormat = ttsOutputFormat,
+      provider = speechProvider,
+    } = {},
+  ) {
+    if (!configured) {
+      throw new Error('Hub Speech TTS is not configured (missing hubUrl or authentication credentials).');
+    }
+    const input = String(text || '').trim();
+    if (!input) {
+      throw new Error('Text for synthesis must not be empty.');
+    }
+
+    const res = await fetchWithTimeout(
+      fetchImpl,
+      `${baseUrl}/api/speech/tts`,
+      {
+        method: 'POST',
+        headers: buildHeaders({
+          'Content-Type': 'application/json',
+        }),
+        body: JSON.stringify({
+          text: input,
+          ...(voice ? { voice } : {}),
+          ...(lang ? { lang } : {}),
+          ...(style ? { style } : {}),
+          ...(rate ? { rate } : {}),
+          ...(outputFormat ? { outputFormat } : {}),
+          provider,
+        }),
+      },
+      timeoutMs,
+    );
+
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new Error(`Hub Speech TTS failed (${res.status}): ${detail.slice(0, 300)}`);
+    }
+
+    const arrayBuf = await res.arrayBuffer();
+    const audio = Buffer.from(arrayBuf);
+    const contentType =
+      (typeof res.headers?.get === 'function' ? res.headers.get('content-type') : '') || 'audio/mpeg';
+    const resolvedProvider =
+      (typeof res.headers?.get === 'function' ? res.headers.get('x-speech-provider') : '') || provider;
+    return {
+      audio,
+      contentType,
+      provider: resolvedProvider,
+    };
+  }
+
+  async function issueToken({ provider = 'azure' } = {}) {
+    if (!configured) {
+      throw new Error('Hub Speech token issuance is not configured (missing hubUrl or authentication credentials).');
+    }
+
+    const res = await fetchWithTimeout(
+      fetchImpl,
+      `${baseUrl}/api/speech/token`,
+      {
+        method: 'POST',
+        headers: buildHeaders({
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        }),
+        body: JSON.stringify({ provider }),
+      },
+      timeoutMs,
+    );
+
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new Error(`Hub Speech token failed (${res.status}): ${detail.slice(0, 300)}`);
+    }
+
+    const data = await res.json();
+    return {
+      token: String(data?.token || ''),
+      region: String(data?.region || ''),
+      provider: String(data?.provider || provider),
+      expiresInSeconds: data?.expiresInSeconds ?? null,
+    };
+  }
+
+  return {
+    configured,
+    transcribe,
+    synthesize,
+    issueToken,
+  };
+}
+
 export function createSpeechProvider({ provider = 'azure', mockTranscript = '', ...opts } = {}) {
   const mode = String(provider || 'azure').trim().toLowerCase();
+  if (mode === 'hub') {
+    return {
+      provider: 'hub',
+      ...createHubSpeechProvider(opts),
+    };
+  }
   if (mode === 'azure') {
     return {
       provider: 'azure',
@@ -222,5 +402,5 @@ export function createSpeechProvider({ provider = 'azure', mockTranscript = '', 
       },
     };
   }
-  throw new Error(`Unsupported speech provider: "${provider}". Expected "azure" or "mock".`);
+  throw new Error(`Unsupported speech provider: "${provider}". Expected "azure", "hub", or "mock".`);
 }

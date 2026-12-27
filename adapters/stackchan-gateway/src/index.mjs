@@ -18,6 +18,10 @@ function parseJsonEnv(raw, fallback = {}) {
 
 export function loadConfigFromEnv(env = process.env) {
   const defaultStateFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-session.json');
+  const azureSpeechKey = env.AZURE_SPEECH_KEY || '';
+  const hubUrl = env.HUB_URL || '';
+  const explicitSpeechProvider = String(env.STACKCHAN_SPEECH_PROVIDER || '').trim();
+  const speechProvider = explicitSpeechProvider || (hubUrl && !azureSpeechKey ? 'hub' : 'azure');
   return {
     host: env.STACKCHAN_HOST || '127.0.0.1',
     port: Number(env.STACKCHAN_PORT || 18790),
@@ -28,12 +32,13 @@ export function loadConfigFromEnv(env = process.env) {
     sessionAliases: parseJsonEnv(env.STACKCHAN_SESSION_ALIASES, {}),
     sessionStateFile: env.STACKCHAN_SESSION_STATE_FILE || defaultStateFile,
     stageMediaDir: env.STACKCHAN_MEDIA_DIR || '',
-    speechProvider: env.STACKCHAN_SPEECH_PROVIDER || 'azure',
-    azureSpeechKey: env.AZURE_SPEECH_KEY || '',
+    speechProvider,
+    hubSpeechProvider: env.STACKCHAN_HUB_SPEECH_PROVIDER || 'auto',
+    azureSpeechKey,
     azureSpeechRegion: env.AZURE_SPEECH_REGION || '',
     azureSpeechVoice: env.AZURE_SPEECH_VOICE || 'zh-CN-XiaoxiaoNeural',
     azureSpeechLanguage: env.AZURE_SPEECH_LANGUAGE || 'zh-CN',
-    hubUrl: env.HUB_URL || '',
+    hubUrl,
     hubAuthHeader: env.HUB_AUTH_HEADER || '',
     hubHostToken: env.HUB_HOST_TOKEN || '',
   };
@@ -63,8 +68,12 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     provider: config.speechProvider,
     key: config.azureSpeechKey,
     region: config.azureSpeechRegion,
-    ttsVoice: config.azureSpeechVoice,
+    ttsVoice: config.speechProvider === 'hub' ? String(env.AZURE_SPEECH_VOICE || '').trim() : config.azureSpeechVoice,
     sttLanguage: config.azureSpeechLanguage,
+    hubUrl: config.hubUrl,
+    authHeader: config.hubAuthHeader,
+    hostToken: config.hubHostToken,
+    speechProvider: config.hubSpeechProvider,
   });
 
   const hubClient = createHubClient({
