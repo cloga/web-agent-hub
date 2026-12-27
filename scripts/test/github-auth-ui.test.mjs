@@ -2388,6 +2388,13 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await cheat.locator('summary').click();
         await cheat.getByText('第一层 · 本地快指令（短句 ≤16 字，毫秒响应）', { exact: true }).waitFor();
         await cheat.getByText('新开对话', { exact: true }).waitFor();
+        // Background chat polling removing .hidden from #composer-wrap must not bleed into Device Workspace
+        const composerHidden = await page.evaluate(() => {
+          const wrap = document.getElementById('composer-wrap');
+          wrap?.classList.remove('hidden');
+          return wrap ? getComputedStyle(wrap).display === 'none' : true;
+        });
+        assert.equal(composerHidden, true, `${width}px composer-wrap stayed hidden inside Device Workspace`);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `${width}px cheat sheet overflow`);
 
         assert.deepEqual(postedCommands, [
@@ -2409,6 +2416,13 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
 
         await page.keyboard.press('Escape');
         await modal.waitFor({ state: 'hidden' });
+        assert.equal(await page.evaluate(() => document.querySelector('.chat-main')?.classList.contains('is-device-workspace') === false), true, `${width}px Escape clears is-device-workspace`);
+        await page.evaluate(() => { window.DeviceControlUi?.open?.({ deviceId: 'pi-living-room' }); });
+        await modal.waitFor({ state: 'visible' });
+        assert.equal(await page.evaluate(() => document.querySelector('.chat-main')?.classList.contains('is-device-workspace') === true), true);
+        await page.evaluate(() => window.uxFixture.selectSession('chat'));
+        await modal.waitFor({ state: 'hidden' });
+        assert.equal(await page.evaluate(() => document.querySelector('.chat-main')?.classList.contains('is-device-workspace') === false), true, `${width}px selectSession clears is-device-workspace`);
         assert.deepEqual(f.errors, []);
         assert.deepEqual(f.browserErrors.console, []);
       } finally { await f.close(); }

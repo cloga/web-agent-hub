@@ -11034,7 +11034,7 @@
     if (embedMode && !state.sessions.some((session) => session.sessionId === sessionId)) {
       throw new Error('此会话不属于当前站点仓库。');
     }
-    exitGameRoomView();
+    exitGameRoomView(); window.DeviceControlUi?.close?.();
     const prevSessionId = state.activeSessionId;
     const changed = prevSessionId !== sessionId;
     if (changed) {

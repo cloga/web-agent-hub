@@ -523,6 +523,7 @@
       if (els.composerWrap) els.composerWrap.classList.add('hidden');
       if (els.composer) els.composer.classList.add('hidden');
       if (els.gameRoomView) els.gameRoomView.classList.remove('hidden');
+      window.DeviceControlUi?.close?.();
     }
 
     function exitGameRoomView() {
