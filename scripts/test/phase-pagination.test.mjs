@@ -336,4 +336,43 @@ test('sliding-window slow TTFT (>= 45s in at least 2 of last 5 turns) survives w
   assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: genuineSlowWithNullDuration }), true);
 });
 
+test('matchesRedactedNativeText deduplicates secret-redacted native prompts and assistant replies', () => {
+  const dhSrc = fs.readFileSync(new URL('../../web/direct-history.js', import.meta.url), 'utf8');
+  const ctx = { window: {} };
+  vm.createContext(ctx);
+  vm.runInContext(dhSrc, ctx);
+  const confirmed = new WeakMap();
+  const nativePrompts = new WeakMap();
+  const helpers = ctx.window.HubDirectHistory({
+    confirmedNativeMessageIds: confirmed,
+    nativeAssistantPrompts: nativePrompts,
+    getMessageTimestampMs: (m) => Date.parse(m?.createdAt || '') || 0,
+    isTurnTerminalMessage: () => true,
+    normalizeAssistantTextForMatch: (t) => String(t || '').trim(),
+    normalizeUserTextForMatch: (t) => String(t || '').trim(),
+    sameDirectUserId: (a, b) => Boolean(a?.messageId && a.messageId === b?.messageId)
+      || Boolean(a?._nativeHistory && confirmed.get(b)?.has(a.messageId))
+      || Boolean(b?._nativeHistory && confirmed.get(a)?.has(b.messageId)),
+  });
+
+  const hubPromptText = '改 1 行配置 CONFIG_OTA_URL="<gw>/xiaozhi/ota/?token=<OTA_TOKEN>" 刷入一次';
+  const nativePromptText = '改 1 行配置 CONFIG_OTA_URL="<gw>/xiaozhi/ota/?[REDACTED]" 刷入一次';
+  assert.equal(helpers.matchesRedactedNativeText(hubPromptText, nativePromptText), true);
+  assert.equal(helpers.matchesRedactedNativeText('a=1 b=secret1 c=secret2 end', 'a=1 b=[REDACTED] c=[REDACTED:API_KEY] end'), true);
+  assert.equal(helpers.matchesRedactedNativeText('a=1 b=secret1 trailing extra', 'a=1 b=[REDACTED]', { allowPrefix: true }), true);
+  assert.equal(helpers.matchesRedactedNativeText('unrelated message', '[REDACTED]'), false);
+  assert.equal(helpers.matchesRedactedNativeText('unrelated message', '[REDACTED:API_KEY]'), false);
+  assert.equal(helpers.matchesRedactedNativeText(hubPromptText, '不同的提示词 ?[REDACTED] 刷入一次'), false);
+
+  // Deduplicates redacted native assistant reply paired via its matched user prompt
+  const hubUser = { messageId: 'm_u1', turnId: 't1', role: 'user', content: hubPromptText, createdAt: '2026-12-27T10:34:49.000Z' };
+  const nativeUser = { messageId: 'nat_u1', _nativeHistory: true, role: 'user', content: nativePromptText, createdAt: '2026-12-27T10:34:57.000Z' };
+  confirmed.set(hubUser, new Set(['nat_u1']));
+  const hubReply = { messageId: 'm_a1', turnId: 't1', role: 'assistant', content: 'URL: https://gw.example/?token=abc123 done', createdAt: '2026-12-27T10:46:02.000Z' };
+  const nativeReply = { messageId: 'nat_a1', _nativeHistory: true, role: 'assistant', content: 'URL: https://gw.example/?[REDACTED] done', createdAt: '2026-12-27T10:45:58.000Z' };
+  nativePrompts.set(nativeReply, nativeUser);
+  const existing = [hubUser, hubReply];
+  assert.equal(helpers.matchDirectAssistantMessage(existing, nativeReply, existing, []).index, 1);
+});
+
 

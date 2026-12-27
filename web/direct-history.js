@@ -4,8 +4,35 @@
   window.HubDirectHistory = ({ getMessageTimestampMs, normalizeUserTextForMatch, normalizeAssistantTextForMatch,
     isTurnTerminalMessage, sameDirectUserId, confirmedNativeMessageIds, nativeAssistantPrompts }) => {
     const nativeSteerParents = new WeakMap();
+    const REDACTED_TOKEN_RE = /\[REDACTED(?::[A-Z0-9_]+)?\]/g;
     const isInterruption = (row) => row.role === 'system'
       && ['interrupted', 'failed', 'cancelled', 'stopped'].includes(row.status);
+
+    function matchesRedactedNativeText(hubText, nativeText, { allowPrefix = false } = {}) {
+      if (!hubText || !nativeText) return hubText === nativeText;
+      if (hubText === nativeText) return true;
+      if (allowPrefix && hubText.startsWith(nativeText)) return true;
+      if (!nativeText.includes('[REDACTED')) return false;
+      const parts = nativeText.split(REDACTED_TOKEN_RE);
+      if (parts.length < 2) return false;
+      if (parts.join('').replace(/\s+/g, '').length < 4) return false;
+      const first = parts[0];
+      if (first && !hubText.startsWith(first)) return false;
+      const last = parts[parts.length - 1];
+      if (!allowPrefix && last && !hubText.endsWith(last)) return false;
+      let cursor = first.length;
+      const limit = !allowPrefix && last ? hubText.length - last.length : hubText.length;
+      if (cursor > limit) return false;
+      const endIndex = !allowPrefix && last ? parts.length - 1 : parts.length;
+      for (let i = 1; i < endIndex; i++) {
+        const seg = parts[i];
+        if (!seg) continue;
+        const found = hubText.indexOf(seg, cursor);
+        if (found < 0 || found + seg.length > limit) return false;
+        cursor = found + seg.length;
+      }
+      return true;
+    }
 
     function directUserTiming(hub, native, hubRows) {
       const hubAt = getMessageTimestampMs(hub);
@@ -72,8 +99,10 @@
         const previousContent = normalizeAssistantTextForMatch(previous.content);
         const nativeContent = candidate._nativeHistory ? content : previousContent;
         const hubContent = candidate._nativeHistory ? previousContent : content;
-        if (!nativeContent || (hubContent !== nativeContent
-          && !(native.contentTruncated === true && hubContent.startsWith(nativeContent)))) {
+        const sameContent = Boolean(nativeContent) && matchesRedactedNativeText(hubContent, nativeContent);
+        const truncatedMatch = Boolean(nativeContent) && native.contentTruncated === true
+          && matchesRedactedNativeText(hubContent, nativeContent, { allowPrefix: true });
+        if (!sameContent && !truncatedMatch) {
           if (knownAlias) return { index };
           continue;
         }
@@ -86,7 +115,7 @@
           if (existing.some((row) => row.role === 'user' && !row._nativeHistory && row.turnId
             && (row.turnId === hub.turnId || hub.steeredTurnIds?.includes(row.turnId))
             && sameDirectUserId(row, prompt))) return { index };
-          if (!native.contentTruncated && hubContent === nativeContent) {
+          if (!native.contentTruncated && sameContent) {
             legacySteer = matchLegacyDirectSteer(hub, native, prompt, existing, hubRows);
           }
           if (!legacySteer && !knownAlias) continue;
@@ -158,6 +187,12 @@
         || (a.seq > 0 && b.seq > 0 ? a.seq - b.seq : Number(b.seq > 0) - Number(a.seq > 0)));
     }
 
-    return { directUserTiming, matchDirectAssistantMessage, orderDirectHistoryBySequence, recordNativeAssistantPrompts };
+    return {
+      directUserTiming,
+      matchDirectAssistantMessage,
+      matchesRedactedNativeText,
+      orderDirectHistoryBySequence,
+      recordNativeAssistantPrompts,
+    };
   };
 })();
