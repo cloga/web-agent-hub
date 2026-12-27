@@ -104,6 +104,15 @@ async function handlePostDeviceCommand(request) {
   if (viaHost && !HOST_SENSORY_DEVICE_ACTIONS.has(body.action)) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Host adapters may only invoke sensory device actions.' } };
   }
+  let effectivePayload = body.payload;
+  if (viaHost && body.action === 'capture_photo') {
+    const rawPayload = body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload) ? body.payload : {};
+    if (rawPayload.sessionId && sanitizeId(rawPayload.sessionId) !== caller.sessionId) {
+      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Host capture_photo cannot target another session.' } };
+    }
+    const { prompt: _blockedPrompt, ...rest } = rawPayload;
+    effectivePayload = { ...rest, sessionId: caller.sessionId, uploadToHub: true };
+  }
   const deviceId = request.params?.deviceId || '';
   if (!sanitizeDeviceId(deviceId)) {
     return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid deviceId.' } };
@@ -142,7 +151,7 @@ async function handlePostDeviceCommand(request) {
   const result = await enqueueDeviceCommand(store, {
     deviceId,
     action: body.action,
-    payload: body.payload,
+    payload: effectivePayload,
     requestedBy,
     ...(authorizedGrant !== undefined ? { authorizedGrant } : {}),
   });

@@ -224,9 +224,19 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     }, { fromHub: true });
   };
 
-  // Normal interactive direct chat: gets get_host_telemetry, handoff_to_chief, read_chief_handoff_result, and read_session_reference
+  // Normal interactive direct chat: gets sensory device tools + get_host_telemetry, handoff_to_chief, read_chief_handoff_result, and read_session_reference
   await dispatchTurn('s_direct_1', 't_direct_1', { prompt: 'Take over s_old', executionMode: 'autopilot' });
-  assert.deepEqual(capturedTools[0].sort(), ['get_host_telemetry', 'handoff_to_chief', 'read_chief_handoff_result', 'read_session_reference']);
+  assert.deepEqual(capturedTools[0].sort(), [
+    'device_move_head',
+    'device_set_led',
+    'device_set_volume',
+    'device_take_photo',
+    'get_host_telemetry',
+    'handoff_to_chief',
+    'list_devices',
+    'read_chief_handoff_result',
+    'read_session_reference',
+  ]);
 
   // Pure Relay interactive direct chat: gets get_host_telemetry and read_session_reference (no handoff_to_chief)
   await dispatchTurn('s_relay_1', 't_relay_1', { prompt: 'Take over s_old', executionMode: 'autopilot', relayOnly: true });

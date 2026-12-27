@@ -93,22 +93,22 @@ export function buildDeviceSensoryTools(bridge, { sessionId, onTool = null } = {
     },
     {
       name: 'device_take_photo',
-      description: 'Trigger a connected StackChan robot or camera device to capture a real-time photo and upload it to the current chat session.',
+      description: 'Trigger a connected StackChan robot or camera device to capture a fresh real-time photo and upload it as an image attachment to the current chat session (does not start a new turn).',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
           deviceId: { type: 'string', description: 'Optional target deviceId. Omit to auto-select the StackChan or camera bound to this session.' },
-          prompt: { type: 'string', description: 'Optional short visual question or caption for the capture.' },
+          question: { type: 'string', description: 'Optional short visual caption/question forwarded only to the camera firmware.' },
         },
       },
-      async execute({ deviceId = '', prompt = '' } = {}) {
+      async execute({ deviceId = '', question = '' } = {}) {
         notify('触发外设摄像头拍照…');
         return dispatchDeviceCommand(bridge, {
           sessionId: sid,
           deviceId,
           action: 'capture_photo',
-          payload: { sessionId: sid, uploadToHub: true, ...(prompt ? { prompt: String(prompt).slice(0, 120) } : {}) },
+          payload: { sessionId: sid, uploadToHub: true, ...(question ? { question: String(question).slice(0, 120) } : {}) },
         });
       },
     },

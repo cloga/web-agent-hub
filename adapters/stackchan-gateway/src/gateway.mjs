@@ -341,25 +341,19 @@ export function createStackChanGateway(options = {}) {
     return res;
   }
 
-  async function capturePhoto({ seconds = 15, maxFrames = maxKeyframesPerTurn, prompt = '', sessionId = '', uploadToHub = false, deviceId = '' } = {}) {
-    let frames = visionBuffer.sampleFrames({ seconds, maxFrames });
-    let triggeredDeviceCapture = false;
-    if (frames.length === 0) {
-      const targets = selectTargetDevices(deviceId);
-      if (targets.length > 0 && targets[0].mcpSupported) {
-        triggeredDeviceCapture = hardwareCtrl.requestMcpPhoto(targets[0], prompt);
-        for (let i = 0; i < 40 && frames.length === 0; i += 1) {
-          await sleep(60);
-          frames = visionBuffer.sampleFrames({ seconds, maxFrames });
-        }
-      } else if (targets.length > 0 && supportsStackChanFrames(targets[0])) {
-        triggeredDeviceCapture = true;
-        targets[0].conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.AIMED_TAKE_PHOTO));
-        for (let i = 0; i < 10 && frames.length === 0; i += 1) {
-          await sleep(50);
-          frames = visionBuffer.sampleFrames({ seconds, maxFrames });
-        }
-      }
+  async function capturePhoto({ seconds = 15, maxFrames = maxKeyframesPerTurn, question = '', prompt = '', sessionId = '', uploadToHub = false, deviceId = '' } = {}) {
+    let frames = [], triggeredDeviceCapture = false;
+    const targets = selectTargetDevices(deviceId);
+    if (targets.length > 0 && targets[0].mcpSupported) {
+      const startedAt = Date.now();
+      triggeredDeviceCapture = hardwareCtrl.requestMcpPhoto(targets[0], question || prompt);
+      for (let i = 0; i < 40 && frames.length === 0; i += 1) { await sleep(60); frames = visionBuffer.sampleFrames({ seconds, maxFrames }).filter((f) => f.ts >= startedAt); }
+    }
+    if (frames.length === 0) frames = visionBuffer.sampleFrames({ seconds, maxFrames });
+    if (frames.length === 0 && targets.length > 0 && !targets[0].mcpSupported && supportsStackChanFrames(targets[0])) {
+      triggeredDeviceCapture = true;
+      targets[0].conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.AIMED_TAKE_PHOTO));
+      for (let i = 0; i < 10 && frames.length === 0; i += 1) { await sleep(50); frames = visionBuffer.sampleFrames({ seconds, maxFrames }); }
     }
     const result = {
       ok: true,
