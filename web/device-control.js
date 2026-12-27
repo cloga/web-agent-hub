@@ -236,61 +236,31 @@
 
   const getFixtureSessions = () => normalizeSessions(window.uxFixture?.state?.sessions);
   const getFixtureHosts = () => normalizeHosts(window.uxFixture?.state?.hosts);
-  const resolveSpeechProvider = (device) => {
-    const raw = String(device?.speechProvider || speechCapabilities?.defaultProvider || 'auto').trim().toLowerCase();
-    return (raw === 'azure' || raw === 'volcengine' || raw === 'auto') ? raw : 'auto';
+  const resolveSpeechProvider = (d) => { const r = String(d?.speechProvider || speechCapabilities?.defaultProvider || 'auto').trim().toLowerCase(); return (r === 'azure' || r === 'volcengine' || r === 'auto') ? r : 'auto'; };
+  const getBoundSessionId = (d) => { const id = d?.computeBinding?.sessionId || d?.activeSession?.sessionId || d?.boundSessionId || d?.sessionId; return typeof id === 'string' ? id.trim() : ''; };
+  const getComputeBinding = (d) => {
+    const dr = draftBindings.get(d?.deviceId), sv = d?.computeBinding || {};
+    return { hostId: dr ? dr.hostId : String(sv.hostId || ''), sessionId: dr ? dr.sessionId : getBoundSessionId(d), model: dr ? dr.model : String(sv.model || ''), reasoningEffort: dr ? dr.reasoningEffort : String(sv.reasoningEffort || ''), contextTier: dr ? dr.contextTier : String(sv.contextTier || '') };
   };
-  const getBoundSessionId = (device) => {
-    const id = device?.computeBinding?.sessionId || device?.activeSession?.sessionId || device?.boundSessionId || device?.sessionId;
-    return typeof id === 'string' ? id.trim() : '';
-  };
-  const getComputeBinding = (device) => {
-    const draft = draftBindings.get(device?.deviceId);
-    const saved = device?.computeBinding || {};
-    return {
-      hostId: draft ? draft.hostId : String(saved.hostId || ''),
-      sessionId: draft ? draft.sessionId : getBoundSessionId(device),
-      model: draft ? draft.model : String(saved.model || ''),
-      reasoningEffort: draft ? draft.reasoningEffort : String(saved.reasoningEffort || ''),
-      contextTier: draft ? draft.contextTier : String(saved.contextTier || ''),
-    };
-  };
-
   function getActiveSessionId() {
-    const fromFixture = window.uxFixture?.state?.activeSessionId;
-    if (typeof fromFixture === 'string' && fromFixture.trim()) return fromFixture.trim();
-    try {
-      const fromUrl = new URLSearchParams(window.location.search).get('session');
-      if (fromUrl && fromUrl.trim()) return fromUrl.trim();
-    } catch { /* ignore */ }
+    const f = window.uxFixture?.state?.activeSessionId;
+    if (typeof f === 'string' && f.trim()) return f.trim();
+    try { const u = new URLSearchParams(window.location.search).get('session'); if (u?.trim()) return u.trim(); } catch { /* ignore */ }
     return document.querySelector('.session-item.active[data-session-id]')?.getAttribute('data-session-id')?.trim() || '';
   }
-
   function buildSafeStageUrl(lanUrl) {
     if (typeof lanUrl !== 'string' || !lanUrl.trim()) return '';
-    try {
-      const parsed = new URL(lanUrl.trim());
-      return (parsed.protocol === 'http:' || parsed.protocol === 'https:')
-        ? `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}/stage` : '';
-    } catch { return ''; }
+    try { const p = new URL(lanUrl.trim()); return (p.protocol === 'http:' || p.protocol === 'https:') ? `${p.origin}${p.pathname.replace(/\/+$/, '')}/stage` : ''; } catch { return ''; }
   }
-
-  function getHardwareCount(device) {
-    if (Array.isArray(device?.connectedHardware)) return device.connectedHardware.length;
-    if (typeof device?.hardwareCount === 'number' && device.hardwareCount >= 0) return device.hardwareCount;
-    if (typeof device?.stackChanCount === 'number' && device.stackChanCount >= 0) return device.stackChanCount;
-    if (Array.isArray(device?.hardware)) return device.hardware.length;
-    return device?.hardwareConnected ? 1 : 0;
+  function getHardwareCount(d) {
+    if (Array.isArray(d?.connectedHardware)) return d.connectedHardware.length;
+    if (typeof d?.hardwareCount === 'number' && d.hardwareCount >= 0) return d.hardwareCount;
+    if (typeof d?.stackChanCount === 'number' && d.stackChanCount >= 0) return d.stackChanCount;
+    return Array.isArray(d?.hardware) ? d.hardware.length : (d?.hardwareConnected ? 1 : 0);
   }
-
-  function getWerewolfRound(device) {
-    const round = Number(device?.werewolf?.active ? (device.werewolf.round || 1) : device?.werewolfRound);
-    return Number.isFinite(round) && round > 0 ? round : 0;
-  }
-
+  function getWerewolfRound(d) { const r = Number(d?.werewolf?.active ? (d.werewolf.round || 1) : d?.werewolfRound); return Number.isFinite(r) && r > 0 ? r : 0; }
   function setFeedback(text, kind) {
-    feedbackText = text || '';
-    feedbackKind = kind || '';
+    feedbackText = text || ''; feedbackKind = kind || '';
     if (feedbackTimer) { clearTimeout(feedbackTimer); feedbackTimer = null; }
     renderPopover();
     if (feedbackText) {
@@ -332,6 +302,7 @@
       try { data = await res.json(); } catch { data = null; }
       if (res.ok && action === 'set_speech_provider' && payload?.provider) {
         device.speechProvider = payload.provider;
+        if (payload.voice !== undefined) device.speechVoice = String(payload.voice || '');
       } else if (res.ok && action === 'bind_session' && payload?.sessionId) {
         const matched = sessions.find((s) => s.sessionId === payload.sessionId);
         device.activeSession = { sessionId: payload.sessionId, alias: matched?.title || payload.sessionId };
@@ -497,14 +468,33 @@
 
     const azureOff = speechCapabilities?.providers?.azure?.configured === false ? ' · 未配置' : '';
     const volcOff = speechCapabilities?.providers?.volcengine?.configured === false ? ' · 未配置' : '';
+    const activeProvider = resolveSpeechProvider(device);
+    const activeVoice = String(device?.speechVoice || '').trim();
     const speechRow = createEl('div', 'device-config-row');
     speechRow.append(
       createEl('span', 'device-config-label', '语音'),
-      makeSelect('data-device-speech-select', '语音提供方', [['auto', '自动 (主备降级)'], ['azure', `Azure Speech${azureOff}`], ['volcengine', `火山豆包语音${volcOff}`]], resolveSpeechProvider(device), (val) => {
-        sendCommand(device, 'set_speech_provider', { provider: val }, '已下发语音提供方切换指令');
+      makeSelect('data-device-speech-select', '语音提供方', [['auto', '自动 (主备降级)'], ['azure', `Azure Speech${azureOff}`], ['volcengine', `火山豆包语音${volcOff}`]], activeProvider, (val) => {
+        sendCommand(device, 'set_speech_provider', { provider: val, voice: '' }, '已下发语音提供方切换指令');
       }),
     );
     grid.appendChild(speechRow);
+
+    const azureVoices = Array.isArray(speechCapabilities?.providers?.azure?.voices) ? speechCapabilities.providers.azure.voices : [];
+    const volcVoices = Array.isArray(speechCapabilities?.providers?.volcengine?.voices) ? speechCapabilities.providers.volcengine.voices : [];
+    const voiceChoices = activeProvider === 'azure'
+      ? azureVoices.map((v) => [v.id, v.label || v.id])
+      : (activeProvider === 'volcengine'
+        ? volcVoices.map((v) => [v.id, v.label || v.id])
+        : [...azureVoices.map((v) => [v.id, `Azure · ${v.label || v.id}`]), ...volcVoices.map((v) => [v.id, `火山 · ${v.label || v.id}`])]);
+    if (activeVoice && !voiceChoices.some(([id]) => id === activeVoice)) voiceChoices.unshift([activeVoice, activeVoice]);
+    const voiceRow = createEl('div', 'device-config-row');
+    voiceRow.append(
+      createEl('span', 'device-config-label', '音色'),
+      makeSelect('data-device-voice-select', 'TTS 音色', [['', '默认音色'], ...voiceChoices], activeVoice, (val) => {
+        sendCommand(device, 'set_speech_provider', { provider: activeProvider, voice: val }, '已下发音色切换指令');
+      }),
+    );
+    grid.appendChild(voiceRow);
     return grid;
   }
 
@@ -753,7 +743,10 @@
     if (capData?.providers && typeof capData.providers === 'object') {
       speechCapabilities = {
         defaultProvider: typeof capData.defaultProvider === 'string' ? capData.defaultProvider : 'auto',
-        providers: { azure: { configured: Boolean(capData.providers.azure?.configured) }, volcengine: { configured: Boolean(capData.providers.volcengine?.configured) } },
+        providers: {
+          azure: { configured: Boolean(capData.providers.azure?.configured), voices: Array.isArray(capData.providers.azure?.voices) ? capData.providers.azure.voices : [] },
+          volcengine: { configured: Boolean(capData.providers.volcengine?.configured), voices: Array.isArray(capData.providers.volcengine?.voices) ? capData.providers.volcengine.voices : [] },
+        },
       };
     }
     const remote = normalizeSessions(Array.isArray(sessData) ? sessData : sessData?.sessions);

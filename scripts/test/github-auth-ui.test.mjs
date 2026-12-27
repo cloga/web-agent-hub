@@ -2240,8 +2240,17 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
             ok: true,
             defaultProvider: 'auto',
             providers: {
-              azure: { configured: true, region: 'eastasia', operations: ['tts', 'stt', 'token'] },
-              volcengine: { configured: true, operations: ['tts', 'stt'] },
+              azure: {
+                configured: true,
+                region: 'eastasia',
+                voices: [{ id: 'zh-CN-XiaoxiaoNeural', label: '晓晓（温暖自然 · 女）' }, { id: 'zh-CN-YunxiNeural', label: '云希（阳光青年 · 男）' }],
+                operations: ['tts', 'stt', 'token'],
+              },
+              volcengine: {
+                configured: true,
+                voices: [{ id: 'zh_female_cancan_mars_bigtts', label: '灿灿（温暖自然 · 女）' }, { id: 'zh_male_shaonianzixin_moon_bigtts', label: '少年梓辛（清澈少年 · 男）' }],
+                operations: ['tts', 'stt'],
+              },
             },
           }),
         }));
@@ -2342,6 +2351,9 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await speechSelect.selectOption('volcengine');
         await popover.getByText('已下发语音提供方切换指令', { exact: true }).waitFor();
 
+        await popover.locator('[data-device-voice-select]').selectOption('zh_male_shaonianzixin_moon_bigtts');
+        await popover.getByText('已下发音色切换指令', { exact: true }).waitFor();
+
         const computeOptionLabels = await popover.locator('[data-device-compute-select]').evaluate((el) => [...el.options].map((opt) => opt.textContent));
         assert.ok(computeOptionLabels.some((t) => t.includes('Home DSH (DSH · Linux · 在线)')));
         assert.ok(computeOptionLabels.some((t) => t.includes('Work Copilot (Copilot · Windows · 在线)')));
@@ -2358,7 +2370,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByText('已发送绑定指令', { exact: true }).waitFor();
 
         assert.deepEqual(postedCommands, [
-          { action: 'set_speech_provider', payload: { provider: 'volcengine' } },
+          { action: 'set_speech_provider', payload: { provider: 'volcengine', voice: '' } },
+          { action: 'set_speech_provider', payload: { provider: 'volcengine', voice: 'zh_male_shaonianzixin_moon_bigtts' } },
           {
             action: 'bind_compute',
             payload: {

@@ -259,18 +259,36 @@ export function createHubSpeechProvider({
   const configured = Boolean(baseUrl && (cleanAuth || cleanCookie || cleanHostToken));
   const initialProvider = String(speechProvider || 'auto').trim().toLowerCase();
   let activeProvider = HUB_SPEECH_PROVIDERS.includes(initialProvider) ? initialProvider : 'auto';
+  let activeVoice = String(ttsVoice || '').trim();
 
   function getProvider() {
     return activeProvider;
   }
 
-  function setProvider(next) {
+  function getVoice() {
+    return activeVoice;
+  }
+
+  function setVoice(nextVoice) {
+    const clean = String(nextVoice || '').trim();
+    if (clean && !/^[a-zA-Z0-9_.:-]{1,120}$/.test(clean)) {
+      return { ok: false, error: 'Invalid voice identifier.' };
+    }
+    activeVoice = clean;
+    return { ok: true, voice: activeVoice };
+  }
+
+  function setProvider(next, { voice } = {}) {
     const normalized = String(next || '').trim().toLowerCase();
     if (!HUB_SPEECH_PROVIDERS.includes(normalized)) {
       return { ok: false, error: `provider must be one of: ${HUB_SPEECH_PROVIDERS.join(', ')}.` };
     }
+    if (voice !== undefined) {
+      const voiceRes = setVoice(voice);
+      if (!voiceRes.ok) return voiceRes;
+    }
     activeProvider = normalized;
-    return { ok: true, provider: activeProvider };
+    return { ok: true, provider: activeProvider, ...(voice !== undefined ? { voice: activeVoice } : {}) };
   }
 
   function buildHeaders(extra = {}) {
@@ -333,7 +351,7 @@ export function createHubSpeechProvider({
   async function synthesize(
     text,
     {
-      voice = ttsVoice,
+      voice = activeVoice,
       lang = sttLanguage,
       style = '',
       rate = '',
@@ -425,6 +443,8 @@ export function createHubSpeechProvider({
     configured,
     getProvider,
     setProvider,
+    getVoice,
+    setVoice,
     transcribe,
     synthesize,
     issueToken,

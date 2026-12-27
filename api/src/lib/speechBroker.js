@@ -111,14 +111,48 @@ function resolveSpeechConfig(env = process.env) {
   return { defaultProvider, providerOrder, azure, volcengine };
 }
 
+const SPEECH_VOICE_CATALOG = Object.freeze({
+  azure: Object.freeze([
+    { id: 'zh-CN-XiaoxiaoNeural', label: '晓晓（温暖自然 · 女）', lang: 'zh-CN' },
+    { id: 'zh-CN-XiaoyiNeural', label: '晓伊（活泼亲切 · 女）', lang: 'zh-CN' },
+    { id: 'zh-CN-YunxiNeural', label: '云希（阳光青年 · 男）', lang: 'zh-CN' },
+    { id: 'zh-CN-YunjianNeural', label: '云健（沉稳解说 · 男）', lang: 'zh-CN' },
+    { id: 'zh-CN-YunyangNeural', label: '云扬（专业新闻 · 男）', lang: 'zh-CN' },
+    { id: 'zh-CN-XiaochenMultilingualNeural', label: '晓辰（中英双语 · 女）', lang: 'zh-CN' },
+    { id: 'zh-CN-XiaoyuMultilingualNeural', label: '晓宇（中英双语 · 女）', lang: 'zh-CN' },
+    { id: 'zh-CN-XiaoshuangNeural', label: '晓双（童声可爱 · 女）', lang: 'zh-CN' },
+    { id: 'en-US-AvaMultilingualNeural', label: 'Ava（Multilingual · Female）', lang: 'en-US' },
+    { id: 'en-US-AndrewMultilingualNeural', label: 'Andrew（Multilingual · Male）', lang: 'en-US' },
+  ]),
+  volcengine: Object.freeze([
+    { id: 'zh_female_cancan_mars_bigtts', label: '灿灿（温暖自然 · 女）', lang: 'zh-CN' },
+    { id: 'zh_female_shuangkuaisisi_moon_bigtts', label: '爽快思思（活泼爽朗 · 女）', lang: 'zh-CN' },
+    { id: 'zh_male_aojiaobazong_moon_bigtts', label: '傲娇霸总（磁性低沉 · 男）', lang: 'zh-CN' },
+    { id: 'zh_male_shaonianzixin_moon_bigtts', label: '少年梓辛（清澈少年 · 男）', lang: 'zh-CN' },
+    { id: 'zh_female_linjia_mars_bigtts', label: '邻家女孩（亲切自然 · 女）', lang: 'zh-CN' },
+    { id: 'zh_male_wennuanahu_moon_bigtts', label: '温暖阿虎（沉稳温暖 · 男）', lang: 'zh-CN' },
+  ]),
+});
+
 function getSpeechCapabilities(env = process.env) {
   const { defaultProvider, azure, volcengine } = resolveSpeechConfig(env);
   return {
     ok: true,
     defaultProvider,
     providers: {
-      azure: { configured: azure.configured, region: azure.configured ? azure.region : null, operations: ['tts', 'stt', 'token'] },
-      volcengine: { configured: volcengine.configured, operations: ['tts', 'stt'] },
+      azure: {
+        configured: azure.configured,
+        region: azure.configured ? azure.region : null,
+        defaultVoice: azure.defaultVoice,
+        voices: SPEECH_VOICE_CATALOG.azure,
+        operations: ['tts', 'stt', 'token'],
+      },
+      volcengine: {
+        configured: volcengine.configured,
+        defaultVoice: volcengine.defaultVoice,
+        voices: SPEECH_VOICE_CATALOG.volcengine,
+        operations: ['tts', 'stt'],
+      },
     },
   };
 }
@@ -164,8 +198,9 @@ function parseVolcengineSpeedRatio(rate) {
 
 async function synthesizeWithAzure({ text, voice, lang, style, rate, outputFormat }, config, fetchImpl, timeoutMs) {
   const format = outputFormat && ALLOWED_OUTPUT_FORMATS.azure.includes(outputFormat) ? outputFormat : DEFAULT_AZURE_TTS_FORMAT;
+  const resolvedVoice = voice && /^[a-z]{2,3}-[A-Z]{2}-/i.test(voice) ? voice : config.azure.defaultVoice;
   const ssml = buildAzureSsml(text, {
-    voice: voice || config.azure.defaultVoice,
+    voice: resolvedVoice,
     lang: lang || config.azure.defaultLanguage,
     style,
     rate,
