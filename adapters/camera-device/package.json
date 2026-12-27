@@ -1,0 +1,11 @@
+{
+  "name": "@web-agent-hub/camera-device",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency on-demand camera device adapter (USB UVC, webcam, RTSP) for Web Agent Hub",
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

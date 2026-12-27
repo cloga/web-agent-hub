@@ -229,9 +229,9 @@ for (const [width, locale] of [[360, 'zh-CN'], [1280, 'en']]) {
 }
 
 const copy = {
-  'zh-CN': { heads: ['项目', '收藏', '群聊', '游戏房', '机器'], games: ['谁是卧底', '狼人杀', '角色扮演沙盒', '山顶木屋拍卖'],
+  'zh-CN': { heads: ['项目', '收藏', '群聊', '游戏房', '算力'], games: ['谁是卧底', '狼人杀', '角色扮演沙盒', '山顶木屋拍卖'],
     times: ['刚刚', '7分钟', '3小时', '1天'], count: '5局' },
-  en: { heads: ['Projects', 'Favorites', 'Group Chat', 'Game Room', 'Machines'], games: ["Who's the Spy", 'Werewolf', 'RPG Sandbox', 'Cabin Auction'],
+  en: { heads: ['Projects', 'Favorites', 'Group Chat', 'Game Room', 'Compute'], games: ["Who's the Spy", 'Werewolf', 'RPG Sandbox', 'Cabin Auction'],
     times: ['just now', '7m', '3h', '1d'], count: '5 live' },
 };
 const header = '.sidebar-section-header .sidebar-section-title-wrap';
@@ -289,7 +289,7 @@ async function checkSidebarLanguage(page, language) {
   const leaks = await page.locator('#sidebar').evaluate((sidebar, language) => {
     // Fixture-provided names are intentionally English; brand/product names may remain unchanged in Chinese.
     const wrong = language === 'en' ? /\p{Script=Han}/u :
-      /\b(?:Projects|Machines|Group Chat|Game Room|Who's the Spy|Werewolf|RPG Sandbox|just now|\d+[mhd]|\d+ live|expand|collapse|unread|offline|online|running|idle|lobby|settings|sign out|new game|new project|spectate|rounds?|reorder|rename|delete)\b/i;
+      /\b(?:Projects|Machines|Compute|Devices|Group Chat|Game Room|Who's the Spy|Werewolf|RPG Sandbox|just now|\d+[mhd]|\d+ live|expand|collapse|unread|offline|online|running|idle|lobby|settings|sign out|new game|new project|spectate|rounds?|reorder|rename|delete)\b/i;
     const found = [];
     for (const el of [sidebar, ...sidebar.querySelectorAll('*')]) {
       if (!el.getClientRects().length || getComputedStyle(el).visibility === 'hidden') continue;

@@ -2331,6 +2331,96 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
     }
   });
 
+  test('Device Control UI sidebar Devices entry opens onboarding and camera device card at 360px without overflow', async () => {
+    for (const width of [360, 1280]) {
+      const f = await fixture(width), { page } = f;
+      try {
+        let deviceList = [];
+        const postedCommands = [];
+        await page.route('**/api/devices', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ devices: deviceList }),
+        }));
+        await page.route('**/api/speech/capabilities', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, defaultProvider: 'auto', providers: { azure: { configured: false }, volcengine: { configured: false } } }),
+        }));
+        await page.route('**/api/sessions', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ sessions: [{ sessionId: 'chat', title: '主会话' }] }),
+        }));
+        await page.route('**/api/devices/cam-usb-01/command', (route) => {
+          postedCommands.push(route.request().postDataJSON());
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) });
+        });
+
+        await page.evaluate(() => window.DeviceControlUi.refresh());
+        if (width <= 768) {
+          await page.locator('#menu-btn').click();
+          await page.waitForFunction(() => document.querySelector('#sidebar')?.classList.contains('open'));
+        }
+        const sidebarBtn = page.locator('#sidebar-devices-btn');
+        await sidebarBtn.waitFor({ state: 'visible' });
+        const expectedLabel = await page.evaluate(() => (document.documentElement.lang === 'en' ? 'Devices' : '外设'));
+        assert.equal(await sidebarBtn.locator('.sidebar-devices-label').textContent(), expectedLabel);
+        assert.equal(await sidebarBtn.locator('.sidebar-devices-count').textContent(), '0');
+
+        await sidebarBtn.click();
+        const popover = page.locator('#device-control-popover');
+        await popover.waitFor({ state: 'visible' });
+        if (width <= 768) {
+          assert.equal(await page.evaluate(() => document.querySelector('#sidebar')?.classList.contains('open')), false);
+        }
+        await popover.getByText('暂无在线外设 — 支持接入 StackChan 机器人、USB/山狗/笔记本摄像头（adapters/camera-device）与联动副屏', { exact: true }).waitFor();
+
+        deviceList = [{
+          deviceId: 'cam-usb-01',
+          kind: 'camera',
+          displayName: '书房 USB 摄像头',
+          online: true,
+          hardwareConnected: true,
+          version: '0.1.0',
+          activeSession: { sessionId: 'chat', alias: '主会话' },
+        }];
+        await page.evaluate(() => window.DeviceControlUi.refresh());
+        assert.equal(await sidebarBtn.evaluate((el) => el.classList.contains('is-online')), true);
+        assert.equal(await sidebarBtn.locator('.sidebar-devices-count').textContent(), '1');
+
+        await popover.getByText('书房 USB 摄像头', { exact: true }).waitFor();
+        await popover.getByText('已连摄像头', { exact: true }).waitFor();
+        assert.equal(await popover.locator('[data-device-speech-select]').count(), 0);
+        assert.equal(await popover.getByRole('button', { name: '测试播报', exact: true }).count(), 0);
+        await popover.locator('[data-device-session-select]').waitFor({ state: 'visible' });
+        await popover.getByRole('button', { name: '绑定当前会话', exact: true }).waitFor({ state: 'visible' });
+
+        const layoutOk = await popover.evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          const controlsOk = [...el.querySelectorAll('.device-action-btn, .device-select')].every((ctrl) => {
+            const r = ctrl.getBoundingClientRect();
+            return r.height >= 32 && r.left >= rect.left - 0.5 && r.right <= rect.right + 0.5;
+          });
+          return document.documentElement.scrollWidth <= window.innerWidth
+            && rect.left >= 0 && rect.right <= window.innerWidth + 0.5
+            && el.scrollWidth <= el.clientWidth + 1
+            && controlsOk;
+        });
+        assert.equal(layoutOk, true, `Camera device popover must fit without overflow at ${width}px`);
+
+        await popover.getByRole('button', { name: '拍照', exact: true }).click();
+        await popover.getByText('已发送拍照指令', { exact: true }).waitFor();
+        assert.deepEqual(postedCommands, [{ action: 'capture_photo', payload: { sessionId: 'chat', uploadToHub: true } }]);
+
+        await page.keyboard.press('Escape');
+        await popover.waitFor({ state: 'hidden' });
+        assert.deepEqual(f.errors, []);
+        assert.deepEqual(f.browserErrors.console, []);
+      } finally { await f.close(); }
+    }
+  });
+
   test('Capability Vault UI renders masked Owner keys and saves updates without overflow at 360px and 1280px', async () => {
     for (const width of [360, 1280]) {
       const f = await fixture(width), { page } = f;

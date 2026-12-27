@@ -1,0 +1,271 @@
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { captureSingleFrame } from './capture.mjs';
+
+const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
+const VERSION = '0.1.0';
+
+function defaultDeviceId() {
+  const host = os.hostname().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+  return `camera-${host || 'host'}`;
+}
+
+function sanitizeSessionId(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || trimmed === '.' || trimmed === '..' || !SAFE_SESSION_ID_RE.test(trimmed)) {
+    return '';
+  }
+  return trimmed;
+}
+
+function sanitizeFilename(raw, fallback) {
+  const cleaned = String(raw || '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 96);
+  if (!cleaned) return fallback;
+  return cleaned.endsWith('.jpg') || cleaned.endsWith('.jpeg') ? cleaned : `${cleaned}.jpg`;
+}
+
+export function loadCameraConfig(env = process.env) {
+  const parsedInterval = Number.parseInt(String(env.CAMERA_POLL_INTERVAL_MS || '5000'), 10);
+  return {
+    hubUrl: String(env.HUB_URL || '').trim().replace(/\/+$/, ''),
+    hostToken: String(env.HUB_HOST_TOKEN || '').trim(),
+    authHeader: String(env.HUB_AUTH_HEADER || '').trim(),
+    defaultMemberId: sanitizeSessionId(env.CAMERA_DEFAULT_MEMBER_ID || ''),
+    deviceId: String(env.CAMERA_DEVICE_ID || '').trim() || defaultDeviceId(),
+    displayName: String(env.CAMERA_DISPLAY_NAME || '').trim() || 'USB Camera',
+    source: String(env.CAMERA_SOURCE || '').trim(),
+    resolution: String(env.CAMERA_RESOLUTION || '').trim() || '1280x720',
+    defaultSessionId: sanitizeSessionId(env.CAMERA_DEFAULT_SESSION_ID || ''),
+    intervalMs: Number.isFinite(parsedInterval) && parsedInterval >= 1000 ? parsedInterval : 5000,
+  };
+}
+
+export function createCameraDeviceClient({
+  hubUrl = '',
+  hostToken = '',
+  authHeader = '',
+  defaultMemberId = '',
+  deviceId = '',
+  displayName = 'USB Camera',
+  source = '',
+  resolution = '1280x720',
+  defaultSessionId = '',
+  intervalMs = 5000,
+  timeoutMs = 10_000,
+  captureFrame = captureSingleFrame,
+  fetchImpl = globalThis.fetch,
+  logger = console,
+} = {}) {
+  const baseUrl = String(hubUrl || '').trim().replace(/\/+$/, '');
+  const cleanHostToken = String(hostToken || '').trim();
+  const cleanAuthHeader = String(authHeader || '').trim();
+  const cleanDefaultMemberId = sanitizeSessionId(defaultMemberId);
+  const resolvedDeviceId = String(deviceId || '').trim() || defaultDeviceId();
+  const resolvedDisplayName = String(displayName || '').trim() || 'USB Camera';
+  const resolvedSource = String(source || '').trim();
+  const resolvedResolution = String(resolution || '').trim() || '1280x720';
+  const resolvedIntervalMs = Math.max(1000, Number(intervalMs) || 5000);
+  const resolvedTimeoutMs = Math.max(1000, Number(timeoutMs) || 10_000);
+  const configured = Boolean(baseUrl && cleanHostToken);
+
+  let activeSessionId = sanitizeSessionId(defaultSessionId);
+  let timer = null;
+  let inFlight = false;
+  let stopped = false;
+
+  async function postJson(urlPath, body, { useMemberAuth = false } = {}) {
+    const controller = new AbortController();
+    const abortTimer = setTimeout(() => controller.abort(new Error(`Request to ${urlPath} timed out after ${resolvedTimeoutMs}ms`)), resolvedTimeoutMs);
+    abortTimer.unref?.();
+    try {
+      const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
+      if (useMemberAuth) {
+        if (cleanAuthHeader) headers.Authorization = cleanAuthHeader;
+      } else {
+        headers['X-Hub-Host-Token'] = cleanHostToken;
+      }
+      const res = await fetchImpl(`${baseUrl}${urlPath}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const data = await res.json().catch(() => ({}));
+      return { ok: res.ok, status: res.status, data };
+    } finally {
+      clearTimeout(abortTimer);
+    }
+  }
+
+  async function handleCapturePhoto(payload, cmd = null) {
+    const requestedSession = payload.sessionId !== undefined ? sanitizeSessionId(payload.sessionId) : '';
+    const targetSessionId = requestedSession || activeSessionId;
+    if (!targetSessionId) return { ok: false, error: 'No session bound for capture_photo.' };
+
+    const targetMemberId = sanitizeSessionId(payload.memberId || cmd?.requestedBy || cleanDefaultMemberId);
+    if (!targetMemberId) return { ok: false, error: 'memberId is required for host attachment upload.' };
+
+    const frame = await captureFrame({
+      source: resolvedSource,
+      resolution: String(payload.resolution || '').trim() || resolvedResolution,
+    });
+    const fallbackName = `camera-${resolvedDeviceId.replace(/[^a-zA-Z0-9_-]/g, '-')}-${Date.now()}.jpg`;
+    const filename = sanitizeFilename(payload.filename, fallbackName);
+    const attachmentBody = {
+      filename,
+      mime: 'image/jpeg',
+      dataBase64: frame.buffer.toString('base64'),
+      memberId: targetMemberId,
+    };
+
+    const uploadRes = await postJson(`/api/sessions/${encodeURIComponent(targetSessionId)}/attachments`, attachmentBody);
+    if (!uploadRes.ok) {
+      return { ok: false, status: uploadRes.status, error: uploadRes.data?.error || `Upload failed (${uploadRes.status})` };
+    }
+
+    const prompt = typeof payload.prompt === 'string' ? payload.prompt.trim() : '';
+    let turnResult = null;
+    if (prompt && cleanAuthHeader) {
+      const attachmentRef = {
+        filename,
+        mime: 'image/jpeg',
+        size: frame.size,
+        ...(uploadRes.data && typeof uploadRes.data === 'object' ? uploadRes.data : {}),
+      };
+      const turnRes = await postJson(
+        `/api/sessions/${encodeURIComponent(targetSessionId)}/turns`,
+        { prompt, attachments: [attachmentRef] },
+        { useMemberAuth: true },
+      );
+      turnResult = { ok: turnRes.ok, status: turnRes.status, data: turnRes.data };
+    }
+
+    return {
+      ok: true,
+      sessionId: targetSessionId,
+      memberId: targetMemberId,
+      filename,
+      size: frame.size,
+      capturedAt: frame.capturedAt,
+      attachment: uploadRes.data,
+      ...(turnResult ? { turn: turnResult } : {}),
+      ...(prompt && !cleanAuthHeader ? { turnSkipped: 'member_auth_required' } : {}),
+    };
+  }
+
+  async function executeCommand(cmd) {
+    const type = String(cmd?.type || cmd?.action || '').trim();
+    const payload = cmd?.payload && typeof cmd.payload === 'object' && !Array.isArray(cmd.payload) ? cmd.payload : {};
+    try {
+      if (type === 'bind_session') {
+        const nextSessionId = sanitizeSessionId(payload.sessionId);
+        if (!nextSessionId) return { ok: false, error: 'Invalid sessionId.' };
+        activeSessionId = nextSessionId;
+        return { ok: true, sessionId: activeSessionId };
+      }
+      if (type === 'capture_photo') return await handleCapturePhoto(payload, cmd);
+      logger.warn?.(`[camera-device] ignoring unknown command: ${type || '(empty)'}`);
+      return { ok: false, error: `Unknown command: ${type}` };
+    } catch (err) {
+      logger.warn?.(`[camera-device] command ${type || '(unknown)'} failed: ${err?.message || err}`);
+      return { ok: false, error: err?.message || String(err) };
+    }
+  }
+
+  async function beat() {
+    if (!configured) return { ok: false, skipped: true, reason: 'not_configured' };
+    if (inFlight) return { ok: false, skipped: true, reason: 'in_flight' };
+    inFlight = true;
+
+    try {
+      const mode = /^rtsps?:\/\//i.test(resolvedSource) ? 'rtsp' : 'uvc';
+      const body = {
+        deviceId: resolvedDeviceId,
+        displayName: resolvedDisplayName,
+        kind: 'camera',
+        version: VERSION,
+        connectedHardware: [{
+          id: resolvedSource || 'default-camera',
+          mode,
+          listening: false,
+          lastSeenAt: new Date().toISOString(),
+        }],
+        activeSession: activeSessionId ? { sessionId: activeSessionId, alias: '' } : null,
+      };
+
+      const res = await postJson('/api/devices/heartbeat', body);
+      if (!res.ok) {
+        logger.warn?.(`[camera-device] heartbeat rejected with HTTP ${res.status}`);
+        return { ok: false, status: res.status };
+      }
+
+      const commands = Array.isArray(res.data?.commands) ? res.data.commands : [];
+      const results = [];
+      for (const cmd of commands) {
+        if (stopped) break;
+        const result = await executeCommand(cmd);
+        results.push({ id: cmd?.id || null, type: cmd?.type || cmd?.action || '', result });
+      }
+      return { ok: true, executedCount: results.length, results };
+    } catch (err) {
+      logger.warn?.(`[camera-device] heartbeat error: ${err?.message || err}`);
+      return { ok: false, error: err?.message || String(err) };
+    } finally {
+      inFlight = false;
+    }
+  }
+
+  function start() {
+    if (!configured || timer) return false;
+    stopped = false;
+    void beat();
+    timer = setInterval(() => {
+      if (!stopped) void beat();
+    }, resolvedIntervalMs);
+    timer.unref?.();
+    return true;
+  }
+
+  function stop() {
+    stopped = true;
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  }
+
+  return {
+    beat,
+    start,
+    stop,
+    getState: () => ({
+      deviceId: resolvedDeviceId,
+      displayName: resolvedDisplayName,
+      source: resolvedSource,
+      resolution: resolvedResolution,
+      activeSessionId,
+      configured,
+    }),
+  };
+}
+
+const isMain = Boolean(process.argv[1])
+  && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isMain) {
+  const config = loadCameraConfig(process.env);
+  if (!config.hubUrl || !config.hostToken) {
+    console.error('[camera-device] HUB_URL and HUB_HOST_TOKEN are required.');
+    process.exit(1);
+  }
+  const client = createCameraDeviceClient(config);
+  client.start();
+  console.log(`[camera-device] started deviceId=${config.deviceId} source=${config.source || 'default'}`);
+  const shutdown = () => {
+    client.stop();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
