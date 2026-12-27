@@ -390,3 +390,25 @@ test('speech hot-read: vault azure_speech & volcengine_speech immediately activa
   assert.equal(capturedKey, 'vault-azure-speech-secret-key');
   assert.deepEqual(Buffer.from(ttsRes.body), fakeAudio);
 });
+
+test('listCapabilityKeys reports env-configured speech providers with masked secrets and source=env', async () => {
+  const env = {
+    ...makeEnv(),
+    HUB_AZURE_SPEECH_KEY: 'env-azure-secret-8899',
+    HUB_AZURE_SPEECH_REGION: 'eastasia',
+  };
+  const store = new MemoryStore();
+  const listRes = await handleListCapabilityKeys(makeReq({ memberId: 'owner', env }), { store, env });
+  assert.equal(listRes.status, 200);
+  const serialized = JSON.stringify(listRes.jsonBody);
+  assert.ok(!serialized.includes('env-azure-secret-8899'));
+  const az = listRes.jsonBody.keys.find((k) => k.keyId === 'azure_speech');
+  assert.equal(az.configured, true);
+  assert.equal(az.source, 'env');
+  assert.equal(az.hasVaultOverride, false);
+  assert.equal(az.fields.key, 'env****8899');
+  assert.equal(az.fields.region, 'eastasia');
+  const ds = listRes.jsonBody.keys.find((k) => k.keyId === 'deepseek');
+  assert.equal(ds.configured, false);
+  assert.equal(ds.source, 'none');
+});
