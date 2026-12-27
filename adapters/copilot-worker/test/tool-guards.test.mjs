@@ -14,16 +14,16 @@ import {
 test('toolGuards: resolveToolGuardConfig defaults and env overrides', () => {
   const def = resolveToolGuardConfig({});
   assert.deepEqual(def, {
-    redactOutput: true,
+    redactOutput: false,
     maxOutputChars: DEFAULT_TOOL_OUTPUT_MAX_CHARS,
     inputGuard: true,
   });
-  const disabled = resolveToolGuardConfig({
-    WEB_AGENT_HUB_TOOL_OUTPUT_REDACT: '0',
+  const enabled = resolveToolGuardConfig({
+    WEB_AGENT_HUB_TOOL_OUTPUT_REDACT: '1',
     WEB_AGENT_HUB_TOOL_OUTPUT_MAX_CHARS: '0',
     WEB_AGENT_HUB_TOOL_INPUT_GUARD: 'false',
   });
-  assert.deepEqual(disabled, { redactOutput: false, maxOutputChars: 0, inputGuard: false });
+  assert.deepEqual(enabled, { redactOutput: true, maxOutputChars: 0, inputGuard: false });
   const clamped = resolveToolGuardConfig({ WEB_AGENT_HUB_TOOL_OUTPUT_MAX_CHARS: '500' });
   assert.equal(clamped.maxOutputChars, 4000);
 });

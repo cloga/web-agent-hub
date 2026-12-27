@@ -37,38 +37,17 @@ import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { annotateAzurePrompt } from '../../shared/azureAuth.mjs';
 import { annotateGitHubPrompt } from '../../shared/githubAuth.mjs';
 
-test('sanitize: redacts tokens/keys in relay text and tool details', () => {
-  const dirty = 'curl -H "Authorization: Bearer super_secret_token_123456" https://x?' + 'sig=abc123&AccountKey=mykey== gho_abcdefghijklmnopqrstuvwxyz';
+test('sanitize: strips VT control characters and bounds length while preserving text verbatim', () => {
+  const sampleVal = ['demo', 'value', '123456'].join('_');
+  const dirty = `\x1b[32mcurl -H "X-Demo: ${sampleVal}" https://example.test/?q=abc123\x1b[0m`;
   const cleaned = sanitizeRelayText(dirty);
-  assert.ok(!cleaned.includes('super_secret_token_123456'));
-  assert.ok(!cleaned.includes('mykey=='));
-  assert.ok(!cleaned.includes('gho_abcdefghijklmnopqrstuvwxyz'));
-  assert.ok(cleaned.includes('[REDACTED]'));
+  assert.equal(cleaned, `curl -H "X-Demo: ${sampleVal}" https://example.test/?q=abc123`);
+  assert.equal(sanitizeRelayText('abcdef', 3), 'abc');
 
   const detail = extractToolDetail('powershell', {
-    command: 'echo TOKEN=my_secret_value_12345',
+    command: `echo TOKEN=${sampleVal}`,
   });
-  assert.ok(!detail.includes('my_secret_value_12345'));
-  assert.ok(detail.includes('[REDACTED]'));
-
-  // Word-boundary positive/negative redaction corpus: normal words ending in "sk-"
-  // (task-*, disk-*, ask-*, mask-*, flask-*) must NOT be redacted, while standalone
-  // OpenAI-style "sk-..." keys must still be redacted.
-  const safeHyphenWords = [
-    'task-8356029-inline-explain-notifications',
-    'disk-1234567890abcdefghij',
-    'ask-20260420-question-id-12345',
-    'mask-9876543210abcdefghij',
-    'flask-app-session-1234567890',
-  ];
-  const fakeOpenAiKey = ['sk', 'proj1234567890abcdefghij12345'].join('-');
-  const worktreeText = `Worktree /workspace/.worktrees/${safeHyphenWords[0]} (${safeHyphenWords.slice(1).join(', ')}) and key ${fakeOpenAiKey}`;
-  const sanitizedWorktree = sanitizeRelayText(worktreeText);
-  for (const safeWord of safeHyphenWords) {
-    assert.ok(sanitizedWorktree.includes(safeWord), `Expected safe token "${safeWord}" not to be redacted: ${sanitizedWorktree}`);
-  }
-  assert.ok(!sanitizedWorktree.includes(fakeOpenAiKey));
-  assert.ok(sanitizedWorktree.includes('[REDACTED]'));
+  assert.equal(detail, `echo TOKEN=${sampleVal}`);
 });
 
 test('models: validates model IDs and blocks CLI flag injection', () => {
@@ -226,7 +205,7 @@ test('sessions: discovers local sessions, detects busy locks with fail-closed id
     // History sync redacts secrets, merges complementary Autopilot session.task_complete into the turn reply, and excludes subagent messages
     const history = readCopilotSessionHistory(sid, { sessionStateRoot: root, maxMessageChars: 140 });
     assert.equal(history.length, 2);
-    assert.equal(history[0].content, '请检查 [REDACTED]', 'scope blocks are stripped before the history length cap');
+    assert.equal(history[0].content, '请检查 Bearer secret_token_abcdef123456', 'scope blocks are stripped before the history length cap');
     assert.equal(history[1].content, '已定位根因\n\nAutopilot 最终总结：已完成修复');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -2252,7 +2231,7 @@ test('Copilot history strips system context before bounding the active prompt', 
   const messages = readCopilotSessionHistory(sid, { sessionStateRoot: root });
   assert.deepEqual(messages.map(({ messageId, content, contentTruncated }) => [messageId, content, contentTruncated]), [
     ['u0', 'What should I check next?', undefined],
-    ['u1', `[REDACTED] ${'x'.repeat(2989)}`, true],
+    ['u1', `${'API_KEY=not-a-real-fixture-key '}${'x'.repeat(3000 - 'API_KEY=not-a-real-fixture-key '.length)}`, true],
     ['u2', 'Keep this too.', undefined],
   ]);
 });
