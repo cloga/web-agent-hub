@@ -16,6 +16,7 @@ import { resolveWorkspaceMainDirectory } from './workspaceEnv.mjs';
 import { resolveDshAgentTeamDirective, stripTeamSlashPrefix } from './agentTeam.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
 import { isAdoMcpTool, isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
+import { applyDshAgentModelSelection, openDshAgentWithEffortFallback, runDshTurnWithEffortFallback } from './dshReasoningFallback.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
 
 export const RUNTIME_VERSION = '0.2.135';
@@ -666,38 +667,10 @@ export function createCordisRunner(ctx) {
       throw new Error(`无法解析指定模型 "${requestedModel}"，请选择节点上报的完整 provider/model。`);
     }
 
-    const applyModelSelection = (agent) => {
-      if (!agent || !agent.model || typeof agent.model.select !== 'function') return '';
-      const currentSelection = typeof agent.model.current === 'function'
-        ? agent.model.current()
-        : (agent.model.selection || defaultSelection);
-      if (!requestedModel && !requestedReasoningEffort && !resetToDefault) {
-        if (options.isExternalSession || !currentSelection || !currentSelection.reasoningEffort) return '';
-        if (!currentSelection.provider || !currentSelection.model) return '';
-        const { reasoningEffort: _cleared, ...clearedSelection } = currentSelection;
-        try {
-          agent.model.select(clearedSelection);
-        } catch (err) {
-          ctx.logger?.warn?.('[web-agent-hub] Failed to clear reasoningEffort on DSH agent:', err && err.message ? err.message : err);
-        }
-        return '';
-      }
-      const targetSelection = requestedModel || resetToDefault
-        ? effectiveSelection
-        : parseModelSelection(requestedModel, currentSelection, requestedReasoningEffort);
-      if (!targetSelection || !targetSelection.provider || !targetSelection.model) return '';
-      try {
-        agent.model.select(targetSelection);
-        return targetSelection.reasoningEffort || '';
-      } catch (err) {
-        if (requestedModel) {
-          throw new Error(`切换模型 ${requestedModel} 失败：${err && err.message ? err.message : err}`);
-        }
-        if (resetToDefault) throw new Error('切换至 DSH 默认模型失败。', { cause: err });
-        ctx.logger?.warn?.('[web-agent-hub] Failed to apply reasoningEffort on DSH agent:', err && err.message ? err.message : err);
-        return '';
-      }
-    };
+    const applyModelSelection = (agent) => applyDshAgentModelSelection({
+      agent, requestedModel, requestedReasoningEffort, resetToDefault, isExternalSession: options.isExternalSession,
+      defaultSelection, effectiveSelection, parseModelSelection, logger: ctx.logger,
+    });
 
     const live = !ephemeral && typeof ctx.agents.get === 'function' ? ctx.agents.get(dshSessionId) : undefined;
     const turnBound = Boolean(interactiveSignal);
@@ -707,10 +680,10 @@ export function createCordisRunner(ctx) {
       }
       const liveTools = (live.ctx && live.ctx.tools) || live.tools || null;
       registerHubToolsOnRegistry(liveTools, dshSessionId, hubTools, turnBound);
-      const effectiveReasoningEffort = applyModelSelection(live);
+      const { effectiveReasoningEffort, effortFallback } = applyModelSelection(live);
       const permissionResult = await applyDshPermissionPolicy(live, dshSessionId, permissionPolicy);
       if (options.onSettingsApplied) {
-        options.onSettingsApplied({ effectiveReasoningEffort, permissionResult });
+        options.onSettingsApplied({ effectiveReasoningEffort, effortFallback, permissionResult, fallbackSelection: effectiveSelection || defaultSelection || null });
       }
       return live;
     }
@@ -756,25 +729,27 @@ export function createCordisRunner(ctx) {
 
     // Upstream Cordis ctx.agents does not expose a Copilot-style session agentMode ("autopilot" vs "interactive") toggle;
     // Hub executionMode on DSH continues to govern permission approvals and tool-policy hooks directly.
-    const openOp = () => (persisted && typeof ctx.agents.resume === 'function'
-      ? ctx.agents.resume({ ...commonOptions, resumeSessionId: dshSessionId })
-      : ctx.agents.create(createOptions));
-
-    const handle = typeof ctx.agents.withoutInitiator === 'function'
-      ? await ctx.agents.withoutInitiator(openOp)
-      : await openOp();
+    const runOpen = (optsOverride) => {
+      const op = () => (persisted && typeof ctx.agents.resume === 'function'
+        ? ctx.agents.resume({ ...optsOverride, resumeSessionId: dshSessionId })
+        : ctx.agents.create({ ...createOptions, ...optsOverride }));
+      return typeof ctx.agents.withoutInitiator === 'function' ? ctx.agents.withoutInitiator(op) : op();
+    };
+    let { handle, effectiveReasoningEffort, effortFallback } = await openDshAgentWithEffortFallback({
+      runOpen, commonOptions, effectiveSelection, logger: ctx.logger,
+    });
 
     if (!handle || !handle.agent) {
       throw new Error('DSH ctx.agents.create/resume did not return a valid AgentHandle.');
     }
-    let effectiveReasoningEffort = effectiveSelection?.reasoningEffort || '';
     if (persisted) {
       const applied = applyModelSelection(handle.agent);
-      if (applied) effectiveReasoningEffort = applied;
+      effectiveReasoningEffort = applied.effectiveReasoningEffort;
+      effortFallback = effortFallback || applied.effortFallback;
     }
     const permissionResult = await applyDshPermissionPolicy(handle.agent, dshSessionId, permissionPolicy);
     if (options.onSettingsApplied) {
-      options.onSettingsApplied({ effectiveReasoningEffort, permissionResult });
+      options.onSettingsApplied({ effectiveReasoningEffort, effortFallback, permissionResult, fallbackSelection: effectiveSelection || defaultSelection || null });
     }
     if (ephemeral) return handle;
     handles.set(dshSessionId, handle);
@@ -904,6 +879,17 @@ export function createCordisRunner(ctx) {
       const trackPrompt = Boolean(interactiveWrap || boundTools.length);
       let askHandle;
       let cleanup;
+      let askEndKind = '';
+      let lastAskToolDisposers = [];
+      const recordAskIdle = () => {
+        if (!askLifecycle || !askEndKind) return;
+        askLifecycle.terminal(askEndKind === 'aborted' ? 'cancelled' : ['blocked', 'error'].includes(askEndKind) ? 'failed' : 'completed');
+        askEndKind = '';
+      };
+      const releaseAskTools = () => {
+        for (const dispose of lastAskToolDisposers.reverse()) if (typeof dispose === 'function') dispose();
+        lastAskToolDisposers = [];
+      };
       const disposeAsk = () => {
         if (!askHandle) return;
         cleanup ??= Promise.resolve().then(() => askHandle.dispose());
@@ -953,10 +939,15 @@ export function createCordisRunner(ctx) {
         });
         const sessionOpenMs = Math.max(0, Date.now() - openStartedAt);
         try {
-          const res = await runAgentTurn(agent);
+          const { result: res, effectiveReasoningEffort, effortFallback } = await runDshTurnWithEffortFallback({
+            agent, initialEffort: appliedSettings.effectiveReasoningEffort, initialFallback: appliedSettings.effortFallback,
+            fallbackSelection: appliedSettings.fallbackSelection, signal, logger: ctx.logger, runOnce: () => runAgentTurn(agent),
+          });
+          recordAskIdle();
           const perm = appliedSettings.permissionResult;
           return {
             ...res,
+            effectiveReasoningEffort,
             telemetry: {
               ...(res?.telemetry || {}),
               clientStartMs: 0,
@@ -964,26 +955,32 @@ export function createCordisRunner(ctx) {
               clientReused: true,
               sessionReused: hadLiveAgent,
               ...(normalizedReasoningEffort ? { requestedEffort: normalizedReasoningEffort } : {}),
-              ...(appliedSettings.effectiveReasoningEffort ? { configuredEffort: appliedSettings.effectiveReasoningEffort } : {}),
+              ...(effectiveReasoningEffort ? { configuredEffort: effectiveReasoningEffort } : {}),
+              ...(effortFallback ? { effortFallback: true } : {}),
               ...(perm?.sandboxMode ? { effectiveSandboxMode: perm.sandboxMode } : {}),
               ...(perm?.approvalPolicy ? { effectiveApprovalPolicy: perm.approvalPolicy } : {}),
               ...(perm?.fallback ? { permissionPolicyFallback: true } : {}),
             },
           };
+        } catch (err) {
+          recordAskIdle();
+          throw err;
         } finally {
-          if (askHandle) await withAbortSignal(disposeAsk, AbortSignal.timeout(3000));
+          interactiveWrap?.stop();
+          if (askHandle) {
+            const disposed = disposeAsk().then(releaseAskTools);
+            disposed.catch(() => console.warn('[dsh-web-agent-hub] Failed to dispose a restricted DSH ask agent.'));
+            await withAbortSignal(() => disposed, AbortSignal.timeout(3000)).catch(() => {});
+          } else releaseAskTools();
         }
       }
 
       async function runAgentTurn(agent) {
         const effectiveSessionId = resolveAgentSessionId(agent, dshSessionId);
         const rt = createTurnRuntimeMetrics();
-        let askEndKind = '';
+        askEndKind = '';
+        releaseAskTools();
         let askIdle;
-        const recordAskIdle = () => {
-          if (askEndKind) askLifecycle.terminal(askEndKind === 'aborted' ? 'cancelled'
-            : ['blocked', 'error'].includes(askEndKind) ? 'failed' : 'completed');
-        };
         const toolDisposers = [];
         const runawayHooks = trackPrompt ? runawayGuard : undefined;
         const scopedTools = (restricted || interactiveWrap || runawayHooks)
@@ -1023,6 +1020,7 @@ export function createCordisRunner(ctx) {
 
         let turnError = null;
         let partialText = '';
+        let sawToolCall = false;
         let lastReasoningHintAt = 0;
         let submittedPromptId;
         let openNativeTurn;
@@ -1116,6 +1114,7 @@ export function createCordisRunner(ctx) {
             if (ownNativeTurn === undefined || event.data?.turn !== ownNativeTurn) return;
           }
           if (event.type === 'tool/call' && event.data && event.data.name) {
+            sawToolCall = true;
             if (onReset && partialText.length > textBoundary) {
               const archivedText = partialText.slice(textBoundary);
               textBoundary = partialText.length;
@@ -1175,7 +1174,6 @@ export function createCordisRunner(ctx) {
           } else if (event.type === 'turn/end' && event.data?.reason) {
             const reason = event.data.reason;
             nativeEnded = true;
-            interactiveWrap?.stop();
             if (askLifecycle) askEndKind = reason.kind;
             if (['aborted', 'blocked', 'error'].includes(reason.kind)) {
               turnError = new Error(`DSH turn ${reason.kind}: ${(reason.error && reason.error.message) || (reason.reason && reason.reason.kind) || reason.kind}`);
@@ -1281,7 +1279,6 @@ export function createCordisRunner(ctx) {
             if (askLifecycle) {
               askIdle = Promise.resolve(agent.whenIdle());
               await withAbortSignal(() => askIdle, signal);
-              recordAskIdle();
             } else if (nativeSettlement) {
               // Agent idle can include unrelated work; wait for this prompt's safe terminal boundary instead.
               await Promise.race([nativeSettlement.promise, Promise.resolve().then(() => agent.whenIdle())]);
@@ -1289,7 +1286,6 @@ export function createCordisRunner(ctx) {
               await withAbortSignal(() => agent.whenIdle(), isSuperMasterAsk ? signal : undefined);
             }
           }
-          interactiveWrap?.stop();
           if (trackPrompt && !nativeEnded && !signal.aborted) removePendingPrompt();
           if (trackPrompt && turnError) throw turnError;
           if (signal.aborted) throw new Error('DSH turn cancelled.');
@@ -1318,21 +1314,19 @@ export function createCordisRunner(ctx) {
           }
           const err = error instanceof Error ? error : new Error(String(error));
           err.partialText = partialText;
+          err.sawToolCall = sawToolCall;
           err.externalSessionId = effectiveSessionId;
           err.telemetry = rt.snapshot();
           throw err;
         } finally {
-          interactiveWrap?.stop();
           if (activeByDshSession.get(effectiveSessionId) === activeTurn) activeByDshSession.delete(effectiveSessionId);
           signal.removeEventListener('abort', onAbort);
           if (typeof unsubStream === 'function') unsubStream();
           if (typeof unsubSessionEvent === 'function') unsubSessionEvent();
           if (typeof unsubError === 'function') unsubError();
           if (typeof unsubClaim === 'function') unsubClaim();
-          const releaseTools = () => { for (const dispose of toolDisposers.reverse()) if (typeof dispose === 'function') dispose(); };
-          if (askHandle) void disposeAsk().then(releaseTools)
-            .catch(() => console.warn('[dsh-web-agent-hub] Failed to dispose a restricted DSH ask agent.'));
-          else releaseTools();
+          if (askHandle) lastAskToolDisposers = toolDisposers;
+          else for (const dispose of toolDisposers.reverse()) if (typeof dispose === 'function') dispose();
         }
       }
     },

@@ -70,6 +70,7 @@ export const INCLUDE_FILES = [
   'adapters/shared/skillMetadata.mjs',
   'adapters/shared/policy.mjs',
   'adapters/shared/premerge.mjs',
+  'adapters/shared/reasoningFallback.mjs',
   'adapters/shared/releaseBundle.mjs',
   'adapters/shared/runawayFingerprints.mjs',
   'adapters/shared/runawayGuard.mjs',

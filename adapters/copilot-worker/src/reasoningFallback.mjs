@@ -2,29 +2,17 @@
 // accepts an effort at session open/resume time but rejects it during sendAndWait.
 
 import { withAbortSignal } from '../../shared/abortable.mjs';
+import {
+  isUnsupportedReasoningEffortError,
+  isSendReasoningEffortUnsupportedError,
+  nextFallbackReasoningEffort,
+} from '../../shared/reasoningFallback.mjs';
 
-const REASONING_KEY_RE = /\breasoning(?:\s+effort|Effort|_effort)?\b|\beffort\b/i;
-const UNSUPPORTED_RE = /\bnot\s+supported\b|\bunsupported\b|\binvalid\s+(?:param|value|option|effort|reasoning)\b|\bunknown\s+option\b|\bdoes\s+not\s+support\b/i;
-
-const DOWNGRADE_LADDER = Object.freeze({
-  max: 'xhigh',
-  xhigh: 'high',
-  high: '',
-  medium: '',
-  low: '',
-});
-
-export function isSendReasoningEffortUnsupportedError(err, isAuthError = null) {
-  const msg = String((err && err.message) || err || '');
-  if (!msg) return false;
-  if (typeof isAuthError === 'function' && isAuthError(msg)) return false;
-  return REASONING_KEY_RE.test(msg) && UNSUPPORTED_RE.test(msg);
-}
-
-export function nextFallbackReasoningEffort(currentEffort) {
-  const key = String(currentEffort || '').trim().toLowerCase();
-  return Object.hasOwn(DOWNGRADE_LADDER, key) ? DOWNGRADE_LADDER[key] : '';
-}
+export {
+  isUnsupportedReasoningEffortError,
+  isSendReasoningEffortUnsupportedError,
+  nextFallbackReasoningEffort,
+};
 
 export async function applySessionReasoningEffortDowngrade({
   session,
