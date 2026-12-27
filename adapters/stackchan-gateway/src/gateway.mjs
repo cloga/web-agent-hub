@@ -607,8 +607,10 @@ export function createStackChanGateway(options = {}) {
       if (cleanPublicBaseUrl) {
         try {
           const parsedPublic = new URL(cleanPublicBaseUrl);
-          const wsProto = parsedPublic.protocol === 'https:' ? 'wss' : 'ws';
-          wsUrl = `${wsProto}://${parsedPublic.host}${parsedPublic.pathname.replace(/\/+$/, '')}/ws`;
+          if (parsedPublic.host && ['https:', 'http:', 'wss:', 'ws:'].includes(parsedPublic.protocol)) {
+            const wsProto = (parsedPublic.protocol === 'https:' || parsedPublic.protocol === 'wss:') ? 'wss' : 'ws';
+            wsUrl = `${wsProto}://${parsedPublic.host}${parsedPublic.pathname.replace(/\/+$/, '')}/ws`;
+          }
         } catch { /* fall back to request host */ }
       }
       if (!wsUrl) {
