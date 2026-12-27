@@ -103,6 +103,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     sessionStateFile: env.STACKCHAN_SESSION_STATE_FILE || defaultStateFile,
     stageMediaDir: env.STACKCHAN_MEDIA_DIR || '',
     pipelineMode: env.STACKCHAN_PIPELINE_MODE || 'agent',
+    voicePromptHint: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_VOICE_PROMPT_HINT ?? 'true').trim().toLowerCase()),
     vad: {
       ...(env.STACKCHAN_VAD_SILENCE_MS ? { silenceDurationMs: Number(env.STACKCHAN_VAD_SILENCE_MS) } : {}),
       ...(env.STACKCHAN_VAD_RMS_THRESHOLD ? { speechRmsThreshold: Number(env.STACKCHAN_VAD_RMS_THRESHOLD) } : {}),
@@ -177,6 +178,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     sessionStateFile: config.sessionStateFile,
     stageMediaDir: config.stageMediaDir,
     pipelineMode: config.pipelineMode,
+    voicePromptHint: config.voicePromptHint,
     vad: config.vad,
     hubUrl: config.hubUrl,
     authHeader: config.hubAuthHeader,

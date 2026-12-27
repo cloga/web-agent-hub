@@ -10,6 +10,7 @@ import { createWerewolfController } from './werewolfBridge.mjs';
 import { createStageHub, parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
 import { speakToDevice as deliverSpeechToDevice, createHardwareController } from './deviceSpeaker.mjs';
+import { buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { createAutoListenVad } from './vad.mjs';
 import { getVoiceCommandCatalog, parseLayer1VoiceCommand, executeLayer1VoiceCommand, dispatchTurnWithPhaseFollow, maybeAutoRolloverAfterTurn } from './voiceCommands.mjs';
 import {
@@ -58,6 +59,7 @@ export function createStackChanGateway(options = {}) {
     maxAudioBytesPerUtterance = 4 * 1024 * 1024,
     lanUrl = '',
     version = '0.1.0', firmwareVersion = '', firmwareUrl = '', firmwareForce = false, audioCodec = null,
+    voicePromptHint = true,
     pipelineMode = 'agent', vad = null, downlinkPacing = true, downlinkPrebufferFrames = 5,
     updateStatus = null, getUpdateStatus = null, logger = console,
   } = options;
@@ -528,7 +530,7 @@ export function createStackChanGateway(options = {}) {
         sessionId: resolved.sessionId,
         keyframes,
         turnOpts: {
-          prompt: transcript,
+          prompt: buildVoiceTurnPrompt(transcript, { enabled: voicePromptHint }),
           executionMode: cb?.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly',
           ...(cb?.model ? { model: cb.model } : {}),
           ...(cb?.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}),
@@ -540,20 +542,12 @@ export function createStackChanGateway(options = {}) {
         signal: abortController.signal,
       });
       if (!dispatched || abortController.signal.aborted) return;
-      const reply = await hubClient.waitForTurnReply(dispatched.sessionId, dispatched.turnId, { signal: abortController.signal });
-      if (abortController.signal.aborted || reply.status === 'aborted') return;
-
-      if (reply.status !== 'completed' || !reply.content) {
-        await speakToDevice(device, '抱歉，助手暂时没有返回结果。', { emotion: 'sad', signal: abortController.signal });
-        return;
-      }
-      stage.updateSubtitle({
-        author: 'StackChan',
-        text: reply.content,
-        emotion: 'happy',
-        session: sessionRouter.getActiveSession(),
+      const { reply, completed } = await runStreamingTurnReply({
+        hubClient, sessionId: dispatched.sessionId, turnId: dispatched.turnId, device, signal: abortController.signal,
+        stage, sessionRouter, speakToDevice, speechProvider, audioCodec, volume: hardwareCtrl.getVolume(),
+        downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, logger,
       });
-      await speakToDevice(device, reply.content, { emotion: 'happy', signal: abortController.signal });
+      if (!completed) return;
       if (!abortController.signal.aborted && reply.rolloverRecommendation?.recommended) {
         await maybeAutoRolloverAfterTurn({ sessionId: dispatched.sessionId, rolloverRecommendation: reply.rolloverRecommendation, sessionRouter, hubClient, logger });
       }

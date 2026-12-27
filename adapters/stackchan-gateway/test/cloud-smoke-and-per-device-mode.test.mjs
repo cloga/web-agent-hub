@@ -264,7 +264,8 @@ test('Per-device pipelineMode isolation keeps real device in agent mode while sm
   await realDev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
   assert.equal(hubTurns.length, 1);
   assert.equal(hubTurns[0].sessionId, 's_live_prod');
-  assert.equal(hubTurns[0].prompt, '云端烟雾测试');
+  assert.match(hubTurns[0].prompt, /\[StackChan 语音对话\]/);
+  assert.ok(hubTurns[0].prompt.endsWith('云端烟雾测试'));
 
   // 4. Control API per-device override switches smoke device to stt_only without touching global mode
   const ctrlRes = await fetch(`${baseUrl}/control/mode`, {

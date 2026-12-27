@@ -339,7 +339,8 @@ test('StackChan gateway + MCP end-to-end: WS auth, dynamic session switching, vo
   assert.equal(mockHub.uploads[0].sessionId, 's_http_02');
   assert.equal(mockHub.turns.length, 1);
   assert.equal(mockHub.turns[0].sessionId, 's_http_02');
-  assert.equal(mockHub.turns[0].prompt, '看看桌子上有什么');
+  assert.match(mockHub.turns[0].prompt, /\[StackChan 语音对话\]/);
+  assert.ok(mockHub.turns[0].prompt.endsWith('看看桌子上有什么'));
   assert.equal(mockHub.turns[0].attachments.length, 2);
 
   // 5. Voice command dynamic session switch (intercepted locally, NOT sent to Hub)

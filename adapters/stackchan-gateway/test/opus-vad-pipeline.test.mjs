@@ -423,7 +423,8 @@ test('xiaozhi-esp32 /ws v1 end-to-end: raw Opus downlink, auto-mode VAD -> WAV S
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('Hub Agent 回复成功'));
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
   assert.equal(hubTurns.length, 1);
-  assert.equal(hubTurns[0].prompt, '你好小智');
+  assert.match(hubTurns[0].prompt, /\[StackChan 语音对话\]/);
+  assert.ok(hubTurns[0].prompt.endsWith('你好小智'));
 
   // 6. Verify /stackChan/ws preserves 5-byte StackChan binary framing
   const scDev = await connectWsClient({ port: addr.port, path: '/stackChan/ws', token: 'dev-tok', deviceId: 'stackchan-v2' });
