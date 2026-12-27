@@ -132,6 +132,12 @@ export function parseXiaozhiJson(rawText) {
               : null,
         features:
           parsed.features && typeof parsed.features === 'object' ? parsed.features : null,
+        pipelineMode:
+          typeof parsed.pipeline_mode === 'string'
+            ? parsed.pipeline_mode
+            : typeof parsed.pipelineMode === 'string'
+              ? parsed.pipelineMode
+              : null,
         raw: parsed,
       };
 
