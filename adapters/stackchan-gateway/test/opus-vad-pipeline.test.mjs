@@ -443,3 +443,217 @@ test('xiaozhi-esp32 /ws v1 end-to-end: raw Opus downlink, auto-mode VAD -> WAV S
   assert.equal(decoded0.msgType, STACKCHAN_MSG.OPUS);
   assert.deepEqual(decoded0.payload, Buffer.from([0xf8, 0x01, 0x02]));
 });
+
+test('auto mode stays listening after no_speech timeout with bounded pre-roll and captures subsequent far-field speech', async (t) => {
+  // Far-field tone: amplitude 300 -> RMS ~212 (above new 180 default, below old 450 default)
+  const farFieldPcm = makePcm16Tone(300, 960);
+  const quietPcm = makePcm16Tone(20, 960);
+  const farFieldRms = computePcm16Rms(farFieldPcm);
+  assert.ok(farFieldRms >= 180 && farFieldRms < 450, `expected far-field RMS in [180, 450), got ${farFieldRms}`);
+
+  const sttCalls = [];
+  const audioCodec = {
+    async decodeOpusToPcm16(chunks) {
+      const hasSpeech = chunks.some((c) => c[1] === 0x22);
+      return hasSpeech ? farFieldPcm : quietPcm;
+    },
+    async encodeAudioToOpus() {
+      return [Buffer.from([0xf8, 0x05, 0x06])];
+    },
+  };
+  const speechProvider = {
+    provider: 'hub',
+    configured: true,
+    async transcribe(wavBuf) {
+      sttCalls.push(wavBuf.length);
+      return { text: '远场语音唤醒成功', confidence: 0.95 };
+    },
+    async synthesize() {
+      return { audio: Buffer.from('ID3\x03fake-mp3'), contentType: 'audio/mpeg' };
+    },
+  };
+
+  // Unit check: keepListeningOnNoSpeech trims audioChunks to preRollFrames and keeps VAD active
+  const idleDevice = { audioFormat: 'opus', audioFrameDurationMs: 60, audioChunks: [], audioBytes: 0 };
+  let noSpeechCount = 0;
+  let speechEndReason = '';
+  const unitVad = createAutoListenVad({
+    device: idleDevice,
+    audioCodec,
+    windowFrames: 2,
+    minSpeechFrames: 2,
+    preRollFrames: 4,
+    silenceDurationMs: 180,
+    noSpeechTimeoutMs: 500,
+    inactivityTimeoutMs: 2000,
+    keepListeningOnNoSpeech: true,
+    onNoSpeech: () => { noSpeechCount += 1; },
+    onSpeechEnd: (reason) => { speechEndReason = reason; },
+  });
+  t.after(() => unitVad.stop());
+  unitVad.start();
+
+  // Stream 12 silent frames (exceeds preRollFrames=4)
+  for (let i = 0; i < 12; i += 1) {
+    const pkt = Buffer.alloc(32, 0x00);
+    idleDevice.audioChunks.push(pkt);
+    idleDevice.audioBytes += pkt.length;
+    unitVad.onFrame();
+  }
+  await new Promise((r) => setTimeout(r, 600));
+  assert.ok(noSpeechCount >= 1, 'onNoSpeech should fire after noSpeechTimeoutMs');
+  assert.equal(unitVad.isActive(), true, 'VAD must remain active after no_speech in keepListeningOnNoSpeech mode');
+  assert.equal(speechEndReason, '', 'onSpeechEnd must not fire on no_speech');
+  assert.ok(idleDevice.audioChunks.length <= 4, `pre-roll must be bounded to <= 4 frames, got ${idleDevice.audioChunks.length}`);
+  assert.equal(idleDevice.audioBytes, idleDevice.audioChunks.length * 32, 'audioBytes must stay in sync after pre-roll trim');
+
+  // Gateway integration check: auto mode survives no_speech timeout and captures far-field speech using default 180 RMS threshold
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-tok',
+    controlToken: 'ctrl-tok',
+    pipelineMode: 'echo',
+    speechProvider,
+    audioCodec,
+    downlinkPacing: false,
+    vad: { windowFrames: 2, minSpeechFrames: 2, preRollFrames: 4, silenceDurationMs: 180, noSpeechTimeoutMs: 500, inactivityTimeoutMs: 2000 },
+  });
+  const addr = await gateway.start();
+  t.after(() => gateway.stop());
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const dev = await connectWsClient({ port: addr.port, path: '/ws', token: 'dev-tok', deviceId: 'm5-auto-idle' });
+  t.after(() => dev.close());
+
+  dev.sendJson({
+    type: 'hello',
+    version: 1,
+    transport: 'websocket',
+    audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 },
+  });
+  await dev.waitForJson((m) => m.type === 'hello');
+
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'listening');
+
+  // Send 10 idle frames and wait past noSpeechTimeoutMs (500ms)
+  for (let i = 0; i < 10; i += 1) {
+    dev.sendBinary(Buffer.alloc(32, 0x00));
+  }
+  await new Promise((r) => setTimeout(r, 650));
+
+  const healthDuringIdle = await (await fetch(`${baseUrl}/health`)).json();
+  assert.equal(healthDuringIdle.connectedDevices[0].listening, true, 'device must remain listening after no_speech in auto mode');
+  assert.equal(healthDuringIdle.connectedDevices[0].lastVadReason, 'no_speech');
+  assert.equal(typeof healthDuringIdle.lastDiagnostics.lastVadRms, 'number');
+
+  // Now send far-field speech frames (no new listen:start!) followed by silence
+  dev.sendBinary(Buffer.alloc(32, 0x22));
+  dev.sendBinary(Buffer.alloc(32, 0x22));
+  await new Promise((r) => setTimeout(r, 40));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+
+  await dev.waitForJson((m) => m.type === 'stt' && m.text === '远场语音唤醒成功');
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(sttCalls.length, 1);
+
+  const healthAfterSpeech = await (await fetch(`${baseUrl}/health`)).json();
+  assert.ok(healthAfterSpeech.lastDiagnostics.peakVadRms >= 180, `peakVadRms should reflect far-field speech, got ${healthAfterSpeech.lastDiagnostics.peakVadRms}`);
+  assert.equal(healthAfterSpeech.lastDiagnostics.lastVadReason, 'silence');
+});
+
+test('auto mode resumes listening on empty STT transcript while explicit listen:stop stops listening', async (t) => {
+  const speechPcm = makePcm16Tone(500, 960);
+  const quietPcm = Buffer.alloc(960 * 2);
+  let transcribeCount = 0;
+
+  const audioCodec = {
+    async decodeOpusToPcm16(chunks) {
+      return chunks.some((c) => c[1] === 0x33) ? speechPcm : quietPcm;
+    },
+    async encodeAudioToOpus() {
+      return [Buffer.from([0xf8, 0x07, 0x08])];
+    },
+  };
+  const speechProvider = {
+    provider: 'hub',
+    configured: true,
+    async transcribe() {
+      transcribeCount += 1;
+      // First trigger: false-positive ambient noise -> empty STT
+      if (transcribeCount === 1) return { text: '', confidence: 0 };
+      // Second trigger: real speech
+      return { text: '第二次正常识别', confidence: 0.99 };
+    },
+    async synthesize() {
+      return { audio: Buffer.from('ID3\x03fake-mp3'), contentType: 'audio/mpeg' };
+    },
+  };
+
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-tok',
+    pipelineMode: 'echo',
+    speechProvider,
+    audioCodec,
+    downlinkPacing: false,
+    vad: { windowFrames: 2, minSpeechFrames: 2, silenceDurationMs: 180, noSpeechTimeoutMs: 3000, inactivityTimeoutMs: 2000 },
+  });
+  const addr = await gateway.start();
+  t.after(() => gateway.stop());
+
+  const dev = await connectWsClient({ port: addr.port, path: '/ws', token: 'dev-tok', deviceId: 'm5-empty-stt' });
+  t.after(() => dev.close());
+
+  dev.sendJson({
+    type: 'hello',
+    version: 1,
+    transport: 'websocket',
+    audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 },
+  });
+  await dev.waitForJson((m) => m.type === 'hello');
+
+  // 1. Start auto listening and trigger ambient-noise false positive -> empty STT
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'listening');
+  dev.textMessages.length = 0;
+
+  dev.sendBinary(Buffer.alloc(32, 0x33));
+  dev.sendBinary(Buffer.alloc(32, 0x33));
+  await new Promise((r) => setTimeout(r, 30));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+
+  await dev.waitForJson((m) => m.type === 'stt' && m.text === '');
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'listening');
+  assert.equal(gateway.getStatus().connectedDevices[0].listening, true, 'auto mode must resume listening after empty STT');
+
+  // 2. Without sending a new listen:start, send real speech -> should transcribe and reply
+  dev.textMessages.length = 0;
+  dev.sendBinary(Buffer.alloc(32, 0x33));
+  dev.sendBinary(Buffer.alloc(32, 0x33));
+  await new Promise((r) => setTimeout(r, 30));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+
+  await dev.waitForJson((m) => m.type === 'stt' && m.text === '第二次正常识别');
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(transcribeCount, 2);
+
+  // 3. Explicit listen:stop in auto mode stops listening without resuming
+  dev.textMessages.length = 0;
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'listening');
+  dev.sendJson({ type: 'listen', state: 'stop' });
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'neutral');
+  assert.equal(gateway.getStatus().connectedDevices[0].listening, false, 'explicit listen:stop must stop listening in auto mode');
+});
