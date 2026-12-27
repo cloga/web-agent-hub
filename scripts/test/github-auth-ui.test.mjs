@@ -2135,4 +2135,78 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       assert.deepEqual(f.errors, []);
     } finally { await f.close(); }
   });
+
+  test('Long silent tool shows pre-stall hint with data-silent-warn without overflow at 360px and clears on progress', async () => {
+    const f = await fixture(360), { page } = f;
+    try {
+      await page.evaluate(() => {
+        const { state } = window.uxFixture;
+        const now = Date.now();
+        state.messages = [{ messageId: 'm_silent_1', turnId: 't_silent_1', role: 'user', content: '跑长回测', seq: 1 }];
+        state.sessionStreams.set('chat', {
+          turnId: 't_silent_1',
+          hostId: 'host-0',
+          awaiting: false,
+          queued: false,
+          startedAt: now - 16 * 60000,
+          lastProgressAt: now - (15 * 60000 + 2000),
+          text: '',
+          totalCount: 1,
+          tools: [{ id: 'tool_1', name: 'run_backtest', label: 'run_backtest', status: 'running' }],
+          tool: 'run_backtest',
+        });
+        state.streamingTurnId = 't_silent_1';
+        window.uxFixture.renderMessages();
+      });
+      const freshness = page.locator('#messages [data-live-stream-status] [data-live-freshness]');
+      await freshness.waitFor({ state: 'visible' });
+      const warnState = await freshness.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          text: el.textContent,
+          silentWarn: el.dataset.silentWarn || null,
+          hidden: el.hidden,
+          right: rect.right,
+          innerWidth: window.innerWidth,
+          overflow: document.documentElement.scrollWidth > window.innerWidth,
+        };
+      });
+      assert.match(warnState.text, /^静默 15m \d{2}s · 后台计算中$/);
+      assert.equal(warnState.silentWarn, '1');
+      assert.equal(warnState.hidden, false);
+      assert.equal(warnState.overflow, false, '360px viewport must have zero horizontal overflow');
+      assert.ok(warnState.right <= warnState.innerWidth + 0.5, 'freshness hint must stay within 360px viewport');
+
+      // Short silence (2m) keeps plain duration and clears data-silent-warn
+      await page.evaluate(() => {
+        const stream = window.uxFixture.state.sessionStreams.get('chat');
+        stream.lastProgressAt = Date.now() - 2 * 60000;
+        window.uxFixture.renderMessages();
+      });
+      const shortState = await freshness.evaluate((el) => ({
+        text: el.textContent,
+        silentWarn: el.dataset.silentWarn || null,
+        hidden: el.hidden,
+      }));
+      assert.match(shortState.text, /^静默 2m \d{2}s$/);
+      assert.equal(shortState.silentWarn, null);
+      assert.equal(shortState.hidden, false);
+
+      // Resumed progress hides freshness indicator and clears data-silent-warn
+      await page.evaluate(() => {
+        const stream = window.uxFixture.state.sessionStreams.get('chat');
+        stream.lastProgressAt = Date.now();
+        window.uxFixture.renderMessages();
+      });
+      const clearedState = await freshness.evaluate((el) => ({
+        text: el.textContent,
+        silentWarn: el.dataset.silentWarn || null,
+        hidden: el.hidden,
+      }));
+      assert.equal(clearedState.text, '');
+      assert.equal(clearedState.silentWarn, null);
+      assert.equal(clearedState.hidden, true);
+      assert.deepEqual(f.errors, []);
+    } finally { await f.close(); }
+  });
 });

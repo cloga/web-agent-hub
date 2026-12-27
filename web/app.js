@@ -5025,12 +5025,12 @@
     duration.hidden = !elapsed;
     const freshness = status.querySelector('[data-live-freshness]');
     if (freshness) {
-      const tools = stream.tools || [];
-      const silentTool = !waiting && !stream.queued && phase !== '等待审批' && phase !== '等待回答'
-        && tools.some((step) => step.status === 'running')
-        && since > 0 && now - since >= 60000;
-      const silentText = silentTool ? `静默 ${formatTurnDuration(now - since)}` : '';
+      const silentMs = !waiting && !stream.queued && phase !== '等待审批' && phase !== '等待回答'
+        && (stream.tools || []).some((step) => step.status === 'running') && since > 0 ? now - since : 0;
+      const silentWarn = silentMs >= 900000;
+      const silentText = silentMs >= 60000 ? `静默 ${formatTurnDuration(silentMs)}${silentWarn ? ' · 后台计算中' : ''}` : '';
       if (freshness.textContent !== silentText) freshness.textContent = silentText;
+      if (silentWarn) freshness.dataset.silentWarn = '1'; else delete freshness.dataset.silentWarn;
       freshness.hidden = !silentText;
     }
     status.classList.toggle('is-queued', Boolean(stream.queued));

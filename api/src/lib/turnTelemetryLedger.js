@@ -314,7 +314,7 @@ function buildTurnRecordFromMessage({
     reasoningEffort: tel.reasoningEffort || reasoningMeta.effectiveEffort || session?.reasoningEffort || '',
     agentMode: tel.agentMode || reasoningMeta.agentMode || session?.agentMode || '',
     finishReason,
-    errorKind: tel.errorKind || body.errorKind || failurePhase || (finishReason === 'timed_out' ? 'timeout' : ''),
+    errorKind: tel.errorKind || body.errorKind || body.errorCode || (finishReason === 'timed_out' ? 'timeout' : failurePhase),
     latencyBreakdown: {
       queueWaitMs: latencySrc.queueWaitMs,
       prepareMs: latencySrc.prepareMs ?? latencySrc.sessionOpenMs,

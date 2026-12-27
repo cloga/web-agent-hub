@@ -5,6 +5,14 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import os from 'node:os';
 import { createCopilotRunner } from '../src/runner.mjs';
+import {
+  DEFAULT_TOOL_STALL_TIMEOUT_MS,
+  WORK_ORDER_TOOL_STALL_TIMEOUT_MS,
+  DEFAULT_TOOL_STALL_HARD_CAP_MS,
+  DEFAULT_TOOL_STALL_WARN_MS,
+  startTurnLease,
+} from '../src/turnLease.mjs';
+import { createProcessTreeLivenessProbe, parsePsCpuTimeMs } from '../src/processLiveness.mjs';
 import { createInteractiveWrap } from '../../shared/interactive-wrap.mjs';
 
 const options = {
@@ -12,6 +20,7 @@ const options = {
   sessionMapPath: '', skillDirectories: [],
   turnTimeoutMs: 100, maxTurnTimeoutMs: 300, leaseExtendMs: 100,
   activeGraceMs: 30, idleTimeoutMs: 60, softWrapUpMs: 50,
+  isToolProcessActive: null,
 };
 const context = () => ({
   sessionId: 'lease-hub', prompt: 'work',
@@ -971,3 +980,206 @@ for (const engine of ['acp', 'cli']) {
     assert.equal(error.timedOut, true);
   });
 }
+
+test('createProcessTreeLivenessProbe detects CPU delta, stagnation, and fails closed on errors', async () => {
+  const samples = [100, 125, 125, 140];
+  let idx = 0;
+  let sleeps = 0;
+  const probe = createProcessTreeLivenessProbe({
+    rootPid: 12345,
+    probeWindowMs: 10,
+    sleep: async () => { sleeps += 1; },
+    sampleCpuMs: async () => samples[idx++],
+  });
+  assert.equal(await probe(), true);
+  assert.equal(sleeps, 1);
+  assert.equal(await probe(), false);
+  assert.equal(await probe(), true);
+  assert.equal(sleeps, 1);
+
+  const throwingProbe = createProcessTreeLivenessProbe({
+    rootPid: 12345,
+    probeWindowMs: 0,
+    sampleCpuMs: async () => { throw new Error('ps unavailable'); },
+  });
+  assert.equal(await throwingProbe(), false);
+
+  const nullProbe = createProcessTreeLivenessProbe({
+    rootPid: 12345,
+    probeWindowMs: 0,
+    sampleCpuMs: async () => null,
+  });
+  assert.equal(await nullProbe(), false);
+
+  assert.equal(parsePsCpuTimeMs('01:02'), 62_000);
+  assert.equal(parsePsCpuTimeMs('01:02:03'), 3_723_000);
+  assert.equal(parsePsCpuTimeMs('2-01:00:00'), 176_400_000);
+});
+
+test('startTurnLease renews silent tool lease while process is active and enforces hard cap', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 10000 });
+  let timedOutErr = null;
+  let active = true;
+  let probeCalls = 0;
+  const logs = [];
+  const lastActivity = Date.now();
+  const stop = startTurnLease({
+    turnTimeoutMs: 200,
+    maxTurnTimeoutMs: 2000,
+    leaseExtendMs: 200,
+    activeGraceMs: 50,
+    idleTimeoutMs: 100,
+    toolStallTimeoutMs: 200,
+    toolStallHardCapMs: 500,
+    toolStallWarnMs: 0,
+    getLastActivity: () => lastActivity,
+    isToolInFlight: () => true,
+    isToolProcessActive: async () => { probeCalls += 1; return active; },
+    onTimeout: (err) => { timedOutErr = err; },
+    logger: { info: (...args) => logs.push(args.join(' ')) },
+    label: 'Test',
+  });
+  t.after(stop);
+
+  t.mock.timers.tick(200);
+  await nextTurn();
+  assert.equal(timedOutErr, null);
+  assert.equal(probeCalls, 1);
+  assert.ok(logs.some((line) => line.includes('silent tool process still active; extending stall lease')));
+
+  t.mock.timers.tick(200);
+  await nextTurn();
+  assert.equal(timedOutErr, null);
+  assert.equal(probeCalls, 2);
+
+  // At 500ms total silent time, toolStallHardCapMs forces TURN_TOOL_STALL_TIMEOUT even though active === true.
+  t.mock.timers.tick(100);
+  await nextTurn();
+  assert.equal(timedOutErr?.code, 'TURN_TOOL_STALL_TIMEOUT');
+  assert.equal(probeCalls, 2);
+});
+
+test('startTurnLease trips TURN_TOOL_STALL_TIMEOUT when liveness probe returns false or throws', async (t) => {
+  for (const probeImpl of [async () => false, async () => { throw new Error('boom'); }]) {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 10000 });
+    let timedOutErr = null;
+    const lastActivity = Date.now();
+    const stop = startTurnLease({
+      turnTimeoutMs: 400,
+      maxTurnTimeoutMs: 1000,
+      leaseExtendMs: 200,
+      activeGraceMs: 50,
+      idleTimeoutMs: 100,
+      toolStallTimeoutMs: 200,
+      toolStallHardCapMs: 600,
+      toolStallWarnMs: 0,
+      getLastActivity: () => lastActivity,
+      isToolInFlight: () => true,
+      isToolProcessActive: probeImpl,
+      onTimeout: (err) => { timedOutErr = err; },
+      logger: { info() {} },
+      label: 'Test',
+    });
+    t.mock.timers.tick(200);
+    await nextTurn();
+    assert.equal(timedOutErr?.code, 'TURN_TOOL_STALL_TIMEOUT');
+    stop();
+    t.mock.timers.reset();
+  }
+});
+
+test('startTurnLease fires onToolStallWarning once per silent stretch and resets after activity', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 10000 });
+  let lastActivity = Date.now();
+  const warnings = [];
+  let timedOutErr = null;
+  const stop = startTurnLease({
+    turnTimeoutMs: 1000,
+    maxTurnTimeoutMs: 2000,
+    leaseExtendMs: 500,
+    activeGraceMs: 50,
+    idleTimeoutMs: 100,
+    toolStallTimeoutMs: 300,
+    toolStallHardCapMs: 600,
+    toolStallWarnMs: 100,
+    getLastActivity: () => lastActivity,
+    isToolInFlight: () => true,
+    onToolStallWarning: (info) => warnings.push(info),
+    onTimeout: (err) => { timedOutErr = err; },
+    logger: { info() {} },
+    label: 'Test',
+  });
+  t.after(stop);
+
+  t.mock.timers.tick(100);
+  await nextTurn();
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].toolStallTimeoutMs, 300);
+
+  // Staying silent does not re-fire the warning before timeout.
+  t.mock.timers.tick(120);
+  await nextTurn();
+  assert.equal(warnings.length, 1);
+  assert.equal(timedOutErr, null);
+
+  // New activity resets the silent stretch so a second silent stretch fires a fresh warning.
+  lastActivity = Date.now();
+  t.mock.timers.tick(100);
+  await nextTurn();
+  assert.equal(warnings.length, 2);
+  assert.equal(timedOutErr, null);
+});
+
+test('tiered toolStallTimeoutMs defaults: 45m interactive, 20m work-order, env overrides both', async (t) => {
+  assert.equal(DEFAULT_TOOL_STALL_TIMEOUT_MS, 45 * 60_000);
+  assert.equal(WORK_ORDER_TOOL_STALL_TIMEOUT_MS, 20 * 60_000);
+  assert.equal(DEFAULT_TOOL_STALL_HARD_CAP_MS, 90 * 60_000);
+  assert.equal(DEFAULT_TOOL_STALL_WARN_MS, 15 * 60_000);
+
+  const prev = process.env.COPILOT_WORKER_TOOL_STALL_TIMEOUT_MS;
+  delete process.env.COPILOT_WORKER_TOOL_STALL_TIMEOUT_MS;
+  t.after(() => {
+    if (prev === undefined) delete process.env.COPILOT_WORKER_TOOL_STALL_TIMEOUT_MS;
+    else process.env.COPILOT_WORKER_TOOL_STALL_TIMEOUT_MS = prev;
+  });
+
+  // 1) Interactive turn survives 25m silent tool and times out at 45m.
+  {
+    const run = await sdkTurn(t, {
+      turnTimeoutMs: 60 * 60_000, maxTurnTimeoutMs: 0, leaseExtendMs: 15 * 60_000,
+      idleTimeoutMs: 10 * 60_000, softWrapUpMs: 0, toolStallTimeoutMs: undefined,
+    });
+    run.session.emit({ type: 'tool.execution_start', data: { toolCallId: 't1', toolName: 'powershell' } });
+    await run.tick(25 * 60_000);
+    assert.equal(run.aborts, 0);
+    await run.tick(20 * 60_000);
+    assert.equal((await run.result).error?.code, 'TURN_TOOL_STALL_TIMEOUT');
+    t.mock.timers.reset();
+  }
+
+  // 2) Work-order turn times out at 20m.
+  {
+    const run = await sdkTurn(t, {
+      turnTimeoutMs: 60 * 60_000, maxTurnTimeoutMs: 0, leaseExtendMs: 15 * 60_000,
+      idleTimeoutMs: 10 * 60_000, softWrapUpMs: 0, toolStallTimeoutMs: undefined,
+    }, { automatedTurn: true });
+    run.session.emit({ type: 'tool.execution_start', data: { toolCallId: 't2', toolName: 'powershell' } });
+    await run.tick(19 * 60_000);
+    assert.equal(run.aborts, 0);
+    await run.tick(1 * 60_000);
+    assert.equal((await run.result).error?.code, 'TURN_TOOL_STALL_TIMEOUT');
+    t.mock.timers.reset();
+  }
+
+  // 3) Explicit COPILOT_WORKER_TOOL_STALL_TIMEOUT_MS overrides work-order default.
+  process.env.COPILOT_WORKER_TOOL_STALL_TIMEOUT_MS = String(5 * 60_000);
+  {
+    const run = await sdkTurn(t, {
+      turnTimeoutMs: 60 * 60_000, maxTurnTimeoutMs: 0, leaseExtendMs: 15 * 60_000,
+      idleTimeoutMs: 10 * 60_000, softWrapUpMs: 0, toolStallTimeoutMs: undefined,
+    }, { automatedTurn: true });
+    run.session.emit({ type: 'tool.execution_start', data: { toolCallId: 't3', toolName: 'powershell' } });
+    await run.tick(5 * 60_000);
+    assert.equal((await run.result).error?.code, 'TURN_TOOL_STALL_TIMEOUT');
+  }
+});
