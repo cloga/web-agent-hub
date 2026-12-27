@@ -2372,9 +2372,9 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await devicesSec.waitFor({ state: 'visible' });
         const expectedLabel = await page.evaluate(() => (document.documentElement.lang === 'en' ? 'Devices' : '外设'));
         assert.equal(await devicesSec.locator('.sidebar-section-title').textContent(), expectedLabel);
-        await devicesSec.getByText('暂无在线外设', { exact: true }).waitFor();
+        await devicesSec.locator('.tree-empty').waitFor({ state: 'visible' });
 
-        await devicesSec.locator('.sidebar-section-header button[title="接入新外设"]').click();
+        await devicesSec.locator('.sidebar-section-header .room-create-btn').click();
         const modal = page.locator('#device-control-modal');
         const popover = page.locator('#device-control-popover');
         await modal.waitFor({ state: 'visible' });

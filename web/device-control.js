@@ -41,6 +41,10 @@
     else { sidebar.classList.remove('open'); document.getElementById('sidebar-backdrop')?.classList.add('hidden'); }
   }
 
+  const isEnglish = () => document.documentElement.lang === 'en';
+  const tNav = (key, zhFallback, enFallback) => (window.SidebarI18n?.has?.(key)
+    ? window.SidebarI18n.t(key) : (isEnglish() ? enFallback : zhFallback));
+
   function renderSection({ createSidebarSection, createSidebarAddButton, renderSessions } = {}) {
     if (typeof createSidebarSection !== 'function') return null;
     if (typeof renderSessions === 'function') sidebarRenderFn = renderSessions;
@@ -53,7 +57,7 @@
       setCollapsed: (value) => { sectionCollapsed = Boolean(value); },
     });
     if (typeof createSidebarAddButton === 'function') {
-      header.appendChild(createSidebarAddButton('接入新外设', (e) => {
+      header.appendChild(createSidebarAddButton(tNav('addDevice', '接入新外设', 'Add device'), (e) => {
         e.stopPropagation();
         closeMobileSidebarIfOpen();
         open({ focusSetup: true });
@@ -62,8 +66,9 @@
     if (!sectionCollapsed) {
       const list = createEl('div', 'sidebar-device-list');
       if (devices.length === 0) {
-        list.appendChild(createEl('div', 'tree-empty', '暂无在线外设'));
+        list.appendChild(createEl('div', 'tree-empty', tNav('noDevices', '暂无在线外设', 'No online devices')));
       } else {
+        const en = isEnglish();
         for (const device of devices) {
           const isCamera = isCameraDevice(device);
           const online = Boolean(device?.online);
@@ -75,8 +80,10 @@
           dot.setAttribute('aria-hidden', 'true');
           const name = createEl('span', 'sidebar-device-name', device.displayName || device.name || device.deviceId);
           const metaLabel = !online
-            ? '离线'
-            : (isCamera ? (hwCount > 0 ? '已连摄像头' : '高清摄像头') : (hwCount > 0 ? `已连 ${hwCount} 台` : '未连硬件'));
+            ? (en ? 'Offline' : '离线')
+            : (isCamera
+              ? (hwCount > 0 ? (en ? 'Camera' : '已连摄像头') : (en ? 'HD Camera' : '高清摄像头'))
+              : (hwCount > 0 ? (en ? `${hwCount} linked` : `已连 ${hwCount} 台`) : (en ? 'No hardware' : '未连硬件')));
           const meta = createEl('span', 'sidebar-device-meta', metaLabel);
           row.append(dot, name, meta);
           row.addEventListener('click', (e) => {
