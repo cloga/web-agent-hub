@@ -28,6 +28,9 @@ concurrency:
   group: stackchan-firmware-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   build-firmware:
     runs-on: ubuntu-latest
@@ -83,16 +86,16 @@ jobs:
       - name: Build & merge ESP32-S3 firmware binaries
         run: |
           set -euo pipefail
+          . "${IDF_PATH:-/opt/esp/idf}/export.sh"
           cd /tmp/stackchan/firmware
           idf.py set-target esp32s3
           idf.py build
           idf.py merge-bin -o build/stackchan-merged.bin
           mkdir -p "$GITHUB_WORKSPACE/dist-firmware"
           cp build/stackchan-merged.bin "$GITHUB_WORKSPACE/dist-firmware/stackchan-merged.bin"
-          APP_BIN="$(find build -maxdepth 1 -name '*.bin' ! -name 'stackchan-merged.bin' | head -n 1)"
-          if [ -n "$APP_BIN" ]; then
-            cp "$APP_BIN" "$GITHUB_WORKSPACE/dist-firmware/stackchan-app.bin"
-          fi
+          APP_REL="$(python3 -c 'import json; d = json.load(open("build/flasher_args.json")); print(d["app"]["file"])')"
+          test -n "$APP_REL" && test -f "build/$APP_REL"
+          cp "build/$APP_REL" "$GITHUB_WORKSPACE/dist-firmware/stackchan-app.bin"
           if [ -f build/flash_args ]; then
             cp build/flash_args "$GITHUB_WORKSPACE/dist-firmware/flash_args"
           fi
