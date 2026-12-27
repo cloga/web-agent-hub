@@ -512,3 +512,151 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   const afterDelList = await handleGetDevices({ headers: memberHeaders });
   assert.equal(afterDelList.jsonBody.devices.length, 0);
 });
+
+test('LAN relays collapse into canonical physical StackChan, fan out config, and route live hardware commands', async (t) => {
+  const prevSecret = process.env.HUB_SESSION_SECRET;
+  const prevMembers = process.env.HUB_MEMBERS_JSON;
+  const prevHostTokens = process.env.HUB_HOST_TOKENS_JSON;
+  process.env.HUB_SESSION_SECRET = 'relay-test-secret-0123456789';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    { memberId: 'owner', displayName: 'Owner', role: 'owner', passcode: 'pass' },
+  ]);
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({
+    'cloud-sc': 'tok-cloud',
+    'dell-7400': 'tok-dell',
+    'home-pc': 'tok-home',
+  });
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => {
+    resetStoreForTest(null);
+    if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET; else process.env.HUB_SESSION_SECRET = prevSecret;
+    if (prevMembers === undefined) delete process.env.HUB_MEMBERS_JSON; else process.env.HUB_MEMBERS_JSON = prevMembers;
+    if (prevHostTokens === undefined) delete process.env.HUB_HOST_TOKENS_JSON; else process.env.HUB_HOST_TOKENS_JSON = prevHostTokens;
+  });
+
+  const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const now = Date.now();
+
+  // Offline canonical cloud StackChan + two online legacy LAN relays (without explicit role field)
+  await recordDeviceHeartbeat(store, {
+    hostId: 'cloud-sc',
+    now: now - DEVICE_ONLINE_WINDOW_MS - 10_000,
+    body: { deviceId: 'stackchan', displayName: 'StackChan', kind: 'stackchan', version: '0.1.0', activeSession: { sessionId: 's_main', alias: 'Main' } },
+  });
+  await recordDeviceHeartbeat(store, {
+    hostId: 'dell-7400',
+    now: now - 1000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      displayName: 'StackChan (dell-7400 LAN)',
+      kind: 'stackchan',
+      lanUrl: 'http://192.168.1.50:18790',
+      connectedHardware: [{ id: 'aa:bb:cc:dd:ee:ff', mode: 'idle', listening: false, lastSeenAt: new Date(now).toISOString() }],
+    },
+  });
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-pc',
+    now: now - 2000,
+    body: {
+      deviceId: 'stackchan-home-pc',
+      displayName: 'StackChan (home-pc LAN)',
+      kind: 'stackchan',
+      role: 'relay',
+      lanUrl: 'http://192.168.1.60:18790',
+    },
+  });
+
+  // GET /api/devices returns ONLY 1 physical StackChan device with both LAN relays attached
+  const listed = await handleGetDevices({ headers: ownerHeaders });
+  assert.equal(listed.status, 200);
+  assert.equal(listed.jsonBody.devices.length, 1);
+  assert.equal(listed.jsonBody.relays.length, 2);
+  const sc = listed.jsonBody.devices[0];
+  assert.equal(sc.deviceId, 'stackchan');
+  assert.equal(sc.displayName, 'StackChan');
+  assert.equal(sc.online, true);
+  assert.equal(sc.connectedHardware.length, 1);
+  assert.equal(sc.activeRelay?.hostId, 'dell-7400');
+  assert.equal(sc.lanUrl, 'http://192.168.1.50:18790');
+  assert.deepEqual(sc.relays.map((r) => r.displayName).sort(), ['dell-7400', 'home-pc']);
+
+  // Config command fans out to canonical StackChan + both LAN relays
+  const volRes = await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan' },
+    json: async () => ({ action: 'set_volume', payload: { volume: 55 } }),
+  });
+  assert.equal(volRes.status, 202);
+  assert.equal(volRes.jsonBody.deviceOnline, true);
+  assert.equal(volRes.jsonBody.targetDeviceIds.length, 3);
+
+  // Live hardware command (speak) routes ONCE to dell-7400 (which holds connectedHardware)
+  const speakRes = await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan' },
+    json: async () => ({ action: 'speak', payload: { text: 'hello' } }),
+  });
+  assert.equal(speakRes.status, 202);
+  assert.deepEqual(speakRes.jsonBody.targetDeviceIds, ['stackchan-dell-7400']);
+
+  // dell-7400 receives both set_volume and speak; home-pc receives only set_volume (no duplicate speak)
+  const hbDell = await recordDeviceHeartbeat(store, {
+    hostId: 'dell-7400',
+    now: now + 500,
+    body: { deviceId: 'stackchan-dell-7400', lanUrl: 'http://192.168.1.50:18790' },
+  });
+  const hbHome = await recordDeviceHeartbeat(store, {
+    hostId: 'home-pc',
+    now: now + 500,
+    body: { deviceId: 'stackchan-home-pc', role: 'relay', lanUrl: 'http://192.168.1.60:18790' },
+  });
+  assert.deepEqual(hbDell.commands.map((c) => c.action), ['set_volume', 'speak']);
+  assert.deepEqual(hbHome.commands.map((c) => c.action), ['set_volume']);
+
+  // Offline canonical primary must NOT shadow fresh live fields reported by the active online relay
+  await recordDeviceHeartbeat(store, {
+    hostId: 'dell-7400',
+    now: now + 800,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      displayName: 'StackChan (dell-7400 LAN)',
+      lanUrl: 'http://192.168.1.50:18790',
+      volume: 55,
+      speechProvider: 'volcengine',
+      activeSession: { sessionId: 's_live', alias: 'Live Session' },
+      connectedHardware: [{ id: 'aa:bb:cc:dd:ee:ff', mode: 'idle', listening: false, lastSeenAt: new Date(now + 800).toISOString() }],
+    },
+  });
+  const afterLiveUpdate = await handleGetDevices({ headers: ownerHeaders });
+  assert.equal(afterLiveUpdate.status, 200);
+  assert.equal(afterLiveUpdate.jsonBody.devices[0].volume, 55);
+  assert.equal(afterLiveUpdate.jsonBody.devices[0].speechProvider, 'volcengine');
+  assert.equal(afterLiveUpdate.jsonBody.devices[0].activeSession?.sessionId, 's_live');
+
+  // Security: newly booted LAN relay with needsConfigRestore inherits ONLY non-privileged prefs (volume/speech/relayMode),
+  // NEVER authorizedGrant or grant-backed computeBinding/activeSession from canonical StackChan
+  const ownerSess = await store.createSession({ memberId: 'owner', hostId: 'dell-7400', title: 'Owner Secret Session' });
+  await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan' },
+    json: async () => ({ action: 'bind_session', payload: { sessionId: ownerSess.sessionId } }),
+  });
+  const hbNewRelay = await recordDeviceHeartbeat(store, {
+    hostId: 'new-nuc',
+    now: now + 1000,
+    body: {
+      deviceId: 'stackchan-new-nuc',
+      role: 'relay',
+      lanUrl: 'http://192.168.1.70:18790',
+      needsConfigRestore: true,
+    },
+  });
+  assert.equal(hbNewRelay.ok, true);
+  assert.equal(hbNewRelay.restoreConfig?.volume, 55);
+  assert.equal(hbNewRelay.restoreConfig?.activeSession, undefined);
+  assert.equal(hbNewRelay.restoreConfig?.computeBinding, undefined);
+  const newRelaySnap = (await store.getDeviceRegistry()).value.devices['stackchan-new-nuc'];
+  assert.equal(newRelaySnap.authorizedGrant, null);
+});
+

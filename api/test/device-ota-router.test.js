@@ -281,3 +281,55 @@ test('set_relay_mode defaults to lan and lets user switch to cloud relay as alte
   assert.equal(cloudNoUrl.jsonBody.routing.tier, 'sibling_lan');
   assert.equal(cloudNoUrl.jsonBody.websocket.url, 'ws://192.168.1.88:18790/ws');
 });
+
+test('selectStackChanRelayTarget honors preferredRelayHostId (preferred_lan) and clears it on cloud switch', async () => {
+  const store = new MemoryStore();
+  const now = Date.parse('2026-12-28T07:00:00.000Z');
+  await recordDeviceHeartbeat(store, {
+    hostId: 'cloud-host',
+    body: { deviceId: 'stackchan', displayName: 'StackChan', kind: 'stackchan', role: 'device' },
+    now: now - 120_000,
+  });
+  await recordDeviceHeartbeat(store, {
+    hostId: 'dell-7400',
+    body: { deviceId: 'stackchan-dell-7400', displayName: 'StackChan (dell-7400 LAN)', kind: 'stackchan', role: 'relay', lanUrl: 'http://192.168.1.50:18790' },
+    now: now - 5000,
+  });
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-pc',
+    body: { deviceId: 'stackchan-home-pc', displayName: 'StackChan (home-pc LAN)', kind: 'stackchan', role: 'relay', lanUrl: 'http://192.168.1.60:18790' },
+    now,
+  });
+
+  // Pin preferred LAN relay to dell-7400 even though home-pc was seen more recently
+  const pin = await enqueueDeviceCommand(store, {
+    deviceId: 'stackchan',
+    action: 'set_relay_mode',
+    payload: { mode: 'lan', relayHostId: 'dell-7400' },
+    requestedBy: 'owner',
+    now,
+  });
+  assert.equal(pin.ok, true);
+  const raw = await listDevices(store, { now });
+  const target = selectStackChanRelayTarget({ devices: raw, cloudWsUrl: 'wss://cloud.example.test/ws' });
+  assert.equal(target.ok, true);
+  assert.equal(target.tier, 'preferred_lan');
+  assert.equal(target.relayHostId, 'dell-7400');
+  assert.equal(target.wsUrl, 'ws://192.168.1.50:18790/ws');
+
+  // Switching to cloud clears preferredRelayHostId and selects cloud
+  await enqueueDeviceCommand(store, {
+    deviceId: 'stackchan',
+    action: 'set_relay_mode',
+    payload: { mode: 'cloud', relayHostId: '' },
+    requestedBy: 'owner',
+    now,
+  });
+  const afterCloud = await listDevices(store, { now });
+  const canonical = afterCloud.find((d) => d.deviceId === 'stackchan');
+  assert.equal(canonical.relayMode, 'cloud');
+  assert.equal(canonical.preferredRelayHostId, '');
+  const cloudTarget = selectStackChanRelayTarget({ devices: afterCloud, cloudWsUrl: 'wss://cloud.example.test/ws' });
+  assert.equal(cloudTarget.tier, 'cloud_selected');
+});
+

@@ -1,6 +1,19 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const {
+  ALLOWED_DEVICE_ROLES,
+  sanitizeDeviceRole,
+  isLoopbackOrUnspecifiedHostname,
+  isPrivateLanHostname,
+  isPrivateLanUrl,
+  isStackChanKind,
+  isStackChanRelayDevice,
+  cleanRelayDisplayName,
+  projectLogicalDevices,
+  selectRelayCommandTargets,
+} = require('./deviceRelayProjection');
+const { createCommandPayloadSanitizer } = require('./deviceCommandSanitizer');
 
 const DEVICE_ONLINE_WINDOW_MS = 45_000;
 const MAX_DEVICES = 32;
@@ -20,7 +33,6 @@ const ALLOWED_TOOL_POLICIES = Object.freeze(['', 'safe_readonly', 'full_with_app
 
 const DEVICE_ID_RE = /^[a-zA-Z0-9_.:-]{1,80}$/;
 const SAFE_ID_RE = /^[a-zA-Z0-9_.:-]{1,120}$/;
-const BLOCKED_PAYLOAD_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey']);
 
 function isPlainObject(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -205,7 +217,8 @@ function sanitizeDesiredConfig(raw) {
   const speechVoice = sanitizeSpeechVoice(raw.speechVoice);
   const volume = sanitizeVolume(raw.volume);
   const relayMode = sanitizeRelayMode(raw.relayMode);
-  if (!computeBinding && !activeSession && !speechProvider && !speechVoice && volume === null && !relayMode) return null;
+  const preferredRelayHostId = sanitizeSafeId(raw.preferredRelayHostId);
+  if (!computeBinding && !activeSession && !speechProvider && !speechVoice && volume === null && !relayMode && !preferredRelayHostId) return null;
   return {
     ...(computeBinding ? { computeBinding } : {}),
     ...(activeSession ? { activeSession } : {}),
@@ -213,6 +226,7 @@ function sanitizeDesiredConfig(raw) {
     ...(speechVoice ? { speechVoice } : {}),
     ...(volume !== null ? { volume } : {}),
     ...(relayMode ? { relayMode } : {}),
+    ...(preferredRelayHostId ? { preferredRelayHostId } : {}),
   };
 }
 
@@ -250,9 +264,14 @@ function mergeDesiredConfigFromCommand(existingRaw, action, payload) {
     });
   }
   if (action === 'set_relay_mode') {
+    const mode = payload?.mode === 'cloud' ? 'cloud' : 'lan';
+    const nextPreferred = mode === 'cloud'
+      ? ''
+      : (payload?.relayHostId !== undefined ? sanitizeSafeId(payload.relayHostId) : (cur.preferredRelayHostId || ''));
     return sanitizeDesiredConfig({
       ...cur,
-      relayMode: payload?.mode || '',
+      relayMode: mode,
+      preferredRelayHostId: nextPreferred,
     });
   }
   return sanitizeDesiredConfig(cur);
@@ -331,6 +350,7 @@ function projectDevice(record, now) {
     hostId: record.hostId || record.deviceId,
     displayName: record.displayName || record.deviceId,
     kind: record.kind || 'stackchan',
+    role: sanitizeDeviceRole(record.role) || (isStackChanRelayDevice(record) ? 'relay' : 'device'),
     version: record.version || '',
     bundleSha: record.bundleSha || '',
     connectedHardware: Array.isArray(record.connectedHardware) ? record.connectedHardware : [],
@@ -342,6 +362,7 @@ function projectDevice(record, now) {
     stage: record.stage || null,
     lanUrl: sanitizeLanUrl(record.lanUrl),
     relayMode: sanitizeRelayMode(record.desiredConfig?.relayMode) || 'lan',
+    preferredRelayHostId: sanitizeSafeId(record.desiredConfig?.preferredRelayHostId),
     speechProvider: sanitizeSpeechProvider(record.speechProvider),
     speechVoice: sanitizeSpeechVoice(record.speechVoice),
     volume: sanitizeVolume(record.volume),
@@ -371,118 +392,18 @@ function evictOldestOfflineIfNeeded(devices, now) {
   return true;
 }
 
-function sanitizeCommandPayload(action, rawPayload) {
-  if (rawPayload === undefined || rawPayload === null) rawPayload = {};
-  if (!isPlainObject(rawPayload)) return { ok: false, error: 'Command payload must be an object.' };
-  const out = {};
-  for (const [key, val] of Object.entries(rawPayload)) {
-    if (Object.keys(out).length >= 16) break;
-    if (BLOCKED_PAYLOAD_KEYS.has(key.toLowerCase())) continue;
-    if (key === 'sessionId' || key === 'gameId' || key === 'hostId') {
-      if (action === 'bind_compute' && (val === '' || val === null)) {
-        out[key] = '';
-      } else {
-        const id = sanitizeSafeId(val);
-        if (!id) return { ok: false, error: `Invalid ${key}.` };
-        out[key] = id;
-      }
-    } else if (key === 'text') {
-      const text = typeof val === 'string' ? val.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim() : '';
-      if (!text || text.length > 600) return { ok: false, error: 'text must be 1-600 characters.' };
-      out.text = text;
-    } else if (key === 'url') {
-      const url = sanitizeLanUrl(val);
-      if (!url) return { ok: false, error: 'Invalid url.' };
-      out.url = url;
-    } else if (typeof val === 'string') out[key] = cleanText(val, 120);
-    else if (typeof val === 'boolean' || (typeof val === 'number' && Number.isFinite(val))) out[key] = val;
-  }
-  if (action === 'bind_session' && !out.sessionId) return { ok: false, error: 'bind_session requires sessionId.' };
-  if (action === 'bind_compute') {
-    if (!out.hostId && !out.sessionId) return { ok: false, error: 'bind_compute requires hostId or sessionId.' };
-    if (out.reasoningEffort !== undefined) {
-      const effort = String(out.reasoningEffort).toLowerCase();
-      if (!ALLOWED_REASONING_EFFORTS.includes(effort)) {
-        return { ok: false, error: 'reasoningEffort must be one of: low, medium, high, xhigh, max.' };
-      }
-      out.reasoningEffort = effort;
-    }
-    if (out.contextTier !== undefined) {
-      const tier = String(out.contextTier).toLowerCase();
-      if (!ALLOWED_CONTEXT_TIERS.includes(tier)) {
-        return { ok: false, error: 'contextTier must be one of: default, long_context.' };
-      }
-      out.contextTier = tier;
-    }
-    if (out.toolPolicy !== undefined) {
-      const policy = String(out.toolPolicy).toLowerCase();
-      if (!ALLOWED_TOOL_POLICIES.includes(policy)) {
-        return { ok: false, error: 'toolPolicy must be one of: safe_readonly, full_with_approval.' };
-      }
-      out.toolPolicy = policy;
-    }
-  }
-  if (action === 'bind_werewolf' && !out.gameId) return { ok: false, error: 'bind_werewolf requires gameId.' };
-  if (action === 'speak' && !out.text) return { ok: false, error: 'speak requires text.' };
-  if (action === 'set_speech_provider') {
-    const provider = typeof out.provider === 'string' ? out.provider.toLowerCase() : '';
-    if (!ALLOWED_SPEECH_PROVIDERS.includes(provider)) {
-      return { ok: false, error: 'provider must be one of: auto, azure, volcengine.' };
-    }
-    out.provider = provider;
-    if (out.voice !== undefined) {
-      const voice = String(out.voice || '').trim();
-      if (voice && !sanitizeSpeechVoice(voice)) {
-        return { ok: false, error: 'Invalid voice.' };
-      }
-      out.voice = voice ? sanitizeSpeechVoice(voice) : '';
-    }
-  }
-  if (action === 'set_volume') {
-    const rawVol = out.volume;
-    const isNumLike = typeof rawVol === 'number' || (typeof rawVol === 'string' && rawVol.trim() !== '');
-    const vol = isNumLike ? Number(rawVol) : NaN;
-    if (!Number.isFinite(vol) || vol < 0 || vol > 100) {
-      return { ok: false, error: 'volume must be a number between 0 and 100.' };
-    }
-    out.volume = Math.round(vol);
-  }
-  if (action === 'set_relay_mode') {
-    const mode = typeof out.mode === 'string' ? out.mode.toLowerCase() : '';
-    if (!ALLOWED_RELAY_MODES.includes(mode)) {
-      return { ok: false, error: 'mode must be one of: lan, cloud.' };
-    }
-    out.mode = mode;
-  }
-  if (action === 'move_head') {
-    const parseOptNum = (v) => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '') ? Number(v) : NaN);
-    const yaw = out.yaw !== undefined ? parseOptNum(out.yaw) : NaN;
-    const pitch = out.pitch !== undefined ? parseOptNum(out.pitch) : NaN;
-    const hasYaw = out.yaw !== undefined;
-    const hasPitch = out.pitch !== undefined;
-    if (!hasYaw && !hasPitch) return { ok: false, error: 'move_head requires yaw or pitch.' };
-    if (hasYaw && (!Number.isFinite(yaw) || yaw < -128 || yaw > 128)) return { ok: false, error: 'yaw must be between -128 and 128.' };
-    if (hasPitch && (!Number.isFinite(pitch) || pitch < 0 || pitch > 90)) return { ok: false, error: 'pitch must be between 0 and 90.' };
-    if (hasYaw) out.yaw = Math.round(yaw);
-    if (hasPitch) out.pitch = Math.round(pitch);
-    if (out.speed !== undefined) {
-      const speed = parseOptNum(out.speed);
-      if (!Number.isFinite(speed) || speed < 100 || speed > 1000) return { ok: false, error: 'speed must be between 100 and 1000.' };
-      out.speed = Math.round(speed);
-    }
-  }
-  if (action === 'set_led') {
-    for (const ch of ['red', 'green', 'blue']) {
-      const raw = out[ch];
-      const val = typeof raw === 'number' || (typeof raw === 'string' && raw.trim() !== '') ? Number(raw) : NaN;
-      if (!Number.isFinite(val) || val < 0 || val > 168) {
-        return { ok: false, error: `${ch} must be a number between 0 and 168.` };
-      }
-      out[ch] = Math.round(val);
-    }
-  }
-  return { ok: true, payload: out };
-}
+const sanitizeCommandPayload = createCommandPayloadSanitizer({
+  isPlainObject,
+  cleanText,
+  sanitizeSafeId,
+  sanitizeLanUrl,
+  sanitizeSpeechVoice,
+  ALLOWED_SPEECH_PROVIDERS,
+  ALLOWED_RELAY_MODES,
+  ALLOWED_REASONING_EFFORTS,
+  ALLOWED_CONTEXT_TIERS,
+  ALLOWED_TOOL_POLICIES,
+});
 
 async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) {
   const safeHostId = sanitizeDeviceId(hostId);
@@ -508,13 +429,46 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
     const lastHardwareSeenAt = connectedHardware.length > 0
       ? new Date(now).toISOString()
       : (bodyLastHw && (!prevLastHw || Date.parse(bodyLastHw) >= Date.parse(prevLastHw)) ? bodyLastHw : prevLastHw);
+    const role = sanitizeDeviceRole(body?.role) || sanitizeDeviceRole(existing?.role) || '';
+    const candidateForRole = {
+      deviceId,
+      displayName: cleanText(body?.displayName, 80) || existing?.displayName || deviceId,
+      kind: cleanText(body?.kind, 40) || existing?.kind || 'stackchan',
+      role,
+      lanUrl: sanitizeLanUrl(body?.lanUrl),
+    };
+    const isRelay = isStackChanRelayDevice(candidateForRole);
+    const existingGrant = sanitizeAuthorizedGrant(existing?.authorizedGrant);
+    let inheritedDesired = sanitizeDesiredConfig(existing?.desiredConfig);
     const wantsRestore = body?.needsConfigRestore === true;
-    const restoreConfig = wantsRestore ? resolveRestoreConfig(existing) : null;
+    let restoreConfig = wantsRestore ? resolveRestoreConfig(existing) : null;
+    // Security: never copy authorizedGrant or grant-backed bindings on unauthenticated host heartbeat.
+    // Only inherit non-privileged UX preferences (speech/volume/relayMode) on cold-start relay boot.
+    if (isRelay && !inheritedDesired) {
+      const canonical = Object.values(registry.devices).find(
+        (r) => r && r.deviceId !== deviceId && isStackChanKind(r.kind) && !isStackChanRelayDevice(r),
+      );
+      const canonicalRestore = canonical ? resolveRestoreConfig(canonical) : null;
+      if (canonicalRestore) {
+        const nonPrivileged = sanitizeDesiredConfig({
+          speechProvider: canonicalRestore.speechProvider,
+          speechVoice: canonicalRestore.speechVoice,
+          volume: canonicalRestore.volume,
+          relayMode: canonicalRestore.relayMode,
+          preferredRelayHostId: canonicalRestore.preferredRelayHostId,
+        });
+        if (nonPrivileged) {
+          inheritedDesired = nonPrivileged;
+          if (wantsRestore && !restoreConfig) restoreConfig = nonPrivileged;
+        }
+      }
+    }
     const record = {
       deviceId,
       hostId: safeHostId || deviceId,
-      displayName: cleanText(body?.displayName, 80) || existing?.displayName || deviceId,
-      kind: cleanText(body?.kind, 40) || existing?.kind || 'stackchan',
+      displayName: candidateForRole.displayName,
+      kind: candidateForRole.kind,
+      ...(role ? { role } : {}),
       version: cleanText(body?.version, 40),
       bundleSha: cleanText(body?.bundleSha, 64),
       connectedHardware,
@@ -523,14 +477,14 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       computeBinding: restoreConfig?.computeBinding ?? sanitizeComputeBinding(body?.computeBinding),
       werewolf: sanitizeWerewolf(body?.werewolf),
       stage: sanitizeStage(body?.stage),
-      lanUrl: sanitizeLanUrl(body?.lanUrl),
+      lanUrl: candidateForRole.lanUrl,
       speechProvider: restoreConfig?.speechProvider || sanitizeSpeechProvider(body?.speechProvider),
       speechVoice: restoreConfig?.speechVoice ?? sanitizeSpeechVoice(body?.speechVoice),
       volume: restoreConfig?.volume !== undefined ? restoreConfig.volume : sanitizeVolume(body?.volume),
       voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),
       updateStatus: sanitizeUpdateStatus(body?.updateStatus),
-      authorizedGrant: sanitizeAuthorizedGrant(existing?.authorizedGrant),
-      desiredConfig: sanitizeDesiredConfig(existing?.desiredConfig),
+      authorizedGrant: existingGrant,
+      desiredConfig: inheritedDesired,
       lastSeenAt: new Date(now).toISOString(),
       pendingCommands: [],
     };
@@ -553,6 +507,84 @@ async function getDevice(store, deviceId, { now = Date.now() } = {}) {
   const registry = normalizeRegistry((await store.getDeviceRegistry())?.value);
   const existing = registry.devices[safeDeviceId];
   return existing ? projectDevice(existing, now) : null;
+}
+
+async function dispatchDeviceCommand(store, {
+  deviceId,
+  action,
+  payload = {},
+  requestedBy = '',
+  authorizedGrant,
+  accessibleRelayIds = null,
+  now = Date.now(),
+}) {
+  const safeDeviceId = sanitizeDeviceId(deviceId);
+  if (!safeDeviceId) return { ok: false, status: 400, error: 'Invalid deviceId.' };
+  if (typeof action !== 'string' || !ALLOWED_DEVICE_COMMANDS.includes(action)) {
+    return { ok: false, status: 400, error: 'Unsupported device command action.' };
+  }
+  const checked = sanitizeCommandPayload(action, payload);
+  if (!checked.ok) return { ok: false, status: 400, error: checked.error };
+  const allowSet = accessibleRelayIds instanceof Set ? accessibleRelayIds : null;
+
+  for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
+    const current = await store.getDeviceRegistry();
+    const registry = normalizeRegistry(current?.value);
+    const existing = registry.devices[safeDeviceId];
+    if (!existing) return { ok: false, status: 404, error: 'Device not found.' };
+
+    const siblingRelays = isStackChanKind(existing.kind)
+      ? Object.values(registry.devices).filter((r) => r
+        && r.deviceId !== safeDeviceId
+        && isStackChanRelayDevice(r)
+        && (!allowSet || allowSet.has(r.deviceId)))
+      : [];
+    const isOnline = (rec) => {
+      const ms = Date.parse(rec?.lastSeenAt || '');
+      return Boolean(Number.isFinite(ms) && now - ms <= DEVICE_ONLINE_WINDOW_MS);
+    };
+    const targetIds = selectRelayCommandTargets({
+      existing,
+      siblingRelays,
+      action,
+      payload: checked.payload,
+      isOnline,
+      sanitizeDeviceId,
+      sanitizeSafeId,
+    });
+
+    const command = {
+      commandId: `cmd_${crypto.randomBytes(8).toString('hex')}`,
+      action,
+      payload: checked.payload,
+      requestedBy: cleanText(requestedBy, 80),
+      createdAt: new Date(now).toISOString(),
+    };
+
+    let anyTargetOnline = false;
+    for (const tid of targetIds) {
+      const rec = registry.devices[tid];
+      if (!rec) continue;
+      const fresh = (Array.isArray(rec.pendingCommands) ? rec.pendingCommands : []).filter((c) => isCommandFresh(c, now));
+      const nextGrant = authorizedGrant !== undefined
+        ? sanitizeAuthorizedGrant(authorizedGrant)
+        : sanitizeAuthorizedGrant(rec.authorizedGrant);
+      const seedDesired = rec.desiredConfig || resolveRestoreConfig(rec);
+      const nextDesiredConfig = mergeDesiredConfigFromCommand(seedDesired, action, checked.payload);
+      registry.devices[tid] = {
+        ...rec,
+        authorizedGrant: nextGrant,
+        desiredConfig: nextDesiredConfig,
+        pendingCommands: [...fresh, command].slice(-MAX_PENDING_COMMANDS_PER_DEVICE),
+      };
+      if (isOnline(rec)) anyTargetOnline = true;
+    }
+
+    if (await store.saveDeviceRegistry(current?.etag, registry)) {
+      return { ok: true, command, deviceOnline: anyTargetOnline, targetDeviceIds: targetIds };
+    }
+  }
+  return { ok: false, status: 409, error: 'Device registry updated concurrently. Please retry.' };
 }
 
 async function listDevices(store, { now = Date.now() } = {}) {
@@ -732,7 +764,10 @@ async function getDeviceAuthorizedGrant(store, deviceId) {
 
 module.exports = {
   DEVICE_ONLINE_WINDOW_MS, MAX_DEVICES, MAX_PENDING_COMMANDS_PER_DEVICE,
-  ALLOWED_DEVICE_COMMANDS, ALLOWED_SPEECH_PROVIDERS,
-  sanitizeDeviceId, sanitizeLanUrl, sanitizeCommandPayload,
-  recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, listDevices, enqueueDeviceCommand, recordDeviceCreatedSession, recordDeviceRolloverSession, migrateMemberDeviceRolloverGrants, deleteDevice,
+  ALLOWED_DEVICE_COMMANDS, ALLOWED_SPEECH_PROVIDERS, ALLOWED_RELAY_MODES, ALLOWED_DEVICE_ROLES,
+  sanitizeDeviceId, sanitizeLanUrl, isLoopbackOrUnspecifiedHostname, isPrivateLanHostname, isPrivateLanUrl,
+  sanitizeDeviceRole, isStackChanRelayDevice, cleanRelayDisplayName, projectLogicalDevices,
+  sanitizeCommandPayload,
+  recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, listDevices, enqueueDeviceCommand, dispatchDeviceCommand,
+  recordDeviceCreatedSession, recordDeviceRolloverSession, migrateMemberDeviceRolloverGrants, deleteDevice,
 };

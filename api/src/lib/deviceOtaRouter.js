@@ -1,7 +1,14 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { sanitizeLanUrl, sanitizeDeviceId } = require('./deviceRegistry');
+const {
+  sanitizeLanUrl,
+  sanitizeDeviceId,
+  isLoopbackOrUnspecifiedHostname,
+  isPrivateLanHostname,
+  isPrivateLanUrl,
+  isStackChanRelayDevice,
+} = require('./deviceRegistry');
 
 const MAC_RE = /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/;
 
@@ -32,41 +39,6 @@ function parseAllowedMacSet(raw) {
     if (mac) out.add(mac);
   }
   return out;
-}
-
-function isLoopbackOrUnspecifiedHostname(hostname) {
-  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (!h) return true;
-  if (h === 'localhost' || h.endsWith('.localhost')) return true;
-  if (h === '::1' || h === '::' || h === '0:0:0:0:0:0:0:0' || h === '0:0:0:0:0:0:0:1') return true;
-  if (h.startsWith('127.') || h === '0.0.0.0') return true;
-  if (h.startsWith('::ffff:127.') || h.startsWith('::ffff:7f') || h === '::ffff:0.0.0.0' || h === '::ffff:0:0') return true;
-  return false;
-}
-
-function isPrivateLanHostname(hostname) {
-  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (isLoopbackOrUnspecifiedHostname(h)) return false;
-  if (h.endsWith('.local') || h.endsWith('.lan') || h.endsWith('.home.arpa')) return true;
-  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!m) return false;
-  const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
-  if ([a, b, c, d].some((n) => n < 0 || n > 255)) return false;
-  if (a === 10) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  return false;
-}
-
-function isPrivateLanUrl(rawUrl) {
-  const clean = sanitizeLanUrl(rawUrl);
-  if (!clean) return false;
-  try {
-    const u = new URL(clean);
-    return isPrivateLanHostname(u.hostname);
-  } catch {
-    return false;
-  }
 }
 
 function toWebSocketUrl(rawUrl) {
@@ -121,6 +93,7 @@ function selectStackChanRelayTarget({
   const cleanReqHost = sanitizeDeviceId(requestedHostId);
   const cleanReqDev = sanitizeDeviceId(requestedDeviceId);
   const sortedStackchans = sortByRecentSeen(stackchans);
+  const canonicalDevices = sortedStackchans.filter((d) => !isStackChanRelayDevice(d));
   const matchedDevice = cleanReqDev ? stackchans.find((d) => d.deviceId === cleanReqDev) : null;
   const hostMatchedDevice = cleanReqHost
     ? (onlineStackchans.find((d) => d.hostId === cleanReqHost || d.deviceId === cleanReqHost)
@@ -129,10 +102,19 @@ function selectStackChanRelayTarget({
     : null;
   const boundDevice = matchedDevice?.computeBinding?.hostId
     ? matchedDevice
-    : sortedStackchans.find((d) => d?.computeBinding?.hostId);
+    : (canonicalDevices.find((d) => d?.computeBinding?.hostId) || sortedStackchans.find((d) => d?.computeBinding?.hostId));
   const targetHostId = cleanReqHost || String(boundDevice?.computeBinding?.hostId || '').trim();
+  const preferredRelayHostId = sanitizeDeviceId(
+    matchedDevice?.preferredRelayHostId
+    || canonicalDevices.find((d) => d?.preferredRelayHostId)?.preferredRelayHostId
+    || boundDevice?.preferredRelayHostId
+    || onlineStackchans.find((d) => d?.preferredRelayHostId)?.preferredRelayHostId
+    || sortedStackchans.find((d) => d?.preferredRelayHostId)?.preferredRelayHostId
+    || '',
+  );
   const relayMode = normalizeRelayMode(requestedRelayMode)
     || normalizeRelayMode(matchedDevice?.relayMode)
+    || normalizeRelayMode(canonicalDevices[0]?.relayMode)
     || normalizeRelayMode(hostMatchedDevice?.relayMode)
     || normalizeRelayMode(boundDevice?.relayMode)
     || normalizeRelayMode(onlineStackchans[0]?.relayMode)
@@ -174,6 +156,25 @@ function selectStackChanRelayTarget({
   };
 
   const pickLan = () => {
+    // Tier 0: Explicit preferred LAN relay host selected by the user
+    if (preferredRelayHostId && !cleanReqHost) {
+      const preferred = onlineLanRelays.find((d) => d.hostId === preferredRelayHostId || d.deviceId === preferredRelayHostId);
+      if (preferred) {
+        const wsUrl = toWebSocketUrl(preferred.lanUrl);
+        if (wsUrl) {
+          return {
+            ok: true,
+            tier: 'preferred_lan',
+            relayMode,
+            wsUrl,
+            relayDeviceId: preferred.deviceId,
+            relayHostId: preferred.hostId,
+            targetHostId,
+          };
+        }
+      }
+    }
+
     // Tier 1: Direct LAN relay on the bound compute host
     if (targetHostId) {
       const direct = onlineLanRelays.find((d) => d.hostId === targetHostId || d.deviceId === targetHostId);
@@ -227,7 +228,7 @@ function selectStackChanRelayTarget({
 }
 
 function buildHubOtaResponse({ target, env = process.env, now = Date.now() }) {
-  const isLan = target.tier === 'bound_host_lan' || target.tier === 'sibling_lan';
+  const isLan = target.tier === 'preferred_lan' || target.tier === 'bound_host_lan' || target.tier === 'sibling_lan';
   const token = String(
     (isLan ? env?.HUB_STACKCHAN_LAN_DEVICE_TOKEN : env?.HUB_STACKCHAN_CLOUD_DEVICE_TOKEN)
     || env?.HUB_STACKCHAN_DEVICE_TOKEN
