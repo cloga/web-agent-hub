@@ -879,6 +879,19 @@ export function createCordisRunner(ctx) {
       const trackPrompt = Boolean(interactiveWrap || boundTools.length);
       let askHandle;
       let cleanup;
+      let askEndKind = '';
+      let lastAskToolDisposers = [];
+      const recordAskIdle = () => {
+        if (askLifecycle && askEndKind) {
+          askLifecycle.terminal(askEndKind === 'aborted' ? 'cancelled'
+            : ['blocked', 'error'].includes(askEndKind) ? 'failed' : 'completed');
+          askEndKind = '';
+        }
+      };
+      const releaseAskTools = () => {
+        for (const dispose of lastAskToolDisposers.reverse()) if (typeof dispose === 'function') dispose();
+        lastAskToolDisposers = [];
+      };
       const disposeAsk = () => {
         if (!askHandle) return;
         cleanup ??= Promise.resolve().then(() => askHandle.dispose());
@@ -937,6 +950,7 @@ export function createCordisRunner(ctx) {
             logger: ctx.logger,
             runOnce: () => runAgentTurn(agent),
           });
+          recordAskIdle();
           const perm = appliedSettings.permissionResult;
           return {
             ...res,
@@ -955,20 +969,24 @@ export function createCordisRunner(ctx) {
               ...(perm?.fallback ? { permissionPolicyFallback: true } : {}),
             },
           };
+        } catch (err) {
+          recordAskIdle();
+          throw err;
         } finally {
-          if (askHandle) await withAbortSignal(disposeAsk, AbortSignal.timeout(3000));
+          interactiveWrap?.stop();
+          if (askHandle) {
+            try { await withAbortSignal(disposeAsk, AbortSignal.timeout(3000)); }
+            finally { releaseAskTools(); }
+          } else releaseAskTools();
         }
       }
 
       async function runAgentTurn(agent) {
         const effectiveSessionId = resolveAgentSessionId(agent, dshSessionId);
         const rt = createTurnRuntimeMetrics();
-        let askEndKind = '';
+        askEndKind = '';
+        releaseAskTools();
         let askIdle;
-        const recordAskIdle = () => {
-          if (askEndKind) askLifecycle.terminal(askEndKind === 'aborted' ? 'cancelled'
-            : ['blocked', 'error'].includes(askEndKind) ? 'failed' : 'completed');
-        };
         const toolDisposers = [];
         const runawayHooks = trackPrompt ? runawayGuard : undefined;
         const scopedTools = (restricted || interactiveWrap || runawayHooks)
@@ -1162,7 +1180,6 @@ export function createCordisRunner(ctx) {
           } else if (event.type === 'turn/end' && event.data?.reason) {
             const reason = event.data.reason;
             nativeEnded = true;
-            interactiveWrap?.stop();
             if (askLifecycle) askEndKind = reason.kind;
             if (['aborted', 'blocked', 'error'].includes(reason.kind)) {
               turnError = new Error(`DSH turn ${reason.kind}: ${(reason.error && reason.error.message) || (reason.reason && reason.reason.kind) || reason.kind}`);
@@ -1268,7 +1285,6 @@ export function createCordisRunner(ctx) {
             if (askLifecycle) {
               askIdle = Promise.resolve(agent.whenIdle());
               await withAbortSignal(() => askIdle, signal);
-              recordAskIdle();
             } else if (nativeSettlement) {
               // Agent idle can include unrelated work; wait for this prompt's safe terminal boundary instead.
               await Promise.race([nativeSettlement.promise, Promise.resolve().then(() => agent.whenIdle())]);
@@ -1276,7 +1292,6 @@ export function createCordisRunner(ctx) {
               await withAbortSignal(() => agent.whenIdle(), isSuperMasterAsk ? signal : undefined);
             }
           }
-          interactiveWrap?.stop();
           if (trackPrompt && !nativeEnded && !signal.aborted) removePendingPrompt();
           if (trackPrompt && turnError) throw turnError;
           if (signal.aborted) throw new Error('DSH turn cancelled.');
@@ -1310,17 +1325,14 @@ export function createCordisRunner(ctx) {
           err.telemetry = rt.snapshot();
           throw err;
         } finally {
-          interactiveWrap?.stop();
           if (activeByDshSession.get(effectiveSessionId) === activeTurn) activeByDshSession.delete(effectiveSessionId);
           signal.removeEventListener('abort', onAbort);
           if (typeof unsubStream === 'function') unsubStream();
           if (typeof unsubSessionEvent === 'function') unsubSessionEvent();
           if (typeof unsubError === 'function') unsubError();
           if (typeof unsubClaim === 'function') unsubClaim();
-          const releaseTools = () => { for (const dispose of toolDisposers.reverse()) if (typeof dispose === 'function') dispose(); };
-          if (askHandle) void disposeAsk().then(releaseTools)
-            .catch(() => console.warn('[dsh-web-agent-hub] Failed to dispose a restricted DSH ask agent.'));
-          else releaseTools();
+          if (askHandle) lastAskToolDisposers = toolDisposers;
+          else for (const dispose of toolDisposers.reverse()) if (typeof dispose === 'function') dispose();
         }
       }
     },

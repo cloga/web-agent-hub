@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createCordisRunner } from '../src/runtime.mjs';
+import { createInteractiveWrap } from '../../shared/interactive-wrap.mjs';
 import {
   isUnsupportedReasoningEffortError,
   nextFallbackReasoningEffort,
@@ -345,4 +346,187 @@ test('DSH runner never retries reasoningEffort fallback after partial assistant 
     /Unsupported parameter: reasoning_effort/,
   );
   assert.equal(toolAttempts, 1);
+});
+
+test('DSH runner preserves active interactiveWrap across mid-turn reasoningEffort retry and stops it after final settlement', async () => {
+  let attempts = 0;
+  let activeGuard = null;
+  let attempt1GuardDecision = 'UNCHECKED';
+  let attempt1WrapToolResult = '';
+  const controller = new AbortController();
+  const interactiveWrap = createInteractiveWrap({
+    turnId: 'turn-rf-wrap-1',
+    sessionId: 'hub-rf-wrap-1',
+    signal: controller.signal,
+  });
+
+  const env = createMockDshEnv({
+    onFollowup({ message, currentSelection, emit, session, agent }) {
+      attempts += 1;
+      const turn = attempts;
+      emit('session/event', session, { type: 'turn/start', data: { turn } });
+      emit('session/event', session, { type: 'user/message', data: { turn, id: message.id } });
+      if (currentSelection.reasoningEffort) {
+        emit('session/event', session, {
+          type: 'turn/end',
+          data: {
+            turn,
+            reason: {
+              kind: 'error',
+              error: { message: "Unsupported parameter: 'reasoning_effort' is not supported with this model." },
+            },
+          },
+        });
+        return;
+      }
+      attempt1GuardDecision = activeGuard ? activeGuard({ agent, name: 'read_file', arguments: { path: 'a.txt' } }) : 'NO_GUARD';
+      const wrappedTool = interactiveWrap.wrapTool({ name: 'read_file', execute: async () => 'tool-ok' });
+      return Promise.resolve(wrappedTool.execute({ path: 'a.txt' })).then((out) => {
+        attempt1WrapToolResult = out;
+        emit('agent/assistant-stream', { agent, frame: { type: 'start', turn, attemptId: 'att-2' } });
+        emit('agent/assistant-stream', { agent, frame: { type: 'chunk', attemptId: 'att-2', chunk: { type: 'text-delta', text: 'wrap retry ok' } } });
+        emit('agent/assistant-stream', { agent, frame: { type: 'end', attemptId: 'att-2' } });
+        emit('session/event', session, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
+      });
+    },
+  });
+  env.agent.inbox = { remove: () => true };
+  env.agent.cancel = () => {};
+  env.agent.tools = {
+    guard(fn) {
+      activeGuard = fn;
+      return () => { if (activeGuard === fn) activeGuard = null; };
+    },
+  };
+
+  const runner = createCordisRunner(env.ctx);
+  const res = await runner.runTurn({
+    sessionId: 'hub-rf-wrap-1',
+    turnId: 'turn-rf-wrap-1',
+    externalSessionId: env.session.id,
+    model: 'volcengine/doubao-pro',
+    reasoningEffort: 'high',
+    prompt: 'hello',
+    executionMode: 'hitl',
+    member: { role: 'owner' },
+    workspaceDir: process.cwd(),
+    signal: controller.signal,
+    interactiveWrap,
+    onDelta() {},
+    onTool() {},
+  });
+
+  assert.equal(attempts, 2);
+  assert.equal(attempt1GuardDecision, undefined);
+  assert.equal(attempt1WrapToolResult, 'tool-ok');
+  assert.equal(res.effectiveReasoningEffort, '');
+  assert.equal(res.telemetry.effortFallback, true);
+  // After runTurn settles, interactiveWrap must be stopped.
+  assert.match(String(interactiveWrap.denyTool('read_file', false, {})), /no longer active/i);
+});
+
+test('DSH runner does not dispose askHandle or lock askLifecycle to failed before mid-turn reasoningEffort retry on isSuperMasterAsk', async () => {
+  const listeners = new Map();
+  const warnings = [];
+  const terminals = [];
+  let disposedCount = 0;
+  let attempts = 0;
+  let disposedSeenOnAttempt1 = -1;
+  let terminalsSeenOnAttempt1 = null;
+  let currentSelection = { provider: 'volcengine', model: 'doubao-pro', reasoningEffort: 'high' };
+  let turnDone = Promise.resolve();
+  const session = { id: 'dsh-ask-rf-1' };
+
+  const emit = (eventName, ...args) => {
+    for (const fn of listeners.get(eventName) || []) fn(...args);
+  };
+
+  const agent = {
+    session,
+    model: {
+      current: () => ({ ...currentSelection }),
+      select(next) { currentSelection = { ...next }; },
+    },
+    tools: {
+      presentAs: () => () => {},
+      schemas: () => [{ name: 'view' }],
+      restrict: () => () => {},
+      guard: () => () => {},
+    },
+    followup() {
+      attempts += 1;
+      const turn = attempts;
+      if (attempts === 2) {
+        disposedSeenOnAttempt1 = disposedCount;
+        terminalsSeenOnAttempt1 = [...terminals];
+      }
+      turnDone = Promise.resolve().then(() => {
+        emit('session/event', session, { type: 'turn/start', data: { turn } });
+        if (currentSelection.reasoningEffort) {
+          emit('session/event', session, {
+            type: 'turn/end',
+            data: {
+              turn,
+              reason: {
+                kind: 'error',
+                error: { message: "Unsupported parameter: 'reasoning_effort' is not supported with this model." },
+              },
+            },
+          });
+          return;
+        }
+        emit('agent/assistant-stream', { agent, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'ask fallback ok' } } });
+        emit('session/event', session, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
+      });
+    },
+    whenIdle() {
+      return turnDone;
+    },
+  };
+
+  const ctx = {
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
+    on(name, fn) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name).add(fn);
+      return () => listeners.get(name)?.delete(fn);
+    },
+    agents: {
+      create: async () => ({
+        agent,
+        async dispose() { disposedCount += 1; },
+      }),
+    },
+  };
+
+  const runner = createCordisRunner(ctx);
+  const deltas = [];
+  const res = await runner.runTurn({
+    sessionId: 'hub-ask-rf-1',
+    turnId: 'turn-ask-rf-1',
+    isSuperMasterAsk: true,
+    model: 'volcengine/doubao-pro',
+    reasoningEffort: 'high',
+    prompt: 'check status',
+    member: { role: 'owner' },
+    workspaceDir: process.cwd(),
+    signal: new AbortController().signal,
+    askLifecycle: {
+      submitted() {},
+      started() {},
+      terminal(outcome) { terminals.push(outcome); },
+    },
+    onDelta(text) { deltas.push(text); },
+    onTool() {},
+  });
+
+  assert.equal(attempts, 2);
+  assert.equal(disposedSeenOnAttempt1, 0);
+  assert.deepEqual(terminalsSeenOnAttempt1, []);
+  assert.equal(disposedCount, 1);
+  assert.deepEqual(terminals, ['completed']);
+  assert.deepEqual(deltas, ['ask fallback ok']);
+  assert.equal(res.effectiveReasoningEffort, '');
+  assert.equal(res.telemetry.effortFallback, true);
+  assert.ok(warnings.some((w) => w.includes('cleared reasoningEffort and retrying turn once cleanly')));
 });
