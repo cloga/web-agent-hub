@@ -317,6 +317,31 @@
   color: var(--text-muted);
 }
 
+.activity-status.is-waiting .activity-pulse {
+  background: var(--attention);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--attention) 22%, transparent);
+  animation: activity-pulse 2.2s ease-in-out infinite;
+}
+
+.activity-status.is-waiting .activity-text {
+  color: color-mix(in srgb, var(--attention) 82%, var(--text));
+}
+
+.activity-status.is-waiting .turn-wait-duration,
+.activity-status.is-waiting .turn-elapsed.is-live {
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--attention) 14%, transparent);
+  color: color-mix(in srgb, var(--attention) 82%, var(--text));
+  font-weight: 600;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .activity-status.is-waiting .activity-pulse {
+    animation: none;
+  }
+}
+
 .msg-model-badge {
   font-family: var(--font-mono);
   font-weight: 500;
