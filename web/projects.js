@@ -570,6 +570,15 @@
     return repo?.startsWith('dev.azure.com/') ? repo : parser.normalizeGithub(value);
   }
 
+  function evaluateHostExecutionHealth(host) {
+    if (!host?.online || ['unhealthy', 'failed', 'unreachable', 'error'].some((s) => [host.health, host.status].includes(s))) return false;
+    const sdk = host.controlPlane, checks = [sdk?.sdkAvailable, host.capabilities?.sdkAvailable];
+    const missing = checks.includes(false) || ['missing', 'unavailable', 'not-installed'].includes(sdk?.sdkStatus);
+    if (host.adapterType === 'copilot-cli') return missing ? false : checks.includes(true) ? true : null;
+    if (host.adapterType === 'dsh') return missing ? false : (checks.includes(true) || (Array.isArray(host.models) && host.models.length > 0)) ? true : null;
+    return null;
+  }
+
   function hostForRepo(host, repo) {
     const adoRemote = /^(?:(?:ssh\.)?dev\.azure\.com|[a-z0-9-]+\.visualstudio\.com)$/i;
     const git = repo && (host.workspaceTree || []).filter(({ workspaceId, path, git }) => workspaceId && path?.trim()
@@ -578,13 +587,9 @@
       .sort((a, b) => Number(b.git.pushHealth === 'ok') - Number(a.git.pushHealth === 'ok')
         || Number(b.git.canCreatePr === true) - Number(a.git.canCreatePr === true)
         || a.workspaceId.localeCompare(b.workspaceId))[0]?.git;
-    const sdk = host.controlPlane;
-    const sdkChecks = [sdk?.sdkAvailable, host.capabilities?.sdkAvailable];
-    const sdkMissing = sdkChecks.includes(false) || ['missing', 'unavailable', 'not-installed'].includes(sdk?.sdkStatus);
-    const executionHealthy = !host.online || (host.adapterType === 'copilot-cli' && sdkMissing) ? false
-      : host.adapterType === 'copilot-cli' && sdkChecks.includes(true) ? true : null;
     return {
-      hostId: host.hostId, displayName: host.displayName || host.hostId, online: host.online, executionHealthy,
+      hostId: host.hostId, displayName: host.displayName || host.hostId, online: host.online,
+      executionHealthy: evaluateHostExecutionHealth(host),
       matching: Boolean(git), pushHealth: git?.pushHealth, canCreatePr: git?.canCreatePr, memoryPct: host.loadSummary?.memoryPct,
     };
   }
@@ -825,7 +830,7 @@
     controls[key]?.addEventListener('click', () => { if (view?.active) open(view, view.active); });
   }
   window.HubProjects = {
-    section, reset, refreshLedger, renderManaged, setCollapsed, isCollapsed: () => view?.collapsed ?? true,
+    section, reset, refreshLedger, renderManaged, setCollapsed, isCollapsed: () => view?.collapsed ?? true, evaluateHostExecutionHealth,
     takeLocalEditOverride: localEditOverride.take, updateBadge: () => view && updateBadge(view),
     remember(project) { if (view && project) rememberProject(view, project); },
   };

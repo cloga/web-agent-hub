@@ -38,10 +38,10 @@ import {
 } from './contextTier.mjs';
 import { runSdkSendWithEffortFallback } from './reasoningFallback.mjs';
 import { stripVTControlCharacters } from 'node:util';
-import { parseSkillFrontmatter } from '../../shared/skillMetadata.mjs';
+import { expandHomeDir, resolveSkillDirectories, scanSkillBudget } from '../../shared/skillBudget.mjs';
 import { DEFAULT_TASK_COMPLETE_SETTLE_GRACE_MS, createFleetLifecycleTracker, createTaskCompleteSettleGuard, hasActiveSdkBackgroundTasks, runSdkTurnWithFleetFallback, stripFleetSlashPrefix } from './fleet.mjs';
 import { copilotReplyEvidence, recordCopilotReplyModel, resetCopilotReplyEvidence } from './replyEvidence.mjs';
-export { stripFleetSlashPrefix };
+export { resolveSkillDirectories, scanSkillBudget, stripFleetSlashPrefix };
 import {
   GITHUB_MCP_READ_TOOLS,
   adoMcpToolServer,
@@ -446,129 +446,6 @@ function buildBaseCopilotArgs({
     if (typeof a === 'string' && a) args.push(a);
   }
   return args;
-}
-
-function expandHomeDir(rawPath, homeDir = os.homedir()) {
-  const s = String(rawPath || '').trim();
-  if (!s) return '';
-  if (s === '~') return homeDir;
-  if (s.startsWith('~/') || s.startsWith('~\\')) {
-    return path.join(homeDir, s.slice(2));
-  }
-  return s;
-}
-
-/**
- * Resolves skill directories to pass into `@github/copilot-sdk` session options.
- * Includes `<configDir>/skills` (if configured), `~/.copilot/skills`, `~/.agents/skills`, and any
- * extra directories from `COPILOT_WORKER_SKILL_DIRS` (delimited by `path.delimiter`).
- */
-export function resolveSkillDirectories({
-  skillDirectories = null,
-  skillDirs = '',
-  configDir = '',
-  homeDir = os.homedir(),
-  existsSync = fs.existsSync,
-} = {}) {
-  const candidates = [];
-  if (Array.isArray(skillDirectories) && skillDirectories.length > 0) {
-    for (const dir of skillDirectories) {
-      const expanded = expandHomeDir(dir, homeDir);
-      if (expanded) candidates.push(path.resolve(expanded));
-    }
-  } else {
-    if (configDir) {
-      candidates.push(path.resolve(expandHomeDir(configDir, homeDir), 'skills'));
-    }
-    candidates.push(path.resolve(homeDir, '.copilot', 'skills'));
-    candidates.push(path.resolve(homeDir, '.agents', 'skills'));
-  }
-
-  if (typeof skillDirs === 'string' && skillDirs.trim()) {
-    for (const part of skillDirs.split(path.delimiter)) {
-      const expanded = expandHomeDir(part, homeDir);
-      if (expanded) candidates.push(path.resolve(expanded));
-    }
-  }
-
-  const seen = new Set();
-  const out = [];
-  for (const dir of candidates) {
-    let canonical = dir;
-    try { canonical = fs.realpathSync(dir); } catch { /* Optional directory may not exist. */ }
-    const key = process.platform === 'win32' ? canonical.toLowerCase() : canonical;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    try {
-      if (existsSync(dir)) out.push(dir);
-    } catch {
-      // ignore unreadable paths
-    }
-  }
-  return out;
-}
-
-export function scanSkillBudget({
-  skillDirectories = [],
-  extraSkillDirectories = [],
-  budgetChars = 15000,
-} = {}) {
-  if (!Number.isFinite(budgetChars) || budgetChars < 0) {
-    throw new RangeError('budgetChars must be a non-negative finite number');
-  }
-  const skills = [];
-  const errors = [];
-  const visited = new Set();
-  const visit = (dir) => {
-    try {
-      const canonical = fs.realpathSync(dir);
-      const key = process.platform === 'win32' ? canonical.toLowerCase() : canonical;
-      if (visited.has(key)) return;
-      visited.add(key);
-      const entries = fs.readdirSync(canonical, { withFileTypes: true })
-        .sort((a, b) => a.name.localeCompare(b.name));
-      for (const entry of entries) {
-        const file = path.join(canonical, entry.name);
-        if (entry.isDirectory() || (entry.isSymbolicLink() && fs.statSync(file).isDirectory())) {
-          visit(file);
-        } else if (entry.name === 'SKILL.md') {
-          const meta = parseSkillFrontmatter(fs.readFileSync(file, 'utf8'));
-          if (!meta.name || !meta.description) {
-            errors.push({ path: file, code: 'INVALID_SKILL_FRONTMATTER' });
-          } else {
-            skills.push({ ...meta, path: file });
-          }
-        }
-      }
-    } catch (err) {
-      errors.push({ path: dir, code: err.code || 'SKILL_SCAN_FAILED' });
-    }
-  };
-  for (const dir of [...skillDirectories, ...extraSkillDirectories]) visit(path.resolve(dir));
-  const byName = new Map();
-  let descriptionChars = 0;
-  for (const skill of skills) {
-    descriptionChars += skill.description.length;
-    const matches = byName.get(skill.name) || [];
-    matches.push(skill);
-    byName.set(skill.name, matches);
-  }
-  const duplicates = [];
-  let deduplicatedDescriptionChars = 0;
-  for (const [name, matches] of byName) {
-    deduplicatedDescriptionChars += matches[0].description.length;
-    if (matches.length > 1) duplicates.push({ name, count: matches.length, paths: matches.map((skill) => skill.path) });
-  }
-  return {
-    totalSkills: skills.length,
-    uniqueSkills: byName.size,
-    duplicates,
-    descriptionChars,
-    deduplicatedDescriptionChars,
-    budgetChars,
-    exceeded: descriptionChars > budgetChars,
-    errors,
-  };
 }
 
 /**

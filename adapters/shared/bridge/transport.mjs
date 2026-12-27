@@ -121,18 +121,13 @@ export const transportMethods = {
         const { runtimeMode, autoUpdateEnabled, skillBudget } = controlPlaneResult;
         if (['http-release', 'local-checkout'].includes(runtimeMode) && typeof autoUpdateEnabled === 'boolean') {
           controlPlane = { runtimeMode, autoUpdateEnabled };
-          for (const key of ['supervisorAutoUpdateCapable', 'pendingSupervisorUpgrade', 'copilotAuthDeviceLogin']) {
+          for (const key of ['supervisorAutoUpdateCapable', 'pendingSupervisorUpgrade', 'copilotAuthDeviceLogin', 'sdkAvailable']) {
             if (typeof controlPlaneResult[key] === 'boolean') controlPlane[key] = controlPlaneResult[key];
           }
-          if (this.copilotAuth && controlPlane.copilotAuthDeviceLogin === undefined && this.copilotAuth.isSupported?.() === true) {
-            controlPlane.copilotAuthDeviceLogin = true;
-          }
-          if (typeof controlPlaneResult.supervisorVersion === 'string' && /^\d+\.\d+\.\d+$/.test(controlPlaneResult.supervisorVersion)) {
-            controlPlane.supervisorVersion = controlPlaneResult.supervisorVersion.slice(0, 40);
-          }
-          if (typeof controlPlaneResult.supervisorSha === 'string' && /^[a-f0-9]{12}$/.test(controlPlaneResult.supervisorSha)) {
-            controlPlane.supervisorSha = controlPlaneResult.supervisorSha;
-          }
+          if (typeof controlPlaneResult.sdkStatus === 'string' && controlPlaneResult.sdkStatus.trim()) controlPlane.sdkStatus = controlPlaneResult.sdkStatus.trim().slice(0, 40);
+          if (this.copilotAuth && controlPlane.copilotAuthDeviceLogin === undefined && this.copilotAuth.isSupported?.() === true) controlPlane.copilotAuthDeviceLogin = true;
+          if (typeof controlPlaneResult.supervisorVersion === 'string' && /^\d+\.\d+\.\d+$/.test(controlPlaneResult.supervisorVersion)) controlPlane.supervisorVersion = controlPlaneResult.supervisorVersion.slice(0, 40);
+          if (typeof controlPlaneResult.supervisorSha === 'string' && /^[a-f0-9]{12}$/.test(controlPlaneResult.supervisorSha)) controlPlane.supervisorSha = controlPlaneResult.supervisorSha;
           if (skillBudget !== undefined) {
             const { totalSkills, totalChars, budgetChars, exceeded } = skillBudget || {};
             if ([totalSkills, totalChars, budgetChars].every((value) => Number.isFinite(value) && value >= 0)

@@ -220,11 +220,13 @@
     }
 
     function chiefSettingsHostReady(host) {
-      return host?.online && !['offline', 'unhealthy', 'failed', 'unreachable', 'error'].some((status) =>
+      const runtimeMissing = host?.controlPlane?.sdkAvailable === false
+        || host?.capabilities?.sdkAvailable === false
+        || ['missing', 'unavailable', 'not-installed'].includes(host?.controlPlane?.sdkStatus);
+      return Boolean(host?.online) && !['offline', 'unhealthy', 'failed', 'unreachable', 'error'].some((status) =>
         [host.health, host.status].includes(status))
-        && (host.adapterType !== 'copilot-cli' || (!host.authDegraded && host.controlPlane?.sdkAvailable !== false
-          && host.capabilities?.sdkAvailable !== false
-          && !['missing', 'unavailable', 'not-installed'].includes(host.controlPlane?.sdkStatus)));
+        && (host.adapterType !== 'copilot-cli' || (!host.authDegraded && !runtimeMissing))
+        && (host.adapterType !== 'dsh' || !runtimeMissing);
     }
 
     function renderSuperMasterHostSelect(session = getCoordinatorSettings()?.session) {
