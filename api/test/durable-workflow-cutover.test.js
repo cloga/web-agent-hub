@@ -595,3 +595,82 @@ test('fallback-legacy endpoint enforces owner auth, flips durable_v1 to legacy_s
   assert.equal(failOpen.jsonBody.terminateSignal.skippedReason, 'enqueue_failed');
   assert.equal(store2.current.orchestrationEngine, ORCHESTRATION_ENGINES.LEGACY_SWEEP);
 });
+
+test('roomBatchReconciler flushes wake_pending follow-up hooks on durable_v1 orders without running lifecycle reconciliation or registered hooks', async () => {
+  const lifecycleReconciled = [];
+  const flushedIds = [];
+  const nowMs = Date.parse('2026-12-27T12:00:00.000Z');
+  const durableWakePending = {
+    roomId: 'sm-1',
+    workOrderId: 'wo-001-durable-wake',
+    status: 'completed',
+    verificationStatus: 'verified',
+    orchestrationEngine: ORCHESTRATION_ENGINES.DURABLE_V1,
+    durableShadowMode: false,
+    createdAt: '2026-12-27T11:40:00.000Z',
+    updatedAt: '2026-12-27T11:52:40.000Z',
+    followupHook: {
+      followupId: 'fu-1',
+      status: 'wake_pending',
+      wakeOnTerminal: true,
+      preconditionSatisfied: true,
+      ownerMemberId: 'owner-1',
+      ownerSuperMasterSessionId: 'sm-1',
+      wakeQueuedAtMs: nowMs - 120_000,
+      wakeAttempts: 0,
+    },
+  };
+  const durableRegistered = {
+    ...durableWakePending,
+    workOrderId: 'wo-002-durable-registered',
+    status: 'running',
+    verificationStatus: 'pending_delivery',
+    followupHook: { ...durableWakePending.followupHook, followupId: 'fu-2', status: 'registered' },
+  };
+  const durableStopped = {
+    ...durableWakePending,
+    workOrderId: 'wo-003-durable-stopped',
+    stoppedAt: '2026-12-27T11:55:00.000Z',
+    followupHook: { ...durableWakePending.followupHook, followupId: 'fu-3', status: 'wake_pending' },
+  };
+
+  const orders = [durableWakePending, durableRegistered, durableStopped];
+  const orderMap = new Map(orders.map((o) => [o.workOrderId, o]));
+  const room = { sessionId: 'sm-1', isSuperMaster: true, memberId: 'owner-1' };
+  const store = {
+    async listSessions() { return [room]; },
+    async listSessionsForMember() { return [room]; },
+    async listHosts() { return []; },
+    async listAgentNodes() { return []; },
+    async listWorkOrders() { return orders; },
+    async listWorkOrdersPage() { return { orders, hasMore: false, lastId: 'wo-003-durable-stopped' }; },
+    async getWorkOrder(_roomId, wid) { return orderMap.get(wid) || null; },
+    async getSession() { return room; },
+    async updateSession() { return room; },
+    async mutateSession() { return { session: room, result: null }; },
+  };
+
+  const reconciler = createRoomBatchReconciler({
+    getStore: () => store,
+    loadNodeAndHostMaps: async () => ({ hostMap: new Map(), nodeMap: new Map() }),
+    reconcileWorkOrderLiveness: async (_store, _roomId, wo) => {
+      lifecycleReconciled.push(wo.workOrderId);
+      return wo;
+    },
+    reconcileWorkOrderTimeout: async (_store, _roomId, wo) => wo,
+    triggerSuperMasterWorkOrderVerification: async (_store, _roomId, wo) => {
+      lifecycleReconciled.push(wo.workOrderId);
+      return {};
+    },
+    flushFollowupBatches: async (_store, batchOrders) => {
+      flushedIds.push(...batchOrders.map((o) => o.workOrderId));
+      return { dispatchedBatches: 1, dispatchedItems: batchOrders.length };
+    },
+    detectMissedFollowups: async () => ({ scanned: 0, redelivered: 0, exhausted: 0 }),
+  });
+
+  await reconciler.reconcileAllExpiredRoomBatches(store, nowMs, { allowEmptyCursor: true });
+
+  assert.deepEqual(lifecycleReconciled, []);
+  assert.deepEqual(flushedIds, ['wo-001-durable-wake']);
+});

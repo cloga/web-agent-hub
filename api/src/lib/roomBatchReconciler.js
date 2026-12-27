@@ -1687,22 +1687,22 @@ function createRoomBatchReconciler({
       const processRegularBatch = async (orders) => {
         for (let order of orders) {
           checkDeadline();
-          if (order.orchestrationEngine === 'durable_v1' && order.durableShadowMode !== true) { regularCursor = checkpoint.afterOrderId = order.workOrderId; continue; }
+          if (order.orchestrationEngine === 'durable_v1' && order.durableShadowMode !== true) {
+            regularCursor = checkpoint.afterOrderId = order.workOrderId;
+            if (!order.stoppedAt && order.verificationStatus !== 'stopped' && ['wake_pending', 'enqueued', 'received'].includes(order.followupHook?.status)) {
+              await runFollowupReconcile(order);
+              if (checkpoint.followups.length >= ROOM_SWEEP_MAX_FOLLOWUPS) await flushCheckpointedFollowups();
+            }
+            continue;
+          }
           try {
             const repaired = await reconcileClosedHumanBoundary(store, order);
-            if (repaired) {
-              order = repaired;
-              workOrdersReconciled += 1;
-            }
+            if (repaired) { order = repaired; workOrdersReconciled += 1; }
           } catch (error) {
             if (stopped()) throw error;
-            recordIsolatedError({
-              roomId: redact(room.sessionId, 100), workOrderId: redact(order.workOrderId, 100),
-              error: redact(error.message, 240),
-            });
+            recordIsolatedError({ roomId: redact(room.sessionId, 100), workOrderId: redact(order.workOrderId, 100), error: redact(error.message, 240) });
           }
-          regularCursor = order.workOrderId;
-          checkpoint.afterOrderId = order.workOrderId;
+          regularCursor = checkpoint.afterOrderId = order.workOrderId;
           if (!allDueIds.has(order.workOrderId)) {
             const baseRetry = hasPendingVerificationBaseRetry(order);
             if (baseRetry && !isVerificationBaseRetryDue(order, nowMs)) continue;

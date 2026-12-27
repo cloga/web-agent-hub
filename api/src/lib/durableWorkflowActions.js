@@ -573,11 +573,19 @@ async function runEmitFollowupWake({ store, roomId, workOrderId, workOrder, idem
   try {
     const targetOrder = claim.workOrder || workOrder;
     let wakeupTriggered = false;
-    if (targetOrder?.followupHook?.status === FOLLOWUP_STATUSES.REGISTERED) {
+    const hookStatus = targetOrder?.followupHook?.status;
+    if (hookStatus === FOLLOWUP_STATUSES.REGISTERED || hookStatus === FOLLOWUP_STATUSES.WAKE_PENDING) {
       const markFn = deps.markFollowupWakePending || markFollowupWakePending;
       const wakeFn = deps.wakeWorkOrderFollowup || wakeWorkOrderFollowup;
-      const marked = await markFn(store, roomId, workOrderId, { terminalOnly: false, nowMs });
-      if (marked?.triggered && typeof wakeFn === 'function') {
+      let orderToWake = null;
+      if (hookStatus === FOLLOWUP_STATUSES.REGISTERED) {
+        const marked = await markFn(store, roomId, workOrderId, { terminalOnly: false, nowMs });
+        if (marked?.triggered) orderToWake = marked.workOrder || targetOrder;
+      } else if (!(Number(targetOrder.followupHook.wakeLeaseUntil || 0) > nowMs)
+        && !(Number(targetOrder.followupHook.fallbackBackoffUntil || 0) > nowMs)) {
+        orderToWake = targetOrder;
+      }
+      if (orderToWake && typeof wakeFn === 'function') {
         const authorizeRunner = deps.authorizeRunner || (async (session, bound) => {
           const member = resolveMember(session?.memberId, deps.loadMembers);
           if (!member || !session?.hostId) return false;
@@ -606,7 +614,7 @@ async function runEmitFollowupWake({ store, roomId, workOrderId, workOrder, idem
         });
         await wakeFn({
           store,
-          order: marked.workOrder || targetOrder,
+          order: orderToWake,
           nowMs,
           dispatch: deps.dispatchTurnStart || dispatchTurnStartReliably,
           authorizeRunner,
