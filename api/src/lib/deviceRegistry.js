@@ -132,6 +132,23 @@ function sanitizeSpeechVoice(raw) {
   return sanitizeSafeId(raw);
 }
 
+function sanitizeAuthorizedGrant(raw) {
+  if (!isPlainObject(raw)) return null;
+  const memberId = sanitizeSafeId(raw.memberId);
+  if (!memberId) return null;
+  const allowedHostId = sanitizeSafeId(raw.allowedHostId);
+  const allowedSessionId = sanitizeSafeId(raw.allowedSessionId);
+  const createdSessionId = sanitizeSafeId(raw.createdSessionId);
+  if (!allowedHostId && !allowedSessionId && !createdSessionId) return null;
+  return {
+    memberId,
+    allowedHostId,
+    allowedSessionId,
+    createdSessionId,
+    updatedAt: sanitizeIso(raw.updatedAt) || new Date().toISOString(),
+  };
+}
+
 const normalizeRegistry = (raw) => ({ devices: isPlainObject(raw?.devices) ? { ...raw.devices } : {} });
 
 function isCommandFresh(cmd, now) {
@@ -281,6 +298,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       speechProvider: sanitizeSpeechProvider(body?.speechProvider),
       speechVoice: sanitizeSpeechVoice(body?.speechVoice),
       updateStatus: sanitizeUpdateStatus(body?.updateStatus),
+      authorizedGrant: sanitizeAuthorizedGrant(existing?.authorizedGrant),
       lastSeenAt: new Date(now).toISOString(),
       pendingCommands: [],
     };
@@ -307,7 +325,7 @@ async function listDevices(store, { now = Date.now() } = {}) {
       || String(a.deviceId || '').localeCompare(String(b.deviceId || '')));
 }
 
-async function enqueueDeviceCommand(store, { deviceId, action, payload = {}, requestedBy = '', now = Date.now() }) {
+async function enqueueDeviceCommand(store, { deviceId, action, payload = {}, requestedBy = '', authorizedGrant, now = Date.now() }) {
   const safeDeviceId = sanitizeDeviceId(deviceId);
   if (!safeDeviceId) return { ok: false, status: 400, error: 'Invalid deviceId.' };
   if (typeof action !== 'string' || !ALLOWED_DEVICE_COMMANDS.includes(action)) {
@@ -330,7 +348,14 @@ async function enqueueDeviceCommand(store, { deviceId, action, payload = {}, req
       requestedBy: cleanText(requestedBy, 80),
       createdAt: new Date(now).toISOString(),
     };
-    registry.devices[safeDeviceId] = { ...existing, pendingCommands: [...fresh, command].slice(-MAX_PENDING_COMMANDS_PER_DEVICE) };
+    const nextGrant = authorizedGrant !== undefined
+      ? sanitizeAuthorizedGrant(authorizedGrant)
+      : sanitizeAuthorizedGrant(existing.authorizedGrant);
+    registry.devices[safeDeviceId] = {
+      ...existing,
+      authorizedGrant: nextGrant,
+      pendingCommands: [...fresh, command].slice(-MAX_PENDING_COMMANDS_PER_DEVICE),
+    };
     if (await store.saveDeviceRegistry(current?.etag, registry)) {
       const lastSeenMs = Date.parse(existing.lastSeenAt || '');
       const deviceOnline = Boolean(Number.isFinite(lastSeenMs) && now - lastSeenMs <= DEVICE_ONLINE_WINDOW_MS);
@@ -338,6 +363,35 @@ async function enqueueDeviceCommand(store, { deviceId, action, payload = {}, req
     }
   }
   return { ok: false, status: 409, error: 'Device registry updated concurrently. Please retry.' };
+}
+
+async function recordDeviceCreatedSession(store, { hostId, deviceId, sessionId, now = Date.now() }) {
+  const safeHostId = sanitizeDeviceId(hostId);
+  const safeDeviceId = sanitizeDeviceId(deviceId);
+  const safeSessionId = sanitizeSafeId(sessionId);
+  if (!safeHostId || !safeDeviceId || !safeSessionId) return { ok: false };
+
+  for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
+    const current = await store.getDeviceRegistry();
+    const registry = normalizeRegistry(current?.value);
+    const existing = registry.devices[safeDeviceId];
+    const grant = sanitizeAuthorizedGrant(existing?.authorizedGrant);
+    if (!existing || existing.hostId !== safeHostId || !grant || !grant.allowedHostId) {
+      return { ok: false };
+    }
+    registry.devices[safeDeviceId] = {
+      ...existing,
+      authorizedGrant: {
+        ...grant,
+        createdSessionId: safeSessionId,
+        updatedAt: new Date(now).toISOString(),
+      },
+    };
+    if (await store.saveDeviceRegistry(current?.etag, registry)) {
+      return { ok: true, sessionId: safeSessionId };
+    }
+  }
+  return { ok: false };
 }
 
 async function deleteDevice(store, deviceId) {
@@ -359,5 +413,6 @@ async function deleteDevice(store, deviceId) {
 module.exports = {
   DEVICE_ONLINE_WINDOW_MS, MAX_DEVICES, MAX_PENDING_COMMANDS_PER_DEVICE,
   ALLOWED_DEVICE_COMMANDS, ALLOWED_SPEECH_PROVIDERS,
-  sanitizeDeviceId, sanitizeLanUrl, recordDeviceHeartbeat, getDevice, listDevices, enqueueDeviceCommand, deleteDevice,
+  sanitizeDeviceId, sanitizeLanUrl, sanitizeCommandPayload,
+  recordDeviceHeartbeat, getDevice, listDevices, enqueueDeviceCommand, recordDeviceCreatedSession, deleteDevice,
 };

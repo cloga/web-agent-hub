@@ -586,7 +586,8 @@ describe('hubClient.mjs', () => {
     assert.equal(calls[0].url, 'https://hub.example.test/api/sessions/s_1/attachments');
     assert.equal(calls[0].headers.Authorization, 'Bearer tok_1');
     assert.equal(calls[0].headers.Cookie, 'wah=abc');
-    assert.equal(calls[0].headers['X-Host-Token'], 'ht_9');
+    assert.equal(calls[0].headers['X-Hub-Host-Token'], 'ht_9');
+    assert.equal(calls[0].headers['X-Host-Token'], undefined);
     assert.equal(calls[0].body.dataBase64, Buffer.from([1, 2, 3, 4]).toString('base64'));
 
     const turn = await client.sendTurn('s_1', {

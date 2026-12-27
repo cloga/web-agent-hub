@@ -9,10 +9,12 @@ const {
 } = require('./projects');
 const { isPlainObject } = require('./pageContext');
 const {
+  authenticateHostRequestAsync,
   authenticateMemberRequest,
   canMemberAccessAgentNode,
   canMemberAccessSession,
 } = require('./auth');
+const { authorizeDeviceGatewaySessionAccess } = require('./deviceGatewayAuth');
 const { deriveWebAuthnContext } = require('./webauthn');
 const {
   EVENT_TYPES,
@@ -46,15 +48,22 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
   const sessionId = sanitizeId(request.params && request.params.sessionId);
   if (!sessionId) return { status: 400, jsonBody: { error: 'Missing sessionId' } };
 
-  const member = authenticateMemberRequest(request);
-  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
-
   const store = getStore();
+  let member = authenticateMemberRequest(request);
+  const hostAuth = member ? null : await authenticateHostRequestAsync(request, store);
+  if (!member && !hostAuth) return { status: 401, jsonBody: { error: 'Unauthorized' } };
+
   const session = await store.getSession(sessionId);
   if (!session || session.sessionRole === ROUTED_FOLLOWUP_ROLE) return { status: 404, jsonBody: { error: 'Session not found' } };
 
   const { nodeMap } = await loadNodeAndHostMaps(store);
-  if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
+  if (hostAuth) {
+    const deviceAuth = await authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { nodeMap });
+    if (!deviceAuth) {
+      return { status: 403, jsonBody: { error: 'Forbidden' } };
+    }
+    member = deviceAuth.member;
+  } else if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
     return { status: 403, jsonBody: { error: 'Forbidden' } };
   }
   const projectLead = isProjectCoordinator(session);
@@ -160,7 +169,7 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
     activeMap = Object.fromEntries(Object.entries(session.superMasterActiveTurns || {}).map(([id, turn]) => [id, turn.hostId]));
     await store.updateSession(sessionId, { superMasterActiveTurns: {} });
   }
-  const extraTurns = Array.isArray(body.turns) ? body.turns : [];
+  const extraTurns = !hostAuth && Array.isArray(body.turns) ? body.turns : [];
   const pairs = new Map();
   for (const [turnId, turn] of Object.entries(queueTurns || {})) {
     pairs.set(`${turn.hostId}:${turnId}`, { hostId: turn.hostId, turnId });

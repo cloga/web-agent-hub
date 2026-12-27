@@ -1,0 +1,361 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { signSessionToken } = require('../src/lib/auth');
+const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
+const {
+  handlePostDeviceHeartbeat,
+  handlePostDeviceCommand,
+  handleDeleteDevice,
+} = require('../src/functions/devices');
+const { handleSubmitTurn } = require('../src/functions/sessionTurnIngress');
+const { handleUploadAttachment } = require('../src/functions/attachments');
+const { createSessionCrudHandlers } = require('../src/lib/sessionCrudHandlers');
+const { createListMessagesHandler } = require('../src/lib/sessionMessageHelpers');
+const { handleStopSession } = require('../src/lib/sessionControlHandlers');
+
+const { handleCreateSession } = createSessionCrudHandlers({
+  pickRandomLeadHost: () => '',
+  reconcileRoomBatchTimeout: async () => null,
+});
+const handleListMessages = createListMessagesHandler({
+  reconcileRoomBatchTimeout: async () => null,
+  computeRoomBusyMeta: () => ({ busy: false, activeTurnCount: 0 }),
+});
+
+function setupEnv(t) {
+  const env = {
+    HUB_SESSION_SECRET: 'test-only-device-gateway-auth-secret',
+    HUB_MEMBERS_JSON: JSON.stringify([
+      { role: 'owner', memberId: 'owner', allowedHosts: ['*'], workspaceKey: 'owner' },
+      { role: 'kid', memberId: 'kid', allowedHosts: ['kid-host'], workspaceKey: 'kid' },
+    ]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({
+      'stackchan-gw': 'gw-token-1',
+      'compute-host': 'compute-token-1',
+      'other-host': 'other-token-1',
+      'kid-host': 'kid-token-1',
+    }),
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const prev = process.env[key];
+    process.env[key] = value;
+    t.after(() => (prev === undefined ? delete process.env[key] : (process.env[key] = prev)));
+  }
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+  return store;
+}
+
+test('device gateway cannot self-authorize via heartbeat, then works end-to-end after owner bind_compute and bind_session', async (t) => {
+  const store = setupEnv(t);
+  await store.saveAgentNode({ agentId: 'stackchan-gw', displayName: 'StackChan GW', allowedMembers: ['owner'] });
+  await store.saveAgentNode({ agentId: 'compute-host', displayName: 'Compute Host', allowedMembers: ['owner'] });
+  await store.saveAgentNode({ agentId: 'other-host', displayName: 'Other Host', allowedMembers: ['owner'] });
+
+  const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const gwHeaders = { 'x-hub-host-token': 'gw-token-1' };
+  const otherHostHeaders = { 'x-hub-host-token': 'other-token-1' };
+
+  const existingSession = await store.createSession({
+    memberId: 'owner',
+    hostId: 'compute-host',
+    title: 'Existing Owner Session',
+    workspaceKey: 'owner',
+  });
+  await store.appendMessage(existingSession.sessionId, {
+    role: 'assistant',
+    content: 'Visible reply',
+  });
+  await store.appendMessage(existingSession.sessionId, {
+    role: 'system',
+    content: 'Internal hidden message',
+    hidden: true,
+  });
+
+  // Device heartbeats with self-asserted computeBinding/activeSession/authorizedGrant — must NOT grant access
+  const hb1 = await handlePostDeviceHeartbeat({
+    headers: gwHeaders,
+    json: async () => ({
+      deviceId: 'stackchan-gw',
+      computeBinding: { hostId: 'compute-host', sessionId: '' },
+      activeSession: { sessionId: existingSession.sessionId, alias: 'spoofed' },
+      authorizedGrant: {
+        memberId: 'owner',
+        allowedHostId: 'compute-host',
+        allowedSessionId: existingSession.sessionId,
+      },
+    }),
+  });
+  assert.equal(hb1.status, 200);
+  assert.equal('authorizedGrant' in hb1.jsonBody.device, false);
+
+  // Without server-side bind command, all session endpoints return 403 for the device gateway
+  assert.equal((await handleCreateSession({
+    headers: gwHeaders,
+    json: async () => ({ hostId: 'compute-host', title: 'StackChan' }),
+  })).status, 403);
+  assert.equal((await handleSubmitTurn({
+    headers: gwHeaders,
+    params: { sessionId: existingSession.sessionId },
+    json: async () => ({ prompt: 'hello' }),
+  })).status, 403);
+  assert.equal((await handleListMessages({
+    headers: gwHeaders,
+    params: { sessionId: existingSession.sessionId },
+    url: 'http://localhost/api/sessions/x/messages',
+  })).status, 403);
+  assert.equal((await handleStopSession({
+    headers: gwHeaders,
+    params: { sessionId: existingSession.sessionId },
+    json: async () => ({}),
+  })).status, 403);
+  assert.equal((await handleUploadAttachment({
+    headers: gwHeaders,
+    params: { sessionId: existingSession.sessionId },
+    json: async () => ({ filename: 'cam.jpg', mime: 'image/jpeg', dataBase64: Buffer.from('img').toString('base64') }),
+  })).status, 403);
+
+  // Owner authorizes compute binding (auto-create mode: sessionId = '')
+  const bindComputeRes = await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-gw' },
+    json: async () => ({
+      action: 'bind_compute',
+      payload: { hostId: 'compute-host', sessionId: '' },
+    }),
+  });
+  assert.equal(bindComputeRes.status, 202);
+
+  // Device gateway can now auto-create a direct session on compute-host
+  const createRes = await handleCreateSession({
+    headers: gwHeaders,
+    json: async () => ({ hostId: 'compute-host', title: 'StackChan' }),
+  });
+  assert.equal(createRes.status, 201);
+  const createdSessionId = createRes.jsonBody.session.sessionId;
+  assert.equal(createRes.jsonBody.session.hostId, 'compute-host');
+  assert.equal(createRes.jsonBody.session.memberId, 'owner');
+
+  // Device gateway cannot create sessions on other-host, or create room / SuperMaster sessions
+  assert.equal((await handleCreateSession({
+    headers: gwHeaders,
+    json: async () => ({ hostId: 'other-host', title: 'Nope' }),
+  })).status, 403);
+  assert.equal((await handleCreateSession({
+    headers: gwHeaders,
+    json: async () => ({ kind: 'room', participants: ['compute-host'] }),
+  })).status, 403);
+  assert.equal((await handleCreateSession({
+    headers: gwHeaders,
+    json: async () => ({ hostId: 'compute-host', isSuperMaster: true }),
+  })).status, 403);
+
+  // Device gateway can upload attachment, submit turn, read messages, and stop its auto-created session
+  const uploadRes = await handleUploadAttachment({
+    headers: gwHeaders,
+    params: { sessionId: createdSessionId },
+    json: async () => ({
+      filename: 'frame.jpg',
+      mime: 'image/jpeg',
+      dataBase64: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]).toString('base64'),
+    }),
+  });
+  assert.equal(uploadRes.status, 201);
+  assert.match(uploadRes.jsonBody.url, /^\/api\/attachments\/owner\//);
+
+  const turnRes = await handleSubmitTurn({
+    headers: gwHeaders,
+    params: { sessionId: createdSessionId },
+    json: async () => ({ prompt: '你好 StackChan' }),
+  });
+  assert.equal(turnRes.status, 202);
+  assert.ok(turnRes.jsonBody.turnId);
+
+  const msgsRes = await handleListMessages({
+    headers: gwHeaders,
+    params: { sessionId: createdSessionId },
+    url: `http://localhost/api/sessions/${createdSessionId}/messages?limit=20`,
+  });
+  assert.equal(msgsRes.status, 200);
+  assert.ok(msgsRes.jsonBody.messages.some((m) => m.content === '你好 StackChan'));
+
+  const stopRes = await handleStopSession({
+    headers: gwHeaders,
+    params: { sessionId: createdSessionId },
+    json: async () => ({
+      turns: [{ hostId: 'other-host', turnId: 't_foreign' }],
+    }),
+  });
+  assert.equal(stopRes.status, 200);
+  assert.equal(
+    stopRes.jsonBody.cancelled.some((c) => c.hostId === 'other-host' || c.turnId === 't_foreign'),
+    false,
+    'device gateway stop must ignore caller-supplied foreign turns',
+  );
+
+  // Device gateway STILL cannot access unrelated existingSession on the same compute-host
+  assert.equal((await handleListMessages({
+    headers: gwHeaders,
+    params: { sessionId: existingSession.sessionId },
+    url: `http://localhost/api/sessions/${existingSession.sessionId}/messages`,
+  })).status, 403);
+
+  // Ordinary compute host (other-host) with no device grant cannot access createdSessionId
+  assert.equal((await handleListMessages({
+    headers: otherHostHeaders,
+    params: { sessionId: createdSessionId },
+    url: `http://localhost/api/sessions/${createdSessionId}/messages`,
+  })).status, 403);
+
+  // Owner binds existingSession explicitly via bind_session
+  const bindSessionRes = await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-gw' },
+    json: async () => ({
+      action: 'bind_session',
+      payload: { sessionId: existingSession.sessionId },
+    }),
+  });
+  assert.equal(bindSessionRes.status, 202);
+
+  // Subsequent heartbeat preserves authorizedGrant
+  const hb2 = await handlePostDeviceHeartbeat({
+    headers: gwHeaders,
+    json: async () => ({
+      deviceId: 'stackchan-gw',
+      activeSession: { sessionId: existingSession.sessionId, alias: 'bound' },
+    }),
+  });
+  assert.equal(hb2.status, 200);
+
+  // Device gateway can read existingSession (with hidden messages filtered out) and submit turns
+  const boundMsgsRes = await handleListMessages({
+    headers: gwHeaders,
+    params: { sessionId: existingSession.sessionId },
+    url: `http://localhost/api/sessions/${existingSession.sessionId}/messages`,
+  });
+  assert.equal(boundMsgsRes.status, 200);
+  assert.equal(boundMsgsRes.jsonBody.messages.length, 1);
+  assert.equal(boundMsgsRes.jsonBody.messages[0].content, 'Visible reply');
+
+  const boundTurnRes = await handleSubmitTurn({
+    headers: gwHeaders,
+    params: { sessionId: existingSession.sessionId },
+    json: async () => ({ prompt: '查一下天气' }),
+  });
+  assert.equal(boundTurnRes.status, 202);
+
+  // Previously auto-created session is no longer accessible after rebinding to existingSession
+  assert.equal((await handleListMessages({
+    headers: gwHeaders,
+    params: { sessionId: createdSessionId },
+    url: `http://localhost/api/sessions/${createdSessionId}/messages`,
+  })).status, 403);
+
+  // Deleting the device immediately revokes all access
+  const delRes = await handleDeleteDevice({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-gw' },
+  });
+  assert.equal(delRes.status, 200);
+  assert.equal((await handleListMessages({
+    headers: gwHeaders,
+    params: { sessionId: existingSession.sessionId },
+    url: `http://localhost/api/sessions/${existingSession.sessionId}/messages`,
+  })).status, 403);
+});
+
+test('device gateway enforces member isolation, rejects non-direct sessions, and honors host revocation', async (t) => {
+  const store = setupEnv(t);
+  await store.saveAgentNode({ agentId: 'stackchan-gw', displayName: 'StackChan GW', allowedMembers: ['owner', 'kid'] });
+  await store.saveAgentNode({ agentId: 'compute-host', displayName: 'Owner Host', allowedMembers: ['owner'] });
+  await store.saveAgentNode({ agentId: 'kid-host', displayName: 'Kid Host', allowedMembers: ['kid'] });
+
+  const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const kidHeaders = { cookie: `hub_session=${signSessionToken('kid')}` };
+  const gwHeaders = { 'x-hub-host-token': 'gw-token-1' };
+
+  await handlePostDeviceHeartbeat({ headers: gwHeaders, json: async () => ({ deviceId: 'stackchan-gw' }) });
+
+  const ownerSession = await store.createSession({
+    memberId: 'owner',
+    hostId: 'compute-host',
+    title: 'Owner Direct',
+    workspaceKey: 'owner',
+  });
+  const roomSession = await store.createSession({
+    memberId: 'owner',
+    hostId: 'compute-host',
+    kind: 'room',
+    participants: ['compute-host'],
+    title: 'Owner Room',
+    workspaceKey: 'owner',
+  });
+  const smSession = await store.createSession({
+    memberId: 'owner',
+    hostId: 'compute-host',
+    isSuperMaster: true,
+    sessionRole: 'super_master',
+    title: 'Super Master',
+    workspaceKey: 'owner',
+  });
+  const kidSession = await store.createSession({
+    memberId: 'kid',
+    hostId: 'kid-host',
+    title: 'Kid Direct',
+    workspaceKey: 'kid',
+  });
+
+  // Kid cannot bind device to owner-only host or owner-only session
+  assert.equal((await handlePostDeviceCommand({
+    headers: kidHeaders,
+    params: { deviceId: 'stackchan-gw' },
+    json: async () => ({ action: 'bind_compute', payload: { hostId: 'compute-host', sessionId: '' } }),
+  })).status, 403);
+  assert.equal((await handlePostDeviceCommand({
+    headers: kidHeaders,
+    params: { deviceId: 'stackchan-gw' },
+    json: async () => ({ action: 'bind_session', payload: { sessionId: ownerSession.sessionId } }),
+  })).status, 403);
+
+  // Even owner cannot bind device to room or Super Master sessions
+  assert.equal((await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-gw' },
+    json: async () => ({ action: 'bind_session', payload: { sessionId: roomSession.sessionId } }),
+  })).status, 403);
+  assert.equal((await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-gw' },
+    json: async () => ({ action: 'bind_session', payload: { sessionId: smSession.sessionId } }),
+  })).status, 403);
+
+  // Kid can bind device to kid's own direct session
+  const kidBindRes = await handlePostDeviceCommand({
+    headers: kidHeaders,
+    params: { deviceId: 'stackchan-gw' },
+    json: async () => ({ action: 'bind_session', payload: { sessionId: kidSession.sessionId } }),
+  });
+  assert.equal(kidBindRes.status, 202);
+  assert.equal((await handleListMessages({
+    headers: gwHeaders,
+    params: { sessionId: kidSession.sessionId },
+    url: `http://localhost/api/sessions/${kidSession.sessionId}/messages`,
+  })).status, 200);
+
+  // Revoking kid's access to kid-host immediately revokes device gateway access
+  await store.saveAgentNode({ agentId: 'kid-host', displayName: 'Kid Host', allowedMembers: ['owner'] });
+  assert.equal((await handleListMessages({
+    headers: gwHeaders,
+    params: { sessionId: kidSession.sessionId },
+    url: `http://localhost/api/sessions/${kidSession.sessionId}/messages`,
+  })).status, 403);
+  assert.equal((await handleSubmitTurn({
+    headers: gwHeaders,
+    params: { sessionId: kidSession.sessionId },
+    json: async () => ({ prompt: 'should fail' }),
+  })).status, 403);
+});

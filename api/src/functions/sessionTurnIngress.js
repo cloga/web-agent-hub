@@ -1,7 +1,13 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
-const { authenticateMemberRequest, canMemberAccessSession, canMemberDispatchHost } = require('../lib/auth');
+const {
+  authenticateHostRequestAsync,
+  authenticateMemberRequest,
+  canMemberAccessSession,
+  canMemberDispatchHost,
+} = require('../lib/auth');
+const { authorizeDeviceGatewaySessionAccess } = require('../lib/deviceGatewayAuth');
 const { resolveSessionContextTier, resolveSessionModelPreference } = require('../lib/chatPreferences');
 const { sanitizeRelayInlineAttachments, stripRelayInlineAttachmentData } = require('../lib/cloudAgentSanitizers');
 const { prepareCoordinatorIngress, withAutomaticPhase } = require('../lib/coordinatorPhase');
@@ -166,10 +172,11 @@ async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHos
 async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   const sessionId = sanitizeId(request.params && request.params.sessionId);
   if (!sessionId) return { status: 400, jsonBody: { error: 'Missing sessionId' } };
-  const member = authenticateMemberRequest(request);
-  if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
-
   const store = getStore();
+  let member = authenticateMemberRequest(request);
+  const hostAuth = member ? null : await authenticateHostRequestAsync(request, store);
+  if (!member && !hostAuth) return { status: 401, jsonBody: { error: 'Unauthorized' } };
+
   const session = await store.getSession(sessionId);
   if (!session || session.sessionRole === ROUTED_FOLLOWUP_ROLE) return { status: 404, jsonBody: { error: 'Session not found' } };
   if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE].includes(session.sessionRole)) {
@@ -178,7 +185,13 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   const { hostMap, nodeMap } = await loadNodeAndHostMapsForSession(store, session);
   const targetAgentNode = nodeMap.get(session.hostId) || null;
   const targetHostRecord = hostMap.get(session.hostId) || null;
-  if (!canMemberAccessSession(member, session, targetAgentNode, nodeMap)) {
+  if (hostAuth) {
+    const deviceAuth = await authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { nodeMap });
+    if (!deviceAuth) {
+      return { status: 403, jsonBody: { error: 'Host not permitted.' } };
+    }
+    member = deviceAuth.member;
+  } else if (!canMemberAccessSession(member, session, targetAgentNode, nodeMap)) {
     return { status: 403, jsonBody: { error: 'Host not permitted.' } };
   }
 
@@ -209,6 +222,9 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   }
 
   const queue = require('./sessionQueue');
+  if (hostAuth && body.deliveryMode === 'queue') {
+    return { status: 403, jsonBody: { error: 'Device gateway cannot enqueue turns via queue mode.' } };
+  }
   if (body.deliveryMode === 'queue') return queue.enqueueSessionTurn(request, body);
   if ((isOrdinarySuperMaster(session) || isProjectCoordinator(session)) && String(body.deliveryMode || '').toLowerCase() === 'steer') {
     return queue.enqueueSessionTurn(request, {
@@ -221,7 +237,7 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
     ? await prepareCoordinatorIngress(store, session, member, nodeMap, hostMap, body.clientItemId) : null;
   if (phase?.status === 409) return phase;
   const target = phase?.session || session;
-  if (body.allowLocalEditOnce === true && !canRequestProjectLeadLocalEdit(target, member)) return projectLocalEditForbidden();
+  if (body.allowLocalEditOnce === true && (hostAuth || !canRequestProjectLeadLocalEdit(target, member))) return projectLocalEditForbidden();
   if (isProjectCoordinator(target) && !await activeProjectForLead(store, target)) {
     return { status: 409, jsonBody: { error: 'Open the current Project Lead chat before sending.', code: 'PROJECT_SESSION_UNAVAILABLE' } };
   }
