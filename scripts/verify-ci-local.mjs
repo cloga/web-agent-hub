@@ -651,15 +651,22 @@ try {
   };
 
   const runStage4 = async () => {
-    await stage(4, 'Copilot worker unit tests', async () => {
+    await stage(4, 'Copilot worker, StackChan & camera unit tests', async () => {
       workerTestHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-worker-test-home-'));
-      await runNode([...testArgs, ...listTests('adapters/copilot-worker/test', '.test.mjs')], {
+      const stage4Env = {
         ...ciEnv,
         HOME: workerTestHome,
         USERPROFILE: workerTestHome,
         COPILOT_WORKER_REPO_ROOT: '',
         COPILOT_WORKER_RUNTIME_DIR: path.join(workerTestHome, 'runtime'),
-      }, 4);
+      };
+      await runNode([...testArgs, ...listTests('adapters/copilot-worker/test', '.test.mjs')], stage4Env, 4);
+      if (fs.existsSync(path.join(root, 'adapters', 'stackchan-gateway', 'test'))) {
+        await runNode([...testArgs, ...listTests('adapters/stackchan-gateway/test', '.test.mjs')], stage4Env, 4);
+      }
+      if (fs.existsSync(path.join(root, 'adapters', 'camera-device', 'test'))) {
+        await runNode([...testArgs, ...listTests('adapters/camera-device/test', '.test.mjs')], stage4Env, 4);
+      }
     });
   };
 

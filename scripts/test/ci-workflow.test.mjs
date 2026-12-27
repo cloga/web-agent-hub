@@ -48,6 +48,26 @@ test('CI retains its workflow identity and has five independent hosted jobs', ()
   const guardrails = jobs.get('adapters-guardrails');
   assert.match(guardrails, /^          fetch-depth: 0$/m);
   assert.ok(guardrails.includes('      REPO_GUARDRAILS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}'));
+  assert.match(guardrails, /ffmpeg -version/);
+});
+
+test('Stage 4 includes StackChan & camera unit tests and publish-stackchan-gateway gates GHCR push on tests + container smoke check', () => {
+  assert.match(runner, /listTests\('adapters\/stackchan-gateway\/test', '\.test\.mjs'\)/);
+  assert.match(runner, /listTests\('adapters\/camera-device\/test', '\.test\.mjs'\)/);
+
+  const publishWorkflow = read('.github/workflows/publish-stackchan-gateway.yml');
+  const testPos = publishWorkflow.indexOf('npm run test:stackchan');
+  const loadPos = publishWorkflow.indexOf('load: true');
+  const ffmpegSmokePos = publishWorkflow.indexOf('--entrypoint ffmpeg');
+  const healthSmokePos = publishWorkflow.indexOf('http://127.0.0.1:18790/health');
+  const pushPos = publishWorkflow.indexOf('docker push "$tag"');
+
+  assert.ok(testPos > 0, 'publish-stackchan-gateway must run npm run test:stackchan');
+  assert.ok(loadPos > testPos, 'local Docker build (load: true) must run after npm run test:stackchan');
+  assert.ok(ffmpegSmokePos > loadPos, 'ffmpeg container smoke check must run after local build');
+  assert.ok(healthSmokePos > ffmpegSmokePos, '/health container smoke check must run after ffmpeg check');
+  assert.ok(pushPos > healthSmokePos, 'GHCR docker push must run only after container smoke checks pass');
+  assert.doesNotMatch(publishWorkflow, /^\s+push:\s*true$/m, 'build-push-action must not push unverified image directly');
 });
 
 test('shared setup-browser-ux composite action and npm/Chromium caches preserve pinned installs and fail-closed shared libs', () => {

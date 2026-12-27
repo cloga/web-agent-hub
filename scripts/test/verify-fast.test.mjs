@@ -23,6 +23,8 @@ test('routes changed paths, deduplicating in execution order', () => {
     [['api/test/example.test.js'], ['api']],
     [['adapters/shared/bridge.mjs'], ['adapters', 'repo-contract']],
     [['adapters/copilot-worker/src/supervisor.mjs'], ['adapters', 'repo-contract']],
+    [['adapters/stackchan-gateway/test/hub-api-contract.test.mjs'], ['adapters', 'repo-contract']],
+    [['adapters/camera-device/test/camera-device.test.mjs'], ['adapters', 'repo-contract']],
     [['adapters/copilot-worker/src/sanitize.mjs', 'api/index.js'], ['api', 'adapters', 'repo-contract']],
     [['api/src/functions/hosts.js'], ['api', 'repo-contract']],
     [['.\\WeB\\styles.css'], ['web']],

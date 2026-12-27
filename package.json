@@ -17,7 +17,7 @@
     "audit:entropy": "node scripts/audit-entropy.mjs",
     "gc:worktrees": "node scripts/gc-worktrees.mjs",
     "build:dsh": "pnpm --dir adapters/dsh-plugin build",
-    "test": "npm run test:api && npm run test:dsh && npm run test:copilot && npm run test:web"
+    "test": "npm run test:api && npm run test:dsh && npm run test:copilot && npm run test:stackchan && npm run test:camera && npm run test:web"
   },
   "devDependencies": {
     "esbuild": "0.28.2"
