@@ -1373,7 +1373,7 @@ export function startRuntime(ctx, opts = {}) {
     adapterType: 'dsh',
     relayOnly,
     staleTurnIdleMs: 10 * 60_000,
-    staleToolIdleMs: 20 * 60_000,
+    staleToolIdleMs: 45 * 60_000,
     version: effectiveVersion,
     maxConcurrentTurns: env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots: env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS,

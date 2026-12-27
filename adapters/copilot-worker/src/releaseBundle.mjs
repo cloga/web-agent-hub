@@ -20,6 +20,7 @@ export const INCLUDE_FILES = [
   'adapters/copilot-worker/src/ask-client-pool.mjs',
   'adapters/copilot-worker/src/turn-client-pool.mjs',
   'adapters/copilot-worker/src/ask-mcp-scope.mjs',
+  'adapters/copilot-worker/src/processLiveness.mjs',
   'adapters/copilot-worker/src/turnLease.mjs',
   'adapters/copilot-worker/src/sanitize.mjs',
   'adapters/copilot-worker/src/sdkLoader.mjs',

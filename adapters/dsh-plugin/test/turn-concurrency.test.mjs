@@ -411,16 +411,28 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
   });
 
   if (adapterType === 'dsh') {
-    test('dsh: a running tool uses its own silence limit before reaping', async (t) => {
+    test('dsh: a running tool uses its own silence limit before reaping and reports granular timeout errorKind', async (t) => {
       const minute = 60_000;
       const h = harness(t, adapterType, { staleTurnIdleMs: 10 * minute, staleToolIdleMs: 20 * minute });
       h.start('tool-a', 'a');
-      await until(() => h.calls.length === 1);
+      h.start('idle-b', 'b');
+      await until(() => h.calls.length === 2);
       h.calls[0].onTool('running', { id: 'tool', phase: 'start', name: 'shell' });
-      const started = h.bridge.activeTurns.get('tool-a').lastActivityAt;
-      assert.deepEqual(h.bridge.reapStaleTurns(started + 10 * minute), []);
-      assert.deepEqual(h.bridge.reapStaleTurns(started + 20 * minute), ['tool-a']);
+      const toolStarted = h.bridge.activeTurns.get('tool-a').lastActivityAt;
+      const idleStarted = h.bridge.activeTurns.get('idle-b').lastActivityAt;
+      assert.deepEqual(h.bridge.reapStaleTurns(idleStarted + 10 * minute), ['idle-b']);
+      assert.deepEqual(h.bridge.reapStaleTurns(toolStarted + 20 * minute), ['tool-a']);
       assert.equal(h.calls[0].signal.aborted, true);
+      assert.equal(h.calls[1].signal.aborted, true);
+      await until(() => h.requests.filter((r) => r.url.endsWith('/sessions/room/messages')).length >= 2);
+      const idleEvent = h.events.find((e) => e.turnId === 'idle-b' && e.type === 'turn.error');
+      const toolEvent = h.events.find((e) => e.turnId === 'tool-a' && e.type === 'turn.error');
+      assert.equal(idleEvent?.payload?.code, 'TURN_IDLE_TIMEOUT');
+      assert.equal(toolEvent?.payload?.code, 'TURN_TOOL_STALL_TIMEOUT');
+      const idleReq = h.requests.find((r) => r.url.endsWith('/sessions/room/messages') && r.body?.turnId === 'idle-b');
+      const toolReq = h.requests.find((r) => r.url.endsWith('/sessions/room/messages') && r.body?.turnId === 'tool-a');
+      assert.equal(idleReq?.body?.errorKind, 'TURN_IDLE_TIMEOUT');
+      assert.equal(toolReq?.body?.errorKind, 'TURN_TOOL_STALL_TIMEOUT');
     });
   }
 

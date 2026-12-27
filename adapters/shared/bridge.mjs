@@ -1161,10 +1161,11 @@ export class WebAgentHubBridge {
         const partialText = typeof entry.getPartialText === 'function' ? entry.getPartialText() : '';
         const externalSessionId = typeof entry.getExternalSessionId === 'function' ? entry.getExternalSessionId() : '';
         const durationMs = Math.max(0, now - (entry.startedAt || now));
+        const errorKind = tooling ? 'TURN_TOOL_STALL_TIMEOUT' : 'TURN_IDLE_TIMEOUT';
         try {
           if (!entry.activityState?.muteFollowupEvents) this.publishToSession(sid, 'turn.error', turnId, {
             message: msg,
-            ...(tooling ? { code: 'TURN_TOOL_STALL_TIMEOUT' } : {}),
+            code: errorKind,
             timedOut: true,
             durationMs,
             ...(isRelay ? { relayOnly: true } : {}),
@@ -1186,6 +1187,7 @@ export class WebAgentHubBridge {
             externalSessionId,
             timedOut: true,
             durationMs,
+            errorKind,
             steeredTurnIds,
             deliveryBinding: entry.deliveryBinding,
           }).catch(() => {});
@@ -2187,7 +2189,7 @@ export class WebAgentHubBridge {
   async _reportTurnFailure(sessionId, turnId, errMessage, requestedModel = '', participantId = '', {
     partialText = '', externalSessionId = '', timedOut = false, durationMs, steeredTurnIds = [],
     failurePhase = '', zeroSideEffect, handoffStatus = '', turnTelemetry, authRequired = null, nativeCompaction,
-    deliveryBinding = { sessionId, turnId }, relayOnly = false,
+    errorKind = '', code = '', deliveryBinding = { sessionId, turnId }, relayOnly = false,
   } = {}) {
     if (this._isRelaySession(sessionId, { relayOnly })) return;
     const safeMsg = String(errMessage || '执行失败').slice(0, 400);
@@ -2199,6 +2201,7 @@ export class WebAgentHubBridge {
     // Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
     if (/^[\uDC00-\uDFFF]/u.test(tail)) tail = tail.slice(1);
     const safeFailurePhase = ['pre_start', 'mid_turn', 'orphan', 'native_context'].includes(failurePhase) ? failurePhase : '';
+    const safeErrorKind = String(errorKind || code || '').trim().slice(0, 80);
     const safeZeroSideEffect = typeof zeroSideEffect === 'boolean' ? zeroSideEffect : undefined;
     const safeAuthRequired = authRequired && (authRequired.kind === 'copilot' || authRequired.kind === 'github')
       ? { kind: authRequired.kind }
@@ -2214,6 +2217,7 @@ export class WebAgentHubBridge {
       deliveryState: timedOut ? 'timed_out' : 'failed_or_timed_out',
       deliveryBinding,
       ...(safeFailurePhase ? { failurePhase: safeFailurePhase } : {}),
+      ...(safeErrorKind ? { errorKind: safeErrorKind } : {}),
       ...(typeof safeZeroSideEffect === 'boolean' ? { zeroSideEffect: safeZeroSideEffect } : {}),
       ...(safeAuthRequired ? { authRequired: safeAuthRequired } : {}),
       ...(nativeCompaction ? { nativeCompaction } : {}),
@@ -3045,6 +3049,7 @@ export class WebAgentHubBridge {
       } else if (payload.reportFailureToHub && !isRelayOnly) {
         await this._reportTurnFailure(sessionId, turnId, msg, payload.model || '', participantId, {
           partialText, externalSessionId: effectiveExternalSessionId, ...failure, steeredTurnIds, authRequired,
+          errorKind: runawayBreach?.code || err?.code || '',
           handoffStatus: interactiveWrap?.handoffStatus, turnTelemetry, deliveryBinding,
           ...nativeContextReceiptFields(nativeContextEligible, { nativeCompaction: err?.nativeCompaction }),
         });

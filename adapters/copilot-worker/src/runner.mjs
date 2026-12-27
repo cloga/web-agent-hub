@@ -29,9 +29,12 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
-  DEFAULT_SOFT_WRAP_UP_MS, MAX_BOUNDED_ASK_TIMEOUT_MS, DEFAULT_TOOL_STALL_TIMEOUT_MS, DEFAULT_LEASE_EXTEND_MS,
-  DEFAULT_ACTIVE_GRACE_MS, validateTurnBudgets, retainTurnContext, startTurnLease, trackTurnActivity,
+  DEFAULT_SOFT_WRAP_UP_MS, MAX_BOUNDED_ASK_TIMEOUT_MS, DEFAULT_TOOL_STALL_TIMEOUT_MS,
+  WORK_ORDER_TOOL_STALL_TIMEOUT_MS, DEFAULT_TOOL_STALL_HARD_CAP_MS, DEFAULT_TOOL_STALL_WARN_MS,
+  DEFAULT_LEASE_EXTEND_MS, DEFAULT_ACTIVE_GRACE_MS,
+  validateTurnBudgets, retainTurnContext, startTurnLease, trackTurnActivity,
 } from './turnLease.mjs';
+import { createProcessTreeLivenessProbe } from './processLiveness.mjs';
 import {
   normalizeContextTier, isReasoningEffortUnsupportedError,
   planWarmContextTierTransition, switchWarmModelWithFallbacks, openSdkSessionWithOptionFallbacks,
@@ -1129,7 +1132,11 @@ export function createCopilotRunner({
     ? undefined : Number(process.env.COPILOT_WORKER_MAX_TURN_TIMEOUT_MS),
   leaseExtendMs = DEFAULT_LEASE_EXTEND_MS,
   activeGraceMs = DEFAULT_ACTIVE_GRACE_MS,
-  toolStallTimeoutMs = Number(process.env.COPILOT_WORKER_TOOL_STALL_TIMEOUT_MS ?? DEFAULT_TOOL_STALL_TIMEOUT_MS),
+  toolStallTimeoutMs = process.env.COPILOT_WORKER_TOOL_STALL_TIMEOUT_MS == null
+    ? undefined : Number(process.env.COPILOT_WORKER_TOOL_STALL_TIMEOUT_MS),
+  toolStallHardCapMs = DEFAULT_TOOL_STALL_HARD_CAP_MS,
+  toolStallWarnMs = DEFAULT_TOOL_STALL_WARN_MS,
+  isToolProcessActive = undefined,
   startupRetryDelayMs = 1500,
   startupMaxRetries = 1,
   startupTimeoutMs = 0,
@@ -1173,13 +1180,25 @@ export function createCopilotRunner({
     ? Math.floor(Number(startupTimeoutMs))
     : 0;
   validateTurnBudgets({ turnTimeoutMs, idleTimeoutMs, softWrapUpMs, maxTurnTimeoutMs: maxTurnTimeoutMs ?? 0,
-    leaseExtendMs, activeGraceMs, toolStallTimeoutMs });
+    leaseExtendMs, activeGraceMs, toolStallTimeoutMs: toolStallTimeoutMs ?? DEFAULT_TOOL_STALL_TIMEOUT_MS,
+    toolStallHardCapMs, toolStallWarnMs });
   const leaseBudgetsFor = (ctx) => {
     validateTurnBudgets({ maxTurnTimeoutMs: ctx.maxTurnTimeoutMs ?? 0 });
     const cap = Math.min(ctx.maxTurnTimeoutMs || Infinity, maxTurnTimeoutMs || Infinity,
       ctx.isSuperMasterAsk ? MAX_BOUNDED_ASK_TIMEOUT_MS : Infinity);
-    return { turnTimeoutMs, maxTurnTimeoutMs: Number.isFinite(cap) ? cap : 0,
-      leaseExtendMs, activeGraceMs, idleTimeoutMs, toolStallTimeoutMs };
+    const isWorkOrder = Boolean(ctx.isWorkOrder || ctx.automatedTurn || ctx.deliveryBinding?.workOrderId);
+    const resolvedToolStallMs = toolStallTimeoutMs !== undefined
+      ? toolStallTimeoutMs
+      : (isWorkOrder ? WORK_ORDER_TOOL_STALL_TIMEOUT_MS : DEFAULT_TOOL_STALL_TIMEOUT_MS);
+    return {
+      turnTimeoutMs, maxTurnTimeoutMs: Number.isFinite(cap) ? cap : 0,
+      leaseExtendMs, activeGraceMs, idleTimeoutMs,
+      toolStallTimeoutMs: resolvedToolStallMs, toolStallHardCapMs, toolStallWarnMs,
+      isToolProcessActive: isToolProcessActive !== undefined ? isToolProcessActive : createProcessTreeLivenessProbe(),
+      onToolStallWarning: ({ idleMs, toolStallTimeoutMs: limitMs }) => {
+        logger.info(`[copilot-worker] silent tool execution warning: ${Math.round(idleMs / 1000)}s without output (stall timeout ${Math.round(limitMs / 1000)}s)`);
+      },
+    };
   };
   const sessionMap = new Map(); // hubSessionId -> copilotSessionId
   if (sessionMapPath) {

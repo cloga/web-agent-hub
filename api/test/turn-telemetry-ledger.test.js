@@ -430,3 +430,37 @@ test('recordCloudTurnTelemetry records sanitized cloud turn metadata without per
   const fromRecord = buildTurnRecordFromMessage({ body: { turnId: 't_2', timedOut: true }, session: { sessionId: 's2' }, now: NOW_MS });
   assert.equal(fromRecord.finishReason, 'timed_out');
 });
+
+test('buildTurnRecordFromMessage and buildTelemetrySummary preserve granular timeout errorKind clusters', () => {
+  const toolStall = buildTurnRecordFromMessage({
+    body: { turnId: 't_tool_stall', timedOut: true, errorKind: 'TURN_TOOL_STALL_TIMEOUT', requestedModel: 'gpt-5' },
+    session: { sessionId: 's_1', hostId: 'h1', agentType: 'dsh' },
+    failurePhase: 'mid_turn',
+    now: NOW_MS,
+  });
+  const idleTimeout = buildTurnRecordFromMessage({
+    body: { turnId: 't_idle', timedOut: true, errorCode: 'TURN_IDLE_TIMEOUT', requestedModel: 'gpt-5' },
+    session: { sessionId: 's_1', hostId: 'h1', agentType: 'dsh' },
+    failurePhase: 'mid_turn',
+    now: NOW_MS,
+  });
+  const genericTimeout = buildTurnRecordFromMessage({
+    body: { turnId: 't_generic', timedOut: true, requestedModel: 'gpt-5' },
+    session: { sessionId: 's_1', hostId: 'h1', agentType: 'dsh' },
+    failurePhase: 'mid_turn',
+    now: NOW_MS,
+  });
+
+  assert.equal(toolStall.finishReason, 'timed_out');
+  assert.equal(toolStall.errorKind, 'TURN_TOOL_STALL_TIMEOUT');
+  assert.equal(idleTimeout.errorKind, 'TURN_IDLE_TIMEOUT');
+  assert.equal(genericTimeout.errorKind, 'timeout');
+
+  const summary = buildTelemetrySummary([toolStall, idleTimeout, genericTimeout], [], { windowHours: 24, now: NOW_MS });
+  const signatures = summary.failureClusters.map((c) => c.signature).sort();
+  assert.deepEqual(signatures, [
+    'dsh|gpt-5|timed_out|TURN_IDLE_TIMEOUT',
+    'dsh|gpt-5|timed_out|TURN_TOOL_STALL_TIMEOUT',
+    'dsh|gpt-5|timed_out|timeout',
+  ]);
+});
