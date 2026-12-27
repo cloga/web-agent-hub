@@ -1,0 +1,108 @@
+'use strict';
+
+const { app } = require('@azure/functions');
+const { authenticateHostRequestAsync, authenticateMemberRequest } = require('../lib/auth');
+const { getStore } = require('../lib/store');
+const { recordDeviceHeartbeat, listDevices, enqueueDeviceCommand } = require('../lib/deviceRegistry');
+
+const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
+
+async function handlePostDeviceHeartbeat(request) {
+  const store = getStore();
+  const hostAuth = await authenticateHostRequestAsync(request, store, process.env);
+  if (!hostAuth) {
+    return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid JSON body.' } };
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Body must be a JSON object.' } };
+  }
+
+  const result = await recordDeviceHeartbeat(store, { hostId: hostAuth.hostId, body });
+  if (!result.ok) {
+    return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error } };
+  }
+  return {
+    status: 200,
+    headers: NO_STORE_HEADERS,
+    jsonBody: { ok: true, device: result.device, commands: result.commands },
+  };
+}
+
+async function handleGetDevices(request) {
+  const member = authenticateMemberRequest(request, process.env);
+  if (!member) {
+    return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
+  }
+  const devices = await listDevices(getStore());
+  return {
+    status: 200,
+    headers: NO_STORE_HEADERS,
+    jsonBody: { ok: true, devices },
+  };
+}
+
+async function handlePostDeviceCommand(request) {
+  const member = authenticateMemberRequest(request, process.env);
+  if (!member) {
+    return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid JSON body.' } };
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Body must be a JSON object.' } };
+  }
+
+  const deviceId = request.params?.deviceId || '';
+  const requestedBy = member.memberId || member.displayName || member.role || '';
+  const result = await enqueueDeviceCommand(getStore(), {
+    deviceId,
+    action: body.action,
+    payload: body.payload,
+    requestedBy,
+  });
+  if (!result.ok) {
+    return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error } };
+  }
+  return {
+    status: 202,
+    headers: NO_STORE_HEADERS,
+    jsonBody: { ok: true, command: result.command, deviceOnline: result.deviceOnline },
+  };
+}
+
+app.http('postDeviceHeartbeat', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'devices/heartbeat',
+  handler: handlePostDeviceHeartbeat,
+});
+
+app.http('getDevices', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'devices',
+  handler: handleGetDevices,
+});
+
+app.http('postDeviceCommand', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'devices/{deviceId}/command',
+  handler: handlePostDeviceCommand,
+});
+
+module.exports = {
+  handlePostDeviceHeartbeat,
+  handleGetDevices,
+  handlePostDeviceCommand,
+};

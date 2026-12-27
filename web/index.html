@@ -38,6 +38,7 @@
     <link rel="stylesheet" href="/cloud-agent-ui.css" />
     <link rel="stylesheet" href="/model-picker.css" />
     <link rel="stylesheet" href="/phase-pagination.css" />
+    <link rel="stylesheet" href="/device-control.css" />
   </head>
   <body>
     <div id="boot-view" class="boot-view" role="status" aria-live="polite">
@@ -507,6 +508,14 @@
               </svg>
               <span id="share-btn-label" class="topbar-btn-label">分享</span>
             </button>
+            <button id="device-control-btn" type="button" class="topbar-icon-btn device-control-btn hidden" title="外设控制" aria-label="外设控制" aria-expanded="false" aria-controls="device-control-popover">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9.5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="14.5" cy="12" r="1.5" fill="currentColor" stroke="none"/><path d="M9 19v2m6-2v2"/>
+              </svg>
+              <span class="topbar-btn-label">设备</span>
+              <span class="device-control-dot" aria-hidden="true"></span>
+            </button>
+            <div id="device-control-popover" class="device-popover hidden" role="dialog" aria-label="外设控制"></div>
           </div>
         </header>
 
@@ -1662,6 +1671,7 @@
     <script src="/super-master-policy-ui.js" defer></script>
     <script src="/peer-controls-ui.js" defer></script>
     <script src="/phase-pagination.js" defer></script>
+    <script src="/device-control.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>

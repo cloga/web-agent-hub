@@ -1,10 +1,23 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createStackChanGateway } from './gateway.mjs';
 import { createSpeechProvider } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
+import { createHubDeviceSync } from './hubDeviceSync.mjs';
 import { createStackChanMcpServer, createHttpControlClient } from './mcpServer.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function readPackageVersion(fallback = '0.1.0') {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
+    return String(pkg.version || fallback).trim() || fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 function parseJsonEnv(raw, fallback = {}) {
   if (!raw) return fallback;
@@ -28,6 +41,12 @@ export function loadConfigFromEnv(env = process.env) {
     deviceToken: env.STACKCHAN_DEVICE_TOKEN || '',
     controlToken: env.STACKCHAN_CONTROL_TOKEN || '',
     controlUrl: env.STACKCHAN_CONTROL_URL || `http://127.0.0.1:${env.STACKCHAN_PORT || 18790}`,
+    deviceId: env.STACKCHAN_DEVICE_ID || '',
+    displayName: env.STACKCHAN_DISPLAY_NAME || '',
+    lanUrl: env.STACKCHAN_LAN_URL || '',
+    bundleSha: env.STACKCHAN_BUNDLE_SHA || '',
+    updateStatus: parseJsonEnv(env.STACKCHAN_UPDATE_STATUS, null),
+    hubSyncIntervalMs: Number(env.STACKCHAN_HUB_SYNC_INTERVAL_MS || 5000),
     defaultSessionId: env.STACKCHAN_DEFAULT_SESSION_ID || '',
     sessionAliases: parseJsonEnv(env.STACKCHAN_SESSION_ALIASES, {}),
     sessionStateFile: env.STACKCHAN_SESSION_STATE_FILE || defaultStateFile,
@@ -82,6 +101,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     hostToken: config.hubHostToken,
   });
 
+  const version = readPackageVersion();
   const gateway = createStackChanGateway({
     host: config.host,
     port: config.port,
@@ -94,6 +114,9 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     hubUrl: config.hubUrl,
     authHeader: config.hubAuthHeader,
     hostToken: config.hubHostToken,
+    lanUrl: config.lanUrl,
+    version,
+    updateStatus: config.updateStatus,
     speechProvider,
     hubClient,
   });
@@ -101,16 +124,34 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   const addr = await gateway.start();
   const bindHost = typeof addr === 'object' && addr ? addr.address : config.host;
   const bindPort = typeof addr === 'object' && addr ? addr.port : config.port;
-  console.log(`[stackchan-gateway] listening on http://${bindHost}:${bindPort} (ws: /ws, /stackChan/ws, /stage/ws; stage: /stage)`);
+  const resolvedLanUrl = config.lanUrl || `http://${bindHost}:${bindPort}`;
+
+  const deviceSync = createHubDeviceSync({
+    hubUrl: config.hubUrl,
+    hostToken: config.hubHostToken,
+    deviceId: config.deviceId,
+    displayName: config.displayName,
+    version,
+    bundleSha: config.bundleSha,
+    lanUrl: resolvedLanUrl,
+    gateway,
+    intervalMs: config.hubSyncIntervalMs,
+  });
+  if (deviceSync.configured) {
+    deviceSync.start();
+  }
+
+  console.log(`[stackchan-gateway] listening on http://${bindHost}:${bindPort} (ws: /ws, /stackChan/ws, /stage/ws; stage: /stage; ota: /xiaozhi/ota/)`);
 
   const shutdown = async () => {
     console.log('[stackchan-gateway] shutting down...');
+    deviceSync.stop();
     await gateway.stop();
     process.exit(0);
   };
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
-  return { mode: 'gateway', gateway };
+  return { mode: 'gateway', gateway, deviceSync };
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
