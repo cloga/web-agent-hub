@@ -1080,10 +1080,10 @@ async function checkLayout(page) {
       font: getComputedStyle(node.querySelector('.sidebar-section-title')).fontSize,
       weight: getComputedStyle(node.querySelector('.sidebar-section-title')).fontWeight };
   }));
-  assert.equal(heads.length, 5);
+  assert.equal(heads.length, 6);
   assert.ok(heads.every(h => h.chevron < h.icon && h.icon < h.title && h.chevronSize === 14 && h.iconSize === 15 && h.font === '13px' && h.weight === '600')
     && ['chevron', 'icon', 'title'].every(key => spread(heads.map(h => h[key])) <= 2),
-  `five headings must share leading chevron/icon/title columns: ${JSON.stringify(heads)}`);
+  `six headings must share leading chevron/icon/title columns: ${JSON.stringify(heads)}`);
   const xs = await page.locator('.game-entity-name, .machine-group-name, .room-list .tree-session-title')
     .evaluateAll(nodes => nodes.map(n => ({ name: n.textContent, x: n.getBoundingClientRect().x })));
   assert.ok(xs.length === 7 && spread(xs.map(n => n.x)) <= 2, `first-level text alignment: ${JSON.stringify(xs)}`);
