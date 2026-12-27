@@ -201,6 +201,34 @@
   font-size: 11.5px; line-height: 1.45; color: var(--text-muted); overflow-wrap: anywhere;
 }
 
+.device-setup-box {
+  margin-top: 6px; padding: 8px 10px; border: 1px dashed var(--border);
+  border-radius: var(--radius-sm); background: var(--surface-muted); min-width: 0;
+}
+.device-setup-summary {
+  cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text);
+  list-style: none; user-select: none;
+}
+.device-setup-body {
+  margin-top: 8px; display: flex; flex-direction: column; gap: 6px; min-width: 0;
+}
+.device-setup-input {
+  width: 100%; min-width: 0; max-width: 100%; min-height: 32px; padding: 5px 8px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); color: var(--text); font-family: var(--font-mono);
+  font-size: 12px; box-sizing: border-box;
+}
+.device-setup-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.device-setup-btn {
+  min-height: 32px; padding: 4px 10px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  font-family: var(--font-sans); font-size: 12px; font-weight: 500; cursor: pointer;
+}
+.device-setup-btn.is-primary {
+  background: var(--accent); border-color: var(--accent); color: var(--surface);
+}
+
 @media (max-width: 768px) {
   .device-control-btn .device-control-dot { position: absolute; top: 5px; right: 5px; }
+  .device-setup-input { font-size: 16px; }
 }

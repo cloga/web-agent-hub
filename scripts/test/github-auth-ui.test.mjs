@@ -2374,7 +2374,14 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         if (width <= 768) {
           assert.equal(await page.evaluate(() => document.querySelector('#sidebar')?.classList.contains('open')), false);
         }
-        await popover.getByText('暂无在线外设 — 支持接入 StackChan 机器人、USB/山狗/笔记本摄像头（adapters/camera-device）与联动副屏', { exact: true }).waitFor();
+        await popover.getByText('暂无在线外设 — 支持接入 StackChan 机器人、USB/山狗/笔记本摄像头与联动副屏', { exact: true }).waitFor();
+        const gwInput = popover.locator('[data-device-gateway-url]');
+        await gwInput.fill('https://robot.example.test');
+        const generatedPrompt = await page.evaluate(() => window.DeviceControlUi.buildStackChanSetupPrompt('https://robot.example.test'));
+        assert.match(generatedPrompt, /https:\/\/robot\.example\.test\/xiaozhi\/ota\//);
+        assert.match(generatedPrompt, /idf\.py build flash/);
+        await popover.locator('[data-copy-stackchan-prompt]').waitFor({ state: 'visible' });
+        await popover.locator('[data-copy-camera-prompt]').waitFor({ state: 'visible' });
 
         deviceList = [{
           deviceId: 'cam-usb-01',

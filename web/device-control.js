@@ -331,6 +331,100 @@
     return card;
   }
 
+  const GATEWAY_URL_STORAGE_KEY = 'hub_stackchan_gateway_url';
+
+  function loadSavedGatewayUrl() {
+    try { return String(window.localStorage?.getItem(GATEWAY_URL_STORAGE_KEY) || '').trim(); } catch { return ''; }
+  }
+
+  function saveGatewayUrl(url) {
+    try {
+      const clean = String(url || '').trim().replace(/\/+$/, '');
+      if (clean) window.localStorage?.setItem(GATEWAY_URL_STORAGE_KEY, clean);
+      else window.localStorage?.removeItem(GATEWAY_URL_STORAGE_KEY);
+    } catch { /* ignore storage errors */ }
+  }
+
+  function buildStackChanSetupPrompt(gatewayUrl) {
+    const cleanUrl = String(gatewayUrl || '').trim().replace(/\/+$/, '') || 'https://<your-stackchan-gateway-host>';
+    return [
+      '请帮我把通过 USB-C 连接到本机的 M5Stack StackChan 机器人接入 Web Agent Hub（全自动完成，严禁在日志或回复中打印任何明文 token）：',
+      '1. 检查本机 USB 串口设备（Linux 查看 `/dev/ttyACM*` / `/dev/ttyUSB*`，Windows 查看 COM 口）确认 StackChan 已连接。',
+      '2. 检查并准备 ESP-IDF v6.1 环境；拉取官方开源固件 `https://github.com/m5stack/StackChan` 的 `firmware/` 目录并执行 `python3 ./fetch_repos.py`。',
+      `3. 从本机 \`~/.web-agent-hub/stackchan-cloud.env\`（或对应环境变量）读取 \`STACKCHAN_OTA_TOKEN\`，在 \`firmware/sdkconfig.defaults.local\` 写入：\`CONFIG_OTA_URL="${cleanUrl}/xiaozhi/ota/?token=<STACKCHAN_OTA_TOKEN>"\` 与 \`CONFIG_STACKCHAN_AI_AUDIO_TRIAL=y\`（如方便可同时配置更顺口的中文唤醒词）。`,
+      '4. 执行 `idf.py build flash` 将固件刷入 StackChan，刷完后监控串口确认开机成功请求 `/xiaozhi/ota/` 并连上 WebSocket。',
+      `5. 访问 \`${cleanUrl}/healthz\` 验证 \`connectedDevices\` 出现设备且已上线，回报脱敏验收结果。`,
+    ].join('\n');
+  }
+
+  function buildCameraSetupPrompt() {
+    const origin = window.location?.origin || 'https://<your-hub-host>';
+    return [
+      '请帮我把本机的 USB 摄像头 / 山狗（PC 摄像头模式）/ 笔记本自带摄像头接入 Web Agent Hub 的 Devices 面板（严禁打印任何明文 token）：',
+      '1. 确认本机已安装 `ffmpeg` 且存在可用摄像头设备（Linux 检查 `/dev/video*`，Windows 检查 DirectShow 视频设备）。',
+      `2. 在本机 \`web-agent-hub\` 仓库拉取最新 \`origin/main\`，执行 \`bash adapters/camera-device/scripts/install-ubuntu-systemd.sh\`（或在 Windows 运行 \`adapters/camera-device/src/index.mjs\`，目标 Hub 为 \`${origin}\`）。`,
+      '3. 确认服务启动成功并向 Hub 上报 `kind: "camera"` 心跳，回报脱敏状态。',
+    ].join('\n');
+  }
+
+  async function copyPromptText(text, successMsg) {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        setFeedback(successMsg, 'ok');
+        return true;
+      }
+    } catch { /* fallback below */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.className = 'sr-only';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      setFeedback(successMsg, 'ok');
+      return true;
+    } catch {
+      setFeedback('复制失败，请检查浏览器剪贴板权限', 'error');
+      return false;
+    }
+  }
+
+  function buildOnboardingSection() {
+    const box = createEl('details', 'device-setup-box');
+    if (devices.length === 0) box.open = true;
+    box.appendChild(createEl('summary', 'device-setup-summary', '接入新外设（Agent 自助刷机 / 安装 Prompt）'));
+
+    const body = createEl('div', 'device-setup-body');
+    const urlInput = document.createElement('input');
+    urlInput.type = 'url';
+    urlInput.className = 'device-setup-input';
+    urlInput.dataset.deviceGatewayUrl = '1';
+    urlInput.placeholder = '云端网关地址（如 https://stackchan-gateway.xxx.azurecontainerapps.io）';
+    urlInput.value = loadSavedGatewayUrl();
+    urlInput.addEventListener('change', () => saveGatewayUrl(urlInput.value));
+    body.appendChild(urlInput);
+
+    const row = createEl('div', 'device-setup-actions');
+    const copyStackChanBtn = makeActionBtn('复制 StackChan 自助刷机 Prompt', true, () => {
+      saveGatewayUrl(urlInput.value);
+      copyPromptText(buildStackChanSetupPrompt(urlInput.value), '已复制 StackChan 自助刷机 Prompt，粘贴给连了 USB-C 的 Agent 即可');
+    });
+    copyStackChanBtn.className = 'device-setup-btn is-primary';
+    copyStackChanBtn.dataset.copyStackchanPrompt = '1';
+    const copyCameraBtn = makeActionBtn('复制摄像头接入 Prompt', false, () => {
+      copyPromptText(buildCameraSetupPrompt(), '已复制摄像头自助接入 Prompt');
+    });
+    copyCameraBtn.className = 'device-setup-btn';
+    copyCameraBtn.dataset.copyCameraPrompt = '1';
+    row.append(copyStackChanBtn, copyCameraBtn);
+    body.appendChild(row);
+    box.appendChild(body);
+    return box;
+  }
+
   function renderPopover() {
     const { popover } = getEls();
     if (!popover) return;
@@ -360,11 +454,12 @@
     const list = createEl('div', 'device-list');
     if (devices.length === 0) {
       const emptyCard = createEl('div', 'device-empty device-onboarding-card',
-        '暂无在线外设 — 支持接入 StackChan 机器人、USB/山狗/笔记本摄像头（adapters/camera-device）与联动副屏');
+        '暂无在线外设 — 支持接入 StackChan 机器人、USB/山狗/笔记本摄像头与联动副屏');
       list.appendChild(emptyCard);
     } else {
       for (const device of devices) list.appendChild(renderDeviceCard(device));
     }
+    list.appendChild(buildOnboardingSection());
     frag.appendChild(list);
     popover.replaceChildren(frag);
   }
@@ -439,7 +534,10 @@
     setInterval(() => { if (isLoggedIn() && !document.hidden) refresh(); }, POLL_INTERVAL_MS);
   }
 
-  window.DeviceControlUi = { refresh, open, close, getDevices: () => devices.slice() };
+  window.DeviceControlUi = {
+    refresh, open, close, getDevices: () => devices.slice(),
+    buildStackChanSetupPrompt, buildCameraSetupPrompt,
+  };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, { once: true });
   else init();
 })();
