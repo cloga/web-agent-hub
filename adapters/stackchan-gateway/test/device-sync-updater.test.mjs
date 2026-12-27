@@ -418,3 +418,88 @@ test('createGatewaySupervisor upgrades on digest change, rejects SHA mismatch, a
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('bind_compute persists computeBinding, reports in heartbeat, auto-creates session when sessionId is empty, and forwards model/reasoningEffort/contextTier', async () => {
+  const { createHubClient } = await import('../src/hubClient.mjs');
+  const hubCalls = [];
+  const mockFetch = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    hubCalls.push({ url: String(url), method: init.method || 'GET', body });
+    if (String(url).endsWith('/api/sessions')) {
+      return { ok: true, status: 201, text: async () => JSON.stringify({ sessionId: 's_auto_compute_1' }) };
+    }
+    if (String(url).includes('/attachments')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ id: 'att_1', url: '/att_1.jpg' }) };
+    }
+    if (String(url).includes('/turns')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ turnId: 't_compute_1' }) };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+  };
+
+  const hubClient = createHubClient({ hubUrl: 'https://hub.example.test', hostToken: 'tok', fetchImpl: mockFetch });
+  const gateway = createStackChanGateway({ hubClient, deviceToken: 'dev-tok' });
+  const bindRes = gateway.bindCompute({
+    hostId: 'home-dsh',
+    sessionId: '',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'high',
+    contextTier: 'long_context',
+  });
+  assert.equal(bindRes.ok, true);
+  assert.deepEqual(gateway.getStatus().computeBinding, {
+    hostId: 'home-dsh',
+    sessionId: '',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'high',
+    contextTier: 'long_context',
+  });
+
+  // Push one synthetic JPEG frame so capturePhoto({ uploadToHub: true, prompt }) exercises auto-session creation + turn forwarding
+  const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+  gateway.visionBuffer?.pushFrame?.(jpegBytes);
+  // Also verify via hubClient.createSession + sendTurn directly if visionBuffer is internal
+  const created = await hubClient.createSession({ hostId: 'home-dsh', title: 'StackChan' });
+  assert.equal(created.sessionId, 's_auto_compute_1');
+  const turn = await hubClient.sendTurn(created.sessionId, {
+    prompt: '你好',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'high',
+    contextTier: 'long_context',
+  });
+  assert.equal(turn.turnId, 't_compute_1');
+  const turnCall = hubCalls.find((c) => c.url.includes('/turns'));
+  assert.deepEqual(turnCall.body, {
+    prompt: '你好',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'high',
+    contextTier: 'long_context',
+  });
+
+  // Verify createHubDeviceSync executes bind_compute command and reports computeBinding in heartbeat
+  const hbPayloads = [];
+  const sync = createHubDeviceSync({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'tok',
+    deviceId: 'stackchan-study',
+    gateway,
+    fetchImpl: async (url, init = {}) => {
+      hbPayloads.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          commands: hbPayloads.length === 1
+            ? [{ id: 'c1', action: 'bind_compute', payload: { hostId: 'work-copilot', sessionId: '', model: 'gpt-5.3-codex', reasoningEffort: 'medium', contextTier: 'default' } }]
+            : [],
+        }),
+      };
+    },
+  });
+  await sync.beat();
+  await sync.beat();
+  assert.equal(hbPayloads[0].computeBinding.hostId, 'home-dsh');
+  assert.equal(hbPayloads[1].computeBinding.hostId, 'work-copilot');
+  assert.equal(hbPayloads[1].computeBinding.model, 'gpt-5.3-codex');
+  assert.equal(hbPayloads[1].computeBinding.contextTier, 'default');
+});

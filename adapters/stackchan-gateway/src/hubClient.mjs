@@ -154,7 +154,7 @@ export function createHubClient({
     };
   }
 
-  async function sendTurn(sessionId, { prompt, attachments = [], model = '', reasoningEffort = '' } = {}) {
+  async function sendTurn(sessionId, { prompt, attachments = [], model = '', reasoningEffort = '', contextTier = '' } = {}) {
     const safeId = assertSafeSessionId(sessionId);
     const payload = { prompt: String(prompt || '') };
     if (Array.isArray(attachments) && attachments.length > 0) {
@@ -162,6 +162,7 @@ export function createHubClient({
     }
     if (model) payload.model = model;
     if (reasoningEffort) payload.reasoningEffort = reasoningEffort;
+    if (contextTier) payload.contextTier = contextTier;
 
     const raw = await requestJson(`/api/sessions/${encodeURIComponent(safeId)}/turns`, {
       method: 'POST',
@@ -229,7 +230,20 @@ export function createHubClient({
     }
   }
 
+  async function createSession({ hostId, title = 'StackChan' } = {}) {
+    const cleanHost = String(hostId || '').trim();
+    if (!cleanHost) throw new Error('createSession requires hostId.');
+    const raw = await requestJson('/api/sessions', {
+      method: 'POST',
+      body: { hostId: cleanHost, title: String(title || 'StackChan').trim() || 'StackChan' },
+    });
+    const sessionId = String(raw?.sessionId || raw?.session?.sessionId || '').trim();
+    if (!sessionId) throw new Error('Hub /api/sessions did not return a sessionId.');
+    return { sessionId, raw };
+  }
+
   return {
+    createSession,
     uploadAttachment,
     sendTurn,
     stopTurn,

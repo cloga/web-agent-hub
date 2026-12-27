@@ -149,6 +149,7 @@ export function createStackChanGateway(options = {}) {
       ok: true,
       connectedDevices: Array.from(devices.values()).map(({ id, mode, listening, lastSeenAt }) => ({ deviceId: id, mode, listening, lastSeenAt })),
       activeSession: sessionRouter.getActiveSession(),
+      computeBinding: typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null,
       visionStats: visionBuffer.stats(),
       speechConfigured: Boolean(speechProvider?.configured),
       speechProvider: getSpeechProvider(),
@@ -159,6 +160,27 @@ export function createStackChanGateway(options = {}) {
   }
 
   const bindSession = (sessionId, opts = {}) => sessionRouter.bindSession(sessionId, opts);
+  const bindCompute = (binding = {}) => (typeof sessionRouter.bindCompute === 'function'
+    ? sessionRouter.bindCompute(binding)
+    : { ok: false, error: 'bindCompute unsupported.' });
+
+  async function resolveTargetSession(overrideSessionId = '') {
+    const resolved = sessionRouter.resolveSession(overrideSessionId);
+    if (resolved.ok) return resolved;
+    const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
+    if (cb?.hostId && typeof hubClient?.createSession === 'function') {
+      try {
+        const created = await hubClient.createSession({ hostId: cb.hostId, title: 'StackChan' });
+        if (created?.sessionId) {
+          sessionRouter.bindSession(created.sessionId, { alias: 'stackchan', reason: 'compute_auto' });
+          return { ok: true, sessionId: created.sessionId, source: 'compute_auto' };
+        }
+      } catch (err) {
+        logger.warn?.(`[stackchan-gateway] auto-create session for host ${cb.hostId} failed: ${err?.message || err}`);
+      }
+    }
+    return resolved;
+  }
 
   async function speakToDevice(device, text, { emotion = 'neutral', style = '', voice = '', audio = null, pan = null, signal = null } = {}) {
     const cleanText = String(text || '').trim();
@@ -346,7 +368,7 @@ export function createStackChanGateway(options = {}) {
       frames: frames.map((f, index) => ({ index, ts: f.ts, size: f.size, changeScore: f.changeScore })),
     };
     if (uploadToHub || prompt) {
-      const resolved = sessionRouter.resolveSession(sessionId);
+      const resolved = await resolveTargetSession(sessionId);
       if (!resolved.ok) return { ok: false, error: resolved.error, frameCount: frames.length };
       result.sessionId = resolved.sessionId;
       result.attachments = [];
@@ -358,7 +380,14 @@ export function createStackChanGateway(options = {}) {
         }));
       }
       if (prompt) {
-        const turn = await hubClient.sendTurn(resolved.sessionId, { prompt: String(prompt), attachments: result.attachments });
+        const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
+        const turn = await hubClient.sendTurn(resolved.sessionId, {
+          prompt: String(prompt),
+          attachments: result.attachments,
+          ...(cb?.model ? { model: cb.model } : {}),
+          ...(cb?.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}),
+          ...(cb?.contextTier ? { contextTier: cb.contextTier } : {}),
+        });
         result.turnId = turn.turnId;
       }
     }
@@ -445,9 +474,9 @@ export function createStackChanGateway(options = {}) {
         return;
       }
 
-      const resolved = sessionRouter.resolveSession();
+      const resolved = await resolveTargetSession();
       if (!resolved.ok) {
-        await speakToDevice(device, '请先绑定目标会话', { emotion: 'neutral', signal: abortController.signal });
+        await speakToDevice(device, '请先绑定目标会话或算力节点', { emotion: 'neutral', signal: abortController.signal });
         return;
       }
 
@@ -465,7 +494,14 @@ export function createStackChanGateway(options = {}) {
       }
       if (abortController.signal.aborted) return;
 
-      const { turnId } = await hubClient.sendTurn(resolved.sessionId, { prompt: transcript, attachments });
+      const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
+      const { turnId } = await hubClient.sendTurn(resolved.sessionId, {
+        prompt: transcript,
+        attachments,
+        ...(cb?.model ? { model: cb.model } : {}),
+        ...(cb?.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}),
+        ...(cb?.contextTier ? { contextTier: cb.contextTier } : {}),
+      });
       const reply = await hubClient.waitForTurnReply(resolved.sessionId, turnId, { signal: abortController.signal });
       if (abortController.signal.aborted || reply.status === 'aborted') return;
 
@@ -744,6 +780,7 @@ export function createStackChanGateway(options = {}) {
     getSpeechProvider,
     setSpeechProvider,
     bindSession,
+    bindCompute,
     speak,
     capturePhoto,
     emoteMove,

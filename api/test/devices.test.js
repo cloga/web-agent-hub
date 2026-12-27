@@ -303,6 +303,45 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   assert.equal(hbEmpty.status, 200);
   assert.deepEqual(hbEmpty.jsonBody.commands, []);
 
+  // Valid bind_compute enqueue -> 202 (sessionId optional) and invalid bind_compute rejected with 400
+  const badComputeRes = await handlePostDeviceCommand({
+    headers: memberHeaders,
+    params: { deviceId: 'pi-host' },
+    json: async () => ({ action: 'bind_compute', payload: { model: 'gpt-5.3-codex' } }),
+  });
+  assert.equal(badComputeRes.status, 400);
+  const badEffortRes = await handlePostDeviceCommand({
+    headers: memberHeaders,
+    params: { deviceId: 'pi-host' },
+    json: async () => ({ action: 'bind_compute', payload: { hostId: 'home-dsh', reasoningEffort: 'ultra' } }),
+  });
+  assert.equal(badEffortRes.status, 400);
+  const computeCmdRes = await handlePostDeviceCommand({
+    headers: memberHeaders,
+    params: { deviceId: 'pi-host' },
+    json: async () => ({
+      action: 'bind_compute',
+      payload: { hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon', reasoningEffort: 'high', contextTier: 'long_context' },
+    }),
+  });
+  assert.equal(computeCmdRes.status, 202);
+  assert.equal(computeCmdRes.jsonBody.command.payload.hostId, 'home-dsh');
+  assert.equal(computeCmdRes.jsonBody.command.payload.sessionId, '');
+  assert.equal(computeCmdRes.jsonBody.command.payload.contextTier, 'long_context');
+
+  const hbWithCompute = await handlePostDeviceHeartbeat({
+    headers: hostHeaders,
+    json: async () => ({
+      computeBinding: { hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon', reasoningEffort: 'high', contextTier: 'long_context' },
+    }),
+  });
+  assert.equal(hbWithCompute.status, 200);
+  assert.equal(hbWithCompute.jsonBody.commands.length, 1);
+  assert.equal(hbWithCompute.jsonBody.commands[0].action, 'bind_compute');
+  assert.deepEqual(hbWithCompute.jsonBody.device.computeBinding, {
+    hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon', reasoningEffort: 'high', contextTier: 'long_context',
+  });
+
   // set_speech_provider validates auto/azure/volcengine and rejects invalid values with 400
   assert.deepEqual(ALLOWED_SPEECH_PROVIDERS, ['auto', 'azure', 'volcengine']);
   for (const badProvider of ['', 'openai', 'elevenlabs', null, 123]) {
