@@ -29,7 +29,19 @@
     if (!msg || typeof msg !== 'object') return null;
     const raw = msg.reasoningMeta?.ttftMs ?? msg.turnTelemetry?.ttftMs;
     const num = Number(raw);
-    return Number.isFinite(num) && num >= 0 ? num : null;
+    if (!Number.isFinite(num) || num < 0) return null;
+    const tel = msg.turnTelemetry;
+    const breakdown = tel && typeof tel.latencyBreakdown === 'object' ? tel.latencyBreakdown : null;
+    const durationMs = Number(tel?.durationMs ?? breakdown?.totalMs);
+    const toolWaitMs = Number(breakdown?.toolWaitMs ?? 0);
+    const approvalWaitMs = Number(breakdown?.approvalWaitMs ?? 0);
+    if (Number.isFinite(durationMs) && durationMs >= 0
+      && ((Number.isFinite(toolWaitMs) && toolWaitMs > 0) || (Number.isFinite(approvalWaitMs) && approvalWaitMs > 0))) {
+      const waitMs = (Number.isFinite(toolWaitMs) && toolWaitMs > 0 ? toolWaitMs : 0)
+        + (Number.isFinite(approvalWaitMs) && approvalWaitMs > 0 ? approvalWaitMs : 0);
+      return Math.min(num, Math.max(0, durationMs - waitMs));
+    }
+    return num;
   }
 
   function getSlowTtftWindow(messages, activeSessionId = '') {

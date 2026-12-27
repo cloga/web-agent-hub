@@ -307,6 +307,21 @@ test('sliding-window slow TTFT (>= 45s in at least 2 of last 5 turns) survives w
     { role: 'assistant', _phaseSessionId: 's-cur', reasoningMeta: { ttftMs: 55_000 } },
   ];
   assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: crossPhase }), false);
+
+  // Legacy tool-heavy turns whose recorded ttftMs included toolWaitMs/approvalWaitMs must not falsely trigger rollover.
+  const legacyToolHeavy = [
+    {
+      role: 'assistant',
+      reasoningMeta: { ttftMs: 123_000 },
+      turnTelemetry: { ttftMs: 123_000, durationMs: 126_000, latencyBreakdown: { toolWaitMs: 118_000, approvalWaitMs: 0 } },
+    },
+    {
+      role: 'assistant',
+      reasoningMeta: { ttftMs: 68_000 },
+      turnTelemetry: { ttftMs: 68_000, durationMs: 72_000, latencyBreakdown: { toolWaitMs: 40_000, approvalWaitMs: 22_000 } },
+    },
+  ];
+  assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: legacyToolHeavy }), false);
 });
 
 

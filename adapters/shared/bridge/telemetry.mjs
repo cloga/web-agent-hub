@@ -91,7 +91,9 @@ export function extractSessionUsage(raw) {
   return Object.keys(out).length > 0 ? out : null;
 }
 
-export function createTurnRuntimeMetrics() {
+export function createTurnRuntimeMetrics({ startedAt = Date.now() } = {}) {
+  const originMs = Number.isFinite(startedAt) ? startedAt : Date.now();
+  let firstOutputAt = null;
   let compactionCount = 0;
   let compactionTokensRemoved = 0;
   let subagentCount = 0;
@@ -104,6 +106,9 @@ export function createTurnRuntimeMetrics() {
   const recentKeys = [];
 
   return {
+    recordFirstOutput(at = Date.now()) {
+      if (firstOutputAt === null && Number.isFinite(at)) firstOutputAt = at;
+    },
     recordCompaction({ success = true, tokensRemoved } = {}) {
       if (!success) return;
       compactionCount += 1;
@@ -143,7 +148,9 @@ export function createTurnRuntimeMetrics() {
     },
     snapshot() {
       const tokenUsage = normalizeTokenUsage(mergedUsage);
+      const ttftMs = firstOutputAt === null ? undefined : Math.max(0, Math.round(firstOutputAt - originMs));
       return {
+        ...(ttftMs !== undefined ? { ttftMs } : {}),
         ...(tokenUsage ? { tokenUsage } : {}),
         ...(compactionCount > 0 ? { compactionCount } : {}),
         ...(compactionTokensRemoved > 0 ? { compactionTokensRemoved } : {}),
