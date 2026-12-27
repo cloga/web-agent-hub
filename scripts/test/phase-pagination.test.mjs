@@ -308,20 +308,32 @@ test('sliding-window slow TTFT (>= 45s in at least 2 of last 5 turns) survives w
   ];
   assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: crossPhase }), false);
 
-  // Legacy tool-heavy turns whose recorded ttftMs included toolWaitMs/approvalWaitMs must not falsely trigger rollover.
-  const legacyToolHeavy = [
+  // Legacy tool-heavy turns whose recorded ttftMs included tool/approval waits must not falsely trigger rollover
+  // (covers real persisted reasoningMeta.toolBreakdown, toolEvents, and ledger turnTelemetry shapes).
+  const legacyPersistedToolHeavy = [
     {
       role: 'assistant',
-      reasoningMeta: { ttftMs: 123_000 },
-      turnTelemetry: { ttftMs: 123_000, durationMs: 126_000, latencyBreakdown: { toolWaitMs: 118_000, approvalWaitMs: 0 } },
+      reasoningMeta: {
+        ttftMs: 123_000,
+        durationMs: 126_000,
+        toolBreakdown: [{ tool: 'cordis_inspect', calls: 2, latency: { totalMs: 118_000, maxMs: 90_000 } }],
+      },
     },
     {
       role: 'assistant',
+      durationMs: 72_000,
       reasoningMeta: { ttftMs: 68_000 },
-      turnTelemetry: { ttftMs: 68_000, durationMs: 72_000, latencyBreakdown: { toolWaitMs: 40_000, approvalWaitMs: 22_000 } },
+      toolEvents: [{ durationMs: 40_000 }, { durationMs: 22_000 }],
     },
   ];
-  assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: legacyToolHeavy }), false);
+  assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: legacyPersistedToolHeavy }), false);
+
+  // Null durationMs must NOT coerce to 0 and mask genuinely slow TTFT turns.
+  const genuineSlowWithNullDuration = [
+    { role: 'assistant', reasoningMeta: { ttftMs: 52_000, durationMs: null }, turnTelemetry: { durationMs: null, latencyBreakdown: { toolWaitMs: 1000 } } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 48_000, durationMs: null }, turnTelemetry: { durationMs: null, latencyBreakdown: { toolWaitMs: 1000 } } },
+  ];
+  assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: genuineSlowWithNullDuration }), true);
 });
 
 
