@@ -1,6 +1,12 @@
 name: Build StackChan Firmware
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/build-stackchan-firmware.yml"
+      - "adapters/stackchan-gateway/scripts/patch-firmware-*.mjs"
   workflow_dispatch:
     inputs:
       upstream_ref:
@@ -39,6 +45,9 @@ permissions:
 jobs:
   build-firmware:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     container:
       image: espressif/idf:release-v6.1
     steps:
@@ -67,7 +76,7 @@ jobs:
           DISABLE_IDLE_SWAY: ${{ github.event.inputs.disable_idle_sway }}
         run: |
           set -euo pipefail
-          if [ "$DISABLE_IDLE_SWAY" = "true" ]; then
+          if [ "${DISABLE_IDLE_SWAY:-true}" = "true" ]; then
             python3 - <<'PY'
           import re
           from pathlib import Path
@@ -95,7 +104,7 @@ jobs:
           set -euo pipefail
           cd /tmp/stackchan/firmware
           : > sdkconfig.defaults.local
-          if [ "$ENABLE_AI_AUDIO_TRIAL" = "true" ]; then
+          if [ "${ENABLE_AI_AUDIO_TRIAL:-true}" = "true" ]; then
             printf '%s\n' \
               'CONFIG_STACKCHAN_AI_AUDIO_TRIAL=y' \
               'CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=128' \

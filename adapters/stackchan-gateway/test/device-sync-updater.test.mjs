@@ -608,6 +608,9 @@ test('flash-prebuilt helper and build-stackchan-firmware workflow contract', asy
   const wfPath = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../../../.github/workflows/build-stackchan-firmware.yml');
   const wfText = fs.readFileSync(wfPath, 'utf8');
   assert.match(wfText, /workflow_dispatch:/);
+  assert.match(wfText, /push:\s*\r?\n\s+branches:\s*\r?\n\s+-\s*main/);
+  assert.match(wfText, /patch-firmware-\*\.mjs/);
+  assert.match(wfText, /shell:\s*bash/);
   assert.match(wfText, /espressif\/idf:release-v6\.1/);
   assert.match(wfText, /idf\.py merge-bin -o build\/stackchan-merged\.bin/);
   assert.match(wfText, /disable_idle_sway:/);
