@@ -27,6 +27,7 @@ export function loadConfigFromEnv(env = process.env) {
     defaultSessionId: env.STACKCHAN_DEFAULT_SESSION_ID || '',
     sessionAliases: parseJsonEnv(env.STACKCHAN_SESSION_ALIASES, {}),
     sessionStateFile: env.STACKCHAN_SESSION_STATE_FILE || defaultStateFile,
+    stageMediaDir: env.STACKCHAN_MEDIA_DIR || '',
     speechProvider: env.STACKCHAN_SPEECH_PROVIDER || 'azure',
     azureSpeechKey: env.AZURE_SPEECH_KEY || '',
     azureSpeechRegion: env.AZURE_SPEECH_REGION || '',
@@ -80,6 +81,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     defaultSessionId: config.defaultSessionId,
     sessionAliases: config.sessionAliases,
     sessionStateFile: config.sessionStateFile,
+    stageMediaDir: config.stageMediaDir,
     hubUrl: config.hubUrl,
     authHeader: config.hubAuthHeader,
     hostToken: config.hubHostToken,
@@ -90,7 +92,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   const addr = await gateway.start();
   const bindHost = typeof addr === 'object' && addr ? addr.address : config.host;
   const bindPort = typeof addr === 'object' && addr ? addr.port : config.port;
-  console.log(`[stackchan-gateway] listening on http://${bindHost}:${bindPort} (ws: /ws, /stackChan/ws)`);
+  console.log(`[stackchan-gateway] listening on http://${bindHost}:${bindPort} (ws: /ws, /stackChan/ws, /stage/ws; stage: /stage)`);
 
   const shutdown = async () => {
     console.log('[stackchan-gateway] shutting down...');

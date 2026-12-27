@@ -81,6 +81,35 @@ export const MCP_TOOLS = Object.freeze([
     description: 'Unbind StackChan from the current Werewolf game and stop game polling.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
+  {
+    name: 'robot.stage_show',
+    description: 'Display media or content on the StackChan companion stage secondary screen (video, image, markdown, subtitle, or idle).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', description: 'Stage content kind (video, image, markdown, subtitle, idle, or werewolf).' },
+        url: { type: 'string', description: 'Media URL or /stage/media/<file> path for video/image.' },
+        title: { type: 'string', description: 'Optional display title.' },
+        text: { type: 'string', description: 'Optional text/markdown content or caption.' },
+        autoplay: { type: 'boolean', description: 'Autoplay video when shown.' },
+        muted: { type: 'boolean', description: 'Start video muted.' },
+      },
+      required: ['kind'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'robot.stage_control',
+    description: 'Control playback or state of the StackChan companion stage secondary screen (pause, resume, mute, unmute, clear).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', description: 'Control action name (pause, resume, mute, unmute, clear).' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
 ]);
 
 export function createHttpControlClient({
@@ -133,6 +162,10 @@ export function createHttpControlClient({
       request('POST', '/control/werewolf/bind', { gameId, autoStep, seedExisting, preferHubTts }),
     unbindWerewolf: () =>
       request('POST', '/control/werewolf/unbind', {}),
+    stageShow: ({ kind, url, title, text, autoplay, muted } = {}) =>
+      request('POST', '/control/stage/show', { kind, url, title, text, autoplay, muted }),
+    stageControl: ({ action } = {}) =>
+      request('POST', '/control/stage/control', { action }),
   };
 }
 
@@ -169,6 +202,10 @@ export function createStackChanMcpServer({
         return client.bindWerewolf(args);
       case 'robot.unbind_werewolf':
         return client.unbindWerewolf();
+      case 'robot.stage_show':
+        return client.stageShow(args);
+      case 'robot.stage_control':
+        return client.stageControl(args);
       default:
         return null;
     }

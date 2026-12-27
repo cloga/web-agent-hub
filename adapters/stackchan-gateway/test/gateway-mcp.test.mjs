@@ -17,11 +17,13 @@ import { encodeWsFrame } from '../src/wsServer.mjs';
 /**
  * Minimal masked RFC 6455 WebSocket client for integration tests.
  */
-function connectMockStackChan({ port, path = '/ws', token = '', deviceId = 'stackchan-01' }) {
+function connectMockStackChan({ port, path = '/ws', token = '', queryToken = '', deviceId = 'stackchan-01' }) {
   return new Promise((resolve, reject) => {
     const query = new URLSearchParams();
     if (deviceId) query.set('deviceId', deviceId);
-    const fullPath = `${path}?${query.toString()}`;
+    if (queryToken) query.set('token', queryToken);
+    const qs = query.toString();
+    const fullPath = qs ? `${path}?${qs}` : path;
     const wsKey = crypto.randomBytes(16).toString('base64');
 
     const socket = net.connect(port, '127.0.0.1');
@@ -728,4 +730,173 @@ test('Werewolf mode: binds via MCP, narrates public timeline with pan & Hub TTS,
   }
   assert.equal(gateway.getWerewolfState().active, false);
   assert.equal(mockHub.turns.length, 0, 'voice exit command must NOT forward to normal Hub chat session');
+});
+
+test('Companion Stage: serves strict-CSP /stage assets, syncs WS clients via MCP robot.stage_show/stage_control and Werewolf updates', async (t) => {
+  const mockGame = {
+    gameId: 'game_stage_ww',
+    phase: 'day_speech',
+    round: 1,
+    revision: 2,
+    paused: false,
+    seatCount: 2,
+    mySeatId: 'seat_1',
+    isHumanTurn: false,
+    seats: [
+      { seatId: 'seat_1', seatNumber: 1, name: '一号', alive: true, role: 'seer' },
+      { seatId: 'seat_2', seatNumber: 2, name: '二号', alive: true, role: 'wolf' },
+    ],
+    speeches: [],
+    channels: { public: [] },
+  };
+
+  const mockWerewolfClient = {
+    async getGame() { return mockGame; },
+    async stepGame() { return { ok: true, stepped: false, game: mockGame }; },
+    async submitHumanAction() { return { ok: true, game: mockGame }; },
+  };
+
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-secret-123',
+    controlToken: 'ctrl-secret-456',
+    speechProvider: createSpeechProvider({ provider: 'mock' }),
+    werewolfClient: mockWerewolfClient,
+    werewolfPollIntervalMs: 60_000,
+  });
+  const gwAddr = await gateway.start();
+  t.after(() => gateway.stop());
+
+  const baseUrl = `http://127.0.0.1:${gwAddr.port}`;
+
+  // 1. Static /stage assets return 200 with strict CSP header
+  for (const [assetPath, expectedType] of [
+    ['/stage', 'text/html'],
+    ['/stage/styles.css', 'text/css'],
+    ['/stage/app.js', 'application/javascript'],
+  ]) {
+    const res = await fetch(`${baseUrl}${assetPath}`);
+    assert.equal(res.status, 200, `${assetPath} should return 200`);
+    assert.ok((res.headers.get('content-type') || '').includes(expectedType), `${assetPath} content-type`);
+    const csp = res.headers.get('content-security-policy') || '';
+    assert.ok(csp.includes("default-src 'none'") || csp.includes("script-src 'self'"), `${assetPath} must include strict CSP`);
+    const body = await res.text();
+    assert.ok(body.length > 0, `${assetPath} body should be non-empty`);
+  }
+
+  // 2. Unauthorized /stage/ws is rejected with 401
+  await assert.rejects(
+    connectMockStackChan({ port: gwAddr.port, path: '/stage/ws', deviceId: '' }),
+    /401/,
+  );
+
+  // 3. Authorized /stage/ws?token=ctrl-secret-456 connects, stays out of devices map, and gets initial idle state
+  const stageClient = await connectMockStackChan({
+    port: gwAddr.port,
+    path: '/stage/ws',
+    deviceId: '',
+    queryToken: 'ctrl-secret-456',
+  });
+  t.after(() => stageClient.close());
+
+  const initMsg = await stageClient.waitForJson((m) => m.type === 'stage.state');
+  assert.equal(initMsg.state.kind, 'idle');
+  assert.equal(gateway.getStatus().connectedDevices.length, 0, 'stage client must not be added to hardware devices map');
+
+  // Set up MCP server over stdio talking to gateway HTTP Control API
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const mcpResponses = [];
+  let outBuf = '';
+  stdout.on('data', (chunk) => {
+    outBuf += chunk.toString('utf8');
+    let idx;
+    while ((idx = outBuf.indexOf('\n')) !== -1) {
+      mcpResponses.push(JSON.parse(outBuf.slice(0, idx)));
+      outBuf = outBuf.slice(idx + 1);
+    }
+  });
+
+  const controlClient = createHttpControlClient({ baseUrl, controlToken: 'ctrl-secret-456' });
+  const mcp = createStackChanMcpServer({ client: controlClient, input: stdin, output: stdout });
+  mcp.start();
+  t.after(() => mcp.stop());
+
+  const rpc = async (req) => {
+    const before = mcpResponses.length;
+    stdin.write(`${JSON.stringify(req)}\n`);
+    const deadline = Date.now() + 3000;
+    while (mcpResponses.length === before && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(mcpResponses.length > before, `No MCP response for ${req.method}`);
+    return mcpResponses[mcpResponses.length - 1];
+  };
+
+  // Verify 9 MCP tools are registered
+  const listRes = await rpc({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+  assert.equal(listRes.result.tools.length, 9);
+  assert.equal(MCP_TOOLS.length, 9);
+
+  // 4. MCP robot.stage_show -> video state broadcast
+  stageClient.textMessages.length = 0;
+  const showRes = await rpc({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: {
+      name: 'robot.stage_show',
+      arguments: { kind: 'video', url: 'https://example.com/demo.mp4', title: 'Backtest Demo' },
+    },
+  });
+  const showData = JSON.parse(showRes.result.content[0].text);
+  assert.equal(showData.ok, true);
+  const videoMsg = await stageClient.waitForJson((m) => m.type === 'stage.state' && m.state?.kind === 'video');
+  assert.equal(videoMsg.state.url, 'https://example.com/demo.mp4');
+  assert.equal(videoMsg.state.title, 'Backtest Demo');
+
+  // 5. MCP robot.stage_control pause -> stage.control broadcast with paused: true
+  stageClient.textMessages.length = 0;
+  const pauseRes = await rpc({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'robot.stage_control', arguments: { action: 'pause' } },
+  });
+  const pauseData = JSON.parse(pauseRes.result.content[0].text);
+  assert.equal(pauseData.ok, true);
+  const pauseMsg = await stageClient.waitForJson((m) => m.type === 'stage.control' && m.action === 'pause');
+  assert.equal(pauseMsg.state.paused, true);
+
+  // 6. MCP robot.stage_control clear -> resets to idle
+  stageClient.textMessages.length = 0;
+  const clearRes = await rpc({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'tools/call',
+    params: { name: 'robot.stage_control', arguments: { action: 'clear' } },
+  });
+  const clearData = JSON.parse(clearRes.result.content[0].text);
+  assert.equal(clearData.ok, true);
+  const clearMsg = await stageClient.waitForJson((m) => m.type === 'stage.state' && m.state?.kind === 'idle');
+  assert.equal(clearMsg.state.kind, 'idle');
+
+  // 7. Werewolf bind/unbind syncs spoiler-free werewolf view to stage
+  stageClient.textMessages.length = 0;
+  await rpc({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'tools/call',
+    params: { name: 'robot.bind_werewolf', arguments: { gameId: 'game_stage_ww', autoStep: false, seedExisting: true } },
+  });
+  const wwMsg = await stageClient.waitForJson((m) => m.type === 'stage.werewolf');
+  assert.equal(wwMsg.werewolf.gameId, 'game_stage_ww');
+  assert.equal(wwMsg.state.kind, 'werewolf');
+  assert.equal(wwMsg.werewolf.seats[0].role, undefined, 'roles must not leak before game finishes');
+
+  stageClient.textMessages.length = 0;
+  await rpc({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'robot.unbind_werewolf', arguments: {} } });
+  const unbindMsg = await stageClient.waitForJson((m) => m.type === 'stage.state' && m.state?.kind === 'idle');
+  assert.equal(unbindMsg.state.werewolf, null);
 });

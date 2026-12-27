@@ -1,0 +1,333 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const STAGE_KINDS = Object.freeze(['idle', 'subtitle', 'video', 'image', 'markdown', 'werewolf']);
+export const STAGE_CONTROLS = Object.freeze(['pause', 'resume', 'mute', 'unmute', 'clear']);
+
+const SAFE_MEDIA_FILENAME_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const STAGE_MEDIA_PREFIX = '/stage/media/';
+
+const MEDIA_MIME_TYPES = Object.freeze({
+  '.mp4': 'video/mp4', '.webm': 'video/webm', '.png': 'image/png',
+  '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
+});
+
+const VOICE_CONTROL_RULES = [
+  { action: 'pause', re: /(?:暂停视频|暂停播放|\bpause\s+video\b)/i },
+  { action: 'resume', re: /(?:继续播放|恢复播放|\bresume\s+video\b)/i },
+  { action: 'unmute', re: /(?:取消静音|打开声音|\bunmute\s+stage\b)/i },
+  { action: 'mute', re: /(?:副屏静音|静音视频|\bmute\s+stage\b)/i },
+  { action: 'clear', re: /(?:关闭视频|清屏|返回待机|\bclear\s+stage\b)/i },
+];
+
+function isSafeFilename(name) {
+  return typeof name === 'string' && SAFE_MEDIA_FILENAME_RE.test(name) && name !== '.' && name !== '..' && !name.includes('..');
+}
+
+export function isSafeStageMediaUrl(raw) {
+  if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('\\') || trimmed.startsWith('//')) return false;
+  if (trimmed.startsWith(STAGE_MEDIA_PREFIX)) return isSafeFilename(trimmed.slice(STAGE_MEDIA_PREFIX.length));
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function parseStageVoiceControl(transcript) {
+  const clean = String(transcript || '').trim();
+  if (!clean) return { matched: false };
+  for (const rule of VOICE_CONTROL_RULES) {
+    if (rule.re.test(clean)) return { matched: true, action: rule.action };
+  }
+  return { matched: false };
+}
+
+/**
+ * Project a spoiler-free public Werewolf view for the secondary screen.
+ * ANTI-SPOILER INVARIANT: Never exposes wolf_private, role_private, god_log,
+ * or seat roles while game.phase !== 'finished'.
+ */
+export function projectWerewolfStageView(
+  game,
+  { speakingSeatNumber = 0, speakingAuthor = '', subtitle = '', emotion = 'neutral' } = {},
+) {
+  if (!game || typeof game !== 'object') return null;
+  const isFinished = game.phase === 'finished';
+  const mySeatId = String(game.mySeatId || '');
+
+  const seats = (Array.isArray(game.seats) ? game.seats : []).map((seat) => {
+    const seatId = String(seat?.seatId || '');
+    const seatNumber = Number(seat?.seatNumber || 0) || 0;
+    const alive = seat?.alive !== undefined
+      ? Boolean(seat.alive)
+      : seat?.isAlive !== undefined ? Boolean(seat.isAlive) : seat?.eliminatedRound == null;
+    const projected = {
+      seatId,
+      seatNumber,
+      label: String(seat?.label || seat?.name || (seatNumber ? `${seatNumber}号` : '')),
+      alive,
+      eliminatedRound: seat?.eliminatedRound ?? null,
+      isMe: Boolean(seat?.isMe || (mySeatId && seatId === mySeatId)),
+    };
+    if (isFinished && seat?.role != null) projected.role = String(seat.role);
+    return projected;
+  });
+
+  const rawAllowed = game.allowedActions;
+  const allowedActions = rawAllowed && typeof rawAllowed === 'object'
+    ? {
+        action: String(rawAllowed.action || ''),
+        validTargets: (Array.isArray(rawAllowed.validTargets) ? rawAllowed.validTargets : []).map((t) => {
+          const seatNumber = Number(t?.seatNumber || 0) || 0;
+          return {
+            seatId: String(t?.seatId || ''),
+            seatNumber,
+            label: String(t?.label || t?.name || (seatNumber ? `${seatNumber}号` : '')),
+          };
+        }),
+        canSave: Boolean(rawAllowed.canSave),
+        canPoison: Boolean(rawAllowed.canPoison),
+        canSkip: Boolean(rawAllowed.canSkip),
+      }
+    : null;
+
+  const publicEntries = (Array.isArray(game?.channels?.public) ? game.channels.public : [])
+    .slice(-6)
+    .map((e) => ({
+      id: String(e?.id || ''),
+      kind: String(e?.kind || ''),
+      seatId: String(e?.seatId || ''),
+      text: String(e?.text || ''),
+    }));
+
+  return {
+    gameId: String(game.gameId || ''),
+    phase: String(game.phase || ''),
+    round: Number(game.round || 0) || 0,
+    revision: Number(game.revision || 0) || 0,
+    paused: Boolean(game.paused),
+    isHumanTurn: Boolean(game.isHumanTurn),
+    mySeatId,
+    seats,
+    allowedActions,
+    speakingSeatNumber: Number(speakingSeatNumber || 0) || 0,
+    speakingAuthor: String(speakingAuthor || ''),
+    subtitle: String(subtitle || ''),
+    emotion: String(emotion || 'neutral'),
+    publicEntries,
+  };
+}
+
+function sendError(res, statusCode, message) {
+  const body = JSON.stringify({ ok: false, error: message });
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(body);
+}
+
+function parseByteRange(rangeHeader, fileSize) {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader || '').trim());
+  if (!match || (!match[1] && !match[2])) return { invalid: true };
+  let start;
+  let end;
+  if (!match[1]) {
+    const suffix = Number(match[2]);
+    if (!Number.isFinite(suffix) || suffix <= 0) return { invalid: true };
+    start = Math.max(0, fileSize - suffix);
+    end = fileSize - 1;
+  } else {
+    start = Number(match[1]);
+    end = match[2] ? Number(match[2]) : fileSize - 1;
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= fileSize) {
+    return { invalid: true };
+  }
+  return { invalid: false, start, end: Math.min(end, fileSize - 1) };
+}
+
+export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
+  const clients = new Set();
+  const resolvedMediaDir = mediaDir ? path.resolve(String(mediaDir)) : '';
+
+  const state = {
+    kind: 'idle',
+    title: '',
+    text: '',
+    url: '',
+    autoplay: true,
+    muted: true,
+    paused: false,
+    subtitle: { author: '', text: '', emotion: 'neutral', seatNumber: 0 },
+    werewolf: null,
+    session: null,
+    updatedAt: now(),
+  };
+
+  function getState() {
+    return {
+      ...state,
+      subtitle: { ...state.subtitle },
+      werewolf: state.werewolf ? { ...state.werewolf } : null,
+      session: state.session && typeof state.session === 'object' ? { ...state.session } : state.session,
+      connectedClients: clients.size,
+    };
+  }
+
+  function broadcast(payload) {
+    for (const conn of Array.from(clients)) {
+      if (!conn || conn.readyState !== 'open' || typeof conn.sendJson !== 'function') {
+        clients.delete(conn);
+        continue;
+      }
+      try {
+        conn.sendJson(payload);
+      } catch {
+        clients.delete(conn);
+      }
+    }
+  }
+
+  function attachClient(conn) {
+    if (!conn) return;
+    clients.add(conn);
+    const detach = () => clients.delete(conn);
+    conn.on?.('close', detach);
+    conn.on?.('error', detach);
+    if (conn.readyState === 'open' && typeof conn.sendJson === 'function') {
+      try { conn.sendJson({ type: 'stage.state', state: getState() }); } catch { clients.delete(conn); }
+    }
+  }
+
+  function show({ kind, url = '', title = '', text = '', autoplay = true, muted = false } = {}) {
+    if (!STAGE_KINDS.includes(kind)) return { ok: false, error: `Unsupported stage kind: ${String(kind)}` };
+    if ((kind === 'video' || kind === 'image') && !isSafeStageMediaUrl(url)) {
+      return { ok: false, error: 'Unsafe or invalid stage media URL' };
+    }
+    Object.assign(state, {
+      kind, url: String(url || '').trim(), title: String(title || ''), text: String(text || ''),
+      autoplay: Boolean(autoplay), muted: Boolean(muted), paused: false, updatedAt: now(),
+    });
+    const snapshot = getState();
+    broadcast({ type: 'stage.state', state: snapshot });
+    return { ok: true, state: snapshot };
+  }
+
+  function control({ action } = {}) {
+    if (!STAGE_CONTROLS.includes(action)) return { ok: false, error: `Unsupported stage control: ${String(action)}` };
+    if (action === 'clear') {
+      Object.assign(state, { kind: 'idle', url: '', title: '', text: '', paused: false, updatedAt: now() });
+      const snapshot = getState();
+      broadcast({ type: 'stage.state', state: snapshot });
+      return { ok: true, action, state: snapshot };
+    }
+    if (action === 'pause') state.paused = true;
+    else if (action === 'resume') state.paused = false;
+    else if (action === 'mute') state.muted = true;
+    else if (action === 'unmute') state.muted = false;
+    state.updatedAt = now();
+    const snapshot = getState();
+    broadcast({ type: 'stage.control', action, state: snapshot });
+    return { ok: true, action, state: snapshot };
+  }
+
+  function updateSubtitle({ author = '', text = '', emotion = 'neutral', seatNumber = 0, session = null } = {}) {
+    const nextSubtitle = {
+      author: String(author || ''), text: String(text || ''),
+      emotion: String(emotion || 'neutral'), seatNumber: Number(seatNumber || 0) || 0,
+    };
+    state.subtitle = nextSubtitle;
+    if (session !== null && session !== undefined) state.session = session;
+    if (state.kind === 'idle' && nextSubtitle.text) state.kind = 'subtitle';
+    state.updatedAt = now();
+    const snapshot = getState();
+    broadcast({ type: 'stage.subtitle', subtitle: { ...nextSubtitle }, state: snapshot });
+    return { ok: true, state: snapshot };
+  }
+
+  function updateWerewolf(game, speakerInfo = {}) {
+    if (!game) {
+      state.werewolf = null;
+      if (state.kind === 'werewolf') state.kind = 'idle';
+      state.updatedAt = now();
+      const snapshot = getState();
+      broadcast({ type: 'stage.state', state: snapshot });
+      return { ok: true, state: snapshot };
+    }
+    const projected = projectWerewolfStageView(game, speakerInfo);
+    state.werewolf = projected;
+    state.kind = 'werewolf';
+    if (speakerInfo?.subtitle) {
+      state.subtitle = {
+        author: String(speakerInfo.speakingAuthor || ''), text: String(speakerInfo.subtitle),
+        emotion: String(speakerInfo.emotion || 'neutral'), seatNumber: Number(speakerInfo.speakingSeatNumber || 0) || 0,
+      };
+    }
+    state.updatedAt = now();
+    const snapshot = getState();
+    broadcast({ type: 'stage.werewolf', werewolf: { ...projected }, state: snapshot });
+    return { ok: true, state: snapshot };
+  }
+
+  function serveMediaFile(filename, req, res) {
+    if (!resolvedMediaDir) return sendError(res, 404, 'Stage media directory is not configured');
+    if (!isSafeFilename(filename)) return sendError(res, 400, 'Invalid media filename');
+    const contentType = MEDIA_MIME_TYPES[path.extname(filename).toLowerCase()];
+    if (!contentType) return sendError(res, 403, 'Unsupported media file type');
+
+    let realBaseDir;
+    try { realBaseDir = fs.realpathSync(resolvedMediaDir); } catch { return sendError(res, 404, 'Stage media directory not found'); }
+    const candidate = path.resolve(realBaseDir, filename);
+    const prefix = realBaseDir.endsWith(path.sep) ? realBaseDir : `${realBaseDir}${path.sep}`;
+    if (!candidate.startsWith(prefix)) return sendError(res, 403, 'Forbidden media path');
+
+    let realFile;
+    let stat;
+    try {
+      realFile = fs.realpathSync(candidate);
+      if (!realFile.startsWith(prefix)) return sendError(res, 403, 'Forbidden media symlink target');
+      stat = fs.statSync(realFile);
+      if (!stat.isFile()) return sendError(res, 404, 'Media file not found');
+    } catch { return sendError(res, 404, 'Media file not found'); }
+
+    const baseHeaders = {
+      'Content-Type': contentType, 'Accept-Ranges': 'bytes',
+      'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store',
+    };
+    const isHead = String(req?.method || 'GET').toUpperCase() === 'HEAD';
+    const rangeHeader = req?.headers?.range;
+
+    if (rangeHeader) {
+      const parsed = parseByteRange(rangeHeader, stat.size);
+      if (parsed.invalid) {
+        res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${stat.size}` });
+        return res.end();
+      }
+      res.writeHead(206, {
+        ...baseHeaders,
+        'Content-Range': `bytes ${parsed.start}-${parsed.end}/${stat.size}`,
+        'Content-Length': parsed.end - parsed.start + 1,
+      });
+      return isHead ? res.end() : fs.createReadStream(realFile, { start: parsed.start, end: parsed.end }).pipe(res);
+    }
+
+    res.writeHead(200, { ...baseHeaders, 'Content-Length': stat.size });
+    return isHead ? res.end() : fs.createReadStream(realFile).pipe(res);
+  }
+
+  function close() {
+    for (const conn of Array.from(clients)) {
+      try { conn?.close?.(1001, 'Stage shutting down'); } catch { /* ignore */ }
+    }
+    clients.clear();
+  }
+
+  return { attachClient, getState, show, control, updateSubtitle, updateWerewolf, serveMediaFile, close };
+}

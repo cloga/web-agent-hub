@@ -56,6 +56,7 @@ Switch the robot's target Hub session at any time without restarting the service
 | `STACKCHAN_DEFAULT_SESSION_ID` | `""` | Optional initial Hub session ID |
 | `STACKCHAN_SESSION_ALIASES` | `{}` | JSON map of alias -> sessionId |
 | `STACKCHAN_SESSION_STATE_FILE` | `~/.web-agent-hub/stackchan-session.json` | Persisted active session & aliases |
+| `STACKCHAN_MEDIA_DIR` | `""` | Optional local directory served via authenticated `/stage/media/<filename>` |
 | `STACKCHAN_SPEECH_PROVIDER` | `azure` | `azure` or `mock` |
 | `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION` | `""` | Azure Speech subscription key & region |
 | `AZURE_SPEECH_VOICE` / `AZURE_SPEECH_LANGUAGE` | `zh-CN-XiaoxiaoNeural` / `zh-CN` | TTS voice & STT language |
@@ -85,17 +86,35 @@ Bind StackChan to an active Web Agent Hub Werewolf game so the robot acts as a p
 
 **MCP Tools**: `robot.bind_werewolf`, `robot.unbind_werewolf`.
 
+## Companion Stage (Secondary Display)
+
+Open `http://<host>:18790/stage` on a tablet, phone, or monitor to pair StackChan with a live companion display synced over `WS /stage/ws` (authenticated via `Bearer` or `?token=` matching `STACKCHAN_CONTROL_TOKEN` or `STACKCHAN_DEVICE_TOKEN`, or loopback-only when unset).
+
+- **4 Views**:
+  1. **Werewolf Roundtable**: Live seat status, active speaker highlight, phase/round indicator, and optional tap-to-act buttons during human turns.
+  2. **Video / Image / Text**: Push remote or local media (`STACKCHAN_MEDIA_DIR` served via authenticated `GET /stage/media/<filename>`) and captions to the screen.
+  3. **Live Subtitle**: Automatically mirrors StackChan speech and Werewolf public narration.
+  4. **Idle**: Clean standby screen showing connection and active session status.
+- **HTTP Control API**:
+  - `GET /control/stage` — Current companion stage state.
+  - `POST /control/stage/show` — Display content (`{"kind":"video|image|markdown|subtitle|idle","url":"...","title":"...","text":"...","autoplay":true,"muted":false}`).
+  - `POST /control/stage/control` — Control playback/state (`{"action":"pause|resume|mute|unmute|clear"}`).
+- **MCP Tools**: `robot.stage_show`, `robot.stage_control`.
+- **Voice Commands** (intercepted locally, never forwarded to Hub): `暂停视频`, `继续播放`, `关闭视频`.
+
 ## MCP Tools (`npm run mcp` / `node src/index.mjs --mcp`)
 
 | Tool | Description |
 | --- | --- |
-| `robot.get_status` | Connected devices, active session, aliases, vision buffer stats, speech status, werewolf state |
+| `robot.get_status` | Connected devices, active session, aliases, vision buffer stats, speech status, werewolf & stage state |
 | `robot.bind_session` | Bind/switch target Hub session (`sessionId`, optional `alias`) |
 | `robot.speak` | Proactively speak text on connected device(s) (`text`, `emotion`, `style`, `deviceId`) |
 | `robot.capture_photo` | Sample/trigger camera frames and optionally upload/send turn (`seconds`, `maxFrames`, `sessionId`, `uploadToHub`, `prompt`) |
 | `robot.emote_move` | Update avatar emotion and pan/tilt servos (`emotion`, `pan`, `tilt`, `deviceId`) |
 | `robot.bind_werewolf` | Bind to a Hub Werewolf game (`gameId`, optional `autoStep`, `seedExisting`, `preferHubTts`) |
 | `robot.unbind_werewolf` | Unbind from the active Werewolf game and stop polling |
+| `robot.stage_show` | Show video, image, markdown, subtitle, or idle view on the companion stage (`kind`, optional `url`, `title`, `text`, `autoplay`, `muted`) |
+| `robot.stage_control` | Control companion stage playback/state (`action`: `pause`, `resume`, `mute`, `unmute`, `clear`) |
 
 ## Ubuntu `systemd --user` Deployment (e.g. `dell-7400`)
 
