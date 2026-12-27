@@ -2515,13 +2515,14 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await deepseekCard.locator('input[data-cv-allow-worker]').check();
         await hostsPicker.waitFor({ state: 'visible' });
         await deepseekCard.locator('input[data-cv-host-id="dell-7400"]').check();
+        await deepseekCard.locator('input[data-cv-host-id="home-copilot"]').check();
         await deepseekCard.getByRole('button', { name: '保存', exact: true }).click();
         await deepseekCard.getByText('已加密保存并即时生效', { exact: true }).waitFor();
 
         assert.deepEqual(savedPutBody, {
           fields: { apiKey: 'sk-deepseek-test-1234' },
           allowWorkerFetch: true,
-          allowedHosts: ['dell-7400'],
+          allowedHosts: ['dell-7400', 'home-copilot'],
         });
 
         const layoutOk = await panel.evaluate((el) => {

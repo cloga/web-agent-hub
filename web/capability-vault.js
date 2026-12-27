@@ -174,7 +174,7 @@
 
     const hostsPicker = el('div', `cv-hosts-picker${allowCheckbox.checked ? '' : ' hidden'}`);
     hostsPicker.dataset.cvAllowedHosts = 'true';
-    hostsPicker.append(el('span', 'cv-label', '允许拉取的宿主机（多选，留空表示不限制）'));
+    hostsPicker.append(el('span', 'cv-label', '允许拉取的宿主机（多选，至少勾选一台）'));
     const hostCheckboxes = [];
     if (hostOptions.length === 0) {
       hostsPicker.append(el('p', 'cv-hosts-empty', '暂无已注册宿主机'));
