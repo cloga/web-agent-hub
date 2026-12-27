@@ -18,7 +18,21 @@
 
   const feedbackByKey = new Map();
   let lastKeys = [];
+  let lastHosts = [];
   let inFlight = null;
+
+  function normalizeHosts(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set(), out = [];
+    for (const h of raw) {
+      const hostId = String(h?.hostId || h?.id || '').trim();
+      if (!hostId || seen.has(hostId)) continue;
+      seen.add(hostId);
+      const label = String(h?.displayName || h?.alias || '').trim();
+      out.push({ hostId, label: label && label !== hostId ? `${label} (${hostId})` : hostId, online: Boolean(h?.online) });
+    }
+    return out;
+  }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -65,10 +79,6 @@
     if (secret && item.maskedFields && typeof item.maskedFields[name] === 'string') return item.maskedFields[name];
     if (item.fields && typeof item.fields[name] === 'string') return item.fields[name];
     return '';
-  }
-
-  function parseAllowedHosts(raw) {
-    return String(raw || '').split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
   }
 
   async function mutateKey(keyId, method, payload, feedbackEl, buttons, okText) {
@@ -154,16 +164,41 @@
     allowLabel.append(allowCheckbox, el('span', '', '允许宿主机 Worker 按需拉取'));
     form.append(allowLabel);
 
-    const hostsField = el('label', 'cv-field');
-    hostsField.append(el('span', 'cv-label', '允许的宿主机 ID（逗号分隔，如 dell-7400,home-copilot）'));
-    const hostsInput = el('input', 'cv-input');
-    hostsInput.type = 'text';
-    hostsInput.autocomplete = 'off';
-    hostsInput.dataset.cvAllowedHosts = 'true';
-    hostsInput.placeholder = 'dell-7400,home-copilot';
-    hostsInput.value = Array.isArray(item.allowedHosts) ? item.allowedHosts.join(', ') : '';
-    hostsField.append(hostsInput);
-    form.append(hostsField);
+    const savedSet = new Set(Array.isArray(item.allowedHosts) ? item.allowedHosts.map((s) => String(s || '').trim()).filter(Boolean) : []);
+    const hostOptions = lastHosts.slice();
+    for (const savedId of savedSet) {
+      if (!hostOptions.some((h) => h.hostId === savedId)) {
+        hostOptions.push({ hostId: savedId, label: savedId, online: false });
+      }
+    }
+
+    const hostsPicker = el('div', `cv-hosts-picker${allowCheckbox.checked ? '' : ' hidden'}`);
+    hostsPicker.dataset.cvAllowedHosts = 'true';
+    hostsPicker.append(el('span', 'cv-label', '允许拉取的宿主机（多选，至少勾选一台）'));
+    const hostCheckboxes = [];
+    if (hostOptions.length === 0) {
+      hostsPicker.append(el('p', 'cv-hosts-empty', '暂无已注册宿主机'));
+    } else {
+      const grid = el('div', 'cv-hosts-grid');
+      for (const host of hostOptions) {
+        const opt = el('label', `cv-host-option${host.online ? ' is-online' : ''}`);
+        const cb = el('input', 'cv-checkbox');
+        cb.type = 'checkbox';
+        cb.value = host.hostId;
+        cb.dataset.cvHostId = host.hostId;
+        cb.checked = savedSet.has(host.hostId);
+        hostCheckboxes.push(cb);
+        const dot = el('span', 'cv-host-dot');
+        dot.setAttribute('aria-hidden', 'true');
+        opt.append(cb, dot, el('span', 'cv-host-name', host.label));
+        grid.append(opt);
+      }
+      hostsPicker.append(grid);
+    }
+    allowCheckbox.addEventListener('change', () => {
+      hostsPicker.classList.toggle('hidden', !allowCheckbox.checked);
+    });
+    form.append(hostsPicker);
 
     const actions = el('div', 'cv-actions');
     const saveBtn = el('button', 'cv-btn cv-btn-primary', '保存');
@@ -191,10 +226,11 @@
         const val = input.value.trim();
         if (spec.secret ? Boolean(val) : Boolean(val || initial)) fields[spec.name] = val;
       }
+      const allowedHosts = hostCheckboxes.filter((cb) => cb.checked).map((cb) => cb.value);
       mutateKey(
         keyId,
         'PUT',
-        { fields, allowWorkerFetch: allowCheckbox.checked, allowedHosts: parseAllowedHosts(hostsInput.value) },
+        { fields, allowWorkerFetch: allowCheckbox.checked, allowedHosts },
         feedbackEl,
         buttons,
         '已加密保存并即时生效',
@@ -229,13 +265,24 @@
     if (inFlight) return inFlight;
     inFlight = (async () => {
       try {
-        const res = await fetch('/api/capabilities/keys', { credentials: 'same-origin' });
+        const [res, hostsRes] = await Promise.all([
+          fetch('/api/capabilities/keys', { credentials: 'same-origin' }),
+          fetch('/api/hosts', { credentials: 'same-origin' }).catch(() => null),
+        ]);
         if (res.status === 401 || res.status === 403 || !res.ok) {
           if (res.status === 401 || res.status === 403) setVisible(false);
           return null;
         }
         const data = await res.json().catch(() => null);
         if (!data || !Array.isArray(data.keys)) { setVisible(false); return null; }
+        if (hostsRes && hostsRes.ok) {
+          const hostsData = await hostsRes.json().catch(() => null);
+          const remoteHosts = normalizeHosts(Array.isArray(hostsData) ? hostsData : hostsData?.hosts);
+          if (remoteHosts.length > 0) lastHosts = remoteHosts;
+        }
+        if (lastHosts.length === 0 && Array.isArray(window.uxFixture?.state?.hosts)) {
+          lastHosts = normalizeHosts(window.uxFixture.state.hosts);
+        }
         setVisible(true);
         render(data.keys);
         return data.keys;

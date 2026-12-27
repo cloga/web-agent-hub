@@ -2481,6 +2481,16 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
             ],
           }),
         }));
+        await page.route('**/api/hosts', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            hosts: [
+              { hostId: 'dell-7400', displayName: 'Dell 7400', online: true },
+              { hostId: 'home-copilot', displayName: 'Home Copilot', online: false },
+            ],
+          }),
+        }));
         await page.route('**/api/capabilities/keys/deepseek', (route) => {
           savedPutBody = route.request().postDataJSON();
           return route.fulfill({
@@ -2500,15 +2510,19 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
 
         const deepseekCard = panel.locator('.cv-card[data-key-id="deepseek"]');
         await deepseekCard.locator('input[data-field-name="apiKey"]').fill('sk-deepseek-test-1234');
+        const hostsPicker = deepseekCard.locator('[data-cv-allowed-hosts]');
+        await hostsPicker.waitFor({ state: 'hidden' });
         await deepseekCard.locator('input[data-cv-allow-worker]').check();
-        await deepseekCard.locator('input[data-cv-allowed-hosts]').fill('dell-7400');
+        await hostsPicker.waitFor({ state: 'visible' });
+        await deepseekCard.locator('input[data-cv-host-id="dell-7400"]').check();
+        await deepseekCard.locator('input[data-cv-host-id="home-copilot"]').check();
         await deepseekCard.getByRole('button', { name: '保存', exact: true }).click();
         await deepseekCard.getByText('已加密保存并即时生效', { exact: true }).waitFor();
 
         assert.deepEqual(savedPutBody, {
           fields: { apiKey: 'sk-deepseek-test-1234' },
           allowWorkerFetch: true,
-          allowedHosts: ['dell-7400'],
+          allowedHosts: ['dell-7400', 'home-copilot'],
         });
 
         const layoutOk = await panel.evaluate((el) => {
