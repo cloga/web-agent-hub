@@ -3,13 +3,13 @@ import { createWebSocketServer } from './wsServer.mjs';
 import { STACKCHAN_MSG, encodeStackChanFrame, decodeStackChanFrame, parseXiaozhiJson, buildHelloReply, buildTtsState, buildSttMessage, buildEmotionMessage } from './protocol.mjs';
 import { createVisionRingBuffer } from './visionBuffer.mjs';
 import { createSessionRouter } from './sessionRouter.mjs';
-import { extractSpokenSentences } from './spokenFilter.mjs';
 import { createSpeechProvider, parseSpeechVoiceCommand } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
 import { createWerewolfClient } from './werewolfClient.mjs';
 import { createWerewolfController } from './werewolfBridge.mjs';
 import { createStageHub, parseStageVoiceControl } from './stageHub.mjs';
-import { prepareUplinkWav, sendDownlinkAudio } from './audioCodec.mjs';
+import { prepareUplinkWav } from './audioCodec.mjs';
+import { speakToDevice as deliverSpeechToDevice } from './deviceSpeaker.mjs';
 import { createAutoListenVad } from './vad.mjs';
 import {
   LOOPBACK_ADDRS,
@@ -73,6 +73,8 @@ export function createStackChanGateway(options = {}) {
     lastTtsPackets: 0,
     lastTtsAt: null,
     lastVadReason: '',
+    lastVadRms: null,
+    peakVadRms: null,
     lastError: '',
   };
 
@@ -85,6 +87,47 @@ export function createStackChanGateway(options = {}) {
       device.vad.stop();
       device.vad = null;
     }
+  }
+
+  function startAutoVad(device) {
+    stopDeviceVad(device);
+    device.vad = createAutoListenVad({
+      device,
+      audioCodec,
+      ...(vad && typeof vad === 'object' ? vad : {}),
+      keepListeningOnNoSpeech: true,
+      logger,
+      onWindowMetrics: ({ rms }) => {
+        if (typeof rms === 'number' && Number.isFinite(rms)) {
+          const rounded = Math.round(rms * 10) / 10;
+          lastDiagnostics.lastVadRms = rounded;
+          if (lastDiagnostics.peakVadRms === null || rounded > lastDiagnostics.peakVadRms) {
+            lastDiagnostics.peakVadRms = rounded;
+          }
+        }
+      },
+      onNoSpeech: () => {
+        device.lastVadReason = 'no_speech';
+        lastDiagnostics.lastVadReason = 'no_speech';
+      },
+      onSpeechEnd: (reason) => {
+        if (!device.listening) return;
+        void handleListenStop(device, { type: 'listen', state: 'stop', vadReason: reason });
+      },
+    });
+    device.vad.start();
+  }
+
+  function resumeAutoListening(device) {
+    if (device.mode !== 'auto' || device.conn.readyState !== 'open' || device.listening) return;
+    device.audioChunks = [];
+    device.audioBytes = 0;
+    device.listening = true;
+    device.conn.sendJson(buildEmotionMessage('listening'));
+    if (captureCameraOnListen && supportsStackChanFrames(device)) {
+      device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
+    }
+    startAutoVad(device);
   }
 
   function selectTargetDevices(deviceId = '') {
@@ -164,73 +207,16 @@ export function createStackChanGateway(options = {}) {
     return resolved;
   }
 
-  async function speakToDevice(device, text, { emotion = 'neutral', style = '', voice = '', audio = null, pan = null, signal = null } = {}) {
-    const cleanText = String(text || '').trim();
-    const preAudio = Buffer.isBuffer(audio) ? audio : (audio instanceof Uint8Array ? Buffer.from(audio) : null);
-    const hasPreAudio = Boolean(preAudio && preAudio.length > 0);
-    const { sentences } = hasPreAudio ? { sentences: [] } : extractSpokenSentences(cleanText);
-    const items = hasPreAudio ? [cleanText] : (sentences.length > 0 ? sentences : [cleanText].filter(Boolean));
-    if (items.length === 0 && !hasPreAudio) return { spokenSentences: 0, sentPackets: 0 };
-
-    if (pan !== undefined && pan !== null && Number.isFinite(Number(pan)) && supportsStackChanFrames(device)) {
-      device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_MOTION, { pan: Number(pan) }));
-    }
-    if (emotion) device.conn.sendJson(buildEmotionMessage(emotion));
-    device.conn.sendJson(buildTtsState('start'));
-
-    let spokenSentences = 0;
-    let sentPackets = 0;
-    const downlinkOpts = {
-      encodeFrame: encodeStackChanFrame,
-      opusMsgType: STACKCHAN_MSG.OPUS,
-      codec: audioCodec,
-      signal,
+  function speakToDevice(device, text, opts = {}) {
+    return deliverSpeechToDevice(device, text, {
+      ...opts,
+      speechProvider,
+      audioCodec,
+      downlinkPacing,
+      downlinkPrebufferFrames,
+      lastDiagnostics,
       logger,
-      pacing: downlinkPacing,
-      prebufferFrames: downlinkPrebufferFrames,
-    };
-    try {
-      if (hasPreAudio) {
-        if (!signal?.aborted && device.conn.readyState === 'open') {
-          device.conn.sendJson(buildTtsState('sentence_start', cleanText));
-          sentPackets += await sendDownlinkAudio(device, preAudio, downlinkOpts);
-          device.conn.sendJson(buildTtsState('sentence_end', cleanText));
-          spokenSentences = 1;
-        }
-      } else {
-        const synthOpts = voice ? { style, voice } : { style };
-        for (const sentence of items) {
-          if (signal?.aborted || device.conn.readyState !== 'open') break;
-          device.conn.sendJson(buildTtsState('sentence_start', sentence));
-          if (speechProvider?.configured && typeof speechProvider.synthesize === 'function') {
-            try {
-              const synth = await speechProvider.synthesize(sentence, synthOpts);
-              if (signal?.aborted || device.conn.readyState !== 'open') break;
-              if (synth?.audio?.length > 0) {
-                sentPackets += await sendDownlinkAudio(device, synth.audio, downlinkOpts);
-              }
-            } catch (err) {
-              lastDiagnostics.lastError = String(err?.message || err).slice(0, 200);
-              logger.warn?.(`[stackchan-gateway] TTS synthesis failed: ${err?.message || err}`);
-            }
-          }
-          if (signal?.aborted || device.conn.readyState !== 'open') break;
-          device.conn.sendJson(buildTtsState('sentence_end', sentence));
-          spokenSentences += 1;
-        }
-      }
-    } finally {
-      if (sentPackets > 0) {
-        device.downlinkPackets = (device.downlinkPackets || 0) + sentPackets;
-        lastDiagnostics.lastTtsPackets = sentPackets;
-        lastDiagnostics.lastTtsAt = new Date().toISOString();
-      }
-      if (device.conn.readyState === 'open') {
-        device.conn.sendJson(buildTtsState('stop'));
-        device.conn.sendJson(buildEmotionMessage('neutral'));
-      }
-    }
-    return { spokenSentences, sentPackets };
+    });
   }
 
   async function speak({ text = '', emotion = 'neutral', style = '', voice = '', audio = null, pan = null, deviceId = '', skipStageSubtitle = false } = {}) {
@@ -430,6 +416,7 @@ export function createStackChanGateway(options = {}) {
       device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OFF_CAMERA));
     }
 
+    const explicitStop = !msg?.vadReason;
     const vadReason = String(msg?.vadReason || 'manual');
     device.lastVadReason = vadReason;
     lastDiagnostics.lastVadReason = vadReason;
@@ -439,6 +426,10 @@ export function createStackChanGateway(options = {}) {
     device.audioBytes = 0;
 
     if (vadReason === 'no_speech' && !inlineText) {
+      if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') {
+        resumeAutoListening(device);
+        return;
+      }
       if (device.conn.readyState === 'open') {
         device.conn.sendJson(buildEmotionMessage('neutral'));
       }
@@ -473,6 +464,10 @@ export function createStackChanGateway(options = {}) {
 
       device.conn.sendJson(buildSttMessage(transcript));
       if (!transcript) {
+        if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') {
+          resumeAutoListening(device);
+          return;
+        }
         device.conn.sendJson(buildEmotionMessage('neutral'));
         return;
       }
@@ -622,22 +617,13 @@ export function createStackChanGateway(options = {}) {
       device.audioChunks = [];
       device.audioBytes = 0;
       device.listening = true;
+      lastDiagnostics.peakVadRms = null;
       device.conn.sendJson(buildEmotionMessage('listening'));
       if (captureCameraOnListen && supportsStackChanFrames(device)) {
         device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
       }
       if (device.mode === 'auto') {
-        device.vad = createAutoListenVad({
-          device,
-          audioCodec,
-          ...(vad && typeof vad === 'object' ? vad : {}),
-          logger,
-          onSpeechEnd: (reason) => {
-            if (!device.listening) return;
-            void handleListenStop(device, { type: 'listen', state: 'stop', vadReason: reason });
-          },
-        });
-        device.vad.start();
+        startAutoVad(device);
       }
     } else if (msg.type === 'listen' && msg.state === 'stop') {
       void handleListenStop(device, msg);
