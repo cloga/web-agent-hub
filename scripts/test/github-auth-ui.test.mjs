@@ -2588,6 +2588,9 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await azureCard.getByText('已生效（环境变量）', { exact: true }).waitFor();
         await azureCard.locator('[data-cv-azure-import]').waitFor({ state: 'visible' });
         assert.equal(await azureCard.locator('details.cv-manual-fold').evaluate((el) => el.open), false);
+        await azureCard.locator('details.cv-manual-fold > summary').click();
+        await azureCard.getByRole('button', { name: '保存', exact: true }).click();
+        await azureCard.getByText('覆盖环境变量并写入密钥库时，请填写完整密钥', { exact: true }).waitFor();
 
         const deepseekCard = panel.locator('.cv-card[data-key-id="deepseek"]');
         await deepseekCard.locator('input[data-field-name="apiKey"]').fill('sk-deepseek-test-1234');

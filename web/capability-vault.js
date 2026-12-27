@@ -198,8 +198,10 @@
       input.autocomplete = 'off';
       if (spec.secret) {
         input.type = 'password';
-        const masked = configured ? getFieldVal(item, spec.name, true) : '';
-        input.placeholder = masked ? `已保存：${masked}（留空保留原值）` : '输入密钥';
+        const masked = hasVaultOverride ? getFieldVal(item, spec.name, true) : '';
+        input.placeholder = masked
+          ? `已保存：${masked}（留空保留原值）`
+          : (source === 'env' ? '当前由环境变量生效；如需覆盖请填入完整密钥' : '输入密钥');
       } else {
         input.type = 'text';
         input.value = getFieldVal(item, spec.name, false);
@@ -271,9 +273,22 @@
     form.addEventListener('submit', (event) => {
       event.preventDefault();
       const fields = {};
+      let missingSecret = false;
       for (const { spec, input, initial } of fieldInputs) {
         const val = input.value.trim();
-        if (spec.secret ? Boolean(val) : Boolean(val || initial)) fields[spec.name] = val;
+        if (spec.secret) {
+          if (val) fields[spec.name] = val;
+          else if (!hasVaultOverride) missingSecret = true;
+        } else if (val || initial) {
+          fields[spec.name] = val;
+        }
+      }
+      if (missingSecret) {
+        feedbackEl.className = 'cv-feedback is-error';
+        feedbackEl.textContent = source === 'env'
+          ? '覆盖环境变量并写入密钥库时，请填写完整密钥'
+          : '请填写完整密钥后再保存';
+        return;
       }
       const allowedHosts = hostCheckboxes.filter((cb) => cb.checked).map((cb) => cb.value);
       mutateKey(
