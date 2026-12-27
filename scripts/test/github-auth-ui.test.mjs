@@ -2330,4 +2330,92 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       } finally { await f.close(); }
     }
   });
+
+  test('Capability Vault UI renders masked Owner keys and saves updates without overflow at 360px and 1280px', async () => {
+    for (const width of [360, 1280]) {
+      const f = await fixture(width), { page } = f;
+      try {
+        let savedPutBody = null;
+        await page.route('**/api/capabilities/keys', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            vaultReady: true,
+            keys: [
+              {
+                keyId: 'azure_speech',
+                label: 'Azure Speech (TTS / STT)',
+                builtIn: true,
+                configured: true,
+                fields: { key: 'sk-****9f2a', region: 'eastasia', defaultVoice: 'zh-CN-XiaoxiaoNeural', defaultLanguage: 'zh-CN' },
+                secretFields: ['key'],
+                allowWorkerFetch: false,
+                allowedHosts: [],
+              },
+              {
+                keyId: 'volcengine_speech',
+                label: '火山豆包语音 (TTS / ASR)',
+                builtIn: true,
+                configured: false,
+                fields: { appId: '', token: '', cluster: '', defaultVoice: '', asrResourceId: '' },
+                secretFields: ['token'],
+                allowWorkerFetch: false,
+                allowedHosts: [],
+              },
+              {
+                keyId: 'deepseek',
+                label: 'DeepSeek API',
+                builtIn: true,
+                configured: false,
+                fields: { apiKey: '', baseUrl: '' },
+                secretFields: ['apiKey'],
+                allowWorkerFetch: false,
+                allowedHosts: [],
+              },
+            ],
+          }),
+        }));
+        await page.route('**/api/capabilities/keys/deepseek', (route) => {
+          savedPutBody = route.request().postDataJSON();
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: true, key: { keyId: 'deepseek', configured: true } }),
+          });
+        });
+
+        await page.evaluate(() => document.getElementById('devices-btn').click());
+        await page.locator('#tab-btn-auth').click();
+        await page.evaluate(() => window.CapabilityVaultUi.refresh());
+
+        const panel = page.locator('#capability-vault-panel');
+        await panel.waitFor({ state: 'visible' });
+        await panel.getByText('sk-****9f2a', { exact: false }).waitFor();
+
+        const deepseekCard = panel.locator('.cv-card[data-key-id="deepseek"]');
+        await deepseekCard.locator('input[data-field-name="apiKey"]').fill('sk-deepseek-test-1234');
+        await deepseekCard.locator('input[data-cv-allow-worker]').check();
+        await deepseekCard.locator('input[data-cv-allowed-hosts]').fill('dell-7400');
+        await deepseekCard.getByRole('button', { name: '保存', exact: true }).click();
+        await deepseekCard.getByText('已加密保存并即时生效', { exact: true }).waitFor();
+
+        assert.deepEqual(savedPutBody, {
+          fields: { apiKey: 'sk-deepseek-test-1234' },
+          allowWorkerFetch: true,
+          allowedHosts: ['dell-7400'],
+        });
+
+        const layoutOk = await panel.evaluate((el) => {
+          const modalCard = document.querySelector('#admin-modal .modal-card');
+          return document.documentElement.scrollWidth <= window.innerWidth
+            && el.scrollWidth <= el.clientWidth + 1
+            && (!modalCard || modalCard.scrollWidth <= modalCard.clientWidth + 1);
+        });
+        assert.equal(layoutOk, true, `Capability Vault UI must fit without overflow at ${width}px`);
+        assert.deepEqual(f.errors, []);
+        assert.deepEqual(f.browserErrors.console, []);
+      } finally { await f.close(); }
+    }
+  });
 });

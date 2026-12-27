@@ -43,6 +43,8 @@ class MemoryStore {
   async saveBrandingSettings(expectedEtag, value) { return this.#saveJsonSlot('branding', expectedEtag, value); }
   async getDeviceRegistry() { return structuredClone(this.#jsonSlots.get('devices')) || { etag: undefined, value: { devices: {} } }; }
   async saveDeviceRegistry(expectedEtag, value) { return this.#saveJsonSlot('devices', expectedEtag, value); }
+  async getCapabilityVault() { return structuredClone(this.#jsonSlots.get('capabilityVault')) || { etag: undefined, value: { keys: {} } }; }
+  async saveCapabilityVault(expectedEtag, value) { return this.#saveJsonSlot('capabilityVault', expectedEtag, value); }
 
   async getWatchBatchSet(sessionId) {
     return structuredClone(this.watchBatchSets?.get(sessionId) || { batches: [], etag: undefined });
