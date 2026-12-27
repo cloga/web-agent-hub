@@ -3,8 +3,11 @@
 
   const POLL_INTERVAL_MS = 30000;
   const MAX_SESSIONS = 30;
+  const BUILTIN_DEVICE_TYPES = ['stackchan', 'camera'];
   let devices = [], sessions = [], speechCapabilities = null;
   let isOpen = false, isBusy = false, sectionCollapsed = false, focusSetupOnOpen = false;
+  let activeFilterKind = '', activeFilterDeviceId = '';
+  const collapsedTypes = new Set();
   let feedbackText = '', feedbackKind = '', feedbackTimer = null;
   let sidebarRenderFn = null;
 
@@ -14,7 +17,8 @@
     popover: document.getElementById('device-control-popover'),
   });
 
-  const isCameraDevice = (device) => String(device?.kind || '').trim().toLowerCase() === 'camera';
+  const normalizeKind = (device) => String(device?.kind || 'stackchan').trim().toLowerCase() || 'stackchan';
+  const isCameraDevice = (device) => normalizeKind(device) === 'camera';
 
   function createSvgEl(tag, attrs = {}) {
     const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -33,6 +37,21 @@
     return svg;
   }
 
+  function createCameraIcon() {
+    const svg = createSvgEl('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.9, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
+    svg.append(
+      createSvgEl('path', { d: 'M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z' }),
+      createSvgEl('circle', { cx: 12, cy: 14, r: 3.5 }),
+    );
+    return svg;
+  }
+
+  function createChevronIcon() {
+    const svg = createSvgEl('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
+    svg.append(createSvgEl('polyline', { points: '9 18 15 12 9 6' }));
+    return svg;
+  }
+
   function closeMobileSidebarIfOpen() {
     const sidebar = document.getElementById('sidebar');
     if (!sidebar?.classList.contains('open')) return;
@@ -42,8 +61,26 @@
   }
 
   const isEnglish = () => document.documentElement.lang === 'en';
-  const tNav = (key, zhFallback, enFallback) => (window.SidebarI18n?.has?.(key)
-    ? window.SidebarI18n.t(key) : (isEnglish() ? enFallback : zhFallback));
+  const tNav = (key, zhFallback, enFallback, ...args) => (window.SidebarI18n?.has?.(key)
+    ? window.SidebarI18n.t(key, ...args)
+    : (isEnglish() ? enFallback : zhFallback).replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)] ?? '')));
+
+  function getDeviceTypeLabel(kind) {
+    if (kind === 'stackchan') return tNav('deviceTypeStackchan', 'StackChan', 'StackChan');
+    if (kind === 'camera') return tNav('deviceTypeCamera', '摄像头', 'Camera');
+    return kind.slice(0, 1).toUpperCase() + kind.slice(1);
+  }
+
+  function groupDevicesByType(list) {
+    const map = new Map();
+    for (const kind of BUILTIN_DEVICE_TYPES) map.set(kind, []);
+    for (const device of list) {
+      const kind = normalizeKind(device);
+      if (!map.has(kind)) map.set(kind, []);
+      map.get(kind).push(device);
+    }
+    return [...map.entries()].map(([kind, items]) => ({ kind, items }));
+  }
 
   function renderSection({ createSidebarSection, createSidebarAddButton, renderSessions } = {}) {
     if (typeof createSidebarSection !== 'function') return null;
@@ -65,34 +102,82 @@
     }
     if (!sectionCollapsed) {
       const list = createEl('div', 'sidebar-device-list');
-      if (devices.length === 0) {
-        list.appendChild(createEl('div', 'tree-empty', tNav('noDevices', '暂无在线外设', 'No online devices')));
-      } else {
-        const en = isEnglish();
-        for (const device of devices) {
-          const isCamera = isCameraDevice(device);
-          const online = Boolean(device?.online);
-          const hwCount = getHardwareCount(device);
-          const row = createEl('button', `sidebar-device-row${online ? ' is-online' : ''}`);
-          row.type = 'button';
-          row.dataset.deviceId = String(device.deviceId || '');
-          const dot = createEl('span', 'sidebar-device-dot');
-          dot.setAttribute('aria-hidden', 'true');
-          const name = createEl('span', 'sidebar-device-name', device.displayName || device.name || device.deviceId);
-          const metaLabel = !online
-            ? (en ? 'Offline' : '离线')
-            : (isCamera
-              ? (hwCount > 0 ? (en ? 'Camera' : '已连摄像头') : (en ? 'HD Camera' : '高清摄像头'))
-              : (hwCount > 0 ? (en ? `${hwCount} linked` : `已连 ${hwCount} 台`) : (en ? 'No hardware' : '未连硬件')));
-          const meta = createEl('span', 'sidebar-device-meta', metaLabel);
-          row.append(dot, name, meta);
-          row.addEventListener('click', (e) => {
-            e.stopPropagation();
-            closeMobileSidebarIfOpen();
-            open({ deviceId: device.deviceId });
-          });
-          list.appendChild(row);
+      const en = isEnglish();
+      for (const { kind, items } of groupDevicesByType(devices)) {
+        const onlineCount = items.filter((d) => Boolean(d?.online)).length;
+        const expanded = items.length > 0 && !collapsedTypes.has(kind);
+        const typeLabel = getDeviceTypeLabel(kind);
+
+        const group = createEl('div', `sidebar-device-type-group${expanded ? ' is-expanded' : ''}`);
+        group.dataset.deviceType = kind;
+
+        const row = createEl('div', 'sidebar-device-type-row');
+        const chevBtn = createEl('button', 'sidebar-device-type-chev');
+        chevBtn.type = 'button';
+        chevBtn.disabled = items.length === 0;
+        chevBtn.setAttribute('aria-expanded', String(expanded));
+        const chevTitle = tNav(expanded ? 'collapse' : 'expand', expanded ? '收起{0}' : '展开{0}', expanded ? 'Collapse {0}' : 'Expand {0}', typeLabel);
+        chevBtn.title = chevTitle;
+        chevBtn.setAttribute('aria-label', chevTitle);
+        chevBtn.appendChild(createChevronIcon());
+        chevBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (items.length === 0) return;
+          if (collapsedTypes.has(kind)) collapsedTypes.delete(kind);
+          else collapsedTypes.add(kind);
+          updateSidebarTrigger();
+        });
+
+        const typeBtn = createEl('button', 'sidebar-device-type-btn');
+        typeBtn.type = 'button';
+        typeBtn.dataset.deviceTypeTrigger = kind;
+        const iconEl = kind === 'camera' ? createCameraIcon() : createDeviceIcon();
+        iconEl.classList.add('sidebar-device-type-icon');
+        const countText = items.length === 0
+          ? tNav('deviceCountZero', '0 台', '0')
+          : (onlineCount > 0
+            ? tNav('deviceCountOnline', '{0} 在线', '{0} online', onlineCount)
+            : tNav('deviceCountTotal', '{0} 台', '{0} total', items.length));
+        const countPill = createEl('span', `sidebar-device-type-count${onlineCount > 0 ? ' is-online' : ''}`, countText);
+        typeBtn.append(iconEl, createEl('span', 'sidebar-device-type-name', typeLabel), countPill);
+        typeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          closeMobileSidebarIfOpen();
+          open({ kind, focusSetup: items.length === 0 });
+        });
+
+        row.append(chevBtn, typeBtn);
+        group.appendChild(row);
+
+        if (expanded) {
+          const instances = createEl('div', 'sidebar-device-instances');
+          for (const device of items) {
+            const isCamera = isCameraDevice(device);
+            const online = Boolean(device?.online);
+            const hwCount = getHardwareCount(device);
+            const itemRow = createEl('button', `sidebar-device-row${online ? ' is-online' : ''}`);
+            itemRow.type = 'button';
+            itemRow.dataset.deviceId = String(device.deviceId || '');
+            const dot = createEl('span', 'sidebar-device-dot');
+            dot.setAttribute('aria-hidden', 'true');
+            const name = createEl('span', 'sidebar-device-name', device.displayName || device.name || device.deviceId);
+            const metaLabel = !online
+              ? (en ? 'Offline' : '离线')
+              : (isCamera
+                ? (hwCount > 0 ? (en ? 'Camera' : '已连摄像头') : (en ? 'HD Camera' : '高清摄像头'))
+                : (hwCount > 0 ? (en ? `${hwCount} linked` : `已连 ${hwCount} 台`) : (en ? 'No hardware' : '未连硬件')));
+            const meta = createEl('span', 'sidebar-device-meta', metaLabel);
+            itemRow.append(dot, name, meta);
+            itemRow.addEventListener('click', (e) => {
+              e.stopPropagation();
+              closeMobileSidebarIfOpen();
+              open({ deviceId: device.deviceId });
+            });
+            instances.appendChild(itemRow);
+          }
+          group.appendChild(instances);
         }
+        list.appendChild(group);
       }
       section.appendChild(list);
     }
@@ -445,11 +530,28 @@
     modal.classList.toggle('hidden', !isOpen);
     if (!isOpen) return;
 
+    const visibleDevices = activeFilterDeviceId
+      ? devices.filter((d) => d.deviceId === activeFilterDeviceId)
+      : (activeFilterKind ? devices.filter((d) => normalizeKind(d) === activeFilterKind) : devices);
+    const titleSuffix = activeFilterDeviceId
+      ? (visibleDevices[0]?.displayName || visibleDevices[0]?.name || activeFilterDeviceId)
+      : (activeFilterKind ? getDeviceTypeLabel(activeFilterKind) : '');
+
     const frag = document.createDocumentFragment();
     const header = createEl('div', 'device-popover-header');
-    header.appendChild(createEl('span', 'device-popover-title', '外设控制'));
+    header.appendChild(createEl('span', 'device-popover-title', titleSuffix ? `外设控制 · ${titleSuffix}` : '外设控制'));
 
     const headActions = createEl('div', 'device-popover-head-actions');
+    if (activeFilterDeviceId || activeFilterKind) {
+      const allBtn = createEl('button', 'device-popover-icon-btn', '全部');
+      allBtn.type = 'button';
+      allBtn.addEventListener('click', () => {
+        activeFilterDeviceId = '';
+        activeFilterKind = '';
+        renderPopover();
+      });
+      headActions.appendChild(allBtn);
+    }
     const refreshBtn = createEl('button', 'device-popover-icon-btn', '刷新');
     refreshBtn.type = 'button';
     refreshBtn.addEventListener('click', () => { refresh(); });
@@ -466,12 +568,14 @@
     frag.appendChild(fb);
 
     const list = createEl('div', 'device-list');
-    if (devices.length === 0) {
+    if (visibleDevices.length === 0) {
       const emptyCard = createEl('div', 'device-empty device-onboarding-card',
-        '暂无在线外设 — 支持接入 StackChan 机器人、USB/山狗/笔记本摄像头与联动副屏');
+        activeFilterKind
+          ? `暂无在线 ${getDeviceTypeLabel(activeFilterKind)} — 可在下方复制 Agent 自助接入 Prompt 添加多台设备`
+          : '暂无在线外设 — 支持接入多台 StackChan 机器人、USB/山狗/笔记本摄像头与联动副屏');
       list.appendChild(emptyCard);
     } else {
-      for (const device of devices) list.appendChild(renderDeviceCard(device));
+      for (const device of visibleDevices) list.appendChild(renderDeviceCard(device));
     }
     list.appendChild(buildOnboardingSection());
     frag.appendChild(list);
@@ -515,6 +619,8 @@
   function open(opts = {}) {
     isOpen = true;
     focusSetupOnOpen = Boolean(opts?.focusSetup);
+    activeFilterKind = typeof opts?.kind === 'string' ? opts.kind.trim().toLowerCase() : '';
+    activeFilterDeviceId = typeof opts?.deviceId === 'string' ? opts.deviceId.trim() : '';
     renderPopover();
     refresh();
   }
@@ -523,6 +629,8 @@
     if (!isOpen) return;
     isOpen = false;
     focusSetupOnOpen = false;
+    activeFilterKind = '';
+    activeFilterDeviceId = '';
     renderPopover();
   }
 

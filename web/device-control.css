@@ -14,7 +14,90 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 2px 0 4px 12px;
+  padding: 2px 0 4px 4px;
+  min-width: 0;
+}
+.sidebar-device-type-group {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.sidebar-device-type-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+.sidebar-device-type-chev {
+  width: 22px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.sidebar-device-type-chev:disabled { opacity: 0.35; cursor: default; }
+.sidebar-device-type-chev:hover:not(:disabled) { background: var(--surface-muted); color: var(--text); }
+.sidebar-device-type-chev svg { transition: transform 0.14s ease; }
+.sidebar-device-type-group.is-expanded > .sidebar-device-type-row .sidebar-device-type-chev svg {
+  transform: rotate(90deg);
+}
+.sidebar-device-type-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 30px;
+  padding: 4px 8px 4px 4px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  box-sizing: border-box;
+  text-align: left;
+}
+.sidebar-device-type-btn:hover { background: var(--surface-muted); }
+.sidebar-device-type-btn:focus-visible,
+.sidebar-device-type-chev:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.sidebar-device-type-icon { flex-shrink: 0; color: var(--text-muted); }
+.sidebar-device-type-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-device-type-count {
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.sidebar-device-type-count.is-online {
+  color: var(--online);
+  border-color: var(--online);
+}
+.sidebar-device-instances {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 0 4px 20px;
   min-width: 0;
 }
 .sidebar-device-row {
