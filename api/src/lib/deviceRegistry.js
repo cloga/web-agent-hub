@@ -1,0 +1,280 @@
+'use strict';
+
+const crypto = require('node:crypto');
+
+const DEVICE_ONLINE_WINDOW_MS = 45_000;
+const MAX_DEVICES = 32;
+const MAX_PENDING_COMMANDS_PER_DEVICE = 20;
+const COMMAND_TTL_MS = 5 * 60 * 1000;
+const CAS_MAX_RETRIES = 4;
+const ALLOWED_DEVICE_COMMANDS = Object.freeze([
+  'bind_session', 'bind_werewolf', 'unbind_werewolf', 'speak',
+  'capture_photo', 'stage_show', 'stage_control', 'trigger_update',
+]);
+
+const DEVICE_ID_RE = /^[a-zA-Z0-9_.:-]{1,80}$/;
+const SAFE_ID_RE = /^[a-zA-Z0-9_.:-]{1,120}$/;
+const BLOCKED_PAYLOAD_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey']);
+
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function cleanText(raw, maxLen = 120) {
+  return typeof raw === 'string' ? raw.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, maxLen) : '';
+}
+
+function sanitizeIdWithRe(raw, re) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  return trimmed && trimmed !== '.' && trimmed !== '..' && re.test(trimmed) ? trimmed : '';
+}
+
+const sanitizeDeviceId = (raw) => sanitizeIdWithRe(raw, DEVICE_ID_RE);
+const sanitizeSafeId = (raw) => sanitizeIdWithRe(raw, SAFE_ID_RE);
+
+function sanitizeLanUrl(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    const pathname = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.protocol}//${parsed.host}${pathname}`;
+  } catch { return ''; }
+}
+
+function sanitizeIso(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
+}
+
+function sanitizeConnectedHardware(raw) {
+  if (!Array.isArray(raw)) return [];
+  const items = [];
+  for (const entry of raw) {
+    if (items.length >= 8) break;
+    if (!isPlainObject(entry)) continue;
+    const id = cleanText(entry.id ?? entry.deviceId, 80);
+    if (id) items.push({ id, mode: cleanText(entry.mode, 40), listening: Boolean(entry.listening), lastSeenAt: sanitizeIso(entry.lastSeenAt) });
+  }
+  return items;
+}
+
+function sanitizeActiveSession(raw) {
+  if (!isPlainObject(raw)) return null;
+  const sessionId = sanitizeSafeId(raw.sessionId);
+  const alias = cleanText(raw.alias, 80);
+  return sessionId || alias ? { sessionId, alias } : null;
+}
+
+function sanitizeWerewolf(raw) {
+  if (!isPlainObject(raw)) return null;
+  const round = Number(raw.round);
+  return {
+    active: Boolean(raw.active),
+    gameId: sanitizeSafeId(raw.gameId),
+    phase: cleanText(raw.phase, 40),
+    round: Number.isFinite(round) ? Math.max(0, Math.floor(round)) : 0,
+    isHumanTurn: Boolean(raw.isHumanTurn),
+  };
+}
+
+function sanitizeStage(raw) {
+  if (!isPlainObject(raw)) return null;
+  const clients = Number(raw.connectedClients);
+  return { kind: cleanText(raw.kind, 40), connectedClients: Number.isFinite(clients) ? Math.max(0, Math.floor(clients)) : 0 };
+}
+
+function sanitizeUpdateStatus(raw) {
+  if (typeof raw === 'string') return cleanText(raw, 80) || null;
+  if (!isPlainObject(raw)) return null;
+  const out = {};
+  if (raw.state !== undefined) out.state = cleanText(String(raw.state), 40);
+  if (raw.available !== undefined) out.available = Boolean(raw.available);
+  if (raw.targetVersion !== undefined) out.targetVersion = cleanText(String(raw.targetVersion), 40);
+  if (raw.targetSha !== undefined) out.targetSha = cleanText(String(raw.targetSha), 64);
+  if (raw.error !== undefined) out.error = cleanText(String(raw.error), 160);
+  if (raw.updatedAt !== undefined) out.updatedAt = sanitizeIso(String(raw.updatedAt));
+  return Object.keys(out).length ? out : null;
+}
+
+const normalizeRegistry = (raw) => ({ devices: isPlainObject(raw?.devices) ? { ...raw.devices } : {} });
+
+function isCommandFresh(cmd, now) {
+  if (!isPlainObject(cmd)) return false;
+  const createdMs = Date.parse(cmd.createdAt || '');
+  return Number.isFinite(createdMs) && now - createdMs <= COMMAND_TTL_MS;
+}
+
+function projectDevice(record, now) {
+  const lastSeenMs = Date.parse(record?.lastSeenAt || '');
+  const offlineAgeMs = Number.isFinite(lastSeenMs) ? Math.max(0, now - lastSeenMs) : null;
+  const online = Boolean(Number.isFinite(lastSeenMs) && offlineAgeMs <= DEVICE_ONLINE_WINDOW_MS);
+  return {
+    deviceId: record.deviceId,
+    hostId: record.hostId || record.deviceId,
+    displayName: record.displayName || record.deviceId,
+    kind: record.kind || 'stackchan',
+    version: record.version || '',
+    bundleSha: record.bundleSha || '',
+    connectedHardware: Array.isArray(record.connectedHardware) ? record.connectedHardware : [],
+    activeSession: record.activeSession || null,
+    werewolf: record.werewolf || null,
+    stage: record.stage || null,
+    lanUrl: sanitizeLanUrl(record.lanUrl),
+    updateStatus: record.updateStatus ?? null,
+    lastSeenAt: record.lastSeenAt || '',
+    online,
+    offlineAgeMs,
+  };
+}
+
+function evictOldestOfflineIfNeeded(devices, now) {
+  const ids = Object.keys(devices);
+  if (ids.length < MAX_DEVICES) return true;
+  let oldestId = '';
+  let oldestMs = Infinity;
+  for (const id of ids) {
+    const ms = Date.parse(devices[id]?.lastSeenAt || '');
+    const offline = !Number.isFinite(ms) || now - ms > DEVICE_ONLINE_WINDOW_MS;
+    if (offline && (Number.isFinite(ms) ? ms : -Infinity) < oldestMs) {
+      oldestMs = Number.isFinite(ms) ? ms : -Infinity;
+      oldestId = id;
+    }
+  }
+  if (!oldestId) return false;
+  delete devices[oldestId];
+  return true;
+}
+
+function sanitizeCommandPayload(action, rawPayload) {
+  if (rawPayload === undefined || rawPayload === null) rawPayload = {};
+  if (!isPlainObject(rawPayload)) return { ok: false, error: 'Command payload must be an object.' };
+  const out = {};
+  for (const [key, val] of Object.entries(rawPayload)) {
+    if (Object.keys(out).length >= 16) break;
+    if (BLOCKED_PAYLOAD_KEYS.has(key.toLowerCase())) continue;
+    if (key === 'sessionId' || key === 'gameId') {
+      const id = sanitizeSafeId(val);
+      if (!id) return { ok: false, error: `Invalid ${key}.` };
+      out[key] = id;
+    } else if (key === 'text') {
+      const text = typeof val === 'string' ? val.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim() : '';
+      if (!text || text.length > 600) return { ok: false, error: 'text must be 1-600 characters.' };
+      out.text = text;
+    } else if (key === 'url') {
+      const url = sanitizeLanUrl(val);
+      if (!url) return { ok: false, error: 'Invalid url.' };
+      out.url = url;
+    } else if (typeof val === 'string') out[key] = cleanText(val, 120);
+    else if (typeof val === 'boolean' || (typeof val === 'number' && Number.isFinite(val))) out[key] = val;
+  }
+  if (action === 'bind_session' && !out.sessionId) return { ok: false, error: 'bind_session requires sessionId.' };
+  if (action === 'bind_werewolf' && !out.gameId) return { ok: false, error: 'bind_werewolf requires gameId.' };
+  if (action === 'speak' && !out.text) return { ok: false, error: 'speak requires text.' };
+  return { ok: true, payload: out };
+}
+
+async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) {
+  const safeHostId = sanitizeDeviceId(hostId);
+  const candidateId = body?.deviceId !== undefined && body?.deviceId !== null && String(body.deviceId).trim() !== ''
+    ? body.deviceId : hostId;
+  const deviceId = sanitizeDeviceId(candidateId);
+  if (!deviceId) return { ok: false, status: 400, error: 'Invalid deviceId.' };
+
+  for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
+    const current = await store.getDeviceRegistry();
+    const registry = normalizeRegistry(current?.value);
+    const existing = registry.devices[deviceId] || null;
+    if (existing && existing.hostId && safeHostId && existing.hostId !== safeHostId) {
+      return { ok: false, status: 403, error: 'Device is owned by another host.' };
+    }
+    if (!existing && !evictOldestOfflineIfNeeded(registry.devices, now)) {
+      return { ok: false, status: 409, error: 'Device registry capacity reached.' };
+    }
+    const commands = (Array.isArray(existing?.pendingCommands) ? existing.pendingCommands : []).filter((c) => isCommandFresh(c, now));
+    const record = {
+      deviceId,
+      hostId: safeHostId || deviceId,
+      displayName: cleanText(body?.displayName, 80) || existing?.displayName || deviceId,
+      kind: cleanText(body?.kind, 40) || existing?.kind || 'stackchan',
+      version: cleanText(body?.version, 40),
+      bundleSha: cleanText(body?.bundleSha, 64),
+      connectedHardware: sanitizeConnectedHardware(body?.connectedHardware),
+      activeSession: sanitizeActiveSession(body?.activeSession),
+      werewolf: sanitizeWerewolf(body?.werewolf),
+      stage: sanitizeStage(body?.stage),
+      lanUrl: sanitizeLanUrl(body?.lanUrl),
+      updateStatus: sanitizeUpdateStatus(body?.updateStatus),
+      lastSeenAt: new Date(now).toISOString(),
+      pendingCommands: [],
+    };
+    registry.devices[deviceId] = record;
+    if (await store.saveDeviceRegistry(current?.etag, registry)) return { ok: true, device: projectDevice(record, now), commands };
+  }
+  return { ok: false, status: 409, error: 'Device registry updated concurrently. Please retry.' };
+}
+
+async function getDevice(store, deviceId, { now = Date.now() } = {}) {
+  const safeDeviceId = sanitizeDeviceId(deviceId);
+  if (!safeDeviceId) return null;
+  const registry = normalizeRegistry((await store.getDeviceRegistry())?.value);
+  const existing = registry.devices[safeDeviceId];
+  return existing ? projectDevice(existing, now) : null;
+}
+
+async function listDevices(store, { now = Date.now() } = {}) {
+  const registry = normalizeRegistry((await store.getDeviceRegistry())?.value);
+  return Object.values(registry.devices)
+    .map((record) => projectDevice(record, now))
+    .sort((a, b) => (Number(b.online) - Number(a.online))
+      || String(a.displayName || '').localeCompare(String(b.displayName || ''))
+      || String(a.deviceId || '').localeCompare(String(b.deviceId || '')));
+}
+
+async function enqueueDeviceCommand(store, { deviceId, action, payload = {}, requestedBy = '', now = Date.now() }) {
+  const safeDeviceId = sanitizeDeviceId(deviceId);
+  if (!safeDeviceId) return { ok: false, status: 400, error: 'Invalid deviceId.' };
+  if (typeof action !== 'string' || !ALLOWED_DEVICE_COMMANDS.includes(action)) {
+    return { ok: false, status: 400, error: 'Unsupported device command action.' };
+  }
+  const checked = sanitizeCommandPayload(action, payload);
+  if (!checked.ok) return { ok: false, status: 400, error: checked.error };
+
+  for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
+    const current = await store.getDeviceRegistry();
+    const registry = normalizeRegistry(current?.value);
+    const existing = registry.devices[safeDeviceId];
+    if (!existing) return { ok: false, status: 404, error: 'Device not found.' };
+
+    const fresh = (Array.isArray(existing.pendingCommands) ? existing.pendingCommands : []).filter((c) => isCommandFresh(c, now));
+    const command = {
+      commandId: `cmd_${crypto.randomBytes(8).toString('hex')}`,
+      action,
+      payload: checked.payload,
+      requestedBy: cleanText(requestedBy, 80),
+      createdAt: new Date(now).toISOString(),
+    };
+    registry.devices[safeDeviceId] = { ...existing, pendingCommands: [...fresh, command].slice(-MAX_PENDING_COMMANDS_PER_DEVICE) };
+    if (await store.saveDeviceRegistry(current?.etag, registry)) {
+      const lastSeenMs = Date.parse(existing.lastSeenAt || '');
+      const deviceOnline = Boolean(Number.isFinite(lastSeenMs) && now - lastSeenMs <= DEVICE_ONLINE_WINDOW_MS);
+      return { ok: true, command, deviceOnline };
+    }
+  }
+  return { ok: false, status: 409, error: 'Device registry updated concurrently. Please retry.' };
+}
+
+module.exports = {
+  DEVICE_ONLINE_WINDOW_MS, MAX_DEVICES, MAX_PENDING_COMMANDS_PER_DEVICE, ALLOWED_DEVICE_COMMANDS,
+  sanitizeDeviceId, sanitizeLanUrl, recordDeviceHeartbeat, getDevice, listDevices, enqueueDeviceCommand,
+};

@@ -33,17 +33,16 @@ const { sanitizeAdapterType, messageRichFields, sessionCloudFields, agentNodeClo
 
 class MemoryStore {
   #messageToolTelemetry = new WeakMap();
-  #brandingSettings = null;
-
-  async getBrandingSettings() {
-    return structuredClone(this.#brandingSettings);
-  }
-
-  async saveBrandingSettings(expectedEtag, value) {
-    if (this.#brandingSettings?.etag !== expectedEtag) return false;
-    this.#brandingSettings = { etag: (expectedEtag || 0) + 1, value: structuredClone(value) };
+  #jsonSlots = new Map();
+  #saveJsonSlot(key, expectedEtag, value) {
+    if (this.#jsonSlots.get(key)?.etag !== expectedEtag) return false;
+    this.#jsonSlots.set(key, { etag: (expectedEtag || 0) + 1, value: structuredClone(value) });
     return true;
   }
+  async getBrandingSettings() { return structuredClone(this.#jsonSlots.get('branding') || null); }
+  async saveBrandingSettings(expectedEtag, value) { return this.#saveJsonSlot('branding', expectedEtag, value); }
+  async getDeviceRegistry() { return structuredClone(this.#jsonSlots.get('devices')) || { etag: undefined, value: { devices: {} } }; }
+  async saveDeviceRegistry(expectedEtag, value) { return this.#saveJsonSlot('devices', expectedEtag, value); }
 
   async getWatchBatchSet(sessionId) {
     return structuredClone(this.watchBatchSets?.get(sessionId) || { batches: [], etag: undefined });

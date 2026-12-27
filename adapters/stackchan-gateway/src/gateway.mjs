@@ -15,6 +15,14 @@ import { STAGE_CSP, renderStageHtml, renderStageCss, renderStageJs } from './sta
 const MAX_HTTP_BODY_BYTES = 1024 * 1024;
 const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
+function isPrivateOrLoopbackAddress(remoteAddress) {
+  let addr = String(remoteAddress || '').trim().toLowerCase();
+  if (addr.startsWith('::ffff:')) addr = addr.slice(7);
+  if (addr === '::1' || addr.startsWith('127.') || addr.startsWith('10.') || addr.startsWith('192.168.')) return true;
+  const m = addr.match(/^172\.(\d{1,3})\./);
+  return Boolean(m && Number(m[1]) >= 16 && Number(m[1]) <= 31);
+}
+
 function safeTokenEqual(provided, expected) {
   if (typeof provided !== 'string' || typeof expected !== 'string' || !expected) return false;
   const a = Buffer.from(provided, 'utf8');
@@ -99,6 +107,10 @@ export function createStackChanGateway(options = {}) {
     captureCameraOnListen = true,
     maxKeyframesPerTurn = 4,
     maxAudioBytesPerUtterance = 4 * 1024 * 1024,
+    lanUrl = '',
+    version = '0.1.0',
+    updateStatus = null,
+    getUpdateStatus = null,
     logger = console,
   } = options;
 
@@ -122,6 +134,7 @@ export function createStackChanGateway(options = {}) {
       speechConfigured: Boolean(speechProvider?.configured),
       werewolf: werewolf.getState(),
       stage: stage.getState(),
+      updateStatus: typeof getUpdateStatus === 'function' ? getUpdateStatus() : updateStatus,
     };
   }
 
@@ -544,6 +557,22 @@ export function createStackChanGateway(options = {}) {
     const { pathname } = reqUrl;
     const method = String(req.method || 'GET').toUpperCase();
     if (method === 'GET' && pathname === '/health') return sendJson(res, 200, getStatus());
+
+    if ((method === 'GET' || method === 'POST') && (pathname === '/xiaozhi/ota' || pathname === '/xiaozhi/ota/')) {
+      if (!isPrivateOrLoopbackAddress(req.socket?.remoteAddress)) {
+        return sendJson(res, 403, { ok: false, error: 'OTA endpoint is restricted to loopback or private LAN clients' });
+      }
+      const https = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
+      const reqHost = String(req.headers.host || '').trim();
+      const parsedLan = !reqHost && lanUrl ? new URL(lanUrl) : null;
+      const wsProto = https || parsedLan?.protocol === 'https:' ? 'wss' : 'ws';
+      const wsUrl = `${wsProto}://${reqHost || parsedLan?.host || `${host}:${port}`}/ws`;
+      return sendJson(res, 200, {
+        websocket: { url: wsUrl, token: cleanDeviceToken },
+        server_time: { timestamp: Date.now(), timezone_offset: -new Date().getTimezoneOffset() },
+        firmware: { version: String(version || '0.1.0'), url: '' },
+      });
+    }
 
     if (method === 'GET' && pathname === '/stage') return sendStatic(res, 'text/html; charset=utf-8', renderStageHtml());
     if (method === 'GET' && pathname === '/stage/styles.css') return sendStatic(res, 'text/css; charset=utf-8', renderStageCss());

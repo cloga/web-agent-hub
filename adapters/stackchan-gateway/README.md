@@ -65,6 +65,9 @@ Switch the robot's target Hub session at any time without restarting the service
 | `STACKCHAN_DEVICE_TOKEN` | `""` | Shared secret for WS `/ws` (`Bearer` or `?token=`) |
 | `STACKCHAN_CONTROL_TOKEN` | `""` | Secret for `/control/*`; if unset, loopback-only (non-loopback returns `403`) |
 | `STACKCHAN_CONTROL_URL` | `http://127.0.0.1:18790` | Control base URL used by `--mcp` mode |
+| `STACKCHAN_DEVICE_ID` | `stackchan-<hostname>` | Device identifier reported to Hub Device Control Plane |
+| `STACKCHAN_DISPLAY_NAME` | `STACKCHAN_DEVICE_ID` | Human-friendly device display name in Hub |
+| `STACKCHAN_LAN_URL` | `http://<bindHost>:<port>` | Advertised LAN base URL for Companion Stage & OTA |
 | `STACKCHAN_DEFAULT_SESSION_ID` | `""` | Optional initial Hub session ID |
 | `STACKCHAN_SESSION_ALIASES` | `{}` | JSON map of alias -> sessionId |
 | `STACKCHAN_SESSION_STATE_FILE` | `~/.web-agent-hub/stackchan-session.json` | Persisted active session & aliases |
@@ -129,16 +132,39 @@ Open `http://<host>:18790/stage` on a tablet, phone, or monitor to pair StackCha
 | `robot.stage_show` | Show video, image, markdown, subtitle, or idle view on the companion stage (`kind`, optional `url`, `title`, `text`, `autoplay`, `muted`) |
 | `robot.stage_control` | Control companion stage playback/state (`action`: `pause`, `resume`, `mute`, `unmute`, `clear`) |
 
-## Ubuntu `systemd --user` Deployment (e.g. `dell-7400`)
+## Xiaozhi OTA Handshake (`GET`/`POST /xiaozhi/ota/`)
+
+Point `xiaozhi-esp32` / `m5stack/StackChan` firmware OTA config URL at `http://<lan-ip>:18790/xiaozhi/ota/`:
+
+- Returns `{ websocket: { url: "ws://<host>/ws", token }, server_time: { timestamp, timezone_offset }, firmware: { version, url: "" } }`.
+- Uses `wss://` automatically when `X-Forwarded-Proto: https` is present.
+- Restricted to loopback and RFC1918 private LAN clients (`127.*`, `::1`, `10.*`, `192.168.*`, `172.16-31.*`); non-LAN callers receive `403` so `STACKCHAN_DEVICE_TOKEN` is never leaked if a port is accidentally exposed publicly.
+
+## Hub Device Control Plane Sync & Online Auto-Update
+
+When both `HUB_URL` and `HUB_HOST_TOKEN` are configured, `src/hubDeviceSync.mjs` sends periodic heartbeats to `POST <HUB_URL>/api/devices/heartbeat` (authenticated with `X-Hub-Host-Token`) and executes queued remote commands (`bind_session`, `bind_werewolf`, `unbind_werewolf`, `speak`, `capture_photo`, `stage_show`, `stage_control`, `trigger_update`).
+
+Run under the built-in digest-driven auto-update supervisor (`npm run start:supervised` / `node src/supervisor.mjs`):
+
+- Polls `<HUB_URL>/releases/stackchan-gateway/manifest.json` (or `STACKCHAN_MANIFEST_URL`) and also responds immediately to remote `trigger_update` IPC commands.
+- Verifies exact `bundle.bin` SHA-256 before unpacking into `~/.web-agent-hub/stackchan-gateway-runtime/releases/<sha12>`.
+- Automatically rolls back to the previous release and skips the bad digest if the new child exits non-zero within the crash window (`10s`).
+- Build deterministic release artifacts with `npm run build:release -- --out <dir>`.
+
+## Ubuntu `systemd --user` Deployment (Foolproof One-Command Installer)
 
 ```bash
 bash adapters/stackchan-gateway/scripts/install-ubuntu-systemd.sh
 ```
 
-Edit `~/.web-agent-hub/stackchan-gateway.env` (`chmod 600`), then restart:
+The installer automatically:
+- Detects `HUB_URL` and `HUB_HOST_TOKEN` from existing `~/.web-agent-hub/` env files or `copilot-worker` systemd user units (or pass `--hub-url`, `--host-token`, `--lan-ip`).
+- Generates strong random `STACKCHAN_DEVICE_TOKEN` and `STACKCHAN_CONTROL_TOKEN` when missing (preserving existing tokens and `chmod 600` on `~/.web-agent-hub/stackchan-gateway.env`, never printing plaintext secrets).
+- Configures `systemd --user` to run `src/supervisor.mjs` for online auto-updates and prints ready LAN `/stage` and `/xiaozhi/ota/` URLs.
+
+For 24/7 operation after logout:
 
 ```bash
-systemctl --user restart stackchan-gateway.service
 sudo loginctl enable-linger "$USER"
 ```
 

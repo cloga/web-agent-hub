@@ -6,6 +6,8 @@
   "description": "Zero-dependency WebSocket, HTTP control, and stdio MCP gateway bridging StackChan robots to Web Agent Hub",
   "scripts": {
     "start": "node src/index.mjs",
+    "start:supervised": "node src/supervisor.mjs",
+    "build:release": "node scripts/build-release.mjs",
     "mcp": "node src/index.mjs --mcp",
     "test": "node --test test/*.test.mjs"
   }

@@ -1,0 +1,180 @@
+import os from 'node:os';
+
+function defaultDeviceId() {
+  const host = os.hostname().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'host';
+  return `stackchan-${host}`;
+}
+
+export function createHubDeviceSync({
+  hubUrl = '',
+  hostToken = '',
+  deviceId = '',
+  displayName = '',
+  version = '0.1.0',
+  bundleSha = '',
+  lanUrl = '',
+  gateway,
+  onTriggerUpdate = null,
+  intervalMs = 5000,
+  timeoutMs = 10_000,
+  fetchImpl = globalThis.fetch,
+  logger = console,
+} = {}) {
+  const baseUrl = String(hubUrl || '').trim().replace(/\/+$/, '');
+  const cleanHostToken = String(hostToken || '').trim();
+  const configured = Boolean(baseUrl && cleanHostToken);
+  const resolvedDeviceId = String(deviceId || '').trim() || defaultDeviceId();
+  const resolvedDisplayName = String(displayName || '').trim() || resolvedDeviceId;
+
+  let timer = null;
+  let inFlight = false;
+  let stopped = false;
+
+  async function executeCommand(cmd) {
+    const type = String(cmd?.type || cmd?.action || '').trim();
+    const payload = cmd?.payload && typeof cmd.payload === 'object' && !Array.isArray(cmd.payload)
+      ? cmd.payload
+      : {};
+
+    try {
+      switch (type) {
+        case 'bind_session':
+          return gateway.bindSession(payload.sessionId, {
+            alias: payload.alias || '',
+            reason: 'hub_remote',
+          });
+        case 'bind_werewolf':
+          return await gateway.bindWerewolf(payload.gameId, payload);
+        case 'unbind_werewolf':
+          return gateway.unbindWerewolf();
+        case 'speak':
+          return await gateway.speak(payload);
+        case 'capture_photo':
+          return await gateway.capturePhoto(payload);
+        case 'stage_show':
+          return gateway.stageShow(payload);
+        case 'stage_control':
+          return gateway.stageControl(payload);
+        case 'trigger_update': {
+          if (typeof process.send === 'function') {
+            try {
+              process.send({ type: 'trigger_update', commandId: cmd?.id || null });
+            } catch (err) {
+              logger.warn?.(`[stackchan-device-sync] IPC trigger_update send failed: ${err?.message || err}`);
+            }
+          }
+          if (typeof onTriggerUpdate === 'function') {
+            await onTriggerUpdate(payload, cmd);
+          }
+          return { ok: true, triggered: true };
+        }
+        default:
+          logger.warn?.(`[stackchan-device-sync] ignoring unknown remote command: ${type || '(empty)'}`);
+          return { ok: false, error: `Unknown command: ${type}` };
+      }
+    } catch (err) {
+      logger.warn?.(`[stackchan-device-sync] command ${type || '(unknown)'} failed: ${err?.message || err}`);
+      return { ok: false, error: err?.message || String(err) };
+    }
+  }
+
+  async function beat() {
+    if (!configured) return { ok: false, skipped: true, reason: 'not_configured' };
+    if (!gateway || typeof gateway.getStatus !== 'function') {
+      return { ok: false, skipped: true, reason: 'no_gateway' };
+    }
+    if (inFlight) return { ok: false, skipped: true, reason: 'in_flight' };
+    inFlight = true;
+
+    const controller = new AbortController();
+    const abortTimer = setTimeout(
+      () => controller.abort(new Error(`Heartbeat timed out after ${timeoutMs}ms`)),
+      Math.max(1000, Number(timeoutMs) || 10_000),
+    );
+    abortTimer.unref?.();
+
+    try {
+      const status = gateway.getStatus();
+      const body = {
+        deviceId: resolvedDeviceId,
+        displayName: resolvedDisplayName,
+        kind: 'stackchan',
+        version: String(version || '0.1.0'),
+        bundleSha: String(bundleSha || ''),
+        connectedHardware: Array.isArray(status?.connectedDevices) ? status.connectedDevices : [],
+        activeSession: status?.activeSession || null,
+        werewolf: status?.werewolf || null,
+        stage: status?.stage || null,
+        lanUrl: String(lanUrl || ''),
+        updateStatus: status?.updateStatus ?? null,
+      };
+
+      const res = await fetchImpl(`${baseUrl}/api/devices/heartbeat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-Hub-Host-Token': cleanHostToken,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        logger.warn?.(`[stackchan-device-sync] heartbeat rejected with HTTP ${res.status}`);
+        return { ok: false, status: res.status };
+      }
+
+      let data = {};
+      try {
+        data = await res.json();
+      } catch {
+        data = {};
+      }
+
+      const commands = Array.isArray(data?.commands) ? data.commands : [];
+      const results = [];
+      for (const cmd of commands) {
+        if (stopped) break;
+        const result = await executeCommand(cmd);
+        results.push({ id: cmd?.id || null, type: cmd?.type || cmd?.action || '', result });
+      }
+      return { ok: true, executedCount: results.length, results };
+    } catch (err) {
+      logger.warn?.(`[stackchan-device-sync] heartbeat error: ${err?.message || err}`);
+      return { ok: false, error: err?.message || String(err) };
+    } finally {
+      clearTimeout(abortTimer);
+      inFlight = false;
+    }
+  }
+
+  function start() {
+    if (!configured || timer) return false;
+    stopped = false;
+    void beat();
+    const period = Math.max(500, Number(intervalMs) || 5000);
+    timer = setInterval(() => {
+      void beat();
+    }, period);
+    timer.unref?.();
+    return true;
+  }
+
+  function stop() {
+    stopped = true;
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  }
+
+  return {
+    configured,
+    deviceId: resolvedDeviceId,
+    displayName: resolvedDisplayName,
+    beat,
+    start,
+    stop,
+  };
+}

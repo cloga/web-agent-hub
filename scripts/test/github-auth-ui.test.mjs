@@ -2209,4 +2209,79 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       assert.deepEqual(f.errors, []);
     } finally { await f.close(); }
   });
+
+  test('Device Control UI renders online StackChan popover and sends bind_session at 360px without overflow', async () => {
+    for (const width of [360, 1280]) {
+      const f = await fixture(width), { page } = f;
+      try {
+        const postedCommands = [];
+        await page.route('**/api/devices', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            devices: [{
+              deviceId: 'dell-7400',
+              hostId: 'home-dell-7400-copilot',
+              displayName: 'Dell 7400 StackChan',
+              online: true,
+              connectedHardware: [{ id: 'sc_01', mode: 'manual', listening: false, lastSeenAt: '2026-12-27T00:00:00.000Z' }],
+              version: '0.1.0',
+              activeSession: { sessionId: 'old-session', alias: '客厅助手' },
+              werewolf: { active: true, round: 3 },
+              lanUrl: 'http://192.168.1.50:8765',
+            }],
+          }),
+        }));
+        await page.route('**/api/devices/dell-7400/command', (route) => {
+          postedCommands.push(route.request().postDataJSON());
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: true }),
+          });
+        });
+
+        await page.evaluate(() => window.DeviceControlUi.refresh());
+        const trigger = page.locator('#device-control-btn');
+        await trigger.waitFor({ state: 'visible' });
+        assert.equal(await trigger.evaluate((el) => el.classList.contains('is-online')), true);
+
+        await trigger.click();
+        const popover = page.locator('#device-control-popover');
+        await popover.waitFor({ state: 'visible' });
+        await popover.getByText('Dell 7400 StackChan', { exact: true }).waitFor();
+        await popover.getByText('在线', { exact: true }).waitFor();
+        await popover.getByText('已连 1 台 StackChan', { exact: true }).waitFor();
+        await popover.getByText('v0.1.0', { exact: true }).waitFor();
+        await popover.getByText('会话：客厅助手', { exact: true }).waitFor();
+        await popover.getByText('狼人杀第 3 轮', { exact: true }).waitFor();
+
+        const stageLink = popover.getByRole('link', { name: '副屏', exact: true });
+        assert.equal(await stageLink.getAttribute('href'), 'http://192.168.1.50:8765/stage');
+        assert.equal(await stageLink.getAttribute('rel'), 'noopener noreferrer');
+
+        const layoutOk = await popover.evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          const buttonsOk = [...el.querySelectorAll('.device-action-btn')].every((btn) => {
+            const r = btn.getBoundingClientRect();
+            return r.height >= 32 && r.left >= rect.left - 0.5 && r.right <= rect.right + 0.5;
+          });
+          return document.documentElement.scrollWidth <= window.innerWidth
+            && rect.left >= 0 && rect.right <= window.innerWidth + 0.5
+            && el.scrollWidth <= el.clientWidth + 1
+            && buttonsOk;
+        });
+        assert.equal(layoutOk, true, `Device Control popover must fit without overflow at ${width}px`);
+
+        await popover.getByRole('button', { name: '绑定当前会话', exact: true }).click();
+        await popover.getByText('已发送绑定指令', { exact: true }).waitFor();
+        assert.deepEqual(postedCommands, [{ action: 'bind_session', payload: { sessionId: 'chat' } }]);
+
+        await page.keyboard.press('Escape');
+        await popover.waitFor({ state: 'hidden' });
+        assert.deepEqual(f.errors, []);
+        assert.deepEqual(f.browserErrors.console, []);
+      } finally { await f.close(); }
+    }
+  });
 });

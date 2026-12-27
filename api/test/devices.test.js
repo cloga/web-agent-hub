@@ -1,0 +1,302 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { signSessionToken } = require('../src/lib/auth');
+const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
+const {
+  DEVICE_ONLINE_WINDOW_MS,
+  MAX_PENDING_COMMANDS_PER_DEVICE,
+  sanitizeDeviceId,
+  sanitizeLanUrl,
+  recordDeviceHeartbeat,
+  listDevices,
+  enqueueDeviceCommand,
+} = require('../src/lib/deviceRegistry');
+const {
+  handlePostDeviceHeartbeat,
+  handleGetDevices,
+  handlePostDeviceCommand,
+} = require('../src/functions/devices');
+const { indexedTable } = require('./helpers/indexed-table');
+
+function azureFixture() {
+  const { table, metrics } = indexedTable();
+  const makeStore = () => Object.assign(Object.create(AzureStorageStore.prototype), {
+    _ensureInit: async () => {},
+    sessionsTable: table,
+  });
+  return { store: makeStore(), peer: makeStore(), metrics };
+}
+
+test('sanitizeDeviceId and sanitizeLanUrl enforce strict validation and strip secrets', () => {
+  assert.equal(sanitizeDeviceId('stackchan-01.living_room:1'), 'stackchan-01.living_room:1');
+  for (const bad of ['', ' ', '.', '..', '../etc', 'a/b', 'a b', 'x'.repeat(81), null, 123]) {
+    assert.equal(sanitizeDeviceId(bad), '');
+  }
+
+  assert.equal(
+    sanitizeLanUrl('http://admin:secret@192.168.1.50:8080/panel/?token=leak#frag'),
+    'http://192.168.1.50:8080/panel',
+  );
+  assert.equal(
+    sanitizeLanUrl('https://stackchan.local:8443/?apiKey=123'),
+    'https://stackchan.local:8443',
+  );
+  for (const bad of ['', 'ftp://192.168.1.50', 'javascript:alert(1)', 'not-a-url', null]) {
+    assert.equal(sanitizeLanUrl(bad), '');
+  }
+});
+
+for (const [name, fixture] of [
+  ['MemoryStore', () => { const store = new MemoryStore(); return { store, peer: store }; }],
+  ['AzureStorageStore', azureFixture],
+]) {
+  test(`${name}: heartbeat upsert, online/offline staleness, command drain, expiry, and CAS parity`, async () => {
+    const { store, peer, metrics } = fixture();
+    const t0 = Date.parse('2026-12-27T08:00:00.000Z');
+
+    const hb1 = await recordDeviceHeartbeat(store, {
+      hostId: 'home-pi',
+      now: t0,
+      body: {
+        deviceId: 'desk-bot',
+        displayName: 'Desk Bot',
+        version: '1.2.3',
+        bundleSha: 'abcdef123456',
+        lanUrl: 'http://user:pw@192.168.1.42:3000/ui?token=secret#hash',
+        connectedHardware: [
+          { id: 'mic-1', mode: 'wake', listening: true, lastSeenAt: '2026-12-27T07:59:55.000Z' },
+        ],
+        activeSession: { sessionId: 'sess_1', alias: 'Main' },
+        werewolf: { active: true, gameId: 'game_7', phase: 'day', round: 2, isHumanTurn: true },
+        stage: { kind: 'canvas', connectedClients: 3 },
+        updateStatus: { state: 'idle', available: false },
+      },
+    });
+    assert.equal(hb1.ok, true);
+    assert.equal(hb1.device.lanUrl, 'http://192.168.1.42:3000/ui');
+    assert.equal(hb1.device.online, true);
+    assert.equal(hb1.device.offlineAgeMs, 0);
+    assert.deepEqual(hb1.commands, []);
+    assert.equal('pendingCommands' in hb1.device, false);
+
+    // Second device added concurrently via peer to verify CAS retry
+    const [rA, rB] = await Promise.all([
+      recordDeviceHeartbeat(store, { hostId: 'host-a', now: t0 + 1000, body: { displayName: 'Alpha Bot' } }),
+      recordDeviceHeartbeat(peer, { hostId: 'host-b', now: t0 - DEVICE_ONLINE_WINDOW_MS - 5000, body: { displayName: 'AAA Offline' } }),
+    ]);
+    assert.equal(rA.ok, true);
+    assert.equal(rB.ok, true);
+
+    const listed = await listDevices(peer, { now: t0 + 5000 });
+    assert.deepEqual(listed.map((d) => [d.deviceId, d.online]), [
+      ['host-a', true],
+      ['desk-bot', true],
+      ['host-b', false],
+    ]);
+    assert.ok(listed[2].offlineAgeMs > DEVICE_ONLINE_WINDOW_MS);
+    assert.equal('pendingCommands' in listed[0], false);
+
+    // Enqueue commands including one that will expire before next heartbeat
+    const oldCmd = await enqueueDeviceCommand(store, {
+      deviceId: 'desk-bot',
+      action: 'speak',
+      payload: { text: 'stale message', token: 'must-strip' },
+      requestedBy: 'owner',
+      now: t0,
+    });
+    assert.equal(oldCmd.ok, true);
+    assert.equal(oldCmd.deviceOnline, true);
+    assert.equal('token' in oldCmd.command.payload, false);
+
+    const freshTime = t0 + 6 * 60 * 1000;
+    const freshCmd = await enqueueDeviceCommand(peer, {
+      deviceId: 'desk-bot',
+      action: 'bind_session',
+      payload: { sessionId: 'sess_42', alias: 'Study' },
+      requestedBy: 'owner',
+      now: freshTime,
+    });
+    assert.equal(freshCmd.ok, true);
+    assert.equal(freshCmd.deviceOnline, false);
+
+    // Next heartbeat drains only fresh commands
+    const hb2 = await recordDeviceHeartbeat(store, {
+      hostId: 'home-pi',
+      now: freshTime + 1000,
+      body: { deviceId: 'desk-bot' },
+    });
+    assert.equal(hb2.ok, true);
+    assert.equal(hb2.commands.length, 1);
+    assert.equal(hb2.commands[0].action, 'bind_session');
+    assert.deepEqual(hb2.commands[0].payload, { sessionId: 'sess_42', alias: 'Study' });
+
+    // Following heartbeat sees empty queue
+    const hb3 = await recordDeviceHeartbeat(peer, {
+      hostId: 'home-pi',
+      now: freshTime + 2000,
+      body: { deviceId: 'desk-bot' },
+    });
+    assert.equal(hb3.ok, true);
+    assert.deepEqual(hb3.commands, []);
+
+    // Cap pending commands at MAX_PENDING_COMMANDS_PER_DEVICE
+    for (let i = 0; i < MAX_PENDING_COMMANDS_PER_DEVICE + 5; i += 1) {
+      const enq = await enqueueDeviceCommand(store, {
+        deviceId: 'desk-bot',
+        action: 'speak',
+        payload: { text: `msg-${i}` },
+        now: freshTime + 3000 + i,
+      });
+      assert.equal(enq.ok, true);
+    }
+    const hb4 = await recordDeviceHeartbeat(store, {
+      hostId: 'home-pi',
+      now: freshTime + 4000,
+      body: { deviceId: 'desk-bot' },
+    });
+    assert.equal(hb4.commands.length, MAX_PENDING_COMMANDS_PER_DEVICE);
+    assert.equal(hb4.commands[0].payload.text, 'msg-5');
+
+    if (metrics) {
+      assert.ok(metrics.reads.every(([pk, rk]) => pk === 'devices' && rk === 'registry'));
+      assert.equal(metrics.queries.length, 0, 'device registry uses point reads in existing sessionsTable');
+    }
+  });
+}
+
+test('HTTP routes enforce host/member auth, validate inputs, and drain commands end-to-end', async (t) => {
+  const env = {
+    HUB_SESSION_SECRET: 'test-only-devices-session-secret',
+    HUB_MEMBERS_JSON: JSON.stringify([{ role: 'owner', memberId: 'owner' }, { role: 'kid', memberId: 'kid' }]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({ 'pi-host': 'host-secret-token' }),
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const prev = process.env[key];
+    process.env[key] = value;
+    t.after(() => (prev === undefined ? delete process.env[key] : (process.env[key] = prev)));
+  }
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+
+  const memberHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const hostHeaders = { 'x-hub-host-id': 'pi-host', 'x-hub-host-token': 'host-secret-token' };
+
+  // 401 without credentials
+  assert.equal((await handlePostDeviceHeartbeat({ headers: {}, json: async () => ({}) })).status, 401);
+  assert.equal((await handleGetDevices({ headers: {} })).status, 401);
+  assert.equal((await handlePostDeviceCommand({ headers: {}, params: { deviceId: 'pi-host' }, json: async () => ({}) })).status, 401);
+
+  // Member cookie cannot call host heartbeat; host token cannot call member routes
+  assert.equal((await handlePostDeviceHeartbeat({ headers: memberHeaders, json: async () => ({}) })).status, 401);
+  assert.equal((await handleGetDevices({ headers: hostHeaders })).status, 401);
+  assert.equal((await handlePostDeviceCommand({ headers: hostHeaders, params: { deviceId: 'pi-host' }, json: async () => ({}) })).status, 401);
+
+  // Heartbeat with host token succeeds (defaults deviceId to hostId) and accepts gateway `deviceId` hardware shape
+  const hbRes = await handlePostDeviceHeartbeat({
+    headers: hostHeaders,
+    json: async () => ({
+      displayName: 'Living Room Stack-chan',
+      lanUrl: 'http://tok:sec@10.0.0.8:8080/?token=abc',
+      connectedHardware: [{ deviceId: 'stackchan_1', mode: 'manual', listening: false }],
+    }),
+  });
+  assert.equal(hbRes.status, 200);
+  assert.equal(hbRes.headers['Cache-Control'], 'no-store');
+  assert.equal(hbRes.jsonBody.ok, true);
+  assert.equal(hbRes.jsonBody.device.deviceId, 'pi-host');
+  assert.equal(hbRes.jsonBody.device.lanUrl, 'http://10.0.0.8:8080');
+  assert.equal(hbRes.jsonBody.device.connectedHardware.length, 1);
+  assert.equal(hbRes.jsonBody.device.connectedHardware[0].id, 'stackchan_1');
+  assert.deepEqual(hbRes.jsonBody.commands, []);
+
+  // Cross-host takeover of another host's deviceId is rejected with 403
+  const otherHostRes = await recordDeviceHeartbeat(store, {
+    hostId: 'rogue-host',
+    body: { deviceId: 'pi-host', displayName: 'Hijacked' },
+  });
+  assert.equal(otherHostRes.ok, false);
+  assert.equal(otherHostRes.status, 403);
+
+  // Non-owner member without host access cannot list or command device; with host access cannot trigger_update
+  const kidHeaders = { cookie: `hub_session=${signSessionToken('kid')}` };
+  await store.saveAgentNode({ agentId: 'pi-host', displayName: 'Pi Host', allowedMembers: [] });
+  const kidListDenied = await handleGetDevices({ headers: kidHeaders });
+  assert.equal(kidListDenied.status, 200);
+  assert.equal(kidListDenied.jsonBody.devices.length, 0);
+  const kidCmdDenied = await handlePostDeviceCommand({
+    headers: kidHeaders,
+    params: { deviceId: 'pi-host' },
+    json: async () => ({ action: 'speak', payload: { text: 'Hi' } }),
+  });
+  assert.equal(kidCmdDenied.status, 403);
+
+  await store.saveAgentNode({ agentId: 'pi-host', displayName: 'Pi Host', allowedMembers: ['kid'] });
+  const kidListAllowed = await handleGetDevices({ headers: kidHeaders });
+  assert.equal(kidListAllowed.jsonBody.devices.length, 1);
+  const kidUpdateDenied = await handlePostDeviceCommand({
+    headers: kidHeaders,
+    params: { deviceId: 'pi-host' },
+    json: async () => ({ action: 'trigger_update', payload: {} }),
+  });
+  assert.equal(kidUpdateDenied.status, 403);
+
+  // GET devices returns registered device
+  const listRes = await handleGetDevices({ headers: memberHeaders });
+  assert.equal(listRes.status, 200);
+  assert.equal(listRes.headers['Cache-Control'], 'no-store');
+  assert.equal(listRes.jsonBody.ok, true);
+  assert.equal(listRes.jsonBody.devices.length, 1);
+  assert.equal(listRes.jsonBody.devices[0].deviceId, 'pi-host');
+
+  // Invalid deviceId / command / payload rejected with 400; missing device 404
+  assert.equal((await handlePostDeviceCommand({
+    headers: memberHeaders,
+    params: { deviceId: '..' },
+    json: async () => ({ action: 'capture_photo' }),
+  })).status, 400);
+  assert.equal((await handlePostDeviceCommand({
+    headers: memberHeaders,
+    params: { deviceId: 'pi-host' },
+    json: async () => ({ action: 'rm_rf' }),
+  })).status, 400);
+  assert.equal((await handlePostDeviceCommand({
+    headers: memberHeaders,
+    params: { deviceId: 'pi-host' },
+    json: async () => ({ action: 'speak', payload: { text: 'a'.repeat(601) } }),
+  })).status, 400);
+  assert.equal((await handlePostDeviceCommand({
+    headers: memberHeaders,
+    params: { deviceId: 'pi-host' },
+    json: async () => ({ action: 'bind_session', payload: { sessionId: '..' } }),
+  })).status, 400);
+  assert.equal((await handlePostDeviceCommand({
+    headers: memberHeaders,
+    params: { deviceId: 'unknown-device' },
+    json: async () => ({ action: 'capture_photo' }),
+  })).status, 404);
+
+  // Valid command enqueue -> 202
+  const cmdRes = await handlePostDeviceCommand({
+    headers: memberHeaders,
+    params: { deviceId: 'pi-host' },
+    json: async () => ({ action: 'speak', payload: { text: 'Hello Stack-chan!' } }),
+  });
+  assert.equal(cmdRes.status, 202);
+  assert.equal(cmdRes.headers['Cache-Control'], 'no-store');
+  assert.equal(cmdRes.jsonBody.ok, true);
+  assert.equal(cmdRes.jsonBody.deviceOnline, true);
+  assert.equal(cmdRes.jsonBody.command.action, 'speak');
+
+  // Next heartbeat drains command; following heartbeat is empty
+  const hbDrain = await handlePostDeviceHeartbeat({ headers: hostHeaders, json: async () => ({}) });
+  assert.equal(hbDrain.status, 200);
+  assert.equal(hbDrain.jsonBody.commands.length, 1);
+  assert.equal(hbDrain.jsonBody.commands[0].payload.text, 'Hello Stack-chan!');
+
+  const hbEmpty = await handlePostDeviceHeartbeat({ headers: hostHeaders, json: async () => ({}) });
+  assert.equal(hbEmpty.status, 200);
+  assert.deepEqual(hbEmpty.jsonBody.commands, []);
+});

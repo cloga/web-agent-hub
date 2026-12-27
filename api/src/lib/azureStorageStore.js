@@ -43,32 +43,30 @@ const {
 const { sanitizeAdapterType, sanitizeHostModels, messageRichFields, sessionCloudFields, agentNodeCloudFields, hostUpsertCloudFields, assertSessionAllowsCloudMessage } = require('./cloudAgentSanitizers');
 
 const BRANDING_ROW = { partitionKey: 'maintenance', rowKey: 'branding' };
+const DEVICE_REGISTRY_ROW = { partitionKey: 'devices', rowKey: 'registry' };
 
 class AzureStorageStore {
-  async getBrandingSettings() {
+  async _getJsonRow({ partitionKey, rowKey }, label) {
     await this._ensureInit();
     try {
-      const { etag, payloadJson } = await this.sessionsTable.getEntity(BRANDING_ROW.partitionKey, BRANDING_ROW.rowKey);
-      if (!etag || etag === '*') throw new Error('Branding settings require a storage ETag.');
+      const { etag, payloadJson } = await this.sessionsTable.getEntity(partitionKey, rowKey);
+      if (!etag || etag === '*') throw new Error(`${label} require a storage ETag.`);
       return { etag, value: JSON.parse(payloadJson) };
-    } catch (error) {
-      if (error.statusCode === 404) return null;
-      throw error;
-    }
+    } catch (error) { if (error.statusCode === 404) return null; throw error; }
   }
-
-  async saveBrandingSettings(expectedEtag, value) {
+  async _saveJsonRow(rowKeyObj, expectedEtag, value) {
     await this._ensureInit();
-    const row = { ...BRANDING_ROW, payloadJson: JSON.stringify(value) };
+    const row = { ...rowKeyObj, payloadJson: JSON.stringify(value) };
     try {
       if (expectedEtag === undefined) await this.sessionsTable.createEntity(row);
       else await this.sessionsTable.updateEntity(row, 'Replace', { etag: expectedEtag });
       return true;
-    } catch (error) {
-      if (error.statusCode === (expectedEtag === undefined ? 409 : 412)) return false;
-      throw error;
-    }
+    } catch (error) { if (error.statusCode === (expectedEtag === undefined ? 409 : 412)) return false; throw error; }
   }
+  getBrandingSettings() { return this._getJsonRow(BRANDING_ROW, 'Branding settings'); }
+  saveBrandingSettings(expectedEtag, value) { return this._saveJsonRow(BRANDING_ROW, expectedEtag, value); }
+  async getDeviceRegistry() { return (await this._getJsonRow(DEVICE_REGISTRY_ROW, 'Device registry')) || { etag: undefined, value: { devices: {} } }; }
+  saveDeviceRegistry(expectedEtag, value) { return this._saveJsonRow(DEVICE_REGISTRY_ROW, expectedEtag, value); }
 
   async getWatchBatchSet(sessionId) {
     await this._ensureInit();

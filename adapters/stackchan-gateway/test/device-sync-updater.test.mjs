@@ -1,0 +1,348 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { createStackChanGateway } from '../src/gateway.mjs';
+import { createHubDeviceSync } from '../src/hubDeviceSync.mjs';
+import { buildGatewayBundle, GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
+import { createGatewaySupervisor, unpackGatewayBundle } from '../src/supervisor.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
+
+function createMockReqRes({ method = 'POST', url = '/xiaozhi/ota/', headers = {}, remoteAddress = '127.0.0.1' } = {}) {
+  const req = new EventEmitter();
+  req.method = method;
+  req.url = url;
+  req.headers = headers;
+  req.socket = { remoteAddress };
+
+  let statusCode = 0;
+  let responseHeaders = {};
+  let body = '';
+  const res = {
+    writeHead(code, hdrs = {}) {
+      statusCode = code;
+      responseHeaders = hdrs;
+    },
+    end(chunk = '') {
+      body += String(chunk);
+    },
+  };
+  return {
+    req,
+    res,
+    result: () => ({
+      statusCode,
+      headers: responseHeaders,
+      json: body ? JSON.parse(body) : null,
+    }),
+  };
+}
+
+test('GET/POST /xiaozhi/ota/ returns valid config on loopback/LAN and 403 on public IP', async () => {
+  const gateway = createStackChanGateway({
+    deviceToken: 'local-device-pass',
+    lanUrl: 'http://192.168.1.50:18790',
+    version: '0.1.0',
+    updateStatus: { state: 'up_to_date', currentVersion: '0.1.0' },
+  });
+
+  // 1. POST from loopback with Host header
+  const loopbackCall = createMockReqRes({
+    method: 'POST',
+    url: '/xiaozhi/ota/',
+    headers: { host: '192.168.1.50:18790' },
+    remoteAddress: '127.0.0.1',
+  });
+  await gateway.handleHttpRequest(loopbackCall.req, loopbackCall.res);
+  const res1 = loopbackCall.result();
+  assert.equal(res1.statusCode, 200);
+  assert.equal(res1.json.websocket.url, 'ws://192.168.1.50:18790/ws');
+  assert.equal(res1.json.websocket.token, 'local-device-pass');
+  assert.equal(typeof res1.json.server_time.timestamp, 'number');
+  assert.equal(typeof res1.json.server_time.timezone_offset, 'number');
+  assert.equal(res1.json.firmware.version, '0.1.0');
+  assert.equal(res1.json.firmware.url, '');
+
+  // 2. GET from IPv4-mapped private LAN with x-forwarded-proto: https
+  const lanCall = createMockReqRes({
+    method: 'GET',
+    url: '/xiaozhi/ota',
+    headers: { host: 'gateway.local', 'x-forwarded-proto': 'https' },
+    remoteAddress: '::ffff:192.168.1.88',
+  });
+  await gateway.handleHttpRequest(lanCall.req, lanCall.res);
+  const res2 = lanCall.result();
+  assert.equal(res2.statusCode, 200);
+  assert.equal(res2.json.websocket.url, 'wss://gateway.local/ws');
+  assert.equal(res2.json.websocket.token, 'local-device-pass');
+
+  // 3. Public IP is rejected with 403 and never leaks token
+  const publicCall = createMockReqRes({
+    method: 'POST',
+    url: '/xiaozhi/ota/',
+    headers: { host: 'example.com' },
+    remoteAddress: '203.0.113.10',
+  });
+  await gateway.handleHttpRequest(publicCall.req, publicCall.res);
+  const res3 = publicCall.result();
+  assert.equal(res3.statusCode, 403);
+  assert.equal(res3.json.ok, false);
+  assert.equal(JSON.stringify(res3.json).includes('local-device-pass'), false);
+
+  // 4. getStatus() exposes updateStatus
+  const status = gateway.getStatus();
+  assert.deepEqual(status.updateStatus, { state: 'up_to_date', currentVersion: '0.1.0' });
+});
+
+test('createHubDeviceSync posts heartbeat payload and executes remote commands sequentially', async () => {
+  const calls = [];
+  let triggerCount = 0;
+  const mockGateway = {
+    getStatus: () => ({
+      connectedDevices: [{ deviceId: 'esp32-a', mode: 'manual', listening: false }],
+      activeSession: { sessionId: 's_init', alias: 'home' },
+      werewolf: { active: false },
+      stage: { view: 'idle' },
+      updateStatus: { state: 'idle' },
+    }),
+    bindSession: (sessionId, opts) => {
+      calls.push({ op: 'bind_session', sessionId, opts });
+      return { ok: true, sessionId };
+    },
+    speak: async (payload) => {
+      calls.push({ op: 'speak', payload });
+      return { ok: true };
+    },
+    stageShow: (payload) => {
+      calls.push({ op: 'stage_show', payload });
+      return { ok: true };
+    },
+    stageControl: (payload) => {
+      calls.push({ op: 'stage_control', payload });
+      return { ok: true };
+    },
+    bindWerewolf: async (gameId, payload) => {
+      calls.push({ op: 'bind_werewolf', gameId, payload });
+      return { ok: true };
+    },
+    unbindWerewolf: () => {
+      calls.push({ op: 'unbind_werewolf' });
+      return { ok: true };
+    },
+    capturePhoto: async (payload) => {
+      calls.push({ op: 'capture_photo', payload });
+      return { ok: true };
+    },
+  };
+
+  let capturedRequest = null;
+  const fetchImpl = async (url, init) => {
+    capturedRequest = { url, init, body: JSON.parse(init.body) };
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          commands: [
+            { id: 'c1', type: 'bind_session', payload: { sessionId: 's_new', alias: 'work' } },
+            { id: 'c2', type: 'speak', payload: { text: 'hello world', emotion: 'happy' } },
+            { id: 'c3', type: 'stage_show', payload: { kind: 'subtitle', text: 'ready' } },
+            { id: 'c4', type: 'trigger_update', payload: {} },
+          ],
+        };
+      },
+    };
+  };
+
+  const sync = createHubDeviceSync({
+    hubUrl: 'https://hub.example.test/',
+    hostToken: 'host-sync-pass',
+    deviceId: 'stackchan-desk',
+    displayName: 'Desk StackChan',
+    version: '0.1.0',
+    bundleSha: 'a'.repeat(64),
+    lanUrl: 'http://192.168.1.50:18790',
+    gateway: mockGateway,
+    onTriggerUpdate: async () => {
+      triggerCount += 1;
+    },
+    fetchImpl,
+    logger: { warn() {} },
+  });
+
+  assert.equal(sync.configured, true);
+  const beatRes = await sync.beat();
+  assert.equal(beatRes.ok, true);
+  assert.equal(beatRes.executedCount, 4);
+
+  assert.equal(capturedRequest.url, 'https://hub.example.test/api/devices/heartbeat');
+  assert.equal(capturedRequest.init.headers['X-Hub-Host-Token'], 'host-sync-pass');
+  assert.equal(capturedRequest.body.deviceId, 'stackchan-desk');
+  assert.equal(capturedRequest.body.displayName, 'Desk StackChan');
+  assert.equal(capturedRequest.body.kind, 'stackchan');
+  assert.equal(capturedRequest.body.lanUrl, 'http://192.168.1.50:18790');
+  assert.equal(capturedRequest.body.connectedHardware.length, 1);
+  assert.deepEqual(capturedRequest.body.updateStatus, { state: 'idle' });
+
+  assert.deepEqual(calls.map((c) => c.op), ['bind_session', 'speak', 'stage_show']);
+  assert.equal(calls[0].sessionId, 's_new');
+  assert.equal(calls[0].opts.reason, 'hub_remote');
+  assert.equal(triggerCount, 1);
+
+  // Network outage must never throw
+  const failingSync = createHubDeviceSync({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'host-sync-pass',
+    gateway: mockGateway,
+    fetchImpl: async () => { throw new Error('network down'); },
+    logger: { warn() {} },
+  });
+  const failRes = await failingSync.beat();
+  assert.equal(failRes.ok, false);
+});
+
+test('buildGatewayBundle is deterministic and unpackGatewayBundle rejects path traversal', () => {
+  const b1 = buildGatewayBundle(REPO_ROOT);
+  const b2 = buildGatewayBundle(REPO_ROOT);
+  assert.equal(b1.sha256, b2.sha256);
+  assert.equal(b1.bytes, b2.bytes);
+  assert.equal(Buffer.compare(b1.buffer, b2.buffer), 0);
+  assert.equal(b1.fileCount, GATEWAY_BUNDLE_FILES.length);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-unpack-'));
+  try {
+    const okTarget = path.join(tmpRoot, 'good');
+    const unpacked = unpackGatewayBundle(b1.buffer, okTarget);
+    assert.equal(unpacked.fileCount, GATEWAY_BUNDLE_FILES.length);
+    assert.equal(fs.existsSync(path.join(okTarget, 'src', 'index.mjs')), true);
+
+    for (const badPath of ['../escape.mjs', '/abs/escape.mjs', 'src/../../escape.mjs']) {
+      const badBundle = Buffer.from(JSON.stringify({
+        version: '0.1.0',
+        files: { [badPath]: 'console.log(1);' },
+      }), 'utf8');
+      assert.throws(() => unpackGatewayBundle(badBundle, path.join(tmpRoot, 'bad')), /Unsafe bundle path|escapes/);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('createGatewaySupervisor upgrades on digest change, rejects SHA mismatch, and rolls back on crash', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-sup-'));
+  const initialDir = path.join(tmpRoot, 'initial');
+  const stateDir = path.join(tmpRoot, 'state');
+  fs.mkdirSync(path.join(initialDir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(initialDir, 'package.json'), JSON.stringify({ version: '0.1.0' }), 'utf8');
+  fs.writeFileSync(path.join(initialDir, 'src', 'index.mjs'), '// initial\n', 'utf8');
+
+  const bundleGood = buildGatewayBundle(REPO_ROOT);
+  const badPayloadBuf = Buffer.from(JSON.stringify({
+    version: '0.1.1',
+    files: { 'package.json': '{"version":"0.1.1"}', 'src/index.mjs': '// crasher\n' },
+  }), 'utf8');
+  const badPayloadSha = crypto.createHash('sha256').update(badPayloadBuf).digest('hex');
+
+  const spawned = [];
+  const spawnImpl = (_execPath, args, opts) => {
+    const proc = new EventEmitter();
+    proc.args = args;
+    proc.cwd = opts.cwd;
+    proc.env = opts.env;
+    proc.killed = false;
+    proc.kill = (sig) => {
+      proc.killed = true;
+      queueMicrotask(() => proc.emit('exit', 0, sig));
+    };
+    spawned.push(proc);
+    return proc;
+  };
+
+  let currentManifest = null;
+  let currentBundleBytes = null;
+  const fetchImpl = async (url) => {
+    if (String(url).endsWith('manifest.json')) {
+      return { ok: true, status: 200, async json() { return currentManifest; } };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async arrayBuffer() {
+        return currentBundleBytes.buffer.slice(
+          currentBundleBytes.byteOffset,
+          currentBundleBytes.byteOffset + currentBundleBytes.byteLength,
+        );
+      },
+    };
+  };
+
+  const supervisor = createGatewaySupervisor({
+    manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
+    currentDir: initialDir,
+    stateDir,
+    currentVersion: '0.1.0',
+    currentSha: '0'.repeat(64),
+    pollIntervalMs: 0,
+    crashWindowMs: 5000,
+    fetchImpl,
+    spawnImpl,
+    logger: { warn() {} },
+  });
+
+  try {
+    supervisor.start();
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0].cwd, initialDir);
+
+    // 1. Reject SHA mismatch without swapping
+    currentManifest = { version: '0.1.0', sha256: 'f'.repeat(64), bundleUrl: 'bundle.bin' };
+    currentBundleBytes = bundleGood.buffer;
+    const mismatchRes = await supervisor.checkForUpdate();
+    assert.equal(mismatchRes.ok, false);
+    assert.match(mismatchRes.error, /SHA-256 mismatch/);
+    assert.equal(supervisor.getState().activeDir, initialDir);
+
+    // 2. Valid digest upgrade unpacks and restarts child
+    currentManifest = { version: bundleGood.version, sha256: bundleGood.sha256, bundleUrl: 'bundle.bin' };
+    currentBundleBytes = bundleGood.buffer;
+    const upgradeRes = await supervisor.checkForUpdate();
+    assert.equal(upgradeRes.ok, true);
+    assert.equal(upgradeRes.updated, true);
+    assert.equal(spawned.length, 2);
+    assert.equal(supervisor.getState().activeSha, bundleGood.sha256);
+    const stableReleaseDir = supervisor.getState().activeDir;
+
+    // 3. Upgrade to crashing release triggers automatic rollback & records failedSha
+    currentManifest = { version: '0.1.1', sha256: badPayloadSha, bundleUrl: 'bundle.bin' };
+    currentBundleBytes = badPayloadBuf;
+    const crashUpgradeRes = await supervisor.checkForUpdate();
+    assert.equal(crashUpgradeRes.ok, true);
+    assert.equal(spawned.length, 3);
+    assert.equal(supervisor.getState().activeSha, badPayloadSha);
+
+    // Simulate immediate non-zero crash within crashWindowMs
+    spawned[2].emit('exit', 1, null);
+    assert.equal(spawned.length, 4);
+    assert.equal(supervisor.getState().activeDir, stableReleaseDir);
+    assert.equal(supervisor.getState().activeSha, bundleGood.sha256);
+    assert.equal(supervisor.getState().failedSha, badPayloadSha);
+    assert.equal(supervisor.getState().updateStatus.state, 'rolled_back');
+
+    // Subsequent check for the same failedSha is skipped
+    const skipRes = await supervisor.checkForUpdate();
+    assert.equal(skipRes.ok, true);
+    assert.equal(skipRes.updated, false);
+    assert.equal(skipRes.reason, 'skipped_failed_sha');
+
+    await supervisor.stop();
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
