@@ -376,15 +376,22 @@ export function createHubClient({
         return;
       }
 
-      if (env.type === 'message.created') {
+      if (env.type === 'session.message' || env.type === 'message.created') {
         const msg = payload.message && typeof payload.message === 'object' ? payload.message : null;
         const msgTurnId = env.turnId || msg?.turnId || msg?.meta?.turnId || '';
         if (turnId && msgTurnId && msgTurnId !== turnId) return;
         const role = String(msg?.role || '').toLowerCase();
         if (!msg || role === 'assistant' || role === 'system') {
-          try { onTerminalHint?.({ type: 'message.created', turnId: msgTurnId }); } catch { /* ignore */ }
-          triggerWake('message.created');
+          try { onTerminalHint?.({ type: env.type, turnId: msgTurnId }); } catch { /* ignore */ }
+          triggerWake(env.type);
         }
+        return;
+      }
+
+      if (env.type === 'turn.done' || env.type === 'turn.error') {
+        if (turnId && env.turnId && env.turnId !== turnId) return;
+        try { onTerminalHint?.({ type: env.type, turnId: env.turnId || '' }); } catch { /* ignore */ }
+        triggerWake(env.type);
         return;
       }
 
@@ -395,13 +402,6 @@ export function createHubClient({
           try { onTerminalHint?.({ type: 'turn.state', turnId: env.turnId || '' }); } catch { /* ignore */ }
           triggerWake('turn.state');
         }
-        return;
-      }
-
-      if (env.type === 'turn.error') {
-        if (turnId && env.turnId && env.turnId !== turnId) return;
-        try { onTerminalHint?.({ type: 'turn.error', turnId: env.turnId || '' }); } catch { /* ignore */ }
-        triggerWake('turn.error');
       }
     };
 
