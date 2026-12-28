@@ -10,16 +10,21 @@ export const VOICE_TURN_PROMPT_PREFIX =
 
 export function buildVoiceTurnPrompt(
   transcript,
-  { enabled = true, speakerCount = 0, formattedText = '' } = {},
+  { enabled = true, speakerCount = 0, formattedText = '', speakerName = '' } = {},
 ) {
   const clean = String(transcript || '').trim();
   const cleanFormatted = String(formattedText || '').trim();
+  const cleanSpeaker = String(speakerName || '').trim();
   if (!clean && !cleanFormatted) return '';
   const count = Number.isFinite(Number(speakerCount)) ? Math.floor(Number(speakerCount)) : 0;
   const isMultiSpeaker = count > 1 && Boolean(cleanFormatted);
   if (!enabled) return isMultiSpeaker ? cleanFormatted : clean;
   if (isMultiSpeaker) {
-    return `${VOICE_TURN_PROMPT_PREFIX}\n（注：本段语音检测到 ${count} 位说话人，请结合语义区分主对话者与背景/旁人话语）\n\n用户语音：\n${cleanFormatted}`;
+    const primaryHint = cleanSpeaker ? `(主说话人：${cleanSpeaker})` : '';
+    return `${VOICE_TURN_PROMPT_PREFIX}\n（注：本段语音检测到 ${count} 位说话人${primaryHint}，请结合语义区分主对话者与背景/旁人话语）\n\n用户语音：\n${cleanFormatted}`;
+  }
+  if (cleanSpeaker) {
+    return `${VOICE_TURN_PROMPT_PREFIX}\n\n用户语音（说话人：${cleanSpeaker}）：${clean}`;
   }
   return `${VOICE_TURN_PROMPT_PREFIX}\n\n用户语音：${clean}`;
 }

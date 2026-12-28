@@ -1,0 +1,363 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+import {
+  buildAzureWsTextMessage,
+  buildAzureWsBinaryAudioFrame,
+  parseAzureWsTextMessage,
+  buildStreamingWavHeader,
+  createStreamingAsrManager,
+} from '../src/streamingAsr.mjs';
+
+function createFakeWebSocketClass() {
+  const instances = [];
+
+  class FakeWebSocket {
+    static OPEN = 1;
+    static CLOSED = 3;
+
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      this.closed = false;
+      this._listeners = new Map();
+      instances.push(this);
+    }
+
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    }
+
+    emit(type, payload) {
+      for (const fn of this._listeners.get(type) || []) {
+        fn(payload);
+      }
+    }
+
+    open() {
+      this.readyState = FakeWebSocket.OPEN;
+      this.emit('open', {});
+    }
+
+    receiveText(text) {
+      this.emit('message', { data: text });
+    }
+
+    fail(message = 'socket boom') {
+      this.emit('error', { message });
+    }
+
+    send(data) {
+      this.sent.push(data);
+    }
+
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      this.readyState = FakeWebSocket.CLOSED;
+      this.emit('close', {});
+    }
+  }
+
+  return { FakeWebSocket, instances };
+}
+
+function parseBinaryFrame(buf) {
+  assert.ok(Buffer.isBuffer(buf), 'expected binary frame Buffer');
+  const headerLen = buf.readUInt16BE(0);
+  const headerText = buf.subarray(2, 2 + headerLen).toString('ascii');
+  const payload = buf.subarray(2 + headerLen);
+  return { headerLen, headerText, payload };
+}
+
+async function flushMicrotasks() {
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+describe('streamingAsr framing helpers', () => {
+  it('buildAzureWsTextMessage formats CRLF headers and body', () => {
+    const text = buildAzureWsTextMessage(
+      { Path: 'speech.config', 'X-RequestId': 'req1', Ignored: undefined },
+      '{"ok":true}',
+    );
+    assert.equal(text, 'Path:speech.config\r\nX-RequestId:req1\r\n\r\n{"ok":true}');
+
+    const empty = buildAzureWsTextMessage({ Path: 'turn.start' });
+    assert.equal(empty, 'Path:turn.start\r\n\r\n');
+  });
+
+  it('buildAzureWsBinaryAudioFrame encodes uint16BE header length, ASCII headers, and payload/EOF', () => {
+    const pcm = Buffer.from([1, 2, 3, 4]);
+    const frame = buildAzureWsBinaryAudioFrame('abc123', pcm);
+    const parsed = parseBinaryFrame(frame);
+    assert.match(parsed.headerText, /^Path:audio\r\nX-RequestId:abc123\r\nX-Timestamp:[^\r\n]+\r\nContent-Type:audio\/wav\r\n$/);
+    assert.deepEqual(parsed.payload, pcm);
+
+    const eof = buildAzureWsBinaryAudioFrame('abc123', Buffer.alloc(0));
+    const parsedEof = parseBinaryFrame(eof);
+    assert.equal(parsedEof.payload.length, 0);
+  });
+
+  it('parseAzureWsTextMessage parses CRLF/LF headers, lowercases keys, and safely parses JSON', () => {
+    const crlf = parseAzureWsTextMessage(
+      'Path:speech.hypothesis\r\nX-RequestId: R1\r\nContent-Type: application/json\r\n\r\n{"Text":"你好"}',
+    );
+    assert.equal(crlf.path, 'speech.hypothesis');
+    assert.equal(crlf.headers['x-requestid'], 'R1');
+    assert.deepEqual(crlf.body, { Text: '你好' });
+    assert.equal(crlf.rawBody, '{"Text":"你好"}');
+
+    const lf = parseAzureWsTextMessage('Path:turn.end\nX-RequestId:R2\n\n{}');
+    assert.equal(lf.path, 'turn.end');
+    assert.deepEqual(lf.body, {});
+
+    const badJson = parseAzureWsTextMessage('Path:custom\r\n\r\nnot-json');
+    assert.equal(badJson.path, 'custom');
+    assert.equal(badJson.body, null);
+    assert.equal(badJson.rawBody, 'not-json');
+  });
+
+  it('buildStreamingWavHeader returns a 44-byte RIFF/WAVE header with dataSize=0 and chunkSize=36', () => {
+    const hdr = buildStreamingWavHeader({ sampleRate: 16000, channels: 1, bitsPerSample: 16 });
+    assert.equal(hdr.length, 44);
+    assert.equal(hdr.toString('ascii', 0, 4), 'RIFF');
+    assert.equal(hdr.readUInt32LE(4), 36);
+    assert.equal(hdr.toString('ascii', 8, 12), 'WAVE');
+    assert.equal(hdr.toString('ascii', 12, 16), 'fmt ');
+    assert.equal(hdr.readUInt16LE(20), 1);
+    assert.equal(hdr.readUInt16LE(22), 1);
+    assert.equal(hdr.readUInt32LE(24), 16000);
+    assert.equal(hdr.readUInt32LE(28), 32000);
+    assert.equal(hdr.readUInt16LE(32), 2);
+    assert.equal(hdr.readUInt16LE(34), 16);
+    assert.equal(hdr.toString('ascii', 36, 40), 'data');
+    assert.equal(hdr.readUInt32LE(40), 0);
+  });
+});
+
+describe('createStreamingAsrManager', () => {
+  it('reports availability accurately and returns null when unavailable', () => {
+    const { FakeWebSocket } = createFakeWebSocketClass();
+    const disabled = createStreamingAsrManager({
+      speechProvider: { issueToken: async () => ({ token: 't', region: 'eastus' }) },
+      WebSocketImpl: FakeWebSocket,
+      enabled: false,
+    });
+    assert.equal(disabled.isAvailable(), false);
+    assert.equal(disabled.startSession({}), null);
+
+    const noTokenFn = createStreamingAsrManager({
+      speechProvider: {},
+      WebSocketImpl: FakeWebSocket,
+      enabled: true,
+    });
+    assert.equal(noTokenFn.isAvailable(), false);
+    assert.equal(noTokenFn.startSession({}), null);
+
+    const noWs = createStreamingAsrManager({
+      speechProvider: { issueToken: async () => ({ token: 't', region: 'eastus' }) },
+      WebSocketImpl: null,
+      enabled: true,
+    });
+    assert.equal(noWs.isAvailable(), false);
+  });
+
+  it('caches STS token across sessions, streams handshake + WAV + PCM + EOF, emits partials, and resolves on turn.end', async () => {
+    const { FakeWebSocket, instances } = createFakeWebSocketClass();
+    let nowMs = 1_000_000;
+    let tokenCalls = 0;
+    const decodeCalls = [];
+    const partials = [];
+
+    const manager = createStreamingAsrManager({
+      speechProvider: {
+        async issueToken(opts) {
+          tokenCalls += 1;
+          assert.equal(opts.provider, 'azure');
+          return { token: `tok-${tokenCalls}`, region: 'eastasia', expiresInSeconds: 600 };
+        },
+      },
+      audioCodec: {
+        async decodeOpusToPcm16(chunks) {
+          decodeCalls.push(chunks.length);
+          return Buffer.concat(chunks.map((c) => Buffer.concat([c, c])));
+        },
+      },
+      WebSocketImpl: FakeWebSocket,
+      language: 'zh-CN',
+      batchFrames: 2,
+      nowImpl: () => nowMs,
+      logger: { warn() {} },
+    });
+
+    assert.equal(manager.isAvailable(), true);
+    const device = { audioFormat: 'opus', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60 };
+
+    // Session 1: startSession returns synchronously before WS opens.
+    const s1 = manager.startSession(device, { onPartial: (t) => partials.push(t) });
+    assert.ok(s1 && typeof s1.pushChunk === 'function');
+
+    // Push 3 chunks before WS opens -> first 2 decoded as batch, 3rd flushed on finish().
+    s1.pushChunk(Buffer.from([0x11, 0x12]));
+    s1.pushChunk(Buffer.from([0x21, 0x22]));
+    s1.pushChunk(Buffer.from([0x31, 0x32]));
+
+    await flushMicrotasks();
+    assert.equal(tokenCalls, 1);
+    assert.equal(instances.length, 1);
+
+    const ws1 = instances[0];
+    assert.match(ws1.url, /^wss:\/\/eastasia\.stt\.speech\.microsoft\.com\/speech\/recognition\/conversation\/cognitiveservices\/v1\?/);
+    assert.match(ws1.url, /language=zh-CN/);
+    assert.match(ws1.url, /format=detailed/);
+    assert.match(ws1.url, /Authorization=Bearer%20tok-1/);
+    assert.match(ws1.url, new RegExp(`X-ConnectionId=${s1.connectionId}`));
+
+    ws1.open();
+    await flushMicrotasks();
+
+    // Verify handshake order: speech.config -> speech.context -> 44-byte WAV header -> decoded PCM batch 1
+    assert.equal(ws1.sent.length, 4);
+    assert.equal(parseAzureWsTextMessage(ws1.sent[0]).path, 'speech.config');
+    assert.equal(parseAzureWsTextMessage(ws1.sent[1]).path, 'speech.context');
+    const wavFrame = parseBinaryFrame(ws1.sent[2]);
+    assert.equal(wavFrame.payload.length, 44);
+    assert.equal(wavFrame.payload.toString('ascii', 0, 4), 'RIFF');
+    const batch1Frame = parseBinaryFrame(ws1.sent[3]);
+    assert.deepEqual(batch1Frame.payload, Buffer.from([0x11, 0x12, 0x11, 0x12, 0x21, 0x22, 0x21, 0x22]));
+
+    // Incoming hypothesis + finalized phrase + turn.end
+    ws1.receiveText(buildAzureWsTextMessage({ Path: 'speech.hypothesis' }, JSON.stringify({ Text: '今天天' })));
+    ws1.receiveText(buildAzureWsTextMessage({ Path: 'speech.hypothesis' }, JSON.stringify({ Text: '今天天气' })));
+    assert.deepEqual(partials, ['今天天', '今天天气']);
+
+    const finishPromise = s1.finish({ timeoutMs: 1000 });
+    await flushMicrotasks();
+
+    // Remaining 3rd chunk + empty EOF frame should have been sent.
+    assert.equal(ws1.sent.length, 6);
+    assert.deepEqual(parseBinaryFrame(ws1.sent[4]).payload, Buffer.from([0x31, 0x32, 0x31, 0x32]));
+    assert.equal(parseBinaryFrame(ws1.sent[5]).payload.length, 0);
+    assert.deepEqual(decodeCalls, [2, 1]);
+
+    ws1.receiveText(buildAzureWsTextMessage(
+      { Path: 'speech.phrase' },
+      JSON.stringify({ RecognitionStatus: 'Success', DisplayText: '今天天气怎么样？' }),
+    ));
+    ws1.receiveText(buildAzureWsTextMessage({ Path: 'turn.end' }, '{}'));
+
+    const res1 = await finishPromise;
+    assert.deepEqual(res1, {
+      ok: true,
+      text: '今天天气怎么样？',
+      partialsCount: 2,
+      usedStreaming: true,
+    });
+    assert.equal(ws1.closed, true);
+
+    // Session 2 within cache window reuses tok-1 without calling issueToken again.
+    nowMs += 300_000;
+    const s2 = manager.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    assert.equal(tokenCalls, 1);
+    assert.equal(instances.length, 2);
+    const ws2 = instances[1];
+    assert.match(ws2.url, /Authorization=Bearer%20tok-1/);
+    ws2.open();
+    ws2.receiveText(buildAzureWsTextMessage(
+      { Path: 'speech.phrase' },
+      JSON.stringify({ RecognitionStatus: 'Success', NBest: [{ Display: '第二句测试' }] }),
+    ));
+    ws2.receiveText(buildAzureWsTextMessage({ Path: 'turn.end' }, '{}'));
+    const res2 = await s2.finish({ timeoutMs: 500 });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.text, '第二句测试');
+
+    // Session 3 inside 60s refresh margin refreshes token -> tok-2.
+    nowMs += 250_000; // total elapsed 550s >= 600s - 60s
+    const s3 = manager.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    assert.equal(tokenCalls, 2);
+    assert.match(instances[2].url, /Authorization=Bearer%20tok-2/);
+    s3.abort();
+  });
+
+  it('gracefully returns ok:false on token failure without unhandled rejections', async () => {
+    const { FakeWebSocket } = createFakeWebSocketClass();
+    const manager = createStreamingAsrManager({
+      speechProvider: {
+        async issueToken() {
+          throw new Error('token endpoint 500');
+        },
+      },
+      WebSocketImpl: FakeWebSocket,
+      logger: { warn() {} },
+    });
+
+    const session = manager.startSession({ audioFormat: 'pcm' });
+    session.pushChunk(Buffer.from([1, 2, 3, 4]));
+    const res = await session.finish({ timeoutMs: 300 });
+    assert.equal(res.ok, false);
+    assert.equal(res.text, '');
+    assert.equal(res.usedStreaming, true);
+    assert.match(res.reason, /token endpoint 500/);
+  });
+
+  it('gracefully returns ok:false on WS error, timeout, hypothesis-only close, and abort', async () => {
+    const { FakeWebSocket, instances } = createFakeWebSocketClass();
+    const manager = createStreamingAsrManager({
+      speechProvider: {
+        async issueToken() {
+          return { token: 'tok', region: 'eastus', expiresInSeconds: 600 };
+        },
+      },
+      WebSocketImpl: FakeWebSocket,
+      logger: { warn() {} },
+    });
+
+    // 1. WS error
+    const sErr = manager.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    instances[0].fail('network reset');
+    const errRes = await sErr.finish({ timeoutMs: 300 });
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.text, '');
+    assert.equal(errRes.reason, 'network reset');
+
+    // 2. Timeout when turn.end never arrives
+    const sTimeout = manager.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    instances[1].open();
+    const timeoutRes = await sTimeout.finish({ timeoutMs: 30 });
+    assert.equal(timeoutRes.ok, false);
+    assert.equal(timeoutRes.text, '');
+    assert.equal(timeoutRes.reason, 'timeout');
+    assert.equal(instances[1].closed, true);
+
+    // 3. Hypothesis-only close (no finalized speech.phrase) -> ok:false so HTTP fallback runs
+    const sPartialOnly = manager.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    instances[2].open();
+    instances[2].receiveText(buildAzureWsTextMessage({ Path: 'speech.hypothesis' }, JSON.stringify({ Text: '半截话' })));
+    instances[2].close();
+    const partialRes = await sPartialOnly.finish({ timeoutMs: 300 });
+    assert.equal(partialRes.ok, false);
+    assert.equal(partialRes.text, '');
+    assert.equal(partialRes.partialsCount, 1);
+
+    // 4. abort() resolves pending finish() immediately and closes WS safely
+    const sAbort = manager.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    instances[3].open();
+    const pendingFinish = sAbort.finish({ timeoutMs: 5000 });
+    await flushMicrotasks();
+    sAbort.abort();
+    const abortRes = await pendingFinish;
+    assert.equal(abortRes.ok, false);
+    assert.equal(abortRes.text, '');
+    assert.equal(abortRes.reason, 'aborted');
+    assert.equal(instances[3].closed, true);
+  });
+});
