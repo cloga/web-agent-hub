@@ -210,6 +210,50 @@ jobs:
               patched = patched.replace(old_epilogue, cache_code, 1)
               p.write_text(patched, encoding="utf-8")
               print("Patched xiaozhi-esp32/main/ota.cc with LAN-first OTA caching and 3x auto-retry.")
+
+          app_p = Path("/tmp/stackchan/firmware/xiaozhi-esp32/main/application.cc")
+          app_text = app_p.read_text(encoding="utf-8")
+          up_marker = "STACKCHAN_UPGRADE_VERSION_RETRY_PATCHED"
+          if up_marker not in app_text:
+              up_re = re.compile(
+                  r'bool\s+upgrade_success\s*=\s*Ota::Upgrade\(\s*upgrade_url\s*,[\s\S]*?\}\);\s*\n\s*'
+                  r'if\s*\(\s*!upgrade_success\s*\)\s*\{[\s\S]*?'
+                  r'Alert\(\s*Lang::Strings::ERROR\s*,\s*Lang::Strings::UPGRADE_FAILED\s*,'
+              )
+              up_repl = '''/* STACKCHAN_UPGRADE_VERSION_RETRY_PATCHED */
+    std::string ver_tag = version.empty() ? version_info : ("v" + version);
+    bool upgrade_success = false;
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        if (attempt > 1) {
+            std::string retry_msg = ver_tag + " Retry 2/2...";
+            ESP_LOGW(TAG, "Retrying firmware download (%s)", retry_msg.c_str());
+            display->SetChatMessage("system", retry_msg.c_str());
+            vTaskDelay(pdMS_TO_TICKS(2000));
+        }
+        upgrade_success = Ota::Upgrade(upgrade_url, [this, display, ver_tag](int progress, size_t speed) {
+            char buffer[96];
+            snprintf(buffer, sizeof(buffer), "%s %d%% %uKB/s", ver_tag.c_str(), progress, (unsigned)(speed / 1024));
+            Schedule([display, message = std::string(buffer)]() {
+                display->SetChatMessage("system", message.c_str());
+            });
+        });
+        if (upgrade_success) break;
+    }
+
+    if (!upgrade_success) {
+        // Upgrade failed, restart audio service and continue running
+        ESP_LOGE(TAG,
+                 "Firmware upgrade failed (%s), restarting audio service and continuing operation...",
+                 ver_tag.c_str());
+        audio_service_.Start();                              // Restart audio service
+        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);  // Restore power save level
+        std::string fail_msg = std::string(Lang::Strings::UPGRADE_FAILED) + " (" + ver_tag + ")";
+        Alert(Lang::Strings::ERROR, fail_msg.c_str(),'''
+              app_patched, n_up = up_re.subn(lambda _: up_repl, app_text, count=1)
+              if n_up != 1:
+                  raise SystemExit("Failed to patch UpgradeFirmware in xiaozhi-esp32/main/application.cc")
+              app_p.write_text(app_patched, encoding="utf-8")
+              print("Patched xiaozhi-esp32/main/application.cc with versioned OTA progress and 2x download retry.")
           PY
           fi
 

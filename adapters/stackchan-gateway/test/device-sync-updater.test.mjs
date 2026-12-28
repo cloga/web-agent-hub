@@ -712,7 +712,7 @@ test('flash-prebuilt helper and build-stackchan-firmware workflow contract', asy
   const p2 = patchIdleMotionHeaderSource(p1.source);
   assert.equal(p2.changed, false);
 
-  const { patchOtaRetrySource } = await import('../scripts/patch-firmware-ota-retry.mjs');
+  const { patchOtaRetrySource, patchApplicationUpgradeSource } = await import('../scripts/patch-firmware-ota-retry.mjs');
   const sampleOtaCc = [
     'NetworkResult<> Ota::CheckVersion() {',
     '    auto http = SetupHttp();',
@@ -734,6 +734,31 @@ test('flash-prebuilt helper and build-stackchan-firmware workflow contract', asy
   assert.match(ota1.source, /attempt <= 3/);
   const ota2 = patchOtaRetrySource(ota1.source);
   assert.equal(ota2.changed, false);
+
+  const sampleAppCc = [
+    'bool Application::UpgradeFirmware(const std::string& url, const std::string& version) {',
+    '    std::string upgrade_url = url;',
+    '    std::string version_info = version.empty() ? "(Manual upgrade)" : version;',
+    '    bool upgrade_success = Ota::Upgrade(upgrade_url, [this, display](int progress, size_t speed) {',
+    '        char buffer[32];',
+    '        snprintf(buffer, sizeof(buffer), "%d%% %uKB/s", progress, speed / 1024);',
+    '    });',
+    '    if (!upgrade_success) {',
+    '        audio_service_.Start();',
+    '        Alert(Lang::Strings::ERROR, Lang::Strings::UPGRADE_FAILED, "cancel", Lang::Sounds::OGG_EXCLAMATION);',
+    '        return false;',
+    '    }',
+    '    return true;',
+    '}',
+  ].join('\n');
+  const app1 = patchApplicationUpgradeSource(sampleAppCc);
+  assert.equal(app1.changed, true);
+  assert.match(app1.source, /STACKCHAN_UPGRADE_VERSION_RETRY_PATCHED/);
+  assert.match(app1.source, /attempt <= 2/);
+  assert.match(app1.source, /%s %d%% %uKB\/s/);
+  assert.match(app1.source, /fail_msg\.c_str\(\)/);
+  const app2 = patchApplicationUpgradeSource(app1.source);
+  assert.equal(app2.changed, false);
 });
 
 test('loadConfigFromEnv resolves gatewayRole (relay for private LAN, device for public URL) and hubDeviceSync sends role', async () => {

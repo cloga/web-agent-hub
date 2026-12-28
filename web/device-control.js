@@ -538,6 +538,10 @@
     badges.appendChild(createEl('span', 'device-pill', hwLabel));
     if (!isCamera && device.activeRelay?.online) badges.appendChild(createEl('span', 'device-pill', `LAN · ${String(device.activeRelay.displayName || device.activeRelay.hostId || 'LAN').trim()}`));
     if (device.version) badges.appendChild(createEl('span', 'device-pill is-version', `v${String(device.version).replace(/^v/i, '')}`));
+    if (!isCamera && device.cachedFirmware?.version) {
+      const fwVer = `v${String(device.cachedFirmware.version).replace(/^v/i, '')}`;
+      const fwPill = createEl('span', 'device-pill is-version', `FW ${fwVer}`); fwPill.title = `局域网已缓存固件 ${fwVer}（重启小机器人自动无线升级）`; badges.appendChild(fwPill);
+    }
     head.appendChild(badges);
     card.appendChild(head);
 

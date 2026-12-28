@@ -71,6 +71,7 @@ export function unpackGatewayBundle(bundleBuffer, targetDir) {
 export function createGatewaySupervisor({
   manifestUrl = '', currentDir = DEFAULT_GATEWAY_DIR, stateDir = DEFAULT_STATE_DIR,
   currentVersion = '', currentSha = '', pollIntervalMs = 5 * 60_000, crashWindowMs = 10_000,
+  otaDrainTimeoutMs = 120_000,
   fetchImpl = globalThis.fetch, spawnImpl = null, env = process.env, logger = console,
 } = {}) {
   const spawnFn = spawnImpl || nodeSpawn;
@@ -83,6 +84,22 @@ export function createGatewaySupervisor({
   let previousDir = '', previousSha = '', previousVersion = '', failedSha = '';
   let pendingUpgrade = false, stopping = false, swapping = false, checking = false;
   let child = null, spawnedAt = 0, pollTimer = null, restartTimer = null;
+  let activeOtaDownloads = 0;
+  const otaDrainWaiters = new Set();
+  const resolveOtaDrainWaiters = () => {
+    for (const fn of [...otaDrainWaiters]) { otaDrainWaiters.delete(fn); try { fn(); } catch {} }
+  };
+  const waitForOtaDrain = () => {
+    if (activeOtaDownloads <= 0 || !child) return Promise.resolve();
+    const waitMs = Math.max(100, Number(otaDrainTimeoutMs) || 120_000);
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; clearTimeout(t); otaDrainWaiters.delete(finish); resolve(); } };
+      otaDrainWaiters.add(finish);
+      const t = setTimeout(finish, waitMs);
+      t.unref?.();
+    });
+  };
 
   const updateStatus = {
     state: 'idle', currentVersion: activeVersion, currentSha: activeSha,
@@ -104,11 +121,16 @@ export function createGatewaySupervisor({
     spawnedAt = Date.now();
 
     proc.on?.('message', (msg) => {
-      if (msg && typeof msg === 'object' && msg.type === 'trigger_update') void checkForUpdate();
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'trigger_update') void checkForUpdate();
+      else if (msg.type === 'ota_transfer_state') {
+        activeOtaDownloads = Math.max(0, Math.floor(Number(msg.activeDownloads) || 0));
+        if (activeOtaDownloads === 0) resolveOtaDrainWaiters();
+      }
     });
 
     proc.on?.('exit', (code, signal) => {
-      if (child === proc) child = null;
+      if (child === proc) { child = null; activeOtaDownloads = 0; resolveOtaDrainWaiters(); }
       if (stopping || swapping) return;
       const uptimeMs = Date.now() - spawnedAt;
       if (pendingUpgrade && code !== 0 && uptimeMs < crashWindowMs && previousDir) {
@@ -175,6 +197,10 @@ export function createGatewaySupervisor({
       pendingUpgrade = true;
       syncStatus({ state: 'updated', lastUpdatedAt: new Date().toISOString(), lastError: null });
 
+      if (activeOtaDownloads > 0) {
+        logger.log?.(`[stackchan-supervisor] deferring hot-update swap while ${activeOtaDownloads} OTA download(s) are in progress...`);
+        await waitForOtaDrain();
+      }
       swapping = true;
       try { await stopChildGracefully(); } finally { swapping = false; }
       if (!stopping) spawnChild();
