@@ -1052,3 +1052,56 @@ test('Werewolf HUD MCP: emits self.screen.set_werewolf_hud on bind, step/narrati
   assert.equal(offHud.active, false);
   assert.equal(offHud.speaking_seat, 0);
 });
+
+test('Speaker gaze default: listen:start does NOT trigger self.camera.take_photo unless opted in', async (t) => {
+  const prevEnv = process.env.STACKCHAN_VISUAL_GAZE;
+  process.env.STACKCHAN_VISUAL_GAZE = 'true';
+  t.after(() => {
+    if (prevEnv === undefined) delete process.env.STACKCHAN_VISUAL_GAZE;
+    else process.env.STACKCHAN_VISUAL_GAZE = prevEnv;
+  });
+
+  // Explicit visualGazeTracking: false must override STACKCHAN_VISUAL_GAZE='true'
+  const gwOverride = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-nophoto-1',
+    controlToken: 'ctrl-nophoto-1',
+    visualGazeTracking: false,
+    speechProvider: createSpeechProvider({ provider: 'mock' }),
+  });
+  const addr1 = await gwOverride.start();
+  t.after(() => gwOverride.stop());
+
+  const dev1 = await connectMockStackChan({ port: addr1.port, path: '/ws', token: 'dev-nophoto-1', deviceId: 'sc-nophoto-1' });
+  t.after(() => dev1.close());
+  dev1.sendJson({ type: 'hello', version: 1, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000 } });
+  await dev1.waitForJson((m) => m.type === 'mcp' && m.payload?.method === 'initialize');
+  dev1.textMessages.length = 0;
+  dev1.sendJson({ type: 'listen', state: 'start' });
+  await new Promise((r) => setTimeout(r, 80));
+  const photoCalls1 = dev1.textMessages.filter((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.camera.take_photo');
+  assert.equal(photoCalls1.length, 0, 'visualGazeTracking:false must not trigger self.camera.take_photo even when env=true');
+
+  // Unset env + unset option -> default off on listen:start
+  delete process.env.STACKCHAN_VISUAL_GAZE;
+  const gwDefault = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-nophoto-2',
+    controlToken: 'ctrl-nophoto-2',
+    speechProvider: createSpeechProvider({ provider: 'mock' }),
+  });
+  const addr2 = await gwDefault.start();
+  t.after(() => gwDefault.stop());
+
+  const dev2 = await connectMockStackChan({ port: addr2.port, path: '/ws', token: 'dev-nophoto-2', deviceId: 'sc-nophoto-2' });
+  t.after(() => dev2.close());
+  dev2.sendJson({ type: 'hello', version: 1, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000 } });
+  await dev2.waitForJson((m) => m.type === 'mcp' && m.payload?.method === 'initialize');
+  dev2.textMessages.length = 0;
+  dev2.sendJson({ type: 'listen', state: 'start' });
+  await new Promise((r) => setTimeout(r, 80));
+  const photoCalls2 = dev2.textMessages.filter((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.camera.take_photo');
+  assert.equal(photoCalls2.length, 0, 'default listen:start must NOT trigger self.camera.take_photo');
+});
