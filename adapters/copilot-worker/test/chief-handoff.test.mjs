@@ -227,6 +227,8 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
   // Normal interactive direct chat: gets sensory device tools + request_human_decision + get_host_telemetry, handoff_to_chief, read_chief_handoff_result, and read_session_reference
   await dispatchTurn('s_direct_1', 't_direct_1', { prompt: 'Take over s_old', executionMode: 'autopilot' });
   assert.deepEqual(capturedTools[0].sort(), [
+    'ask_host_readonly',
+    'device_get_diagnostics',
     'device_move_head',
     'device_set_led',
     'device_set_volume',

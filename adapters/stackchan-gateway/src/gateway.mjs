@@ -13,6 +13,7 @@ import { speakToDevice as deliverSpeechToDevice, createHardwareController } from
 import { createSpeakerGazeController } from './speakerGaze.mjs';
 import { createStreamingAsrManager } from './streamingAsr.mjs';
 import { createAsrTelemetryStore, recordGatewayAsrTurn } from './asrTelemetry.mjs';
+import { createLogRingBuffer } from './logRing.mjs';
 import { createSpeakerProfileStore, DEFAULT_VOICEPRINT_MIN_SCORE } from './speakerProfile.mjs';
 import { createOnnxVoiceprintExtractor } from './onnxVoiceprint.mjs';
 import { createAudioFrontendFromOptions, createHighpassState } from './audioFrontend.mjs';
@@ -57,8 +58,9 @@ export function createStackChanGateway(options = {}) {
     version = '0.1.0', firmwareVersion = '', firmwareUrl = '', firmwareForce = false, getCachedFirmware = null, audioCodec = null,
     voicePromptHint = true,
     pipelineMode = 'agent', vad = null, downlinkPacing = true, downlinkPrebufferFrames = 3, handoffPostTurnDelayMs = 800,
-    updateStatus = null, getUpdateStatus = null, logger = console,
+    updateStatus = null, getUpdateStatus = null, logger: baseLogger = console,
   } = options;
+  const logRing = createLogRingBuffer({ baseLogger }), logger = logRing.logger;
 
   const cleanDeviceToken = String(deviceToken || '').trim();
   const cleanControlToken = String(controlToken || '').trim();
@@ -789,10 +791,8 @@ export function createStackChanGateway(options = {}) {
   });
 
   return {
-    start, stop, getStatus, getSpeechProvider, setSpeechProvider, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
-    speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf,
-    stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
-    stageShow, stageControl, getStageState: stage.getState,
-    address: () => httpServer.address(), handleHttpRequest, httpServer,
+    start, stop, getStatus, getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({ ok: true, audioFrontend: audioFrontend.getStatus(), lastDiagnostics: { ...lastDiagnostics }, telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(asrLimit) }, recentLogs: logRing.getRecent(logLimit) }), getSpeechProvider, setSpeechProvider, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
+    speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf, stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
+    stageShow, stageControl, getStageState: stage.getState, address: () => httpServer.address(), handleHttpRequest, httpServer,
   };
 }

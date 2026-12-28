@@ -147,6 +147,28 @@ export function createHubDeviceSync({
           }
           return { ok: true, triggered: true };
         }
+        case 'get_diagnostics': {
+          if (typeof gateway.getDiagnostics === 'function') {
+            return {
+              ok: true,
+              diagnostics: gateway.getDiagnostics({
+                logLimit: payload.logLimit ?? 40,
+                asrLimit: payload.asrLimit ?? 20,
+              }),
+            };
+          }
+          const st = gateway.getStatus();
+          return {
+            ok: true,
+            diagnostics: {
+              audioFrontend: st?.audioFrontend || null,
+              lastDiagnostics: st?.lastDiagnostics || null,
+              telemetry: st?.telemetry || null,
+              asrTelemetry: { summary: st?.asrTelemetry || null, recent: [] },
+              recentLogs: [],
+            },
+          };
+        }
         default:
           logger.warn?.(`[stackchan-device-sync] ignoring unknown remote command: ${type || '(empty)'}`);
           return { ok: false, error: `Unknown command: ${type}` };
@@ -201,6 +223,11 @@ export function createHubDeviceSync({
         volume: status?.volume ?? null,
         voiceCommands: status?.voiceCommands || null,
         telemetry: status?.telemetry || null,
+        diagnostics: {
+          audioFrontend: status?.audioFrontend || null,
+          lastDiagnostics: status?.lastDiagnostics || null,
+          asrTelemetry: status?.asrTelemetry || null,
+        },
         cachedFirmware: status?.cachedFirmware ?? null,
         updateStatus: status?.updateStatus ?? null,
         ...(needsConfigRestore ? { needsConfigRestore: true } : {}),
@@ -268,6 +295,7 @@ export function createHubDeviceSync({
             ...(typeof result?.frameCount === 'number' ? { frameCount: result.frameCount } : {}),
             ...(typeof result?.triggeredDeviceCapture === 'boolean' ? { triggeredDeviceCapture: result.triggeredDeviceCapture } : {}),
             ...(Array.isArray(result?.attachments) && result.attachments.length > 0 ? { attachments: result.attachments } : {}),
+            ...(result?.diagnostics && typeof result.diagnostics === 'object' ? { diagnostics: result.diagnostics } : {}),
             completedAt: new Date().toISOString(),
           });
           if (pendingCommandResults.length > 16) {

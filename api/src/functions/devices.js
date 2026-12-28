@@ -13,7 +13,7 @@ const { safeTokenEqual, normalizeMac, parseAllowedMacSet, selectStackChanRelayTa
 
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 const HOST_SENSORY_DEVICE_ACTIONS = new Set([
-  'capture_photo', 'move_head', 'set_led', 'set_volume', 'speak', 'bind_werewolf', 'unbind_werewolf',
+  'capture_photo', 'move_head', 'set_led', 'set_volume', 'speak', 'bind_werewolf', 'unbind_werewolf', 'get_diagnostics',
 ]);
 
 function readQuerySessionId(request) {

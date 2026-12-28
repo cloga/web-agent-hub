@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const {
-  ALLOWED_DEVICE_ROLES, sanitizeDeviceRole, sanitizeDeviceTelemetry,
+  ALLOWED_DEVICE_ROLES, sanitizeDeviceRole, sanitizeDeviceTelemetry, sanitizeDeviceDiagnostics,
   isLoopbackOrUnspecifiedHostname, isPrivateLanHostname, isPrivateLanUrl,
   isStackChanKind, isStackChanRelayDevice, cleanRelayDisplayName,
   projectLogicalDevices, selectRelayCommandTargets,
@@ -377,6 +377,7 @@ function projectDevice(record, now) {
     volume: sanitizeVolume(record.volume),
     voiceCommands: sanitizeVoiceCommands(record.voiceCommands),
     telemetry: sanitizeDeviceTelemetry(record.telemetry),
+    diagnostics: sanitizeDeviceDiagnostics(record.diagnostics),
     cachedFirmware: sanitizeCachedFirmware(record.cachedFirmware),
     updateStatus: record.updateStatus ?? null,
     lastSeenAt: record.lastSeenAt || '',
@@ -500,6 +501,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       volume: restoreConfig?.volume !== undefined ? restoreConfig.volume : sanitizeVolume(body?.volume),
       voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),
       telemetry: sanitizeDeviceTelemetry(body?.telemetry),
+      diagnostics: sanitizeDeviceDiagnostics(body?.diagnostics),
       cachedFirmware: sanitizeCachedFirmware(body?.cachedFirmware),
       updateStatus: sanitizeUpdateStatus(body?.updateStatus),
       authorizedGrant: existingGrant,

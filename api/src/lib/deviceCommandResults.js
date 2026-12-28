@@ -62,6 +62,44 @@ function sanitizeCommandResultAttachments(raw) {
   return out;
 }
 
+const MAX_DIAGNOSTICS_JSON_BYTES = 24 * 1024;
+
+function sanitizeDiagnosticsPayload(raw) {
+  if (!isPlainObject(raw)) return null;
+  const recentLogs = Array.isArray(raw.recentLogs)
+    ? raw.recentLogs.slice(-60).filter((l) => isPlainObject(l)).map((l) => ({
+      ts: sanitizeIso(l.ts) || '',
+      level: cleanText(l.level, 16) || 'info',
+      message: cleanText(l.message, 360),
+    })).filter((l) => l.message)
+    : [];
+  const out = {
+    ...(isPlainObject(raw.audioFrontend) ? { audioFrontend: raw.audioFrontend } : {}),
+    ...(isPlainObject(raw.lastDiagnostics) ? { lastDiagnostics: raw.lastDiagnostics } : {}),
+    ...(isPlainObject(raw.telemetry) ? { telemetry: raw.telemetry } : {}),
+    ...(isPlainObject(raw.asrTelemetry) ? {
+      asrTelemetry: {
+        summary: isPlainObject(raw.asrTelemetry.summary) ? raw.asrTelemetry.summary : null,
+        recent: Array.isArray(raw.asrTelemetry.recent) ? raw.asrTelemetry.recent.slice(0, 30) : [],
+      },
+    } : {}),
+    recentLogs,
+  };
+  try {
+    const serialized = JSON.stringify(out);
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_DIAGNOSTICS_JSON_BYTES) {
+      out.recentLogs = out.recentLogs.slice(-20);
+      if (out.asrTelemetry && Array.isArray(out.asrTelemetry.recent)) {
+        out.asrTelemetry.recent = out.asrTelemetry.recent.slice(0, 10);
+      }
+      out.truncated = true;
+    }
+  } catch {
+    return null;
+  }
+  return out;
+}
+
 function sanitizeCommandResultsInput(raw, now = Date.now()) {
   if (!Array.isArray(raw)) return [];
   const out = [];
@@ -78,6 +116,7 @@ function sanitizeCommandResultsInput(raw, now = Date.now()) {
     const frameCountRaw = Number(inner.frameCount);
     const frameCount = Number.isFinite(frameCountRaw) && frameCountRaw >= 0 ? Math.round(frameCountRaw) : undefined;
     const attachments = sanitizeCommandResultAttachments(inner.attachments);
+    const diagnostics = sanitizeDiagnosticsPayload(inner.diagnostics);
     const completedAt = sanitizeIso(entry.completedAt) || new Date(now).toISOString();
     out.push({
       commandId,
@@ -88,6 +127,7 @@ function sanitizeCommandResultsInput(raw, now = Date.now()) {
       ...(frameCount !== undefined ? { frameCount } : {}),
       ...(typeof inner.triggeredDeviceCapture === 'boolean' ? { triggeredDeviceCapture: inner.triggeredDeviceCapture } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
+      ...(diagnostics ? { diagnostics } : {}),
       completedAt,
     });
   }
