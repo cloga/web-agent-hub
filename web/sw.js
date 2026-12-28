@@ -44,6 +44,132 @@ function createOfflineResponse() {
   });
 }
 
+function parsePushPayload(data) {
+  if (!data) return {};
+  if (typeof data.json === 'function') {
+    try {
+      const parsed = data.json();
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {
+      // Fall back to plain text payload.
+    }
+  }
+  if (typeof data.text === 'function') {
+    try {
+      const text = String(data.text() || '').trim();
+      return text ? { body: text } : {};
+    } catch {
+      return {};
+    }
+  }
+  return typeof data === 'object' ? data : {};
+}
+
+function sanitizeNotificationUrl(rawUrl, sessionId, scopeOrigin) {
+  const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+  const fallback = sid ? `/?session=${encodeURIComponent(sid)}` : '/';
+  if (typeof rawUrl !== 'string') return fallback;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return fallback;
+  if (
+    trimmed.startsWith('//')
+    || trimmed.startsWith('/\\')
+    || trimmed.includes('\\')
+    || /[\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    return fallback;
+  }
+  let base;
+  try {
+    base = new URL(typeof scopeOrigin === 'string' && scopeOrigin.trim() ? scopeOrigin.trim() : 'https://hub.invalid');
+  } catch {
+    return fallback;
+  }
+  if (base.protocol !== 'http:' && base.protocol !== 'https:') return fallback;
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed, base.origin);
+  } catch {
+    return fallback;
+  }
+  if (parsed.protocol !== base.protocol || parsed.origin !== base.origin) return fallback;
+  if (!parsed.pathname.startsWith('/') || parsed.pathname.startsWith('//')) return fallback;
+
+  const lowerPath = (parsed.pathname.replace(/\/+$/, '') || '/').toLowerCase();
+  if (lowerPath === '/embed' || lowerPath === '/embed.html' || lowerPath.startsWith('/embed/')) return fallback;
+
+  const candidate = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  if (!candidate.startsWith('/') || candidate.startsWith('//')) return fallback;
+  try {
+    const reparsed = new URL(candidate, base.origin);
+    if (reparsed.origin !== base.origin || reparsed.protocol !== base.protocol) return fallback;
+  } catch {
+    return fallback;
+  }
+  return candidate;
+}
+
+function buildPushNotification(payload, scopeOrigin = '') {
+  const data = payload && typeof payload === 'object' ? payload : {};
+  const sessionId = typeof data.sessionId === 'string' ? data.sessionId.trim() : '';
+  const kind = typeof data.kind === 'string' && data.kind.trim() ? data.kind.trim() : 'alert';
+  const title = typeof data.title === 'string' && data.title.trim() ? data.title.trim() : 'Manifest';
+  const body = typeof data.body === 'string' ? data.body : '';
+  const tag = typeof data.tag === 'string' && data.tag.trim()
+    ? data.tag.trim()
+    : (sessionId ? `wah:${kind}:${sessionId}` : `wah:${kind}`);
+  const url = sanitizeNotificationUrl(data.url, sessionId, scopeOrigin);
+  return {
+    title,
+    options: {
+      body,
+      tag,
+      renotify: true,
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      data: { sessionId, kind, url },
+    },
+  };
+}
+
+async function handleNotificationClick(event, clientsApi, scopeOrigin) {
+  const notification = event && event.notification;
+  if (notification && typeof notification.close === 'function') {
+    notification.close();
+  }
+  const data = (notification && notification.data && typeof notification.data === 'object') ? notification.data : {};
+  const sessionId = typeof data.sessionId === 'string' ? data.sessionId.trim() : '';
+  const targetUrl = sanitizeNotificationUrl(data.url, sessionId, scopeOrigin);
+  if (!clientsApi || typeof clientsApi.matchAll !== 'function') return { action: 'noop', sessionId };
+
+  const allClients = await clientsApi.matchAll({ type: 'window', includeUncontrolled: true });
+  const existing = (Array.isArray(allClients) ? allClients : []).find((client) => {
+    if (!client || typeof client.url !== 'string') return false;
+    try {
+      const u = new URL(client.url);
+      if (scopeOrigin && u.origin !== scopeOrigin) return false;
+      return u.pathname !== '/embed' && u.pathname !== '/embed.html';
+    } catch {
+      return false;
+    }
+  });
+
+  if (existing) {
+    if (typeof existing.focus === 'function') await existing.focus();
+    if (typeof existing.postMessage === 'function') {
+      existing.postMessage({ type: 'HUB_FOCUS_SESSION', sessionId });
+    }
+    return { action: 'focused', sessionId };
+  }
+
+  if (typeof clientsApi.openWindow === 'function') {
+    await clientsApi.openWindow(targetUrl);
+    return { action: 'opened', sessionId, url: targetUrl };
+  }
+  return { action: 'noop', sessionId };
+}
+
 if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') {
   self.addEventListener('install', (event) => {
     event.waitUntil((async () => {
@@ -94,6 +220,20 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
       }
     })());
   });
+
+  self.addEventListener('push', (event) => {
+    const scopeOrigin = self.location?.origin || '';
+    const payload = parsePushPayload(event && event.data);
+    const { title, options } = buildPushNotification(payload, scopeOrigin);
+    if (self.registration && typeof self.registration.showNotification === 'function') {
+      event.waitUntil(self.registration.showNotification(title, options));
+    }
+  });
+
+  self.addEventListener('notificationclick', (event) => {
+    const scopeOrigin = self.location?.origin || '';
+    event.waitUntil(handleNotificationClick(event, self.clients, scopeOrigin));
+  });
 }
 
 if (typeof globalThis !== 'undefined') {
@@ -102,5 +242,9 @@ if (typeof globalThis !== 'undefined') {
     PRECACHE_URLS,
     shouldHandleRequest,
     createOfflineResponse,
+    parsePushPayload,
+    sanitizeNotificationUrl,
+    buildPushNotification,
+    handleNotificationClick,
   };
 }

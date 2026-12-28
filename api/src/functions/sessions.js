@@ -1348,10 +1348,12 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
   }
   const previousQueuedMessage = options.preparedUserMessage || (options.messageCreatedAt
     ? await store.getMessage(sessionId, `m_${options.turnId}`) : null);
+  const clientMessageId = require('../lib/cloudAgentSanitizers').sanitizeClientMessageId(body.clientMessageId || body.optimisticId);
   const messageIdentity = {
     ...(options.turnId ? { messageId: `m_${options.turnId}` } : {}),
     ...(options.messageCreatedAt ? { createdAt: options.messageCreatedAt } : {}),
     ...(previousQueuedMessage?.seq ? { seq: previousQueuedMessage.seq } : {}),
+    ...(clientMessageId ? { clientMessageId, optimisticId: clientMessageId } : {}),
   };
   if (session.isSuperMaster && session.memberId !== member.memberId) {
     return { status: 403, jsonBody: { error: 'Only the Super Master owner may send or migrate this session.' } };

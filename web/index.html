@@ -41,6 +41,7 @@
     <link rel="stylesheet" href="/device-control.css" />
     <link rel="stylesheet" href="/capability-vault.css" />
     <link rel="stylesheet" href="/human-decisions-ui.css" />
+    <link rel="stylesheet" href="/today-view.css" />
   </head>
   <body>
     <div id="boot-view" class="boot-view" role="status" aria-live="polite">
@@ -366,6 +367,9 @@
             <div class="sidebar-footer-actions">
               <button id="pwa-install-btn" type="button" class="footer-icon-btn hidden" title="安装应用" aria-label="安装应用" disabled>
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+              </button>
+              <button id="today-digest-open" type="button" class="footer-icon-btn" title="今日摘要" aria-label="今日摘要" aria-haspopup="dialog">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="17" rx="2"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
               </button>
               <button id="tool-telemetry-open" type="button" class="footer-icon-btn" title="工具遥测" aria-label="工具遥测" aria-haspopup="dialog">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 19h16M7 15v-4m5 4V5m5 10V8"/></svg>
@@ -1683,6 +1687,9 @@
     <script src="/human-decisions-ui.js" defer></script>
     <script src="/capability-vault.js" defer></script>
     <script src="/snapshot-delta.js" defer></script>
+    <script src="/thread-ledger.js" defer></script>
+    <script src="/phone-alert-gate.js" defer></script>
+    <script src="/today-view.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>

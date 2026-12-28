@@ -1,0 +1,252 @@
+.today-digest-panel {
+  box-sizing: border-box;
+  width: min(640px, calc(100% - 20px));
+  max-height: min(86dvh, 760px);
+  margin: auto;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.today-digest-panel::backdrop {
+  background: rgba(0, 0, 0, 0.48);
+}
+
+.today-digest-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.today-digest-heading h2 {
+  margin: 0;
+  font-size: 1.08rem;
+  min-width: 0;
+}
+
+.today-digest-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.today-digest-panel button {
+  flex: 0 0 auto;
+  min-height: 34px;
+}
+
+.today-digest-controls button[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--surface-muted);
+}
+
+.today-digest-status {
+  margin: 8px 0;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.today-digest-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.today-running-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+
+.today-running-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--online);
+}
+
+.today-running-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--online);
+  flex: 0 0 7px;
+}
+
+.today-bucket {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.today-bucket-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.today-bucket-count {
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+
+.today-item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.today-item-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.today-item-btn:hover {
+  border-color: var(--accent);
+  background: var(--surface-muted);
+}
+
+.today-item-btn.is-attention {
+  border-left: 3px solid var(--danger);
+}
+
+.today-item-btn.is-running {
+  border-left: 3px solid var(--online);
+}
+
+.today-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.today-item-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.today-item-time {
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.today-item-summary {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.today-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.today-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  background: var(--surface);
+}
+
+.today-chip.is-danger {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.today-chip.is-attention {
+  color: var(--attention);
+  border-color: var(--attention);
+}
+
+.today-quiet-details {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  background: var(--bg);
+}
+
+.today-quiet-details summary {
+  cursor: pointer;
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  color: var(--text-muted);
+  list-style: none;
+}
+
+.today-quiet-details summary::-webkit-details-marker {
+  display: none;
+}
+
+.today-quiet-details[open] .today-item-list {
+  margin-top: 8px;
+}
+
+.today-empty-hint {
+  margin: 2px 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+@media (max-width: 768px) {
+  .today-digest-panel {
+    width: calc(100% - 16px);
+    padding: 12px;
+  }
+}

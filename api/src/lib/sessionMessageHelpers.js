@@ -25,6 +25,7 @@ const { getStore } = require('./store');
 const { sendToGroup } = require('./webPubSub');
 const { isLeadTriageHandbackMessage } = require('./leadTriage');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
+const { sanitizeClientMessageId } = require('./cloudAgentSanitizers');
 
 function buildGroupTimelinePayload(ctx, participantId) {
   if (!ctx || typeof ctx !== 'object') return null;
@@ -298,4 +299,5 @@ module.exports = {
   resolveReplyToContext,
   buildPromptWithReplyQuote,
   createListMessagesHandler,
+  sanitizeClientMessageId,
 };
