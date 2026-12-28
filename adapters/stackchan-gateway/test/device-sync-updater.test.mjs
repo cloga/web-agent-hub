@@ -747,5 +747,40 @@ test('loadConfigFromEnv resolves gatewayRole (relay for private LAN, device for 
   const res = await sync.beat();
   assert.equal(res.ok, true);
   assert.equal(capturedBody.role, 'relay');
+
+  // hubDeviceSync immediately reports commandResults via follow-up heartbeat
+  const hbBodies = [];
+  const syncAck = createHubDeviceSync({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'tok-1',
+    deviceId: 'stackchan-dell-7400',
+    role: 'relay',
+    lanUrl: 'http://192.168.1.50:18790',
+    gateway: {
+      getStatus: () => ({ connectedDevices: [], volume: 70 }),
+      capturePhoto: async () => ({
+        ok: true,
+        frameCount: 1,
+        triggeredDeviceCapture: true,
+        sessionId: 's_1',
+        attachments: [{ attachmentId: 'att_1', filename: 'desk.jpg', mime: 'image/jpeg', size: 12, url: '/api/attachments/owner/att_1' }],
+      }),
+    },
+    fetchImpl: async (_url, init) => {
+      const parsed = JSON.parse(init.body);
+      hbBodies.push(parsed);
+      const commands = hbBodies.length === 1
+        ? [{ commandId: 'cmd_photo_1', action: 'capture_photo', payload: { sessionId: 's_1', uploadToHub: true } }]
+        : [];
+      return { ok: true, status: 200, json: async () => ({ ok: true, commands }) };
+    },
+    logger: { warn() {} },
+  });
+  await syncAck.beat();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(hbBodies.length, 2);
+  assert.equal(hbBodies[1].commandResults[0].commandId, 'cmd_photo_1');
+  assert.equal(hbBodies[1].commandResults[0].frameCount, 1);
+  assert.equal(hbBodies[1].commandResults[0].attachments[0].url, '/api/attachments/owner/att_1');
 });
 

@@ -4,7 +4,10 @@ const { app } = require('@azure/functions');
 const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessAgentNode, findMemberById } = require('../lib/auth');
 const { ROLES, sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
-const { sanitizeDeviceId, sanitizeCommandPayload, recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, listDevices, projectLogicalDevices, dispatchDeviceCommand, deleteDevice } = require('../lib/deviceRegistry');
+const {
+  CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeDeviceId, sanitizeCommandPayload, recordDeviceHeartbeat, getDevice,
+  getDeviceAuthorizedGrant, getDeviceCommandResult, listDevices, projectLogicalDevices, dispatchDeviceCommand, deleteDevice,
+} = require('../lib/deviceRegistry');
 const { validateAndBuildDeviceGrant } = require('../lib/deviceGatewayAuth');
 const { safeTokenEqual, normalizeMac, parseAllowedMacSet, selectStackChanRelayTarget, buildHubOtaResponse } = require('../lib/deviceOtaRouter');
 
@@ -173,6 +176,21 @@ async function handlePostDeviceCommand(request) {
     authorizedGame = null;
   }
 
+  let captureUploadGrant;
+  if (body.action === 'capture_photo') {
+    const captureSid = sanitizeId(effectivePayload?.sessionId || '');
+    if (captureSid) {
+      const targetSess = typeof store.getSession === 'function' ? await store.getSession(captureSid).catch(() => null) : null;
+      if (targetSess && !targetSess.archivedAt && (member.role === ROLES.OWNER || targetSess.memberId === member.memberId)) {
+        captureUploadGrant = {
+          memberId: targetSess.memberId || member.memberId,
+          sessionId: captureSid,
+          expiresAt: new Date(Date.now() + CAPTURE_UPLOAD_GRANT_TTL_MS).toISOString(),
+        };
+      }
+    }
+  }
+
   const [allDevices, agentNodes] = await Promise.all([
     listDevices(store),
     typeof store.listAgentNodes === 'function' ? store.listAgentNodes().catch(() => []) : [],
@@ -193,6 +211,7 @@ async function handlePostDeviceCommand(request) {
     accessibleRelayIds,
     ...(authorizedGrant !== undefined ? { authorizedGrant } : {}),
     ...(authorizedGame !== undefined ? { authorizedGame } : {}),
+    ...(captureUploadGrant !== undefined ? { captureUploadGrant } : {}),
   });
   if (!result.ok) {
     return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error } };
@@ -207,6 +226,35 @@ async function handlePostDeviceCommand(request) {
       ...(Array.isArray(result.targetDeviceIds) ? { targetDeviceIds: result.targetDeviceIds } : {}),
     },
   };
+}
+
+async function handleGetDeviceCommandResult(request) {
+  const store = getStore();
+  const caller = await resolveCallerMemberForDevices(request, store);
+  if (!caller) return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
+  const { member } = caller;
+  const deviceId = request.params?.deviceId || '';
+  const commandId = request.params?.commandId || '';
+  if (!sanitizeDeviceId(deviceId)) return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid deviceId.' } };
+  const device = await getDevice(store, deviceId);
+  if (!device) return { status: 404, headers: NO_STORE_HEADERS, jsonBody: { error: 'Device not found.' } };
+
+  const [allDevices, agentNodes] = await Promise.all([
+    listDevices(store),
+    typeof store.listAgentNodes === 'function' ? store.listAgentNodes().catch(() => []) : [],
+  ]);
+  const nodeMap = new Map((Array.isArray(agentNodes) ? agentNodes : []).map((n) => [n.agentId, n]));
+  if (!canMemberAccessAgentNode(member, device.hostId, nodeMap.get(device.hostId) || null)) {
+    return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Forbidden' } };
+  }
+  const accessibleRelayIds = new Set(
+    allDevices
+      .filter((d) => canMemberAccessAgentNode(member, d.hostId, nodeMap.get(d.hostId) || null))
+      .map((d) => d.deviceId),
+  );
+  const res = await getDeviceCommandResult(store, { deviceId, commandId, accessibleRelayIds });
+  if (!res.ok) return { status: res.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: res.error } };
+  return { status: 200, headers: NO_STORE_HEADERS, jsonBody: res };
 }
 
 async function handleDeleteDevice(request) {
@@ -312,6 +360,13 @@ app.http('postDeviceCommand', {
   handler: handlePostDeviceCommand,
 });
 
+app.http('getDeviceCommandResult', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'devices/{deviceId}/commands/{commandId}',
+  handler: handleGetDeviceCommandResult,
+});
+
 app.http('deleteDevice', {
   methods: ['DELETE'],
   authLevel: 'anonymous',
@@ -330,6 +385,7 @@ module.exports = {
   handlePostDeviceHeartbeat,
   handleGetDevices,
   handlePostDeviceCommand,
+  handleGetDeviceCommandResult,
   handleDeleteDevice,
   handleDeviceOtaBootstrap,
 };

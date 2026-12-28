@@ -34,6 +34,7 @@ export function createHubDeviceSync({
   let inFlight = false;
   let stopped = false;
   let configRestored = false;
+  let pendingCommandResults = [];
 
   async function applyRestoreConfig(cfg) {
     if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return false;
@@ -130,7 +131,7 @@ export function createHubDeviceSync({
     }
   }
 
-  async function beat() {
+  async function beat({ isFollowup = false } = {}) {
     if (!configured) return { ok: false, skipped: true, reason: 'not_configured' };
     if (!gateway || typeof gateway.getStatus !== 'function') {
       return { ok: false, skipped: true, reason: 'no_gateway' };
@@ -145,10 +146,12 @@ export function createHubDeviceSync({
     );
     abortTimer.unref?.();
 
+    let shouldAckFollowup = false;
     try {
       const status = gateway.getStatus();
       const hasLocalBinding = Boolean(status?.computeBinding?.hostId || status?.activeSession?.sessionId);
       const needsConfigRestore = !configRestored && !hasLocalBinding;
+      const resultsToSend = pendingCommandResults.slice(0, 8);
       const body = {
         deviceId: resolvedDeviceId,
         displayName: resolvedDisplayName,
@@ -169,6 +172,7 @@ export function createHubDeviceSync({
         voiceCommands: status?.voiceCommands || null,
         updateStatus: status?.updateStatus ?? null,
         ...(needsConfigRestore ? { needsConfigRestore: true } : {}),
+        ...(resultsToSend.length > 0 ? { commandResults: resultsToSend } : {}),
       };
 
       const res = await fetchImpl(`${baseUrl}/api/devices/heartbeat`, {
@@ -185,6 +189,10 @@ export function createHubDeviceSync({
       if (!res.ok) {
         logger.warn?.(`[stackchan-device-sync] heartbeat rejected with HTTP ${res.status}`);
         return { ok: false, status: res.status };
+      }
+
+      if (resultsToSend.length > 0) {
+        pendingCommandResults = pendingCommandResults.slice(resultsToSend.length);
       }
 
       let data = {};
@@ -204,7 +212,26 @@ export function createHubDeviceSync({
       for (const cmd of commands) {
         if (stopped) break;
         const result = await executeCommand(cmd);
-        results.push({ id: cmd?.id || null, type: cmd?.type || cmd?.action || '', result });
+        const commandId = String(cmd?.commandId || cmd?.id || '').trim();
+        const action = String(cmd?.type || cmd?.action || '').trim();
+        results.push({ id: commandId || null, type: action, result });
+        if (commandId) {
+          pendingCommandResults.push({
+            commandId,
+            action,
+            ok: result?.ok !== false,
+            ...(result?.error ? { error: String(result.error).slice(0, 240) } : {}),
+            ...(result?.sessionId ? { sessionId: String(result.sessionId) } : {}),
+            ...(typeof result?.frameCount === 'number' ? { frameCount: result.frameCount } : {}),
+            ...(typeof result?.triggeredDeviceCapture === 'boolean' ? { triggeredDeviceCapture: result.triggeredDeviceCapture } : {}),
+            ...(Array.isArray(result?.attachments) && result.attachments.length > 0 ? { attachments: result.attachments } : {}),
+            completedAt: new Date().toISOString(),
+          });
+          if (pendingCommandResults.length > 16) {
+            pendingCommandResults = pendingCommandResults.slice(-16);
+          }
+          shouldAckFollowup = true;
+        }
       }
       return { ok: true, executedCount: results.length, results };
     } catch (err) {
@@ -213,6 +240,9 @@ export function createHubDeviceSync({
     } finally {
       clearTimeout(abortTimer);
       inFlight = false;
+      if (!isFollowup && shouldAckFollowup && !stopped && pendingCommandResults.length > 0) {
+        void beat({ isFollowup: true });
+      }
     }
   }
 

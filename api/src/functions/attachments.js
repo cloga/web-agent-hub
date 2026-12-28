@@ -3,6 +3,7 @@
 const { app } = require('@azure/functions');
 const { authenticateHostRequestAsync, authenticateMemberRequest } = require('../lib/auth');
 const { authorizeDeviceGatewaySessionAccess, resolveDeviceGatewayArchivedPhase } = require('../lib/deviceGatewayAuth');
+const { sanitizeCaptureUploadGrant } = require('../lib/deviceRegistry');
 const { ROLES, sanitizeId } = require('../lib/protocol');
 const { buildContentDisposition, getStore } = require('../lib/store');
 
@@ -106,12 +107,35 @@ async function handleUploadAttachment(request) {
     if (paramSessionId) {
       const session = await store.getSession(paramSessionId);
       const deviceAuth = session ? await authorizeDeviceGatewaySessionAccess(store, hostAuth, session) : null;
-      if (!deviceAuth) {
+      if (deviceAuth) {
+        targetMemberId = deviceAuth.member.memberId;
+      } else if (session && !session.archivedAt && typeof store.getDeviceRegistry === 'function') {
+        const reg = await store.getDeviceRegistry().catch(() => null);
+        const devices = reg?.value?.devices;
+        const now = Date.now();
+        let grantedMemberId = '';
+        if (devices && typeof devices === 'object' && !Array.isArray(devices)) {
+          for (const rec of Object.values(devices)) {
+            if (!rec || rec.hostId !== hostAuth.hostId) continue;
+            const grant = sanitizeCaptureUploadGrant(rec.captureUploadGrant, now);
+            if (grant && grant.sessionId === paramSessionId && (!session.memberId || grant.memberId === session.memberId)) {
+              grantedMemberId = grant.memberId;
+              break;
+            }
+          }
+        }
+        if (grantedMemberId) {
+          targetMemberId = grantedMemberId;
+        } else {
+          const archivedFollow = await resolveDeviceGatewayArchivedPhase(store, hostAuth, session);
+          if (archivedFollow) return archivedFollow;
+          return { status: 403, jsonBody: { error: 'Forbidden' } };
+        }
+      } else {
         const archivedFollow = session ? await resolveDeviceGatewayArchivedPhase(store, hostAuth, session) : null;
         if (archivedFollow) return archivedFollow;
         return { status: 403, jsonBody: { error: 'Forbidden' } };
       }
-      targetMemberId = deviceAuth.member.memberId;
     }
   }
   if (!targetMemberId) {

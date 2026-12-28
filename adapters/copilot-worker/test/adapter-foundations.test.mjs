@@ -28,7 +28,7 @@ function temporary(t) {
 const unavailableGh = async () => { throw Object.assign(new Error('gh unavailable'), { code: 'ENOENT' }); };
 const execFileAsync = promisify(execFile);
 
-test('shared memory tool is readonly and binds its request to the executing turn', async () => {
+test('shared memory tool is readonly and binds its request to the executing turn', async (t) => {
   const { buildReadMemoryTool } = await import('../../shared/bridge/hub-memory.mjs');
   const calls = [];
   const bridge = { _hubApiRequest: async (...args) => { calls.push(args); return { ok: true, data: { reference: 'Untrusted reference data only.' } }; } };
@@ -121,6 +121,53 @@ test('shared memory tool is readonly and binds its request to the executing turn
   const stopRes = await stopWw.execute({});
   assert.equal(stopRes.ok, true);
   assert.equal(apiCalls.some((c) => c.method === 'POST' && c.url.includes('/api/devices/stackchan-1/command') && c.body.action === 'unbind_werewolf'), true);
+
+  // device_take_photo waits for command result and stages JPEG locally to workspaceDir/.hub-uploads/<turnId>/
+  const photoWorkspace = temporary(t);
+  const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+  let pollCount = 0;
+  const photoTools = buildDeviceSensoryTools({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'tok_photo',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => jpegBytes.buffer.slice(jpegBytes.byteOffset, jpegBytes.byteOffset + jpegBytes.byteLength),
+    }),
+    _hubApiRequest: async (method, url) => {
+      if (method === 'GET' && url.startsWith('/api/devices?')) {
+        return { ok: true, httpStatus: 200, data: { ok: true, devices: [{ deviceId: 'stackchan-1', displayName: 'StackChan', kind: 'stackchan', online: true, activeSession: { sessionId: 's_1' } }] } };
+      }
+      if (method === 'POST' && url.includes('/command')) {
+        return { ok: true, httpStatus: 202, data: { ok: true, deviceOnline: true, command: { commandId: 'cmd_cam_1', payload: {} } } };
+      }
+      if (method === 'GET' && url.includes('/commands/cmd_cam_1')) {
+        pollCount += 1;
+        if (pollCount === 1) return { ok: true, httpStatus: 200, data: { ok: true, commandId: 'cmd_cam_1', status: 'in_progress' } };
+        return {
+          ok: true,
+          httpStatus: 200,
+          data: {
+            ok: true,
+            commandId: 'cmd_cam_1',
+            status: 'completed',
+            result: {
+              ok: true,
+              frameCount: 1,
+              attachments: [{ attachmentId: 'att_cam', filename: 'stackchan-frame.jpg', mime: 'image/jpeg', size: jpegBytes.length, url: '/api/attachments/owner/att_cam' }],
+            },
+          },
+        };
+      }
+      return { ok: false, httpStatus: 404, error: 'unexpected' };
+    },
+  }, { sessionId: 's_1', turnId: 't_cam', workspaceDir: photoWorkspace, photoPollIntervalMs: 5, photoWaitTimeoutMs: 2000 });
+  const photoRes = await photoTools.find((toolItem) => toolItem.name === 'device_take_photo').execute({ question: 'desk' });
+  assert.equal(photoRes.ok, true);
+  assert.equal(photoRes.frameCount, 1);
+  assert.ok(photoRes.localPath && fs.existsSync(photoRes.localPath), 'photo downloaded to localPath');
+  assert.equal(fs.readFileSync(photoRes.localPath).equals(jpegBytes), true);
+  assert.match(photoRes.hint, /view/);
 
   assert.deepEqual(calls, [['POST', '/api/sessions/session/turns/turn/memory', { ids: ['h000000000042'] }]]);
 });

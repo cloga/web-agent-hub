@@ -343,19 +343,20 @@ export function createStackChanGateway(options = {}) {
     return res;
   }
 
-  async function capturePhoto({ seconds = 15, maxFrames = maxKeyframesPerTurn, question = '', prompt = '', sessionId = '', uploadToHub = false, deviceId = '' } = {}) {
+  async function capturePhoto({ seconds = 15, maxFrames = maxKeyframesPerTurn, question = '', prompt = '', sessionId = '', uploadToHub = false, deviceId = '', timeoutMs = 12_000 } = {}) {
     let frames = [], triggeredDeviceCapture = false;
     const targets = selectTargetDevices(deviceId);
     if (targets.length > 0 && targets[0].mcpSupported) {
       const startedAt = Date.now();
       triggeredDeviceCapture = hardwareCtrl.requestMcpPhoto(targets[0], question || prompt);
-      for (let i = 0; i < 40 && frames.length === 0; i += 1) { await sleep(60); frames = visionBuffer.sampleFrames({ seconds, maxFrames }).filter((f) => f.ts >= startedAt); }
+      if (triggeredDeviceCapture) frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs });
     }
     if (frames.length === 0) frames = visionBuffer.sampleFrames({ seconds, maxFrames });
     if (frames.length === 0 && targets.length > 0 && !targets[0].mcpSupported && supportsStackChanFrames(targets[0])) {
+      const startedAt = Date.now();
       triggeredDeviceCapture = true;
       targets[0].conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.AIMED_TAKE_PHOTO));
-      for (let i = 0; i < 10 && frames.length === 0; i += 1) { await sleep(50); frames = visionBuffer.sampleFrames({ seconds, maxFrames }); }
+      frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs: Math.min(timeoutMs, 3000) });
     }
     const result = {
       ok: true,
@@ -596,7 +597,11 @@ export function createStackChanGateway(options = {}) {
           frame_duration: device.audioFrameDurationMs || 60,
         },
       }));
-      if (device.mcpSupported) { hardwareCtrl.initMcp(device); hardwareCtrl.syncDevice(device); }
+      if (device.mcpSupported) {
+        const h = !visionUrl ? String(device.conn?.req?.headers?.host || '').trim() : '';
+        const fb = h && !/^(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(?::\d+)?$/i.test(h) ? `${String(device.conn?.req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https' ? 'https' : 'http'}://${h}/vision/explain` : '';
+        hardwareCtrl.initMcp(device, fb); hardwareCtrl.syncDevice(device);
+      }
     } else if (msg.type === 'session' && msg.action === 'bind') {
       const bound = sessionRouter.bindSession(msg.sessionId || msg.alias || '', {
         alias: msg.sessionId && msg.alias ? msg.alias : '',

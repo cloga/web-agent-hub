@@ -14,6 +14,12 @@ const {
   selectRelayCommandTargets,
 } = require('./deviceRelayProjection');
 const { createCommandPayloadSanitizer } = require('./deviceCommandSanitizer');
+const {
+  CAPTURE_UPLOAD_GRANT_TTL_MS,
+  sanitizeCaptureUploadGrant,
+  mergeCommandResults,
+  findCommandResultInRecords,
+} = require('./deviceCommandResults');
 
 const DEVICE_ONLINE_WINDOW_MS = 45_000;
 const MAX_DEVICES = 32;
@@ -497,6 +503,8 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       updateStatus: sanitizeUpdateStatus(body?.updateStatus),
       authorizedGrant: existingGrant,
       authorizedGame: sanitizeAuthorizedGame(existing?.authorizedGame),
+      captureUploadGrant: sanitizeCaptureUploadGrant(existing?.captureUploadGrant, now),
+      commandResults: mergeCommandResults(existing?.commandResults, body?.commandResults, now),
       desiredConfig: inheritedDesired,
       lastSeenAt: new Date(now).toISOString(),
       pendingCommands: [],
@@ -529,6 +537,7 @@ async function dispatchDeviceCommand(store, {
   requestedBy = '',
   authorizedGrant,
   authorizedGame,
+  captureUploadGrant,
   accessibleRelayIds = null,
   now = Date.now(),
 }) {
@@ -587,12 +596,16 @@ async function dispatchDeviceCommand(store, {
       const nextGame = authorizedGame !== undefined
         ? sanitizeAuthorizedGame(authorizedGame)
         : sanitizeAuthorizedGame(rec.authorizedGame);
+      const nextCaptureGrant = captureUploadGrant !== undefined
+        ? sanitizeCaptureUploadGrant(captureUploadGrant, now)
+        : sanitizeCaptureUploadGrant(rec.captureUploadGrant, now);
       const seedDesired = rec.desiredConfig || resolveRestoreConfig(rec);
       const nextDesiredConfig = mergeDesiredConfigFromCommand(seedDesired, action, checked.payload);
       registry.devices[tid] = {
         ...rec,
         authorizedGrant: nextGrant,
         authorizedGame: nextGame,
+        captureUploadGrant: nextCaptureGrant,
         desiredConfig: nextDesiredConfig,
         pendingCommands: [...fresh, command].slice(-MAX_PENDING_COMMANDS_PER_DEVICE),
       };
@@ -621,47 +634,10 @@ async function listDevices(store, { now = Date.now() } = {}) {
       || String(a.deviceId || '').localeCompare(String(b.deviceId || '')));
 }
 
-async function enqueueDeviceCommand(store, { deviceId, action, payload = {}, requestedBy = '', authorizedGrant, now = Date.now() }) {
-  const safeDeviceId = sanitizeDeviceId(deviceId);
-  if (!safeDeviceId) return { ok: false, status: 400, error: 'Invalid deviceId.' };
-  if (typeof action !== 'string' || !ALLOWED_DEVICE_COMMANDS.includes(action)) {
-    return { ok: false, status: 400, error: 'Unsupported device command action.' };
-  }
-  const checked = sanitizeCommandPayload(action, payload);
-  if (!checked.ok) return { ok: false, status: 400, error: checked.error };
-
-  for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
-    const current = await store.getDeviceRegistry();
-    const registry = normalizeRegistry(current?.value);
-    const existing = registry.devices[safeDeviceId];
-    if (!existing) return { ok: false, status: 404, error: 'Device not found.' };
-
-    const fresh = (Array.isArray(existing.pendingCommands) ? existing.pendingCommands : []).filter((c) => isCommandFresh(c, now));
-    const command = {
-      commandId: `cmd_${crypto.randomBytes(8).toString('hex')}`,
-      action,
-      payload: checked.payload,
-      requestedBy: cleanText(requestedBy, 80),
-      createdAt: new Date(now).toISOString(),
-    };
-    const nextGrant = authorizedGrant !== undefined
-      ? sanitizeAuthorizedGrant(authorizedGrant)
-      : sanitizeAuthorizedGrant(existing.authorizedGrant);
-    const seedDesired = existing.desiredConfig || resolveRestoreConfig(existing);
-    const nextDesiredConfig = mergeDesiredConfigFromCommand(seedDesired, action, checked.payload);
-    registry.devices[safeDeviceId] = {
-      ...existing,
-      authorizedGrant: nextGrant,
-      desiredConfig: nextDesiredConfig,
-      pendingCommands: [...fresh, command].slice(-MAX_PENDING_COMMANDS_PER_DEVICE),
-    };
-    if (await store.saveDeviceRegistry(current?.etag, registry)) {
-      const lastSeenMs = Date.parse(existing.lastSeenAt || '');
-      const deviceOnline = Boolean(Number.isFinite(lastSeenMs) && now - lastSeenMs <= DEVICE_ONLINE_WINDOW_MS);
-      return { ok: true, command, deviceOnline };
-    }
-  }
-  return { ok: false, status: 409, error: 'Device registry updated concurrently. Please retry.' };
+async function enqueueDeviceCommand(store, opts) {
+  const res = await dispatchDeviceCommand(store, { ...opts, accessibleRelayIds: new Set() });
+  if (!res.ok) return res;
+  return { ok: true, command: res.command, deviceOnline: res.deviceOnline };
 }
 
 async function recordDeviceCreatedSession(store, { hostId, deviceId, sessionId, now = Date.now() }) {
@@ -779,6 +755,19 @@ async function deleteDevice(store, deviceId) {
   return { ok: false, status: 409, error: 'Device registry updated concurrently. Please retry.' };
 }
 
+async function getDeviceCommandResult(store, { deviceId, commandId, accessibleRelayIds = null, now = Date.now() }) {
+  const safeDeviceId = sanitizeDeviceId(deviceId);
+  if (!safeDeviceId) return { ok: false, status: 400, error: 'Invalid deviceId.' };
+  const registry = normalizeRegistry((await store.getDeviceRegistry())?.value);
+  const existing = registry.devices[safeDeviceId];
+  if (!existing) return { ok: false, status: 404, error: 'Device not found.' };
+  const allowSet = accessibleRelayIds instanceof Set ? accessibleRelayIds : null;
+  const peers = isStackChanKind(existing.kind)
+    ? Object.values(registry.devices).filter((r) => r && r.deviceId !== safeDeviceId && isStackChanRelayDevice(r) && (!allowSet || allowSet.has(r.deviceId)))
+    : [];
+  return findCommandResultInRecords([existing, ...peers], commandId, { isCommandFresh, now });
+}
+
 async function getDeviceAuthorizedGrant(store, deviceId) {
   const safeId = sanitizeDeviceId(deviceId);
   if (!safeId) return null;
@@ -793,6 +782,7 @@ module.exports = {
   sanitizeDeviceId, sanitizeLanUrl, isLoopbackOrUnspecifiedHostname, isPrivateLanHostname, isPrivateLanUrl,
   sanitizeDeviceRole, isStackChanRelayDevice, cleanRelayDisplayName, projectLogicalDevices,
   sanitizeCommandPayload,
-  recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, listDevices, enqueueDeviceCommand, dispatchDeviceCommand,
+  recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, getDeviceCommandResult, listDevices, enqueueDeviceCommand, dispatchDeviceCommand,
+  CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeCaptureUploadGrant,
   recordDeviceCreatedSession, recordDeviceRolloverSession, migrateMemberDeviceRolloverGrants, deleteDevice,
 };

@@ -69,10 +69,11 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
     return true;
   };
 
-  const initMcp = (device) => {
+  const initMcp = (device, overrideVisionUrl = '') => {
     if (!device?.mcpSupported || device?.conn?.readyState !== 'open') return false;
-    const capabilities = visionUrl
-      ? { vision: { url: visionUrl, ...(visionToken ? { token: visionToken } : {}) } }
+    const effectiveVisionUrl = String(overrideVisionUrl || visionUrl || '').trim();
+    const capabilities = effectiveVisionUrl
+      ? { vision: { url: effectiveVisionUrl, ...(visionToken ? { token: visionToken } : {}) } }
       : {};
     device.conn.sendJson(buildMcpRequest(nextId(), 'initialize', {
       protocolVersion: '2024-11-05',
