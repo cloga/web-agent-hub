@@ -34,6 +34,11 @@ on:
         required: false
         default: true
         type: boolean
+      enable_werewolf_hud:
+        description: "Enable native LVGL Werewolf HUD overlay (self.screen.set_werewolf_hud) and fix is_sleeping_ reset bug"
+        required: false
+        default: true
+        type: boolean
       artifact_name:
         description: "Output artifact name"
         required: false
@@ -205,6 +210,402 @@ jobs:
               patched = patched.replace(old_epilogue, cache_code, 1)
               p.write_text(patched, encoding="utf-8")
               print("Patched xiaozhi-esp32/main/ota.cc with LAN-first OTA caching and 3x auto-retry.")
+          PY
+          fi
+
+      - name: Apply optional Werewolf HUD & is_sleeping_ fix patch
+        env:
+          ENABLE_WEREWOLF_HUD: ${{ github.event.inputs.enable_werewolf_hud }}
+        run: |
+          set -euo pipefail
+          if [ "${ENABLE_WEREWOLF_HUD:-true}" = "true" ]; then
+            python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          MARKER = "STACKCHAN_WEREWOLF_HUD_PATCHED"
+          fw = Path("/tmp/stackchan/firmware")
+
+          def replace_once(text, old, new, label):
+              if old not in text:
+                  raise SystemExit(f"Could not locate {label}")
+              return text.replace(old, new, 1)
+
+          # 1. stackchan_display.h
+          hdr_path = fw / "main/hal/board/stackchan_display.h"
+          hdr = hdr_path.read_text(encoding="utf-8")
+          if MARKER not in hdr:
+              if "#include <string>" not in hdr:
+                  hdr = replace_once(hdr, "#include <memory>", "#include <memory>\n#include <string>", "#include <memory>")
+              hdr = replace_once(
+                  hdr,
+                  "    void CreateIdleMotionModifier();",
+                  r'''    void CreateIdleMotionModifier();
+
+              /* STACKCHAN_WEREWOLF_HUD_PATCHED */
+              bool werewolf_hud_active_ = false;
+              const lv_font_t* hud_text_font_ = nullptr;
+              lv_obj_t* hud_top_bar_ = nullptr;
+              lv_obj_t* hud_phase_label_ = nullptr;
+              lv_obj_t* hud_speaker_pill_ = nullptr;
+              lv_obj_t* hud_speaker_label_ = nullptr;
+              lv_obj_t* hud_seats_row_ = nullptr;
+              lv_obj_t* hud_seat_chips_[9] = {nullptr};
+              lv_obj_t* hud_subtitle_box_ = nullptr;
+              lv_obj_t* hud_subtitle_label_ = nullptr;
+              void CreateWerewolfHudUI();''',
+                  "CreateIdleMotionModifier() in stackchan_display.h",
+              )
+              hdr = replace_once(
+                  hdr,
+                  "    lv_disp_t* GetLvglDisplay();",
+                  r'''    lv_disp_t* GetLvglDisplay();
+              void SetWerewolfHud(bool active, const std::string& theme, const std::string& phase_title,
+                                  const std::string& speaker, int alive_mask, int speaking_seat, int human_seat,
+                                  const std::string& subtitle);''',
+                  "GetLvglDisplay() in stackchan_display.h",
+              )
+              hdr_path.write_text(hdr, encoding="utf-8")
+              print("Patched stackchan_display.h with Werewolf HUD members.")
+
+          # 2. stackchan_display.cc
+          cc_path = fw / "main/hal/board/stackchan_display.cc"
+          cc = cc_path.read_text(encoding="utf-8")
+          if MARKER not in cc:
+              cc = replace_once(
+                  cc,
+                  '#define TAG "StackChanAvatarDisplay"',
+                  '#define TAG "StackChanAvatarDisplay"\n\nstatic StackChanAvatarDisplay* s_active_stackchan_display = nullptr;',
+                  "TAG macro in stackchan_display.cc",
+              )
+              cc = replace_once(
+                  cc,
+                  "    if (preview_image_ != nullptr) {\n        lv_obj_del(preview_image_);\n    }",
+                  r'''    if (s_active_stackchan_display == this) {
+                  s_active_stackchan_display = nullptr;
+              }
+              if (hud_top_bar_ != nullptr) {
+                  lv_obj_del(hud_top_bar_);
+              }
+              if (hud_speaker_pill_ != nullptr) {
+                  lv_obj_del(hud_speaker_pill_);
+              }
+              if (hud_seats_row_ != nullptr) {
+                  lv_obj_del(hud_seats_row_);
+              }
+              if (hud_subtitle_box_ != nullptr) {
+                  lv_obj_del(hud_subtitle_box_);
+              }
+
+              if (preview_image_ != nullptr) {
+                  lv_obj_del(preview_image_);
+              }''',
+                  "~StackChanAvatarDisplay() cleanup in stackchan_display.cc",
+              )
+              cc = replace_once(
+                  cc,
+                  "    lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);",
+                  "    lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);\n\n    s_active_stackchan_display = this;\n    CreateWerewolfHudUI();",
+                  "SetupUI() preview_image_ in stackchan_display.cc",
+              )
+              cc, n_chat = re.subn(
+                  r"(\bvoid\s+StackChanAvatarDisplay::SetChatMessage[\s\S]*?DisplayLockGuard\s+lock\(this\);)",
+                  lambda m: m.group(1) + r'''
+
+              if (werewolf_hud_active_ && hud_subtitle_label_ != nullptr && content != nullptr && role != nullptr &&
+                  (strcmp(role, "assistant") == 0 || strcmp(role, "system") == 0)) {
+                  lv_label_set_text(hud_subtitle_label_, content);
+                  return;
+              }''',
+                  cc,
+                  count=1,
+              )
+              if n_chat != 1:
+                  raise SystemExit("Failed to patch SetChatMessage() in stackchan_display.cc")
+              cc = replace_once(
+                  cc,
+                  "    stackchan.avatar().setSpeechTextFont((void*)text_font);",
+                  r'''    stackchan.avatar().setSpeechTextFont((void*)text_font);
+              hud_text_font_ = text_font;
+              if (hud_text_font_ != nullptr) {
+                  if (hud_phase_label_ != nullptr) {
+                      lv_obj_set_style_text_font(hud_phase_label_, hud_text_font_, 0);
+                  }
+                  if (hud_speaker_label_ != nullptr) {
+                      lv_obj_set_style_text_font(hud_speaker_label_, hud_text_font_, 0);
+                  }
+                  if (hud_subtitle_label_ != nullptr) {
+                      lv_obj_set_style_text_font(hud_subtitle_label_, hud_text_font_, 0);
+                  }
+              }''',
+                  "SetTheme() in stackchan_display.cc",
+              )
+              cc, n_sleep = re.subn(
+                  r"//\s*Clear sleep state\r?\n\s*if\s*\(is_sleeping_\)\s*\{\r?\n\s*avatar\.setSpeech\(\"\"\);\r?\n\s*\}",
+                  "// Clear sleep state (STACKCHAN_WEREWOLF_HUD_PATCHED)\n    if (is_sleeping_) {\n        is_sleeping_ = false;\n        avatar.setSpeech(\"\");\n    }",
+                  cc,
+                  count=1,
+              )
+              if n_sleep != 1:
+                  raise SystemExit("Failed to patch is_sleeping_ in stackchan_display.cc")
+              hud_impl = r'''
+          void StackChanAvatarDisplay::CreateWerewolfHudUI()
+          {
+              if (current_theme_ != nullptr) {
+                  auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
+                  if (lvgl_theme->text_font() != nullptr) {
+                      hud_text_font_ = lvgl_theme->text_font()->font();
+                  }
+              }
+
+              lv_obj_t* scr = lv_screen_active();
+
+              hud_top_bar_ = lv_obj_create(scr);
+              lv_obj_set_size(hud_top_bar_, 320, 28);
+              lv_obj_align(hud_top_bar_, LV_ALIGN_TOP_MID, 0, 0);
+              lv_obj_set_style_radius(hud_top_bar_, 0, 0);
+              lv_obj_set_style_border_width(hud_top_bar_, 0, 0);
+              lv_obj_set_style_bg_color(hud_top_bar_, lv_color_hex(0x0F1E3D), 0);
+              lv_obj_set_style_bg_opa(hud_top_bar_, LV_OPA_COVER, 0);
+              lv_obj_set_style_pad_all(hud_top_bar_, 0, 0);
+              lv_obj_set_style_pad_left(hud_top_bar_, 8, 0);
+              lv_obj_set_style_pad_right(hud_top_bar_, 8, 0);
+              lv_obj_remove_flag(hud_top_bar_, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_add_flag(hud_top_bar_, LV_OBJ_FLAG_HIDDEN);
+
+              hud_phase_label_ = lv_label_create(hud_top_bar_);
+              lv_obj_set_width(hud_phase_label_, 304);
+              lv_label_set_long_mode(hud_phase_label_, LV_LABEL_LONG_MODE_CLIP);
+              lv_obj_set_style_text_color(hud_phase_label_, lv_color_hex(0xFFFFFF), 0);
+              if (hud_text_font_ != nullptr) {
+                  lv_obj_set_style_text_font(hud_phase_label_, hud_text_font_, 0);
+              }
+              lv_obj_align(hud_phase_label_, LV_ALIGN_LEFT_MID, 0, 0);
+              lv_label_set_text(hud_phase_label_, "");
+
+              hud_speaker_pill_ = lv_obj_create(scr);
+              lv_obj_set_size(hud_speaker_pill_, LV_SIZE_CONTENT, 24);
+              lv_obj_set_style_max_width(hud_speaker_pill_, 156, 0);
+              lv_obj_align(hud_speaker_pill_, LV_ALIGN_TOP_RIGHT, -6, 32);
+              lv_obj_set_style_radius(hud_speaker_pill_, 12, 0);
+              lv_obj_set_style_bg_color(hud_speaker_pill_, lv_color_hex(0x1E293B), 0);
+              lv_obj_set_style_bg_opa(hud_speaker_pill_, LV_OPA_COVER, 0);
+              lv_obj_set_style_border_width(hud_speaker_pill_, 1, 0);
+              lv_obj_set_style_border_color(hud_speaker_pill_, lv_color_hex(0x38BDF8), 0);
+              lv_obj_set_style_pad_ver(hud_speaker_pill_, 2, 0);
+              lv_obj_set_style_pad_hor(hud_speaker_pill_, 8, 0);
+              lv_obj_remove_flag(hud_speaker_pill_, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_add_flag(hud_speaker_pill_, LV_OBJ_FLAG_HIDDEN);
+
+              hud_speaker_label_ = lv_label_create(hud_speaker_pill_);
+              lv_label_set_long_mode(hud_speaker_label_, LV_LABEL_LONG_MODE_CLIP);
+              lv_obj_set_style_max_width(hud_speaker_label_, 138, 0);
+              lv_obj_set_style_text_color(hud_speaker_label_, lv_color_hex(0xF8FAFC), 0);
+              if (hud_text_font_ != nullptr) {
+                  lv_obj_set_style_text_font(hud_speaker_label_, hud_text_font_, 0);
+              }
+              lv_obj_align(hud_speaker_label_, LV_ALIGN_CENTER, 0, 0);
+              lv_label_set_text(hud_speaker_label_, "");
+
+              hud_seats_row_ = lv_obj_create(scr);
+              lv_obj_set_size(hud_seats_row_, 312, 24);
+              lv_obj_align(hud_seats_row_, LV_ALIGN_BOTTOM_MID, 0, -60);
+              lv_obj_set_style_radius(hud_seats_row_, 0, 0);
+              lv_obj_set_style_border_width(hud_seats_row_, 0, 0);
+              lv_obj_set_style_bg_opa(hud_seats_row_, LV_OPA_TRANSP, 0);
+              lv_obj_set_style_pad_all(hud_seats_row_, 0, 0);
+              lv_obj_remove_flag(hud_seats_row_, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_add_flag(hud_seats_row_, LV_OBJ_FLAG_HIDDEN);
+
+              for (int i = 0; i < 9; ++i) {
+                  lv_obj_t* chip = lv_obj_create(hud_seats_row_);
+                  lv_obj_set_size(chip, 30, 22);
+                  lv_obj_set_pos(chip, i * 34 + 3, 1);
+                  lv_obj_set_style_radius(chip, 6, 0);
+                  lv_obj_set_style_border_width(chip, 0, 0);
+                  lv_obj_set_style_bg_color(chip, lv_color_hex(0x166534), 0);
+                  lv_obj_set_style_bg_opa(chip, LV_OPA_COVER, 0);
+                  lv_obj_set_style_pad_all(chip, 0, 0);
+                  lv_obj_remove_flag(chip, LV_OBJ_FLAG_SCROLLABLE);
+
+                  lv_obj_t* num_label = lv_label_create(chip);
+                  char num_text[2] = {static_cast<char>('1' + i), '\0'};
+                  lv_label_set_text(num_label, num_text);
+                  lv_obj_set_style_text_color(num_label, lv_color_hex(0xFFFFFF), 0);
+                  lv_obj_center(num_label);
+                  hud_seat_chips_[i] = chip;
+              }
+
+              hud_subtitle_box_ = lv_obj_create(scr);
+              lv_obj_set_size(hud_subtitle_box_, 312, 54);
+              lv_obj_align(hud_subtitle_box_, LV_ALIGN_BOTTOM_MID, 0, -4);
+              lv_obj_set_style_radius(hud_subtitle_box_, 10, 0);
+              lv_obj_set_style_bg_color(hud_subtitle_box_, lv_color_hex(0x0B1220), 0);
+              lv_obj_set_style_bg_opa(hud_subtitle_box_, 235, 0);
+              lv_obj_set_style_border_width(hud_subtitle_box_, 1, 0);
+              lv_obj_set_style_border_color(hud_subtitle_box_, lv_color_hex(0x334155), 0);
+              lv_obj_set_style_pad_top(hud_subtitle_box_, 4, 0);
+              lv_obj_set_style_pad_bottom(hud_subtitle_box_, 4, 0);
+              lv_obj_set_style_pad_left(hud_subtitle_box_, 8, 0);
+              lv_obj_set_style_pad_right(hud_subtitle_box_, 8, 0);
+              lv_obj_remove_flag(hud_subtitle_box_, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_add_flag(hud_subtitle_box_, LV_OBJ_FLAG_HIDDEN);
+
+              hud_subtitle_label_ = lv_label_create(hud_subtitle_box_);
+              lv_obj_set_width(hud_subtitle_label_, 296);
+              lv_label_set_long_mode(hud_subtitle_label_, LV_LABEL_LONG_MODE_WRAP);
+              lv_obj_set_style_text_color(hud_subtitle_label_, lv_color_hex(0xFFFFFF), 0);
+              if (hud_text_font_ != nullptr) {
+                  lv_obj_set_style_text_font(hud_subtitle_label_, hud_text_font_, 0);
+              }
+              lv_obj_align(hud_subtitle_label_, LV_ALIGN_TOP_LEFT, 0, 0);
+              lv_label_set_text(hud_subtitle_label_, "");
+          }
+
+          void StackChanAvatarDisplay::SetWerewolfHud(bool active, const std::string& theme, const std::string& phase_title,
+                                                      const std::string& speaker, int alive_mask, int speaking_seat,
+                                                      int human_seat, const std::string& subtitle)
+          {
+              DisplayLockGuard lock(this);
+              werewolf_hud_active_ = active;
+
+              if (hud_top_bar_ == nullptr || hud_speaker_pill_ == nullptr || hud_seats_row_ == nullptr ||
+                  hud_subtitle_box_ == nullptr) {
+                  return;
+              }
+
+              if (!active) {
+                  lv_obj_add_flag(hud_top_bar_, LV_OBJ_FLAG_HIDDEN);
+                  lv_obj_add_flag(hud_speaker_pill_, LV_OBJ_FLAG_HIDDEN);
+                  lv_obj_add_flag(hud_seats_row_, LV_OBJ_FLAG_HIDDEN);
+                  lv_obj_add_flag(hud_subtitle_box_, LV_OBJ_FLAG_HIDDEN);
+                  return;
+              }
+
+              auto& stackchan = GetStackChan();
+              if (stackchan.hasAvatar()) {
+                  stackchan.avatar().clearSpeech();
+              }
+
+              uint32_t bar_hex = 0x8C5A00;
+              if (theme == "night") {
+                  bar_hex = 0x0F1E3D;
+              } else if (theme == "vote") {
+                  bar_hex = 0x7F1D1D;
+              } else if (theme == "review") {
+                  bar_hex = 0x4C1D95;
+              }
+              lv_obj_set_style_bg_color(hud_top_bar_, lv_color_hex(bar_hex), 0);
+              lv_label_set_text(hud_phase_label_, phase_title.c_str());
+
+              lv_obj_remove_flag(hud_top_bar_, LV_OBJ_FLAG_HIDDEN);
+              lv_obj_move_foreground(hud_top_bar_);
+
+              if (speaker.empty()) {
+                  lv_obj_add_flag(hud_speaker_pill_, LV_OBJ_FLAG_HIDDEN);
+              } else {
+                  lv_label_set_text(hud_speaker_label_, speaker.c_str());
+                  lv_obj_remove_flag(hud_speaker_pill_, LV_OBJ_FLAG_HIDDEN);
+                  lv_obj_move_foreground(hud_speaker_pill_);
+              }
+
+              for (int i = 0; i < 9; ++i) {
+                  lv_obj_t* chip = hud_seat_chips_[i];
+                  if (chip == nullptr) {
+                      continue;
+                  }
+                  int seat = i + 1;
+                  bool alive = ((alive_mask >> i) & 1) != 0;
+                  lv_obj_set_style_bg_color(chip, lv_color_hex(alive ? 0x166534 : 0x334155), 0);
+                  lv_color_t text_col = lv_color_hex(alive ? 0xFFFFFF : 0x94A3B8);
+                  lv_obj_set_style_text_color(chip, text_col, 0);
+                  if (lv_obj_t* lbl = lv_obj_get_child(chip, 0); lbl != nullptr) {
+                      lv_obj_set_style_text_color(lbl, text_col, 0);
+                  }
+                  if (seat == speaking_seat) {
+                      lv_obj_set_style_border_width(chip, 2, 0);
+                      lv_obj_set_style_border_color(chip, lv_color_hex(0x38BDF8), 0);
+                  } else if (seat == human_seat) {
+                      lv_obj_set_style_border_width(chip, 2, 0);
+                      lv_obj_set_style_border_color(chip, lv_color_hex(0xF59E0B), 0);
+                  } else {
+                      lv_obj_set_style_border_width(chip, 0, 0);
+                  }
+              }
+
+              lv_obj_remove_flag(hud_seats_row_, LV_OBJ_FLAG_HIDDEN);
+              lv_obj_move_foreground(hud_seats_row_);
+
+              if (!subtitle.empty()) {
+                  lv_label_set_text(hud_subtitle_label_, subtitle.c_str());
+              }
+              lv_obj_remove_flag(hud_subtitle_box_, LV_OBJ_FLAG_HIDDEN);
+              lv_obj_move_foreground(hud_subtitle_box_);
+          }
+
+          void stackchan_set_werewolf_hud(bool active, const std::string& theme, const std::string& phase_title,
+                                          const std::string& speaker, int alive_mask, int speaking_seat, int human_seat,
+                                          const std::string& subtitle)
+          {
+              if (s_active_stackchan_display != nullptr) {
+                  s_active_stackchan_display->SetWerewolfHud(active, theme, phase_title, speaker, alive_mask,
+                                                             speaking_seat, human_seat, subtitle);
+              }
+          }
+          '''
+              cc = cc.rstrip() + "\n" + hud_impl
+              cc_path.write_text(cc, encoding="utf-8")
+              print("Patched stackchan_display.cc with Werewolf HUD and is_sleeping_ fix.")
+
+          # 3. hal_mcp.cpp
+          mcp_path = fw / "main/hal/hal_mcp.cpp"
+          mcp = mcp_path.read_text(encoding="utf-8")
+          if MARKER not in mcp:
+              mcp = replace_once(
+                  mcp,
+                  "void Hal::xiaozhi_mcp_init()",
+                  r'''/* STACKCHAN_WEREWOLF_HUD_PATCHED */
+          void stackchan_set_werewolf_hud(bool active, const std::string& theme, const std::string& phase_title,
+                                          const std::string& speaker, int alive_mask, int speaking_seat, int human_seat,
+                                          const std::string& subtitle);
+
+          void Hal::xiaozhi_mcp_init()''',
+                  "Hal::xiaozhi_mcp_init() in hal_mcp.cpp",
+              )
+              idx = mcp.rfind("}")
+              if idx < 0:
+                  raise SystemExit("Could not locate closing brace in hal_mcp.cpp")
+              tool_reg = r'''
+              mclog::tagInfo(_tag, "add screen.set_werewolf_hud tool");
+              mcp_server.AddTool(
+                  "self.screen.set_werewolf_hud",
+                  "Render or hide the Werewolf game HUD overlay (phase bar, speaker pill, 9-seat status row, 2-line subtitle).",
+                  PropertyList({Property("active", kPropertyTypeBoolean, false),
+                                Property("theme", kPropertyTypeString, std::string("day")),
+                                Property("phase_title", kPropertyTypeString, std::string("")),
+                                Property("speaker", kPropertyTypeString, std::string("")),
+                                Property("alive_mask", kPropertyTypeInteger, 511, 0, 511),
+                                Property("speaking_seat", kPropertyTypeInteger, 0, 0, 9),
+                                Property("human_seat", kPropertyTypeInteger, 0, 0, 9),
+                                Property("subtitle", kPropertyTypeString, std::string(""))}),
+                  [](const PropertyList& properties) -> ReturnValue {
+                      bool active             = properties["active"].value<bool>();
+                      std::string theme       = properties["theme"].value<std::string>();
+                      std::string phase_title = properties["phase_title"].value<std::string>();
+                      std::string speaker     = properties["speaker"].value<std::string>();
+                      int alive_mask          = properties["alive_mask"].value<int>();
+                      int speaking_seat       = properties["speaking_seat"].value<int>();
+                      int human_seat          = properties["human_seat"].value<int>();
+                      std::string subtitle    = properties["subtitle"].value<std::string>();
+                      stackchan_set_werewolf_hud(active, theme, phase_title, speaker, alive_mask, speaking_seat,
+                                                 human_seat, subtitle);
+                      return true;
+                  });
+          }
+          '''
+              mcp = mcp[:idx].rstrip() + "\n" + tool_reg
+              mcp_path.write_text(mcp, encoding="utf-8")
+              print("Patched hal_mcp.cpp with self.screen.set_werewolf_hud MCP tool.")
           PY
           fi
 

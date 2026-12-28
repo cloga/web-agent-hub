@@ -957,3 +957,98 @@ test('Speaker gaze wiring: drives attentive MCP postures on listen/think/speak/i
   assert.ok(calls.some((a) => a.pitch === 30), 'thinking state must apply attentive tilt (+4 pitch)');
   assert.equal(calls[calls.length - 1].pitch, 8, 'post-turn idle must relax back to idlePitch (8)');
 });
+
+test('Werewolf HUD MCP: emits self.screen.set_werewolf_hud on bind, step/narration, and unbind', async (t) => {
+  const baseSeats = Array.from({ length: 9 }, (_, i) => ({
+    seatId: `seat_${i + 1}`,
+    seatNumber: i + 1,
+    kind: i + 1 === 5 ? 'human' : 'ai',
+    model: i + 1 === 3 ? 'gpt-5.4' : '',
+    alive: i + 1 !== 2,
+    role: i === 0 ? 'wolf' : 'villager',
+  }));
+  let currentGame = {
+    gameId: 'ww_hud_mcp_1',
+    phase: 'night_wolf_kill',
+    round: 1,
+    revision: 1,
+    paused: false,
+    seatCount: 9,
+    mySeatId: 'seat_5',
+    isHumanTurn: false,
+    seats: baseSeats,
+    speeches: [],
+    channels: { public: [] },
+  };
+  const mockWerewolfClient = {
+    async getGame() { return currentGame; },
+    async stepGame() {
+      currentGame = {
+        ...currentGame,
+        phase: 'day_speech',
+        round: 2,
+        revision: 2,
+        speeches: [{ id: 'sp_3', seatId: 'seat_3', seatNumber: 3, model: 'gpt-5.4' }],
+        channels: { public: [{ id: 'sp_3', kind: 'speech', seatId: 'seat_3', text: '我是3号，我认为今晚平安夜。' }] },
+      };
+      return { ok: true, stepped: true, game: currentGame };
+    },
+    async submitHumanAction() { return { ok: true, game: currentGame }; },
+  };
+
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-hud-123',
+    controlToken: 'ctrl-hud-456',
+    speechProvider: createSpeechProvider({ provider: 'mock' }),
+    werewolfClient: mockWerewolfClient,
+    werewolfPollIntervalMs: 60_000,
+    downlinkPacing: false,
+  });
+  const gwAddr = await gateway.start();
+  t.after(() => gateway.stop());
+
+  const dev = await connectMockStackChan({
+    port: gwAddr.port,
+    path: '/ws',
+    token: 'dev-hud-123',
+    deviceId: 'sc-hud-mcp',
+  });
+  t.after(() => dev.close());
+
+  dev.sendJson({ type: 'hello', version: 1, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000 } });
+  await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.method === 'initialize');
+
+  const getHudCalls = () => dev.textMessages
+    .filter((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.screen.set_werewolf_hud')
+    .map((m) => m.payload.params.arguments);
+
+  // 1. Bind emits initial night HUD
+  dev.textMessages.length = 0;
+  const bound = await gateway.bindWerewolf('ww_hud_mcp_1', { autoStep: false, seedExisting: true, preferHubTts: false });
+  assert.equal(bound.ok, true);
+  await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.screen.set_werewolf_hud' && m.payload.params.arguments.active === true);
+  const bindHud = getHudCalls()[0];
+  assert.equal(bindHud.theme, 'night');
+  assert.equal(bindHud.alive_mask, 511 & ~(1 << 1));
+  assert.equal(bindHud.human_seat, 5);
+  assert.equal(JSON.stringify(bindHud).includes('wolf'), false);
+
+  // 2. Step + narration emits day HUD with speaking_seat, speaker, and subtitle
+  dev.textMessages.length = 0;
+  await gateway.stepWerewolf();
+  await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.screen.set_werewolf_hud' && m.payload.params.arguments.speaking_seat === 3);
+  const speakHud = getHudCalls().find((h) => h.speaking_seat === 3);
+  assert.equal(speakHud.theme, 'day');
+  assert.equal(speakHud.speaker, '3号 · gpt-5.4');
+  assert.equal(speakHud.subtitle, '我是3号，我认为今晚平安夜。');
+
+  // 3. Unbind emits active: false to restore normal avatar
+  dev.textMessages.length = 0;
+  gateway.unbindWerewolf();
+  await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.screen.set_werewolf_hud' && m.payload.params.arguments.active === false);
+  const offHud = getHudCalls().at(-1);
+  assert.equal(offHud.active, false);
+  assert.equal(offHud.speaking_seat, 0);
+});

@@ -161,6 +161,14 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
       }
       return { ok: true, deviceCount: syncedDevices, red: r, green: g, blue: b };
     },
+    setWerewolfHud(hudParams, { deviceId = '' } = {}) {
+      const targets = pickTargets(deviceId);
+      let syncedDevices = 0;
+      for (const dev of targets) {
+        if (sendMcpToolCall(dev, 'self.screen.set_werewolf_hud', hudParams)) syncedDevices += 1;
+      }
+      return { ok: true, deviceCount: syncedDevices };
+    },
   };
 }
 
