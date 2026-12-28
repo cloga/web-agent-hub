@@ -7,15 +7,18 @@
   let devices = [], sessions = [], hosts = [], speechCapabilities = null;
   let isOpen = false, isBusy = false, sectionCollapsed = false, focusSetupOnOpen = false;
   let activeFilterKind = '', activeFilterDeviceId = '', pendingDeleteDeviceId = '';
+  let activeChatSessionId = null, sessionDrawerDeviceId = '';
   const collapsedTypes = new Set();
   const draftBindings = new Map();
   let feedbackText = '', feedbackKind = '', feedbackTimer = null;
   let sidebarRenderFn = null;
+  let selectSessionFn = null;
 
   const getEls = () => ({
     appView: document.getElementById('app-view'),
     workspace: document.getElementById('device-workspace-view'),
     popover: document.getElementById('device-control-popover'),
+    sessionBar: document.getElementById('device-session-bar'),
     messagesStage: document.getElementById('messages-stage'),
     composerWrap: document.getElementById('composer-wrap'),
     composer: document.querySelector('.composer'),
@@ -26,37 +29,9 @@
   const isCameraDevice = (device) => normalizeKind(device) === 'camera';
   const getDevicePresence = (device) => window.DeviceWorkspaceUi?.getDevicePresence?.(device) || (!device?.online ? 'offline' : 'standby');
 
-  function createSvgEl(tag, attrs = {}) {
-    const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
-    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
-    return el;
-  }
-
-  function createDeviceIcon() {
-    const svg = createSvgEl('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.9, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
-    svg.append(
-      createSvgEl('rect', { x: 4, y: 5, width: 16, height: 14, rx: 2 }),
-      createSvgEl('circle', { cx: 9.5, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none' }),
-      createSvgEl('circle', { cx: 14.5, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none' }),
-      createSvgEl('path', { d: 'M9 19v2m6-2v2' }),
-    );
-    return svg;
-  }
-
-  function createCameraIcon() {
-    const svg = createSvgEl('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.9, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
-    svg.append(
-      createSvgEl('path', { d: 'M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z' }),
-      createSvgEl('circle', { cx: 12, cy: 14, r: 3.5 }),
-    );
-    return svg;
-  }
-
-  function createChevronIcon() {
-    const svg = createSvgEl('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
-    svg.append(createSvgEl('polyline', { points: '9 18 15 12 9 6' }));
-    return svg;
-  }
+  const createDeviceIcon = () => window.DeviceWorkspaceUi.createDeviceIcon();
+  const createCameraIcon = () => window.DeviceWorkspaceUi.createCameraIcon();
+  const createChevronIcon = () => window.DeviceWorkspaceUi.createChevronIcon();
 
   function closeMobileSidebarIfOpen() {
     const sidebar = document.getElementById('sidebar');
@@ -88,9 +63,10 @@
     return [...map.entries()].map(([kind, items]) => ({ kind, items }));
   }
 
-  function renderSection({ createSidebarSection, createSidebarAddButton, renderSessions } = {}) {
+  function renderSection({ createSidebarSection, createSidebarAddButton, renderSessions, selectSession } = {}) {
     if (typeof createSidebarSection !== 'function') return null;
     if (typeof renderSessions === 'function') sidebarRenderFn = renderSessions;
+    if (typeof selectSession === 'function') selectSessionFn = selectSession;
     const { section, header } = createSidebarSection({
       key: 'devices',
       className: 'devices-section',
@@ -177,6 +153,11 @@
             itemRow.addEventListener('click', (e) => {
               e.stopPropagation();
               closeMobileSidebarIfOpen();
+              const boundSid = getBoundSessionId(device);
+              if (boundSid && canSelectBoundSession(boundSid)) {
+                openBoundSession(boundSid);
+                return;
+              }
               open({ kind, deviceId: device.deviceId });
             });
             instances.appendChild(itemRow);
@@ -253,10 +234,28 @@
     return { hostId: dr ? dr.hostId : String(sv.hostId || ''), sessionId: dr ? dr.sessionId : getBoundSessionId(d), model: dr ? dr.model : String(sv.model || ''), reasoningEffort: dr ? dr.reasoningEffort : String(sv.reasoningEffort || ''), contextTier: dr ? dr.contextTier : String(sv.contextTier || ''), toolPolicy };
   };
   function getActiveSessionId() {
+    if (activeChatSessionId !== null) return activeChatSessionId;
     const f = window.uxFixture?.state?.activeSessionId;
     if (typeof f === 'string' && f.trim()) return f.trim();
     try { const u = new URLSearchParams(window.location.search).get('session'); if (u?.trim()) return u.trim(); } catch { /* ignore */ }
     return document.querySelector('.session-item.active[data-session-id]')?.getAttribute('data-session-id')?.trim() || '';
+  }
+  function canSelectBoundSession(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return false;
+    const hasHandler = typeof selectSessionFn === 'function' || typeof window.uxFixture?.selectSession === 'function';
+    if (!hasHandler) return false;
+    return sessions.some((s) => s.sessionId === sid);
+  }
+  function openBoundSession(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return false;
+    close();
+    if (typeof selectSessionFn === 'function') { void selectSessionFn(sid); return true; }
+    if (typeof window.uxFixture?.selectSession === 'function') { window.uxFixture.selectSession(sid); return true; }
+    const row = document.querySelector(`.session-item[data-session-id="${CSS.escape(sid)}"]`);
+    if (row) { row.click(); return true; }
+    return false;
   }
   function buildSafeStageUrl(lanUrl) {
     if (typeof lanUrl !== 'string' || !lanUrl.trim()) return '';
@@ -264,12 +263,13 @@
   }
   const getHardwareCount = (d) => window.DeviceWorkspaceUi?.getHardwareCount?.(d) ?? 0;
   function getWerewolfRound(d) { const r = Number(d?.werewolf?.active ? (d.werewolf.round || 1) : d?.werewolfRound); return Number.isFinite(r) && r > 0 ? r : 0; }
+  const renderViews = () => { renderPopover(); renderSessionBar(); };
   function setFeedback(text, kind) {
     feedbackText = text || ''; feedbackKind = kind || '';
     if (feedbackTimer) { clearTimeout(feedbackTimer); feedbackTimer = null; }
-    renderPopover();
+    renderViews();
     if (feedbackText) {
-      feedbackTimer = setTimeout(() => { feedbackText = ''; feedbackKind = ''; feedbackTimer = null; renderPopover(); }, 4000);
+      feedbackTimer = setTimeout(() => { feedbackText = ''; feedbackKind = ''; feedbackTimer = null; renderViews(); }, 4000);
     }
   }
 
@@ -294,8 +294,7 @@
 
   async function sendCommand(device, action, payload, successLabel) {
     if (isBusy || !device?.deviceId) return;
-    isBusy = true;
-    renderPopover();
+    isBusy = true; renderViews();
     try {
       const res = await fetch(`/api/devices/${encodeURIComponent(device.deviceId)}/command`, {
         method: 'POST',
@@ -340,16 +339,12 @@
       setFeedback(res.ok ? successLabel : (data?.error || `指令失败 (${res.status})`), res.ok ? 'ok' : 'error');
     } catch {
       setFeedback('网络错误，未能发送指令', 'error');
-    } finally {
-      isBusy = false;
-      renderPopover();
-    }
+    } finally { isBusy = false; renderViews(); }
   }
 
   async function deleteDeviceById(device) {
     if (isBusy || !device?.deviceId) return;
-    isBusy = true;
-    renderPopover();
+    isBusy = true; renderViews();
     try {
       const res = await fetch(`/api/devices/${encodeURIComponent(device.deviceId)}`, { method: 'DELETE', credentials: 'same-origin' });
       const data = await res.json().catch(() => null);
@@ -358,18 +353,12 @@
         devices = devices.filter((d) => d.deviceId !== device.deviceId);
         draftBindings.delete(device.deviceId);
         if (activeFilterDeviceId === device.deviceId) activeFilterDeviceId = '';
+        if (sessionDrawerDeviceId === device.deviceId) sessionDrawerDeviceId = '';
         updateTriggerButton();
         setFeedback(`已删除外设「${device.displayName || device.deviceId}」`, 'ok');
-      } else {
-        setFeedback(data?.error || `删除失败 (${res.status})`, 'error');
-      }
-    } catch {
-      pendingDeleteDeviceId = '';
-      setFeedback('网络错误，未能删除外设', 'error');
-    } finally {
-      isBusy = false;
-      renderPopover();
-    }
+      } else setFeedback(data?.error || `删除失败 (${res.status})`, 'error');
+    } catch { pendingDeleteDeviceId = ''; setFeedback('网络错误，未能删除外设', 'error'); }
+    finally { isBusy = false; renderViews(); }
   }
 
   function makeOption(value, label, disabled = false) {
@@ -429,10 +418,7 @@
     const computeRow = createEl('div', 'device-config-row');
     computeRow.append(
       createEl('span', 'device-config-label', '算力'),
-      makeSelect('data-device-compute-select', '算力节点', computeOpts, binding.hostId, (val) => {
-        updateDraft({ hostId: val, model: '', sessionId: '' });
-        renderPopover();
-      }),
+      makeSelect('data-device-compute-select', '算力节点', computeOpts, binding.hostId, (val) => { updateDraft({ hostId: val, model: '', sessionId: '' }); renderViews(); }),
     );
     grid.appendChild(computeRow);
 
@@ -520,7 +506,7 @@
     return grid;
   }
 
-  function renderDeviceCard(device) {
+  function renderDeviceCard(device, opts = {}) {
     const isCamera = isCameraDevice(device);
     const card = createEl('div', 'device-card');
     const head = createEl('div', 'device-card-head');
@@ -556,7 +542,13 @@
     card.appendChild(buildConfigSection(device));
 
     const actions = createEl('div', 'device-actions');
-    actions.appendChild(makeActionBtn('绑定当前会话', true, () => {
+    const boundSid = getBoundSessionId(device);
+    if (boundSid && !opts?.embedded) {
+      actions.appendChild(makeActionBtn('打开对话', true, () => {
+        if (!openBoundSession(boundSid)) setFeedback('未找到该绑定会话，请刷新后重试', 'error');
+      }));
+    }
+    actions.appendChild(makeActionBtn('绑定当前会话', !boundSid || Boolean(opts?.embedded), () => {
       const sessionId = getActiveSessionId();
       if (!sessionId) { setFeedback('未检测到当前会话', 'error'); return; }
       sendCommand(device, 'bind_session', { sessionId }, '已发送绑定指令');
@@ -583,11 +575,7 @@
     }));
     const isConfirmingDel = pendingDeleteDeviceId === device.deviceId;
     const delBtn = makeActionBtn(isConfirmingDel ? '确认删除' : '删除', false, () => {
-      if (pendingDeleteDeviceId !== device.deviceId) {
-        pendingDeleteDeviceId = device.deviceId;
-        renderPopover();
-        return;
-      }
+      if (pendingDeleteDeviceId !== device.deviceId) { pendingDeleteDeviceId = device.deviceId; renderViews(); return; }
       deleteDeviceById(device);
     });
     delBtn.classList.add('is-danger');
@@ -627,38 +615,53 @@
     }
   }
 
-  async function sendWorkspaceTurn(device, sessionId, text) {
-    if (isBusy || !text) return;
-    isBusy = true;
-    renderPopover();
-    try {
-      let targetSid = String(sessionId || '').trim();
-      const cb = getComputeBinding(device);
-      if (!targetSid && cb.hostId) {
-        const cRes = await fetch('/api/sessions', {
-          method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ hostId: cb.hostId, title: device.displayName || 'StackChan' }),
-        });
-        const cData = await cRes.json().catch(() => null);
-        targetSid = String(cData?.sessionId || cData?.session?.sessionId || '').trim();
-        if (targetSid) {
-          device.activeSession = { sessionId: targetSid, alias: device.displayName || 'StackChan' };
-          await fetch(`/api/devices/${encodeURIComponent(device.deviceId)}/command`, {
-            method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'bind_session', payload: { sessionId: targetSid } }),
-          }).catch(() => {});
-        }
-      }
-      if (!targetSid) { setFeedback('请先在右侧选择算力节点或绑定会话', 'error'); return; }
-      const res = await fetch(`/api/sessions/${encodeURIComponent(targetSid)}/turns`, {
-        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: text, executionMode: cb.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly', ...(cb.model ? { model: cb.model } : {}), ...(cb.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}), ...(cb.contextTier ? { contextTier: cb.contextTier } : {}) }),
-      });
-      if (!res.ok) { setFeedback(`发送失败 (${res.status})`, 'error'); return; }
-      setFeedback('已发送到对话，Agent 正在处理…', 'ok');
-      await window.DeviceWorkspaceUi?.loadSessionFeed(targetSid, { force: true });
-    } catch { setFeedback('网络错误，未能发送消息', 'error'); }
-    finally { isBusy = false; renderPopover(); }
+  function findBoundDeviceForSession(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return null;
+    return devices.find((d) => getBoundSessionId(d) === sid) || null;
+  }
+
+  function renderSessionBar() {
+    const { sessionBar, gameRoomView } = getEls();
+    if (!sessionBar || !window.DeviceWorkspaceUi?.buildSessionBarFragment) return;
+    const gameOpen = gameRoomView && !gameRoomView.classList.contains('hidden');
+    const sid = getActiveSessionId();
+    const device = (!isOpen && !gameOpen && sid) ? findBoundDeviceForSession(sid) : null;
+    if (!device) { sessionBar.classList.add('hidden'); sessionBar.replaceChildren(); return; }
+    sessionBar.classList.remove('hidden');
+    const isCamera = isCameraDevice(device);
+    const drawerOpen = sessionDrawerDeviceId === device.deviceId;
+    sessionBar.replaceChildren(window.DeviceWorkspaceUi.buildSessionBarFragment(device, {
+      isCamera,
+      drawerOpen,
+      isBusy,
+      icon: isCamera ? createCameraIcon() : createDeviceIcon(),
+      stageUrl: buildSafeStageUrl(device.lanUrl),
+      feedbackText,
+      feedbackKind,
+      onCapture: () => sendCommand(device, 'capture_photo', { sessionId: sid, uploadToHub: true }, '已发送拍照指令'),
+      onSpeak: () => sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令'),
+      onToggleSettings: () => {
+        pendingDeleteDeviceId = '';
+        sessionDrawerDeviceId = drawerOpen ? '' : device.deviceId;
+        renderSessionBar();
+      },
+      renderDrawerCard: () => renderDeviceCard(device, { embedded: true }),
+    }));
+  }
+
+  function syncActiveSession(sessionId) {
+    const next = String(sessionId || '').trim();
+    if (next !== activeChatSessionId) {
+      activeChatSessionId = next;
+      sessionDrawerDeviceId = '';
+      pendingDeleteDeviceId = '';
+    }
+    renderSessionBar();
+  }
+
+  function setSessionHandler(fn) {
+    if (typeof fn === 'function') selectSessionFn = fn;
   }
 
   function renderPopover() {
@@ -676,7 +679,7 @@
 
     const frag = document.createDocumentFragment();
     const header = createEl('div', 'device-popover-header');
-    header.appendChild(createEl('span', 'device-popover-title', titleSuffix ? `外设工作台 · ${titleSuffix}` : '外设工作台'));
+    header.appendChild(createEl('span', 'device-popover-title', titleSuffix ? `外设设置 · ${titleSuffix}` : '外设管理'));
 
     const headActions = createEl('div', 'device-popover-head-actions');
     if (activeFilterDeviceId || activeFilterKind) {
@@ -687,7 +690,7 @@
     }
     const refreshBtn = createEl('button', 'device-popover-icon-btn', '刷新');
     refreshBtn.type = 'button';
-    refreshBtn.addEventListener('click', () => { window.DeviceWorkspaceUi?.clearCache(); refresh(); });
+    refreshBtn.addEventListener('click', () => { refresh(); });
     const closeBtn = createEl('button', 'device-popover-icon-btn', '返回聊天');
     closeBtn.type = 'button';
     closeBtn.setAttribute('aria-label', '关闭外设工作台');
@@ -701,38 +704,17 @@
     frag.appendChild(fb);
 
     const onboardingKind = activeFilterKind || (activeFilterDeviceId && visibleDevices[0] ? normalizeKind(visibleDevices[0]) : '');
+    const list = createEl('div', 'device-list');
     if (visibleDevices.length === 0) {
-      const list = createEl('div', 'device-list');
       list.appendChild(createEl('div', 'device-empty device-onboarding-card',
         activeFilterKind
           ? `暂无在线 ${getDeviceTypeLabel(activeFilterKind)} — 可在下方复制 Agent 自助接入 Prompt 添加多台设备`
           : '暂无在线外设 — 支持接入多台 StackChan 机器人、USB/山狗/笔记本摄像头与联动副屏'));
-      list.appendChild(buildOnboardingSection(onboardingKind));
-      frag.appendChild(list);
     } else {
-      const grid = createEl('div', 'dw-grid');
-      const primaryDevice = visibleDevices[0];
-      if (window.DeviceWorkspaceUi?.renderLivePane) {
-        const sid = getBoundSessionId(primaryDevice);
-        const sLabel = primaryDevice.activeSession?.alias || sessions.find((s) => s.sessionId === sid)?.title || sid;
-        grid.appendChild(window.DeviceWorkspaceUi.renderLivePane(primaryDevice, {
-          isCamera: isCameraDevice(primaryDevice),
-          sessionId: sid,
-          sessionLabel: sLabel,
-          isBusy,
-          onRefreshFeed: (id, o = {}) => { if (o.fromCache) renderPopover(); else window.DeviceWorkspaceUi.loadSessionFeed(id, { force: true }).then(() => renderPopover()); },
-          onSendMessage: (dev, id, text) => sendWorkspaceTurn(dev, id, text),
-          onSpeakText: (dev, text) => sendCommand(dev, 'speak', { text, emotion: 'happy' }, '已发送语音播报指令'),
-          onCapture: (dev) => { const curSid = getBoundSessionId(dev) || getActiveSessionId(); sendCommand(dev, 'capture_photo', curSid ? { sessionId: curSid, uploadToHub: true } : { uploadToHub: true }, '已发送拍照指令'); },
-          onOpenInChat: (id) => { close(); document.querySelector(`.session-item[data-session-id="${CSS.escape(id)}"]`)?.click(); },
-        }));
-      }
-      const configPane = createEl('div', 'device-list dw-config-pane');
-      for (const device of visibleDevices) configPane.appendChild(renderDeviceCard(device));
-      configPane.appendChild(buildOnboardingSection(onboardingKind));
-      grid.appendChild(configPane);
-      frag.appendChild(grid);
+      for (const device of visibleDevices) list.appendChild(renderDeviceCard(device));
     }
+    list.appendChild(buildOnboardingSection(onboardingKind));
+    frag.appendChild(list);
     popover.replaceChildren(frag);
   }
 
@@ -761,22 +743,21 @@
     hosts = remoteHosts.length > 0 ? remoteHosts : (getFixtureHosts().length > 0 ? getFixtureHosts() : hosts);
     updateTriggerButton();
     if (isOpen) renderPopover();
+    renderSessionBar();
     return devices;
   }
 
   function open(opts = {}) {
-    isOpen = true;
-    focusSetupOnOpen = Boolean(opts?.focusSetup);
+    isOpen = true; focusSetupOnOpen = Boolean(opts?.focusSetup);
     activeFilterKind = typeof opts?.kind === 'string' ? opts.kind.trim().toLowerCase() : '';
     activeFilterDeviceId = typeof opts?.deviceId === 'string' ? opts.deviceId.trim() : '';
-    renderPopover();
-    refresh();
+    renderViews(); refresh();
   }
 
   function close() {
-    if (!isOpen) return;
+    if (!isOpen) { sessionDrawerDeviceId = ''; pendingDeleteDeviceId = ''; renderSessionBar(); return; }
     isOpen = false; focusSetupOnOpen = false; activeFilterKind = ''; activeFilterDeviceId = ''; pendingDeleteDeviceId = '';
-    renderPopover();
+    renderViews();
   }
 
   function init() {
@@ -789,7 +770,7 @@
   }
 
   window.DeviceControlUi = {
-    refresh, open, close, renderSection, getDevices: () => devices.slice(),
+    refresh, open, close, renderSection, syncActiveSession, setSessionHandler, getDevices: () => devices.slice(),
     buildStackChanSetupPrompt: (...a) => window.DeviceWorkspaceUi?.buildStackChanSetupPrompt?.(...a) || '',
     buildCameraSetupPrompt: (...a) => window.DeviceWorkspaceUi?.buildCameraSetupPrompt?.(...a) || '',
   };
