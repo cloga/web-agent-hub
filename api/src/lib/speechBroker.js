@@ -9,8 +9,14 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_AZURE_TTS_FORMAT = 'audio-24khz-48kbitrate-mono-mp3';
 const DEFAULT_VOLCENGINE_TTS_FORMAT = 'mp3';
 const DEFAULT_STT_CONTENT_TYPE = 'audio/wav; codecs=audio/pcm; samplerate=16000';
+const DEFAULT_AZURE_FAST_STT_API_VERSION = '2024-11-15';
+const DEFAULT_MAX_SPEAKERS = 4;
+const MIN_MAX_SPEAKERS = 2;
+const MAX_MAX_SPEAKERS = 8;
 const DEFAULT_VOLCENGINE_TTS_ENDPOINT = 'https://openspeech.bytedance.com/api/v1/tts';
 const DEFAULT_VOLCENGINE_ASR_ENDPOINT = 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash';
+const CJK_END_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]$/;
+const CJK_START_RE = /^[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/;
 
 const ALLOWED_OUTPUT_FORMATS = Object.freeze({
   azure: Object.freeze(Object.keys({
@@ -312,7 +318,139 @@ async function synthesizeSpeech(
   return fail(502, 'SPEECH_UPSTREAM_ERROR', lastError);
 }
 
-async function transcribeWithAzure({ audioBuffer, contentType, language }, config, fetchImpl, timeoutMs) {
+function clampMaxSpeakers(value) {
+  if (value === undefined || value === null || value === '') return DEFAULT_MAX_SPEAKERS;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return DEFAULT_MAX_SPEAKERS;
+  return Math.min(MAX_MAX_SPEAKERS, Math.max(MIN_MAX_SPEAKERS, Math.trunc(n)));
+}
+
+function parseNonNegativeMs(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+}
+
+function joinSegmentText(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  return CJK_END_RE.test(a) && CJK_START_RE.test(b) ? `${a}${b}` : `${a} ${b}`;
+}
+
+function normalizeSpeakerSegments(rawSegments, fallbackText = '') {
+  const speakerMap = new Map();
+  const segments = [];
+  if (Array.isArray(rawSegments)) {
+    for (const item of rawSegments) {
+      if (!item || typeof item !== 'object') continue;
+      const segText = String(item.text || '').trim();
+      if (!segText) continue;
+      const rawSpeaker = item.speaker !== undefined && item.speaker !== null ? String(item.speaker).trim() : '';
+      let speaker = '';
+      if (rawSpeaker) {
+        if (!speakerMap.has(rawSpeaker)) speakerMap.set(rawSpeaker, String(speakerMap.size + 1));
+        speaker = speakerMap.get(rawSpeaker);
+      }
+      const startMs = parseNonNegativeMs(item.startMs);
+      const endMs = parseNonNegativeMs(item.endMs);
+      segments.push({
+        speaker,
+        text: segText,
+        ...(startMs !== null ? { startMs } : {}),
+        ...(endMs !== null ? { endMs } : {}),
+      });
+    }
+  }
+
+  const joined = segments.reduce((acc, s) => joinSegmentText(acc, s.text), '').trim();
+  const text = String(fallbackText || '').trim() || joined;
+  const speakerCount = speakerMap.size;
+
+  let formattedText = text;
+  if (speakerCount > 1) {
+    const merged = [];
+    for (const seg of segments) {
+      const last = merged[merged.length - 1];
+      if (last && last.speaker === seg.speaker) {
+        last.text = joinSegmentText(last.text, seg.text);
+      } else {
+        merged.push({ speaker: seg.speaker, text: seg.text });
+      }
+    }
+    formattedText = merged
+      .map((m) => (m.speaker ? `[说话人${m.speaker}] ${m.text}` : m.text))
+      .join('\n');
+  }
+
+  return { text, segments, speakerCount, formattedText };
+}
+
+async function transcribeWithAzureFast(
+  { audioBuffer, contentType, language, diarization = true, maxSpeakers = DEFAULT_MAX_SPEAKERS },
+  config,
+  fetchImpl,
+  timeoutMs,
+) {
+  const lang = language || config.azure.defaultLanguage;
+  const endpoint = `https://${config.azure.region}.api.cognitive.microsoft.com/speechtotext/transcriptions:transcribe?api-version=${DEFAULT_AZURE_FAST_STT_API_VERSION}`;
+  const baseMime = String(contentType || 'audio/wav').split(';')[0].trim() || 'audio/wav';
+  const definition = {
+    locales: [lang],
+    ...(diarization ? { diarization: { enabled: true, maxSpeakers: clampMaxSpeakers(maxSpeakers) } } : {}),
+  };
+  const form = new FormData();
+  form.append('audio', new Blob([audioBuffer], { type: baseMime }), 'audio.wav');
+  form.append('definition', JSON.stringify(definition));
+
+  const res = await fetchWithTimeout(fetchImpl, endpoint, {
+    method: 'POST',
+    headers: {
+      'Ocp-Apim-Subscription-Key': config.azure.key,
+      Accept: 'application/json',
+      'User-Agent': 'web-agent-hub-speech-broker',
+    },
+    body: form,
+  }, timeoutMs);
+  if (!res || !res.ok) throw new Error(`Azure Fast STT failed with status ${res ? res.status : 'unknown'}.`);
+  const data = await res.json();
+  if (!data || (!Array.isArray(data.combinedPhrases) && !Array.isArray(data.phrases))) {
+    throw new Error('Azure Fast STT returned an unexpected payload.');
+  }
+
+  const phrases = Array.isArray(data.phrases) ? data.phrases : [];
+  const rawSegments = phrases.map((p) => {
+    const startMs = parseNonNegativeMs(p && p.offsetMilliseconds);
+    const durationMs = parseNonNegativeMs(p && p.durationMilliseconds);
+    return {
+      speaker: p ? p.speaker : undefined,
+      text: p ? p.text : '',
+      startMs,
+      endMs: startMs !== null && durationMs !== null ? startMs + durationMs : null,
+    };
+  });
+  const combinedText = Array.isArray(data.combinedPhrases) && data.combinedPhrases[0] && typeof data.combinedPhrases[0].text === 'string'
+    ? data.combinedPhrases[0].text
+    : '';
+  const confidences = phrases
+    .map((p) => (p && typeof p.confidence === 'number' && Number.isFinite(p.confidence) ? p.confidence : null))
+    .filter((c) => c !== null);
+  const confidence = confidences.length > 0
+    ? Number((confidences.reduce((sum, c) => sum + c, 0) / confidences.length).toFixed(4))
+    : null;
+
+  const normalized = normalizeSpeakerSegments(rawSegments, combinedText);
+  return {
+    ok: true,
+    provider: 'azure',
+    text: normalized.text,
+    confidence,
+    segments: normalized.segments,
+    speakerCount: normalized.speakerCount,
+    formattedText: normalized.formattedText,
+  };
+}
+
+async function transcribeWithAzureV1({ audioBuffer, contentType, language }, config, fetchImpl, timeoutMs) {
   const lang = language || config.azure.defaultLanguage;
   const endpoint = `https://${config.azure.region}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=${encodeURIComponent(lang)}&format=detailed`;
   const res = await fetchWithTimeout(fetchImpl, endpoint, {
@@ -330,10 +468,31 @@ async function transcribeWithAzure({ audioBuffer, contentType, language }, confi
   const best = Array.isArray(data && data.NBest) && data.NBest.length > 0 ? data.NBest[0] : null;
   const text = String((data && data.DisplayText) ?? (best && best.Display) ?? '').trim();
   const confidence = best && typeof best.Confidence === 'number' && Number.isFinite(best.Confidence) ? best.Confidence : null;
-  return { ok: true, provider: 'azure', text, confidence };
+  return { ok: true, provider: 'azure', text, confidence, segments: [], speakerCount: 0, formattedText: text };
 }
 
-async function transcribeWithVolcengine({ audioBuffer }, config, fetchImpl, timeoutMs) {
+async function transcribeWithAzure(
+  { audioBuffer, contentType, language, diarization = true, maxSpeakers = DEFAULT_MAX_SPEAKERS, fastTranscription = true },
+  config,
+  fetchImpl,
+  timeoutMs,
+) {
+  if (fastTranscription !== false) {
+    try {
+      return await transcribeWithAzureFast(
+        { audioBuffer, contentType, language, diarization, maxSpeakers },
+        config,
+        fetchImpl,
+        timeoutMs,
+      );
+    } catch {
+      // Fall back seamlessly to classic REST v1 when Fast Transcription is unavailable.
+    }
+  }
+  return transcribeWithAzureV1({ audioBuffer, contentType, language }, config, fetchImpl, timeoutMs);
+}
+
+async function transcribeWithVolcengine({ audioBuffer, diarization = true }, config, fetchImpl, timeoutMs) {
   const res = await fetchWithTimeout(fetchImpl, config.volcengine.asrEndpoint, {
     method: 'POST',
     headers: {
@@ -346,16 +505,46 @@ async function transcribeWithVolcengine({ audioBuffer }, config, fetchImpl, time
     body: JSON.stringify({
       user: { uid: 'web-agent-hub' },
       audio: { data: audioBuffer.toString('base64') },
-      request: { model_name: 'bigmodel' },
+      request: {
+        model_name: 'bigmodel',
+        enable_itn: true,
+        enable_punc: true,
+        enable_ddc: true,
+        ...(diarization ? { show_utterances: true, enable_speaker_info: true } : {}),
+      },
     }),
   }, timeoutMs);
   if (!res || !res.ok) throw new Error(`Volcengine ASR failed with status ${res ? res.status : 'unknown'}.`);
   const data = await res.json();
-  return { ok: true, provider: 'volcengine', text: String((data && data.result && data.result.text) || '').trim(), confidence: null };
+  const utterances = Array.isArray(data && data.result && data.result.utterances) ? data.result.utterances : [];
+  const rawSegments = utterances.map((u) => ({
+    speaker: u && u.additions && u.additions.speaker !== undefined ? u.additions.speaker : (u ? u.speaker : undefined),
+    text: u ? u.text : '',
+    startMs: u ? u.start_time : null,
+    endMs: u ? u.end_time : null,
+  }));
+  const fallbackText = String((data && data.result && data.result.text) || '').trim();
+  const normalized = normalizeSpeakerSegments(rawSegments, fallbackText);
+  return {
+    ok: true,
+    provider: 'volcengine',
+    text: normalized.text,
+    confidence: null,
+    segments: normalized.segments,
+    speakerCount: normalized.speakerCount,
+    formattedText: normalized.formattedText,
+  };
 }
 
 async function transcribeSpeech(
-  { audioBuffer, contentType = DEFAULT_STT_CONTENT_TYPE, provider = 'auto', language = '' } = {},
+  {
+    audioBuffer,
+    contentType = DEFAULT_STT_CONTENT_TYPE,
+    provider = 'auto',
+    language = '',
+    diarization = true,
+    maxSpeakers = DEFAULT_MAX_SPEAKERS,
+  } = {},
   { env = process.env, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS } = {},
 ) {
   if (!Buffer.isBuffer(audioBuffer) || audioBuffer.length === 0) {
@@ -368,6 +557,8 @@ async function transcribeSpeech(
   if (safeLang && !LANG_RE.test(safeLang)) return fail(400, 'INVALID_PARAMETER', 'Invalid language parameter.');
   const safeContentType = String(contentType || DEFAULT_STT_CONTENT_TYPE).trim() || DEFAULT_STT_CONTENT_TYPE;
   if (!CONTENT_TYPE_RE.test(safeContentType)) return fail(400, 'INVALID_PARAMETER', 'Invalid contentType parameter.');
+  const safeDiarization = diarization !== false;
+  const safeMaxSpeakers = clampMaxSpeakers(maxSpeakers);
 
   const config = resolveSpeechConfig(env);
   const { candidates, error } = resolveCandidateProviders(provider, config, ['azure', 'volcengine']);
@@ -377,8 +568,18 @@ async function transcribeSpeech(
   for (const candidate of candidates) {
     try {
       return candidate === 'azure'
-        ? await transcribeWithAzure({ audioBuffer, contentType: safeContentType, language: safeLang }, config, fetchImpl, timeoutMs)
-        : await transcribeWithVolcengine({ audioBuffer }, config, fetchImpl, timeoutMs);
+        ? await transcribeWithAzure(
+          { audioBuffer, contentType: safeContentType, language: safeLang, diarization: safeDiarization, maxSpeakers: safeMaxSpeakers },
+          config,
+          fetchImpl,
+          timeoutMs,
+        )
+        : await transcribeWithVolcengine(
+          { audioBuffer, diarization: safeDiarization },
+          config,
+          fetchImpl,
+          timeoutMs,
+        );
     } catch (err) {
       lastError = (err && err.message) || 'Speech transcription failed.';
     }
@@ -420,6 +621,7 @@ module.exports = {
   ALLOWED_OUTPUT_FORMATS,
   escapeXml,
   buildAzureSsml,
+  normalizeSpeakerSegments,
   resolveSpeechConfig,
   getSpeechCapabilities,
   synthesizeSpeech,

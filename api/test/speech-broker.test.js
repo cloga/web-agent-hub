@@ -26,6 +26,7 @@ const {
   MAX_STT_AUDIO_BYTES,
   escapeXml,
   buildAzureSsml,
+  normalizeSpeakerSegments,
   getSpeechCapabilities,
 } = require('../src/lib/speechBroker');
 const {
@@ -380,9 +381,14 @@ test('STT: parses Azure detailed response, Volcengine flash ASR, and auto failov
   const store = new MemoryStore();
   const sampleBase64 = Buffer.from('RIFF-sample-pcm').toString('base64');
 
+  const azureUrls = [];
   const azureFetch = async (url, init) => {
-    assert.match(url, /^https:\/\/eastus\.stt\.speech\.microsoft\.com\/speech\/recognition\/conversation\/cognitiveservices\/v1\?language=en-US&format=detailed$/);
+    azureUrls.push(url);
     assert.equal(init.headers['Ocp-Apim-Subscription-Key'], 'azure-fixture-key');
+    if (url.includes('transcriptions:transcribe')) {
+      return { ok: false, status: 404 };
+    }
+    assert.match(url, /^https:\/\/eastus\.stt\.speech\.microsoft\.com\/speech\/recognition\/conversation\/cognitiveservices\/v1\?language=en-US&format=detailed$/);
     return {
       ok: true,
       status: 200,
@@ -404,11 +410,15 @@ test('STT: parses Azure detailed response, Volcengine flash ASR, and auto failov
     { store, env, fetchImpl: azureFetch },
   );
   assert.equal(azureRes.status, 200);
+  assert.equal(azureUrls.length, 2);
   assert.deepEqual(azureRes.jsonBody, {
     ok: true,
     provider: 'azure',
     text: 'Hello world.',
     confidence: 0.94,
+    segments: [],
+    speakerCount: 0,
+    formattedText: 'Hello world.',
   });
 
   const volcFetch = async (url, init) => {
@@ -434,12 +444,15 @@ test('STT: parses Azure detailed response, Volcengine flash ASR, and auto failov
     provider: 'volcengine',
     text: '你好世界',
     confidence: null,
+    segments: [],
+    speakerCount: 0,
+    formattedText: '你好世界',
   });
 
-  let attempts = 0;
+  const failoverUrls = [];
   const failoverFetch = async (url) => {
-    attempts += 1;
-    if (url.includes('stt.speech.microsoft.com')) return { ok: false, status: 503 };
+    failoverUrls.push(url);
+    if (url.includes('microsoft.com')) return { ok: false, status: 503 };
     return { ok: true, status: 200, async json() { return { result: { text: 'failover ok' } }; } };
   };
 
@@ -450,7 +463,203 @@ test('STT: parses Azure detailed response, Volcengine flash ASR, and auto failov
   assert.equal(failoverRes.status, 200);
   assert.equal(failoverRes.jsonBody.provider, 'volcengine');
   assert.equal(failoverRes.jsonBody.text, 'failover ok');
-  assert.equal(attempts, 2);
+  assert.equal(failoverRes.jsonBody.formattedText, 'failover ok');
+  assert.equal(failoverUrls.length, 3);
+});
+
+test('STT: Azure Fast Transcription multipart request and multi-speaker diarization', async () => {
+  const env = makeConfiguredEnv();
+  const store = new MemoryStore();
+  const sampleBase64 = Buffer.from('RIFF-sample-pcm').toString('base64');
+  const calls = [];
+
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          combinedPhrases: [{ text: '你好，请问有什么可以帮您？我想查一下明天的天气。' }],
+          phrases: [
+            { speaker: 0, text: '你好，', offsetMilliseconds: 100, durationMilliseconds: 500, confidence: 0.92 },
+            { speaker: 0, text: '请问有什么可以帮您？', offsetMilliseconds: 650, durationMilliseconds: 1200, confidence: 0.96 },
+            { speaker: 1, text: '我想查一下明天的天气。', offsetMilliseconds: 2000, durationMilliseconds: 1500, confidence: 0.94 },
+          ],
+        };
+      },
+    };
+  };
+
+  const res = await handlePostSpeechStt(
+    makeReq({
+      url: 'http://localhost/api/speech/stt?maxSpeakers=6',
+      memberId: 'owner',
+      env,
+      body: { audioBase64: sampleBase64, provider: 'azure', language: 'zh-CN', contentType: 'audio/wav; codecs=audio/pcm' },
+    }),
+    { store, env, fetchImpl },
+  );
+
+  assert.equal(res.status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(
+    calls[0].url,
+    'https://eastus.api.cognitive.microsoft.com/speechtotext/transcriptions:transcribe?api-version=2024-11-15',
+  );
+  assert.equal(calls[0].init.headers['Ocp-Apim-Subscription-Key'], 'azure-fixture-key');
+  assert.equal(calls[0].init.headers['Content-Type'], undefined);
+  assert.ok(calls[0].init.body instanceof FormData);
+
+  const def = JSON.parse(calls[0].init.body.get('definition'));
+  assert.deepEqual(def, {
+    locales: ['zh-CN'],
+    diarization: { enabled: true, maxSpeakers: 6 },
+  });
+  const audioPart = calls[0].init.body.get('audio');
+  assert.ok(audioPart && typeof audioPart.arrayBuffer === 'function');
+  assert.equal(audioPart.type, 'audio/wav');
+
+  assert.deepEqual(res.jsonBody, {
+    ok: true,
+    provider: 'azure',
+    text: '你好，请问有什么可以帮您？我想查一下明天的天气。',
+    confidence: 0.94,
+    speakerCount: 2,
+    segments: [
+      { speaker: '1', text: '你好，', startMs: 100, endMs: 600 },
+      { speaker: '1', text: '请问有什么可以帮您？', startMs: 650, endMs: 1850 },
+      { speaker: '2', text: '我想查一下明天的天气。', startMs: 2000, endMs: 3500 },
+    ],
+    formattedText: '[说话人1] 你好，请问有什么可以帮您？\n[说话人2] 我想查一下明天的天气。',
+  });
+});
+
+test('STT: Volcengine BigModel sends ITN/punc/DDC/diarization flags and parses utterances', async () => {
+  const env = makeConfiguredEnv();
+  const store = new MemoryStore();
+  const sampleBase64 = Buffer.from('RIFF-sample-pcm').toString('base64');
+  let sentBody = null;
+
+  const fetchImpl = async (url, init) => {
+    assert.equal(url, 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash');
+    sentBody = JSON.parse(init.body);
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          result: {
+            text: '我们先讨论架构。好的没问题。',
+            utterances: [
+              { text: '我们先讨论架构。', start_time: 120, end_time: 1450, additions: { speaker: 'Speaker A' } },
+              { text: '   ', start_time: 1500, end_time: 1600, additions: { speaker: 'Speaker A' } },
+              { text: '好的没问题。', start_time: 1700, end_time: 2600, additions: { speaker: 'Speaker B' } },
+            ],
+          },
+        };
+      },
+    };
+  };
+
+  const res = await handlePostSpeechStt(
+    makeReq({
+      memberId: 'owner',
+      env,
+      body: { audioBase64: sampleBase64, provider: 'volcengine', diarization: true },
+    }),
+    { store, env, fetchImpl },
+  );
+
+  assert.equal(res.status, 200);
+  assert.deepEqual(sentBody.request, {
+    model_name: 'bigmodel',
+    enable_itn: true,
+    enable_punc: true,
+    enable_ddc: true,
+    show_utterances: true,
+    enable_speaker_info: true,
+  });
+  assert.deepEqual(res.jsonBody, {
+    ok: true,
+    provider: 'volcengine',
+    text: '我们先讨论架构。好的没问题。',
+    confidence: null,
+    speakerCount: 2,
+    segments: [
+      { speaker: '1', text: '我们先讨论架构。', startMs: 120, endMs: 1450 },
+      { speaker: '2', text: '好的没问题。', startMs: 1700, endMs: 2600 },
+    ],
+    formattedText: '[说话人1] 我们先讨论架构。\n[说话人2] 好的没问题。',
+  });
+});
+
+test('STT: single-speaker audio keeps plain formattedText without speaker prefix and honors diarization=false', async () => {
+  const env = makeConfiguredEnv();
+  const store = new MemoryStore();
+  const sampleBase64 = Buffer.from('RIFF-sample-pcm').toString('base64');
+
+  const singleSpeakerRes = await handlePostSpeechStt(
+    makeReq({
+      memberId: 'owner',
+      env,
+      body: { audioBase64: sampleBase64, provider: 'azure', language: 'zh-CN' },
+    }),
+    {
+      store,
+      env,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            combinedPhrases: [{ text: '今天会议就到这里。' }],
+            phrases: [
+              { speaker: 'Speaker 1', text: '今天会议就到这里。', offsetMilliseconds: 0, durationMilliseconds: 1800, confidence: 0.97 },
+            ],
+          };
+        },
+      }),
+    },
+  );
+  assert.equal(singleSpeakerRes.status, 200);
+  assert.equal(singleSpeakerRes.jsonBody.speakerCount, 1);
+  assert.equal(singleSpeakerRes.jsonBody.formattedText, '今天会议就到这里。');
+  assert.equal(singleSpeakerRes.jsonBody.formattedText, singleSpeakerRes.jsonBody.text);
+
+  let noDiarDef = null;
+  const noDiarRes = await handlePostSpeechStt(
+    makeReq({
+      url: 'http://localhost/api/speech/stt?diarization=false&maxSpeakers=99',
+      memberId: 'owner',
+      env,
+      body: { audioBase64: sampleBase64, provider: 'azure', language: 'en-US' },
+    }),
+    {
+      store,
+      env,
+      fetchImpl: async (_url, init) => {
+        noDiarDef = JSON.parse(init.body.get('definition'));
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { combinedPhrases: [{ text: 'Plain text.' }], phrases: [] };
+          },
+        };
+      },
+    },
+  );
+  assert.equal(noDiarRes.status, 200);
+  assert.deepEqual(noDiarDef, { locales: ['en-US'] });
+
+  const norm = normalizeSpeakerSegments([
+    { speaker: 'spk_b', text: 'First line.' },
+    { speaker: 'spk_b', text: 'Still first.' },
+    { speaker: 'spk_a', text: 'Second speaker.' },
+  ]);
+  assert.equal(norm.speakerCount, 2);
+  assert.equal(norm.formattedText, '[说话人1] First line. Still first.\n[说话人2] Second speaker.');
 });
 
 test('STT: rejects oversized or invalid base64 audio', async () => {

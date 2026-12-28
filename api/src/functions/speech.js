@@ -100,6 +100,32 @@ async function handlePostSpeechTts(request, { store = null, env = process.env, f
   };
 }
 
+function parseOptionalBool(value) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    if (lower === 'true' || lower === '1') return true;
+    if (lower === 'false' || lower === '0') return false;
+  }
+  return undefined;
+}
+
+function parseOptionalInt(value) {
+  if (value === undefined || value === null || value === '') return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.trunc(n) : undefined;
+}
+
+function getQueryParam(request, name) {
+  if (!request || typeof request.url !== 'string') return undefined;
+  try {
+    const parsed = new URL(request.url, 'http://localhost');
+    return parsed.searchParams.has(name) ? parsed.searchParams.get(name) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function handlePostSpeechStt(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs } = {}) {
   const activeStore = store || getStore(env);
   if (!(await authenticateSpeechCaller(request, { store: activeStore, env }))) {
@@ -128,13 +154,33 @@ async function handlePostSpeechStt(request, { store = null, env = process.env, f
     return respond(413, { ok: false, code: 'AUDIO_TOO_LARGE', error: `Audio payload exceeds maximum size of ${MAX_STT_AUDIO_BYTES} bytes.` });
   }
 
+  const rawDiarization = body.diarization !== undefined ? body.diarization : getQueryParam(request, 'diarization');
+  const rawMaxSpeakers = body.maxSpeakers !== undefined ? body.maxSpeakers : getQueryParam(request, 'maxSpeakers');
+  const diarization = parseOptionalBool(rawDiarization);
+  const maxSpeakers = parseOptionalInt(rawMaxSpeakers);
+
   const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
   const result = await transcribeSpeech(
-    { audioBuffer, contentType: body.contentType, provider: body.provider, language: body.language },
+    {
+      audioBuffer,
+      contentType: body.contentType,
+      provider: body.provider,
+      language: body.language,
+      ...(diarization !== undefined ? { diarization } : {}),
+      ...(maxSpeakers !== undefined ? { maxSpeakers } : {}),
+    },
     { env: effectiveEnv, fetchImpl, timeoutMs },
   );
   if (!result.ok) return respondBrokerError(result, 'Speech transcription failed.');
-  return respond(200, { ok: true, provider: result.provider, text: result.text, confidence: result.confidence });
+  return respond(200, {
+    ok: true,
+    provider: result.provider,
+    text: result.text,
+    confidence: result.confidence,
+    segments: result.segments,
+    speakerCount: result.speakerCount,
+    formattedText: result.formattedText,
+  });
 }
 
 async function handlePostSpeechToken(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs } = {}) {

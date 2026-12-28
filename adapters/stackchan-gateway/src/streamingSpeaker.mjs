@@ -8,10 +8,19 @@ const STREAMING_COALESCE_MAX_CHARS = 90;
 export const VOICE_TURN_PROMPT_PREFIX =
   '[StackChan 语音对话] 请保持正常思考深度，但回复请用自然口语、直接给结论（优先 1~3 句，避免长列表、表格和 Markdown 格式）；如需展示长内容请简述要点并提示在网页端查看。';
 
-export function buildVoiceTurnPrompt(transcript, { enabled = true } = {}) {
+export function buildVoiceTurnPrompt(
+  transcript,
+  { enabled = true, speakerCount = 0, formattedText = '' } = {},
+) {
   const clean = String(transcript || '').trim();
-  if (!clean) return '';
-  if (!enabled) return clean;
+  const cleanFormatted = String(formattedText || '').trim();
+  if (!clean && !cleanFormatted) return '';
+  const count = Number.isFinite(Number(speakerCount)) ? Math.floor(Number(speakerCount)) : 0;
+  const isMultiSpeaker = count > 1 && Boolean(cleanFormatted);
+  if (!enabled) return isMultiSpeaker ? cleanFormatted : clean;
+  if (isMultiSpeaker) {
+    return `${VOICE_TURN_PROMPT_PREFIX}\n（注：本段语音检测到 ${count} 位说话人，请结合语义区分主对话者与背景/旁人话语）\n\n用户语音：\n${cleanFormatted}`;
+  }
   return `${VOICE_TURN_PROMPT_PREFIX}\n\n用户语音：${clean}`;
 }
 
