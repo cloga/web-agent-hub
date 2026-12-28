@@ -998,19 +998,25 @@ export function createCordisRunner(ctx) {
           ? interactiveWrap?.denyTool(exec.name, ownHubNames.has(exec.name), exec.arguments)
             || runawayHooks?.denyToolForWrapup(exec.name, exec.callId) : undefined;
         if (restricted) {
+          const hasSchemas = typeof scopedTools?.schemas === 'function';
+          const hasGetAll = typeof scopedTools?.getAll === 'function';
+          const hasPresentAs = typeof scopedTools?.presentAs === 'function';
+          const supportsLegacy01x = hasSchemas && hasPresentAs;
+          const supportsDsh030 = hasGetAll && !hasSchemas;
           if (!scopedTools || typeof scopedTools.restrict !== 'function'
-            || typeof scopedTools.schemas !== 'function' || typeof scopedTools.guard !== 'function'
-            || typeof scopedTools.presentAs !== 'function') {
-            throw new Error('Restricted modes require DSH scoped tools.restrict/guard/presentAs support. Update DSH before retrying.');
+            || typeof scopedTools.guard !== 'function'
+            || (!supportsLegacy01x && !supportsDsh030)) {
+            throw new Error('Restricted modes require DSH scoped tools.restrict/guard with schemas+presentAs (0.1.x) or getAll (0.3.0+). Update DSH before retrying.');
           }
+          const listScopedTools = hasSchemas ? () => scopedTools.schemas(agent) : () => scopedTools.getAll(agent);
           try {
-            toolDisposers.push(scopedTools.presentAs('native'));
-            const allow = scopedTools.schemas(agent).map((spec) => spec.name)
+            if (hasPresentAs) toolDisposers.push(scopedTools.presentAs('native'));
+            const allow = listScopedTools().map((spec) => spec.name)
               .filter((name) => allowedTool(name) && !ownHubNames.has(name));
             toolDisposers.push(scopedTools.restrict({ allow }));
             toolDisposers.push(scopedTools.guard((exec) => allowedTool(exec.name)
               ? denyWrap(exec) : 'Read-only policy denied this call. Continue with view/grep/glob/web_fetch.'));
-            if (scopedTools.schemas(agent).some((spec) => !allowedTool(spec.name))) {
+            if (listScopedTools().some((spec) => !allowedTool(spec.name))) {
               throw new Error('DSH exposes scope-local unsafe tools that cannot be hidden. Start a fresh restricted session without those tools.');
             }
           } catch (err) {
