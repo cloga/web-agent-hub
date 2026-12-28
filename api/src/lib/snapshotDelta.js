@@ -1,5 +1,7 @@
 'use strict';
 
+const crypto = require('node:crypto');
+
 const DEFAULT_DELTA_LISTS = Object.freeze({
   hosts: 'hostId',
   machines: 'machineGroupId',
@@ -14,7 +16,12 @@ const CLUSTER_TOPOLOGY_DELTA_LISTS = Object.freeze({
   runtimes: 'hostId',
 });
 
+const INITIAL_SEQ_MIN = 1_000_000;
+// Node crypto.randomInt requires max - min <= 2^48 - 1 (281_474_976_710_655).
+const INITIAL_SEQ_MAX = 200_000_000_000_000;
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ALLOWED_LIST_PATCH_KEYS = new Set(['upsert', 'remove', 'order']);
+const ALLOWED_DELTA_KEYS = new Set(['set', 'unset', 'lists', 'type', 'seq', 'baseSeq', 'epoch', 'ok']);
 const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 
 function isPlainObject(value) {
@@ -22,6 +29,27 @@ function isPlainObject(value) {
   if (Object.prototype.toString.call(value) !== '[object Object]') return false;
   const proto = Object.getPrototypeOf(value);
   return proto === null || Object.getPrototypeOf(proto) === null;
+}
+
+function containsUnsafeKeys(value, seen = new Set()) {
+  if (value === null || typeof value !== 'object') return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      if (containsUnsafeKeys(value[i], seen)) return true;
+    }
+    return false;
+  }
+  if (isPlainObject(value)) {
+    const keys = Object.getOwnPropertyNames(value);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      if (UNSAFE_KEYS.has(k)) return true;
+      if (containsUnsafeKeys(value[k], seen)) return true;
+    }
+  }
+  return false;
 }
 
 function hasDefinedOwn(obj, key) {
@@ -205,6 +233,16 @@ function diffSnapshot(prev, next, listKeys = DEFAULT_DELTA_LISTS) {
 
 function applyListPatch(existingList, patch, idKey) {
   if (!Array.isArray(existingList) || !isPlainObject(patch)) return null;
+  const patchKeys = Object.getOwnPropertyNames(patch);
+  if (patchKeys.length === 0) return null;
+  let hasDefinedOp = false;
+  for (let i = 0; i < patchKeys.length; i += 1) {
+    const key = patchKeys[i];
+    if (!ALLOWED_LIST_PATCH_KEYS.has(key)) return null;
+    if (patch[key] !== undefined) hasDefinedOp = true;
+  }
+  if (!hasDefinedOp) return null;
+
   const indexed = indexListById(existingList, idKey);
   if (!indexed) return null;
 
@@ -223,16 +261,19 @@ function applyListPatch(existingList, patch, idKey) {
   }
 
   const insertedOrder = [];
+  let upsertCount = 0;
   if (patch.upsert !== undefined) {
     if (!Array.isArray(patch.upsert)) return null;
     const seenUpsert = new Set();
     for (let i = 0; i < patch.upsert.length; i += 1) {
       const item = patch.upsert[i];
       if (!isPlainObject(item) || !hasOwn(item, idKey)) return null;
+      if (containsUnsafeKeys(item)) return null;
       const id = item[idKey];
       if (typeof id !== 'string' || id.length === 0) return null;
       if (seenUpsert.has(id) || seenRemove.has(id)) return null;
       seenUpsert.add(id);
+      upsertCount += 1;
       if (!byId.has(id)) insertedOrder.push(id);
       byId.set(id, cloneValue(item));
     }
@@ -253,6 +294,8 @@ function applyListPatch(existingList, patch, idKey) {
     return out;
   }
 
+  if (seenRemove.size === 0 && upsertCount === 0) return null;
+
   const out = [];
   for (let i = 0; i < prevOrder.length; i += 1) {
     const id = prevOrder[i];
@@ -267,13 +310,23 @@ function applyListPatch(existingList, patch, idKey) {
 function applySnapshotDelta(prev, delta, listKeys = DEFAULT_DELTA_LISTS) {
   if (!isPlainObject(prev) || !isPlainObject(delta)) return null;
 
+  const deltaKeys = Object.getOwnPropertyNames(delta);
+  for (let i = 0; i < deltaKeys.length; i += 1) {
+    if (!ALLOWED_DELTA_KEYS.has(deltaKeys[i])) return null;
+  }
+  if (delta.type !== undefined && delta.type !== 'snapshot_delta') return null;
+  if (delta.ok !== undefined && delta.ok !== true) return null;
+  if (delta.seq !== undefined && (!Number.isSafeInteger(delta.seq) || delta.seq <= 0)) return null;
+  if (delta.baseSeq !== undefined && (!Number.isSafeInteger(delta.baseSeq) || delta.baseSeq <= 0)) return null;
+  if (delta.epoch !== undefined && (typeof delta.epoch !== 'string' || delta.epoch.length === 0)) return null;
+
   const touched = new Set();
 
   if (delta.unset !== undefined) {
     if (!Array.isArray(delta.unset)) return null;
     for (let i = 0; i < delta.unset.length; i += 1) {
       const key = delta.unset[i];
-      if (typeof key !== 'string' || key.length === 0 || UNSAFE_KEYS.has(key)) return null;
+      if (typeof key !== 'string' || key.length === 0 || UNSAFE_KEYS.has(key) || touched.has(key)) return null;
       touched.add(key);
     }
   }
@@ -281,10 +334,11 @@ function applySnapshotDelta(prev, delta, listKeys = DEFAULT_DELTA_LISTS) {
   let setKeys = [];
   if (delta.set !== undefined) {
     if (!isPlainObject(delta.set)) return null;
-    setKeys = Object.keys(delta.set);
+    setKeys = Object.getOwnPropertyNames(delta.set);
     for (let i = 0; i < setKeys.length; i += 1) {
       const key = setKeys[i];
       if (UNSAFE_KEYS.has(key) || touched.has(key)) return null;
+      if (containsUnsafeKeys(delta.set[key])) return null;
       touched.add(key);
     }
   }
@@ -292,13 +346,16 @@ function applySnapshotDelta(prev, delta, listKeys = DEFAULT_DELTA_LISTS) {
   let listPatchKeys = [];
   if (delta.lists !== undefined) {
     if (!isPlainObject(delta.lists)) return null;
-    listPatchKeys = Object.keys(delta.lists);
+    listPatchKeys = Object.getOwnPropertyNames(delta.lists);
     for (let i = 0; i < listPatchKeys.length; i += 1) {
       const key = listPatchKeys[i];
       if (UNSAFE_KEYS.has(key) || touched.has(key)) return null;
       touched.add(key);
     }
   }
+
+  const unsetCount = Array.isArray(delta.unset) ? delta.unset.length : 0;
+  if (setKeys.length === 0 && unsetCount === 0 && listPatchKeys.length === 0) return null;
 
   const next = cloneValue(prev);
 
@@ -401,10 +458,31 @@ function createDeltaWindowCache({
   maxAgeMs = 10 * 60 * 1000,
   listKeys = DEFAULT_DELTA_LISTS,
   now = Date.now,
+  nextInitialSeq,
+  nextEpoch,
 } = {}) {
   const limit = Number.isSafeInteger(maxEntries) && maxEntries > 0 ? maxEntries : 64;
   const ttlMs = Number.isFinite(maxAgeMs) && maxAgeMs > 0 ? maxAgeMs : 10 * 60 * 1000;
   const clock = typeof now === 'function' ? now : Date.now;
+  const hasCustomInitialSeq = typeof nextInitialSeq === 'function';
+  const generateInitialSeq = hasCustomInitialSeq
+    ? () => {
+      const value = nextInitialSeq();
+      if (!Number.isSafeInteger(value) || value < 1) {
+        throw new RangeError('nextInitialSeq must return a positive safe integer.');
+      }
+      return value;
+    }
+    : () => crypto.randomInt(INITIAL_SEQ_MIN, INITIAL_SEQ_MAX);
+  const generateEpoch = typeof nextEpoch === 'function'
+    ? () => {
+      const value = nextEpoch();
+      if (typeof value !== 'string' || value.length === 0) {
+        throw new TypeError('nextEpoch must return a non-empty string.');
+      }
+      return value;
+    }
+    : () => crypto.randomBytes(8).toString('hex');
   const entries = new Map();
 
   function pruneExpired(currentNow) {
@@ -427,7 +505,7 @@ function createDeltaWindowCache({
     entries.set(scopeKey, entry);
   }
 
-  function produce(scopeKey, nextSnapshot, { sinceSeq } = {}) {
+  function produce(scopeKey, nextSnapshot, { sinceSeq, sinceEpoch } = {}) {
     if (typeof scopeKey !== 'string' || scopeKey.length === 0) {
       throw new TypeError('scopeKey must be a non-empty string.');
     }
@@ -443,24 +521,45 @@ function createDeltaWindowCache({
     }
 
     const validSinceSeq = Number.isSafeInteger(sinceSeq) && sinceSeq > 0 ? sinceSeq : null;
+    const hasSinceEpoch = sinceEpoch !== undefined && sinceEpoch !== null;
 
-    if (cached && validSinceSeq !== null && validSinceSeq === cached.seq) {
-      const delta = diffSnapshot(cached.snapshot, nextSnapshot, listKeys);
+    if (!cached) {
+      let initialSeq = generateInitialSeq();
+      if (!hasCustomInitialSeq && validSinceSeq !== null && initialSeq === validSinceSeq) {
+        initialSeq += 1;
+      }
+      const epoch = generateEpoch();
+      const cloned = cloneValue(nextSnapshot);
+      setEntry(scopeKey, { seq: initialSeq, epoch, snapshot: cloned, updatedAt: currentNow }, currentNow);
+      return { type: 'snapshot', seq: initialSeq, epoch, snapshot: cloneValue(cloned) };
+    }
+
+    const epochMatches = !hasSinceEpoch || (typeof sinceEpoch === 'string' && sinceEpoch === cached.epoch);
+    const clientMatches = validSinceSeq !== null && validSinceSeq === cached.seq && epochMatches;
+    const delta = diffSnapshot(cached.snapshot, nextSnapshot, listKeys);
+
+    if (clientMatches) {
       if (delta === null) {
         cached.updatedAt = currentNow;
         setEntry(scopeKey, cached, currentNow);
-        return { type: 'snapshot_unchanged', seq: cached.seq, unchanged: true };
+        return { type: 'snapshot_unchanged', seq: cached.seq, epoch: cached.epoch, unchanged: true };
       }
       const nextSeq = cached.seq + 1;
       const cloned = cloneValue(nextSnapshot);
-      setEntry(scopeKey, { seq: nextSeq, snapshot: cloned, updatedAt: currentNow }, currentNow);
-      return { type: 'snapshot_delta', seq: nextSeq, baseSeq: validSinceSeq, ...delta };
+      setEntry(scopeKey, { seq: nextSeq, epoch: cached.epoch, snapshot: cloned, updatedAt: currentNow }, currentNow);
+      return { type: 'snapshot_delta', seq: nextSeq, baseSeq: validSinceSeq, epoch: cached.epoch, ...delta };
     }
 
-    const nextSeq = cached ? cached.seq + 1 : 1;
+    if (delta === null) {
+      cached.updatedAt = currentNow;
+      setEntry(scopeKey, cached, currentNow);
+      return { type: 'snapshot', seq: cached.seq, epoch: cached.epoch, snapshot: cloneValue(cached.snapshot) };
+    }
+
+    const nextSeq = cached.seq + 1;
     const cloned = cloneValue(nextSnapshot);
-    setEntry(scopeKey, { seq: nextSeq, snapshot: cloned, updatedAt: currentNow }, currentNow);
-    return { type: 'snapshot', seq: nextSeq, snapshot: cloneValue(cloned) };
+    setEntry(scopeKey, { seq: nextSeq, epoch: cached.epoch, snapshot: cloned, updatedAt: currentNow }, currentNow);
+    return { type: 'snapshot', seq: nextSeq, epoch: cached.epoch, snapshot: cloneValue(cloned) };
   }
 
   return {

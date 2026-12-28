@@ -45,6 +45,12 @@ function parseSinceSeq(raw) {
   return Number.isSafeInteger(num) && num > 0 ? num : undefined;
 }
 
+function parseSinceEpoch(raw) {
+  if (raw === null || raw === undefined) return undefined;
+  const text = String(raw).trim();
+  return text.length > 0 ? text : undefined;
+}
+
 function authenticateOwnerMember(request) {
   const member = authenticateMemberRequest(request);
   if (!member) return { denied: respond(401, { error: 'Unauthorized' }), member: null };
@@ -70,7 +76,8 @@ async function handleClusterTopology(request) {
 
   const scopeKey = `${sanitizeId(member.memberId, 'owner')}:cluster/topology`;
   const sinceSeq = parseSinceSeq(readQueryParam(request, 'sinceSeq'));
-  const frame = getDeltaCache(store).produce(scopeKey, topology, { sinceSeq });
+  const sinceEpoch = parseSinceEpoch(readQueryParam(request, 'epoch'));
+  const frame = getDeltaCache(store).produce(scopeKey, topology, { sinceSeq, sinceEpoch });
   return respond(200, frame.type === 'snapshot'
     ? { ok: true, ...frame, listKeys: CLUSTER_TOPOLOGY_DELTA_LISTS }
     : { ok: true, ...frame });

@@ -177,8 +177,98 @@ test('createDeltaReceiver clears baseline and triggers onResyncNeeded on any seq
   assert.deepEqual(wire(resyncs.at(-1)), { reason: 'seq_mismatch', expectedSeq: 7, gotSeq: 8 });
 });
 
-test('createDeltaReceiver fails closed on corrupt deltas and recovers cleanly on next full snapshot', () => {
+test('createDeltaReceiver tracks epoch and fails closed on epoch mismatch for deltas and unchanged frames', () => {
+  const { createDeltaReceiver } = loadBrowserSnapshotDelta();
+  const resyncs = [];
+  const receiver = createDeltaReceiver({
+    onResyncNeeded: (info) => resyncs.push(info),
+  });
+
+  assert.equal(receiver.getEpoch(), null);
+
+  // Snapshot establishes seq & epoch
+  const s1 = receiver.receive({
+    type: 'snapshot',
+    seq: 5000000,
+    epoch: 'ep-aaa',
+    snapshot: { hosts: [{ hostId: 'h1', v: 1 }] },
+  });
+  assert.equal(s1.applied, true);
+  assert.equal(s1.epoch, 'ep-aaa');
+  assert.equal(receiver.getEpoch(), 'ep-aaa');
+
+  // Matching epoch succeeds on unchanged and delta
+  const u1 = receiver.receive({ type: 'snapshot_unchanged', seq: 5000000, epoch: 'ep-aaa', unchanged: true });
+  assert.equal(u1.applied, true);
+  assert.equal(u1.unchanged, true);
+
+  const d1 = receiver.receive({
+    type: 'snapshot_delta',
+    seq: 5000001,
+    baseSeq: 5000000,
+    epoch: 'ep-aaa',
+    lists: { hosts: { upsert: [{ hostId: 'h1', v: 2 }] } },
+  });
+  assert.equal(d1.applied, true);
+  assert.equal(receiver.getSeq(), 5000001);
+  assert.equal(receiver.getEpoch(), 'ep-aaa');
+
+  // Different epoch on snapshot_delta clears baseline and triggers epoch_mismatch
+  const dWrongEpoch = receiver.receive({
+    type: 'snapshot_delta',
+    seq: 5000002,
+    baseSeq: 5000001,
+    epoch: 'ep-bbb',
+    lists: { hosts: { upsert: [{ hostId: 'h1', v: 3 }] } },
+  });
+  assert.equal(dWrongEpoch.applied, false);
+  assert.equal(dWrongEpoch.resyncNeeded, true);
+  assert.equal(dWrongEpoch.reason, 'epoch_mismatch');
+  assert.equal(receiver.hasBaseline(), false);
+  assert.equal(receiver.getSeq(), 0);
+  assert.equal(receiver.getEpoch(), null);
+  assert.deepEqual(wire(resyncs.at(-1)), { reason: 'epoch_mismatch', expectedSeq: 5000002, gotSeq: 5000002 });
+
+  // Different epoch on snapshot_unchanged also fails closed
+  receiver.receive({ type: 'snapshot', seq: 6000000, epoch: 'ep-ccc', snapshot: { hosts: [] } });
+  const uWrongEpoch = receiver.receive({
+    type: 'snapshot_unchanged',
+    seq: 6000000,
+    epoch: 'ep-ddd',
+    unchanged: true,
+  });
+  assert.equal(uWrongEpoch.applied, false);
+  assert.equal(uWrongEpoch.reason, 'epoch_mismatch');
+  assert.equal(receiver.hasBaseline(), false);
+  assert.equal(receiver.getEpoch(), null);
+
+  // Missing epoch when baseline has an epoch fails closed
+  receiver.receive({ type: 'snapshot', seq: 7000000, epoch: 'ep-eee', snapshot: { hosts: [{ hostId: 'h1', v: 1 }] } });
+  const dMissingEpoch = receiver.receive({
+    type: 'snapshot_delta',
+    seq: 7000001,
+    lists: { hosts: { upsert: [{ hostId: 'h1', v: 2 }] } },
+  });
+  assert.equal(dMissingEpoch.applied, false);
+  assert.equal(dMissingEpoch.reason, 'epoch_mismatch');
+  assert.equal(receiver.hasBaseline(), false);
+
+  // Unexpected epoch when baseline has none fails closed
+  receiver.receive({ type: 'snapshot', seq: 1, snapshot: { hosts: [{ hostId: 'h1', v: 1 }] } });
+  const dUnexpectedEpoch = receiver.receive({
+    type: 'snapshot_delta',
+    seq: 2,
+    epoch: 'ep-unexpected',
+    lists: { hosts: { upsert: [{ hostId: 'h1', v: 2 }] } },
+  });
+  assert.equal(dUnexpectedEpoch.applied, false);
+  assert.equal(dUnexpectedEpoch.reason, 'epoch_mismatch');
+  assert.equal(receiver.hasBaseline(), false);
+});
+
+test('createDeltaReceiver fails closed on corrupt/empty/unknown/unsafe deltas and malformed snapshot.listKeys', () => {
   const { createDeltaReceiver, applySnapshotDelta } = loadBrowserSnapshotDelta();
+  const cjsBrowserModule = require('./snapshot-delta.js');
   const resyncs = [];
   const snapshots = [];
   const receiver = createDeltaReceiver({
@@ -186,7 +276,26 @@ test('createDeltaReceiver fails closed on corrupt deltas and recovers cleanly on
     onResyncNeeded: (info) => resyncs.push(info),
   });
 
+  // Invalid constructor listKeys throws fail-fast
+  assert.throws(() => createDeltaReceiver({ listKeys: {} }), { name: 'TypeError' });
+  assert.throws(() => createDeltaReceiver({ listKeys: { hosts: '' } }), { name: 'TypeError' });
+
   const corruptCases = [
+    // Empty delta / no concrete operations
+    { type: 'snapshot_delta', seq: 2 },
+    { type: 'snapshot_delta', seq: 2, set: {} },
+    { type: 'snapshot_delta', seq: 2, unset: [] },
+    { type: 'snapshot_delta', seq: 2, lists: {} },
+    // Unknown delta schema key
+    { type: 'snapshot_delta', seq: 2, ops: [{ set: 'x' }] },
+    { type: 'snapshot_delta', seq: 2, set: { a: 2 }, extra: true },
+    // Duplicate unset
+    { type: 'snapshot_delta', seq: 2, unset: ['a', 'a'] },
+    // Empty or unknown-key list patches
+    { type: 'snapshot_delta', seq: 2, lists: { hosts: {} } },
+    { type: 'snapshot_delta', seq: 2, lists: { hosts: { upsert: [] } } },
+    { type: 'snapshot_delta', seq: 2, lists: { hosts: { remove: [] } } },
+    { type: 'snapshot_delta', seq: 2, lists: { hosts: { upserts: [{ hostId: 'h1', v: 2 }] } } },
     // Missing list in baseline
     { type: 'snapshot_delta', seq: 2, lists: { sessions: { upsert: [{ sessionId: 's1' }] } } },
     // Duplicate order entry
@@ -197,12 +306,21 @@ test('createDeltaReceiver fails closed on corrupt deltas and recovers cleanly on
     { type: 'snapshot_delta', seq: 2, lists: { hosts: { remove: ['ghost'] } } },
     // Invalid ID on upsert
     { type: 'snapshot_delta', seq: 2, lists: { hosts: { upsert: [{ hostId: '' }] } } },
-    // Prototype pollution key
+    // Top-level & nested prototype pollution keys
     JSON.parse('{"type":"snapshot_delta","seq":2,"set":{"__proto__":{"polluted":true}}}'),
+    JSON.parse('{"type":"snapshot_delta","seq":2,"set":{"meta":{"__proto__":{"polluted":true}}}}'),
+    JSON.parse('{"type":"snapshot_delta","seq":2,"lists":{"hosts":{"upsert":[{"hostId":"h1","meta":{"constructor":{"polluted":true}}}]}}}'),
+    JSON.parse('{"type":"snapshot_delta","seq":2,"lists":{"hosts":{"upsert":[{"hostId":"h1","meta":{"prototype":{"polluted":true}}}]}}}'),
   ];
 
+  const base = { a: 1, hosts: [{ hostId: 'h1', v: 1 }] };
   for (const corrupt of corruptCases) {
-    receiver.receive({ type: 'snapshot', seq: 1, snapshot: { hosts: [{ hostId: 'h1', v: 1 }] } });
+    // Parity check: server, browser VM, and browser CJS ALL fail closed identically
+    assert.equal(serverDelta.applySnapshotDelta(base, corrupt), null);
+    assert.equal(applySnapshotDelta(base, corrupt), null);
+    assert.equal(cjsBrowserModule.applySnapshotDelta(base, corrupt), null);
+
+    receiver.receive({ type: 'snapshot', seq: 1, snapshot: base });
     const res = receiver.receive(corrupt);
     assert.equal(res.applied, false);
     assert.equal(res.resyncNeeded, true);
@@ -211,6 +329,31 @@ test('createDeltaReceiver fails closed on corrupt deltas and recovers cleanly on
     assert.equal(receiver.getSeq(), 0);
   }
   assert.equal(resyncs.length, corruptCases.length);
+  assert.equal(({}).polluted, undefined);
+
+  // Malformed or unsafe snapshot.listKeys / snapshot nested unsafe keys must trigger invalid_snapshot resync
+  const badSnapshots = [
+    { type: 'snapshot', seq: 1, snapshot: base, listKeys: null },
+    { type: 'snapshot', seq: 1, snapshot: base, listKeys: [] },
+    { type: 'snapshot', seq: 1, snapshot: base, listKeys: {} },
+    { type: 'snapshot', seq: 1, snapshot: base, listKeys: { hosts: '' } },
+    { type: 'snapshot', seq: 1, snapshot: base, listKeys: { hosts: 123 } },
+    { type: 'snapshot', seq: 1, snapshot: base, listKeys: JSON.parse('{"__proto__":"id"}') },
+    { type: 'snapshot', seq: 1, snapshot: base, listKeys: { hosts: 'constructor' } },
+    { type: 'snapshot', seq: 1, snapshot: base, listKeys: { hosts: 'prototype' } },
+    { type: 'snapshot', seq: 1, snapshot: base, epoch: '' },
+    { type: 'snapshot', seq: 1, snapshot: base, ok: false },
+    JSON.parse('{"type":"snapshot","seq":1,"snapshot":{"meta":{"__proto__":{"polluted":true}}}}'),
+  ];
+  for (const badSnap of badSnapshots) {
+    receiver.receive({ type: 'snapshot', seq: 5, snapshot: base });
+    const res = receiver.receive(badSnap);
+    assert.equal(res.applied, false);
+    assert.equal(res.resyncNeeded, true);
+    assert.equal(res.reason, 'invalid_snapshot');
+    assert.equal(receiver.hasBaseline(), false);
+    assert.equal(receiver.getSeq(), 0);
+  }
   assert.equal(({}).polluted, undefined);
 
   // Full snapshot recovers immediately after corruption
@@ -223,8 +366,9 @@ test('createDeltaReceiver fails closed on corrupt deltas and recovers cleanly on
   assert.equal(receiver.getSeq(), 10);
   assert.deepEqual(wire(snapshots.at(-1)), { hosts: [{ hostId: 'h1', v: 9 }] });
 
-  // Direct applySnapshotDelta returns null on invalid input
-  assert.equal(applySnapshotDelta(null, {}), null);
+  // Direct applySnapshotDelta returns null on invalid/empty input
+  assert.equal(applySnapshotDelta(null, { set: { a: 1 } }), null);
+  assert.equal(applySnapshotDelta(base, {}), null);
 });
 
 test('browser HubSnapshotDelta maintains strict parity with server diffSnapshot, sender, and cluster topology', () => {
@@ -295,16 +439,36 @@ test('browser HubSnapshotDelta maintains strict parity with server diffSnapshot,
 
   const f1 = { ...cache.produce('owner:cluster/topology', topo1), listKeys: serverDelta.CLUSTER_TOPOLOGY_DELTA_LISTS };
   assert.equal(topoReceiver.receive(wire(f1)).applied, true);
+  assert.equal(topoReceiver.getEpoch(), f1.epoch);
   assert.deepEqual(wire(topoReceiver.getSnapshot()), topo1);
 
-  const fUnchanged = cache.produce('owner:cluster/topology', topo1, { sinceSeq: topoReceiver.getSeq() });
+  const fUnchanged = cache.produce('owner:cluster/topology', topo1, {
+    sinceSeq: topoReceiver.getSeq(),
+    sinceEpoch: topoReceiver.getEpoch(),
+  });
   assert.equal(fUnchanged.type, 'snapshot_unchanged');
   assert.equal(topoReceiver.receive(wire(fUnchanged)).unchanged, true);
 
-  const f2 = cache.produce('owner:cluster/topology', topo2, { sinceSeq: topoReceiver.getSeq() });
+  const f2 = cache.produce('owner:cluster/topology', topo2, {
+    sinceSeq: topoReceiver.getSeq(),
+    sinceEpoch: topoReceiver.getEpoch(),
+  });
   assert.equal(f2.type, 'snapshot_delta');
   assert.equal(topoReceiver.receive(wire(f2)).applied, true);
   assert.deepEqual(wire(topoReceiver.getSnapshot()), topo2);
+
+  // Two-tab convergence: Tab 2 joins on static topo2 without invalidating Tab 1
+  const tab2Receiver = createDeltaReceiver();
+  const fTab2 = { ...cache.produce('owner:cluster/topology', topo2), listKeys: serverDelta.CLUSTER_TOPOLOGY_DELTA_LISTS };
+  assert.equal(tab2Receiver.receive(wire(fTab2)).applied, true);
+  assert.equal(tab2Receiver.getSeq(), topoReceiver.getSeq());
+  assert.equal(tab2Receiver.getEpoch(), topoReceiver.getEpoch());
+  const fTab1StillSynced = cache.produce('owner:cluster/topology', topo2, {
+    sinceSeq: topoReceiver.getSeq(),
+    sinceEpoch: topoReceiver.getEpoch(),
+  });
+  assert.equal(fTab1StillSynced.type, 'snapshot_unchanged');
+  assert.equal(topoReceiver.receive(wire(fTab1StillSynced)).unchanged, true);
 
   // Direct server/browser applySnapshotDelta parity (both VM sandbox and CJS require)
   const rawDelta = serverDelta.diffSnapshot(topo1, topo2, serverDelta.CLUSTER_TOPOLOGY_DELTA_LISTS);

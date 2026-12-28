@@ -242,8 +242,9 @@ test('diffSnapshot falls back safely to set[key] when a list lacks valid unique 
   assert.equal(diffSnapshot(dup, roundTripJson(dup)), null);
 });
 
-test('applySnapshotDelta fails closed (returns null) on corrupt, mismatched, or unsafe deltas', () => {
+test('applySnapshotDelta fails closed (returns null) on corrupt, empty, unknown-key, or nested-unsafe deltas', () => {
   const base = {
+    a: 1,
     hosts: [
       { hostId: 'h1', v: 1 },
       { hostId: 'h2', v: 1 },
@@ -251,6 +252,30 @@ test('applySnapshotDelta fails closed (returns null) on corrupt, mismatched, or 
   };
 
   const invalidDeltas = [
+    // Empty delta / no concrete operations
+    {},
+    { type: 'snapshot_delta', seq: 2 },
+    { set: {} },
+    { unset: [] },
+    { lists: {} },
+    { set: {}, unset: [], lists: {} },
+    // Unknown top-level delta schema keys or invalid envelope fields
+    { type: 'snapshot_delta', seq: 2, ops: [{ set: 'x' }] },
+    { set: { a: 2 }, extra: true },
+    { type: 'snapshot', set: { a: 2 } },
+    { ok: false, set: { a: 2 } },
+    { seq: 0, set: { a: 2 } },
+    { baseSeq: -1, set: { a: 2 } },
+    { epoch: '', set: { a: 2 } },
+    // Duplicate unset keys
+    { unset: ['a', 'a'] },
+    // Empty or unknown-key list patches
+    { lists: { hosts: {} } },
+    { lists: { hosts: { upsert: [] } } },
+    { lists: { hosts: { remove: [] } } },
+    { lists: { hosts: { upsert: [], remove: [] } } },
+    { lists: { hosts: { upserts: [{ hostId: 'h1', v: 2 }] } } },
+    { lists: { hosts: { order: ['h1', 'h2'], extra: 1 } } },
     // Unknown list key
     { lists: { unknownList: { upsert: [{ id: '1' }] } } },
     // Missing list in prev
@@ -281,10 +306,14 @@ test('applySnapshotDelta fails closed (returns null) on corrupt, mismatched, or 
     { set: ['not-an-object'] },
     { unset: 'not-an-array' },
     { lists: null },
-    // Prototype pollution attempts
+    // Top-level & nested prototype pollution attempts
     JSON.parse('{"set":{"__proto__":{"polluted":true}}}'),
     { unset: ['constructor'] },
     JSON.parse('{"lists":{"prototype":{}}}'),
+    JSON.parse('{"set":{"meta":{"__proto__":{"polluted":true}}}}'),
+    JSON.parse('{"set":{"items":[{"constructor":{"polluted":true}}]}}'),
+    JSON.parse('{"lists":{"hosts":{"upsert":[{"hostId":"h1","meta":{"prototype":{"polluted":true}}}]}}}'),
+    JSON.parse('{"lists":{"hosts":{"upsert":[{"hostId":"h1","nested":{"__proto__":{"polluted":true}}}]}}}'),
   ];
 
   for (const bad of invalidDeltas) {
@@ -359,7 +388,7 @@ test('createSnapshotSender suppresses no-ops and resets baseline on backpressure
   assert.deepEqual(frames.at(-1), { type: 'snapshot', seq: rAfterReset.seq, snapshot: s3 });
 });
 
-test('createDeltaWindowCache handles unchanged, deltas, gap recovery, LRU bounds, and TTL expiry', () => {
+test('createDeltaWindowCache handles random lineage seq/epoch, unchanged, deltas, eviction, TTL, and multi-worker non-collision', () => {
   let nowMs = 1_000_000;
   const cache = createDeltaWindowCache({
     maxEntries: 2,
@@ -369,47 +398,112 @@ test('createDeltaWindowCache handles unchanged, deltas, gap recovery, LRU bounds
 
   const s1 = { hosts: [{ hostId: 'h1', cpu: 10 }] };
   const s2 = { hosts: [{ hostId: 'h1', cpu: 20 }] };
+  const s3 = { hosts: [{ hostId: 'h1', cpu: 30 }] };
 
-  // Initial miss -> snapshot seq 1
+  // Initial miss -> random positive safe integer seq within 15-digit limit + random hex epoch
   const f1 = cache.produce('owner:topology', s1);
-  assert.deepEqual(f1, { type: 'snapshot', seq: 1, snapshot: s1 });
+  assert.equal(f1.type, 'snapshot');
+  assert.ok(Number.isSafeInteger(f1.seq) && f1.seq >= 1_000_000 && f1.seq < 200_000_000_000_000);
+  assert.match(f1.epoch, /^[0-9a-f]{16}$/);
+  assert.deepEqual(f1.snapshot, s1);
 
-  // Matching sinceSeq, unchanged -> snapshot_unchanged
-  const f2 = cache.produce('owner:topology', s1, { sinceSeq: 1 });
-  assert.deepEqual(f2, { type: 'snapshot_unchanged', seq: 1, unchanged: true });
+  // Matching sinceSeq (+ epoch), unchanged -> snapshot_unchanged
+  const f2 = cache.produce('owner:topology', s1, { sinceSeq: f1.seq, sinceEpoch: f1.epoch });
+  assert.deepEqual(f2, { type: 'snapshot_unchanged', seq: f1.seq, epoch: f1.epoch, unchanged: true });
 
-  // Matching sinceSeq, changed -> snapshot_delta with baseSeq
-  const f3 = cache.produce('owner:topology', s2, { sinceSeq: 1 });
+  // Matching sinceSeq without sinceEpoch still works safely
+  const f2NoEpoch = cache.produce('owner:topology', s1, { sinceSeq: f1.seq });
+  assert.deepEqual(f2NoEpoch, { type: 'snapshot_unchanged', seq: f1.seq, epoch: f1.epoch, unchanged: true });
+
+  // Mismatched sinceEpoch fails closed to full snapshot WITHOUT advancing seq on static snapshot
+  const fWrongEpoch = cache.produce('owner:topology', s1, { sinceSeq: f1.seq, sinceEpoch: 'deadbeef00000000' });
+  assert.deepEqual(fWrongEpoch, { type: 'snapshot', seq: f1.seq, epoch: f1.epoch, snapshot: s1 });
+
+  // Matching sinceSeq + epoch, changed -> snapshot_delta with baseSeq & epoch
+  const f3 = cache.produce('owner:topology', s2, { sinceSeq: f1.seq, sinceEpoch: f1.epoch });
   assert.deepEqual(f3, {
     type: 'snapshot_delta',
-    seq: 2,
-    baseSeq: 1,
+    seq: f1.seq + 1,
+    baseSeq: f1.seq,
+    epoch: f1.epoch,
     lists: { hosts: { upsert: [{ hostId: 'h1', cpu: 20 }] } },
   });
 
-  // Stale sinceSeq -> full snapshot at next seq (3)
-  const fStale = cache.produce('owner:topology', s2, { sinceSeq: 1 });
-  assert.deepEqual(fStale, { type: 'snapshot', seq: 3, snapshot: s2 });
+  // Stale sinceSeq on unchanged snapshot returns full snapshot at CURRENT seq (no ping-pong increment!)
+  const fStaleUnchanged = cache.produce('owner:topology', s2, { sinceSeq: f1.seq, sinceEpoch: f1.epoch });
+  assert.deepEqual(fStaleUnchanged, { type: 'snapshot', seq: f3.seq, epoch: f1.epoch, snapshot: s2 });
 
-  // Invalid sinceSeq (0 / negative / non-integer) -> full snapshot at next seq (4)
-  const fBad = cache.produce('owner:topology', s2, { sinceSeq: -1 });
-  assert.deepEqual(fBad, { type: 'snapshot', seq: 4, snapshot: s2 });
+  // Stale/invalid sinceSeq when snapshot ALSO changed increments seq once and returns full snapshot
+  const fBadChanged = cache.produce('owner:topology', s3, { sinceSeq: -1 });
+  assert.deepEqual(fBadChanged, { type: 'snapshot', seq: f3.seq + 1, epoch: f1.epoch, snapshot: s3 });
 
-  // LRU eviction when maxEntries (2) exceeded
+  // LRU eviction when maxEntries (2) exceeded -> fresh lineage with new random seq & epoch
   cache.produce('scope-b', s1);
   cache.produce('scope-c', s1);
   assert.equal(cache.size(), 2);
-  // owner:topology was LRU evicted, so next call with sinceSeq: 4 falls back to seq 1 snapshot
-  const fEvicted = cache.produce('owner:topology', s2, { sinceSeq: 4 });
-  assert.deepEqual(fEvicted, { type: 'snapshot', seq: 1, snapshot: s2 });
+  // Stale client from before eviction polls with old sinceSeq -> NEVER collides into snapshot_unchanged
+  const fEvicted = cache.produce('owner:topology', s1, { sinceSeq: fBadChanged.seq });
+  assert.equal(fEvicted.type, 'snapshot');
+  assert.notEqual(fEvicted.seq, fBadChanged.seq);
+  assert.notEqual(fEvicted.epoch, f1.epoch);
+  assert.deepEqual(fEvicted.snapshot, s1);
 
-  // TTL expiration
+  // Another stale client arriving after eviction repopulated cache STILL misses on old sinceSeq!
+  const fStaleAfterEvict = cache.produce('owner:topology', s2, { sinceSeq: fBadChanged.seq });
+  assert.equal(fStaleAfterEvict.type, 'snapshot');
+  assert.deepEqual(fStaleAfterEvict.snapshot, s2);
+
+  // TTL expiration mints a brand-new lineage (new random seq & epoch), never colliding with old seq
   nowMs += 5_001;
-  const fExpired = cache.produce('owner:topology', s2, { sinceSeq: 1 });
-  assert.deepEqual(fExpired, { type: 'snapshot', seq: 1, snapshot: s2 });
+  const fExpired = cache.produce('owner:topology', s3, { sinceSeq: fStaleAfterEvict.seq });
+  assert.equal(fExpired.type, 'snapshot');
+  assert.notEqual(fExpired.seq, fStaleAfterEvict.seq);
+  assert.notEqual(fExpired.epoch, fEvicted.epoch);
+
+  // invalidate() also mints a fresh non-colliding lineage
+  cache.invalidate('owner:topology');
+  const fAfterInvalidate = cache.produce('owner:topology', s1, { sinceSeq: fExpired.seq });
+  assert.equal(fAfterInvalidate.type, 'snapshot');
+  assert.notEqual(fAfterInvalidate.seq, fExpired.seq);
+  assert.notEqual(fAfterInvalidate.epoch, fExpired.epoch);
+
+  // Two-worker Azure Functions scenario: independent workers never collide on initial seq or epoch
+  const workerA = createDeltaWindowCache();
+  const workerB = createDeltaWindowCache();
+  const wA = workerA.produce('owner:topology', s1);
+  const wB = workerB.produce('owner:topology', s2); // Worker B populated with newer state
+  assert.notEqual(wA.seq, wB.seq);
+  assert.notEqual(wA.epoch, wB.epoch);
+  // Client holding Worker A's seq hits Worker B (even without sinceEpoch) -> gets full snapshot, NOT false unchanged!
+  const crossWorker = workerB.produce('owner:topology', s2, { sinceSeq: wA.seq });
+  assert.equal(crossWorker.type, 'snapshot');
+  assert.equal(crossWorker.seq, wB.seq);
+  assert.equal(crossWorker.epoch, wB.epoch);
+  assert.deepEqual(crossWorker.snapshot, s2);
 });
 
-test('GET /api/cluster/topology stays backward-compatible without ?delta=1 and serves opt-in deltas with owner ACL', async (t) => {
+test('createDeltaWindowCache supports deterministic nextInitialSeq/nextEpoch hooks and fails closed on epoch mismatch', () => {
+  let seqSeed = 1000;
+  let epochSeed = 0;
+  const cache = createDeltaWindowCache({
+    nextInitialSeq: () => { seqSeed += 100; return seqSeed; },
+    nextEpoch: () => { epochSeed += 1; return `ep-${epochSeed}`; },
+  });
+  const s1 = { hosts: [{ hostId: 'h1', cpu: 10 }] };
+  const f1 = cache.produce('scope', s1);
+  assert.deepEqual(f1, { type: 'snapshot', seq: 1100, epoch: 'ep-1', snapshot: s1 });
+
+  // Matching seq but wrong epoch -> full snapshot without bumping seq
+  const mismatch = cache.produce('scope', s1, { sinceSeq: 1100, sinceEpoch: 'ep-999' });
+  assert.deepEqual(mismatch, { type: 'snapshot', seq: 1100, epoch: 'ep-1', snapshot: s1 });
+
+  // After invalidate -> deterministic next lineage
+  cache.invalidate('scope');
+  const f2 = cache.produce('scope', s1, { sinceSeq: 1100, sinceEpoch: 'ep-1' });
+  assert.deepEqual(f2, { type: 'snapshot', seq: 1200, epoch: 'ep-2', snapshot: s1 });
+});
+
+test('GET /api/cluster/topology stays backward-compatible without ?delta=1, enforces owner ACL, checks epoch, and converges concurrent tabs', async (t) => {
   const { store, topologyReq, cordonReq } = clusterFixture(t);
   const groupId = `mg_${'b'.repeat(32)}`;
   await store.upsertHost({
@@ -446,44 +540,67 @@ test('GET /api/cluster/topology stays backward-compatible without ?delta=1 and s
   assert.equal(legacyRes.jsonBody.type, undefined);
   assert.equal(legacyRes.jsonBody.runtimes.length, 2);
 
-  // First ?delta=1 request returns initial snapshot with seq 1
-  const firstRes = await topologyRoute.handler(topologyReq({
+  // Tab A initial ?delta=1 request returns initial snapshot with random seq & epoch
+  const tabA1 = await topologyRoute.handler(topologyReq({
     url: 'https://hub.local/api/cluster/topology?delta=1',
   }));
-  assert.equal(firstRes.status, 200);
-  assert.equal(firstRes.headers['Cache-Control'], 'no-store');
-  assert.equal(firstRes.jsonBody.ok, true);
-  assert.equal(firstRes.jsonBody.type, 'snapshot');
-  assert.equal(firstRes.jsonBody.seq, 1);
-  assert.deepEqual(firstRes.jsonBody.listKeys, CLUSTER_TOPOLOGY_DELTA_LISTS);
-  assert.deepEqual(firstRes.jsonBody.snapshot, legacyRes.jsonBody);
+  assert.equal(tabA1.status, 200);
+  assert.equal(tabA1.headers['Cache-Control'], 'no-store');
+  assert.equal(tabA1.jsonBody.ok, true);
+  assert.equal(tabA1.jsonBody.type, 'snapshot');
+  assert.ok(Number.isSafeInteger(tabA1.jsonBody.seq) && tabA1.jsonBody.seq >= 1_000_000);
+  assert.match(tabA1.jsonBody.epoch, /^[0-9a-f]{16}$/);
+  assert.deepEqual(tabA1.jsonBody.listKeys, CLUSTER_TOPOLOGY_DELTA_LISTS);
+  assert.deepEqual(tabA1.jsonBody.snapshot, legacyRes.jsonBody);
 
-  // Second request with sinceSeq=1 and no changes returns snapshot_unchanged
-  const unchangedRes = await topologyRoute.handler(topologyReq({
-    query: new URLSearchParams('delta=1&sinceSeq=1'),
+  // Tab B opens concurrently without sinceSeq on static topology -> converges onto SAME (seq, epoch)!
+  const tabB1 = await topologyRoute.handler(topologyReq({
+    query: new URLSearchParams('delta=1'),
   }));
-  assert.equal(unchangedRes.status, 200);
-  assert.equal(unchangedRes.headers['Cache-Control'], 'no-store');
-  assert.deepEqual(unchangedRes.jsonBody, {
-    ok: true,
-    type: 'snapshot_unchanged',
-    seq: 1,
-    unchanged: true,
-  });
+  assert.equal(tabB1.status, 200);
+  assert.equal(tabB1.jsonBody.type, 'snapshot');
+  assert.equal(tabB1.jsonBody.seq, tabA1.jsonBody.seq);
+  assert.equal(tabB1.jsonBody.epoch, tabA1.jsonBody.epoch);
+
+  // Both Tab A and Tab B now poll with their (seq, epoch) -> BOTH get snapshot_unchanged (zero thrashing!)
+  for (const tabSeq of [tabA1.jsonBody.seq, tabB1.jsonBody.seq]) {
+    const pollRes = await topologyRoute.handler(topologyReq({
+      query: new URLSearchParams(`delta=1&sinceSeq=${tabSeq}&epoch=${tabA1.jsonBody.epoch}`),
+    }));
+    assert.equal(pollRes.status, 200);
+    assert.equal(pollRes.headers['Cache-Control'], 'no-store');
+    assert.deepEqual(pollRes.jsonBody, {
+      ok: true,
+      type: 'snapshot_unchanged',
+      seq: tabA1.jsonBody.seq,
+      epoch: tabA1.jsonBody.epoch,
+      unchanged: true,
+    });
+  }
+
+  // Wrong ?epoch= fails closed to full snapshot without advancing seq
+  const wrongEpochRes = await topologyRoute.handler(topologyReq({
+    query: new URLSearchParams(`delta=1&sinceSeq=${tabA1.jsonBody.seq}&epoch=wrong-epoch`),
+  }));
+  assert.equal(wrongEpochRes.status, 200);
+  assert.equal(wrongEpochRes.jsonBody.type, 'snapshot');
+  assert.equal(wrongEpochRes.jsonBody.seq, tabA1.jsonBody.seq);
+  assert.equal(wrongEpochRes.jsonBody.epoch, tabA1.jsonBody.epoch);
 
   // Cordon worker-b (legacy host with null machineGroupId) -> delta only upserts worker-b & host:worker-b
   const cordonRes = await cordonRoute.handler(cordonReq('worker-b', { cordoned: true, reason: 'maintenance' }));
   assert.equal(cordonRes.status, 200);
 
   const deltaRes = await topologyRoute.handler(topologyReq({
-    query: { delta: '1', sinceSeq: '1' },
+    query: { delta: '1', sinceSeq: String(tabA1.jsonBody.seq), epoch: tabA1.jsonBody.epoch },
   }));
   assert.equal(deltaRes.status, 200);
   assert.equal(deltaRes.headers['Cache-Control'], 'no-store');
   assert.equal(deltaRes.jsonBody.ok, true);
   assert.equal(deltaRes.jsonBody.type, 'snapshot_delta');
-  assert.equal(deltaRes.jsonBody.seq, 2);
-  assert.equal(deltaRes.jsonBody.baseSeq, 1);
+  assert.equal(deltaRes.jsonBody.seq, tabA1.jsonBody.seq + 1);
+  assert.equal(deltaRes.jsonBody.baseSeq, tabA1.jsonBody.seq);
+  assert.equal(deltaRes.jsonBody.epoch, tabA1.jsonBody.epoch);
   assert.deepEqual(deltaRes.jsonBody.lists.runtimes.upsert.map((r) => r.hostId), ['worker-b']);
   assert.deepEqual(deltaRes.jsonBody.lists.machines.upsert.map((m) => m.machineId), ['host:worker-b']);
   assert.equal(deltaRes.jsonBody.lists.runtimes.order, undefined);
@@ -492,31 +609,41 @@ test('GET /api/cluster/topology stays backward-compatible without ?delta=1 and s
   // Applying delta onto first snapshot reproduces current full topology exactly
   const fullAfterCordon = (await topologyRoute.handler(topologyReq())).jsonBody;
   const reconstructed = applySnapshotDelta(
-    firstRes.jsonBody.snapshot,
+    tabA1.jsonBody.snapshot,
     roundTripJson(deltaRes.jsonBody),
-    firstRes.jsonBody.listKeys,
+    tabA1.jsonBody.listKeys,
   );
   assert.deepEqual(reconstructed, fullAfterCordon);
 
-  // Stale sinceSeq=1 or malformed sinceSeq triggers fresh full snapshot
-  const staleRes = await topologyRoute.handler(topologyReq({
-    query: new URLSearchParams('delta=1&sinceSeq=1'),
+  // Tab B polling with stale sinceSeq catches up at deltaRes.jsonBody.seq WITHOUT invalidating Tab A!
+  const tabBCatchup = await topologyRoute.handler(topologyReq({
+    query: new URLSearchParams(`delta=1&sinceSeq=${tabB1.jsonBody.seq}&epoch=${tabB1.jsonBody.epoch}`),
   }));
-  assert.equal(staleRes.jsonBody.type, 'snapshot');
-  assert.equal(staleRes.jsonBody.seq, 3);
-  assert.deepEqual(staleRes.jsonBody.snapshot, fullAfterCordon);
+  assert.equal(tabBCatchup.jsonBody.type, 'snapshot');
+  assert.equal(tabBCatchup.jsonBody.seq, deltaRes.jsonBody.seq);
+  assert.equal(tabBCatchup.jsonBody.epoch, tabA1.jsonBody.epoch);
+  assert.deepEqual(tabBCatchup.jsonBody.snapshot, fullAfterCordon);
 
+  // Tab A immediately polling at deltaRes.jsonBody.seq still gets snapshot_unchanged!
+  const tabAUnchanged = await topologyRoute.handler(topologyReq({
+    query: new URLSearchParams(`delta=1&sinceSeq=${deltaRes.jsonBody.seq}&epoch=${tabA1.jsonBody.epoch}`),
+  }));
+  assert.equal(tabAUnchanged.jsonBody.type, 'snapshot_unchanged');
+  assert.equal(tabAUnchanged.jsonBody.seq, deltaRes.jsonBody.seq);
+
+  // Malformed sinceSeq returns full snapshot cleanly
   const badSeqRes = await topologyRoute.handler(topologyReq({
     query: new URLSearchParams('delta=1&sinceSeq=not-a-number'),
   }));
   assert.equal(badSeqRes.jsonBody.type, 'snapshot');
-  assert.equal(badSeqRes.jsonBody.seq, 4);
+  assert.equal(badSeqRes.jsonBody.seq, deltaRes.jsonBody.seq);
 
-  // Separate owner memberId has an isolated delta cache scope
+  // Separate owner memberId has an isolated delta cache scope with its own lineage
   const otherOwnerRes = await topologyRoute.handler(topologyReq({
     memberId: 'owner-2',
-    query: new URLSearchParams('delta=1&sinceSeq=4'),
+    query: new URLSearchParams(`delta=1&sinceSeq=${deltaRes.jsonBody.seq}&epoch=${tabA1.jsonBody.epoch}`),
   }));
   assert.equal(otherOwnerRes.jsonBody.type, 'snapshot');
-  assert.equal(otherOwnerRes.jsonBody.seq, 1);
+  assert.notEqual(otherOwnerRes.jsonBody.seq, deltaRes.jsonBody.seq);
+  assert.notEqual(otherOwnerRes.jsonBody.epoch, tabA1.jsonBody.epoch);
 });
