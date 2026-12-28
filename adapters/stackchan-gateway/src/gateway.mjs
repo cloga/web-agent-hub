@@ -6,7 +6,7 @@ import { createSessionRouter } from './sessionRouter.mjs';
 import { createSpeechProvider, parseSpeechVoiceCommand } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
 import { createWerewolfClient } from './werewolfClient.mjs';
-import { createWerewolfController, formatWerewolfSubtitlePrefix } from './werewolfBridge.mjs';
+import { createWerewolfController, formatWerewolfSubtitlePrefix, buildWerewolfHudPayload } from './werewolfBridge.mjs';
 import { createStageHub, parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
 import { speakToDevice as deliverSpeechToDevice, createHardwareController } from './deviceSpeaker.mjs';
@@ -292,9 +292,9 @@ export function createStackChanGateway(options = {}) {
   });
 
   let latestStageWerewolfGame = null;
-
+  const syncWerewolfHud = (game, opts = {}) => hardwareCtrl.setWerewolfHud(buildWerewolfHudPayload(game, opts));
   const syncStageWerewolf = (game) => {
-    if (game?.gameId) { latestStageWerewolfGame = game; stage.updateWerewolf(game); }
+    if (game?.gameId) { latestStageWerewolfGame = game; stage.updateWerewolf(game); syncWerewolfHud(game); }
     return game;
   };
   const stageAwareWerewolfClient = {
@@ -313,6 +313,7 @@ export function createStackChanGateway(options = {}) {
       if (text) {
         if (latestStageWerewolfGame) {
           stage.updateWerewolf(latestStageWerewolfGame, { speakingSeatNumber: item?.seatNumber || 0, speakingAuthor: stageAuthor, subtitle: text, emotion: emotion || 'neutral' });
+          syncWerewolfHud(latestStageWerewolfGame, { speakingSeatNumber: item?.seatNumber || 0, speaker: stageAuthor, subtitle: text });
         } else {
           stage.updateSubtitle({ author: stageAuthor, text, emotion: emotion || 'neutral', seatNumber: item?.seatNumber || 0 });
         }
@@ -334,6 +335,7 @@ export function createStackChanGateway(options = {}) {
     const res = werewolf.unbindGame();
     latestStageWerewolfGame = null;
     stage.updateWerewolf(null);
+    syncWerewolfHud(null, { active: false });
     return res;
   }
 
@@ -497,7 +499,7 @@ export function createStackChanGateway(options = {}) {
 
       if (werewolf.isActive() && (werewolf.getState().isHumanTurn || /^(?:退出|结束|停止|关闭)\s*(?:狼人杀|游戏|播报)/i.test(transcript))) {
         const wwRes = await werewolf.handleVoiceInput(transcript);
-        if (wwRes?.unbound) stage.updateWerewolf(null);
+        if (wwRes?.unbound) { latestStageWerewolfGame = null; stage.updateWerewolf(null); syncWerewolfHud(null, { active: false }); }
         return;
       }
 
@@ -718,7 +720,7 @@ export function createStackChanGateway(options = {}) {
         const msg = parseXiaozhiJson(raw);
         if (msg?.type === 'stage.human_action' && msg.text && werewolf.isActive()) {
           void werewolf.handleVoiceInput(String(msg.text)).then((res) => {
-            if (res?.unbound) stage.updateWerewolf(null);
+            if (res?.unbound) { latestStageWerewolfGame = null; stage.updateWerewolf(null); syncWerewolfHud(null, { active: false }); }
           });
         }
       });

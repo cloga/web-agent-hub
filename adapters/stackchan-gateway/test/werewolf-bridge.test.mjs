@@ -6,6 +6,7 @@ import {
   MODERATOR_VOICE,
   computeSeatPanAngle,
   formatWerewolfSubtitlePrefix,
+  buildWerewolfHudPayload,
   extractPublicNarrationItems,
   parseWerewolfVoiceAction,
   buildHumanTurnPrompt,
@@ -592,6 +593,104 @@ describe('createWerewolfController', () => {
     assert.equal(formatWerewolfSubtitlePrefix(items[1]), '[1号 · gpt-5.4] ');
     assert.equal(items[2].seatKind, 'human');
     assert.equal(formatWerewolfSubtitlePrefix(items[2]), '[5号 · 人类] ');
+    assert.equal(items[3].model, 'openai/very-long-experimental-model-name');
     assert.equal(formatWerewolfSubtitlePrefix(items[3]), '[9号 · very-long-experimenta…] ');
+  });
+
+  it('buildWerewolfHudPayload projects themes, alive_mask, human_seat, human cues, clamping, and never leaks roles', () => {
+    const off = buildWerewolfHudPayload(null, { active: false });
+    assert.deepEqual(off, {
+      active: false,
+      theme: 'day',
+      phase_title: '',
+      speaker: '',
+      alive_mask: 511,
+      speaking_seat: 0,
+      human_seat: 0,
+      subtitle: '',
+    });
+
+    const nineSeats = Array.from({ length: 9 }, (_, idx) => ({
+      seatId: `seat_${idx + 1}`,
+      seatNumber: idx + 1,
+      kind: idx + 1 === 4 ? 'human' : 'ai',
+      alive: idx + 1 !== 2 && idx + 1 !== 6,
+      role: idx < 3 ? 'secret_wolf_role' : (idx === 3 ? 'secret_seer_role' : 'secret_villager_role'),
+    }));
+
+    const nightHud = buildWerewolfHudPayload({
+      gameId: 'ww_hud_1',
+      phase: 'night_wolf_kill',
+      round: 1,
+      seatCount: 9,
+      seats: nineSeats,
+      isHumanTurn: false,
+    });
+    assert.equal(nightHud.active, true);
+    assert.equal(nightHud.theme, 'night');
+    assert.equal(nightHud.phase_title, '第1夜 · 狼人行动 · 存活7/9');
+    assert.equal(nightHud.alive_mask, 511 & ~(1 << 1) & ~(1 << 5));
+    assert.equal(nightHud.human_seat, 4);
+    assert.equal(nightHud.speaking_seat, 0);
+
+    const dayHud = buildWerewolfHudPayload(
+      { gameId: 'ww_hud_1', phase: 'day_speech', round: 2, seatCount: 9, mySeatId: 'seat_4', seats: nineSeats },
+      { speakingSeatNumber: 3, speaker: '3号 · gpt-5.4', subtitle: '我觉得2号昨晚倒牌很可疑。' },
+    );
+    assert.equal(dayHud.theme, 'day');
+    assert.equal(dayHud.phase_title, '第2天 · 白天发言 · 存活7/9');
+    assert.equal(dayHud.speaking_seat, 3);
+    assert.equal(dayHud.speaker, '3号 · gpt-5.4');
+    assert.equal(dayHud.subtitle, '我觉得2号昨晚倒牌很可疑。');
+
+    const voteHud = buildWerewolfHudPayload({
+      gameId: 'ww_hud_1',
+      phase: 'day_vote',
+      round: 2,
+      seatCount: 9,
+      seats: nineSeats,
+      isHumanTurn: true,
+      allowedActions: { active: true, action: 'vote' },
+    });
+    assert.equal(voteHud.theme, 'vote');
+    assert.equal(voteHud.phase_title, '第2天 · 放逐投票 · 存活7/9');
+    assert.equal(voteHud.speaker, '轮到你：投票');
+
+    const reviewWolf = buildWerewolfHudPayload({
+      gameId: 'ww_hud_1',
+      phase: 'finished',
+      round: 3,
+      winner: 'wolf',
+      seatCount: 9,
+      seats: nineSeats,
+    });
+    assert.equal(reviewWolf.theme, 'review');
+    assert.equal(reviewWolf.phase_title, '终局复盘 · 狼人胜');
+
+    const reviewGood = buildWerewolfHudPayload({
+      gameId: 'ww_hud_1',
+      phase: 'finished',
+      round: 3,
+      winner: 'good',
+      seatCount: 9,
+      seats: nineSeats,
+    });
+    assert.equal(reviewGood.theme, 'review');
+    assert.equal(reviewGood.phase_title, '终局复盘 · 好人胜');
+
+    for (const hud of [nightHud, dayHud, voteHud, reviewWolf, reviewGood]) {
+      const serialized = JSON.stringify(hud);
+      assert.equal(serialized.includes('secret_wolf_role'), false);
+      assert.equal(serialized.includes('secret_seer_role'), false);
+      assert.equal(serialized.includes('secret_villager_role'), false);
+    }
+
+    const clamped = buildWerewolfHudPayload(
+      { gameId: 'ww_hud_1', phase: 'day_speech', round: 1, seatCount: 9, seats: nineSeats },
+      { speaker: 'S'.repeat(60), subtitle: '长'.repeat(220) },
+    );
+    assert.ok(clamped.phase_title.length <= 48);
+    assert.equal(clamped.speaker.length, 28);
+    assert.equal(clamped.subtitle.length, 160);
   });
 });

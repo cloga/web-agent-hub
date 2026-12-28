@@ -46,6 +46,125 @@ export function formatWerewolfSubtitlePrefix(item) {
   return author ? `[${author}] ` : '';
 }
 
+function clampHudText(raw, maxLen) {
+  const clean = String(raw || '').replace(/[\r\n\t]+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, Math.max(0, maxLen - 1))}…`;
+}
+
+const HUD_PHASE_LABELS = Object.freeze({
+  night_wolf_chat: '狼人行动',
+  night_wolf_kill: '狼人行动',
+  night_seer: '预言家查验',
+  night_witch: '女巫行动',
+  pk_vote: 'PK投票',
+  day_vote: '放逐投票',
+  pk_speech: 'PK发言',
+  last_words: '发表遗言',
+  hunter_shoot: '猎人开枪',
+  day_speech: '白天发言',
+});
+
+const HUD_HUMAN_CUES = Object.freeze({
+  vote: '轮到你：投票',
+  speak: '轮到你：发言',
+  last_words: '轮到你：遗言',
+  wolf_chat: '轮到你：狼人讨论',
+  wolf_kill: '轮到你：刀人',
+  seer_check: '轮到你：查验',
+  witch_action: '轮到你：女巫行动',
+  hunter_shoot: '轮到你：开枪',
+});
+
+/**
+ * Build an anti-spoiler HUD payload for StackChan firmware (`self.screen.set_werewolf_hud`).
+ * ANTI-SPOILER INVARIANT: Never reads or emits any seat's `role`.
+ */
+export function buildWerewolfHudPayload(
+  game,
+  { speakingSeatNumber = 0, speaker = '', subtitle = '', active = true } = {},
+) {
+  if (!active || !game || typeof game !== 'object') {
+    return {
+      active: false,
+      theme: 'day',
+      phase_title: '',
+      speaker: '',
+      alive_mask: 511,
+      speaking_seat: 0,
+      human_seat: 0,
+      subtitle: '',
+    };
+  }
+
+  const seats = Array.isArray(game.seats) ? game.seats : [];
+  const totalCount = Number(game.seatCount) || seats.length || 9;
+  const mySeatId = String(game.mySeatId || '');
+  let aliveMask = 0;
+  let aliveCount = 0;
+  let humanSeat = 0;
+
+  if (seats.length > 0) {
+    for (const seat of seats) {
+      const num = Number(seat?.seatNumber || 0);
+      if (!Number.isInteger(num) || num < 1 || num > 9) continue;
+      if (seat?.alive !== false && seat?.isAlive !== false) {
+        aliveMask |= (1 << (num - 1));
+        aliveCount += 1;
+      }
+      if (!humanSeat && (seat?.kind === 'human' || (mySeatId && String(seat?.seatId || '') === mySeatId))) {
+        humanSeat = num;
+      }
+    }
+  } else {
+    const clampedTotal = Math.min(9, Math.max(1, totalCount));
+    aliveMask = (1 << clampedTotal) - 1;
+    aliveCount = totalCount;
+  }
+
+  const phase = String(game.phase || '').trim().toLowerCase();
+  let theme = 'day';
+  if (phase === 'finished') theme = 'review';
+  else if (phase.startsWith('night')) theme = 'night';
+  else if (phase.includes('vote')) theme = 'vote';
+
+  const round = Math.max(1, Number(game.round || 1) || 1);
+  let phaseTitle = '';
+  if (phase === 'finished') {
+    const winner = String(game.winner || '').trim().toLowerCase();
+    const winnerLabel = (winner === 'wolf' || winner === 'wolves')
+      ? '狼人胜'
+      : ((winner === 'good' || winner === 'villager' || winner === 'villagers') ? '好人胜' : '游戏结束');
+    phaseTitle = `终局复盘 · ${winnerLabel}`;
+  } else if (theme === 'night') {
+    const label = HUD_PHASE_LABELS[phase] || '夜间行动';
+    phaseTitle = `第${round}夜 · ${label} · 存活${aliveCount}/${totalCount}`;
+  } else {
+    const label = HUD_PHASE_LABELS[phase] || (theme === 'vote' ? '放逐投票' : '白天发言');
+    phaseTitle = `第${round}天 · ${label} · 存活${aliveCount}/${totalCount}`;
+  }
+
+  let resolvedSpeaker = String(speaker || '').trim();
+  if (!resolvedSpeaker && game.isHumanTurn) {
+    const action = String(game.allowedActions?.action || '').trim();
+    resolvedSpeaker = HUD_HUMAN_CUES[action] || '轮到你行动';
+  }
+
+  const rawSeat = Number(speakingSeatNumber || 0);
+  const speakingSeat = Number.isInteger(rawSeat) && rawSeat >= 1 && rawSeat <= 9 ? rawSeat : 0;
+
+  return {
+    active: true,
+    theme,
+    phase_title: clampHudText(phaseTitle, 48),
+    speaker: clampHudText(resolvedSpeaker, 28),
+    alive_mask: aliveMask,
+    speaking_seat: speakingSeat,
+    human_seat: humanSeat,
+    subtitle: clampHudText(subtitle, 160),
+  };
+}
+
 export function extractPublicNarrationItems(game) {
   if (!game || typeof game !== 'object') return [];
   // ANTI-SPOILER INVARIANT: Only project game.channels.public.
