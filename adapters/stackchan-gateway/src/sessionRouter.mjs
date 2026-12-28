@@ -72,6 +72,20 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
     return { hostId, sessionId, model, reasoningEffort, contextTier, toolPolicy, speedPreset };
   }
 
+  let speechConfig = null;
+
+  function normalizeSpeechConfig(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const cleanProv = (v) => (typeof v === 'string' ? v.trim().toLowerCase().slice(0, 40) : '');
+    const provider = cleanProv(raw.provider);
+    const asrProvider = cleanProv(raw.asrProvider);
+    const ttsProvider = cleanProv(raw.ttsProvider);
+    const hasVoice = typeof raw.voice === 'string';
+    const voice = hasVoice ? raw.voice.trim().slice(0, 120) : '';
+    if (!provider && !asrProvider && !ttsProvider && !hasVoice) return null;
+    return { provider, asrProvider, ttsProvider, ...(hasVoice ? { voice } : {}) };
+  }
+
   const persisted = loadStateFile(stateFile);
   if (persisted) {
     if (persisted.aliases && typeof persisted.aliases === 'object') {
@@ -90,6 +104,8 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
     }
     const persistedBinding = normalizeComputeBinding(persisted.computeBinding);
     if (persistedBinding) computeBinding = persistedBinding;
+    const persistedSpeech = normalizeSpeechConfig(persisted.speechConfig);
+    if (persistedSpeech) speechConfig = persistedSpeech;
   }
 
   function findAliasForSession(sessionId) {
@@ -118,9 +134,23 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
     writeJsonAtomic(stateFile, {
       activeSessionId,
       computeBinding,
+      ...(speechConfig ? { speechConfig } : {}),
       aliases: { ...aliasMap },
       updatedAt,
     });
+  }
+
+  function getSpeechConfig() {
+    return speechConfig ? { ...speechConfig } : null;
+  }
+
+  function setSpeechConfig(raw = {}) {
+    const normalized = normalizeSpeechConfig(raw);
+    if (!normalized) return { ok: false, error: 'speechConfig requires provider, asrProvider, ttsProvider, or voice.' };
+    speechConfig = { ...normalized };
+    updatedAt = new Date().toISOString();
+    persist();
+    return { ok: true, speechConfig: getSpeechConfig(), updatedAt };
   }
 
   function getComputeBinding() {
@@ -323,6 +353,8 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
   return {
     getActiveSession,
     getComputeBinding,
+    getSpeechConfig,
+    setSpeechConfig,
     getSpeedPreset,
     setSpeedPreset,
     bindSession,

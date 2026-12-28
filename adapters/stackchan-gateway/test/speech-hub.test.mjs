@@ -859,4 +859,79 @@ describe('hubClient.mjs', () => {
     const timedOut = await clientTimeout.waitForTurnReply('s_1', 't_4', { timeoutMs: 25, pollIntervalMs: 10 });
     assert.equal(timedOut.status, 'timeout');
   });
+
+  it('persists ASR, TTS, and voice settings across gateway restarts via sessionStateFile', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const { createStackChanGateway } = await import('../src/gateway.mjs');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-speech-persist-'));
+    const stateFile = path.join(tmpDir, 'session-state.json');
+
+    try {
+      const makeProvider = () => createSpeechProvider({
+        provider: 'hub',
+        hubUrl: 'https://hub.example.test',
+        hostToken: 'ht_persist',
+        hubSpeechProvider: 'auto',
+      });
+
+      const gw1 = createStackChanGateway({
+        host: '127.0.0.1',
+        port: 0,
+        sessionStateFile: stateFile,
+        speechProvider: makeProvider(),
+        lanPresenceProbe: false,
+        onnxVoiceprint: false,
+        logger: { info() {}, warn() {}, error() {} },
+      });
+      const res = gw1.setSpeechProvider('', {
+        asrProvider: 'volcengine',
+        ttsProvider: 'volcengine',
+        voice: 'zh_female_cancan_mars_bigtts',
+      });
+      assert.equal(res.ok, true);
+      assert.equal(gw1.getStatus().asrProvider, 'volcengine');
+      assert.equal(gw1.getStatus().ttsProvider, 'volcengine');
+      assert.equal(gw1.getStatus().speechVoice, 'zh_female_cancan_mars_bigtts');
+
+      // Simulate full gateway restart with a brand-new default SpeechProvider('auto')
+      const gw2 = createStackChanGateway({
+        host: '127.0.0.1',
+        port: 0,
+        sessionStateFile: stateFile,
+        speechProvider: makeProvider(),
+        lanPresenceProbe: false,
+        onnxVoiceprint: false,
+        logger: { info() {}, warn() {}, error() {} },
+      });
+      const st2 = gw2.getStatus();
+      assert.equal(st2.asrProvider, 'volcengine');
+      assert.equal(st2.ttsProvider, 'volcengine');
+      assert.equal(st2.speechVoice, 'zh_female_cancan_mars_bigtts');
+
+      // Mixed ASR/TTS split also survives restart
+      const resSplit = gw2.setSpeechProvider('', {
+        asrProvider: 'volcengine',
+        ttsProvider: 'azure',
+        voice: 'zh-CN-XiaoxiaoNeural',
+      });
+      assert.equal(resSplit.ok, true);
+      const gw3 = createStackChanGateway({
+        host: '127.0.0.1',
+        port: 0,
+        sessionStateFile: stateFile,
+        speechProvider: makeProvider(),
+        lanPresenceProbe: false,
+        onnxVoiceprint: false,
+        logger: { info() {}, warn() {}, error() {} },
+      });
+      const st3 = gw3.getStatus();
+      assert.equal(st3.asrProvider, 'volcengine');
+      assert.equal(st3.ttsProvider, 'azure');
+      assert.equal(st3.speechVoice, 'zh-CN-XiaoxiaoNeural');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
