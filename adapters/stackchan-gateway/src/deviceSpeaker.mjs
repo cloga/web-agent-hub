@@ -226,7 +226,7 @@ export async function speakToDevice(
     speechProvider = null,
     audioCodec = null,
     downlinkPacing = true,
-    downlinkPrebufferFrames = 3,
+    downlinkPrebufferFrames = 5,
     ttsStartSubtitleDelayMs = 80,
     subtitlePrefix = '',
     postState = '',

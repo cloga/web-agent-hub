@@ -471,8 +471,30 @@ test('createDownlinkPacer eliminates inter-sentence drain gaps and prepareDownli
   // Frames 5..6 burst, frames 7..8 pace at +60ms each; no 360ms drain yet
   assert.deepEqual(sleeps, [60, 60]);
   await pacer.drain();
-  assert.deepEqual(sleeps, [60, 60, 360], 'single drain runs once at end of full reply');
+  assert.deepEqual(sleeps, [60, 60, 480], 'single drain runs once at end of full reply (360ms + 120ms tail margin)');
   assert.equal(sent.length, 8);
+
+  // Underrun recovery: after an inter-sentence stall (> prebuffer window), pacer refills the prebuffer burst instead of streaming at 0-frame cushion
+  let stallNow = 5000;
+  const stallSleeps = [];
+  const stallPacer = createDownlinkPacer({
+    frameDurationMs: 60,
+    prebufferFrames: 3,
+    pacing: true,
+    sleepImpl: async (ms) => { stallSleeps.push(ms); stallNow += ms; },
+    nowImpl: () => stallNow,
+  });
+  // Sentence 1: 4 frames -> first 3 burst, 4th paces 60ms
+  await sendDownlinkAudio(dev, Buffer.alloc(0), { preparedPackets: fourPkts, pacer: stallPacer, drain: false });
+  assert.deepEqual(stallSleeps, [60]);
+  // Simulate 500ms TTS stall between sentences (> 3 * 60 = 180ms)
+  stallNow += 500;
+  stallSleeps.length = 0;
+  // Sentence 2: 4 frames -> first 3 burst immediately to refill ESP32 jitter buffer, 4th paces 60ms
+  await sendDownlinkAudio(dev, Buffer.alloc(0), { preparedPackets: fourPkts, pacer: stallPacer, drain: false });
+  assert.deepEqual(stallSleeps, [60], 'after underrun stall, pacer must refill prebufferFrames before resuming 60ms pacing');
+  await stallPacer.drain();
+  assert.deepEqual(stallSleeps, [60, 300], 'drain should wait 3*60ms + 120ms tail margin');
 });
 
 test('createStreamingSpeaker falls back cleanly to finalContent when opening prefix was missed', async () => {

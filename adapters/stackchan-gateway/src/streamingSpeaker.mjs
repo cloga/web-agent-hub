@@ -113,7 +113,7 @@ export function createStreamingSpeaker({
   speechProvider = null,
   audioCodec = null,
   downlinkPacing = true,
-  downlinkPrebufferFrames = 3,
+  downlinkPrebufferFrames = 5,
   hardwareCtrl = null,
   lastDiagnostics = null,
   preservePrimaryError = false,

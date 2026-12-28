@@ -49,7 +49,7 @@ export function createThinkingCueController({
   speechProvider = null,
   audioCodec = null,
   downlinkPacing = true,
-  downlinkPrebufferFrames = 3,
+  downlinkPrebufferFrames = 5,
   delayMs = DEFAULT_THINKING_CUE_DELAY_MS,
   enabled = false,
   toolCueEnabled = false,

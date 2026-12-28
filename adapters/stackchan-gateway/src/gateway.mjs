@@ -59,7 +59,7 @@ export function createStackChanGateway(options = {}) {
     lanUrl = '',
     version = '0.1.0', firmwareVersion = '', firmwareUrl = '', firmwareForce = false, getCachedFirmware = null, audioCodec = null,
     voicePromptHint = true,
-    pipelineMode = 'agent', vad = null, downlinkPacing = true, downlinkPrebufferFrames = 3, handoffPostTurnDelayMs = 800,
+    pipelineMode = 'agent', vad = null, downlinkPacing = true, downlinkPrebufferFrames = 5, handoffPostTurnDelayMs = 800,
     updateStatus = null, getUpdateStatus = null, logger: baseLogger = console,
   } = options;
   const logRing = createLogRingBuffer({ baseLogger }), logger = logRing.logger;
