@@ -176,6 +176,7 @@ export async function speakToDevice(
     logger = console,
   } = {},
 ) {
+  if (signal?.aborted || device?.conn?.readyState !== 'open') return { spokenSentences: 0, sentPackets: 0 };
   const cleanText = String(text || '').trim();
   const preAudio = Buffer.isBuffer(audio) ? audio : (audio instanceof Uint8Array ? Buffer.from(audio) : null);
   const hasPreAudio = Boolean(preAudio && preAudio.length > 0);

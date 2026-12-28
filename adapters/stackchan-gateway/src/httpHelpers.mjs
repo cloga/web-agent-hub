@@ -242,6 +242,7 @@ export function createGatewayHttpHandler({
   pipelineModes,
   sessionRouter,
   werewolf,
+  bindWerewolf,
   unbindWerewolf,
   stage,
   speak,
@@ -326,7 +327,7 @@ export function createGatewayHttpHandler({
             '/control/speech': () => setSpeechProvider(body.provider),
             '/control/photo': () => capturePhoto(body),
             '/control/emote': () => emoteMove(body),
-            '/control/werewolf/bind': () => werewolf.bindGame(body.gameId, {
+            '/control/werewolf/bind': () => (bindWerewolf || werewolf.bindGame)(body.gameId, {
               autoStep: body.autoStep,
               seedExisting: body.seedExisting,
               preferHubTts: body.preferHubTts,
