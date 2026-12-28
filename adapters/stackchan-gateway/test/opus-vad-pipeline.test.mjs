@@ -410,7 +410,7 @@ test('xiaozhi-esp32 /ws v1 end-to-end: raw Opus downlink, auto-mode VAD -> WAV S
   dev.sendBinary(Buffer.alloc(32, 0x11));
   dev.sendJson({ type: 'listen', state: 'stop' });
   await dev.waitForJson((m) => m.type === 'stt' && m.text === '你好小智');
-  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'sleepy');
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'neutral');
   assert.equal(ttsCalls.length, ttsBeforeSttOnly, 'stt_only must not invoke TTS');
   assert.equal(hubTurns.length, 0, 'stt_only must not invoke Hub Agent');
 
@@ -655,6 +655,6 @@ test('auto mode resumes listening on empty STT transcript while explicit listen:
   dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
   await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
   dev.sendJson({ type: 'listen', state: 'stop' });
-  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'sleepy');
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'neutral');
   assert.equal(gateway.getStatus().connectedDevices[0].listening, false, 'explicit listen:stop must stop listening in auto mode');
 });

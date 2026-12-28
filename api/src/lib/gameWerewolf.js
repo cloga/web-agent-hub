@@ -443,7 +443,9 @@ function projectSeatView(game, seatId, reveal = false) {
     ...(reveal ? { aliveCounts: { wolf: aliveSeats(game).filter((s) => s.role === 'wolf').length, good: aliveSeats(game).filter((s) => s.role !== 'wolf').length } } : {}),
     speeches: game.speeches.map((e) => ({ ...e })),
     roundResults: structuredClone(game.roundResults), pkCandidates: [...game.pkCandidates],
-    winner: game.winner, winReason: game.winReason, createdAt: game.createdAt, updatedAt: game.updatedAt,
+    winner: game.winner, winReason: game.winReason,
+    postGameReview: game.phase === 'finished' ? (game.postGameReview ? structuredClone(game.postGameReview) : null) : null,
+    createdAt: game.createdAt, updatedAt: game.updatedAt,
   };
 }
 

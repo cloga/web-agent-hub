@@ -48,6 +48,7 @@ const {
 } = require('../lib/gameEngine');
 const { getGameEngine, projectGameSummary, projectGameView } = require('../lib/gameRegistry');
 const werewolf = require('../lib/gameWerewolf');
+const { handleWerewolfReview, REVIEW_SEAT_ID } = require('../lib/gameWerewolfReview');
 const sandbox = require('../lib/gameSandboxRpg');
 const cabinAuction = require('../lib/gameCabinAuction');
 const { handleCabinAuctionAction, handleCabinAuctionStep } = require('../lib/gameCabinAuctionStep');
@@ -95,32 +96,25 @@ function buildAzureTtsSsml({ text, voice = MODERATOR_VOICE, rate = '+5%' }) {
 }
 
 // In-process waiters for instant resolution when host replies to /api/games/{gameId}/agent-reply
-const gameTurnWaiters = new Map(); // turnId -> { resolve, payload }
+const gameTurnWaiters = new Map(); // turnId -> { waiters?: Set<fn>, resolved?: boolean, payload?: any }
 
 function notifyGameTurnWaiter(turnId, replyPayload) {
-  const waiter = gameTurnWaiters.get(turnId);
-  if (waiter) {
-    gameTurnWaiters.delete(turnId);
-    try {
-      waiter.resolve(replyPayload);
-    } catch {}
-    return true;
-  }
-  // Cache briefly in case reply arrives before wait begins
+  const entry = gameTurnWaiters.get(turnId);
+  const waiters = entry?.waiters ? [...entry.waiters] : [];
   gameTurnWaiters.set(turnId, { resolved: true, payload: replyPayload });
   setTimeout(() => {
     const cur = gameTurnWaiters.get(turnId);
-    if (cur && cur.resolved) gameTurnWaiters.delete(turnId);
+    if (cur && cur.resolved && cur.payload === replyPayload) gameTurnWaiters.delete(turnId);
   }, 60000).unref?.();
-  return false;
+  for (const fn of waiters) {
+    try { fn(replyPayload); } catch {}
+  }
+  return waiters.length > 0;
 }
 
 async function waitForGameTurnReply(store, gameId, turnId, timeoutMs) {
   const existing = gameTurnWaiters.get(turnId);
-  if (existing && existing.resolved) {
-    gameTurnWaiters.delete(turnId);
-    return existing.payload;
-  }
+  if (existing && existing.resolved) return existing.payload;
 
   return new Promise((resolve) => {
     let settled = false;
@@ -129,11 +123,17 @@ async function waitForGameTurnReply(store, gameId, turnId, timeoutMs) {
       settled = true;
       clearTimeout(timer);
       clearInterval(poller);
-      gameTurnWaiters.delete(turnId);
+      const cur = gameTurnWaiters.get(turnId);
+      if (cur?.waiters) {
+        cur.waiters.delete(finish);
+        if (cur.waiters.size === 0) gameTurnWaiters.delete(turnId);
+      }
       resolve(val);
     };
 
-    gameTurnWaiters.set(turnId, { resolve: finish });
+    const cur = gameTurnWaiters.get(turnId);
+    if (cur?.waiters) cur.waiters.add(finish);
+    else gameTurnWaiters.set(turnId, { waiters: new Set([finish]) });
 
     // Poll store in case reply hit another Azure Functions worker instance
     const poller = setInterval(async () => {
@@ -1354,9 +1354,12 @@ async function handleAgentReply(request) {
   const seatId = sanitizeId(body.seatId || '');
   if (!turnId || !seatId) return { status: 400, jsonBody: { error: 'Missing turnId or seatId' } };
 
-  // Verify this host owns the seat
-  const seat = (game.seats || []).find((s) => s.seatId === seatId);
-  if (!seat || sanitizeId(seat.hostId) !== sanitizeId(hostAuth.hostId)) {
+  // Verify this host owns the seat (or the active finished-game review turn)
+  const isReviewReply = seatId === REVIEW_SEAT_ID && game.phase === 'finished'
+    && game.pendingTurn?.seatId === REVIEW_SEAT_ID
+    && game.pendingTurn?.hostId === sanitizeId(hostAuth.hostId);
+  const seat = isReviewReply ? null : (game.seats || []).find((s) => s.seatId === seatId);
+  if (!isReviewReply && (!seat || sanitizeId(seat.hostId) !== sanitizeId(hostAuth.hostId))) {
     return { status: 403, jsonBody: { error: 'Host is not assigned to this game seat.' } };
   }
   if (game.gameType === 'werewolf' || game.gameType === 'sandbox_rpg') {
@@ -1366,7 +1369,7 @@ async function handleAgentReply(request) {
       const assigned = pending?.turns?.[seatId] || (pending?.seatId === seatId ? pending : null);
       if (!pending || assigned?.turnId !== turnId
         || assigned.hostId !== sanitizeId(hostAuth.hostId) || pending.revision !== latest.revision
-        || Date.parse(pending.expiresAt) <= Date.now() || isTurnExecutionPaused(latest) || latest.agentReplies?.[turnId]) {
+        || Date.parse(pending.expiresAt) <= Date.now() || (!isReviewReply && isTurnExecutionPaused(latest)) || latest.agentReplies?.[turnId]) {
         return { status: 409, jsonBody: { code: 'STALE_TURN', error: 'Reply is not for the active assigned turn.' } };
       }
       const reply = {
@@ -1378,7 +1381,7 @@ async function handleAgentReply(request) {
       latest.agentReplies[turnId] = reply;
       const retainedReplies = latest.gameType === 'sandbox_rpg' ? 1 : 24;
       for (const oldId of Object.keys(latest.agentReplies).slice(0, -retainedReplies)) delete latest.agentReplies[oldId];
-      if (reply.status === 'ok' && reply.effectiveModel) syncSeatEffectiveModel(latest, seatId, reply.effectiveModel);
+      if (!isReviewReply && reply.status === 'ok' && reply.effectiveModel) syncSeatEffectiveModel(latest, seatId, reply.effectiveModel);
       await store.saveGame(latest);
       notifyGameTurnWaiter(turnId, reply);
       return { status: 200, jsonBody: { ok: true } };
@@ -1663,11 +1666,26 @@ app.http('gamesStart', {
   methods: ['POST'], authLevel: 'anonymous', route: 'games/{gameId}/start', handler: handleGetGame,
 });
 
+async function handleGameReview(request, { sendToGroupImpl = sendToGroup } = {}) {
+  return handleWerewolfReview({
+    request, store: getStore(), resolveGameCallerMember, canMemberAccessGame,
+    loadAccessibleAgentsForMember, onlineGameAgents, sendToGroupImpl,
+    waitForGameTurnReply, withLock: werewolfWrite, saveGameWithNotify: saveWerewolf, gameResponse,
+  });
+}
+
 app.http('gamesTts', {
   methods: ['POST'],
   authLevel: 'anonymous',
   route: 'games/{gameId}/tts',
   handler: handleGameTts,
+});
+
+app.http('gamesReview', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'games/{gameId}/review',
+  handler: handleGameReview,
 });
 
 module.exports = {
@@ -1686,6 +1704,7 @@ module.exports = {
   handleAgentReply,
   handleHumanAction,
   handleGameTts,
+  handleGameReview,
   handleDeleteGame,
   handleDeleteGamesBatch,
 };

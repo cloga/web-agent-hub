@@ -170,10 +170,22 @@ export function createWerewolfClient({
     }
   }
 
+  async function requestGameReview(gameId, { force = false, signal } = {}) {
+    const safeId = assertValidGameId(gameId);
+    const data = await requestJson(`/api/games/${encodeURIComponent(safeId)}/review`, {
+      method: 'POST',
+      body: force ? { force: true } : {},
+      signal,
+      timeoutMs: stepTimeoutMs,
+    });
+    return data?.review || data;
+  }
+
   return {
     getGame,
     stepGame,
     submitHumanAction,
     synthesizeGameTts,
+    requestGameReview,
   };
 }

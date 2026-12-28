@@ -3,8 +3,8 @@ import { extractSpokenSentences, coalesceSpokenSentences } from './spokenFilter.
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 
 const LED_STATES = Object.freeze({
-  idle: Object.freeze({ red: 0, green: 0, blue: 0, emotion: 'sleepy' }),
-  standby: Object.freeze({ red: 0, green: 0, blue: 0, emotion: 'sleepy' }),
+  idle: Object.freeze({ red: 0, green: 0, blue: 0, emotion: 'neutral' }),
+  standby: Object.freeze({ red: 0, green: 0, blue: 0, emotion: 'neutral' }),
   listening: Object.freeze({ red: 0, green: 110, blue: 168, emotion: 'curious' }),
   speaking: Object.freeze({ red: 0, green: 155, blue: 56, emotion: 'happy' }),
   error: Object.freeze({ red: 168, green: 16, blue: 16, emotion: 'sad' }),
@@ -155,6 +155,20 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
 
 export const createVolumeController = createHardwareController;
 
+function waitSubtitleDelay(ms, signal) {
+  const waitMs = Math.max(0, Number(ms) || 0);
+  if (waitMs <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, waitMs);
+    timer.unref?.();
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
 export async function speakToDevice(
   device,
   text,
@@ -170,6 +184,8 @@ export async function speakToDevice(
     audioCodec = null,
     downlinkPacing = true,
     downlinkPrebufferFrames = 6,
+    ttsStartSubtitleDelayMs = 80,
+    subtitlePrefix = '',
     postState = '',
     hardwareCtrl = null,
     lastDiagnostics = null,
@@ -185,6 +201,13 @@ export async function speakToDevice(
   const items = hasPreAudio ? [cleanText] : (coalesced.length > 0 ? coalesced : [cleanText].filter(Boolean));
   if (items.length === 0 && !hasPreAudio) return { spokenSentences: 0, sentPackets: 0 };
 
+  const prefix = String(subtitlePrefix || '');
+  const formatSubtitle = (chunk) => {
+    const body = String(chunk || '').trim();
+    if (!body) return '';
+    return prefix && !body.startsWith(prefix) ? `${prefix}${body}` : body;
+  };
+
   if (pan !== undefined && pan !== null && Number.isFinite(Number(pan)) && device?.usesStackChanFrames !== false) {
     device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_MOTION, { pan: Number(pan) }));
   }
@@ -192,11 +215,13 @@ export async function speakToDevice(
   hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false });
   device.conn.sendJson(buildEmotionMessage(spokenEmotion));
   device.conn.sendJson(buildTtsState('start'));
+  const startDelayPromise = waitSubtitleDelay(ttsStartSubtitleDelayMs, signal);
 
   let spokenSentences = 0;
   let sentPackets = 0;
+  const frameDurationMs = device?.audioFrameDurationMs || 60;
   const pacer = createDownlinkPacer({
-    frameDurationMs: device?.audioFrameDurationMs || 60,
+    frameDurationMs,
     prebufferFrames: downlinkPrebufferFrames,
     pacing: downlinkPacing,
   });
@@ -212,13 +237,55 @@ export async function speakToDevice(
     pacing: downlinkPacing,
     prebufferFrames: downlinkPrebufferFrames,
   };
+  const subtitleTimers = [];
+  const clearSubtitleTimers = () => {
+    while (subtitleTimers.length > 0) clearTimeout(subtitleTimers.pop());
+  };
+  const onSignalAbort = () => clearSubtitleTimers();
+  signal?.addEventListener?.('abort', onSignalAbort, { once: true });
+  let pendingPreAudioEndText = '';
+
   try {
     if (hasPreAudio) {
+      const [preparedPackets] = await Promise.all([
+        prepareDownlinkPackets(device, preAudio, { codec: audioCodec, volume, logger }),
+        startDelayPromise,
+      ]);
       if (!signal?.aborted && device.conn.readyState === 'open') {
-        device.conn.sendJson(buildTtsState('sentence_start', cleanText));
-        sentPackets += await sendDownlinkAudio(device, preAudio, downlinkOpts);
-        device.conn.sendJson(buildTtsState('sentence_end', cleanText));
-        spokenSentences = 1;
+        const rawChunks = cleanText
+          ? extractSpokenSentences(cleanText, { maxChars: 2000, maxSentences: 30 }).sentences
+          : [];
+        const subtitleChunks = (rawChunks.length > 0 ? rawChunks : (cleanText ? [cleanText] : []))
+          .map(formatSubtitle)
+          .filter(Boolean);
+        const firstSubtitle = subtitleChunks[0] ?? formatSubtitle(cleanText);
+        device.conn.sendJson(buildTtsState('sentence_start', firstSubtitle));
+        pendingPreAudioEndText = subtitleChunks[subtitleChunks.length - 1] ?? firstSubtitle;
+        const totalDurationMs = Array.isArray(preparedPackets) && preparedPackets.length > 0
+          ? preparedPackets.length * frameDurationMs
+          : 0;
+        if (subtitleChunks.length > 1 && downlinkPacing && totalDurationMs > 0) {
+          const weights = subtitleChunks.map((c) => Math.max(1, c.length));
+          const totalWeight = weights.reduce((sum, w) => sum + w, 0);
+          let cumWeight = weights[0];
+          for (let idx = 1; idx < subtitleChunks.length; idx += 1) {
+            const delayMs = Math.max(1, Math.min(totalDurationMs - 1, Math.round((totalDurationMs * cumWeight) / totalWeight)));
+            const chunkText = subtitleChunks[idx];
+            const timer = setTimeout(() => {
+              if (!signal?.aborted && device.conn.readyState === 'open') {
+                device.conn.sendJson(buildTtsState('sentence_start', chunkText));
+              }
+            }, delayMs);
+            timer.unref?.();
+            subtitleTimers.push(timer);
+            cumWeight += weights[idx];
+          }
+        }
+        sentPackets += await sendDownlinkAudio(device, preAudio, {
+          ...downlinkOpts,
+          ...(preparedPackets ? { preparedPackets } : {}),
+        });
+        spokenSentences = Math.max(1, subtitleChunks.length);
       }
     } else {
       const canSynth = Boolean(speechProvider?.configured && typeof speechProvider.synthesize === 'function');
@@ -241,13 +308,15 @@ export async function speakToDevice(
       for (let i = 0; i < items.length; i += 1) {
         if (signal?.aborted || device.conn.readyState !== 'open') break;
         const sentence = items[i];
+        const subtitle = formatSubtitle(sentence);
         const prepared = await currentPrep;
+        if (i === 0) await startDelayPromise;
         if (signal?.aborted || device.conn.readyState !== 'open') break;
         // Prefetch + pre-encode next sentence concurrently while streaming the current sentence
         const nextPrep = (i + 1 < items.length && !signal?.aborted && device.conn.readyState === 'open')
           ? prepareItem(items[i + 1])
           : null;
-        device.conn.sendJson(buildTtsState('sentence_start', sentence));
+        device.conn.sendJson(buildTtsState('sentence_start', subtitle));
         if (prepared.error) {
           if (lastDiagnostics) lastDiagnostics.lastError = String(prepared.error?.message || prepared.error).slice(0, 200);
           logger.warn?.(`[stackchan-gateway] TTS synthesis failed: ${prepared.error?.message || prepared.error}`);
@@ -258,7 +327,7 @@ export async function speakToDevice(
           });
         }
         if (signal?.aborted || device.conn.readyState !== 'open') break;
-        device.conn.sendJson(buildTtsState('sentence_end', sentence));
+        device.conn.sendJson(buildTtsState('sentence_end', subtitle));
         spokenSentences += 1;
         currentPrep = nextPrep;
       }
@@ -274,16 +343,24 @@ export async function speakToDevice(
     if (device.conn.readyState === 'open') {
       if (!signal?.aborted) {
         await pacer.drain(signal);
+        clearSubtitleTimers();
         if (!signal?.aborted && device.conn.readyState === 'open') {
+          if (hasPreAudio && spokenSentences > 0) {
+            device.conn.sendJson(buildTtsState('sentence_end', pendingPreAudioEndText));
+          }
           device.conn.sendJson(buildTtsState('stop'));
           const nextState = postState || (device.listening ? 'listening' : 'idle');
           if (hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, nextState);
-          else device.conn.sendJson(buildEmotionMessage(nextState === 'listening' ? 'curious' : (nextState === 'thinking' ? 'thinking' : 'sleepy')));
+          else device.conn.sendJson(buildEmotionMessage(nextState === 'listening' ? 'curious' : (nextState === 'thinking' ? 'thinking' : 'neutral')));
         }
+      } else {
+        clearSubtitleTimers();
       }
     } else {
+      clearSubtitleTimers();
       hardwareCtrl?.stopPulse?.(device);
     }
+    signal?.removeEventListener?.('abort', onSignalAbort);
   }
   return { spokenSentences, sentPackets };
 }

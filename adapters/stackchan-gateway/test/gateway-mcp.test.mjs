@@ -683,8 +683,8 @@ test('Werewolf mode: binds via MCP, narrates public timeline with pan & Hub TTS,
   const spokenTexts = dev.textMessages
     .filter((m) => m.type === 'tts' && m.state === 'sentence_start')
     .map((m) => m.text);
-  assert.ok(spokenTexts.some((txt) => txt.includes('天亮了')), 'moderator public entry must be spoken');
-  assert.ok(spokenTexts.some((txt) => txt.includes('三号很可疑')), 'AI seat public speech must be spoken');
+  assert.ok(spokenTexts.some((txt) => txt.includes('[裁判] 天亮了')), 'moderator public entry must be spoken with [裁判] prefix');
+  assert.ok(spokenTexts.some((txt) => txt.includes('[2号] 我觉得三号很可疑')), 'AI seat public speech must be spoken with [2号] prefix');
   assert.ok(!spokenTexts.some((txt) => txt.includes('绝密狼人频道')), 'wolf_private entry must NEVER be spoken');
 
   const motionFrames = dev.binaryMessages

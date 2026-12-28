@@ -2861,192 +2861,49 @@ body.is-resizing-sidebar {
   }
 }
 
-.ww-game-switch,
-.ww-tools {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-}
-
-.ww-shell {
-  border-top: 3px solid var(--ww-day-accent);
-  border-radius: var(--radius-sm);
-  padding-top: 12px;
-  background: var(--ww-day-bg);
-}
-
-.ww-shell.ww-night {
-  border-top-color: var(--ww-night-accent);
-  background: var(--ww-night-bg);
-}
-
-.ww-shell.ww-finished {
-  border-top-color: var(--online);
-  background: transparent;
-}
-
-.ww-locked-note {
-  margin: 0;
-  padding: 10px 12px;
-  color: var(--text-muted);
-  background: var(--surface-muted);
-  border-radius: var(--radius-sm);
-  font-size: 12px;
-  line-height: 1.6;
-  overflow-wrap: anywhere;
-}
-
-.ww-lineup,
-.ww-human-form,
-.ww-fields {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-}
-
-.ww-lineup-row {
-  display: grid;
-  grid-template-columns: 52px minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.7fr);
-  gap: 8px;
-  align-items: center;
-  min-width: 0;
-  font-size: 12px;
-}
-
-.ww-lineup-row.is-human-seat {
-  grid-template-columns: 52px minmax(0, 1fr);
-  padding: 8px 0;
-}
-
-.ww-select.game-custom-select {
-  flex: 0 0 auto;
-  width: 100%;
-  max-width: 100%;
-  min-width: 0;
-  min-height: 36px;
-}
-
-.ww-seats {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  min-width: 0;
-}
-
-.ww-seat {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  padding: 12px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-}
-
-.ww-seat.is-me {
-  border-color: var(--accent);
-}
-
-.ww-seat.is-current {
-  outline: 2px solid var(--attention);
-  outline-offset: -2px;
-}
-
-.ww-seat.is-out {
-  background: var(--surface-muted);
-  border-style: dashed;
-}
-
-.ww-seat.is-out .ww-seat-title {
-  text-decoration: line-through;
-  color: var(--text-muted);
-}
-
-.ww-seat-title,
-.ww-seat-agent,
-.ww-seat-host {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.ww-seat-title {
-  font-size: 13px;
-}
-
-.ww-seat-agent,
-.ww-seat-host {
-  color: var(--text-muted);
-  font-size: 11px;
-}
-
-.ww-seat .game-pill {
-  white-space: normal;
-  font-size: 10px;
-}
-
-.ww-channel > summary {
-  cursor: pointer;
-  min-height: 32px;
-  overflow-wrap: anywhere;
-}
-
-.ww-private {
-  border-inline-start: 3px solid var(--ww-night-accent);
-}
-
-.ww-log-entry {
-  min-width: 0;
-  padding: 10px 0;
-  border-top: 1px solid var(--border);
-  overflow-wrap: anywhere;
-  font-size: 13px;
-  line-height: 1.65;
-}
-
-.ww-log-entry p {
-  white-space: pre-wrap;
-  margin: 5px 0;
-}
-
-.ww-fields {
-  border: 0;
-  padding: 0;
-  margin: 0;
-}
-
-.ww-human-action {
-  border-color: var(--accent);
-}
-
-.ww-textarea {
-  display: block;
-  box-sizing: border-box;
-  width: 100%;
-  max-width: 100%;
-  min-width: 0;
-  min-height: 92px;
-  margin-top: 8px;
-  padding: 10px;
-  resize: vertical;
-  font: inherit;
-  font-size: 16px;
-  color: var(--text);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-}
-
-.ww-card button,
-.ww-shell button {
-  min-height: 36px;
-  max-width: 100%;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
+.ww-game-switch, .ww-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.ww-shell { border-top: 3px solid var(--ww-day-accent); border-radius: var(--radius-sm); padding-top: 12px; background: var(--ww-day-bg); }
+.ww-shell.ww-night { border-top-color: var(--ww-night-accent); background: var(--ww-night-bg); }
+.ww-shell.ww-finished { border-top-color: var(--online); background: transparent; }
+.ww-locked-note { margin: 0; padding: 10px 12px; color: var(--text-muted); background: var(--surface-muted); border-radius: var(--radius-sm); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.ww-lineup, .ww-human-form, .ww-fields { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.ww-lineup-row { display: grid; grid-template-columns: 52px minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.7fr); gap: 8px; align-items: center; min-width: 0; font-size: 12px; }
+.ww-lineup-row.is-human-seat { grid-template-columns: 52px minmax(0, 1fr); padding: 8px 0; }
+.ww-select.game-custom-select { flex: 0 0 auto; width: 100%; max-width: 100%; min-width: 0; min-height: 36px; }
+.ww-seats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; min-width: 0; }
+.ww-seat { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.ww-seat.is-me { border-color: var(--accent); }
+.ww-seat.is-current { outline: 2px solid var(--attention); outline-offset: -2px; }
+.ww-seat.is-out { background: var(--surface-muted); border-style: dashed; }
+.ww-seat.is-out .ww-seat-title { text-decoration: line-through; color: var(--text-muted); }
+.ww-seat-title, .ww-seat-agent, .ww-seat-host { min-width: 0; overflow-wrap: anywhere; }
+.ww-seat-title { font-size: 13px; }
+.ww-seat-agent, .ww-seat-host { color: var(--text-muted); font-size: 11px; }
+.ww-seat .game-pill { white-space: normal; font-size: 10px; }
+.ww-channel > summary { cursor: pointer; min-height: 32px; overflow-wrap: anywhere; }
+.ww-private { border-inline-start: 3px solid var(--ww-night-accent); }
+.ww-log-entry { min-width: 0; padding: 10px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; font-size: 13px; line-height: 1.65; }
+.ww-log-entry p { white-space: pre-wrap; margin: 5px 0; }
+.ww-fields { border: 0; padding: 0; margin: 0; }
+.ww-human-action { border-color: var(--accent); }
+.ww-textarea { display: block; box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; min-height: 92px; margin-top: 8px; padding: 10px; resize: vertical; font: inherit; font-size: 16px; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.ww-card button, .ww-shell button { min-height: 36px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.ww-review-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; overflow-wrap: anywhere; }
+.ww-review-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.ww-review-title-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.ww-review-title-wrap .game-card-title { margin: 0; }
+.ww-review-headline { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.55; color: var(--text); }
+.ww-review-block { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--border); }
+.ww-review-label { font-size: 11px; font-weight: 600; color: var(--text-muted); letter-spacing: 0.02em; }
+.ww-review-text { margin: 0; font-size: 13px; line-height: 1.6; color: var(--text); white-space: pre-wrap; }
+.ww-review-mvps { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 8px; min-width: 0; }
+.ww-review-mvp { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 10px; background: var(--surface-muted); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.ww-review-mvp.is-good { border-inline-start: 3px solid var(--online); }
+.ww-review-mvp.is-wolf { border-inline-start: 3px solid var(--danger); }
+.ww-review-mvp-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; font-size: 12px; }
+.ww-review-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; line-height: 1.55; color: var(--text); }
+.ww-review-tips { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 10px 12px; background: var(--warn-bg); border: 1px solid var(--warn-border); border-inline-start: 3px solid var(--accent); border-radius: var(--radius-sm); }
+.ww-review-error { margin: 0; padding: 8px 10px; font-size: 12px; line-height: 1.5; color: var(--danger); background: var(--surface-muted); border: 1px solid var(--danger); border-radius: var(--radius-sm); }
 
 @media (max-width: 768px) {
   .ww-lineup-row {

@@ -226,7 +226,7 @@ export function createStackChanGateway(options = {}) {
     return next;
   }
 
-  async function speak({ text = '', emotion = 'neutral', style = '', voice = '', audio = null, pan = null, postState = '', deviceId = '', skipStageSubtitle = false } = {}) {
+  async function speak({ text = '', emotion = 'neutral', style = '', voice = '', audio = null, pan = null, postState = '', subtitlePrefix = '', deviceId = '', skipStageSubtitle = false } = {}) {
     const cleanText = String(text || '').trim();
     const hasPreAudio = Boolean((Buffer.isBuffer(audio) || audio instanceof Uint8Array) && audio.length > 0);
     if (!cleanText && !hasPreAudio) return { ok: false, error: 'text is required' };
@@ -242,7 +242,7 @@ export function createStackChanGateway(options = {}) {
         session: sessionRouter.getActiveSession(),
       });
     }
-    const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, audio, pan, postState })));
+    const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, audio, pan, postState, subtitlePrefix })));
     return {
       ok: true,
       deviceCount: targets.length,
@@ -283,37 +283,21 @@ export function createStackChanGateway(options = {}) {
 
   let latestStageWerewolfGame = null;
 
+  const syncStageWerewolf = (game) => {
+    if (game?.gameId) { latestStageWerewolfGame = game; stage.updateWerewolf(game); }
+    return game;
+  };
   const stageAwareWerewolfClient = {
     ...resolvedWerewolfClient,
-    async getGame(gameId, opts) {
-      const game = await resolvedWerewolfClient.getGame(gameId, opts);
-      if (game?.gameId) {
-        latestStageWerewolfGame = game;
-        stage.updateWerewolf(game);
-      }
-      return game;
-    },
-    async stepGame(gameId, opts) {
-      const res = await resolvedWerewolfClient.stepGame(gameId, opts);
-      if (res?.game?.gameId) {
-        latestStageWerewolfGame = res.game;
-        stage.updateWerewolf(res.game);
-      }
-      return res;
-    },
-    async submitHumanAction(gameId, payload, opts) {
-      const res = await resolvedWerewolfClient.submitHumanAction(gameId, payload, opts);
-      if (res?.game?.gameId) {
-        latestStageWerewolfGame = res.game;
-        stage.updateWerewolf(res.game);
-      }
-      return res;
-    },
+    async getGame(gameId, opts) { return syncStageWerewolf(await resolvedWerewolfClient.getGame(gameId, opts)); },
+    async stepGame(gameId, opts) { const res = await resolvedWerewolfClient.stepGame(gameId, opts); syncStageWerewolf(res?.game); return res; },
+    async submitHumanAction(gameId, payload, opts) { const res = await resolvedWerewolfClient.submitHumanAction(gameId, payload, opts); syncStageWerewolf(res?.game); return res; },
+    ...(typeof resolvedWerewolfClient.requestGameReview === 'function' ? { requestGameReview: (gameId, opts) => resolvedWerewolfClient.requestGameReview(gameId, opts) } : {}),
   };
 
   const werewolf = createWerewolfController({
     werewolfClient: stageAwareWerewolfClient,
-    speakItem: ({ text, voice, emotion, pan, audio, postState = '', item }) => {
+    speakItem: ({ text, voice, emotion, pan, audio, postState = '', subtitlePrefix = '', item }) => {
       if (text) {
         if (latestStageWerewolfGame) {
           stage.updateWerewolf(latestStageWerewolfGame, { speakingSeatNumber: item?.seatNumber || 0, speakingAuthor: item?.author || '裁判', subtitle: text, emotion: emotion || 'neutral' });
@@ -321,7 +305,7 @@ export function createStackChanGateway(options = {}) {
           stage.updateSubtitle({ author: item?.author || '裁判', text, emotion: emotion || 'neutral', seatNumber: item?.seatNumber || 0 });
         }
       }
-      return speak({ text, voice, emotion, pan, audio, postState, skipStageSubtitle: true });
+      return speak({ text, voice, emotion, pan, audio, postState, subtitlePrefix: subtitlePrefix || (item?.seatNumber ? `[${item.seatNumber}号] ` : (item?.author ? `[${item.author}] ` : '')), skipStageSubtitle: true });
     },
     emoteMove,
     onStateChange: (state) => { for (const dev of devices.values()) hardwareCtrl.setFeedbackState(dev, state); },

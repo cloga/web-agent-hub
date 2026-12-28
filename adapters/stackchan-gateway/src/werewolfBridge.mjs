@@ -276,16 +276,72 @@ export function createWerewolfController({
     await emitCue(buildHumanTurnPrompt(game), 'curious', 0, 'listening');
   }
 
+  async function maybeNarrateGameReview(game, { epoch, signal } = {}) {
+    if (!game || game.phase !== 'finished' || epoch !== bindEpoch || signal?.aborted) return;
+    if (typeof werewolfClient?.requestGameReview !== 'function') return;
+    const reviewKey = `ww:${boundGameId}:__review__`;
+    if (spokenKeys.has(reviewKey)) return;
+    spokenKeys.add(reviewKey);
+    let review = null;
+    try {
+      review = await werewolfClient.requestGameReview(boundGameId, { signal });
+    } catch (err) {
+      if (epoch === bindEpoch && !signal?.aborted) {
+        logger?.warn?.('[werewolfBridge] Game review fetch failed; ignoring:', err?.message || err);
+      }
+      return;
+    }
+    if (epoch !== bindEpoch || signal?.aborted) return;
+    const reviewText = String(review?.spokenSummary || review?.headline || '').trim();
+    if (!reviewText) return;
+    const reviewItem = {
+      key: reviewKey,
+      id: '__review__',
+      gameId: boundGameId,
+      kind: 'moderator',
+      seatId: '',
+      seatNumber: 0,
+      author: '复盘',
+      voice: MODERATOR_VOICE,
+      pan: 0,
+      emotion: 'happy',
+      text: reviewText,
+    };
+    const tts = await fetchItemTts(reviewItem, epoch, signal);
+    if (!tts || epoch !== bindEpoch || signal?.aborted) return;
+    if (typeof emoteMove === 'function') {
+      await Promise.resolve(emoteMove({ emotion: 'happy', pan: 0, item: reviewItem })).catch(() => {});
+    }
+    if (epoch !== bindEpoch || signal?.aborted) return;
+    if (typeof speakItem === 'function') {
+      await speakItem({
+        text: reviewText,
+        voice: MODERATOR_VOICE,
+        emotion: 'happy',
+        pan: 0,
+        audio: tts.audio,
+        contentType: tts.contentType,
+        item: reviewItem,
+        postState: 'idle',
+        subtitlePrefix: '[复盘] ',
+      });
+    }
+  }
+
   async function applyGameUpdate(game, epoch, signal) {
     if (!game || epoch !== bindEpoch || signal?.aborted) return;
     latestGame = game;
     await drainPublicItems(game, { epoch, signal });
     if (epoch !== bindEpoch || signal?.aborted) return;
+    if (game.phase === 'finished') {
+      await maybeNarrateGameReview(game, { epoch, signal });
+      if (epoch !== bindEpoch || signal?.aborted) return;
+      notifyState('idle');
+      return;
+    }
     await maybeAnnounceHumanTurn(game, epoch);
     if (epoch !== bindEpoch || signal?.aborted) return;
-    if (game.phase === 'finished') {
-      notifyState('idle');
-    } else if (hasActiveAllowedAction(game)) {
+    if (hasActiveAllowedAction(game)) {
       notifyState('listening');
     }
   }
