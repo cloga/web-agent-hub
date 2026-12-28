@@ -6923,7 +6923,7 @@
           : row.dataset.copilotAuthKey
             ? `copilot:${row.dataset.copilotAuthKey}`
           : m
-            ? `message:${m._finalHandoffKey || m.messageId || m.id || JSON.stringify([m.turnId, m.role, m.senderId, m.createdAt, renderingMessageIndex])}`
+            ? `message:${m._finalHandoffKey || globalThis.HubThreadLedger?.sendKey?.(m) || m.messageId || m.id || JSON.stringify([m.turnId, m.role, m.senderId, m.createdAt, renderingMessageIndex])}`
             : `status:${output.children.length}`;
       row.dataset.renderKey ||= `${m?._phaseSessionId || state.activeSessionId}:${identity}`;
       row._renderSignature ??= m ? computeMessagesRenderSignature([m]) : '';
@@ -9604,55 +9604,10 @@
     return Number.isFinite(parsed) ? parsed : 0;
   }
 
-  function mergeMessages(existing, incoming, { preferExistingWhenShorter = false } = {}) {
+  function mergeMessages(existing, incoming, { preferExistingWhenShorter = false, requestedAt = 0, sessionId = state.activeSessionId } = {}) {
+    if (globalThis.HubThreadLedger?.mergeMessages) return globalThis.HubThreadLedger.mergeMessages(existing, incoming, { preferExistingWhenShorter, requestedAt, sessionId, isSameMessage, mergeFields: mergeAttachmentFields, getTimestampMs: getMessageTimestampMs, findTailOverlap: findTailAssistantOverlap });
     const prev = Array.isArray(existing) ? existing : [];
-    const next = Array.isArray(incoming) ? incoming : [];
-
-    // If a synced workspace session already has full history loaded and the hub
-    // table only holds a shorter subset while waiting for `session.history`,
-    // keep the existing history and append only newer hub messages instead of wiping
-    // or re-appending older unmatched messages at the bottom.
-    if (preferExistingWhenShorter && prev.length > next.length) {
-      const merged = prev.slice();
-      const latestPrevTs = merged.reduce((max, item) => Math.max(max, getMessageTimestampMs(item)), 0);
-      for (const m of next) {
-        const idx = merged.findIndex((p) => isSameMessage(p, m));
-        if (idx >= 0) {
-          if (merged[idx]._optimistic) merged[idx] = m;
-          else merged[idx] = mergeAttachmentFields(merged[idx], m);
-        } else {
-          const msgTs = getMessageTimestampMs(m);
-          if (!latestPrevTs || !msgTs || msgTs >= latestPrevTs - 5000) {
-            const overlap = findTailAssistantOverlap(merged, m);
-            if (overlap.covered) {
-              if (overlap.replaceIndex >= 0) {
-                merged[overlap.replaceIndex] = mergeAttachmentFields(m, merged[overlap.replaceIndex]);
-              }
-            } else {
-              merged.push(m);
-            }
-          }
-        }
-      }
-      return merged;
-    }
-
-    const merged = next.map((n) => {
-      const matchPrev = prev.find((p) => isSameMessage(p, n));
-      return matchPrev ? mergeAttachmentFields(n, matchPrev) : n;
-    });
-    // Preserve only genuinely recent (< 2 min) in-flight optimistic or local user messages not yet in `next`
-    const now = Date.now();
-    for (const m of prev) {
-      const isOptimistic = Boolean(m._optimistic);
-      const isRecentLocal = Boolean(m._localSent) && (now - (m._localSentAt || 0) < 120000);
-      if (!isOptimistic && !isRecentLocal) continue;
-      const exists = merged.some((n) => isSameMessage(n, m));
-      if (!exists) {
-        merged.push(m);
-      }
-    }
-    return merged;
+    return (Array.isArray(incoming) ? incoming : []).map((n) => { const m = prev.find((p) => isSameMessage(p, n)); return m ? mergeAttachmentFields(n, m) : n; });
   }
 
   function isRoomSessionBusyOnServer(sess) {
@@ -10385,6 +10340,11 @@
       discardProvisionalFinal(targetSid, { turnId: env.turnId, participantId: env.payload?.participantId, role: 'system', status: 'failed' }, isActive);
       if (isRelayTarget && typeof relayStore !== 'undefined' && !env.payload?.steeredOut) relayStore.recordTurnError(targetSid, { turnId: env.turnId || '', senderHostId: env.hostId || roomSession?.hostId || '', content: `⚠️ ${env.payload?.message || '执行出错，请稍后重试。'}`, createdAt: env.ts || new Date().toISOString(), relayOnly: true });
     }
+    const isRealTransition = globalThis.HubThreadLedger ? globalThis.HubThreadLedger.isTurnTransition(env) : true;
+    if (['turn.delta', 'turn.tool'].includes(env.type) || (env.type === 'turn.state' && env.payload?.active)) {
+      globalThis.HubPhoneAlertGate?.recordSessionWorking?.(targetSid);
+      if (env.payload?.messageId) globalThis.HubThreadLedger?.markLiveWrite?.(env.payload.messageId);
+    }
     if (!isActive) {
       // Keep background session streaming, unread, and attention states alive so the sidebar reflects them immediately.
       let sidebarDirty = false;
@@ -10419,15 +10379,18 @@
       } else if (env.type === 'turn.approval_request') {
         if (targetSid) {
           state.sessionAttention.set(targetSid, { kind: 'approval', label: '待确认审批' });
+          if (isRealTransition) globalThis.HubPhoneAlertGate?.notifyForSession?.(targetSid, state.activeSessionId, 'needs_you', { title: roomSession?.title || 'Manifest', body: env.payload?.title || '有待确认的审批操作' });
           sidebarDirty = true;
         }
       } else if (env.type === 'turn.question_request') {
         if (targetSid) {
           state.sessionAttention.set(targetSid, { kind: 'question', label: '待回答问题' });
+          if (isRealTransition) globalThis.HubPhoneAlertGate?.notifyForSession?.(targetSid, state.activeSessionId, 'needs_you', { title: roomSession?.title || 'Manifest', body: '助手正在等待你的回答' });
           sidebarDirty = true;
         }
       } else if (env.type === 'session.message') {
         const msg = env.payload && env.payload.message;
+        globalThis.HubThreadLedger?.markMessageLiveWrite?.(msg);
         if (msg && msg.role !== 'user' && targetSid) {
           if (isTurnTerminalMessage(msg)) {
             forgetProvisionalFinals(targetSid, [msg]);
@@ -10453,9 +10416,10 @@
           clearSessionStream(targetSid, { preserveTrace: directHistory || !hasSilentEmptyReply, expectedTurnId: env.turnId, terminal: terminalTrace });
         }
         if (isRoomSession(roomSession)) removeRoomStream(targetSid, env.turnId, env.hostId, env.payload?.participantId);
-        if (targetSid) {
+        if (targetSid && isRealTransition) {
           state.sessionAttention.delete(targetSid);
           markSessionUnread(targetSid);
+          globalThis.HubPhoneAlertGate?.notifyForSession?.(targetSid, state.activeSessionId, 'done', { title: roomSession?.title || 'Manifest', body: '回复已完成' });
         }
         sidebarDirty = true;
       } else if (env.type === 'turn.error') {
@@ -10501,7 +10465,8 @@
       setSessionSyncing(false);
       if (synced.length > 0) {
         forgetProvisionalFinals(targetSid, synced);
-        state.messages = mergeVisibleMessages(synced, { directHistory });
+        const nextHistory = mergeVisibleMessages(synced, { directHistory });
+        state.messages = globalThis.HubThreadLedger?.guardSameSessionTransition?.(state.messages, nextHistory, targetSid) || nextHistory;
       }
       if (!state.messagePaging.viewingOlder) {
         state.messagePaging.nativeHistoryRevision = env.payload?.historyRevision || '';
@@ -10513,6 +10478,7 @@
     if (env.type === 'peer.message') {
       const msg = env.payload && env.payload.message;
       if (msg && msg.content) {
+        globalThis.HubThreadLedger?.markMessageLiveWrite?.(msg);
         const previous = computeMessagesRenderSignature(state.messages);
         const dupIdx = state.messages.findIndex((m) => msg.messageId && m.messageId === msg.messageId);
         if (dupIdx >= 0) {
@@ -10535,6 +10501,7 @@
       if (isHiddenSuperMasterReceipt(msg)) return;
       if (msg && (msg.content || msg.superMasterRun || msg.attachments?.length
         || (msg.role === 'assistant' && (msg.turnId || msg.toolCallCount)))) {
+        globalThis.HubThreadLedger?.markMessageLiveWrite?.(msg);
         const previous = computeMessagesRenderSignature(state.messages);
         const hadNewer = state.messagePaging.hasNewer;
         const hadStream = state.sessionStreams.has(targetSid);
@@ -10809,6 +10776,7 @@
         receivedAt: Date.now(),
       };
       if (targetSid) state.sessionAttention.set(targetSid, { kind: 'approval', label: '待确认审批' });
+      if (isRealTransition) globalThis.HubPhoneAlertGate?.notifyForSession?.(targetSid, state.activeSessionId, 'needs_you', { title: roomSession?.title || 'Manifest', body: state.pendingApproval.title });
       renderApproval();
       renderSessions();
       scheduleLiveStreamRender({ isRoom: activeIsRoom, turnId: env.turnId });
@@ -10821,6 +10789,7 @@
         drafts: {},
       };
       if (targetSid) state.sessionAttention.set(targetSid, { kind: 'question', label: '待回答问题' });
+      if (isRealTransition) globalThis.HubPhoneAlertGate?.notifyForSession?.(targetSid, state.activeSessionId, 'needs_you', { title: roomSession?.title || 'Manifest', body: '助手正在等待你的回答' });
       renderQuestion();
       renderSessions();
       scheduleLiveStreamRender({ isRoom: activeIsRoom, turnId: env.turnId });
@@ -10840,6 +10809,7 @@
       if (targetSid && !state.pendingApproval && !state.pendingQuestion
         && (activeIsRoom || !state.sessionStreams.has(targetSid))) state.sessionAttention.delete(targetSid);
       if (isRelayTarget && relayDoneResult) state.messages = relayDoneResult.messages;
+      if (isRealTransition) globalThis.HubPhoneAlertGate?.notifyForSession?.(targetSid, state.activeSessionId, 'done', { title: roomSession?.title || 'Manifest', body: '回复已完成' });
       renderApproval();
       renderQuestion();
       renderStreamingControls();
@@ -11046,6 +11016,8 @@
       saveDraft(prevSessionId, els.promptInput.value);
     }
     state.activeSessionId = sessionId;
+    globalThis.__hubActiveSessionId = sessionId;
+    globalThis.HubPhoneAlertGate?.recordSessionOpened?.(sessionId);
     saveActiveSessionId(sessionId);
     if (changed) {
       state.loadMessagesSeq += 1;
@@ -11255,7 +11227,7 @@
     return matches;
   }
 
-  function mergePagedMessages(existing, incoming, { directHistory = false } = {}) {
+  function mergePagedMessages(existing, incoming, { directHistory = false, requestedAt = 0 } = {}) {
     const terminalFailures = incoming.filter((message) => message.role === 'system'
       && ['failed', 'cancelled'].includes(message.status));
     const merged = existing.filter((row) => !row._provisionalFinal
@@ -11297,7 +11269,7 @@
         // A native echo can be bound now, but cannot give the handoff a Hub message ID.
         merged[index] = mergeAttachmentFields(hub, hub._provisionalFinal ? { ...native, messageId: undefined } : native);
       } else {
-        merged[index] = mergeAttachmentFields(message, previous);
+        merged[index] = globalThis.HubThreadLedger?.chooseRecencyMerged?.(previous, message, requestedAt, mergeAttachmentFields) || mergeAttachmentFields(message, previous);
       }
       if (previous && directAssistant && !merged[index]._nativeHistory && !merged[index].steeredTurnIds?.length) {
         const steers = legacySteer ? [legacySteer]
@@ -11351,13 +11323,13 @@
     return reconciled;
   }
 
-  function mergeVisibleMessages(incoming, { latestPage = false, directHistory = false } = {}) {
+  function mergeVisibleMessages(incoming, { latestPage = false, directHistory = false, requestedAt = 0 } = {}) {
     const paging = state.messagePaging;
     if (!paging.viewingOlder) {
       incoming = latestPage
         ? mergePendingSuperMasterRuns(paging, incoming, incoming[0], null, !paging.hasMore)
         : mergePendingSuperMasterRuns(paging, incoming);
-      return mergePagedMessages(state.messages, incoming, { directHistory });
+      return mergePagedMessages(state.messages, incoming, { directHistory, requestedAt });
     }
     const ids = new Set(state.messages.map((message) => message.messageId).filter(Boolean));
     const runIds = new Set(state.messages.map((message) => message.superMasterRun?.runId).filter(Boolean));
@@ -11368,7 +11340,7 @@
     const offscreen = incoming.filter((message) => !visible(message));
     if (offscreen.some((message) => !isHiddenSuperMasterReceipt(message))) paging.hasNewer = true;
     cacheHiddenSuperMasterRuns(paging, offscreen);
-    return mergePagedMessages(state.messages, mergePendingSuperMasterRuns(paging, incoming.filter(visible)), { directHistory });
+    return mergePagedMessages(state.messages, mergePendingSuperMasterRuns(paging, incoming.filter(visible)), { directHistory, requestedAt });
   }
 
   function mergePendingSuperMasterRuns(paging, incoming, firstMessage, lastMessage, reachedStart = false) {
@@ -11465,6 +11437,7 @@
       ? '&syncMode=live' : '';
     const knownHistory = isPoll && !liveOnlySync && !paging.viewingOlder && state.messages.length && paging.nativeHistoryRevision
       ? `&knownHistoryRevision=${encodeURIComponent(paging.nativeHistoryRevision)}` : '';
+    const fetchRequestedAt = Date.now();
     const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=60${liveOnlySync}${knownHistory}`);
     if (isPoll && requestSeq === state.loadMessagesSeq && data.session?.automaticRolloverReason && data.session.nextSessionId
       && await followAutomaticCoordinatorPhase({ automatic: true, previousSessionId: sessionId, sessionId: data.session.nextSessionId })) {
@@ -11497,6 +11470,7 @@
     const oldestIncoming = incoming[0];
     const olderKnown = oldestIncoming && persisted.filter((message) => message.seq > 0 && oldestIncoming.seq > 0
       ? message.seq < oldestIncoming.seq : getMessageTimestampMs(message) < getMessageTimestampMs(oldestIncoming));
+    let didLongDisconnectReset = false;
     if (!paging.viewingOlder && olderKnown?.length && !known.has(oldestIncoming.messageId)) {
       const anchors = new Set(olderKnown.map((message) => message.messageId));
       let page = data;
@@ -11513,6 +11487,7 @@
       }
       if (!paging.viewingOlder && !incoming.some((message) => anchors.has(message.messageId))) {
         // A long disconnection opens a contiguous latest window; older rows remain pageable.
+        didLongDisconnectReset = true;
         paging.pendingRuns = mergePagedMessages(paging.pendingRuns || [],
           state.messages.filter((message) => message.superMasterRun?.runId));
         state.messages = state.messages.filter((message) => message._optimistic || message._localSent || message._provisionalFinal);
@@ -11528,10 +11503,12 @@
     const active = data.session || state.sessions.find((session) => session.sessionId === sessionId);
     forgetProvisionalFinals(sessionId, incoming);
     const isRelaySession = typeof getActiveCapabilities === 'function' ? getActiveCapabilities(typeof getHostInfo === 'function' ? getHostInfo(active?.hostId) : null, active).relayOnly : Boolean(active?.relayOnly);
+    const prevMessagesForGuard = state.messages;
     if (isRelaySession && typeof relayStore !== 'undefined') {
       state.messages = window.HubComposerMenus.mergeRelayVisibleMessages(relayStore, sessionId, active, incoming, state.messages, isSameMessage);
     } else {
-      state.messages = mergeVisibleMessages(incoming, { latestPage: true, directHistory: active?.kind !== 'room' && !active?.isSuperMaster });
+      const nextMessages = mergeVisibleMessages(incoming, { latestPage: true, directHistory: active?.kind !== 'room' && !active?.isSuperMaster, requestedAt: fetchRequestedAt });
+      state.messages = (!didLongDisconnectReset && globalThis.HubThreadLedger?.guardSameSessionTransition?.(prevMessagesForGuard, nextMessages, sessionId)) || nextMessages;
     }
     boundMessageWindow();
     if (data.session) {
@@ -12693,15 +12670,7 @@
         }
       : null;
     const optimisticId = `opt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const optimisticMsg = {
-      messageId: optimisticId,
-      role: 'user',
-      content: deliveryMode === 'steer' ? `⚡ ${prompt}` : prompt,
-      attachments,
-      ...(replyToMessageId ? { replyToMessageId, replyToMeta } : {}),
-      createdAt: new Date().toISOString(),
-      _optimistic: true,
-    };
+    const optimisticMsg = { messageId: optimisticId, optimisticId, clientMessageId: optimisticId, role: 'user', content: deliveryMode === 'steer' ? `⚡ ${prompt}` : prompt, attachments, ...(replyToMessageId ? { replyToMessageId, replyToMeta } : {}), createdAt: new Date().toISOString(), _optimistic: true };
 
     els.sendBtn.disabled = true;
     if (els.steerBtn) els.steerBtn.disabled = true;
@@ -12734,6 +12703,7 @@
       const relayExtId = turnCaps.relayOnly && typeof relayStore !== 'undefined' ? relayStore.getExternalSessionId(targetSessionId, activeForTurn) : '';
       const body = retrySteerBody || {
         prompt,
+        clientMessageId: optimisticId,
         ...(pageContext ? { pageContext } : {}),
         attachments,
         ...(replyToMessageId ? { replyToMessageId } : {}),
@@ -12813,10 +12783,10 @@
       }
 
       const isTargetActive = state.activeSessionId === targetSessionId;
-      const persistedMsg = mergeAttachmentFields(
-        { ...data.message, _localSent: true, _localSentAt: Date.now() },
-        optimisticMsg,
-      );
+      const echoedOptId = data.message?.optimisticId || data.message?.clientMessageId || optimisticId;
+      const persistedMsg = mergeAttachmentFields({ ...data.message, optimisticId: echoedOptId, clientMessageId: echoedOptId, _localSent: true, _localSentAt: Date.now() }, optimisticMsg);
+      globalThis.HubThreadLedger?.markMessageLiveWrite?.(persistedMsg);
+      globalThis.HubPhoneAlertGate?.recordSessionWorking?.(targetSessionId);
       if ((data.relayOnly || turnCaps.relayOnly) && typeof relayStore !== 'undefined') {
         relayStore.recordUserMessage(targetSessionId, persistedMsg);
       }
@@ -13458,6 +13428,8 @@
     renderSuperMasterReasoningPicker();
   });
 
+  globalThis.HubTodayView?.init({ selectSession, toggleSidebar, openWorkOrderDetail });
+  globalThis.HubPhoneAlertGate?.bindServiceWorkerFocus?.((sid) => selectSession(sid));
   window.CloudAgentUi.bindAdminAdapterControls(els);
   startFrontendVersionChecks();
   bootstrap().catch((err) => showBootError(err && err.message));

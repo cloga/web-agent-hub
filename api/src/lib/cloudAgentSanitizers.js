@@ -361,10 +361,21 @@ function sanitizeHostCapabilities(raw) {
   return next;
 }
 
+const CLIENT_MESSAGE_ID_RE = /^[a-zA-Z0-9._:-]+$/;
+
+function sanitizeClientMessageId(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 80 || !CLIENT_MESSAGE_ID_RE.test(trimmed)) return '';
+  return trimmed;
+}
+
 function messageRichFields(raw) {
   const citations = sanitizeMessageCitations(raw?.citations);
   const externalArtifacts = sanitizeExternalArtifacts(raw?.externalArtifacts);
+  const clientMessageId = sanitizeClientMessageId(raw?.clientMessageId || raw?.optimisticId);
   return {
+    ...(clientMessageId ? { clientMessageId, optimisticId: clientMessageId } : {}),
     ...(citations.length > 0 ? { citations } : {}),
     ...(externalArtifacts.length > 0 ? { externalArtifacts } : {}),
   };
@@ -563,6 +574,7 @@ module.exports = {
   sanitizeExternalArtifacts,
   sanitizeTurnOptions,
   sanitizeExternalSessionId,
+  sanitizeClientMessageId,
   sanitizeHostCapabilities,
   messageRichFields,
   sessionCloudFields,

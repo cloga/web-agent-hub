@@ -9,7 +9,7 @@ const {
 } = require('../lib/auth');
 const { authorizeDeviceGatewaySessionAccess, clampDeviceGatewayExecutionMode, resolveDeviceGatewayArchivedPhase } = require('../lib/deviceGatewayAuth');
 const { resolveSessionContextTier, resolveSessionModelPreference } = require('../lib/chatPreferences');
-const { sanitizeRelayInlineAttachments, stripRelayInlineAttachmentData } = require('../lib/cloudAgentSanitizers');
+const { sanitizeClientMessageId, sanitizeRelayInlineAttachments, stripRelayInlineAttachmentData } = require('../lib/cloudAgentSanitizers');
 const { prepareCoordinatorIngress, withAutomaticPhase } = require('../lib/coordinatorPhase');
 const { LEAD_TRIAGE_ROLE } = require('../lib/leadTriage');
 const { isPlainObject } = require('../lib/pageContext');
@@ -149,6 +149,7 @@ async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHos
     };
   }
 
+  const clientMessageId = sanitizeClientMessageId(body.clientMessageId || body.optimisticId);
   return {
     status: 202,
     headers: { 'Cache-Control': 'no-store' },
@@ -158,6 +159,7 @@ async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHos
       realtimeDispatched: true,
       message: {
         messageId,
+        ...(clientMessageId ? { clientMessageId, optimisticId: clientMessageId } : {}),
         turnId,
         role: 'user',
         content: body.prompt,

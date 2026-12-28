@@ -1,0 +1,218 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const WEB_DIR = path.dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
+const HubThreadLedger = require('./thread-ledger.js');
+
+function loadThreadLedger() {
+  return HubThreadLedger.createThreadLedger();
+}
+
+test('thread-ledger.js exposes window.HubThreadLedger in browser classic-script context', () => {
+  const src = fs.readFileSync(path.join(WEB_DIR, 'thread-ledger.js'), 'utf8');
+  const sandbox = {};
+  sandbox.globalThis = sandbox;
+  sandbox.window = sandbox;
+  vm.runInNewContext(src, sandbox, { filename: 'thread-ledger.js' });
+  assert.equal(typeof sandbox.window.HubThreadLedger.reconcileSnapshot, 'function');
+  assert.equal(typeof sandbox.window.HubThreadLedger.sendKey, 'function');
+  assert.equal(typeof sandbox.window.HubThreadLedger.findIllegitimatelyLostMessages, 'function');
+});
+
+test('sendKey preserves identical DOM identity across optimistic and persisted server rows', () => {
+  const ledger = loadThreadLedger();
+  const opt = { messageId: 'opt_123', optimisticId: 'opt_123', role: 'user', content: 'hello', _optimistic: true };
+  const persisted = { messageId: 'm_999', clientMessageId: 'opt_123', role: 'user', content: 'hello' };
+  const serverEchoed = { messageId: 'm_999', optimisticId: 'opt_123', clientMessageId: 'opt_123', role: 'user', content: 'hello' };
+
+  assert.equal(ledger.sendKey(opt), 'opt_123');
+  assert.equal(ledger.sendKey(persisted), 'opt_123');
+  assert.equal(ledger.sendKey(serverEchoed), 'opt_123');
+  assert.equal(ledger.sendKey({ messageId: 'm_1' }), 'm_1');
+  assert.equal(ledger.sendKey({ id: 'legacy_1' }), 'legacy_1');
+  assert.equal(ledger.sendKey(null), '');
+});
+
+test('bounded FIFO maps evict oldest entries after maxEntries cap', () => {
+  const ledger = HubThreadLedger.createThreadLedger({ maxEntries: 3 });
+
+  ledger.markLiveWrite('m1', 100);
+  ledger.markLiveWrite('m2', 200);
+  ledger.markLiveWrite('m3', 300);
+  ledger.markLiveWrite('m4', 400);
+
+  assert.equal(ledger.getLiveWriteTime('m1'), 0, 'oldest entry evicted FIFO');
+  assert.equal(ledger.getLiveWriteTime('m2'), 200);
+  assert.equal(ledger.getLiveWriteTime('m4'), 400);
+
+  ledger.addTombstone('t1', 100);
+  ledger.addTombstone('t2', 200);
+  ledger.addTombstone('t3', 300);
+  ledger.addTombstone('t4', 400);
+  assert.equal(ledger.isTombstoned('t1'), false);
+  assert.equal(ledger.isTombstoned('t4'), true);
+
+  ledger.resetLedgerForTests();
+  assert.equal(ledger.getLiveWriteTime('m4'), 0);
+  assert.equal(ledger.isTombstoned('t4'), false);
+});
+
+test('isTurnTransition gates reason: "reset" broadcasts on top-level and payload', () => {
+  const ledger = loadThreadLedger();
+  const cases = [
+    [{ type: 'turn.done' }, true],
+    [{ type: 'turn.done', reason: 'completed' }, true],
+    [{ type: 'turn.done', reason: 'reset' }, false],
+    [{ type: 'turn.done', payload: { reason: 'reset' } }, false],
+    [{ type: 'turn.state', payload: { active: false, reason: 'reset' } }, false],
+    [null, false],
+  ];
+  for (const [event, expected] of cases) {
+    assert.equal(ledger.isTurnTransition(event), expected, `event=${JSON.stringify(event)}`);
+  }
+});
+
+test('decideSnapshotApplication enforces full route-entry precedence table', () => {
+  const ledger = loadThreadLedger();
+  const table = [
+    // isGenuineFetch, hasLiveState, isNewChatHandshake -> expected
+    [true, true, true, 'block'],
+    [true, false, true, 'block'],
+    [false, true, true, 'block'],
+    [false, false, true, 'block'],
+    [true, true, false, 'reconcile'],
+    [true, false, false, 'reconcile'],
+    [false, true, false, 'cache-metadata'],
+    [false, false, false, 'reconcile'],
+  ];
+  for (const [isGenuineFetch, hasLiveState, isNewChatHandshake, expected] of table) {
+    assert.equal(
+      ledger.decideSnapshotApplication({ isGenuineFetch, hasLiveState, isNewChatHandshake }),
+      expected,
+      `case (${isGenuineFetch}, ${hasLiveState}, ${isNewChatHandshake})`,
+    );
+  }
+});
+
+test('mergeHeldMessage re-inserts optimistic user prompt in-place BEFORE streaming assistant reply', () => {
+  const ledger = loadThreadLedger();
+  const m1 = { messageId: 'm1', role: 'user', content: 'first' };
+  const opt = { messageId: 'opt_2', optimisticId: 'opt_2', role: 'user', content: 'second', _optimistic: true };
+  const reply = { messageId: 'm3', role: 'assistant', content: 'streaming reply...' };
+
+  const prev = [m1, opt, reply];
+  const nextWithoutOpt = [m1, reply];
+
+  const merged = ledger.mergeHeldMessage(nextWithoutOpt, opt, prev);
+  assert.deepEqual(merged.map((m) => m.messageId), ['m1', 'opt_2', 'm3'], 'must insert before streaming reply, never push to tail');
+});
+
+test('reconcileSnapshot enforces recency fence, tombstones, optimistic claim, in-place holding, and pathDropped', () => {
+  const ledger = loadThreadLedger();
+  ledger.resetLedgerForTests();
+
+  const requestedAt = 1000;
+  // m_tomb: tombstoned locally -> excluded even if server still returns it
+  ledger.addTombstone('m_tomb', 950);
+  // m_live_edit: live WS write AFTER requestedAt -> live copy wins over stale snapshot
+  ledger.markLiveWrite('m_live_edit', 1200);
+  // m_live_only: live WS message arrived AFTER requestedAt, missing from stale snapshot -> held in-place!
+  ledger.markLiveWrite('m_live_only', 1250);
+  // m_old_removed: written BEFORE requestedAt, missing from snapshot -> authoritative server removal (pathDropped)
+  ledger.markLiveWrite('m_old_removed', 500);
+
+  const prev = [
+    { messageId: 'm_keep', role: 'user', content: 'old server text', attachments: [{ name: 'a.png' }] },
+    { messageId: 'm_old_removed', role: 'assistant', content: 'deleted on server' },
+    { messageId: 'm_live_edit', role: 'assistant', content: 'newer live WS text' },
+    { messageId: 'opt_claimed', optimisticId: 'opt_claimed', role: 'user', content: 'claimed msg', _optimistic: true },
+    { messageId: 'opt_inflight', optimisticId: 'opt_inflight', role: 'user', content: 'still flying', _optimistic: true },
+    { messageId: 'm_live_only', role: 'assistant', content: 'live reply after fetch start' },
+    { messageId: 'm_tail', role: 'assistant', content: 'tail anchor' },
+  ];
+
+  const snapshot = [
+    { messageId: 'm_tomb', role: 'assistant', content: 'must stay dead' },
+    { messageId: 'm_keep', role: 'user', content: 'updated server text' },
+    { messageId: 'm_live_edit', role: 'assistant', content: 'stale snapshot text' },
+    { messageId: 'm_server_claimed', clientMessageId: 'opt_claimed', role: 'user', content: 'claimed msg' },
+    { messageId: 'm_tail', role: 'assistant', content: 'tail anchor' },
+  ];
+
+  const { messages, dropped } = ledger.reconcileSnapshot(prev, snapshot, requestedAt, {
+    mergeFields: (target, source) => ({
+      ...target,
+      ...(!target.attachments && source.attachments ? { attachments: source.attachments } : {}),
+    }),
+  });
+
+  // Tombstoned row excluded
+  assert.equal(messages.some((m) => m.messageId === 'm_tomb'), false);
+  // Server snapshot adopted for older row, preserving attachment fields
+  const keepRow = messages.find((m) => m.messageId === 'm_keep');
+  assert.equal(keepRow.content, 'updated server text');
+  assert.deepEqual(keepRow.attachments, [{ name: 'a.png' }]);
+  // Live WS edit newer than requestedAt beats stale snapshot
+  const liveEditRow = messages.find((m) => m.messageId === 'm_live_edit');
+  assert.equal(liveEditRow.content, 'newer live WS text');
+  // Claimed optimistic row superseded by server row with identical sendKey
+  assert.equal(messages.some((m) => m.messageId === 'opt_claimed'), false);
+  const claimedRow = messages.find((m) => m.messageId === 'm_server_claimed');
+  assert.equal(ledger.sendKey(claimedRow), 'opt_claimed');
+  // Unclaimed optimistic + live-only messages held in-place BEFORE tail anchor (never pushed after tail!)
+  assert.deepEqual(
+    messages.map((m) => m.messageId),
+    ['m_keep', 'm_live_edit', 'm_server_claimed', 'opt_inflight', 'm_live_only', 'm_tail'],
+  );
+  // Authoritatively removed row recorded as pathDropped
+  assert.deepEqual(dropped.map((m) => m.messageId), ['m_old_removed']);
+  assert.equal(ledger.isPathDropped('m_old_removed'), true);
+});
+
+test('VanishGuard detects and restores illegitimately lost recent live messages in-place while skipping exempt ones', () => {
+  const ledger = loadThreadLedger();
+  ledger.resetLedgerForTests();
+
+  const nowMs = 1_000_000;
+  ledger.markLiveWrite('m_lost', nowMs - 5_000);
+  ledger.markLiveWrite('m_tomb', nowMs - 4_000);
+  ledger.addTombstone('m_tomb', nowMs - 3_000);
+  ledger.markLiveWrite('m_dropped', nowMs - 4_000);
+  ledger.markPathDropped('m_dropped', nowMs - 2_000);
+  ledger.markLiveWrite('m_replacing', nowMs - 4_000);
+  ledger.markPendingReplacement('m_replacing', nowMs - 1_000);
+  ledger.markLiveWrite('m_expired', nowMs - (11 * 60 * 1000));
+
+  const prev = [
+    { messageId: 'm_1', role: 'user', content: 'start' },
+    { messageId: 'm_lost', role: 'assistant', content: 'unexpectedly vanished!' },
+    { messageId: 'm_tomb', role: 'assistant', content: 'intentionally tombstoned' },
+    { messageId: 'm_dropped', role: 'assistant', content: 'server removed' },
+    { messageId: 'm_replacing', role: 'assistant', content: 'pending replacement' },
+    { messageId: 'm_expired', role: 'assistant', content: 'too old' },
+    { messageId: 'opt_1', role: 'user', content: 'optimistic', _optimistic: true },
+    { messageId: 'm_2', role: 'assistant', content: 'after' },
+  ];
+  const next = [
+    { messageId: 'm_1', role: 'user', content: 'start' },
+    { messageId: 'm_2', role: 'assistant', content: 'after' },
+  ];
+
+  const lost = ledger.findIllegitimatelyLostMessages(prev, next, { nowMs });
+  assert.deepEqual(lost.map((m) => m.messageId), ['m_lost']);
+
+  const restored = ledger.restoreLostMessages(next, lost, prev);
+  assert.deepEqual(restored.map((m) => m.messageId), ['m_1', 'm_lost', 'm_2']);
+
+  // Clearing pendingReplacement re-enables guard for that ID
+  ledger.clearPendingReplacement('m_replacing');
+  assert.equal(ledger.isPendingReplacement('m_replacing'), false);
+  const lostAfterClear = ledger.findIllegitimatelyLostMessages(prev, next, { nowMs });
+  assert.deepEqual(lostAfterClear.map((m) => m.messageId), ['m_lost', 'm_replacing']);
+});

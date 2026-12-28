@@ -472,6 +472,7 @@ function createQueueService({
         }
         const ctxResolved = await resolveQueuedContextTier(store, latest, body.contextTier);
         if (!ctxResolved.ok) throw new QueueError(ctxResolved.status, ctxResolved.error);
+        const queuedClientMessageId = require('./cloudAgentSanitizers').sanitizeClientMessageId(body.clientMessageId || body.optimisticId);
         queue.push({
           id: newId, sessionId, prompt: body.prompt, attachments, replyTo: sanitizeQueuedReplyTo(body.replyTo),
           model: String(body.model || '').slice(0, 100), ...require('./cloudAgentSanitizers').sanitizeTurnOptions(body),
@@ -479,6 +480,7 @@ function createQueueService({
           ...(body.fleetMode === true ? { fleetMode: true } : {}), ...(reasoningEffort ? { reasoningEffort } : {}),
           ...(ctxResolved.contextTier ? { contextTier: ctxResolved.contextTier } : {}),
           ...(body.allowLocalEditOnce === true ? { allowLocalEditOnce: true } : {}),
+          ...(queuedClientMessageId ? { clientMessageId: queuedClientMessageId, optimisticId: queuedClientMessageId } : {}),
           clientItemId: key, createdBy: member.memberId, createdAt: now, updatedAt: now,
         });
         patch = {
