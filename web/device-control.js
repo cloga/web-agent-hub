@@ -341,8 +341,10 @@
         draftBindings.delete(device.deviceId);
       }
       setFeedback(res.ok ? successLabel : (data?.error || `指令失败 (${res.status})`), res.ok ? 'ok' : 'error');
+      return res.ok;
     } catch (err) {
       setFeedback(err?.message ? `发送指令失败：${err.message}` : '网络错误，未能发送指令', 'error');
+      return false;
     } finally { isBusy = false; renderViews(); }
   }
 
@@ -425,13 +427,13 @@
     }
     const relayRow = window.DeviceWorkspaceUi?.buildRelayModeRow?.(device, {
       isBusy,
-      onChange: (mode, relayHostId = '') => {
+      onChange: async (mode, relayHostId = '') => {
         const curHost = getComputeBinding(device).hostId;
         const linked = mode === 'lan' ? window.DeviceWorkspaceUi?.groupComputeHostsByRelay?.(device, hostList, curHost, { mode, relayHostId }) : null;
         const autoLink = Boolean(linked?.recommendedHostId && !linked.sameMachine?.some((h) => h.hostId === curHost));
-        if (autoLink) updateDraft({ hostId: linked.recommendedHostId, model: '', sessionId: '' });
         const baseMsg = mode === 'cloud' ? '已切换为云端中继（备选）' : (relayHostId ? `已指定 LAN 中继：${relayHostId}` : '已切换为局域网优先（默认）');
-        sendCommand(device, 'set_relay_mode', { mode, relayHostId }, autoLink ? `${baseMsg}，算力已联动预选同机节点（请点击应用配置）` : baseMsg);
+        const ok = await sendCommand(device, 'set_relay_mode', { mode, relayHostId }, autoLink ? `${baseMsg}，算力已联动预选同机节点（请点击应用配置）` : baseMsg);
+        if (ok && autoLink) { updateDraft({ hostId: linked.recommendedHostId, model: '', sessionId: '' }); renderViews(); }
       },
     });
     if (relayRow) grid.appendChild(relayRow);

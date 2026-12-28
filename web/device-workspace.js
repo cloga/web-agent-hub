@@ -167,8 +167,11 @@
       const matched = relays.find((r) => String(r?.hostId || '').trim() === preferredHost || String(r?.relayId || '').trim() === preferredHost);
       return String(matched?.displayName || stripRelayPrefix(preferredHost)).trim();
     }
-    const activeRelay = String(device?.activeRelay || '').trim();
-    if (activeRelay) return stripRelayPrefix(activeRelay);
+    const rawActive = device?.activeRelay;
+    const activeRelay = rawActive && typeof rawActive === 'object'
+      ? String(rawActive.displayName || stripRelayPrefix(rawActive.hostId || rawActive.relayId)).trim()
+      : stripRelayPrefix(rawActive);
+    if (activeRelay) return activeRelay;
     const firstOnline = relays.find((r) => r?.online);
     if (firstOnline) return String(firstOnline.displayName || stripRelayPrefix(firstOnline.hostId || firstOnline.relayId)).trim();
     return '';

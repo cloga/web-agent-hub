@@ -521,6 +521,19 @@ test('DeviceWorkspaceUi groups compute hosts by active LAN relay machine, hides 
   assert.deepEqual(Array.from(gSwitch.sameMachine, (h) => h.hostId), ['home-copilot']);
   assert.equal(gSwitch.recommendedHostId, 'home-copilot');
 
+  // Default auto LAN mode (preferredRelayHostId='') with object-shaped device.activeRelay from /api/devices
+  const autoLanDevice = {
+    relayMode: 'lan',
+    preferredRelayHostId: '',
+    activeRelay: { relayId: 'stackchan-dell-7400', hostId: 'stackchan-dell-7400', displayName: 'dell-7400', online: true },
+    relays: device.relays,
+  };
+  assert.equal(resolveRelayMachineName(autoLanDevice), 'dell-7400');
+  const gAuto = groupComputeHostsByRelay(autoLanDevice, hosts, '');
+  assert.equal(gAuto.relayMachine, 'dell-7400');
+  assert.deepEqual(Array.from(gAuto.sameMachine, (h) => h.hostId), ['home-dell-7400-copilot', 'home-dell-7400-dsh']);
+  assert.equal(gAuto.recommendedHostId, 'home-dell-7400-dsh');
+
   // Cloud relay disables same-machine grouping while still hiding offline hosts
   const gCloud = groupComputeHostsByRelay(device, hosts, '', { mode: 'cloud', relayHostId: '' });
   assert.equal(gCloud.relayMachine, '');
