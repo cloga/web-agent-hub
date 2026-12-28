@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createStackChanGateway } from './gateway.mjs';
+import { createFirmwareCache, DEFAULT_FIRMWARE_MANIFEST_URL } from './firmwareCache.mjs';
 import { createSpeechProvider } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
 import { createHubDeviceSync } from './hubDeviceSync.mjs';
@@ -111,6 +112,8 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     firmwareVersion: env.STACKCHAN_FIRMWARE_VERSION || '',
     firmwareUrl: env.STACKCHAN_FIRMWARE_URL || '',
     firmwareForce: String(env.STACKCHAN_FIRMWARE_FORCE || '').trim().toLowerCase() === 'true' || String(env.STACKCHAN_FIRMWARE_FORCE || '').trim() === '1',
+    firmwareManifestUrl: env.STACKCHAN_FIRMWARE_MANIFEST_URL !== undefined ? env.STACKCHAN_FIRMWARE_MANIFEST_URL : DEFAULT_FIRMWARE_MANIFEST_URL,
+    firmwareCacheDir: env.STACKCHAN_FIRMWARE_CACHE_DIR || '',
     controlUrl: env.STACKCHAN_CONTROL_URL || `http://127.0.0.1:${port}`,
     deviceId: env.STACKCHAN_DEVICE_ID || '',
     displayName: env.STACKCHAN_DISPLAY_NAME || '',
@@ -182,6 +185,10 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     hostToken: config.hubHostToken,
   });
 
+  const firmwareCache = createFirmwareCache({
+    manifestUrl: config.firmwareManifestUrl,
+    ...(config.firmwareCacheDir ? { cacheDir: config.firmwareCacheDir } : {}),
+  });
   const version = readPackageVersion();
   const gateway = createStackChanGateway({
     host: config.host,
@@ -194,6 +201,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     firmwareVersion: config.firmwareVersion,
     firmwareUrl: config.firmwareUrl,
     firmwareForce: config.firmwareForce,
+    getCachedFirmware: firmwareCache.getCachedFirmware,
     defaultSessionId: config.defaultSessionId,
     sessionAliases: config.sessionAliases,
     sessionStateFile: config.sessionStateFile,
@@ -231,11 +239,13 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   if (deviceSync.configured) {
     deviceSync.start();
   }
+  firmwareCache.start();
 
   console.log(`[stackchan-gateway] listening on http://${bindHost}:${bindPort} (ws: /ws, /stackChan/ws, /stage/ws; stage: /stage; ota: /xiaozhi/ota/)`);
 
   const shutdown = async () => {
     console.log('[stackchan-gateway] shutting down...');
+    firmwareCache.stop();
     deviceSync.stop();
     await gateway.stop();
     process.exit(0);

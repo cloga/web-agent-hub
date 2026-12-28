@@ -335,3 +335,32 @@ test('selectStackChanRelayTarget honors preferredRelayHostId (preferred_lan) and
   assert.equal(cloudTarget.tier, 'cloud_selected');
 });
 
+test('buildHubOtaResponse auto-advertises cached LAN relay firmware app.bin when HUB_STACKCHAN_FIRMWARE_URL is unset', async () => {
+  const store = new MemoryStore();
+  const now = Date.parse('2026-12-28T09:00:00.000Z');
+  const validSha = 'a'.repeat(64);
+  await recordDeviceHeartbeat(store, {
+    hostId: 'dell-7400',
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      kind: 'stackchan',
+      role: 'relay',
+      lanUrl: 'http://192.168.1.50:18790',
+      cachedFirmware: { version: '1.6.2.42', sha256: validSha, size: 123456 },
+    },
+    now,
+  });
+  const boot = await handleDeviceOtaBootstrap({
+    url: 'https://hub.test/api/devices/ota?token=ota-secret',
+    headers: {},
+  }, {
+    store,
+    env: { HUB_STACKCHAN_OTA_TOKEN: 'ota-secret', HUB_STACKCHAN_LAN_DEVICE_TOKEN: 'lan-tok' },
+    now,
+  });
+  assert.equal(boot.status, 200);
+  assert.equal(boot.jsonBody.firmware.version, '1.6.2.42');
+  assert.equal(boot.jsonBody.firmware.url, 'http://192.168.1.50:18790/xiaozhi/ota/app.bin');
+  assert.equal(boot.jsonBody.firmware.force, undefined);
+});
+

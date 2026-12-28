@@ -808,3 +808,64 @@ test('loadConfigFromEnv resolves gatewayRole (relay for private LAN, device for 
   assert.equal(hbBodies[1].commandResults[0].attachments[0].url, '/api/attachments/owner/att_1');
 });
 
+test('createFirmwareCache verifies ESP32 magic + SHA-256 and gateway serves /xiaozhi/ota/app.bin automatically', async () => {
+  const { createFirmwareCache } = await import('../src/firmwareCache.mjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-fw-cache-'));
+  const fakeApp = Buffer.concat([Buffer.from([0xe9, 0x02, 0x00, 0x00]), Buffer.alloc(64, 0x5a)]);
+  const fakeSha = crypto.createHash('sha256').update(fakeApp).digest('hex');
+
+  try {
+    // Rejects mismatched SHA-256
+    const badCache = createFirmwareCache({
+      manifestUrl: 'https://releases.example.test/firmware-manifest.json',
+      cacheDir: tmpDir,
+      fetchImpl: async (url) => (String(url).endsWith('.json')
+        ? { ok: true, status: 200, json: async () => ({ version: '1.6.2.99', sha256: '0'.repeat(64), appFile: 'stackchan-app.bin' }) }
+        : { ok: true, status: 200, arrayBuffer: async () => fakeApp.buffer.slice(fakeApp.byteOffset, fakeApp.byteOffset + fakeApp.byteLength) }),
+      logger: { log() {}, warn() {} },
+    });
+    const badRes = await badCache.refresh();
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.error, 'sha256_mismatch');
+    assert.equal(badCache.getCachedFirmware(), null);
+
+    // Downloads, verifies, caches, and serves over /xiaozhi/ota/ and /xiaozhi/ota/app.bin
+    const goodCache = createFirmwareCache({
+      manifestUrl: 'https://releases.example.test/firmware-manifest.json',
+      cacheDir: tmpDir,
+      fetchImpl: async (url) => (String(url).endsWith('.json')
+        ? { ok: true, status: 200, json: async () => ({ version: '1.6.2.99', sha256: fakeSha, appFile: 'stackchan-app.bin', size: fakeApp.length }) }
+        : { ok: true, status: 200, arrayBuffer: async () => fakeApp.buffer.slice(fakeApp.byteOffset, fakeApp.byteOffset + fakeApp.byteLength) }),
+      logger: { log() {}, warn() {} },
+    });
+    const okRes = await goodCache.refresh();
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.updated, true);
+    assert.equal(goodCache.getCachedFirmware().version, '1.6.2.99');
+
+    const gw = createStackChanGateway({
+      host: '127.0.0.1',
+      port: 0,
+      getCachedFirmware: goodCache.getCachedFirmware,
+    });
+    const addr = await gw.start();
+    try {
+      const otaRes = await fetch(`http://127.0.0.1:${addr.port}/xiaozhi/ota/`);
+      assert.equal(otaRes.status, 200);
+      const otaJson = await otaRes.json();
+      assert.equal(otaJson.firmware.version, '1.6.2.99');
+      assert.equal(otaJson.firmware.url, `http://127.0.0.1:${addr.port}/xiaozhi/ota/app.bin`);
+
+      const binRes = await fetch(otaJson.firmware.url);
+      assert.equal(binRes.status, 200);
+      assert.equal(Number(binRes.headers.get('content-length')), fakeApp.length);
+      const downloaded = Buffer.from(await binRes.arrayBuffer());
+      assert.equal(downloaded.equals(fakeApp), true);
+    } finally {
+      await gw.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

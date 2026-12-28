@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { STAGE_CSP, renderStageHtml, renderStageCss, renderStageJs } from './stagePage.mjs';
+import fs from 'node:fs';
 import { buildOtaFirmwarePayload } from './audioCodec.mjs';
 
 export const MAX_HTTP_BODY_BYTES = 1024 * 1024;
@@ -123,6 +124,54 @@ export function checkControlRequestAuth(req, res, { controlToken = '' } = {}) {
   return true;
 }
 
+function checkOtaRequestAuth(req, res, reqUrl, { otaToken = '', allowedMacSet = new Set() } = {}) {
+  if (otaToken) {
+    const candidate = extractBearerToken(req.headers.authorization)
+      || String(req.headers['x-ota-token'] || '').trim()
+      || String(reqUrl.searchParams.get('token') || '').trim();
+    if (!safeTokenEqual(candidate, otaToken)) {
+      sendJson(res, 401, { ok: false, error: 'Unauthorized OTA request' });
+      return false;
+    }
+  } else if (!isPrivateOrLoopbackAddress(req.socket?.remoteAddress)) {
+    sendJson(res, 403, { ok: false, error: 'OTA endpoint is restricted to loopback or private LAN clients' });
+    return false;
+  }
+  if (allowedMacSet.size > 0) {
+    const deviceMac = String(req.headers['device-id'] || '').trim().toLowerCase().replace(/[^0-9a-f]/g, '');
+    if (!allowedMacSet.has(deviceMac)) {
+      sendJson(res, 403, { ok: false, error: 'Device MAC is not in STACKCHAN_ALLOWED_MACS allowlist' });
+      return false;
+    }
+  }
+  return true;
+}
+
+export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) {
+  if (!checkOtaRequestAuth(req, res, reqUrl, otaConfig)) return;
+  const cached = typeof otaConfig.getCachedFirmware === 'function' ? otaConfig.getCachedFirmware() : null;
+  if (!cached?.filePath || !fs.existsSync(cached.filePath)) {
+    return sendJson(res, 404, { ok: false, error: 'No cached StackChan firmware binary available.' });
+  }
+  let stat;
+  try { stat = fs.statSync(cached.filePath); } catch { return sendJson(res, 404, { ok: false, error: 'Firmware binary unavailable.' }); }
+  res.writeHead(200, {
+    'Content-Type': 'application/octet-stream',
+    'Content-Length': String(stat.size),
+    'Cache-Control': 'no-store',
+    'X-Firmware-Version': cached.version,
+    'X-Firmware-Sha256': cached.sha256,
+  });
+  if (String(req.method || 'GET').toUpperCase() === 'HEAD') {
+    res.end();
+    return;
+  }
+  fs.createReadStream(cached.filePath).on('error', () => {
+    if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'Failed to read firmware binary.' });
+    else res.destroy();
+  }).pipe(res);
+}
+
 export function handleXiaozhiOtaRequest(req, res, reqUrl, {
   otaToken = '',
   allowedMacSet = new Set(),
@@ -135,30 +184,20 @@ export function handleXiaozhiOtaRequest(req, res, reqUrl, {
   firmwareVersion = '',
   firmwareUrl = '',
   firmwareForce = false,
+  getCachedFirmware = null,
 } = {}) {
-  if (otaToken) {
-    const candidate = extractBearerToken(req.headers.authorization)
-      || String(req.headers['x-ota-token'] || '').trim()
-      || String(reqUrl.searchParams.get('token') || '').trim();
-    if (!safeTokenEqual(candidate, otaToken)) {
-      return sendJson(res, 401, { ok: false, error: 'Unauthorized OTA request' });
-    }
-  } else if (!isPrivateOrLoopbackAddress(req.socket?.remoteAddress)) {
-    return sendJson(res, 403, { ok: false, error: 'OTA endpoint is restricted to loopback or private LAN clients' });
-  }
-  if (allowedMacSet.size > 0) {
-    const deviceMac = String(req.headers['device-id'] || '').trim().toLowerCase().replace(/[^0-9a-f]/g, '');
-    if (!allowedMacSet.has(deviceMac)) {
-      return sendJson(res, 403, { ok: false, error: 'Device MAC is not in STACKCHAN_ALLOWED_MACS allowlist' });
-    }
-  }
+  if (!checkOtaRequestAuth(req, res, reqUrl, { otaToken, allowedMacSet })) return;
   let wsUrl = '';
+  let httpOrigin = '';
   if (publicBaseUrl) {
     try {
       const parsedPublic = new URL(publicBaseUrl);
       if (parsedPublic.host && ['https:', 'http:', 'wss:', 'ws:'].includes(parsedPublic.protocol)) {
         const wsProto = (parsedPublic.protocol === 'https:' || parsedPublic.protocol === 'wss:') ? 'wss' : 'ws';
-        wsUrl = `${wsProto}://${parsedPublic.host}${parsedPublic.pathname.replace(/\/+$/, '')}/ws`;
+        const httpProto = wsProto === 'wss' ? 'https' : 'http';
+        const basePath = parsedPublic.pathname.replace(/\/+$/, '');
+        wsUrl = `${wsProto}://${parsedPublic.host}${basePath}/ws`;
+        httpOrigin = `${httpProto}://${parsedPublic.host}${basePath}`;
       }
     } catch { /* fall back to request host */ }
   }
@@ -167,12 +206,24 @@ export function handleXiaozhiOtaRequest(req, res, reqUrl, {
     const reqHost = String(req.headers.host || '').trim();
     const parsedLan = !reqHost && lanUrl ? new URL(lanUrl) : null;
     const wsProto = https || parsedLan?.protocol === 'https:' ? 'wss' : 'ws';
-    wsUrl = `${wsProto}://${reqHost || parsedLan?.host || `${host}:${port}`}/ws`;
+    const httpProto = wsProto === 'wss' ? 'https' : 'http';
+    const resolvedHost = reqHost || parsedLan?.host || `${host}:${port}`;
+    wsUrl = `${wsProto}://${resolvedHost}/ws`;
+    httpOrigin = `${httpProto}://${resolvedHost}`;
+  }
+  let effFwVersion = firmwareVersion;
+  let effFwUrl = firmwareUrl;
+  if (!effFwUrl && typeof getCachedFirmware === 'function') {
+    const cached = getCachedFirmware();
+    if (cached?.version && cached?.filePath && httpOrigin) {
+      effFwVersion = cached.version;
+      effFwUrl = `${httpOrigin}/xiaozhi/ota/app.bin`;
+    }
   }
   return sendJson(res, 200, {
     websocket: { url: wsUrl, token: deviceToken },
     server_time: { timestamp: Date.now(), timezone_offset: -new Date().getTimezoneOffset() },
-    firmware: buildOtaFirmwarePayload({ version, firmwareVersion, firmwareUrl, firmwareForce }),
+    firmware: buildOtaFirmwarePayload({ version, firmwareVersion: effFwVersion, firmwareUrl: effFwUrl, firmwareForce }),
   });
 }
 
@@ -269,6 +320,9 @@ export function createGatewayHttpHandler({
 
     if ((method === 'GET' || method === 'POST') && (pathname === '/xiaozhi/ota' || pathname === '/xiaozhi/ota/')) {
       return handleXiaozhiOtaRequest(req, res, reqUrl, otaConfig);
+    }
+    if ((method === 'GET' || method === 'HEAD') && pathname === '/xiaozhi/ota/app.bin') {
+      return handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig);
     }
 
     if (method === 'POST' && (pathname === '/vision/explain' || pathname === '/vision/explain/')) {
