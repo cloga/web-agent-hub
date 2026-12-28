@@ -80,20 +80,9 @@ function workOrderStaleAfter(order) {
     ? failureReferenceTime(order) + DAY_MS : NaN;
 }
 
-function isMergedPrClosure(order) {
-  if (isCurrentMergedDelivery(order)) return true;
-  if (order.verificationReworkPending === true || ['running', 'retrying'].includes(order.status)) return false;
-  if ((order.appends || []).some((append) => ['queued', 'running'].includes(append?.status))) return false;
-  const ms = order.mergeState;
-  const headMismatch = Boolean(ms?.headSha && order.headSha
-    && String(ms.headSha).toLowerCase() !== String(order.headSha).toLowerCase());
-  if (headMismatch) return false;
-  return ms?.status === 'merged' || order.releaseStatus?.merged?.status === 'confirmed';
-}
-
 function resolveWorkOrderPrPhase(order) {
   if (!order || typeof order !== 'object') return null;
-  if (isMergedPrClosure(order)) return 'settled';
+  if (isCurrentMergedDelivery(order)) return 'settled';
   const prMeta = order.prDelivery || order.pr || order.pullRequest || null;
   const ciFixState = order.ciFixState || prMeta?.ciFixState || null;
   const settledCommits = order.settledCommits === true;

@@ -554,3 +554,82 @@ test('HTTP ask routes enforce member/host ACLs and return 409 on superseded ask'
   assert.equal(secondResp.status, 409);
   assert.equal(secondResp.jsonBody.code, 'ASK_SUPERSEDED');
 });
+
+test('Round 2 Issue 2: relayOnly session or host/node rejects ask persistence with 403 RELAY_ONLY_NO_CLOUD_STORAGE', async (t) => {
+  const { store } = await setupFixture(t);
+  const now = new Date().toISOString();
+
+  // Case 1: session-level relayOnly === true (tested via both direct registerSessionAsk and HTTP route)
+  const relaySession = await store.createSession({
+    sessionId: 's_relay_sess',
+    hostId: 'host-a',
+    memberId: 'owner-1',
+    relayOnly: true,
+    title: 'Relay Session',
+  });
+  const directBlocked = await registerSessionAsk(store, relaySession.sessionId, {
+    source: 'approval',
+    id: 'apr_relay_direct',
+    title: 'Should not persist',
+    command: 'cat /secret',
+  });
+  assert.equal(directBlocked.ok, false);
+  assert.equal(directBlocked.status, 403);
+  assert.equal(directBlocked.code, 'RELAY_ONLY_NO_CLOUD_STORAGE');
+
+  const routeSessBlocked = await handleRegisterSessionAsk(makeMemberReq('owner-1', { sessionId: relaySession.sessionId }, {
+    source: 'approval',
+    id: 'apr_relay_route_sess',
+    title: 'Should not persist',
+    command: 'cat /secret',
+  }));
+  assert.equal(routeSessBlocked.status, 403);
+  assert.equal(routeSessBlocked.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_STORAGE');
+  assert.equal((await store.getSession(relaySession.sessionId)).pendingAsks, undefined);
+
+  // Case 2: non-relay session record on a host/node whose monotonic capability is relayOnly === true
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({
+    'host-a': HOST_A_TOKEN,
+    'host-b': HOST_B_TOKEN,
+    'host-relay': 'synthetic-relay-host-token',
+  });
+  await store.saveAgentNode({
+    agentId: 'host-relay',
+    allowedMembers: ['owner-1'],
+    displayName: 'Relay Host',
+    capabilities: { relayOnly: true },
+  });
+  await store.upsertHost({
+    hostId: 'host-relay',
+    adapterType: 'copilot-cli',
+    lastSeenAt: now,
+    capabilities: { relayOnly: true },
+  });
+  const hostRelaySession = await store.createSession({
+    sessionId: 's_relay_host',
+    hostId: 'host-relay',
+    memberId: 'owner-1',
+    title: 'Session on Relay Host',
+  });
+
+  // Member-auth attempt -> 403 RELAY_ONLY_NO_CLOUD_STORAGE
+  const memberHostBlocked = await handleRegisterSessionAsk(makeMemberReq('owner-1', { sessionId: hostRelaySession.sessionId }, {
+    source: 'approval',
+    id: 'apr_relay_member',
+    title: 'No cloud persistence',
+    command: 'git diff',
+  }));
+  assert.equal(memberHostBlocked.status, 403);
+  assert.equal(memberHostBlocked.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_STORAGE');
+
+  // Host-auth attempt -> 403 RELAY_ONLY_NO_CLOUD_STORAGE
+  const hostAuthBlocked = await handleRegisterSessionAsk(makeHostReq('synthetic-relay-host-token', { sessionId: hostRelaySession.sessionId }, {
+    source: 'approval',
+    id: 'apr_relay_host_auth',
+    title: 'No cloud persistence',
+    command: 'git diff',
+  }));
+  assert.equal(hostAuthBlocked.status, 403);
+  assert.equal(hostAuthBlocked.jsonBody.code, 'RELAY_ONLY_NO_CLOUD_STORAGE');
+  assert.equal((await store.getSession(hostRelaySession.sessionId)).pendingAsks, undefined);
+});

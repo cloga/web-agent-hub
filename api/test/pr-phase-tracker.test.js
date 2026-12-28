@@ -244,6 +244,76 @@ test('P1-3: stale prPhase yields to confirmed merge, ledgerEvidence fallback res
   assert.deepEqual([afterMerge.bucket, afterMerge.prPhase], ['completed_digest', 'merging']);
 });
 
+test('Round 2 Issue 1: stale merge receipts across appends, retries, verificationRunId, or active merging never mask ci_failed/merging as settled', () => {
+  const baseOrder = {
+    workOrderId: 'wo_r2_1',
+    roomId: 'sm',
+    status: 'completed',
+    verificationStatus: 'verified',
+    projectRepo: 'example-owner/web-agent-hub',
+    createdAt: '2026-12-27T00:00:00Z',
+    completedAt: '2026-12-27T01:00:00Z',
+    updatedAt: '2026-12-27T01:00:00Z',
+    ownerKind: 'super_master',
+  };
+  const ciFailedPr = {
+    prDelivery: { state: 'OPEN', checks: 'failure', failedRunId: 'run_new' },
+    ciFixState: { attempts: 3, exhausted: true, lastAttemptRunId: 'run_new' },
+  };
+
+  // 1. Completed append (deliveryKey 1:1) vs stale mergeState.deliveryKey 1:0
+  const afterAppend = {
+    ...baseOrder,
+    appends: [{ status: 'completed' }],
+    mergeState: { status: 'merged', deliveryKey: '1:0', prNumber: 997 },
+    ...ciFailedPr,
+  };
+  const [projAppend] = inbox.projectWorkOrderInbox([afterAppend], NOW);
+  assert.equal(projAppend.prPhase, 'ci_failed');
+  assert.equal(projAppend.bucket, 'needs_decision');
+
+  // 2. Retry (batchAttempt 2 -> deliveryKey 2:0) vs stale mergeState.deliveryKey 1:0
+  const afterRetry = {
+    ...baseOrder,
+    batchAttempt: 2,
+    mergeState: { status: 'merged', deliveryKey: '1:0', prNumber: 997 },
+    ...ciFailedPr,
+  };
+  const [projRetry] = inbox.projectWorkOrderInbox([afterRetry], NOW);
+  assert.equal(projRetry.prPhase, 'ci_failed');
+  assert.equal(projRetry.bucket, 'needs_decision');
+
+  // 3. New verificationRunId ('vr_2') vs stale mergeState.verificationRunId ('vr_1')
+  const afterNewRun = {
+    ...baseOrder,
+    verificationRunId: 'vr_2',
+    mergeState: { status: 'merged', verificationRunId: 'vr_1', prNumber: 997 },
+    ...ciFailedPr,
+  };
+  const [projNewRun] = inbox.projectWorkOrderInbox([afterNewRun], NOW);
+  assert.equal(projNewRun.prPhase, 'ci_failed');
+  assert.equal(projNewRun.bucket, 'needs_decision');
+
+  // 4. Prior confirmed releaseStatus.merged with active mergeState.status === 'merging'
+  const activeMerging = {
+    ...baseOrder,
+    releaseStatus: { merged: { status: 'confirmed', prNumber: 997 } },
+    mergeState: { status: 'merging', prNumber: 997 },
+  };
+  const [projMerging] = inbox.projectWorkOrderInbox([activeMerging], NOW);
+  assert.equal(projMerging.prPhase, 'merging');
+
+  // 5. Normal current merged delivery with stale prPhase: 'ci_failed' still settles cleanly
+  const currentMerged = {
+    ...baseOrder,
+    prPhase: 'ci_failed',
+    mergeState: { status: 'merged', deliveryKey: '1:0', prNumber: 997 },
+  };
+  const [projSettled] = inbox.projectWorkOrderInbox([currentMerged], NOW);
+  assert.equal(projSettled.prPhase, 'settled');
+  assert.equal(projSettled.bucket, 'completed_digest');
+});
+
 test('web/decision-inbox.js renders prPhase pill and handles 409 ASK_SUPERSEDED cleanly with refresh prompt', async () => {
   const inboxSrc = fs.readFileSync(path.resolve(__dirname, '../../web/decision-inbox.js'), 'utf8');
   assert.doesNotMatch(inboxSrc, /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/);

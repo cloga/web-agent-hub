@@ -7,6 +7,7 @@ const {
   canMemberAccessAgentNode,
   canMemberAccessSession,
 } = require('../lib/auth');
+const { mergeCapabilitiesMonotonic } = require('../lib/cloudAgentSanitizers');
 const { getRoomHostIds } = require('../lib/groupChat');
 const { ROUTED_FOLLOWUP_ROLE, sanitizeId } = require('../lib/protocol');
 const { loadNodeAndHostMapsForSession } = require('../lib/roomParticipants');
@@ -111,18 +112,15 @@ async function handleRegisterSessionAsk(request) {
     return noStore(404, { error: 'Session not found' });
   }
 
+  const { hostMap, nodeMap } = await loadNodeAndHostMapsForSession(store, session);
   let effectiveHostId = sanitizeId(session.hostId);
-  let nodeMap = null;
   if (hostAuth) {
     if (!hostOwnsSession(hostAuth.hostId, session)) {
       return noStore(403, { error: 'Forbidden' });
     }
     effectiveHostId = hostAuth.hostId;
-  } else {
-    ({ nodeMap } = await loadNodeAndHostMapsForSession(store, session));
-    if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
-      return noStore(403, { error: 'Forbidden' });
-    }
+  } else if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
+    return noStore(403, { error: 'Forbidden' });
   }
 
   const parsed = await readBoundedJson(request, 'INVALID_BODY');
@@ -142,6 +140,15 @@ async function handleRegisterSessionAsk(request) {
       return noStore(403, { error: 'Forbidden' });
     }
     effectiveHostId = requestedHostId;
+  }
+
+  const targetCaps = mergeCapabilitiesMonotonic(hostMap.get(effectiveHostId), nodeMap.get(effectiveHostId));
+  if (session.relayOnly === true || targetCaps.relayOnly === true) {
+    return noStore(403, {
+      ok: false,
+      code: 'RELAY_ONLY_NO_CLOUD_STORAGE',
+      error: 'Relay-only sessions do not persist asks to cloud storage.',
+    });
   }
 
   const outcome = await registerSessionAsk(store, sessionId, body, { hostId: effectiveHostId });

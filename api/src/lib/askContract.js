@@ -582,6 +582,17 @@ async function registerSessionAsk(store, sessionId, rawAsk, { nowMs = Date.now()
 
   const nowIso = new Date(nowMs).toISOString();
   const { session, result } = await store.mutateSession(cleanSessionId, (latest) => {
+    if (latest.relayOnly === true) {
+      return {
+        abort: true,
+        result: {
+          ok: false,
+          status: 403,
+          code: 'RELAY_ONLY_NO_CLOUD_STORAGE',
+          error: 'Relay-only sessions do not persist asks to cloud storage.',
+        },
+      };
+    }
     const existingList = projectPendingAsks(latest.pendingAsks, nowMs);
     const sameExisting = existingList.find((entry) => entry.id === normalized.id);
     if (sameExisting) {
