@@ -9,6 +9,10 @@ test('handoff_to_chief and read_chief_handoff_result are allowed as registered h
   assert.equal(isToolAllowedUnderLocalEditPolicy('handoff_to_chief', 'readonly', { serverName: 'untrusted' }), false);
   assert.equal(isToolAllowedUnderLocalEditPolicy('read_chief_handoff_result', 'readonly', { kind: 'custom-tool' }), true);
   assert.equal(isToolAllowedUnderLocalEditPolicy('read_chief_handoff_result', 'readonly', { serverName: 'untrusted' }), false);
+  const desc = buildHandoffToChiefTool({}, { sessionId: 's_1', turnId: 't_1' }).description;
+  assert.match(desc, /device_get_diagnostics/);
+  assert.match(desc, /get_host_telemetry/);
+  assert.match(desc, /ask_host_readonly/);
 });
 
 test('handoff_to_chief forwards readonly queries directly without approval prompt and polls for Chief reply by default', async () => {
