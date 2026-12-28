@@ -170,11 +170,13 @@ export async function speakToDevice(
     audioCodec = null,
     downlinkPacing = true,
     downlinkPrebufferFrames = 6,
+    postState = '',
     hardwareCtrl = null,
     lastDiagnostics = null,
     logger = console,
   } = {},
 ) {
+  if (signal?.aborted || device?.conn?.readyState !== 'open') return { spokenSentences: 0, sentPackets: 0 };
   const cleanText = String(text || '').trim();
   const preAudio = Buffer.isBuffer(audio) ? audio : (audio instanceof Uint8Array ? Buffer.from(audio) : null);
   const hasPreAudio = Boolean(preAudio && preAudio.length > 0);
@@ -274,9 +276,9 @@ export async function speakToDevice(
         await pacer.drain(signal);
         if (!signal?.aborted && device.conn.readyState === 'open') {
           device.conn.sendJson(buildTtsState('stop'));
-          const nextState = device.listening ? 'listening' : 'idle';
+          const nextState = postState || (device.listening ? 'listening' : 'idle');
           if (hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, nextState);
-          else device.conn.sendJson(buildEmotionMessage(nextState === 'listening' ? 'curious' : 'sleepy'));
+          else device.conn.sendJson(buildEmotionMessage(nextState === 'listening' ? 'curious' : (nextState === 'thinking' ? 'thinking' : 'sleepy')));
         }
       }
     } else {

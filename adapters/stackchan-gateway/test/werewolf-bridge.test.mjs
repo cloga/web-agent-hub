@@ -438,4 +438,53 @@ describe('createWerewolfController', () => {
     assert.equal(res.ok, false);
     assert.equal(controller.isActive(), false);
   });
+
+  it('bindGame is idempotent for same gameId and drives thinking/listening/idle onStateChange without premature standby', async () => {
+    const states = [];
+    const spoken = [];
+    let currentGame = makeSampleGame({
+      gameId: 'game_idem_1',
+      revision: 1,
+      isHumanTurn: false,
+      channels: { public: [{ id: 'm1', kind: 'moderator', text: '天黑请闭眼。' }] },
+      speeches: [],
+    });
+    const controller = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return currentGame; },
+        async stepGame() {
+          currentGame = makeSampleGame({
+            gameId: 'game_idem_1',
+            revision: 2,
+            isHumanTurn: true,
+            allowedActions: { active: true, action: 'speak', validTargets: [] },
+            channels: { public: [{ id: 'm1', kind: 'moderator', text: '天黑请闭眼。' }, { id: 'm2', kind: 'moderator', text: '天亮了。' }] },
+            speeches: [],
+          });
+          return { game: currentGame, stepped: true, waitingForHuman: true };
+        },
+        async submitHumanAction() { return { game: currentGame }; },
+      },
+      speakItem: async (item) => { spoken.push(item); },
+      onStateChange: (s) => states.push(s),
+      pollIntervalMs: 60_000,
+    });
+
+    await controller.bindGame('game_idem_1', { seedExisting: false, autoStep: true });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(spoken.filter((s) => s.text === '天黑请闭眼。').length, 1);
+    assert.equal(spoken[0].postState, 'thinking');
+    assert.ok(states.includes('thinking'), 'enters thinking during AI stepGame');
+    assert.equal(states[states.length - 1], 'listening', 'stays listening on human turn');
+
+    // Re-binding same gameId must NOT wipe spokenKeys or replay opening narration
+    const rebind = await controller.bindGame('game_idem_1', { seedExisting: false, autoStep: true });
+    assert.equal(rebind.ok, true);
+    assert.equal(rebind.alreadyBound, true);
+    await controller.tick();
+    assert.equal(spoken.filter((s) => s.text === '天黑请闭眼。').length, 1);
+
+    controller.unbindGame();
+    assert.equal(states[states.length - 1], 'idle');
+  });
 });
