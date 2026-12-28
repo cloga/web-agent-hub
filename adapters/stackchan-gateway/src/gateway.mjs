@@ -167,7 +167,36 @@ export function createStackChanGateway(options = {}) {
   const getAsrProvider = () => (typeof speechProvider?.getAsrProvider === 'function' ? speechProvider.getAsrProvider() : getSpeechProvider());
   const getTtsProvider = () => (typeof speechProvider?.getTtsProvider === 'function' ? speechProvider.getTtsProvider() : getSpeechProvider());
   const getSpeechVoice = () => (typeof speechProvider?.getVoice === 'function' ? speechProvider.getVoice() : '');
-  const setSpeechProvider = (provider, opts = {}) => (typeof speechProvider?.setProvider === 'function' ? speechProvider.setProvider(provider, opts) : { ok: false, error: 'Current speech provider does not support runtime switching.' });
+  const persistedSpeech = typeof sessionRouter.getSpeechConfig === 'function' ? sessionRouter.getSpeechConfig() : null;
+  if (persistedSpeech && typeof speechProvider?.setProvider === 'function') {
+    const restoreRes = speechProvider.setProvider(persistedSpeech.provider || '', {
+      ...(persistedSpeech.asrProvider ? { asrProvider: persistedSpeech.asrProvider } : {}),
+      ...(persistedSpeech.ttsProvider ? { ttsProvider: persistedSpeech.ttsProvider } : {}),
+      ...(persistedSpeech.voice !== undefined ? { voice: persistedSpeech.voice } : {}),
+    });
+    if (restoreRes?.ok) {
+      logger.info?.(`[stackchan-gateway] restored persisted speech config: asr=${getAsrProvider() || '-'} tts=${getTtsProvider() || '-'} voice=${getSpeechVoice() || '(default)'}`);
+    }
+  }
+  const setSpeechProvider = (provider, opts = {}) => {
+    if (typeof speechProvider?.setProvider !== 'function') {
+      return { ok: false, error: 'Current speech provider does not support runtime switching.' };
+    }
+    const res = speechProvider.setProvider(provider, opts);
+    if (res?.ok && typeof sessionRouter.setSpeechConfig === 'function') {
+      try {
+        sessionRouter.setSpeechConfig({
+          provider: getSpeechProvider(),
+          asrProvider: getAsrProvider(),
+          ttsProvider: getTtsProvider(),
+          voice: getSpeechVoice(),
+        });
+      } catch (err) {
+        logger.warn?.(`[stackchan-gateway] failed to persist speech config: ${err?.message || err}`);
+      }
+    }
+    return res;
+  };
   const getSpeedPreset = () => (typeof sessionRouter.getComputeBinding === 'function' ? (sessionRouter.getComputeBinding()?.speedPreset || '') : '');
   const setSpeedPreset = (preset) => (typeof sessionRouter.setSpeedPreset === 'function'
     ? sessionRouter.setSpeedPreset(preset)
