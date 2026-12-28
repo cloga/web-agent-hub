@@ -1,4 +1,5 @@
 import { parseHubErrorResponse } from './speechErrors.mjs';
+import { createDirectSpeechClient, inferDirectTtsProvider } from './directSpeech.mjs';
 import {
   ASR_CIRCUIT_PROVIDERS,
   normalizeAsrCircuitProvider,
@@ -269,6 +270,7 @@ export function createHubSpeechProvider({
   maxSpeakers = 4,
   ttsVoice = '',
   ttsOutputFormat = 'opus',
+  directSpeech = false,
   fetchImpl = globalThis.fetch,
   timeoutMs = 15_000,
   capabilitiesTtlMs = 30_000,
@@ -277,6 +279,7 @@ export function createHubSpeechProvider({
   nowImpl = Date.now,
   logger = console,
 } = {}) {
+  const enableDirectSpeech = Boolean(directSpeech);
   const baseUrl = String(hubUrl || '').trim().replace(/\/+$/, '');
   const cleanAuth = String(authHeader || '').trim();
   const cleanCookie = String(cookie || '').trim();
@@ -299,6 +302,14 @@ export function createHubSpeechProvider({
   const asrCircuit = createAsrCircuitBreaker({
     failureThreshold: asrCircuitFailureThreshold,
     cooldownMs: asrCircuitCooldownMs,
+    nowImpl,
+  });
+  const directClient = createDirectSpeechClient({
+    issueToken: (opts) => issueToken(opts),
+    buildAzureSsml,
+    fetchWithTimeout,
+    fetchImpl,
+    timeoutMs,
     nowImpl,
   });
 
@@ -454,6 +465,22 @@ export function createHubSpeechProvider({
       if (resolved && resolved !== 'auto') effectiveProvider = resolved;
     }
 
+    if (enableDirectSpeech && effectiveProvider === 'azure' && !useDiarization) {
+      try {
+        const directRes = await directClient.transcribeAzureDirect({
+          audioBuffer: buf,
+          contentType,
+          language,
+        });
+        lastAsrProvider = 'azure';
+        return directRes;
+      } catch (err) {
+        const tokenMissing = err?.code === 'DIRECT_TOKEN_INCOMPLETE' || err?.status === 404 || err?.status === 405 || err?.status === 501;
+        if (!tokenMissing) throw err;
+        logger?.debug?.(`[stackchan-gateway] direct Azure STT fallback to Hub: ${err?.message || err}`);
+      }
+    }
+
     const res = await fetchWithTimeout(
       fetchImpl,
       `${baseUrl}/api/speech/stt`,
@@ -521,6 +548,29 @@ export function createHubSpeechProvider({
     const input = String(text || '').trim();
     if (!input) {
       throw new Error('Text for synthesis must not be empty.');
+    }
+
+    if (enableDirectSpeech) {
+      const targetProvider = inferDirectTtsProvider({
+        provider,
+        voice,
+        defaultProvider: capabilitiesCache?.data?.defaultProvider || '',
+      });
+      if (targetProvider === 'volcengine' || targetProvider === 'azure') {
+        try {
+          const directRes = targetProvider === 'volcengine'
+            ? await directClient.synthesizeVolcengineDirect({ text: input, voice, rate, outputFormat })
+            : await directClient.synthesizeAzureDirect({ text: input, voice, lang, style, rate, outputFormat });
+          lastTtsProvider = targetProvider;
+          return directRes;
+        } catch (err) {
+          const tokenMissing = err?.code === 'DIRECT_TOKEN_INCOMPLETE'
+            || err?.code === 'SPEECH_CAPABILITY_UNAVAILABLE'
+            || err?.status === 404 || err?.status === 405 || err?.status === 501;
+          if (!tokenMissing) throw err;
+          logger?.debug?.(`[stackchan-gateway] direct ${targetProvider} TTS fallback to Hub: ${err?.message || err}`);
+        }
+      }
     }
 
     const res = await fetchWithTimeout(
@@ -600,11 +650,17 @@ export function createHubSpeechProvider({
 
     const data = await res.json();
     const endpoint = String(data?.endpoint || '').trim();
+    const ttsEndpoint = String(data?.ttsEndpoint || '').trim();
+    const defaultVoice = String(data?.defaultVoice || '').trim();
+    const defaultLanguage = String(data?.defaultLanguage || '').trim();
     const model = String(data?.model || '').trim();
     return {
       token: String(data?.token || ''),
       region: String(data?.region || ''),
       ...(endpoint ? { endpoint } : {}),
+      ...(ttsEndpoint ? { ttsEndpoint } : {}),
+      ...(defaultVoice ? { defaultVoice } : {}),
+      ...(defaultLanguage ? { defaultLanguage } : {}),
       ...(model ? { model } : {}),
       provider: String(data?.provider || effectiveProvider),
       expiresInSeconds: data?.expiresInSeconds ?? null,

@@ -687,6 +687,8 @@ async function issueSpeechToken(
       token: config.volcengine.realtimeApiKey,
       region: '',
       endpoint: config.volcengine.realtimeEndpoint,
+      ttsEndpoint: config.volcengine.ttsV3Endpoint,
+      defaultVoice: config.volcengine.defaultVoice,
       model: config.volcengine.realtimeModel,
       expiresInSeconds: 600,
     };
@@ -754,7 +756,15 @@ async function issueSpeechToken(
         return text;
       },
     );
-    return { ok: true, provider: 'azure', token, region: config.azure.region, expiresInSeconds: 600 };
+    return {
+      ok: true,
+      provider: 'azure',
+      token,
+      region: config.azure.region,
+      defaultVoice: config.azure.defaultVoice,
+      defaultLanguage: config.azure.defaultLanguage,
+      expiresInSeconds: 600,
+    };
   } catch (err) {
     return errorToFailResult(err, 'Azure Speech Token 请求失败。', 'azure');
   }
