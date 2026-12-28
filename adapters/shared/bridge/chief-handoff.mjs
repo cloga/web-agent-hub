@@ -87,7 +87,7 @@ export function buildHandoffToChiefTool(bridge, {
 } = {}) {
   return {
     name: 'handoff_to_chief',
-    description: 'Hand off a structured request or question from this ordinary workspace session to Chief (Super Master) for cross-host operations, fleet sync, multi-repo orchestration, or global status checks. Use scope="readonly" for read-only status/info queries (forwarded directly; waits for Chief reply by default so the user does not need to relay messages) and scope="action" for any write/sync/dispatch request (always prompts the user for inline approval before sending to Chief). Call at most once per turn.',
+    description: 'Hand off a structured request from this ordinary workspace session to Chief (Super Master) for multi-host write operations, fleet sync, work-order orchestration, or Chief-level decisions. Do NOT use this for routine read-only diagnostics — follow the 3-layer order first: (1) use list_devices, get_host_telemetry, or device_get_diagnostics for zero-LLM structured status/telemetry/logs; (2) use ask_host_readonly for 1-hop direct read-only inspection on a single remote host without waking Chief; (3) use handoff_to_chief only for multi-host writes/dispatch (scope="action", always prompts for inline approval) or cross-fleet Chief-only synthesis (scope="readonly", waits for Chief reply by default). Call at most once per turn.',
     parameters: {
       type: 'object',
       additionalProperties: false,
