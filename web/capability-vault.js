@@ -3,16 +3,14 @@
 
   const FIELD_LABELS = {
     key: 'Key', region: 'Region', defaultVoice: '默认音色', defaultLanguage: '默认语言',
-    realtimeApiKey: 'API Key（新版控制台统一密钥）', realtimeModel: '流式 ASR 模型',
-    realtimeEndpoint: '流式 ASR 地址（可选）',
-    appId: 'App ID（旧版控制台）', token: 'Access Token（旧版控制台）', cluster: 'Cluster（旧版）', asrResourceId: 'ASR Resource ID（可选）',
+    realtimeModel: '流式 ASR 模型', realtimeEndpoint: '流式 ASR 地址（可选）',
+    asrResourceId: 'ASR Resource ID（可选）',
     apiKey: 'API Key', baseUrl: 'Base URL', note: '备注',
   };
   const PLACEHOLDERS = {
     region: '如 eastasia', defaultVoice: '如 zh-CN-XiaoxiaoNeural', defaultLanguage: '如 zh-CN',
-    realtimeApiKey: '输入豆包语音 API Key（单 Key 同时驱动 TTS 与流式 ASR）',
+    apiKey: '输入 API Key',
     realtimeEndpoint: '留空使用官方默认 wss://openspeech.bytedance.com/...',
-    appId: '旧版控制台 App ID（仅旧版必填）', cluster: '默认 volcano_tts',
     asrResourceId: '默认 volc.bigasr.auc_turbo', baseUrl: 'https://api.deepseek.com',
   };
   const VOLCENGINE_VOICES = [
@@ -35,15 +33,12 @@
       label: 'Azure Speech (TTS / STT)',
       fields: ['key', 'region', 'defaultVoice', 'defaultLanguage'],
       secret: ['key'],
-      foldWorkerFetch: true,
     },
     volcengine_speech: {
       label: '火山豆包语音 (TTS / ASR)',
-      fields: ['realtimeApiKey', 'defaultVoice', 'realtimeModel', 'appId', 'token', 'cluster', 'asrResourceId', 'realtimeEndpoint'],
-      advancedFields: ['appId', 'token', 'cluster', 'asrResourceId', 'realtimeEndpoint'],
-      secret: ['realtimeApiKey', 'token'],
-      anySecret: true,
-      foldWorkerFetch: true,
+      fields: ['apiKey', 'defaultVoice', 'realtimeModel', 'asrResourceId', 'realtimeEndpoint'],
+      advancedFields: ['asrResourceId', 'realtimeEndpoint'],
+      secret: ['apiKey'],
       selectOptions: {
         defaultVoice: VOLCENGINE_VOICES,
         realtimeModel: VOLCENGINE_REALTIME_MODELS,
@@ -54,21 +49,7 @@
 
   const feedbackByKey = new Map();
   let lastKeys = [];
-  let lastHosts = [];
   let inFlight = null;
-
-  function normalizeHosts(raw) {
-    if (!Array.isArray(raw)) return [];
-    const seen = new Set(), out = [];
-    for (const h of raw) {
-      const hostId = String(h?.hostId || h?.id || '').trim();
-      if (!hostId || seen.has(hostId)) continue;
-      seen.add(hostId);
-      const label = String(h?.displayName || h?.alias || '').trim();
-      out.push({ hostId, label: label && label !== hostId ? `${label} (${hostId})` : hostId, online: Boolean(h?.online) });
-    }
-    return out;
-  }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -472,62 +453,14 @@
 
     for (const spec of primarySpecs) form.append(buildFieldNode(spec));
 
-    const allowLabel = el('label', 'cv-checkbox-label');
-    const allowCheckbox = el('input', 'cv-checkbox');
-    allowCheckbox.type = 'checkbox';
-    allowCheckbox.checked = Boolean(item.allowWorkerFetch);
-    allowCheckbox.dataset.cvAllowWorker = 'true';
-    allowLabel.append(allowCheckbox, el('span', '', '允许宿主机 Worker 按需拉取'));
-
-    const savedSet = new Set(Array.isArray(item.allowedHosts) ? item.allowedHosts.map((s) => String(s || '').trim()).filter(Boolean) : []);
-    const hostOptions = lastHosts.slice();
-    for (const savedId of savedSet) {
-      if (!hostOptions.some((h) => h.hostId === savedId)) {
-        hostOptions.push({ hostId: savedId, label: savedId, online: false });
-      }
-    }
-
-    const hostsPicker = el('div', `cv-hosts-picker${allowCheckbox.checked ? '' : ' hidden'}`);
-    hostsPicker.dataset.cvAllowedHosts = 'true';
-    hostsPicker.append(el('span', 'cv-label', '允许拉取的宿主机（多选，至少勾选一台）'));
-    const hostCheckboxes = [];
-    if (hostOptions.length === 0) {
-      hostsPicker.append(el('p', 'cv-hosts-empty', '暂无已注册宿主机'));
-    } else {
-      const grid = el('div', 'cv-hosts-grid');
-      for (const host of hostOptions) {
-        const opt = el('label', `cv-host-option${host.online ? ' is-online' : ''}`);
-        const cb = el('input', 'cv-checkbox');
-        cb.type = 'checkbox';
-        cb.value = host.hostId;
-        cb.dataset.cvHostId = host.hostId;
-        cb.checked = savedSet.has(host.hostId);
-        hostCheckboxes.push(cb);
-        const dot = el('span', 'cv-host-dot');
-        dot.setAttribute('aria-hidden', 'true');
-        opt.append(cb, dot, el('span', 'cv-host-name', host.label));
-        grid.append(opt);
-      }
-      hostsPicker.append(grid);
-    }
-    allowCheckbox.addEventListener('change', () => {
-      hostsPicker.classList.toggle('hidden', !allowCheckbox.checked);
-    });
-
-    if (advancedSpecs.length > 0 || tpl.foldWorkerFetch) {
+    if (advancedSpecs.length > 0) {
       const advFold = el('details', 'cv-advanced-fold');
       advFold.dataset.cvAdvancedFold = 'true';
-      const summaryLabel = advancedSpecs.length > 0
-        ? '高级 / 旧版兼容与宿主机拉取权限（可选）'
-        : '高级：宿主机 Worker 拉取权限（可选）';
-      advFold.append(el('summary', 'cv-manual-summary', summaryLabel));
+      advFold.append(el('summary', 'cv-manual-summary', '高级选项（可选）'));
       const advBody = el('div', 'cv-advanced-body');
       for (const spec of advancedSpecs) advBody.append(buildFieldNode(spec));
-      advBody.append(allowLabel, hostsPicker);
       advFold.append(advBody);
       form.append(advFold);
-    } else {
-      form.append(allowLabel, hostsPicker);
     }
 
     const actions = el('div', 'cv-actions');
@@ -548,24 +481,14 @@
       event.preventDefault();
       const fields = {};
       let missingSecret = false;
-      let providedSecretCount = 0;
-      let totalSecretCount = 0;
       for (const { spec, input, initial } of fieldInputs) {
         const val = input.value.trim();
         if (spec.secret) {
-          totalSecretCount += 1;
-          if (val) {
-            fields[spec.name] = val;
-            providedSecretCount += 1;
-          } else if (!hasVaultOverride && !tpl.anySecret) {
-            missingSecret = true;
-          }
+          if (val) fields[spec.name] = val;
+          else if (!hasVaultOverride) missingSecret = true;
         } else if (val || initial) {
           fields[spec.name] = val;
         }
-      }
-      if (tpl.anySecret && totalSecretCount > 0 && providedSecretCount === 0 && !hasVaultOverride) {
-        missingSecret = true;
       }
       if (missingSecret) {
         feedbackEl.className = 'cv-feedback is-error';
@@ -574,11 +497,10 @@
           : '请填写完整密钥后再保存';
         return;
       }
-      const allowedHosts = hostCheckboxes.filter((cb) => cb.checked).map((cb) => cb.value);
       mutateKey(
         keyId,
         'PUT',
-        { fields, allowWorkerFetch: allowCheckbox.checked, allowedHosts },
+        { fields },
         feedbackEl,
         buttons,
         '已加密保存并即时生效',
@@ -587,7 +509,7 @@
 
     if (source === 'env') {
       const fold = el('details', 'cv-manual-fold');
-      fold.append(el('summary', 'cv-manual-summary', '高级：手动覆盖密钥或授权宿主机拉取'), form);
+      fold.append(el('summary', 'cv-manual-summary', '高级：手动覆盖密钥'), form);
       card.append(fold, feedbackEl);
     } else {
       form.append(feedbackEl);
@@ -603,7 +525,7 @@
     const head = el('div', 'cv-head');
     head.append(
       el('h4', 'cv-title', '云能力密钥（加密存储 · 只写不读）'),
-      el('p', 'cv-desc', '密钥在 Hub 端加密落盘，用于 Hub Speech 热读取与可选的宿主机 Worker 按需拉取，浏览器端绝不回显明文。'),
+      el('p', 'cv-desc', '密钥在 Hub 端加密落盘，用于 Hub Speech 热读取，浏览器端绝不回显明文。'),
     );
     const list = el('div', 'cv-list');
     for (const item of lastKeys) {
@@ -620,24 +542,13 @@
     if (inFlight) return inFlight;
     inFlight = (async () => {
       try {
-        const [res, hostsRes] = await Promise.all([
-          fetch('/api/capabilities/keys', { credentials: 'same-origin' }),
-          fetch('/api/hosts', { credentials: 'same-origin' }).catch(() => null),
-        ]);
+        const res = await fetch('/api/capabilities/keys', { credentials: 'same-origin' });
         if (res.status === 401 || res.status === 403 || !res.ok) {
           if (res.status === 401 || res.status === 403) setVisible(false);
           return null;
         }
         const data = await res.json().catch(() => null);
         if (!data || !Array.isArray(data.keys)) { setVisible(false); return null; }
-        if (hostsRes && hostsRes.ok) {
-          const hostsData = await hostsRes.json().catch(() => null);
-          const remoteHosts = normalizeHosts(Array.isArray(hostsData) ? hostsData : hostsData?.hosts);
-          if (remoteHosts.length > 0) lastHosts = remoteHosts;
-        }
-        if (lastHosts.length === 0 && Array.isArray(window.uxFixture?.state?.hosts)) {
-          lastHosts = normalizeHosts(window.uxFixture.state.hosts);
-        }
         setVisible(true);
         render(data.keys);
         return data.keys;

@@ -25,14 +25,12 @@ const {
   encryptFields,
   decryptFields,
   maskSecret,
-  sanitizeAllowedHosts,
   upsertCapabilityKey,
 } = require('../src/lib/capabilityVault');
 const {
   handleListCapabilityKeys,
   handlePutCapabilityKey,
   handleDeleteCapabilityKey,
-  handleFetchCapabilityKey,
   handleAzureSpeechDeviceCode,
   handleAzureSpeechPoll,
   handleAzureSpeechImport,
@@ -102,7 +100,6 @@ test('registers all four capability vault HTTP routes', () => {
     'POST capabilities/azure-speech/device-code',
     'POST capabilities/azure-speech/import',
     'POST capabilities/azure-speech/poll',
-    'POST capabilities/keys/{keyId}/fetch',
     'PUT capabilities/keys/{keyId}',
   ]);
 });
@@ -125,15 +122,12 @@ test('encryption: AES-256-GCM roundtrip, tamper detection, masking, and fail-clo
   assert.equal(maskSecret(''), '');
   assert.equal(maskSecret('123456'), '****');
   assert.equal(maskSecret('sk-1234567890'), 'sk-****7890');
-  assert.deepEqual(sanitizeAllowedHosts(['host-a', '*', 'host-a', 'bad host!']), ['host-a', '*']);
 
   // Raw store record contains zero plaintext secret
   const store = new MemoryStore();
   const saved = await upsertCapabilityKey(store, {
     keyId: 'deepseek',
     fields: plaintext,
-    allowWorkerFetch: true,
-    allowedHosts: ['host-alpha'],
     updatedBy: 'owner',
     env,
   });
@@ -188,8 +182,6 @@ test('write-only masking: GET & PUT mask secrets and preserve existing secret on
       params: { keyId: 'azure_speech' },
       body: {
         fields: { key: realKey, region: 'eastus', defaultVoice: 'zh-CN-XiaoxiaoNeural' },
-        allowWorkerFetch: false,
-        allowedHosts: [],
       },
       env,
     }),
@@ -200,15 +192,13 @@ test('write-only masking: GET & PUT mask secrets and preserve existing secret on
   assert.equal(put1.jsonBody.key.fields.region, 'eastus');
   assert.ok(!JSON.stringify(put1.jsonBody).includes(realKey));
 
-  // Update region and allowedHosts without re-entering secret (blank key)
+  // Update region without re-entering secret (blank key)
   const put2 = await handlePutCapabilityKey(
     makeReq({
       memberId: 'owner',
       params: { keyId: 'azure_speech' },
       body: {
         fields: { key: '', region: 'westus2' },
-        allowWorkerFetch: true,
-        allowedHosts: ['host-alpha'],
       },
       env,
     }),
@@ -218,7 +208,6 @@ test('write-only masking: GET & PUT mask secrets and preserve existing secret on
   assert.equal(put2.jsonBody.key.fields.key, 'az-****4321');
   assert.equal(put2.jsonBody.key.fields.region, 'westus2');
   assert.equal(put2.jsonBody.key.fields.defaultVoice, 'zh-CN-XiaoxiaoNeural');
-  assert.deepEqual(put2.jsonBody.key.allowedHosts, ['host-alpha']);
 
   // Verify via GET list that secret is still masked and custom keys also work
   await handlePutCapabilityKey(
@@ -247,73 +236,6 @@ test('write-only masking: GET & PUT mask secrets and preserve existing secret on
   assert.equal(delRes.jsonBody.deleted, true);
   const afterDel = await handleListCapabilityKeys(makeReq({ memberId: 'owner', env }), { store, env });
   assert.equal(afterDel.jsonBody.keys.find((k) => k.keyId === 'my_custom_api'), undefined);
-});
-
-test('worker fetch: enforces host token, allowWorkerFetch, and allowedHosts allowlist', async () => {
-  const env = makeEnv();
-  const store = new MemoryStore();
-
-  // 401 without host token
-  const noAuth = await handleFetchCapabilityKey(
-    makeReq({ params: { keyId: 'deepseek' }, env }),
-    { store, env },
-  );
-  assert.equal(noAuth.status, 401);
-
-  // 404 when key not configured
-  const missing = await handleFetchCapabilityKey(
-    makeReq({ params: { keyId: 'deepseek' }, hostToken: 'alpha-host-token', env }),
-    { store, env },
-  );
-  assert.equal(missing.status, 404);
-
-  // Save with allowWorkerFetch: false -> 403
-  await handlePutCapabilityKey(
-    makeReq({
-      memberId: 'owner',
-      params: { keyId: 'deepseek' },
-      body: {
-        fields: { apiKey: 'sk-deepseek-live-9999', baseUrl: 'https://api.deepseek.com' },
-        allowWorkerFetch: false,
-        allowedHosts: ['host-alpha'],
-      },
-      env,
-    }),
-    { store, env },
-  );
-  const disabled = await handleFetchCapabilityKey(
-    makeReq({ params: { keyId: 'deepseek' }, hostToken: 'alpha-host-token', env }),
-    { store, env },
-  );
-  assert.equal(disabled.status, 403);
-
-  // Enable allowWorkerFetch for host-alpha only
-  await handlePutCapabilityKey(
-    makeReq({
-      memberId: 'owner',
-      params: { keyId: 'deepseek' },
-      body: { allowWorkerFetch: true, allowedHosts: ['host-alpha'] },
-      env,
-    }),
-    { store, env },
-  );
-
-  // Unauthorized host-beta -> 403
-  const forbiddenHost = await handleFetchCapabilityKey(
-    makeReq({ params: { keyId: 'deepseek' }, hostToken: 'beta-host-token', env }),
-    { store, env },
-  );
-  assert.equal(forbiddenHost.status, 403);
-
-  // Authorized host-alpha -> 200 with decrypted plaintext fields
-  const allowedHost = await handleFetchCapabilityKey(
-    makeReq({ params: { keyId: 'deepseek' }, hostToken: 'alpha-host-token', env }),
-    { store, env },
-  );
-  assert.equal(allowedHost.status, 200);
-  assert.equal(allowedHost.jsonBody.ok, true);
-  assert.equal(allowedHost.jsonBody.fields.apiKey, 'sk-deepseek-live-9999');
-  assert.equal(allowedHost.jsonBody.fields.baseUrl, 'https://api.deepseek.com');
 });
 
 test('speech hot-read: vault azure_speech & volcengine_speech immediately activate speech endpoints without process env', async () => {
@@ -349,9 +271,8 @@ test('speech hot-read: vault azure_speech & volcengine_speech immediately activa
       params: { keyId: 'volcengine_speech' },
       body: {
         fields: {
-          appId: 'volc-vault-app-id',
-          token: 'volc-vault-secret-token',
-          cluster: 'volcano_tts',
+          apiKey: 'volc-vault-api-key-9999',
+          defaultVoice: 'zh_female_cancan_mars_bigtts',
         },
       },
       env,
