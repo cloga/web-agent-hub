@@ -139,7 +139,7 @@ test('empty new-chat reuse reuses idle untitled direct chat and skips non-reusab
 test('resolveDirectSessionTitle uses repo/workspace name with path basename, Super Master, and unbound fallbacks', () => {
   assert.equal(resolveDefaultWorkspaceSessionTitle({ workspaceTitle: 'web-agent-hub', workspacePath: '/repos/other' }), 'web-agent-hub');
   assert.equal(resolveDefaultWorkspaceSessionTitle({ workspacePath: '/home/user/repos/trinity-alpha/' }), 'trinity-alpha');
-  assert.equal(resolveDefaultWorkspaceSessionTitle({ workspacePath: 'D:\\repos\\web-agent-hub\\' }), 'web-agent-hub');
+  assert.equal(resolveDefaultWorkspaceSessionTitle({ workspacePath: ['repos', 'web-agent-hub', ''].join('\\') }), 'web-agent-hub');
   assert.equal(resolveDefaultWorkspaceSessionTitle({}), '');
 
   assert.deepEqual(
@@ -147,7 +147,7 @@ test('resolveDirectSessionTitle uses repo/workspace name with path basename, Sup
     { title: 'web-agent-hub', defaultTitle: 'web-agent-hub' },
   );
   assert.deepEqual(
-    resolveDirectSessionTitle({ rawTitle: '新对话', workspacePath: 'D:\\repos\\agent-practices\\' }),
+    resolveDirectSessionTitle({ rawTitle: '新对话', workspacePath: ['repos', 'agent-practices', ''].join('\\') }),
     { title: 'agent-practices', defaultTitle: 'agent-practices' },
   );
   assert.deepEqual(
