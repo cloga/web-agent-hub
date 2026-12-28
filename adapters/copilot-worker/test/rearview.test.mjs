@@ -212,7 +212,7 @@ test('WebAgentHubBridge (copilot-cli) records closed-vocabulary Rearview chains 
   });
 
   const secretPrompt = 'SUPER_SECRET_PROMPT_DO_NOT_LEAK';
-  const secretPath = 'C:\\Users\\alice\\top-secret-repo\\secrets.env';
+  const secretPath = '/srv/alice/top-secret-repo/secrets.env';
   let mode = 'success';
 
   const bridge = new WebAgentHubBridge({
