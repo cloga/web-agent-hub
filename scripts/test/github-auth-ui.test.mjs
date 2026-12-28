@@ -2843,8 +2843,15 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await page.locator('#tab-btn-auth').click();
         await page.evaluate(() => window.CapabilityVaultUi.refresh());
 
+        const vaultTab = page.locator('#auth-subtab-vault');
+        await vaultTab.waitFor({ state: 'visible' });
         const panel = page.locator('#capability-vault-panel');
+        // Vault is an isolated sub-tab, hidden while Copilot/Azure sub-tab is active
+        await panel.waitFor({ state: 'hidden' });
+        await vaultTab.click();
         await panel.waitFor({ state: 'visible' });
+        await page.locator('#auth-pane-copilot').waitFor({ state: 'hidden' });
+        await page.locator('#auth-pane-azure').waitFor({ state: 'hidden' });
         await panel.getByText('sk-****9f2a', { exact: false }).waitFor();
         const azureCard = panel.locator('.cv-card[data-key-id="azure_speech"]');
         await azureCard.getByText('已生效（环境变量）', { exact: true }).waitFor();

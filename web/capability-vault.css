@@ -1,5 +1,4 @@
-.capability-vault-nav-link { text-decoration: none; display: inline-flex; align-items: center; }
-.capability-vault-nav-link.hidden { display: none; }
+.auth-subtab-btn.hidden { display: none; }
 
 #capability-vault-panel,
 .cv-head,
@@ -14,9 +13,6 @@
 }
 
 #capability-vault-panel {
-  margin-top: 14px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border);
   overflow-wrap: anywhere;
 }
 

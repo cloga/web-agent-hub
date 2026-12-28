@@ -134,7 +134,7 @@
     }
 
     function switchAdminAuthSubtab(subtab) {
-      const resolved = ['copilot', 'github', 'azure'].includes(subtab) ? subtab : 'copilot';
+      const resolved = ['copilot', 'github', 'azure', 'vault'].includes(subtab) ? subtab : 'copilot';
       for (const btn of els.adminAuthSubtabs?.querySelectorAll('[data-auth-subtab]') || []) {
         const active = btn.dataset.authSubtab === resolved;
         btn.classList.toggle('active', active);
@@ -143,6 +143,8 @@
       els.authPaneCopilot?.classList.toggle('hidden', resolved !== 'copilot');
       els.authPaneGithub?.classList.toggle('hidden', resolved !== 'github');
       els.authPaneAzure?.classList.toggle('hidden', resolved !== 'azure');
+      els.authPaneVault?.classList.toggle('hidden', resolved !== 'vault');
+      if (resolved === 'vault') window.CapabilityVaultUi?.refresh?.();
     }
 
     function getOnelineEls() {
