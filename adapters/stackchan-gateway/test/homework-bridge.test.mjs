@@ -1,0 +1,682 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+import {
+  HOMEWORK_STRICTNESS_LEVELS,
+  HOMEWORK_SOCRATIC_PROMPT_HINT,
+  parseVlmPostureVerdict,
+  buildHomeworkParentSummary,
+  createHomeworkController,
+} from '../src/homeworkBridge.mjs';
+
+const FAKE_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+
+function waitMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function makeClock(initialMs = 1_700_000_000_000) {
+  let t = initialMs;
+  return {
+    now: () => t,
+    advance: (deltaMs) => { t += deltaMs; return t; },
+    set: (nextMs) => { t = nextMs; return t; },
+  };
+}
+
+describe('parseVlmPostureVerdict & buildHomeworkParentSummary', () => {
+  it('parses plain JSON, fenced JSON, prose-wrapped JSON, objects, and natural CN/EN keywords', () => {
+    assert.deepEqual(
+      parseVlmPostureVerdict('{"status":"slouching","reason":"头离桌面太近"}'),
+      { status: 'slouching', reason: '头离桌面太近' },
+    );
+
+    assert.deepEqual(
+      parseVlmPostureVerdict('```json\n{"status":"distracted","reason":"在玩手机"}\n```'),
+      { status: 'distracted', reason: '在玩手机' },
+    );
+
+    assert.deepEqual(
+      parseVlmPostureVerdict('分析结论如下：{"status":"away","reason":"座位空着"} 以上。'),
+      { status: 'away', reason: '座位空着' },
+    );
+
+    assert.deepEqual(
+      parseVlmPostureVerdict({ status: 'focused', reason: 'upright' }),
+      { status: 'focused', reason: 'upright' },
+    );
+
+    assert.equal(parseVlmPostureVerdict('孩子趴在桌子上低头写字').status, 'slouching');
+    assert.equal(parseVlmPostureVerdict('画面里无人，孩子已经离座了').status, 'away');
+    assert.equal(parseVlmPostureVerdict('孩子正在玩玩具，明显走神了').status, 'distracted');
+    assert.equal(parseVlmPostureVerdict('孩子坐姿端正，正在专心写作业').status, 'focused');
+    assert.equal(parseVlmPostureVerdict('孩子没有低头也没有走神，坐姿挺直专心写作业').status, 'focused');
+    assert.equal(parseVlmPostureVerdict('Child is slouching over the desk').status, 'slouching');
+    assert.equal(parseVlmPostureVerdict('Not slouching, sitting upright and studying').status, 'focused');
+    assert.equal(parseVlmPostureVerdict('Desk is empty, nobody visible').status, 'away');
+    assert.equal(parseVlmPostureVerdict('Child is away from the desk').status, 'away');
+    assert.equal(parseVlmPostureVerdict('Student is distracted looking away').status, 'distracted');
+    assert.equal(parseVlmPostureVerdict('Child is looking away from the book').status, 'distracted');
+
+    assert.deepEqual(parseVlmPostureVerdict(''), { status: 'unknown', reason: '' });
+    assert.deepEqual(parseVlmPostureVerdict(null), { status: 'unknown', reason: '' });
+    assert.equal(parseVlmPostureVerdict('画面太模糊看不清楚').status, 'unknown');
+    assert.equal(parseVlmPostureVerdict('{"status":"invalid_xyz","reason":"unclear"}').status, 'unknown');
+  });
+
+  it('formats a warm plain-text parent summary with NO images/URLs and deduplicated questions', () => {
+    const questions = [
+      '三乘以七怎么算呀？',
+      '三乘以七怎么算呀？',
+      '看这张图 https://example.com/photo.jpg data:image/jpeg;base64,AAAA1234',
+      ...Array.from({ length: 12 }, (_, i) => `第${i + 1}道应用题怎么做？${'很长'.repeat(60)}`),
+    ];
+    const summary = buildHomeworkParentSummary({
+      subject: '数学 https://evil.test/x.png',
+      totalFocusMs: 50 * 60_000,
+      completedPomodoros: 2,
+      stars: 2,
+      detectionMode: 'local_onnx',
+      postureStats: { good: 18, total: 20 },
+      reminderCounts: { slouching: 2, distracted: 1, away: 0 },
+      questions,
+    });
+
+    assert.match(summary, /陪写作业小结（数学/);
+    assert.match(summary, /50 分钟/);
+    assert.match(summary, /2 轮/);
+    assert.match(summary, /2 ⭐/);
+    assert.match(summary, /本地 ONNX \+ 云端复核/);
+    assert.match(summary, /坐姿良好率：90%/);
+    assert.match(summary, /坐姿提醒 2 次/);
+    assert.match(summary, /专注提醒 1 次/);
+    assert.match(summary, /离座提醒 0 次/);
+    assert.match(summary, /孩子提问记录（10 条）/);
+    assert.doesNotMatch(summary, /https?:\/\//i);
+    assert.doesNotMatch(summary, /data:image/i);
+
+    const timerOnlySummary = buildHomeworkParentSummary({
+      totalFocusMs: 25 * 60_000,
+      completedPomodoros: 1,
+      stars: 1,
+      detectionMode: 'timer_only',
+      reminderCounts: { slouching: 0, distracted: 0, away: 0 },
+    });
+    assert.match(timerOnlySummary, /纯番茄钟/);
+    assert.doesNotMatch(timerOnlySummary, /坐姿良好率/);
+
+    const vlmHistorySummary = buildHomeworkParentSummary({
+      totalFocusMs: 15 * 60_000,
+      completedPomodoros: 0,
+      stars: 0,
+      detectionMode: 'vlm_only',
+      postureHistory: [{ status: 'focused' }, { status: 'slouching' }],
+    });
+    assert.match(vlmHistorySummary, /视觉定时守护/);
+    assert.match(vlmHistorySummary, /坐姿良好率：50%/);
+  });
+
+  it('exports strictness levels and Socratic prompt hint constants', () => {
+    assert.deepEqual(HOMEWORK_STRICTNESS_LEVELS, ['gentle', 'balanced', 'strict']);
+    assert.equal(Object.isFrozen(HOMEWORK_STRICTNESS_LEVELS), true);
+    assert.match(HOMEWORK_SOCRATIC_PROMPT_HINT, /不要直接给出最终答案/);
+  });
+});
+
+describe('createHomeworkController Plan B ONNX-first calibration, tiered feedback & cooldown', () => {
+  it('calibrates baseline, makes 0 VLM calls for normal frames, enforces Tier 1 silent amber -> Tier 2 short cue, and per-category cooldown', async () => {
+    const clock = makeClock(10_000);
+    const speeches = [];
+    const leds = [];
+    const stateEvents = [];
+    let vlmCalls = 0;
+    let nextLocalResult = {
+      ok: true,
+      status: 'focused',
+      needsVlmVerify: false,
+      metrics: { present: true, headY: 0.30, shoulderY: 0.52, headToShoulderDrop: 0.22, shoulderWidth: 0.34 },
+    };
+    const seenBaselines = [];
+
+    const ctrl = createHomeworkController({
+      speakItem: async (item) => { speeches.push(item); },
+      setLed: (rgb) => { leds.push(rgb); },
+      captureFrame: async () => FAKE_JPEG,
+      postureDetector: {
+        available: true,
+        backend: 'onnxruntime-node',
+        reason: 'ready',
+        analyzeFrame: async (_jpeg, opts) => {
+          seenBaselines.push(opts.baseline);
+          return nextLocalResult;
+        },
+      },
+      verifyWithVlm: async () => {
+        vlmCalls += 1;
+        return { status: 'distracted', reason: 'should not be called' };
+      },
+      onStateChange: (snap) => { stateEvents.push(snap); },
+      calibrationDelayMs: 5,
+      calibrationFrames: 2,
+      localCheckIntervalMs: 60_000,
+      vlmCheckIntervalMs: 50_000,
+      debounceCountLocal: 3,
+      debounceCountVlm: 2,
+      reminderCooldownMs: 4 * 60_000,
+      tickIntervalMs: 60_000,
+      now: clock.now,
+    });
+
+    try {
+      const startRes = await ctrl.start({ focusMinutes: 120, breakMinutes: 0, strictness: 'invalid', subject: '语文' });
+      assert.equal(startRes.ok, true);
+      assert.equal(startRes.alreadyActive, false);
+      assert.equal(ctrl.isActive(), true);
+
+      // Duplicate start returns alreadyActive without resetting.
+      const dupRes = await ctrl.start({ focusMinutes: 10 });
+      assert.equal(dupRes.ok, true);
+      assert.equal(dupRes.alreadyActive, true);
+
+      const st = ctrl.getState();
+      assert.equal(st.phase, 'focus');
+      assert.equal(st.focusMinutes, 60); // clamped 5..60
+      assert.equal(st.breakMinutes, 1);  // clamped 1..20
+      assert.equal(st.strictness, 'balanced');
+      assert.equal(st.detectionMode, 'local_onnx');
+      assert.equal(st.postureBackend, 'onnxruntime-node');
+      assert.equal(st.postureReason, 'ready');
+      assert.equal(st.calibrated, true);
+      assert.equal(st.bannerText, '专心写作业 ✨');
+      assert.equal(st.bannerTone, 'good');
+
+      // Calibrating LED -> Focus LED, opening prompt spoken once.
+      assert.deepEqual(leds[0], { red: 0, green: 90, blue: 150 });
+      assert.deepEqual(leds[1], { red: 0, green: 96, blue: 56 });
+      assert.equal(speeches.length, 1);
+      assert.match(speeches[0].text, /标定坐姿/);
+
+      // Focused frames: 0 VLM calls, baseline passed into detector.
+      speeches.length = 0;
+      leds.length = 0;
+      await ctrl.runMonitorSample();
+      assert.equal(vlmCalls, 0);
+      assert.equal(seenBaselines.at(-1)?.headY, 0.30);
+      assert.equal(ctrl.getState().bannerText, '坐姿超棒 ✨');
+      assert.equal(speeches.length, 0);
+
+      // Sustained slouching: 1st & 2nd frames debounce; 3rd triggers Tier 1 SILENT amber LED only!
+      nextLocalResult = { ok: true, status: 'slouching', needsVlmVerify: false, reason: 'head_drop' };
+      const r1 = await ctrl.runMonitorSample();
+      const r2 = await ctrl.runMonitorSample();
+      assert.equal(r1.action, 'debouncing');
+      assert.equal(r2.action, 'debouncing');
+      assert.equal(speeches.length, 0);
+
+      const r3 = await ctrl.runMonitorSample();
+      assert.equal(r3.action, 'tier1_visual');
+      assert.equal(vlmCalls, 0);
+      assert.equal(speeches.length, 0, 'Tier 1 slouching MUST be silent visual amber only');
+      assert.deepEqual(leds.at(-1), { red: 140, green: 85, blue: 0 });
+      assert.equal(ctrl.getState().bannerText, '抬头挺胸哦');
+      assert.equal(ctrl.getState().bannerTone, 'warn');
+      assert.equal(ctrl.getState().reminderCounts.slouching, 0);
+
+      // Continued slouching (frames 4, 5, 6): triggers Tier 2 ultra-short spoken reminder <= 10 chars!
+      await ctrl.runMonitorSample();
+      await ctrl.runMonitorSample();
+      const r6 = await ctrl.runMonitorSample();
+      assert.equal(r6.action, 'tier2_spoken');
+      assert.equal(vlmCalls, 0);
+      assert.equal(speeches.length, 1);
+      assert.equal(speeches[0].text, '抬头挺胸哦。');
+      assert.ok(speeches[0].text.length <= 10);
+      assert.equal(ctrl.getState().reminderCounts.slouching, 1);
+
+      // Within 4-minute cooldown: another 3 slouching frames must NOT speak again!
+      clock.advance(60_000);
+      await ctrl.runMonitorSample();
+      await ctrl.runMonitorSample();
+      const rCooldown = await ctrl.runMonitorSample();
+      assert.equal(rCooldown.action, 'suppressed_cooldown');
+      assert.equal(speeches.length, 1);
+      assert.equal(ctrl.getState().reminderCounts.slouching, 1);
+
+      // Per-category cooldown: 'away' is NOT blocked by 'slouching' cooldown!
+      nextLocalResult = { ok: true, status: 'away', needsVlmVerify: false, reason: 'no_person' };
+      await ctrl.runMonitorSample();
+      await ctrl.runMonitorSample();
+      const rAway = await ctrl.runMonitorSample();
+      assert.equal(rAway.action, 'tier2_spoken');
+      assert.equal(speeches.length, 2);
+      assert.equal(speeches[1].text, '回来继续写啦。');
+      assert.ok(speeches[1].text.length <= 10);
+      assert.equal(ctrl.getState().reminderCounts.away, 1);
+      assert.equal(vlmCalls, 0);
+
+      // Focused frame resets amberWarnedForSlouch, then after 4 min cooldown slouching starts with Tier 1 again!
+      nextLocalResult = { ok: true, status: 'focused', needsVlmVerify: false };
+      await ctrl.runMonitorSample();
+      assert.deepEqual(leds.at(-1), { red: 0, green: 96, blue: 56 });
+      clock.advance(4 * 60_000);
+      nextLocalResult = { ok: true, status: 'slouching', needsVlmVerify: false };
+      await ctrl.runMonitorSample();
+      await ctrl.runMonitorSample();
+      const rTier1Again = await ctrl.runMonitorSample();
+      assert.equal(rTier1Again.action, 'tier1_visual');
+      assert.equal(speeches.length, 2);
+
+      // Another 3 slouching frames after cooldown trigger Tier 2 again.
+      await ctrl.runMonitorSample();
+      await ctrl.runMonitorSample();
+      const rTier2Again = await ctrl.runMonitorSample();
+      assert.equal(rTier2Again.action, 'tier2_spoken');
+      assert.equal(speeches.length, 3);
+      assert.equal(ctrl.getState().reminderCounts.slouching, 2);
+
+      // Rolling postureHistory is capped at 12.
+      assert.equal(ctrl.getState().postureHistory.length, 12);
+
+      // Recalibrate updates baseline while preserving remaining timer & state.
+      clock.advance(5 * 60_000);
+      const remBeforeRecal = ctrl.getState().remainingMs;
+      nextLocalResult = {
+        ok: true,
+        status: 'focused',
+        needsVlmVerify: false,
+        metrics: { present: true, headY: 0.28, shoulderY: 0.50, headToShoulderDrop: 0.22, shoulderWidth: 0.35 },
+      };
+      const recalRes = await ctrl.recalibrate();
+      assert.equal(recalRes.ok, true);
+      assert.equal(recalRes.calibrated, true);
+      assert.equal(recalRes.baseline.headY, 0.28);
+      assert.equal(ctrl.getState().phase, 'focus');
+      assert.equal(ctrl.getState().remainingMs, remBeforeRecal);
+    } finally {
+      ctrl.destroy();
+    }
+  });
+});
+
+describe('createHomeworkController Plan B selective VLM escalation', () => {
+  it('escalates ONLY needsVlmVerify frames, respects VLM cooldown, and speaks short cue after VLM debounce', async () => {
+    const clock = makeClock(50_000);
+    const speeches = [];
+    const vlmCalls = [];
+    let nextLocal = { ok: true, status: 'focused', needsVlmVerify: false, metrics: { present: true, headY: 0.31, shoulderY: 0.51 } };
+    let nextVlmReply = '{"status":"distracted","reason":"在玩笔"}';
+
+    const ctrl = createHomeworkController({
+      speakItem: async (item) => { speeches.push(item); },
+      captureFrame: async () => FAKE_JPEG,
+      postureDetector: {
+        available: true,
+        backend: 'onnxruntime-node',
+        reason: 'ready',
+        analyzeFrame: async () => nextLocal,
+      },
+      verifyWithVlm: async (_jpeg, ctx) => {
+        vlmCalls.push(ctx);
+        return nextVlmReply;
+      },
+      calibrationDelayMs: 0,
+      calibrationFrames: 1,
+      localCheckIntervalMs: 60_000,
+      vlmCheckIntervalMs: 50_000,
+      debounceCountLocal: 3,
+      debounceCountVlm: 2,
+      reminderCooldownMs: 4 * 60_000,
+      tickIntervalMs: 60_000,
+      now: clock.now,
+    });
+
+    try {
+      await ctrl.start();
+      speeches.length = 0;
+
+      // Normal focused / slouching / away never touch VLM.
+      await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 0);
+
+      // 1st distracted_suspect escalates to VLM -> streak 1 (debouncing).
+      nextLocal = { ok: true, status: 'distracted_suspect', needsVlmVerify: true, reason: 'wrists_near_face' };
+      const esc1 = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 1);
+      assert.equal(vlmCalls[0].localHint, 'wrists_near_face');
+      assert.match(vlmCalls[0].baselineNote, /headY=0\.31/);
+      assert.equal(esc1.source, 'onnx+vlm');
+      assert.equal(esc1.action, 'debouncing');
+      assert.equal(speeches.length, 0);
+
+      // Within 50s VLM cooldown -> throttled, does NOT call VLM and does NOT clear streak!
+      clock.advance(10_000);
+      const throttled = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 1);
+      assert.equal(throttled.vlmThrottled, true);
+      assert.equal(speeches.length, 0);
+
+      // After 50s cooldown -> 2nd escalation hits debounceCountVlm=2 -> speaks short cue!
+      clock.advance(40_000);
+      const esc2 = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 2);
+      assert.equal(esc2.action, 'tier2_spoken');
+      assert.equal(speeches.length, 1);
+      assert.equal(speeches[0].text, '专心写作业呀。');
+      assert.ok(speeches[0].text.length <= 10);
+      assert.equal(ctrl.getState().reminderCounts.distracted, 1);
+
+      // VLM rejects false alarm as focused -> resets streak cleanly.
+      clock.advance(50_000);
+      nextVlmReply = '孩子其实在认真看书，坐姿端正。';
+      const escFalseAlarm = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 3);
+      assert.equal(escFalseAlarm.status, 'focused');
+      assert.equal(escFalseAlarm.action, 'focused');
+      assert.equal(speeches.length, 1);
+    } finally {
+      ctrl.destroy();
+    }
+  });
+});
+
+describe('createHomeworkController Plan A VLM-only & timer_only fallbacks', () => {
+  it('runs VLM-only monitoring when postureDetector is unavailable', async () => {
+    const clock = makeClock(100_000);
+    const speeches = [];
+    let vlmCalls = 0;
+
+    const ctrl = createHomeworkController({
+      speakItem: async (item) => { speeches.push(item); },
+      captureFrame: async () => FAKE_JPEG,
+      postureDetector: { available: false, backend: 'vlm_only', reason: 'missing_model', analyzeFrame: null },
+      verifyWithVlm: async () => {
+        vlmCalls += 1;
+        return '孩子已经离开座位，画面空着。';
+      },
+      calibrationDelayMs: 0,
+      vlmCheckIntervalMs: 60_000,
+      debounceCountVlm: 2,
+      tickIntervalMs: 60_000,
+      now: clock.now,
+    });
+
+    try {
+      await ctrl.start();
+      speeches.length = 0;
+      const st = ctrl.getState();
+      assert.equal(st.detectionMode, 'vlm_only');
+      assert.equal(st.postureBackend, 'vlm_only');
+      assert.equal(st.postureReason, 'missing_model');
+
+      const r1 = await ctrl.runMonitorSample();
+      const r2 = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls, 2);
+      assert.equal(r1.source, 'vlm');
+      assert.equal(r1.action, 'debouncing');
+      assert.equal(r2.action, 'tier2_spoken');
+      assert.equal(speeches.length, 1);
+      assert.equal(speeches[0].text, '回来继续写啦。');
+    } finally {
+      ctrl.destroy();
+    }
+  });
+
+  it('falls back cleanly to timer_only when neither detector nor VLM exists', async () => {
+    const ctrl = createHomeworkController({
+      calibrationDelayMs: 0,
+      tickIntervalMs: 60_000,
+    });
+    try {
+      await ctrl.start();
+      assert.equal(ctrl.getState().detectionMode, 'timer_only');
+      const res = await ctrl.runMonitorSample();
+      assert.deepEqual(res, { skipped: true, reason: 'timer_only' });
+    } finally {
+      ctrl.destroy();
+    }
+  });
+});
+
+describe('createHomeworkController Pomodoro cycle, pause/resume, and transitions', () => {
+  it('preserves remainingMs across pause/resume, awards stars on focus end, and transitions break -> focus', async () => {
+    const clock = makeClock(1_000_000);
+    const speeches = [];
+    const leds = [];
+
+    const ctrl = createHomeworkController({
+      speakItem: async (item) => { speeches.push(item); },
+      setLed: (rgb) => { leds.push(rgb); },
+      calibrationDelayMs: 0,
+      tickIntervalMs: 12,
+      now: clock.now,
+    });
+
+    try {
+      await ctrl.start({ focusMinutes: 5, breakMinutes: 5 });
+      speeches.length = 0;
+      leds.length = 0;
+
+      // Focus for 2 minutes, then pause.
+      clock.advance(2 * 60_000);
+      const pauseRes = ctrl.pause();
+      assert.equal(pauseRes.ok, true);
+      assert.equal(ctrl.getState().phase, 'paused');
+      assert.equal(ctrl.getState().remainingMs, 3 * 60_000);
+      assert.equal(ctrl.getState().totalFocusMs, 2 * 60_000);
+
+      // Idle time while paused does not burn timer or inflate totalFocusMs.
+      clock.advance(10 * 60_000);
+      assert.equal(ctrl.getState().remainingMs, 3 * 60_000);
+      assert.equal(ctrl.getState().totalFocusMs, 2 * 60_000);
+
+      // Resume restores phaseEndsAt accurately.
+      const resumeRes = ctrl.resume();
+      assert.equal(resumeRes.ok, true);
+      assert.equal(ctrl.getState().phase, 'focus');
+      assert.equal(ctrl.getState().remainingMs, 3 * 60_000);
+
+      // Finish remaining 3 minutes -> Pomodoro completes!
+      clock.advance(3 * 60_000);
+      await waitMs(35);
+
+      const afterFocus = ctrl.getState();
+      assert.equal(afterFocus.phase, 'break');
+      assert.equal(afterFocus.postureStatus, 'break');
+      assert.equal(afterFocus.stars, 1);
+      assert.equal(afterFocus.completedPomodoros, 1);
+      assert.equal(afterFocus.totalFocusMs, 5 * 60_000);
+      assert.equal(afterFocus.bannerTone, 'celebrate');
+      assert.match(afterFocus.bannerText, /小红花/);
+      assert.deepEqual(leds.at(-1), { red: 0, green: 160, blue: 64 });
+      assert.equal(speeches.length, 1);
+      assert.equal(speeches[0].emotion, 'happy');
+      assert.match(speeches[0].text, /休息五分钟/);
+
+      // Break countdown finishes -> transitions into next focus round!
+      clock.advance(5 * 60_000);
+      await waitMs(35);
+
+      const nextFocus = ctrl.getState();
+      assert.equal(nextFocus.phase, 'focus');
+      assert.equal(nextFocus.stars, 1);
+      assert.equal(nextFocus.completedPomodoros, 1);
+      assert.equal(speeches.length, 2);
+      assert.match(speeches[1].text, /继续下一轮/);
+
+      // Manual break & manual next focus.
+      assert.equal(ctrl.startBreak({ speakAnnouncement: false }).state.phase, 'break');
+      assert.equal(ctrl.startNextFocus({ speakAnnouncement: false }).state.phase, 'focus');
+    } finally {
+      ctrl.destroy();
+    }
+  });
+});
+
+describe('createHomeworkController AudioFocus, Socratic hint, questions, cancellation & stop summary', () => {
+  it('handles AudioFocus pause/resume, Socratic prompt hint, question dedupe/cap, and plain-text parent summary on stop', async () => {
+    const clock = makeClock(2_000_000);
+    const speeches = [];
+    const leds = [];
+    const postedSummaries = [];
+    const stageUpdates = [];
+    let abortedSpeech = false;
+
+    const ctrl = createHomeworkController({
+      speakItem: async ({ text, emotion, signal }) => {
+        speeches.push({ text, emotion });
+        if (text === '抬头挺胸哦。') {
+          await new Promise((resolve) => {
+            if (signal?.aborted) { abortedSpeech = true; resolve(); return; }
+            signal?.addEventListener('abort', () => { abortedSpeech = true; resolve(); }, { once: true });
+          });
+        }
+      },
+      setLed: (rgb) => { leds.push(rgb); },
+      captureFrame: async () => FAKE_JPEG,
+      postureDetector: {
+        available: true,
+        backend: 'onnxruntime-node',
+        analyzeFrame: async () => ({ ok: true, status: 'slouching', needsVlmVerify: false, metrics: { present: true, headY: 0.3, shoulderY: 0.5 } }),
+      },
+      postParentSummary: async (summary, snap) => { postedSummaries.push({ summary, snap }); },
+      onStateChange: (snap) => { stageUpdates.push(snap); },
+      calibrationDelayMs: 0,
+      calibrationFrames: 1,
+      localCheckIntervalMs: 60_000,
+      debounceCountLocal: 1,
+      reminderCooldownMs: 0,
+      tickIntervalMs: 60_000,
+      now: clock.now,
+    });
+
+    try {
+      // Idle behavior.
+      assert.equal(ctrl.getPromptHint(), '');
+      assert.equal(ctrl.recordQuestion('还没开始的问题'), false);
+
+      await ctrl.start({ focusMinutes: 25, subject: '英语' });
+      assert.equal(ctrl.getPromptHint(), HOMEWORK_SOCRATIC_PROMPT_HINT);
+
+      // Question recording: trims, truncates >120 chars, dedupes case-insensitively, caps at 20.
+      assert.equal(ctrl.recordQuestion('   '), false);
+      assert.equal(ctrl.recordQuestion('Apple怎么拼写？'), true);
+      assert.equal(ctrl.recordQuestion('apple怎么拼写？'), false);
+      const longQ = 'A'.repeat(160);
+      assert.equal(ctrl.recordQuestion(longQ), true);
+      for (let i = 0; i < 25; i += 1) ctrl.recordQuestion(`问题编号 ${i + 1}`);
+      assert.equal(ctrl.getState().questionsCount, 20);
+
+      // Trigger Tier 1 then Tier 2 in-flight speech, then preempt via setFocusPaused(true)!
+      await ctrl.runMonitorSample(); // Tier 1 silent amber
+      const tier2Promise = ctrl.runMonitorSample(); // Tier 2 speech blocks on abort signal
+      await waitMs(5);
+      ctrl.setFocusPaused(true);
+      await tier2Promise;
+      assert.equal(abortedSpeech, true);
+      assert.equal(ctrl.isActive(), true, 'Homework must stay quietly active during DIALOG focus pause');
+
+      // Monitor sample skips while focusPaused.
+      const pausedSample = await ctrl.runMonitorSample();
+      assert.deepEqual(pausedSample, { skipped: true, reason: 'focus_paused' });
+
+      // Resume audio focus and stop session.
+      ctrl.setFocusPaused(false);
+      clock.advance(10 * 60_000);
+      const stopRes = await ctrl.stop();
+      assert.equal(stopRes.ok, true);
+      assert.equal(ctrl.isActive(), false);
+      assert.equal(ctrl.getPromptHint(), '');
+      assert.equal(ctrl.getState().phase, 'idle');
+      assert.equal(ctrl.getState().lastSummary, stopRes.summary);
+      assert.deepEqual(leds.at(-1), { red: 0, green: 0, blue: 0 });
+      assert.equal(stageUpdates.at(-1), null);
+      assert.equal(postedSummaries.length, 1);
+      assert.match(postedSummaries[0].summary, /陪写作业小结（英语）/);
+      assert.match(postedSummaries[0].summary, /10 分钟/);
+      assert.match(postedSummaries[0].summary, /Apple怎么拼写？/);
+      assert.ok(postedSummaries[0].snap.questions[1].length <= 120);
+      assert.doesNotMatch(postedSummaries[0].summary, /https?:\/\/|data:image/i);
+      assert.match(speeches.at(-1).text, /爸爸妈妈/);
+
+      // Second stop is idempotent and does not re-post summary.
+      const secondStop = await ctrl.stop();
+      assert.equal(secondStop.alreadyIdle, true);
+      assert.equal(postedSummaries.length, 1);
+    } finally {
+      ctrl.destroy();
+    }
+  });
+
+  it('aborts mid-calibration stop() cleanly without entering focus or leaking timers, and catches postParentSummary errors', async () => {
+    const leds = [];
+    const stageUpdates = [];
+    const warnings = [];
+    let speechAborted = false;
+
+    const ctrl = createHomeworkController({
+      speakItem: async ({ signal }) => {
+        await new Promise((resolve) => {
+          if (signal?.aborted) { speechAborted = true; resolve(); return; }
+          signal?.addEventListener('abort', () => { speechAborted = true; resolve(); }, { once: true });
+        });
+      },
+      setLed: (rgb) => { leds.push(rgb); },
+      postParentSummary: async () => { throw new Error('network down'); },
+      onStateChange: (snap) => { stageUpdates.push(snap); },
+      calibrationDelayMs: 5000,
+      tickIntervalMs: 15,
+      logger: { warn: (...args) => warnings.push(args.join(' ')) },
+    });
+
+    const startPromise = ctrl.start({ focusMinutes: 25 });
+    await waitMs(10);
+    assert.equal(ctrl.getState().phase, 'calibrating');
+
+    const stopRes = await ctrl.stop({ postSummary: true, speakGoodbye: false });
+    const startRes = await startPromise;
+
+    assert.equal(stopRes.ok, true);
+    assert.equal(startRes.ok, false);
+    assert.equal(startRes.aborted, true);
+    assert.equal(speechAborted, true);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /network down/);
+    assert.equal(ctrl.isActive(), false);
+    assert.equal(ctrl.getState().phase, 'idle');
+    assert.deepEqual(leds.at(-1), { red: 0, green: 0, blue: 0 });
+    assert.equal(stageUpdates.at(-1), null);
+
+    // Wait briefly to confirm no stray calibration continuation or timer flips state back to focus.
+    await waitMs(40);
+    assert.equal(ctrl.getState().phase, 'idle');
+  });
+
+  it('respects getFocusSignal() abort and keeps Pomodoro progression silent while focusPaused', async () => {
+    const clock = makeClock(3_000_000);
+    const speeches = [];
+    const focusCtrl = new AbortController();
+    focusCtrl.abort();
+
+    const ctrl = createHomeworkController({
+      speakItem: async (item) => { speeches.push(item); },
+      getFocusSignal: () => focusCtrl.signal,
+      calibrationDelayMs: 0,
+      tickIntervalMs: 12,
+      now: clock.now,
+    });
+
+    try {
+      await ctrl.start({ focusMinutes: 5, breakMinutes: 5 });
+      assert.equal(speeches.length, 0, 'Pre-aborted focus signal must suppress speech');
+
+      ctrl.setFocusPaused(true);
+      clock.advance(5 * 60_000);
+      await waitMs(35);
+      assert.equal(ctrl.getState().phase, 'break');
+      assert.equal(ctrl.getState().stars, 1);
+      assert.equal(speeches.length, 0, 'Pomodoro transition while focusPaused must not interrupt child');
+    } finally {
+      ctrl.destroy();
+    }
+  });
+});

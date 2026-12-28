@@ -1,3 +1,5 @@
+import { renderStageHomeworkCss, renderStageHomeworkJs } from './stageHomeworkFragment.mjs';
+
 export const STAGE_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https: http: data:; media-src 'self' https: http:; connect-src 'self' ws: wss:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
 
@@ -215,7 +217,7 @@ html, body {
   .seat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .markdown-stage { padding: 18px; }
 }
-`;
+` + renderStageHomeworkCss();
 }
 
 export function renderStageJs() {
@@ -228,12 +230,12 @@ export function renderStageJs() {
   const unlockOverlay = $('unlock-overlay'), unlockBtn = $('unlock-btn');
   const KIND_LABELS = {
     idle: '待机', subtitle: '实时字幕', video: '视频播放',
-    image: '图片展示', markdown: '图文看板', werewolf: '狼人杀圆桌', camera: '实时摄像头',
+    image: '图片展示', markdown: '图文看板', werewolf: '狼人杀圆桌', camera: '实时摄像头', homework: '陪写作业',
   };
-  let ws = null, wsConnected = false, everOpened = false, connectFailed = false, reconnectDelay = 1000, mediaUnlocked = false, activeVideo = null, activeCameraImg = null, cameraHudDot = null, cameraHudText = null, cameraEmptyEl = null, cameraFrameLoaded = false, cameraNeedsReconnect = false, cameraRetryTimer = null, clockEl = null, dateEl = null, idleHintEl = null;
+  let ws = null, wsConnected = false, everOpened = false, connectFailed = false, reconnectDelay = 1000, mediaUnlocked = false, activeVideo = null, activeCameraImg = null, cameraHudDot = null, cameraHudText = null, cameraEmptyEl = null, cameraFrameLoaded = false, cameraNeedsReconnect = false, cameraRetryTimer = null, clockEl = null, dateEl = null, idleHintEl = null, hwTimerEl = null;
   let currentState = {
     kind: 'idle', title: '', text: '', url: '', autoplay: true, muted: true, paused: false,
-    subtitle: { author: '', text: '', emotion: 'neutral', seatNumber: 0 }, werewolf: null, session: null,
+    subtitle: { author: '', text: '', emotion: 'neutral', seatNumber: 0 }, werewolf: null, homework: null, session: null,
     hardware: { connected: false, reachable: null, lastSeenAt: '' },
     camera: { streaming: false, active: false, viewers: 0, fps: 0, lastFrameAt: '' },
   };
@@ -283,6 +285,9 @@ export function renderStageJs() {
   }
 
   function updateClock() {
+    if (hwTimerEl && currentState.kind === 'homework' && currentState.homework) {
+      hwTimerEl.textContent = formatHomeworkClock(currentState.homework);
+    }
     if (!clockEl || !dateEl) return;
     const now = new Date();
     const pad = (n) => String(n).padStart(2, '0');
@@ -293,6 +298,12 @@ export function renderStageJs() {
   function sendHumanAction(text) {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'stage.human_action', text: String(text || '') }));
+    }
+  }
+
+  function sendHomeworkControl(action) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'stage.homework_control', action: String(action || '') }));
     }
   }
 
@@ -554,17 +565,18 @@ export function renderStageJs() {
     }
     stageMain.appendChild(wrap);
   }
-
+${renderStageHomeworkJs()}
   function renderMain() {
     teardownCameraFeed();
     activeVideo = null;
     clockEl = null;
     dateEl = null;
+    hwTimerEl = null;
     clearChildren(stageMain);
     renderTopbar();
     const views = {
       subtitle: renderSubtitleFocus, video: renderVideo, image: renderImage,
-      markdown: renderMarkdown, werewolf: renderWerewolf, camera: renderCamera,
+      markdown: renderMarkdown, werewolf: renderWerewolf, camera: renderCamera, homework: renderHomework,
     };
     (views[currentState.kind] || renderIdle)();
     renderSubtitleBar();
@@ -606,6 +618,11 @@ export function renderStageJs() {
     } else if (msg.type === 'stage.werewolf') {
       if (msg.state) currentState = msg.state;
       else if (msg.werewolf) currentState.werewolf = msg.werewolf;
+      renderMain();
+    } else if (msg.type === 'stage.homework') {
+      if (msg.state) currentState = msg.state;
+      else if (msg.homework) { currentState.homework = msg.homework; currentState.kind = 'homework'; }
+      else { currentState.homework = null; if (currentState.kind === 'homework') currentState.kind = 'idle'; }
       renderMain();
     } else if (msg.type === 'stage.control') {
       if (msg.state) currentState = msg.state;

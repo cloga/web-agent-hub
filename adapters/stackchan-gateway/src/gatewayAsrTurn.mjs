@@ -81,6 +81,7 @@ export function createGatewayAsrTurnHandler({
   hubClient,
   werewolf,
   unbindWerewolf,
+  homework = null,
   clearWerewolfUi,
   clearStaleWerewolfUi,
   audioFocus,
@@ -353,7 +354,7 @@ export function createGatewayAsrTurnHandler({
         return;
       }
 
-      const layer1Cmd = parseLayer1VoiceCommand(transcript, { sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl });
+      const layer1Cmd = parseLayer1VoiceCommand(transcript, { sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl, homeworkActive: Boolean(homework?.isActive?.()) });
       if (speakerMatch?.shouldDrop && !(layer1Cmd.matched && layer1Cmd.type === 'voiceprint')) {
         if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
         else hardwareCtrl.setFeedbackState(device, 'idle');
@@ -368,7 +369,7 @@ export function createGatewayAsrTurnHandler({
 
       if (layer1Cmd.matched) {
         await executeLayer1VoiceCommand(layer1Cmd, {
-          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, lastUplinkWav: uplinkWav,
+          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, lastUplinkWav: uplinkWav,
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume, speakToDevice, buildEmotionMessage,
           setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'),
         });
@@ -396,6 +397,9 @@ export function createGatewayAsrTurnHandler({
         volume: hardwareCtrl.getVolume(),
         isDeepOrTool: turnExec.effectivePreset === 'deep' || turnExec.toolEscaped,
       }) || null;
+      const hwPromptHint = homework?.isActive?.() ? (homework.getPromptHint?.() || '') : '';
+      if (homework?.isActive?.()) homework.recordQuestion?.(transcript);
+      const combinedPresetHint = [turnExec.promptHint, hwPromptHint].filter(Boolean).join('\n');
       const dispatched = await dispatchTurnWithPhaseFollow({
         sessionId: resolved.sessionId,
         keyframes,
@@ -405,7 +409,7 @@ export function createGatewayAsrTurnHandler({
             speakerCount: sttResult?.speakerCount || 0,
             formattedText: sttResult?.formattedText || '',
             speakerName: speakerMatch?.speakerName || '',
-            presetHint: turnExec.promptHint,
+            presetHint: combinedPresetHint,
           }),
           executionMode: turnExec.executionMode,
           ...(cb?.model ? { model: cb.model } : {}),

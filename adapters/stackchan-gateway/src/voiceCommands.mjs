@@ -34,6 +34,7 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'voiceprint', title: '声纹管理', examples: Object.freeze(['记住我的声音，我是主人', '开启声纹过滤', '关闭声纹过滤', '清空声纹']) }),
     Object.freeze({ id: 'voice_help', title: '口令帮助', examples: Object.freeze(['你会哪些口令', '语音帮助', '怎么录声纹']) }),
     Object.freeze({ id: 'speed_preset', title: '响应速度模式', examples: Object.freeze(['快速模式', '均衡模式', '深入思考模式']) }),
+    Object.freeze({ id: 'homework', title: '陪写作业模式', examples: Object.freeze(['开始写作业', '开始写作业20分钟', '休息一下', '写完了']) }),
     Object.freeze({ id: 'werewolf_control', title: '狼人杀模式', examples: Object.freeze(['玩狼人杀', '退出狼人杀']) }),
   ]),
   layer2: Object.freeze([
@@ -85,6 +86,7 @@ export function parseLayer1VoiceCommand(transcript, {
   sessionRouter = null,
   parseSpeechVoiceCommand = null,
   parseStageVoiceControl = null,
+  homeworkActive = false,
 } = {}) {
   if (typeof transcript !== 'string') return { matched: false };
   const cleaned = transcript.trim().replace(/[。！？!?.，,；;\s]+$/u, '');
@@ -135,6 +137,24 @@ export function parseLayer1VoiceCommand(transcript, {
     }
     if (/^(?:我们来)?(?:玩|开始|进入|打开)\s*狼人杀$/iu.test(cleaned)) {
       return { matched: true, command: 'werewolf_control', action: 'start' };
+    }
+    const hwStartMatch = cleaned.match(/^(?:请|帮我)?(?:(?:陪我|开始|进入|打开)(?:写作业|做作业|陪读)(?:模式)?)\s*(?:([0-9一二两三四五六七八九十]{1,3})\s*分钟?)?$/u);
+    if (hwStartMatch) {
+      const parsedMins = hwStartMatch[1] ? parseVolumeNumber(hwStartMatch[1]) : null;
+      const focusMinutes = parsedMins !== null && parsedMins >= 5 && parsedMins <= 60 ? parsedMins : undefined;
+      return { matched: true, command: 'homework', type: 'homework', action: 'start', ...(focusMinutes ? { focusMinutes } : {}) };
+    }
+    if (/^(?:退出|结束|关闭)\s*(?:写作业|做作业|陪读)(?:模式)?$/u.test(cleaned) || (homeworkActive && /^(?:作业)?写完了[呀啊啦吧]*$/u.test(cleaned))) {
+      return { matched: true, command: 'homework', type: 'homework', action: 'stop' };
+    }
+    if (homeworkActive && /^(?:休息一下|我要休息|休息一会儿|暂停写作业)[呀啊吧]*$/u.test(cleaned)) {
+      return { matched: true, command: 'homework', type: 'homework', action: 'break' };
+    }
+    if (homeworkActive && /^(?:继续写作业|回来写作业|开始下一轮)[呀啊吧]*$/u.test(cleaned)) {
+      return { matched: true, command: 'homework', type: 'homework', action: 'resume' };
+    }
+    if (homeworkActive && /^(?:还有多久|作业进度|几颗星|几朵花)[呀啊吗呢]*$/u.test(cleaned)) {
+      return { matched: true, command: 'homework', type: 'homework', action: 'status' };
     }
     if (/^(?:看我|看着我|看这边|面向我|转过来看我|找我|朝向我)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'gaze', type: 'gaze', action: 'track' };
@@ -213,6 +233,7 @@ export async function executeLayer1VoiceCommand(cmd, {
   stage,
   werewolf,
   unbindWerewolf,
+  homework,
   audioFocus,
   sessionRouter,
   hubClient,
@@ -431,6 +452,47 @@ export async function executeLayer1VoiceCommand(cmd, {
         : '我支持这些本地快口令：模式说「快速模式、均衡模式、深入思考模式」；声纹说「记住我的声音，我是你的名字」或「开启声纹过滤」；控制说「大声点、小声点、换个音色、看我、回正、暂停、继续、新开对话」；想玩游戏直接说「玩狼人杀」。';
       await speakToDevice(device, text, { emotion: 'happy', signal });
       return true;
+    }
+    case 'homework': {
+      if (!homework) {
+        await speakToDevice(device, '当前网关未启用陪写作业模式。', { emotion: 'neutral', signal });
+        return true;
+      }
+      if (cmd.action === 'start') {
+        if (homework.isActive()) {
+          await speakToDevice(device, '已经在陪写作业模式里啦，继续加油哦。', { emotion: 'happy', signal });
+          return true;
+        }
+        await speakToDevice(device, '开始写作业啦，坐直看我一下，三秒标定坐姿哦。', { emotion: 'happy', signal });
+        const res = await homework.startHomework({ speakPrompt: false, ...(cmd.focusMinutes ? { focusMinutes: cmd.focusMinutes } : {}) });
+        if (!res?.ok && !res?.aborted) await speakToDevice(device, `开启陪写作业失败：${res?.error || '未知错误'}`, { emotion: 'sad', signal });
+        return true;
+      }
+      if (cmd.action === 'break') {
+        await homework.controlHomework({ action: 'break', speakAnnouncement: false });
+        await speakToDevice(device, '好呀，先休息放松一下吧！', { emotion: 'happy', signal });
+        return true;
+      }
+      if (cmd.action === 'resume') {
+        await homework.controlHomework({ action: 'resume', speakAnnouncement: false });
+        await speakToDevice(device, '好，我们继续专注写作业吧！', { emotion: 'happy', signal });
+        return true;
+      }
+      if (cmd.action === 'stop') {
+        await homework.stopHomework({ speakGoodbye: false });
+        await speakToDevice(device, '辛苦啦！今天真棒，已经把小结发给爸爸妈妈了。', { emotion: 'happy', signal });
+        return true;
+      }
+      if (cmd.action === 'status') {
+        const st = homework.getState();
+        const mins = Math.max(1, Math.ceil((st.remainingMs || 0) / 60_000));
+        const msg = st.phase === 'break'
+          ? `休息还剩约 ${mins} 分钟，已获得 ${st.stars || 0} 朵小红花。`
+          : `本轮专注还剩约 ${mins} 分钟，已获得 ${st.stars || 0} 朵小红花，继续加油哦。`;
+        await speakToDevice(device, msg, { emotion: 'happy', signal });
+        return true;
+      }
+      return false;
     }
     case 'werewolf_control': {
       if (cmd.action === 'stop') {

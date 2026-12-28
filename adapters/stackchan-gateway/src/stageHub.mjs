@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const STAGE_KINDS = Object.freeze(['idle', 'subtitle', 'video', 'image', 'markdown', 'werewolf', 'camera']);
+export const STAGE_KINDS = Object.freeze(['idle', 'subtitle', 'video', 'image', 'markdown', 'werewolf', 'camera', 'homework']);
 export const STAGE_CONTROLS = Object.freeze(['pause', 'resume', 'mute', 'unmute', 'clear', 'camera_on', 'camera_off']);
 
 const SAFE_MEDIA_FILENAME_RE = /^[a-zA-Z0-9._-]{1,128}$/;
@@ -155,6 +155,37 @@ function parseByteRange(rangeHeader, fileSize) {
   return { invalid: false, start, end: Math.min(end, fileSize - 1) };
 }
 
+function sanitizeHomeworkState(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const copy = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    if (typeof value === 'function' || typeof value === 'symbol' || value === undefined) continue;
+    if (key === 'postureHistory' && Array.isArray(value)) {
+      copy.postureHistory = value.slice(-24).map((item) => {
+        if (typeof item === 'string') return { status: item };
+        if (!item || typeof item !== 'object') return { status: '' };
+        const entry = { status: String(item.status || '') };
+        if (item.ts !== undefined) entry.ts = Number(item.ts) || 0;
+        if (item.at !== undefined) entry.at = String(item.at || '');
+        return entry;
+      });
+    } else if (Array.isArray(value)) {
+      copy[key] = value.slice(0, 32).filter((v) => v === null || ['string', 'number', 'boolean'].includes(typeof v));
+    } else if (value && typeof value === 'object') {
+      const nested = {};
+      for (const [nk, nv] of Object.entries(value)) {
+        if (nk === '__proto__' || nk === 'constructor' || nk === 'prototype') continue;
+        if (nv === null || ['string', 'number', 'boolean'].includes(typeof nv)) nested[nk] = nv;
+      }
+      copy[key] = nested;
+    } else {
+      copy[key] = value;
+    }
+  }
+  return copy;
+}
+
 export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
   const clients = new Set();
   const resolvedMediaDir = mediaDir ? path.resolve(String(mediaDir)) : '';
@@ -169,6 +200,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     paused: false,
     subtitle: { author: '', text: '', emotion: 'neutral', seatNumber: 0 },
     werewolf: null,
+    homework: null,
     session: null,
     hardware: { connected: false, reachable: null, lastSeenAt: '' },
     camera: { streaming: false, active: false, viewers: 0, fps: 0, lastFrameAt: '' },
@@ -180,6 +212,12 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
       ...state,
       subtitle: { ...state.subtitle },
       werewolf: state.werewolf ? { ...state.werewolf } : null,
+      homework: state.homework ? {
+        ...state.homework,
+        ...(Array.isArray(state.homework.postureHistory)
+          ? { postureHistory: state.homework.postureHistory.map((item) => ({ ...item })) }
+          : {}),
+      } : null,
       session: state.session && typeof state.session === 'object' ? { ...state.session } : state.session,
       hardware: { ...state.hardware },
       camera: { ...state.camera },
@@ -299,6 +337,29 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     return { ok: true, state: snapshot };
   }
 
+  function updateHomework(homeworkState) {
+    if (
+      !homeworkState
+      || typeof homeworkState !== 'object'
+      || Array.isArray(homeworkState)
+      || homeworkState.active === false
+      || homeworkState.phase === 'idle'
+    ) {
+      state.homework = null;
+      if (state.kind === 'homework') state.kind = 'idle';
+      state.updatedAt = now();
+      const snapshot = getState();
+      broadcast({ type: 'stage.state', state: snapshot });
+      return { ok: true, state: snapshot };
+    }
+    state.homework = sanitizeHomeworkState(homeworkState);
+    state.kind = 'homework';
+    state.updatedAt = now();
+    const snapshot = getState();
+    broadcast({ type: 'stage.homework', homework: snapshot.homework ? { ...snapshot.homework } : null, state: snapshot });
+    return { ok: true, state: snapshot };
+  }
+
   function serveMediaFile(filename, req, res) {
     if (!resolvedMediaDir) return sendError(res, 404, 'Stage media directory is not configured');
     if (!isSafeFilename(filename)) return sendError(res, 400, 'Invalid media filename');
@@ -392,5 +453,5 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     clients.clear();
   }
 
-  return { attachClient, getState, show, control, updateSubtitle, updateWerewolf, updateHardwareStatus, updateCameraStatus, serveMediaFile, close };
+  return { attachClient, getState, show, control, updateSubtitle, updateWerewolf, updateHomework, updateHardwareStatus, updateCameraStatus, serveMediaFile, close };
 }

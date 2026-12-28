@@ -110,6 +110,37 @@ export const MCP_TOOLS = Object.freeze([
       additionalProperties: false,
     },
   },
+  {
+    name: 'robot.homework_start',
+    description: 'Start StackChan Homework Companion mode with 3s posture calibration, Pomodoro focus/break timers, /stage companion view, and local ONNX/VLM focus coaching.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        focusMinutes: { type: 'number', description: 'Focus Pomodoro duration in minutes (5-60, default 25).' },
+        breakMinutes: { type: 'number', description: 'Break duration in minutes (1-20, default 5).' },
+        strictness: { type: 'string', description: 'Posture strictness: gentle, balanced, or strict.' },
+        subject: { type: 'string', description: 'Optional homework subject label (e.g. 数学).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'robot.homework_status',
+    description: 'Get current Homework Companion mode state (phase, remaining timer, stars, posture trend, reminders).',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'robot.homework_control',
+    description: 'Control active Homework Companion mode (pause, resume, break, calibrate, or stop with plain-text parent summary).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', description: 'Action: pause, resume, break, calibrate, or stop.' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
 ]);
 
 export function createHttpControlClient({
@@ -166,6 +197,11 @@ export function createHttpControlClient({
       request('POST', '/control/stage/show', { kind, url, title, text, autoplay, muted }),
     stageControl: ({ action } = {}) =>
       request('POST', '/control/stage/control', { action }),
+    homeworkStart: ({ focusMinutes, breakMinutes, strictness, subject } = {}) =>
+      request('POST', '/control/homework/start', { focusMinutes, breakMinutes, strictness, subject }),
+    homeworkStatus: () => request('GET', '/control/homework'),
+    homeworkControl: ({ action } = {}) =>
+      request('POST', '/control/homework/control', { action }),
   };
 }
 
@@ -206,6 +242,12 @@ export function createStackChanMcpServer({
         return client.stageShow(args);
       case 'robot.stage_control':
         return client.stageControl(args);
+      case 'robot.homework_start':
+        return client.homeworkStart(args);
+      case 'robot.homework_status':
+        return client.homeworkStatus();
+      case 'robot.homework_control':
+        return client.homeworkControl(args);
       default:
         return null;
     }

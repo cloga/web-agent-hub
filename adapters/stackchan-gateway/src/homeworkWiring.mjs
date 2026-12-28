@@ -1,0 +1,208 @@
+import { createOnnxPostureDetector, calibratePostureBaseline } from './onnxPosture.mjs';
+import { createHomeworkController, parseVlmPostureVerdict } from './homeworkBridge.mjs';
+
+const VLM_POSTURE_PROMPT =
+  '仅根据这张书桌画面判断孩子写作业状态，不要说多余的话，严格返回一行 JSON：'
+  + '{"status":"focused|slouching|distracted|away","reason":"简短原因"}。'
+  + '正常低头写字算 focused；明显趴桌或贴近桌面算 slouching；玩手机/玩具/明显东张西望算 distracted；不在座位算 away。';
+
+export function createGatewayHomeworkIntegration({
+  options = {},
+  env = process.env,
+  devices,
+  visionBuffer,
+  hardwareCtrl,
+  speak,
+  stage,
+  audioFocus,
+  AUDIO_CHANNELS,
+  hubClient,
+  sessionRouter,
+  resolveTargetSession,
+  unbindWerewolf,
+  schedulePostTurn,
+  logger = console,
+} = {}) {
+  const postureDetector = options.postureDetector || createOnnxPostureDetector({
+    modelPath: options.postureModelPath ?? env.STACKCHAN_POSTURE_MODEL,
+    enabled: options.onnxPosture ?? (env.STACKCHAN_ONNX_POSTURE !== 'false'),
+    logger,
+  });
+
+  let focusHandle = null;
+  const releaseFocus = (reason = 'stop') => {
+    if (focusHandle) {
+      focusHandle.release(reason);
+      focusHandle = null;
+    }
+  };
+
+  async function captureFrame() {
+    if (typeof options.captureHomeworkFrame === 'function') {
+      return options.captureHomeworkFrame();
+    }
+    const recent = visionBuffer?.sampleFrames?.({ seconds: 4, maxFrames: 1 }) || [];
+    if (recent.length > 0 && recent[0]?.data) return recent[0].data;
+    const targets = Array.from(devices?.values?.() || []).filter((d) => d?.conn?.readyState === 'open');
+    if (targets.length === 0 || !targets[0].mcpSupported) return null;
+    const dev = targets[0];
+    const startedAt = Date.now();
+    dev.capturingPhotoCount = (dev.capturingPhotoCount || 0) + 1;
+    try {
+      const triggered = hardwareCtrl?.requestMcpPhoto?.(dev, 'Homework posture check');
+      if (!triggered) return null;
+      const frames = await visionBuffer.waitForFrame(startedAt, { seconds: 6, maxFrames: 1, timeoutMs: 5000 });
+      return frames[0]?.data || null;
+    } catch {
+      return null;
+    } finally {
+      dev.capturingPhotoCount = Math.max(0, (dev.capturingPhotoCount || 1) - 1);
+    }
+  }
+
+  async function verifyWithVlm(jpegBuffer, { strictness = 'balanced', localHint = '' } = {}) {
+    if (typeof options.verifyHomeworkWithVlm === 'function') {
+      return options.verifyHomeworkWithVlm(jpegBuffer, { strictness, localHint });
+    }
+    if (!jpegBuffer || typeof hubClient?.uploadAttachment !== 'function' || typeof hubClient?.sendTurn !== 'function') {
+      return { status: 'unknown', reason: 'vlm_unavailable' };
+    }
+    const resolved = await resolveTargetSession();
+    if (!resolved?.ok || !resolved.sessionId) return { status: 'unknown', reason: 'no_session' };
+    const cb = typeof sessionRouter?.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
+    const attachment = await hubClient.uploadAttachment(resolved.sessionId, {
+      buffer: jpegBuffer,
+      filename: `homework-check-${Date.now()}.jpg`,
+      mime: 'image/jpeg',
+    });
+    const hintLine = localHint ? `\n本地初筛提示：${localHint}（严格度：${strictness}）` : '';
+    const { turnId } = await hubClient.sendTurn(resolved.sessionId, {
+      prompt: `${VLM_POSTURE_PROMPT}${hintLine}`,
+      attachments: [attachment],
+      executionMode: 'no_tools',
+      reasoningEffort: 'none',
+      ...(cb?.model ? { model: cb.model } : {}),
+    });
+    if (!turnId || typeof hubClient?.waitForTurnReply !== 'function') {
+      return { status: 'unknown', reason: 'no_turn' };
+    }
+    const reply = await hubClient.waitForTurnReply(resolved.sessionId, turnId, { timeoutMs: 15_000 });
+    return parseVlmPostureVerdict(reply?.content || '');
+  }
+
+  async function postParentSummary(summaryText, snapshot) {
+    if (typeof options.postHomeworkSummary === 'function') {
+      return options.postHomeworkSummary(summaryText, snapshot);
+    }
+    if (!summaryText || typeof hubClient?.sendTurn !== 'function') return { ok: false, skipped: true };
+    const resolved = await resolveTargetSession();
+    if (!resolved?.ok || !resolved.sessionId) return { ok: false, skipped: true };
+    const cb = typeof sessionRouter?.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
+    await hubClient.sendTurn(resolved.sessionId, {
+      prompt: `[StackChan 陪写作业家长小结] 请直接简短确认已收到以下陪读记录，不要改写数据或追问：\n\n${summaryText}`,
+      executionMode: 'no_tools',
+      reasoningEffort: 'none',
+      ...(cb?.model ? { model: cb.model } : {}),
+    });
+    return { ok: true };
+  }
+
+  const hasVlm = typeof options.verifyHomeworkWithVlm === 'function'
+    || (typeof hubClient?.uploadAttachment === 'function' && typeof hubClient?.sendTurn === 'function');
+
+  const controller = createHomeworkController({
+    speakItem: ({ text, emotion = 'happy', signal = null }) => speak({ text, emotion, signal }),
+    setLed: (rgb) => hardwareCtrl?.setLed?.(rgb),
+    captureFrame,
+    postureDetector,
+    calibrateBaseline: calibratePostureBaseline,
+    verifyWithVlm: hasVlm ? verifyWithVlm : null,
+    postParentSummary,
+    onStateChange: (snapshot) => {
+      stage?.updateHomework?.(snapshot);
+    },
+    getFocusSignal: () => audioFocus?.getActiveSignal?.(AUDIO_CHANNELS.CONTENT) || null,
+    ...(options.homework && typeof options.homework === 'object' ? options.homework : {}),
+    logger,
+  });
+
+  async function startHomework(opts = {}) {
+    if (typeof unbindWerewolf === 'function') unbindWerewolf();
+    if (!focusHandle && audioFocus && AUDIO_CHANNELS) {
+      focusHandle = audioFocus.acquire(AUDIO_CHANNELS.CONTENT, {
+        owner: 'homework',
+        onFocusChange: (focus) => controller.setFocusPaused(focus !== 'foreground'),
+      });
+      controller.setFocusPaused(focusHandle.getFocus() !== 'foreground');
+    }
+    const res = await controller.start(opts);
+    if (!controller.isActive()) releaseFocus('start_aborted');
+    return res;
+  }
+
+  async function stopHomework(opts = {}) {
+    const res = await controller.stop(opts);
+    releaseFocus('stop');
+    schedulePostTurn?.('homework_end');
+    return res;
+  }
+
+  async function controlHomework({ action = '', ...rest } = {}) {
+    const clean = String(action || '').trim().toLowerCase();
+    switch (clean) {
+      case 'start':
+        return startHomework(rest);
+      case 'pause':
+        return controller.pause();
+      case 'resume': {
+        const st = controller.getState();
+        if (st.phase === 'break') return controller.startNextFocus(rest);
+        return controller.resume();
+      }
+      case 'break':
+        return controller.startBreak(rest);
+      case 'calibrate':
+      case 'recalibrate':
+        return controller.recalibrate();
+      case 'stop':
+        return stopHomework(rest);
+      default:
+        return { ok: false, error: `Unsupported homework action: ${clean || '(empty)'}. Expected start|pause|resume|break|calibrate|stop.` };
+    }
+  }
+
+  async function handleHttpControl(method, pathname, body) {
+    if (method === 'GET' && pathname === '/control/homework') {
+      return { handled: true, result: { ok: true, ...controller.getState() } };
+    }
+    if (method === 'POST' && pathname === '/control/homework/start') {
+      return { handled: true, result: await startHomework(body || {}) };
+    }
+    if (method === 'POST' && pathname === '/control/homework/control') {
+      return { handled: true, result: await controlHomework(body || {}) };
+    }
+    return { handled: false };
+  }
+
+  function destroy() {
+    releaseFocus('shutdown');
+    controller.destroy();
+    if (typeof postureDetector?.close === 'function') {
+      void Promise.resolve(postureDetector.close()).catch(() => {});
+    }
+  }
+
+  return {
+    controller,
+    postureDetector,
+    isActive: () => controller.isActive(),
+    getState: () => controller.getState(),
+    getPromptHint: () => controller.getPromptHint(),
+    recordQuestion: (q) => controller.recordQuestion(q),
+    startHomework,
+    stopHomework,
+    controlHomework,
+    handleHttpControl,
+    destroy,
+  };
+}
