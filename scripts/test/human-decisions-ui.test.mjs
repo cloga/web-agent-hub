@@ -490,12 +490,16 @@ test('HumanDecisionsUi handles work_order_l3 one-click SHA-bound approval, confl
   const reworkReq = requests.find((r) => r.url === '/api/super-master/work-orders/wo_42/decision');
   assert.ok(reworkReq, 'POST to work-order decision endpoint should be sent');
   assert.equal(reworkReq.method, 'POST');
-  assert.equal(reworkReq.body.action, 'rework');
+  assert.equal(reworkReq.body.action, 'reject_rework');
   assert.equal(reworkReq.body.approvedHeadSha, undefined);
   assert.equal(reworkReq.body.roomId, 'room_chief_1');
   assert.equal(reworkReq.body.expectedUpdatedAt, '2026-12-28T14:00:00.000Z');
   assert.equal(reworkReq.body.expectedDecisionVersion, 3);
-  assert.match(reworkReq.body.idempotencyKey, /^hd_wo_wo_42_rework_\d+$/);
+  assert.equal(reworkReq.body.note, '在待你拍板中退回修改');
+  assert.ok(reworkReq.body.note.length > 0, 'reject_rework must include a non-empty note');
+  assert.ok(reworkReq.body.idempotencyKey.length <= 80);
+  assert.match(reworkReq.body.idempotencyKey, /^[\w-]{8,80}$/);
+  assert.match(reworkReq.body.idempotencyKey, /^hd_wo_42_rwk_\d+$/);
   assert.equal(h.api.getState().feedback?.type, 'error');
   assert.equal(h.api.getState().feedback?.text, 'SHA mismatch: PR head has moved');
   assert.ok(
@@ -520,7 +524,9 @@ test('HumanDecisionsUi handles work_order_l3 one-click SHA-bound approval, confl
   assert.equal(approveReq.body.approvedHeadSha.length, 40);
   assert.equal(approveReq.body.expectedUpdatedAt, '2026-12-28T14:00:00.000Z');
   assert.equal(approveReq.body.expectedDecisionVersion, 3);
-  assert.match(approveReq.body.idempotencyKey, /^hd_wo_wo_42_approve_\d+$/);
+  assert.ok(approveReq.body.idempotencyKey.length <= 80);
+  assert.match(approveReq.body.idempotencyKey, /^[\w-]{8,80}$/);
+  assert.match(approveReq.body.idempotencyKey, /^hd_wo_42_app_\d+$/);
   assert.equal(approveReq.body.note, '');
   assert.equal(h.api.getState().feedback?.type, 'success');
   assert.equal(h.api.getState().feedback?.text, '已批准 L3 合并（SHA 校验通过）');

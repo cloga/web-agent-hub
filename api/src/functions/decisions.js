@@ -1,7 +1,13 @@
 'use strict';
 
 const { app } = require('@azure/functions');
-const { authenticateHostRequestAsync, authenticateMemberRequest, findMemberById } = require('../lib/auth');
+const {
+  authenticateHostRequestAsync,
+  authenticateMemberRequest,
+  canMemberAccessAgentNode,
+  canMemberAccessSession,
+  findMemberById,
+} = require('../lib/auth');
 const { EVENT_TYPES, ROLES, buildEnvelope, hostGroup, sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { sendToGroup } = require('../lib/webPubSub');
@@ -80,8 +86,8 @@ async function handleCreateHumanDecision(request) {
     sourceSessionId: caller.sessionId,
     sourceTurnId: body.sourceTurnId || body.turnId || '',
     sourceSessionTitle: body.sourceSessionTitle || caller.session?.title || '',
-    approvalId: body.approvalId,
-    hostId: body.hostId || caller.hostId || caller.session?.hostId || '',
+    approvalId: caller.viaHost ? body.approvalId : '',
+    hostId: caller.viaHost ? (caller.hostId || '') : '',
     title: body.title,
     summary: body.summary,
     category: body.category,
@@ -154,6 +160,7 @@ async function handleResolveHumanDecision(request, { sendToGroupImpl = sendToGro
     return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Body must be a JSON object.' } };
   }
 
+  let hostScope = null;
   if (!member) {
     const sid = sanitizeId(body.sessionId || body.sourceSessionId || '');
     if (!sid) {
@@ -168,6 +175,7 @@ async function handleResolveHumanDecision(request, { sendToGroupImpl = sendToGro
       return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
     }
     viaHost = true;
+    hostScope = { hostId: hostAuth.hostId, sessionId: sid };
   }
 
   const decisionId = request.params?.decisionId || '';
@@ -177,6 +185,7 @@ async function handleResolveHumanDecision(request, { sendToGroupImpl = sendToGro
     optionId: body.optionId,
     note: body.note,
     action: body.action || 'resolve',
+    hostScope,
   });
 
   if (!result.ok) {
@@ -191,25 +200,38 @@ async function handleResolveHumanDecision(request, { sendToGroupImpl = sendToGro
   if (!viaHost && !alreadyResolved && item.approvalId && item.hostId) {
     const dispatchFn = typeof sendToGroupImpl === 'function' ? sendToGroupImpl : sendToGroup;
     try {
-      const dispatch = await dispatchFn({
-        group: hostGroup(item.hostId),
-        message: buildEnvelope(
-          EVENT_TYPES.TURN_APPROVAL_DECISION,
-          {
-            approvalId: item.approvalId,
-            decision: item.status === 'resolved' && item.chosenOption?.id === 'allowed-once'
-              ? 'allowed-once'
-              : 'rejected',
-            fromInbox: true,
-          },
-          {
-            sessionId: item.sourceSessionId || undefined,
-            hostId: item.hostId,
-            turnId: item.sourceTurnId || undefined,
-          },
-        ),
-      });
-      approvalDispatched = Boolean(dispatch?.sent);
+      const node = typeof store.getAgentNode === 'function' ? await store.getAgentNode(item.hostId) : null;
+      let canDispatch = canMemberAccessAgentNode(member, item.hostId, node);
+      if (canDispatch && item.sourceSessionId) {
+        const session = typeof store.getSession === 'function' ? await store.getSession(item.sourceSessionId) : null;
+        canDispatch = Boolean(
+          session
+          && !session.archivedAt
+          && session.hostId === item.hostId
+          && canMemberAccessSession(member, session, node),
+        );
+      }
+      if (canDispatch) {
+        const dispatch = await dispatchFn({
+          group: hostGroup(item.hostId),
+          message: buildEnvelope(
+            EVENT_TYPES.TURN_APPROVAL_DECISION,
+            {
+              approvalId: item.approvalId,
+              decision: item.status === 'resolved' && item.chosenOption?.id === 'allowed-once'
+                ? 'allowed-once'
+                : 'rejected',
+              fromInbox: true,
+            },
+            {
+              sessionId: item.sourceSessionId || undefined,
+              hostId: item.hostId,
+              turnId: item.sourceTurnId || undefined,
+            },
+          ),
+        });
+        approvalDispatched = Boolean(dispatch?.sent);
+      }
     } catch {
       approvalDispatched = false;
     }

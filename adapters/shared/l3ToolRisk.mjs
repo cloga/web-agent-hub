@@ -76,11 +76,32 @@ function collectStrings(value, out, depth = 0) {
   }
   if (typeof value === 'object') {
     for (const [key, val] of Object.entries(value)) {
-      if (depth === 0 || INSPECTED_KEYS.has(key) || typeof val === 'string') {
+      if (INSPECTED_KEYS.has(key)) {
         collectStrings(val, out, depth + 1);
       }
     }
   }
+}
+
+function readNamedStrings(permissionRequest, keys) {
+  if (!permissionRequest || typeof permissionRequest !== 'object') return '';
+  const parts = [];
+  for (const key of keys) {
+    if (typeof permissionRequest[key] === 'string' && permissionRequest[key].trim()) {
+      parts.push(permissionRequest[key]);
+    }
+  }
+  for (const nestedKey of ['args', 'toolArgs', 'arguments', 'input']) {
+    const nested = permissionRequest[nestedKey];
+    if (nested && typeof nested === 'object') {
+      for (const key of keys) {
+        if (typeof nested[key] === 'string' && nested[key].trim()) {
+          parts.push(nested[key]);
+        }
+      }
+    }
+  }
+  return parts.join('\n');
 }
 
 function readScope(permissionRequest) {
@@ -99,24 +120,11 @@ function readScope(permissionRequest) {
 }
 
 function readCommandText(permissionRequest) {
-  if (!permissionRequest || typeof permissionRequest !== 'object') return '';
-  const parts = [];
-  for (const key of ['fullCommandText', 'command', 'cmd', 'script']) {
-    if (typeof permissionRequest[key] === 'string' && permissionRequest[key].trim()) {
-      parts.push(permissionRequest[key]);
-    }
-  }
-  for (const nestedKey of ['args', 'toolArgs', 'arguments', 'input']) {
-    const nested = permissionRequest[nestedKey];
-    if (nested && typeof nested === 'object') {
-      for (const key of ['fullCommandText', 'command', 'cmd', 'script']) {
-        if (typeof nested[key] === 'string' && nested[key].trim()) {
-          parts.push(nested[key]);
-        }
-      }
-    }
-  }
-  return parts.join('\n');
+  return readNamedStrings(permissionRequest, ['fullCommandText', 'command', 'cmd', 'script']);
+}
+
+function readPathText(permissionRequest) {
+  return readNamedStrings(permissionRequest, ['path', 'filePath', 'file_path', 'targetPath']);
 }
 
 export function classifyL3ToolApproval({ toolName = '', summary = '', permissionRequest = null } = {}) {
@@ -146,6 +154,15 @@ export function classifyL3ToolApproval({ toolName = '', summary = '', permission
       }
     }
 
+    const commandText = readCommandText(permissionRequest);
+    const isReadOnlyShell = SHELL_TOOLS.has(normalizedTool)
+      && Boolean(commandText)
+      && READ_ONLY_SHELL_PREFIX_RE.test(commandText)
+      && !/[>|&;]/.test(commandText);
+    if (isReadOnlyShell) {
+      return { isL3: false, category: 'host_action', reason: '' };
+    }
+
     const parts = [];
     if (summaryText.trim()) parts.push(summaryText);
     collectStrings(permissionRequest, parts);
@@ -167,19 +184,16 @@ export function classifyL3ToolApproval({ toolName = '', summary = '', permission
       };
     }
 
-    if (PROTECTED_FILE_RE.test(combined)) {
-      const commandText = readCommandText(permissionRequest);
-      const isReadOnlyShell = SHELL_TOOLS.has(normalizedTool)
-        && commandText
-        && READ_ONLY_SHELL_PREFIX_RE.test(commandText)
-        && !/[>|&;]/.test(commandText);
-      if (!isReadOnlyShell) {
-        return {
-          isL3: true,
-          category: 'host_action',
-          reason: 'Protected control-plane file requires owner approval',
-        };
-      }
+    const pathText = readPathText(permissionRequest);
+    const protectedTarget = pathText
+      || (SHELL_TOOLS.has(normalizedTool) ? commandText : '')
+      || (!commandText ? summaryText : '');
+    if (protectedTarget && PROTECTED_FILE_RE.test(protectedTarget)) {
+      return {
+        isL3: true,
+        category: 'host_action',
+        reason: 'Protected control-plane file requires owner approval',
+      };
     }
 
     return { isL3: false, category: 'host_action', reason: '' };

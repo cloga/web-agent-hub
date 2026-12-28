@@ -22,14 +22,14 @@ const WORK_ORDER_L3_OPTIONS = Object.freeze([
   Object.freeze({ id: 'rework', label: '退回修改', style: 'danger' }),
 ]);
 
+function isAwaitingL3Approval(wo) {
+  return Boolean(wo?.pendingHumanApproval === true || wo?.mergeState?.status === 'awaiting_l3_approval');
+}
+
 function buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, createdAt) {
   const headSha = prMeta?.headSha || '';
-  if (category === 'l3_merge' && FULL_SHA_RE.test(headSha) && woId && sourceSessionId) {
-    const expectedDecisionVersion = Number.isInteger(wo.humanDecisionVersion)
-      ? wo.humanDecisionVersion
-      : (Number.isInteger(wo.decisionVersion)
-        ? wo.decisionVersion
-        : (Array.isArray(wo.humanDecisions) ? wo.humanDecisions.length : 0));
+  if (isAwaitingL3Approval(wo) && category === 'l3_merge' && FULL_SHA_RE.test(headSha) && woId && sourceSessionId) {
+    const expectedDecisionVersion = Number.isInteger(wo.humanDecisionVersion) ? wo.humanDecisionVersion : 0;
     return {
       readOnlyActions: false,
       options: WORK_ORDER_L3_OPTIONS.map((o) => ({ ...o })),
@@ -71,7 +71,7 @@ function extractPrMeta(wo, pendingDecision = null) {
   const rawPrNum = pendingDecision?.prNumber ?? wo?.prNumber ?? wo?.deliveryEvidence?.prNumber ?? wo?.pr?.number;
   const prNumber = Number.isInteger(Number(rawPrNum)) && Number(rawPrNum) > 0 ? Number(rawPrNum) : null;
   const rawSha = cleanText(
-    pendingDecision?.headSha || wo?.headSha || wo?.deliveryEvidence?.headSha || wo?.pr?.headSha || '',
+    pendingDecision?.headSha || wo?.headSha || wo?.mergeState?.headSha || wo?.deliveryEvidence?.headSha || wo?.pr?.headSha || '',
     40,
   );
   const headSha = /^[0-9a-f]{7,40}$/i.test(rawSha) ? rawSha : '';
@@ -146,6 +146,7 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso) {
   const createdAt = safeIso(wo.updatedAt || wo.createdAt, nowIso);
   const out = [];
 
+  const awaitingL3 = isAwaitingL3Approval(wo);
   const pendingEmbedded = Array.isArray(wo.humanDecisions)
     ? wo.humanDecisions.filter((d) => d && d.status === 'pending')
     : [];
@@ -154,7 +155,7 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso) {
     for (const d of pendingEmbedded.slice(0, 3)) {
       const dId = cleanText(d.id || 'pending', 64) || 'pending';
       const hint = `${d.type || ''} ${d.category || ''} ${d.reason || ''} ${d.title || ''}`;
-      const category = /l3|merge/i.test(hint) ? 'l3_merge' : 'other';
+      const category = (awaitingL3 || /l3|merge/i.test(hint)) ? 'l3_merge' : 'other';
       const title = cleanText(d.title || woTitle, 120) || woTitle;
       const summary = cleanText(
         d.summary || d.reason || d.prompt || wo.resultSummary || wo.resultPreview || '工单等待你拍板确认',
@@ -181,14 +182,14 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso) {
   }
 
   const woStatus = String(wo.status || '').trim().toLowerCase();
-  const needsHuman = wo.escalationTier === 'needs_human_decision' || DECISION_WO_STATUSES.has(woStatus);
+  const needsHuman = awaitingL3 || wo.escalationTier === 'needs_human_decision' || DECISION_WO_STATUSES.has(woStatus);
   if (!needsHuman) return [];
 
   const summary = cleanText(
     wo.failureReason || wo.blockedReason || wo.resultSummary || wo.resultPreview || `工单状态：${woStatus || '待人工决策'}`,
     400,
   );
-  const isL3 = Boolean(wo.riskTier === 'L3' || /l3|merge/i.test(`${woTitle} ${summary}`));
+  const isL3 = Boolean(awaitingL3 || wo.riskTier === 'L3' || /l3|merge/i.test(`${woTitle} ${summary}`));
   const category = isL3 ? 'l3_merge' : 'other';
   const prMeta = extractPrMeta(wo);
   out.push({

@@ -292,6 +292,7 @@ async function resolveHumanDecision(store, input = {}) {
     optionId = '',
     note = '',
     action = 'resolve',
+    hostScope = null,
     now = Date.now(),
   } = input;
 
@@ -327,6 +328,23 @@ async function resolveHumanDecision(store, input = {}) {
     }
     if (member.role !== ROLES.OWNER && existing.memberId !== member.memberId) {
       return { ok: false, status: 403, error: 'Forbidden' };
+    }
+    if (hostScope) {
+      const scopeHostId = sanitizeId(hostScope.hostId || '');
+      const scopeSessionId = sanitizeId(hostScope.sessionId || '');
+      if (
+        !existing.approvalId ||
+        !scopeHostId ||
+        !scopeSessionId ||
+        existing.hostId !== scopeHostId ||
+        existing.sourceSessionId !== scopeSessionId
+      ) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Host may only sync-close its own approval-bound session decisions.',
+        };
+      }
     }
     if (existing.status !== 'pending') {
       return { ok: true, alreadyResolved: true, item: structuredClone(existing) };

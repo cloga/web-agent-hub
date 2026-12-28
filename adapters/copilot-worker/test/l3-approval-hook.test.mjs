@@ -58,8 +58,8 @@ test('classifyL3ToolApproval detects L3 high-risk actions accurately', () => {
 
   const agentsEdit = classifyL3ToolApproval({
     toolName: 'edit',
-    summary: 'Update AGENTS.md',
-    permissionRequest: { path: 'C:\\repo\\AGENTS.md' },
+    summary: 'Update api/src/lib/superMaster.js',
+    permissionRequest: { path: 'api/src/lib/superMaster.js' },
   });
   assert.equal(agentsEdit.isL3, true);
   assert.equal(agentsEdit.category, 'host_action');
@@ -84,11 +84,23 @@ test('classifyL3ToolApproval avoids false positives on ordinary and read-only op
   const cases = [
     { toolName: 'powershell', summary: 'Check git status', permissionRequest: { command: 'git status' } },
     { toolName: 'powershell', summary: 'Diff AGENTS.md', permissionRequest: { command: 'git diff AGENTS.md' } },
+    { toolName: 'powershell', summary: 'Search merge calls', permissionRequest: { command: 'rg "gh pr merge" adapters/' } },
+    { toolName: 'bash', summary: 'Inspect git log', permissionRequest: { command: 'git log --grep="git reset --hard"' } },
     { toolName: 'powershell', summary: 'Run tests', permissionRequest: { command: 'npm test' } },
     { toolName: 'bash', summary: 'Run unit tests', permissionRequest: { command: 'node --test adapters/copilot-worker/test/l3-approval-hook.test.mjs' } },
     { toolName: 'view', summary: 'Read AGENTS.md', permissionRequest: { path: 'AGENTS.md' } },
     { toolName: 'grep', summary: 'Search gh pr merge', permissionRequest: { pattern: 'gh pr merge' } },
     { toolName: 'glob', summary: 'Find files', permissionRequest: { pattern: '**/*.mjs' } },
+    {
+      toolName: 'edit',
+      summary: 'Update docs/notes.md',
+      permissionRequest: {
+        path: 'docs/notes.md',
+        old_str: 'Old docs',
+        new_str: 'See AGENTS.md before running gh pr merge or git push --force',
+        content: 'AGENTS.md',
+      },
+    },
     { toolName: 'handoff_to_chief', summary: 'Read fleet status', permissionRequest: { scope: 'readonly' } },
     {},
     undefined,
@@ -243,3 +255,40 @@ test('requestWebApproval dismisses decision when aborted before user responds', 
   assert.equal(apiCalls[1].url, '/api/decisions/dec_cancel_003/resolve');
   assert.equal(apiCalls[1].body.action, 'dismiss');
 });
+
+test('requestWebApproval truncates title (>120) and summary (>500) before posting to /api/decisions', async () => {
+  const apiCalls = [];
+  const { bridge, published } = createTestBridge(async (method, url, body) => {
+    apiCalls.push({ method, url, body });
+    return { ok: true, httpStatus: 201, data: { ok: true, decision: { decisionId: 'dec_trunc_004' } } };
+  });
+
+  const longTitle = `T_${'x'.repeat(160)}`;
+  const longSummary = `gh pr merge 1102 ${'y'.repeat(600)}`;
+  const pendingPromise = bridge.requestWebApproval({
+    sessionId: 's_4',
+    turnId: 't_5',
+    toolName: 'powershell',
+    title: longTitle,
+    summary: longSummary,
+    permissionRequest: { command: 'gh pr merge 1102 --squash' },
+    executionMode: 'autopilot',
+    timeoutMs: 5000,
+  });
+
+  await new Promise((r) => setImmediate(r));
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, '/api/decisions');
+  assert.equal(apiCalls[0].body.title.length, 120);
+  assert.equal(apiCalls[0].body.summary.length, 500);
+
+  const { approvalId } = published[0].payload;
+  await bridge.handleEnvelope({
+    type: 'turn.approval_decision',
+    sessionId: 's_4',
+    turnId: 't_5',
+    payload: { approvalId, decision: 'allowed-once', fromInbox: true },
+  });
+  assert.equal(await pendingPromise, 'allowed-once');
+});
+

@@ -559,8 +559,9 @@
     if (state.open) renderDrawer();
 
     const optId = opt && opt.id ? String(opt.id) : 'rework';
-    const action = optId === 'approve' ? 'approve' : 'rework';
-    const idempotencyKey = `hd_wo_${target.workOrderId}_${optId}_${Date.now()}`;
+    const action = optId === 'approve' ? 'approve' : 'reject_rework';
+    const safeWorkOrderId = String(target.workOrderId).replace(/[^\w-]/g, '_').slice(0, 40);
+    const idempotencyKey = `hd_${safeWorkOrderId}_${action === 'approve' ? 'app' : 'rwk'}_${Date.now()}`.slice(0, 80);
     const payload = {
       roomId: target.roomId,
       action,
@@ -568,7 +569,7 @@
       expectedUpdatedAt: target.expectedUpdatedAt,
       expectedDecisionVersion: target.expectedDecisionVersion,
       idempotencyKey,
-      note: '',
+      note: action === 'reject_rework' ? '在待你拍板中退回修改' : '',
     };
 
     try {

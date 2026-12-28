@@ -1462,8 +1462,8 @@ export class WebAgentHubBridge {
         Promise.resolve(this._hubApiRequest('POST', '/api/decisions', {
           sessionId,
           sourceTurnId: turnId,
-          title: resolvedTitle,
-          summary: resolvedSummary,
+          title: resolvedTitle.slice(0, 120),
+          summary: resolvedSummary.slice(0, 500),
           category: l3Risk.isL3 ? l3Risk.category : 'host_action',
           approvalId,
           hostId: this.hostId,
