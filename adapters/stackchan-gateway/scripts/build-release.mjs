@@ -15,6 +15,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/audioCodec.mjs',
   'src/audioFocus.mjs',
   'src/audioFrontend.mjs',
+  'src/cameraStream.mjs',
   'src/deviceSpeaker.mjs',
   'src/e2eTelemetry.mjs',
   'src/firmwareCache.mjs',

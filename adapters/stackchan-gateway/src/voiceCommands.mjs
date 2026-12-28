@@ -250,10 +250,14 @@ export async function executeLayer1VoiceCommand(cmd, {
       }
       return true;
     }
-    case 'stage_control':
+    case 'stage_control': {
       stage.control({ action: cmd.action });
-      await speakToDevice(device, '好的，已执行副屏操作。', { emotion: 'happy', signal });
+      const reply = cmd.action === 'camera_on'
+        ? '好的，已打开副屏摄像头画面。'
+        : (cmd.action === 'camera_off' ? '好的，已关闭摄像头画面。' : '好的，已执行副屏操作。');
+      await speakToDevice(device, reply, { emotion: 'happy', signal });
       return true;
+    }
     case 'switch_speech_provider': {
       const switched = setSpeechProvider(cmd.provider);
       const confirm = switched.ok ? `已切换语音提供方为 ${cmd.label}` : `切换语音失败：${switched.error}`;

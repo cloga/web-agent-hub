@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const STAGE_KINDS = Object.freeze(['idle', 'subtitle', 'video', 'image', 'markdown', 'werewolf']);
-export const STAGE_CONTROLS = Object.freeze(['pause', 'resume', 'mute', 'unmute', 'clear']);
+export const STAGE_KINDS = Object.freeze(['idle', 'subtitle', 'video', 'image', 'markdown', 'werewolf', 'camera']);
+export const STAGE_CONTROLS = Object.freeze(['pause', 'resume', 'mute', 'unmute', 'clear', 'camera_on', 'camera_off']);
 
 const SAFE_MEDIA_FILENAME_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
@@ -14,6 +14,8 @@ const MEDIA_MIME_TYPES = Object.freeze({
 });
 
 const VOICE_CONTROL_RULES = [
+  { action: 'camera_on', re: /(?:打开摄像头|开启摄像头|打开监控|开启监控|副屏看画面|看实时画面|看看摄像头|\bopen\s+camera\b|\bstart\s+camera\b)/i },
+  { action: 'camera_off', re: /(?:关闭摄像头|关掉摄像头|关闭监控|关掉监控|退出摄像头|关闭画面|\bclose\s+camera\b|\bstop\s+camera\b)/i },
   { action: 'pause', re: /(?:暂停视频|暂停播放|\bpause\s+video\b)/i },
   { action: 'resume', re: /(?:继续播放|恢复播放|\bresume\s+video\b)/i },
   { action: 'unmute', re: /(?:取消静音|打开声音|\bunmute\s+stage\b)/i },
@@ -169,6 +171,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     werewolf: null,
     session: null,
     hardware: { connected: false, reachable: null, lastSeenAt: '' },
+    camera: { streaming: false, active: false, viewers: 0, fps: 0, lastFrameAt: '' },
     updatedAt: now(),
   };
 
@@ -179,6 +182,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
       werewolf: state.werewolf ? { ...state.werewolf } : null,
       session: state.session && typeof state.session === 'object' ? { ...state.session } : state.session,
       hardware: { ...state.hardware },
+      camera: { ...state.camera },
       connectedClients: clients.size,
     };
   }
@@ -224,6 +228,20 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
 
   function control({ action } = {}) {
     if (!STAGE_CONTROLS.includes(action)) return { ok: false, error: `Unsupported stage control: ${String(action)}` };
+    if (action === 'camera_on') {
+      Object.assign(state, { kind: 'camera', url: '/stage/camera.mjpeg', title: '小机器人实时画面', text: '', paused: false, updatedAt: now() });
+      const snapshot = getState();
+      broadcast({ type: 'stage.state', state: snapshot });
+      return { ok: true, action, state: snapshot };
+    }
+    if (action === 'camera_off') {
+      if (state.kind === 'camera') {
+        Object.assign(state, { kind: 'idle', url: '', title: '', text: '', paused: false, updatedAt: now() });
+      }
+      const snapshot = getState();
+      broadcast({ type: 'stage.state', state: snapshot });
+      return { ok: true, action, state: snapshot };
+    }
     if (action === 'clear') {
       Object.assign(state, { kind: 'idle', url: '', title: '', text: '', paused: false, updatedAt: now() });
       const snapshot = getState();
@@ -352,6 +370,21 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     return { ok: true, changed: true, state: snapshot };
   }
 
+  function updateCameraStatus(cam = {}) {
+    const next = {
+      streaming: Boolean(cam.streaming),
+      active: Boolean(cam.active),
+      viewers: Math.max(0, Math.round(Number(cam.viewers) || 0)),
+      fps: Number.isFinite(Number(cam.fps)) ? Number(Number(cam.fps).toFixed(1)) : 0,
+      lastFrameAt: String(cam.lastFrameAt || ''),
+    };
+    state.camera = next;
+    state.updatedAt = now();
+    const snapshot = getState();
+    broadcast({ type: 'stage.camera', camera: { ...next }, state: snapshot });
+    return { ok: true, state: snapshot };
+  }
+
   function close() {
     for (const conn of Array.from(clients)) {
       try { conn?.close?.(1001, 'Stage shutting down'); } catch { /* ignore */ }
@@ -359,5 +392,5 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     clients.clear();
   }
 
-  return { attachClient, getState, show, control, updateSubtitle, updateWerewolf, updateHardwareStatus, serveMediaFile, close };
+  return { attachClient, getState, show, control, updateSubtitle, updateWerewolf, updateHardwareStatus, updateCameraStatus, serveMediaFile, close };
 }

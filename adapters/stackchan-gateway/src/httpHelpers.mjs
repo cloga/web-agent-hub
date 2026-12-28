@@ -631,6 +631,7 @@ export function createGatewayHttpHandler({
   speakerProfiles = null,
   asrTelemetry = null,
   e2eTelemetry = null,
+  cameraStream = null,
   onVisionUpload,
   checkStageAuth,
   checkControlAuth,
@@ -665,7 +666,7 @@ export function createGatewayHttpHandler({
         const rawBuf = await readRawBody(req);
         const jpeg = extractJpegFromUpload(rawBuf, req.headers['content-type'] || '');
         if (!jpeg) return sendJson(res, 400, { success: false, message: 'Valid JPEG image is required.' });
-        if (typeof onVisionUpload === 'function') onVisionUpload(jpeg);
+        if (typeof onVisionUpload === 'function') onVisionUpload(jpeg, { isStreamFrame: String(req.headers['x-stream-frame'] || '') === '1', deviceId: sanitizeLogField(req.headers['device-id'] || 'mcp-camera', 64) });
         return sendJson(res, 200, { success: true, text: '已捕获实时画面并同步。', bytes: jpeg.length });
       } catch (err) {
         return sendJson(res, 400, { success: false, message: err?.message || 'Upload failed' });
@@ -682,6 +683,12 @@ export function createGatewayHttpHandler({
     }
     if (method === 'GET' && pathname === '/stage/styles.css') return sendStatic(res, 'text/css; charset=utf-8', renderStageCss());
     if (method === 'GET' && pathname === '/stage/app.js') return sendStatic(res, 'application/javascript; charset=utf-8', renderStageJs());
+    if (method === 'GET' && pathname === '/stage/camera.mjpeg' && cameraStream) {
+      return checkStageAuth(req, reqUrl) ? cameraStream.attachMjpegResponse(req, res) : sendJson(res, 401, { ok: false, error: 'Unauthorized stage camera request' });
+    }
+    if ((method === 'GET' || method === 'HEAD') && pathname === '/stage/camera/latest.jpg' && cameraStream) {
+      return checkStageAuth(req, reqUrl) ? cameraStream.serveLatestSnapshot(req, res) : sendJson(res, 401, { ok: false, error: 'Unauthorized stage camera request' });
+    }
     if ((method === 'GET' || method === 'HEAD') && pathname.startsWith('/stage/media/')) {
       if (!checkStageAuth(req, reqUrl)) {
         return sendJson(res, 401, { ok: false, error: 'Unauthorized stage media request' });
@@ -765,6 +772,7 @@ export function createGatewayHttpHandler({
             '/control/werewolf/step': () => werewolf.stepNow(),
             '/control/stage/show': () => stage.show(body),
             '/control/stage/control': () => stage.control(body),
+            '/control/camera/stream': () => (cameraStream ? cameraStream.setDesiredStreaming(body.enabled, { intervalMs: body.intervalMs, quality: body.quality, manual: Boolean(body.enabled), reason: 'control_api' }) : { ok: false, error: 'Camera stream unsupported.' }),
           };
           if (Object.prototype.hasOwnProperty.call(handlers, pathname)) {
             const result = await handlers[pathname]();
