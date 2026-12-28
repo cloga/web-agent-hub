@@ -13,7 +13,6 @@ const DEFAULT_AZURE_FAST_STT_API_VERSION = '2024-11-15';
 const DEFAULT_MAX_SPEAKERS = 4;
 const MIN_MAX_SPEAKERS = 2;
 const MAX_MAX_SPEAKERS = 8;
-const DEFAULT_VOLCENGINE_TTS_ENDPOINT = 'https://openspeech.bytedance.com/api/v1/tts';
 const DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
 const DEFAULT_VOLCENGINE_ASR_ENDPOINT = 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash';
 const DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT = 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime';
@@ -112,9 +111,7 @@ function resolveSpeechConfig(env = process.env) {
     defaultLanguage: String(env.HUB_AZURE_SPEECH_LANGUAGE || 'zh-CN').trim() || 'zh-CN',
   };
 
-  const volcAppId = String(env.HUB_VOLCENGINE_SPEECH_APP_ID || '').trim();
-  const volcToken = String(env.HUB_VOLCENGINE_SPEECH_TOKEN || '').trim();
-  const volcRealtimeApiKey = String(env.HUB_VOLCENGINE_ASR_API_KEY || '').trim();
+  const volcApiKey = String(env.HUB_VOLCENGINE_ASR_API_KEY || env.HUB_VOLCENGINE_API_KEY || '').trim();
   const rawRealtimeEndpoint = String(env.HUB_VOLCENGINE_ASR_REALTIME_URL || '').trim();
   let volcRealtimeEndpoint = DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT;
   if (rawRealtimeEndpoint) {
@@ -124,25 +121,19 @@ function resolveSpeechConfig(env = process.env) {
     } catch { /* keep default */ }
   }
   const volcRealtimeModel = String(env.HUB_VOLCENGINE_ASR_REALTIME_MODEL || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL).trim() || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL;
-  const ttsEndpoint = parseHttpsUrl(env.HUB_VOLCENGINE_TTS_URL, DEFAULT_VOLCENGINE_TTS_ENDPOINT);
-  const ttsV3Endpoint = parseHttpsUrl(env.HUB_VOLCENGINE_TTS_V3_URL, DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT);
+  const ttsV3Endpoint = parseHttpsUrl(env.HUB_VOLCENGINE_TTS_V3_URL || env.HUB_VOLCENGINE_TTS_URL, DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT);
   const asrEndpoint = parseHttpsUrl(env.HUB_VOLCENGINE_ASR_URL, DEFAULT_VOLCENGINE_ASR_ENDPOINT);
-  const hasLegacyVolc = Boolean(volcAppId && volcToken && ttsEndpoint && asrEndpoint);
   const volcengine = {
-    configured: Boolean(hasLegacyVolc || (volcRealtimeApiKey && ttsV3Endpoint && asrEndpoint)),
-    hasLegacyAuth: hasLegacyVolc,
-    appId: volcAppId,
-    token: volcToken,
-    ttsCluster: String(env.HUB_VOLCENGINE_SPEECH_CLUSTER || 'volcano_tts').trim() || 'volcano_tts',
+    configured: Boolean(volcApiKey && ttsV3Endpoint && asrEndpoint),
+    apiKey: volcApiKey,
     defaultVoice: String(env.HUB_VOLCENGINE_TTS_VOICE || 'zh_female_cancan_mars_bigtts').trim() || 'zh_female_cancan_mars_bigtts',
-    ttsEndpoint,
     ttsV3Endpoint,
     asrEndpoint,
     asrResourceId: String(env.HUB_VOLCENGINE_ASR_RESOURCE_ID || 'volc.bigasr.auc_turbo').trim() || 'volc.bigasr.auc_turbo',
-    realtimeApiKey: volcRealtimeApiKey,
+    realtimeApiKey: volcApiKey,
     realtimeEndpoint: volcRealtimeEndpoint,
     realtimeModel: volcRealtimeModel,
-    realtimeConfigured: Boolean(volcRealtimeApiKey),
+    realtimeConfigured: Boolean(volcApiKey),
   };
 
   const requestedDefault = String(env.HUB_SPEECH_DEFAULT_PROVIDER || 'azure').trim().toLowerCase();
@@ -321,28 +312,7 @@ async function synthesizeWithVolcengine({ text, voice, rate, outputFormat }, con
   const resolvedVoice = voice && !/^[a-z]{2,3}-[A-Z]{2}-.*Neural$/i.test(voice)
     ? voice
     : config.volcengine.defaultVoice;
-  if (!config.volcengine.hasLegacyAuth && config.volcengine.realtimeApiKey) {
-    return synthesizeWithVolcengineV3({ text, resolvedVoice, rate, encoding }, config, fetchImpl, timeoutMs);
-  }
-  const payload = {
-    app: { appid: config.volcengine.appId, token: config.volcengine.token, cluster: config.volcengine.ttsCluster },
-    user: { uid: 'web-agent-hub' },
-    audio: { voice_type: resolvedVoice, encoding, speed_ratio: parseVolcengineSpeedRatio(rate) },
-    request: { reqid: crypto.randomUUID(), text, operation: 'query' },
-  };
-  const res = await fetchWithTimeout(fetchImpl, config.volcengine.ttsEndpoint, {
-    method: 'POST',
-    headers: { Authorization: `Bearer;${config.volcengine.token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  }, timeoutMs);
-  if (!res || !res.ok) throw new Error(`Volcengine TTS failed with status ${res ? res.status : 'unknown'}.`);
-  const data = await res.json();
-  if (!data || data.code !== 3000 || typeof data.data !== 'string' || !data.data) {
-    throw new Error('Volcengine TTS returned an unsuccessful response.');
-  }
-  const audio = Buffer.from(data.data, 'base64');
-  if (audio.length === 0) throw new Error('Volcengine TTS returned empty audio.');
-  return { ok: true, provider: 'volcengine', audio, contentType: VOLCENGINE_FORMAT_CONTENT_TYPE[encoding] || 'audio/mpeg' };
+  return synthesizeWithVolcengineV3({ text, resolvedVoice, rate, encoding }, config, fetchImpl, timeoutMs);
 }
 
 function inferTtsProviderFromVoice(voice) {
@@ -583,17 +553,11 @@ async function transcribeWithAzure(
 }
 
 async function transcribeWithVolcengine({ audioBuffer, diarization = true }, config, fetchImpl, timeoutMs) {
-  const authHeaders = config.volcengine.hasLegacyAuth
-    ? {
-      'X-Api-App-Key': config.volcengine.appId,
-      'X-Api-Access-Key': config.volcengine.token,
-    }
-    : { 'X-Api-Key': config.volcengine.realtimeApiKey };
   const res = await fetchWithTimeout(fetchImpl, config.volcengine.asrEndpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      ...authHeaders,
+      'X-Api-Key': config.volcengine.apiKey,
       'X-Api-Resource-Id': config.volcengine.asrResourceId,
       'X-Api-Request-Id': crypto.randomUUID(),
     },

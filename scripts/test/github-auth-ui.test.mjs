@@ -2663,10 +2663,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
                 label: '火山豆包语音 (TTS / ASR)',
                 builtIn: true,
                 configured: false,
-                fields: { appId: '', token: '', cluster: '', defaultVoice: '', asrResourceId: '', realtimeApiKey: '', realtimeModel: '', realtimeEndpoint: '' },
-                secretFields: ['token', 'realtimeApiKey'],
-                allowWorkerFetch: false,
-                allowedHosts: [],
+                fields: { apiKey: '', defaultVoice: '', realtimeModel: '', asrResourceId: '', realtimeEndpoint: '' },
+                secretFields: ['apiKey'],
               },
               {
                 keyId: 'deepseek',
@@ -2675,8 +2673,6 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
                 configured: false,
                 fields: { apiKey: '', baseUrl: '' },
                 secretFields: ['apiKey'],
-                allowWorkerFetch: false,
-                allowedHosts: [],
               },
             ],
           }),
@@ -2749,36 +2745,28 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
 
         const volcCard = panel.locator('.cv-card[data-key-id="volcengine_speech"]');
         assert.equal(await volcCard.locator('details[data-cv-advanced-fold]').evaluate((el) => el.open), false);
-        await volcCard.locator('input[data-field-name="realtimeApiKey"]').fill('volc-single-key-999');
+        assert.equal(await volcCard.locator('input[data-cv-allow-worker]').count(), 0);
+        await volcCard.locator('input[data-field-name="apiKey"]').fill('volc-single-key-999');
         await volcCard.locator('select[data-field-name="defaultVoice"]').selectOption('zh_female_vv_uranus_bigtts');
         await volcCard.locator('select[data-field-name="realtimeModel"]').selectOption('seed-asr-realtime-2.5-261225');
         await volcCard.getByRole('button', { name: '保存', exact: true }).click();
         await volcCard.getByText('已加密保存并即时生效', { exact: true }).waitFor();
         assert.deepEqual(savedVolcPutBody, {
           fields: {
-            realtimeApiKey: 'volc-single-key-999',
+            apiKey: 'volc-single-key-999',
             defaultVoice: 'zh_female_vv_uranus_bigtts',
             realtimeModel: 'seed-asr-realtime-2.5-261225',
           },
-          allowWorkerFetch: false,
-          allowedHosts: [],
         });
 
         const deepseekCard = panel.locator('.cv-card[data-key-id="deepseek"]');
+        assert.equal(await deepseekCard.locator('input[data-cv-allow-worker]').count(), 0);
         await deepseekCard.locator('input[data-field-name="apiKey"]').fill('sk-deepseek-test-1234');
-        const hostsPicker = deepseekCard.locator('[data-cv-allowed-hosts]');
-        await hostsPicker.waitFor({ state: 'hidden' });
-        await deepseekCard.locator('input[data-cv-allow-worker]').check();
-        await hostsPicker.waitFor({ state: 'visible' });
-        await deepseekCard.locator('input[data-cv-host-id="dell-7400"]').check();
-        await deepseekCard.locator('input[data-cv-host-id="home-copilot"]').check();
         await deepseekCard.getByRole('button', { name: '保存', exact: true }).click();
         await deepseekCard.getByText('已加密保存并即时生效', { exact: true }).waitFor();
 
         assert.deepEqual(savedPutBody, {
           fields: { apiKey: 'sk-deepseek-test-1234' },
-          allowWorkerFetch: true,
-          allowedHosts: ['dell-7400', 'home-copilot'],
         });
 
         const layoutOk = await panel.evaluate((el) => {

@@ -4,11 +4,9 @@ const crypto = require('node:crypto');
 
 const VAULT_SCRYPT_SALT = 'web-agent-hub-capability-vault-v1';
 const CAS_MAX_RETRIES = 4;
-const MAX_ALLOWED_HOSTS = 32;
 const MAX_FIELD_LENGTH = 2048;
 
 const KEY_ID_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/;
-const ALLOWED_HOST_RE = /^(?:\*|[a-zA-Z0-9_.:-]{1,80})$/;
 const RESERVED_KEY_IDS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const CUSTOM_KEY_FIELDS = Object.freeze(['apiKey', 'baseUrl', 'note']);
@@ -16,7 +14,7 @@ const CUSTOM_SECRET_FIELDS = Object.freeze(['apiKey']);
 
 const CAPABILITY_KEY_TEMPLATES = Object.freeze({
   azure_speech: Object.freeze({ keyId: 'azure_speech', label: 'Azure Speech (TTS / STT)', fields: Object.freeze(['key', 'region', 'defaultVoice', 'defaultLanguage']), secretFields: Object.freeze(['key']) }),
-  volcengine_speech: Object.freeze({ keyId: 'volcengine_speech', label: '火山豆包语音 (TTS / ASR)', fields: Object.freeze(['appId', 'token', 'cluster', 'defaultVoice', 'asrResourceId', 'realtimeApiKey', 'realtimeModel', 'realtimeEndpoint']), secretFields: Object.freeze(['token', 'realtimeApiKey']) }),
+  volcengine_speech: Object.freeze({ keyId: 'volcengine_speech', label: '火山豆包语音 (TTS / ASR)', fields: Object.freeze(['apiKey', 'defaultVoice', 'realtimeModel', 'asrResourceId', 'realtimeEndpoint']), secretFields: Object.freeze(['apiKey']) }),
   deepseek: Object.freeze({ keyId: 'deepseek', label: 'DeepSeek API', fields: Object.freeze(['apiKey', 'baseUrl']), secretFields: Object.freeze(['apiKey']) }),
 });
 
@@ -87,21 +85,6 @@ function sanitizeKeyId(raw) {
   return KEY_ID_RE.test(trimmed) ? trimmed : '';
 }
 
-function sanitizeAllowedHosts(raw) {
-  if (!Array.isArray(raw)) return [];
-  const seen = new Set();
-  const result = [];
-  for (const item of raw) {
-    if (result.length >= MAX_ALLOWED_HOSTS) break;
-    if (typeof item !== 'string') continue;
-    const trimmed = item.trim();
-    if (!trimmed || !ALLOWED_HOST_RE.test(trimmed) || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    result.push(trimmed);
-  }
-  return result;
-}
-
 function normalizeVault(raw) {
   const keys = Object.create(null);
   if (isPlainObject(raw) && isPlainObject(raw.keys)) {
@@ -137,19 +120,14 @@ function getEnvFallbackFields(keyId, env = process.env) {
     };
   }
   if (keyId === 'volcengine_speech') {
-    const appId = String(env.HUB_VOLCENGINE_SPEECH_APP_ID || '').trim();
-    const token = String(env.HUB_VOLCENGINE_SPEECH_TOKEN || '').trim();
-    const realtimeApiKey = String(env.HUB_VOLCENGINE_ASR_API_KEY || '').trim();
-    if ((!appId || !token) && !realtimeApiKey) return null;
+    const apiKey = String(env.HUB_VOLCENGINE_ASR_API_KEY || env.HUB_VOLCENGINE_API_KEY || '').trim();
+    if (!apiKey) return null;
     return {
-      appId,
-      token,
-      realtimeApiKey,
-      realtimeModel: String(env.HUB_VOLCENGINE_ASR_REALTIME_MODEL || '').trim(),
-      realtimeEndpoint: String(env.HUB_VOLCENGINE_ASR_REALTIME_URL || '').trim(),
-      cluster: String(env.HUB_VOLCENGINE_SPEECH_CLUSTER || '').trim(),
+      apiKey,
       defaultVoice: String(env.HUB_VOLCENGINE_TTS_VOICE || '').trim(),
+      realtimeModel: String(env.HUB_VOLCENGINE_ASR_REALTIME_MODEL || '').trim(),
       asrResourceId: String(env.HUB_VOLCENGINE_ASR_RESOURCE_ID || '').trim(),
+      realtimeEndpoint: String(env.HUB_VOLCENGINE_ASR_REALTIME_URL || '').trim(),
     };
   }
   return null;
@@ -163,8 +141,12 @@ function projectMaskedItem(keyId, entry, decryptedFields, envFallbackFields = nu
   const source = hasVaultOverride ? 'vault' : (envFallbackFields ? 'env' : 'none');
   const maskedFields = {};
   for (const field of spec.fields) {
-    const val = effectiveFields && typeof effectiveFields[field] === 'string' ? effectiveFields[field] : '';
-    maskedFields[field] = secretSet.has(field) ? maskSecret(val) : val;
+    const rawVal = effectiveFields && typeof effectiveFields[field] === 'string'
+      ? effectiveFields[field]
+      : (keyId === 'volcengine_speech' && field === 'apiKey' && typeof effectiveFields?.realtimeApiKey === 'string'
+        ? effectiveFields.realtimeApiKey
+        : '');
+    maskedFields[field] = secretSet.has(field) ? maskSecret(rawVal) : rawVal;
   }
   return {
     keyId,
@@ -175,8 +157,6 @@ function projectMaskedItem(keyId, entry, decryptedFields, envFallbackFields = nu
     hasVaultOverride,
     fields: maskedFields,
     secretFields: [...spec.secretFields],
-    allowWorkerFetch: Boolean(entry?.allowWorkerFetch),
-    allowedHosts: sanitizeAllowedHosts(entry?.allowedHosts),
     updatedAt: typeof entry?.updatedAt === 'string' ? entry.updatedAt : null,
     updatedBy: cleanText(entry?.updatedBy, 80),
   };
@@ -197,7 +177,7 @@ async function listCapabilityKeys(store, { env = process.env } = {}) {
   return { ok: true, vaultReady, keys };
 }
 
-async function upsertCapabilityKey(store, { keyId, fields = {}, allowWorkerFetch, allowedHosts, label, updatedBy = '', env = process.env, now = Date.now() } = {}) {
+async function upsertCapabilityKey(store, { keyId, fields = {}, label, updatedBy = '', env = process.env, now = Date.now() } = {}) {
   const secretMaterial = getVaultSecretMaterial(env);
   if (!secretMaterial) return vaultSecretMissingResult();
   const cleanKeyId = sanitizeKeyId(keyId);
@@ -216,7 +196,11 @@ async function upsertCapabilityKey(store, { keyId, fields = {}, allowWorkerFetch
 
     const merged = {};
     for (const field of spec.fields) {
-      const prev = typeof existingFields[field] === 'string' ? existingFields[field] : '';
+      const prev = typeof existingFields[field] === 'string'
+        ? existingFields[field]
+        : (cleanKeyId === 'volcengine_speech' && field === 'apiKey' && typeof existingFields.realtimeApiKey === 'string'
+          ? existingFields.realtimeApiKey
+          : '');
       if (Object.prototype.hasOwnProperty.call(incomingFields, field) && incomingFields[field] !== undefined && incomingFields[field] !== null) {
         const nextVal = String(incomingFields[field]).trim().slice(0, MAX_FIELD_LENGTH);
         merged[field] = secretSet.has(field) ? (nextVal || prev) : nextVal;
@@ -228,8 +212,6 @@ async function upsertCapabilityKey(store, { keyId, fields = {}, allowWorkerFetch
     const entry = {
       keyId: cleanKeyId,
       encrypted: encryptFields(merged, secretMaterial),
-      allowWorkerFetch: typeof allowWorkerFetch === 'boolean' ? allowWorkerFetch : Boolean(existing?.allowWorkerFetch),
-      allowedHosts: Array.isArray(allowedHosts) ? sanitizeAllowedHosts(allowedHosts) : sanitizeAllowedHosts(existing?.allowedHosts),
       updatedAt: new Date(now).toISOString(),
       updatedBy: cleanText(updatedBy, 80),
       ...(!spec.builtIn ? { label: cleanText(label, 80) || cleanText(existing?.label, 80) || cleanKeyId } : {}),
@@ -261,26 +243,6 @@ async function deleteCapabilityKey(store, { keyId, env = process.env } = {}) {
   return fail(409, 'CONFLICT', 'Concurrent vault update conflict. Please retry.');
 }
 
-async function fetchCapabilityKeyForHost(store, { keyId, hostId, env = process.env } = {}) {
-  const secretMaterial = getVaultSecretMaterial(env);
-  if (!secretMaterial) return vaultSecretMissingResult();
-  const cleanKeyId = sanitizeKeyId(keyId);
-  if (!cleanKeyId) return fail(400, 'INVALID_KEY_ID', 'Invalid capability keyId.');
-
-  const entry = normalizeVault((await store.getCapabilityVault())?.value).keys[cleanKeyId];
-  if (!entry) return fail(404, 'NOT_FOUND', 'Capability key not found.');
-  if (!entry.allowWorkerFetch) return fail(403, 'FETCH_DISABLED', 'Worker on-demand fetch is disabled for this key.');
-
-  const allowedHosts = sanitizeAllowedHosts(entry.allowedHosts);
-  const cleanHostId = String(hostId || '').trim();
-  if (!allowedHosts.includes('*') && (!cleanHostId || !allowedHosts.includes(cleanHostId))) {
-    return fail(403, 'HOST_NOT_ALLOWED', 'Host is not authorized to fetch this key.');
-  }
-  const fields = decryptFields(entry.encrypted, secretMaterial);
-  if (!fields) return fail(500, 'DECRYPT_FAILED', 'Failed to decrypt capability key.');
-  return { ok: true, keyId: cleanKeyId, fields, updatedAt: entry.updatedAt || null };
-}
-
 async function resolveSpeechEnvWithVault(store, baseEnv = process.env) {
   if (!store || typeof store.getCapabilityVault !== 'function') return baseEnv;
   const secretMaterial = getVaultSecretMaterial(baseEnv);
@@ -301,12 +263,10 @@ async function resolveSpeechEnvWithVault(store, baseEnv = process.env) {
   }
   const vc = keys.volcengine_speech?.encrypted ? decryptFields(keys.volcengine_speech.encrypted, secretMaterial) : null;
   if (vc) {
-    if (vc.appId) overlay.HUB_VOLCENGINE_SPEECH_APP_ID = vc.appId;
-    if (vc.token) overlay.HUB_VOLCENGINE_SPEECH_TOKEN = vc.token;
-    if (vc.cluster) overlay.HUB_VOLCENGINE_SPEECH_CLUSTER = vc.cluster;
+    const apiKey = vc.apiKey || vc.realtimeApiKey;
+    if (apiKey) overlay.HUB_VOLCENGINE_ASR_API_KEY = apiKey;
     if (vc.defaultVoice) overlay.HUB_VOLCENGINE_TTS_VOICE = vc.defaultVoice;
     if (vc.asrResourceId) overlay.HUB_VOLCENGINE_ASR_RESOURCE_ID = vc.asrResourceId;
-    if (vc.realtimeApiKey) overlay.HUB_VOLCENGINE_ASR_API_KEY = vc.realtimeApiKey;
     if (vc.realtimeModel) overlay.HUB_VOLCENGINE_ASR_REALTIME_MODEL = vc.realtimeModel;
     if (vc.realtimeEndpoint) overlay.HUB_VOLCENGINE_ASR_REALTIME_URL = vc.realtimeEndpoint;
   }
@@ -320,10 +280,8 @@ module.exports = {
   decryptFields,
   maskSecret,
   sanitizeKeyId,
-  sanitizeAllowedHosts,
   listCapabilityKeys,
   upsertCapabilityKey,
   deleteCapabilityKey,
-  fetchCapabilityKeyForHost,
   resolveSpeechEnvWithVault,
 };

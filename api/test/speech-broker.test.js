@@ -49,8 +49,7 @@ function makeConfiguredEnv(extra = {}) {
   return makeEnv({
     HUB_AZURE_SPEECH_KEY: 'azure-fixture-key',
     HUB_AZURE_SPEECH_REGION: 'eastus',
-    HUB_VOLCENGINE_SPEECH_APP_ID: 'volc-fixture-app',
-    HUB_VOLCENGINE_SPEECH_TOKEN: 'volc-fixture-tok',
+    HUB_VOLCENGINE_ASR_API_KEY: 'volc-fixture-api-key',
     ...extra,
   });
 }
@@ -178,7 +177,7 @@ test('TTS: Azure SSML escaping, style, prosody, and binary audio response', asyn
   assert.match(calls[0].init.body, /<prosody rate="\+10%">A &lt; B &amp; &quot;C&quot; &apos;D&apos; &gt; E<\/prosody>/);
 });
 
-test('TTS: Volcengine JSON request and base64 audio decode', async () => {
+test('TTS: Volcengine v3 JSON request and base64 audio decode', async () => {
   const env = makeConfiguredEnv();
   const store = new MemoryStore();
   const expectedAudio = Buffer.from('volc-audio-bytes');
@@ -189,8 +188,8 @@ test('TTS: Volcengine JSON request and base64 audio decode', async () => {
     return {
       ok: true,
       status: 200,
-      async json() {
-        return { code: 3000, data: expectedAudio.toString('base64') };
+      async text() {
+        return `${JSON.stringify({ code: 0, data: expectedAudio.toString('base64') })}\n${JSON.stringify({ code: 20000000, message: 'OK' })}\n`;
       },
     };
   };
@@ -209,12 +208,11 @@ test('TTS: Volcengine JSON request and base64 audio decode', async () => {
   assert.equal(res.headers['X-Speech-Provider'], 'volcengine');
   assert.deepEqual(res.body, expectedAudio);
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, 'https://openspeech.bytedance.com/api/v1/tts');
-  assert.equal(calls[0].init.headers.Authorization, 'Bearer;volc-fixture-tok');
+  assert.equal(calls[0].url, 'https://openspeech.bytedance.com/api/v3/tts/unidirectional');
+  assert.equal(calls[0].init.headers['X-Api-Key'], 'volc-fixture-api-key');
+  assert.equal(calls[0].init.headers['X-Api-Resource-Id'], 'seed-tts-1.0');
   const sent = JSON.parse(calls[0].init.body);
-  assert.equal(sent.app.appid, 'volc-fixture-app');
-  assert.equal(sent.request.operation, 'query');
-  assert.equal(sent.request.text, 'hello volcengine');
+  assert.equal(sent.req_params.text, 'hello volcengine');
 });
 
 test('TTS: provider=auto fails over from Azure 500 to Volcengine', async () => {
@@ -231,8 +229,8 @@ test('TTS: provider=auto fails over from Azure 500 to Volcengine', async () => {
     return {
       ok: true,
       status: 200,
-      async json() {
-        return { code: 3000, data: fallbackAudio.toString('base64') };
+      async text() {
+        return `${JSON.stringify({ code: 0, data: fallbackAudio.toString('base64') })}\n`;
       },
     };
   };
@@ -267,7 +265,7 @@ test('TTS: provider=auto routes Volcengine voice to Volcengine first and falls b
       env,
       fetchImpl: async (url) => {
         urls1.push(url);
-        return { ok: true, status: 200, async json() { return { code: 3000, data: volcAudio.toString('base64') }; } };
+        return { ok: true, status: 200, async text() { return `${JSON.stringify({ code: 0, data: volcAudio.toString('base64') })}\n`; } };
       },
     },
   );
@@ -348,7 +346,7 @@ test('TTS: provider-agnostic opus outputFormat maps per provider and supports au
         return {
           ok: true,
           status: 200,
-          async json() { return { code: 3000, data: fakeOgg.toString('base64') }; },
+          async text() { return `${JSON.stringify({ code: 0, data: fakeOgg.toString('base64') })}\n`; },
         };
       },
     },
@@ -358,7 +356,7 @@ test('TTS: provider-agnostic opus outputFormat maps per provider and supports au
   assert.equal(volcRes.headers['X-Speech-Provider'], 'volcengine');
   assert.deepEqual(volcRes.body, fakeOgg);
   assert.equal(volcCalls.length, 1);
-  assert.equal(JSON.parse(volcCalls[0].init.body).audio.encoding, 'ogg_opus');
+  assert.equal(JSON.parse(volcCalls[0].init.body).req_params.audio_params.format, 'ogg_opus');
 
   // 3. provider=auto + outputFormat='opus' falls back cleanly from Azure failure to Volcengine
   const failoverCalls = [];
@@ -379,7 +377,7 @@ test('TTS: provider-agnostic opus outputFormat maps per provider and supports au
         return {
           ok: true,
           status: 200,
-          async json() { return { code: 3000, data: fakeOgg.toString('base64') }; },
+          async text() { return `${JSON.stringify({ code: 0, data: fakeOgg.toString('base64') })}\n`; },
         };
       },
     },
@@ -390,7 +388,7 @@ test('TTS: provider-agnostic opus outputFormat maps per provider and supports au
   assert.deepEqual(failoverRes.body, fakeOgg);
   assert.equal(failoverCalls.length, 2);
   assert.equal(failoverCalls[0].init.headers['X-Microsoft-OutputFormat'], 'ogg-16khz-16bit-mono-opus');
-  assert.equal(JSON.parse(failoverCalls[1].init.body).audio.encoding, 'ogg_opus');
+  assert.equal(JSON.parse(failoverCalls[1].init.body).req_params.audio_params.format, 'ogg_opus');
 
   // 4. Invalid outputFormat still returns 400 INVALID_OUTPUT_FORMAT
   const invalidRes = await handlePostSpeechTts(
@@ -478,8 +476,7 @@ test('STT: parses Azure detailed response, Volcengine flash ASR, and auto failov
 
   const volcFetch = async (url, init) => {
     assert.equal(url, 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash');
-    assert.equal(init.headers['X-Api-App-Key'], 'volc-fixture-app');
-    assert.equal(init.headers['X-Api-Access-Key'], 'volc-fixture-tok');
+    assert.equal(init.headers['X-Api-Key'], 'volc-fixture-api-key');
     return {
       ok: true,
       status: 200,

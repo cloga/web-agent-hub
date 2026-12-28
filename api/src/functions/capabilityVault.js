@@ -1,14 +1,13 @@
 'use strict';
 
 const { app } = require('@azure/functions');
-const { authenticateHostRequestAsync, authenticateMemberRequest } = require('../lib/auth');
+const { authenticateMemberRequest } = require('../lib/auth');
 const { ROLES } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const {
   listCapabilityKeys,
   upsertCapabilityKey,
   deleteCapabilityKey,
-  fetchCapabilityKeyForHost,
 } = require('../lib/capabilityVault');
 const {
   startAzureSpeechDeviceCode,
@@ -60,12 +59,10 @@ async function handlePutCapabilityKey(request, { store = null, env = process.env
 
   const activeStore = store || getStore(env);
   const keyId = request.params?.keyId || '';
-  const { fields, allowWorkerFetch, allowedHosts, label } = parsed.body;
+  const { fields, label } = parsed.body;
   const result = await upsertCapabilityKey(activeStore, {
     keyId,
     fields,
-    allowWorkerFetch,
-    allowedHosts,
     label,
     updatedBy: auth.member.memberId || auth.member.displayName || 'owner',
     env,
@@ -93,29 +90,6 @@ async function handleDeleteCapabilityKey(request, { store = null, env = process.
       ok: false,
       code: result.code || 'VAULT_ERROR',
       error: result.error || 'Failed to delete capability key.',
-    });
-  }
-  return respond(200, result);
-}
-
-async function handleFetchCapabilityKey(request, { store = null, env = process.env } = {}) {
-  const activeStore = store || getStore(env);
-  const hostAuth = await authenticateHostRequestAsync(request, activeStore, env);
-  if (!hostAuth) {
-    return respond(401, { ok: false, error: 'Unauthorized' });
-  }
-
-  const keyId = request.params?.keyId || '';
-  const result = await fetchCapabilityKeyForHost(activeStore, {
-    keyId,
-    hostId: hostAuth.hostId,
-    env,
-  });
-  if (!result.ok) {
-    return respond(result.status || 400, {
-      ok: false,
-      code: result.code || 'VAULT_ERROR',
-      error: result.error || 'Failed to fetch capability key.',
     });
   }
   return respond(200, result);
@@ -187,13 +161,6 @@ app.http('capabilityKeysDelete', {
   handler: (request) => handleDeleteCapabilityKey(request),
 });
 
-app.http('capabilityKeysFetch', {
-  methods: ['POST'],
-  authLevel: 'anonymous',
-  route: 'capabilities/keys/{keyId}/fetch',
-  handler: (request) => handleFetchCapabilityKey(request),
-});
-
 app.http('capabilityAzureSpeechDeviceCode', {
   methods: ['POST'],
   authLevel: 'anonymous',
@@ -219,7 +186,6 @@ module.exports = {
   handleListCapabilityKeys,
   handlePutCapabilityKey,
   handleDeleteCapabilityKey,
-  handleFetchCapabilityKey,
   handleAzureSpeechDeviceCode,
   handleAzureSpeechPoll,
   handleAzureSpeechImport,
