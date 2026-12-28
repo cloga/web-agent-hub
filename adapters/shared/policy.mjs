@@ -106,6 +106,7 @@ export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'werewolf_start_game',
   'werewolf_get_status',
   'werewolf_stop_game',
+  'request_human_decision',
   'handoff_to_chief',
   'read_chief_handoff_result',
   'manage_task_followup',

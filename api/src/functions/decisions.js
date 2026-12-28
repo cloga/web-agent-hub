@@ -1,0 +1,204 @@
+'use strict';
+
+const { app } = require('@azure/functions');
+const { authenticateHostRequestAsync, authenticateMemberRequest, findMemberById } = require('../lib/auth');
+const { ROLES, sanitizeId } = require('../lib/protocol');
+const { getStore } = require('../lib/store');
+const {
+  ALLOWED_STATUSES,
+  createHumanDecision,
+  listHumanDecisions,
+  resolveHumanDecision,
+} = require('../lib/humanDecisions');
+
+const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
+
+function readQueryParam(request, name) {
+  if (request?.query && typeof request.query.get === 'function') return String(request.query.get(name) || '');
+  if (request?.query && typeof request.query === 'object') return String(request.query[name] || '');
+  if (typeof request?.url === 'string') {
+    try { return String(new URL(request.url, 'http://localhost').searchParams.get(name) || ''); } catch { return ''; }
+  }
+  return '';
+}
+
+async function resolveCallerForCreate(request, store, sessionIdHint = '') {
+  const directMember = authenticateMemberRequest(request, process.env);
+  if (directMember) {
+    const sid = sanitizeId(sessionIdHint || '');
+    let session = null;
+    if (sid && typeof store.getSession === 'function') {
+      const candidate = await store.getSession(sid);
+      if (candidate && (directMember.role === ROLES.OWNER || candidate.memberId === directMember.memberId)) {
+        session = candidate;
+      }
+    }
+    return { member: directMember, viaHost: false, sessionId: sid, session };
+  }
+
+  const hostAuth = await authenticateHostRequestAsync(request, store, process.env);
+  if (!hostAuth) return null;
+  const sid = sanitizeId(sessionIdHint || '');
+  if (!sid) return null;
+  const session = typeof store.getSession === 'function' ? await store.getSession(sid) : null;
+  if (!session || session.archivedAt || session.hostId !== hostAuth.hostId || !session.memberId) return null;
+  const member = findMemberById(session.memberId, process.env);
+  return member ? { member, viaHost: true, hostId: hostAuth.hostId, sessionId: sid, session } : null;
+}
+
+async function handleCreateHumanDecision(request) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid JSON body.' } };
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Body must be a JSON object.' } };
+  }
+
+  const store = getStore();
+  const caller = await resolveCallerForCreate(request, store, body.sessionId || body.sourceSessionId || '');
+  if (!caller) {
+    return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
+  }
+
+  const result = await createHumanDecision(store, {
+    memberId: caller.member.memberId,
+    sourceSessionId: caller.sessionId,
+    sourceTurnId: body.sourceTurnId || body.turnId || '',
+    sourceSessionTitle: body.sourceSessionTitle || caller.session?.title || '',
+    title: body.title,
+    summary: body.summary,
+    category: body.category,
+    prUrl: body.prUrl,
+    prNumber: body.prNumber,
+    headSha: body.headSha,
+    options: body.options,
+  });
+
+  if (!result.ok) {
+    return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error } };
+  }
+  return {
+    status: result.deduplicated ? 200 : 201,
+    headers: NO_STORE_HEADERS,
+    jsonBody: { ok: true, decision: result.decision },
+  };
+}
+
+async function handleListHumanDecisions(request) {
+  const member = authenticateMemberRequest(request, process.env);
+  if (!member) {
+    return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
+  }
+
+  const rawStatus = readQueryParam(request, 'status').trim().toLowerCase() || 'all';
+  if (rawStatus !== 'all' && !ALLOWED_STATUSES.includes(rawStatus)) {
+    return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: `Invalid status filter: ${rawStatus}.` } };
+  }
+
+  const store = getStore();
+  const { items, pendingCount } = await listHumanDecisions(store, {
+    memberId: member.memberId,
+    includeAll: member.role === ROLES.OWNER,
+    status: rawStatus,
+  });
+
+  return {
+    status: 200,
+    headers: NO_STORE_HEADERS,
+    jsonBody: { ok: true, pendingCount, decisions: items },
+  };
+}
+
+async function handleResolveHumanDecision(request) {
+  const member = authenticateMemberRequest(request, process.env);
+  if (!member) {
+    return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid JSON body.' } };
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Body must be a JSON object.' } };
+  }
+
+  const store = getStore();
+  const decisionId = request.params?.decisionId || '';
+  const result = await resolveHumanDecision(store, {
+    decisionId,
+    member,
+    optionId: body.optionId,
+    note: body.note,
+    action: body.action || 'resolve',
+  });
+
+  if (!result.ok) {
+    return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error } };
+  }
+
+  const item = result.item;
+  const alreadyResolved = Boolean(result.alreadyResolved);
+  let writeBackOk = false;
+
+  if (item.sourceSessionId && !alreadyResolved) {
+    try {
+      const session = typeof store.getSession === 'function' ? await store.getSession(item.sourceSessionId) : null;
+      if (session && !session.archivedAt && typeof store.appendMessage === 'function') {
+        const chosenLabel = item.status === 'dismissed'
+          ? '已忽略'
+          : (item.chosenOption?.label || item.chosenOption?.id || '');
+        const notePart = item.note ? `（备注：${item.note}）` : '';
+        const shaPart = item.headSha ? ` [SHA: ${item.headSha.slice(0, 12)}]` : '';
+        const content = `[待你拍板已处理] ${item.title} → ${chosenLabel}${notePart}${shaPart}`;
+        await store.appendMessage(item.sourceSessionId, {
+          role: 'user',
+          content,
+          senderId: member.memberId,
+          senderName: member.displayName || member.memberId,
+        });
+        writeBackOk = true;
+      }
+    } catch {
+      writeBackOk = false;
+    }
+  }
+
+  return {
+    status: 200,
+    headers: NO_STORE_HEADERS,
+    jsonBody: { ok: true, decision: item, writeBackOk, alreadyResolved },
+  };
+}
+
+app.http('createHumanDecision', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'decisions',
+  handler: handleCreateHumanDecision,
+});
+
+app.http('listHumanDecisions', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'decisions',
+  handler: handleListHumanDecisions,
+});
+
+app.http('resolveHumanDecision', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'decisions/{decisionId}/resolve',
+  handler: handleResolveHumanDecision,
+});
+
+module.exports = {
+  handleCreateHumanDecision,
+  handleListHumanDecisions,
+  handleResolveHumanDecision,
+};

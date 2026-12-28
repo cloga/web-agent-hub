@@ -40,6 +40,7 @@
     <link rel="stylesheet" href="/phase-pagination.css" />
     <link rel="stylesheet" href="/device-control.css" />
     <link rel="stylesheet" href="/capability-vault.css" />
+    <link rel="stylesheet" href="/human-decisions-ui.css" />
   </head>
   <body>
     <div id="boot-view" class="boot-view" role="status" aria-live="polite">
@@ -457,6 +458,13 @@
                 <line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/><circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/>
               </svg>
               <span class="topbar-btn-label">定位</span>
+            </button>
+            <button id="human-decisions-btn" type="button" class="topbar-icon-btn" title="待你拍板" aria-label="待你拍板">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>
+              </svg>
+              <span class="topbar-btn-label">待拍板</span>
+              <span id="human-decisions-badge" class="sm-topbar-badge hd-topbar-badge hidden">0</span>
             </button>
             <button id="sm-ledger-btn" type="button" class="topbar-icon-btn hidden" title="查看 Super Master 任务台账与验收状态" aria-label="任务台账">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1672,6 +1680,7 @@
     <script src="/phase-pagination.js" defer></script>
     <script src="/device-workspace.js" defer></script>
     <script src="/device-control.js" defer></script>
+    <script src="/human-decisions-ui.js" defer></script>
     <script src="/capability-vault.js" defer></script>
     <script src="/snapshot-delta.js" defer></script>
     <script src="/app.js" defer></script>

@@ -1,0 +1,457 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { signSessionToken } = require('../src/lib/auth');
+const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
+const {
+  MAX_DECISIONS,
+  DEFAULT_OPTIONS,
+  createHumanDecision,
+  listHumanDecisions,
+  resolveHumanDecision,
+} = require('../src/lib/humanDecisions');
+const {
+  handleCreateHumanDecision,
+  handleListHumanDecisions,
+  handleResolveHumanDecision,
+} = require('../src/functions/decisions');
+const { indexedTable } = require('./helpers/indexed-table');
+
+function azureFixture() {
+  const { table, metrics } = indexedTable();
+  const makeStore = () => Object.assign(Object.create(AzureStorageStore.prototype), {
+    _ensureInit: async () => {},
+    sessionsTable: table,
+  });
+  return { store: makeStore(), peer: makeStore(), metrics };
+}
+
+for (const [name, fixture] of [
+  ['MemoryStore', () => { const store = new MemoryStore(); return { store, peer: store }; }],
+  ['AzureStorageStore', azureFixture],
+]) {
+  test(`${name}: create, validate, dedup, CAS parity, list/sort, ACL, resolve, dismiss, and eviction`, async () => {
+    const { store, peer, metrics } = fixture();
+    const t0 = Date.parse('2026-12-28T02:00:00.000Z');
+
+    // Empty store returns empty list and 0 pendingCount
+    const empty = await listHumanDecisions(store, { memberId: 'alice' });
+    assert.deepEqual(empty, { items: [], pendingCount: 0 });
+
+    // Validation failures
+    assert.equal((await createHumanDecision(store, { memberId: 'alice', title: '', summary: 'ok' })).status, 400);
+    assert.equal((await createHumanDecision(store, { memberId: 'alice', title: 'x'.repeat(121), summary: 'ok' })).status, 400);
+    assert.equal((await createHumanDecision(store, { memberId: 'alice', title: 'ok', summary: '' })).status, 400);
+    assert.equal((await createHumanDecision(store, { memberId: 'alice', title: 'ok', summary: 'x'.repeat(501) })).status, 400);
+    assert.equal((await createHumanDecision(store, { memberId: 'alice', title: 'ok', summary: 'ok', category: 'bogus' })).status, 400);
+    assert.equal((await createHumanDecision(store, { memberId: 'alice', title: 'ok', summary: 'ok', prUrl: 'http://github.com/a/b/pull/1' })).status, 400);
+    assert.equal((await createHumanDecision(store, { memberId: 'alice', title: 'ok', summary: 'ok', prUrl: 'https://evil.com/a/b/pull/1' })).status, 400);
+    assert.equal((await createHumanDecision(store, { memberId: 'alice', title: 'ok', summary: 'ok', prUrl: 'https://github.com/a/b/issues/1' })).status, 400);
+    assert.equal((await createHumanDecision(store, { memberId: 'alice', title: 'ok', summary: 'ok', prNumber: 0 })).status, 400);
+    assert.equal((await createHumanDecision(store, { memberId: 'alice', title: 'ok', summary: 'ok', headSha: 'abc' })).status, 400);
+    assert.equal((await createHumanDecision(store, { memberId: 'alice', title: 'ok', summary: 'ok', headSha: 'zzzzzzz' })).status, 400);
+    assert.equal((await createHumanDecision(store, { memberId: 'alice', title: 'ok', summary: 'ok', options: [] })).status, 400);
+    assert.equal((await createHumanDecision(store, {
+      memberId: 'alice',
+      title: 'ok',
+      summary: 'ok',
+      options: [
+        { id: 'a', label: 'A', style: 'primary' },
+        { id: 'b', label: 'B', style: 'secondary' },
+        { id: 'c', label: 'C', style: 'danger' },
+        { id: 'd', label: 'D', style: 'secondary' },
+      ],
+    })).status, 400);
+    assert.equal((await createHumanDecision(store, {
+      memberId: 'alice',
+      title: 'ok',
+      summary: 'ok',
+      options: [{ id: 'a', label: 'A', style: 'neon' }],
+    })).status, 400);
+
+    // Create with default options and GitHub PR metadata
+    const c1 = await createHumanDecision(store, {
+      memberId: 'alice',
+      sourceSessionId: 's_1',
+      sourceTurnId: 't_1',
+      sourceSessionTitle: 'Release PR',
+      title: 'Approve L3 merge for #42',
+      summary: 'Touches owner_protected gate file.',
+      category: 'l3_merge',
+      prUrl: 'https://github.com/cloga/web-agent-hub/pull/42',
+      prNumber: 42,
+      headSha: 'ABCDEF1234567890',
+      now: t0,
+    });
+    assert.equal(c1.ok, true);
+    assert.equal(c1.deduplicated, false);
+    assert.equal(c1.decision.headSha, 'abcdef1234567890');
+    assert.deepEqual(c1.decision.options, DEFAULT_OPTIONS);
+    assert.equal(c1.decision.status, 'pending');
+
+    // Dedup by (sourceSessionId, title, headSha) while pending
+    const c1Dup = await createHumanDecision(peer, {
+      memberId: 'alice',
+      sourceSessionId: 's_1',
+      title: 'Approve L3 merge for #42',
+      summary: 'Different summary should still dedup',
+      headSha: 'abcdef1234567890',
+      now: t0 + 500,
+    });
+    assert.equal(c1Dup.ok, true);
+    assert.equal(c1Dup.deduplicated, true);
+    assert.equal(c1Dup.decision.decisionId, c1.decision.decisionId);
+
+    // Concurrent creation via store and peer (CAS retry parity) + ADO PR URL
+    const [c2, c3] = await Promise.all([
+      createHumanDecision(store, {
+        memberId: 'alice',
+        sourceSessionId: 's_2',
+        title: 'Choose layout variant',
+        summary: 'Left vs right drawer',
+        category: 'design_choice',
+        prUrl: 'https://dev.azure.com/org/proj/_git/repo/pullrequest/99',
+        prNumber: 99,
+        options: [
+          { id: 'left', label: 'Left Drawer', style: 'primary' },
+          { id: 'right', label: 'Right Drawer', style: 'secondary' },
+        ],
+        now: t0 + 2000,
+      }),
+      createHumanDecision(peer, {
+        memberId: 'bob',
+        sourceSessionId: 's_bob',
+        title: 'Restart home host',
+        summary: 'Needs reboot after kernel update',
+        category: 'host_action',
+        now: t0 + 1000,
+      }),
+    ]);
+    assert.equal(c2.ok, true);
+    assert.equal(c3.ok, true);
+
+    // ACL isolation on list
+    const aliceList = await listHumanDecisions(store, { memberId: 'alice' });
+    assert.equal(aliceList.pendingCount, 2);
+    assert.deepEqual(aliceList.items.map((d) => d.decisionId), [c2.decision.decisionId, c1.decision.decisionId]);
+
+    const bobList = await listHumanDecisions(store, { memberId: 'bob' });
+    assert.equal(bobList.pendingCount, 1);
+    assert.deepEqual(bobList.items.map((d) => d.decisionId), [c3.decision.decisionId]);
+
+    const ownerAll = await listHumanDecisions(store, { memberId: 'owner', includeAll: true });
+    assert.equal(ownerAll.pendingCount, 3);
+    assert.deepEqual(ownerAll.items.map((d) => d.decisionId), [
+      c2.decision.decisionId,
+      c3.decision.decisionId,
+      c1.decision.decisionId,
+    ]);
+
+    // ACL isolation on resolve: bob cannot resolve alice's decision
+    const forbidden = await resolveHumanDecision(store, {
+      decisionId: c1.decision.decisionId,
+      member: { memberId: 'bob', role: 'family' },
+      optionId: 'approve',
+      now: t0 + 3000,
+    });
+    assert.equal(forbidden.ok, false);
+    assert.equal(forbidden.status, 403);
+
+    // Missing decision -> 404; invalid optionId -> 400
+    assert.equal((await resolveHumanDecision(store, {
+      decisionId: 'dec_missing',
+      member: { memberId: 'alice', role: 'family' },
+      optionId: 'approve',
+    })).status, 404);
+    assert.equal((await resolveHumanDecision(store, {
+      decisionId: c1.decision.decisionId,
+      member: { memberId: 'alice', role: 'family' },
+      optionId: 'nonexistent',
+    })).status, 400);
+
+    // Resolve c2 by alice
+    const r2 = await resolveHumanDecision(store, {
+      decisionId: c2.decision.decisionId,
+      member: { memberId: 'alice', role: 'family' },
+      optionId: 'left',
+      note: 'Cleaner on mobile',
+      now: t0 + 4000,
+    });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.alreadyResolved, false);
+    assert.equal(r2.item.status, 'resolved');
+    assert.deepEqual(r2.item.chosenOption, { id: 'left', label: 'Left Drawer', style: 'primary' });
+    assert.equal(r2.item.note, 'Cleaner on mobile');
+    assert.equal(r2.item.resolvedBy, 'alice');
+
+    // Idempotent double-resolve
+    const r2Again = await resolveHumanDecision(peer, {
+      decisionId: c2.decision.decisionId,
+      member: { memberId: 'alice', role: 'family' },
+      optionId: 'right',
+      now: t0 + 5000,
+    });
+    assert.equal(r2Again.ok, true);
+    assert.equal(r2Again.alreadyResolved, true);
+    assert.equal(r2Again.item.chosenOption.id, 'left');
+
+    // Pending items sort before resolved items; status=pending filters appropriately
+    const aliceAfterResolve = await listHumanDecisions(store, { memberId: 'alice' });
+    assert.equal(aliceAfterResolve.pendingCount, 1);
+    assert.deepEqual(aliceAfterResolve.items.map((d) => [d.decisionId, d.status]), [
+      [c1.decision.decisionId, 'pending'],
+      [c2.decision.decisionId, 'resolved'],
+    ]);
+    const alicePendingOnly = await listHumanDecisions(store, { memberId: 'alice', status: 'pending' });
+    assert.equal(alicePendingOnly.pendingCount, 1);
+    assert.equal(alicePendingOnly.items.length, 1);
+
+    // Owner can dismiss bob's decision
+    const d3 = await resolveHumanDecision(store, {
+      decisionId: c3.decision.decisionId,
+      member: { memberId: 'owner', role: 'owner' },
+      action: 'dismiss',
+      note: 'No longer needed',
+      now: t0 + 6000,
+    });
+    assert.equal(d3.ok, true);
+    assert.equal(d3.alreadyResolved, false);
+    assert.equal(d3.item.status, 'dismissed');
+    assert.equal(d3.item.chosenOption, null);
+
+    if (metrics) {
+      assert.ok(metrics.reads.every(([pk, rk]) => pk === 'decisions' && rk === 'human-decisions'));
+      assert.equal(metrics.queries.length, 0);
+    }
+  });
+}
+
+test('Eviction removes oldest resolved/dismissed item when MAX_DECISIONS is exceeded', async () => {
+  const store = new MemoryStore();
+  const baseTime = Date.parse('2026-12-28T00:00:00.000Z');
+  const firstIds = [];
+  for (let i = 0; i < MAX_DECISIONS; i += 1) {
+    const res = await createHumanDecision(store, {
+      memberId: 'owner',
+      title: `Decision #${i}`,
+      summary: `Summary ${i}`,
+      now: baseTime + i * 1000,
+    });
+    assert.equal(res.ok, true);
+    if (i < 2) {
+      firstIds.push(res.decision.decisionId);
+      await resolveHumanDecision(store, {
+        decisionId: res.decision.decisionId,
+        member: { memberId: 'owner', role: 'owner' },
+        optionId: 'approve',
+        now: baseTime + 500_000 + i * 1000,
+      });
+    }
+  }
+  const extra = await createHumanDecision(store, {
+    memberId: 'owner',
+    title: 'Decision overflow',
+    summary: 'Should evict Decision #0',
+    now: baseTime + 900_000,
+  });
+  assert.equal(extra.ok, true);
+  const { items } = await listHumanDecisions(store, { memberId: 'owner', includeAll: true });
+  assert.equal(items.length, MAX_DECISIONS);
+  assert.equal(items.some((d) => d.decisionId === firstIds[0]), false);
+  assert.equal(items.some((d) => d.decisionId === firstIds[1]), true);
+  assert.equal(items.some((d) => d.decisionId === extra.decision.decisionId), true);
+});
+
+test('HTTP routes support host-session create, member ACLs, resolve write-back, dismiss, and double-resolve', async (t) => {
+  const env = {
+    HUB_SESSION_SECRET: 'test-only-decisions-session-secret',
+    HUB_MEMBERS_JSON: JSON.stringify([
+      { role: 'owner', memberId: 'owner', displayName: 'Owner' },
+      { role: 'family', memberId: 'alice', displayName: 'Alice' },
+      { role: 'kid', memberId: 'bob', displayName: 'Bob' },
+    ]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({
+      'host-a': 'token-a',
+      'host-b': 'token-b',
+    }),
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const prev = process.env[key];
+    process.env[key] = value;
+    t.after(() => (prev === undefined ? delete process.env[key] : (process.env[key] = prev)));
+  }
+
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+
+  await store.createSession({
+    sessionId: 'sess_alice',
+    memberId: 'alice',
+    hostId: 'host-a',
+    title: 'Alice Feature Work',
+  });
+  await store.createSession({
+    sessionId: 'sess_archived',
+    memberId: 'alice',
+    hostId: 'host-a',
+    title: 'Old Session',
+  });
+  await store.updateSession('sess_archived', { archivedAt: new Date().toISOString() });
+
+  const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const aliceHeaders = { cookie: `hub_session=${signSessionToken('alice')}` };
+  const bobHeaders = { cookie: `hub_session=${signSessionToken('bob')}` };
+  const hostAHeaders = { 'x-hub-host-id': 'host-a', 'x-hub-host-token': 'token-a' };
+  const hostBHeaders = { 'x-hub-host-id': 'host-b', 'x-hub-host-token': 'token-b' };
+
+  // Unauthenticated calls -> 401
+  assert.equal((await handleCreateHumanDecision({ headers: {}, json: async () => ({ title: 'A', summary: 'B' }) })).status, 401);
+  assert.equal((await handleListHumanDecisions({ headers: {} })).status, 401);
+  assert.equal((await handleResolveHumanDecision({ headers: {}, params: { decisionId: 'dec_1' }, json: async () => ({ optionId: 'approve' }) })).status, 401);
+
+  // Host auth requires valid unarchived session owned by that host
+  assert.equal((await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({ title: 'No session', summary: 'Missing sessionId' }),
+  })).status, 401);
+  assert.equal((await handleCreateHumanDecision({
+    headers: hostBHeaders,
+    json: async () => ({ sessionId: 'sess_alice', title: 'Wrong host', summary: 'Host B cannot use Host A session' }),
+  })).status, 401);
+  assert.equal((await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({ sessionId: 'sess_archived', title: 'Archived', summary: 'Cannot use archived session' }),
+  })).status, 401);
+
+  // Valid host-session create -> 201 and auto-populates sourceSessionTitle
+  const createRes = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_alice',
+      sourceTurnId: 'turn_9',
+      title: 'Merge PR #88',
+      summary: 'Ready for L3 sign-off',
+      category: 'l3_merge',
+      prUrl: 'https://github.com/cloga/web-agent-hub/pull/88',
+      prNumber: 88,
+      headSha: '0123456789abcdef0123456789abcdef01234567',
+    }),
+  });
+  assert.equal(createRes.status, 201);
+  assert.equal(createRes.headers['Cache-Control'], 'no-store');
+  assert.equal(createRes.jsonBody.ok, true);
+  assert.equal(createRes.jsonBody.decision.memberId, 'alice');
+  assert.equal(createRes.jsonBody.decision.sourceSessionTitle, 'Alice Feature Work');
+  const decId = createRes.jsonBody.decision.decisionId;
+
+  // Dedup via POST returns 200
+  const dedupRes = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_alice',
+      title: 'Merge PR #88',
+      summary: 'Duplicate call',
+      headSha: '0123456789abcdef0123456789abcdef01234567',
+    }),
+  });
+  assert.equal(dedupRes.status, 200);
+  assert.equal(dedupRes.jsonBody.decision.decisionId, decId);
+
+  // GET /api/decisions ACL isolation
+  const bobList = await handleListHumanDecisions({ headers: bobHeaders, query: { status: 'all' } });
+  assert.equal(bobList.status, 200);
+  assert.equal(bobList.headers['Cache-Control'], 'no-store');
+  assert.equal(bobList.jsonBody.pendingCount, 0);
+  assert.equal(bobList.jsonBody.decisions.length, 0);
+
+  const aliceList = await handleListHumanDecisions({ headers: aliceHeaders, query: { status: 'pending' } });
+  assert.equal(aliceList.status, 200);
+  assert.equal(aliceList.jsonBody.pendingCount, 1);
+  assert.equal(aliceList.jsonBody.decisions.length, 1);
+
+  const ownerList = await handleListHumanDecisions({ headers: ownerHeaders });
+  assert.equal(ownerList.status, 200);
+  assert.equal(ownerList.jsonBody.pendingCount, 1);
+
+  // Non-owner cannot resolve another member's decision
+  const bobResolve = await handleResolveHumanDecision({
+    headers: bobHeaders,
+    params: { decisionId: decId },
+    json: async () => ({ optionId: 'approve' }),
+  });
+  assert.equal(bobResolve.status, 403);
+
+  // Alice resolves -> 200, writeBackOk: true, exact message written to source session
+  const resolveRes = await handleResolveHumanDecision({
+    headers: aliceHeaders,
+    params: { decisionId: decId },
+    json: async () => ({ optionId: 'approve', note: 'LGTM' }),
+  });
+  assert.equal(resolveRes.status, 200);
+  assert.equal(resolveRes.jsonBody.ok, true);
+  assert.equal(resolveRes.jsonBody.alreadyResolved, false);
+  assert.equal(resolveRes.jsonBody.writeBackOk, true);
+  assert.equal(resolveRes.jsonBody.decision.status, 'resolved');
+
+  const msgsAfterFirst = await store.listMessages('sess_alice');
+  assert.equal(msgsAfterFirst.length, 1);
+  assert.equal(msgsAfterFirst[0].role, 'user');
+  assert.equal(
+    msgsAfterFirst[0].content,
+    '[待你拍板已处理] Merge PR #88 → 确认批准（备注：LGTM） [SHA: 0123456789ab]',
+  );
+
+  // Idempotent double-resolve -> alreadyResolved: true, writeBackOk: false, no duplicate message
+  const doubleResolve = await handleResolveHumanDecision({
+    headers: aliceHeaders,
+    params: { decisionId: decId },
+    json: async () => ({ optionId: 'defer' }),
+  });
+  assert.equal(doubleResolve.status, 200);
+  assert.equal(doubleResolve.jsonBody.alreadyResolved, true);
+  assert.equal(doubleResolve.jsonBody.writeBackOk, false);
+  assert.equal((await store.listMessages('sess_alice')).length, 1);
+
+  // Member-cookie create + dismiss + write-back
+  const memberCreate = await handleCreateHumanDecision({
+    headers: aliceHeaders,
+    json: async () => ({
+      sessionId: 'sess_alice',
+      title: 'Pick icon',
+      summary: 'Circle vs square',
+    }),
+  });
+  assert.equal(memberCreate.status, 201);
+  const dismissRes = await handleResolveHumanDecision({
+    headers: aliceHeaders,
+    params: { decisionId: memberCreate.jsonBody.decision.decisionId },
+    json: async () => ({ action: 'dismiss' }),
+  });
+  assert.equal(dismissRes.status, 200);
+  assert.equal(dismissRes.jsonBody.decision.status, 'dismissed');
+  assert.equal(dismissRes.jsonBody.writeBackOk, true);
+  const msgsAfterDismiss = await store.listMessages('sess_alice');
+  assert.equal(msgsAfterDismiss.length, 2);
+  assert.equal(msgsAfterDismiss[1].content, '[待你拍板已处理] Pick icon → 已忽略');
+
+  // Resolve with missing source session still succeeds with writeBackOk: false
+  const orphanCreate = await handleCreateHumanDecision({
+    headers: ownerHeaders,
+    json: async () => ({
+      sourceSessionId: 'sess_nonexistent',
+      title: 'Orphan decision',
+      summary: 'Source session does not exist',
+    }),
+  });
+  assert.equal(orphanCreate.status, 201);
+  const orphanResolve = await handleResolveHumanDecision({
+    headers: ownerHeaders,
+    params: { decisionId: orphanCreate.jsonBody.decision.decisionId },
+    json: async () => ({ optionId: 'approve' }),
+  });
+  assert.equal(orphanResolve.status, 200);
+  assert.equal(orphanResolve.jsonBody.writeBackOk, false);
+  assert.equal(orphanResolve.jsonBody.decision.status, 'resolved');
+});
