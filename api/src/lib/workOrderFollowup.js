@@ -1348,7 +1348,15 @@ async function wakeWorkOrderFollowup({
     return { patch: { followupHook: next }, result: true };
   });
 
-  const leaseResult = await withSuperMasterLease(store, parent.sessionId, async (runner) => {
+  const releaseClaimedWakeLease = (applyBackoff) => store.mutateWorkOrder(roomId, workOrderId, (current) => {
+    if (!ownsLease(current)) return { abort: true };
+    const extra = applyBackoff ? { fallbackBackoffUntil: nowMs + computeFallbackBackoffMs(current.followupHook.wakeAttempts || 0) } : {};
+    return { patch: { followupHook: { ...current.followupHook, wakeLeaseUntil: 0, ...extra } } };
+  }).then((r) => r.workOrder);
+
+  let leaseResult;
+  try {
+    leaseResult = await withSuperMasterLease(store, parent.sessionId, async (runner) => {
     if (!(await authorizeDispatch())) return {};
     if (runner.superMasterCompletedTurns?.[turnId]) {
       const saved = await recordEnqueued(new Date().toISOString());
@@ -1507,36 +1515,17 @@ async function wakeWorkOrderFollowup({
     }
     return { saved };
   }, { waitMs: 5000 });
+  } catch (err) {
+    await releaseClaimedWakeLease(false).catch(() => {});
+    throw err;
+  }
 
   if (leaseResult?.status === 409 && leaseResult?.jsonBody?.code === 'SUPER_MASTER_TRANSITION_BUSY') {
     deferredByBusyRunner = true;
   }
   const delivered = leaseResult?.saved;
   if (delivered?.result) return delivered.workOrder;
-  const released = await store.mutateWorkOrder(roomId, workOrderId, (current) => {
-    if (!ownsLease(current)) return { abort: true };
-    if (deferredByBusyRunner) {
-      return {
-        patch: {
-          followupHook: {
-            ...current.followupHook,
-            wakeLeaseUntil: 0,
-          },
-        },
-      };
-    }
-    const backoffMs = computeFallbackBackoffMs(current.followupHook.wakeAttempts || 0);
-    return {
-      patch: {
-        followupHook: {
-          ...current.followupHook,
-          wakeLeaseUntil: 0,
-          fallbackBackoffUntil: nowMs + backoffMs,
-        },
-      },
-    };
-  });
-  return released.workOrder;
+  return releaseClaimedWakeLease(!deferredByBusyRunner);
 }
 
 async function reconcileFollowupTurnCompleted(store, meta, sessionId, turnId, message = {}, { retireActiveTurn = true } = {}) {

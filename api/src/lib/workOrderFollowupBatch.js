@@ -387,16 +387,24 @@ async function dispatchBatchBucket({
   // An uncharged retry may pick a different host; its hidden session cannot be reused across hosts.
   const hash = createHash('sha256').update(reroutedHost ? `${batchKey}|${reroutedHost.hostId}` : batchKey).digest('hex').slice(0, 24);
   const messageId = `m_followup_batch_${hash}`;
-  const turnId = `t_followup_batch_${hash}`;
-  const destination = reroutedHost ? await store.createSession({
-    sessionId: `sm_wake_${hash}`, ifNotExists: true, memberId: parent.memberId, hostId: reroutedHost.hostId,
-    title: 'Scoped follow-up', isSuperMaster: true, sessionRole: ROUTED_FOLLOWUP_ROLE,
-    parentSuperMasterSessionId: parent.sessionId, agentType: reroutedHost.adapterType,
-  }) : parent;
-  if (reroutedHost && (destination.hostId !== reroutedHost.hostId || destination.memberId !== parent.memberId
-    || destination.parentSuperMasterSessionId !== parent.sessionId || destination.sessionRole !== ROUTED_FOLLOWUP_ROLE)) {
-    return { dispatched: false, count: 0 };
-  }
+  const releaseClaimedLeases = async () => {
+    for (const o of claimedOrders) await store.mutateWorkOrder(o.roomId, o.workOrderId, (cur) => (
+      cur.followupHook?.wakeLeaseUntil === leaseUntil && cur.followupHook.followupId === o.followupHook.followupId
+        && cur.followupHook.wakeLeaseSeq === o.followupHook.wakeLeaseSeq && cur.followupHook.wakeEventKey === o.followupHook.wakeEventKey
+        ? { patch: { followupHook: { ...cur.followupHook, wakeLeaseUntil: 0 } } } : { abort: true }
+    ));
+  };
+  let saved = false;
+  try {
+    const turnId = `t_followup_batch_${hash}`;
+    const destination = reroutedHost ? await store.createSession({
+      sessionId: `sm_wake_${hash}`, ifNotExists: true, memberId: parent.memberId, hostId: reroutedHost.hostId, title: 'Scoped follow-up',
+      isSuperMaster: true, sessionRole: ROUTED_FOLLOWUP_ROLE, parentSuperMasterSessionId: parent.sessionId, agentType: reroutedHost.adapterType,
+    }) : parent;
+    if (reroutedHost && (destination.hostId !== reroutedHost.hostId || destination.memberId !== parent.memberId
+      || destination.parentSuperMasterSessionId !== parent.sessionId || destination.sessionRole !== ROUTED_FOLLOWUP_ROLE)) {
+      await releaseClaimedLeases(); return { dispatched: false, count: 0 };
+    }
   const batchItems = claimedOrders.map((o) => ({
     roomId: o.roomId,
     workOrderId: o.workOrderId,
@@ -471,7 +479,7 @@ async function dispatchBatchBucket({
     return enqueued.length === claimedOrders.length;
   };
 
-  const { saved } = await withSuperMasterLease(store, destination.sessionId, async (runner) => {
+  const leaseRes = await withSuperMasterLease(store, destination.sessionId, async (runner) => {
     if (!(await authorizeDispatch())) return { saved: false };
     const context = reroutedHost ? { member: contextPreview.member, policy: contextPreview.policy,
       superMasterSystemPrompt: contextPreview.superMasterSystemPrompt }
@@ -592,20 +600,10 @@ async function dispatchBatchBucket({
     }
     return { saved: ok };
   }, { waitMs: 5000 });
-
-  if (!saved) {
-    for (const order of claimedOrders) {
-      await store.mutateWorkOrder(order.roomId, order.workOrderId, (cur) => (
-        cur.followupHook?.wakeLeaseUntil === leaseUntil && cur.followupHook.followupId === order.followupHook.followupId
-          && cur.followupHook.wakeLeaseSeq === order.followupHook.wakeLeaseSeq
-          && cur.followupHook.wakeEventKey === order.followupHook.wakeEventKey
-          ? { patch: { followupHook: { ...cur.followupHook, wakeLeaseUntil: 0 } } }
-          : { abort: true }
-      ));
-    }
-    return { dispatched: false, count: 0 };
-  }
-  return { dispatched: true, count: claimedOrders.length, turnId, modelRouting };
+    saved = Boolean(leaseRes?.saved);
+    if (!saved) { await releaseClaimedLeases(); return { dispatched: false, count: 0 }; }
+    return { dispatched: true, count: claimedOrders.length, turnId, modelRouting };
+  } catch (err) { if (!saved) await releaseClaimedLeases().catch(() => {}); throw err; }
 }
 
 async function flushCoalescedFollowupBatches({
