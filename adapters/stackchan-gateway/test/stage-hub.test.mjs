@@ -20,6 +20,7 @@ import {
   renderStageCss,
   renderStageJs,
 } from '../src/stagePage.mjs';
+import { checkStageRequestAuth } from '../src/httpHelpers.mjs';
 
 function makeMockConn() {
   const conn = new EventEmitter();
@@ -309,5 +310,32 @@ describe('stagePage CSP and static guarantees', () => {
     assert.equal(js.includes('resolveMediaSrc'), true);
     assert.equal(js.includes('stage.human_action'), true);
     assert.doesNotThrow(() => new Function(js));
+  });
+
+  it('allows direct private LAN /stage/ws without token when controlToken is unset, and requires token when public/proxied or controlToken is set', () => {
+    const lanReq = { headers: { host: '192.168.31.150:18790' }, socket: { remoteAddress: '::ffff:192.168.31.50' } };
+    const wsUrl = new URL('http://192.168.31.150:18790/stage/ws');
+    assert.equal(checkStageRequestAuth(lanReq, wsUrl, { deviceToken: 'dev-secret' }), true);
+    assert.equal(checkStageRequestAuth(lanReq, wsUrl, { controlToken: 'ctrl-secret', deviceToken: 'dev-secret' }), false);
+
+    const proxiedReq = { headers: { host: 'stage.example.test', 'x-forwarded-for': '203.0.113.5' }, socket: { remoteAddress: '10.0.0.5' } };
+    const pubUrl = new URL('https://stage.example.test/stage/ws');
+    assert.equal(checkStageRequestAuth(proxiedReq, pubUrl, { deviceToken: 'dev-secret', publicBaseUrl: 'https://stage.example.test' }), false);
+    assert.equal(checkStageRequestAuth(proxiedReq, new URL('https://stage.example.test/stage/ws?token=dev-secret'), { deviceToken: 'dev-secret', publicBaseUrl: 'https://stage.example.test' }), true);
+  });
+
+  it('exits finished Werewolf stage view back to subtitle when normal speech subtitle arrives', () => {
+    const hub = createStageHub();
+    hub.updateWerewolf({ gameId: 'g1', phase: 'day_discuss', round: 1, seats: [] });
+    assert.equal(hub.getState().kind, 'werewolf');
+    // Active game stays on werewolf view
+    hub.updateSubtitle({ author: '裁判', text: '1号发言' });
+    assert.equal(hub.getState().kind, 'werewolf');
+    // Finished game transitions back to subtitle on normal speech
+    hub.updateWerewolf({ gameId: 'g1', phase: 'finished', round: 3, seats: [] });
+    assert.equal(hub.getState().kind, 'werewolf');
+    hub.updateSubtitle({ author: 'StackChan', text: '有什么可以帮你？', session: { sessionId: 's1' } });
+    assert.equal(hub.getState().kind, 'subtitle');
+    assert.equal(hub.getState().werewolf, null);
   });
 });

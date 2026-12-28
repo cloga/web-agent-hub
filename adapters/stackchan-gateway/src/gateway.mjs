@@ -281,10 +281,8 @@ export function createStackChanGateway(options = {}) {
   let latestStageWerewolfGame = null;
   let werewolfFocusHandle = null;
   const syncWerewolfHud = (game, opts = {}) => hardwareCtrl.setWerewolfHud(buildWerewolfHudPayload(game, opts));
-  const clearWerewolfUi = () => {
-    werewolfFocusHandle?.release('unbind'); werewolfFocusHandle = null;
-    latestStageWerewolfGame = null; stage.updateWerewolf(null); syncWerewolfHud(null, { active: false });
-  };
+  const clearWerewolfUi = () => { werewolfFocusHandle?.release('unbind'); werewolfFocusHandle = null; latestStageWerewolfGame = null; stage.updateWerewolf(null); syncWerewolfHud(null, { active: false }); };
+  const clearStaleWerewolfUi = () => { if (werewolf.isActive() && werewolf.getState()?.phase === 'finished') unbindWerewolf(); else if (!werewolf.isActive() && stage.getState().kind === 'werewolf') clearWerewolfUi(); };
   const syncStageWerewolf = (game) => {
     if (game?.gameId) { latestStageWerewolfGame = game; stage.updateWerewolf(game); syncWerewolfHud(game); }
     return game;
@@ -549,6 +547,7 @@ export function createStackChanGateway(options = {}) {
         return;
       }
 
+      clearStaleWerewolfUi();
       hardwareCtrl.setFeedbackState(device, 'thinking');
       stage.updateSubtitle({ author: 'StackChan', text: '正在思考…', emotion: 'thinking', session: sessionRouter.getActiveSession() });
       const keyframes = visionBuffer.sampleFrames({ maxFrames: maxKeyframesPerTurn });
@@ -704,7 +703,7 @@ export function createStackChanGateway(options = {}) {
     }
   }
 
-  const checkStageAuth = (req, url) => checkStageRequestAuth(req, url, { controlToken: cleanControlToken, deviceToken: cleanDeviceToken });
+  const checkStageAuth = (req, url) => checkStageRequestAuth(req, url, { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl });
   const checkControlAuth = (req, res) => checkControlRequestAuth(req, res, { controlToken: cleanControlToken });
 
   const handleHttpRequest = createGatewayHttpHandler({
@@ -761,6 +760,7 @@ export function createStackChanGateway(options = {}) {
     devices.set(id, device);
     lastHardwareSeenAt = device.lastSeenAt;
     lanPresence.recordHardwareIp(conn.req?.socket?.remoteAddress);
+    clearStaleWerewolfUi();
     conn.on('text', (text) => handleDeviceText(device, text));
     conn.on('binary', (buf) => handleDeviceBinary(device, buf));
     conn.on('close', () => {
