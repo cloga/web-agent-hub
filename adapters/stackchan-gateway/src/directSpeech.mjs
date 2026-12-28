@@ -5,8 +5,26 @@ export const DEFAULT_AZURE_VOICE = 'zh-CN-XiaoxiaoNeural';
 export const DEFAULT_VOLCENGINE_VOICE = 'zh_female_cancan_mars_bigtts';
 
 const AZURE_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2}-/i;
+const AZURE_REGION_RE = /^[a-z0-9-]{2,32}$/;
 const VOLCENGINE_VOICE_RE = /^(?:zh_|en_|BV|ICL_|S_)/i;
+const VOLCENGINE_HOST_SUFFIXES = Object.freeze(['.bytedance.com', '.volces.com', '.volcengine.com']);
 const TOKEN_REFRESH_MARGIN_MS = 60_000;
+
+export function parseTrustedVolcengineTtsUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT;
+  let parsed;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    return '';
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return '';
+  const host = String(parsed.hostname || '').toLowerCase();
+  const allowed = host === 'openspeech.bytedance.com'
+    || VOLCENGINE_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix) && host.length > suffix.length);
+  return allowed ? parsed.toString() : '';
+}
 
 export function inferDirectTtsProvider({ provider = '', voice = '', defaultProvider = '' } = {}) {
   const norm = String(provider || '').trim().toLowerCase();
@@ -87,17 +105,21 @@ export function createDirectSpeechClient({
     }
     const issued = await issueToken({ provider: key });
     const ttlSec = Math.max(60, Number(issued?.expiresInSeconds) || (key === 'volcengine' ? 600 : 540));
+    const rawRegion = String(issued?.region || '').trim().toLowerCase();
+    const region = AZURE_REGION_RE.test(rawRegion) ? rawRegion : '';
+    const rawTtsEndpoint = String(issued?.ttsEndpoint || '').trim();
+    const ttsEndpoint = key === 'volcengine' ? parseTrustedVolcengineTtsUrl(rawTtsEndpoint) : '';
     const entry = {
       provider: key,
       token: String(issued?.token || '').trim(),
-      region: String(issued?.region || '').trim().toLowerCase(),
-      ttsEndpoint: String(issued?.ttsEndpoint || '').trim(),
+      region,
+      ttsEndpoint,
       defaultVoice: String(issued?.defaultVoice || '').trim(),
       defaultLanguage: String(issued?.defaultLanguage || '').trim(),
       expiresAt: now + ttlSec * 1000,
     };
-    if (!entry.token || (key === 'azure' && !entry.region)) {
-      throw makeDirectError(`Direct ${key} speech token response missing credentials.`, {
+    if (!entry.token || (key === 'azure' && !entry.region) || (key === 'volcengine' && !entry.ttsEndpoint)) {
+      throw makeDirectError(`Direct ${key} speech token response missing or invalid credentials.`, {
         provider: key,
         code: 'DIRECT_TOKEN_INCOMPLETE',
       });

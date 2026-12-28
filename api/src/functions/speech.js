@@ -233,6 +233,9 @@ async function handlePostSpeechToken(request, { store = null, env = process.env,
     region: result.region,
     expiresInSeconds: result.expiresInSeconds,
     ...(result.endpoint ? { endpoint: result.endpoint } : {}),
+    ...(result.ttsEndpoint ? { ttsEndpoint: result.ttsEndpoint } : {}),
+    ...(result.defaultVoice ? { defaultVoice: result.defaultVoice } : {}),
+    ...(result.defaultLanguage ? { defaultLanguage: result.defaultLanguage } : {}),
     ...(result.model ? { model: result.model } : {}),
   });
 }

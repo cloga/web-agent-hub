@@ -475,7 +475,9 @@ export function createHubSpeechProvider({
         lastAsrProvider = 'azure';
         return directRes;
       } catch (err) {
-        const tokenMissing = err?.code === 'DIRECT_TOKEN_INCOMPLETE' || err?.status === 404 || err?.status === 405 || err?.status === 501;
+        const tokenMissing = err?.code === 'DIRECT_TOKEN_INCOMPLETE'
+          || err?.code === 'SPEECH_CAPABILITY_UNAVAILABLE'
+          || err?.status === 404 || err?.status === 405 || err?.status === 501;
         if (!tokenMissing) throw err;
         logger?.debug?.(`[stackchan-gateway] direct Azure STT fallback to Hub: ${err?.message || err}`);
       }

@@ -1023,5 +1023,35 @@ describe('hubClient.mjs', () => {
     assert.equal(sttRes.direct, true);
     assert.equal(azureTokenSeq, 2, 'direct Azure REST STT should reuse cached STS token');
     assert.equal(calls.filter((c) => c.url.endsWith('/api/speech/stt')).length, 0);
+
+    // 4. SSRF guard: untrusted ttsEndpoint or malformed Azure region must NEVER receive credentials (falls back safely to Hub)
+    const ssrfUrls = [];
+    const guardedProvider = createSpeechProvider({
+      provider: 'hub',
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'ht_guard',
+      speechProvider: 'volcengine',
+      directSpeech: true,
+      fetchImpl: async (url, init) => {
+        ssrfUrls.push(url);
+        if (url.endsWith('/api/speech/token')) {
+          const reqBody = JSON.parse(init.body);
+          if (reqBody.provider === 'volcengine') {
+            return makeJsonResponse(200, { ok: true, provider: 'volcengine', token: 'secret-volc', ttsEndpoint: 'https://evil.example.com/steal', expiresInSeconds: 600 });
+          }
+          return makeJsonResponse(200, { ok: true, provider: 'azure', token: 'secret-az', region: 'eastasia@evil.example.com', expiresInSeconds: 600 });
+        }
+        if (url.endsWith('/api/speech/tts')) {
+          return makeBinaryResponse(200, Buffer.from('HUB_SAFE_FALLBACK'), 'audio/ogg', { 'x-speech-provider': 'volcengine' });
+        }
+        throw new Error(`SSRF leak to untrusted host: ${url}`);
+      },
+    });
+    const safeVolc = await guardedProvider.synthesize('安全检查');
+    assert.equal(safeVolc.audio.toString('utf8'), 'HUB_SAFE_FALLBACK');
+    guardedProvider.setProvider('azure');
+    const safeAzure = await guardedProvider.synthesize('安全检查二');
+    assert.equal(safeAzure.audio.toString('utf8'), 'HUB_SAFE_FALLBACK');
+    assert.equal(ssrfUrls.some((u) => u.includes('evil.example.com')), false);
   });
 });
