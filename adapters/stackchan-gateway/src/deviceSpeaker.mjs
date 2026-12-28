@@ -1,6 +1,6 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage, buildMcpRequest } from './protocol.mjs';
 import { extractSpokenSentences, coalesceSpokenSentences } from './spokenFilter.mjs';
-import { prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
+import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 
 const LED_STATES = Object.freeze({
   idle: Object.freeze({ red: 0, green: 0, blue: 0, emotion: 'sleepy' }),
@@ -169,7 +169,7 @@ export async function speakToDevice(
     speechProvider = null,
     audioCodec = null,
     downlinkPacing = true,
-    downlinkPrebufferFrames = 5,
+    downlinkPrebufferFrames = 6,
     hardwareCtrl = null,
     lastDiagnostics = null,
     logger = console,
@@ -193,11 +193,18 @@ export async function speakToDevice(
 
   let spokenSentences = 0;
   let sentPackets = 0;
+  const pacer = createDownlinkPacer({
+    frameDurationMs: device?.audioFrameDurationMs || 60,
+    prebufferFrames: downlinkPrebufferFrames,
+    pacing: downlinkPacing,
+  });
   const downlinkOpts = {
     encodeFrame: encodeStackChanFrame,
     opusMsgType: STACKCHAN_MSG.OPUS,
     codec: audioCodec,
     volume,
+    pacer,
+    drain: false,
     signal,
     logger,
     pacing: downlinkPacing,
@@ -264,10 +271,13 @@ export async function speakToDevice(
     }
     if (device.conn.readyState === 'open') {
       if (!signal?.aborted) {
-        device.conn.sendJson(buildTtsState('stop'));
-        const nextState = device.listening ? 'listening' : 'idle';
-        if (hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, nextState);
-        else device.conn.sendJson(buildEmotionMessage(nextState === 'listening' ? 'curious' : 'sleepy'));
+        await pacer.drain(signal);
+        if (!signal?.aborted && device.conn.readyState === 'open') {
+          device.conn.sendJson(buildTtsState('stop'));
+          const nextState = device.listening ? 'listening' : 'idle';
+          if (hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, nextState);
+          else device.conn.sendJson(buildEmotionMessage(nextState === 'listening' ? 'curious' : 'sleepy'));
+        }
       }
     } else {
       hardwareCtrl?.stopPulse?.(device);

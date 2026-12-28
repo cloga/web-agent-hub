@@ -177,6 +177,7 @@ export function createWebSocketServer({
 }
 
 function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
+  try { socket?.setNoDelay?.(true); } catch { /* ignore */ }
   const conn = new EventEmitter();
   conn.id = crypto.randomBytes(8).toString('hex');
   conn.req = req;
