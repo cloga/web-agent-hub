@@ -116,10 +116,10 @@ export function createStackChanGateway(options = {}) {
   const lanPresence = createLanPresenceProbe({ getConnectedCount: () => devices.size, onChange: (st) => stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: st.hardwareReachable, lastSeenAt: lastHardwareSeenAt }), enabled: options.lanPresenceProbe ?? (process.env.STACKCHAN_LAN_PROBE !== 'false'), logger });
   const onnxVp = createOnnxVoiceprintExtractor({ modelPath: options.voiceprintModelPath ?? process.env.STACKCHAN_VOICEPRINT_MODEL, enabled: options.onnxVoiceprint ?? (process.env.STACKCHAN_ONNX_VOICEPRINT !== 'false'), logger });
   const speakerProfiles = createSpeakerProfileStore({ storePath: options.voiceprintStorePath ?? process.env.STACKCHAN_VOICEPRINT_PATH ?? '', gatePolicy: options.speakerGate ?? process.env.STACKCHAN_SPEAKER_GATE, minScore: onnxVp.available ? onnxVp.minScore : DEFAULT_VOICEPRINT_MIN_SCORE, externalExtractor: onnxVp.available ? onnxVp.extract : null, backend: onnxVp.backend, logger });
-  const abortDeviceAsr = (device) => { device?.asrSession?.abort?.(); if (device) device.asrSession = null; };
+  const abortDeviceAsr = (device) => { device?.asrSession?.abort?.(); if (device) { device.asrSession = null; device.lastPartialTranscript = ''; } };
   const startDeviceAsr = (device) => {
     abortDeviceAsr(device);
-    if (streamingAsr.isAvailable()) device.asrSession = streamingAsr.startSession(device, { onPartial: (t) => stage.updateSubtitle({ author: '我 (识别中)', text: t, emotion: 'listening', session: sessionRouter.getActiveSession() }) });
+    if (streamingAsr.isAvailable()) device.asrSession = streamingAsr.startSession(device, { onPartial: (t) => { device.lastPartialTranscript = String(t || ''); stage.updateSubtitle({ author: '我 (识别中)', text: t, emotion: 'listening', session: sessionRouter.getActiveSession() }); } });
   };
 
   function startAutoVad(device) {
@@ -127,6 +127,7 @@ export function createStackChanGateway(options = {}) {
     const vadHpState = createHighpassState();
     device.vad = createAutoListenVad({
       device, audioCodec, speechDetector: audioFrontend.createVadSession(),
+      getPartialTranscript: () => device.lastPartialTranscript || '',
       preprocessPcm16: (pcm, opts) => audioFrontend.preprocessChunkPcm16(pcm, { ...opts, state: vadHpState }),
       ...(vad && typeof vad === 'object' ? vad : {}), keepListeningOnNoSpeech: true, logger,
       onWindowMetrics: ({ rms, method }) => {

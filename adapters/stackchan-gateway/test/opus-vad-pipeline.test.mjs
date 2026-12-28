@@ -11,7 +11,7 @@ import {
 } from '../src/audioCodec.mjs';
 import { createStackChanGateway, PIPELINE_MODES } from '../src/gateway.mjs';
 import { decodeStackChanFrame, STACKCHAN_MSG } from '../src/protocol.mjs';
-import { computePcm16Rms, createAutoListenVad } from '../src/vad.mjs';
+import { computePcm16Rms, computeSemanticSilenceMs, createAutoListenVad } from '../src/vad.mjs';
 import { encodeWsFrame } from '../src/wsServer.mjs';
 
 function makePcm16Tone(amplitude, sampleCount = 960) {
@@ -273,7 +273,7 @@ test('createAutoListenVad detects speech->silence via PCM RMS, skips ffmpeg on D
   assert.equal(noSpeechReason, 'no_speech');
 });
 
-test('low-latency defaults: sendDownlinkAudio prebuffer=3 frames and createAutoListenVad silenceDurationMs=550ms', async () => {
+test('low-latency defaults: sendDownlinkAudio prebuffer=3 frames and createAutoListenVad silenceDurationMs=900ms', async () => {
   // 1. Default prebufferFrames is 3 (180ms at 60ms/frame): first 3 burst, frames 4..5 pace at 60ms, drain=180ms
   const packets = Array.from({ length: 5 }, (_, i) => Buffer.from([0x18, i]));
   const sleeps = [];
@@ -296,7 +296,7 @@ test('low-latency defaults: sendDownlinkAudio prebuffer=3 frames and createAutoL
   });
   assert.deepEqual(sleeps, [60, 60, 180], 'default prebufferFrames should be 3 (180ms drain)');
 
-  // 2. Default VAD silenceDurationMs is 550ms: 8 DTX frames (480ms) stays active; +2 DTX frames (600ms >= 550ms) ends
+  // 2. Default VAD silenceDurationMs is 900ms: 14 DTX frames (840ms) stays active; +2 DTX frames (960ms >= 900ms) ends
   const loudPcm = makePcm16Tone(5000, 960);
   const vadDevice = { audioFormat: 'opus', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60, audioChunks: [] };
   const speechFrame = Buffer.alloc(40, 0xaa);
@@ -316,17 +316,79 @@ test('low-latency defaults: sendDownlinkAudio prebuffer=3 frames and createAutoL
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(vad.hasSpeech(), true);
 
-  // 8 frames = 480ms < 550ms -> still active
-  for (let i = 0; i < 8; i += 1) vadDevice.audioChunks.push(dtxFrame);
+  // 14 frames = 840ms < 900ms -> still active
+  for (let i = 0; i < 14; i += 1) vadDevice.audioChunks.push(dtxFrame);
   vad.onFrame();
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(endedReason, null, '480ms silence should not end before 550ms default');
+  assert.equal(endedReason, null, '840ms silence should not end before 900ms default');
 
-  // +2 frames = 600ms >= 550ms -> triggers 'silence'
+  // +2 frames = 960ms >= 900ms -> triggers 'silence'
   vadDevice.audioChunks.push(dtxFrame, dtxFrame);
   vad.onFrame();
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(endedReason, 'silence', '600ms silence should trigger 550ms default');
+  assert.equal(endedReason, 'silence', '960ms silence should trigger 900ms default');
+  vad.stop();
+});
+
+test('semantic endpointing extends silence on incomplete clauses and fast-cuts complete sentences', async () => {
+  // Pure unit checks on real observed Chinese utterances
+  assert.equal(computeSemanticSilenceMs('现在几点了？'), 650);
+  assert.equal(computeSemanticSilenceMs('换成灿灿吧'), 650);
+  assert.equal(computeSemanticSilenceMs('帮我查一下天气'), 900);
+  assert.equal(computeSemanticSilenceMs(''), 900);
+  assert.equal(computeSemanticSilenceMs('那明天 A 股的'), 1500);
+  assert.equal(computeSemanticSilenceMs('你能看一下最近的数据吗？我觉得'), 1500);
+  assert.equal(computeSemanticSilenceMs('我的意思是我觉得你现在想'), 1500);
+  assert.equal(computeSemanticSilenceMs('但是那个我我'), 1500);
+  assert.equal(computeSemanticSilenceMs('这个音色，'), 1500);
+
+  // Live VAD integration: dangling clause waits until 1500ms, then user finishes sentence -> fast-cuts at 650ms
+  const loudPcm = makePcm16Tone(5000, 960);
+  const vadDevice = { audioFormat: 'opus', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60, audioChunks: [] };
+  const speechFrame = Buffer.alloc(40, 0xaa);
+  const dtxFrame = Buffer.from([0xf8, 0x00, 0x01]);
+  let partialText = '你能看一下最近的数据吗？我觉得';
+  let endedReason = null;
+
+  const vad = createAutoListenVad({
+    device: vadDevice,
+    audioCodec: { decodeOpusToPcm16: async () => loudPcm },
+    getPartialTranscript: () => partialText,
+    windowFrames: 2,
+    minSpeechFrames: 2,
+    noSpeechTimeoutMs: 5000,
+    inactivityTimeoutMs: 1200,
+    onSpeechEnd: (reason) => { endedReason = reason; },
+  });
+  vad.start();
+
+  // Speech starts
+  vadDevice.audioChunks.push(speechFrame, speechFrame);
+  vad.onFrame();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(vad.hasSpeech(), true);
+
+  // 18 DTX frames = 1080ms (> 900ms base, < 1500ms incomplete) -> must NOT cut off dangling "我觉得"
+  for (let i = 0; i < 18; i += 1) vadDevice.audioChunks.push(dtxFrame);
+  vad.onFrame();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(endedReason, null, '1080ms pause on dangling clause "我觉得" must not prematurely end');
+
+  // User resumes speaking and completes the sentence -> silence resets, then 12 frames (720ms >= 650ms) fast-cuts
+  partialText = '你能看一下最近的数据吗？我觉得有点慢，对吗？';
+  vadDevice.audioChunks.push(speechFrame, speechFrame);
+  vad.onFrame();
+  await new Promise((r) => setTimeout(r, 20));
+
+  for (let i = 0; i < 10; i += 1) vadDevice.audioChunks.push(dtxFrame); // 600ms < 650ms
+  vad.onFrame();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(endedReason, null, '600ms silence should stay active before 650ms complete threshold');
+
+  vadDevice.audioChunks.push(dtxFrame, dtxFrame); // 720ms >= 650ms
+  vad.onFrame();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(endedReason, 'silence', '720ms silence on complete question must fast-cut');
   vad.stop();
 });
 

@@ -17,6 +17,46 @@ export function computePcm16Rms(pcmBuffer) {
 
 export const DEFAULT_SPEECH_RMS_THRESHOLD = 180;
 export const DEFAULT_PRE_ROLL_FRAMES = 10;
+export const DEFAULT_SILENCE_DURATION_MS = 900;
+export const DEFAULT_COMPLETE_SILENCE_MS = 650;
+export const DEFAULT_INCOMPLETE_SILENCE_MS = 1500;
+export const DEFAULT_INACTIVITY_TIMEOUT_MS = 1200;
+
+const INCOMPLETE_PUNCT_RE = /(?:[,，、：:…—-]|\.{2,})$/;
+const INCOMPLETE_STUTTER_RE = /([我你他她它这那的就但想说看是在])\1$/;
+const INCOMPLETE_WORD_RE = /(?:但是|不过|而且|所以|因为|如果|虽然|然而|然后|就是|那个|这个|我觉得|我想|我的意思是|比如说|或者|还有|以及|关于|对于|其实|好像|可能|应该|需要|想要|打算|准备|正在|刚想|是不是|能不能|要不要|怎么|什么|为什么|但|的|得|地|叫|想|说|看|是|在|和|跟|与|把|被|给|让|向|往|从|到)$/;
+const COMPLETE_PUNCT_RE = /[？?！!。]$/;
+const COMPLETE_PARTICLE_RE = /(?:吗|呢|吧|呀|啊|嘛|哦|啦|咯|了|谢谢|好的|可以|行|没事|算了|拜拜|再见)$/;
+
+/**
+ * Compute dynamic VAD silence threshold from the live streaming ASR partial transcript.
+ * Incomplete/dangling clauses get extended patience so mid-sentence thinking pauses are not cut off;
+ * clearly finished sentences/questions cut faster to keep turn latency low.
+ */
+export function computeSemanticSilenceMs(
+  partialText,
+  {
+    baseSilenceMs = DEFAULT_SILENCE_DURATION_MS,
+    completeSilenceMs = DEFAULT_COMPLETE_SILENCE_MS,
+    incompleteSilenceMs = DEFAULT_INCOMPLETE_SILENCE_MS,
+  } = {},
+) {
+  const safeBase = Math.max(120, Math.floor(Number(baseSilenceMs) || DEFAULT_SILENCE_DURATION_MS));
+  const text = String(partialText || '').trim();
+  if (!text) return safeBase;
+
+  const safeIncomplete = Math.max(safeBase, Math.floor(Number(incompleteSilenceMs) || DEFAULT_INCOMPLETE_SILENCE_MS));
+  if (INCOMPLETE_PUNCT_RE.test(text) || INCOMPLETE_STUTTER_RE.test(text) || INCOMPLETE_WORD_RE.test(text)) {
+    return safeIncomplete;
+  }
+
+  const safeComplete = Math.max(120, Math.min(safeBase, Math.floor(Number(completeSilenceMs) || DEFAULT_COMPLETE_SILENCE_MS)));
+  if (COMPLETE_PUNCT_RE.test(text) || (text.length >= 2 && COMPLETE_PARTICLE_RE.test(text))) {
+    return safeComplete;
+  }
+
+  return safeBase;
+}
 
 /**
  * Server-side VAD / end-of-speech detector for xiaozhi-esp32 `mode: "auto"` continuous Opus streams.
@@ -26,6 +66,7 @@ export function createAutoListenVad({
   onSpeechEnd,
   onNoSpeech = null,
   onWindowMetrics = null,
+  getPartialTranscript = null,
   audioCodec = null,
   speechDetector = null,
   preprocessPcm16 = null,
@@ -35,17 +76,21 @@ export function createAutoListenVad({
   dtxMaxBytes = 8,
   fallbackSpeechBytes = 24,
   windowFrames = 5,
-  silenceDurationMs = 550,
+  silenceDurationMs = DEFAULT_SILENCE_DURATION_MS,
+  completeSilenceMs = DEFAULT_COMPLETE_SILENCE_MS,
+  incompleteSilenceMs = DEFAULT_INCOMPLETE_SILENCE_MS,
   minSpeechFrames = 2,
-  inactivityTimeoutMs = 850,
+  inactivityTimeoutMs = DEFAULT_INACTIVITY_TIMEOUT_MS,
   noSpeechTimeoutMs = 8000,
   maxUtteranceMs = 15_000,
   logger = console,
 } = {}) {
   const safeWindowFrames = Math.max(1, Math.floor(Number(windowFrames) || 5));
   const safeMinSpeechFrames = Math.max(1, Math.floor(Number(minSpeechFrames) || 2));
-  const safeSilenceMs = Math.max(120, Math.floor(Number(silenceDurationMs) || 550));
-  const safeInactivityMs = Math.max(200, Math.floor(Number(inactivityTimeoutMs) || 850));
+  const safeSilenceMs = Math.max(120, Math.floor(Number(silenceDurationMs) || DEFAULT_SILENCE_DURATION_MS));
+  const safeCompleteSilenceMs = Math.max(120, Math.floor(Number(completeSilenceMs) || DEFAULT_COMPLETE_SILENCE_MS));
+  const safeIncompleteSilenceMs = Math.max(safeSilenceMs, Math.floor(Number(incompleteSilenceMs) || DEFAULT_INCOMPLETE_SILENCE_MS));
+  const safeInactivityMs = Math.max(200, Math.floor(Number(inactivityTimeoutMs) || DEFAULT_INACTIVITY_TIMEOUT_MS));
   const safeNoSpeechMs = Math.max(500, Math.floor(Number(noSpeechTimeoutMs) || 8000));
   const safeMaxUtteranceMs = Math.max(1000, Math.floor(Number(maxUtteranceMs) || 15_000));
   const safeRmsThreshold = Math.max(1, Number(speechRmsThreshold) || DEFAULT_SPEECH_RMS_THRESHOLD);
@@ -155,8 +200,25 @@ export function createAutoListenVad({
     triggerEnd('no_speech');
   }
 
+  function resolveSilenceThresholdMs() {
+    if (typeof getPartialTranscript !== 'function') return safeSilenceMs;
+    try {
+      const partial = getPartialTranscript();
+      return computeSemanticSilenceMs(partial, {
+        baseSilenceMs: safeSilenceMs,
+        completeSilenceMs: safeCompleteSilenceMs,
+        incompleteSilenceMs: safeIncompleteSilenceMs,
+      });
+    } catch {
+      return safeSilenceMs;
+    }
+  }
+
   function resetInactivityTimer() {
     if (inactivityTimer) clearTimeout(inactivityTimer);
+    const waitMs = speechDetected
+      ? Math.max(safeInactivityMs, resolveSilenceThresholdMs())
+      : safeInactivityMs;
     inactivityTimer = setTimeout(() => {
       if (!active || ended) return;
       const chunkCount = Array.isArray(device?.audioChunks) ? device.audioChunks.length : 0;
@@ -165,7 +227,7 @@ export function createAutoListenVad({
       } else {
         handleNoSpeech();
       }
-    }, safeInactivityMs);
+    }, waitMs);
     inactivityTimer.unref?.();
   }
 
@@ -252,7 +314,7 @@ export function createAutoListenVad({
         silenceMs = 0;
       } else if (speechDetected) {
         silenceMs += windowMs;
-        if (silenceMs >= safeSilenceMs) {
+        if (silenceMs >= resolveSilenceThresholdMs()) {
           triggerEnd('silence');
           return;
         }
