@@ -270,3 +270,37 @@ test('cross-ID convergence (native-prompt -> hub-prompt) records pathDropped and
   const guardedWithSame = ledger.guardSameSessionTransition(prev, merged, 'chat', { isSameMessage });
   assert.deepEqual(guardedWithSame.map((m) => m.messageId), ['prior', 'hub-prompt']);
 });
+
+test('default guardSameSessionTransition preserves distinct dropped repeated-text, same-turn, and empty tool-only messages while respecting pathDropped convergence', () => {
+  const ledger = loadThreadLedger();
+  const nowMs = Date.now();
+  // Repeated user prompt text ("Continue") with distinct messageIds
+  const m1 = { messageId: 'm1', role: 'user', turnId: 't1', content: 'Continue' };
+  const m2 = { messageId: 'm2', role: 'assistant', turnId: 't1', content: 'Done 1' };
+  const m3 = { messageId: 'm3', role: 'user', turnId: 't2', content: 'Continue' };
+  ledger.markMessageLiveWrite(m3, nowMs);
+  const restoredRepeat = ledger.guardSameSessionTransition([m1, m2, m3], [m1, m2], 'chat');
+  assert.deepEqual(restoredRepeat.map((m) => m.messageId), ['m1', 'm2', 'm3']);
+
+  // Same-turn split assistant replies (progress + final) with distinct messageIds
+  const a1 = { messageId: 'a1', role: 'assistant', turnId: 't3', content: 'Checking...' };
+  const a2 = { messageId: 'a2', role: 'assistant', turnId: 't3', content: 'Final answer!' };
+  ledger.markMessageLiveWrite(a2, nowMs);
+  const restoredTurn = ledger.guardSameSessionTransition([a1, a2], [a1], 'chat');
+  assert.deepEqual(restoredTurn.map((m) => m.messageId), ['a1', 'a2']);
+
+  // Empty tool-only assistant rows with distinct messageIds
+  const tool1 = { messageId: 'tool1', role: 'assistant', content: '' };
+  const tool2 = { messageId: 'tool2', role: 'assistant', content: '' };
+  ledger.markMessageLiveWrite(tool2, nowMs);
+  const restoredTool = ledger.guardSameSessionTransition([tool1, tool2], [tool1], 'chat');
+  assert.deepEqual(restoredTool.map((m) => m.messageId), ['tool1', 'tool2']);
+
+  // Converged truncated/redacted native row marked pathDropped by mergePagedMessages is NOT resurrected
+  const nativeTrunc = { messageId: 'native-trunc', role: 'user', content: 'Review'.repeat(500), contentTruncated: true };
+  const hubFull = { messageId: 'hub-full', role: 'user', content: 'Review'.repeat(501) };
+  ledger.markMessageLiveWrite(nativeTrunc, nowMs);
+  ledger.markPathDropped('native-trunc', nowMs);
+  const converged = ledger.guardSameSessionTransition([nativeTrunc], [hubFull], 'chat');
+  assert.deepEqual(converged.map((m) => m.messageId), ['hub-full']);
+});

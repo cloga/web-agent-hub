@@ -10470,7 +10470,7 @@
       if (synced.length > 0) {
         forgetProvisionalFinals(targetSid, synced);
         const nextHistory = mergeVisibleMessages(synced, { directHistory });
-        state.messages = globalThis.HubThreadLedger?.guardSameSessionTransition?.(state.messages, nextHistory, targetSid, { isSameMessage }) || nextHistory;
+        state.messages = globalThis.HubThreadLedger?.guardSameSessionTransition?.(state.messages, nextHistory, targetSid) || nextHistory;
       }
       if (!state.messagePaging.viewingOlder) {
         state.messagePaging.nativeHistoryRevision = env.payload?.historyRevision || '';
@@ -11281,6 +11281,10 @@
         if (steers?.length) merged[index] = { ...merged[index], steeredTurnIds: steers };
       }
       if (previous?._finalHandoffKey) merged[index] = { ...merged[index], _finalHandoffKey: previous._finalHandoffKey };
+      if (index >= 0 && merged[index]?.messageId) {
+        if (previous?.messageId && previous.messageId !== merged[index].messageId) globalThis.HubThreadLedger?.markPathDropped?.(previous.messageId);
+        if (message?.messageId && message.messageId !== merged[index].messageId) globalThis.HubThreadLedger?.markPathDropped?.(message.messageId);
+      }
       if (previous && (directUser || directAssistant) && !merged[index]._nativeHistory) {
         const ids = new Set(confirmedNativeMessageIds.get(previous));
         for (const id of confirmedNativeMessageIds.get(message) || []) ids.add(id);
@@ -11512,7 +11516,7 @@
       state.messages = window.HubComposerMenus.mergeRelayVisibleMessages(relayStore, sessionId, active, incoming, state.messages, isSameMessage);
     } else {
       const nextMessages = mergeVisibleMessages(incoming, { latestPage: true, directHistory: active?.kind !== 'room' && !active?.isSuperMaster, requestedAt: fetchRequestedAt });
-      state.messages = (!didLongDisconnectReset && globalThis.HubThreadLedger?.guardSameSessionTransition?.(prevMessagesForGuard, nextMessages, sessionId, { isSameMessage })) || nextMessages;
+      state.messages = (!didLongDisconnectReset && globalThis.HubThreadLedger?.guardSameSessionTransition?.(prevMessagesForGuard, nextMessages, sessionId)) || nextMessages;
     }
     boundMessageWindow();
     if (data.session) {
