@@ -67,6 +67,16 @@ test('selectStackChanRelayTarget prefers connected hardware and avoids 5s heartb
   const activeHw = selectStackChanRelayTarget({ devices });
   assert.equal(activeHw.ok, true);
   assert.equal(activeHw.relayHostId, 'home-pc');
+
+  const transitive = selectStackChanRelayTarget({
+    devices: [
+      { deviceId: 'stackchan-a', hostId: 'a', kind: 'stackchan', online: true, lanUrl: 'http://192.168.31.10:18790', lastSeenAt: '2026-12-28T09:50:00.000Z', cachedFirmware: { version: '1.6.2.5' } },
+      { deviceId: 'stackchan-b', hostId: 'b', kind: 'stackchan', online: true, lanUrl: 'http://192.168.31.11:18790', lastSeenAt: '2026-12-28T09:50:20.000Z', cachedFirmware: { version: '1.6.2.5' } },
+      { deviceId: 'stackchan-c', hostId: 'c', kind: 'stackchan', online: true, lanUrl: 'http://192.168.31.12:18790', lastSeenAt: '2026-12-28T09:50:40.000Z', cachedFirmware: { version: '1.6.2.5' } },
+    ],
+  });
+  assert.equal(transitive.ok, true);
+  assert.equal(transitive.relayHostId, 'b');
 });
 
 test('wakeWorkOrderFollowup releases wakeLeaseUntil immediately when runner lease throws', async () => {

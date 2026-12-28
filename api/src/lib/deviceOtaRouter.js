@@ -81,6 +81,7 @@ function hasConnectedHardware(device) {
 
 function rankOnlineLanRelays(list) {
   const LIVENESS_BUCKET_MS = 30_000;
+  const maxSeen = list.reduce((acc, d) => Math.max(acc, Date.parse(d?.lastSeenAt || '') || 0), 0);
   return [...list].sort((a, b) => {
     const hwDiff = Number(hasConnectedHardware(b)) - Number(hasConnectedHardware(a));
     if (hwDiff !== 0) return hwDiff;
@@ -88,7 +89,10 @@ function rankOnlineLanRelays(list) {
     if (fwDiff !== 0) return fwDiff;
     const ta = Date.parse(a?.lastSeenAt || '') || 0;
     const tb = Date.parse(b?.lastSeenAt || '') || 0;
-    if (Math.abs(tb - ta) > LIVENESS_BUCKET_MS) return tb - ta;
+    const freshA = maxSeen - ta <= LIVENESS_BUCKET_MS;
+    const freshB = maxSeen - tb <= LIVENESS_BUCKET_MS;
+    if (freshA !== freshB) return Number(freshB) - Number(freshA);
+    if (!freshA && tb !== ta) return tb - ta;
     return String(a?.deviceId || '').localeCompare(String(b?.deviceId || ''));
   });
 }
