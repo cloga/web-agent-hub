@@ -231,14 +231,16 @@ test('createSpeakerProfileStore persists atomically to JSON, reloads, deletes, a
   const store1 = createSpeakerProfileStore({ storePath, gatePolicy: 'tag' });
   const enrolledA = await store1.enroll('Alice', voiceA);
   const enrolledB = await store1.enroll('Bob', voiceB);
+  store1.setGatePolicy('enrolled_only');
   assert.equal(enrolledA.ok, true);
   assert.equal(enrolledB.ok, true);
   assert.equal(existsSync(storePath), true);
   assert.equal(existsSync(`${storePath}.tmp`), false);
 
-  // Reload from disk in a fresh store instance
+  // Reload from disk in a fresh store instance (should restore persisted enrolled_only policy)
   const store2 = createSpeakerProfileStore({ storePath });
   assert.equal(store2.listProfiles().length, 2);
+  assert.equal(store2.getGatePolicy(), 'enrolled_only');
 
   const idA = await store2.identify(makeVoiceA({ phaseOffset: 0.9 }));
   const idB = await store2.identify(makeVoiceB({ phaseOffset: 1.5 }));

@@ -84,7 +84,7 @@ export function createStackChanGateway(options = {}) {
   const supportsStackChanFrames = (device) => device?.usesStackChanFrames !== false;
   const stopDeviceVad = (device) => { if (device?.vad) { device.vad.stop(); device.vad = null; } };
   const streamingAsr = createStreamingAsrManager({ speechProvider, audioCodec, enabled: options.streamingAsr ?? (process.env.STACKCHAN_STREAMING_ASR !== 'false'), logger });
-  const speakerProfiles = createSpeakerProfileStore({ storePath: options.voiceprintStorePath ?? process.env.STACKCHAN_VOICEPRINT_PATH ?? '', gatePolicy: options.speakerGate ?? process.env.STACKCHAN_SPEAKER_GATE ?? 'tag', logger });
+  const speakerProfiles = createSpeakerProfileStore({ storePath: options.voiceprintStorePath ?? process.env.STACKCHAN_VOICEPRINT_PATH ?? '', gatePolicy: options.speakerGate ?? process.env.STACKCHAN_SPEAKER_GATE, logger });
   const abortDeviceAsr = (device) => { device?.asrSession?.abort?.(); if (device) device.asrSession = null; };
   const startDeviceAsr = (device) => {
     abortDeviceAsr(device);

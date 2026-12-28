@@ -401,8 +401,12 @@ export function createGatewayHttpHandler({
                 return { ...(r && typeof r === 'object' ? r : { ok: Boolean(r) }), gatePolicy: speakerProfiles.getGatePolicy(), profiles: speakerProfiles.listProfiles() };
               }
               if (body.gatePolicy !== undefined) {
-                const r = speakerProfiles.setGatePolicy(body.gatePolicy);
-                return { ...(r && typeof r === 'object' ? r : { ok: true }), gatePolicy: speakerProfiles.getGatePolicy(), profiles: speakerProfiles.listProfiles() };
+                try {
+                  const r = speakerProfiles.setGatePolicy(body.gatePolicy);
+                  return { ...(r && typeof r === 'object' ? r : { ok: true }), gatePolicy: speakerProfiles.getGatePolicy(), profiles: speakerProfiles.listProfiles() };
+                } catch (err) {
+                  return { ok: false, error: err?.message || 'Invalid gatePolicy.' };
+                }
               }
               return { ok: false, error: 'Expected gatePolicy or action (delete|clear).' };
             },

@@ -163,18 +163,22 @@ export function extractSpectralVoiceprint(pcm16Buffer, { sampleRate = 16000 } = 
 const sanitizeProfile = ({ id, name, samples, updatedAt }) => ({ id, name, samples, updatedAt });
 
 export function createSpeakerProfileStore({
-  storePath = '', gatePolicy = 'tag', minScore = DEFAULT_VOICEPRINT_MIN_SCORE,
+  storePath = '', gatePolicy = undefined, minScore = DEFAULT_VOICEPRINT_MIN_SCORE,
   minRms = DEFAULT_VOICEPRINT_MIN_RMS, externalExtractor = null, logger = console,
 } = {}) {
   const safeStorePath = typeof storePath === 'string' ? storePath.trim() : '';
   const safeMinScore = Number.isFinite(Number(minScore)) ? Number(minScore) : DEFAULT_VOICEPRINT_MIN_SCORE;
   const safeMinRms = Number.isFinite(Number(minRms)) ? Number(minRms) : DEFAULT_VOICEPRINT_MIN_RMS;
+  const hasExplicitGate = gatePolicy !== undefined && gatePolicy !== null && gatePolicy !== '';
   let activeGatePolicy = VALID_GATE_POLICIES.has(gatePolicy) ? gatePolicy : 'tag';
   let profiles = [];
 
   if (safeStorePath && existsSync(safeStorePath)) {
     try {
       const parsed = JSON.parse(readFileSync(safeStorePath, 'utf8'));
+      if (!hasExplicitGate && VALID_GATE_POLICIES.has(parsed?.gatePolicy)) {
+        activeGatePolicy = parsed.gatePolicy;
+      }
       const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.profiles) ? parsed.profiles : []);
       profiles = list
         .filter((p) => p && typeof p.id === 'string' && typeof p.name === 'string' && Array.isArray(p.embedding) && p.embedding.length > 0)
