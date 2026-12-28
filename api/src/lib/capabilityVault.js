@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { checkMaskedSecrets, validateCapabilityKey } = require('./capabilityValidator');
 
 const VAULT_SCRYPT_SALT = 'web-agent-hub-capability-vault-v1';
 const CAS_MAX_RETRIES = 4;
@@ -12,9 +13,28 @@ const RESERVED_KEY_IDS = new Set(['__proto__', 'constructor', 'prototype']);
 const CUSTOM_KEY_FIELDS = Object.freeze(['apiKey', 'baseUrl', 'note']);
 const CUSTOM_SECRET_FIELDS = Object.freeze(['apiKey']);
 
+const SPEECH_ENV_KEYS = Object.freeze([
+  'HUB_AZURE_SPEECH_KEY',
+  'AZURE_SPEECH_KEY',
+  'HUB_AZURE_SPEECH_REGION',
+  'AZURE_SPEECH_REGION',
+  'HUB_AZURE_SPEECH_VOICE',
+  'HUB_AZURE_SPEECH_LANGUAGE',
+  'HUB_VOLCENGINE_ASR_API_KEY',
+  'HUB_VOLCENGINE_API_KEY',
+  'HUB_VOLCENGINE_TTS_VOICE',
+  'HUB_VOLCENGINE_ASR_REALTIME_MODEL',
+  'HUB_VOLCENGINE_ASR_REALTIME_URL',
+  'HUB_VOLCENGINE_ASR_RESOURCE_ID',
+  'HUB_VOLCENGINE_TTS_V3_URL',
+  'HUB_VOLCENGINE_TTS_URL',
+  'HUB_VOLCENGINE_ASR_URL',
+  'HUB_SPEECH_DEFAULT_PROVIDER',
+]);
+
 const CAPABILITY_KEY_TEMPLATES = Object.freeze({
   azure_speech: Object.freeze({ keyId: 'azure_speech', label: 'Azure Speech (TTS / STT)', fields: Object.freeze(['key', 'region', 'defaultVoice', 'defaultLanguage']), secretFields: Object.freeze(['key']) }),
-  volcengine_speech: Object.freeze({ keyId: 'volcengine_speech', label: '火山豆包语音 (TTS / ASR)', fields: Object.freeze(['apiKey', 'defaultVoice', 'realtimeModel', 'asrResourceId', 'realtimeEndpoint']), secretFields: Object.freeze(['apiKey']) }),
+  volcengine_speech: Object.freeze({ keyId: 'volcengine_speech', label: '火山豆包语音 (TTS / ASR)', fields: Object.freeze(['apiKey', 'defaultVoice', 'realtimeModel', 'realtimeEndpoint']), secretFields: Object.freeze(['apiKey']) }),
   deepseek: Object.freeze({ keyId: 'deepseek', label: 'DeepSeek API', fields: Object.freeze(['apiKey', 'baseUrl']), secretFields: Object.freeze(['apiKey']) }),
 });
 
@@ -106,39 +126,12 @@ function getKeySpec(keyId) {
   };
 }
 
-function getEnvFallbackFields(keyId, env = process.env) {
-  if (!env || typeof env !== 'object') return null;
-  if (keyId === 'azure_speech') {
-    const key = String(env.HUB_AZURE_SPEECH_KEY || '').trim();
-    const region = String(env.HUB_AZURE_SPEECH_REGION || '').trim();
-    if (!key || !region) return null;
-    return {
-      key,
-      region,
-      defaultVoice: String(env.HUB_AZURE_SPEECH_VOICE || '').trim(),
-      defaultLanguage: String(env.HUB_AZURE_SPEECH_LANGUAGE || '').trim(),
-    };
-  }
-  if (keyId === 'volcengine_speech') {
-    const apiKey = String(env.HUB_VOLCENGINE_ASR_API_KEY || env.HUB_VOLCENGINE_API_KEY || '').trim();
-    if (!apiKey) return null;
-    return {
-      apiKey,
-      defaultVoice: String(env.HUB_VOLCENGINE_TTS_VOICE || '').trim(),
-      realtimeModel: String(env.HUB_VOLCENGINE_ASR_REALTIME_MODEL || '').trim(),
-      asrResourceId: String(env.HUB_VOLCENGINE_ASR_RESOURCE_ID || '').trim(),
-      realtimeEndpoint: String(env.HUB_VOLCENGINE_ASR_REALTIME_URL || '').trim(),
-    };
-  }
-  return null;
-}
-
-function projectMaskedItem(keyId, entry, decryptedFields, envFallbackFields = null) {
+function projectMaskedItem(keyId, entry, decryptedFields) {
   const spec = getKeySpec(keyId);
   const secretSet = new Set(spec.secretFields);
   const hasVaultOverride = Boolean(entry);
-  const effectiveFields = hasVaultOverride ? decryptedFields : envFallbackFields;
-  const source = hasVaultOverride ? 'vault' : (envFallbackFields ? 'env' : 'none');
+  const effectiveFields = hasVaultOverride ? decryptedFields : null;
+  const source = hasVaultOverride ? 'vault' : 'none';
   const maskedFields = {};
   for (const field of spec.fields) {
     const rawVal = effectiveFields && typeof effectiveFields[field] === 'string'
@@ -157,9 +150,31 @@ function projectMaskedItem(keyId, entry, decryptedFields, envFallbackFields = nu
     hasVaultOverride,
     fields: maskedFields,
     secretFields: [...spec.secretFields],
+    verified: isPlainObject(entry?.verified) ? entry.verified : null,
     updatedAt: typeof entry?.updatedAt === 'string' ? entry.updatedAt : null,
     updatedBy: cleanText(entry?.updatedBy, 80),
   };
+}
+
+function mergeKeyFields(cleanKeyId, spec, existingFields, incomingFields) {
+  const secretSet = new Set(spec.secretFields);
+  const merged = {};
+  for (const field of spec.fields) {
+    const prev = typeof existingFields[field] === 'string'
+      ? existingFields[field]
+      : (cleanKeyId === 'volcengine_speech' && field === 'apiKey' && typeof existingFields.realtimeApiKey === 'string'
+        ? existingFields.realtimeApiKey
+        : '');
+    let next;
+    if (Object.prototype.hasOwnProperty.call(incomingFields, field) && incomingFields[field] !== undefined && incomingFields[field] !== null) {
+      const nextVal = String(incomingFields[field]).trim().slice(0, MAX_FIELD_LENGTH);
+      next = secretSet.has(field) ? (nextVal || prev) : nextVal;
+    } else {
+      next = prev;
+    }
+    merged[field] = cleanKeyId === 'azure_speech' && field === 'region' ? next.toLowerCase() : next;
+  }
+  return merged;
 }
 
 async function listCapabilityKeys(store, { env = process.env } = {}) {
@@ -171,13 +186,15 @@ async function listCapabilityKeys(store, { env = process.env } = {}) {
   const keys = orderedIds.map((keyId) => {
     const entry = vault.keys[keyId] || null;
     const decrypted = entry && vaultReady ? decryptFields(entry.encrypted, secretMaterial) : null;
-    const envFallback = entry ? null : getEnvFallbackFields(keyId, env);
-    return projectMaskedItem(keyId, entry, decrypted, envFallback);
+    return projectMaskedItem(keyId, entry, decrypted);
   });
   return { ok: true, vaultReady, keys };
 }
 
-async function upsertCapabilityKey(store, { keyId, fields = {}, label, updatedBy = '', env = process.env, now = Date.now() } = {}) {
+async function upsertCapabilityKey(
+  store,
+  { keyId, fields = {}, label, updatedBy = '', env = process.env, now = Date.now(), fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs = false } = {},
+) {
   const secretMaterial = getVaultSecretMaterial(env);
   if (!secretMaterial) return vaultSecretMissingResult();
   const cleanKeyId = sanitizeKeyId(keyId);
@@ -185,28 +202,33 @@ async function upsertCapabilityKey(store, { keyId, fields = {}, label, updatedBy
   if (fields !== undefined && !isPlainObject(fields)) return fail(400, 'INVALID_FIELDS', 'Field fields must be an object.');
 
   const spec = getKeySpec(cleanKeyId);
-  const secretSet = new Set(spec.secretFields);
   const incomingFields = isPlainObject(fields) ? fields : {};
+  const maskedErr = checkMaskedSecrets(incomingFields, spec.secretFields);
+  if (maskedErr) return maskedErr;
+
+  let lastValidatedSig = '';
+  let lastValidation = null;
 
   for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt++) {
     const current = await store.getCapabilityVault();
     const vault = normalizeVault(current?.value);
     const existing = vault.keys[cleanKeyId] || null;
     const existingFields = existing?.encrypted ? (decryptFields(existing.encrypted, secretMaterial) || {}) : {};
+    const merged = mergeKeyFields(cleanKeyId, spec, existingFields, incomingFields);
 
-    const merged = {};
-    for (const field of spec.fields) {
-      const prev = typeof existingFields[field] === 'string'
-        ? existingFields[field]
-        : (cleanKeyId === 'volcengine_speech' && field === 'apiKey' && typeof existingFields.realtimeApiKey === 'string'
-          ? existingFields.realtimeApiKey
-          : '');
-      if (Object.prototype.hasOwnProperty.call(incomingFields, field) && incomingFields[field] !== undefined && incomingFields[field] !== null) {
-        const nextVal = String(incomingFields[field]).trim().slice(0, MAX_FIELD_LENGTH);
-        merged[field] = secretSet.has(field) ? (nextVal || prev) : nextVal;
-      } else {
-        merged[field] = prev;
-      }
+    const sig = JSON.stringify(merged);
+    if (sig !== lastValidatedSig) {
+      lastValidation = await validateCapabilityKey(cleanKeyId, merged, { fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs, now });
+      lastValidatedSig = sig;
+    }
+    if (!lastValidation.ok) {
+      return {
+        ok: false,
+        status: lastValidation.status || 422,
+        code: lastValidation.code || 'CREDENTIAL_VALIDATION_FAILED',
+        error: lastValidation.error || 'Credential validation failed.',
+        ...(lastValidation.checks ? { checks: lastValidation.checks } : {}),
+      };
     }
 
     const entry = {
@@ -214,12 +236,111 @@ async function upsertCapabilityKey(store, { keyId, fields = {}, label, updatedBy
       encrypted: encryptFields(merged, secretMaterial),
       updatedAt: new Date(now).toISOString(),
       updatedBy: cleanText(updatedBy, 80),
+      ...(lastValidation.verified ? { verified: lastValidation.verified } : {}),
       ...(!spec.builtIn ? { label: cleanText(label, 80) || cleanText(existing?.label, 80) || cleanKeyId } : {}),
     };
 
     vault.keys[cleanKeyId] = entry;
     if (await store.saveCapabilityVault(current?.etag, { keys: { ...vault.keys } })) {
       return { ok: true, key: projectMaskedItem(cleanKeyId, entry, merged) };
+    }
+  }
+  return fail(409, 'CONFLICT', 'Concurrent vault update conflict. Please retry.');
+}
+
+async function testCapabilityKey(
+  store,
+  { keyId, fields, env = process.env, fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs = false, now = Date.now() } = {},
+) {
+  const secretMaterial = getVaultSecretMaterial(env);
+  if (!secretMaterial) return vaultSecretMissingResult();
+  const cleanKeyId = sanitizeKeyId(keyId);
+  if (!cleanKeyId) return fail(400, 'INVALID_KEY_ID', 'Invalid capability keyId.');
+
+  const spec = getKeySpec(cleanKeyId);
+  const hasIncoming = fields !== undefined && fields !== null;
+  if (hasIncoming) {
+    if (!isPlainObject(fields)) return fail(400, 'INVALID_FIELDS', 'Field fields must be an object.');
+    const maskedErr = checkMaskedSecrets(fields, spec.secretFields);
+    if (maskedErr) return maskedErr;
+
+    const current = await store.getCapabilityVault();
+    const vault = normalizeVault(current?.value);
+    const existing = vault.keys[cleanKeyId] || null;
+    const existingFields = existing?.encrypted ? (decryptFields(existing.encrypted, secretMaterial) || {}) : {};
+    const merged = mergeKeyFields(cleanKeyId, spec, existingFields, fields);
+
+    const val = await validateCapabilityKey(cleanKeyId, merged, { fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs, now });
+    if (!val.ok) {
+      return {
+        ok: false,
+        status: val.status || 422,
+        code: val.code || 'CREDENTIAL_VALIDATION_FAILED',
+        error: val.error || 'Credential validation failed.',
+        ...(val.checks ? { checks: val.checks } : {}),
+      };
+    }
+    return { ok: true, keyId: cleanKeyId, saved: false, verified: val.verified || null };
+  }
+
+  const initial = await store.getCapabilityVault();
+  const initialVault = normalizeVault(initial?.value);
+  const initialEntry = initialVault.keys[cleanKeyId] || null;
+  if (!initialEntry) return fail(404, 'KEY_NOT_FOUND', '未找到已保存的密钥配置。');
+  const snapEnc = initialEntry.encrypted;
+  if (!isPlainObject(snapEnc) || typeof snapEnc.ct !== 'string' || typeof snapEnc.iv !== 'string' || typeof snapEnc.tag !== 'string') {
+    return fail(500, 'VAULT_DECRYPT_FAILED', '无法解密已保存的密钥配置。');
+  }
+  const expectedEnc = { ct: snapEnc.ct, iv: snapEnc.iv, tag: snapEnc.tag };
+  const savedFields = decryptFields(snapEnc, secretMaterial);
+  if (!savedFields) return fail(500, 'VAULT_DECRYPT_FAILED', '无法解密已保存的密钥配置。');
+  const normalizedFields = mergeKeyFields(cleanKeyId, spec, savedFields, {});
+
+  const val = await validateCapabilityKey(cleanKeyId, normalizedFields, { fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs, now });
+  if (!val.ok) {
+    return {
+      ok: false,
+      status: val.status || 422,
+      code: val.code || 'CREDENTIAL_VALIDATION_FAILED',
+      error: val.error || 'Credential validation failed.',
+      ...(val.checks ? { checks: val.checks } : {}),
+    };
+  }
+  if (!val.verified) {
+    return {
+      ok: true,
+      keyId: cleanKeyId,
+      saved: false,
+      verified: null,
+      key: projectMaskedItem(cleanKeyId, initialEntry, normalizedFields),
+    };
+  }
+
+  for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt++) {
+    const current = attempt === 0 ? initial : await store.getCapabilityVault();
+    const vault = normalizeVault(current?.value);
+    const existing = vault.keys[cleanKeyId] || null;
+    const enc = existing?.encrypted;
+    const sameCiphertext = Boolean(
+      existing
+      && isPlainObject(enc)
+      && enc.ct === expectedEnc.ct
+      && enc.iv === expectedEnc.iv
+      && enc.tag === expectedEnc.tag,
+    );
+    if (!sameCiphertext) {
+      return fail(409, 'CONFLICT', '校验期间密钥已被并发修改或删除，未覆盖最新校验状态，请重新测试。');
+    }
+    const updatedEntry = { ...existing, verified: val.verified };
+    vault.keys[cleanKeyId] = updatedEntry;
+    if (await store.saveCapabilityVault(current?.etag, { keys: { ...vault.keys } })) {
+      return {
+        ok: true,
+        keyId: cleanKeyId,
+        saved: true,
+        verified: val.verified,
+        key: projectMaskedItem(cleanKeyId, updatedEntry, normalizedFields),
+      };
     }
   }
   return fail(409, 'CONFLICT', 'Concurrent vault update conflict. Please retry.');
@@ -244,16 +365,46 @@ async function deleteCapabilityKey(store, { keyId, env = process.env } = {}) {
 }
 
 async function resolveSpeechEnvWithVault(store, baseEnv = process.env) {
-  if (!store || typeof store.getCapabilityVault !== 'function') return baseEnv;
+  const overlay = { ...(baseEnv && typeof baseEnv === 'object' ? baseEnv : {}) };
+  for (const key of SPEECH_ENV_KEYS) delete overlay[key];
+  delete overlay.__speechVaultError;
+  delete overlay.__speechVaultMeta;
+
+  if (!store || typeof store.getCapabilityVault !== 'function') {
+    overlay.__speechVaultError = {
+      status: 503,
+      code: 'VAULT_READ_FAILED',
+      error: '读取云能力密钥库失败：存储实例不可用。',
+      hint: '请检查云端存储连接状态后重试。',
+    };
+    return overlay;
+  }
+
   const secretMaterial = getVaultSecretMaterial(baseEnv);
-  if (!secretMaterial) return baseEnv;
+  if (!secretMaterial) {
+    overlay.__speechVaultError = {
+      status: 503,
+      code: 'VAULT_SECRET_MISSING',
+      error: '云能力密钥库加密密钥（HUB_VAULT_KEY / HUB_SESSION_SECRET）未配置，无法读取语音密钥。',
+      hint: '请在云端应用配置中检查 HUB_VAULT_KEY 或 HUB_SESSION_SECRET。',
+    };
+    return overlay;
+  }
+
   let current;
-  try { current = await store.getCapabilityVault(); } catch { return baseEnv; }
+  try {
+    current = await store.getCapabilityVault();
+  } catch (err) {
+    overlay.__speechVaultError = {
+      status: 503,
+      code: 'VAULT_READ_FAILED',
+      error: `读取云能力密钥库失败：${err?.message || 'unknown error'}`,
+      hint: '请检查云端存储连接状态后重试。',
+    };
+    return overlay;
+  }
 
   const keys = normalizeVault(current?.value).keys;
-  if (!keys.azure_speech && !keys.volcengine_speech) return baseEnv;
-
-  const overlay = { ...baseEnv };
   const az = keys.azure_speech?.encrypted ? decryptFields(keys.azure_speech.encrypted, secretMaterial) : null;
   if (az) {
     if (az.key) overlay.HUB_AZURE_SPEECH_KEY = az.key;
@@ -266,15 +417,20 @@ async function resolveSpeechEnvWithVault(store, baseEnv = process.env) {
     const apiKey = vc.apiKey || vc.realtimeApiKey;
     if (apiKey) overlay.HUB_VOLCENGINE_ASR_API_KEY = apiKey;
     if (vc.defaultVoice) overlay.HUB_VOLCENGINE_TTS_VOICE = vc.defaultVoice;
-    if (vc.asrResourceId) overlay.HUB_VOLCENGINE_ASR_RESOURCE_ID = vc.asrResourceId;
     if (vc.realtimeModel) overlay.HUB_VOLCENGINE_ASR_REALTIME_MODEL = vc.realtimeModel;
     if (vc.realtimeEndpoint) overlay.HUB_VOLCENGINE_ASR_REALTIME_URL = vc.realtimeEndpoint;
   }
+
+  overlay.__speechVaultMeta = {
+    azure: { verified: isPlainObject(keys.azure_speech?.verified) ? keys.azure_speech.verified : null },
+    volcengine: { verified: isPlainObject(keys.volcengine_speech?.verified) ? keys.volcengine_speech.verified : null },
+  };
   return overlay;
 }
 
 module.exports = {
   CAPABILITY_KEY_TEMPLATES,
+  SPEECH_ENV_KEYS,
   getVaultSecretMaterial,
   encryptFields,
   decryptFields,
@@ -282,6 +438,7 @@ module.exports = {
   sanitizeKeyId,
   listCapabilityKeys,
   upsertCapabilityKey,
+  testCapabilityKey,
   deleteCapabilityKey,
   resolveSpeechEnvWithVault,
 };

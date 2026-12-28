@@ -224,8 +224,8 @@
   const resolveSpeechProvider = (d) => normSpeechChoice(d?.speechProvider, speechCapabilities?.defaultProvider);
   const resolveAsrProvider = (d) => normSpeechChoice(d?.asrProvider, resolveSpeechProvider(d));
   const resolveTtsProvider = (d) => normSpeechChoice(d?.ttsProvider, resolveSpeechProvider(d));
-  const ENGINE_LABELS = { 'azure-ws': 'Azure 流式 WS', 'azure-fast': 'Azure Fast', azure: 'Azure', volcengine: '火山豆包', auto: '自动' };
-  const formatEngineLabel = (raw) => ENGINE_LABELS[String(raw || '').trim().toLowerCase()] || String(raw || '').trim() || '自动';
+  const ENGINE_LABELS = { 'azure-ws': 'Azure 流式 WS', 'azure-fast': 'Azure Fast', azure: 'Azure', volcengine: '火山豆包', auto: '未指定' };
+  const formatEngineLabel = (raw) => ENGINE_LABELS[String(raw || '').trim().toLowerCase()] || String(raw || '').trim() || '未指定';
   const getBoundSessionId = (d) => { const id = d?.computeBinding?.sessionId || d?.activeSession?.sessionId || d?.boundSessionId || d?.sessionId; return typeof id === 'string' ? id.trim() : ''; };
   const getComputeBinding = (d) => {
     const dr = draftBindings.get(d?.deviceId), sv = d?.computeBinding || {};
@@ -341,8 +341,8 @@
         draftBindings.delete(device.deviceId);
       }
       setFeedback(res.ok ? successLabel : (data?.error || `指令失败 (${res.status})`), res.ok ? 'ok' : 'error');
-    } catch {
-      setFeedback('网络错误，未能发送指令', 'error');
+    } catch (err) {
+      setFeedback(err?.message ? `发送指令失败：${err.message}` : '网络错误，未能发送指令', 'error');
     } finally { isBusy = false; renderViews(); }
   }
 
@@ -362,7 +362,10 @@
         updateTriggerButton();
         setFeedback(`已删除外设「${device.displayName || device.deviceId}」`, 'ok');
       } else setFeedback(data?.error || `删除失败 (${res.status})`, 'error');
-    } catch { pendingDeleteDeviceId = ''; setFeedback('网络错误，未能删除外设', 'error'); }
+    } catch (err) {
+      pendingDeleteDeviceId = '';
+      setFeedback(err?.message ? `删除外设失败：${err.message}` : '网络错误，未能删除外设', 'error');
+    }
     finally { isBusy = false; renderViews(); }
   }
 
@@ -485,22 +488,14 @@
     );
     grid.appendChild(sessionRow);
 
-    const azureOff = speechCapabilities?.providers?.azure?.configured === false ? ' · 未配置' : '';
-    const volcOff = speechCapabilities?.providers?.volcengine?.configured === false ? ' · 未配置' : '';
-    const activeAsr = resolveAsrProvider(device), activeTts = resolveTtsProvider(device), activeVoice = String(device?.speechVoice || '').trim();
-    const mkRow = (label, attr, aria, opts, val, onChange) => { const r = createEl('div', 'device-config-row'); r.append(createEl('span', 'device-config-label', label), makeSelect(attr, aria, opts, val, onChange)); return r; };
-    grid.appendChild(mkRow('ASR', 'data-device-asr-select', 'ASR 语音识别提供方', [['auto', '自动 (Azure 流式优先)'], ['azure', `Azure (流式+Fast)${azureOff}`], ['volcengine', `火山豆包 BigModel${volcOff}`]], activeAsr, (val) => sendCommand(device, 'set_speech_provider', { asrProvider: val, ttsProvider: activeTts }, '已下发 ASR 识别引擎切换指令')));
-    const azureVoices = Array.isArray(speechCapabilities?.providers?.azure?.voices) ? speechCapabilities.providers.azure.voices : [];
-    const volcVoices = Array.isArray(speechCapabilities?.providers?.volcengine?.voices) ? speechCapabilities.providers.volcengine.voices : [];
-    const inferVoiceProvider = (id) => {
-      if (!id) return 'auto';
-      if (azureVoices.some((v) => v.id === id) || /^[a-z]{2,3}-[A-Z]{2}-.*Neural$/i.test(id)) return 'azure';
-      if (volcVoices.some((v) => v.id === id) || /bigtts/i.test(id) || /^(?:BV\d+|zh_(?:female|male)_)/i.test(id)) return 'volcengine';
-      return activeTts;
-    };
-    const voiceChoices = [...azureVoices.map((v) => [v.id, `Azure · ${v.label || v.id}`]), ...volcVoices.map((v) => [v.id, `火山 · ${v.label || v.id}`])];
-    if (activeVoice && !voiceChoices.some(([id]) => id === activeVoice)) voiceChoices.unshift([activeVoice, activeVoice]);
-    grid.appendChild(mkRow('音色', 'data-device-voice-select', 'TTS 音色', [['', '默认音色（自动容灾）'], ...voiceChoices], activeVoice, (val) => sendCommand(device, 'set_speech_provider', { asrProvider: activeAsr, ttsProvider: inferVoiceProvider(val), voice: val }, '已下发音色切换指令')));
+    const speechRows = window.DeviceWorkspaceUi?.buildSpeechConfigRows?.(device, {
+      speechCapabilities,
+      isBusy,
+      activeAsr: resolveAsrProvider(device),
+      activeTts: resolveTtsProvider(device),
+      onSelectSpeech: (payload, msg) => sendCommand(device, 'set_speech_provider', payload, msg),
+    });
+    if (speechRows) grid.appendChild(speechRows);
 
     const relayRow = window.DeviceWorkspaceUi?.buildRelayModeRow?.(device, {
       isBusy,
@@ -548,6 +543,9 @@
     const wwRound = getWerewolfRound(device);
     if (wwRound > 0) meta.appendChild(createEl('div', 'device-werewolf', `狼人杀第 ${wwRound} 轮`));
     card.appendChild(meta);
+
+    const diagBanner = window.DeviceWorkspaceUi?.buildDiagnosticsBanner?.(device, { formatEngineLabel });
+    if (diagBanner) card.appendChild(diagBanner);
 
     card.appendChild(buildConfigSection(device));
 
@@ -745,15 +743,8 @@
       fetchJsonSilent('/api/sessions'), fetchJsonSilent('/api/hosts'),
     ]);
     if (devData) devices = Array.isArray(devData.devices) ? devData.devices : [];
-    if (capData?.providers && typeof capData.providers === 'object') {
-      speechCapabilities = {
-        defaultProvider: typeof capData.defaultProvider === 'string' ? capData.defaultProvider : 'auto',
-        providers: {
-          azure: { configured: Boolean(capData.providers.azure?.configured), voices: Array.isArray(capData.providers.azure?.voices) ? capData.providers.azure.voices : [] },
-          volcengine: { configured: Boolean(capData.providers.volcengine?.configured), voices: Array.isArray(capData.providers.volcengine?.voices) ? capData.providers.volcengine.voices : [] },
-        },
-      };
-    }
+    const normalizedCaps = window.DeviceWorkspaceUi?.normalizeSpeechCapabilities?.(capData);
+    if (normalizedCaps) speechCapabilities = normalizedCaps;
     const remote = normalizeSessions(Array.isArray(sessData) ? sessData : sessData?.sessions);
     sessions = remote.length > 0 ? remote : (getFixtureSessions().length > 0 ? getFixtureSessions() : sessions);
     const remoteHosts = normalizeHosts(Array.isArray(hostData) ? hostData : hostData?.hosts);

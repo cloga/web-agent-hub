@@ -40,20 +40,11 @@
     try {
       const d = new Date(iso);
       if (Number.isNaN(d.getTime())) return '—';
-      const hh = String(d.getHours()).padStart(2, '0');
-      const mm = String(d.getMinutes()).padStart(2, '0');
-      const ss = String(d.getSeconds()).padStart(2, '0');
-      return `${hh}:${mm}:${ss}`;
-    } catch {
-      return '—';
-    }
+      return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join(':');
+    } catch { return '—'; }
   }
 
-  function normalizeCompareText(text) {
-    return String(text || '')
-      .toLowerCase()
-      .replace(/[\s\p{P}\p{S}]+/gu, '');
-  }
+  const normalizeCompareText = (text) => String(text || '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
 
   function computeCharAccuracy(expected, actual) {
     const exp = normalizeCompareText(expected);
@@ -185,41 +176,62 @@
     if (live) renderAsrPanelBody(live, device, ctx);
   }
 
+  function supportsRestStt(providers, name) {
+    const p = providers?.[name];
+    if (!p) return false;
+    return Array.isArray(p.operations) ? p.operations.includes('stt') : Boolean(p.configured);
+  }
+
+  function resolveLoopbackTtsProvider(speechCapabilities) {
+    const pr = speechCapabilities?.providers;
+    const ready = (p) => Boolean(p?.configured && p?.capabilities?.tts !== false && (!Array.isArray(p?.operations) || p.operations.length === 0 || p.operations.includes('tts')));
+    if (ready(pr?.azure)) return 'azure';
+    if (ready(pr?.volcengine)) return 'volcengine';
+    return 'auto';
+  }
+
   function resolveTargets(mode, device, speechCapabilities) {
-    if (mode === 'azure') return ['azure'];
-    if (mode === 'volcengine') return ['volcengine'];
+    const pr = speechCapabilities?.providers;
+    const azSttOk = pr ? supportsRestStt(pr, 'azure') : true;
+    const vcSttOk = pr ? supportsRestStt(pr, 'volcengine') : false;
+    if (mode === 'azure') {
+      return azSttOk ? { targets: ['azure'], unsupportedNote: '' } : { targets: [], unsupportedNote: 'Azure 语音尚未配置 REST STT，请先前往「设置 → 云能力密钥」配置 Azure Speech。' };
+    }
+    if (mode === 'volcengine') {
+      return vcSttOk ? { targets: ['volcengine'], unsupportedNote: '' } : { targets: [], unsupportedNote: '火山豆包仅支持实时流式 ASR（WebSocket），不支持 REST 环回测试；请改选 Azure 或通过小机器人实机对话查看下方端到端遥测。' };
+    }
     if (mode === 'compare') {
-      const providers = speechCapabilities?.providers;
-      if (providers) {
-        const configured = ['azure', 'volcengine'].filter((p) => providers[p]?.configured);
-        if (configured.length > 0) return configured;
-      }
-      return ['azure', 'volcengine'];
+      const ready = ['azure', 'volcengine'].filter((p) => (p === 'azure' ? azSttOk : vcSttOk));
+      return ready.length >= 2 ? { targets: ready, unsupportedNote: '' } : { targets: [], unsupportedNote: '火山豆包仅支持实时 WS，无 REST STT；请改选 Azure 进行环回测试。' };
     }
     const devAsr = String(device?.asrProvider || device?.speechProvider || 'auto').trim().toLowerCase() || 'auto';
-    return [devAsr];
+    if (devAsr === 'volcengine' && !vcSttOk) {
+      return { targets: [], unsupportedNote: '当前设备使用火山豆包实时 ASR（WebSocket），不支持 REST 测试；请切换模式为「仅 Azure」做环回测试，或实机对话查看下方实时遥测。' };
+    }
+    if (devAsr === 'azure' && !azSttOk) {
+      return { targets: [], unsupportedNote: 'Azure 语音尚未配置 REST STT，请先前往「设置 → 云能力密钥」配置 Azure Speech。' };
+    }
+    if (devAsr === 'auto') {
+      if (azSttOk) return { targets: ['azure'], unsupportedNote: '' };
+      if (vcSttOk) return { targets: ['volcengine'], unsupportedNote: '' };
+      return { targets: [], unsupportedNote: '当前尚无支持 REST STT 的语音引擎，请先前往「设置 → 云能力密钥」配置 Azure Speech。' };
+    }
+    return { targets: [devAsr], unsupportedNote: '' };
   }
 
   async function callSttProvider(audioBase64, provider, expectedPhrase = '', signal = undefined) {
     const startedAt = performance.now();
     try {
       const res = await fetch('/api/speech/stt', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
         ...(signal ? { signal } : {}),
-        body: JSON.stringify({
-          audioBase64,
-          contentType: 'audio/wav; codecs=audio/pcm; samplerate=16000',
-          provider,
-          language: 'zh-CN',
-          diarization: false,
-        }),
+        body: JSON.stringify({ audioBase64, contentType: 'audio/wav; codecs=audio/pcm; samplerate=16000', provider, language: 'zh-CN', diarization: false }),
       });
       const roundTripMs = Math.max(0, Math.round(performance.now() - startedAt));
-    const data = await res.json().catch(() => ({}));
+      const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
-        return { requestedProvider: provider, provider: data?.provider || provider, ok: false, text: '', roundTripMs, serverLatencyMs: null, confidence: null, accuracyPct: null, error: data?.error || `HTTP ${res.status}` };
+        const errText = [data?.error || `HTTP ${res.status}`, data?.hint || ''].filter(Boolean).join(' — ');
+        return { requestedProvider: provider, provider: data?.provider || provider, ok: false, text: '', roundTripMs, serverLatencyMs: null, confidence: null, accuracyPct: null, error: errText };
       }
       const text = String(data.text || '').trim();
       return {
@@ -273,15 +285,18 @@
     const { speechCapabilities, onFeedback } = ctx || {};
     const frag = document.createDocumentFragment();
 
+    const providers = speechCapabilities?.providers;
+    const azSttOk = providers ? supportsRestStt(providers, 'azure') : true;
+    const vcSttOk = providers ? supportsRestStt(providers, 'volcengine') : false;
+    const bothSttOk = azSttOk && vcSttOk;
+    if ((st.asrMode === 'volcengine' && !vcSttOk) || (st.asrMode === 'compare' && !bothSttOk) || (st.asrMode === 'azure' && !azSttOk)) {
+      st.asrMode = azSttOk ? 'azure' : 'current';
+    }
     const header = createEl('div', 'dt-panel-head');
-    header.appendChild(createEl('span', 'dt-panel-title', 'ASR 识别测试（支持 A/B 对比）'));
+    header.appendChild(createEl('span', 'dt-panel-title', bothSttOk ? 'ASR 识别测试（支持 A/B 对比）' : 'ASR 识别测试（REST）'));
     const closeBtn = createEl('button', 'dt-close-btn', '收起');
     closeBtn.type = 'button';
-    closeBtn.addEventListener('click', () => {
-      stopDevice(device.deviceId);
-      st.asrOpen = false;
-      ctx?.onToggle?.();
-    });
+    closeBtn.addEventListener('click', () => { stopDevice(device.deviceId); st.asrOpen = false; ctx?.onToggle?.(); });
     header.appendChild(closeBtn);
     frag.appendChild(header);
 
@@ -289,18 +304,15 @@
     const modeSelect = createEl('select', 'device-select dt-mode-select');
     modeSelect.dataset.asrTestMode = device.deviceId;
     modeSelect.setAttribute('aria-label', '选择 ASR 测试引擎');
-    const azOk = speechCapabilities?.providers?.azure?.configured !== false;
-    const vcOk = speechCapabilities?.providers?.volcengine?.configured !== false;
     const options = [
-      { value: 'current', label: `当前配置 (${formatEngineLabel(device.asrProvider || device.speechProvider || 'auto')})` },
-      { value: 'azure', label: azOk ? '仅 Azure' : '仅 Azure（未配置）' },
-      { value: 'volcengine', label: vcOk ? '仅火山豆包' : '仅火山豆包（未配置）' },
-      { value: 'compare', label: '双引擎 A/B 对比（Azure vs 火山）' },
+      { value: 'current', label: '按设备当前配置', disabled: false },
+      { value: 'azure', label: azSttOk ? '仅 Azure' : '仅 Azure（未配置）', disabled: !azSttOk },
+      { value: 'volcengine', label: vcSttOk ? '仅火山豆包' : '火山豆包（仅实时 WS，不支持 REST 测试）', disabled: !vcSttOk },
+      { value: 'compare', label: bothSttOk ? '双引擎 A/B 对比（Azure vs 火山）' : '双引擎 A/B 对比（火山无 REST STT）', disabled: !bothSttOk },
     ];
     for (const opt of options) {
       const o = document.createElement('option');
-      o.value = opt.value;
-      o.textContent = opt.label;
+      o.value = opt.value; o.textContent = opt.label; o.disabled = Boolean(opt.disabled);
       modeSelect.appendChild(o);
     }
     modeSelect.value = st.asrMode;
@@ -453,9 +465,15 @@
     st.audioUrl = URL.createObjectURL(new Blob([wavBytes], { type: 'audio/wav' }));
     const audioBase64 = uint8ToBase64(wavBytes);
 
+    const { targets, unsupportedNote } = resolveTargets(st.asrMode, device, ctx?.speechCapabilities);
+    if (targets.length === 0) {
+      st.asrStatus = 'idle'; st.asrNotice = ''; st.asrError = unsupportedNote || '当前所选引擎不支持 REST STT 测试。';
+      syncLivePanel(panelEl, device, ctx);
+      return;
+    }
+
     st.asrStatus = 'running';
     st.asrError = '';
-    const targets = resolveTargets(st.asrMode, device, ctx?.speechCapabilities);
     st.asrNotice = `正在识别录音（${targets.map(formatEngineLabel).join(' vs ')}）…`;
     st.meta = { source: 'mic', audioBytes: wavBytes.byteLength, audioDurationMs: Math.round((resampled.length / TARGET_SAMPLE_RATE) * 1000) };
     syncLivePanel(panelEl, device, ctx);
@@ -463,8 +481,7 @@
     try {
       const results = await Promise.all(targets.map((p) => callSttProvider(audioBase64, p, '', ctrl.signal)));
       if (st.runSeq !== seq || !st.asrOpen) return;
-      st.results = results;
-      st.asrStatus = 'idle';
+      st.results = results; st.asrStatus = 'idle';
       st.asrNotice = results.every((r) => r.ok) ? '录音识别完成' : '';
       syncLivePanel(panelEl, device, ctx);
     } finally {
@@ -475,34 +492,33 @@
   async function runLoopbackTest(panelEl, device, ctx) {
     const st = getState(device.deviceId);
     if (st.asrStatus !== 'idle') return;
+    const { targets, unsupportedNote } = resolveTargets(st.asrMode, device, ctx?.speechCapabilities);
+    if (targets.length === 0) {
+      st.asrError = unsupportedNote || '当前所选引擎不支持 REST STT 测试。';
+      st.asrNotice = ''; st.results = []; st.meta = null;
+      syncLivePanel(panelEl, device, ctx);
+      return;
+    }
     const seq = ++st.runSeq;
     const ctrl = new AbortController();
     st.abortController = ctrl;
     const phrase = String(st.asrPhrase || '').trim() || DEFAULT_ASR_TEST_PHRASE;
-    st.asrPhrase = phrase;
-    st.asrStatus = 'running';
-    st.asrError = '';
-    st.results = [];
-    st.meta = null;
+    st.asrPhrase = phrase; st.asrStatus = 'running'; st.asrError = ''; st.results = []; st.meta = null;
     revokeAudioUrl(st);
-
-    const targets = resolveTargets(st.asrMode, device, ctx?.speechCapabilities);
     st.asrNotice = '步骤 1/2：正在合成标准测试 WAV 音频…';
     syncLivePanel(panelEl, device, ctx);
 
     try {
       const ttsStart = performance.now();
+      const ttsTarget = resolveLoopbackTtsProvider(ctx?.speechCapabilities);
       const ttsRes = await fetch('/api/speech/tts', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        signal: ctrl.signal,
-        body: JSON.stringify({ text: phrase, provider: 'auto', outputFormat: 'wav' }),
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal, body: JSON.stringify({ text: phrase, provider: ttsTarget, outputFormat: 'wav' }),
       });
       if (st.runSeq !== seq || !st.asrOpen) return;
       if (!ttsRes.ok) {
         const errData = await ttsRes.json().catch(() => ({}));
-        throw new Error(errData?.error || `TTS 合成失败 (HTTP ${ttsRes.status})`);
+        throw new Error([errData?.error || `TTS 合成失败 (HTTP ${ttsRes.status})`, errData?.hint || ''].filter(Boolean).join(' — '));
       }
       const ttsRtMs = Math.max(0, Math.round(performance.now() - ttsStart));
       const ttsHeaderMs = Number(ttsRes.headers.get('x-speech-latency-ms'));
@@ -734,20 +750,14 @@
     const st = deviceStates.get(key);
     if (!st) return;
     abortInFlight(st);
-    st.asrStatus = 'idle';
-    st.asrNotice = '';
-    if (dispose) {
-      revokeAudioUrl(st);
-      deviceStates.delete(key);
-    }
+    st.asrStatus = 'idle'; st.asrNotice = '';
+    if (dispose) { revokeAudioUrl(st); deviceStates.delete(key); }
   }
 
   function stopAll() {
     for (const [key, st] of deviceStates.entries()) {
       abortInFlight(st);
-      st.asrStatus = 'idle';
-      st.asrNotice = '';
-      st.asrOpen = false;
+      st.asrStatus = 'idle'; st.asrNotice = ''; st.asrOpen = false;
       revokeAudioUrl(st);
       deviceStates.set(key, st);
     }
@@ -755,25 +765,17 @@
 
   function toggleAsrTest(deviceId) {
     const st = getState(deviceId);
-    if (st.asrOpen) {
-      stopDevice(deviceId);
-      st.asrOpen = false;
-    } else {
-      st.asrOpen = true;
-    }
+    if (st.asrOpen) { stopDevice(deviceId); st.asrOpen = false; } else { st.asrOpen = true; }
     return st.asrOpen;
   }
 
-  function isAsrTestOpen(deviceId) {
-    return getState(deviceId).asrOpen;
-  }
+  const isAsrTestOpen = (deviceId) => getState(deviceId).asrOpen;
 
   function isInteractiveBusy() {
     for (const st of deviceStates.values()) {
       if (st.asrStatus === 'requesting' || st.asrStatus === 'recording' || st.asrStatus === 'running') return true;
     }
-    const active = document.activeElement;
-    return Boolean(active && active.closest?.('[data-device-asr-test-panel]'));
+    return Boolean(document.activeElement?.closest?.('[data-device-asr-test-panel]'));
   }
 
   window.DeviceTelemetryUi = {

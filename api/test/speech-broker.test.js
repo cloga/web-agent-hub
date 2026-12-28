@@ -21,6 +21,7 @@ Module._load = function (name) {
 
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const { MemoryStore } = require('../src/lib/store');
+const { encryptFields } = require('../src/lib/capabilityVault');
 const {
   MAX_TTS_TEXT_CHARS,
   MAX_STT_AUDIO_BYTES,
@@ -45,13 +46,48 @@ function makeEnv(extra = {}) {
   };
 }
 
-function makeConfiguredEnv(extra = {}) {
-  return makeEnv({
-    HUB_AZURE_SPEECH_KEY: 'azure-fixture-key',
-    HUB_AZURE_SPEECH_REGION: 'eastus',
-    HUB_VOLCENGINE_ASR_API_KEY: 'volc-fixture-api-key',
-    ...extra,
-  });
+async function makeConfiguredVaultStore(env, {
+  azure = { key: 'azure-fixture-key', region: 'eastus' },
+  azureVerified = {
+    ok: true,
+    checkedAt: '2026-12-28T10:00:00.000Z',
+    capabilities: { realtimeAsr: true, stt: true, tts: true },
+    checks: { sts: { ok: true, code: 'OK', status: 200, region: 'eastus', message: 'Azure Speech (eastus) STS 鉴权通过' } },
+  },
+  volcengine = { apiKey: 'volc-fixture-api-key', realtimeModel: 'seed-asr-realtime-2.0' },
+  volcVerified = {
+    ok: true,
+    checkedAt: '2026-12-28T10:00:00.000Z',
+    capabilities: { realtimeAsr: true, tts: true },
+    checks: {
+      realtimeAsr: { ok: true, code: 'OK', status: 101, model: 'seed-asr-realtime-2.0', message: '豆包实时 ASR（seed-asr-realtime-2.0）握手通过' },
+      tts: { ok: true, code: 'OK', status: 200, voice: 'zh_female_cancan_mars_bigtts', message: '火山 v3 TTS 测试通过' },
+    },
+  },
+} = {}) {
+  const store = new MemoryStore();
+  const secret = env.HUB_VAULT_KEY || env.HUB_SESSION_SECRET;
+  const keys = {};
+  if (azure) {
+    keys.azure_speech = {
+      keyId: 'azure_speech',
+      encrypted: encryptFields(azure, secret),
+      updatedAt: '2026-12-28T10:00:00.000Z',
+      updatedBy: 'owner',
+      ...(azureVerified ? { verified: azureVerified } : {}),
+    };
+  }
+  if (volcengine) {
+    keys.volcengine_speech = {
+      keyId: 'volcengine_speech',
+      encrypted: encryptFields(volcengine, secret),
+      updatedAt: '2026-12-28T10:00:00.000Z',
+      updatedBy: 'owner',
+      ...(volcVerified ? { verified: volcVerified } : {}),
+    };
+  }
+  await store.saveCapabilityVault(undefined, { keys });
+  return store;
 }
 
 function makeReq({ url = 'http://localhost/api/speech/capabilities', memberId = '', hostToken = '', body = undefined, rawText = undefined, env = makeEnv() } = {}) {
@@ -94,8 +130,8 @@ test('registers all four speech HTTP routes', () => {
 });
 
 test('auth: rejects unauthenticated callers and accepts member cookie or host token', async () => {
-  const env = makeConfiguredEnv();
-  const store = new MemoryStore();
+  const env = makeEnv();
+  const store = await makeConfiguredVaultStore(env);
 
   const unauthCaps = await handleGetSpeechCapabilities(makeReq({ env }), { store, env });
   const unauthTts = await handlePostSpeechTts(makeReq({ body: { text: 'hello' }, env }), { store, env });
@@ -116,29 +152,86 @@ test('auth: rejects unauthenticated callers and accepts member cookie or host to
   assert.equal(hostCaps.jsonBody.ok, true);
 });
 
-test('capabilities: reflects provider config without leaking secrets', async () => {
-  const env = makeConfiguredEnv({ HUB_SPEECH_DEFAULT_PROVIDER: 'volcengine' });
-  const store = new MemoryStore();
-  const res = await handleGetSpeechCapabilities(makeReq({ memberId: 'owner', env }), { store, env });
+test('Vault-only HTTP handlers: ignore process env speech vars when Vault is empty and surface Vault read errors on all 4 routes', async () => {
+  const envWithLeakedVars = makeEnv({
+    HUB_AZURE_SPEECH_KEY: 'env-must-be-ignored',
+    HUB_AZURE_SPEECH_REGION: 'eastus',
+    HUB_VOLCENGINE_ASR_API_KEY: 'env-volc-must-be-ignored',
+  });
+  const emptyStore = new MemoryStore();
 
+  const caps = await handleGetSpeechCapabilities(makeReq({ memberId: 'owner', env: envWithLeakedVars }), { store: emptyStore, env: envWithLeakedVars });
+  assert.equal(caps.status, 200);
+  assert.equal(caps.jsonBody.providers.azure.configured, false);
+  assert.deepEqual(caps.jsonBody.providers.azure.operations, []);
+  assert.equal(caps.jsonBody.providers.volcengine.configured, false);
+  assert.deepEqual(caps.jsonBody.providers.volcengine.operations, []);
+
+  const tts503 = await handlePostSpeechTts(makeReq({ memberId: 'owner', env: envWithLeakedVars, body: { text: '你好' } }), { store: emptyStore, env: envWithLeakedVars });
+  assert.equal(tts503.status, 503);
+  assert.equal(tts503.jsonBody.code, 'SPEECH_NOT_CONFIGURED');
+  assert.match(tts503.jsonBody.hint, /云能力密钥/);
+
+  const stt503 = await handlePostSpeechStt(makeReq({ memberId: 'owner', env: envWithLeakedVars, body: { audioBase64: Buffer.from('RIFF').toString('base64') } }), { store: emptyStore, env: envWithLeakedVars });
+  assert.equal(stt503.status, 503);
+  assert.equal(stt503.jsonBody.code, 'SPEECH_NOT_CONFIGURED');
+
+  const tok503 = await handlePostSpeechToken(makeReq({ memberId: 'owner', env: envWithLeakedVars, body: { provider: 'azure' } }), { store: emptyStore, env: envWithLeakedVars });
+  assert.equal(tok503.status, 503);
+  assert.equal(tok503.jsonBody.code, 'SPEECH_NOT_CONFIGURED');
+
+  // Vault storage failure returns explicit 503 VAULT_READ_FAILED on all 4 endpoints
+  const brokenStore = { async getCapabilityVault() { throw new Error('table unreachable'); } };
+  const sampleBase64 = Buffer.from('RIFF').toString('base64');
+  for (const res of [
+    await handleGetSpeechCapabilities(makeReq({ memberId: 'owner', env: envWithLeakedVars }), { store: brokenStore, env: envWithLeakedVars }),
+    await handlePostSpeechTts(makeReq({ memberId: 'owner', env: envWithLeakedVars, body: { text: '你好' } }), { store: brokenStore, env: envWithLeakedVars }),
+    await handlePostSpeechStt(makeReq({ memberId: 'owner', env: envWithLeakedVars, body: { audioBase64: sampleBase64 } }), { store: brokenStore, env: envWithLeakedVars }),
+    await handlePostSpeechToken(makeReq({ memberId: 'owner', env: envWithLeakedVars, body: { provider: 'azure' } }), { store: brokenStore, env: envWithLeakedVars }),
+  ]) {
+    assert.equal(res.status, 503);
+    assert.equal(res.jsonBody.code, 'VAULT_READ_FAILED');
+    assert.match(res.jsonBody.error, /table unreachable/);
+  }
+});
+
+test('capabilities: exposes verified & capabilities fields and excludes stt from Volcengine operations', async () => {
+  const env = makeEnv();
+  const store = await makeConfiguredVaultStore(env, {
+    volcengine: { apiKey: 'volc-rt-only-key', realtimeModel: 'seed-asr-realtime-2.5-261225' },
+    volcVerified: {
+      ok: true,
+      checkedAt: '2026-12-28T11:00:00.000Z',
+      capabilities: { realtimeAsr: true, tts: false },
+      checks: {
+        realtimeAsr: { ok: true, code: 'OK', status: 101, model: 'seed-asr-realtime-2.5-261225', message: '握手通过' },
+        tts: { ok: false, code: '45000030', status: 403, message: '未开通火山大模型 TTS 资源权限（45000030）' },
+      },
+    },
+  });
+
+  const res = await handleGetSpeechCapabilities(makeReq({ memberId: 'owner', env }), { store, env });
   assert.equal(res.status, 200);
-  assert.equal(res.jsonBody.defaultProvider, 'volcengine');
   assert.equal(res.jsonBody.providers.azure.configured, true);
   assert.equal(res.jsonBody.providers.azure.region, 'eastus');
   assert.deepEqual(res.jsonBody.providers.azure.operations, ['tts', 'stt', 'token']);
-  assert.ok(Array.isArray(res.jsonBody.providers.azure.voices) && res.jsonBody.providers.azure.voices.length >= 6);
+  assert.deepEqual(res.jsonBody.providers.azure.capabilities, { realtimeAsr: true, stt: true, tts: true });
+  assert.equal(res.jsonBody.providers.azure.verified.ok, true);
+
   assert.equal(res.jsonBody.providers.volcengine.configured, true);
-  assert.deepEqual(res.jsonBody.providers.volcengine.operations, ['tts', 'stt']);
-  assert.ok(Array.isArray(res.jsonBody.providers.volcengine.voices) && res.jsonBody.providers.volcengine.voices.length >= 4);
+  assert.equal(res.jsonBody.providers.volcengine.realtimeModel, 'seed-asr-realtime-2.5-261225');
+  assert.deepEqual(res.jsonBody.providers.volcengine.operations, ['token']);
+  assert.deepEqual(res.jsonBody.providers.volcengine.capabilities, { realtimeAsr: true, tts: false });
+  assert.equal(res.jsonBody.providers.volcengine.verified.checks.tts.code, '45000030');
+
   const serialized = JSON.stringify(res.jsonBody);
   assert.equal(serialized.includes('azure-fixture-key'), false);
-  assert.equal(serialized.includes('volc-fixture-tok'), false);
-  assert.equal(serialized.includes('volc-fixture-app'), false);
+  assert.equal(serialized.includes('volc-rt-only-key'), false);
 });
 
 test('TTS: Azure SSML escaping, style, prosody, and binary audio response', async () => {
-  const env = makeConfiguredEnv();
-  const store = new MemoryStore();
+  const env = makeEnv();
+  const store = await makeConfiguredVaultStore(env);
   const fakeMp3 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00]);
   const calls = [];
 
@@ -178,8 +271,8 @@ test('TTS: Azure SSML escaping, style, prosody, and binary audio response', asyn
 });
 
 test('TTS: Volcengine v3 JSON request and base64 audio decode', async () => {
-  const env = makeConfiguredEnv();
-  const store = new MemoryStore();
+  const env = makeEnv();
+  const store = await makeConfiguredVaultStore(env);
   const expectedAudio = Buffer.from('volc-audio-bytes');
   const calls = [];
 
@@ -215,105 +308,82 @@ test('TTS: Volcengine v3 JSON request and base64 audio decode', async () => {
   assert.equal(sent.req_params.text, 'hello volcengine');
 });
 
-test('TTS: provider=auto fails over from Azure 500 to Volcengine', async () => {
-  const env = makeConfiguredEnv();
-  const store = new MemoryStore();
-  const fallbackAudio = Buffer.from('fallback-mp3');
-  const urls = [];
+test('TTS: NO cross-provider silent fallback — upstream error returns structured provider/upstreamStatus/hint immediately', async () => {
+  const env = makeEnv();
+  const store = await makeConfiguredVaultStore(env);
 
-  const fetchImpl = async (url) => {
-    urls.push(url);
-    if (url.includes('tts.speech.microsoft.com')) {
-      return { ok: false, status: 500 };
-    }
-    return {
-      ok: true,
-      status: 200,
-      async text() {
-        return `${JSON.stringify({ code: 0, data: fallbackAudio.toString('base64') })}\n`;
-      },
-    };
-  };
-
-  const res = await handlePostSpeechTts(
-    makeReq({ memberId: 'owner', env, body: { text: 'failover test', provider: 'auto' } }),
-    { store, env, fetchImpl },
-  );
-
-  assert.equal(res.status, 200);
-  assert.equal(res.headers['X-Speech-Provider'], 'volcengine');
-  assert.deepEqual(res.body, fallbackAudio);
-  assert.equal(urls.length, 2);
-});
-
-test('TTS: provider=auto routes Volcengine voice to Volcengine first and falls back to Azure on error', async () => {
-  const env = makeConfiguredEnv();
-  const store = new MemoryStore();
-  const volcAudio = Buffer.from('volc-cancan-mp3');
-  const azureFallbackAudio = Buffer.from('azure-fallback-mp3');
-
-  // 1. Volcengine voice under provider=auto tries Volcengine directly (not swallowed by Azure)
+  // 1) provider=auto picks Azure (default), Azure returns 500 -> returns 502 with provider='azure', does NOT call Volcengine!
   const urls1 = [];
   const res1 = await handlePostSpeechTts(
-    makeReq({
-      memberId: 'owner',
-      env,
-      body: { text: '你好灿灿', provider: 'auto', voice: 'zh_female_cancan_mars_bigtts' },
-    }),
+    makeReq({ memberId: 'owner', env, body: { text: 'no silent failover', provider: 'auto' } }),
     {
       store,
       env,
       fetchImpl: async (url) => {
-        urls1.push(url);
-        return { ok: true, status: 200, async text() { return `${JSON.stringify({ code: 0, data: volcAudio.toString('base64') })}\n`; } };
+        urls1.push(String(url));
+        return { ok: false, status: 500, async text() { return JSON.stringify({ error: { message: 'Azure backend down' } }); } };
       },
     },
   );
-  assert.equal(res1.status, 200);
-  assert.equal(res1.headers['X-Speech-Provider'], 'volcengine');
-  assert.deepEqual(res1.body, volcAudio);
-  assert.equal(urls1.length, 1);
-  assert.ok(urls1[0].includes('openspeech.bytedance.com'));
+  assert.equal(res1.status, 502);
+  assert.equal(res1.jsonBody.code, 'SPEECH_UPSTREAM_ERROR');
+  assert.equal(res1.jsonBody.provider, 'azure');
+  assert.equal(res1.jsonBody.upstreamStatus, 500);
+  assert.match(res1.jsonBody.error, /Azure backend down/);
+  assert.ok(res1.jsonBody.hint);
+  assert.equal(urls1.length, 1, 'must NOT silently fall back to Volcengine');
 
-  // 2. If Volcengine fails, auto fails over to Azure default voice
+  // 2) provider=auto with Volcengine voice picks Volcengine; Volcengine 503 returns 502 without falling back to Azure!
   const urls2 = [];
   const res2 = await handlePostSpeechTts(
-    makeReq({
-      memberId: 'owner',
-      env,
-      body: { text: '容灾测试', provider: 'auto', voice: 'zh_female_cancan_mars_bigtts' },
-    }),
+    makeReq({ memberId: 'owner', env, body: { text: '你好灿灿', provider: 'auto', voice: 'zh_female_cancan_mars_bigtts' } }),
     {
       store,
       env,
       fetchImpl: async (url) => {
-        urls2.push(url);
-        if (url.includes('openspeech.bytedance.com')) return { ok: false, status: 503 };
-        return { ok: true, status: 200, async arrayBuffer() { return azureFallbackAudio; } };
+        urls2.push(String(url));
+        return { ok: false, status: 503, async text() { return JSON.stringify({ header: { code: 55000001, message: 'service busy' } }); } };
       },
     },
   );
-  assert.equal(res2.status, 200);
-  assert.equal(res2.headers['X-Speech-Provider'], 'azure');
-  assert.deepEqual(res2.body, azureFallbackAudio);
-  assert.equal(urls2.length, 2);
-  assert.ok(urls2[0].includes('openspeech.bytedance.com'));
-  assert.ok(urls2[1].includes('tts.speech.microsoft.com'));
+  assert.equal(res2.status, 502);
+  assert.equal(res2.jsonBody.provider, 'volcengine');
+  assert.equal(res2.jsonBody.upstreamStatus, 503);
+  assert.match(res2.jsonBody.error, /service busy/);
+  assert.equal(urls2.length, 1, 'must NOT silently fall back to Azure');
+
+  // 3) Volcengine verified with capabilities.tts === false -> 503 SPEECH_CAPABILITY_UNAVAILABLE with exact reason!
+  const rtOnlyStore = await makeConfiguredVaultStore(env, {
+    azure: null,
+    volcVerified: {
+      ok: true,
+      checkedAt: '2026-12-28T11:00:00.000Z',
+      capabilities: { realtimeAsr: true, tts: false },
+      checks: {
+        realtimeAsr: { ok: true, code: 'OK', status: 101, message: 'ok' },
+        tts: { ok: false, code: '45000030', status: 403, message: '未开通火山大模型 TTS 资源权限（45000030）' },
+      },
+    },
+  });
+  const unavail = await handlePostSpeechTts(
+    makeReq({ memberId: 'owner', env, body: { text: '测试', provider: 'volcengine' } }),
+    { store: rtOnlyStore, env, fetchImpl: async () => { throw new Error('should not call fetch'); } },
+  );
+  assert.equal(unavail.status, 503);
+  assert.equal(unavail.jsonBody.code, 'SPEECH_CAPABILITY_UNAVAILABLE');
+  assert.equal(unavail.jsonBody.provider, 'volcengine');
+  assert.match(unavail.jsonBody.error, /未开通火山大模型 TTS 资源权限（45000030）/);
+  assert.match(unavail.jsonBody.hint, /云能力密钥/);
 });
 
-test('TTS: provider-agnostic opus outputFormat maps per provider and supports auto failover', async () => {
-  const env = makeConfiguredEnv();
-  const store = new MemoryStore();
+test('TTS: provider-agnostic opus outputFormat maps per provider and rejects invalid formats', async () => {
+  const env = makeEnv();
+  const store = await makeConfiguredVaultStore(env);
   const fakeOgg = Buffer.from('OggS-opus-audio');
 
-  // 1. Azure resolves case-insensitive trimmed 'opus' to ogg-16khz-16bit-mono-opus (audio/ogg)
   const azureCalls = [];
   const azureRes = await handlePostSpeechTts(
-    makeReq({
-      memberId: 'owner',
-      env,
-      body: { text: 'opus azure', provider: 'azure', outputFormat: ' Opus ' },
-    }),
+    makeReq({ memberId: 'owner', env, body: { text: 'opus azure', provider: 'azure', outputFormat: ' Opus ' } }),
     {
       store,
       env,
@@ -325,78 +395,26 @@ test('TTS: provider-agnostic opus outputFormat maps per provider and supports au
   );
   assert.equal(azureRes.status, 200);
   assert.equal(azureRes.headers['Content-Type'], 'audio/ogg');
-  assert.equal(azureRes.headers['X-Speech-Provider'], 'azure');
-  assert.deepEqual(azureRes.body, fakeOgg);
-  assert.equal(azureCalls.length, 1);
   assert.equal(azureCalls[0].init.headers['X-Microsoft-OutputFormat'], 'ogg-16khz-16bit-mono-opus');
 
-  // 2. Volcengine resolves 'opus' to ogg_opus (audio/ogg)
   const volcCalls = [];
   const volcRes = await handlePostSpeechTts(
-    makeReq({
-      memberId: 'owner',
-      env,
-      body: { text: 'opus volc', provider: 'volcengine', outputFormat: 'opus' },
-    }),
+    makeReq({ memberId: 'owner', env, body: { text: 'opus volc', provider: 'volcengine', outputFormat: 'opus' } }),
     {
       store,
       env,
       fetchImpl: async (url, init) => {
         volcCalls.push({ url, init });
-        return {
-          ok: true,
-          status: 200,
-          async text() { return `${JSON.stringify({ code: 0, data: fakeOgg.toString('base64') })}\n`; },
-        };
+        return { ok: true, status: 200, async text() { return `${JSON.stringify({ code: 0, data: fakeOgg.toString('base64') })}\n`; } };
       },
     },
   );
   assert.equal(volcRes.status, 200);
   assert.equal(volcRes.headers['Content-Type'], 'audio/ogg');
-  assert.equal(volcRes.headers['X-Speech-Provider'], 'volcengine');
-  assert.deepEqual(volcRes.body, fakeOgg);
-  assert.equal(volcCalls.length, 1);
   assert.equal(JSON.parse(volcCalls[0].init.body).req_params.audio_params.format, 'ogg_opus');
 
-  // 3. provider=auto + outputFormat='opus' falls back cleanly from Azure failure to Volcengine
-  const failoverCalls = [];
-  const failoverRes = await handlePostSpeechTts(
-    makeReq({
-      memberId: 'owner',
-      env,
-      body: { text: 'opus failover', provider: 'auto', outputFormat: 'OPUS' },
-    }),
-    {
-      store,
-      env,
-      fetchImpl: async (url, init) => {
-        failoverCalls.push({ url, init });
-        if (url.includes('tts.speech.microsoft.com')) {
-          return { ok: false, status: 500 };
-        }
-        return {
-          ok: true,
-          status: 200,
-          async text() { return `${JSON.stringify({ code: 0, data: fakeOgg.toString('base64') })}\n`; },
-        };
-      },
-    },
-  );
-  assert.equal(failoverRes.status, 200);
-  assert.equal(failoverRes.headers['Content-Type'], 'audio/ogg');
-  assert.equal(failoverRes.headers['X-Speech-Provider'], 'volcengine');
-  assert.deepEqual(failoverRes.body, fakeOgg);
-  assert.equal(failoverCalls.length, 2);
-  assert.equal(failoverCalls[0].init.headers['X-Microsoft-OutputFormat'], 'ogg-16khz-16bit-mono-opus');
-  assert.equal(JSON.parse(failoverCalls[1].init.body).req_params.audio_params.format, 'ogg_opus');
-
-  // 4. Invalid outputFormat still returns 400 INVALID_OUTPUT_FORMAT
   const invalidRes = await handlePostSpeechTts(
-    makeReq({
-      memberId: 'owner',
-      env,
-      body: { text: 'bad format', provider: 'auto', outputFormat: 'flac' },
-    }),
+    makeReq({ memberId: 'owner', env, body: { text: 'bad format', provider: 'auto', outputFormat: 'flac' } }),
     { store, env },
   );
   assert.equal(invalidRes.status, 400);
@@ -404,44 +422,93 @@ test('TTS: provider-agnostic opus outputFormat maps per provider and supports au
 });
 
 test('TTS: returns 503 when unconfigured and 400 on empty or too-long text', async () => {
-  const unconfiguredEnv = makeEnv();
-  const configuredEnv = makeConfiguredEnv();
-  const store = new MemoryStore();
+  const env = makeEnv();
+  const emptyStore = new MemoryStore();
+  const store = await makeConfiguredVaultStore(env);
 
   const res503 = await handlePostSpeechTts(
-    makeReq({ memberId: 'owner', env: unconfiguredEnv, body: { text: 'hello' } }),
-    { store, env: unconfiguredEnv },
+    makeReq({ memberId: 'owner', env, body: { text: 'hello' } }),
+    { store: emptyStore, env },
   );
   assert.equal(res503.status, 503);
   assert.equal(res503.jsonBody.code, 'SPEECH_NOT_CONFIGURED');
 
   const resEmpty = await handlePostSpeechTts(
-    makeReq({ memberId: 'owner', env: configuredEnv, body: { text: '   ' } }),
-    { store, env: configuredEnv },
+    makeReq({ memberId: 'owner', env, body: { text: '   ' } }),
+    { store, env },
   );
   assert.equal(resEmpty.status, 400);
 
   const resTooLong = await handlePostSpeechTts(
-    makeReq({ memberId: 'owner', env: configuredEnv, body: { text: 'x'.repeat(MAX_TTS_TEXT_CHARS + 1) } }),
-    { store, env: configuredEnv },
+    makeReq({ memberId: 'owner', env, body: { text: 'x'.repeat(MAX_TTS_TEXT_CHARS + 1) } }),
+    { store, env },
   );
   assert.equal(resTooLong.status, 400);
   assert.equal(resTooLong.jsonBody.code, 'TEXT_TOO_LONG');
 });
 
-test('STT: parses Azure detailed response, Volcengine flash ASR, and auto failover', async () => {
-  const env = makeConfiguredEnv();
-  const store = new MemoryStore();
+test('STT: rejects Volcengine Flash ASR with 400 UNSUPPORTED_OPERATION and does not fall back to v1 on Azure Fast 401/403', async () => {
+  const env = makeEnv();
+  const store = await makeConfiguredVaultStore(env);
   const sampleBase64 = Buffer.from('RIFF-sample-pcm').toString('base64');
 
+  // 1) provider='volcengine' -> 400 UNSUPPORTED_OPERATION (no Flash ASR!)
+  const volcStt = await handlePostSpeechStt(
+    makeReq({ memberId: 'owner', env, body: { audioBase64: sampleBase64, provider: 'volcengine' } }),
+    { store, env, fetchImpl: async () => { throw new Error('should not call fetch'); } },
+  );
+  assert.equal(volcStt.status, 400);
+  assert.equal(volcStt.jsonBody.code, 'UNSUPPORTED_OPERATION');
+  assert.equal(volcStt.jsonBody.provider, 'volcengine');
+  assert.match(volcStt.jsonBody.error, /流式实时 ASR/);
+  assert.match(volcStt.jsonBody.error, /\/api\/speech\/token/);
+
+  // 2) Azure Fast 401 MUST NOT silently retry v1
+  const calls401 = [];
+  const res401 = await handlePostSpeechStt(
+    makeReq({ memberId: 'owner', env, body: { audioBase64: sampleBase64, provider: 'azure' } }),
+    {
+      store,
+      env,
+      fetchImpl: async (url) => {
+        calls401.push(String(url));
+        return { ok: false, status: 401, async text() { return JSON.stringify({ error: { message: 'Invalid subscription key' } }); } };
+      },
+    },
+  );
+  assert.equal(res401.status, 502);
+  assert.equal(res401.jsonBody.provider, 'azure');
+  assert.equal(res401.jsonBody.upstreamStatus, 401);
+  assert.match(res401.jsonBody.error, /Invalid subscription key/);
+  assert.match(res401.jsonBody.hint, /云能力密钥/);
+  assert.equal(calls401.length, 1, 'must NOT retry v1 on 401');
+
+  // 3) Azure Fast 403 MUST NOT silently retry v1
+  const calls403 = [];
+  const res403 = await handlePostSpeechStt(
+    makeReq({ memberId: 'owner', env, body: { audioBase64: sampleBase64, provider: 'azure' } }),
+    {
+      store,
+      env,
+      fetchImpl: async (url) => {
+        calls403.push(String(url));
+        return { ok: false, status: 403, async text() { return 'Forbidden'; } };
+      },
+    },
+  );
+  assert.equal(res403.status, 502);
+  assert.equal(res403.jsonBody.upstreamStatus, 403);
+  assert.equal(calls403.length, 1, 'must NOT retry v1 on 403');
+
+  // 4) Azure Fast 404 DOES fall back to same-vendor Azure v1
   const azureUrls = [];
   const azureFetch = async (url, init) => {
-    azureUrls.push(url);
+    azureUrls.push(String(url));
     assert.equal(init.headers['Ocp-Apim-Subscription-Key'], 'azure-fixture-key');
-    if (url.includes('transcriptions:transcribe')) {
-      return { ok: false, status: 404 };
+    if (String(url).includes('transcriptions:transcribe')) {
+      return { ok: false, status: 404, async text() { return 'Not Found'; } };
     }
-    assert.match(url, /^https:\/\/eastus\.stt\.speech\.microsoft\.com\/speech\/recognition\/conversation\/cognitiveservices\/v1\?language=en-US&format=detailed$/);
+    assert.match(String(url), /^https:\/\/eastus\.stt\.speech\.microsoft\.com\/speech\/recognition\/conversation\/cognitiveservices\/v1\?language=en-US&format=detailed$/);
     return {
       ok: true,
       status: 200,
@@ -455,11 +522,7 @@ test('STT: parses Azure detailed response, Volcengine flash ASR, and auto failov
   };
 
   const azureRes = await handlePostSpeechStt(
-    makeReq({
-      memberId: 'owner',
-      env,
-      body: { audioBase64: sampleBase64, provider: 'azure', language: 'en-US' },
-    }),
+    makeReq({ memberId: 'owner', env, body: { audioBase64: sampleBase64, provider: 'azure', language: 'en-US' } }),
     { store, env, fetchImpl: azureFetch },
   );
   assert.equal(azureRes.status, 200);
@@ -476,57 +539,11 @@ test('STT: parses Azure detailed response, Volcengine flash ASR, and auto failov
     speakerCount: 0,
     formattedText: 'Hello world.',
   });
-
-  const volcFetch = async (url, init) => {
-    assert.equal(url, 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash');
-    assert.equal(init.headers['X-Api-Key'], 'volc-fixture-api-key');
-    return {
-      ok: true,
-      status: 200,
-      async json() {
-        return { result: { text: '你好世界' } };
-      },
-    };
-  };
-
-  const volcRes = await handlePostSpeechStt(
-    makeReq({ memberId: 'owner', env, body: { audioBase64: sampleBase64, provider: 'volcengine' } }),
-    { store, env, fetchImpl: volcFetch },
-  );
-  assert.equal(volcRes.status, 200);
-  assert.equal(typeof volcRes.jsonBody.latencyMs, 'number');
-  assert.deepEqual({ ...volcRes.jsonBody, latencyMs: 0 }, {
-    ok: true,
-    provider: 'volcengine',
-    text: '你好世界',
-    confidence: null,
-    latencyMs: 0,
-    segments: [],
-    speakerCount: 0,
-    formattedText: '你好世界',
-  });
-
-  const failoverUrls = [];
-  const failoverFetch = async (url) => {
-    failoverUrls.push(url);
-    if (url.includes('microsoft.com')) return { ok: false, status: 503 };
-    return { ok: true, status: 200, async json() { return { result: { text: 'failover ok' } }; } };
-  };
-
-  const failoverRes = await handlePostSpeechStt(
-    makeReq({ memberId: 'owner', env, body: { audioBase64: sampleBase64, provider: 'auto' } }),
-    { store, env, fetchImpl: failoverFetch },
-  );
-  assert.equal(failoverRes.status, 200);
-  assert.equal(failoverRes.jsonBody.provider, 'volcengine');
-  assert.equal(failoverRes.jsonBody.text, 'failover ok');
-  assert.equal(failoverRes.jsonBody.formattedText, 'failover ok');
-  assert.equal(failoverUrls.length, 3);
 });
 
 test('STT: Azure Fast Transcription multipart request and multi-speaker diarization', async () => {
-  const env = makeConfiguredEnv();
-  const store = new MemoryStore();
+  const env = makeEnv();
+  const store = await makeConfiguredVaultStore(env);
   const sampleBase64 = Buffer.from('RIFF-sample-pcm').toString('base64');
   const calls = [];
 
@@ -595,8 +612,8 @@ test('STT: Azure Fast Transcription multipart request and multi-speaker diarizat
 });
 
 test('TTS: outputFormat "wav" alias maps cleanly for both Azure (riff-16khz-16bit-mono-pcm) and Volcengine (16kHz wav)', async () => {
-  const env = makeConfiguredEnv();
-  const store = new MemoryStore();
+  const env = makeEnv();
+  const store = await makeConfiguredVaultStore(env);
 
   let azureFormatHeader = '';
   const azRes = await handlePostSpeechTts(
@@ -630,82 +647,18 @@ test('TTS: outputFormat "wav" alias maps cleanly for both Azure (riff-16khz-16bi
   );
   assert.equal(vcRes.status, 200);
   assert.equal(vcRes.headers['Content-Type'], 'audio/wav');
+  assert.match(vcRes.headers['X-Speech-Latency-Ms'], /^\d+$/);
   assert.equal(volcPayload.req_params.audio_params.format, 'wav');
   assert.equal(volcPayload.req_params.audio_params.sample_rate, 16000);
 });
 
-test('STT: Volcengine BigModel sends ITN/punc/DDC/diarization flags and parses utterances', async () => {
-  const env = makeConfiguredEnv();
-  const store = new MemoryStore();
-  const sampleBase64 = Buffer.from('RIFF-sample-pcm').toString('base64');
-  let sentBody = null;
-
-  const fetchImpl = async (url, init) => {
-    assert.equal(url, 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash');
-    sentBody = JSON.parse(init.body);
-    return {
-      ok: true,
-      status: 200,
-      async json() {
-        return {
-          result: {
-            text: '我们先讨论架构。好的没问题。',
-            utterances: [
-              { text: '我们先讨论架构。', start_time: 120, end_time: 1450, additions: { speaker: 'Speaker A' } },
-              { text: '   ', start_time: 1500, end_time: 1600, additions: { speaker: 'Speaker A' } },
-              { text: '好的没问题。', start_time: 1700, end_time: 2600, additions: { speaker: 'Speaker B' } },
-            ],
-          },
-        };
-      },
-    };
-  };
-
-  const res = await handlePostSpeechStt(
-    makeReq({
-      memberId: 'owner',
-      env,
-      body: { audioBase64: sampleBase64, provider: 'volcengine', diarization: true },
-    }),
-    { store, env, fetchImpl },
-  );
-
-  assert.equal(res.status, 200);
-  assert.deepEqual(sentBody.request, {
-    model_name: 'bigmodel',
-    enable_itn: true,
-    enable_punc: true,
-    enable_ddc: true,
-    show_utterances: true,
-    enable_speaker_info: true,
-  });
-  assert.equal(typeof res.jsonBody.latencyMs, 'number');
-  assert.deepEqual({ ...res.jsonBody, latencyMs: 0 }, {
-    ok: true,
-    provider: 'volcengine',
-    text: '我们先讨论架构。好的没问题。',
-    confidence: null,
-    latencyMs: 0,
-    speakerCount: 2,
-    segments: [
-      { speaker: '1', text: '我们先讨论架构。', startMs: 120, endMs: 1450 },
-      { speaker: '2', text: '好的没问题。', startMs: 1700, endMs: 2600 },
-    ],
-    formattedText: '[说话人1] 我们先讨论架构。\n[说话人2] 好的没问题。',
-  });
-});
-
 test('STT: single-speaker audio keeps plain formattedText without speaker prefix and honors diarization=false', async () => {
-  const env = makeConfiguredEnv();
-  const store = new MemoryStore();
+  const env = makeEnv();
+  const store = await makeConfiguredVaultStore(env);
   const sampleBase64 = Buffer.from('RIFF-sample-pcm').toString('base64');
 
   const singleSpeakerRes = await handlePostSpeechStt(
-    makeReq({
-      memberId: 'owner',
-      env,
-      body: { audioBase64: sampleBase64, provider: 'azure', language: 'zh-CN' },
-    }),
+    makeReq({ memberId: 'owner', env, body: { audioBase64: sampleBase64, provider: 'azure', language: 'zh-CN' } }),
     {
       store,
       env,
@@ -764,8 +717,8 @@ test('STT: single-speaker audio keeps plain formattedText without speaker prefix
 });
 
 test('STT: rejects oversized or invalid base64 audio', async () => {
-  const env = makeConfiguredEnv();
-  const store = new MemoryStore();
+  const env = makeEnv();
+  const store = await makeConfiguredVaultStore(env);
 
   const oversizedBase64 = 'A'.repeat(Math.ceil(((MAX_STT_AUDIO_BYTES + 16) * 4) / 3));
   const res413 = await handlePostSpeechStt(
@@ -783,9 +736,9 @@ test('STT: rejects oversized or invalid base64 audio', async () => {
   assert.equal(resBad.jsonBody.code, 'INVALID_AUDIO');
 });
 
-test('Token: issues Azure STS token and rejects invalid region (SSRF guard)', async () => {
-  const env = makeConfiguredEnv();
-  const store = new MemoryStore();
+test('Token: issues Azure STS token, surfaces rich upstream errors, and rejects invalid region (SSRF guard)', async () => {
+  const env = makeEnv();
+  const store = await makeConfiguredVaultStore(env);
 
   const fetchImpl = async (url, init) => {
     assert.equal(url, 'https://eastus.api.cognitive.microsoft.com/sts/v1.0/issueToken');
@@ -806,28 +759,63 @@ test('Token: issues Azure STS token and rejects invalid region (SSRF guard)', as
     expiresInSeconds: 600,
   });
 
-  const ssrfEnv = makeConfiguredEnv({ HUB_AZURE_SPEECH_REGION: 'eastus.evil.example/path#' });
-  assert.equal(getSpeechCapabilities(ssrfEnv).providers.azure.configured, false);
+  // Upstream 401 returns rich structured error JSON
+  const err401 = await handlePostSpeechToken(
+    makeReq({ memberId: 'owner', env, body: { provider: 'azure' } }),
+    {
+      store,
+      env,
+      fetchImpl: async () => ({ ok: false, status: 401, async text() { return 'Unauthorized'; } }),
+    },
+  );
+  assert.equal(err401.status, 502);
+  assert.equal(err401.jsonBody.code, 'SPEECH_UPSTREAM_ERROR');
+  assert.equal(err401.jsonBody.provider, 'azure');
+  assert.equal(err401.jsonBody.upstreamStatus, 401);
+  assert.match(err401.jsonBody.hint, /云能力密钥/);
+
+  // Network error preserves cause code (ENOTFOUND)
+  const netErr = await handlePostSpeechToken(
+    makeReq({ memberId: 'owner', env, body: { provider: 'azure' } }),
+    {
+      store,
+      env,
+      fetchImpl: async () => {
+        const e = new TypeError('fetch failed');
+        e.cause = Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' });
+        throw e;
+      },
+    },
+  );
+  assert.equal(netErr.status, 502);
+  assert.equal(netErr.jsonBody.code, 'ENOTFOUND');
+  assert.equal(netErr.jsonBody.provider, 'azure');
+
+  // SSRF guard on invalid region
+  assert.equal(getSpeechCapabilities({ HUB_AZURE_SPEECH_KEY: 'k', HUB_AZURE_SPEECH_REGION: 'eastus.evil.example/path#' }).providers.azure.configured, false);
+  const ssrfStore = await makeConfiguredVaultStore(env, {
+    azure: { key: 'azure-fixture-key', region: 'eastus.evil.example/path#' },
+  });
   let called = false;
   const blockedRes = await handlePostSpeechToken(
-    makeReq({ memberId: 'owner', env: ssrfEnv, body: { provider: 'azure' } }),
-    { store, env: ssrfEnv, fetchImpl: async () => { called = true; return { ok: true }; } },
+    makeReq({ memberId: 'owner', env, body: { provider: 'azure' } }),
+    { store: ssrfStore, env, fetchImpl: async () => { called = true; return { ok: true }; } },
   );
   assert.equal(blockedRes.status, 503);
   assert.equal(blockedRes.jsonBody.code, 'SPEECH_NOT_CONFIGURED');
   assert.equal(called, false);
 });
 
-test('Token: issues Volcengine Realtime ASR credential for host/owner and blocks non-owner members', async () => {
-  const env = makeConfiguredEnv({
+test('Token: issues Volcengine Realtime ASR credential, blocks non-owner members, and blocks when realtimeAsr capability is unavailable', async () => {
+  const env = makeEnv({
     HUB_MEMBERS_JSON: JSON.stringify([
       { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
       { memberId: 'guest', role: 'member', allowedHosts: ['host-alpha'] },
     ]),
-    HUB_VOLCENGINE_ASR_API_KEY: 'volc-rt-fixture-key',
-    HUB_VOLCENGINE_ASR_REALTIME_MODEL: 'seed-asr-realtime-2.5-261225',
   });
-  const store = new MemoryStore();
+  const store = await makeConfiguredVaultStore(env, {
+    volcengine: { apiKey: 'volc-rt-fixture-key', realtimeModel: 'seed-asr-realtime-2.5-261225' },
+  });
 
   const hostRes = await handlePostSpeechToken(
     makeReq({ hostToken: 'host-fixture-pass', env, body: { provider: 'volcengine' } }),
@@ -844,15 +832,35 @@ test('Token: issues Volcengine Realtime ASR credential for host/owner and blocks
     { store, env },
   );
   assert.equal(guestRes.status, 403);
+
+  const noRtStore = await makeConfiguredVaultStore(env, {
+    volcengine: { apiKey: 'volc-tts-only-key' },
+    volcVerified: {
+      ok: true,
+      checkedAt: '2026-12-28T11:00:00.000Z',
+      capabilities: { realtimeAsr: false, tts: true },
+      checks: {
+        realtimeAsr: { ok: false, code: 'HTTP_403', status: 403, message: '豆包实时 ASR 鉴权失败（HTTP 403）' },
+        tts: { ok: true, code: 'OK', status: 200, message: 'ok' },
+      },
+    },
+  });
+  const unavailRes = await handlePostSpeechToken(
+    makeReq({ hostToken: 'host-fixture-pass', env, body: { provider: 'volcengine' } }),
+    { store: noRtStore, env },
+  );
+  assert.equal(unavailRes.status, 503);
+  assert.equal(unavailRes.jsonBody.code, 'SPEECH_CAPABILITY_UNAVAILABLE');
+  assert.equal(unavailRes.jsonBody.provider, 'volcengine');
+  assert.match(unavailRes.jsonBody.error, /HTTP 403/);
 });
 
-test('Volcengine single API Key mode powers v3 HTTP TTS and Flash ASR without legacy App ID/Token', async () => {
-  const env = makeEnv({
-    HUB_VOLCENGINE_ASR_API_KEY: 'volc-single-api-key',
-    HUB_VOLCENGINE_TTS_VOICE: 'zh_female_vv_uranus_bigtts',
+test('Volcengine single API Key mode powers v3 HTTP TTS (seed-tts-2.0 for uranus voices) without legacy App ID/Token', async () => {
+  const env = makeEnv();
+  const store = await makeConfiguredVaultStore(env, {
+    azure: null,
+    volcengine: { apiKey: 'volc-single-api-key', defaultVoice: 'zh_female_vv_uranus_bigtts' },
   });
-  const store = new MemoryStore();
-  assert.equal(getSpeechCapabilities(env).providers.volcengine.configured, true);
 
   const ttsChunk1 = Buffer.from('mp3-part-1').toString('base64');
   const ttsChunk2 = Buffer.from('-part-2').toString('base64');
@@ -882,31 +890,51 @@ test('Volcengine single API Key mode powers v3 HTTP TTS and Flash ASR without le
   assert.equal(ttsHeaders['X-Api-Resource-Id'], 'seed-tts-2.0');
   assert.equal(ttsBody.req_params.speaker, 'zh_female_vv_uranus_bigtts');
   assert.equal(Buffer.from(ttsRes.body).toString('utf8'), 'mp3-part-1-part-2');
-
-  let sttHeaders = null;
-  const sttRes = await handlePostSpeechStt(
-    makeReq({ memberId: 'owner', env, body: { audioBase64: Buffer.from('RIFFdemo').toString('base64'), provider: 'volcengine' } }),
-    {
-      store,
-      env,
-      fetchImpl: async (url, init) => {
-        sttHeaders = init.headers;
-        return {
-          ok: true,
-          status: 200,
-          async json() { return { result: { text: '单密钥识别成功' } }; },
-        };
-      },
-    },
-  );
-  assert.equal(sttRes.status, 200);
-  assert.equal(sttHeaders['X-Api-Key'], 'volc-single-api-key');
-  assert.equal(sttHeaders['X-Api-App-Key'], undefined);
-  assert.equal(sttRes.jsonBody.text, '单密钥识别成功');
 });
 
 test('SSML helpers validate parameters and escape XML entities', () => {
   assert.equal(escapeXml('<tag attr="1">&\'2\'</tag>'), '&lt;tag attr=&quot;1&quot;&gt;&amp;&apos;2&apos;&lt;/tag&gt;');
   assert.throws(() => buildAzureSsml('hi', { voice: 'bad voice!' }), /voice/i);
   assert.throws(() => buildAzureSsml('hi', { lang: 'invalid' }), /language/i);
+});
+
+test('SpeechBroker SSRF allowlist & body-timeout parity: rejects untrusted Volcengine endpoints and aborts stalled HTTP 200 bodies', async () => {
+  const { resolveSpeechConfig } = require('../src/lib/speechBroker');
+  const env = makeEnv();
+
+  // Untrusted realtimeEndpoint / ttsV3Endpoint rejected identically to capabilityValidator
+  const untrustedRt = resolveSpeechConfig({
+    HUB_VOLCENGINE_ASR_API_KEY: 'volc-key',
+    HUB_VOLCENGINE_ASR_REALTIME_URL: 'wss://attacker.example/hook',
+    HUB_VOLCENGINE_TTS_V3_URL: 'https://attacker.example/tts',
+  });
+  assert.equal(untrustedRt.volcengine.realtimeConfigured, false);
+  assert.equal(untrustedRt.volcengine.realtimeEndpoint, '');
+  assert.equal(untrustedRt.volcengine.configured, false);
+
+  const loopbackRt = resolveSpeechConfig({
+    HUB_VOLCENGINE_ASR_API_KEY: 'volc-key',
+    HUB_VOLCENGINE_ASR_REALTIME_URL: 'ws://127.0.0.1:9999/realtime',
+  });
+  assert.equal(loopbackRt.volcengine.realtimeConfigured, false);
+
+  // Stalled Volcengine v3 TTS body after HTTP 200 headers aborts on timeoutMs with redirect: 'error'
+  const store = await makeConfiguredVaultStore(env);
+  let capturedRedirect = '';
+  const stalledRes = await handlePostSpeechTts(
+    makeReq({ memberId: 'owner', env, body: { text: '你好', provider: 'volcengine' } }),
+    {
+      store,
+      env,
+      timeoutMs: 60,
+      fetchImpl: async (_url, init) => {
+        capturedRedirect = init?.redirect || '';
+        return { ok: true, status: 200, text() { return new Promise(() => {}); } };
+      },
+    },
+  );
+  assert.equal(capturedRedirect, 'error');
+  assert.equal(stalledRes.status, 502);
+  assert.equal(stalledRes.jsonBody.code, 'SPEECH_UPSTREAM_TIMEOUT');
+  assert.equal(stalledRes.jsonBody.provider, 'volcengine');
 });

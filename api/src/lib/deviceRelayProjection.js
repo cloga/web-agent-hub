@@ -230,6 +230,35 @@ function sanitizeE2eTelemetry(raw) {
   };
 }
 
+function sanitizeDiagnosticError(raw) {
+  if (typeof raw === 'string') {
+    const cleaned = cleanText(raw, 300);
+    return cleaned || null;
+  }
+  if (!isPlainObjectLocal(raw)) return null;
+  const stage = cleanText(raw.stage, 40);
+  const provider = cleanText(raw.provider, 40);
+  const status = sanitizeBoundedNonNegInt(raw.status, 999);
+  const upstreamStatus = sanitizeBoundedNonNegInt(raw.upstreamStatus, 999);
+  const code = cleanText(raw.code, 80);
+  const message = cleanText(raw.message, 300);
+  const userMessage = cleanText(raw.userMessage, 300);
+  const hint = cleanText(raw.hint, 300);
+  const at = sanitizeIsoLocal(raw.at);
+  const out = {
+    ...(stage ? { stage } : {}),
+    ...(provider ? { provider } : {}),
+    ...(status !== null ? { status } : {}),
+    ...(upstreamStatus !== null ? { upstreamStatus } : {}),
+    ...(code ? { code } : {}),
+    ...(message ? { message } : {}),
+    ...(userMessage ? { userMessage } : {}),
+    ...(hint ? { hint } : {}),
+    ...(at ? { at } : {}),
+  };
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 function sanitizeDeviceDiagnostics(raw) {
   if (!isPlainObjectLocal(raw)) return null;
   let audioFrontend = null;
@@ -246,12 +275,18 @@ function sanitizeDeviceDiagnostics(raw) {
   let lastDiagnostics = null;
   if (isPlainObjectLocal(raw.lastDiagnostics)) {
     const ld = raw.lastDiagnostics;
+    const lastSttError = sanitizeDiagnosticError(ld.lastSttError);
+    const lastTtsError = sanitizeDiagnosticError(ld.lastTtsError);
+    const lastTurnError = sanitizeDiagnosticError(ld.lastTurnError);
     lastDiagnostics = {
       lastSttAt: sanitizeIsoLocal(ld.lastSttAt),
       lastVadReason: cleanText(ld.lastVadReason, 40),
       lastVadMethod: cleanText(ld.lastVadMethod, 40),
       lastDenoiseMs: sanitizeBoundedNonNegInt(ld.lastDenoiseMs, 60_000),
       lastError: cleanText(ld.lastError, 200),
+      ...(lastSttError !== null ? { lastSttError } : {}),
+      ...(lastTtsError !== null ? { lastTtsError } : {}),
+      ...(lastTurnError !== null ? { lastTurnError } : {}),
     };
   }
   let asrTelemetry = null;
@@ -592,6 +627,7 @@ module.exports = {
   LIVE_HARDWARE_ACTIONS,
   sanitizeDeviceRole,
   sanitizeDeviceTelemetry,
+  sanitizeDiagnosticError,
   sanitizeDeviceDiagnostics,
   sanitizeE2eTelemetry,
   sanitizeE2eRecentRecord,

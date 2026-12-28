@@ -7,6 +7,7 @@ const { getStore } = require('../lib/store');
 const {
   listCapabilityKeys,
   upsertCapabilityKey,
+  testCapabilityKey,
   deleteCapabilityKey,
 } = require('../lib/capabilityVault');
 const {
@@ -30,13 +31,31 @@ function requireOwnerMember(request, env = process.env) {
   return { member };
 }
 
-async function parseJsonObjectBody(request) {
+async function parseJsonObjectBody(request, { optional = false } = {}) {
   let body;
-  try {
-    body = await request.json();
-  } catch {
-    return { error: respond(400, { ok: false, code: 'INVALID_JSON', error: 'Invalid JSON body.' }) };
+  if (optional && typeof request.text === 'function') {
+    let raw = '';
+    try {
+      raw = await request.text();
+    } catch {
+      return { error: respond(400, { ok: false, code: 'INVALID_JSON', error: 'Invalid JSON body.' }) };
+    }
+    if (!raw || !raw.trim()) return { body: {} };
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      return { error: respond(400, { ok: false, code: 'INVALID_JSON', error: 'Invalid JSON body.' }) };
+    }
+  } else {
+    try {
+      body = await request.json();
+    } catch {
+      return optional
+        ? { body: {} }
+        : { error: respond(400, { ok: false, code: 'INVALID_JSON', error: 'Invalid JSON body.' }) };
+    }
   }
+  if (body === undefined && optional) return { body: {} };
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return { error: respond(400, { ok: false, code: 'INVALID_JSON', error: 'JSON body must be an object.' }) };
   }
@@ -51,7 +70,7 @@ async function handleListCapabilityKeys(request, { store = null, env = process.e
   return respond(200, result);
 }
 
-async function handlePutCapabilityKey(request, { store = null, env = process.env, now } = {}) {
+async function handlePutCapabilityKey(request, { store = null, env = process.env, fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs = false, now } = {}) {
   const auth = requireOwnerMember(request, env);
   if (auth.error) return auth.error;
   const parsed = await parseJsonObjectBody(request);
@@ -66,6 +85,10 @@ async function handlePutCapabilityKey(request, { store = null, env = process.env
     label,
     updatedBy: auth.member.memberId || auth.member.displayName || 'owner',
     env,
+    ...(fetchImpl ? { fetchImpl } : {}),
+    ...(wsProbeImpl ? { wsProbeImpl } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(allowLoopbackWs === true ? { allowLoopbackWs: true } : {}),
     ...(now !== undefined ? { now } : {}),
   });
   if (!result.ok) {
@@ -73,6 +96,36 @@ async function handlePutCapabilityKey(request, { store = null, env = process.env
       ok: false,
       code: result.code || 'VAULT_ERROR',
       error: result.error || 'Failed to save capability key.',
+      ...(result.checks ? { checks: result.checks } : {}),
+    });
+  }
+  return respond(200, result);
+}
+
+async function handleTestCapabilityKey(request, { store = null, env = process.env, fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs = false, now } = {}) {
+  const auth = requireOwnerMember(request, env);
+  if (auth.error) return auth.error;
+  const parsed = await parseJsonObjectBody(request, { optional: true });
+  if (parsed.error) return parsed.error;
+
+  const activeStore = store || getStore(env);
+  const keyId = request.params?.keyId || '';
+  const result = await testCapabilityKey(activeStore, {
+    keyId,
+    fields: parsed.body.fields,
+    env,
+    ...(fetchImpl ? { fetchImpl } : {}),
+    ...(wsProbeImpl ? { wsProbeImpl } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(allowLoopbackWs === true ? { allowLoopbackWs: true } : {}),
+    ...(now !== undefined ? { now } : {}),
+  });
+  if (!result.ok) {
+    return respond(result.status || 422, {
+      ok: false,
+      code: result.code || 'CREDENTIAL_VALIDATION_FAILED',
+      error: result.error || 'Credential validation failed.',
+      ...(result.checks ? { checks: result.checks } : {}),
     });
   }
   return respond(200, result);
@@ -154,6 +207,13 @@ app.http('capabilityKeysPut', {
   handler: (request) => handlePutCapabilityKey(request),
 });
 
+app.http('capabilityKeysTest', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'capabilities/keys/{keyId}/test',
+  handler: (request) => handleTestCapabilityKey(request),
+});
+
 app.http('capabilityKeysDelete', {
   methods: ['DELETE'],
   authLevel: 'anonymous',
@@ -185,6 +245,7 @@ app.http('capabilityAzureSpeechImport', {
 module.exports = {
   handleListCapabilityKeys,
   handlePutCapabilityKey,
+  handleTestCapabilityKey,
   handleDeleteCapabilityKey,
   handleAzureSpeechDeviceCode,
   handleAzureSpeechPoll,

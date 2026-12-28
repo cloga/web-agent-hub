@@ -5,6 +5,16 @@ function defaultDeviceId() {
   return `stackchan-${host}`;
 }
 
+function normalizeLastDiagnostics(diag) {
+  if (!diag || typeof diag !== 'object' || Array.isArray(diag)) return null;
+  return {
+    ...diag,
+    lastSttError: diag.lastSttError ?? null,
+    lastTtsError: diag.lastTtsError ?? null,
+    lastTurnError: diag.lastTurnError ?? null,
+  };
+}
+
 export function createHubDeviceSync({
   hubUrl = '',
   hostToken = '',
@@ -162,7 +172,7 @@ export function createHubDeviceSync({
             ok: true,
             diagnostics: {
               audioFrontend: st?.audioFrontend || null,
-              lastDiagnostics: st?.lastDiagnostics || null,
+              lastDiagnostics: normalizeLastDiagnostics(st?.lastDiagnostics),
               telemetry: st?.telemetry || null,
               asrTelemetry: { summary: st?.asrTelemetry || null, recent: [] },
               e2eTelemetry: { summary: st?.e2eTelemetry || null, recent: [] },
@@ -226,7 +236,7 @@ export function createHubDeviceSync({
         telemetry: status?.telemetry || null,
         diagnostics: {
           audioFrontend: status?.audioFrontend || null,
-          lastDiagnostics: status?.lastDiagnostics || null,
+          lastDiagnostics: normalizeLastDiagnostics(status?.lastDiagnostics),
           asrTelemetry: status?.asrTelemetry || null,
           e2eTelemetry: status?.e2eTelemetry || null,
         },
@@ -248,8 +258,15 @@ export function createHubDeviceSync({
       });
 
       if (!res.ok) {
-        logger.warn?.(`[stackchan-device-sync] heartbeat rejected with HTTP ${res.status}`);
-        return { ok: false, status: res.status };
+        let snippet = '';
+        try {
+          const raw = typeof res.text === 'function' ? await res.text() : '';
+          snippet = String(raw || '').replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, 200);
+        } catch { /* ignore body read errors */ }
+        logger.warn?.(
+          `[stackchan-device-sync] heartbeat rejected with HTTP ${res.status}${snippet ? `: ${snippet}` : ''}`,
+        );
+        return { ok: false, status: res.status, ...(snippet ? { error: snippet } : {}) };
       }
 
       if (resultsToSend.length > 0) {

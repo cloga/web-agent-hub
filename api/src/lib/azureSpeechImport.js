@@ -63,7 +63,7 @@ async function fetchJsonWithTimeout(url, init = {}, fetchImpl = globalThis.fetch
   const timer = setTimeout(() => controller.abort(new Error('Upstream request timed out')), HTTP_TIMEOUT_MS);
   timer.unref?.();
   try {
-    const res = await fetchImpl(url, { ...init, signal: controller.signal });
+    const res = await fetchImpl(url, { ...init, redirect: 'error', signal: controller.signal });
     const text = await res.text().catch(() => '');
     let data = {};
     if (text) {
@@ -75,6 +75,11 @@ async function fetchJsonWithTimeout(url, init = {}, fetchImpl = globalThis.fetch
   } finally {
     clearTimeout(timer);
   }
+}
+
+function formatArmErrorDetail(data) {
+  const raw = data?.error?.message || data?.error_description || data?.message || data?.rawText || (typeof data?.error === 'string' ? data.error : '');
+  return String(raw || '').replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 200);
 }
 
 async function startAzureSpeechDeviceCode({ memberId, env = process.env, fetchImpl = globalThis.fetch, now = Date.now() }) {
@@ -90,11 +95,12 @@ async function startAzureSpeechDeviceCode({ memberId, env = process.env, fetchIm
     fetchImpl,
   );
   if (!res.ok || !res.data?.device_code || !res.data?.user_code) {
+    const detail = formatArmErrorDetail(res.data);
     return {
       ok: false,
       status: 502,
       code: 'AZURE_DEVICE_CODE_FAILED',
-      error: String(res.data?.error_description || res.data?.error || '无法向 Microsoft Entra ID 发起设备码登录，请稍后重试。').slice(0, 240),
+      error: `无法向 Microsoft Entra ID 发起设备码登录（HTTP ${res.status}）${detail ? `：${detail}` : ''}`.slice(0, 280),
     };
   }
   const verificationUri = String(res.data.verification_uri || res.data.verification_url || 'https://microsoft.com/devicelogin').trim();
@@ -127,7 +133,8 @@ async function discoverSpeechResources(accessToken, fetchImpl = globalThis.fetch
   const headers = { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' };
   const subsRes = await fetchJsonWithTimeout(`${ARM_BASE}/subscriptions?api-version=2022-12-01`, { method: 'GET', headers }, fetchImpl);
   if (!subsRes.ok) {
-    return { ok: false, error: `无法列出 Azure 订阅（HTTP ${subsRes.status}）` };
+    const detail = formatArmErrorDetail(subsRes.data);
+    return { ok: false, error: `无法列出 Azure 订阅（HTTP ${subsRes.status}）${detail ? `：${detail}` : ''}` };
   }
   const subs = (Array.isArray(subsRes.data?.value) ? subsRes.data.value : [])
     .filter((s) => s && typeof s.subscriptionId === 'string' && (!s.state || s.state === 'Enabled'))
@@ -170,11 +177,12 @@ async function fetchAndSaveSpeechKey(store, { accessToken, resource, memberId, e
   );
   const key = String(keysRes.data?.key1 || keysRes.data?.key2 || '').trim();
   if (!keysRes.ok || !key) {
+    const detail = formatArmErrorDetail(keysRes.data);
     return {
       ok: false,
       status: 502,
       code: 'AZURE_LIST_KEYS_FAILED',
-      error: `读取资源「${resource.name}」密钥失败（HTTP ${keysRes.status}），请确认账号具备 Cognitive Services Contributor 权限。`,
+      error: `读取资源「${resource.name}」密钥失败（HTTP ${keysRes.status}）${detail ? `：${detail}` : ''}，请确认账号具备 Cognitive Services Contributor 权限。`,
     };
   }
   const saved = await upsertCapabilityKey(store, {
@@ -182,6 +190,7 @@ async function fetchAndSaveSpeechKey(store, { accessToken, resource, memberId, e
     fields: { key, region: resource.location },
     updatedBy: memberId,
     env,
+    fetchImpl,
     ...(now !== undefined ? { now } : {}),
   });
   if (!saved.ok) return saved;
@@ -189,6 +198,7 @@ async function fetchAndSaveSpeechKey(store, { accessToken, resource, memberId, e
     ok: true,
     status: 'imported',
     keyId: 'azure_speech',
+    verified: saved.key?.verified || null,
     resource: {
       name: resource.name,
       location: resource.location,
@@ -236,7 +246,8 @@ async function pollAzureSpeechDeviceCode(store, { flowId, memberId, env = proces
     }
     if (errCode === 'expired_token') return { ok: false, status: 410, code: 'FLOW_EXPIRED', error: '设备码已过期，请重新发起登录。' };
     if (errCode === 'authorization_declined') return { ok: false, status: 400, code: 'AUTH_DECLINED', error: '已取消 Azure 登录授权。' };
-    return { ok: false, status: 502, code: 'AZURE_TOKEN_FAILED', error: String(tokenRes.data?.error_description || errCode || 'Azure 登录失败').slice(0, 240) };
+    const detail = formatArmErrorDetail(tokenRes.data);
+    return { ok: false, status: 502, code: 'AZURE_TOKEN_FAILED', error: `Azure 登录失败（HTTP ${tokenRes.status}）${detail ? `：${detail}` : ''}`.slice(0, 280) };
   }
 
   const accessToken = String(tokenRes.data.access_token);

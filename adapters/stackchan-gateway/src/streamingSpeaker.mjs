@@ -1,6 +1,7 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage } from './protocol.mjs';
 import { extractSpokenSentences } from './spokenFilter.mjs';
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
+import { classifySpeechError, syncDiagnosticsLastError } from './speechErrors.mjs';
 
 const STREAMING_COALESCE_MIN_CHARS = 24;
 const STREAMING_COALESCE_MAX_CHARS = 90;
@@ -113,6 +114,8 @@ export function createStreamingSpeaker({
   downlinkPrebufferFrames = 3,
   hardwareCtrl = null,
   lastDiagnostics = null,
+  preservePrimaryError = false,
+  onTtsError = null,
   logger = console,
   maxSentences = 8,
   maxChars = 600,
@@ -128,6 +131,7 @@ export function createStreamingSpeaker({
   let spokenSentences = 0;
   let spokenChars = 0;
   let sentPackets = 0;
+  let ttsErrors = 0;
   let finishing = false;
   let firstDeltaAt = null;
   let ttsStartAt = null;
@@ -260,8 +264,21 @@ export function createStreamingSpeaker({
             ensureTtsStarted();
             device.conn.sendJson(buildTtsState('sentence_start', item.sentence));
             if (prepared.error) {
-              if (lastDiagnostics) lastDiagnostics.lastError = String(prepared.error?.message || prepared.error).slice(0, 200);
-              logger.warn?.(`[stackchan-gateway] Streaming TTS synthesis failed: ${prepared.error?.message || prepared.error}`);
+              ttsErrors += 1;
+              const ttsProvider = String(
+                prepared.error?.provider
+                || (typeof speechProvider?.getTtsProvider === 'function' ? speechProvider.getTtsProvider() : '')
+                || (typeof speechProvider?.getProvider === 'function' ? speechProvider.getProvider() : '')
+                || speechProvider?.provider
+                || '',
+              ).trim();
+              const classified = classifySpeechError(prepared.error, { stage: 'tts', provider: ttsProvider });
+              if (lastDiagnostics) {
+                lastDiagnostics.lastTtsError = classified;
+                if (!preservePrimaryError) lastDiagnostics.lastError = classified.summary;
+              }
+              try { onTtsError?.(classified, prepared.error); } catch { /* ignore */ }
+              logger.warn?.(`[stackchan-gateway] Streaming TTS synthesis failed (${classified.summary}): ${prepared.error?.message || prepared.error}`);
             } else if (prepared.audio?.length > 0) {
               if (firstAudioAt === null) firstAudioAt = Date.now();
               const pktCount = await sendDownlinkAudio(device, prepared.audio, {
@@ -419,7 +436,7 @@ export function createStreamingSpeaker({
         const res = await fallbackSpeak(finalContent);
         return { streamed: false, firstDeltaAt, ...(res || {}) };
       }
-      return { streamed: false, spokenSentences, sentPackets, firstDeltaAt, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null };
+      return { streamed: false, spokenSentences, sentPackets, ttsErrors, firstDeltaAt, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null };
     }
 
     const cleanFinal = String(finalContent || '');
@@ -438,6 +455,10 @@ export function createStreamingSpeaker({
     if (lastDiagnostics && sentPackets > 0) {
       lastDiagnostics.lastTtsPackets = sentPackets;
       lastDiagnostics.lastTtsAt = new Date().toISOString();
+      if (ttsErrors === 0) {
+        lastDiagnostics.lastTtsError = null;
+        syncDiagnosticsLastError(lastDiagnostics);
+      }
     }
     if (!effectiveSignal.aborted && device?.conn?.readyState === 'open') {
       const nextState = device.listening ? 'listening' : 'idle';
@@ -451,6 +472,7 @@ export function createStreamingSpeaker({
       streamed: true,
       spokenSentences,
       sentPackets,
+      ttsErrors,
       firstDeltaAt,
       ttsFirstMs,
       ttsTotalMs: ttsStartAt !== null ? Math.max(0, Date.now() - ttsStartAt) : null,
@@ -499,6 +521,7 @@ export async function runStreamingTurnReply({
   downlinkPrebufferFrames,
   hardwareCtrl,
   lastDiagnostics,
+  telemetry = null,
   logger,
   agentDispatchAt = Date.now(),
 }) {
@@ -515,6 +538,7 @@ export async function runStreamingTurnReply({
     downlinkPrebufferFrames,
     hardwareCtrl,
     lastDiagnostics,
+    onTtsError: () => { if (telemetry) telemetry.ttsErrors += 1; },
     logger,
   });
   const deltaSub = typeof hubClient.subscribeTurnDeltas === 'function'

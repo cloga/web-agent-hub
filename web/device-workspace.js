@@ -366,6 +366,211 @@
     return svg;
   }
 
+  function normalizeSpeechCapabilities(capData) {
+    if (!capData?.providers || typeof capData.providers !== 'object') return null;
+    const normalizeProviderCap = (raw) => {
+      const configured = Boolean(raw?.configured);
+      const rawCaps = raw?.capabilities && typeof raw.capabilities === 'object' ? raw.capabilities : null;
+      return {
+        configured,
+        region: typeof raw?.region === 'string' ? raw.region : '',
+        defaultVoice: typeof raw?.defaultVoice === 'string' ? raw.defaultVoice : '',
+        realtimeModel: typeof raw?.realtimeModel === 'string' ? raw.realtimeModel : '',
+        voices: Array.isArray(raw?.voices) ? raw.voices : [],
+        operations: Array.isArray(raw?.operations) ? raw.operations : [],
+        capabilities: rawCaps ? {
+          realtimeAsr: rawCaps.realtimeAsr !== undefined ? Boolean(rawCaps.realtimeAsr) : configured,
+          stt: rawCaps.stt !== undefined ? Boolean(rawCaps.stt) : configured,
+          tts: rawCaps.tts !== undefined ? Boolean(rawCaps.tts) : configured,
+        } : null,
+        verified: raw?.verified && typeof raw.verified === 'object' ? raw.verified : null,
+      };
+    };
+    return {
+      defaultProvider: typeof capData.defaultProvider === 'string' ? capData.defaultProvider : 'auto',
+      providers: {
+        azure: normalizeProviderCap(capData.providers.azure),
+        volcengine: normalizeProviderCap(capData.providers.volcengine),
+      },
+    };
+  }
+
+  function buildSpeechConfigRows(device, {
+    speechCapabilities = null,
+    isBusy = false,
+    activeAsr = 'auto',
+    activeTts = 'auto',
+    onSelectSpeech = null,
+  } = {}) {
+    const frag = document.createDocumentFragment();
+    const azureCap = speechCapabilities?.providers?.azure || null;
+    const volcCap = speechCapabilities?.providers?.volcengine || null;
+    const capLoaded = Boolean(speechCapabilities?.providers);
+    const azureAsrReady = capLoaded
+      ? Boolean(azureCap?.configured && (azureCap?.capabilities ? (azureCap.capabilities.realtimeAsr !== false || azureCap.capabilities.stt !== false) : true))
+      : true;
+    const volcAsrReady = capLoaded
+      ? Boolean(volcCap?.configured && volcCap?.capabilities?.realtimeAsr !== false)
+      : true;
+    const azureTtsReady = capLoaded
+      ? Boolean(azureCap?.configured && azureCap?.capabilities?.tts !== false)
+      : true;
+    const volcTtsReady = capLoaded
+      ? Boolean(volcCap?.configured && volcCap?.capabilities?.tts !== false)
+      : true;
+    const volcModel = String(volcCap?.realtimeModel || volcCap?.verified?.checks?.realtimeAsr?.model || '').trim();
+    const activeVoice = String(device?.speechVoice || '').trim();
+
+    const makeRow = (label, attr, ariaLabel, options, value, onChange) => {
+      const row = el('div', 'device-config-row');
+      const sel = document.createElement('select');
+      sel.className = 'device-select';
+      sel.setAttribute(attr, '');
+      sel.setAttribute('aria-label', ariaLabel);
+      sel.disabled = Boolean(isBusy);
+      for (const [val, lbl, disabled] of options) {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = lbl;
+        opt.disabled = Boolean(disabled);
+        sel.appendChild(opt);
+      }
+      if (value !== undefined && value !== null) sel.value = value;
+      sel.addEventListener('change', () => onChange(sel.value));
+      row.append(el('span', 'device-config-label', label), sel);
+      return row;
+    };
+
+    const asrOpts = [];
+    if (activeAsr === 'auto') asrOpts.push(['auto', '未指定（建议改选具体引擎）', false]);
+    asrOpts.push(
+      ['volcengine', `火山豆包实时 ASR${volcModel ? ` (${volcModel})` : ''}${volcAsrReady ? '' : '（未开通/未验真）'}`, false],
+      ['azure', `Azure 语音识别${azureAsrReady ? '' : '（未配置）'}`, false],
+    );
+    frag.appendChild(makeRow(
+      'ASR',
+      'data-device-asr-select',
+      'ASR 语音识别提供方',
+      asrOpts,
+      activeAsr,
+      (val) => onSelectSpeech?.({ asrProvider: val, ttsProvider: activeTts }, '已下发 ASR 识别引擎切换指令'),
+    ));
+
+    const azureVoices = Array.isArray(azureCap?.voices) ? azureCap.voices : [];
+    const volcVoices = Array.isArray(volcCap?.voices) ? volcCap.voices : [];
+    const inferVoiceProvider = (id) => {
+      if (!id) {
+        if (activeTts === 'azure' || activeTts === 'volcengine') return activeTts;
+        if (azureTtsReady) return 'azure';
+        if (volcTtsReady) return 'volcengine';
+        return 'auto';
+      }
+      if (azureVoices.some((v) => v.id === id) || /^[a-z]{2,3}-[A-Z]{2}-.*Neural$/i.test(id)) return 'azure';
+      if (volcVoices.some((v) => v.id === id) || /bigtts/i.test(id) || /^(?:BV\d+|zh_(?:female|male)_)/i.test(id)) return 'volcengine';
+      return activeTts;
+    };
+    const voiceChoices = [
+      ...azureVoices.map((v) => [
+        v.id,
+        `Azure · ${v.label || v.id}${capLoaded && !azureTtsReady ? '（未配置 TTS）' : ''}`,
+        Boolean(capLoaded && !azureTtsReady && activeVoice !== v.id),
+      ]),
+      ...volcVoices.map((v) => [
+        v.id,
+        `火山 · ${v.label || v.id}${capLoaded && !volcTtsReady ? '（未开通 TTS）' : ''}`,
+        Boolean(capLoaded && !volcTtsReady && activeVoice !== v.id),
+      ]),
+    ];
+    if (capLoaded && !volcTtsReady && volcVoices.length === 0 && volcCap?.configured) {
+      voiceChoices.push(['__volc_tts_unavail', '火山豆包语音（未开通 TTS）', true]);
+    }
+    if (activeVoice && !voiceChoices.some(([id]) => id === activeVoice)) voiceChoices.unshift([activeVoice, activeVoice, false]);
+    const voiceOpts = [];
+    if (!activeVoice) {
+      const defaultVoiceLabel = activeTts === 'azure'
+        ? `Azure 默认音色${capLoaded && !azureTtsReady ? '（未配置 TTS）' : ''}`
+        : (activeTts === 'volcengine'
+          ? `火山默认音色${capLoaded && !volcTtsReady ? '（未开通 TTS）' : ''}`
+          : '未指定音色（请选择具体音色）');
+      voiceOpts.push(['', defaultVoiceLabel, false]);
+    }
+    voiceOpts.push(...voiceChoices);
+    frag.appendChild(makeRow(
+      '音色',
+      'data-device-voice-select',
+      'TTS 音色',
+      voiceOpts,
+      activeVoice,
+      (val) => onSelectSpeech?.({ asrProvider: activeAsr, ttsProvider: inferVoiceProvider(val), voice: val }, '已下发音色切换指令'),
+    ));
+
+    if (capLoaded && ((activeTts === 'volcengine' && !volcTtsReady) || (activeTts === 'azure' && !azureTtsReady))) {
+      const unavailLabel = activeTts === 'volcengine' ? '火山豆包语音未开通 TTS' : 'Azure 语音未配置 TTS';
+      frag.appendChild(el('div', 'dc-speech-warn', `${unavailLabel}，请改选已开通音色或前往「设置 → 云能力密钥」检查权限`));
+    }
+    return frag;
+  }
+
+  function extractDiagnosticErrors(device, formatEngineLabel) {
+    const candidates = [device?.diagnostics?.lastDiagnostics, device?.lastDiagnostics, device?.diagnostics];
+    const src = candidates.find((c) => c && typeof c === 'object' && (c.lastSttError || c.lastTtsError || c.lastTurnError || (typeof c.lastError === 'string' && c.lastError.trim()))) || null;
+    if (!src) return [];
+    const fmtProvider = typeof formatEngineLabel === 'function' ? formatEngineLabel : (v) => String(v || '');
+    const items = [];
+    const stageDefs = [
+      ['lastSttError', 'STT 识别'],
+      ['lastTtsError', 'TTS 播报'],
+      ['lastTurnError', 'Agent 对话'],
+    ];
+    for (const [field, defaultStageLabel] of stageDefs) {
+      const err = src[field];
+      if (!err || typeof err !== 'object') continue;
+      const msg = String(err.userMessage || err.message || '').trim();
+      const hint = String(err.hint || '').trim();
+      const provider = String(err.provider || '').trim();
+      const codeParts = [];
+      if (provider) codeParts.push(fmtProvider(provider));
+      if (err.code) codeParts.push(String(err.code));
+      if (err.upstreamStatus) codeParts.push(`上游 HTTP ${err.upstreamStatus}`);
+      else if (err.status) codeParts.push(`HTTP ${err.status}`);
+      if (!msg && codeParts.length === 0 && !hint) continue;
+      items.push({
+        key: field,
+        stageLabel: defaultStageLabel,
+        metaText: codeParts.join(' · '),
+        message: msg || '发生异常',
+        hint,
+      });
+    }
+    if (items.length === 0) {
+      const fallbackErr = typeof src.lastError === 'string' ? src.lastError.trim() : '';
+      if (fallbackErr) {
+        items.push({ key: 'lastError', stageLabel: '最近异常', metaText: '', message: fallbackErr, hint: '' });
+      }
+    }
+    return items;
+  }
+
+  function buildDiagnosticsBanner(device, { formatEngineLabel = null } = {}) {
+    const items = extractDiagnosticErrors(device, formatEngineLabel);
+    if (items.length === 0) return null;
+    const box = el('div', 'dc-diag-alert');
+    box.setAttribute('role', 'alert');
+    box.dataset.deviceDiagnostics = String(device?.deviceId || '');
+    for (const item of items) {
+      const row = el('div', 'dc-diag-item');
+      row.dataset.diagStage = item.key;
+      const head = el('div', 'dc-diag-head');
+      head.appendChild(el('span', 'dc-diag-stage', item.stageLabel));
+      if (item.metaText) head.appendChild(el('span', 'dc-diag-meta', item.metaText));
+      row.appendChild(head);
+      row.appendChild(el('div', 'dc-diag-msg', item.message));
+      if (item.hint) row.appendChild(el('div', 'dc-diag-hint', item.hint));
+      box.appendChild(row);
+    }
+    return box;
+  }
+
   window.DeviceWorkspaceUi = {
     createDeviceIcon,
     createCameraIcon,
@@ -375,6 +580,9 @@
     buildVoiceCommandCheatSheet,
     buildRelayModeRow,
     buildVolumeRow,
+    normalizeSpeechCapabilities,
+    buildSpeechConfigRows,
+    buildDiagnosticsBanner,
     getHardwareCount,
     getDevicePresence,
     getPresenceLabels,

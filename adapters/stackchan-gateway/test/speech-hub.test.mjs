@@ -553,18 +553,106 @@ describe('speech.mjs', () => {
     await assert.rejects(() => failing.transcribe(Buffer.from('abc')), /Hub Speech STT failed \(503\)/);
     await assert.rejects(() => failing.synthesize('hello'), /Hub Speech TTS failed \(503\)/);
     await assert.rejects(() => failing.issueToken(), /Hub Speech token failed \(503\)/);
+
+    // Structured Hub JSON error metadata is preserved across STT, TTS, and token issuance
+    const structuredFail = createHubSpeechProvider({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'host-demo-val',
+      fetchImpl: async () => makeJsonResponse(502, {
+        ok: false,
+        code: 'SPEECH_UPSTREAM_ERROR',
+        provider: 'azure',
+        upstreamStatus: 401,
+        error: 'Azure Speech rejected subscription key',
+        hint: 'Reconfigure Azure Speech in Capability Vault',
+      }),
+    });
+    for (const call of [
+      () => structuredFail.transcribe(Buffer.from('abc')),
+      () => structuredFail.synthesize('hello'),
+      () => structuredFail.issueToken({ provider: 'azure' }),
+    ]) {
+      await assert.rejects(call, (err) => {
+        assert.equal(err.status, 502);
+        assert.equal(err.upstreamStatus, 401);
+        assert.equal(err.code, 'SPEECH_UPSTREAM_ERROR');
+        assert.equal(err.provider, 'azure');
+        assert.equal(err.hint, 'Reconfigure Azure Speech in Capability Vault');
+        assert.match(err.message, /Azure Speech rejected subscription key/);
+        return true;
+      });
+    }
   });
 
-  it('defaults STACKCHAN_SPEECH_PROVIDER to hub when HUB_URL is set without AZURE_SPEECH_KEY', () => {
+  it('fetches, caches for 30s, refreshes, and gracefully handles failures in getCapabilities()', async () => {
+    let clock = 100_000;
+    let calls = 0;
+    let shouldFail = false;
+    const warnings = [];
+    const hubSpeech = createHubSpeechProvider({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'host-demo-val',
+      nowImpl: () => clock,
+      logger: { warn: (m) => warnings.push(m) },
+      fetchImpl: async (url, init) => {
+        calls += 1;
+        assert.equal(url, 'https://hub.example.test/api/speech/capabilities');
+        assert.equal(init.method, 'GET');
+        assert.equal(init.headers['X-Hub-Host-Token'], 'host-demo-val');
+        if (shouldFail) return makeJsonResponse(503, { ok: false, code: 'VAULT_READ_FAILED', error: 'vault down' });
+        return makeJsonResponse(200, {
+          ok: true,
+          defaultProvider: 'volcengine',
+          providers: {
+            volcengine: { configured: true, capabilities: { realtimeAsr: true, tts: true } },
+            azure: { configured: false, capabilities: { realtimeAsr: false, tts: false } },
+          },
+        });
+      },
+    });
+
+    assert.equal(hubSpeech.getCachedCapabilities(), null);
+    const first = await hubSpeech.getCapabilities();
+    assert.equal(calls, 1);
+    assert.equal(first.defaultProvider, 'volcengine');
+    assert.equal(hubSpeech.getCachedCapabilities().defaultProvider, 'volcengine');
+
+    // Within 30s TTL -> uses cache without extra HTTP call
+    clock += 15_000;
+    const second = await hubSpeech.getCapabilities();
+    assert.equal(calls, 1);
+    assert.equal(second.defaultProvider, 'volcengine');
+
+    // force: true bypasses cache
+    await hubSpeech.getCapabilities({ force: true });
+    assert.equal(calls, 2);
+
+    // After 30s TTL expires, failure logs warning and returns null without throwing
+    clock += 35_000;
+    assert.equal(hubSpeech.getCachedCapabilities(), null);
+    shouldFail = true;
+    const failed = await hubSpeech.getCapabilities();
+    assert.equal(failed, null);
+    assert.equal(calls, 3);
+    assert.ok(warnings.some((w) => /VAULT_READ_FAILED/.test(w)));
+  });
+
+  it('always defaults STACKCHAN_SPEECH_PROVIDER to hub when HUB_URL is set unless explicitly overridden', () => {
     const edgeCfg = loadConfigFromEnv({ HUB_URL: 'https://hub.example.test' });
     assert.equal(edgeCfg.speechProvider, 'hub');
     assert.equal(edgeCfg.hubSpeechProvider, 'auto');
 
-    const azureCfg = loadConfigFromEnv({
+    // Even when a stale local AZURE_SPEECH_KEY exists, HUB_URL must default to Hub Capability Vault
+    const hubWithStaleAzureKey = loadConfigFromEnv({
       HUB_URL: 'https://hub.example.test',
       AZURE_SPEECH_KEY: 'local-demo-val',
     });
-    assert.equal(azureCfg.speechProvider, 'azure');
+    assert.equal(hubWithStaleAzureKey.speechProvider, 'hub');
+
+    const localOnlyAzureCfg = loadConfigFromEnv({
+      AZURE_SPEECH_KEY: 'local-demo-val',
+    });
+    assert.equal(localOnlyAzureCfg.speechProvider, 'azure');
 
     const explicitCfg = loadConfigFromEnv({
       HUB_URL: 'https://hub.example.test',
