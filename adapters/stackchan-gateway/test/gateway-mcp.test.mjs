@@ -1225,3 +1225,122 @@ test('Werewolf barge-in abort + voice dialog does NOT permanently pause Werewolf
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('排队播报不能丢'));
 });
 
+test('Abort diagnostics & capturePhoto guard: spurious listen:start ignored during capturePhoto, explicit abort and normal listen:start still abort', async (t) => {
+  const stopTurnCalls = [];
+  let turnIndex = 0;
+  let turnStarted = Promise.withResolvers();
+  let releaseTurn = Promise.withResolvers();
+  let lastTurnAborted = false;
+
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-photo-guard',
+    controlToken: 'ctrl-photo-guard',
+    defaultSessionId: 's_photo_guard',
+    speechProvider: createSpeechProvider({ provider: 'mock' }),
+    hubClient: {
+      async uploadAttachment(_sid, { filename = 'frame.jpg', mime = 'image/jpeg' } = {}) {
+        return { id: 'att_photo_guard', filename, mime };
+      },
+      async sendTurn() {
+        turnIndex += 1;
+        return { turnId: `t_photo_${turnIndex}` };
+      },
+      async waitForTurnReply(_sid, _tid, { signal } = {}) {
+        lastTurnAborted = false;
+        turnStarted.resolve();
+        signal?.addEventListener('abort', () => {
+          lastTurnAborted = true;
+          releaseTurn.resolve();
+        });
+        await releaseTurn.promise;
+        if (signal?.aborted) throw new Error('aborted');
+        return { status: 'completed', content: '拍好了。' };
+      },
+      async stopTurn(sessionId) {
+        stopTurnCalls.push(sessionId);
+        return { ok: true };
+      },
+    },
+    downlinkPacing: false,
+  });
+  const addr = await gateway.start();
+  t.after(() => gateway.stop());
+
+  const dev = await connectMockStackChan({
+    port: addr.port,
+    path: '/ws',
+    token: 'dev-photo-guard',
+    deviceId: 'sc-photo-guard',
+  });
+  t.after(() => dev.close());
+
+  dev.sendJson({ type: 'hello', version: 1, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000 } });
+  await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.method === 'initialize');
+
+  const pushVisionFrame = async () => {
+    const res = await fetch(`http://127.0.0.1:${addr.port}/vision/explain`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer dev-photo-guard', 'Content-Type': 'image/jpeg' },
+      body: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+    });
+    assert.equal(res.status, 200);
+  };
+
+  // 1. Start an active turn, then start capturePhoto (waits on MCP camera frame)
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+  dev.sendJson({ type: 'listen', state: 'stop', text: '帮我拍张照' });
+  await turnStarted.promise;
+
+  dev.textMessages.length = 0;
+  const photoPromise1 = gateway.capturePhoto({ deviceId: 'sc-photo-guard', question: '看看桌面', timeoutMs: 2000 });
+  await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.camera.take_photo');
+
+  // Spurious listen:start during active capturePhoto must NOT call stopTurn or abort the active turn
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(stopTurnCalls.length, 0, 'spurious listen:start during capturePhoto must not call hubClient.stopTurn');
+  assert.equal(lastTurnAborted, false, 'spurious listen:start during capturePhoto must not abort active turn');
+  assert.equal(gateway.getDiagnostics().lastDiagnostics.lastAbortReason, '');
+  assert.equal(gateway.getDiagnostics().lastDiagnostics.lastAbortAt, null);
+  assert.equal(gateway.getStatus().connectedDevices[0].listening, false);
+
+  // Finish capturePhoto by delivering a JPEG frame
+  await pushVisionFrame();
+  const photoRes1 = await photoPromise1;
+  assert.equal(photoRes1.ok, true);
+  assert.equal(photoRes1.frameCount, 1);
+
+  // 2. Normal listen:start AFTER capturePhoto completes MUST still abort active turn and record lastAbortReason='listen_start'
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(stopTurnCalls.length, 1);
+  assert.equal(lastTurnAborted, true);
+  const diagAfterListenStart = gateway.getDiagnostics().lastDiagnostics;
+  assert.equal(diagAfterListenStart.lastAbortReason, 'listen_start');
+  assert.ok(diagAfterListenStart.lastAbortAt && !Number.isNaN(Date.parse(diagAfterListenStart.lastAbortAt)));
+
+  // 3. Explicit abort during active capturePhoto MUST still call stopTurn and record lastAbortReason='device_abort'
+  turnStarted = Promise.withResolvers();
+  releaseTurn = Promise.withResolvers();
+  dev.sendJson({ type: 'listen', state: 'stop', text: '再拍一张' });
+  await turnStarted.promise;
+
+  dev.textMessages.length = 0;
+  const photoPromise2 = gateway.capturePhoto({ deviceId: 'sc-photo-guard', question: '再拍', timeoutMs: 2000 });
+  await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.camera.take_photo');
+
+  dev.sendJson({ type: 'abort', reason: 'wake_word_detected' });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(stopTurnCalls.length, 2, 'explicit abort during capturePhoto must still call hubClient.stopTurn');
+  assert.equal(lastTurnAborted, true, 'explicit abort during capturePhoto must still abort active turn');
+  const diagAfterDeviceAbort = gateway.getDiagnostics().lastDiagnostics;
+  assert.equal(diagAfterDeviceAbort.lastAbortReason, 'device_abort');
+  assert.ok(diagAfterDeviceAbort.lastAbortAt && !Number.isNaN(Date.parse(diagAfterDeviceAbort.lastAbortAt)));
+
+  await pushVisionFrame();
+  await photoPromise2;
+});
+
+
