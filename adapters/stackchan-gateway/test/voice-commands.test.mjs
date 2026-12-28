@@ -54,9 +54,10 @@ test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids fa
   assert.equal(parseLayer1VoiceCommand('音量加减键在哪', deps).matched, false);
 
   const catalog = getVoiceCommandCatalog();
-  assert.equal(catalog.layer1.length, 10);
+  assert.equal(catalog.layer1.length, 11);
   assert.ok(catalog.layer1.some((c) => c.id === 'media'));
   assert.ok(catalog.layer1.some((c) => c.id === 'voiceprint'));
+  assert.ok(catalog.layer1.some((c) => c.id === 'voice_help'));
   assert.ok(catalog.layer2.length >= 1);
 });
 
@@ -571,4 +572,26 @@ test('parseLayer1VoiceCommand and executeLayer1VoiceCommand handle voiceprint co
   const multi = buildVoiceTurnPrompt('你好', { speakerCount: 2, formattedText: '[说话人1] 你好\n[说话人2] 嗯', speakerName: '主人' });
   assert.match(multi, /\(主说话人：主人\)/);
   assert.match(multi, /\[说话人1\] 你好/);
+  assert.match(VOICE_TURN_PROMPT_PREFIX, /记住我的声音/);
+});
+
+test('parseLayer1VoiceCommand and executeLayer1VoiceCommand handle voice_help commands cleanly', async () => {
+  assert.deepEqual(parseLayer1VoiceCommand('你会哪些口令？'), {
+    matched: true, command: 'voice_help', type: 'voice_help', topic: 'all',
+  });
+  assert.deepEqual(parseLayer1VoiceCommand('语音帮助'), {
+    matched: true, command: 'voice_help', type: 'voice_help', topic: 'all',
+  });
+  assert.deepEqual(parseLayer1VoiceCommand('怎么录声纹？'), {
+    matched: true, command: 'voice_help', type: 'voice_help', topic: 'voiceprint',
+  });
+  assert.equal(parseLayer1VoiceCommand('帮我写一个语音帮助页面的前端代码').matched, false);
+
+  const spoken = [];
+  const speakStub = async (_d, text) => { spoken.push(text); };
+  assert.equal(await executeLayer1VoiceCommand({ type: 'voice_help', topic: 'voiceprint' }, { device: {}, speakToDevice: speakStub }), true);
+  assert.equal(await executeLayer1VoiceCommand({ type: 'voice_help', topic: 'all' }, { device: {}, speakToDevice: speakStub }), true);
+  assert.match(spoken[0], /记住我的声音/);
+  assert.match(spoken[0], /开启声纹过滤/);
+  assert.match(spoken[1], /玩狼人杀/);
 });
