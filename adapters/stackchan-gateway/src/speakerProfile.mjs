@@ -164,11 +164,12 @@ const sanitizeProfile = ({ id, name, samples, updatedAt }) => ({ id, name, sampl
 
 export function createSpeakerProfileStore({
   storePath = '', gatePolicy = undefined, minScore = DEFAULT_VOICEPRINT_MIN_SCORE,
-  minRms = DEFAULT_VOICEPRINT_MIN_RMS, externalExtractor = null, logger = console,
+  minRms = DEFAULT_VOICEPRINT_MIN_RMS, externalExtractor = null, backend = '', logger = console,
 } = {}) {
   const safeStorePath = typeof storePath === 'string' ? storePath.trim() : '';
   const safeMinScore = Number.isFinite(Number(minScore)) ? Number(minScore) : DEFAULT_VOICEPRINT_MIN_SCORE;
   const safeMinRms = Number.isFinite(Number(minRms)) ? Number(minRms) : DEFAULT_VOICEPRINT_MIN_RMS;
+  const activeBackend = String(backend || (typeof externalExtractor === 'function' ? 'external' : 'spectral'));
   const hasExplicitGate = gatePolicy !== undefined && gatePolicy !== null && gatePolicy !== '';
   let activeGatePolicy = VALID_GATE_POLICIES.has(gatePolicy) ? gatePolicy : 'tag';
   let profiles = [];
@@ -210,6 +211,7 @@ export function createSpeakerProfileStore({
   );
 
   return {
+    getInfo: () => ({ backend: activeBackend, minScore: safeMinScore, minRms: safeMinRms, gatePolicy: activeGatePolicy, profileCount: profiles.length }),
     listProfiles: () => profiles.map(sanitizeProfile),
     getGatePolicy: () => activeGatePolicy,
     setGatePolicy(policy) {
