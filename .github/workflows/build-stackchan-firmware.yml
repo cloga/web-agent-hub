@@ -39,6 +39,16 @@ on:
         required: false
         default: true
         type: boolean
+      enable_native_emotions:
+        description: "Enable native thinking (upward scanning eyes + 思考中… bubble) and curious (wide attentive eyes) emotions + MCP capability advertisement"
+        required: false
+        default: true
+        type: boolean
+      enable_camera_stream:
+        description: "Enable silent on-demand camera MJPEG streaming via MCP tool self.camera.set_stream"
+        required: false
+        default: true
+        type: boolean
       artifact_name:
         description: "Output artifact name"
         required: false
@@ -650,6 +660,540 @@ jobs:
               mcp = mcp[:idx].rstrip() + "\n" + tool_reg
               mcp_path.write_text(mcp, encoding="utf-8")
               print("Patched hal_mcp.cpp with self.screen.set_werewolf_hud MCP tool.")
+          PY
+          fi
+
+      - name: Apply optional native thinking/curious emotions patch
+        env:
+          ENABLE_NATIVE_EMOTIONS: ${{ github.event.inputs.enable_native_emotions }}
+        run: |
+          set -euo pipefail
+          if [ "${ENABLE_NATIVE_EMOTIONS:-true}" = "true" ]; then
+            python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          MARKER = "STACKCHAN_NATIVE_EMOTIONS_PATCHED"
+          fw = Path("/tmp/stackchan/firmware")
+
+          def replace_once(text, pat, repl, label, is_regex=False):
+              if is_regex:
+                  out, n = re.subn(pat, repl, text, count=1, flags=re.MULTILINE)
+                  if n != 1:
+                      raise SystemExit(f"Could not locate {label}")
+                  return out
+              if pat not in text:
+                  raise SystemExit(f"Could not locate {label}")
+              return text.replace(pat, repl, 1)
+
+          # 1. stackchan_display.h
+          hp = fw / "main/hal/board/stackchan_display.h"
+          ht = hp.read_text(encoding="utf-8")
+          if MARKER not in ht:
+              ht = replace_once(
+                  ht,
+                  r"^(([ \t]*)int\s+blink_modifier_id_\s*=\s*-1;)",
+                  lambda m: (
+                      f"{m.group(1)}\n"
+                      f"{m.group(2)}/* {MARKER} */\n"
+                      f"{m.group(2)}int thinking_modifier_id_           = -1;\n"
+                      f"{m.group(2)}bool thinking_bubble_active_        = false;\n"
+                      f"{m.group(2)}void StopThinkingVisuals();"
+                  ),
+                  "blink_modifier_id_",
+                  is_regex=True,
+              )
+              hp.write_text(ht, encoding="utf-8")
+              print("Patched stackchan_display.h with native emotions members.")
+
+          # 2. stackchan_display.cc
+          cp = fw / "main/hal/board/stackchan_display.cc"
+          ct = cp.read_text(encoding="utf-8")
+          if MARKER not in ct:
+              ct = replace_once(
+                  ct,
+                  r"([ \t]*)auto&\s+stackchan\s*=\s*GetStackChan\(\);\r?\n[ \t]*if\s*\(stackchan\.hasAvatar\(\)\)\s*\{\r?\n[ \t]*stackchan\.resetAvatar\(\);\r?\n[ \t]*\}",
+                  lambda m: (
+                      f"{m.group(1)}auto& stackchan = GetStackChan();\n"
+                      f"{m.group(1)}if (thinking_modifier_id_ >= 0) {{\n"
+                      f"{m.group(1)}    stackchan.removeModifier(thinking_modifier_id_);\n"
+                      f"{m.group(1)}    thinking_modifier_id_ = -1;\n"
+                      f"{m.group(1)}}}\n"
+                      f"{m.group(1)}thinking_bubble_active_ = false;\n"
+                      f"{m.group(1)}if (stackchan.hasAvatar()) {{\n"
+                      f"{m.group(1)}    stackchan.resetAvatar();\n"
+                      f"{m.group(1)}}}"
+                  ),
+                  "destructor resetAvatar",
+                  is_regex=True,
+              )
+              helpers = f'''/* {MARKER} */
+          namespace {{
+
+          class ThinkingExpressionModifier : public Modifier {{
+          public:
+              ThinkingExpressionModifier(uint32_t step_interval_ms = 550)
+                  : _step_interval_ms(step_interval_ms)
+              {{
+                  _next_tick = GetHAL().millis() + _step_interval_ms;
+              }}
+
+              void _update(Modifiable& stackchan) override
+              {{
+                  if (!stackchan.hasAvatar() || stackchan.avatar().isModifyLocked()) {{
+                      return;
+                  }}
+                  uint32_t now = GetHAL().millis();
+                  if (now < _next_tick) {{
+                      return;
+                  }}
+                  _next_tick = now + _step_interval_ms;
+                  auto& avatar = stackchan.avatar();
+                  static constexpr int kEyeX[4]   = {{-55, 0, 55, 0}};
+                  static constexpr int kEyeY[4]   = {{-68, -80, -68, -75}};
+                  static constexpr int kMouthR[4] = {{3570, 0, 30, 0}};
+                  _step = (_step + 1) % 4;
+                  avatar.leftEye().setPosition({{kEyeX[_step], kEyeY[_step]}});
+                  avatar.rightEye().setPosition({{kEyeX[_step], kEyeY[_step]}});
+                  avatar.mouth().setRotation(kMouthR[_step]);
+              }}
+
+          private:
+              uint32_t _step_interval_ms;
+              uint32_t _next_tick = 0;
+              int _step           = 0;
+          }};
+
+          }}  // namespace
+
+          void StackChanAvatarDisplay::StopThinkingVisuals()
+          {{
+              auto& stackchan = GetStackChan();
+              if (thinking_modifier_id_ >= 0) {{
+                  stackchan.removeModifier(thinking_modifier_id_);
+                  thinking_modifier_id_ = -1;
+              }}
+              if (stackchan.hasAvatar()) {{
+                  auto& avatar = stackchan.avatar();
+                  avatar.leftEye().setPosition({{0, 0}});
+                  avatar.rightEye().setPosition({{0, 0}});
+                  avatar.leftEye().setSize(0);
+                  avatar.rightEye().setSize(0);
+                  avatar.mouth().setRotation(0);
+                  if (thinking_bubble_active_) {{
+                      thinking_bubble_active_ = false;
+                      avatar.clearSpeech();
+                  }}
+              }} else {{
+                  thinking_bubble_active_ = false;
+              }}
+          }}
+
+          void StackChanAvatarDisplay::SetEmotion(const char* emotion)'''
+              ct = replace_once(ct, "void StackChanAvatarDisplay::SetEmotion(const char* emotion)", helpers, "SetEmotion def")
+              open_repl = '''    if (strcmp(emotion, "thinking") == 0) {
+                  bool started_thinking = false;
+                  if (thinking_modifier_id_ < 0) {
+                      StopThinkingVisuals();
+                      avatar.setEmotion(Emotion::Doubt);
+                      avatar.leftEye().setPosition({-55, -68});
+                      avatar.rightEye().setPosition({-55, -68});
+                      avatar.mouth().setRotation(3570);
+                      thinking_modifier_id_ = stackchan.addModifier(std::make_unique<ThinkingExpressionModifier>());
+                      started_thinking      = true;
+                  }
+                  if (!thinking_bubble_active_) {
+                      avatar.setSpeech("思考中…");
+                      thinking_bubble_active_ = true;
+                  }
+                  if (!started_thinking) {
+                      return;
+                  }
+              } else if (strcmp(emotion, "curious") == 0) {
+                  StopThinkingVisuals();
+                  avatar.setEmotion(Emotion::Neutral);
+                  avatar.leftEye().setSize(45);
+                  avatar.rightEye().setSize(45);
+                  avatar.leftEye().setWeight(100);
+                  avatar.rightEye().setWeight(100);
+                  avatar.leftEye().setPosition({0, -18});
+                  avatar.rightEye().setPosition({0, -18});
+              } else {
+                  StopThinkingVisuals();
+                  if (strcmp(emotion, "neutral") == 0) {'''
+              ct = replace_once(ct, r'^[ \t]*if\s*\(\s*strcmp\s*\(\s*emotion\s*,\s*"neutral"\s*\)\s*==\s*0\s*\)\s*\{', lambda _: open_repl, "SetEmotion neutral", is_regex=True)
+              ct = replace_once(
+                  ct,
+                  r'(\}\s*else\s+if\s*\(\s*strcmp\s*\(\s*emotion\s*,\s*"doubtful"\s*\)\s*==\s*0\s*\)\s*\{\s*avatar\.setEmotion\s*\(\s*Emotion::Doubt\s*\);\s*\}\s*else\s*\{\s*(?:ESP_LOGW\([^\n]*\);\s*)?avatar\.setEmotion\s*\(\s*Emotion::Neutral\s*\);\s*\})',
+                  lambda m: m.group(1) + "\n    }",
+                  "SetEmotion tail",
+                  is_regex=True,
+              )
+              ct = replace_once(
+                  ct,
+                  r'^(([ \t]*)if\s*\(\s*strcmp\s*\(\s*role\s*,\s*"system"\s*\)\s*==\s*0\s*\)\s*\{)',
+                  lambda m: (
+                      f"{m.group(2)}if (role != nullptr && content != nullptr && content[0] != '\\0' &&\n"
+                      f"{m.group(2)}    (strcmp(role, \"system\") == 0 || strcmp(role, \"assistant\") == 0)) {{\n"
+                      f"{m.group(2)}    thinking_bubble_active_ = false;\n"
+                      f"{m.group(2)}}}\n\n"
+                      f"{m.group(1)}"
+                  ),
+                  "SetChatMessage",
+                  is_regex=True,
+              )
+              ct = replace_once(
+                  ct,
+                  r'(\bvoid\s+StackChanAvatarDisplay::ClearChatMessages\s*\(\s*\)\s*\{[\s\S]*?)(([ \t]*)stackchan\.avatar\(\)\.clearSpeech\(\);)',
+                  lambda m: f"{m.group(1)}{m.group(2)}\n{m.group(3)}thinking_bubble_active_ = false;",
+                  "ClearChatMessages",
+                  is_regex=True,
+              )
+              for lbl, pat, guarded in [
+                  ("LISTENING", r"^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*50,\s*0\);)", True),
+                  ("STANDBY", r"^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*0,\s*0\);)", False),
+                  ("SPEAKING", r"^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*0,\s*50\);)", True),
+              ]:
+                  ct = replace_once(
+                      ct,
+                      pat,
+                      (lambda g: lambda m: f"{m.group(2)}if (thinking_modifier_id_ >= 0 || thinking_bubble_active_) {{\n{m.group(2)}    StopThinkingVisuals();\n{m.group(2)}}}\n{m.group(1)}" if g else f"{m.group(2)}StopThinkingVisuals();\n{m.group(1)}")(guarded),
+                      lbl,
+                      is_regex=True,
+                  )
+              cp.write_text(ct, encoding="utf-8")
+              print("Patched stackchan_display.cc with native thinking/curious animations.")
+
+          # 3. xiaozhi-esp32/main/mcp_server.cc
+          mp = fw / "xiaozhi-esp32/main/mcp_server.cc"
+          mt = mp.read_text(encoding="utf-8")
+          raw_cap = '"{\\"protocolVersion\\":\\"2024-11-05\\",\\"capabilities\\":{\\"tools\\":{}},\\"serverInfo\\":{"'
+          pat_cap = '"{\\"protocolVersion\\":\\"2024-11-05\\",\\"capabilities\\":{\\"tools\\":{},\\"emotions\\":[\\"thinking\\",\\"curious\\"]},\\"serverInfo\\":{"'
+          if MARKER not in mt:
+              if raw_cap not in mt:
+                  raise SystemExit("Could not locate MCP capabilities string in mcp_server.cc")
+              mt = mt.replace(raw_cap, f"/* {MARKER} */\n            {pat_cap}", 1)
+              mp.write_text(mt, encoding="utf-8")
+              print("Patched xiaozhi-esp32/main/mcp_server.cc with capabilities.emotions.")
+          PY
+          fi
+
+      - name: Apply optional silent camera MJPEG stream patch (self.camera.set_stream)
+        env:
+          ENABLE_CAMERA_STREAM: ${{ github.event.inputs.enable_camera_stream }}
+        run: |
+          set -euo pipefail
+          if [ "${ENABLE_CAMERA_STREAM:-true}" = "true" ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+
+          MARKER = "STACKCHAN_CAMERA_STREAM_PATCHED"
+          fw = Path("/tmp/stackchan/firmware")
+
+          def replace_once(text, old, new, label):
+              if old not in text:
+                  raise SystemExit(f"Could not locate {label}")
+              return text.replace(old, new, 1)
+
+          # 1. stackchan_camera.h
+          cam_h_path = fw / "main/hal/board/stackchan_camera.h"
+          cam_h = cam_h_path.read_text(encoding="utf-8")
+          if MARKER not in cam_h:
+              cam_h = replace_once(
+                  cam_h,
+                  '#include "esp_video.h"',
+                  '#include "esp_video.h"\n#include <atomic>\n#include <mutex>\n#include <string>\n#include <freertos/FreeRTOS.h>\n#include <freertos/semphr.h>\n#include <freertos/task.h>',
+                  '#include "esp_video.h" in stackchan_camera.h',
+              )
+              cam_h = replace_once(
+                  cam_h,
+                  "    int GetFrameFormat() const\n    {\n        return frame_.format;\n    }\n};",
+                  r'''    int GetFrameFormat() const
+              {
+                  return frame_.format;
+              }
+
+              /* STACKCHAN_CAMERA_STREAM_PATCHED */
+              ~StackChanCamera() override;
+              void SetExplainUrl(const std::string& url, const std::string& token) override;
+              bool SetStream(bool enabled, int interval_ms = 400, int quality = 35, int max_duration_sec = 600);
+              bool IsStreaming() const
+              {
+                  return stream_enabled_.load();
+              }
+
+          private:
+              void StreamLoop();
+
+              std::mutex stream_mutex_;
+              std::string stream_url_;
+              std::string stream_token_;
+              std::atomic<bool> stream_enabled_{false};
+              std::atomic<int> stream_interval_ms_{400};
+              std::atomic<int> stream_quality_{35};
+              std::atomic<int64_t> stream_deadline_us_{0};
+              TaskHandle_t stream_task_          = nullptr;
+              SemaphoreHandle_t stream_done_sem_ = nullptr;
+          };''',
+                  "GetFrameFormat() closing in stackchan_camera.h",
+              )
+              cam_h_path.write_text(cam_h, encoding="utf-8")
+              print("Patched stackchan_camera.h with silent camera stream support.")
+
+          # 2. stackchan_camera.cc
+          cam_cc_path = fw / "main/hal/board/stackchan_camera.cc"
+          cam_cc = cam_cc_path.read_text(encoding="utf-8")
+          if MARKER not in cam_cc:
+              cam_cc = replace_once(
+                  cam_cc,
+                  '#include "hal_bridge.h"',
+                  '#include "hal_bridge.h"\n#include "board.h"\n#include "system_info.h"\n#include <esp_log.h>\n#include <esp_timer.h>\n#include <jpg/image_to_jpeg.h>\n#include <algorithm>\n#include <cstdlib>',
+                  '#include "hal_bridge.h" in stackchan_camera.cc',
+              )
+              stream_impl = r'''
+          /* STACKCHAN_CAMERA_STREAM_PATCHED */
+          static const char* kCamStreamTag = "StackChanCamStream";
+
+          StackChanCamera::~StackChanCamera()
+          {
+              SemaphoreHandle_t wait_sem = nullptr;
+              {
+                  std::lock_guard<std::mutex> lock(stream_mutex_);
+                  stream_enabled_.store(false);
+                  if (stream_task_ != nullptr) {
+                      wait_sem = stream_done_sem_;
+                  }
+              }
+              if (wait_sem != nullptr) {
+                  xSemaphoreTake(wait_sem, portMAX_DELAY);
+              }
+              {
+                  std::lock_guard<std::mutex> lock(stream_mutex_);
+                  if (stream_done_sem_ != nullptr) {
+                      vSemaphoreDelete(stream_done_sem_);
+                      stream_done_sem_ = nullptr;
+                  }
+              }
+          }
+
+          void StackChanCamera::SetExplainUrl(const std::string& url, const std::string& token)
+          {
+              EspVideo::SetExplainUrl(url, token);
+              std::lock_guard<std::mutex> lock(stream_mutex_);
+              stream_url_   = url;
+              stream_token_ = token;
+          }
+
+          bool StackChanCamera::SetStream(bool enabled, int interval_ms, int quality, int max_duration_sec)
+          {
+              const int safe_interval = std::clamp(interval_ms, 250, 5000);
+              const int safe_quality  = std::clamp(quality, 15, 60);
+              const int safe_duration = std::clamp(max_duration_sec, 10, 3600);
+
+              std::lock_guard<std::mutex> lock(stream_mutex_);
+              if (!enabled) {
+                  stream_enabled_.store(false);
+                  ESP_LOGI(kCamStreamTag, "Camera stream stop requested");
+                  return true;
+              }
+              if (stream_url_.empty()) {
+                  ESP_LOGW(kCamStreamTag, "Cannot start camera stream: vision URL not configured");
+                  return false;
+              }
+
+              stream_interval_ms_.store(safe_interval);
+              stream_quality_.store(safe_quality);
+              stream_deadline_us_.store(esp_timer_get_time() + static_cast<int64_t>(safe_duration) * 1000000LL);
+              stream_enabled_.store(true);
+
+              if (stream_task_ == nullptr) {
+                  if (stream_done_sem_ == nullptr) {
+                      stream_done_sem_ = xSemaphoreCreateBinary();
+                      if (stream_done_sem_ == nullptr) {
+                          stream_enabled_.store(false);
+                          ESP_LOGE(kCamStreamTag, "Failed to allocate cam_stream semaphore");
+                          return false;
+                      }
+                  }
+                  (void)xSemaphoreTake(stream_done_sem_, 0);
+                  BaseType_t created = xTaskCreate(
+                      [](void* arg) {
+                          static_cast<StackChanCamera*>(arg)->StreamLoop();
+                          vTaskDelete(nullptr);
+                      },
+                      "cam_stream", 8192, this, 2, &stream_task_);
+                  if (created != pdPASS) {
+                      stream_task_ = nullptr;
+                      stream_enabled_.store(false);
+                      ESP_LOGE(kCamStreamTag, "Failed to create cam_stream task");
+                      return false;
+                  }
+              }
+              ESP_LOGI(kCamStreamTag, "Camera stream active: interval=%dms quality=%d max_sec=%d",
+                       safe_interval, safe_quality, safe_duration);
+              return true;
+          }
+
+          void StackChanCamera::StreamLoop()
+          {
+              int consecutive_errors = 0;
+
+              auto finish_locked = [this]() {
+                  stream_enabled_.store(false);
+                  stream_task_ = nullptr;
+                  if (stream_done_sem_ != nullptr) {
+                      xSemaphoreGive(stream_done_sem_);
+                  }
+              };
+
+              while (true) {
+                  const int64_t frame_start_us = esp_timer_get_time();
+                  const int interval_ms        = stream_interval_ms_.load();
+                  bool stop_on_errors          = false;
+
+                  {
+                      std::string url;
+                      std::string token;
+                      {
+                          std::lock_guard<std::mutex> lock(stream_mutex_);
+                          if (!stream_enabled_.load() || stream_url_.empty()) {
+                              finish_locked();
+                              return;
+                          }
+                          if (frame_start_us >= stream_deadline_us_.load()) {
+                              ESP_LOGI(kCamStreamTag, "Camera stream auto-stopped after max duration");
+                              finish_locked();
+                              return;
+                          }
+                          url   = stream_url_;
+                          token = stream_token_;
+                      }
+
+                      const int quality = stream_quality_.load();
+
+                      struct JpegGuard {
+                          uint8_t* ptr = nullptr;
+                          ~JpegGuard()
+                          {
+                              if (ptr != nullptr) free(ptr);
+                          }
+                      } jpeg;
+                      size_t jpeg_len = 0;
+                      bool encoded    = false;
+
+                      {
+                          auto frame_lock = TryLockFrame();
+                          if (frame_lock.owns_lock() && StreamCaptures()) {
+                              const uint8_t* frame_data = GetFrameData();
+                              const size_t frame_size   = GetFrameSize();
+                              const int width           = GetFrameWidth();
+                              const int height          = GetFrameHeight();
+                              const int format          = GetFrameFormat();
+                              if (frame_data != nullptr && frame_size > 0 && width > 0 && height > 0) {
+                                  encoded = image_to_jpeg(const_cast<uint8_t*>(frame_data), frame_size, width, height,
+                                                          static_cast<v4l2_pix_fmt_t>(format), quality, &jpeg.ptr, &jpeg_len);
+                              }
+                          }
+                      }
+
+                      if (encoded && jpeg.ptr != nullptr && jpeg_len > 0 && stream_enabled_.load()) {
+                          bool uploaded = false;
+                          auto network  = Board::GetInstance().GetNetwork();
+                          auto http     = network ? network->CreateHttp(3) : nullptr;
+                          if (http) {
+                              http->SetTimeout(3000);
+                              http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
+                              http->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());
+                              if (!token.empty()) {
+                                  http->SetHeader("Authorization", "Bearer " + token);
+                              }
+                              http->SetHeader("Content-Type", "image/jpeg");
+                              http->SetHeader("Transfer-Encoding", "chunked");
+                              http->SetHeader("X-Stream-Frame", "1");
+                              if (auto opened = http->Open("POST", url); opened) {
+                                  auto w1 = http->Write(reinterpret_cast<const char*>(jpeg.ptr), jpeg_len);
+                                  auto w2 = (w1 && *w1 > 0) ? http->Write("", 0) : w1;
+                                  if (w1 && *w1 > 0 && w2) {
+                                      auto sc = http->GetStatusCode();
+                                      if (sc && *sc == 200) {
+                                          char drain[256];
+                                          (void)http->Read(drain, sizeof(drain));
+                                          uploaded = true;
+                                      }
+                                  }
+                                  http->Close();
+                              }
+                          }
+                          if (uploaded) {
+                              consecutive_errors = 0;
+                          } else {
+                              consecutive_errors += 1;
+                              if (consecutive_errors >= 5) {
+                                  ESP_LOGW(kCamStreamTag, "Stopping camera stream after %d consecutive upload errors",
+                                           consecutive_errors);
+                                  stop_on_errors = true;
+                              }
+                          }
+                      }
+                  }
+
+                  if (stop_on_errors) {
+                      std::lock_guard<std::mutex> lock(stream_mutex_);
+                      finish_locked();
+                      return;
+                  }
+
+                  const int elapsed_ms = static_cast<int>((esp_timer_get_time() - frame_start_us) / 1000);
+                  int remaining_ms     = std::max(40, interval_ms - elapsed_ms);
+                  while (remaining_ms > 0 && stream_enabled_.load()) {
+                      const int step = std::min(50, remaining_ms);
+                      vTaskDelay(pdMS_TO_TICKS(step));
+                      remaining_ms -= step;
+                  }
+              }
+          }
+          '''
+              cam_cc_path.write_text(cam_cc.rstrip() + "\n" + stream_impl, encoding="utf-8")
+              print("Patched stackchan_camera.cc with silent camera stream worker.")
+
+          # 3. hal_mcp.cpp
+          mcp_path = fw / "main/hal/hal_mcp.cpp"
+          mcp = mcp_path.read_text(encoding="utf-8")
+          if MARKER not in mcp:
+              if '#include "board/hal_bridge.h"' not in mcp:
+                  mcp = replace_once(
+                      mcp,
+                      '#include "hal.h"',
+                      '#include "hal.h"\n#include "board/hal_bridge.h"',
+                      '#include "hal.h" in hal_mcp.cpp',
+                  )
+              idx = mcp.rfind("}")
+              if idx < 0:
+                  raise SystemExit("Could not locate closing brace in hal_mcp.cpp")
+              tool_reg = r'''
+              /* STACKCHAN_CAMERA_STREAM_PATCHED */
+              mclog::tagInfo(_tag, "add camera.set_stream tool");
+              mcp_server.AddTool(
+                  "self.camera.set_stream",
+                  "Start or stop silent low-FPS JPEG streaming from the camera to the paired vision gateway.",
+                  PropertyList({Property("enabled", kPropertyTypeBoolean, false),
+                                Property("interval_ms", kPropertyTypeInteger, 400, 250, 5000),
+                                Property("quality", kPropertyTypeInteger, 35, 15, 60),
+                                Property("max_duration_sec", kPropertyTypeInteger, 600, 10, 3600)}),
+                  [](const PropertyList& properties) -> ReturnValue {
+                      bool enabled         = properties["enabled"].value<bool>();
+                      int interval_ms      = properties["interval_ms"].value<int>();
+                      int quality          = properties["quality"].value<int>();
+                      int max_duration_sec = properties["max_duration_sec"].value<int>();
+                      auto* cam            = hal_bridge::board_get_camera();
+                      if (cam == nullptr) return false;
+                      return cam->SetStream(enabled, interval_ms, quality, max_duration_sec);
+                  });
+          }
+          '''
+              mcp = mcp[:idx].rstrip() + "\n" + tool_reg
+              mcp_path.write_text(mcp, encoding="utf-8")
+              print("Patched hal_mcp.cpp with self.camera.set_stream MCP tool.")
           PY
           fi
 
