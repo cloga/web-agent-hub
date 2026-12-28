@@ -66,6 +66,7 @@ html, body {
 .topbar-left, .topbar-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .conn-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--warn); flex-shrink: 0; }
 .conn-dot.connected { background: var(--ok); box-shadow: 0 0 10px var(--ok); }
+.conn-dot.offline { background: var(--muted); }
 .conn-dot.disconnected { background: var(--danger); }
 .conn-label { font-size: 13px; color: var(--muted); white-space: nowrap; }
 .pill-badge {
@@ -192,10 +193,11 @@ export function renderStageJs() {
     idle: '待机', subtitle: '实时字幕', video: '视频播放',
     image: '图片展示', markdown: '图文看板', werewolf: '狼人杀圆桌',
   };
-  let ws = null, reconnectDelay = 1000, mediaUnlocked = false, activeVideo = null, clockEl = null, dateEl = null;
+  let ws = null, wsConnected = false, everOpened = false, connectFailed = false, reconnectDelay = 1000, mediaUnlocked = false, activeVideo = null, clockEl = null, dateEl = null, idleHintEl = null;
   let currentState = {
     kind: 'idle', title: '', text: '', url: '', autoplay: true, muted: true, paused: false,
     subtitle: { author: '', text: '', emotion: 'neutral', seatNumber: 0 }, werewolf: null, session: null,
+    hardware: { connected: false, reachable: null, lastSeenAt: '' },
   };
 
   function el(tag, className, text) {
@@ -212,6 +214,29 @@ export function renderStageJs() {
   function setConnState(status, label) {
     connDot.className = 'conn-dot' + (status ? ' ' + status : '');
     connLabel.textContent = label;
+  }
+
+  function getIdleHintText() {
+    const hw = currentState.hardware || {};
+    if (wsConnected && hw.connected !== true && hw.reachable === false) {
+      return '小机器人当前已关机或离线，开机后将自动恢复推送';
+    }
+    return '等待 StackChan 推送字幕、视频或狼人杀圆桌...';
+  }
+
+  function renderConnStatus() {
+    if (!wsConnected) {
+      if (everOpened) setConnState('disconnected', '网关重连中...');
+      else if (connectFailed) setConnState('disconnected', '网关未连接（需鉴权或离线）');
+      else setConnState('', '网关连接中...');
+    } else {
+      const hw = currentState.hardware || {};
+      if (hw.connected === true) setConnState('connected', '小机器人已连接');
+      else if (hw.reachable === true) setConnState('connected', '小机器人待机');
+      else if (hw.reachable === false) setConnState('offline', '小机器人已关机');
+      else setConnState('connected', '网关已连接 · 等待小机器人');
+    }
+    if (idleHintEl) idleHintEl.textContent = getIdleHintText();
   }
 
   function formatSessionLabel(session) {
@@ -256,7 +281,8 @@ export function renderStageJs() {
     const panel = el('div', 'idle-panel');
     clockEl = el('div', 'idle-clock', '');
     dateEl = el('div', 'idle-date', '');
-    panel.append(clockEl, dateEl, el('div', 'idle-hint', '等待 StackChan 推送字幕、视频或狼人杀圆桌...'));
+    idleHintEl = el('div', 'idle-hint', getIdleHintText());
+    panel.append(clockEl, dateEl, idleHintEl);
     stageMain.appendChild(panel);
     updateClock();
   }
@@ -403,7 +429,12 @@ export function renderStageJs() {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'stage.state' && msg.state) {
       currentState = msg.state;
+      renderConnStatus();
       renderMain();
+    } else if (msg.type === 'stage.hardware') {
+      if (msg.state) currentState = msg.state;
+      else if (msg.hardware) currentState.hardware = msg.hardware;
+      renderConnStatus();
     } else if (msg.type === 'stage.subtitle') {
       const prevKind = currentState.kind;
       if (msg.state) currentState = msg.state;
@@ -421,20 +452,35 @@ export function renderStageJs() {
     }
   }
 
+  function refreshLanStageCookie() {
+    if (stageToken || typeof fetch !== 'function') return Promise.resolve();
+    return fetch('/stage', { credentials: 'same-origin', cache: 'no-store' }).catch(() => {});
+  }
+
+  let connecting = false;
   function connect() {
+    if (connecting) return;
+    connecting = true;
     const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = wsProto + '//' + window.location.host + '/stage/ws' + (stageToken ? '?token=' + encodeURIComponent(stageToken) : '');
-    setConnState('', '连接中...');
-    ws = new WebSocket(wsUrl);
-    ws.addEventListener('open', () => { reconnectDelay = 1000; setConnState('connected', '已连接'); });
-    ws.addEventListener('message', (ev) => { if (typeof ev.data === 'string') handleMessage(ev.data); });
-    ws.addEventListener('close', () => {
-      setConnState('disconnected', '重连中...');
-      const delay = reconnectDelay;
-      reconnectDelay = Math.min(reconnectDelay * 2, 15000);
-      window.setTimeout(connect, delay);
+    wsConnected = false;
+    renderConnStatus();
+    const prep = (!stageToken && (everOpened || connectFailed)) ? refreshLanStageCookie() : Promise.resolve();
+    prep.finally(() => {
+      connecting = false;
+      ws = new WebSocket(wsUrl);
+      ws.addEventListener('open', () => { wsConnected = true; everOpened = true; connectFailed = false; reconnectDelay = 1000; renderConnStatus(); });
+      ws.addEventListener('message', (ev) => { if (typeof ev.data === 'string') handleMessage(ev.data); });
+      ws.addEventListener('close', () => {
+        wsConnected = false;
+        if (!everOpened) connectFailed = true;
+        renderConnStatus();
+        const delay = reconnectDelay;
+        reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+        window.setTimeout(connect, delay);
+      });
+      ws.addEventListener('error', () => { if (ws && ws.readyState === WebSocket.OPEN) ws.close(); });
     });
-    ws.addEventListener('error', () => { if (ws && ws.readyState === WebSocket.OPEN) ws.close(); });
   }
 
   unlockBtn.addEventListener('click', () => {
@@ -447,6 +493,7 @@ export function renderStageJs() {
   });
 
   window.setInterval(updateClock, 1000);
+  window.setInterval(() => { void refreshLanStageCookie(); }, 6 * 60 * 60 * 1000);
   renderMain();
   connect();
 })();
