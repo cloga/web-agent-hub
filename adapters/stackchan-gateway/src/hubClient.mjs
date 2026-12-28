@@ -269,9 +269,9 @@ export function createHubClient({
     }
   }
 
-  async function subscribeTurnDeltas(sessionId, turnId, { onDelta, onTerminalHint, signal } = {}) {
+  async function subscribeTurnDeltas(sessionId, turnId, { onDelta, onTool, onTerminalHint, signal } = {}) {
     const noop = { close() {}, isConnected: () => false, getWakeSeq: () => 0, onWake: () => () => {} };
-    if (!base || typeof WebSocketImpl !== 'function' || (typeof onDelta !== 'function' && typeof onTerminalHint !== 'function') || signal?.aborted) {
+    if (!base || typeof WebSocketImpl !== 'function' || (typeof onDelta !== 'function' && typeof onTool !== 'function' && typeof onTerminalHint !== 'function') || signal?.aborted) {
       return noop;
     }
     let safeId;
@@ -368,6 +368,25 @@ export function createHubClient({
               delta: typeof payload.delta === 'string' ? payload.delta : '',
               textEpoch: payload.textEpoch,
               textEnd: payload.textEnd,
+              ...(payload.archivedText !== undefined ? { archivedText: payload.archivedText } : {}),
+            });
+          } catch {
+            // Keep subscription resilient if caller callback throws
+          }
+        }
+        return;
+      }
+
+      if (env.type === 'turn.tool') {
+        if (turnId && env.turnId && env.turnId !== turnId) return;
+        if (typeof onTool === 'function') {
+          try {
+            onTool({
+              label: typeof payload.label === 'string' ? payload.label : '',
+              totalCount: Number.isFinite(Number(payload.totalCount)) ? Number(payload.totalCount) : 0,
+              activeCount: Number.isFinite(Number(payload.activeCount)) ? Number(payload.activeCount) : 0,
+              phase: typeof payload.step?.phase === 'string' ? payload.step.phase : (typeof payload.phase === 'string' ? payload.phase : ''),
+              name: typeof payload.step?.name === 'string' ? payload.step.name : (typeof payload.name === 'string' ? payload.name : ''),
             });
           } catch {
             // Keep subscription resilient if caller callback throws

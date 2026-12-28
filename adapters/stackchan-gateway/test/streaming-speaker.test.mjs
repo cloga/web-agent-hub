@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  VOICE_TURN_PROMPT_PREFIX,
   buildVoiceTurnPrompt,
   splitCompletedStreamingSentences,
+  isRealToolExecutionEvent,
   createStreamingSpeaker,
+  runStreamingTurnReply,
 } from '../src/streamingSpeaker.mjs';
 import { createHubClient } from '../src/hubClient.mjs';
 
@@ -628,3 +631,295 @@ test('waitForTurnReply re-polls immediately on in-flight hint and falls back to 
   assert.equal(subB.isConnected(), false);
   assert.ok(Date.now() - t1 < 1000, 'WS disconnect must wake and fall back to fast polling');
 });
+
+test('isRealToolExecutionEvent distinguishes real tool calls from passive thinking/status hints', () => {
+  // Passive thinking/lifecycle hints must NOT suppress instant chat streaming
+  assert.equal(isRealToolExecutionEvent({ label: '正在思考…', totalCount: 0, activeCount: 0 }), false);
+  assert.equal(isRealToolExecutionEvent({ label: '正在深度思考…', totalCount: 0, activeCount: 0 }), false);
+  assert.equal(isRealToolExecutionEvent({ label: '正在加载会话上下文…', totalCount: 0, activeCount: 0 }), false);
+  assert.equal(isRealToolExecutionEvent(null), false);
+
+  // Real tool executions MUST suppress mid-turn streaming
+  assert.equal(isRealToolExecutionEvent({ label: '正在调用 powershell…', totalCount: 1, activeCount: 1, phase: 'start', name: 'powershell' }), true);
+  assert.equal(isRealToolExecutionEvent({ label: '工具执行完成，正在分析结果…', totalCount: 3, activeCount: 0, phase: 'finish' }), true);
+  assert.equal(isRealToolExecutionEvent({ label: '正在调用 view…', totalCount: 0, activeCount: 0 }), true);
+  assert.equal(isRealToolExecutionEvent({ label: '子代理 explore（第 1 步）：正在调用 grep：audioFocus', totalCount: 0, activeCount: 0 }), true);
+  assert.match(VOICE_TURN_PROMPT_PREFIX, /静默执行工具|最终口语结论/);
+});
+
+test('multi-tool turn suppresses intermediate commentary (turn.tool & textEpoch reset) and speaks ONLY final reply', async () => {
+  const streamedSynthCalls = [];
+  const fallbackTexts = [];
+  const sentJson = [];
+  const feedbackStates = [];
+  const device = {
+    id: 'dev-tools',
+    conn: { readyState: 'open', sendJson: (m) => sentJson.push(m), sendBinary() {} },
+  };
+  const speaker = createStreamingSpeaker({
+    device,
+    speechProvider: {
+      configured: true,
+      async synthesize(text) {
+        streamedSynthCalls.push(text);
+        return { audio: Buffer.from('a') };
+      },
+    },
+    audioCodec: { async encodeToOpusPackets() { return [Buffer.from([0xf8, 0x01])]; } },
+    downlinkPacing: false,
+    hardwareCtrl: { setFeedbackState: (_d, s) => feedbackStates.push(s) },
+  });
+
+  // Passive thinking hint alone must NOT suppress pure-chat turns (tested separately below),
+  // but once real tools run, all intermediate progress updates across epochs must stay silent.
+  speaker.notifyTool({ label: '正在深度思考…', totalCount: 0, activeCount: 0 });
+  speaker.notifyTool({ label: '正在调用 powershell…', totalCount: 33, activeCount: 1, phase: 'start', name: 'powershell' });
+  speaker.pushDelta({
+    delta: "Next I'll read the start of the gateway supervisor source to check how its gateway dir and defaults are configured.",
+    textEpoch: 0,
+    textEnd: 115,
+  });
+  speaker.pushDelta({
+    delta: '',
+    textEpoch: 1,
+    textEnd: 0,
+    archivedText: "Next I'll read the start of the gateway supervisor source to check how its gateway dir and defaults are configured.",
+  });
+  speaker.notifyTool({ label: '正在调用 grep…', totalCount: 43, activeCount: 1, phase: 'start', name: 'grep' });
+  speaker.pushDelta({
+    delta: "I'll search the gateway runtime for the audioFocus implementation to identify how channels compete.",
+    textEpoch: 1,
+    textEnd: 99,
+  });
+  speaker.pushDelta({ delta: '', textEpoch: 2, textEnd: 0, archivedText: "I'll search the gateway runtime..." });
+  speaker.pushDelta({ delta: '不是卡住了，狼人杀刚才被对话通道暂停了。', textEpoch: 2, textEnd: 19 });
+  await new Promise((r) => setTimeout(r, 30));
+
+  // Zero intermediate commentary may be synthesized or sent to TTS during tool execution
+  assert.deepEqual(streamedSynthCalls, []);
+  assert.equal(sentJson.length, 0);
+
+  const finalReply = '不是卡住了，狼人杀刚才被对话通道暂停了。等这句回完会自动继续。';
+  const res = await speaker.finish(finalReply, {
+    fallbackSpeak: async (txt) => {
+      fallbackTexts.push(txt);
+      return { spokenSentences: 2, sentPackets: 4 };
+    },
+  });
+  assert.equal(res.streamed, false);
+  assert.deepEqual(streamedSynthCalls, []);
+  assert.deepEqual(fallbackTexts, [finalReply]);
+
+  // Pure chat turn receiving only passive thinking hint still streams immediately with zero delay
+  const chatSynth = [];
+  const chatSpeaker = createStreamingSpeaker({
+    device,
+    speechProvider: { configured: true, async synthesize(text) { chatSynth.push(text); return { audio: Buffer.from('a') }; } },
+    audioCodec: { async encodeToOpusPackets() { return [Buffer.from([0xf8, 0x01])]; } },
+    downlinkPacing: false,
+  });
+  chatSpeaker.notifyTool({ label: '正在深度思考…', totalCount: 0, activeCount: 0 });
+  chatSpeaker.pushDelta({ delta: '今天北京天气晴朗，适合出门散步。', textEpoch: 0, textEnd: 16 });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.deepEqual(chatSynth, ['今天北京天气晴朗，适合出门散步。']);
+  const chatRes = await chatSpeaker.finish('今天北京天气晴朗，适合出门散步。');
+  assert.equal(chatRes.streamed, true);
+});
+
+test('textEpoch reset discards un-enqueued prior text instead of flushing it, and pre-tool TTS stops cleanly before final reply', async () => {
+  // Case A: missed turn.tool, only textEpoch increment arrives -> must discard prior partial text (NOT flush!)
+  const synthA = [];
+  const fallbackA = [];
+  const devA = { id: 'dev-epoch', conn: { readyState: 'open', sendJson() {}, sendBinary() {} } };
+  const speakerA = createStreamingSpeaker({
+    device: devA,
+    speechProvider: { configured: true, async synthesize(t) { synthA.push(t); return { audio: Buffer.from('a') }; } },
+    audioCodec: { async encodeToOpusPackets() { return [Buffer.from([0xf8, 0x01])]; } },
+    downlinkPacing: false,
+  });
+  speakerA.pushDelta({ delta: '我先查一下', textEpoch: 0, textEnd: 5 });
+  speakerA.pushDelta({ delta: '', textEpoch: 1, textEnd: 0, archivedText: '我先查一下' });
+  speakerA.pushDelta({ delta: '中间分析一句。', textEpoch: 1, textEnd: 7 });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.deepEqual(synthA, []);
+  await speakerA.finish('最终结论已确认。', { fallbackSpeak: async (t) => { fallbackA.push(t); } });
+  assert.deepEqual(fallbackA, ['最终结论已确认。']);
+
+  // Case B: pre-tool sentence already started TTS before 1st tool call -> stops TTS, restores thinking, then speaks final reply
+  const sentB = [];
+  const feedbackB = [];
+  const fallbackB = [];
+  const devB = { id: 'dev-pretool', conn: { readyState: 'open', sendJson: (m) => sentB.push(m), sendBinary() {} } };
+  const speakerB = createStreamingSpeaker({
+    device: devB,
+    speechProvider: { configured: true, async synthesize() { return { audio: Buffer.from('a') }; } },
+    audioCodec: { async encodeToOpusPackets() { return [Buffer.from([0xf8, 0x01])]; } },
+    downlinkPacing: false,
+    hardwareCtrl: { setFeedbackState: (_d, s) => feedbackB.push(s) },
+  });
+  speakerB.pushDelta({ delta: '好的我先查一下。', textEpoch: 0, textEnd: 8 });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(sentB.some((m) => m.type === 'tts' && m.state === 'start'));
+
+  speakerB.notifyTool({ label: '正在调用 powershell…', totalCount: 1, activeCount: 1, phase: 'start', name: 'powershell' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(sentB.some((m) => m.type === 'tts' && m.state === 'stop'));
+  assert.equal(feedbackB.at(-1), 'thinking');
+
+  speakerB.pushDelta({ delta: '不应该播报的中间步骤。', textEpoch: 1, textEnd: 11 });
+  const resB = await speakerB.finish('查完了，一切正常。', {
+    fallbackSpeak: async (t) => { fallbackB.push(t); return { spokenSentences: 1, sentPackets: 1 }; },
+  });
+  assert.equal(resB.streamed, false);
+  assert.deepEqual(fallbackB, ['查完了，一切正常。']);
+});
+
+test('hubClient.subscribeTurnDeltas forwards turn.tool and archivedText filtered by turnId, integrated with runStreamingTurnReply', async () => {
+  const listeners = new Map();
+  class MockWebSocket {
+    constructor() {
+      this.readyState = 1;
+      queueMicrotask(() => { for (const fn of listeners.get('open') || []) fn(); });
+    }
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }
+    send() {}
+    close() { this.readyState = 3; }
+  }
+
+  const emit = (data) => { for (const fn of listeners.get('message') || []) fn({ data: JSON.stringify({ type: 'message', data }) }); };
+
+  // 1. Direct subscribeTurnDeltas contract: turnId filtering, normalized onTool payload, archivedText forwarding, and onTool-only subscription
+  const directClient = createHubClient({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'host-tok',
+    WebSocketImpl: MockWebSocket,
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ mode: 'webpubsub', url: 'wss://wps.example.test/hub' }) }),
+  });
+  const gotDeltas = [];
+  const gotTools = [];
+  const subBoth = await directClient.subscribeTurnDeltas('s_sub', 't_target', {
+    onDelta: (ev) => gotDeltas.push(ev),
+    onTool: (ev) => gotTools.push(ev),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  emit({ type: 'turn.tool', sessionId: 's_sub', turnId: 't_other', payload: { label: '正在调用 grep…', totalCount: 1, activeCount: 1, step: { phase: 'start', name: 'grep' } } });
+  emit({ type: 'turn.tool', sessionId: 's_sub', turnId: 't_target', payload: { label: '正在调用 powershell…', totalCount: 2, activeCount: 1, step: { phase: 'start', name: 'powershell' } } });
+  emit({ type: 'turn.delta', sessionId: 's_sub', turnId: 't_target', payload: { delta: '', textEpoch: 1, textEnd: 0, archivedText: '中间说明' } });
+  emit({ type: 'turn.delta', sessionId: 's_sub', turnId: 't_target', payload: { delta: '最终一句。', textEpoch: 1, textEnd: 5 } });
+  assert.deepEqual(gotTools, [{ label: '正在调用 powershell…', totalCount: 2, activeCount: 1, phase: 'start', name: 'powershell' }]);
+  assert.deepEqual(gotDeltas, [
+    { delta: '', textEpoch: 1, textEnd: 0, archivedText: '中间说明' },
+    { delta: '最终一句。', textEpoch: 1, textEnd: 5 },
+  ]);
+  subBoth.close();
+
+  listeners.clear();
+  const toolOnlyEvents = [];
+  const subToolOnly = await directClient.subscribeTurnDeltas('s_sub', 't_only', {
+    onTool: (ev) => toolOnlyEvents.push(ev),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(subToolOnly.isConnected(), true);
+  emit({ type: 'turn.tool', sessionId: 's_sub', turnId: 't_only', payload: { label: '正在调用 view…', totalCount: 1, activeCount: 0, phase: 'finish', name: 'view' } });
+  assert.deepEqual(toolOnlyEvents, [{ label: '正在调用 view…', totalCount: 1, activeCount: 0, phase: 'finish', name: 'view' }]);
+  subToolOnly.close();
+
+  // 2. runStreamingTurnReply: foreign turnId turn.tool must NOT suppress streaming on active turn
+  listeners.clear();
+  let doneForeign = false;
+  const foreignClient = createHubClient({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'host-tok',
+    WebSocketImpl: MockWebSocket,
+    fetchImpl: async (url) => {
+      if (url.endsWith('/api/pubsub/negotiate')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ mode: 'webpubsub', url: 'wss://wps.example.test/hub' }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          messages: doneForeign ? [{ role: 'assistant', turnId: 't_chat', status: 'completed', content: '今天天气很好。' }] : [],
+        }),
+      };
+    },
+  });
+  const foreignStreamed = [];
+  const foreignFallback = [];
+  const devForeign = { id: 'dev-foreign', conn: { readyState: 'open', sendJson() {}, sendBinary() {} } };
+  const foreignPromise = runStreamingTurnReply({
+    hubClient: foreignClient,
+    sessionId: 's_chat',
+    turnId: 't_chat',
+    device: devForeign,
+    stage: { updateSubtitle() {} },
+    sessionRouter: { getActiveSession: () => null },
+    speakToDevice: async (_dev, text) => { foreignFallback.push(text); },
+    speechProvider: { configured: true, async synthesize(t) { foreignStreamed.push(t); return { audio: Buffer.from('a') }; } },
+    audioCodec: { async encodeToOpusPackets() { return [Buffer.from([0xf8, 0x01])]; } },
+    downlinkPacing: false,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  emit({ type: 'turn.tool', sessionId: 's_chat', turnId: 't_other', payload: { label: '正在调用 powershell…', totalCount: 5, activeCount: 1, step: { phase: 'start', name: 'powershell' } } });
+  emit({ type: 'turn.delta', sessionId: 's_chat', turnId: 't_chat', payload: { delta: '今天天气很好。', textEpoch: 0, textEnd: 7 } });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(foreignStreamed, ['今天天气很好。']);
+  doneForeign = true;
+  emit({ type: 'turn.done', sessionId: 's_chat', turnId: 't_chat', payload: {} });
+  const foreignOut = await foreignPromise;
+  assert.equal(foreignOut.completed, true);
+  assert.deepEqual(foreignFallback, []);
+
+  // 3. runStreamingTurnReply: matching turn.tool suppresses splittable epoch-0 delta WITHOUT any textEpoch bump
+  listeners.clear();
+  let doneTool = false;
+  const toolClient = createHubClient({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'host-tok',
+    WebSocketImpl: MockWebSocket,
+    fetchImpl: async (url) => {
+      if (url.endsWith('/api/pubsub/negotiate')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ mode: 'webpubsub', url: 'wss://wps.example.test/hub' }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          messages: doneTool ? [{ role: 'assistant', turnId: 't_tool', status: 'completed', content: '最终结论只有这一句。' }] : [],
+        }),
+      };
+    },
+  });
+  const toolStreamed = [];
+  const toolFallback = [];
+  const devTool = { id: 'dev-int', conn: { readyState: 'open', sendJson() {}, sendBinary() {} } };
+  const toolPromise = runStreamingTurnReply({
+    hubClient: toolClient,
+    sessionId: 's_tool',
+    turnId: 't_tool',
+    device: devTool,
+    stage: { updateSubtitle() {} },
+    sessionRouter: { getActiveSession: () => null },
+    speakToDevice: async (_dev, text) => { toolFallback.push(text); },
+    speechProvider: { configured: true, async synthesize(t) { toolStreamed.push(t); return { audio: Buffer.from('a') }; } },
+    audioCodec: { async encodeToOpusPackets() { return [Buffer.from([0xf8, 0x01])]; } },
+    downlinkPacing: false,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  emit({ type: 'turn.tool', sessionId: 's_tool', turnId: 't_tool', payload: { label: '正在调用 powershell…', totalCount: 1, activeCount: 1, step: { phase: 'start', name: 'powershell' } } });
+  // Splittable Chinese sentence at textEpoch: 0 (no epoch bump!) would immediately stream if onTool wiring were absent
+  emit({ type: 'turn.delta', sessionId: 's_tool', turnId: 't_tool', payload: { delta: '中间过程绝对不该被播报出来。', textEpoch: 0, textEnd: 14 } });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(toolStreamed, []);
+
+  doneTool = true;
+  emit({ type: 'turn.done', sessionId: 's_tool', turnId: 't_tool', payload: {} });
+  const toolOut = await toolPromise;
+  assert.equal(toolOut.completed, true);
+  assert.deepEqual(toolStreamed, []);
+  assert.deepEqual(toolFallback, ['最终结论只有这一句。']);
+});
+
