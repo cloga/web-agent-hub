@@ -573,6 +573,16 @@ export function createHubSpeechProvider({
     }
   }
 
+  function canOpenBidirectionalTtsStream({ voice = activeVoice, provider = activeTtsProvider } = {}) {
+    if (!configured || !enableDirectSpeech) return false;
+    const cachedVolcVoice = String(capabilitiesCache?.data?.providers?.volcengine?.defaultVoice || '').trim();
+    const effectiveVoice = String(voice || activeVoice || cachedVolcVoice || '').trim();
+    const targetProvider = inferDirectTtsProvider({ provider, voice: effectiveVoice, defaultProvider: capabilitiesCache?.data?.defaultProvider || '' });
+    if (targetProvider !== 'volcengine') return false;
+    if (effectiveVoice && !isVolcengineTts3Voice(effectiveVoice)) return false;
+    return true;
+  }
+
   async function openBidirectionalTtsStream({ voice = activeVoice, rate = '', provider = activeTtsProvider, sampleRate = 16000, signal = null } = {}) {
     if (!configured || !enableDirectSpeech) return null;
     const effectiveVoice = String(voice || activeVoice || '').trim();
@@ -624,6 +634,8 @@ export function createHubSpeechProvider({
     const data = await res.json();
     const endpoint = String(data?.endpoint || '').trim();
     const ttsEndpoint = String(data?.ttsEndpoint || '').trim();
+    const tts3WsEndpoint = String(data?.tts3WsEndpoint || '').trim();
+    const tts3HttpEndpoint = String(data?.tts3HttpEndpoint || '').trim();
     const defaultVoice = String(data?.defaultVoice || '').trim();
     const defaultLanguage = String(data?.defaultLanguage || '').trim();
     const model = String(data?.model || '').trim();
@@ -632,6 +644,8 @@ export function createHubSpeechProvider({
       region: String(data?.region || ''),
       ...(endpoint ? { endpoint } : {}),
       ...(ttsEndpoint ? { ttsEndpoint } : {}),
+      ...(tts3WsEndpoint ? { tts3WsEndpoint } : {}),
+      ...(tts3HttpEndpoint ? { tts3HttpEndpoint } : {}),
       ...(defaultVoice ? { defaultVoice } : {}),
       ...(defaultLanguage ? { defaultLanguage } : {}),
       ...(model ? { model } : {}),
@@ -694,6 +708,7 @@ export function createHubSpeechProvider({
     transcribe,
     synthesize,
     synthesizeStream,
+    canOpenBidirectionalTtsStream,
     openBidirectionalTtsStream,
     issueToken,
     getCapabilities,

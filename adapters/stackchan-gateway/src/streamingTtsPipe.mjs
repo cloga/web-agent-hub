@@ -490,6 +490,9 @@ export function canUseBidirectionalTts({ device, speechProvider, audioCodec = nu
   if (audioCodec?.encodeAudioToOpus && typeof audioCodec.createPcmStreamEncoder !== 'function') {
     return false;
   }
+  if (typeof speechProvider.canOpenBidirectionalTtsStream === 'function') {
+    if (!speechProvider.canOpenBidirectionalTtsStream({ voice })) return false;
+  }
   const ttsProv = String(speechProvider.getTtsProvider?.() || '').trim().toLowerCase();
   if (ttsProv === 'azure') return false;
   const effectiveVoice = String(voice || speechProvider.getVoice?.() || '').trim();
@@ -518,6 +521,7 @@ export function createBidirectionalTtsDownlinkSession({
   prebufferFrames = 5,
   onBeforeFirstPacket = null,
   onFirstPacket = null,
+  onFallbackNeeded = null,
   logger = console,
 } = {}) {
   if (!canUseBidirectionalTts({ device, speechProvider, audioCodec, voice: synthOpts?.voice || '' })) return null;
@@ -547,8 +551,15 @@ export function createBidirectionalTtsDownlinkSession({
   let firstTextAt = null;
   let firstPacketMs = null;
   let beforeHookRan = false;
+  let fallbackNotified = false;
   let pumpPromise = null;
   const preOpenTexts = [];
+
+  const notifyFallbackOnce = (err = null) => {
+    if (fallbackNotified || aborted || isStaleOrAborted() || sentPackets > 0 || beforeHookRan) return;
+    fallbackNotified = true;
+    try { onFallbackNeeded?.({ error: err }); } catch { /* ignore */ }
+  };
 
   const teardownNow = (useInterrupt = false) => {
     if (aborted) return;
@@ -578,6 +589,7 @@ export function createBidirectionalTtsDownlinkSession({
       if (!session || aborted || isStaleOrAborted()) {
         session?.abort?.();
         openUnavailable = true;
+        if (!aborted && !isStaleOrAborted()) notifyFallbackOnce(null);
         return null;
       }
       wsSession = session;
@@ -593,6 +605,7 @@ export function createBidirectionalTtsDownlinkSession({
       openDone = true;
       openError = err;
       openUnavailable = true;
+      notifyFallbackOnce(err);
       return null;
     });
 
@@ -620,6 +633,7 @@ export function createBidirectionalTtsDownlinkSession({
           if (aborted || isStaleOrAborted()) {
             return { handled: true, fallbackNeeded: false, sentPackets: 0, firstPacketMs: null, error: null };
           }
+          notifyFallbackOnce(openError);
           return { handled: false, fallbackNeeded: true, sentPackets: 0, firstPacketMs: null, error: openError };
         }
         if (aborted || isStaleOrAborted()) {
@@ -691,10 +705,16 @@ export function createBidirectionalTtsDownlinkSession({
           teardownNow(true);
           await feedPcm;
           if (producerError) {
+            if (sentPackets === 0 && !beforeHookRan) {
+              logger?.warn?.(`[stackchan-gateway] bidirectional 3.0 WS failed before audio, falling back: ${producerError?.message || producerError}`);
+              notifyFallbackOnce(producerError);
+              return { handled: false, fallbackNeeded: true, sentPackets: 0, firstPacketMs: null, error: producerError };
+            }
             return { handled: true, fallbackNeeded: false, sentPackets, firstPacketMs, error: producerError };
           }
-          if (sentPackets === 0 && (encErr?.code === 'ENOENT' || encErr?.code === 'FFMPEG_STREAM_ERROR')) {
+          if (sentPackets === 0 && !beforeHookRan && (encErr?.code === 'ENOENT' || encErr?.code === 'FFMPEG_STREAM_ERROR')) {
             logger?.warn?.(`[stackchan-gateway] bidirectional streaming TTS encoder unavailable, falling back: ${encErr?.message || encErr}`);
+            notifyFallbackOnce(null);
             return { handled: false, fallbackNeeded: true, sentPackets: 0, firstPacketMs: null, error: null };
           }
           return { handled: true, fallbackNeeded: false, sentPackets, firstPacketMs, error: encErr };
@@ -702,8 +722,11 @@ export function createBidirectionalTtsDownlinkSession({
 
         await feedPcm;
         if (producerError) {
-          if (sentPackets === 0 && !beforeHookRan && (producerError?.code === 'WS_OPEN_ERROR' || producerError?.code === 'WS_ERROR')) {
-            logger?.warn?.(`[stackchan-gateway] bidirectional 3.0 WS failed before audio, falling back: ${producerError?.message || producerError}`);
+          // Any pre-audio 3.0 WS failure (WS_CLOSED, ETIMEDOUT, WS_SEND_ERROR, auth/forbidden, empty audio)
+          // falls back cleanly in order to HTTP streaming / buffered TTS so the user never gets silence.
+          if (sentPackets === 0 && !beforeHookRan) {
+            logger?.warn?.(`[stackchan-gateway] bidirectional 3.0 WS failed before audio (${producerError?.code || 'ERR'}), falling back: ${producerError?.message || producerError}`);
+            notifyFallbackOnce(producerError);
             return { handled: false, fallbackNeeded: true, sentPackets: 0, firstPacketMs: null, error: producerError };
           }
           if (sentPackets > 0) {
@@ -713,6 +736,7 @@ export function createBidirectionalTtsDownlinkSession({
           return { handled: true, fallbackNeeded: false, sentPackets: 0, firstPacketMs, error: producerError };
         }
         if (sentPackets === 0 && !beforeHookRan && !aborted && !isStaleOrAborted()) {
+          notifyFallbackOnce(null);
           return { handled: false, fallbackNeeded: true, sentPackets: 0, firstPacketMs: null, error: null };
         }
         return { handled: true, fallbackNeeded: false, sentPackets, firstPacketMs, error: null };

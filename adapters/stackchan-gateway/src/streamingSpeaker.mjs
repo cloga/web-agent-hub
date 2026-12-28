@@ -105,26 +105,21 @@ export function createStreamingSpeaker({
   let activeStreamAbort = null;
   let bidiSentences = [];
   let bidiSubtitle = '';
+  let bidiHandedOff = false;
+  let bidiWaitBeforeWorker = null;
   const allowDirectStream = canUseDirectStreamingTts({ device, speechProvider, audioCodec });
   const bidi = canSynth && canUseBidirectionalTts({ device, speechProvider, audioCodec, voice })
     ? createBidirectionalTtsDownlinkSession({
+        ...downlinkOpts,
         device,
         synthOpts,
         speechProvider,
         audioCodec,
-        volume,
-        pacer,
-        encodeFrame: encodeStackChanFrame,
-        opusMsgType: STACKCHAN_MSG.OPUS,
         expectedAudioEpoch: () => audioEpoch,
-        signal: effectiveSignal,
-        pacing: downlinkPacing,
-        prebufferFrames: downlinkPrebufferFrames,
-        logger,
         onBeforeFirstPacket: async () => {
-          if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') return false;
+          if (bidiHandedOff || suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') return false;
           await runBeforeFirstSpeech();
-          if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') return false;
+          if (bidiHandedOff || suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') return false;
           ensureTtsStarted();
           if (isStaleEpoch()) return false;
           bidiSubtitle = bidiSentences[bidiSentences.length - 1] || '';
@@ -134,6 +129,15 @@ export function createStreamingSpeaker({
         onFirstPacket: ({ firstPacketMs }) => {
           if (ttsFirstMs === null && typeof firstPacketMs === 'number') ttsFirstMs = firstPacketMs;
           if (firstAudioAt === null) firstAudioAt = Date.now();
+        },
+        onFallbackNeeded: () => {
+          if (bidiHandedOff || startedTts || suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch()) return;
+          if (bidiSentences.length === 0) return;
+          handoffBidiPreAudio();
+          if (queue.length > 0) {
+            startWorkerIfNeeded();
+            notifyWorker();
+          }
         },
       })
     : null;
@@ -228,6 +232,12 @@ export function createStreamingSpeaker({
       try {
         while (true) {
           if (effectiveSignal.aborted || device?.conn?.readyState !== 'open') break;
+          if (bidiWaitBeforeWorker) {
+            const waitBidi = bidiWaitBeforeWorker;
+            bidiWaitBeforeWorker = null;
+            await waitBidi;
+            if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') break;
+          }
           if (queue.length === 0) {
             if (finishing || suppressMidTurnStreaming) break;
             await new Promise((resolve) => {
@@ -265,21 +275,14 @@ export function createStreamingSpeaker({
               activeStreamAbort = streamCtrl;
               try {
                 const streamOut = await streamDirectTtsToDevice({
+                  ...downlinkOpts,
                   device,
                   text: item.sentence,
                   synthOpts,
                   speechProvider,
                   audioCodec,
-                  volume,
-                  pacer,
-                  encodeFrame: encodeStackChanFrame,
-                  opusMsgType: STACKCHAN_MSG.OPUS,
                   expectedAudioEpoch: () => audioEpoch,
                   signal: streamCtrl.signal,
-                  pacing: downlinkPacing,
-                  prebufferFrames: downlinkPrebufferFrames,
-                  drain: false,
-                  logger,
                   onBeforeFirstPacket: async () => {
                     if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') return false;
                     await runBeforeFirstSpeech();
@@ -370,7 +373,10 @@ export function createStreamingSpeaker({
     })();
   }
 
-  function drainBidiFallbackToQueue() {
+  function handoffBidiPreAudio() {
+    if (bidiHandedOff) return;
+    bidiHandedOff = true;
+    bidi?.abort?.();
     if (bidiSentences.length === 0) return;
     const pending = bidiSentences.splice(0);
     for (let idx = 0; idx < pending.length; idx += 1) {
@@ -380,13 +386,31 @@ export function createStreamingSpeaker({
     }
   }
 
+  function schedulePostStartBidiDrain() {
+    if (bidiHandedOff || !bidi) return;
+    bidiHandedOff = true;
+    bidiWaitBeforeWorker = (async () => {
+      const r = await bidi.finish();
+      sentPackets += r.sentPackets;
+      if (typeof device.downlinkPackets === 'number') device.downlinkPackets += r.sentPackets;
+      if (bidiSubtitle && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
+        device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
+        bidiSubtitle = '';
+      }
+      if (bidiSentences.length > 0) {
+        spokenSentences += bidiSentences.length;
+        bidiSentences = [];
+      }
+    })();
+  }
+
   function pushToQueue(sentence) {
     if (!sentence || effectiveSignal.aborted) return 0;
     if (countAllocatedSentences() >= maxSentences) return 0;
     spokenChars += sentence.length + 1;
     const isFirstSentence = enqueuedSentences === 0;
     enqueuedSentences += 1;
-    if (bidi && !bidi.isUnavailable() && queue.length === 0 && inFlightCount === 0 && bidi.pushText(sentence)) {
+    if (bidi && !bidiHandedOff && !bidi.isUnavailable() && queue.length === 0 && inFlightCount === 0 && bidi.pushText(sentence)) {
       bidiSentences.push(sentence);
       if (startedTts && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
         if (bidiSubtitle) device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
@@ -395,8 +419,9 @@ export function createStreamingSpeaker({
       }
       return 1;
     }
-    if (bidiSentences.length > 0 && !startedTts) {
-      drainBidiFallbackToQueue();
+    if (!bidiHandedOff && bidi && bidi.hasSentText()) {
+      if (!startedTts) handoffBidiPreAudio();
+      else schedulePostStartBidiDrain();
     }
     if (isFirstSentence && allowDirectStream && canSynth) {
       queue.push({ sentence, streamDirect: true, prep: null });
@@ -542,28 +567,31 @@ export function createStreamingSpeaker({
       enqueueRawChunk(pendingRaw, { flush: true });
       pendingRaw = '';
     }
-    finishing = true;
-    if (bidi && bidi.hasSentText()) {
+    if (bidi && !bidiHandedOff && bidi.hasSentText()) {
       const bidiRes = await bidi.finish();
-      if (bidiRes.fallbackNeeded && bidiSentences.length > 0 && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch()) {
-        drainBidiFallbackToQueue();
-        startWorkerIfNeeded();
-      } else {
-        sentPackets += bidiRes.sentPackets;
-        if (typeof device.downlinkPackets === 'number') device.downlinkPackets += bidiRes.sentPackets;
-        if (bidiRes.error) recordTtsFailure(bidiRes.error);
-        if (bidiSubtitle && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
-          device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
-          bidiSubtitle = '';
-          spokenSentences += bidiSentences.length;
-        }
-        if (startedTts && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
-          await pacer.drain(effectiveSignal);
+      if (!bidiHandedOff) {
+        if (bidiRes.fallbackNeeded && bidiSentences.length > 0 && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch()) {
+          handoffBidiPreAudio();
+          startWorkerIfNeeded();
+        } else {
+          sentPackets += bidiRes.sentPackets;
+          if (typeof device.downlinkPackets === 'number') device.downlinkPackets += bidiRes.sentPackets;
+          if (bidiRes.error) recordTtsFailure(bidiRes.error);
+          if (bidiSubtitle && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
+            device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
+            bidiSubtitle = '';
+            spokenSentences += bidiSentences.length;
+            bidiSentences = [];
+          }
+          if (startedTts && !workerPromise && queue.length === 0 && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
+            await pacer.drain(effectiveSignal);
+          }
         }
       }
-    } else {
-      bidi?.abort?.();
+    } else if (bidi && !bidiHandedOff) {
+      bidi.abort();
     }
+    finishing = true;
     notifyWorker();
     if (workerPromise) await workerPromise;
     ensureTtsStopped();

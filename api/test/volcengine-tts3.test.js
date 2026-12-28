@@ -2,6 +2,18 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const Module = require('node:module');
+
+const origLoad = Module._load;
+Module._load = function (name) {
+  if (name === '@azure/functions') return { app: { http() {} } };
+  return origLoad.apply(this, arguments);
+};
+const { handlePostSpeechToken } = require('../src/functions/speech');
+Module._load = origLoad;
+
+const { MemoryStore } = require('../src/lib/store');
+const { encryptFields } = require('../src/lib/capabilityVault');
 const {
   SPEECH_VOICE_CATALOG,
   inferTtsProviderFromVoice,
@@ -18,18 +30,58 @@ test('SPEECH_VOICE_CATALOG and helpers support Volcengine 3.0 voices', () => {
   assert.ok(SPEECH_VOICE_CATALOG.volcengine.some((v) => v.id === 'multi_female_tuanzi_v3_uranus_bigtts'));
 });
 
-test('issueSpeechToken exposes tts3WsEndpoint and tts3HttpEndpoint for volcengine', async () => {
+test('issueSpeechToken and POST /api/speech/token route forward custom tts3WsEndpoint and tts3HttpEndpoint', async () => {
+  const customWs = 'wss://voice.cn-shanghai.volces.com/api/v3/text-to-speech';
+  const customHttp = 'https://voice.cn-shanghai.volces.com/api/v3/text-to-speech';
   const res = await issueSpeechToken(
     { provider: 'volcengine' },
     {
       env: {
         HUB_VOLCENGINE_API_KEY: 'test-volc-key',
+        HUB_VOLCENGINE_TTS3_WS_URL: customWs,
+        HUB_VOLCENGINE_TTS3_HTTP_URL: customHttp,
       },
     },
   );
   assert.equal(res.ok, true);
-  assert.equal(res.tts3WsEndpoint, 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech');
-  assert.equal(res.tts3HttpEndpoint, 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech');
+  assert.equal(res.tts3WsEndpoint, customWs);
+  assert.equal(res.tts3HttpEndpoint, customHttp);
+
+  const vaultSecret = 'test-vault-secret-0123456789abcdef';
+  const store = new MemoryStore();
+  await store.saveCapabilityVault(undefined, {
+    keys: {
+      volcengine_speech: {
+        keyId: 'volcengine_speech',
+        encrypted: encryptFields({ apiKey: 'test-volc-key', realtimeModel: 'seed-asr-realtime-2.0' }, vaultSecret),
+        updatedAt: '2026-12-29T00:00:00.000Z',
+        updatedBy: 'owner',
+        verified: {
+          ok: true,
+          checkedAt: '2026-12-29T00:00:00.000Z',
+          capabilities: { realtimeAsr: true, tts: true },
+        },
+      },
+    },
+  });
+  const fakeReq = {
+    headers: new Headers({ 'content-type': 'application/json', 'x-hub-host-token': 'host-secret' }),
+    json: async () => ({ provider: 'volcengine' }),
+    text: async () => JSON.stringify({ provider: 'volcengine' }),
+  };
+  const httpRes = await handlePostSpeechToken(fakeReq, {
+    store,
+    env: {
+      HUB_VAULT_KEY: vaultSecret,
+      HUB_HOST_TOKENS_JSON: JSON.stringify({ 'host-alpha': 'host-secret' }),
+      HUB_VOLCENGINE_TTS3_WS_URL: customWs,
+      HUB_VOLCENGINE_TTS3_HTTP_URL: customHttp,
+    },
+  });
+  assert.equal(httpRes.status, 200);
+  const body = httpRes.jsonBody || JSON.parse(httpRes.body);
+  assert.equal(body.tts3WsEndpoint, customWs);
+  assert.equal(body.tts3HttpEndpoint, customHttp);
 });
 
 test('synthesizeSpeech routes 3.0 voices to voice.cn-beijing.volces.com HTTP streaming and wraps wav', async () => {

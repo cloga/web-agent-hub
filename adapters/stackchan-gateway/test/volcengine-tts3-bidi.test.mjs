@@ -289,7 +289,54 @@ test('directSpeech & speechProvider route 3.0 voices to 3.0 HTTP/WS endpoints an
     wsImpl: MockWebSocket,
   });
 
-  // 1. Bidirectional 3.0 WS opens for 3.0 voice and returns null for 1.0/2.0 voice
+  // 1. Custom non-Beijing region endpoints from /api/speech/token are preserved end-to-end (no silent cn-beijing fallback)
+  MockWebSocket.instances = [];
+  const customRequests = [];
+  const customProvider = createHubSpeechProvider({
+    hubUrl: 'https://hub.example',
+    hostToken: 'ht',
+    speechProvider: 'volcengine',
+    ttsVoice: 'multi_female_tuanzi_v3_uranus_bigtts',
+    directSpeech: true,
+    fetchImpl: async (url) => {
+      customRequests.push(String(url));
+      if (String(url).includes('/api/speech/token')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            provider: 'volcengine',
+            token: 'volc-key',
+            ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+            tts3WsEndpoint: 'wss://voice.cn-shanghai.volces.com/api/v3/text-to-speech',
+            tts3HttpEndpoint: 'https://voice.cn-shanghai.volces.com/api/v3/text-to-speech',
+            expiresInSeconds: 600,
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => `{"event":"audio","audio":"${Buffer.alloc(320, 0x09).toString('base64')}"}\n`,
+      };
+    },
+    wsImpl: MockWebSocket,
+  });
+  const tokOut = await customProvider.issueToken({ provider: 'volcengine' });
+  assert.equal(tokOut.tts3WsEndpoint, 'wss://voice.cn-shanghai.volces.com/api/v3/text-to-speech');
+  assert.equal(tokOut.tts3HttpEndpoint, 'https://voice.cn-shanghai.volces.com/api/v3/text-to-speech');
+  const shBidi = await customProvider.openBidirectionalTtsStream({ voice: 'multi_female_tuanzi_v3_uranus_bigtts' });
+  assert.equal(
+    MockWebSocket.instances[0].url,
+    'wss://voice.cn-shanghai.volces.com/api/v3/text-to-speech/multi_female_tuanzi_v3_uranus_bigtts/streaming-input',
+  );
+  shBidi.abort();
+  const shHttp = await customProvider.synthesizeStream('上海节点', { voice: 'multi_female_tuanzi_v3_uranus_bigtts' });
+  for await (const _b of shHttp.chunks) { /* drain */ }
+  assert.ok(customRequests.includes('https://voice.cn-shanghai.volces.com/api/v3/text-to-speech/multi_female_tuanzi_v3_uranus_bigtts/streaming'));
+
+  // 2. Bidirectional 3.0 WS opens for 3.0 voice and returns null for 1.0/2.0 voice
+  MockWebSocket.instances = [];
   const bidi = await provider.openBidirectionalTtsStream({ voice: 'multi_female_tuanzi_v3_uranus_bigtts' });
   assert.ok(bidi && bidi.bidirectional === true);
   bidi.abort();
@@ -477,6 +524,150 @@ test('streamingSpeaker interrupts pre-warmed 3.0 WS on notifyTool and falls back
   assert.equal(synthOrder.length, 2);
   assert.match(synthOrder[0], /第一句/);
   assert.match(synthOrder[1], /第二句/);
+});
+
+test('streamingSpeaker mid-turn bidi fallback prevents duplicate audio, preserves subtitle order, avoids spurious ttsErrors, and falls back immediately on pre-audio WS close or null open', async () => {
+  // Case A: Pre-audio WS close (1000 idle timeout) falls back cleanly instead of producing silence
+  MockWebSocket.instances = [];
+  const devClose = makeOpenDevice();
+  let beforeSpeechCount = 0;
+  const closeSynths = [];
+  const spClose = {
+    configured: true,
+    getTtsProvider: () => 'volcengine',
+    getVoice: () => 'multi_female_tuanzi_v3_uranus_bigtts',
+    async openBidirectionalTtsStream({ signal }) {
+      return openVolcengineTts3BidirectionalSession({ apiKey: 'k', voice: 'multi_female_tuanzi_v3_uranus_bigtts', signal, wsImpl: MockWebSocket });
+    },
+    async synthesize(text) {
+      closeSynths.push(text);
+      return { audio: Buffer.from('OK'), contentType: 'audio/ogg' };
+    },
+  };
+  const speakerClose = createStreamingSpeaker({
+    device: devClose,
+    speechProvider: spClose,
+    audioCodec: { createPcmStreamEncoder: () => makeMockEncoder(), encodeAudioToOpus: async () => [Buffer.from([0x78, 0x01])] },
+    downlinkPacing: false,
+    onBeforeFirstSpeech: async () => { beforeSpeechCount += 1; },
+    logger: { info() {}, warn() {}, debug() {} },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const wsClose = MockWebSocket.instances[0];
+  wsClose.emitOpen();
+  wsClose.emitJson({ event: 'ready' });
+  speakerClose.pushDelta({ delta: '这是一句在预热连接断开后必须自动降级播报的句子。' });
+  await new Promise((r) => setTimeout(r, 10));
+  wsClose.close(1000, 'idle timeout');
+  const resClose = await speakerClose.finish('这是一句在预热连接断开后必须自动降级播报的句子。');
+  assert.equal(resClose.sentPackets, 1);
+  assert.equal(resClose.ttsErrors, 0);
+  assert.equal(closeSynths.length, 1);
+  assert.equal(beforeSpeechCount, 1);
+
+  // Case B: WS drops AFTER S1 started speaking -> S1 sentence_end closes BEFORE S2 sentence_start!
+  MockWebSocket.instances = [];
+  const devOrder = makeOpenDevice();
+  const spOrder = {
+    configured: true,
+    getTtsProvider: () => 'volcengine',
+    getVoice: () => 'multi_female_tuanzi_v3_uranus_bigtts',
+    async openBidirectionalTtsStream({ signal }) {
+      return openVolcengineTts3BidirectionalSession({ apiKey: 'k', voice: 'multi_female_tuanzi_v3_uranus_bigtts', signal, wsImpl: MockWebSocket });
+    },
+    async synthesize() { return { audio: Buffer.from('S2'), contentType: 'audio/ogg' }; },
+  };
+  const speakerOrder = createStreamingSpeaker({
+    device: devOrder,
+    speechProvider: spOrder,
+    audioCodec: { createPcmStreamEncoder: () => makeMockEncoder(), encodeAudioToOpus: async () => [Buffer.from([0x78, 0x02])] },
+    downlinkPacing: false,
+    logger: { info() {}, warn() {}, debug() {} },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const wsOrder = MockWebSocket.instances[0];
+  wsOrder.emitOpen();
+  wsOrder.emitJson({ event: 'ready' });
+  const s1 = '第一句话已经开始播放音频随后连接意外断开。';
+  const s2 = '第二句话足够长会在断开后走回退队列并且字幕必须严格顺序闭合。';
+  speakerOrder.pushDelta({ delta: s1 });
+  await new Promise((r) => setTimeout(r, 15));
+  wsOrder.emitJson({ event: 'audio', audio: Buffer.alloc(640, 0x11).toString('base64') });
+  while (devOrder.binaryFrames.length === 0) await new Promise((r) => setTimeout(r, 5));
+  wsOrder.emitError('network reset');
+  await new Promise((r) => setTimeout(r, 10));
+  speakerOrder.pushDelta({ delta: s2 });
+  const resOrder = await speakerOrder.finish(s1 + s2);
+  assert.equal(resOrder.ttsErrors, 0);
+  const wire = devOrder.jsonFrames.filter((m) => m.type === 'tts').map((m) => `${m.state}${m.text ? `:${m.text.slice(0, 3)}` : ''}`);
+  assert.deepEqual(wire, ['start', 'sentence_start:第一句', 'sentence_end:第一句', 'sentence_start:第二句', 'sentence_end:第二句', 'stop']);
+
+  // Case C: Pre-audio WS_ERROR on S1 + S2 fallback causes ZERO duplicate packets and ZERO spurious ttsErrors/lastError
+  MockWebSocket.instances = [];
+  const devClean = makeOpenDevice();
+  const diag = { lastError: '', lastTtsError: null };
+  const spClean = {
+    configured: true,
+    getTtsProvider: () => 'volcengine',
+    getVoice: () => 'multi_female_tuanzi_v3_uranus_bigtts',
+    async openBidirectionalTtsStream({ signal }) {
+      return openVolcengineTts3BidirectionalSession({ apiKey: 'k', voice: 'multi_female_tuanzi_v3_uranus_bigtts', signal, wsImpl: MockWebSocket });
+    },
+    async synthesize() { return { audio: Buffer.from('FB'), contentType: 'audio/ogg' }; },
+  };
+  const speakerClean = createStreamingSpeaker({
+    device: devClean,
+    speechProvider: spClean,
+    audioCodec: { createPcmStreamEncoder: () => makeMockEncoder(), encodeAudioToOpus: async () => [Buffer.from([0x78, 0x03])] },
+    downlinkPacing: false,
+    lastDiagnostics: diag,
+    logger: { info() {}, warn() {}, debug() {} },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const wsClean = MockWebSocket.instances[0];
+  wsClean.emitOpen();
+  wsClean.emitJson({ event: 'ready' });
+  speakerClean.pushDelta({ delta: '第一句话发送后在首包之前遇到连接错误。' });
+  await new Promise((r) => setTimeout(r, 10));
+  wsClean.emitError('socket hang up');
+  await new Promise((r) => setTimeout(r, 15));
+  speakerClean.pushDelta({ delta: '第二句话正常到达并走回退队列不产生任何误报。' });
+  const resClean = await speakerClean.finish('第一句话发送后在首包之前遇到连接错误。第二句话正常到达并走回退队列不产生任何误报。');
+  assert.equal(resClean.sentPackets, 2);
+  assert.equal(resClean.ttsErrors, 0);
+  assert.equal(diag.lastTtsError, null);
+  assert.equal(diag.lastError, '');
+
+  // Case D: Empty voice + openBidirectionalTtsStream returning null triggers immediate synthesis of S1 BEFORE finish()
+  const devImm = makeOpenDevice();
+  let synthStartedBeforeFinish = false;
+  const spImm = {
+    configured: true,
+    getTtsProvider: () => 'auto',
+    getVoice: () => '',
+    async openBidirectionalTtsStream() {
+      await new Promise((r) => setTimeout(r, 20));
+      return null;
+    },
+    async synthesize() {
+      synthStartedBeforeFinish = true;
+      return { audio: Buffer.from('IMM'), contentType: 'audio/ogg' };
+    },
+  };
+  const speakerImm = createStreamingSpeaker({
+    device: devImm,
+    speechProvider: spImm,
+    audioCodec: { createPcmStreamEncoder: () => makeMockEncoder(), encodeAudioToOpus: async () => [Buffer.from([0x78, 0x04])] },
+    downlinkPacing: false,
+    logger: { info() {}, warn() {}, debug() {} },
+  });
+  speakerImm.pushDelta({ delta: '空音色默认配置下首句必须立刻开始合成不能干等到结束。' });
+  const deadlineImm = Date.now() + 500;
+  while (!synthStartedBeforeFinish && Date.now() < deadlineImm) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(synthStartedBeforeFinish, true, 'S1 must start synthesizing before finish() when open returns null');
+  const resImm = await speakerImm.finish('空音色默认配置下首句必须立刻开始合成不能干等到结束。');
+  assert.equal(resImm.sentPackets, 1);
+  assert.equal(resImm.ttsErrors, 0);
 });
 
 test('voiceCommands and build-release include Volcengine 3.0 voices and volcengineTts3Ws.mjs', () => {
