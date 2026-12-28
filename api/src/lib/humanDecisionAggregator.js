@@ -16,6 +16,38 @@ const MAX_WO_CONTAINERS = 30;
 const WO_PER_CONTAINER_LIMIT = 60;
 const INTERNAL_SESSION_ROLES = new Set([VERIFIER_ROLE, LEAD_TRIAGE_ROLE, ROUTED_FOLLOWUP_ROLE]);
 const DECISION_WO_STATUSES = new Set(['blocked', 'escalated', 'waiting']);
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+const WORK_ORDER_L3_OPTIONS = Object.freeze([
+  Object.freeze({ id: 'approve', label: '批准合并 (绑定 SHA)', style: 'primary' }),
+  Object.freeze({ id: 'rework', label: '退回修改', style: 'danger' }),
+]);
+
+function buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, createdAt) {
+  const headSha = prMeta?.headSha || '';
+  if (category === 'l3_merge' && FULL_SHA_RE.test(headSha) && woId && sourceSessionId) {
+    const expectedDecisionVersion = Number.isInteger(wo.humanDecisionVersion)
+      ? wo.humanDecisionVersion
+      : (Number.isInteger(wo.decisionVersion)
+        ? wo.decisionVersion
+        : (Array.isArray(wo.humanDecisions) ? wo.humanDecisions.length : 0));
+    return {
+      readOnlyActions: false,
+      options: WORK_ORDER_L3_OPTIONS.map((o) => ({ ...o })),
+      actionTarget: {
+        kind: 'work_order_l3',
+        roomId: sourceSessionId,
+        workOrderId: woId,
+        headSha,
+        expectedUpdatedAt: String(wo.updatedAt || createdAt),
+        expectedDecisionVersion,
+      },
+    };
+  }
+  return {
+    readOnlyActions: true,
+    options: [],
+  };
+}
 
 function cleanText(raw, maxLen = 400) {
   return typeof raw === 'string'
@@ -128,6 +160,7 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso) {
         d.summary || d.reason || d.prompt || wo.resultSummary || wo.resultPreview || '工单等待你拍板确认',
         400,
       );
+      const prMeta = extractPrMeta(wo, d);
       out.push({
         id: `wo_dec_${woId}_${dId}`.slice(0, 120),
         status: 'pending',
@@ -138,9 +171,8 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso) {
         sourceSessionTitle,
         sourceKind: 'work_order',
         workOrderId: woId,
-        readOnlyActions: true,
-        options: [],
-        ...extractPrMeta(wo, d),
+        ...buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, createdAt),
+        ...prMeta,
         createdAt: safeIso(d.createdAt || wo.updatedAt, createdAt),
         updatedAt: createdAt,
       });
@@ -157,19 +189,20 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso) {
     400,
   );
   const isL3 = Boolean(wo.riskTier === 'L3' || /l3|merge/i.test(`${woTitle} ${summary}`));
+  const category = isL3 ? 'l3_merge' : 'other';
+  const prMeta = extractPrMeta(wo);
   out.push({
     id: `wo_att_${woId}`.slice(0, 120),
     status: 'pending',
-    category: isL3 ? 'l3_merge' : 'other',
+    category,
     title: woTitle,
     summary,
     sourceSessionId,
     sourceSessionTitle,
     sourceKind: 'work_order',
     workOrderId: woId,
-    readOnlyActions: true,
-    options: [],
-    ...extractPrMeta(wo),
+    ...buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, createdAt),
+    ...prMeta,
     createdAt,
     updatedAt: createdAt,
   });

@@ -568,3 +568,234 @@ test('HTTP routes support host-session create, member ACLs, resolve write-back, 
   assert.equal(orphanResolve.jsonBody.writeBackOk, false);
   assert.equal(orphanResolve.jsonBody.decision.status, 'resolved');
 });
+
+test('Phase 1: approvalId/hostId persistence, dedup, member resolve dispatches turn.approval_decision, and host sync-close skips write-back/dispatch', async (t) => {
+  const env = {
+    HUB_SESSION_SECRET: 'test-only-decisions-approval-secret',
+    HUB_MEMBERS_JSON: JSON.stringify([
+      { role: 'owner', memberId: 'owner', displayName: 'Owner' },
+      { role: 'family', memberId: 'alice', displayName: 'Alice' },
+    ]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({
+      'host-a': 'token-a',
+      'host-b': 'token-b',
+    }),
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const prev = process.env[key];
+    process.env[key] = value;
+    t.after(() => (prev === undefined ? delete process.env[key] : (process.env[key] = prev)));
+  }
+
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+
+  await store.createSession({
+    sessionId: 'sess_approval',
+    memberId: 'alice',
+    hostId: 'host-a',
+    title: 'Approval Sync Session',
+  });
+
+  const aliceHeaders = { cookie: `hub_session=${signSessionToken('alice')}` };
+  const hostAHeaders = { 'x-hub-host-id': 'host-a', 'x-hub-host-token': 'token-a' };
+  const hostBHeaders = { 'x-hub-host-id': 'host-b', 'x-hub-host-token': 'token-b' };
+
+  const approvalOptions = [
+    { id: 'allowed-once', label: '允许一次', style: 'primary' },
+    { id: 'rejected', label: '拒绝', style: 'danger' },
+  ];
+
+  // Create approval-bound decision via host token -> persists approvalId and auto-fills hostId
+  const created1 = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_approval',
+      sourceTurnId: 'turn_ap_1',
+      approvalId: 'apr_001',
+      title: 'Run shell command',
+      summary: 'rm -rf dist',
+      category: 'host_action',
+      options: approvalOptions,
+    }),
+  });
+  assert.equal(created1.status, 201);
+  assert.equal(created1.jsonBody.decision.approvalId, 'apr_001');
+  assert.equal(created1.jsonBody.decision.hostId, 'host-a');
+
+  // Duplicate call with same approvalId deduplicates cleanly -> 200
+  const created1Dup = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_approval',
+      approvalId: 'apr_001',
+      title: 'Run shell command (retry)',
+      summary: 'rm -rf dist',
+      category: 'host_action',
+      options: approvalOptions,
+    }),
+  });
+  assert.equal(created1Dup.status, 200);
+  assert.equal(created1Dup.jsonBody.decision.decisionId, created1.jsonBody.decision.decisionId);
+
+  // Distinct approvalId with same title in same session does NOT falsely deduplicate
+  const created2 = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_approval',
+      sourceTurnId: 'turn_ap_2',
+      approvalId: 'apr_002',
+      title: 'Run shell command',
+      summary: 'npm publish',
+      category: 'host_action',
+      options: approvalOptions,
+    }),
+  });
+  assert.equal(created2.status, 201);
+  assert.notEqual(created2.jsonBody.decision.decisionId, created1.jsonBody.decision.decisionId);
+
+  // Member resolves apr_001 with allowed-once -> dispatches turn.approval_decision to host:host-a
+  const dispatched = [];
+  const fakeSendToGroup = async (args) => {
+    dispatched.push(args);
+    return { sent: true, status: 202 };
+  };
+  const resolveMember = await handleResolveHumanDecision(
+    {
+      headers: aliceHeaders,
+      params: { decisionId: created1.jsonBody.decision.decisionId },
+      json: async () => ({ optionId: 'allowed-once' }),
+    },
+    { sendToGroupImpl: fakeSendToGroup },
+  );
+  assert.equal(resolveMember.status, 200);
+  assert.equal(resolveMember.jsonBody.approvalDispatched, true);
+  assert.equal(resolveMember.jsonBody.writeBackOk, true);
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].group, 'host:host-a');
+  assert.equal(dispatched[0].message.type, 'turn.approval_decision');
+  assert.equal(dispatched[0].message.sessionId, 'sess_approval');
+  assert.equal(dispatched[0].message.hostId, 'host-a');
+  assert.equal(dispatched[0].message.turnId, 'turn_ap_1');
+  assert.deepEqual(dispatched[0].message.payload, {
+    approvalId: 'apr_001',
+    decision: 'allowed-once',
+    fromInbox: true,
+  });
+
+  const msgsBeforeSyncClose = await store.listMessages('sess_approval');
+  assert.equal(msgsBeforeSyncClose.length, 1);
+
+  // Wrong host cannot sync-close -> 401
+  const wrongHostSync = await handleResolveHumanDecision(
+    {
+      headers: hostBHeaders,
+      params: { decisionId: created2.jsonBody.decision.decisionId },
+      json: async () => ({ sessionId: 'sess_approval', optionId: 'rejected' }),
+    },
+    { sendToGroupImpl: fakeSendToGroup },
+  );
+  assert.equal(wrongHostSync.status, 401);
+
+  // Host-authenticated sync-close resolves without write-back or re-dispatching turn.approval_decision
+  const hostSync = await handleResolveHumanDecision(
+    {
+      headers: hostAHeaders,
+      params: { decisionId: created2.jsonBody.decision.decisionId },
+      json: async () => ({ sessionId: 'sess_approval', optionId: 'rejected' }),
+    },
+    { sendToGroupImpl: fakeSendToGroup },
+  );
+  assert.equal(hostSync.status, 200);
+  assert.equal(hostSync.jsonBody.ok, true);
+  assert.equal(hostSync.jsonBody.alreadyResolved, false);
+  assert.equal(hostSync.jsonBody.writeBackOk, false);
+  assert.equal(hostSync.jsonBody.approvalDispatched, false);
+  assert.equal(hostSync.jsonBody.decision.status, 'resolved');
+  assert.equal(hostSync.jsonBody.decision.chosenOption.id, 'rejected');
+  assert.equal(dispatched.length, 1);
+  assert.equal((await store.listMessages('sess_approval')).length, 1);
+});
+
+test('Phase 2: Aggregator emits actionable work_order_l3 metadata for 40-char SHA L3 work orders only', async () => {
+  const { collectDerivedPendingDecisions } = require('../src/lib/humanDecisionAggregator');
+  const now = Date.parse('2026-12-28T15:00:00.000Z');
+  const updatedIso = new Date(now - 1000).toISOString();
+  const fullSha = 'abcdef1234567890abcdef1234567890abcdef12';
+  const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
+  const fakeStore = {
+    async listSessionsForMember() {
+      return [
+        { sessionId: 's_chief', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, title: 'Chief', updatedAt: new Date(now).toISOString() },
+      ];
+    },
+    async listHosts() { return []; },
+    async listAgentNodes() { return [{ agentId: 'host-a', allowedMembers: ['owner'] }]; },
+    async listWorkOrders() {
+      return [
+        {
+          workOrderId: 'wo_l3_ready',
+          roomId: 's_chief',
+          hostId: 'host-a',
+          title: 'L3 Merge PR #101',
+          status: 'waiting',
+          riskTier: 'L3',
+          prNumber: 101,
+          headSha: fullSha,
+          humanDecisionVersion: 3,
+          updatedAt: updatedIso,
+        },
+        {
+          workOrderId: 'wo_l3_short_sha',
+          roomId: 's_chief',
+          hostId: 'host-a',
+          title: 'L3 Merge PR #102',
+          status: 'waiting',
+          riskTier: 'L3',
+          prNumber: 102,
+          headSha: 'abcdef12',
+          updatedAt: updatedIso,
+        },
+        {
+          workOrderId: 'wo_non_l3_blocked',
+          roomId: 's_chief',
+          hostId: 'host-a',
+          title: 'Regular blocked order',
+          status: 'blocked',
+          blockedReason: 'Need VPN',
+          headSha: fullSha,
+          updatedAt: updatedIso,
+        },
+      ];
+    },
+  };
+
+  const derived = await collectDerivedPendingDecisions(fakeStore, member, { now });
+  assert.equal(derived.length, 3);
+
+  const l3Ready = derived.find((d) => d.workOrderId === 'wo_l3_ready');
+  assert.equal(l3Ready.readOnlyActions, false);
+  assert.deepEqual(l3Ready.options, [
+    { id: 'approve', label: '批准合并 (绑定 SHA)', style: 'primary' },
+    { id: 'rework', label: '退回修改', style: 'danger' },
+  ]);
+  assert.deepEqual(l3Ready.actionTarget, {
+    kind: 'work_order_l3',
+    roomId: 's_chief',
+    workOrderId: 'wo_l3_ready',
+    headSha: fullSha,
+    expectedUpdatedAt: updatedIso,
+    expectedDecisionVersion: 3,
+  });
+
+  const l3Short = derived.find((d) => d.workOrderId === 'wo_l3_short_sha');
+  assert.equal(l3Short.readOnlyActions, true);
+  assert.deepEqual(l3Short.options, []);
+  assert.equal(l3Short.actionTarget, undefined);
+
+  const nonL3 = derived.find((d) => d.workOrderId === 'wo_non_l3_blocked');
+  assert.equal(nonL3.readOnlyActions, true);
+  assert.deepEqual(nonL3.options, []);
+  assert.equal(nonL3.actionTarget, undefined);
+});

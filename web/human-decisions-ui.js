@@ -385,6 +385,41 @@
           actions.appendChild(goBtn);
         }
         if (actions.childNodes.length > 0) card.appendChild(actions);
+      } else if (decision.actionTarget && decision.actionTarget.kind === 'work_order_l3') {
+        const isSubmitting = state.submittingIds.has(decisionId);
+        const options = Array.isArray(decision.options) ? decision.options.slice(0, 3) : [];
+
+        for (const opt of options) {
+          if (!opt || !opt.id) continue;
+          const optBtn = document.createElement('button');
+          optBtn.type = 'button';
+          let btnClass = 'hd-btn';
+          if (opt.style === 'primary') btnClass += ' hd-btn-primary';
+          else if (opt.style === 'danger') btnClass += ' hd-btn-danger';
+          optBtn.className = btnClass;
+          optBtn.textContent = opt.label || String(opt.id);
+          optBtn.disabled = isSubmitting;
+          optBtn.setAttribute('data-option-id', String(opt.id));
+          optBtn.addEventListener('click', () => {
+            resolveWorkOrderL3Decision(decision, opt);
+          });
+          actions.appendChild(optBtn);
+        }
+
+        if (decision.sourceSessionId) {
+          const goBtn = document.createElement('button');
+          goBtn.type = 'button';
+          goBtn.className = 'hd-btn';
+          goBtn.textContent = '前往会话';
+          goBtn.disabled = isSubmitting;
+          goBtn.setAttribute('data-action', 'jump-session');
+          goBtn.addEventListener('click', () => {
+            jumpToSourceSession(decision.sourceSessionId);
+          });
+          actions.appendChild(goBtn);
+        }
+
+        if (actions.childNodes.length > 0) card.appendChild(actions);
       } else {
         const isSubmitting = state.submittingIds.has(decisionId);
         const options = Array.isArray(decision.options) ? decision.options.slice(0, 3) : [];
@@ -470,10 +505,12 @@
     }
   }
 
-  async function refresh() {
+  async function refresh({ silent = false } = {}) {
     if (typeof root.fetch !== 'function') return null;
-    state.loading = true;
-    if (state.open) renderDrawer();
+    if (!silent) {
+      state.loading = true;
+      if (state.open) renderDrawer();
+    }
     try {
       const res = await root.fetch('/api/decisions?status=all', {
         method: 'GET',
@@ -498,7 +535,70 @@
     } catch {
       return null;
     } finally {
-      state.loading = false;
+      if (!silent) {
+        state.loading = false;
+      }
+      if (state.open) renderDrawer();
+    }
+  }
+
+  async function resolveWorkOrderL3Decision(decision, opt) {
+    const decisionId = getDecisionId(decision);
+    const target = decision && decision.actionTarget;
+    if (
+      !decisionId
+      || !target
+      || !target.workOrderId
+      || state.submittingIds.has(decisionId)
+      || typeof root.fetch !== 'function'
+    ) {
+      return null;
+    }
+
+    state.submittingIds.add(decisionId);
+    if (state.open) renderDrawer();
+
+    const optId = opt && opt.id ? String(opt.id) : 'rework';
+    const action = optId === 'approve' ? 'approve' : 'rework';
+    const idempotencyKey = `hd_wo_${target.workOrderId}_${optId}_${Date.now()}`;
+    const payload = {
+      roomId: target.roomId,
+      action,
+      approvedHeadSha: action === 'approve' ? (target.headSha || decision.headSha) : undefined,
+      expectedUpdatedAt: target.expectedUpdatedAt,
+      expectedDecisionVersion: target.expectedDecisionVersion,
+      idempotencyKey,
+      note: '',
+    };
+
+    try {
+      const res = await root.fetch(`/api/super-master/work-orders/${encodeURIComponent(target.workOrderId)}/decision`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = res ? await res.json().catch(() => null) : null;
+      if (!res || !res.ok || !data || data.ok === false) {
+        setFeedback('error', (data && data.error) || '提交 L3 工单决策失败，请稍后重试');
+        await refresh({ silent: true });
+        return null;
+      }
+
+      setFeedback(
+        'success',
+        action === 'approve' ? '已批准 L3 合并（SHA 校验通过）' : '已退回工单修改'
+      );
+      await refresh({ silent: true });
+      return data;
+    } catch {
+      setFeedback('error', '网络异常，提交 L3 工单决策失败');
+      return null;
+    } finally {
+      state.submittingIds.delete(decisionId);
       if (state.open) renderDrawer();
     }
   }

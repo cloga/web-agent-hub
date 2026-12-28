@@ -387,3 +387,159 @@ test('HumanDecisionsUi caps badge text at 99+ when pendingCount > 99', async () 
   assert.equal(h.badge.textContent, '99+');
   assert.equal(h.badge.classList.contains('hidden'), false);
 });
+
+test('HumanDecisionsUi handles work_order_l3 one-click SHA-bound approval, conflict refresh, and readOnlyActions jump', async () => {
+  const requests = [];
+  const fullSha = '1234567890abcdef1234567890abcdef12345678';
+  let currentDecisions = [
+    {
+      decisionId: 'wo_dec_1',
+      title: 'L3 Merge Approval for PR #1102',
+      summary: 'Protected path touched; requires SHA-bound owner approval.',
+      category: 'l3_merge',
+      sourceSessionId: 's_chief_room',
+      prUrl: 'https://github.com/cloga/web-agent-hub/pull/1102',
+      prNumber: 1102,
+      headSha: fullSha,
+      status: 'pending',
+      options: [
+        { id: 'approve', label: '批准合并 (绑定 SHA)', style: 'primary' },
+        { id: 'rework', label: '退回修改', style: 'danger' },
+      ],
+      actionTarget: {
+        kind: 'work_order_l3',
+        workOrderId: 'wo_42',
+        roomId: 'room_chief_1',
+        headSha: fullSha,
+        expectedUpdatedAt: '2026-12-28T14:00:00.000Z',
+        expectedDecisionVersion: 3,
+      },
+    },
+    {
+      decisionId: 'ro_dec_1',
+      title: 'Read-only derived decision',
+      summary: 'Needs interactive handling inside source session.',
+      category: 'host_action',
+      sourceSessionId: 's_readonly_origin',
+      status: 'pending',
+      readOnlyActions: true,
+      options: [{ id: 'confirm', label: '确认', style: 'primary' }],
+    },
+  ];
+
+  let nextDecisionResponse = { ok: true, status: 200, body: { ok: true } };
+
+  const fetchMock = async (url, init = {}) => {
+    const req = { url, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null };
+    requests.push(req);
+    if (url === '/api/decisions?status=all') {
+      return {
+        ok: true,
+        async json() {
+          const pendingCount = currentDecisions.filter((d) => d.status === 'pending').length;
+          return { ok: true, pendingCount, decisions: currentDecisions };
+        },
+      };
+    }
+    if (url === '/api/super-master/work-orders/wo_42/decision') {
+      const resp = nextDecisionResponse;
+      if (resp.ok) {
+        currentDecisions = currentDecisions.map((d) => (
+          d.decisionId === 'wo_dec_1' ? { ...d, status: 'resolved', chosenOption: { id: 'approve', label: '批准合并 (绑定 SHA)' } } : d
+        ));
+      }
+      return {
+        ok: resp.ok,
+        status: resp.status,
+        async json() {
+          return resp.body;
+        },
+      };
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  const h = createHarness(fetchMock);
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+  const woCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_dec_1')[0];
+  assert.ok(woCard, 'work_order_l3 card should be rendered');
+
+  const woApproveBtn = woCard.findAll((n) => n.getAttribute('data-option-id') === 'approve')[0];
+  const woReworkBtn = woCard.findAll((n) => n.getAttribute('data-option-id') === 'rework')[0];
+  const woJumpBtn = woCard.findAll((n) => n.getAttribute('data-action') === 'jump-session')[0];
+  const woDismissBtns = woCard.findAll((n) => n.getAttribute('data-action') === 'dismiss');
+  assert.ok(woApproveBtn, 'approve button should be rendered');
+  assert.ok(woReworkBtn, 'rework button should be rendered');
+  assert.ok(woJumpBtn, 'secondary jump button should be rendered for work_order_l3');
+  assert.equal(woJumpBtn.textContent, '前往会话');
+  assert.equal(woDismissBtns.length, 0, 'work_order_l3 card must not render standalone dismiss button');
+
+  // Verify HTTP 409 error shows server error and refreshes inbox
+  nextDecisionResponse = {
+    ok: false,
+    status: 409,
+    body: { ok: false, error: 'SHA mismatch: PR head has moved' },
+  };
+  const refreshesBefore409 = requests.filter((r) => r.url === '/api/decisions?status=all').length;
+  woReworkBtn.click();
+  await new Promise((r) => setImmediate(r));
+
+  const reworkReq = requests.find((r) => r.url === '/api/super-master/work-orders/wo_42/decision');
+  assert.ok(reworkReq, 'POST to work-order decision endpoint should be sent');
+  assert.equal(reworkReq.method, 'POST');
+  assert.equal(reworkReq.body.action, 'rework');
+  assert.equal(reworkReq.body.approvedHeadSha, undefined);
+  assert.equal(reworkReq.body.roomId, 'room_chief_1');
+  assert.equal(reworkReq.body.expectedUpdatedAt, '2026-12-28T14:00:00.000Z');
+  assert.equal(reworkReq.body.expectedDecisionVersion, 3);
+  assert.match(reworkReq.body.idempotencyKey, /^hd_wo_wo_42_rework_\d+$/);
+  assert.equal(h.api.getState().feedback?.type, 'error');
+  assert.equal(h.api.getState().feedback?.text, 'SHA mismatch: PR head has moved');
+  assert.ok(
+    requests.filter((r) => r.url === '/api/decisions?status=all').length > refreshesBefore409,
+    'inbox should refresh after 409 conflict'
+  );
+
+  // Verify successful approve posts 40-char SHA and refreshes inbox
+  nextDecisionResponse = { ok: true, status: 200, body: { ok: true } };
+  const woCardAfter409 = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_dec_1')[0];
+  const approveBtnAfter409 = woCardAfter409.findAll((n) => n.getAttribute('data-option-id') === 'approve')[0];
+  const refreshesBeforeApprove = requests.filter((r) => r.url === '/api/decisions?status=all').length;
+  approveBtnAfter409.click();
+  await new Promise((r) => setImmediate(r));
+
+  const decisionPosts = requests.filter((r) => r.url === '/api/super-master/work-orders/wo_42/decision');
+  assert.equal(decisionPosts.length, 2);
+  const approveReq = decisionPosts[1];
+  assert.equal(approveReq.body.roomId, 'room_chief_1');
+  assert.equal(approveReq.body.action, 'approve');
+  assert.equal(approveReq.body.approvedHeadSha, fullSha);
+  assert.equal(approveReq.body.approvedHeadSha.length, 40);
+  assert.equal(approveReq.body.expectedUpdatedAt, '2026-12-28T14:00:00.000Z');
+  assert.equal(approveReq.body.expectedDecisionVersion, 3);
+  assert.match(approveReq.body.idempotencyKey, /^hd_wo_wo_42_approve_\d+$/);
+  assert.equal(approveReq.body.note, '');
+  assert.equal(h.api.getState().feedback?.type, 'success');
+  assert.equal(h.api.getState().feedback?.text, '已批准 L3 合并（SHA 校验通过）');
+  assert.ok(
+    requests.filter((r) => r.url === '/api/decisions?status=all').length > refreshesBeforeApprove,
+    'inbox should refresh after approval'
+  );
+  assert.equal(h.api.getState().pendingCount, 1);
+
+  // Verify readOnlyActions: true item renders 前往会话处理 and jumps to sourceSessionId
+  const roCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'ro_dec_1')[0];
+  assert.ok(roCard, 'readOnlyActions card should be rendered');
+  assert.equal(roCard.findAll((n) => n.getAttribute('data-action') === 'dismiss').length, 0);
+  const roGoBtn = roCard.findAll((n) => n.getAttribute('data-action') === 'jump-session')[0];
+  assert.ok(roGoBtn, '前往会话处理 button should be rendered');
+  assert.equal(roGoBtn.textContent, '前往会话处理');
+  roGoBtn.click();
+  assert.equal(h.dispatchedWindowEvents.at(-1).type, 'wah:select-session');
+  assert.equal(h.dispatchedWindowEvents.at(-1).detail.sessionId, 's_readonly_origin');
+  assert.deepEqual(h.sidebarSessionClicks.at(-1), 's_readonly_origin');
+  assert.equal(h.api.getState().open, false);
+});
