@@ -19,7 +19,7 @@ import { buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.
 import { createAutoListenVad } from './vad.mjs';
 import { createAudioFocusManager, AUDIO_CHANNELS } from './audioFocus.mjs';
 import { getVoiceCommandCatalog, parseLayer1VoiceCommand, executeLayer1VoiceCommand, dispatchTurnWithPhaseFollow, maybeAutoRolloverAfterTurn } from './voiceCommands.mjs';
-import { parseAllowedMacSet, checkStageRequestAuth, checkDeviceWsAuth, checkControlRequestAuth, createGatewayHttpHandler } from './httpHelpers.mjs';
+import { parseAllowedMacSet, checkStageRequestAuth, checkDeviceWsAuth, checkControlRequestAuth, createGatewayHttpHandler, createRelayHandoffController } from './httpHelpers.mjs';
 import { PIPELINE_MODES, normalizePipelineMode, extractRequestedPipelineMode, createPipelineModeController } from './pipelineMode.mjs';
 
 export { PIPELINE_MODES };
@@ -54,7 +54,7 @@ export function createStackChanGateway(options = {}) {
     lanUrl = '',
     version = '0.1.0', firmwareVersion = '', firmwareUrl = '', firmwareForce = false, getCachedFirmware = null, audioCodec = null,
     voicePromptHint = true,
-    pipelineMode = 'agent', vad = null, downlinkPacing = true, downlinkPrebufferFrames = 3,
+    pipelineMode = 'agent', vad = null, downlinkPacing = true, downlinkPrebufferFrames = 3, handoffPostTurnDelayMs = 800,
     updateStatus = null, getUpdateStatus = null, logger = console,
   } = options;
 
@@ -171,6 +171,7 @@ export function createStackChanGateway(options = {}) {
       werewolf: werewolf.getState(),
       stage: stage.getState(),
       cachedFirmware: (() => { const c = typeof getCachedFirmware === 'function' ? getCachedFirmware() : null; return c ? { version: c.version, sha256: c.sha256, size: c.size } : null; })(),
+      relayRouting: relayHandoff.getState(),
       updateStatus: typeof getUpdateStatus === 'function' ? getUpdateStatus() : updateStatus,
     };
   }
@@ -338,7 +339,7 @@ export function createStackChanGateway(options = {}) {
 
   function unbindWerewolf() {
     const res = werewolf.unbindGame();
-    clearWerewolfUi();
+    clearWerewolfUi(); relayHandoff.schedulePostTurn('werewolf_end');
     return res;
   }
 
@@ -408,7 +409,7 @@ export function createStackChanGateway(options = {}) {
     }
     if (device.conn.readyState === 'open') {
       device.conn.sendJson(buildTtsState('stop'));
-      if (setIdle && !device.listening && !device.activeTurnAbort) hardwareCtrl.setFeedbackState(device, 'idle');
+      if (setIdle && !device.listening && !device.activeTurnAbort) { hardwareCtrl.setFeedbackState(device, 'idle'); relayHandoff.schedulePostTurn('abort'); }
     } else if (!device.activeTurnAbort) hardwareCtrl.stopPulse(device);
   }
 
@@ -441,7 +442,7 @@ export function createStackChanGateway(options = {}) {
         return;
       }
       if (device.conn.readyState === 'open') hardwareCtrl.setFeedbackState(device, 'idle');
-      releaseDialogFocus(device, 'no_speech');
+      releaseDialogFocus(device, 'no_speech'); relayHandoff.schedulePostTurn('no_speech');
       return;
     }
 
@@ -588,7 +589,7 @@ export function createStackChanGateway(options = {}) {
         hardwareCtrl.stopPulse(device);
         device.activeTurnAbort = null;
         device.activeTurnSessionId = '';
-        if (!device.listening) releaseDialogFocus(device, 'turn_end');
+        if (!device.listening) { releaseDialogFocus(device, 'turn_end'); relayHandoff.schedulePostTurn('post_turn'); }
       }
     }
   }
@@ -700,6 +701,7 @@ export function createStackChanGateway(options = {}) {
     }
   }
 
+  const relayHandoff = createRelayHandoffController({ devices, rebootDevice: (d) => hardwareCtrl.rebootDevice(d), isBusy: () => werewolf.isActive(), postTurnDelayMs: handoffPostTurnDelayMs, logger });
   const checkStageAuth = (req, url) => checkStageRequestAuth(req, url, { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl });
   const checkControlAuth = (req, res) => checkControlRequestAuth(req, res, { controlToken: cleanControlToken });
 
@@ -712,7 +714,7 @@ export function createStackChanGateway(options = {}) {
     capturePhoto, emoteMove, moveHead, setLed, speakerProfiles,
     onVisionUpload: (jpeg) => visionBuffer.push(jpeg, { deviceId: 'mcp-camera' }),
     checkStageAuth, checkControlAuth,
-    otaConfig: { otaToken: cleanOtaToken, allowedMacSet, publicBaseUrl: cleanPublicBaseUrl, lanUrl, host, port, deviceToken: cleanDeviceToken, version, firmwareVersion, firmwareUrl, firmwareForce, getCachedFirmware, logger },
+    otaConfig: { otaToken: cleanOtaToken, allowedMacSet, publicBaseUrl: cleanPublicBaseUrl, lanUrl, host, port, deviceToken: cleanDeviceToken, version, firmwareVersion, firmwareUrl, firmwareForce, getCachedFirmware, getRelayRouting: relayHandoff.getState, onStandbyOtaRedirect: relayHandoff.clearPending, onOtaDownloadIdle: () => relayHandoff.schedulePostTurn('ota_download_end'), logger },
   });
 
   const httpServer = http.createServer((req, res) => { void handleHttpRequest(req, res); });
@@ -779,7 +781,7 @@ export function createStackChanGateway(options = {}) {
   });
 
   const stop = () => new Promise((resolve) => {
-    lanPresence.stop();
+    relayHandoff.stop(); lanPresence.stop();
     for (const dev of devices.values()) { stopDeviceVad(dev); abortDeviceAsr(dev); }
     hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close(); wss.close();
     if (!httpServer.listening) return resolve();
@@ -787,7 +789,7 @@ export function createStackChanGateway(options = {}) {
   });
 
   return {
-    start, stop, getStatus, getSpeechProvider, setSpeechProvider, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, bindSession, bindCompute,
+    start, stop, getStatus, getSpeechProvider, setSpeechProvider, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
     speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf,
     stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
     stageShow, stageControl, getStageState: stage.getState,

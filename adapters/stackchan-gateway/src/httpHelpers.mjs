@@ -336,6 +336,7 @@ export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) 
     } else {
       logger?.warn?.(`[stackchan-ota] download ${outcome} /xiaozhi/ota/app.bin from=${client} v=${cached.version} bytes=${bytesSent}/${stat.size} elapsed=${elapsedMs}ms${detail ? ` err=${sanitizeLogField(detail, 120)}` : ''}`);
     }
+    if (activeOtaDownloads === 0 && typeof otaConfig.onOtaDownloadIdle === 'function') otaConfig.onOtaDownloadIdle();
   };
   stream.on('data', (chunk) => { bytesSent += chunk.length; });
   res.once('finish', () => release('completed'));
@@ -365,11 +366,28 @@ export async function handleXiaozhiOtaRequest(req, res, reqUrl, {
   firmwareUrl = '',
   firmwareForce = false,
   getCachedFirmware = null,
+  getRelayRouting = null,
+  onStandbyOtaRedirect = null,
   logger = console,
 } = {}) {
   if (!checkOtaRequestAuth(req, res, reqUrl, { otaToken, allowedMacSet, logger, endpoint: '/xiaozhi/ota/' })) return;
   const method = String(req.method || 'GET').toUpperCase();
   const bodyMeta = method === 'POST' ? await drainOtaRequestBody(req) : { bytes: 0, currentVersion: '' };
+  const routing = typeof getRelayRouting === 'function' ? getRelayRouting() : null;
+  if (routing?.otaStandby === true) {
+    if (typeof onStandbyOtaRedirect === 'function') onStandbyOtaRedirect();
+    const client = formatClientAddr(req);
+    const deviceId = sanitizeLogField(req.headers['device-id'] || '', 32);
+    const targetTag = sanitizeLogField(routing.selectedRelayHostId || routing.selectedRelayDeviceId || routing.relayMode || 'primary', 64);
+    logger?.log?.(`[stackchan-ota] standby 503 ${method} /xiaozhi/ota/ from=${client}${deviceId ? ` device=${deviceId}` : ''} -> fallback to primary OTA (selected=${targetTag})`);
+    return sendJson(res, 503, {
+      ok: false,
+      standby: true,
+      error: 'Relay is in standby mode; fall back to primary OTA router.',
+      relayMode: routing.relayMode || 'lan',
+      selectedRelayHostId: routing.selectedRelayHostId || '',
+    }, { 'Cache-Control': 'no-store', Connection: 'close' });
+  }
   let wsUrl = '';
   let httpOrigin = '';
   if (publicBaseUrl) {
@@ -478,6 +496,79 @@ function extractJpegFromUpload(rawBuf, contentType = '') {
     if (eoi > soi + 4) return Buffer.from(rawBuf.subarray(soi, eoi + 2));
   }
   return null;
+}
+
+export function createRelayHandoffController({
+  devices,
+  rebootDevice,
+  isBusy = () => false,
+  postTurnDelayMs = 800,
+  pendingTtlMs = 10 * 60 * 1000,
+  logger = console,
+} = {}) {
+  let relayRouting = { selected: true, otaStandby: false, relayMode: 'lan', tier: '', selectedRelayDeviceId: '', selectedRelayHostId: '' };
+  let pendingUntil = 0;
+  let timer = null;
+  let stopped = false;
+
+  const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
+  const clearPending = () => { pendingUntil = 0; clearTimer(); };
+
+  const tryReboot = (reason = 'handoff') => {
+    if (stopped || pendingUntil <= Date.now() || relayRouting.selected !== false) { clearPending(); return 0; }
+    if (getActiveOtaDownloads() > 0 || isBusy()) return 0;
+    const eligible = Array.from(devices?.values?.() || []).filter(
+      (d) => d?.conn?.readyState === 'open' && d.mcpSupported && !d.listening && !d.activeTurnAbort,
+    );
+    if (eligible.length === 0) return 0;
+    clearPending();
+    let count = 0;
+    for (const dev of eligible) if (typeof rebootDevice === 'function' && rebootDevice(dev)) count += 1;
+    if (count > 0) logger?.log?.(`[stackchan-relay] triggered one-shot MCP self.reboot for relay handoff (reason=${reason}, devices=${count})`);
+    return count;
+  };
+
+  const schedulePostTurn = (reason = 'post_turn') => {
+    if (stopped || pendingUntil <= Date.now() || relayRouting.selected !== false) return;
+    const delay = Math.max(0, Number(postTurnDelayMs) || 0);
+    if (delay === 0) { tryReboot(reason); return; }
+    clearTimer();
+    timer = setTimeout(() => { timer = null; tryReboot(reason); }, delay);
+    timer.unref?.();
+  };
+
+  const setRelayRouting = (next = {}, { triggerHandoffReboot = false } = {}) => {
+    if (next && typeof next === 'object') {
+      const nextStandby = Boolean(next.otaStandby);
+      if (nextStandby !== relayRouting.otaStandby) {
+        logger?.log?.(`[stackchan-relay] OTA routing state -> ${nextStandby ? 'standby (503)' : 'active (200)'} (mode=${next.relayMode || 'lan'}, selected=${next.selectedRelayHostId || next.selectedRelayDeviceId || next.tier || 'self'})`);
+      }
+      relayRouting = {
+        selected: next.selected !== false,
+        otaStandby: nextStandby,
+        relayMode: next.relayMode === 'cloud' ? 'cloud' : 'lan',
+        tier: String(next.tier || '').trim().slice(0, 40),
+        selectedRelayDeviceId: String(next.selectedRelayDeviceId || '').trim().slice(0, 80),
+        selectedRelayHostId: String(next.selectedRelayHostId || '').trim().slice(0, 80),
+      };
+    }
+    if (relayRouting.selected !== false) clearPending();
+    let rebootedDevices = 0;
+    if (triggerHandoffReboot && relayRouting.selected === false) {
+      pendingUntil = Date.now() + Math.max(1000, Number(pendingTtlMs) || 10 * 60 * 1000);
+      rebootedDevices = tryReboot('set_relay_mode');
+    }
+    return { ok: true, ...relayRouting, rebootedDevices, handoffPending: pendingUntil > Date.now() };
+  };
+
+  return {
+    getState: () => ({ ...relayRouting }),
+    isPending: () => pendingUntil > Date.now(),
+    setRelayRouting,
+    schedulePostTurn,
+    clearPending,
+    stop: () => { stopped = true; clearPending(); },
+  };
 }
 
 export function createGatewayHttpHandler({

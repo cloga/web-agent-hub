@@ -304,6 +304,36 @@ function buildHubOtaResponse({ target, env = process.env, now = Date.now() }) {
   };
 }
 
+function resolveRelayRoutingForDevice({ devices = [], device = null, cloudWsUrl = '' } = {}) {
+  if (!device || !isStackChanDevice(device)) return null;
+  const target = selectStackChanRelayTarget({ devices, cloudWsUrl });
+  if (!target?.ok) return null;
+  const isLanRelay = isPrivateLanUrl(device.lanUrl);
+  const isLanTarget = target.tier === 'preferred_lan' || target.tier === 'bound_host_lan' || target.tier === 'sibling_lan';
+  let selected;
+  if (isLanRelay) {
+    selected = isLanTarget && (
+      target.relayDeviceId
+        ? target.relayDeviceId === device.deviceId
+        : Boolean(target.relayHostId && target.relayHostId === device.hostId)
+    );
+  } else if (!isLanTarget) {
+    selected = target.relayDeviceId
+      ? target.relayDeviceId === device.deviceId
+      : true;
+  } else {
+    selected = false;
+  }
+  return {
+    selected,
+    otaStandby: Boolean(isLanRelay && !selected),
+    relayMode: target.relayMode || 'lan',
+    tier: target.tier || '',
+    selectedRelayDeviceId: target.relayDeviceId || '',
+    selectedRelayHostId: target.relayHostId || '',
+  };
+}
+
 module.exports = {
   safeTokenEqual,
   normalizeMac,
@@ -313,5 +343,6 @@ module.exports = {
   toWebSocketUrl,
   deriveLanOtaUrl,
   selectStackChanRelayTarget,
+  resolveRelayRoutingForDevice,
   buildHubOtaResponse,
 };
