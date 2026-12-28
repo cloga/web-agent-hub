@@ -53,6 +53,7 @@ const EVENT_TYPES = Object.freeze({
   HOST_PROTOCOL_PROBE: 'host.protocol_probe',
   HOST_PRUNE_SESSIONS: 'host.prune_sessions',
   HOST_SESSIONS: 'host.sessions',
+  HOST_TOPOLOGY_DELTA: 'host.topology_delta',
   AZURE_AUTH_START: 'azure.auth_start',
   AZURE_AUTH_CANCEL: 'azure.auth_cancel',
   AZURE_AUTH_ACTION: 'azure.auth_action',
