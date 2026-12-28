@@ -84,6 +84,7 @@ async function handlePostSpeechTts(request, { store = null, env = process.env, f
 
   const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
   const { text, provider, voice, lang, style, rate, outputFormat } = parsed.body;
+  const startedAt = Date.now();
   const result = await synthesizeSpeech(
     { text, provider, voice, lang, style, rate, outputFormat },
     { env: effectiveEnv, fetchImpl, timeoutMs },
@@ -95,6 +96,7 @@ async function handlePostSpeechTts(request, { store = null, env = process.env, f
       'Cache-Control': 'no-store',
       'Content-Type': result.contentType,
       'X-Speech-Provider': result.provider,
+      'X-Speech-Latency-Ms': String(Math.max(0, Date.now() - startedAt)),
     },
     body: result.audio,
   };
@@ -160,6 +162,7 @@ async function handlePostSpeechStt(request, { store = null, env = process.env, f
   const maxSpeakers = parseOptionalInt(rawMaxSpeakers);
 
   const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
+  const startedAt = Date.now();
   const result = await transcribeSpeech(
     {
       audioBuffer,
@@ -177,6 +180,7 @@ async function handlePostSpeechStt(request, { store = null, env = process.env, f
     provider: result.provider,
     text: result.text,
     confidence: result.confidence,
+    latencyMs: Math.max(0, Date.now() - startedAt),
     segments: result.segments,
     speakerCount: result.speakerCount,
     formattedText: result.formattedText,

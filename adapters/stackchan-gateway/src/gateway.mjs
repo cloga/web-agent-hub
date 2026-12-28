@@ -13,6 +13,7 @@ import { speakToDevice as deliverSpeechToDevice, createHardwareController } from
 import { createSpeakerGazeController } from './speakerGaze.mjs';
 import { createStreamingAsrManager } from './streamingAsr.mjs';
 import { createAsrTelemetryStore, recordGatewayAsrTurn } from './asrTelemetry.mjs';
+import { createE2eTelemetryStore, recordGatewayE2eTurn } from './e2eTelemetry.mjs';
 import { createLogRingBuffer } from './logRing.mjs';
 import { createSpeakerProfileStore, DEFAULT_VOICEPRINT_MIN_SCORE } from './speakerProfile.mjs';
 import { createOnnxVoiceprintExtractor } from './onnxVoiceprint.mjs';
@@ -92,6 +93,7 @@ export function createStackChanGateway(options = {}) {
   const stopDeviceVad = (device) => { if (device?.vad) { device.vad.stop(); device.vad = null; } };
   const audioFrontend = createAudioFrontendFromOptions(options, process.env, logger);
   const asrTelemetry = options.asrTelemetry || createAsrTelemetryStore({ logFile: options.asrTelemetryFile ?? process.env.STACKCHAN_ASR_TELEMETRY_FILE ?? '', logger });
+  const e2eTelemetry = options.e2eTelemetry || createE2eTelemetryStore({ logFile: options.e2eTelemetryFile ?? process.env.STACKCHAN_E2E_TELEMETRY_FILE ?? '', logger });
   const streamingAsr = createStreamingAsrManager({ speechProvider, audioCodec, preprocessPcm16: audioFrontend.preprocessChunkPcm16, createChunkPreprocessState: createHighpassState, volcengineConfig: options.volcengineAsr || null, enabled: options.streamingAsr ?? (process.env.STACKCHAN_STREAMING_ASR !== 'false'), logger });
   const lanPresence = createLanPresenceProbe({ getConnectedCount: () => devices.size, onChange: (st) => stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: st.hardwareReachable, lastSeenAt: lastHardwareSeenAt }), enabled: options.lanPresenceProbe ?? (process.env.STACKCHAN_LAN_PROBE !== 'false'), logger });
   const onnxVp = createOnnxVoiceprintExtractor({ modelPath: options.voiceprintModelPath ?? process.env.STACKCHAN_VOICEPRINT_MODEL, enabled: options.onnxVoiceprint ?? (process.env.STACKCHAN_ONNX_VOICEPRINT !== 'false'), logger });
@@ -166,7 +168,7 @@ export function createStackChanGateway(options = {}) {
       speechConfigured: Boolean(speechProvider?.configured), speechProvider: getSpeechProvider(), asrProvider: getAsrProvider(), ttsProvider: getTtsProvider(), speechVoice: getSpeechVoice(), volume: getVolume(),
       audioFrontend: audioFrontend.getStatus(),
       voiceCommands: getVoiceCommandCatalog(),
-      lastDiagnostics: { ...lastDiagnostics }, telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: asrTelemetry.getSummary(),
+      lastDiagnostics: { ...lastDiagnostics }, telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: asrTelemetry.getSummary(), e2eTelemetry: e2eTelemetry.getSummary(),
       werewolf: werewolf.getState(),
       stage: stage.getState(),
       cachedFirmware: (() => { const c = typeof getCachedFirmware === 'function' ? getCachedFirmware() : null; return c ? { version: c.version, sha256: c.sha256, size: c.size } : null; })(),
@@ -551,7 +553,7 @@ export function createStackChanGateway(options = {}) {
       hardwareCtrl.setFeedbackState(device, 'thinking');
       stage.updateSubtitle({ author: 'StackChan', text: '正在思考…', emotion: 'thinking', session: sessionRouter.getActiveSession() });
       const keyframes = visionBuffer.sampleFrames({ maxFrames: maxKeyframesPerTurn });
-      const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
+      const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null, agentDispatchAt = Date.now();
       const dispatched = await dispatchTurnWithPhaseFollow({
         sessionId: resolved.sessionId,
         keyframes,
@@ -568,15 +570,13 @@ export function createStackChanGateway(options = {}) {
         signal: abortController.signal,
       });
       if (!dispatched || abortController.signal.aborted) return;
-      const { reply, completed } = await runStreamingTurnReply({
+      const { reply, completed, metrics: turnMetrics } = await runStreamingTurnReply({
         hubClient, sessionId: dispatched.sessionId, turnId: dispatched.turnId, device, signal: abortController.signal,
         stage, sessionRouter, speakToDevice, speechProvider, audioCodec, volume: hardwareCtrl.getVolume(),
-        downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, logger,
+        downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, logger, agentDispatchAt,
       });
       telemetry.turns += 1;
-      const usedAsr = String(sttResult?.provider || speechProvider?.getLastAsrProvider?.() || '').trim();
-      const usedTts = String(speechProvider?.getLastTtsProvider?.() || '').trim();
-      telemetry.lastTurn = { sttMs, ttfaMs: null, totalMs: Date.now() - turnStartedAt, sttBytes: wavLen, ok: Boolean(completed), updatedAt: new Date().toISOString(), ...(usedAsr ? { asrProvider: usedAsr } : {}), ...(usedTts ? { ttsProvider: usedTts } : {}), ...(asrTurnSummary || {}) };
+      telemetry.lastTurn = recordGatewayE2eTurn(e2eTelemetry, { turnStartedAt, sttMs, wavLen, transcript, sttResult, asrTurnSummary, lastDiagnostics, computeBinding: cb, speechProvider, reply, completed, turnMetrics }).lastTurn;
       if (!completed) return;
       if (!abortController.signal.aborted && reply.rolloverRecommendation?.recommended) {
         await maybeAutoRolloverAfterTurn({ sessionId: dispatched.sessionId, rolloverRecommendation: reply.rolloverRecommendation, sessionRouter, hubClient, logger });
@@ -713,7 +713,7 @@ export function createStackChanGateway(options = {}) {
   const handleHttpRequest = createGatewayHttpHandler({
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
     sessionRouter, werewolf, bindWerewolf, unbindWerewolf, stage: stageFacade, speak, setSpeechProvider,
-    capturePhoto, emoteMove, moveHead, setLed, speakerProfiles, asrTelemetry,
+    capturePhoto, emoteMove, moveHead, setLed, speakerProfiles, asrTelemetry, e2eTelemetry,
     onVisionUpload: (jpeg) => visionBuffer.push(jpeg, { deviceId: 'mcp-camera' }),
     checkStageAuth, checkControlAuth, stageAuthOpts: { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl },
     otaConfig: { otaToken: cleanOtaToken, allowedMacSet, publicBaseUrl: cleanPublicBaseUrl, lanUrl, host, port, deviceToken: cleanDeviceToken, version, firmwareVersion, firmwareUrl, firmwareForce, getCachedFirmware, getRelayRouting: relayHandoff.getState, onStandbyOtaRedirect: relayHandoff.clearPending, onOtaDownloadIdle: () => relayHandoff.schedulePostTurn('ota_download_end'), logger },
@@ -791,7 +791,7 @@ export function createStackChanGateway(options = {}) {
   });
 
   return {
-    start, stop, getStatus, getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({ ok: true, audioFrontend: audioFrontend.getStatus(), lastDiagnostics: { ...lastDiagnostics }, telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(asrLimit) }, recentLogs: logRing.getRecent(logLimit) }), getSpeechProvider, setSpeechProvider, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
+    start, stop, getStatus, getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({ ok: true, audioFrontend: audioFrontend.getStatus(), lastDiagnostics: { ...lastDiagnostics }, telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(asrLimit) }, e2eTelemetry: { summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(asrLimit) }, recentLogs: logRing.getRecent(logLimit) }), getSpeechProvider, setSpeechProvider, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
     speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf, stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
     stageShow, stageControl, getStageState: stage.getState, address: () => httpServer.address(), handleHttpRequest, httpServer,
   };

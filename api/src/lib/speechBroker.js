@@ -36,6 +36,10 @@ const OUTPUT_FORMAT_ALIASES = Object.freeze({
     azure: 'ogg-16khz-16bit-mono-opus',
     volcengine: 'ogg_opus',
   }),
+  wav: Object.freeze({
+    azure: 'riff-16khz-16bit-mono-pcm',
+    volcengine: 'wav',
+  }),
 });
 
 function resolveProviderOutputFormat(outputFormat, provider) {
@@ -267,7 +271,7 @@ async function synthesizeWithVolcengineV3({ text, resolvedVoice, rate, encoding 
       speaker: resolvedVoice,
       audio_params: {
         format: encoding,
-        sample_rate: encoding === 'ogg_opus' ? 16000 : 24000,
+        sample_rate: (encoding === 'ogg_opus' || encoding === 'wav') ? 16000 : 24000,
         ...(speechRate !== 0 ? { speech_rate: speechRate } : {}),
       },
     },

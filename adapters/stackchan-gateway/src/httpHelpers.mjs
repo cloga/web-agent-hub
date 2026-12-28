@@ -630,6 +630,7 @@ export function createGatewayHttpHandler({
   setLed,
   speakerProfiles = null,
   asrTelemetry = null,
+  e2eTelemetry = null,
   onVisionUpload,
   checkStageAuth,
   checkControlAuth,
@@ -705,6 +706,12 @@ export function createGatewayHttpHandler({
           const limit = Number(reqUrl.searchParams.get('limit') || 50);
           return sendJson(res, 200, asrTelemetry
             ? { ok: true, summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(limit) }
+            : { ok: true, summary: null, recent: [] });
+        }
+        if (method === 'GET' && pathname === '/control/telemetry/e2e') {
+          const limit = Number(reqUrl.searchParams.get('limit') || 50);
+          return sendJson(res, 200, e2eTelemetry
+            ? { ok: true, summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(limit) }
             : { ok: true, summary: null, recent: [] });
         }
         if (method === 'GET' && pathname === '/control/voiceprints') {

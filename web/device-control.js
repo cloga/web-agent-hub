@@ -566,6 +566,12 @@
       actions.appendChild(makeActionBtn('测试播报', false, () => {
         sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令');
       }));
+      const asrBtn = makeActionBtn('测试 ASR', Boolean(window.DeviceTelemetryUi?.isAsrTestOpen?.(device.deviceId)), () => {
+        window.DeviceTelemetryUi?.toggleAsrTest?.(device.deviceId);
+        renderViews();
+      });
+      asrBtn.dataset.deviceAsrTestBtn = device.deviceId;
+      actions.appendChild(asrBtn);
     }
     const stageUrl = buildSafeStageUrl(device.lanUrl);
     if (stageUrl) {
@@ -589,6 +595,10 @@
 
     card.appendChild(actions);
     if (!isCamera) {
+      const asrPanel = window.DeviceTelemetryUi?.buildAsrTestPanel?.(device, { speechCapabilities, onToggle: () => renderViews() });
+      if (asrPanel) card.appendChild(asrPanel);
+      const telSection = window.DeviceTelemetryUi?.buildTelemetrySection?.(device, { onRefresh: () => refresh() });
+      if (telSection) card.appendChild(telSection);
       const cheat = window.DeviceWorkspaceUi?.buildVoiceCommandCheatSheet?.(device);
       card.appendChild(cheat || createEl('div', 'device-voice-hint', '语音口令：「新开对话」「切到总管」「换个音色」「切换语音到火山 / Azure / 自动」'));
     }
@@ -771,7 +781,7 @@
     });
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && isOpen) close(); });
     if (isLoggedIn()) refresh();
-    setInterval(() => { if (isLoggedIn() && !document.hidden) refresh(); }, POLL_INTERVAL_MS);
+    setInterval(() => { if (isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.()) refresh(); }, POLL_INTERVAL_MS);
   }
 
   window.DeviceControlUi = {

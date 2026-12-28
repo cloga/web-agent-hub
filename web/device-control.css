@@ -404,8 +404,116 @@
   background: var(--accent); border-color: var(--accent); color: var(--surface);
 }
 
+/* Inline ASR Test Panel & E2E Telemetry Dashboard */
+.dt-asr-panel {
+  margin-top: 8px; padding: 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); display: flex; flex-direction: column; gap: 8px;
+  min-width: 0; max-width: 100%; box-sizing: border-box;
+}
+.dt-panel-head {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+}
+.dt-panel-title { font-size: 12.5px; font-weight: 600; color: var(--text); }
+.dt-close-btn, .dt-mini-btn {
+  min-height: 32px; padding: 3px 10px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border); background: var(--surface-muted); color: var(--text-muted);
+  font-family: var(--font-sans); font-size: 11.5px; cursor: pointer;
+}
+.dt-close-btn:hover, .dt-mini-btn:hover { color: var(--text); border-color: var(--accent); }
+.dt-controls-row {
+  display: flex; flex-direction: column; gap: 6px; min-width: 0;
+}
+.dt-mode-select { width: 100%; flex: 0 0 auto; }
+.dt-phrase-input {
+  width: 100%; min-width: 0; max-width: 100%; min-height: 34px; padding: 5px 8px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface-muted); color: var(--text);
+  font-family: var(--font-sans); font-size: 13px; box-sizing: border-box;
+}
+.dt-phrase-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.dt-btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.dt-status { font-size: 12px; color: var(--text-muted); line-height: 1.4; overflow-wrap: anywhere; }
+.dt-status.is-error { color: var(--danger); }
+.dt-meta-line { font-size: 11.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.dt-audio-preview { width: 100%; max-width: 100%; height: 34px; }
+.dt-result-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.dt-result-item {
+  padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface-muted); display: flex; flex-direction: column; gap: 4px; min-width: 0;
+}
+.dt-result-item.is-error { border-color: var(--danger); }
+.dt-result-head {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 6px;
+}
+.dt-result-provider { font-size: 12px; font-weight: 600; color: var(--text); }
+.dt-result-pills { display: flex; flex-wrap: wrap; gap: 4px; }
+.dt-metric-pill, .dt-chip {
+  font-size: 11px; line-height: 1.3; padding: 1px 6px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text-muted);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.dt-metric-pill.is-good, .dt-chip.is-good { color: var(--online); border-color: var(--online); }
+.dt-metric-pill.is-warn, .dt-chip.is-warn { color: var(--attention); border-color: var(--attention); }
+.dt-result-text { font-size: 12.5px; color: var(--text); line-height: 1.45; overflow-wrap: anywhere; }
+.dt-result-error { font-size: 12px; color: var(--danger); line-height: 1.4; overflow-wrap: anywhere; }
+
+.dt-telemetry {
+  margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); min-width: 0;
+}
+.dt-telemetry-summary {
+  cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text);
+  user-select: none; list-style: none; overflow-wrap: anywhere;
+}
+.dt-telemetry-summary::-webkit-details-marker { display: none; }
+.dt-telemetry-summary::before { content: '▸ '; color: var(--text-muted); }
+.dt-telemetry[open] > .dt-telemetry-summary::before { content: '▾ '; }
+.dt-telemetry-summary:hover { color: var(--accent); }
+.dt-telemetry-body {
+  margin-top: 8px; display: flex; flex-direction: column; gap: 8px; min-width: 0;
+}
+.dt-frontend-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+}
+.dt-frontend-pills { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.dt-section {
+  padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); display: flex; flex-direction: column; gap: 6px; min-width: 0;
+}
+.dt-section-head {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px;
+}
+.dt-section-title { font-size: 11.5px; font-weight: 600; color: var(--text); }
+.dt-section-meta { font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.dt-stat-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 6px; min-width: 0;
+}
+.dt-stat-tile {
+  padding: 6px 7px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface-muted); display: flex; flex-direction: column; gap: 2px; min-width: 0;
+}
+.dt-stat-label { font-size: 10.5px; color: var(--text-muted); }
+.dt-stat-value {
+  font-size: 12.5px; font-weight: 600; color: var(--text);
+  font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+}
+.dt-stat-sub { font-size: 10.5px; color: var(--text-muted); overflow-wrap: anywhere; }
+.dt-row-list { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.dt-row-item {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 8px;
+  padding: 5px 7px; border-radius: var(--radius-sm); background: var(--surface-muted);
+  font-size: 11.5px; min-width: 0;
+}
+.dt-row-item.is-error { border: 1px solid var(--danger); }
+.dt-row-name { font-weight: 500; color: var(--text); overflow-wrap: anywhere; }
+.dt-row-metrics {
+  color: var(--text-muted); font-family: var(--font-mono); font-size: 11px;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.dt-empty { font-size: 11.5px; color: var(--text-muted); line-height: 1.45; }
+
 @media (max-width: 768px) {
   .device-workspace-view { padding: 8px 10px 20px; }
   .device-session-bar { padding: 8px 10px; }
-  .device-setup-input { font-size: 16px; }
+  .device-setup-input, .dt-phrase-input, .dt-mode-select { font-size: 16px; }
 }

@@ -129,6 +129,10 @@ export function createStreamingSpeaker({
   let spokenChars = 0;
   let sentPackets = 0;
   let finishing = false;
+  let firstDeltaAt = null;
+  let ttsStartAt = null;
+  let firstAudioAt = null;
+  let ttsFirstMs = null;
 
   const queue = []; // Array<{ sentence: string, prep: Promise<{ audio, preparedPackets, error? }> }>
   const internalAbort = new AbortController();
@@ -173,18 +177,20 @@ export function createStreamingSpeaker({
 
   function prepareSentence(sentence) {
     if (!canSynth || effectiveSignal.aborted || device?.conn?.readyState !== 'open') {
-      return Promise.resolve({ audio: null, preparedPackets: null });
+      return Promise.resolve({ audio: null, preparedPackets: null, synthMs: null });
     }
     return (async () => {
+      const synthStart = Date.now();
       try {
         const synth = await speechProvider.synthesize(sentence, synthOpts);
+        const synthMs = Math.max(0, Date.now() - synthStart);
         if (effectiveSignal.aborted || device?.conn?.readyState !== 'open' || !synth?.audio?.length) {
-          return { audio: null, preparedPackets: null };
+          return { audio: null, preparedPackets: null, synthMs };
         }
         const preparedPackets = await prepareDownlinkPackets(device, synth.audio, { codec: audioCodec, volume, logger });
-        return { audio: synth.audio, preparedPackets };
+        return { audio: synth.audio, preparedPackets, synthMs };
       } catch (err) {
-        return { audio: null, preparedPackets: null, error: err };
+        return { audio: null, preparedPackets: null, synthMs: Math.max(0, Date.now() - synthStart), error: err };
       }
     })();
   }
@@ -192,6 +198,7 @@ export function createStreamingSpeaker({
   function ensureTtsStarted() {
     if (startedTts || effectiveSignal.aborted || device?.conn?.readyState !== 'open') return;
     startedTts = true;
+    if (ttsStartAt === null) ttsStartAt = Date.now();
     const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
     hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false });
     device.conn.sendJson(buildEmotionMessage(spokenEmotion));
@@ -249,18 +256,22 @@ export function createStreamingSpeaker({
           try {
             const prepared = await item.prep;
             if (suppressMidTurnStreaming || effectiveSignal.aborted || device?.conn?.readyState !== 'open') break;
+            if (ttsFirstMs === null && typeof prepared.synthMs === 'number') ttsFirstMs = prepared.synthMs;
             ensureTtsStarted();
             device.conn.sendJson(buildTtsState('sentence_start', item.sentence));
             if (prepared.error) {
               if (lastDiagnostics) lastDiagnostics.lastError = String(prepared.error?.message || prepared.error).slice(0, 200);
               logger.warn?.(`[stackchan-gateway] Streaming TTS synthesis failed: ${prepared.error?.message || prepared.error}`);
             } else if (prepared.audio?.length > 0) {
+              if (firstAudioAt === null) firstAudioAt = Date.now();
               const pktCount = await sendDownlinkAudio(device, prepared.audio, {
                 ...downlinkOpts,
                 preparedPackets: prepared.preparedPackets,
               });
               sentPackets += pktCount;
               if (typeof device.downlinkPackets === 'number') device.downlinkPackets += pktCount;
+            } else if (!canSynth && firstAudioAt === null) {
+              firstAudioAt = Date.now();
             }
             if (effectiveSignal.aborted || device?.conn?.readyState !== 'open') break;
             device.conn.sendJson(buildTtsState('sentence_end', item.sentence));
@@ -376,6 +387,7 @@ export function createStreamingSpeaker({
       return;
     }
     if (typeof delta !== 'string' || !delta) return;
+    if (firstDeltaAt === null && delta.trim().length > 0) firstDeltaAt = Date.now();
     if (epochRawReceived === 0 && Number.isFinite(Number(textEnd)) && Number(textEnd) > delta.length) {
       // Joined mid-stream and missed the opening characters: fall back to finalContent cleanly
       if (!startedTts && queue.length === 0 && inFlightCount === 0 && spokenSentences === 0) {
@@ -405,9 +417,9 @@ export function createStreamingSpeaker({
       detachExternalAbort();
       if (!effectiveSignal.aborted && typeof fallbackSpeak === 'function') {
         const res = await fallbackSpeak(finalContent);
-        return { streamed: false, ...(res || {}) };
+        return { streamed: false, firstDeltaAt, ...(res || {}) };
       }
-      return { streamed: false, spokenSentences, sentPackets };
+      return { streamed: false, spokenSentences, sentPackets, firstDeltaAt, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null };
     }
 
     const cleanFinal = String(finalContent || '');
@@ -435,7 +447,15 @@ export function createStreamingSpeaker({
         device.conn.sendJson(buildEmotionMessage(nextState === 'listening' ? 'curious' : 'sleepy'));
       }
     }
-    return { streamed: true, spokenSentences, sentPackets };
+    return {
+      streamed: true,
+      spokenSentences,
+      sentPackets,
+      firstDeltaAt,
+      ttsFirstMs,
+      ttsTotalMs: ttsStartAt !== null ? Math.max(0, Date.now() - ttsStartAt) : null,
+      firstAudioAt,
+    };
   }
 
   async function abort() {
@@ -474,7 +494,9 @@ export async function runStreamingTurnReply({
   hardwareCtrl,
   lastDiagnostics,
   logger,
+  agentDispatchAt = Date.now(),
 }) {
+  let firstRawDeltaAt = null;
   const streamingSpeaker = createStreamingSpeaker({
     device,
     emotion: 'happy',
@@ -490,7 +512,12 @@ export async function runStreamingTurnReply({
   });
   const deltaSub = typeof hubClient.subscribeTurnDeltas === 'function'
     ? await hubClient.subscribeTurnDeltas(sessionId, turnId, {
-      onDelta: (ev) => streamingSpeaker.pushDelta(ev),
+      onDelta: (ev) => {
+        if (firstRawDeltaAt === null && typeof ev?.delta === 'string' && ev.delta.trim().length > 0) {
+          firstRawDeltaAt = Date.now();
+        }
+        streamingSpeaker.pushDelta(ev);
+      },
       onTool: (ev) => streamingSpeaker.notifyTool(ev),
       signal,
     })
@@ -504,9 +531,30 @@ export async function runStreamingTurnReply({
   } finally {
     deltaSub?.close?.();
   }
+  const replyReadyAt = Date.now();
+  const baseAgentMetrics = {
+    agentTtftMs: firstRawDeltaAt !== null
+      ? Math.max(0, firstRawDeltaAt - agentDispatchAt)
+      : (Number.isFinite(Number(reply?.message?.turnTelemetry?.ttftMs))
+        ? Math.max(0, Math.round(Number(reply.message.turnTelemetry.ttftMs)))
+        : (Number.isFinite(Number(reply?.message?.reasoningMeta?.ttftMs))
+          ? Math.max(0, Math.round(Number(reply.message.reasoningMeta.ttftMs)))
+          : null)),
+    agentTotalMs: Math.max(0, replyReadyAt - agentDispatchAt),
+    toolCalls: Number.isFinite(Number(reply?.message?.turnTelemetry?.toolCalls))
+      ? Math.max(0, Math.round(Number(reply.message.turnTelemetry.toolCalls)))
+      : (Number.isFinite(Number(reply?.message?.toolTrace?.totalCount))
+        ? Math.max(0, Math.round(Number(reply.message.toolTrace.totalCount)))
+        : null),
+    model: String(reply?.message?.turnTelemetry?.effectiveModel || reply?.message?.model || '').trim(),
+  };
   if (signal?.aborted || reply.status === 'aborted') {
     await streamingSpeaker.abort();
-    return { reply, completed: false };
+    return {
+      reply,
+      completed: false,
+      metrics: { ...baseAgentMetrics, streamed: false, spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null },
+    };
   }
   if (reply.status !== 'completed' || !reply.content) {
     const alreadySpoke = streamingSpeaker.hasStreamed();
@@ -514,7 +562,11 @@ export async function runStreamingTurnReply({
     if (!alreadySpoke) {
       await speakToDevice(device, '抱歉，助手暂时没有返回结果。', { emotion: 'sad', signal });
     }
-    return { reply, completed: false };
+    return {
+      reply,
+      completed: false,
+      metrics: { ...baseAgentMetrics, streamed: false, spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null },
+    };
   }
   stage.updateSubtitle({
     author: 'StackChan',
@@ -522,8 +574,20 @@ export async function runStreamingTurnReply({
     emotion: 'happy',
     session: sessionRouter.getActiveSession(),
   });
-  await streamingSpeaker.finish(reply.content, {
+  const speakResult = await streamingSpeaker.finish(reply.content, {
     fallbackSpeak: (text) => speakToDevice(device, text, { emotion: 'happy', signal }),
   });
-  return { reply, completed: true };
+  return {
+    reply,
+    completed: true,
+    metrics: {
+      ...baseAgentMetrics,
+      streamed: Boolean(speakResult?.streamed),
+      spokenSentences: speakResult?.spokenSentences ?? 0,
+      sentPackets: speakResult?.sentPackets ?? 0,
+      ttsFirstMs: speakResult?.ttsFirstMs ?? null,
+      ttsTotalMs: speakResult?.ttsTotalMs ?? null,
+      firstAudioAt: speakResult?.firstAudioAt ?? null,
+    },
+  };
 }
