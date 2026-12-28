@@ -99,6 +99,19 @@ test('createOnnxVoiceprintExtractor runs mock sherpa-onnx-node SpeakerEmbeddingE
     const impostor = await store.identify(bobPcm);
     assert.equal(impostor.matched, false);
     assert.equal(impostor.shouldDrop, true);
+
+    // Zero-norm or NaN embedding from ONNX must return ok:false and not corrupt enrollment
+    const badSherpa = {
+      SpeakerEmbeddingExtractor: class {
+        constructor() { this.dim = 4; }
+        createStream() { return { acceptWaveform() {}, inputFinished() {} }; }
+        compute() { return new Float32Array([0, 0, 0, 0]); }
+      },
+    };
+    const badOnnx = createOnnxVoiceprintExtractor({ modelPath: tmpModel, loader: () => badSherpa });
+    const badRes = badOnnx.extract(alicePcm);
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.embedding, null);
   } finally {
     fs.unlinkSync(tmpModel);
   }

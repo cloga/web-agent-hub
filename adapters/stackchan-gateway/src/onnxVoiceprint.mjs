@@ -26,10 +26,14 @@ function stripWavHeader(buf) {
 
 function l2Normalize(vec) {
   let sumSq = 0;
-  for (let i = 0; i < vec.length; i += 1) sumSq += vec[i] * vec[i];
+  for (let i = 0; i < vec.length; i += 1) {
+    const v = Number(vec[i]);
+    if (!Number.isFinite(v)) return null;
+    sumSq += v * v;
+  }
   const norm = Math.sqrt(sumSq);
-  if (norm === 0 || !Number.isFinite(norm)) return Array.from(vec, () => 0);
-  return Array.from(vec, (v) => v / norm);
+  if (norm === 0 || !Number.isFinite(norm)) return null;
+  return Array.from(vec, (v) => Number(v) / norm);
 }
 
 /**
@@ -56,13 +60,15 @@ function defaultLoadSherpaOnnx(extraSearchDir = DEFAULT_ONNX_MODEL_DIR) {
   const localReq = createRequire(import.meta.url);
   try {
     return localReq('sherpa-onnx-node');
-  } catch { /* try shared runtime dir so gateway hot-updates keep native addon */ }
-  const sharedPkg = path.join(extraSearchDir, 'package.json');
-  if (existsSync(sharedPkg)) {
+  } catch { /* try shared runtime dirs so gateway hot-updates keep native addon */ }
+  const searchDirs = [...new Set([extraSearchDir, DEFAULT_ONNX_MODEL_DIR].filter(Boolean))];
+  for (const dir of searchDirs) {
+    const sharedPkg = path.join(dir, 'package.json');
+    if (!existsSync(sharedPkg)) continue;
     try {
       const sharedReq = createRequire(sharedPkg);
       return sharedReq('sherpa-onnx-node');
-    } catch { /* fall through */ }
+    } catch { /* try next dir */ }
   }
   return null;
 }
@@ -141,6 +147,9 @@ export function createOnnxVoiceprintExtractor({
         return { ok: false, embedding: null, rms, voicedFrames: 0, dim, backend: 'sherpa-onnx', latencyMs: Date.now() - t0 };
       }
       const embedding = l2Normalize(rawVec);
+      if (!embedding) {
+        return { ok: false, embedding: null, rms, voicedFrames: 0, dim, backend: 'sherpa-onnx', latencyMs: Date.now() - t0 };
+      }
       return {
         ok: true,
         embedding,
