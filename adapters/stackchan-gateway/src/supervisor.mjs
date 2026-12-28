@@ -192,15 +192,16 @@ export function createGatewaySupervisor({
 
       const releaseDir = path.join(resolvedStateDir, 'releases', remoteSha.slice(0, 12));
       unpackGatewayBundle(bundleBuf, releaseDir);
+      if (activeOtaDownloads > 0) {
+        logger.log?.(`[stackchan-supervisor] deferring hot-update swap while ${activeOtaDownloads} OTA download(s) are in progress...`);
+        await waitForOtaDrain();
+      }
+      if (stopping) return { ok: false, updated: false, reason: 'stopping' };
       previousDir = activeDir; previousSha = activeSha; previousVersion = activeVersion;
       activeDir = releaseDir; activeSha = remoteSha; activeVersion = String(manifest.version || activeVersion).trim();
       pendingUpgrade = true;
       syncStatus({ state: 'updated', lastUpdatedAt: new Date().toISOString(), lastError: null });
 
-      if (activeOtaDownloads > 0) {
-        logger.log?.(`[stackchan-supervisor] deferring hot-update swap while ${activeOtaDownloads} OTA download(s) are in progress...`);
-        await waitForOtaDrain();
-      }
       swapping = true;
       try { await stopChildGracefully(); } finally { swapping = false; }
       if (!stopping) spawnChild();
@@ -227,6 +228,7 @@ export function createGatewaySupervisor({
 
   async function stop() {
     stopping = true;
+    resolveOtaDrainWaiters();
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
     await stopChildGracefully();
