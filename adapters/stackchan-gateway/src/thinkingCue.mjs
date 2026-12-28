@@ -209,7 +209,7 @@ export function createThinkingCueController({
     };
 
     const markPostCueAutoListenSuppress = () => {
-      if (safeSuppressMs > 0 && device && !cancelled && !signal?.aborted) {
+      if (safeSuppressMs > 0 && device && !signal?.aborted) {
         const until = Date.now() + safeSuppressMs;
         device.suppressAutoListenUntil = Math.max(Number(device.suppressAutoListenUntil) || 0, until);
       }
@@ -304,6 +304,8 @@ export function createThinkingCueController({
       if (!isToolCueEnabled || cancelled || fired || signal?.aborted || shouldCancel?.() || device?.conn?.readyState !== 'open') {
         return false;
       }
+      const phase = String(ev?.phase || '').trim().toLowerCase();
+      if (phase === 'finish') return false;
       fired = true;
       if (timer) {
         clearTimeout(timer);

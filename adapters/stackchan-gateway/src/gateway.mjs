@@ -485,6 +485,7 @@ export function createStackChanGateway(options = {}) {
     stopDeviceVad(device);
     abortDeviceAsr(device);
     device.listening = false;
+    device.suppressAutoListenUntil = 0;
     device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
     if (device.activeStreamSpeaker) void device.activeStreamSpeaker.abort?.().catch(() => {});
     const hadActiveTurn = Boolean(device.activeTurnAbort || device.activeTurnSessionId);

@@ -455,6 +455,7 @@ export function createGatewayAsrTurnHandler({
         hardwareCtrl.stopPulse(device);
         device.activeTurnAbort = null;
         device.activeTurnSessionId = '';
+        device.suppressAutoListenUntil = 0;
         if (!device.listening) {
           releaseDialogFocus(device, 'turn_end');
           schedulePostTurn('post_turn');

@@ -863,8 +863,9 @@ test('event-driven tool cue: silent on pure chat, speaks once on real turn.tool,
   dev.sendJson({ type: 'listen', state: 'stop', text: '帮我搜一下古巴和美国的最新新闻' });
   await turnStarted.promise;
 
-  // Passive thinking event must NOT trigger voice cue
+  // Passive thinking event and phase:'finish' event must NOT trigger voice cue
   emitTool({ label: '正在思考…', totalCount: 0, activeCount: 0 });
+  emitTool({ phase: 'finish', name: 'web_search', label: '工具执行完成…', totalCount: 1, activeCount: 0 });
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(dev.textMessages.filter((m) => m.type === 'tts' && m.state === 'start').length, 0);
 
@@ -902,4 +903,15 @@ test('event-driven tool cue: silent on pure chat, speaks once on real turn.tool,
   dev.sendJson({ type: 'abort', reason: 'wake_word_detected' });
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(stopTurnCalls.length, 1, 'explicit abort must still cancel turn immediately');
+
+  // After abort/turn-end cleared suppressAutoListenUntil, a fresh turn within 2s can be barged in via auto listen:start
+  releaseTurn = Promise.withResolvers();
+  turnStarted = Promise.withResolvers();
+  dev.textMessages.length = 0;
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  dev.sendJson({ type: 'listen', state: 'stop', text: '第三轮普通提问' });
+  await turnStarted.promise;
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(stopTurnCalls.length, 2, 'stale suppressAutoListenUntil must not leak into subsequent turns');
 });
