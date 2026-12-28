@@ -56,9 +56,7 @@ export function splitCompletedStreamingSentences(buffer, { earlySplit = false, e
         ch === '，' ||
         ch === '；' ||
         ch === '：' ||
-        ch === ';' ||
-        (ch === ':' && (i + 1 === text.length || /\s/.test(text[i + 1]))) ||
-        (ch === ',' && i + 1 < text.length && /\s/.test(text[i + 1]));
+        ((ch === ';' || ch === ':' || ch === ',') && i + 1 < text.length && /\s/.test(text[i + 1]));
       if (isClausePunct) {
         const prefix = text.slice(0, i).trim();
         if (prefix.length >= safeEarlyMinChars && /[\p{L}\p{N}]/u.test(prefix)) {

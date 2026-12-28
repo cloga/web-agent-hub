@@ -65,6 +65,19 @@ test('splitCompletedStreamingSentences earlySplit cuts first clause at >=12 char
     splitCompletedStreamingSentences('我刚才帮你检查了一下代码，\n```js\nconst a = 1;', { earlySplit: true }),
     { readyRaw: '', remainder: '我刚才帮你检查了一下代码，\n```js\nconst a = 1;' },
   );
+  // Trailing ASCII colon/semicolon without whitespace must NOT split mid-URL or mid-timestamp
+  assert.deepEqual(
+    splitCompletedStreamingSentences('请打开网页链接 https:', { earlySplit: true }),
+    { readyRaw: '', remainder: '请打开网页链接 https:' },
+  );
+  assert.deepEqual(
+    splitCompletedStreamingSentences('今天的会议安排在下午 12:', { earlySplit: true }),
+    { readyRaw: '', remainder: '今天的会议安排在下午 12:' },
+  );
+  assert.deepEqual(
+    splitCompletedStreamingSentences('Here is the summary: all checks passed', { earlySplit: true }),
+    { readyRaw: 'Here is the summary:', remainder: ' all checks passed' },
+  );
 });
 
 test('createStreamingSpeaker early-splits only the first clause and disables early-split once first chunk is queued', async () => {
