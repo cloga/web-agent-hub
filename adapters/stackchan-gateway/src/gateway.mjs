@@ -332,7 +332,7 @@ export function createStackChanGateway(options = {}) {
     return next;
   }
 
-  async function speak({ text = '', emotion = 'neutral', style = '', voice = '', audio = null, pan = null, postState = '', subtitlePrefix = '', deviceId = '', skipStageSubtitle = false, signal = null } = {}) {
+  async function speak({ text = '', emotion = 'neutral', style = '', voice = '', audio = null, pan = null, postState = '', subtitlePrefix = '', deviceId = '', skipStageSubtitle = false, skipFeedbackState = false, signal = null } = {}) {
     const cleanText = String(text || '').trim();
     const hasPreAudio = Boolean((Buffer.isBuffer(audio) || audio instanceof Uint8Array) && audio.length > 0);
     if (!cleanText && !hasPreAudio) return { ok: false, error: 'text is required' };
@@ -342,7 +342,7 @@ export function createStackChanGateway(options = {}) {
       clearStaleWerewolfUi();
       stage.updateSubtitle({ author: 'StackChan', text: cleanText, emotion: emotion || 'neutral', session: sessionRouter.getActiveSession() });
     }
-    const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, audio, pan, postState, subtitlePrefix, signal })));
+    const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, audio, pan, postState, subtitlePrefix, skipFeedbackState, signal })));
     return {
       ok: true,
       deviceCount: targets.length,
@@ -452,6 +452,7 @@ export function createStackChanGateway(options = {}) {
     options, env: process.env, devices, visionBuffer, hardwareCtrl, speak, stage, audioFocus, AUDIO_CHANNELS,
     hubClient, sessionRouter, resolveTargetSession, unbindWerewolf, schedulePostTurn: (r) => relayHandoff.schedulePostTurn(r), logger,
   });
+  hardwareCtrl.setGazeSuppressedCheck(() => homework.isActive());
 
   async function capturePhoto({ seconds = 15, maxFrames = maxKeyframesPerTurn, question = '', prompt = '', sessionId = '', uploadToHub = false, deviceId = '', timeoutMs = 12_000 } = {}) {
     let frames = [], triggeredDeviceCapture = false;
@@ -632,7 +633,7 @@ export function createStackChanGateway(options = {}) {
       device.listening = true;
       lastDiagnostics.peakVadRms = null;
       hardwareCtrl.setFeedbackState(device, 'listening');
-      if (autoVisualGaze && device.mcpSupported && !werewolf.isActive()) void speakerGaze.trackSpeakerVisually(device);
+      if (autoVisualGaze && device.mcpSupported && !werewolf.isActive() && !homework.isActive()) void speakerGaze.trackSpeakerVisually(device);
       if (captureCameraOnListen && supportsStackChanFrames(device)) {
         device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
       }

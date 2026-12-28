@@ -377,6 +377,62 @@ describe('createHomeworkController Plan B selective VLM escalation', () => {
       ctrl.destroy();
     }
   });
+
+  it('degrades to vlmInterval-throttled VLM checks on ONNX runtime inference_error (ok: false, needsVlmVerify: true) and requests fresh calibration frames', async () => {
+    const clock = makeClock(200_000);
+    const captureOpts = [];
+    let vlmCalls = 0;
+
+    const ctrl = createHomeworkController({
+      captureFrame: async (opts = {}) => {
+        captureOpts.push(opts);
+        return FAKE_JPEG;
+      },
+      postureDetector: {
+        available: true,
+        backend: 'onnxruntime-movenet',
+        reason: 'ok',
+        async analyzeFrame() {
+          return { ok: false, status: 'unknown', needsVlmVerify: true, confidence: 0, metrics: null, reason: 'inference_error' };
+        },
+      },
+      verifyWithVlm: async () => {
+        vlmCalls += 1;
+        return '{"status":"slouching","reason":"head close to desk"}';
+      },
+      calibrationDelayMs: 0,
+      calibrationFrames: 2,
+      vlmCheckIntervalMs: 50_000,
+      debounceCountVlm: 2,
+      tickIntervalMs: 60_000,
+      now: clock.now,
+    });
+
+    try {
+      await ctrl.start();
+      assert.equal(captureOpts.length, 2);
+      assert.equal(captureOpts[0]?.fresh, true, 'calibration frame 1 must request fresh capture');
+      assert.equal(captureOpts[1]?.fresh, true, 'calibration frame 2 must request fresh capture');
+
+      const r1 = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls, 1, 'runtime ONNX inference_error with needsVlmVerify must fall back to VLM');
+      assert.equal(r1.source, 'onnx+vlm');
+      assert.equal(r1.status, 'slouching');
+      assert.equal(captureOpts[2]?.fresh, undefined, 'regular monitor sample may use cached stream frame');
+
+      // Throttled inside 50s VLM interval
+      clock.advance(10_000);
+      const rThrottled = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls, 1);
+      assert.equal(rThrottled.vlmThrottled, true);
+
+      // Recalibrate also demands fresh frames
+      await ctrl.recalibrate();
+      assert.equal(captureOpts.at(-1)?.fresh, true, 'recalibrate must request fresh capture');
+    } finally {
+      ctrl.destroy();
+    }
+  });
 });
 
 describe('createHomeworkController Plan A VLM-only & timer_only fallbacks', () => {

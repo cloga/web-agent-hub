@@ -261,10 +261,10 @@ export function createHomeworkController({
   const resetStreaks = () => { st.streakKind = ''; st.streakCount = 0; st.amberWarnedForSlouch = false; };
   const teardownTimersAndAborts = () => { clearTimers(); abortCalibration(); abortActiveSpeech(); if (sessionAbort) { sessionAbort.abort(); sessionAbort = null; } };
 
-  async function safeCaptureFrame() {
+  async function safeCaptureFrame(opts = {}) {
     if (typeof captureFrame !== 'function') return null;
     try {
-      const buf = await captureFrame();
+      const buf = await captureFrame(opts);
       return buf && (Buffer.isBuffer(buf) || buf instanceof Uint8Array) && buf.length > 0 ? buf : null;
     } catch (err) {
       logger?.warn?.('[homeworkBridge] captureFrame failed:', err?.message || err);
@@ -344,7 +344,7 @@ export function createHomeworkController({
         for (let i = 0; i < cfg.calFrames; i += 1) {
           if (stepMs > 0) await sleepAbortable(stepMs, calSignal);
           if (aborted()) return { completed: false, nextBaseline: null };
-          const jpeg = await safeCaptureFrame();
+          const jpeg = await safeCaptureFrame({ fresh: true });
           if (aborted()) return { completed: false, nextBaseline: null };
           if (!jpeg) continue;
           try {
@@ -489,7 +489,9 @@ export function createHomeworkController({
       if (mode === 'local_onnx') {
         const localRes = await postureDetector.analyzeFrame(jpeg, { baseline: st.baseline, strictness: st.strictness });
         if (epoch !== sessionEpoch || st.phase !== 'focus') return { skipped: true, reason: 'stale' };
-        if (localRes?.ok === false) return { skipped: false, status: 'unknown', source: 'onnx', reason: String(localRes.reason || '') };
+        if (localRes?.ok === false && localRes?.needsVlmVerify !== true) {
+          return { skipped: false, status: 'unknown', source: 'onnx', reason: String(localRes.reason || '') };
+        }
         if (localRes?.needsVlmVerify === true) {
           if (typeof verifyWithVlm === 'function') {
             if (now() - st.lastVlmCallAt >= cfg.vlmInterval) {
@@ -534,11 +536,18 @@ export function createHomeworkController({
     st.questionKeys.add(key); st.questions.push(clean); notifyState();
     return true;
   }
+  function currentPhaseLed() {
+    if (st.phase === 'calibrating') return LED.calibrating;
+    if (st.phase === 'break') return st.bannerTone === 'celebrate' ? LED.celebrate : LED.break;
+    if (st.phase === 'focus') return st.bannerTone === 'warn' ? LED.amber : LED.focus;
+    return LED.off;
+  }
   function setFocusPaused(paused) {
     const next = Boolean(paused);
     if (next === st.focusPaused) return;
     st.focusPaused = next;
     if (st.focusPaused) abortActiveSpeech();
+    else if (isActive() && st.phase !== 'paused') safeSetLed(currentPhaseLed());
     if (isActive()) notifyState();
   }
   async function stop({ postSummary = true, speakGoodbye = true } = {}) {

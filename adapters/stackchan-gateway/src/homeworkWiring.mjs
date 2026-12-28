@@ -37,12 +37,14 @@ export function createGatewayHomeworkIntegration({
     }
   };
 
-  async function captureFrame() {
+  async function captureFrame({ fresh = false } = {}) {
     if (typeof options.captureHomeworkFrame === 'function') {
-      return options.captureHomeworkFrame();
+      return options.captureHomeworkFrame({ fresh: Boolean(fresh) });
     }
-    const recent = visionBuffer?.sampleFrames?.({ seconds: 4, maxFrames: 1 }) || [];
-    if (recent.length > 0 && recent[0]?.data) return recent[0].data;
+    if (!fresh) {
+      const recent = visionBuffer?.sampleFrames?.({ seconds: 4, maxFrames: 1 }) || [];
+      if (recent.length > 0 && recent[0]?.data) return recent[0].data;
+    }
     const targets = Array.from(devices?.values?.() || []).filter((d) => d?.conn?.readyState === 'open');
     if (targets.length === 0 || !targets[0].mcpSupported) return null;
     const dev = targets[0];
@@ -80,8 +82,8 @@ export function createGatewayHomeworkIntegration({
       prompt: `${VLM_POSTURE_PROMPT}${hintLine}`,
       attachments: [attachment],
       executionMode: 'no_tools',
-      reasoningEffort: 'none',
       ...(cb?.model ? { model: cb.model } : {}),
+      ...(cb?.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}),
     });
     if (!turnId || typeof hubClient?.waitForTurnReply !== 'function') {
       return { status: 'unknown', reason: 'no_turn' };
@@ -101,8 +103,8 @@ export function createGatewayHomeworkIntegration({
     await hubClient.sendTurn(resolved.sessionId, {
       prompt: `[StackChan 陪写作业家长小结] 请直接简短确认已收到以下陪读记录，不要改写数据或追问：\n\n${summaryText}`,
       executionMode: 'no_tools',
-      reasoningEffort: 'none',
       ...(cb?.model ? { model: cb.model } : {}),
+      ...(cb?.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}),
     });
     return { ok: true };
   }
@@ -111,7 +113,7 @@ export function createGatewayHomeworkIntegration({
     || (typeof hubClient?.uploadAttachment === 'function' && typeof hubClient?.sendTurn === 'function');
 
   const controller = createHomeworkController({
-    speakItem: ({ text, emotion = 'happy', signal = null }) => speak({ text, emotion, signal }),
+    speakItem: ({ text, emotion = 'happy', signal = null }) => speak({ text, emotion, signal, skipFeedbackState: true }),
     setLed: (rgb) => hardwareCtrl?.setLed?.(rgb),
     captureFrame,
     postureDetector,
