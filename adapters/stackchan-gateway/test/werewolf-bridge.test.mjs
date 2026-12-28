@@ -8,6 +8,7 @@ import {
   formatWerewolfSubtitlePrefix,
   buildWerewolfHudPayload,
   extractPublicNarrationItems,
+  coalesceConsecutiveModeratorItems,
   parseWerewolfVoiceAction,
   buildHumanTurnPrompt,
   createWerewolfController,
@@ -392,6 +393,7 @@ describe('createWerewolfController', () => {
         spoken.push(entry);
       },
       pollIntervalMs: 60_000,
+      interItemGapMs: 0,
     });
 
     const bound = await controller.bindGame('ww_game_01', { autoStep: true, seedExisting: true });
@@ -485,6 +487,7 @@ describe('createWerewolfController', () => {
       speakItem: async (item) => { spoken.push(item); },
       onStateChange: (s) => states.push(s),
       pollIntervalMs: 60_000,
+      interItemGapMs: 0,
     });
 
     await controller.bindGame('game_idem_1', { seedExisting: false, autoStep: true });
@@ -531,6 +534,7 @@ describe('createWerewolfController', () => {
       },
       speakItem: async (entry) => { spoken.push(entry); },
       pollIntervalMs: 60_000,
+      interItemGapMs: 0,
     });
 
     await controller.bindGame('game_fin_1', { seedExisting: false, autoStep: true, preferHubTts: false });
@@ -558,6 +562,7 @@ describe('createWerewolfController', () => {
       },
       speakItem: async (entry) => { fallbackSpoken.push(entry); },
       pollIntervalMs: 60_000,
+      interItemGapMs: 0,
       logger: { warn() {} },
     });
     await errController.bindGame('game_fin_1', { seedExisting: false, autoStep: false, preferHubTts: false });
@@ -759,5 +764,252 @@ describe('createWerewolfController', () => {
 
     controller.unbindGame();
     assert.equal(controller.getState().focusPaused, false);
+  });
+
+  it('coalesceConsecutiveModeratorItems merges consecutive moderator lines, preserves player speeches, and respects maxChars', async () => {
+    const raw = [
+      { key: 'k1', kind: 'moderator', emotion: 'thinking', text: '狼人请闭眼。' },
+      { key: 'k2', kind: 'moderator', emotion: 'sad', text: '昨晚2号倒牌。' },
+      { key: 'k3', kind: 'moderator', emotion: 'neutral', text: '天亮了。' },
+      { key: 'p1', kind: 'player', seatNumber: 1, voice: 'v1', pan: -60, emotion: 'neutral', text: '我是好人。' },
+      { key: 'p2', kind: 'player', seatNumber: 9, voice: 'v9', pan: 60, emotion: 'neutral', text: '我也好人。' },
+      { key: 'k4', kind: 'moderator', emotion: 'neutral', text: '请投票。' },
+      { key: 'k5', kind: 'moderator', emotion: 'happy', text: '好人获胜！' },
+    ];
+
+    const merged = coalesceConsecutiveModeratorItems(raw);
+    assert.equal(merged.length, 4);
+    assert.equal(merged[0].kind, 'moderator');
+    assert.equal(merged[0].text, '狼人请闭眼。 昨晚2号倒牌。 天亮了。');
+    assert.deepEqual(merged[0].keys, ['k1', 'k2', 'k3']);
+    assert.equal(merged[0].emotion, 'thinking', 'last is neutral so falls back to first non-neutral');
+
+    assert.equal(merged[1].kind, 'player');
+    assert.equal(merged[1].seatNumber, 1);
+    assert.deepEqual(merged[1].keys, ['p1']);
+
+    assert.equal(merged[2].kind, 'player');
+    assert.equal(merged[2].seatNumber, 9);
+    assert.deepEqual(merged[2].keys, ['p2']);
+
+    assert.equal(merged[3].kind, 'moderator');
+    assert.equal(merged[3].text, '请投票。 好人获胜！');
+    assert.deepEqual(merged[3].keys, ['k4', 'k5']);
+    assert.equal(merged[3].emotion, 'happy', 'last non-neutral wins');
+
+    // maxChars splits moderator run when joining would exceed limit
+    const capped = coalesceConsecutiveModeratorItems(
+      [
+        { key: 'm1', kind: 'moderator', emotion: 'neutral', text: '1234567890' },
+        { key: 'm2', kind: 'moderator', emotion: 'neutral', text: 'abcdefghij' },
+        { key: 'm3', kind: 'moderator', emotion: 'neutral', text: 'klmnopqrst' },
+      ],
+      { maxChars: 21 },
+    );
+    assert.equal(capped.length, 2);
+    assert.equal(capped[0].text, '1234567890 abcdefghij');
+    assert.deepEqual(capped[0].keys, ['m1', 'm2']);
+    assert.equal(capped[1].text, 'klmnopqrst');
+    assert.deepEqual(capped[1].keys, ['m3']);
+
+    // Controller marks all merged keys as spoken so subsequent ticks do not replay them
+    const game = makeSampleGame({
+      gameId: 'ww_coal_1',
+      speeches: [{ id: 'sp_1', seatId: 'seat_1', seatNumber: 1, voice: 'zh-CN-YunxiNeural' }],
+      channels: { public: [] },
+    });
+    const spoken = [];
+    const controller = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return game; },
+        async stepGame() { return { game, stepped: false, waitingForHuman: false }; },
+        async submitHumanAction() { return { game }; },
+      },
+      speakItem: async (entry) => { spoken.push(entry.text); },
+      pollIntervalMs: 60_000,
+      interItemGapMs: 0,
+    });
+    await controller.bindGame('ww_coal_1', { seedExisting: true, autoStep: false, preferHubTts: false });
+    game.channels.public.push(
+      { id: 'mod_a', kind: 'moderator', text: '狼人请闭眼。' },
+      { id: 'mod_b', kind: 'moderator', text: '预言家请睁眼。' },
+      { id: 'sp_1', kind: 'speech', seatId: 'seat_1', text: '我先过。' },
+    );
+    await controller.tick();
+    await controller.tick();
+    assert.deepEqual(spoken, ['狼人请闭眼。 预言家请睁眼。', '我先过。']);
+    assert.equal(controller.getState().spokenCount, 3);
+    controller.unbindGame();
+  });
+
+  it('enforces interItemGapMs between consecutive speakItem calls and cancels gap immediately on setFocusPaused(true)', async () => {
+    const game2 = makeSampleGame({
+      gameId: 'ww_gap_2',
+      speeches: [
+        { id: 'sp_1', seatId: 'seat_1', seatNumber: 1, voice: 'zh-CN-YunxiNeural' },
+        { id: 'sp_9', seatId: 'seat_9', seatNumber: 9, voice: 'zh-CN-YunjianNeural' },
+      ],
+      channels: { public: [] },
+    });
+    const ts2 = [];
+    const c2 = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return game2; },
+        async stepGame() { return { game: game2, stepped: false, waitingForHuman: false }; },
+        async submitHumanAction() { return { game: game2 }; },
+      },
+      speakItem: async (entry) => { ts2.push({ text: entry.text, at: Date.now() }); },
+      pollIntervalMs: 60_000,
+      interItemGapMs: 60,
+    });
+    await c2.bindGame('ww_gap_2', { seedExisting: true, autoStep: false, preferHubTts: false });
+    game2.channels.public.push(
+      { id: 'sp_1', kind: 'speech', seatId: 'seat_1', text: '一号发言。' },
+      { id: 'sp_9', kind: 'speech', seatId: 'seat_9', text: '九号发言。' },
+    );
+    await c2.tick();
+    assert.equal(ts2.length, 2);
+    assert.ok(ts2[1].at - ts2[0].at >= 45, `expected >=45ms gap, got ${ts2[1].at - ts2[0].at}ms`);
+    c2.unbindGame();
+
+    // Abort during long interItemGapMs resolves immediately on setFocusPaused(true)
+    const game3 = makeSampleGame({
+      gameId: 'ww_gap_3',
+      speeches: [
+        { id: 'sp_1', seatId: 'seat_1', seatNumber: 1, voice: 'zh-CN-YunxiNeural' },
+        { id: 'sp_9', seatId: 'seat_9', seatNumber: 9, voice: 'zh-CN-YunjianNeural' },
+      ],
+      channels: { public: [] },
+    });
+    const spoken3 = [];
+    const firstDone = Promise.withResolvers();
+    const c3 = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return game3; },
+        async stepGame() { return { game: game3, stepped: false, waitingForHuman: false }; },
+        async submitHumanAction() { return { game: game3 }; },
+      },
+      speakItem: async (entry) => {
+        spoken3.push(entry.text);
+        if (entry.text === '一号发言。') firstDone.resolve();
+      },
+      pollIntervalMs: 60_000,
+      interItemGapMs: 5000,
+    });
+    await c3.bindGame('ww_gap_3', { seedExisting: true, autoStep: false, preferHubTts: false });
+    game3.channels.public.push(
+      { id: 'sp_1', kind: 'speech', seatId: 'seat_1', text: '一号发言。' },
+      { id: 'sp_9', kind: 'speech', seatId: 'seat_9', text: '九号发言。' },
+    );
+    const startAt = Date.now();
+    const tickPromise = c3.tick();
+    await firstDone.promise;
+    c3.setFocusPaused(true);
+    await tickPromise;
+    const elapsed = Date.now() - startAt;
+    assert.ok(elapsed < 500, `expected immediate abort of 5000ms gap, took ${elapsed}ms`);
+    assert.deepEqual(spoken3, ['一号发言。']);
+    c3.unbindGame();
+  });
+
+  it('serializes concurrent tick() and stepNow() with zero overlapping speakItem calls while allowing immediate voice exit', async () => {
+    const game = makeSampleGame({
+      gameId: 'ww_serial_1',
+      speeches: [
+        { id: 'sp_1', seatId: 'seat_1', seatNumber: 1, voice: 'zh-CN-YunxiNeural' },
+        { id: 'sp_9', seatId: 'seat_9', seatNumber: 9, voice: 'zh-CN-YunjianNeural' },
+      ],
+      channels: { public: [] },
+    });
+
+    let activeSpeaks = 0;
+    let maxConcurrentSpeaks = 0;
+    const spoken = [];
+    const tickSpeakStarted = Promise.withResolvers();
+    const releaseTickSpeak = Promise.withResolvers();
+
+    const controller = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return game; },
+        async stepGame() {
+          const next = makeSampleGame({
+            gameId: 'ww_serial_1',
+            revision: 4,
+            speeches: game.speeches,
+            channels: {
+              public: [
+                ...game.channels.public,
+                { id: 'sp_9', kind: 'speech', seatId: 'seat_9', text: '来自stepNow的发言。' },
+              ],
+            },
+          });
+          return { game: next, stepped: true, waitingForHuman: false };
+        },
+        async submitHumanAction() { return { game }; },
+      },
+      speakItem: async (entry) => {
+        activeSpeaks += 1;
+        maxConcurrentSpeaks = Math.max(maxConcurrentSpeaks, activeSpeaks);
+        spoken.push(entry.text);
+        try {
+          if (entry.text === '来自tick的发言。') {
+            tickSpeakStarted.resolve();
+            await releaseTickSpeak.promise;
+          } else {
+            await new Promise((r) => setTimeout(r, 10));
+          }
+        } finally {
+          activeSpeaks -= 1;
+        }
+      },
+      pollIntervalMs: 60_000,
+      interItemGapMs: 0,
+    });
+
+    await controller.bindGame('ww_serial_1', { seedExisting: true, autoStep: false, preferHubTts: false });
+    game.channels.public.push({ id: 'sp_1', kind: 'speech', seatId: 'seat_1', text: '来自tick的发言。' });
+
+    const tickP = controller.tick();
+    await tickSpeakStarted.promise;
+    // Start stepNow() while tick()'s speakItem is still in-flight; also fire a redundant tick()
+    const stepP = controller.stepNow();
+    const droppedTickP = controller.tick();
+    await droppedTickP;
+    assert.deepEqual(spoken, ['来自tick的发言。'], 'stepNow must wait until active tick completes');
+
+    releaseTickSpeak.resolve();
+    const [ , stepRes ] = await Promise.all([tickP, stepP]);
+    assert.equal(stepRes.ok, true);
+    assert.equal(maxConcurrentSpeaks, 1, 'speakItem must never overlap across tick() and stepNow()');
+    assert.deepEqual(spoken, ['来自tick的发言。', '来自stepNow的发言。']);
+
+    // Voice exit ("退出狼人杀") must unbind immediately without waiting behind an in-flight speech
+    const blockedSpeak = Promise.withResolvers();
+    let blockedAborted = false;
+    const exitController = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return game; },
+        async stepGame() { return { game, stepped: false, waitingForHuman: false }; },
+        async submitHumanAction() { return { game }; },
+      },
+      speakItem: async (entry) => {
+        if (entry.text === '来自tick的发言。') {
+          blockedSpeak.resolve();
+          await new Promise((resolve) => {
+            entry.signal?.addEventListener('abort', () => { blockedAborted = true; resolve(); }, { once: true });
+          });
+        }
+      },
+      pollIntervalMs: 60_000,
+      interItemGapMs: 0,
+    });
+    await exitController.bindGame('ww_serial_1', { seedExisting: false, autoStep: false, preferHubTts: false });
+    await blockedSpeak.promise;
+    const exitRes = await exitController.handleVoiceInput('退出狼人杀');
+    assert.equal(exitRes.ok, true);
+    assert.equal(exitRes.unbound, true);
+    assert.equal(blockedAborted, true);
+    assert.equal(exitController.isActive(), false);
+    controller.unbindGame();
   });
 });

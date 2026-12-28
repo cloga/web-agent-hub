@@ -2,16 +2,10 @@
 
 const crypto = require('node:crypto');
 const {
-  ALLOWED_DEVICE_ROLES,
-  sanitizeDeviceRole,
-  isLoopbackOrUnspecifiedHostname,
-  isPrivateLanHostname,
-  isPrivateLanUrl,
-  isStackChanKind,
-  isStackChanRelayDevice,
-  cleanRelayDisplayName,
-  projectLogicalDevices,
-  selectRelayCommandTargets,
+  ALLOWED_DEVICE_ROLES, sanitizeDeviceRole, sanitizeDeviceTelemetry,
+  isLoopbackOrUnspecifiedHostname, isPrivateLanHostname, isPrivateLanUrl,
+  isStackChanKind, isStackChanRelayDevice, cleanRelayDisplayName,
+  projectLogicalDevices, selectRelayCommandTargets,
 } = require('./deviceRelayProjection');
 const { createCommandPayloadSanitizer } = require('./deviceCommandSanitizer');
 const {
@@ -394,6 +388,7 @@ function projectDevice(record, now) {
     speechVoice: sanitizeSpeechVoice(record.speechVoice),
     volume: sanitizeVolume(record.volume),
     voiceCommands: sanitizeVoiceCommands(record.voiceCommands),
+    telemetry: sanitizeDeviceTelemetry(record.telemetry),
     cachedFirmware: sanitizeCachedFirmware(record.cachedFirmware),
     updateStatus: record.updateStatus ?? null,
     lastSeenAt: record.lastSeenAt || '',
@@ -510,6 +505,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       speechVoice: restoreConfig?.speechVoice ?? sanitizeSpeechVoice(body?.speechVoice),
       volume: restoreConfig?.volume !== undefined ? restoreConfig.volume : sanitizeVolume(body?.volume),
       voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),
+      telemetry: sanitizeDeviceTelemetry(body?.telemetry),
       cachedFirmware: sanitizeCachedFirmware(body?.cachedFirmware),
       updateStatus: sanitizeUpdateStatus(body?.updateStatus),
       authorizedGrant: existingGrant,
@@ -791,7 +787,7 @@ module.exports = {
   DEVICE_ONLINE_WINDOW_MS, MAX_DEVICES, MAX_PENDING_COMMANDS_PER_DEVICE,
   ALLOWED_DEVICE_COMMANDS, ALLOWED_SPEECH_PROVIDERS, ALLOWED_RELAY_MODES, ALLOWED_DEVICE_ROLES,
   sanitizeDeviceId, sanitizeLanUrl, isLoopbackOrUnspecifiedHostname, isPrivateLanHostname, isPrivateLanUrl,
-  sanitizeDeviceRole, isStackChanRelayDevice, cleanRelayDisplayName, projectLogicalDevices,
+  sanitizeDeviceRole, sanitizeDeviceTelemetry, isStackChanRelayDevice, cleanRelayDisplayName, projectLogicalDevices,
   sanitizeCommandPayload,
   recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, getDeviceCommandResult, listDevices, enqueueDeviceCommand, dispatchDeviceCommand,
   CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeCaptureUploadGrant,

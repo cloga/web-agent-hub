@@ -77,6 +77,7 @@ export function createStackChanGateway(options = {}) {
     lastSttText: '', lastSttAt: null, lastSttBytes: 0, lastTtsPackets: 0,
     lastTtsAt: null, lastVadReason: '', lastVadRms: null, peakVadRms: null, lastError: '',
   };
+  const telemetry = { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, lastTurn: null };
 
   const supportsStackChanFrames = (device) => device?.usesStackChanFrames !== false;
   const stopDeviceVad = (device) => { if (device?.vad) { device.vad.stop(); device.vad = null; } };
@@ -139,20 +140,10 @@ export function createStackChanGateway(options = {}) {
       ok: true,
       pipelineMode: getPipelineMode(),
       connectedDevices: Array.from(devices.values()).map((d) => ({
-        deviceId: d.id,
-        mode: d.mode,
-        pipelineMode: getDevicePipelineMode(d),
-        pipelineModeOverride: d.pipelineModeOverride || null,
-        listening: d.listening,
-        protocolVersion: d.protocolVersion ?? null,
-        usesStackChanFrames: d.usesStackChanFrames ?? null,
-        audioFormat: d.audioFormat || '',
-        audioSampleRate: d.audioSampleRate || 16000,
-        audioFrameDurationMs: d.audioFrameDurationMs || 60,
-        uplinkFrames: d.uplinkFrames || 0,
-        downlinkPackets: d.downlinkPackets || 0,
-        lastVadReason: d.lastVadReason || '',
-        lastSeenAt: d.lastSeenAt,
+        deviceId: d.id, mode: d.mode, pipelineMode: getDevicePipelineMode(d), pipelineModeOverride: d.pipelineModeOverride || null,
+        listening: d.listening, protocolVersion: d.protocolVersion ?? null, usesStackChanFrames: d.usesStackChanFrames ?? null,
+        audioFormat: d.audioFormat || '', audioSampleRate: d.audioSampleRate || 16000, audioFrameDurationMs: d.audioFrameDurationMs || 60,
+        uplinkFrames: d.uplinkFrames || 0, downlinkPackets: d.downlinkPackets || 0, lastVadReason: d.lastVadReason || '', lastSeenAt: d.lastSeenAt,
       })),
       lastHardwareSeenAt: lastHardwareSeenAt || '',
       activeSession: sessionRouter.getActiveSession(),
@@ -164,6 +155,7 @@ export function createStackChanGateway(options = {}) {
       volume: getVolume(),
       voiceCommands: getVoiceCommandCatalog(),
       lastDiagnostics: { ...lastDiagnostics },
+      telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null },
       werewolf: werewolf.getState(),
       stage: stage.getState(),
       cachedFirmware: (() => { const c = typeof getCachedFirmware === 'function' ? getCachedFirmware() : null; return c ? { version: c.version, sha256: c.sha256, size: c.size } : null; })(),
@@ -207,7 +199,17 @@ export function createStackChanGateway(options = {}) {
   const { getVolume, setVolume, moveHead, setLed } = hardwareCtrl;
 
   function speakToDevice(device, text, opts = {}) {
-    const run = () => (opts?.signal?.aborted ? { spokenSentences: 0, sentPackets: 0 } : deliverSpeechToDevice(device, text, { ...opts, volume: getVolume(), speechProvider, audioCodec, downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, logger }));
+    if (device._speakingNow) telemetry.overlaps += 1;
+    const run = async () => {
+      if (opts?.signal?.aborted) return { spokenSentences: 0, sentPackets: 0 };
+      device._speakingNow = true;
+      const prevErr = lastDiagnostics.lastError;
+      try {
+        const res = await deliverSpeechToDevice(device, text, { ...opts, volume: getVolume(), speechProvider, audioCodec, downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, logger });
+        if (lastDiagnostics.lastError && lastDiagnostics.lastError !== prevErr) telemetry.ttsErrors += 1;
+        return res;
+      } catch (err) { telemetry.ttsErrors += 1; throw err; } finally { device._speakingNow = false; }
+    };
     const next = (device._speakChain || Promise.resolve()).catch(() => {}).then(run);
     device._speakChain = next.catch(() => {});
     return next;
@@ -434,19 +436,26 @@ export function createStackChanGateway(options = {}) {
     device.activeTurnSessionId = '';
     hardwareCtrl.setFeedbackState(device, 'thinking');
 
+    const turnStartedAt = Date.now();
+    let sttMs = 0;
+    let wavLen = 0;
     try {
       let transcript = inlineText;
       if (!transcript && rawChunks.length > 0 && speechProvider?.configured) {
         try {
           const { wav, contentType } = await prepareUplinkWav(rawChunks, device, { codec: audioCodec, logger });
           if (wav.length > 0) {
-            lastDiagnostics.lastSttBytes = wav.length;
+            wavLen = wav.length;
+            lastDiagnostics.lastSttBytes = wavLen;
+            const sttStart = Date.now();
             transcript = String((await speechProvider.transcribe(wav, { contentType }))?.text || '').trim();
+            sttMs = Date.now() - sttStart;
             lastDiagnostics.lastSttText = transcript.slice(0, 200);
             lastDiagnostics.lastSttAt = new Date().toISOString();
           }
         } catch (err) {
           if (abortController.signal.aborted) return;
+          telemetry.sttErrors += 1;
           lastDiagnostics.lastError = String(err?.message || err).slice(0, 200);
           logger.warn?.(`[stackchan-gateway] STT failed: ${err?.message || err}`);
           await speakToDevice(device, '语音识别失败，请再试一次。', { emotion: 'sad', signal: abortController.signal });
@@ -533,6 +542,8 @@ export function createStackChanGateway(options = {}) {
         stage, sessionRouter, speakToDevice, speechProvider, audioCodec, volume: hardwareCtrl.getVolume(),
         downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, logger,
       });
+      telemetry.turns += 1;
+      telemetry.lastTurn = { sttMs, ttfaMs: null, totalMs: Date.now() - turnStartedAt, sttBytes: wavLen, ok: Boolean(completed), updatedAt: new Date().toISOString() };
       if (!completed) return;
       if (!abortController.signal.aborted && reply.rolloverRecommendation?.recommended) {
         await maybeAutoRolloverAfterTurn({ sessionId: dispatched.sessionId, rolloverRecommendation: reply.rolloverRecommendation, sessionRouter, hubClient, logger });
@@ -728,26 +739,11 @@ export function createStackChanGateway(options = {}) {
     }
     const id = String(conn.url.searchParams.get('deviceId') || conn.req.headers['x-device-id'] || '').trim() || conn.id;
     const device = {
-      id,
-      conn,
-      mode: 'manual',
-      pipelineModeOverride,
-      protocolVersion: null,
+      id, conn, mode: 'manual', pipelineModeOverride, protocolVersion: null,
       usesStackChanFrames: conn.url.pathname === '/stackChan/ws' ? true : null,
-      audioFormat: '',
-      audioSampleRate: 16000,
-      audioChannels: 1,
-      audioFrameDurationMs: 60,
-      listening: false,
-      audioChunks: [],
-      audioBytes: 0,
-      uplinkFrames: 0,
-      downlinkPackets: 0,
-      lastVadReason: '',
-      vad: null,
-      dialogFocus: null,
-      activeTurnAbort: null,
-      activeTurnSessionId: '',
+      audioFormat: '', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60,
+      listening: false, audioChunks: [], audioBytes: 0, uplinkFrames: 0, downlinkPackets: 0,
+      lastVadReason: '', vad: null, dialogFocus: null, activeTurnAbort: null, activeTurnSessionId: '',
       lastSeenAt: new Date().toISOString(),
     };
     devices.set(id, device);
@@ -755,6 +751,7 @@ export function createStackChanGateway(options = {}) {
     conn.on('text', (text) => handleDeviceText(device, text));
     conn.on('binary', (buf) => handleDeviceBinary(device, buf));
     conn.on('close', () => {
+      telemetry.disconnects += 1;
       stopDeviceVad(device);
       hardwareCtrl.stopPulse(device);
       speakerGaze.clearDevice(id);

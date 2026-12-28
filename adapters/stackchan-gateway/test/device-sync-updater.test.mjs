@@ -808,6 +808,43 @@ test('loadConfigFromEnv resolves gatewayRole (relay for private LAN, device for 
   assert.equal(hbBodies[1].commandResults[0].attachments[0].url, '/api/attachments/owner/att_1');
 });
 
+test('createHubDeviceSync forwards gateway telemetry in heartbeat payload', async () => {
+  const sampleTelemetry = {
+    turns: 5,
+    sttErrors: 1,
+    ttsErrors: 0,
+    overlaps: 2,
+    disconnects: 1,
+    lastTurn: { sttMs: 140, ttfaMs: null, totalMs: 920, sttBytes: 8192, ok: true, updatedAt: '2026-12-28T04:00:00.000Z' },
+  };
+  let captured = null;
+  const sync = createHubDeviceSync({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'tok-telemetry',
+    deviceId: 'stackchan-telemetry',
+    gateway: { getStatus: () => ({ connectedDevices: [], telemetry: sampleTelemetry }) },
+    fetchImpl: async (_url, init) => {
+      captured = JSON.parse(init.body);
+      return { ok: true, status: 200, json: async () => ({ ok: true, commands: [] }) };
+    },
+    logger: { warn() {} },
+  });
+  const res = await sync.beat();
+  assert.equal(res.ok, true);
+  assert.deepEqual(captured.telemetry, sampleTelemetry);
+
+  const gw = createStackChanGateway({ deviceToken: 'tok' });
+  assert.deepEqual(gw.getStatus().telemetry, {
+    turns: 0,
+    sttErrors: 0,
+    ttsErrors: 0,
+    overlaps: 0,
+    disconnects: 0,
+    lastTurn: null,
+  });
+});
+
+
 test('createFirmwareCache verifies ESP32 magic + SHA-256 and gateway serves /xiaozhi/ota/app.bin automatically', async () => {
   const { createFirmwareCache } = await import('../src/firmwareCache.mjs');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-fw-cache-'));
