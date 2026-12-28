@@ -23,6 +23,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/pipelineMode.mjs',
   'src/protocol.mjs',
   'src/sessionRouter.mjs',
+  'src/speakerGaze.mjs',
   'src/speech.mjs',
   'src/spokenFilter.mjs',
   'src/stageHub.mjs',

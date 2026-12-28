@@ -31,6 +31,10 @@ test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids fa
   assert.deepEqual(parseLayer1VoiceCommand('音量调到50', deps), { matched: true, command: 'set_volume', volume: 50 });
   assert.deepEqual(parseLayer1VoiceCommand('声音调到八十', deps), { matched: true, command: 'set_volume', volume: 80 });
   assert.deepEqual(parseLayer1VoiceCommand('静音', deps), { matched: true, command: 'set_volume', volume: 0 });
+  assert.deepEqual(parseLayer1VoiceCommand('看我呀', deps), { matched: true, command: 'gaze', type: 'gaze', action: 'track' });
+  assert.deepEqual(parseLayer1VoiceCommand('抬头一点', deps), { matched: true, command: 'gaze', type: 'gaze', action: 'pitch_up' });
+  assert.deepEqual(parseLayer1VoiceCommand('低头吧', deps), { matched: true, command: 'gaze', type: 'gaze', action: 'pitch_down' });
+  assert.deepEqual(parseLayer1VoiceCommand('回正', deps), { matched: true, command: 'gaze', type: 'gaze', action: 'reset' });
 
   // Long natural Layer-2 sentences must NOT be swallowed by Layer-1 regexes (including stage keywords)
   assert.equal(parseLayer1VoiceCommand('帮我换个更聪明的模型然后总结今天的工作日志', deps).matched, false);
@@ -42,7 +46,7 @@ test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids fa
   assert.equal(parseLayer1VoiceCommand('音量加减键在哪', deps).matched, false);
 
   const catalog = getVoiceCommandCatalog();
-  assert.equal(catalog.layer1.length, 7);
+  assert.equal(catalog.layer1.length, 8);
   assert.ok(catalog.layer2.length >= 1);
 });
 
@@ -400,4 +404,55 @@ test('speakToDevice delays first sentence_start after tts.start, applies subtitl
   const countAtAbort = events.length;
   await new Promise((r) => setTimeout(r, 260));
   assert.equal(events.length, countAtAbort, 'aborted speakToDevice must not emit leaked subtitle timers');
+});
+
+test('executeLayer1VoiceCommand handles gaze commands and hardwareCtrl syncs gaze posture & manual targets', async () => {
+  const { createHardwareController, speakToDevice } = await import('../src/deviceSpeaker.mjs');
+  const { createSpeakerGazeController } = await import('../src/speakerGaze.mjs');
+
+  const gazeCalls = [];
+  const spoken = [];
+  const fakeDevice = { id: 'sc-gaze', mcpSupported: true, conn: { readyState: 'open', sendJson() {}, sendBinary() {} } };
+  const fakeGaze = {
+    async trackSpeakerVisually(dev, opts) { gazeCalls.push(['track', dev.id, opts]); return { ok: true, found: true }; },
+    nudgeTarget(id, delta) { gazeCalls.push(['nudge', id, delta]); return { yaw: 0, pitch: 30 }; },
+    resetTarget(id) { gazeCalls.push(['reset', id]); return { yaw: 0, pitch: 22 }; },
+    applyStatePosture(dev, state, opts) { gazeCalls.push(['posture', dev.id, state, opts]); return true; },
+  };
+  const speakStub = async (_d, text) => { spoken.push(text); };
+
+  assert.equal(await executeLayer1VoiceCommand({ type: 'gaze', action: 'track' }, { device: fakeDevice, speakerGaze: fakeGaze, speakToDevice: speakStub }), true);
+  assert.equal(await executeLayer1VoiceCommand({ type: 'gaze', action: 'pitch_up' }, { device: fakeDevice, speakerGaze: fakeGaze, speakToDevice: speakStub }), true);
+  assert.equal(await executeLayer1VoiceCommand({ type: 'gaze', action: 'pitch_down' }, { device: fakeDevice, speakerGaze: fakeGaze, speakToDevice: speakStub }), true);
+  assert.equal(await executeLayer1VoiceCommand({ type: 'gaze', action: 'reset' }, { device: fakeDevice, speakerGaze: fakeGaze, speakToDevice: speakStub }), true);
+  assert.deepEqual(gazeCalls, [
+    ['track', 'sc-gaze', { force: true }],
+    ['nudge', 'sc-gaze', { deltaPitch: 8 }],
+    ['nudge', 'sc-gaze', { deltaPitch: -8 }],
+    ['reset', 'sc-gaze'],
+  ]);
+  assert.match(spoken[0], /看到你啦/);
+  assert.match(spoken[1], /抬头/);
+  assert.match(spoken[2], /低头/);
+  assert.match(spoken[3], /回正/);
+
+  // Real hardwareCtrl + speakerGaze wiring: manual moveHead updates target, fromGaze does not, speakToDevice pan uses MCP
+  const sentJson = [];
+  const sentBin = [];
+  const mcpDev = { id: 'sc-mcp', mcpSupported: true, usesStackChanFrames: true, conn: { readyState: 'open', sendJson: (m) => sentJson.push(m), sendBinary: (b) => sentBin.push(b) } };
+  const ctrl = createHardwareController({ devices: new Map([['sc-mcp', mcpDev]]) });
+  const gaze = createSpeakerGazeController({ moveHead: (args) => ctrl.moveHead({ ...args, fromGaze: true }) });
+  ctrl.setGazeController(gaze);
+
+  ctrl.moveHead({ yaw: -18, pitch: 28, deviceId: 'sc-mcp' });
+  assert.deepEqual({ yaw: gaze.getTarget('sc-mcp').yaw, pitch: gaze.getTarget('sc-mcp').pitch }, { yaw: -18, pitch: 28 });
+
+  sentJson.length = 0;
+  sentBin.length = 0;
+  await speakToDevice(mcpDev, '二号发言', { pan: 35, hardwareCtrl: ctrl });
+  const headCalls = sentJson
+    .filter((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.robot.set_head_angles')
+    .map((m) => m.payload.params.arguments);
+  assert.ok(headCalls.some((a) => a.yaw === 35 && a.pitch === 28), 'speakToDevice pan on MCP device must route via set_head_angles with target pitch');
+  assert.equal(sentBin.length, 0, 'MCP device must not receive binary CONTROL_MOTION frames for pan');
 });
