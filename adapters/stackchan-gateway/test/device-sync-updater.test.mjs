@@ -846,16 +846,21 @@ test('createFirmwareCache verifies ESP32 magic + SHA-256 and gateway serves /xia
     const gw = createStackChanGateway({
       host: '127.0.0.1',
       port: 0,
+      otaToken: 'strict-ota-tok',
+      allowedDeviceMacs: 'aa:bb:cc:dd:ee:ff',
       getCachedFirmware: goodCache.getCachedFirmware,
     });
     const addr = await gw.start();
     try {
-      const otaRes = await fetch(`http://127.0.0.1:${addr.port}/xiaozhi/ota/`);
+      const otaRes = await fetch(`http://127.0.0.1:${addr.port}/xiaozhi/ota/?token=strict-ota-tok`, {
+        headers: { 'Device-Id': 'aa:bb:cc:dd:ee:ff' },
+      });
       assert.equal(otaRes.status, 200);
       const otaJson = await otaRes.json();
       assert.equal(otaJson.firmware.version, '1.6.2.99');
       assert.equal(otaJson.firmware.url, `http://127.0.0.1:${addr.port}/xiaozhi/ota/app.bin`);
 
+      // xiaozhi-esp32 Ota::Upgrade() fetches app.bin with NO Device-Id or Authorization headers over LAN
       const binRes = await fetch(otaJson.firmware.url);
       assert.equal(binRes.status, 200);
       assert.equal(Number(binRes.headers.get('content-length')), fakeApp.length);
@@ -863,6 +868,34 @@ test('createFirmwareCache verifies ESP32 magic + SHA-256 and gateway serves /xia
       assert.equal(downloaded.equals(fakeApp), true);
     } finally {
       await gw.stop();
+    }
+
+    // Fast retry recovers automatically after a transient download failure without waiting 30 minutes
+    const retryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-fw-retry-'));
+    try {
+      let attempt = 0;
+      const retryCache = createFirmwareCache({
+        manifestUrl: 'https://releases.example.test/firmware-manifest.json',
+        cacheDir: retryDir,
+        pollIntervalMs: 30 * 60 * 1000,
+        retryIntervalMs: 25,
+        fetchImpl: async (url) => {
+          if (String(url).endsWith('.json')) {
+            return { ok: true, status: 200, json: async () => ({ version: '1.6.2.100', sha256: fakeSha, appFile: 'stackchan-app.bin' }) };
+          }
+          attempt += 1;
+          if (attempt === 1) throw new Error('transient network timeout');
+          return { ok: true, status: 200, arrayBuffer: async () => fakeApp.buffer.slice(fakeApp.byteOffset, fakeApp.byteOffset + fakeApp.byteLength) };
+        },
+        logger: { log() {}, warn() {} },
+      });
+      retryCache.start();
+      await new Promise((r) => setTimeout(r, 120));
+      retryCache.stop();
+      assert.equal(attempt, 2);
+      assert.equal(retryCache.getCachedFirmware()?.version, '1.6.2.100');
+    } finally {
+      fs.rmSync(retryDir, { recursive: true, force: true });
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

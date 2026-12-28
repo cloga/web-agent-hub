@@ -46,7 +46,9 @@ export function createFirmwareCache({
   manifestUrl = DEFAULT_FIRMWARE_MANIFEST_URL,
   cacheDir = path.join(os.homedir(), '.web-agent-hub', 'stackchan-firmware'),
   pollIntervalMs = 30 * 60 * 1000,
+  retryIntervalMs = 60_000,
   timeoutMs = 30_000,
+  downloadTimeoutMs = 180_000,
   fetchImpl = globalThis.fetch,
   logger = console,
 } = {}) {
@@ -58,6 +60,8 @@ export function createFirmwareCache({
 
   let cached = null;
   let timer = null;
+  let retryTimer = null;
+  let started = false;
   let inFlight = false;
 
   function loadExistingFromDisk() {
@@ -79,9 +83,10 @@ export function createFirmwareCache({
 
   cached = loadExistingFromDisk();
 
-  async function fetchWithTimeout(url) {
+  async function fetchWithTimeout(url, reqTimeoutMs = timeoutMs) {
+    const ms = Math.max(2000, Number(reqTimeoutMs) || 30_000);
     const controller = new AbortController();
-    const t = setTimeout(() => controller.abort(new Error(`Firmware fetch timed out after ${timeoutMs}ms`)), Math.max(2000, Number(timeoutMs) || 30_000));
+    const t = setTimeout(() => controller.abort(new Error(`Firmware fetch timed out after ${ms}ms`)), ms);
     t.unref?.();
     try {
       return await fetchImpl(url, { method: 'GET', redirect: 'follow', signal: controller.signal });
@@ -90,22 +95,41 @@ export function createFirmwareCache({
     }
   }
 
+  function clearRetryTimer() {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  }
+
+  function scheduleFastRetry() {
+    if (!started || disabled || retryTimer) return;
+    const delay = Math.max(10, Number(retryIntervalMs) || 60_000);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (started) void refresh();
+    }, delay);
+    retryTimer.unref?.();
+  }
+
   async function refresh() {
     if (disabled || typeof fetchImpl !== 'function') return { ok: false, skipped: true };
     if (inFlight) return { ok: false, skipped: true, reason: 'in_flight' };
     inFlight = true;
+    let succeeded = false;
     try {
-      const mRes = await fetchWithTimeout(resolvedUrl);
+      const mRes = await fetchWithTimeout(resolvedUrl, timeoutMs);
       if (!mRes.ok) return { ok: false, status: mRes.status };
       const rawManifest = await mRes.json();
       const manifest = sanitizeFirmwareManifest(rawManifest, resolvedUrl);
       if (!manifest) return { ok: false, error: 'invalid_manifest' };
 
       if (cached && cached.version === manifest.version && cached.sha256 === manifest.sha256 && fs.existsSync(binPath)) {
+        succeeded = true;
         return { ok: true, upToDate: true, cached };
       }
 
-      const bRes = await fetchWithTimeout(manifest.url);
+      const bRes = await fetchWithTimeout(manifest.url, downloadTimeoutMs);
       if (!bRes.ok) return { ok: false, status: bRes.status, stage: 'download' };
       const buf = Buffer.from(await bRes.arrayBuffer());
       if (buf.length < 32 || buf.length > MAX_FIRMWARE_BYTES) {
@@ -133,6 +157,7 @@ export function createFirmwareCache({
       fs.renameSync(tmpMeta, metaPath);
 
       cached = { version: manifest.version, sha256: manifest.sha256, size: buf.length, filePath: binPath };
+      succeeded = true;
       logger?.log?.(`[stackchan-firmware] cached v${cached.version} (${cached.size} bytes, sha256=${cached.sha256.slice(0, 12)})`);
       return { ok: true, updated: true, cached };
     } catch (err) {
@@ -140,11 +165,14 @@ export function createFirmwareCache({
       return { ok: false, error: err?.message || String(err) };
     } finally {
       inFlight = false;
+      if (succeeded) clearRetryTimer();
+      else scheduleFastRetry();
     }
   }
 
   function start() {
     if (disabled || timer) return false;
+    started = true;
     void refresh();
     const period = Math.max(60_000, Number(pollIntervalMs) || 30 * 60 * 1000);
     timer = setInterval(() => { void refresh(); }, period);
@@ -153,6 +181,8 @@ export function createFirmwareCache({
   }
 
   function stop() {
+    started = false;
+    clearRetryTimer();
     if (timer) {
       clearInterval(timer);
       timer = null;

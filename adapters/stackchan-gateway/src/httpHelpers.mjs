@@ -148,7 +148,10 @@ function checkOtaRequestAuth(req, res, reqUrl, { otaToken = '', allowedMacSet = 
 }
 
 export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) {
-  if (!checkOtaRequestAuth(req, res, reqUrl, otaConfig)) return;
+  // xiaozhi-esp32 Ota::Upgrade() performs a plain GET without Device-Id or Authorization headers.
+  // Allow private LAN / loopback downloads directly for the public open-source binary; require otaToken on public IPs.
+  const isPrivateClient = isPrivateOrLoopbackAddress(req.socket?.remoteAddress);
+  if (!isPrivateClient && !checkOtaRequestAuth(req, res, reqUrl, { otaToken: otaConfig.otaToken || '', allowedMacSet: new Set() })) return;
   const cached = typeof otaConfig.getCachedFirmware === 'function' ? otaConfig.getCachedFirmware() : null;
   if (!cached?.filePath || !fs.existsSync(cached.filePath)) {
     return sendJson(res, 404, { ok: false, error: 'No cached StackChan firmware binary available.' });
