@@ -227,6 +227,20 @@ function selectStackChanRelayTarget({
   return { ok: false, error: 'No online StackChan LAN relay or cloud fallback is available.' };
 }
 
+function deriveLanOtaUrl(wsUrl) {
+  if (typeof wsUrl !== 'string' || !wsUrl.trim()) return '';
+  try {
+    const parsed = new URL(wsUrl.trim());
+    if (!['ws:', 'wss:', 'http:', 'https:'].includes(parsed.protocol) || !parsed.host) return '';
+    if (!isPrivateLanHostname(parsed.hostname)) return '';
+    const proto = (parsed.protocol === 'wss:' || parsed.protocol === 'https:') ? 'https:' : 'http:';
+    const basePath = parsed.pathname.replace(/\/+$/, '').replace(/\/ws$/i, '');
+    return `${proto}//${parsed.host}${basePath}/xiaozhi/ota/`;
+  } catch {
+    return '';
+  }
+}
+
 function buildHubOtaResponse({ target, env = process.env, now = Date.now() }) {
   const isLan = target.tier === 'preferred_lan' || target.tier === 'bound_host_lan' || target.tier === 'sibling_lan';
   const token = String(
@@ -238,9 +252,11 @@ function buildHubOtaResponse({ target, env = process.env, now = Date.now() }) {
   const fwVersion = String(env?.HUB_STACKCHAN_FIRMWARE_VERSION || '0.1.0').trim().slice(0, 40) || '0.1.0';
   const fwForce = String(env?.HUB_STACKCHAN_FIRMWARE_FORCE || '').trim().toLowerCase();
   const force = fwForce === 'true' || fwForce === '1';
+  const lanOtaUrl = isLan ? deriveLanOtaUrl(target.wsUrl) : '';
 
   return {
     websocket: { url: target.wsUrl, token },
+    lan_ota_url: lanOtaUrl,
     server_time: { timestamp: now, timezone_offset: 0 },
     firmware: {
       version: fwVersion,
@@ -264,6 +280,7 @@ module.exports = {
   isPrivateLanHostname,
   isPrivateLanUrl,
   toWebSocketUrl,
+  deriveLanOtaUrl,
   selectStackChanRelayTarget,
   buildHubOtaResponse,
 };

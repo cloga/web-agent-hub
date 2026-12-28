@@ -29,6 +29,11 @@ on:
         required: false
         default: true
         type: boolean
+      enable_ota_auto_retry:
+        description: "Enable automatic cached LAN-first OTA with 3x primary retry to eliminate boot timeout errors"
+        required: false
+        default: true
+        type: boolean
       artifact_name:
         description: "Output artifact name"
         required: false
@@ -93,6 +98,113 @@ jobs:
                   raise SystemExit("Failed to patch IdleMotionModifier::_update in idle_motion.h")
               p.write_text(patched, encoding="utf-8")
               print("Patched idle_motion.h to disable random idle swaying.")
+          PY
+          fi
+
+      - name: Apply optional LAN-first OTA caching & 3x auto-retry patch
+        env:
+          ENABLE_OTA_AUTO_RETRY: ${{ github.event.inputs.enable_ota_auto_retry }}
+        run: |
+          set -euo pipefail
+          if [ "${ENABLE_OTA_AUTO_RETRY:-true}" = "true" ]; then
+            python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          p = Path("/tmp/stackchan/firmware/xiaozhi-esp32/main/ota.cc")
+          text = p.read_text(encoding="utf-8")
+          marker = "STACKCHAN_AUTO_LAN_OTA_RETRY_PATCHED"
+          if marker not in text:
+              fetch_re = re.compile(
+                  r'auto\s+http\s*=\s*SetupHttp\(\);\s*'
+                  r'std::string\s+data\s*=\s*board\.GetSystemInfoJson\(\);\s*'
+                  r'std::string\s+method\s*=\s*data\.length\(\)\s*>\s*0\s*\?\s*"POST"\s*:\s*"GET";\s*'
+                  r'http->SetContent\(std::move\(data\)\);[\s\S]*?'
+                  r'data\s*=\s*http->ReadAll\(\);\s*http->Close\(\);'
+              )
+              replacement = '''/* STACKCHAN_AUTO_LAN_OTA_RETRY_PATCHED */
+              std::string sys_info = board.GetSystemInfoJson();
+              std::string method = sys_info.length() > 0 ? "POST" : "GET";
+              std::string data;
+              bool fetched = false;
+              NetworkResult<> last_err = std::unexpected(NetworkError::ProtocolError());
+
+              {
+                  Settings wifi_settings("wifi", false);
+                  std::string lan_url = wifi_settings.GetString("lan_ota_url");
+                  if (lan_url.rfind("http://", 0) == 0 && lan_url != url) {
+                      ESP_LOGI(TAG, "Trying cached LAN OTA URL first: %s", lan_url.c_str());
+                      auto lan_http = SetupHttp();
+                      std::string body_copy = sys_info;
+                      lan_http->SetContent(std::move(body_copy));
+                      if (auto opened = lan_http->Open(method, lan_url); opened) {
+                          auto sc = lan_http->GetStatusCode();
+                          if (sc && *sc == 200) {
+                              data = lan_http->ReadAll();
+                              lan_http->Close();
+                              fetched = !data.empty();
+                          } else {
+                              lan_http->Close();
+                          }
+                      }
+                      if (!fetched) {
+                          ESP_LOGW(TAG, "Cached LAN OTA unreachable, falling back to primary OTA URL");
+                      }
+                  }
+              }
+
+              for (int attempt = 1; !fetched && attempt <= 3; ++attempt) {
+                  auto http = SetupHttp();
+                  std::string body_copy = sys_info;
+                  http->SetContent(std::move(body_copy));
+                  if (auto opened = http->Open(method, url); !opened) {
+                      ESP_LOGW(TAG, "OTA open failed (attempt %d/3): %s", attempt, opened.error().ToString().c_str());
+                      last_err = opened;
+                  } else {
+                      auto status_code = http->GetStatusCode();
+                      if (!status_code) {
+                          ESP_LOGW(TAG, "OTA status read failed (attempt %d/3): %s", attempt, status_code.error().ToString().c_str());
+                          last_err = std::unexpected(status_code.error());
+                      } else if (*status_code != 200) {
+                          ESP_LOGW(TAG, "OTA HTTP %d (attempt %d/3)", *status_code, attempt);
+                          last_err = std::unexpected(NetworkError::HttpFailed(*status_code));
+                      } else {
+                          data = http->ReadAll();
+                          http->Close();
+                          fetched = true;
+                          break;
+                      }
+                      http->Close();
+                  }
+                  if (attempt < 3) {
+                      vTaskDelay(pdMS_TO_TICKS(attempt * 1000));
+                  }
+              }
+              if (!fetched) {
+                  return last_err;
+              }'''
+              patched, n = fetch_re.subn(lambda _: replacement, text, count=1)
+              if n != 1:
+                  raise SystemExit("Failed to patch HTTP block in xiaozhi-esp32/main/ota.cc")
+              cache_code = '''    cJSON *lan_ota_item = cJSON_GetObjectItem(root, "lan_ota_url");
+              if (cJSON_IsString(lan_ota_item) && lan_ota_item->valuestring != NULL) {
+                  std::string next_lan = lan_ota_item->valuestring;
+                  if (next_lan.empty() || (next_lan.rfind("http://", 0) == 0 && next_lan.size() < 256)) {
+                      Settings wifi_settings("wifi", true);
+                      if (wifi_settings.GetString("lan_ota_url") != next_lan) {
+                          wifi_settings.SetString("lan_ota_url", next_lan);
+                      }
+                  }
+              }
+
+              cJSON_Delete(root);
+              return {};'''
+              old_epilogue = "    cJSON_Delete(root);\n    return {};"
+              if old_epilogue not in patched:
+                  raise SystemExit("Failed to locate cJSON_Delete(root) epilogue in ota.cc")
+              patched = patched.replace(old_epilogue, cache_code, 1)
+              p.write_text(patched, encoding="utf-8")
+              print("Patched xiaozhi-esp32/main/ota.cc with LAN-first OTA caching and 3x auto-retry.")
           PY
           fi
 

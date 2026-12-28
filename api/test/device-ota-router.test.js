@@ -154,6 +154,7 @@ test('handleDeviceOtaBootstrap enforces token, MAC allowlist, and returns xiaozh
   }, { store, env, now });
   assert.equal(ok.status, 200);
   assert.equal(ok.jsonBody.websocket.url, 'ws://192.168.1.88:18790/ws');
+  assert.equal(ok.jsonBody.lan_ota_url, 'http://192.168.1.88:18790/xiaozhi/ota/');
   assert.equal(ok.jsonBody.websocket.token, 'lan-dev-tok');
   assert.equal(ok.jsonBody.routing.tier, 'bound_host_lan');
   assert.equal(ok.jsonBody.firmware.version, '0.2.0');
@@ -229,6 +230,7 @@ test('set_relay_mode defaults to lan and lets user switch to cloud relay as alte
   assert.equal(cloudBoot.jsonBody.routing.relayMode, 'cloud');
   assert.equal(cloudBoot.jsonBody.routing.tier, 'cloud_selected');
   assert.equal(cloudBoot.jsonBody.websocket.url, 'wss://cloud.example.test/ws');
+  assert.equal(cloudBoot.jsonBody.lan_ota_url, '');
   assert.equal(cloudBoot.jsonBody.websocket.token, 'cloud-tok');
 
   // Switch back to lan
