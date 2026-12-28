@@ -880,6 +880,18 @@ test('Finding 2 protocol/timeout safety: stalled HTTP 200 body aborts cleanly, m
     assert.equal(overflow.ok, false);
     assert.equal(overflow.code, 'WS_BUFFER_OVERFLOW');
     assert.equal(overflow.status, 101);
+
+    // 3) Invalid HTTP header characters (e.g. non-ISO-8859-1 apiKey) settle cleanly and clear ref'd timeout timer
+    const badHeader = await probeVolcengineRealtimeWs({
+      apiKey: '测试密钥',
+      endpoint: wsServer.endpoint,
+      model: 'seed-asr-realtime-2.0',
+      timeoutMs: 5000,
+      allowLoopbackWs: true,
+    });
+    assert.equal(badHeader.ok, false);
+    assert.equal(badHeader.code, 'ERR_INVALID_CHAR');
+    assert.equal(badHeader.status, 0);
   } finally {
     await wsServer.close();
   }

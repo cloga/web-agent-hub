@@ -211,21 +211,22 @@ function probeVolcengineRealtimeWs({
       });
     }, ms);
 
-    req = transport.request({
-      hostname: u.hostname,
-      port,
-      path,
-      method: 'GET',
-      headers: {
-        Host: u.host,
-        Upgrade: 'websocket',
-        Connection: 'Upgrade',
-        'Sec-WebSocket-Version': '13',
-        'Sec-WebSocket-Key': wsKey,
-        'X-Api-Key': apiKey,
-        'User-Agent': 'web-agent-hub-capability-validator',
-      },
-    });
+    try {
+      req = transport.request({
+        hostname: u.hostname,
+        port,
+        path,
+        method: 'GET',
+        headers: {
+          Host: u.host,
+          Upgrade: 'websocket',
+          Connection: 'Upgrade',
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Key': wsKey,
+          'X-Api-Key': apiKey,
+          'User-Agent': 'web-agent-hub-capability-validator',
+        },
+      });
 
     req.on('error', (err) => {
       const { code, detail } = extractNetworkError(err, ms);
@@ -461,7 +462,17 @@ function probeVolcengineRealtimeWs({
       if (head && head.length > 0) onData(head);
     });
 
-    req.end();
+      req.end();
+    } catch (err) {
+      const { code, detail } = extractNetworkError(err, ms);
+      finish({
+        ok: false,
+        code,
+        status: 0,
+        model,
+        message: `豆包实时 ASR 请求参数无效（${code}）：${detail}`,
+      });
+    }
   });
 }
 
