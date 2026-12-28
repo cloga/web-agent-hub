@@ -2436,9 +2436,16 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           { action: 'bind_session', payload: { sessionId: 'chat' } },
         ]);
 
+        // Duplicated mini-chat pane is removed; native session renders #device-session-bar instead
+        assert.equal(await popover.locator('.dw-live-pane').count(), 0);
         await page.keyboard.press('Escape');
         await modal.waitFor({ state: 'hidden' });
         assert.equal(await page.evaluate(() => document.querySelector('.chat-main')?.classList.contains('is-device-workspace') === false), true, `${width}px Escape clears is-device-workspace`);
+        const stackchanBar = page.locator('#device-session-bar');
+        await stackchanBar.waitFor({ state: 'visible' });
+        await stackchanBar.getByText('Dell 7400 StackChan', { exact: true }).waitFor();
+        await stackchanBar.locator('[data-device-session-settings]').click();
+        await stackchanBar.locator('[data-device-session-drawer="dell-7400"]').waitFor({ state: 'visible' });
         await page.evaluate(() => { window.DeviceControlUi?.open?.({ deviceId: 'pi-living-room' }); });
         await modal.waitFor({ state: 'visible' });
         assert.equal(await page.evaluate(() => document.querySelector('.chat-main')?.classList.contains('is-device-workspace') === true), true);
@@ -2564,22 +2571,20 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await modal.isVisible(), false);
         await camGroup.locator('[data-device-type-trigger="camera"]').click();
         assert.equal(await camGroup.locator('.sidebar-device-row').count(), 1);
+        // Clicking a device row bound to an existing native session opens that native session with the top device bar
         await camRow.click();
-        await modal.waitFor({ state: 'visible' });
-
-        await popover.getByText('书房 USB 摄像头', { exact: true }).waitFor();
-        await popover.getByText('已连摄像头', { exact: true }).waitFor();
-        assert.equal(await popover.locator('.device-card').count(), 1);
-        assert.equal(await popover.locator('[data-device-asr-select]').count(), 0);
-        assert.equal(await popover.locator('[data-device-tts-select]').count(), 0);
-        assert.equal(await popover.locator('[data-device-gateway-url]').count(), 0);
-        assert.equal(await popover.locator('[data-copy-stackchan-prompt]').count(), 0);
-        assert.equal(await popover.locator('[data-copy-camera-prompt]').count(), 1);
-        assert.equal(await popover.getByRole('button', { name: '测试播报', exact: true }).count(), 0);
-        await popover.locator('[data-device-session-select]').waitFor({ state: 'visible' });
-        await popover.getByRole('button', { name: '绑定当前会话', exact: true }).waitFor({ state: 'visible' });
-
-        const layoutOk = await popover.evaluate((el) => {
+        const sessionBar = page.locator('#device-session-bar');
+        await sessionBar.waitFor({ state: 'visible' });
+        assert.equal(await modal.isVisible(), false);
+        await sessionBar.getByText('书房 USB 摄像头', { exact: true }).waitFor();
+        await sessionBar.locator('[data-device-session-settings]').click();
+        const drawer = sessionBar.locator('[data-device-session-drawer="cam-usb-01"]');
+        await drawer.waitFor({ state: 'visible' });
+        assert.equal(await drawer.locator('.device-card').count(), 1);
+        assert.equal(await drawer.locator('[data-device-asr-select]').count(), 0);
+        assert.equal(await drawer.locator('[data-device-tts-select]').count(), 0);
+        assert.equal(await drawer.getByRole('button', { name: '测试播报', exact: true }).count(), 0);
+        const barLayoutOk = await sessionBar.evaluate((el) => {
           const rect = el.getBoundingClientRect();
           const controlsOk = [...el.querySelectorAll('.device-action-btn, .device-select')].every((ctrl) => {
             const r = ctrl.getBoundingClientRect();
@@ -2590,11 +2595,23 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
             && el.scrollWidth <= el.clientWidth + 1
             && controlsOk;
         });
-        assert.equal(layoutOk, true, `Camera device modal must fit without overflow at ${width}px`);
+        assert.equal(barLayoutOk, true, `Native session device bar + drawer must fit without overflow at ${width}px`);
 
-        await popover.getByRole('button', { name: '拍照', exact: true }).click();
-        await popover.getByText('已发送拍照指令', { exact: true }).waitFor();
+        await sessionBar.locator('.device-session-bar-head').getByRole('button', { name: '拍照', exact: true }).click();
+        await sessionBar.getByText('已发送拍照指令', { exact: true }).waitFor();
         assert.deepEqual(postedCommands, [{ action: 'capture_photo', payload: { sessionId: 'chat', uploadToHub: true } }]);
+
+        // Open full device settings view to verify camera onboarding prompt and deletion flow
+        await page.evaluate(() => window.DeviceControlUi?.open?.({ kind: 'camera', deviceId: 'cam-usb-01' }));
+        await modal.waitFor({ state: 'visible' });
+        await popover.getByText('书房 USB 摄像头', { exact: true }).waitFor();
+        await popover.getByText('已连摄像头', { exact: true }).waitFor();
+        assert.equal(await popover.locator('.device-card').count(), 1);
+        assert.equal(await popover.locator('[data-device-gateway-url]').count(), 0);
+        assert.equal(await popover.locator('[data-copy-stackchan-prompt]').count(), 0);
+        assert.equal(await popover.locator('[data-copy-camera-prompt]').count(), 1);
+        await popover.locator('[data-device-session-select]').waitFor({ state: 'visible' });
+        await popover.getByRole('button', { name: '绑定当前会话', exact: true }).waitFor({ state: 'visible' });
 
         let deletedDeviceUrl = '';
         await page.route('**/api/devices/cam-usb-01', (route) => {

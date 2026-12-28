@@ -4382,7 +4382,7 @@
       favorites: hubFavorites.renderSection(isMachineViewActive ? activeSession : null, hasActiveFavorite),
       'game-room': gameNavSec,
       rooms: roomSec,
-      machines: machinesSec, devices: window.DeviceControlUi?.renderSection?.({ createSidebarSection, createSidebarAddButton, renderSessions }),
+      machines: machinesSec, devices: window.DeviceControlUi?.renderSection?.({ createSidebarSection, createSidebarAddButton, renderSessions, selectSession }),
     })) {
       els.sessionList.appendChild(section);
     }
@@ -4679,6 +4679,20 @@
     const text = stripSystemInjections(rawText).replace(/\r\n/g, '\n');
     const options = { plainText: true };
     container.textContent = '';
+    // Strip StackChan voice-turn wrapper prefix so native chat bubbles show clean spoken text.
+    const voiceMatch = text.match(/^\[StackChan 语音对话\][\s\S]*?用户语音(?:（说话人：([^）]+)）)?[：:]\s*([\s\S]*)$/);
+    if (voiceMatch) {
+      const speaker = String(voiceMatch[1] || '').trim();
+      const spoken = String(voiceMatch[2] || '').trim();
+      const tag = document.createElement('span');
+      tag.className = 'user-voice-tag';
+      tag.textContent = speaker ? `语音 · ${speaker}` : '语音';
+      container.appendChild(tag);
+      const body = document.createElement('div');
+      appendLinkableLines(body, (spoken || text).split('\n'), [], options);
+      container.appendChild(body);
+      return;
+    }
     // Fold structured relay context headers ([SWA 网页上下文] / [执行约束] ... [用户指令])
     // so the user's actual instruction stands out cleanly without boilerplate clutter.
     const idx = text.indexOf('[用户指令]');
@@ -11012,7 +11026,7 @@
     if (embedMode && !state.sessions.some((session) => session.sessionId === sessionId)) {
       throw new Error('此会话不属于当前站点仓库。');
     }
-    exitGameRoomView(); window.DeviceControlUi?.close?.();
+    exitGameRoomView(); window.DeviceControlUi?.close?.(); window.DeviceControlUi?.syncActiveSession?.(sessionId);
     const prevSessionId = state.activeSessionId;
     const changed = prevSessionId !== sessionId;
     if (changed) {

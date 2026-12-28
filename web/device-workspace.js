@@ -1,256 +1,11 @@
 (() => {
   'use strict';
 
-  const feedCache = new Map();
-  const inFlight = new Map();
-
   function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
     if (text !== undefined && text !== null) node.textContent = String(text);
     return node;
-  }
-
-  function isSafeMediaUrl(url) {
-    if (typeof url !== 'string') return false;
-    const clean = url.trim();
-    if (!clean) return false;
-    if (clean.startsWith('/') && !clean.startsWith('//')) return true;
-    try {
-      const parsed = new URL(clean);
-      return parsed.protocol === 'https:' || parsed.protocol === 'http:';
-    } catch {
-      return false;
-    }
-  }
-
-  function formatTime(iso) {
-    if (!iso) return '';
-    const ms = Date.parse(iso);
-    if (!Number.isFinite(ms)) return '';
-    const d = new Date(ms);
-    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  }
-
-  function extractImages(messages) {
-    const out = [];
-    for (const msg of messages) {
-      const atts = Array.isArray(msg?.attachments) ? msg.attachments : [];
-      for (const att of atts) {
-        const url = String(att?.url || att?.downloadUrl || '').trim();
-        const mime = String(att?.mime || att?.contentType || '').toLowerCase();
-        const name = String(att?.filename || att?.name || 'photo.jpg').trim();
-        const isImg = mime.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(name);
-        if (isImg && isSafeMediaUrl(url)) {
-          out.push({ url, name, createdAt: msg?.createdAt || '' });
-        }
-      }
-    }
-    return out.slice(-12).reverse();
-  }
-
-  async function loadSessionFeed(sessionId, { force = false, onUpdated = null } = {}) {
-    const sid = String(sessionId || '').trim();
-    if (!sid) return [];
-    if (!force && feedCache.has(sid)) return feedCache.get(sid);
-    if (inFlight.has(sid)) return inFlight.get(sid);
-    const req = (async () => {
-      try {
-        const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/messages?limit=25`, {
-          credentials: 'same-origin',
-        });
-        if (!res.ok) return feedCache.get(sid) || [];
-        const data = await res.json().catch(() => null);
-        const list = Array.isArray(data?.messages) ? data.messages : (Array.isArray(data) ? data : []);
-        const visible = list
-          .filter((m) => m && m.hidden !== true && (m.role === 'user' || m.role === 'assistant'))
-          .filter((m) => Boolean(String(m.content || '').trim() || (Array.isArray(m.attachments) && m.attachments.length > 0)))
-          .slice(-20);
-        feedCache.set(sid, visible);
-        if (typeof onUpdated === 'function') onUpdated(sid, visible);
-        return visible;
-      } catch {
-        return feedCache.get(sid) || [];
-      } finally {
-        inFlight.delete(sid);
-      }
-    })();
-    inFlight.set(sid, req);
-    return req;
-  }
-
-  function clearCache(sessionId = '') {
-    if (sessionId) feedCache.delete(sessionId);
-    else feedCache.clear();
-  }
-
-  function renderCameraPane(device, { sessionId, messages, onCapture, onRefreshFeed, isBusy }) {
-    const pane = el('section', 'dw-pane dw-live-pane');
-    const head = el('div', 'dw-pane-head');
-    head.append(
-      el('div', 'dw-pane-title', `实时视觉 · ${device.displayName || device.deviceId}`),
-      (() => {
-        const acts = el('div', 'dw-pane-head-actions');
-        const capBtn = el('button', 'device-action-btn is-primary', '立即拍照');
-        capBtn.type = 'button';
-        capBtn.disabled = Boolean(isBusy);
-        capBtn.addEventListener('click', () => onCapture?.(device));
-        const refBtn = el('button', 'device-popover-icon-btn', '刷新画面');
-        refBtn.type = 'button';
-        refBtn.addEventListener('click', () => onRefreshFeed?.(sessionId));
-        acts.append(capBtn, refBtn);
-        return acts;
-      })(),
-    );
-    pane.append(head);
-
-    const images = extractImages(messages);
-    const body = el('div', 'dw-gallery-body');
-    if (images.length === 0) {
-      body.append(el('div', 'dw-empty-state', sessionId
-        ? '暂无抓拍照片 — 点击右上角「立即拍照」即可抓拍一帧高清画面并同步到当前会话'
-        : '尚未绑定会话 — 在右侧绑定目标会话后，点「立即拍照」即可在此查看高清抓拍画廊'));
-    } else {
-      const grid = el('div', 'dw-photo-grid');
-      for (const img of images) {
-        const card = el('a', 'dw-photo-card');
-        card.href = img.url;
-        card.target = '_blank';
-        card.rel = 'noopener noreferrer';
-        const imgEl = document.createElement('img');
-        imgEl.className = 'dw-photo-img';
-        imgEl.src = img.url;
-        imgEl.alt = img.name;
-        imgEl.loading = 'lazy';
-        const cap = el('span', 'dw-photo-caption', `${img.name}${img.createdAt ? ` · ${formatTime(img.createdAt)}` : ''}`);
-        card.append(imgEl, cap);
-        grid.append(card);
-      }
-      body.append(grid);
-    }
-    pane.append(body);
-    return pane;
-  }
-
-  function renderLivePane(device, opts = {}) {
-    const {
-      isCamera = false,
-      sessionId = '',
-      sessionLabel = '',
-      isBusy = false,
-      onRefreshFeed = null,
-      onSendMessage = null,
-      onSpeakText = null,
-      onCapture = null,
-      onOpenInChat = null,
-    } = opts;
-
-    const messages = sessionId ? (feedCache.get(sessionId) || []) : [];
-    if (sessionId && !feedCache.has(sessionId)) {
-      void loadSessionFeed(sessionId, { onUpdated: () => onRefreshFeed?.(sessionId, { fromCache: true }) });
-    }
-
-    if (isCamera) {
-      return renderCameraPane(device, { sessionId, messages, onCapture, onRefreshFeed, isBusy });
-    }
-
-    const pane = el('section', 'dw-pane dw-live-pane');
-    const head = el('div', 'dw-pane-head');
-    const titleText = sessionId
-      ? `实时对话 · ${sessionLabel || sessionId}`
-      : '实时对话 · 自动专属会话';
-    head.appendChild(el('div', 'dw-pane-title', titleText));
-
-    const headActs = el('div', 'dw-pane-head-actions');
-    if (sessionId) {
-      const openBtn = el('button', 'device-popover-icon-btn', '聊天页打开');
-      openBtn.type = 'button';
-      openBtn.addEventListener('click', () => onOpenInChat?.(sessionId));
-      const refBtn = el('button', 'device-popover-icon-btn', '刷新消息');
-      refBtn.type = 'button';
-      refBtn.addEventListener('click', () => onRefreshFeed?.(sessionId, { force: true }));
-      headActs.append(openBtn, refBtn);
-    }
-    head.appendChild(headActs);
-    pane.appendChild(head);
-
-    const feed = el('div', 'dw-chat-feed');
-    feed.dataset.dwChatFeed = '1';
-    if (!sessionId) {
-      feed.appendChild(el('div', 'dw-empty-state',
-        '当前为「自动专属会话」模式 — 直接对 StackChan 开口说话，或在下方输入文字发送，系统会在所选算力上自动创建专属会话并同步全部对话与照片。'));
-    } else if (messages.length === 0) {
-      feed.appendChild(el('div', 'dw-empty-state', '该会话暂无消息记录 — 对 StackChan 说话或在下方输入文字即可开始对话。'));
-    } else {
-      for (const msg of messages) {
-        const isUser = msg.role === 'user';
-        const row = el('div', `dw-msg-row ${isUser ? 'is-user' : 'is-assistant'}`);
-        const meta = el('div', 'dw-msg-meta');
-        meta.append(
-          el('span', 'dw-msg-role', isUser ? '我 / 语音' : 'Agent'),
-          el('span', 'dw-msg-time', formatTime(msg.createdAt)),
-        );
-        const bubble = el('div', 'dw-msg-bubble', String(msg.content || '').trim());
-        row.append(meta, bubble);
-        const imgs = extractImages([msg]);
-        if (imgs.length > 0) {
-          const thumbs = el('div', 'dw-msg-thumbs');
-          for (const img of imgs) {
-            const link = el('a', 'dw-msg-thumb-link');
-            link.href = img.url;
-            link.target = '_blank';
-            link.rel = 'noopener noreferrer';
-            const imgEl = document.createElement('img');
-            imgEl.className = 'dw-msg-thumb';
-            imgEl.src = img.url;
-            imgEl.alt = img.name;
-            imgEl.loading = 'lazy';
-            link.appendChild(imgEl);
-            thumbs.appendChild(link);
-          }
-          row.appendChild(thumbs);
-        }
-        feed.appendChild(row);
-      }
-    }
-    pane.appendChild(feed);
-
-    const composer = el('form', 'dw-composer');
-    const textarea = document.createElement('textarea');
-    textarea.className = 'dw-composer-input';
-    textarea.dataset.dwComposerInput = '1';
-    textarea.rows = 2;
-    textarea.placeholder = '输入文字发给 Agent 对话，或让 StackChan 直接播报…';
-    textarea.disabled = Boolean(isBusy);
-    composer.appendChild(textarea);
-
-    const toolbar = el('div', 'dw-composer-toolbar');
-    const sendBtn = el('button', 'device-action-btn is-primary', '发给 Agent');
-    sendBtn.type = 'submit';
-    sendBtn.dataset.dwSendTurn = '1';
-    sendBtn.disabled = Boolean(isBusy);
-    const speakBtn = el('button', 'device-action-btn', '让机器人直接说');
-    speakBtn.type = 'button';
-    speakBtn.dataset.dwSpeakDirect = '1';
-    speakBtn.disabled = Boolean(isBusy);
-    speakBtn.addEventListener('click', () => {
-      const text = textarea.value.trim();
-      if (!text) return;
-      textarea.value = '';
-      onSpeakText?.(device, text);
-    });
-    toolbar.append(sendBtn, speakBtn);
-    composer.appendChild(toolbar);
-
-    composer.addEventListener('submit', (e) => {
-      e.preventDefault();
-      const text = textarea.value.trim();
-      if (!text) return;
-      textarea.value = '';
-      onSendMessage?.(device, sessionId, text);
-    });
-    pane.appendChild(composer);
-    return pane;
   }
 
   const GATEWAY_URL_STORAGE_KEY = 'hub_stackchan_gateway_url';
@@ -516,10 +271,106 @@
     return { presence, hwCount, sidebar, badge, hardware, title: presence === 'online' ? '' : formatLastSeenTitle(d, en) };
   }
 
+  function buildSessionBarFragment(device, {
+    isCamera = false,
+    drawerOpen = false,
+    isBusy = false,
+    icon = null,
+    stageUrl = '',
+    feedbackText = '',
+    feedbackKind = '',
+    onCapture = null,
+    onSpeak = null,
+    onToggleSettings = null,
+    renderDrawerCard = null,
+  } = {}) {
+    const frag = document.createDocumentFragment();
+    const head = el('div', 'device-session-bar-head');
+    const info = el('div', 'device-session-bar-info');
+    if (icon) { icon.classList.add('device-session-bar-icon'); info.appendChild(icon); }
+    const { presence, badge: statusText } = getPresenceLabels(device, false);
+    info.append(
+      el('span', 'device-session-bar-name', device.displayName || device.name || device.deviceId),
+      el('span', `device-pill is-${presence}`, statusText),
+    );
+    if (!isCamera && device.activeRelay?.online) {
+      info.appendChild(el('span', 'device-pill', `LAN · ${String(device.activeRelay.displayName || device.activeRelay.hostId || 'LAN').trim()}`));
+    }
+    if (!isCamera && device.cachedFirmware?.version) {
+      info.appendChild(el('span', 'device-pill is-version', `FW v${String(device.cachedFirmware.version).replace(/^v/i, '')}`));
+    }
+    const acts = el('div', 'device-session-bar-actions');
+    const mkBtn = (label, primary, onClick) => {
+      const btn = el('button', `device-action-btn${primary ? ' is-primary' : ''}`, label);
+      btn.type = 'button';
+      btn.disabled = Boolean(isBusy);
+      btn.addEventListener('click', onClick);
+      return btn;
+    };
+    acts.appendChild(mkBtn('拍照', false, () => onCapture?.()));
+    if (!isCamera) acts.appendChild(mkBtn('播报', false, () => onSpeak?.()));
+    if (stageUrl) {
+      const stageLink = el('a', 'device-action-btn', '副屏');
+      stageLink.href = stageUrl; stageLink.target = '_blank'; stageLink.rel = 'noopener noreferrer';
+      acts.appendChild(stageLink);
+    }
+    const cfgBtn = mkBtn(drawerOpen ? '收起设置' : '设备设置', drawerOpen, () => onToggleSettings?.());
+    cfgBtn.dataset.deviceSessionSettings = '1';
+    cfgBtn.setAttribute('aria-expanded', String(drawerOpen));
+    acts.appendChild(cfgBtn);
+    head.append(info, acts);
+    frag.appendChild(head);
+    if (feedbackText) {
+      const fb = el('div', `device-feedback ${feedbackKind === 'error' ? 'is-error' : 'is-ok'}`, feedbackText);
+      fb.setAttribute('role', 'status');
+      frag.appendChild(fb);
+    }
+    if (drawerOpen && typeof renderDrawerCard === 'function') {
+      const drawer = el('div', 'device-session-drawer');
+      drawer.dataset.deviceSessionDrawer = device.deviceId;
+      drawer.appendChild(renderDrawerCard());
+      frag.appendChild(drawer);
+    }
+    return frag;
+  }
+
+  function createSvgEl(tag, attrs = {}) {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    return node;
+  }
+
+  function createDeviceIcon() {
+    const svg = createSvgEl('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.9, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
+    svg.append(
+      createSvgEl('rect', { x: 4, y: 5, width: 16, height: 14, rx: 2 }),
+      createSvgEl('circle', { cx: 9.5, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none' }),
+      createSvgEl('circle', { cx: 14.5, cy: 12, r: 1.5, fill: 'currentColor', stroke: 'none' }),
+      createSvgEl('path', { d: 'M9 19v2m6-2v2' }),
+    );
+    return svg;
+  }
+
+  function createCameraIcon() {
+    const svg = createSvgEl('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.9, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
+    svg.append(
+      createSvgEl('path', { d: 'M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z' }),
+      createSvgEl('circle', { cx: 12, cy: 14, r: 3.5 }),
+    );
+    return svg;
+  }
+
+  function createChevronIcon() {
+    const svg = createSvgEl('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
+    svg.append(createSvgEl('polyline', { points: '9 18 15 12 9 6' }));
+    return svg;
+  }
+
   window.DeviceWorkspaceUi = {
-    renderLivePane,
-    loadSessionFeed,
-    clearCache,
+    createDeviceIcon,
+    createCameraIcon,
+    createChevronIcon,
+    buildSessionBarFragment,
     buildOnboardingSection,
     buildVoiceCommandCheatSheet,
     buildRelayModeRow,
