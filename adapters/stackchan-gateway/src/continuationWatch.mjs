@@ -1,6 +1,11 @@
 import { STACKCHAN_MSG, encodeStackChanFrame } from './protocol.mjs';
 import { createHighpassState } from './audioFrontend.mjs';
-import { createAutoListenVad, DEFAULT_SPEECH_RMS_THRESHOLD, joinContinuationTranscript } from './vad.mjs';
+import {
+  createAutoListenVad,
+  DEFAULT_MAX_UTTERANCE_MS,
+  DEFAULT_SPEECH_RMS_THRESHOLD,
+  joinContinuationTranscript,
+} from './vad.mjs';
 
 /**
  * Cohesive uplink listen, streaming ASR deferral, auto-VAD, and pre-TTS continuation capture controller.
@@ -32,9 +37,10 @@ export function createUplinkListenController({
     }
   }
 
-  function stopContinuationWatch(device) {
+  function stopContinuationWatch(device, expectedWatch = null) {
     const watch = device?.continuationWatch;
     if (!watch) return;
+    if (expectedWatch && watch !== expectedWatch) return;
     watch.active = false;
     try { watch.vad?.stop?.(); } catch { /* ignore */ }
     if (watch.device) {
@@ -57,9 +63,30 @@ export function createUplinkListenController({
     if (device) {
       device.asrSession = null;
       device.asrDeferred = false;
+      device.idleFramesSinceNoSpeech = 0;
       device.lastPartialTranscript = '';
       device.lastPartialAt = 0;
     }
+  }
+
+  function createDeferredAsrSession(device, chunks = []) {
+    if (!device || !streamingAsr?.isAvailable?.()) return null;
+    const session = streamingAsr.startSession(device, {
+      onPartial: (t) => {
+        const next = String(t || '');
+        const full = device.continuationPrefix ? joinContinuationTranscript(device.continuationPrefix, next) : next;
+        if (full !== device.lastPartialTranscript) {
+          device.lastPartialTranscript = full;
+          device.lastPartialAt = Date.now();
+        }
+      },
+    });
+    if (session && Array.isArray(chunks)) {
+      for (const chunk of chunks) {
+        if (chunk) session.pushChunk(chunk);
+      }
+    }
+    return session || null;
   }
 
   function startDeviceAsr(device, { preservePartial = '' } = {}) {
@@ -98,9 +125,9 @@ export function createUplinkListenController({
       getPartialTranscript: () => device.lastPartialTranscript || '',
       getPartialUpdatedAt: () => device.lastPartialAt || 0,
       preprocessPcm16: (pcm, opts) => audioFrontend.preprocessChunkPcm16(pcm, { ...opts, state: vadHpState }),
+      keepListeningOnNoSpeech: true,
       ...(vad && typeof vad === 'object' ? vad : {}),
       ...(vadOverrides && typeof vadOverrides === 'object' ? vadOverrides : {}),
-      keepListeningOnNoSpeech: true,
       logger,
       onWindowMetrics: ({ rms, method }) => {
         if (method) lastDiagnostics.lastVadMethod = String(method);
@@ -115,6 +142,7 @@ export function createUplinkListenController({
       onSpeechStart: () => {
         if (device.listening && !device.asrSession && device.asrDeferred) {
           device.asrDeferred = false;
+          device.idleFramesSinceNoSpeech = 0;
           startDeviceAsr(device, { preservePartial: device.continuationPrefix || '' });
           if (device.asrSession && Array.isArray(device.audioChunks)) {
             for (const chunk of device.audioChunks) device.asrSession.pushChunk(chunk);
@@ -128,6 +156,7 @@ export function createUplinkListenController({
           abortDeviceAsr(device);
           device.asrDeferred = true;
         }
+        device.idleFramesSinceNoSpeech = 0;
       },
       onSpeechEnd: (reason, meta) => {
         if (typeof meta?.silenceThresholdMs === 'number') {
@@ -190,14 +219,44 @@ export function createUplinkListenController({
     return watch;
   }
 
-  function resumeContinuationListening(device, { carriedChunks = [], prefixText = '', priorAudioMs = 0, rawPrefixChunks = null } = {}) {
+  function computePreSttMergePlan(device, { rawPrefixChunks = null, carriedChunks = [], fallbackPrefixText = '' } = {}) {
+    const frameMs = Math.max(10, Number(device?.audioFrameDurationMs) || 60);
+    const configuredMaxUtteranceMs = Math.max(1000, Math.floor(Number(vad?.maxUtteranceMs) || DEFAULT_MAX_UTTERANCE_MS));
+    const rawList = Array.isArray(rawPrefixChunks) ? rawPrefixChunks : [];
+    const carriedList = Array.isArray(carriedChunks) ? carriedChunks : [];
+    const rawBytes = rawList.reduce((sum, c) => sum + (c?.length || 0), 0);
+    const carriedBytes = carriedList.reduce((sum, c) => sum + (c?.length || 0), 0);
+    const combinedMs = (rawList.length + carriedList.length) * frameMs;
+    const withinRawBudget = rawList.length > 0
+      && combinedMs <= configuredMaxUtteranceMs
+      && (rawBytes + carriedBytes) <= maxAudioBytesPerUtterance;
+    const cleanFallback = String(fallbackPrefixText || '').trim();
+    return {
+      frameMs,
+      configuredMaxUtteranceMs,
+      combinedMs,
+      withinRawBudget,
+      canProceed: rawList.length === 0 || withinRawBudget || Boolean(cleanFallback),
+      fallbackPrefixText: cleanFallback,
+    };
+  }
+
+  function resumeContinuationListening(device, {
+    carriedChunks = [],
+    prefixText = '',
+    fallbackPrefixText = '',
+    priorAudioMs = 0,
+    rawPrefixChunks = null,
+  } = {}) {
     if (!device || device.mode !== 'auto' || device.conn?.readyState !== 'open') return false;
+    const plan = computePreSttMergePlan(device, { rawPrefixChunks, carriedChunks, fallbackPrefixText });
+    if (!plan.canProceed) return false;
+
     stopDeviceVad(device);
     stopContinuationWatch(device);
     abortDeviceAsr(device);
-    const useMergedRaw = Array.isArray(rawPrefixChunks)
-      && rawPrefixChunks.length > 0
-      && (rawPrefixChunks.length + carriedChunks.length) <= 500;
+
+    const useMergedRaw = plan.withinRawBudget;
     const sourceChunks = useMergedRaw ? [...rawPrefixChunks, ...carriedChunks] : carriedChunks;
     const initialChunks = [];
     let totalBytes = 0;
@@ -206,11 +265,20 @@ export function createUplinkListenController({
       initialChunks.push(chunk);
       totalBytes += chunk.length;
     }
+    const effectivePrefix = useMergedRaw
+      ? String(prefixText || '').trim()
+      : String(prefixText || plan.fallbackPrefixText || '').trim();
+    const carriedMs = carriedChunks.length * plan.frameMs;
+    const remainingMaxUtteranceMs = useMergedRaw
+      ? Math.max(2000, plan.configuredMaxUtteranceMs - plan.combinedMs)
+      : plan.configuredMaxUtteranceMs;
+
     device.audioChunks = initialChunks;
     device.audioBytes = totalBytes;
     device.continuationCount = (device.continuationCount || 0) + 1;
     device.continuationMode = true;
-    device.continuationPrefix = String(prefixText || '').trim();
+    device.continuationPrefix = effectivePrefix;
+    device.idleFramesSinceNoSpeech = 0;
     device.listening = true;
     device.activeTurnAbort = null;
     device.activeTurnSessionId = '';
@@ -222,13 +290,15 @@ export function createUplinkListenController({
     if (device.asrSession && initialChunks.length > 0) {
       for (const chunk of initialChunks) device.asrSession.pushChunk(chunk);
     }
+    // Continuation watcher has already verified speech on carriedChunks; mark speechDetected=true and
+    // start checkedIndex past initialChunks so historical prefix/pre-roll frames are never diluted or trimmed.
     startAutoVad(device, {
       continuationMode: true,
-      initialSpeechDurationMs: Math.max(0, Math.round(priorAudioMs || 0)),
+      initialSpeechDetected: true,
+      initialCheckedIndex: initialChunks.length,
+      initialSpeechDurationMs: Math.max(0, Math.round(priorAudioMs || 0)) + carriedMs,
+      maxUtteranceMs: remainingMaxUtteranceMs,
     });
-    if (initialChunks.length > 0) {
-      device.vad?.onFrame();
-    }
     if (device.continuationPrefix) {
       stage.updateSubtitle({
         author: '我 (继续说…)',
@@ -245,6 +315,7 @@ export function createUplinkListenController({
     resetContinuationState(device);
     device.audioChunks = [];
     device.audioBytes = 0;
+    device.idleFramesSinceNoSpeech = 0;
     device.listening = true;
     getHardwareCtrl?.()?.setFeedbackState(device, 'listening');
     if (captureCameraOnListen && supportsStackChanFrames(device)) {
@@ -260,6 +331,9 @@ export function createUplinkListenController({
       device.audioChunks.push(copy);
       device.audioBytes += copy.length;
       device.uplinkFrames = (device.uplinkFrames || 0) + 1;
+      if (device.asrDeferred) {
+        device.idleFramesSinceNoSpeech = (device.idleFramesSinceNoSpeech || 0) + 1;
+      }
       device.vad?.onFrame();
       device.asrSession?.pushChunk(copy);
       return;
@@ -280,8 +354,10 @@ export function createUplinkListenController({
     resetContinuationState,
     abortDeviceAsr,
     startDeviceAsr,
+    createDeferredAsrSession,
     startAutoVad,
     startContinuationWatch,
+    computePreSttMergePlan,
     resumeContinuationListening,
     resumeAutoListening,
     pushUplinkAudio,

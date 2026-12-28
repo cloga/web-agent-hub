@@ -197,6 +197,8 @@ export function createAutoListenVad({
   longIncompleteSilenceMs,
   partialGraceMs = DEFAULT_PARTIAL_GRACE_MS,
   initialSpeechDurationMs = 0,
+  initialSpeechDetected = false,
+  initialCheckedIndex = 0,
   continuationMode = false,
   minSpeechFrames = 2,
   inactivityTimeoutMs = DEFAULT_INACTIVITY_TIMEOUT_MS,
@@ -228,7 +230,9 @@ export function createAutoListenVad({
   const safePreRollFrames = Number.isFinite(parsedPreRoll) && parsedPreRoll >= 0
     ? Math.floor(parsedPreRoll)
     : DEFAULT_PRE_ROLL_FRAMES;
-  const keepAliveOnNoSpeech = Boolean(keepListeningOnNoSpeech || typeof onNoSpeech === 'function');
+  const keepAliveOnNoSpeech = keepListeningOnNoSpeech === false
+    ? false
+    : Boolean(keepListeningOnNoSpeech || typeof onNoSpeech === 'function');
   const safeDtxMaxBytes = Math.max(0, Math.floor(Number(dtxMaxBytes) || 8));
   const safeFallbackSpeechBytes = Math.max(1, Math.floor(Number(fallbackSpeechBytes) || 24));
 
@@ -529,16 +533,25 @@ export function createAutoListenVad({
     try { speechDetector?.reset?.(); } catch { /* ignore */ }
     active = true;
     ended = false;
-    speechDetected = false;
-    speechFrames = 0;
+    speechDetected = Boolean(initialSpeechDetected);
+    speechFrames = speechDetected ? safeMinSpeechFrames : 0;
     speechAudioMs = safeInitialSpeechMs;
     silenceMs = 0;
     lastResolvedSilenceMs = safeSilenceMs;
-    checkedIndex = 0;
+    const chunkLen = Array.isArray(device?.audioChunks) ? device.audioChunks.length : 0;
+    const parsedChecked = Number(initialCheckedIndex);
+    checkedIndex = Number.isFinite(parsedChecked) && parsedChecked >= 0
+      ? Math.min(chunkLen, Math.floor(parsedChecked))
+      : 0;
     evaluating = false;
     pendingEval = false;
 
-    scheduleNoSpeechTimer();
+    if (speechDetected) {
+      scheduleMaxUtteranceTimer();
+      resetInactivityTimer();
+    } else {
+      scheduleNoSpeechTimer();
+    }
   }
 
   function onFrame() {

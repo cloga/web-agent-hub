@@ -10,6 +10,7 @@ import {
   sendDownlinkAudio,
 } from '../src/audioCodec.mjs';
 import { createStackChanGateway, PIPELINE_MODES } from '../src/gateway.mjs';
+import { createUplinkListenController } from '../src/continuationWatch.mjs';
 import { decodeStackChanFrame, STACKCHAN_MSG } from '../src/protocol.mjs';
 import {
   computePcm16Rms,
@@ -1128,4 +1129,200 @@ test('pre-TTS continuation capture during in-flight STT merges raw audio into a 
   assert.equal(sentTurns.length, 1, 'Hub must receive ONLY ONE turn when user continues before STT completes');
   assert.ok(sentTurns[0].prompt.includes('一整段完整合并后的长语音'));
   assert.ok(wavSizes.length === 2 && wavSizes[1] >= wavSizes[0], 'second STT must include merged raw audio from Part 1 + Part 2');
+});
+
+test('continuation regression guards: initialSpeechDetected preserves raw prefix & prevents prefix stranding, >500-frame duration budget, watch ownership, and idle Volcengine stop', async (t) => {
+  // 1. initialSpeechDetected + initialCheckedIndex preserves diluted rawPrefixChunks (never calls trimPreRoll)
+  //    and triggers silence end on subsequent silence even without re-detecting speech on carriedChunks.
+  const quietPcm = Buffer.alloc(960 * 2);
+  const loudPcm = makePcm16Tone(4000, 960);
+  const rawPrefixChunks = Array.from({ length: 55 }, () => Buffer.alloc(32, 0x01)); // 20 speech + 35 silence frames
+  const carriedChunks = Array.from({ length: 6 }, () => Buffer.alloc(32, 0x02));
+  const contDevice = {
+    audioFormat: 'opus',
+    audioSampleRate: 16000,
+    audioChannels: 1,
+    audioFrameDurationMs: 60,
+    audioChunks: [...rawPrefixChunks, ...carriedChunks],
+    audioBytes: 61 * 32,
+  };
+  let endedReason = null;
+  let noSpeechFired = 0;
+  const contVad = createAutoListenVad({
+    device: contDevice,
+    audioCodec: { decodeOpusToPcm16: async () => quietPcm },
+    windowFrames: 2,
+    minSpeechFrames: 2,
+    silenceDurationMs: 180,
+    continuationMode: true,
+    initialSpeechDetected: true,
+    initialCheckedIndex: contDevice.audioChunks.length,
+    initialSpeechDurationMs: 3660,
+    keepListeningOnNoSpeech: true,
+    noSpeechTimeoutMs: 500,
+    inactivityTimeoutMs: 2000,
+    onNoSpeech: () => { noSpeechFired += 1; },
+    onSpeechEnd: (reason) => { endedReason = reason; },
+  });
+  contVad.start();
+  assert.equal(contVad.hasSpeech(), true);
+  // Push only silent frames -> rawPrefixChunks must remain intact and VAD must end via 'silence' (never strand!)
+  for (let i = 0; i < 6; i += 1) contDevice.audioChunks.push(Buffer.from([0xf8, 0x00, 0x01]));
+  contVad.onFrame();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(endedReason, 'silence', 'continued VAD must end on subsequent silence without stranding savedPrefix');
+  assert.equal(noSpeechFired, 0);
+  assert.equal(contDevice.audioChunks.length, 67, 'historical rawPrefixChunks + carriedChunks must never be spliced by trimPreRoll');
+  contVad.stop();
+
+  // Explicit keepListeningOnNoSpeech: false is honored even when onNoSpeech is supplied
+  const stopOnNoSpeechDevice = { audioFormat: 'opus', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60, audioChunks: [] };
+  let explicitNoSpeechEnd = null;
+  const nonKeepAliveVad = createAutoListenVad({
+    device: stopOnNoSpeechDevice,
+    audioCodec: { decodeOpusToPcm16: async () => quietPcm },
+    keepListeningOnNoSpeech: false,
+    noSpeechTimeoutMs: 500,
+    inactivityTimeoutMs: 2000,
+    onNoSpeech: () => {},
+    onSpeechEnd: (r) => { explicitNoSpeechEnd = r; },
+  });
+  nonKeepAliveVad.start();
+  await new Promise((r) => setTimeout(r, 560));
+  assert.equal(explicitNoSpeechEnd, 'no_speech');
+  nonKeepAliveVad.stop();
+
+  // 2. Duration/byte budget allows >500 frames within 60s maxUtteranceMs (e.g., 700 x 60ms = 42s)
+  //    and protects against silent rawPrefix drop when over 60s budget; watch ownership prevents stale stop.
+  const uplinkCtrl = createUplinkListenController({
+    audioCodec: { decodeOpusToPcm16: async () => loudPcm },
+    audioFrontend: { createVadSession: () => null, preprocessChunkPcm16: (p) => p },
+    streamingAsr: { isAvailable: () => false },
+    vad: { windowFrames: 2, minSpeechFrames: 2, silenceDurationMs: 180, maxUtteranceMs: 60_000 },
+    maxAudioBytesPerUtterance: 4 * 1024 * 1024,
+    captureCameraOnListen: false,
+    supportsStackChanFrames: () => false,
+    getHardwareCtrl: () => ({ setFeedbackState() {} }),
+    stage: { updateSubtitle() {} },
+    sessionRouter: { getActiveSession: () => null },
+    lastDiagnostics: { peakVadRms: null },
+    onVadSpeechEnd: () => {},
+  });
+  const devMock = {
+    id: 'm5-budget',
+    mode: 'auto',
+    audioFormat: 'opus',
+    audioSampleRate: 16000,
+    audioChannels: 1,
+    audioFrameDurationMs: 60,
+    audioChunks: [],
+    audioBytes: 0,
+    conn: { readyState: 'open', sendJson() {}, sendBinary() {} },
+  };
+  const chunks700 = Array.from({ length: 700 }, () => Buffer.alloc(32, 0x05));
+  const smallCarried = Array.from({ length: 4 }, () => Buffer.alloc(32, 0x06));
+  const planWithin60s = uplinkCtrl.computePreSttMergePlan(devMock, { rawPrefixChunks: chunks700, carriedChunks: smallCarried });
+  assert.equal(planWithin60s.withinRawBudget, true, '704 x 60ms (42.24s) must stay within 60s raw merge budget');
+  assert.equal(planWithin60s.canProceed, true);
+
+  const chunksOver60s = Array.from({ length: 1050 }, () => Buffer.alloc(32, 0x05)); // 63s > 60s
+  const planOverNoFallback = uplinkCtrl.computePreSttMergePlan(devMock, { rawPrefixChunks: chunksOver60s, carriedChunks: smallCarried });
+  assert.equal(planOverNoFallback.withinRawBudget, false);
+  assert.equal(planOverNoFallback.canProceed, false, 'must refuse aborting/dropping >60s raw prefix when no partial fallback exists');
+
+  const planOverWithFallback = uplinkCtrl.computePreSttMergePlan(devMock, {
+    rawPrefixChunks: chunksOver60s,
+    carriedChunks: smallCarried,
+    fallbackPrefixText: '前面已经识别出的完整长句',
+  });
+  assert.equal(planOverWithFallback.withinRawBudget, false);
+  assert.equal(planOverWithFallback.canProceed, true, 'may proceed via partial fallback when over raw budget');
+
+  // Watch ownership: Turn #1 stale watch handle must NOT stop Turn #2 active watch
+  const watch1 = uplinkCtrl.startContinuationWatch(devMock, { onContinued: () => {} });
+  const watch2 = uplinkCtrl.startContinuationWatch(devMock, { onContinued: () => {} });
+  assert.ok(watch1 && watch2 && watch1 !== watch2);
+  assert.equal(devMock.continuationWatch, watch2);
+  uplinkCtrl.stopContinuationWatch(devMock, watch1);
+  assert.equal(devMock.continuationWatch, watch2, 'stale watch1 stop must NOT disarm newer watch2');
+  assert.equal(watch2.active, true);
+  uplinkCtrl.stopContinuationWatch(devMock, watch2);
+  assert.equal(devMock.continuationWatch, null);
+
+  // 3. Idle Volcengine auto-mode: no_speech defers ASR -> explicit listen:stop while idle causes ZERO STREAMING_ASR_UNAVAILABLE errors,
+  //    and short pre-window speech frames followed by listen:stop cleanly wake a deferred Volcengine session.
+  const volcSessions = [];
+  const streamingAsrManager = {
+    isAvailable: () => true,
+    startSession() {
+      const rec = { chunks: [], aborted: false, finished: false };
+      volcSessions.push(rec);
+      return {
+        backend: 'volcengine',
+        pushChunk(c) { rec.chunks.push(c); },
+        abort() { rec.aborted = true; },
+        async finish() {
+          rec.finished = true;
+          return { ok: true, text: '延迟唤醒短句成功', provider: 'volcengine-ws', usedStreaming: true };
+        },
+      };
+    },
+  };
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-tok',
+    pipelineMode: 'echo',
+    speechProvider: {
+      provider: 'hub',
+      configured: true,
+      getAsrProvider: () => 'volcengine',
+      async synthesize() {
+        return { audio: Buffer.from('ID3\x03fake-mp3'), contentType: 'audio/mpeg' };
+      },
+    },
+    audioCodec: {
+      decodeOpusToPcm16: async (chunks) => (chunks.some((c) => c[1] === 0x77) ? loudPcm : quietPcm),
+      encodeAudioToOpus: async () => [Buffer.from([0xf8, 0x31, 0x32])],
+    },
+    streamingAsrManager,
+    lanPresenceProbe: false,
+    downlinkPacing: false,
+    vad: { windowFrames: 5, minSpeechFrames: 2, preRollFrames: 4, silenceDurationMs: 180, noSpeechTimeoutMs: 500, inactivityTimeoutMs: 3000 },
+  });
+  const addr = await gateway.start();
+  t.after(() => gateway.stop());
+
+  const dev = await connectWsClient({ port: addr.port, path: '/ws', token: 'dev-tok', deviceId: 'm5-idle-volc' });
+  t.after(() => dev.close());
+  dev.sendJson({ type: 'hello', version: 1, transport: 'websocket', audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await dev.waitForJson((m) => m.type === 'hello');
+
+  // Sub-case A: idle no_speech -> explicit listen:stop with 0 new frames -> ZERO sttErrors!
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+  for (let i = 0; i < 6; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
+  await new Promise((r) => setTimeout(r, 620));
+  assert.equal(volcSessions[0].aborted, true);
+
+  dev.sendJson({ type: 'listen', state: 'stop' });
+  await dev.waitForJson((m) => m.type === 'stt' && m.text === '');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(gateway.getStatus().telemetry.sttErrors, 0, 'idle listen:stop after no_speech must NOT trigger STREAMING_ASR_UNAVAILABLE');
+  assert.equal(gateway.getStatus().lastDiagnostics.lastError, '');
+
+  // Sub-case B: idle no_speech -> 3 frames (< windowFrames=5) + explicit listen:stop -> wakes deferred Volcengine ASR cleanly!
+  dev.textMessages.length = 0;
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+  for (let i = 0; i < 6; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
+  await new Promise((r) => setTimeout(r, 620));
+  const sessionsBeforeWake = volcSessions.length;
+  for (let i = 0; i < 3; i += 1) dev.sendBinary(Buffer.alloc(32, 0x77));
+  await new Promise((r) => setTimeout(r, 30));
+  dev.sendJson({ type: 'listen', state: 'stop' });
+  await dev.waitForJson((m) => m.type === 'stt' && m.text === '延迟唤醒短句成功');
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(volcSessions.length, sessionsBeforeWake + 1, 'deferred Volcengine session must wake for pre-window frames on listen:stop');
+  assert.equal(gateway.getStatus().telemetry.sttErrors, 0);
 });

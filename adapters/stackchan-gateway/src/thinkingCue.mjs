@@ -275,6 +275,7 @@ export function createThinkingCueController({
               });
             }
           } else if (bubbleText) {
+            try { onBeforeSpeak?.(); } catch { /* ignore */ }
             device.conn.sendJson(buildTtsState('start'));
             device.conn.sendJson(buildTtsState('sentence_start', bubbleText));
             markPostCueAutoListenSuppress();

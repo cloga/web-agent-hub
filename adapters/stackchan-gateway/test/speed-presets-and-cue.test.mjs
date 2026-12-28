@@ -434,11 +434,19 @@ test('thinkingCue unit: cache miss lightweight bubble + silent error handling, c
     logger: { debug() {}, warn() {} },
   });
 
-  // 1. Cache miss + failing background synth: instant bubble, zero throw, cache remains 0
-  const turn1 = cue.startTurnCue({ device: dev, isDeepOrTool: true });
+  // 1. Cache miss + failing background synth: instant bubble, zero throw, cache remains 0, and onBeforeSpeak runs before tts:start
+  const beforeSpeakEvents = [];
+  const turn1 = cue.startTurnCue({
+    device: dev,
+    isDeepOrTool: true,
+    onBeforeSpeak: () => {
+      beforeSpeakEvents.push({ phase: 'cache_miss', ttsAlreadySent: sentJson.some((m) => m.type === 'tts' && m.state === 'start') });
+    },
+  });
   await new Promise((r) => setTimeout(r, 60));
   await turn1.waitForIdle();
   assert.equal(turn1.fired(), true);
+  assert.deepEqual(beforeSpeakEvents, [{ phase: 'cache_miss', ttsAlreadySent: false }]);
   assert.deepEqual(
     sentJson.map((m) => (m.type === 'llm' ? `llm:${m.emotion}` : `tts:${m.state}:${m.text || ''}`)),
     ['llm:doubtful', 'tts:start:', 'tts:sentence_start:好，我查一下…', 'tts:stop:'],
