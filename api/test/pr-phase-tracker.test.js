@@ -14,6 +14,7 @@ const {
   isPrPhaseNeedsYou,
 } = require('../src/lib/prPhaseTracker');
 const inbox = require('../src/lib/workOrderInbox');
+const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
 
 const NOW = Date.parse('2026-12-28T12:00:00.000Z');
 
@@ -171,6 +172,76 @@ test('workOrderInbox attaches computed prPhase and elevates ci_failed to needs_d
     },
   ], NOW);
   assert.equal(resolvedCiFailed.bucket, 'completed_digest');
+});
+
+test('P1-3: stale prPhase yields to confirmed merge, ledgerEvidence fallback resolves review, and buildWorkOrderListSummary preserves ci_failed & merging', () => {
+  const baseOrder = {
+    workOrderId: 'wo_p13_1',
+    roomId: 'sm',
+    status: 'completed',
+    verificationStatus: 'verified',
+    projectRepo: 'example-owner/web-agent-hub',
+    createdAt: '2026-12-27T00:00:00Z',
+    completedAt: '2026-12-27T01:00:00Z',
+    updatedAt: '2026-12-27T01:00:00Z',
+    ownerKind: 'super_master',
+  };
+
+  // (a) Stale prPhase: 'ci_failed' with confirmed merge resolves to 'settled' & completed_digest
+  const staleMerged = {
+    ...baseOrder,
+    prPhase: 'ci_failed',
+    mergeState: { status: 'merged', prNumber: 997, repo: 'example-owner/web-agent-hub' },
+  };
+  assert.equal(inbox.resolveWorkOrderPrPhase(staleMerged), 'settled');
+  assert.equal(inbox.classifyWorkOrder(staleMerged), 'completed_digest');
+  const [projectedStaleMerged] = inbox.projectWorkOrderInbox([staleMerged], NOW);
+  assert.equal(projectedStaleMerged.prPhase, 'settled');
+  assert.equal(projectedStaleMerged.bucket, 'completed_digest');
+
+  const staleReleaseMerged = {
+    ...baseOrder,
+    prPhase: 'ci_failed',
+    releaseStatus: { merged: { status: 'confirmed', prNumber: 997 } },
+  };
+  assert.equal(inbox.resolveWorkOrderPrPhase(staleReleaseMerged), 'settled');
+  assert.equal(inbox.projectWorkOrderInbox([staleReleaseMerged], NOW)[0].prPhase, 'settled');
+
+  // (b) deliveryEvidence without top-level deliverySummary resolves to 'review', and mergeState-only PR also resolves to 'review'
+  const fromDeliveryEvidence = {
+    ...baseOrder,
+    deliveryEvidence: { prNumber: 997, repo: 'example-owner/web-agent-hub', prUrl: 'https://github.com/example-owner/web-agent-hub/pull/997' },
+  };
+  assert.equal(inbox.resolveWorkOrderPrPhase(fromDeliveryEvidence), 'review');
+  assert.equal(inbox.projectWorkOrderInbox([fromDeliveryEvidence], NOW)[0].prPhase, 'review');
+
+  const fromMergeStateOnly = {
+    ...baseOrder,
+    mergeState: { status: 'pending', prNumber: 998 },
+  };
+  assert.equal(inbox.resolveWorkOrderPrPhase(fromMergeStateOnly), 'review');
+
+  // (c) ci_failed and autoMergeEnabled merging project identically before AND after buildWorkOrderListSummary
+  const ciFailedFull = {
+    ...baseOrder,
+    workOrderId: 'wo_p13_ci',
+    prDelivery: { state: 'OPEN', checks: 'failure', failedRunId: 'run_42' },
+    ciFixState: { attempts: 3, exhausted: true, lastAttemptRunId: 'run_42' },
+  };
+  const [beforeSummary] = inbox.projectWorkOrderInbox([ciFailedFull], NOW);
+  const [afterSummary] = inbox.projectWorkOrderInbox([buildWorkOrderListSummary(ciFailedFull)], NOW);
+  assert.deepEqual([beforeSummary.bucket, beforeSummary.prPhase], ['needs_decision', 'ci_failed']);
+  assert.deepEqual([afterSummary.bucket, afterSummary.prPhase], ['needs_decision', 'ci_failed']);
+
+  const mergingFull = {
+    ...baseOrder,
+    workOrderId: 'wo_p13_merge',
+    mergeState: { status: 'pending', prNumber: 999, autoMergeEnabled: true },
+  };
+  const [beforeMerge] = inbox.projectWorkOrderInbox([mergingFull], NOW);
+  const [afterMerge] = inbox.projectWorkOrderInbox([buildWorkOrderListSummary(mergingFull)], NOW);
+  assert.deepEqual([beforeMerge.bucket, beforeMerge.prPhase], ['completed_digest', 'merging']);
+  assert.deepEqual([afterMerge.bucket, afterMerge.prPhase], ['completed_digest', 'merging']);
 });
 
 test('web/decision-inbox.js renders prPhase pill and handles 409 ASK_SUPERSEDED cleanly with refresh prompt', async () => {

@@ -112,6 +112,40 @@ function isPrPhaseNeedsYou(phase) {
   return phase === 'ci_failed';
 }
 
+function compactPrDeliverySummary(record) {
+  if (!record || typeof record !== 'object') return {};
+  const out = {};
+  const pr = record.prDelivery || record.pr || record.pullRequest;
+  if (pr && typeof pr === 'object' && !Array.isArray(pr)) {
+    const state = typeof pr.state === 'string' ? pr.state.trim().toUpperCase().slice(0, 16) : '';
+    const checks = typeof (pr.checks ?? pr.checksStatus) === 'string'
+      ? String(pr.checks ?? pr.checksStatus).trim().toLowerCase().slice(0, 24) : '';
+    const compactPr = {
+      ...(state ? { state } : {}),
+      ...(pr.draft === true || pr.isDraft === true ? { draft: true } : {}),
+      ...(pr.merged === true ? { merged: true } : {}),
+      ...(checks ? { checks } : {}),
+      ...(pr.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
+      ...(pr.failedRunId ? { failedRunId: String(pr.failedRunId).slice(0, 64) } : {}),
+      ...(pr.failedAt ? { failedAt: String(pr.failedAt).slice(0, 40) } : {}),
+    };
+    if (Object.keys(compactPr).length) out.prDelivery = compactPr;
+  }
+  const fix = record.ciFixState || pr?.ciFixState;
+  if (fix && typeof fix === 'object' && !Array.isArray(fix)) {
+    const compactFix = {
+      ...(Number.isInteger(fix.attempts) && fix.attempts >= 0 ? { attempts: fix.attempts } : {}),
+      ...(fix.exhausted === true ? { exhausted: true } : {}),
+      ...(fix.haltedNoNewRun === true ? { haltedNoNewRun: true } : {}),
+      ...(fix.lastAttemptRunId ? { lastAttemptRunId: String(fix.lastAttemptRunId).slice(0, 64) } : {}),
+      ...(fix.lastAttemptAt ? { lastAttemptAt: String(fix.lastAttemptAt).slice(0, 40) } : {}),
+    };
+    if (Object.keys(compactFix).length) out.ciFixState = compactFix;
+  }
+  if (record.settledCommits === true) out.settledCommits = true;
+  return out;
+}
+
 module.exports = {
   MAX_CI_FIX_ATTEMPTS,
   CI_FAILURE_MAX_AGE_MS,
@@ -119,4 +153,5 @@ module.exports = {
   derivePrPhase,
   evaluateCiAutoFixAction,
   isPrPhaseNeedsYou,
+  compactPrDeliverySummary,
 };

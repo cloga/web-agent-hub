@@ -4,6 +4,7 @@ const { app } = require('@azure/functions');
 const {
   authenticateHostRequestAsync,
   authenticateMemberRequest,
+  canMemberAccessAgentNode,
   canMemberAccessSession,
 } = require('../lib/auth');
 const { getRoomHostIds } = require('../lib/groupChat');
@@ -17,6 +18,8 @@ const {
   respondToSessionAsk,
 } = require('../lib/askContract');
 
+const MAX_ASK_REQUEST_BYTES = 64 * 1024;
+
 function strictId(raw) {
   const s = String(raw || '').trim();
   if (!s || s === '.' || s === '..') return '';
@@ -26,6 +29,38 @@ function strictId(raw) {
 
 function noStore(status, jsonBody) {
   return { status, headers: { 'Cache-Control': 'no-store' }, jsonBody };
+}
+
+function headerValue(headers, name) {
+  if (!headers) return '';
+  if (typeof headers.get === 'function') return String(headers.get(name) || '');
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower) return String(v || '');
+  }
+  return '';
+}
+
+async function readBoundedJson(request, invalidCode) {
+  const declaredLen = Number(headerValue(request.headers, 'content-length'));
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_ASK_REQUEST_BYTES) {
+    return { error: noStore(413, { code: 'PAYLOAD_TOO_LARGE', error: 'Request payload exceeds 64KB limit.' }) };
+  }
+  let body;
+  if (typeof request.text === 'function') {
+    let raw;
+    try { raw = await request.text(); } catch { return { error: noStore(400, { code: invalidCode, error: 'Invalid JSON body.' }) }; }
+    if (Buffer.byteLength(String(raw || ''), 'utf8') > MAX_ASK_REQUEST_BYTES) {
+      return { error: noStore(413, { code: 'PAYLOAD_TOO_LARGE', error: 'Request payload exceeds 64KB limit.' }) };
+    }
+    try { body = JSON.parse(raw); } catch { return { error: noStore(400, { code: invalidCode, error: 'Invalid JSON body.' }) }; }
+  } else {
+    try { body = await request.json(); } catch { return { error: noStore(400, { code: invalidCode, error: 'Invalid JSON body.' }) }; }
+    if (Buffer.byteLength(JSON.stringify(body ?? null), 'utf8') > MAX_ASK_REQUEST_BYTES) {
+      return { error: noStore(413, { code: 'PAYLOAD_TOO_LARGE', error: 'Request payload exceeds 64KB limit.' }) };
+    }
+  }
+  return { body };
 }
 
 function hostOwnsSession(hostId, session) {
@@ -76,28 +111,40 @@ async function handleRegisterSessionAsk(request) {
     return noStore(404, { error: 'Session not found' });
   }
 
+  let effectiveHostId = sanitizeId(session.hostId);
+  let nodeMap = null;
   if (hostAuth) {
     if (!hostOwnsSession(hostAuth.hostId, session)) {
       return noStore(403, { error: 'Forbidden' });
     }
+    effectiveHostId = hostAuth.hostId;
   } else {
-    const { nodeMap } = await loadNodeAndHostMapsForSession(store, session);
+    ({ nodeMap } = await loadNodeAndHostMapsForSession(store, session));
     if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
       return noStore(403, { error: 'Forbidden' });
     }
   }
 
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return noStore(400, { code: 'INVALID_BODY', error: 'Invalid JSON body.' });
-  }
+  const parsed = await readBoundedJson(request, 'INVALID_BODY');
+  if (parsed.error) return parsed.error;
+  const body = parsed.body;
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return noStore(400, { code: 'INVALID_ASK', error: 'Invalid ask payload.' });
   }
 
-  const outcome = await registerSessionAsk(store, sessionId, body);
+  if (!hostAuth && body.hostId !== undefined && body.hostId !== '') {
+    const requestedHostId = strictId(body.hostId);
+    if (!requestedHostId) {
+      return noStore(400, { code: 'INVALID_HOST_ID', error: 'Invalid hostId.' });
+    }
+    if (!hostOwnsSession(requestedHostId, session)
+      || !canMemberAccessAgentNode(member, requestedHostId, nodeMap.get(requestedHostId) || null)) {
+      return noStore(403, { error: 'Forbidden' });
+    }
+    effectiveHostId = requestedHostId;
+  }
+
+  const outcome = await registerSessionAsk(store, sessionId, body, { hostId: effectiveHostId });
   if (!outcome.ok) {
     return noStore(outcome.status || 400, {
       ok: false,
@@ -132,12 +179,9 @@ async function handleRespondSessionAsk(request) {
     return noStore(403, { error: 'Forbidden' });
   }
 
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return noStore(400, { code: 'INVALID_ASK_ANSWER', error: 'Invalid JSON body.' });
-  }
+  const parsed = await readBoundedJson(request, 'INVALID_ASK_ANSWER');
+  if (parsed.error) return parsed.error;
+  const body = parsed.body;
 
   const outcome = await respondToSessionAsk(store, sessionId, askId, body, {
     actorMemberId: member.memberId,

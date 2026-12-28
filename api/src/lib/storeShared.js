@@ -10,6 +10,7 @@ const { hasBlockedHumanDecision } = require('./humanBoundaryGate');
 const anomalyInbox = require('./anomalyInbox');
 const { askElapsed, TERMINAL_WINDOW_MS } = require('./superMasterSourceAttempt');
 const { LEDGER_EVIDENCE_VERSION, ledgerEvidenceFor, ledgerExcerpt } = require('./workOrderLedgerEvidence');
+const { compactPrDeliverySummary } = require('./prPhaseTracker');
 
 function hasPendingLeaseFence(record) {
   return Number(record?.dispatchLeaseUntil || 0) > 0 || Number(record?.dispatchLeaseSeq || 0) > 0;
@@ -957,13 +958,12 @@ function buildWorkOrderListSummary(record) {
     ...(record.mergeState ? { mergeState: {
       status: record.mergeState.status, code: record.mergeState.code, verificationRunId: record.mergeState.verificationRunId,
       provider: record.mergeState.provider, headSha: record.mergeState.headSha, deliveryKey: record.mergeState.deliveryKey,
-      reviewerVerified: record.mergeState.reviewerVerified,
-      reviewedHeadSha: record.mergeState.reviewedHeadSha,
-      ...compactPrIdentity(record.mergeState),
-      mergedAt: record.mergeState.mergedAt,
+      reviewerVerified: record.mergeState.reviewerVerified, reviewedHeadSha: record.mergeState.reviewedHeadSha,
+      ...compactPrIdentity(record.mergeState), mergedAt: record.mergeState.mergedAt, ...(record.mergeState.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
       ...(record.mergeState.reconciliation?.externalGeneration
         ? { reconciliation: { externalGeneration: record.mergeState.reconciliation.externalGeneration } } : {}),
     } } : {}),
+    ...compactPrDeliverySummary(record),
     ...(record.humanAckAt ? { humanAckAt: record.humanAckAt } : {}),
     ...(record.humanAckNote ? { humanAckNote: truncateSummaryText(record.humanAckNote, 200) } : {}),
     ...(record.humanResolvedAt ? { humanResolvedAt: record.humanResolvedAt } : {}),

@@ -126,6 +126,14 @@ function resolveSessionAgentType(adapterType) {
   return clean === 'copilot-cli' ? 'copilot' : clean;
 }
 
+function normalizeComparePath(value) {
+  const cleaned = cleanLine(value, 260);
+  if (!cleaned) return '';
+  return cleaned.replace(/[\\/]+$/, (m, offset) => (
+    offset === 0 || (offset === 2 && cleaned[1] === ':') ? m : ''
+  ));
+}
+
 async function createSessionHandoff(store, {
   sourceSession,
   member,
@@ -177,19 +185,64 @@ async function createSessionHandoff(store, {
     return { ok: false, status: 403, code: 'TARGET_HOST_FORBIDDEN', error: 'Target host not permitted for this member.' };
   }
 
-  let resolvedWorkspaceId = cleanLine(targetWorkspaceId, 80);
-  let resolvedWorkspacePath = cleanLine(targetWorkspacePath, 260);
-  let resolvedWorkspaceTitle = cleanLine(targetWorkspaceTitle, 60);
+  const targetCaps = mergeCapabilitiesMonotonic(targetHost, targetNode);
+  const workspaceMode = targetCaps.workspaceMode || 'local';
+  const allowsVirtualWorkspace = workspaceMode === 'cloud' || workspaceMode === 'none';
 
+  const requestedWorkspaceId = cleanLine(targetWorkspaceId, 80);
+  const requestedWorkspacePath = cleanLine(targetWorkspacePath, 260);
+  const requestedWorkspaceTitle = cleanLine(targetWorkspaceTitle, 60);
   const syncedTree = Array.isArray(targetHost?.workspaceTree) ? targetHost.workspaceTree : [];
-  const matchedWs = syncedTree.find((ws) => ws && (
-    (resolvedWorkspaceId && String(ws.workspaceId) === resolvedWorkspaceId)
-    || (resolvedWorkspacePath && typeof ws.path === 'string' && ws.path.trim() === resolvedWorkspacePath)
-  ));
-  if (matchedWs) {
-    if (!resolvedWorkspaceId && matchedWs.workspaceId) resolvedWorkspaceId = cleanLine(matchedWs.workspaceId, 80);
-    if (!resolvedWorkspacePath && matchedWs.path) resolvedWorkspacePath = cleanLine(matchedWs.path, 260);
-    if (!resolvedWorkspaceTitle && matchedWs.title) resolvedWorkspaceTitle = cleanLine(matchedWs.title, 60);
+
+  let resolvedWorkspaceId = '';
+  let resolvedWorkspacePath = '';
+  let resolvedWorkspaceTitle = '';
+
+  if (requestedWorkspaceId === '__ungrouped__' && !allowsVirtualWorkspace) {
+    return { ok: false, status: 400, code: 'INVALID_TARGET_WORKSPACE', error: 'Ungrouped workspace cannot be used as a handoff target.' };
+  }
+
+  if (requestedWorkspaceId || requestedWorkspacePath) {
+    const byId = requestedWorkspaceId
+      ? syncedTree.find((ws) => ws && String(ws.workspaceId) === requestedWorkspaceId)
+      : null;
+    const normRequestedPath = normalizeComparePath(requestedWorkspacePath);
+    const byPath = requestedWorkspacePath
+      ? syncedTree.find((ws) => ws && typeof ws.path === 'string' && normalizeComparePath(ws.path) === normRequestedPath)
+      : null;
+
+    if (!allowsVirtualWorkspace) {
+      if (requestedWorkspaceId && !byId) {
+        return { ok: false, status: 400, code: 'INVALID_TARGET_WORKSPACE', error: 'Target workspace is not in the synced host workspace list.' };
+      }
+      if (requestedWorkspacePath && !byPath) {
+        return { ok: false, status: 400, code: 'INVALID_TARGET_WORKSPACE', error: 'Target workspace path is not in the synced host workspace list.' };
+      }
+      if (byId && byPath && String(byId.workspaceId) !== String(byPath.workspaceId)) {
+        return { ok: false, status: 400, code: 'INVALID_TARGET_WORKSPACE', error: 'Target workspaceId and workspacePath refer to different workspaces.' };
+      }
+      const matchedWs = byId || byPath;
+      if (!matchedWs || typeof matchedWs.path !== 'string' || !matchedWs.path.trim()) {
+        return { ok: false, status: 400, code: 'INVALID_TARGET_WORKSPACE', error: 'Target workspace is missing a valid synced path.' };
+      }
+      resolvedWorkspaceId = cleanLine(matchedWs.workspaceId, 80);
+      resolvedWorkspacePath = cleanLine(matchedWs.path, 260);
+      resolvedWorkspaceTitle = cleanLine(matchedWs.title || requestedWorkspaceTitle || resolvedWorkspaceId, 60);
+    } else {
+      if (byId && byPath && String(byId.workspaceId) !== String(byPath.workspaceId)) {
+        return { ok: false, status: 400, code: 'INVALID_TARGET_WORKSPACE', error: 'Target workspaceId and workspacePath refer to different workspaces.' };
+      }
+      const matchedWs = byId || byPath;
+      if (matchedWs) {
+        resolvedWorkspaceId = cleanLine(matchedWs.workspaceId, 80);
+        resolvedWorkspacePath = typeof matchedWs.path === 'string' ? cleanLine(matchedWs.path, 260) : '';
+        resolvedWorkspaceTitle = cleanLine(matchedWs.title || requestedWorkspaceTitle || resolvedWorkspaceId, 60);
+      } else {
+        resolvedWorkspaceId = requestedWorkspaceId;
+        resolvedWorkspacePath = requestedWorkspacePath;
+        resolvedWorkspaceTitle = requestedWorkspaceTitle || requestedWorkspaceId.slice(0, 60);
+      }
+    }
   }
 
   if (member.role !== ROLES.OWNER && resolvedWorkspaceId) {
@@ -231,7 +284,7 @@ async function createSessionHandoff(store, {
   const resolvedAdapterLabel = sanitizeAdapterLabel(
     (targetNode && targetNode.adapterLabel) || (targetHost && targetHost.adapterLabel) || '',
   );
-  const targetCaps = mergeCapabilitiesMonotonic(targetHost, targetNode);
+  const isTargetRelayOnly = targetCaps.relayOnly === true;
 
   const created = await store.createSession({
     memberId: member.memberId,
@@ -239,7 +292,7 @@ async function createSessionHandoff(store, {
     title: targetTitle,
     agentType: resolveSessionAgentType(resolvedAdapterType),
     ...(resolvedAdapterLabel ? { adapterLabel: resolvedAdapterLabel } : {}),
-    ...(targetCaps.relayOnly === true ? { relayOnly: true } : {}),
+    ...(isTargetRelayOnly ? { relayOnly: true } : {}),
     workspaceKey: member.workspaceKey,
     workspaceId: resolvedWorkspaceId,
     workspaceTitle: resolvedWorkspaceTitle,
@@ -252,7 +305,7 @@ async function createSessionHandoff(store, {
   const { session: targetSession } = await store.mutateSession(created.sessionId, () => ({
     patch: {
       handoffFrom,
-      handoffBrief,
+      ...(!isTargetRelayOnly ? { handoffBrief } : {}),
       ...(cleanTargetModel ? { preferredModel: cleanTargetModel } : {}),
     },
   }));

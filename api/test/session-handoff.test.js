@@ -57,6 +57,20 @@ async function setupFixture(t) {
     hiddenWorkspaces: { 'member-limited': ['ws-secret'] },
   });
   await store.saveAgentNode({
+    agentId: 'host-shared',
+    allowedMembers: ['owner-1', 'member-limited'],
+    displayName: 'Shared Host',
+    adapterType: 'copilot-cli',
+    hiddenWorkspaces: { 'member-limited': ['ws-secret'] },
+  });
+  await store.saveAgentNode({
+    agentId: 'host-relay',
+    allowedMembers: ['owner-1'],
+    displayName: 'Relay Host',
+    adapterType: 'copilot-cli',
+    capabilities: { relayOnly: true, workspaceMode: 'cloud' },
+  });
+  await store.saveAgentNode({
     agentId: 'host-disabled',
     allowedMembers: ['owner-1', 'member-limited'],
     displayName: 'Disabled Host',
@@ -73,6 +87,21 @@ async function setupFixture(t) {
     adapterType: 'dsh',
     lastSeenAt: now,
     workspaceTree: [{ workspaceId: 'ws-b', title: 'web-agent-hub-linux', path: '/home/dev/web-agent-hub' }],
+  });
+  await store.upsertHost({
+    hostId: 'host-shared',
+    adapterType: 'copilot-cli',
+    lastSeenAt: now,
+    workspaceTree: [
+      { workspaceId: 'ws-public', title: 'public-repo', path: '/home/dev/public' },
+      { workspaceId: 'ws-secret', title: 'secret-repo', path: '/home/dev/secret' },
+    ],
+  });
+  await store.upsertHost({
+    hostId: 'host-relay',
+    adapterType: 'copilot-cli',
+    lastSeenAt: now,
+    capabilities: { relayOnly: true, workspaceMode: 'cloud' },
   });
 
   const sourceSession = await store.createSession({
@@ -251,6 +280,100 @@ test('POST /api/sessions/{sessionId}/handoff enforces auth, ACLs, and returns pr
   assert.equal(ok.jsonBody.handoffFrom.sessionId, sourceSession.sessionId);
   assert.equal(ok.jsonBody.handoffTo.hostId, 'host-b');
   assert.match(ok.jsonBody.handoffBrief, /Handing off from route test/);
+});
+
+test('P0-1: local host handoff enforces workspaceTree whitelist, canonicalizes matched path, and blocks hidden/mismatched workspace bypasses', async (t) => {
+  const { store, sourceSession } = await setupFixture(t);
+  const limited = { memberId: 'member-limited', role: 'family', allowedHosts: ['host-a', 'host-shared'], workspaceKey: 'limited' };
+  const owner = { memberId: 'owner-1', role: 'owner', allowedHosts: ['*'], workspaceKey: 'owner' };
+
+  // Arbitrary raw path outside workspaceTree -> 400 INVALID_TARGET_WORKSPACE
+  const arbitraryPath = await createSessionHandoff(store, {
+    sourceSession,
+    member: owner,
+    targetHostId: 'host-shared',
+    targetWorkspacePath: '/etc/shadow',
+  });
+  assert.equal(arbitraryPath.ok, false);
+  assert.equal(arbitraryPath.status, 400);
+  assert.equal(arbitraryPath.code, 'INVALID_TARGET_WORKSPACE');
+
+  // Hidden workspace path with trailing slash -> 403 TARGET_WORKSPACE_FORBIDDEN
+  const hiddenTrailingSlash = await createSessionHandoff(store, {
+    sourceSession,
+    member: limited,
+    targetHostId: 'host-shared',
+    targetWorkspacePath: '/home/dev/secret/',
+  });
+  assert.equal(hiddenTrailingSlash.ok, false);
+  assert.equal(hiddenTrailingSlash.status, 403);
+  assert.equal(hiddenTrailingSlash.code, 'TARGET_WORKSPACE_FORBIDDEN');
+
+  // Mismatched workspaceId (public) + hidden workspacePath -> 400 INVALID_TARGET_WORKSPACE
+  const mismatchHidden = await createSessionHandoff(store, {
+    sourceSession,
+    member: limited,
+    targetHostId: 'host-shared',
+    targetWorkspaceId: 'ws-public',
+    targetWorkspacePath: '/home/dev/secret',
+  });
+  assert.equal(mismatchHidden.ok, false);
+  assert.equal(mismatchHidden.status, 400);
+  assert.equal(mismatchHidden.code, 'INVALID_TARGET_WORKSPACE');
+
+  // Mismatched workspaceId (public) + arbitrary workspacePath -> 400 INVALID_TARGET_WORKSPACE
+  const mismatchArbitrary = await createSessionHandoff(store, {
+    sourceSession,
+    member: limited,
+    targetHostId: 'host-shared',
+    targetWorkspaceId: 'ws-public',
+    targetWorkspacePath: '/etc/shadow',
+  });
+  assert.equal(mismatchArbitrary.ok, false);
+  assert.equal(mismatchArbitrary.status, 400);
+  assert.equal(mismatchArbitrary.code, 'INVALID_TARGET_WORKSPACE');
+
+  // __ungrouped__ rejected on local host -> 400 INVALID_TARGET_WORKSPACE
+  const ungrouped = await createSessionHandoff(store, {
+    sourceSession,
+    member: owner,
+    targetHostId: 'host-shared',
+    targetWorkspaceId: '__ungrouped__',
+  });
+  assert.equal(ungrouped.ok, false);
+  assert.equal(ungrouped.status, 400);
+  assert.equal(ungrouped.code, 'INVALID_TARGET_WORKSPACE');
+
+  // Permitted path with trailing slash resolves strictly to canonical matchedWs.path
+  const validTrailing = await createSessionHandoff(store, {
+    sourceSession,
+    member: limited,
+    targetHostId: 'host-shared',
+    targetWorkspacePath: '/home/dev/public/',
+  });
+  assert.equal(validTrailing.ok, true);
+  assert.equal(validTrailing.session.workspaceId, 'ws-public');
+  assert.equal(validTrailing.session.workspacePath, '/home/dev/public');
+  assert.equal(validTrailing.session.workspaceTitle, 'public-repo');
+});
+
+test('P1-4: relayOnly target host omits handoffBrief from cloud storage while returning it transiently in HTTP response', async (t) => {
+  const { store, sourceSession } = await setupFixture(t);
+
+  const res = await handleSessionHandoff(makeMemberReq('owner-1', sourceSession.sessionId, {
+    targetHostId: 'host-relay',
+    note: 'SENSITIVE_RELAY_ONLY_NOTE',
+  }));
+  assert.equal(res.status, 201);
+  assert.equal(res.jsonBody.ok, true);
+  assert.match(res.jsonBody.handoffBrief, /SENSITIVE_RELAY_ONLY_NOTE/);
+  assert.match(res.jsonBody.handoffBrief, /FINAL_REPLY_START/);
+
+  const storedTarget = await store.getSession(res.jsonBody.session.sessionId);
+  assert.equal(storedTarget.relayOnly, true);
+  assert.equal(storedTarget.handoffFrom.sessionId, sourceSession.sessionId);
+  assert.equal(storedTarget.handoffBrief, undefined);
+  assert.doesNotMatch(JSON.stringify(storedTarget), /SENSITIVE_RELAY_ONLY_NOTE|FINAL_REPLY_START/);
 });
 
 test('web/chief-handoff.js preserves existing exports and provides buildHandoffBannerModel + executeCrossHostHandoff', async () => {

@@ -10,6 +10,8 @@ Module._load = function (name, ...args) {
 };
 const {
   MAX_STORED_PENDING_ASKS,
+  MAX_SINGLE_ASK_JSON_CHARS,
+  MAX_PENDING_ASKS_JSON_CHARS,
   normalizeApprovalAsk,
   normalizeQuestionAsk,
   normalizeDecisionAsk,
@@ -23,6 +25,7 @@ const {
   handleRespondSessionAsk,
 } = require('../src/functions/ask');
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
+const { packSessionPayloadForTable } = require('../src/lib/tablePayload');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
 const { EVENT_TYPES, hostGroup, sessionGroup } = require('../src/lib/protocol');
 Module._load = origLoad;
@@ -362,11 +365,137 @@ test('respondToSessionAsk validates question options/custom/multi, masks secrets
   const statuses = [r1.status, r2.status].sort((a, b) => a - b);
   assert.deepEqual(statuses, [200, 409]);
 
-  // Envelope receives real answer, while persisted metadata redacts secret field
-  assert.equal(published[0].message.type, EVENT_TYPES.TURN_QUESTION_ANSWER);
-  assert.equal(published[0].message.payload.answers[1].custom, 'synthetic-pin-42');
+  // P0-2: hostGroup receives real secret, while sessionGroup receives '[redacted]' and NEVER plaintext secret
+  const hostEvent = published.find((entry) => entry.group === hostGroup('host-a'));
+  const sessionEvent = published.find((entry) => entry.group === sessionGroup(session.sessionId));
+  assert.ok(hostEvent && sessionEvent);
+  assert.equal(hostEvent.message.type, EVENT_TYPES.TURN_QUESTION_ANSWER);
+  assert.equal(hostEvent.message.payload.answers[1].custom, 'synthetic-pin-42');
+  assert.equal(sessionEvent.message.type, EVENT_TYPES.TURN_QUESTION_ANSWER);
+  assert.equal(sessionEvent.message.payload.answers[1].custom, '[redacted]');
+  assert.doesNotMatch(JSON.stringify(sessionEvent.message), /synthetic-pin-42/);
+
+  // P1-2: persisted closed tombstone strips bulky fields and answer/secret completely
   const saved = (await store.getSession(session.sessionId)).pendingAsks.find((a) => a.id === 'q_multi_1');
-  assert.equal(saved.answer.answers[1].custom, '[redacted]');
+  assert.equal(saved.status, 'answered');
+  assert.equal(saved.answer, undefined);
+  assert.equal(saved.questions, undefined);
+  assert.equal(saved.code, undefined);
+  assert.doesNotMatch(JSON.stringify(saved), /synthetic-pin-42/);
+});
+
+test('P1-1: room ask from non-primary participant host routes response exclusively to that host', async (t) => {
+  const { store } = await setupFixture(t);
+  const room = await store.createSession({
+    sessionId: 's_room_1',
+    hostId: 'host-a',
+    memberId: 'owner-1',
+    kind: 'room',
+    participants: ['host-a', 'host-b'],
+    title: 'Multi-Host Room',
+  });
+
+  // Host B registers ask (even trying to spoof body.hostId = 'host-a' -> forced to host-b!)
+  const regHostB = await handleRegisterSessionAsk(makeHostReq(HOST_B_TOKEN, { sessionId: room.sessionId }, {
+    source: 'approval',
+    id: 'apr_b',
+    hostId: 'host-a',
+    turnId: 't_room_b',
+    title: 'Run command on Host B',
+    command: 'ls -la',
+  }));
+  assert.equal(regHostB.status, 201);
+  assert.equal(regHostB.jsonBody.ask.hostId, 'host-b');
+
+  const published = [];
+  const resp = await respondToSessionAsk(
+    store,
+    room.sessionId,
+    'apr_b',
+    { decision: 'allow_once' },
+    {
+      actorMemberId: 'owner-1',
+      sendToGroup: async (item) => { published.push(item); return { sent: true }; },
+    },
+  );
+  assert.equal(resp.ok, true);
+  const hostMsgs = published.filter((p) => p.group.startsWith('host:'));
+  assert.equal(hostMsgs.length, 1);
+  assert.equal(hostMsgs[0].group, hostGroup('host-b'));
+  assert.equal(hostMsgs[0].message.hostId, 'host-b');
+
+  // Member registering room ask may target room participant host-b, but NOT non-room host-c
+  const memberHostB = await handleRegisterSessionAsk(makeMemberReq('owner-1', { sessionId: room.sessionId }, {
+    source: 'approval',
+    id: 'apr_member_b',
+    hostId: 'host-b',
+    title: 'Confirm on B',
+  }));
+  assert.equal(memberHostB.status, 201);
+  assert.equal(memberHostB.jsonBody.ask.hostId, 'host-b');
+
+  const memberNonRoom = await handleRegisterSessionAsk(makeMemberReq('owner-1', { sessionId: room.sessionId }, {
+    source: 'approval',
+    id: 'apr_member_c',
+    hostId: 'host-c',
+    title: 'Confirm on C',
+  }));
+  assert.equal(memberNonRoom.status, 403);
+});
+
+test('P1-2: pendingAsks compacts tombstones within 48KB table budget, rejects oversized ask, and guards >64KB HTTP bodies', async (t) => {
+  const { store, session } = await setupFixture(t);
+  const nowMs = Date.parse('2026-12-28T03:00:00.000Z');
+  const bigCode = 'x'.repeat(15000);
+
+  // Register 20 large asks (each ~15KB code) -> tombstones compacted so total stays <= 48KB and packs into Table Storage
+  for (let i = 0; i < MAX_STORED_PENDING_ASKS; i += 1) {
+    const res = await registerSessionAsk(store, session.sessionId, {
+      source: 'approval',
+      id: `apr_big_${i}`,
+      title: `Large prompt ${i}`,
+      detail: 'd'.repeat(1500),
+      code: bigCode,
+    }, { nowMs: nowMs + i * 10 });
+    assert.equal(res.ok, true);
+  }
+  const latestSession = await store.getSession(session.sessionId);
+  const serializedAsks = JSON.stringify(latestSession.pendingAsks);
+  assert.ok(serializedAsks.length <= MAX_PENDING_ASKS_JSON_CHARS,
+    `pendingAsks serialized length ${serializedAsks.length} must stay <= ${MAX_PENDING_ASKS_JSON_CHARS}`);
+  assert.doesNotThrow(() => packSessionPayloadForTable(latestSession));
+  // Superseded tombstones have bulky fields stripped
+  const oldTombstone = latestSession.pendingAsks.find((a) => a.id === 'apr_big_0');
+  assert.equal(oldTombstone.status, 'superseded');
+  assert.equal(oldTombstone.code, undefined);
+  assert.equal(oldTombstone.questions, undefined);
+
+  // Oversized single ask (> 24KB) rejected cleanly with 400 INVALID_ASK
+  const hugeQuestions = Array.from({ length: 20 }, (_, i) => ({
+    id: `q_${i}`,
+    header: `Header ${i}`,
+    question: 'Q'.repeat(1200),
+    options: Array.from({ length: 10 }, (__, j) => ({ label: `opt_${i}_${j}`, description: 'D'.repeat(200) })),
+  }));
+  const oversized = await registerSessionAsk(store, session.sessionId, {
+    source: 'question',
+    id: 'q_too_big',
+    questions: hugeQuestions,
+  }, { nowMs: nowMs + 1000 });
+  assert.equal(oversized.ok, false);
+  assert.equal(oversized.status, 400);
+  assert.equal(oversized.code, 'INVALID_ASK');
+  assert.ok(MAX_SINGLE_ASK_JSON_CHARS === 24000);
+
+  // >64KB HTTP request body rejected with 413 PAYLOAD_TOO_LARGE
+  const hugeHttpRes = await handleRegisterSessionAsk(makeHostReq(HOST_A_TOKEN, { sessionId: session.sessionId }, {
+    source: 'approval',
+    id: 'apr_http_huge',
+    title: 'Too large',
+    detail: 'z'.repeat(70 * 1024),
+  }));
+  assert.equal(hugeHttpRes.status, 413);
+  assert.equal(hugeHttpRes.jsonBody.code, 'PAYLOAD_TOO_LARGE');
 });
 
 test('HTTP ask routes enforce member/host ACLs and return 409 on superseded ask', async (t) => {

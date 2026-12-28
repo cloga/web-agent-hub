@@ -80,31 +80,43 @@ function workOrderStaleAfter(order) {
     ? failureReferenceTime(order) + DAY_MS : NaN;
 }
 
+function isMergedPrClosure(order) {
+  if (isCurrentMergedDelivery(order)) return true;
+  if (order.verificationReworkPending === true || ['running', 'retrying'].includes(order.status)) return false;
+  if ((order.appends || []).some((append) => ['queued', 'running'].includes(append?.status))) return false;
+  const ms = order.mergeState;
+  const headMismatch = Boolean(ms?.headSha && order.headSha
+    && String(ms.headSha).toLowerCase() !== String(order.headSha).toLowerCase());
+  if (headMismatch) return false;
+  return ms?.status === 'merged' || order.releaseStatus?.merged?.status === 'confirmed';
+}
+
 function resolveWorkOrderPrPhase(order) {
   if (!order || typeof order !== 'object') return null;
+  if (isMergedPrClosure(order)) return 'settled';
   const prMeta = order.prDelivery || order.pr || order.pullRequest || null;
   const ciFixState = order.ciFixState || prMeta?.ciFixState || null;
   const settledCommits = order.settledCommits === true;
   if (prMeta && typeof prMeta === 'object') {
     return derivePrPhase(prMeta, { settledCommits, ciFixState });
   }
-  if (typeof order.prPhase === 'string' && PR_PHASES.includes(order.prPhase)) {
-    return order.prPhase;
-  }
   if (settledCommits) {
     return derivePrPhase(null, { settledCommits: true, ciFixState });
   }
-  const ds = order.deliverySummary;
+  const ds = order.deliverySummary || order.ledgerEvidence?.deliverySummary || ledgerEvidenceFor(order).deliverySummary;
   const ms = order.mergeState;
   const hasPr = Boolean(
     (ds && Number.isSafeInteger(ds.prNumber) && ds.prNumber > 0)
     || (ms && Number.isSafeInteger(ms.prNumber) && ms.prNumber > 0),
   );
-  if (!hasPr) return null;
-  if (ms?.status === 'merged' || order.releaseStatus?.merged?.status === 'confirmed') return 'settled';
-  if (ms?.status === 'merging' || ms?.autoMergeEnabled === true) return 'merging';
-  if (ds?.checksFailed > 0 && (ciFixState?.exhausted === true || ciFixState?.haltedNoNewRun === true)) return 'ci_failed';
-  if (ds && Number.isSafeInteger(ds.prNumber) && ds.prNumber > 0) return 'review';
+  if (hasPr) {
+    if (ds?.checksFailed > 0 && (ciFixState?.exhausted === true || ciFixState?.haltedNoNewRun === true)) return 'ci_failed';
+    if (ms?.status === 'merging' || ms?.autoMergeEnabled === true) return 'merging';
+    return 'review';
+  }
+  if (typeof order.prPhase === 'string' && PR_PHASES.includes(order.prPhase)) {
+    return order.prPhase;
+  }
   return null;
 }
 
@@ -352,7 +364,7 @@ function createWorkOrderInboxProjector(orders, { includeBrief = true } = {}) {
     const order = entry.order;
     // Projection hints from an older broadcast must never outlive a new execution.
     const { bucket, autoArchivedReason, supersededByWorkOrderId, staleEligible, decisionAbandonEligible,
-      decisionBrief, inboxLabel, ...raw } = order;
+      decisionBrief, inboxLabel, prPhase: _stalePrPhase, ...raw } = order;
     const result = { ...raw, ...(!bucket && !autoArchivedReason && supersededByWorkOrderId ? { supersededByWorkOrderId } : {}) };
     const stopped = raw.triageState !== LEAD_TRIAGE && !hasLiveWork(raw)
       && (isStopped(raw) || TERMINAL_STATUSES.has(raw.status));

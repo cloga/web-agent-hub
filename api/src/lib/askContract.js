@@ -15,6 +15,8 @@ const ASK_OPTION_KINDS = Object.freeze(['allow_once', 'allow_always', 'deny', 't
 const DEFAULT_ASK_TTL_MS = 5 * 60 * 1000;
 const MAX_ASK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_STORED_PENDING_ASKS = 20;
+const MAX_SINGLE_ASK_JSON_CHARS = 24000;
+const MAX_PENDING_ASKS_JSON_CHARS = 48000;
 const MAX_ASK_QUESTIONS = 20;
 const MAX_ASK_OPTIONS = 32;
 const MAX_CODE_CHARS = 16000;
@@ -150,10 +152,12 @@ function normalizeApprovalAsk(input = {}, { nowMs = Date.now() } = {}) {
     ];
   }
 
+  const hostId = sanitizeId(raw.hostId);
   return {
     id,
     source: 'approval',
     sessionId,
+    ...(hostId ? { hostId } : {}),
     turnId,
     title,
     detail,
@@ -184,10 +188,12 @@ function normalizeQuestionAsk(input = {}, { nowMs = Date.now() } = {}) {
   const danger = Boolean(raw.danger);
   const { createdAt, expiresAt } = resolveTimestamps(raw, nowMs, DEFAULT_ASK_TTL_MS);
 
+  const hostId = sanitizeId(raw.hostId);
   return {
     id,
     source: 'question',
     sessionId,
+    ...(hostId ? { hostId } : {}),
     turnId,
     title,
     detail,
@@ -247,10 +253,12 @@ function normalizeDecisionAsk(input = {}, { nowMs = Date.now() } = {}) {
     ];
   }
 
+  const hostId = sanitizeId(raw.hostId);
   return {
     id,
     source: 'decision',
     sessionId,
+    ...(hostId ? { hostId } : {}),
     turnId,
     title,
     detail,
@@ -526,14 +534,50 @@ async function getActiveSessionAsk(store, sessionId, { nowMs = Date.now() } = {}
   return findActivePendingAsk(session, nowMs);
 }
 
-async function registerSessionAsk(store, sessionId, rawAsk, { nowMs = Date.now(), supersedeExisting = true } = {}) {
+function compactClosedAsk(entry) {
+  return {
+    id: entry.id,
+    source: entry.source,
+    status: entry.status,
+    ...(entry.hostId ? { hostId: entry.hostId } : {}),
+    ...(entry.createdAt ? { createdAt: entry.createdAt } : {}),
+    ...(entry.answeredAt ? { answeredAt: entry.answeredAt } : {}),
+    ...(entry.answeredBy ? { answeredBy: entry.answeredBy } : {}),
+    ...(entry.supersededAt ? { supersededAt: entry.supersededAt } : {}),
+    ...(entry.supersededBy ? { supersededBy: entry.supersededBy } : {}),
+  };
+}
+
+function fitPendingAsksToBudget(entries, { maxEntries = MAX_STORED_PENDING_ASKS, maxChars = MAX_PENDING_ASKS_JSON_CHARS } = {}) {
+  let list = entries
+    .filter((entry) => entry && entry.status !== 'expired')
+    .map((entry) => (entry.status === 'pending' ? entry : compactClosedAsk(entry)));
+  if (list.length > maxEntries) list = list.slice(-maxEntries);
+  while (list.length > 1 && JSON.stringify(list).length > maxChars) {
+    const closedIdx = list.findIndex((entry) => entry.status !== 'pending');
+    if (closedIdx >= 0) list.splice(closedIdx, 1);
+    else list.shift();
+  }
+  return list;
+}
+
+async function registerSessionAsk(store, sessionId, rawAsk, { nowMs = Date.now(), supersedeExisting = true, hostId = '' } = {}) {
   const cleanSessionId = sanitizeId(sessionId);
   if (!cleanSessionId) {
     return { ok: false, status: 400, code: 'INVALID_SESSION_ID', error: 'Missing or invalid sessionId.' };
   }
-  const normalized = normalizeAsk({ ...(isPlainObject(rawAsk) ? rawAsk : {}), sessionId: cleanSessionId }, { nowMs });
+  const forcedHostId = sanitizeId(hostId);
+  const input = {
+    ...(isPlainObject(rawAsk) ? rawAsk : {}),
+    sessionId: cleanSessionId,
+    ...(forcedHostId ? { hostId: forcedHostId } : {}),
+  };
+  const normalized = normalizeAsk(input, { nowMs });
   if (!normalized || !ASK_SOURCES.includes(normalized.source) || !normalized.questions.length) {
     return { ok: false, status: 400, code: 'INVALID_ASK', error: 'Invalid ask payload; source and at least one question are required.' };
+  }
+  if (JSON.stringify({ ...normalized, status: 'pending' }).length > MAX_SINGLE_ASK_JSON_CHARS) {
+    return { ok: false, status: 400, code: 'INVALID_ASK', error: 'Ask payload exceeds maximum allowed size.' };
   }
 
   const nowIso = new Date(nowMs).toISOString();
@@ -556,16 +600,19 @@ async function registerSessionAsk(store, sessionId, rawAsk, { nowMs = Date.now()
       };
     }
 
+    const effectiveHostId = normalized.hostId || sanitizeId(latest.hostId);
     const updated = existingList.map((entry) => (
       supersedeExisting && entry.status === 'pending'
-        ? { ...entry, status: 'superseded', supersededAt: nowIso, supersededBy: normalized.id }
+        ? compactClosedAsk({ ...entry, status: 'superseded', supersededAt: nowIso, supersededBy: normalized.id })
         : entry
     ));
-    const storedAsk = { ...normalized, status: 'pending' };
+    const storedAsk = { ...normalized, ...(effectiveHostId ? { hostId: effectiveHostId } : {}), status: 'pending' };
+    if (JSON.stringify(storedAsk).length > MAX_SINGLE_ASK_JSON_CHARS) {
+      return { abort: true, result: { ok: false, status: 400, code: 'INVALID_ASK', error: 'Ask payload exceeds maximum allowed size.' } };
+    }
     updated.push(storedAsk);
-    const bounded = updated.slice(-MAX_STORED_PENDING_ASKS);
     return {
-      patch: { pendingAsks: bounded },
+      patch: { pendingAsks: fitPendingAsksToBudget(updated) },
       result: { ok: true, status: 201, ask: storedAsk },
     };
   });
@@ -622,23 +669,13 @@ async function respondToSessionAsk(
       };
     }
 
-    const consumed = {
-      ...target,
-      status: 'answered',
-      answeredAt: nowIso,
-      answeredBy: String(actorMemberId || '').slice(0, 64),
-      answer: validation.storedAnswer,
-    };
+    const answeredBy = String(actorMemberId || '').slice(0, 64);
+    const consumed = { ...target, status: 'answered', answeredAt: nowIso, answeredBy, answer: validation.storedAnswer };
     const nextAsks = projected.slice();
-    nextAsks[targetIdx] = consumed;
+    nextAsks[targetIdx] = compactClosedAsk(consumed);
     return {
-      patch: { pendingAsks: nextAsks.slice(-MAX_STORED_PENDING_ASKS) },
-      result: {
-        ok: true,
-        status: 200,
-        ask: consumed,
-        validation,
-      },
+      patch: { pendingAsks: fitPendingAsksToBudget(nextAsks) },
+      result: { ok: true, status: 200, ask: consumed, validation },
     };
   });
 
@@ -650,43 +687,50 @@ async function respondToSessionAsk(
   }
 
   const { ask, validation } = result;
+  const targetHostId = sanitizeId(ask.hostId || session.hostId);
   const isApprovalEnvelope = ask.source === 'approval'
     || (ask.source === 'decision' && Boolean(validation.bridgeDecision));
   const envelopeType = isApprovalEnvelope
     ? EVENT_TYPES.TURN_APPROVAL_DECISION
     : EVENT_TYPES.TURN_QUESTION_ANSWER;
-  const envelopePayload = isApprovalEnvelope
-    ? {
-      approvalId: ask.id,
-      askId: ask.id,
-      decision: validation.bridgeDecision || 'rejected',
-      ...(validation.allowAlways ? { scope: 'always' } : {}),
-      answeredBy: ask.answeredBy,
-      answeredAt: ask.answeredAt,
-    }
-    : {
-      questionId: ask.id,
-      askId: ask.id,
-      cancelled: Boolean(validation.cancelled),
-      answers: validation.bridgeAnswers,
-      answeredBy: ask.answeredBy,
-      answeredAt: ask.answeredAt,
-    };
   const envelopeMeta = {
     sessionId: cleanSessionId,
-    ...(session.hostId ? { hostId: session.hostId } : {}),
+    ...(targetHostId ? { hostId: targetHostId } : {}),
     ...(ask.turnId ? { turnId: ask.turnId } : {}),
   };
-  const envelope = buildEnvelope(envelopeType, envelopePayload, envelopeMeta);
+  const approvalPayload = {
+    approvalId: ask.id,
+    askId: ask.id,
+    decision: validation.bridgeDecision || 'rejected',
+    ...(validation.allowAlways ? { scope: 'always' } : {}),
+    answeredBy: ask.answeredBy,
+    answeredAt: ask.answeredAt,
+  };
+  const hostEnvelope = buildEnvelope(envelopeType, isApprovalEnvelope ? approvalPayload : {
+    questionId: ask.id,
+    askId: ask.id,
+    cancelled: Boolean(validation.cancelled),
+    answers: validation.bridgeAnswers,
+    answeredBy: ask.answeredBy,
+    answeredAt: ask.answeredAt,
+  }, envelopeMeta);
+  const sessionEnvelope = buildEnvelope(envelopeType, isApprovalEnvelope ? approvalPayload : {
+    questionId: ask.id,
+    askId: ask.id,
+    cancelled: Boolean(validation.cancelled),
+    answers: validation.storedAnswer.answers,
+    answeredBy: ask.answeredBy,
+    answeredAt: ask.answeredAt,
+  }, envelopeMeta);
 
   let hostDispatched = false;
   let sessionDispatched = false;
   if (typeof sendToGroup === 'function') {
-    if (session.hostId) {
-      const hostRes = await sendToGroup({ group: hostGroup(session.hostId), message: envelope }).catch(() => null);
+    if (targetHostId) {
+      const hostRes = await sendToGroup({ group: hostGroup(targetHostId), message: hostEnvelope }).catch(() => null);
       hostDispatched = Boolean(hostRes && hostRes.sent);
     }
-    const sessRes = await sendToGroup({ group: sessionGroup(cleanSessionId), message: envelope }).catch(() => null);
+    const sessRes = await sendToGroup({ group: sessionGroup(cleanSessionId), message: sessionEnvelope }).catch(() => null);
     sessionDispatched = Boolean(sessRes && sessRes.sent);
   }
 
@@ -708,6 +752,8 @@ module.exports = {
   DEFAULT_ASK_TTL_MS,
   MAX_ASK_TTL_MS,
   MAX_STORED_PENDING_ASKS,
+  MAX_SINGLE_ASK_JSON_CHARS,
+  MAX_PENDING_ASKS_JSON_CHARS,
   ASK_SUPERSEDED_ERROR,
   normalizeAskOption,
   normalizeAskQuestion,
@@ -716,6 +762,8 @@ module.exports = {
   normalizeDecisionAsk,
   normalizeAsk,
   validateAskAnswer,
+  compactClosedAsk,
+  fitPendingAsksToBudget,
   projectPendingAsks,
   findActivePendingAsk,
   registerSessionAsk,

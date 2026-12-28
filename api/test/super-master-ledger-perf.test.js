@@ -505,7 +505,8 @@ test('Azure rebuilds the v3 ledger and hydrates older Blob summaries for deliver
     assert.equal(exhausted.triageReason, gates[2].triageReason);
     assert.equal(exhausted.decisionBrief.whyNeedYou, gates[2].triageReason);
   }
-  assert.ok(blobs.has(`ledger-checkpoints/v4/legacy/${generation}.json.gz`));
+  const { WORK_ORDER_INBOX_PR_IDENTITY_VERSION } = require('../src/lib/storeShared');
+  assert.ok(blobs.has(`ledger-checkpoints/v${WORK_ORDER_INBOX_PR_IDENTITY_VERSION}/legacy/${generation}.json.gz`));
 });
 
 test('10,000-order ledger reads bounded pages even across cold API instances', async (t) => {
