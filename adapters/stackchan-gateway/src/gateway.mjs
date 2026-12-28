@@ -21,6 +21,7 @@ import { createAudioFrontendFromOptions, createHighpassState } from './audioFron
 import { createLanPresenceProbe } from './lanPresence.mjs';
 import { createAutoListenVad } from './vad.mjs';
 import { createAudioFocusManager, AUDIO_CHANNELS } from './audioFocus.mjs';
+import { createThinkingCueController } from './thinkingCue.mjs';
 import { getVoiceCommandCatalog } from './voiceCommands.mjs';
 import { createGatewayAsrTurnHandler } from './gatewayAsrTurn.mjs';
 import { parseAllowedMacSet, checkStageRequestAuth, checkDeviceWsAuth, checkControlRequestAuth, createGatewayHttpHandler, createRelayHandoffController } from './httpHelpers.mjs';
@@ -165,6 +166,22 @@ export function createStackChanGateway(options = {}) {
   const getTtsProvider = () => (typeof speechProvider?.getTtsProvider === 'function' ? speechProvider.getTtsProvider() : getSpeechProvider());
   const getSpeechVoice = () => (typeof speechProvider?.getVoice === 'function' ? speechProvider.getVoice() : '');
   const setSpeechProvider = (provider, opts = {}) => (typeof speechProvider?.setProvider === 'function' ? speechProvider.setProvider(provider, opts) : { ok: false, error: 'Current speech provider does not support runtime switching.' });
+  const getSpeedPreset = () => (typeof sessionRouter.getComputeBinding === 'function' ? (sessionRouter.getComputeBinding()?.speedPreset || '') : '');
+  const setSpeedPreset = (preset) => (typeof sessionRouter.setSpeedPreset === 'function'
+    ? sessionRouter.setSpeedPreset(preset)
+    : { ok: false, error: 'setSpeedPreset unsupported.' });
+  const thinkingCueEnabled = options.thinkingCue !== undefined
+    ? Boolean(options.thinkingCue)
+    : !['0', 'false', 'off', 'no'].includes(String(process.env.STACKCHAN_THINKING_CUE ?? 'true').trim().toLowerCase());
+  const thinkingCue = options.thinkingCueController || createThinkingCueController({
+    speechProvider,
+    audioCodec,
+    downlinkPacing,
+    downlinkPrebufferFrames,
+    delayMs: options.thinkingCueDelayMs ?? process.env.STACKCHAN_THINKING_CUE_DELAY_MS,
+    enabled: thinkingCueEnabled,
+    logger,
+  });
 
   function getStatus() {
     return {
@@ -180,6 +197,7 @@ export function createStackChanGateway(options = {}) {
       ...lanPresence.getState(),
       activeSession: sessionRouter.getActiveSession(),
       computeBinding: typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null,
+      speedPreset: getSpeedPreset(),
       visionStats: visionBuffer.stats(),
       speechConfigured: Boolean(speechProvider?.configured), speechProvider: getSpeechProvider(), asrProvider: getAsrProvider(), ttsProvider: getTtsProvider(), speechVoice: getSpeechVoice(), volume: getVolume(),
       audioFrontend: audioFrontend.getStatus(),
@@ -228,6 +246,10 @@ export function createStackChanGateway(options = {}) {
   });
   hardwareCtrl.setGazeController(speakerGaze);
   const { getVolume, setVolume, moveHead, setLed } = hardwareCtrl;
+  const warmThinkingCues = (opts = {}) => {
+    const firstDev = Array.from(devices.values()).find((d) => d?.conn?.readyState === 'open') || null;
+    return thinkingCue.warmUp({ device: opts.device ?? firstDev, volume: opts.volume ?? getVolume() });
+  };
 
   function speakToDevice(device, text, opts = {}) {
     if (device._speakingNow) telemetry.overlaps += 1;
@@ -437,8 +459,8 @@ export function createStackChanGateway(options = {}) {
     captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, downlinkPacing, downlinkPrebufferFrames,
     supportsStackChanFrames, stopDeviceVad, abortDeviceAsr, releaseDialogFocus, resumeAutoListening,
     schedulePostTurn: (reason) => relayHandoff.schedulePostTurn(reason),
-    getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider, getVolume, setVolume,
-    speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry, recordGatewayE2eTurn, speakerProfiles, speakerGaze, hardwareCtrl,
+    getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume,
+    speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry, recordGatewayE2eTurn, thinkingCue, speakerProfiles, speakerGaze, hardwareCtrl,
     stage: stageFacade, sessionRouter, hubClient, werewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi, audioFocus, visionBuffer,
     resolveTargetSession, speakToDevice, lastDiagnostics, telemetry, logger,
   });
@@ -637,7 +659,7 @@ export function createStackChanGateway(options = {}) {
   });
 
   return {
-    start, stop, getStatus, getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({ ok: true, audioFrontend: audioFrontend.getStatus(), lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(asrLimit) }, e2eTelemetry: { summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(asrLimit) }, recentLogs: logRing.getRecent(logLimit) }), getSpeechProvider, setSpeechProvider, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
+    start, stop, getStatus, getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({ ok: true, audioFrontend: audioFrontend.getStatus(), lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(asrLimit) }, e2eTelemetry: { summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(asrLimit) }, recentLogs: logRing.getRecent(logLimit) }), getSpeechProvider, setSpeechProvider, getSpeedPreset, setSpeedPreset, warmThinkingCues, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
     speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf, stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
     stageShow, stageControl, getStageState: stage.getState, address: () => httpServer.address(), handleHttpRequest, httpServer,
   };

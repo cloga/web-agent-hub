@@ -363,7 +363,7 @@ test('StackChan gateway + MCP end-to-end: WS auth, dynamic session switching, vo
   dev.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OPUS, Buffer.from('long-task-audio')));
   dev.sendJson({ type: 'listen', state: 'stop' });
 
-  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'thinking');
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'doubtful');
   // Switch active session while turn on s_new_99 is still in flight
   gateway.bindSession('s_other_88', { reason: 'test_mid_turn_switch' });
   dev.sendJson({ type: 'abort', reason: 'wake_word_detected' });

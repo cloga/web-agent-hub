@@ -13,6 +13,7 @@ function createCommandPayloadSanitizer({
   ALLOWED_REASONING_EFFORTS,
   ALLOWED_CONTEXT_TIERS,
   ALLOWED_TOOL_POLICIES,
+  ALLOWED_SPEED_PRESETS,
 }) {
   return function sanitizeCommandPayload(action, rawPayload) {
     if (rawPayload === undefined || rawPayload === null) rawPayload = {};
@@ -63,6 +64,13 @@ function createCommandPayloadSanitizer({
           return { ok: false, error: 'toolPolicy must be one of: safe_readonly, full_with_approval.' };
         }
         out.toolPolicy = policy;
+      }
+      if (out.speedPreset !== undefined) {
+        const preset = String(out.speedPreset).trim().toLowerCase();
+        if (!ALLOWED_SPEED_PRESETS.includes(preset)) {
+          return { ok: false, error: 'speedPreset must be one of: fast, balanced, deep.' };
+        }
+        out.speedPreset = preset;
       }
     }
     if (action === 'bind_werewolf' && !out.gameId) return { ok: false, error: 'bind_werewolf requires gameId.' };

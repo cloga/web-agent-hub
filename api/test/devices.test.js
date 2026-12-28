@@ -1295,5 +1295,163 @@ test('sanitizeDeviceDiagnostics preserves structured non-clobbering lastSttError
   assert.equal(projected.devices[0].diagnostics.lastDiagnostics.lastTurnError, 'turn timed out after 30s');
 });
 
+test('bind_compute speedPreset validates, round-trips through desiredConfig/heartbeat/GET /api/devices, and preserves authorizedGrant.toolPolicy', async (t) => {
+  const { getDeviceAuthorizedGrant, ALLOWED_SPEED_PRESETS } = require('../src/lib/deviceRegistry');
+  const { clampDeviceGatewayExecutionMode } = require('../src/lib/deviceGatewayAuth');
+  const env = {
+    HUB_SESSION_SECRET: 'test-only-speed-preset-secret',
+    HUB_MEMBERS_JSON: JSON.stringify([{ role: 'owner', memberId: 'owner' }]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({ 'sc-host': 'sc-host-token' }),
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const prev = process.env[key];
+    process.env[key] = value;
+    t.after(() => (prev === undefined ? delete process.env[key] : (process.env[key] = prev)));
+  }
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+
+  assert.deepEqual(ALLOWED_SPEED_PRESETS, ['', 'fast', 'balanced', 'deep']);
+
+  const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const hostHeaders = { 'x-hub-host-id': 'sc-host', 'x-hub-host-token': 'sc-host-token' };
+
+  // Register device
+  assert.equal((await handlePostDeviceHeartbeat({
+    headers: hostHeaders,
+    json: async () => ({ displayName: 'Speed Bot' }),
+  })).status, 200);
+
+  // Reject invalid speedPreset values with HTTP 400
+  for (const badPreset of ['turbo', 'ultra', 123, true]) {
+    const badRes = await handlePostDeviceCommand({
+      headers: ownerHeaders,
+      params: { deviceId: 'sc-host' },
+      json: async () => ({ action: 'bind_compute', payload: { hostId: 'home-dsh', speedPreset: badPreset } }),
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal(badRes.jsonBody.error, 'speedPreset must be one of: fast, balanced, deep.');
+  }
+
+  // Accept all valid speedPreset values ('fast', 'balanced', 'deep', '') with case/whitespace normalization
+  for (const [input, expected] of [['fast', 'fast'], ['  BALANCED ', 'balanced'], ['deep', 'deep'], ['', '']]) {
+    const res = await handlePostDeviceCommand({
+      headers: ownerHeaders,
+      params: { deviceId: 'sc-host' },
+      json: async () => ({ action: 'bind_compute', payload: { hostId: 'home-dsh', sessionId: '', speedPreset: input } }),
+    });
+    assert.equal(res.status, 202);
+    assert.equal(res.jsonBody.command.payload.speedPreset, expected);
+  }
+
+  // Clearing speedPreset via '' omits speedPreset from desiredConfig.computeBinding
+  const hbCleared = await handlePostDeviceHeartbeat({
+    headers: hostHeaders,
+    json: async () => ({ needsConfigRestore: true, computeBinding: null }),
+  });
+  assert.equal(hbCleared.status, 200);
+  assert.equal('speedPreset' in hbCleared.jsonBody.restoreConfig.computeBinding, false);
+  assert.equal('speedPreset' in hbCleared.jsonBody.device.computeBinding, false);
+
+  // Security boundary: bind_compute with speedPreset='fast' and default (omitted) toolPolicy keeps authorizedGrant.toolPolicy='safe_readonly'
+  const fastSafeRes = await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'sc-host' },
+    json: async () => ({
+      action: 'bind_compute',
+      payload: { hostId: 'home-dsh', sessionId: '', model: 'gpt-5.4-mini', reasoningEffort: 'low', speedPreset: 'fast' },
+    }),
+  });
+  assert.equal(fastSafeRes.status, 202);
+  const safeGrant = await getDeviceAuthorizedGrant(store, 'sc-host');
+  assert.equal(safeGrant.toolPolicy, 'safe_readonly');
+  assert.equal(clampDeviceGatewayExecutionMode('hitl', safeGrant), 'readonly');
+
+  // Heartbeat attempting to self-elevate toolPolicy alongside speedPreset still projects authorizedGrant.toolPolicy='safe_readonly'
+  const hbSpoof = await handlePostDeviceHeartbeat({
+    headers: hostHeaders,
+    json: async () => ({
+      computeBinding: {
+        hostId: 'home-dsh', sessionId: '', model: 'gpt-5.4-mini', reasoningEffort: 'low',
+        toolPolicy: 'full_with_approval', speedPreset: 'fast',
+      },
+    }),
+  });
+  assert.equal(hbSpoof.status, 200);
+  assert.equal(hbSpoof.jsonBody.device.toolPolicy, 'safe_readonly');
+  assert.deepEqual(hbSpoof.jsonBody.device.computeBinding, {
+    hostId: 'home-dsh', sessionId: '', model: 'gpt-5.4-mini', reasoningEffort: 'low', contextTier: '',
+    toolPolicy: 'safe_readonly', speedPreset: 'fast',
+  });
+
+  // Invalid speedPreset reported via heartbeat is sanitized out while authorizedGrant.toolPolicy remains enforced
+  const hbInvalidPreset = await handlePostDeviceHeartbeat({
+    headers: hostHeaders,
+    json: async () => ({
+      computeBinding: { hostId: 'home-dsh', sessionId: '', model: 'gpt-5.4-mini', reasoningEffort: 'low', speedPreset: 'turbo' },
+    }),
+  });
+  assert.equal(hbInvalidPreset.status, 200);
+  assert.equal('speedPreset' in hbInvalidPreset.jsonBody.device.computeBinding, false);
+  assert.equal(hbInvalidPreset.jsonBody.device.computeBinding.toolPolicy, 'safe_readonly');
+
+  // Full round-trip: bind_compute with speedPreset='deep' + reasoningEffort='high' + toolPolicy='full_with_approval'
+  const deepRes = await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'sc-host' },
+    json: async () => ({
+      action: 'bind_compute',
+      payload: {
+        hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon',
+        reasoningEffort: 'high', contextTier: 'default', toolPolicy: 'full_with_approval', speedPreset: 'deep',
+      },
+    }),
+  });
+  assert.equal(deepRes.status, 202);
+  const fullGrant = await getDeviceAuthorizedGrant(store, 'sc-host');
+  assert.equal(fullGrant.toolPolicy, 'full_with_approval');
+  assert.equal(clampDeviceGatewayExecutionMode('hitl', fullGrant), 'hitl');
+
+  // Cold-start restore via desiredConfig + heartbeat + GET /api/devices
+  const hbRestore = await handlePostDeviceHeartbeat({
+    headers: hostHeaders,
+    json: async () => ({ needsConfigRestore: true, computeBinding: null }),
+  });
+  assert.equal(hbRestore.status, 200);
+  assert.equal(hbRestore.jsonBody.commands.length, 1);
+  assert.equal(hbRestore.jsonBody.commands[0].payload.speedPreset, 'deep');
+  assert.deepEqual(hbRestore.jsonBody.restoreConfig.computeBinding, {
+    hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon',
+    reasoningEffort: 'high', contextTier: 'default', toolPolicy: 'full_with_approval', speedPreset: 'deep',
+  });
+  assert.deepEqual(hbRestore.jsonBody.device.computeBinding, {
+    hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon',
+    reasoningEffort: 'high', contextTier: 'default', toolPolicy: 'full_with_approval', speedPreset: 'deep',
+  });
+
+  const listRes = await handleGetDevices({ headers: ownerHeaders });
+  assert.equal(listRes.status, 200);
+  assert.equal(listRes.jsonBody.devices.length, 1);
+  assert.deepEqual(listRes.jsonBody.devices[0].computeBinding, {
+    hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon',
+    reasoningEffort: 'high', contextTier: 'default', toolPolicy: 'full_with_approval', speedPreset: 'deep',
+  });
+  assert.equal(listRes.jsonBody.devices[0].toolPolicy, 'full_with_approval');
+
+  // Legacy fallback restore (pre-existing record without desiredConfig) retains speedPreset alongside authorizedGrant.toolPolicy
+  const legacySnap = await store.getDeviceRegistry();
+  delete legacySnap.value.devices['sc-host'].desiredConfig;
+  await store.saveDeviceRegistry(legacySnap.etag, legacySnap.value);
+  const hbLegacy = await handlePostDeviceHeartbeat({
+    headers: hostHeaders,
+    json: async () => ({ needsConfigRestore: true, computeBinding: null }),
+  });
+  assert.equal(hbLegacy.status, 200);
+  assert.equal(hbLegacy.jsonBody.restoreConfig?.computeBinding?.speedPreset, 'deep');
+  assert.equal(hbLegacy.jsonBody.restoreConfig?.computeBinding?.reasoningEffort, 'high');
+  assert.equal(hbLegacy.jsonBody.restoreConfig?.computeBinding?.toolPolicy, 'full_with_approval');
+});
+
 
 

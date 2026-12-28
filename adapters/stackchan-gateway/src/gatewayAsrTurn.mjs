@@ -5,6 +5,7 @@ import { parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
 import { recordGatewayAsrTurn } from './asrTelemetry.mjs';
 import { buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
+import { resolveTurnExecutionOptions } from './speedPresets.mjs';
 import {
   parseLayer1VoiceCommand,
   executeLayer1VoiceCommand,
@@ -61,6 +62,8 @@ export function createGatewayAsrTurnHandler({
   getAsrProvider,
   getSpeechVoice,
   setSpeechProvider,
+  getSpeedPreset,
+  setSpeedPreset,
   getVolume,
   setVolume,
   speechProvider,
@@ -69,6 +72,7 @@ export function createGatewayAsrTurnHandler({
   asrTelemetry,
   e2eTelemetry = null,
   recordGatewayE2eTurn = null,
+  thinkingCue = null,
   speakerProfiles,
   speakerGaze,
   hardwareCtrl,
@@ -250,6 +254,14 @@ export function createGatewayAsrTurnHandler({
     const turnStartedAt = Date.now();
     let sttMs = 0, wavLen = 0, uplinkWav = null, speakerMatch = null, asrTurnSummary = null;
     let currentTurnSessionId = '', currentTurnHostId = '';
+    let cueHandle = null;
+    const stopActiveCue = async () => {
+      if (!cueHandle) return;
+      const h = cueHandle;
+      cueHandle = null;
+      h.cancel();
+      await h.waitForIdle();
+    };
     try {
       let transcript = inlineText;
       let sttResult = null;
@@ -303,7 +315,7 @@ export function createGatewayAsrTurnHandler({
       if (layer1Cmd.matched) {
         await executeLayer1VoiceCommand(layer1Cmd, {
           device, signal: abortController.signal, stage, werewolf, unbindWerewolf, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, lastUplinkWav: uplinkWav,
-          getSpeechProvider, getSpeechVoice, setSpeechProvider, getVolume, setVolume, speakToDevice, buildEmotionMessage,
+          getSpeechProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume, speakToDevice, buildEmotionMessage,
           setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'),
         });
         return;
@@ -320,17 +332,30 @@ export function createGatewayAsrTurnHandler({
       stage.updateSubtitle({ author: 'StackChan', text: '正在思考…', emotion: 'thinking', session: sessionRouter.getActiveSession() });
       const keyframes = visionBuffer.sampleFrames({ maxFrames: maxKeyframesPerTurn });
       const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
+      const turnExec = resolveTurnExecutionOptions({ computeBinding: cb, transcript });
       const agentDispatchAt = Date.now();
       currentTurnSessionId = resolved.sessionId || '';
       currentTurnHostId = cb?.hostId || '';
+      cueHandle = thinkingCue?.startTurnCue?.({
+        device,
+        signal: abortController.signal,
+        volume: hardwareCtrl.getVolume(),
+        isDeepOrTool: turnExec.effectivePreset === 'deep' || turnExec.toolEscaped,
+      }) || null;
       const dispatched = await dispatchTurnWithPhaseFollow({
         sessionId: resolved.sessionId,
         keyframes,
         turnOpts: {
-          prompt: buildVoiceTurnPrompt(transcript, { enabled: voicePromptHint, speakerCount: sttResult?.speakerCount || 0, formattedText: sttResult?.formattedText || '', speakerName: speakerMatch?.speakerName || '' }),
-          executionMode: cb?.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly',
+          prompt: buildVoiceTurnPrompt(transcript, {
+            enabled: voicePromptHint,
+            speakerCount: sttResult?.speakerCount || 0,
+            formattedText: sttResult?.formattedText || '',
+            speakerName: speakerMatch?.speakerName || '',
+            presetHint: turnExec.promptHint,
+          }),
+          executionMode: turnExec.executionMode,
           ...(cb?.model ? { model: cb.model } : {}),
-          ...(cb?.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}),
+          ...(turnExec.reasoningEffort ? { reasoningEffort: turnExec.reasoningEffort } : {}),
           ...(cb?.contextTier ? { contextTier: cb.contextTier } : {}),
         },
         hubClient,
@@ -343,13 +368,16 @@ export function createGatewayAsrTurnHandler({
       const { reply, completed, metrics: turnMetrics } = await runStreamingTurnReply({
         hubClient, sessionId: dispatched.sessionId, turnId: dispatched.turnId, device, signal: abortController.signal,
         stage, sessionRouter, speakToDevice, speechProvider, audioCodec, volume: hardwareCtrl.getVolume(),
-        downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, telemetry, logger, agentDispatchAt,
+        downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, telemetry,
+        onBeforeFirstSpeech: cueHandle ? stopActiveCue : null,
+        logger, agentDispatchAt,
       });
       telemetry.turns += 1;
       if (typeof recordGatewayE2eTurn === 'function') {
         telemetry.lastTurn = recordGatewayE2eTurn(e2eTelemetry, {
           turnStartedAt, sttMs, wavLen, transcript, sttResult, asrTurnSummary, lastDiagnostics,
-          computeBinding: cb, speechProvider, reply, completed, turnMetrics,
+          computeBinding: cb, executionMode: turnExec.executionMode, reasoningEffort: turnExec.reasoningEffort,
+          speechProvider, reply, completed, turnMetrics,
         }).lastTurn;
       } else {
         const usedAsr = String(sttResult?.provider || speechProvider?.getLastAsrProvider?.() || '').trim();
@@ -369,10 +397,12 @@ export function createGatewayAsrTurnHandler({
         await maybeAutoRolloverAfterTurn({ sessionId: dispatched.sessionId, rolloverRecommendation: reply.rolloverRecommendation, sessionRouter, hubClient, logger });
       }
     } catch (err) {
+      await stopActiveCue();
       if (!abortController.signal.aborted) {
         await reportTurnError({ err, device, sessionId: currentTurnSessionId, hostId: currentTurnHostId });
       }
     } finally {
+      await stopActiveCue();
       if (device.activeTurnAbort === abortController) {
         hardwareCtrl.stopPulse(device);
         device.activeTurnAbort = null;

@@ -571,6 +571,52 @@
     return box;
   }
 
+  const SPEED_PRESET_SPECS = [
+    { id: 'fast', label: '⚡ 快速', title: '闲聊极速秒回（关闭思考 + 默认免工具，拍照/查资料自动放行）', reasoningEffort: 'none' },
+    { id: 'balanced', label: '⚖️ 均衡', title: '日常问答兼顾速度与工具能力（关闭思考 + 安全只读工具）', reasoningEffort: 'none' },
+    { id: 'deep', label: '🧠 深入思考', title: '复杂问题深度推理（高推理深度 + 完整工具能力）', reasoningEffort: 'high' },
+  ];
+
+  function normalizeSpeedPreset(raw) {
+    const key = String(raw || '').trim().toLowerCase();
+    return SPEED_PRESET_SPECS.some((item) => item.id === key) ? key : '';
+  }
+
+  function formatSpeedPresetLabel(preset) {
+    const key = normalizeSpeedPreset(preset);
+    const spec = SPEED_PRESET_SPECS.find((item) => item.id === key);
+    return spec ? spec.label : '';
+  }
+
+  function syncSpeedPresetWithReasoning(preset, reasoningEffort) {
+    const key = normalizeSpeedPreset(preset);
+    if (!key) return '';
+    const spec = SPEED_PRESET_SPECS.find((item) => item.id === key);
+    const effort = String(reasoningEffort || '').trim().toLowerCase();
+    return spec && effort === spec.reasoningEffort ? key : '';
+  }
+
+  function buildSpeedPresetRow(device, { activePreset = '', isBusy = false, onSelect } = {}) {
+    const current = normalizeSpeedPreset(activePreset);
+    const row = el('div', 'device-config-row');
+    const group = el('div', 'dc-preset-group');
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', '响应速度预置模式');
+    for (const spec of SPEED_PRESET_SPECS) {
+      const active = current === spec.id;
+      const btn = el('button', `dc-preset-btn${active ? ' is-active' : ''}`, spec.label);
+      btn.type = 'button';
+      btn.setAttribute('data-device-speed-preset-btn', spec.id);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      btn.title = spec.title;
+      btn.disabled = Boolean(isBusy);
+      btn.addEventListener('click', () => onSelect?.(spec.id, spec));
+      group.appendChild(btn);
+    }
+    row.append(el('span', 'device-config-label', '模式'), group);
+    return row;
+  }
+
   window.DeviceWorkspaceUi = {
     createDeviceIcon,
     createCameraIcon,
@@ -583,6 +629,10 @@
     normalizeSpeechCapabilities,
     buildSpeechConfigRows,
     buildDiagnosticsBanner,
+    normalizeSpeedPreset,
+    formatSpeedPresetLabel,
+    syncSpeedPresetWithReasoning,
+    buildSpeedPresetRow,
     getHardwareCount,
     getDevicePresence,
     getPresenceLabels,

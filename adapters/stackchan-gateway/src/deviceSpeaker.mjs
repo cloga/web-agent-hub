@@ -15,6 +15,12 @@ const THINKING_PULSE_COLORS = Object.freeze([
   Object.freeze({ red: 90, green: 32, blue: 168 }),
 ]);
 
+export function resolveFirmwareEmotion(emotion) {
+  const clean = String(emotion || '').trim().toLowerCase();
+  if (clean === 'thinking') return 'doubtful';
+  return clean || 'neutral';
+}
+
 export function createHardwareController({ initialVolume = 70, devices, visionUrl = '', visionToken = '', thinkingPulseMs = 500, gazeCtrl: initialGazeCtrl = null } = {}) {
   const hasExplicit = initialVolume !== '' && initialVolume !== null && initialVolume !== undefined && typeof initialVolume !== 'boolean';
   const parsed = hasExplicit ? Number(initialVolume) : NaN;
@@ -51,7 +57,7 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
     }
     stopPulse(device);
     if (state === 'thinking') {
-      if (emitEmotion) device.conn.sendJson(buildEmotionMessage('thinking'));
+      if (emitEmotion) device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion('thinking')));
       let step = 0;
       sendMcpToolCall(device, 'self.robot.set_led_color', THINKING_PULSE_COLORS[0]);
       if (device.mcpSupported) {
@@ -261,7 +267,7 @@ export async function speakToDevice(
   }
   const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
   hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false, skipGaze: panApplied });
-  device.conn.sendJson(buildEmotionMessage(spokenEmotion));
+  device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(spokenEmotion)));
   device.conn.sendJson(buildTtsState('start'));
   const startDelayPromise = waitSubtitleDelay(ttsStartSubtitleDelayMs, signal);
 
@@ -427,7 +433,7 @@ export async function speakToDevice(
           device.conn.sendJson(buildTtsState('stop'));
           const nextState = postState || (device.listening ? 'listening' : 'idle');
           if (hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, nextState);
-          else device.conn.sendJson(buildEmotionMessage(nextState === 'listening' ? 'curious' : (nextState === 'thinking' ? 'thinking' : 'neutral')));
+          else device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(nextState === 'listening' ? 'curious' : (nextState === 'thinking' ? 'thinking' : 'neutral'))));
         }
       } else {
         clearSubtitleTimers();

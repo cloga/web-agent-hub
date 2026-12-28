@@ -283,6 +283,7 @@
 .device-pill.is-standby { color: var(--attention); border-color: var(--attention); }
 .device-pill.is-offline { color: var(--offline); }
 .device-pill.is-version { font-family: var(--font-mono); }
+.device-pill.is-preset { color: var(--accent); border-color: var(--accent); }
 
 .device-meta {
   margin-top: 6px; display: flex; flex-direction: column; gap: 3px;
@@ -394,6 +395,26 @@
   font-variant-numeric: tabular-nums; color: var(--text-muted);
 }
 .device-config-btn { flex-shrink: 0; }
+.dc-preset-group {
+  display: flex; flex: 1 1 180px; min-width: 0; max-width: 100%; gap: 6px; flex-wrap: wrap;
+}
+.dc-preset-btn {
+  flex: 1 1 auto; min-width: 0; max-width: 100%; min-height: 32px;
+  padding: 4px 8px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  font-family: var(--font-sans); font-size: 12px; font-weight: 500; line-height: 1.2;
+  cursor: pointer; box-sizing: border-box; white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.dc-preset-btn:hover:not(:disabled) { border-color: var(--accent); }
+.dc-preset-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.dc-preset-btn.is-active {
+  background: var(--accent); border-color: var(--accent); color: var(--surface);
+}
+.dc-preset-btn.is-active:hover:not(:disabled) {
+  background: var(--accent-hover); border-color: var(--accent-hover);
+}
+.dc-preset-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
 .device-actions { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
 .device-action-btn {

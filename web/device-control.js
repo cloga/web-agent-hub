@@ -227,11 +227,13 @@
   const ENGINE_LABELS = { 'azure-ws': 'Azure 流式 WS', 'azure-fast': 'Azure Fast', azure: 'Azure', volcengine: '火山豆包', auto: '未指定' };
   const formatEngineLabel = (raw) => ENGINE_LABELS[String(raw || '').trim().toLowerCase()] || String(raw || '').trim() || '未指定';
   const getBoundSessionId = (d) => { const id = d?.computeBinding?.sessionId || d?.activeSession?.sessionId || d?.boundSessionId || d?.sessionId; return typeof id === 'string' ? id.trim() : ''; };
+  const normSpeedPreset = (raw) => window.DeviceWorkspaceUi?.normalizeSpeedPreset?.(raw) ?? ((v) => (v === 'fast' || v === 'balanced' || v === 'deep') ? v : '')(String(raw || '').trim().toLowerCase());
   const getComputeBinding = (d) => {
     const dr = draftBindings.get(d?.deviceId), sv = d?.computeBinding || {};
     const rawPolicy = String(dr ? dr.toolPolicy : (d?.toolPolicy || sv.toolPolicy || '')).trim().toLowerCase();
     const toolPolicy = rawPolicy === 'full_with_approval' ? 'full_with_approval' : 'safe_readonly';
-    return { hostId: dr ? dr.hostId : String(sv.hostId || ''), sessionId: dr ? dr.sessionId : getBoundSessionId(d), model: dr ? dr.model : String(sv.model || ''), reasoningEffort: dr ? dr.reasoningEffort : String(sv.reasoningEffort || ''), contextTier: dr ? dr.contextTier : String(sv.contextTier || ''), toolPolicy };
+    const speedPreset = normSpeedPreset(dr ? dr.speedPreset : (sv.speedPreset ?? d?.speedPreset));
+    return { hostId: dr ? dr.hostId : String(sv.hostId || ''), sessionId: dr ? dr.sessionId : getBoundSessionId(d), model: dr ? dr.model : String(sv.model || ''), reasoningEffort: dr ? dr.reasoningEffort : String(sv.reasoningEffort || ''), contextTier: dr ? dr.contextTier : String(sv.contextTier || ''), toolPolicy, speedPreset };
   };
   function getActiveSessionId() {
     if (activeChatSessionId !== null) return activeChatSessionId;
@@ -324,12 +326,9 @@
       } else if (res.ok && action === 'bind_compute') {
         const appliedPolicy = payload?.toolPolicy === 'full_with_approval' ? 'full_with_approval' : 'safe_readonly';
         device.computeBinding = {
-          hostId: String(payload?.hostId || ''),
-          sessionId: String(payload?.sessionId || ''),
-          model: String(payload?.model || ''),
-          reasoningEffort: String(payload?.reasoningEffort || ''),
-          contextTier: String(payload?.contextTier || ''),
-          toolPolicy: appliedPolicy,
+          hostId: String(payload?.hostId || ''), sessionId: String(payload?.sessionId || ''), model: String(payload?.model || ''),
+          reasoningEffort: String(payload?.reasoningEffort || ''), contextTier: String(payload?.contextTier || ''),
+          toolPolicy: appliedPolicy, speedPreset: normSpeedPreset(payload?.speedPreset),
         };
         device.toolPolicy = appliedPolicy;
         if (payload?.sessionId) {
@@ -440,33 +439,35 @@
     );
     grid.appendChild(modelRow);
 
+    const sendCompute = (cur, msg) => sendCommand(device, 'bind_compute', { hostId: cur.hostId, sessionId: cur.sessionId, model: cur.model, reasoningEffort: cur.reasoningEffort, contextTier: cur.contextTier, toolPolicy: cur.toolPolicy, speedPreset: cur.speedPreset }, msg);
+    const presetRow = window.DeviceWorkspaceUi?.buildSpeedPresetRow?.(device, {
+      activePreset: binding.speedPreset, isBusy,
+      onSelect: (preset, spec) => {
+        const hadDraft = draftBindings.has(device.deviceId), nextEffort = preset === 'deep' ? 'high' : 'none';
+        const cur = { ...getComputeBinding(device), speedPreset: preset, reasoningEffort: nextEffort };
+        if (!hadDraft && (cur.hostId || cur.sessionId)) sendCompute(cur, `已切换为${spec.label}模式`);
+        else { updateDraft({ speedPreset: preset, reasoningEffort: nextEffort }); renderViews(); }
+      },
+    });
+    if (presetRow) grid.appendChild(presetRow);
+
     const reasonWrap = createEl('div', 'device-config-half');
-    reasonWrap.append(
-      createEl('span', 'device-config-label', '推理'),
-      makeSelect('data-device-reasoning-select', '推理深度', [['', '默认'], ['none', '关闭 (None)'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'XHigh'], ['max', 'Max']], binding.reasoningEffort, (val) => updateDraft({ reasoningEffort: val })),
-    );
+    reasonWrap.append(createEl('span', 'device-config-label', '推理'), makeSelect('data-device-reasoning-select', '推理深度', [['', '默认'], ['none', '关闭 (None)'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'XHigh'], ['max', 'Max']], binding.reasoningEffort, (val) => {
+      const cur = getComputeBinding(device), nextPreset = window.DeviceWorkspaceUi?.syncSpeedPresetWithReasoning?.(cur.speedPreset, val) ?? cur.speedPreset;
+      updateDraft({ reasoningEffort: val, speedPreset: nextPreset }); if (nextPreset !== cur.speedPreset) renderViews();
+    }));
     const ctxWrap = createEl('div', 'device-config-half');
-    ctxWrap.append(
-      createEl('span', 'device-config-label', '窗口'),
-      makeSelect('data-device-context-select', '上下文窗口', [['', '默认'], ['default', '标准'], ['long_context', '长上下文 (1M)']], binding.contextTier, (val) => updateDraft({ contextTier: val })),
-    );
+    ctxWrap.append(createEl('span', 'device-config-label', '窗口'), makeSelect('data-device-context-select', '上下文窗口', [['', '默认'], ['default', '标准'], ['long_context', '长上下文 (1M)']], binding.contextTier, (val) => updateDraft({ contextTier: val })));
     const tuningRow = createEl('div', 'device-config-row device-config-split');
     tuningRow.append(reasonWrap, ctxWrap);
     grid.appendChild(tuningRow);
 
     const policyRow = createEl('div', 'device-config-row');
-    policyRow.append(
-      createEl('span', 'device-config-label', '权限'),
-      makeSelect('data-device-tool-policy-select', '工具权限', [['safe_readonly', '安全只读（默认，防语音误触）'], ['full_with_approval', '完整能力（高风险需审批）']], binding.toolPolicy, (val) => {
-        const hadDraft = draftBindings.has(device.deviceId);
-        const cur = { ...getComputeBinding(device), toolPolicy: val };
-        if (!hadDraft && (cur.hostId || cur.sessionId)) {
-          sendCommand(device, 'bind_compute', { hostId: cur.hostId, sessionId: cur.sessionId, model: cur.model, reasoningEffort: cur.reasoningEffort, contextTier: cur.contextTier, toolPolicy: cur.toolPolicy }, '已切换工具权限');
-        } else {
-          updateDraft({ toolPolicy: val });
-        }
-      }),
-    );
+    policyRow.append(createEl('span', 'device-config-label', '权限'), makeSelect('data-device-tool-policy-select', '工具权限', [['safe_readonly', '安全只读（默认，防语音误触）'], ['full_with_approval', '完整能力（高风险需审批）']], binding.toolPolicy, (val) => {
+      const hadDraft = draftBindings.has(device.deviceId), cur = { ...getComputeBinding(device), toolPolicy: val };
+      if (!hadDraft && (cur.hostId || cur.sessionId)) sendCompute(cur, '已切换工具权限');
+      else updateDraft({ toolPolicy: val });
+    }));
     grid.appendChild(policyRow);
 
     const filteredSessions = binding.hostId ? allSessions.filter((s) => !s.hostId || s.hostId === binding.hostId) : allSessions.slice();
@@ -477,7 +478,7 @@
     const applyBtn = makeActionBtn('应用配置', true, () => {
       const cur = getComputeBinding(device);
       if (!cur.hostId && !cur.sessionId) { setFeedback('请先选择算力节点或会话', 'error'); return; }
-      sendCommand(device, 'bind_compute', { hostId: cur.hostId, sessionId: cur.sessionId, model: cur.model, reasoningEffort: cur.reasoningEffort, contextTier: cur.contextTier, toolPolicy: cur.toolPolicy }, '已下发算力大脑配置');
+      sendCompute(cur, '已下发算力大脑配置');
     });
     applyBtn.classList.add('device-config-btn');
     const sessionRow = createEl('div', 'device-config-row');
@@ -522,6 +523,8 @@
     badges.appendChild(createEl('span', `device-pill is-${presence}`, statusText));
     badges.appendChild(createEl('span', 'device-pill', hwLabel));
     if (!isCamera && device.activeRelay?.online) badges.appendChild(createEl('span', 'device-pill', `LAN · ${String(device.activeRelay.displayName || device.activeRelay.hostId || 'LAN').trim()}`));
+    const presetLabel = !isCamera ? window.DeviceWorkspaceUi?.formatSpeedPresetLabel?.(getComputeBinding(device).speedPreset) : '';
+    if (presetLabel) badges.appendChild(createEl('span', 'device-pill is-preset', presetLabel));
     if (device.version) badges.appendChild(createEl('span', 'device-pill is-version', `v${String(device.version).replace(/^v/i, '')}`));
     if (!isCamera && device.cachedFirmware?.version) {
       const fwVer = `v${String(device.cachedFirmware.version).replace(/^v/i, '')}`;
