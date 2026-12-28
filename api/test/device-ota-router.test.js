@@ -470,6 +470,60 @@ test('resolveRelayRoutingForDevice and handlePostDeviceHeartbeat compute authori
   assert.equal(hbRes.jsonBody.relayRouting.otaStandby, true);
   assert.equal(hbRes.jsonBody.relayRouting.tier, 'cloud_selected');
   assert.ok(hbRes.jsonBody.commands.some((c) => c.action === 'set_relay_mode' && c.payload.mode === 'cloud'));
+
+  // 5. Private-LAN gateways with role='device' or custom non-'stackchan-*' deviceId align with selectStackChanRelayTarget
+  const roleDeviceLan = {
+    deviceId: 'stackchan',
+    hostId: 'lan-canonical',
+    kind: 'stackchan',
+    role: 'device',
+    lanUrl: 'http://192.168.31.150:18790',
+    online: true,
+    relayMode: 'lan',
+    preferredRelayHostId: '',
+    lastSeenAt: new Date(now).toISOString(),
+  };
+  const customLan = {
+    deviceId: 'livingroom-bot',
+    hostId: 'livingroom',
+    kind: 'stackchan',
+    lanUrl: 'http://192.168.31.160:18790',
+    online: true,
+    relayMode: 'lan',
+    preferredRelayHostId: '',
+    lastSeenAt: new Date(now - 5000).toISOString(),
+  };
+  const publicHttpsCloud = {
+    deviceId: 'cloud-gw',
+    hostId: 'aca-eastasia',
+    kind: 'stackchan',
+    role: 'device',
+    lanUrl: 'https://cloud-gw.example.test',
+    online: true,
+    relayMode: 'lan',
+    preferredRelayHostId: '',
+    lastSeenAt: new Date(now).toISOString(),
+  };
+  const mixedLan = [roleDeviceLan, customLan, publicHttpsCloud];
+  const rRoleDevLan = resolveRelayRoutingForDevice({ devices: mixedLan, device: roleDeviceLan, cloudWsUrl });
+  const rCustomLan = resolveRelayRoutingForDevice({ devices: mixedLan, device: customLan, cloudWsUrl });
+  const rPubLan = resolveRelayRoutingForDevice({ devices: mixedLan, device: publicHttpsCloud, cloudWsUrl });
+  // In LAN mode, one private-LAN gateway is selected (otaStandby=false), the other private-LAN gateway yields (otaStandby=true), and public HTTPS cloud is never otaStandby
+  assert.equal(rRoleDevLan.selected || rCustomLan.selected, true);
+  assert.equal(rRoleDevLan.selected && rCustomLan.selected, false);
+  assert.equal(rRoleDevLan.otaStandby, !rRoleDevLan.selected);
+  assert.equal(rCustomLan.otaStandby, !rCustomLan.selected);
+  assert.equal(rPubLan.selected, false);
+  assert.equal(rPubLan.otaStandby, false);
+
+  // In cloud mode, BOTH private-LAN gateways (even role='device' / custom id) enter otaStandby=true while public HTTPS cloud stays selected=true, otaStandby=false
+  const mixedCloud = mixedLan.map((d) => ({ ...d, relayMode: 'cloud' }));
+  assert.equal(resolveRelayRoutingForDevice({ devices: mixedCloud, device: mixedCloud[0], cloudWsUrl }).otaStandby, true);
+  assert.equal(resolveRelayRoutingForDevice({ devices: mixedCloud, device: mixedCloud[0], cloudWsUrl }).selected, false);
+  assert.equal(resolveRelayRoutingForDevice({ devices: mixedCloud, device: mixedCloud[1], cloudWsUrl }).otaStandby, true);
+  assert.equal(resolveRelayRoutingForDevice({ devices: mixedCloud, device: mixedCloud[1], cloudWsUrl }).selected, false);
+  assert.equal(resolveRelayRoutingForDevice({ devices: mixedCloud, device: mixedCloud[2], cloudWsUrl }).selected, true);
+  assert.equal(resolveRelayRoutingForDevice({ devices: mixedCloud, device: mixedCloud[2], cloudWsUrl }).otaStandby, false);
 });
 
 

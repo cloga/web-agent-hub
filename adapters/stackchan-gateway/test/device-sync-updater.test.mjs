@@ -1293,10 +1293,155 @@ test('Standby LAN relay yields /xiaozhi/ota/ with 503 while preserving /xiaozhi/
       await gw.handleHttpRequest(cloudOtaCheck.req, cloudOtaCheck.res);
       assert.equal(cloudOtaCheck.result().statusCode, 200);
 
+      await new Promise((r) => setTimeout(r, 30));
+      const countReboots = () => received.filter((m) => m.type === 'mcp' && m.payload?.method === 'tools/call' && m.payload?.params?.name === 'self.reboot').length;
+      const beforeExtra = countReboots();
+      assert.equal(beforeExtra, 2);
+
+      // 5. Abort while listening triggers deferred handoff once device returns to idle
+      ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
+      await new Promise((r) => setTimeout(r, 30));
+      const abortDeferred = gw.setRelayRouting({ selected: false, otaStandby: true, relayMode: 'cloud', tier: 'cloud_selected' }, { triggerHandoffReboot: true });
+      assert.equal(abortDeferred.rebootedDevices, 0);
+      assert.equal(abortDeferred.handoffPending, true);
+      ws.send(JSON.stringify({ type: 'abort' }));
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(countReboots(), beforeExtra + 1);
+
+      // 6. no_speech stop while listening triggers deferred handoff once device returns to idle
+      ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
+      await new Promise((r) => setTimeout(r, 30));
+      const noSpeechDeferred = gw.setRelayRouting({ selected: false, otaStandby: true, relayMode: 'cloud', tier: 'cloud_selected' }, { triggerHandoffReboot: true });
+      assert.equal(noSpeechDeferred.rebootedDevices, 0);
+      assert.equal(noSpeechDeferred.handoffPending, true);
+      ws.send(JSON.stringify({ type: 'listen', state: 'stop', vadReason: 'no_speech' }));
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(countReboots(), beforeExtra + 2);
+
+      // 7. Serving standby 503 on /xiaozhi/ota/ clears pending handoff so subsequent turn end emits NO stale self.reboot
+      ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
+      await new Promise((r) => setTimeout(r, 30));
+      const clearedLater = gw.setRelayRouting({ selected: false, otaStandby: true, relayMode: 'cloud', tier: 'cloud_selected' }, { triggerHandoffReboot: true });
+      assert.equal(clearedLater.handoffPending, true);
+      const ota503Clear = createMockReqRes({ method: 'POST', url: '/xiaozhi/ota/', headers: { host: '192.168.31.150:18790' }, remoteAddress: '192.168.31.81' });
+      await gw.handleHttpRequest(ota503Clear.req, ota503Clear.res);
+      assert.equal(ota503Clear.result().statusCode, 503);
+      ws.send(JSON.stringify({ type: 'abort' }));
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(countReboots(), beforeExtra + 2);
+
+      // 8. Active GET /xiaozhi/ota/app.bin download blocks self.reboot until download finishes
+      const { Writable } = await import('node:stream');
+      let resumeWrite = null;
+      const slowRes = new Writable({
+        highWaterMark: 16,
+        write(_chunk, _enc, cb) {
+          if (!resumeWrite) { resumeWrite = cb; return; }
+          cb();
+        },
+      });
+      slowRes.writeHead = () => { slowRes.headersSent = true; };
+      const getBinReq = new EventEmitter();
+      getBinReq.method = 'GET';
+      getBinReq.url = '/xiaozhi/ota/app.bin';
+      getBinReq.headers = { host: '192.168.31.150:18790' };
+      getBinReq.socket = { remoteAddress: '192.168.31.81' };
+      void gw.handleHttpRequest(getBinReq, slowRes);
+      await new Promise((r) => setTimeout(r, 30));
+      const otaBlocked = gw.setRelayRouting({ selected: false, otaStandby: true, relayMode: 'cloud', tier: 'cloud_selected' }, { triggerHandoffReboot: true });
+      assert.equal(otaBlocked.rebootedDevices, 0);
+      assert.equal(otaBlocked.handoffPending, true);
+      assert.equal(countReboots(), beforeExtra + 2);
+      const finishSlow = new Promise((resolve) => slowRes.once('finish', resolve));
+      if (resumeWrite) resumeWrite();
+      await finishSlow;
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(countReboots(), beforeExtra + 3);
+
+      // 9. Multiple set_relay_mode commands in one heartbeat batch emit at most 1 self.reboot
+      let sentMultiBatch = false;
+      const multiSync = createHubDeviceSync({
+        hubUrl: 'https://hub.example.test',
+        hostToken: 'host-tok',
+        deviceId: 'stackchan-dell-7400',
+        role: 'relay',
+        lanUrl: 'http://192.168.31.150:18790',
+        gateway: gw,
+        fetchImpl: async () => {
+          const cmds = sentMultiBatch ? [] : [
+            { commandId: 'cmd_m1', action: 'set_relay_mode', payload: { mode: 'lan', relayHostId: 'home-pc' } },
+            { commandId: 'cmd_m2', action: 'set_relay_mode', payload: { mode: 'cloud', relayHostId: '' } },
+          ];
+          sentMultiBatch = true;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              commands: cmds,
+              relayRouting: { selected: false, otaStandby: true, relayMode: 'cloud', tier: 'cloud_selected', selectedRelayDeviceId: '', selectedRelayHostId: '' },
+            }),
+          };
+        },
+        logger: { log() {}, warn() {} },
+      });
+      await multiSync.beat();
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(countReboots(), beforeExtra + 4);
+
       ws.close();
       await new Promise((r) => setTimeout(r, 30));
     } finally {
       await gw.stop();
+    }
+
+    // 10. Active Werewolf game blocks self.reboot until unbindWerewolf() ends the game
+    const wwGw = createStackChanGateway({
+      host: '127.0.0.1',
+      port: 0,
+      deviceToken: 'lan-dev-tok',
+      handoffPostTurnDelayMs: 0,
+      werewolfPollIntervalMs: 60_000,
+      werewolfClient: {
+        async getGame() {
+          return { gameId: 'g-handoff', phase: 'day_discuss', round: 1, revision: 1, aliveSeatIds: ['seat_1'], humanSeatId: 'seat_1', narration: [] };
+        },
+        async stepGame() { return { ok: true }; },
+        async submitHumanAction() { return { ok: true }; },
+      },
+      logger: { log() {}, warn() {} },
+    });
+    const wwAddr = await wwGw.start();
+    try {
+      const wwWs = new WebSocket(`ws://127.0.0.1:${wwAddr.port}/ws?token=lan-dev-tok&deviceId=esp-ww`);
+      const wwMsgs = [];
+      await new Promise((resolve, reject) => {
+        wwWs.addEventListener('open', () => {
+          wwWs.send(JSON.stringify({ type: 'hello', version: 1, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } }));
+        });
+        wwWs.addEventListener('message', (ev) => {
+          if (typeof ev.data === 'string') {
+            const msg = JSON.parse(ev.data);
+            wwMsgs.push(msg);
+            if (msg.type === 'hello') resolve();
+          }
+        });
+        wwWs.addEventListener('error', reject);
+      });
+      const bound = await wwGw.bindWerewolf('g-handoff', { autoStep: false, seedExisting: false });
+      assert.equal(bound.ok, true);
+      const wwBlocked = wwGw.setRelayRouting({ selected: false, otaStandby: true, relayMode: 'cloud', tier: 'cloud_selected' }, { triggerHandoffReboot: true });
+      assert.equal(wwBlocked.rebootedDevices, 0);
+      assert.equal(wwBlocked.handoffPending, true);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(wwMsgs.filter((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.reboot').length, 0);
+      wwGw.unbindWerewolf();
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(wwMsgs.filter((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.reboot').length, 1);
+      wwWs.close();
+      await new Promise((r) => setTimeout(r, 30));
+    } finally {
+      await wwGw.stop();
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

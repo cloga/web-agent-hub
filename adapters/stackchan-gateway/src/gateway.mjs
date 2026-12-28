@@ -339,7 +339,7 @@ export function createStackChanGateway(options = {}) {
 
   function unbindWerewolf() {
     const res = werewolf.unbindGame();
-    clearWerewolfUi();
+    clearWerewolfUi(); relayHandoff.schedulePostTurn('werewolf_end');
     return res;
   }
 
@@ -409,7 +409,7 @@ export function createStackChanGateway(options = {}) {
     }
     if (device.conn.readyState === 'open') {
       device.conn.sendJson(buildTtsState('stop'));
-      if (setIdle && !device.listening && !device.activeTurnAbort) hardwareCtrl.setFeedbackState(device, 'idle');
+      if (setIdle && !device.listening && !device.activeTurnAbort) { hardwareCtrl.setFeedbackState(device, 'idle'); relayHandoff.schedulePostTurn('abort'); }
     } else if (!device.activeTurnAbort) hardwareCtrl.stopPulse(device);
   }
 
@@ -442,7 +442,7 @@ export function createStackChanGateway(options = {}) {
         return;
       }
       if (device.conn.readyState === 'open') hardwareCtrl.setFeedbackState(device, 'idle');
-      releaseDialogFocus(device, 'no_speech');
+      releaseDialogFocus(device, 'no_speech'); relayHandoff.schedulePostTurn('no_speech');
       return;
     }
 
@@ -714,7 +714,7 @@ export function createStackChanGateway(options = {}) {
     capturePhoto, emoteMove, moveHead, setLed, speakerProfiles,
     onVisionUpload: (jpeg) => visionBuffer.push(jpeg, { deviceId: 'mcp-camera' }),
     checkStageAuth, checkControlAuth,
-    otaConfig: { otaToken: cleanOtaToken, allowedMacSet, publicBaseUrl: cleanPublicBaseUrl, lanUrl, host, port, deviceToken: cleanDeviceToken, version, firmwareVersion, firmwareUrl, firmwareForce, getCachedFirmware, getRelayRouting: relayHandoff.getState, onStandbyOtaRedirect: relayHandoff.clearPending, logger },
+    otaConfig: { otaToken: cleanOtaToken, allowedMacSet, publicBaseUrl: cleanPublicBaseUrl, lanUrl, host, port, deviceToken: cleanDeviceToken, version, firmwareVersion, firmwareUrl, firmwareForce, getCachedFirmware, getRelayRouting: relayHandoff.getState, onStandbyOtaRedirect: relayHandoff.clearPending, onOtaDownloadIdle: () => relayHandoff.schedulePostTurn('ota_download_end'), logger },
   });
 
   const httpServer = http.createServer((req, res) => { void handleHttpRequest(req, res); });

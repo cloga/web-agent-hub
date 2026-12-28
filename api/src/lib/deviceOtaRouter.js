@@ -308,7 +308,7 @@ function resolveRelayRoutingForDevice({ devices = [], device = null, cloudWsUrl 
   if (!device || !isStackChanDevice(device)) return null;
   const target = selectStackChanRelayTarget({ devices, cloudWsUrl });
   if (!target?.ok) return null;
-  const isLanRelay = isStackChanRelayDevice(device) && isPrivateLanUrl(device.lanUrl);
+  const isLanRelay = isPrivateLanUrl(device.lanUrl);
   const isLanTarget = target.tier === 'preferred_lan' || target.tier === 'bound_host_lan' || target.tier === 'sibling_lan';
   let selected;
   if (isLanRelay) {

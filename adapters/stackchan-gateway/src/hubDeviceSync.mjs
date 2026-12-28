@@ -110,7 +110,7 @@ export function createHubDeviceSync({
           const mode = payload.mode === 'cloud' ? 'cloud' : 'lan';
           if (typeof gateway.setRelayRouting === 'function' && cmd?.__relayRouting) {
             const handoff = gateway.setRelayRouting(cmd.__relayRouting, {
-              triggerHandoffReboot: cmd.__relayRouting.selected === false,
+              triggerHandoffReboot: cmd.__allowHandoffReboot === true && cmd.__relayRouting.selected === false,
             });
             return {
               ok: true,
@@ -248,9 +248,13 @@ export function createHubDeviceSync({
 
       const commands = Array.isArray(data?.commands) ? data.commands : [];
       const results = [];
+      let handoffTriggeredInBatch = false;
       for (const cmd of commands) {
         if (stopped) break;
-        const result = await executeCommand(relayRouting ? { ...cmd, __relayRouting: relayRouting } : cmd);
+        const cmdAction = String(cmd?.type || cmd?.action || '').trim();
+        const allowHandoffReboot = cmdAction === 'set_relay_mode' && !handoffTriggeredInBatch;
+        if (allowHandoffReboot) handoffTriggeredInBatch = true;
+        const result = await executeCommand(relayRouting ? { ...cmd, __relayRouting: relayRouting, __allowHandoffReboot: allowHandoffReboot } : cmd);
         const commandId = String(cmd?.commandId || cmd?.id || '').trim();
         const action = String(cmd?.type || cmd?.action || '').trim();
         results.push({ id: commandId || null, type: action, result });

@@ -336,6 +336,7 @@ export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) 
     } else {
       logger?.warn?.(`[stackchan-ota] download ${outcome} /xiaozhi/ota/app.bin from=${client} v=${cached.version} bytes=${bytesSent}/${stat.size} elapsed=${elapsedMs}ms${detail ? ` err=${sanitizeLogField(detail, 120)}` : ''}`);
     }
+    if (activeOtaDownloads === 0 && typeof otaConfig.onOtaDownloadIdle === 'function') otaConfig.onOtaDownloadIdle();
   };
   stream.on('data', (chunk) => { bytesSent += chunk.length; });
   res.once('finish', () => release('completed'));
@@ -508,12 +509,13 @@ export function createRelayHandoffController({
   let relayRouting = { selected: true, otaStandby: false, relayMode: 'lan', tier: '', selectedRelayDeviceId: '', selectedRelayHostId: '' };
   let pendingUntil = 0;
   let timer = null;
+  let stopped = false;
 
   const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
   const clearPending = () => { pendingUntil = 0; clearTimer(); };
 
   const tryReboot = (reason = 'handoff') => {
-    if (pendingUntil <= Date.now() || relayRouting.selected !== false) { clearPending(); return 0; }
+    if (stopped || pendingUntil <= Date.now() || relayRouting.selected !== false) { clearPending(); return 0; }
     if (getActiveOtaDownloads() > 0 || isBusy()) return 0;
     const eligible = Array.from(devices?.values?.() || []).filter(
       (d) => d?.conn?.readyState === 'open' && d.mcpSupported && !d.listening && !d.activeTurnAbort,
@@ -527,7 +529,7 @@ export function createRelayHandoffController({
   };
 
   const schedulePostTurn = (reason = 'post_turn') => {
-    if (pendingUntil <= Date.now() || relayRouting.selected !== false) return;
+    if (stopped || pendingUntil <= Date.now() || relayRouting.selected !== false) return;
     const delay = Math.max(0, Number(postTurnDelayMs) || 0);
     if (delay === 0) { tryReboot(reason); return; }
     clearTimer();
@@ -565,7 +567,7 @@ export function createRelayHandoffController({
     setRelayRouting,
     schedulePostTurn,
     clearPending,
-    stop: clearTimer,
+    stop: () => { stopped = true; clearPending(); },
   };
 }
 
