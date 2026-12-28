@@ -170,7 +170,7 @@ function readFailure(errorText) {
   }
 
   let kind = '';
-  if (/quota|insufficient_quota|credit|billing|exceeded.*limit|budget.*exhaust|配额|额度耗尽|余额不足/i.test(raw)) {
+  if (/insufficient_quota|quota|credit|billing|budget[\s_-]?(?:exhaust|exceed|limit)|(?:usage|spend(?:ing)?|monthly|token)[\s_-]?limit|exceeded\s+(?:your\s+)?(?:current\s+)?(?:quota|billing|credit|budget|usage|spending)\b|配额|额度耗尽|余额不足/i.test(raw)) {
     kind = 'quota';
   } else if (/rate[\s_-]?limit|too many requests|\b429\b|throttl|限流|请求过于频繁/i.test(raw)) {
     kind = 'rateLimit';
@@ -244,15 +244,26 @@ function extractWorkOrderErrorText(order) {
 
 function extractWorkOrderSummaryText(order) {
   if (!order || typeof order !== 'object') return '';
-  return String(
-    order.resultSummary
+  const direct = order.resultSummary
+    || order.resultPreview
     || order.summary?.text
     || (typeof order.summary === 'string' ? order.summary : '')
     || order.verificationSummary
-    || order.deliverySummary
-    || order.prompt
-    || '',
-  );
+    || order.deliverySummary;
+  if (typeof direct === 'string' && direct.trim()) return direct;
+  if (order.nodes && typeof order.nodes === 'object') {
+    for (const node of Object.values(order.nodes)) {
+      if (!node || typeof node !== 'object') continue;
+      const preview = node.latestAppendPreview || node.resultPreview;
+      if (typeof preview === 'string' && preview.trim()) return preview;
+    }
+  }
+  if (Array.isArray(order.targets)) {
+    for (const target of order.targets) {
+      if (target && typeof target.summary === 'string' && target.summary.trim()) return target.summary;
+    }
+  }
+  return String(order.prompt || '');
 }
 
 function buildTodayDigest({
@@ -478,7 +489,9 @@ function buildTodayDigest({
     if (!updatedAtMs || !inRange(updatedAtMs)) continue;
     if (isBusy) continue;
 
-    const isQuiet = isQuietReply(preview) && !(Number(s.messageCount || 0) > 0 && title && title !== '新对话' && preview.trim());
+    const isQuiet = preview.trim()
+      ? isQuietReply(preview)
+      : !(Number(s.messageCount || 0) > 0 && title && title !== '新对话');
     if (isQuiet) {
       if (!seenQuiet.has(entryId)) {
         seenQuiet.add(entryId);

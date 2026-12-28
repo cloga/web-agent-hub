@@ -182,7 +182,12 @@
       nowMs = now(),
       isForeground,
     } = {}) {
-      const decision = shouldNotify({ sessionId, kind, fromState, nowMs, isForeground });
+      const normalizedKind = String(kind || 'done').trim().toLowerCase();
+      const decision = shouldNotify({ sessionId, kind: normalizedKind, fromState, nowMs, isForeground });
+      const rec = ensureRecord(sessionId);
+      if (rec) {
+        rec.lastState = normalizedKind;
+      }
       if (!decision.allow) {
         return { shown: false, ...decision };
       }
@@ -190,14 +195,9 @@
       if (permission !== 'granted') {
         return { shown: false, allow: false, reason: 'permission_not_granted', tag: decision.tag };
       }
-      const rec = ensureRecord(sessionId);
       const t = Number.isFinite(Number(nowMs)) ? Number(nowMs) : now();
-      const normalizedKind = String(kind || 'done').trim().toLowerCase();
       if (rec && normalizedKind === 'done') {
         rec.lastDoneNotifiedAt = t;
-      }
-      if (rec) {
-        rec.lastState = normalizedKind;
       }
       const shown = Boolean(await showNotification({
         title,

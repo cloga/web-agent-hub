@@ -216,3 +216,32 @@ test('VanishGuard detects and restores illegitimately lost recent live messages 
   const lostAfterClear = ledger.findIllegitimatelyLostMessages(prev, next, { nowMs });
   assert.deepEqual(lostAfterClear.map((m) => m.messageId), ['m_lost', 'm_replacing']);
 });
+
+test('reconcileSnapshot strips _optimistic from claimed server rows under default mergeFields so pathDropped and VanishGuard treat them as real persisted rows', () => {
+  const ledger = loadThreadLedger();
+  const prev = [
+    { messageId: 'opt_claim_1', optimisticId: 'opt_claim_1', role: 'user', content: 'hello', _optimistic: true },
+  ];
+  const snapshot = [
+    { messageId: 'm_srv_1', clientMessageId: 'opt_claim_1', role: 'user', content: 'hello' },
+  ];
+
+  // Call WITHOUT custom mergeFields (exercises default `{ ...source, ...target }` merge)
+  const first = ledger.reconcileSnapshot(prev, snapshot, 1000);
+  assert.equal(first.messages.length, 1);
+  const claimedRow = first.messages[0];
+  assert.equal(claimedRow.messageId, 'm_srv_1');
+  assert.equal(ledger.sendKey(claimedRow), 'opt_claim_1');
+  assert.equal(claimedRow._optimistic, undefined, 'persisted server row must not inherit _optimistic: true');
+
+  // When live-written and then unexpectedly dropped across a same-session transition, VanishGuard protects it
+  ledger.markLiveWrite('m_srv_1', 1500);
+  const lost = ledger.findIllegitimatelyLostMessages(first.messages, [], { nowMs: 1600 });
+  assert.deepEqual(lost.map((m) => m.messageId), ['m_srv_1']);
+
+  // Authoritative server removal (snapshot requested AFTER live write) records pathDropped instead of holding forever as optimistic
+  const second = ledger.reconcileSnapshot(first.messages, [], 2000, { nowMs: 2100 });
+  assert.equal(second.messages.length, 0);
+  assert.deepEqual(second.dropped.map((m) => m.messageId), ['m_srv_1']);
+  assert.equal(ledger.isPathDropped('m_srv_1'), true);
+});

@@ -264,10 +264,11 @@
             next.push(merge(p, s));
           } else {
             let adopted = merge(s, p);
-            if (p._optimistic) {
+            if (p._optimistic && !s._optimistic) {
               const pOpt = claimKeyOf(p) || messageIdOf(p);
-              if (pOpt && !claimKeyOf(adopted)) {
-                adopted = { ...adopted, optimisticId: pOpt };
+              if (adopted._optimistic || (pOpt && !claimKeyOf(adopted))) {
+                adopted = { ...adopted, ...(pOpt && !claimKeyOf(adopted) ? { optimisticId: pOpt } : {}) };
+                delete adopted._optimistic;
               }
             }
             next.push(adopted);

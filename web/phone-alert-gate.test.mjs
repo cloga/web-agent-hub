@@ -195,4 +195,99 @@ test('sw.js handles push collapse tags and notificationclick focuses existing wi
   );
   assert.equal(resOpened.action, 'opened');
   assert.deepEqual(JSON.parse(JSON.stringify(opened)), ['/?session=s_99']);
+
+  // Security: sanitize protocol-relative, backslash-prefixed, cross-origin, embed, and control-char URLs
+  const { sanitizeNotificationUrl } = sandbox.__HubPwaSw;
+  const backslash = String.fromCharCode(92);
+  for (const unsafeUrl of [
+    '/' + '/evil.example/phish',
+    `/${backslash}evil.example/phish`,
+    'https://evil.example/phish',
+    'javascript:alert(1)',
+    '/embed?site=alpha',
+    '/embed.html',
+    '/\tevil.example',
+  ]) {
+    assert.equal(
+      sanitizeNotificationUrl(unsafeUrl, 's_99', 'https://hub.example'),
+      '/?session=s_99',
+      `unsafe url must fall back: ${unsafeUrl}`,
+    );
+    const unsafePush = buildPushNotification({ title: 'T', body: 'B', sessionId: 's_99', url: unsafeUrl }, 'https://hub.example');
+    assert.equal(unsafePush.options.data.url, '/?session=s_99');
+
+    const clickOpened = [];
+    await handleNotificationClick(
+      { notification: { close: () => {}, data: { sessionId: 's_99', url: unsafeUrl } } },
+      { matchAll: async () => [], openWindow: async (u) => { clickOpened.push(u); } },
+      'https://hub.example',
+    );
+    assert.deepEqual(JSON.parse(JSON.stringify(clickOpened)), ['/?session=s_99']);
+  }
+  assert.equal(
+    sanitizeNotificationUrl('/?session=s_99#m1', 's_99', 'https://hub.example'),
+    '/?session=s_99#m1',
+    'valid same-origin relative URL is preserved',
+  );
+});
+
+test('PhoneAlertGate exits working state even when done notification is suppressed by foreground or non-granted permission', async () => {
+  let permission = 'granted';
+  const shown = [];
+  const gate = HubPhoneAlertGate.createPhoneAlertGate({
+    isSessionVisibleInForeground: () => false,
+    getNotificationPermission: () => permission,
+    showNotification: async (opts) => { shown.push(opts); return true; },
+  });
+
+  const t0 = 2_000_000;
+  gate.recordSessionOpened('s_fg', t0);
+  gate.recordSessionWorking('s_fg', t0 + 25_000);
+
+  // Foreground-suppressed `done` MUST clear working state
+  const fgDone = await gate.notifyIfAllowed({
+    sessionId: 's_fg',
+    kind: 'done',
+    isForeground: true,
+    nowMs: t0 + 30_000,
+  });
+  assert.equal(fgDone.shown, false);
+  assert.equal(fgDone.reason, 'foreground_visible');
+
+  // > 120s after last work, needs_you MUST be suppressed as blocked_without_recent_work
+  const lateBlocked = gate.shouldNotify({
+    sessionId: 's_fg',
+    kind: 'needs_you',
+    nowMs: t0 + 25_000 + 120_001,
+  });
+  assert.deepEqual(lateBlocked, {
+    allow: false,
+    reason: 'blocked_without_recent_work',
+    tag: 'wah:needs_you:s_fg',
+  });
+
+  // Permission-suppressed `done` also clears working state
+  permission = 'default';
+  gate.recordSessionWorking('s_perm', t0 + 25_000);
+  const permDone = await gate.notifyIfAllowed({
+    sessionId: 's_perm',
+    kind: 'done',
+    isForeground: false,
+    nowMs: t0 + 30_000,
+  });
+  assert.equal(permDone.shown, false);
+  assert.equal(permDone.reason, 'permission_not_granted');
+  assert.equal(
+    gate.shouldNotify({ sessionId: 's_perm', kind: 'needs_you', nowMs: t0 + 25_000 + 120_001 }).reason,
+    'blocked_without_recent_work',
+  );
+  assert.equal(shown.length, 0);
+});
+
+test('app.js showLogin resets HubTodayView and clears __hubActiveSessionId, and terminal events clear working state', () => {
+  const appSrc = fs.readFileSync(path.join(WEB_DIR, 'app.js'), 'utf8');
+  const showLoginBlock = appSrc.slice(appSrc.indexOf('function showLogin('), appSrc.indexOf('async function startQrLoginFlow('));
+  assert.match(showLoginBlock, /HubTodayView\?\.reset\?\.\(\)/);
+  assert.match(showLoginBlock, /__hubActiveSessionId\s*=\s*['"]{2}/);
+  assert.match(appSrc, /turn\.done['"].*turn\.error['"].*turn\.state.*recordSessionState/s);
 });

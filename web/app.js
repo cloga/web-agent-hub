@@ -907,7 +907,7 @@
     if (state.activeSessionId && !state.sessions.some((session) => session.sessionId === state.activeSessionId)) {
       saveDraft(state.activeSessionId, els.promptInput.value);
       state.pendingAttachments = attachmentDrafts.switchSession(state.activeSessionId, null);
-      state.activeSessionId = null;
+      state.activeSessionId = null; globalThis.__hubActiveSessionId = '';
       state.messages = [];
       state.pendingReplyTo = null;
       state.pendingApproval = null;
@@ -1162,6 +1162,8 @@
 
   function showLogin(mode = 'standard') {
     globalThis.HubToolTelemetry?.reset();
+    globalThis.HubTodayView?.reset?.();
+    globalThis.__hubActiveSessionId = '';
     adminConsole.destroyAzureAuthPanel();
     githubAuth?.destroy();
     githubAuth = null;
@@ -2609,7 +2611,7 @@
       saveDraft(sessionId, '');
       attachmentDrafts.invalidate(sessionId);
       if (state.activeSessionId === sessionId) {
-        state.activeSessionId = null;
+        state.activeSessionId = null; globalThis.__hubActiveSessionId = '';
         state.pendingAttachments = attachmentDrafts.get(null);
         renderPendingAttachments();
         renderCopilotQuota();
@@ -10344,6 +10346,8 @@
     if (['turn.delta', 'turn.tool'].includes(env.type) || (env.type === 'turn.state' && env.payload?.active)) {
       globalThis.HubPhoneAlertGate?.recordSessionWorking?.(targetSid);
       if (env.payload?.messageId) globalThis.HubThreadLedger?.markLiveWrite?.(env.payload.messageId);
+    } else if (env.type === 'turn.done' || env.type === 'turn.error' || (env.type === 'turn.state' && !env.payload?.active)) {
+      globalThis.HubPhoneAlertGate?.recordSessionState?.(targetSid, env.type === 'turn.done' ? 'done' : env.type === 'turn.error' ? 'error' : 'idle');
     }
     if (!isActive) {
       // Keep background session streaming, unread, and attention states alive so the sidebar reflects them immediately.
@@ -10961,7 +10965,7 @@
         return;
       } catch (err) {
         clearSessionQuery();
-        state.activeSessionId = null;
+        state.activeSessionId = null; globalThis.__hubActiveSessionId = '';
         alert(`无法打开分享的会话：${err.message || '无权访问或会话不存在'}`);
       }
     }
@@ -12881,7 +12885,7 @@
         api(`/api/sessions/${encodeURIComponent(createdFreshSessionId)}`, { method: 'DELETE' }).catch(() => {});
         state.sessions = state.sessions.filter((s) => s.sessionId !== createdFreshSessionId);
         if (state.activeSessionId === createdFreshSessionId) {
-          state.activeSessionId = null;
+          state.activeSessionId = null; globalThis.__hubActiveSessionId = '';
           if (createdFreshRelayOnly && typeof relaySection !== 'undefined') relaySection?.setDraftEnabled(true);
           renderCopilotQuota();
           saveActiveSessionId('');

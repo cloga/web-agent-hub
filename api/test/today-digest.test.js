@@ -20,7 +20,9 @@ const {
 const { handleTodayDigest } = require('../src/functions/today');
 const { handlePostMessage } = require('../src/functions/sessions');
 const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
+const { PROJECT_COORDINATOR_ROLE } = require('../src/lib/protocol');
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
+const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
 const { sanitizeClientMessageId } = require('../src/lib/cloudAgentSanitizers');
 const { indexedTable } = require('./helpers/indexed-table');
 
@@ -97,6 +99,9 @@ test('gist strips markdown, duplicate titles, Chinese/English spoken fillers, le
 test('readFailure classifies all 5 error kinds, extracts retries, and cleans human-readable reason', () => {
   const cases = [
     ['Error: insufficient_quota exceeded on billing plan (after 2 retries)', 'quota', 2],
+    ['You exceeded your current quota, please check your plan and billing details', 'quota', 0],
+    ['Monthly usage limit exceeded for workspace', 'quota', 0],
+    ['HTTP 429: You exceeded your rate limit', 'rateLimit', 0],
     ['HTTP 429 Too Many Requests: rate_limit_exceeded after 3 retries', 'rateLimit', 3],
     ['APIError: 401 Unauthorized - invalid token (重试 1 次)', 'auth', 1],
     ['FetchError: ECONNRESET socket hang up, attempt 4/5', 'network', 4],
@@ -316,4 +321,163 @@ test('clientMessageId / optimisticId is sanitized, persisted, and echoed on user
   });
   assert.equal(invalidSaved.clientMessageId, undefined);
   assert.equal(invalidSaved.optimisticId, undefined);
+});
+
+test('buildTodayDigest classifies buildWorkOrderListSummary previews into items and folds non-empty quiet session replies regardless of messageCount', () => {
+  const range = parseTodayRange('2026-12-28', 1, 480, Date.parse('2026-12-28T06:00:00Z'));
+  const projectedOrder = buildWorkOrderListSummary({
+    workOrderId: 'wo_proj_1',
+    roomId: 'room_1',
+    title: 'Projected summary order',
+    status: 'completed',
+    updatedAt: '2026-12-28T04:00:00.000Z',
+    nodes: {
+      'host-a': {
+        hostId: 'host-a',
+        status: 'completed',
+        resultPreview: 'Shipped mobile digest view with 3 buckets.',
+      },
+    },
+  });
+  const targetSummaryOrder = buildWorkOrderListSummary({
+    workOrderId: 'wo_proj_2',
+    roomId: 'room_1',
+    title: 'Target summary order',
+    status: 'completed',
+    updatedAt: '2026-12-28T03:00:00.000Z',
+    targets: [{ hostId: 'host-a', status: 'completed', summary: 'Updated table index cleanly.' }],
+  });
+
+  const digest = buildTodayDigest({
+    range,
+    workOrders: [projectedOrder, targetSummaryOrder],
+    sessions: [
+      {
+        sessionId: 's_patrol_named',
+        title: 'Hourly Patrol',
+        messageCount: 12,
+        lastMessagePreview: 'HEARTBEAT_OK',
+        updatedAt: '2026-12-28T05:00:00.000Z',
+      },
+      {
+        sessionId: 's_named_no_preview',
+        title: 'Active Design Thread',
+        messageCount: 4,
+        lastMessagePreview: '',
+        updatedAt: '2026-12-28T02:00:00.000Z',
+      },
+    ],
+  });
+
+  assert.equal(digest.items.some((x) => x.workOrderId === 'wo_proj_1' && x.summary.includes('Shipped mobile digest view')), true);
+  assert.equal(digest.items.some((x) => x.workOrderId === 'wo_proj_2' && x.summary.includes('Updated table index')), true);
+  assert.equal(digest.items.some((x) => x.sessionId === 's_named_no_preview'), true);
+  assert.equal(digest.items.some((x) => x.sessionId === 's_patrol_named'), false);
+  assert.equal(digest.quiet.some((x) => x.sessionId === 's_patrol_named'), true);
+});
+
+test('GET /api/today isolates cross-member Super Master, forbidden-host nodes, hidden-workspace work orders, internal verifiers, and includes PROJECT_COORDINATOR_ROLE', async (t) => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest(null));
+  configureAuth(t);
+
+  await store.saveAgentNode({ agentId: 'host-a', allowedMembers: ['alice'], hiddenWorkspaces: { alice: ['secret-ws'] } });
+  await store.saveAgentNode({ agentId: 'host-b', allowedMembers: ['owner'] });
+
+  const todayDate = parseTodayRange(undefined, 1, 480, Date.now()).date;
+
+  // 1. Owner's Super Master session on shared host-a must NEVER leak to alice
+  await store.createSession({
+    sessionId: 's_owner_sm', memberId: 'owner', hostId: 'host-a', isSuperMaster: true,
+    title: 'Owner Chief',
+  });
+  await store.appendMessage('s_owner_sm', { role: 'assistant', content: 'SECRET_CHIEF_NOTE' });
+  await store.createWorkOrder('s_owner_sm', {
+    workOrderId: 'wo_owner_sm_only',
+    roomId: 's_owner_sm',
+    title: 'Chief private order',
+    targetHostIds: ['host-a'],
+    status: 'failed',
+    error: 'SECRET_CHIEF_WO_ERR',
+  });
+
+  // 2. Shared room with work orders targeting forbidden host via `nodes` / `configSnapshot.nodes` / `queuedDispatchSpec` or hidden workspace
+  await store.createSession({
+    sessionId: 'room_acl', memberId: 'owner', kind: 'room', participants: ['host-a'],
+    title: 'ACL Room',
+  });
+  await store.createWorkOrder('room_acl', {
+    workOrderId: 'wo_nodes_host_b',
+    roomId: 'room_acl',
+    title: 'Node host-b order',
+    targetHostIds: ['host-a'],
+    nodes: {
+      'host-a': { hostId: 'host-a', workspaceId: 'public-ws', status: 'completed', resultPreview: 'ok' },
+      'host-b': { hostId: 'host-b', workspaceId: 'ops', status: 'failed', error: 'SECRET_NODE_HOST_B' },
+    },
+    status: 'failed',
+    error: 'SECRET_NODE_HOST_B',
+  });
+  await store.createWorkOrder('room_acl', {
+    workOrderId: 'wo_hidden_ws',
+    roomId: 'room_acl',
+    title: 'Hidden workspace order',
+    targetHostIds: ['host-a'],
+    nodes: {
+      'host-a': { hostId: 'host-a', workspaceId: 'secret-ws', status: 'failed', error: 'SECRET_HIDDEN_WS_WO' },
+    },
+    status: 'failed',
+    error: 'SECRET_HIDDEN_WS_WO',
+  });
+  await store.createWorkOrder('room_acl', {
+    workOrderId: 'wo_visible_public',
+    roomId: 'room_acl',
+    title: 'Public workspace order',
+    targetHostIds: ['host-a'],
+    nodes: {
+      'host-a': { hostId: 'host-a', workspaceId: 'public-ws', status: 'completed', resultPreview: 'Finished public work' },
+    },
+    status: 'completed',
+  });
+
+  // 3. Owner's PROJECT_COORDINATOR_ROLE session with normal work order + internal verifier work order
+  await store.createSession({
+    sessionId: 's_proj_coord', memberId: 'owner', hostId: 'host-a', sessionRole: PROJECT_COORDINATOR_ROLE,
+    title: 'Project Coordinator',
+  });
+  await store.createWorkOrder('s_proj_coord', {
+    workOrderId: 'wo_proj_real',
+    roomId: 's_proj_coord',
+    title: 'Coordinator deliverable',
+    targetHostIds: ['host-a'],
+    nodes: { 'host-a': { hostId: 'host-a', workspaceId: 'public-ws', status: 'completed', resultPreview: 'Merged PR #77' } },
+    status: 'completed',
+  });
+  await store.createWorkOrder('s_proj_coord', {
+    workOrderId: 'sm_verify_internal_1',
+    roomId: 's_proj_coord',
+    title: 'Internal verifier record',
+    targetHostIds: ['host-a'],
+    status: 'failed',
+    error: 'INTERNAL_VERIFIER_NOISE',
+  });
+
+  const aliceRes = await handleTodayDigest({
+    url: `http://localhost/api/today?date=${todayDate}&days=1&tz=480`,
+    headers: memberHeaders('alice'),
+  });
+  assert.equal(aliceRes.status, 200);
+  const aliceSerialized = JSON.stringify(aliceRes.jsonBody);
+  assert.doesNotMatch(aliceSerialized, /SECRET_CHIEF_NOTE|SECRET_CHIEF_WO_ERR|SECRET_NODE_HOST_B|SECRET_HIDDEN_WS_WO|INTERNAL_VERIFIER_NOISE/);
+  assert.equal(aliceRes.jsonBody.items.some((x) => x.workOrderId === 'wo_visible_public'), true);
+
+  const ownerRes = await handleTodayDigest({
+    url: `http://localhost/api/today?date=${todayDate}&days=1&tz=480`,
+    headers: memberHeaders('owner'),
+  });
+  assert.equal(ownerRes.status, 200);
+  assert.equal(ownerRes.jsonBody.items.some((x) => x.workOrderId === 'wo_proj_real'), true, 'PROJECT_COORDINATOR_ROLE orders must be included for owner');
+  assert.equal(ownerRes.jsonBody.attention.some((x) => x.workOrderId === 'sm_verify_internal_1'), false, 'internal verifier work orders must be excluded');
+  assert.equal(ownerRes.jsonBody.attention.some((x) => x.workOrderId === 'wo_hidden_ws'), true, 'owner still sees hidden-workspace work orders');
 });

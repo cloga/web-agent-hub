@@ -8,10 +8,12 @@ const {
 } = require('../lib/auth');
 const { isHostOnline } = require('../lib/hostCapacity');
 const { LEAD_TRIAGE_ROLE } = require('../lib/leadTriage');
-const { ROUTED_FOLLOWUP_ROLE } = require('../lib/protocol');
+const { PROJECT_COORDINATOR_ROLE, ROUTED_FOLLOWUP_ROLE } = require('../lib/protocol');
 const { loadNodeAndHostMaps } = require('../lib/roomParticipants');
 const { getStore } = require('../lib/store');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
+const { isInternalWorkOrder } = require('../lib/workOrderInbox');
+const { canAccessWorkOrder, workOrderTargetIds } = require('../lib/workOrderVisibility');
 const { buildTodayDigest, parseTodayRange } = require('../lib/todayDigest');
 
 const MAX_WORK_ORDER_SESSIONS = 40;
@@ -60,6 +62,50 @@ function parseQueryParams(request) {
   }
 }
 
+function collectWorkOrderHostIds(wo) {
+  return [...new Set([
+    wo.hostId,
+    ...workOrderTargetIds(wo),
+    ...Object.keys(wo.configSnapshot?.nodes || {}),
+    ...Object.values(wo.configSnapshot?.nodes || {}).map((node) => node?.hostId),
+    wo.queuedDispatchSpec?.targetHostId,
+  ].filter(Boolean))];
+}
+
+function workOrderTouchesHiddenWorkspace(member, wo, hostIds, nodeMap) {
+  if (member.role === 'owner') return false;
+  for (const hid of hostIds) {
+    const hidden = nodeMap.get(hid)?.hiddenWorkspaces?.[member.memberId];
+    if (!Array.isArray(hidden) || hidden.length === 0) continue;
+    const workspaceIds = [
+      wo.workspaceId,
+      wo.nodes?.[hid]?.workspaceId,
+      wo.configSnapshot?.nodes?.[hid]?.workspaceId,
+      ...(Array.isArray(wo.targets)
+        ? wo.targets.filter((t) => t && (!t.hostId || t.hostId === hid)).map((t) => t.workspaceId)
+        : []),
+      ...Object.values(wo.nodes || {}).filter((n) => n?.hostId === hid).map((n) => n.workspaceId),
+      ...Object.values(wo.configSnapshot?.nodes || {}).filter((n) => n?.hostId === hid).map((n) => n.workspaceId),
+      wo.queuedDispatchSpec?.targetHostId === hid ? wo.queuedDispatchSpec.workspaceId : '',
+    ].filter(Boolean);
+    if (workspaceIds.some((wsId) => hidden.includes(wsId))) return true;
+  }
+  return false;
+}
+
+function canMemberSeeWorkOrder(member, wo, nodeMap) {
+  if (!wo || isInternalWorkOrder(wo)) return false;
+  if (!canAccessWorkOrder(member, wo, nodeMap)) return false;
+  const allHostIds = collectWorkOrderHostIds(wo);
+  if (!allHostIds.every((hid) => canMemberAccessAgentNode(member, hid, nodeMap.get(hid) || null))) {
+    return false;
+  }
+  if (workOrderTouchesHiddenWorkspace(member, wo, allHostIds, nodeMap)) {
+    return false;
+  }
+  return true;
+}
+
 async function handleTodayDigest(request, context) {
   const member = authenticateMemberRequest(request);
   if (!member) return jsonResponse(401, { error: 'Unauthorized' });
@@ -82,6 +128,7 @@ async function handleTodayDigest(request, context) {
         s
         && !s.hidden
         && !INTERNAL_SESSION_ROLES.has(s.sessionRole)
+        && (!s.isSuperMaster || s.memberId === member.memberId || member.role === 'owner')
         && canMemberAccessSession(member, s, nodeMap.get(s.hostId) || null, nodeMap)
       ))
       .map((s) => {
@@ -98,7 +145,7 @@ async function handleTodayDigest(request, context) {
 
     // Collect work orders from accessible rooms / coordinators (newest-updated first, bounded).
     const woContainers = accessibleSessions
-      .filter((s) => s.kind === 'room' || s.isSuperMaster || s.sessionRole === 'project_lead')
+      .filter((s) => s.kind === 'room' || s.isSuperMaster || s.sessionRole === PROJECT_COORDINATOR_ROLE)
       .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
       .slice(0, MAX_WORK_ORDER_SESSIONS);
 
@@ -116,14 +163,7 @@ async function handleTodayDigest(request, context) {
         for (let j = 0; j < lists.length; j += 1) {
           const parentSession = batch[j];
           for (const wo of (Array.isArray(lists[j]) ? lists[j] : [])) {
-            if (!wo) continue;
-            const targets = Array.isArray(wo.targetHostIds) && wo.targetHostIds.length > 0
-              ? wo.targetHostIds
-              : (wo.hostId ? [wo.hostId] : []);
-            const targetsAllowed = targets.every((hid) => (
-              canMemberAccessAgentNode(member, hid, nodeMap.get(hid) || null)
-            ));
-            if (!targetsAllowed) continue;
+            if (!canMemberSeeWorkOrder(member, wo, nodeMap)) continue;
             workOrders.push({
               ...wo,
               roomId: wo.roomId || parentSession.sessionId,
