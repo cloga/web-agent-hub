@@ -135,7 +135,7 @@
 
     function renderDevicesUpdateBadge() {
       if (!els.devicesBtn) return;
-      const outdatedCount = state.hosts.filter((h) => h.updateAvailable).length;
+      const outdatedCount = state.hosts.filter((h) => h && h.online && h.updateAvailable).length;
       const hasUpdate = outdatedCount > 0;
       els.devicesBtn.classList.toggle('has-update', hasUpdate);
       els.devicesBtn.title = nav(hasUpdate ? 'settingsUpdates' : 'settings', outdatedCount);

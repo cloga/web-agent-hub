@@ -189,7 +189,7 @@
       if (els.hostUpdateGuideBtn) {
         els.hostUpdateGuideBtn.addEventListener('click', () => {
           const hostId = els.hostUpdateGuideBtn.dataset.hostId || state.selectedHostId;
-          const targetHost = state.hosts.find((h) => h.hostId === hostId) || state.hosts.find((h) => h.updateAvailable);
+          const targetHost = state.hosts.find((h) => h.hostId === hostId) || state.hosts.find((h) => h && h.online && h.updateAvailable);
           if (targetHost) {
             openHostUpdateModal(targetHost);
           } else {
