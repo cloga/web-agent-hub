@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 
 import { createStackChanGateway } from '../src/gateway.mjs';
@@ -251,4 +254,39 @@ test('bench-speed-presets --self-test executes full fast/balanced/deep loopback 
   assert.equal(result.rows[2].reasoningEffort, 'high');
   assert.ok(result.markdown.includes('| fast | no_tools | none |'));
   assert.ok(result.markdown.includes('| deep | readonly | high |'));
+});
+
+test('bench-speed-presets isolates host STACKCHAN_* env vars and sizes e2eTelemetry beyond 100 turns', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bench-iso-'));
+  const e2eLog = path.join(tmpDir, 'prod-e2e.jsonl');
+  const asrLog = path.join(tmpDir, 'prod-asr.jsonl');
+  const vpPath = path.join(tmpDir, 'voiceprints.json');
+  const saved = {
+    STACKCHAN_E2E_TELEMETRY_FILE: process.env.STACKCHAN_E2E_TELEMETRY_FILE,
+    STACKCHAN_ASR_TELEMETRY_FILE: process.env.STACKCHAN_ASR_TELEMETRY_FILE,
+    STACKCHAN_THINKING_CUE: process.env.STACKCHAN_THINKING_CUE,
+    STACKCHAN_SPEAKER_GATE: process.env.STACKCHAN_SPEAKER_GATE,
+    STACKCHAN_VOICEPRINT_PATH: process.env.STACKCHAN_VOICEPRINT_PATH,
+  };
+  process.env.STACKCHAN_E2E_TELEMETRY_FILE = e2eLog;
+  process.env.STACKCHAN_ASR_TELEMETRY_FILE = asrLog;
+  process.env.STACKCHAN_THINKING_CUE = 'true';
+  process.env.STACKCHAN_SPEAKER_GATE = 'enrolled_only';
+  process.env.STACKCHAN_VOICEPRINT_PATH = vpPath;
+  try {
+    const res = await runBenchmark(parseBenchArgs(['--self-test', '--presets', 'fast,balanced,deep', '--runs', '35']));
+    assert.equal(res.ok, true);
+    assert.equal(res.summary.total, 105);
+    assert.equal(res.summary.byPreset.fast.total, 35);
+    assert.equal(res.summary.byPreset.balanced.total, 35);
+    assert.equal(res.summary.byPreset.deep.total, 35);
+    assert.equal(fs.existsSync(e2eLog), false, 'benchmark must not write to host STACKCHAN_E2E_TELEMETRY_FILE');
+    assert.equal(fs.existsSync(asrLog), false, 'benchmark must not write to host STACKCHAN_ASR_TELEMETRY_FILE');
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

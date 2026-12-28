@@ -6,6 +6,7 @@ import net from 'node:net';
 import { pathToFileURL } from 'node:url';
 
 import { createStackChanGateway } from '../src/gateway.mjs';
+import { createE2eTelemetryStore } from '../src/e2eTelemetry.mjs';
 import { createHubClient } from '../src/hubClient.mjs';
 import { createSpeechProvider } from '../src/speech.mjs';
 import {
@@ -421,15 +422,31 @@ export async function runBenchmark(opts) {
     }
   }
 
+  const totalPlannedTurns = opts.presets.length * opts.runs;
+  const e2eTelemetry = createE2eTelemetryStore({
+    maxEntries: Math.max(100, totalPlannedTurns),
+    logFile: '',
+    logger: { info() {}, log() {}, warn() {}, error() {} },
+  });
+
   const gateway = createStackChanGateway({
     host: '127.0.0.1',
     port: 0,
     hubClient,
     speechProvider,
     ...(audioCodec ? { audioCodec } : {}),
+    asrTelemetryFile: '',
+    e2eTelemetryFile: '',
+    e2eTelemetry,
     lanPresenceProbe: false,
     streamingAsr: false,
     downlinkPacing: false,
+    thinkingCue: false,
+    onnxVoiceprint: false,
+    voiceprintStorePath: '',
+    speakerGate: 'tag',
+    autoGaze: false,
+    visualGazeTracking: false,
     audioFrontendConfig: { denoiseEnabled: false, sileroVadEnabled: false },
     logger: { info() {}, log() {}, warn() {}, error() {} },
   });
