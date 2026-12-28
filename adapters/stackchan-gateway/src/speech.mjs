@@ -1,5 +1,5 @@
-import { parseHubErrorResponse } from './speechErrors.mjs';
-import { createDirectSpeechClient, inferDirectTtsProvider } from './directSpeech.mjs';
+import { parseHubErrorResponse, wrapPcm16AsWav, escapeSsml, buildAzureSsml } from './speechErrors.mjs';
+import { createDirectSpeechClient, inferDirectTtsProvider, isVolcengineTts3Voice } from './directSpeech.mjs';
 import {
   ASR_CIRCUIT_PROVIDERS,
   normalizeAsrCircuitProvider,
@@ -7,70 +7,7 @@ import {
   createAsrCircuitBreaker,
 } from './asrCircuitBreaker.mjs';
 
-export { createAsrCircuitBreaker };
-
-export function wrapPcm16AsWav(pcmBuffer, { sampleRate = 16000, channels = 1, bitsPerSample = 16 } = {}) {
-  const pcm = Buffer.isBuffer(pcmBuffer) ? pcmBuffer : Buffer.from(pcmBuffer || []);
-  const sr = Math.floor(Number(sampleRate));
-  const ch = Math.floor(Number(channels));
-  const bps = Math.floor(Number(bitsPerSample));
-  if (!Number.isFinite(sr) || sr <= 0) throw new Error('Invalid sampleRate.');
-  if (!Number.isFinite(ch) || ch <= 0) throw new Error('Invalid channels.');
-  if (!Number.isFinite(bps) || bps <= 0 || bps % 8 !== 0) throw new Error('Invalid bitsPerSample.');
-
-  const blockAlign = ch * (bps / 8);
-  const byteRate = sr * blockAlign;
-  const dataSize = pcm.length;
-  const header = Buffer.alloc(44);
-
-  header.write('RIFF', 0, 'ascii');
-  header.writeUInt32LE(36 + dataSize, 4);
-  header.write('WAVE', 8, 'ascii');
-  header.write('fmt ', 12, 'ascii');
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20);
-  header.writeUInt16LE(ch, 22);
-  header.writeUInt32LE(sr, 24);
-  header.writeUInt32LE(byteRate, 28);
-  header.writeUInt16LE(blockAlign, 32);
-  header.writeUInt16LE(bps, 34);
-  header.write('data', 36, 'ascii');
-  header.writeUInt32LE(dataSize, 40);
-
-  return Buffer.concat([header, pcm]);
-}
-
-export function escapeSsml(text) {
-  return String(text ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
-
-export function buildAzureSsml(
-  text,
-  { voice = 'zh-CN-XiaoxiaoNeural', lang = 'zh-CN', style = '', rate = '' } = {},
-) {
-  let inner = escapeSsml(text);
-  const cleanRate = String(rate || '').trim();
-  const cleanStyle = String(style || '').trim();
-
-  if (cleanRate) {
-    inner = `<prosody rate="${escapeSsml(cleanRate)}">${inner}</prosody>`;
-  }
-  if (cleanStyle) {
-    inner = `<mstts:express-as style="${escapeSsml(cleanStyle)}">${inner}</mstts:express-as>`;
-  }
-
-  return (
-    `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" ` +
-    `xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="${escapeSsml(lang)}">` +
-    `<voice name="${escapeSsml(voice)}">${inner}</voice>` +
-    `</speak>`
-  );
-}
+export { createAsrCircuitBreaker, wrapPcm16AsWav, escapeSsml, buildAzureSsml };
 
 function inferAudioContentType(outputFormat, headerValue) {
   if (headerValue) return headerValue;
@@ -272,6 +209,7 @@ export function createHubSpeechProvider({
   ttsOutputFormat = 'opus',
   directSpeech = false,
   fetchImpl = globalThis.fetch,
+  wsImpl = globalThis.WebSocket,
   timeoutMs = 15_000,
   capabilitiesTtlMs = 30_000,
   asrCircuitFailureThreshold = 3,
@@ -309,6 +247,7 @@ export function createHubSpeechProvider({
     buildAzureSsml,
     fetchWithTimeout,
     fetchImpl,
+    wsImpl,
     timeoutMs,
     nowImpl,
   });
@@ -634,6 +573,32 @@ export function createHubSpeechProvider({
     }
   }
 
+  function canOpenBidirectionalTtsStream({ voice = activeVoice, provider = activeTtsProvider } = {}) {
+    if (!configured || !enableDirectSpeech) return false;
+    const explicitVoice = String(voice || activeVoice || '').trim();
+    const targetProvider = inferDirectTtsProvider({ provider, voice: explicitVoice, defaultProvider: capabilitiesCache?.data?.defaultProvider || '' });
+    if (targetProvider !== 'volcengine') return false;
+    const effectiveVoice = explicitVoice || String(capabilitiesCache?.data?.providers?.volcengine?.defaultVoice || '').trim();
+    if (effectiveVoice && !isVolcengineTts3Voice(effectiveVoice)) return false;
+    return true;
+  }
+
+  async function openBidirectionalTtsStream({ voice = activeVoice, rate = '', provider = activeTtsProvider, sampleRate = 16000, signal = null } = {}) {
+    if (!configured || !enableDirectSpeech) return null;
+    const effectiveVoice = String(voice || activeVoice || '').trim();
+    const targetProvider = inferDirectTtsProvider({ provider, voice: effectiveVoice, defaultProvider: capabilitiesCache?.data?.defaultProvider || '' });
+    if (targetProvider !== 'volcengine') return null;
+    if (effectiveVoice && !isVolcengineTts3Voice(effectiveVoice)) return null;
+    try {
+      const session = await directClient.openVolcengineTts3Bidirectional({ voice: effectiveVoice, rate, sampleRate, signal });
+      if (session) lastTtsProvider = 'volcengine';
+      return session;
+    } catch (err) {
+      if (err?.code === 'DIRECT_TOKEN_INCOMPLETE' || err?.code === 'SPEECH_CAPABILITY_UNAVAILABLE' || err?.code === 'WEBSOCKET_UNAVAILABLE' || err?.status === 404 || err?.status === 405 || err?.status === 501) return null;
+      throw err;
+    }
+  }
+
   async function issueToken({ provider = 'azure' } = {}) {
     if (!configured) {
       throw new Error('Hub Speech token issuance is not configured (missing hubUrl or authentication credentials).');
@@ -669,6 +634,8 @@ export function createHubSpeechProvider({
     const data = await res.json();
     const endpoint = String(data?.endpoint || '').trim();
     const ttsEndpoint = String(data?.ttsEndpoint || '').trim();
+    const tts3WsEndpoint = String(data?.tts3WsEndpoint || '').trim();
+    const tts3HttpEndpoint = String(data?.tts3HttpEndpoint || '').trim();
     const defaultVoice = String(data?.defaultVoice || '').trim();
     const defaultLanguage = String(data?.defaultLanguage || '').trim();
     const model = String(data?.model || '').trim();
@@ -677,6 +644,8 @@ export function createHubSpeechProvider({
       region: String(data?.region || ''),
       ...(endpoint ? { endpoint } : {}),
       ...(ttsEndpoint ? { ttsEndpoint } : {}),
+      ...(tts3WsEndpoint ? { tts3WsEndpoint } : {}),
+      ...(tts3HttpEndpoint ? { tts3HttpEndpoint } : {}),
       ...(defaultVoice ? { defaultVoice } : {}),
       ...(defaultLanguage ? { defaultLanguage } : {}),
       ...(model ? { model } : {}),
@@ -739,6 +708,8 @@ export function createHubSpeechProvider({
     transcribe,
     synthesize,
     synthesizeStream,
+    canOpenBidirectionalTtsStream,
+    openBidirectionalTtsStream,
     issueToken,
     getCapabilities,
     getCachedCapabilities,

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createDownlinkPacer } from './audioCodec.mjs';
+import { isVolcengineTts3Voice } from './volcengineTts3Ws.mjs';
 
 const OGG_CAPTURE = Buffer.from('OggS', 'ascii');
 const OPUS_HEAD = Buffer.from('OpusHead', 'ascii');
@@ -481,4 +482,313 @@ export async function streamDirectTtsToDevice({
     }
     encoder?.abort?.();
   }
+}
+
+export function canUseBidirectionalTts({ device, speechProvider, audioCodec = null, voice = '' } = {}) {
+  if (!device || device.audioFormat !== 'opus') return false;
+  if (!speechProvider?.configured || typeof speechProvider.openBidirectionalTtsStream !== 'function') return false;
+  if (audioCodec?.encodeAudioToOpus && typeof audioCodec.createPcmStreamEncoder !== 'function') {
+    return false;
+  }
+  if (typeof speechProvider.canOpenBidirectionalTtsStream === 'function') {
+    if (!speechProvider.canOpenBidirectionalTtsStream({ voice })) return false;
+  }
+  const ttsProv = String(speechProvider.getTtsProvider?.() || '').trim().toLowerCase();
+  if (ttsProv === 'azure') return false;
+  const effectiveVoice = String(voice || speechProvider.getVoice?.() || '').trim();
+  if (effectiveVoice && !isVolcengineTts3Voice(effectiveVoice)) return false;
+  return true;
+}
+
+/**
+ * Pre-warmed bidirectional TTS downlink session (Volcengine 3.0 WebSocket -> single live
+ * 60ms Opus encoder -> paced StackChan downlink). Opens the 3.0 WS while the LLM thinks,
+ * lazily spawns ffmpeg on first pushed text, and streams all sentences continuously over
+ * one persistent WebSocket.
+ */
+export function createBidirectionalTtsDownlinkSession({
+  device,
+  synthOpts = {},
+  speechProvider,
+  audioCodec = null,
+  volume = null,
+  pacer = null,
+  encodeFrame,
+  opusMsgType,
+  expectedAudioEpoch = null,
+  signal = null,
+  pacing = true,
+  prebufferFrames = 5,
+  onBeforeFirstPacket = null,
+  onFirstPacket = null,
+  onFallbackNeeded = null,
+  logger = console,
+} = {}) {
+  if (!canUseBidirectionalTts({ device, speechProvider, audioCodec, voice: synthOpts?.voice || '' })) return null;
+  const resolveExpectedEpoch = () => (typeof expectedAudioEpoch === 'function' ? expectedAudioEpoch() : expectedAudioEpoch);
+  const isStaleOrAborted = () => {
+    const exp = resolveExpectedEpoch();
+    return Boolean(signal?.aborted)
+      || (exp !== null && exp !== undefined && Number(device?.audioEpoch || 0) !== exp)
+      || device?.conn?.readyState !== 'open';
+  };
+  if (isStaleOrAborted()) return null;
+
+  const sampleRate = Math.max(8000, Math.min(48000, Math.floor(Number(device?.audioSampleRate) || 16000)));
+  const channels = Math.max(1, Math.min(2, Math.floor(Number(device?.audioChannels) || 1)));
+  const frameDurationMs = Math.max(10, Math.min(120, Math.floor(Number(device?.audioFrameDurationMs) || 60)));
+  const needsSoftwareVolume = device?.mcpSupported !== true && volume !== null && volume !== undefined;
+
+  const sessionAbort = new AbortController();
+  let wsSession = null;
+  let encoder = null;
+  let openDone = false;
+  let openUnavailable = false;
+  let openError = null;
+  let finishRequested = false;
+  let aborted = false;
+  let sentPackets = 0;
+  let firstTextAt = null;
+  let firstPacketMs = null;
+  let beforeHookRan = false;
+  let fallbackNotified = false;
+  let pumpPromise = null;
+  const preOpenTexts = [];
+
+  const notifyFallbackOnce = (err = null, { force = false } = {}) => {
+    if (fallbackNotified || (!force && aborted) || isStaleOrAborted() || sentPackets > 0 || beforeHookRan) return;
+    fallbackNotified = true;
+    try { onFallbackNeeded?.({ error: err }); } catch { /* ignore */ }
+  };
+
+  const teardownNow = (useInterrupt = false) => {
+    if (aborted) return;
+    aborted = true;
+    signal?.removeEventListener?.('abort', onExternalAbort);
+    if (!sessionAbort.signal.aborted) sessionAbort.abort(signal?.reason || new Error('Bidirectional TTS aborted'));
+    if (useInterrupt) wsSession?.interrupt?.();
+    else wsSession?.abort?.();
+    encoder?.abort?.();
+  };
+
+  const onExternalAbort = () => teardownNow(true);
+  if (signal) {
+    if (signal.aborted) teardownNow(true);
+    else signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  // Pre-warm the 3.0 WebSocket immediately while the LLM computes its first tokens (zero ffmpeg spawned yet).
+  const openPromise = Promise.resolve()
+    .then(() => speechProvider.openBidirectionalTtsStream({
+      ...synthOpts,
+      sampleRate,
+      signal: sessionAbort.signal,
+    }))
+    .then((session) => {
+      openDone = true;
+      if (!session || aborted || isStaleOrAborted()) {
+        session?.abort?.();
+        openUnavailable = true;
+        if (!aborted && !isStaleOrAborted()) notifyFallbackOnce(null);
+        return null;
+      }
+      wsSession = session;
+      while (preOpenTexts.length > 0 && !aborted) {
+        wsSession.sendText(preOpenTexts.shift());
+      }
+      if (finishRequested && !aborted) {
+        wsSession.finishInput();
+      }
+      return wsSession;
+    })
+    .catch((err) => {
+      openDone = true;
+      openError = err;
+      openUnavailable = true;
+      notifyFallbackOnce(err);
+      return null;
+    });
+
+  const activePacer = pacer || createDownlinkPacer({
+    frameDurationMs,
+    prebufferFrames,
+    pacing,
+  });
+  const useStackChanEnvelope = device?.usesStackChanFrames === true
+    || (device?.usesStackChanFrames !== false && device?.protocolVersion !== 1);
+  const sendPacket = (pkt) => {
+    if (useStackChanEnvelope && typeof encodeFrame === 'function') {
+      device.conn.sendBinary(encodeFrame(opusMsgType, pkt));
+    } else {
+      device.conn.sendBinary(pkt);
+    }
+  };
+
+  const startPumpIfNeeded = () => {
+    if (pumpPromise) return pumpPromise;
+    pumpPromise = (async () => {
+      try {
+        const session = await openPromise;
+        if (!session) {
+          if (aborted || isStaleOrAborted()) {
+            return { handled: true, fallbackNeeded: false, sentPackets: 0, firstPacketMs: null, error: null };
+          }
+          notifyFallbackOnce(openError);
+          return { handled: false, fallbackNeeded: true, sentPackets: 0, firstPacketMs: null, error: openError };
+        }
+        if (aborted || isStaleOrAborted()) {
+          session.interrupt?.();
+          return { handled: true, fallbackNeeded: false, sentPackets: 0, firstPacketMs: null, error: null };
+        }
+
+        const encOpts = {
+          sampleRate,
+          inputSampleRate: session.sampleRate || sampleRate,
+          channels,
+          inputChannels: session.channels || 1,
+          frameDurationMs,
+          ...(needsSoftwareVolume ? { volume } : {}),
+          signal: sessionAbort.signal,
+        };
+        encoder = typeof audioCodec?.createPcmStreamEncoder === 'function'
+          ? audioCodec.createPcmStreamEncoder(encOpts)
+          : createStreamingPcm16ToOpusEncoder(encOpts);
+
+        let producerError = null;
+        const feedPcm = (async () => {
+          try {
+            for await (const pcmChunk of session) {
+              if (aborted || isStaleOrAborted() || sessionAbort.signal.aborted) {
+                teardownNow(true);
+                return;
+              }
+              await encoder.writePcm(pcmChunk);
+            }
+            encoder.endInput();
+          } catch (err) {
+            if (!aborted && !sessionAbort.signal.aborted && !isStaleOrAborted()) {
+              producerError = err;
+            }
+            encoder.abort();
+          }
+        })();
+
+        try {
+          for await (const opusPkt of encoder) {
+            if (aborted || isStaleOrAborted()) {
+              teardownNow(true);
+              break;
+            }
+            if (!beforeHookRan) {
+              beforeHookRan = true;
+              if (typeof onBeforeFirstPacket === 'function') {
+                const proceed = await onBeforeFirstPacket();
+                if (proceed === false || aborted || isStaleOrAborted()) {
+                  teardownNow(true);
+                  break;
+                }
+              }
+            }
+            await activePacer.paceNext(sessionAbort.signal);
+            if (aborted || isStaleOrAborted()) {
+              teardownNow(true);
+              break;
+            }
+            if (sentPackets === 0) {
+              firstPacketMs = firstTextAt !== null ? Math.max(0, Date.now() - firstTextAt) : 0;
+              onFirstPacket?.({ firstPacketMs, provider: session.provider || 'volcengine' });
+            }
+            sendPacket(opusPkt);
+            sentPackets += 1;
+          }
+        } catch (encErr) {
+          const wasAborted = aborted;
+          teardownNow(true);
+          await feedPcm;
+          if (producerError) {
+            if (sentPackets === 0 && !beforeHookRan) {
+              logger?.warn?.(`[stackchan-gateway] bidirectional 3.0 WS failed before audio, falling back: ${producerError?.message || producerError}`);
+              notifyFallbackOnce(producerError, { force: !wasAborted });
+              return { handled: false, fallbackNeeded: true, sentPackets: 0, firstPacketMs: null, error: producerError };
+            }
+            return { handled: true, fallbackNeeded: false, sentPackets, firstPacketMs, error: producerError };
+          }
+          if (sentPackets === 0 && !beforeHookRan && (encErr?.code === 'ENOENT' || encErr?.code === 'FFMPEG_STREAM_ERROR')) {
+            logger?.warn?.(`[stackchan-gateway] bidirectional streaming TTS encoder unavailable, falling back: ${encErr?.message || encErr}`);
+            notifyFallbackOnce(null, { force: !wasAborted });
+            return { handled: false, fallbackNeeded: true, sentPackets: 0, firstPacketMs: null, error: null };
+          }
+          return { handled: true, fallbackNeeded: false, sentPackets, firstPacketMs, error: encErr };
+        }
+
+        await feedPcm;
+        if (producerError) {
+          // Any pre-audio 3.0 WS failure (WS_CLOSED, ETIMEDOUT, WS_SEND_ERROR, auth/forbidden, empty audio)
+          // falls back cleanly in order to HTTP streaming / buffered TTS so the user never gets silence.
+          if (sentPackets === 0 && !beforeHookRan) {
+            logger?.warn?.(`[stackchan-gateway] bidirectional 3.0 WS failed before audio (${producerError?.code || 'ERR'}), falling back: ${producerError?.message || producerError}`);
+            notifyFallbackOnce(producerError);
+            return { handled: false, fallbackNeeded: true, sentPackets: 0, firstPacketMs: null, error: producerError };
+          }
+          if (sentPackets > 0) {
+            logger?.warn?.(`[stackchan-gateway] bidirectional 3.0 TTS interrupted after ${sentPackets} packet(s): ${producerError?.message || producerError}`);
+            return { handled: true, fallbackNeeded: false, sentPackets, firstPacketMs, error: null };
+          }
+          return { handled: true, fallbackNeeded: false, sentPackets: 0, firstPacketMs, error: producerError };
+        }
+        if (sentPackets === 0 && !beforeHookRan && !aborted && !isStaleOrAborted()) {
+          notifyFallbackOnce(null);
+          return { handled: false, fallbackNeeded: true, sentPackets: 0, firstPacketMs: null, error: null };
+        }
+        return { handled: true, fallbackNeeded: false, sentPackets, firstPacketMs, error: null };
+      } finally {
+        signal?.removeEventListener?.('abort', onExternalAbort);
+        encoder?.abort?.();
+        wsSession?.abort?.();
+      }
+    })();
+    return pumpPromise;
+  };
+
+  function pushText(text) {
+    const clean = String(text || '').trim();
+    if (!clean || aborted || finishRequested || isStaleOrAborted()) return false;
+    if (openDone && (openUnavailable || !wsSession || wsSession.isClosed())) return false;
+    if (firstTextAt === null) firstTextAt = Date.now();
+    if (wsSession) {
+      if (!wsSession.sendText(clean)) return false;
+    } else {
+      preOpenTexts.push(clean);
+    }
+    startPumpIfNeeded();
+    return true;
+  }
+
+  async function finish() {
+    finishRequested = true;
+    if (firstTextAt === null) {
+      teardownNow(false);
+      await openPromise;
+      signal?.removeEventListener?.('abort', onExternalAbort);
+      return { handled: false, fallbackNeeded: false, sentPackets: 0, firstPacketMs: null, error: null };
+    }
+    if (wsSession && !aborted) {
+      wsSession.finishInput();
+    }
+    return startPumpIfNeeded();
+  }
+
+  return {
+    pushText,
+    finish,
+    interrupt: () => teardownNow(true),
+    abort: () => teardownNow(false),
+    waitSettled: async () => {
+      if (pumpPromise) await pumpPromise;
+      else await openPromise;
+    },
+    hasSentText: () => firstTextAt !== null,
+    getSentPackets: () => sentPackets,
+    isUnavailable: () => openDone && (openUnavailable || !wsSession || wsSession.isClosed()),
+  };
 }

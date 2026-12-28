@@ -55,6 +55,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/visionBuffer.mjs',
   'src/voiceCommands.mjs',
   'src/volcengineStreamingAsr.mjs',
+  'src/volcengineTts3Ws.mjs',
   'src/werewolfBridge.mjs',
   'src/werewolfClient.mjs',
   'src/wsServer.mjs',

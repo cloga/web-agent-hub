@@ -302,3 +302,66 @@ export function syncDiagnosticsLastError(lastDiagnostics) {
   lastDiagnostics.lastError = next;
   return next;
 }
+
+export function wrapPcm16AsWav(pcmBuffer, { sampleRate = 16000, channels = 1, bitsPerSample = 16 } = {}) {
+  const pcm = Buffer.isBuffer(pcmBuffer) ? pcmBuffer : Buffer.from(pcmBuffer || []);
+  const sr = Math.floor(Number(sampleRate));
+  const ch = Math.floor(Number(channels));
+  const bps = Math.floor(Number(bitsPerSample));
+  if (!Number.isFinite(sr) || sr <= 0) throw new Error('Invalid sampleRate.');
+  if (!Number.isFinite(ch) || ch <= 0) throw new Error('Invalid channels.');
+  if (!Number.isFinite(bps) || bps <= 0 || bps % 8 !== 0) throw new Error('Invalid bitsPerSample.');
+
+  const blockAlign = ch * (bps / 8);
+  const byteRate = sr * blockAlign;
+  const dataSize = pcm.length;
+  const header = Buffer.alloc(44);
+
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(ch, 22);
+  header.writeUInt32LE(sr, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bps, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(dataSize, 40);
+
+  return Buffer.concat([header, pcm]);
+}
+
+export function escapeSsml(text) {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export function buildAzureSsml(
+  text,
+  { voice = 'zh-CN-XiaoxiaoNeural', lang = 'zh-CN', style = '', rate = '' } = {},
+) {
+  let inner = escapeSsml(text);
+  const cleanRate = String(rate || '').trim();
+  const cleanStyle = String(style || '').trim();
+
+  if (cleanRate) {
+    inner = `<prosody rate="${escapeSsml(cleanRate)}">${inner}</prosody>`;
+  }
+  if (cleanStyle) {
+    inner = `<mstts:express-as style="${escapeSsml(cleanStyle)}">${inner}</mstts:express-as>`;
+  }
+
+  return (
+    `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" ` +
+    `xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="${escapeSsml(lang)}">` +
+    `<voice name="${escapeSsml(voice)}">${inner}</voice>` +
+    `</speak>`
+  );
+}
