@@ -318,6 +318,7 @@ export function buildOrdinaryDirectChatTools(bridge, {
   member = null,
   executionMode = 'hitl',
   isRelayOnly = false,
+  workspaceDir = '',
   signal = null,
   onTool = null,
   buildGetHostTelemetryTool = null,
@@ -326,7 +327,7 @@ export function buildOrdinaryDirectChatTools(bridge, {
   if (!isRelayOnly) {
     tools.push(buildHandoffToChiefTool(bridge, { sessionId, turnId, participantId, member, executionMode, signal, onTool }));
     tools.push(buildReadChiefHandoffResultTool(bridge, { sessionId, signal, onTool }));
-    tools.push(...buildDeviceSensoryTools(bridge, { sessionId, onTool }));
+    tools.push(...buildDeviceSensoryTools(bridge, { sessionId, turnId, workspaceDir, signal, onTool }));
   }
   tools.push(buildReadSessionReferenceTool(bridge, { sessionId, onTool }));
   if (typeof buildGetHostTelemetryTool === 'function') {

@@ -1,3 +1,5 @@
+import { materializeAttachments } from '../attachments.mjs';
+
 export const DEVICE_SENSORY_TOOL_NAMES = Object.freeze([
   'list_devices',
   'device_take_photo',
@@ -95,7 +97,52 @@ function summarizeWerewolfGame(game) {
   };
 }
 
-export function buildDeviceSensoryTools(bridge, { sessionId, onTool = null } = {}) {
+function sleepWithAbort(ms, signal = null) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) { resolve(); return; }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function waitForDeviceCommandResult(bridge, {
+  sessionId,
+  deviceId,
+  commandId,
+  timeoutMs = 18_000,
+  pollIntervalMs = 400,
+  signal = null,
+}) {
+  const deadline = Date.now() + Math.max(1000, Number(timeoutMs) || 18_000);
+  const query = new URLSearchParams({ sessionId });
+  const url = `/api/devices/${encodeURIComponent(deviceId)}/commands/${encodeURIComponent(commandId)}?${query.toString()}`;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) return { ok: false, status: 'aborted', error: 'Capture aborted.' };
+    const res = await bridge._hubApiRequest('GET', url, null, { timeoutMs: 8_000 });
+    if (res?.ok && res.data?.ok === true && res.data.status === 'completed') {
+      return { ok: true, status: 'completed', result: res.data.result || {} };
+    }
+    await sleepWithAbort(pollIntervalMs, signal);
+  }
+  return { ok: false, status: 'timeout', error: 'Timed out waiting for device camera capture result.' };
+}
+
+export function buildDeviceSensoryTools(bridge, {
+  sessionId,
+  turnId = '',
+  workspaceDir = '',
+  signal = null,
+  onTool = null,
+  photoWaitTimeoutMs = 18_000,
+  photoPollIntervalMs = 400,
+} = {}) {
   const sid = String(sessionId || '').trim();
   if (!sid) return [];
   const notify = (text) => { if (typeof onTool === 'function') onTool(text); };
@@ -127,7 +174,7 @@ export function buildDeviceSensoryTools(bridge, { sessionId, onTool = null } = {
     },
     {
       name: 'device_take_photo',
-      description: 'Trigger a connected StackChan robot or camera device to capture a fresh real-time photo and upload it as an image attachment to the current chat session (does not start a new turn).',
+      description: 'Trigger a connected StackChan robot or camera device to capture a fresh real-time photo, wait for the JPEG upload, and download it locally to localPath in the current workspace. Always inspect localPath with the view tool before answering or acting on what the camera sees.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -137,13 +184,86 @@ export function buildDeviceSensoryTools(bridge, { sessionId, onTool = null } = {
         },
       },
       async execute({ deviceId = '', question = '' } = {}) {
-        notify('触发外设摄像头拍照…');
-        return dispatchDeviceCommand(bridge, {
+        notify('触发外设摄像头拍照并等待画面回传…');
+        const dispatched = await dispatchDeviceCommand(bridge, {
           sessionId: sid,
           deviceId,
           action: 'capture_photo',
           payload: { sessionId: sid, uploadToHub: true, ...(question ? { question: String(question).slice(0, 120) } : {}) },
         });
+        if (!dispatched.ok) return dispatched;
+        if (!dispatched.deviceOnline) {
+          return {
+            ok: false,
+            deviceId: dispatched.deviceId,
+            commandId: dispatched.commandId,
+            deviceOnline: false,
+            error: 'Target camera device is currently offline.',
+          };
+        }
+        if (!dispatched.commandId) return dispatched;
+
+        const waited = await waitForDeviceCommandResult(bridge, {
+          sessionId: sid,
+          deviceId: dispatched.deviceId,
+          commandId: dispatched.commandId,
+          timeoutMs: photoWaitTimeoutMs,
+          pollIntervalMs: photoPollIntervalMs,
+          signal,
+        });
+        if (!waited.ok) {
+          return {
+            ok: false,
+            deviceId: dispatched.deviceId,
+            commandId: dispatched.commandId,
+            status: waited.status,
+            error: waited.error,
+          };
+        }
+        const cmdRes = waited.result || {};
+        const attachments = Array.isArray(cmdRes.attachments) ? cmdRes.attachments : [];
+        const frameCount = typeof cmdRes.frameCount === 'number' ? cmdRes.frameCount : attachments.length;
+        if (cmdRes.ok === false || frameCount === 0 || attachments.length === 0) {
+          return {
+            ok: false,
+            deviceId: dispatched.deviceId,
+            commandId: dispatched.commandId,
+            frameCount,
+            error: cmdRes.error || 'Camera did not return a JPEG frame. Ensure the StackChan hardware is connected and camera is enabled.',
+          };
+        }
+
+        let staged = [];
+        if (workspaceDir && bridge?.hubUrl && bridge?.hostToken) {
+          try {
+            staged = await materializeAttachments({
+              attachments,
+              hubUrl: bridge.hubUrl,
+              authHeaders: { 'X-Hub-Host-Token': bridge.hostToken },
+              workspaceDir,
+              turnId: turnId || `photo_${Date.now()}`,
+              ...(typeof bridge.fetchImpl === 'function' ? { fetchImpl: bridge.fetchImpl } : {}),
+              logger: bridge.logger || console,
+            });
+          } catch (err) {
+            bridge?.logger?.warn?.(`[device_take_photo] local staging failed: ${err?.message || err}`);
+          }
+        }
+        const localPaths = staged.map((s) => s.localPath).filter(Boolean);
+        return {
+          ok: true,
+          deviceId: dispatched.deviceId,
+          commandId: dispatched.commandId,
+          frameCount,
+          attachments,
+          ...(localPaths.length > 0
+            ? {
+                localPath: localPaths[0],
+                localPaths,
+                hint: 'Photo downloaded to localPath. Call the view tool on localPath to inspect the real-time image before answering or acting.',
+              }
+            : {}),
+        };
       },
     },
     {

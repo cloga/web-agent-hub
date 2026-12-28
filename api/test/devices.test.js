@@ -766,4 +766,128 @@ test('host-session Werewolf tool flow creates game, binds StackChan with scoped 
   assert.equal(afterUnbind.status, 401);
 });
 
+test('capture_photo grants single-session attachment upload and round-trips commandResults via GET /commands/{commandId}', async (t) => {
+  const { handleGetDeviceCommandResult } = require('../src/functions/devices');
+  const { handleUploadAttachment } = require('../src/functions/attachments');
+  const prevSecret = process.env.HUB_SESSION_SECRET;
+  const prevMembers = process.env.HUB_MEMBERS_JSON;
+  const prevHostTokens = process.env.HUB_HOST_TOKENS_JSON;
+  process.env.HUB_SESSION_SECRET = 'camera-mcp-secret-0123456789abcdef';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    { memberId: 'owner', displayName: 'Owner', role: 'owner', passcode: 'pass' },
+  ]);
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({
+    'agent-host': 'tok-agent',
+    'dell-relay': 'tok-relay',
+  });
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => {
+    resetStoreForTest(null);
+    if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET; else process.env.HUB_SESSION_SECRET = prevSecret;
+    if (prevMembers === undefined) delete process.env.HUB_MEMBERS_JSON; else process.env.HUB_MEMBERS_JSON = prevMembers;
+    if (prevHostTokens === undefined) delete process.env.HUB_HOST_TOKENS_JSON; else process.env.HUB_HOST_TOKENS_JSON = prevHostTokens;
+  });
+
+  const agentHeaders = { 'x-hub-host-token': 'tok-agent' };
+  const relayHeaders = { 'x-hub-host-token': 'tok-relay' };
+  const targetSession = await store.createSession({ memberId: 'owner', hostId: 'agent-host', title: 'Desk Check' });
+  const otherSession = await store.createSession({ memberId: 'owner', hostId: 'agent-host', title: 'Other Chat' });
+
+  await recordDeviceHeartbeat(store, {
+    hostId: 'dell-relay',
+    body: { deviceId: 'stackchan-dell', displayName: 'StackChan (dell LAN)', kind: 'stackchan', role: 'relay', lanUrl: 'http://192.168.1.50:18790' },
+  });
+
+  // Before capture_photo, unbound relay cannot upload to targetSession
+  const jpegBase64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]).toString('base64');
+  const deniedBefore = await handleUploadAttachment({
+    headers: relayHeaders,
+    params: { sessionId: targetSession.sessionId },
+    json: async () => ({ filename: 'photo.jpg', mime: 'image/jpeg', dataBase64: jpegBase64 }),
+  });
+  assert.equal(deniedBefore.status, 403);
+
+  // Dispatch capture_photo from agent-host for targetSession
+  const cmdRes = await handlePostDeviceCommand({
+    headers: agentHeaders,
+    params: { deviceId: 'stackchan-dell' },
+    json: async () => ({ sessionId: targetSession.sessionId, action: 'capture_photo', payload: { question: 'desk' } }),
+  });
+  assert.equal(cmdRes.status, 202);
+  const commandId = cmdRes.jsonBody.command.commandId;
+
+  // Status starts as pending
+  const pendingRes = await handleGetDeviceCommandResult({
+    headers: agentHeaders,
+    params: { deviceId: 'stackchan-dell', commandId },
+    url: `http://localhost/api/devices/stackchan-dell/commands/${commandId}?sessionId=${targetSession.sessionId}`,
+  });
+  assert.equal(pendingRes.status, 200);
+  assert.equal(pendingRes.jsonBody.status, 'pending');
+
+  // Relay drains command -> status becomes in_progress
+  const hbDrain = await handlePostDeviceHeartbeat({
+    headers: relayHeaders,
+    json: async () => ({ deviceId: 'stackchan-dell', role: 'relay', lanUrl: 'http://192.168.1.50:18790' }),
+  });
+  assert.equal(hbDrain.status, 200);
+  assert.equal(hbDrain.jsonBody.commands.length, 1);
+  assert.equal(hbDrain.jsonBody.commands[0].commandId, commandId);
+
+  const inProgressRes = await handleGetDeviceCommandResult({
+    headers: agentHeaders,
+    params: { deviceId: 'stackchan-dell', commandId },
+    url: `http://localhost/api/devices/stackchan-dell/commands/${commandId}?sessionId=${targetSession.sessionId}`,
+  });
+  assert.equal(inProgressRes.status, 200);
+  assert.equal(inProgressRes.jsonBody.status, 'in_progress');
+
+  // Relay can upload JPEG to targetSession (via captureUploadGrant), but NOT to otherSession
+  const otherDenied = await handleUploadAttachment({
+    headers: relayHeaders,
+    params: { sessionId: otherSession.sessionId },
+    json: async () => ({ filename: 'photo.jpg', mime: 'image/jpeg', dataBase64: jpegBase64 }),
+  });
+  assert.equal(otherDenied.status, 403);
+
+  const uploadOk = await handleUploadAttachment({
+    headers: relayHeaders,
+    params: { sessionId: targetSession.sessionId },
+    json: async () => ({ filename: 'desk.jpg', mime: 'image/jpeg', dataBase64: jpegBase64 }),
+  });
+  assert.equal(uploadOk.status, 201);
+  assert.match(uploadOk.jsonBody.url, /^\/api\/attachments\/owner\//);
+
+  // Relay reports commandResults in follow-up heartbeat -> GET /commands/{commandId} returns completed + attachments
+  const hbAck = await handlePostDeviceHeartbeat({
+    headers: relayHeaders,
+    json: async () => ({
+      deviceId: 'stackchan-dell',
+      role: 'relay',
+      lanUrl: 'http://192.168.1.50:18790',
+      commandResults: [{
+        commandId,
+        action: 'capture_photo',
+        ok: true,
+        frameCount: 1,
+        sessionId: targetSession.sessionId,
+        attachments: [{ attachmentId: uploadOk.jsonBody.attachmentId, filename: 'desk.jpg', mime: 'image/jpeg', size: 8, url: uploadOk.jsonBody.url }],
+      }],
+    }),
+  });
+  assert.equal(hbAck.status, 200);
+
+  const doneRes = await handleGetDeviceCommandResult({
+    headers: agentHeaders,
+    params: { deviceId: 'stackchan-dell', commandId },
+    url: `http://localhost/api/devices/stackchan-dell/commands/${commandId}?sessionId=${targetSession.sessionId}`,
+  });
+  assert.equal(doneRes.status, 200);
+  assert.equal(doneRes.jsonBody.status, 'completed');
+  assert.equal(doneRes.jsonBody.result.ok, true);
+  assert.equal(doneRes.jsonBody.result.frameCount, 1);
+  assert.equal(doneRes.jsonBody.result.attachments[0].url, uploadOk.jsonBody.url);
+});
+
 

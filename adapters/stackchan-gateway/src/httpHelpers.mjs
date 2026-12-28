@@ -200,22 +200,36 @@ function extractJpegFromUpload(rawBuf, contentType = '') {
   if (!rawBuf || rawBuf.length < 4) return null;
   if (rawBuf[0] === 0xff && rawBuf[1] === 0xd8) return rawBuf;
   const boundaryMatch = String(contentType || '').match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
-  if (!boundaryMatch) return null;
-  const boundary = Buffer.from(`--${boundaryMatch[1] || boundaryMatch[2]}`, 'utf8');
-  let pos = rawBuf.indexOf(boundary);
-  while (pos >= 0) {
-    const nextPos = rawBuf.indexOf(boundary, pos + boundary.length);
-    if (nextPos < 0) break;
-    const part = rawBuf.subarray(pos + boundary.length, nextPos);
-    const sepIdx = part.indexOf(Buffer.from('\r\n\r\n'));
-    if (sepIdx >= 0) {
-      let body = part.subarray(sepIdx + 4);
-      if (body.length >= 2 && body[body.length - 2] === 0x0d && body[body.length - 1] === 0x0a) {
-        body = body.subarray(0, body.length - 2);
+  if (boundaryMatch) {
+    const boundary = Buffer.from(`--${boundaryMatch[1] || boundaryMatch[2]}`, 'utf8');
+    let pos = rawBuf.indexOf(boundary);
+    while (pos >= 0) {
+      const nextPos = rawBuf.indexOf(boundary, pos + boundary.length);
+      if (nextPos < 0) break;
+      const part = rawBuf.subarray(pos + boundary.length, nextPos);
+      let sepIdx = part.indexOf(Buffer.from('\r\n\r\n'));
+      let sepLen = 4;
+      if (sepIdx < 0) {
+        sepIdx = part.indexOf(Buffer.from('\n\n'));
+        sepLen = 2;
       }
-      if (body.length >= 4 && body[0] === 0xff && body[1] === 0xd8) return Buffer.from(body);
+      if (sepIdx >= 0) {
+        let body = part.subarray(sepIdx + sepLen);
+        if (body.length >= 2 && body[body.length - 2] === 0x0d && body[body.length - 1] === 0x0a) {
+          body = body.subarray(0, body.length - 2);
+        } else if (body.length >= 1 && body[body.length - 1] === 0x0a) {
+          body = body.subarray(0, body.length - 1);
+        }
+        if (body.length >= 4 && body[0] === 0xff && body[1] === 0xd8) return Buffer.from(body);
+      }
+      pos = nextPos;
     }
-    pos = nextPos;
+  }
+  // Fallback: locate embedded JPEG SOI (FF D8 FF) .. EOI (FF D9) in non-standard firmware multipart bodies
+  const soi = rawBuf.indexOf(Buffer.from([0xff, 0xd8, 0xff]));
+  if (soi >= 0) {
+    const eoi = rawBuf.lastIndexOf(Buffer.from([0xff, 0xd9]));
+    if (eoi > soi + 4) return Buffer.from(rawBuf.subarray(soi, eoi + 2));
   }
   return null;
 }

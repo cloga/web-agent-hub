@@ -55,6 +55,7 @@ export function createVisionRingBuffer({
   now = () => Date.now(),
 } = {}) {
   const frames = [];
+  const waiters = new Set();
   let totalBytes = 0;
 
   const prune = (currentTs = now()) => {
@@ -107,6 +108,9 @@ export function createVisionRingBuffer({
     frames.push(entry);
     totalBytes += entry.size;
     prune(ts);
+    for (const notify of waiters) {
+      try { notify(); } catch { /* ignore */ }
+    }
 
     if (typeof onChange === 'function' && prevEntry && changeScore >= changeThreshold) {
       try {
@@ -180,9 +184,33 @@ export function createVisionRingBuffer({
     totalBytes = 0;
   };
 
+  const waitForFrame = (sinceTs, { seconds = 15, maxFrames: limit = 4, timeoutMs = 12_000 } = {}) => {
+    const check = () => sampleFrames({ seconds, maxFrames: limit }).filter((f) => f.ts >= sinceTs);
+    const immediate = check();
+    if (immediate.length > 0) return Promise.resolve(immediate);
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (found) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        waiters.delete(onPush);
+        resolve(found);
+      };
+      const onPush = () => {
+        const fresh = check();
+        if (fresh.length > 0) done(fresh);
+      };
+      waiters.add(onPush);
+      const timer = setTimeout(() => done(check()), Math.max(200, Number(timeoutMs) || 12_000));
+      timer.unref?.();
+    });
+  };
+
   return {
     push,
     sampleFrames,
+    waitForFrame,
     latest,
     stats,
     clear,

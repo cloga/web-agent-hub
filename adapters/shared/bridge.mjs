@@ -2692,7 +2692,7 @@ export class WebAgentHubBridge {
         hubTools.push(buildGetHostTelemetryTool(this, { sessionId, onTool: emitTool }));
       }
       if (!watchBatchReport && ordinaryDirectChat && !payload.sessionRole && env[TRUSTED_INTERACTIVE_START] === true && executionMode !== 'no_tools') {
-        hubTools.push(...buildOrdinaryDirectChatTools(this, { sessionId, turnId, participantId, member, executionMode, isRelayOnly, signal: abortController.signal, onTool: emitTool, buildGetHostTelemetryTool }));
+        hubTools.push(...buildOrdinaryDirectChatTools(this, { sessionId, turnId, participantId, member, executionMode, isRelayOnly, workspaceDir, signal: abortController.signal, onTool: emitTool, buildGetHostTelemetryTool }));
       }
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext);
       activeState.githubProfileId = githubContext?.profileId || '';
