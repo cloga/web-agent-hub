@@ -15,6 +15,167 @@ function normalizeLastDiagnostics(diag) {
   };
 }
 
+function truncateText(value, maxLen = 200) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, maxLen);
+}
+
+function toNonNegInt(value, fallback = 0) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
+export function buildUpdateStatusSnapshot(raw) {
+  if (typeof raw === 'string') {
+    const s = truncateText(raw, 80);
+    return s || null;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  if (raw.state !== undefined && raw.state !== null) {
+    const state = truncateText(String(raw.state), 40);
+    if (state) out.state = state;
+  }
+  if (raw.currentSha !== undefined && raw.currentSha !== null) {
+    out.currentSha = truncateText(String(raw.currentSha), 64);
+  }
+  if (raw.failedSha !== undefined && raw.failedSha !== null) {
+    out.failedSha = truncateText(String(raw.failedSha), 64);
+  }
+  const rawErr = raw.lastError !== undefined ? raw.lastError : raw.error;
+  if (rawErr !== undefined && rawErr !== null) {
+    out.lastError = truncateText(String(rawErr), 240);
+  }
+  if (raw.lastCheckedAt !== undefined && raw.lastCheckedAt !== null) {
+    out.lastCheckedAt = truncateText(String(raw.lastCheckedAt), 40);
+  }
+  const rawUpdatedAt = raw.lastUpdatedAt !== undefined ? raw.lastUpdatedAt : raw.updatedAt;
+  if (rawUpdatedAt !== undefined && rawUpdatedAt !== null) {
+    out.lastUpdatedAt = truncateText(String(rawUpdatedAt), 40);
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+export function buildAudioFrontendSnapshot(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const hp = Number(raw.highpassHz);
+  return {
+    denoiseAvailable: Boolean(raw.denoiseAvailable),
+    denoiseBackend: truncateText(String(raw.denoiseBackend || ''), 40),
+    vadAvailable: Boolean(raw.vadAvailable),
+    vadBackend: truncateText(String(raw.vadBackend || ''), 40),
+    highpassHz: Number.isFinite(hp) && hp >= 0 ? Math.min(2000, Math.floor(hp)) : 0,
+  };
+}
+
+function getRecentAsrEntries(status, gateway) {
+  if (gateway?.asrTelemetry && typeof gateway.asrTelemetry.getRecent === 'function') {
+    try {
+      const entries = gateway.asrTelemetry.getRecent(20);
+      if (Array.isArray(entries)) return entries;
+    } catch { /* ignore */ }
+  }
+  if (Array.isArray(status?.asrTelemetry?.recent)) {
+    return status.asrTelemetry.recent.slice(0, 20);
+  }
+  if (typeof gateway?.getDiagnostics === 'function') {
+    try {
+      const diag = gateway.getDiagnostics({ logLimit: 1, asrLimit: 20 });
+      if (Array.isArray(diag?.asrTelemetry?.recent)) return diag.asrTelemetry.recent;
+    } catch { /* ignore */ }
+  }
+  return [];
+}
+
+function countConsecutiveAsrFailures(recent) {
+  if (!Array.isArray(recent) || recent.length === 0) return 0;
+  // asrTelemetry.getRecent() returns newest-first; detect oldest-first mocks via timestamps
+  let newestFirst = true;
+  if (recent.length >= 2) {
+    const firstMs = Date.parse(recent[0]?.ts || '');
+    const lastMs = Date.parse(recent[recent.length - 1]?.ts || '');
+    if (Number.isFinite(firstMs) && Number.isFinite(lastMs) && firstMs < lastMs) {
+      newestFirst = false;
+    }
+  }
+  const ordered = newestFirst ? recent : [...recent].reverse();
+  let count = 0;
+  for (const entry of ordered) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.ok === false) count += 1;
+    else break;
+  }
+  return count;
+}
+
+export function buildAsrHealthSnapshot(status, gateway) {
+  const summary = status?.asrTelemetry && typeof status.asrTelemetry === 'object' && !Array.isArray(status.asrTelemetry)
+    ? status.asrTelemetry
+    : null;
+  const recent = getRecentAsrEntries(status, gateway);
+  const lastSttError = status?.lastDiagnostics?.lastSttError ?? null;
+  if (!summary && recent.length === 0 && !lastSttError) return null;
+
+  let consecutiveFailures = 0;
+  if (recent.length > 0) {
+    consecutiveFailures = countConsecutiveAsrFailures(recent);
+  } else if (summary?.consecutiveFailures !== undefined && summary?.consecutiveFailures !== null) {
+    consecutiveFailures = toNonNegInt(summary.consecutiveFailures, 0);
+  }
+
+  let lastFailedEntry = null;
+  if (recent.length > 0) {
+    let newestFirst = true;
+    if (recent.length >= 2) {
+      const firstMs = Date.parse(recent[0]?.ts || '');
+      const lastMs = Date.parse(recent[recent.length - 1]?.ts || '');
+      if (Number.isFinite(firstMs) && Number.isFinite(lastMs) && firstMs < lastMs) newestFirst = false;
+    }
+    const ordered = newestFirst ? recent : [...recent].reverse();
+    lastFailedEntry = ordered.find((e) => e && typeof e === 'object' && e.ok === false) || null;
+  } else if (summary?.lastAsr && typeof summary.lastAsr === 'object' && summary.lastAsr.ok === false) {
+    lastFailedEntry = summary.lastAsr;
+  }
+
+  const sttErrMsg = typeof lastSttError === 'string'
+    ? lastSttError
+    : (lastSttError && typeof lastSttError === 'object' ? (lastSttError.message || lastSttError.code || '') : '');
+  const lastError = truncateText(
+    String(sttErrMsg || lastFailedEntry?.reason || lastFailedEntry?.errorCode || ''),
+    240,
+  );
+  const lastProvider = truncateText(
+    String(
+      lastFailedEntry?.provider
+      || (lastSttError && typeof lastSttError === 'object' ? lastSttError.provider : '')
+      || summary?.lastAsr?.provider
+      || status?.asrProvider
+      || status?.speechProvider
+      || '',
+    ),
+    40,
+  );
+  const lastFailedAt = truncateText(
+    String(
+      lastFailedEntry?.ts
+      || (lastSttError && typeof lastSttError === 'object' ? lastSttError.at : '')
+      || '',
+    ),
+    40,
+  );
+
+  return {
+    total: toNonNegInt(summary?.total, recent.length),
+    ok: toNonNegInt(summary?.ok, recent.filter((e) => e && e.ok === true).length),
+    failed: toNonNegInt(summary?.failed, recent.filter((e) => e && e.ok === false).length),
+    consecutiveFailures,
+    lastError,
+    lastProvider,
+    lastFailedAt,
+  };
+}
+
 export function createHubDeviceSync({
   hubUrl = '',
   hostToken = '',
@@ -219,6 +380,9 @@ export function createHubDeviceSync({
       const hasLocalBinding = Boolean(status?.computeBinding?.hostId || status?.activeSession?.sessionId);
       const needsConfigRestore = !configRestored && !hasLocalBinding;
       const resultsToSend = pendingCommandResults.slice(0, 8);
+      const audioFrontend = buildAudioFrontendSnapshot(status?.audioFrontend);
+      const asrHealth = buildAsrHealthSnapshot(status, gateway);
+      const updateStatus = buildUpdateStatusSnapshot(status?.updateStatus);
       const body = {
         deviceId: resolvedDeviceId,
         displayName: resolvedDisplayName,
@@ -242,14 +406,16 @@ export function createHubDeviceSync({
         volume: status?.volume ?? null,
         voiceCommands: status?.voiceCommands || null,
         telemetry: status?.telemetry || null,
+        audioFrontend,
+        asrHealth,
         diagnostics: {
-          audioFrontend: status?.audioFrontend || null,
+          audioFrontend,
           lastDiagnostics: normalizeLastDiagnostics(status?.lastDiagnostics),
           asrTelemetry: status?.asrTelemetry || null,
           e2eTelemetry: status?.e2eTelemetry || null,
         },
         cachedFirmware: status?.cachedFirmware ?? null,
-        updateStatus: status?.updateStatus ?? null,
+        updateStatus,
         ...(needsConfigRestore ? { needsConfigRestore: true } : {}),
         ...(resultsToSend.length > 0 ? { commandResults: resultsToSend } : {}),
       };

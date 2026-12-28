@@ -28,6 +28,37 @@ function readPackageVersion(dir, fallback = '0.1.0') {
   }
 }
 
+function isPathInside(parentDir, childPath) {
+  const rel = path.relative(parentDir, childPath);
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function loadPersistedActiveRelease(resolvedStateDir) {
+  const activeStateFile = path.join(resolvedStateDir, 'active.json');
+  try {
+    if (!fs.existsSync(activeStateFile)) return null;
+    const raw = JSON.parse(fs.readFileSync(activeStateFile, 'utf8'));
+    if (!raw || typeof raw !== 'object' || typeof raw.activeDir !== 'string' || !raw.activeDir.trim()) {
+      return null;
+    }
+    const candidateDir = path.resolve(raw.activeDir);
+    if (!isPathInside(resolvedStateDir, candidateDir)) return null;
+    const entryPath = path.join(candidateDir, 'src', 'index.mjs');
+    if (!fs.existsSync(entryPath) || !fs.statSync(entryPath).isFile()) return null;
+    const realStateDir = fs.realpathSync(resolvedStateDir);
+    const realCandidateDir = fs.realpathSync(candidateDir);
+    const realEntryPath = fs.realpathSync(entryPath);
+    if (!isPathInside(realStateDir, realCandidateDir)) return null;
+    if (!isPathInside(realCandidateDir, realEntryPath)) return null;
+    const rawSha = String(raw.activeSha || '').trim().toLowerCase();
+    const activeSha = SHA256_RE.test(rawSha) ? rawSha : '';
+    const activeVersion = String(raw.activeVersion || readPackageVersion(candidateDir)).trim();
+    return { activeDir: candidateDir, activeSha, activeVersion };
+  } catch {
+    return null;
+  }
+}
+
 export function unpackGatewayBundle(bundleBuffer, targetDir) {
   if (!Buffer.isBuffer(bundleBuffer) && !(bundleBuffer instanceof Uint8Array)) {
     throw new Error('Bundle must be a Buffer or Uint8Array');
@@ -71,19 +102,27 @@ export function unpackGatewayBundle(bundleBuffer, targetDir) {
 export function createGatewaySupervisor({
   manifestUrl = '', currentDir = DEFAULT_GATEWAY_DIR, stateDir = DEFAULT_STATE_DIR,
   currentVersion = '', currentSha = '', pollIntervalMs = 5 * 60_000, crashWindowMs = 10_000,
-  otaDrainTimeoutMs = 120_000,
+  otaDrainTimeoutMs = 120_000, initialCheckDelayMs = 5000,
+  maxRapidCrashes = 5, onFatalExit = null,
+  stopTimeoutMs = 5000, killWaitMs = 2000,
+  restartBackoffBaseMs = 1000, restartBackoffMaxMs = 15_000,
   fetchImpl = globalThis.fetch, spawnImpl = null, env = process.env, logger = console,
 } = {}) {
   const spawnFn = spawnImpl || nodeSpawn;
   const resolvedManifestUrl = String(manifestUrl || '').trim();
   const resolvedStateDir = path.resolve(stateDir);
+  const activeStateFile = path.join(resolvedStateDir, 'active.json');
 
-  let activeDir = path.resolve(currentDir);
-  let activeSha = String(currentSha || '').trim().toLowerCase();
-  let activeVersion = String(currentVersion || readPackageVersion(activeDir)).trim();
+  const persistedActive = loadPersistedActiveRelease(resolvedStateDir);
+  let activeDir = persistedActive ? persistedActive.activeDir : path.resolve(currentDir);
+  let activeSha = persistedActive ? persistedActive.activeSha : String(currentSha || '').trim().toLowerCase();
+  let activeVersion = persistedActive
+    ? persistedActive.activeVersion
+    : String(currentVersion || readPackageVersion(activeDir)).trim();
   let previousDir = '', previousSha = '', previousVersion = '', failedSha = '';
   let pendingUpgrade = false, stopping = false, swapping = false, checking = false;
-  let child = null, spawnedAt = 0, pollTimer = null, restartTimer = null;
+  let consecutiveRapidCrashes = 0;
+  let child = null, spawnedAt = 0, pollTimer = null, initialCheckTimer = null, restartTimer = null, healthyTimer = null;
   let activeOtaDownloads = 0;
   const otaDrainWaiters = new Set();
   const resolveOtaDrainWaiters = () => {
@@ -101,6 +140,27 @@ export function createGatewaySupervisor({
     });
   };
 
+  function persistActiveRelease() {
+    let tmpFile = '';
+    try {
+      fs.mkdirSync(resolvedStateDir, { recursive: true });
+      const payload = JSON.stringify({
+        activeDir,
+        activeSha,
+        activeVersion,
+        updatedAt: new Date().toISOString(),
+      }, null, 2);
+      tmpFile = `${activeStateFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+      fs.writeFileSync(tmpFile, payload, 'utf8');
+      fs.renameSync(tmpFile, activeStateFile);
+    } catch (err) {
+      if (tmpFile) {
+        try { fs.rmSync(tmpFile, { force: true }); } catch {}
+      }
+      logger.warn?.(`[stackchan-supervisor] failed to persist active.json: ${err?.message || err}`);
+    }
+  }
+
   const updateStatus = {
     state: 'idle', currentVersion: activeVersion, currentSha: activeSha,
     lastCheckedAt: null, lastUpdatedAt: null, lastError: null, failedSha: '',
@@ -109,6 +169,8 @@ export function createGatewaySupervisor({
 
   function spawnChild() {
     if (stopping) return null;
+    if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
+    if (healthyTimer) { clearTimeout(healthyTimer); healthyTimer = null; }
     const entry = path.join(activeDir, 'src', 'index.mjs');
     const childEnv = {
       ...env,
@@ -120,7 +182,21 @@ export function createGatewaySupervisor({
     child = proc;
     spawnedAt = Date.now();
 
+    const stableWindowMs = Math.max(0, Number(crashWindowMs) || 0);
+    healthyTimer = setTimeout(() => {
+      healthyTimer = null;
+      if (stopping || child !== proc) return;
+      consecutiveRapidCrashes = 0;
+      if (pendingUpgrade) {
+        pendingUpgrade = false;
+        previousDir = ''; previousSha = ''; previousVersion = '';
+        persistActiveRelease();
+      }
+    }, stableWindowMs);
+    healthyTimer.unref?.();
+
     proc.on?.('message', (msg) => {
+      if (proc !== child) return;
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'trigger_update') void checkForUpdate();
       else if (msg.type === 'ota_transfer_state') {
@@ -130,37 +206,101 @@ export function createGatewaySupervisor({
     });
 
     proc.on?.('exit', (code, signal) => {
-      if (child === proc) { child = null; activeOtaDownloads = 0; resolveOtaDrainWaiters(); }
+      if (proc !== child) return;
+      child = null;
+      if (healthyTimer) { clearTimeout(healthyTimer); healthyTimer = null; }
+      activeOtaDownloads = 0;
+      resolveOtaDrainWaiters();
       if (stopping || swapping) return;
       const uptimeMs = Date.now() - spawnedAt;
       if (pendingUpgrade && code !== 0 && uptimeMs < crashWindowMs && previousDir) {
         failedSha = activeSha;
         activeDir = previousDir; activeSha = previousSha; activeVersion = previousVersion;
         previousDir = ''; previousSha = ''; previousVersion = ''; pendingUpgrade = false;
+        consecutiveRapidCrashes = 0;
+        persistActiveRelease();
         syncStatus({ state: 'rolled_back', lastError: `New release crashed (code=${code}, signal=${signal || 'none'}) within ${crashWindowMs}ms; rolled back` });
         logger.warn?.(`[stackchan-supervisor] ${updateStatus.lastError}`);
         spawnChild();
         return;
       }
-      if (pendingUpgrade && uptimeMs >= crashWindowMs) pendingUpgrade = false;
-      restartTimer = setTimeout(() => { restartTimer = null; if (!stopping && !child) spawnChild(); }, 1000);
+      if (uptimeMs >= crashWindowMs) {
+        consecutiveRapidCrashes = 0;
+        if (pendingUpgrade) {
+          pendingUpgrade = false;
+          previousDir = ''; previousSha = ''; previousVersion = '';
+          persistActiveRelease();
+        }
+      }
+      let delayMs = Math.max(0, Number(restartBackoffBaseMs) || 1000);
+      if (code !== 0 && uptimeMs < crashWindowMs) {
+        consecutiveRapidCrashes += 1;
+        if (maxRapidCrashes > 0 && consecutiveRapidCrashes >= maxRapidCrashes) {
+          const errMsg = `Child crashed ${consecutiveRapidCrashes} consecutive times within ${crashWindowMs}ms (code=${code}, signal=${signal || 'none'}); exiting for supervisor restart`;
+          syncStatus({ state: 'error', lastError: errMsg });
+          (logger.error || logger.warn)?.call(logger, `[stackchan-supervisor] ${errMsg}`);
+          stopping = true;
+          if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+          if (initialCheckTimer) { clearTimeout(initialCheckTimer); initialCheckTimer = null; }
+          if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
+          if (typeof onFatalExit === 'function') {
+            try { onFatalExit({ consecutiveRapidCrashes, code, signal, lastError: errMsg }); } catch {}
+          }
+          return;
+        }
+        delayMs = Math.min(
+          Math.max(0, Number(restartBackoffMaxMs) || 15_000),
+          delayMs * (2 ** Math.max(0, consecutiveRapidCrashes - 1)),
+        );
+      } else {
+        consecutiveRapidCrashes = 0;
+      }
+      if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
+      restartTimer = setTimeout(() => { restartTimer = null; if (!stopping && !child) spawnChild(); }, delayMs);
       restartTimer.unref?.();
     });
     return proc;
   }
 
-  async function stopChildGracefully(timeoutMs = 5000) {
+  async function stopChildGracefully(timeoutMs = stopTimeoutMs, finalKillWaitMs = killWaitMs) {
     const proc = child;
     if (!proc) return;
+    if (healthyTimer) { clearTimeout(healthyTimer); healthyTimer = null; }
+    const termMs = Math.max(0, Number(timeoutMs) || 0);
+    const killMs = Math.max(0, Number(finalKillWaitMs) || 0);
     await new Promise((resolve) => {
       let done = false;
-      const finish = () => { if (!done) { done = true; clearTimeout(killTimer); resolve(); } };
+      let termTimer = null;
+      let killTimer = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (termTimer) { clearTimeout(termTimer); termTimer = null; }
+        if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+        resolve();
+      };
       proc.once?.('exit', finish);
-      const killTimer = setTimeout(() => { try { proc.kill?.('SIGKILL'); } catch {} finish(); }, timeoutMs);
-      killTimer.unref?.();
+      termTimer = setTimeout(() => {
+        termTimer = null;
+        if (done) return;
+        try { proc.kill?.('SIGKILL'); } catch { finish(); return; }
+        if (done) return;
+        if (killMs <= 0) {
+          finish();
+          return;
+        }
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          finish();
+        }, killMs);
+      }, termMs);
       try { proc.kill?.('SIGTERM'); } catch { finish(); }
     });
-    if (child === proc) child = null;
+    if (child === proc) {
+      child = null;
+      activeOtaDownloads = 0;
+      resolveOtaDrainWaiters();
+    }
   }
 
   async function checkForUpdate() {
@@ -218,10 +358,23 @@ export function createGatewaySupervisor({
 
   function start() {
     stopping = false;
-    if (!child) spawnChild();
-    if (resolvedManifestUrl && !pollTimer && pollIntervalMs > 0) {
-      pollTimer = setInterval(() => { void checkForUpdate(); }, Math.max(1000, Number(pollIntervalMs) || 300_000));
-      pollTimer.unref?.();
+    if (!child) {
+      consecutiveRapidCrashes = 0;
+      spawnChild();
+    }
+    const resolvedInitialDelayMs = initialCheckDelayMs === null ? 0 : Number(initialCheckDelayMs);
+    if (resolvedManifestUrl && pollIntervalMs > 0) {
+      if (!pollTimer) {
+        pollTimer = setInterval(() => { void checkForUpdate(); }, Math.max(1000, Number(pollIntervalMs) || 300_000));
+        pollTimer.unref?.();
+      }
+      if (!initialCheckTimer && Number.isFinite(resolvedInitialDelayMs) && resolvedInitialDelayMs > 0) {
+        initialCheckTimer = setTimeout(() => {
+          initialCheckTimer = null;
+          if (!stopping) void checkForUpdate();
+        }, resolvedInitialDelayMs);
+        initialCheckTimer.unref?.();
+      }
     }
     return getState();
   }
@@ -230,11 +383,16 @@ export function createGatewaySupervisor({
     stopping = true;
     resolveOtaDrainWaiters();
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    if (initialCheckTimer) { clearTimeout(initialCheckTimer); initialCheckTimer = null; }
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
+    if (healthyTimer) { clearTimeout(healthyTimer); healthyTimer = null; }
     await stopChildGracefully();
   }
 
-  const getState = () => ({ activeDir, activeSha, activeVersion, failedSha, pendingUpgrade, updateStatus: { ...updateStatus } });
+  const getState = () => ({
+    activeDir, activeSha, activeVersion, failedSha, pendingUpgrade, consecutiveRapidCrashes,
+    updateStatus: { ...updateStatus },
+  });
   return { start, stop, checkForUpdate, getState };
 }
 
@@ -252,6 +410,7 @@ if (isMain) {
     currentDir: DEFAULT_GATEWAY_DIR,
     stateDir: process.env.STACKCHAN_STATE_DIR || DEFAULT_STATE_DIR,
     pollIntervalMs: Number(process.env.STACKCHAN_POLL_INTERVAL_MS || 5 * 60_000),
+    onFatalExit: () => process.exit(1),
   });
   supervisor.start();
   const shutdown = async () => {
