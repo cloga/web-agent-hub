@@ -11730,7 +11730,7 @@
       if (!workspace) throw new Error('工作区不属于当前站点仓库。');
       workspaceTitle = workspace.title || host.workspaceTitle;
     }
-    const effectiveTitle = String(title || '').trim() || String(workspaceTitle || '').trim();
+    const effectiveTitle = String(title || '').trim();
     const effectiveRelayOnly = typeof relayOnly === 'boolean' ? relayOnly : (typeof relaySection !== 'undefined' && relaySection.isDraftEnabled());
     const data = await api('/api/sessions', {
       method: 'POST',

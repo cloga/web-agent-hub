@@ -23,6 +23,8 @@ Module._load = origLoad;
 const {
   MAX_RECENT_SESSIONS_PER_WORKSPACE,
   WORKSPACE_RETENTION_ARCHIVE_REASON,
+  resolveDefaultWorkspaceSessionTitle,
+  resolveDirectSessionTitle,
 } = require('../src/lib/sessionRetention');
 
 function makeReq(memberId, body = null, { method = 'POST', url = 'http://localhost/api/sessions' } = {}) {
@@ -101,7 +103,17 @@ test('empty new-chat reuse reuses idle untitled direct chat and skips non-reusab
     hostId: 'host-1', workspaceId: 'ws-a', title: 'Custom Investigation',
   }));
   assert.equal(customTitle.status, 201);
+  assert.equal(customTitle.jsonBody.session.title, 'Custom Investigation');
   assert.notEqual(customTitle.jsonBody.session.sessionId, sid1);
+
+  // An empty session with titleCustom=true matching workspaceTitle must NOT be reused.
+  await store.updateSession(sid1, { titleCustom: true });
+  const afterCustomFlag = await handleCreateSession(makeReq('alpha', { hostId: 'host-1', workspaceId: 'ws-a' }));
+  assert.equal(afterCustomFlag.status, 201);
+  assert.equal(afterCustomFlag.jsonBody.session.title, 'Repo A');
+  assert.notEqual(afterCustomFlag.jsonBody.session.sessionId, sid1);
+  await store.deleteSession(afterCustomFlag.jsonBody.session.sessionId);
+  await store.updateSession(sid1, { titleCustom: false });
 
   const relayChat = await handleCreateSession(makeReq('alpha', {
     hostId: 'host-1', workspaceId: 'ws-a', relayOnly: true,
@@ -122,6 +134,34 @@ test('empty new-chat reuse reuses idle untitled direct chat and skips non-reusab
   assert.equal(fresh.status, 201);
   assert.notEqual(fresh.jsonBody.session.sessionId, sid1);
   assert.notEqual(fresh.jsonBody.session.sessionId, optOut.jsonBody.session.sessionId);
+});
+
+test('resolveDirectSessionTitle uses repo/workspace name with path basename, Super Master, and unbound fallbacks', () => {
+  assert.equal(resolveDefaultWorkspaceSessionTitle({ workspaceTitle: 'web-agent-hub', workspacePath: '/repos/other' }), 'web-agent-hub');
+  assert.equal(resolveDefaultWorkspaceSessionTitle({ workspacePath: '/home/user/repos/trinity-alpha/' }), 'trinity-alpha');
+  assert.equal(resolveDefaultWorkspaceSessionTitle({ workspacePath: 'C:\\Users\\lochen\\web-agent-hub\\' }), 'web-agent-hub');
+  assert.equal(resolveDefaultWorkspaceSessionTitle({}), '');
+
+  assert.deepEqual(
+    resolveDirectSessionTitle({ rawTitle: '', workspaceTitle: 'web-agent-hub' }),
+    { title: 'web-agent-hub', defaultTitle: 'web-agent-hub' },
+  );
+  assert.deepEqual(
+    resolveDirectSessionTitle({ rawTitle: '新对话', workspacePath: 'C:\\Users\\lochen\\agent-practices\\' }),
+    { title: 'agent-practices', defaultTitle: 'agent-practices' },
+  );
+  assert.deepEqual(
+    resolveDirectSessionTitle({ rawTitle: 'Custom Title', workspaceTitle: 'web-agent-hub' }),
+    { title: 'Custom Title', defaultTitle: 'web-agent-hub' },
+  );
+  assert.deepEqual(
+    resolveDirectSessionTitle({ rawTitle: '', workspaceTitle: 'web-agent-hub', isSuperMaster: true }),
+    { title: 'Super Master', defaultTitle: 'Super Master' },
+  );
+  assert.deepEqual(
+    resolveDirectSessionTitle({ rawTitle: '', workspaceTitle: '', workspacePath: '' }),
+    { title: '新对话', defaultTitle: '新对话' },
+  );
 });
 
 test('per-workspace retention keeps 10 most recent direct sessions and auto-archives overflow while exempting favorites, busy, and special sessions', async (t) => {
