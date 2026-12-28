@@ -293,10 +293,13 @@ function sanitizeReplyModel(value) {
   return /^[\w./:@+-]{1,80}$/.test(model) && model.toLowerCase() !== 'auto' ? model : '';
 }
 
+const normalizeTelemetryEffort = (value) => (String(value || '').trim().toLowerCase() === 'none' ? 'none' : normalizeConcreteEffort(value));
+const normalizeTelemetryRequestedEffort = (value) => (String(value || '').trim().toLowerCase() === 'none' ? 'none' : normalizeSuperMasterEffort(value));
+
 function sanitizeResponseEvidence(raw) {
   if (raw?.source !== 'primary-assistant-response') return null;
   const model = sanitizeReplyModel(raw.model);
-  const effort = normalizeConcreteEffort(raw.effort);
+  const effort = normalizeTelemetryEffort(raw.effort);
   return model || effort ? { source: raw.source, ...(model ? { model } : {}), ...(effort ? { effort } : {}) } : null;
 }
 
@@ -361,9 +364,9 @@ function sanitizeTurnTelemetry(raw) {
   const stepStats = sanitizeStepStats(raw.stepStats);
   if (stepStats) out.stepStats = stepStats;
 
-  const reqEffort = normalizeSuperMasterEffort(raw.requestedEffort);
+  const reqEffort = normalizeTelemetryRequestedEffort(raw.requestedEffort);
   if (reqEffort) out.requestedEffort = reqEffort;
-  const configuredEffort = normalizeConcreteEffort(raw.configuredEffort);
+  const configuredEffort = normalizeTelemetryEffort(raw.configuredEffort);
   if (configuredEffort) out.configuredEffort = configuredEffort;
   const configuredModel = sanitizeReplyModel(raw.configuredModel);
   if (configuredModel) out.configuredModel = configuredModel;

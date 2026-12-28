@@ -1203,5 +1203,28 @@ test('chatPreferences accepts reasoningEffort=none for dsh and copilot-cli direc
 
   // Super Master reasoning policy remains strictly unchanged (does not accept 'none')
   assert.equal(validateSuperMasterPolicyInput({ reasoningEffort: 'none' }).ok, false);
+
+  // Cloud-persisted direct-chat telemetry preserves 'none' for reply provenance
+  const entryNone = { role: 'assistant', content: 'fast reply' };
+  attachReplyReasoningMeta(entryNone, {
+    session: { isSuperMaster: false, agentType: 'dsh' },
+    hostAuth: { hostId: 'h-dsh', adapterType: 'dsh', agentNode: { displayName: 'Work DSH' } },
+    sessionId: 's-direct-none',
+    turnTelemetry: {
+      durationMs: 120,
+      requestedEffort: 'none',
+      configuredEffort: 'none',
+      configuredModel: 'deepseek-official/deepseek-flash',
+      effortFallback: false,
+      responseEvidence: { source: 'primary-assistant-response', model: 'deepseek-official/deepseek-flash', effort: 'none' },
+    },
+    fallbackDurationMs: 120,
+    allowResponseEvidence: true,
+    leasedSuperMaster: false,
+    routing: null,
+  });
+  assert.equal(entryNone.reasoningMeta.requestedEffort, 'none');
+  assert.equal(entryNone.reasoningMeta.configuredEffort, 'none');
+  assert.equal(entryNone.reasoningMeta.responseEvidence.effort, 'none');
 });
 
