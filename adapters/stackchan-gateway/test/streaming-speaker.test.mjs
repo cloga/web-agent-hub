@@ -15,6 +15,32 @@ test('buildVoiceTurnPrompt prepends concise spoken-style hint and supports opt-o
   assert.equal(buildVoiceTurnPrompt('   '), '');
 });
 
+test('buildVoiceTurnPrompt formats multi-speaker diarization and keeps single-speaker format unchanged', () => {
+  const formatted = '[说话人1] 帮我查下明天的天气\n[说话人2] 晚上吃什么';
+  const multi = buildVoiceTurnPrompt('帮我查下明天的天气 晚上吃什么', {
+    enabled: true,
+    speakerCount: 2,
+    formattedText: formatted,
+  });
+  assert.match(multi, /\[StackChan 语音对话\]/);
+  assert.match(multi, /检测到 2 位说话人/);
+  assert.match(multi, /用户语音：\n\[说话人1\] 帮我查下明天的天气\n\[说话人2\] 晚上吃什么$/);
+
+  const singleExact = buildVoiceTurnPrompt('今天天气怎么样');
+  assert.equal(
+    buildVoiceTurnPrompt('今天天气怎么样', { enabled: true, speakerCount: 1, formattedText: '[说话人1] 今天天气怎么样' }),
+    singleExact,
+  );
+  assert.equal(
+    buildVoiceTurnPrompt('今天天气怎么样', { enabled: true, speakerCount: 2, formattedText: '   ' }),
+    singleExact,
+  );
+  assert.equal(
+    buildVoiceTurnPrompt('帮我查下明天的天气 晚上吃什么', { enabled: false, speakerCount: 2, formattedText: formatted }),
+    formatted,
+  );
+});
+
 test('splitCompletedStreamingSentences splits only on confirmed boundaries and holds unclosed code blocks', () => {
   assert.deepEqual(splitCompletedStreamingSentences('正在查'), { readyRaw: '', remainder: '正在查' });
   assert.deepEqual(splitCompletedStreamingSentences('今天晴天。明天有'), {

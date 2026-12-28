@@ -440,6 +440,76 @@ describe('speech.mjs', () => {
     assert.equal(calls[2].headers['X-Hub-Host-Token'], 'host-demo-val');
   });
 
+  it('forwards diarization/maxSpeakers and preserves diarization metadata in Hub and Azure STT', async () => {
+    const calls = [];
+    const hubSpeech = createHubSpeechProvider({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'host-demo-val',
+      fetchImpl: async (url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push({ url, body });
+        if (calls.length === 1) {
+          return makeJsonResponse(200, {
+            ok: true,
+            provider: 'azure',
+            text: '帮我查一下天气 顺便关灯',
+            confidence: 0.95,
+            segments: [
+              { speaker: '1', text: '帮我查一下天气' },
+              { speaker: '2', text: '顺便关灯' },
+            ],
+            speakerCount: 2,
+            formattedText: '[说话人1] 帮我查一下天气\n[说话人2] 顺便关灯',
+          });
+        }
+        return makeJsonResponse(200, {
+          ok: true,
+          provider: 'volcengine',
+          text: '单人语音',
+          confidence: 0.9,
+        });
+      },
+    });
+
+    const multi = await hubSpeech.transcribe(Buffer.from('WAV1'));
+    assert.equal(calls[0].body.diarization, true);
+    assert.equal(calls[0].body.maxSpeakers, 4);
+    assert.equal(multi.text, '帮我查一下天气 顺便关灯');
+    assert.equal(multi.speakerCount, 2);
+    assert.deepEqual(multi.segments, [
+      { speaker: '1', text: '帮我查一下天气' },
+      { speaker: '2', text: '顺便关灯' },
+    ]);
+    assert.equal(multi.formattedText, '[说话人1] 帮我查一下天气\n[说话人2] 顺便关灯');
+
+    const fallback = await hubSpeech.transcribe(Buffer.from('WAV2'), {
+      diarization: false,
+      maxSpeakers: 12,
+      lang: 'en-US',
+    });
+    assert.equal(calls[1].body.diarization, false);
+    assert.equal(calls[1].body.maxSpeakers, 8);
+    assert.equal(calls[1].body.language, 'en-US');
+    assert.deepEqual(fallback.segments, []);
+    assert.equal(fallback.speakerCount, 0);
+    assert.equal(fallback.formattedText, '单人语音');
+
+    const azure = createAzureSpeechProvider({
+      key: 'demo-key',
+      region: 'eastasia',
+      fetchImpl: async () =>
+        makeJsonResponse(200, {
+          DisplayText: '你好微软',
+          NBest: [{ Display: '你好微软', Confidence: 0.91 }],
+        }),
+    });
+    const azureRes = await azure.transcribe(Buffer.from('WAV3'));
+    assert.equal(azureRes.text, '你好微软');
+    assert.deepEqual(azureRes.segments, []);
+    assert.equal(azureRes.speakerCount, 0);
+    assert.equal(azureRes.formattedText, '你好微软');
+  });
+
   it('rejects cleanly when Hub speech provider is unconfigured or receives non-2xx', async () => {
     const missingAuth = createHubSpeechProvider({ hubUrl: 'https://hub.example.test' });
     assert.equal(missingAuth.configured, false);

@@ -134,7 +134,7 @@ export function createAzureSpeechProvider({
     const nbest0 = Array.isArray(raw?.NBest) && raw.NBest.length > 0 ? raw.NBest[0] : null;
     const text = String(raw?.DisplayText || nbest0?.Display || nbest0?.Lexical || '').trim();
     const confidence = typeof nbest0?.Confidence === 'number' ? nbest0.Confidence : null;
-    return { text, confidence, raw };
+    return { text, confidence, segments: [], speakerCount: 0, formattedText: text, raw };
   }
 
   async function synthesize(
@@ -247,6 +247,8 @@ export function createHubSpeechProvider({
   hostToken = '',
   speechProvider = 'auto',
   sttLanguage = 'zh-CN',
+  diarization = true,
+  maxSpeakers = 4,
   ttsVoice = '',
   ttsOutputFormat = 'opus',
   fetchImpl = globalThis.fetch,
@@ -258,6 +260,12 @@ export function createHubSpeechProvider({
   const cleanHostToken = String(hostToken || '').trim();
   const configured = Boolean(baseUrl && (cleanAuth || cleanCookie || cleanHostToken));
   const initialProvider = String(speechProvider || 'auto').trim().toLowerCase();
+  const defaultDiarization = diarization !== false;
+  const clampMaxSpeakers = (value, fallback) => {
+    const num = Number(value);
+    return Number.isInteger(num) ? Math.min(8, Math.max(2, num)) : fallback;
+  };
+  const defaultMaxSpeakers = clampMaxSpeakers(maxSpeakers, 4);
   let activeProvider = HUB_SPEECH_PROVIDERS.includes(initialProvider) ? initialProvider : 'auto';
   let activeVoice = String(ttsVoice || '').trim();
 
@@ -303,8 +311,11 @@ export function createHubSpeechProvider({
     audioBuffer,
     {
       contentType = 'audio/wav; codecs=audio/pcm; samplerate=16000',
-      language = sttLanguage,
+      lang = '',
+      language = lang || sttLanguage,
       provider = activeProvider,
+      diarization: useDiarization = defaultDiarization,
+      maxSpeakers: reqMaxSpeakers = defaultMaxSpeakers,
     } = {},
   ) {
     if (!configured) {
@@ -329,6 +340,8 @@ export function createHubSpeechProvider({
           contentType,
           language,
           provider,
+          diarization: Boolean(useDiarization),
+          maxSpeakers: clampMaxSpeakers(reqMaxSpeakers, defaultMaxSpeakers),
         }),
       },
       timeoutMs,
@@ -340,9 +353,19 @@ export function createHubSpeechProvider({
     }
 
     const data = await res.json();
+    const text = String(data?.text || '');
+    const segments = Array.isArray(data?.segments) ? data.segments : [];
+    const speakerCount = Number.isFinite(Number(data?.speakerCount))
+      ? Math.max(0, Math.floor(Number(data.speakerCount)))
+      : 0;
+    const formattedText =
+      typeof data?.formattedText === 'string' && data.formattedText.trim() ? data.formattedText : text;
     return {
-      text: String(data?.text || ''),
+      text,
       confidence: data?.confidence ?? null,
+      segments,
+      speakerCount,
+      formattedText,
       provider: data?.provider || provider,
       raw: data,
     };
@@ -475,6 +498,9 @@ export function createSpeechProvider({ provider = 'azure', mockTranscript = '', 
         return {
           text,
           confidence: 1,
+          segments: [],
+          speakerCount: 0,
+          formattedText: text,
           raw: { RecognitionStatus: 'Success', mock: true, bytes: buf.length },
         };
       },

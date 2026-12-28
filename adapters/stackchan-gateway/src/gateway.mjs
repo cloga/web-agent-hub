@@ -441,6 +441,7 @@ export function createStackChanGateway(options = {}) {
     let wavLen = 0;
     try {
       let transcript = inlineText;
+      let sttResult = null;
       if (!transcript && rawChunks.length > 0 && speechProvider?.configured) {
         try {
           const { wav, contentType } = await prepareUplinkWav(rawChunks, device, { codec: audioCodec, logger });
@@ -448,7 +449,8 @@ export function createStackChanGateway(options = {}) {
             wavLen = wav.length;
             lastDiagnostics.lastSttBytes = wavLen;
             const sttStart = Date.now();
-            transcript = String((await speechProvider.transcribe(wav, { contentType }))?.text || '').trim();
+            sttResult = await speechProvider.transcribe(wav, { contentType });
+            transcript = String(sttResult?.text || '').trim();
             sttMs = Date.now() - sttStart;
             lastDiagnostics.lastSttText = transcript.slice(0, 200);
             lastDiagnostics.lastSttAt = new Date().toISOString();
@@ -525,7 +527,7 @@ export function createStackChanGateway(options = {}) {
         sessionId: resolved.sessionId,
         keyframes,
         turnOpts: {
-          prompt: buildVoiceTurnPrompt(transcript, { enabled: voicePromptHint }),
+          prompt: buildVoiceTurnPrompt(transcript, { enabled: voicePromptHint, speakerCount: sttResult?.speakerCount || 0, formattedText: sttResult?.formattedText || '' }),
           executionMode: cb?.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly',
           ...(cb?.model ? { model: cb.model } : {}),
           ...(cb?.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}),
