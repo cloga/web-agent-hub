@@ -271,6 +271,12 @@ function projectLogicalDevices(rawDevices) {
       ? stateHead.volume
       : (stateTail?.volume ?? null));
 
+    const onlineMembers = [primary, ...relayRecords].filter((r) => r?.online);
+    const hardwareReachable = mergedHardware.length > 0 ? true
+      : (onlineMembers.some((r) => r.hardwareReachable === true) ? true
+        : (onlineMembers.some((r) => r.hardwareReachable === false) ? false : null));
+    const hardwareReachableCheckedAt = onlineMembers.map((r) => r.hardwareReachableCheckedAt).filter(Boolean).sort().at(-1) || '';
+
     return {
       ...primary,
       role: 'device',
@@ -279,6 +285,8 @@ function projectLogicalDevices(rawDevices) {
       offlineAgeMs: Number.isFinite(bestOfflineAge) ? bestOfflineAge : primary.offlineAgeMs,
       connectedHardware: mergedHardware,
       lastHardwareSeenAt,
+      hardwareReachable,
+      hardwareReachableCheckedAt,
       lanUrl: activeRelay?.lanUrl || firstOnlineRelay?.lanUrl || primary.lanUrl || '',
       version: pickVal('version', '') || firstOnlineRelay?.version || '',
       computeBinding: pickObj('computeBinding'),

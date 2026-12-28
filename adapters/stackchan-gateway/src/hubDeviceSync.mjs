@@ -161,6 +161,8 @@ export function createHubDeviceSync({
         bundleSha: String(bundleSha || ''),
         connectedHardware: Array.isArray(status?.connectedDevices) ? status.connectedDevices : [],
         lastHardwareSeenAt: status?.lastHardwareSeenAt || '',
+        hardwareReachable: typeof status?.hardwareReachable === 'boolean' ? status.hardwareReachable : null,
+        hardwareReachableCheckedAt: status?.hardwareReachableCheckedAt || '',
         activeSession: status?.activeSession || null,
         computeBinding: status?.computeBinding || null,
         werewolf: status?.werewolf || null,

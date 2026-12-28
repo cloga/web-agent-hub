@@ -14,6 +14,7 @@ import { createSpeakerGazeController } from './speakerGaze.mjs';
 import { createStreamingAsrManager } from './streamingAsr.mjs';
 import { createSpeakerProfileStore, DEFAULT_VOICEPRINT_MIN_SCORE } from './speakerProfile.mjs';
 import { createOnnxVoiceprintExtractor } from './onnxVoiceprint.mjs';
+import { createLanPresenceProbe } from './lanPresence.mjs';
 import { buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { createAutoListenVad } from './vad.mjs';
 import { createAudioFocusManager, AUDIO_CHANNELS } from './audioFocus.mjs';
@@ -85,6 +86,7 @@ export function createStackChanGateway(options = {}) {
   const supportsStackChanFrames = (device) => device?.usesStackChanFrames !== false;
   const stopDeviceVad = (device) => { if (device?.vad) { device.vad.stop(); device.vad = null; } };
   const streamingAsr = createStreamingAsrManager({ speechProvider, audioCodec, enabled: options.streamingAsr ?? (process.env.STACKCHAN_STREAMING_ASR !== 'false'), logger });
+  const lanPresence = createLanPresenceProbe({ getConnectedCount: () => devices.size, enabled: options.lanPresenceProbe ?? (process.env.STACKCHAN_LAN_PROBE !== 'false'), logger });
   const onnxVp = createOnnxVoiceprintExtractor({ modelPath: options.voiceprintModelPath ?? process.env.STACKCHAN_VOICEPRINT_MODEL, enabled: options.onnxVoiceprint ?? (process.env.STACKCHAN_ONNX_VOICEPRINT !== 'false'), logger });
   const speakerProfiles = createSpeakerProfileStore({ storePath: options.voiceprintStorePath ?? process.env.STACKCHAN_VOICEPRINT_PATH ?? '', gatePolicy: options.speakerGate ?? process.env.STACKCHAN_SPEAKER_GATE, minScore: onnxVp.available ? onnxVp.minScore : DEFAULT_VOICEPRINT_MIN_SCORE, externalExtractor: onnxVp.available ? onnxVp.extract : null, backend: onnxVp.backend, logger });
   const abortDeviceAsr = (device) => { device?.asrSession?.abort?.(); if (device) device.asrSession = null; };
@@ -158,6 +160,7 @@ export function createStackChanGateway(options = {}) {
         uplinkFrames: d.uplinkFrames || 0, downlinkPackets: d.downlinkPackets || 0, lastVadReason: d.lastVadReason || '', lastSeenAt: d.lastSeenAt,
       })),
       lastHardwareSeenAt: lastHardwareSeenAt || '',
+      ...lanPresence.getState(),
       activeSession: sessionRouter.getActiveSession(),
       computeBinding: typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null,
       visionStats: visionBuffer.stats(),
@@ -758,6 +761,7 @@ export function createStackChanGateway(options = {}) {
     };
     devices.set(id, device);
     lastHardwareSeenAt = device.lastSeenAt;
+    lanPresence.recordHardwareIp(conn.req?.socket?.remoteAddress);
     conn.on('text', (text) => handleDeviceText(device, text));
     conn.on('binary', (buf) => handleDeviceBinary(device, buf));
     conn.on('close', () => {
@@ -772,10 +776,11 @@ export function createStackChanGateway(options = {}) {
 
   const start = () => new Promise((resolve, reject) => {
     httpServer.once('error', reject);
-    httpServer.listen(port, host, () => { httpServer.off('error', reject); resolve(httpServer.address()); });
+    httpServer.listen(port, host, () => { httpServer.off('error', reject); lanPresence.start(); resolve(httpServer.address()); });
   });
 
   const stop = () => new Promise((resolve) => {
+    lanPresence.stop();
     for (const dev of devices.values()) { stopDeviceVad(dev); abortDeviceAsr(dev); }
     hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close(); wss.close();
     if (!httpServer.listening) return resolve();
