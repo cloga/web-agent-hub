@@ -74,6 +74,29 @@ function sortByRecentSeen(list) {
   });
 }
 
+function hasConnectedHardware(device) {
+  return Number(device?.connectedHardwareCount || 0) > 0
+    || (Array.isArray(device?.connectedHardware) && device.connectedHardware.length > 0);
+}
+
+function rankOnlineLanRelays(list) {
+  const LIVENESS_BUCKET_MS = 30_000;
+  const maxSeen = list.reduce((acc, d) => Math.max(acc, Date.parse(d?.lastSeenAt || '') || 0), 0);
+  return [...list].sort((a, b) => {
+    const hwDiff = Number(hasConnectedHardware(b)) - Number(hasConnectedHardware(a));
+    if (hwDiff !== 0) return hwDiff;
+    const fwDiff = Number(Boolean(b?.cachedFirmware?.version)) - Number(Boolean(a?.cachedFirmware?.version));
+    if (fwDiff !== 0) return fwDiff;
+    const ta = Date.parse(a?.lastSeenAt || '') || 0;
+    const tb = Date.parse(b?.lastSeenAt || '') || 0;
+    const freshA = maxSeen - ta <= LIVENESS_BUCKET_MS;
+    const freshB = maxSeen - tb <= LIVENESS_BUCKET_MS;
+    if (freshA !== freshB) return Number(freshB) - Number(freshA);
+    if (!freshA && tb !== ta) return tb - ta;
+    return String(a?.deviceId || '').localeCompare(String(b?.deviceId || ''));
+  });
+}
+
 function normalizeRelayMode(raw) {
   const clean = String(raw || '').trim().toLowerCase();
   return clean === 'cloud' || clean === 'lan' ? clean : '';
@@ -88,7 +111,7 @@ function selectStackChanRelayTarget({
 } = {}) {
   const stackchans = (Array.isArray(devices) ? devices : []).filter(isStackChanDevice);
   const onlineStackchans = sortByRecentSeen(stackchans.filter((d) => d?.online === true));
-  const onlineLanRelays = onlineStackchans.filter((d) => isPrivateLanUrl(d.lanUrl));
+  const onlineLanRelays = rankOnlineLanRelays(onlineStackchans.filter((d) => isPrivateLanUrl(d.lanUrl)));
 
   const cleanReqHost = sanitizeDeviceId(requestedHostId);
   const cleanReqDev = sanitizeDeviceId(requestedDeviceId);

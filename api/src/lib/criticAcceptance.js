@@ -791,11 +791,11 @@ function validateDeliveryBindingMatch({
     };
   }
 
-  const expectedPr = normalizePositiveInt(
-    workOrder?.verificationPrecheck?.prReady?.prNumber || workOrder?.verificationPrecheck?.reviewBase?.prNumber
-    || workOrder?.verificationPrecheck?.reviewBaseDelegated?.prNumber
-    || workOrder?.prNumber,
-  );
+  const authoritativePr = normalizePositiveInt(workOrder?.verificationPrecheck?.prReady?.prNumber
+    || workOrder?.verificationPrecheck?.reviewBase?.prNumber || workOrder?.verificationPrecheck?.reviewBaseDelegated?.prNumber
+    || workOrder?.prReady?.prNumber);
+  const expectedPr = authoritativePr || (workOrder?.prUrl || normalizeFullSha(workOrder?.headSha || workOrder?.verificationPrecheck?.headSha || '')
+    ? normalizePositiveInt(workOrder?.prNumber) : 0);
   const gotPr = normalizePositiveInt(body?.prNumber || objectiveEvidence?.prNumber || binding.prNumber);
   if (expectedPr && gotPr && expectedPr !== gotPr) {
     return {

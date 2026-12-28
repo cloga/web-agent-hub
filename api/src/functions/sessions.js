@@ -663,16 +663,15 @@ async function handleAppendMessage(request, {
   }
   void require('../lib/turnTelemetryLedger').recordCloudTurnTelemetry(store, { body, entry, message, session, hostId: hostAuth.hostId, durationMs, failurePhase });
   await flushRunaway(message);
-  if (session.sessionRole === VERIFIER_ROLE && body.turnId === sanitizeId(`t_${session.verificationRunId}`)) {
-    const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
-    if (workOrder && workOrder.verificationRunId === session.verificationRunId) {
-      await reconcileVerificationRun({
-        store, workOrder, hosts: [], send: sendToGroup, endedWithoutVerdict: true,
-        wakeTriage: (order) => wakeTriage(store, order),
-      });
-    }
-    if (!session.archivedAt || !session.hidden) {
-      await store.updateSession(sessionId, { hidden: true, archivedAt: session.archivedAt || new Date().toISOString() });
+  if (session.sessionRole === VERIFIER_ROLE && session.verificationRunId && body.turnId) {
+    const expectedTurn = sanitizeId(`t_${session.verificationRunId}`);
+    const replayTurn = session.superMasterCompletedTurns?.[expectedTurn]?.nativeWakeReplayTurnId;
+    if (body.turnId === expectedTurn || (replayTurn && body.turnId === replayTurn)) {
+      const workOrder = await store.getWorkOrder(session.targetWorkOrderRoomId, session.targetWorkOrderId);
+      if (workOrder && workOrder.verificationRunId === session.verificationRunId) {
+        await reconcileVerificationRun({ store, workOrder, hosts: [], send: sendToGroup, endedWithoutVerdict: true, wakeTriage: (order) => wakeTriage(store, order) });
+      }
+      if (!session.archivedAt || !session.hidden) await store.updateSession(sessionId, { hidden: true, archivedAt: session.archivedAt || new Date().toISOString() });
     }
   }
   if (session.sessionRole === LEAD_TRIAGE_ROLE && body.turnId === `t_${sessionId}`) {
