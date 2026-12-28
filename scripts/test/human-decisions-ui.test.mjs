@@ -219,12 +219,14 @@ function createHarness(fetchImpl, { appVisible = true } = {}) {
   };
 }
 
-test('web/index.html loads human-decisions-ui assets cleanly without ?v= and includes topbar elements', () => {
+test('web/index.html loads human-decisions-ui assets cleanly without ?v=, removes Today Digest trigger, and includes topbar elements', () => {
   assert.match(html, /<link\s+rel="stylesheet"\s+href="\/human-decisions-ui\.css"\s*\/>/);
   assert.match(html, /<script\s+src="\/human-decisions-ui\.js"\s+defer><\/script>/);
   assert.doesNotMatch(html, /human-decisions-ui\.(?:css|js)\?v=/);
   assert.match(html, /id="human-decisions-btn"/);
   assert.match(html, /id="human-decisions-badge"/);
+  assert.doesNotMatch(html, /id="today-digest-open"/);
+  assert.doesNotMatch(html, /\/today-view\.(?:js|css)/);
 });
 
 test('web/human-decisions-ui.js has zero HTML sinks and CSS tokens are all defined in :root', () => {
