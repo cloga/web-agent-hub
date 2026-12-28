@@ -1,0 +1,269 @@
+/**
+ * Speaker gaze estimation and per-device head posture controller for StackChan.
+ * Zero external runtime dependencies; uses optional ffmpeg stdin/stdout for JPEG decoding.
+ */
+
+import { spawn } from 'node:child_process';
+
+export const DEFAULT_GAZE_PITCH = 22;
+export const DEFAULT_IDLE_PITCH = 8;
+
+const GRID_COLS = 8;
+const GRID_ROWS = 6;
+const GRID_SIZE = GRID_COLS * GRID_ROWS;
+
+const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+const isBuf = (v) => Buffer.isBuffer(v) || v instanceof Uint8Array;
+
+function isSkinToneRgb(r, g, b) {
+  const y = 0.299 * r + 0.587 * g + 0.114 * b;
+  const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+  const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+  return y >= 45 && y <= 240 && cb >= 77 && cb <= 127 && cr >= 133 && cr <= 173;
+}
+
+export function estimateSpeakerGazeFromRgb(rgb, width, height, currentPose = { yaw: 0, pitch: DEFAULT_GAZE_PITCH }, opts = {}) {
+  const curYaw = Number.isFinite(Number(currentPose?.yaw)) ? Number(currentPose.yaw) : 0;
+  const curPitch = Number.isFinite(Number(currentPose?.pitch)) ? Number(currentPose.pitch) : DEFAULT_GAZE_PITCH;
+  if (!isBuf(rgb) || !Number.isInteger(width) || !Number.isInteger(height) || width < 8 || height < 8 || rgb.length < width * height * 3) {
+    return { found: false, yaw: curYaw, pitch: curPitch, cx: 0.5, cy: 0.5, coverage: 0 };
+  }
+
+  const cellCount = new Uint32Array(GRID_SIZE);
+  const cellSumX = new Float64Array(GRID_SIZE);
+  const cellSumY = new Float64Array(GRID_SIZE);
+  for (let y = 0; y < height; y += 1) {
+    const gy = Math.min(GRID_ROWS - 1, Math.floor((y * GRID_ROWS) / height));
+    const ny = (y + 0.5) / height;
+    const rowOffset = y * width * 3;
+    for (let x = 0; x < width; x += 1) {
+      const idx = rowOffset + x * 3;
+      if (!isSkinToneRgb(rgb[idx], rgb[idx + 1], rgb[idx + 2])) continue;
+      const cell = gy * GRID_COLS + Math.min(GRID_COLS - 1, Math.floor((x * GRID_COLS) / width));
+      cellCount[cell] += 1;
+      cellSumX[cell] += (x + 0.5) / width;
+      cellSumY[cell] += ny;
+    }
+  }
+
+  // Strongest 8-connected coarse cluster with slight upper-half preference.
+  const visited = new Uint8Array(GRID_SIZE);
+  const queue = new Int32Array(GRID_SIZE);
+  let bestScore = 0, bestPixels = 0, bestSumX = 0, bestSumY = 0;
+  for (let start = 0; start < GRID_SIZE; start += 1) {
+    if (visited[start] || cellCount[start] === 0) continue;
+    visited[start] = 1;
+    let qHead = 0, qTail = 0, pixels = 0, score = 0, sumX = 0, sumY = 0;
+    queue[qTail++] = start;
+    while (qHead < qTail) {
+      const c = queue[qHead++];
+      const cxCell = c % GRID_COLS, cyCell = (c - cxCell) / GRID_COLS, cnt = cellCount[c];
+      pixels += cnt;
+      score += cnt * (cyCell < GRID_ROWS / 2 ? 1.15 : 1.0);
+      sumX += cellSumX[c];
+      sumY += cellSumY[c];
+      for (let dy = -1; dy <= 1; dy += 1) {
+        const nyCell = cyCell + dy;
+        if (nyCell < 0 || nyCell >= GRID_ROWS) continue;
+        for (let dx = -1; dx <= 1; dx += 1) {
+          const nxCell = cxCell + dx;
+          if ((dx === 0 && dy === 0) || nxCell < 0 || nxCell >= GRID_COLS) continue;
+          const nb = nyCell * GRID_COLS + nxCell;
+          if (!visited[nb] && cellCount[nb] > 0) { visited[nb] = 1; queue[qTail++] = nb; }
+        }
+      }
+    }
+    if (score > bestScore) { bestScore = score; bestPixels = pixels; bestSumX = sumX; bestSumY = sumY; }
+  }
+
+  const coverage = bestPixels / (width * height);
+  if (bestPixels === 0 || coverage < (opts.minCoverage ?? 0.012)) {
+    return { found: false, yaw: curYaw, pitch: curPitch, cx: 0.5, cy: 0.5, coverage };
+  }
+  const cx = bestSumX / bestPixels, cy = bestSumY / bestPixels, damping = opts.damping ?? 0.65;
+  const yaw = clamp(Math.round(curYaw + (cx - 0.5) * (opts.hfov ?? 56) * damping), -45, 45);
+  const pitch = clamp(Math.round(curPitch + ((opts.targetCy ?? 0.42) - cy) * (opts.vfov ?? 42) * damping), 10, 42);
+  return { found: true, yaw, pitch, cx, cy, coverage };
+}
+
+export function decodeJpegToRgb(jpegBuffer, { width = 64, height = 48, ffmpegPath = 'ffmpeg', timeoutMs = 2500 } = {}) {
+  const expectedBytes = Number.isInteger(width) && Number.isInteger(height) ? width * height * 3 : 0;
+  if (!isBuf(jpegBuffer) || jpegBuffer.length === 0 || expectedBytes <= 0) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false, child = null;
+    const chunks = [];
+    const finish = (result) => { if (settled) return; settled = true; clearTimeout(timer); resolve(result); };
+    const timer = setTimeout(() => { try { child?.kill('SIGKILL'); } catch {} finish(null); }, timeoutMs);
+    timer.unref?.();
+    try {
+      child = spawn(ffmpegPath, [
+        '-hide_banner', '-loglevel', 'error', '-f', 'mjpeg', '-i', 'pipe:0',
+        '-frames:v', '1', '-vf', `scale=${width}:${height}`, '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1',
+      ], { stdio: ['pipe', 'pipe', 'ignore'] });
+    } catch { return finish(null); }
+    child.stdout?.on('data', (chunk) => chunks.push(chunk));
+    child.on('error', () => finish(null));
+    child.on('close', (code) => {
+      if (code !== 0) return finish(null);
+      const out = Buffer.concat(chunks);
+      finish(out.length >= expectedBytes ? out.subarray(0, expectedBytes) : null);
+    });
+    child.stdin?.on('error', () => {});
+    try { child.stdin?.end(jpegBuffer); } catch { try { child.kill('SIGKILL'); } catch {} finish(null); }
+  });
+}
+
+function extractJpegFromFrameResult(raw) {
+  const frame = Array.isArray(raw) ? raw[raw.length - 1] : raw;
+  const candidate = isBuf(frame) ? frame : (frame?.jpeg || frame?.data || null);
+  return isBuf(candidate) && candidate.length > 0 ? candidate : null;
+}
+
+export function createSpeakerGazeController({
+  moveHead,
+  requestMcpPhoto = null,
+  waitForFrame = null,
+  decodeJpeg = decodeJpegToRgb,
+  enabled = true,
+  visualTrackingEnabled = true,
+  defaultPitch = DEFAULT_GAZE_PITCH,
+  idlePitch = DEFAULT_IDLE_PITCH,
+  scanCooldownMs = 15_000,
+  scanTimeoutMs = 3_500,
+  logger = console,
+} = {}) {
+  const clampedDefaultPitch = clamp(Math.round(Number(defaultPitch) || DEFAULT_GAZE_PITCH), 8, 45);
+  const clampedIdlePitch = clamp(Math.round(Number(idlePitch) || DEFAULT_IDLE_PITCH), 0, 45);
+  const devices = new Map();
+
+  const getOrCreate = (deviceId) => {
+    const key = String(deviceId || 'default');
+    let state = devices.get(key);
+    if (!state) {
+      state = {
+        yaw: 0, pitch: clampedDefaultPitch, lastSentYaw: null, lastSentPitch: null,
+        lastState: '', thinkingFlip: false, lastVisualScanAt: 0, scanning: false,
+      };
+      devices.set(key, state);
+    }
+    return state;
+  };
+
+  const getTarget = (deviceId) => {
+    const st = getOrCreate(deviceId);
+    return { yaw: st.yaw, pitch: st.pitch, lastVisualScanAt: st.lastVisualScanAt, enabled: Boolean(enabled) };
+  };
+
+  const setTarget = (deviceId, { yaw, pitch } = {}) => {
+    const st = getOrCreate(deviceId);
+    if (yaw !== undefined && yaw !== null && Number.isFinite(Number(yaw))) st.yaw = clamp(Math.round(Number(yaw)), -45, 45);
+    if (pitch !== undefined && pitch !== null && Number.isFinite(Number(pitch))) st.pitch = clamp(Math.round(Number(pitch)), 0, 60);
+    st.lastSentYaw = st.yaw;
+    st.lastSentPitch = st.pitch;
+    return { yaw: st.yaw, pitch: st.pitch };
+  };
+
+  const nudgeTarget = (deviceId, { deltaYaw = 0, deltaPitch = 0 } = {}) => {
+    const st = getOrCreate(deviceId);
+    st.yaw = clamp(Math.round(st.yaw + (Number(deltaYaw) || 0)), -45, 45);
+    st.pitch = clamp(Math.round(st.pitch + (Number(deltaPitch) || 0)), 8, 45);
+    st.lastSentYaw = st.yaw;
+    st.lastSentPitch = st.pitch;
+    moveHead?.({ yaw: st.yaw, pitch: st.pitch, speed: 180, deviceId });
+    return { yaw: st.yaw, pitch: st.pitch };
+  };
+
+  const resetTarget = (deviceId) => {
+    const st = getOrCreate(deviceId);
+    st.yaw = 0; st.pitch = clampedDefaultPitch; st.lastSentYaw = 0; st.lastSentPitch = clampedDefaultPitch;
+    moveHead?.({ yaw: 0, pitch: clampedDefaultPitch, speed: 180, deviceId });
+    return { yaw: 0, pitch: clampedDefaultPitch };
+  };
+
+  const applyStatePosture = (device, state, { force = false, pan = null } = {}) => {
+    if (!enabled || !device || device?.conn?.readyState !== 'open') return false;
+    const st = getOrCreate(device.id);
+    const normState = String(state || '').toLowerCase();
+
+    let desired = null;
+    if (pan !== null && pan !== undefined && Number.isFinite(Number(pan))) {
+      desired = { yaw: clamp(Math.round(Number(pan)), -90, 90), pitch: st.pitch, speed: 200 };
+    } else if (normState === 'listening') {
+      desired = { yaw: st.yaw, pitch: st.pitch, speed: 220 };
+    } else if (normState === 'thinking') {
+      if (st.lastState !== 'thinking') st.thinkingFlip = !st.thinkingFlip;
+      desired = { yaw: clamp(st.yaw + (st.thinkingFlip ? 8 : -8), -45, 45), pitch: clamp(st.pitch + 4, 10, 42), speed: 150 };
+    } else if (normState === 'speaking') {
+      desired = { yaw: st.yaw, pitch: st.pitch, speed: 180 };
+    } else if (normState === 'error') {
+      desired = { yaw: st.yaw, pitch: clamp(st.pitch - 4, 8, 42), speed: 160 };
+    } else if (normState === 'idle' || normState === 'standby') {
+      desired = { yaw: 0, pitch: clampedIdlePitch, speed: 120 };
+    } else {
+      return false;
+    }
+
+    if (!force && st.lastSentYaw !== null && Math.abs(desired.yaw - st.lastSentYaw) < 2 && Math.abs(desired.pitch - st.lastSentPitch) < 2) {
+      st.lastState = normState;
+      return false;
+    }
+
+    st.lastSentYaw = desired.yaw;
+    st.lastSentPitch = desired.pitch;
+    st.lastState = normState;
+    moveHead?.({ yaw: desired.yaw, pitch: desired.pitch, speed: desired.speed, deviceId: device.id });
+    return true;
+  };
+
+  const trackSpeakerVisually = async (device, { force = false } = {}) => {
+    const st = getOrCreate(device?.id);
+    if (!enabled || !visualTrackingEnabled) return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'disabled' };
+    if (!device || device?.conn?.readyState !== 'open' || !device.mcpSupported) {
+      return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'device_unavailable' };
+    }
+    if (typeof requestMcpPhoto !== 'function' || typeof waitForFrame !== 'function') {
+      return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'capture_unavailable' };
+    }
+    if (st.scanning) return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'scan_in_progress' };
+
+    const nowMs = Date.now();
+    if (!force && st.lastVisualScanAt > 0 && nowMs - st.lastVisualScanAt < scanCooldownMs) {
+      return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'cooldown' };
+    }
+
+    st.scanning = true;
+    st.lastVisualScanAt = nowMs;
+    try {
+      if ((await requestMcpPhoto(device, 'Locate speaker face for gaze alignment.')) === false) {
+        return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'capture_rejected' };
+      }
+      const jpeg = extractJpegFromFrameResult(await waitForFrame(nowMs, { seconds: 5, maxFrames: 1, timeoutMs: scanTimeoutMs }));
+      if (!jpeg) return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'no_frame' };
+
+      const rgb = await decodeJpeg(jpeg, { width: 64, height: 48 });
+      if (!rgb) return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'decode_failed' };
+
+      const gaze = estimateSpeakerGazeFromRgb(rgb, 64, 48, { yaw: st.yaw, pitch: st.pitch });
+      if (!gaze.found) return { ok: true, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'no_face' };
+
+      st.yaw = gaze.yaw; st.pitch = gaze.pitch; st.lastSentYaw = gaze.yaw; st.lastSentPitch = gaze.pitch;
+      moveHead?.({ yaw: gaze.yaw, pitch: gaze.pitch, speed: 180, deviceId: device.id });
+      return { ok: true, found: true, yaw: gaze.yaw, pitch: gaze.pitch };
+    } catch (err) {
+      logger?.warn?.('[speaker-gaze] visual tracking failed:', err?.message || err);
+      return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'error' };
+    } finally {
+      st.scanning = false;
+    }
+  };
+
+  return {
+    getTarget,
+    setTarget,
+    nudgeTarget,
+    resetTarget,
+    applyStatePosture,
+    trackSpeakerVisually,
+    clearDevice: (deviceId) => devices.delete(String(deviceId || 'default')),
+  };
+}

@@ -14,10 +14,11 @@ const THINKING_PULSE_COLORS = Object.freeze([
   Object.freeze({ red: 90, green: 32, blue: 168 }),
 ]);
 
-export function createHardwareController({ initialVolume = 70, devices, visionUrl = '', visionToken = '', thinkingPulseMs = 500 } = {}) {
+export function createHardwareController({ initialVolume = 70, devices, visionUrl = '', visionToken = '', thinkingPulseMs = 500, gazeCtrl: initialGazeCtrl = null } = {}) {
   const hasExplicit = initialVolume !== '' && initialVolume !== null && initialVolume !== undefined && typeof initialVolume !== 'boolean';
   const parsed = hasExplicit ? Number(initialVolume) : NaN;
   let volume = Number.isFinite(parsed) ? Math.max(0, Math.min(100, Math.round(parsed))) : 70;
+  let gazeCtrl = initialGazeCtrl;
   let seq = 1;
   const nextId = () => seq++;
   const pulseTimers = new Map();
@@ -42,7 +43,7 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
     pulseTimers.clear();
   };
 
-  const setFeedbackState = (device, state, { emitEmotion = true } = {}) => {
+  const setFeedbackState = (device, state, { emitEmotion = true, skipGaze = false } = {}) => {
     if (!device || device?.conn?.readyState !== 'open') {
       stopPulse(device);
       return false;
@@ -62,11 +63,13 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
         timer.unref?.();
         pulseTimers.set(device.id || device, timer);
       }
+      if (!skipGaze && device.mcpSupported) gazeCtrl?.applyStatePosture?.(device, state);
       return true;
     }
     const spec = LED_STATES[state] || LED_STATES.idle;
     if (emitEmotion && spec.emotion) device.conn.sendJson(buildEmotionMessage(spec.emotion));
     sendMcpToolCall(device, 'self.robot.set_led_color', { red: spec.red, green: spec.green, blue: spec.blue });
+    if (!skipGaze && device.mcpSupported) gazeCtrl?.applyStatePosture?.(device, state);
     return true;
   };
 
@@ -94,6 +97,8 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
 
   return {
     getVolume: () => volume,
+    getGazeController: () => gazeCtrl,
+    setGazeController(ctrl) { gazeCtrl = ctrl || null; },
     initMcp,
     syncDevice,
     setFeedbackState,
@@ -114,7 +119,7 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
       if (devices) { for (const dev of devices.values()) { if (syncDevice(dev, volume)) syncedDevices += 1; } }
       return { ok: true, volume, syncedDevices };
     },
-    moveHead({ yaw, pitch, speed = 150, deviceId = '' } = {}) {
+    moveHead({ yaw, pitch, speed = 150, deviceId = '', fromGaze = false } = {}) {
       const hasYaw = yaw !== undefined && yaw !== null && yaw !== '' && typeof yaw !== 'boolean' && Number.isFinite(Number(yaw));
       const hasPitch = pitch !== undefined && pitch !== null && pitch !== '' && typeof pitch !== 'boolean' && Number.isFinite(Number(pitch));
       if (!hasYaw && !hasPitch) return { ok: false, error: 'yaw or pitch is required.' };
@@ -125,14 +130,20 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
       if (targets.length === 0) return { ok: false, error: 'No connected StackChan devices.' };
       let syncedDevices = 0;
       for (const dev of targets) {
+        let moved = false;
         if (sendMcpToolCall(dev, 'self.robot.set_head_angles', { yaw: safeYaw, pitch: safePitch, speed: safeSpeed })) {
           syncedDevices += 1;
+          moved = true;
         } else if (dev?.usesStackChanFrames !== false) {
           dev.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_MOTION, {
             ...(hasYaw ? { pan: safeYaw } : {}),
             ...(hasPitch ? { tilt: safePitch } : {}),
           }));
           syncedDevices += 1;
+          moved = true;
+        }
+        if (moved && !fromGaze) {
+          gazeCtrl?.setTarget?.(dev.id, { ...(hasYaw ? { yaw: safeYaw } : {}), ...(hasPitch ? { pitch: safePitch } : {}) });
         }
       }
       return { ok: true, deviceCount: syncedDevices, ...(hasYaw ? { yaw: safeYaw } : {}), ...(hasPitch ? { pitch: safePitch } : {}), speed: safeSpeed };
@@ -188,6 +199,7 @@ export async function speakToDevice(
     subtitlePrefix = '',
     postState = '',
     hardwareCtrl = null,
+    gazeCtrl = null,
     lastDiagnostics = null,
     logger = console,
   } = {},
@@ -208,11 +220,20 @@ export async function speakToDevice(
     return prefix && !body.startsWith(prefix) ? `${prefix}${body}` : body;
   };
 
-  if (pan !== undefined && pan !== null && Number.isFinite(Number(pan)) && device?.usesStackChanFrames !== false) {
-    device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_MOTION, { pan: Number(pan) }));
+  const hasPan = pan !== undefined && pan !== null && Number.isFinite(Number(pan));
+  const activeGaze = gazeCtrl || hardwareCtrl?.getGazeController?.() || null;
+  let panApplied = false;
+  if (hasPan) {
+    if (activeGaze && device?.mcpSupported) {
+      activeGaze.applyStatePosture?.(device, 'speaking', { pan: Number(pan), force: true });
+      panApplied = true;
+    } else if (!device?.mcpSupported && device?.usesStackChanFrames !== false) {
+      device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_MOTION, { pan: Number(pan) }));
+      panApplied = true;
+    }
   }
   const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
-  hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false });
+  hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false, skipGaze: panApplied });
   device.conn.sendJson(buildEmotionMessage(spokenEmotion));
   device.conn.sendJson(buildTtsState('start'));
   const startDelayPromise = waitSubtitleDelay(ttsStartSubtitleDelayMs, signal);

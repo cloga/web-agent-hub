@@ -901,3 +901,59 @@ test('Companion Stage: serves strict-CSP /stage assets, syncs WS clients via MCP
   const unbindMsg = await stageClient.waitForJson((m) => m.type === 'stage.state' && m.state?.kind === 'idle');
   assert.equal(unbindMsg.state.werewolf, null);
 });
+
+test('Speaker gaze wiring: drives attentive MCP postures on listen/think/speak/idle and routes emoteMove via set_head_angles', async (t) => {
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-gaze-123',
+    controlToken: 'ctrl-gaze-456',
+    pipelineMode: 'echo',
+    visualGazeTracking: false,
+    speechProvider: createSpeechProvider({ provider: 'mock' }),
+  });
+  const gwAddr = await gateway.start();
+  t.after(() => gateway.stop());
+
+  const dev = await connectMockStackChan({
+    port: gwAddr.port,
+    path: '/ws',
+    token: 'dev-gaze-123',
+    deviceId: 'sc-gaze-mcp',
+  });
+  t.after(() => dev.close());
+
+  const getHeadCalls = () => dev.textMessages
+    .filter((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.robot.set_head_angles')
+    .map((m) => m.payload.params.arguments);
+
+  // 1. Hello with MCP enabled -> initial idle posture (yaw: 0, pitch: 8)
+  dev.sendJson({ type: 'hello', version: 1, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000 } });
+  await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.robot.set_head_angles');
+  assert.equal(getHeadCalls()[0].yaw, 0);
+  assert.equal(getHeadCalls()[0].pitch, 8);
+
+  // 2. Manual moveHead remembers speaker position, and emoteMove on MCP routes via set_head_angles (no binary CONTROL_MOTION)
+  dev.textMessages.length = 0;
+  dev.binaryMessages.length = 0;
+  gateway.moveHead({ yaw: 15, pitch: 26, deviceId: 'sc-gaze-mcp' });
+  await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.robot.set_head_angles' && m.payload.params.arguments.yaw === 15);
+  gateway.emoteMove({ pan: -25, deviceId: 'sc-gaze-mcp' });
+  await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.robot.set_head_angles' && m.payload.params.arguments.yaw === -25);
+  const emoteCall = getHeadCalls().find((a) => a.yaw === -25);
+  assert.equal(emoteCall.pitch, 26, 'emoteMove on MCP device should use remembered target pitch');
+  assert.equal(dev.binaryMessages.length, 0, 'MCP emoteMove must not send binary CONTROL_MOTION');
+
+  // 3. Listen start -> attentive listening posture at remembered target (yaw: 15, pitch: 26); stop -> thinking -> speaking -> idle
+  dev.textMessages.length = 0;
+  dev.sendJson({ type: 'listen', state: 'start' });
+  await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.robot.set_head_angles' && m.payload.params.arguments.yaw === 15);
+  dev.sendJson({ type: 'listen', state: 'stop', text: '你好呀' });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.robot.set_head_angles' && m.payload.params.arguments.pitch === 8);
+
+  const calls = getHeadCalls();
+  assert.ok(calls.some((a) => a.yaw === 15 && a.pitch === 26), 'listening/speaking must target remembered speaker pose');
+  assert.ok(calls.some((a) => a.pitch === 30), 'thinking state must apply attentive tilt (+4 pitch)');
+  assert.equal(calls[calls.length - 1].pitch, 8, 'post-turn idle must relax back to idlePitch (8)');
+});

@@ -10,6 +10,7 @@ import { createWerewolfController } from './werewolfBridge.mjs';
 import { createStageHub, parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
 import { speakToDevice as deliverSpeechToDevice, createHardwareController } from './deviceSpeaker.mjs';
+import { createSpeakerGazeController } from './speakerGaze.mjs';
 import { buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { createAutoListenVad } from './vad.mjs';
 import { getVoiceCommandCatalog, parseLayer1VoiceCommand, executeLayer1VoiceCommand, dispatchTurnWithPhaseFollow, maybeAutoRolloverAfterTurn } from './voiceCommands.mjs';
@@ -217,6 +218,13 @@ export function createStackChanGateway(options = {}) {
   const visionBase = cleanPublicBaseUrl || lanUrl;
   const visionUrl = visionBase ? `${visionBase.replace(/\/+$/, '')}/vision/explain` : '';
   const hardwareCtrl = createHardwareController({ initialVolume: options.initialVolume ?? process.env.STACKCHAN_SPEAKER_VOLUME, devices, visionUrl, visionToken: cleanDeviceToken });
+  const speakerGaze = createSpeakerGazeController({
+    moveHead: (args) => hardwareCtrl.moveHead({ ...args, fromGaze: true }), requestMcpPhoto: hardwareCtrl.requestMcpPhoto,
+    waitForFrame: (since, opts) => visionBuffer.waitForFrame(since, opts),
+    enabled: options.autoGaze ?? (process.env.STACKCHAN_AUTO_GAZE !== 'false'), visualTrackingEnabled: options.visualGazeTracking ?? (process.env.STACKCHAN_VISUAL_GAZE !== 'false'),
+    defaultPitch: options.gazePitch ?? process.env.STACKCHAN_GAZE_PITCH, idlePitch: options.gazeIdlePitch ?? process.env.STACKCHAN_GAZE_IDLE_PITCH, logger,
+  });
+  hardwareCtrl.setGazeController(speakerGaze);
   const { getVolume, setVolume, moveHead, setLed } = hardwareCtrl;
 
   function speakToDevice(device, text, opts = {}) {
@@ -264,11 +272,17 @@ export function createStackChanGateway(options = {}) {
           dev.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_AVATAR, { emotion: String(emotion) }));
         }
       }
-      if (hasMotion && supportsStackChanFrames(dev)) {
-        const motion = {};
-        if (pan !== null && pan !== undefined) motion.pan = Number(pan);
-        if (tilt !== null && tilt !== undefined) motion.tilt = Number(tilt);
-        dev.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_MOTION, motion));
+      if (hasMotion) {
+        if (dev.mcpSupported) {
+          if (pan !== null && pan !== undefined && (tilt === null || tilt === undefined)) {
+            speakerGaze.applyStatePosture(dev, 'speaking', { pan, force: true });
+          } else {
+            hardwareCtrl.moveHead({ yaw: pan, pitch: tilt ?? speakerGaze.getTarget(dev.id).pitch, speed: 200, deviceId: dev.id, fromGaze: true });
+          }
+        } else if (supportsStackChanFrames(dev)) {
+          const motion = { ...(pan !== null && pan !== undefined ? { pan: Number(pan) } : {}), ...(tilt !== null && tilt !== undefined ? { tilt: Number(tilt) } : {}) };
+          dev.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_MOTION, motion));
+        }
       }
     }
     return { ok: true, deviceCount: targets.length, emotion: emotion || null, pan: pan ?? null, tilt: tilt ?? null };
@@ -492,7 +506,7 @@ export function createStackChanGateway(options = {}) {
       const layer1Cmd = parseLayer1VoiceCommand(transcript, { sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl });
       if (layer1Cmd.matched) {
         await executeLayer1VoiceCommand(layer1Cmd, {
-          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, sessionRouter, hubClient,
+          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, sessionRouter, hubClient, speakerGaze,
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getVolume, setVolume, speakToDevice, buildEmotionMessage,
           setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'),
         });
@@ -606,6 +620,7 @@ export function createStackChanGateway(options = {}) {
       device.listening = true;
       lastDiagnostics.peakVadRms = null;
       hardwareCtrl.setFeedbackState(device, 'listening');
+      if (device.mcpSupported && !werewolf.isActive()) void speakerGaze.trackSpeakerVisually(device);
       if (captureCameraOnListen && supportsStackChanFrames(device)) {
         device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
       }
@@ -751,6 +766,7 @@ export function createStackChanGateway(options = {}) {
     conn.on('close', () => {
       stopDeviceVad(device);
       hardwareCtrl.stopPulse(device);
+      speakerGaze.clearDevice(id);
       device.listening = false;
       device.pipelineModeOverride = null;
       device.activeTurnAbort?.abort(new Error('Device disconnected'));

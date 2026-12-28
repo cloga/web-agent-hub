@@ -27,6 +27,7 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'switch_speech_provider', title: '切换语音引擎', examples: Object.freeze(['切换语音到火山', '切换语音到Azure', '切换语音到自动']) }),
     Object.freeze({ id: 'switch_voice', title: '切换音色', examples: Object.freeze(['换个音色', '换男声', '换女声']) }),
     Object.freeze({ id: 'set_volume', title: '调节音量', examples: Object.freeze(['大声点', '小声点', '音量调到50', '静音']) }),
+    Object.freeze({ id: 'gaze', title: '头部朝向', examples: Object.freeze(['看我', '抬头一点', '低头一点', '回正']) }),
     Object.freeze({ id: 'werewolf_control', title: '狼人杀模式', examples: Object.freeze(['玩狼人杀', '退出狼人杀']) }),
   ]),
   layer2: Object.freeze([
@@ -120,6 +121,18 @@ export function parseLayer1VoiceCommand(transcript, {
     if (/^(?:我们来)?(?:玩|开始|进入|打开)\s*狼人杀$/iu.test(cleaned)) {
       return { matched: true, command: 'werewolf_control', action: 'start' };
     }
+    if (/^(?:看我|看着我|看这边|面向我|转过来看我|找我|朝向我)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'gaze', type: 'gaze', action: 'track' };
+    }
+    if (/^(?:抬头|抬起头|抬头一点|看高一点|往上看一点)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'gaze', type: 'gaze', action: 'pitch_up' };
+    }
+    if (/^(?:低头|低下头|低头一点|看低一点|往下看一点)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'gaze', type: 'gaze', action: 'pitch_down' };
+    }
+    if (/^(?:回正|头回正|看前面|正视前方)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'gaze', type: 'gaze', action: 'reset' };
+    }
     if (typeof parseStageVoiceControl === 'function') {
       const stageCmd = parseStageVoiceControl(cleaned);
       if (stageCmd?.matched) return { matched: true, command: 'stage_control', action: stageCmd.action };
@@ -151,6 +164,7 @@ export async function executeLayer1VoiceCommand(cmd, {
   unbindWerewolf,
   sessionRouter,
   hubClient,
+  speakerGaze,
   getSpeechProvider,
   getSpeechVoice,
   setSpeechProvider,
@@ -164,7 +178,7 @@ export async function executeLayer1VoiceCommand(cmd, {
     if (typeof setIdle === 'function') setIdle();
     else device.conn.sendJson(buildEmotionMessage('neutral'));
   };
-  switch (cmd.command) {
+  switch (cmd.command || cmd.type) {
     case 'stop_speaking':
       toIdle();
       return true;
@@ -240,6 +254,34 @@ export async function executeLayer1VoiceCommand(cmd, {
       }
       await speakToDevice(device, '请先在网页端绑定算力节点后再开启新阶段。', { emotion: 'neutral', signal });
       return true;
+    }
+    case 'gaze': {
+      if (!speakerGaze) {
+        await speakToDevice(device, '当前暂不支持头部朝向调节。', { emotion: 'neutral', signal });
+        return true;
+      }
+      if (cmd.action === 'track') {
+        const res = await speakerGaze.trackSpeakerVisually(device, { force: true });
+        if (!res?.found) speakerGaze.applyStatePosture?.(device, 'speaking', { force: true });
+        await speakToDevice(device, res?.found ? '看到你啦。' : '好，我面向你啦。', { emotion: 'happy', signal });
+        return true;
+      }
+      if (cmd.action === 'pitch_up') {
+        speakerGaze.nudgeTarget(device.id, { deltaPitch: 8 });
+        await speakToDevice(device, '好，抬头一点了。', { emotion: 'happy', signal });
+        return true;
+      }
+      if (cmd.action === 'pitch_down') {
+        speakerGaze.nudgeTarget(device.id, { deltaPitch: -8 });
+        await speakToDevice(device, '好，低头一点了。', { emotion: 'happy', signal });
+        return true;
+      }
+      if (cmd.action === 'reset') {
+        speakerGaze.resetTarget(device.id);
+        await speakToDevice(device, '好，已经回正了。', { emotion: 'happy', signal });
+        return true;
+      }
+      return false;
     }
     case 'werewolf_control': {
       if (cmd.action === 'stop') {
