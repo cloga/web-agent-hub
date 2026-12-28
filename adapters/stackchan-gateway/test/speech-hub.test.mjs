@@ -891,9 +891,11 @@ describe('hubClient.mjs', () => {
         voice: 'zh_female_cancan_mars_bigtts',
       });
       assert.equal(res.ok, true);
+      assert.equal(gw1.setVolume(88).ok, true);
       assert.equal(gw1.getStatus().asrProvider, 'volcengine');
       assert.equal(gw1.getStatus().ttsProvider, 'volcengine');
       assert.equal(gw1.getStatus().speechVoice, 'zh_female_cancan_mars_bigtts');
+      assert.equal(gw1.getStatus().volume, 88);
 
       // Simulate full gateway restart with a brand-new default SpeechProvider('auto')
       const gw2 = createStackChanGateway({
@@ -909,14 +911,16 @@ describe('hubClient.mjs', () => {
       assert.equal(st2.asrProvider, 'volcengine');
       assert.equal(st2.ttsProvider, 'volcengine');
       assert.equal(st2.speechVoice, 'zh_female_cancan_mars_bigtts');
+      assert.equal(st2.volume, 88);
 
-      // Mixed ASR/TTS split also survives restart
+      // Mixed ASR/TTS split and 0% mute volume also survive restart
       const resSplit = gw2.setSpeechProvider('', {
         asrProvider: 'volcengine',
         ttsProvider: 'azure',
         voice: 'zh-CN-XiaoxiaoNeural',
       });
       assert.equal(resSplit.ok, true);
+      assert.equal(gw2.setVolume(0).ok, true);
       const gw3 = createStackChanGateway({
         host: '127.0.0.1',
         port: 0,
@@ -930,6 +934,7 @@ describe('hubClient.mjs', () => {
       assert.equal(st3.asrProvider, 'volcengine');
       assert.equal(st3.ttsProvider, 'azure');
       assert.equal(st3.speechVoice, 'zh-CN-XiaoxiaoNeural');
+      assert.equal(st3.volume, 0);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

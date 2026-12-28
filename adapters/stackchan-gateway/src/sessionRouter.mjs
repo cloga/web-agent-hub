@@ -73,6 +73,14 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
   }
 
   let speechConfig = null;
+  let speakerVolume = null;
+
+  function normalizeVolume(raw) {
+    if (raw === '' || raw === null || raw === undefined || typeof raw === 'boolean') return null;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return null;
+    return Math.max(0, Math.min(100, Math.round(n)));
+  }
 
   function normalizeSpeechConfig(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -106,6 +114,8 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
     if (persistedBinding) computeBinding = persistedBinding;
     const persistedSpeech = normalizeSpeechConfig(persisted.speechConfig);
     if (persistedSpeech) speechConfig = persistedSpeech;
+    const persistedVol = normalizeVolume(persisted.volume);
+    if (persistedVol !== null) speakerVolume = persistedVol;
   }
 
   function findAliasForSession(sessionId) {
@@ -135,9 +145,23 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
       activeSessionId,
       computeBinding,
       ...(speechConfig ? { speechConfig } : {}),
+      ...(speakerVolume !== null ? { volume: speakerVolume } : {}),
       aliases: { ...aliasMap },
       updatedAt,
     });
+  }
+
+  function getVolume() {
+    return speakerVolume;
+  }
+
+  function setVolume(raw) {
+    const normalized = normalizeVolume(raw);
+    if (normalized === null) return { ok: false, error: 'volume must be a number between 0 and 100.' };
+    speakerVolume = normalized;
+    updatedAt = new Date().toISOString();
+    persist();
+    return { ok: true, volume: speakerVolume, updatedAt };
   }
 
   function getSpeechConfig() {
@@ -355,6 +379,8 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
     getComputeBinding,
     getSpeechConfig,
     setSpeechConfig,
+    getVolume,
+    setVolume,
     getSpeedPreset,
     setSpeedPreset,
     bindSession,
