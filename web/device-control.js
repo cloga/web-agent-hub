@@ -234,7 +234,12 @@
 
   const getFixtureSessions = () => normalizeSessions(window.uxFixture?.state?.sessions);
   const getFixtureHosts = () => normalizeHosts(window.uxFixture?.state?.hosts);
-  const resolveSpeechProvider = (d) => { const r = String(d?.speechProvider || speechCapabilities?.defaultProvider || 'auto').trim().toLowerCase(); return (r === 'azure' || r === 'volcengine' || r === 'auto') ? r : 'auto'; };
+  const normSpeechChoice = (raw, fb) => { const r = String(raw || fb || 'auto').trim().toLowerCase(); return (r === 'azure' || r === 'volcengine' || r === 'auto') ? r : 'auto'; };
+  const resolveSpeechProvider = (d) => normSpeechChoice(d?.speechProvider, speechCapabilities?.defaultProvider);
+  const resolveAsrProvider = (d) => normSpeechChoice(d?.asrProvider, resolveSpeechProvider(d));
+  const resolveTtsProvider = (d) => normSpeechChoice(d?.ttsProvider, resolveSpeechProvider(d));
+  const ENGINE_LABELS = { 'azure-ws': 'Azure 流式 WS', 'azure-fast': 'Azure Fast', azure: 'Azure', volcengine: '火山豆包', auto: '自动' };
+  const formatEngineLabel = (raw) => ENGINE_LABELS[String(raw || '').trim().toLowerCase()] || String(raw || '').trim() || '自动';
   const getBoundSessionId = (d) => { const id = d?.computeBinding?.sessionId || d?.activeSession?.sessionId || d?.boundSessionId || d?.sessionId; return typeof id === 'string' ? id.trim() : ''; };
   const getComputeBinding = (d) => {
     const dr = draftBindings.get(d?.deviceId), sv = d?.computeBinding || {};
@@ -295,9 +300,11 @@
       });
       let data = null;
       try { data = await res.json(); } catch { data = null; }
-      if (res.ok && action === 'set_speech_provider' && payload?.provider) {
-        device.speechProvider = payload.provider;
-        if (payload.voice !== undefined) device.speechVoice = String(payload.voice || '');
+      if (res.ok && action === 'set_speech_provider') {
+        if (payload?.provider) device.speechProvider = payload.provider;
+        if (payload?.asrProvider || payload?.provider) device.asrProvider = payload.asrProvider || payload.provider;
+        if (payload?.ttsProvider || payload?.provider) device.ttsProvider = payload.ttsProvider || payload.provider;
+        if (payload?.voice !== undefined) device.speechVoice = String(payload.voice || '');
       } else if (res.ok && action === 'set_relay_mode' && payload?.mode) {
         device.relayMode = payload.mode === 'cloud' ? 'cloud' : 'lan';
         device.preferredRelayHostId = device.relayMode === 'cloud' ? '' : String(payload.relayHostId || '');
@@ -484,33 +491,15 @@
 
     const azureOff = speechCapabilities?.providers?.azure?.configured === false ? ' · 未配置' : '';
     const volcOff = speechCapabilities?.providers?.volcengine?.configured === false ? ' · 未配置' : '';
-    const activeProvider = resolveSpeechProvider(device);
-    const activeVoice = String(device?.speechVoice || '').trim();
-    const speechRow = createEl('div', 'device-config-row');
-    speechRow.append(
-      createEl('span', 'device-config-label', '语音'),
-      makeSelect('data-device-speech-select', '语音提供方', [['auto', '自动 (主备降级)'], ['azure', `Azure Speech${azureOff}`], ['volcengine', `火山豆包语音${volcOff}`]], activeProvider, (val) => {
-        sendCommand(device, 'set_speech_provider', { provider: val, voice: '' }, '已下发语音提供方切换指令');
-      }),
-    );
-    grid.appendChild(speechRow);
-
+    const activeAsr = resolveAsrProvider(device), activeTts = resolveTtsProvider(device), activeVoice = String(device?.speechVoice || '').trim();
+    const mkRow = (label, attr, aria, opts, val, onChange) => { const r = createEl('div', 'device-config-row'); r.append(createEl('span', 'device-config-label', label), makeSelect(attr, aria, opts, val, onChange)); return r; };
+    grid.appendChild(mkRow('ASR', 'data-device-asr-select', 'ASR 语音识别提供方', [['auto', '自动 (Azure 流式优先)'], ['azure', `Azure (流式+Fast)${azureOff}`], ['volcengine', `火山豆包 BigModel${volcOff}`]], activeAsr, (val) => sendCommand(device, 'set_speech_provider', { asrProvider: val, ttsProvider: activeTts }, '已下发 ASR 识别引擎切换指令')));
+    grid.appendChild(mkRow('TTS', 'data-device-tts-select', 'TTS 语音合成提供方', [['auto', '自动 (主备降级)'], ['azure', `Azure Speech${azureOff}`], ['volcengine', `火山豆包语音${volcOff}`]], activeTts, (val) => sendCommand(device, 'set_speech_provider', { asrProvider: activeAsr, ttsProvider: val, voice: '' }, '已下发 TTS 合成引擎切换指令')));
     const azureVoices = Array.isArray(speechCapabilities?.providers?.azure?.voices) ? speechCapabilities.providers.azure.voices : [];
     const volcVoices = Array.isArray(speechCapabilities?.providers?.volcengine?.voices) ? speechCapabilities.providers.volcengine.voices : [];
-    const voiceChoices = activeProvider === 'azure'
-      ? azureVoices.map((v) => [v.id, v.label || v.id])
-      : (activeProvider === 'volcengine'
-        ? volcVoices.map((v) => [v.id, v.label || v.id])
-        : [...azureVoices.map((v) => [v.id, `Azure · ${v.label || v.id}`]), ...volcVoices.map((v) => [v.id, `火山 · ${v.label || v.id}`])]);
+    const voiceChoices = activeTts === 'azure' ? azureVoices.map((v) => [v.id, v.label || v.id]) : (activeTts === 'volcengine' ? volcVoices.map((v) => [v.id, v.label || v.id]) : [...azureVoices.map((v) => [v.id, `Azure · ${v.label || v.id}`]), ...volcVoices.map((v) => [v.id, `火山 · ${v.label || v.id}`])]);
     if (activeVoice && !voiceChoices.some(([id]) => id === activeVoice)) voiceChoices.unshift([activeVoice, activeVoice]);
-    const voiceRow = createEl('div', 'device-config-row');
-    voiceRow.append(
-      createEl('span', 'device-config-label', '音色'),
-      makeSelect('data-device-voice-select', 'TTS 音色', [['', '默认音色'], ...voiceChoices], activeVoice, (val) => {
-        sendCommand(device, 'set_speech_provider', { provider: activeProvider, voice: val }, '已下发音色切换指令');
-      }),
-    );
-    grid.appendChild(voiceRow);
+    grid.appendChild(mkRow('音色', 'data-device-voice-select', 'TTS 音色', [['', '默认音色'], ...voiceChoices], activeVoice, (val) => sendCommand(device, 'set_speech_provider', { asrProvider: activeAsr, ttsProvider: activeTts, voice: val }, '已下发音色切换指令')));
 
     const relayRow = window.DeviceWorkspaceUi?.buildRelayModeRow?.(device, {
       isBusy,
@@ -549,6 +538,12 @@
     const bound = device.activeSession?.alias || device.activeSession?.sessionId
       || device.boundSessionAlias || device.sessionAlias || device.boundSessionId || device.sessionId;
     meta.appendChild(createEl('div', '', bound ? `会话：${bound}` : '未绑定会话'));
+    if (!isCamera) {
+      const lt = device.telemetry?.lastTurn;
+      const hitAsr = lt?.asrProvider ? formatEngineLabel(lt.asrProvider) : `${formatEngineLabel(resolveAsrProvider(device))}（待对话）`;
+      const hitTts = lt?.ttsProvider ? formatEngineLabel(lt.ttsProvider) : `${formatEngineLabel(resolveTtsProvider(device))}（待对话）`;
+      meta.appendChild(createEl('div', '', `语音链路：ASR ${hitAsr} · TTS ${hitTts}`));
+    }
     const wwRound = getWerewolfRound(device);
     if (wwRound > 0) meta.appendChild(createEl('div', 'device-werewolf', `狼人杀第 ${wwRound} 轮`));
     card.appendChild(meta);

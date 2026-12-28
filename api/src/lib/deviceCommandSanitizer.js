@@ -68,11 +68,33 @@ function createCommandPayloadSanitizer({
     if (action === 'bind_werewolf' && !out.gameId) return { ok: false, error: 'bind_werewolf requires gameId.' };
     if (action === 'speak' && !out.text) return { ok: false, error: 'speak requires text.' };
     if (action === 'set_speech_provider') {
-      const provider = typeof out.provider === 'string' ? out.provider.toLowerCase() : '';
-      if (!ALLOWED_SPEECH_PROVIDERS.includes(provider)) {
-        return { ok: false, error: 'provider must be one of: auto, azure, volcengine.' };
+      const hasLegacy = out.provider !== undefined && out.provider !== '';
+      const hasAsr = out.asrProvider !== undefined && out.asrProvider !== '';
+      const hasTts = out.ttsProvider !== undefined && out.ttsProvider !== '';
+      if (!hasLegacy && !hasAsr && !hasTts) {
+        return { ok: false, error: 'provider, asrProvider, or ttsProvider must be one of: auto, azure, volcengine.' };
       }
-      out.provider = provider;
+      if (hasLegacy) {
+        const provider = typeof out.provider === 'string' ? out.provider.toLowerCase() : '';
+        if (!ALLOWED_SPEECH_PROVIDERS.includes(provider)) {
+          return { ok: false, error: 'provider must be one of: auto, azure, volcengine.' };
+        }
+        out.provider = provider;
+      }
+      if (hasAsr) {
+        const asrProvider = typeof out.asrProvider === 'string' ? out.asrProvider.toLowerCase() : '';
+        if (!ALLOWED_SPEECH_PROVIDERS.includes(asrProvider)) {
+          return { ok: false, error: 'asrProvider must be one of: auto, azure, volcengine.' };
+        }
+        out.asrProvider = asrProvider;
+      }
+      if (hasTts) {
+        const ttsProvider = typeof out.ttsProvider === 'string' ? out.ttsProvider.toLowerCase() : '';
+        if (!ALLOWED_SPEECH_PROVIDERS.includes(ttsProvider)) {
+          return { ok: false, error: 'ttsProvider must be one of: auto, azure, volcengine.' };
+        }
+        out.ttsProvider = ttsProvider;
+      }
       if (out.voice !== undefined) {
         const voice = String(out.voice || '').trim();
         if (voice && !sanitizeSpeechVoice(voice)) {

@@ -71,9 +71,15 @@ function sanitizeDeviceTelemetry(raw) {
     const totalMs = sanitizeBoundedNonNegInt(lt.totalMs, 3_600_000);
     const sttBytes = sanitizeBoundedNonNegInt(lt.sttBytes, 100_000_000);
     const updatedAt = sanitizeIsoLocal(lt.updatedAt);
+    const asrProvider = cleanText(lt.asrProvider, 40);
+    const ttsProvider = cleanText(lt.ttsProvider, 40);
     const hasOk = typeof lt.ok === 'boolean';
-    if (sttMs !== null || ttfaMs !== null || totalMs !== null || sttBytes !== null || updatedAt || hasOk) {
-      lastTurn = { sttMs, ttfaMs, totalMs, sttBytes, ok: Boolean(lt.ok), updatedAt };
+    if (sttMs !== null || ttfaMs !== null || totalMs !== null || sttBytes !== null || updatedAt || hasOk || asrProvider || ttsProvider) {
+      lastTurn = {
+        sttMs, ttfaMs, totalMs, sttBytes, ok: Boolean(lt.ok), updatedAt,
+        ...(asrProvider ? { asrProvider } : {}),
+        ...(ttsProvider ? { ttsProvider } : {}),
+      };
     }
   }
   const hasCounter = Object.values(counters).some((v) => v !== null);
@@ -292,6 +298,8 @@ function projectLogicalDevices(rawDevices) {
       computeBinding: pickObj('computeBinding'),
       activeSession: pickObj('activeSession'),
       speechProvider: pickVal('speechProvider', ''),
+      asrProvider: pickVal('asrProvider', ''),
+      ttsProvider: pickVal('ttsProvider', ''),
       speechVoice: pickVal('speechVoice', ''),
       volume: pickVol(),
       stage: hwRelayRecord?.stage || pickObj('stage'),

@@ -2332,9 +2332,13 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByText('狼人杀第 3 轮', { exact: true }).waitFor();
         await popover.getByText('语音口令清单（7 项本地快指令 + 自然语言）', { exact: true }).waitFor();
 
-        const speechSelect = popover.locator('[data-device-speech-select]');
-        await speechSelect.waitFor({ state: 'visible' });
-        assert.equal(await speechSelect.inputValue(), 'azure');
+        const asrSelect = popover.locator('[data-device-asr-select]');
+        const ttsSelect = popover.locator('[data-device-tts-select]');
+        await asrSelect.waitFor({ state: 'visible' });
+        await ttsSelect.waitFor({ state: 'visible' });
+        assert.equal(await asrSelect.inputValue(), 'azure');
+        assert.equal(await ttsSelect.inputValue(), 'azure');
+        await popover.getByText('语音链路：ASR Azure（待对话） · TTS Azure（待对话）', { exact: true }).waitFor();
 
         const sessionSelect = popover.locator('[data-device-session-select]');
         await sessionSelect.waitFor({ state: 'visible' });
@@ -2353,15 +2357,23 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
             const r = ctrl.getBoundingClientRect();
             return r.height >= 32 && r.left >= rect.left - 0.5 && r.right <= rect.right + 0.5;
           });
+          const labelsOk = [...el.querySelectorAll('.device-config-row')].every((row) => {
+            const lbl = row.querySelector('.device-config-label');
+            const ctrl = row.querySelector('.device-select, .device-volume-slider');
+            if (!lbl || !ctrl) return true;
+            return lbl.scrollWidth <= lbl.clientWidth + 1 && lbl.getBoundingClientRect().right <= ctrl.getBoundingClientRect().left + 0.5;
+          });
           return document.documentElement.scrollWidth <= window.innerWidth
             && rect.left >= 0 && rect.right <= window.innerWidth + 0.5
             && el.scrollWidth <= el.clientWidth + 1
-            && controlsOk;
+            && controlsOk && labelsOk;
         });
         assert.equal(layoutOk, true, `Device Control popover must fit without overflow at ${width}px`);
 
-        await speechSelect.selectOption('volcengine');
-        await popover.getByText('已下发语音提供方切换指令', { exact: true }).waitFor();
+        await asrSelect.selectOption('volcengine');
+        await popover.getByText('已下发 ASR 识别引擎切换指令', { exact: true }).waitFor();
+        await ttsSelect.selectOption('volcengine');
+        await popover.getByText('已下发 TTS 合成引擎切换指令', { exact: true }).waitFor();
 
         await popover.locator('[data-device-voice-select]').selectOption('zh_male_shaonianzixin_moon_bigtts');
         await popover.getByText('已下发音色切换指令', { exact: true }).waitFor();
@@ -2406,8 +2418,9 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `${width}px cheat sheet overflow`);
 
         assert.deepEqual(postedCommands, [
-          { action: 'set_speech_provider', payload: { provider: 'volcengine', voice: '' } },
-          { action: 'set_speech_provider', payload: { provider: 'volcengine', voice: 'zh_male_shaonianzixin_moon_bigtts' } },
+          { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'azure' } },
+          { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'volcengine', voice: '' } },
+          { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'volcengine', voice: 'zh_male_shaonianzixin_moon_bigtts' } },
           { action: 'set_volume', payload: { volume: 45 } },
           {
             action: 'bind_compute',
@@ -2551,7 +2564,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByText('书房 USB 摄像头', { exact: true }).waitFor();
         await popover.getByText('已连摄像头', { exact: true }).waitFor();
         assert.equal(await popover.locator('.device-card').count(), 1);
-        assert.equal(await popover.locator('[data-device-speech-select]').count(), 0);
+        assert.equal(await popover.locator('[data-device-asr-select]').count(), 0);
+        assert.equal(await popover.locator('[data-device-tts-select]').count(), 0);
         assert.equal(await popover.locator('[data-device-gateway-url]').count(), 0);
         assert.equal(await popover.locator('[data-copy-stackchan-prompt]').count(), 0);
         assert.equal(await popover.locator('[data-copy-camera-prompt]').count(), 1);
