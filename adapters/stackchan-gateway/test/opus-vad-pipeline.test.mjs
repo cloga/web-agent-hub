@@ -165,8 +165,8 @@ test('sendDownlinkAudio paces Opus packets with prebuffer + 60ms intervals and s
   assert.equal(count, 5);
   assert.equal(sent.length, 5);
   assert.deepEqual(sent, packets);
-  // First 2 frames sent immediately, then 3 paced 60ms intervals, then 120ms drain (2 * 60ms)
-  assert.deepEqual(sleeps, [60, 60, 60, 120]);
+  // First 2 frames sent immediately, then 3 paced 60ms intervals, then 240ms drain (2 * 60ms + 120ms tail margin)
+  assert.deepEqual(sleeps, [60, 60, 60, 240]);
 
   // Mid-stream abort stops before sending remaining packets
   const ac = new AbortController();
@@ -273,9 +273,9 @@ test('createAutoListenVad detects speech->silence via PCM RMS, skips ffmpeg on D
   assert.equal(noSpeechReason, 'no_speech');
 });
 
-test('low-latency defaults: sendDownlinkAudio prebuffer=3 frames and createAutoListenVad silenceDurationMs=900ms', async () => {
-  // 1. Default prebufferFrames is 3 (180ms at 60ms/frame): first 3 burst, frames 4..5 pace at 60ms, drain=180ms
-  const packets = Array.from({ length: 5 }, (_, i) => Buffer.from([0x18, i]));
+test('low-latency defaults: sendDownlinkAudio prebuffer=5 frames and createAutoListenVad silenceDurationMs=900ms', async () => {
+  // 1. Default prebufferFrames is 5 (300ms at 60ms/frame): first 5 burst, frames 6..7 pace at 60ms, drain=300+120=420ms
+  const packets = Array.from({ length: 7 }, (_, i) => Buffer.from([0x18, i]));
   const sleeps = [];
   let fakeNow = 1000;
   const dlDevice = {
@@ -294,7 +294,7 @@ test('low-latency defaults: sendDownlinkAudio prebuffer=3 frames and createAutoL
       fakeNow += ms;
     },
   });
-  assert.deepEqual(sleeps, [60, 60, 180], 'default prebufferFrames should be 3 (180ms drain)');
+  assert.deepEqual(sleeps, [60, 60, 420], 'default prebufferFrames should be 5 (300ms + 120ms tail drain)');
 
   // 2. Default VAD silenceDurationMs is 900ms: 14 DTX frames (840ms) stays active; +2 DTX frames (960ms >= 900ms) ends
   const loudPcm = makePcm16Tone(5000, 960);

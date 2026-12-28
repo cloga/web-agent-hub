@@ -4,7 +4,8 @@ import { wrapPcm16AsWav } from './speech.mjs';
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const OGG_CAPTURE_PATTERN = Buffer.from('OggS', 'ascii');
-const DEFAULT_PREBUFFER_FRAMES = 3;
+const DEFAULT_PREBUFFER_FRAMES = 5;
+const DEFAULT_DRAIN_TAIL_MARGIN_MS = 120;
 
 const defaultSleep = (ms) => new Promise((resolve) => {
   const timer = setTimeout(resolve, Math.max(0, ms));
@@ -398,13 +399,19 @@ export function parseOpusPacketDurationMs(packet) {
 export function createDownlinkPacer({
   frameDurationMs = 60,
   prebufferFrames = DEFAULT_PREBUFFER_FRAMES,
+  drainTailMarginMs = DEFAULT_DRAIN_TAIL_MARGIN_MS,
   pacing = true,
   sleepImpl = defaultSleep,
   nowImpl = Date.now,
 } = {}) {
   const safeFrameMs = Math.max(10, Math.min(120, Math.floor(Number(frameDurationMs) || 60)));
   const burstCount = Math.max(1, Math.floor(Number(prebufferFrames) || DEFAULT_PREBUFFER_FRAMES));
-  let startTime = null;
+  const parsedTail = Number(drainTailMarginMs);
+  const safeTailMarginMs = Number.isFinite(parsedTail) && parsedTail >= 0
+    ? Math.min(1000, Math.floor(parsedTail))
+    : DEFAULT_DRAIN_TAIL_MARGIN_MS;
+  let windowStart = null;
+  let windowSent = 0;
   let totalSent = 0;
 
   return {
@@ -412,29 +419,31 @@ export function createDownlinkPacer({
     async paceNext(signal = null) {
       if (!pacing) {
         totalSent += 1;
+        windowSent += 1;
         return;
       }
       const now = nowImpl();
-      if (startTime === null) {
-        startTime = now;
+      if (windowStart === null) {
+        windowStart = now;
+      } else if (windowSent > 0 && now >= windowStart + windowSent * safeFrameMs) {
+        // Device playback buffer has completely drained during an upstream stall:
+        // re-anchor windowStart/windowSent so up to burstCount frames burst to refill it.
+        windowStart = now;
+        windowSent = 0;
       }
-      if (totalSent >= burstCount) {
-        let targetTime = startTime + (totalSent - burstCount + 1) * safeFrameMs;
-        // If upstream stalled longer than a full prebuffer window, re-anchor to avoid a sudden burst
-        if (now - targetTime > burstCount * safeFrameMs) {
-          startTime = now - (totalSent - burstCount + 1) * safeFrameMs;
-          targetTime = now;
-        }
+      if (windowSent >= burstCount) {
+        const targetTime = windowStart + (windowSent - burstCount + 1) * safeFrameMs;
         const delayMs = targetTime - now;
         if (delayMs > 0) {
           await abortableSleep(delayMs, signal, sleepImpl);
         }
       }
       totalSent += 1;
+      windowSent += 1;
     },
     async drain(signal = null) {
       if (!pacing || totalSent <= 0 || signal?.aborted) return;
-      const drainMs = Math.min(totalSent, burstCount) * safeFrameMs;
+      const drainMs = Math.min(windowSent, burstCount) * safeFrameMs + safeTailMarginMs;
       await abortableSleep(drainMs, signal, sleepImpl);
     },
   };
