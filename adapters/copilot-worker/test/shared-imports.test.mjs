@@ -20,6 +20,7 @@ const EXPECTED_SHARED_MODULES = [
   'deltaBatcher.mjs',
   'gitRepo.mjs',
   'policy.mjs',
+  'rearview.mjs',
   'runawayGuard.mjs',
   'sleepInhibitor.mjs',
   'stepTelemetry.mjs',
