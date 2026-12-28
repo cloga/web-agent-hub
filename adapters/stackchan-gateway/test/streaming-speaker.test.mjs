@@ -789,8 +789,48 @@ test('hubClient.subscribeTurnDeltas forwards turn.tool and archivedText filtered
     close() { this.readyState = 3; }
   }
 
-  let completed = false;
-  const client = createHubClient({
+  const emit = (data) => { for (const fn of listeners.get('message') || []) fn({ data: JSON.stringify({ type: 'message', data }) }); };
+
+  // 1. Direct subscribeTurnDeltas contract: turnId filtering, normalized onTool payload, archivedText forwarding, and onTool-only subscription
+  const directClient = createHubClient({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'host-tok',
+    WebSocketImpl: MockWebSocket,
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ mode: 'webpubsub', url: 'wss://wps.example.test/hub' }) }),
+  });
+  const gotDeltas = [];
+  const gotTools = [];
+  const subBoth = await directClient.subscribeTurnDeltas('s_sub', 't_target', {
+    onDelta: (ev) => gotDeltas.push(ev),
+    onTool: (ev) => gotTools.push(ev),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  emit({ type: 'turn.tool', sessionId: 's_sub', turnId: 't_other', payload: { label: '正在调用 grep…', totalCount: 1, activeCount: 1, step: { phase: 'start', name: 'grep' } } });
+  emit({ type: 'turn.tool', sessionId: 's_sub', turnId: 't_target', payload: { label: '正在调用 powershell…', totalCount: 2, activeCount: 1, step: { phase: 'start', name: 'powershell' } } });
+  emit({ type: 'turn.delta', sessionId: 's_sub', turnId: 't_target', payload: { delta: '', textEpoch: 1, textEnd: 0, archivedText: '中间说明' } });
+  emit({ type: 'turn.delta', sessionId: 's_sub', turnId: 't_target', payload: { delta: '最终一句。', textEpoch: 1, textEnd: 5 } });
+  assert.deepEqual(gotTools, [{ label: '正在调用 powershell…', totalCount: 2, activeCount: 1, phase: 'start', name: 'powershell' }]);
+  assert.deepEqual(gotDeltas, [
+    { delta: '', textEpoch: 1, textEnd: 0, archivedText: '中间说明' },
+    { delta: '最终一句。', textEpoch: 1, textEnd: 5 },
+  ]);
+  subBoth.close();
+
+  listeners.clear();
+  const toolOnlyEvents = [];
+  const subToolOnly = await directClient.subscribeTurnDeltas('s_sub', 't_only', {
+    onTool: (ev) => toolOnlyEvents.push(ev),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(subToolOnly.isConnected(), true);
+  emit({ type: 'turn.tool', sessionId: 's_sub', turnId: 't_only', payload: { label: '正在调用 view…', totalCount: 1, activeCount: 0, phase: 'finish', name: 'view' } });
+  assert.deepEqual(toolOnlyEvents, [{ label: '正在调用 view…', totalCount: 1, activeCount: 0, phase: 'finish', name: 'view' }]);
+  subToolOnly.close();
+
+  // 2. runStreamingTurnReply: foreign turnId turn.tool must NOT suppress streaming on active turn
+  listeners.clear();
+  let doneForeign = false;
+  const foreignClient = createHubClient({
     hubUrl: 'https://hub.example.test',
     hostToken: 'host-tok',
     WebSocketImpl: MockWebSocket,
@@ -802,44 +842,84 @@ test('hubClient.subscribeTurnDeltas forwards turn.tool and archivedText filtered
         ok: true,
         status: 200,
         text: async () => JSON.stringify({
-          messages: completed ? [{ role: 'assistant', turnId: 't_tool', status: 'completed', content: '最终结论只有这一句。' }] : [],
+          messages: doneForeign ? [{ role: 'assistant', turnId: 't_chat', status: 'completed', content: '今天天气很好。' }] : [],
         }),
       };
     },
   });
-
-  const spokenFallback = [];
-  const streamedSynth = [];
-  const device = { id: 'dev-int', conn: { readyState: 'open', sendJson() {}, sendBinary() {} } };
-  const runPromise = runStreamingTurnReply({
-    hubClient: client,
-    sessionId: 's_tool',
-    turnId: 't_tool',
-    device,
+  const foreignStreamed = [];
+  const foreignFallback = [];
+  const devForeign = { id: 'dev-foreign', conn: { readyState: 'open', sendJson() {}, sendBinary() {} } };
+  const foreignPromise = runStreamingTurnReply({
+    hubClient: foreignClient,
+    sessionId: 's_chat',
+    turnId: 't_chat',
+    device: devForeign,
     stage: { updateSubtitle() {} },
     sessionRouter: { getActiveSession: () => null },
-    speakToDevice: async (_dev, text) => { spokenFallback.push(text); },
-    speechProvider: { configured: true, async synthesize(t) { streamedSynth.push(t); return { audio: Buffer.from('a') }; } },
+    speakToDevice: async (_dev, text) => { foreignFallback.push(text); },
+    speechProvider: { configured: true, async synthesize(t) { foreignStreamed.push(t); return { audio: Buffer.from('a') }; } },
     audioCodec: { async encodeToOpusPackets() { return [Buffer.from([0xf8, 0x01])]; } },
     downlinkPacing: false,
   });
-
   await new Promise((r) => setTimeout(r, 30));
-  const emit = (data) => { for (const fn of listeners.get('message') || []) fn({ data: JSON.stringify({ type: 'message', data }) }); };
+  emit({ type: 'turn.tool', sessionId: 's_chat', turnId: 't_other', payload: { label: '正在调用 powershell…', totalCount: 5, activeCount: 1, step: { phase: 'start', name: 'powershell' } } });
+  emit({ type: 'turn.delta', sessionId: 's_chat', turnId: 't_chat', payload: { delta: '今天天气很好。', textEpoch: 0, textEnd: 7 } });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(foreignStreamed, ['今天天气很好。']);
+  doneForeign = true;
+  emit({ type: 'turn.done', sessionId: 's_chat', turnId: 't_chat', payload: {} });
+  const foreignOut = await foreignPromise;
+  assert.equal(foreignOut.completed, true);
+  assert.deepEqual(foreignFallback, []);
 
-  // Foreign turnId tool event must be ignored; matching turnId tool event suppresses mid-turn commentary
-  emit({ type: 'turn.tool', sessionId: 's_tool', turnId: 't_other', payload: { label: '正在调用 grep…', totalCount: 1, activeCount: 1, step: { phase: 'start', name: 'grep' } } });
+  // 3. runStreamingTurnReply: matching turn.tool suppresses splittable epoch-0 delta WITHOUT any textEpoch bump
+  listeners.clear();
+  let doneTool = false;
+  const toolClient = createHubClient({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'host-tok',
+    WebSocketImpl: MockWebSocket,
+    fetchImpl: async (url) => {
+      if (url.endsWith('/api/pubsub/negotiate')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ mode: 'webpubsub', url: 'wss://wps.example.test/hub' }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          messages: doneTool ? [{ role: 'assistant', turnId: 't_tool', status: 'completed', content: '最终结论只有这一句。' }] : [],
+        }),
+      };
+    },
+  });
+  const toolStreamed = [];
+  const toolFallback = [];
+  const devTool = { id: 'dev-int', conn: { readyState: 'open', sendJson() {}, sendBinary() {} } };
+  const toolPromise = runStreamingTurnReply({
+    hubClient: toolClient,
+    sessionId: 's_tool',
+    turnId: 't_tool',
+    device: devTool,
+    stage: { updateSubtitle() {} },
+    sessionRouter: { getActiveSession: () => null },
+    speakToDevice: async (_dev, text) => { toolFallback.push(text); },
+    speechProvider: { configured: true, async synthesize(t) { toolStreamed.push(t); return { audio: Buffer.from('a') }; } },
+    audioCodec: { async encodeToOpusPackets() { return [Buffer.from([0xf8, 0x01])]; } },
+    downlinkPacing: false,
+  });
+  await new Promise((r) => setTimeout(r, 30));
   emit({ type: 'turn.tool', sessionId: 's_tool', turnId: 't_tool', payload: { label: '正在调用 powershell…', totalCount: 1, activeCount: 1, step: { phase: 'start', name: 'powershell' } } });
-  emit({ type: 'turn.delta', sessionId: 's_tool', turnId: 't_tool', payload: { delta: "Next I'll inspect the logs.", textEpoch: 0, textEnd: 27 } });
-  emit({ type: 'turn.delta', sessionId: 's_tool', turnId: 't_tool', payload: { delta: '', textEpoch: 1, textEnd: 0, archivedText: "Next I'll inspect the logs." } });
-  await new Promise((r) => setTimeout(r, 25));
+  // Splittable Chinese sentence at textEpoch: 0 (no epoch bump!) would immediately stream if onTool wiring were absent
+  emit({ type: 'turn.delta', sessionId: 's_tool', turnId: 't_tool', payload: { delta: '中间过程绝对不该被播报出来。', textEpoch: 0, textEnd: 14 } });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(toolStreamed, []);
 
-  completed = true;
+  doneTool = true;
   emit({ type: 'turn.done', sessionId: 's_tool', turnId: 't_tool', payload: {} });
-
-  const out = await runPromise;
-  assert.equal(out.completed, true);
-  assert.deepEqual(streamedSynth, []);
-  assert.deepEqual(spokenFallback, ['最终结论只有这一句。']);
+  const toolOut = await toolPromise;
+  assert.equal(toolOut.completed, true);
+  assert.deepEqual(toolStreamed, []);
+  assert.deepEqual(toolFallback, ['最终结论只有这一句。']);
 });
 
