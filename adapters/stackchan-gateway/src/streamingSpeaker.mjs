@@ -1,6 +1,7 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage } from './protocol.mjs';
 import { extractSpokenSentences } from './spokenFilter.mjs';
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
+import { canUseDirectStreamingTts, streamDirectTtsToDevice } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError } from './speechErrors.mjs';
 
 const STREAMING_COALESCE_MIN_CHARS = 24;
@@ -185,6 +186,26 @@ export function createStreamingSpeaker({
   };
   let enqueuedSentences = 0;
   let coalesceBuf = '';
+  let activeStreamAbort = null;
+  const allowDirectStream = canUseDirectStreamingTts({ device, speechProvider, audioCodec });
+
+  function recordTtsFailure(err) {
+    ttsErrors += 1;
+    const ttsProvider = String(
+      err?.provider
+      || (typeof speechProvider?.getTtsProvider === 'function' ? speechProvider.getTtsProvider() : '')
+      || (typeof speechProvider?.getProvider === 'function' ? speechProvider.getProvider() : '')
+      || speechProvider?.provider
+      || '',
+    ).trim();
+    const classified = classifySpeechError(err, { stage: 'tts', provider: ttsProvider });
+    if (lastDiagnostics) {
+      lastDiagnostics.lastTtsError = classified;
+      if (!preservePrimaryError) lastDiagnostics.lastError = classified.summary;
+    }
+    try { onTtsError?.(classified, err); } catch { /* ignore */ }
+    logger.warn?.(`[stackchan-gateway] Streaming TTS synthesis failed (${classified.summary}): ${err?.message || err}`);
+  }
 
   function prepareSentence(sentence) {
     if (!canSynth || effectiveSignal.aborted || device?.conn?.readyState !== 'open') {
@@ -284,7 +305,79 @@ export function createStreamingSpeaker({
           const item = queue.shift();
           inFlightCount += 1;
           try {
-            const prepared = await item.prep;
+            let handledByStream = false;
+            if (item.streamDirect && canSynth) {
+              let sentenceStarted = false;
+              const streamCtrl = new AbortController();
+              const onEffAbort = () => { if (!streamCtrl.signal.aborted) streamCtrl.abort(effectiveSignal.reason); };
+              if (effectiveSignal.aborted || suppressMidTurnStreaming) onEffAbort();
+              else effectiveSignal.addEventListener('abort', onEffAbort, { once: true });
+              activeStreamAbort = streamCtrl;
+              try {
+                const streamOut = await streamDirectTtsToDevice({
+                  device,
+                  text: item.sentence,
+                  synthOpts,
+                  speechProvider,
+                  audioCodec,
+                  volume,
+                  pacer,
+                  encodeFrame: encodeStackChanFrame,
+                  opusMsgType: STACKCHAN_MSG.OPUS,
+                  expectedAudioEpoch: () => audioEpoch,
+                  signal: streamCtrl.signal,
+                  pacing: downlinkPacing,
+                  prebufferFrames: downlinkPrebufferFrames,
+                  drain: false,
+                  logger,
+                  onBeforeFirstPacket: async () => {
+                    if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') return false;
+                    await runBeforeFirstSpeech();
+                    if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') return false;
+                    ensureTtsStarted();
+                    if (isStaleEpoch()) return false;
+                    device.conn.sendJson(buildTtsState('sentence_start', item.sentence));
+                    sentenceStarted = true;
+                    return true;
+                  },
+                  onFirstPacket: ({ firstPacketMs }) => {
+                    if (ttsFirstMs === null && typeof firstPacketMs === 'number') ttsFirstMs = firstPacketMs;
+                    if (firstAudioAt === null) firstAudioAt = Date.now();
+                  },
+                });
+                if (streamOut.handled) {
+                  handledByStream = true;
+                  sentPackets += streamOut.sentPackets;
+                  if (typeof device.downlinkPackets === 'number') device.downlinkPackets += streamOut.sentPackets;
+                  if (sentenceStarted && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
+                    device.conn.sendJson(buildTtsState('sentence_end', item.sentence));
+                    spokenSentences += 1;
+                  }
+                }
+              } catch (streamErr) {
+                handledByStream = true;
+                if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') break;
+                if (!sentenceStarted) {
+                  await runBeforeFirstSpeech();
+                  if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') break;
+                  ensureTtsStarted();
+                  if (isStaleEpoch()) break;
+                  device.conn.sendJson(buildTtsState('sentence_start', item.sentence));
+                  sentenceStarted = true;
+                }
+                recordTtsFailure(streamErr);
+                if (!effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
+                  device.conn.sendJson(buildTtsState('sentence_end', item.sentence));
+                  spokenSentences += 1;
+                }
+              } finally {
+                if (activeStreamAbort === streamCtrl) activeStreamAbort = null;
+                effectiveSignal.removeEventListener('abort', onEffAbort);
+              }
+            }
+            if (handledByStream) continue;
+
+            const prepared = await (item.prep || prepareSentence(item.sentence));
             if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') break;
             if (ttsFirstMs === null && typeof prepared.synthMs === 'number') ttsFirstMs = prepared.synthMs;
             await runBeforeFirstSpeech();
@@ -293,21 +386,7 @@ export function createStreamingSpeaker({
             if (isStaleEpoch()) break;
             device.conn.sendJson(buildTtsState('sentence_start', item.sentence));
             if (prepared.error) {
-              ttsErrors += 1;
-              const ttsProvider = String(
-                prepared.error?.provider
-                || (typeof speechProvider?.getTtsProvider === 'function' ? speechProvider.getTtsProvider() : '')
-                || (typeof speechProvider?.getProvider === 'function' ? speechProvider.getProvider() : '')
-                || speechProvider?.provider
-                || '',
-              ).trim();
-              const classified = classifySpeechError(prepared.error, { stage: 'tts', provider: ttsProvider });
-              if (lastDiagnostics) {
-                lastDiagnostics.lastTtsError = classified;
-                if (!preservePrimaryError) lastDiagnostics.lastError = classified.summary;
-              }
-              try { onTtsError?.(classified, prepared.error); } catch { /* ignore */ }
-              logger.warn?.(`[stackchan-gateway] Streaming TTS synthesis failed (${classified.summary}): ${prepared.error?.message || prepared.error}`);
+              recordTtsFailure(prepared.error);
             } else if (prepared.audio?.length > 0) {
               if (firstAudioAt === null) firstAudioAt = Date.now();
               const pktCount = await sendDownlinkAudio(device, prepared.audio, {
@@ -345,8 +424,13 @@ export function createStreamingSpeaker({
     if (!sentence || effectiveSignal.aborted) return 0;
     if (spokenSentences + queue.length + inFlightCount >= maxSentences) return 0;
     spokenChars += sentence.length + 1;
+    const isFirstSentence = enqueuedSentences === 0;
     enqueuedSentences += 1;
-    queue.push({ sentence, prep: prepareSentence(sentence) });
+    if (isFirstSentence && allowDirectStream && canSynth) {
+      queue.push({ sentence, streamDirect: true, prep: null });
+    } else {
+      queue.push({ sentence, streamDirect: false, prep: prepareSentence(sentence) });
+    }
     return 1;
   }
 
@@ -412,6 +496,9 @@ export function createStreamingSpeaker({
     pendingRaw = '';
     coalesceBuf = '';
     queue.length = 0;
+    if (activeStreamAbort && !activeStreamAbort.signal.aborted) {
+      activeStreamAbort.abort(new Error('Mid-turn streaming suppressed by tool execution'));
+    }
     notifyWorker();
   }
 

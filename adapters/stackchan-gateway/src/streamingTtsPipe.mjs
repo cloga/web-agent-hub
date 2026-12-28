@@ -1,0 +1,470 @@
+import { spawn } from 'node:child_process';
+import { createDownlinkPacer } from './audioCodec.mjs';
+
+const OGG_CAPTURE = Buffer.from('OggS', 'ascii');
+const OPUS_HEAD = Buffer.from('OpusHead', 'ascii');
+const OPUS_TAGS = Buffer.from('OpusTags', 'ascii');
+const MAX_OGG_BUFFER_BYTES = 2 * 1024 * 1024;
+const MAX_STDERR_BYTES = 512;
+
+export function resolveStreamingFfmpegBin(ffmpegPath = '') {
+  const clean = String(ffmpegPath || '').trim();
+  if (clean) return clean;
+  return String(process.env.FFMPEG_BIN || 'ffmpeg').trim() || 'ffmpeg';
+}
+
+/**
+ * Pure-JS incremental Ogg/Opus page parser.
+ * Feeds raw stdout chunks from a live Ogg/Opus stream and immediately returns
+ * complete raw Opus payload packets (skipping OpusHead and OpusTags headers).
+ */
+export function createOggOpusStreamExtractor() {
+  let buf = Buffer.alloc(0);
+  let pendingLacing = [];
+
+  return {
+    push(chunk) {
+      if (!chunk || chunk.length === 0) return [];
+      const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (buf.length + incoming.length > MAX_OGG_BUFFER_BYTES) {
+        buf = Buffer.alloc(0);
+        pendingLacing = [];
+        throw new Error(`Streaming Ogg/Opus buffer exceeded ${MAX_OGG_BUFFER_BYTES} bytes.`);
+      }
+      buf = buf.length > 0 ? Buffer.concat([buf, incoming]) : Buffer.from(incoming);
+      const packets = [];
+
+      while (buf.length >= 27) {
+        const idx = buf.indexOf(OGG_CAPTURE);
+        if (idx < 0) {
+          buf = buf.subarray(Math.max(0, buf.length - 3));
+          break;
+        }
+        if (idx > 0) buf = buf.subarray(idx);
+        if (buf.length < 27) break;
+
+        const pageSegs = buf[26];
+        const headerLen = 27 + pageSegs;
+        if (buf.length < headerLen) break;
+
+        let bodyLen = 0;
+        for (let i = 0; i < pageSegs; i += 1) bodyLen += buf[27 + i];
+        const pageLen = headerLen + bodyLen;
+        if (buf.length < pageLen) break;
+
+        let pos = headerLen;
+        for (let i = 0; i < pageSegs; i += 1) {
+          const segLen = buf[27 + i];
+          pendingLacing.push(buf.subarray(pos, pos + segLen));
+          pos += segLen;
+          if (segLen < 255) {
+            const pkt = pendingLacing.length === 1
+              ? Buffer.from(pendingLacing[0])
+              : Buffer.concat(pendingLacing);
+            pendingLacing = [];
+            if (
+              pkt.length > 0
+              && !(pkt.length >= 8 && (pkt.subarray(0, 8).equals(OPUS_HEAD) || pkt.subarray(0, 8).equals(OPUS_TAGS)))
+            ) {
+              packets.push(pkt);
+            }
+          }
+        }
+        buf = buf.subarray(pageLen);
+      }
+
+      return packets;
+    },
+    reset() {
+      buf = Buffer.alloc(0);
+      pendingLacing = [];
+    },
+  };
+}
+
+function buildVolumeFilterArg(volume) {
+  if (volume === null || volume === undefined || volume === '' || typeof volume === 'boolean') return null;
+  const num = Number(volume);
+  if (!Number.isFinite(num)) return null;
+  const clamped = Math.max(0, Math.min(100, Math.round(num)));
+  if (clamped === 100) return null;
+  const gain = Number((clamped / 100).toFixed(3));
+  return `volume=${gain}`;
+}
+
+/**
+ * Live PCM16-LE -> 60ms Opus streaming encoder backed by a single ffmpeg process
+ * with -flush_packets 1 and -page_duration <frameDurationMs*1000> so Opus packets
+ * emerge within ~6-15ms of each incoming PCM chunk.
+ */
+export function createStreamingPcm16ToOpusEncoder({
+  sampleRate = 16000,
+  channels = 1,
+  frameDurationMs = 60,
+  volume = null,
+  ffmpegPath = '',
+  signal = null,
+  spawnImpl = spawn,
+} = {}) {
+  const safeSr = Math.max(8000, Math.min(48000, Math.floor(Number(sampleRate) || 16000)));
+  const safeCh = Math.max(1, Math.min(2, Math.floor(Number(channels) || 1)));
+  const safeFrameMs = [10, 20, 40, 60].includes(Number(frameDurationMs)) ? Number(frameDurationMs) : 60;
+  const volFilter = buildVolumeFilterArg(volume);
+
+  const args = [
+    '-hide_banner', '-loglevel', 'error',
+    '-f', 's16le', '-ar', String(safeSr), '-ac', String(safeCh), '-i', 'pipe:0',
+    ...(volFilter ? ['-af', volFilter] : []),
+    '-c:a', 'libopus', '-b:a', '24k', '-vbr', 'on', '-application', 'voip',
+    '-frame_duration', String(safeFrameMs),
+    '-flush_packets', '1',
+    '-page_duration', String(safeFrameMs * 1000),
+    '-f', 'ogg', 'pipe:1',
+  ];
+
+  const extractor = createOggOpusStreamExtractor();
+  const queue = [];
+  const stderrChunks = [];
+  let stderrBytes = 0;
+  let closed = false;
+  let aborted = false;
+  let terminalError = null;
+  let waiter = null;
+  let stdinEnded = false;
+  let child = null;
+
+  const wake = () => {
+    if (!waiter) return;
+    const fn = waiter;
+    waiter = null;
+    fn();
+  };
+
+  const finish = (err = null) => {
+    if (err && !terminalError && !aborted) terminalError = err;
+    if (closed) return;
+    closed = true;
+    signal?.removeEventListener?.('abort', onAbort);
+    wake();
+  };
+
+  const abort = (err = null) => {
+    if (aborted) return;
+    aborted = true;
+    if (err && !terminalError) terminalError = err;
+    signal?.removeEventListener?.('abort', onAbort);
+    try { child?.stdin?.destroy?.(); } catch { /* ignore */ }
+    try { child?.stdout?.destroy?.(); } catch { /* ignore */ }
+    try { child?.stderr?.destroy?.(); } catch { /* ignore */ }
+    try { child?.kill?.('SIGKILL'); } catch { /* ignore */ }
+    finish();
+  };
+
+  const onAbort = () => abort();
+  if (signal?.aborted) {
+    aborted = true;
+    closed = true;
+  } else {
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+    try {
+      child = spawnImpl(resolveStreamingFfmpegBin(ffmpegPath), args, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (err) {
+      finish(err);
+    }
+  }
+
+  if (child) {
+    child.stdin?.on?.('error', () => { /* ignore EPIPE on early abort */ });
+    child.stdout?.on?.('data', (chunk) => {
+      if (aborted || closed) return;
+      try {
+        const packets = extractor.push(chunk);
+        if (packets.length > 0) {
+          for (const pkt of packets) queue.push(pkt);
+          wake();
+        }
+      } catch (err) {
+        abort(err);
+      }
+    });
+    child.stderr?.on?.('data', (chunk) => {
+      if (stderrBytes >= MAX_STDERR_BYTES) return;
+      const slice = chunk.subarray(0, MAX_STDERR_BYTES - stderrBytes);
+      stderrChunks.push(slice);
+      stderrBytes += slice.length;
+    });
+    child.on?.('error', (err) => {
+      finish(err);
+    });
+    child.on?.('close', (code) => {
+      if (code !== 0 && !aborted && !terminalError) {
+        const detail = Buffer.concat(stderrChunks).toString('utf8').trim();
+        const err = new Error(`Streaming ffmpeg exited with code ${code}${detail ? `: ${detail}` : ''}`);
+        err.code = 'FFMPEG_STREAM_ERROR';
+        finish(err);
+        return;
+      }
+      finish();
+    });
+  }
+
+  async function writePcm(pcmChunk) {
+    if (aborted || closed || stdinEnded || !child?.stdin || child.stdin.destroyed) return;
+    const buf = Buffer.isBuffer(pcmChunk) ? pcmChunk : Buffer.from(pcmChunk || []);
+    if (buf.length === 0) return;
+    const ok = child.stdin.write(buf);
+    if (ok) return;
+    await new Promise((resolve) => {
+      const done = () => {
+        child.stdin?.removeListener?.('drain', done);
+        child.stdin?.removeListener?.('close', done);
+        child.stdin?.removeListener?.('error', done);
+        signal?.removeEventListener?.('abort', done);
+        resolve();
+      };
+      if (aborted || closed || child.stdin.destroyed) { resolve(); return; }
+      child.stdin.once('drain', done);
+      child.stdin.once('close', done);
+      child.stdin.once('error', done);
+      signal?.addEventListener?.('abort', done, { once: true });
+    });
+  }
+
+  function endInput() {
+    if (stdinEnded) return;
+    stdinEnded = true;
+    try { child?.stdin?.end?.(); } catch { /* ignore */ }
+  }
+
+  async function* packets() {
+    while (true) {
+      while (queue.length > 0) {
+        if (aborted) return;
+        yield queue.shift();
+      }
+      if (closed) {
+        if (terminalError && !aborted) throw terminalError;
+        return;
+      }
+      await new Promise((resolve) => {
+        waiter = resolve;
+      });
+    }
+  }
+
+  return {
+    writePcm,
+    endInput,
+    abort,
+    [Symbol.asyncIterator]: packets,
+  };
+}
+
+/**
+ * Determine whether a speechProvider + device pair supports direct chunk-by-chunk
+ * PCM -> 60ms Opus streaming without bypassing custom mock audioCodec stubs.
+ */
+export function canUseDirectStreamingTts({ device, speechProvider, audioCodec = null } = {}) {
+  if (!device || device.audioFormat !== 'opus') return false;
+  if (!speechProvider?.configured || typeof speechProvider.synthesizeStream !== 'function') return false;
+  if (audioCodec?.encodeAudioToOpus && typeof audioCodec.createPcmStreamEncoder !== 'function') {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Stream TTS audio directly from speechProvider.synthesizeStream() -> live 60ms Opus
+ * encoder -> paced StackChan downlink frames as chunks arrive (zero whole-sentence wait).
+ *
+ * Returns `{ handled: false }` if streaming is inapplicable or ffmpeg cannot spawn before
+ * any packet is emitted, allowing callers to fall back seamlessly to synthesize().
+ */
+export async function streamDirectTtsToDevice({
+  device,
+  text,
+  synthOpts = {},
+  speechProvider,
+  audioCodec = null,
+  volume = null,
+  pacer = null,
+  encodeFrame,
+  opusMsgType,
+  expectedAudioEpoch = null,
+  signal = null,
+  pacing = true,
+  prebufferFrames = 5,
+  drain = false,
+  onBeforeFirstPacket = null,
+  onFirstPacket = null,
+  logger = console,
+} = {}) {
+  if (!canUseDirectStreamingTts({ device, speechProvider, audioCodec })) {
+    return { handled: false, sentPackets: 0, firstPacketMs: null };
+  }
+  const resolveExpectedEpoch = () => (typeof expectedAudioEpoch === 'function' ? expectedAudioEpoch() : expectedAudioEpoch);
+  const isStaleOrAborted = () => {
+    const exp = resolveExpectedEpoch();
+    return Boolean(signal?.aborted)
+      || (exp !== null && exp !== undefined && Number(device?.audioEpoch || 0) !== exp)
+      || device?.conn?.readyState !== 'open';
+  };
+  if (isStaleOrAborted()) {
+    return { handled: true, sentPackets: 0, firstPacketMs: null };
+  }
+
+  const sampleRate = Math.max(8000, Math.min(48000, Math.floor(Number(device?.audioSampleRate) || 16000)));
+  const channels = Math.max(1, Math.min(2, Math.floor(Number(device?.audioChannels) || 1)));
+  const frameDurationMs = Math.max(10, Math.min(120, Math.floor(Number(device?.audioFrameDurationMs) || 60)));
+  const needsSoftwareVolume = device?.mcpSupported !== true && volume !== null && volume !== undefined;
+  const startedAt = Date.now();
+
+  const streamAbort = new AbortController();
+  const onExternalAbort = () => {
+    if (!streamAbort.signal.aborted) streamAbort.abort(signal?.reason || new Error('Aborted'));
+  };
+  if (signal) {
+    if (signal.aborted) onExternalAbort();
+    else signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  let encoder = null;
+  let sentPackets = 0;
+  let firstPacketMs = null;
+  let beforeHookRan = false;
+
+  try {
+    const streamRes = await speechProvider.synthesizeStream(text, {
+      ...synthOpts,
+      sampleRate,
+      signal: streamAbort.signal,
+    });
+    if (!streamRes || !streamRes.chunks) {
+      return { handled: false, sentPackets: 0, firstPacketMs: null };
+    }
+    if (isStaleOrAborted()) {
+      streamAbort.abort(new Error('Stale or aborted before stream start'));
+      try { await streamRes.chunks?.return?.(); } catch { /* ignore */ }
+      return { handled: true, sentPackets: 0, firstPacketMs: null };
+    }
+
+    const encOpts = {
+      sampleRate: streamRes.sampleRate || sampleRate,
+      channels,
+      frameDurationMs,
+      ...(needsSoftwareVolume ? { volume } : {}),
+      signal: streamAbort.signal,
+    };
+    encoder = typeof audioCodec?.createPcmStreamEncoder === 'function'
+      ? audioCodec.createPcmStreamEncoder(encOpts)
+      : createStreamingPcm16ToOpusEncoder(encOpts);
+
+    let producerError = null;
+    const pumpPromise = (async () => {
+      try {
+        for await (const pcmChunk of streamRes.chunks) {
+          if (isStaleOrAborted() || streamAbort.signal.aborted) {
+            if (!streamAbort.signal.aborted) streamAbort.abort(new Error('Stale audioEpoch'));
+            encoder.abort();
+            return;
+          }
+          await encoder.writePcm(pcmChunk);
+        }
+        encoder.endInput();
+      } catch (err) {
+        if (!streamAbort.signal.aborted && !isStaleOrAborted()) {
+          producerError = err;
+          encoder.abort(err);
+        } else {
+          encoder.abort();
+        }
+      }
+    })();
+
+    const activePacer = pacer || createDownlinkPacer({
+      frameDurationMs,
+      prebufferFrames,
+      pacing,
+    });
+    const useStackChanEnvelope = device?.usesStackChanFrames === true
+      || (device?.usesStackChanFrames !== false && device?.protocolVersion !== 1);
+    const sendPacket = (pkt) => {
+      if (useStackChanEnvelope && typeof encodeFrame === 'function') {
+        device.conn.sendBinary(encodeFrame(opusMsgType, pkt));
+      } else {
+        device.conn.sendBinary(pkt);
+      }
+    };
+
+    try {
+      for await (const opusPkt of encoder) {
+        if (isStaleOrAborted()) {
+          if (!streamAbort.signal.aborted) streamAbort.abort(new Error('Stale audioEpoch'));
+          encoder.abort();
+          break;
+        }
+        if (!beforeHookRan) {
+          beforeHookRan = true;
+          if (typeof onBeforeFirstPacket === 'function') {
+            const proceed = await onBeforeFirstPacket();
+            if (proceed === false || isStaleOrAborted()) {
+              if (!streamAbort.signal.aborted) streamAbort.abort(new Error('Cancelled in onBeforeFirstPacket'));
+              encoder.abort();
+              break;
+            }
+          }
+        }
+        await activePacer.paceNext(streamAbort.signal);
+        if (isStaleOrAborted()) {
+          if (!streamAbort.signal.aborted) streamAbort.abort(new Error('Stale audioEpoch'));
+          encoder.abort();
+          break;
+        }
+        if (sentPackets === 0) {
+          firstPacketMs = Math.max(0, Date.now() - startedAt);
+          onFirstPacket?.({ firstPacketMs, provider: streamRes.provider || 'volcengine' });
+        }
+        sendPacket(opusPkt);
+        sentPackets += 1;
+      }
+    } catch (encErr) {
+      if (!streamAbort.signal.aborted) streamAbort.abort(encErr);
+      encoder.abort();
+      await pumpPromise;
+      if (producerError) throw producerError;
+      if (sentPackets === 0 && (encErr?.code === 'ENOENT' || encErr?.code === 'FFMPEG_STREAM_ERROR')) {
+        logger?.warn?.(`[stackchan-gateway] streaming TTS encoder unavailable, falling back to buffered TTS: ${encErr?.message || encErr}`);
+        return { handled: false, sentPackets: 0, firstPacketMs: null };
+      }
+      throw encErr;
+    }
+
+    await pumpPromise;
+    if (producerError) {
+      if (sentPackets === 0) throw producerError;
+      logger?.warn?.(`[stackchan-gateway] streaming TTS interrupted after ${sentPackets} packet(s): ${producerError?.message || producerError}`);
+    }
+    if (sentPackets === 0 && !beforeHookRan && !isStaleOrAborted()) {
+      return { handled: false, sentPackets: 0, firstPacketMs: null };
+    }
+    if (drain && sentPackets > 0 && !isStaleOrAborted()) {
+      await activePacer.drain(streamAbort.signal);
+    }
+    return {
+      handled: true,
+      sentPackets,
+      firstPacketMs,
+      provider: streamRes.provider || 'volcengine',
+      direct: true,
+    };
+  } finally {
+    signal?.removeEventListener?.('abort', onExternalAbort);
+    if (!streamAbort.signal.aborted && sentPackets === 0) {
+      streamAbort.abort();
+    }
+    encoder?.abort?.();
+  }
+}
