@@ -248,6 +248,61 @@ test('TTS: provider=auto fails over from Azure 500 to Volcengine', async () => {
   assert.equal(urls.length, 2);
 });
 
+test('TTS: provider=auto routes Volcengine voice to Volcengine first and falls back to Azure on error', async () => {
+  const env = makeConfiguredEnv();
+  const store = new MemoryStore();
+  const volcAudio = Buffer.from('volc-cancan-mp3');
+  const azureFallbackAudio = Buffer.from('azure-fallback-mp3');
+
+  // 1. Volcengine voice under provider=auto tries Volcengine directly (not swallowed by Azure)
+  const urls1 = [];
+  const res1 = await handlePostSpeechTts(
+    makeReq({
+      memberId: 'owner',
+      env,
+      body: { text: '你好灿灿', provider: 'auto', voice: 'zh_female_cancan_mars_bigtts' },
+    }),
+    {
+      store,
+      env,
+      fetchImpl: async (url) => {
+        urls1.push(url);
+        return { ok: true, status: 200, async json() { return { code: 3000, data: volcAudio.toString('base64') }; } };
+      },
+    },
+  );
+  assert.equal(res1.status, 200);
+  assert.equal(res1.headers['X-Speech-Provider'], 'volcengine');
+  assert.deepEqual(res1.body, volcAudio);
+  assert.equal(urls1.length, 1);
+  assert.ok(urls1[0].includes('openspeech.bytedance.com'));
+
+  // 2. If Volcengine fails, auto fails over to Azure default voice
+  const urls2 = [];
+  const res2 = await handlePostSpeechTts(
+    makeReq({
+      memberId: 'owner',
+      env,
+      body: { text: '容灾测试', provider: 'auto', voice: 'zh_female_cancan_mars_bigtts' },
+    }),
+    {
+      store,
+      env,
+      fetchImpl: async (url) => {
+        urls2.push(url);
+        if (url.includes('openspeech.bytedance.com')) return { ok: false, status: 503 };
+        return { ok: true, status: 200, async arrayBuffer() { return azureFallbackAudio; } };
+      },
+    },
+  );
+  assert.equal(res2.status, 200);
+  assert.equal(res2.headers['X-Speech-Provider'], 'azure');
+  assert.deepEqual(res2.body, azureFallbackAudio);
+  assert.equal(urls2.length, 2);
+  assert.ok(urls2[0].includes('openspeech.bytedance.com'));
+  assert.ok(urls2[1].includes('tts.speech.microsoft.com'));
+});
+
 test('TTS: provider-agnostic opus outputFormat maps per provider and supports auto failover', async () => {
   const env = makeConfiguredEnv();
   const store = new MemoryStore();

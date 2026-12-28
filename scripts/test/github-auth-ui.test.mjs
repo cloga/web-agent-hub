@@ -2332,11 +2332,9 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByText('语音口令清单（7 项本地快指令 + 自然语言）', { exact: true }).waitFor();
 
         const asrSelect = popover.locator('[data-device-asr-select]');
-        const ttsSelect = popover.locator('[data-device-tts-select]');
         await asrSelect.waitFor({ state: 'visible' });
-        await ttsSelect.waitFor({ state: 'visible' });
+        assert.equal(await popover.locator('[data-device-tts-select]').count(), 0);
         assert.equal(await asrSelect.inputValue(), 'azure');
-        assert.equal(await ttsSelect.inputValue(), 'azure');
         await popover.getByText('语音链路：ASR Azure（待对话） · TTS Azure（待对话）', { exact: true }).waitFor();
 
         const sessionSelect = popover.locator('[data-device-session-select]');
@@ -2371,9 +2369,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
 
         await asrSelect.selectOption('volcengine');
         await popover.getByText('已下发 ASR 识别引擎切换指令', { exact: true }).waitFor();
-        await ttsSelect.selectOption('volcengine');
-        await popover.getByText('已下发 TTS 合成引擎切换指令', { exact: true }).waitFor();
 
+        // Selecting a Volcengine voice automatically binds ttsProvider=volcengine while preserving asrProvider
         await popover.locator('[data-device-voice-select]').selectOption('zh_male_shaonianzixin_moon_bigtts');
         await popover.getByText('已下发音色切换指令', { exact: true }).waitFor();
 
@@ -2418,7 +2415,6 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
 
         assert.deepEqual(postedCommands, [
           { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'azure' } },
-          { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'volcengine', voice: '' } },
           { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'volcengine', voice: 'zh_male_shaonianzixin_moon_bigtts' } },
           { action: 'set_volume', payload: { volume: 45 } },
           {

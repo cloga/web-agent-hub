@@ -272,6 +272,18 @@ async function synthesizeWithVolcengine({ text, voice, rate, outputFormat }, con
   return { ok: true, provider: 'volcengine', audio, contentType: VOLCENGINE_FORMAT_CONTENT_TYPE[encoding] || 'audio/mpeg' };
 }
 
+function inferTtsProviderFromVoice(voice) {
+  const clean = String(voice || '').trim();
+  if (!clean) return '';
+  if (SPEECH_VOICE_CATALOG.azure.some((v) => v.id === clean) || /^[a-z]{2,3}-[A-Z]{2}-.*Neural$/i.test(clean)) {
+    return 'azure';
+  }
+  if (SPEECH_VOICE_CATALOG.volcengine.some((v) => v.id === clean) || /bigtts/i.test(clean) || /^(?:BV\d+|zh_(?:female|male)_)/i.test(clean)) {
+    return 'volcengine';
+  }
+  return '';
+}
+
 async function synthesizeSpeech(
   { text, provider = 'auto', voice = '', lang = '', style = '', rate = '', outputFormat = '' } = {},
   { env = process.env, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS } = {},
@@ -293,11 +305,16 @@ async function synthesizeSpeech(
   if (safeRate && !RATE_RE.test(safeRate)) return fail(400, 'INVALID_PARAMETER', 'Invalid rate parameter.');
 
   const config = resolveSpeechConfig(env);
-  const { candidates, error } = resolveCandidateProviders(provider, config, ['azure', 'volcengine']);
+  const { candidates: rawCandidates, error } = resolveCandidateProviders(provider, config, ['azure', 'volcengine']);
   if (error) return error;
 
+  const reqProvider = String(provider || 'auto').trim().toLowerCase() || 'auto';
+  const inferred = reqProvider === 'auto' ? inferTtsProviderFromVoice(safeVoice) : '';
+  const candidates = inferred && rawCandidates.includes(inferred)
+    ? [inferred, ...rawCandidates.filter((c) => c !== inferred)]
+    : rawCandidates;
+
   if (safeFormat) {
-    const reqProvider = String(provider || 'auto').trim().toLowerCase() || 'auto';
     const valid = reqProvider === 'auto'
       ? ALLOWED_OUTPUT_FORMATS.azure.includes(resolveProviderOutputFormat(safeFormat, 'azure'))
         || ALLOWED_OUTPUT_FORMATS.volcengine.includes(resolveProviderOutputFormat(safeFormat, 'volcengine'))
