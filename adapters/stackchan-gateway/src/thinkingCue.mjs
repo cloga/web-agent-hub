@@ -2,12 +2,32 @@ import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage
 import { prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 
 export const DEFAULT_THINKING_CUE_DELAY_MS = 750;
+export const DEFAULT_AUTO_LISTEN_SUPPRESS_MS = 2000;
 const MAX_CACHE_ENTRIES = 12;
 
 export const THINKING_CUE_PHRASES = Object.freeze({
   normal: Object.freeze(['嗯，我想想。', '让我想一想。']),
   tool: Object.freeze(['好，我查一下。', '稍等，我想想。']),
 });
+
+export const TOOL_CUE_PHRASES = Object.freeze({
+  web: '好，我帮你上网查一下。',
+  photo: '好，我拍张照看看。',
+  generic: '稍等，我查一下。',
+});
+
+export function classifyToolCueCategory(ev) {
+  const name = String(ev?.name || '').trim().toLowerCase();
+  const label = String(ev?.label || '').trim().toLowerCase();
+  const combined = `${name} ${label}`;
+  if (/(?:web_search|web_fetch|bing_search|search_web|fetch_url|搜索|上网|网页|新闻)/.test(combined)) {
+    return 'web';
+  }
+  if (/(?:device_take_photo|take_photo|capture_photo|拍照|摄像头)/.test(combined)) {
+    return 'photo';
+  }
+  return 'generic';
+}
 
 function resolveDelayMs(raw) {
   if (raw === '' || raw === null || raw === undefined || typeof raw === 'boolean') {
@@ -31,12 +51,19 @@ export function createThinkingCueController({
   downlinkPacing = true,
   downlinkPrebufferFrames = 3,
   delayMs = DEFAULT_THINKING_CUE_DELAY_MS,
-  enabled = true,
+  enabled = false,
+  toolCueEnabled = false,
+  autoListenSuppressMs = DEFAULT_AUTO_LISTEN_SUPPRESS_MS,
   phrases = THINKING_CUE_PHRASES,
   logger = console,
 } = {}) {
   const isEnabled = Boolean(enabled);
+  const isToolCueEnabled = Boolean(toolCueEnabled);
   const effectiveDelayMs = resolveDelayMs(delayMs);
+  const parsedSuppress = Number(autoListenSuppressMs);
+  const safeSuppressMs = Number.isFinite(parsedSuppress) && parsedSuppress >= 0
+    ? Math.round(parsedSuppress)
+    : DEFAULT_AUTO_LISTEN_SUPPRESS_MS;
   const normalPhrases = normalizePhraseList(phrases?.normal, THINKING_CUE_PHRASES.normal);
   const toolPhrases = normalizePhraseList(phrases?.tool, THINKING_CUE_PHRASES.tool);
 
@@ -80,7 +107,8 @@ export function createThinkingCueController({
 
   function warmPhrase(phrase, { device = null, volume = null } = {}) {
     const clean = String(phrase || '').trim();
-    if (!clean || !isEnabled || effectiveDelayMs <= 0 || !speechProvider?.configured || typeof speechProvider.synthesize !== 'function') {
+    const allowWarm = (isEnabled && effectiveDelayMs > 0) || isToolCueEnabled;
+    if (!clean || !allowWarm || !speechProvider?.configured || typeof speechProvider.synthesize !== 'function') {
       return Promise.resolve(null);
     }
     const key = makeCacheKey(clean);
@@ -136,11 +164,18 @@ export function createThinkingCueController({
   }
 
   function warmUp({ device = null, volume = null } = {}) {
-    if (!isEnabled || effectiveDelayMs <= 0 || !speechProvider?.configured) {
-      return Promise.resolve([]);
+    if (!speechProvider?.configured) return Promise.resolve([]);
+    const targets = [];
+    if (isEnabled && effectiveDelayMs > 0) {
+      if (normalPhrases[0]) targets.push(normalPhrases[0]);
+      if (toolPhrases[0]) targets.push(toolPhrases[0]);
     }
-    const targets = [normalPhrases[0], toolPhrases[0]].filter(Boolean);
-    return Promise.allSettled(targets.map((phrase) => warmPhrase(phrase, { device, volume })));
+    if (isToolCueEnabled) {
+      targets.push(TOOL_CUE_PHRASES.web, TOOL_CUE_PHRASES.photo, TOOL_CUE_PHRASES.generic);
+    }
+    const unique = Array.from(new Set(targets));
+    if (unique.length === 0) return Promise.resolve([]);
+    return Promise.allSettled(unique.map((phrase) => warmPhrase(phrase, { device, volume })));
   }
 
   function startTurnCue({
@@ -150,9 +185,11 @@ export function createThinkingCueController({
     isDeepOrTool = false,
     shouldCancel = null,
   } = {}) {
-    if (!isEnabled || effectiveDelayMs <= 0 || !device || device?.conn?.readyState !== 'open' || signal?.aborted) {
+    const timerActive = isEnabled && effectiveDelayMs > 0;
+    if ((!timerActive && !isToolCueEnabled) || !device || device?.conn?.readyState !== 'open' || signal?.aborted) {
       return {
         cancel() {},
+        triggerToolCue() { return false; },
         waitForIdle: () => Promise.resolve(),
         fired: () => false,
       };
@@ -171,6 +208,13 @@ export function createThinkingCueController({
       signal?.removeEventListener?.('abort', onTurnAbort);
     };
 
+    const markPostCueAutoListenSuppress = () => {
+      if (safeSuppressMs > 0 && device && !signal?.aborted) {
+        const until = Date.now() + safeSuppressMs;
+        device.suppressAutoListenUntil = Math.max(Number(device.suppressAutoListenUntil) || 0, until);
+      }
+    };
+
     const emitStopOnce = ({ includeSentenceEnd = false, phrase = '' } = {}) => {
       if (!sentStart || sentStop) return;
       sentStop = true;
@@ -179,42 +223,21 @@ export function createThinkingCueController({
       if (includeSentenceEnd && phrase) {
         device.conn.sendJson(buildTtsState('sentence_end', phrase));
       }
+      markPostCueAutoListenSuppress();
       device.conn.sendJson(buildTtsState('stop'));
     };
 
-    const cancel = () => {
-      if (cancelled) return;
-      cancelled = true;
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      cleanupTurnSignal();
-      if (!cueAbort.signal.aborted) {
-        cueAbort.abort(new Error('Thinking cue cancelled'));
-      }
-      emitStopOnce();
-    };
-
-    const onTurnAbort = () => cancel();
-    signal?.addEventListener?.('abort', onTurnAbort, { once: true });
-
-    timer = setTimeout(() => {
-      timer = null;
-      if (cancelled || signal?.aborted || shouldCancel?.() || device?.conn?.readyState !== 'open') {
-        cleanupTurnSignal();
-        return;
-      }
-      fired = true;
-      const pool = isDeepOrTool ? toolPhrases : normalPhrases;
-      const phrase = isDeepOrTool
-        ? pool[toolCursor++ % pool.length]
-        : pool[normalCursor++ % pool.length];
+    const playPhrase = (phrase, { allowOnDemandSynth = false, bubbleText = '' } = {}) => {
       const key = makeCacheKey(phrase);
-      const packets = cache.get(key);
-
       playingPromise = (async () => {
         try {
+          if (cancelled || cueAbort.signal.aborted || signal?.aborted || device?.conn?.readyState !== 'open') {
+            return;
+          }
+          let packets = cache.get(key);
+          if ((!Array.isArray(packets) || packets.length === 0) && allowOnDemandSynth) {
+            packets = await warmPhrase(phrase, { device, volume });
+          }
           if (cancelled || cueAbort.signal.aborted || signal?.aborted || device?.conn?.readyState !== 'open') {
             return;
           }
@@ -248,10 +271,10 @@ export function createThinkingCueController({
                 phrase,
               });
             }
-          } else {
-            const bubble = isDeepOrTool ? '好，我查一下…' : '正在想…';
+          } else if (bubbleText) {
             device.conn.sendJson(buildTtsState('start'));
-            device.conn.sendJson(buildTtsState('sentence_start', bubble));
+            device.conn.sendJson(buildTtsState('sentence_start', bubbleText));
+            markPostCueAutoListenSuppress();
             device.conn.sendJson(buildTtsState('stop'));
             void warmPhrase(phrase, { device, volume });
           }
@@ -261,11 +284,63 @@ export function createThinkingCueController({
           cleanupTurnSignal();
         }
       })();
-    }, effectiveDelayMs);
-    timer.unref?.();
+    };
+
+    const cancel = () => {
+      if (cancelled) return;
+      cancelled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      cleanupTurnSignal();
+      if (!cueAbort.signal.aborted) {
+        cueAbort.abort(new Error('Thinking cue cancelled'));
+      }
+      emitStopOnce();
+    };
+
+    const triggerToolCue = (ev) => {
+      if (!isToolCueEnabled || cancelled || fired || signal?.aborted || shouldCancel?.() || device?.conn?.readyState !== 'open') {
+        return false;
+      }
+      const phase = String(ev?.phase || '').trim().toLowerCase();
+      if (phase === 'finish') return false;
+      fired = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      const category = classifyToolCueCategory(ev);
+      const phrase = TOOL_CUE_PHRASES[category] || TOOL_CUE_PHRASES.generic;
+      playPhrase(phrase, { allowOnDemandSynth: true });
+      return true;
+    };
+
+    const onTurnAbort = () => cancel();
+    signal?.addEventListener?.('abort', onTurnAbort, { once: true });
+
+    if (timerActive) {
+      timer = setTimeout(() => {
+        timer = null;
+        if (cancelled || fired || signal?.aborted || shouldCancel?.() || device?.conn?.readyState !== 'open') {
+          cleanupTurnSignal();
+          return;
+        }
+        fired = true;
+        const pool = isDeepOrTool ? toolPhrases : normalPhrases;
+        const phrase = isDeepOrTool
+          ? pool[toolCursor++ % pool.length]
+          : pool[normalCursor++ % pool.length];
+        const bubbleText = isDeepOrTool ? '好，我查一下…' : '正在想…';
+        playPhrase(phrase, { allowOnDemandSynth: false, bubbleText });
+      }, effectiveDelayMs);
+      timer.unref?.();
+    }
 
     return {
       cancel,
+      triggerToolCue,
       async waitForIdle() {
         if (!playingPromise) return;
         try {

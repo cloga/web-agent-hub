@@ -18,6 +18,8 @@ import {
 import {
   DEFAULT_THINKING_CUE_DELAY_MS,
   THINKING_CUE_PHRASES,
+  TOOL_CUE_PHRASES,
+  classifyToolCueCategory,
   createThinkingCueController,
 } from '../src/thinkingCue.mjs';
 import { resolveFirmwareEmotion, createHardwareController, speakToDevice } from '../src/deviceSpeaker.mjs';
@@ -768,12 +770,148 @@ test('build-release & index config include speedPresets, thinkingCue, and env fl
 
   const cfgDefault = loadConfigFromEnv({});
   assert.equal(cfgDefault.thinkingCue, false);
+  assert.equal(cfgDefault.toolCue, true);
   assert.equal(cfgDefault.thinkingCueDelayMs, undefined);
 
   const cfgCustom = loadConfigFromEnv({
     STACKCHAN_THINKING_CUE: 'true',
+    STACKCHAN_TOOL_CUE: 'false',
     STACKCHAN_THINKING_CUE_DELAY_MS: '900',
   });
   assert.equal(cfgCustom.thinkingCue, true);
+  assert.equal(cfgCustom.toolCue, false);
   assert.equal(cfgCustom.thinkingCueDelayMs, 900);
+});
+
+test('event-driven tool cue: silent on pure chat, speaks once on real turn.tool, and suppresses firmware auto listen:start bounce-back', async (t) => {
+  assert.equal(classifyToolCueCategory({ name: 'web_search', label: '正在调用 web_search…' }), 'web');
+  assert.equal(classifyToolCueCategory({ name: 'device_take_photo', label: '正在拍照…' }), 'photo');
+  assert.equal(classifyToolCueCategory({ name: 'powershell', label: '正在执行命令…' }), 'generic');
+
+  const synthCalls = [];
+  const stopTurnCalls = [];
+  let emitTool = null;
+  let releaseTurn = Promise.withResolvers();
+  let turnStarted = Promise.withResolvers();
+
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    defaultSessionId: 's_tool_cue',
+    pipelineMode: 'agent',
+    streamingAsr: false,
+    lanPresenceProbe: false,
+    onnxVoiceprint: false,
+    downlinkPacing: false,
+    speechProvider: {
+      configured: true,
+      getProvider: () => 'volcengine',
+      getTtsProvider: () => 'volcengine',
+      getVoice: () => 'zh_female_cancan_mars_bigtts',
+      async synthesize(text) {
+        synthCalls.push(text);
+        return { audio: Buffer.from(`ID3\x03${text}`), mime: 'audio/mpeg' };
+      },
+      async transcribe() { return { text: '' }; },
+    },
+    audioCodec: {
+      async encodeAudioToOpus() { return [Buffer.from([0x18, 0x01])]; },
+    },
+    hubClient: {
+      configured: true,
+      async sendTurn() {
+        return { sessionId: 's_tool_cue', turnId: 't_tool_cue' };
+      },
+      async subscribeTurnDeltas(_sid, _tid, { onTool }) {
+        emitTool = onTool;
+        turnStarted.resolve();
+        return { close() {} };
+      },
+      async waitForTurnReply(_sid, _tid, { signal } = {}) {
+        await new Promise((resolve) => {
+          if (signal?.aborted) { resolve(); return; }
+          signal?.addEventListener('abort', resolve, { once: true });
+          releaseTurn.promise.then(resolve);
+        });
+        if (signal?.aborted) return { status: 'aborted', content: '' };
+        return { status: 'completed', content: '美古最新局势已经查到。' };
+      },
+      async stopTurn(sid) {
+        stopTurnCalls.push(sid);
+        return { ok: true };
+      },
+    },
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+  });
+  const addr = await gateway.start();
+  t.after(async () => { releaseTurn.resolve(); await gateway.stop(); });
+
+  const dev = await connectMockDevice({ port: addr.port, deviceId: 'sc-tool-cue' });
+  t.after(() => dev.close());
+  dev.sendJson({ type: 'hello', version: 1, features: { mcp: false }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await dev.waitForJson((m) => m.type === 'hello');
+
+  await gateway.warmThinkingCues();
+  assert.ok(synthCalls.includes(TOOL_CUE_PHRASES.web), 'warmThinkingCues should pre-warm web tool cue');
+  assert.ok(synthCalls.includes(TOOL_CUE_PHRASES.photo), 'warmThinkingCues should pre-warm photo tool cue');
+  assert.ok(synthCalls.includes(TOOL_CUE_PHRASES.generic), 'warmThinkingCues should pre-warm generic tool cue');
+  synthCalls.length = 0;
+
+  // Start a turn in auto mode; fire web_search tool -> speaks cached web cue once
+  dev.textMessages.length = 0;
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  dev.sendJson({ type: 'listen', state: 'stop', text: '帮我搜一下古巴和美国的最新新闻' });
+  await turnStarted.promise;
+
+  // Passive thinking event and phase:'finish' event must NOT trigger voice cue
+  emitTool({ label: '正在思考…', totalCount: 0, activeCount: 0 });
+  emitTool({ phase: 'finish', name: 'web_search', label: '工具执行完成…', totalCount: 1, activeCount: 0 });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(dev.textMessages.filter((m) => m.type === 'tts' && m.state === 'start').length, 0);
+
+  // Real web_search tool event triggers cached web cue (zero new cloud TTS calls)
+  emitTool({ phase: 'start', name: 'web_search', label: '正在调用 web_search…', totalCount: 1, activeCount: 1 });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text === TOOL_CUE_PHRASES.web);
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(synthCalls.length, 0, 'pre-warmed tool cue must play from cache with zero cloud TTS calls');
+
+  // Firmware bounce-back listen:start (mode: auto) right after cue tts:stop MUST be ignored and NOT abort the turn!
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(stopTurnCalls.length, 0, 'post-cue auto listen:start bounce-back must not abort active tool turn');
+
+  // Second tool call in the same turn must NOT repeat the voice cue
+  const ttsStartsBeforeSecondTool = dev.textMessages.filter((m) => m.type === 'tts' && m.state === 'start').length;
+  emitTool({ phase: 'start', name: 'web_fetch', label: '正在读取网页…', totalCount: 2, activeCount: 1 });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(dev.textMessages.filter((m) => m.type === 'tts' && m.state === 'start').length, ttsStartsBeforeSecondTool);
+
+  // Complete turn -> final answer speaks cleanly
+  releaseTurn.resolve();
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('美古最新局势已经查到'));
+  assert.equal(stopTurnCalls.length, 0);
+
+  // Explicit abort during post-cue suppression window MUST STILL abort immediately
+  releaseTurn = Promise.withResolvers();
+  turnStarted = Promise.withResolvers();
+  dev.textMessages.length = 0;
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  dev.sendJson({ type: 'listen', state: 'stop', text: '再查一条新闻' });
+  await turnStarted.promise;
+  emitTool({ phase: 'start', name: 'web_search', label: '正在调用 web_search…', totalCount: 1, activeCount: 1 });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  dev.sendJson({ type: 'abort', reason: 'wake_word_detected' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(stopTurnCalls.length, 1, 'explicit abort must still cancel turn immediately');
+
+  // After abort/turn-end cleared suppressAutoListenUntil, a fresh turn within 2s can be barged in via auto listen:start
+  releaseTurn = Promise.withResolvers();
+  turnStarted = Promise.withResolvers();
+  dev.textMessages.length = 0;
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  dev.sendJson({ type: 'listen', state: 'stop', text: '第三轮普通提问' });
+  await turnStarted.promise;
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(stopTurnCalls.length, 2, 'stale suppressAutoListenUntil must not leak into subsequent turns');
 });

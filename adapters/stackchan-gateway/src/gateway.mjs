@@ -205,6 +205,9 @@ export function createStackChanGateway(options = {}) {
   const thinkingCueEnabled = options.thinkingCue !== undefined
     ? Boolean(options.thinkingCue)
     : ['1', 'true', 'on', 'yes'].includes(String(process.env.STACKCHAN_THINKING_CUE ?? 'false').trim().toLowerCase());
+  const toolCueEnabled = options.toolCue !== undefined
+    ? Boolean(options.toolCue)
+    : !['0', 'false', 'off', 'no'].includes(String(process.env.STACKCHAN_TOOL_CUE ?? 'true').trim().toLowerCase());
   const thinkingCue = options.thinkingCueController || createThinkingCueController({
     speechProvider,
     audioCodec,
@@ -212,6 +215,7 @@ export function createStackChanGateway(options = {}) {
     downlinkPrebufferFrames,
     delayMs: options.thinkingCueDelayMs ?? process.env.STACKCHAN_THINKING_CUE_DELAY_MS,
     enabled: thinkingCueEnabled,
+    toolCueEnabled,
     logger,
   });
 
@@ -482,6 +486,7 @@ export function createStackChanGateway(options = {}) {
     stopDeviceVad(device);
     abortDeviceAsr(device);
     device.listening = false;
+    device.suppressAutoListenUntil = 0;
     device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
     if (device.activeStreamSpeaker) void device.activeStreamSpeaker.abort?.().catch(() => {});
     const hadActiveTurn = Boolean(device.activeTurnAbort || device.activeTurnSessionId);
@@ -579,6 +584,11 @@ export function createStackChanGateway(options = {}) {
     } else if (msg.type === 'listen' && msg.state === 'start') {
       if (device.activeTurnAbort && (device.capturingPhotoCount || 0) > 0) {
         logger.info?.('[stackchan-gateway] ignoring spurious listen:start during active capturePhoto');
+        return;
+      }
+      const isAutoListen = String(msg.mode || device.mode || '').trim().toLowerCase() === 'auto';
+      if (device.activeTurnAbort && isAutoListen && Number(device.suppressAutoListenUntil || 0) > Date.now()) {
+        logger.info?.('[stackchan-gateway] ignoring auto listen:start within post-cue suppression window');
         return;
       }
       if (device.activeTurnAbort) void abortDeviceTurn(device, { setIdle: false, reason: 'listen_start' });

@@ -557,6 +557,7 @@ export async function runStreamingTurnReply({
   lastDiagnostics,
   telemetry = null,
   onBeforeFirstSpeech = null,
+  onToolEvent = null,
   logger,
   agentDispatchAt = Date.now(),
 }) {
@@ -598,6 +599,7 @@ export async function runStreamingTurnReply({
           const tc = finiteNonNeg(ev?.totalCount);
           if (tc !== null) observedToolCount = Math.max(observedToolCount, tc);
           else if (String(ev?.phase || '').trim().toLowerCase() === 'start') observedToolCount += 1;
+          try { onToolEvent?.(ev); } catch { /* ignore */ }
         }
         streamingSpeaker.notifyTool(ev);
       },
