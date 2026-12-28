@@ -905,15 +905,25 @@ test('createFirmwareCache verifies ESP32 magic + SHA-256 and gateway serves /xia
     assert.equal(okRes.updated, true);
     assert.equal(goodCache.getCachedFirmware().version, '1.6.2.99');
 
+    const otaLogs = [];
+    const otaWarns = [];
     const gw = createStackChanGateway({
       host: '127.0.0.1',
       port: 0,
       otaToken: 'strict-ota-tok',
       allowedDeviceMacs: 'aa:bb:cc:dd:ee:ff',
       getCachedFirmware: goodCache.getCachedFirmware,
+      logger: { log: (m) => otaLogs.push(String(m)), warn: (m) => otaWarns.push(String(m)) },
     });
     const addr = await gw.start();
     try {
+      const rejectedRes = await fetch(`http://127.0.0.1:${addr.port}/xiaozhi/ota/?token=wrong-secret`, {
+        headers: { 'Device-Id': 'aa:bb:cc:dd:ee:ff' },
+      });
+      assert.equal(rejectedRes.status, 401);
+      assert.ok(otaWarns.some((line) => line.includes('[stackchan-ota] /xiaozhi/ota/ rejected 401')));
+      assert.ok(otaWarns.every((line) => !line.includes('wrong-secret') && !line.includes('strict-ota-tok')));
+
       const otaRes = await fetch(`http://127.0.0.1:${addr.port}/xiaozhi/ota/?token=strict-ota-tok`, {
         headers: { 'Device-Id': 'aa:bb:cc:dd:ee:ff' },
       });
@@ -921,6 +931,7 @@ test('createFirmwareCache verifies ESP32 magic + SHA-256 and gateway serves /xia
       const otaJson = await otaRes.json();
       assert.equal(otaJson.firmware.version, '1.6.2.99');
       assert.equal(otaJson.firmware.url, `http://127.0.0.1:${addr.port}/xiaozhi/ota/app.bin`);
+      assert.ok(otaLogs.some((line) => line.includes('[stackchan-ota] check GET /xiaozhi/ota/') && line.includes('device=aa:bb:cc:dd:ee:ff') && line.includes('fw=1.6.2.99')));
 
       // xiaozhi-esp32 Ota::Upgrade() fetches app.bin with NO Device-Id or Authorization headers over LAN
       const binRes = await fetch(otaJson.firmware.url);
@@ -928,6 +939,10 @@ test('createFirmwareCache verifies ESP32 magic + SHA-256 and gateway serves /xia
       assert.equal(Number(binRes.headers.get('content-length')), fakeApp.length);
       const downloaded = Buffer.from(await binRes.arrayBuffer());
       assert.equal(downloaded.equals(fakeApp), true);
+      await new Promise((r) => setTimeout(r, 25));
+      assert.ok(otaLogs.some((line) => line.includes('[stackchan-ota] download start /xiaozhi/ota/app.bin') && line.includes('v=1.6.2.99')));
+      assert.ok(otaLogs.some((line) => line.includes('[stackchan-ota] download complete /xiaozhi/ota/app.bin') && line.includes(`bytes=${fakeApp.length}/${fakeApp.length}`)));
+      assert.ok(otaLogs.every((line) => !line.includes('strict-ota-tok')));
     } finally {
       await gw.stop();
     }

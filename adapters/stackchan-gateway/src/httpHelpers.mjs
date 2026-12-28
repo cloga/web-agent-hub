@@ -124,22 +124,34 @@ export function checkControlRequestAuth(req, res, { controlToken = '' } = {}) {
   return true;
 }
 
-function checkOtaRequestAuth(req, res, reqUrl, { otaToken = '', allowedMacSet = new Set() } = {}) {
+function sanitizeLogField(value, maxLen = 64) {
+  return String(value || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, maxLen);
+}
+
+function formatClientAddr(req) {
+  return sanitizeLogField(req?.socket?.remoteAddress || 'unknown', 64) || 'unknown';
+}
+
+function checkOtaRequestAuth(req, res, reqUrl, { otaToken = '', allowedMacSet = new Set(), logger = console, endpoint = '/xiaozhi/ota/' } = {}) {
+  const client = formatClientAddr(req);
   if (otaToken) {
     const candidate = extractBearerToken(req.headers.authorization)
       || String(req.headers['x-ota-token'] || '').trim()
       || String(reqUrl.searchParams.get('token') || '').trim();
     if (!safeTokenEqual(candidate, otaToken)) {
+      logger?.warn?.(`[stackchan-ota] ${endpoint} rejected 401 (unauthorized) from=${client}`);
       sendJson(res, 401, { ok: false, error: 'Unauthorized OTA request' });
       return false;
     }
   } else if (!isPrivateOrLoopbackAddress(req.socket?.remoteAddress)) {
+    logger?.warn?.(`[stackchan-ota] ${endpoint} rejected 403 (non-private client) from=${client}`);
     sendJson(res, 403, { ok: false, error: 'OTA endpoint is restricted to loopback or private LAN clients' });
     return false;
   }
   if (allowedMacSet.size > 0) {
     const deviceMac = String(req.headers['device-id'] || '').trim().toLowerCase().replace(/[^0-9a-f]/g, '');
     if (!allowedMacSet.has(deviceMac)) {
+      logger?.warn?.(`[stackchan-ota] ${endpoint} rejected 403 (mac not allowed: ${sanitizeLogField(deviceMac || 'missing', 32)}) from=${client}`);
       sendJson(res, 403, { ok: false, error: 'Device MAC is not in STACKCHAN_ALLOWED_MACS allowlist' });
       return false;
     }
@@ -160,16 +172,30 @@ function notifyOtaTransferState() {
 }
 
 export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) {
+  const logger = otaConfig.logger === undefined ? console : otaConfig.logger;
+  const method = String(req.method || 'GET').toUpperCase();
+  const client = formatClientAddr(req);
   // xiaozhi-esp32 Ota::Upgrade() performs a plain GET without Device-Id or Authorization headers.
   // Allow private LAN / loopback downloads directly for the public open-source binary; require otaToken on public IPs.
   const isPrivateClient = isPrivateOrLoopbackAddress(req.socket?.remoteAddress);
-  if (!isPrivateClient && !checkOtaRequestAuth(req, res, reqUrl, { otaToken: otaConfig.otaToken || '', allowedMacSet: new Set() })) return;
+  if (!isPrivateClient && !checkOtaRequestAuth(req, res, reqUrl, {
+    otaToken: otaConfig.otaToken || '',
+    allowedMacSet: new Set(),
+    logger,
+    endpoint: '/xiaozhi/ota/app.bin',
+  })) return;
   const cached = typeof otaConfig.getCachedFirmware === 'function' ? otaConfig.getCachedFirmware() : null;
   if (!cached?.filePath || !fs.existsSync(cached.filePath)) {
+    logger?.warn?.(`[stackchan-ota] download ${method} /xiaozhi/ota/app.bin from=${client} -> 404 (no cached firmware)`);
     return sendJson(res, 404, { ok: false, error: 'No cached StackChan firmware binary available.' });
   }
   let stat;
-  try { stat = fs.statSync(cached.filePath); } catch { return sendJson(res, 404, { ok: false, error: 'Firmware binary unavailable.' }); }
+  try {
+    stat = fs.statSync(cached.filePath);
+  } catch {
+    logger?.warn?.(`[stackchan-ota] download ${method} /xiaozhi/ota/app.bin from=${client} -> 404 (stat failed)`);
+    return sendJson(res, 404, { ok: false, error: 'Firmware binary unavailable.' });
+  }
   res.writeHead(200, {
     'Content-Type': 'application/octet-stream',
     'Content-Length': String(stat.size),
@@ -177,23 +203,40 @@ export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) 
     'X-Firmware-Version': cached.version,
     'X-Firmware-Sha256': cached.sha256,
   });
-  if (String(req.method || 'GET').toUpperCase() === 'HEAD') {
+  if (method === 'HEAD') {
+    logger?.log?.(`[stackchan-ota] download HEAD /xiaozhi/ota/app.bin from=${client} v=${cached.version} size=${stat.size}`);
     res.end();
     return;
   }
   activeOtaDownloads += 1;
   notifyOtaTransferState();
+  const startedAt = Date.now();
+  let bytesSent = 0;
+  logger?.log?.(`[stackchan-ota] download start /xiaozhi/ota/app.bin from=${client} v=${cached.version} size=${stat.size} active=${activeOtaDownloads}`);
   let released = false;
-  const release = () => {
+  const stream = fs.createReadStream(cached.filePath);
+  const release = (outcome, detail = '') => {
     if (released) return;
     released = true;
     activeOtaDownloads = Math.max(0, activeOtaDownloads - 1);
     notifyOtaTransferState();
+    const elapsedMs = Date.now() - startedAt;
+    if (outcome === 'completed') {
+      logger?.log?.(`[stackchan-ota] download complete /xiaozhi/ota/app.bin from=${client} v=${cached.version} bytes=${bytesSent}/${stat.size} elapsed=${elapsedMs}ms`);
+    } else {
+      logger?.warn?.(`[stackchan-ota] download ${outcome} /xiaozhi/ota/app.bin from=${client} v=${cached.version} bytes=${bytesSent}/${stat.size} elapsed=${elapsedMs}ms${detail ? ` err=${sanitizeLogField(detail, 120)}` : ''}`);
+    }
   };
-  res.once('finish', release);
-  res.once('close', release);
-  fs.createReadStream(cached.filePath).on('error', () => {
-    release();
+  stream.on('data', (chunk) => { bytesSent += chunk.length; });
+  res.once('finish', () => release('completed'));
+  res.once('close', () => {
+    if (!released) {
+      stream.destroy();
+      release('aborted');
+    }
+  });
+  stream.on('error', (err) => {
+    release('error', err?.message || 'read_error');
     if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'Failed to read firmware binary.' });
     else res.destroy();
   }).pipe(res);
@@ -212,8 +255,9 @@ export function handleXiaozhiOtaRequest(req, res, reqUrl, {
   firmwareUrl = '',
   firmwareForce = false,
   getCachedFirmware = null,
+  logger = console,
 } = {}) {
-  if (!checkOtaRequestAuth(req, res, reqUrl, { otaToken, allowedMacSet })) return;
+  if (!checkOtaRequestAuth(req, res, reqUrl, { otaToken, allowedMacSet, logger, endpoint: '/xiaozhi/ota/' })) return;
   let wsUrl = '';
   let httpOrigin = '';
   if (publicBaseUrl) {
@@ -247,10 +291,15 @@ export function handleXiaozhiOtaRequest(req, res, reqUrl, {
       effFwUrl = `${httpOrigin}/xiaozhi/ota/app.bin`;
     }
   }
+  const firmware = buildOtaFirmwarePayload({ version, firmwareVersion: effFwVersion, firmwareUrl: effFwUrl, firmwareForce });
+  const client = formatClientAddr(req);
+  const method = String(req.method || 'GET').toUpperCase();
+  const deviceId = sanitizeLogField(req.headers['device-id'] || '', 32);
+  logger?.log?.(`[stackchan-ota] check ${method} /xiaozhi/ota/ from=${client}${deviceId ? ` device=${deviceId}` : ''} -> fw=${firmware.version}${firmware.url ? ` url=${firmware.url}` : ''}`);
   return sendJson(res, 200, {
     websocket: { url: wsUrl, token: deviceToken },
     server_time: { timestamp: Date.now(), timezone_offset: -new Date().getTimezoneOffset() },
-    firmware: buildOtaFirmwarePayload({ version, firmwareVersion: effFwVersion, firmwareUrl: effFwUrl, firmwareForce }),
+    firmware,
   });
 }
 
