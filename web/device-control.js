@@ -7,7 +7,7 @@
   let devices = [], sessions = [], hosts = [], speechCapabilities = null;
   let isOpen = false, isBusy = false, sectionCollapsed = false, focusSetupOnOpen = false;
   let activeFilterKind = '', activeFilterDeviceId = '', pendingDeleteDeviceId = '';
-  let activeChatSessionId = '', sessionDrawerDeviceId = '';
+  let activeChatSessionId = null, sessionDrawerDeviceId = '';
   const collapsedTypes = new Set();
   const draftBindings = new Map();
   let feedbackText = '', feedbackKind = '', feedbackTimer = null;
@@ -234,7 +234,7 @@
     return { hostId: dr ? dr.hostId : String(sv.hostId || ''), sessionId: dr ? dr.sessionId : getBoundSessionId(d), model: dr ? dr.model : String(sv.model || ''), reasoningEffort: dr ? dr.reasoningEffort : String(sv.reasoningEffort || ''), contextTier: dr ? dr.contextTier : String(sv.contextTier || ''), toolPolicy };
   };
   function getActiveSessionId() {
-    if (activeChatSessionId) return activeChatSessionId;
+    if (activeChatSessionId !== null) return activeChatSessionId;
     const f = window.uxFixture?.state?.activeSessionId;
     if (typeof f === 'string' && f.trim()) return f.trim();
     try { const u = new URLSearchParams(window.location.search).get('session'); if (u?.trim()) return u.trim(); } catch { /* ignore */ }
