@@ -411,6 +411,13 @@ export function createGatewayAsrTurnHandler({
         stage, sessionRouter, speakToDevice, speechProvider, audioCodec, volume: hardwareCtrl.getVolume(),
         downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, telemetry,
         onBeforeFirstSpeech: cueHandle ? stopActiveCue : null,
+        onToolEvent: (ev) => {
+          cueHandle?.triggerToolCue?.(ev);
+          const label = String(ev?.label || '').trim();
+          if (label) {
+            stage.updateSubtitle({ author: 'StackChan', text: label, emotion: 'thinking', session: sessionRouter.getActiveSession() });
+          }
+        },
         logger, agentDispatchAt,
       });
       telemetry.turns += 1;

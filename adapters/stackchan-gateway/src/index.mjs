@@ -129,6 +129,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     pipelineMode: env.STACKCHAN_PIPELINE_MODE || 'agent',
     voicePromptHint: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_VOICE_PROMPT_HINT ?? 'true').trim().toLowerCase()),
     thinkingCue: ['1', 'true', 'on', 'yes'].includes(String(env.STACKCHAN_THINKING_CUE ?? 'false').trim().toLowerCase()),
+    toolCue: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_TOOL_CUE ?? 'true').trim().toLowerCase()),
     ...(env.STACKCHAN_THINKING_CUE_DELAY_MS !== undefined && String(env.STACKCHAN_THINKING_CUE_DELAY_MS).trim() !== ''
       ? { thinkingCueDelayMs: Number(env.STACKCHAN_THINKING_CUE_DELAY_MS) }
       : {}),
@@ -234,6 +235,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     pipelineMode: config.pipelineMode,
     voicePromptHint: config.voicePromptHint,
     thinkingCue: config.thinkingCue,
+    toolCue: config.toolCue,
     ...(config.thinkingCueDelayMs !== undefined ? { thinkingCueDelayMs: config.thinkingCueDelayMs } : {}),
     vad: config.vad,
     audioFrontendConfig: config.audioFrontendConfig,
@@ -270,7 +272,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     deviceSync.start();
   }
   firmwareCache.start();
-  if (config.thinkingCue && speechProvider?.configured) {
+  if ((config.thinkingCue || config.toolCue) && speechProvider?.configured) {
     void Promise.resolve(gateway.warmThinkingCues?.()).catch(() => {});
   }
 
