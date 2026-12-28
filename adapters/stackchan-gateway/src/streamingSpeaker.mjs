@@ -8,7 +8,7 @@ const STREAMING_COALESCE_MAX_CHARS = 90;
 
 export const VOICE_TURN_PROMPT_PREFIX =
   '[StackChan 语音对话] 请保持正常思考深度，但回复请用自然口语、直接给结论（优先 1~3 句，避免长列表、表格和 Markdown 格式）；调用工具排查期间不要输出中间进度或英文过程说明，直接静默执行工具，最后只输出最终口语结论；如需展示长内容请简述要点并提示在网页端查看。'
-  + '（本机内置免等待语音口令：声纹「记住我的声音，我是XXX / 开启声纹过滤 / 关闭声纹过滤 / 清空声纹」、控制「大声点 / 小声点 / 换个音色 / 看我 / 回正 / 暂停 / 继续 / 闭嘴 / 新开对话 / 玩狼人杀 / 你会哪些口令」，用户询问用法时可直接告知。）';
+  + '（本机内置免等待语音口令：模式「快速模式 / 均衡模式 / 深入思考模式」、声纹「记住我的声音，我是XXX / 开启声纹过滤 / 关闭声纹过滤 / 清空声纹」、控制「大声点 / 小声点 / 换个音色 / 看我 / 回正 / 暂停 / 继续 / 闭嘴 / 新开对话 / 玩狼人杀 / 你会哪些口令」，用户询问用法时可直接告知。）';
 
 export function isRealToolExecutionEvent(ev) {
   if (!ev || typeof ev !== 'object') return false;
@@ -23,23 +23,25 @@ export function isRealToolExecutionEvent(ev) {
 
 export function buildVoiceTurnPrompt(
   transcript,
-  { enabled = true, speakerCount = 0, formattedText = '', speakerName = '' } = {},
+  { enabled = true, speakerCount = 0, formattedText = '', speakerName = '', presetHint = '' } = {},
 ) {
   const clean = String(transcript || '').trim();
   const cleanFormatted = String(formattedText || '').trim();
   const cleanSpeaker = String(speakerName || '').trim();
+  const cleanPresetHint = String(presetHint || '').trim();
   if (!clean && !cleanFormatted) return '';
   const count = Number.isFinite(Number(speakerCount)) ? Math.floor(Number(speakerCount)) : 0;
   const isMultiSpeaker = count > 1 && Boolean(cleanFormatted);
   if (!enabled) return isMultiSpeaker ? cleanFormatted : clean;
+  const prefix = cleanPresetHint ? `${VOICE_TURN_PROMPT_PREFIX}\n${cleanPresetHint}` : VOICE_TURN_PROMPT_PREFIX;
   if (isMultiSpeaker) {
     const primaryHint = cleanSpeaker ? `(主说话人：${cleanSpeaker})` : '';
-    return `${VOICE_TURN_PROMPT_PREFIX}\n（注：本段语音检测到 ${count} 位说话人${primaryHint}，请结合语义区分主对话者与背景/旁人话语）\n\n用户语音：\n${cleanFormatted}`;
+    return `${prefix}\n（注：本段语音检测到 ${count} 位说话人${primaryHint}，请结合语义区分主对话者与背景/旁人话语）\n\n用户语音：\n${cleanFormatted}`;
   }
   if (cleanSpeaker) {
-    return `${VOICE_TURN_PROMPT_PREFIX}\n\n用户语音（说话人：${cleanSpeaker}）：${clean}`;
+    return `${prefix}\n\n用户语音（说话人：${cleanSpeaker}）：${clean}`;
   }
-  return `${VOICE_TURN_PROMPT_PREFIX}\n\n用户语音：${clean}`;
+  return `${prefix}\n\n用户语音：${clean}`;
 }
 
 export function splitCompletedStreamingSentences(buffer, { earlySplit = false, earlyMinChars = 12 } = {}) {
@@ -116,6 +118,7 @@ export function createStreamingSpeaker({
   lastDiagnostics = null,
   preservePrimaryError = false,
   onTtsError = null,
+  onBeforeFirstSpeech = null,
   logger = console,
   maxSentences = 8,
   maxChars = 600,
@@ -128,6 +131,7 @@ export function createStreamingSpeaker({
   let pendingRaw = '';
   let startedTts = false;
   let stoppedTts = false;
+  let firstSpeechHookRan = false;
   let spokenSentences = 0;
   let spokenChars = 0;
   let sentPackets = 0;
@@ -199,6 +203,13 @@ export function createStreamingSpeaker({
     })();
   }
 
+  async function runBeforeFirstSpeech() {
+    if (typeof onBeforeFirstSpeech === 'function' && !firstSpeechHookRan) {
+      firstSpeechHookRan = true;
+      await onBeforeFirstSpeech();
+    }
+  }
+
   function ensureTtsStarted() {
     if (startedTts || effectiveSignal.aborted || device?.conn?.readyState !== 'open') return;
     startedTts = true;
@@ -261,6 +272,8 @@ export function createStreamingSpeaker({
             const prepared = await item.prep;
             if (suppressMidTurnStreaming || effectiveSignal.aborted || device?.conn?.readyState !== 'open') break;
             if (ttsFirstMs === null && typeof prepared.synthMs === 'number') ttsFirstMs = prepared.synthMs;
+            await runBeforeFirstSpeech();
+            if (suppressMidTurnStreaming || effectiveSignal.aborted || device?.conn?.readyState !== 'open') break;
             ensureTtsStarted();
             device.conn.sendJson(buildTtsState('sentence_start', item.sentence));
             if (prepared.error) {
@@ -433,8 +446,11 @@ export function createStreamingSpeaker({
       ensureTtsStopped();
       detachExternalAbort();
       if (!effectiveSignal.aborted && typeof fallbackSpeak === 'function') {
-        const res = await fallbackSpeak(finalContent);
-        return { streamed: false, firstDeltaAt, ...(res || {}) };
+        await runBeforeFirstSpeech();
+        if (!effectiveSignal.aborted) {
+          const res = await fallbackSpeak(finalContent);
+          return { streamed: false, firstDeltaAt, ...(res || {}) };
+        }
       }
       return { streamed: false, spokenSentences, sentPackets, ttsErrors, firstDeltaAt, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null };
     }
@@ -522,11 +538,20 @@ export async function runStreamingTurnReply({
   hardwareCtrl,
   lastDiagnostics,
   telemetry = null,
+  onBeforeFirstSpeech = null,
   logger,
   agentDispatchAt = Date.now(),
 }) {
   let firstRawDeltaAt = null;
   let observedToolCount = 0;
+  let beforeFirstSpeechCalled = false;
+  const ensureBeforeFirstSpeech = typeof onBeforeFirstSpeech === 'function'
+    ? async () => {
+      if (beforeFirstSpeechCalled) return;
+      beforeFirstSpeechCalled = true;
+      await onBeforeFirstSpeech();
+    }
+    : null;
   const streamingSpeaker = createStreamingSpeaker({
     device,
     emotion: 'happy',
@@ -539,6 +564,7 @@ export async function runStreamingTurnReply({
     hardwareCtrl,
     lastDiagnostics,
     onTtsError: () => { if (telemetry) telemetry.ttsErrors += 1; },
+    onBeforeFirstSpeech: ensureBeforeFirstSpeech,
     logger,
   });
   const deltaSub = typeof hubClient.subscribeTurnDeltas === 'function'
@@ -604,7 +630,10 @@ export async function runStreamingTurnReply({
     const alreadySpoke = streamingSpeaker.hasStreamed();
     await streamingSpeaker.abort();
     if (!alreadySpoke) {
-      await speakToDevice(device, '抱歉，助手暂时没有返回结果。', { emotion: 'sad', signal });
+      if (ensureBeforeFirstSpeech) await ensureBeforeFirstSpeech();
+      if (!signal?.aborted) {
+        await speakToDevice(device, '抱歉，助手暂时没有返回结果。', { emotion: 'sad', signal });
+      }
     }
     return {
       reply,

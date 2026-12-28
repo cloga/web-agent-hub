@@ -54,8 +54,9 @@ test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids fa
   assert.equal(parseLayer1VoiceCommand('音量加减键在哪', deps).matched, false);
 
   const catalog = getVoiceCommandCatalog();
-  assert.equal(catalog.layer1.length, 11);
+  assert.equal(catalog.layer1.length, 12);
   assert.ok(catalog.layer1.some((c) => c.id === 'media'));
+  assert.ok(catalog.layer1.some((c) => c.id === 'speed_preset'));
   assert.ok(catalog.layer1.some((c) => c.id === 'voiceprint'));
   assert.ok(catalog.layer1.some((c) => c.id === 'voice_help'));
   assert.ok(catalog.layer2.length >= 1);
@@ -356,10 +357,10 @@ test('createHardwareController drives listening/thinking pulse/speaking/idle LED
   assert.equal(sent[0].emotion, 'curious');
   assert.deepEqual(sent[1].payload.params.arguments, { red: 0, green: 110, blue: 168 });
 
-  // Thinking: amber <-> violet high-contrast pulse + thinking
+  // Thinking: amber <-> violet high-contrast pulse + firmware-native doubtful
   sent.length = 0;
   ctrl.setFeedbackState(dev, 'thinking');
-  assert.equal(sent[0].emotion, 'thinking');
+  assert.equal(sent[0].emotion, 'doubtful');
   assert.deepEqual(sent[1].payload.params.arguments, { red: 168, green: 96, blue: 0 });
   await new Promise((r) => setTimeout(r, 210));
   const ledCalls = sent.filter((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.robot.set_led_color');

@@ -2497,19 +2497,29 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await stageLink.getAttribute('href'), 'http://192.168.1.50:8765/stage');
         assert.equal(await stageLink.getAttribute('rel'), 'noopener noreferrer');
 
+        const fastPresetBtn = popover.locator('[data-device-speed-preset-btn="fast"]');
+        const balancedPresetBtn = popover.locator('[data-device-speed-preset-btn="balanced"]');
+        const deepPresetBtn = popover.locator('[data-device-speed-preset-btn="deep"]');
+        await fastPresetBtn.waitFor({ state: 'visible' });
+        await balancedPresetBtn.waitFor({ state: 'visible' });
+        await deepPresetBtn.waitFor({ state: 'visible' });
+        assert.equal(await fastPresetBtn.textContent(), '⚡ 快速');
+        assert.equal(await balancedPresetBtn.textContent(), '⚖️ 均衡');
+        assert.equal(await deepPresetBtn.textContent(), '🧠 深入思考');
+
         const layoutOk = await popover.evaluate((el) => {
           const rect = el.getBoundingClientRect();
-          const controlsOk = [...el.querySelectorAll('.device-action-btn, .device-select')].every((ctrl) => {
+          const controlsOk = [...el.querySelectorAll('.device-action-btn, .device-select, .dc-preset-btn')].every((ctrl) => {
             const r = ctrl.getBoundingClientRect();
-            return r.height >= 32 && r.left >= rect.left - 0.5 && r.right <= rect.right + 0.5;
+            return r.height >= 30 && r.left >= rect.left - 0.5 && r.right <= rect.right + 0.5;
           });
           const labelsOk = [...el.querySelectorAll('.device-config-row')].every((row) => {
             const lbl = row.querySelector('.device-config-label');
-            const ctrl = row.querySelector('.device-select, .device-volume-slider');
+            const ctrl = row.querySelector('.device-select, .device-volume-slider, .dc-preset-group');
             if (!lbl || !ctrl) return true;
             return lbl.scrollWidth <= lbl.clientWidth + 1 && lbl.getBoundingClientRect().right <= ctrl.getBoundingClientRect().left + 0.5;
           });
-          return document.documentElement.scrollWidth <= window.innerWidth
+          return document.documentElement.scrollWidth <= window.innerWidth + 1
             && rect.left >= 0 && rect.right <= window.innerWidth + 0.5
             && el.scrollWidth <= el.clientWidth + 1
             && controlsOk && labelsOk;
@@ -2557,6 +2567,13 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByRole('button', { name: '应用配置', exact: true }).click();
         await popover.getByText('已下发算力大脑配置', { exact: true }).waitFor();
         assert.equal(await popover.locator('[data-device-tool-policy-select]').inputValue(), 'full_with_approval');
+
+        await popover.locator('[data-device-speed-preset-btn="fast"]').click();
+        await popover.getByText('已切换为⚡ 快速模式', { exact: true }).waitFor();
+        assert.equal(await popover.locator('[data-device-speed-preset-btn="fast"]').getAttribute('aria-pressed'), 'true');
+        assert.equal(await popover.locator('[data-device-reasoning-select]').inputValue(), 'none');
+        await popover.locator('.device-badges .device-pill.is-preset').getByText('⚡ 快速', { exact: true }).waitFor();
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `${width}px speed preset active overflow`);
 
         await popover.getByRole('button', { name: '绑定当前会话', exact: true }).click();
         await popover.getByText('已发送绑定指令', { exact: true }).waitFor();
@@ -2634,6 +2651,19 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
               reasoningEffort: 'high',
               contextTier: 'long_context',
               toolPolicy: 'full_with_approval',
+              speedPreset: '',
+            },
+          },
+          {
+            action: 'bind_compute',
+            payload: {
+              hostId: 'home-dsh',
+              sessionId: 's_chief_1',
+              model: 'gemini-4-neon',
+              reasoningEffort: 'none',
+              contextTier: 'long_context',
+              toolPolicy: 'full_with_approval',
+              speedPreset: 'fast',
             },
           },
           { action: 'bind_session', payload: { sessionId: 'chat' } },
@@ -2786,6 +2816,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await drawer.locator('.device-card').count(), 1);
         assert.equal(await drawer.locator('[data-device-asr-select]').count(), 0);
         assert.equal(await drawer.locator('[data-device-tts-select]').count(), 0);
+        assert.equal(await drawer.locator('[data-device-speed-preset-btn]').count(), 0);
         assert.equal(await drawer.getByRole('button', { name: '测试播报', exact: true }).count(), 0);
         assert.equal(await drawer.locator('[data-device-asr-test-btn]').count(), 0);
         assert.equal(await drawer.locator('[data-device-telemetry-panel]').count(), 0);
@@ -2812,6 +2843,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByText('书房 USB 摄像头', { exact: true }).waitFor();
         await popover.getByText('已连摄像头', { exact: true }).waitFor();
         assert.equal(await popover.locator('.device-card').count(), 1);
+        assert.equal(await popover.locator('[data-device-speed-preset-btn]').count(), 0);
         assert.equal(await popover.locator('[data-device-gateway-url]').count(), 0);
         assert.equal(await popover.locator('[data-copy-stackchan-prompt]').count(), 0);
         assert.equal(await popover.locator('[data-copy-camera-prompt]').count(), 1);

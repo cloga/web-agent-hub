@@ -69,6 +69,10 @@ export function createHubDeviceSync({
       const r = gateway.setVolume(cfg.volume);
       if (r?.ok) applied = true;
     }
+    if (cfg.speedPreset && !cfg.computeBinding?.speedPreset && typeof gateway.setSpeedPreset === 'function') {
+      const r = gateway.setSpeedPreset(cfg.speedPreset);
+      if (r?.ok) applied = true;
+    }
     return applied;
   }
 
@@ -89,6 +93,10 @@ export function createHubDeviceSync({
           return typeof gateway.bindCompute === 'function'
             ? gateway.bindCompute(payload)
             : { ok: false, error: 'Gateway does not support bindCompute.' };
+        case 'set_speed_preset':
+          return typeof gateway.setSpeedPreset === 'function'
+            ? gateway.setSpeedPreset(payload.speedPreset ?? payload.preset ?? '')
+            : { ok: false, error: 'Gateway does not support setSpeedPreset.' };
         case 'bind_werewolf':
           return await gateway.bindWerewolf(payload.gameId, payload);
         case 'unbind_werewolf':

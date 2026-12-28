@@ -456,6 +456,7 @@ test('bind_compute persists computeBinding, reports in heartbeat, auto-creates s
     reasoningEffort: 'high',
     contextTier: 'long_context',
     toolPolicy: 'safe_readonly',
+    speedPreset: '',
   });
 
   // Push one synthetic JPEG frame so capturePhoto({ uploadToHub: true, prompt }) exercises auto-session creation + turn forwarding

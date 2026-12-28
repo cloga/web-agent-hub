@@ -1,3 +1,5 @@
+import { normalizeSpeedPreset } from './speedPresets.mjs';
+
 const LAYER1_MAX_CHARS = 16;
 
 const VOICE_PRESETS = Object.freeze({
@@ -31,6 +33,7 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'gaze', title: '头部朝向', examples: Object.freeze(['看我', '抬头一点', '低头一点', '回正']) }),
     Object.freeze({ id: 'voiceprint', title: '声纹管理', examples: Object.freeze(['记住我的声音，我是主人', '开启声纹过滤', '关闭声纹过滤', '清空声纹']) }),
     Object.freeze({ id: 'voice_help', title: '口令帮助', examples: Object.freeze(['你会哪些口令', '语音帮助', '怎么录声纹']) }),
+    Object.freeze({ id: 'speed_preset', title: '响应速度模式', examples: Object.freeze(['快速模式', '均衡模式', '深入思考模式']) }),
     Object.freeze({ id: 'werewolf_control', title: '狼人杀模式', examples: Object.freeze(['玩狼人杀', '退出狼人杀']) }),
   ]),
   layer2: Object.freeze([
@@ -160,10 +163,26 @@ export function parseLayer1VoiceCommand(transcript, {
     if (/^(?:(?:你)?(?:会|支持|有)(?:哪些|什么)(?:语音)?口令|语音帮助|口令帮助|语音口令(?:清单)?)[呀啊吧吗呢。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'voice_help', type: 'voice_help', topic: 'all' };
     }
+    if (/^(?:请|帮我)?(?:(?:切(?:换)?(?:到|成|为)?|开启?|进入|用|设为?)(?:快速|极速|快问快答|畅聊)(?:模式)?|(?:快速|极速|快问快答|畅聊)模式|快问快答|(?:回答|说话|响应)快(?:一点|点|些))$|^fast\s*mode$/iu.test(cleaned)) {
+      return { matched: true, command: 'speed_preset', type: 'speed_preset', action: 'set', preset: 'fast' };
+    }
+    if (/^(?:请|帮我)?(?:(?:切(?:换)?(?:到|成|为)?|开启?|进入|用|设为?|恢复)(?:均衡|平衡|标准)(?:模式)?|(?:均衡|平衡|标准)模式)$|^balanced\s*mode$/iu.test(cleaned)) {
+      return { matched: true, command: 'speed_preset', type: 'speed_preset', action: 'set', preset: 'balanced' };
+    }
+    if (/^(?:请|帮我)?(?:(?:切(?:换)?(?:到|成|为)?|开启?|进入|用|设为?)(?:深入思考|深度思考|深入|深度|认真思考)(?:模式)?|(?:深入思考|深度思考|深入|深度|认真思考)模式)$|^deep\s*(?:think(?:ing)?\s*)?mode$/iu.test(cleaned)) {
+      return { matched: true, command: 'speed_preset', type: 'speed_preset', action: 'set', preset: 'deep' };
+    }
+    if (/^(?:(?:请|帮我)?(?:查看|查一下)?(?:现在|当前)(?:的)?(?:响应|速度|思考)?模式|(?:现在|当前)(?:是)?(?:什么|哪个|哪种)(?:响应|速度|思考)?模式)[呀啊吗呢。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'speed_preset', type: 'speed_preset', action: 'query' };
+    }
     if (typeof parseStageVoiceControl === 'function') {
       const stageCmd = parseStageVoiceControl(cleaned);
       if (stageCmd?.matched) return { matched: true, command: 'stage_control', action: stageCmd.action };
     }
+  }
+
+  if (/^deep\s+thinking\s+mode$/i.test(cleaned)) {
+    return { matched: true, command: 'speed_preset', type: 'speed_preset', action: 'set', preset: 'deep' };
   }
 
   const enrollMatch = cleaned.match(/^(?:记住我的声音|录入声纹|注册声纹)[，,、\s]*(?:我是|我叫|叫我)?([^\s，,。！？!?.]{1,16})[。！？!?.]*$/u);
@@ -203,6 +222,8 @@ export async function executeLayer1VoiceCommand(cmd, {
   getSpeechProvider,
   getSpeechVoice,
   setSpeechProvider,
+  getSpeedPreset,
+  setSpeedPreset,
   getVolume,
   setVolume,
   speakToDevice,
@@ -374,10 +395,40 @@ export async function executeLayer1VoiceCommand(cmd, {
       }
       return false;
     }
+    case 'speed_preset': {
+      if (cmd.action === 'query') {
+        const cur = typeof getSpeedPreset === 'function'
+          ? getSpeedPreset()
+          : (sessionRouter?.getComputeBinding?.()?.speedPreset || '');
+        const norm = normalizeSpeedPreset(cur);
+        const queryReplies = {
+          fast: '当前是快速模式。',
+          balanced: '当前是均衡模式。',
+          deep: '当前是深入思考模式。',
+        };
+        await speakToDevice(device, queryReplies[norm] || '当前未指定预置模式，走默认配置。', { emotion: 'neutral', signal });
+        return true;
+      }
+      const applyPreset = typeof setSpeedPreset === 'function'
+        ? setSpeedPreset
+        : (typeof sessionRouter?.setSpeedPreset === 'function' ? (p) => sessionRouter.setSpeedPreset(p) : null);
+      const res = applyPreset ? applyPreset(cmd.preset) : { ok: false, error: '当前暂不支持切换响应模式。' };
+      if (!res?.ok) {
+        await speakToDevice(device, `切换响应模式失败：${res?.error || '未知错误'}`, { emotion: 'sad', signal });
+        return true;
+      }
+      const confirmReplies = {
+        fast: '已切换到快速模式，闲聊会更快。',
+        balanced: '已切换到均衡模式。',
+        deep: '已切换到深入思考模式，适合复杂问题。',
+      };
+      await speakToDevice(device, confirmReplies[res.speedPreset] || '已更新响应模式。', { emotion: 'happy', signal });
+      return true;
+    }
     case 'voice_help': {
       const text = cmd.topic === 'voiceprint'
         ? '对我说「记住我的声音，我是你的名字」就能录入声纹；还可以说「开启声纹过滤」只听熟人，「关闭声纹过滤」或「清空声纹」。'
-        : '我支持这些本地快口令：声纹说「记住我的声音，我是你的名字」或「开启声纹过滤」；控制说「大声点、小声点、换个音色、看我、回正、暂停、继续、新开对话」；想玩游戏直接说「玩狼人杀」。';
+        : '我支持这些本地快口令：模式说「快速模式、均衡模式、深入思考模式」；声纹说「记住我的声音，我是你的名字」或「开启声纹过滤」；控制说「大声点、小声点、换个音色、看我、回正、暂停、继续、新开对话」；想玩游戏直接说「玩狼人杀」。';
       await speakToDevice(device, text, { emotion: 'happy', signal });
       return true;
     }

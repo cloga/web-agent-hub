@@ -128,6 +128,10 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     stageMediaDir: env.STACKCHAN_MEDIA_DIR || '',
     pipelineMode: env.STACKCHAN_PIPELINE_MODE || 'agent',
     voicePromptHint: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_VOICE_PROMPT_HINT ?? 'true').trim().toLowerCase()),
+    thinkingCue: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_THINKING_CUE ?? 'true').trim().toLowerCase()),
+    ...(env.STACKCHAN_THINKING_CUE_DELAY_MS !== undefined && String(env.STACKCHAN_THINKING_CUE_DELAY_MS).trim() !== ''
+      ? { thinkingCueDelayMs: Number(env.STACKCHAN_THINKING_CUE_DELAY_MS) }
+      : {}),
     vad: {
       ...(env.STACKCHAN_VAD_SILENCE_MS ? { silenceDurationMs: Number(env.STACKCHAN_VAD_SILENCE_MS) } : {}),
       ...(env.STACKCHAN_VAD_RMS_THRESHOLD ? { speechRmsThreshold: Number(env.STACKCHAN_VAD_RMS_THRESHOLD) } : {}),
@@ -229,6 +233,8 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     stageMediaDir: config.stageMediaDir,
     pipelineMode: config.pipelineMode,
     voicePromptHint: config.voicePromptHint,
+    thinkingCue: config.thinkingCue,
+    ...(config.thinkingCueDelayMs !== undefined ? { thinkingCueDelayMs: config.thinkingCueDelayMs } : {}),
     vad: config.vad,
     audioFrontendConfig: config.audioFrontendConfig,
     volcengineAsr: config.volcengineAsr,
@@ -264,6 +270,9 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     deviceSync.start();
   }
   firmwareCache.start();
+  if (config.thinkingCue && speechProvider?.configured) {
+    void Promise.resolve(gateway.warmThinkingCues?.()).catch(() => {});
+  }
 
   console.log(`[stackchan-gateway] listening on http://${bindHost}:${bindPort} (ws: /ws, /stackChan/ws, /stage/ws; stage: /stage; ota: /xiaozhi/ota/)`);
 

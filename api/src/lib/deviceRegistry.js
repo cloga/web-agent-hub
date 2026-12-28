@@ -30,6 +30,7 @@ const ALLOWED_RELAY_MODES = Object.freeze(['lan', 'cloud']);
 const ALLOWED_REASONING_EFFORTS = Object.freeze(['', 'none', 'low', 'medium', 'high', 'xhigh', 'max']);
 const ALLOWED_CONTEXT_TIERS = Object.freeze(['', 'default', 'long_context']);
 const ALLOWED_TOOL_POLICIES = Object.freeze(['', 'safe_readonly', 'full_with_approval']);
+const ALLOWED_SPEED_PRESETS = Object.freeze(['', 'fast', 'balanced', 'deep']);
 
 const DEVICE_ID_RE = /^[a-zA-Z0-9_.:-]{1,80}$/;
 const SAFE_ID_RE = /^[a-zA-Z0-9_.:-]{1,120}$/;
@@ -106,17 +107,14 @@ function sanitizeActiveSession(raw) {
 
 function sanitizeComputeBinding(raw) {
   if (!isPlainObject(raw)) return null;
-  const hostId = sanitizeSafeId(raw.hostId);
-  const sessionId = sanitizeSafeId(raw.sessionId);
-  const model = cleanText(raw.model, 120);
-  const rawEffort = cleanText(raw.reasoningEffort, 32).toLowerCase();
-  const reasoningEffort = ALLOWED_REASONING_EFFORTS.includes(rawEffort) ? rawEffort : '';
-  const rawTier = cleanText(raw.contextTier, 32).toLowerCase();
-  const contextTier = ALLOWED_CONTEXT_TIERS.includes(rawTier) ? rawTier : '';
-  const rawPolicy = cleanText(raw.toolPolicy, 32).toLowerCase();
-  const toolPolicy = ALLOWED_TOOL_POLICIES.includes(rawPolicy) ? rawPolicy : '';
-  if (!hostId && !sessionId && !model && !reasoningEffort && !contextTier && !toolPolicy) return null;
-  return { hostId, sessionId, model, reasoningEffort, contextTier, ...(toolPolicy ? { toolPolicy } : {}) };
+  const pick = (v, list) => { const s = cleanText(v, 32).toLowerCase(); return list.includes(s) ? s : ''; };
+  const hostId = sanitizeSafeId(raw.hostId), sessionId = sanitizeSafeId(raw.sessionId), model = cleanText(raw.model, 120);
+  const reasoningEffort = pick(raw.reasoningEffort, ALLOWED_REASONING_EFFORTS);
+  const contextTier = pick(raw.contextTier, ALLOWED_CONTEXT_TIERS);
+  const toolPolicy = pick(raw.toolPolicy, ALLOWED_TOOL_POLICIES);
+  const speedPreset = pick(raw.speedPreset, ALLOWED_SPEED_PRESETS);
+  if (!hostId && !sessionId && !model && !reasoningEffort && !contextTier && !toolPolicy && !speedPreset) return null;
+  return { hostId, sessionId, model, reasoningEffort, contextTier, ...(toolPolicy ? { toolPolicy } : {}), ...(speedPreset ? { speedPreset } : {}) };
 }
 
 function sanitizeWerewolf(raw) {
@@ -317,6 +315,7 @@ function resolveRestoreConfig(existing) {
         reasoningEffort: prevCb.reasoningEffort || '',
         contextTier: prevCb.contextTier || '',
         toolPolicy: grant.toolPolicy || 'safe_readonly',
+        ...(prevCb.speedPreset ? { speedPreset: prevCb.speedPreset } : {}),
       };
     }
     if (sid) fallback.activeSession = { sessionId: sid, alias: existing.activeSession?.alias || '' };
@@ -405,16 +404,9 @@ function evictOldestOfflineIfNeeded(devices, now) {
 }
 
 const sanitizeCommandPayload = createCommandPayloadSanitizer({
-  isPlainObject,
-  cleanText,
-  sanitizeSafeId,
-  sanitizeLanUrl,
-  sanitizeSpeechVoice,
-  ALLOWED_SPEECH_PROVIDERS,
-  ALLOWED_RELAY_MODES,
-  ALLOWED_REASONING_EFFORTS,
-  ALLOWED_CONTEXT_TIERS,
-  ALLOWED_TOOL_POLICIES,
+  isPlainObject, cleanText, sanitizeSafeId, sanitizeLanUrl, sanitizeSpeechVoice,
+  ALLOWED_SPEECH_PROVIDERS, ALLOWED_RELAY_MODES, ALLOWED_REASONING_EFFORTS,
+  ALLOWED_CONTEXT_TIERS, ALLOWED_TOOL_POLICIES, ALLOWED_SPEED_PRESETS,
 });
 
 async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) {
@@ -784,7 +776,7 @@ async function getDeviceAuthorizedGrant(store, deviceId) {
 
 module.exports = {
   DEVICE_ONLINE_WINDOW_MS, MAX_DEVICES, MAX_PENDING_COMMANDS_PER_DEVICE,
-  ALLOWED_DEVICE_COMMANDS, ALLOWED_SPEECH_PROVIDERS, ALLOWED_RELAY_MODES, ALLOWED_DEVICE_ROLES,
+  ALLOWED_DEVICE_COMMANDS, ALLOWED_SPEECH_PROVIDERS, ALLOWED_RELAY_MODES, ALLOWED_DEVICE_ROLES, ALLOWED_SPEED_PRESETS,
   sanitizeDeviceId, sanitizeLanUrl, isLoopbackOrUnspecifiedHostname, isPrivateLanHostname, isPrivateLanUrl,
   sanitizeDeviceRole, sanitizeDeviceTelemetry, isStackChanRelayDevice, cleanRelayDisplayName, projectLogicalDevices,
   sanitizeCommandPayload,

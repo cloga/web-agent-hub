@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { ALLOWED_SPEED_PRESETS, SPEED_PRESETS, normalizeSpeedPreset } from './speedPresets.mjs';
 
 export const SESSION_ID_PATTERN = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const RESERVED_ALIAS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -54,7 +55,7 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
 
   let activeSessionId = normalizedDefault;
   let updatedAt = activeSessionId ? new Date().toISOString() : '';
-  let computeBinding = { hostId: '', sessionId: normalizedDefault, model: '', reasoningEffort: '', contextTier: '', toolPolicy: 'safe_readonly' };
+  let computeBinding = { hostId: '', sessionId: normalizedDefault, model: '', reasoningEffort: '', contextTier: '', toolPolicy: 'safe_readonly', speedPreset: '' };
 
   function normalizeComputeBinding(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -67,7 +68,8 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
     const contextTier = ['default', 'long_context'].includes(tier) ? tier : '';
     const rawPolicy = typeof raw.toolPolicy === 'string' ? raw.toolPolicy.trim().toLowerCase() : '';
     const toolPolicy = rawPolicy === 'full_with_approval' ? 'full_with_approval' : 'safe_readonly';
-    return { hostId, sessionId, model, reasoningEffort, contextTier, toolPolicy };
+    const speedPreset = normalizeSpeedPreset(raw.speedPreset);
+    return { hostId, sessionId, model, reasoningEffort, contextTier, toolPolicy, speedPreset };
   }
 
   const persisted = loadStateFile(stateFile);
@@ -123,6 +125,34 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
 
   function getComputeBinding() {
     return { ...computeBinding, sessionId: activeSessionId || computeBinding.sessionId || '' };
+  }
+
+  function getSpeedPreset() {
+    return computeBinding.speedPreset || '';
+  }
+
+  function setSpeedPreset(rawPreset) {
+    if (typeof rawPreset !== 'string') {
+      return { ok: false, error: `Invalid speedPreset: "${String(rawPreset ?? '')}". Expected one of: fast, balanced, deep, or empty.` };
+    }
+    const norm = rawPreset.trim().toLowerCase();
+    if (!ALLOWED_SPEED_PRESETS.includes(norm)) {
+      return { ok: false, error: `Invalid speedPreset: "${rawPreset}". Expected one of: fast, balanced, deep, or empty.` };
+    }
+    const preset = norm ? SPEED_PRESETS[norm] : null;
+    computeBinding = {
+      ...computeBinding,
+      speedPreset: norm,
+      ...(preset ? { reasoningEffort: preset.reasoningEffort } : {}),
+    };
+    updatedAt = new Date().toISOString();
+    persist();
+    return {
+      ok: true,
+      speedPreset: norm,
+      label: preset ? preset.label : '',
+      computeBinding: getComputeBinding(),
+    };
   }
 
   function bindCompute(raw = {}) {
@@ -293,6 +323,8 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
   return {
     getActiveSession,
     getComputeBinding,
+    getSpeedPreset,
+    setSpeedPreset,
     bindSession,
     bindCompute,
     setAlias,
