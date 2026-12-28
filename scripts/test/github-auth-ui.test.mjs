@@ -2230,6 +2230,14 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
               activeSession: { sessionId: 'old-session', alias: '客厅助手' },
               werewolf: { active: true, round: 3 },
               lanUrl: 'http://192.168.1.50:8765',
+              telemetry: {
+                turns: 4, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, noiseFiltered: 3,
+                lastTurn: {
+                  sttMs: 230, agentTtftMs: 310, agentTotalMs: 760, ttsFirstMs: 210, ttfaMs: 720, totalMs: 1480,
+                  ok: true, model: 'gemini-4-neon', speedPreset: 'fast', executionMode: 'no_tools', reasoningEffort: 'none',
+                  streamed: true, spokenSentences: 2, updatedAt: '2026-12-28T04:59:55.000Z',
+                },
+              },
               diagnostics: {
                 audioFrontend: { highpassHz: 80, denoiseAvailable: true, denoiseBackend: 'gtcrn', vadAvailable: true, vadBackend: 'silero' },
                 asrTelemetry: {
@@ -2269,8 +2277,29 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
                       ttsTotalMs: { count: 4, p50: 760, p90: 980, avg: 810 },
                     },
                   },
+                  byPreset: {
+                    fast: {
+                      preset: 'fast', total: 2, ok: 2, failed: 0,
+                      agentTtftMs: { count: 2, p50: 310, p90: 380, avg: 345 },
+                      ttfaMs: { count: 2, p50: 720, p90: 840, avg: 780 },
+                      totalMs: { count: 2, p50: 1480, p90: 1620, avg: 1550 },
+                    },
+                    balanced: {
+                      preset: 'balanced', total: 1, ok: 1, failed: 0,
+                      agentTtftMs: { count: 1, p50: 420, p90: 420, avg: 420 },
+                      ttfaMs: { count: 1, p50: 890, p90: 890, avg: 890 },
+                      totalMs: { count: 1, p50: 1860, p90: 1860, avg: 1860 },
+                    },
+                    deep: {
+                      preset: 'deep', total: 1, ok: 1, failed: 0,
+                      agentTtftMs: { count: 1, p50: 680, p90: 680, avg: 680 },
+                      ttfaMs: { count: 1, p50: 1280, p90: 1280, avg: 1280 },
+                      totalMs: { count: 1, p50: 2450, p90: 2450, avg: 2450 },
+                    },
+                  },
                   recent: [{
-                    ts: '2026-12-28T04:59:55.000Z', ok: true, asrProvider: 'volcengine', model: 'gemini-4-neon', ttsProvider: 'volcengine',
+                    ts: '2026-12-28T04:59:55.000Z', ok: true, asrProvider: 'volcengine', model: 'gemini-4-neon',
+                    speedPreset: 'fast', executionMode: 'no_tools', reasoningEffort: 'none', ttsProvider: 'volcengine',
                     sttMs: 230, agentTotalMs: 980, ttfaMs: 890, totalMs: 1860,
                   }],
                 },
@@ -2636,14 +2665,20 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await asrPanel.getByText('字准 100%', { exact: true }).count(), 1);
         assert.equal(await asrPanel.locator('audio.dt-audio-preview').count(), 1);
 
-        // Collapsible E2E telemetry dashboard renders P50/P90, ASR, Model & TTS comparisons without overflow
+        // Collapsible E2E telemetry dashboard renders P50/P90, noise filter, byPreset, ASR, Model & TTS comparisons without overflow
         const telPanel = popover.locator('[data-device-telemetry-panel="dell-7400"]');
         await telPanel.waitFor({ state: 'visible' });
         await telPanel.locator('summary').click();
+        await telPanel.getByText('滤噪 3', { exact: true }).waitFor();
         await telPanel.getByText('全链路统计（P50 / P90）', { exact: true }).waitFor();
         await telPanel.getByText('ASR 引擎对比', { exact: true }).waitFor();
+        await telPanel.getByText('预设模式实测对比（快速 / 均衡 / 深入思考）', { exact: true }).waitFor();
+        await telPanel.getByText('预设 · 快速', { exact: true }).waitFor();
+        await telPanel.getByText('预设 · 均衡', { exact: true }).waitFor();
+        await telPanel.getByText('预设 · 深入思考', { exact: true }).waitFor();
         await telPanel.getByText('Agent 模型 & TTS 对比', { exact: true }).waitFor();
         await telPanel.getByText('最近对话轮次', { exact: true }).waitFor();
+        await telPanel.getByText('[快速]', { exact: false }).waitFor();
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `${width}px ASR test & E2E telemetry overflow`);
 
         const cheat = popover.locator('[data-voice-command-cheat-sheet]');

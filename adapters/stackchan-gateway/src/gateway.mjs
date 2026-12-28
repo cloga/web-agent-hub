@@ -88,6 +88,7 @@ export function createStackChanGateway(options = {}) {
     lastTtsAt: null, lastVadReason: '', lastVadRms: null, peakVadRms: null,
     lastVadMethod: '', lastDenoiseMs: null, lastError: '',
     lastAbortReason: '', lastAbortAt: null,
+    lastNoiseDroppedText: '', lastNoiseDroppedAt: null,
     lastSttError: null, lastTtsError: null, lastTurnError: null,
   };
   const snapshotLastDiagnostics = () => ({
@@ -96,7 +97,7 @@ export function createStackChanGateway(options = {}) {
     lastTtsError: lastDiagnostics.lastTtsError ? { ...lastDiagnostics.lastTtsError } : null,
     lastTurnError: lastDiagnostics.lastTurnError ? { ...lastDiagnostics.lastTurnError } : null,
   });
-  const telemetry = { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, lastTurn: null };
+  const telemetry = { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, noiseFiltered: 0, lastTurn: null };
 
   const supportsStackChanFrames = (device) => device?.usesStackChanFrames !== false;
   const stopDeviceVad = (device) => { if (device?.vad) { device.vad.stop(); device.vad = null; } };
