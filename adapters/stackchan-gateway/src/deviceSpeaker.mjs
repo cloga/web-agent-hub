@@ -15,9 +15,28 @@ const THINKING_PULSE_COLORS = Object.freeze([
   Object.freeze({ red: 90, green: 32, blue: 168 }),
 ]);
 
-export function resolveFirmwareEmotion(emotion) {
+export function deviceSupportsEmotion(device, emotion) {
   const clean = String(emotion || '').trim().toLowerCase();
-  if (clean === 'thinking') return 'doubtful';
+  if (!clean || !device?.supportedEmotions) return false;
+  const supported = device.supportedEmotions;
+  if (supported instanceof Set) {
+    if (supported.has(clean)) return true;
+    for (const item of supported) {
+      if (typeof item === 'string' && item.trim().toLowerCase() === clean) return true;
+    }
+    return false;
+  }
+  if (Array.isArray(supported)) {
+    return supported.some((item) => typeof item === 'string' && item.trim().toLowerCase() === clean);
+  }
+  return false;
+}
+
+export function resolveFirmwareEmotion(emotion, device = null) {
+  const clean = String(emotion || '').trim().toLowerCase();
+  if (clean === 'thinking') {
+    return deviceSupportsEmotion(device, 'thinking') ? 'thinking' : 'doubtful';
+  }
   return clean || 'neutral';
 }
 
@@ -57,7 +76,7 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
     }
     stopPulse(device);
     if (state === 'thinking') {
-      if (emitEmotion) device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion('thinking')));
+      if (emitEmotion) device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion('thinking', device)));
       let step = 0;
       sendMcpToolCall(device, 'self.robot.set_led_color', THINKING_PULSE_COLORS[0]);
       if (device.mcpSupported) {
@@ -74,7 +93,7 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
       return true;
     }
     const spec = LED_STATES[state] || LED_STATES.idle;
-    if (emitEmotion && spec.emotion) device.conn.sendJson(buildEmotionMessage(spec.emotion));
+    if (emitEmotion && spec.emotion) device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(spec.emotion, device)));
     sendMcpToolCall(device, 'self.robot.set_led_color', { red: spec.red, green: spec.green, blue: spec.blue });
     if (!skipGaze && device.mcpSupported) gazeCtrl?.applyStatePosture?.(device, state);
     return true;
@@ -271,7 +290,7 @@ export async function speakToDevice(
 
   const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
   hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false, skipGaze: panApplied });
-  device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(spokenEmotion)));
+  device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(spokenEmotion, device)));
   device.conn.sendJson(buildTtsState('start'));
   const startDelayPromise = waitSubtitleDelay(ttsStartSubtitleDelayMs, signal);
 
@@ -438,7 +457,7 @@ export async function speakToDevice(
           device.conn.sendJson(buildTtsState('stop'));
           const nextState = postState || (device.listening ? 'listening' : 'idle');
           if (hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, nextState);
-          else device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(nextState === 'listening' ? 'curious' : (nextState === 'thinking' ? 'thinking' : 'neutral'))));
+          else device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(nextState === 'listening' ? 'curious' : (nextState === 'thinking' ? 'thinking' : 'neutral'), device)));
         }
       } else {
         clearSubtitleTimers();

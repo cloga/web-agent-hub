@@ -1,0 +1,462 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  NATIVE_EMOTIONS_MARKER,
+  patchEmotionsDisplayHeader,
+  patchEmotionsDisplaySource,
+  patchEmotionsMcpServerSource,
+  patchNativeEmotionFiles,
+} from '../scripts/patch-firmware-emotions.mjs';
+import {
+  WEREWOLF_HUD_MARKER,
+  patchWerewolfHudFiles,
+} from '../scripts/patch-firmware-werewolf-hud.mjs';
+
+const UPSTREAM_HEADER = `#pragma once
+#include <display/lvgl_display/lvgl_display.h>
+#include <esp_lcd_panel_io.h>
+#include <esp_lcd_panel_ops.h>
+#include <esp_timer.h>
+#include <memory>
+
+class StackChanAvatarDisplay : public LvglDisplay {
+private:
+    esp_lcd_panel_io_handle_t panel_io_ = nullptr;
+    esp_lcd_panel_handle_t panel_       = nullptr;
+    int speaking_modifier_id_           = -1;
+    int idle_motion_modifier_id_        = -1;
+    int idle_expression_modifier_id_    = -1;
+    int blink_modifier_id_              = -1;
+    bool is_sleeping_                   = false;
+    uint8_t idle_motion_level_          = 2;
+
+    lv_obj_t* preview_image_                         = nullptr;
+    esp_timer_handle_t preview_timer_                = nullptr;
+    std::unique_ptr<LvglImage> preview_image_cached_ = nullptr;
+
+    void CreateIdleMotionModifier();
+
+public:
+    virtual ~StackChanAvatarDisplay();
+    virtual void SetEmotion(const char* emotion) override;
+    virtual void SetChatMessage(const char* role, const char* content) override;
+    virtual void ClearChatMessages() override;
+    virtual void SetupUI() override;
+    virtual void SetTheme(Theme* theme) override;
+    virtual void SetStatus(const char* status) override;
+    lv_disp_t* GetLvglDisplay();
+};
+`;
+
+const UPSTREAM_DISPLAY_CC = `#include "stackchan_display.h"
+#include <stackchan/stackchan.h>
+#include <assets/lang_config.h>
+#include <hal/hal.h>
+
+using namespace stackchan;
+using namespace stackchan::avatar;
+
+#define TAG "StackChanAvatarDisplay"
+
+StackChanAvatarDisplay::~StackChanAvatarDisplay()
+{
+    if (preview_image_ != nullptr) {
+        lv_obj_del(preview_image_);
+    }
+
+    auto& stackchan = GetStackChan();
+    if (stackchan.hasAvatar()) {
+        stackchan.resetAvatar();
+    }
+}
+
+void StackChanAvatarDisplay::SetupUI()
+{
+    DisplayLockGuard lock(this);
+    preview_image_ = lv_image_create(lv_screen_active());
+    lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
+}
+
+void StackChanAvatarDisplay::SetEmotion(const char* emotion)
+{
+    auto& stackchan = GetStackChan();
+
+    if (!stackchan.hasAvatar() || !emotion) {
+        return;
+    }
+
+    DisplayLockGuard lock(this);
+
+    auto& avatar = stackchan.avatar();
+
+    // Map emotion string to stackchan::Emotion
+    if (strcmp(emotion, "neutral") == 0) {
+        avatar.setEmotion(Emotion::Neutral);
+    } else if (strcmp(emotion, "happy") == 0) {
+        avatar.setEmotion(Emotion::Happy);
+    } else if (strcmp(emotion, "laughing") == 0) {
+        avatar.setEmotion(Emotion::Happy);
+    } else if (strcmp(emotion, "angry") == 0) {
+        avatar.setEmotion(Emotion::Angry);
+    } else if (strcmp(emotion, "sad") == 0) {
+        avatar.setEmotion(Emotion::Sad);
+    } else if (strcmp(emotion, "crying") == 0) {
+        avatar.setEmotion(Emotion::Sad);
+    } else if (strcmp(emotion, "sleepy") == 0) {
+        avatar.setEmotion(Emotion::Sleepy);
+        avatar.setSpeech("Zzz…");
+        is_sleeping_ = true;
+    } else if (strcmp(emotion, "doubtful") == 0) {
+        avatar.setEmotion(Emotion::Doubt);
+    } else {
+        ESP_LOGW(TAG, "Unknown emotion: %s, using NEUTRAL", emotion);
+        avatar.setEmotion(Emotion::Neutral);
+    }
+
+    // Resync blink modifier base eye weights
+    auto blink_modifier = static_cast<BlinkModifier*>(stackchan.getModifier(blink_modifier_id_));
+    if (blink_modifier) {
+        blink_modifier->resyncEyeWeights();
+    }
+}
+
+void StackChanAvatarDisplay::SetChatMessage(const char* role, const char* content)
+{
+    auto& stackchan = GetStackChan();
+    if (!stackchan.hasAvatar()) {
+        return;
+    }
+
+    DisplayLockGuard lock(this);
+
+    if (strcmp(role, "system") == 0) {
+        stackchan.avatar().setSpeech(content);
+    } else if (strcmp(role, "assistant") == 0) {
+        stackchan.avatar().setSpeech(content);
+    }
+}
+
+void StackChanAvatarDisplay::ClearChatMessages()
+{
+    auto& stackchan = GetStackChan();
+    if (!stackchan.hasAvatar()) {
+        return;
+    }
+
+    DisplayLockGuard lock(this);
+
+    stackchan.avatar().clearSpeech();
+
+    ESP_LOGI(TAG, "Chat messages cleared");
+}
+
+void StackChanAvatarDisplay::SetTheme(Theme* theme)
+{
+    DisplayLockGuard lock(this);
+    auto lvgl_theme = static_cast<LvglTheme*>(theme);
+    auto text_font  = lvgl_theme->text_font()->font();
+    stackchan.avatar().setSpeechTextFont((void*)text_font);
+}
+
+void StackChanAvatarDisplay::SetStatus(const char* status)
+{
+    auto& stackchan = GetStackChan();
+    if (!stackchan.hasAvatar()) {
+        return;
+    }
+
+    auto& avatar = stackchan.avatar();
+    DisplayLockGuard lock(this);
+
+    if (strcmp(status, Lang::Strings::LISTENING) == 0) {
+        if (speaking_modifier_id_ >= 0) {
+            stackchan.removeModifier(speaking_modifier_id_);
+            avatar.mouth().setWeight(0);
+            speaking_modifier_id_ = -1;
+        }
+
+        GetHAL().setRgbColor(0, 0, 50, 0);
+        GetHAL().refreshRgb();
+
+    } else if (strcmp(status, Lang::Strings::STANDBY) == 0) {
+        if (speaking_modifier_id_ >= 0) {
+            stackchan.removeModifier(speaking_modifier_id_);
+            avatar.mouth().setWeight(0);
+            speaking_modifier_id_ = -1;
+        }
+
+        GetHAL().setRgbColor(0, 0, 0, 0);
+        GetHAL().refreshRgb();
+
+    } else if (strcmp(status, Lang::Strings::SPEAKING) == 0) {
+        if (speaking_modifier_id_ < 0) {
+            speaking_modifier_id_ = stackchan.addModifier(std::make_unique<SpeakingModifier>(0, 180, false));
+        }
+
+        GetHAL().setRgbColor(0, 0, 0, 50);
+        GetHAL().refreshRgb();
+    } else {
+        avatar.setSpeech(status);
+    }
+
+    // Clear sleep state
+    if (is_sleeping_) {
+        avatar.setSpeech("");
+    }
+}
+`;
+
+const UPSTREAM_HAL_MCP = `#include "hal.h"
+#include <mcp_server.h>
+
+static const std::string_view _tag = "HAL-MCP";
+
+void Hal::xiaozhi_mcp_init()
+{
+    auto& mcp_server = McpServer::GetInstance();
+    mcp_server.AddTool("self.robot.stop_reminder", "Stop a reminder by ID.",
+                       PropertyList({Property("id", kPropertyTypeInteger, -1)}),
+                       [this](const PropertyList& properties) -> ReturnValue {
+                           return true;
+                       });
+}
+`;
+
+const UPSTREAM_MCP_SERVER_CC = `#include "mcp_server.h"
+#include <esp_app_desc.h>
+
+void McpServer::ParseMessage(const cJSON* json, ResponseSender response_sender) {
+    if (method_str == "initialize") {
+        auto app_desc = esp_app_get_description();
+        std::string message =
+            "{\\"protocolVersion\\":\\"2024-11-05\\",\\"capabilities\\":{\\"tools\\":{}},\\"serverInfo\\":{"
+            "\\"name\\":\\"" BOARD_NAME "\\",\\"version\\":\\"";
+        message += app_desc->version;
+        message += "\\"}}";
+        ReplyResult(id_int, message, response_sender);
+    }
+}
+`;
+
+function writeFirmwareFixture(root) {
+  const boardDir = path.join(root, 'main', 'hal', 'board');
+  const xiaozhiMainDir = path.join(root, 'xiaozhi-esp32', 'main');
+  fs.mkdirSync(boardDir, { recursive: true });
+  fs.mkdirSync(xiaozhiMainDir, { recursive: true });
+  fs.writeFileSync(path.join(boardDir, 'stackchan_display.h'), UPSTREAM_HEADER, 'utf8');
+  fs.writeFileSync(path.join(boardDir, 'stackchan_display.cc'), UPSTREAM_DISPLAY_CC, 'utf8');
+  fs.writeFileSync(path.join(root, 'main', 'hal', 'hal_mcp.cpp'), UPSTREAM_HAL_MCP, 'utf8');
+  fs.writeFileSync(path.join(xiaozhiMainDir, 'mcp_server.cc'), UPSTREAM_MCP_SERVER_CC, 'utf8');
+}
+
+function countBraces(code) {
+  let depth = 0;
+  for (const ch of code) {
+    if (ch === '{') depth += 1;
+    else if (ch === '}') depth -= 1;
+  }
+  return depth;
+}
+
+test('patchEmotionsDisplayHeader adds thinking members and StopThinkingVisuals idempotently', () => {
+  const first = patchEmotionsDisplayHeader(UPSTREAM_HEADER);
+  assert.equal(first.changed, true);
+  assert.ok(first.source.includes(NATIVE_EMOTIONS_MARKER));
+  assert.match(first.source, /int blink_modifier_id_\s*=\s*-1;\s*\/\* STACKCHAN_NATIVE_EMOTIONS_PATCHED \*\//);
+  assert.match(first.source, /int thinking_modifier_id_\s*=\s*-1;/);
+  assert.match(first.source, /bool thinking_bubble_active_\s*=\s*false;/);
+  assert.match(first.source, /void StopThinkingVisuals\(\);/);
+
+  const second = patchEmotionsDisplayHeader(first.source);
+  assert.equal(second.changed, false);
+  assert.equal(second.source, first.source);
+
+  assert.throws(() => patchEmotionsDisplayHeader('struct Other {};'), /missing class StackChanAvatarDisplay/);
+  assert.throws(
+    () => patchEmotionsDisplayHeader('class StackChanAvatarDisplay { private: bool is_sleeping_ = false; };'),
+    /Could not locate blink_modifier_id_/,
+  );
+});
+
+test('patchEmotionsDisplaySource adds ThinkingExpressionModifier, native thinking/curious, and full lifecycle cleanup idempotently', () => {
+  const first = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC);
+  assert.equal(first.changed, true);
+  assert.ok(first.source.includes(NATIVE_EMOTIONS_MARKER));
+  assert.equal(countBraces(first.source), 0, 'patched C++ must keep balanced braces');
+
+  // ThinkingExpressionModifier
+  assert.match(first.source, /class ThinkingExpressionModifier : public Modifier/);
+  assert.match(first.source, /ThinkingExpressionModifier\(uint32_t step_interval_ms = 550\)/);
+  assert.match(first.source, /kEyeX\[4\]\s*=\s*\{-55, 0, 55, 0\};/);
+  assert.match(first.source, /kEyeY\[4\]\s*=\s*\{-68, -80, -68, -75\};/);
+  assert.match(first.source, /kMouthR\[4\]\s*=\s*\{3570, 0, 30, 0\};/);
+
+  // StopThinkingVisuals helper
+  assert.match(first.source, /void StackChanAvatarDisplay::StopThinkingVisuals\(\)/);
+  assert.match(first.source, /stackchan\.removeModifier\(thinking_modifier_id_\);\s*thinking_modifier_id_ = -1;/);
+  assert.match(first.source, /avatar\.leftEye\(\)\.setPosition\(\{0, 0\}\);/);
+  assert.match(first.source, /avatar\.rightEye\(\)\.setPosition\(\{0, 0\}\);/);
+  assert.match(first.source, /avatar\.leftEye\(\)\.setSize\(0\);/);
+  assert.match(first.source, /avatar\.rightEye\(\)\.setSize\(0\);/);
+  assert.match(first.source, /avatar\.mouth\(\)\.setRotation\(0\);/);
+  assert.match(first.source, /if \(thinking_bubble_active_\)\s*\{\s*thinking_bubble_active_ = false;\s*avatar\.clearSpeech\(\);\s*\}/);
+
+  // Native "thinking" (idempotent guard + "思考中…")
+  assert.match(first.source, /if \(strcmp\(emotion, "thinking"\) == 0\)/);
+  assert.match(first.source, /if \(thinking_modifier_id_ < 0\)/);
+  assert.match(first.source, /avatar\.setEmotion\(Emotion::Doubt\);/);
+  assert.match(first.source, /avatar\.leftEye\(\)\.setPosition\(\{-55, -68\}\);/);
+  assert.match(first.source, /avatar\.rightEye\(\)\.setPosition\(\{-55, -68\}\);/);
+  assert.match(first.source, /avatar\.mouth\(\)\.setRotation\(3570\);/);
+  assert.match(first.source, /thinking_modifier_id_ = stackchan\.addModifier\(std::make_unique<ThinkingExpressionModifier>\(\)\);/);
+  assert.match(first.source, /if \(!thinking_bubble_active_\)\s*\{\s*avatar\.setSpeech\("思考中…"\);\s*thinking_bubble_active_ = true;\s*\}/);
+
+  // Native "curious" (wide eyes)
+  assert.match(first.source, /else if \(strcmp\(emotion, "curious"\) == 0\)/);
+  assert.match(first.source, /avatar\.leftEye\(\)\.setSize\(45\);/);
+  assert.match(first.source, /avatar\.rightEye\(\)\.setSize\(45\);/);
+  assert.match(first.source, /avatar\.leftEye\(\)\.setWeight\(100\);/);
+  assert.match(first.source, /avatar\.rightEye\(\)\.setWeight\(100\);/);
+  assert.match(first.source, /avatar\.leftEye\(\)\.setPosition\(\{0, -18\}\);/);
+  assert.match(first.source, /avatar\.rightEye\(\)\.setPosition\(\{0, -18\}\);/);
+
+  // Other emotions call StopThinkingVisuals() before dispatch and preserve BlinkModifier::resyncEyeWeights()
+  assert.match(first.source, /\} else \{\s*StopThinkingVisuals\(\);\s*if \(strcmp\(emotion, "neutral"\) == 0\)/);
+  assert.match(first.source, /blink_modifier->resyncEyeWeights\(\);/);
+
+  // Destructor cleanup before resetAvatar()
+  assert.match(
+    first.source,
+    /if \(thinking_modifier_id_ >= 0\) \{\s*stackchan\.removeModifier\(thinking_modifier_id_\);\s*thinking_modifier_id_ = -1;\s*\}\s*thinking_bubble_active_ = false;\s*if \(stackchan\.hasAvatar\(\)\) \{\s*stackchan\.resetAvatar\(\);\s*\}/,
+  );
+
+  // SetChatMessage clears thinking_bubble_active_ for non-empty system/assistant text
+  assert.match(
+    first.source,
+    /if \(role != nullptr && content != nullptr && content\[0\] != '\\0' &&\s*\(strcmp\(role, "system"\) == 0 \|\| strcmp\(role, "assistant"\) == 0\)\) \{\s*thinking_bubble_active_ = false;\s*\}/,
+  );
+
+  // ClearChatMessages clears thinking_bubble_active_
+  assert.match(
+    first.source,
+    /ClearChatMessages\(\)[\s\S]*?stackchan\.avatar\(\)\.clearSpeech\(\);\s*thinking_bubble_active_ = false;/,
+  );
+
+  // SetStatus guards LISTENING/SPEAKING StopThinkingVisuals() so curious wide eyes are not wiped, while STANDBY resets unconditionally
+  assert.match(first.source, /if \(thinking_modifier_id_ >= 0 \|\| thinking_bubble_active_\) \{\s*StopThinkingVisuals\(\);\s*\}\s*GetHAL\(\)\.setRgbColor\(0, 0, 50, 0\);/);
+  assert.match(first.source, /StopThinkingVisuals\(\);\s*GetHAL\(\)\.setRgbColor\(0, 0, 0, 0\);/);
+  assert.match(first.source, /if \(thinking_modifier_id_ >= 0 \|\| thinking_bubble_active_\) \{\s*StopThinkingVisuals\(\);\s*\}\s*GetHAL\(\)\.setRgbColor\(0, 0, 0, 50\);/);
+
+  const second = patchEmotionsDisplaySource(first.source);
+  assert.equal(second.changed, false);
+  assert.equal(second.source, first.source);
+
+  assert.throws(() => patchEmotionsDisplaySource('void Other() {}'), /missing StackChanAvatarDisplay::SetEmotion/);
+  assert.throws(
+    () => patchEmotionsDisplaySource('void StackChanAvatarDisplay::SetEmotion(const char* emotion) {}'),
+    /Could not locate ~StackChanAvatarDisplay\(\) resetAvatar\(\)/,
+  );
+});
+
+test('patchEmotionsMcpServerSource advertises native emotions capability as valid JSON idempotently', () => {
+  const first = patchEmotionsMcpServerSource(UPSTREAM_MCP_SERVER_CC);
+  assert.equal(first.changed, true);
+  assert.ok(first.source.includes(`/* ${NATIVE_EMOTIONS_MARKER} */`));
+  assert.ok(
+    first.source.includes(
+      '"{\\"protocolVersion\\":\\"2024-11-05\\",\\"capabilities\\":{\\"tools\\":{},\\"emotions\\":[\\"thinking\\",\\"curious\\"]},\\"serverInfo\\":{"',
+    ),
+  );
+
+  // Verify the resulting C++ literal concatenates to valid JSON with capabilities.emotions
+  const literalMatch = first.source.match(
+    /"(\{\\"protocolVersion\\"(?:\\.|[^"\\])+)"\s*\n\s*"(\\"name\\"(?:\\.|[^"\\])+)" BOARD_NAME "((?:\\.|[^"\\])+)"/,
+  );
+  assert.ok(literalMatch, 'expected intact C++ string literal concatenation');
+  const unescapeCpp = (raw) => raw.replace(/\\"/g, '"');
+  const jsonText =
+    `${unescapeCpp(literalMatch[1])}${unescapeCpp(literalMatch[2])}StackChan${unescapeCpp(literalMatch[3])}1.0.0"}}`;
+  const parsed = JSON.parse(jsonText);
+  assert.equal(parsed.protocolVersion, '2024-11-05');
+  assert.deepEqual(parsed.capabilities, { tools: {}, emotions: ['thinking', 'curious'] });
+  assert.deepEqual(parsed.serverInfo, { name: 'StackChan', version: '1.0.0' });
+
+  const second = patchEmotionsMcpServerSource(first.source);
+  assert.equal(second.changed, false);
+  assert.equal(second.source, first.source);
+
+  assert.throws(() => patchEmotionsMcpServerSource('void Other() {}'), /missing McpServer::ParseMessage/);
+  assert.throws(
+    () => patchEmotionsMcpServerSource('void McpServer::ParseMessage() { return; }'),
+    /Could not locate MCP initialize capabilities string/,
+  );
+});
+
+test('patchNativeEmotionFiles and patchWerewolfHudFiles compose cleanly in BOTH orders on disk', () => {
+  const runOrder = (order) => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), `stackchan-emotions-${order}-`));
+    try {
+      writeFirmwareFixture(tmpRoot);
+
+      if (order === 'hud-then-emotions') {
+        const hudRun = patchWerewolfHudFiles(tmpRoot);
+        assert.equal(hudRun.length, 3);
+        assert.ok(hudRun.every((r) => r.changed));
+
+        const emoRun = patchNativeEmotionFiles(tmpRoot);
+        assert.equal(emoRun.length, 3);
+        assert.ok(emoRun.every((r) => r.changed));
+      } else {
+        const emoRun = patchNativeEmotionFiles(tmpRoot);
+        assert.equal(emoRun.length, 3);
+        assert.ok(emoRun.every((r) => r.changed));
+
+        const hudRun = patchWerewolfHudFiles(tmpRoot);
+        assert.equal(hudRun.length, 3);
+        assert.ok(hudRun.every((r) => r.changed));
+      }
+
+      // Second pass of both patchers is strictly idempotent
+      assert.ok(patchWerewolfHudFiles(tmpRoot).every((r) => !r.changed));
+      assert.ok(patchNativeEmotionFiles(tmpRoot).every((r) => !r.changed));
+
+      const header = fs.readFileSync(path.join(tmpRoot, 'main', 'hal', 'board', 'stackchan_display.h'), 'utf8');
+      const displayCc = fs.readFileSync(path.join(tmpRoot, 'main', 'hal', 'board', 'stackchan_display.cc'), 'utf8');
+      const halMcp = fs.readFileSync(path.join(tmpRoot, 'main', 'hal', 'hal_mcp.cpp'), 'utf8');
+      const mcpServer = fs.readFileSync(path.join(tmpRoot, 'xiaozhi-esp32', 'main', 'mcp_server.cc'), 'utf8');
+
+      // Both markers present in shared files
+      assert.ok(header.includes(WEREWOLF_HUD_MARKER));
+      assert.ok(header.includes(NATIVE_EMOTIONS_MARKER));
+      assert.ok(displayCc.includes(WEREWOLF_HUD_MARKER));
+      assert.ok(displayCc.includes(NATIVE_EMOTIONS_MARKER));
+      assert.ok(halMcp.includes(WEREWOLF_HUD_MARKER));
+      assert.ok(mcpServer.includes(NATIVE_EMOTIONS_MARKER));
+
+      // Balanced braces and both feature sets intact in stackchan_display.cc
+      assert.equal(countBraces(header), 0);
+      assert.equal(countBraces(displayCc), 0);
+      assert.match(displayCc, /werewolf_hud_active_ && hud_subtitle_label_ != nullptr/);
+      assert.match(displayCc, /thinking_bubble_active_ = false;/);
+      assert.match(displayCc, /is_sleeping_ = false;\s*avatar\.setSpeech\(""\);/);
+      assert.match(displayCc, /ThinkingExpressionModifier/);
+      assert.match(displayCc, /void stackchan_set_werewolf_hud\(/);
+
+      return { header, displayCc, halMcp, mcpServer };
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  };
+
+  const hudFirst = runOrder('hud-then-emotions');
+  const emotionsFirst = runOrder('emotions-then-hud');
+
+  // Verify order independence produces identical patched sources
+  assert.equal(hudFirst.header, emotionsFirst.header);
+  assert.equal(hudFirst.displayCc, emotionsFirst.displayCc);
+  assert.equal(hudFirst.halMcp, emotionsFirst.halMcp);
+  assert.equal(hudFirst.mcpServer, emotionsFirst.mcpServer);
+});

@@ -1,5 +1,6 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage } from './protocol.mjs';
 import { prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
+import { resolveFirmwareEmotion } from './deviceSpeaker.mjs';
 
 export const DEFAULT_THINKING_CUE_DELAY_MS = 750;
 export const DEFAULT_AUTO_LISTEN_SUPPRESS_MS = 2000;
@@ -241,7 +242,7 @@ export function createThinkingCueController({
           if (cancelled || cueAbort.signal.aborted || signal?.aborted || device?.conn?.readyState !== 'open') {
             return;
           }
-          device.conn.sendJson(buildEmotionMessage('doubtful'));
+          device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion('thinking', device)));
           if (Array.isArray(packets) && packets.length > 0) {
             try {
               if (cancelled || cueAbort.signal.aborted || signal?.aborted || device?.conn?.readyState !== 'open') {
