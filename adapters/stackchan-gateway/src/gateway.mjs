@@ -329,7 +329,7 @@ export function createStackChanGateway(options = {}) {
     if (!res.alreadyBound || !werewolfFocusHandle) {
       werewolfFocusHandle = audioFocus.acquire(AUDIO_CHANNELS.CONTENT, {
         owner: 'werewolf',
-        onFocusChange: (focus) => werewolf.setFocusPaused(focus !== 'foreground'),
+        onFocusChange: (focus, meta) => werewolf.setFocusPaused(focus !== 'foreground', { userPaused: Boolean(meta?.userPaused) }),
         onSkip: () => werewolf.skipCurrent(),
       });
       werewolf.setFocusPaused(werewolfFocusHandle.getFocus() !== 'foreground');
@@ -664,7 +664,7 @@ export function createStackChanGateway(options = {}) {
       void handleListenStop(device, msg);
     } else if (msg.type === 'abort') {
       releaseDialogFocus(device, 'abort');
-      if (audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT) audioFocus.pauseContent();
+      if (audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT) werewolf.interruptNarration();
       void abortDeviceTurn(device);
     }
   }

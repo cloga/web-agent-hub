@@ -1012,4 +1012,107 @@ describe('createWerewolfController', () => {
     assert.equal(exitController.isActive(), false);
     controller.unbindGame();
   });
+
+  it('keeps AI stepGame() progressing during dialog focusPaused preemption, pauses only narration, and respects explicit userPaused', async () => {
+    let revision = 1;
+    let stepCalls = 0;
+    let stepAborted = false;
+    const stepStarted = Promise.withResolvers();
+    const releaseStep = Promise.withResolvers();
+
+    const makeGame = (rev, extraPublic = []) => makeSampleGame({
+      gameId: 'ww_bg_step',
+      phase: rev >= 2 ? 'day_discuss' : 'night_wolves',
+      round: 1,
+      revision: rev,
+      isHumanTurn: rev >= 3,
+      speeches: [
+        { id: 'sp_2', seatId: 'seat_2', seatNumber: 2, voice: 'zh-CN-YunxiNeural' },
+      ],
+      channels: { public: extraPublic },
+    });
+
+    let currentGame = makeGame(1, []);
+    const spoken = [];
+    const states = [];
+    let focusAbortCtrl = new AbortController();
+
+    const controller = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return currentGame; },
+        async stepGame(_id, { signal } = {}) {
+          stepCalls += 1;
+          if (stepCalls === 1) {
+            stepStarted.resolve();
+            signal?.addEventListener('abort', () => { stepAborted = true; });
+            await releaseStep.promise;
+            revision = 2;
+            currentGame = makeGame(2, [{ id: 'mod_dawn', kind: 'moderator', text: '天亮了，昨晚是平安夜。' }]);
+            return { game: currentGame, stepped: true, waitingForHuman: false };
+          }
+          revision = 3;
+          currentGame = makeGame(3, [
+            { id: 'mod_dawn', kind: 'moderator', text: '天亮了，昨晚是平安夜。' },
+            { id: 'sp_2', kind: 'speech', seatId: 'seat_2', text: '二号玩家发言。' },
+          ]);
+          return { game: currentGame, stepped: true, waitingForHuman: true };
+        },
+        async submitHumanAction() { return { game: currentGame }; },
+      },
+      speakItem: async (entry) => { spoken.push(entry.text); },
+      onStateChange: (s) => states.push(s),
+      getFocusSignal: () => focusAbortCtrl.signal,
+      pollIntervalMs: 60_000,
+      interItemGapMs: 0,
+    });
+
+    await controller.bindGame('ww_bg_step', { seedExisting: true, autoStep: true, preferHubTts: false });
+
+    // 1. Start tick #1 -> enters in-flight stepGame #1 (night_wolves)
+    const tick1Promise = controller.tick();
+    await stepStarted.promise;
+
+    // 2. Dialog preempts audio focus while stepGame #1 is in flight (aborting focusSignal & setting focusPaused=true)
+    focusAbortCtrl.abort(new Error('Preempted by dialog'));
+    focusAbortCtrl = new AbortController();
+    controller.setFocusPaused(true);
+    assert.equal(controller.getState().focusPaused, true);
+    assert.equal(controller.getState().userPaused, false);
+
+    // stepGame #1 MUST NOT be aborted by dialog audio focus preemption
+    releaseStep.resolve();
+    await tick1Promise;
+    assert.equal(stepAborted, false, 'in-flight stepGame must not be aborted by dialog focus preemption');
+    assert.equal(stepCalls, 1);
+    assert.equal(controller.getState().revision, 2, 'game state must advance even while dialog owns audio focus');
+    assert.deepEqual(spoken, [], 'narration must stay muted while dialog owns audio focus');
+
+    // 3. Subsequent tick while focusPaused=true (userPaused=false) STILL advances AI stepGame #2 without speaking or touching LEDs
+    const statesBeforeBgTick = states.length;
+    await controller.tick();
+    assert.equal(stepCalls, 2, 'subsequent AI stepGame must keep advancing while focusPaused=true and userPaused=false');
+    assert.equal(controller.getState().revision, 3);
+    assert.deepEqual(spoken, [], 'must not speak while focusPaused=true');
+    assert.equal(states.length, statesBeforeBgTick, 'background tick during dialog must not clobber dialog LED state');
+
+    // 4. Explicit user pause ({ userPaused: true }) MUST stop new stepGame() calls
+    controller.setFocusPaused(true, { userPaused: true });
+    assert.equal(controller.getState().userPaused, true);
+    currentGame = makeGame(2, currentGame.channels.public); // non-human turn to verify stepGame would run if not userPaused
+    await controller.tick();
+    assert.equal(stepCalls, 2, 'explicit userPaused must pause new stepGame() calls');
+
+    // 5. Resuming focus (setFocusPaused(false)) clears userPaused and narrates all queued unspoken items cleanly
+    currentGame = makeGame(3, [
+      { id: 'mod_dawn', kind: 'moderator', text: '天亮了，昨晚是平安夜。' },
+      { id: 'sp_2', kind: 'speech', seatId: 'seat_2', text: '二号玩家发言。' },
+    ]);
+    controller.setFocusPaused(false);
+    assert.equal(controller.getState().focusPaused, false);
+    assert.equal(controller.getState().userPaused, false);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(spoken, ['天亮了，昨晚是平安夜。', '二号玩家发言。']);
+
+    controller.unbindGame();
+  });
 });
