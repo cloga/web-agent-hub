@@ -199,7 +199,9 @@ export function createStackChanGateway(options = {}) {
       computeBinding: typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null,
       speedPreset: getSpeedPreset(),
       visionStats: visionBuffer.stats(),
-      speechConfigured: Boolean(speechProvider?.configured), speechProvider: getSpeechProvider(), asrProvider: getAsrProvider(), ttsProvider: getTtsProvider(), speechVoice: getSpeechVoice(), volume: getVolume(),
+      speechConfigured: Boolean(speechProvider?.configured), speechProvider: getSpeechProvider(), asrProvider: getAsrProvider(), ttsProvider: getTtsProvider(), speechVoice: getSpeechVoice(),
+      asrCircuit: typeof speechProvider?.getAsrCircuitState === 'function' ? speechProvider.getAsrCircuitState() : null,
+      volume: getVolume(),
       audioFrontend: audioFrontend.getStatus(),
       voiceCommands: getVoiceCommandCatalog(),
       lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: asrTelemetry.getSummary(), e2eTelemetry: e2eTelemetry.getSummary(),
@@ -651,15 +653,33 @@ export function createStackChanGateway(options = {}) {
   });
 
   const stop = () => new Promise((resolve) => {
-    relayHandoff.stop(); lanPresence.stop(); cameraStream.close();
-    for (const dev of devices.values()) { stopDeviceVad(dev); abortDeviceAsr(dev); }
-    hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close(); wss.close();
+    relayHandoff.stop();
+    lanPresence.stop();
+    cameraStream.close();
+    for (const dev of Array.from(devices.values())) {
+      stopDeviceVad(dev);
+      abortDeviceAsr(dev);
+      dev.listening = false;
+      if (dev.activeTurnAbort) {
+        dev.activeTurnAbort.abort(new Error('Gateway shutting down'));
+        dev.activeTurnAbort = null;
+      }
+      releaseDialogFocus(dev, 'shutdown');
+      try { dev.conn?.close?.(1001, 'Gateway shutting down'); } catch { /* ignore */ }
+    }
+    devices.clear();
+    hardwareCtrl.stopAllPulses();
+    unbindWerewolf();
+    stage.close?.();
+    wss.close();
     if (!httpServer.listening) return resolve();
     httpServer.close(() => resolve());
+    httpServer.closeIdleConnections?.();
+    httpServer.closeAllConnections?.();
   });
 
   return {
-    start, stop, getStatus, getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({ ok: true, audioFrontend: audioFrontend.getStatus(), lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(asrLimit) }, e2eTelemetry: { summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(asrLimit) }, recentLogs: logRing.getRecent(logLimit) }), getSpeechProvider, setSpeechProvider, getSpeedPreset, setSpeedPreset, warmThinkingCues, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
+    start, stop, getStatus, getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({ ok: true, audioFrontend: audioFrontend.getStatus(), asrCircuit: typeof speechProvider?.getAsrCircuitState === 'function' ? speechProvider.getAsrCircuitState() : null, lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(asrLimit) }, e2eTelemetry: { summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(asrLimit) }, recentLogs: logRing.getRecent(logLimit) }), getSpeechProvider, setSpeechProvider, getSpeedPreset, setSpeedPreset, warmThinkingCues, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
     speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf, stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
     stageShow, stageControl, getStageState: stage.getState, address: () => httpServer.address(), handleHttpRequest, httpServer,
   };

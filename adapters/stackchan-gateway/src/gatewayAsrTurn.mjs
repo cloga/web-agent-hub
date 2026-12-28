@@ -95,6 +95,13 @@ export function createGatewayAsrTurnHandler({
     let lastAttemptedAsr = String(asrSession?.backend || getAsrProvider() || '').trim().toLowerCase().replace(/-ws$/, '');
     let lastStreamRes = null;
     let wavLen = 0;
+    const recordedFailureProviders = new Set();
+    const recordAsrFailureOnce = (provider, err) => {
+      const p = String(provider || '').trim().toLowerCase().replace(/-ws$/, '');
+      if (!p || recordedFailureProviders.has(p)) return;
+      recordedFailureProviders.add(p);
+      speechProvider?.recordAsrFailure?.(p, err);
+    };
     try {
       const preprocessPcm16 = (pcm, opts) => {
         const res = audioFrontend.processUtterancePcm16(pcm, opts);
@@ -125,6 +132,15 @@ export function createGatewayAsrTurnHandler({
       let usedFallback = false;
       let sttResult = null;
 
+      const resolveAutoRestFallbackProvider = () => {
+        if (configuredAsr !== 'auto' || !speechProvider?.configured) return '';
+        if (typeof speechProvider.resolveAsrProvider === 'function') {
+          const candidate = speechProvider.resolveAsrProvider({ restOnly: true });
+          if (candidate === 'azure') return 'azure';
+        }
+        return '';
+      };
+
       if (activeAsr === 'volcengine') {
         if (streamOk) {
           sttResult = streamRes;
@@ -132,9 +148,29 @@ export function createGatewayAsrTurnHandler({
           sttResult = { text: '', provider: 'volcengine-ws' };
         } else if (streamErr || streamRes?.error || (streamRes && !streamRes.ok && streamRes.reason !== 'empty' && streamRes.reason !== 'empty_transcript')) {
           if (streamRes?.reason === 'aborted' && abortController.signal.aborted) return { aborted: true };
-          throw toStreamError(streamErr, streamRes, 'volcengine');
-        } else if (speechProvider?.configured) {
-          sttResult = await speechProvider.transcribe(wav, { contentType });
+          const volcErr = toStreamError(streamErr, streamRes, 'volcengine');
+          const restFallback = resolveAutoRestFallbackProvider();
+          if (restFallback) {
+            recordAsrFailureOnce('volcengine', volcErr);
+            lastAttemptedAsr = restFallback;
+            usedFallback = true;
+            sttResult = await speechProvider.transcribe(wav, { contentType, provider: restFallback });
+          } else {
+            throw volcErr;
+          }
+        } else {
+          // Volcengine only supports streaming WebSocket ASR; never mask with invalid REST /api/speech/stt.
+          const restFallback = resolveAutoRestFallbackProvider();
+          if (restFallback) {
+            lastAttemptedAsr = restFallback;
+            usedFallback = true;
+            sttResult = await speechProvider.transcribe(wav, { contentType, provider: restFallback });
+          } else {
+            const err = new Error('Volcengine streaming ASR session is unavailable');
+            err.code = 'STREAMING_ASR_UNAVAILABLE';
+            err.provider = 'volcengine';
+            throw err;
+          }
         }
       } else if (streamOk) {
         sttResult = streamRes;
@@ -149,6 +185,10 @@ export function createGatewayAsrTurnHandler({
       }
 
       const transcript = String(sttResult?.text || '').trim();
+      const succeededProvider = String(sttResult?.provider || activeAsr || '').trim().toLowerCase().replace(/-ws$/, '');
+      if (succeededProvider && (transcript || streamOk || sttResult)) {
+        speechProvider?.recordAsrSuccess?.(succeededProvider);
+      }
       const sttMs = Date.now() - sttStart;
       const asrTurnSummary = recordGatewayAsrTurn(asrTelemetry, {
         streamRes, sttResult, usedFallback, sttMs, wavLen, transcript, speechProvider,
@@ -164,6 +204,7 @@ export function createGatewayAsrTurnHandler({
       if (abortController.signal.aborted) return { aborted: true };
       telemetry.sttErrors += 1;
       const errProvider = String(err?.provider || lastAttemptedAsr || getAsrProvider() || '').trim().toLowerCase().replace(/-ws$/, '');
+      recordAsrFailureOnce(errProvider, err);
       const classified = classifySpeechError(err, { stage: 'stt', provider: errProvider });
       recordGatewayAsrTurn(asrTelemetry, {
         streamRes: lastStreamRes, sttMs: Date.now() - turnStartedAt, wavLen, speechProvider,

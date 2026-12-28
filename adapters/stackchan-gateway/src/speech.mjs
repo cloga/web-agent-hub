@@ -1,4 +1,12 @@
 import { parseHubErrorResponse } from './speechErrors.mjs';
+import {
+  ASR_CIRCUIT_PROVIDERS,
+  normalizeAsrCircuitProvider,
+  isCapabilityProviderUsable,
+  createAsrCircuitBreaker,
+} from './asrCircuitBreaker.mjs';
+
+export { createAsrCircuitBreaker };
 
 export function wrapPcm16AsWav(pcmBuffer, { sampleRate = 16000, channels = 1, bitsPerSample = 16 } = {}) {
   const pcm = Buffer.isBuffer(pcmBuffer) ? pcmBuffer : Buffer.from(pcmBuffer || []);
@@ -264,6 +272,8 @@ export function createHubSpeechProvider({
   fetchImpl = globalThis.fetch,
   timeoutMs = 15_000,
   capabilitiesTtlMs = 30_000,
+  asrCircuitFailureThreshold = 3,
+  asrCircuitCooldownMs = 10 * 60_000,
   nowImpl = Date.now,
   logger = console,
 } = {}) {
@@ -286,6 +296,55 @@ export function createHubSpeechProvider({
   let lastAsrProvider = '';
   let lastTtsProvider = '';
   let capabilitiesCache = null;
+  const asrCircuit = createAsrCircuitBreaker({
+    failureThreshold: asrCircuitFailureThreshold,
+    cooldownMs: asrCircuitCooldownMs,
+    nowImpl,
+  });
+
+  function resolveAsrProvider({ preferredProvider = '', restOnly = false } = {}) {
+    if (activeAsrProvider === 'azure' || activeAsrProvider === 'volcengine') {
+      return activeAsrProvider;
+    }
+    const rawCaps = capabilitiesCache?.data || null;
+    if (restOnly) {
+      if (rawCaps?.providers && typeof rawCaps.providers === 'object') {
+        const azureInfo = rawCaps.providers.azure;
+        if (azureInfo && azureInfo.configured === false) return '';
+        if (azureInfo && azureInfo.configured === true && !asrCircuit.isTripped('azure')) return 'azure';
+        return '';
+      }
+      if (asrCircuit.isTripped('volcengine') && !asrCircuit.isTripped('azure')) return 'azure';
+      return 'auto';
+    }
+    const avail = rawCaps?.providers
+      ? ASR_CIRCUIT_PROVIDERS.filter((p) => isCapabilityProviderUsable(rawCaps, p))
+      : null;
+    const pref = normalizeAsrCircuitProvider(preferredProvider || rawCaps?.defaultProvider || '');
+    return asrCircuit.selectProvider({
+      configuredProvider: 'auto',
+      preferredProvider: pref,
+      availableProviders: avail && avail.length > 0 ? avail : null,
+    });
+  }
+
+  function applyAsrCircuitToCapabilities(caps) {
+    if (!caps || typeof caps !== 'object' || activeAsrProvider !== 'auto') return caps;
+    const providers = caps.providers;
+    if (!providers || typeof providers !== 'object') return caps;
+    const usable = ASR_CIRCUIT_PROVIDERS.filter((p) => isCapabilityProviderUsable(caps, p));
+    if (usable.length < 2) return caps;
+    const rawDefault = normalizeAsrCircuitProvider(caps.defaultProvider) || usable[0];
+    const selected = asrCircuit.selectProvider({
+      configuredProvider: 'auto',
+      preferredProvider: rawDefault,
+      availableProviders: usable,
+    });
+    if (selected && selected !== rawDefault && selected !== 'auto') {
+      return { ...caps, defaultProvider: selected };
+    }
+    return caps;
+  }
 
   function getProvider() {
     return activeProvider;
@@ -353,6 +412,7 @@ export function createHubSpeechProvider({
     if (!hasNext) {
       activeProvider = activeAsrProvider === activeTtsProvider ? activeAsrProvider : activeTtsProvider;
     }
+    asrCircuit.reset();
     return {
       ok: true,
       provider: activeProvider,
@@ -388,6 +448,11 @@ export function createHubSpeechProvider({
     if (buf.length === 0) {
       throw new Error('Audio buffer for transcription must not be empty.');
     }
+    let effectiveProvider = String(provider || activeAsrProvider || 'auto').trim().toLowerCase();
+    if (effectiveProvider === 'auto' && activeAsrProvider === 'auto') {
+      const resolved = resolveAsrProvider({ restOnly: true });
+      if (resolved && resolved !== 'auto') effectiveProvider = resolved;
+    }
 
     const res = await fetchWithTimeout(
       fetchImpl,
@@ -402,7 +467,7 @@ export function createHubSpeechProvider({
           audioBase64: buf.toString('base64'),
           contentType,
           language,
-          provider,
+          provider: effectiveProvider,
           diarization: Boolean(useDiarization),
           maxSpeakers: clampMaxSpeakers(reqMaxSpeakers, defaultMaxSpeakers),
         }),
@@ -413,7 +478,7 @@ export function createHubSpeechProvider({
     if (!res.ok) {
       const detail = await res.text().catch(() => '');
       throw parseHubErrorResponse(res.status, detail, {
-        defaultProvider: provider && provider !== 'auto' ? provider : '',
+        defaultProvider: effectiveProvider && effectiveProvider !== 'auto' ? effectiveProvider : '',
         operation: 'Hub Speech STT',
       });
     }
@@ -426,7 +491,7 @@ export function createHubSpeechProvider({
       : 0;
     const formattedText =
       typeof data?.formattedText === 'string' && data.formattedText.trim() ? data.formattedText : text;
-    const resolvedSttProvider = String(data?.provider || provider || '').trim();
+    const resolvedSttProvider = String(data?.provider || effectiveProvider || '').trim();
     if (resolvedSttProvider) lastAsrProvider = resolvedSttProvider;
     return {
       text,
@@ -505,6 +570,11 @@ export function createHubSpeechProvider({
     if (!configured) {
       throw new Error('Hub Speech token issuance is not configured (missing hubUrl or authentication credentials).');
     }
+    let effectiveProvider = String(provider || 'azure').trim().toLowerCase();
+    if (effectiveProvider === 'auto' && activeAsrProvider === 'auto') {
+      const resolved = resolveAsrProvider();
+      if (resolved && resolved !== 'auto') effectiveProvider = resolved;
+    }
 
     const res = await fetchWithTimeout(
       fetchImpl,
@@ -515,7 +585,7 @@ export function createHubSpeechProvider({
           'Content-Type': 'application/json',
           Accept: 'application/json',
         }),
-        body: JSON.stringify({ provider }),
+        body: JSON.stringify({ provider: effectiveProvider }),
       },
       timeoutMs,
     );
@@ -523,7 +593,7 @@ export function createHubSpeechProvider({
     if (!res.ok) {
       const detail = await res.text().catch(() => '');
       throw parseHubErrorResponse(res.status, detail, {
-        defaultProvider: provider && provider !== 'auto' ? provider : '',
+        defaultProvider: effectiveProvider && effectiveProvider !== 'auto' ? effectiveProvider : '',
         operation: 'Hub Speech token',
       });
     }
@@ -536,7 +606,7 @@ export function createHubSpeechProvider({
       region: String(data?.region || ''),
       ...(endpoint ? { endpoint } : {}),
       ...(model ? { model } : {}),
-      provider: String(data?.provider || provider),
+      provider: String(data?.provider || effectiveProvider),
       expiresInSeconds: data?.expiresInSeconds ?? null,
     };
   }
@@ -544,7 +614,7 @@ export function createHubSpeechProvider({
   function getCachedCapabilities({ allowStale = false } = {}) {
     if (!capabilitiesCache) return null;
     if (!allowStale && nowImpl() >= capabilitiesCache.expiresAt) return null;
-    return capabilitiesCache.data;
+    return applyAsrCircuitToCapabilities(capabilitiesCache.data);
   }
 
   function isCapabilitiesCacheFresh() {
@@ -554,7 +624,7 @@ export function createHubSpeechProvider({
   async function getCapabilities({ force = false } = {}) {
     if (!configured) return null;
     if (!force && capabilitiesCache && nowImpl() < capabilitiesCache.expiresAt) {
-      return capabilitiesCache.data;
+      return applyAsrCircuitToCapabilities(capabilitiesCache.data);
     }
     try {
       const res = await fetchWithTimeout(
@@ -575,7 +645,7 @@ export function createHubSpeechProvider({
       const data = await res.json();
       const ttl = Math.max(1000, Number(capabilitiesTtlMs) || 30_000);
       capabilitiesCache = { data, expiresAt: nowImpl() + ttl };
-      return data;
+      return applyAsrCircuitToCapabilities(data);
     } catch (err) {
       logger?.warn?.(`[stackchan-gateway] Hub Speech capabilities fetch failed: ${err?.message || err}`);
       return null;
@@ -598,6 +668,11 @@ export function createHubSpeechProvider({
     getCapabilities,
     getCachedCapabilities,
     isCapabilitiesCacheFresh,
+    resolveAsrProvider,
+    recordAsrSuccess: (provider) => asrCircuit.recordSuccess(provider),
+    recordAsrFailure: (provider, error) => asrCircuit.recordFailure(provider, error),
+    resetAsrCircuit: (provider = '') => asrCircuit.reset(provider),
+    getAsrCircuitState: () => asrCircuit.getState(),
   };
 }
 

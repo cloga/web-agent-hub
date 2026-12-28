@@ -14,6 +14,11 @@ const {
   mergeCommandResults,
   findCommandResultInRecords,
 } = require('./deviceCommandResults');
+const {
+  sanitizeUpdateStatus,
+  sanitizeAsrHealth,
+  emitStackChanHeartbeatAnomalies,
+} = require('./deviceHeartbeatAnomalies');
 
 const DEVICE_ONLINE_WINDOW_MS = 45_000;
 const MAX_DEVICES = 32;
@@ -142,19 +147,6 @@ function sanitizeCachedFirmware(raw) {
   if (!/^\d+(?:\.\d+){1,4}$/.test(version) || !/^[0-9a-f]{64}$/.test(sha256)) return null;
   const size = Number(raw.size);
   return { version, sha256, ...(Number.isFinite(size) && size > 0 ? { size: Math.round(size) } : {}) };
-}
-
-function sanitizeUpdateStatus(raw) {
-  if (typeof raw === 'string') return cleanText(raw, 80) || null;
-  if (!isPlainObject(raw)) return null;
-  const out = {};
-  if (raw.state !== undefined) out.state = cleanText(String(raw.state), 40);
-  if (raw.available !== undefined) out.available = Boolean(raw.available);
-  if (raw.targetVersion !== undefined) out.targetVersion = cleanText(String(raw.targetVersion), 40);
-  if (raw.targetSha !== undefined) out.targetSha = cleanText(String(raw.targetSha), 64);
-  if (raw.error !== undefined) out.error = cleanText(String(raw.error), 160);
-  if (raw.updatedAt !== undefined) out.updatedAt = sanitizeIso(String(raw.updatedAt));
-  return Object.keys(out).length ? out : null;
 }
 
 function sanitizeSpeechProvider(raw) {
@@ -377,6 +369,7 @@ function projectDevice(record, now) {
     voiceCommands: sanitizeVoiceCommands(record.voiceCommands),
     telemetry: sanitizeDeviceTelemetry(record.telemetry),
     diagnostics: sanitizeDeviceDiagnostics(record.diagnostics),
+    asrHealth: sanitizeAsrHealth(record.asrHealth),
     cachedFirmware: sanitizeCachedFirmware(record.cachedFirmware),
     updateStatus: record.updateStatus ?? null,
     lastSeenAt: record.lastSeenAt || '',
@@ -493,7 +486,14 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       volume: restoreConfig?.volume !== undefined ? restoreConfig.volume : sanitizeVolume(body?.volume),
       voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),
       telemetry: sanitizeDeviceTelemetry(body?.telemetry),
-      diagnostics: sanitizeDeviceDiagnostics(body?.diagnostics),
+      diagnostics: sanitizeDeviceDiagnostics(
+        isPlainObject(body?.diagnostics)
+          ? (isPlainObject(body?.audioFrontend) && !body.diagnostics.audioFrontend
+            ? { ...body.diagnostics, audioFrontend: body.audioFrontend }
+            : body.diagnostics)
+          : (isPlainObject(body?.audioFrontend) ? { audioFrontend: body.audioFrontend } : null),
+      ),
+      asrHealth: sanitizeAsrHealth(body?.asrHealth ?? body?.diagnostics?.asrHealth),
       cachedFirmware: sanitizeCachedFirmware(body?.cachedFirmware),
       updateStatus: sanitizeUpdateStatus(body?.updateStatus),
       authorizedGrant: existingGrant,
@@ -506,6 +506,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
     };
     registry.devices[deviceId] = record;
     if (await store.saveDeviceRegistry(current?.etag, registry)) {
+      await emitStackChanHeartbeatAnomalies(store, { existing, record, now });
       const projected = projectDevice(record, now);
       const allDevices = Object.values(registry.devices).map((r) => projectDevice(r, now));
       return {
