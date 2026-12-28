@@ -43,6 +43,10 @@ jobs:
         shell: pwsh
         run: |
           node adapters/copilot-worker/scripts/build-release.mjs --out web/releases/copilot-worker
+      - name: Build public StackChan gateway release bundle
+        shell: pwsh
+        run: |
+          node adapters/stackchan-gateway/scripts/build-release.mjs --out web/releases/stackchan-gateway
       - name: Build public DSH plugin release bundle and shell tarball
         if: ${{ success() && steps.dsh_assets.outputs.reused == 'false' }}
         shell: pwsh
