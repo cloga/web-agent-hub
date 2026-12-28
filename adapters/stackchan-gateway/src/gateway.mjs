@@ -1,28 +1,27 @@
 import http from 'node:http';
 import { createWebSocketServer } from './wsServer.mjs';
-import { STACKCHAN_MSG, encodeStackChanFrame, decodeStackChanFrame, parseXiaozhiJson, buildHelloReply, buildTtsState, buildSttMessage, buildEmotionMessage } from './protocol.mjs';
+import { STACKCHAN_MSG, encodeStackChanFrame, decodeStackChanFrame, parseXiaozhiJson, buildHelloReply, buildTtsState, buildEmotionMessage } from './protocol.mjs';
 import { createVisionRingBuffer } from './visionBuffer.mjs';
 import { createSessionRouter } from './sessionRouter.mjs';
-import { createSpeechProvider, parseSpeechVoiceCommand } from './speech.mjs';
+import { createSpeechProvider } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
 import { createWerewolfClient } from './werewolfClient.mjs';
 import { createWerewolfController, formatWerewolfSubtitlePrefix, buildWerewolfHudPayload } from './werewolfBridge.mjs';
-import { createStageHub, parseStageVoiceControl } from './stageHub.mjs';
-import { prepareUplinkWav } from './audioCodec.mjs';
+import { createStageHub } from './stageHub.mjs';
 import { speakToDevice as deliverSpeechToDevice, createHardwareController } from './deviceSpeaker.mjs';
 import { createSpeakerGazeController } from './speakerGaze.mjs';
 import { createStreamingAsrManager } from './streamingAsr.mjs';
-import { createAsrTelemetryStore, recordGatewayAsrTurn } from './asrTelemetry.mjs';
+import { createAsrTelemetryStore } from './asrTelemetry.mjs';
 import { createE2eTelemetryStore, recordGatewayE2eTurn } from './e2eTelemetry.mjs';
 import { createLogRingBuffer } from './logRing.mjs';
 import { createSpeakerProfileStore, DEFAULT_VOICEPRINT_MIN_SCORE } from './speakerProfile.mjs';
 import { createOnnxVoiceprintExtractor } from './onnxVoiceprint.mjs';
 import { createAudioFrontendFromOptions, createHighpassState } from './audioFrontend.mjs';
 import { createLanPresenceProbe } from './lanPresence.mjs';
-import { buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { createAutoListenVad } from './vad.mjs';
 import { createAudioFocusManager, AUDIO_CHANNELS } from './audioFocus.mjs';
-import { getVoiceCommandCatalog, parseLayer1VoiceCommand, executeLayer1VoiceCommand, dispatchTurnWithPhaseFollow, maybeAutoRolloverAfterTurn } from './voiceCommands.mjs';
+import { getVoiceCommandCatalog } from './voiceCommands.mjs';
+import { createGatewayAsrTurnHandler } from './gatewayAsrTurn.mjs';
 import { parseAllowedMacSet, checkStageRequestAuth, checkDeviceWsAuth, checkControlRequestAuth, createGatewayHttpHandler, createRelayHandoffController } from './httpHelpers.mjs';
 import { PIPELINE_MODES, normalizePipelineMode, extractRequestedPipelineMode, createPipelineModeController } from './pipelineMode.mjs';
 
@@ -86,7 +85,14 @@ export function createStackChanGateway(options = {}) {
     lastSttText: '', lastSttAt: null, lastSttBytes: 0, lastTtsPackets: 0,
     lastTtsAt: null, lastVadReason: '', lastVadRms: null, peakVadRms: null,
     lastVadMethod: '', lastDenoiseMs: null, lastError: '',
+    lastSttError: null, lastTtsError: null, lastTurnError: null,
   };
+  const snapshotLastDiagnostics = () => ({
+    ...lastDiagnostics,
+    lastSttError: lastDiagnostics.lastSttError ? { ...lastDiagnostics.lastSttError } : null,
+    lastTtsError: lastDiagnostics.lastTtsError ? { ...lastDiagnostics.lastTtsError } : null,
+    lastTurnError: lastDiagnostics.lastTurnError ? { ...lastDiagnostics.lastTurnError } : null,
+  });
   const telemetry = { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, lastTurn: null };
 
   const supportsStackChanFrames = (device) => device?.usesStackChanFrames !== false;
@@ -94,7 +100,16 @@ export function createStackChanGateway(options = {}) {
   const audioFrontend = createAudioFrontendFromOptions(options, process.env, logger);
   const asrTelemetry = options.asrTelemetry || createAsrTelemetryStore({ logFile: options.asrTelemetryFile ?? process.env.STACKCHAN_ASR_TELEMETRY_FILE ?? '', logger });
   const e2eTelemetry = options.e2eTelemetry || createE2eTelemetryStore({ logFile: options.e2eTelemetryFile ?? process.env.STACKCHAN_E2E_TELEMETRY_FILE ?? '', logger });
-  const streamingAsr = createStreamingAsrManager({ speechProvider, audioCodec, preprocessPcm16: audioFrontend.preprocessChunkPcm16, createChunkPreprocessState: createHighpassState, volcengineConfig: options.volcengineAsr || null, enabled: options.streamingAsr ?? (process.env.STACKCHAN_STREAMING_ASR !== 'false'), logger });
+  const streamingAsr = options.streamingAsrManager || createStreamingAsrManager({
+    speechProvider,
+    audioCodec,
+    preprocessPcm16: audioFrontend.preprocessChunkPcm16,
+    createChunkPreprocessState: createHighpassState,
+    volcengineConfig: options.volcengineAsr || null,
+    ...(options.streamingAsrWebSocketImpl ? { WebSocketImpl: options.streamingAsrWebSocketImpl } : {}),
+    enabled: options.streamingAsr ?? (process.env.STACKCHAN_STREAMING_ASR !== 'false'),
+    logger,
+  });
   const lanPresence = createLanPresenceProbe({ getConnectedCount: () => devices.size, onChange: (st) => stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: st.hardwareReachable, lastSeenAt: lastHardwareSeenAt }), enabled: options.lanPresenceProbe ?? (process.env.STACKCHAN_LAN_PROBE !== 'false'), logger });
   const onnxVp = createOnnxVoiceprintExtractor({ modelPath: options.voiceprintModelPath ?? process.env.STACKCHAN_VOICEPRINT_MODEL, enabled: options.onnxVoiceprint ?? (process.env.STACKCHAN_ONNX_VOICEPRINT !== 'false'), logger });
   const speakerProfiles = createSpeakerProfileStore({ storePath: options.voiceprintStorePath ?? process.env.STACKCHAN_VOICEPRINT_PATH ?? '', gatePolicy: options.speakerGate ?? process.env.STACKCHAN_SPEAKER_GATE, minScore: onnxVp.available ? onnxVp.minScore : DEFAULT_VOICEPRINT_MIN_SCORE, externalExtractor: onnxVp.available ? onnxVp.extract : null, backend: onnxVp.backend, logger });
@@ -168,7 +183,7 @@ export function createStackChanGateway(options = {}) {
       speechConfigured: Boolean(speechProvider?.configured), speechProvider: getSpeechProvider(), asrProvider: getAsrProvider(), ttsProvider: getTtsProvider(), speechVoice: getSpeechVoice(), volume: getVolume(),
       audioFrontend: audioFrontend.getStatus(),
       voiceCommands: getVoiceCommandCatalog(),
-      lastDiagnostics: { ...lastDiagnostics }, telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: asrTelemetry.getSummary(), e2eTelemetry: e2eTelemetry.getSummary(),
+      lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: asrTelemetry.getSummary(), e2eTelemetry: e2eTelemetry.getSummary(),
       werewolf: werewolf.getState(),
       stage: stage.getState(),
       cachedFirmware: (() => { const c = typeof getCachedFirmware === 'function' ? getCachedFirmware() : null; return c ? { version: c.version, sha256: c.sha256, size: c.size } : null; })(),
@@ -216,12 +231,11 @@ export function createStackChanGateway(options = {}) {
   function speakToDevice(device, text, opts = {}) {
     if (device._speakingNow) telemetry.overlaps += 1;
     const run = async () => {
-      if (opts?.signal?.aborted) return { spokenSentences: 0, sentPackets: 0 };
+      if (opts?.signal?.aborted) return { spokenSentences: 0, sentPackets: 0, ttsErrors: 0 };
       device._speakingNow = true;
-      const prevErr = lastDiagnostics.lastError;
       try {
         const res = await deliverSpeechToDevice(device, text, { ...opts, volume: getVolume(), speechProvider, audioCodec, downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, logger });
-        if (lastDiagnostics.lastError && lastDiagnostics.lastError !== prevErr) telemetry.ttsErrors += 1;
+        if (res?.ttsErrors > 0) telemetry.ttsErrors += res.ttsErrors;
         return res;
       } catch (err) { telemetry.ttsErrors += 1; throw err; } finally { device._speakingNow = false; }
     };
@@ -414,187 +428,15 @@ export function createStackChanGateway(options = {}) {
     } else if (!device.activeTurnAbort) hardwareCtrl.stopPulse(device);
   }
 
-  async function handleListenStop(device, msg) {
-    const inlineText = String(msg?.text || '').trim();
-    if (!device.listening && device.audioChunks.length === 0 && !inlineText) {
-      abortDeviceAsr(device);
-      releaseDialogFocus(device, 'empty');
-      return;
-    }
-    stopDeviceVad(device);
-    const asrSession = device.asrSession; device.asrSession = null; device.listening = false;
-    if (captureCameraOnListen && supportsStackChanFrames(device)) {
-      device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OFF_CAMERA));
-    }
-
-    const explicitStop = !msg?.vadReason;
-    const vadReason = String(msg?.vadReason || 'manual');
-    device.lastVadReason = vadReason;
-    lastDiagnostics.lastVadReason = vadReason;
-
-    const rawChunks = device.audioChunks;
-    device.audioChunks = [];
-    device.audioBytes = 0;
-
-    if (vadReason === 'no_speech' && !inlineText) {
-      asrSession?.abort?.();
-      if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') {
-        resumeAutoListening(device);
-        return;
-      }
-      if (device.conn.readyState === 'open') hardwareCtrl.setFeedbackState(device, 'idle');
-      releaseDialogFocus(device, 'no_speech'); relayHandoff.schedulePostTurn('no_speech');
-      return;
-    }
-
-    device.activeTurnAbort?.abort(new Error('Superseded by new turn'));
-    const abortController = new AbortController();
-    device.activeTurnAbort = abortController;
-    device.activeTurnSessionId = '';
-    hardwareCtrl.setFeedbackState(device, 'thinking');
-
-    const turnStartedAt = Date.now();
-    let sttMs = 0, wavLen = 0, uplinkWav = null, speakerMatch = null, asrTurnSummary = null;
-    try {
-      let transcript = inlineText;
-      let sttResult = null;
-      if (!transcript && rawChunks.length > 0 && (speechProvider?.configured || asrSession)) {
-        try {
-          const preprocessPcm16 = (pcm, opts) => { const res = audioFrontend.processUtterancePcm16(pcm, opts); lastDiagnostics.lastDenoiseMs = res.latencyMs; return res.pcm; };
-          const { wav, contentType } = await prepareUplinkWav(rawChunks, device, { codec: audioCodec, preprocessPcm16, logger });
-          uplinkWav = wav;
-          if (wav.length > 0) {
-            wavLen = wav.length;
-            lastDiagnostics.lastSttBytes = wavLen;
-            const sttStart = Date.now();
-            const [streamRes, idRes] = await Promise.all([
-              asrSession ? asrSession.finish().catch(() => null) : Promise.resolve(null),
-              speakerProfiles.identify(wav).catch(() => null),
-            ]);
-            speakerMatch = idRes;
-            const streamOk = Boolean(streamRes?.ok && String(streamRes.text || '').trim());
-            const usedFallback = Boolean(asrSession && !streamOk && speechProvider?.configured);
-            sttResult = streamOk ? streamRes : (speechProvider?.configured ? await speechProvider.transcribe(wav, { contentType }) : null);
-            transcript = String(sttResult?.text || '').trim();
-            sttMs = Date.now() - sttStart;
-            asrTurnSummary = recordGatewayAsrTurn(asrTelemetry, { streamRes, sttResult, usedFallback, sttMs, wavLen, transcript, speechProvider, vadMethod: lastDiagnostics.lastVadMethod, denoiseMs: lastDiagnostics.lastDenoiseMs });
-            lastDiagnostics.lastSttText = transcript.slice(0, 200);
-            lastDiagnostics.lastSttAt = new Date().toISOString();
-          } else asrSession?.abort?.();
-        } catch (err) {
-          asrSession?.abort?.();
-          if (abortController.signal.aborted) return;
-          telemetry.sttErrors += 1;
-          recordGatewayAsrTurn(asrTelemetry, { sttMs: Date.now() - turnStartedAt, wavLen, speechProvider, vadMethod: lastDiagnostics.lastVadMethod, denoiseMs: lastDiagnostics.lastDenoiseMs, error: err });
-          lastDiagnostics.lastError = String(err?.message || err).slice(0, 200);
-          logger.warn?.(`[stackchan-gateway] STT failed: ${err?.message || err}`);
-          await speakToDevice(device, '语音识别失败，请再试一次。', { emotion: 'sad', signal: abortController.signal });
-          return;
-        }
-      } else asrSession?.abort?.();
-      if (abortController.signal.aborted) return;
-
-      device.conn.sendJson(buildSttMessage(transcript));
-      if (!transcript) {
-        if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') {
-          resumeAutoListening(device);
-          return;
-        }
-        hardwareCtrl.setFeedbackState(device, 'idle');
-        return;
-      }
-
-      const effectivePipelineMode = getDevicePipelineMode(device);
-
-      if (effectivePipelineMode === 'stt_only') {
-        hardwareCtrl.setFeedbackState(device, 'idle');
-        return;
-      }
-
-      if (effectivePipelineMode === 'echo') {
-        const echoText = `听到你说：${transcript}`;
-        if (!device.pipelineModeOverride) {
-          clearStaleWerewolfUi();
-          stage.updateSubtitle({ author: 'StackChan (Echo)', text: echoText, emotion: 'happy', session: sessionRouter.getActiveSession() });
-        }
-        await speakToDevice(device, echoText, { emotion: 'happy', signal: abortController.signal });
-        return;
-      }
-
-      const layer1Cmd = parseLayer1VoiceCommand(transcript, { sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl });
-      if (speakerMatch?.shouldDrop && !(layer1Cmd.matched && layer1Cmd.type === 'voiceprint')) {
-        if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
-        else hardwareCtrl.setFeedbackState(device, 'idle');
-        return;
-      }
-
-      if (werewolf.isActive() && (werewolf.getState().isHumanTurn || /^(?:退出|结束|停止|关闭)\s*(?:狼人杀|游戏|播报)/i.test(transcript))) {
-        const wwRes = await werewolf.handleVoiceInput(transcript);
-        if (wwRes?.unbound) clearWerewolfUi();
-        return;
-      }
-
-      if (layer1Cmd.matched) {
-        await executeLayer1VoiceCommand(layer1Cmd, {
-          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, lastUplinkWav: uplinkWav,
-          getSpeechProvider, getSpeechVoice, setSpeechProvider, getVolume, setVolume, speakToDevice, buildEmotionMessage,
-          setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'),
-        });
-        return;
-      }
-
-      const resolved = await resolveTargetSession();
-      if (!resolved.ok) {
-        await speakToDevice(device, '请先绑定目标会话或算力节点', { emotion: 'neutral', signal: abortController.signal });
-        return;
-      }
-
-      clearStaleWerewolfUi();
-      hardwareCtrl.setFeedbackState(device, 'thinking');
-      stage.updateSubtitle({ author: 'StackChan', text: '正在思考…', emotion: 'thinking', session: sessionRouter.getActiveSession() });
-      const keyframes = visionBuffer.sampleFrames({ maxFrames: maxKeyframesPerTurn });
-      const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null, agentDispatchAt = Date.now();
-      const dispatched = await dispatchTurnWithPhaseFollow({
-        sessionId: resolved.sessionId,
-        keyframes,
-        turnOpts: {
-          prompt: buildVoiceTurnPrompt(transcript, { enabled: voicePromptHint, speakerCount: sttResult?.speakerCount || 0, formattedText: sttResult?.formattedText || '', speakerName: speakerMatch?.speakerName || '' }),
-          executionMode: cb?.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly',
-          ...(cb?.model ? { model: cb.model } : {}),
-          ...(cb?.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}),
-          ...(cb?.contextTier ? { contextTier: cb.contextTier } : {}),
-        },
-        hubClient,
-        sessionRouter,
-        device,
-        signal: abortController.signal,
-      });
-      if (!dispatched || abortController.signal.aborted) return;
-      const { reply, completed, metrics: turnMetrics } = await runStreamingTurnReply({
-        hubClient, sessionId: dispatched.sessionId, turnId: dispatched.turnId, device, signal: abortController.signal,
-        stage, sessionRouter, speakToDevice, speechProvider, audioCodec, volume: hardwareCtrl.getVolume(),
-        downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, logger, agentDispatchAt,
-      });
-      telemetry.turns += 1;
-      telemetry.lastTurn = recordGatewayE2eTurn(e2eTelemetry, { turnStartedAt, sttMs, wavLen, transcript, sttResult, asrTurnSummary, lastDiagnostics, computeBinding: cb, speechProvider, reply, completed, turnMetrics }).lastTurn;
-      if (!completed) return;
-      if (!abortController.signal.aborted && reply.rolloverRecommendation?.recommended) {
-        await maybeAutoRolloverAfterTurn({ sessionId: dispatched.sessionId, rolloverRecommendation: reply.rolloverRecommendation, sessionRouter, hubClient, logger });
-      }
-    } catch (err) {
-      if (!abortController.signal.aborted) {
-        logger.warn?.(`[stackchan-gateway] turn error: ${err?.message || err}`);
-        await speakToDevice(device, '处理请求时发生错误。', { emotion: 'sad' });
-      }
-    } finally {
-      if (device.activeTurnAbort === abortController) {
-        hardwareCtrl.stopPulse(device);
-        device.activeTurnAbort = null;
-        device.activeTurnSessionId = '';
-        if (!device.listening) { releaseDialogFocus(device, 'turn_end'); relayHandoff.schedulePostTurn('post_turn'); }
-      }
-    }
-  }
+  const handleListenStop = createGatewayAsrTurnHandler({
+    captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, downlinkPacing, downlinkPrebufferFrames,
+    supportsStackChanFrames, stopDeviceVad, abortDeviceAsr, releaseDialogFocus, resumeAutoListening,
+    schedulePostTurn: (reason) => relayHandoff.schedulePostTurn(reason),
+    getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider, getVolume, setVolume,
+    speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry, recordGatewayE2eTurn, speakerProfiles, speakerGaze, hardwareCtrl,
+    stage, sessionRouter, hubClient, werewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi, audioFocus, visionBuffer,
+    resolveTargetSession, speakToDevice, lastDiagnostics, telemetry, logger,
+  });
 
   function handleDeviceText(device, rawText) {
     device.lastSeenAt = new Date().toISOString();
@@ -779,7 +621,14 @@ export function createStackChanGateway(options = {}) {
 
   const start = () => new Promise((resolve, reject) => {
     httpServer.once('error', reject);
-    httpServer.listen(port, host, () => { httpServer.off('error', reject); lanPresence.start(); resolve(httpServer.address()); });
+    httpServer.listen(port, host, () => {
+      httpServer.off('error', reject);
+      lanPresence.start();
+      if (typeof speechProvider?.getCapabilities === 'function') {
+        void speechProvider.getCapabilities().catch(() => {});
+      }
+      resolve(httpServer.address());
+    });
   });
 
   const stop = () => new Promise((resolve) => {
@@ -791,7 +640,7 @@ export function createStackChanGateway(options = {}) {
   });
 
   return {
-    start, stop, getStatus, getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({ ok: true, audioFrontend: audioFrontend.getStatus(), lastDiagnostics: { ...lastDiagnostics }, telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(asrLimit) }, e2eTelemetry: { summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(asrLimit) }, recentLogs: logRing.getRecent(logLimit) }), getSpeechProvider, setSpeechProvider, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
+    start, stop, getStatus, getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({ ok: true, audioFrontend: audioFrontend.getStatus(), lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(asrLimit) }, e2eTelemetry: { summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(asrLimit) }, recentLogs: logRing.getRecent(logLimit) }), getSpeechProvider, setSpeechProvider, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
     speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf, stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
     stageShow, stageControl, getStageState: stage.getState, address: () => httpServer.address(), handleHttpRequest, httpServer,
   };

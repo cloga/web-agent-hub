@@ -6,6 +6,50 @@ import { normalizeVolcengineRealtimeConfig, startVolcengineRealtimeSession } fro
 
 const TOKEN_REFRESH_MARGIN_MS = 60_000;
 const DEFAULT_TOKEN_TTL_SECONDS = 540;
+const CAPABILITIES_CACHE_TTL_MS = 30_000;
+
+function toPositiveInt(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
+}
+
+function extractHttpStatusFromText(text) {
+  const m = String(text || '').match(/(?:unexpected server response:\s*|http\s*|status\s*|\()([45]\d{2})\b/i);
+  return m ? Number(m[1]) : null;
+}
+
+function isAuthErrorSignal({ status = null, upstreamStatus = null, closeCode = null, message = '' } = {}) {
+  if (status === 401 || status === 403 || upstreamStatus === 401 || upstreamStatus === 403) return true;
+  if (closeCode === 1008 || closeCode === 4401 || closeCode === 4403) return true;
+  return /\b(401|403)\b|unauthorized|forbidden|authentication/i.test(String(message || ''));
+}
+
+function pickRealtimeBackendFromCapabilities(caps) {
+  const providers = caps?.providers;
+  if (!providers || typeof providers !== 'object') return null;
+  const defaultProv = String(caps?.defaultProvider || '').trim().toLowerCase();
+  const order = [...new Set([defaultProv, ...Object.keys(providers)])]
+    .filter((p) => (p === 'azure' || p === 'volcengine') && providers[p] && typeof providers[p] === 'object');
+  if (order.length === 0) return null;
+  const hasExplicitFlags = order.some((p) => (
+    typeof providers[p]?.capabilities?.realtimeAsr === 'boolean'
+    || typeof providers[p]?.realtimeAsr === 'boolean'
+  ));
+  if (hasExplicitFlags) {
+    for (const p of order) {
+      const flag = typeof providers[p]?.capabilities?.realtimeAsr === 'boolean'
+        ? providers[p].capabilities.realtimeAsr
+        : providers[p]?.realtimeAsr;
+      if (flag === true) return p;
+    }
+    return '';
+  }
+  if (defaultProv && providers[defaultProv]?.configured && (defaultProv === 'azure' || defaultProv === 'volcengine')) {
+    return defaultProv;
+  }
+  return order.find((p) => providers[p]?.configured) || null;
+}
 
 export function buildAzureWsTextMessage(headers, body = '') {
   const lines = Object.entries(headers || {})
@@ -79,21 +123,80 @@ export function createStreamingAsrManager({
   const volcCfg = normalizeVolcengineRealtimeConfig(volcengineConfig || {});
   let tokenCache = null, tokenInFlight = null;
   let volcTokenCache = null, volcTokenInFlight = null;
+  let localCapsCache = null, capsInFlight = false;
+
+  const hasHubToken = () => typeof speechProvider?.issueToken === 'function' && speechProvider?.configured !== false;
+
+  const invalidateToken = (provider = '') => {
+    const p = String(provider || '').trim().toLowerCase().replace(/-ws$/, '');
+    if (!p || p === 'azure') tokenCache = null;
+    if (!p || p === 'volcengine') volcTokenCache = null;
+  };
+
+  const getCachedCapabilities = () => {
+    const hasProviderCache = typeof speechProvider?.getCachedCapabilities === 'function';
+    if (hasProviderCache) {
+      const fresh = speechProvider.getCachedCapabilities();
+      if (fresh && typeof fresh === 'object') {
+        localCapsCache = { data: fresh, expiresAt: nowImpl() + CAPABILITIES_CACHE_TTL_MS };
+        return fresh;
+      }
+    } else if (localCapsCache && nowImpl() < localCapsCache.expiresAt) {
+      return localCapsCache.data;
+    }
+
+    const staleFromProvider = hasProviderCache
+      ? speechProvider.getCachedCapabilities({ allowStale: true })
+      : null;
+    const stale = (staleFromProvider && typeof staleFromProvider === 'object')
+      ? staleFromProvider
+      : (localCapsCache?.data || null);
+
+    if (typeof speechProvider?.getCapabilities === 'function' && !capsInFlight) {
+      try {
+        const res = speechProvider.getCapabilities();
+        if (res && typeof res.then === 'function') {
+          capsInFlight = true;
+          Promise.resolve(res)
+            .then((data) => {
+              if (data && typeof data === 'object') {
+                localCapsCache = { data, expiresAt: nowImpl() + CAPABILITIES_CACHE_TTL_MS };
+              }
+            })
+            .catch(() => {})
+            .finally(() => { capsInFlight = false; });
+        } else if (res && typeof res === 'object') {
+          localCapsCache = { data: res, expiresAt: nowImpl() + CAPABILITIES_CACHE_TTL_MS };
+          return res;
+        }
+      } catch {
+        capsInFlight = false;
+      }
+    }
+    return stale;
+  };
 
   const resolveBackend = () => {
     if (!enabled || typeof WebSocketImpl !== 'function') return '';
     const asr = typeof speechProvider?.getAsrProvider === 'function' ? String(speechProvider.getAsrProvider() || '').trim().toLowerCase() : '';
-    const hasHubToken = typeof speechProvider?.issueToken === 'function';
+    const hubTokenAvailable = hasHubToken();
     const hasLocalVolc = Boolean(volcCfg.apiKey);
     if (asr === 'volcengine') {
-      return (hasLocalVolc || hasHubToken) ? 'volcengine' : '';
+      return (hubTokenAvailable || hasLocalVolc) ? 'volcengine' : '';
     }
     if (asr === 'azure') {
-      return hasHubToken ? 'azure' : '';
+      return hubTokenAvailable ? 'azure' : '';
     }
-    // In auto mode, prefer direct Volcengine Realtime ASR when a local API key is explicitly configured.
-    if (hasLocalVolc) return 'volcengine';
-    return hasHubToken ? 'azure' : '';
+    // Vault-first in auto mode: do NOT let a stray local Volcengine key hijack Hub Capability Vault.
+    if (hubTokenAvailable) {
+      const caps = getCachedCapabilities();
+      if (caps) {
+        const picked = pickRealtimeBackendFromCapabilities(caps);
+        if (picked !== null) return picked;
+      }
+      return 'azure';
+    }
+    return hasLocalVolc ? 'volcengine' : '';
   };
 
   const isAvailable = () => Boolean(resolveBackend());
@@ -114,37 +217,55 @@ export function createStreamingAsrManager({
           tokenCache = { token, region, expiresAt: nowImpl() + ttlSec * 1000 };
           return tokenCache;
         })
+        .catch((err) => {
+          if (isAuthErrorSignal({ status: toPositiveInt(err?.status), upstreamStatus: toPositiveInt(err?.upstreamStatus), message: err?.message })) {
+            tokenCache = null;
+          }
+          throw err;
+        })
         .finally(() => { tokenInFlight = null; });
     }
     return tokenInFlight;
   }
 
   async function getVolcengineAuth() {
+    if (hasHubToken()) {
+      if (volcTokenCache?.token && nowImpl() < volcTokenCache.expiresAt - TOKEN_REFRESH_MARGIN_MS) {
+        return volcTokenCache;
+      }
+      if (!volcTokenInFlight) {
+        volcTokenInFlight = Promise.resolve()
+          .then(() => speechProvider.issueToken({ provider: 'volcengine' }))
+          .then((res) => {
+            const token = String(res?.token || '').trim();
+            if (!token) throw new Error('Volcengine speech token response missing token.');
+            const rawTtl = Number(res?.expiresInSeconds);
+            const ttlSec = Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : DEFAULT_TOKEN_TTL_SECONDS;
+            volcTokenCache = {
+              token,
+              endpoint: String(res?.endpoint || volcCfg.endpoint || '').trim(),
+              model: String(res?.model || volcCfg.model || '').trim(),
+              expiresAt: nowImpl() + ttlSec * 1000,
+            };
+            return volcTokenCache;
+          })
+          .catch((err) => {
+            if (isAuthErrorSignal({ status: toPositiveInt(err?.status), upstreamStatus: toPositiveInt(err?.upstreamStatus), message: err?.message })) {
+              volcTokenCache = null;
+            }
+            throw err;
+          })
+          .finally(() => { volcTokenInFlight = null; });
+      }
+      return volcTokenInFlight;
+    }
     if (volcCfg.apiKey) {
       return { apiKey: volcCfg.apiKey, endpoint: volcCfg.endpoint, model: volcCfg.model };
     }
-    if (volcTokenCache?.token && nowImpl() < volcTokenCache.expiresAt - TOKEN_REFRESH_MARGIN_MS) {
-      return volcTokenCache;
-    }
-    if (!volcTokenInFlight) {
-      volcTokenInFlight = Promise.resolve()
-        .then(() => speechProvider.issueToken({ provider: 'volcengine' }))
-        .then((res) => {
-          const token = String(res?.token || '').trim();
-          if (!token) throw new Error('Volcengine speech token response missing token.');
-          const rawTtl = Number(res?.expiresInSeconds);
-          const ttlSec = Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : DEFAULT_TOKEN_TTL_SECONDS;
-          volcTokenCache = {
-            token,
-            endpoint: String(res?.endpoint || volcCfg.endpoint || '').trim(),
-            model: String(res?.model || volcCfg.model || '').trim(),
-            expiresAt: nowImpl() + ttlSec * 1000,
-          };
-          return volcTokenCache;
-        })
-        .finally(() => { volcTokenInFlight = null; });
-    }
-    return volcTokenInFlight;
+    const err = new Error('Volcengine speech token is not configured.');
+    err.code = 'SPEECH_NOT_CONFIGURED';
+    err.provider = 'volcengine';
+    throw err;
   }
 
   function startSession(device, { onPartial = null } = {}) {
@@ -155,6 +276,7 @@ export function createStreamingAsrManager({
         device,
         config: volcCfg,
         resolveAuth: getVolcengineAuth,
+        onAuthFailure: () => { volcTokenCache = null; },
         audioCodec,
         preprocessPcm16,
         createChunkPreprocessState,
@@ -176,6 +298,7 @@ export function createStreamingAsrManager({
 
     let ws = null, wsReady = false, aborted = false, closed = false, turnEnded = false, eofSent = false;
     let failedReason = '', lastPartial = '', partialsCount = 0, partialFlickerCount = 0, audioBytes = 0, finishWaiter = null;
+    let errorStatus = null, errorUpstreamStatus = null, errorCode = '', errorProvider = 'azure', errorHint = '', errorMessage = '';
     let connectMs = null, firstAudioSentAt = null, firstPartialAt = null, finishCalledAt = null, finalReceivedAt = null;
     let decodeChain = Promise.resolve();
     const pendingRawChunks = [], outboundFrames = [], finalParts = [];
@@ -192,8 +315,28 @@ export function createStreamingAsrManager({
       wsReady = false;
       try { ws?.close?.(); } catch { /* ignore */ }
     };
-    const failSession = (reason) => {
-      if (!failedReason) failedReason = String(reason || 'streaming_asr_error');
+    const recordErrorMeta = (detail, meta = {}) => {
+      const cleanDetail = String(detail || '').trim();
+      if (cleanDetail && (!errorMessage || errorMessage === 'ws_error' || errorMessage === 'ws_closed')) {
+        errorMessage = cleanDetail;
+      }
+      const cleanCode = String(meta.code || meta.errorCode || '').trim();
+      if (cleanCode && !errorCode) errorCode = cleanCode;
+      const st = toPositiveInt(meta.status);
+      if (st !== null && errorStatus === null) errorStatus = st;
+      const up = toPositiveInt(meta.upstreamStatus);
+      if (up !== null && errorUpstreamStatus === null) errorUpstreamStatus = up;
+      const cleanProvider = String(meta.provider || '').trim().toLowerCase().replace(/-ws$/, '');
+      if (cleanProvider) errorProvider = cleanProvider;
+      const cleanHint = String(meta.hint || '').trim();
+      if (cleanHint && !errorHint) errorHint = cleanHint;
+    };
+    const failSession = (reason, meta = {}) => {
+      const cleanReason = String(reason || 'streaming_asr_error').trim();
+      recordErrorMeta(cleanReason, meta);
+      if (!failedReason || failedReason === 'ws_error' || failedReason === 'ws_closed') {
+        failedReason = errorMessage || cleanReason || 'streaming_asr_error';
+      }
       closeWsSafely();
       resolveWaiter();
     };
@@ -287,20 +430,65 @@ export function createStreamingAsrManager({
             }
           },
           error: (err) => {
-            const msg = err?.message || err?.error?.message || 'ws_error';
-            logger?.warn?.(`[stackchan-gateway] streaming ASR WS error: ${msg}`);
-            failSession(msg);
+            const rawErr = err?.error && typeof err.error === 'object' ? err.error : err;
+            const rawMsg = String(rawErr?.message || err?.message || '').trim();
+            const errCode = String(rawErr?.code || err?.code || '').trim();
+            const upStatus = toPositiveInt(rawErr?.statusCode ?? rawErr?.status ?? err?.statusCode ?? err?.status)
+              ?? extractHttpStatusFromText(rawMsg);
+            const detail = rawMsg || (errCode ? `ws_error (${errCode})` : 'ws_error');
+            if (isAuthErrorSignal({ upstreamStatus: upStatus, message: detail })) {
+              tokenCache = null;
+            }
+            logger?.warn?.(`[stackchan-gateway] streaming ASR WS error: ${detail}`);
+            failSession(detail, { code: errCode, upstreamStatus: upStatus, provider: 'azure' });
           },
-          close: () => {
+          close: (evtOrCode, maybeReason) => {
             closed = true;
             wsReady = false;
-            if (!turnEnded && !aborted && !failedReason) failedReason = 'ws_closed';
+            const closeCode = typeof evtOrCode === 'number'
+              ? evtOrCode
+              : toPositiveInt(evtOrCode?.code);
+            const rawReason = typeof evtOrCode === 'number'
+              ? (Buffer.isBuffer(maybeReason) ? maybeReason.toString('utf8') : String(maybeReason || ''))
+              : String(evtOrCode?.reason || '');
+            const closeReason = rawReason.trim();
+            const hasRichClose = Boolean(closeReason || (closeCode && closeCode !== 1000 && closeCode !== 1005));
+            if (!turnEnded && !aborted && (!failedReason || (failedReason === 'ws_error' && hasRichClose))) {
+              let detail = (errorMessage && errorMessage !== 'ws_error') ? errorMessage : '';
+              if (!detail) {
+                if (closeCode && closeCode !== 1000 && closeCode !== 1005) {
+                  detail = closeReason ? `ws_closed (${closeCode}: ${closeReason})` : `ws_closed (${closeCode})`;
+                } else if (closeReason) {
+                  detail = `ws_closed (${closeReason})`;
+                } else {
+                  detail = 'ws_closed';
+                }
+              }
+              const inferredStatus = extractHttpStatusFromText(closeReason);
+              const code = errorCode || (closeCode && closeCode !== 1000 && closeCode !== 1005 ? `ws_${closeCode}` : '');
+              if (isAuthErrorSignal({ upstreamStatus: inferredStatus, closeCode, message: `${detail} ${closeReason}` })) {
+                tokenCache = null;
+              }
+              recordErrorMeta(detail, { code, upstreamStatus: inferredStatus, provider: 'azure' });
+              failedReason = errorMessage || detail;
+            }
             resolveWaiter();
           },
         });
       } catch (err) {
         logger?.warn?.(`[stackchan-gateway] streaming ASR connect failed: ${err?.message || err}`);
-        failSession(err?.message || 'connect_failed');
+        const st = toPositiveInt(err?.status);
+        const up = toPositiveInt(err?.upstreamStatus);
+        if (isAuthErrorSignal({ status: st, upstreamStatus: up, message: err?.message })) {
+          tokenCache = null;
+        }
+        failSession(err?.message || 'connect_failed', {
+          code: err?.code,
+          status: st,
+          upstreamStatus: up,
+          provider: err?.provider || 'azure',
+          hint: err?.hint,
+        });
       }
     };
 
@@ -368,15 +556,24 @@ export function createStreamingAsrManager({
       if (aborted) return { ok: false, text: '', provider: 'azure-ws', partialsCount, usedStreaming: true, reason: 'aborted', metrics: buildAzureMetrics({ ok: false, text: '', reason: 'aborted' }) };
       const text = finalParts.join('').trim();
       if (text) return { ok: true, text, provider: 'azure-ws', model: `azure-ws-v1:${language}`, partialsCount, usedStreaming: true, metrics: buildAzureMetrics({ ok: true, text }) };
-      const reason = failedReason || (lastPartial ? 'no_final_phrase' : 'empty_transcript');
+      const hasError = Boolean(failedReason || errorMessage || errorCode || errorStatus !== null || errorUpstreamStatus !== null);
+      const reason = failedReason || errorMessage || (lastPartial ? 'no_final_phrase' : 'empty_transcript');
+      const errorDetail = (errorMessage && errorMessage !== 'ws_error') ? errorMessage : (failedReason || errorMessage || reason);
       return {
         ok: false,
         text: '',
-        provider: 'azure-ws',
+        provider: hasError ? (errorProvider || 'azure') : 'azure-ws',
         model: `azure-ws-v1:${language}`,
         partialsCount,
         usedStreaming: true,
         reason,
+        ...(hasError ? {
+          error: errorDetail,
+          ...(errorCode ? { code: errorCode, errorCode } : {}),
+          ...(errorStatus !== null ? { status: errorStatus } : {}),
+          ...(errorUpstreamStatus !== null ? { upstreamStatus: errorUpstreamStatus } : {}),
+          ...(errorHint ? { hint: errorHint } : {}),
+        } : {}),
         metrics: buildAzureMetrics({ ok: false, text: '', reason }),
       };
     };
@@ -390,8 +587,8 @@ export function createStreamingAsrManager({
       resolveWaiter();
     };
 
-    return { requestId, connectionId, pushChunk, flush, finish, abort };
+    return { requestId, connectionId, backend: 'azure', pushChunk, flush, finish, abort };
   }
 
-  return { isAvailable, resolveBackend, startSession };
+  return { isAvailable, resolveBackend, invalidateToken, startSession };
 }

@@ -1210,5 +1210,90 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
   }
 });
 
+test('sanitizeDeviceDiagnostics preserves structured non-clobbering lastSttError, lastTtsError, and lastTurnError alongside lastError', async () => {
+  const { sanitizeDeviceDiagnostics } = require('../src/lib/deviceRelayProjection');
+  const now = Date.parse('2026-12-28T05:00:00.000Z');
+  const store = new MemoryStore();
+
+  const rawDiagnostics = {
+    lastDiagnostics: {
+      lastSttAt: '2026-12-28T04:59:10.000Z',
+      lastVadReason: 'silence',
+      lastVadMethod: 'silero',
+      lastDenoiseMs: 12,
+      lastError: 'legacy summary error',
+      lastSttError: {
+        stage: 'stt',
+        provider: 'azure',
+        status: 502,
+        upstreamStatus: 401,
+        code: 'SPEECH_UPSTREAM_ERROR',
+        message: 'Azure Fast STT HTTP 401',
+        userMessage: '语音识别密钥无效',
+        hint: '请前往设置检查 Azure Speech 密钥',
+        at: '2026-12-28T04:59:10.000Z',
+        extraIgnored: 'should-not-pass',
+      },
+      lastTtsError: {
+        stage: 'tts',
+        provider: 'volcengine',
+        status: 503,
+        upstreamStatus: 403,
+        code: '45000030',
+        message: 'resource not granted',
+        userMessage: '未开通火山大模型 TTS',
+        hint: '请切换 Azure TTS',
+        at: '2026-12-28T04:59:20.000Z',
+      },
+      lastTurnError: 'turn timed out after 30s',
+    },
+  };
+
+  const sanitized = sanitizeDeviceDiagnostics(rawDiagnostics);
+  assert.equal(sanitized.lastDiagnostics.lastError, 'legacy summary error');
+  assert.deepEqual(sanitized.lastDiagnostics.lastSttError, {
+    stage: 'stt',
+    provider: 'azure',
+    status: 502,
+    upstreamStatus: 401,
+    code: 'SPEECH_UPSTREAM_ERROR',
+    message: 'Azure Fast STT HTTP 401',
+    userMessage: '语音识别密钥无效',
+    hint: '请前往设置检查 Azure Speech 密钥',
+    at: '2026-12-28T04:59:10.000Z',
+  });
+  assert.deepEqual(sanitized.lastDiagnostics.lastTtsError, {
+    stage: 'tts',
+    provider: 'volcengine',
+    status: 503,
+    upstreamStatus: 403,
+    code: '45000030',
+    message: 'resource not granted',
+    userMessage: '未开通火山大模型 TTS',
+    hint: '请切换 Azure TTS',
+    at: '2026-12-28T04:59:20.000Z',
+  });
+  assert.equal(sanitized.lastDiagnostics.lastTurnError, 'turn timed out after 30s');
+
+  // Verify roundtrip via heartbeat + projectLogicalDevices
+  await recordDeviceHeartbeat(store, {
+    hostId: 'dell-relay',
+    now,
+    body: {
+      deviceId: 'stackchan-dell',
+      displayName: 'StackChan (dell LAN)',
+      kind: 'stackchan',
+      role: 'relay',
+      lanUrl: 'http://192.168.1.50:18790',
+      connectedHardware: [{ id: 'esp32-1', mode: 'auto', listening: false, lastSeenAt: new Date(now).toISOString() }],
+      diagnostics: rawDiagnostics,
+    },
+  });
+  const projected = projectLogicalDevices(await listDevices(store, { now }));
+  assert.deepEqual(projected.devices[0].diagnostics.lastDiagnostics.lastSttError, sanitized.lastDiagnostics.lastSttError);
+  assert.deepEqual(projected.devices[0].diagnostics.lastDiagnostics.lastTtsError, sanitized.lastDiagnostics.lastTtsError);
+  assert.equal(projected.devices[0].diagnostics.lastDiagnostics.lastTurnError, 'turn timed out after 30s');
+});
+
 
 

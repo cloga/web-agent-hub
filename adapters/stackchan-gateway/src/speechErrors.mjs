@@ -1,0 +1,304 @@
+function sanitizeSnippet(value, maxLen = 240) {
+  return String(value ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function toPositiveInt(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
+}
+
+function normalizeProvider(raw) {
+  const s = String(raw || '').trim().toLowerCase().replace(/-ws$/, '');
+  if (!s || s === 'auto' || s === 'mock') return '';
+  return s;
+}
+
+function inferProvider(explicit, message = '') {
+  const direct = normalizeProvider(explicit);
+  if (direct === 'azure' || direct === 'volcengine') return direct;
+  const text = String(message || '');
+  if (/volcengine|bytedance|openspeech|45000030|seed-asr|火山|豆包/i.test(text)) return 'volcengine';
+  if (/azure|speech\.microsoft\.com|微软/i.test(text)) return 'azure';
+  return direct;
+}
+
+function sanitizeTag(message) {
+  const clean = sanitizeSnippet(message, 40).replace(/[()[\]{}]/g, '').trim();
+  if (!clean) return 'ERR';
+  const token = clean.match(/[A-Z][A-Z0-9_]{2,20}|\b[45]\d{2}\b|\b\d{6,10}\b/);
+  if (token) return token[0];
+  return clean.slice(0, 16);
+}
+
+function clampUserMessage(text, maxChars = 48) {
+  const s = String(text || '').trim();
+  if (s.length <= maxChars) return s;
+  return `${s.slice(0, maxChars - 1)}…`;
+}
+
+function formatFallbackMessage(stageLabel, providerTag, statusOrCode, suffix = '，请查看设备诊断。') {
+  const prefix = `${stageLabel}失败(`;
+  const closing = `)${suffix}`;
+  const budget = Math.max(4, 48 - prefix.length - closing.length);
+  const combined = [providerTag, String(statusOrCode || '').trim()].filter(Boolean).join(' ') || 'ERR';
+  const trimmed = combined.length > budget ? combined.slice(0, budget).trim() : combined;
+  return `${prefix}${trimmed}${closing}`;
+}
+
+export function parseHubErrorResponse(status, rawText, { defaultProvider = '', operation = '' } = {}) {
+  const httpStatus = toPositiveInt(status);
+  const raw = String(rawText ?? '');
+  let parsed = null;
+  if (raw.trim()) {
+    try {
+      const candidate = JSON.parse(raw);
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        parsed = candidate;
+      }
+    } catch {
+      parsed = null;
+    }
+  }
+
+  const code = String(parsed?.code || '').trim();
+  const provider = normalizeProvider(parsed?.provider || defaultProvider || '');
+  const upstreamStatus = toPositiveInt(parsed?.upstreamStatus);
+  const hint = sanitizeSnippet(parsed?.hint || '', 240);
+  const detail = sanitizeSnippet(
+    parsed?.error || parsed?.message || (parsed ? '' : raw) || `HTTP ${httpStatus || 'error'}`,
+    240,
+  );
+  const op = String(operation || '').trim();
+  const prefix = op ? `${op} failed` : 'Hub request failed';
+  const statusPart = httpStatus ? ` (${httpStatus})` : '';
+  const codePart = code ? ` [${code}]` : '';
+
+  const err = new Error(`${prefix}${statusPart}${codePart}: ${detail}`);
+  err.status = httpStatus;
+  err.upstreamStatus = upstreamStatus;
+  err.code = code;
+  err.provider = provider;
+  err.hint = hint;
+  err.operation = op;
+  return err;
+}
+
+export function classifySpeechError(err, { stage = 'stt', provider = '' } = {}) {
+  const normStage = String(stage || 'stt').trim().toLowerCase() || 'stt';
+  const rawMessage = typeof err === 'string'
+    ? err
+    : String(err?.message || err?.error || err?.reason || '').trim();
+  const message = sanitizeSnippet(rawMessage || 'Unknown speech error', 240);
+  const status = toPositiveInt(err?.status ?? err?.statusCode);
+  const upstreamStatus = toPositiveInt(err?.upstreamStatus);
+  const code = String(err?.code || err?.errorCode || '').trim();
+  const upperCode = code.toUpperCase();
+  const hint = sanitizeSnippet(err?.hint || '', 240);
+  const errName = String(err?.name || '').trim();
+  const reasonStr = String(err?.reason || '').trim();
+  let normProvider = inferProvider(err?.provider || provider, message);
+
+  const stageLabel = normStage === 'tts' ? '语音播报' : (normStage === 'token' ? '语音鉴权' : '语音识别');
+  const getProviderName = (p) => (p === 'azure' ? 'Azure 语音' : (p === 'volcengine' ? '火山语音' : '语音服务'));
+  const getProviderShort = (p) => (p === 'azure' ? 'Azure ' : (p === 'volcengine' ? '火山' : ''));
+  const getProviderTag = (p) => (p === 'azure' ? 'Azure' : (p === 'volcengine' ? '火山' : ''));
+
+  const msgAuthMatch = message.match(/(?:status|http|\(|response:?)\s*(401|403)\b/i);
+  const msgAuthStatus = msgAuthMatch ? Number(msgAuthMatch[1]) : null;
+
+  let userMessage = '';
+  let defaultHint = '';
+
+  if ((status === 401 || status === 403) && !upstreamStatus && upperCode !== 'SPEECH_UPSTREAM_ERROR') {
+    userMessage = `网关 Hub 鉴权失败(${status})，请检查宿主机 Token。`;
+    defaultHint = 'Verify HUB_HOST_TOKEN on the StackChan gateway host.';
+  } else if (
+    code === '45000030'
+    || /45000030/.test(message)
+    || /not\s+granted/i.test(message)
+    || /not\s+granted/i.test(hint)
+  ) {
+    normProvider = normProvider || 'volcengine';
+    userMessage = '火山语音资源未开通(45000030)，请检查控制台权限。';
+    defaultHint = 'Grant the requested Volcengine speech resource in the Volcengine console.';
+  } else if (
+    (normProvider === 'azure' && (upstreamStatus === 401 || upstreamStatus === 403 || msgAuthStatus === 401 || msgAuthStatus === 403))
+    || (!normProvider && (upstreamStatus === 401 || upstreamStatus === 403))
+  ) {
+    normProvider = normProvider || 'azure';
+    const st = (upstreamStatus === 401 || upstreamStatus === 403) ? upstreamStatus : msgAuthStatus;
+    userMessage = `Azure 语音密钥无效(${st})，请在能力密钥库重新配置。`;
+    defaultHint = 'Reconfigure Azure Speech key and region in Capability Vault.';
+  } else if (
+    normProvider === 'volcengine'
+    && (upstreamStatus === 401 || upstreamStatus === 403 || msgAuthStatus === 401 || msgAuthStatus === 403)
+  ) {
+    const st = (upstreamStatus === 401 || upstreamStatus === 403) ? upstreamStatus : msgAuthStatus;
+    userMessage = `火山语音密钥无效(${st})，请在能力密钥库重新配置。`;
+    defaultHint = 'Reconfigure Volcengine API key in Capability Vault.';
+  } else if (
+    upperCode === 'INVALID_VALUE'
+    || upperCode === 'INVALID_REQUEST_ERROR'
+    || upperCode === 'SESSION_FAILED'
+    || /invalid_value|invalid_request_error|session\.failed|noise_suppression/i.test(message)
+  ) {
+    normProvider = normProvider || 'volcengine';
+    const matchedCode = code || message.match(/invalid_request_error|invalid_value|session_failed/i)?.[0] || 'session_failed';
+    const paramCode = String(matchedCode).slice(0, 24);
+    userMessage = `火山实时识别参数被拒(${paramCode})，请查看诊断日志。`;
+    defaultHint = 'Inspect Volcengine Realtime ASR session.create parameters in gateway diagnostics.';
+  } else if (
+    upperCode === 'SPEECH_NOT_CONFIGURED'
+    || upperCode === 'SPEECH_CAPABILITY_UNAVAILABLE'
+    || /not configured|missing_api_key/i.test(message)
+  ) {
+    userMessage = `${getProviderName(normProvider)}尚未配置或未通过验真，请前往能力密钥库设置。`;
+    defaultHint = 'Configure and validate speech credentials in Capability Vault.';
+  } else if (
+    upperCode === 'VAULT_SECRET_MISSING'
+    || upperCode === 'VAULT_READ_FAILED'
+    || upperCode.startsWith('VAULT_')
+  ) {
+    const vaultCode = (code || 'VAULT_ERROR').slice(0, 22);
+    userMessage = `云端能力密钥库不可用(${vaultCode})，请检查云端配置。`;
+    defaultHint = 'Check Hub Capability Vault encryption key and storage configuration.';
+  } else if (upperCode === 'UNSUPPORTED_OPERATION') {
+    userMessage = `${getProviderName(normProvider)}不支持当前语音模式，请在设备面板切换引擎。`;
+    defaultHint = 'Switch ASR/TTS engine in Device Control panel.';
+  } else if (
+    errName === 'AbortError'
+    || upperCode === 'ETIMEDOUT'
+    || reasonStr === 'timeout'
+    || /timed?\s*out|\btimeout\b|ETIMEDOUT/i.test(message)
+  ) {
+    userMessage = `${getProviderShort(normProvider)}语音服务超时，请稍后再试。`;
+    defaultHint = 'Speech service timed out; retry or inspect outbound network latency.';
+  } else if (
+    upperCode === 'DECODE_FAILED'
+    || /decode_failed|ffmpeg|opus.*decode|audio.*decode/i.test(message)
+  ) {
+    userMessage = '本地音频解码失败，请检查网关 ffmpeg。';
+    defaultHint = 'Verify ffmpeg and audio codec availability on the StackChan gateway host.';
+  } else if (
+    ['ENOTFOUND', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH'].includes(upperCode)
+    || /ENOTFOUND|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|fetch failed|ws_error|ws_closed|connect_failed|network/i.test(message)
+  ) {
+    userMessage = `无法连接${getProviderShort(normProvider)}语音服务，请检查网络或配置。`;
+    defaultHint = 'Check outbound network connectivity and speech endpoint configuration.';
+  } else {
+    const statusOrCode = upstreamStatus || status || code || reasonStr || sanitizeTag(message) || 'ERR';
+    userMessage = formatFallbackMessage(stageLabel, getProviderTag(normProvider), statusOrCode);
+    defaultHint = 'Inspect device diagnostics and gateway logs for the full speech error.';
+  }
+
+  userMessage = clampUserMessage(userMessage, 48);
+  const httpTag = upstreamStatus || status || '';
+  const redundantCodes = new Set(['SPEECH_UPSTREAM_ERROR', 'SPEECH_ERROR', 'UNAUTHORIZED', 'FORBIDDEN']);
+  const distinctCode = code && !redundantCodes.has(upperCode) && String(code) !== String(httpTag) ? code : '';
+  const badgeStatus = httpTag && distinctCode ? `${httpTag}/${distinctCode}` : (httpTag || distinctCode || '');
+  const badgeProvider = normProvider || 'speech';
+  const summary = sanitizeSnippet(
+    `[${normStage.toUpperCase()}:${badgeProvider}${badgeStatus ? ` ${badgeStatus}` : ''}] ${message}`,
+    200,
+  );
+
+  return {
+    stage: normStage,
+    provider: normProvider,
+    status,
+    upstreamStatus,
+    code,
+    message,
+    hint: hint || defaultHint,
+    userMessage,
+    summary,
+    at: new Date().toISOString(),
+  };
+}
+
+export function formatTurnError(err, { sessionId = '', hostId = '' } = {}) {
+  const status = toPositiveInt(err?.status ?? err?.statusCode);
+  const code = String(err?.code || err?.data?.code || '').trim();
+  const upperCode = code.toUpperCase();
+  const rawMessage = typeof err === 'string' ? err : String(err?.message || '').trim();
+  const message = sanitizeSnippet(rawMessage || 'Agent turn failed', 240);
+  const hint = sanitizeSnippet(err?.hint || err?.data?.hint || '', 240);
+  const errName = String(err?.name || '').trim();
+  const cleanSessionId = String(sessionId || '').trim();
+  const cleanHostId = String(hostId || '').trim();
+
+  let userMessage = '';
+  let defaultHint = '';
+
+  if (
+    upperCode === 'HOST_OFFLINE'
+    || /host.*offline|\boffline\b|离线|worker.*not connected|no.*online.*host/i.test(message)
+  ) {
+    const shortHost = cleanHostId ? `(${cleanHostId.slice(0, 14)})` : '';
+    userMessage = `目标宿主机${shortHost}已离线，请检查算力节点状态。`;
+    defaultHint = 'Check host worker connectivity in Web Agent Hub.';
+  } else if (
+    status === 404
+    || upperCode === 'SESSION_NOT_FOUND'
+    || /session.*not found|找不到会话/i.test(message)
+  ) {
+    userMessage = '绑定的会话不存在(404)，请重新绑定或新开对话。';
+    defaultHint = 'Rebind the session in Device Control or say 新开对话.';
+  } else if (status === 401 || status === 403) {
+    userMessage = `网关 Hub 鉴权失败(${status})，请检查宿主机 Token。`;
+    defaultHint = 'Verify HUB_HOST_TOKEN / Hub authentication credentials.';
+  } else if (
+    errName === 'AbortError'
+    || upperCode === 'ETIMEDOUT'
+    || /timed?\s*out|\btimeout\b|ETIMEDOUT/i.test(message)
+  ) {
+    userMessage = '助手响应超时，请稍后再试或检查宿主机负载。';
+    defaultHint = 'Agent turn timed out waiting for Hub reply.';
+  } else if (status === 502 || status === 503 || status === 504) {
+    userMessage = `云端 Hub 暂时不可用(${status})，请稍后再试。`;
+    defaultHint = 'Hub API returned a transient gateway error; retry shortly.';
+  } else if (
+    ['ENOTFOUND', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH'].includes(upperCode)
+    || /ENOTFOUND|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|fetch failed|network/i.test(message)
+  ) {
+    userMessage = '无法连接云端 Hub，请检查网关网络。';
+    defaultHint = 'Verify outbound network connectivity from StackChan gateway to Hub.';
+  } else {
+    const tag = String(status || code || sanitizeTag(message) || 'ERR').slice(0, 20);
+    userMessage = `助手处理失败(${tag})，请查看设备诊断。`;
+    defaultHint = 'Inspect device diagnostics and Hub session logs for details.';
+  }
+
+  userMessage = clampUserMessage(userMessage, 48);
+  const badgeTag = status || code || 'ERR';
+  const summary = sanitizeSnippet(`[TURN:hub ${badgeTag}] ${message}`, 200);
+
+  return {
+    stage: 'turn',
+    provider: 'hub',
+    status,
+    code,
+    message,
+    userMessage,
+    hint: hint || defaultHint,
+    summary,
+    ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+    ...(cleanHostId ? { hostId: cleanHostId } : {}),
+    at: new Date().toISOString(),
+  };
+}
+
+export function syncDiagnosticsLastError(lastDiagnostics) {
+  if (!lastDiagnostics || typeof lastDiagnostics !== 'object') return '';
+  const next = lastDiagnostics.lastSttError?.summary
+    || lastDiagnostics.lastTurnError?.summary
+    || lastDiagnostics.lastTtsError?.summary
+    || '';
+  lastDiagnostics.lastError = next;
+  return next;
+}

@@ -390,10 +390,12 @@ test('buildAzureTtsSsml escapes XML and allowlists neural voice names', () => {
   assert.ok(injected.includes('zh-CN-XiaochenNeural'));
 });
 
-test('handleGameTts returns 503 when unconfigured and streams audio/mpeg when Azure Speech is configured', async () => {
+test('handleGameTts reads strictly from Capability Vault, rejects env-only with 503, and streams audio/mpeg when Vault has azure_speech', async () => {
+  const { encryptFields } = require('../src/lib/capabilityVault');
   const prevSecret = process.env.HUB_SESSION_SECRET;
   const prevOwner = process.env.HUB_OWNER_GITHUB_LOGIN;
-  process.env.HUB_SESSION_SECRET = 'test-game-tts-session-secret-123456';
+  const secret = 'test-game-tts-session-secret-123456';
+  process.env.HUB_SESSION_SECRET = secret;
   process.env.HUB_OWNER_GITHUB_LOGIN = 'example-owner';
   const mem = new MemoryStore();
   resetStoreForTest(mem);
@@ -416,18 +418,54 @@ test('handleGameTts returns 503 when unconfigured and streams audio/mpeg when Az
       async json() { return body; },
     });
 
-    const unconfigured = await handleGameTts(makeReq({ text: '你好' }), { env: {} });
+    // Vault empty EVEN WITH HUB_AZURE_SPEECH_KEY env var -> 503 TTS_NOT_CONFIGURED + Vault hint
+    const envOnly = {
+      HUB_SESSION_SECRET: secret,
+      HUB_AZURE_SPEECH_KEY: 'ignored-process-env-key',
+      HUB_AZURE_SPEECH_REGION: 'eastus',
+    };
+    const unconfigured = await handleGameTts(makeReq({ text: '你好' }), { env: envOnly });
     assert.equal(unconfigured.status, 503);
     assert.equal(unconfigured.jsonBody.code, 'TTS_NOT_CONFIGURED');
+    assert.match(unconfigured.jsonBody.hint, /云能力密钥/);
+
+    // GET /api/games reports ttsEnabled: false when Vault is empty
+    const listBefore = await handleListGames({
+      url: 'http://localhost/api/games',
+      headers: new Headers({ cookie: `hub_session=${cookie}` }),
+    });
+    assert.equal(listBefore.status, 200);
+    assert.equal(listBefore.jsonBody.ttsEnabled, false);
+
+    // Seed azure_speech into Capability Vault
+    await mem.saveCapabilityVault(undefined, {
+      keys: {
+        azure_speech: {
+          keyId: 'azure_speech',
+          encrypted: encryptFields({ key: 'vault-game-speech-key', region: 'eastus' }, secret),
+          updatedAt: '2026-12-28T10:00:00.000Z',
+          updatedBy: 'owner',
+        },
+      },
+    });
+
+    const listAfter = await handleListGames({
+      url: 'http://localhost/api/games',
+      headers: new Headers({ cookie: `hub_session=${cookie}` }),
+    });
+    assert.equal(listAfter.status, 200);
+    assert.equal(listAfter.jsonBody.ttsEnabled, true);
 
     let capturedUrl = '';
+    let capturedKey = '';
     let capturedBody = '';
     const okRes = await handleGameTts(
       makeReq({ text: '夏天吃很甜', seatId: game.seats[0].seatId }),
       {
-        env: { HUB_AZURE_SPEECH_KEY: 'test-speech-key', HUB_AZURE_SPEECH_REGION: 'eastus' },
+        env: { HUB_SESSION_SECRET: secret },
         fetchImpl: async (url, init) => {
           capturedUrl = url;
+          capturedKey = init.headers['Ocp-Apim-Subscription-Key'];
           capturedBody = init.body;
           return {
             ok: true,
@@ -440,8 +478,22 @@ test('handleGameTts returns 503 when unconfigured and streams audio/mpeg when Az
     assert.equal(okRes.status, 200);
     assert.equal(okRes.headers['Content-Type'], 'audio/mpeg');
     assert.equal(capturedUrl, 'https://eastus.tts.speech.microsoft.com/cognitiveservices/v1');
+    assert.equal(capturedKey, 'vault-game-speech-key');
     assert.ok(capturedBody.includes(game.seats[0].voice));
     assert.equal(Buffer.isBuffer(okRes.body), true);
+
+    // Upstream 401 returns rich Chinese error with upstreamStatus & Vault hint
+    const errRes = await handleGameTts(
+      makeReq({ text: '错误测试' }),
+      {
+        env: { HUB_SESSION_SECRET: secret },
+        fetchImpl: async () => ({ ok: false, status: 401, async text() { return 'Invalid key'; } }),
+      },
+    );
+    assert.equal(errRes.status, 502);
+    assert.equal(errRes.jsonBody.upstreamStatus, 401);
+    assert.match(errRes.jsonBody.error, /HTTP 401/);
+    assert.match(errRes.jsonBody.hint, /云能力密钥/);
   } finally {
     resetStoreForTest(null);
     if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET;

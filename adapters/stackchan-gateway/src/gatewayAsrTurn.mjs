@@ -1,0 +1,387 @@
+import { STACKCHAN_MSG, encodeStackChanFrame, buildSttMessage, buildEmotionMessage } from './protocol.mjs';
+import { parseSpeechVoiceCommand } from './speech.mjs';
+import { classifySpeechError, formatTurnError, syncDiagnosticsLastError } from './speechErrors.mjs';
+import { parseStageVoiceControl } from './stageHub.mjs';
+import { prepareUplinkWav } from './audioCodec.mjs';
+import { recordGatewayAsrTurn } from './asrTelemetry.mjs';
+import { buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
+import {
+  parseLayer1VoiceCommand,
+  executeLayer1VoiceCommand,
+  dispatchTurnWithPhaseFollow,
+  maybeAutoRolloverAfterTurn,
+} from './voiceCommands.mjs';
+
+function toStreamError(err, res, fallbackProvider) {
+  if (err instanceof Error) {
+    if (!err.provider && fallbackProvider) err.provider = fallbackProvider;
+    return err;
+  }
+  const detail = String(res?.error || res?.reason || err || 'Streaming ASR failed').trim();
+  const e = new Error(detail);
+  const code = String(res?.errorCode || res?.code || '').trim();
+  if (code) e.code = code;
+  if (res?.status !== undefined && res?.status !== null && Number.isFinite(Number(res.status))) e.status = Number(res.status);
+  if (res?.upstreamStatus !== undefined && res?.upstreamStatus !== null && Number.isFinite(Number(res.upstreamStatus))) e.upstreamStatus = Number(res.upstreamStatus);
+  if (res?.hint) e.hint = String(res.hint);
+  e.provider = String(res?.provider || fallbackProvider || '').trim().toLowerCase().replace(/-ws$/, '');
+  return e;
+}
+
+function isEmptyStreamSilence(res, err) {
+  if (err || !res) return false;
+  if (res.ok && !String(res.text || '').trim()) return true;
+  const r = String(res.reason || '').trim();
+  return !res.ok && !res.error && !res.errorCode && !res.code && res.status == null && res.upstreamStatus == null
+    && (r === 'empty' || r === 'empty_transcript');
+}
+
+function isNonRetriableAsrError(err, res) {
+  const st = Number(err?.status ?? res?.status);
+  const up = Number(err?.upstreamStatus ?? res?.upstreamStatus);
+  const code = String(err?.code || err?.errorCode || res?.code || res?.errorCode || '').trim().toUpperCase();
+  if (st === 401 || st === 403 || st === 503 || up === 401 || up === 403) return true;
+  return code === 'SPEECH_NOT_CONFIGURED' || code === 'SPEECH_CAPABILITY_UNAVAILABLE' || code.startsWith('VAULT_');
+}
+
+export function createGatewayAsrTurnHandler({
+  captureCameraOnListen,
+  maxKeyframesPerTurn,
+  voicePromptHint,
+  downlinkPacing,
+  downlinkPrebufferFrames,
+  supportsStackChanFrames,
+  stopDeviceVad,
+  abortDeviceAsr,
+  releaseDialogFocus,
+  resumeAutoListening,
+  schedulePostTurn,
+  getDevicePipelineMode,
+  getSpeechProvider,
+  getAsrProvider,
+  getSpeechVoice,
+  setSpeechProvider,
+  getVolume,
+  setVolume,
+  speechProvider,
+  audioCodec,
+  audioFrontend,
+  asrTelemetry,
+  e2eTelemetry = null,
+  recordGatewayE2eTurn = null,
+  speakerProfiles,
+  speakerGaze,
+  hardwareCtrl,
+  stage,
+  sessionRouter,
+  hubClient,
+  werewolf,
+  unbindWerewolf,
+  clearWerewolfUi,
+  clearStaleWerewolfUi,
+  audioFocus,
+  visionBuffer,
+  resolveTargetSession,
+  speakToDevice,
+  lastDiagnostics,
+  telemetry,
+  logger,
+}) {
+  async function runUtteranceStt({ device, rawChunks, asrSession, abortController, turnStartedAt }) {
+    let lastAttemptedAsr = String(asrSession?.backend || getAsrProvider() || '').trim().toLowerCase().replace(/-ws$/, '');
+    let lastStreamRes = null;
+    let wavLen = 0;
+    try {
+      const preprocessPcm16 = (pcm, opts) => {
+        const res = audioFrontend.processUtterancePcm16(pcm, opts);
+        lastDiagnostics.lastDenoiseMs = res.latencyMs;
+        return res.pcm;
+      };
+      const { wav, contentType } = await prepareUplinkWav(rawChunks, device, { codec: audioCodec, preprocessPcm16, logger });
+      if (wav.length === 0) {
+        asrSession?.abort?.();
+        return { aborted: false, failed: false, transcript: '', sttResult: null, sttMs: 0, wavLen: 0, uplinkWav: wav, speakerMatch: null, asrTurnSummary: null };
+      }
+
+      wavLen = wav.length;
+      lastDiagnostics.lastSttBytes = wavLen;
+      const sttStart = Date.now();
+      let streamErr = null;
+      const [streamRes, idRes] = await Promise.all([
+        asrSession ? asrSession.finish().catch((err) => { streamErr = err; return null; }) : Promise.resolve(null),
+        speakerProfiles.identify(wav).catch(() => null),
+      ]);
+      lastStreamRes = streamRes;
+
+      const streamProvider = String(asrSession?.backend || streamRes?.provider || streamErr?.provider || '').trim().toLowerCase().replace(/-ws$/, '');
+      const configuredAsr = String(getAsrProvider() || '').trim().toLowerCase();
+      const activeAsr = (streamProvider === 'volcengine' || streamProvider === 'azure') ? streamProvider : configuredAsr;
+      lastAttemptedAsr = activeAsr;
+      const streamOk = Boolean(!streamErr && streamRes?.ok && String(streamRes.text || '').trim());
+      let usedFallback = false;
+      let sttResult = null;
+
+      if (activeAsr === 'volcengine') {
+        if (streamOk) {
+          sttResult = streamRes;
+        } else if (isEmptyStreamSilence(streamRes, streamErr)) {
+          sttResult = { text: '', provider: 'volcengine-ws' };
+        } else if (streamErr || streamRes?.error || (streamRes && !streamRes.ok && streamRes.reason !== 'empty' && streamRes.reason !== 'empty_transcript')) {
+          if (streamRes?.reason === 'aborted' && abortController.signal.aborted) return { aborted: true };
+          throw toStreamError(streamErr, streamRes, 'volcengine');
+        } else if (speechProvider?.configured) {
+          sttResult = await speechProvider.transcribe(wav, { contentType });
+        }
+      } else if (streamOk) {
+        sttResult = streamRes;
+      } else if (asrSession && (streamErr || (streamRes && !streamRes.ok)) && isNonRetriableAsrError(streamErr, streamRes)) {
+        throw toStreamError(streamErr, streamRes, activeAsr || 'azure');
+      } else if (speechProvider?.configured) {
+        usedFallback = Boolean(asrSession && !streamOk);
+        sttResult = await speechProvider.transcribe(wav, { contentType });
+      } else if (streamErr || (streamRes && !streamRes.ok && !isEmptyStreamSilence(streamRes, streamErr))) {
+        if (streamRes?.reason === 'aborted' && abortController.signal.aborted) return { aborted: true };
+        throw toStreamError(streamErr, streamRes, activeAsr);
+      }
+
+      const transcript = String(sttResult?.text || '').trim();
+      const sttMs = Date.now() - sttStart;
+      const asrTurnSummary = recordGatewayAsrTurn(asrTelemetry, {
+        streamRes, sttResult, usedFallback, sttMs, wavLen, transcript, speechProvider,
+        vadMethod: lastDiagnostics.lastVadMethod, denoiseMs: lastDiagnostics.lastDenoiseMs,
+      });
+      lastDiagnostics.lastSttText = transcript.slice(0, 200);
+      lastDiagnostics.lastSttAt = new Date().toISOString();
+      lastDiagnostics.lastSttError = null;
+      syncDiagnosticsLastError(lastDiagnostics);
+      return { aborted: false, failed: false, transcript, sttResult, sttMs, wavLen, uplinkWav: wav, speakerMatch: idRes, asrTurnSummary };
+    } catch (err) {
+      asrSession?.abort?.();
+      if (abortController.signal.aborted) return { aborted: true };
+      telemetry.sttErrors += 1;
+      const errProvider = String(err?.provider || lastAttemptedAsr || getAsrProvider() || '').trim().toLowerCase().replace(/-ws$/, '');
+      const classified = classifySpeechError(err, { stage: 'stt', provider: errProvider });
+      recordGatewayAsrTurn(asrTelemetry, {
+        streamRes: lastStreamRes, sttMs: Date.now() - turnStartedAt, wavLen, speechProvider,
+        vadMethod: lastDiagnostics.lastVadMethod, denoiseMs: lastDiagnostics.lastDenoiseMs, error: err,
+      });
+      lastDiagnostics.lastSttError = classified;
+      lastDiagnostics.lastError = classified.summary;
+      logger.warn?.(`[stackchan-gateway] STT failed (${classified.summary}): ${err?.message || err}`);
+      stage.updateSubtitle({
+        author: '语音识别异常',
+        text: classified.userMessage,
+        emotion: 'sad',
+        session: sessionRouter.getActiveSession(),
+      });
+      await speakToDevice(device, classified.userMessage, {
+        emotion: 'sad',
+        signal: abortController.signal,
+        preservePrimaryError: true,
+      });
+      return { aborted: false, failed: true };
+    }
+  }
+
+  async function reportTurnError({ err, device, sessionId, hostId }) {
+    const turnErr = formatTurnError(err, {
+      sessionId: sessionId || sessionRouter.getActiveSession()?.sessionId || '',
+      hostId: hostId || (typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding()?.hostId || '' : ''),
+    });
+    lastDiagnostics.lastTurnError = turnErr;
+    lastDiagnostics.lastError = turnErr.summary;
+    logger.warn?.(
+      `[stackchan-gateway] turn error (${turnErr.summary}) [session=${turnErr.sessionId || '-'} host=${turnErr.hostId || '-'}]: ${err?.message || err}`,
+    );
+    stage.updateSubtitle({
+      author: '对话异常',
+      text: turnErr.userMessage,
+      emotion: 'sad',
+      session: sessionRouter.getActiveSession(),
+    });
+    await speakToDevice(device, turnErr.userMessage, {
+      emotion: 'sad',
+      preservePrimaryError: true,
+    });
+  }
+
+  return async function handleListenStop(device, msg) {
+    const inlineText = String(msg?.text || '').trim();
+    if (!device.listening && device.audioChunks.length === 0 && !inlineText) {
+      abortDeviceAsr(device);
+      releaseDialogFocus(device, 'empty');
+      return;
+    }
+    stopDeviceVad(device);
+    const asrSession = device.asrSession;
+    device.asrSession = null;
+    device.listening = false;
+    if (captureCameraOnListen && supportsStackChanFrames(device)) {
+      device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OFF_CAMERA));
+    }
+
+    const explicitStop = !msg?.vadReason;
+    const vadReason = String(msg?.vadReason || 'manual');
+    device.lastVadReason = vadReason;
+    lastDiagnostics.lastVadReason = vadReason;
+
+    const rawChunks = device.audioChunks;
+    device.audioChunks = [];
+    device.audioBytes = 0;
+
+    if (vadReason === 'no_speech' && !inlineText) {
+      asrSession?.abort?.();
+      if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') {
+        resumeAutoListening(device);
+        return;
+      }
+      if (device.conn.readyState === 'open') hardwareCtrl.setFeedbackState(device, 'idle');
+      releaseDialogFocus(device, 'no_speech');
+      schedulePostTurn('no_speech');
+      return;
+    }
+
+    device.activeTurnAbort?.abort(new Error('Superseded by new turn'));
+    const abortController = new AbortController();
+    device.activeTurnAbort = abortController;
+    device.activeTurnSessionId = '';
+    hardwareCtrl.setFeedbackState(device, 'thinking');
+
+    const turnStartedAt = Date.now();
+    let sttMs = 0, wavLen = 0, uplinkWav = null, speakerMatch = null, asrTurnSummary = null;
+    let currentTurnSessionId = '', currentTurnHostId = '';
+    try {
+      let transcript = inlineText;
+      let sttResult = null;
+      if (!transcript && rawChunks.length > 0 && (speechProvider?.configured || asrSession)) {
+        const sttOut = await runUtteranceStt({ device, rawChunks, asrSession, abortController, turnStartedAt });
+        if (sttOut.aborted || sttOut.failed) return;
+        ({ transcript, sttResult, sttMs, wavLen, uplinkWav, speakerMatch, asrTurnSummary } = sttOut);
+      } else {
+        asrSession?.abort?.();
+      }
+      if (abortController.signal.aborted) return;
+
+      device.conn.sendJson(buildSttMessage(transcript));
+      if (!transcript) {
+        if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') {
+          resumeAutoListening(device);
+          return;
+        }
+        hardwareCtrl.setFeedbackState(device, 'idle');
+        return;
+      }
+
+      const effectivePipelineMode = getDevicePipelineMode(device);
+      if (effectivePipelineMode === 'stt_only') {
+        hardwareCtrl.setFeedbackState(device, 'idle');
+        return;
+      }
+      if (effectivePipelineMode === 'echo') {
+        const echoText = `听到你说：${transcript}`;
+        if (!device.pipelineModeOverride) {
+          clearStaleWerewolfUi();
+          stage.updateSubtitle({ author: 'StackChan (Echo)', text: echoText, emotion: 'happy', session: sessionRouter.getActiveSession() });
+        }
+        await speakToDevice(device, echoText, { emotion: 'happy', signal: abortController.signal });
+        return;
+      }
+
+      const layer1Cmd = parseLayer1VoiceCommand(transcript, { sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl });
+      if (speakerMatch?.shouldDrop && !(layer1Cmd.matched && layer1Cmd.type === 'voiceprint')) {
+        if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
+        else hardwareCtrl.setFeedbackState(device, 'idle');
+        return;
+      }
+
+      if (werewolf.isActive() && (werewolf.getState().isHumanTurn || /^(?:退出|结束|停止|关闭)\s*(?:狼人杀|游戏|播报)/i.test(transcript))) {
+        const wwRes = await werewolf.handleVoiceInput(transcript);
+        if (wwRes?.unbound) clearWerewolfUi();
+        return;
+      }
+
+      if (layer1Cmd.matched) {
+        await executeLayer1VoiceCommand(layer1Cmd, {
+          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, lastUplinkWav: uplinkWav,
+          getSpeechProvider, getSpeechVoice, setSpeechProvider, getVolume, setVolume, speakToDevice, buildEmotionMessage,
+          setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'),
+        });
+        return;
+      }
+
+      const resolved = await resolveTargetSession();
+      if (!resolved.ok) {
+        await speakToDevice(device, '请先绑定目标会话或算力节点', { emotion: 'neutral', signal: abortController.signal });
+        return;
+      }
+
+      clearStaleWerewolfUi();
+      hardwareCtrl.setFeedbackState(device, 'thinking');
+      stage.updateSubtitle({ author: 'StackChan', text: '正在思考…', emotion: 'thinking', session: sessionRouter.getActiveSession() });
+      const keyframes = visionBuffer.sampleFrames({ maxFrames: maxKeyframesPerTurn });
+      const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
+      const agentDispatchAt = Date.now();
+      currentTurnSessionId = resolved.sessionId || '';
+      currentTurnHostId = cb?.hostId || '';
+      const dispatched = await dispatchTurnWithPhaseFollow({
+        sessionId: resolved.sessionId,
+        keyframes,
+        turnOpts: {
+          prompt: buildVoiceTurnPrompt(transcript, { enabled: voicePromptHint, speakerCount: sttResult?.speakerCount || 0, formattedText: sttResult?.formattedText || '', speakerName: speakerMatch?.speakerName || '' }),
+          executionMode: cb?.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly',
+          ...(cb?.model ? { model: cb.model } : {}),
+          ...(cb?.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}),
+          ...(cb?.contextTier ? { contextTier: cb.contextTier } : {}),
+        },
+        hubClient,
+        sessionRouter,
+        device,
+        signal: abortController.signal,
+      });
+      if (!dispatched || abortController.signal.aborted) return;
+      currentTurnSessionId = dispatched.sessionId || currentTurnSessionId;
+      const { reply, completed, metrics: turnMetrics } = await runStreamingTurnReply({
+        hubClient, sessionId: dispatched.sessionId, turnId: dispatched.turnId, device, signal: abortController.signal,
+        stage, sessionRouter, speakToDevice, speechProvider, audioCodec, volume: hardwareCtrl.getVolume(),
+        downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, telemetry, logger, agentDispatchAt,
+      });
+      telemetry.turns += 1;
+      if (typeof recordGatewayE2eTurn === 'function') {
+        telemetry.lastTurn = recordGatewayE2eTurn(e2eTelemetry, {
+          turnStartedAt, sttMs, wavLen, transcript, sttResult, asrTurnSummary, lastDiagnostics,
+          computeBinding: cb, speechProvider, reply, completed, turnMetrics,
+        }).lastTurn;
+      } else {
+        const usedAsr = String(sttResult?.provider || speechProvider?.getLastAsrProvider?.() || '').trim();
+        const usedTts = String(speechProvider?.getLastTtsProvider?.() || '').trim();
+        telemetry.lastTurn = {
+          sttMs, ttfaMs: null, totalMs: Date.now() - turnStartedAt, sttBytes: wavLen, ok: Boolean(completed),
+          updatedAt: new Date().toISOString(),
+          ...(usedAsr ? { asrProvider: usedAsr } : {}),
+          ...(usedTts ? { ttsProvider: usedTts } : {}),
+          ...(asrTurnSummary || {}),
+        };
+      }
+      if (!completed) return;
+      lastDiagnostics.lastTurnError = null;
+      syncDiagnosticsLastError(lastDiagnostics);
+      if (!abortController.signal.aborted && reply.rolloverRecommendation?.recommended) {
+        await maybeAutoRolloverAfterTurn({ sessionId: dispatched.sessionId, rolloverRecommendation: reply.rolloverRecommendation, sessionRouter, hubClient, logger });
+      }
+    } catch (err) {
+      if (!abortController.signal.aborted) {
+        await reportTurnError({ err, device, sessionId: currentTurnSessionId, hostId: currentTurnHostId });
+      }
+    } finally {
+      if (device.activeTurnAbort === abortController) {
+        hardwareCtrl.stopPulse(device);
+        device.activeTurnAbort = null;
+        device.activeTurnSessionId = '';
+        if (!device.listening) {
+          releaseDialogFocus(device, 'turn_end');
+          schedulePostTurn('post_turn');
+        }
+      }
+    }
+  };
+}

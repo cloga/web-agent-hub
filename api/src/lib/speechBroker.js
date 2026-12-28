@@ -1,143 +1,114 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { parseVolcengineRealtimeUrl } = require('./volcengineRealtimeProbe');
+const {
+  DEFAULT_TIMEOUT_MS,
+  DEFAULT_MAX_SPEAKERS,
+  VAULT_HINT,
+  REGION_RE,
+  VOICE_RE,
+  LANG_RE,
+  STYLE_RE,
+  RATE_RE,
+  CONTENT_TYPE_RE,
+  ALLOWED_OUTPUT_FORMATS,
+  AZURE_FORMAT_CONTENT_TYPE,
+  VOLCENGINE_FORMAT_CONTENT_TYPE,
+  SPEECH_VOICE_CATALOG,
+  SpeechBrokerError,
+  fail,
+  sanitizeUpstreamText,
+  readUpstreamErrorDetail,
+  hintForUpstreamStatus,
+  errorToFailResult,
+  parseHttpsUrl,
+  fetchWithTimeout,
+  resolveProviderOutputFormat,
+  escapeXml,
+  buildAzureSsml,
+  parseVolcengineSpeedRatio,
+  inferTtsProviderFromVoice,
+  clampMaxSpeakers,
+  parseNonNegativeMs,
+  normalizeSpeakerSegments,
+} = require('./speechBrokerHelpers');
 
 const MAX_TTS_TEXT_CHARS = 1200;
 const MAX_STT_AUDIO_BYTES = 5 * 1024 * 1024;
-const DEFAULT_TIMEOUT_MS = 15_000;
-
 const DEFAULT_AZURE_TTS_FORMAT = 'audio-24khz-48kbitrate-mono-mp3';
 const DEFAULT_VOLCENGINE_TTS_FORMAT = 'mp3';
 const DEFAULT_STT_CONTENT_TYPE = 'audio/wav; codecs=audio/pcm; samplerate=16000';
 const DEFAULT_AZURE_FAST_STT_API_VERSION = '2024-11-15';
-const DEFAULT_MAX_SPEAKERS = 4;
-const MIN_MAX_SPEAKERS = 2;
-const MAX_MAX_SPEAKERS = 8;
 const DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
-const DEFAULT_VOLCENGINE_ASR_ENDPOINT = 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash';
 const DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT = 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime';
 const DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL = 'seed-asr-realtime-2.0';
-const CJK_END_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]$/;
-const CJK_START_RE = /^[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/;
-
-const ALLOWED_OUTPUT_FORMATS = Object.freeze({
-  azure: Object.freeze(Object.keys({
-    'audio-16khz-32kbitrate-mono-mp3': 1,
-    'audio-16khz-64kbitrate-mono-mp3': 1,
-    'audio-24khz-48kbitrate-mono-mp3': 1,
-    'riff-16khz-16bit-mono-pcm': 1,
-    'ogg-16khz-16bit-mono-opus': 1,
-  })),
-  volcengine: Object.freeze(['mp3', 'wav', 'pcm', 'ogg_opus']),
-});
-
-const OUTPUT_FORMAT_ALIASES = Object.freeze({
-  opus: Object.freeze({
-    azure: 'ogg-16khz-16bit-mono-opus',
-    volcengine: 'ogg_opus',
-  }),
-  wav: Object.freeze({
-    azure: 'riff-16khz-16bit-mono-pcm',
-    volcengine: 'wav',
-  }),
-});
-
-function resolveProviderOutputFormat(outputFormat, provider) {
-  const trimmed = String(outputFormat || '').trim();
-  if (!trimmed) return '';
-  const alias = OUTPUT_FORMAT_ALIASES[trimmed.toLowerCase()];
-  if (alias && alias[provider]) return alias[provider];
-  return trimmed;
-}
-
-const AZURE_FORMAT_CONTENT_TYPE = Object.freeze({
-  'audio-16khz-32kbitrate-mono-mp3': 'audio/mpeg',
-  'audio-16khz-64kbitrate-mono-mp3': 'audio/mpeg',
-  'audio-24khz-48kbitrate-mono-mp3': 'audio/mpeg',
-  'riff-16khz-16bit-mono-pcm': 'audio/wav',
-  'ogg-16khz-16bit-mono-opus': 'audio/ogg',
-});
-
-const VOLCENGINE_FORMAT_CONTENT_TYPE = Object.freeze({ mp3: 'audio/mpeg', wav: 'audio/wav', pcm: 'audio/pcm', ogg_opus: 'audio/ogg' });
-
-const REGION_RE = /^[a-z0-9-]{2,32}$/;
-const VOICE_RE = /^[a-zA-Z0-9_-]{3,80}$/;
-const LANG_RE = /^[a-z]{2,3}-[A-Z]{2}(?:-[a-zA-Z0-9]+)?$/;
-const STYLE_RE = /^[a-zA-Z0-9-]{1,40}$/;
-const RATE_RE = /^(?:[+-]?\d{1,3}(?:\.\d+)?%|\d(?:\.\d{1,2})?|x-slow|slow|medium|fast|x-fast|default)$/;
-const CONTENT_TYPE_RE = /^[a-zA-Z0-9.+\/-]+(?:\s*;\s*[a-zA-Z0-9._-]+\s*=\s*[a-zA-Z0-9._\/+-]+)*$/;
-
-const fail = (status, code, error) => ({ ok: false, status, code, error });
-
-function parseHttpsUrl(raw, fallback) {
-  const value = String(raw || '').trim();
-  if (!value) return fallback;
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === 'https:' && parsed.hostname && !parsed.username && !parsed.password
-      ? parsed.toString()
-      : '';
-  } catch {
-    return '';
-  }
-}
-
-function escapeXml(text) {
-  return String(text || '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[ch]));
-}
-
-function buildAzureSsml(text, { voice = 'zh-CN-XiaoxiaoNeural', lang = 'zh-CN', style = '', rate = '' } = {}) {
-  const safeVoice = String(voice || 'zh-CN-XiaoxiaoNeural').trim();
-  const safeLang = String(lang || 'zh-CN').trim();
-  const safeStyle = String(style || '').trim();
-  const safeRate = String(rate || '').trim();
-  if (!VOICE_RE.test(safeVoice)) throw new Error('Invalid Azure Speech voice name.');
-  if (!LANG_RE.test(safeLang)) throw new Error('Invalid Azure Speech language tag.');
-  if (safeStyle && !STYLE_RE.test(safeStyle)) throw new Error('Invalid Azure Speech style.');
-  if (safeRate && !RATE_RE.test(safeRate)) throw new Error('Invalid Azure Speech rate.');
-
-  let body = escapeXml(text);
-  if (safeRate) body = `<prosody rate="${safeRate}">${body}</prosody>`;
-  if (safeStyle) body = `<mstts:express-as style="${safeStyle}">${body}</mstts:express-as>`;
-  const msttsAttr = safeStyle ? ' xmlns:mstts="https://www.w3.org/2001/mstts"' : '';
-  return `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis"${msttsAttr} xml:lang="${safeLang}"><voice name="${safeVoice}">${body}</voice></speak>`;
-}
+const FAST_STT_FALLBACK_STATUSES = new Set([400, 404, 405, 415, 422, 501]);
 
 function resolveSpeechConfig(env = process.env) {
+  const vaultMeta = env && typeof env === 'object' && env.__speechVaultMeta && typeof env.__speechVaultMeta === 'object'
+    ? env.__speechVaultMeta
+    : null;
+
   const azureKey = String(env.HUB_AZURE_SPEECH_KEY || env.AZURE_SPEECH_KEY || '').trim();
   const rawRegion = String(env.HUB_AZURE_SPEECH_REGION || env.AZURE_SPEECH_REGION || 'eastus').trim().toLowerCase();
   const regionValid = REGION_RE.test(rawRegion);
+  const azureConfigured = Boolean(azureKey && regionValid);
+  const azureVerified = vaultMeta?.azure?.verified && typeof vaultMeta.azure.verified === 'object'
+    ? vaultMeta.azure.verified
+    : null;
+  const azureCapsRaw = azureVerified?.capabilities && typeof azureVerified.capabilities === 'object'
+    ? azureVerified.capabilities
+    : null;
   const azure = {
-    configured: Boolean(azureKey && regionValid),
+    configured: azureConfigured,
     key: azureKey,
     region: regionValid ? rawRegion : '',
     defaultVoice: String(env.HUB_AZURE_SPEECH_VOICE || 'zh-CN-XiaoxiaoNeural').trim() || 'zh-CN-XiaoxiaoNeural',
     defaultLanguage: String(env.HUB_AZURE_SPEECH_LANGUAGE || 'zh-CN').trim() || 'zh-CN',
+    verified: azureVerified,
+    capabilities: {
+      realtimeAsr: azureConfigured && azureCapsRaw?.realtimeAsr !== false,
+      stt: azureConfigured && azureCapsRaw?.stt !== false,
+      tts: azureConfigured && azureCapsRaw?.tts !== false,
+    },
   };
 
   const volcApiKey = String(env.HUB_VOLCENGINE_ASR_API_KEY || env.HUB_VOLCENGINE_API_KEY || '').trim();
   const rawRealtimeEndpoint = String(env.HUB_VOLCENGINE_ASR_REALTIME_URL || '').trim();
-  let volcRealtimeEndpoint = DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT;
-  if (rawRealtimeEndpoint) {
-    try {
-      const u = new URL(rawRealtimeEndpoint);
-      if (u.protocol === 'wss:' && u.hostname && !u.username && !u.password) volcRealtimeEndpoint = u.toString();
-    } catch { /* keep default */ }
-  }
+  const volcRealtimeEndpoint = parseVolcengineRealtimeUrl(
+    rawRealtimeEndpoint,
+    DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT,
+    { allowLoopbackWs: false },
+  );
   const volcRealtimeModel = String(env.HUB_VOLCENGINE_ASR_REALTIME_MODEL || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL).trim() || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL;
   const ttsV3Endpoint = parseHttpsUrl(env.HUB_VOLCENGINE_TTS_V3_URL || env.HUB_VOLCENGINE_TTS_URL, DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT);
-  const asrEndpoint = parseHttpsUrl(env.HUB_VOLCENGINE_ASR_URL, DEFAULT_VOLCENGINE_ASR_ENDPOINT);
+  const volcConfigured = Boolean(volcApiKey && ttsV3Endpoint);
+  const volcVerified = vaultMeta?.volcengine?.verified && typeof vaultMeta.volcengine.verified === 'object'
+    ? vaultMeta.volcengine.verified
+    : null;
+  const volcCapsRaw = volcVerified?.capabilities && typeof volcVerified.capabilities === 'object'
+    ? volcVerified.capabilities
+    : null;
   const volcengine = {
-    configured: Boolean(volcApiKey && ttsV3Endpoint && asrEndpoint),
+    configured: volcConfigured,
     apiKey: volcApiKey,
     defaultVoice: String(env.HUB_VOLCENGINE_TTS_VOICE || 'zh_female_cancan_mars_bigtts').trim() || 'zh_female_cancan_mars_bigtts',
     ttsV3Endpoint,
-    asrEndpoint,
-    asrResourceId: String(env.HUB_VOLCENGINE_ASR_RESOURCE_ID || 'volc.bigasr.auc_turbo').trim() || 'volc.bigasr.auc_turbo',
     realtimeApiKey: volcApiKey,
     realtimeEndpoint: volcRealtimeEndpoint,
     realtimeModel: volcRealtimeModel,
-    realtimeConfigured: Boolean(volcApiKey),
+    realtimeConfigured: Boolean(volcApiKey && volcRealtimeEndpoint),
+    verified: volcVerified,
+    capabilities: volcCapsRaw
+      ? {
+          realtimeAsr: Boolean(volcConfigured && volcCapsRaw.realtimeAsr),
+          tts: Boolean(volcConfigured && volcCapsRaw.tts),
+        }
+      : {
+          realtimeAsr: volcConfigured,
+          tts: volcConfigured,
+        },
   };
 
   const requestedDefault = String(env.HUB_SPEECH_DEFAULT_PROVIDER || 'azure').trim().toLowerCase();
@@ -147,30 +118,6 @@ function resolveSpeechConfig(env = process.env) {
   const defaultProvider = providerOrder.find((name) => byName[name].configured) || preferredPrimary;
   return { defaultProvider, providerOrder, azure, volcengine };
 }
-
-const SPEECH_VOICE_CATALOG = Object.freeze({
-  azure: Object.freeze([
-    { id: 'zh-CN-XiaoxiaoNeural', label: '晓晓（温暖自然 · 女）', lang: 'zh-CN' },
-    { id: 'zh-CN-XiaoyiNeural', label: '晓伊（活泼亲切 · 女）', lang: 'zh-CN' },
-    { id: 'zh-CN-YunxiNeural', label: '云希（阳光青年 · 男）', lang: 'zh-CN' },
-    { id: 'zh-CN-YunjianNeural', label: '云健（沉稳解说 · 男）', lang: 'zh-CN' },
-    { id: 'zh-CN-YunyangNeural', label: '云扬（专业新闻 · 男）', lang: 'zh-CN' },
-    { id: 'zh-CN-XiaochenMultilingualNeural', label: '晓辰（中英双语 · 女）', lang: 'zh-CN' },
-    { id: 'zh-CN-XiaoyuMultilingualNeural', label: '晓宇（中英双语 · 女）', lang: 'zh-CN' },
-    { id: 'zh-CN-XiaoshuangNeural', label: '晓双（童声可爱 · 女）', lang: 'zh-CN' },
-    { id: 'en-US-AvaMultilingualNeural', label: 'Ava（Multilingual · Female）', lang: 'en-US' },
-    { id: 'en-US-AndrewMultilingualNeural', label: 'Andrew（Multilingual · Male）', lang: 'en-US' },
-  ]),
-  volcengine: Object.freeze([
-    { id: 'zh_female_cancan_mars_bigtts', label: '灿灿（温暖自然 · 女）', lang: 'zh-CN' },
-    { id: 'zh_female_shuangkuaisisi_moon_bigtts', label: '爽快思思（活泼爽朗 · 女）', lang: 'zh-CN' },
-    { id: 'zh_male_aojiaobazong_moon_bigtts', label: '傲娇霸总（磁性低沉 · 男）', lang: 'zh-CN' },
-    { id: 'zh_male_shaonianzixin_moon_bigtts', label: '少年梓辛（清澈少年 · 男）', lang: 'zh-CN' },
-    { id: 'zh_female_linjia_mars_bigtts', label: '邻家女孩（亲切自然 · 女）', lang: 'zh-CN' },
-    { id: 'zh_male_wennuanahu_moon_bigtts', label: '温暖阿虎（沉稳温暖 · 男）', lang: 'zh-CN' },
-    { id: 'zh_female_vv_uranus_bigtts', label: 'Vivi 2.0（自然双语 · 女）', lang: 'zh-CN' },
-  ]),
-});
 
 function getSpeechCapabilities(env = process.env) {
   const { defaultProvider, azure, volcengine } = resolveSpeechConfig(env);
@@ -183,55 +130,30 @@ function getSpeechCapabilities(env = process.env) {
         region: azure.configured ? azure.region : null,
         defaultVoice: azure.defaultVoice,
         voices: SPEECH_VOICE_CATALOG.azure,
-        operations: ['tts', 'stt', 'token'],
+        operations: azure.configured
+          ? [
+              ...(azure.capabilities.tts ? ['tts'] : []),
+              ...(azure.capabilities.stt ? ['stt'] : []),
+              ...(azure.capabilities.realtimeAsr ? ['token'] : []),
+            ]
+          : [],
+        capabilities: azure.capabilities,
+        verified: azure.verified || null,
       },
       volcengine: {
         configured: volcengine.configured,
         defaultVoice: volcengine.defaultVoice,
+        realtimeModel: volcengine.realtimeModel,
         voices: SPEECH_VOICE_CATALOG.volcengine,
-        operations: ['tts', 'stt'],
+        operations: [
+          ...(volcengine.capabilities.tts ? ['tts'] : []),
+          ...(volcengine.capabilities.realtimeAsr ? ['token'] : []),
+        ],
+        capabilities: volcengine.capabilities,
+        verified: volcengine.verified || null,
       },
     },
   };
-}
-
-function resolveCandidateProviders(provider, config, supportedProviders) {
-  const requested = String(provider || 'auto').trim().toLowerCase() || 'auto';
-  if (requested !== 'auto' && requested !== 'azure' && requested !== 'volcengine') {
-    return { error: fail(400, 'INVALID_PROVIDER', 'Unsupported speech provider.') };
-  }
-  if (requested !== 'auto' && !supportedProviders.includes(requested)) {
-    return { error: fail(400, 'UNSUPPORTED_OPERATION', `Provider '${requested}' does not support this operation.`) };
-  }
-  if (requested === 'auto') {
-    const candidates = config.providerOrder.filter((n) => supportedProviders.includes(n) && config[n].configured);
-    return candidates.length > 0
-      ? { candidates }
-      : { error: fail(503, 'SPEECH_NOT_CONFIGURED', 'No speech provider is configured.') };
-  }
-  if (!config[requested].configured) {
-    return { error: fail(503, 'SPEECH_NOT_CONFIGURED', `Speech provider '${requested}' is not configured.`) };
-  }
-  return { candidates: [requested] };
-}
-
-async function fetchWithTimeout(fetchImpl, url, init, timeoutMs) {
-  const controller = new AbortController();
-  const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
-  const timer = setTimeout(() => controller.abort(), ms);
-  try {
-    return await fetchImpl(url, { ...init, signal: controller.signal });
-  } catch (err) {
-    throw new Error(err && err.name === 'AbortError' ? 'Upstream speech request timed out.' : 'Upstream speech request failed.');
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function parseVolcengineSpeedRatio(rate) {
-  const raw = String(rate || '').trim();
-  if (!raw || !/^\d(?:\.\d{1,2})?$/.test(raw)) return 1.0;
-  return Math.min(3.0, Math.max(0.2, Number(raw)));
 }
 
 async function synthesizeWithAzure({ text, voice, lang, style, rate, outputFormat }, config, fetchImpl, timeoutMs) {
@@ -244,19 +166,49 @@ async function synthesizeWithAzure({ text, voice, lang, style, rate, outputForma
     style,
     rate,
   });
-  const res = await fetchWithTimeout(fetchImpl, `https://${config.azure.region}.tts.speech.microsoft.com/cognitiveservices/v1`, {
-    method: 'POST',
-    headers: {
-      'Ocp-Apim-Subscription-Key': config.azure.key,
-      'Content-Type': 'application/ssml+xml',
-      'X-Microsoft-OutputFormat': format,
-      'User-Agent': 'web-agent-hub-speech-broker',
+  const audio = await fetchWithTimeout(
+    fetchImpl,
+    `https://${config.azure.region}.tts.speech.microsoft.com/cognitiveservices/v1`,
+    {
+      method: 'POST',
+      headers: {
+        'Ocp-Apim-Subscription-Key': config.azure.key,
+        'Content-Type': 'application/ssml+xml',
+        'X-Microsoft-OutputFormat': format,
+        'User-Agent': 'web-agent-hub-speech-broker',
+      },
+      body: ssml,
     },
-    body: ssml,
-  }, timeoutMs);
-  if (!res || !res.ok) throw new Error(`Azure TTS failed with status ${res ? res.status : 'unknown'}.`);
-  const audio = Buffer.from(await res.arrayBuffer());
-  if (audio.length === 0) throw new Error('Azure TTS returned empty audio.');
+    timeoutMs,
+    { provider: 'azure' },
+    async (res) => {
+      if (!res || !res.ok) {
+        const upstreamStatus = Number(res?.status || 0);
+        const { detail } = await readUpstreamErrorDetail(res, [config.azure.key]);
+        throw new SpeechBrokerError(
+          `Azure TTS 合成失败（HTTP ${upstreamStatus || 'unknown'}）${detail ? `：${detail}` : ''}`,
+          {
+            status: 502,
+            code: 'SPEECH_UPSTREAM_ERROR',
+            provider: 'azure',
+            upstreamStatus,
+            hint: hintForUpstreamStatus(upstreamStatus, 'azure'),
+          },
+        );
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length === 0) {
+        throw new SpeechBrokerError('Azure TTS 返回了空音频数据。', {
+          status: 502,
+          code: 'SPEECH_EMPTY_AUDIO',
+          provider: 'azure',
+          upstreamStatus: Number(res.status || 200),
+          hint: VAULT_HINT,
+        });
+      }
+      return buf;
+    },
+  );
   return { ok: true, provider: 'azure', audio, contentType: AZURE_FORMAT_CONTENT_TYPE[format] || 'audio/mpeg' };
 }
 
@@ -276,18 +228,40 @@ async function synthesizeWithVolcengineV3({ text, resolvedVoice, rate, encoding 
       },
     },
   };
-  const res = await fetchWithTimeout(fetchImpl, config.volcengine.ttsV3Endpoint, {
-    method: 'POST',
-    headers: {
-      'X-Api-Key': config.volcengine.realtimeApiKey,
-      'X-Api-Resource-Id': resourceId,
-      'X-Api-Request-Id': crypto.randomUUID(),
-      'Content-Type': 'application/json',
+  const { status: httpStatus, rawText } = await fetchWithTimeout(
+    fetchImpl,
+    config.volcengine.ttsV3Endpoint,
+    {
+      method: 'POST',
+      headers: {
+        'X-Api-Key': config.volcengine.realtimeApiKey,
+        'X-Api-Resource-Id': resourceId,
+        'X-Api-Request-Id': crypto.randomUUID(),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
     },
-    body: JSON.stringify(payload),
-  }, timeoutMs);
-  if (!res || !res.ok) throw new Error(`Volcengine v3 TTS failed with status ${res ? res.status : 'unknown'}.`);
-  const rawText = await res.text();
+    timeoutMs,
+    { provider: 'volcengine' },
+    async (res) => {
+      if (!res || !res.ok) {
+        const upstreamStatus = Number(res?.status || 0);
+        const { upstreamCode, detail } = await readUpstreamErrorDetail(res, [config.volcengine.realtimeApiKey]);
+        const codeSuffix = upstreamCode ? ` / ${upstreamCode}` : '';
+        throw new SpeechBrokerError(
+          `火山 v3 TTS 合成失败（HTTP ${upstreamStatus || 'unknown'}${codeSuffix}）${detail ? `：${detail}` : ''}`,
+          {
+            status: 502,
+            code: upstreamCode || 'SPEECH_UPSTREAM_ERROR',
+            provider: 'volcengine',
+            upstreamStatus,
+            hint: hintForUpstreamStatus(upstreamStatus, 'volcengine'),
+          },
+        );
+      }
+      return { status: Number(res.status || 200), rawText: await res.text() };
+    },
+  );
   const chunks = [];
   for (const line of String(rawText || '').split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -296,15 +270,37 @@ async function synthesizeWithVolcengineV3({ text, resolvedVoice, rate, encoding 
     if (!jsonText) continue;
     let obj;
     try { obj = JSON.parse(jsonText); } catch { continue; }
-    if (obj && typeof obj.code === 'number' && obj.code !== 0 && obj.code !== 20000000) {
-      throw new Error(`Volcengine v3 TTS error (${obj.code}): ${obj.message || 'failed'}`);
+    const rawCode = obj?.header?.code ?? obj?.code;
+    if (rawCode !== undefined && rawCode !== null && rawCode !== '' && Number(rawCode) !== 0 && Number(rawCode) !== 20000000) {
+      const codeStr = String(rawCode).trim();
+      const detail = sanitizeUpstreamText(obj?.header?.message || obj?.message || 'failed', [config.volcengine.realtimeApiKey], 300);
+      throw new SpeechBrokerError(
+        `火山 v3 TTS 返回错误（${codeStr}）：${detail}`,
+        {
+          status: 502,
+          code: codeStr,
+          provider: 'volcengine',
+          upstreamStatus: httpStatus,
+          hint: codeStr === '45000030'
+            ? '未开通火山大模型 TTS 资源权限，请在火山引擎控制台开通语音合成资源或在「设置 → 云能力密钥」中切换已开通的引擎。'
+            : VAULT_HINT,
+        },
+      );
     }
     if (obj && typeof obj.data === 'string' && obj.data) {
       chunks.push(Buffer.from(obj.data, 'base64'));
     }
   }
   const audio = Buffer.concat(chunks);
-  if (audio.length === 0) throw new Error('Volcengine v3 TTS returned empty audio.');
+  if (audio.length === 0) {
+    throw new SpeechBrokerError('火山 v3 TTS 返回了空音频数据。', {
+      status: 502,
+      code: 'SPEECH_EMPTY_AUDIO',
+      provider: 'volcengine',
+      upstreamStatus: httpStatus,
+      hint: VAULT_HINT,
+    });
+  }
   return { ok: true, provider: 'volcengine', audio, contentType: VOLCENGINE_FORMAT_CONTENT_TYPE[encoding] || 'audio/mpeg' };
 }
 
@@ -317,18 +313,6 @@ async function synthesizeWithVolcengine({ text, voice, rate, outputFormat }, con
     ? voice
     : config.volcengine.defaultVoice;
   return synthesizeWithVolcengineV3({ text, resolvedVoice, rate, encoding }, config, fetchImpl, timeoutMs);
-}
-
-function inferTtsProviderFromVoice(voice) {
-  const clean = String(voice || '').trim();
-  if (!clean) return '';
-  if (SPEECH_VOICE_CATALOG.azure.some((v) => v.id === clean) || /^[a-z]{2,3}-[A-Z]{2}-.*Neural$/i.test(clean)) {
-    return 'azure';
-  }
-  if (SPEECH_VOICE_CATALOG.volcengine.some((v) => v.id === clean) || /bigtts/i.test(clean) || /^(?:BV\d+|zh_(?:female|male)_)/i.test(clean)) {
-    return 'volcengine';
-  }
-  return '';
 }
 
 async function synthesizeSpeech(
@@ -351,102 +335,72 @@ async function synthesizeSpeech(
   if (safeStyle && !STYLE_RE.test(safeStyle)) return fail(400, 'INVALID_PARAMETER', 'Invalid style parameter.');
   if (safeRate && !RATE_RE.test(safeRate)) return fail(400, 'INVALID_PARAMETER', 'Invalid rate parameter.');
 
-  const config = resolveSpeechConfig(env);
-  const { candidates: rawCandidates, error } = resolveCandidateProviders(provider, config, ['azure', 'volcengine']);
-  if (error) return error;
-
   const reqProvider = String(provider || 'auto').trim().toLowerCase() || 'auto';
-  const inferred = reqProvider === 'auto' ? inferTtsProviderFromVoice(safeVoice) : '';
-  const candidates = inferred && rawCandidates.includes(inferred)
-    ? [inferred, ...rawCandidates.filter((c) => c !== inferred)]
-    : rawCandidates;
+  if (reqProvider !== 'auto' && reqProvider !== 'azure' && reqProvider !== 'volcengine') {
+    return fail(400, 'INVALID_PROVIDER', 'Unsupported speech provider.');
+  }
+
+  const config = resolveSpeechConfig(env);
+  let chosen = '';
+  if (reqProvider === 'azure' || reqProvider === 'volcengine') {
+    chosen = reqProvider;
+  } else {
+    const inferred = inferTtsProviderFromVoice(safeVoice);
+    if (inferred) {
+      chosen = inferred;
+    } else {
+      chosen = config.providerOrder.find((n) => config[n].configured && config[n].capabilities.tts)
+        || config.providerOrder.find((n) => config[n].configured)
+        || '';
+    }
+  }
+
+  if (!chosen) {
+    return fail(
+      503,
+      'SPEECH_NOT_CONFIGURED',
+      '尚未配置可用的语音合成（TTS）服务，请先在「设置 → 云能力密钥」中添加并验真密钥。',
+      { hint: VAULT_HINT },
+    );
+  }
+
+  const providerLabel = chosen === 'azure' ? 'Azure Speech' : '火山豆包';
+  if (!config[chosen].configured) {
+    return fail(
+      503,
+      'SPEECH_NOT_CONFIGURED',
+      `${providerLabel} 语音服务尚未配置，请前往「设置 → 云能力密钥」添加并验真密钥。`,
+      { provider: chosen, hint: VAULT_HINT },
+    );
+  }
+
+  if (config[chosen].capabilities.tts === false) {
+    const reason = config[chosen].verified?.checks?.tts?.message
+      || config[chosen].verified?.checks?.sts?.message
+      || '当前密钥未开通 TTS 能力';
+    return fail(
+      503,
+      'SPEECH_CAPABILITY_UNAVAILABLE',
+      `${providerLabel} TTS 不可用：${reason}`,
+      {
+        provider: chosen,
+        hint: '请前往「设置 → 云能力密钥」检查权限或重新测试密钥，或切换其他已开通 TTS 的语音引擎。',
+      },
+    );
+  }
 
   if (safeFormat) {
-    const valid = reqProvider === 'auto'
-      ? ALLOWED_OUTPUT_FORMATS.azure.includes(resolveProviderOutputFormat(safeFormat, 'azure'))
-        || ALLOWED_OUTPUT_FORMATS.volcengine.includes(resolveProviderOutputFormat(safeFormat, 'volcengine'))
-      : ALLOWED_OUTPUT_FORMATS[reqProvider].includes(resolveProviderOutputFormat(safeFormat, reqProvider));
-    if (!valid) return fail(400, 'INVALID_OUTPUT_FORMAT', 'Unsupported outputFormat.');
+    const valid = ALLOWED_OUTPUT_FORMATS[chosen].includes(resolveProviderOutputFormat(safeFormat, chosen));
+    if (!valid) return fail(400, 'INVALID_OUTPUT_FORMAT', 'Unsupported outputFormat.', { provider: chosen });
   }
 
-  let lastError = 'Speech synthesis failed.';
-  for (const candidate of candidates) {
-    try {
-      return candidate === 'azure'
-        ? await synthesizeWithAzure({ text: trimmedText, voice: safeVoice, lang: safeLang, style: safeStyle, rate: safeRate, outputFormat: safeFormat }, config, fetchImpl, timeoutMs)
-        : await synthesizeWithVolcengine({ text: trimmedText, voice: safeVoice, rate: safeRate, outputFormat: safeFormat }, config, fetchImpl, timeoutMs);
-    } catch (err) {
-      lastError = (err && err.message) || 'Speech synthesis failed.';
-    }
+  try {
+    return chosen === 'azure'
+      ? await synthesizeWithAzure({ text: trimmedText, voice: safeVoice, lang: safeLang, style: safeStyle, rate: safeRate, outputFormat: safeFormat }, config, fetchImpl, timeoutMs)
+      : await synthesizeWithVolcengine({ text: trimmedText, voice: safeVoice, rate: safeRate, outputFormat: safeFormat }, config, fetchImpl, timeoutMs);
+  } catch (err) {
+    return errorToFailResult(err, `${providerLabel} 语音合成失败。`, chosen);
   }
-  return fail(502, 'SPEECH_UPSTREAM_ERROR', lastError);
-}
-
-function clampMaxSpeakers(value) {
-  if (value === undefined || value === null || value === '') return DEFAULT_MAX_SPEAKERS;
-  const n = Number(value);
-  if (!Number.isFinite(n)) return DEFAULT_MAX_SPEAKERS;
-  return Math.min(MAX_MAX_SPEAKERS, Math.max(MIN_MAX_SPEAKERS, Math.trunc(n)));
-}
-
-function parseNonNegativeMs(value) {
-  if (value === null || value === undefined || value === '') return null;
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
-}
-
-function joinSegmentText(a, b) {
-  if (!a) return b;
-  if (!b) return a;
-  return CJK_END_RE.test(a) && CJK_START_RE.test(b) ? `${a}${b}` : `${a} ${b}`;
-}
-
-function normalizeSpeakerSegments(rawSegments, fallbackText = '') {
-  const speakerMap = new Map();
-  const segments = [];
-  if (Array.isArray(rawSegments)) {
-    for (const item of rawSegments) {
-      if (!item || typeof item !== 'object') continue;
-      const segText = String(item.text || '').trim();
-      if (!segText) continue;
-      const rawSpeaker = item.speaker !== undefined && item.speaker !== null ? String(item.speaker).trim() : '';
-      let speaker = '';
-      if (rawSpeaker) {
-        if (!speakerMap.has(rawSpeaker)) speakerMap.set(rawSpeaker, String(speakerMap.size + 1));
-        speaker = speakerMap.get(rawSpeaker);
-      }
-      const startMs = parseNonNegativeMs(item.startMs);
-      const endMs = parseNonNegativeMs(item.endMs);
-      segments.push({
-        speaker,
-        text: segText,
-        ...(startMs !== null ? { startMs } : {}),
-        ...(endMs !== null ? { endMs } : {}),
-      });
-    }
-  }
-
-  const joined = segments.reduce((acc, s) => joinSegmentText(acc, s.text), '').trim();
-  const text = String(fallbackText || '').trim() || joined;
-  const speakerCount = speakerMap.size;
-
-  let formattedText = text;
-  if (speakerCount > 1) {
-    const merged = [];
-    for (const seg of segments) {
-      const last = merged[merged.length - 1];
-      if (last && last.speaker === seg.speaker) {
-        last.text = joinSegmentText(last.text, seg.text);
-      } else {
-        merged.push({ speaker: seg.speaker, text: seg.text });
-      }
-    }
-    formattedText = merged
-      .map((m) => (m.speaker ? `[说话人${m.speaker}] ${m.text}` : m.text))
-      .join('\n');
-  }
-
-  return { text, segments, speakerCount, formattedText };
 }
 
 async function transcribeWithAzureFast(
@@ -466,20 +420,48 @@ async function transcribeWithAzureFast(
   form.append('audio', new Blob([audioBuffer], { type: baseMime }), 'audio.wav');
   form.append('definition', JSON.stringify(definition));
 
-  const res = await fetchWithTimeout(fetchImpl, endpoint, {
-    method: 'POST',
-    headers: {
-      'Ocp-Apim-Subscription-Key': config.azure.key,
-      Accept: 'application/json',
-      'User-Agent': 'web-agent-hub-speech-broker',
+  const data = await fetchWithTimeout(
+    fetchImpl,
+    endpoint,
+    {
+      method: 'POST',
+      headers: {
+        'Ocp-Apim-Subscription-Key': config.azure.key,
+        Accept: 'application/json',
+        'User-Agent': 'web-agent-hub-speech-broker',
+      },
+      body: form,
     },
-    body: form,
-  }, timeoutMs);
-  if (!res || !res.ok) throw new Error(`Azure Fast STT failed with status ${res ? res.status : 'unknown'}.`);
-  const data = await res.json();
-  if (!data || (!Array.isArray(data.combinedPhrases) && !Array.isArray(data.phrases))) {
-    throw new Error('Azure Fast STT returned an unexpected payload.');
-  }
+    timeoutMs,
+    { provider: 'azure' },
+    async (res) => {
+      if (!res || !res.ok) {
+        const upstreamStatus = Number(res?.status || 0);
+        const { detail } = await readUpstreamErrorDetail(res, [config.azure.key]);
+        throw new SpeechBrokerError(
+          `Azure Fast STT 识别失败（HTTP ${upstreamStatus || 'unknown'}）${detail ? `：${detail}` : ''}`,
+          {
+            status: 502,
+            code: 'SPEECH_UPSTREAM_ERROR',
+            provider: 'azure',
+            upstreamStatus,
+            hint: hintForUpstreamStatus(upstreamStatus, 'azure'),
+          },
+        );
+      }
+      const parsed = await res.json();
+      if (!parsed || (!Array.isArray(parsed.combinedPhrases) && !Array.isArray(parsed.phrases))) {
+        throw new SpeechBrokerError('Azure Fast STT 返回了异常的响应格式。', {
+          status: 502,
+          code: 'AZURE_FAST_STT_UNSUPPORTED',
+          provider: 'azure',
+          upstreamStatus: Number(res.status || 200),
+          hint: VAULT_HINT,
+        });
+      }
+      return parsed;
+    },
+  );
 
   const phrases = Array.isArray(data.phrases) ? data.phrases : [];
   const rawSegments = phrases.map((p) => {
@@ -517,18 +499,39 @@ async function transcribeWithAzureFast(
 async function transcribeWithAzureV1({ audioBuffer, contentType, language }, config, fetchImpl, timeoutMs) {
   const lang = language || config.azure.defaultLanguage;
   const endpoint = `https://${config.azure.region}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=${encodeURIComponent(lang)}&format=detailed`;
-  const res = await fetchWithTimeout(fetchImpl, endpoint, {
-    method: 'POST',
-    headers: {
-      'Ocp-Apim-Subscription-Key': config.azure.key,
-      'Content-Type': contentType,
-      Accept: 'application/json',
-      'User-Agent': 'web-agent-hub-speech-broker',
+  const data = await fetchWithTimeout(
+    fetchImpl,
+    endpoint,
+    {
+      method: 'POST',
+      headers: {
+        'Ocp-Apim-Subscription-Key': config.azure.key,
+        'Content-Type': contentType,
+        Accept: 'application/json',
+        'User-Agent': 'web-agent-hub-speech-broker',
+      },
+      body: audioBuffer,
     },
-    body: audioBuffer,
-  }, timeoutMs);
-  if (!res || !res.ok) throw new Error(`Azure STT failed with status ${res ? res.status : 'unknown'}.`);
-  const data = await res.json();
+    timeoutMs,
+    { provider: 'azure' },
+    async (res) => {
+      if (!res || !res.ok) {
+        const upstreamStatus = Number(res?.status || 0);
+        const { detail } = await readUpstreamErrorDetail(res, [config.azure.key]);
+        throw new SpeechBrokerError(
+          `Azure STT v1 识别失败（HTTP ${upstreamStatus || 'unknown'}）${detail ? `：${detail}` : ''}`,
+          {
+            status: 502,
+            code: 'SPEECH_UPSTREAM_ERROR',
+            provider: 'azure',
+            upstreamStatus,
+            hint: hintForUpstreamStatus(upstreamStatus, 'azure'),
+          },
+        );
+      }
+      return res.json();
+    },
+  );
   const best = Array.isArray(data && data.NBest) && data.NBest.length > 0 ? data.NBest[0] : null;
   const text = String((data && data.DisplayText) ?? (best && best.Display) ?? '').trim();
   const confidence = best && typeof best.Confidence === 'number' && Number.isFinite(best.Confidence) ? best.Confidence : null;
@@ -549,54 +552,34 @@ async function transcribeWithAzure(
         fetchImpl,
         timeoutMs,
       );
-    } catch {
-      // Fall back seamlessly to classic REST v1 when Fast Transcription is unavailable.
+    } catch (err) {
+      if (err?.upstreamStatus === 401 || err?.upstreamStatus === 403) {
+        throw err;
+      }
+      const canFallbackToV1 = FAST_STT_FALLBACK_STATUSES.has(err?.upstreamStatus)
+        || err?.code === 'AZURE_FAST_STT_UNSUPPORTED';
+      if (!canFallbackToV1) {
+        throw err;
+      }
+      try {
+        return await transcribeWithAzureV1({ audioBuffer, contentType, language }, config, fetchImpl, timeoutMs);
+      } catch (v1Err) {
+        const fastMsg = err?.message || '';
+        const v1Msg = v1Err?.message || 'Azure STT v1 失败';
+        throw new SpeechBrokerError(
+          `${v1Msg}${fastMsg ? `（Fast STT 回退原因：${fastMsg}）` : ''}`,
+          {
+            status: v1Err?.status || 502,
+            code: v1Err?.code || 'SPEECH_UPSTREAM_ERROR',
+            provider: 'azure',
+            upstreamStatus: v1Err?.upstreamStatus ?? err?.upstreamStatus ?? 0,
+            hint: v1Err?.hint || hintForUpstreamStatus(v1Err?.upstreamStatus || 0, 'azure'),
+          },
+        );
+      }
     }
   }
   return transcribeWithAzureV1({ audioBuffer, contentType, language }, config, fetchImpl, timeoutMs);
-}
-
-async function transcribeWithVolcengine({ audioBuffer, diarization = true }, config, fetchImpl, timeoutMs) {
-  const res = await fetchWithTimeout(fetchImpl, config.volcengine.asrEndpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Api-Key': config.volcengine.apiKey,
-      'X-Api-Resource-Id': config.volcengine.asrResourceId,
-      'X-Api-Request-Id': crypto.randomUUID(),
-    },
-    body: JSON.stringify({
-      user: { uid: 'web-agent-hub' },
-      audio: { data: audioBuffer.toString('base64') },
-      request: {
-        model_name: 'bigmodel',
-        enable_itn: true,
-        enable_punc: true,
-        enable_ddc: true,
-        ...(diarization ? { show_utterances: true, enable_speaker_info: true } : {}),
-      },
-    }),
-  }, timeoutMs);
-  if (!res || !res.ok) throw new Error(`Volcengine ASR failed with status ${res ? res.status : 'unknown'}.`);
-  const data = await res.json();
-  const utterances = Array.isArray(data && data.result && data.result.utterances) ? data.result.utterances : [];
-  const rawSegments = utterances.map((u) => ({
-    speaker: u && u.additions && u.additions.speaker !== undefined ? u.additions.speaker : (u ? u.speaker : undefined),
-    text: u ? u.text : '',
-    startMs: u ? u.start_time : null,
-    endMs: u ? u.end_time : null,
-  }));
-  const fallbackText = String((data && data.result && data.result.text) || '').trim();
-  const normalized = normalizeSpeakerSegments(rawSegments, fallbackText);
-  return {
-    ok: true,
-    provider: 'volcengine',
-    text: normalized.text,
-    confidence: null,
-    segments: normalized.segments,
-    speakerCount: normalized.speakerCount,
-    formattedText: normalized.formattedText,
-  };
 }
 
 async function transcribeSpeech(
@@ -623,31 +606,51 @@ async function transcribeSpeech(
   const safeDiarization = diarization !== false;
   const safeMaxSpeakers = clampMaxSpeakers(maxSpeakers);
 
-  const config = resolveSpeechConfig(env);
-  const { candidates, error } = resolveCandidateProviders(provider, config, ['azure', 'volcengine']);
-  if (error) return error;
-
-  let lastError = 'Speech transcription failed.';
-  for (const candidate of candidates) {
-    try {
-      return candidate === 'azure'
-        ? await transcribeWithAzure(
-          { audioBuffer, contentType: safeContentType, language: safeLang, diarization: safeDiarization, maxSpeakers: safeMaxSpeakers },
-          config,
-          fetchImpl,
-          timeoutMs,
-        )
-        : await transcribeWithVolcengine(
-          { audioBuffer, diarization: safeDiarization },
-          config,
-          fetchImpl,
-          timeoutMs,
-        );
-    } catch (err) {
-      lastError = (err && err.message) || 'Speech transcription failed.';
-    }
+  const requested = String(provider || 'auto').trim().toLowerCase() || 'auto';
+  if (requested === 'volcengine') {
+    return fail(
+      400,
+      'UNSUPPORTED_OPERATION',
+      '火山豆包仅支持流式实时 ASR（WebSocket /api/speech/token），不支持 REST /api/speech/stt，请使用实时流式识别或切换到 Azure。',
+      {
+        provider: 'volcengine',
+        hint: '请通过 /api/speech/token 使用火山豆包实时流式 ASR，或切换至 Azure Speech 进行 REST 音频转写。',
+      },
+    );
   }
-  return fail(502, 'SPEECH_UPSTREAM_ERROR', lastError);
+  if (requested !== 'auto' && requested !== 'azure') {
+    return fail(400, 'INVALID_PROVIDER', 'Unsupported speech provider.');
+  }
+
+  const config = resolveSpeechConfig(env);
+  if (!config.azure.configured) {
+    return fail(
+      503,
+      'SPEECH_NOT_CONFIGURED',
+      'Azure Speech 语音识别（STT）尚未配置，请前往「设置 → 云能力密钥」添加并验真 Azure Speech 密钥。',
+      { provider: 'azure', hint: VAULT_HINT },
+    );
+  }
+  if (config.azure.capabilities.stt === false) {
+    const reason = config.azure.verified?.checks?.sts?.message || '当前密钥未通过验真';
+    return fail(
+      503,
+      'SPEECH_CAPABILITY_UNAVAILABLE',
+      `Azure Speech STT 不可用：${reason}`,
+      { provider: 'azure', hint: VAULT_HINT },
+    );
+  }
+
+  try {
+    return await transcribeWithAzure(
+      { audioBuffer, contentType: safeContentType, language: safeLang, diarization: safeDiarization, maxSpeakers: safeMaxSpeakers },
+      config,
+      fetchImpl,
+      timeoutMs,
+    );
+  } catch (err) {
+    return errorToFailResult(err, 'Azure Speech 语音识别失败。', 'azure');
+  }
 }
 
 async function issueSpeechToken(
@@ -658,7 +661,24 @@ async function issueSpeechToken(
   const requested = String(provider || 'azure').trim().toLowerCase() || 'azure';
   if (requested === 'volcengine') {
     if (!config.volcengine.realtimeConfigured) {
-      return fail(503, 'SPEECH_NOT_CONFIGURED', 'Volcengine Realtime ASR API key is not configured.');
+      return fail(
+        503,
+        'SPEECH_NOT_CONFIGURED',
+        '火山豆包实时 ASR 尚未配置，请前往「设置 → 云能力密钥」添加并验真火山豆包密钥。',
+        { provider: 'volcengine', hint: VAULT_HINT },
+      );
+    }
+    if (config.volcengine.capabilities.realtimeAsr === false) {
+      const reason = config.volcengine.verified?.checks?.realtimeAsr?.message || '当前密钥未开通实时 ASR 能力';
+      return fail(
+        503,
+        'SPEECH_CAPABILITY_UNAVAILABLE',
+        `火山豆包实时 ASR 不可用：${reason}`,
+        {
+          provider: 'volcengine',
+          hint: '请前往「设置 → 云能力密钥」重新测试火山豆包密钥或检查豆包实时语音识别权限。',
+        },
+      );
     }
     return {
       ok: true,
@@ -670,26 +690,72 @@ async function issueSpeechToken(
       expiresInSeconds: 600,
     };
   }
-  const { candidates, error } = resolveCandidateProviders(requested, config, ['azure']);
-  if (error) return error;
+  if (requested !== 'azure' && requested !== 'auto') {
+    return fail(400, 'INVALID_PROVIDER', 'Unsupported speech provider.');
+  }
+  if (!config.azure.configured) {
+    return fail(
+      503,
+      'SPEECH_NOT_CONFIGURED',
+      'Azure Speech 尚未配置，请前往「设置 → 云能力密钥」添加并验真 Azure Speech 密钥。',
+      { provider: 'azure', hint: VAULT_HINT },
+    );
+  }
+  if (config.azure.capabilities.realtimeAsr === false) {
+    const reason = config.azure.verified?.checks?.sts?.message || '当前密钥未通过验真';
+    return fail(
+      503,
+      'SPEECH_CAPABILITY_UNAVAILABLE',
+      `Azure Speech 实时令牌不可用：${reason}`,
+      { provider: 'azure', hint: VAULT_HINT },
+    );
+  }
 
   try {
-    const res = await fetchWithTimeout(fetchImpl, `https://${config.azure.region}.api.cognitive.microsoft.com/sts/v1.0/issueToken`, {
-      method: 'POST',
-      headers: {
-        'Ocp-Apim-Subscription-Key': config.azure.key,
-        'Content-Length': '0',
-        'User-Agent': 'web-agent-hub-speech-broker',
+    const token = await fetchWithTimeout(
+      fetchImpl,
+      `https://${config.azure.region}.api.cognitive.microsoft.com/sts/v1.0/issueToken`,
+      {
+        method: 'POST',
+        headers: {
+          'Ocp-Apim-Subscription-Key': config.azure.key,
+          'Content-Length': '0',
+          'User-Agent': 'web-agent-hub-speech-broker',
+        },
       },
-    }, timeoutMs);
-    if (!res || !res.ok) {
-      return fail(502, 'SPEECH_UPSTREAM_ERROR', `Azure Speech token request failed with status ${res ? res.status : 'unknown'}.`);
-    }
-    const token = String(await res.text()).trim();
-    if (!token) return fail(502, 'SPEECH_UPSTREAM_ERROR', 'Azure Speech returned an empty token.');
-    return { ok: true, provider: candidates[0], token, region: config.azure.region, expiresInSeconds: 600 };
+      timeoutMs,
+      { provider: 'azure' },
+      async (res) => {
+        if (!res || !res.ok) {
+          const upstreamStatus = Number(res?.status || 0);
+          const { detail } = await readUpstreamErrorDetail(res, [config.azure.key]);
+          throw new SpeechBrokerError(
+            `Azure Speech Token 请求失败（HTTP ${upstreamStatus || 'unknown'}）${detail ? `：${detail}` : ''}`,
+            {
+              status: 502,
+              code: 'SPEECH_UPSTREAM_ERROR',
+              provider: 'azure',
+              upstreamStatus,
+              hint: hintForUpstreamStatus(upstreamStatus, 'azure'),
+            },
+          );
+        }
+        const text = String(await res.text()).trim();
+        if (!text) {
+          throw new SpeechBrokerError('Azure Speech 返回了空 Token。', {
+            status: 502,
+            code: 'SPEECH_UPSTREAM_ERROR',
+            provider: 'azure',
+            upstreamStatus: Number(res.status || 200),
+            hint: VAULT_HINT,
+          });
+        }
+        return text;
+      },
+    );
+    return { ok: true, provider: 'azure', token, region: config.azure.region, expiresInSeconds: 600 };
   } catch (err) {
-    return fail(502, 'SPEECH_UPSTREAM_ERROR', (err && err.message) || 'Azure Speech token request failed.');
+    return errorToFailResult(err, 'Azure Speech Token 请求失败。', 'azure');
   }
 }
 

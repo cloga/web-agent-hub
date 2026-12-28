@@ -86,7 +86,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
   const azureSpeechKey = env.AZURE_SPEECH_KEY || '';
   const hubUrl = env.HUB_URL || '';
   const explicitSpeechProvider = String(env.STACKCHAN_SPEECH_PROVIDER || '').trim();
-  const speechProvider = explicitSpeechProvider || (hubUrl && !azureSpeechKey ? 'hub' : 'azure');
+  const speechProvider = explicitSpeechProvider || (hubUrl ? 'hub' : 'azure');
   const port = Number(env.STACKCHAN_PORT || env.PORT || 18790);
   const host = env.STACKCHAN_HOST || '127.0.0.1';
   const publicBaseUrl = env.STACKCHAN_PUBLIC_URL || '';
@@ -282,7 +282,10 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
   runCli().catch((err) => {
-    console.error(`[stackchan-gateway] fatal: ${err?.message || err}`);
+    const code = err?.code ? ` [${err.code}]` : '';
+    const detail = err?.stack || err?.message || String(err);
+    const ctx = `host=${process.env.STACKCHAN_HOST || '127.0.0.1'} port=${process.env.STACKCHAN_PORT || process.env.PORT || 18790} hub=${process.env.HUB_URL ? 'configured' : 'unset'} speech=${process.env.STACKCHAN_SPEECH_PROVIDER || (process.env.HUB_URL ? 'hub' : 'azure')}`;
+    console.error(`[stackchan-gateway] fatal startup error${code} (${ctx}): ${detail}`);
     process.exit(1);
   });
 }

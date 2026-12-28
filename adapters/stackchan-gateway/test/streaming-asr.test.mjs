@@ -8,6 +8,7 @@ import {
   buildStreamingWavHeader,
   createStreamingAsrManager,
 } from '../src/streamingAsr.mjs';
+import { createHubSpeechProvider } from '../src/speech.mjs';
 
 function createFakeWebSocketClass() {
   const instances = [];
@@ -381,5 +382,186 @@ describe('createStreamingAsrManager', () => {
     assert.equal(abortRes.text, '');
     assert.equal(abortRes.reason, 'aborted');
     assert.equal(instances[3].closed, true);
+  });
+
+  it('prefers Hub Vault over stray local Volcengine config, honors cached realtimeAsr capabilities, invalidates token cache on 401/403, and preserves structured token errors', async () => {
+    const { FakeWebSocket, instances } = createFakeWebSocketClass();
+    let volcTokenCalls = 0;
+    let azureTokenCalls = 0;
+
+    // 1. Vault-first: explicit volcengine calls Hub issueToken even when local volcengineConfig.apiKey is set
+    const hubVolcMgr = createStreamingAsrManager({
+      speechProvider: {
+        configured: true,
+        getAsrProvider: () => 'volcengine',
+        async issueToken({ provider }) {
+          assert.equal(provider, 'volcengine');
+          volcTokenCalls += 1;
+          return { token: `hub-volc-tok-${volcTokenCalls}`, expiresInSeconds: 600 };
+        },
+      },
+      volcengineConfig: { apiKey: 'stale-local-key' },
+      WebSocketImpl: FakeWebSocket,
+      logger: { warn() {} },
+    });
+    assert.equal(hubVolcMgr.resolveBackend(), 'volcengine');
+    const vs1 = hubVolcMgr.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    assert.equal(volcTokenCalls, 1);
+    // Simulate WS 401 auth failure -> must invalidate cached volcengine token immediately
+    instances[0].emit('error', { message: 'Unexpected server response: 401' });
+    const vr1 = await vs1.finish({ timeoutMs: 200 });
+    assert.equal(vr1.ok, false);
+    assert.equal(vr1.provider, 'volcengine');
+    assert.equal(vr1.upstreamStatus, 401);
+
+    const vs2 = hubVolcMgr.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    assert.equal(volcTokenCalls, 2, 'volcengine token cache must be invalidated after 401');
+    vs2.abort();
+
+    // 2. Auto mode picks first provider with capabilities.realtimeAsr === true from cached capabilities
+    const capsMgr = createStreamingAsrManager({
+      speechProvider: {
+        configured: true,
+        getAsrProvider: () => 'auto',
+        issueToken: async () => ({ token: 'tok', region: 'eastus' }),
+        getCachedCapabilities: () => ({
+          defaultProvider: 'azure',
+          providers: {
+            azure: { configured: false, capabilities: { realtimeAsr: false } },
+            volcengine: { configured: true, capabilities: { realtimeAsr: true } },
+          },
+        }),
+      },
+      WebSocketImpl: FakeWebSocket,
+      logger: { warn() {} },
+    });
+    assert.equal(capsMgr.resolveBackend(), 'volcengine');
+
+    // 3. Azure token cache invalidates on 401 WS error AND preserves structured token error fields
+    let failNextAzureToken = false;
+    const azureMgr = createStreamingAsrManager({
+      speechProvider: {
+        configured: true,
+        getAsrProvider: () => 'azure',
+        async issueToken() {
+          azureTokenCalls += 1;
+          if (failNextAzureToken) {
+            throw Object.assign(new Error('Hub Speech token failed (502) [SPEECH_UPSTREAM_ERROR]: Azure 401'), {
+              status: 502,
+              upstreamStatus: 401,
+              code: 'SPEECH_UPSTREAM_ERROR',
+              provider: 'azure',
+              hint: 'Check Azure Speech key',
+            });
+          }
+          return { token: `az-tok-${azureTokenCalls}`, region: 'eastasia', expiresInSeconds: 600 };
+        },
+      },
+      WebSocketImpl: FakeWebSocket,
+      logger: { warn() {} },
+    });
+    const as1 = azureMgr.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    assert.equal(azureTokenCalls, 1);
+    instances[instances.length - 1].fail('Unexpected server response: 401');
+    const ar1 = await as1.finish({ timeoutMs: 200 });
+    assert.equal(ar1.ok, false);
+    assert.equal(ar1.provider, 'azure');
+    assert.equal(ar1.upstreamStatus, 401);
+
+    failNextAzureToken = true;
+    const as2 = azureMgr.startSession({ audioFormat: 'pcm' });
+    const ar2 = await as2.finish({ timeoutMs: 200 });
+    assert.equal(azureTokenCalls, 2, 'azure token cache must be invalidated after 401');
+    assert.equal(ar2.ok, false);
+    assert.equal(ar2.status, 502);
+    assert.equal(ar2.upstreamStatus, 401);
+    assert.equal(ar2.code, 'SPEECH_UPSTREAM_ERROR');
+    assert.equal(ar2.provider, 'azure');
+    assert.equal(ar2.hint, 'Check Azure Speech key');
+  });
+
+  it('uses stale-while-revalidate capabilities after 30s TTL expiry in auto mode without regressing Volcengine-only routing to Azure', async () => {
+    const { FakeWebSocket } = createFakeWebSocketClass();
+    let clock = 1_000_000;
+    let capsCalls = 0;
+    let failCaps = false;
+    let nextCaps = {
+      ok: true,
+      defaultProvider: 'volcengine',
+      providers: {
+        azure: { configured: false, capabilities: { realtimeAsr: false, tts: false } },
+        volcengine: { configured: true, capabilities: { realtimeAsr: true, tts: true } },
+      },
+    };
+
+    const hubSpeech = createHubSpeechProvider({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'host-tok-1',
+      speechProvider: 'auto',
+      nowImpl: () => clock,
+      logger: { warn() {} },
+      fetchImpl: async (url) => {
+        if (url.endsWith('/api/speech/capabilities')) {
+          capsCalls += 1;
+          if (failCaps) {
+            return {
+              ok: false,
+              status: 503,
+              async text() { return JSON.stringify({ ok: false, code: 'VAULT_READ_FAILED', error: 'transient 503' }); },
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            async json() { return nextCaps; },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() { return { token: 'volc-tok', endpoint: 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime', provider: 'volcengine' }; },
+        };
+      },
+    });
+
+    const mgr = createStreamingAsrManager({
+      speechProvider: hubSpeech,
+      WebSocketImpl: FakeWebSocket,
+      nowImpl: () => clock,
+      logger: { warn() {} },
+    });
+
+    // Initial warmup populates 30s capabilities cache
+    await hubSpeech.getCapabilities();
+    assert.equal(capsCalls, 1);
+    assert.equal(hubSpeech.isCapabilitiesCacheFresh(), true);
+    assert.equal(mgr.resolveBackend(), 'volcengine');
+    assert.equal(capsCalls, 1);
+
+    // Advance past 30s TTL: cache is stale, yet resolveBackend() MUST synchronously stay 'volcengine'
+    // AND kick off a background capabilities refresh.
+    clock += 35_000;
+    assert.equal(hubSpeech.isCapabilitiesCacheFresh(), false);
+    assert.equal(hubSpeech.getCachedCapabilities(), null);
+    assert.ok(hubSpeech.getCachedCapabilities({ allowStale: true }));
+
+    assert.equal(mgr.resolveBackend(), 'volcengine', 'expired capabilities cache must NOT regress Volcengine-only auto routing to Azure');
+    assert.equal(capsCalls, 2, 'expired capabilities cache must trigger background refresh');
+
+    await flushMicrotasks();
+    assert.equal(hubSpeech.isCapabilitiesCacheFresh(), true);
+    assert.equal(mgr.resolveBackend(), 'volcengine');
+    assert.equal(capsCalls, 2, 'freshly refreshed cache must not re-fetch immediately');
+
+    // Even if a subsequent background refresh fails transiently after another >30s idle, stale snapshot stays intact
+    clock += 35_000;
+    failCaps = true;
+    assert.equal(mgr.resolveBackend(), 'volcengine');
+    assert.equal(capsCalls, 3);
+    await flushMicrotasks();
+    assert.equal(mgr.resolveBackend(), 'volcengine');
   });
 });

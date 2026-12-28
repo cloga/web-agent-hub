@@ -25,7 +25,21 @@ const respondBrokerError = (result, fallback) => respond(result.status || 502, {
   ok: false,
   code: result.code || 'SPEECH_ERROR',
   error: result.error || fallback,
+  ...(result.provider ? { provider: result.provider } : {}),
+  ...(result.upstreamStatus !== undefined && result.upstreamStatus !== null ? { upstreamStatus: result.upstreamStatus } : {}),
+  ...(result.hint ? { hint: result.hint } : {}),
 });
+
+function respondVaultErrorIfPresent(effectiveEnv) {
+  const ve = effectiveEnv && effectiveEnv.__speechVaultError;
+  if (!ve) return null;
+  return respond(ve.status || 503, {
+    ok: false,
+    code: ve.code || 'VAULT_READ_FAILED',
+    error: ve.error || '无法读取云能力密钥库。',
+    ...(ve.hint ? { hint: ve.hint } : {}),
+  });
+}
 
 async function authenticateSpeechCaller(request, { store = null, env = process.env } = {}) {
   const activeStore = store || getStore(env);
@@ -71,6 +85,8 @@ async function handleGetSpeechCapabilities(request, { store = null, env = proces
     return respond(401, { ok: false, error: 'Unauthorized' });
   }
   const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
+  const vaultErr = respondVaultErrorIfPresent(effectiveEnv);
+  if (vaultErr) return vaultErr;
   return respond(200, getSpeechCapabilities(effectiveEnv));
 }
 
@@ -83,6 +99,8 @@ async function handlePostSpeechTts(request, { store = null, env = process.env, f
   if (parsed.error) return parsed.error;
 
   const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
+  const vaultErr = respondVaultErrorIfPresent(effectiveEnv);
+  if (vaultErr) return vaultErr;
   const { text, provider, voice, lang, style, rate, outputFormat } = parsed.body;
   const startedAt = Date.now();
   const result = await synthesizeSpeech(
@@ -162,6 +180,8 @@ async function handlePostSpeechStt(request, { store = null, env = process.env, f
   const maxSpeakers = parseOptionalInt(rawMaxSpeakers);
 
   const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
+  const vaultErr = respondVaultErrorIfPresent(effectiveEnv);
+  if (vaultErr) return vaultErr;
   const startedAt = Date.now();
   const result = await transcribeSpeech(
     {
@@ -202,6 +222,8 @@ async function handlePostSpeechToken(request, { store = null, env = process.env,
   }
 
   const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
+  const vaultErr = respondVaultErrorIfPresent(effectiveEnv);
+  if (vaultErr) return vaultErr;
   const result = await issueSpeechToken({ provider: requestedProvider }, { env: effectiveEnv, fetchImpl, timeoutMs });
   if (!result.ok) return respondBrokerError(result, 'Speech token issuance failed.');
   return respond(200, {

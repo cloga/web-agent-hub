@@ -77,8 +77,17 @@ test('buildVolcengineSessionCreateEvent omits mode for 2.0 and includes mode for
   assert.deepEqual(evt20.session.audio.input.transcription.keywords, ['StackChan', '小鸡蛋', '梦梦']);
   assert.equal(evt20.session.audio.input.turn_detection, null);
   assert.equal('mode' in evt20.extension.request, false);
-  assert.equal(evt20.extension.request.noise_suppression, 1);
+  assert.equal('noise_suppression' in evt20.extension.request, false, 'noise_suppression must be omitted by default');
+  assert.equal(cfg20.noiseSuppression, null);
   assert.equal(evt20.extension.request.recognition_scenario, 'voice_assistant');
+
+  const cfgNoiseOff = normalizeVolcengineRealtimeConfig({ noiseSuppression: false });
+  assert.equal(cfgNoiseOff.noiseSuppression, 0);
+  assert.equal(buildVolcengineSessionCreateEvent({ config: cfgNoiseOff }).extension.request.noise_suppression, 0);
+
+  const cfgNoiseOn = normalizeVolcengineRealtimeConfig({ noiseSuppression: '1' });
+  assert.equal(cfgNoiseOn.noiseSuppression, 1);
+  assert.equal(buildVolcengineSessionCreateEvent({ config: cfgNoiseOn }).extension.request.noise_suppression, 1);
 
   const cfg25 = normalizeVolcengineRealtimeConfig({
     model: 'seed-asr-realtime-2.5-261225',
@@ -87,6 +96,70 @@ test('buildVolcengineSessionCreateEvent omits mode for 2.0 and includes mode for
   });
   const evt25 = buildVolcengineSessionCreateEvent({ sampleRate: 16000, config: cfg25 });
   assert.equal(evt25.extension.request.mode, 'smart');
+  assert.equal('noise_suppression' in evt25.extension.request, false);
+});
+
+test('Volcengine Realtime preserves structured error details on session.failed, resolveAuth failure, and abnormal WS close', async () => {
+  // 1. session.failed preserves errorCode, error detail, and provider: 'volcengine'
+  const { FakeWebSocket, instances } = createFakeVolcWebSocketClass();
+  const s1 = startVolcengineRealtimeSession({
+    device: { audioFormat: 'pcm', audioSampleRate: 16000 },
+    config: { apiKey: 'volc-key', model: 'seed-asr-realtime-2.0' },
+    WebSocketImpl: FakeWebSocket,
+    logger: { warn() {} },
+  });
+  await flushMicrotasks();
+  instances[0].open();
+  instances[0].receiveJson({
+    type: 'session.failed',
+    error: { code: '45000030', message: 'resource not granted', status: 403 },
+  });
+  const res1 = await s1.finish({ timeoutMs: 500 });
+  assert.equal(res1.ok, false);
+  assert.equal(res1.provider, 'volcengine');
+  assert.equal(res1.errorCode, '45000030');
+  assert.equal(res1.upstreamStatus, 403);
+  assert.match(res1.error, /resource not granted/);
+
+  // 2. resolveAuth failure preserves Hub error status/upstreamStatus/code/hint
+  const authErr = Object.assign(new Error('Hub Speech token failed (502) [SPEECH_UPSTREAM_ERROR]: invalid key'), {
+    status: 502,
+    upstreamStatus: 401,
+    code: 'SPEECH_UPSTREAM_ERROR',
+    hint: 'Check Volcengine key in Vault',
+  });
+  const s2 = startVolcengineRealtimeSession({
+    device: { audioFormat: 'pcm', audioSampleRate: 16000 },
+    config: { model: 'seed-asr-realtime-2.0' },
+    resolveAuth: async () => { throw authErr; },
+    WebSocketImpl: FakeWebSocket,
+    logger: { warn() {} },
+  });
+  const res2 = await s2.finish({ timeoutMs: 500 });
+  assert.equal(res2.ok, false);
+  assert.equal(res2.provider, 'volcengine');
+  assert.equal(res2.status, 502);
+  assert.equal(res2.upstreamStatus, 401);
+  assert.equal(res2.errorCode, 'SPEECH_UPSTREAM_ERROR');
+  assert.equal(res2.hint, 'Check Volcengine key in Vault');
+  assert.match(res2.error, /invalid key/);
+
+  // 3. Unexpected close(code, reason) upgrades bare ws_error and preserves close detail
+  const s3 = startVolcengineRealtimeSession({
+    device: { audioFormat: 'pcm', audioSampleRate: 16000 },
+    config: { apiKey: 'volc-key', model: 'seed-asr-realtime-2.0' },
+    WebSocketImpl: FakeWebSocket,
+    logger: { warn() {} },
+  });
+  await flushMicrotasks();
+  instances[1].open();
+  instances[1].emit('error', { message: 'ws_error' });
+  instances[1].emit('close', { code: 1008, reason: 'invalid_value: noise_suppression rejected' });
+  const res3 = await s3.finish({ timeoutMs: 500 });
+  assert.equal(res3.ok, false);
+  assert.equal(res3.provider, 'volcengine');
+  assert.notEqual(res3.error, 'ws_error');
+  assert.match(res3.error, /1008.*noise_suppression rejected/);
 });
 
 test('Volcengine Realtime 2.0 full streaming lifecycle collects connect/ttft/e2f/flicker telemetry', async () => {
@@ -181,6 +254,7 @@ test('Volcengine Realtime 2.5 smart mode prefers transcript_edit.completed over 
 
 test('createStreamingAsrManager routes volcengine vs azure cleanly and records telemetry store + JSONL', async () => {
   const { FakeWebSocket } = createFakeVolcWebSocketClass();
+  // Hub Vault takes priority over stray local Volcengine key when Hub speech is active in auto mode
   const mgr = createStreamingAsrManager({
     speechProvider: {
       getAsrProvider: () => 'auto',
@@ -190,7 +264,15 @@ test('createStreamingAsrManager routes volcengine vs azure cleanly and records t
     WebSocketImpl: FakeWebSocket,
   });
   assert.equal(mgr.isAvailable(), true);
-  assert.equal(mgr.resolveBackend(), 'volcengine');
+  assert.equal(mgr.resolveBackend(), 'azure');
+
+  // Local Volcengine key is used only when Hub is absent
+  const localOnlyMgr = createStreamingAsrManager({
+    speechProvider: { configured: false },
+    volcengineConfig: { apiKey: 'local-volc-key', model: 'seed-asr-realtime-2.0' },
+    WebSocketImpl: FakeWebSocket,
+  });
+  assert.equal(localOnlyMgr.resolveBackend(), 'volcengine');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'asr-tel-'));
   const logFile = path.join(tmpDir, 'asr.jsonl');

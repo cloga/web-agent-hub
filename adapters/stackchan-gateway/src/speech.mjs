@@ -1,3 +1,5 @@
+import { parseHubErrorResponse } from './speechErrors.mjs';
+
 export function wrapPcm16AsWav(pcmBuffer, { sampleRate = 16000, channels = 1, bitsPerSample = 16 } = {}) {
   const pcm = Buffer.isBuffer(pcmBuffer) ? pcmBuffer : Buffer.from(pcmBuffer || []);
   const sr = Math.floor(Number(sampleRate));
@@ -127,7 +129,11 @@ export function createAzureSpeechProvider({
 
     if (!res.ok) {
       const detail = await res.text().catch(() => '');
-      throw new Error(`Azure Speech STT failed (${res.status}): ${detail.slice(0, 300)}`);
+      const err = new Error(`Azure Speech STT failed (${res.status}): ${detail.slice(0, 300)}`);
+      err.status = res.status;
+      err.upstreamStatus = res.status;
+      err.provider = 'azure';
+      throw err;
     }
 
     const raw = await res.json();
@@ -170,7 +176,11 @@ export function createAzureSpeechProvider({
 
     if (!res.ok) {
       const detail = await res.text().catch(() => '');
-      throw new Error(`Azure Speech TTS failed (${res.status}): ${detail.slice(0, 300)}`);
+      const err = new Error(`Azure Speech TTS failed (${res.status}): ${detail.slice(0, 300)}`);
+      err.status = res.status;
+      err.upstreamStatus = res.status;
+      err.provider = 'azure';
+      throw err;
     }
 
     const arrayBuf = await res.arrayBuffer();
@@ -253,6 +263,9 @@ export function createHubSpeechProvider({
   ttsOutputFormat = 'opus',
   fetchImpl = globalThis.fetch,
   timeoutMs = 15_000,
+  capabilitiesTtlMs = 30_000,
+  nowImpl = Date.now,
+  logger = console,
 } = {}) {
   const baseUrl = String(hubUrl || '').trim().replace(/\/+$/, '');
   const cleanAuth = String(authHeader || '').trim();
@@ -272,6 +285,7 @@ export function createHubSpeechProvider({
   let activeVoice = String(ttsVoice || '').trim();
   let lastAsrProvider = '';
   let lastTtsProvider = '';
+  let capabilitiesCache = null;
 
   function getProvider() {
     return activeProvider;
@@ -398,7 +412,10 @@ export function createHubSpeechProvider({
 
     if (!res.ok) {
       const detail = await res.text().catch(() => '');
-      throw new Error(`Hub Speech STT failed (${res.status}): ${detail.slice(0, 300)}`);
+      throw parseHubErrorResponse(res.status, detail, {
+        defaultProvider: provider && provider !== 'auto' ? provider : '',
+        operation: 'Hub Speech STT',
+      });
     }
 
     const data = await res.json();
@@ -464,7 +481,10 @@ export function createHubSpeechProvider({
 
     if (!res.ok) {
       const detail = await res.text().catch(() => '');
-      throw new Error(`Hub Speech TTS failed (${res.status}): ${detail.slice(0, 300)}`);
+      throw parseHubErrorResponse(res.status, detail, {
+        defaultProvider: provider && provider !== 'auto' ? provider : '',
+        operation: 'Hub Speech TTS',
+      });
     }
 
     const arrayBuf = await res.arrayBuffer();
@@ -502,7 +522,10 @@ export function createHubSpeechProvider({
 
     if (!res.ok) {
       const detail = await res.text().catch(() => '');
-      throw new Error(`Hub Speech token failed (${res.status}): ${detail.slice(0, 300)}`);
+      throw parseHubErrorResponse(res.status, detail, {
+        defaultProvider: provider && provider !== 'auto' ? provider : '',
+        operation: 'Hub Speech token',
+      });
     }
 
     const data = await res.json();
@@ -518,6 +541,47 @@ export function createHubSpeechProvider({
     };
   }
 
+  function getCachedCapabilities({ allowStale = false } = {}) {
+    if (!capabilitiesCache) return null;
+    if (!allowStale && nowImpl() >= capabilitiesCache.expiresAt) return null;
+    return capabilitiesCache.data;
+  }
+
+  function isCapabilitiesCacheFresh() {
+    return Boolean(capabilitiesCache && nowImpl() < capabilitiesCache.expiresAt);
+  }
+
+  async function getCapabilities({ force = false } = {}) {
+    if (!configured) return null;
+    if (!force && capabilitiesCache && nowImpl() < capabilitiesCache.expiresAt) {
+      return capabilitiesCache.data;
+    }
+    try {
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        `${baseUrl}/api/speech/capabilities`,
+        {
+          method: 'GET',
+          headers: buildHeaders({ Accept: 'application/json' }),
+        },
+        timeoutMs,
+      );
+      if (!res.ok) {
+        const detail = await res.text().catch(() => '');
+        const err = parseHubErrorResponse(res.status, detail, { operation: 'Hub Speech capabilities' });
+        logger?.warn?.(`[stackchan-gateway] ${err.message}`);
+        return null;
+      }
+      const data = await res.json();
+      const ttl = Math.max(1000, Number(capabilitiesTtlMs) || 30_000);
+      capabilitiesCache = { data, expiresAt: nowImpl() + ttl };
+      return data;
+    } catch (err) {
+      logger?.warn?.(`[stackchan-gateway] Hub Speech capabilities fetch failed: ${err?.message || err}`);
+      return null;
+    }
+  }
+
   return {
     configured,
     getProvider,
@@ -531,6 +595,9 @@ export function createHubSpeechProvider({
     transcribe,
     synthesize,
     issueToken,
+    getCapabilities,
+    getCachedCapabilities,
+    isCapabilitiesCacheFresh,
   };
 }
 

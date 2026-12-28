@@ -16,11 +16,11 @@ const {
   sanitizeId,
 } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
+const { buildAzureTtsSsml, isGameAzureTtsConfigured, synthesizeGameVaultTts } = require('../lib/gameTts');
 const { resolveGameCallerMember } = require('../lib/gameCallerAuth');
 const { sendToGroup } = require('../lib/webPubSub');
 const { mergeAgentWithHeartbeat } = require('./hosts');
 const {
-  ALLOWED_AZURE_VOICES,
   GAME_PERSONAS,
   GAME_PHASES,
   GAME_TYPES,
@@ -57,7 +57,6 @@ const DEFAULT_AGENT_TURN_TIMEOUT_MS = 40000;
 const MIN_AGENT_TURN_TIMEOUT_MS = 3000;
 const MAX_AGENT_TURN_TIMEOUT_MS = 60000;
 const MAX_RETAINED_FINISHED_GAMES = 10;
-const ALLOWED_AZURE_VOICE_SET = new Set(ALLOWED_AZURE_VOICES);
 
 // Per-game write serialization queue to prevent concurrent handleAgentReply overwrites
 const gameWriteQueues = new Map();
@@ -75,25 +74,7 @@ function withGameWriteLock(gameId, fn) {
   return next;
 }
 
-function isAzureTtsConfigured(env = process.env) {
-  return Boolean(String(env.HUB_AZURE_SPEECH_KEY || '').trim());
-}
-
-function escapeXmlForSsml(str) {
-  return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
-
-function buildAzureTtsSsml({ text, voice = MODERATOR_VOICE, rate = '+5%' }) {
-  const safeVoice = ALLOWED_AZURE_VOICE_SET.has(voice) ? voice : MODERATOR_VOICE;
-  const safeRate = /^[+-]?\d{1,2}%$/.test(String(rate || '')) ? String(rate) : '+5%';
-  const escaped = escapeXmlForSsml(String(text || '').trim().slice(0, 300));
-  return `<speak version="1.0" xml:lang="zh-CN"><voice name="${safeVoice}"><prosody rate="${safeRate}">${escaped}</prosody></voice></speak>`;
-}
+const isAzureTtsConfigured = (store, env = process.env) => isGameAzureTtsConfigured(store || getStore(), env);
 
 // In-process waiters for instant resolution when host replies to /api/games/{gameId}/agent-reply
 const gameTurnWaiters = new Map(); // turnId -> { waiters?: Set<fn>, resolved?: boolean, payload?: any }
@@ -256,13 +237,14 @@ async function handleListGames(request) {
   if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
   const url = new URL(request.url || 'http://localhost/', 'http://localhost');
   const gameType = String(url.searchParams.get('gameType') || '').trim().toLowerCase();
-  const [games, agents] = await Promise.all([
+  const [games, agents, ttsEnabled] = await Promise.all([
     store.listGamesForMember(member.memberId, {
       includeAll: member.role === 'owner',
       gameType,
       limit: 50,
     }),
     loadAccessibleAgentsForMember(store, member),
+    isAzureTtsConfigured(store),
   ]);
 
   return {
@@ -272,7 +254,7 @@ async function handleListGames(request) {
       games: games.map(projectGameSummary),
       agents,
       personas: GAME_PERSONAS,
-      ttsEnabled: isAzureTtsConfigured(),
+      ttsEnabled,
       sandboxTemplates: sandbox.SANDBOX_TEMPLATES,
       catalog: [
         {
@@ -497,7 +479,7 @@ async function handleGetGame(request) {
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
       game: projectGameView(game, { viewerMemberId: member.memberId, viewMode, isDirector: canMemberAccessGame(member, game) }),
-      ttsEnabled: isAzureTtsConfigured(),
+      ttsEnabled: await isAzureTtsConfigured(store),
     },
   };
 }
@@ -1430,21 +1412,16 @@ async function handleAgentReply(request) {
   };
 }
 
-async function handleGameTts(request, { fetchImpl = global.fetch, env = process.env } = {}) {
+async function handleGameTts(request, { fetchImpl = global.fetch, env = process.env, store = null } = {}) {
   const gameId = sanitizeId(request.params && request.params.gameId);
   if (!gameId) return { status: 400, jsonBody: { error: 'Missing gameId' } };
-  const store = getStore();
-  const member = (await resolveGameCallerMember(request, store, { gameId, allowDeviceGameGrant: true }))?.member;
+  const activeStore = store || getStore();
+  const member = (await resolveGameCallerMember(request, activeStore, { gameId, allowDeviceGameGrant: true }))?.member;
   if (!member) return { status: 401, jsonBody: { error: 'Unauthorized' } };
 
-  const speechKey = String(env.HUB_AZURE_SPEECH_KEY || '').trim();
-  const speechRegion = String(env.HUB_AZURE_SPEECH_REGION || 'eastus').trim().toLowerCase();
-  if (!speechKey) {
-    return {
-      status: 503,
-      jsonBody: { error: 'Azure Speech TTS 尚未配置。', code: 'TTS_NOT_CONFIGURED' },
-    };
-  }
+  const game = await activeStore.getGame(gameId);
+  if (!game) return { status: 404, jsonBody: { error: 'Game not found' } };
+  if (!canMemberAccessGame(member, game)) return { status: 403, jsonBody: { error: 'Forbidden' } };
 
   let body = {};
   try {
@@ -1456,59 +1433,10 @@ async function handleGameTts(request, { fetchImpl = global.fetch, env = process.
   const text = String(body.text || '').trim().slice(0, 300);
   if (!text) return { status: 400, jsonBody: { error: 'Missing text' } };
 
-  const game = await store.getGame(gameId);
-  if (!game) return { status: 404, jsonBody: { error: 'Game not found' } };
-  if (!canMemberAccessGame(member, game)) return { status: 403, jsonBody: { error: 'Forbidden' } };
-
   const seatId = sanitizeId(body.seatId || '');
   const seat = seatId ? (game.seats || []).find((s) => s.seatId === seatId) : null;
   const requestedVoice = String(body.voice || (seat && seat.voice) || MODERATOR_VOICE).trim();
-  const ssml = buildAzureTtsSsml({
-    text,
-    voice: requestedVoice,
-    rate: body.rate || '+5%',
-  });
-
-  if (!/^[a-z0-9-]+$/.test(speechRegion)) {
-    return { status: 500, jsonBody: { error: 'Invalid Azure Speech region.' } };
-  }
-
-  const endpoint = `https://${speechRegion}.tts.speech.microsoft.com/cognitiveservices/v1`;
-  let res;
-  try {
-    res = await fetchImpl(endpoint, {
-      method: 'POST',
-      headers: {
-        'Ocp-Apim-Subscription-Key': speechKey,
-        'Content-Type': 'application/ssml+xml',
-        'X-Microsoft-OutputFormat': 'audio-24khz-48kbitrate-mono-mp3',
-        'User-Agent': 'web-agent-hub',
-      },
-      body: ssml,
-    });
-  } catch (err) {
-    return {
-      status: 502,
-      jsonBody: { error: `Azure Speech 请求失败：${(err && err.message) || 'network error'}` },
-    };
-  }
-
-  if (!res || !res.ok) {
-    return {
-      status: 502,
-      jsonBody: { error: `Azure Speech 合成失败 (${res ? res.status : 'unknown'})` },
-    };
-  }
-
-  const audioBuf = Buffer.from(await res.arrayBuffer());
-  return {
-    status: 200,
-    headers: {
-      'Content-Type': 'audio/mpeg',
-      'Cache-Control': 'private, max-age=3600',
-    },
-    body: audioBuf,
-  };
+  return synthesizeGameVaultTts({ store: activeStore, env, text, voice: requestedVoice, rate: body.rate, fetchImpl });
 }
 
 async function handleDeleteGame(request) {
@@ -1678,7 +1606,7 @@ app.http('gamesTts', {
   methods: ['POST'],
   authLevel: 'anonymous',
   route: 'games/{gameId}/tts',
-  handler: handleGameTts,
+  handler: (request) => handleGameTts(request),
 });
 
 app.http('gamesReview', {

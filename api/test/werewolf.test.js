@@ -142,9 +142,11 @@ test('moderator announces hunter skip and wolf victory without private death cau
 
 test('Werewolf public moderator TTS uses the independent narrator voice through the existing endpoint', async () => {
   const { MODERATOR_VOICE } = require('../src/lib/gameEngine');
+  const { encryptFields } = require('../src/lib/capabilityVault');
   const previous = process.env.HUB_SESSION_SECRET;
   const previousOwner = process.env.HUB_OWNER_GITHUB_LOGIN;
-  process.env.HUB_SESSION_SECRET = 'werewolf-moderator-tts-test-secret';
+  const secret = 'werewolf-moderator-tts-test-secret';
+  process.env.HUB_SESSION_SECRET = secret;
   process.env.HUB_OWNER_GITHUB_LOGIN = 'example-owner';
   const store = new MemoryStore();
   resetStoreForTest(store);
@@ -152,6 +154,16 @@ test('Werewolf public moderator TTS uses the independent narrator voice through 
     const g = game();
     assert.ok(g.seats.every((seat) => seat.voice !== MODERATOR_VOICE));
     await store.saveGame(g);
+    await store.saveCapabilityVault(undefined, {
+      keys: {
+        azure_speech: {
+          keyId: 'azure_speech',
+          encrypted: encryptFields({ key: 'vault-werewolf-key', region: 'eastus' }, secret),
+          updatedAt: '2026-12-28T10:00:00.000Z',
+          updatedBy: 'owner',
+        },
+      },
+    });
     const entry = engine.projectGameView(g, { viewMode: 'blind' }).channels.public.find((e) => e.kind === 'moderator');
     let ssml = '';
     const result = await gamesApi.handleGameTts({
@@ -159,7 +171,7 @@ test('Werewolf public moderator TTS uses the independent narrator voice through 
       headers: new Headers({ cookie: `hub_session=${signSessionToken('owner')}` }),
       async json() { return { text: entry.text, voice: MODERATOR_VOICE }; },
     }, {
-      env: { HUB_AZURE_SPEECH_KEY: 'test-key', HUB_AZURE_SPEECH_REGION: 'eastus' },
+      env: { HUB_SESSION_SECRET: secret },
       fetchImpl: async (_url, init) => {
         ssml = init.body;
         return { ok: true, arrayBuffer: async () => Uint8Array.from([73, 68, 51]).buffer };

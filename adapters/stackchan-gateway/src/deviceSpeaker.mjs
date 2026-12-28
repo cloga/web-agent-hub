@@ -1,6 +1,7 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage, buildMcpRequest } from './protocol.mjs';
 import { extractSpokenSentences, coalesceSpokenSentences } from './spokenFilter.mjs';
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
+import { classifySpeechError, syncDiagnosticsLastError } from './speechErrors.mjs';
 
 const LED_STATES = Object.freeze({
   idle: Object.freeze({ red: 0, green: 0, blue: 0, emotion: 'neutral' }),
@@ -212,17 +213,18 @@ export async function speakToDevice(
     hardwareCtrl = null,
     gazeCtrl = null,
     lastDiagnostics = null,
+    preservePrimaryError = false,
     logger = console,
   } = {},
 ) {
-  if (signal?.aborted || device?.conn?.readyState !== 'open') return { spokenSentences: 0, sentPackets: 0 };
+  if (signal?.aborted || device?.conn?.readyState !== 'open') return { spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: 0, firstAudioAt: null, ttsErrors: 0 };
   const cleanText = String(text || '').trim();
   const preAudio = Buffer.isBuffer(audio) ? audio : (audio instanceof Uint8Array ? Buffer.from(audio) : null);
   const hasPreAudio = Boolean(preAudio && preAudio.length > 0);
   const { sentences } = hasPreAudio ? { sentences: [] } : extractSpokenSentences(cleanText);
   const coalesced = hasPreAudio ? [] : coalesceSpokenSentences(sentences);
   const items = hasPreAudio ? [cleanText] : (coalesced.length > 0 ? coalesced : [cleanText].filter(Boolean));
-  if (items.length === 0 && !hasPreAudio) return { spokenSentences: 0, sentPackets: 0 };
+  if (items.length === 0 && !hasPreAudio) return { spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: 0, firstAudioAt: null, ttsErrors: 0 };
 
   const prefix = String(subtitlePrefix || '');
   const formatSubtitle = (chunk) => {
@@ -254,6 +256,7 @@ export async function speakToDevice(
   let sentPackets = 0;
   let firstAudioAt = null;
   let ttsFirstMs = null;
+  let ttsErrors = 0;
   const frameDurationMs = device?.audioFrameDurationMs || 60;
   const pacer = createDownlinkPacer({
     frameDurationMs,
@@ -358,8 +361,20 @@ export async function speakToDevice(
           : null;
         device.conn.sendJson(buildTtsState('sentence_start', subtitle));
         if (prepared.error) {
-          if (lastDiagnostics) lastDiagnostics.lastError = String(prepared.error?.message || prepared.error).slice(0, 200);
-          logger.warn?.(`[stackchan-gateway] TTS synthesis failed: ${prepared.error?.message || prepared.error}`);
+          ttsErrors += 1;
+          const ttsProvider = String(
+            prepared.error?.provider
+            || (typeof speechProvider?.getTtsProvider === 'function' ? speechProvider.getTtsProvider() : '')
+            || (typeof speechProvider?.getProvider === 'function' ? speechProvider.getProvider() : '')
+            || speechProvider?.provider
+            || '',
+          ).trim();
+          const classified = classifySpeechError(prepared.error, { stage: 'tts', provider: ttsProvider });
+          if (lastDiagnostics) {
+            lastDiagnostics.lastTtsError = classified;
+            if (!preservePrimaryError) lastDiagnostics.lastError = classified.summary;
+          }
+          logger.warn?.(`[stackchan-gateway] TTS synthesis failed (${classified.summary}): ${prepared.error?.message || prepared.error}`);
         } else if (prepared.audio?.length > 0) {
           if (firstAudioAt === null) firstAudioAt = Date.now();
           sentPackets += await sendDownlinkAudio(device, prepared.audio, {
@@ -381,6 +396,10 @@ export async function speakToDevice(
       if (lastDiagnostics) {
         lastDiagnostics.lastTtsPackets = sentPackets;
         lastDiagnostics.lastTtsAt = new Date().toISOString();
+        if (ttsErrors === 0) {
+          lastDiagnostics.lastTtsError = null;
+          syncDiagnosticsLastError(lastDiagnostics);
+        }
       }
     }
     if (device.conn.readyState === 'open') {
@@ -411,5 +430,6 @@ export async function speakToDevice(
     ttsFirstMs,
     ttsTotalMs: Math.max(0, Date.now() - speakStartAt),
     firstAudioAt,
+    ttsErrors,
   };
 }
