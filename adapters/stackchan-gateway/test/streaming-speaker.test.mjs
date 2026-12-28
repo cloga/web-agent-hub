@@ -1055,3 +1055,89 @@ test('hubClient.subscribeTurnDeltas forwards turn.tool and archivedText filtered
   assert.deepEqual(toolFallback, ['最终结论只有这一句。']);
 });
 
+test('shared audioEpoch guard prevents stale streamingSpeaker and speakToDevice from emitting late tts:stop over a newer stream', async () => {
+  const { speakToDevice } = await import('../src/deviceSpeaker.mjs');
+  const sentJson = [];
+  const device = {
+    id: 'dev-epoch-guard',
+    audioEpoch: 0,
+    activeStreamSpeaker: null,
+    conn: { readyState: 'open', sendJson: (m) => sentJson.push(m), sendBinary() {} },
+  };
+
+  let releaseOldSynth = null;
+  const oldSpeaker = createStreamingSpeaker({
+    device,
+    speechProvider: {
+      configured: true,
+      async synthesize(text) {
+        if (text.includes('第二句')) {
+          await new Promise((r) => { releaseOldSynth = r; });
+        }
+        return { audio: Buffer.from('a') };
+      },
+    },
+    audioCodec: { async encodeAudioToOpus() { return [Buffer.from([0x18, 0x01])]; } },
+    downlinkPacing: false,
+  });
+
+  // Start old speaker and let sentence 1 claim epoch 1 and send tts:start
+  oldSpeaker.pushDelta({ delta: '第一句。第二句很长需要等待。', textEpoch: 0, textEnd: 14 });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(device.audioEpoch, 1);
+  assert.equal(device.activeStreamSpeaker, oldSpeaker);
+  assert.equal(sentJson.filter((m) => m.type === 'tts' && m.state === 'start').length, 1);
+
+  // Simulate abortDeviceTurn bumping audioEpoch and sending synchronous tts:stop before a new speaker starts
+  device.audioEpoch += 1;
+  sentJson.push({ type: 'tts', state: 'stop', _syntheticAbort: true });
+
+  // New speaker starts and claims epoch 3
+  const newSpeaker = createStreamingSpeaker({
+    device,
+    speechProvider: { configured: true, async synthesize() { return { audio: Buffer.from('b') }; } },
+    audioCodec: { async encodeAudioToOpus() { return [Buffer.from([0x18, 0x02])]; } },
+    downlinkPacing: false,
+  });
+  newSpeaker.pushDelta({ delta: '这是全新的回复。', textEpoch: 0, textEnd: 8 });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(device.audioEpoch, 3);
+  assert.equal(device.activeStreamSpeaker, newSpeaker);
+
+  // Now old speaker finally unblocks and aborts: it MUST NOT emit a late tts:stop that would clip newSpeaker
+  const stopsBeforeOldAbort = sentJson.filter((m) => m.type === 'tts' && m.state === 'stop').length;
+  releaseOldSynth?.();
+  await oldSpeaker.abort();
+  const stopsAfterOldAbort = sentJson.filter((m) => m.type === 'tts' && m.state === 'stop').length;
+  assert.equal(stopsAfterOldAbort, stopsBeforeOldAbort, 'stale streamingSpeaker must not emit a late tts:stop');
+
+  await newSpeaker.finish('这是全新的回复。');
+  assert.equal(sentJson.filter((m) => m.type === 'tts' && m.state === 'stop').length, stopsBeforeOldAbort + 1);
+
+  // Verify speakToDevice also suppresses late tts:stop when preempted by a newer audioEpoch
+  let releaseDirectSynth = null;
+  const directSentCountBefore = sentJson.filter((m) => m.type === 'tts' && m.state === 'stop').length;
+  const directPromise = speakToDevice(device, '直接播报内容。', {
+    speechProvider: {
+      configured: true,
+      async synthesize() {
+        await new Promise((r) => { releaseDirectSynth = r; });
+        return { audio: Buffer.from('c') };
+      },
+    },
+    audioCodec: { async encodeAudioToOpus() { return [Buffer.from([0x18, 0x03])]; } },
+    downlinkPacing: false,
+    ttsStartSubtitleDelayMs: 0,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  device.audioEpoch += 1;
+  releaseDirectSynth?.();
+  await directPromise;
+  assert.equal(
+    sentJson.filter((m) => m.type === 'tts' && m.state === 'stop').length,
+    directSentCountBefore,
+    'preempted speakToDevice must not emit a late tts:stop',
+  );
+});
+
+

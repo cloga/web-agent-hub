@@ -124,6 +124,9 @@ export function createStreamingSpeaker({
   maxChars = 600,
 } = {}) {
   let activeEpoch = 0;
+  let audioEpoch = null;
+  const isStaleEpoch = () => audioEpoch !== null && Number(device?.audioEpoch || 0) !== audioEpoch;
+  let speakerApi = null;
   let epochRawReceived = 0;
   let epochFullText = '';
   let missedPrefix = false;
@@ -211,7 +214,16 @@ export function createStreamingSpeaker({
   }
 
   function ensureTtsStarted() {
-    if (startedTts || effectiveSignal.aborted || device?.conn?.readyState !== 'open') return;
+    if (startedTts || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') return;
+    if (device?.activeStreamSpeaker && device.activeStreamSpeaker !== speakerApi) {
+      void device.activeStreamSpeaker.abort?.().catch?.(() => {});
+    }
+    const nextEpoch = (Number(device?.audioEpoch) || 0) + 1;
+    if (device) {
+      device.audioEpoch = nextEpoch;
+      device.activeStreamSpeaker = speakerApi;
+    }
+    audioEpoch = nextEpoch;
     startedTts = true;
     if (ttsStartAt === null) ttsStartAt = Date.now();
     const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
@@ -221,9 +233,12 @@ export function createStreamingSpeaker({
   }
 
   function ensureTtsStopped() {
+    if (device && device.activeStreamSpeaker === speakerApi) {
+      device.activeStreamSpeaker = null;
+    }
     if (!startedTts || stoppedTts) return;
     stoppedTts = true;
-    if (device?.conn?.readyState === 'open') {
+    if (!isStaleEpoch() && device?.conn?.readyState === 'open') {
       device.conn.sendJson(buildTtsState('stop'));
     }
   }
@@ -270,11 +285,12 @@ export function createStreamingSpeaker({
           inFlightCount += 1;
           try {
             const prepared = await item.prep;
-            if (suppressMidTurnStreaming || effectiveSignal.aborted || device?.conn?.readyState !== 'open') break;
+            if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') break;
             if (ttsFirstMs === null && typeof prepared.synthMs === 'number') ttsFirstMs = prepared.synthMs;
             await runBeforeFirstSpeech();
-            if (suppressMidTurnStreaming || effectiveSignal.aborted || device?.conn?.readyState !== 'open') break;
+            if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') break;
             ensureTtsStarted();
+            if (isStaleEpoch()) break;
             device.conn.sendJson(buildTtsState('sentence_start', item.sentence));
             if (prepared.error) {
               ttsErrors += 1;
@@ -303,7 +319,7 @@ export function createStreamingSpeaker({
             } else if (!canSynth && firstAudioAt === null) {
               firstAudioAt = Date.now();
             }
-            if (effectiveSignal.aborted || device?.conn?.readyState !== 'open') break;
+            if (effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') break;
             device.conn.sendJson(buildTtsState('sentence_end', item.sentence));
             spokenSentences += 1;
           } finally {
@@ -311,12 +327,12 @@ export function createStreamingSpeaker({
           }
         }
       } finally {
-        if (startedTts && (finishing || suppressMidTurnStreaming || effectiveSignal.aborted || device?.conn?.readyState !== 'open')) {
-          if (!effectiveSignal.aborted && device?.conn?.readyState === 'open') {
+        if (startedTts && (finishing || suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open')) {
+          if (!effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
             await pacer.drain(effectiveSignal);
           }
           ensureTtsStopped();
-          if (suppressMidTurnStreaming && !finishing && !effectiveSignal.aborted && device?.conn?.readyState === 'open') {
+          if (suppressMidTurnStreaming && !finishing && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
             hardwareCtrl?.setFeedbackState?.(device, 'thinking');
           }
         }
@@ -476,7 +492,7 @@ export function createStreamingSpeaker({
         syncDiagnosticsLastError(lastDiagnostics);
       }
     }
-    if (!effectiveSignal.aborted && device?.conn?.readyState === 'open') {
+    if (!effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
       const nextState = device.listening ? 'listening' : 'idle';
       if (hardwareCtrl?.setFeedbackState) {
         hardwareCtrl.setFeedbackState(device, nextState);
@@ -506,13 +522,14 @@ export function createStreamingSpeaker({
     detachExternalAbort();
   }
 
-  return {
+  speakerApi = {
     pushDelta,
     notifyTool,
     finish,
     abort,
     hasStreamed: () => !suppressMidTurnStreaming && (startedTts || queue.length > 0 || inFlightCount > 0 || spokenSentences > 0),
   };
+  return speakerApi;
 }
 
 function finiteNonNeg(value) {
