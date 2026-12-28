@@ -13,6 +13,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'package.json',
   'src/audioCodec.mjs',
   'src/audioFocus.mjs',
+  'src/audioFrontend.mjs',
   'src/deviceSpeaker.mjs',
   'src/firmwareCache.mjs',
   'src/gateway.mjs',

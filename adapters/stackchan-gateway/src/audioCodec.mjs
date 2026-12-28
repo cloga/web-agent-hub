@@ -316,18 +316,29 @@ function abortableSleep(ms, signal, sleepImpl = defaultSleep) {
  * Decode uplink device audio chunks to PCM16 when the device negotiated Opus.
  * Falls back cleanly to raw concatenation when non-Opus or when ffmpeg is unavailable.
  */
-export async function prepareUplinkPcm16(chunks, device = {}, { codec = null, logger = console } = {}) {
+export async function prepareUplinkPcm16(chunks, device = {}, { codec = null, preprocessPcm16 = null, logger = console } = {}) {
   const list = Array.isArray(chunks) ? chunks.filter((c) => c && c.length > 0) : [];
   if (list.length === 0) return Buffer.alloc(0);
-  if (device?.audioFormat !== 'opus') return Buffer.concat(list);
+  const sampleRate = Math.max(8000, Math.min(48000, Math.floor(Number(device?.audioSampleRate) || 16000)));
+  const applyPreprocess = (pcm) => {
+    if (typeof preprocessPcm16 !== 'function' || !pcm || pcm.length === 0 || isWavBuffer(pcm)) return pcm;
+    try {
+      const processed = preprocessPcm16(pcm, { sampleRate });
+      return processed && processed.length > 0 ? processed : pcm;
+    } catch (err) {
+      logger?.warn?.(`[stackchan-gateway] uplink PCM preprocess failed, using raw audio: ${err?.message || err}`);
+      return pcm;
+    }
+  };
+  if (device?.audioFormat !== 'opus') return applyPreprocess(Buffer.concat(list));
   const decode = codec?.decodeOpusToPcm16 || transcodeOpusPacketsToPcm16;
   try {
     const pcm = await decode(list, {
-      sampleRate: device.audioSampleRate || 16000,
+      sampleRate,
       channels: device.audioChannels || 1,
       frameDurationMs: device.audioFrameDurationMs || 60,
     });
-    if (pcm && pcm.length > 0) return pcm;
+    if (pcm && pcm.length > 0) return applyPreprocess(pcm);
   } catch (err) {
     logger?.warn?.(`[stackchan-gateway] Opus uplink decode failed, falling back to raw audio: ${err?.message || err}`);
   }
@@ -337,11 +348,11 @@ export async function prepareUplinkPcm16(chunks, device = {}, { codec = null, lo
 /**
  * Decode uplink device audio chunks (Opus -> 16kHz mono PCM16) and wrap as RIFF/WAVE for STT.
  */
-export async function prepareUplinkWav(chunks, device = {}, { codec = null, logger = console } = {}) {
+export async function prepareUplinkWav(chunks, device = {}, { codec = null, preprocessPcm16 = null, logger = console } = {}) {
   const sampleRate = Math.max(8000, Math.min(48000, Math.floor(Number(device?.audioSampleRate) || 16000)));
   const channels = Math.max(1, Math.min(2, Math.floor(Number(device?.audioChannels) || 1)));
   const contentType = `audio/wav; codecs=audio/pcm; samplerate=${sampleRate}`;
-  const raw = await prepareUplinkPcm16(chunks, device, { codec, logger });
+  const raw = await prepareUplinkPcm16(chunks, device, { codec, preprocessPcm16, logger });
   if (raw.length === 0) {
     return { wav: Buffer.alloc(0), pcmBytes: 0, sampleRate, channels, contentType };
   }

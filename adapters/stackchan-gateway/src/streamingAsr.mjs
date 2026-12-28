@@ -66,7 +66,8 @@ function bindWsEvents(ws, handlers) {
 }
 
 export function createStreamingAsrManager({
-  speechProvider, audioCodec = null, WebSocketImpl = globalThis.WebSocket,
+  speechProvider, audioCodec = null, preprocessPcm16 = null, createChunkPreprocessState = null,
+  WebSocketImpl = globalThis.WebSocket,
   enabled = true, language = 'zh-CN', batchFrames = 4, finishTimeoutMs = 2500,
   logger = console, nowImpl = Date.now,
 } = {}) {
@@ -145,11 +146,15 @@ export function createStreamingAsrManager({
         try { ws.send(outboundFrames.shift()); } catch (err) { failSession(err?.message || 'ws_send_failed'); break; }
       }
     };
+    const preprocessState = typeof createChunkPreprocessState === 'function' ? createChunkPreprocessState() : null;
+    const chunkPreprocess = typeof preprocessPcm16 === 'function'
+      ? (pcm, opts) => preprocessPcm16(pcm, { ...opts, state: preprocessState })
+      : null;
     const enqueueDecodeBatch = (batch) => {
       decodeChain = decodeChain
         .then(async () => {
           if (aborted || failedReason || batch.length === 0) return;
-          const pcm = await prepareUplinkPcm16(batch, device, { codec: audioCodec, logger });
+          const pcm = await prepareUplinkPcm16(batch, device, { codec: audioCodec, preprocessPcm16: chunkPreprocess, logger });
           if (!aborted && !failedReason && pcm?.length) sendFrame(buildAzureWsBinaryAudioFrame(requestId, pcm));
         })
         .catch((err) => {

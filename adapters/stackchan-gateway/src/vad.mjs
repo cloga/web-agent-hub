@@ -27,6 +27,8 @@ export function createAutoListenVad({
   onNoSpeech = null,
   onWindowMetrics = null,
   audioCodec = null,
+  speechDetector = null,
+  preprocessPcm16 = null,
   speechRmsThreshold = DEFAULT_SPEECH_RMS_THRESHOLD,
   preRollFrames = DEFAULT_PRE_ROLL_FRAMES,
   keepListeningOnNoSpeech = false,
@@ -86,6 +88,10 @@ export function createAutoListenVad({
     active = false;
     pendingEval = false;
     clearTimers();
+    try {
+      if (typeof speechDetector?.release === 'function') speechDetector.release();
+      else speechDetector?.reset?.();
+    } catch { /* ignore */ }
   }
 
   function triggerEnd(reason) {
@@ -163,6 +169,25 @@ export function createAutoListenVad({
     inactivityTimer.unref?.();
   }
 
+  function classifyPcm16(rawPcm, fallbackMethod) {
+    const sampleRate = device?.audioSampleRate || 16000;
+    const pcm = typeof preprocessPcm16 === 'function'
+      ? (preprocessPcm16(rawPcm, { sampleRate }) || rawPcm)
+      : rawPcm;
+    const rms = computePcm16Rms(pcm);
+    if (speechDetector && typeof speechDetector.acceptPcm16 === 'function') {
+      try {
+        const res = speechDetector.acceptPcm16(pcm);
+        if (res && typeof res.isSpeech === 'boolean') {
+          return { isSpeech: res.isSpeech, rms, method: speechDetector.backend || 'silero-onnx' };
+        }
+      } catch (err) {
+        logger?.warn?.(`[stackchan-gateway] neural VAD failed, falling back to RMS: ${err?.message || err}`);
+      }
+    }
+    return { isSpeech: rms >= safeRmsThreshold, rms, method: fallbackMethod };
+  }
+
   async function classifyWindow(windowChunks) {
     if (device?.audioFormat === 'opus') {
       const allDtx = windowChunks.every((pkt) => pkt.length <= safeDtxMaxBytes);
@@ -176,8 +201,7 @@ export function createAutoListenVad({
           channels: device.audioChannels || 1,
           frameDurationMs: device.audioFrameDurationMs || 60,
         });
-        const rms = computePcm16Rms(pcm);
-        return { isSpeech: rms >= safeRmsThreshold, rms, method: 'rms' };
+        return classifyPcm16(pcm, 'rms');
       } catch (err) {
         logger?.warn?.(`[stackchan-gateway] VAD Opus decode failed, using packet-size fallback: ${err?.message || err}`);
         const totalBytes = windowChunks.reduce((sum, pkt) => sum + pkt.length, 0);
@@ -187,8 +211,7 @@ export function createAutoListenVad({
     }
 
     const pcm = Buffer.concat(windowChunks);
-    const rms = computePcm16Rms(pcm);
-    return { isSpeech: rms >= safeRmsThreshold, rms, method: 'pcm_rms' };
+    return classifyPcm16(pcm, 'pcm_rms');
   }
 
   async function evaluateWindow() {
@@ -252,7 +275,10 @@ export function createAutoListenVad({
   }
 
   function start() {
-    stop();
+    active = false;
+    pendingEval = false;
+    clearTimers();
+    try { speechDetector?.reset?.(); } catch { /* ignore */ }
     active = true;
     ended = false;
     speechDetected = false;

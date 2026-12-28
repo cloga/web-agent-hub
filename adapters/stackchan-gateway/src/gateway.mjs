@@ -14,6 +14,7 @@ import { createSpeakerGazeController } from './speakerGaze.mjs';
 import { createStreamingAsrManager } from './streamingAsr.mjs';
 import { createSpeakerProfileStore, DEFAULT_VOICEPRINT_MIN_SCORE } from './speakerProfile.mjs';
 import { createOnnxVoiceprintExtractor } from './onnxVoiceprint.mjs';
+import { createAudioFrontendFromOptions, createHighpassState } from './audioFrontend.mjs';
 import { createLanPresenceProbe } from './lanPresence.mjs';
 import { buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { createAutoListenVad } from './vad.mjs';
@@ -79,13 +80,15 @@ export function createStackChanGateway(options = {}) {
   } = createPipelineModeController({ initialMode: pipelineMode, devices });
   const lastDiagnostics = {
     lastSttText: '', lastSttAt: null, lastSttBytes: 0, lastTtsPackets: 0,
-    lastTtsAt: null, lastVadReason: '', lastVadRms: null, peakVadRms: null, lastError: '',
+    lastTtsAt: null, lastVadReason: '', lastVadRms: null, peakVadRms: null,
+    lastVadMethod: '', lastDenoiseMs: null, lastError: '',
   };
   const telemetry = { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, lastTurn: null };
 
   const supportsStackChanFrames = (device) => device?.usesStackChanFrames !== false;
   const stopDeviceVad = (device) => { if (device?.vad) { device.vad.stop(); device.vad = null; } };
-  const streamingAsr = createStreamingAsrManager({ speechProvider, audioCodec, enabled: options.streamingAsr ?? (process.env.STACKCHAN_STREAMING_ASR !== 'false'), logger });
+  const audioFrontend = createAudioFrontendFromOptions(options, process.env, logger);
+  const streamingAsr = createStreamingAsrManager({ speechProvider, audioCodec, preprocessPcm16: audioFrontend.preprocessChunkPcm16, createChunkPreprocessState: createHighpassState, enabled: options.streamingAsr ?? (process.env.STACKCHAN_STREAMING_ASR !== 'false'), logger });
   const lanPresence = createLanPresenceProbe({ getConnectedCount: () => devices.size, enabled: options.lanPresenceProbe ?? (process.env.STACKCHAN_LAN_PROBE !== 'false'), logger });
   const onnxVp = createOnnxVoiceprintExtractor({ modelPath: options.voiceprintModelPath ?? process.env.STACKCHAN_VOICEPRINT_MODEL, enabled: options.onnxVoiceprint ?? (process.env.STACKCHAN_ONNX_VOICEPRINT !== 'false'), logger });
   const speakerProfiles = createSpeakerProfileStore({ storePath: options.voiceprintStorePath ?? process.env.STACKCHAN_VOICEPRINT_PATH ?? '', gatePolicy: options.speakerGate ?? process.env.STACKCHAN_SPEAKER_GATE, minScore: onnxVp.available ? onnxVp.minScore : DEFAULT_VOICEPRINT_MIN_SCORE, externalExtractor: onnxVp.available ? onnxVp.extract : null, backend: onnxVp.backend, logger });
@@ -97,29 +100,21 @@ export function createStackChanGateway(options = {}) {
 
   function startAutoVad(device) {
     stopDeviceVad(device);
+    const vadHpState = createHighpassState();
     device.vad = createAutoListenVad({
-      device,
-      audioCodec,
-      ...(vad && typeof vad === 'object' ? vad : {}),
-      keepListeningOnNoSpeech: true,
-      logger,
-      onWindowMetrics: ({ rms }) => {
+      device, audioCodec, speechDetector: audioFrontend.createVadSession(),
+      preprocessPcm16: (pcm, opts) => audioFrontend.preprocessChunkPcm16(pcm, { ...opts, state: vadHpState }),
+      ...(vad && typeof vad === 'object' ? vad : {}), keepListeningOnNoSpeech: true, logger,
+      onWindowMetrics: ({ rms, method }) => {
+        if (method) lastDiagnostics.lastVadMethod = String(method);
         if (typeof rms === 'number' && Number.isFinite(rms)) {
           const rounded = Math.round(rms * 10) / 10;
           lastDiagnostics.lastVadRms = rounded;
-          if (lastDiagnostics.peakVadRms === null || rounded > lastDiagnostics.peakVadRms) {
-            lastDiagnostics.peakVadRms = rounded;
-          }
+          if (lastDiagnostics.peakVadRms === null || rounded > lastDiagnostics.peakVadRms) lastDiagnostics.peakVadRms = rounded;
         }
       },
-      onNoSpeech: () => {
-        device.lastVadReason = 'no_speech';
-        lastDiagnostics.lastVadReason = 'no_speech';
-      },
-      onSpeechEnd: (reason) => {
-        if (!device.listening) return;
-        void handleListenStop(device, { type: 'listen', state: 'stop', vadReason: reason });
-      },
+      onNoSpeech: () => { device.lastVadReason = 'no_speech'; lastDiagnostics.lastVadReason = 'no_speech'; },
+      onSpeechEnd: (reason) => { if (device.listening) void handleListenStop(device, { type: 'listen', state: 'stop', vadReason: reason }); },
     });
     device.vad.start();
   }
@@ -165,6 +160,7 @@ export function createStackChanGateway(options = {}) {
       computeBinding: typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null,
       visionStats: visionBuffer.stats(),
       speechConfigured: Boolean(speechProvider?.configured), speechProvider: getSpeechProvider(), asrProvider: getAsrProvider(), ttsProvider: getTtsProvider(), speechVoice: getSpeechVoice(), volume: getVolume(),
+      audioFrontend: audioFrontend.getStatus(),
       voiceCommands: getVoiceCommandCatalog(),
       lastDiagnostics: { ...lastDiagnostics },
       telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null },
@@ -459,7 +455,8 @@ export function createStackChanGateway(options = {}) {
       let sttResult = null;
       if (!transcript && rawChunks.length > 0 && (speechProvider?.configured || asrSession)) {
         try {
-          const { wav, contentType } = await prepareUplinkWav(rawChunks, device, { codec: audioCodec, logger });
+          const preprocessPcm16 = (pcm, opts) => { const res = audioFrontend.processUtterancePcm16(pcm, opts); lastDiagnostics.lastDenoiseMs = res.latencyMs; return res.pcm; };
+          const { wav, contentType } = await prepareUplinkWav(rawChunks, device, { codec: audioCodec, preprocessPcm16, logger });
           uplinkWav = wav;
           if (wav.length > 0) {
             wavLen = wav.length;
