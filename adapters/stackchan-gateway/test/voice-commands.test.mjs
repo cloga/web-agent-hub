@@ -14,8 +14,16 @@ test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids fa
   const sessionRouter = createSessionRouter({ defaultSessionId: 's_default', aliases: { chief: 's_chief' } });
   const deps = { sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl };
 
-  assert.equal(parseLayer1VoiceCommand('闭嘴！', deps).command, 'stop_speaking');
-  assert.equal(parseLayer1VoiceCommand('停一下', deps).command, 'stop_speaking');
+  assert.deepEqual(parseLayer1VoiceCommand('闭嘴！', deps), { matched: true, command: 'media', type: 'media', action: 'pause' });
+  assert.deepEqual(parseLayer1VoiceCommand('停一下', deps), { matched: true, command: 'media', type: 'media', action: 'pause' });
+  assert.deepEqual(parseLayer1VoiceCommand('暂停', deps), { matched: true, command: 'media', type: 'media', action: 'pause' });
+  assert.deepEqual(parseLayer1VoiceCommand('暂停播放', deps), { matched: true, command: 'media', type: 'media', action: 'pause' });
+  assert.deepEqual(parseLayer1VoiceCommand('继续', deps), { matched: true, command: 'media', type: 'media', action: 'resume' });
+  assert.deepEqual(parseLayer1VoiceCommand('继续播放', deps), { matched: true, command: 'media', type: 'media', action: 'resume' });
+  assert.deepEqual(parseLayer1VoiceCommand('跳过', deps), { matched: true, command: 'media', type: 'media', action: 'skip' });
+  assert.deepEqual(parseLayer1VoiceCommand('下一位', deps), { matched: true, command: 'media', type: 'media', action: 'skip' });
+  assert.deepEqual(parseLayer1VoiceCommand('下一首', deps), { matched: true, command: 'media', type: 'media', action: 'skip' });
+  assert.equal(parseLayer1VoiceCommand('别说了', deps).command, 'stop_speaking');
   assert.equal(parseLayer1VoiceCommand('新开对话', deps).command, 'new_phase');
   assert.equal(parseLayer1VoiceCommand('开启新阶段', deps).command, 'new_phase');
   assert.equal(parseLayer1VoiceCommand('换个音色', deps).preference, 'next');
@@ -25,7 +33,7 @@ test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids fa
   assert.equal(parseLayer1VoiceCommand('退出狼人杀', deps).action, 'stop');
   assert.equal(parseLayer1VoiceCommand('切换语音到火山', deps).provider, 'volcengine');
   assert.equal(parseLayer1VoiceCommand('切到总管', deps).target, 'chief');
-  assert.equal(parseLayer1VoiceCommand('暂停播放', deps).command, 'stage_control');
+  assert.equal(parseLayer1VoiceCommand('暂停视频', deps).command, 'stage_control');
   assert.deepEqual(parseLayer1VoiceCommand('大声点', deps), { matched: true, command: 'set_volume', delta: 15 });
   assert.deepEqual(parseLayer1VoiceCommand('音量调小', deps), { matched: true, command: 'set_volume', delta: -15 });
   assert.deepEqual(parseLayer1VoiceCommand('音量调到50', deps), { matched: true, command: 'set_volume', volume: 50 });
@@ -46,8 +54,40 @@ test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids fa
   assert.equal(parseLayer1VoiceCommand('音量加减键在哪', deps).matched, false);
 
   const catalog = getVoiceCommandCatalog();
-  assert.equal(catalog.layer1.length, 8);
+  assert.equal(catalog.layer1.length, 9);
+  assert.ok(catalog.layer1.some((c) => c.id === 'media'));
   assert.ok(catalog.layer2.length >= 1);
+});
+
+test('executeLayer1VoiceCommand routes media pause/resume/skip commands to audioFocus', async () => {
+  const spoken = [];
+  const calls = [];
+  const device = { conn: { sendJson() {} } };
+  const speakStub = async (_d, text) => { spoken.push(text); };
+
+  const activeFocus = {
+    pauseContent: () => { calls.push('pause'); return { ok: true, owner: 'werewolf' }; },
+    resumeContent: () => { calls.push('resume'); return { ok: true, owner: 'werewolf', focus: 'background' }; },
+    skipContent: () => { calls.push('skip'); return { ok: true, owner: 'werewolf' }; },
+  };
+  assert.equal(await executeLayer1VoiceCommand({ type: 'media', action: 'pause' }, { device, audioFocus: activeFocus, speakToDevice: speakStub }), true);
+  assert.equal(await executeLayer1VoiceCommand({ type: 'media', action: 'resume' }, { device, audioFocus: activeFocus, speakToDevice: speakStub }), true);
+  assert.equal(await executeLayer1VoiceCommand({ type: 'media', action: 'skip' }, { device, audioFocus: activeFocus, speakToDevice: speakStub }), true);
+  assert.deepEqual(calls, ['pause', 'resume', 'skip']);
+  assert.deepEqual(spoken, ['好的，已暂停。', '好的，继续播放。', '好的，跳过当前内容。']);
+
+  spoken.length = 0;
+  const emptyFocus = {
+    pauseContent: () => ({ ok: false, reason: 'no_content' }),
+    resumeContent: () => ({ ok: false, reason: 'no_content' }),
+    skipContent: () => ({ ok: false, reason: 'no_content' }),
+  };
+  assert.equal(await executeLayer1VoiceCommand({ type: 'media', action: 'pause' }, { device, audioFocus: emptyFocus, speakToDevice: speakStub }), true);
+  assert.equal(await executeLayer1VoiceCommand({ type: 'media', action: 'resume' }, { device, audioFocus: emptyFocus, speakToDevice: speakStub }), true);
+  assert.equal(await executeLayer1VoiceCommand({ type: 'media', action: 'skip' }, { device, audioFocus: emptyFocus, speakToDevice: speakStub }), true);
+  assert.equal(spoken[0], '当前没有正在播放的内容。');
+  assert.match(spoken[1], /没有可继续/);
+  assert.match(spoken[2], /没有可跳过/);
 });
 
 test('pickNextVoice rotates voices by gender/next and executeLayer1VoiceCommand handles new_phase rollover and switch_voice', async () => {
