@@ -24,6 +24,7 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'new_phase', title: '开启新阶段', examples: Object.freeze(['新开对话', '换个话题', '开启新阶段']) }),
     Object.freeze({ id: 'switch_session', title: '切换会话', examples: Object.freeze(['切到总管', '切回默认', '切换到会话…']) }),
     Object.freeze({ id: 'stop_speaking', title: '立即打断', examples: Object.freeze(['闭嘴', '停一下', '别说了']) }),
+    Object.freeze({ id: 'media', title: '播放控制', examples: Object.freeze(['暂停', '继续播放', '跳过', '下一位']) }),
     Object.freeze({ id: 'switch_speech_provider', title: '切换语音引擎', examples: Object.freeze(['切换语音到火山', '切换语音到Azure', '切换语音到自动']) }),
     Object.freeze({ id: 'switch_voice', title: '切换音色', examples: Object.freeze(['换个音色', '换男声', '换女声']) }),
     Object.freeze({ id: 'set_volume', title: '调节音量', examples: Object.freeze(['大声点', '小声点', '音量调到50', '静音']) }),
@@ -86,7 +87,16 @@ export function parseLayer1VoiceCommand(transcript, {
 
   // Short-sentence local fast-intercept commands (<=16 chars) to prevent false positives in normal chat
   if (cleaned.length <= LAYER1_MAX_CHARS) {
-    if (/^(?:闭嘴|停一下|停下来|别说了|不要说了|停止播报|停止|安静|stop|shut\s*up)$/iu.test(cleaned)) {
+    if (/^(?:暂停|暂停播放|暂停播报|停一下|先停一下|闭嘴|安静|先别说了)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'media', type: 'media', action: 'pause' };
+    }
+    if (/^(?:继续|继续播放|继续播报|接着播|接着说|恢复播放)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'media', type: 'media', action: 'resume' };
+    }
+    if (/^(?:跳过|下一位|下一个|下一首|切歌|跳过这段|换下一位)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'media', type: 'media', action: 'skip' };
+    }
+    if (/^(?:停下来|别说了|不要说了|停止播报|停止|stop|shut\s*up)$/iu.test(cleaned)) {
       return { matched: true, command: 'stop_speaking' };
     }
     if (/^(?:静音|音量归零|关掉声音|mute)$/iu.test(cleaned)) {
@@ -162,6 +172,7 @@ export async function executeLayer1VoiceCommand(cmd, {
   stage,
   werewolf,
   unbindWerewolf,
+  audioFocus,
   sessionRouter,
   hubClient,
   speakerGaze,
@@ -179,6 +190,24 @@ export async function executeLayer1VoiceCommand(cmd, {
     else device.conn.sendJson(buildEmotionMessage('neutral'));
   };
   switch (cmd.command || cmd.type) {
+    case 'media': {
+      if (cmd.action === 'pause') {
+        const res = audioFocus?.pauseContent?.();
+        await speakToDevice(device, res?.ok ? '好的，已暂停。' : '当前没有正在播放的内容。', { emotion: 'neutral', signal });
+        return true;
+      }
+      if (cmd.action === 'resume') {
+        const res = audioFocus?.resumeContent?.();
+        await speakToDevice(device, res?.ok ? '好的，继续播放。' : '当前没有可继续播放的内容。', { emotion: res?.ok ? 'happy' : 'neutral', signal });
+        return true;
+      }
+      if (cmd.action === 'skip') {
+        const res = audioFocus?.skipContent?.();
+        await speakToDevice(device, res?.ok ? '好的，跳过当前内容。' : '当前没有可跳过的内容。', { emotion: res?.ok ? 'happy' : 'neutral', signal });
+        return true;
+      }
+      return false;
+    }
     case 'stop_speaking':
       toIdle();
       return true;

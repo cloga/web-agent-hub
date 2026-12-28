@@ -693,4 +693,71 @@ describe('createWerewolfController', () => {
     assert.equal(clamped.speaker.length, 28);
     assert.equal(clamped.subtitle.length, 160);
   });
+
+  it('supports setFocusPaused(true/false), skipCurrent(), and forwards AbortSignal into speakItem', async () => {
+    const game = makeSampleGame({
+      gameId: 'ww_focus_1',
+      revision: 1,
+      isHumanTurn: false,
+      speeches: [
+        { id: 'sp_1', seatId: 'seat_1', seatNumber: 1, voice: 'zh-CN-YunxiNeural' },
+        { id: 'sp_9', seatId: 'seat_9', seatNumber: 9, voice: 'zh-CN-YunjianNeural' },
+      ],
+      channels: {
+        public: [
+          { id: 'sp_1', kind: 'speech', seatId: 'seat_1', text: '第一段发言。' },
+          { id: 'sp_9', kind: 'speech', seatId: 'seat_9', text: '第二段发言。' },
+        ],
+      },
+    });
+
+    const spoken = [];
+    let firstSpeakStarted = Promise.withResolvers();
+    let firstSpeakAborted = false;
+
+    const controller = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return game; },
+        async stepGame() { return { game, stepped: false, waitingForHuman: false }; },
+        async submitHumanAction() { return { game }; },
+      },
+      speakItem: async (entry) => {
+        spoken.push({ text: entry.text, hasSignal: Boolean(entry.signal) });
+        if (entry.text === '第一段发言。') {
+          firstSpeakStarted.resolve();
+          await new Promise((resolve) => {
+            if (entry.signal?.aborted) { firstSpeakAborted = true; return resolve(); }
+            entry.signal?.addEventListener('abort', () => { firstSpeakAborted = true; resolve(); }, { once: true });
+          });
+        }
+      },
+      pollIntervalMs: 60_000,
+    });
+
+    await controller.bindGame('ww_focus_1', { seedExisting: false, autoStep: false, preferHubTts: false });
+    await firstSpeakStarted.promise;
+    assert.equal(spoken.length, 1);
+    assert.equal(spoken[0].hasSignal, true, 'speakItem must receive AbortSignal');
+
+    // skipCurrent aborts first item immediately and advances to second item without repeating first
+    assert.equal(controller.skipCurrent(), true);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(firstSpeakAborted, true);
+    assert.deepEqual(spoken.map((s) => s.text), ['第一段发言。', '第二段发言。']);
+
+    // setFocusPaused(true) blocks tick(); setFocusPaused(false) resumes and narrates new items
+    controller.setFocusPaused(true);
+    assert.equal(controller.getState().focusPaused, true);
+    game.channels.public.push({ id: 'mod_resume', kind: 'moderator', text: '恢复后播报。' });
+    await controller.tick();
+    assert.equal(spoken.length, 2, 'tick must be skipped while focusPaused is true');
+
+    controller.setFocusPaused(false);
+    assert.equal(controller.getState().focusPaused, false);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(spoken.map((s) => s.text), ['第一段发言。', '第二段发言。', '恢复后播报。']);
+
+    controller.unbindGame();
+    assert.equal(controller.getState().focusPaused, false);
+  });
 });
