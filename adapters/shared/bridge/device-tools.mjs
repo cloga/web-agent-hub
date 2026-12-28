@@ -109,7 +109,6 @@ function sleepWithAbort(ms, signal = null) {
       resolve();
     };
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
-    timer.unref?.();
   });
 }
 
