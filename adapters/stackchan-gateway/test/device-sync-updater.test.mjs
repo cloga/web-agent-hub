@@ -700,6 +700,7 @@ test('flash-prebuilt helper and build-stackchan-firmware workflow contract', asy
   assert.match(wfText, /espressif\/idf:release-v6\.1/);
   assert.match(wfText, /idf\.py merge-bin -o stackchan-merged\.bin/);
   assert.match(wfText, /disable_idle_sway:/);
+  assert.match(wfText, /enable_ota_auto_retry:/);
   assert.equal(wfText.includes('secrets.'), false);
 
   const { patchIdleMotionHeaderSource } = await import('../scripts/patch-firmware-idle-motion.mjs');
@@ -710,6 +711,29 @@ test('flash-prebuilt helper and build-stackchan-firmware workflow contract', asy
   assert.match(p1.source, /return;/);
   const p2 = patchIdleMotionHeaderSource(p1.source);
   assert.equal(p2.changed, false);
+
+  const { patchOtaRetrySource } = await import('../scripts/patch-firmware-ota-retry.mjs');
+  const sampleOtaCc = [
+    'NetworkResult<> Ota::CheckVersion() {',
+    '    auto http = SetupHttp();',
+    '    std::string data = board.GetSystemInfoJson();',
+    '    std::string method = data.length() > 0 ? "POST" : "GET";',
+    '    http->SetContent(std::move(data));',
+    '    if (auto opened = http->Open(method, url); !opened) { return opened; }',
+    '    data = http->ReadAll();',
+    '    http->Close();',
+    '    cJSON *root = cJSON_Parse(data.c_str());',
+    '    cJSON_Delete(root);',
+    '    return {};',
+    '}',
+  ].join('\n');
+  const ota1 = patchOtaRetrySource(sampleOtaCc);
+  assert.equal(ota1.changed, true);
+  assert.match(ota1.source, /STACKCHAN_AUTO_LAN_OTA_RETRY_PATCHED/);
+  assert.match(ota1.source, /lan_ota_url/);
+  assert.match(ota1.source, /attempt <= 3/);
+  const ota2 = patchOtaRetrySource(ota1.source);
+  assert.equal(ota2.changed, false);
 });
 
 test('loadConfigFromEnv resolves gatewayRole (relay for private LAN, device for public URL) and hubDeviceSync sends role', async () => {
