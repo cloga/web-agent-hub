@@ -1488,5 +1488,132 @@ test('bind_compute speedPreset validates, round-trips through desiredConfig/hear
   assert.equal(hbLegacy.jsonBody.restoreConfig?.computeBinding?.toolPolicy, 'full_with_approval');
 });
 
+test('projectLogicalDevices prefers active LAN relay diagnostics, telemetry, and health when primary is online without hardware (Issue #1146)', () => {
+  const nowIso = '2026-12-29T06:25:00.000Z';
+  const cloudPrimary = {
+    deviceId: 'stackchan',
+    hostId: 'cloud-aca',
+    displayName: 'StackChan',
+    kind: 'stackchan',
+    role: 'device',
+    online: true,
+    offlineAgeMs: 0,
+    lastSeenAt: nowIso,
+    connectedHardware: [],
+    relayMode: 'lan',
+    preferredRelayHostId: '',
+    version: '0.1.0',
+    bundleSha: 'cloud-sha',
+    speechProvider: 'azure',
+    asrProvider: 'azure',
+    ttsProvider: 'azure',
+    speechVoice: 'zh-CN-XiaoxiaoNeural',
+    volume: 70,
+    activeSession: { sessionId: 's_primary', alias: 'Main' },
+    diagnostics: {
+      audioFrontend: { highpassHz: 80, denoiseAvailable: false, denoiseBackend: 'highpass', vadAvailable: false, vadBackend: 'rms' },
+    },
+    telemetry: { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, lastTurn: null },
+    asrHealth: { total: 0, ok: 0, failed: 0, consecutiveFailures: 0, lastProvider: 'azure', lastError: '' },
+    updateStatus: { state: 'idle', currentSha: 'cloud-sha' },
+    cachedFirmware: null,
+  };
+  const dellRelay = {
+    deviceId: 'stackchan-dell-7400',
+    hostId: 'dell-7400',
+    displayName: 'StackChan (dell-7400 LAN)',
+    kind: 'stackchan',
+    role: 'relay',
+    online: true,
+    offlineAgeMs: 0,
+    lastSeenAt: nowIso,
+    lanUrl: 'http://192.168.31.150:18790',
+    connectedHardware: [],
+    version: '0.1.0',
+    bundleSha: 'dell-sha',
+    speechProvider: 'volcengine',
+    asrProvider: 'volcengine',
+    ttsProvider: 'volcengine',
+    speechVoice: 'zh_female_cancan_mars_bigtts',
+    volume: 80,
+    diagnostics: {
+      audioFrontend: { highpassHz: 80, denoiseAvailable: true, denoiseBackend: 'sherpa-onnx-gtcrn', vadAvailable: true, vadBackend: 'silero-onnx' },
+    },
+    telemetry: { turns: 12, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 1, noiseFiltered: 3, lastTurn: { sttMs: 410, ttfaMs: 1120, totalMs: 2350, ok: true } },
+    asrHealth: { total: 12, ok: 12, failed: 0, consecutiveFailures: 0, lastProvider: 'volcengine', lastError: '' },
+    updateStatus: { state: 'updated', currentSha: 'dell-sha' },
+    cachedFirmware: { version: '1.6.2.8', sha256: 'a'.repeat(64), size: 2_000_000 },
+  };
+  const homePcRelay = {
+    deviceId: 'stackchan-home-pc',
+    hostId: 'home-pc',
+    displayName: 'StackChan (home-pc LAN)',
+    kind: 'stackchan',
+    role: 'relay',
+    online: true,
+    offlineAgeMs: 0,
+    lastSeenAt: nowIso,
+    lanUrl: 'http://192.168.31.160:18790',
+    connectedHardware: [],
+    version: '0.1.0',
+    bundleSha: 'homepc-sha',
+    speechProvider: 'azure',
+    volume: 0,
+    diagnostics: {
+      audioFrontend: { highpassHz: 80, denoiseAvailable: true, denoiseBackend: 'dpdfnet', vadAvailable: true, vadBackend: 'silero-onnx' },
+    },
+    telemetry: { turns: 5, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, lastTurn: null },
+    asrHealth: { total: 5, ok: 5, failed: 0, consecutiveFailures: 0, lastProvider: 'azure', lastError: '' },
+    updateStatus: { state: 'up_to_date', currentSha: 'homepc-sha' },
+  };
+
+  // 1. LAN mode + robot powered off + Cloud ACA online + dell-7400 online -> projects dell-7400 (activeRelay) diagnostics/telemetry/health
+  const lanIdle = projectLogicalDevices([cloudPrimary, dellRelay, homePcRelay]);
+  assert.equal(lanIdle.devices.length, 1);
+  const scLan = lanIdle.devices[0];
+  assert.equal(scLan.activeRelay?.relayId, 'stackchan-dell-7400');
+  assert.equal(scLan.diagnostics.audioFrontend.denoiseAvailable, true);
+  assert.equal(scLan.diagnostics.audioFrontend.denoiseBackend, 'sherpa-onnx-gtcrn');
+  assert.equal(scLan.diagnostics.audioFrontend.vadAvailable, true);
+  assert.equal(scLan.telemetry.turns, 12);
+  assert.equal(scLan.telemetry.noiseFiltered, 3);
+  assert.equal(scLan.asrHealth.lastProvider, 'volcengine');
+  assert.equal(scLan.updateStatus.currentSha, 'dell-sha');
+  assert.equal(scLan.bundleSha, 'dell-sha');
+  assert.equal(scLan.speechProvider, 'volcengine');
+  assert.equal(scLan.volume, 80);
+  assert.equal(scLan.cachedFirmware?.version, '1.6.2.8');
+  // Unset field on relay (activeSession) cleanly falls back to primary
+  assert.deepEqual(scLan.activeSession, { sessionId: 's_primary', alias: 'Main' });
+
+  // 2. LAN mode + preferredRelayHostId='home-pc' -> projects home-pc diagnostics & preserves volume=0 (mute)
+  const prefLan = projectLogicalDevices([{ ...cloudPrimary, preferredRelayHostId: 'home-pc' }, dellRelay, homePcRelay]);
+  assert.equal(prefLan.devices[0].activeRelay?.relayId, 'stackchan-home-pc');
+  assert.equal(prefLan.devices[0].diagnostics.audioFrontend.denoiseBackend, 'dpdfnet');
+  assert.equal(prefLan.devices[0].telemetry.turns, 5);
+  assert.equal(prefLan.devices[0].volume, 0);
+
+  // 3. Cloud mode + robot powered off + Cloud ACA online -> projects Cloud ACA diagnostics/telemetry (not LAN relay)
+  const cloudMode = projectLogicalDevices([{ ...cloudPrimary, relayMode: 'cloud' }, dellRelay]);
+  assert.equal(cloudMode.devices[0].activeRelay, null);
+  assert.equal(cloudMode.devices[0].diagnostics.audioFrontend.denoiseAvailable, false);
+  assert.equal(cloudMode.devices[0].telemetry.turns, 0);
+  assert.equal(cloudMode.devices[0].updateStatus.currentSha, 'cloud-sha');
+
+  // 4. LAN mode + robot connected directly to Cloud ACA (primaryHasLiveHw=true) -> projects Cloud ACA live diagnostics
+  const cloudWithHw = projectLogicalDevices([
+    { ...cloudPrimary, connectedHardware: [{ id: 'esp32-cloud', mode: 'auto', listening: false, lastSeenAt: nowIso }] },
+    dellRelay,
+  ]);
+  assert.equal(cloudWithHw.devices[0].diagnostics.audioFrontend.denoiseAvailable, false);
+  assert.equal(cloudWithHw.devices[0].telemetry.turns, 0);
+
+  // 5. LAN mode + all LAN relays offline + Cloud ACA online -> falls back to Cloud ACA diagnostics
+  const relaysOffline = projectLogicalDevices([cloudPrimary, { ...dellRelay, online: false, offlineAgeMs: 120_000 }]);
+  assert.equal(relaysOffline.devices[0].activeRelay, null);
+  assert.equal(relaysOffline.devices[0].diagnostics.audioFrontend.denoiseAvailable, false);
+  assert.equal(relaysOffline.devices[0].telemetry.turns, 0);
+});
+
 
 

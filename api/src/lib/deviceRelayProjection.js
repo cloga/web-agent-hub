@@ -523,8 +523,10 @@ function projectLogicalDevices(rawDevices) {
       preferredRelayHostId,
       boundHostId: primary.computeBinding?.hostId || '',
     });
-    const hwRelayRecord = relayRecords.find((r) => r.online && Array.isArray(r.connectedHardware) && r.connectedHardware.length > 0) || null;
     const activeRelayRecord = activeRelay ? relayRecords.find((r) => r.deviceId === activeRelay.relayId) || null : null;
+    const hwRelayRecord = (activeRelayRecord?.online && Array.isArray(activeRelayRecord.connectedHardware) && activeRelayRecord.connectedHardware.length > 0)
+      ? activeRelayRecord
+      : (relayRecords.find((r) => r.online && Array.isArray(r.connectedHardware) && r.connectedHardware.length > 0) || null);
     const firstOnlineRelay = relays.find((r) => r.online) || null;
     const mergedHardware = mergeConnectedHardware(allSources);
     const lastHardwareSeenAt = pickLatestIso(allSources.map((r) => r.lastHardwareSeenAt));
@@ -533,11 +535,12 @@ function projectLogicalDevices(rawDevices) {
       ? 0
       : Math.min(...allSources.map((r) => (typeof r.offlineAgeMs === 'number' ? r.offlineAgeMs : Infinity)));
 
-    // Prefer live relay state over stale offline primary so UI reflects updates applied via the active relay
+    // Prefer live relay state over primary when a relay holds live hardware, when primary is offline,
+    // or in LAN mode with an online active LAN relay (unless primary itself holds live hardware).
     const primaryHasLiveHw = Boolean(primary.online && Array.isArray(primary.connectedHardware) && primary.connectedHardware.length > 0);
-    const liveRelay = (hwRelayRecord && !primaryHasLiveHw)
-      ? hwRelayRecord
-      : (!primary.online && activeRelayRecord?.online ? activeRelayRecord : null);
+    const liveRelay = primaryHasLiveHw
+      ? null
+      : (hwRelayRecord || (activeRelayRecord?.online && (!primary.online || relayMode === 'lan') ? activeRelayRecord : null));
     const stateHead = liveRelay || primary;
     const stateTail = liveRelay ? primary : activeRelayRecord;
     const pickVal = (field, empty = '') => (stateHead?.[field] || stateTail?.[field] || empty);
@@ -564,6 +567,7 @@ function projectLogicalDevices(rawDevices) {
       hardwareReachableCheckedAt,
       lanUrl: activeRelay?.lanUrl || firstOnlineRelay?.lanUrl || primary.lanUrl || '',
       version: pickVal('version', '') || firstOnlineRelay?.version || '',
+      bundleSha: pickVal('bundleSha', ''),
       computeBinding: pickObj('computeBinding'),
       activeSession: pickObj('activeSession'),
       speechProvider: pickVal('speechProvider', ''),
@@ -571,12 +575,14 @@ function projectLogicalDevices(rawDevices) {
       ttsProvider: pickVal('ttsProvider', ''),
       speechVoice: pickVal('speechVoice', ''),
       volume: pickVol(),
-      stage: hwRelayRecord?.stage || pickObj('stage'),
-      werewolf: hwRelayRecord?.werewolf || pickObj('werewolf'),
-      voiceCommands: hwRelayRecord?.voiceCommands || pickObj('voiceCommands'),
-      telemetry: hwRelayRecord?.telemetry || pickObj('telemetry'),
-      diagnostics: hwRelayRecord?.diagnostics || pickObj('diagnostics'),
-      cachedFirmware: hwRelayRecord?.cachedFirmware || pickObj('cachedFirmware') || firstOnlineRelay?.cachedFirmware || null,
+      stage: pickObj('stage'),
+      werewolf: pickObj('werewolf'),
+      voiceCommands: pickObj('voiceCommands'),
+      telemetry: pickObj('telemetry'),
+      diagnostics: pickObj('diagnostics'),
+      asrHealth: pickObj('asrHealth'),
+      updateStatus: pickObj('updateStatus'),
+      cachedFirmware: pickObj('cachedFirmware') || firstOnlineRelay?.cachedFirmware || null,
       relayMode,
       preferredRelayHostId,
       activeRelay,
