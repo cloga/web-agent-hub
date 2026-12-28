@@ -767,13 +767,13 @@ test('build-release & index config include speedPresets, thinkingCue, and env fl
   assert.equal(bundle.fileCount, GATEWAY_BUNDLE_FILES.length);
 
   const cfgDefault = loadConfigFromEnv({});
-  assert.equal(cfgDefault.thinkingCue, true);
+  assert.equal(cfgDefault.thinkingCue, false);
   assert.equal(cfgDefault.thinkingCueDelayMs, undefined);
 
   const cfgCustom = loadConfigFromEnv({
-    STACKCHAN_THINKING_CUE: 'false',
+    STACKCHAN_THINKING_CUE: 'true',
     STACKCHAN_THINKING_CUE_DELAY_MS: '900',
   });
-  assert.equal(cfgCustom.thinkingCue, false);
+  assert.equal(cfgCustom.thinkingCue, true);
   assert.equal(cfgCustom.thinkingCueDelayMs, 900);
 });

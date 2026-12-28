@@ -128,7 +128,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     stageMediaDir: env.STACKCHAN_MEDIA_DIR || '',
     pipelineMode: env.STACKCHAN_PIPELINE_MODE || 'agent',
     voicePromptHint: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_VOICE_PROMPT_HINT ?? 'true').trim().toLowerCase()),
-    thinkingCue: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_THINKING_CUE ?? 'true').trim().toLowerCase()),
+    thinkingCue: ['1', 'true', 'on', 'yes'].includes(String(env.STACKCHAN_THINKING_CUE ?? 'false').trim().toLowerCase()),
     ...(env.STACKCHAN_THINKING_CUE_DELAY_MS !== undefined && String(env.STACKCHAN_THINKING_CUE_DELAY_MS).trim() !== ''
       ? { thinkingCueDelayMs: Number(env.STACKCHAN_THINKING_CUE_DELAY_MS) }
       : {}),

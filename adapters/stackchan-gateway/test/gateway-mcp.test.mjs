@@ -368,6 +368,10 @@ test('StackChan gateway + MCP end-to-end: WS auth, dynamic session switching, vo
   gateway.bindSession('s_other_88', { reason: 'test_mid_turn_switch' });
   dev.sendJson({ type: 'abort', reason: 'wake_word_detected' });
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  const stopDeadline = Date.now() + 2000;
+  while (!mockHub.stops.some((s) => s.sessionId === 's_new_99') && Date.now() < stopDeadline) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
   assert.ok(mockHub.stops.some((s) => s.sessionId === 's_new_99'), 'abort must stop original turn session');
   assert.ok(!mockHub.stops.some((s) => s.sessionId === 's_other_88'), 'abort must not stop newly switched session');
   mockHub.setReplyDelay(0);
@@ -1342,5 +1346,81 @@ test('Abort diagnostics & capturePhoto guard: spurious listen:start ignored duri
   await pushVisionFrame();
   await photoPromise2;
 });
+
+test('abortDeviceTurn sends tts:stop synchronously before slow hubClient.stopTurn resolves without late duplicate stop', async (t) => {
+  const turnStarted = Promise.withResolvers();
+  const releaseTurn = Promise.withResolvers();
+  const releaseStopTurn = Promise.withResolvers();
+  let stopTurnCalled = 0;
+
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-sync-stop',
+    defaultSessionId: 's_sync_stop',
+    pipelineMode: 'agent',
+    streamingAsr: false,
+    lanPresenceProbe: false,
+    onnxVoiceprint: false,
+    speechProvider: {
+      configured: true,
+      async synthesize() { return { audio: Buffer.from([1, 2, 3, 4]), mime: 'audio/mpeg' }; },
+      async transcribe() { return { text: '' }; },
+    },
+    hubClient: {
+      configured: true,
+      async sendTurn() {
+        turnStarted.resolve();
+        return { sessionId: 's_sync_stop', turnId: 't_sync_stop' };
+      },
+      async stopTurn() {
+        stopTurnCalled += 1;
+        await releaseStopTurn.promise;
+        return { ok: true };
+      },
+      async waitForTurnReply(_sid, _tid, { signal } = {}) {
+        await new Promise((resolve) => {
+          if (signal?.aborted) { resolve(); return; }
+          signal?.addEventListener('abort', resolve, { once: true });
+          releaseTurn.promise.then(resolve);
+        });
+        return { status: 'aborted', content: '' };
+      },
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  const addr = await gateway.start();
+  t.after(async () => { releaseTurn.resolve(); releaseStopTurn.resolve(); await gateway.stop(); });
+
+  const dev = await connectMockStackChan({
+    port: addr.port,
+    path: '/ws',
+    token: 'dev-sync-stop',
+    deviceId: 'sc-sync-stop',
+  });
+  t.after(() => dev.close());
+  dev.sendJson({ type: 'hello', version: 1, features: { mcp: false }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await dev.waitForJson((m) => m.type === 'hello');
+
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+  dev.sendJson({ type: 'listen', state: 'stop', text: '讲个长故事' });
+  await turnStarted.promise;
+
+  dev.textMessages.length = 0;
+  // Trigger barge-in while hubClient.stopTurn() is still pending
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(stopTurnCalled, 1, 'stopTurn should be invoked');
+
+  const stopsBeforeResolve = dev.textMessages.filter((m) => m.type === 'tts' && m.state === 'stop').length;
+  assert.equal(stopsBeforeResolve, 1, 'tts:stop must be emitted synchronously before stopTurn resolves');
+
+  // Now resolve the slow stopTurn HTTP request and ensure no delayed second tts:stop is emitted
+  releaseStopTurn.resolve();
+  await new Promise((r) => setTimeout(r, 40));
+  const stopsAfterResolve = dev.textMessages.filter((m) => m.type === 'tts' && m.state === 'stop').length;
+  assert.equal(stopsAfterResolve, 1, 'resolving slow stopTurn must not emit a late duplicate tts:stop');
+});
+
 
 

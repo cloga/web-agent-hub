@@ -173,7 +173,7 @@ export function createStackChanGateway(options = {}) {
     : { ok: false, error: 'setSpeedPreset unsupported.' });
   const thinkingCueEnabled = options.thinkingCue !== undefined
     ? Boolean(options.thinkingCue)
-    : !['0', 'false', 'off', 'no'].includes(String(process.env.STACKCHAN_THINKING_CUE ?? 'true').trim().toLowerCase());
+    : ['1', 'true', 'on', 'yes'].includes(String(process.env.STACKCHAN_THINKING_CUE ?? 'false').trim().toLowerCase());
   const thinkingCue = options.thinkingCueController || createThinkingCueController({
     speechProvider,
     audioCodec,
@@ -460,15 +460,20 @@ export function createStackChanGateway(options = {}) {
     const logMsg = `[stackchan-gateway] abortDeviceTurn reason=${cleanReason} session=${targetSessionId || '-'} hadActiveTurn=${Boolean(hadActiveTurn)}`;
     if (hadActiveTurn) logger.warn?.(logMsg);
     else logger.info?.(logMsg);
+    if (device.conn.readyState === 'open') {
+      device.conn.sendJson(buildTtsState('stop'));
+    } else if (!device.activeTurnAbort) {
+      hardwareCtrl.stopPulse(device);
+    }
     if (targetSessionId && typeof hubClient?.stopTurn === 'function') {
       await hubClient.stopTurn(targetSessionId).catch((err) => {
         logger.warn?.(`[stackchan-gateway] stopTurn failed: ${err?.message || err}`);
       });
     }
-    if (device.conn.readyState === 'open') {
-      device.conn.sendJson(buildTtsState('stop'));
-      if (setIdle && !device.listening && !device.activeTurnAbort) { hardwareCtrl.setFeedbackState(device, 'idle'); relayHandoff.schedulePostTurn('abort'); }
-    } else if (!device.activeTurnAbort) hardwareCtrl.stopPulse(device);
+    if (setIdle && device.conn.readyState === 'open' && !device.listening && !device.activeTurnAbort) {
+      hardwareCtrl.setFeedbackState(device, 'idle');
+      relayHandoff.schedulePostTurn('abort');
+    }
   }
 
   const stageShow = (opts) => { clearStaleWerewolfUi(); const res = stage.show(opts); if (res?.ok && opts?.kind === 'camera') cameraStream.setDesiredStreaming(true, { reason: 'stage_show' }); else if (res?.ok && opts?.kind !== 'camera' && cameraStream.getState().streaming) cameraStream.setDesiredStreaming(false, { reason: 'stage_switch' }); return res; };
