@@ -189,6 +189,7 @@ export function createStackChanGateway(options = {}) {
   const visionBase = cleanPublicBaseUrl || lanUrl;
   const visionUrl = visionBase ? `${visionBase.replace(/\/+$/, '')}/vision/explain` : '';
   const hardwareCtrl = createHardwareController({ initialVolume: options.initialVolume ?? process.env.STACKCHAN_SPEAKER_VOLUME, devices, visionUrl, visionToken: cleanDeviceToken });
+  const autoVisualGaze = options.visualGazeTracking === true || process.env.STACKCHAN_VISUAL_GAZE === 'true';
   const speakerGaze = createSpeakerGazeController({
     moveHead: (args) => hardwareCtrl.moveHead({ ...args, fromGaze: true }), requestMcpPhoto: hardwareCtrl.requestMcpPhoto,
     waitForFrame: (since, opts) => visionBuffer.waitForFrame(since, opts),
@@ -625,7 +626,7 @@ export function createStackChanGateway(options = {}) {
       device.listening = true;
       lastDiagnostics.peakVadRms = null;
       hardwareCtrl.setFeedbackState(device, 'listening');
-      if (device.mcpSupported && !werewolf.isActive()) void speakerGaze.trackSpeakerVisually(device);
+      if (autoVisualGaze && device.mcpSupported && !werewolf.isActive()) void speakerGaze.trackSpeakerVisually(device);
       if (captureCameraOnListen && supportsStackChanFrames(device)) {
         device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
       }
