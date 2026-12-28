@@ -299,34 +299,47 @@ test('coalesceSpokenSentences merges short fragments and speakToDevice pipelines
 });
 
 test('createHardwareController drives listening/thinking pulse/speaking/idle LED & expression states cleanly', async () => {
-  const { createHardwareController } = await import('../src/deviceSpeaker.mjs');
+  const { createHardwareController, speakToDevice } = await import('../src/deviceSpeaker.mjs');
   const sent = [];
-  const dev = { id: 'sc-led', mcpSupported: true, conn: { readyState: 'open', sendJson: (m) => sent.push(m), sendBinary() {} } };
+  const dev = { id: 'sc-led', mcpSupported: true, listening: false, conn: { readyState: 'open', sendJson: (m) => sent.push(m), sendBinary() {} } };
   const ctrl = createHardwareController({ devices: new Map([['sc-led', dev]]), thinkingPulseMs: 160 });
 
+  // Listening: sky blue + curious
   ctrl.setFeedbackState(dev, 'listening');
   assert.equal(sent[0].type, 'llm');
-  assert.equal(sent[0].emotion, 'listening');
-  assert.deepEqual(sent[1].payload.params.arguments, { red: 0, green: 96, blue: 80 });
+  assert.equal(sent[0].emotion, 'curious');
+  assert.deepEqual(sent[1].payload.params.arguments, { red: 0, green: 110, blue: 168 });
 
+  // Thinking: amber <-> violet high-contrast pulse + thinking
   sent.length = 0;
   ctrl.setFeedbackState(dev, 'thinking');
   assert.equal(sent[0].emotion, 'thinking');
-  assert.deepEqual(sent[1].payload.params.arguments, { red: 18, green: 48, blue: 150 });
+  assert.deepEqual(sent[1].payload.params.arguments, { red: 168, green: 96, blue: 0 });
   await new Promise((r) => setTimeout(r, 210));
   const ledCalls = sent.filter((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.robot.set_led_color');
   assert.ok(ledCalls.length >= 2, 'thinking pulse emits alternating LED frames');
-  assert.deepEqual(ledCalls[1].payload.params.arguments, { red: 0, green: 128, blue: 168 });
+  assert.deepEqual(ledCalls[1].payload.params.arguments, { red: 90, green: 32, blue: 168 });
 
+  // Speaking: bright emerald green + happy
   sent.length = 0;
-  ctrl.setFeedbackState(dev, 'speaking', { emitEmotion: false });
-  assert.equal(sent.length, 1);
-  assert.deepEqual(sent[0].payload.params.arguments, { red: 24, green: 130, blue: 72 });
+  ctrl.setFeedbackState(dev, 'speaking');
+  assert.equal(sent[0].emotion, 'happy');
+  assert.deepEqual(sent[1].payload.params.arguments, { red: 0, green: 155, blue: 56 });
 
+  // Standby / idle: LED off + sleepy
   sent.length = 0;
   ctrl.setFeedbackState(dev, 'idle');
-  assert.equal(sent[0].emotion, 'neutral');
+  assert.equal(sent[0].emotion, 'sleepy');
   assert.deepEqual(sent[1].payload.params.arguments, { red: 0, green: 0, blue: 0 });
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(sent.length, 2, 'idle cancels thinking pulse timer with no further LED calls');
+
+  // Post-TTS transition restores listening (sky blue + curious) when device.listening is still true
+  sent.length = 0;
+  dev.listening = true;
+  await speakToDevice(dev, '测试播报', { emotion: 'neutral', hardwareCtrl: ctrl });
+  const emotions = sent.filter((m) => m.type === 'llm').map((m) => m.emotion);
+  assert.deepEqual(emotions, ['happy', 'curious']);
+  const postLed = sent.filter((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.robot.set_led_color').map((m) => m.payload.params.arguments);
+  assert.deepEqual(postLed[postLed.length - 1], { red: 0, green: 110, blue: 168 });
 });

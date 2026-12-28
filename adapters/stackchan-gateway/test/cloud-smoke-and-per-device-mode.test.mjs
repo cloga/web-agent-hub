@@ -284,7 +284,7 @@ test('Per-device pipelineMode isolation keeps real device in agent mode while sm
   smokeEcho.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
   smokeEcho.sendBinary(Buffer.alloc(40, 0x78));
   smokeEcho.sendJson({ type: 'listen', state: 'stop' });
-  await smokeEcho.waitForJson((m) => m.type === 'llm' && m.emotion === 'neutral');
+  await smokeEcho.waitForJson((m) => m.type === 'llm' && m.emotion === 'sleepy');
   assert.equal(smokeEcho.binaryMessages.length, prevBinCount);
   assert.equal(hubTurns.length, 1);
 
