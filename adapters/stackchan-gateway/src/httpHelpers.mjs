@@ -26,10 +26,54 @@ export function extractBearerToken(authHeader) {
   return match ? match[1] : '';
 }
 
-export function sendJson(res, statusCode, payload) {
+export function sendJson(res, statusCode, payload, extraHeaders = null) {
   const body = JSON.stringify(payload);
-  res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
+  });
   res.end(body);
+}
+
+function drainOtaRequestBody(req, { maxBytes = 64 * 1024, timeoutMs = 2000 } = {}) {
+  if (!req || typeof req.resume !== 'function' || req.readableEnded || req.complete) {
+    return Promise.resolve({ bytes: 0, currentVersion: '' });
+  }
+  return new Promise((resolve) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      req.removeListener('data', onData);
+      req.removeListener('end', finish);
+      req.removeListener('close', finish);
+      req.removeListener('error', finish);
+      let currentVersion = '';
+      if (chunks.length > 0 && total <= maxBytes) {
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          currentVersion = sanitizeLogField(parsed?.application?.version || parsed?.version || '', 32);
+        } catch { /* ignore non-JSON body */ }
+      }
+      resolve({ bytes: total, currentVersion });
+    };
+    const onData = (chunk) => {
+      total += chunk.length;
+      if (total <= maxBytes) chunks.push(chunk);
+      else finish();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    timer.unref?.();
+    req.on('data', onData);
+    req.once('end', finish);
+    req.once('close', finish);
+    req.once('error', finish);
+    req.resume();
+  });
 }
 
 export function sendStatic(res, contentType, body) {
@@ -200,6 +244,7 @@ export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) 
     'Content-Type': 'application/octet-stream',
     'Content-Length': String(stat.size),
     'Cache-Control': 'no-store',
+    Connection: 'close',
     'X-Firmware-Version': cached.version,
     'X-Firmware-Sha256': cached.sha256,
   });
@@ -242,7 +287,7 @@ export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) 
   }).pipe(res);
 }
 
-export function handleXiaozhiOtaRequest(req, res, reqUrl, {
+export async function handleXiaozhiOtaRequest(req, res, reqUrl, {
   otaToken = '',
   allowedMacSet = new Set(),
   publicBaseUrl = '',
@@ -258,6 +303,8 @@ export function handleXiaozhiOtaRequest(req, res, reqUrl, {
   logger = console,
 } = {}) {
   if (!checkOtaRequestAuth(req, res, reqUrl, { otaToken, allowedMacSet, logger, endpoint: '/xiaozhi/ota/' })) return;
+  const method = String(req.method || 'GET').toUpperCase();
+  const bodyMeta = method === 'POST' ? await drainOtaRequestBody(req) : { bytes: 0, currentVersion: '' };
   let wsUrl = '';
   let httpOrigin = '';
   if (publicBaseUrl) {
@@ -293,14 +340,15 @@ export function handleXiaozhiOtaRequest(req, res, reqUrl, {
   }
   const firmware = buildOtaFirmwarePayload({ version, firmwareVersion: effFwVersion, firmwareUrl: effFwUrl, firmwareForce });
   const client = formatClientAddr(req);
-  const method = String(req.method || 'GET').toUpperCase();
   const deviceId = sanitizeLogField(req.headers['device-id'] || '', 32);
-  logger?.log?.(`[stackchan-ota] check ${method} /xiaozhi/ota/ from=${client}${deviceId ? ` device=${deviceId}` : ''} -> fw=${firmware.version}${firmware.url ? ` url=${firmware.url}` : ''}`);
+  const curTag = bodyMeta.currentVersion ? ` cur=${bodyMeta.currentVersion}` : '';
+  const bodyTag = method === 'POST' && bodyMeta.bytes > 0 ? ` reqBytes=${bodyMeta.bytes}` : '';
+  logger?.log?.(`[stackchan-ota] check ${method} /xiaozhi/ota/ from=${client}${deviceId ? ` device=${deviceId}` : ''}${curTag}${bodyTag} -> fw=${firmware.version}${firmware.url ? ` url=${firmware.url}` : ''}`);
   return sendJson(res, 200, {
     websocket: { url: wsUrl, token: deviceToken },
     server_time: { timestamp: Date.now(), timezone_offset: -new Date().getTimezoneOffset() },
     firmware,
-  });
+  }, { 'Cache-Control': 'no-store', Connection: 'close' });
 }
 
 function readRawBody(req, maxBytes = 4 * 1024 * 1024) {
