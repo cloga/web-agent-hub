@@ -84,6 +84,28 @@ function makeDirectError(message, { provider = '', status = 0, code = '' } = {})
   return err;
 }
 
+function parseVolcengineStreamLine(line, httpStatus = 200) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed) return null;
+  const jsonText = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed;
+  if (!jsonText) return null;
+  let obj;
+  try { obj = JSON.parse(jsonText); } catch { return null; }
+  const rawCode = obj?.header?.code ?? obj?.code;
+  if (rawCode !== undefined && rawCode !== null && rawCode !== '' && Number(rawCode) !== 0 && Number(rawCode) !== 20000000) {
+    const msg = String(obj?.header?.message || obj?.message || 'upstream error').slice(0, 200);
+    throw makeDirectError(`Volcengine direct TTS failed (${rawCode}): ${msg}`, {
+      provider: 'volcengine',
+      status: httpStatus,
+      code: String(rawCode),
+    });
+  }
+  if (typeof obj?.data === 'string' && obj.data.length > 0) {
+    return Buffer.from(obj.data, 'base64');
+  }
+  return null;
+}
+
 export function createDirectSpeechClient({
   issueToken,
   buildAzureSsml,
@@ -237,24 +259,8 @@ export function createDirectSpeechClient({
       const rawText = await res.text();
       const chunks = [];
       for (const line of String(rawText || '').split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        const jsonText = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed;
-        if (!jsonText) continue;
-        let obj;
-        try { obj = JSON.parse(jsonText); } catch { continue; }
-        const rawCode = obj?.header?.code ?? obj?.code;
-        if (rawCode !== undefined && rawCode !== null && rawCode !== '' && Number(rawCode) !== 0 && Number(rawCode) !== 20000000) {
-          const msg = String(obj?.header?.message || obj?.message || 'upstream error').slice(0, 200);
-          throw makeDirectError(`Volcengine direct TTS failed (${rawCode}): ${msg}`, {
-            provider: 'volcengine',
-            status: res.status,
-            code: String(rawCode),
-          });
-        }
-        if (typeof obj?.data === 'string' && obj.data.length > 0) {
-          chunks.push(Buffer.from(obj.data, 'base64'));
-        }
+        const audioChunk = parseVolcengineStreamLine(line, res.status);
+        if (audioChunk && audioChunk.length > 0) chunks.push(audioChunk);
       }
       const audio = chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
       if (audio.length === 0) {
@@ -265,6 +271,299 @@ export function createDirectSpeechClient({
         });
       }
       return { audio, contentType, provider: 'volcengine', direct: true };
+    }
+    throw makeDirectError('Volcengine direct TTS failed after credential refresh.', { provider: 'volcengine', status: 401 });
+  }
+
+  /**
+   * Stream raw 16kHz PCM16 chunks incrementally from Volcengine v3 HTTP unidirectional TTS
+   * as SSE/NDJSON lines arrive on res.body (zero whole-sentence buffering).
+   */
+  async function synthesizeVolcengineDirectStream({ text, voice = '', rate = '', sampleRate = 16000, signal = null }) {
+    const safeSr = Math.max(8000, Math.min(48000, Math.floor(Number(sampleRate) || 16000)));
+    const speedRatio = parseVolcengineSpeedRatio(rate);
+    const speechRate = Math.max(-50, Math.min(100, Math.round((speedRatio - 1) * 100)));
+    const safeTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 15_000;
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error('Aborted');
+      }
+      const cred = await getCredential('volcengine', { forceRefresh: attempt > 0 });
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error('Aborted');
+      }
+      const resolvedVoice = voice && VOLCENGINE_VOICE_RE.test(voice)
+        ? voice
+        : (cred.defaultVoice || DEFAULT_VOLCENGINE_VOICE);
+      const resourceId = /_uranus_|_v2_/i.test(resolvedVoice) ? 'seed-tts-2.0' : 'seed-tts-1.0';
+      const endpoint = cred.ttsEndpoint || DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT;
+      const payload = {
+        user: { uid: 'web-agent-hub-gateway' },
+        req_params: {
+          text,
+          speaker: resolvedVoice,
+          audio_params: {
+            format: 'pcm',
+            sample_rate: safeSr,
+            ...(speechRate !== 0 ? { speech_rate: speechRate } : {}),
+          },
+        },
+      };
+
+      const reqCtrl = new AbortController();
+      let timeoutErr = null;
+      const onExtAbort = () => {
+        if (!reqCtrl.signal.aborted) reqCtrl.abort(signal?.reason || new Error('Aborted'));
+      };
+      if (signal) {
+        if (signal.aborted) onExtAbort();
+        else signal.addEventListener('abort', onExtAbort, { once: true });
+      }
+
+      let timer = null;
+      const armTimer = () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (!timeoutErr && !signal?.aborted) {
+            timeoutErr = makeDirectError(
+              `Volcengine direct streaming TTS timed out after ${safeTimeout}ms`,
+              { provider: 'volcengine', code: 'ETIMEDOUT' },
+            );
+          }
+          if (!reqCtrl.signal.aborted) reqCtrl.abort(timeoutErr || new Error(`Volcengine direct streaming TTS timed out after ${safeTimeout}ms`));
+        }, safeTimeout);
+        timer.unref?.();
+      };
+      const disarm = () => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (signal) signal.removeEventListener('abort', onExtAbort);
+      };
+
+      armTimer();
+      let res;
+      try {
+        res = await fetchImpl(endpoint, {
+          method: 'POST',
+          headers: {
+            'X-Api-Key': cred.token,
+            'X-Api-Resource-Id': resourceId,
+            'X-Api-Request-Id': crypto.randomUUID(),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+          signal: reqCtrl.signal,
+        });
+      } catch (err) {
+        disarm();
+        if (timeoutErr && !signal?.aborted) throw timeoutErr;
+        throw err;
+      }
+
+      if ((res.status === 401 || res.status === 403) && attempt === 0) {
+        disarm();
+        try { await res.body?.cancel?.(); } catch { /* ignore */ }
+        try { res.body?.destroy?.(); } catch { /* ignore */ }
+        invalidateCredential('volcengine');
+        continue;
+      }
+      if (!res.ok) {
+        const detail = await res.text().catch(() => '');
+        disarm();
+        if (timeoutErr && !signal?.aborted) throw timeoutErr;
+        throw makeDirectError(
+          `Volcengine direct TTS failed (${res.status}): ${String(detail || res.statusText || 'unknown').slice(0, 200)}`,
+          { provider: 'volcengine', status: res.status, code: 'SPEECH_UPSTREAM_ERROR' },
+        );
+      }
+
+      const httpStatus = res.status;
+      let streamStarted = false;
+      const cancelRawBody = () => {
+        try { res.body?.cancel?.().catch?.(() => {}); } catch { /* ignore */ }
+        try { res.body?.destroy?.(); } catch { /* ignore */ }
+      };
+      const onPreStartAbort = () => {
+        if (streamStarted) return;
+        disarm();
+        cancelRawBody();
+      };
+      if (reqCtrl.signal.aborted) {
+        onPreStartAbort();
+      } else {
+        reqCtrl.signal.addEventListener('abort', onPreStartAbort, { once: true });
+      }
+
+      async function* streamChunks() {
+        streamStarted = true;
+        reqCtrl.signal.removeEventListener('abort', onPreStartAbort);
+        if (timeoutErr && !signal?.aborted) {
+          disarm();
+          cancelRawBody();
+          throw timeoutErr;
+        }
+        if (reqCtrl.signal.aborted) {
+          disarm();
+          cancelRawBody();
+          return;
+        }
+
+        let emittedBytes = 0;
+        let reader = null;
+        let activeIter = null;
+        let streamDone = false;
+        let wakeAbortWaiter = null;
+        const abortPromise = new Promise((resolve) => {
+          wakeAbortWaiter = () => resolve({ value: undefined, done: true, aborted: true });
+        });
+        const onStreamAbort = () => {
+          try { reader?.cancel?.().catch?.(() => {}); } catch { /* ignore */ }
+          try { activeIter?.return?.().catch?.(() => {}); } catch { /* ignore */ }
+          cancelRawBody();
+          wakeAbortWaiter?.();
+        };
+        reqCtrl.signal.addEventListener('abort', onStreamAbort, { once: true });
+        try {
+          if (res.body && typeof res.body.getReader === 'function') {
+            reader = res.body.getReader();
+            const dec = new TextDecoder('utf-8');
+            let carry = '';
+            while (!reqCtrl.signal.aborted) {
+              const readP = reader.read();
+              readP.catch(() => {});
+              const step = await Promise.race([readP, abortPromise]);
+              if (step?.done || step?.aborted || reqCtrl.signal.aborted) {
+                if (step?.done && !step?.aborted && !reqCtrl.signal.aborted) streamDone = true;
+                break;
+              }
+              armTimer();
+              carry += dec.decode(step.value, { stream: true });
+              const lines = carry.split(/\r?\n/);
+              carry = lines.pop() || '';
+              for (const line of lines) {
+                if (reqCtrl.signal.aborted) break;
+                const audioChunk = parseVolcengineStreamLine(line, httpStatus);
+                if (audioChunk && audioChunk.length > 0) {
+                  emittedBytes += audioChunk.length;
+                  yield audioChunk;
+                  if (reqCtrl.signal.aborted) break;
+                }
+              }
+            }
+            const tail = `${carry}${dec.decode()}`;
+            if (tail && !reqCtrl.signal.aborted) {
+              for (const line of tail.split(/\r?\n/)) {
+                if (reqCtrl.signal.aborted) break;
+                const audioChunk = parseVolcengineStreamLine(line, httpStatus);
+                if (audioChunk && audioChunk.length > 0) {
+                  emittedBytes += audioChunk.length;
+                  yield audioChunk;
+                  if (reqCtrl.signal.aborted) break;
+                }
+              }
+            }
+          } else if (res.body && typeof res.body[Symbol.asyncIterator] === 'function') {
+            activeIter = res.body[Symbol.asyncIterator]();
+            const dec = new TextDecoder('utf-8');
+            let carry = '';
+            while (!reqCtrl.signal.aborted) {
+              const nextP = activeIter.next();
+              nextP.catch(() => {});
+              const step = await Promise.race([nextP, abortPromise]);
+              if (step?.done || step?.aborted || reqCtrl.signal.aborted) {
+                if (step?.done && !step?.aborted && !reqCtrl.signal.aborted) streamDone = true;
+                break;
+              }
+              armTimer();
+              carry += dec.decode(step.value, { stream: true });
+              const lines = carry.split(/\r?\n/);
+              carry = lines.pop() || '';
+              for (const line of lines) {
+                if (reqCtrl.signal.aborted) break;
+                const audioChunk = parseVolcengineStreamLine(line, httpStatus);
+                if (audioChunk && audioChunk.length > 0) {
+                  emittedBytes += audioChunk.length;
+                  yield audioChunk;
+                  if (reqCtrl.signal.aborted) break;
+                }
+              }
+            }
+            const tail = `${carry}${dec.decode()}`;
+            if (tail && !reqCtrl.signal.aborted) {
+              for (const line of tail.split(/\r?\n/)) {
+                if (reqCtrl.signal.aborted) break;
+                const audioChunk = parseVolcengineStreamLine(line, httpStatus);
+                if (audioChunk && audioChunk.length > 0) {
+                  emittedBytes += audioChunk.length;
+                  yield audioChunk;
+                  if (reqCtrl.signal.aborted) break;
+                }
+              }
+            }
+          } else {
+            const textP = res.text();
+            textP.catch(() => {});
+            const rawText = await Promise.race([textP, abortPromise]);
+            if (typeof rawText === 'string' && !reqCtrl.signal.aborted) {
+              streamDone = true;
+              for (const line of rawText.split(/\r?\n/)) {
+                if (reqCtrl.signal.aborted) break;
+                const audioChunk = parseVolcengineStreamLine(line, httpStatus);
+                if (audioChunk && audioChunk.length > 0) {
+                  emittedBytes += audioChunk.length;
+                  yield audioChunk;
+                  if (reqCtrl.signal.aborted) break;
+                }
+              }
+            }
+          }
+          if (timeoutErr && !signal?.aborted) {
+            throw timeoutErr;
+          }
+          if (emittedBytes === 0 && !reqCtrl.signal.aborted) {
+            throw makeDirectError('Volcengine direct TTS returned empty audio.', {
+              provider: 'volcengine',
+              status: httpStatus,
+              code: 'SPEECH_EMPTY_AUDIO',
+            });
+          }
+        } catch (err) {
+          if (timeoutErr && !signal?.aborted) throw timeoutErr;
+          throw err;
+        } finally {
+          reqCtrl.signal.removeEventListener('abort', onStreamAbort);
+          disarm();
+          if (reader) {
+            if (!streamDone) {
+              try { await reader.cancel(); } catch { /* ignore */ }
+            }
+            try { reader.releaseLock(); } catch { /* ignore */ }
+          } else if (activeIter) {
+            if (!streamDone) {
+              cancelRawBody();
+              if (reqCtrl.signal.aborted) {
+                // AsyncGeneratorEnqueue serializes .return() behind any still-pending .next();
+                // fire non-blocking so mid-read abort/timeout never deadlocks in finally.
+                try { Promise.resolve(activeIter.return?.()).catch(() => {}); } catch { /* ignore */ }
+              } else {
+                try { await activeIter.return?.(); } catch { /* ignore */ }
+              }
+            }
+          } else if (!streamDone) {
+            cancelRawBody();
+          }
+        }
+      }
+
+      return {
+        provider: 'volcengine',
+        direct: true,
+        stream: true,
+        format: 'pcm',
+        sampleRate: safeSr,
+        channels: 1,
+        chunks: streamChunks(),
+      };
     }
     throw makeDirectError('Volcengine direct TTS failed after credential refresh.', { provider: 'volcengine', status: 401 });
   }
@@ -323,6 +622,7 @@ export function createDirectSpeechClient({
     invalidateCredential,
     synthesizeAzureDirect,
     synthesizeVolcengineDirect,
+    synthesizeVolcengineDirectStream,
     transcribeAzureDirect,
   };
 }

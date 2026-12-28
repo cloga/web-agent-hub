@@ -618,6 +618,22 @@ export function createHubSpeechProvider({
     };
   }
 
+  async function synthesizeStream(text, { voice = activeVoice, rate = '', provider = activeTtsProvider, sampleRate = 16000, signal = null } = {}) {
+    if (!configured || !enableDirectSpeech) return null;
+    const input = String(text || '').trim();
+    if (!input) return null;
+    const targetProvider = inferDirectTtsProvider({ provider, voice, defaultProvider: capabilitiesCache?.data?.defaultProvider || '' });
+    if (targetProvider !== 'volcengine') return null;
+    try {
+      const streamRes = await directClient.synthesizeVolcengineDirectStream({ text: input, voice, rate, sampleRate, signal });
+      lastTtsProvider = 'volcengine';
+      return streamRes;
+    } catch (err) {
+      if (err?.code === 'DIRECT_TOKEN_INCOMPLETE' || err?.code === 'SPEECH_CAPABILITY_UNAVAILABLE' || err?.status === 404 || err?.status === 405 || err?.status === 501) return null;
+      throw err;
+    }
+  }
+
   async function issueToken({ provider = 'azure' } = {}) {
     if (!configured) {
       throw new Error('Hub Speech token issuance is not configured (missing hubUrl or authentication credentials).');
@@ -722,6 +738,7 @@ export function createHubSpeechProvider({
     setVoice,
     transcribe,
     synthesize,
+    synthesizeStream,
     issueToken,
     getCapabilities,
     getCachedCapabilities,

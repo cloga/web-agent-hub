@@ -44,6 +44,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/stagePage.mjs',
   'src/streamingAsr.mjs',
   'src/streamingSpeaker.mjs',
+  'src/streamingTtsPipe.mjs',
   'src/supervisor.mjs',
   'src/thinkingCue.mjs',
   'src/vad.mjs',

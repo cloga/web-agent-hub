@@ -1,6 +1,7 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage, buildMcpRequest } from './protocol.mjs';
 import { extractSpokenSentences, coalesceSpokenSentences } from './spokenFilter.mjs';
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
+import { canUseDirectStreamingTts, streamDirectTtsToDevice } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError } from './speechErrors.mjs';
 
 const LED_STATES = Object.freeze({
@@ -390,35 +391,107 @@ export async function speakToDevice(
         }
       };
 
-      let currentPrep = prepareItem(items[0]);
+      const allowDirectStream = canSynth && canUseDirectStreamingTts({ device, speechProvider, audioCodec });
+      const recordSpeakTtsFailure = (err) => {
+        ttsErrors += 1;
+        const ttsProvider = String(
+          err?.provider
+          || (typeof speechProvider?.getTtsProvider === 'function' ? speechProvider.getTtsProvider() : '')
+          || (typeof speechProvider?.getProvider === 'function' ? speechProvider.getProvider() : '')
+          || speechProvider?.provider
+          || '',
+        ).trim();
+        const classified = classifySpeechError(err, { stage: 'tts', provider: ttsProvider });
+        if (lastDiagnostics) {
+          lastDiagnostics.lastTtsError = classified;
+          if (!preservePrimaryError) lastDiagnostics.lastError = classified.summary;
+        }
+        logger.warn?.(`[stackchan-gateway] TTS synthesis failed (${classified.summary}): ${err?.message || err}`);
+      };
+
+      let currentPrep = allowDirectStream ? null : prepareItem(items[0]);
       for (let i = 0; i < items.length; i += 1) {
         if (isAborted() || device.conn.readyState !== 'open') break;
         const sentence = items[i];
         const subtitle = formatSubtitle(sentence);
+        // Prefetch + pre-encode next sentence concurrently while streaming the current sentence
+        let nextPrep = null;
+
+        if (i === 0 && allowDirectStream) {
+          if (items.length > 1 && !isAborted() && device.conn.readyState === 'open') {
+            nextPrep = prepareItem(items[1]);
+          }
+          let sentenceStarted = false;
+          let handledByStream = false;
+          try {
+            const streamOut = await streamDirectTtsToDevice({
+              device,
+              text: sentence,
+              synthOpts,
+              speechProvider,
+              audioCodec,
+              volume,
+              pacer,
+              encodeFrame: encodeStackChanFrame,
+              opusMsgType: STACKCHAN_MSG.OPUS,
+              expectedAudioEpoch: myEpoch,
+              signal,
+              pacing: downlinkPacing,
+              prebufferFrames: downlinkPrebufferFrames,
+              drain: false,
+              logger,
+              onBeforeFirstPacket: async () => {
+                await startDelayPromise;
+                if (isAborted() || device.conn.readyState !== 'open') return false;
+                device.conn.sendJson(buildTtsState('sentence_start', subtitle));
+                sentenceStarted = true;
+                return true;
+              },
+              onFirstPacket: ({ firstPacketMs }) => {
+                if (ttsFirstMs === null && typeof firstPacketMs === 'number') ttsFirstMs = firstPacketMs;
+                if (firstAudioAt === null) firstAudioAt = Date.now();
+              },
+            });
+            if (streamOut.handled) {
+              handledByStream = true;
+              sentPackets += streamOut.sentPackets;
+              if (sentenceStarted && !isAborted() && device.conn.readyState === 'open') {
+                device.conn.sendJson(buildTtsState('sentence_end', subtitle));
+                spokenSentences += 1;
+              }
+            }
+          } catch (streamErr) {
+            handledByStream = true;
+            if (isAborted() || device.conn.readyState !== 'open') break;
+            if (!sentenceStarted) {
+              await startDelayPromise;
+              if (isAborted() || device.conn.readyState !== 'open') break;
+              device.conn.sendJson(buildTtsState('sentence_start', subtitle));
+              sentenceStarted = true;
+            }
+            recordSpeakTtsFailure(streamErr);
+            if (!isAborted() && device.conn.readyState === 'open') {
+              device.conn.sendJson(buildTtsState('sentence_end', subtitle));
+              spokenSentences += 1;
+            }
+          }
+          if (handledByStream) {
+            currentPrep = nextPrep;
+            continue;
+          }
+          currentPrep = prepareItem(sentence);
+        }
+
         const prepared = await currentPrep;
         if (i === 0 && ttsFirstMs === null && typeof prepared.synthMs === 'number') ttsFirstMs = prepared.synthMs;
         if (i === 0) await startDelayPromise;
         if (isAborted() || device.conn.readyState !== 'open') break;
-        // Prefetch + pre-encode next sentence concurrently while streaming the current sentence
-        const nextPrep = (i + 1 < items.length && !isAborted() && device.conn.readyState === 'open')
-          ? prepareItem(items[i + 1])
-          : null;
+        if (!nextPrep && i + 1 < items.length && !isAborted() && device.conn.readyState === 'open') {
+          nextPrep = prepareItem(items[i + 1]);
+        }
         device.conn.sendJson(buildTtsState('sentence_start', subtitle));
         if (prepared.error) {
-          ttsErrors += 1;
-          const ttsProvider = String(
-            prepared.error?.provider
-            || (typeof speechProvider?.getTtsProvider === 'function' ? speechProvider.getTtsProvider() : '')
-            || (typeof speechProvider?.getProvider === 'function' ? speechProvider.getProvider() : '')
-            || speechProvider?.provider
-            || '',
-          ).trim();
-          const classified = classifySpeechError(prepared.error, { stage: 'tts', provider: ttsProvider });
-          if (lastDiagnostics) {
-            lastDiagnostics.lastTtsError = classified;
-            if (!preservePrimaryError) lastDiagnostics.lastError = classified.summary;
-          }
-          logger.warn?.(`[stackchan-gateway] TTS synthesis failed (${classified.summary}): ${prepared.error?.message || prepared.error}`);
+          recordSpeakTtsFailure(prepared.error);
         } else if (prepared.audio?.length > 0) {
           if (firstAudioAt === null) firstAudioAt = Date.now();
           sentPackets += await sendDownlinkAudio(device, prepared.audio, {
