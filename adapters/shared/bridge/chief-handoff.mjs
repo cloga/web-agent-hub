@@ -269,7 +269,7 @@ export function buildReadChiefHandoffResultTool(bridge, {
   const sid = String(sessionId || '').trim();
   return {
     name: 'read_chief_handoff_result',
-    description: 'Read the status and reply of a previously submitted scope="readonly" Chief handoff turn from this session. Use this to retrieve a Chief reply if handoff_to_chief timed out or ran with waitForReply=false.',
+    description: 'Read the status and reply of a previously submitted Chief handoff turn (scope="readonly" or an approved scope="action") from this session. Use this to retrieve a Chief reply without switching to the Chief session.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -294,7 +294,7 @@ export function buildReadChiefHandoffResultTool(bridge, {
         return { ok: false, error: 'turnId is required.' };
       }
       if (typeof onTool === 'function') {
-        onTool(`读取 Chief 只读转交结果（${cleanTurnId}）…`);
+        onTool(`读取 Chief 转交结果（${cleanTurnId}）…`);
       }
       const rawSec = Number(waitSeconds);
       const waitMs = Number.isFinite(rawSec) && rawSec > 0

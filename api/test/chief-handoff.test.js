@@ -210,7 +210,7 @@ test('handleChiefHandoffReadback enforces auth, source ownership, receipt bindin
   assert.equal(unknownTurn.status, 404);
   assert.equal(unknownTurn.jsonBody.code, 'HANDOFF_NOT_FOUND');
 
-  // Action handoffs must NOT be readable via readback endpoint
+  // Approved action handoffs ARE readable via readback endpoint with scope='action'
   const actionRes = await handleChiefHandoff(makeRequest({
     sourceSessionId: 's_ordinary',
     sourceTurnId: 't_act_rb',
@@ -222,11 +222,12 @@ test('handleChiefHandoffReadback enforces auth, source ownership, receipt bindin
   assert.equal(actionRes.status, 202);
   assert.ok(actionRes.jsonBody.turnId);
 
-  const actionReadback = await handleChiefHandoffReadback(makeReadbackRequest(actionRes.jsonBody.turnId, 's_ordinary'));
-  assert.equal(actionReadback.status, 403);
-  assert.equal(actionReadback.jsonBody.code, 'HANDOFF_READBACK_FORBIDDEN');
+  const actionRunning = await handleChiefHandoffReadback(makeReadbackRequest(actionRes.jsonBody.turnId, 's_ordinary'));
+  assert.equal(actionRunning.status, 200);
+  assert.equal(actionRunning.jsonBody.scope, 'action');
+  assert.equal(actionRunning.jsonBody.status, 'running');
 
-  // Replaying the same sourceTurnId with scope='readonly' must NEVER downgrade the action receipt or leak its reply
+  // Replaying the same sourceTurnId with scope='readonly' must NEVER downgrade the action receipt's scope
   await store.updateSession('s_chief', {
     superMasterActiveTurns: { t_followup_bg_replay: { hostId: 'host-b', createdAt: new Date().toISOString() } },
   });
@@ -241,10 +242,10 @@ test('handleChiefHandoffReadback enforces auth, source ownership, receipt bindin
   assert.equal(queuedAction.status, 202);
   assert.ok(queuedAction.jsonBody.turnId);
   await store.appendMessage('s_chief', {
-    messageId: 'm_action_secret',
+    messageId: 'm_action_reply',
     turnId: queuedAction.jsonBody.turnId,
     role: 'assistant',
-    content: 'SECRET_ACTION_OUTPUT',
+    content: 'APPROVED_ACTION_OUTPUT',
   });
   const readonlyReplay = await handleChiefHandoff(makeRequest({
     sourceSessionId: 's_ordinary',
@@ -255,9 +256,11 @@ test('handleChiefHandoffReadback enforces auth, source ownership, receipt bindin
   }));
   assert.equal(readonlyReplay.status, 202);
   assert.notEqual(readonlyReplay.jsonBody.turnId, queuedAction.jsonBody.turnId);
-  const stillForbidden = await handleChiefHandoffReadback(makeReadbackRequest(queuedAction.jsonBody.turnId, 's_ordinary'));
-  assert.equal(stillForbidden.status, 403);
-  assert.equal(stillForbidden.jsonBody.code, 'HANDOFF_READBACK_FORBIDDEN');
+  const actionDone = await handleChiefHandoffReadback(makeReadbackRequest(queuedAction.jsonBody.turnId, 's_ordinary'));
+  assert.equal(actionDone.status, 200);
+  assert.equal(actionDone.jsonBody.scope, 'action');
+  assert.equal(actionDone.jsonBody.status, 'completed');
+  assert.equal(actionDone.jsonBody.reply, 'APPROVED_ACTION_OUTPUT');
 
   // Unrelated Chief messages must never be returned
   await store.appendMessage('s_chief', {
