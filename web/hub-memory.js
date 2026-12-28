@@ -224,7 +224,7 @@
       sleepCard.replaceChildren();
     }
 
-    function renderSleepPreview(data) {
+    function renderSleepPreview(data, previewPayload, previewVersion) {
       const summary = data?.summary || {};
       const archiveItems = Array.isArray(data?.archiveProposed) ? data.archiveProposed : [];
       const synthesisItems = Array.isArray(data?.synthesisProposed) ? data.synthesisProposed : [];
@@ -268,6 +268,10 @@
       applyError.setAttribute('role', 'alert');
       if (archiveItems.length > 0) {
         const confirmBtn = D.button(`${label('sleepConfirm')} (${archiveItems.length})`, async () => {
+          if (version !== previewVersion) {
+            clearSleepPreview();
+            return;
+          }
           confirmBtn.disabled = true;
           sleepBtn.disabled = true;
           applyError.classList.add('hidden');
@@ -275,7 +279,7 @@
             const result = await api('/api/memory/sleep/apply', {
               method: 'POST',
               body: JSON.stringify({
-                ...sleepPayload(),
+                ...previewPayload,
                 confirm: true,
                 archiveIds: archiveItems.map((entry) => entry.id),
               }),
@@ -283,7 +287,9 @@
             const skipped = Array.isArray(result?.skippedIds) ? result.skippedIds.length : 0;
             const summaryLine = `${label('sleepArchivedDone')}: ${result?.archivedCount ?? 0}`
               + (skipped > 0 ? ` · ${label('sleepSkipped')}: ${skipped}` : '');
+            const afterLoadVersion = version + 1;
             await load();
+            if (version !== afterLoadVersion || !panel.isConnected) return;
             const doneControls = node('div', '', 'sm-memory-actions');
             doneControls.append(button('sleepClose', clearSleepPreview));
             sleepCard.replaceChildren(
@@ -310,6 +316,7 @@
     async function runSleepPreview() {
       if (sleepBtn.disabled) return;
       const request = version;
+      const previewPayload = sleepPayload();
       sleepBtn.disabled = true;
       error.classList.add('hidden');
       sleepCard.replaceChildren(node('p', label('sleepLoading'), 'mcp-settings-hint'));
@@ -317,10 +324,10 @@
       try {
         const data = await api('/api/memory/sleep/preview', {
           method: 'POST',
-          body: JSON.stringify(sleepPayload()),
+          body: JSON.stringify(previewPayload),
         });
         if (version !== request || !panel.isConnected) return;
-        renderSleepPreview(data);
+        renderSleepPreview(data, previewPayload, request);
       } catch (failure) {
         if (version !== request) return;
         clearSleepPreview();
@@ -398,6 +405,7 @@
 
     async function load() {
       const request = ++version;
+      clearSleepPreview();
       void loadProposals(request);
       const params = new URLSearchParams(projectQuery);
       const filtered = filter?.value.trim();

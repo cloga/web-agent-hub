@@ -35,16 +35,20 @@ function parseObservedMs(obs) {
   return null;
 }
 
+function positiveInt(value, fallback) {
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
 function resolveThresholds(config = {}) {
   const contour = {
-    count: Number.isFinite(config?.contour?.count) ? config.contour.count : CRYSTAL_THRESHOLDS.contour.count,
-    turns: Number.isFinite(config?.contour?.turns) ? config.contour.turns : CRYSTAL_THRESHOLDS.contour.turns,
-    spread: Number.isFinite(config?.contour?.spread) ? config.contour.spread : CRYSTAL_THRESHOLDS.contour.spread,
+    count: positiveInt(config?.contour?.count, CRYSTAL_THRESHOLDS.contour.count),
+    turns: positiveInt(config?.contour?.turns, CRYSTAL_THRESHOLDS.contour.turns),
+    spread: positiveInt(config?.contour?.spread, CRYSTAL_THRESHOLDS.contour.spread),
   };
   const nucleus = {
-    count: Number.isFinite(config?.nucleus?.count) ? config.nucleus.count : CRYSTAL_THRESHOLDS.nucleus.count,
-    turns: Number.isFinite(config?.nucleus?.turns) ? config.nucleus.turns : CRYSTAL_THRESHOLDS.nucleus.turns,
-    spread: Number.isFinite(config?.nucleus?.spread) ? config.nucleus.spread : CRYSTAL_THRESHOLDS.nucleus.spread,
+    count: positiveInt(config?.nucleus?.count, CRYSTAL_THRESHOLDS.nucleus.count),
+    turns: positiveInt(config?.nucleus?.turns, CRYSTAL_THRESHOLDS.nucleus.turns),
+    spread: positiveInt(config?.nucleus?.spread, CRYSTAL_THRESHOLDS.nucleus.spread),
   };
   const dormantAfterMs = Number.isFinite(config?.dormantAfterMs) && config.dormantAfterMs > 0
     ? config.dormantAfterMs

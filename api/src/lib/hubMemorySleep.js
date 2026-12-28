@@ -15,6 +15,8 @@ const DEFAULT_SIMILARITY_MERGE_THRESHOLD = 0.92;
 const DEFAULT_BORDERLINE_LOW = 0.65;
 const MAX_SUGGESTED_TITLE_CHARS = 80;
 const MAX_SUGGESTED_CONTENT_CHARS = 400;
+// Azure Table Storage transactions cap at 100 operations; _mutateMemoryPartition prepends 1 partition guard action.
+const MAX_SLEEP_TX_WRITES = 99;
 
 const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
 const NON_CJK_ALNUM_RE = /[\p{L}\p{N}]+/gu;
@@ -126,6 +128,27 @@ function compareSurvivorRank(a, b) {
   const idA = String(a.id || '');
   const idB = String(b.id || '');
   return idA < idB ? -1 : idA > idB ? 1 : 0;
+}
+
+function isExpiringEntry(entry) {
+  return entry?.memoryKind === 'fact' || (entry?.expiresAt !== undefined && entry?.expiresAt !== null);
+}
+
+function canArchiveIntoSurvivor(candidateEntry, survivorEntry) {
+  if (candidateEntry?.pinned) return false;
+  // A durable non-expiring memory must never be archived in favor of a volatile expiring entry.
+  if (!isExpiringEntry(candidateEntry) && isExpiringEntry(survivorEntry)) return false;
+  return true;
+}
+
+function compareConsolidationOrder(a, b) {
+  const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+  if (pinDiff !== 0) return pinDiff;
+
+  const expiryDiff = Number(isExpiringEntry(a)) - Number(isExpiringEntry(b));
+  if (expiryDiff !== 0) return expiryDiff;
+
+  return compareSurvivorRank(a, b);
 }
 
 function resolveItemScope(entry) {
@@ -283,24 +306,23 @@ function previewSleepCycle(items, options = {}) {
 
   const layer1Survivors = [];
   for (const group of exactGroups.values()) {
-    group.sort((a, b) => compareSurvivorRank(a.entry, b.entry));
-    const survivor = group[0];
-    layer1Survivors.push(survivor);
-    for (let i = 1; i < group.length; i += 1) {
-      const candidate = group[i];
-      if (candidate.entry.pinned) {
-        // Pinned items are protected from automatic duplicate archival.
+    group.sort((a, b) => compareConsolidationOrder(a.entry, b.entry));
+    const keptInGroup = [];
+    for (const candidate of group) {
+      const survivor = keptInGroup.find((kept) => canArchiveIntoSurvivor(candidate.entry, kept.entry));
+      if (survivor) {
+        archiveProposed.push({
+          id: candidate.entry.id,
+          title: String(candidate.entry.title || ''),
+          scope: candidate.scope,
+          reason: 'exact_duplicate',
+          mergedInto: survivor.entry.id,
+        });
+        exactDuplicateCount += 1;
+      } else {
+        keptInGroup.push(candidate);
         layer1Survivors.push(candidate);
-        continue;
       }
-      archiveProposed.push({
-        id: candidate.entry.id,
-        title: String(candidate.entry.title || ''),
-        scope: candidate.scope,
-        reason: 'exact_duplicate',
-        mergedInto: survivor.entry.id,
-      });
-      exactDuplicateCount += 1;
     }
   }
 
@@ -316,26 +338,27 @@ function previewSleepCycle(items, options = {}) {
 
   for (const scope of sortedScopes) {
     const scoped = byScope.get(scope);
-    scoped.sort((a, b) => compareSurvivorRank(a.entry, b.entry));
+    scoped.sort((a, b) => compareConsolidationOrder(a.entry, b.entry));
 
     // Precompute n-gram vectors once per scope for O(1) dot products.
     const vectors = new Map(scoped.map((item) => [item.entry.id, extractNgramVector(item.entry.content)]));
     const pairSim = (a, b) => vectorCosine(vectors.get(a.entry.id), vectors.get(b.entry.id));
 
     // Layer 2: Self-similarity near-duplicate clustering (0 LLM cost).
-    // Rank-ordered star clustering prevents transitive drift and protects pinned entries.
+    // Rank-ordered star clustering prevents transitive drift and protects pinned and durable entries.
     const layer2Survivors = [];
     for (const candidate of scoped) {
       let bestSurvivor = null;
       let bestSim = -1;
       for (const kept of layer2Survivors) {
+        if (!canArchiveIntoSurvivor(candidate.entry, kept.entry)) continue;
         const sim = pairSim(candidate, kept);
         if (sim >= similarityMergeThreshold && sim > bestSim) {
           bestSim = sim;
           bestSurvivor = kept;
         }
       }
-      if (bestSurvivor && !candidate.entry.pinned) {
+      if (bestSurvivor) {
         archiveProposed.push({
           id: candidate.entry.id,
           title: String(candidate.entry.title || ''),
@@ -479,9 +502,6 @@ async function applySleepCycle(store, memberId, options = {}) {
     if (typeof rawId !== 'string' || !MEMORY_ID.test(rawId)) {
       throw memoryError(400, 'INVALID_SLEEP_ARCHIVE_IDS', 'Each archiveId must be a valid memory ID.');
     }
-    if (containsCredential(rawId)) {
-      throw memoryError(400, 'MEMORY_SENSITIVE_CONTENT', '疑似凭据不能写入长期记忆。');
-    }
     if (!seenIds.has(rawId)) {
       seenIds.add(rawId);
       requestedIds.push(rawId);
@@ -492,53 +512,73 @@ async function applySleepCycle(store, memberId, options = {}) {
     return { ok: true, archivedCount: 0, archivedIds: [], skippedIds: [] };
   }
 
-  let archivedIds = [];
-  let skippedIds = [];
+  const archivedSet = new Set();
+  const archivedIds = [];
+  let remainingIds = [...requestedIds];
+  let scopeValidated = false;
 
-  await store.mutateSuperMasterMemory(memberId, (items) => {
-    archivedIds = [];
-    skippedIds = [];
+  while (remainingIds.length > 0) {
+    let batchArchived = [];
 
-    const byId = new Map(items.map((item) => [item.id, item]));
-    const scopedItems = items.filter((item) => acceptsScope(memoryScope(item)));
-    const freshPreview = previewSleepCycle(scopedItems, {
-      nowMs,
-      similarityMergeThreshold,
-      borderlineLow,
-      dedupAcrossScopes,
-    });
-    const eligibleIds = new Set(freshPreview.archiveProposed.map((entry) => entry.id));
+    await store.mutateSuperMasterMemory(memberId, (items) => {
+      batchArchived = [];
+      const byId = new Map(items.map((item) => [item.id, item]));
 
-    const writes = [];
-    for (const id of requestedIds) {
-      const current = byId.get(id);
-      if (!current) {
-        skippedIds.push(id);
-        continue;
+      // Validate scope ACL across ALL requestedIds before committing the first chunk so any
+      // out-of-scope target fails atomically with 403 before mutating any row.
+      if (!scopeValidated) {
+        for (const id of requestedIds) {
+          const entry = byId.get(id);
+          if (entry && !acceptsScope(memoryScope(entry))) {
+            throw memoryError(403, 'MEMORY_SCOPE_FORBIDDEN', 'Requested memory is outside your authorized scope.');
+          }
+        }
       }
-      const itemScope = memoryScope(current);
-      if (!acceptsScope(itemScope)) {
-        throw memoryError(403, 'MEMORY_SCOPE_FORBIDDEN', 'Requested memory is outside your authorized scope.');
-      }
-      if (current.active === false || current.supersededBy || current.pinned || !eligibleIds.has(id)) {
-        skippedIds.push(id);
-        continue;
-      }
-      if (containsCredential(current)) {
-        throw memoryError(400, 'MEMORY_SENSITIVE_CONTENT', '疑似凭据不能写入长期记忆。');
-      }
-      const [archived] = buildMemoryWrite(items, { active: false }, {
-        memoryId: id,
-        expectedScope: itemScope,
+
+      const scopedItems = items.filter((item) => acceptsScope(memoryScope(item)));
+      const freshPreview = previewSleepCycle(scopedItems, {
         nowMs,
-        checkLimits: false,
+        similarityMergeThreshold,
+        borderlineLow,
+        dedupAcrossScopes,
       });
-      writes.push(archived);
+      const eligibleIds = new Set(freshPreview.archiveProposed.map((entry) => entry.id));
+
+      const writes = [];
+      for (const id of remainingIds) {
+        const current = byId.get(id);
+        if (!current) continue;
+        const itemScope = memoryScope(current);
+        if (!acceptsScope(itemScope)) {
+          throw memoryError(403, 'MEMORY_SCOPE_FORBIDDEN', 'Requested memory is outside your authorized scope.');
+        }
+        if (current.active === false || current.supersededBy || current.pinned || !eligibleIds.has(id)) {
+          continue;
+        }
+        const [archived] = buildMemoryWrite(items, { active: false }, {
+          memoryId: id,
+          expectedScope: itemScope,
+          nowMs,
+          checkLimits: false,
+        });
+        writes.push(archived);
+        batchArchived.push(id);
+        if (writes.length >= MAX_SLEEP_TX_WRITES) break;
+      }
+
+      return writes;
+    });
+
+    scopeValidated = true;
+    for (const id of batchArchived) {
+      archivedSet.add(id);
       archivedIds.push(id);
     }
+    remainingIds = remainingIds.filter((id) => !archivedSet.has(id));
+    if (batchArchived.length < MAX_SLEEP_TX_WRITES) break;
+  }
 
-    return writes;
-  });
+  const skippedIds = requestedIds.filter((id) => !archivedSet.has(id));
 
   return {
     ok: true,
@@ -551,6 +591,8 @@ async function applySleepCycle(store, memberId, options = {}) {
 module.exports = {
   DEFAULT_SIMILARITY_MERGE_THRESHOLD,
   DEFAULT_BORDERLINE_LOW,
+  MAX_SLEEP_TX_WRITES,
+  isExpiringEntry,
   normalizeMemoryText,
   extractNgramVector,
   cosineSimilarity,

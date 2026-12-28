@@ -9,12 +9,15 @@ Module._load = function (name) {
   if (name === '@azure/functions') return { app: { http() {} } };
   return originalLoad.apply(this, arguments);
 };
-const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
+const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
+const { superMasterMemoryPartition } = require('../src/lib/storeShared');
+const { indexedTable } = require('./helpers/indexed-table');
 const { signSessionToken, buildSessionCookie } = require('../src/lib/auth');
 const { saveHubMemory } = require('../src/lib/hubMemory');
 const {
   DEFAULT_SIMILARITY_MERGE_THRESHOLD,
   DEFAULT_BORDERLINE_LOW,
+  MAX_SLEEP_TX_WRITES,
   cosineSimilarity,
   previewSleepCycle,
   applySleepCycle,
@@ -610,4 +613,254 @@ test('Dreaming proposals optionally carry crystal readiness signals without brea
   const enriched = attachProposalCrystalSignals({ id: 'p1' }, contourSlice, { nowMs: NOW });
   assert.equal(enriched.crystal.stage, 'contour');
   assert.equal(enriched.crystal.readyForConfirmation, false);
+});
+
+test('P1-1 regression: applySleepCycle chunks >= 100 Azure Table writes within 100-op tx cap and validates scope atomically first', async () => {
+  const { table } = indexedTable();
+  const txSizes = [];
+  const origSubmit = table.submitTransaction.bind(table);
+  table.submitTransaction = async (actions) => {
+    txSizes.push(actions.length);
+    await origSubmit(actions);
+    return { status: 202, subResponses: actions.map(() => ({ status: 204 })) };
+  };
+  const store = Object.assign(Object.create(AzureStorageStore.prototype), {
+    sessionsTable: table,
+    _ensureInit: async () => {},
+  });
+
+  // Seed 105 expired global facts plus 1 out-of-scope repo memory directly into Azure Table Storage.
+  const expiredIds = [];
+  const seeded = [];
+  for (let i = 0; i < 105; i += 1) {
+    const id = `exp_fact_${String(i).padStart(3, '0')}`;
+    expiredIds.push(id);
+    seeded.push({
+      id,
+      scope: 'global',
+      category: 'decision',
+      memoryKind: 'fact',
+      title: `Expired fact ${i}`,
+      content: `Temporary note number ${i} from prior release window.`,
+      source: 'owner_explicit',
+      pinned: false,
+      active: true,
+      expiresAt: '2026-12-20T00:00:00.000Z',
+      createdAt: '2026-12-13T00:00:00.000Z',
+      updatedAt: '2026-12-13T00:00:00.000Z',
+      revision: `rev-${i}`,
+    });
+  }
+  const forbiddenRepoRow = {
+    id: 'repo_forbidden_row',
+    scope: 'repo:acme/core',
+    category: 'decision',
+    memoryKind: 'fact',
+    title: 'Repo expired fact',
+    content: 'Repo-scoped note outside Chief scope.',
+    source: 'project_lead',
+    pinned: false,
+    active: true,
+    expiresAt: '2026-12-20T00:00:00.000Z',
+    createdAt: '2026-12-13T00:00:00.000Z',
+    updatedAt: '2026-12-13T00:00:00.000Z',
+    revision: 'rev-repo',
+  };
+  const partitionKey = superMasterMemoryPartition('owner');
+  for (const row of [...seeded, forbiddenRepoRow]) {
+    await table.upsertEntity({
+      partitionKey,
+      rowKey: `item:${row.id}`,
+      payloadJson: JSON.stringify(row),
+    }, 'Replace');
+  }
+  txSizes.length = 0;
+
+  // Out-of-scope ID at position #106 must fail atomically with 403 BEFORE mutating any of the first 99 rows.
+  await assert.rejects(
+    applySleepCycle(store, 'owner', {
+      confirm: true,
+      archiveIds: [...expiredIds, forbiddenRepoRow.id],
+      acceptsScope: (scope) => scope === 'global',
+      nowMs: NOW,
+    }),
+    { status: 403, code: 'MEMORY_SCOPE_FORBIDDEN' },
+  );
+  assert.equal(txSizes.length, 0, 'no transaction may commit when any requested ID is out-of-scope');
+  assert.equal((await store.getHubMemory('owner', expiredIds[0])).active, true);
+
+  // Archiving all 105 authorized expired facts succeeds across bounded transactions (<= 100 actions each).
+  const result = await applySleepCycle(store, 'owner', {
+    confirm: true,
+    archiveIds: expiredIds,
+    acceptsScope: (scope) => scope === 'global',
+    nowMs: NOW,
+  });
+  assert.equal(MAX_SLEEP_TX_WRITES, 99);
+  assert.equal(result.ok, true);
+  assert.equal(result.archivedCount, 105);
+  assert.equal(result.archivedIds.length, 105);
+  assert.deepEqual(result.skippedIds, []);
+  assert.ok(txSizes.length >= 2, `expected multi-chunk transactions, got ${JSON.stringify(txSizes)}`);
+  assert.ok(txSizes.every((size) => size <= 100), `every Azure tx must be <= 100 ops, got ${JSON.stringify(txSizes)}`);
+  assert.deepEqual(txSizes, [100, 7]);
+
+  const afterRows = await store.listSuperMasterMemory('owner');
+  assert.equal(afterRows.filter((row) => row.scope === 'global' && row.active === false).length, 105);
+  assert.equal(afterRows.find((row) => row.id === forbiddenRepoRow.id).active, true);
+});
+
+test('P1-2 regression: applySleepCycle archives valid operational memories matching CREDENTIAL_PATTERN consistently with DELETE', async () => {
+  const store = new MemoryStore();
+  const survivor = await saveHubMemory(store, 'owner', {
+    id: 'npm_rule_keep',
+    category: 'decision',
+    title: 'Key Vault runbook',
+    content: 'Staging password: rotated via Key Vault runbook.',
+    pinned: true,
+  }, { nowMs: NOW - 2 * DAY_MS });
+  const duplicate = await saveHubMemory(store, 'owner', {
+    id: 'npm_rule',
+    category: 'decision',
+    title: 'Key Vault runbook copy',
+    content: 'Staging password: rotated via Key Vault runbook.',
+  }, { nowMs: NOW - DAY_MS });
+  const expiredNote = await saveHubMemory(store, 'owner', {
+    id: 'npm_expired',
+    category: 'decision',
+    memoryKind: 'fact',
+    title: 'Staging password notice',
+    content: 'Staging password: rotated via Key Vault runbook yesterday.',
+    expiresAt: new Date(NOW - 1000).toISOString(),
+  }, { nowMs: NOW - 5 * DAY_MS });
+
+  const preview = previewSleepCycle(await store.listSuperMasterMemory('owner'), { nowMs: NOW });
+  assert.deepEqual(preview.archiveProposed.map((entry) => entry.id).sort(), ['npm_expired', 'npm_rule']);
+
+  const applied = await applySleepCycle(store, 'owner', {
+    confirm: true,
+    archiveIds: [duplicate.id, expiredNote.id],
+    nowMs: NOW,
+  });
+  assert.equal(applied.ok, true);
+  assert.equal(applied.archivedCount, 2);
+  assert.deepEqual(applied.archivedIds, [duplicate.id, expiredNote.id]);
+  assert.deepEqual(applied.skippedIds, []);
+  assert.equal((await store.getHubMemory('owner', survivor.id)).active, true);
+  assert.equal((await store.getHubMemory('owner', duplicate.id)).active, false);
+  assert.equal((await store.getHubMemory('owner', expiredNote.id)).active, false);
+});
+
+test('P1-3 regression: Layer 1b and Layer 2 never archive durable memories in favor of volatile expiring facts', () => {
+  const exactContent = 'Always require focused verification before pushing branch commits.';
+  const nearA = 'Always run npm run verify:fast inside the isolated worktree before pushing any commit.';
+  const nearB = 'Always run npm run verify:fast inside the isolated worktree before pushing any commits.';
+
+  // Layer 1b: newer unpinned expiring fact vs older durable rule -> durable rule survives, fact is archived into it.
+  const exactUnpinned = previewSleepCycle([
+    mem({
+      id: 'fact_newer',
+      category: 'decision',
+      memoryKind: 'fact',
+      expiresAt: '2026-12-29T00:00:00.000Z',
+      source: 'owner_explicit',
+      updatedAt: '2026-12-27T00:00:00.000Z',
+      content: exactContent,
+    }),
+    mem({
+      id: 'rule_older',
+      category: 'routing_rule',
+      memoryKind: 'rule',
+      source: 'dreaming',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      content: exactContent,
+    }),
+  ], { nowMs: NOW });
+  assert.equal(exactUnpinned.archiveProposed.length, 1);
+  assert.equal(exactUnpinned.archiveProposed[0].id, 'fact_newer');
+  assert.equal(exactUnpinned.archiveProposed[0].reason, 'exact_duplicate');
+  assert.equal(exactUnpinned.archiveProposed[0].mergedInto, 'rule_older');
+
+  // Layer 1b: pinned expiring fact vs unpinned durable rule -> NEITHER is archived.
+  const exactPinnedFact = previewSleepCycle([
+    mem({
+      id: 'fact_pinned',
+      category: 'decision',
+      memoryKind: 'fact',
+      expiresAt: '2026-12-29T00:00:00.000Z',
+      pinned: true,
+      updatedAt: '2026-12-27T00:00:00.000Z',
+      content: exactContent,
+    }),
+    mem({
+      id: 'rule_unpinned',
+      category: 'routing_rule',
+      memoryKind: 'rule',
+      pinned: false,
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      content: exactContent,
+    }),
+  ], { nowMs: NOW });
+  assert.equal(exactPinnedFact.archiveProposed.length, 0, 'durable rule must never be archived into a pinned expiring fact');
+
+  // Layer 2: newer unpinned expiring fact vs older durable preference -> durable preference survives, fact is archived into it.
+  const nearUnpinned = previewSleepCycle([
+    mem({
+      id: 'fact_near_newer',
+      category: 'decision',
+      memoryKind: 'fact',
+      expiresAt: '2026-12-29T00:00:00.000Z',
+      source: 'owner_explicit',
+      updatedAt: '2026-12-27T00:00:00.000Z',
+      content: nearA,
+    }),
+    mem({
+      id: 'pref_near_older',
+      category: 'preference',
+      memoryKind: 'preference',
+      source: 'dreaming',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      content: nearB,
+    }),
+  ], { nowMs: NOW });
+  assert.equal(nearUnpinned.archiveProposed.length, 1);
+  assert.equal(nearUnpinned.archiveProposed[0].id, 'fact_near_newer');
+  assert.equal(nearUnpinned.archiveProposed[0].reason, 'near_duplicate');
+  assert.equal(nearUnpinned.archiveProposed[0].mergedInto, 'pref_near_older');
+
+  // Layer 2: pinned expiring fact vs unpinned durable preference -> NEITHER is archived.
+  const nearPinnedFact = previewSleepCycle([
+    mem({
+      id: 'fact_near_pinned',
+      category: 'decision',
+      memoryKind: 'fact',
+      expiresAt: '2026-12-29T00:00:00.000Z',
+      pinned: true,
+      updatedAt: '2026-12-27T00:00:00.000Z',
+      content: nearA,
+    }),
+    mem({
+      id: 'pref_near_unpinned',
+      category: 'preference',
+      memoryKind: 'preference',
+      pinned: false,
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      content: nearB,
+    }),
+  ], { nowMs: NOW });
+  assert.equal(nearPinnedFact.archiveProposed.length, 0, 'durable preference must never be archived into a pinned expiring fact');
+});
+
+test('P2-2 regression: crystal threshold overrides ignore zero, negative, or non-integer values', () => {
+  const result = evaluateCrystalStage(
+    [{ sessionId: 's1', turnId: 't1', observedAt: new Date(NOW - 1000).toISOString() }],
+    {
+      contour: { count: 0, turns: -1, spread: 0.5 },
+      nucleus: { count: 0, turns: -2, spread: 0 },
+      dormantAfterMs: 0,
+    },
+    NOW,
+  );
+  assert.equal(result.stage, 'raw');
+  assert.equal(result.readyForConfirmation, false);
 });
