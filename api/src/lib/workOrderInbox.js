@@ -7,6 +7,7 @@ const { hasHumanBoundary, hasPendingHumanApproval, hasBlockedHumanDecision,
   isRetiredWorkOrder, isCurrentMergedDelivery } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, hasExhaustedLeadTriage } = require('./leadTriage');
 const { ledgerEvidenceFor, ledgerExcerpt } = require('./workOrderLedgerEvidence');
+const { PR_PHASES, derivePrPhase, isPrPhaseNeedsYou } = require('./prPhaseTracker');
 
 const TERMINAL_STATUSES = new Set([
   'done', 'completed', 'partial', 'blocked', 'offline', 'timed_out', 'failed',
@@ -75,15 +76,45 @@ function failureReferenceTime(order) {
 
 function workOrderStaleAfter(order) {
   return FAILURE_STATUSES.has(order.status) && !order.escalationMeta && !hasHumanBoundary(order)
+    && !isPrPhaseNeedsYou(resolveWorkOrderPrPhase(order))
     ? failureReferenceTime(order) + DAY_MS : NaN;
+}
+
+function resolveWorkOrderPrPhase(order) {
+  if (!order || typeof order !== 'object') return null;
+  const prMeta = order.prDelivery || order.pr || order.pullRequest || null;
+  const ciFixState = order.ciFixState || prMeta?.ciFixState || null;
+  const settledCommits = order.settledCommits === true;
+  if (prMeta && typeof prMeta === 'object') {
+    return derivePrPhase(prMeta, { settledCommits, ciFixState });
+  }
+  if (typeof order.prPhase === 'string' && PR_PHASES.includes(order.prPhase)) {
+    return order.prPhase;
+  }
+  if (settledCommits) {
+    return derivePrPhase(null, { settledCommits: true, ciFixState });
+  }
+  const ds = order.deliverySummary;
+  const ms = order.mergeState;
+  const hasPr = Boolean(
+    (ds && Number.isSafeInteger(ds.prNumber) && ds.prNumber > 0)
+    || (ms && Number.isSafeInteger(ms.prNumber) && ms.prNumber > 0),
+  );
+  if (!hasPr) return null;
+  if (ms?.status === 'merged' || order.releaseStatus?.merged?.status === 'confirmed') return 'settled';
+  if (ms?.status === 'merging' || ms?.autoMergeEnabled === true) return 'merging';
+  if (ds?.checksFailed > 0 && (ciFixState?.exhausted === true || ciFixState?.haltedNoNewRun === true)) return 'ci_failed';
+  if (ds && Number.isSafeInteger(ds.prNumber) && ds.prNumber > 0) return 'review';
+  return null;
 }
 
 function classifyWorkOrder(order) {
   if (isRetiredWorkOrder(order)) return 'completed_digest';
   if (hasLiveWork(order)) return 'in_flight';
   if (hasHumanBoundary(order)) return 'needs_decision';
-  if (order.humanResolvedAt || isStopped(order) || order.verificationStatus === 'verified'
-    || isCurrentMergedDelivery(order)) return 'completed_digest';
+  if (order.humanResolvedAt || isStopped(order) || isCurrentMergedDelivery(order)) return 'completed_digest';
+  if (isPrPhaseNeedsYou(resolveWorkOrderPrPhase(order))) return 'needs_decision';
+  if (order.verificationStatus === 'verified') return 'completed_digest';
   if (hasExhaustedLeadTriage(order)) return 'needs_decision';
   if (['escalated', LEAD_TRIAGE_INCOMPLETE].includes(order.status)
     || [order.triageState, order.verificationStatus, order.status].includes(LEAD_TRIAGE)) {
@@ -339,9 +370,13 @@ function createWorkOrderInboxProjector(orders, { includeBrief = true } = {}) {
         result.supersededByWorkOrderId = successor.workOrderId;
       } else if (failed && Number(now) > workOrderStaleAfter(raw)) result.autoArchivedReason = 'stale';
     }
+    const prPhase = resolveWorkOrderPrPhase(result);
+    if (prPhase) result.prPhase = prPhase;
+    else delete result.prPhase;
     result.bucket = classifyWorkOrder(result, now);
     result.decisionAbandonEligible = isDecisionAbandonEligible(result);
     result.staleEligible = stopped && !isRetiredWorkOrder(raw) && !hasHumanBoundary(raw)
+      && !isPrPhaseNeedsYou(prPhase)
       && !(raw.verificationStatus === 'escalated' && Number(raw.verificationAttempts) >= 2)
       && (result.autoArchivedReason === 'stale' || result.autoArchivedReason === 'superseded');
     if (result.autoArchivedReason === 'stale') result.inboxLabel = '历史记录已过期';
@@ -432,6 +467,7 @@ function summarizeStaleCleanupCandidates(projectedOrders, { batchLimit = 100 } =
 }
 
 function buildDecisionBrief(order) {
+  const prPhase = resolveWorkOrderPrPhase(order);
   const category = order.escalationMeta?.blockerCategory;
   const reworkBlocked = order.verificationStatus === 'escalated'
     && (order.escalationMeta?.reworkFailed === true
@@ -442,7 +478,8 @@ function buildDecisionBrief(order) {
   else if (category === 'host_offline_unreachable') decisionKind = 'host_offline';
   else if (reworkBlocked) decisionKind = 'timeout_retry';
   else if (category === 'autonomy_budget_exhausted'
-    || (order.verificationStatus === 'escalated' && Number(order.verificationAttempts) >= 2)) decisionKind = 'circuit_breaker';
+    || (order.verificationStatus === 'escalated' && Number(order.verificationAttempts) >= 2)
+    || prPhase === 'ci_failed') decisionKind = 'circuit_breaker';
   else if (FAILURE_STATUSES.has(order.status) && category !== 'self_heal_exhausted') decisionKind = 'timeout_retry';
   const templates = {
     timeout_retry: ['执行中断', '执行在完成前中断，需要检查当前进度。', '系统无法确认本次执行是否可以安全继续，需要你决定是否重试。', '请先查看执行详情，再到会话中说明是否继续或重试。', 'chat_retry'],
@@ -473,6 +510,10 @@ function buildDecisionBrief(order) {
     whatHappened = blockers ? `最近一轮审校拦下 ${blockers}，自动返工已暂停。` : '审校发现阻塞项，自动返工已暂停。';
     whyNeedYou = [topBlocker ? `首要阻塞：${topBlocker}` : '', reason || defaultReason].filter(Boolean).join(' ');
     whatToDo = '决定要修哪一处并提交返工意见；若不继续，关闭记录。';
+  } else if (decisionKind === 'circuit_breaker' && prPhase === 'ci_failed') {
+    whatHappened = `${pr ? `${pr} ` : ''}CI 检查持续失败，自动修复已暂停。`;
+    whyNeedYou = reason || '已达到自动修复上限或未产生新的 CI 检查运行，需要人工介入。';
+    whatToDo = '检查失败的 CI 日志后提交修复方向，或关闭记录。';
   } else if (decisionKind === 'approval_or_choice') {
     if (pr && order.pendingHumanApproval) whatHappened = `${pr} ${isL3 ? '命中 L3 风险，' : ''}等待人工批准。`;
     if (detectedHighRiskActions.length) whyNeedYou = `${reason ? `${reason} ` : ''}需确认的高风险操作：${detectedHighRiskActions.join('、')}。`;
@@ -519,6 +560,7 @@ function workOrderInboxState(order, now = Date.now(), projection = null) {
     staleEligible: projected?.staleEligible === true,
     decisionAbandonEligible: projected?.decisionAbandonEligible === true,
     failureReferenceAt: Number.isFinite(failureReferenceTime(order)) ? new Date(failureReferenceTime(order)).toISOString() : '',
+    ...(projected?.prPhase ? { prPhase: projected.prPhase } : {}),
     ...(projected?.decisionBrief ? { decisionBrief: projected.decisionBrief } : {}),
     ...(projected?.bucket === 'in_flight' && [LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE].includes(order.triageState)
       ? { triageState: order.triageState } : {}),
@@ -619,5 +661,5 @@ module.exports = {
   humanDecisionStateError, isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, buildDecisionBrief,
   isFailedHistory, normalizeContextualOrder,
   hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, isActiveWorkOrder, needsHumanDecision, TERMINAL_STATUSES,
-  failureReferenceTime, workOrderStaleAfter, normalizeReleaseStatus,
+  failureReferenceTime, workOrderStaleAfter, normalizeReleaseStatus, resolveWorkOrderPrPhase,
 };

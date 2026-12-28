@@ -73,9 +73,85 @@
     return true;
   }
 
+  function buildHandoffBannerModel(session) {
+    if (!session || typeof session !== 'object') {
+      return { continuedFrom: null, continuedIn: [] };
+    }
+    const rawFrom = session.handoffFrom;
+    let continuedFrom = null;
+    if (rawFrom && typeof rawFrom === 'object' && typeof rawFrom.sessionId === 'string' && rawFrom.sessionId.trim()) {
+      const fromTitle = String(rawFrom.title || 'Previous session').trim();
+      const fromHostId = String(rawFrom.hostId || '').trim();
+      const fromWorkspace = String(rawFrom.workspaceTitle || '').trim();
+      continuedFrom = {
+        sessionId: rawFrom.sessionId.trim(),
+        title: fromTitle,
+        hostId: fromHostId,
+        workspaceTitle: fromWorkspace,
+        at: String(rawFrom.at || '').trim(),
+        label: `Continued from ${fromTitle}`,
+      };
+    }
+
+    const rawTo = Array.isArray(session.handoffTo) ? session.handoffTo : [];
+    const continuedIn = [];
+    for (const item of rawTo) {
+      if (!item || typeof item !== 'object' || typeof item.sessionId !== 'string' || !item.sessionId.trim()) continue;
+      const toTitle = String(item.title || 'Continued session').trim();
+      const toHostId = String(item.hostId || '').trim();
+      const toWorkspace = String(item.workspaceTitle || '').trim();
+      continuedIn.push({
+        sessionId: item.sessionId.trim(),
+        title: toTitle,
+        hostId: toHostId,
+        workspaceTitle: toWorkspace,
+        at: String(item.at || '').trim(),
+        label: toHostId ? `Continued in ${toTitle} · ${toHostId}` : `Continued in ${toTitle}`,
+      });
+    }
+
+    return { continuedFrom, continuedIn };
+  }
+
+  async function executeCrossHostHandoff({
+    api,
+    sourceSessionId,
+    targetHostId,
+    targetWorkspacePath = '',
+    targetWorkspaceTitle = '',
+    targetWorkspaceId = '',
+    targetModel = '',
+    title = '',
+    note = '',
+  } = {}) {
+    if (typeof api !== 'function') {
+      throw new Error('executeCrossHostHandoff requires an api helper function.');
+    }
+    const sid = String(sourceSessionId || '').trim();
+    const hid = String(targetHostId || '').trim();
+    if (!sid) throw new Error('sourceSessionId is required.');
+    if (!hid) throw new Error('targetHostId is required.');
+
+    const payload = {
+      targetHostId: hid,
+      ...(targetWorkspacePath ? { targetWorkspacePath: String(targetWorkspacePath) } : {}),
+      ...(targetWorkspaceTitle ? { targetWorkspaceTitle: String(targetWorkspaceTitle) } : {}),
+      ...(targetWorkspaceId ? { targetWorkspaceId: String(targetWorkspaceId) } : {}),
+      ...(targetModel ? { targetModel: String(targetModel) } : {}),
+      ...(title ? { title: String(title) } : {}),
+      ...(note ? { note: String(note) } : {}),
+    };
+    return api(`/api/sessions/${encodeURIComponent(sid)}/handoff`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
   window.HubChiefHandoff = Object.freeze({
     canForwardMessageToChief,
     buildChiefHandoffDraft,
     forwardMessageToChief,
+    buildHandoffBannerModel,
+    executeCrossHostHandoff,
   });
 })();

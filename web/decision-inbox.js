@@ -18,6 +18,7 @@
     ['verified', '验收通过'], ['rejected', '暂未通过验收'], ['escalated', '已升级处理'],
     ['needs_lead_triage', '转入系统排查'], ['stopped', '验收已停止'],
   ]);
+  const PR_PHASE_LABELS = Object.freeze({ review: 'Review', merging: 'Merging', settled: 'Settled', ci_failed: 'CI Failed' });
 
   const REPO = /^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9._-]{1,100}$/i;
   const COMMIT = /^[a-f0-9]{7,40}$/i;
@@ -71,7 +72,7 @@
       : ['interactive_auth', 'new_secret_or_credential'].includes(category) ? 'auth_or_credential'
         : category === 'host_offline_unreachable' ? 'host_offline'
           : reworkBlocked ? 'timeout_retry'
-            : category === 'autonomy_budget_exhausted' || (order.verificationStatus === 'escalated' && order.verificationAttempts >= 2) ? 'circuit_breaker'
+            : category === 'autonomy_budget_exhausted' || (order.verificationStatus === 'escalated' && order.verificationAttempts >= 2) || order.prPhase === 'ci_failed' ? 'circuit_breaker'
               : category === 'self_heal_exhausted' ? 'manual_review'
                 : ['failed', 'blocked', 'timed_out', 'error'].includes(order.status) ? 'timeout_retry' : 'manual_review';
     const provided = order.decisionBrief;
@@ -139,45 +140,18 @@
 
   function cleanupSummaryFor(input, batchLimit = BULK_BATCH_LIMIT) {
     const orders = inboxOrders(Array.isArray(input) ? input : []);
-    let eligibleCount = 0;
-    let needsDecision = 0;
-    let inFlight = 0;
-    let escalatedProtected = 0;
-    let alreadyArchived = 0;
-    let otherCompleted = 0;
+    let eligibleCount = 0, needsDecision = 0, inFlight = 0, escalatedProtected = 0, alreadyArchived = 0, otherCompleted = 0;
     for (const order of orders) {
-      if (order.staleEligible === true && !order.humanResolvedAt) {
-        eligibleCount += 1;
-        continue;
-      }
-      if (order.humanResolvedAt) {
-        alreadyArchived += 1;
-      } else if (order.bucket === 'needs_decision') {
-        needsDecision += 1;
-        if (order.verificationStatus === 'escalated' && Number(order.verificationAttempts) >= 2) {
-          escalatedProtected += 1;
-        }
-      } else if (order.bucket === 'in_flight') {
-        inFlight += 1;
-      } else {
-        if (order.verificationStatus === 'escalated' && Number(order.verificationAttempts) >= 2) {
-          escalatedProtected += 1;
-        }
-        otherCompleted += 1;
-      }
+      if (order.staleEligible === true && !order.humanResolvedAt) { eligibleCount += 1; continue; }
+      const protectedEsc = order.verificationStatus === 'escalated' && Number(order.verificationAttempts) >= 2;
+      if (order.humanResolvedAt) alreadyArchived += 1;
+      else if (order.bucket === 'needs_decision') { needsDecision += 1; if (protectedEsc) escalatedProtected += 1; }
+      else if (order.bucket === 'in_flight') inFlight += 1;
+      else { if (protectedEsc) escalatedProtected += 1; otherCompleted += 1; }
     }
     return {
-      batchLimit,
-      eligibleCount,
-      batchCount: Math.min(eligibleCount, batchLimit),
-      excludedSummary: {
-        total: needsDecision + inFlight + alreadyArchived + otherCompleted,
-        needsDecision,
-        inFlight,
-        escalatedProtected,
-        alreadyArchived,
-        otherCompleted,
-      },
+      batchLimit, eligibleCount, batchCount: Math.min(eligibleCount, batchLimit),
+      excludedSummary: { total: needsDecision + inFlight + alreadyArchived + otherCompleted, needsDecision, inFlight, escalatedProtected, alreadyArchived, otherCompleted },
     };
   }
 
@@ -267,6 +241,12 @@
     };
     const delivery = order.deliverySummary || {};
     if (Number.isSafeInteger(delivery.prNumber) && delivery.prNumber > 0) add('pr', `PR #${delivery.prNumber}`, prLink(delivery));
+    const prPhase = typeof order.prPhase === 'string' && Object.hasOwn(PR_PHASE_LABELS, order.prPhase) ? order.prPhase : '';
+    if (prPhase) {
+      const phaseChip = element('span', `inbox-status-chip inbox-pr-phase is-phase-${prPhase}${prPhase === 'ci_failed' ? ' is-attention' : ''}`, PR_PHASE_LABELS[prPhase]);
+      phaseChip.dataset.prPhase = prPhase;
+      row.append(phaseChip);
+    }
     if (COMMIT.test(delivery.headSha)) add('commit', `Commit ${delivery.headSha.slice(0, 7)}`, deliveryCommitLink(delivery));
     if (['L1', 'L2', 'L3'].includes(delivery.riskTier)) {
       add('risk', delivery.riskTier + ((order.pendingHumanApproval || (delivery.requiresHumanApproval && !order.humanApprovedAt)) ? ' 需审批' : ''),
@@ -979,6 +959,12 @@
           button.addEventListener('click', () => this.prepareRetry(order, false, feedback.continuation));
           banner.append(button);
         }
+        if (feedback.refreshPrompt && typeof this.refresh === 'function') {
+          const btn = element('button', 'btn-secondary', '刷新当前问题');
+          btn.type = 'button'; btn.disabled = this.pending.has(key); btn.dataset.inboxFocus = JSON.stringify([key, 'refresh-ask']);
+          btn.addEventListener('click', () => { Promise.resolve(this.refresh()).catch(() => {}); });
+          banner.append(btn);
+        }
         card.append(banner);
       }
       const navigation = element('div', 'sm-ledger-item-actions');
@@ -1191,16 +1177,20 @@
         const definitive = error.status >= 400 && error.status < 500;
         if (definitive) this.requests.delete(key);
         if (error.data?.workOrder) this.onUpdate(error.data.workOrder);
-        if (error.status === 409 && ['STALE_HUMAN_DECISION', 'DECISION_NOT_REQUIRED'].includes(error.data?.code)) {
+        if (error.status === 409 && ['ASK_SUPERSEDED', 'STALE_HUMAN_DECISION', 'DECISION_NOT_REQUIRED'].includes(error.data?.code)) {
+          const superseded = error.data.code === 'ASK_SUPERSEDED';
+          const notice = '该提示已失效或已被更新的提问替代，请刷新查看当前问题后再操作。';
           this.messages.delete(key);
           try {
             await this.refresh();
             if (this.orders.some((current) => current.roomId === order.roomId
               && current.workOrderId === order.workOrderId && current.bucket === 'needs_decision')) {
-              this.messages.set(key, { text: '工单状态有变化，请重新确认。' });
+              this.messages.set(key, superseded ? { text: notice, error: true, refreshPrompt: true } : { text: '工单状态有变化，请重新确认。' });
             }
           } catch {
-            this.messages.set(key, { text: '无法刷新工单，请刷新后重试。', error: true });
+            this.messages.set(key, superseded
+              ? { text: `${notice} 自动刷新失败，请点击下方“刷新当前问题”重试。`, error: true, refreshPrompt: true }
+              : { text: '无法刷新工单，请刷新后重试。', error: true });
           }
           return;
         }
