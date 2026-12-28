@@ -1105,3 +1105,123 @@ test('Speaker gaze default: listen:start does NOT trigger self.camera.take_photo
   const photoCalls2 = dev2.textMessages.filter((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.camera.take_photo');
   assert.equal(photoCalls2.length, 0, 'default listen:start must NOT trigger self.camera.take_photo');
 });
+
+test('Werewolf barge-in abort + voice dialog does NOT permanently pause Werewolf or abort in-flight stepGame', async (t) => {
+  let stepAborted = false;
+  let stepCalls = 0;
+  const stepStarted = Promise.withResolvers();
+  const releaseStep = Promise.withResolvers();
+
+  let currentGame = {
+    gameId: 'ww_barge_1',
+    phase: 'night_wolves',
+    round: 1,
+    revision: 1,
+    paused: false,
+    seatCount: 9,
+    mySeatId: 'seat_1',
+    isHumanTurn: false,
+    seats: Array.from({ length: 9 }, (_, i) => ({ seatId: `seat_${i + 1}`, seatNumber: i + 1, name: `${i + 1}号`, alive: true })),
+    speeches: [],
+    channels: { public: [] },
+  };
+
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-barge-1',
+    controlToken: 'ctrl-barge-1',
+    speechProvider: createSpeechProvider({ provider: 'mock' }),
+    defaultSessionId: 's_barge_chat',
+    hubClient: {
+      async sendTurn() { return { turnId: 't_barge_1' }; },
+      async waitForTurnReply() { return { status: 'completed', content: '我在呢，狼人杀继续跑着。' }; },
+      async stopTurn() { return { ok: true }; },
+    },
+    werewolfClient: {
+      async getGame() { return currentGame; },
+      async stepGame(_id, { signal } = {}) {
+        stepCalls += 1;
+        stepStarted.resolve();
+        signal?.addEventListener('abort', () => { stepAborted = true; });
+        await releaseStep.promise;
+        currentGame = {
+          ...currentGame,
+          phase: 'day_discuss',
+          revision: 2,
+          isHumanTurn: false,
+          channels: { public: [{ id: 'mod_day1', kind: 'moderator', text: '天亮了，继续游戏。' }] },
+        };
+        return { ok: true, stepped: true, game: currentGame };
+      },
+      async submitHumanAction() { return { ok: true, game: currentGame }; },
+    },
+    werewolfPollIntervalMs: 60_000,
+    downlinkPacing: false,
+  });
+  const addr = await gateway.start();
+  t.after(() => gateway.stop());
+
+  const dev = await connectMockStackChan({ port: addr.port, path: '/ws', token: 'dev-barge-1', deviceId: 'sc-barge-1' });
+  t.after(() => dev.close());
+  dev.sendJson({ type: 'hello', version: 1, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000 } });
+  await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.method === 'initialize');
+
+  const bound = await gateway.bindWerewolf('ww_barge_1', { autoStep: false, seedExisting: true, preferHubTts: false });
+  assert.equal(bound.ok, true);
+
+  // Trigger an in-flight AI stepGame
+  const stepPromise = gateway.stepWerewolf();
+  await stepStarted.promise;
+
+  // Simulate xiaozhi-esp32 wake word / button tap barge-in: abort -> listen:start -> listen:stop(text)
+  dev.sendJson({ type: 'abort', reason: 'wake_word_detected' });
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+  dev.sendJson({ type: 'listen', state: 'stop', text: '你好' });
+
+  // Wait for dialog reply to finish speaking
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('我在呢'));
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  await new Promise((r) => setTimeout(r, 40));
+
+  // Werewolf must NOT be stuck in focusPaused/userPaused after dialog ends, and in-flight stepGame must NOT have aborted
+  assert.equal(stepAborted, false, 'barge-in abort + dialog must NOT abort in-flight stepGame');
+  assert.equal(gateway.getWerewolfState().focusPaused, false, 'Werewolf must auto-resume focus after dialog finishes');
+  assert.equal(gateway.getWerewolfState().userPaused, false, 'hardware abort must NOT set permanent userPaused');
+
+  // Complete in-flight stepGame -> Werewolf immediately narrates day_discuss announcement
+  releaseStep.resolve();
+  await stepPromise;
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('天亮了'));
+  assert.equal(stepCalls, 1);
+
+  // Regression: abort during active dialog + 15ms gap before next listen:start must NOT drop queued Werewolf narration
+  currentGame = {
+    ...currentGame,
+    revision: 3,
+    isHumanTurn: false,
+    channels: {
+      public: [
+        ...currentGame.channels.public,
+        { id: 'mod_queued_after_abort', kind: 'moderator', text: '排队播报不能丢。' },
+      ],
+    },
+  };
+  dev.textMessages.length = 0;
+  // Enter dialog #2 (focusPaused=true), then receive abort followed 15ms later by listen:start
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+  await new Promise((r) => setTimeout(r, 15));
+  const spokenCountBeforeAbort = gateway.getWerewolfState().spokenCount;
+  dev.sendJson({ type: 'abort', reason: 'wake_word_detected' });
+  await new Promise((r) => setTimeout(r, 15));
+  // Queued narration must NOT have been consumed or emitted in the 15ms abort->listen:start gap
+  assert.equal(gateway.getWerewolfState().spokenCount, spokenCountBeforeAbort);
+  assert.equal(dev.textMessages.some((m) => m.type === 'tts' && m.state === 'start'), false);
+
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+  dev.sendJson({ type: 'listen', state: 'stop', text: '再问一句' });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('我在呢'));
+  // After dialog #2 finishes, the queued Werewolf narration plays completely intact
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('排队播报不能丢'));
+});
+
