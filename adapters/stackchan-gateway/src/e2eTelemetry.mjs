@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveTelemetryPresetKey } from './speedPresets.mjs';
 
 const DEFAULT_MAX_ENTRIES = 100;
 const RECENT_SUMMARY_LIMIT = 8;
@@ -58,6 +59,7 @@ export function normalizeE2eTurnRecord(raw = {}, nowImpl = Date.now) {
     audioDurationMs: toFiniteNonNeg(raw.audioDurationMs) ?? estimatedAudioMs,
     transcriptChars: toFiniteNonNeg(raw.transcriptChars) ?? 0,
     model: cleanStr(raw.model, 80),
+    speedPreset: cleanStr(raw.speedPreset, 32),
     reasoningEffort: cleanStr(raw.reasoningEffort, 32),
     executionMode: cleanStr(raw.executionMode, 32),
     agentTtftMs: toFiniteNonNeg(raw.agentTtftMs),
@@ -130,6 +132,7 @@ export function createE2eTelemetryStore({
     const totalList = [];
     const modelGroups = new Map();
     const ttsGroups = new Map();
+    const presetGroups = new Map();
 
     for (const item of entries) {
       if (item.ok) okCount += 1;
@@ -171,6 +174,22 @@ export function createE2eTelemetryStore({
       if (item.streamed) tg.streamedCount += 1;
       if (item.ttsFirstMs !== null) tg.ttsFirstMs.push(item.ttsFirstMs);
       if (item.ttsTotalMs !== null) tg.ttsTotalMs.push(item.ttsTotalMs);
+
+      const pKey = resolveTelemetryPresetKey(item.speedPreset);
+      let pg = presetGroups.get(pKey);
+      if (!pg) {
+        pg = { preset: pKey, total: 0, ok: 0, failed: 0, sttMs: [], agentTtftMs: [], agentTotalMs: [], ttsFirstMs: [], ttfaMs: [], totalMs: [] };
+        presetGroups.set(pKey, pg);
+      }
+      pg.total += 1;
+      if (item.ok) pg.ok += 1;
+      else pg.failed += 1;
+      if (item.sttMs !== null) pg.sttMs.push(item.sttMs);
+      if (item.agentTtftMs !== null) pg.agentTtftMs.push(item.agentTtftMs);
+      if (item.agentTotalMs !== null) pg.agentTotalMs.push(item.agentTotalMs);
+      if (item.ttsFirstMs !== null) pg.ttsFirstMs.push(item.ttsFirstMs);
+      if (item.ttfaMs !== null) pg.ttfaMs.push(item.ttfaMs);
+      if (item.totalMs !== null) pg.totalMs.push(item.totalMs);
     }
 
     const byModel = {};
@@ -200,6 +219,22 @@ export function createE2eTelemetryStore({
       };
     }
 
+    const byPreset = {};
+    for (const [k, g] of presetGroups.entries()) {
+      byPreset[k] = {
+        preset: g.preset,
+        total: g.total,
+        ok: g.ok,
+        failed: g.failed,
+        sttMs: summarizeLatencySeries(g.sttMs),
+        agentTtftMs: summarizeLatencySeries(g.agentTtftMs),
+        agentTotalMs: summarizeLatencySeries(g.agentTotalMs),
+        ttsFirstMs: summarizeLatencySeries(g.ttsFirstMs),
+        ttfaMs: summarizeLatencySeries(g.ttfaMs),
+        totalMs: summarizeLatencySeries(g.totalMs),
+      };
+    }
+
     return {
       total: entries.length,
       ok: okCount,
@@ -218,6 +253,7 @@ export function createE2eTelemetryStore({
       },
       byModel,
       byTtsProvider,
+      byPreset,
       lastTurn: entries.length > 0 ? { ...entries[entries.length - 1] } : null,
       recent: entries.slice(-RECENT_SUMMARY_LIMIT).reverse(),
     };
@@ -247,6 +283,7 @@ export function recordGatewayE2eTurn(store, {
   asrTurnSummary = null,
   lastDiagnostics = null,
   computeBinding = null,
+  speedPreset = '',
   executionMode = '',
   reasoningEffort = '',
   speechProvider = null,
@@ -305,6 +342,7 @@ export function recordGatewayE2eTurn(store, {
     audioBytes,
     transcriptChars: String(transcript || '').length,
     model,
+    speedPreset: resolveTelemetryPresetKey(speedPreset || computeBinding),
     reasoningEffort: reasoningEffort || computeBinding?.reasoningEffort || '',
     executionMode: executionMode || (computeBinding?.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly'),
     agentTtftMs: resolvedAgentTtftMs,
@@ -336,6 +374,9 @@ export function recordGatewayE2eTurn(store, {
     ...(record.ttsProvider ? { ttsProvider: record.ttsProvider } : {}),
     ...(record.ttsVoice ? { ttsVoice: record.ttsVoice } : {}),
     ...(record.model ? { model: record.model } : {}),
+    ...(record.speedPreset ? { speedPreset: record.speedPreset } : {}),
+    ...(record.executionMode ? { executionMode: record.executionMode } : {}),
+    ...(record.reasoningEffort ? { reasoningEffort: record.reasoningEffort } : {}),
     ...(record.vadMethod ? { vadMethod: record.vadMethod } : {}),
     ...(record.denoiseMs !== null ? { denoiseMs: record.denoiseMs } : {}),
     ...(record.audioDurationMs !== null ? { audioDurationMs: record.audioDurationMs } : {}),

@@ -13,6 +13,12 @@
     return el;
   }
 
+  const PRESET_LABELS = { fast: '快速', balanced: '均衡', deep: '深入思考', custom: '自定义' };
+  function formatPresetLabel(value) {
+    const raw = String(value || '').trim().toLowerCase();
+    return PRESET_LABELS[raw] || (String(value || '').trim() || '自定义');
+  }
+
   function formatEngineLabel(value) {
     const raw = String(value || '').trim().toLowerCase();
     if (!raw || raw === 'auto') return '自动';
@@ -543,15 +549,12 @@
       const audioBase64 = uint8ToBase64(wavBytes);
       const results = await Promise.all(targets.map((p) => callSttProvider(audioBase64, p, phrase, ctrl.signal)));
       if (st.runSeq !== seq || !st.asrOpen) return;
-      st.results = results;
-      st.asrStatus = 'idle';
+      st.results = results; st.asrStatus = 'idle';
       st.asrNotice = results.every((r) => r.ok) ? '合成环回 ASR 测试完成' : '';
       syncLivePanel(panelEl, device, ctx);
     } catch (err) {
       if (st.runSeq !== seq || !st.asrOpen) return;
-      st.asrStatus = 'idle';
-      st.asrNotice = '';
-      st.asrError = err?.message || '合成环回测试失败';
+      st.asrStatus = 'idle'; st.asrNotice = ''; st.asrError = err?.message || '合成环回测试失败';
       syncLivePanel(panelEl, device, ctx);
     } finally {
       if (st.abortController === ctrl) st.abortController = null;
@@ -569,8 +572,7 @@
 
   function makeStatTile(label, value, sub = '') {
     const tile = createEl('div', 'dt-stat-tile');
-    tile.appendChild(createEl('span', 'dt-stat-label', label));
-    tile.appendChild(createEl('span', 'dt-stat-value', value));
+    tile.append(createEl('span', 'dt-stat-label', label), createEl('span', 'dt-stat-value', value));
     if (sub) tile.appendChild(createEl('span', 'dt-stat-sub', sub));
     return tile;
   }
@@ -582,13 +584,9 @@
 
   function buildTelemetrySection(device, ctx = {}) {
     const st = getState(device.deviceId);
-    const telemetry = device.telemetry || null;
-    const diag = device.diagnostics || null;
+    const { telemetry = null, diagnostics: diag = null } = device;
     const lt = telemetry?.lastTurn || null;
-    const e2e = diag?.e2eTelemetry || null;
-    const asr = diag?.asrTelemetry || null;
-    const af = diag?.audioFrontend || null;
-    const lastDiag = diag?.lastDiagnostics || null;
+    const { e2eTelemetry: e2e = null, asrTelemetry: asr = null, audioFrontend: af = null, lastDiagnostics: lastDiag = null } = diag || {};
 
     const details = createEl('details', 'dt-telemetry');
     details.dataset.deviceTelemetryPanel = device.deviceId;
@@ -600,40 +598,32 @@
     else if (lt?.totalMs !== null && lt?.totalMs !== undefined) headlineParts.push(`最近 ${formatMs(lt.totalMs)}`);
     const turnCount = e2e?.total || telemetry?.turns || 0;
     headlineParts.push(turnCount > 0 ? `共 ${turnCount} 轮` : '待采集');
-
-    const summary = createEl('summary', 'dt-telemetry-summary', headlineParts.join(' · '));
-    details.appendChild(summary);
+    details.appendChild(createEl('summary', 'dt-telemetry-summary', headlineParts.join(' · ')));
 
     const body = createEl('div', 'dt-telemetry-body');
-
-    // Row 1: Frontend status pills + refresh button
     const topBar = createEl('div', 'dt-frontend-bar');
     const pills = createEl('div', 'dt-frontend-pills');
     if (af) {
-      const denoiseLabel = af.denoiseAvailable ? `降噪 ${af.denoiseBackend || 'ONNX'}` : `高通 ${af.highpassHz || 80}Hz`;
-      const vadLabel = af.vadAvailable ? `VAD ${af.vadBackend || 'Silero'}` : 'VAD 能量';
-      pills.appendChild(createEl('span', `dt-chip${af.denoiseAvailable ? ' is-good' : ''}`, denoiseLabel));
-      pills.appendChild(createEl('span', `dt-chip${af.vadAvailable ? ' is-good' : ''}`, vadLabel));
+      pills.append(
+        createEl('span', `dt-chip${af.denoiseAvailable ? ' is-good' : ''}`, af.denoiseAvailable ? `降噪 ${af.denoiseBackend || 'ONNX'}` : `高通 ${af.highpassHz || 80}Hz`),
+        createEl('span', `dt-chip${af.vadAvailable ? ' is-good' : ''}`, af.vadAvailable ? `VAD ${af.vadBackend || 'Silero'}` : 'VAD 能量'),
+      );
     }
     if (telemetry) {
       pills.appendChild(createEl('span', 'dt-chip', `轮次 ${telemetry.turns ?? 0}`));
+      if (telemetry.noiseFiltered > 0) pills.appendChild(createEl('span', 'dt-chip', `滤噪 ${telemetry.noiseFiltered}`));
       if (telemetry.sttErrors > 0) pills.appendChild(createEl('span', 'dt-chip is-warn', `STT 错 ${telemetry.sttErrors}`));
       if (telemetry.ttsErrors > 0) pills.appendChild(createEl('span', 'dt-chip is-warn', `TTS 错 ${telemetry.ttsErrors}`));
     }
     topBar.appendChild(pills);
-
     if (typeof ctx.onRefresh === 'function') {
       const refreshBtn = createEl('button', 'dt-mini-btn', '刷新遥测');
-      refreshBtn.type = 'button';
-      refreshBtn.dataset.telemetryRefresh = device.deviceId;
+      refreshBtn.type = 'button'; refreshBtn.dataset.telemetryRefresh = device.deviceId;
       refreshBtn.addEventListener('click', () => { ctx.onRefresh(); });
       topBar.appendChild(refreshBtn);
     }
     body.appendChild(topBar);
-
-    if (lastDiag?.lastError) {
-      body.appendChild(createEl('div', 'dt-status is-error', `最近网关告警：${lastDiag.lastError}`));
-    }
+    if (lastDiag?.lastError) body.appendChild(createEl('div', 'dt-status is-error', `最近网关告警：${lastDiag.lastError}`));
 
     // Section A: Latest turn breakdown
     const appendSec = (title, metaText, content) => {
@@ -652,6 +642,9 @@
 
     if (lt) {
       const metaBadges = [
+        lt.speedPreset ? `预设 ${formatPresetLabel(lt.speedPreset)}` : '',
+        lt.executionMode ? `模式 ${lt.executionMode}` : '',
+        lt.reasoningEffort ? `思考 ${lt.reasoningEffort}` : '',
         lt.model || '',
         lt.streamed === true ? '流式播报' : (lt.streamed === false ? '整句回退' : ''),
         typeof lt.toolCalls === 'number' && lt.toolCalls > 0 ? `工具 ${lt.toolCalls}` : '',
@@ -672,11 +665,10 @@
 
     if (e2e && e2e.total > 0 && e2e.series) {
       const grid = createEl('div', 'dt-stat-grid');
-      const entries = [
+      for (const [label, series] of [
         ['ASR P50/P90', e2e.series.sttMs], ['Agent 首字', e2e.series.agentTtftMs], ['Agent 总计', e2e.series.agentTotalMs],
         ['TTS 首音', e2e.series.ttsFirstMs], ['首音 TTFA', e2e.series.ttfaMs], ['端到端总计', e2e.series.totalMs],
-      ];
-      for (const [label, series] of entries) grid.appendChild(makeStatTile(label, formatP50P90(series), `n=${series?.count ?? 0}`));
+      ]) grid.appendChild(makeStatTile(label, formatP50P90(series), `n=${series?.count ?? 0}`));
       appendSec('全链路统计（P50 / P90）', `成功 ${e2e.ok}/${e2e.total} · 流式 ${e2e.streamedCount || 0} · 工具轮 ${e2e.toolTurnCount || 0}`, grid);
     }
 
@@ -685,15 +677,32 @@
       const list = createEl('div', 'dt-row-list');
       for (const row of asrRows) {
         const name = row.model && row.model !== row.provider ? `${formatEngineLabel(row.provider)} (${row.model})` : formatEngineLabel(row.provider);
-        const metrics = [
+        list.appendChild(makeRow(name, [
           `${row.ok}/${row.total}`,
           row.ttftMs?.count ? `首字 ${formatP50P90(row.ttftMs)}` : '',
           row.e2fMs?.count ? `尾字 ${formatP50P90(row.e2fMs)}` : (row.totalMs?.count ? `耗时 ${formatP50P90(row.totalMs)}` : ''),
           row.fallbacks ? `回退 ${row.fallbacks}` : '',
-        ].filter(Boolean).join(' · ');
-        list.appendChild(makeRow(name, metrics));
+        ].filter(Boolean).join(' · ')));
       }
       appendSec('ASR 引擎对比', `总 ${asr.total} · 回退 ${asr.fallbacks ?? 0}${asr.emptyCount ? ` · 空 ${asr.emptyCount}` : ''}`, list);
+    }
+
+    const presetOrder = ['fast', 'balanced', 'deep', 'custom'];
+    const presetRows = e2e?.byPreset
+      ? Object.entries(e2e.byPreset).map(([k, v]) => ({ key: v?.preset || k, ...v }))
+        .sort((a, b) => (presetOrder.indexOf(a.key) + 1 || 99) - (presetOrder.indexOf(b.key) + 1 || 99))
+      : [];
+    if (presetRows.length > 0) {
+      const list = createEl('div', 'dt-row-list');
+      for (const p of presetRows) {
+        list.appendChild(makeRow(`预设 · ${formatPresetLabel(p.key)}`, [
+          `${p.ok}/${p.total}`,
+          p.agentTtftMs?.count ? `首字 ${formatP50P90(p.agentTtftMs)}` : '',
+          p.ttfaMs?.count ? `TTFA ${formatP50P90(p.ttfaMs)}` : '',
+          p.totalMs?.count ? `总 ${formatP50P90(p.totalMs)}` : '',
+        ].filter(Boolean).join(' · ')));
+      }
+      appendSec('预设模式实测对比（快速 / 均衡 / 深入思考）', '', list);
     }
 
     const modelRows = e2e?.byModel ? Object.values(e2e.byModel) : [];
@@ -701,22 +710,20 @@
     if (modelRows.length > 0 || ttsRows.length > 0) {
       const list = createEl('div', 'dt-row-list');
       for (const m of modelRows) {
-        const metrics = [
+        list.appendChild(makeRow(`模型 · ${m.model}`, [
           `${m.ok}/${m.total}`,
           m.agentTtftMs?.count ? `首字 ${formatP50P90(m.agentTtftMs)}` : '',
           m.agentTotalMs?.count ? `总计 ${formatP50P90(m.agentTotalMs)}` : '',
           m.ttfaMs?.count ? `TTFA ${formatP50P90(m.ttfaMs)}` : '',
-        ].filter(Boolean).join(' · ');
-        list.appendChild(makeRow(`模型 · ${m.model}`, metrics));
+        ].filter(Boolean).join(' · ')));
       }
       for (const t of ttsRows) {
         const streamPct = t.total > 0 ? Math.round(((t.streamedCount || 0) / t.total) * 100) : 0;
-        const metrics = [
+        list.appendChild(makeRow(`TTS · ${formatEngineLabel(t.provider)}`, [
           `${t.ok}/${t.total}`, `流式 ${streamPct}%`,
           t.ttsFirstMs?.count ? `首音 ${formatP50P90(t.ttsFirstMs)}` : '',
           t.ttsTotalMs?.count ? `播报 ${formatP50P90(t.ttsTotalMs)}` : '',
-        ].filter(Boolean).join(' · ');
-        list.appendChild(makeRow(`TTS · ${formatEngineLabel(t.provider)}`, metrics));
+        ].filter(Boolean).join(' · ')));
       }
       appendSec('Agent 模型 & TTS 对比', '', list);
     }
@@ -725,14 +732,14 @@
     if (recent.length > 0) {
       const list = createEl('div', 'dt-row-list');
       for (const r of recent) {
-        const left = `${formatShortTime(r.ts)} · ${formatEngineLabel(r.asrProvider)} → ${r.model || 'default'} → ${formatEngineLabel(r.ttsProvider)}`;
-        const right = [
+        const presetTag = r.speedPreset ? `[${formatPresetLabel(r.speedPreset)}] ` : '';
+        const left = `${formatShortTime(r.ts)} · ${presetTag}${formatEngineLabel(r.asrProvider)} → ${r.model || 'default'} → ${formatEngineLabel(r.ttsProvider)}`;
+        list.appendChild(makeRow(left, [
           `ASR ${formatMs(r.sttMs)}`,
           r.agentTotalMs !== null && r.agentTotalMs !== undefined ? `Agent ${formatMs(r.agentTotalMs)}` : '',
           r.ttfaMs !== null && r.ttfaMs !== undefined ? `TTFA ${formatMs(r.ttfaMs)}` : '',
           `总 ${formatMs(r.totalMs)}`,
-        ].filter(Boolean).join(' · ');
-        list.appendChild(makeRow(left, right, !r.ok));
+        ].filter(Boolean).join(' · '), !r.ok));
       }
       appendSec('最近对话轮次', '', list);
     }
@@ -740,7 +747,6 @@
     if (!lt && (!e2e || !e2e.total) && asrRows.length === 0) {
       body.appendChild(createEl('div', 'dt-empty', '暂无对话遥测数据 — 完成一轮小机器人语音对话后，这里将展示降噪、ASR、Agent 首字/总耗时、TTS 首音与首音 TTFA 分布。'));
     }
-
     details.appendChild(body);
     return details;
   }
@@ -753,31 +759,24 @@
     st.asrStatus = 'idle'; st.asrNotice = '';
     if (dispose) { revokeAudioUrl(st); deviceStates.delete(key); }
   }
-
   function stopAll() {
     for (const [key, st] of deviceStates.entries()) {
-      abortInFlight(st);
-      st.asrStatus = 'idle'; st.asrNotice = ''; st.asrOpen = false;
-      revokeAudioUrl(st);
-      deviceStates.set(key, st);
+      abortInFlight(st); st.asrStatus = 'idle'; st.asrNotice = ''; st.asrOpen = false;
+      revokeAudioUrl(st); deviceStates.set(key, st);
     }
   }
-
   function toggleAsrTest(deviceId) {
     const st = getState(deviceId);
     if (st.asrOpen) { stopDevice(deviceId); st.asrOpen = false; } else { st.asrOpen = true; }
     return st.asrOpen;
   }
-
   const isAsrTestOpen = (deviceId) => getState(deviceId).asrOpen;
-
   function isInteractiveBusy() {
     for (const st of deviceStates.values()) {
       if (st.asrStatus === 'requesting' || st.asrStatus === 'recording' || st.asrStatus === 'running') return true;
     }
     return Boolean(document.activeElement?.closest?.('[data-device-asr-test-panel]'));
   }
-
   window.DeviceTelemetryUi = {
     DEFAULT_ASR_TEST_PHRASE, formatMs, computeCharAccuracy, resampleMono, encodePcm16Wav, readWavDurationMs,
     toggleAsrTest, isAsrTestOpen, isInteractiveBusy, stopDevice, stopAll, buildAsrTestPanel, buildTelemetrySection,

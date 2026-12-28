@@ -1059,6 +1059,9 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
           asrUsedStreaming: true,
           ttsProvider: 'volcengine',
           model: 'gpt-5-mini',
+          speedPreset: 'fast',
+          executionMode: 'no_tools',
+          reasoningEffort: 'none',
           denoiseMs: 12,
           agentTtftMs: 360,
           agentTotalMs: 980,
@@ -1069,6 +1072,7 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
           spokenSentences: 2,
           secretPrompt: 'MUST_BE_STRIPPED',
         },
+        noiseFiltered: 4,
       },
       diagnostics: {
         audioFrontend: { highpassHz: 80, denoiseAvailable: true, denoiseBackend: 'gtcrn', vadAvailable: true, vadBackend: 'silero' },
@@ -1110,12 +1114,30 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
               ttsTotalMs: { count: 3, p50: 750, p90: 990, avg: 800 },
             },
           },
+          byPreset: {
+            fast: {
+              preset: 'fast',
+              total: 2,
+              ok: 2,
+              failed: 0,
+              sttMs: { count: 2, p50: 190, p90: 220, avg: 205 },
+              agentTtftMs: { count: 2, p50: 310, p90: 390, avg: 350 },
+              agentTotalMs: { count: 2, p50: 820, p90: 960, avg: 890 },
+              ttsFirstMs: { count: 2, p50: 210, p90: 250, avg: 230 },
+              ttfaMs: { count: 2, p50: 720, p90: 840, avg: 780 },
+              totalMs: { count: 2, p50: 1620, p90: 1850, avg: 1735 },
+              rawLeak: 'MUST_DROP',
+            },
+          },
           recent: [
             {
               ts: '2026-12-28T04:59:55.000Z',
               ok: true,
               asrProvider: 'volcengine',
               model: 'gpt-5-mini',
+              speedPreset: 'fast',
+              executionMode: 'no_tools',
+              reasoningEffort: 'none',
               ttsProvider: 'volcengine',
               sttMs: 210,
               agentTtftMs: 360,
@@ -1134,15 +1156,24 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
   const rawList = await listDevices(store, { now });
   const projected = projectLogicalDevices(rawList);
   const dev = projected.devices[0];
+  assert.equal(dev.telemetry.noiseFiltered, 4);
   assert.equal(dev.telemetry.lastTurn.ttfaMs, 820);
   assert.equal(dev.telemetry.lastTurn.agentTtftMs, 360);
   assert.equal(dev.telemetry.lastTurn.ttsFirstMs, 220);
   assert.equal(dev.telemetry.lastTurn.model, 'gpt-5-mini');
+  assert.equal(dev.telemetry.lastTurn.speedPreset, 'fast');
+  assert.equal(dev.telemetry.lastTurn.executionMode, 'no_tools');
+  assert.equal(dev.telemetry.lastTurn.reasoningEffort, 'none');
   assert.equal('secretPrompt' in dev.telemetry.lastTurn, false);
   assert.equal(dev.diagnostics.e2eTelemetry.series.ttfaMs.p50, 820);
   assert.equal(dev.diagnostics.e2eTelemetry.byModel['gpt-5-mini'].total, 3);
   assert.equal(dev.diagnostics.e2eTelemetry.byTtsProvider.volcengine.streamedCount, 2);
+  assert.equal(dev.diagnostics.e2eTelemetry.byPreset.fast.ttfaMs.p50, 720);
+  assert.equal('rawLeak' in dev.diagnostics.e2eTelemetry.byPreset.fast, false);
   assert.equal(dev.diagnostics.e2eTelemetry.recent.length, 1);
+  assert.equal(dev.diagnostics.e2eTelemetry.recent[0].speedPreset, 'fast');
+  assert.equal(dev.diagnostics.e2eTelemetry.recent[0].executionMode, 'no_tools');
+  assert.equal(dev.diagnostics.e2eTelemetry.recent[0].reasoningEffort, 'none');
   assert.equal('rawTranscript' in dev.diagnostics.e2eTelemetry.recent[0], false);
 
   // Verify get_diagnostics RPC commandResults preserve sanitized e2eTelemetry and strip raw PII
@@ -1181,9 +1212,10 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
                 series: { ttfaMs: { count: 2, p50: 780, p90: 1120, avg: 950 } },
                 byModel: { 'gpt-5-mini': { model: 'gpt-5-mini', total: 2, ok: 2, failed: 0 } },
                 byTtsProvider: { volcengine: { provider: 'volcengine', total: 2, ok: 2, failed: 0, streamedCount: 1 } },
-                recent: [{ ts: '2026-12-28T04:59:55.000Z', ok: true, model: 'gpt-5-mini', ttfaMs: 780, rawPrompt: 'STRIP_ME' }],
+                byPreset: { fast: { preset: 'fast', total: 2, ok: 2, failed: 0, ttfaMs: { count: 2, p50: 780, p90: 960, avg: 870 } } },
+                recent: [{ ts: '2026-12-28T04:59:55.000Z', ok: true, model: 'gpt-5-mini', speedPreset: 'fast', executionMode: 'no_tools', reasoningEffort: 'none', ttfaMs: 780, rawPrompt: 'STRIP_ME' }],
               },
-              recent: [{ ts: '2026-12-28T04:59:55.000Z', ok: true, model: 'gpt-5-mini', ttfaMs: 780, secretReply: 'STRIP_ME_TOO' }],
+              recent: [{ ts: '2026-12-28T04:59:55.000Z', ok: true, model: 'gpt-5-mini', speedPreset: 'fast', ttfaMs: 780, secretReply: 'STRIP_ME_TOO' }],
             },
             recentLogs: [{ ts: '2026-12-28T04:59:55.000Z', level: 'info', message: 'turn ok' }],
           },
@@ -1199,8 +1231,11 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
     assert.equal(diagRes.jsonBody.status, 'completed');
     assert.equal(diagRes.jsonBody.result.diagnostics.e2eTelemetry.summary.total, 2);
     assert.equal(diagRes.jsonBody.result.diagnostics.e2eTelemetry.summary.series.ttfaMs.p50, 780);
+    assert.equal(diagRes.jsonBody.result.diagnostics.e2eTelemetry.summary.byPreset.fast.ttfaMs.p50, 780);
+    assert.equal(diagRes.jsonBody.result.diagnostics.e2eTelemetry.summary.recent[0].speedPreset, 'fast');
     assert.equal('rawPrompt' in diagRes.jsonBody.result.diagnostics.e2eTelemetry.summary.recent[0], false);
     assert.equal(diagRes.jsonBody.result.diagnostics.e2eTelemetry.recent.length, 1);
+    assert.equal(diagRes.jsonBody.result.diagnostics.e2eTelemetry.recent[0].speedPreset, 'fast');
     assert.equal('secretReply' in diagRes.jsonBody.result.diagnostics.e2eTelemetry.recent[0], false);
   } finally {
     resetStoreForTest(null);

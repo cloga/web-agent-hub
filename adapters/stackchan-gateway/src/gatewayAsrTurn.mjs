@@ -5,7 +5,7 @@ import { parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
 import { recordGatewayAsrTurn } from './asrTelemetry.mjs';
 import { buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
-import { resolveTurnExecutionOptions } from './speedPresets.mjs';
+import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
 import {
   parseLayer1VoiceCommand,
   executeLayer1VoiceCommand,
@@ -325,6 +325,19 @@ export function createGatewayAsrTurnHandler({
         return;
       }
 
+      if (!inlineText && isLikelyBackgroundNoiseTranscript(transcript)) {
+        telemetry.noiseFiltered = (telemetry.noiseFiltered || 0) + 1;
+        lastDiagnostics.lastNoiseDroppedText = transcript.slice(0, 40);
+        lastDiagnostics.lastNoiseDroppedAt = new Date().toISOString();
+        logger?.info?.(`[stackchan-gateway] Filtered ASR noise transcript: "${transcript.slice(0, 40)}"`);
+        if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') {
+          resumeAutoListening(device);
+          return;
+        }
+        hardwareCtrl.setFeedbackState(device, 'idle');
+        return;
+      }
+
       const effectivePipelineMode = getDevicePipelineMode(device);
       if (effectivePipelineMode === 'stt_only') {
         hardwareCtrl.setFeedbackState(device, 'idle');
@@ -417,7 +430,8 @@ export function createGatewayAsrTurnHandler({
       if (typeof recordGatewayE2eTurn === 'function') {
         telemetry.lastTurn = recordGatewayE2eTurn(e2eTelemetry, {
           turnStartedAt, sttMs, wavLen, transcript, sttResult, asrTurnSummary, lastDiagnostics,
-          computeBinding: cb, executionMode: turnExec.executionMode, reasoningEffort: turnExec.reasoningEffort,
+          computeBinding: cb, speedPreset: turnExec.effectivePreset || cb?.speedPreset || '',
+          executionMode: turnExec.executionMode, reasoningEffort: turnExec.reasoningEffort,
           speechProvider, reply, completed, turnMetrics,
         }).lastTurn;
       } else {

@@ -115,3 +115,22 @@ export function resolveTurnExecutionOptions({ computeBinding = null, transcript 
     promptHint,
   };
 }
+
+export function resolveTelemetryPresetKey(rawOrBinding) {
+  const raw = typeof rawOrBinding === 'string'
+    ? rawOrBinding
+    : (rawOrBinding?.effectivePreset || rawOrBinding?.speedPreset || '');
+  return normalizeSpeedPreset(raw) || 'custom';
+}
+
+export function isLikelyBackgroundNoiseTranscript(transcript) {
+  if (typeof transcript !== 'string') return true;
+  const trimmed = transcript.trim();
+  if (!trimmed) return true;
+  const core = trimmed.replace(/[\s\p{P}\p{S}]+/gu, '');
+  if (!core) return true;
+  // Drop isolated single Latin-letter ASR hallucinations (e.g. "I.", "a", "o", "e")
+  // while preserving single-character CJK words ("好", "嗯", "救"), digits ("1"-"9"), and multi-letter words ("ok", "hi").
+  if (/^[A-Za-z\uFF21-\uFF3A\uFF41-\uFF5A]$/.test(core)) return true;
+  return false;
+}

@@ -867,6 +867,7 @@ test('createHubDeviceSync forwards gateway telemetry in heartbeat payload', asyn
     ttsErrors: 0,
     overlaps: 0,
     disconnects: 0,
+    noiseFiltered: 0,
     lastTurn: null,
   });
 });
