@@ -27,6 +27,25 @@ function inferNarrationEmotion(isModerator, text) {
   return 'neutral';
 }
 
+function compactModelLabel(rawModel) {
+  const clean = String(rawModel || '').trim().replace(/^.*\//, '');
+  if (!clean) return '';
+  return clean.length > 22 ? `${clean.slice(0, 21)}…` : clean;
+}
+
+export function formatWerewolfSubtitlePrefix(item) {
+  if (!item || typeof item !== 'object') return '';
+  if (item.kind === 'moderator') return '[裁判] ';
+  const num = Number(item.seatNumber || 0);
+  const model = compactModelLabel(item.model);
+  if (num > 0) {
+    if (item.seatKind === 'human') return `[${num}号 · 人类] `;
+    return model ? `[${num}号 · ${model}] ` : `[${num}号] `;
+  }
+  const author = String(item.author || '').trim();
+  return author ? `[${author}] ` : '';
+}
+
 export function extractPublicNarrationItems(game) {
   if (!game || typeof game !== 'object') return [];
   // ANTI-SPOILER INVARIANT: Only project game.channels.public.
@@ -48,6 +67,8 @@ export function extractPublicNarrationItems(game) {
       const seatId = isMod ? '' : String(e.seatId || speech?.seatId || '');
       const seat = seatId ? seatsMap.get(seatId) : null;
       const seatNumber = isMod ? 0 : Number(seat?.seatNumber || speech?.seatNumber || e.seatNumber || 0) || 0;
+      const seatKind = isMod ? '' : (seat?.kind === 'human' || speech?.kind === 'human' ? 'human' : 'ai');
+      const model = isMod ? '' : String(speech?.model || seat?.model || e.model || '').trim();
       const author = isMod
         ? '裁判'
         : String(seat?.name || seat?.label || speech?.seatLabel || e.author || (seatNumber ? `${seatNumber}号` : '玩家'));
@@ -59,6 +80,8 @@ export function extractPublicNarrationItems(game) {
         kind: isMod ? 'moderator' : 'player',
         seatId,
         seatNumber,
+        seatKind,
+        model,
         author,
         voice,
         pan: computeSeatPanAngle(isMod ? 0 : seatNumber, seatCount),

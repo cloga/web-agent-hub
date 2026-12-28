@@ -5,6 +5,7 @@ import { isValidGameId, createWerewolfClient } from '../src/werewolfClient.mjs';
 import {
   MODERATOR_VOICE,
   computeSeatPanAngle,
+  formatWerewolfSubtitlePrefix,
   extractPublicNarrationItems,
   parseWerewolfVoiceAction,
   buildHumanTurnPrompt,
@@ -562,5 +563,35 @@ describe('createWerewolfController', () => {
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(fallbackSpoken.length, 1);
     errController.unbindGame();
+  });
+
+  it('extractPublicNarrationItems and formatWerewolfSubtitlePrefix include seat number and model/human label', () => {
+    const game = makeSampleGame({
+      seats: [
+        { seatId: 'seat_1', seatNumber: 1, kind: 'ai', model: 'gpt-5.4', name: '1号玩家' },
+        { seatId: 'seat_5', seatNumber: 5, kind: 'human', model: '', name: '5号玩家' },
+        { seatId: 'seat_9', seatNumber: 9, kind: 'ai', model: 'openai/very-long-experimental-model-name', name: '9号玩家' },
+      ],
+      speeches: [
+        { id: 'sp_1', seatId: 'seat_1', seatNumber: 1 },
+        { id: 'sp_5', seatId: 'seat_5', seatNumber: 5 },
+        { id: 'sp_9', seatId: 'seat_9', seatNumber: 9 },
+      ],
+      channels: {
+        public: [
+          { id: 'mod_1', kind: 'moderator', text: '天亮了。' },
+          { id: 'sp_1', kind: 'speech', seatId: 'seat_1', text: '我是预言家。' },
+          { id: 'sp_5', kind: 'speech', seatId: 'seat_5', text: '我跟票。' },
+          { id: 'sp_9', kind: 'speech', seatId: 'seat_9', text: '我认为1号有问题。' },
+        ],
+      },
+    });
+    const items = extractPublicNarrationItems(game);
+    assert.equal(formatWerewolfSubtitlePrefix(items[0]), '[裁判] ');
+    assert.equal(items[1].model, 'gpt-5.4');
+    assert.equal(formatWerewolfSubtitlePrefix(items[1]), '[1号 · gpt-5.4] ');
+    assert.equal(items[2].seatKind, 'human');
+    assert.equal(formatWerewolfSubtitlePrefix(items[2]), '[5号 · 人类] ');
+    assert.equal(formatWerewolfSubtitlePrefix(items[3]), '[9号 · very-long-experimenta…] ');
   });
 });

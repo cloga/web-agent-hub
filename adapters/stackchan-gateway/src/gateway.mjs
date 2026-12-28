@@ -6,7 +6,7 @@ import { createSessionRouter } from './sessionRouter.mjs';
 import { createSpeechProvider, parseSpeechVoiceCommand } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
 import { createWerewolfClient } from './werewolfClient.mjs';
-import { createWerewolfController } from './werewolfBridge.mjs';
+import { createWerewolfController, formatWerewolfSubtitlePrefix } from './werewolfBridge.mjs';
 import { createStageHub, parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
 import { speakToDevice as deliverSpeechToDevice, createHardwareController } from './deviceSpeaker.mjs';
@@ -308,14 +308,16 @@ export function createStackChanGateway(options = {}) {
   const werewolf = createWerewolfController({
     werewolfClient: stageAwareWerewolfClient,
     speakItem: ({ text, voice, emotion, pan, audio, postState = '', subtitlePrefix = '', item }) => {
+      const resolvedPrefix = subtitlePrefix || formatWerewolfSubtitlePrefix(item);
+      const stageAuthor = item?.seatNumber && item?.model ? `${item.seatNumber}号 · ${item.model}` : (item?.author || '裁判');
       if (text) {
         if (latestStageWerewolfGame) {
-          stage.updateWerewolf(latestStageWerewolfGame, { speakingSeatNumber: item?.seatNumber || 0, speakingAuthor: item?.author || '裁判', subtitle: text, emotion: emotion || 'neutral' });
+          stage.updateWerewolf(latestStageWerewolfGame, { speakingSeatNumber: item?.seatNumber || 0, speakingAuthor: stageAuthor, subtitle: text, emotion: emotion || 'neutral' });
         } else {
-          stage.updateSubtitle({ author: item?.author || '裁判', text, emotion: emotion || 'neutral', seatNumber: item?.seatNumber || 0 });
+          stage.updateSubtitle({ author: stageAuthor, text, emotion: emotion || 'neutral', seatNumber: item?.seatNumber || 0 });
         }
       }
-      return speak({ text, voice, emotion, pan, audio, postState, subtitlePrefix: subtitlePrefix || (item?.seatNumber ? `[${item.seatNumber}号] ` : (item?.author ? `[${item.author}] ` : '')), skipStageSubtitle: true });
+      return speak({ text, voice, emotion, pan, audio, postState, subtitlePrefix: resolvedPrefix, skipStageSubtitle: true });
     },
     emoteMove,
     onStateChange: (state) => { for (const dev of devices.values()) hardwareCtrl.setFeedbackState(dev, state); },
