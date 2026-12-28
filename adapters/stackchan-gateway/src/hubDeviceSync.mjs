@@ -170,6 +170,7 @@ export function createHubDeviceSync({
         speechVoice: status?.speechVoice || '',
         volume: status?.volume ?? null,
         voiceCommands: status?.voiceCommands || null,
+        telemetry: status?.telemetry || null,
         cachedFirmware: status?.cachedFirmware ?? null,
         updateStatus: status?.updateStatus ?? null,
         ...(needsConfigRestore ? { needsConfigRestore: true } : {}),

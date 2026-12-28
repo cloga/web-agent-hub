@@ -10,6 +10,8 @@ const {
   ALLOWED_SPEECH_PROVIDERS,
   sanitizeDeviceId,
   sanitizeLanUrl,
+  sanitizeDeviceTelemetry,
+  projectLogicalDevices,
   recordDeviceHeartbeat,
   listDevices,
   enqueueDeviceCommand,
@@ -889,5 +891,88 @@ test('capture_photo grants single-session attachment upload and round-trips comm
   assert.equal(doneRes.jsonBody.result.frameCount, 1);
   assert.equal(doneRes.jsonBody.result.attachments[0].url, uploadOk.jsonBody.url);
 });
+
+test('sanitizeDeviceTelemetry validates bounded counters/lastTurn, heartbeat persists it, and projectLogicalDevices exposes active relay telemetry', async () => {
+  assert.equal(sanitizeDeviceTelemetry(null), null);
+  assert.equal(sanitizeDeviceTelemetry('bad'), null);
+  assert.equal(sanitizeDeviceTelemetry([]), null);
+  assert.equal(sanitizeDeviceTelemetry({}), null);
+  assert.equal(sanitizeDeviceTelemetry({ turns: -1, sttErrors: 'nope', lastTurn: { sttMs: -5 } }), null);
+
+  const sanitized = sanitizeDeviceTelemetry({
+    turns: 7.9,
+    sttErrors: 1,
+    ttsErrors: -2,
+    overlaps: 3,
+    disconnects: 2,
+    lastTurn: {
+      sttMs: 245.4,
+      ttfaMs: 610,
+      totalMs: 1850,
+      sttBytes: 32768,
+      ok: true,
+      updatedAt: '2026-12-28T04:00:00.000Z',
+    },
+  });
+  assert.deepEqual(sanitized, {
+    turns: 7,
+    sttErrors: 1,
+    ttsErrors: 0,
+    overlaps: 3,
+    disconnects: 2,
+    lastTurn: {
+      sttMs: 245,
+      ttfaMs: 610,
+      totalMs: 1850,
+      sttBytes: 32768,
+      ok: true,
+      updatedAt: '2026-12-28T04:00:00.000Z',
+    },
+  });
+
+  const store = new MemoryStore();
+  const now = Date.parse('2026-12-28T04:05:00.000Z');
+  await recordDeviceHeartbeat(store, {
+    hostId: 'cloud-host',
+    now,
+    body: {
+      deviceId: 'stackchan',
+      displayName: 'StackChan',
+      kind: 'stackchan',
+      role: 'device',
+      telemetry: { turns: 1, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, lastTurn: null },
+    },
+  });
+  const relayTelemetry = {
+    turns: 4,
+    sttErrors: 1,
+    ttsErrors: 0,
+    overlaps: 2,
+    disconnects: 1,
+    lastTurn: { sttMs: 180, ttfaMs: null, totalMs: 1200, sttBytes: 16000, ok: true, updatedAt: '2026-12-28T04:04:50.000Z' },
+  };
+  const hb = await recordDeviceHeartbeat(store, {
+    hostId: 'dell-relay',
+    now,
+    body: {
+      deviceId: 'stackchan-dell',
+      displayName: 'StackChan (dell LAN)',
+      kind: 'stackchan',
+      role: 'relay',
+      lanUrl: 'http://192.168.1.50:18790',
+      connectedHardware: [{ deviceId: 'esp32-1', mode: 'auto', listening: false, lastSeenAt: new Date(now).toISOString() }],
+      telemetry: relayTelemetry,
+    },
+  });
+  assert.equal(hb.ok, true);
+  assert.deepEqual(hb.device.telemetry, relayTelemetry);
+
+  const rawList = await listDevices(store, { now });
+  const projected = projectLogicalDevices(rawList);
+  assert.equal(projected.devices.length, 1);
+  assert.equal(projected.devices[0].deviceId, 'stackchan');
+  assert.deepEqual(projected.devices[0].telemetry, relayTelemetry);
+});
+
 
 

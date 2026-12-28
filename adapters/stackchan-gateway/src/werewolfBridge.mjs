@@ -210,6 +210,55 @@ export function extractPublicNarrationItems(game) {
     });
 }
 
+export function coalesceConsecutiveModeratorItems(items, { maxChars = 220 } = {}) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const limit = Math.max(1, Number(maxChars) || 220);
+  const out = [];
+  let modFirstNonNeutral = '';
+
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const itemKeys = Array.isArray(item.keys) && item.keys.length > 0 ? [...item.keys] : [item.key];
+    if (item.kind !== 'moderator') {
+      modFirstNonNeutral = '';
+      out.push({ ...item, keys: itemKeys });
+      continue;
+    }
+    const prev = out[out.length - 1];
+    const joined = prev && prev.kind === 'moderator' ? `${prev.text} ${item.text}` : '';
+    if (prev && prev.kind === 'moderator' && joined.length <= limit) {
+      prev.text = joined;
+      prev.keys.push(...itemKeys);
+      const emo = item.emotion || 'neutral';
+      if (!modFirstNonNeutral && emo !== 'neutral') modFirstNonNeutral = emo;
+      prev.emotion = emo !== 'neutral' ? emo : (modFirstNonNeutral || 'neutral');
+    } else {
+      const emo = item.emotion || 'neutral';
+      modFirstNonNeutral = emo !== 'neutral' ? emo : '';
+      out.push({ ...item, emotion: emo, keys: itemKeys });
+    }
+  }
+  return out;
+}
+
+function sleepAbortable(ms, signal) {
+  const delay = Math.max(0, Number(ms) || 0);
+  if (delay <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timerId);
+      signal?.removeEventListener?.('abort', done);
+      resolve();
+    };
+    const timerId = setTimeout(done, delay);
+    if (typeof timerId.unref === 'function') timerId.unref();
+    signal?.addEventListener?.('abort', done, { once: true });
+  });
+}
+
 function parseSeatNum(token) {
   if (!token) return NaN;
   if (/^\d+$/.test(token)) return Number(token);
@@ -333,6 +382,7 @@ export function createWerewolfController({
   onStateChange = null,
   getFocusSignal = null,
   pollIntervalMs = 2000,
+  interItemGapMs = 350,
   logger = console,
 } = {}) {
   let boundGameId = '';
@@ -348,6 +398,20 @@ export function createWerewolfController({
   let bindEpoch = 0;
   let focusPaused = false;
   let pendingTick = false;
+  let opChain = Promise.resolve();
+  const gapMs = Math.max(0, Number(interItemGapMs) || 0);
+
+  function runSerialized(fn) {
+    const run = opChain.then(() => fn());
+    opChain = run.catch(() => {});
+    return run;
+  }
+
+  async function waitInterItemGap(epoch, signal) {
+    if (gapMs > 0 && epoch === bindEpoch && !signal?.aborted) {
+      await sleepAbortable(gapMs, signal);
+    }
+  }
 
   const isActive = () => Boolean(boundGameId);
   const getState = () => ({
@@ -431,22 +495,30 @@ export function createWerewolfController({
   }
 
   async function drainPublicItems(game, { epoch, signal } = {}) {
-    if (!game || epoch !== bindEpoch || signal?.aborted) return;
+    if (!game || epoch !== bindEpoch || signal?.aborted) return false;
     const postState = game.phase === 'finished'
       ? 'idle'
       : (hasActiveAllowedAction(game) ? 'listening' : 'thinking');
-    for (const item of extractPublicNarrationItems(game)) {
-      if (spokenKeys.has(item.key)) continue;
+    const pending = extractPublicNarrationItems(game).filter((item) => !spokenKeys.has(item.key));
+    const queue = coalesceConsecutiveModeratorItems(pending);
+    let spokeAny = false;
+    for (let i = 0; i < queue.length; i += 1) {
+      const item = queue[i];
       if (epoch !== bindEpoch || signal?.aborted) break;
-      spokenKeys.add(item.key);
+      for (const k of (Array.isArray(item.keys) ? item.keys : [item.key])) {
+        spokenKeys.add(k);
+      }
       const tts = await fetchItemTts(item, epoch, signal);
       if (!tts) break;
       if (typeof emoteMove === 'function') await Promise.resolve(emoteMove({ emotion: item.emotion, pan: item.pan, item })).catch(() => {});
       if (epoch !== bindEpoch || signal?.aborted) break;
       if (typeof speakItem === 'function') {
         await speakItem({ text: item.text, voice: item.voice, emotion: item.emotion, pan: item.pan, audio: tts.audio, contentType: tts.contentType, item, postState, signal });
+        spokeAny = true;
+        if (i < queue.length - 1) await waitInterItemGap(epoch, signal);
       }
     }
+    return spokeAny;
   }
 
   async function maybeAnnounceHumanTurn(game, epoch, signal) {
@@ -513,13 +585,21 @@ export function createWerewolfController({
   async function applyGameUpdate(game, epoch, signal) {
     if (!game || epoch !== bindEpoch || signal?.aborted) return;
     latestGame = game;
-    await drainPublicItems(game, { epoch, signal });
+    const spokeAny = await drainPublicItems(game, { epoch, signal });
     if (epoch !== bindEpoch || signal?.aborted) return;
     if (game.phase === 'finished') {
+      const reviewKey = `ww:${boundGameId}:__review__`;
+      if (spokeAny && typeof werewolfClient?.requestGameReview === 'function' && !spokenKeys.has(reviewKey)) {
+        await waitInterItemGap(epoch, signal);
+      }
       await maybeNarrateGameReview(game, { epoch, signal });
       if (epoch !== bindEpoch || signal?.aborted) return;
       notifyState('idle');
       return;
+    }
+    if (spokeAny && hasActiveAllowedAction(game)) {
+      const turnKey = `${game.revision ?? ''}:${game.phase ?? ''}:${game.allowedActions.action ?? ''}`;
+      if (promptedTurnKey !== turnKey) await waitInterItemGap(epoch, signal);
     }
     await maybeAnnounceHumanTurn(game, epoch, signal);
     if (epoch !== bindEpoch || signal?.aborted) return;
@@ -550,30 +630,36 @@ export function createWerewolfController({
     if (!boundGameId || ticking || focusPaused) return;
     ticking = true;
     const epoch = bindEpoch;
-    const controller = new AbortController();
-    tickAbort = controller;
-    const signal = buildTickSignal(controller);
-    try {
-      const game = await werewolfClient.getGame(boundGameId, { signal });
-      await applyGameUpdate(game, epoch, signal);
-      if (epoch !== bindEpoch || signal.aborted) return;
-      if (autoStepEnabled && !game?.paused && !game?.isHumanTurn && game?.phase !== 'finished') {
-        notifyState('thinking');
-        const stepRes = await werewolfClient.stepGame(boundGameId, { signal });
-        await applyGameUpdate(stepRes?.game, epoch, signal);
+    return runSerialized(async () => {
+      if (!boundGameId || focusPaused || epoch !== bindEpoch) {
+        if (epoch === bindEpoch) ticking = false;
+        return;
       }
-    } catch (err) {
-      if (epoch === bindEpoch && !signal.aborted) logger?.warn?.('[werewolfBridge] tick failed:', err?.message || err);
-    } finally {
-      if (tickAbort === controller) tickAbort = null;
-      if (epoch === bindEpoch) {
-        ticking = false;
-        if (pendingTick && boundGameId && !focusPaused) {
-          pendingTick = false;
-          scheduleTick();
+      const controller = new AbortController();
+      tickAbort = controller;
+      const signal = buildTickSignal(controller);
+      try {
+        const game = await werewolfClient.getGame(boundGameId, { signal });
+        await applyGameUpdate(game, epoch, signal);
+        if (epoch !== bindEpoch || signal.aborted) return;
+        if (autoStepEnabled && !game?.paused && !game?.isHumanTurn && game?.phase !== 'finished') {
+          notifyState('thinking');
+          const stepRes = await werewolfClient.stepGame(boundGameId, { signal });
+          await applyGameUpdate(stepRes?.game, epoch, signal);
+        }
+      } catch (err) {
+        if (epoch === bindEpoch && !signal.aborted) logger?.warn?.('[werewolfBridge] tick failed:', err?.message || err);
+      } finally {
+        if (tickAbort === controller) tickAbort = null;
+        if (epoch === bindEpoch) {
+          ticking = false;
+          if (pendingTick && boundGameId && !focusPaused) {
+            pendingTick = false;
+            scheduleTick();
+          }
         }
       }
-    }
+    });
   }
 
   async function bindGame(gameId, { autoStep = true, seedExisting = true, preferHubTts = true } = {}) {
@@ -612,10 +698,22 @@ export function createWerewolfController({
   async function stepNow() {
     if (!boundGameId) return { ok: false, error: 'No werewolf game is bound.' };
     const epoch = bindEpoch;
-    const res = await werewolfClient.stepGame(boundGameId);
-    if (epoch !== bindEpoch) return { ok: false, error: 'Werewolf game was unbound during step.' };
-    await applyGameUpdate(res?.game, epoch);
-    return { ok: true, stepped: Boolean(res?.stepped), waitingForHuman: Boolean(res?.waitingForHuman), state: getState() };
+    return runSerialized(async () => {
+      if (!boundGameId || epoch !== bindEpoch) {
+        return { ok: false, error: 'Werewolf game was unbound during step.' };
+      }
+      const controller = new AbortController();
+      tickAbort = controller;
+      const signal = buildTickSignal(controller);
+      try {
+        const res = await werewolfClient.stepGame(boundGameId, { signal });
+        if (epoch !== bindEpoch) return { ok: false, error: 'Werewolf game was unbound during step.' };
+        await applyGameUpdate(res?.game, epoch, signal);
+        return { ok: true, stepped: Boolean(res?.stepped), waitingForHuman: Boolean(res?.waitingForHuman), state: getState() };
+      } finally {
+        if (tickAbort === controller) tickAbort = null;
+      }
+    });
   }
 
   async function handleVoiceInput(transcript) {
@@ -627,36 +725,51 @@ export function createWerewolfController({
       return { ok: true, handled: true, unbound: true };
     }
     const epoch = bindEpoch;
-    let game = latestGame;
-    if (typeof werewolfClient?.getGame === 'function') {
+    return runSerialized(async () => {
+      if (!boundGameId || epoch !== bindEpoch) {
+        return { ok: false, handled: true, error: 'Werewolf game was unbound.' };
+      }
+      const controller = new AbortController();
+      tickAbort = controller;
+      const signal = buildTickSignal(controller);
       try {
-        game = await werewolfClient.getGame(boundGameId);
+        let game = latestGame;
+        if (typeof werewolfClient?.getGame === 'function') {
+          try {
+            game = await werewolfClient.getGame(boundGameId, { signal });
+            if (epoch !== bindEpoch) return { ok: false, handled: true, error: 'Werewolf game was unbound.' };
+            latestGame = game;
+          } catch { /* fall back to cached snapshot */ }
+        }
+        const parsed = parseWerewolfVoiceAction(clean, game);
+        if (!parsed.ok) {
+          await emitCue(parsed.error, 'neutral', 0, '', signal);
+          return { ok: false, handled: true, error: parsed.error };
+        }
+        const actionPayload = Number.isInteger(game?.revision)
+          ? { ...parsed.payload, revision: game.revision }
+          : parsed.payload;
+        let res;
+        try {
+          res = await werewolfClient.submitHumanAction(boundGameId, actionPayload);
+        } catch (err) {
+          if (epoch !== bindEpoch) return { ok: false, handled: true, error: 'Werewolf game was unbound.' };
+          const msg = err?.message || String(err);
+          await emitCue('提交行动失败，请重试。', 'sad', 0, '', signal);
+          return { ok: false, handled: true, error: msg };
+        }
         if (epoch !== bindEpoch) return { ok: false, handled: true, error: 'Werewolf game was unbound.' };
-        latestGame = game;
-      } catch { /* fall back to cached snapshot */ }
-    }
-    const parsed = parseWerewolfVoiceAction(clean, game);
-    if (!parsed.ok) {
-      await emitCue(parsed.error, 'neutral', 0);
-      return { ok: false, handled: true, error: parsed.error };
-    }
-    const actionPayload = Number.isInteger(game?.revision)
-      ? { ...parsed.payload, revision: game.revision }
-      : parsed.payload;
-    let res;
-    try {
-      res = await werewolfClient.submitHumanAction(boundGameId, actionPayload);
-    } catch (err) {
-      if (epoch !== bindEpoch) return { ok: false, handled: true, error: 'Werewolf game was unbound.' };
-      const msg = err?.message || String(err);
-      await emitCue('提交行动失败，请重试。', 'sad', 0);
-      return { ok: false, handled: true, error: msg };
-    }
-    if (epoch !== bindEpoch) return { ok: false, handled: true, error: 'Werewolf game was unbound.' };
-    if (res?.game) latestGame = res.game;
-    await emitCue(parsed.summary, 'happy', 0);
-    await applyGameUpdate(latestGame, epoch);
-    return { ok: true, handled: true, action: parsed.payload.action, state: getState() };
+        if (res?.game) latestGame = res.game;
+        await emitCue(parsed.summary, 'happy', 0, '', signal);
+        if (extractPublicNarrationItems(latestGame).some((i) => !spokenKeys.has(i.key))) {
+          await waitInterItemGap(epoch, signal);
+        }
+        await applyGameUpdate(latestGame, epoch, signal);
+        return { ok: true, handled: true, action: parsed.payload.action, state: getState() };
+      } finally {
+        if (tickAbort === controller) tickAbort = null;
+      }
+    });
   }
 
   return { bindGame, unbindGame, stepNow, handleVoiceInput, tick, setFocusPaused, skipCurrent, getState, isActive };

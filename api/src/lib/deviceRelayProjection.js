@@ -41,6 +41,53 @@ function sanitizeDeviceRole(raw) {
   return ALLOWED_DEVICE_ROLES.includes(val) ? val : '';
 }
 
+function isPlainObjectLocal(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function sanitizeBoundedNonNegInt(raw, max = 1_000_000_000) {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Math.min(max, Math.floor(num));
+}
+
+function sanitizeDeviceTelemetry(raw) {
+  if (!isPlainObjectLocal(raw)) return null;
+  const counters = {
+    turns: sanitizeBoundedNonNegInt(raw.turns),
+    sttErrors: sanitizeBoundedNonNegInt(raw.sttErrors),
+    ttsErrors: sanitizeBoundedNonNegInt(raw.ttsErrors),
+    overlaps: sanitizeBoundedNonNegInt(raw.overlaps),
+    disconnects: sanitizeBoundedNonNegInt(raw.disconnects),
+  };
+  let lastTurn = null;
+  if (isPlainObjectLocal(raw.lastTurn)) {
+    const lt = raw.lastTurn;
+    const sttMs = sanitizeBoundedNonNegInt(lt.sttMs, 3_600_000);
+    const ttfaMs = sanitizeBoundedNonNegInt(lt.ttfaMs, 3_600_000);
+    const totalMs = sanitizeBoundedNonNegInt(lt.totalMs, 3_600_000);
+    const sttBytes = sanitizeBoundedNonNegInt(lt.sttBytes, 100_000_000);
+    const updatedAt = sanitizeIsoLocal(lt.updatedAt);
+    const hasOk = typeof lt.ok === 'boolean';
+    if (sttMs !== null || ttfaMs !== null || totalMs !== null || sttBytes !== null || updatedAt || hasOk) {
+      lastTurn = { sttMs, ttfaMs, totalMs, sttBytes, ok: Boolean(lt.ok), updatedAt };
+    }
+  }
+  const hasCounter = Object.values(counters).some((v) => v !== null);
+  if (!hasCounter && !lastTurn) return null;
+  return {
+    turns: counters.turns ?? 0,
+    sttErrors: counters.sttErrors ?? 0,
+    ttsErrors: counters.ttsErrors ?? 0,
+    overlaps: counters.overlaps ?? 0,
+    disconnects: counters.disconnects ?? 0,
+    lastTurn,
+  };
+}
+
 function isLoopbackOrUnspecifiedHostname(hostname) {
   const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!h) return true;
@@ -242,6 +289,7 @@ function projectLogicalDevices(rawDevices) {
       stage: hwRelayRecord?.stage || pickObj('stage'),
       werewolf: hwRelayRecord?.werewolf || pickObj('werewolf'),
       voiceCommands: hwRelayRecord?.voiceCommands || pickObj('voiceCommands'),
+      telemetry: hwRelayRecord?.telemetry || pickObj('telemetry'),
       relayMode,
       preferredRelayHostId,
       activeRelay,
@@ -321,6 +369,7 @@ module.exports = {
   CONFIG_FANOUT_ACTIONS,
   LIVE_HARDWARE_ACTIONS,
   sanitizeDeviceRole,
+  sanitizeDeviceTelemetry,
   isLoopbackOrUnspecifiedHostname,
   isPrivateLanHostname,
   isPrivateLanUrl,
