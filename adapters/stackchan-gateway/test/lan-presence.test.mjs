@@ -35,6 +35,19 @@ test('pingPrivateIp rejects non-private IP without spawning ping and passes safe
   });
   assert.equal(okPrivate, true);
   assert.deepEqual(captured, { bin: 'ping', args: ['-c', '1', '-W', '2', '192.168.31.88'] });
+
+  let darwinCaptured = null;
+  const okDarwin = await pingPrivateIp('192.168.31.88', {
+    platform: 'darwin',
+    timeoutMs: 1200,
+    execFileImpl: (bin, args, _opts, cb) => {
+      darwinCaptured = { bin, args };
+      cb(null);
+      return { unref() {} };
+    },
+  });
+  assert.equal(okDarwin, true);
+  assert.deepEqual(darwinCaptured, { bin: 'ping', args: ['-c', '1', '-W', '1200', '192.168.31.88'] });
 });
 
 test('createLanPresenceProbe transitions reachable -> false when powered off and true when WS reconnects', async () => {

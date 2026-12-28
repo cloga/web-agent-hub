@@ -27,7 +27,9 @@ export function pingPrivateIp(ip, { timeoutMs = 1500, platform = process.platfor
   const safeTimeout = Math.max(500, Math.min(5000, Math.floor(Number(timeoutMs) || 1500)));
   const args = platform === 'win32'
     ? ['-n', '1', '-w', String(safeTimeout), safeIp]
-    : ['-c', '1', '-W', String(Math.max(1, Math.ceil(safeTimeout / 1000))), safeIp];
+    : (platform === 'darwin'
+      ? ['-c', '1', '-W', String(safeTimeout), safeIp]
+      : ['-c', '1', '-W', String(Math.max(1, Math.ceil(safeTimeout / 1000))), safeIp]);
   return new Promise((resolve) => {
     try {
       const child = execFileImpl('ping', args, { timeout: safeTimeout + 500, windowsHide: true }, (err) => {
