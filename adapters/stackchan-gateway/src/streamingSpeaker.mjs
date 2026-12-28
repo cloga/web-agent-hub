@@ -128,8 +128,9 @@ export function createStreamingSpeaker({
   function ensureTtsStarted() {
     if (startedTts || effectiveSignal.aborted || device?.conn?.readyState !== 'open') return;
     startedTts = true;
-    hardwareCtrl?.setFeedbackState?.(device, emotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false });
-    if (emotion) device.conn.sendJson(buildEmotionMessage(emotion));
+    const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
+    hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false });
+    device.conn.sendJson(buildEmotionMessage(spokenEmotion));
     device.conn.sendJson(buildTtsState('start'));
   }
 
@@ -299,10 +300,11 @@ export function createStreamingSpeaker({
       lastDiagnostics.lastTtsAt = new Date().toISOString();
     }
     if (!effectiveSignal.aborted && device?.conn?.readyState === 'open') {
+      const nextState = device.listening ? 'listening' : 'idle';
       if (hardwareCtrl?.setFeedbackState) {
-        hardwareCtrl.setFeedbackState(device, 'idle');
+        hardwareCtrl.setFeedbackState(device, nextState);
       } else {
-        device.conn.sendJson(buildEmotionMessage('neutral'));
+        device.conn.sendJson(buildEmotionMessage(nextState === 'listening' ? 'curious' : 'sleepy'));
       }
     }
     return { streamed: true, spokenSentences, sentPackets };

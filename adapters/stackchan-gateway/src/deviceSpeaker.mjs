@@ -3,17 +3,18 @@ import { extractSpokenSentences, coalesceSpokenSentences } from './spokenFilter.
 import { prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 
 const LED_STATES = Object.freeze({
-  idle: Object.freeze({ red: 0, green: 0, blue: 0, emotion: 'neutral' }),
-  listening: Object.freeze({ red: 0, green: 96, blue: 80, emotion: 'listening' }),
-  speaking: Object.freeze({ red: 24, green: 130, blue: 72, emotion: '' }),
-  error: Object.freeze({ red: 140, green: 24, blue: 24, emotion: 'sad' }),
+  idle: Object.freeze({ red: 0, green: 0, blue: 0, emotion: 'sleepy' }),
+  standby: Object.freeze({ red: 0, green: 0, blue: 0, emotion: 'sleepy' }),
+  listening: Object.freeze({ red: 0, green: 110, blue: 168, emotion: 'curious' }),
+  speaking: Object.freeze({ red: 0, green: 155, blue: 56, emotion: 'happy' }),
+  error: Object.freeze({ red: 168, green: 16, blue: 16, emotion: 'sad' }),
 });
 const THINKING_PULSE_COLORS = Object.freeze([
-  Object.freeze({ red: 18, green: 48, blue: 150 }),
-  Object.freeze({ red: 0, green: 128, blue: 168 }),
+  Object.freeze({ red: 168, green: 96, blue: 0 }),
+  Object.freeze({ red: 90, green: 32, blue: 168 }),
 ]);
 
-export function createHardwareController({ initialVolume = 70, devices, visionUrl = '', visionToken = '', thinkingPulseMs = 650 } = {}) {
+export function createHardwareController({ initialVolume = 70, devices, visionUrl = '', visionToken = '', thinkingPulseMs = 500 } = {}) {
   const hasExplicit = initialVolume !== '' && initialVolume !== null && initialVolume !== undefined && typeof initialVolume !== 'boolean';
   const parsed = hasExplicit ? Number(initialVolume) : NaN;
   let volume = Number.isFinite(parsed) ? Math.max(0, Math.min(100, Math.round(parsed))) : 70;
@@ -185,8 +186,9 @@ export async function speakToDevice(
   if (pan !== undefined && pan !== null && Number.isFinite(Number(pan)) && device?.usesStackChanFrames !== false) {
     device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_MOTION, { pan: Number(pan) }));
   }
-  hardwareCtrl?.setFeedbackState?.(device, emotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false });
-  if (emotion) device.conn.sendJson(buildEmotionMessage(emotion));
+  const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
+  hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false });
+  device.conn.sendJson(buildEmotionMessage(spokenEmotion));
   device.conn.sendJson(buildTtsState('start'));
 
   let spokenSentences = 0;
@@ -263,8 +265,9 @@ export async function speakToDevice(
     if (device.conn.readyState === 'open') {
       if (!signal?.aborted) {
         device.conn.sendJson(buildTtsState('stop'));
-        if (hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, 'idle');
-        else device.conn.sendJson(buildEmotionMessage('neutral'));
+        const nextState = device.listening ? 'listening' : 'idle';
+        if (hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, nextState);
+        else device.conn.sendJson(buildEmotionMessage(nextState === 'listening' ? 'curious' : 'sleepy'));
       }
     } else {
       hardwareCtrl?.stopPulse?.(device);

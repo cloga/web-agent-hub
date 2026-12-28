@@ -375,7 +375,7 @@ test('xiaozhi-esp32 /ws v1 end-to-end: raw Opus downlink, auto-mode VAD -> WAV S
   dev.textMessages.length = 0;
   dev.binaryMessages.length = 0;
   dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
-  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'listening');
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
   // No StackChan ON_CAMERA binary frame should be sent to xiaozhi v1
   assert.equal(dev.binaryMessages.length, 0);
 
@@ -410,7 +410,7 @@ test('xiaozhi-esp32 /ws v1 end-to-end: raw Opus downlink, auto-mode VAD -> WAV S
   dev.sendBinary(Buffer.alloc(32, 0x11));
   dev.sendJson({ type: 'listen', state: 'stop' });
   await dev.waitForJson((m) => m.type === 'stt' && m.text === '你好小智');
-  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'neutral');
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'sleepy');
   assert.equal(ttsCalls.length, ttsBeforeSttOnly, 'stt_only must not invoke TTS');
   assert.equal(hubTurns.length, 0, 'stt_only must not invoke Hub Agent');
 
@@ -536,7 +536,7 @@ test('auto mode stays listening after no_speech timeout with bounded pre-roll an
   await dev.waitForJson((m) => m.type === 'hello');
 
   dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
-  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'listening');
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
 
   // Send 10 idle frames and wait past noSpeechTimeoutMs (500ms)
   for (let i = 0; i < 10; i += 1) {
@@ -621,7 +621,7 @@ test('auto mode resumes listening on empty STT transcript while explicit listen:
 
   // 1. Start auto listening and trigger ambient-noise false positive -> empty STT
   dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
-  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'listening');
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
   dev.textMessages.length = 0;
 
   dev.sendBinary(Buffer.alloc(32, 0x33));
@@ -633,7 +633,7 @@ test('auto mode resumes listening on empty STT transcript while explicit listen:
   dev.sendBinary(Buffer.alloc(32, 0x00));
 
   await dev.waitForJson((m) => m.type === 'stt' && m.text === '');
-  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'listening');
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
   assert.equal(gateway.getStatus().connectedDevices[0].listening, true, 'auto mode must resume listening after empty STT');
 
   // 2. Without sending a new listen:start, send real speech -> should transcribe and reply
@@ -653,8 +653,8 @@ test('auto mode resumes listening on empty STT transcript while explicit listen:
   // 3. Explicit listen:stop in auto mode stops listening without resuming
   dev.textMessages.length = 0;
   dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
-  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'listening');
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
   dev.sendJson({ type: 'listen', state: 'stop' });
-  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'neutral');
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'sleepy');
   assert.equal(gateway.getStatus().connectedDevices[0].listening, false, 'explicit listen:stop must stop listening in auto mode');
 });

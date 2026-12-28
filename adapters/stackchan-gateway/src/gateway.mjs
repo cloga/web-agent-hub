@@ -438,7 +438,7 @@ export function createStackChanGateway(options = {}) {
         return;
       }
       if (device.conn.readyState === 'open') {
-        device.conn.sendJson(buildEmotionMessage('neutral'));
+        hardwareCtrl.setFeedbackState(device, 'idle');
       }
       return;
     }
@@ -602,6 +602,7 @@ export function createStackChanGateway(options = {}) {
         const fb = h && !/^(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(?::\d+)?$/i.test(h) ? `${String(device.conn?.req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https' ? 'https' : 'http'}://${h}/vision/explain` : '';
         hardwareCtrl.initMcp(device, fb); hardwareCtrl.syncDevice(device);
       }
+      hardwareCtrl.setFeedbackState(device, 'idle');
     } else if (msg.type === 'session' && msg.action === 'bind') {
       const bound = sessionRouter.bindSession(msg.sessionId || msg.alias || '', {
         alias: msg.sessionId && msg.alias ? msg.alias : '',
