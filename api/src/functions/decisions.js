@@ -1,9 +1,16 @@
 'use strict';
 
 const { app } = require('@azure/functions');
-const { authenticateHostRequestAsync, authenticateMemberRequest, findMemberById } = require('../lib/auth');
-const { ROLES, sanitizeId } = require('../lib/protocol');
+const {
+  authenticateHostRequestAsync,
+  authenticateMemberRequest,
+  canMemberAccessAgentNode,
+  canMemberAccessSession,
+  findMemberById,
+} = require('../lib/auth');
+const { EVENT_TYPES, ROLES, buildEnvelope, hostGroup, sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
+const { sendToGroup } = require('../lib/webPubSub');
 const {
   ALLOWED_STATUSES,
   createHumanDecision,
@@ -79,6 +86,8 @@ async function handleCreateHumanDecision(request) {
     sourceSessionId: caller.sessionId,
     sourceTurnId: body.sourceTurnId || body.turnId || '',
     sourceSessionTitle: body.sourceSessionTitle || caller.session?.title || '',
+    approvalId: caller.viaHost ? body.approvalId : '',
+    hostId: caller.viaHost ? (caller.hostId || '') : '',
     title: body.title,
     summary: body.summary,
     category: body.category,
@@ -127,10 +136,18 @@ async function handleListHumanDecisions(request) {
   };
 }
 
-async function handleResolveHumanDecision(request) {
-  const member = authenticateMemberRequest(request, process.env);
+async function handleResolveHumanDecision(request, { sendToGroupImpl = sendToGroup } = {}) {
+  const store = getStore();
+  const directMember = authenticateMemberRequest(request, process.env);
+  let member = directMember;
+  let viaHost = false;
+  let hostAuth = null;
+
   if (!member) {
-    return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
+    hostAuth = await authenticateHostRequestAsync(request, store, process.env);
+    if (!hostAuth) {
+      return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
+    }
   }
 
   let body;
@@ -143,7 +160,24 @@ async function handleResolveHumanDecision(request) {
     return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Body must be a JSON object.' } };
   }
 
-  const store = getStore();
+  let hostScope = null;
+  if (!member) {
+    const sid = sanitizeId(body.sessionId || body.sourceSessionId || '');
+    if (!sid) {
+      return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
+    }
+    const session = typeof store.getSession === 'function' ? await store.getSession(sid) : null;
+    if (!session || session.archivedAt || session.hostId !== hostAuth.hostId || !session.memberId) {
+      return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
+    }
+    member = findMemberById(session.memberId, process.env);
+    if (!member) {
+      return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
+    }
+    viaHost = true;
+    hostScope = { hostId: hostAuth.hostId, sessionId: sid };
+  }
+
   const decisionId = request.params?.decisionId || '';
   const result = await resolveHumanDecision(store, {
     decisionId,
@@ -151,6 +185,7 @@ async function handleResolveHumanDecision(request) {
     optionId: body.optionId,
     note: body.note,
     action: body.action || 'resolve',
+    hostScope,
   });
 
   if (!result.ok) {
@@ -160,8 +195,49 @@ async function handleResolveHumanDecision(request) {
   const item = result.item;
   const alreadyResolved = Boolean(result.alreadyResolved);
   let writeBackOk = false;
+  let approvalDispatched = false;
 
-  if (item.sourceSessionId && !alreadyResolved) {
+  if (!viaHost && !alreadyResolved && item.approvalId && item.hostId) {
+    const dispatchFn = typeof sendToGroupImpl === 'function' ? sendToGroupImpl : sendToGroup;
+    try {
+      const node = typeof store.getAgentNode === 'function' ? await store.getAgentNode(item.hostId) : null;
+      let canDispatch = canMemberAccessAgentNode(member, item.hostId, node);
+      if (canDispatch && item.sourceSessionId) {
+        const session = typeof store.getSession === 'function' ? await store.getSession(item.sourceSessionId) : null;
+        canDispatch = Boolean(
+          session
+          && !session.archivedAt
+          && session.hostId === item.hostId
+          && canMemberAccessSession(member, session, node),
+        );
+      }
+      if (canDispatch) {
+        const dispatch = await dispatchFn({
+          group: hostGroup(item.hostId),
+          message: buildEnvelope(
+            EVENT_TYPES.TURN_APPROVAL_DECISION,
+            {
+              approvalId: item.approvalId,
+              decision: item.status === 'resolved' && item.chosenOption?.id === 'allowed-once'
+                ? 'allowed-once'
+                : 'rejected',
+              fromInbox: true,
+            },
+            {
+              sessionId: item.sourceSessionId || undefined,
+              hostId: item.hostId,
+              turnId: item.sourceTurnId || undefined,
+            },
+          ),
+        });
+        approvalDispatched = Boolean(dispatch?.sent);
+      }
+    } catch {
+      approvalDispatched = false;
+    }
+  }
+
+  if (!viaHost && item.sourceSessionId && !alreadyResolved) {
     try {
       const session = typeof store.getSession === 'function' ? await store.getSession(item.sourceSessionId) : null;
       const canWriteSession = Boolean(
@@ -190,7 +266,7 @@ async function handleResolveHumanDecision(request) {
   return {
     status: 200,
     headers: NO_STORE_HEADERS,
-    jsonBody: { ok: true, decision: item, writeBackOk, alreadyResolved },
+    jsonBody: { ok: true, decision: item, writeBackOk, alreadyResolved, approvalDispatched },
   };
 }
 

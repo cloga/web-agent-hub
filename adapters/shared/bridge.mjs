@@ -14,6 +14,7 @@ import { createHostTelemetry } from './hostTelemetry.mjs';
 import { getCachedHostToolchains } from './toolchains.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ensureWorkspaceDir, evaluateApprovalPolicy, isToolAllowedUnderLocalEditPolicy, isSuperMasterRestrictedLocalEditPolicy, isPermissionAllowedUnderLocalEditPolicy, needsSeparateProjectLeadTurn, resolveMemberWorkspace, resolveTurnExecutionMode, resolveTurnLocalEditPolicy, validateRequestedWorkspacePath } from './policy.mjs';
+import { classifyL3ToolApproval } from './l3ToolRisk.mjs';
 import { collectNewDeliverables, extractReferencedDeliverables, formatAttachmentPromptPrefix, uploadDeliverables } from './attachments.mjs';
 import { TOOL_TRACE_ID_LIMIT, ToolTrace } from './tool-trace.mjs';
 import { createTurnTraceTracker } from './turnTrace.mjs';
@@ -1398,9 +1399,12 @@ export class WebAgentHubBridge {
         ? 'allowed-once'
         : 'rejected');
     }
-    if (!forcePrompt && executionMode === 'autopilot') return recordApproval('allowed-once');
 
-    if (!forcePrompt) {
+    const l3Risk = classifyL3ToolApproval({ toolName, summary, permissionRequest });
+    const effectiveForcePrompt = Boolean(forcePrompt || l3Risk.isL3);
+    if (!effectiveForcePrompt && executionMode === 'autopilot') return recordApproval('allowed-once');
+
+    if (!effectiveForcePrompt) {
       const effectivePolicy = executionMode === 'readonly'
         ? 'deny_unsafe'
         : (executionMode === 'hitl' ? 'safe_auto_relay_rest' : (member && member.approvalPolicy));
@@ -1412,15 +1416,32 @@ export class WebAgentHubBridge {
     }
 
     const approvalId = `apr_${crypto.randomBytes(6).toString('hex')}`;
+    const resolvedTitle = title || `确认操作：${toolName}`;
+    const resolvedSummary = summary || `家里电脑请求执行 ${toolName}`;
     return new Promise((resolve) => {
       let settled = false;
-      const finish = (outcome) => {
+      let settledOutcome = null;
+      let settledFromInbox = false;
+      const syncCloseDecision = (id, outcome) => {
+        if (!id || typeof this._hubApiRequest !== 'function') return;
+        const body = outcome === 'cancelled'
+          ? { sessionId, action: 'dismiss', note: '审批已取消或超时' }
+          : { sessionId, action: 'resolve', optionId: outcome === 'allowed-once' ? 'allowed-once' : 'rejected', note: '已在原会话处理' };
+        Promise.resolve(this._hubApiRequest('POST', `/api/decisions/${encodeURIComponent(id)}/resolve`, body)).catch(() => {});
+      };
+      const pendingEntry = { turnId, resolve: null, timer: null, decisionId: '' };
+      const finish = (outcome, { fromInbox = false } = {}) => {
         if (settled) return;
         settled = true;
+        settledOutcome = outcome;
+        settledFromInbox = Boolean(fromInbox);
         clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', onAbort);
         this.pendingApprovals.delete(approvalId);
         this._touchTurnActivity(turnId);
+        if (!settledFromInbox && pendingEntry.decisionId) {
+          syncCloseDecision(pendingEntry.decisionId, outcome);
+        }
         resolve(recordApproval(outcome));
         this._checkDrainComplete();
       };
@@ -1428,17 +1449,37 @@ export class WebAgentHubBridge {
       const timer = setTimeout(() => finish('cancelled'), timeoutMs);
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
-      this.pendingApprovals.set(approvalId, {
-        turnId,
-        resolve: finish,
-        timer,
-      });
+      pendingEntry.resolve = finish;
+      pendingEntry.timer = timer;
+      this.pendingApprovals.set(approvalId, pendingEntry);
       this.publishToSession(sessionId, 'turn.approval_request', turnId, {
         approvalId,
-        title: title || `确认操作：${toolName}`,
-        summary: summary || `家里电脑请求执行 ${toolName}`,
+        title: resolvedTitle,
+        summary: resolvedSummary,
         ...(participantId ? { participantId } : {}),
       });
+      if (typeof this._hubApiRequest === 'function') {
+        Promise.resolve(this._hubApiRequest('POST', '/api/decisions', {
+          sessionId,
+          sourceTurnId: turnId,
+          title: resolvedTitle.slice(0, 120),
+          summary: resolvedSummary.slice(0, 500),
+          category: l3Risk.isL3 ? l3Risk.category : 'host_action',
+          approvalId,
+          hostId: this.hostId,
+          options: [
+            { id: 'allowed-once', label: '允许本次', style: 'primary' },
+            { id: 'rejected', label: '拒绝', style: 'danger' },
+          ],
+        })).then((res) => {
+          const id = res?.data?.decision?.decisionId || res?.data?.decision?.id || '';
+          if (!id) return;
+          pendingEntry.decisionId = id;
+          if (settled && !settledFromInbox) {
+            syncCloseDecision(id, settledOutcome);
+          }
+        }).catch(() => {});
+      }
     });
   }
 
@@ -1878,7 +1919,10 @@ export class WebAgentHubBridge {
       if (pending) {
         clearTimeout(pending.timer);
         this.pendingApprovals.delete(approvalId);
-        pending.resolve(decision === 'allowed-once' ? 'allowed-once' : 'rejected');
+        pending.resolve(
+          decision === 'allowed-once' ? 'allowed-once' : 'rejected',
+          { fromInbox: Boolean(env.payload && env.payload.fromInbox) },
+        );
       }
       return;
     }

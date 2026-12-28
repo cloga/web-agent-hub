@@ -140,6 +140,8 @@ async function createHumanDecision(store, input = {}) {
     sourceSessionId = '',
     sourceTurnId = '',
     sourceSessionTitle = '',
+    approvalId = '',
+    hostId = '',
     title,
     summary,
     category = 'other',
@@ -182,6 +184,8 @@ async function createHumanDecision(store, input = {}) {
 
   const safeSourceSessionId = sanitizeId(sourceSessionId || '');
   const safeSourceTurnId = sanitizeId(sourceTurnId || '');
+  const safeApprovalId = typeof approvalId === 'string' ? sanitizeId(approvalId.slice(0, 80)) : '';
+  const safeHostId = typeof hostId === 'string' ? sanitizeId(hostId.slice(0, 80)) : '';
   const cleanSessionTitle = cleanSingleLine(sourceSessionTitle).slice(0, 120);
   const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -192,10 +196,16 @@ async function createHumanDecision(store, input = {}) {
     const items = isPlainObject(current?.value?.items) ? { ...current.value.items } : {};
 
     for (const existing of Object.values(items)) {
+      if (!existing || existing.status !== 'pending' || existing.memberId !== safeMemberId) continue;
+      if (safeApprovalId && existing.approvalId) {
+        if (existing.approvalId === safeApprovalId) {
+          return { ok: true, deduplicated: true, decision: structuredClone(existing) };
+        }
+        continue;
+      }
       if (
-        existing &&
-        existing.status === 'pending' &&
-        existing.memberId === safeMemberId &&
+        !safeApprovalId &&
+        !existing.approvalId &&
         (existing.sourceSessionId || '') === safeSourceSessionId &&
         existing.title === cleanTitle &&
         (existing.headSha || '') === shaCheck.value
@@ -212,6 +222,8 @@ async function createHumanDecision(store, input = {}) {
       sourceSessionId: safeSourceSessionId,
       sourceTurnId: safeSourceTurnId,
       sourceSessionTitle: cleanSessionTitle,
+      ...(safeApprovalId ? { approvalId: safeApprovalId } : {}),
+      ...(safeHostId ? { hostId: safeHostId } : {}),
       title: cleanTitle,
       summary: cleanSummary,
       category: cleanCategory,
@@ -280,6 +292,7 @@ async function resolveHumanDecision(store, input = {}) {
     optionId = '',
     note = '',
     action = 'resolve',
+    hostScope = null,
     now = Date.now(),
   } = input;
 
@@ -315,6 +328,23 @@ async function resolveHumanDecision(store, input = {}) {
     }
     if (member.role !== ROLES.OWNER && existing.memberId !== member.memberId) {
       return { ok: false, status: 403, error: 'Forbidden' };
+    }
+    if (hostScope) {
+      const scopeHostId = sanitizeId(hostScope.hostId || '');
+      const scopeSessionId = sanitizeId(hostScope.sessionId || '');
+      if (
+        !existing.approvalId ||
+        !scopeHostId ||
+        !scopeSessionId ||
+        existing.hostId !== scopeHostId ||
+        existing.sourceSessionId !== scopeSessionId
+      ) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Host may only sync-close its own approval-bound session decisions.',
+        };
+      }
     }
     if (existing.status !== 'pending') {
       return { ok: true, alreadyResolved: true, item: structuredClone(existing) };
