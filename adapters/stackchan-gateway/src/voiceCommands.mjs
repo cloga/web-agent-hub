@@ -30,6 +30,7 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'set_volume', title: '调节音量', examples: Object.freeze(['大声点', '小声点', '音量调到50', '静音']) }),
     Object.freeze({ id: 'gaze', title: '头部朝向', examples: Object.freeze(['看我', '抬头一点', '低头一点', '回正']) }),
     Object.freeze({ id: 'voiceprint', title: '声纹管理', examples: Object.freeze(['记住我的声音，我是主人', '开启声纹过滤', '关闭声纹过滤', '清空声纹']) }),
+    Object.freeze({ id: 'voice_help', title: '口令帮助', examples: Object.freeze(['你会哪些口令', '语音帮助', '怎么录声纹']) }),
     Object.freeze({ id: 'werewolf_control', title: '狼人杀模式', examples: Object.freeze(['玩狼人杀', '退出狼人杀']) }),
   ]),
   layer2: Object.freeze([
@@ -152,6 +153,12 @@ export function parseLayer1VoiceCommand(transcript, {
     }
     if (/^(?:关闭声纹过滤|听所有人|关闭熟人模式)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'voiceprint', type: 'voiceprint', action: 'gate', policy: 'tag' };
+    }
+    if (/^(?:怎么(?:录|录入|注册|用)声纹|声纹怎么用|声纹口令(?:有哪些)?)[呀啊吧吗呢。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'voice_help', type: 'voice_help', topic: 'voiceprint' };
+    }
+    if (/^(?:(?:你)?(?:会|支持|有)(?:哪些|什么)(?:语音)?口令|语音帮助|口令帮助|语音口令(?:清单)?)[呀啊吧吗呢。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'voice_help', type: 'voice_help', topic: 'all' };
     }
     if (typeof parseStageVoiceControl === 'function') {
       const stageCmd = parseStageVoiceControl(cleaned);
@@ -362,6 +369,13 @@ export async function executeLayer1VoiceCommand(cmd, {
         return true;
       }
       return false;
+    }
+    case 'voice_help': {
+      const text = cmd.topic === 'voiceprint'
+        ? '对我说「记住我的声音，我是你的名字」就能录入声纹；还可以说「开启声纹过滤」只听熟人，「关闭声纹过滤」或「清空声纹」。'
+        : '我支持这些本地快口令：声纹说「记住我的声音，我是你的名字」或「开启声纹过滤」；控制说「大声点、小声点、换个音色、看我、回正、暂停、继续、新开对话」；想玩游戏直接说「玩狼人杀」。';
+      await speakToDevice(device, text, { emotion: 'happy', signal });
+      return true;
     }
     case 'werewolf_control': {
       if (cmd.action === 'stop') {
