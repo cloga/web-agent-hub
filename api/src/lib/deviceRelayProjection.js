@@ -593,6 +593,8 @@ module.exports = {
   sanitizeDeviceRole,
   sanitizeDeviceTelemetry,
   sanitizeDeviceDiagnostics,
+  sanitizeE2eTelemetry,
+  sanitizeE2eRecentRecord,
   isLoopbackOrUnspecifiedHostname,
   isPrivateLanHostname,
   isPrivateLanUrl,

@@ -123,6 +123,28 @@ test('e2eTelemetry store summarizes P50/P90 series, byModel, byTtsProvider, and 
   assert.equal(summary.byTtsProvider.azure.streamedCount, 0);
   assert.equal(summary.recent.length, 2);
 
+  // Verify real Hub persisted message fields (effectiveModel / reasoningMeta / toolCallCount) work when computeBinding.model is empty
+  const hubSchemaTurn = recordGatewayE2eTurn(store, {
+    turnStartedAt: 10000,
+    sttMs: 180,
+    wavLen: 16044,
+    transcript: '查一下日程',
+    reply: {
+      content: '今天下午三点有会。',
+      message: {
+        effectiveModel: '',
+        toolCallCount: 3,
+        reasoningMeta: { responseEvidence: { model: 'gemini-4-neon' }, ttftMs: 290 },
+      },
+    },
+    completed: true,
+    turnMetrics: { agentTotalMs: 850, ttsFirstMs: 160, firstAudioAt: 11100, streamed: false, spokenSentences: 1 },
+    nowImpl: () => 11600,
+  });
+  assert.equal(hubSchemaTurn.record.model, 'gemini-4-neon');
+  assert.equal(hubSchemaTurn.record.toolCalls, 3);
+  assert.equal(hubSchemaTurn.record.agentTtftMs, 290);
+
   const gw = createStackChanGateway({ lanPresenceProbe: false, e2eTelemetry: store, controlToken: 'ctrl-tok' });
   const addr = await gw.start();
   try {
@@ -132,9 +154,9 @@ test('e2eTelemetry store summarizes P50/P90 series, byModel, byTtsProvider, and 
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.equal(body.ok, true);
-    assert.equal(body.summary.total, 2);
+    assert.equal(body.summary.total, 3);
     assert.equal(body.recent.length, 1);
-    assert.equal(body.recent[0].model, 'claude-sonnet');
+    assert.equal(body.recent[0].model, 'gemini-4-neon');
   } finally {
     await gw.stop();
   }

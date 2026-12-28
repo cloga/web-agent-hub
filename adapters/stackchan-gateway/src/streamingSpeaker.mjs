@@ -477,6 +477,12 @@ export function createStreamingSpeaker({
   };
 }
 
+function finiteNonNeg(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+}
+
 export async function runStreamingTurnReply({
   hubClient,
   sessionId,
@@ -497,6 +503,7 @@ export async function runStreamingTurnReply({
   agentDispatchAt = Date.now(),
 }) {
   let firstRawDeltaAt = null;
+  let observedToolCount = 0;
   const streamingSpeaker = createStreamingSpeaker({
     device,
     emotion: 'happy',
@@ -518,7 +525,14 @@ export async function runStreamingTurnReply({
         }
         streamingSpeaker.pushDelta(ev);
       },
-      onTool: (ev) => streamingSpeaker.notifyTool(ev),
+      onTool: (ev) => {
+        if (isRealToolExecutionEvent(ev)) {
+          const tc = finiteNonNeg(ev?.totalCount);
+          if (tc !== null) observedToolCount = Math.max(observedToolCount, tc);
+          else if (String(ev?.phase || '').trim().toLowerCase() === 'start') observedToolCount += 1;
+        }
+        streamingSpeaker.notifyTool(ev);
+      },
       signal,
     })
     : null;
@@ -532,21 +546,27 @@ export async function runStreamingTurnReply({
     deltaSub?.close?.();
   }
   const replyReadyAt = Date.now();
+  const msg = reply?.message || null;
+  const rm = msg?.reasoningMeta || null;
   const baseAgentMetrics = {
     agentTtftMs: firstRawDeltaAt !== null
       ? Math.max(0, firstRawDeltaAt - agentDispatchAt)
-      : (Number.isFinite(Number(reply?.message?.turnTelemetry?.ttftMs))
-        ? Math.max(0, Math.round(Number(reply.message.turnTelemetry.ttftMs)))
-        : (Number.isFinite(Number(reply?.message?.reasoningMeta?.ttftMs))
-          ? Math.max(0, Math.round(Number(reply.message.reasoningMeta.ttftMs)))
-          : null)),
+      : (finiteNonNeg(rm?.ttftMs) ?? finiteNonNeg(msg?.turnTelemetry?.ttftMs)),
     agentTotalMs: Math.max(0, replyReadyAt - agentDispatchAt),
-    toolCalls: Number.isFinite(Number(reply?.message?.turnTelemetry?.toolCalls))
-      ? Math.max(0, Math.round(Number(reply.message.turnTelemetry.toolCalls)))
-      : (Number.isFinite(Number(reply?.message?.toolTrace?.totalCount))
-        ? Math.max(0, Math.round(Number(reply.message.toolTrace.totalCount)))
-        : null),
-    model: String(reply?.message?.turnTelemetry?.effectiveModel || reply?.message?.model || '').trim(),
+    toolCalls: finiteNonNeg(rm?.toolCalls)
+      ?? finiteNonNeg(msg?.toolCallCount)
+      ?? finiteNonNeg(msg?.turnTelemetry?.toolCalls)
+      ?? finiteNonNeg(msg?.toolTrace?.totalCount)
+      ?? (Array.isArray(msg?.toolEvents) && msg.toolEvents.length > 0 ? msg.toolEvents.length : null)
+      ?? (observedToolCount > 0 ? observedToolCount : null),
+    model: String(
+      msg?.effectiveModel
+      || rm?.responseEvidence?.model
+      || rm?.configuredModel
+      || msg?.turnTelemetry?.effectiveModel
+      || msg?.model
+      || '',
+    ).trim(),
   };
   if (signal?.aborted || reply.status === 'aborted') {
     await streamingSpeaker.abort();

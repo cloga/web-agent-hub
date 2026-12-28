@@ -5,7 +5,7 @@ const DEFAULT_MAX_ENTRIES = 100;
 const RECENT_SUMMARY_LIMIT = 8;
 
 function toFiniteNonNeg(value) {
-  if (value === null || value === undefined || value === '') return null;
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
 }
@@ -263,7 +263,28 @@ export function recordGatewayE2eTurn(store, {
   const usedAsr = cleanStr(asrTurnSummary?.asrProvider || sttResult?.provider || speechProvider?.getLastAsrProvider?.() || speechProvider?.getAsrProvider?.(), 40);
   const usedTts = cleanStr(speechProvider?.getLastTtsProvider?.() || speechProvider?.getTtsProvider?.(), 40);
   const ttsVoice = cleanStr(speechProvider?.getVoice?.(), 80);
-  const model = cleanStr(turnMetrics?.model || reply?.message?.turnTelemetry?.effectiveModel || reply?.message?.model || computeBinding?.model || '', 80);
+  const msg = reply?.message || null;
+  const rm = msg?.reasoningMeta || null;
+  const model = cleanStr(
+    turnMetrics?.model
+    || msg?.effectiveModel
+    || rm?.responseEvidence?.model
+    || rm?.configuredModel
+    || msg?.turnTelemetry?.effectiveModel
+    || msg?.model
+    || computeBinding?.model
+    || '',
+    80,
+  );
+  const resolvedToolCalls = turnMetrics?.toolCalls
+    ?? toFiniteNonNeg(rm?.toolCalls)
+    ?? toFiniteNonNeg(msg?.toolCallCount)
+    ?? toFiniteNonNeg(msg?.turnTelemetry?.toolCalls)
+    ?? toFiniteNonNeg(msg?.toolTrace?.totalCount)
+    ?? (Array.isArray(msg?.toolEvents) && msg.toolEvents.length > 0 ? msg.toolEvents.length : null);
+  const resolvedAgentTtftMs = turnMetrics?.agentTtftMs
+    ?? toFiniteNonNeg(rm?.ttftMs)
+    ?? toFiniteNonNeg(msg?.turnTelemetry?.ttftMs);
   const audioBytes = Math.max(0, Number(wavLen || 0) - 44);
   const recInput = {
     ts: new Date(now).toISOString(),
@@ -284,9 +305,9 @@ export function recordGatewayE2eTurn(store, {
     model,
     reasoningEffort: computeBinding?.reasoningEffort || '',
     executionMode: computeBinding?.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly',
-    agentTtftMs: turnMetrics?.agentTtftMs ?? null,
+    agentTtftMs: resolvedAgentTtftMs,
     agentTotalMs: turnMetrics?.agentTotalMs ?? null,
-    toolCalls: turnMetrics?.toolCalls ?? null,
+    toolCalls: resolvedToolCalls,
     replyChars: String(reply?.content || '').length,
     ttsProvider: usedTts,
     ttsVoice,

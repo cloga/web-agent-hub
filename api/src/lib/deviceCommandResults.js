@@ -1,5 +1,7 @@
 'use strict';
 
+const { sanitizeE2eTelemetry, sanitizeE2eRecentRecord } = require('./deviceRelayProjection');
+
 const COMMAND_RESULT_TTL_MS = 5 * 60 * 1000;
 const MAX_COMMAND_RESULTS_PER_DEVICE = 16;
 const CAPTURE_UPLOAD_GRANT_TTL_MS = 2 * 60 * 1000;
@@ -83,6 +85,14 @@ function sanitizeDiagnosticsPayload(raw) {
         recent: Array.isArray(raw.asrTelemetry.recent) ? raw.asrTelemetry.recent.slice(0, 30) : [],
       },
     } : {}),
+    ...(isPlainObject(raw.e2eTelemetry) ? {
+      e2eTelemetry: {
+        summary: sanitizeE2eTelemetry(raw.e2eTelemetry.summary),
+        recent: Array.isArray(raw.e2eTelemetry.recent)
+          ? raw.e2eTelemetry.recent.slice(0, 30).map(sanitizeE2eRecentRecord).filter(Boolean)
+          : [],
+      },
+    } : {}),
     recentLogs,
   };
   try {
@@ -91,6 +101,9 @@ function sanitizeDiagnosticsPayload(raw) {
       out.recentLogs = out.recentLogs.slice(-20);
       if (out.asrTelemetry && Array.isArray(out.asrTelemetry.recent)) {
         out.asrTelemetry.recent = out.asrTelemetry.recent.slice(0, 10);
+      }
+      if (out.e2eTelemetry && Array.isArray(out.e2eTelemetry.recent)) {
+        out.e2eTelemetry.recent = out.e2eTelemetry.recent.slice(0, 10);
       }
       out.truncated = true;
     }

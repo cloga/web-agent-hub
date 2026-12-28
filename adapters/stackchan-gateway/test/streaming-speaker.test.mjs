@@ -302,6 +302,46 @@ test('runStreamingTurnReply returns accurate E2E stage metrics for both streamin
   assert.equal(toolOut.metrics.agentTtftMs, 140);
   assert.equal(toolOut.metrics.ttsFirstMs, 88);
   assert.equal(toolOut.metrics.firstAudioAt, fallbackAudioAt);
+
+  // Case 3: Real Hub persisted message schema (effectiveModel, toolCallCount, reasoningMeta) + null/''/boolean non-coercion
+  const hubRealSchema = {
+    async subscribeTurnDeltas(_sid, _tid, { onTool }) {
+      setTimeout(() => onTool({ phase: 'start', name: 'web_search', totalCount: 3 }), 5);
+      return { close() {} };
+    },
+    async waitForTurnReply() {
+      await new Promise((r) => setTimeout(r, 15));
+      return {
+        status: 'completed',
+        content: '这是真实 Hub 消息结构。',
+        message: {
+          effectiveModel: 'gpt-5.4-mini',
+          toolCallCount: null,
+          reasoningMeta: {
+            configuredModel: 'fallback-model',
+            responseEvidence: { model: 'evidence-model' },
+            toolCalls: '',
+            ttftMs: 215,
+          },
+          turnTelemetry: { toolCalls: false, ttftMs: null },
+        },
+      };
+    },
+  };
+  const realOut = await runStreamingTurnReply({
+    hubClient: hubRealSchema,
+    sessionId: 's_1',
+    turnId: 't_real',
+    device: makeDevice('dev-m3'),
+    stage: { updateSubtitle() {} },
+    sessionRouter: { getActiveSession: () => null },
+    speakToDevice: async () => ({ spokenSentences: 1, sentPackets: 2, ttsFirstMs: 50, ttsTotalMs: 120, firstAudioAt: Date.now() }),
+    speechProvider: { configured: true, async synthesize() { return { audio: Buffer.from('a') }; } },
+    downlinkPacing: false,
+  });
+  assert.equal(realOut.metrics.model, 'gpt-5.4-mini');
+  assert.equal(realOut.metrics.toolCalls, 3);
+  assert.equal(realOut.metrics.agentTtftMs, 215);
 });
 
 test('runStreamingTurnReply cleanly aborts in-flight streaming worker on waitForTurnReply error', async () => {

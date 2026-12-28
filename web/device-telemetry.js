@@ -105,19 +105,11 @@
     const writeStr = (offset, str) => {
       for (let i = 0; i < str.length; i += 1) view.setUint8(offset + i, str.charCodeAt(i));
     };
-    writeStr(0, 'RIFF');
-    view.setUint32(4, 36 + dataBytes, true);
-    writeStr(8, 'WAVE');
-    writeStr(12, 'fmt ');
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);
-    view.setUint16(22, 1, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * 2, true);
-    view.setUint16(32, 2, true);
-    view.setUint16(34, 16, true);
-    writeStr(36, 'data');
-    view.setUint32(40, dataBytes, true);
+    writeStr(0, 'RIFF'); view.setUint32(4, 36 + dataBytes, true); writeStr(8, 'WAVE');
+    writeStr(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+    writeStr(36, 'data'); view.setUint32(40, dataBytes, true);
     let offset = 44;
     for (let i = 0; i < len; i += 1) {
       const clamped = Math.max(-1, Math.min(1, floatSamples[i] || 0));
@@ -129,10 +121,8 @@
 
   function uint8ToBase64(bytes) {
     let binary = '';
-    const chunkSize = 8192;
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-      const slice = bytes.subarray(i, Math.min(bytes.length, i + chunkSize));
-      binary += String.fromCharCode(...slice);
+    for (let i = 0; i < bytes.length; i += 8192) {
+      binary += String.fromCharCode(...bytes.subarray(i, Math.min(bytes.length, i + 8192)));
     }
     return btoa(binary);
   }
@@ -142,13 +132,9 @@
     try {
       const view = new DataView(arrayBuffer);
       const riff = String.fromCharCode(view.getUint8(0), view.getUint8(1), view.getUint8(2), view.getUint8(3));
-      if (riff !== 'RIFF') return null;
-      const byteRate = view.getUint32(28, true);
-      if (!byteRate) return null;
-      return Math.round(((arrayBuffer.byteLength - 44) / byteRate) * 1000);
-    } catch {
-      return null;
-    }
+      const byteRate = riff === 'RIFF' ? view.getUint32(28, true) : 0;
+      return byteRate > 0 ? Math.round(((arrayBuffer.byteLength - 44) / byteRate) * 1000) : null;
+    } catch { return null; }
   }
 
   function getState(deviceId) {
@@ -156,17 +142,9 @@
     let st = deviceStates.get(key);
     if (!st) {
       st = {
-        asrOpen: false,
-        telemetryOpen: false,
-        asrMode: 'current',
-        asrPhrase: DEFAULT_ASR_TEST_PHRASE,
-        asrStatus: 'idle',
-        asrNotice: '',
-        asrError: '',
-        results: [],
-        meta: null,
-        audioUrl: '',
-        recorder: null,
+        asrOpen: false, telemetryOpen: false, asrMode: 'current', asrPhrase: DEFAULT_ASR_TEST_PHRASE,
+        asrStatus: 'idle', asrNotice: '', asrError: '', results: [], meta: null,
+        audioUrl: '', recorder: null, abortController: null, runSeq: 0,
       };
       deviceStates.set(key, st);
     }
@@ -191,6 +169,22 @@
     try { rec.audioCtx?.close?.(); } catch { /* ignore */ }
   }
 
+  function abortInFlight(st) {
+    st.runSeq += 1;
+    if (st.abortController) {
+      try { st.abortController.abort(); } catch { /* ignore */ }
+      st.abortController = null;
+    }
+    stopRecorderCleanup(st);
+  }
+
+  function syncLivePanel(panelEl, device, ctx) {
+    const live = panelEl?.isConnected
+      ? panelEl
+      : document.querySelector(`[data-device-asr-test-panel="${CSS.escape(String(device?.deviceId || ''))}"]`);
+    if (live) renderAsrPanelBody(live, device, ctx);
+  }
+
   function resolveTargets(mode, device, speechCapabilities) {
     if (mode === 'azure') return ['azure'];
     if (mode === 'volcengine') return ['volcengine'];
@@ -206,13 +200,14 @@
     return [devAsr];
   }
 
-  async function callSttProvider(audioBase64, provider, expectedPhrase = '') {
+  async function callSttProvider(audioBase64, provider, expectedPhrase = '', signal = undefined) {
     const startedAt = performance.now();
     try {
       const res = await fetch('/api/speech/stt', {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
+        ...(signal ? { signal } : {}),
         body: JSON.stringify({
           audioBase64,
           contentType: 'audio/wav; codecs=audio/pcm; samplerate=16000',
@@ -228,15 +223,10 @@
       }
       const text = String(data.text || '').trim();
       return {
-        requestedProvider: provider,
-        provider: String(data.provider || provider),
-        ok: true,
-        text,
-        roundTripMs,
+        requestedProvider: provider, provider: String(data.provider || provider), ok: true, text, roundTripMs,
         serverLatencyMs: typeof data.latencyMs === 'number' && Number.isFinite(data.latencyMs) ? Math.round(data.latencyMs) : null,
         confidence: typeof data.confidence === 'number' && Number.isFinite(data.confidence) ? data.confidence : null,
-        accuracyPct: expectedPhrase ? computeCharAccuracy(expectedPhrase, text) : null,
-        error: '',
+        accuracyPct: expectedPhrase ? computeCharAccuracy(expectedPhrase, text) : null, error: '',
       };
     } catch (err) {
       return { requestedProvider: provider, provider, ok: false, text: '', roundTripMs: Math.max(0, Math.round(performance.now() - startedAt)), serverLatencyMs: null, confidence: null, accuracyPct: null, error: err?.message || '网络请求失败' };
@@ -244,19 +234,11 @@
   }
 
   function renderAsrResults(container, st) {
-    if (st.asrError) {
-      container.appendChild(createEl('div', 'dt-status is-error', st.asrError));
-    } else if (st.asrNotice) {
-      container.appendChild(createEl('div', 'dt-status', st.asrNotice));
-    }
+    if (st.asrError) container.appendChild(createEl('div', 'dt-status is-error', st.asrError));
+    else if (st.asrNotice) container.appendChild(createEl('div', 'dt-status', st.asrNotice));
 
     if (st.meta) {
-      const metaParts = [];
-      if (st.meta.source === 'loopback') {
-        metaParts.push(`环回 TTS：${formatEngineLabel(st.meta.ttsProvider)} (${formatMs(st.meta.ttsLatencyMs)})`);
-      } else {
-        metaParts.push('来源：麦克风录音');
-      }
+      const metaParts = [st.meta.source === 'loopback' ? `环回 TTS：${formatEngineLabel(st.meta.ttsProvider)} (${formatMs(st.meta.ttsLatencyMs)})` : '来源：麦克风录音'];
       if (st.meta.audioDurationMs !== null) metaParts.push(`时长 ${formatMs(st.meta.audioDurationMs)}`);
       if (st.meta.audioBytes) metaParts.push(`${(st.meta.audioBytes / 1024).toFixed(1)} KB`);
       container.appendChild(createEl('div', 'dt-meta-line', metaParts.join(' · ')));
@@ -264,10 +246,7 @@
 
     if (st.audioUrl && st.asrStatus === 'idle') {
       const audio = document.createElement('audio');
-      audio.className = 'dt-audio-preview';
-      audio.controls = true;
-      audio.preload = 'metadata';
-      audio.src = st.audioUrl;
+      audio.className = 'dt-audio-preview'; audio.controls = true; audio.preload = 'metadata'; audio.src = st.audioUrl;
       container.appendChild(audio);
     }
 
@@ -276,30 +255,13 @@
       for (const r of st.results) {
         const card = createEl('div', `dt-result-item${r.ok ? '' : ' is-error'}`);
         const top = createEl('div', 'dt-result-head');
-        const labelText = r.requestedProvider === 'auto'
-          ? `自动 → ${formatEngineLabel(r.provider)}`
-          : formatEngineLabel(r.provider);
-        top.appendChild(createEl('span', 'dt-result-provider', labelText));
-
+        top.appendChild(createEl('span', 'dt-result-provider', r.requestedProvider === 'auto' ? `自动 → ${formatEngineLabel(r.provider)}` : formatEngineLabel(r.provider)));
         const pills = createEl('div', 'dt-result-pills');
-        const latencyText = r.serverLatencyMs !== null
-          ? `服务 ${formatMs(r.serverLatencyMs)} / 往返 ${formatMs(r.roundTripMs)}`
-          : `往返 ${formatMs(r.roundTripMs)}`;
-        pills.appendChild(createEl('span', 'dt-metric-pill', latencyText));
-        if (r.ok && r.accuracyPct !== null) {
-          pills.appendChild(createEl('span', `dt-metric-pill${r.accuracyPct >= 90 ? ' is-good' : (r.accuracyPct < 70 ? ' is-warn' : '')}`, `字准 ${r.accuracyPct}%`));
-        }
-        if (r.ok && r.confidence !== null) {
-          pills.appendChild(createEl('span', 'dt-metric-pill', `置信 ${Math.round(r.confidence * 100)}%`));
-        }
+        pills.appendChild(createEl('span', 'dt-metric-pill', r.serverLatencyMs !== null ? `服务 ${formatMs(r.serverLatencyMs)} / 往返 ${formatMs(r.roundTripMs)}` : `往返 ${formatMs(r.roundTripMs)}`));
+        if (r.ok && r.accuracyPct !== null) pills.appendChild(createEl('span', `dt-metric-pill${r.accuracyPct >= 90 ? ' is-good' : (r.accuracyPct < 70 ? ' is-warn' : '')}`, `字准 ${r.accuracyPct}%`));
+        if (r.ok && r.confidence !== null) pills.appendChild(createEl('span', 'dt-metric-pill', `置信 ${Math.round(r.confidence * 100)}%`));
         top.appendChild(pills);
-        card.appendChild(top);
-
-        if (r.ok) {
-          card.appendChild(createEl('div', 'dt-result-text', r.text || '（识别结果为空）'));
-        } else {
-          card.appendChild(createEl('div', 'dt-result-error', `识别失败：${r.error}`));
-        }
+        card.append(top, r.ok ? createEl('div', 'dt-result-text', r.text || '（识别结果为空）') : createEl('div', 'dt-result-error', `识别失败：${r.error}`));
         list.appendChild(card);
       }
       container.appendChild(list);
@@ -316,8 +278,7 @@
     const closeBtn = createEl('button', 'dt-close-btn', '收起');
     closeBtn.type = 'button';
     closeBtn.addEventListener('click', () => {
-      stopRecorderCleanup(st);
-      st.asrStatus = 'idle';
+      stopDevice(device.deviceId);
       st.asrOpen = false;
       ctx?.onToggle?.();
     });
@@ -360,26 +321,24 @@
 
     const btnRow = createEl('div', 'dt-btn-row');
     const isRec = st.asrStatus === 'recording';
+    const isReq = st.asrStatus === 'requesting';
     const isRunning = st.asrStatus === 'running';
 
-    const micBtn = createEl('button', `device-action-btn${isRec ? ' is-danger' : ''}`, isRec ? '停止并识别' : '录音测试');
+    const micBtn = createEl('button', `device-action-btn${isRec ? ' is-danger' : ''}`, isRec ? '停止并识别' : (isReq ? '请求权限…' : '录音测试'));
     micBtn.type = 'button';
     micBtn.dataset.asrTestMic = device.deviceId;
-    micBtn.disabled = isRunning;
+    micBtn.disabled = isRunning || isReq;
     micBtn.addEventListener('click', () => {
-      if (st.asrStatus === 'recording') {
-        void finishMicRecording(panelEl, device, ctx);
-      } else {
-        void startMicRecording(panelEl, device, ctx);
-      }
+      if (st.asrStatus === 'recording') void finishMicRecording(panelEl, device, ctx);
+      else if (st.asrStatus === 'idle') void startMicRecording(panelEl, device, ctx);
     });
 
     const loopBtn = createEl('button', 'device-action-btn is-primary', isRunning ? '测试中…' : '合成环回测试');
     loopBtn.type = 'button';
     loopBtn.dataset.asrTestLoopback = device.deviceId;
-    loopBtn.disabled = isRec || isRunning;
+    loopBtn.disabled = isRec || isReq || isRunning;
     loopBtn.addEventListener('click', () => {
-      void runLoopbackTest(panelEl, device, ctx);
+      if (st.asrStatus === 'idle') void runLoopbackTest(panelEl, device, ctx);
     });
 
     btnRow.append(micBtn, loopBtn);
@@ -387,32 +346,43 @@
 
     renderAsrResults(frag, st);
     panelEl.replaceChildren(frag);
-    if (st.asrError && typeof onFeedback === 'function') {
-      // Keep error surfaced locally inside the panel without stealing top bar status unless requested
-    }
   }
 
   async function startMicRecording(panelEl, device, ctx) {
     const st = getState(device.deviceId);
+    if (st.asrStatus !== 'idle') return;
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
       st.asrError = '当前浏览器环境不支持麦克风录音，请使用「合成环回测试」。';
-      renderAsrPanelBody(panelEl, device, ctx);
+      syncLivePanel(panelEl, device, ctx);
       return;
     }
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) {
       st.asrError = '当前浏览器不支持 Web Audio 录音，请使用「合成环回测试」。';
-      renderAsrPanelBody(panelEl, device, ctx);
+      syncLivePanel(panelEl, device, ctx);
       return;
     }
+    const seq = ++st.runSeq;
+    st.asrStatus = 'requesting';
     st.asrError = '';
     st.asrNotice = '正在请求麦克风权限…';
-    renderAsrPanelBody(panelEl, device, ctx);
+    syncLivePanel(panelEl, device, ctx);
 
+    let stream = null;
+    let audioCtx = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
-      const audioCtx = new AudioCtx();
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+      if (st.runSeq !== seq || !st.asrOpen) {
+        stream.getTracks?.().forEach((t) => t.stop());
+        return;
+      }
+      audioCtx = new AudioCtx();
       if (audioCtx.state === 'suspended') await audioCtx.resume();
+      if (st.runSeq !== seq || !st.asrOpen) {
+        stream.getTracks?.().forEach((t) => t.stop());
+        try { audioCtx.close(); } catch { /* ignore */ }
+        return;
+      }
       const source = audioCtx.createMediaStreamSource(stream);
       const processor = audioCtx.createScriptProcessor(4096, 1, 1);
       const chunks = [];
@@ -420,33 +390,34 @@
       const maxSamples = Math.floor(audioCtx.sampleRate * MAX_RECORD_SECONDS);
 
       processor.onaudioprocess = (ev) => {
-        if (st.asrStatus !== 'recording') return;
+        if (st.asrStatus !== 'recording' || st.runSeq !== seq) return;
         const input = ev.inputBuffer.getChannelData(0);
         const copy = new Float32Array(input.length);
         copy.set(input);
         chunks.push(copy);
         sampleCount += copy.length;
-        if (sampleCount >= maxSamples) {
-          void finishMicRecording(panelEl, device, ctx);
-        }
+        if (sampleCount >= maxSamples) void finishMicRecording(panelEl, device, ctx);
       };
       source.connect(processor);
       processor.connect(audioCtx.destination);
 
       const maxTimer = setTimeout(() => {
-        if (st.asrStatus === 'recording') void finishMicRecording(panelEl, device, ctx);
+        if (st.asrStatus === 'recording' && st.runSeq === seq) void finishMicRecording(panelEl, device, ctx);
       }, MAX_RECORD_SECONDS * 1000 + 300);
 
       st.recorder = { stream, audioCtx, source, processor, chunks, sampleRate: audioCtx.sampleRate, maxTimer };
       st.asrStatus = 'recording';
       st.asrNotice = `正在录音（最长 ${MAX_RECORD_SECONDS} 秒），说完请点「停止并识别」…`;
-      renderAsrPanelBody(panelEl, device, ctx);
+      syncLivePanel(panelEl, device, ctx);
     } catch (err) {
+      stream?.getTracks?.().forEach((t) => t.stop());
+      try { audioCtx?.close?.(); } catch { /* ignore */ }
+      if (st.runSeq !== seq) return;
       stopRecorderCleanup(st);
       st.asrStatus = 'idle';
       st.asrNotice = '';
       st.asrError = `无法开启麦克风：${err?.message || '权限被拒绝'}（可改用「合成环回测试」）`;
-      renderAsrPanelBody(panelEl, device, ctx);
+      syncLivePanel(panelEl, device, ctx);
     }
   }
 
@@ -455,7 +426,7 @@
     const rec = st.recorder;
     if (!rec) {
       st.asrStatus = 'idle';
-      renderAsrPanelBody(panelEl, device, ctx);
+      syncLivePanel(panelEl, device, ctx);
       return;
     }
     const { chunks, sampleRate } = rec;
@@ -466,41 +437,47 @@
       st.asrStatus = 'idle';
       st.asrNotice = '';
       st.asrError = '录音时长过短（< 0.2 秒），请重试。';
-      renderAsrPanelBody(panelEl, device, ctx);
+      syncLivePanel(panelEl, device, ctx);
       return;
     }
 
+    const seq = ++st.runSeq;
+    const ctrl = new AbortController();
+    st.abortController = ctrl;
     const merged = new Float32Array(totalSamples);
     let offset = 0;
     for (const c of chunks) { merged.set(c, offset); offset += c.length; }
     const resampled = resampleMono(merged, sampleRate, TARGET_SAMPLE_RATE);
     const wavBytes = encodePcm16Wav(resampled, TARGET_SAMPLE_RATE);
-    const wavBlob = new Blob([wavBytes], { type: 'audio/wav' });
     revokeAudioUrl(st);
-    st.audioUrl = URL.createObjectURL(wavBlob);
+    st.audioUrl = URL.createObjectURL(new Blob([wavBytes], { type: 'audio/wav' }));
     const audioBase64 = uint8ToBase64(wavBytes);
 
     st.asrStatus = 'running';
     st.asrError = '';
     const targets = resolveTargets(st.asrMode, device, ctx?.speechCapabilities);
     st.asrNotice = `正在识别录音（${targets.map(formatEngineLabel).join(' vs ')}）…`;
-    st.meta = {
-      source: 'mic',
-      audioBytes: wavBytes.byteLength,
-      audioDurationMs: Math.round((resampled.length / TARGET_SAMPLE_RATE) * 1000),
-    };
-    renderAsrPanelBody(panelEl, device, ctx);
+    st.meta = { source: 'mic', audioBytes: wavBytes.byteLength, audioDurationMs: Math.round((resampled.length / TARGET_SAMPLE_RATE) * 1000) };
+    syncLivePanel(panelEl, device, ctx);
 
-    const expected = '';
-    const results = await Promise.all(targets.map((p) => callSttProvider(audioBase64, p, expected)));
-    st.results = results;
-    st.asrStatus = 'idle';
-    st.asrNotice = results.every((r) => r.ok) ? '录音识别完成' : '';
-    renderAsrPanelBody(panelEl, device, ctx);
+    try {
+      const results = await Promise.all(targets.map((p) => callSttProvider(audioBase64, p, '', ctrl.signal)));
+      if (st.runSeq !== seq || !st.asrOpen) return;
+      st.results = results;
+      st.asrStatus = 'idle';
+      st.asrNotice = results.every((r) => r.ok) ? '录音识别完成' : '';
+      syncLivePanel(panelEl, device, ctx);
+    } finally {
+      if (st.abortController === ctrl) st.abortController = null;
+    }
   }
 
   async function runLoopbackTest(panelEl, device, ctx) {
     const st = getState(device.deviceId);
+    if (st.asrStatus !== 'idle') return;
+    const seq = ++st.runSeq;
+    const ctrl = new AbortController();
+    st.abortController = ctrl;
     const phrase = String(st.asrPhrase || '').trim() || DEFAULT_ASR_TEST_PHRASE;
     st.asrPhrase = phrase;
     st.asrStatus = 'running';
@@ -511,7 +488,7 @@
 
     const targets = resolveTargets(st.asrMode, device, ctx?.speechCapabilities);
     st.asrNotice = '步骤 1/2：正在合成标准测试 WAV 音频…';
-    renderAsrPanelBody(panelEl, device, ctx);
+    syncLivePanel(panelEl, device, ctx);
 
     try {
       const ttsStart = performance.now();
@@ -519,8 +496,10 @@
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({ text: phrase, provider: 'auto', outputFormat: 'wav' }),
       });
+      if (st.runSeq !== seq || !st.asrOpen) return;
       if (!ttsRes.ok) {
         const errData = await ttsRes.json().catch(() => ({}));
         throw new Error(errData?.error || `TTS 合成失败 (HTTP ${ttsRes.status})`);
@@ -529,6 +508,7 @@
       const ttsHeaderMs = Number(ttsRes.headers.get('x-speech-latency-ms'));
       const ttsProvider = ttsRes.headers.get('x-speech-provider') || 'auto';
       const wavBuf = await ttsRes.arrayBuffer();
+      if (st.runSeq !== seq || !st.asrOpen) return;
       if (!wavBuf || wavBuf.byteLength === 0) throw new Error('TTS 返回了空音频');
 
       const wavBytes = new Uint8Array(wavBuf);
@@ -542,19 +522,23 @@
       };
 
       st.asrNotice = `步骤 2/2：正在识别（${targets.map(formatEngineLabel).join(' vs ')}）…`;
-      renderAsrPanelBody(panelEl, device, ctx);
+      syncLivePanel(panelEl, device, ctx);
 
       const audioBase64 = uint8ToBase64(wavBytes);
-      const results = await Promise.all(targets.map((p) => callSttProvider(audioBase64, p, phrase)));
+      const results = await Promise.all(targets.map((p) => callSttProvider(audioBase64, p, phrase, ctrl.signal)));
+      if (st.runSeq !== seq || !st.asrOpen) return;
       st.results = results;
       st.asrStatus = 'idle';
       st.asrNotice = results.every((r) => r.ok) ? '合成环回 ASR 测试完成' : '';
-      renderAsrPanelBody(panelEl, device, ctx);
+      syncLivePanel(panelEl, device, ctx);
     } catch (err) {
+      if (st.runSeq !== seq || !st.asrOpen) return;
       st.asrStatus = 'idle';
       st.asrNotice = '';
       st.asrError = err?.message || '合成环回测试失败';
-      renderAsrPanelBody(panelEl, device, ctx);
+      syncLivePanel(panelEl, device, ctx);
+    } finally {
+      if (st.abortController === ctrl) st.abortController = null;
     }
   }
 
@@ -745,11 +729,34 @@
     return details;
   }
 
+  function stopDevice(deviceId, { dispose = false } = {}) {
+    const key = String(deviceId || '').trim() || '_default';
+    const st = deviceStates.get(key);
+    if (!st) return;
+    abortInFlight(st);
+    st.asrStatus = 'idle';
+    st.asrNotice = '';
+    if (dispose) {
+      revokeAudioUrl(st);
+      deviceStates.delete(key);
+    }
+  }
+
+  function stopAll() {
+    for (const [key, st] of deviceStates.entries()) {
+      abortInFlight(st);
+      st.asrStatus = 'idle';
+      st.asrNotice = '';
+      st.asrOpen = false;
+      revokeAudioUrl(st);
+      deviceStates.set(key, st);
+    }
+  }
+
   function toggleAsrTest(deviceId) {
     const st = getState(deviceId);
     if (st.asrOpen) {
-      stopRecorderCleanup(st);
-      st.asrStatus = 'idle';
+      stopDevice(deviceId);
       st.asrOpen = false;
     } else {
       st.asrOpen = true;
@@ -763,23 +770,14 @@
 
   function isInteractiveBusy() {
     for (const st of deviceStates.values()) {
-      if (st.asrStatus === 'recording' || st.asrStatus === 'running') return true;
+      if (st.asrStatus === 'requesting' || st.asrStatus === 'recording' || st.asrStatus === 'running') return true;
     }
     const active = document.activeElement;
     return Boolean(active && active.closest?.('[data-device-asr-test-panel]'));
   }
 
   window.DeviceTelemetryUi = {
-    DEFAULT_ASR_TEST_PHRASE,
-    formatMs,
-    computeCharAccuracy,
-    resampleMono,
-    encodePcm16Wav,
-    readWavDurationMs,
-    toggleAsrTest,
-    isAsrTestOpen,
-    isInteractiveBusy,
-    buildAsrTestPanel,
-    buildTelemetrySection,
+    DEFAULT_ASR_TEST_PHRASE, formatMs, computeCharAccuracy, resampleMono, encodePcm16Wav, readWavDurationMs,
+    toggleAsrTest, isAsrTestOpen, isInteractiveBusy, stopDevice, stopAll, buildAsrTestPanel, buildTelemetrySection,
   };
 })();

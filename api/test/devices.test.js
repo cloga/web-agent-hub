@@ -1144,6 +1144,70 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
   assert.equal(dev.diagnostics.e2eTelemetry.byTtsProvider.volcengine.streamedCount, 2);
   assert.equal(dev.diagnostics.e2eTelemetry.recent.length, 1);
   assert.equal('rawTranscript' in dev.diagnostics.e2eTelemetry.recent[0], false);
+
+  // Verify get_diagnostics RPC commandResults preserve sanitized e2eTelemetry and strip raw PII
+  const { handleGetDeviceCommandResult } = require('../src/functions/devices');
+  const prevSecret = process.env.HUB_SESSION_SECRET;
+  const prevMembers = process.env.HUB_MEMBERS_JSON;
+  const prevHostTokens = process.env.HUB_HOST_TOKENS_JSON;
+  process.env.HUB_SESSION_SECRET = 'diag-e2e-rpc-secret-0123456789abcd';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', displayName: 'Owner', role: 'owner', passcode: 'pass' }]);
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ 'dell-relay': 'tok-relay', 'agent-host': 'tok-agent' });
+  resetStoreForTest(store);
+  try {
+    const ownerSession = await store.createSession({ memberId: 'owner', hostId: 'agent-host', title: 'Diag Check' });
+    const cmdRes = await handlePostDeviceCommand({
+      headers: { 'x-hub-host-token': 'tok-agent' },
+      params: { deviceId: 'stackchan-dell' },
+      json: async () => ({ sessionId: ownerSession.sessionId, action: 'get_diagnostics', payload: { asrLimit: 5, logLimit: 5 } }),
+    });
+    assert.equal(cmdRes.status, 202);
+    const commandId = cmdRes.jsonBody.command.commandId;
+    await handlePostDeviceHeartbeat({
+      headers: { 'x-hub-host-token': 'tok-relay' },
+      json: async () => ({
+        deviceId: 'stackchan-dell',
+        role: 'relay',
+        lanUrl: 'http://192.168.1.50:18790',
+        commandResults: [{
+          commandId,
+          action: 'get_diagnostics',
+          ok: true,
+          diagnostics: {
+            audioFrontend: { highpassHz: 80, denoiseAvailable: true, denoiseBackend: 'gtcrn', vadAvailable: true, vadBackend: 'silero' },
+            e2eTelemetry: {
+              summary: {
+                total: 2, ok: 2, failed: 0, streamedCount: 1, toolTurnCount: 1,
+                series: { ttfaMs: { count: 2, p50: 780, p90: 1120, avg: 950 } },
+                byModel: { 'gpt-5-mini': { model: 'gpt-5-mini', total: 2, ok: 2, failed: 0 } },
+                byTtsProvider: { volcengine: { provider: 'volcengine', total: 2, ok: 2, failed: 0, streamedCount: 1 } },
+                recent: [{ ts: '2026-12-28T04:59:55.000Z', ok: true, model: 'gpt-5-mini', ttfaMs: 780, rawPrompt: 'STRIP_ME' }],
+              },
+              recent: [{ ts: '2026-12-28T04:59:55.000Z', ok: true, model: 'gpt-5-mini', ttfaMs: 780, secretReply: 'STRIP_ME_TOO' }],
+            },
+            recentLogs: [{ ts: '2026-12-28T04:59:55.000Z', level: 'info', message: 'turn ok' }],
+          },
+        }],
+      }),
+    });
+    const diagRes = await handleGetDeviceCommandResult({
+      headers: { 'x-hub-host-token': 'tok-agent' },
+      params: { deviceId: 'stackchan-dell', commandId },
+      url: `http://localhost/api/devices/stackchan-dell/commands/${commandId}?sessionId=${ownerSession.sessionId}`,
+    });
+    assert.equal(diagRes.status, 200);
+    assert.equal(diagRes.jsonBody.status, 'completed');
+    assert.equal(diagRes.jsonBody.result.diagnostics.e2eTelemetry.summary.total, 2);
+    assert.equal(diagRes.jsonBody.result.diagnostics.e2eTelemetry.summary.series.ttfaMs.p50, 780);
+    assert.equal('rawPrompt' in diagRes.jsonBody.result.diagnostics.e2eTelemetry.summary.recent[0], false);
+    assert.equal(diagRes.jsonBody.result.diagnostics.e2eTelemetry.recent.length, 1);
+    assert.equal('secretReply' in diagRes.jsonBody.result.diagnostics.e2eTelemetry.recent[0], false);
+  } finally {
+    resetStoreForTest(null);
+    if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET; else process.env.HUB_SESSION_SECRET = prevSecret;
+    if (prevMembers === undefined) delete process.env.HUB_MEMBERS_JSON; else process.env.HUB_MEMBERS_JSON = prevMembers;
+    if (prevHostTokens === undefined) delete process.env.HUB_HOST_TOKENS_JSON; else process.env.HUB_HOST_TOKENS_JSON = prevHostTokens;
+  }
 });
 
 
