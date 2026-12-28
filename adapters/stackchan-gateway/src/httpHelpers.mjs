@@ -215,14 +215,43 @@ function notifyOtaTransferState() {
   }
 }
 
+const OTA_DOWNLOAD_SIG_TTL_MS = 15 * 60 * 1000;
+
+function isPrivateOrLoopbackHostname(hostname) {
+  const clean = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!clean) return false;
+  if (clean === 'localhost') return true;
+  return isPrivateOrLoopbackAddress(clean);
+}
+
+export function signOtaDownloadParams(otaToken, { nowMs = Date.now(), ttlMs = OTA_DOWNLOAD_SIG_TTL_MS } = {}) {
+  if (typeof otaToken !== 'string' || !otaToken) return '';
+  const exp = Math.floor((nowMs + ttlMs) / 1000);
+  const sig = crypto.createHmac('sha256', otaToken).update(`ota-app-bin:${exp}`).digest('hex').slice(0, 32);
+  return `exp=${exp}&sig=${sig}`;
+}
+
+export function verifyOtaDownloadSignature(reqUrl, otaToken, { nowMs = Date.now() } = {}) {
+  if (!reqUrl || typeof otaToken !== 'string' || !otaToken) return false;
+  const rawExp = String(reqUrl.searchParams.get('exp') || '').trim();
+  const sig = String(reqUrl.searchParams.get('sig') || '').trim().toLowerCase();
+  if (!/^\d{10,12}$/.test(rawExp) || !/^[0-9a-f]{32}$/.test(sig)) return false;
+  const exp = Number(rawExp);
+  const nowSec = Math.floor(nowMs / 1000);
+  if (!Number.isSafeInteger(exp) || exp < nowSec || exp > nowSec + 24 * 60 * 60) return false;
+  const expected = crypto.createHmac('sha256', otaToken).update(`ota-app-bin:${exp}`).digest('hex').slice(0, 32);
+  return safeTokenEqual(sig, expected);
+}
+
 export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) {
   const logger = otaConfig.logger === undefined ? console : otaConfig.logger;
   const method = String(req.method || 'GET').toUpperCase();
   const client = formatClientAddr(req);
   // xiaozhi-esp32 Ota::Upgrade() performs a plain GET without Device-Id or Authorization headers.
-  // Allow private LAN / loopback downloads directly for the public open-source binary; require otaToken on public IPs.
+  // Allow private LAN / loopback downloads directly, or valid short-lived HMAC-signed URLs / otaToken on public IPs.
   const isPrivateClient = isPrivateOrLoopbackAddress(req.socket?.remoteAddress);
-  if (!isPrivateClient && !checkOtaRequestAuth(req, res, reqUrl, {
+  const hasValidSig = verifyOtaDownloadSignature(reqUrl, otaConfig.otaToken || '');
+  if (!isPrivateClient && !hasValidSig && !checkOtaRequestAuth(req, res, reqUrl, {
     otaToken: otaConfig.otaToken || '',
     allowedMacSet: new Set(),
     logger,
@@ -335,7 +364,12 @@ export async function handleXiaozhiOtaRequest(req, res, reqUrl, {
     const cached = getCachedFirmware();
     if (cached?.version && cached?.filePath && httpOrigin) {
       effFwVersion = cached.version;
-      effFwUrl = `${httpOrigin}/xiaozhi/ota/app.bin`;
+      let needsSig = !isPrivateOrLoopbackAddress(req.socket?.remoteAddress);
+      if (!needsSig) {
+        try { needsSig = !isPrivateOrLoopbackHostname(new URL(httpOrigin).hostname); } catch { /* ignore */ }
+      }
+      const sigQuery = otaToken && needsSig ? signOtaDownloadParams(otaToken) : '';
+      effFwUrl = `${httpOrigin}/xiaozhi/ota/app.bin${sigQuery ? `?${sigQuery}` : ''}`;
     }
   }
   const firmware = buildOtaFirmwarePayload({ version, firmwareVersion: effFwVersion, firmwareUrl: effFwUrl, firmwareForce });
@@ -343,7 +377,8 @@ export async function handleXiaozhiOtaRequest(req, res, reqUrl, {
   const deviceId = sanitizeLogField(req.headers['device-id'] || '', 32);
   const curTag = bodyMeta.currentVersion ? ` cur=${bodyMeta.currentVersion}` : '';
   const bodyTag = method === 'POST' && bodyMeta.bytes > 0 ? ` reqBytes=${bodyMeta.bytes}` : '';
-  logger?.log?.(`[stackchan-ota] check ${method} /xiaozhi/ota/ from=${client}${deviceId ? ` device=${deviceId}` : ''}${curTag}${bodyTag} -> fw=${firmware.version}${firmware.url ? ` url=${firmware.url}` : ''}`);
+  const loggedUrl = firmware.url ? firmware.url.split('?')[0] : '';
+  logger?.log?.(`[stackchan-ota] check ${method} /xiaozhi/ota/ from=${client}${deviceId ? ` device=${deviceId}` : ''}${curTag}${bodyTag} -> fw=${firmware.version}${loggedUrl ? ` url=${loggedUrl}` : ''}`);
   return sendJson(res, 200, {
     websocket: { url: wsUrl, token: deviceToken },
     server_time: { timestamp: Date.now(), timezone_offset: -new Date().getTimezoneOffset() },
