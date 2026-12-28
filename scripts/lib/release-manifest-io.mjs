@@ -225,84 +225,99 @@ export function resolveLocalArtifactPath(localDir, realLocalDir, adapter, declar
 export async function fetchRemoteBytes(url, { fetchImpl, timeoutMs, maxRedirects }) {
   let currentUrl = url;
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      const timeoutError = new Error(`timed out after ${timeoutMs}ms`);
+      timeoutError.name = 'TimeoutError';
+      controller.abort(timeoutError);
+    }, timeoutMs);
     let response;
     try {
-      response = await fetchImpl(currentUrl, {
-        method: 'GET',
-        cache: 'no-store',
-        redirect: 'manual',
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } catch (error) {
-      const detail = error?.name === 'TimeoutError'
-        ? `timed out after ${timeoutMs}ms`
-        : (error?.message || String(error));
-      throw new Error(`Failed to fetch ${currentUrl}: ${detail}`);
-    }
-
-    if (!response || typeof response.status !== 'number') {
-      throw new Error(`Invalid HTTP response object while fetching ${currentUrl}`);
-    }
-
-    if (response.url) {
-      let reported;
       try {
-        reported = new URL(response.url, currentUrl);
-      } catch {
-        throw new Error(`Invalid response URL reported for ${currentUrl}: ${response.url}`);
+        response = await fetchImpl(currentUrl, {
+          method: 'GET',
+          cache: 'no-store',
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+      } catch (error) {
+        const detail = (error?.name === 'TimeoutError' || controller.signal.reason?.name === 'TimeoutError')
+          ? `timed out after ${timeoutMs}ms`
+          : (error?.message || String(error));
+        throw new Error(`Failed to fetch ${currentUrl}: ${detail}`);
       }
-      if (reported.protocol !== 'https:') {
-        throw new Error(`Refused redirect to non-HTTPS URL: ${reported.toString()}`);
-      }
-      if (reported.username || reported.password) {
-        throw new Error(`Refused redirect with embedded credentials: ${reported.toString()}`);
-      }
-    }
 
-    if (REDIRECT_STATUSES.has(response.status)) {
-      const location = typeof response.headers?.get === 'function'
-        ? response.headers.get('location')
-        : (response.headers?.location || response.headers?.Location || '');
-      if (!location) {
-        throw new Error(`HTTP ${response.status} redirect missing Location header for ${currentUrl}`);
+      if (!response || typeof response.status !== 'number') {
+        throw new Error(`Invalid HTTP response object while fetching ${currentUrl}`);
       }
-      let nextUrl;
+
+      if (response.url) {
+        let reported;
+        try {
+          reported = new URL(response.url, currentUrl);
+        } catch {
+          response.body?.cancel?.().catch(() => {});
+          throw new Error(`Invalid response URL reported for ${currentUrl}: ${response.url}`);
+        }
+        if (reported.protocol !== 'https:') {
+          response.body?.cancel?.().catch(() => {});
+          throw new Error(`Refused redirect to non-HTTPS URL: ${reported.toString()}`);
+        }
+        if (reported.username || reported.password) {
+          response.body?.cancel?.().catch(() => {});
+          throw new Error(`Refused redirect with embedded credentials: ${reported.toString()}`);
+        }
+      }
+
+      if (REDIRECT_STATUSES.has(response.status)) {
+        response.body?.cancel?.().catch(() => {});
+        const location = typeof response.headers?.get === 'function'
+          ? response.headers.get('location')
+          : (response.headers?.location || response.headers?.Location || '');
+        if (!location) {
+          throw new Error(`HTTP ${response.status} redirect missing Location header for ${currentUrl}`);
+        }
+        let nextUrl;
+        try {
+          nextUrl = new URL(location, currentUrl);
+        } catch {
+          throw new Error(`HTTP ${response.status} redirect has invalid Location header: ${location}`);
+        }
+        if (nextUrl.protocol !== 'https:') {
+          throw new Error(`Refused redirect to non-HTTPS URL: ${nextUrl.toString()}`);
+        }
+        if (nextUrl.username || nextUrl.password) {
+          throw new Error(`Refused redirect with embedded credentials: ${nextUrl.toString()}`);
+        }
+        if (hop >= maxRedirects) {
+          throw new Error(`Too many redirects (> ${maxRedirects}) while fetching ${url}`);
+        }
+        currentUrl = nextUrl.toString();
+        continue;
+      }
+
+      if (response.status !== 200) {
+        response.body?.cancel?.().catch(() => {});
+        throw new Error(`Expected HTTP 200 for ${currentUrl}, got HTTP ${response.status}`);
+      }
+
+      let arrayBuffer;
       try {
-        nextUrl = new URL(location, currentUrl);
-      } catch {
-        throw new Error(`HTTP ${response.status} redirect has invalid Location header: ${location}`);
+        arrayBuffer = await response.arrayBuffer();
+      } catch (error) {
+        const detail = (error?.name === 'TimeoutError' || controller.signal.reason?.name === 'TimeoutError')
+          ? `timed out after ${timeoutMs}ms`
+          : (error?.message || String(error));
+        throw new Error(`Failed to read response body for ${currentUrl}: ${detail}`);
       }
-      if (nextUrl.protocol !== 'https:') {
-        throw new Error(`Refused redirect to non-HTTPS URL: ${nextUrl.toString()}`);
-      }
-      if (nextUrl.username || nextUrl.password) {
-        throw new Error(`Refused redirect with embedded credentials: ${nextUrl.toString()}`);
-      }
-      if (hop >= maxRedirects) {
-        throw new Error(`Too many redirects (> ${maxRedirects}) while fetching ${url}`);
-      }
-      currentUrl = nextUrl.toString();
-      continue;
+      return {
+        bytes: Buffer.from(arrayBuffer),
+        finalUrl: currentUrl,
+        status: response.status,
+      };
+    } finally {
+      clearTimeout(timer);
     }
-
-    if (response.status !== 200) {
-      throw new Error(`Expected HTTP 200 for ${currentUrl}, got HTTP ${response.status}`);
-    }
-
-    let arrayBuffer;
-    try {
-      arrayBuffer = await response.arrayBuffer();
-    } catch (error) {
-      const detail = error?.name === 'TimeoutError'
-        ? `timed out after ${timeoutMs}ms`
-        : (error?.message || String(error));
-      throw new Error(`Failed to read response body for ${currentUrl}: ${detail}`);
-    }
-    return {
-      bytes: Buffer.from(arrayBuffer),
-      finalUrl: currentUrl,
-      status: response.status,
-    };
   }
   throw new Error(`Too many redirects (> ${maxRedirects}) while fetching ${url}`);
 }
