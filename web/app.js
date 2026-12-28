@@ -2612,6 +2612,7 @@
       attachmentDrafts.invalidate(sessionId);
       if (state.activeSessionId === sessionId) {
         state.activeSessionId = null; globalThis.__hubActiveSessionId = '';
+        window.DeviceControlUi?.syncActiveSession?.('');
         state.pendingAttachments = attachmentDrafts.get(null);
         renderPendingAttachments();
         renderCopilotQuota();
@@ -4382,7 +4383,7 @@
       favorites: hubFavorites.renderSection(isMachineViewActive ? activeSession : null, hasActiveFavorite),
       'game-room': gameNavSec,
       rooms: roomSec,
-      machines: machinesSec, devices: window.DeviceControlUi?.renderSection?.({ createSidebarSection, createSidebarAddButton, renderSessions, selectSession }),
+      machines: machinesSec, devices: window.DeviceControlUi?.renderSection?.({ createSidebarSection, createSidebarAddButton, renderSessions }),
     })) {
       els.sessionList.appendChild(section);
     }
@@ -13457,6 +13458,7 @@
 
   globalThis.HubTodayView?.init({ selectSession, toggleSidebar, openWorkOrderDetail });
   globalThis.HubPhoneAlertGate?.bindServiceWorkerFocus?.((sid) => selectSession(sid));
+  window.DeviceControlUi?.setSessionHandler?.(selectSession);
   window.CloudAgentUi.bindAdminAdapterControls(els);
   startFrontendVersionChecks();
   bootstrap().catch((err) => showBootError(err && err.message));

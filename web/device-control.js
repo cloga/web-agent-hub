@@ -296,6 +296,7 @@
     if (isBusy || !device?.deviceId) return;
     isBusy = true;
     renderPopover();
+    renderSessionBar();
     try {
       const res = await fetch(`/api/devices/${encodeURIComponent(device.deviceId)}/command`, {
         method: 'POST',
@@ -436,6 +437,7 @@
       makeSelect('data-device-compute-select', '算力节点', computeOpts, binding.hostId, (val) => {
         updateDraft({ hostId: val, model: '', sessionId: '' });
         renderPopover();
+        renderSessionBar();
       }),
     );
     grid.appendChild(computeRow);
@@ -596,6 +598,7 @@
       if (pendingDeleteDeviceId !== device.deviceId) {
         pendingDeleteDeviceId = device.deviceId;
         renderPopover();
+        renderSessionBar();
         return;
       }
       deleteDeviceById(device);
@@ -663,7 +666,11 @@
       feedbackKind,
       onCapture: () => sendCommand(device, 'capture_photo', { sessionId: sid, uploadToHub: true }, '已发送拍照指令'),
       onSpeak: () => sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令'),
-      onToggleSettings: () => { sessionDrawerDeviceId = drawerOpen ? '' : device.deviceId; renderSessionBar(); },
+      onToggleSettings: () => {
+        pendingDeleteDeviceId = '';
+        sessionDrawerDeviceId = drawerOpen ? '' : device.deviceId;
+        renderSessionBar();
+      },
       renderDrawerCard: () => renderDeviceCard(device, { embedded: true }),
     }));
   }
@@ -673,8 +680,13 @@
     if (next !== activeChatSessionId) {
       activeChatSessionId = next;
       sessionDrawerDeviceId = '';
+      pendingDeleteDeviceId = '';
     }
     renderSessionBar();
+  }
+
+  function setSessionHandler(fn) {
+    if (typeof fn === 'function') selectSessionFn = fn;
   }
 
   function renderPopover() {
@@ -771,7 +783,12 @@
   }
 
   function close() {
-    if (!isOpen) return;
+    if (!isOpen) {
+      sessionDrawerDeviceId = '';
+      pendingDeleteDeviceId = '';
+      renderSessionBar();
+      return;
+    }
     isOpen = false; focusSetupOnOpen = false; activeFilterKind = ''; activeFilterDeviceId = ''; pendingDeleteDeviceId = '';
     renderPopover();
     renderSessionBar();
@@ -787,7 +804,7 @@
   }
 
   window.DeviceControlUi = {
-    refresh, open, close, renderSection, syncActiveSession, getDevices: () => devices.slice(),
+    refresh, open, close, renderSection, syncActiveSession, setSessionHandler, getDevices: () => devices.slice(),
     buildStackChanSetupPrompt: (...a) => window.DeviceWorkspaceUi?.buildStackChanSetupPrompt?.(...a) || '',
     buildCameraSetupPrompt: (...a) => window.DeviceWorkspaceUi?.buildCameraSetupPrompt?.(...a) || '',
   };

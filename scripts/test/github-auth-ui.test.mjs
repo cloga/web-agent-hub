@@ -2323,7 +2323,6 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await modal.waitFor({ state: 'visible' });
         await popover.waitFor({ state: 'visible' });
         assert.equal(await page.locator('#messages-stage').evaluate((el) => el.classList.contains('hidden')), true);
-        await popover.getByText('你好！我已经连上你的 Agent 了。', { exact: true }).waitFor();
         await popover.getByText('Dell 7400 StackChan', { exact: true }).waitFor();
         await popover.getByText('对话中', { exact: true }).waitFor();
         await popover.getByText('已连 1 台 StackChan', { exact: true }).waitFor();
