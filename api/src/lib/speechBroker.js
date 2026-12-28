@@ -23,6 +23,21 @@ const ALLOWED_OUTPUT_FORMATS = Object.freeze({
   volcengine: Object.freeze(['mp3', 'wav', 'pcm', 'ogg_opus']),
 });
 
+const OUTPUT_FORMAT_ALIASES = Object.freeze({
+  opus: Object.freeze({
+    azure: 'ogg-16khz-16bit-mono-opus',
+    volcengine: 'ogg_opus',
+  }),
+});
+
+function resolveProviderOutputFormat(outputFormat, provider) {
+  const trimmed = String(outputFormat || '').trim();
+  if (!trimmed) return '';
+  const alias = OUTPUT_FORMAT_ALIASES[trimmed.toLowerCase()];
+  if (alias && alias[provider]) return alias[provider];
+  return trimmed;
+}
+
 const AZURE_FORMAT_CONTENT_TYPE = Object.freeze({
   'audio-16khz-32kbitrate-mono-mp3': 'audio/mpeg',
   'audio-16khz-64kbitrate-mono-mp3': 'audio/mpeg',
@@ -197,7 +212,8 @@ function parseVolcengineSpeedRatio(rate) {
 }
 
 async function synthesizeWithAzure({ text, voice, lang, style, rate, outputFormat }, config, fetchImpl, timeoutMs) {
-  const format = outputFormat && ALLOWED_OUTPUT_FORMATS.azure.includes(outputFormat) ? outputFormat : DEFAULT_AZURE_TTS_FORMAT;
+  const resolvedFormat = resolveProviderOutputFormat(outputFormat, 'azure');
+  const format = resolvedFormat && ALLOWED_OUTPUT_FORMATS.azure.includes(resolvedFormat) ? resolvedFormat : DEFAULT_AZURE_TTS_FORMAT;
   const resolvedVoice = voice && /^[a-z]{2,3}-[A-Z]{2}-/i.test(voice) ? voice : config.azure.defaultVoice;
   const ssml = buildAzureSsml(text, {
     voice: resolvedVoice,
@@ -222,8 +238,9 @@ async function synthesizeWithAzure({ text, voice, lang, style, rate, outputForma
 }
 
 async function synthesizeWithVolcengine({ text, voice, rate, outputFormat }, config, fetchImpl, timeoutMs) {
-  const encoding = outputFormat && ALLOWED_OUTPUT_FORMATS.volcengine.includes(outputFormat)
-    ? outputFormat
+  const resolvedEncoding = resolveProviderOutputFormat(outputFormat, 'volcengine');
+  const encoding = resolvedEncoding && ALLOWED_OUTPUT_FORMATS.volcengine.includes(resolvedEncoding)
+    ? resolvedEncoding
     : DEFAULT_VOLCENGINE_TTS_FORMAT;
   const resolvedVoice = voice && !/^[a-z]{2,3}-[A-Z]{2}-.*Neural$/i.test(voice)
     ? voice
@@ -276,8 +293,9 @@ async function synthesizeSpeech(
   if (safeFormat) {
     const reqProvider = String(provider || 'auto').trim().toLowerCase() || 'auto';
     const valid = reqProvider === 'auto'
-      ? ALLOWED_OUTPUT_FORMATS.azure.includes(safeFormat) || ALLOWED_OUTPUT_FORMATS.volcengine.includes(safeFormat)
-      : ALLOWED_OUTPUT_FORMATS[reqProvider].includes(safeFormat);
+      ? ALLOWED_OUTPUT_FORMATS.azure.includes(resolveProviderOutputFormat(safeFormat, 'azure'))
+        || ALLOWED_OUTPUT_FORMATS.volcengine.includes(resolveProviderOutputFormat(safeFormat, 'volcengine'))
+      : ALLOWED_OUTPUT_FORMATS[reqProvider].includes(resolveProviderOutputFormat(safeFormat, reqProvider));
     if (!valid) return fail(400, 'INVALID_OUTPUT_FORMAT', 'Unsupported outputFormat.');
   }
 

@@ -15,7 +15,7 @@ export function buildVoiceTurnPrompt(transcript, { enabled = true } = {}) {
   return `${VOICE_TURN_PROMPT_PREFIX}\n\n用户语音：${clean}`;
 }
 
-export function splitCompletedStreamingSentences(buffer) {
+export function splitCompletedStreamingSentences(buffer, { earlySplit = false, earlyMinChars = 12 } = {}) {
   const text = String(buffer || '');
   if (!text) return { readyRaw: '', remainder: '' };
 
@@ -25,10 +25,22 @@ export function splitCompletedStreamingSentences(buffer) {
     return { readyRaw: '', remainder: text };
   }
 
+  const safeEarlyMinChars = Math.max(1, Math.floor(Number(earlyMinChars) || 12));
   let cutIndex = -1;
+  let earlyCutIndex = -1;
   let lineStart = 0;
+  let inCodeFence = false;
   for (let i = 0; i < text.length; i += 1) {
+    if (text.startsWith('```', i)) {
+      inCodeFence = !inCodeFence;
+      i += 2;
+      continue;
+    }
     const ch = text[i];
+    if (inCodeFence) {
+      if (ch === '\n') lineStart = i + 1;
+      continue;
+    }
     if (ch === '。' || ch === '！' || ch === '？' || ch === '!' || ch === '?') {
       cutIndex = i + 1;
     } else if (ch === '.' && i + 1 < text.length && /\s/.test(text[i + 1])) {
@@ -39,13 +51,26 @@ export function splitCompletedStreamingSentences(buffer) {
         cutIndex = i + 1;
       }
       lineStart = i + 1;
+    } else if (earlySplit && earlyCutIndex === -1 && cutIndex === -1) {
+      const isClausePunct =
+        ch === '，' ||
+        ch === '；' ||
+        ch === '：' ||
+        ((ch === ';' || ch === ':' || ch === ',') && i + 1 < text.length && /\s/.test(text[i + 1]));
+      if (isClausePunct) {
+        const prefix = text.slice(0, i).trim();
+        if (prefix.length >= safeEarlyMinChars && /[\p{L}\p{N}]/u.test(prefix)) {
+          earlyCutIndex = i + 1;
+        }
+      }
     }
   }
 
-  if (cutIndex <= 0) return { readyRaw: '', remainder: text };
+  const finalCut = cutIndex > 0 ? cutIndex : earlyCutIndex;
+  if (finalCut <= 0) return { readyRaw: '', remainder: text };
   return {
-    readyRaw: text.slice(0, cutIndex),
-    remainder: text.slice(cutIndex),
+    readyRaw: text.slice(0, finalCut),
+    remainder: text.slice(finalCut),
   };
 }
 
@@ -59,7 +84,7 @@ export function createStreamingSpeaker({
   speechProvider = null,
   audioCodec = null,
   downlinkPacing = true,
-  downlinkPrebufferFrames = 6,
+  downlinkPrebufferFrames = 3,
   hardwareCtrl = null,
   lastDiagnostics = null,
   logger = console,
@@ -318,7 +343,9 @@ export function createStreamingSpeaker({
     epochRawReceived += delta.length;
     epochFullText += delta;
     pendingRaw += delta;
-    const { readyRaw, remainder } = splitCompletedStreamingSentences(pendingRaw);
+    const { readyRaw, remainder } = splitCompletedStreamingSentences(pendingRaw, {
+      earlySplit: spokenSentences === 0 && queue.length === 0 && inFlightCount === 0,
+    });
     if (readyRaw) {
       pendingRaw = remainder;
       enqueueRawChunk(readyRaw);

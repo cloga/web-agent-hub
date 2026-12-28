@@ -273,6 +273,63 @@ test('createAutoListenVad detects speech->silence via PCM RMS, skips ffmpeg on D
   assert.equal(noSpeechReason, 'no_speech');
 });
 
+test('low-latency defaults: sendDownlinkAudio prebuffer=3 frames and createAutoListenVad silenceDurationMs=550ms', async () => {
+  // 1. Default prebufferFrames is 3 (180ms at 60ms/frame): first 3 burst, frames 4..5 pace at 60ms, drain=180ms
+  const packets = Array.from({ length: 5 }, (_, i) => Buffer.from([0x18, i]));
+  const sleeps = [];
+  let fakeNow = 1000;
+  const dlDevice = {
+    audioFormat: 'opus',
+    audioFrameDurationMs: 60,
+    protocolVersion: 1,
+    usesStackChanFrames: false,
+    conn: { readyState: 'open', sendBinary: () => {} },
+  };
+  await sendDownlinkAudio(dlDevice, Buffer.alloc(0), {
+    preparedPackets: packets,
+    pacing: true,
+    nowImpl: () => fakeNow,
+    sleepImpl: async (ms) => {
+      sleeps.push(ms);
+      fakeNow += ms;
+    },
+  });
+  assert.deepEqual(sleeps, [60, 60, 180], 'default prebufferFrames should be 3 (180ms drain)');
+
+  // 2. Default VAD silenceDurationMs is 550ms: 8 DTX frames (480ms) stays active; +2 DTX frames (600ms >= 550ms) ends
+  const loudPcm = makePcm16Tone(5000, 960);
+  const vadDevice = { audioFormat: 'opus', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60, audioChunks: [] };
+  const speechFrame = Buffer.alloc(40, 0xaa);
+  const dtxFrame = Buffer.from([0xf8, 0x00, 0x01]);
+  let endedReason = null;
+  const vad = createAutoListenVad({
+    device: vadDevice,
+    audioCodec: { decodeOpusToPcm16: async () => loudPcm },
+    windowFrames: 2,
+    minSpeechFrames: 2,
+    noSpeechTimeoutMs: 5000,
+    onSpeechEnd: (reason) => { endedReason = reason; },
+  });
+  vad.start();
+  vadDevice.audioChunks.push(speechFrame, speechFrame);
+  vad.onFrame();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(vad.hasSpeech(), true);
+
+  // 8 frames = 480ms < 550ms -> still active
+  for (let i = 0; i < 8; i += 1) vadDevice.audioChunks.push(dtxFrame);
+  vad.onFrame();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(endedReason, null, '480ms silence should not end before 550ms default');
+
+  // +2 frames = 600ms >= 550ms -> triggers 'silence'
+  vadDevice.audioChunks.push(dtxFrame, dtxFrame);
+  vad.onFrame();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(endedReason, 'silence', '600ms silence should trigger 550ms default');
+  vad.stop();
+});
+
 test('xiaozhi-esp32 /ws v1 end-to-end: raw Opus downlink, auto-mode VAD -> WAV STT, and staged echo/stt_only/agent modes', async (t) => {
   const loudPcm = makePcm16Tone(6000, 960);
   const quietPcm = Buffer.alloc(960 * 2);
