@@ -267,10 +267,30 @@ export function createHubSpeechProvider({
   };
   const defaultMaxSpeakers = clampMaxSpeakers(maxSpeakers, 4);
   let activeProvider = HUB_SPEECH_PROVIDERS.includes(initialProvider) ? initialProvider : 'auto';
+  let activeAsrProvider = activeProvider;
+  let activeTtsProvider = activeProvider;
   let activeVoice = String(ttsVoice || '').trim();
+  let lastAsrProvider = '';
+  let lastTtsProvider = '';
 
   function getProvider() {
     return activeProvider;
+  }
+
+  function getAsrProvider() {
+    return activeAsrProvider;
+  }
+
+  function getTtsProvider() {
+    return activeTtsProvider;
+  }
+
+  function getLastAsrProvider() {
+    return lastAsrProvider;
+  }
+
+  function getLastTtsProvider() {
+    return lastTtsProvider;
   }
 
   function getVoice() {
@@ -286,17 +306,46 @@ export function createHubSpeechProvider({
     return { ok: true, voice: activeVoice };
   }
 
-  function setProvider(next, { voice } = {}) {
-    const normalized = String(next || '').trim().toLowerCase();
-    if (!HUB_SPEECH_PROVIDERS.includes(normalized)) {
+  function setProvider(next, { voice, asrProvider, ttsProvider } = {}) {
+    const hasNext = next !== undefined && next !== null && String(next).trim() !== '';
+    const hasAsr = asrProvider !== undefined && asrProvider !== null && String(asrProvider).trim() !== '';
+    const hasTts = ttsProvider !== undefined && ttsProvider !== null && String(ttsProvider).trim() !== '';
+    if (!hasNext && !hasAsr && !hasTts) {
       return { ok: false, error: `provider must be one of: ${HUB_SPEECH_PROVIDERS.join(', ')}.` };
+    }
+    const normNext = hasNext ? String(next).trim().toLowerCase() : '';
+    const normAsr = hasAsr ? String(asrProvider).trim().toLowerCase() : '';
+    const normTts = hasTts ? String(ttsProvider).trim().toLowerCase() : '';
+    if (hasNext && !HUB_SPEECH_PROVIDERS.includes(normNext)) {
+      return { ok: false, error: `provider must be one of: ${HUB_SPEECH_PROVIDERS.join(', ')}.` };
+    }
+    if (hasAsr && !HUB_SPEECH_PROVIDERS.includes(normAsr)) {
+      return { ok: false, error: `asrProvider must be one of: ${HUB_SPEECH_PROVIDERS.join(', ')}.` };
+    }
+    if (hasTts && !HUB_SPEECH_PROVIDERS.includes(normTts)) {
+      return { ok: false, error: `ttsProvider must be one of: ${HUB_SPEECH_PROVIDERS.join(', ')}.` };
     }
     if (voice !== undefined) {
       const voiceRes = setVoice(voice);
       if (!voiceRes.ok) return voiceRes;
     }
-    activeProvider = normalized;
-    return { ok: true, provider: activeProvider, ...(voice !== undefined ? { voice: activeVoice } : {}) };
+    if (hasNext) {
+      activeProvider = normNext;
+      if (!hasAsr) activeAsrProvider = normNext;
+      if (!hasTts) activeTtsProvider = normNext;
+    }
+    if (hasAsr) activeAsrProvider = normAsr;
+    if (hasTts) activeTtsProvider = normTts;
+    if (!hasNext) {
+      activeProvider = activeAsrProvider === activeTtsProvider ? activeAsrProvider : activeTtsProvider;
+    }
+    return {
+      ok: true,
+      provider: activeProvider,
+      asrProvider: activeAsrProvider,
+      ttsProvider: activeTtsProvider,
+      ...(voice !== undefined ? { voice: activeVoice } : {}),
+    };
   }
 
   function buildHeaders(extra = {}) {
@@ -313,7 +362,7 @@ export function createHubSpeechProvider({
       contentType = 'audio/wav; codecs=audio/pcm; samplerate=16000',
       lang = '',
       language = lang || sttLanguage,
-      provider = activeProvider,
+      provider = activeAsrProvider,
       diarization: useDiarization = defaultDiarization,
       maxSpeakers: reqMaxSpeakers = defaultMaxSpeakers,
     } = {},
@@ -360,13 +409,15 @@ export function createHubSpeechProvider({
       : 0;
     const formattedText =
       typeof data?.formattedText === 'string' && data.formattedText.trim() ? data.formattedText : text;
+    const resolvedSttProvider = String(data?.provider || provider || '').trim();
+    if (resolvedSttProvider) lastAsrProvider = resolvedSttProvider;
     return {
       text,
       confidence: data?.confidence ?? null,
       segments,
       speakerCount,
       formattedText,
-      provider: data?.provider || provider,
+      provider: resolvedSttProvider,
       raw: data,
     };
   }
@@ -379,7 +430,7 @@ export function createHubSpeechProvider({
       style = '',
       rate = '',
       outputFormat = ttsOutputFormat,
-      provider = activeProvider,
+      provider = activeTtsProvider,
     } = {},
   ) {
     if (!configured) {
@@ -422,6 +473,7 @@ export function createHubSpeechProvider({
     const contentType = headerType || (outputFormat ? inferAudioContentType(outputFormat, '') : 'audio/mpeg');
     const resolvedProvider =
       (typeof res.headers?.get === 'function' ? res.headers.get('x-speech-provider') : '') || provider;
+    if (resolvedProvider) lastTtsProvider = String(resolvedProvider).trim();
     return {
       audio,
       contentType,
@@ -465,6 +517,10 @@ export function createHubSpeechProvider({
   return {
     configured,
     getProvider,
+    getAsrProvider,
+    getTtsProvider,
+    getLastAsrProvider,
+    getLastTtsProvider,
     setProvider,
     getVoice,
     setVoice,

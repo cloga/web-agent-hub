@@ -594,16 +594,30 @@ describe('speech.mjs', () => {
     assert.equal(hubSpeech.setProvider('unknown').ok, false);
     assert.equal(hubSpeech.getProvider(), 'auto');
 
-    assert.deepEqual(hubSpeech.setProvider('VolcEngine'), { ok: true, provider: 'volcengine' });
+    assert.deepEqual(hubSpeech.setProvider('VolcEngine'), { ok: true, provider: 'volcengine', asrProvider: 'volcengine', ttsProvider: 'volcengine' });
     assert.equal(hubSpeech.getProvider(), 'volcengine');
+    assert.equal(hubSpeech.getAsrProvider(), 'volcengine');
+    assert.equal(hubSpeech.getTtsProvider(), 'volcengine');
 
     await hubSpeech.transcribe(Buffer.from('PCM'));
     await hubSpeech.synthesize('你好');
     assert.deepEqual(seenProviders.map((entry) => entry.provider), ['volcengine', 'volcengine']);
+    assert.equal(hubSpeech.getLastAsrProvider(), 'volcengine');
+    assert.equal(hubSpeech.getLastTtsProvider(), 'volcengine');
 
-    assert.deepEqual(hubSpeech.setProvider('azure'), { ok: true, provider: 'azure' });
+    assert.deepEqual(hubSpeech.setProvider('azure'), { ok: true, provider: 'azure', asrProvider: 'azure', ttsProvider: 'azure' });
     await hubSpeech.synthesize('测试');
     assert.equal(seenProviders[2].provider, 'azure');
+
+    assert.deepEqual(hubSpeech.setProvider('', { asrProvider: 'volcengine', ttsProvider: 'azure' }), {
+      ok: true, provider: 'azure', asrProvider: 'volcengine', ttsProvider: 'azure',
+    });
+    assert.equal(hubSpeech.getAsrProvider(), 'volcengine');
+    assert.equal(hubSpeech.getTtsProvider(), 'azure');
+    await hubSpeech.transcribe(Buffer.from('PCM2'));
+    await hubSpeech.synthesize('测试2');
+    assert.equal(seenProviders[3].provider, 'volcengine');
+    assert.equal(seenProviders[4].provider, 'azure');
   });
 
   it('parses explicit speech provider voice commands without false-triggering ordinary sentences', () => {

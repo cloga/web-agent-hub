@@ -232,22 +232,16 @@ function sanitizeAuthorizedGame(raw) {
 
 function sanitizeDesiredConfig(raw) {
   if (!isPlainObject(raw)) return null;
-  const computeBinding = sanitizeComputeBinding(raw.computeBinding);
-  const activeSession = sanitizeActiveSession(raw.activeSession);
-  const speechProvider = sanitizeSpeechProvider(raw.speechProvider);
-  const speechVoice = sanitizeSpeechVoice(raw.speechVoice);
-  const volume = sanitizeVolume(raw.volume);
-  const relayMode = sanitizeRelayMode(raw.relayMode);
-  const preferredRelayHostId = sanitizeSafeId(raw.preferredRelayHostId);
-  if (!computeBinding && !activeSession && !speechProvider && !speechVoice && volume === null && !relayMode && !preferredRelayHostId) return null;
+  const computeBinding = sanitizeComputeBinding(raw.computeBinding), activeSession = sanitizeActiveSession(raw.activeSession);
+  const speechProvider = sanitizeSpeechProvider(raw.speechProvider), asrProvider = sanitizeSpeechProvider(raw.asrProvider), ttsProvider = sanitizeSpeechProvider(raw.ttsProvider);
+  const speechVoice = sanitizeSpeechVoice(raw.speechVoice), volume = sanitizeVolume(raw.volume);
+  const relayMode = sanitizeRelayMode(raw.relayMode), preferredRelayHostId = sanitizeSafeId(raw.preferredRelayHostId);
+  if (!computeBinding && !activeSession && !speechProvider && !asrProvider && !ttsProvider && !speechVoice && volume === null && !relayMode && !preferredRelayHostId) return null;
   return {
-    ...(computeBinding ? { computeBinding } : {}),
-    ...(activeSession ? { activeSession } : {}),
-    ...(speechProvider ? { speechProvider } : {}),
-    ...(speechVoice ? { speechVoice } : {}),
-    ...(volume !== null ? { volume } : {}),
-    ...(relayMode ? { relayMode } : {}),
-    ...(preferredRelayHostId ? { preferredRelayHostId } : {}),
+    ...(computeBinding ? { computeBinding } : {}), ...(activeSession ? { activeSession } : {}),
+    ...(speechProvider ? { speechProvider } : {}), ...(asrProvider ? { asrProvider } : {}), ...(ttsProvider ? { ttsProvider } : {}),
+    ...(speechVoice ? { speechVoice } : {}), ...(volume !== null ? { volume } : {}),
+    ...(relayMode ? { relayMode } : {}), ...(preferredRelayHostId ? { preferredRelayHostId } : {}),
   };
 }
 
@@ -256,34 +250,20 @@ function mergeDesiredConfigFromCommand(existingRaw, action, payload) {
   if (action === 'bind_compute') {
     const nextBinding = sanitizeComputeBinding(payload);
     const nextSession = payload?.sessionId ? sanitizeActiveSession({ sessionId: payload.sessionId }) : null;
-    return sanitizeDesiredConfig({
-      ...cur,
-      computeBinding: nextBinding,
-      activeSession: nextSession,
-    });
+    return sanitizeDesiredConfig({ ...cur, computeBinding: nextBinding, activeSession: nextSession });
   }
   if (action === 'bind_session' && payload?.sessionId) {
     const nextSession = sanitizeActiveSession({ sessionId: payload.sessionId, alias: payload.alias || '' });
     const nextBinding = cur.computeBinding ? { ...cur.computeBinding, sessionId: payload.sessionId } : null;
-    return sanitizeDesiredConfig({
-      ...cur,
-      ...(nextBinding ? { computeBinding: nextBinding } : {}),
-      activeSession: nextSession,
-    });
+    return sanitizeDesiredConfig({ ...cur, ...(nextBinding ? { computeBinding: nextBinding } : {}), activeSession: nextSession });
   }
   if (action === 'set_speech_provider') {
-    return sanitizeDesiredConfig({
-      ...cur,
-      speechProvider: payload?.provider || '',
-      ...(payload?.voice !== undefined ? { speechVoice: payload.voice || '' } : {}),
-    });
+    const nextAsr = sanitizeSpeechProvider(payload?.asrProvider) || sanitizeSpeechProvider(payload?.provider) || cur.asrProvider || '';
+    const nextTts = sanitizeSpeechProvider(payload?.ttsProvider) || sanitizeSpeechProvider(payload?.provider) || cur.ttsProvider || '';
+    const nextLegacy = sanitizeSpeechProvider(payload?.provider) || (nextAsr && nextAsr === nextTts ? nextAsr : (cur.speechProvider || nextTts || nextAsr || ''));
+    return sanitizeDesiredConfig({ ...cur, speechProvider: nextLegacy, asrProvider: nextAsr, ttsProvider: nextTts, ...(payload?.voice !== undefined ? { speechVoice: payload.voice || '' } : {}) });
   }
-  if (action === 'set_volume') {
-    return sanitizeDesiredConfig({
-      ...cur,
-      volume: payload?.volume,
-    });
-  }
+  if (action === 'set_volume') return sanitizeDesiredConfig({ ...cur, volume: payload?.volume });
   if (action === 'set_relay_mode') {
     const mode = payload?.mode === 'cloud' ? 'cloud' : 'lan';
     const nextPreferred = mode === 'cloud'
@@ -342,9 +322,13 @@ function resolveRestoreConfig(existing) {
     if (sid) fallback.activeSession = { sessionId: sid, alias: existing.activeSession?.alias || '' };
   }
   const sp = sanitizeSpeechProvider(existing.speechProvider);
+  const ap = sanitizeSpeechProvider(existing.asrProvider);
+  const tp = sanitizeSpeechProvider(existing.ttsProvider);
   const sv = sanitizeSpeechVoice(existing.speechVoice);
   const vol = sanitizeVolume(existing.volume);
   if (sp) fallback.speechProvider = sp;
+  if (ap) fallback.asrProvider = ap;
+  if (tp) fallback.ttsProvider = tp;
   if (sv) fallback.speechVoice = sv;
   if (vol !== null) fallback.volume = vol;
   return sanitizeDesiredConfig(fallback);
@@ -387,6 +371,8 @@ function projectDevice(record, now) {
     relayMode: sanitizeRelayMode(record.desiredConfig?.relayMode) || 'lan',
     preferredRelayHostId: sanitizeSafeId(record.desiredConfig?.preferredRelayHostId),
     speechProvider: sanitizeSpeechProvider(record.speechProvider),
+    asrProvider: sanitizeSpeechProvider(record.asrProvider),
+    ttsProvider: sanitizeSpeechProvider(record.ttsProvider),
     speechVoice: sanitizeSpeechVoice(record.speechVoice),
     volume: sanitizeVolume(record.volume),
     voiceCommands: sanitizeVoiceCommands(record.voiceCommands),
@@ -477,6 +463,8 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       if (canonicalRestore) {
         const nonPrivileged = sanitizeDesiredConfig({
           speechProvider: canonicalRestore.speechProvider,
+          asrProvider: canonicalRestore.asrProvider,
+          ttsProvider: canonicalRestore.ttsProvider,
           speechVoice: canonicalRestore.speechVoice,
           volume: canonicalRestore.volume,
           relayMode: canonicalRestore.relayMode,
@@ -506,6 +494,8 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       stage: sanitizeStage(body?.stage),
       lanUrl: candidateForRole.lanUrl,
       speechProvider: restoreConfig?.speechProvider || sanitizeSpeechProvider(body?.speechProvider),
+      asrProvider: restoreConfig?.asrProvider || sanitizeSpeechProvider(body?.asrProvider),
+      ttsProvider: restoreConfig?.ttsProvider || sanitizeSpeechProvider(body?.ttsProvider),
       speechVoice: restoreConfig?.speechVoice ?? sanitizeSpeechVoice(body?.speechVoice),
       volume: restoreConfig?.volume !== undefined ? restoreConfig.volume : sanitizeVolume(body?.volume),
       voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),

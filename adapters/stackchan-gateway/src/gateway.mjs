@@ -144,10 +144,10 @@ export function createStackChanGateway(options = {}) {
   }
 
   const getSpeechProvider = () => (typeof speechProvider?.getProvider === 'function' ? speechProvider.getProvider() : '');
+  const getAsrProvider = () => (typeof speechProvider?.getAsrProvider === 'function' ? speechProvider.getAsrProvider() : getSpeechProvider());
+  const getTtsProvider = () => (typeof speechProvider?.getTtsProvider === 'function' ? speechProvider.getTtsProvider() : getSpeechProvider());
   const getSpeechVoice = () => (typeof speechProvider?.getVoice === 'function' ? speechProvider.getVoice() : '');
-  const setSpeechProvider = (provider, opts = {}) => (typeof speechProvider?.setProvider === 'function'
-    ? speechProvider.setProvider(provider, opts)
-    : { ok: false, error: 'Current speech provider does not support runtime switching.' });
+  const setSpeechProvider = (provider, opts = {}) => (typeof speechProvider?.setProvider === 'function' ? speechProvider.setProvider(provider, opts) : { ok: false, error: 'Current speech provider does not support runtime switching.' });
 
   function getStatus() {
     return {
@@ -164,10 +164,7 @@ export function createStackChanGateway(options = {}) {
       activeSession: sessionRouter.getActiveSession(),
       computeBinding: typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null,
       visionStats: visionBuffer.stats(),
-      speechConfigured: Boolean(speechProvider?.configured),
-      speechProvider: getSpeechProvider(),
-      speechVoice: getSpeechVoice(),
-      volume: getVolume(),
+      speechConfigured: Boolean(speechProvider?.configured), speechProvider: getSpeechProvider(), asrProvider: getAsrProvider(), ttsProvider: getTtsProvider(), speechVoice: getSpeechVoice(), volume: getVolume(),
       voiceCommands: getVoiceCommandCatalog(),
       lastDiagnostics: { ...lastDiagnostics },
       telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null },
@@ -578,7 +575,9 @@ export function createStackChanGateway(options = {}) {
         downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, logger,
       });
       telemetry.turns += 1;
-      telemetry.lastTurn = { sttMs, ttfaMs: null, totalMs: Date.now() - turnStartedAt, sttBytes: wavLen, ok: Boolean(completed), updatedAt: new Date().toISOString() };
+      const usedAsr = String(sttResult?.provider || speechProvider?.getLastAsrProvider?.() || '').trim();
+      const usedTts = String(speechProvider?.getLastTtsProvider?.() || '').trim();
+      telemetry.lastTurn = { sttMs, ttfaMs: null, totalMs: Date.now() - turnStartedAt, sttBytes: wavLen, ok: Boolean(completed), updatedAt: new Date().toISOString(), ...(usedAsr ? { asrProvider: usedAsr } : {}), ...(usedTts ? { ttsProvider: usedTts } : {}) };
       if (!completed) return;
       if (!abortController.signal.aborted && reply.rolloverRecommendation?.recommended) {
         await maybeAutoRolloverAfterTurn({ sessionId: dispatched.sessionId, rolloverRecommendation: reply.rolloverRecommendation, sessionRouter, hubClient, logger });

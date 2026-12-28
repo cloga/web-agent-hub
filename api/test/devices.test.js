@@ -460,10 +460,36 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   assert.equal(hbColdStart.jsonBody.restoreConfig?.computeBinding?.hostId, 'home-dsh');
   assert.equal(hbColdStart.jsonBody.restoreConfig?.computeBinding?.toolPolicy, 'full_with_approval');
   assert.equal(hbColdStart.jsonBody.restoreConfig?.speechProvider, 'volcengine');
+  assert.equal(hbColdStart.jsonBody.restoreConfig?.asrProvider, 'volcengine');
+  assert.equal(hbColdStart.jsonBody.restoreConfig?.ttsProvider, 'volcengine');
   assert.equal(hbColdStart.jsonBody.restoreConfig?.speechVoice, 'zh-CN-YunxiNeural');
   assert.equal(hbColdStart.jsonBody.restoreConfig?.volume, 45);
   assert.equal(hbColdStart.jsonBody.device.computeBinding?.hostId, 'home-dsh');
   assert.equal(hbColdStart.jsonBody.device.volume, 45);
+
+  // Independent asrProvider/ttsProvider command + lastTurn active engine telemetry round-trip
+  const splitCmd = await handlePostDeviceCommand({
+    headers: memberHeaders,
+    params: { deviceId: 'pi-host' },
+    json: async () => ({ action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'azure' } }),
+  });
+  assert.equal(splitCmd.status, 202);
+  const hbSplit = await handlePostDeviceHeartbeat({
+    headers: hostHeaders,
+    json: async () => ({
+      needsConfigRestore: true,
+      asrProvider: 'volcengine',
+      ttsProvider: 'azure',
+      telemetry: { turns: 2, lastTurn: { sttMs: 180, totalMs: 650, ok: true, asrProvider: 'volcengine', ttsProvider: 'azure' } },
+    }),
+  });
+  assert.equal(hbSplit.status, 200);
+  assert.equal(hbSplit.jsonBody.restoreConfig?.asrProvider, 'volcengine');
+  assert.equal(hbSplit.jsonBody.restoreConfig?.ttsProvider, 'azure');
+  assert.equal(hbSplit.jsonBody.device.asrProvider, 'volcengine');
+  assert.equal(hbSplit.jsonBody.device.ttsProvider, 'azure');
+  assert.equal(hbSplit.jsonBody.device.telemetry?.lastTurn?.asrProvider, 'volcengine');
+  assert.equal(hbSplit.jsonBody.device.telemetry?.lastTurn?.ttsProvider, 'azure');
 
   // Pre-existing legacy record (no desiredConfig yet) receiving a single set_volume preserves authorizedGrant-backed bindings
   const legacySnap = await store.getDeviceRegistry();

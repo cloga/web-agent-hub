@@ -74,9 +74,11 @@ export function createStreamingAsrManager({
   const defaultFinishTimeoutMs = Math.max(50, Math.floor(Number(finishTimeoutMs) || 2500));
   let tokenCache = null, tokenInFlight = null;
 
-  const isAvailable = () => Boolean(
-    enabled && typeof speechProvider?.issueToken === 'function' && typeof WebSocketImpl === 'function',
-  );
+  const isAvailable = () => {
+    if (!enabled || typeof speechProvider?.issueToken !== 'function' || typeof WebSocketImpl !== 'function') return false;
+    const asr = typeof speechProvider?.getAsrProvider === 'function' ? String(speechProvider.getAsrProvider() || '').trim().toLowerCase() : '';
+    return !asr || asr === 'auto' || asr === 'azure';
+  };
 
   async function getToken() {
     if (tokenCache?.token && tokenCache.region && nowImpl() < tokenCache.expiresAt - TOKEN_REFRESH_MARGIN_MS) {
@@ -264,7 +266,7 @@ export function createStreamingAsrManager({
       closeWsSafely();
       if (aborted) return { ok: false, text: '', partialsCount, usedStreaming: true, reason: 'aborted' };
       const text = finalParts.join('').trim();
-      if (text) return { ok: true, text, partialsCount, usedStreaming: true };
+      if (text) return { ok: true, text, provider: 'azure-ws', partialsCount, usedStreaming: true };
       return {
         ok: false,
         text: '',

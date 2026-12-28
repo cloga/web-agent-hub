@@ -46,8 +46,13 @@ export function createHubDeviceSync({
       const r = gateway.bindSession(cfg.activeSession.sessionId, { alias: cfg.activeSession.alias || 'stackchan', reason: 'hub_restore' });
       if (r?.ok) applied = true;
     }
-    if ((cfg.speechProvider || cfg.speechVoice !== undefined) && typeof gateway.setSpeechProvider === 'function') {
-      const r = gateway.setSpeechProvider(cfg.speechProvider || 'auto', cfg.speechVoice !== undefined ? { voice: cfg.speechVoice } : {});
+    if ((cfg.speechProvider || cfg.asrProvider || cfg.ttsProvider || cfg.speechVoice !== undefined) && typeof gateway.setSpeechProvider === 'function') {
+      const opts = {
+        ...(cfg.speechVoice !== undefined ? { voice: cfg.speechVoice } : {}),
+        ...(cfg.asrProvider ? { asrProvider: cfg.asrProvider } : {}),
+        ...(cfg.ttsProvider ? { ttsProvider: cfg.ttsProvider } : {}),
+      };
+      const r = gateway.setSpeechProvider(cfg.speechProvider || '', opts);
       if (r?.ok) applied = true;
     }
     if (cfg.volume !== undefined && cfg.volume !== null && typeof gateway.setVolume === 'function') {
@@ -86,10 +91,17 @@ export function createHubDeviceSync({
           return gateway.stageShow(payload);
         case 'stage_control':
           return gateway.stageControl(payload);
-        case 'set_speech_provider':
-          return typeof gateway.setSpeechProvider === 'function'
-            ? gateway.setSpeechProvider(payload.provider, payload.voice !== undefined ? { voice: payload.voice } : {})
-            : { ok: false, error: 'Gateway does not support setSpeechProvider.' };
+        case 'set_speech_provider': {
+          if (typeof gateway.setSpeechProvider !== 'function') {
+            return { ok: false, error: 'Gateway does not support setSpeechProvider.' };
+          }
+          const opts = {
+            ...(payload.voice !== undefined ? { voice: payload.voice } : {}),
+            ...(payload.asrProvider ? { asrProvider: payload.asrProvider } : {}),
+            ...(payload.ttsProvider ? { ttsProvider: payload.ttsProvider } : {}),
+          };
+          return gateway.setSpeechProvider(payload.provider || '', opts);
+        }
         case 'set_volume':
           return typeof gateway.setVolume === 'function'
             ? gateway.setVolume(payload.volume)
@@ -169,6 +181,8 @@ export function createHubDeviceSync({
         stage: status?.stage || null,
         lanUrl: String(lanUrl || ''),
         speechProvider: status?.speechProvider || '',
+        asrProvider: status?.asrProvider || '',
+        ttsProvider: status?.ttsProvider || '',
         speechVoice: status?.speechVoice || '',
         volume: status?.volume ?? null,
         voiceCommands: status?.voiceCommands || null,

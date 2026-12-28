@@ -162,6 +162,17 @@ describe('createStreamingAsrManager', () => {
       enabled: true,
     });
     assert.equal(noWs.isAvailable(), false);
+
+    const volcOnly = createStreamingAsrManager({
+      speechProvider: {
+        issueToken: async () => ({ token: 't', region: 'eastus' }),
+        getAsrProvider: () => 'volcengine',
+      },
+      WebSocketImpl: FakeWebSocket,
+      enabled: true,
+    });
+    assert.equal(volcOnly.isAvailable(), false);
+    assert.equal(volcOnly.startSession({}), null);
   });
 
   it('caches STS token across sessions, streams handshake + WAV + PCM + EOF, emits partials, and resolves on turn.end', async () => {
@@ -252,6 +263,7 @@ describe('createStreamingAsrManager', () => {
     assert.deepEqual(res1, {
       ok: true,
       text: '今天天气怎么样？',
+      provider: 'azure-ws',
       partialsCount: 2,
       usedStreaming: true,
     });
