@@ -21,6 +21,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/hubDeviceSync.mjs',
   'src/index.mjs',
   'src/mcpServer.mjs',
+  'src/onnxVoiceprint.mjs',
   'src/pipelineMode.mjs',
   'src/protocol.mjs',
   'src/sessionRouter.mjs',

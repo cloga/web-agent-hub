@@ -370,9 +370,10 @@ export function createGatewayHttpHandler({
         if (method === 'GET' && pathname === '/control/werewolf') return sendJson(res, 200, werewolf.getState());
         if (method === 'GET' && pathname === '/control/stage') return sendJson(res, 200, stage.getState());
         if (method === 'GET' && pathname === '/control/voiceprints') {
+          const info = typeof speakerProfiles?.getInfo === 'function' ? speakerProfiles.getInfo() : {};
           return sendJson(res, 200, speakerProfiles
-            ? { ok: true, gatePolicy: speakerProfiles.getGatePolicy(), profiles: speakerProfiles.listProfiles() }
-            : { ok: true, gatePolicy: 'off', profiles: [] });
+            ? { ok: true, backend: info.backend || 'spectral', minScore: info.minScore, gatePolicy: speakerProfiles.getGatePolicy(), profiles: speakerProfiles.listProfiles() }
+            : { ok: true, backend: 'off', gatePolicy: 'off', profiles: [] });
         }
         if (method === 'POST') {
           const body = await readJsonBody(req);
