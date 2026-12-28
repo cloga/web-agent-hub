@@ -61,7 +61,7 @@ class AzureStorageStore {
       if (expectedEtag === undefined) await this.sessionsTable.createEntity(row);
       else await this.sessionsTable.updateEntity(row, 'Replace', { etag: expectedEtag });
       return true;
-    } catch (error) { await cleanupBlob(); if (error.statusCode === (expectedEtag === undefined ? 409 : 412)) return false; throw error; }
+    } catch (error) { if (error?.statusCode >= 400 && error.statusCode < 500 && error.statusCode !== 408 && error.statusCode !== 429) await cleanupBlob(); if (error?.statusCode === (expectedEtag === undefined ? 409 : 412)) return false; throw error; }
   }
   getBrandingSettings() { return this._getJsonRow(BRANDING_ROW, 'Branding settings'); }
   saveBrandingSettings(expectedEtag, value) { return this._saveJsonRow(BRANDING_ROW, expectedEtag, value); }

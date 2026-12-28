@@ -1721,6 +1721,35 @@ test('AzureStorageStore._saveJsonRow chunks >28K device registries across Table 
   assert.equal(await store.saveDeviceRegistry(snapBeforeBlob.etag, hugeReg), false);
   assert.equal(blobs.size, 1, 'uncommitted orphan blob should be deleted on CAS 412');
 
+  // Ambiguous 503/transport error after Table commit must NOT delete the committed blob
+  const ambiguousTable = {
+    getEntity: (...args) => strictTable.getEntity(...args),
+    createEntity: (...args) => strictTable.createEntity(...args),
+    updateEntity: async (entity, ...rest) => {
+      await strictTable.updateEntity(entity, ...rest);
+      const err = new Error('ServiceUnavailable');
+      err.statusCode = 503;
+      throw err;
+    },
+  };
+  const ambiguousStore = Object.assign(Object.create(AzureStorageStore.prototype), {
+    _ensureInit: async () => {},
+    sessionsTable: ambiguousTable,
+    blobContainer,
+  });
+  const hugeReg2 = { devices: { giant2: { deviceId: 'giant2', blobPad: 'w'.repeat(350_000) } } };
+  await assert.rejects(() => ambiguousStore.saveDeviceRegistry(snapBlob.etag, hugeReg2), /ServiceUnavailable/);
+  const committedAfter503 = await store.getDeviceRegistry();
+  assert.equal(committedAfter503.value.devices.giant2.blobPad.length, 350_000);
+
+  // Missing blobContainer must fail closed on both >336K write and Blob-backed read
+  const noBlobStore = Object.assign(Object.create(AzureStorageStore.prototype), {
+    _ensureInit: async () => {},
+    sessionsTable: strictTable,
+  });
+  await assert.rejects(() => noBlobStore.getDeviceRegistry(), /no Blob container is configured/);
+  await assert.rejects(() => noBlobStore.saveDeviceRegistry(committedAfter503.etag, hugeReg), /no Blob container is configured/);
+
   // Missing Blob for an existing Table row must fail closed instead of returning an empty registry
   blobs.clear();
   await assert.rejects(() => store.getDeviceRegistry(), /blob payload is missing/);
