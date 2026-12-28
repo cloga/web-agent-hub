@@ -353,9 +353,10 @@ export function createGatewayAsrTurnHandler({
         onContinued: (carriedChunks) => {
           if (continuationTriggered || abortController.signal.aborted || device.activeTurnAbort !== abortController) return;
           const livePartial = String(device.lastPartialTranscript || '').trim();
-          const preSttFallback = livePartial
+          const hasSegmentPartial = Boolean(livePartial && livePartial !== savedPrefix);
+          const preSttFallback = hasSegmentPartial
             ? (savedPrefix && !livePartial.startsWith(savedPrefix) ? joinContinuationTranscript(savedPrefix, livePartial) : livePartial)
-            : savedPrefix;
+            : '';
           if (!resolvedTranscript && typeof computePreSttMergePlan === 'function') {
             const plan = computePreSttMergePlan(device, {
               rawPrefixChunks: rawChunks,

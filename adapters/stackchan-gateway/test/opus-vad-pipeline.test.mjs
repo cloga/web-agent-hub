@@ -1238,6 +1238,119 @@ test('continuation regression guards: initialSpeechDetected preserves raw prefix
   assert.equal(planOverWithFallback.withinRawBudget, false);
   assert.equal(planOverWithFallback.canProceed, true, 'may proceed via partial fallback when over raw budget');
 
+  // Chained continuation over budget: resumeContinuationListening must prefer fallbackPrefixText over stale prefixText
+  const resumedOverWithFallback = uplinkCtrl.resumeContinuationListening(devMock, {
+    rawPrefixChunks: chunksOver60s,
+    carriedChunks: smallCarried,
+    prefixText: '第一段',
+    fallbackPrefixText: '第一段第二段六十秒的话',
+    priorAudioMs: 63_000,
+  });
+  assert.equal(resumedOverWithFallback, true);
+  assert.equal(devMock.continuationPrefix, '第一段第二段六十秒的话', 'over-budget fallback must preserve full segment partial over stale savedPrefix');
+  assert.equal(devMock.audioChunks.length, smallCarried.length);
+  uplinkCtrl.stopDeviceVad(devMock);
+  uplinkCtrl.resetContinuationState(devMock);
+
+  // Chained continuation over budget with NO new segment partial (only stale savedPrefix): must refuse abort/drop
+  const refusedOverNoSegPartial = uplinkCtrl.resumeContinuationListening(devMock, {
+    rawPrefixChunks: chunksOver60s,
+    carriedChunks: smallCarried,
+    prefixText: '第一段',
+    fallbackPrefixText: '',
+    priorAudioMs: 63_000,
+  });
+  assert.equal(refusedOverNoSegPartial, false, 'must refuse over-budget pre-STT continuation when current segment has no new partial');
+
+  // End-to-end chained continuation over budget via gatewayAsrTurn: when Segment 2 exceeds maxUtteranceMs
+  // and has no new streaming partial beyond savedPrefix, in-flight STT #2 must NOT be aborted or dropped.
+  const chainedTurns = [];
+  let seg2SttEntered = Promise.withResolvers();
+  let releaseSeg2Stt = Promise.withResolvers();
+  let seg1TurnStarted = Promise.withResolvers();
+  let chainSttCall = 0;
+  const chainGateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-chain',
+    defaultSessionId: 's_chain_budget',
+    pipelineMode: 'agent',
+    speechProvider: {
+      provider: 'hub',
+      configured: true,
+      async transcribe() {
+        chainSttCall += 1;
+        if (chainSttCall === 1) return { text: '第一段内容', confidence: 0.96 };
+        seg2SttEntered.resolve();
+        await releaseSeg2Stt.promise;
+        return { text: '第二段超预算完整音频', confidence: 0.97 };
+      },
+      async synthesize() {
+        return { audio: Buffer.from('ID3\x03fake-mp3'), contentType: 'audio/mpeg' };
+      },
+    },
+    hubClient: {
+      async sendTurn(sessionId, opts) {
+        chainedTurns.push({ sessionId, prompt: opts.prompt });
+        if (chainedTurns.length === 1) seg1TurnStarted.resolve();
+        return { turnId: `t_chain_${chainedTurns.length}` };
+      },
+      async waitForTurnReply(_sessionId, turnId, { signal } = {}) {
+        const delayMs = turnId === 't_chain_1' ? 1500 : 20;
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, delayMs);
+          signal?.addEventListener?.('abort', () => { clearTimeout(timer); reject(new Error('aborted')); }, { once: true });
+        });
+        return { status: 'completed', content: '完整收到两段内容。' };
+      },
+      async stopTurn() {},
+    },
+    audioCodec: {
+      decodeOpusToPcm16: async (chunks) => (chunks.some((c) => c[1] === 0x88) ? loudPcm : quietPcm),
+      encodeAudioToOpus: async () => [Buffer.from([0xf8, 0x41, 0x42])],
+    },
+    streamingAsr: false,
+    lanPresenceProbe: false,
+    downlinkPacing: false,
+    // Set 1000ms maxUtteranceMs so Segment 2 (20 frames x 60ms = 1200ms) cleanly exceeds raw merge budget
+    vad: { windowFrames: 2, minSpeechFrames: 2, silenceDurationMs: 180, maxUtteranceMs: 1000, noSpeechTimeoutMs: 5000, inactivityTimeoutMs: 3000 },
+  });
+  const chainAddr = await chainGateway.start();
+  t.after(() => chainGateway.stop());
+  const chainDev = await connectWsClient({ port: chainAddr.port, path: '/ws', token: 'dev-chain', deviceId: 'm5-chain-budget' });
+  t.after(() => chainDev.close());
+  chainDev.sendJson({ type: 'hello', version: 1, transport: 'websocket', audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await chainDev.waitForJson((m) => m.type === 'hello');
+  chainDev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await chainDev.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+
+  // Segment 1 -> Turn #1 starts thinking -> user continues (sets savedPrefix='第一段内容', lastPartialTranscript='第一段内容')
+  chainDev.sendBinary(Buffer.alloc(32, 0x88));
+  chainDev.sendBinary(Buffer.alloc(32, 0x88));
+  await new Promise((r) => setTimeout(r, 25));
+  for (let i = 0; i < 4; i += 1) chainDev.sendBinary(Buffer.alloc(32, 0x00));
+  await seg1TurnStarted.promise;
+
+  // Trigger continuation #1 -> enters listening for Segment 2
+  for (let i = 0; i < 4; i += 1) chainDev.sendBinary(Buffer.alloc(32, 0x88));
+  await new Promise((r) => setTimeout(r, 35));
+  // Send 14 speech frames + 6 silence frames (total 24 frames x 60ms = 1440ms > 1000ms maxUtteranceMs) -> enters slow STT #2
+  for (let i = 0; i < 14; i += 1) chainDev.sendBinary(Buffer.alloc(32, 0x88));
+  await new Promise((r) => setTimeout(r, 25));
+  for (let i = 0; i < 8; i += 1) chainDev.sendBinary(Buffer.alloc(32, 0x00));
+  await seg2SttEntered.promise;
+
+  // While STT #2 is in flight (with rawChunks > maxUtteranceMs and NO new streaming partial beyond savedPrefix),
+  // send more speech frames -> onContinued MUST skip aborting STT #2 so Segment 2 audio is NOT dropped!
+  for (let i = 0; i < 4; i += 1) chainDev.sendBinary(Buffer.alloc(32, 0x88));
+  await new Promise((r) => setTimeout(r, 40));
+  releaseSeg2Stt.resolve();
+
+  await chainDev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('完整收到两段内容'));
+  await chainDev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(chainedTurns.length, 2);
+  assert.ok(chainedTurns[1].prompt.includes('第一段内容第二段超预算完整音频'), `Segment 2 must not be dropped when over budget without partial: ${chainedTurns[1].prompt}`);
+
   // Watch ownership: Turn #1 stale watch handle must NOT stop Turn #2 active watch
   const watch1 = uplinkCtrl.startContinuationWatch(devMock, { onContinued: () => {} });
   const watch2 = uplinkCtrl.startContinuationWatch(devMock, { onContinued: () => {} });

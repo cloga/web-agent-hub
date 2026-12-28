@@ -267,7 +267,7 @@ export function createUplinkListenController({
     }
     const effectivePrefix = useMergedRaw
       ? String(prefixText || '').trim()
-      : String(prefixText || plan.fallbackPrefixText || '').trim();
+      : String(plan.fallbackPrefixText || prefixText || '').trim();
     const carriedMs = carriedChunks.length * plan.frameMs;
     const remainingMaxUtteranceMs = useMergedRaw
       ? Math.max(2000, plan.configuredMaxUtteranceMs - plan.combinedMs)
