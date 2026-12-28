@@ -285,6 +285,7 @@ test('invalid channel throws and faulty callbacks do not break focus transitions
 
 test('re-entrant release inside onPreempt does not promote stale winner', () => {
   const dialogEvents = [];
+  const contentEvents = [];
   const manager = createAudioFocusManager({
     onPreempt: ({ byChannel }) => {
       if (byChannel === AUDIO_CHANNELS.DIALOG) {
@@ -292,7 +293,10 @@ test('re-entrant release inside onPreempt does not promote stale winner', () => 
       }
     },
   });
-  const content = manager.acquire(AUDIO_CHANNELS.CONTENT, { owner: 'werewolf' });
+  const content = manager.acquire(AUDIO_CHANNELS.CONTENT, {
+    owner: 'werewolf',
+    onFocusChange: (focus) => contentEvents.push(focus),
+  });
   const dialogHandle = manager.acquire(AUDIO_CHANNELS.DIALOG, {
     owner: 'transient-dialog',
     onFocusChange: (focus) => dialogEvents.push(focus),
@@ -300,4 +304,5 @@ test('re-entrant release inside onPreempt does not promote stale winner', () => 
   assert.equal(dialogHandle.getFocus(), FOCUS_STATES.NONE);
   assert.equal(dialogEvents.includes(FOCUS_STATES.FOREGROUND), false);
   assert.equal(content.getFocus(), FOCUS_STATES.FOREGROUND);
+  assert.equal(contentEvents.at(-1), FOCUS_STATES.FOREGROUND);
 });

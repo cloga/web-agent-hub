@@ -60,10 +60,12 @@ export function createAudioFocusManager({ onPreempt = null, logger = console } =
         entry.abortController.abort(new Error('Preempted by higher-priority audio channel'));
         entry.abortController = new AbortController();
         safeInvoke(onPreempt, 'onPreempt', { preemptedChannel: entry.channel, byChannel: winner?.channel ?? null });
-        safeInvoke(entry.onFocusChange, `${entry.channel}.onFocusChange`, FOCUS_STATES.BACKGROUND, {
-          reason: winner ? 'preempted' : reason,
-          byChannel: winner?.channel ?? null,
-        });
+        if (channels[entry.channel] === entry && entry.focus === FOCUS_STATES.BACKGROUND) {
+          safeInvoke(entry.onFocusChange, `${entry.channel}.onFocusChange`, FOCUS_STATES.BACKGROUND, {
+            reason: winner ? 'preempted' : reason,
+            byChannel: winner?.channel ?? null,
+          });
+        }
       } else if (entry.focus === FOCUS_STATES.NONE) {
         entry.focus = FOCUS_STATES.BACKGROUND;
         safeInvoke(entry.onFocusChange, `${entry.channel}.onFocusChange`, FOCUS_STATES.BACKGROUND, {
