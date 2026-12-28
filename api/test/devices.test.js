@@ -329,6 +329,7 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
     json: async () => ({ action: 'bind_compute', payload: { hostId: 'home-dsh', reasoningEffort: 'ultra' } }),
   });
   assert.equal(badEffortRes.status, 400);
+  assert.match(badEffortRes.jsonBody.error, /none, low, medium, high, xhigh, max/);
   const badPolicyRes = await handlePostDeviceCommand({
     headers: memberHeaders,
     params: { deviceId: 'pi-host' },
@@ -383,6 +384,31 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   assert.equal(hbWithCompute.jsonBody.commands[0].action, 'bind_compute');
   assert.deepEqual(hbWithCompute.jsonBody.device.computeBinding, {
     hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon', reasoningEffort: 'high', contextTier: 'long_context', toolPolicy: 'full_with_approval',
+  });
+
+  // bind_compute accepts reasoningEffort='none' and deviceRegistry persists/projects it (#1039)
+  const noneEffortCmdRes = await handlePostDeviceCommand({
+    headers: memberHeaders,
+    params: { deviceId: 'pi-host' },
+    json: async () => ({
+      action: 'bind_compute',
+      payload: { hostId: 'home-dsh', sessionId: '', model: 'gpt-5.4-mini', reasoningEffort: 'none', toolPolicy: 'full_with_approval' },
+    }),
+  });
+  assert.equal(noneEffortCmdRes.status, 202);
+  assert.equal(noneEffortCmdRes.jsonBody.command.payload.reasoningEffort, 'none');
+
+  const hbWithNoneEffort = await handlePostDeviceHeartbeat({
+    headers: hostHeaders,
+    json: async () => ({
+      computeBinding: { hostId: 'home-dsh', sessionId: '', model: 'gpt-5.4-mini', reasoningEffort: 'none' },
+    }),
+  });
+  assert.equal(hbWithNoneEffort.status, 200);
+  assert.equal(hbWithNoneEffort.jsonBody.commands.length, 1);
+  assert.equal(hbWithNoneEffort.jsonBody.commands[0].payload.reasoningEffort, 'none');
+  assert.deepEqual(hbWithNoneEffort.jsonBody.device.computeBinding, {
+    hostId: 'home-dsh', sessionId: '', model: 'gpt-5.4-mini', reasoningEffort: 'none', contextTier: '', toolPolicy: 'full_with_approval',
   });
 
   // set_speech_provider validates auto/azure/volcengine and rejects invalid values with 400

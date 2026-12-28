@@ -436,7 +436,7 @@
     const reasonWrap = createEl('div', 'device-config-half');
     reasonWrap.append(
       createEl('span', 'device-config-label', '推理'),
-      makeSelect('data-device-reasoning-select', '推理深度', [['', '默认'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'XHigh'], ['max', 'Max']], binding.reasoningEffort, (val) => updateDraft({ reasoningEffort: val })),
+      makeSelect('data-device-reasoning-select', '推理深度', [['', '默认'], ['none', '关闭 (None)'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'XHigh'], ['max', 'Max']], binding.reasoningEffort, (val) => updateDraft({ reasoningEffort: val })),
     );
     const ctxWrap = createEl('div', 'device-config-half');
     ctxWrap.append(

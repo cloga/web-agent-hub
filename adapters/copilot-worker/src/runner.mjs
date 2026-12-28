@@ -211,7 +211,7 @@ function isReadonlyHookPermissionAllowed(req, { isAsk, hasUserInputHandler, mcpS
   return isToolAllowedUnderLocalEditPolicy(effectiveToolName, 'readonly') === true;
 }
 
-const REASONING_EFFORT_RANK = Object.freeze({ low: 1, medium: 2, high: 3, xhigh: 4, max: 5 });
+const REASONING_EFFORT_RANK = Object.freeze({ none: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 5 });
 
 function normalizeReasoningEffort(effort) {
   const normalized = String(effort || '').trim().toLowerCase();

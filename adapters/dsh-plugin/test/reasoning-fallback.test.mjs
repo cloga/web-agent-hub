@@ -73,6 +73,7 @@ test('shared reasoningFallback detects third-party unsupported reasoningEffort e
   assert.equal(nextFallbackReasoningEffort('high'), '');
   assert.equal(nextFallbackReasoningEffort('medium'), '');
   assert.equal(nextFallbackReasoningEffort('low'), '');
+  assert.equal(nextFallbackReasoningEffort('none'), '');
 });
 
 test('DSH runner auto-clears reasoningEffort when model.select rejects unsupported reasoningEffort', async () => {

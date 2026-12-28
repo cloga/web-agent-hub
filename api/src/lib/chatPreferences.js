@@ -4,7 +4,8 @@ const { isPlainObject } = require('./pageContext');
 const { resolveSuperMasterEffectiveModel } = require('./superMaster');
 const { CONCRETE_REASONING_EFFORTS } = require('./superMasterReasoning');
 
-const DIRECT_CHAT_REASONING_EFFORTS = Object.freeze([...CONCRETE_REASONING_EFFORTS, 'auto', 'model-default']);
+const DIRECT_CHAT_CONCRETE_EFFORTS = Object.freeze(['none', ...CONCRETE_REASONING_EFFORTS]);
+const DIRECT_CHAT_REASONING_EFFORTS = Object.freeze([...DIRECT_CHAT_CONCRETE_EFFORTS, 'auto', 'model-default']);
 const DIRECT_CHAT_REASONING_ADAPTERS = new Set(['copilot-cli', 'dsh']);
 const CONTEXT_TIERS = Object.freeze(['default', 'long_context']);
 const CONTEXT_TIER_ADAPTERS = new Set(['copilot-cli']);
@@ -28,7 +29,7 @@ function isPreferenceValue(field, value) {
   }
   if (value.mode === 'adaptive' || value.mode === 'model-default') return hasKeys(value, 'mode');
   return value.mode === 'pinned' && hasKeys(value, 'mode', 'effort')
-    && CONCRETE_REASONING_EFFORTS.includes(value.effort);
+    && DIRECT_CHAT_CONCRETE_EFFORTS.includes(value.effort);
 }
 
 function parseChatPreferenceEdits(input) {
@@ -86,7 +87,7 @@ function resolveDirectChatReasoning({ session, hostAdapterType = '', bodyReasoni
         error: `单聊推理深度（reasoningEffort）无效（仅支持 ${DIRECT_CHAT_REASONING_EFFORTS.join(' / ')}）。`,
       };
     }
-    if (CONCRETE_REASONING_EFFORTS.includes(rawOverride)) {
+    if (DIRECT_CHAT_CONCRETE_EFFORTS.includes(rawOverride)) {
       if (!DIRECT_CHAT_REASONING_ADAPTERS.has(adapter)) {
         return {
           ok: false,
@@ -100,7 +101,7 @@ function resolveDirectChatReasoning({ session, hostAdapterType = '', bodyReasoni
     return { ok: true, reasoningEffort: '', isOneTurnOverride: true, selectedMode: 'auto' };
   }
   const pref = session?.chatPreferences?.reasoning?.value;
-  if (DIRECT_CHAT_REASONING_ADAPTERS.has(adapter) && pref && pref.mode === 'pinned' && CONCRETE_REASONING_EFFORTS.includes(pref.effort)) {
+  if (DIRECT_CHAT_REASONING_ADAPTERS.has(adapter) && pref && pref.mode === 'pinned' && DIRECT_CHAT_CONCRETE_EFFORTS.includes(pref.effort)) {
     return { ok: true, reasoningEffort: pref.effort, isOneTurnOverride: false, selectedMode: pref.effort };
   }
   return {

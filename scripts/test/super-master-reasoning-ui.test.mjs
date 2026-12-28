@@ -1399,11 +1399,12 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
           await diagnostic.waitFor({ state: 'detached' });
         }
 
-        // The direct menu adds the shared reset action but still excludes adaptive.
+        // The direct menu adds the shared reset action and 'none', while excluding adaptive.
         await reasoning.click();
         await reasoningMenu.waitFor({ state: 'visible' });
         assert.equal(await reasoningMenu.locator('[data-effort="adaptive"]').isVisible(), false);
-        await assertMenuTypography(reasoningMenu, width, 7);
+        assert.equal(await reasoningMenu.locator('[data-effort="none"]').isVisible(), true);
+        await assertMenuTypography(reasoningMenu, width, 8);
 
         // 4) Persistent selection calls PATCH /api/sessions/copilot-chat with chatPreferences.reasoning
         const firstPatch = page.waitForResponse((res) => res.request().method() === 'PATCH' && res.url().endsWith('/api/sessions/copilot-chat'));

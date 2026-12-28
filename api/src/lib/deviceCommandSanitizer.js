@@ -46,7 +46,7 @@ function createCommandPayloadSanitizer({
       if (out.reasoningEffort !== undefined) {
         const effort = String(out.reasoningEffort).toLowerCase();
         if (!ALLOWED_REASONING_EFFORTS.includes(effort)) {
-          return { ok: false, error: 'reasoningEffort must be one of: low, medium, high, xhigh, max.' };
+          return { ok: false, error: 'reasoningEffort must be one of: none, low, medium, high, xhigh, max.' };
         }
         out.reasoningEffort = effort;
       }
