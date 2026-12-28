@@ -540,8 +540,10 @@ test('createStreamingPcm16ToOpusEncoder handles mock spawn ffmpeg flags and SIGK
 
   const ctrl = new AbortController();
   const encoder = createStreamingPcm16ToOpusEncoder({
-    sampleRate: 16000,
-    channels: 1,
+    sampleRate: 24000,
+    inputSampleRate: 16000,
+    channels: 2,
+    inputChannels: 1,
     frameDurationMs: 60,
     volume: 50,
     ffmpegPath: '/usr/bin/ffmpeg',
@@ -554,6 +556,14 @@ test('createStreamingPcm16ToOpusEncoder handles mock spawn ffmpeg flags and SIGK
   });
 
   assert.equal(spawnedCmd, '/usr/bin/ffmpeg');
+  const inputIdx = spawnedArgs.indexOf('-i');
+  assert.ok(inputIdx > 0, 'Expected -i flag');
+  const preInput = spawnedArgs.slice(0, inputIdx);
+  const postInput = spawnedArgs.slice(inputIdx + 2);
+  assert.equal(preInput[preInput.indexOf('-ar') + 1], '16000', 'Input PCM sample rate must precede -i');
+  assert.equal(preInput[preInput.indexOf('-ac') + 1], '1', 'Input PCM channels (mono) must precede -i');
+  assert.equal(postInput[postInput.indexOf('-ar') + 1], '24000', 'Output Opus sample rate must follow -i');
+  assert.equal(postInput[postInput.indexOf('-ac') + 1], '2', 'Output Opus device channels must follow -i');
   assert.ok(spawnedArgs.includes('-flush_packets'));
   assert.ok(spawnedArgs.includes('-page_duration'));
   assert.ok(spawnedArgs.includes('60000'));
@@ -637,6 +647,152 @@ test('streamingSpeaker mid-stream notifyTool immediately aborts active streaming
   const ttsStates = device.jsonFrames.filter((m) => m.type === 'tts').map((m) => m.state);
   assert.ok(ttsStates.includes('stop'));
   assert.ok(!ttsStates.includes('sentence_end'), 'Suppressed sentence must not emit sentence_end');
+});
+
+test('synthesizeVolcengineDirectStream rejects with ETIMEDOUT on pre-chunk and mid-stream inactivity stalls', async () => {
+  const issueVolcToken = async () => ({
+    provider: 'volcengine',
+    token: 'k',
+    ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+    expiresInSeconds: 300,
+  });
+
+  // Case 1: Pre-first-chunk stall on ReadableStream
+  const fetchPreStall = async () => ({
+    ok: true,
+    status: 200,
+    body: new ReadableStream({ start() { /* never enqueues */ } }),
+  });
+  const clientPre = createDirectSpeechClient({ issueToken: issueVolcToken, fetchImpl: fetchPreStall, timeoutMs: 40 });
+  const streamPre = await clientPre.synthesizeVolcengineDirectStream({ text: '首块超时' });
+  await assert.rejects(async () => {
+    for await (const _c of streamPre.chunks) { /* drain */ }
+  }, (err) => err.provider === 'volcengine' && err.code === 'ETIMEDOUT');
+
+  // Case 2: Mid-stream stall after emitting chunk 1
+  const enc = new TextEncoder();
+  const pcm1 = Buffer.alloc(320, 0x44).toString('base64');
+  const fetchMidStall = async () => ({
+    ok: true,
+    status: 200,
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(enc.encode(`{"code":0,"data":"${pcm1}"}\n`));
+        // Never sends chunk 2 or closes
+      },
+    }),
+  });
+  const clientMid = createDirectSpeechClient({ issueToken: issueVolcToken, fetchImpl: fetchMidStall, timeoutMs: 40 });
+  const streamMid = await clientMid.synthesizeVolcengineDirectStream({ text: '中途超时' });
+  const received = [];
+  await assert.rejects(async () => {
+    for await (const c of streamMid.chunks) received.push(c);
+  }, (err) => err.provider === 'volcengine' && err.code === 'ETIMEDOUT');
+  assert.equal(received.length, 1);
+});
+
+test('synthesizeVolcengineDirectStream honors abort during getCredential, aborts Symbol.asyncIterator bodies, and cancels reader on early break', async () => {
+  // Case 1: Abort during await getCredential() must prevent fetchImpl from running
+  let fetchCalled = false;
+  const ctrlCred = new AbortController();
+  const clientCred = createDirectSpeechClient({
+    issueToken: async () => {
+      ctrlCred.abort(new Error('aborted during token fetch'));
+      return {
+        provider: 'volcengine',
+        token: 'k',
+        ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+        expiresInSeconds: 300,
+      };
+    },
+    fetchImpl: async () => {
+      fetchCalled = true;
+      throw new Error('should not call fetchImpl');
+    },
+  });
+  await assert.rejects(
+    () => clientCred.synthesizeVolcengineDirectStream({ text: '取消', signal: ctrlCred.signal }),
+    /aborted during token fetch/,
+  );
+  assert.equal(fetchCalled, false);
+
+  // Case 2: Abort on a Symbol.asyncIterator body (non-ReadableStream) wakes immediately without hanging
+  const ctrlIter = new AbortController();
+  let iterDestroyed = false;
+  const enc = new TextEncoder();
+  const pcm = Buffer.alloc(320, 0x55).toString('base64');
+  const asyncIterBody = {
+    destroy() { iterDestroyed = true; },
+    async *[Symbol.asyncIterator]() {
+      yield enc.encode(`{"code":0,"data":"${pcm}"}\n`);
+      await new Promise(() => {}); // hangs forever unless aborted
+    },
+  };
+  const clientIter = createDirectSpeechClient({
+    issueToken: async () => ({
+      provider: 'volcengine',
+      token: 'k',
+      ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+      expiresInSeconds: 300,
+    }),
+    fetchImpl: async () => ({ ok: true, status: 200, body: asyncIterBody }),
+  });
+  const streamIter = await clientIter.synthesizeVolcengineDirectStream({ text: '异步迭代器取消', signal: ctrlIter.signal });
+  const got = [];
+  for await (const c of streamIter.chunks) {
+    got.push(c);
+    ctrlIter.abort(new Error('cancel iter'));
+  }
+  assert.equal(got.length, 1);
+  assert.equal(iterDestroyed, true);
+
+  // Case 3: Early consumer break without aborting signal still cancels the ReadableStream reader
+  let earlyCancelled = false;
+  const clientEarly = createDirectSpeechClient({
+    issueToken: async () => ({
+      provider: 'volcengine',
+      token: 'k',
+      ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+      expiresInSeconds: 300,
+    }),
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(enc.encode(`{"code":0,"data":"${pcm}"}\n{"code":0,"data":"${pcm}"}\n`));
+        },
+        cancel() { earlyCancelled = true; },
+      }),
+    }),
+  });
+  const streamEarly = await clientEarly.synthesizeVolcengineDirectStream({ text: '提前退出' });
+  for await (const _c of streamEarly.chunks) {
+    break;
+  }
+  assert.equal(earlyCancelled, true);
+});
+
+test('createStreamingPcm16ToOpusEncoder surfaces Ogg extractor overflow errors instead of swallowing them', async () => {
+  let killed = false;
+  const fakeChild = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    kill() {
+      killed = true;
+      this.emit('close', null, 'SIGKILL');
+    },
+  });
+  const encoder = createStreamingPcm16ToOpusEncoder({
+    spawnImpl: () => fakeChild,
+  });
+  // Emit a single >2MB non-OggS chunk to overflow MAX_OGG_BUFFER_BYTES
+  fakeChild.stdout.write(Buffer.alloc(2 * 1024 * 1024 + 16, 0x41));
+  await assert.rejects(async () => {
+    for await (const _pkt of encoder) { /* drain */ }
+  }, /Streaming Ogg\/Opus buffer exceeded/);
+  assert.equal(killed, true);
 });
 
 test('build-release.mjs includes src/streamingTtsPipe.mjs in GATEWAY_BUNDLE_FILES', () => {

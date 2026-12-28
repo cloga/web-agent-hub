@@ -99,23 +99,28 @@ function buildVolumeFilterArg(volume) {
  */
 export function createStreamingPcm16ToOpusEncoder({
   sampleRate = 16000,
+  inputSampleRate = sampleRate,
   channels = 1,
+  inputChannels = 1,
   frameDurationMs = 60,
   volume = null,
   ffmpegPath = '',
   signal = null,
   spawnImpl = spawn,
 } = {}) {
-  const safeSr = Math.max(8000, Math.min(48000, Math.floor(Number(sampleRate) || 16000)));
-  const safeCh = Math.max(1, Math.min(2, Math.floor(Number(channels) || 1)));
+  const safeOutSr = Math.max(8000, Math.min(48000, Math.floor(Number(sampleRate) || 16000)));
+  const safeInSr = Math.max(8000, Math.min(48000, Math.floor(Number(inputSampleRate) || safeOutSr)));
+  const safeOutCh = Math.max(1, Math.min(2, Math.floor(Number(channels) || 1)));
+  const safeInCh = Math.max(1, Math.min(2, Math.floor(Number(inputChannels) || 1)));
   const safeFrameMs = [10, 20, 40, 60].includes(Number(frameDurationMs)) ? Number(frameDurationMs) : 60;
   const volFilter = buildVolumeFilterArg(volume);
 
   const args = [
     '-hide_banner', '-loglevel', 'error',
-    '-f', 's16le', '-ar', String(safeSr), '-ac', String(safeCh), '-i', 'pipe:0',
+    '-f', 's16le', '-ar', String(safeInSr), '-ac', String(safeInCh), '-i', 'pipe:0',
     ...(volFilter ? ['-af', volFilter] : []),
-    '-c:a', 'libopus', '-b:a', '24k', '-vbr', 'on', '-application', 'voip',
+    '-c:a', 'libopus', '-ar', String(safeOutSr), '-ac', String(safeOutCh),
+    '-b:a', '24k', '-vbr', 'on', '-application', 'voip',
     '-frame_duration', String(safeFrameMs),
     '-flush_packets', '1',
     '-page_duration', String(safeFrameMs * 1000),
@@ -140,6 +145,13 @@ export function createStreamingPcm16ToOpusEncoder({
     fn();
   };
 
+  const killChild = () => {
+    try { child?.stdin?.destroy?.(); } catch { /* ignore */ }
+    try { child?.stdout?.destroy?.(); } catch { /* ignore */ }
+    try { child?.stderr?.destroy?.(); } catch { /* ignore */ }
+    try { child?.kill?.('SIGKILL'); } catch { /* ignore */ }
+  };
+
   const finish = (err = null) => {
     if (err && !terminalError && !aborted) terminalError = err;
     if (closed) return;
@@ -148,15 +160,17 @@ export function createStreamingPcm16ToOpusEncoder({
     wake();
   };
 
-  const abort = (err = null) => {
+  const fail = (err) => {
+    if (closed || aborted) return;
+    if (err && !terminalError) terminalError = err;
+    killChild();
+    finish(err);
+  };
+
+  const abort = () => {
     if (aborted) return;
     aborted = true;
-    if (err && !terminalError) terminalError = err;
-    signal?.removeEventListener?.('abort', onAbort);
-    try { child?.stdin?.destroy?.(); } catch { /* ignore */ }
-    try { child?.stdout?.destroy?.(); } catch { /* ignore */ }
-    try { child?.stderr?.destroy?.(); } catch { /* ignore */ }
-    try { child?.kill?.('SIGKILL'); } catch { /* ignore */ }
+    killChild();
     finish();
   };
 
@@ -187,7 +201,7 @@ export function createStreamingPcm16ToOpusEncoder({
           wake();
         }
       } catch (err) {
-        abort(err);
+        fail(err);
       }
     });
     child.stderr?.on?.('data', (chunk) => {
@@ -352,8 +366,10 @@ export async function streamDirectTtsToDevice({
     }
 
     const encOpts = {
-      sampleRate: streamRes.sampleRate || sampleRate,
+      sampleRate,
+      inputSampleRate: streamRes.sampleRate || sampleRate,
       channels,
+      inputChannels: streamRes.channels || 1,
       frameDurationMs,
       ...(needsSoftwareVolume ? { volume } : {}),
       signal: streamAbort.signal,
@@ -377,10 +393,8 @@ export async function streamDirectTtsToDevice({
       } catch (err) {
         if (!streamAbort.signal.aborted && !isStaleOrAborted()) {
           producerError = err;
-          encoder.abort(err);
-        } else {
-          encoder.abort();
         }
+        encoder.abort();
       }
     })();
 
