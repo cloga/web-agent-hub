@@ -185,14 +185,20 @@ async function handlePostSpeechStt(request, { store = null, env = process.env, f
 
 async function handlePostSpeechToken(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs } = {}) {
   const activeStore = store || getStore(env);
-  if (!(await authenticateSpeechCaller(request, { store: activeStore, env }))) {
+  const caller = await authenticateSpeechCaller(request, { store: activeStore, env });
+  if (!caller) {
     return respond(401, { ok: false, error: 'Unauthorized' });
   }
   const parsed = await parseJsonObjectBody(request, { optional: true });
   if (parsed.error) return parsed.error;
 
+  const requestedProvider = String(parsed.body.provider || 'azure').trim().toLowerCase() || 'azure';
+  if (requestedProvider === 'volcengine' && !caller.hostAuth && caller.member?.role !== 'owner') {
+    return respond(403, { ok: false, code: 'FORBIDDEN', error: 'Volcengine Realtime ASR credential requires host or owner authentication.' });
+  }
+
   const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
-  const result = await issueSpeechToken({ provider: parsed.body.provider || 'azure' }, { env: effectiveEnv, fetchImpl, timeoutMs });
+  const result = await issueSpeechToken({ provider: requestedProvider }, { env: effectiveEnv, fetchImpl, timeoutMs });
   if (!result.ok) return respondBrokerError(result, 'Speech token issuance failed.');
   return respond(200, {
     ok: true,
@@ -200,6 +206,8 @@ async function handlePostSpeechToken(request, { store = null, env = process.env,
     token: result.token,
     region: result.region,
     expiresInSeconds: result.expiresInSeconds,
+    ...(result.endpoint ? { endpoint: result.endpoint } : {}),
+    ...(result.model ? { model: result.model } : {}),
   });
 }
 

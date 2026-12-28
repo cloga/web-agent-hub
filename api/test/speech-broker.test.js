@@ -772,6 +772,34 @@ test('Token: issues Azure STS token and rejects invalid region (SSRF guard)', as
   assert.equal(called, false);
 });
 
+test('Token: issues Volcengine Realtime ASR credential for host/owner and blocks non-owner members', async () => {
+  const env = makeConfiguredEnv({
+    HUB_MEMBERS_JSON: JSON.stringify([
+      { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
+      { memberId: 'guest', role: 'member', allowedHosts: ['host-alpha'] },
+    ]),
+    HUB_VOLCENGINE_ASR_API_KEY: 'volc-rt-fixture-key',
+    HUB_VOLCENGINE_ASR_REALTIME_MODEL: 'seed-asr-realtime-2.5-261225',
+  });
+  const store = new MemoryStore();
+
+  const hostRes = await handlePostSpeechToken(
+    makeReq({ hostToken: 'host-fixture-pass', env, body: { provider: 'volcengine' } }),
+    { store, env },
+  );
+  assert.equal(hostRes.status, 200);
+  assert.equal(hostRes.jsonBody.provider, 'volcengine');
+  assert.equal(hostRes.jsonBody.token, 'volc-rt-fixture-key');
+  assert.equal(hostRes.jsonBody.model, 'seed-asr-realtime-2.5-261225');
+  assert.equal(hostRes.jsonBody.endpoint, 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime');
+
+  const guestRes = await handlePostSpeechToken(
+    makeReq({ memberId: 'guest', env, body: { provider: 'volcengine' } }),
+    { store, env },
+  );
+  assert.equal(guestRes.status, 403);
+});
+
 test('SSML helpers validate parameters and escape XML entities', () => {
   assert.equal(escapeXml('<tag attr="1">&\'2\'</tag>'), '&lt;tag attr=&quot;1&quot;&gt;&amp;&apos;2&apos;&lt;/tag&gt;');
   assert.throws(() => buildAzureSsml('hi', { voice: 'bad voice!' }), /voice/i);

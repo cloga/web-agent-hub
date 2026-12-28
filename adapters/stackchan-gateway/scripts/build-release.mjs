@@ -11,6 +11,7 @@ const DEFAULT_REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 
 export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'package.json',
+  'src/asrTelemetry.mjs',
   'src/audioCodec.mjs',
   'src/audioFocus.mjs',
   'src/audioFrontend.mjs',
@@ -39,6 +40,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/vad.mjs',
   'src/visionBuffer.mjs',
   'src/voiceCommands.mjs',
+  'src/volcengineStreamingAsr.mjs',
   'src/werewolfBridge.mjs',
   'src/werewolfClient.mjs',
   'src/wsServer.mjs',

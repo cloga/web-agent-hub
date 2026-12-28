@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { prepareUplinkPcm16 } from './audioCodec.mjs';
 import { wrapPcm16AsWav } from './speech.mjs';
+import { isPartialFlicker } from './asrTelemetry.mjs';
+import { normalizeVolcengineRealtimeConfig, startVolcengineRealtimeSession } from './volcengineStreamingAsr.mjs';
 
 const TOKEN_REFRESH_MARGIN_MS = 60_000;
 const DEFAULT_TOKEN_TTL_SECONDS = 540;
@@ -67,19 +69,34 @@ function bindWsEvents(ws, handlers) {
 
 export function createStreamingAsrManager({
   speechProvider, audioCodec = null, preprocessPcm16 = null, createChunkPreprocessState = null,
+  volcengineConfig = null,
   WebSocketImpl = globalThis.WebSocket,
   enabled = true, language = 'zh-CN', batchFrames = 4, finishTimeoutMs = 2500,
   logger = console, nowImpl = Date.now,
 } = {}) {
   const effectiveBatchFrames = Math.max(1, Math.floor(Number(batchFrames) || 4));
   const defaultFinishTimeoutMs = Math.max(50, Math.floor(Number(finishTimeoutMs) || 2500));
+  const volcCfg = normalizeVolcengineRealtimeConfig(volcengineConfig || {});
   let tokenCache = null, tokenInFlight = null;
+  let volcTokenCache = null, volcTokenInFlight = null;
 
-  const isAvailable = () => {
-    if (!enabled || typeof speechProvider?.issueToken !== 'function' || typeof WebSocketImpl !== 'function') return false;
+  const resolveBackend = () => {
+    if (!enabled || typeof WebSocketImpl !== 'function') return '';
     const asr = typeof speechProvider?.getAsrProvider === 'function' ? String(speechProvider.getAsrProvider() || '').trim().toLowerCase() : '';
-    return !asr || asr === 'auto' || asr === 'azure';
+    const hasHubToken = typeof speechProvider?.issueToken === 'function';
+    const hasLocalVolc = Boolean(volcCfg.apiKey);
+    if (asr === 'volcengine') {
+      return (hasLocalVolc || hasHubToken) ? 'volcengine' : '';
+    }
+    if (asr === 'azure') {
+      return hasHubToken ? 'azure' : '';
+    }
+    // In auto mode, prefer direct Volcengine Realtime ASR when a local API key is explicitly configured.
+    if (hasLocalVolc) return 'volcengine';
+    return hasHubToken ? 'azure' : '';
   };
+
+  const isAvailable = () => Boolean(resolveBackend());
 
   async function getToken() {
     if (tokenCache?.token && tokenCache.region && nowImpl() < tokenCache.expiresAt - TOKEN_REFRESH_MARGIN_MS) {
@@ -102,17 +119,64 @@ export function createStreamingAsrManager({
     return tokenInFlight;
   }
 
+  async function getVolcengineAuth() {
+    if (volcCfg.apiKey) {
+      return { apiKey: volcCfg.apiKey, endpoint: volcCfg.endpoint, model: volcCfg.model };
+    }
+    if (volcTokenCache?.token && nowImpl() < volcTokenCache.expiresAt - TOKEN_REFRESH_MARGIN_MS) {
+      return volcTokenCache;
+    }
+    if (!volcTokenInFlight) {
+      volcTokenInFlight = Promise.resolve()
+        .then(() => speechProvider.issueToken({ provider: 'volcengine' }))
+        .then((res) => {
+          const token = String(res?.token || '').trim();
+          if (!token) throw new Error('Volcengine speech token response missing token.');
+          const rawTtl = Number(res?.expiresInSeconds);
+          const ttlSec = Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : DEFAULT_TOKEN_TTL_SECONDS;
+          volcTokenCache = {
+            token,
+            endpoint: String(res?.endpoint || volcCfg.endpoint || '').trim(),
+            model: String(res?.model || volcCfg.model || '').trim(),
+            expiresAt: nowImpl() + ttlSec * 1000,
+          };
+          return volcTokenCache;
+        })
+        .finally(() => { volcTokenInFlight = null; });
+    }
+    return volcTokenInFlight;
+  }
+
   function startSession(device, { onPartial = null } = {}) {
-    if (!isAvailable()) return null;
+    const backend = resolveBackend();
+    if (!backend) return null;
+    if (backend === 'volcengine') {
+      return startVolcengineRealtimeSession({
+        device,
+        config: volcCfg,
+        resolveAuth: getVolcengineAuth,
+        audioCodec,
+        preprocessPcm16,
+        createChunkPreprocessState,
+        WebSocketImpl,
+        batchFrames: effectiveBatchFrames,
+        finishTimeoutMs: defaultFinishTimeoutMs,
+        onPartial,
+        logger,
+        nowImpl,
+      });
+    }
 
     const connectionId = randomUUID().replace(/-/g, '');
     const requestId = randomUUID().replace(/-/g, '');
     const sampleRate = Math.max(8000, Math.min(48000, Math.floor(Number(device?.audioSampleRate) || 16000)));
     const channels = Math.max(1, Math.min(2, Math.floor(Number(device?.audioChannels) || 1)));
     const wsOpenState = typeof WebSocketImpl.OPEN === 'number' ? WebSocketImpl.OPEN : 1;
+    const startedAt = nowImpl();
 
     let ws = null, wsReady = false, aborted = false, closed = false, turnEnded = false, eofSent = false;
-    let failedReason = '', lastPartial = '', partialsCount = 0, finishWaiter = null;
+    let failedReason = '', lastPartial = '', partialsCount = 0, partialFlickerCount = 0, audioBytes = 0, finishWaiter = null;
+    let connectMs = null, firstAudioSentAt = null, firstPartialAt = null, finishCalledAt = null, finalReceivedAt = null;
     let decodeChain = Promise.resolve();
     const pendingRawChunks = [], outboundFrames = [], finalParts = [];
 
@@ -155,7 +219,11 @@ export function createStreamingAsrManager({
         .then(async () => {
           if (aborted || failedReason || batch.length === 0) return;
           const pcm = await prepareUplinkPcm16(batch, device, { codec: audioCodec, preprocessPcm16: chunkPreprocess, logger });
-          if (!aborted && !failedReason && pcm?.length) sendFrame(buildAzureWsBinaryAudioFrame(requestId, pcm));
+          if (!aborted && !failedReason && pcm?.length) {
+            audioBytes += pcm.length;
+            if (firstAudioSentAt === null) firstAudioSentAt = nowImpl();
+            sendFrame(buildAzureWsBinaryAudioFrame(requestId, pcm));
+          }
         })
         .catch((err) => {
           logger?.warn?.(`[stackchan-gateway] streaming ASR decode failed: ${err?.message || err}`);
@@ -190,6 +258,7 @@ export function createStreamingAsrManager({
                 JSON.stringify({ phraseDetection: { mode: 'Conversation' } }),
               ));
               ws.send(buildAzureWsBinaryAudioFrame(requestId, buildStreamingWavHeader({ sampleRate, channels, bitsPerSample: 16 })));
+              connectMs = Math.max(0, nowImpl() - startedAt);
               wsReady = true;
               drainOutbound();
             } catch (err) {
@@ -202,15 +271,18 @@ export function createStreamingAsrManager({
             if (msg.path === 'speech.hypothesis') {
               const partial = typeof msg.body?.Text === 'string' ? msg.body.Text.trim() : '';
               if (partial) {
+                if (firstPartialAt === null) firstPartialAt = nowImpl();
+                if (isPartialFlicker(lastPartial, partial)) partialFlickerCount += 1;
                 lastPartial = partial;
                 partialsCount += 1;
                 try { onPartial?.(partial); } catch { /* ignore */ }
               }
             } else if (msg.path === 'speech.phrase' && msg.body?.RecognitionStatus === 'Success') {
               const phrase = String(msg.body?.DisplayText || msg.body?.NBest?.[0]?.Display || '').trim();
-              if (phrase) finalParts.push(phrase);
+              if (phrase) { finalParts.push(phrase); finalReceivedAt = nowImpl(); }
             } else if (msg.path === 'turn.end') {
               turnEnded = true;
+              if (finalReceivedAt === null) finalReceivedAt = nowImpl();
               resolveWaiter();
             }
           },
@@ -249,8 +321,32 @@ export function createStreamingAsrManager({
       }
       return decodeChain;
     };
+    const buildAzureMetrics = ({ ok, text, reason = '' }) => {
+      const endAt = finalReceivedAt ?? nowImpl();
+      const ttftMs = firstPartialAt !== null && firstAudioSentAt !== null
+        ? Math.max(0, firstPartialAt - firstAudioSentAt)
+        : (firstPartialAt !== null ? Math.max(0, firstPartialAt - startedAt) : null);
+      const e2fMs = finishCalledAt !== null ? Math.max(0, endAt - finishCalledAt) : null;
+      return {
+        provider: 'azure-ws',
+        model: `azure-ws-v1:${language}`,
+        usedStreaming: true,
+        fallbackUsed: false,
+        ok,
+        ...(reason ? { reason } : {}),
+        connectMs,
+        ttftMs,
+        e2fMs,
+        totalMs: Math.max(0, endAt - startedAt),
+        audioBytes,
+        partialsCount,
+        partialFlickerCount,
+        textChars: text.length,
+      };
+    };
     const finish = async ({ timeoutMs = defaultFinishTimeoutMs } = {}) => {
-      if (aborted) return { ok: false, text: '', partialsCount, usedStreaming: true, reason: 'aborted' };
+      finishCalledAt = nowImpl();
+      if (aborted) return { ok: false, text: '', provider: 'azure-ws', partialsCount, usedStreaming: true, reason: 'aborted', metrics: buildAzureMetrics({ ok: false, text: '', reason: 'aborted' }) };
       await flush();
       if (!aborted && !eofSent) {
         eofSent = true;
@@ -269,15 +365,19 @@ export function createStreamingAsrManager({
         });
       }
       closeWsSafely();
-      if (aborted) return { ok: false, text: '', partialsCount, usedStreaming: true, reason: 'aborted' };
+      if (aborted) return { ok: false, text: '', provider: 'azure-ws', partialsCount, usedStreaming: true, reason: 'aborted', metrics: buildAzureMetrics({ ok: false, text: '', reason: 'aborted' }) };
       const text = finalParts.join('').trim();
-      if (text) return { ok: true, text, provider: 'azure-ws', partialsCount, usedStreaming: true };
+      if (text) return { ok: true, text, provider: 'azure-ws', model: `azure-ws-v1:${language}`, partialsCount, usedStreaming: true, metrics: buildAzureMetrics({ ok: true, text }) };
+      const reason = failedReason || (lastPartial ? 'no_final_phrase' : 'empty_transcript');
       return {
         ok: false,
         text: '',
+        provider: 'azure-ws',
+        model: `azure-ws-v1:${language}`,
         partialsCount,
         usedStreaming: true,
-        reason: failedReason || (lastPartial ? 'no_final_phrase' : 'empty_transcript'),
+        reason,
+        metrics: buildAzureMetrics({ ok: false, text: '', reason }),
       };
     };
     const abort = () => {
@@ -293,5 +393,5 @@ export function createStreamingAsrManager({
     return { requestId, connectionId, pushChunk, flush, finish, abort };
   }
 
-  return { isAvailable, startSession };
+  return { isAvailable, resolveBackend, startSession };
 }

@@ -506,9 +506,13 @@ export function createHubSpeechProvider({
     }
 
     const data = await res.json();
+    const endpoint = String(data?.endpoint || '').trim();
+    const model = String(data?.model || '').trim();
     return {
       token: String(data?.token || ''),
       region: String(data?.region || ''),
+      ...(endpoint ? { endpoint } : {}),
+      ...(model ? { model } : {}),
       provider: String(data?.provider || provider),
       expiresInSeconds: data?.expiresInSeconds ?? null,
     };
