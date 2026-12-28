@@ -133,6 +133,19 @@ Open `http://<host>:18790/stage` on a tablet, phone, or monitor to pair StackCha
 | `robot.unbind_werewolf` | Unbind from the active Werewolf game and stop polling |
 | `robot.stage_show` | Show video, image, markdown, subtitle, or idle view on the companion stage (`kind`, optional `url`, `title`, `text`, `autoplay`, `muted`) |
 | `robot.stage_control` | Control companion stage playback/state (`action`: `pause`, `resume`, `mute`, `unmute`, `clear`) |
+| `robot.homework_start` | Start Homework Companion Mode (`focusMinutes`, `breakMinutes`, `strictness`, `subject`) |
+| `robot.homework_status` | Read live Homework Companion state (phase, timer, stars, posture trend, reminders) |
+| `robot.homework_control` | Control active Homework Companion (`action`: `pause`, `resume`, `break`, `calibrate`, `stop`) |
+
+## Homework Companion Mode (Plan A + Plan B Hybrid)
+
+- **Voice Commands**: `开始写作业` / `开始写作业20分钟`, `休息一下`, `继续写作业`, `还有多久`, `写完了`.
+- **HTTP Control**: `GET /control/homework`, `POST /control/homework/start`, `POST /control/homework/control`.
+- **Companion Stage (`/stage`)**: Automatically switches to the kid-friendly Homework Companion view with live Pomodoro countdown, encouragement sticker, earned stars/red flowers, posture trend bar, and touch controls.
+- **Local ONNX Posture Pre-Screening (Optional Plan B)**: Install lightweight MoveNet Lightning ONNX into `~/.web-agent-hub/posture-models/` so frames stay local on the LAN host with 0 API calls (selective cloud VLM escalation only on suspected distraction); falls back automatically to Plan A periodic VLM / Pomodoro mode when not installed:
+  ```bash
+  bash adapters/stackchan-gateway/scripts/install-posture-onnx.sh
+  ```
 
 ## Xiaozhi OTA Handshake (`GET`/`POST /xiaozhi/ota/`)
 

@@ -83,7 +83,7 @@ function makeWerewolfGame(overrides = {}) {
 
 describe('stageHub helpers', () => {
   it('exposes frozen stage kinds and controls', () => {
-    assert.deepEqual(STAGE_KINDS, ['idle', 'subtitle', 'video', 'image', 'markdown', 'werewolf', 'camera']);
+    assert.deepEqual(STAGE_KINDS, ['idle', 'subtitle', 'video', 'image', 'markdown', 'werewolf', 'camera', 'homework']);
     assert.deepEqual(STAGE_CONTROLS, ['pause', 'resume', 'mute', 'unmute', 'clear', 'camera_on', 'camera_off']);
     assert.equal(Object.isFrozen(STAGE_KINDS), true);
     assert.equal(Object.isFrozen(STAGE_CONTROLS), true);
@@ -542,5 +542,313 @@ describe('stagePage CSP and static guarantees', () => {
     assert.equal(js.includes("fetch('/stage', { credentials: 'same-origin', cache: 'no-store' })"), true);
     assert.equal(renderStageCss().includes('.conn-dot.offline'), true);
     hub.close();
+  });
+
+  it('manages homework stage state, preserves homework on subtitles, and clears cleanly to idle', () => {
+    let tick = 5000;
+    const hub = createStageHub({ now: () => ++tick });
+    const client = makeMockConn();
+    hub.attachClient(client);
+
+    assert.equal(hub.getState().homework, null);
+
+    const hwSnapshot = {
+      active: true,
+      phase: 'focus',
+      subject: '数学',
+      detectorMode: 'onnx',
+      phaseEndsAt: Date.now() + 25 * 60 * 1000,
+      remainingMs: 25 * 60 * 1000,
+      bannerText: '坐姿很端正，继续保持！',
+      bannerTone: 'good',
+      stars: 2,
+      pomodorosCompleted: 1,
+      postureReminders: 1,
+      focusReminders: 0,
+      qaCount: 3,
+      postureHistory: [
+        { status: 'focused', ts: 1000 },
+        { status: 'slouching', ts: 2000 },
+      ],
+      ignoredFn: () => 'strip-me',
+    };
+
+    const res = hub.updateHomework(hwSnapshot);
+    assert.equal(res.ok, true);
+    assert.equal(res.state.kind, 'homework');
+    assert.equal(res.state.homework.phase, 'focus');
+    assert.equal(res.state.homework.subject, '数学');
+    assert.equal('ignoredFn' in res.state.homework, false);
+    assert.equal(client.sent.at(-1).type, 'stage.homework');
+    assert.equal(client.sent.at(-1).homework.phase, 'focus');
+
+    // Mutating caller snapshot must not mutate internal hub state
+    hwSnapshot.postureHistory.push({ status: 'away', ts: 3000 });
+    assert.equal(hub.getState().homework.postureHistory.length, 2);
+
+    // Incoming Q&A subtitle must keep homework active on main stage while updating bottom subtitle
+    const subRes = hub.updateSubtitle({ author: 'StackChan', text: '这道分数题可以先通分哦', emotion: 'happy' });
+    assert.equal(subRes.ok, true);
+    assert.equal(subRes.state.kind, 'homework');
+    assert.equal(subRes.state.subtitle.text, '这道分数题可以先通分哦');
+    assert.equal(subRes.state.homework.phase, 'focus');
+    assert.equal(client.sent.at(-1).type, 'stage.subtitle');
+
+    // Clearing via null, active: false, or phase: 'idle' returns to idle and broadcasts stage.state
+    const cleared = hub.updateHomework(null);
+    assert.equal(cleared.ok, true);
+    assert.equal(cleared.state.kind, 'idle');
+    assert.equal(cleared.state.homework, null);
+    assert.equal(client.sent.at(-1).type, 'stage.state');
+
+    hub.updateHomework({ active: true, phase: 'break', remainingMs: 300_000 });
+    assert.equal(hub.getState().kind, 'homework');
+    const stoppedByActive = hub.updateHomework({ active: false, phase: 'focus' });
+    assert.equal(stoppedByActive.state.kind, 'idle');
+    assert.equal(stoppedByActive.state.homework, null);
+
+    hub.updateHomework({ active: true, phase: 'calibrating' });
+    const stoppedByIdle = hub.updateHomework({ active: true, phase: 'idle' });
+    assert.equal(stoppedByIdle.state.kind, 'idle');
+    assert.equal(stoppedByIdle.state.homework, null);
+
+    // Clearing homework while another stage kind is shown preserves that stage kind
+    hub.show({ kind: 'markdown', title: '看板', text: 'hello' });
+    const clearWhileMd = hub.updateHomework(null);
+    assert.equal(clearWhileMd.state.kind, 'markdown');
+    hub.close();
+  });
+
+  it('renders strict-CSP homework stage CSS and JS with live timer, posture trend, and control actions', async () => {
+    const html = renderStageHtml();
+    const css = renderStageCss();
+    const js = renderStageJs();
+
+    // Strict CSP: zero innerHTML / outerHTML / insertAdjacentHTML / inline style=
+    for (const asset of [html, css, js]) {
+      assert.equal(/innerHTML|outerHTML|insertAdjacentHTML/.test(asset), false);
+      assert.equal(/\bstyle\s*=/i.test(asset), false);
+    }
+    assert.doesNotThrow(() => new Function(js));
+
+    // All referenced CSS custom properties must exist in :root
+    const rootBlock = css.match(/:root\s*\{([^}]*)\}/)?.[1] || '';
+    const definedVars = new Set([...rootBlock.matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((m) => m[1]));
+    for (const match of css.matchAll(/var\((--[a-z0-9-]+)\)/gi)) {
+      assert.equal(definedVars.has(match[1]), true, `CSS variable ${match[1]} must be defined in :root`);
+    }
+
+    // Required homework CSS classes and mobile breakpoint
+    for (const token of [
+      '.homework-stage', '.hw-header', '.hw-badges', '.hw-phase-pill',
+      '.is-focus', '.is-break', '.is-calibrating', '.is-paused', '.hw-mode-pill',
+      '.hw-hero', '.hw-timer', 'tabular-nums', '.hw-banner',
+      '.tone-good', '.tone-warn', '.tone-info', '.tone-celebrate',
+      '.hw-stats-row', '.hw-stat-card', '.hw-stat-label', '.hw-stat-val', '.hw-stars-bar',
+      '.hw-trend-wrap', '.hw-trend-label', '.hw-trend-dots', '.hw-trend-dot',
+      '.st-focused', '.st-slouching', '.st-away', '.st-distracted',
+      '.hw-controls', '.hw-ctrl-btn', '.is-primary', '.is-danger', '@media (max-width: 520px)',
+    ]) {
+      assert.equal(css.includes(token), true, `Expected CSS to include ${token}`);
+    }
+
+    // Required homework JS symbols and WebSocket message types
+    for (const token of [
+      "homework: '陪写作业'",
+      'stage.homework',
+      'stage.homework_control',
+      'formatHomeworkClock',
+      'renderHomework',
+      'sendHomeworkControl',
+    ]) {
+      assert.equal(js.includes(token), true, `Expected JS to include ${token}`);
+    }
+
+    // Behavioral execution inside a lightweight DOM mock to verify live rendering & button controls
+    class MockClassList {
+      constructor(node) { this.node = node; }
+      add(...cls) {
+        const set = new Set(String(this.node.className || '').split(/\s+/).filter(Boolean));
+        cls.forEach((c) => set.add(c));
+        this.node.className = [...set].join(' ');
+      }
+      remove(...cls) {
+        const set = new Set(String(this.node.className || '').split(/\s+/).filter(Boolean));
+        cls.forEach((c) => set.delete(c));
+        this.node.className = [...set].join(' ');
+      }
+      toggle(c, force) {
+        const set = new Set(String(this.node.className || '').split(/\s+/).filter(Boolean));
+        const has = set.has(c);
+        const next = force === undefined ? !has : Boolean(force);
+        if (next) set.add(c); else set.delete(c);
+        this.node.className = [...set].join(' ');
+      }
+    }
+    class MockNode {
+      constructor(tag) {
+        this.tag = tag;
+        this.className = '';
+        this.textContent = '';
+        this.title = '';
+        this.type = '';
+        this.children = [];
+        this.attrs = {};
+        this.listeners = {};
+        this.classList = new MockClassList(this);
+      }
+      get firstChild() { return this.children[0] || null; }
+      appendChild(child) { this.children.push(child); return child; }
+      append(...nodes) { nodes.forEach((n) => this.appendChild(n)); }
+      removeChild(child) { this.children = this.children.filter((c) => c !== child); return child; }
+      setAttribute(k, v) { this.attrs[k] = String(v); }
+      addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+      click() { (this.listeners.click || []).forEach((fn) => fn()); }
+    }
+    const byId = {};
+    for (const id of [
+      'conn-dot', 'conn-label', 'session-badge', 'camera-btn', 'mode-badge',
+      'stage-main', 'subtitle-bar', 'subtitle-author', 'subtitle-text', 'unlock-overlay', 'unlock-btn',
+    ]) {
+      byId[id] = new MockNode('div');
+    }
+    const wsSent = [];
+    let wsInstance = null;
+    const intervals = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      constructor(url) {
+        this.url = url;
+        this.readyState = 1;
+        this.listeners = {};
+        wsInstance = this;
+      }
+      addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+      send(data) { wsSent.push(JSON.parse(data)); }
+      emit(ev, payload) { (this.listeners[ev] || []).forEach((fn) => fn(payload)); }
+    }
+    const mockDocument = {
+      getElementById: (id) => byId[id] || null,
+      createElement: (tag) => new MockNode(tag),
+    };
+    const mockWindow = {
+      location: { protocol: 'http:', host: '127.0.0.1:18790', search: '' },
+      addEventListener: () => {},
+      setInterval: (fn) => { intervals.push(fn); return intervals.length; },
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+    };
+    new Function('window', 'document', 'WebSocket', 'URLSearchParams', js)(
+      mockWindow, mockDocument, MockWebSocket, URLSearchParams,
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.ok(wsInstance, 'WebSocket client should connect');
+
+    const findNodes = (root, pred, out = []) => {
+      if (pred(root)) out.push(root);
+      for (const c of root.children) findNodes(c, pred, out);
+      return out;
+    };
+
+    // Deliver a focus homework snapshot with 15 posture items -> capped at 12 dots, live clock, 4 focus buttons
+    const focusEndsAt = Date.now() + 125_000;
+    wsInstance.emit('message', {
+      data: JSON.stringify({
+        type: 'stage.homework',
+        state: {
+          kind: 'homework',
+          subtitle: { author: 'StackChan', text: '试试先画线段图', emotion: 'happy', seatNumber: 0 },
+          homework: {
+            active: true,
+            phase: 'focus',
+            subject: '数学',
+            detectorMode: 'onnx',
+            phaseEndsAt: focusEndsAt,
+            bannerText: '很棒，继续加油！',
+            bannerTone: 'good',
+            stars: 9,
+            pomodorosCompleted: 3,
+            postureReminders: 2,
+            focusReminders: 1,
+            qaCount: 4,
+            postureHistory: Array.from({ length: 15 }, (_, i) => ({
+              status: ['focused', 'slouching', 'away', 'distracted'][i % 4],
+            })),
+          },
+        },
+      }),
+    });
+
+    assert.equal(byId['mode-badge'].textContent, '陪写作业');
+    assert.equal(byId['subtitle-bar'].className.includes('hidden'), false);
+    assert.equal(byId['subtitle-text'].textContent, '试试先画线段图');
+
+    const dots = findNodes(byId['stage-main'], (n) => n.className.split(/\s+/).includes('hw-trend-dot'));
+    assert.equal(dots.length, 12);
+    assert.equal(dots.some((d) => d.className.includes('st-focused') && d.title === '专注'), true);
+    assert.equal(dots.some((d) => d.className.includes('st-slouching') && d.title === '低头趴桌'), true);
+    assert.equal(dots.some((d) => d.className.includes('st-away') && d.title === '离座'), true);
+    assert.equal(dots.some((d) => d.className.includes('st-distracted') && d.title === '分心'), true);
+
+    const starsNode = findNodes(byId['stage-main'], (n) => n.className.includes('hw-stars-bar'))[0];
+    assert.equal(starsNode.textContent.includes('×9'), true);
+
+    const timerNode = findNodes(byId['stage-main'], (n) => n.className.includes('hw-timer'))[0];
+    assert.match(timerNode.textContent, /^02:0[456]$/);
+    // Ticking interval updates homework timer cleanly
+    intervals[0]();
+    assert.match(timerNode.textContent, /^02:0[3456]$/);
+
+    const buttons = findNodes(byId['stage-main'], (n) => n.tag === 'button' && n.className.includes('hw-ctrl-btn'));
+    assert.deepEqual(buttons.map((b) => b.textContent), ['休息一下', '暂停', '重新标定', '写完啦']);
+    buttons[1].click();
+    assert.deepEqual(wsSent.at(-1), { type: 'stage.homework_control', action: 'pause' });
+
+    // Deliver paused state -> verify remainingMs formatting and paused control set
+    wsInstance.emit('message', {
+      data: JSON.stringify({
+        type: 'stage.homework',
+        state: {
+          kind: 'homework',
+          subtitle: { author: '', text: '', emotion: 'neutral', seatNumber: 0 },
+          homework: { active: true, phase: 'paused', remainingMs: 90_000, stars: 0, detectorMode: 'timer' },
+        },
+      }),
+    });
+    assert.equal(findNodes(byId['stage-main'], (n) => n.className.includes('hw-timer'))[0].textContent, '01:30');
+    assert.equal(findNodes(byId['stage-main'], (n) => n.className.includes('hw-stars-bar'))[0].textContent, '冲刺第 1 朵小红花');
+    const pausedBtns = findNodes(byId['stage-main'], (n) => n.tag === 'button' && n.className.includes('hw-ctrl-btn'));
+    assert.deepEqual(pausedBtns.map((b) => b.textContent), ['继续专注', '休息一下', '写完啦']);
+    pausedBtns[0].click();
+    assert.deepEqual(wsSent.at(-1), { type: 'stage.homework_control', action: 'resume' });
+
+    // Break and calibrating button sets
+    wsInstance.emit('message', {
+      data: JSON.stringify({
+        type: 'stage.homework',
+        state: {
+          kind: 'homework',
+          subtitle: { author: '', text: '', emotion: 'neutral', seatNumber: 0 },
+          homework: { active: true, phase: 'break', phaseEndsAt: Date.now() + 60_000, detectorMode: 'vlm' },
+        },
+      }),
+    });
+    const breakBtns = findNodes(byId['stage-main'], (n) => n.tag === 'button' && n.className.includes('hw-ctrl-btn'));
+    assert.deepEqual(breakBtns.map((b) => b.textContent), ['开始下一轮', '写完啦']);
+
+    wsInstance.emit('message', {
+      data: JSON.stringify({
+        type: 'stage.homework',
+        state: {
+          kind: 'homework',
+          subtitle: { author: '', text: '', emotion: 'neutral', seatNumber: 0 },
+          homework: { active: true, phase: 'calibrating' },
+        },
+      }),
+    });
+    const calBtns = findNodes(byId['stage-main'], (n) => n.tag === 'button' && n.className.includes('hw-ctrl-btn'));
+    assert.deepEqual(calBtns.map((b) => b.textContent), ['取消退出']);
+    calBtns[0].click();
+    assert.deepEqual(wsSent.at(-1), { type: 'stage.homework_control', action: 'stop' });
   });
 });

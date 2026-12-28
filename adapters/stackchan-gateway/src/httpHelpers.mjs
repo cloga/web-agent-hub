@@ -621,6 +621,7 @@ export function createGatewayHttpHandler({
   werewolf,
   bindWerewolf,
   unbindWerewolf,
+  homework = null,
   stage,
   speak,
   setSpeechProvider,
@@ -709,6 +710,11 @@ export function createGatewayHttpHandler({
         if (method === 'GET' && pathname === '/control/mode') return sendJson(res, 200, { ok: true, mode: getPipelineMode(), modes: pipelineModes });
         if (method === 'GET' && pathname === '/control/werewolf') return sendJson(res, 200, werewolf.getState());
         if (method === 'GET' && pathname === '/control/stage') return sendJson(res, 200, stage.getState());
+        if (pathname.startsWith('/control/homework') && homework?.handleHttpControl) {
+          const body = method === 'POST' ? await readJsonBody(req) : undefined;
+          const hw = await homework.handleHttpControl(method, pathname, body);
+          if (hw?.handled) return sendJson(res, hw.result?.ok === false ? 400 : 200, hw.result);
+        }
         if (method === 'GET' && pathname === '/control/telemetry/asr') {
           const limit = Number(reqUrl.searchParams.get('limit') || 50);
           return sendJson(res, 200, asrTelemetry

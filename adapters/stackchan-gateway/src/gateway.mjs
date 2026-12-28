@@ -24,6 +24,7 @@ import { createAudioFocusManager, AUDIO_CHANNELS } from './audioFocus.mjs';
 import { createThinkingCueController } from './thinkingCue.mjs';
 import { getVoiceCommandCatalog } from './voiceCommands.mjs';
 import { createGatewayAsrTurnHandler } from './gatewayAsrTurn.mjs';
+import { createGatewayHomeworkIntegration } from './homeworkWiring.mjs';
 import { parseAllowedMacSet, checkStageRequestAuth, checkDeviceWsAuth, checkControlRequestAuth, createGatewayHttpHandler, createRelayHandoffController } from './httpHelpers.mjs';
 import { PIPELINE_MODES, normalizePipelineMode, extractRequestedPipelineMode, createPipelineModeController } from './pipelineMode.mjs';
 
@@ -255,7 +256,7 @@ export function createStackChanGateway(options = {}) {
       audioFrontend: audioFrontend.getStatus(),
       voiceCommands: getVoiceCommandCatalog(),
       lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: asrTelemetry.getSummary(), e2eTelemetry: e2eTelemetry.getSummary(),
-      werewolf: werewolf.getState(), stage: stage.getState(), cameraStream: cameraStream.getState(),
+      werewolf: werewolf.getState(), homework: homework.getState(), stage: stage.getState(), cameraStream: cameraStream.getState(),
       cachedFirmware: (() => { const c = typeof getCachedFirmware === 'function' ? getCachedFirmware() : null; return c ? { version: c.version, sha256: c.sha256, size: c.size } : null; })(),
       relayRouting: relayHandoff.getState(),
       updateStatus: typeof getUpdateStatus === 'function' ? getUpdateStatus() : updateStatus,
@@ -331,7 +332,7 @@ export function createStackChanGateway(options = {}) {
     return next;
   }
 
-  async function speak({ text = '', emotion = 'neutral', style = '', voice = '', audio = null, pan = null, postState = '', subtitlePrefix = '', deviceId = '', skipStageSubtitle = false, signal = null } = {}) {
+  async function speak({ text = '', emotion = 'neutral', style = '', voice = '', audio = null, pan = null, postState = '', subtitlePrefix = '', deviceId = '', skipStageSubtitle = false, skipFeedbackState = false, signal = null } = {}) {
     const cleanText = String(text || '').trim();
     const hasPreAudio = Boolean((Buffer.isBuffer(audio) || audio instanceof Uint8Array) && audio.length > 0);
     if (!cleanText && !hasPreAudio) return { ok: false, error: 'text is required' };
@@ -341,7 +342,7 @@ export function createStackChanGateway(options = {}) {
       clearStaleWerewolfUi();
       stage.updateSubtitle({ author: 'StackChan', text: cleanText, emotion: emotion || 'neutral', session: sessionRouter.getActiveSession() });
     }
-    const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, audio, pan, postState, subtitlePrefix, signal })));
+    const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, audio, pan, postState, subtitlePrefix, skipFeedbackState, signal })));
     return {
       ok: true,
       deviceCount: targets.length,
@@ -423,6 +424,7 @@ export function createStackChanGateway(options = {}) {
   });
 
   async function bindWerewolf(gameId, opts = {}) {
+    if (homework.isActive()) void homework.stopHomework({ speakGoodbye: false });
     for (const dev of devices.values()) {
       if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Superseded by Werewolf narration')); dev.activeTurnAbort = null; hardwareCtrl.stopPulse(dev); }
       releaseDialogFocus(dev, 'superseded');
@@ -445,6 +447,12 @@ export function createStackChanGateway(options = {}) {
     clearWerewolfUi(); relayHandoff.schedulePostTurn('werewolf_end');
     return res;
   }
+
+  const homework = createGatewayHomeworkIntegration({
+    options, env: process.env, devices, visionBuffer, hardwareCtrl, speak, stage, audioFocus, AUDIO_CHANNELS,
+    hubClient, sessionRouter, resolveTargetSession, unbindWerewolf, schedulePostTurn: (r) => relayHandoff.schedulePostTurn(r), logger,
+  });
+  hardwareCtrl.setGazeSuppressedCheck(() => homework.isActive());
 
   async function capturePhoto({ seconds = 15, maxFrames = maxKeyframesPerTurn, question = '', prompt = '', sessionId = '', uploadToHub = false, deviceId = '', timeoutMs = 12_000 } = {}) {
     let frames = [], triggeredDeviceCapture = false;
@@ -551,7 +559,7 @@ export function createStackChanGateway(options = {}) {
     schedulePostTurn: (reason) => relayHandoff.schedulePostTurn(reason),
     getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume,
     speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry, recordGatewayE2eTurn, thinkingCue, speakerProfiles, speakerGaze, hardwareCtrl,
-    stage: stageFacade, sessionRouter, hubClient, werewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi, audioFocus, visionBuffer,
+    stage: stageFacade, sessionRouter, hubClient, werewolf, unbindWerewolf, homework, clearWerewolfUi, clearStaleWerewolfUi, audioFocus, visionBuffer,
     resolveTargetSession, speakToDevice, lastDiagnostics, telemetry, logger,
   });
 
@@ -625,7 +633,7 @@ export function createStackChanGateway(options = {}) {
       device.listening = true;
       lastDiagnostics.peakVadRms = null;
       hardwareCtrl.setFeedbackState(device, 'listening');
-      if (autoVisualGaze && device.mcpSupported && !werewolf.isActive()) void speakerGaze.trackSpeakerVisually(device);
+      if (autoVisualGaze && device.mcpSupported && !werewolf.isActive() && !homework.isActive()) void speakerGaze.trackSpeakerVisually(device);
       if (captureCameraOnListen && supportsStackChanFrames(device)) {
         device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
       }
@@ -681,13 +689,13 @@ export function createStackChanGateway(options = {}) {
     }
   }
 
-  const relayHandoff = createRelayHandoffController({ devices, rebootDevice: (d) => hardwareCtrl.rebootDevice(d), isBusy: () => werewolf.isActive(), postTurnDelayMs: handoffPostTurnDelayMs, logger });
+  const relayHandoff = createRelayHandoffController({ devices, rebootDevice: (d) => hardwareCtrl.rebootDevice(d), isBusy: () => werewolf.isActive() || homework.isActive(), postTurnDelayMs: handoffPostTurnDelayMs, logger });
   const checkStageAuth = (req, url) => checkStageRequestAuth(req, url, { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl });
   const checkControlAuth = (req, res) => checkControlRequestAuth(req, res, { controlToken: cleanControlToken });
 
   const handleHttpRequest = createGatewayHttpHandler({
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
-    sessionRouter, werewolf, bindWerewolf, unbindWerewolf, stage: stageFacade, speak, setSpeechProvider,
+    sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, stage: stageFacade, speak, setSpeechProvider,
     capturePhoto, emoteMove, moveHead, setLed, speakerProfiles, asrTelemetry, e2eTelemetry, cameraStream,
     onVisionUpload: (jpeg, meta = {}) => { visionBuffer.push(jpeg, { deviceId: meta.deviceId || 'mcp-camera', isStreamFrame: Boolean(meta.isStreamFrame) }); cameraStream.pushFrame(jpeg, meta); },
     checkStageAuth, checkControlAuth, stageAuthOpts: { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl },
@@ -715,6 +723,8 @@ export function createStackChanGateway(options = {}) {
         else if (msg?.type === 'stage.camera_control') {
           if (payload?.action === 'snapshot') void capturePhoto({ maxFrames: 1, timeoutMs: 8000 }).catch(() => {});
           else if (typeof payload?.enabled === 'boolean') stageControl({ action: payload.enabled ? 'camera_on' : 'camera_off' });
+        } else if (msg?.type === 'stage.homework_control' && payload?.action) {
+          void homework.controlHomework(payload).catch(() => {});
         }
       });
       return;
@@ -761,34 +771,22 @@ export function createStackChanGateway(options = {}) {
   });
 
   const stop = () => new Promise((resolve) => {
-    relayHandoff.stop();
-    lanPresence.stop();
-    cameraStream.close();
+    relayHandoff.stop(); lanPresence.stop(); cameraStream.close(); homework.destroy();
     for (const dev of Array.from(devices.values())) {
-      stopDeviceVad(dev);
-      abortDeviceAsr(dev);
-      dev.listening = false;
-      if (dev.activeTurnAbort) {
-        dev.activeTurnAbort.abort(new Error('Gateway shutting down'));
-        dev.activeTurnAbort = null;
-      }
+      stopDeviceVad(dev); abortDeviceAsr(dev); dev.listening = false;
+      if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Gateway shutting down')); dev.activeTurnAbort = null; }
       releaseDialogFocus(dev, 'shutdown');
       try { dev.conn?.close?.(1001, 'Gateway shutting down'); } catch { /* ignore */ }
     }
-    devices.clear();
-    hardwareCtrl.stopAllPulses();
-    unbindWerewolf();
-    stage.close?.();
-    wss.close();
+    devices.clear(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); wss.close();
     if (!httpServer.listening) return resolve();
-    httpServer.close(() => resolve());
-    httpServer.closeIdleConnections?.();
-    httpServer.closeAllConnections?.();
+    httpServer.close(() => resolve()); httpServer.closeIdleConnections?.(); httpServer.closeAllConnections?.();
   });
 
   return {
     start, stop, getStatus, getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({ ok: true, audioFrontend: audioFrontend.getStatus(), asrCircuit: typeof speechProvider?.getAsrCircuitState === 'function' ? speechProvider.getAsrCircuitState() : null, lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(asrLimit) }, e2eTelemetry: { summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(asrLimit) }, recentLogs: logRing.getRecent(logLimit) }), getSpeechProvider, setSpeechProvider, getSpeedPreset, setSpeedPreset, warmThinkingCues, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
     speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf, stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
+    startHomework: homework.startHomework, stopHomework: homework.stopHomework, controlHomework: homework.controlHomework, getHomeworkState: homework.getState,
     stageShow, stageControl, getStageState: stage.getState, address: () => httpServer.address(), handleHttpRequest, httpServer,
   };
 }

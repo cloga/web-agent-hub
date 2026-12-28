@@ -41,14 +41,16 @@ export function resolveFirmwareEmotion(emotion, device = null) {
   return clean || 'neutral';
 }
 
-export function createHardwareController({ initialVolume = 70, devices, visionUrl = '', visionToken = '', thinkingPulseMs = 500, gazeCtrl: initialGazeCtrl = null } = {}) {
+export function createHardwareController({ initialVolume = 70, devices, visionUrl = '', visionToken = '', thinkingPulseMs = 500, gazeCtrl: initialGazeCtrl = null, isGazeSuppressed: initialGazeSuppressed = null } = {}) {
   const hasExplicit = initialVolume !== '' && initialVolume !== null && initialVolume !== undefined && typeof initialVolume !== 'boolean';
   const parsed = hasExplicit ? Number(initialVolume) : NaN;
   let volume = Number.isFinite(parsed) ? Math.max(0, Math.min(100, Math.round(parsed))) : 70;
   let gazeCtrl = initialGazeCtrl;
+  let isGazeSuppressed = typeof initialGazeSuppressed === 'function' ? initialGazeSuppressed : null;
   let seq = 1;
   const nextId = () => seq++;
   const pulseTimers = new Map();
+  const canApplyGaze = (device, skipGaze) => !skipGaze && Boolean(device?.mcpSupported) && !(isGazeSuppressed && isGazeSuppressed());
 
   const sendMcpToolCall = (device, name, args = {}) => {
     if (!device?.mcpSupported || device?.conn?.readyState !== 'open') return false;
@@ -90,13 +92,13 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
         timer.unref?.();
         pulseTimers.set(device.id || device, timer);
       }
-      if (!skipGaze && device.mcpSupported) gazeCtrl?.applyStatePosture?.(device, state);
+      if (canApplyGaze(device, skipGaze)) gazeCtrl?.applyStatePosture?.(device, state);
       return true;
     }
     const spec = LED_STATES[state] || LED_STATES.idle;
     if (emitEmotion && spec.emotion) device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(spec.emotion, device)));
     sendMcpToolCall(device, 'self.robot.set_led_color', { red: spec.red, green: spec.green, blue: spec.blue });
-    if (!skipGaze && device.mcpSupported) gazeCtrl?.applyStatePosture?.(device, state);
+    if (canApplyGaze(device, skipGaze)) gazeCtrl?.applyStatePosture?.(device, state);
     return true;
   };
 
@@ -126,6 +128,7 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
     getVolume: () => volume,
     getGazeController: () => gazeCtrl,
     setGazeController(ctrl) { gazeCtrl = ctrl || null; },
+    setGazeSuppressedCheck(fn) { isGazeSuppressed = typeof fn === 'function' ? fn : null; },
     initMcp,
     syncDevice,
     setFeedbackState,
@@ -250,6 +253,7 @@ export async function speakToDevice(
     ttsStartSubtitleDelayMs = 80,
     subtitlePrefix = '',
     postState = '',
+    skipFeedbackState = false,
     hardwareCtrl = null,
     gazeCtrl = null,
     lastDiagnostics = null,
@@ -290,7 +294,9 @@ export async function speakToDevice(
   const isAborted = () => Boolean(signal?.aborted) || Number(device?.audioEpoch || 0) !== myEpoch;
 
   const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
-  hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false, skipGaze: panApplied });
+  if (!skipFeedbackState) {
+    hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false, skipGaze: panApplied });
+  }
   device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(spokenEmotion, device)));
   device.conn.sendJson(buildTtsState('start'));
   const startDelayPromise = waitSubtitleDelay(ttsStartSubtitleDelayMs, signal);
@@ -529,7 +535,7 @@ export async function speakToDevice(
           }
           device.conn.sendJson(buildTtsState('stop'));
           const nextState = postState || (device.listening ? 'listening' : 'idle');
-          if (hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, nextState);
+          if (!skipFeedbackState && hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, nextState);
           else device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(nextState === 'listening' ? 'curious' : (nextState === 'thinking' ? 'thinking' : 'neutral'), device)));
         }
       } else {
