@@ -33,6 +33,16 @@ The in-place workflow requires a reachable DSH release manifest at the configure
 
 Adapter identity contract (verified 2026-12-16; revisit if the bundle format, compression, or heartbeat schema changes): following [Reproducible Builds](https://reproducible-builds.org/docs/definition/) and the [OCI descriptor spec](https://specs.opencontainers.org/image-spec/descriptor/), the release builders and production API stamp derive the SHA-256 from the same canonical artifact bytes, not from commit, timestamp, or a semver counter. Ordinary adapter PRs do not bump semver; explicit releases and DSH thin-shell `minShellVersion` changes do. The guardrails retain the no-downgrade comparison against `REPO_GUARDRAILS_BASE` or the merge base with `origin/main`. Delivery reporting distinguishes **merged**, **deployed** (manifest ancestry and digest), and **host updated** (online digest convergence, or a real semver advance for legacy hosts). Same-version hosts still running a pre-digest baseline updater may need a one-time refresh.
 
+Independent release manifest verification (`scripts/verify-release-manifest.mjs`): run `npm run verify:release-manifest` against either a staged local release directory before upload or a live HTTPS deployment after upload to fail-closed verify manifest JSON schema, semver alignment with adapter `package.json` and `RECOMMENDED_ADAPTER_VERSIONS` in `api/src/lib/hostUpdates.js`, `dsh.minShellVersion` in `adapters/dsh-plugin/package.json`, HTTP 200 delivery (rejecting non-HTTPS redirects), and exact byte-length and SHA-256 digests for every declared bundle and shell tarball:
+
+```bash
+# Pre-deploy staged directory check (expects <dir>/copilot-worker and <dir>/dsh-plugin):
+npm run verify:release-manifest -- --local-dir web/releases
+
+# Post-deploy remote HTTPS check (also reads HUB_URL; add --json for CI pipelines):
+npm run verify:release-manifest -- --hub https://hub.example.com --json
+```
+
 #### Verified boundary (2026-12-13)
 
 [GitHub secure use](https://docs.github.com/en/actions/reference/security/secure-use) → use read-only checkout without retained credentials in PR CI. [SWA routing](https://learn.microsoft.com/en-us/azure/static-web-apps/configuration) → generate scoped headers before upload, leaving the global Portal unframeable. [SWA client principals](https://learn.microsoft.com/en-us/azure/static-web-apps/user-information) → trust identity only behind the opted-in SWA gateway, not merely because a request contains a header. Recheck these contracts when runner policy, SWA auth topology, or CSP generation changes.
