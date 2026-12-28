@@ -2558,7 +2558,13 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           await page.locator('#menu-btn').click();
           await page.waitForFunction(() => document.querySelector('#sidebar')?.classList.contains('open'));
         }
+        // Clicking a non-empty device type row toggles collapse/expand instead of opening onboarding
         await camGroup.locator('[data-device-type-trigger="camera"]').click();
+        assert.equal(await camGroup.locator('.sidebar-device-row').count(), 0);
+        assert.equal(await modal.isVisible(), false);
+        await camGroup.locator('[data-device-type-trigger="camera"]').click();
+        assert.equal(await camGroup.locator('.sidebar-device-row').count(), 1);
+        await camRow.click();
         await modal.waitFor({ state: 'visible' });
 
         await popover.getByText('书房 USB 摄像头', { exact: true }).waitFor();
