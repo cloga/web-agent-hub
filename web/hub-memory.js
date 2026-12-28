@@ -26,6 +26,26 @@
     proposalAdd: ['Add', '新增'], proposalUpdate: ['Update', '更新'], applied: ['Applied', '已应用'],
     reviewBy: ['Review by', '审阅截止'], tags: ['Tags', '标签'],
     reviewError: ['Could not load Dreaming proposals.', 'Dreaming 提案读取失败'],
+    sleepPreview: ['Sleep preview', '整理预览 / 睡眠整合'],
+    sleepTitle: ['Sleep consolidation preview', '睡眠整合预览'],
+    sleepLoading: ['Running consolidation preview…', '正在分析可归档条目…'],
+    sleepError: ['Could not run sleep consolidation preview.', '整理预览失败'],
+    sleepApplyError: ['Could not apply sleep archival.', '归档执行失败'],
+    sleepConfirm: ['Confirm archive', '确认归档'],
+    sleepClose: ['Close', '关闭'],
+    sleepExamined: ['Examined', '已扫描'],
+    sleepExact: ['Exact duplicates', '完全重复'],
+    sleepExpired: ['Expired', '已到期'],
+    sleepNear: ['Near duplicates', '近似重复'],
+    sleepBorderline: ['Borderline clusters', '边界合并簇'],
+    sleepTidy: ['Memories look tidy; nothing to archive.', '当前记忆整洁，无需归档。'],
+    sleepArchiveList: ['Proposed archival', '待归档条目'],
+    sleepSynthesisList: ['Borderline synthesis (preview only)', '边界合并建议（仅预览）'],
+    sleepArchivedDone: ['Archived', '已归档'],
+    sleepSkipped: ['skipped', '已跳过'],
+    reason_exact_duplicate: ['Exact duplicate', '完全重复'],
+    reason_expired_ttl: ['Expired', '已到期'],
+    reason_near_duplicate: ['Near duplicate', '近似重复'],
   };
   const label = (key) => copy[key]?.[window.SidebarI18n?.getLanguage() === 'en' ? 0 : 1] || key;
 
@@ -49,9 +69,18 @@
       filterForm.addEventListener('submit', (event) => { event.preventDefault(); void load(); });
     }
     const refresh = button('refresh', filter ? null : load);
+    const sleepBtn = button('sleepPreview', () => void runSleepPreview());
+    sleepBtn.id = `${prefix}-sleep-preview`;
+    const sleepCard = node('section', '', 'sm-memory-item hidden');
+    sleepCard.id = `${prefix}-sleep-card`;
+    sleepCard.setAttribute('aria-live', 'polite');
+    const toolbar = node('div', '', 'sm-memory-actions');
     if (filter) {
       refresh.type = 'submit';
-      filterForm.append(refresh);
+      toolbar.append(refresh, sleepBtn);
+      filterForm.append(toolbar);
+    } else {
+      toolbar.append(refresh, sleepBtn);
     }
     const inherited = section('inherited');
     const inheritedHosts = section('inheritedHosts');
@@ -98,7 +127,7 @@
     for (const [name, element] of Object.entries({ status, error, list, refresh, add: save, cancel })) element.id = `${prefix}-${name}`;
     status.setAttribute('aria-live', 'polite');
     error.setAttribute('role', 'alert');
-    panel.append(filter ? filterForm : refresh, status, error, list, inherited.container, inheritedHosts.container, form, reviewQueue.container);
+    panel.append(filter ? filterForm : toolbar, status, error, sleepCard, list, inherited.container, inheritedHosts.container, form, reviewQueue.container);
     kind.addEventListener('change', updateExpiry);
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
@@ -182,6 +211,132 @@
       error.classList.remove('hidden');
     }
 
+    function sleepPayload() {
+      const payload = {};
+      if (project) payload.projectId = project.projectId;
+      const filtered = filter?.value.trim();
+      if (filtered) payload.scope = filtered;
+      return payload;
+    }
+
+    function clearSleepPreview() {
+      sleepCard.classList.add('hidden');
+      sleepCard.replaceChildren();
+    }
+
+    function renderSleepPreview(data, previewPayload, previewVersion) {
+      const summary = data?.summary || {};
+      const archiveItems = Array.isArray(data?.archiveProposed) ? data.archiveProposed : [];
+      const synthesisItems = Array.isArray(data?.synthesisProposed) ? data.synthesisProposed : [];
+      sleepCard.replaceChildren();
+      sleepCard.classList.remove('hidden');
+      sleepCard.append(
+        node('strong', label('sleepTitle')),
+        node(
+          'div',
+          `${label('sleepExamined')}: ${data?.examined ?? 0} · ${label('sleepExact')}: ${summary.exactDuplicates ?? 0} · ${label('sleepExpired')}: ${summary.expired ?? 0} · ${label('sleepNear')}: ${summary.nearDuplicates ?? 0} · ${label('sleepBorderline')}: ${summary.borderlineClusters ?? 0}`,
+          'sm-memory-diff',
+        ),
+      );
+      if (archiveItems.length > 0) {
+        const archiveBlock = node('div', '', 'sm-memory-diff');
+        archiveBlock.append(node('strong', `${label('sleepArchiveList')} (${archiveItems.length})`));
+        for (const item of archiveItems.slice(0, 8)) {
+          const reasonText = label(`reason_${item.reason}`) || item.reason;
+          const simText = typeof item.similarity === 'number' ? ` · ${Math.round(item.similarity * 100)}%` : '';
+          archiveBlock.append(node('div', `${item.title || item.id} (${reasonText}${simText})`, 'mcp-settings-hint'));
+        }
+        sleepCard.append(archiveBlock);
+      }
+      if (synthesisItems.length > 0) {
+        const synthBlock = node('div', '', 'sm-memory-diff');
+        synthBlock.append(node('strong', `${label('sleepSynthesisList')} (${synthesisItems.length})`));
+        for (const cluster of synthesisItems.slice(0, 5)) {
+          const pct = typeof cluster.maxSimilarity === 'number' ? ` · ${Math.round(cluster.maxSimilarity * 100)}%` : '';
+          synthBlock.append(
+            node('div', `${(cluster.titles || []).join(' / ')}${pct}`, 'mcp-settings-hint'),
+            node('div', cluster.suggestedContent || '', 'sm-memory-diff'),
+          );
+        }
+        sleepCard.append(synthBlock);
+      }
+      if (archiveItems.length === 0 && synthesisItems.length === 0) {
+        sleepCard.append(node('p', label('sleepTidy'), 'mcp-settings-hint'));
+      }
+      const controls = node('div', '', 'sm-memory-actions');
+      const applyError = node('p', '', 'error-text hidden');
+      applyError.setAttribute('role', 'alert');
+      if (archiveItems.length > 0) {
+        const confirmBtn = D.button(`${label('sleepConfirm')} (${archiveItems.length})`, async () => {
+          if (version !== previewVersion) {
+            clearSleepPreview();
+            return;
+          }
+          confirmBtn.disabled = true;
+          sleepBtn.disabled = true;
+          applyError.classList.add('hidden');
+          try {
+            const result = await api('/api/memory/sleep/apply', {
+              method: 'POST',
+              body: JSON.stringify({
+                ...previewPayload,
+                confirm: true,
+                archiveIds: archiveItems.map((entry) => entry.id),
+              }),
+            });
+            const skipped = Array.isArray(result?.skippedIds) ? result.skippedIds.length : 0;
+            const summaryLine = `${label('sleepArchivedDone')}: ${result?.archivedCount ?? 0}`
+              + (skipped > 0 ? ` · ${label('sleepSkipped')}: ${skipped}` : '');
+            const afterLoadVersion = version + 1;
+            await load();
+            if (version !== afterLoadVersion || !panel.isConnected) return;
+            const doneControls = node('div', '', 'sm-memory-actions');
+            doneControls.append(button('sleepClose', clearSleepPreview));
+            sleepCard.replaceChildren(
+              node('strong', label('sleepTitle')),
+              node('p', summaryLine, 'mcp-settings-hint'),
+              doneControls,
+            );
+            sleepCard.classList.remove('hidden');
+          } catch (failure) {
+            applyError.textContent = failure.message || label('sleepApplyError');
+            applyError.classList.remove('hidden');
+            confirmBtn.disabled = false;
+          } finally {
+            sleepBtn.disabled = false;
+          }
+        }, { className: 'btn-secondary' });
+        confirmBtn.id = `${prefix}-sleep-apply`;
+        controls.append(confirmBtn);
+      }
+      controls.append(button('sleepClose', clearSleepPreview));
+      sleepCard.append(controls, applyError);
+    }
+
+    async function runSleepPreview() {
+      if (sleepBtn.disabled) return;
+      const request = version;
+      const previewPayload = sleepPayload();
+      sleepBtn.disabled = true;
+      error.classList.add('hidden');
+      sleepCard.replaceChildren(node('p', label('sleepLoading'), 'mcp-settings-hint'));
+      sleepCard.classList.remove('hidden');
+      try {
+        const data = await api('/api/memory/sleep/preview', {
+          method: 'POST',
+          body: JSON.stringify(previewPayload),
+        });
+        if (version !== request || !panel.isConnected) return;
+        renderSleepPreview(data, previewPayload, request);
+      } catch (failure) {
+        if (version !== request) return;
+        clearSleepPreview();
+        showError(failure.message || label('sleepError'));
+      } finally {
+        sleepBtn.disabled = false;
+      }
+    }
+
     function proposalCard(proposal) {
       const { id, revision, mode, evidenceRef, reason, before, after, scope, reviewBy } = proposal;
       const row = node('article', '', 'sm-memory-item');
@@ -250,6 +405,7 @@
 
     async function load() {
       const request = ++version;
+      clearSleepPreview();
       void loadProposals(request);
       const params = new URLSearchParams(projectQuery);
       const filtered = filter?.value.trim();
@@ -264,6 +420,8 @@
         const readOnlyFilter = filtered?.startsWith('repo:');
         form.hidden = Boolean(readOnlyFilter);
         form.classList.toggle('hidden', Boolean(readOnlyFilter));
+        sleepBtn.hidden = Boolean(readOnlyFilter);
+        if (readOnlyFilter) clearSleepPreview();
         status.textContent = `${data.activeCount}/${data.maxItems}${data.projectionFallback ? ` · ${label('fallback')}` : ''}`;
         list.replaceChildren(...(items.length ? items.map((item) => card(item)) : [node('p', label('none'))]));
         const globalItems = (data.inherited || []).filter((item) => item.scope === 'global');
