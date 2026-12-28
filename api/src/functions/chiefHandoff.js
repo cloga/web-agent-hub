@@ -273,12 +273,13 @@ async function handleChiefHandoffReadback(request) {
       jsonBody: { error: 'Handoff turn not found for this source session.', code: 'HANDOFF_NOT_FOUND' },
     };
   }
-  if (receipt.scope !== 'readonly') {
+  if (receipt.scope !== 'readonly' && receipt.scope !== 'action') {
     return {
       status: 403,
-      jsonBody: { error: 'Readback is only permitted for readonly Chief handoffs.', code: 'HANDOFF_READBACK_FORBIDDEN' },
+      jsonBody: { error: 'Readback is only permitted for readonly or approved action Chief handoffs.', code: 'HANDOFF_READBACK_FORBIDDEN' },
     };
   }
+  const receiptScope = receipt.scope;
 
   const chiefSession = await store.getSession(receipt.chiefSessionId);
   if (!chiefSession || chiefSession.memberId !== sourceSession.memberId || !isInteractiveSuperMasterSession(chiefSession)) {
@@ -310,7 +311,7 @@ async function handleChiefHandoffReadback(request) {
         status,
         turnId,
         chiefSessionId: chiefSession.sessionId,
-        scope: 'readonly',
+        scope: receiptScope,
         summary: receipt.summary,
         reply,
         replyTruncated,
@@ -333,7 +334,7 @@ async function handleChiefHandoffReadback(request) {
         status: 'queued',
         turnId,
         chiefSessionId: chiefSession.sessionId,
-        scope: 'readonly',
+        scope: receiptScope,
         summary: receipt.summary,
         reply: null,
         replyTruncated: false,
@@ -356,7 +357,7 @@ async function handleChiefHandoffReadback(request) {
       status: isRunning ? 'running' : 'pending',
       turnId,
       chiefSessionId: chiefSession.sessionId,
-      scope: 'readonly',
+      scope: receiptScope,
       summary: receipt.summary,
       reply: null,
       replyTruncated: false,
