@@ -716,35 +716,68 @@ test('synthesizeVolcengineDirectStream honors abort during getCredential, aborts
   );
   assert.equal(fetchCalled, false);
 
-  // Case 2: Abort on a Symbol.asyncIterator body (non-ReadableStream) wakes immediately without hanging
+  // Case 2a: Mid-read abort on a Symbol.asyncIterator body while activeIter.next() is actively stalled
   const ctrlIter = new AbortController();
   let iterDestroyed = false;
+  let reachedStallAbort = false;
+  let onStallEntered;
+  const stallEntered = new Promise((resolve) => { onStallEntered = resolve; });
   const enc = new TextEncoder();
   const pcm = Buffer.alloc(320, 0x55).toString('base64');
-  const asyncIterBody = {
+  const asyncIterAbortBody = {
     destroy() { iterDestroyed = true; },
     async *[Symbol.asyncIterator]() {
       yield enc.encode(`{"code":0,"data":"${pcm}"}\n`);
-      await new Promise(() => {}); // hangs forever unless aborted
+      reachedStallAbort = true;
+      onStallEntered();
+      await new Promise(() => {}); // permanently pending read
     },
   };
+  const issueVolcToken = async () => ({
+    provider: 'volcengine',
+    token: 'k',
+    ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+    expiresInSeconds: 300,
+  });
   const clientIter = createDirectSpeechClient({
-    issueToken: async () => ({
-      provider: 'volcengine',
-      token: 'k',
-      ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
-      expiresInSeconds: 300,
-    }),
-    fetchImpl: async () => ({ ok: true, status: 200, body: asyncIterBody }),
+    issueToken: issueVolcToken,
+    fetchImpl: async () => ({ ok: true, status: 200, body: asyncIterAbortBody }),
   });
   const streamIter = await clientIter.synthesizeVolcengineDirectStream({ text: '异步迭代器取消', signal: ctrlIter.signal });
   const got = [];
+  const abortTrigger = stallEntered.then(() => ctrlIter.abort(new Error('cancel mid-read')));
   for await (const c of streamIter.chunks) {
     got.push(c);
-    ctrlIter.abort(new Error('cancel iter'));
   }
+  await abortTrigger;
+  assert.equal(reachedStallAbort, true, 'Must enter stalled next() before aborting');
   assert.equal(got.length, 1);
   assert.equal(iterDestroyed, true);
+
+  // Case 2b: Mid-read inactivity timeout on a Symbol.asyncIterator body rejects promptly with ETIMEDOUT
+  let iterTimeoutDestroyed = false;
+  let reachedStallTimeout = false;
+  const asyncIterTimeoutBody = {
+    destroy() { iterTimeoutDestroyed = true; },
+    async *[Symbol.asyncIterator]() {
+      yield enc.encode(`{"code":0,"data":"${pcm}"}\n`);
+      reachedStallTimeout = true;
+      await new Promise(() => {}); // permanently pending read
+    },
+  };
+  const clientIterTimeout = createDirectSpeechClient({
+    issueToken: issueVolcToken,
+    fetchImpl: async () => ({ ok: true, status: 200, body: asyncIterTimeoutBody }),
+    timeoutMs: 40,
+  });
+  const streamIterTimeout = await clientIterTimeout.synthesizeVolcengineDirectStream({ text: '异步迭代器超时' });
+  const gotTimeout = [];
+  await assert.rejects(async () => {
+    for await (const c of streamIterTimeout.chunks) gotTimeout.push(c);
+  }, (err) => err.provider === 'volcengine' && err.code === 'ETIMEDOUT');
+  assert.equal(reachedStallTimeout, true);
+  assert.equal(gotTimeout.length, 1);
+  assert.equal(iterTimeoutDestroyed, true);
 
   // Case 3: Early consumer break without aborting signal still cancels the ReadableStream reader
   let earlyCancelled = false;

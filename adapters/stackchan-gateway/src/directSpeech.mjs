@@ -540,8 +540,14 @@ export function createDirectSpeechClient({
             try { reader.releaseLock(); } catch { /* ignore */ }
           } else if (activeIter) {
             if (!streamDone) {
-              try { await activeIter.return?.(); } catch { /* ignore */ }
               cancelRawBody();
+              if (reqCtrl.signal.aborted) {
+                // AsyncGeneratorEnqueue serializes .return() behind any still-pending .next();
+                // fire non-blocking so mid-read abort/timeout never deadlocks in finally.
+                try { Promise.resolve(activeIter.return?.()).catch(() => {}); } catch { /* ignore */ }
+              } else {
+                try { await activeIter.return?.(); } catch { /* ignore */ }
+              }
             }
           } else if (!streamDone) {
             cancelRawBody();
