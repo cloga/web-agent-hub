@@ -147,6 +147,18 @@ function checkOtaRequestAuth(req, res, reqUrl, { otaToken = '', allowedMacSet = 
   return true;
 }
 
+let activeOtaDownloads = 0;
+
+export function getActiveOtaDownloads() {
+  return activeOtaDownloads;
+}
+
+function notifyOtaTransferState() {
+  if (typeof process.send === 'function') {
+    try { process.send({ type: 'ota_transfer_state', activeDownloads: activeOtaDownloads }); } catch { /* ignore */ }
+  }
+}
+
 export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) {
   // xiaozhi-esp32 Ota::Upgrade() performs a plain GET without Device-Id or Authorization headers.
   // Allow private LAN / loopback downloads directly for the public open-source binary; require otaToken on public IPs.
@@ -169,7 +181,19 @@ export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) 
     res.end();
     return;
   }
+  activeOtaDownloads += 1;
+  notifyOtaTransferState();
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    activeOtaDownloads = Math.max(0, activeOtaDownloads - 1);
+    notifyOtaTransferState();
+  };
+  res.once('finish', release);
+  res.once('close', release);
   fs.createReadStream(cached.filePath).on('error', () => {
+    release();
     if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'Failed to read firmware binary.' });
     else res.destroy();
   }).pipe(res);

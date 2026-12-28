@@ -112,15 +112,70 @@ export function patchOtaRetrySource(source) {
   return { changed: true, source: patched };
 }
 
+const UPGRADE_PATCH_MARKER = 'STACKCHAN_UPGRADE_VERSION_RETRY_PATCHED';
+
+const UPGRADE_BLOCK_RE = /bool\s+upgrade_success\s*=\s*Ota::Upgrade\(\s*upgrade_url\s*,[\s\S]*?\}\);\s*\n\s*if\s*\(\s*!upgrade_success\s*\)\s*\{[\s\S]*?Alert\(\s*Lang::Strings::ERROR\s*,\s*Lang::Strings::UPGRADE_FAILED\s*,/;
+
+const REPLACEMENT_UPGRADE_BLOCK = `/* ${UPGRADE_PATCH_MARKER} */
+    std::string ver_tag = version.empty() ? version_info : ("v" + version);
+    bool upgrade_success = false;
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        if (attempt > 1) {
+            std::string retry_msg = ver_tag + " Retry 2/2...";
+            ESP_LOGW(TAG, "Retrying firmware download (%s)", retry_msg.c_str());
+            display->SetChatMessage("system", retry_msg.c_str());
+            vTaskDelay(pdMS_TO_TICKS(2000));
+        }
+        upgrade_success = Ota::Upgrade(upgrade_url, [this, display, ver_tag](int progress, size_t speed) {
+            char buffer[96];
+            snprintf(buffer, sizeof(buffer), "%s %d%% %uKB/s", ver_tag.c_str(), progress, (unsigned)(speed / 1024));
+            Schedule([display, message = std::string(buffer)]() {
+                display->SetChatMessage("system", message.c_str());
+            });
+        });
+        if (upgrade_success) break;
+    }
+
+    if (!upgrade_success) {
+        // Upgrade failed, restart audio service and continue running
+        ESP_LOGE(TAG,
+                 "Firmware upgrade failed (%s), restarting audio service and continuing operation...",
+                 ver_tag.c_str());
+        audio_service_.Start();                              // Restart audio service
+        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);  // Restore power save level
+        std::string fail_msg = std::string(Lang::Strings::UPGRADE_FAILED) + " (" + ver_tag + ")";
+        Alert(Lang::Strings::ERROR, fail_msg.c_str(),`;
+
+export function patchApplicationUpgradeSource(source) {
+  const text = String(source || '');
+  if (!text.includes('Application::UpgradeFirmware')) {
+    throw new Error('Unexpected application.cc: missing Application::UpgradeFirmware.');
+  }
+  if (text.includes(UPGRADE_PATCH_MARKER)) {
+    return { changed: false, source: text };
+  }
+  if (!UPGRADE_BLOCK_RE.test(text)) {
+    throw new Error('Could not locate Ota::Upgrade block in Application::UpgradeFirmware.');
+  }
+  return { changed: true, source: text.replace(UPGRADE_BLOCK_RE, REPLACEMENT_UPGRADE_BLOCK) };
+}
+
 export function patchOtaRetryFile(firmwareDir) {
-  const target = path.join(path.resolve(firmwareDir), 'xiaozhi-esp32', 'main', 'ota.cc');
+  const base = path.resolve(firmwareDir);
+  const target = path.join(base, 'xiaozhi-esp32', 'main', 'ota.cc');
   if (!fs.existsSync(target)) {
     throw new Error(`ota.cc not found at ${target}`);
   }
   const raw = fs.readFileSync(target, 'utf8');
   const res = patchOtaRetrySource(raw);
   if (res.changed) fs.writeFileSync(target, res.source, 'utf8');
-  return { target, changed: res.changed };
+  const appTarget = path.join(base, 'xiaozhi-esp32', 'main', 'application.cc');
+  let appChanged = false;
+  if (fs.existsSync(appTarget)) {
+    const appRes = patchApplicationUpgradeSource(fs.readFileSync(appTarget, 'utf8'));
+    if (appRes.changed) { fs.writeFileSync(appTarget, appRes.source, 'utf8'); appChanged = true; }
+  }
+  return { target, changed: res.changed, appTarget, appChanged };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -298,6 +298,7 @@ function projectLogicalDevices(rawDevices) {
       werewolf: hwRelayRecord?.werewolf || pickObj('werewolf'),
       voiceCommands: hwRelayRecord?.voiceCommands || pickObj('voiceCommands'),
       telemetry: hwRelayRecord?.telemetry || pickObj('telemetry'),
+      cachedFirmware: hwRelayRecord?.cachedFirmware || pickObj('cachedFirmware') || firstOnlineRelay?.cachedFirmware || null,
       relayMode,
       preferredRelayHostId,
       activeRelay,
