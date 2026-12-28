@@ -84,6 +84,7 @@ function resolveSpeechConfig(env = process.env) {
   const volcRealtimeModel = String(env.HUB_VOLCENGINE_ASR_REALTIME_MODEL || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL).trim() || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL;
   const ttsV3Endpoint = parseHttpsUrl(env.HUB_VOLCENGINE_TTS_V3_URL || env.HUB_VOLCENGINE_TTS_URL, DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT);
   const volcConfigured = Boolean(volcApiKey && ttsV3Endpoint);
+  const volcRealtimeConfigured = Boolean(volcApiKey && volcRealtimeEndpoint);
   const volcVerified = vaultMeta?.volcengine?.verified && typeof vaultMeta.volcengine.verified === 'object'
     ? vaultMeta.volcengine.verified
     : null;
@@ -98,15 +99,15 @@ function resolveSpeechConfig(env = process.env) {
     realtimeApiKey: volcApiKey,
     realtimeEndpoint: volcRealtimeEndpoint,
     realtimeModel: volcRealtimeModel,
-    realtimeConfigured: Boolean(volcApiKey && volcRealtimeEndpoint),
+    realtimeConfigured: volcRealtimeConfigured,
     verified: volcVerified,
     capabilities: volcCapsRaw
       ? {
-          realtimeAsr: Boolean(volcConfigured && volcCapsRaw.realtimeAsr),
+          realtimeAsr: Boolean(volcRealtimeConfigured && volcCapsRaw.realtimeAsr),
           tts: Boolean(volcConfigured && volcCapsRaw.tts),
         }
       : {
-          realtimeAsr: volcConfigured,
+          realtimeAsr: volcRealtimeConfigured,
           tts: volcConfigured,
         },
   };

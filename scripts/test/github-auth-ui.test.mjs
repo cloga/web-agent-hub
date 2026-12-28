@@ -2215,7 +2215,6 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
       const f = await fixture(width), { page } = f;
       try {
         const postedCommands = [];
-        let volcTtsEnabled = true;
         await page.route('**/api/devices', (route) => route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -2313,7 +2312,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
             providers: {
               azure: {
                 configured: true,
-                region: 'eastasia',
+                region: 'eastus',
                 defaultVoice: 'zh-CN-XiaoxiaoNeural',
                 voices: [{ id: 'zh-CN-XiaoxiaoNeural', label: '晓晓（温暖自然 · 女）' }, { id: 'zh-CN-YunxiNeural', label: '云希（阳光青年 · 男）' }],
                 operations: ['tts', 'stt', 'token'],
@@ -2325,8 +2324,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
                 defaultVoice: 'zh_female_cancan_mars_bigtts',
                 realtimeModel: 'seed-asr-realtime-2.0',
                 voices: [{ id: 'zh_female_cancan_mars_bigtts', label: '灿灿（温暖自然 · 女）' }, { id: 'zh_male_shaonianzixin_moon_bigtts', label: '少年梓辛（清澈少年 · 男）' }],
-                operations: volcTtsEnabled ? ['tts', 'stt'] : ['stt'],
-                capabilities: { realtimeAsr: true, tts: volcTtsEnabled },
+                operations: ['token'],
+                capabilities: { realtimeAsr: true, tts: false },
                 verified: { ok: true, checkedAt: '2026-12-28T10:00:00.000Z' },
               },
             },
@@ -2396,23 +2395,35 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           return route.fulfill({
             status: 200,
             contentType: 'audio/wav',
-            headers: { 'X-Speech-Provider': 'volcengine', 'X-Speech-Latency-Ms': '145' },
+            headers: { 'X-Speech-Provider': 'azure', 'X-Speech-Latency-Ms': '145' },
             body: wav,
           });
         });
         await page.route('**/api/speech/stt', (route) => {
           const body = route.request().postDataJSON();
           sttRequests.push(body);
-          const p = body.provider || 'azure';
+          const p = String(body.provider || 'azure').trim().toLowerCase();
+          if (p === 'volcengine') {
+            return route.fulfill({
+              status: 400,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                ok: false,
+                code: 'UNSUPPORTED_OPERATION',
+                provider: 'volcengine',
+                error: '火山豆包仅支持流式实时 ASR（WebSocket），不支持 REST /api/speech/stt。',
+              }),
+            });
+          }
           return route.fulfill({
             status: 200,
             contentType: 'application/json',
             body: JSON.stringify({
               ok: true,
-              provider: p === 'auto' ? 'volcengine' : p,
+              provider: 'azure',
               text: '你好小智，今天天气怎么样，帮我看看桌上有什么。',
-              confidence: p === 'azure' ? 0.96 : null,
-              latencyMs: p === 'azure' ? 420 : 190,
+              confidence: 0.96,
+              latencyMs: 420,
               segments: [],
               speakerCount: 1,
               formattedText: '你好小智，今天天气怎么样，帮我看看桌上有什么。',
@@ -2508,25 +2519,22 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await asrSelect.selectOption('volcengine');
         await popover.getByText('已下发 ASR 识别引擎切换指令', { exact: true }).waitFor();
 
-        // Selecting a Volcengine voice automatically binds ttsProvider=volcengine while preserving asrProvider
-        await popover.locator('[data-device-voice-select]').selectOption('zh_male_shaonianzixin_moon_bigtts');
-        await popover.getByText('已下发音色切换指令', { exact: true }).waitFor();
-
-        // When Volcengine TTS is ungranted, Volcengine voices are clearly marked and disabled while Azure voices stay selectable
-        volcTtsEnabled = false;
-        await page.evaluate(() => window.DeviceControlUi.refresh());
+        // Ungranted Volcengine TTS voices are clearly marked and disabled while Azure voices stay selectable
         const voiceCapMeta = await popover.locator('[data-device-voice-select]').evaluate((el) => [...el.options].map((opt) => ({
           value: opt.value,
           text: opt.textContent,
           disabled: opt.disabled,
         })));
         const volcOpt = voiceCapMeta.find((o) => o.value === 'zh_female_cancan_mars_bigtts');
-        const azureOpt = voiceCapMeta.find((o) => o.value === 'zh-CN-XiaoxiaoNeural');
+        const azureOpt = voiceCapMeta.find((o) => o.value === 'zh-CN-YunxiNeural');
         assert.ok(volcOpt?.text.includes('（未开通 TTS）'), 'Ungranted Volcengine TTS voice must be clearly marked');
         assert.equal(volcOpt?.disabled, true, 'Ungranted Volcengine TTS voice must be disabled');
         assert.equal(azureOpt?.disabled, false, 'Configured Azure TTS voice must remain enabled');
+
+        // Selecting an enabled Azure voice binds ttsProvider=azure while preserving asrProvider=volcengine
+        await popover.locator('[data-device-voice-select]').selectOption('zh-CN-YunxiNeural');
+        await popover.getByText('已下发音色切换指令', { exact: true }).waitFor();
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `${width}px ungranted TTS layout overflow`);
-        volcTtsEnabled = true;
 
         await popover.locator('[data-device-volume-slider]').evaluate((el) => {
           el.value = '45';
@@ -2553,18 +2561,40 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByRole('button', { name: '绑定当前会话', exact: true }).click();
         await popover.getByText('已发送绑定指令', { exact: true }).waitFor();
 
-        // Inline ASR test panel: A/B loopback compares Azure vs Volcengine without mic hardware
+        // Inline ASR test panel honors real PR #1091 contract: Volcengine is Realtime-WS only (no REST /api/speech/stt)
         await popover.locator('[data-device-asr-test-btn="dell-7400"]').click();
         const asrPanel = popover.locator('[data-device-asr-test-panel="dell-7400"]');
         await asrPanel.waitFor({ state: 'visible' });
-        await asrPanel.locator('[data-asr-test-mode="dell-7400"]').selectOption('compare');
+        const modeSelect = asrPanel.locator('[data-asr-test-mode="dell-7400"]');
+        const modeOpts = await modeSelect.evaluate((el) => [...el.options].map((opt) => ({
+          value: opt.value, text: opt.textContent, disabled: opt.disabled,
+        })));
+        const volcModeOpt = modeOpts.find((o) => o.value === 'volcengine');
+        const cmpModeOpt = modeOpts.find((o) => o.value === 'compare');
+        const azModeOpt = modeOpts.find((o) => o.value === 'azure');
+        assert.equal(volcModeOpt?.disabled, true, 'Volcengine REST STT mode must be disabled');
+        assert.ok(volcModeOpt?.text.includes('实时 WS'), 'Volcengine option must explain Realtime WS');
+        assert.equal(cmpModeOpt?.disabled, true, 'A/B compare must be disabled when Volcengine lacks REST STT');
+        assert.ok(cmpModeOpt?.text.includes('无 REST STT'), 'Compare option must explain missing REST STT');
+        assert.equal(azModeOpt?.disabled, false, 'Azure REST STT mode must remain enabled');
+
+        // In 'current' mode while device asrProvider === 'volcengine', loopback explains Realtime-WS without issuing HTTP 400
+        await modeSelect.selectOption('current');
+        await asrPanel.locator('[data-asr-test-loopback="dell-7400"]').click();
+        await asrPanel.getByText('当前设备使用火山豆包实时 ASR（WebSocket），不支持 REST 测试', { exact: false }).waitFor();
+        assert.equal(sttRequests.length, 0, 'Must never fire doomed volcengine REST STT request');
+        assert.equal(ttsRequests.length, 0, 'Must not waste TTS call when target lacks REST STT');
+
+        // Switching to Azure mode runs clean REST WAV loopback against Azure only
+        await modeSelect.selectOption('azure');
         await asrPanel.locator('[data-asr-test-loopback="dell-7400"]').click();
         await asrPanel.getByText('合成环回 ASR 测试完成', { exact: true }).waitFor();
         assert.equal(ttsRequests.length, 1);
+        assert.equal(ttsRequests[0].provider, 'azure');
         assert.equal(ttsRequests[0].outputFormat, 'wav');
-        assert.deepEqual(sttRequests.map((r) => r.provider).sort(), ['azure', 'volcengine']);
-        assert.equal(await asrPanel.locator('.dt-result-item').count(), 2);
-        assert.equal(await asrPanel.getByText('字准 100%', { exact: true }).count(), 2);
+        assert.deepEqual(sttRequests.map((r) => r.provider), ['azure']);
+        assert.equal(await asrPanel.locator('.dt-result-item').count(), 1);
+        assert.equal(await asrPanel.getByText('字准 100%', { exact: true }).count(), 1);
         assert.equal(await asrPanel.locator('audio.dt-audio-preview').count(), 1);
 
         // Collapsible E2E telemetry dashboard renders P50/P90, ASR, Model & TTS comparisons without overflow
@@ -2593,7 +2623,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
 
         assert.deepEqual(postedCommands, [
           { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'azure' } },
-          { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'volcengine', voice: 'zh_male_shaonianzixin_moon_bigtts' } },
+          { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'azure', voice: 'zh-CN-YunxiNeural' } },
           { action: 'set_volume', payload: { volume: 45 } },
           {
             action: 'bind_compute',
