@@ -234,17 +234,28 @@ export async function speakToDevice(
     gazeCtrl = null,
     lastDiagnostics = null,
     preservePrimaryError = false,
+    ttsAlreadyStarted = false,
     logger = console,
   } = {},
 ) {
-  if (signal?.aborted || device?.conn?.readyState !== 'open') return { spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: 0, firstAudioAt: null, ttsErrors: 0 };
+  if (signal?.aborted || device?.conn?.readyState !== 'open') {
+    if (ttsAlreadyStarted && device?.conn?.readyState === 'open') {
+      device.conn.sendJson(buildTtsState('stop'));
+    }
+    return { spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: 0, firstAudioAt: null, ttsErrors: 0 };
+  }
   const cleanText = String(text || '').trim();
   const preAudio = Buffer.isBuffer(audio) ? audio : (audio instanceof Uint8Array ? Buffer.from(audio) : null);
   const hasPreAudio = Boolean(preAudio && preAudio.length > 0);
   const { sentences } = hasPreAudio ? { sentences: [] } : extractSpokenSentences(cleanText);
   const coalesced = hasPreAudio ? [] : coalesceSpokenSentences(sentences);
   const items = hasPreAudio ? [cleanText] : (coalesced.length > 0 ? coalesced : [cleanText].filter(Boolean));
-  if (items.length === 0 && !hasPreAudio) return { spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: 0, firstAudioAt: null, ttsErrors: 0 };
+  if (items.length === 0 && !hasPreAudio) {
+    if (ttsAlreadyStarted && device?.conn?.readyState === 'open') {
+      device.conn.sendJson(buildTtsState('stop'));
+    }
+    return { spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: 0, firstAudioAt: null, ttsErrors: 0 };
+  }
 
   const prefix = String(subtitlePrefix || '');
   const formatSubtitle = (chunk) => {
@@ -268,8 +279,10 @@ export async function speakToDevice(
   const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
   hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false, skipGaze: panApplied });
   device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(spokenEmotion)));
-  device.conn.sendJson(buildTtsState('start'));
-  const startDelayPromise = waitSubtitleDelay(ttsStartSubtitleDelayMs, signal);
+  if (!ttsAlreadyStarted) {
+    device.conn.sendJson(buildTtsState('start'));
+  }
+  const startDelayPromise = ttsAlreadyStarted ? Promise.resolve() : waitSubtitleDelay(ttsStartSubtitleDelayMs, signal);
 
   const speakStartAt = Date.now();
   let spokenSentences = 0;

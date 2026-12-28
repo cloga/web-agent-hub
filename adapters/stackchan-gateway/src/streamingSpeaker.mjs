@@ -130,6 +130,7 @@ export function createStreamingSpeaker({
   let suppressMidTurnStreaming = false;
   let pendingRaw = '';
   let startedTts = false;
+  let emittedSpeakingFeedback = false;
   let stoppedTts = false;
   let firstSpeechHookRan = false;
   let spokenSentences = 0;
@@ -206,18 +207,23 @@ export function createStreamingSpeaker({
   async function runBeforeFirstSpeech() {
     if (typeof onBeforeFirstSpeech === 'function' && !firstSpeechHookRan) {
       firstSpeechHookRan = true;
-      await onBeforeFirstSpeech();
+      return (await onBeforeFirstSpeech()) || null;
     }
+    return null;
   }
 
   function ensureTtsStarted() {
-    if (startedTts || effectiveSignal.aborted || device?.conn?.readyState !== 'open') return;
+    if (emittedSpeakingFeedback || effectiveSignal.aborted || device?.conn?.readyState !== 'open') return;
+    const alreadyOpen = startedTts;
     startedTts = true;
+    emittedSpeakingFeedback = true;
     if (ttsStartAt === null) ttsStartAt = Date.now();
     const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
     hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false });
     device.conn.sendJson(buildEmotionMessage(spokenEmotion));
-    device.conn.sendJson(buildTtsState('start'));
+    if (!alreadyOpen) {
+      device.conn.sendJson(buildTtsState('start'));
+    }
   }
 
   function ensureTtsStopped() {
@@ -272,7 +278,8 @@ export function createStreamingSpeaker({
             const prepared = await item.prep;
             if (suppressMidTurnStreaming || effectiveSignal.aborted || device?.conn?.readyState !== 'open') break;
             if (ttsFirstMs === null && typeof prepared.synthMs === 'number') ttsFirstMs = prepared.synthMs;
-            await runBeforeFirstSpeech();
+            const handoff = await runBeforeFirstSpeech();
+            if (handoff?.ttsAlreadyStarted) startedTts = true;
             if (suppressMidTurnStreaming || effectiveSignal.aborted || device?.conn?.readyState !== 'open') break;
             ensureTtsStarted();
             device.conn.sendJson(buildTtsState('sentence_start', item.sentence));
@@ -438,19 +445,30 @@ export function createStreamingSpeaker({
   }
 
   async function finish(finalContent, { fallbackSpeak } = {}) {
-    const hasStreamedAny = startedTts || queue.length > 0 || inFlightCount > 0 || spokenSentences > 0 || Boolean(coalesceBuf);
+    const hasStreamedAny = emittedSpeakingFeedback || queue.length > 0 || inFlightCount > 0 || spokenSentences > 0 || Boolean(coalesceBuf);
     if (!hasStreamedAny || suppressMidTurnStreaming) {
       finishing = true;
       notifyWorker();
       if (workerPromise) await workerPromise;
-      ensureTtsStopped();
       detachExternalAbort();
       if (!effectiveSignal.aborted && typeof fallbackSpeak === 'function') {
-        await runBeforeFirstSpeech();
+        let ttsAlreadyStarted = false;
+        if (startedTts && !stoppedTts) {
+          ttsAlreadyStarted = true;
+          stoppedTts = true;
+        } else {
+          const handoff = await runBeforeFirstSpeech();
+          ttsAlreadyStarted = Boolean(handoff?.ttsAlreadyStarted);
+        }
         if (!effectiveSignal.aborted) {
-          const res = await fallbackSpeak(finalContent);
+          const res = await fallbackSpeak(finalContent, { ttsAlreadyStarted });
           return { streamed: false, firstDeltaAt, ...(res || {}) };
         }
+        if (ttsAlreadyStarted && device?.conn?.readyState === 'open') {
+          device.conn.sendJson(buildTtsState('stop'));
+        }
+      } else {
+        ensureTtsStopped();
       }
       return { streamed: false, spokenSentences, sentPackets, ttsErrors, firstDeltaAt, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null };
     }
@@ -547,9 +565,9 @@ export async function runStreamingTurnReply({
   let beforeFirstSpeechCalled = false;
   const ensureBeforeFirstSpeech = typeof onBeforeFirstSpeech === 'function'
     ? async () => {
-      if (beforeFirstSpeechCalled) return;
+      if (beforeFirstSpeechCalled) return { ttsAlreadyStarted: false };
       beforeFirstSpeechCalled = true;
-      await onBeforeFirstSpeech();
+      return (await onBeforeFirstSpeech()) || { ttsAlreadyStarted: false };
     }
     : null;
   const streamingSpeaker = createStreamingSpeaker({
@@ -630,9 +648,12 @@ export async function runStreamingTurnReply({
     const alreadySpoke = streamingSpeaker.hasStreamed();
     await streamingSpeaker.abort();
     if (!alreadySpoke) {
-      if (ensureBeforeFirstSpeech) await ensureBeforeFirstSpeech();
+      const handoff = ensureBeforeFirstSpeech ? await ensureBeforeFirstSpeech() : null;
+      const ttsAlreadyStarted = Boolean(handoff?.ttsAlreadyStarted);
       if (!signal?.aborted) {
-        await speakToDevice(device, '抱歉，助手暂时没有返回结果。', { emotion: 'sad', signal });
+        await speakToDevice(device, '抱歉，助手暂时没有返回结果。', { emotion: 'sad', signal, ttsAlreadyStarted });
+      } else if (ttsAlreadyStarted && device?.conn?.readyState === 'open') {
+        device.conn.sendJson(buildTtsState('stop'));
       }
     }
     return {
@@ -648,7 +669,7 @@ export async function runStreamingTurnReply({
     session: sessionRouter.getActiveSession(),
   });
   const speakResult = await streamingSpeaker.finish(reply.content, {
-    fallbackSpeak: (text) => speakToDevice(device, text, { emotion: 'happy', signal }),
+    fallbackSpeak: (text, opts = {}) => speakToDevice(device, text, { emotion: 'happy', signal, ...opts }),
   });
   return {
     reply,

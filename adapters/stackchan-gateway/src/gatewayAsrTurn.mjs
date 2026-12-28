@@ -228,7 +228,7 @@ export function createGatewayAsrTurnHandler({
     }
   }
 
-  async function reportTurnError({ err, device, sessionId, hostId }) {
+  async function reportTurnError({ err, device, sessionId, hostId, ttsAlreadyStarted = false }) {
     const turnErr = formatTurnError(err, {
       sessionId: sessionId || sessionRouter.getActiveSession()?.sessionId || '',
       hostId: hostId || (typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding()?.hostId || '' : ''),
@@ -247,6 +247,7 @@ export function createGatewayAsrTurnHandler({
     await speakToDevice(device, turnErr.userMessage, {
       emotion: 'sad',
       preservePrimaryError: true,
+      ttsAlreadyStarted,
     });
   }
 
@@ -302,6 +303,16 @@ export function createGatewayAsrTurnHandler({
       cueHandle = null;
       h.cancel();
       await h.waitForIdle();
+    };
+    const handoffActiveCue = async () => {
+      if (!cueHandle) return { ttsAlreadyStarted: false };
+      const h = cueHandle;
+      cueHandle = null;
+      const res = typeof h.handoffTtsSession === 'function'
+        ? h.handoffTtsSession()
+        : (h.cancel(), { ttsAlreadyStarted: false });
+      await h.waitForIdle();
+      return res || { ttsAlreadyStarted: false };
     };
     try {
       let transcript = inlineText;
@@ -410,7 +421,7 @@ export function createGatewayAsrTurnHandler({
         hubClient, sessionId: dispatched.sessionId, turnId: dispatched.turnId, device, signal: abortController.signal,
         stage, sessionRouter, speakToDevice, speechProvider, audioCodec, volume: hardwareCtrl.getVolume(),
         downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, telemetry,
-        onBeforeFirstSpeech: cueHandle ? stopActiveCue : null,
+        onBeforeFirstSpeech: cueHandle ? handoffActiveCue : null,
         logger, agentDispatchAt,
       });
       telemetry.turns += 1;
@@ -438,9 +449,14 @@ export function createGatewayAsrTurnHandler({
         await maybeAutoRolloverAfterTurn({ sessionId: dispatched.sessionId, rolloverRecommendation: reply.rolloverRecommendation, sessionRouter, hubClient, logger });
       }
     } catch (err) {
-      await stopActiveCue();
       if (!abortController.signal.aborted) {
-        await reportTurnError({ err, device, sessionId: currentTurnSessionId, hostId: currentTurnHostId });
+        const handoff = await handoffActiveCue();
+        await reportTurnError({
+          err, device, sessionId: currentTurnSessionId, hostId: currentTurnHostId,
+          ttsAlreadyStarted: Boolean(handoff?.ttsAlreadyStarted),
+        });
+      } else {
+        await stopActiveCue();
       }
     } finally {
       await stopActiveCue();

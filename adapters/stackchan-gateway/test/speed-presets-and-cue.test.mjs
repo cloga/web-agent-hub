@@ -427,19 +427,20 @@ test('thinkingCue unit: cache miss lightweight bubble + silent error handling, c
     downlinkPacing: true,
     downlinkPrebufferFrames: 1,
     delayMs: 30,
+    keepaliveMs: 40,
     enabled: true,
     phrases: { normal: ['嗯，我想想。'], tool: ['好，我查一下。'] },
     logger: { debug() {}, warn() {} },
   });
 
-  // 1. Cache miss + failing background synth: instant bubble, zero throw, cache remains 0
+  // 1. Cache miss + failing background synth: emotion only (zero tts:start/stop churn), zero throw, cache remains 0
   const turn1 = cue.startTurnCue({ device: dev, isDeepOrTool: true });
   await new Promise((r) => setTimeout(r, 60));
   await turn1.waitForIdle();
   assert.equal(turn1.fired(), true);
   assert.deepEqual(
     sentJson.map((m) => (m.type === 'llm' ? `llm:${m.emotion}` : `tts:${m.state}:${m.text || ''}`)),
-    ['llm:doubtful', 'tts:start:', 'tts:sentence_start:好，我查一下…', 'tts:stop:'],
+    ['llm:doubtful'],
   );
   assert.equal(sentBin.length, 0);
   await new Promise((r) => setTimeout(r, 20));
@@ -454,9 +455,17 @@ test('thinkingCue unit: cache miss lightweight bubble + silent error handling, c
   // 3. Cache hit + barge-in abort mid-playback -> zero synthesize(), sends packets, cleanly emits tts:stop
   sentJson.length = 0;
   sentBin.length = 0;
+  let onFirstPacket = null;
+  const firstPacketPromise = new Promise((resolve) => { onFirstPacket = resolve; });
+  const origSendBin = dev.conn.sendBinary;
+  dev.conn.sendBinary = (b) => {
+    origSendBin(b);
+    if (onFirstPacket) { const r = onFirstPacket; onFirstPacket = null; r(); }
+  };
   const abortCtrl = new AbortController();
   const turn2 = cue.startTurnCue({ device: dev, signal: abortCtrl.signal, isDeepOrTool: false });
-  await new Promise((r) => setTimeout(r, 50));
+  await firstPacketPromise;
+  dev.conn.sendBinary = origSendBin;
   assert.equal(turn2.fired(), true);
   abortCtrl.abort(new Error('barge-in'));
   await turn2.waitForIdle();
@@ -468,7 +477,34 @@ test('thinkingCue unit: cache miss lightweight bubble + silent error handling, c
   assert.equal(sentJson.at(-1).state, 'stop', 'barge-in abort must always emit tts:stop');
   assert.ok(!sentJson.some((m) => m.state === 'sentence_end'), 'aborted cue skips sentence_end');
 
-  // 4. Bounded LRU cache max 12 entries
+  // 4. Cache hit completing before reply: NO intermediate tts:stop, sends keepalive sentence_start, handoff transfers ttsAlreadyStarted: true
+  sentJson.length = 0;
+  sentBin.length = 0;
+  let onKeepalive = null;
+  const keepalivePromise = new Promise((resolve) => { onKeepalive = resolve; });
+  const origSendJson = dev.conn.sendJson;
+  dev.conn.sendJson = (m) => {
+    origSendJson(m);
+    if (onKeepalive && m?.type === 'tts' && m?.state === 'sentence_start' && m?.text === '正在处理，请稍候…') {
+      const r = onKeepalive; onKeepalive = null; r();
+    }
+  };
+  const turn3 = cue.startTurnCue({ device: dev, isDeepOrTool: true });
+  await keepalivePromise;
+  dev.conn.sendJson = origSendJson;
+  await turn3.waitForIdle();
+  assert.equal(sentJson.filter((m) => m.state === 'start').length, 1);
+  assert.equal(sentJson.filter((m) => m.state === 'stop').length, 0, 'completed cue must NOT emit intermediate tts:stop');
+  assert.ok(sentJson.some((m) => m.state === 'sentence_end' && m.text === '好，我查一下。'));
+  assert.ok(sentJson.some((m) => m.state === 'sentence_start' && m.text === '正在处理，请稍候…'), 'keepalive sentence_start refreshes firmware 8s speaking timer');
+  const handoff = turn3.handoffTtsSession();
+  assert.deepEqual(handoff, { ttsAlreadyStarted: true });
+  assert.equal(sentJson.filter((m) => m.state === 'stop').length, 0, 'handoff must keep tts:start session open');
+  // Calling cancel() after handoff must NOT emit tts:stop (ownership transferred)
+  turn3.cancel();
+  assert.equal(sentJson.filter((m) => m.state === 'stop').length, 0);
+
+  // 5. Bounded LRU cache max 12 entries
   for (let i = 0; i < 15; i += 1) {
     await cue.warmPhrase(`短语-${i}`, { device: dev });
   }
@@ -500,11 +536,11 @@ test('gateway integration: fast reply skips cue, slow cache-hit cue drains befor
   const speechProvider = {
     configured: true,
     getProvider: () => 'volcengine',
-    getAsrProvider: () => 'volcengine',
+    getAsrProvider: () => 'azure',
     getTtsProvider: () => 'volcengine',
     getVoice: () => 'zh_female_test',
     async transcribe() {
-      return { text: asrText, provider: 'volcengine' };
+      return { text: asrText, provider: 'azure' };
     },
     async synthesize(text) {
       synthLog.push(text);
@@ -568,19 +604,19 @@ test('gateway integration: fast reply skips cue, slow cache-hit cue drains befor
   assert.match(sentTurns[0].prompt, /极简自然口语/);
 
   // Case 2: Slow Agent reply (> 60ms) with tool intent -> Escape Valve opens readonly, cache-hit tool cue plays with ZERO synth call during cue,
-  // then cleanly emits tts:stop BEFORE real Agent tts:start, and e2eTelemetry ttfaMs reflects REAL Agent reply!
+  // hands off ONE single tts:start session seamlessly to real Agent reply (ZERO intermediate tts:stop!), and e2eTelemetry ttfaMs reflects REAL Agent reply!
   dev.reset();
   synthLog = [];
-  replyDelayMs = 190;
+  replyDelayMs = 260;
   asrText = '看看桌子上有什么';
   replyText = '桌子上有一杯咖啡。';
   dev.sendJson({ type: 'listen', state: 'start' });
   dev.sendBinary(Buffer.from([0xf8, 0x02]));
   dev.sendJson({ type: 'listen', state: 'stop' });
 
-  // Wait for both cue stop AND real agent reply stop
+  // Wait for real agent reply and the single final tts:stop
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('咖啡'));
-  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop' && dev.textMessages.filter((x) => x.type === 'tts' && x.state === 'stop').length >= 2);
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
 
   assert.equal(sentTurns[1].executionMode, 'readonly', 'Tool-Intent Escape Valve must re-enable readonly tools');
   // Only the real Agent reply called speechProvider.synthesize (cue was a zero-cloud cache hit)
@@ -589,20 +625,20 @@ test('gateway integration: fast reply skips cue, slow cache-hit cue drains befor
   const ttsEvents = dev.textMessages
     .filter((m) => m.type === 'tts')
     .map((m) => `${m.state}:${m.text || ''}`);
+  assert.equal(ttsEvents.filter((e) => e === 'start:').length, 1, `must emit exactly ONE tts:start for cue+reply: ${JSON.stringify(ttsEvents)}`);
+  assert.equal(ttsEvents.filter((e) => e === 'stop:').length, 1, `must emit exactly ONE final tts:stop (no intermediate stop): ${JSON.stringify(ttsEvents)}`);
   const cueStartIdx = ttsEvents.indexOf('start:');
   const cueTextIdx = ttsEvents.findIndex((e) => e === 'sentence_start:好，我查一下。');
-  const cueStopIdx = ttsEvents.indexOf('stop:', cueStartIdx + 1);
-  const realStartIdx = ttsEvents.indexOf('start:', cueStopIdx + 1);
   const realTextIdx = ttsEvents.findIndex((e) => e === 'sentence_start:桌子上有一杯咖啡。');
-  assert.ok(cueStartIdx >= 0 && cueTextIdx > cueStartIdx && cueStopIdx > cueTextIdx, `expected cue sequence, got ${JSON.stringify(ttsEvents)}`);
-  assert.ok(realStartIdx > cueStopIdx && realTextIdx > realStartIdx, `cue tts:stop must precede real Agent tts:start: ${JSON.stringify(ttsEvents)}`);
+  const finalStopIdx = ttsEvents.indexOf('stop:');
+  assert.ok(cueStartIdx === 0 && cueTextIdx > cueStartIdx && realTextIdx > cueTextIdx && finalStopIdx > realTextIdx, `expected seamless single-session cue->reply sequence, got ${JSON.stringify(ttsEvents)}`);
 
   // Wait a tick for e2eTelemetry to finish recording
   await new Promise((r) => setTimeout(r, 20));
   const diag = gateway.getDiagnostics();
   assert.equal(diag.telemetry.ttsErrors, 0);
   assert.equal(diag.lastDiagnostics.lastTtsError, null);
-  assert.ok(diag.telemetry.lastTurn.ttfaMs >= 160, `ttfaMs (${diag.telemetry.lastTurn.ttfaMs}) must reflect real Agent reply (>=160ms), not 60ms cue`);
+  assert.ok(diag.telemetry.lastTurn.ttfaMs >= 220, `ttfaMs (${diag.telemetry.lastTurn.ttfaMs}) must reflect real Agent reply (>=220ms), not 60ms cue`);
   assert.equal(diag.e2eTelemetry.recent[0].executionMode, 'readonly');
 
   // Case 3: Single-turn deep escalation from fast mode without mutating stored preset
@@ -630,9 +666,11 @@ test('gateway integration: fast reply skips cue, slow cache-hit cue drains befor
   assert.equal(gateway.getSpeedPreset(), 'deep');
 });
 
-test('gateway integration: streaming delta mid-cue and Hub turn error both drain cue tts:stop before subsequent speech, and cache-miss warmup errors never pollute diagnostics', async (t) => {
+test('gateway integration: single tts:start handoff prevents Xiaozhi auto-mode false DSH turn cancellation on streaming, error, and cache-miss paths while keeping mid-cue supersession clean', async (t) => {
   let failTurn = false;
   let onDeltaCb = null;
+  let replyDelayMs = 120;
+  const stopTurnCalls = [];
   const hubClient = {
     async sendTurn() {
       return { turnId: 't_stream_cue' };
@@ -643,7 +681,7 @@ test('gateway integration: streaming delta mid-cue and Hub turn error both drain
     },
     async waitForTurnReply(_sid, _tid, { signal } = {}) {
       await new Promise((resolve, reject) => {
-        const timer = setTimeout(resolve, failTurn ? 90 : 120);
+        const timer = setTimeout(resolve, failTurn ? 90 : replyDelayMs);
         signal?.addEventListener?.('abort', () => { clearTimeout(timer); reject(new Error('aborted')); }, { once: true });
       });
       if (failTurn) throw new Error('Hub backend 502');
@@ -651,7 +689,9 @@ test('gateway integration: streaming delta mid-cue and Hub turn error both drain
       await new Promise((r) => setTimeout(r, 20));
       return { status: 'completed', content: '流式第一句到了。', message: {} };
     },
-    async stopTurn() {},
+    async stopTurn(sid) {
+      stopTurnCalls.push(sid);
+    },
   };
 
   let failCueWarmup = false;
@@ -671,7 +711,7 @@ test('gateway integration: streaming delta mid-cue and Hub turn error both drain
   };
   const audioCodec = {
     decodeOpusToPcm16: async () => Buffer.alloc(640),
-    // 10 packets @ 30ms = 300ms cue duration so streaming delta arrives mid-cue
+    // 10 packets @ 30ms = 300ms cue duration so streaming delta arrives mid-cue or after cue finishes
     encodeAudioToOpus: async () => Array.from({ length: 10 }, (_, i) => Buffer.from([0xf8, i])),
   };
 
@@ -698,45 +738,80 @@ test('gateway integration: streaming delta mid-cue and Hub turn error both drain
   dev.sendJson({ type: 'hello', version: 2, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 30 } });
   await dev.waitForJson((m) => m.type === 'hello');
 
-  // 1. Cache miss + failing background warmup -> bubble plays, real reply streams, zero TTS error pollution
+  // 1. Cache miss + failing background warmup -> emotion only (no empty tts:start/stop), real reply streams with ONE start/stop, zero TTS error pollution
   failCueWarmup = true;
   dev.reset();
   dev.sendJson({ type: 'listen', state: 'start' });
   dev.sendBinary(Buffer.from([0xf8, 0x01]));
   dev.sendJson({ type: 'listen', state: 'stop' });
-  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop' && dev.textMessages.filter((x) => x.type === 'tts' && x.state === 'stop').length >= 2);
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
   await new Promise((r) => setTimeout(r, 20));
+  assert.equal(dev.textMessages.filter((m) => m.type === 'tts' && m.state === 'start').length, 1);
+  assert.equal(dev.textMessages.filter((m) => m.type === 'tts' && m.state === 'stop').length, 1);
   assert.equal(gateway.getDiagnostics().telemetry.ttsErrors, 0);
   assert.equal(gateway.getDiagnostics().lastDiagnostics.lastTtsError, null);
 
-  // 2. Warm cache, then trigger slow streaming reply arriving mid-cue -> cue drains tts:stop strictly before real tts:start
+  // 2. Warm cache, then trigger slow streaming reply arriving mid-cue -> single seamless tts:start..stop (no intermediate tts:stop)
   failCueWarmup = false;
   await gateway.warmThinkingCues();
   dev.reset();
+  replyDelayMs = 120;
   dev.sendJson({ type: 'listen', state: 'start' });
   dev.sendBinary(Buffer.from([0xf8, 0x02]));
   dev.sendJson({ type: 'listen', state: 'stop' });
-  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop' && dev.textMessages.filter((x) => x.type === 'tts' && x.state === 'stop').length >= 2);
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && (m.text || '').includes('流式第一句'));
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
 
   const ttsSeq = dev.textMessages.filter((m) => m.type === 'tts').map((m) => `${m.state}:${m.text || ''}`);
-  const firstStop = ttsSeq.indexOf('stop:');
-  const secondStart = ttsSeq.indexOf('start:', 1);
-  assert.ok(firstStop > 0 && secondStart > firstStop, `cue must emit tts:stop before streaming tts:start: ${JSON.stringify(ttsSeq)}`);
+  assert.equal(ttsSeq.filter((e) => e === 'start:').length, 1, `single tts:start expected: ${JSON.stringify(ttsSeq)}`);
+  assert.equal(ttsSeq.filter((e) => e === 'stop:').length, 1, `single final tts:stop expected: ${JSON.stringify(ttsSeq)}`);
+  assert.ok(ttsSeq.indexOf('sentence_start:流式第一句到了。') > ttsSeq.findIndex((e) => e.startsWith('sentence_start:') && e.includes('想')));
 
-  // 3. Hub turn error mid-cue -> cue drains tts:stop strictly before error speech tts:start
+  // 3. Xiaozhi ESP32 auto-mode regression (#1118): cue COMPLETES (~340ms) well BEFORE reply arrives (460ms).
+  //    Simulate exact Xiaozhi firmware behavior (application.cc:640-649): any tts:stop while speaking immediately triggers listen:start(mode=auto).
+  //    Because cue keeps the tts:start session open until real reply finishes, ZERO spurious listen:start or hubClient.stopTurn() fires!
+  dev.reset();
+  stopTurnCalls.length = 0;
+  replyDelayMs = 460;
+  let simulatedAutoListenCount = 0;
+  const origPush = dev.textMessages.push.bind(dev.textMessages);
+  dev.textMessages.push = (msg) => {
+    const res = origPush(msg);
+    if (msg?.type === 'tts' && msg?.state === 'stop') {
+      simulatedAutoListenCount += 1;
+      // Firmware immediately transitions Speaking -> Listening and sends listen:start(auto)
+      dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+    }
+    return res;
+  };
+  try {
+    dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+    dev.sendBinary(Buffer.from([0xf8, 0x05]));
+    dev.sendJson({ type: 'listen', state: 'stop' });
+    await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && (m.text || '').includes('流式第一句'));
+    await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+    await new Promise((r) => setTimeout(r, 30));
+  } finally {
+    dev.textMessages.push = origPush;
+  }
+  assert.equal(stopTurnCalls.length, 0, 'completed thinking cue MUST NOT trigger Xiaozhi auto-mode listen:start -> stopTurn cancellation');
+  assert.equal(simulatedAutoListenCount, 1, 'firmware should only receive ONE tts:stop after real reply finishes');
+  assert.equal(gateway.getDiagnostics().telemetry.lastTurn.ok, true, 'turn must complete cleanly without cancellation');
+
+  // 4. Hub turn error mid-cue -> reuses open tts:start session seamlessly for error speech (ONE start, ONE stop)
   failTurn = true;
   dev.reset();
   dev.sendJson({ type: 'listen', state: 'start' });
   dev.sendBinary(Buffer.from([0xf8, 0x03]));
   dev.sendJson({ type: 'listen', state: 'stop' });
-  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop' && dev.textMessages.filter((x) => x.type === 'tts' && x.state === 'stop').length >= 2);
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
   const errSeq = dev.textMessages.filter((m) => m.type === 'tts').map((m) => `${m.state}:${m.text || ''}`);
-  const errCueStop = errSeq.indexOf('stop:');
-  const errSpeechStart = errSeq.indexOf('start:', 1);
-  assert.ok(errCueStop > 0 && errSpeechStart > errCueStop, `cue must emit tts:stop before error speech tts:start: ${JSON.stringify(errSeq)}`);
+  assert.equal(errSeq.filter((e) => e === 'start:').length, 1, `error speech reuses open tts:start: ${JSON.stringify(errSeq)}`);
+  assert.equal(errSeq.filter((e) => e === 'stop:').length, 1, `error speech emits single final tts:stop: ${JSON.stringify(errSeq)}`);
 
-  // 4. Mid-cue turn supersession by inline Layer-1 voice command -> cue synchronously emits tts:stop strictly before superseding turn tts:start
+  // 5. Mid-cue turn supersession by inline Layer-1 voice command -> cue synchronously emits tts:stop strictly before superseding turn tts:start
   failTurn = false;
+  replyDelayMs = 200;
   dev.reset();
   dev.sendJson({ type: 'listen', state: 'start' });
   dev.sendBinary(Buffer.from([0xf8, 0x04]));

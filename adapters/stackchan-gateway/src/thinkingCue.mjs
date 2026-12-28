@@ -2,6 +2,7 @@ import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage
 import { prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 
 export const DEFAULT_THINKING_CUE_DELAY_MS = 750;
+export const DEFAULT_THINKING_CUE_KEEPALIVE_MS = 4500;
 const MAX_CACHE_ENTRIES = 12;
 
 export const THINKING_CUE_PHRASES = Object.freeze({
@@ -9,12 +10,12 @@ export const THINKING_CUE_PHRASES = Object.freeze({
   tool: Object.freeze(['好，我查一下。', '稍等，我想想。']),
 });
 
-function resolveDelayMs(raw) {
+function resolveDelayMs(raw, fallback = DEFAULT_THINKING_CUE_DELAY_MS) {
   if (raw === '' || raw === null || raw === undefined || typeof raw === 'boolean') {
-    return DEFAULT_THINKING_CUE_DELAY_MS;
+    return fallback;
   }
   const num = Number(raw);
-  if (!Number.isFinite(num)) return DEFAULT_THINKING_CUE_DELAY_MS;
+  if (!Number.isFinite(num)) return fallback;
   return num <= 0 ? 0 : Math.round(num);
 }
 
@@ -31,12 +32,14 @@ export function createThinkingCueController({
   downlinkPacing = true,
   downlinkPrebufferFrames = 3,
   delayMs = DEFAULT_THINKING_CUE_DELAY_MS,
+  keepaliveMs = DEFAULT_THINKING_CUE_KEEPALIVE_MS,
   enabled = true,
   phrases = THINKING_CUE_PHRASES,
   logger = console,
 } = {}) {
   const isEnabled = Boolean(enabled);
-  const effectiveDelayMs = resolveDelayMs(delayMs);
+  const effectiveDelayMs = resolveDelayMs(delayMs, DEFAULT_THINKING_CUE_DELAY_MS);
+  const effectiveKeepaliveMs = resolveDelayMs(keepaliveMs, DEFAULT_THINKING_CUE_KEEPALIVE_MS);
   const normalPhrases = normalizePhraseList(phrases?.normal, THINKING_CUE_PHRASES.normal);
   const toolPhrases = normalizePhraseList(phrases?.tool, THINKING_CUE_PHRASES.tool);
 
@@ -153,30 +156,37 @@ export function createThinkingCueController({
     if (!isEnabled || effectiveDelayMs <= 0 || !device || device?.conn?.readyState !== 'open' || signal?.aborted) {
       return {
         cancel() {},
+        handoffTtsSession: () => ({ ttsAlreadyStarted: false }),
         waitForIdle: () => Promise.resolve(),
         fired: () => false,
       };
     }
 
     let cancelled = false;
+    let handedOff = false;
     let fired = false;
-    let sentStart = false;
-    let sentStop = false;
+    let ttsSessionOpen = false;
     let playingPromise = null;
     let timer = null;
+    let keepaliveTimer = null;
     const cueAbort = new AbortController();
 
     const cleanupTurnSignal = () => {
       signal?.removeEventListener?.('abort', onTurnAbort);
     };
 
-    const emitStopOnce = ({ includeSentenceEnd = false, phrase = '' } = {}) => {
-      if (!sentStart || sentStop) return;
-      sentStop = true;
-      if (device?.conn?.readyState !== 'open') return;
-      if (includeSentenceEnd && phrase) {
-        device.conn.sendJson(buildTtsState('sentence_end', phrase));
+    const stopKeepalive = () => {
+      if (keepaliveTimer) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
       }
+    };
+
+    const emitStopOnce = () => {
+      if (!ttsSessionOpen) return;
+      ttsSessionOpen = false;
+      stopKeepalive();
+      if (device?.conn?.readyState !== 'open') return;
       device.conn.sendJson(buildTtsState('stop'));
     };
 
@@ -187,11 +197,29 @@ export function createThinkingCueController({
         clearTimeout(timer);
         timer = null;
       }
+      stopKeepalive();
       cleanupTurnSignal();
       if (!cueAbort.signal.aborted) {
         cueAbort.abort(new Error('Thinking cue cancelled'));
       }
-      emitStopOnce();
+      if (!handedOff) emitStopOnce();
+    };
+
+    const handoffTtsSession = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      stopKeepalive();
+      cleanupTurnSignal();
+      const ttsAlreadyStarted = Boolean(ttsSessionOpen);
+      handedOff = true;
+      ttsSessionOpen = false;
+      cancelled = true;
+      if (!cueAbort.signal.aborted) {
+        cueAbort.abort(new Error('Thinking cue handed off to reply'));
+      }
+      return { ttsAlreadyStarted };
     };
 
     const onTurnAbort = () => cancel();
@@ -199,7 +227,7 @@ export function createThinkingCueController({
 
     timer = setTimeout(() => {
       timer = null;
-      if (cancelled || signal?.aborted || shouldCancel?.() || device?.conn?.readyState !== 'open') {
+      if (cancelled || handedOff || signal?.aborted || shouldCancel?.() || device?.conn?.readyState !== 'open') {
         cleanupTurnSignal();
         return;
       }
@@ -213,47 +241,54 @@ export function createThinkingCueController({
 
       playingPromise = (async () => {
         try {
-          if (cancelled || cueAbort.signal.aborted || signal?.aborted || device?.conn?.readyState !== 'open') {
+          if (cancelled || handedOff || cueAbort.signal.aborted || signal?.aborted || device?.conn?.readyState !== 'open') {
             return;
           }
           device.conn.sendJson(buildEmotionMessage('doubtful'));
           if (Array.isArray(packets) && packets.length > 0) {
-            try {
-              if (cancelled || cueAbort.signal.aborted || signal?.aborted || device?.conn?.readyState !== 'open') {
-                return;
+            if (cancelled || handedOff || cueAbort.signal.aborted || signal?.aborted || device?.conn?.readyState !== 'open') {
+              return;
+            }
+            // Keep ONE single tts:start session open across cue -> real reply;
+            // never emit an intermediate tts:stop because Xiaozhi ESP32 auto mode
+            // immediately transitions to listening and sends listen:start on tts:stop.
+            ttsSessionOpen = true;
+            device.conn.sendJson(buildTtsState('start'));
+            device.conn.sendJson(buildTtsState('sentence_start', phrase));
+            await sendDownlinkAudio(device, Buffer.alloc(0), {
+              encodeFrame: encodeStackChanFrame,
+              opusMsgType: STACKCHAN_MSG.OPUS,
+              codec: audioCodec,
+              volume,
+              preparedPackets: packets,
+              pacing: downlinkPacing,
+              prebufferFrames: downlinkPrebufferFrames,
+              signal: cueAbort.signal,
+              drain: true,
+              logger,
+            });
+            if (!cancelled && !handedOff && !cueAbort.signal.aborted && !signal?.aborted && ttsSessionOpen && device?.conn?.readyState === 'open') {
+              device.conn.sendJson(buildTtsState('sentence_end', phrase));
+              if (effectiveKeepaliveMs > 0) {
+                const keepaliveText = isDeepOrTool ? '正在处理，请稍候…' : '还在思考中…';
+                keepaliveTimer = setInterval(() => {
+                  if (cancelled || handedOff || !ttsSessionOpen || signal?.aborted || device?.conn?.readyState !== 'open') {
+                    stopKeepalive();
+                    return;
+                  }
+                  device.conn.sendJson(buildTtsState('sentence_start', keepaliveText));
+                }, effectiveKeepaliveMs);
+                keepaliveTimer.unref?.();
               }
-              sentStart = true;
-              device.conn.sendJson(buildTtsState('start'));
-              device.conn.sendJson(buildTtsState('sentence_start', phrase));
-              await sendDownlinkAudio(device, Buffer.alloc(0), {
-                encodeFrame: encodeStackChanFrame,
-                opusMsgType: STACKCHAN_MSG.OPUS,
-                codec: audioCodec,
-                volume,
-                preparedPackets: packets,
-                pacing: downlinkPacing,
-                prebufferFrames: downlinkPrebufferFrames,
-                signal: cueAbort.signal,
-                drain: true,
-                logger,
-              });
-            } finally {
-              emitStopOnce({
-                includeSentenceEnd: !cancelled && !cueAbort.signal.aborted && !signal?.aborted,
-                phrase,
-              });
             }
           } else {
-            const bubble = isDeepOrTool ? '好，我查一下…' : '正在想…';
-            device.conn.sendJson(buildTtsState('start'));
-            device.conn.sendJson(buildTtsState('sentence_start', bubble));
-            device.conn.sendJson(buildTtsState('stop'));
+            // Cache miss: emit only emotion + background warmup (zero tts:start/stop state churn).
             void warmPhrase(phrase, { device, volume });
           }
         } catch (err) {
           logger?.debug?.(`[stackchan-gateway] thinking cue skipped: ${err?.message || err}`);
         } finally {
-          cleanupTurnSignal();
+          if (!ttsSessionOpen) cleanupTurnSignal();
         }
       })();
     }, effectiveDelayMs);
@@ -261,6 +296,7 @@ export function createThinkingCueController({
 
     return {
       cancel,
+      handoffTtsSession,
       async waitForIdle() {
         if (!playingPromise) return;
         try {
