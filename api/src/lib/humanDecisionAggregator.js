@@ -5,6 +5,7 @@ const {
   canMemberAccessSession,
 } = require('./auth');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
+const { isRetiredWorkOrder } = require('./humanBoundaryGate');
 const { PROJECT_COORDINATOR_ROLE, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
@@ -49,19 +50,62 @@ function extractPrMeta(wo, pendingDecision = null) {
   };
 }
 
+function collectWorkOrderHostIds(wo) {
+  return [...new Set([
+    wo.hostId,
+    ...workOrderTargetIds(wo),
+    ...Object.keys(wo.configSnapshot?.nodes || {}),
+    ...Object.values(wo.configSnapshot?.nodes || {}).map((node) => node?.hostId),
+    wo.queuedDispatchSpec?.targetHostId,
+  ].filter(Boolean))];
+}
+
+function workOrderTouchesHiddenWorkspace(member, wo, hostIds, nodeMap) {
+  if (member.role === 'owner') return false;
+  for (const hid of hostIds) {
+    const hidden = nodeMap.get(hid)?.hiddenWorkspaces?.[member.memberId];
+    if (!Array.isArray(hidden) || hidden.length === 0) continue;
+    const workspaceIds = [
+      wo.workspaceId,
+      wo.nodes?.[hid]?.workspaceId,
+      wo.configSnapshot?.nodes?.[hid]?.workspaceId,
+      ...(Array.isArray(wo.targets)
+        ? wo.targets.filter((t) => t && (!t.hostId || t.hostId === hid)).map((t) => t.workspaceId)
+        : []),
+      ...Object.values(wo.nodes || {}).filter((n) => n?.hostId === hid).map((n) => n.workspaceId),
+      ...Object.values(wo.configSnapshot?.nodes || {}).filter((n) => n?.hostId === hid).map((n) => n.workspaceId),
+      wo.queuedDispatchSpec?.targetHostId === hid ? wo.queuedDispatchSpec.workspaceId : '',
+    ].filter(Boolean);
+    if (workspaceIds.some((wsId) => hidden.includes(wsId))) return true;
+  }
+  return false;
+}
+
 function canSeeWorkOrder(member, wo, nodeMap) {
   if (!wo || isInternalWorkOrder(wo)) return false;
   if (!canAccessWorkOrder(member, wo, nodeMap)) return false;
-  const hostIds = [...new Set([
-    wo.hostId,
-    ...workOrderTargetIds(wo),
-    wo.queuedDispatchSpec?.targetHostId,
-  ].filter(Boolean))];
-  return hostIds.every((hid) => canMemberAccessAgentNode(member, hid, nodeMap.get(hid) || null));
+  const allHostIds = collectWorkOrderHostIds(wo);
+  if (!allHostIds.every((hid) => canMemberAccessAgentNode(member, hid, nodeMap.get(hid) || null))) {
+    return false;
+  }
+  if (workOrderTouchesHiddenWorkspace(member, wo, allHostIds, nodeMap)) {
+    return false;
+  }
+  return true;
+}
+
+function isInactiveWorkOrder(wo) {
+  if (!wo || typeof wo !== 'object') return true;
+  if (isRetiredWorkOrder(wo)) return true;
+  if (wo.supersededBy || wo.stoppedAt || wo.cancelledAt || wo.revokedAt || wo.closed || wo.closedAt || wo.humanResolvedAt) {
+    return true;
+  }
+  const st = String(wo.status || '').trim().toLowerCase();
+  return ['stopped', 'cancelled', 'canceled', 'archived', 'superseded', 'closed'].includes(st);
 }
 
 function projectWorkOrderDecisions(wo, parentSession, nowIso) {
-  if (!wo || wo.supersededBy || wo.stoppedAt || wo.humanResolvedAt) return [];
+  if (isInactiveWorkOrder(wo)) return [];
   const woId = cleanText(wo.workOrderId || wo.id || '', 80);
   if (!woId) return [];
   const sourceSessionId = cleanText(wo.roomId || parentSession?.sessionId || '', 80);
@@ -224,19 +268,15 @@ async function collectDerivedPendingDecisions(store, member, { now = Date.now(),
 }
 
 function mergeStandaloneAndDerivedDecisions(standaloneItems, derivedItems, { statusFilter = 'all' } = {}) {
-  const base = Array.isArray(standaloneItems) ? standaloneItems : [];
-  if (statusFilter !== 'all' && statusFilter !== 'pending') {
-    return { items: base, pendingCount: base.filter((d) => d && d.status === 'pending').length };
-  }
-
+  const allStandalone = Array.isArray(standaloneItems) ? standaloneItems : [];
   const seenKeys = new Set();
-  for (const item of base) {
+  for (const item of allStandalone) {
     if (!item || item.status !== 'pending') continue;
     if (item.sourceSessionId && item.prNumber) seenKeys.add(`pr:${item.sourceSessionId}:${item.prNumber}`);
     if (item.sourceSessionId && item.title) seenKeys.add(`title:${item.sourceSessionId}:${item.title}`);
   }
 
-  const merged = [...base];
+  const dedupedDerived = [];
   for (const d of (Array.isArray(derivedItems) ? derivedItems : [])) {
     if (!d) continue;
     const prKey = d.sourceSessionId && d.prNumber ? `pr:${d.sourceSessionId}:${d.prNumber}` : '';
@@ -244,18 +284,24 @@ function mergeStandaloneAndDerivedDecisions(standaloneItems, derivedItems, { sta
     if ((prKey && seenKeys.has(prKey)) || (titleKey && seenKeys.has(titleKey))) continue;
     if (prKey) seenKeys.add(prKey);
     if (titleKey) seenKeys.add(titleKey);
-    merged.push(d);
+    dedupedDerived.push(d);
   }
 
-  merged.sort((a, b) => {
+  const allMerged = [...allStandalone, ...dedupedDerived];
+  const pendingCount = allMerged.filter((d) => d && d.status === 'pending').length;
+
+  const filtered = statusFilter === 'all'
+    ? allMerged
+    : allMerged.filter((d) => d && d.status === statusFilter);
+
+  filtered.sort((a, b) => {
     const aPending = a?.status === 'pending' ? 0 : 1;
     const bPending = b?.status === 'pending' ? 0 : 1;
     if (aPending !== bPending) return aPending - bPending;
     return String(b?.createdAt || '').localeCompare(String(a?.createdAt || ''));
   });
 
-  const pendingCount = merged.filter((d) => d && d.status === 'pending').length;
-  return { items: merged, pendingCount };
+  return { items: filtered, pendingCount };
 }
 
 module.exports = {

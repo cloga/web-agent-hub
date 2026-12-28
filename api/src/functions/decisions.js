@@ -114,7 +114,7 @@ async function handleListHumanDecisions(request) {
     listHumanDecisions(store, {
       memberId: member.memberId,
       includeAll: member.role === ROLES.OWNER,
-      status: rawStatus,
+      status: 'all',
     }),
     collectDerivedPendingDecisions(store, member),
   ]);

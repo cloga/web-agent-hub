@@ -331,6 +331,36 @@ test('Aggregator collects WorkOrder pending decisions & Session pendingApproval 
   assert.equal(merged.pendingCount, 3);
   assert.equal(merged.items.filter((d) => d.prNumber === 42).length, 1);
   assert.equal(merged.items.find((d) => d.prNumber === 42).decisionId, 'dec_explicit');
+
+  // status=resolved preserves true pendingCount across standalone + derived items
+  const resolvedOnly = mergeStandaloneAndDerivedDecisions(
+    [...standalone, { decisionId: 'dec_done', status: 'resolved', title: 'Done', createdAt: new Date(now).toISOString() }],
+    derived,
+    { statusFilter: 'resolved' },
+  );
+  assert.equal(resolvedOnly.items.length, 1);
+  assert.equal(resolvedOnly.items[0].decisionId, 'dec_done');
+  assert.equal(resolvedOnly.pendingCount, 3);
+
+  // Non-owner hiddenWorkspaces + retired/cancelled work orders are strictly excluded
+  const familyMember = { memberId: 'alice', role: 'family', allowedHosts: ['host-a'] };
+  const aclStore = {
+    async listSessionsForMember() {
+      return [{ sessionId: 's_room', memberId: 'alice', hostId: 'host-a', kind: 'room', participants: ['host-a'], title: 'Room', updatedAt: new Date(now).toISOString() }];
+    },
+    async listHosts() { return []; },
+    async listAgentNodes() { return [{ agentId: 'host-a', allowedMembers: ['alice'], hiddenWorkspaces: { alice: ['ws_secret'] } }]; },
+    async listWorkOrders() {
+      return [
+        { workOrderId: 'wo_secret', roomId: 's_room', hostId: 'host-a', workspaceId: 'ws_secret', title: 'Secret PR', status: 'blocked', updatedAt: new Date(now).toISOString() },
+        { workOrderId: 'wo_arch', roomId: 's_room', hostId: 'host-a', title: 'Archived', status: 'blocked', archivedAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString() },
+        { workOrderId: 'wo_canc', roomId: 's_room', hostId: 'host-a', title: 'Cancelled', status: 'blocked', cancelledAt: new Date(now).toISOString(), humanDecisions: [{ id: 'd1', status: 'pending' }], updatedAt: new Date(now).toISOString() },
+        { workOrderId: 'wo_sup', roomId: 's_room', hostId: 'host-a', title: 'Superseded', status: 'blocked', supersededAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString() },
+      ];
+    },
+  };
+  const leaked = await collectDerivedPendingDecisions(aclStore, familyMember, { now });
+  assert.deepEqual(leaked, []);
 });
 
 test('HTTP routes support host-session create, member ACLs, resolve write-back, dismiss, and double-resolve', async (t) => {
