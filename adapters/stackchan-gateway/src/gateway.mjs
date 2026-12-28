@@ -91,7 +91,7 @@ export function createStackChanGateway(options = {}) {
   const audioFrontend = createAudioFrontendFromOptions(options, process.env, logger);
   const asrTelemetry = options.asrTelemetry || createAsrTelemetryStore({ logFile: options.asrTelemetryFile ?? process.env.STACKCHAN_ASR_TELEMETRY_FILE ?? '', logger });
   const streamingAsr = createStreamingAsrManager({ speechProvider, audioCodec, preprocessPcm16: audioFrontend.preprocessChunkPcm16, createChunkPreprocessState: createHighpassState, volcengineConfig: options.volcengineAsr || null, enabled: options.streamingAsr ?? (process.env.STACKCHAN_STREAMING_ASR !== 'false'), logger });
-  const lanPresence = createLanPresenceProbe({ getConnectedCount: () => devices.size, enabled: options.lanPresenceProbe ?? (process.env.STACKCHAN_LAN_PROBE !== 'false'), logger });
+  const lanPresence = createLanPresenceProbe({ getConnectedCount: () => devices.size, onChange: (st) => stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: st.hardwareReachable, lastSeenAt: lastHardwareSeenAt }), enabled: options.lanPresenceProbe ?? (process.env.STACKCHAN_LAN_PROBE !== 'false'), logger });
   const onnxVp = createOnnxVoiceprintExtractor({ modelPath: options.voiceprintModelPath ?? process.env.STACKCHAN_VOICEPRINT_MODEL, enabled: options.onnxVoiceprint ?? (process.env.STACKCHAN_ONNX_VOICEPRINT !== 'false'), logger });
   const speakerProfiles = createSpeakerProfileStore({ storePath: options.voiceprintStorePath ?? process.env.STACKCHAN_VOICEPRINT_PATH ?? '', gatePolicy: options.speakerGate ?? process.env.STACKCHAN_SPEAKER_GATE, minScore: onnxVp.available ? onnxVp.minScore : DEFAULT_VOICEPRINT_MIN_SCORE, externalExtractor: onnxVp.available ? onnxVp.extract : null, backend: onnxVp.backend, logger });
   const abortDeviceAsr = (device) => { device?.asrSession?.abort?.(); if (device) device.asrSession = null; };
@@ -713,7 +713,7 @@ export function createStackChanGateway(options = {}) {
     sessionRouter, werewolf, bindWerewolf, unbindWerewolf, stage: stageFacade, speak, setSpeechProvider,
     capturePhoto, emoteMove, moveHead, setLed, speakerProfiles, asrTelemetry,
     onVisionUpload: (jpeg) => visionBuffer.push(jpeg, { deviceId: 'mcp-camera' }),
-    checkStageAuth, checkControlAuth,
+    checkStageAuth, checkControlAuth, stageAuthOpts: { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl },
     otaConfig: { otaToken: cleanOtaToken, allowedMacSet, publicBaseUrl: cleanPublicBaseUrl, lanUrl, host, port, deviceToken: cleanDeviceToken, version, firmwareVersion, firmwareUrl, firmwareForce, getCachedFirmware, getRelayRouting: relayHandoff.getState, onStandbyOtaRedirect: relayHandoff.clearPending, onOtaDownloadIdle: () => relayHandoff.schedulePostTurn('ota_download_end'), logger },
   });
 
@@ -761,7 +761,7 @@ export function createStackChanGateway(options = {}) {
     };
     devices.set(id, device);
     lastHardwareSeenAt = device.lastSeenAt;
-    lanPresence.recordHardwareIp(conn.req?.socket?.remoteAddress);
+    lanPresence.recordHardwareIp(conn.req?.socket?.remoteAddress); stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: lanPresence.getState().hardwareReachable, lastSeenAt: lastHardwareSeenAt });
     clearStaleWerewolfUi();
     conn.on('text', (text) => handleDeviceText(device, text));
     conn.on('binary', (buf) => handleDeviceBinary(device, buf));
@@ -771,7 +771,7 @@ export function createStackChanGateway(options = {}) {
       speakerGaze.clearDevice(id); releaseDialogFocus(device, 'disconnect');
       device.listening = false; device.pipelineModeOverride = null;
       device.activeTurnAbort?.abort(new Error('Device disconnected'));
-      if (devices.get(id) === device) devices.delete(id);
+      if (devices.get(id) === device) { devices.delete(id); stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: lanPresence.getState().hardwareReachable, lastSeenAt: lastHardwareSeenAt }); }
     });
   });
 

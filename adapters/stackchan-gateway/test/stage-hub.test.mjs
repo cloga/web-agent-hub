@@ -20,7 +20,9 @@ import {
   renderStageCss,
   renderStageJs,
 } from '../src/stagePage.mjs';
-import { checkStageRequestAuth } from '../src/httpHelpers.mjs';
+import { checkStageRequestAuth, createStageSessionCookie, verifyStageSessionCookie } from '../src/httpHelpers.mjs';
+import { createLanPresenceProbe } from '../src/lanPresence.mjs';
+import { createStackChanGateway } from '../src/gateway.mjs';
 
 function makeMockConn() {
   const conn = new EventEmitter();
@@ -342,5 +344,154 @@ describe('stagePage CSP and static guarantees', () => {
     hub.updateSubtitle({ author: 'StackChan', text: '有什么可以帮你？', session: { sessionId: 's1' } });
     assert.equal(hub.getState().kind, 'subtitle');
     assert.equal(hub.getState().werewolf, null);
+  });
+
+  it('issues HttpOnly SameSite=Strict Path=/stage cookie on direct LAN GET /stage and authorizes same-origin /stage/ws & /stage/media without weakening 401 guards', async () => {
+    const tmpMediaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-stage-cookie-'));
+    fs.writeFileSync(path.join(tmpMediaDir, 'clip.mp4'), Buffer.from('0123456789'));
+    const gw = createStackChanGateway({
+      host: '127.0.0.1',
+      port: 0,
+      controlToken: 'ctrl-secret-lan',
+      deviceToken: 'dev-secret-lan',
+      stageMediaDir: tmpMediaDir,
+      lanPresenceProbe: false,
+    });
+    const addr = await gw.start();
+    try {
+      const base = `http://127.0.0.1:${addr.port}`;
+
+      // 1. Direct LAN GET /stage issues HttpOnly SameSite=Strict Path=/stage cookie without exposing raw controlToken
+      const stageRes = await fetch(`${base}/stage`);
+      assert.equal(stageRes.status, 200);
+      const setCookie = stageRes.headers.get('set-cookie') || '';
+      assert.match(setCookie, /^wah_stage=\d{10,12}\.[0-9a-f]{32};/);
+      assert.match(setCookie, /HttpOnly/i);
+      assert.match(setCookie, /SameSite=Strict/i);
+      assert.match(setCookie, /Path=\/stage(?:;|$)/i);
+      assert.equal(setCookie.includes('ctrl-secret-lan'), false);
+      assert.equal(setCookie.includes('dev-secret-lan'), false);
+      const cookiePair = setCookie.split(';')[0];
+
+      // 2. Same-origin /stage/media/ with valid LAN cookie succeeds; without cookie or with tampered cookie returns 401
+      const noCookieMedia = await fetch(`${base}/stage/media/clip.mp4`);
+      assert.equal(noCookieMedia.status, 401);
+      const badCookieMedia = await fetch(`${base}/stage/media/clip.mp4`, { headers: { Cookie: 'wah_stage=1800000000.' + '0'.repeat(32) } });
+      assert.equal(badCookieMedia.status, 401);
+      const okMedia = await fetch(`${base}/stage/media/clip.mp4`, { headers: { Cookie: cookiePair } });
+      assert.equal(okMedia.status, 200);
+
+      // 2b. Real WebSocket upgrade to /stage/ws with LAN cookie + same-origin succeeds (101) and receives stage.state; without cookie gets 401
+      const wsUpgrade = (headers = {}) => new Promise((resolve, reject) => {
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port: addr.port,
+          path: '/stage/ws',
+          headers: {
+            Connection: 'Upgrade',
+            Upgrade: 'websocket',
+            'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+            'Sec-WebSocket-Version': '13',
+            ...headers,
+          },
+        });
+        req.on('upgrade', (res, socket) => { socket.destroy(); resolve(res.statusCode); });
+        req.on('response', (res) => { res.resume(); resolve(res.statusCode); });
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(await wsUpgrade({ Origin: base }), 401);
+      assert.equal(await wsUpgrade({ Origin: base, Cookie: cookiePair }), 101);
+      assert.equal(await wsUpgrade({ Origin: 'https://evil.example.test', Cookie: cookiePair }), 401);
+
+      // 2c. Public gateway (publicBaseUrl set) NEVER issues Set-Cookie on GET /stage
+      const pubGw = createStackChanGateway({
+        host: '127.0.0.1',
+        port: 0,
+        controlToken: 'ctrl-secret-pub',
+        publicBaseUrl: 'https://stage.example.test',
+        lanPresenceProbe: false,
+      });
+      const pubAddr = await pubGw.start();
+      try {
+        const pubStageRes = await fetch(`http://127.0.0.1:${pubAddr.port}/stage`);
+        assert.equal(pubStageRes.status, 200);
+        assert.equal(pubStageRes.headers.get('set-cookie'), null);
+      } finally {
+        await pubGw.stop();
+      }
+
+      // 3. checkStageRequestAuth accepts valid cookie ONLY on direct private-LAN same-origin requests
+      const lanReqWithCookie = {
+        headers: { host: '192.168.31.150:18790', origin: 'http://192.168.31.150:18790', cookie: cookiePair },
+        socket: { remoteAddress: '::ffff:192.168.31.50' },
+      };
+      const wsUrl = new URL('http://192.168.31.150:18790/stage/ws');
+      assert.equal(checkStageRequestAuth(lanReqWithCookie, wsUrl, { controlToken: 'ctrl-secret-lan', deviceToken: 'dev-secret-lan' }), true);
+
+      // Cross-origin CSWSH rejected even with valid cookie
+      const crossOriginWithCookie = {
+        headers: { host: '192.168.31.150:18790', origin: 'https://evil.example.test', cookie: cookiePair },
+        socket: { remoteAddress: '::ffff:192.168.31.50' },
+      };
+      assert.equal(checkStageRequestAuth(crossOriginWithCookie, wsUrl, { controlToken: 'ctrl-secret-lan', deviceToken: 'dev-secret-lan' }), false);
+
+      // Proxied / public requests rejected even with valid cookie
+      const proxiedWithCookie = {
+        headers: { host: 'stage.example.test', origin: 'https://stage.example.test', 'x-forwarded-for': '203.0.113.5', cookie: cookiePair },
+        socket: { remoteAddress: '10.0.0.5' },
+      };
+      assert.equal(checkStageRequestAuth(proxiedWithCookie, new URL('https://stage.example.test/stage/ws'), { controlToken: 'ctrl-secret-lan', publicBaseUrl: 'https://stage.example.test' }), false);
+
+      // Expired cookie rejected
+      const expired = createStageSessionCookie('ctrl-secret-lan', { nowMs: Date.now() - 24 * 3600 * 1000, ttlMs: 60_000 });
+      assert.equal(verifyStageSessionCookie({ headers: { cookie: expired.split(';')[0] } }, 'ctrl-secret-lan'), false);
+    } finally {
+      await gw.stop();
+      fs.rmSync(tmpMediaDir, { recursive: true, force: true });
+    }
+  });
+
+  it('tracks and broadcasts hardware offline/standby/connected status to stage clients and renders honest status labels', async () => {
+    const hub = createStageHub();
+    const client = makeMockConn();
+    hub.attachClient(client);
+    assert.deepEqual(client.sent[0].state.hardware, { connected: false, reachable: null, lastSeenAt: '' });
+
+    // Transition to connected -> standby -> offline broadcasts only on real state changes
+    hub.updateHardwareStatus({ connected: true, reachable: true, lastSeenAt: '2026-12-28T11:00:00.000Z' });
+    assert.equal(client.sent.at(-1).type, 'stage.hardware');
+    assert.equal(client.sent.at(-1).hardware.connected, true);
+
+    const lenBeforeDup = client.sent.length;
+    hub.updateHardwareStatus({ connected: true, reachable: true, lastSeenAt: '2026-12-28T11:00:05.000Z' });
+    assert.equal(client.sent.length, lenBeforeDup, 'duplicate hardware status must not spam broadcasts');
+
+    hub.updateHardwareStatus({ connected: false, reachable: false, lastSeenAt: '2026-12-28T11:00:05.000Z' });
+    assert.equal(client.sent.at(-1).type, 'stage.hardware');
+    assert.equal(client.sent.at(-1).hardware.connected, false);
+    assert.equal(client.sent.at(-1).hardware.reachable, false);
+
+    // lanPresence probe invokes onChange when reachability flips true -> false
+    const presenceEvents = [];
+    let pingOk = true;
+    const probe = createLanPresenceProbe({
+      getConnectedCount: () => 0,
+      pingImpl: async () => pingOk,
+      onChange: (st) => presenceEvents.push(st.hardwareReachable),
+    });
+    probe.recordHardwareIp('192.168.31.81');
+    pingOk = false;
+    await probe.probeNow();
+    assert.deepEqual(presenceEvents, [true, false]);
+
+    // Stage frontend includes honest offline/standby/connected labels and CSS offline dot
+    const js = renderStageJs();
+    assert.equal(js.includes('小机器人已关机'), true);
+    assert.equal(js.includes('小机器人待机'), true);
+    assert.equal(js.includes('小机器人已连接'), true);
+    assert.equal(js.includes('stage.hardware'), true);
+    assert.equal(renderStageCss().includes('.conn-dot.offline'), true);
+    hub.close();
   });
 });

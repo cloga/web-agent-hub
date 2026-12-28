@@ -50,6 +50,7 @@ export function createLanPresenceProbe({
   getConnectedCount = () => 0,
   probeIntervalMs = 30_000,
   pingImpl = pingPrivateIp,
+  onChange = null,
   enabled = true,
   logger = console,
 } = {}) {
@@ -60,25 +61,36 @@ export function createLanPresenceProbe({
   let probing = false;
   let timer = null;
 
+  function notifyChange() {
+    if (typeof onChange === 'function') {
+      try { onChange(getState()); } catch { /* ignore */ }
+    }
+  }
+
   function recordHardwareIp(remoteAddress) {
     const ip = extractPrivateIpv4(remoteAddress);
     if (!ip) return '';
+    const prev = hardwareReachable;
     lastHardwareIp = ip;
     hardwareReachable = true;
     hardwareReachableCheckedAt = new Date().toISOString();
+    if (prev !== true) notifyChange();
     return ip;
   }
 
   async function probeNow() {
     if (!enabled) return getState();
     if (Number(getConnectedCount()) > 0) {
+      const prev = hardwareReachable;
       hardwareReachable = true;
       hardwareReachableCheckedAt = new Date().toISOString();
+      if (prev !== true) notifyChange();
       return getState();
     }
     if (!lastHardwareIp || probing) return getState();
     probing = true;
     const targetIp = lastHardwareIp;
+    const prev = hardwareReachable;
     try {
       const ok = Boolean(await pingImpl(targetIp));
       if (Number(getConnectedCount()) > 0) {
@@ -92,6 +104,7 @@ export function createLanPresenceProbe({
     } finally {
       probing = false;
     }
+    if (hardwareReachable !== prev) notifyChange();
     return getState();
   }
 

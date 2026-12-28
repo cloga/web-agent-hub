@@ -168,6 +168,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     subtitle: { author: '', text: '', emotion: 'neutral', seatNumber: 0 },
     werewolf: null,
     session: null,
+    hardware: { connected: false, reachable: null, lastSeenAt: '' },
     updatedAt: now(),
   };
 
@@ -177,6 +178,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
       subtitle: { ...state.subtitle },
       werewolf: state.werewolf ? { ...state.werewolf } : null,
       session: state.session && typeof state.session === 'object' ? { ...state.session } : state.session,
+      hardware: { ...state.hardware },
       connectedClients: clients.size,
     };
   }
@@ -337,6 +339,19 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     return isHead ? res.end() : streamFile();
   }
 
+  function updateHardwareStatus({ connected = false, reachable = null, lastSeenAt = '' } = {}) {
+    const nextConnected = Boolean(connected);
+    const nextReachable = nextConnected ? true : (typeof reachable === 'boolean' ? reachable : null);
+    const nextSeen = String(lastSeenAt || state.hardware.lastSeenAt || '');
+    const changed = nextConnected !== state.hardware.connected || nextReachable !== state.hardware.reachable;
+    state.hardware = { connected: nextConnected, reachable: nextReachable, lastSeenAt: nextSeen };
+    if (!changed) return { ok: true, changed: false, state: getState() };
+    state.updatedAt = now();
+    const snapshot = getState();
+    broadcast({ type: 'stage.hardware', hardware: { ...state.hardware }, state: snapshot });
+    return { ok: true, changed: true, state: snapshot };
+  }
+
   function close() {
     for (const conn of Array.from(clients)) {
       try { conn?.close?.(1001, 'Stage shutting down'); } catch { /* ignore */ }
@@ -344,5 +359,5 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     clients.clear();
   }
 
-  return { attachClient, getState, show, control, updateSubtitle, updateWerewolf, serveMediaFile, close };
+  return { attachClient, getState, show, control, updateSubtitle, updateWerewolf, updateHardwareStatus, serveMediaFile, close };
 }

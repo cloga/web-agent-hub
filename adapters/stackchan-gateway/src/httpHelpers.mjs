@@ -76,13 +76,14 @@ function drainOtaRequestBody(req, { maxBytes = 64 * 1024, timeoutMs = 2000 } = {
   });
 }
 
-export function sendStatic(res, contentType, body) {
+export function sendStatic(res, contentType, body, extraHeaders = null) {
   const text = String(body || '');
   res.writeHead(200, {
     'Content-Type': contentType,
     'Content-Length': Buffer.byteLength(text),
     'Content-Security-Policy': STAGE_CSP,
     'Cache-Control': 'no-store',
+    ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
   });
   res.end(text);
 }
@@ -137,17 +138,49 @@ function isSameOriginBrowserRequest(req) {
   }
 }
 
-export function checkStageRequestAuth(req, url, { controlToken = '', deviceToken = '', publicBaseUrl = '' } = {}) {
-  if (controlToken) {
-    const candidate = extractBearerToken(req.headers.authorization) || String(url.searchParams.get('token') || '').trim();
-    if (safeTokenEqual(candidate, controlToken)) return true;
-    if (deviceToken && safeTokenEqual(candidate, deviceToken)) return true;
-    return false;
+const STAGE_SESSION_COOKIE_NAME = 'wah_stage';
+const STAGE_SESSION_COOKIE_TTL_MS = 12 * 60 * 60 * 1000;
+
+export function createStageSessionCookie(secret, { nowMs = Date.now(), ttlMs = STAGE_SESSION_COOKIE_TTL_MS, secure = false } = {}) {
+  const cleanSecret = String(secret || '').trim();
+  if (!cleanSecret) return '';
+  const safeTtlMs = Math.max(60_000, Math.min(24 * 60 * 60 * 1000, Math.floor(Number(ttlMs) || STAGE_SESSION_COOKIE_TTL_MS)));
+  const exp = Math.floor((nowMs + safeTtlMs) / 1000);
+  const sig = crypto.createHmac('sha256', cleanSecret).update(`stage-lan:${exp}`).digest('hex').slice(0, 32);
+  const maxAge = Math.max(1, Math.floor(safeTtlMs / 1000));
+  return `${STAGE_SESSION_COOKIE_NAME}=${exp}.${sig}; HttpOnly; SameSite=Strict; Path=/stage; Max-Age=${maxAge}${secure ? '; Secure' : ''}`;
+}
+
+export function verifyStageSessionCookie(req, secret, { nowMs = Date.now() } = {}) {
+  const cleanSecret = String(secret || '').trim();
+  const rawCookie = String(req?.headers?.cookie || '');
+  if (!cleanSecret || !rawCookie) return false;
+  let tokenVal = '';
+  for (const part of rawCookie.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    if (part.slice(0, eq).trim() === STAGE_SESSION_COOKIE_NAME) {
+      tokenVal = part.slice(eq + 1).trim();
+      break;
+    }
   }
-  if (isDirectPrivateLanAppBinRequest(req, { publicBaseUrl }) && isSameOriginBrowserRequest(req)) return true;
-  if (deviceToken) {
-    const candidate = extractBearerToken(req.headers.authorization) || String(url.searchParams.get('token') || '').trim();
-    return safeTokenEqual(candidate, deviceToken);
+  const match = tokenVal.match(/^(\d{10,12})\.([0-9a-f]{32})$/i);
+  if (!match) return false;
+  const exp = Number(match[1]);
+  const sig = match[2].toLowerCase();
+  const nowSec = Math.floor(nowMs / 1000);
+  if (!Number.isSafeInteger(exp) || exp < nowSec || exp > nowSec + 24 * 60 * 60) return false;
+  const expected = crypto.createHmac('sha256', cleanSecret).update(`stage-lan:${exp}`).digest('hex').slice(0, 32);
+  return safeTokenEqual(sig, expected);
+}
+
+export function checkStageRequestAuth(req, url, { controlToken = '', deviceToken = '', publicBaseUrl = '' } = {}) {
+  const candidate = extractBearerToken(req.headers.authorization) || String(url.searchParams.get('token') || '').trim();
+  if (controlToken && safeTokenEqual(candidate, controlToken)) return true;
+  if (deviceToken && safeTokenEqual(candidate, deviceToken)) return true;
+  if (isDirectPrivateLanAppBinRequest(req, { publicBaseUrl }) && isSameOriginBrowserRequest(req)) {
+    if (!controlToken) return true;
+    return verifyStageSessionCookie(req, controlToken || deviceToken);
   }
   return false;
 }
@@ -593,6 +626,7 @@ export function createGatewayHttpHandler({
   onVisionUpload,
   checkStageAuth,
   checkControlAuth,
+  stageAuthOpts = null,
   otaConfig,
 }) {
   return async function handleHttpRequest(req, res) {
@@ -630,7 +664,14 @@ export function createGatewayHttpHandler({
       }
     }
 
-    if (method === 'GET' && pathname === '/stage') return sendStatic(res, 'text/html; charset=utf-8', renderStageHtml());
+    if (method === 'GET' && pathname === '/stage') {
+      const sSecret = String(stageAuthOpts?.controlToken || stageAuthOpts?.deviceToken || '').trim();
+      const pubBase = String(stageAuthOpts?.publicBaseUrl || otaConfig?.publicBaseUrl || '').trim();
+      const cookie = sSecret && isDirectPrivateLanAppBinRequest(req, { publicBaseUrl: pubBase })
+        ? createStageSessionCookie(sSecret, { secure: Boolean(req.socket?.encrypted) })
+        : '';
+      return sendStatic(res, 'text/html; charset=utf-8', renderStageHtml(), cookie ? { 'Set-Cookie': cookie } : null);
+    }
     if (method === 'GET' && pathname === '/stage/styles.css') return sendStatic(res, 'text/css; charset=utf-8', renderStageCss());
     if (method === 'GET' && pathname === '/stage/app.js') return sendStatic(res, 'application/javascript; charset=utf-8', renderStageJs());
     if ((method === 'GET' || method === 'HEAD') && pathname.startsWith('/stage/media/')) {
