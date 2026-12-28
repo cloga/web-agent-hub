@@ -137,6 +137,97 @@ test('runStreamingTurnReply cleanly aborts in-flight streaming worker on waitFor
   assert.equal(sentJson.filter((m) => m.type === 'tts' && m.state === 'stop').length, 1);
 });
 
+test('createStreamingSpeaker keeps sentence 1 instant and coalesces short follow-up fragments', async () => {
+  const synthCalls = [];
+  const device = {
+    id: 'dev-coal',
+    audioFormat: 'opus',
+    audioSampleRate: 16000,
+    audioFrameDurationMs: 60,
+    mcpSupported: true,
+    conn: { readyState: 'open', sendJson() {}, sendBinary() {} },
+  };
+  const speaker = createStreamingSpeaker({
+    device,
+    speechProvider: {
+      configured: true,
+      async synthesize(text) {
+        synthCalls.push(text);
+        return { audio: Buffer.from('ID3\x03mp3') };
+      },
+    },
+    audioCodec: { async encodeAudioToOpus() { return [Buffer.from([0x18, 0x01])]; } },
+    downlinkPacing: false,
+  });
+
+  // Sentence 1 fires immediately
+  speaker.pushDelta({ delta: '好的。', textEpoch: 0, textEnd: 3 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(synthCalls, ['好的。']);
+
+  // Short follow-up fragments are buffered and coalesced instead of triggering separate TTS calls
+  speaker.pushDelta({ delta: '明白了。第一点。', textEpoch: 0, textEnd: 11 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(synthCalls, ['好的。']);
+
+  const res = await speaker.finish('好的。明白了。第一点。马上开始处理。');
+  assert.equal(res.streamed, true);
+  assert.deepEqual(synthCalls, ['好的。', '明白了。 第一点。 马上开始处理。']);
+});
+
+test('createDownlinkPacer eliminates inter-sentence drain gaps and prepareDownlinkPackets fast-paths matching Ogg/Opus', async () => {
+  const {
+    createDownlinkPacer,
+    sendDownlinkAudio,
+    prepareDownlinkPackets,
+    parseOpusPacketDurationMs,
+    packOpusPacketsToOgg,
+  } = await import('../src/audioCodec.mjs');
+
+  // RFC 6716 TOC duration parsing: 0x18 = SILK NB 60ms (config=3, code=0), 0x08 = SILK NB 20ms (config=1, code=0)
+  assert.equal(parseOpusPacketDurationMs(Buffer.from([0x18, 0xaa])), 60);
+  assert.equal(parseOpusPacketDurationMs(Buffer.from([0x08, 0xaa])), 20);
+  assert.equal(parseOpusPacketDurationMs(Buffer.from([0x09, 0xaa])), 40);
+
+  // Zero-ffmpeg Ogg/Opus fast-path when frame duration matches (60ms) and no software volume scaling is needed
+  const ogg60 = packOpusPacketsToOgg([Buffer.from([0x18, 0x01, 0x02]), Buffer.from([0x18, 0x03, 0x04])], { sampleRate: 16000, frameDurationMs: 60 });
+  const ogg20 = packOpusPacketsToOgg([Buffer.from([0x08, 0x01, 0x02]), Buffer.from([0x08, 0x03, 0x04])], { sampleRate: 16000, frameDurationMs: 20 });
+  let ffmpegCalls = 0;
+  const fakeCodec = {
+    async encodeAudioToOpus() {
+      ffmpegCalls += 1;
+      return [Buffer.from([0x18, 0x99])];
+    },
+  };
+  const mcpDevice = { audioFormat: 'opus', audioSampleRate: 16000, audioFrameDurationMs: 60, mcpSupported: true };
+  const fastPkts = await prepareDownlinkPackets(mcpDevice, ogg60, { codec: fakeCodec, volume: 60 });
+  assert.equal(ffmpegCalls, 0, 'matching 60ms Ogg/Opus must bypass ffmpeg');
+  assert.equal(fastPkts.length, 2);
+
+  // Mismatched 20ms Ogg/Opus or non-MCP software volume falls back to ffmpeg
+  await prepareDownlinkPackets(mcpDevice, ogg20, { codec: fakeCodec, volume: 100 });
+  assert.equal(ffmpegCalls, 1, 'mismatched 20ms Ogg/Opus must fall back to ffmpeg');
+  await prepareDownlinkPackets({ ...mcpDevice, mcpSupported: false }, ogg60, { codec: fakeCodec, volume: 50 });
+  assert.equal(ffmpegCalls, 2, 'software volume scaling must fall back to ffmpeg');
+
+  // Shared DownlinkPacer: two 4-frame sentences share one 6-frame prebuffer without a 360ms inter-sentence drain
+  let fakeNow = 1000;
+  const sleeps = [];
+  const fakeSleep = async (ms) => { sleeps.push(ms); fakeNow += ms; };
+  const pacer = createDownlinkPacer({ frameDurationMs: 60, prebufferFrames: 6, pacing: true, sleepImpl: fakeSleep, nowImpl: () => fakeNow });
+  const sent = [];
+  const dev = { audioFormat: 'opus', audioFrameDurationMs: 60, protocolVersion: 1, usesStackChanFrames: false, conn: { readyState: 'open', sendBinary: (b) => sent.push(b) } };
+  const fourPkts = Array.from({ length: 4 }, (_, i) => Buffer.from([0x18, i]));
+  await sendDownlinkAudio(dev, Buffer.alloc(0), { preparedPackets: fourPkts, pacer, drain: false });
+  assert.deepEqual(sleeps, [], 'sentence 1 (4 < 6 prebuffer) sends with zero sleep and zero drain');
+  await sendDownlinkAudio(dev, Buffer.alloc(0), { preparedPackets: fourPkts, pacer, drain: false });
+  // Frames 5..6 burst, frames 7..8 pace at +60ms each; no 360ms drain yet
+  assert.deepEqual(sleeps, [60, 60]);
+  await pacer.drain();
+  assert.deepEqual(sleeps, [60, 60, 360], 'single drain runs once at end of full reply');
+  assert.equal(sent.length, 8);
+});
+
 test('createStreamingSpeaker falls back cleanly to finalContent when opening prefix was missed', async () => {
   const synthCalls = [];
   const device = {

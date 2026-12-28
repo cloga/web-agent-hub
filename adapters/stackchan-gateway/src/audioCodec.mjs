@@ -4,7 +4,7 @@ import { wrapPcm16AsWav } from './speech.mjs';
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const OGG_CAPTURE_PATTERN = Buffer.from('OggS', 'ascii');
-const DEFAULT_PREBUFFER_FRAMES = 5;
+const DEFAULT_PREBUFFER_FRAMES = 6;
 
 const defaultSleep = (ms) => new Promise((resolve) => {
   const timer = setTimeout(resolve, Math.max(0, ms));
@@ -352,6 +352,83 @@ export async function prepareUplinkWav(chunks, device = {}, { codec = null, logg
   return { wav, pcmBytes: raw.length, sampleRate, channels, contentType };
 }
 
+function isOggBuffer(buf) {
+  return Boolean(buf && buf.length >= 4 && buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53);
+}
+
+/**
+ * Parse total frame duration (ms) of a raw RFC 6716 Opus packet from its TOC byte.
+ * Returns null if the packet is empty or malformed.
+ */
+export function parseOpusPacketDurationMs(packet) {
+  const buf = Buffer.isBuffer(packet) ? packet : Buffer.from(packet || []);
+  if (buf.length === 0) return null;
+  const toc = buf[0];
+  const config = (toc >> 3) & 0x1f;
+  let frameMs;
+  if (config < 12) {
+    // SILK-only: 10, 20, 40, 60 ms
+    frameMs = [10, 20, 40, 60][config & 0x03];
+  } else if (config < 16) {
+    // Hybrid: 10, 20 ms
+    frameMs = [10, 20][config & 0x01];
+  } else {
+    // CELT-only: 2.5, 5, 10, 20 ms
+    frameMs = [2.5, 5, 10, 20][config & 0x03];
+  }
+  const code = toc & 0x03;
+  if (code === 0) return frameMs;
+  if (code === 1 || code === 2) return frameMs * 2;
+  if (buf.length < 2) return null;
+  const count = buf[1] & 0x3f;
+  return count > 0 ? frameMs * count : null;
+}
+
+export function createDownlinkPacer({
+  frameDurationMs = 60,
+  prebufferFrames = DEFAULT_PREBUFFER_FRAMES,
+  pacing = true,
+  sleepImpl = defaultSleep,
+  nowImpl = Date.now,
+} = {}) {
+  const safeFrameMs = Math.max(10, Math.min(120, Math.floor(Number(frameDurationMs) || 60)));
+  const burstCount = Math.max(1, Math.floor(Number(prebufferFrames) || DEFAULT_PREBUFFER_FRAMES));
+  let startTime = null;
+  let totalSent = 0;
+
+  return {
+    get totalSent() { return totalSent; },
+    async paceNext(signal = null) {
+      if (!pacing) {
+        totalSent += 1;
+        return;
+      }
+      const now = nowImpl();
+      if (startTime === null) {
+        startTime = now;
+      }
+      if (totalSent >= burstCount) {
+        let targetTime = startTime + (totalSent - burstCount + 1) * safeFrameMs;
+        // If upstream stalled longer than a full prebuffer window, re-anchor to avoid a sudden burst
+        if (now - targetTime > burstCount * safeFrameMs) {
+          startTime = now - (totalSent - burstCount + 1) * safeFrameMs;
+          targetTime = now;
+        }
+        const delayMs = targetTime - now;
+        if (delayMs > 0) {
+          await abortableSleep(delayMs, signal, sleepImpl);
+        }
+      }
+      totalSent += 1;
+    },
+    async drain(signal = null) {
+      if (!pacing || totalSent <= 0 || signal?.aborted) return;
+      const drainMs = Math.min(totalSent, burstCount) * safeFrameMs;
+      await abortableSleep(drainMs, signal, sleepImpl);
+    },
+  };
+}
+
 export async function prepareDownlinkPackets(device, audioBuffer, {
   codec = null,
   volume = null,
@@ -359,8 +436,23 @@ export async function prepareDownlinkPackets(device, audioBuffer, {
 } = {}) {
   const buf = Buffer.isBuffer(audioBuffer) ? audioBuffer : Buffer.from(audioBuffer || []);
   if (buf.length === 0 || device?.audioFormat !== 'opus' || !isEncodedAudioContainer(buf)) return null;
-  const encode = codec?.encodeAudioToOpus || transcodeAudioToOpusPackets;
   const frameDurationMs = Math.max(10, Math.min(120, Math.floor(Number(device.audioFrameDurationMs) || 60)));
+  const needsSoftwareVolume = device?.mcpSupported !== true && volume !== null && volume !== undefined && Number(volume) !== 100;
+
+  // Zero-ffmpeg fast path: native Ogg/Opus whose packet frame duration already matches the device
+  if (!needsSoftwareVolume && isOggBuffer(buf)) {
+    const directPackets = extractOpusPacketsFromOgg(buf);
+    if (directPackets.length > 0) {
+      const firstDur = parseOpusPacketDurationMs(directPackets[0]);
+      const midDur = parseOpusPacketDurationMs(directPackets[Math.floor(directPackets.length / 2)]);
+      if (firstDur !== null && Math.abs(firstDur - frameDurationMs) <= 0.5
+        && (midDur === null || Math.abs(midDur - frameDurationMs) <= 0.5)) {
+        return directPackets;
+      }
+    }
+  }
+
+  const encode = codec?.encodeAudioToOpus || transcodeAudioToOpusPackets;
   try {
     const packets = await encode(buf, {
       sampleRate: device.audioSampleRate || 16000,
@@ -378,6 +470,7 @@ export async function prepareDownlinkPackets(device, audioBuffer, {
 /**
  * Encode and stream downlink TTS audio (MP3/WAV/OGG) as paced 60ms Opus packets when the device expects Opus.
  * Uses raw binary frames for xiaozhi-esp32 clients or StackChan binary envelopes when `device.usesStackChanFrames` is true.
+ * Pass a shared `pacer` from `createDownlinkPacer()` across multi-sentence replies to eliminate inter-sentence drain gaps.
  */
 export async function sendDownlinkAudio(device, audioBuffer, {
   encodeFrame,
@@ -385,6 +478,8 @@ export async function sendDownlinkAudio(device, audioBuffer, {
   codec = null,
   volume = null,
   preparedPackets = null,
+  pacer = null,
+  drain = undefined,
   signal = null,
   logger = console,
   pacing = true,
@@ -409,27 +504,26 @@ export async function sendDownlinkAudio(device, audioBuffer, {
 
   if (hasPrepared || (device?.audioFormat === 'opus' && isEncodedAudioContainer(buf))) {
     const frameDurationMs = Math.max(10, Math.min(120, Math.floor(Number(device.audioFrameDurationMs) || 60)));
-    const burstCount = Math.max(1, Math.floor(Number(prebufferFrames) || DEFAULT_PREBUFFER_FRAMES));
     const packets = hasPrepared ? preparedPackets : await prepareDownlinkPackets(device, buf, { codec, volume, logger });
     if (Array.isArray(packets) && packets.length > 0) {
+      const activePacer = pacer || createDownlinkPacer({
+        frameDurationMs,
+        prebufferFrames,
+        pacing,
+        sleepImpl,
+        nowImpl,
+      });
+      const shouldDrain = drain !== undefined ? Boolean(drain) : !pacer;
       let sent = 0;
-      const startTime = nowImpl();
       for (let i = 0; i < packets.length; i += 1) {
         if (signal?.aborted || device.conn.readyState !== 'open') break;
-        if (pacing && i >= burstCount) {
-          const targetTime = startTime + (i - burstCount + 1) * frameDurationMs;
-          const delayMs = targetTime - nowImpl();
-          if (delayMs > 0) {
-            await abortableSleep(delayMs, signal, sleepImpl);
-          }
-          if (signal?.aborted || device.conn.readyState !== 'open') break;
-        }
+        await activePacer.paceNext(signal);
+        if (signal?.aborted || device.conn.readyState !== 'open') break;
         sendPacket(packets[i]);
         sent += 1;
       }
-      if (pacing && sent > 0 && !signal?.aborted && device.conn.readyState === 'open') {
-        const drainMs = Math.min(sent, burstCount) * frameDurationMs;
-        await abortableSleep(drainMs, signal, sleepImpl);
+      if (shouldDrain && sent > 0 && !signal?.aborted && device.conn.readyState === 'open') {
+        await activePacer.drain(signal);
       }
       return sent;
     }

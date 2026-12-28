@@ -1,6 +1,9 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage } from './protocol.mjs';
 import { extractSpokenSentences } from './spokenFilter.mjs';
-import { prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
+import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
+
+const STREAMING_COALESCE_MIN_CHARS = 24;
+const STREAMING_COALESCE_MAX_CHARS = 90;
 
 export const VOICE_TURN_PROMPT_PREFIX =
   '[StackChan 语音对话] 请保持正常思考深度，但回复请用自然口语、直接给结论（优先 1~3 句，避免长列表、表格和 Markdown 格式）；如需展示长内容请简述要点并提示在网页端查看。';
@@ -56,7 +59,7 @@ export function createStreamingSpeaker({
   speechProvider = null,
   audioCodec = null,
   downlinkPacing = true,
-  downlinkPrebufferFrames = 5,
+  downlinkPrebufferFrames = 6,
   hardwareCtrl = null,
   lastDiagnostics = null,
   logger = console,
@@ -96,16 +99,25 @@ export function createStreamingSpeaker({
 
   const canSynth = Boolean(speechProvider?.configured && typeof speechProvider.synthesize === 'function');
   const synthOpts = voice ? { style, voice } : { style };
+  const pacer = createDownlinkPacer({
+    frameDurationMs: device?.audioFrameDurationMs || 60,
+    prebufferFrames: downlinkPrebufferFrames,
+    pacing: downlinkPacing,
+  });
   const downlinkOpts = {
     encodeFrame: encodeStackChanFrame,
     opusMsgType: STACKCHAN_MSG.OPUS,
     codec: audioCodec,
     volume,
+    pacer,
+    drain: false,
     signal: effectiveSignal,
     logger,
     pacing: downlinkPacing,
     prebufferFrames: downlinkPrebufferFrames,
   };
+  let enqueuedSentences = 0;
+  let coalesceBuf = '';
 
   function prepareSentence(sentence) {
     if (!canSynth || effectiveSignal.aborted || device?.conn?.readyState !== 'open') {
@@ -207,17 +219,45 @@ export function createStreamingSpeaker({
         }
       } finally {
         if (startedTts && (finishing || effectiveSignal.aborted || device?.conn?.readyState !== 'open')) {
+          if (!effectiveSignal.aborted && device?.conn?.readyState === 'open') {
+            await pacer.drain(effectiveSignal);
+          }
           ensureTtsStopped();
         }
       }
     })();
   }
 
-  function enqueueRawChunk(rawChunk) {
-    if (!rawChunk || effectiveSignal.aborted || spokenSentences + queue.length + inFlightCount >= maxSentences) return 0;
+  function pushToQueue(sentence) {
+    if (!sentence || effectiveSignal.aborted) return 0;
+    if (spokenSentences + queue.length + inFlightCount >= maxSentences) return 0;
+    spokenChars += sentence.length + 1;
+    enqueuedSentences += 1;
+    queue.push({ sentence, prep: prepareSentence(sentence) });
+    return 1;
+  }
+
+  function flushCoalesced() {
+    const text = coalesceBuf.trim();
+    coalesceBuf = '';
+    if (!text) return 0;
+    const added = pushToQueue(text);
+    if (added > 0) {
+      startWorkerIfNeeded();
+      notifyWorker();
+    }
+    return added;
+  }
+
+  function enqueueRawChunk(rawChunk, { flush = false } = {}) {
+    if (!rawChunk || effectiveSignal.aborted || spokenSentences + queue.length + inFlightCount >= maxSentences) {
+      return flush ? flushCoalesced() : 0;
+    }
     const remainingSentences = Math.max(0, maxSentences - (spokenSentences + queue.length + inFlightCount));
-    const remainingChars = Math.max(0, maxChars - spokenChars);
-    if (remainingSentences === 0 || remainingChars <= 0) return 0;
+    const remainingChars = Math.max(0, maxChars - spokenChars - coalesceBuf.length);
+    if (remainingSentences === 0 || remainingChars <= 0) {
+      return flush ? flushCoalesced() : 0;
+    }
     const { sentences } = extractSpokenSentences(rawChunk, {
       maxSentences: remainingSentences,
       maxChars: remainingChars,
@@ -226,9 +266,26 @@ export function createStreamingSpeaker({
     for (const sentence of sentences) {
       if (!sentence) continue;
       if (spokenSentences + queue.length + inFlightCount >= maxSentences) break;
-      spokenChars += sentence.length + 1;
-      queue.push({ sentence, prep: prepareSentence(sentence) });
-      added += 1;
+      // Keep sentence #1 instant for minimum TTFA; coalesce short fragments from sentence #2 onward
+      if (enqueuedSentences === 0 && !coalesceBuf) {
+        added += pushToQueue(sentence);
+        continue;
+      }
+      const combined = coalesceBuf ? `${coalesceBuf} ${sentence}` : sentence;
+      if (combined.length > STREAMING_COALESCE_MAX_CHARS && coalesceBuf) {
+        added += pushToQueue(coalesceBuf);
+        coalesceBuf = sentence;
+      } else {
+        coalesceBuf = combined;
+      }
+      if (coalesceBuf.length >= STREAMING_COALESCE_MIN_CHARS) {
+        added += pushToQueue(coalesceBuf);
+        coalesceBuf = '';
+      }
+    }
+    if (flush && coalesceBuf) {
+      added += pushToQueue(coalesceBuf);
+      coalesceBuf = '';
     }
     if (added > 0) {
       startWorkerIfNeeded();
@@ -242,8 +299,8 @@ export function createStreamingSpeaker({
     const nextEpoch = Number.isFinite(Number(textEpoch)) ? Number(textEpoch) : activeEpoch;
     if (nextEpoch !== activeEpoch) {
       // Flush any finished text from the prior epoch before switching
-      if (pendingRaw.trim()) {
-        enqueueRawChunk(pendingRaw);
+      if (pendingRaw.trim() || coalesceBuf) {
+        enqueueRawChunk(pendingRaw, { flush: true });
       }
       pendingRaw = '';
       epochRawReceived = 0;
@@ -269,7 +326,7 @@ export function createStreamingSpeaker({
   }
 
   async function finish(finalContent, { fallbackSpeak } = {}) {
-    const hasStreamedAny = startedTts || queue.length > 0 || inFlightCount > 0 || spokenSentences > 0;
+    const hasStreamedAny = startedTts || queue.length > 0 || inFlightCount > 0 || spokenSentences > 0 || Boolean(coalesceBuf);
     if (!hasStreamedAny) {
       finishing = true;
       notifyWorker();
@@ -286,8 +343,8 @@ export function createStreamingSpeaker({
     if (epochFullText && cleanFinal.startsWith(epochFullText) && cleanFinal.length > epochFullText.length) {
       pendingRaw += cleanFinal.slice(epochFullText.length);
     }
-    if (pendingRaw.trim() && !effectiveSignal.aborted) {
-      enqueueRawChunk(pendingRaw);
+    if ((pendingRaw.trim() || coalesceBuf) && !effectiveSignal.aborted) {
+      enqueueRawChunk(pendingRaw, { flush: true });
       pendingRaw = '';
     }
     finishing = true;
