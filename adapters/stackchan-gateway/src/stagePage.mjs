@@ -452,23 +452,35 @@ export function renderStageJs() {
     }
   }
 
+  function refreshLanStageCookie() {
+    if (stageToken || typeof fetch !== 'function') return Promise.resolve();
+    return fetch('/stage', { credentials: 'same-origin', cache: 'no-store' }).catch(() => {});
+  }
+
+  let connecting = false;
   function connect() {
+    if (connecting) return;
+    connecting = true;
     const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = wsProto + '//' + window.location.host + '/stage/ws' + (stageToken ? '?token=' + encodeURIComponent(stageToken) : '');
     wsConnected = false;
     renderConnStatus();
-    ws = new WebSocket(wsUrl);
-    ws.addEventListener('open', () => { wsConnected = true; everOpened = true; connectFailed = false; reconnectDelay = 1000; renderConnStatus(); });
-    ws.addEventListener('message', (ev) => { if (typeof ev.data === 'string') handleMessage(ev.data); });
-    ws.addEventListener('close', () => {
-      wsConnected = false;
-      if (!everOpened) connectFailed = true;
-      renderConnStatus();
-      const delay = reconnectDelay;
-      reconnectDelay = Math.min(reconnectDelay * 2, 15000);
-      window.setTimeout(connect, delay);
+    const prep = (!stageToken && (everOpened || connectFailed)) ? refreshLanStageCookie() : Promise.resolve();
+    prep.finally(() => {
+      connecting = false;
+      ws = new WebSocket(wsUrl);
+      ws.addEventListener('open', () => { wsConnected = true; everOpened = true; connectFailed = false; reconnectDelay = 1000; renderConnStatus(); });
+      ws.addEventListener('message', (ev) => { if (typeof ev.data === 'string') handleMessage(ev.data); });
+      ws.addEventListener('close', () => {
+        wsConnected = false;
+        if (!everOpened) connectFailed = true;
+        renderConnStatus();
+        const delay = reconnectDelay;
+        reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+        window.setTimeout(connect, delay);
+      });
+      ws.addEventListener('error', () => { if (ws && ws.readyState === WebSocket.OPEN) ws.close(); });
     });
-    ws.addEventListener('error', () => { if (ws && ws.readyState === WebSocket.OPEN) ws.close(); });
   }
 
   unlockBtn.addEventListener('click', () => {
@@ -481,6 +493,7 @@ export function renderStageJs() {
   });
 
   window.setInterval(updateClock, 1000);
+  window.setInterval(() => { void refreshLanStageCookie(); }, 6 * 60 * 60 * 1000);
   renderMain();
   connect();
 })();

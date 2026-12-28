@@ -90,21 +90,23 @@ export function createLanPresenceProbe({
     if (!lastHardwareIp || probing) return getState();
     probing = true;
     const targetIp = lastHardwareIp;
-    const prev = hardwareReachable;
+    let changed = false;
     try {
       const ok = Boolean(await pingImpl(targetIp));
+      const prev = hardwareReachable;
       if (Number(getConnectedCount()) > 0) {
         hardwareReachable = true;
       } else if (lastHardwareIp === targetIp) {
         hardwareReachable = ok;
       }
       hardwareReachableCheckedAt = new Date().toISOString();
+      changed = hardwareReachable !== prev;
     } catch (err) {
       logger?.warn?.(`[lan-presence] probe failed for ${targetIp}: ${err?.message || err}`);
     } finally {
       probing = false;
     }
-    if (hardwareReachable !== prev) notifyChange();
+    if (changed) notifyChange();
     return getState();
   }
 

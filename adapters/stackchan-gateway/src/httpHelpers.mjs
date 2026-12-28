@@ -9,9 +9,13 @@ export const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 export function isPrivateOrLoopbackAddress(remoteAddress) {
   let addr = String(remoteAddress || '').trim().toLowerCase();
   if (addr.startsWith('::ffff:')) addr = addr.slice(7);
-  if (addr === '::1' || addr.startsWith('127.') || addr.startsWith('10.') || addr.startsWith('192.168.')) return true;
-  const m = addr.match(/^172\.(\d{1,3})\./);
-  return Boolean(m && Number(m[1]) >= 16 && Number(m[1]) <= 31);
+  if (addr === '::1') return true;
+  const parts = addr.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!parts) return false;
+  const octets = parts.slice(1).map(Number);
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = octets;
+  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
 }
 
 export function safeTokenEqual(provided, expected) {
@@ -296,7 +300,10 @@ export function verifyOtaDownloadSignature(reqUrl, otaToken, { nowMs = Date.now(
 
 function isDirectPrivateLanAppBinRequest(req, otaConfig = {}) {
   if (!isPrivateOrLoopbackAddress(req?.socket?.remoteAddress)) return false;
-  if (req?.headers?.['x-forwarded-for'] || req?.headers?.['x-forwarded-proto']) return false;
+  if (Object.entries(req?.headers || {}).some(([k, v]) => {
+    const key = String(k || '').toLowerCase();
+    return (key.startsWith('x-forwarded-') || key === 'forwarded') && String(v || '').trim().length > 0;
+  })) return false;
   const pubBase = String(otaConfig?.publicBaseUrl || '').trim();
   if (pubBase) {
     try {

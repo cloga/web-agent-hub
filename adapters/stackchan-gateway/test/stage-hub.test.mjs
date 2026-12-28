@@ -436,12 +436,43 @@ describe('stagePage CSP and static guarantees', () => {
       };
       assert.equal(checkStageRequestAuth(crossOriginWithCookie, wsUrl, { controlToken: 'ctrl-secret-lan', deviceToken: 'dev-secret-lan' }), false);
 
-      // Proxied / public requests rejected even with valid cookie
+      // Proxied / public requests rejected even with valid cookie (including X-Forwarded-Host and RFC 7239 Forwarded)
       const proxiedWithCookie = {
         headers: { host: 'stage.example.test', origin: 'https://stage.example.test', 'x-forwarded-for': '203.0.113.5', cookie: cookiePair },
         socket: { remoteAddress: '10.0.0.5' },
       };
       assert.equal(checkStageRequestAuth(proxiedWithCookie, new URL('https://stage.example.test/stage/ws'), { controlToken: 'ctrl-secret-lan', publicBaseUrl: 'https://stage.example.test' }), false);
+
+      for (const fwdHeaders of [{ 'x-forwarded-host': 'public.example.test' }, { forwarded: 'for=203.0.113.9;proto=https' }]) {
+        const fwdStageRes = await fetch(`${base}/stage`, { headers: fwdHeaders });
+        assert.equal(fwdStageRes.status, 200);
+        assert.equal(fwdStageRes.headers.get('set-cookie'), null, `GET /stage must not issue cookie with ${JSON.stringify(fwdHeaders)}`);
+        const fwdReq = {
+          headers: { host: '127.0.0.1:18790', origin: 'http://127.0.0.1:18790', cookie: cookiePair, ...fwdHeaders },
+          socket: { remoteAddress: '127.0.0.1' },
+        };
+        assert.equal(checkStageRequestAuth(fwdReq, new URL('http://127.0.0.1:18790/stage/ws'), { controlToken: 'ctrl-secret-lan' }), false);
+      }
+
+      // DNS-rebinding / prefix-spoofed hostnames (127.attacker.com, 192.168.evil.com, 10.example.com, 172.16.evil.com) MUST be rejected
+      for (const spoofHost of ['127.attacker.com:18790', '192.168.evil.com:18790', '10.example.com:18790', '172.16.attacker.com:18790']) {
+        const spoofReq = {
+          headers: { host: spoofHost, origin: `http://${spoofHost}`, cookie: cookiePair },
+          socket: { remoteAddress: '127.0.0.1' },
+        };
+        assert.equal(checkStageRequestAuth(spoofReq, new URL(`http://${spoofHost}/stage/ws`), { controlToken: 'ctrl-secret-lan' }), false, `spoofed Host ${spoofHost} must be rejected`);
+        assert.equal(checkStageRequestAuth(spoofReq, new URL(`http://${spoofHost}/stage/ws`), { deviceToken: 'dev-secret-lan' }), false, `spoofed Host ${spoofHost} must not bypass tokenless LAN check`);
+      }
+
+      // Public base URLs with numeric-prefix domains are NOT private LAN
+      assert.equal(
+        checkStageRequestAuth(
+          { headers: { host: '127.0.0.1:18790', origin: 'http://127.0.0.1:18790', cookie: cookiePair }, socket: { remoteAddress: '127.0.0.1' } },
+          new URL('http://127.0.0.1:18790/stage/ws'),
+          { controlToken: 'ctrl-secret-lan', publicBaseUrl: 'https://10.example.com' },
+        ),
+        false,
+      );
 
       // Expired cookie rejected
       const expired = createStageSessionCookie('ctrl-secret-lan', { nowMs: Date.now() - 24 * 3600 * 1000, ttlMs: 60_000 });
@@ -472,12 +503,19 @@ describe('stagePage CSP and static guarantees', () => {
     assert.equal(client.sent.at(-1).hardware.connected, false);
     assert.equal(client.sent.at(-1).hardware.reachable, false);
 
-    // lanPresence probe invokes onChange when reachability flips true -> false
+    // lanPresence probe invokes onChange when reachability flips true -> false AND when connect+disconnect occurs mid-ping
     const presenceEvents = [];
     let pingOk = true;
+    let releasePing = null;
+    let connectedCount = 0;
     const probe = createLanPresenceProbe({
-      getConnectedCount: () => 0,
-      pingImpl: async () => pingOk,
+      getConnectedCount: () => connectedCount,
+      pingImpl: async () => {
+        if (releasePing) {
+          await releasePing.promise;
+        }
+        return pingOk;
+      },
       onChange: (st) => presenceEvents.push(st.hardwareReachable),
     });
     probe.recordHardwareIp('192.168.31.81');
@@ -485,12 +523,23 @@ describe('stagePage CSP and static guarantees', () => {
     await probe.probeNow();
     assert.deepEqual(presenceEvents, [true, false]);
 
-    // Stage frontend includes honest offline/standby/connected labels and CSS offline dot
+    // While probe starts with reachable=false, a device connects (reachable=true) and disconnects mid-ping -> ping returning false MUST still fire onChange(false)
+    releasePing = Promise.withResolvers();
+    const inFlight = probe.probeNow();
+    connectedCount = 1;
+    probe.recordHardwareIp('192.168.31.81');
+    connectedCount = 0;
+    releasePing.resolve();
+    await inFlight;
+    assert.deepEqual(presenceEvents, [true, false, true, false]);
+
+    // Stage frontend includes honest offline/standby/connected labels, CSS offline dot, and LAN cookie refresh on reconnect
     const js = renderStageJs();
     assert.equal(js.includes('小机器人已关机'), true);
     assert.equal(js.includes('小机器人待机'), true);
     assert.equal(js.includes('小机器人已连接'), true);
     assert.equal(js.includes('stage.hardware'), true);
+    assert.equal(js.includes("fetch('/stage', { credentials: 'same-origin', cache: 'no-store' })"), true);
     assert.equal(renderStageCss().includes('.conn-dot.offline'), true);
     hub.close();
   });
