@@ -245,7 +245,10 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     };
     state.subtitle = nextSubtitle;
     if (session !== null && session !== undefined) state.session = session;
-    if (state.kind === 'idle' && nextSubtitle.text) state.kind = 'subtitle';
+    if ((state.kind === 'idle' || (state.kind === 'werewolf' && (!state.werewolf || state.werewolf.phase === 'finished'))) && nextSubtitle.text) {
+      if (state.kind === 'werewolf') state.werewolf = null;
+      state.kind = 'subtitle';
+    }
     state.updatedAt = now();
     const snapshot = getState();
     broadcast({ type: 'stage.subtitle', subtitle: { ...nextSubtitle }, state: snapshot });

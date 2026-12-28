@@ -235,6 +235,7 @@ export function createStackChanGateway(options = {}) {
     const targets = selectTargetDevices(deviceId);
     if (targets.length === 0) return { ok: false, error: deviceId ? `Device not connected: ${deviceId}` : 'No connected StackChan devices' };
     if (!skipStageSubtitle && cleanText) {
+      clearStaleWerewolfUi();
       stage.updateSubtitle({ author: 'StackChan', text: cleanText, emotion: emotion || 'neutral', session: sessionRouter.getActiveSession() });
     }
     const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, audio, pan, postState, subtitlePrefix, signal })));
@@ -281,10 +282,8 @@ export function createStackChanGateway(options = {}) {
   let latestStageWerewolfGame = null;
   let werewolfFocusHandle = null;
   const syncWerewolfHud = (game, opts = {}) => hardwareCtrl.setWerewolfHud(buildWerewolfHudPayload(game, opts));
-  const clearWerewolfUi = () => {
-    werewolfFocusHandle?.release('unbind'); werewolfFocusHandle = null;
-    latestStageWerewolfGame = null; stage.updateWerewolf(null); syncWerewolfHud(null, { active: false });
-  };
+  const clearWerewolfUi = () => { werewolfFocusHandle?.release('unbind'); werewolfFocusHandle = null; latestStageWerewolfGame = null; stage.updateWerewolf(null); syncWerewolfHud(null, { active: false }); };
+  const clearStaleWerewolfUi = () => { if (werewolf.isActive() && werewolf.getState()?.phase === 'finished') unbindWerewolf(); else if (!werewolf.isActive() && stage.getState().kind === 'werewolf') clearWerewolfUi(); };
   const syncStageWerewolf = (game) => {
     if (game?.gameId) { latestStageWerewolfGame = game; stage.updateWerewolf(game); syncWerewolfHud(game); }
     return game;
@@ -510,12 +509,8 @@ export function createStackChanGateway(options = {}) {
       if (effectivePipelineMode === 'echo') {
         const echoText = `听到你说：${transcript}`;
         if (!device.pipelineModeOverride) {
-          stage.updateSubtitle({
-            author: 'StackChan (Echo)',
-            text: echoText,
-            emotion: 'happy',
-            session: sessionRouter.getActiveSession(),
-          });
+          clearStaleWerewolfUi();
+          stage.updateSubtitle({ author: 'StackChan (Echo)', text: echoText, emotion: 'happy', session: sessionRouter.getActiveSession() });
         }
         await speakToDevice(device, echoText, { emotion: 'happy', signal: abortController.signal });
         return;
@@ -549,6 +544,7 @@ export function createStackChanGateway(options = {}) {
         return;
       }
 
+      clearStaleWerewolfUi();
       hardwareCtrl.setFeedbackState(device, 'thinking');
       stage.updateSubtitle({ author: 'StackChan', text: '正在思考…', emotion: 'thinking', session: sessionRouter.getActiveSession() });
       const keyframes = visionBuffer.sampleFrames({ maxFrames: maxKeyframesPerTurn });
@@ -704,12 +700,15 @@ export function createStackChanGateway(options = {}) {
     }
   }
 
-  const checkStageAuth = (req, url) => checkStageRequestAuth(req, url, { controlToken: cleanControlToken, deviceToken: cleanDeviceToken });
+  const checkStageAuth = (req, url) => checkStageRequestAuth(req, url, { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl });
   const checkControlAuth = (req, res) => checkControlRequestAuth(req, res, { controlToken: cleanControlToken });
 
+  const stageShow = (opts) => { clearStaleWerewolfUi(); return stage.show(opts); };
+  const stageControl = (opts) => { if (opts?.action === 'clear') clearStaleWerewolfUi(); return stage.control(opts); };
+  const stageFacade = { ...stage, show: stageShow, control: stageControl };
   const handleHttpRequest = createGatewayHttpHandler({
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
-    sessionRouter, werewolf, bindWerewolf, unbindWerewolf, stage, speak, setSpeechProvider,
+    sessionRouter, werewolf, bindWerewolf, unbindWerewolf, stage: stageFacade, speak, setSpeechProvider,
     capturePhoto, emoteMove, moveHead, setLed, speakerProfiles,
     onVisionUpload: (jpeg) => visionBuffer.push(jpeg, { deviceId: 'mcp-camera' }),
     checkStageAuth, checkControlAuth,
@@ -761,6 +760,7 @@ export function createStackChanGateway(options = {}) {
     devices.set(id, device);
     lastHardwareSeenAt = device.lastSeenAt;
     lanPresence.recordHardwareIp(conn.req?.socket?.remoteAddress);
+    clearStaleWerewolfUi();
     conn.on('text', (text) => handleDeviceText(device, text));
     conn.on('binary', (buf) => handleDeviceBinary(device, buf));
     conn.on('close', () => {
@@ -790,7 +790,7 @@ export function createStackChanGateway(options = {}) {
     start, stop, getStatus, getSpeechProvider, setSpeechProvider, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, bindSession, bindCompute,
     speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf,
     stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
-    stageShow: stage.show, stageControl: stage.control, getStageState: stage.getState,
+    stageShow, stageControl, getStageState: stage.getState,
     address: () => httpServer.address(), handleHttpRequest, httpServer,
   };
 }

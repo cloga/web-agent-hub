@@ -124,14 +124,32 @@ export function parseAllowedMacSet(allowedDeviceMacs) {
   );
 }
 
-export function checkStageRequestAuth(req, url, { controlToken = '', deviceToken = '' } = {}) {
-  if (controlToken || deviceToken) {
+function isSameOriginBrowserRequest(req) {
+  const origin = String(req?.headers?.origin || '').trim();
+  if (!origin) return true;
+  const host = String(req?.headers?.host || '').trim().toLowerCase();
+  if (!host) return false;
+  try {
+    const parsed = new URL(origin);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.host.toLowerCase() === host;
+  } catch {
+    return false;
+  }
+}
+
+export function checkStageRequestAuth(req, url, { controlToken = '', deviceToken = '', publicBaseUrl = '' } = {}) {
+  if (controlToken) {
     const candidate = extractBearerToken(req.headers.authorization) || String(url.searchParams.get('token') || '').trim();
-    if (controlToken && safeTokenEqual(candidate, controlToken)) return true;
+    if (safeTokenEqual(candidate, controlToken)) return true;
     if (deviceToken && safeTokenEqual(candidate, deviceToken)) return true;
     return false;
   }
-  return LOOPBACK_ADDRS.has(String(req.socket?.remoteAddress || '').trim());
+  if (isDirectPrivateLanAppBinRequest(req, { publicBaseUrl }) && isSameOriginBrowserRequest(req)) return true;
+  if (deviceToken) {
+    const candidate = extractBearerToken(req.headers.authorization) || String(url.searchParams.get('token') || '').trim();
+    return safeTokenEqual(candidate, deviceToken);
+  }
+  return false;
 }
 
 export function checkDeviceWsAuth(req, url, { deviceToken = '', controlToken = '' } = {}) {
