@@ -281,9 +281,9 @@ export function createOnnxSileroVad({
   minSpeechDuration = 0.25,
   minSilenceDuration = 0.1,
   windowSize = DEFAULT_SILERO_WINDOW_SIZE,
-  maxSpeechDuration = 15,
+  maxSpeechDuration = 60,
   sampleRate = 16000,
-  bufferSizeInSeconds = 30,
+  bufferSizeInSeconds = 65,
   maxPoolSize = 4,
   numThreads = 1,
   provider = 'cpu',
@@ -297,7 +297,7 @@ export function createOnnxSileroVad({
     : DEFAULT_SILERO_VAD_THRESHOLD;
   const safeWindowSize = Math.max(128, Math.floor(Number(windowSize) || DEFAULT_SILERO_WINDOW_SIZE));
   const safeSampleRate = Math.max(8000, Math.floor(Number(sampleRate) || 16000));
-  const safeBufferSec = Math.max(5, Math.min(120, Number(bufferSizeInSeconds) || 30));
+  const safeBufferSec = Math.max(5, Math.min(180, Number(bufferSizeInSeconds) || 65));
   const safeMaxPool = Math.max(1, Math.min(16, Math.floor(Number(maxPoolSize) || 4)));
 
   const fallback = (reason) => ({
@@ -327,7 +327,7 @@ export function createOnnxSileroVad({
       minSpeechDuration: Math.max(0.05, Number(minSpeechDuration) || 0.25),
       minSilenceDuration: Math.max(0.05, Number(minSilenceDuration) || 0.1),
       windowSize: safeWindowSize,
-      maxSpeechDuration: Math.max(2, Number(maxSpeechDuration) || 15),
+      maxSpeechDuration: Math.max(2, Number(maxSpeechDuration) || 60),
     },
     sampleRate: safeSampleRate,
     debug: false,
@@ -377,11 +377,31 @@ export function createOnnxSileroVad({
 
     function acceptPcm16(pcm16Buffer) {
       if (released || !vad) {
-        return { isSpeech: false, detected: false, hasSegment: false, framesFed: 0, rms: 0 };
+        return {
+          isSpeech: false,
+          anySpeech: false,
+          speechSubFrames: 0,
+          trailingSilenceFrames: 0,
+          trailingSilenceMs: null,
+          detected: false,
+          hasSegment: false,
+          framesFed: 0,
+          rms: 0,
+        };
       }
       const { samples, rms } = pcm16ToFloat32(pcm16Buffer);
       if (samples.length === 0) {
-        return { isSpeech: false, detected: false, hasSegment: false, framesFed: 0, rms: 0 };
+        return {
+          isSpeech: false,
+          anySpeech: false,
+          speechSubFrames: 0,
+          trailingSilenceFrames: 0,
+          trailingSilenceMs: null,
+          detected: false,
+          hasSegment: false,
+          framesFed: 0,
+          rms: 0,
+        };
       }
 
       let combined;
@@ -396,13 +416,24 @@ export function createOnnxSileroVad({
       let offset = 0;
       let framesFed = 0;
       let endDetected = false;
+      let anySpeech = false;
+      let speechSubFrames = 0;
+      let trailingSilenceFrames = 0;
       let hasSegment = false;
 
       while (offset + safeWindowSize <= combined.length) {
         const frame = combined.subarray(offset, offset + safeWindowSize);
         vad.acceptWaveform(frame);
         framesFed += 1;
-        endDetected = typeof vad.isDetected === 'function' ? Boolean(vad.isDetected()) : false;
+        const detected = typeof vad.isDetected === 'function' ? Boolean(vad.isDetected()) : false;
+        endDetected = detected;
+        if (detected) {
+          anySpeech = true;
+          speechSubFrames += 1;
+          trailingSilenceFrames = 0;
+        } else {
+          trailingSilenceFrames += 1;
+        }
         while (typeof vad.isEmpty === 'function' && !vad.isEmpty()) {
           if (typeof vad.front === 'function') vad.front();
           vad.pop?.();
@@ -415,10 +446,18 @@ export function createOnnxSileroVad({
         ? combined.slice(offset)
         : new Float32Array(0);
 
-      // Treat the window as active speech only if Silero still detects speech at the end of the window,
-      // avoiding double-counting silence when a completed segment drains on the trailing silence window.
+      const subFrameMs = (safeWindowSize / safeSampleRate) * 1000;
+      const trailingSilenceMs = framesFed > 0 ? Math.round(trailingSilenceFrames * subFrameMs) : null;
+
+      // Keep isSpeech reflecting end-of-window detection (so trailing drained segments do not
+      // look like active speech), while exposing sub-frame anySpeech + trailingSilenceMs so
+      // callers avoid over-counting silence on windows where speech stopped near the end.
       return {
         isSpeech: endDetected,
+        anySpeech,
+        speechSubFrames,
+        trailingSilenceFrames,
+        trailingSilenceMs,
         detected: endDetected,
         hasSegment,
         framesFed,

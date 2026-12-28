@@ -17,42 +17,154 @@ export function computePcm16Rms(pcmBuffer) {
 
 export const DEFAULT_SPEECH_RMS_THRESHOLD = 180;
 export const DEFAULT_PRE_ROLL_FRAMES = 10;
-export const DEFAULT_SILENCE_DURATION_MS = 900;
-export const DEFAULT_COMPLETE_SILENCE_MS = 650;
-export const DEFAULT_INCOMPLETE_SILENCE_MS = 1500;
-export const DEFAULT_INACTIVITY_TIMEOUT_MS = 1200;
+export const DEFAULT_SILENCE_DURATION_MS = 1100;
+export const DEFAULT_COMPLETE_SILENCE_MS = 700;
+export const DEFAULT_LONG_UTTERANCE_SILENCE_MS = 1550;
+export const DEFAULT_INCOMPLETE_SILENCE_MS = 2100;
+export const DEFAULT_LONG_INCOMPLETE_SILENCE_MS = 2500;
+export const DEFAULT_INACTIVITY_TIMEOUT_MS = 1500;
+export const DEFAULT_MAX_UTTERANCE_MS = 60_000;
+export const DEFAULT_PARTIAL_GRACE_MS = 350;
 
-const INCOMPLETE_PUNCT_RE = /(?:[,，、：:…—-]|\.{2,})$/;
-const INCOMPLETE_STUTTER_RE = /([我你他她它这那的就但想说看是在])\1$/;
-const INCOMPLETE_WORD_RE = /(?:但是|不过|而且|所以|因为|如果|虽然|然而|然后|就是|那个|这个|我觉得|我想|我的意思是|比如说|或者|还有|以及|关于|对于|其实|好像|可能|应该|需要|想要|打算|准备|正在|刚想|是不是|能不能|要不要|怎么|什么|为什么|但|的|得|地|叫|想|说|看|是|在|和|跟|与|把|被|给|让|向|往|从|到)$/;
-const COMPLETE_PUNCT_RE = /[？?！!。]$/;
-const COMPLETE_PARTICLE_RE = /(?:吗|呢|吧|呀|啊|嘛|哦|啦|咯|了|谢谢|好的|可以|行|没事|算了|拜拜|再见)$/;
+const LONG_UTTERANCE_SPEECH_MS = 3200;
+const LONG_UTTERANCE_MIN_CHARS = 18;
+const SHORT_COMPLETE_MAX_CHARS = 16;
+
+const SHORT_COMPLETE_ACK_RE =
+  /^(?:好|好的|好呀|好啊|好吧|行|行吧|可以|可以的|没问题|没问题的|是的|对|对的|嗯|嗯嗯|明白|明白了|懂了|知道了|收到|谢谢|谢谢你|多谢|感谢|没事|没事了|算了|不用了|拜拜|再见|晚安|早安|你好|哈喽|嗨)[。！？!?]*$/;
+const INCOMPLETE_PUNCT_RE = /(?:[,，、；;：:…—-]|\.{2,})$/;
+const INCOMPLETE_STUTTER_RE = /([我你他她它这那的就但想说看是在嗯啊哦呃])\1$/;
+const INCOMPLETE_FILLER_RE =
+  /(?:怎么说呢|那个呢|然后呢|其实呢|就是呢|怎么讲呢|就是啊|其实啊|那个啊|然后啊|怎么说啊|其实吧|就是吧|怎么说吧|那个吧|就是说|我的意思是|我的意思|比如说|比方说|打个比方|换句话说|也就是说|简单来说|怎么说|嗯|呃|额)$/;
+const INCOMPLETE_ORDINAL_RE = /第[零〇一二两三四五六七八九十百千万\d]+$/;
+const INCOMPLETE_BARE_NUMERAL_RE = /[零〇一二两三四五六七八九十百千万几]$/;
+const COMPLETE_NUMERAL_CONTEXT_RE = /(?:调到|调成|设为|调至|设置为|开到|等于|一共|总共|大概|约|差|到)[零〇一二两三四五六七八九十百千万几]+$/;
+const INCOMPLETE_DETERMINER_RE = /(?:这个|那个|这些|那些|每个|各个|某个|几个|多少个|一个|两个|三个|一些|一点|这种|那种|这类|那类)$/;
+const INCOMPLETE_TRUNCATED_MODIFIER_RE = /[的得地](?![吗呢吧呀啊嘛哦啦咯么了着过人车家书水饭钱门灯猫狗话事])[\u4e00-\u9fff]$/;
+const INCOMPLETE_WORD_RE =
+  /(?:但是|不过|而且|所以|因为|如果|虽然|然而|然后|既然|只要|除非|哪怕|即使|不管|无论|不仅|不但|并且|同时|另外|此外|接着|于是|因此|总之|就是|那个|这个|我觉得|我想|比如说|例如|像是|或者|还是|还有|以及|关于|对于|针对|为了|通过|按照|根据|除了|相比|比起|其实|好像|似乎|大概|也许|可能|应该|需要|想要|打算|准备|正在|刚想|刚才|刚刚|一直|总是|经常|有点|有些|比较|非常|特别|是不是|能不能|要不要|怎么|什么|为什么|不是|没有|不要|不能|不会|不想|还没|已经|以为|发现|感觉|认为|希望|担心|记得|忘了|知道|明白|意思是|意思|在于|属于|导致|造成|影响|用来|摸了|说了|买了|看了|听了|写了|做了|去了|来了|给了|拿了|用了|开了|关了|发了|到了|出了|进了|找了|问了|讲了|但|的|得|地|叫|想|说|看|是|在|和|跟|与|把|被|将|给|让|向|往|朝|从|到|没|别|太|很|挺|更|最|也|还|又|再|就|都|才|只|仅|连)$/;
+const EXPLICIT_QUESTION_END_RE = /(?:[？?]|(?:吗|对吧|对不对|是不是|可以吗|行吗|好吗|怎么样|你说呢|你觉得呢)[？?]?)$/;
+const SHORT_COMPLETE_PUNCT_RE = /[？?！!]$/;
+const SHORT_COMPLETE_PARTICLE_RE =
+  /(?:吗|吧|呀|嘛|哦|啦|咯|好了|行了|算了|够了|懂了|知道了|明白了|没事了|可以了|不用了|结束了|完成了|谢谢|好的|可以|行|没事|拜拜|再见)$/;
+
+function resolveTierThresholds({
+  baseSilenceMs = DEFAULT_SILENCE_DURATION_MS,
+  completeSilenceMs,
+  longUtteranceSilenceMs,
+  incompleteSilenceMs,
+  longIncompleteSilenceMs,
+} = {}) {
+  const safeBase = Math.max(120, Math.floor(Number(baseSilenceMs) || DEFAULT_SILENCE_DURATION_MS));
+  const scale = safeBase / DEFAULT_SILENCE_DURATION_MS;
+  const parseExplicit = (val) => (val !== undefined && val !== null && val !== '' && Number.isFinite(Number(val)) ? Math.floor(Number(val)) : null);
+
+  const rawComplete = parseExplicit(completeSilenceMs) ?? Math.round(DEFAULT_COMPLETE_SILENCE_MS * scale);
+  const safeComplete = Math.max(120, Math.min(safeBase, rawComplete));
+
+  const rawLong = parseExplicit(longUtteranceSilenceMs) ?? Math.round(DEFAULT_LONG_UTTERANCE_SILENCE_MS * scale);
+  const safeLong = Math.max(safeBase, rawLong);
+
+  const rawIncomplete = parseExplicit(incompleteSilenceMs) ?? Math.round(DEFAULT_INCOMPLETE_SILENCE_MS * scale);
+  const safeIncomplete = Math.max(safeBase, rawIncomplete);
+
+  const rawLongIncomplete = parseExplicit(longIncompleteSilenceMs) ?? Math.round(DEFAULT_LONG_INCOMPLETE_SILENCE_MS * scale);
+  const safeLongIncomplete = Math.max(safeIncomplete, safeLong, rawLongIncomplete);
+
+  return { safeBase, safeComplete, safeLong, safeIncomplete, safeLongIncomplete };
+}
 
 /**
- * Compute dynamic VAD silence threshold from the live streaming ASR partial transcript.
- * Incomplete/dangling clauses get extended patience so mid-sentence thinking pauses are not cut off;
- * clearly finished sentences/questions cut faster to keep turn latency low.
+ * Join a previously captured utterance prefix with a rescued continuation segment cleanly.
+ */
+export function joinContinuationTranscript(prefix, suffix) {
+  const p = String(prefix || '').trim();
+  const s = String(suffix || '').trim();
+  if (!p) return s;
+  if (!s) return p;
+  if (/[A-Za-z0-9]$/.test(p) && /^[A-Za-z0-9]/.test(s)) {
+    return `${p} ${s}`;
+  }
+  return `${p}${s}`;
+}
+
+/**
+ * Compute dynamic VAD silence threshold from the live streaming ASR partial transcript and speech duration.
+ * - Short self-contained queries/commands fast-cut to keep turn latency crisp.
+ * - Multi-clause / long utterances get widened breathing room so inter-sentence pauses are not cut off.
+ * - Incomplete/dangling clauses, fillers, bare numerals, or mid-word cutoffs wait significantly longer.
  */
 export function computeSemanticSilenceMs(
   partialText,
   {
     baseSilenceMs = DEFAULT_SILENCE_DURATION_MS,
-    completeSilenceMs = DEFAULT_COMPLETE_SILENCE_MS,
-    incompleteSilenceMs = DEFAULT_INCOMPLETE_SILENCE_MS,
+    completeSilenceMs,
+    longUtteranceSilenceMs,
+    incompleteSilenceMs,
+    longIncompleteSilenceMs,
+    speechDurationMs = 0,
+    continuationMode = false,
   } = {},
 ) {
-  const safeBase = Math.max(120, Math.floor(Number(baseSilenceMs) || DEFAULT_SILENCE_DURATION_MS));
+  const { safeBase, safeComplete, safeLong, safeIncomplete, safeLongIncomplete } = resolveTierThresholds({
+    baseSilenceMs,
+    completeSilenceMs,
+    longUtteranceSilenceMs,
+    incompleteSilenceMs,
+    longIncompleteSilenceMs,
+  });
   const text = String(partialText || '').trim();
-  if (!text) return safeBase;
+  const clauseCount = text ? (text.match(/[，,、；;。！？!?]/g) || []).length : 0;
+  const hasMultiSentence = Boolean(text && /[。！？!?]\s*\S/.test(text));
+  const isLong = Boolean(continuationMode)
+    || Number(speechDurationMs) >= LONG_UTTERANCE_SPEECH_MS
+    || text.length >= LONG_UTTERANCE_MIN_CHARS
+    || clauseCount >= 2
+    || hasMultiSentence;
 
-  const safeIncomplete = Math.max(safeBase, Math.floor(Number(incompleteSilenceMs) || DEFAULT_INCOMPLETE_SILENCE_MS));
-  if (INCOMPLETE_PUNCT_RE.test(text) || INCOMPLETE_STUTTER_RE.test(text) || INCOMPLETE_WORD_RE.test(text)) {
-    return safeIncomplete;
+  if (!text) {
+    return isLong ? safeLong : safeBase;
   }
 
-  const safeComplete = Math.max(120, Math.min(safeBase, Math.floor(Number(completeSilenceMs) || DEFAULT_COMPLETE_SILENCE_MS)));
-  if (COMPLETE_PUNCT_RE.test(text) || (text.length >= 2 && COMPLETE_PARTICLE_RE.test(text))) {
+  if (!continuationMode && text.length <= SHORT_COMPLETE_MAX_CHARS && SHORT_COMPLETE_ACK_RE.test(text)) {
     return safeComplete;
+  }
+
+  const effectiveIncomplete = isLong ? safeLongIncomplete : safeIncomplete;
+  const isIncompleteBareNumeral = INCOMPLETE_BARE_NUMERAL_RE.test(text) && !COMPLETE_NUMERAL_CONTEXT_RE.test(text);
+  const isTruncatedModifier = text.length >= 6 && INCOMPLETE_TRUNCATED_MODIFIER_RE.test(text);
+  const isStutter = text.length >= 3 && INCOMPLETE_STUTTER_RE.test(text);
+
+  if (
+    INCOMPLETE_PUNCT_RE.test(text)
+    || isStutter
+    || INCOMPLETE_FILLER_RE.test(text)
+    || INCOMPLETE_ORDINAL_RE.test(text)
+    || isIncompleteBareNumeral
+    || INCOMPLETE_DETERMINER_RE.test(text)
+    || isTruncatedModifier
+    || INCOMPLETE_WORD_RE.test(text)
+  ) {
+    return effectiveIncomplete;
+  }
+
+  if (!isLong && text.length <= SHORT_COMPLETE_MAX_CHARS) {
+    if (
+      SHORT_COMPLETE_PUNCT_RE.test(text)
+      || (text.endsWith('。') && text.length <= 12)
+      || (text.length >= 2 && SHORT_COMPLETE_PARTICLE_RE.test(text))
+    ) {
+      return safeComplete;
+    }
+    return safeBase;
+  }
+
+  if (isLong) {
+    // Explicit closing questions hand the floor back cleanly without making the user wait 1.55s+
+    if (EXPLICIT_QUESTION_END_RE.test(text)) {
+      return safeBase;
+    }
+    return safeLong;
   }
 
   return safeBase;
@@ -64,9 +176,11 @@ export function computeSemanticSilenceMs(
 export function createAutoListenVad({
   device,
   onSpeechEnd,
+  onSpeechStart = null,
   onNoSpeech = null,
   onWindowMetrics = null,
   getPartialTranscript = null,
+  getPartialUpdatedAt = null,
   audioCodec = null,
   speechDetector = null,
   preprocessPcm16 = null,
@@ -77,28 +191,48 @@ export function createAutoListenVad({
   fallbackSpeechBytes = 24,
   windowFrames = 5,
   silenceDurationMs = DEFAULT_SILENCE_DURATION_MS,
-  completeSilenceMs = DEFAULT_COMPLETE_SILENCE_MS,
-  incompleteSilenceMs = DEFAULT_INCOMPLETE_SILENCE_MS,
+  completeSilenceMs,
+  longUtteranceSilenceMs,
+  incompleteSilenceMs,
+  longIncompleteSilenceMs,
+  partialGraceMs = DEFAULT_PARTIAL_GRACE_MS,
+  initialSpeechDurationMs = 0,
+  initialSpeechDetected = false,
+  initialCheckedIndex = 0,
+  continuationMode = false,
   minSpeechFrames = 2,
   inactivityTimeoutMs = DEFAULT_INACTIVITY_TIMEOUT_MS,
   noSpeechTimeoutMs = 8000,
-  maxUtteranceMs = 15_000,
+  maxUtteranceMs = DEFAULT_MAX_UTTERANCE_MS,
+  nowImpl = Date.now,
   logger = console,
 } = {}) {
   const safeWindowFrames = Math.max(1, Math.floor(Number(windowFrames) || 5));
   const safeMinSpeechFrames = Math.max(1, Math.floor(Number(minSpeechFrames) || 2));
-  const safeSilenceMs = Math.max(120, Math.floor(Number(silenceDurationMs) || DEFAULT_SILENCE_DURATION_MS));
-  const safeCompleteSilenceMs = Math.max(120, Math.floor(Number(completeSilenceMs) || DEFAULT_COMPLETE_SILENCE_MS));
-  const safeIncompleteSilenceMs = Math.max(safeSilenceMs, Math.floor(Number(incompleteSilenceMs) || DEFAULT_INCOMPLETE_SILENCE_MS));
+  const thresholds = resolveTierThresholds({
+    baseSilenceMs: silenceDurationMs,
+    completeSilenceMs,
+    longUtteranceSilenceMs,
+    incompleteSilenceMs,
+    longIncompleteSilenceMs,
+  });
+  const safeSilenceMs = thresholds.safeBase;
+  const parsedPartialGrace = Number(partialGraceMs);
+  const safePartialGraceMs = Number.isFinite(parsedPartialGrace) && parsedPartialGrace >= 0
+    ? Math.floor(parsedPartialGrace)
+    : DEFAULT_PARTIAL_GRACE_MS;
+  const safeInitialSpeechMs = Math.max(0, Math.floor(Number(initialSpeechDurationMs) || 0));
   const safeInactivityMs = Math.max(200, Math.floor(Number(inactivityTimeoutMs) || DEFAULT_INACTIVITY_TIMEOUT_MS));
   const safeNoSpeechMs = Math.max(500, Math.floor(Number(noSpeechTimeoutMs) || 8000));
-  const safeMaxUtteranceMs = Math.max(1000, Math.floor(Number(maxUtteranceMs) || 15_000));
+  const safeMaxUtteranceMs = Math.max(1000, Math.floor(Number(maxUtteranceMs) || DEFAULT_MAX_UTTERANCE_MS));
   const safeRmsThreshold = Math.max(1, Number(speechRmsThreshold) || DEFAULT_SPEECH_RMS_THRESHOLD);
   const parsedPreRoll = Number(preRollFrames);
   const safePreRollFrames = Number.isFinite(parsedPreRoll) && parsedPreRoll >= 0
     ? Math.floor(parsedPreRoll)
     : DEFAULT_PRE_ROLL_FRAMES;
-  const keepAliveOnNoSpeech = Boolean(keepListeningOnNoSpeech || typeof onNoSpeech === 'function');
+  const keepAliveOnNoSpeech = keepListeningOnNoSpeech === false
+    ? false
+    : Boolean(keepListeningOnNoSpeech || typeof onNoSpeech === 'function');
   const safeDtxMaxBytes = Math.max(0, Math.floor(Number(dtxMaxBytes) || 8));
   const safeFallbackSpeechBytes = Math.max(1, Math.floor(Number(fallbackSpeechBytes) || 24));
 
@@ -106,7 +240,9 @@ export function createAutoListenVad({
   let ended = false;
   let speechDetected = false;
   let speechFrames = 0;
+  let speechAudioMs = safeInitialSpeechMs;
   let silenceMs = 0;
+  let lastResolvedSilenceMs = safeSilenceMs;
   let checkedIndex = 0;
   let evaluating = false;
   let pendingEval = false;
@@ -142,9 +278,14 @@ export function createAutoListenVad({
   function triggerEnd(reason) {
     if (!active || ended) return;
     ended = true;
+    const meta = {
+      silenceThresholdMs: lastResolvedSilenceMs,
+      speechDurationMs: speechAudioMs,
+      silenceMs,
+    };
     stop();
     if (typeof onSpeechEnd === 'function') {
-      onSpeechEnd(reason);
+      onSpeechEnd(reason, meta);
     }
   }
 
@@ -201,23 +342,43 @@ export function createAutoListenVad({
   }
 
   function resolveSilenceThresholdMs() {
-    if (typeof getPartialTranscript !== 'function') return safeSilenceMs;
+    let partial = '';
+    if (typeof getPartialTranscript === 'function') {
+      try {
+        partial = getPartialTranscript() || '';
+      } catch {
+        partial = '';
+      }
+    }
+    const resolved = computeSemanticSilenceMs(partial, {
+      baseSilenceMs: thresholds.safeBase,
+      completeSilenceMs: thresholds.safeComplete,
+      longUtteranceSilenceMs: thresholds.safeLong,
+      incompleteSilenceMs: thresholds.safeIncomplete,
+      longIncompleteSilenceMs: thresholds.safeLongIncomplete,
+      speechDurationMs: speechAudioMs,
+      continuationMode,
+    });
+    lastResolvedSilenceMs = resolved;
+    return resolved;
+  }
+
+  function isPartialRecentlyUpdated() {
+    if (safePartialGraceMs <= 0 || typeof getPartialUpdatedAt !== 'function') return false;
     try {
-      const partial = getPartialTranscript();
-      return computeSemanticSilenceMs(partial, {
-        baseSilenceMs: safeSilenceMs,
-        completeSilenceMs: safeCompleteSilenceMs,
-        incompleteSilenceMs: safeIncompleteSilenceMs,
-      });
+      const updatedAt = Number(getPartialUpdatedAt()) || 0;
+      if (updatedAt <= 0) return false;
+      const age = nowImpl() - updatedAt;
+      return age >= 0 && age < safePartialGraceMs;
     } catch {
-      return safeSilenceMs;
+      return false;
     }
   }
 
   function resetInactivityTimer() {
     if (inactivityTimer) clearTimeout(inactivityTimer);
     const waitMs = speechDetected
-      ? Math.max(safeInactivityMs, resolveSilenceThresholdMs())
+      ? Math.max(safeInactivityMs, resolveSilenceThresholdMs() + 300)
       : safeInactivityMs;
     inactivityTimer = setTimeout(() => {
       if (!active || ended) return;
@@ -241,20 +402,29 @@ export function createAutoListenVad({
       try {
         const res = speechDetector.acceptPcm16(pcm);
         if (res && typeof res.isSpeech === 'boolean') {
-          return { isSpeech: res.isSpeech, rms, method: speechDetector.backend || 'silero-onnx' };
+          return {
+            isSpeech: res.isSpeech,
+            anySpeech: typeof res.anySpeech === 'boolean' ? res.anySpeech : res.isSpeech,
+            trailingSilenceMs: typeof res.trailingSilenceMs === 'number' && Number.isFinite(res.trailingSilenceMs)
+              ? res.trailingSilenceMs
+              : null,
+            rms,
+            method: speechDetector.backend || 'silero-onnx',
+          };
         }
       } catch (err) {
         logger?.warn?.(`[stackchan-gateway] neural VAD failed, falling back to RMS: ${err?.message || err}`);
       }
     }
-    return { isSpeech: rms >= safeRmsThreshold, rms, method: fallbackMethod };
+    const speech = rms >= safeRmsThreshold;
+    return { isSpeech: speech, anySpeech: speech, trailingSilenceMs: null, rms, method: fallbackMethod };
   }
 
   async function classifyWindow(windowChunks) {
     if (device?.audioFormat === 'opus') {
       const allDtx = windowChunks.every((pkt) => pkt.length <= safeDtxMaxBytes);
       if (allDtx) {
-        return { isSpeech: false, rms: 0, method: 'dtx' };
+        return { isSpeech: false, anySpeech: false, trailingSilenceMs: null, rms: 0, method: 'dtx' };
       }
       const decode = audioCodec?.decodeOpusToPcm16 || transcodeOpusPacketsToPcm16;
       try {
@@ -268,7 +438,8 @@ export function createAutoListenVad({
         logger?.warn?.(`[stackchan-gateway] VAD Opus decode failed, using packet-size fallback: ${err?.message || err}`);
         const totalBytes = windowChunks.reduce((sum, pkt) => sum + pkt.length, 0);
         const avgBytes = totalBytes / windowChunks.length;
-        return { isSpeech: avgBytes >= safeFallbackSpeechBytes, rms: null, method: 'size_fallback' };
+        const speech = avgBytes >= safeFallbackSpeechBytes;
+        return { isSpeech: speech, anySpeech: speech, trailingSilenceMs: null, rms: null, method: 'size_fallback' };
       }
     }
 
@@ -291,18 +462,20 @@ export function createAutoListenVad({
     checkedIndex = chunks.length;
 
     try {
-      const { isSpeech, rms, method } = await classifyWindow(windowChunks);
+      const { isSpeech, anySpeech, trailingSilenceMs, rms, method } = await classifyWindow(windowChunks);
       if (!active || ended) return;
 
+      const hasWindowSpeech = typeof anySpeech === 'boolean' ? anySpeech : isSpeech;
       if (typeof onWindowMetrics === 'function') {
-        onWindowMetrics({ rms, isSpeech, method, threshold: safeRmsThreshold });
+        onWindowMetrics({ rms, isSpeech: hasWindowSpeech, method, threshold: safeRmsThreshold });
       }
 
       const frameMs = Math.max(10, Number(device?.audioFrameDurationMs) || 60);
       const windowMs = windowChunks.length * frameMs;
 
-      if (isSpeech) {
+      if (hasWindowSpeech) {
         speechFrames += windowChunks.length;
+        speechAudioMs += windowMs;
         if (!speechDetected && speechFrames >= safeMinSpeechFrames) {
           speechDetected = true;
           if (noSpeechTimer) {
@@ -310,13 +483,30 @@ export function createAutoListenVad({
             noSpeechTimer = null;
           }
           scheduleMaxUtteranceTimer();
+          if (typeof onSpeechStart === 'function') {
+            try { onSpeechStart({ speechFrames, speechDurationMs: speechAudioMs }); } catch { /* ignore */ }
+          }
         }
-        silenceMs = 0;
+        if (isSpeech) {
+          silenceMs = 0;
+        } else {
+          // Speech ended partway through this window: count only the exact trailing silence sub-frames.
+          silenceMs = typeof trailingSilenceMs === 'number' && trailingSilenceMs >= 0
+            ? trailingSilenceMs
+            : 0;
+          if (speechDetected && silenceMs >= resolveSilenceThresholdMs() && (!isPartialRecentlyUpdated() || silenceMs >= thresholds.safeLongIncomplete)) {
+            triggerEnd('silence');
+            return;
+          }
+        }
       } else if (speechDetected) {
         silenceMs += windowMs;
-        if (silenceMs >= resolveSilenceThresholdMs()) {
-          triggerEnd('silence');
-          return;
+        const thresholdMs = resolveSilenceThresholdMs();
+        if (silenceMs >= thresholdMs) {
+          if (!isPartialRecentlyUpdated() || silenceMs >= thresholds.safeLongIncomplete) {
+            triggerEnd('silence');
+            return;
+          }
         }
       } else {
         speechFrames = 0;
@@ -343,14 +533,25 @@ export function createAutoListenVad({
     try { speechDetector?.reset?.(); } catch { /* ignore */ }
     active = true;
     ended = false;
-    speechDetected = false;
-    speechFrames = 0;
+    speechDetected = Boolean(initialSpeechDetected);
+    speechFrames = speechDetected ? safeMinSpeechFrames : 0;
+    speechAudioMs = safeInitialSpeechMs;
     silenceMs = 0;
-    checkedIndex = 0;
+    lastResolvedSilenceMs = safeSilenceMs;
+    const chunkLen = Array.isArray(device?.audioChunks) ? device.audioChunks.length : 0;
+    const parsedChecked = Number(initialCheckedIndex);
+    checkedIndex = Number.isFinite(parsedChecked) && parsedChecked >= 0
+      ? Math.min(chunkLen, Math.floor(parsedChecked))
+      : 0;
     evaluating = false;
     pendingEval = false;
 
-    scheduleNoSpeechTimer();
+    if (speechDetected) {
+      scheduleMaxUtteranceTimer();
+      resetInactivityTimer();
+    } else {
+      scheduleNoSpeechTimer();
+    }
   }
 
   function onFrame() {

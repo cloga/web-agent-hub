@@ -333,13 +333,21 @@ export function startVolcengineRealtimeSession({
               if (isPartialFlicker(lastPartial, partial)) partialFlickerCount += 1;
               lastPartial = partial;
               partialsCount += 1;
-              try { onPartial?.(partial); } catch { /* ignore */ }
+              const liveText = completedParts.length > 0 ? `${completedParts.join('')}${partial}` : partial;
+              try { onPartial?.(liveText); } catch { /* ignore */ }
             }
           } else if (type === 'conversation.item.input_audio_transcription.completed') {
             const finalText = String(msg.transcript ?? '').trim();
             if (finalText) {
               completedParts.push(finalText);
+              lastPartial = '';
               finalReceivedAt = nowImpl();
+              if (!closeSent) {
+                const liveText = completedParts.join('').trim();
+                if (liveText) {
+                  try { onPartial?.(liveText); } catch { /* ignore */ }
+                }
+              }
             }
           } else if (type === 'conversation.transcript_edit.completed') {
             const edited = String(msg.text ?? '').trim();

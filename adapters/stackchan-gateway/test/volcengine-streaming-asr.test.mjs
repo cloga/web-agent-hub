@@ -252,6 +252,43 @@ test('Volcengine Realtime 2.5 smart mode prefers transcript_edit.completed over 
   assert.equal(res.metrics.mode, 'smart');
 });
 
+test('Volcengine Realtime emits cumulative onPartial across multi-segment long utterances before finish()', async () => {
+  const { FakeWebSocket, instances } = createFakeVolcWebSocketClass();
+  const partials = [];
+  const session = startVolcengineRealtimeSession({
+    device: { audioFormat: 'pcm', audioSampleRate: 16000 },
+    config: { apiKey: 'volc-key', model: 'seed-asr-realtime-2.0', delay: 'medium' },
+    WebSocketImpl: FakeWebSocket,
+    batchFrames: 1,
+    onPartial: (t) => partials.push(t),
+  });
+  await flushMicrotasks();
+  const ws = instances[0];
+  ws.open();
+  ws.receiveJson({ type: 'session.created', session: { id: 'sess-multi' } });
+
+  ws.receiveJson({ type: 'conversation.item.input_audio_transcription.partial', partial_transcript: '我昨天去医院了' });
+  // Mid-utterance segment completes while user continues speaking (before finish()/closeSent)
+  ws.receiveJson({ type: 'conversation.item.input_audio_transcription.completed', transcript: '我昨天去医院了。' });
+  ws.receiveJson({ type: 'conversation.item.input_audio_transcription.partial', partial_transcript: '医生说要多休息' });
+
+  assert.deepEqual(partials, [
+    '我昨天去医院了',
+    '我昨天去医院了。',
+    '我昨天去医院了。医生说要多休息',
+  ]);
+
+  const finishP = session.finish({ timeoutMs: 1000 });
+  await flushMicrotasks();
+  ws.receiveJson({ type: 'conversation.item.input_audio_transcription.completed', transcript: '医生说要多休息。' });
+  ws.receiveJson({ type: 'session.closed' });
+  const res = await finishP;
+  assert.equal(res.ok, true);
+  assert.equal(res.text, '我昨天去医院了。医生说要多休息。');
+  // Post-closeSent completed event does not emit extra onPartial noise
+  assert.equal(partials.length, 3);
+});
+
 test('createStreamingAsrManager routes volcengine vs azure cleanly and records telemetry store + JSONL', async () => {
   const { FakeWebSocket } = createFakeVolcWebSocketClass();
   // Hub Vault takes priority over stray local Volcengine key when Hub speech is active in auto mode

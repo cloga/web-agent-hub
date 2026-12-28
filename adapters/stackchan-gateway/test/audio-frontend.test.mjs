@@ -254,6 +254,109 @@ test('createOnnxSileroVad pools native Vad instances across release() and avoids
   }
 });
 
+test('createOnnxSileroVad defaults maxSpeechDuration to 60s and tracks sub-frame trailingSilenceMs without 300ms over-counting', async () => {
+  const tmpVad = makeTempModelFile('silero_vad.onnx');
+  try {
+    let capturedConfig = null;
+    let capturedBufSec = null;
+    let callIdx = 0;
+    // Simulate a 9-subframe (288ms) window: first 6 sub-frames are speech, last 3 (96ms) are trailing silence.
+    const framePattern = [true, true, true, true, true, true, false, false, false];
+    const mockLoader = () => ({
+      Vad: class {
+        constructor(cfg, bufSec) {
+          capturedConfig = cfg;
+          capturedBufSec = bufSec;
+        }
+        acceptWaveform() { callIdx += 1; }
+        isDetected() {
+          const idx = callIdx - 1;
+          return idx < framePattern.length ? framePattern[idx] : false;
+        }
+        isEmpty() { return true; }
+        reset() { callIdx = 0; }
+      },
+    });
+
+    const silero = createOnnxSileroVad({ modelPath: tmpVad.file, windowSize: 512, loader: mockLoader });
+    assert.equal(capturedConfig.sileroVad.maxSpeechDuration, 60);
+    assert.equal(capturedBufSec, 65);
+
+    const session = silero.createSession();
+    const res = session.acceptPcm16(float32ToPcm16(new Float32Array(512 * 9)));
+    assert.equal(res.framesFed, 9);
+    assert.equal(res.isSpeech, false);
+    assert.equal(res.anySpeech, true);
+    assert.equal(res.speechSubFrames, 6);
+    assert.equal(res.trailingSilenceFrames, 3);
+    assert.equal(res.trailingSilenceMs, 96);
+
+    // Verify createAutoListenVad uses exact trailingSilenceMs (96ms) instead of inflating to full 300ms window
+    const events = [];
+    let windowCall = 0;
+    const subFrameDetector = {
+      backend: 'silero-onnx',
+      acceptPcm16() {
+        windowCall += 1;
+        if (windowCall === 1) {
+          return { isSpeech: true, anySpeech: true, trailingSilenceMs: 0, framesFed: 9 };
+        }
+        if (windowCall === 2) {
+          // Speech stopped 96ms before end of 300ms window -> silence should be 96ms, NOT 300ms
+          return { isSpeech: false, anySpeech: true, trailingSilenceMs: 96, framesFed: 9 };
+        }
+        return { isSpeech: false, anySpeech: false, trailingSilenceMs: 288, framesFed: 9 };
+      },
+      reset() {},
+    };
+    const dev = {
+      audioFormat: 'pcm',
+      audioSampleRate: 16000,
+      audioChannels: 1,
+      audioFrameDurationMs: 60,
+      audioChunks: [],
+      audioBytes: 0,
+    };
+    const vad = createAutoListenVad({
+      device: dev,
+      speechDetector: subFrameDetector,
+      windowFrames: 5,
+      minSpeechFrames: 2,
+      silenceDurationMs: 900,
+      inactivityTimeoutMs: 5000,
+      noSpeechTimeoutMs: 5000,
+      onSpeechEnd: (reason) => events.push(reason),
+    });
+    vad.start();
+    const framePcm = makeSinePcm16(440, 0.06, { amplitude: 2000 });
+    // Window 1: active speech
+    for (let i = 0; i < 5; i += 1) dev.audioChunks.push(framePcm);
+    vad.onFrame();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(vad.hasSpeech(), true);
+    // Window 2: speech trails off with 96ms silence
+    for (let i = 0; i < 5; i += 1) dev.audioChunks.push(framePcm);
+    vad.onFrame();
+    await new Promise((r) => setTimeout(r, 15));
+    // Window 3 (+300ms -> 396ms) & Window 4 (+300ms -> 696ms < 900ms): MUST NOT prematurely cut!
+    for (let w = 0; w < 2; w += 1) {
+      for (let i = 0; i < 5; i += 1) dev.audioChunks.push(framePcm);
+      vad.onFrame();
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.deepEqual(events, [], '696ms real silence must NOT prematurely trigger 900ms threshold');
+    // Window 5 (+300ms -> 996ms >= 900ms): now triggers cleanly
+    for (let i = 0; i < 5; i += 1) dev.audioChunks.push(framePcm);
+    vad.onFrame();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(events, ['silence']);
+    vad.stop();
+    session.release();
+  } finally {
+    tmpVad.cleanup();
+  }
+});
+
 test('createOnnxSpeechDenoiser falls back to input PCM on output sampleRate mismatch', () => {
   const tmpModel = makeTempModelFile('dpdfnet48k.onnx');
   try {
