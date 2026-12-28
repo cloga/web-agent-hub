@@ -8,6 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { createStackChanGateway } from '../src/gateway.mjs';
+import { signOtaDownloadParams, verifyOtaDownloadSignature } from '../src/httpHelpers.mjs';
 import { createHubDeviceSync } from '../src/hubDeviceSync.mjs';
 import { buildGatewayBundle, GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
 import { createGatewaySupervisor, unpackGatewayBundle } from '../src/supervisor.mjs';
@@ -983,6 +984,110 @@ test('createFirmwareCache verifies ESP32 magic + SHA-256 and gateway serves /xia
     } finally {
       fs.rmSync(retryDir, { recursive: true, force: true });
     }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Public cloud /xiaozhi/ota/ signs app.bin URL with short-lived HMAC and rejects unsigned/expired/tampered downloads', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-public-ota-'));
+  try {
+    const binPath = path.join(tmpDir, 'stackchan-app.bin');
+    const fakeApp = Buffer.concat([Buffer.from([0xe9, 0x04, 0x02, 0x20]), crypto.randomBytes(512)]);
+    const fakeSha = crypto.createHash('sha256').update(fakeApp).digest('hex');
+    fs.writeFileSync(binPath, fakeApp);
+
+    const logs = [];
+    const warns = [];
+    const otaToken = 'cloud-ota-secret-xyz';
+    const gw = createStackChanGateway({
+      otaToken,
+      publicBaseUrl: 'https://stackchan-cloud.example.test',
+      deviceToken: 'dev-tok',
+      getCachedFirmware: () => ({ version: '1.6.2.8', sha256: fakeSha, size: fakeApp.length, filePath: binPath }),
+      logger: { log: (m) => logs.push(String(m)), warn: (m) => warns.push(String(m)) },
+    });
+
+    // 1. Authenticated public /xiaozhi/ota/ returns signed app.bin URL without exposing raw otaToken
+    const otaCall = createMockReqRes({
+      method: 'POST',
+      url: `/xiaozhi/ota/?token=${otaToken}`,
+      headers: { host: 'stackchan-cloud.example.test', 'device-id': 'aa:bb:cc:dd:ee:ff' },
+      remoteAddress: '203.0.113.42',
+    });
+    await gw.handleHttpRequest(otaCall.req, otaCall.res);
+    const otaRes = otaCall.result();
+    assert.equal(otaRes.statusCode, 200);
+    const fwUrl = new URL(otaRes.json.firmware.url);
+    assert.equal(fwUrl.origin, 'https://stackchan-cloud.example.test');
+    assert.equal(fwUrl.pathname, '/xiaozhi/ota/app.bin');
+    assert.ok(fwUrl.searchParams.get('exp'));
+    assert.ok(fwUrl.searchParams.get('sig'));
+    assert.equal(otaRes.json.firmware.url.includes(otaToken), false);
+    assert.ok(logs.some((line) => line.includes('url=https://stackchan-cloud.example.test/xiaozhi/ota/app.bin') && !line.includes('sig=')));
+
+    // 2. Plain HEAD/GET with valid signature succeeds from public IP with NO auth headers
+    const signedHead = createMockReqRes({
+      method: 'HEAD',
+      url: `${fwUrl.pathname}${fwUrl.search}`,
+      headers: { host: 'stackchan-cloud.example.test' },
+      remoteAddress: '203.0.113.42',
+    });
+    await gw.handleHttpRequest(signedHead.req, signedHead.res);
+    assert.equal(signedHead.result().statusCode, 200);
+    assert.equal(Number(signedHead.result().headers['Content-Length']), fakeApp.length);
+
+    // 3. Unsigned or tampered request from public IP is rejected with 401
+    const unsignedCall = createMockReqRes({
+      method: 'HEAD',
+      url: '/xiaozhi/ota/app.bin',
+      headers: { host: 'stackchan-cloud.example.test' },
+      remoteAddress: '203.0.113.42',
+    });
+    await gw.handleHttpRequest(unsignedCall.req, unsignedCall.res);
+    assert.equal(unsignedCall.result().statusCode, 401);
+
+    const tamperedCall = createMockReqRes({
+      method: 'HEAD',
+      url: `/xiaozhi/ota/app.bin?exp=${fwUrl.searchParams.get('exp')}&sig=${'0'.repeat(32)}`,
+      headers: { host: 'stackchan-cloud.example.test' },
+      remoteAddress: '203.0.113.42',
+    });
+    await gw.handleHttpRequest(tamperedCall.req, tamperedCall.res);
+    assert.equal(tamperedCall.result().statusCode, 401);
+
+    // 4. Reverse-proxied public requests (private/loopback socket IP behind ingress) still require valid signature
+    const proxiedUnsigned = createMockReqRes({
+      method: 'HEAD',
+      url: '/xiaozhi/ota/app.bin',
+      headers: { host: 'stackchan-cloud.example.test', 'x-forwarded-proto': 'https', 'x-forwarded-for': '203.0.113.42' },
+      remoteAddress: '10.0.0.5',
+    });
+    await gw.handleHttpRequest(proxiedUnsigned.req, proxiedUnsigned.res);
+    assert.equal(proxiedUnsigned.result().statusCode, 401);
+
+    const proxiedTampered = createMockReqRes({
+      method: 'HEAD',
+      url: `/xiaozhi/ota/app.bin?exp=${fwUrl.searchParams.get('exp')}&sig=${'f'.repeat(32)}`,
+      headers: { host: 'stackchan-cloud.example.test', 'x-forwarded-proto': 'https' },
+      remoteAddress: '127.0.0.1',
+    });
+    await gw.handleHttpRequest(proxiedTampered.req, proxiedTampered.res);
+    assert.equal(proxiedTampered.result().statusCode, 401);
+
+    const proxiedSigned = createMockReqRes({
+      method: 'HEAD',
+      url: `${fwUrl.pathname}${fwUrl.search}`,
+      headers: { host: 'stackchan-cloud.example.test', 'x-forwarded-proto': 'https', 'x-forwarded-for': '203.0.113.42' },
+      remoteAddress: '10.0.0.5',
+    });
+    await gw.handleHttpRequest(proxiedSigned.req, proxiedSigned.res);
+    assert.equal(proxiedSigned.result().statusCode, 200);
+
+    // 5. Expired signature is rejected by verifyOtaDownloadSignature
+    const pastQuery = signOtaDownloadParams(otaToken, { nowMs: Date.now() - 30 * 60 * 1000, ttlMs: 60 * 1000 });
+    assert.equal(verifyOtaDownloadSignature(new URL(`https://stackchan-cloud.example.test/xiaozhi/ota/app.bin?${pastQuery}`), otaToken), false);
+    assert.ok(warns.every((line) => !line.includes(otaToken)));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
