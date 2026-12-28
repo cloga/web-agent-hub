@@ -219,11 +219,8 @@ export function createStackChanGateway(options = {}) {
   const { getVolume, setVolume, moveHead, setLed } = hardwareCtrl;
 
   function speakToDevice(device, text, opts = {}) {
-    const run = () => (opts?.signal?.aborted
-      ? { spokenSentences: 0, sentPackets: 0 }
-      : deliverSpeechToDevice(device, text, { ...opts, volume: getVolume(), speechProvider, audioCodec, downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, logger }));
-    const prev = device._speakChain || Promise.resolve();
-    const next = prev.catch(() => {}).then(run);
+    const run = () => (opts?.signal?.aborted ? { spokenSentences: 0, sentPackets: 0 } : deliverSpeechToDevice(device, text, { ...opts, volume: getVolume(), speechProvider, audioCodec, downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, logger }));
+    const next = (device._speakChain || Promise.resolve()).catch(() => {}).then(run);
     device._speakChain = next.catch(() => {});
     return next;
   }
