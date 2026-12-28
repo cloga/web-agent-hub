@@ -73,10 +73,11 @@ export function createAudioFocusManager({ onPreempt = null, logger = console } =
       }
     }
 
-    if (winner && winner.focus !== FOCUS_STATES.FOREGROUND) {
-      if (winner.abortController.signal.aborted) winner.abortController = new AbortController();
-      winner.focus = FOCUS_STATES.FOREGROUND;
-      safeInvoke(winner.onFocusChange, `${winner.channel}.onFocusChange`, FOCUS_STATES.FOREGROUND, { reason });
+    const currentWinner = findNextForeground();
+    if (currentWinner && channels[currentWinner.channel] === currentWinner && !currentWinner.userPaused && currentWinner.focus !== FOCUS_STATES.FOREGROUND) {
+      if (currentWinner.abortController.signal.aborted) currentWinner.abortController = new AbortController();
+      currentWinner.focus = FOCUS_STATES.FOREGROUND;
+      safeInvoke(currentWinner.onFocusChange, `${currentWinner.channel}.onFocusChange`, FOCUS_STATES.FOREGROUND, { reason });
     }
   }
 

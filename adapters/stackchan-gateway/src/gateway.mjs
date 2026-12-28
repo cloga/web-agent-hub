@@ -305,9 +305,13 @@ export function createStackChanGateway(options = {}) {
   });
 
   async function bindWerewolf(gameId, opts = {}) {
-    for (const dev of devices.values()) { if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Superseded by Werewolf narration')); dev.activeTurnAbort = null; } }
+    for (const dev of devices.values()) {
+      if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Superseded by Werewolf narration')); dev.activeTurnAbort = null; hardwareCtrl.stopPulse(dev); }
+      releaseDialogFocus(dev, 'superseded');
+    }
     const res = await werewolf.bindGame(gameId, opts);
-    if (res?.ok && !werewolfFocusHandle) {
+    if (!res?.ok) { if (!werewolf.isActive()) clearWerewolfUi(); return res; }
+    if (!res.alreadyBound || !werewolfFocusHandle) {
       werewolfFocusHandle = audioFocus.acquire(AUDIO_CHANNELS.CONTENT, {
         owner: 'werewolf',
         onFocusChange: (focus) => werewolf.setFocusPaused(focus !== 'foreground'),
