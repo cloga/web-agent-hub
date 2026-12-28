@@ -203,6 +203,21 @@ For 24/7 operation after logout:
 sudo loginctl enable-linger "$USER"
 ```
 
+## Firmware Patch Scripts & Native Emotion Negotiation
+
+`scripts/` includes idempotent firmware source patchers for `m5stack/StackChan`:
+
+- `scripts/patch-firmware-ota-retry.mjs` — Auto LAN OTA fallback/retry handling.
+- `scripts/patch-firmware-idle-motion.mjs` — Disables random idle head swaying while preserving blinking, expressions, and explicit servo motion.
+- `scripts/patch-firmware-werewolf-hud.mjs` — Adds on-screen LVGL Werewolf HUD via MCP `self.screen.set_werewolf_hud`.
+- `scripts/patch-firmware-camera-stream.mjs` — Adds continuous camera streaming via MCP `self.camera.set_stream`.
+- `scripts/patch-firmware-emotions.mjs` — Adds native `thinking` / `curious` firmware facial expressions and advertises them in MCP `initialize` `result.capabilities.emotions`.
+
+**Automatic Emotion Capability Negotiation**:
+- During device handshake, the gateway reads `result.capabilities.emotions` (and `result.serverInfo.version`) from the device's MCP `initialize` response, or `features.emotions` from `hello` for non-MCP devices, and surfaces `firmwareVersion` and `supportedEmotions` in `getStatus().connectedDevices`.
+- On patched firmware advertising `thinking`, thinking states and tool/thinking cues emit `{ type: "llm", emotion: "thinking" }` (and `curious` during listening).
+- On legacy/unpatched firmware that does not advertise `thinking`, the gateway automatically falls back to `{ type: "llm", emotion: "doubtful" }` with zero breaking changes.
+
 ## Testing
 
 ```bash

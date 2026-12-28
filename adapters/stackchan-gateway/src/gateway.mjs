@@ -9,7 +9,7 @@ import { createWerewolfClient } from './werewolfClient.mjs';
 import { createWerewolfController, formatWerewolfSubtitlePrefix, buildWerewolfHudPayload } from './werewolfBridge.mjs';
 import { createStageHub } from './stageHub.mjs';
 import { createCameraStreamHub } from './cameraStream.mjs';
-import { speakToDevice as deliverSpeechToDevice, createHardwareController } from './deviceSpeaker.mjs';
+import { speakToDevice as deliverSpeechToDevice, createHardwareController, resolveFirmwareEmotion } from './deviceSpeaker.mjs';
 import { createSpeakerGazeController } from './speakerGaze.mjs';
 import { createStreamingAsrManager } from './streamingAsr.mjs';
 import { createAsrTelemetryStore } from './asrTelemetry.mjs';
@@ -28,6 +28,19 @@ import { parseAllowedMacSet, checkStageRequestAuth, checkDeviceWsAuth, checkCont
 import { PIPELINE_MODES, normalizePipelineMode, extractRequestedPipelineMode, createPipelineModeController } from './pipelineMode.mjs';
 
 export { PIPELINE_MODES };
+
+function applyDeviceEmotions(device, rawList) {
+  if (!device || !Array.isArray(rawList)) return;
+  const normalized = new Set();
+  const limit = Math.min(rawList.length, 128);
+  for (let i = 0; i < limit && normalized.size < 32; i += 1) {
+    const item = rawList[i];
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().toLowerCase().slice(0, 32);
+    if (clean) normalized.add(clean);
+  }
+  device.supportedEmotions = normalized;
+}
 
 export function createStackChanGateway(options = {}) {
   const {
@@ -226,6 +239,7 @@ export function createStackChanGateway(options = {}) {
       connectedDevices: Array.from(devices.values()).map((d) => ({
         deviceId: d.id, mode: d.mode, pipelineMode: getDevicePipelineMode(d), pipelineModeOverride: d.pipelineModeOverride || null,
         listening: d.listening, protocolVersion: d.protocolVersion ?? null, usesStackChanFrames: d.usesStackChanFrames ?? null,
+        firmwareVersion: d.firmwareVersion || '', supportedEmotions: d.supportedEmotions ? Array.from(d.supportedEmotions) : [],
         audioFormat: d.audioFormat || '', audioSampleRate: d.audioSampleRate || 16000, audioFrameDurationMs: d.audioFrameDurationMs || 60,
         uplinkFrames: d.uplinkFrames || 0, downlinkPackets: d.downlinkPackets || 0, lastVadReason: d.lastVadReason || '', lastSeenAt: d.lastSeenAt,
       })),
@@ -344,9 +358,10 @@ export function createStackChanGateway(options = {}) {
     const hasMotion = (pan !== null && pan !== undefined) || (tilt !== null && tilt !== undefined);
     for (const dev of targets) {
       if (emotion) {
-        dev.conn.sendJson(buildEmotionMessage(String(emotion)));
+        const resolvedEmotion = resolveFirmwareEmotion(String(emotion), dev);
+        dev.conn.sendJson(buildEmotionMessage(resolvedEmotion));
         if (supportsStackChanFrames(dev)) {
-          dev.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_AVATAR, { emotion: String(emotion) }));
+          dev.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_AVATAR, { emotion: resolvedEmotion }));
         }
       }
       if (hasMotion) {
@@ -550,6 +565,7 @@ export function createStackChanGateway(options = {}) {
       const ap = msg.audioParams;
       device.protocolVersion = msg.version;
       device.mcpSupported = Boolean(msg.features?.mcp);
+      if (Array.isArray(msg.features?.emotions)) applyDeviceEmotions(device, msg.features.emotions);
       if (msg.version === 1 && device.conn.url?.pathname !== '/stackChan/ws') {
         device.usesStackChanFrames = false;
       }
@@ -617,6 +633,15 @@ export function createStackChanGateway(options = {}) {
       if (device.mode === 'auto') startAutoVad(device);
     } else if (msg.type === 'listen' && msg.state === 'stop') {
       void handleListenStop(device, msg);
+    } else if (msg.type === 'mcp' && msg.payload) {
+      const result = msg.payload.result;
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        if (typeof result.serverInfo?.version === 'string') {
+          const ver = result.serverInfo.version.trim().slice(0, 64);
+          if (ver) device.firmwareVersion = ver;
+        }
+        if (Array.isArray(result.capabilities?.emotions)) applyDeviceEmotions(device, result.capabilities.emotions);
+      }
     } else if (msg.type === 'abort') {
       releaseDialogFocus(device, 'abort');
       if (audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT) werewolf.interruptNarration();
@@ -701,6 +726,7 @@ export function createStackChanGateway(options = {}) {
     const device = {
       id, conn, mode: 'manual', pipelineModeOverride, protocolVersion: null,
       usesStackChanFrames: conn.url.pathname === '/stackChan/ws' ? true : null,
+      firmwareVersion: '', supportedEmotions: null,
       audioFormat: '', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60,
       listening: false, audioChunks: [], audioBytes: 0, uplinkFrames: 0, downlinkPackets: 0,
       lastVadReason: '', vad: null, asrSession: null, dialogFocus: null, activeTurnAbort: null, activeTurnSessionId: '', capturingPhotoCount: 0,
