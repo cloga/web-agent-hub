@@ -1478,7 +1478,7 @@
     for (const [id, key] of [
       ['sidebar-language-btn', 'switchLanguage'], ['sidebar-close-btn', 'closeSidebar'],
       ['menu-btn', 'toggleSidebar'], ['logout-btn', 'logout'],
-      ['tool-telemetry-open', 'toolTelemetry'], ['pwa-install-btn', 'installApp'],
+      ['tool-telemetry-open', 'toolTelemetry'], ['today-digest-open', 'todayDigest'], ['pwa-install-btn', 'installApp'],
     ]) {
       const control = document.getElementById(id);
       control.title = nav(key);
@@ -10470,7 +10470,7 @@
       if (synced.length > 0) {
         forgetProvisionalFinals(targetSid, synced);
         const nextHistory = mergeVisibleMessages(synced, { directHistory });
-        state.messages = globalThis.HubThreadLedger?.guardSameSessionTransition?.(state.messages, nextHistory, targetSid) || nextHistory;
+        state.messages = globalThis.HubThreadLedger?.guardSameSessionTransition?.(state.messages, nextHistory, targetSid, { isSameMessage }) || nextHistory;
       }
       if (!state.messagePaging.viewingOlder) {
         state.messagePaging.nativeHistoryRevision = env.payload?.historyRevision || '';
@@ -11512,7 +11512,7 @@
       state.messages = window.HubComposerMenus.mergeRelayVisibleMessages(relayStore, sessionId, active, incoming, state.messages, isSameMessage);
     } else {
       const nextMessages = mergeVisibleMessages(incoming, { latestPage: true, directHistory: active?.kind !== 'room' && !active?.isSuperMaster, requestedAt: fetchRequestedAt });
-      state.messages = (!didLongDisconnectReset && globalThis.HubThreadLedger?.guardSameSessionTransition?.(prevMessagesForGuard, nextMessages, sessionId)) || nextMessages;
+      state.messages = (!didLongDisconnectReset && globalThis.HubThreadLedger?.guardSameSessionTransition?.(prevMessagesForGuard, nextMessages, sessionId, { isSameMessage })) || nextMessages;
     }
     boundMessageWindow();
     if (data.session) {

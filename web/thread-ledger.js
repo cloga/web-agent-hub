@@ -271,6 +271,11 @@
                 delete adopted._optimistic;
               }
             }
+            const pId = messageIdOf(p);
+            const adoptedId = messageIdOf(adopted);
+            if (pId && adoptedId && pId !== adoptedId) {
+              markPathDropped(pId, nowMs);
+            }
             next.push(adopted);
           }
         } else {
@@ -368,13 +373,13 @@
       return merge(message, previous);
     }
 
-    function guardSameSessionTransition(prevMessages, nextMessages, sessionId) {
-      const lost = findIllegitimatelyLostMessages(prevMessages, nextMessages);
+    function guardSameSessionTransition(prevMessages, nextMessages, sessionId, options = {}) {
+      const lost = findIllegitimatelyLostMessages(prevMessages, nextMessages, options);
       if (lost.length > 0) {
         if (typeof console !== 'undefined' && typeof console.error === 'function') {
           console.error('[ThreadLedger:VanishGuard]', { sessionId, count: lost.length, ids: lost.map((m) => messageIdOf(m)) });
         }
-        return restoreLostMessages(nextMessages, lost, prevMessages);
+        return restoreLostMessages(nextMessages, lost, prevMessages, options);
       }
       return nextMessages;
     }

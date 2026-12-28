@@ -245,3 +245,28 @@ test('reconcileSnapshot strips _optimistic from claimed server rows under defaul
   assert.deepEqual(second.dropped.map((m) => m.messageId), ['m_srv_1']);
   assert.equal(ledger.isPathDropped('m_srv_1'), true);
 });
+
+test('cross-ID convergence (native-prompt -> hub-prompt) records pathDropped and guardSameSessionTransition does not resurrect the superseded row', () => {
+  const ledger = loadThreadLedger();
+  const isSameMessage = (a, b) => a?.role === 'user' && b?.role === 'user'
+    && String(a.content || '').startsWith(String(b.content || ''));
+  const nativeUser = { messageId: 'native-prompt', role: 'user', content: 'Check trade\n\n[suffix]' };
+  const hubPrompt = { messageId: 'hub-prompt', role: 'user', content: 'Check trade' };
+  const prior = { messageId: 'prior', role: 'assistant', content: 'Earlier' };
+
+  ledger.markMessageLiveWrite(nativeUser, 1000);
+  const prev = [nativeUser];
+  const merged = ledger.mergeMessages(prev, [prior, hubPrompt], {
+    requestedAt: 1005,
+    sessionId: 'chat',
+    isSameMessage,
+  });
+  assert.deepEqual(merged.map((m) => m.messageId), ['prior', 'hub-prompt']);
+  assert.equal(ledger.isPathDropped('native-prompt'), true);
+
+  // Guard with and without custom isSameMessage must never resurrect native-prompt
+  const guardedDefault = ledger.guardSameSessionTransition(prev, merged, 'chat');
+  assert.deepEqual(guardedDefault.map((m) => m.messageId), ['prior', 'hub-prompt']);
+  const guardedWithSame = ledger.guardSameSessionTransition(prev, merged, 'chat', { isSameMessage });
+  assert.deepEqual(guardedWithSame.map((m) => m.messageId), ['prior', 'hub-prompt']);
+});
