@@ -1615,5 +1615,116 @@ test('projectLogicalDevices prefers active LAN relay diagnostics, telemetry, and
   assert.equal(relaysOffline.devices[0].telemetry.turns, 0);
 });
 
+test('AzureStorageStore._saveJsonRow chunks >28K device registries across Table properties and offloads >336K to Blob (Issue #1148)', async () => {
+  const AZURE_TABLE_STRING_LIMIT_CHARS = 32768;
+  const { table } = indexedTable();
+  const assertAzurePropertyLimits = (entity) => {
+    for (const [k, v] of Object.entries(entity)) {
+      if (typeof v === 'string' && v.length > AZURE_TABLE_STRING_LIMIT_CHARS) {
+        const err = new Error(`PropertyValueTooLarge: ${k} has ${v.length} UTF-16 chars (> ${AZURE_TABLE_STRING_LIMIT_CHARS})`);
+        err.statusCode = 400;
+        err.code = 'PropertyValueTooLarge';
+        throw err;
+      }
+    }
+  };
+  const strictTable = {
+    getEntity: (...args) => table.getEntity(...args),
+    createEntity: (entity, ...rest) => { assertAzurePropertyLimits(entity); return table.createEntity(entity, ...rest); },
+    updateEntity: (entity, ...rest) => { assertAzurePropertyLimits(entity); return table.updateEntity(entity, ...rest); },
+  };
+  const blobs = new Map();
+  const blobContainer = {
+    getBlockBlobClient: (key) => ({
+      uploadData: async (buf) => { blobs.set(key, Buffer.from(buf)); },
+      downloadToBuffer: async () => {
+        if (!blobs.has(key)) { const err = new Error('BlobNotFound'); err.statusCode = 404; throw err; }
+        return blobs.get(key);
+      },
+      deleteIfExists: async () => { blobs.delete(key); },
+    }),
+  };
+  const store = Object.assign(Object.create(AzureStorageStore.prototype), {
+    _ensureInit: async () => {},
+    sessionsTable: strictTable,
+    blobContainer,
+  });
+
+  // 1. Legacy inline entity (<28K) remains inline and readable
+  const smallReg = { devices: { stackchan: { deviceId: 'stackchan', hostId: 'stackchan-cloud', lastSeenAt: '2026-12-28T23:00:00.000Z' } } };
+  assert.equal(await store.saveDeviceRegistry(undefined, smallReg), true);
+  const rawSmall = await table.getEntity('devices', 'registry');
+  assert.equal(rawSmall.payloadChunkCount, undefined);
+  assert.ok(typeof rawSmall.payloadJson === 'string' && rawSmall.payloadJson.length > 0);
+  const snap1 = await store.getDeviceRegistry();
+  assert.deepEqual(snap1.value, smallReg);
+
+  // 2. Multi-device heartbeat + diagnostics commandResults pushing registry >40K chars (>32,768 Azure Table limit)
+  const makeLogs = (tag, count) => Array.from({ length: count }, (_, i) => ({
+    ts: '2026-12-28T23:15:00.000Z',
+    level: 'info',
+    message: `[${tag}] line-${i} ` + 'x'.repeat(240),
+  }));
+  const nowMs = Date.parse('2026-12-28T23:15:05.000Z');
+  for (const [devId, hostId] of [
+    ['stackchan', 'stackchan-cloud'],
+    ['stackchan-dell-7400', 'home-dell-7400-copilot'],
+    ['stackchan-home-pc', 'home-copilot'],
+  ]) {
+    const hb = await recordDeviceHeartbeat(store, {
+      hostId,
+      now: nowMs,
+      body: {
+        deviceId: devId,
+        displayName: devId,
+        kind: 'stackchan',
+        role: devId === 'stackchan' ? 'device' : 'relay',
+        commandResults: [{
+          commandId: `cmd_diag_${devId}`,
+          action: 'get_diagnostics',
+          ok: true,
+          completedAt: '2026-12-28T23:15:00.000Z',
+          diagnostics: { recentLogs: makeLogs(devId, 55) },
+        }],
+      },
+    });
+    assert.equal(hb.ok, true);
+  }
+  const rawChunked = await table.getEntity('devices', 'registry');
+  assert.ok(rawChunked.payloadChunkCount >= 2, `expected >=2 chunks, got ${rawChunked.payloadChunkCount}`);
+  assert.equal(rawChunked.payloadJson, '');
+  const snapChunked = await store.getDeviceRegistry();
+  assert.equal(Object.keys(snapChunked.value.devices).length, 3);
+  assert.equal(snapChunked.value.devices['stackchan-dell-7400'].commandResults[0].commandId, 'cmd_diag_stackchan-dell-7400');
+
+  // 3. Stale ETag returns false without corrupting chunked row
+  assert.equal(await store.saveDeviceRegistry(snap1.etag, smallReg), false);
+
+  // 4. Shrinking back <=28K returns cleanly to inline and Replace removes stale payloadChunk* fields
+  assert.equal(await store.saveDeviceRegistry(snapChunked.etag, smallReg), true);
+  const rawShrunk = await table.getEntity('devices', 'registry');
+  assert.equal(rawShrunk.payloadChunkCount, undefined);
+  assert.equal(rawShrunk.payloadChunk0, undefined);
+  assert.deepEqual((await store.getDeviceRegistry()).value, smallReg);
+
+  // 5. Ultra-large >336K JSON row offloads to Blob, reads back identically, and cleans up orphan blob on CAS conflict
+  const snapBeforeBlob = await store.getDeviceRegistry();
+  const hugeReg = { devices: { giant: { deviceId: 'giant', blobPad: 'z'.repeat(350_000) } } };
+  assert.equal(await store.saveDeviceRegistry(snapBeforeBlob.etag, hugeReg), true);
+  assert.equal(blobs.size, 1);
+  const rawBlob = await table.getEntity('devices', 'registry');
+  assert.ok(rawBlob.payloadBlobKey.startsWith('json-rows/devices/registry/'));
+  const snapBlob = await store.getDeviceRegistry();
+  assert.equal(snapBlob.value.devices.giant.blobPad.length, 350_000);
+
+  // Conflicting write in Blob mode must delete its uncommitted blob and return false
+  assert.equal(await store.saveDeviceRegistry(snapBeforeBlob.etag, hugeReg), false);
+  assert.equal(blobs.size, 1, 'uncommitted orphan blob should be deleted on CAS 412');
+
+  // Missing Blob for an existing Table row must fail closed instead of returning an empty registry
+  blobs.clear();
+  await assert.rejects(() => store.getDeviceRegistry(), /blob payload is missing/);
+});
+
 
 

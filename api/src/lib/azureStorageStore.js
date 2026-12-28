@@ -23,7 +23,7 @@ const { AzureLedgerPageCache } = require('./ledgerSnapshotCache');
 const { getRow } = require('./tablePagination');
 const { CLAIM_HOST_FIELDS, workOrderClaimFields, claimFence } = require('./workOrderClaim');
 const { toolTelemetryProjection } = require('./toolTelemetry');
-const { packMessagePayloadForTable, packSessionPayloadForTable, unpackMessagePayloadFromTable } = require('./tablePayload');
+const { packMessagePayloadForTable, packSessionPayloadForTable, unpackMessagePayloadFromTable, prepareJsonRowPayload, readJsonRowPayload } = require('./tablePayload');
 const {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
   invalidateWakeCheckpoint, pendingLeaseCompare, readPersistedHost, readHostCordon, nextHostCordon, updateHostLag, sanitizeHostCapabilities,
@@ -48,19 +48,20 @@ class AzureStorageStore {
   async _getJsonRow({ partitionKey, rowKey }, label) {
     await this._ensureInit();
     try {
-      const { etag, payloadJson } = await this.sessionsTable.getEntity(partitionKey, rowKey);
-      if (!etag || etag === '*') throw new Error(`${label} require a storage ETag.`);
-      return { etag, value: JSON.parse(payloadJson) };
+      const entity = await this.sessionsTable.getEntity(partitionKey, rowKey);
+      if (!entity.etag || entity.etag === '*') throw new Error(`${label} require a storage ETag.`);
+      return { etag: entity.etag, value: JSON.parse(await readJsonRowPayload(entity, this.blobContainer, label)) };
     } catch (error) { if (error.statusCode === 404) return null; throw error; }
   }
   async _saveJsonRow(rowKeyObj, expectedEtag, value) {
     await this._ensureInit();
-    const row = { ...rowKeyObj, payloadJson: JSON.stringify(value) };
+    const { fields, cleanupBlob } = await prepareJsonRowPayload(rowKeyObj, value, this.blobContainer);
+    const row = { ...rowKeyObj, ...fields };
     try {
       if (expectedEtag === undefined) await this.sessionsTable.createEntity(row);
       else await this.sessionsTable.updateEntity(row, 'Replace', { etag: expectedEtag });
       return true;
-    } catch (error) { if (error.statusCode === (expectedEtag === undefined ? 409 : 412)) return false; throw error; }
+    } catch (error) { await cleanupBlob(); if (error.statusCode === (expectedEtag === undefined ? 409 : 412)) return false; throw error; }
   }
   getBrandingSettings() { return this._getJsonRow(BRANDING_ROW, 'Branding settings'); }
   saveBrandingSettings(expectedEtag, value) { return this._saveJsonRow(BRANDING_ROW, expectedEtag, value); }
