@@ -6,8 +6,19 @@ const STREAMING_COALESCE_MIN_CHARS = 24;
 const STREAMING_COALESCE_MAX_CHARS = 90;
 
 export const VOICE_TURN_PROMPT_PREFIX =
-  '[StackChan 语音对话] 请保持正常思考深度，但回复请用自然口语、直接给结论（优先 1~3 句，避免长列表、表格和 Markdown 格式）；如需展示长内容请简述要点并提示在网页端查看。'
+  '[StackChan 语音对话] 请保持正常思考深度，但回复请用自然口语、直接给结论（优先 1~3 句，避免长列表、表格和 Markdown 格式）；调用工具排查期间不要输出中间进度或英文过程说明，直接静默执行工具，最后只输出最终口语结论；如需展示长内容请简述要点并提示在网页端查看。'
   + '（本机内置免等待语音口令：声纹「记住我的声音，我是XXX / 开启声纹过滤 / 关闭声纹过滤 / 清空声纹」、控制「大声点 / 小声点 / 换个音色 / 看我 / 回正 / 暂停 / 继续 / 闭嘴 / 新开对话 / 玩狼人杀 / 你会哪些口令」，用户询问用法时可直接告知。）';
+
+export function isRealToolExecutionEvent(ev) {
+  if (!ev || typeof ev !== 'object') return false;
+  if (Number(ev.totalCount) > 0 || Number(ev.activeCount) > 0) return true;
+  const phase = String(ev.phase || '').trim().toLowerCase();
+  if (phase === 'start' || phase === 'finish') return true;
+  if (String(ev.name || '').trim()) return true;
+  const label = String(ev.label || '').trim();
+  if (/(?:^|：|:)\s*正在调用\s+\S/.test(label)) return true;
+  return false;
+}
 
 export function buildVoiceTurnPrompt(
   transcript,
@@ -110,6 +121,7 @@ export function createStreamingSpeaker({
   let epochRawReceived = 0;
   let epochFullText = '';
   let missedPrefix = false;
+  let suppressMidTurnStreaming = false;
   let pendingRaw = '';
   let startedTts = false;
   let stoppedTts = false;
@@ -209,7 +221,7 @@ export function createStreamingSpeaker({
         while (true) {
           if (effectiveSignal.aborted || device?.conn?.readyState !== 'open') break;
           if (queue.length === 0) {
-            if (finishing) break;
+            if (finishing || suppressMidTurnStreaming) break;
             await new Promise((resolve) => {
               const onAbort = () => {
                 if (wakeWorker === finishWait) {
@@ -236,7 +248,7 @@ export function createStreamingSpeaker({
           inFlightCount += 1;
           try {
             const prepared = await item.prep;
-            if (effectiveSignal.aborted || device?.conn?.readyState !== 'open') break;
+            if (suppressMidTurnStreaming || effectiveSignal.aborted || device?.conn?.readyState !== 'open') break;
             ensureTtsStarted();
             device.conn.sendJson(buildTtsState('sentence_start', item.sentence));
             if (prepared.error) {
@@ -258,11 +270,14 @@ export function createStreamingSpeaker({
           }
         }
       } finally {
-        if (startedTts && (finishing || effectiveSignal.aborted || device?.conn?.readyState !== 'open')) {
+        if (startedTts && (finishing || suppressMidTurnStreaming || effectiveSignal.aborted || device?.conn?.readyState !== 'open')) {
           if (!effectiveSignal.aborted && device?.conn?.readyState === 'open') {
             await pacer.drain(effectiveSignal);
           }
           ensureTtsStopped();
+          if (suppressMidTurnStreaming && !finishing && !effectiveSignal.aborted && device?.conn?.readyState === 'open') {
+            hardwareCtrl?.setFeedbackState?.(device, 'thinking');
+          }
         }
       }
     })();
@@ -334,18 +349,31 @@ export function createStreamingSpeaker({
     return added;
   }
 
-  function pushDelta({ delta = '', textEpoch = activeEpoch, textEnd = null } = {}) {
-    if (finishing || missedPrefix || effectiveSignal.aborted) return;
+  function suppressStreaming() {
+    suppressMidTurnStreaming = true;
+    pendingRaw = '';
+    coalesceBuf = '';
+    queue.length = 0;
+    notifyWorker();
+  }
+
+  function notifyTool(ev) {
+    if (finishing || effectiveSignal.aborted) return;
+    if (!isRealToolExecutionEvent(ev)) return;
+    suppressStreaming();
+  }
+
+  function pushDelta({ delta = '', textEpoch = activeEpoch, textEnd = null, archivedText = undefined } = {}) {
+    if (finishing || missedPrefix || suppressMidTurnStreaming || effectiveSignal.aborted) return;
     const nextEpoch = Number.isFinite(Number(textEpoch)) ? Number(textEpoch) : activeEpoch;
-    if (nextEpoch !== activeEpoch) {
-      // Flush any finished text from the prior epoch before switching
-      if (pendingRaw.trim() || coalesceBuf) {
-        enqueueRawChunk(pendingRaw, { flush: true });
-      }
-      pendingRaw = '';
+    if (nextEpoch !== activeEpoch || archivedText !== undefined) {
+      // A textEpoch advance / archivedText reset signals multi-step tool commentary;
+      // discard intermediate buffered text instead of speaking it and defer TTS until turn completion.
       epochRawReceived = 0;
       epochFullText = '';
       activeEpoch = nextEpoch;
+      suppressStreaming();
+      return;
     }
     if (typeof delta !== 'string' || !delta) return;
     if (epochRawReceived === 0 && Number.isFinite(Number(textEnd)) && Number(textEnd) > delta.length) {
@@ -369,16 +397,17 @@ export function createStreamingSpeaker({
 
   async function finish(finalContent, { fallbackSpeak } = {}) {
     const hasStreamedAny = startedTts || queue.length > 0 || inFlightCount > 0 || spokenSentences > 0 || Boolean(coalesceBuf);
-    if (!hasStreamedAny) {
+    if (!hasStreamedAny || suppressMidTurnStreaming) {
       finishing = true;
       notifyWorker();
       if (workerPromise) await workerPromise;
+      ensureTtsStopped();
       detachExternalAbort();
       if (!effectiveSignal.aborted && typeof fallbackSpeak === 'function') {
         const res = await fallbackSpeak(finalContent);
         return { streamed: false, ...(res || {}) };
       }
-      return { streamed: false, spokenSentences: 0, sentPackets: 0 };
+      return { streamed: false, spokenSentences, sentPackets };
     }
 
     const cleanFinal = String(finalContent || '');
@@ -421,9 +450,10 @@ export function createStreamingSpeaker({
 
   return {
     pushDelta,
+    notifyTool,
     finish,
     abort,
-    hasStreamed: () => startedTts || queue.length > 0 || inFlightCount > 0 || spokenSentences > 0,
+    hasStreamed: () => !suppressMidTurnStreaming && (startedTts || queue.length > 0 || inFlightCount > 0 || spokenSentences > 0),
   };
 }
 
@@ -461,6 +491,7 @@ export async function runStreamingTurnReply({
   const deltaSub = typeof hubClient.subscribeTurnDeltas === 'function'
     ? await hubClient.subscribeTurnDeltas(sessionId, turnId, {
       onDelta: (ev) => streamingSpeaker.pushDelta(ev),
+      onTool: (ev) => streamingSpeaker.notifyTool(ev),
       signal,
     })
     : null;
