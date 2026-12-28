@@ -54,8 +54,9 @@ test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids fa
   assert.equal(parseLayer1VoiceCommand('音量加减键在哪', deps).matched, false);
 
   const catalog = getVoiceCommandCatalog();
-  assert.equal(catalog.layer1.length, 9);
+  assert.equal(catalog.layer1.length, 10);
   assert.ok(catalog.layer1.some((c) => c.id === 'media'));
+  assert.ok(catalog.layer1.some((c) => c.id === 'voiceprint'));
   assert.ok(catalog.layer2.length >= 1);
 });
 
@@ -495,4 +496,79 @@ test('executeLayer1VoiceCommand handles gaze commands and hardwareCtrl syncs gaz
     .map((m) => m.payload.params.arguments);
   assert.ok(headCalls.some((a) => a.yaw === 35 && a.pitch === 28), 'speakToDevice pan on MCP device must route via set_head_angles with target pitch');
   assert.equal(sentBin.length, 0, 'MCP device must not receive binary CONTROL_MOTION frames for pan');
+});
+
+test('parseLayer1VoiceCommand and executeLayer1VoiceCommand handle voiceprint commands and buildVoiceTurnPrompt formats speakerName', async () => {
+  const { buildVoiceTurnPrompt, VOICE_TURN_PROMPT_PREFIX } = await import('../src/streamingSpeaker.mjs');
+
+  assert.deepEqual(parseLayer1VoiceCommand('记住我的声音，我是主人'), {
+    matched: true, command: 'voiceprint', type: 'voiceprint', action: 'enroll', name: '主人',
+  });
+  assert.deepEqual(parseLayer1VoiceCommand('录入声纹叫我小明。'), {
+    matched: true, command: 'voiceprint', type: 'voiceprint', action: 'enroll', name: '小明',
+  });
+  assert.deepEqual(parseLayer1VoiceCommand('开启声纹过滤'), {
+    matched: true, command: 'voiceprint', type: 'voiceprint', action: 'gate', policy: 'enrolled_only',
+  });
+  assert.deepEqual(parseLayer1VoiceCommand('关闭声纹过滤'), {
+    matched: true, command: 'voiceprint', type: 'voiceprint', action: 'gate', policy: 'tag',
+  });
+  assert.deepEqual(parseLayer1VoiceCommand('清空声纹'), {
+    matched: true, command: 'voiceprint', type: 'voiceprint', action: 'clear',
+  });
+  assert.equal(parseLayer1VoiceCommand('帮我介绍一下声纹识别的原理').matched, false);
+
+  const calls = [];
+  const spoken = [];
+  const device = { conn: { sendJson() {} } };
+  const speakStub = async (_d, text) => { spoken.push(text); };
+  const fakeStore = {
+    async enroll(name, wav) {
+      calls.push(['enroll', name, wav?.length || 0]);
+      if (!wav || wav.length < 10) return { ok: false, reason: 'too_short' };
+      return { ok: true, profile: { name } };
+    },
+    setGatePolicy(policy) { calls.push(['gate', policy]); return { ok: true, gatePolicy: policy }; },
+    clearProfiles() { calls.push(['clear']); return { ok: true }; },
+  };
+
+  assert.equal(await executeLayer1VoiceCommand(
+    { type: 'voiceprint', action: 'enroll', name: '主人' },
+    { device, speakerProfiles: fakeStore, lastUplinkWav: Buffer.alloc(64), speakToDevice: speakStub },
+  ), true);
+  assert.equal(await executeLayer1VoiceCommand(
+    { type: 'voiceprint', action: 'enroll', name: '主人' },
+    { device, speakerProfiles: fakeStore, lastUplinkWav: Buffer.alloc(4), speakToDevice: speakStub },
+  ), true);
+  assert.equal(await executeLayer1VoiceCommand(
+    { type: 'voiceprint', action: 'gate', policy: 'enrolled_only' },
+    { device, speakerProfiles: fakeStore, speakToDevice: speakStub },
+  ), true);
+  assert.equal(await executeLayer1VoiceCommand(
+    { type: 'voiceprint', action: 'clear' },
+    { device, speakerProfiles: fakeStore, speakToDevice: speakStub },
+  ), true);
+
+  assert.deepEqual(calls, [
+    ['enroll', '主人', 64],
+    ['enroll', '主人', 4],
+    ['gate', 'enrolled_only'],
+    ['clear'],
+  ]);
+  assert.equal(spoken[0], '已记住主人的声音啦。');
+  assert.match(spoken[1], /太短/);
+  assert.match(spoken[2], /开启声纹过滤/);
+  assert.equal(spoken[3], '已清空本地声纹库。');
+
+  assert.equal(
+    buildVoiceTurnPrompt('你好', { speakerName: '' }),
+    `${VOICE_TURN_PROMPT_PREFIX}\n\n用户语音：你好`,
+  );
+  assert.equal(
+    buildVoiceTurnPrompt('今天天气怎么样', { speakerName: '主人' }),
+    `${VOICE_TURN_PROMPT_PREFIX}\n\n用户语音（说话人：主人）：今天天气怎么样`,
+  );
+  const multi = buildVoiceTurnPrompt('你好', { speakerCount: 2, formattedText: '[说话人1] 你好\n[说话人2] 嗯', speakerName: '主人' });
+  assert.match(multi, /\(主说话人：主人\)/);
+  assert.match(multi, /\[说话人1\] 你好/);
 });

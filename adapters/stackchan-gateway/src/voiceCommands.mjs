@@ -29,6 +29,7 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'switch_voice', title: '切换音色', examples: Object.freeze(['换个音色', '换男声', '换女声']) }),
     Object.freeze({ id: 'set_volume', title: '调节音量', examples: Object.freeze(['大声点', '小声点', '音量调到50', '静音']) }),
     Object.freeze({ id: 'gaze', title: '头部朝向', examples: Object.freeze(['看我', '抬头一点', '低头一点', '回正']) }),
+    Object.freeze({ id: 'voiceprint', title: '声纹管理', examples: Object.freeze(['记住我的声音，我是主人', '开启声纹过滤', '关闭声纹过滤', '清空声纹']) }),
     Object.freeze({ id: 'werewolf_control', title: '狼人杀模式', examples: Object.freeze(['玩狼人杀', '退出狼人杀']) }),
   ]),
   layer2: Object.freeze([
@@ -143,10 +144,24 @@ export function parseLayer1VoiceCommand(transcript, {
     if (/^(?:回正|头回正|看前面|正视前方)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'gaze', type: 'gaze', action: 'reset' };
     }
+    if (/^(?:清空声纹|忘记所有声纹|删除所有声纹)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'voiceprint', type: 'voiceprint', action: 'clear' };
+    }
+    if (/^(?:开启声纹过滤|只听熟人|只响应已注册声纹)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'voiceprint', type: 'voiceprint', action: 'gate', policy: 'enrolled_only' };
+    }
+    if (/^(?:关闭声纹过滤|听所有人|关闭熟人模式)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'voiceprint', type: 'voiceprint', action: 'gate', policy: 'tag' };
+    }
     if (typeof parseStageVoiceControl === 'function') {
       const stageCmd = parseStageVoiceControl(cleaned);
       if (stageCmd?.matched) return { matched: true, command: 'stage_control', action: stageCmd.action };
     }
+  }
+
+  const enrollMatch = cleaned.match(/^(?:记住我的声音|录入声纹|注册声纹)[，,、\s]*(?:我是|我叫|叫我)?([^\s，,。！？!?.]{1,16})[。！？!?.]*$/u);
+  if (enrollMatch && enrollMatch[1]) {
+    return { matched: true, command: 'voiceprint', type: 'voiceprint', action: 'enroll', name: enrollMatch[1].trim() };
   }
 
   if (typeof parseSpeechVoiceCommand === 'function') {
@@ -176,6 +191,8 @@ export async function executeLayer1VoiceCommand(cmd, {
   sessionRouter,
   hubClient,
   speakerGaze,
+  speakerProfiles,
+  lastUplinkWav,
   getSpeechProvider,
   getSpeechVoice,
   setSpeechProvider,
@@ -308,6 +325,40 @@ export async function executeLayer1VoiceCommand(cmd, {
       if (cmd.action === 'reset') {
         speakerGaze.resetTarget(device.id);
         await speakToDevice(device, '好，已经回正了。', { emotion: 'happy', signal });
+        return true;
+      }
+      return false;
+    }
+    case 'voiceprint': {
+      if (!speakerProfiles) {
+        await speakToDevice(device, '当前暂不支持声纹功能。', { emotion: 'neutral', signal });
+        return true;
+      }
+      if (cmd.action === 'enroll') {
+        if (!lastUplinkWav || lastUplinkWav.length === 0) {
+          await speakToDevice(device, '刚才的音频太短，请靠近麦克风再说一遍。', { emotion: 'neutral', signal });
+          return true;
+        }
+        const res = await speakerProfiles.enroll(cmd.name, lastUplinkWav);
+        if (res?.ok) {
+          await speakToDevice(device, `已记住${res.profile?.name || cmd.name}的声音啦。`, { emotion: 'happy', signal });
+        } else {
+          await speakToDevice(device, '刚才的音频太短或不够清晰，请靠近麦克风再说一遍。', { emotion: 'neutral', signal });
+        }
+        return true;
+      }
+      if (cmd.action === 'clear') {
+        speakerProfiles.clearProfiles();
+        await speakToDevice(device, '已清空本地声纹库。', { emotion: 'happy', signal });
+        return true;
+      }
+      if (cmd.action === 'gate') {
+        const res = speakerProfiles.setGatePolicy(cmd.policy);
+        const ok = res?.ok !== false;
+        const confirm = ok
+          ? (cmd.policy === 'enrolled_only' ? '已开启声纹过滤，只响应已注册的熟人声音。' : '已关闭声纹过滤，恢复响应所有人声音。')
+          : `设置声纹过滤失败：${res?.error || '未知错误'}`;
+        await speakToDevice(device, confirm, { emotion: ok ? 'happy' : 'sad', signal });
         return true;
       }
       return false;

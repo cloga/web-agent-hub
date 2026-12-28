@@ -305,6 +305,7 @@ export function createGatewayHttpHandler({
   emoteMove,
   moveHead,
   setLed,
+  speakerProfiles = null,
   onVisionUpload,
   checkStageAuth,
   checkControlAuth,
@@ -368,6 +369,11 @@ export function createGatewayHttpHandler({
         if (method === 'GET' && pathname === '/control/mode') return sendJson(res, 200, { ok: true, mode: getPipelineMode(), modes: pipelineModes });
         if (method === 'GET' && pathname === '/control/werewolf') return sendJson(res, 200, werewolf.getState());
         if (method === 'GET' && pathname === '/control/stage') return sendJson(res, 200, stage.getState());
+        if (method === 'GET' && pathname === '/control/voiceprints') {
+          return sendJson(res, 200, speakerProfiles
+            ? { ok: true, gatePolicy: speakerProfiles.getGatePolicy(), profiles: speakerProfiles.listProfiles() }
+            : { ok: true, gatePolicy: 'off', profiles: [] });
+        }
         if (method === 'POST') {
           const body = await readJsonBody(req);
           const handlers = {
@@ -384,6 +390,26 @@ export function createGatewayHttpHandler({
             '/control/speech': () => setSpeechProvider(body.provider),
             '/control/photo': () => capturePhoto(body),
             '/control/emote': () => emoteMove(body),
+            '/control/voiceprints': () => {
+              if (!speakerProfiles) return { ok: false, error: 'Speaker profiles unsupported.' };
+              if (body.action === 'clear') {
+                const r = speakerProfiles.clearProfiles();
+                return { ok: true, ...(r && typeof r === 'object' ? r : {}), gatePolicy: speakerProfiles.getGatePolicy(), profiles: speakerProfiles.listProfiles() };
+              }
+              if (body.action === 'delete') {
+                const r = speakerProfiles.deleteProfile(body.name || body.id || '');
+                return { ...(r && typeof r === 'object' ? r : { ok: Boolean(r) }), gatePolicy: speakerProfiles.getGatePolicy(), profiles: speakerProfiles.listProfiles() };
+              }
+              if (body.gatePolicy !== undefined) {
+                try {
+                  const r = speakerProfiles.setGatePolicy(body.gatePolicy);
+                  return { ...(r && typeof r === 'object' ? r : { ok: true }), gatePolicy: speakerProfiles.getGatePolicy(), profiles: speakerProfiles.listProfiles() };
+                } catch (err) {
+                  return { ok: false, error: err?.message || 'Invalid gatePolicy.' };
+                }
+              }
+              return { ok: false, error: 'Expected gatePolicy or action (delete|clear).' };
+            },
             '/control/werewolf/bind': () => (bindWerewolf || werewolf.bindGame)(body.gameId, {
               autoStep: body.autoStep,
               seedExisting: body.seedExisting,

@@ -1,0 +1,296 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+export const DEFAULT_VOICEPRINT_MIN_SCORE = 0.78;
+export const DEFAULT_VOICEPRINT_MIN_RMS = 120;
+
+const BAND_COUNT = 16;
+const MIN_FREQ_HZ = 120;
+const MAX_FREQ_HZ = 6800;
+const MIN_VOICED_FRAMES = 4;
+const MAX_ANALYZED_FRAMES = 160;
+const MAX_PROFILES = 20;
+const MAX_NAME_LENGTH = 32;
+const VALID_GATE_POLICIES = new Set(['tag', 'enrolled_only']);
+
+const filterbankCache = new Map();
+const hannCache = new Map();
+
+const hzToMel = (hz) => 2595 * Math.log10(1 + hz / 700);
+const melToHz = (mel) => 700 * (10 ** (mel / 2595) - 1);
+
+function getHannWindow(frameSize) {
+  let win = hannCache.get(frameSize);
+  if (!win) {
+    win = new Float64Array(frameSize);
+    const denom = Math.max(1, frameSize - 1);
+    for (let i = 0; i < frameSize; i += 1) win[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / denom));
+    hannCache.set(frameSize, win);
+  }
+  return win;
+}
+
+function getGoertzelBank(sampleRate) {
+  let bank = filterbankCache.get(sampleRate);
+  if (bank) return bank;
+  const minMel = hzToMel(MIN_FREQ_HZ);
+  const maxMel = hzToMel(Math.max(MIN_FREQ_HZ + 100, Math.min(MAX_FREQ_HZ, sampleRate * 0.45)));
+  const step = (maxMel - minMel) / BAND_COUNT;
+  bank = [];
+  for (let b = 0; b < BAND_COUNT; b += 1) {
+    // Two sub-band probes per mel band capture narrow harmonics without losing speed.
+    const f1 = melToHz(minMel + (b + 0.3) * step);
+    const f2 = melToHz(minMel + (b + 0.7) * step);
+    bank.push([2 * Math.cos((2 * Math.PI * f1) / sampleRate), 2 * Math.cos((2 * Math.PI * f2) / sampleRate)]);
+  }
+  filterbankCache.set(sampleRate, bank);
+  return bank;
+}
+
+function goertzelPower(frame, coeff) {
+  let s1 = 0;
+  let s2 = 0;
+  for (let i = 0; i < frame.length; i += 1) {
+    const s0 = frame[i] + coeff * s1 - s2;
+    s2 = s1;
+    s1 = s0;
+  }
+  const power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+  return power > 0 ? power : 0;
+}
+
+function l2Normalize(vec) {
+  let sumSq = 0;
+  for (let i = 0; i < vec.length; i += 1) sumSq += vec[i] * vec[i];
+  const norm = Math.sqrt(sumSq);
+  return Number.isFinite(norm) && norm > 0 ? vec.map((v) => v / norm) : vec.map(() => 0);
+}
+
+function stripWavHeader(buffer) {
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
+  if (buf.length >= 44 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WAVE') {
+    return buf.subarray(44);
+  }
+  return buf;
+}
+
+export function cosineSimilarity(vecA, vecB) {
+  if (!Array.isArray(vecA) || !Array.isArray(vecB) || vecA.length === 0 || vecA.length !== vecB.length) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < vecA.length; i += 1) {
+    const a = Number(vecA[i]);
+    const b = Number(vecB[i]);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
+    dot += a * b;
+    normA += a * a;
+    normB += b * b;
+  }
+  if (normA <= 0 || normB <= 0) return 0;
+  return Math.max(-1, Math.min(1, dot / (Math.sqrt(normA) * Math.sqrt(normB))));
+}
+
+export function extractSpectralVoiceprint(pcm16Buffer, { sampleRate = 16000 } = {}) {
+  const safeRate = Math.max(8000, Math.floor(Number(sampleRate) || 16000));
+  const raw = stripWavHeader(pcm16Buffer);
+  const totalSamples = Math.floor(raw.length / 2);
+  const frameSize = Math.max(32, Math.round(safeRate * 0.025));
+  const hopSize = Math.max(16, Math.floor(frameSize / 2));
+
+  if (totalSamples < frameSize) {
+    let sumSq = 0;
+    for (let i = 0; i < totalSamples; i += 1) { const s = raw.readInt16LE(i * 2); sumSq += s * s; }
+    return { ok: false, embedding: null, rms: totalSamples > 0 ? Math.round(Math.sqrt(sumSq / totalSamples)) : 0, voicedFrames: 0 };
+  }
+
+  const totalFrames = Math.floor((totalSamples - frameSize) / hopSize) + 1;
+  const frameStep = totalFrames > MAX_ANALYZED_FRAMES ? Math.max(1, Math.floor(totalFrames / MAX_ANALYZED_FRAMES)) : 1;
+  const hann = getHannWindow(frameSize);
+  const bank = getGoertzelBank(safeRate);
+  const windowed = new Float64Array(frameSize);
+  const frameLogBands = new Float64Array(BAND_COUNT);
+  const sumBands = new Float64Array(BAND_COUNT);
+  const sumSqBands = new Float64Array(BAND_COUNT);
+  let voicedFrames = 0;
+  let voicedRmsSum = 0;
+  let allRmsSum = 0;
+  let evaluatedFrames = 0;
+
+  for (let f = 0; f < totalFrames; f += frameStep) {
+    const startSample = f * hopSize;
+    let sumSq = 0;
+    for (let i = 0; i < frameSize; i += 1) { const s = raw.readInt16LE((startSample + i) * 2); sumSq += s * s; }
+    const frameRms = Math.sqrt(sumSq / frameSize);
+    allRmsSum += frameRms;
+    evaluatedFrames += 1;
+    if (frameRms < DEFAULT_VOICEPRINT_MIN_RMS) continue;
+
+    voicedFrames += 1;
+    voicedRmsSum += frameRms;
+    const invRms = 1 / frameRms;
+    for (let i = 0; i < frameSize; i += 1) windowed[i] = raw.readInt16LE((startSample + i) * 2) * invRms * hann[i];
+
+    let frameMean = 0;
+    for (let b = 0; b < BAND_COUNT; b += 1) {
+      const power = 0.5 * (goertzelPower(windowed, bank[b][0]) + goertzelPower(windowed, bank[b][1]));
+      frameLogBands[b] = Math.log(1e-6 + power / (frameSize * frameSize));
+      frameMean += frameLogBands[b];
+    }
+    frameMean /= BAND_COUNT;
+    for (let b = 0; b < BAND_COUNT; b += 1) {
+      const centered = frameLogBands[b] - frameMean;
+      sumBands[b] += centered;
+      sumSqBands[b] += centered * centered;
+    }
+  }
+
+  if (voicedFrames < MIN_VOICED_FRAMES) {
+    const avgRms = voicedFrames > 0 ? voicedRmsSum / voicedFrames : (evaluatedFrames > 0 ? allRmsSum / evaluatedFrames : 0);
+    return { ok: false, embedding: null, rms: Math.round(avgRms), voicedFrames };
+  }
+
+  const rawVec = new Array(BAND_COUNT * 2);
+  for (let b = 0; b < BAND_COUNT; b += 1) {
+    const mean = sumBands[b] / voicedFrames;
+    rawVec[b] = mean;
+    rawVec[BAND_COUNT + b] = Math.sqrt(Math.max(0, sumSqBands[b] / voicedFrames - mean * mean));
+  }
+  return { ok: true, embedding: l2Normalize(rawVec), rms: Math.round(voicedRmsSum / voicedFrames), voicedFrames };
+}
+
+const sanitizeProfile = ({ id, name, samples, updatedAt }) => ({ id, name, samples, updatedAt });
+
+export function createSpeakerProfileStore({
+  storePath = '', gatePolicy = undefined, minScore = DEFAULT_VOICEPRINT_MIN_SCORE,
+  minRms = DEFAULT_VOICEPRINT_MIN_RMS, externalExtractor = null, logger = console,
+} = {}) {
+  const safeStorePath = typeof storePath === 'string' ? storePath.trim() : '';
+  const safeMinScore = Number.isFinite(Number(minScore)) ? Number(minScore) : DEFAULT_VOICEPRINT_MIN_SCORE;
+  const safeMinRms = Number.isFinite(Number(minRms)) ? Number(minRms) : DEFAULT_VOICEPRINT_MIN_RMS;
+  const hasExplicitGate = gatePolicy !== undefined && gatePolicy !== null && gatePolicy !== '';
+  let activeGatePolicy = VALID_GATE_POLICIES.has(gatePolicy) ? gatePolicy : 'tag';
+  let profiles = [];
+
+  if (safeStorePath && existsSync(safeStorePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(safeStorePath, 'utf8'));
+      if (!hasExplicitGate && VALID_GATE_POLICIES.has(parsed?.gatePolicy)) {
+        activeGatePolicy = parsed.gatePolicy;
+      }
+      const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.profiles) ? parsed.profiles : []);
+      profiles = list
+        .filter((p) => p && typeof p.id === 'string' && typeof p.name === 'string' && Array.isArray(p.embedding) && p.embedding.length > 0)
+        .slice(0, MAX_PROFILES)
+        .map((p) => ({
+          id: p.id, name: p.name, embedding: l2Normalize(p.embedding.map(Number)),
+          samples: Math.max(1, Math.floor(Number(p.samples) || 1)),
+          updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString(),
+        }));
+    } catch (err) {
+      logger?.warn?.(`[speaker-profile] failed to load ${safeStorePath}: ${err.message}`);
+      profiles = [];
+    }
+  }
+
+  function persist() {
+    if (!safeStorePath) return;
+    const dir = dirname(safeStorePath);
+    if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
+    const tmpPath = `${safeStorePath}.tmp`;
+    writeFileSync(tmpPath, JSON.stringify({ version: 1, gatePolicy: activeGatePolicy, profiles }, null, 2), 'utf8');
+    renameSync(tmpPath, safeStorePath);
+  }
+
+  const extract = (pcm16Buffer, sampleRate) => (
+    typeof externalExtractor === 'function'
+      ? externalExtractor(pcm16Buffer, { sampleRate })
+      : extractSpectralVoiceprint(pcm16Buffer, { sampleRate })
+  );
+
+  return {
+    listProfiles: () => profiles.map(sanitizeProfile),
+    getGatePolicy: () => activeGatePolicy,
+    setGatePolicy(policy) {
+      if (!VALID_GATE_POLICIES.has(policy)) throw new Error(`Invalid gatePolicy "${policy}". Expected "tag" or "enrolled_only".`);
+      activeGatePolicy = policy;
+      persist();
+      return activeGatePolicy;
+    },
+
+    async enroll(name, pcm16Buffer, { sampleRate = 16000 } = {}) {
+      const cleanName = typeof name === 'string' ? name.trim() : '';
+      if (!cleanName || cleanName.length > MAX_NAME_LENGTH) return { ok: false, error: `Name must be 1..${MAX_NAME_LENGTH} characters.` };
+      const extracted = await extract(pcm16Buffer, sampleRate);
+      if (!extracted?.ok || !Array.isArray(extracted.embedding) || extracted.embedding.length === 0) {
+        return { ok: false, error: 'insufficient_voiced_audio', rms: Number(extracted?.rms) || 0, voicedFrames: Number(extracted?.voicedFrames) || 0 };
+      }
+      const newEmb = l2Normalize(extracted.embedding.map(Number));
+      const now = new Date().toISOString();
+      const existing = profiles.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
+      if (existing) {
+        const sameDim = existing.embedding.length === newEmb.length;
+        const nextSamples = sameDim ? existing.samples + 1 : 1;
+        existing.embedding = sameDim
+          ? l2Normalize(existing.embedding.map((v, idx) => (v * existing.samples + newEmb[idx]) / nextSamples))
+          : newEmb;
+        existing.samples = nextSamples;
+        existing.name = cleanName;
+        existing.updatedAt = now;
+        persist();
+        return { ok: true, profile: sanitizeProfile(existing) };
+      }
+      if (profiles.length >= MAX_PROFILES) return { ok: false, error: `Maximum of ${MAX_PROFILES} profiles reached.` };
+      const created = { id: randomUUID(), name: cleanName, embedding: newEmb, samples: 1, updatedAt: now };
+      profiles.push(created);
+      persist();
+      return { ok: true, profile: sanitizeProfile(created) };
+    },
+
+    deleteProfile(nameOrId) {
+      const key = typeof nameOrId === 'string' ? nameOrId.trim() : '';
+      if (!key) return { ok: true, removed: false };
+      const lower = key.toLowerCase();
+      const idx = profiles.findIndex((p) => p.id === key || p.name.toLowerCase() === lower);
+      if (idx === -1) return { ok: true, removed: false };
+      profiles.splice(idx, 1);
+      persist();
+      return { ok: true, removed: true };
+    },
+
+    clearProfiles() {
+      const count = profiles.length;
+      profiles = [];
+      persist();
+      return { ok: true, count };
+    },
+
+    async identify(pcm16Buffer, { sampleRate = 16000 } = {}) {
+      if (profiles.length === 0) {
+        return { enrolledCount: 0, matched: false, speakerName: '', score: 0, rms: 0, shouldDrop: false, reason: 'no_profiles' };
+      }
+      const extracted = await extract(pcm16Buffer, sampleRate);
+      const rms = Number(extracted?.rms) || 0;
+      if (!extracted?.ok || !Array.isArray(extracted.embedding) || extracted.embedding.length === 0) {
+        return {
+          enrolledCount: profiles.length, matched: false, speakerName: '', score: 0, rms,
+          shouldDrop: activeGatePolicy === 'enrolled_only', reason: rms < safeMinRms ? 'low_rms' : 'below_threshold',
+        };
+      }
+      let bestProfile = profiles[0];
+      let bestScore = -1;
+      for (const profile of profiles) {
+        const sim = cosineSimilarity(extracted.embedding, profile.embedding);
+        if (sim > bestScore) { bestScore = sim; bestProfile = profile; }
+      }
+      const score = Number.isFinite(bestScore) ? bestScore : 0;
+      const matched = score >= safeMinScore && rms >= safeMinRms;
+      return {
+        enrolledCount: profiles.length, matched, speakerName: matched ? bestProfile.name : '',
+        score: Number(score.toFixed(3)), rms, shouldDrop: !matched && activeGatePolicy === 'enrolled_only',
+        reason: matched ? 'matched' : (rms < safeMinRms ? 'low_rms' : 'below_threshold'),
+      };
+    },
+  };
+}
