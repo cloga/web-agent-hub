@@ -1078,7 +1078,7 @@
             <button id="auth-subtab-copilot" type="button" class="auth-subtab-btn active" role="tab" aria-selected="true" data-auth-subtab="copilot">Copilot</button>
             <button id="auth-subtab-github" type="button" class="auth-subtab-btn" role="tab" aria-selected="false" data-auth-subtab="github">GitHub</button>
             <button id="auth-subtab-azure" type="button" class="auth-subtab-btn" role="tab" aria-selected="false" data-auth-subtab="azure">Azure CLI</button>
-            <a href="#capability-vault-panel" class="auth-subtab-btn capability-vault-nav-link hidden">云能力密钥</a>
+            <button id="auth-subtab-vault" type="button" class="auth-subtab-btn hidden" role="tab" aria-selected="false" data-auth-subtab="vault">云能力密钥</button>
           </div>
           <div id="auth-pane-copilot">
             <section id="copilot-auth-panel" class="modal-section auth-settings" tabindex="-1" aria-label="Copilot 账号管理"></section>
@@ -1089,7 +1089,9 @@
           <div id="auth-pane-azure" class="hidden">
             <section id="azure-auth-panel" class="modal-section auth-settings hidden" tabindex="-1" aria-label="Azure CLI 权限治理"></section>
           </div>
-          <section id="capability-vault-panel" class="modal-section auth-settings hidden" tabindex="-1" aria-label="云能力密钥保险箱"></section>
+          <div id="auth-pane-vault" class="hidden">
+            <section id="capability-vault-panel" class="modal-section auth-settings hidden" tabindex="-1" aria-label="云能力密钥保险箱"></section>
+          </div>
         </div>
 
         <div id="tab-panel-passkeys" class="tab-panel hidden">

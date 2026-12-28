@@ -151,16 +151,18 @@ test('4-Tab settings modal HTML & Owner/non-Owner gating structure', () => {
   assert.doesNotMatch(agentsPanelMatch[0], /<details id="admin-add-agent-details"[^>]*\bopen\b/);
   assert.match(agentsPanelMatch[0], /id="agent-onboarding-link"/);
 
-  // Auth tab has 3 subtabs and 3 isolated pane wrappers
+  // Auth tab has 4 subtabs and 4 isolated pane wrappers
   const authPanelMatch = html.match(/<div id="tab-panel-auth"[\s\S]*?<div id="tab-panel-passkeys"/);
   assert.ok(authPanelMatch, '#tab-panel-auth precedes #tab-panel-passkeys');
   assert.match(authPanelMatch[0], /id="admin-auth-subtabs"[^>]*role="tablist"/);
   assert.match(authPanelMatch[0], /id="auth-subtab-copilot"[^>]*data-auth-subtab="copilot"/);
   assert.match(authPanelMatch[0], /id="auth-subtab-github"[^>]*data-auth-subtab="github"/);
   assert.match(authPanelMatch[0], /id="auth-subtab-azure"[^>]*data-auth-subtab="azure"/);
+  assert.match(authPanelMatch[0], /id="auth-subtab-vault"[^>]*data-auth-subtab="vault"/);
   assert.match(authPanelMatch[0], /id="auth-pane-copilot"[\s\S]*?id="copilot-auth-panel"/);
   assert.match(authPanelMatch[0], /id="auth-pane-github" class="hidden"[\s\S]*?id="github-auth-panel"/);
   assert.match(authPanelMatch[0], /id="auth-pane-azure" class="hidden"[\s\S]*?id="azure-auth-panel"/);
+  assert.match(authPanelMatch[0], /id="auth-pane-vault" class="hidden"[\s\S]*?id="capability-vault-panel"/);
 
   // Owner vs non-Owner tab gating & default Copilot account moved out of loadAdminAgents
   assert.match(adminConsoleJs, /els\.tabBtnAuth\?\.classList\.toggle\('hidden',\s*!isOwner\)/);

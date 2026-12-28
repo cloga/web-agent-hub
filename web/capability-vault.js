@@ -59,12 +59,19 @@
   }
 
   const getPanel = () => document.getElementById('capability-vault-panel');
-  const getNavLinks = () => [...document.querySelectorAll('a[href="#capability-vault-panel"]')];
+  const getSubtabBtn = () => document.getElementById('auth-subtab-vault');
 
   function setVisible(visible) {
     const panel = getPanel();
     if (panel) panel.classList.toggle('hidden', !visible);
-    for (const link of getNavLinks()) link.classList.toggle('hidden', !visible);
+    const tabBtn = getSubtabBtn();
+    if (tabBtn) {
+      const wasActive = tabBtn.classList.contains('active');
+      tabBtn.classList.toggle('hidden', !visible);
+      if (!visible && wasActive) {
+        document.getElementById('auth-subtab-copilot')?.click();
+      }
+    }
   }
 
   function resolveFieldSpecs(item) {
@@ -570,18 +577,8 @@
         else refresh();
       }).observe(modal, { attributes: true, attributeFilter: ['class'] });
     }
-    for (const id of ['devices-btn', 'settings-btn', 'tab-btn-auth']) {
+    for (const id of ['devices-btn', 'settings-btn', 'tab-btn-auth', 'auth-subtab-vault']) {
       document.getElementById(id)?.addEventListener('click', () => setTimeout(() => refresh(), 0));
-    }
-    for (const link of getNavLinks()) {
-      link.addEventListener('click', (event) => {
-        event.preventDefault();
-        const panel = getPanel();
-        if (panel && !panel.classList.contains('hidden')) {
-          panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
-          panel.focus();
-        }
-      });
     }
   }
 

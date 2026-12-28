@@ -701,6 +701,7 @@
     authPaneCopilot: document.getElementById('auth-pane-copilot'),
     authPaneGithub: document.getElementById('auth-pane-github'),
     authPaneAzure: document.getElementById('auth-pane-azure'),
+    authPaneVault: document.getElementById('auth-pane-vault'),
     tabPanelPasskeys: document.getElementById('tab-panel-passkeys'),
     agentNameInput: document.getElementById('agent-name-input'),
     agentIdInput: document.getElementById('agent-id-input'),
