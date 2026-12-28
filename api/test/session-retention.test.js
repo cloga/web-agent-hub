@@ -73,21 +73,27 @@ async function setupFixture(t, { hostActiveSessionIds = [] } = {}) {
 test('empty new-chat reuse reuses idle untitled direct chat and skips non-reusable requests', async (t) => {
   const store = await setupFixture(t);
 
-  // First default creation creates a new empty session.
+  // First default creation creates a new empty session defaulting to the repo/workspace name.
   const first = await handleCreateSession(makeReq('alpha', { hostId: 'host-1', workspaceId: 'ws-a' }));
   assert.equal(first.status, 201);
   const sid1 = first.jsonBody.session.sessionId;
-  assert.equal(first.jsonBody.session.title, '新对话');
+  assert.equal(first.jsonBody.session.title, 'Repo A');
 
-  // Second default creation in the same workspace reuses sid1.
+  // Second default creation in the same workspace (with placeholder or repo title) reuses sid1.
   const reused = await handleCreateSession(makeReq('alpha', { hostId: 'host-1', workspaceId: 'ws-a', title: '新对话' }));
   assert.equal(reused.status, 200);
   assert.equal(reused.jsonBody.reused, true);
   assert.equal(reused.jsonBody.session.sessionId, sid1);
 
-  // Different workspace creates a distinct session.
+  const reusedWithRepoTitle = await handleCreateSession(makeReq('alpha', { hostId: 'host-1', workspaceId: 'ws-a', title: 'Repo A' }));
+  assert.equal(reusedWithRepoTitle.status, 200);
+  assert.equal(reusedWithRepoTitle.jsonBody.reused, true);
+  assert.equal(reusedWithRepoTitle.jsonBody.session.sessionId, sid1);
+
+  // Different workspace creates a distinct session defaulting to its own repo name.
   const otherWs = await handleCreateSession(makeReq('alpha', { hostId: 'host-1', workspaceId: 'ws-b' }));
   assert.equal(otherWs.status, 201);
+  assert.equal(otherWs.jsonBody.session.title, 'Repo B');
   assert.notEqual(otherWs.jsonBody.session.sessionId, sid1);
 
   // Custom title, explicit relayOnly mismatch, or reuseEmpty: false do NOT reuse sid1.

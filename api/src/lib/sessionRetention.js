@@ -90,10 +90,32 @@ async function resolveFavoriteLookup(store, memberId, favoriteRecord) {
   return buildFavoriteLookup(loaded);
 }
 
+function resolveDefaultWorkspaceSessionTitle({ workspaceTitle = '', workspacePath = '' } = {}) {
+  const cleanTitle = String(workspaceTitle || '').trim().slice(0, 80);
+  if (cleanTitle) return cleanTitle;
+  const cleanPath = String(workspacePath || '').trim().replace(/[\\/]+$/, '');
+  if (!cleanPath) return '';
+  return (cleanPath.split(/[\\/]/).filter(Boolean).pop() || '').trim().slice(0, 80);
+}
+
+function resolveDirectSessionTitle({ rawTitle = '', workspaceTitle = '', workspacePath = '', isSuperMaster = false } = {}) {
+  const defaultRepoTitle = !isSuperMaster
+    ? resolveDefaultWorkspaceSessionTitle({ workspaceTitle, workspacePath })
+    : '';
+  const defaultTitle = isSuperMaster ? 'Super Master' : (defaultRepoTitle || DEFAULT_EMPTY_SESSION_TITLE);
+  const cleanRaw = typeof rawTitle === 'string' ? rawTitle.trim().slice(0, 80) : '';
+  const title = (!cleanRaw || (!isSuperMaster && cleanRaw === DEFAULT_EMPTY_SESSION_TITLE && defaultRepoTitle))
+    ? defaultTitle
+    : cleanRaw;
+  return { title, defaultTitle };
+}
+
 function isEmptyReusableTitle(session) {
   if (!session || session.titleCustom) return false;
   const title = String(session.title || '').trim();
-  return !title || title === DEFAULT_EMPTY_SESSION_TITLE;
+  if (!title || title === DEFAULT_EMPTY_SESSION_TITLE) return true;
+  const wsTitle = resolveDefaultWorkspaceSessionTitle(session);
+  return Boolean(wsTitle && title === wsTitle);
 }
 
 async function findReusableEmptyDirectSession({
@@ -158,6 +180,7 @@ async function tryReuseEmptyDirectSession({
   dshSessionId = '',
   hasInitialPrefs = false,
   rawSourceSessionId = '',
+  defaultTitle = '',
   favoriteRecord,
 }) {
   if (
@@ -173,7 +196,8 @@ async function tryReuseEmptyDirectSession({
     return null;
   }
   const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
-  if (rawTitle && rawTitle !== DEFAULT_EMPTY_SESSION_TITLE) {
+  const cleanDefault = String(defaultTitle || '').trim();
+  if (rawTitle && rawTitle !== DEFAULT_EMPTY_SESSION_TITLE && (!cleanDefault || rawTitle !== cleanDefault)) {
     return null;
   }
 
@@ -319,6 +343,8 @@ module.exports = {
   DEFAULT_EMPTY_SESSION_TITLE,
   WORKSPACE_RETENTION_ARCHIVE_REASON,
   normalizeWorkspaceBucketKey,
+  resolveDefaultWorkspaceSessionTitle,
+  resolveDirectSessionTitle,
   isRetentionManagedDirectSession,
   buildFavoriteLookup,
   findReusableEmptyDirectSession,
