@@ -23,7 +23,7 @@ const { AzureLedgerPageCache } = require('./ledgerSnapshotCache');
 const { getRow } = require('./tablePagination');
 const { CLAIM_HOST_FIELDS, workOrderClaimFields, claimFence } = require('./workOrderClaim');
 const { toolTelemetryProjection } = require('./toolTelemetry');
-const { packMessagePayloadForTable, packSessionPayloadForTable, unpackMessagePayloadFromTable, prepareJsonRowPayload, readJsonRowPayload } = require('./tablePayload');
+const { packMessagePayloadForTable, packSessionPayloadForTable, unpackMessagePayloadFromTable, readJsonRowPayload, saveJsonRowEntity } = require('./tablePayload');
 const {
   hasPendingLeaseFence, pendingTurnDigest, precedesRunnerEpoch, canReclaimUnsentTurn,
   invalidateWakeCheckpoint, pendingLeaseCompare, readPersistedHost, readHostCordon, nextHostCordon, updateHostLag, sanitizeHostCapabilities,
@@ -55,13 +55,7 @@ class AzureStorageStore {
   }
   async _saveJsonRow(rowKeyObj, expectedEtag, value) {
     await this._ensureInit();
-    const { fields, cleanupBlob } = await prepareJsonRowPayload(rowKeyObj, value, this.blobContainer);
-    const row = { ...rowKeyObj, ...fields };
-    try {
-      if (expectedEtag === undefined) await this.sessionsTable.createEntity(row);
-      else await this.sessionsTable.updateEntity(row, 'Replace', { etag: expectedEtag });
-      return true;
-    } catch (error) { if (error?.statusCode >= 400 && error.statusCode < 500 && error.statusCode !== 408 && error.statusCode !== 429) await cleanupBlob(); if (error?.statusCode === (expectedEtag === undefined ? 409 : 412)) return false; throw error; }
+    return saveJsonRowEntity(this.sessionsTable, rowKeyObj, expectedEtag, value, this.blobContainer);
   }
   getBrandingSettings() { return this._getJsonRow(BRANDING_ROW, 'Branding settings'); }
   saveBrandingSettings(expectedEtag, value) { return this._saveJsonRow(BRANDING_ROW, expectedEtag, value); }

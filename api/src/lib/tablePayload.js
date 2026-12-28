@@ -89,6 +89,45 @@ async function readJsonRowPayload(entity, blobContainer, label = 'JSON row') {
   return unpacked.json;
 }
 
+async function saveJsonRowEntity(table, rowKeyObj, expectedEtag, value, blobContainer) {
+  const conflictStatus = expectedEtag === undefined ? 409 : 412;
+  const { fields, cleanupBlob } = await prepareJsonRowPayload(rowKeyObj, value, blobContainer);
+  const row = { ...rowKeyObj, ...fields };
+  const blobKey = fields.payloadBlobKey || '';
+  try {
+    if (expectedEtag === undefined) await table.createEntity(row);
+    else await table.updateEntity(row, 'Replace', { etag: expectedEtag });
+    return true;
+  } catch (error) {
+    const status = error?.statusCode;
+    if (!blobKey) {
+      if (status === conflictStatus) return false;
+      throw error;
+    }
+    if (status === 400 || status === 413 || (expectedEtag !== undefined && status === 404)) {
+      await cleanupBlob();
+      throw error;
+    }
+    if (status === 409 || status === 412) {
+      // TableClient's retry policy can turn a lost response after a committed write into 409/412.
+      // Read back the live row before ever deleting the candidate Blob.
+      let current = null;
+      let readOk = false;
+      try {
+        current = await table.getEntity(rowKeyObj.partitionKey, rowKeyObj.rowKey);
+        readOk = true;
+      } catch (readErr) {
+        if (readErr?.statusCode === 404) readOk = true;
+      }
+      if (readOk && current?.payloadBlobKey === blobKey) return true;
+      if (readOk) await cleanupBlob();
+      if (status === conflictStatus) return false;
+      throw error;
+    }
+    throw error;
+  }
+}
+
 module.exports = {
   MESSAGE_TABLE_CHUNK_CHARS,
   MESSAGE_TABLE_MAX_CHUNKS,
@@ -97,4 +136,5 @@ module.exports = {
   unpackMessagePayloadFromTable,
   prepareJsonRowPayload,
   readJsonRowPayload,
+  saveJsonRowEntity,
 };
