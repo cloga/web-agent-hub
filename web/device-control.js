@@ -177,7 +177,7 @@
             itemRow.addEventListener('click', (e) => {
               e.stopPropagation();
               closeMobileSidebarIfOpen();
-              open({ deviceId: device.deviceId });
+              open({ kind, deviceId: device.deviceId });
             });
             instances.appendChild(itemRow);
           }
