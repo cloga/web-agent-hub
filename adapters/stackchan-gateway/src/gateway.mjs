@@ -8,6 +8,7 @@ import { createHubClient } from './hubClient.mjs';
 import { createWerewolfClient } from './werewolfClient.mjs';
 import { createWerewolfController, formatWerewolfSubtitlePrefix, buildWerewolfHudPayload } from './werewolfBridge.mjs';
 import { createStageHub } from './stageHub.mjs';
+import { createCameraStreamHub } from './cameraStream.mjs';
 import { speakToDevice as deliverSpeechToDevice, createHardwareController } from './deviceSpeaker.mjs';
 import { createSpeakerGazeController } from './speakerGaze.mjs';
 import { createStreamingAsrManager } from './streamingAsr.mjs';
@@ -184,8 +185,7 @@ export function createStackChanGateway(options = {}) {
       audioFrontend: audioFrontend.getStatus(),
       voiceCommands: getVoiceCommandCatalog(),
       lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: asrTelemetry.getSummary(), e2eTelemetry: e2eTelemetry.getSummary(),
-      werewolf: werewolf.getState(),
-      stage: stage.getState(),
+      werewolf: werewolf.getState(), stage: stage.getState(), cameraStream: cameraStream.getState(),
       cachedFirmware: (() => { const c = typeof getCachedFirmware === 'function' ? getCachedFirmware() : null; return c ? { version: c.version, sha256: c.sha256, size: c.size } : null; })(),
       relayRouting: relayHandoff.getState(),
       updateStatus: typeof getUpdateStatus === 'function' ? getUpdateStatus() : updateStatus,
@@ -218,6 +218,7 @@ export function createStackChanGateway(options = {}) {
   const visionBase = cleanPublicBaseUrl || lanUrl;
   const visionUrl = visionBase ? `${visionBase.replace(/\/+$/, '')}/vision/explain` : '';
   const hardwareCtrl = createHardwareController({ initialVolume: options.initialVolume ?? process.env.STACKCHAN_SPEAKER_VOLUME, devices, visionUrl, visionToken: cleanDeviceToken });
+  const cameraStream = createCameraStreamHub({ visionBuffer, onStreamControl: (args) => hardwareCtrl.setCameraStream(args).deviceCount, onStateChange: (cs) => stage.updateCameraStatus?.(cs), stopGraceMs: options.cameraStreamStopGraceMs, attachGraceMs: options.cameraStreamAttachGraceMs, logger });
   const autoVisualGaze = options.visualGazeTracking !== undefined ? options.visualGazeTracking === true : process.env.STACKCHAN_VISUAL_GAZE === 'true';
   const speakerGaze = createSpeakerGazeController({
     moveHead: (args) => hardwareCtrl.moveHead({ ...args, fromGaze: true }), requestMcpPhoto: hardwareCtrl.requestMcpPhoto,
@@ -301,7 +302,7 @@ export function createStackChanGateway(options = {}) {
   const clearWerewolfUi = () => { werewolfFocusHandle?.release('unbind'); werewolfFocusHandle = null; latestStageWerewolfGame = null; stage.updateWerewolf(null); syncWerewolfHud(null, { active: false }); };
   const clearStaleWerewolfUi = () => { if (werewolf.isActive() && werewolf.getState()?.phase === 'finished') unbindWerewolf(); else if (!werewolf.isActive() && stage.getState().kind === 'werewolf') clearWerewolfUi(); };
   const syncStageWerewolf = (game) => {
-    if (game?.gameId) { latestStageWerewolfGame = game; stage.updateWerewolf(game); syncWerewolfHud(game); }
+    if (game?.gameId) { latestStageWerewolfGame = game; if (cameraStream.getState().streaming && cameraStream.getState().viewers === 0) cameraStream.setDesiredStreaming(false, { reason: 'werewolf_override' }); stage.updateWerewolf(game); syncWerewolfHud(game); }
     return game;
   };
   const stageAwareWerewolfClient = {
@@ -428,13 +429,17 @@ export function createStackChanGateway(options = {}) {
     } else if (!device.activeTurnAbort) hardwareCtrl.stopPulse(device);
   }
 
+  const stageShow = (opts) => { clearStaleWerewolfUi(); const res = stage.show(opts); if (res?.ok && opts?.kind === 'camera') cameraStream.setDesiredStreaming(true, { reason: 'stage_show' }); else if (res?.ok && opts?.kind !== 'camera' && cameraStream.getState().streaming) cameraStream.setDesiredStreaming(false, { reason: 'stage_switch' }); return res; };
+  const stageControl = (opts) => { if (opts?.action === 'clear') clearStaleWerewolfUi(); const res = stage.control(opts); if (res?.ok && opts?.action === 'camera_on') cameraStream.setDesiredStreaming(true, { reason: 'stage_control' }); else if (res?.ok && (opts?.action === 'camera_off' || opts?.action === 'clear')) cameraStream.setDesiredStreaming(false, { reason: 'stage_control' }); return res; };
+  const stageFacade = { ...stage, show: stageShow, control: stageControl };
+
   const handleListenStop = createGatewayAsrTurnHandler({
     captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, downlinkPacing, downlinkPrebufferFrames,
     supportsStackChanFrames, stopDeviceVad, abortDeviceAsr, releaseDialogFocus, resumeAutoListening,
     schedulePostTurn: (reason) => relayHandoff.schedulePostTurn(reason),
     getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider, getVolume, setVolume,
     speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry, recordGatewayE2eTurn, speakerProfiles, speakerGaze, hardwareCtrl,
-    stage, sessionRouter, hubClient, werewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi, audioFocus, visionBuffer,
+    stage: stageFacade, sessionRouter, hubClient, werewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi, audioFocus, visionBuffer,
     resolveTargetSession, speakToDevice, lastDiagnostics, telemetry, logger,
   });
 
@@ -472,7 +477,7 @@ export function createStackChanGateway(options = {}) {
       if (device.mcpSupported) {
         const h = !visionUrl ? String(device.conn?.req?.headers?.host || '').trim() : '';
         const fb = h && !/^(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(?::\d+)?$/i.test(h) ? `${String(device.conn?.req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https' ? 'https' : 'http'}://${h}/vision/explain` : '';
-        hardwareCtrl.initMcp(device, fb); hardwareCtrl.syncDevice(device);
+        hardwareCtrl.initMcp(device, fb); hardwareCtrl.syncDevice(device); cameraStream.syncConnectedDevice(device);
       }
       hardwareCtrl.setFeedbackState(device, 'idle');
     } else if (msg.type === 'session' && msg.action === 'bind') {
@@ -539,7 +544,7 @@ export function createStackChanGateway(options = {}) {
         device.asrSession?.pushChunk(copy);
       }
     } else if (decoded.msgType === STACKCHAN_MSG.JPEG) {
-      visionBuffer.push(decoded.payload, { deviceId: device.id });
+      visionBuffer.push(decoded.payload, { deviceId: device.id }); cameraStream.pushFrame(decoded.payload, { deviceId: device.id });
     } else if (decoded.msgType === STACKCHAN_MSG.PING) {
       device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.PONG));
     }
@@ -549,14 +554,11 @@ export function createStackChanGateway(options = {}) {
   const checkStageAuth = (req, url) => checkStageRequestAuth(req, url, { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl });
   const checkControlAuth = (req, res) => checkControlRequestAuth(req, res, { controlToken: cleanControlToken });
 
-  const stageShow = (opts) => { clearStaleWerewolfUi(); return stage.show(opts); };
-  const stageControl = (opts) => { if (opts?.action === 'clear') clearStaleWerewolfUi(); return stage.control(opts); };
-  const stageFacade = { ...stage, show: stageShow, control: stageControl };
   const handleHttpRequest = createGatewayHttpHandler({
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
     sessionRouter, werewolf, bindWerewolf, unbindWerewolf, stage: stageFacade, speak, setSpeechProvider,
-    capturePhoto, emoteMove, moveHead, setLed, speakerProfiles, asrTelemetry, e2eTelemetry,
-    onVisionUpload: (jpeg) => visionBuffer.push(jpeg, { deviceId: 'mcp-camera' }),
+    capturePhoto, emoteMove, moveHead, setLed, speakerProfiles, asrTelemetry, e2eTelemetry, cameraStream,
+    onVisionUpload: (jpeg, meta = {}) => { visionBuffer.push(jpeg, { deviceId: meta.deviceId || 'mcp-camera', isStreamFrame: Boolean(meta.isStreamFrame) }); cameraStream.pushFrame(jpeg, meta); },
     checkStageAuth, checkControlAuth, stageAuthOpts: { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl },
     otaConfig: { otaToken: cleanOtaToken, allowedMacSet, publicBaseUrl: cleanPublicBaseUrl, lanUrl, host, port, deviceToken: cleanDeviceToken, version, firmwareVersion, firmwareUrl, firmwareForce, getCachedFirmware, getRelayRouting: relayHandoff.getState, onStandbyOtaRedirect: relayHandoff.clearPending, onOtaDownloadIdle: () => relayHandoff.schedulePostTurn('ota_download_end'), logger },
   });
@@ -577,23 +579,18 @@ export function createStackChanGateway(options = {}) {
     if (conn.url.pathname === '/stage/ws') {
       stage.attachClient(conn);
       conn.on('text', (raw) => {
-        const msg = parseXiaozhiJson(raw);
-        if (msg?.type === 'stage.human_action' && msg.text && werewolf.isActive()) {
-          void werewolf.handleVoiceInput(String(msg.text)).then((res) => { if (res?.unbound) clearWerewolfUi(); });
+        const msg = parseXiaozhiJson(raw), payload = msg?.raw || msg;
+        if (msg?.type === 'stage.human_action' && payload?.text && werewolf.isActive()) void werewolf.handleVoiceInput(String(payload.text)).then((res) => { if (res?.unbound) clearWerewolfUi(); });
+        else if (msg?.type === 'stage.camera_control') {
+          if (payload?.action === 'snapshot') void capturePhoto({ maxFrames: 1, timeoutMs: 8000 }).catch(() => {});
+          else if (typeof payload?.enabled === 'boolean') stageControl({ action: payload.enabled ? 'camera_on' : 'camera_off' });
         }
       });
       return;
     }
     const rawPipelineMode = extractRequestedPipelineMode(conn.url, conn.req);
-    let pipelineModeOverride = null;
-    if (rawPipelineMode) {
-      const normalizedMode = normalizePipelineMode(rawPipelineMode);
-      if (!normalizedMode) {
-        conn.close(1008, `Invalid pipelineMode; expected one of: ${PIPELINE_MODES.join(', ')}`);
-        return;
-      }
-      pipelineModeOverride = normalizedMode;
-    }
+    const pipelineModeOverride = rawPipelineMode ? normalizePipelineMode(rawPipelineMode) : null;
+    if (rawPipelineMode && !pipelineModeOverride) { conn.close(1008, `Invalid pipelineMode; expected one of: ${PIPELINE_MODES.join(', ')}`); return; }
     const id = String(conn.url.searchParams.get('deviceId') || conn.req.headers['x-device-id'] || '').trim() || conn.id;
     const device = {
       id, conn, mode: 'manual', pipelineModeOverride, protocolVersion: null,
@@ -632,7 +629,7 @@ export function createStackChanGateway(options = {}) {
   });
 
   const stop = () => new Promise((resolve) => {
-    relayHandoff.stop(); lanPresence.stop();
+    relayHandoff.stop(); lanPresence.stop(); cameraStream.close();
     for (const dev of devices.values()) { stopDeviceVad(dev); abortDeviceAsr(dev); }
     hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close(); wss.close();
     if (!httpServer.listening) return resolve();

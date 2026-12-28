@@ -110,6 +110,20 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
         question: String(question || 'Capture current camera frame.').trim().slice(0, 200),
       });
     },
+    setCameraStream({ enabled = false, intervalMs = 400, quality = 35, maxDurationSec = 600, deviceId = '' } = {}) {
+      const targets = pickTargets(deviceId);
+      let syncedDevices = 0;
+      const args = {
+        enabled: Boolean(enabled),
+        interval_ms: Math.max(250, Math.min(5000, Math.round(Number(intervalMs) || 400))),
+        quality: Math.max(15, Math.min(60, Math.round(Number(quality) || 35))),
+        max_duration_sec: Math.max(10, Math.min(3600, Math.round(Number(maxDurationSec) || 600))),
+      };
+      for (const dev of targets) {
+        if (sendMcpToolCall(dev, 'self.camera.set_stream', args)) syncedDevices += 1;
+      }
+      return { ok: true, deviceCount: syncedDevices, ...args };
+    },
     setVolume(rawVolume) {
       const num = Number(rawVolume);
       if (rawVolume === '' || rawVolume === null || rawVolume === undefined || typeof rawVolume === 'boolean' || !Number.isFinite(num)) {
